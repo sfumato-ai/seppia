@@ -34,13 +34,12 @@ constexpr std::size_t dual_branch_prefill_smem_bytes(bool split_prec) noexcept {
     return (split_prec ? 2u : 1u) * (q_bytes + kv_bytes) + s_bytes + p_bytes + row_bytes + 256u;
 }
 
-template <bool Split, LatentKvFormat KvFmt>
-__device__ __forceinline__ void load_kv_tile_prefill_256(const uint8_t* __restrict__ cache_base,
-                                                         const int32_t* __restrict__ row_ids,
-                                                         int n_valid, bool is_window,
-                                                         const int32_t* __restrict__ block_table,
-                                                         int page_tokens, __half* __restrict__ kv_hi,
-                                                         __half* __restrict__ kv_lo) {
+template <bool Split, LatentKvFormat KvFmt, bool HasResTable>
+__device__ __forceinline__ void load_kv_tile_prefill_256(
+    const uint8_t* __restrict__ cache_base, const int32_t* __restrict__ row_ids, int n_valid,
+    bool is_window, const int32_t* __restrict__ block_table, int page_tokens,
+    const int32_t* __restrict__ res_table, int res_table_pages, __half* __restrict__ kv_hi,
+    __half* __restrict__ kv_lo) {
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -56,7 +55,15 @@ __device__ __forceinline__ void load_kv_tile_prefill_256(const uint8_t* __restri
     for (int r = warp; r < k_tile_kv; r += 8) {
         __half* dst_hi = kv_hi + r * k_tc_ld;
         __half* dst_lo = Split ? (kv_lo + r * k_tc_ld) : nullptr;
-        if (r >= n_valid) {
+        int64_t off = -1;
+        if (r < n_valid) {
+            const int row = row_ids[r];
+            off = is_window
+                      ? static_cast<int64_t>(static_cast<std::size_t>(row) * rbytes)
+                      : paged_row_offset<HasResTable>(row, rbytes, block_table, page_tokens,
+                                                      res_table, res_table_pages);
+        }
+        if (off < 0) {
             for (int d2 = lane; d2 < k_latent_dim / 2; d2 += 32) {
                 reinterpret_cast<__half2*>(dst_hi)[d2] =
                     __halves2half2(__float2half(0.0f), __float2half(0.0f));
@@ -67,9 +74,6 @@ __device__ __forceinline__ void load_kv_tile_prefill_256(const uint8_t* __restri
             }
             continue;
         }
-        const int row = row_ids[r];
-        const std::size_t off = is_window ? (static_cast<std::size_t>(row) * rbytes)
-                                          : paged_row_offset(row, rbytes, block_table, page_tokens);
         const uint8_t* src = cache_base + off;
         for (int d2 = lane; d2 < k_latent_dim / 2; d2 += 32) {
             float v0 = 0.0f;
@@ -231,7 +235,7 @@ __device__ __forceinline__ void run_prefill_tile_mma(int n_valid, float softmax_
     __syncthreads();
 }
 
-template <bool Split, LatentKvFormat KvFmt>
+template <bool Split, LatentKvFormat KvFmt, bool HasResTable>
 __global__ void __launch_bounds__(256, 2)
 dual_branch_prefill_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale) {
     extern __shared__ __align__(16) uint8_t dyn_smem[];
@@ -381,8 +385,9 @@ dual_branch_prefill_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale) {
                 }
             }
             __syncthreads();
-            load_kv_tile_prefill_256<Split, KvFmt>(win_cache, s_row_ids, n_valid, true, nullptr,
-                                                   args.page_tokens, kv_hi, kv_lo);
+            load_kv_tile_prefill_256<Split, KvFmt, false>(win_cache, s_row_ids, n_valid, true,
+                                                          nullptr, args.page_tokens, nullptr, 0,
+                                                          kv_hi, kv_lo);
             __syncthreads();
             run_prefill_tile_mma<Split>(n_valid, sm_scale, s_qmask, q_hi, q_lo, kv_hi, kv_lo,
                                         s_part, p_tile, m_row, l_row, alpha_row, o_acc);
@@ -410,8 +415,9 @@ dual_branch_prefill_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale) {
                     }
                 }
                 __syncthreads();
-                load_kv_tile_prefill_256<Split, KvFmt>(comp_cache, s_row_ids, n_valid, false, bt,
-                                                       args.page_tokens, kv_hi, kv_lo);
+                load_kv_tile_prefill_256<Split, KvFmt, HasResTable>(
+                    comp_cache, s_row_ids, n_valid, false, bt, args.page_tokens, args.res_table,
+                    args.res_table_pages, kv_hi, kv_lo);
                 __syncthreads();
                 run_prefill_tile_mma<Split>(n_valid, sm_scale, s_qmask, q_hi, q_lo, kv_hi, kv_lo,
                                             s_part, p_tile, m_row, l_row, alpha_row, o_acc);
@@ -467,8 +473,9 @@ dual_branch_prefill_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale) {
                 __syncthreads();
                 const int n_valid = s_nv;
                 if (n_valid == 0) break;
-                load_kv_tile_prefill_256<Split, KvFmt>(comp_cache, s_row_ids, n_valid, false, bt,
-                                                       args.page_tokens, kv_hi, kv_lo);
+                load_kv_tile_prefill_256<Split, KvFmt, HasResTable>(
+                    comp_cache, s_row_ids, n_valid, false, bt, args.page_tokens, args.res_table,
+                    args.res_table_pages, kv_hi, kv_lo);
                 __syncthreads();
                 run_prefill_tile_mma<Split>(n_valid, sm_scale, s_qmask, q_hi, q_lo, kv_hi, kv_lo,
                                             s_part, p_tile, m_row, l_row, alpha_row, o_acc);
@@ -544,17 +551,28 @@ dual_branch_prefill_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale) {
     }
 }
 
-template <bool Split, LatentKvFormat KvFmt>
+template <bool Split, LatentKvFormat KvFmt, bool HasResTable>
 void launch_dual_branch_prefill(const DualBranchArgs& args, const YarnCoeff& yc, float sm_scale,
                                 Stream stream) {
     const std::size_t smem = dual_branch_prefill_smem_bytes(Split);
     if constexpr (Split) {
-        kernels::set_dynamic_smem_once(dual_branch_prefill_kernel<Split, KvFmt>, smem);
+        kernels::set_dynamic_smem_once(dual_branch_prefill_kernel<Split, KvFmt, HasResTable>, smem);
     }
     const dim3 grid(static_cast<unsigned>((args.batch + k_tile_q - 1) / k_tile_q),
                     static_cast<unsigned>(args.q_heads));
-    dual_branch_prefill_kernel<Split, KvFmt><<<grid, 256, smem, stream>>>(args, yc, sm_scale);
+    dual_branch_prefill_kernel<Split, KvFmt, HasResTable>
+        <<<grid, 256, smem, stream>>>(args, yc, sm_scale);
     CUDA_CHECK(cudaGetLastError());
+}
+
+template <bool Split, LatentKvFormat KvFmt>
+void dispatch_dual_branch_prefill_res(const DualBranchArgs& args, const YarnCoeff& yc,
+                                      float sm_scale, bool has_res, Stream stream) {
+    if (has_res) {
+        launch_dual_branch_prefill<Split, KvFmt, true>(args, yc, sm_scale, stream);
+    } else {
+        launch_dual_branch_prefill<Split, KvFmt, false>(args, yc, sm_scale, stream);
+    }
 }
 
 }  // namespace
@@ -572,6 +590,9 @@ void dual_branch_prefill(const DualBranchArgs& args, Stream stream) {
                  "mla::dual_branch_prefill: invalid shape");
     SEPPIA_CHECK(args.block_table == nullptr || args.page_tokens > 0,
                  "mla::dual_branch_prefill: invalid page_tokens");
+    const bool has_res = (args.res_table != nullptr && args.block_table != nullptr);
+    SEPPIA_CHECK(!has_res || args.res_table_pages > 0,
+                 "mla::dual_branch_prefill: invalid res_table_pages");
     const float sm_scale =
         args.softmax_scale > 0.0f ? args.softmax_scale
                                   : (1.0f / std::sqrt(static_cast<float>(args.head_dim)));
@@ -579,15 +600,19 @@ void dual_branch_prefill(const DualBranchArgs& args, Stream stream) {
     const bool split = (args.precision == PrecisionMode::fp16_split);
     if (split) {
         if (args.kv_format == LatentKvFormat::fp16) {
-            launch_dual_branch_prefill<true, LatentKvFormat::fp16>(args, yc, sm_scale, stream);
+            dispatch_dual_branch_prefill_res<true, LatentKvFormat::fp16>(args, yc, sm_scale,
+                                                                         has_res, stream);
         } else {
-            launch_dual_branch_prefill<true, LatentKvFormat::fp8_fp4>(args, yc, sm_scale, stream);
+            dispatch_dual_branch_prefill_res<true, LatentKvFormat::fp8_fp4>(args, yc, sm_scale,
+                                                                            has_res, stream);
         }
     } else {
         if (args.kv_format == LatentKvFormat::fp16) {
-            launch_dual_branch_prefill<false, LatentKvFormat::fp16>(args, yc, sm_scale, stream);
+            dispatch_dual_branch_prefill_res<false, LatentKvFormat::fp16>(args, yc, sm_scale,
+                                                                          has_res, stream);
         } else {
-            launch_dual_branch_prefill<false, LatentKvFormat::fp8_fp4>(args, yc, sm_scale, stream);
+            dispatch_dual_branch_prefill_res<false, LatentKvFormat::fp8_fp4>(args, yc, sm_scale,
+                                                                             has_res, stream);
         }
     }
 }

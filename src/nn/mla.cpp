@@ -76,7 +76,10 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
     Tensor<__nv_bfloat16> comp_kv_in{};
     Tensor<__nv_bfloat16> comp_sc_in{};
     Tensor<__nv_bfloat16> idx_k_unrot{};
+    Tensor<std::int32_t> slot_dst_rows{};
+    Tensor<std::int64_t> slot_comp_pos{};
     const bool use_mat_comp = is_kv_source && compress_kv_w.data != nullptr;
+    const bool is_multi_slot = (cache.batch_slot_ids != nullptr);
     if (update_cache) {
         kv_lat = c.alloc<__nv_bfloat16>(tokens, head_dim);
         if (is_kv_source) {
@@ -88,12 +91,18 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
                     comp_sc_in = c.alloc<__nv_bfloat16>(tokens, head_dim);
                 }
             }
+            if (c.is_measuring() || is_multi_slot) {
+                slot_dst_rows = c.alloc<std::int32_t>(tokens, 1);
+                slot_comp_pos = c.alloc<std::int64_t>(tokens, 1);
+            }
         }
     }
 
     const int ratio = std::max(1, cache.compress_ratio);
     const int new_comp_est =
-        (update_cache && is_kv_source && (c.is_measuring() || cache.compressed_kv != nullptr))
+        (update_cache && is_kv_source &&
+         (c.is_measuring() || cache.compressed_kv != nullptr || cache.resident_write.active() ||
+          cache.on_compressed_ready != nullptr))
             ? ((pos_base + tokens) / ratio - pos_base / ratio)
             : 0;
     const int post_compress_len = cache.compress_len + std::max(0, new_comp_est);
@@ -108,6 +117,8 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
     Tensor<__nv_bfloat16> iq_buf{};
     Tensor<float> iw_buf{};
     Tensor<float> score_scratch{};
+    int score_tile_tokens = tokens;
+    constexpr std::size_t k_max_score_scratch_bytes = std::size_t{64} << 20;
     if (run_indexer) {
         if (sel_dst == nullptr) {
             local_sel = c.alloc<std::int32_t>(tokens, indexer_topk);
@@ -122,7 +133,12 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
                     ? std::max(post_compress_len, cache.max_compress_len)
                     : post_compress_len;
             const int cap_len = std::max(bound_len, indexer_topk);
-            score_scratch = c.alloc<float>(tokens, cap_len);
+            const std::size_t row_bytes = static_cast<std::size_t>(cap_len) * sizeof(float);
+            const int max_tile_tokens = std::max(
+                1, static_cast<int>(k_max_score_scratch_bytes /
+                                    std::max<std::size_t>(row_bytes, std::size_t{1})));
+            score_tile_tokens = std::min(tokens, max_tile_tokens);
+            score_scratch = c.alloc<float>(score_tile_tokens, cap_len);
         }
     }
 
@@ -143,8 +159,10 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
         }
     }
 
+    const bool has_comp_target = cache.compressed_kv != nullptr || cache.resident_write.active() ||
+                                 cache.on_compressed_ready != nullptr;
     if (update_cache && is_kv_source && kv_lat.data != nullptr &&
-        (c.is_measuring() || cache.compressed_kv != nullptr)) {
+        (c.is_measuring() || has_comp_target)) {
         const int prev_comp = cache.compress_len;
         const int new_comp = (pos_base + tokens) / ratio - pos_base / ratio;
         if (use_mat_comp) {
@@ -162,43 +180,58 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
             }
         }
         if (!c.is_measuring()) {
-            if (use_mat_comp) {
-                kernels::attn::mla::compress_pool_scored(
-                    comp_kv_in.data, (ratio == 2) ? comp_sc_in.data : nullptr, tokens, ratio,
-                    compress_norm_w, rms_eps, cache.compress_state, comp_lat.data, nullptr,
-                    c.stream);
-            } else {
-                kernels::attn::mla::compress_pool(kv_lat.data, tokens, ratio, compress_gate_w,
-                                                  compress_norm_w, rms_eps, cache.compress_state,
-                                                  comp_lat.data, nullptr, c.stream);
-            }
-            if (new_comp > 0) {
+            const kernels::attn::mla::KvResidentWrite* res_write_ptr =
+                cache.resident_write.active() ? &cache.resident_write : nullptr;
+            if (is_multi_slot) {
+                kernels::attn::mla::CompressSlotsArgs csa{};
+                csa.kv_bf16 = use_mat_comp ? comp_kv_in.data : kv_lat.data;
+                csa.scores_bf16 = (use_mat_comp && ratio == 2) ? comp_sc_in.data : nullptr;
+                csa.gate_w_f32 = compress_gate_w;
+                csa.norm_w_f32 = compress_norm_w;
+                csa.rms_eps = rms_eps;
+                csa.count = tokens;
+                csa.ratio = ratio;
+                csa.batch_slot_ids = cache.batch_slot_ids;
+                csa.compress_len_dev = cache.compress_len_dev;
+                csa.post_compress_len_dev = cache.post_compress_len_mut_dev;
+                csa.state_kv_base = cache.compress_state.state_kv;
+                csa.state_score_base = cache.compress_state.state_score;
+                csa.state_valid_base = cache.compress_state.state_valid;
+                csa.state_kv_slot_stride_elems = cache.state_kv_slot_stride_elems;
+                csa.state_score_slot_stride_elems = cache.state_score_slot_stride_elems;
+                csa.out_bf16 = comp_lat.data;
+                csa.out_dst_row_ids = slot_dst_rows.data;
+                csa.out_comp_pos_i64 = slot_comp_pos.data;
+                csa.scored = use_mat_comp;
+                kernels::attn::mla::compress_pool_slots(csa, c.stream);
+
                 if (indexer_wk.data != nullptr && cache.indexer_k != nullptr) {
                     Linear lin_ik{.w = indexer_wk,
                                   .facts = &f,
                                   .paths = &p,
                                   .blas_workspace_bytes = blas_workspace_bytes};
-                    lin_ik.forward(c, comp_lat.slice(0, new_comp), idx_k_unrot.slice(0, new_comp));
+                    lin_ik.forward(c, comp_lat, idx_k_unrot);
                     if (indexer_k_norm_w != nullptr) {
                         if (indexer_k_norm_b != nullptr) {
                             kernels::norm::layer_norm(idx_k_unrot.data, indexer_k_norm_w,
-                                                      indexer_k_norm_b, new_comp, indexer_head_dim,
+                                                      indexer_k_norm_b, tokens, indexer_head_dim,
                                                       rms_eps, idx_k_unrot.data, c.stream);
                         } else {
-                            kernels::norm::rms_norm(idx_k_unrot.data, indexer_k_norm_w, new_comp,
+                            kernels::norm::rms_norm(idx_k_unrot.data, indexer_k_norm_w, tokens,
                                                     indexer_head_dim, rms_eps, idx_k_unrot.data,
                                                     c.stream);
                         }
                     }
                     kernels::attn::sparse_indexer::PackKArgs pargs{};
                     pargs.k_unrot_bf16 = idx_k_unrot.data;
-                    pargs.count = new_comp;
-                    pargs.dst_offset = prev_comp;
-                    pargs.dst_offset_dev = (pos_dev != nullptr) ? cache.compress_len_dev : nullptr;
+                    pargs.count = tokens;
+                    pargs.dst_row_ids = slot_dst_rows.data;
                     pargs.compress_ratio = ratio;
                     pargs.cache_out = cache.indexer_k;
                     pargs.block_table = cache.block_table;
                     pargs.page_tokens = cache.page_tokens;
+                    pargs.batch_slot_ids = cache.batch_slot_ids;
+                    pargs.block_table_stride = cache.block_table_stride;
                     pargs.rope = rope;
                     pargs.kv_format = cache.kv_format;
                     kernels::attn::sparse_indexer::pack_k_mxfp4(pargs, c.stream);
@@ -206,34 +239,113 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
 
                 kernels::rope::Args comp_r{};
                 comp_r.q = comp_lat.data;
-                comp_r.tokens = new_comp;
+                comp_r.tokens = tokens;
                 comp_r.q_heads = 1;
                 comp_r.q_row_stride = head_dim;
-                if (pos_dev != nullptr && cache.comp_pos_i64_dev != nullptr) {
-                    comp_r.pos_offset = 0;
-                    comp_r.positions = cache.comp_pos_i64_dev;
-                    comp_r.pos_stride = 1;
-                } else {
-                    comp_r.pos_offset = static_cast<std::int64_t>(prev_comp) * ratio;
-                    comp_r.pos_stride = ratio;
-                }
+                comp_r.pos_offset = 0;
+                comp_r.positions = slot_comp_pos.data;
+                comp_r.pos_stride = 1;
                 comp_r.rope_offset = head_dim - rope_dim;
                 comp_r.inverse = false;
                 comp_r.params = to_rope_params(rope, head_dim);
                 kernels::rope::apply_interleaved(comp_r, c.stream);
 
-                const std::int32_t* comp_dst_dev =
-                    (pos_dev != nullptr) ? cache.compress_len_dev : nullptr;
                 if (cache.kv_format == kernels::attn::mla::LatentKvFormat::fp16) {
                     kernels::attn::mla::pack_compressed_fp16(
-                        comp_lat.data, new_comp, prev_comp, cache.compressed_kv, cache.block_table,
-                        cache.page_tokens, c.stream, comp_dst_dev);
+                        comp_lat.data, tokens, 0, cache.compressed_kv, cache.block_table,
+                        cache.page_tokens, c.stream, nullptr, res_write_ptr, cache.batch_slot_ids,
+                        cache.block_table_stride, slot_dst_rows.data);
                 } else {
                     kernels::attn::mla::pack_compressed_fp4(
-                        comp_lat.data, new_comp, prev_comp, cache.compressed_kv, cache.block_table,
-                        cache.page_tokens, c.stream, comp_dst_dev);
+                        comp_lat.data, tokens, 0, cache.compressed_kv, cache.block_table,
+                        cache.page_tokens, c.stream, nullptr, res_write_ptr, cache.batch_slot_ids,
+                        cache.block_table_stride, slot_dst_rows.data);
                 }
-                cache.compress_len = prev_comp + new_comp;
+            } else {
+                if (use_mat_comp) {
+                    kernels::attn::mla::compress_pool_scored(
+                        comp_kv_in.data, (ratio == 2) ? comp_sc_in.data : nullptr, tokens, ratio,
+                        compress_norm_w, rms_eps, cache.compress_state, comp_lat.data, nullptr,
+                        c.stream);
+                } else {
+                    kernels::attn::mla::compress_pool(kv_lat.data, tokens, ratio, compress_gate_w,
+                                                      compress_norm_w, rms_eps,
+                                                      cache.compress_state, comp_lat.data, nullptr,
+                                                      c.stream);
+                }
+                if (new_comp > 0) {
+                    if (indexer_wk.data != nullptr && cache.indexer_k != nullptr) {
+                        Linear lin_ik{.w = indexer_wk,
+                                      .facts = &f,
+                                      .paths = &p,
+                                      .blas_workspace_bytes = blas_workspace_bytes};
+                        lin_ik.forward(c, comp_lat.slice(0, new_comp),
+                                       idx_k_unrot.slice(0, new_comp));
+                        if (indexer_k_norm_w != nullptr) {
+                            if (indexer_k_norm_b != nullptr) {
+                                kernels::norm::layer_norm(idx_k_unrot.data, indexer_k_norm_w,
+                                                          indexer_k_norm_b, new_comp,
+                                                          indexer_head_dim, rms_eps,
+                                                          idx_k_unrot.data, c.stream);
+                            } else {
+                                kernels::norm::rms_norm(idx_k_unrot.data, indexer_k_norm_w,
+                                                        new_comp, indexer_head_dim, rms_eps,
+                                                        idx_k_unrot.data, c.stream);
+                            }
+                        }
+                        kernels::attn::sparse_indexer::PackKArgs pargs{};
+                        pargs.k_unrot_bf16 = idx_k_unrot.data;
+                        pargs.count = new_comp;
+                        pargs.dst_offset = prev_comp;
+                        pargs.dst_offset_dev =
+                            (pos_dev != nullptr) ? cache.compress_len_dev : nullptr;
+                        pargs.compress_ratio = ratio;
+                        pargs.cache_out = cache.indexer_k;
+                        pargs.block_table = cache.block_table;
+                        pargs.page_tokens = cache.page_tokens;
+                        pargs.rope = rope;
+                        pargs.kv_format = cache.kv_format;
+                        kernels::attn::sparse_indexer::pack_k_mxfp4(pargs, c.stream);
+                    }
+
+                    kernels::rope::Args comp_r{};
+                    comp_r.q = comp_lat.data;
+                    comp_r.tokens = new_comp;
+                    comp_r.q_heads = 1;
+                    comp_r.q_row_stride = head_dim;
+                    if (pos_dev != nullptr && cache.comp_pos_i64_dev != nullptr) {
+                        comp_r.pos_offset = 0;
+                        comp_r.positions = cache.comp_pos_i64_dev;
+                        comp_r.pos_stride = 1;
+                    } else {
+                        comp_r.pos_offset = static_cast<std::int64_t>(prev_comp) * ratio;
+                        comp_r.pos_stride = ratio;
+                    }
+                    comp_r.rope_offset = head_dim - rope_dim;
+                    comp_r.inverse = false;
+                    comp_r.params = to_rope_params(rope, head_dim);
+                    kernels::rope::apply_interleaved(comp_r, c.stream);
+
+                    if (cache.on_compressed_ready != nullptr) {
+                        cache.on_compressed_ready(cache.on_compressed_user, comp_lat.data, new_comp,
+                                                  prev_comp, c.stream);
+                    } else {
+                        const std::int32_t* comp_dst_dev =
+                            (pos_dev != nullptr) ? cache.compress_len_dev : nullptr;
+                        if (cache.kv_format == kernels::attn::mla::LatentKvFormat::fp16) {
+                            kernels::attn::mla::pack_compressed_fp16(
+                                comp_lat.data, new_comp, prev_comp, cache.compressed_kv,
+                                cache.block_table, cache.page_tokens, c.stream, comp_dst_dev,
+                                res_write_ptr);
+                        } else {
+                            kernels::attn::mla::pack_compressed_fp4(
+                                comp_lat.data, new_comp, prev_comp, cache.compressed_kv,
+                                cache.block_table, cache.page_tokens, c.stream, comp_dst_dev,
+                                res_write_ptr);
+                        }
+                    }
+                    cache.compress_len = prev_comp + new_comp;
+                }
             }
         } else if (indexer_wk.data != nullptr) {
             Linear lin_ik{.w = indexer_wk,
@@ -294,11 +406,13 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
             if (cache.kv_format == kernels::attn::mla::LatentKvFormat::fp16) {
                 kernels::attn::mla::pack_window_fp16(kv_lat.data, tokens, pos_base,
                                                      cache.ring_slots, cache.window_ring, c.stream,
-                                                     pos_dev);
+                                                     pos_dev, cache.batch_slot_ids,
+                                                     cache.window_slot_stride_bytes);
             } else {
                 kernels::attn::mla::pack_window_fp8(kv_lat.data, tokens, pos_base,
                                                     cache.ring_slots, cache.window_ring, c.stream,
-                                                    pos_dev);
+                                                    pos_dev, cache.batch_slot_ids,
+                                                    cache.window_slot_stride_bytes);
             }
         }
 
@@ -321,47 +435,69 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
             iargs.params = to_rope_params(rope, indexer_head_dim);
             kernels::rope::apply_interleaved(iargs, c.stream);
 
-            kernels::attn::sparse_indexer::SelectArgs sargs{};
-            sargs.iq_bf16 = iq_buf.data;
-            sargs.iw_f32 = iw_buf.data;
-            sargs.ik_cache = cache.indexer_k;
-            sargs.block_table = cache.block_table;
-            sargs.scratch_scores = score_scratch.data;
-            sargs.out_indices = sel_dst;
-            sargs.candidate_block_mask = candidate_block_mask;
-            sargs.out_candidate_block_mask = out_candidate_block_mask;
-            sargs.candidate_mask_stride = candidate_mask_stride;
-            sargs.tokens = tokens;
-            sargs.heads = indexer_heads;
-            sargs.head_dim = indexer_head_dim;
-            sargs.compress_len = cache.compress_len;
             const std::int32_t* active_clen_dev =
                 (pos_dev != nullptr)
                     ? (cache.post_compress_len_dev != nullptr ? cache.post_compress_len_dev
                                                               : cache.compress_len_dev)
                     : nullptr;
-            sargs.compress_len_dev = active_clen_dev;
-            sargs.max_compress_len =
-                (active_clen_dev != nullptr && cache.max_compress_len > 0)
-                    ? cache.max_compress_len
-                    : score_scratch.cols;
-            sargs.pos_base = pos_base;
-            sargs.pos_dev = pos_dev;
-            sargs.compress_ratio = cache.compress_ratio;
-            sargs.top_k = indexer_topk;
-            sargs.page_tokens = cache.page_tokens;
-            sargs.candidate_block_size = candidate_block_size;
-            sargs.candidate_topk_blocks = candidate_topk_blocks;
-            sargs.scratch_stride = score_scratch.cols;
-            sargs.kv_format = cache.kv_format;
             const int l2_thresh = candidate_topk_blocks * candidate_block_size;
-            sargs.mode = (cache.compress_len > l2_thresh)
-                             ? kernels::attn::sparse_indexer::IndexMode::level2
-                             : ((cache.compress_len > indexer_topk)
-                                    ? kernels::attn::sparse_indexer::IndexMode::level1
-                                    : kernels::attn::sparse_indexer::IndexMode::full);
-            kernels::attn::sparse_indexer::score_and_select(sargs, c.stream);
+            const auto sel_mode = (cache.compress_len > l2_thresh)
+                                      ? kernels::attn::sparse_indexer::IndexMode::level2
+                                      : ((cache.compress_len > indexer_topk)
+                                             ? kernels::attn::sparse_indexer::IndexMode::level1
+                                             : kernels::attn::sparse_indexer::IndexMode::full);
+            const int tile_step = std::max(1, score_tile_tokens);
+            for (int t0 = 0; t0 < tokens; t0 += tile_step) {
+                const int tn = std::min(tile_step, tokens - t0);
+                kernels::attn::sparse_indexer::SelectArgs sargs{};
+                sargs.iq_bf16 = iq_buf.data +
+                                static_cast<std::size_t>(t0) * indexer_heads * indexer_head_dim;
+                sargs.iw_f32 = iw_buf.data + static_cast<std::size_t>(t0) * indexer_heads;
+                sargs.ik_cache = cache.indexer_k;
+                sargs.block_table = cache.block_table;
+                sargs.batch_slot_ids =
+                    cache.batch_slot_ids != nullptr ? (cache.batch_slot_ids + t0) : nullptr;
+                sargs.block_table_stride = cache.block_table_stride;
+                sargs.scratch_scores = score_scratch.data;
+                sargs.out_indices = sel_dst + static_cast<std::size_t>(t0) * indexer_topk;
+                sargs.candidate_block_mask =
+                    (candidate_block_mask != nullptr && !is_multi_slot)
+                        ? (candidate_block_mask +
+                           static_cast<std::size_t>(t0) * candidate_mask_stride)
+                        : candidate_block_mask;
+                sargs.out_candidate_block_mask =
+                    (out_candidate_block_mask != nullptr && !is_multi_slot)
+                        ? (out_candidate_block_mask +
+                           static_cast<std::size_t>(t0) * candidate_mask_stride)
+                        : out_candidate_block_mask;
+                sargs.candidate_mask_stride = candidate_mask_stride;
+                sargs.tokens = tn;
+                sargs.heads = indexer_heads;
+                sargs.head_dim = indexer_head_dim;
+                sargs.compress_len = cache.compress_len;
+                sargs.compress_len_dev = active_clen_dev;
+                sargs.max_compress_len =
+                    (active_clen_dev != nullptr && cache.max_compress_len > 0)
+                        ? cache.max_compress_len
+                        : score_scratch.cols;
+                sargs.pos_base = pos_base + t0;
+                sargs.pos_dev = pos_dev != nullptr ? (pos_dev + t0) : nullptr;
+                sargs.compress_ratio = cache.compress_ratio;
+                sargs.top_k = indexer_topk;
+                sargs.page_tokens = cache.page_tokens;
+                sargs.candidate_block_size = candidate_block_size;
+                sargs.candidate_topk_blocks = candidate_topk_blocks;
+                sargs.scratch_stride = score_scratch.cols;
+                sargs.kv_format = cache.kv_format;
+                sargs.mode = sel_mode;
+                kernels::attn::sparse_indexer::score_and_select(sargs, c.stream);
+            }
             active_sel = sel_dst;
+        }
+
+        if (cache.on_before_attn != nullptr) {
+            cache.on_before_attn(cache.on_before_attn_user, active_sel, tokens, indexer_topk, cache,
+                                 c.stream);
         }
 
         kernels::attn::mla::DualBranchArgs dargs{};
@@ -370,6 +506,8 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
         dargs.compressed_cache = cache.compressed_kv;
         dargs.selected_indices = active_sel;
         dargs.block_table = cache.block_table;
+        dargs.res_table = cache.res_table;
+        dargs.res_table_pages = cache.res_table_pages;
         dargs.attn_sink = attn_sink;
         dargs.out_bf16 = o_attn.data;
         dargs.batch = tokens;
@@ -389,11 +527,16 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
                 ? (cache.post_compress_len_dev != nullptr ? cache.post_compress_len_dev
                                                           : cache.compress_len_dev)
                 : nullptr;
+        dargs.batch_slot_ids = cache.batch_slot_ids;
+        dargs.window_slot_stride_bytes = cache.window_slot_stride_bytes;
+        dargs.block_table_stride = cache.block_table_stride;
         dargs.is_bidirectional_block = is_bidirectional_block;
         dargs.apply_inverse_rope = true;
         dargs.rope = rope;
         dargs.kv_format = cache.kv_format;
-        if (tokens == 1) {
+        if (cache.on_run_prefill != nullptr && tokens > 1 && !is_multi_slot) {
+            cache.on_run_prefill(cache.on_run_prefill_user, dargs, c);
+        } else if (tokens == 1 || is_multi_slot) {
             kernels::attn::mla::dual_branch_decode(dargs, c.stream);
         } else {
             kernels::attn::mla::dual_branch_prefill(dargs, c.stream);

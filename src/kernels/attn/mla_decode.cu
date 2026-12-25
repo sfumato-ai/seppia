@@ -43,12 +43,14 @@ constexpr std::size_t dual_branch_smem_bytes(bool split_prec) noexcept {
     return (split_prec ? 2u : 1u) * (q_bytes + kv_bytes) + s_bytes + p_bytes + row_bytes + 256u;
 }
 
-template <bool Split, LatentKvFormat KvFmt>
+template <bool Split, LatentKvFormat KvFmt, bool HasResTable>
 __device__ __forceinline__ void load_kv_tile_256(const uint8_t* __restrict__ cache_base,
                                                  const int32_t* __restrict__ row_ids, int n_valid,
                                                  bool is_window,
                                                  const int32_t* __restrict__ block_table,
-                                                 int page_tokens, __half* __restrict__ kv_hi,
+                                                 int page_tokens,
+                                                 const int32_t* __restrict__ res_table,
+                                                 int res_table_pages, __half* __restrict__ kv_hi,
                                                  __half* __restrict__ kv_lo) {
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -65,7 +67,15 @@ __device__ __forceinline__ void load_kv_tile_256(const uint8_t* __restrict__ cac
     for (int r = warp; r < k_tile_kv; r += 8) {
         __half* dst_hi = kv_hi + r * k_tc_ld;
         __half* dst_lo = Split ? (kv_lo + r * k_tc_ld) : nullptr;
-        if (r >= n_valid) {
+        int64_t off = -1;
+        if (r < n_valid) {
+            const int row = row_ids[r];
+            off = is_window
+                      ? static_cast<int64_t>(static_cast<std::size_t>(row) * rbytes)
+                      : paged_row_offset<HasResTable>(row, rbytes, block_table, page_tokens,
+                                                      res_table, res_table_pages);
+        }
+        if (off < 0) {
             for (int d2 = lane; d2 < k_latent_dim / 2; d2 += 32) {
                 reinterpret_cast<__half2*>(dst_hi)[d2] = __halves2half2(__float2half(0.0f),
                                                                         __float2half(0.0f));
@@ -76,10 +86,6 @@ __device__ __forceinline__ void load_kv_tile_256(const uint8_t* __restrict__ cac
             }
             continue;
         }
-        const int row = row_ids[r];
-        const std::size_t off =
-            is_window ? (static_cast<std::size_t>(row) * rbytes)
-                      : paged_row_offset(row, rbytes, block_table, page_tokens);
         const uint8_t* src = cache_base + off;
         for (int d2 = lane; d2 < k_latent_dim / 2; d2 += 32) {
             float v0 = 0.0f;
@@ -239,7 +245,7 @@ __device__ __forceinline__ void run_tile_mma(int n_valid, float softmax_scale,
     __syncthreads();
 }
 
-template <bool Split, LatentKvFormat KvFmt, bool SplitK>
+template <bool Split, LatentKvFormat KvFmt, bool SplitK, bool HasResTable>
 __global__ void __launch_bounds__(256, 2)
 dual_branch_decode_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale,
                           float* __restrict__ o_part, float2* __restrict__ ml_part) {
@@ -326,6 +332,54 @@ dual_branch_decode_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale,
     __syncthreads();
 
     const int slot_id = (args.batch_slot_ids != nullptr) ? __ldg(args.batch_slot_ids + tok) : 0;
+    const int d_base = warp * 64;
+    if (slot_id < 0) {
+        if constexpr (SplitK) {
+            if (tid < k_head_grp && h0 + tid < args.q_heads) {
+                const std::size_t ml_idx =
+                    (static_cast<std::size_t>(tok) * args.q_heads + (h0 + tid)) * n_splits + sp;
+                ml_part[ml_idx] = make_float2(-1e30f, 0.0f);
+            }
+            const std::size_t o_base_a =
+                ((static_cast<std::size_t>(tok) * args.q_heads + (h0 + g)) * n_splits + sp) *
+                k_latent_dim;
+            const std::size_t o_base_b =
+                ((static_cast<std::size_t>(tok) * args.q_heads + (h0 + g + 8)) * n_splits + sp) *
+                k_latent_dim;
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int d = d_base + nt * 8 + 2 * t;
+                if (h0 + g < args.q_heads) {
+                    o_part[o_base_a + d] = 0.0f;
+                    o_part[o_base_a + d + 1] = 0.0f;
+                }
+                if (h0 + g + 8 < args.q_heads) {
+                    o_part[o_base_b + d] = 0.0f;
+                    o_part[o_base_b + d + 1] = 0.0f;
+                }
+            }
+        } else {
+            auto* out_base = static_cast<__nv_bfloat16*>(args.out_bf16) +
+                             static_cast<std::size_t>(tok) * args.q_heads * k_latent_dim;
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int d = d_base + nt * 8 + 2 * t;
+                if (h0 + g < args.q_heads) {
+                    __nv_bfloat16* dst = out_base + static_cast<std::size_t>(h0 + g) * k_latent_dim;
+                    dst[d] = __float2bfloat16_rn(0.0f);
+                    dst[d + 1] = __float2bfloat16_rn(0.0f);
+                }
+                if (h0 + g + 8 < args.q_heads) {
+                    __nv_bfloat16* dst =
+                        out_base + static_cast<std::size_t>(h0 + g + 8) * k_latent_dim;
+                    dst[d] = __float2bfloat16_rn(0.0f);
+                    dst[d + 1] = __float2bfloat16_rn(0.0f);
+                }
+            }
+        }
+        return;
+    }
+
     const uint8_t* win_cache =
         args.window_cache
             ? (static_cast<const uint8_t*>(args.window_cache) +
@@ -342,8 +396,9 @@ dual_branch_decode_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale,
             : nullptr;
 
     const int pos = (args.pos_dev != nullptr) ? __ldg(args.pos_dev + tok) : (args.pos_base + tok);
-    const int clen =
-        (args.compress_len_dev != nullptr) ? __ldg(args.compress_len_dev) : args.compress_len;
+    const int clen = (args.compress_len_dev != nullptr)
+                         ? __ldg(args.compress_len_dev + slot_id)
+                         : args.compress_len;
 
     float o_acc[8][4];
 #pragma unroll
@@ -354,7 +409,7 @@ dual_branch_decode_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale,
         o_acc[nt][3] = 0.0f;
     }
 
-    if (win_cache != nullptr && args.window_size > 0 && args.ring_slots > 0) {
+    if (pos >= 0 && win_cache != nullptr && args.window_size > 0 && args.ring_slots > 0) {
         int win_start = 0;
         int win_end = 0;
         if (args.is_bidirectional_block) {
@@ -377,8 +432,8 @@ dual_branch_decode_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale,
                 s_row_ids[tid] = p % args.ring_slots;
             }
             __syncthreads();
-            load_kv_tile_256<Split, KvFmt>(win_cache, s_row_ids, n_valid, true, nullptr,
-                                           args.page_tokens, kv_hi, kv_lo);
+            load_kv_tile_256<Split, KvFmt, false>(win_cache, s_row_ids, n_valid, true, nullptr,
+                                                  args.page_tokens, nullptr, 0, kv_hi, kv_lo);
             __syncthreads();
             run_tile_mma<Split>(n_valid, sm_scale, q_hi, q_lo, kv_hi, kv_lo, s_part, p_tile, m_row,
                                 l_row, alpha_row, o_acc);
@@ -387,7 +442,7 @@ dual_branch_decode_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale,
 
     __shared__ int s_nv;
     __shared__ int s_idx_pos;
-    if (comp_cache != nullptr && clen > 0) {
+    if (pos >= 0 && comp_cache != nullptr && clen > 0) {
         const int valid_comp = min(clen, (pos + 1) / args.compress_ratio);
         if (args.selected_indices != nullptr) {
             const int32_t* sel_row =
@@ -441,8 +496,9 @@ dual_branch_decode_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale,
                 cur_pos = s_idx_pos;
                 const int n_valid = s_nv;
                 if (n_valid == 0) break;
-                load_kv_tile_256<Split, KvFmt>(comp_cache, s_row_ids, n_valid, false, bt,
-                                               args.page_tokens, kv_hi, kv_lo);
+                load_kv_tile_256<Split, KvFmt, HasResTable>(comp_cache, s_row_ids, n_valid, false,
+                                                            bt, args.page_tokens, args.res_table,
+                                                            args.res_table_pages, kv_hi, kv_lo);
                 __syncthreads();
                 run_tile_mma<Split>(n_valid, sm_scale, q_hi, q_lo, kv_hi, kv_lo, s_part, p_tile,
                                     m_row, l_row, alpha_row, o_acc);
@@ -456,16 +512,15 @@ dual_branch_decode_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale,
                 const int n_valid = min(k_tile_kv, valid_comp - r0);
                 if (tid < n_valid) s_row_ids[tid] = r0 + tid;
                 __syncthreads();
-                load_kv_tile_256<Split, KvFmt>(comp_cache, s_row_ids, n_valid, false, bt,
-                                               args.page_tokens, kv_hi, kv_lo);
+                load_kv_tile_256<Split, KvFmt, HasResTable>(comp_cache, s_row_ids, n_valid, false,
+                                                            bt, args.page_tokens, args.res_table,
+                                                            args.res_table_pages, kv_hi, kv_lo);
                 __syncthreads();
                 run_tile_mma<Split>(n_valid, sm_scale, q_hi, q_lo, kv_hi, kv_lo, s_part, p_tile,
                                     m_row, l_row, alpha_row, o_acc);
             }
         }
     }
-
-    const int d_base = warp * 64;
     if constexpr (SplitK) {
         if (tid < k_head_grp && h0 + tid < args.q_heads) {
             const std::size_t ml_idx =
@@ -560,6 +615,13 @@ dual_branch_decode_reduce_kernel(DualBranchArgs args, YarnCoeff yc, int splits,
     const int tid = static_cast<int>(threadIdx.x);
 
     const std::size_t head_slot = static_cast<std::size_t>(tok) * args.q_heads + h;
+    if (args.batch_slot_ids != nullptr && __ldg(args.batch_slot_ids + tok) < 0) {
+        const int d = tid * 2;
+        auto* dst = static_cast<__nv_bfloat16*>(args.out_bf16) + head_slot * k_latent_dim;
+        dst[d] = __float2bfloat16_rn(0.0f);
+        dst[d + 1] = __float2bfloat16_rn(0.0f);
+        return;
+    }
     const float2* ml_row = ml_part + head_slot * splits;
     if (tid == 0) {
         float m_max = (args.attn_sink != nullptr) ? __ldg(args.attn_sink + h) : -CUDART_INF_F;
@@ -617,7 +679,7 @@ dual_branch_decode_reduce_kernel(DualBranchArgs args, YarnCoeff yc, int splits,
     dst[d + 1] = __float2bfloat16_rn(a1);
 }
 
-template <bool Split, LatentKvFormat KvFmt>
+template <bool Split, LatentKvFormat KvFmt, bool HasResTable>
 void launch_dual_branch(const DualBranchArgs& args, const YarnCoeff& yc, float sm_scale,
                         Stream stream) {
     const std::size_t smem = dual_branch_smem_bytes(Split);
@@ -625,7 +687,8 @@ void launch_dual_branch(const DualBranchArgs& args, const YarnCoeff& yc, float s
     const unsigned h_groups = static_cast<unsigned>((args.q_heads + k_head_grp - 1) / k_head_grp);
     if (splits > 1) {
         if constexpr (Split) {
-            kernels::set_dynamic_smem_once(dual_branch_decode_kernel<Split, KvFmt, true>, smem);
+            kernels::set_dynamic_smem_once(
+                dual_branch_decode_kernel<Split, KvFmt, true, HasResTable>, smem);
         }
         auto* o_part = static_cast<float*>(args.split_scratch);
         const std::size_t o_elems = static_cast<std::size_t>(args.batch) *
@@ -635,7 +698,7 @@ void launch_dual_branch(const DualBranchArgs& args, const YarnCoeff& yc, float s
         auto* ml_part = reinterpret_cast<float2*>(o_part + o_elems);
         const dim3 grid(static_cast<unsigned>(args.batch), h_groups,
                         static_cast<unsigned>(splits));
-        dual_branch_decode_kernel<Split, KvFmt, true>
+        dual_branch_decode_kernel<Split, KvFmt, true, HasResTable>
             <<<grid, 256, smem, stream>>>(args, yc, sm_scale, o_part, ml_part);
         CUDA_CHECK(cudaGetLastError());
         const dim3 rgrid(static_cast<unsigned>(args.batch), static_cast<unsigned>(args.q_heads));
@@ -645,12 +708,23 @@ void launch_dual_branch(const DualBranchArgs& args, const YarnCoeff& yc, float s
         return;
     }
     if constexpr (Split) {
-        kernels::set_dynamic_smem_once(dual_branch_decode_kernel<Split, KvFmt, false>, smem);
+        kernels::set_dynamic_smem_once(
+            dual_branch_decode_kernel<Split, KvFmt, false, HasResTable>, smem);
     }
     const dim3 grid(static_cast<unsigned>(args.batch), h_groups);
-    dual_branch_decode_kernel<Split, KvFmt, false>
+    dual_branch_decode_kernel<Split, KvFmt, false, HasResTable>
         <<<grid, 256, smem, stream>>>(args, yc, sm_scale, nullptr, nullptr);
     CUDA_CHECK(cudaGetLastError());
+}
+
+template <bool Split, LatentKvFormat KvFmt>
+void dispatch_dual_branch_res(const DualBranchArgs& args, const YarnCoeff& yc, float sm_scale,
+                              bool has_res, Stream stream) {
+    if (has_res) {
+        launch_dual_branch<Split, KvFmt, true>(args, yc, sm_scale, stream);
+    } else {
+        launch_dual_branch<Split, KvFmt, false>(args, yc, sm_scale, stream);
+    }
 }
 
 }  // namespace
@@ -710,21 +784,28 @@ void dual_branch_decode(const DualBranchArgs& args, Stream stream) {
                  "mla::dual_branch_decode: invalid shape");
     SEPPIA_CHECK(args.block_table == nullptr || args.page_tokens > 0,
                  "mla::dual_branch_decode: invalid page_tokens");
+    const bool has_res = (args.res_table != nullptr && args.block_table != nullptr);
+    SEPPIA_CHECK(!has_res || args.res_table_pages > 0,
+                 "mla::dual_branch_decode: invalid res_table_pages");
     const float sm_scale =
         args.softmax_scale > 0.0f ? args.softmax_scale : (1.0f / std::sqrt(static_cast<float>(args.head_dim)));
     const YarnCoeff yc = make_yarn_coeff(args.rope);
     const bool split = (args.precision == PrecisionMode::fp16_split);
     if (split) {
         if (args.kv_format == LatentKvFormat::fp16) {
-            launch_dual_branch<true, LatentKvFormat::fp16>(args, yc, sm_scale, stream);
+            dispatch_dual_branch_res<true, LatentKvFormat::fp16>(args, yc, sm_scale, has_res,
+                                                                 stream);
         } else {
-            launch_dual_branch<true, LatentKvFormat::fp8_fp4>(args, yc, sm_scale, stream);
+            dispatch_dual_branch_res<true, LatentKvFormat::fp8_fp4>(args, yc, sm_scale, has_res,
+                                                                    stream);
         }
     } else {
         if (args.kv_format == LatentKvFormat::fp16) {
-            launch_dual_branch<false, LatentKvFormat::fp16>(args, yc, sm_scale, stream);
+            dispatch_dual_branch_res<false, LatentKvFormat::fp16>(args, yc, sm_scale, has_res,
+                                                                  stream);
         } else {
-            launch_dual_branch<false, LatentKvFormat::fp8_fp4>(args, yc, sm_scale, stream);
+            dispatch_dual_branch_res<false, LatentKvFormat::fp8_fp4>(args, yc, sm_scale, has_res,
+                                                                     stream);
         }
     }
 }
