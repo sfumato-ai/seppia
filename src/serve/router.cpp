@@ -130,8 +130,8 @@ class SlotReadLease {
     }
 
     static SlotReadLease acquire_locked(const std::shared_ptr<ModelSlot>& slot,
-                                        bool ready_only) noexcept {
-        if (!slot || !slot->handle) return {};
+                                        bool ready_only, bool router_closing) noexcept {
+        if (router_closing || !slot || !slot->handle) return {};
         if (ready_only && slot->state != ModelState::ready) return {};
         if (!ready_only && slot->state != ModelState::ready &&
             slot->state != ModelState::draining) {
@@ -154,15 +154,16 @@ class SlotReadLease {
         if (!slot_) return;
         scheduler_.reset();
         handle_.reset();
-        bool notify = false;
-        std::shared_ptr<std::condition_variable> rcv;
+        bool notify_drain = false;
+        bool notify_router = false;
         {
             std::lock_guard lk(slot_->mu);
             if (slot_->read_refs > 0) --slot_->read_refs;
-            notify = (slot_->busy == 0 && slot_->read_refs == 0);
+            notify_drain = (slot_->read_refs == 0);
+            notify_router = (slot_->busy == 0 && slot_->read_refs == 0);
         }
-        if (notify) {
-            slot_->drain_cv.notify_all();
+        if (notify_drain) slot_->drain_cv.notify_all();
+        if (notify_router) {
             if (auto cv = slot_->router_cv.lock()) cv->notify_all();
         }
         slot_.reset();
@@ -436,7 +437,7 @@ bool ModelRouter::has_conflicting_pending_swap_locked(const ModelSlot& slot) con
         const auto it = by_id_.find(other_id);
         if (it == by_id_.end()) continue;
         const ModelSlot& other = *it->second;
-        if (other.state == ModelState::ready) continue;
+        if (other.state == ModelState::ready || other.state == ModelState::loading) continue;
         for (int dev : other.spec.device_indices) {
             if (std::find(slot.spec.device_indices.begin(), slot.spec.device_indices.end(), dev) !=
                 slot.spec.device_indices.end()) {
@@ -802,6 +803,7 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
         }
 
         bool committed_or_cleaned = false;
+        bool poison_error = true;
         struct AcquireRollback {
             ModelRouter& self;
             const std::shared_ptr<ModelSlot>& target;
@@ -809,6 +811,7 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
             std::shared_ptr<ModelHandle>& parked_handle;
             std::size_t& parked_reserved_bytes;
             bool& done;
+            bool& poison_error;
 
             ~AcquireRollback() noexcept {
                 if (done) return;
@@ -841,14 +844,15 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
                     target->handle.reset();
                     target->parked_bytes = 0;
                     target->state = ModelState::unloaded;
-                    if (!self.draining_ && !self.closing_ && !self.closed_) {
+                    if (poison_error && !self.draining_ && !self.closing_ && !self.closed_) {
                         target->last_error = "failed evicting victim model";
                         ++target->error_epoch;
                     }
                 }
                 self.router_cv_->notify_all();
             }
-        } rollback{*this, target, victims, parked_handle, parked_reserved_bytes, committed_or_cleaned};
+        } rollback{*this, target, victims, parked_handle, parked_reserved_bytes,
+                   committed_or_cleaned, poison_error};
 
         RouterResult evict_status{RouterError::none, {}};
         for (const auto& victim : victims) {
@@ -859,6 +863,11 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
             if (!evict_status.ok()) break;
         }
         if (!evict_status.ok()) {
+            if (evict_status.error == RouterError::queue_timeout ||
+                evict_status.error == RouterError::busy ||
+                evict_status.error == RouterError::server_draining) {
+                poison_error = false;
+            }
             return {{}, evict_status};
         }
 
@@ -1016,7 +1025,7 @@ std::vector<ModelSnapshot> ModelRouter::list() const {
         raw.reserve(catalog_.size());
         for (const auto& s : catalog_) {
             raw.push_back(RawSlot{s, s->state, s->parked_bytes,
-                                  SlotReadLease::acquire_locked(s, true)});
+                                  SlotReadLease::acquire_locked(s, true, closing_ || closed_)});
         }
     }
     std::vector<ModelSnapshot> out;
@@ -1060,7 +1069,7 @@ std::optional<MemoryMap> ModelRouter::memory_map(std::string_view id) const {
     {
         std::lock_guard lk(router_mu_);
         if (const auto s = find_slot_locked(id)) {
-            read_lease = SlotReadLease::acquire_locked(s, true);
+            read_lease = SlotReadLease::acquire_locked(s, true, closing_ || closed_);
         }
     }
     if (!read_lease || !read_lease.handle()->engine) return std::nullopt;
@@ -1648,7 +1657,9 @@ bool ModelRouter::cancel_request(std::string_view id, CancelReason reason) {
         std::lock_guard lk(router_mu_);
         leases.reserve(catalog_.size());
         for (const auto& s : catalog_) {
-            if (auto rl = SlotReadLease::acquire_locked(s, false)) leases.push_back(std::move(rl));
+            if (auto rl = SlotReadLease::acquire_locked(s, false, closing_ || closed_)) {
+                leases.push_back(std::move(rl));
+            }
         }
     }
     for (const auto& rl : leases) {
@@ -1663,7 +1674,9 @@ std::vector<JobSnapshot> ModelRouter::in_flight_requests() const {
         std::lock_guard lk(router_mu_);
         leases.reserve(catalog_.size());
         for (const auto& s : catalog_) {
-            if (auto rl = SlotReadLease::acquire_locked(s, false)) leases.push_back(std::move(rl));
+            if (auto rl = SlotReadLease::acquire_locked(s, false, closing_ || closed_)) {
+                leases.push_back(std::move(rl));
+            }
         }
     }
     std::vector<JobSnapshot> out;
@@ -1686,7 +1699,7 @@ void ModelRouter::set_max_queue(int max_queue) noexcept {
         SlotReadLease rl;
         {
             std::lock_guard lk(router_mu_);
-            rl = SlotReadLease::acquire_locked(catalog_[i], false);
+            rl = SlotReadLease::acquire_locked(catalog_[i], false, closing_ || closed_);
         }
         if (rl && rl.scheduler()) rl.scheduler()->set_max_queue(clamped);
     }
@@ -1821,13 +1834,18 @@ void ModelRouter::close() noexcept {
 
     const std::size_t n = catalog_.size();
     for (std::size_t i = 0; i < n; ++i) {
+        std::shared_ptr<ModelSlot> slot;
         std::shared_ptr<ModelHandle> h;
         {
             std::lock_guard lk(router_mu_);
-            const auto& s = catalog_[i];
-            h = std::move(s->handle);
-            s->parked_bytes = 0;
-            s->state = ModelState::unloaded;
+            slot = catalog_[i];
+            h = std::move(slot->handle);
+            slot->parked_bytes = 0;
+            slot->state = ModelState::unloaded;
+        }
+        if (slot) {
+            std::unique_lock slk(slot->mu);
+            slot->drain_cv.wait(slk, [&] { return slot->read_refs == 0; });
         }
         if (h) {
             std::shared_ptr<Scheduler> sc = h->scheduler;

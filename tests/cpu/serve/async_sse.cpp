@@ -460,14 +460,14 @@ class LatchEngine final : public Engine {
         const Prompt&, int, const Sampling&, std::span<const int32_t>,
         const std::function<bool(std::span<const int32_t>)>&, CancelToken)>;
 
-    LatchEngine(std::string id, int slots, GenerateFn fn)
-        : id_(std::move(id)), max_slots_(slots), fn_(std::move(fn)) {}
+    LatchEngine(std::string id, int slots, GenerateFn fn, bool vision = false)
+        : id_(std::move(id)), max_slots_(slots), fn_(std::move(fn)), has_vision_(vision) {}
 
     std::string_view model_id() const noexcept override { return id_; }
     int max_ctx_tokens() const noexcept override { return 4096; }
     int max_batch() const noexcept override { return max_slots_; }
     int max_batch_slots() const noexcept override { return max_slots_; }
-    bool has_vision() const noexcept override { return false; }
+    bool has_vision() const noexcept override { return has_vision_; }
     LiveStats live_stats() const override {
         LiveStats st{};
         st.model_id = id_;
@@ -490,6 +490,7 @@ class LatchEngine final : public Engine {
     std::string id_;
     int max_slots_ = 1;
     GenerateFn fn_;
+    bool has_vision_ = false;
 };
 
 void test_single_shard_stop_sequence_teardown_latch() {
@@ -1062,6 +1063,9 @@ void test_f4d_abort_backpressure_keepalive_sync_drain_and_metrics() {
                 CancelToken cancel) -> GenerateStats {
                 int emitted = 0;
                 for (int i = 0; i < 600 && !cancel.is_requested(); ++i) {
+                    if (i > 0 && (i % 128) == 0) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
                     const int32_t t = tok_a[0];
                     if (!on_tokens(std::span<const int32_t>(&t, 1))) break;
                     ++emitted;
@@ -1298,6 +1302,144 @@ void test_f4d_abort_backpressure_keepalive_sync_drain_and_metrics() {
 
         for (auto& s : clients) rst_close_socket(s);
         release_factory_p.set_value();
+        server.stop();
+    }
+
+    {
+        const std::vector<int32_t> holdback_burst = fmt.tokenizer().encode(
+            "</think><tool_call>\n<function=search>\n<parameter=query>"
+            "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi "
+            "rho sigma tau upsilon phi chi psi omega</parameter>\n</function>\n</tool_call>",
+            true);
+        const std::vector<int32_t> eos_toks = fmt.tokenizer().encode("<|im_end|>", true);
+        SEPPIA_TEST_CHECK(holdback_burst.size() > 24);
+        SEPPIA_TEST_CHECK(!eos_toks.empty());
+
+        std::promise<void> tool_chunk_seen_p;
+        auto tool_chunk_seen_f = tool_chunk_seen_p.get_future();
+        LatchEngine eng(
+            "sse-holdback", 1,
+            [&](const Prompt& prompt, int, const Sampling&, std::span<const int32_t>,
+                const std::function<bool(std::span<const int32_t>)>& on_tokens,
+                CancelToken cancel) -> GenerateStats {
+                (void)on_tokens(holdback_burst);
+                (void)tool_chunk_seen_f.wait_for(std::chrono::seconds(5));
+                if (!cancel.is_requested()) (void)on_tokens(eos_toks);
+                GenerateStats st{};
+                st.prompt_tokens = static_cast<int>(prompt.ids.size());
+                st.generated_tokens =
+                    static_cast<int>(holdback_burst.size() + eos_toks.size());
+                st.finish = FinishReason::stop;
+                return st;
+            });
+
+        serve::ServerOptions opts;
+        opts.model_id = "sse-holdback";
+        opts.http.reactor_shards = 1;
+        auto router = test::make_single_model_router(eng, fmt, opts);
+        serve::Server server(*router, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+
+        const Json req_json = {
+            {"model", "sse-holdback"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "search"}}})},
+            {"tools",
+             Json::array({{{"type", "function"},
+                           {"function",
+                            {{"name", "search"},
+                             {"parameters",
+                              {{"type", "object"},
+                               {"properties", {{"query", {{"type", "string"}}}}}}}}}}})},
+            {"stream", true},
+            {"max_tokens", 128},
+        };
+        const std::string body = req_json.dump();
+        const std::string http_req =
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+
+        test::SocketGuard sock(test::connect_raw(server.port()));
+        test::send_all(sock.fd, http_req);
+
+        std::string stream_buf;
+        char rbuf[4096];
+        bool saw_tool_call = false;
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < dl) {
+            const auto n = ::recv(sock.fd, rbuf, static_cast<int>(sizeof(rbuf)), 0);
+            if (n <= 0) break;
+            stream_buf.append(rbuf, static_cast<std::size_t>(n));
+            if (!saw_tool_call && stream_buf.find("\"tool_calls\"") != std::string::npos) {
+                saw_tool_call = true;
+                tool_chunk_seen_p.set_value();
+            }
+        }
+        if (!saw_tool_call) tool_chunk_seen_p.set_value();
+        SEPPIA_TEST_CHECK(saw_tool_call);
+        SEPPIA_TEST_CHECK(stream_buf.find("[DONE]") != std::string::npos);
+        server.stop();
+    }
+
+    {
+        std::string captured_prompt;
+        const std::vector<int32_t> ok_toks = fmt.tokenizer().encode("</think>ok<|im_end|>", true);
+        LatchEngine eng(
+            "tool-url-no-ssrf", 1,
+            [&](const Prompt& prompt, int, const Sampling&, std::span<const int32_t>,
+                const std::function<bool(std::span<const int32_t>)>& on_tokens,
+                CancelToken) -> GenerateStats {
+                captured_prompt = fmt.tokenizer().decode(prompt.ids);
+                (void)on_tokens(ok_toks);
+                GenerateStats st{};
+                st.prompt_tokens = static_cast<int>(prompt.ids.size());
+                st.generated_tokens = static_cast<int>(ok_toks.size());
+                st.finish = FinishReason::stop;
+                return st;
+            },
+            true);
+
+        serve::ServerOptions opts;
+        opts.model_id = "tool-url-no-ssrf";
+        opts.images.enabled = true;
+        opts.images.allow_remote_urls = true;
+        opts.images.fetch_total_timeout_ms = 500;
+        auto router = test::make_single_model_router(eng, fmt, opts);
+        serve::Server server(*router, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_read_timeout(5, 0);
+        const Json anth_req = {
+            {"model", "tool-url-no-ssrf"},
+            {"max_tokens", 16},
+            {"messages",
+             Json::array({
+                 {{"role", "user"}, {"content", "check url"}},
+                 {{"role", "assistant"},
+                  {"content",
+                   Json::array({{{"type", "tool_use"},
+                                 {"id", "toolu_01"},
+                                 {"name", "web_fetch"},
+                                 {"input",
+                                  {{"url", "https://example.com"},
+                                   {"private_url", "https://127.0.0.1:1/must-not-fetch"}}}}})}},
+                 {{"role", "user"},
+                  {"content",
+                   Json::array({{{"type", "tool_result"},
+                                 {"tool_use_id", "toolu_01"},
+                                 {"content", "done"}}})}},
+             })},
+        };
+        const auto res = test::post_json(cli, "/v1/messages", anth_req, 200);
+        SEPPIA_TEST_CHECK(res.contains("content"));
+        SEPPIA_TEST_CHECK(captured_prompt.find("https://example.com") != std::string::npos);
+        SEPPIA_TEST_CHECK(captured_prompt.find("https://127.0.0.1:1/must-not-fetch") !=
+                          std::string::npos);
+        SEPPIA_TEST_CHECK(captured_prompt.find("data:application/octet-stream;base64,") ==
+                          std::string::npos);
         server.stop();
     }
 }

@@ -123,10 +123,15 @@ class ChatService {
     struct ActiveGuard;
     struct JobKeepalive;
     struct PendingSwapEntry;
-    struct SwapPool;
-    struct SyncDrainPool;
-    struct MediaFetchPool;
+    struct WorkPool;
     struct JobSession;
+
+    void enqueue_protocol_work(WorkPool& pool, std::string_view busy_msg, bool prefetch_media,
+                               HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
+                               std::string req_id, TraceContext trace,
+                               std::vector<std::pair<std::string, std::string>> base_headers,
+                               std::string_view presented_api_key, Json body,
+                               std::string target_model, std::shared_ptr<ActiveGuard> active_guard);
 
     void register_job_protocol(const std::string& job_id, ApiProtocol protocol);
     void unregister_job_protocol(const std::string& job_id);
@@ -184,9 +189,9 @@ class ChatService {
     mutable std::mutex pending_mu_;
     std::vector<std::shared_ptr<PendingSwapEntry>> pending_swaps_;
     ImageCache image_cache_;
-    std::unique_ptr<SwapPool> swap_pool_;
-    std::unique_ptr<SyncDrainPool> sync_drain_pool_;
-    std::unique_ptr<MediaFetchPool> media_pool_;
+    std::unique_ptr<WorkPool> swap_pool_;
+    std::unique_ptr<WorkPool> sync_drain_pool_;
+    std::unique_ptr<WorkPool> media_pool_;
 };
 
 HttpResponse make_json_response(int status, const Json& body,

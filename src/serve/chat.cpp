@@ -68,65 +68,85 @@ std::string encode_base64(std::span<const uint8_t> data) {
     return out;
 }
 
-void collect_remote_https_urls(Json& node, std::vector<Json*>& out, std::size_t limit, int depth) {
-    if (depth > 32 || out.size() >= limit) return;
+template <class JsonT, class Callback>
+bool visit_remote_https_image_urls(JsonT& node, Callback&& fn, int depth = 0) {
+    if (depth > 32) return true;
     if (node.is_array()) {
-        for (Json& elem : node) {
-            collect_remote_https_urls(elem, out, limit, depth + 1);
-            if (out.size() >= limit) return;
+        for (auto& elem : node) {
+            if (!visit_remote_https_image_urls(elem, fn, depth + 1)) return false;
         }
-        return;
+        return true;
     }
-    if (!node.is_object()) return;
-    for (auto it = node.begin(); it != node.end(); ++it) {
-        const std::string& k = it.key();
-        Json& val = it.value();
-        if ((k == "url" || k == "image_url") && val.is_string()) {
-            const std::string& s = val.get_ref<const std::string&>();
-            if (parse::starts_with_icase(s, "https://")) {
-                out.push_back(&val);
-                if (out.size() >= limit) return;
+    if (!node.is_object()) return true;
+
+    if (const auto type_it = node.find("type"); type_it != node.end() && type_it->is_string()) {
+        const std::string& type = type_it->template get_ref<const std::string&>();
+        if (type == "image_url" || type == "input_image") {
+            if (const auto iu = node.find("image_url"); iu != node.end()) {
+                if (iu->is_string()) {
+                    if (parse::starts_with_icase(iu->template get_ref<const std::string&>(),
+                                                 "https://")) {
+                        return fn(*iu);
+                    }
+                } else if (iu->is_object()) {
+                    if (const auto u = iu->find("url");
+                        u != iu->end() && u->is_string() &&
+                        parse::starts_with_icase(u->template get_ref<const std::string&>(),
+                                                 "https://")) {
+                        return fn(*u);
+                    }
+                }
             }
-        } else if (val.is_object() || val.is_array()) {
-            collect_remote_https_urls(val, out, limit, depth + 1);
-            if (out.size() >= limit) return;
+            return true;
+        }
+        if (type == "image") {
+            if (const auto src = node.find("source"); src != node.end() && src->is_object()) {
+                const auto st = src->find("type");
+                const auto u = src->find("url");
+                if (st != src->end() && st->is_string() &&
+                    st->template get_ref<const std::string&>() == "url" &&
+                    u != src->end() && u->is_string() &&
+                    parse::starts_with_icase(u->template get_ref<const std::string&>(),
+                                             "https://")) {
+                    return fn(*u);
+                }
+            }
+            return true;
+        }
+        if (type == "tool_use" || type == "function_call") return true;
+    }
+
+    for (auto it = node.begin(); it != node.end(); ++it) {
+        auto& val = it.value();
+        if (val.is_object() || val.is_array()) {
+            if (!visit_remote_https_image_urls(val, fn, depth + 1)) return false;
         }
     }
+    return true;
 }
 
-bool has_remote_https_in_node(const Json& node, int depth) {
-    if (depth > 32) return false;
-    if (node.is_array()) {
-        for (const Json& elem : node) {
-            if (has_remote_https_in_node(elem, depth + 1)) return true;
-        }
-        return false;
-    }
-    if (!node.is_object()) return false;
-    for (auto it = node.begin(); it != node.end(); ++it) {
-        const std::string& k = it.key();
-        const Json& val = it.value();
-        if ((k == "url" || k == "image_url") && val.is_string()) {
-            if (parse::starts_with_icase(val.get_ref<const std::string&>(), "https://")) {
-                return true;
-            }
-        } else if (val.is_object() || val.is_array()) {
-            if (has_remote_https_in_node(val, depth + 1)) return true;
-        }
-    }
-    return false;
+void collect_remote_https_urls(Json& node, std::vector<Json*>& out, std::size_t limit) {
+    visit_remote_https_image_urls(node, [&](Json& slot) {
+        if (out.size() < limit) out.push_back(&slot);
+        return out.size() < limit;
+    });
 }
 
 bool has_remote_https_image_url(const Json& body) {
-    if (const auto it = body.find("messages");
-        it != body.end() && has_remote_https_in_node(*it, 0)) {
-        return true;
+    bool found = false;
+    auto check = [&](const Json&) {
+        found = true;
+        return false;
+    };
+    if (const auto it = body.find("messages"); it != body.end()) {
+        visit_remote_https_image_urls(*it, check);
     }
-    if (const auto it = body.find("input");
-        it != body.end() && has_remote_https_in_node(*it, 0)) {
-        return true;
+    if (!found) {
+        if (const auto it = body.find("input"); it != body.end()) {
+            visit_remote_https_image_urls(*it, check);
+        }
     }
-    return false;
+    return found;
 }
 
 bool prefetch_remote_images_pre_lease(Json& body, const ImageOptions& opts, CancelToken cancel,
@@ -135,10 +155,10 @@ bool prefetch_remote_images_pre_lease(Json& body, const ImageOptions& opts, Canc
         static_cast<std::size_t>(std::max(1, opts.max_images));
     std::vector<Json*> targets;
     if (const auto it = body.find("messages"); it != body.end()) {
-        collect_remote_https_urls(*it, targets, max_imgs + 1, 0);
+        collect_remote_https_urls(*it, targets, max_imgs + 1);
     }
     if (const auto it = body.find("input"); it != body.end()) {
-        collect_remote_https_urls(*it, targets, max_imgs + 1, 0);
+        collect_remote_https_urls(*it, targets, max_imgs + 1);
     }
     if (targets.empty()) return true;
     if (targets.size() > max_imgs) return true;
@@ -161,10 +181,7 @@ bool prefetch_remote_images_pre_lease(Json& body, const ImageOptions& opts, Canc
         try {
             url::FetchResult fetched = url::fetch(slot->get_ref<const std::string&>(), fopts);
             if (cancel.is_requested()) return false;
-            const std::string mime =
-                fetched.content_type.empty() ? std::string("application/octet-stream")
-                                             : fetched.content_type.substr(0, fetched.content_type.find(';'));
-            *slot = "data:" + mime + ";base64," + encode_base64(fetched.body);
+            *slot = "data:application/octet-stream;base64," + encode_base64(fetched.body);
         } catch (const std::exception& e) {
             if (cancel.is_requested()) return false;
             if (!log::is_zdr()) {
@@ -473,19 +490,20 @@ struct ChatService::PendingSwapEntry {
     std::function<void()> cancel_queued;
 };
 
-struct ChatService::SwapPool {
+struct ChatService::WorkPool {
     struct Task {
         uint64_t id = 0;
         std::function<void()> fn;
     };
 
-    explicit SwapPool(int num_threads, std::size_t max_pending_in = k_max_swap_queue)
-        : max_pending(std::max<std::size_t>(1, max_pending_in)) {
+    WorkPool(int num_threads, std::string_view label_in,
+             std::size_t max_pending_in = std::numeric_limits<std::size_t>::max())
+        : label(label_in), max_pending(std::max<std::size_t>(1, max_pending_in)) {
         const int n = std::max(1, num_threads);
         threads.reserve(static_cast<std::size_t>(n));
         for (int i = 0; i < n; ++i) threads.emplace_back([this] { worker(); });
     }
-    ~SwapPool() noexcept { stop(); }
+    ~WorkPool() noexcept { stop(); }
 
     uint64_t alloc_id() noexcept {
         return next_id.fetch_add(1, std::memory_order_relaxed);
@@ -500,6 +518,8 @@ struct ChatService::SwapPool {
         cv.notify_one();
         return true;
     }
+
+    bool submit(std::function<void()> fn) { return submit(0, std::move(fn)); }
 
     bool cancel_queued(uint64_t id) noexcept {
         std::function<void()> dropped;
@@ -548,13 +568,14 @@ struct ChatService::SwapPool {
             try {
                 if (fn) fn();
             } catch (const std::exception& e) {
-                if (!log::is_zdr()) log::error(std::string("swap worker error: ") + e.what());
+                if (!log::is_zdr()) log::error(label + " worker error: " + e.what());
             } catch (...) {
-                if (!log::is_zdr()) log::error("swap worker error: unknown exception");
+                if (!log::is_zdr()) log::error(label + " worker error: unknown exception");
             }
         }
     }
 
+    const std::string label;
     const std::size_t max_pending;
     std::atomic<uint64_t> next_id{1};
     std::mutex stop_mu;
@@ -563,78 +584,6 @@ struct ChatService::SwapPool {
     std::deque<Task> tasks;
     bool stopping = false;
     std::vector<std::thread> threads;
-};
-
-struct ChatService::SyncDrainPool {
-    explicit SyncDrainPool(int num_threads) {
-        const int n = std::max(1, num_threads);
-        threads.reserve(static_cast<std::size_t>(n));
-        for (int i = 0; i < n; ++i) threads.emplace_back([this] { worker(); });
-    }
-    ~SyncDrainPool() noexcept { stop(); }
-
-    bool submit(std::function<void()> fn) {
-        {
-            std::lock_guard lk(mu);
-            if (stopping) return false;
-            tasks.push_back(std::move(fn));
-        }
-        cv.notify_one();
-        return true;
-    }
-
-    void stop() noexcept {
-        std::deque<std::function<void()>> dropped;
-        {
-            std::lock_guard lk(mu);
-            if (stopping) return;
-            stopping = true;
-            dropped.swap(tasks);
-        }
-        dropped.clear();
-        cv.notify_all();
-        for (std::thread& t : threads) {
-            if (t.joinable()) t.join();
-        }
-        threads.clear();
-    }
-
-    void worker() {
-        for (;;) {
-            std::function<void()> fn;
-            {
-                std::unique_lock lk(mu);
-                cv.wait(lk, [&] { return stopping || !tasks.empty(); });
-                if (stopping) return;
-                fn = std::move(tasks.front());
-                tasks.pop_front();
-            }
-            try {
-                if (fn) fn();
-            } catch (const std::exception& e) {
-                if (!log::is_zdr()) log::error(std::string("sync drain worker error: ") + e.what());
-            } catch (...) {
-                if (!log::is_zdr()) log::error("sync drain worker error: unknown exception");
-            }
-        }
-    }
-
-    std::mutex stop_mu;
-    std::mutex mu;
-    std::condition_variable cv;
-    std::deque<std::function<void()>> tasks;
-    bool stopping = false;
-    std::vector<std::thread> threads;
-};
-
-struct ChatService::MediaFetchPool {
-    SwapPool pool;
-    explicit MediaFetchPool(int num_threads, std::size_t max_pending = k_max_media_queue)
-        : pool(num_threads, max_pending) {}
-    uint64_t alloc_id() noexcept { return pool.alloc_id(); }
-    bool submit(uint64_t id, std::function<void()> fn) { return pool.submit(id, std::move(fn)); }
-    bool cancel_queued(uint64_t id) noexcept { return pool.cancel_queued(id); }
-    void stop() noexcept { pool.stop(); }
 };
 
 ChatService::ChatService(ModelRouter& router, Metrics& metrics, ServerOptions options,
@@ -655,11 +604,12 @@ ChatService::ChatService(ModelRouter& router, Metrics& metrics, ServerOptions op
           thinking_loop_note_(std::move(options.thinking_loop_note)), zdr_(options.zdr),
           cache_isolation_(options.cache_isolation),
           image_cache_(ImageCacheConfig{.enabled = !options.zdr}),
-          swap_pool_(std::make_unique<SwapPool>(
-              4, std::max<std::size_t>(k_max_swap_queue,
-                                       static_cast<std::size_t>(std::max(1, options.max_queue)) * 4))),
-          sync_drain_pool_(std::make_unique<SyncDrainPool>(2)),
-          media_pool_(std::make_unique<MediaFetchPool>(4, k_max_media_queue)) {
+          swap_pool_(std::make_unique<WorkPool>(
+              4, "swap",
+              std::max<std::size_t>(k_max_swap_queue,
+                                    static_cast<std::size_t>(std::max(1, options.max_queue)) * 4))),
+          sync_drain_pool_(std::make_unique<WorkPool>(2, "sync drain")),
+          media_pool_(std::make_unique<WorkPool>(4, "media fetch", k_max_media_queue)) {
     if (thinking_max_tokens_ < 0) {
         throw std::invalid_argument("thinking_max_tokens must be >= 0");
     }
@@ -691,10 +641,18 @@ void ChatService::close() noexcept {
     if (media_pool_) media_pool_->stop();
     if (swap_pool_) swap_pool_->stop();
     if (sync_drain_pool_) sync_drain_pool_->stop();
+    std::vector<std::shared_ptr<PendingSwapEntry>> dropped_entries;
+    std::vector<std::function<void()>> dropped_cancels;
     {
         std::lock_guard lk(pending_mu_);
-        pending_swaps_.clear();
+        dropped_entries.swap(pending_swaps_);
+        dropped_cancels.reserve(dropped_entries.size());
+        for (const auto& e : dropped_entries) {
+            if (e) dropped_cancels.push_back(std::move(e->cancel_queued));
+        }
     }
+    dropped_cancels.clear();
+    dropped_entries.clear();
 }
 
 void ChatService::wait_drained(double timeout_s) noexcept {
@@ -730,9 +688,14 @@ void ChatService::register_pending_swap(const std::shared_ptr<PendingSwapEntry>&
 
 void ChatService::unregister_pending_swap(const std::shared_ptr<PendingSwapEntry>& entry) noexcept {
     if (!entry) return;
-    std::lock_guard lk(pending_mu_);
-    pending_swaps_.erase(std::remove(pending_swaps_.begin(), pending_swaps_.end(), entry),
-                         pending_swaps_.end());
+    std::function<void()> dropped;
+    {
+        std::lock_guard lk(pending_mu_);
+        pending_swaps_.erase(std::remove(pending_swaps_.begin(), pending_swaps_.end(), entry),
+                             pending_swaps_.end());
+        dropped = std::move(entry->cancel_queued);
+    }
+    dropped = nullptr;
 }
 
 std::vector<JobSnapshot> ChatService::pending_in_flight_requests() const {
@@ -764,20 +727,22 @@ std::vector<JobSnapshot> ChatService::pending_in_flight_requests() const {
 bool ChatService::cancel_pending_request(std::string_view id, CancelReason reason) {
     if (id.empty()) return false;
     std::shared_ptr<PendingSwapEntry> match;
+    std::function<void()> cancel_fn;
     {
         std::lock_guard lk(pending_mu_);
         for (const auto& e : pending_swaps_) {
             if (e && e->request_id == id) {
                 match = e;
+                cancel_fn = e->cancel_queued;
                 break;
             }
         }
     }
     if (!match) return false;
     trigger_cancel_reason(match->cancel_reason, reason);
-    if (match->cancel_queued) {
+    if (cancel_fn) {
         try {
-            match->cancel_queued();
+            cancel_fn();
         } catch (...) {
         }
     }
@@ -1005,6 +970,7 @@ void ChatService::handle_count_tokens(
         has_remote_https_image_url(chat_body);
 
     auto active_guard = std::make_shared<ActiveGuard>(this);
+    auto fail_headers = base_headers;
     auto run_with = [this, chat_body = std::move(chat_body), target_model = std::move(target_model),
                      handle = std::move(handle), base_headers = std::move(base_headers),
                      active_guard = std::move(active_guard),
@@ -1097,8 +1063,9 @@ void ChatService::handle_count_tokens(
                 (*task_runner)(ModelLease{}, std::move(cancel_reason));
             })) {
             metrics_.record_rejection(503, RejectReason::server_busy);
+            fail_headers.emplace_back("Retry-After", "1");
             send_protocol_error(handle, ApiProtocol::anthropic_messages, 503,
-                                "server busy: media fetch queue is full", {});
+                                "server busy: media fetch queue is full", std::move(fail_headers));
         }
         return;
     }
@@ -1111,8 +1078,9 @@ void ChatService::handle_count_tokens(
     if (ready_acq.status.error != RouterError::busy) {
         const auto rm = map_router_err(ready_acq.status.error);
         metrics_.record_rejection(rm.status, rm.reason);
+        if (rm.status == 503) fail_headers.emplace_back("Retry-After", "1");
         send_protocol_error(handle, ApiProtocol::anthropic_messages, rm.status,
-                            ready_acq.status.detail, {});
+                            ready_acq.status.detail, std::move(fail_headers));
         return;
     }
 
@@ -1124,8 +1092,9 @@ void ChatService::handle_count_tokens(
             (*task_runner)(ModelLease{}, std::move(cancel_reason));
         })) {
         metrics_.record_rejection(503, RejectReason::server_busy);
+        fail_headers.emplace_back("Retry-After", "1");
         send_protocol_error(handle, ApiProtocol::anthropic_messages, 503,
-                            "server busy: swap queue is full", {});
+                            "server busy: swap queue is full", std::move(fail_headers));
     }
 }
 
@@ -1161,6 +1130,75 @@ bool ChatService::validate_protocol_cheap(
                             std::move(base_headers));
     }
     return false;
+}
+
+void ChatService::enqueue_protocol_work(
+    WorkPool& pool, std::string_view busy_msg, bool prefetch_media, HttpRequest req,
+    AsyncResponseHandle handle, ApiProtocol protocol, std::string req_id, TraceContext trace,
+    std::vector<std::pair<std::string, std::string>> base_headers,
+    std::string_view presented_api_key, Json body, std::string target_model,
+    std::shared_ptr<ActiveGuard> active_guard) {
+    const uint64_t tid = pool.alloc_id();
+    auto entry = std::make_shared<PendingSwapEntry>();
+    entry->task_id = tid;
+    entry->request_id = req_id;
+    entry->trace_id = trace_id_hex(trace);
+    entry->model_id = target_model;
+    entry->protocol = std::string(protocol_name(protocol));
+    std::weak_ptr<PendingSwapEntry> weak_entry(entry);
+    auto cancel_fn = [this, &pool, tid, weak_entry] {
+        if (pool.cancel_queued(tid)) {
+            if (auto locked = weak_entry.lock()) unregister_pending_swap(locked);
+        }
+    };
+    entry->cancel_queued = cancel_fn;
+    entry->cancel_reason = attach_disconnect_cancel(handle, std::move(cancel_fn));
+    register_pending_swap(entry);
+
+    auto fail_headers = base_headers;
+    std::string api_key_copy(presented_api_key);
+    const bool submitted = pool.submit(
+        tid, [this, prefetch_media, req = std::move(req), handle, protocol,
+              req_id = std::move(req_id), trace, base_headers = std::move(base_headers),
+              api_key_copy = std::move(api_key_copy), body = std::move(body),
+              target_model = std::move(target_model), active_guard = std::move(active_guard),
+              entry]() mutable {
+            struct UnregGuard {
+                ChatService* svc;
+                std::shared_ptr<PendingSwapEntry> e;
+                ~UnregGuard() noexcept { svc->unregister_pending_swap(e); }
+            } unreg{this, entry};
+            if (handle.is_closed() || entry->cancel_reason->load(std::memory_order_acquire) != 0) {
+                return;
+            }
+            if (prefetch_media) {
+                const auto snap = router_.find(target_model);
+                const bool skip_fetch = snap.has_value() && snap->state == ModelState::ready &&
+                                        !snap->has_vision;
+                if (!skip_fetch) {
+                    std::string fetch_err;
+                    const CancelToken cancel{entry->cancel_reason.get()};
+                    if (!prefetch_remote_images_pre_lease(body, image_options_, cancel,
+                                                          fetch_err)) {
+                        if (handle.is_closed() || cancel.is_requested()) return;
+                        metrics_.record_rejection(400, RejectReason::bad_request);
+                        send_protocol_error(handle, protocol, 400, fetch_err,
+                                            std::move(base_headers), "messages");
+                        return;
+                    }
+                }
+            }
+            execute_protocol(std::move(req), std::move(handle), protocol, std::move(req_id), trace,
+                             std::move(base_headers), api_key_copy, std::move(body),
+                             std::move(target_model), std::move(active_guard), ModelLease{},
+                             entry->cancel_reason);
+        });
+    if (!submitted) {
+        unregister_pending_swap(entry);
+        metrics_.record_rejection(503, RejectReason::server_busy);
+        fail_headers.emplace_back("Retry-After", "1");
+        send_protocol_error(handle, protocol, 503, std::string(busy_msg), std::move(fail_headers));
+    }
 }
 
 void ChatService::handle_protocol(HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
@@ -1210,62 +1248,10 @@ void ChatService::handle_protocol(HttpRequest req, AsyncResponseHandle handle, A
     auto active_guard = std::make_shared<ActiveGuard>(this);
 
     if (needs_remote_fetch) {
-        const uint64_t tid = media_pool_->alloc_id();
-        auto entry = std::make_shared<PendingSwapEntry>();
-        entry->task_id = tid;
-        entry->request_id = req_id;
-        entry->trace_id = trace_id_hex(trace);
-        entry->model_id = target_model;
-        entry->protocol = std::string(protocol_name(protocol));
-        entry->cancel_queued = [this, tid, entry] {
-            if (media_pool_->cancel_queued(tid)) unregister_pending_swap(entry);
-        };
-        entry->cancel_reason = attach_disconnect_cancel(handle, [this, tid, entry] {
-            if (media_pool_->cancel_queued(tid)) unregister_pending_swap(entry);
-        });
-        register_pending_swap(entry);
-        auto fail_headers = base_headers;
-        std::string api_key_copy(presented_api_key);
-        const bool ok = media_pool_->submit(
-            tid, [this, req = std::move(req), handle, protocol, req_id = std::move(req_id), trace,
-                  base_headers = std::move(base_headers), api_key_copy = std::move(api_key_copy),
-                  body = std::move(body), target_model = std::move(target_model),
-                  active_guard = std::move(active_guard), entry]() mutable {
-                struct UnregGuard {
-                    ChatService* svc;
-                    std::shared_ptr<PendingSwapEntry> e;
-                    ~UnregGuard() noexcept { svc->unregister_pending_swap(e); }
-                } unreg{this, entry};
-                if (handle.is_closed() || entry->cancel_reason->load(std::memory_order_acquire) != 0) {
-                    return;
-                }
-                const auto snap = router_.find(target_model);
-                const bool skip_fetch = snap.has_value() && snap->state == ModelState::ready &&
-                                        !snap->has_vision;
-                if (!skip_fetch) {
-                    std::string fetch_err;
-                    const CancelToken cancel{entry->cancel_reason.get()};
-                    if (!prefetch_remote_images_pre_lease(body, image_options_, cancel,
-                                                          fetch_err)) {
-                        if (handle.is_closed() || cancel.is_requested()) return;
-                        metrics_.record_rejection(400, RejectReason::bad_request);
-                        send_protocol_error(handle, protocol, 400, fetch_err,
-                                            std::move(base_headers), "messages");
-                        return;
-                    }
-                }
-                execute_protocol(std::move(req), std::move(handle), protocol, std::move(req_id),
-                                 trace, std::move(base_headers), api_key_copy, std::move(body),
-                                 std::move(target_model), std::move(active_guard), ModelLease{},
-                                 entry->cancel_reason);
-            });
-        if (!ok) {
-            unregister_pending_swap(entry);
-            metrics_.record_rejection(503, RejectReason::server_busy);
-            fail_headers.emplace_back("Retry-After", "1");
-            send_protocol_error(handle, protocol, 503, "server busy: media fetch queue is full",
-                                std::move(fail_headers));
-        }
+        enqueue_protocol_work(*media_pool_, "server busy: media fetch queue is full", true,
+                              std::move(req), std::move(handle), protocol, std::move(req_id), trace,
+                              std::move(base_headers), presented_api_key, std::move(body),
+                              std::move(target_model), std::move(active_guard));
         return;
     }
 
@@ -1286,48 +1272,10 @@ void ChatService::handle_protocol(HttpRequest req, AsyncResponseHandle handle, A
         return;
     }
 
-    const uint64_t tid = swap_pool_->alloc_id();
-    auto entry = std::make_shared<PendingSwapEntry>();
-    entry->task_id = tid;
-    entry->request_id = req_id;
-    entry->trace_id = trace_id_hex(trace);
-    entry->model_id = target_model;
-    entry->protocol = std::string(protocol_name(protocol));
-    entry->cancel_queued = [this, tid, entry] {
-        if (swap_pool_->cancel_queued(tid)) unregister_pending_swap(entry);
-    };
-    entry->cancel_reason = attach_disconnect_cancel(handle, [this, tid, entry] {
-        if (swap_pool_->cancel_queued(tid)) unregister_pending_swap(entry);
-    });
-    register_pending_swap(entry);
-
-    auto fail_headers = base_headers;
-    std::string api_key_copy(presented_api_key);
-    const bool submitted = swap_pool_->submit(
-        tid, [this, req = std::move(req), handle, protocol, req_id = std::move(req_id), trace,
-              base_headers = std::move(base_headers), api_key_copy = std::move(api_key_copy),
-              body = std::move(body), target_model = std::move(target_model),
-              active_guard = std::move(active_guard), entry]() mutable {
-            struct UnregGuard {
-                ChatService* svc;
-                std::shared_ptr<PendingSwapEntry> e;
-                ~UnregGuard() noexcept { svc->unregister_pending_swap(e); }
-            } unreg{this, entry};
-            if (handle.is_closed() || entry->cancel_reason->load(std::memory_order_acquire) != 0) {
-                return;
-            }
-            execute_protocol(std::move(req), std::move(handle), protocol, std::move(req_id), trace,
-                             std::move(base_headers), api_key_copy, std::move(body),
-                             std::move(target_model), std::move(active_guard), ModelLease{},
-                             entry->cancel_reason);
-        });
-    if (!submitted) {
-        unregister_pending_swap(entry);
-        metrics_.record_rejection(503, RejectReason::server_busy);
-        fail_headers.emplace_back("Retry-After", "1");
-        send_protocol_error(handle, protocol, 503, "server busy: model swap queue is full",
-                            std::move(fail_headers));
-    }
+    enqueue_protocol_work(*swap_pool_, "server busy: model swap queue is full", false,
+                          std::move(req), std::move(handle), protocol, std::move(req_id), trace,
+                          std::move(base_headers), presented_api_key, std::move(body),
+                          std::move(target_model), std::move(active_guard));
 }
 
 bool ChatService::parse_protocol_request(
@@ -1598,20 +1546,26 @@ struct ChatService::JobSession {
         return std::move(keepalive);
     }
 
+    bool is_terminal_locked() const noexcept {
+        return parser.finish_reason().has_value() || batch_ended || failure.has_value() ||
+               is_abort_cancel(job->cancel_reason());
+    }
+
     void drain_batch_locked(bool emit_sse) {
         if (emit_sse && !prefill_notified && job->prefill_done() && writer) {
             prefill_notified = true;
             const int created = has_explicit_cache_control ? job->cache_created_tokens() : 0;
             writer->on_prefill_ready(job->reused_tokens(), created);
         }
-        if (pending_batch.empty()) {
-            pending_batch = job->try_take();
-            pending_tok_idx = 0;
-            pending_lp_idx = 0;
-        }
-        if (!pending_batch.empty()) {
-            const std::size_t max_toks =
-                emit_sse ? k_max_sse_tokens_per_pump : std::numeric_limits<std::size_t>::max();
+        const std::size_t max_toks =
+            emit_sse ? k_max_sse_tokens_per_pump : std::numeric_limits<std::size_t>::max();
+        for (;;) {
+            if (pending_batch.empty()) {
+                pending_batch = job->try_take();
+                pending_tok_idx = 0;
+                pending_lp_idx = 0;
+            }
+            if (pending_batch.empty()) break;
             feed_job_batch(pending_batch, pending_tok_idx, pending_lp_idx, max_toks, *job, parser,
                            svc->metrics_, first_token_at, last_token_at, lp_rows, deltas, failure,
                            failure_status, batch_ended);
@@ -1627,6 +1581,8 @@ struct ChatService::JobSession {
                     writer->write_delta(delta, n);
                 }
             }
+            if (is_terminal_locked()) break;
+            if (emit_sse && sink.target && !sink.target->empty()) break;
         }
     }
 
@@ -2003,10 +1959,10 @@ struct ChatService::JobSession {
             sched_to_withdraw->withdraw(job, CancelReason::client_disconnect);
             sched_to_withdraw.reset();
         }
-        released_ka.reset();
         if (response_to_send.has_value()) {
             handle.send(std::move(*response_to_send));
         }
+        released_ka.reset();
     }
 
     void run_sync_drain() {
@@ -2163,8 +2119,16 @@ void ChatService::launch_session(
             session->echo_prefix, session->suffix);
     }
 
+    if (mode == JobSession::DeliveryMode::sync) {
+        std::weak_ptr<JobSession> weak_session(session);
+        session->job->set_wake_callback([weak_session = std::move(weak_session)] {
+            if (auto s = weak_session.lock()) JobSession::schedule_sync_drain(s);
+        });
+    }
+
     std::shared_ptr<Scheduler> scheduler = keepalive->lease->scheduler;
     if (!scheduler || !scheduler->submit(session->job)) {
+        session->job->set_wake_callback(nullptr);
         job->release_completion_sentinel();
         metrics_.record_rejection(503, RejectReason::server_busy);
         if (mode == JobSession::DeliveryMode::sync) {
@@ -2205,10 +2169,6 @@ void ChatService::launch_session(
             if (handle.is_closed()) session->on_disconnect();
         } else {
             handle.set_disconnect_callback([session] { session->on_disconnect(); });
-            std::weak_ptr<JobSession> weak_session(session);
-            session->job->set_wake_callback([weak_session = std::move(weak_session)] {
-                if (auto s = weak_session.lock()) JobSession::schedule_sync_drain(s);
-            });
             if (handle.is_closed()) session->on_disconnect();
         }
     } catch (...) {

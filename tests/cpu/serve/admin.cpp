@@ -625,6 +625,9 @@ void test_wave_r4_two_phase_rl_gguf_lora_concurrency_cache_409_and_max_batch() {
         {{"model", "r4-a"}, {"adapter_id", "g1"}, {"path", "good.gguf"}, {"strength", 0.5}}, 200,
         adm_hdr);
     SEPPIA_TEST_EQ(load_gguf.at("status").get<std::string>(), std::string("ok"));
+    const auto unload_gguf = test::post_json(
+        adm, "/admin/lora/unload", {{"model", "r4-a"}, {"adapter_id", "g1"}}, 200, adm_hdr);
+    SEPPIA_TEST_EQ(unload_gguf.at("status").get<std::string>(), std::string("ok"));
 
     constexpr int k_threads = 8;
     std::barrier gate(k_threads);

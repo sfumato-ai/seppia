@@ -91,6 +91,7 @@ void set_tcp_options(SocketHandle fd, int keepalive_idle_s = 10, int keepalive_i
 std::optional<ResolvedAddr> parse_ip_literal(std::string_view text) noexcept;
 std::vector<ResolvedAddr> resolve_host(std::string_view host, uint16_t port);
 bool wait_socket(SocketHandle fd, bool want_read, bool want_write, int timeout_ms) noexcept;
+bool socket_peer_reset(SocketHandle fd) noexcept;
 SocketHandle connect_tcp_ip(std::string_view ip_literal, uint16_t port, int timeout_ms);
 int recommended_reactor_shards() noexcept;
 std::string format_http_host_port(std::string_view host, int port);

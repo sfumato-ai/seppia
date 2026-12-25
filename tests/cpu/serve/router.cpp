@@ -670,6 +670,10 @@ class TrackingEngine final : public Engine {
         return true;
     }
     int current_batch_limit() const noexcept { return cur_batch_.load(std::memory_order_acquire); }
+    MemoryMap memory_map() const override {
+        if (on_memory_map) on_memory_map();
+        return MemoryMap{};
+    }
     LiveStats live_stats() const override {
         if (on_live_stats) on_live_stats();
         LiveStats st{};
@@ -688,6 +692,7 @@ class TrackingEngine final : public Engine {
 
     bool throw_on_sleep = false;
     std::function<void()> on_live_stats;
+    std::function<void()> on_memory_map;
     std::function<void()> on_sleep;
     std::function<void()> on_destroy;
 
@@ -822,11 +827,21 @@ void test_f4d_router_c02_c05_invariants() {
         SEPPIA_TEST_CHECK(in_factory_f.wait_for(std::chrono::seconds(5)) ==
                           std::future_status::ready);
 
+        serve::ModelRouter* raw_router = router.get();
         std::atomic<bool> destroyed{false};
         std::thread destroyer([&] {
             router.reset();
             destroyed.store(true, std::memory_order_release);
         });
+        const auto wait_dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < wait_dl) {
+            if (raw_router->try_acquire_ready("close-uaf").status.error ==
+                serve::RouterError::server_draining) {
+                break;
+            }
+            std::this_thread::yield();
+        }
+        SEPPIA_TEST_CHECK(!destroyed.load(std::memory_order_acquire));
         release_factory_p.set_value();
         reloader.join();
         destroyer.join();
@@ -942,6 +957,70 @@ void test_f4d_router_c02_c05_invariants() {
         const int ok_count = (r0.ok() ? 1 : 0) + (r1.ok() ? 1 : 0);
         SEPPIA_TEST_EQ(ok_count, 1);
         SEPPIA_TEST_CHECK(router.parked_bytes() <= opts.ram_park_budget_bytes);
+        router.close();
+    }
+
+    {
+        std::atomic<int> live{0};
+        std::atomic<int> max_live{0};
+        std::promise<void> in_read_p;
+        auto in_read_f = in_read_p.get_future();
+        std::promise<void> release_read_p;
+        auto release_read_f = release_read_p.get_future().share();
+        std::atomic<bool> read_entered{false};
+
+        serve::RouterOptions opts;
+        opts.max_loaded_models = 1;
+        opts.queue_timeout_s = 5.0;
+        serve::ModelRouter router(
+            {make_spec("np-a", {0}), make_spec("np-b", {0})}, opts,
+            [&](const serve::ModelSpec& spec) -> serve::LoadedModel {
+                auto eng = std::make_unique<TrackingEngine>(spec.id, spec.device_indices[0], live,
+                                                            max_live);
+                if (spec.id == "np-a") {
+                    eng->on_memory_map = [&] {
+                        if (!read_entered.exchange(true, std::memory_order_acq_rel)) {
+                            in_read_p.set_value();
+                        }
+                        (void)release_read_f.wait_for(std::chrono::seconds(5));
+                    };
+                }
+                return {std::move(eng), fmt};
+            });
+        SEPPIA_TEST_CHECK(router.load("np-a").ok());
+
+        std::thread reader([&] { (void)router.memory_map("np-a"); });
+        SEPPIA_TEST_CHECK(in_read_f.wait_for(std::chrono::seconds(5)) ==
+                          std::future_status::ready);
+
+        std::atomic<uint8_t> cancel_1{0};
+        serve::AcquireResult res_1{};
+        std::thread t1([&] { res_1 = router.acquire("np-b", CancelToken{&cancel_1}); });
+
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < dl) {
+            const auto snap = router.find("np-b");
+            if (snap.has_value() && snap->state == serve::ModelState::loading) break;
+            std::this_thread::yield();
+        }
+        const auto snap_loading = router.find("np-b");
+        SEPPIA_TEST_CHECK(snap_loading.has_value() &&
+                          snap_loading->state == serve::ModelState::loading);
+
+        serve::AcquireResult res_2{};
+        std::thread t2([&] { res_2 = router.acquire("np-b"); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+        cancel_1.store(static_cast<uint8_t>(CancelReason::client_disconnect),
+                       std::memory_order_release);
+        t1.join();
+        SEPPIA_TEST_EQ(res_1.status.error, serve::RouterError::queue_timeout);
+
+        release_read_p.set_value();
+        reader.join();
+        t2.join();
+        SEPPIA_TEST_CHECK(res_2.status.ok() && res_2.lease);
+        res_2.lease.release();
         router.close();
     }
 }
