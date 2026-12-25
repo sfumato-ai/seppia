@@ -1074,7 +1074,7 @@ std::optional<std::size_t> windows_dxgi_non_local_budget_bytes(
     if (node_mask == 0) return std::nullopt;
     using CreateDxgiFactory1Fn = HRESULT(WINAPI*)(REFIID, void**);
     static const CreateDxgiFactory1Fn create_factory = []() noexcept -> CreateDxgiFactory1Fn {
-        void* lib = open_library({"dxgi.dll"});
+        void* lib = open_library({"dxgi.dll"}, true);
         return lib ? reinterpret_cast<CreateDxgiFactory1Fn>(
                          library_symbol(lib, "CreateDXGIFactory1"))
                    : nullptr;

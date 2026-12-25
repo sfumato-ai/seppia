@@ -304,13 +304,41 @@ void test_pixel_shuffle_and_rope(Stream stream) {
     kernels_mg::vit_rope_2d_axial_bf16(d_q.data(), d_k.data(), k_gh, k_gw, k_heads, k_hd, 10000.0f,
                                        false, stream);
     std::vector<uint16_t> h_q_out(h_q.size());
+    std::vector<uint16_t> h_k_out(h_k.size());
     CUDA_CHECK(cudaMemcpyAsync(h_q_out.data(), d_q.data(), d_q.bytes(), cudaMemcpyDeviceToHost,
+                               stream));
+    CUDA_CHECK(cudaMemcpyAsync(h_k_out.data(), d_k.data(), d_k.bytes(), cudaMemcpyDeviceToHost,
                                stream));
     cuda::sync_download(stream);
 
     const int half = k_hd / 2;
     const int quarter = k_hd / 4;
     double max_rope_err = 0.0;
+    auto check_axial = [&](const std::vector<uint16_t>& in, const std::vector<uint16_t>& out,
+                           std::size_t base, int pair, double ang_w, double ang_h) {
+        const double cw = std::cos(ang_w);
+        const double sw = std::sin(ang_w);
+        const double ch = std::cos(ang_h);
+        const double sh = std::sin(ang_h);
+
+        const double w0 = static_cast<double>(bf16_to_f32(in[base + pair]));
+        const double w1 = static_cast<double>(bf16_to_f32(in[base + half + pair]));
+        const double ref_w0 = w0 * cw - w1 * sw;
+        const double ref_w1 = w0 * sw + w1 * cw;
+        const double got_w0 = static_cast<double>(bf16_to_f32(out[base + pair]));
+        const double got_w1 = static_cast<double>(bf16_to_f32(out[base + half + pair]));
+        max_rope_err = std::max(max_rope_err, std::abs(got_w0 - ref_w0));
+        max_rope_err = std::max(max_rope_err, std::abs(got_w1 - ref_w1));
+
+        const double h0 = static_cast<double>(bf16_to_f32(in[base + quarter + pair]));
+        const double h1 = static_cast<double>(bf16_to_f32(in[base + half + quarter + pair]));
+        const double ref_h0 = h0 * ch - h1 * sh;
+        const double ref_h1 = h0 * sh + h1 * ch;
+        const double got_h0 = static_cast<double>(bf16_to_f32(out[base + quarter + pair]));
+        const double got_h1 = static_cast<double>(bf16_to_f32(out[base + half + quarter + pair]));
+        max_rope_err = std::max(max_rope_err, std::abs(got_h0 - ref_h0));
+        max_rope_err = std::max(max_rope_err, std::abs(got_h1 - ref_h1));
+    };
     for (int r = 0; r < k_gh; ++r) {
         for (int c = 0; c < k_gw; ++c) {
             for (int h = 0; h < k_heads; ++h) {
@@ -320,19 +348,8 @@ void test_pixel_shuffle_and_rope(Stream stream) {
                         1.0 / std::pow(10000.0, static_cast<double>(2 * pair) / static_cast<double>(half));
                     const double ang_w = static_cast<double>(c + 1) * freq;
                     const double ang_h = static_cast<double>(r + 1) * freq;
-                    const double w0 = static_cast<double>(bf16_to_f32(h_q[base + pair]));
-                    const double w1 = static_cast<double>(bf16_to_f32(h_q[base + half + pair]));
-                    const double ref_w0 = w0 * std::cos(ang_w) - w1 * std::sin(ang_w);
-                    const double got_w0 = static_cast<double>(bf16_to_f32(h_q_out[base + pair]));
-                    max_rope_err = std::max(max_rope_err, std::abs(got_w0 - ref_w0));
-
-                    const double h0 = static_cast<double>(bf16_to_f32(h_q[base + quarter + pair]));
-                    const double h1 =
-                        static_cast<double>(bf16_to_f32(h_q[base + half + quarter + pair]));
-                    const double ref_h1 = h0 * std::sin(ang_h) + h1 * std::cos(ang_h);
-                    const double got_h1 =
-                        static_cast<double>(bf16_to_f32(h_q_out[base + half + quarter + pair]));
-                    max_rope_err = std::max(max_rope_err, std::abs(got_h1 - ref_h1));
+                    check_axial(h_q, h_q_out, base, pair, ang_w, ang_h);
+                    check_axial(h_k, h_k_out, base, pair, ang_w, ang_h);
                 }
             }
         }
@@ -440,8 +457,6 @@ void test_synthetic_encoder_zero_growth(Stream stream) {
         }
     }
 
-    std::size_t free_after_2 = 0;
-    std::size_t total_mem = 0;
     std::size_t cap_after_2 = 0;
     {
         EncodedVisionImage e2 = enc.encode(img.data(), k_h, k_w);
@@ -449,16 +464,13 @@ void test_synthetic_encoder_zero_growth(Stream stream) {
     }
     cap_after_2 = enc.scratch_capacity_bytes();
     SEPPIA_TEST_CHECK(cap_after_2 > 0);
-    CUDA_CHECK(cudaMemGetInfo(&free_after_2, &total_mem));
-
+    seppia::test::VramScope steady_vram;
     {
         EncodedVisionImage e3 = enc.encode(img.data(), k_h, k_w);
         SEPPIA_TEST_CHECK(e3.total_tokens == 15);
     }
-    std::size_t free_after_3 = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_after_3, &total_mem));
     SEPPIA_TEST_CHECK(enc.scratch_capacity_bytes() == cap_after_2);
-    SEPPIA_TEST_CHECK(free_after_3 == free_after_2);
+    steady_vram.check_clean("muse_glimmer_vision_steady_encode");
 
     enc.release_scratch();
     SEPPIA_TEST_CHECK(enc.scratch_capacity_bytes() == 0);
@@ -562,11 +574,12 @@ void test_attn_tc_hd96_nonsquare_and_fused_qkv(Stream stream) {
 
 int main() {
     if (seppia::test::skip_without_gpu()) return seppia::test::k_skip_code;
-    cuda::OwnedStream stream = cuda::OwnedStream::create(true);
-    test_pos_emb_ij_nonsquare(stream.get());
-    test_attn_fp16_overflow_stress(stream.get());
-    test_attn_tc_hd96_nonsquare_and_fused_qkv(stream.get());
-    test_pixel_shuffle_and_rope(stream.get());
-    test_synthetic_encoder_zero_growth(stream.get());
-    return 0;
+    return seppia::test::run("kernels_muse_glimmer_vision", [] {
+        cuda::OwnedStream stream = cuda::OwnedStream::create(true);
+        test_pos_emb_ij_nonsquare(stream.get());
+        test_attn_fp16_overflow_stress(stream.get());
+        test_attn_tc_hd96_nonsquare_and_fused_qkv(stream.get());
+        test_pixel_shuffle_and_rope(stream.get());
+        test_synthetic_encoder_zero_growth(stream.get());
+    });
 }

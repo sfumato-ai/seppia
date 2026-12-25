@@ -91,6 +91,50 @@ class InstallScriptCudaDetectionTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, expected_rc, proc.stderr)
                 self.assertEqual(proc.stdout.strip(), expected_ver)
 
+    @unittest.skipIf(os.name == "nt", "POSIX /bin/sh test runs on Unix")
+    def test_install_sh_cu134_ptx_guard(self) -> None:
+        script = INSTALL_SH.read_text(encoding="utf-8")
+        cap_fn = re.search(r"detect_native_cu134_cubins_only\(\)\s*\{.*?\n\}", script, re.DOTALL)
+        sel_fn = re.search(r"select_cuda_variant\(\)\s*\{.*?\n\}", script, re.DOTALL)
+        self.assertIsNotNone(cap_fn)
+        self.assertIsNotNone(sel_fn)
+        fns = f"{cap_fn.group(0)}\n{sel_fn.group(0)}\n"
+        cases = [
+            ("13.4", "9.0\n", "cu134"),
+            ("13.5", "12.1\n", "cu134"),
+            ("13.2", "8.9\n", "cu134"),
+            ("13.0", "8.6\n12.0\n", "cu134"),
+            ("13.2", "9.0\n", "cu128"),
+            ("13.2", "12.1\n", "cu128"),
+            ("13.2", "8.9\n9.0\n", "cu128"),
+            ("13.2", "", "cu128"),
+            ("12.8", "8.9\n", "cu128"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_smi = Path(tmp) / "nvidia-smi"
+            env = dict(os.environ)
+            env["PATH"] = f"{tmp}:{env.get('PATH', '')}"
+            for ver, caps, expected in cases:
+                fake_smi.write_text(f"#!/bin/sh\nprintf '%s' '{caps}'\n", encoding="utf-8")
+                fake_smi.chmod(fake_smi.stat().st_mode | stat.S_IXUSR)
+                proc = subprocess.run(
+                    [
+                        "/bin/sh",
+                        "-c",
+                        f"{fns}native=0; detect_native_cu134_cubins_only && native=1; select_cuda_variant '{ver}' \"$native\"",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(), expected, f"ver={ver} caps={caps!r}")
+
+    def test_install_ps1_guards_cu134_ptx_for_non_native_sms(self) -> None:
+        text = INSTALL_PS1.read_text(encoding="utf-8")
+        self.assertIn("--query-gpu=compute_cap", text)
+        self.assertIn("$DriverMinor -ge 4 -or $NativeCu134CubinsOnly", text)
+
 
 if __name__ == "__main__":
     unittest.main()

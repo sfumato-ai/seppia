@@ -1495,22 +1495,20 @@ void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool fast_mode = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--fast") == 0) fast_mode = true;
-    }
+    (void)argc;
+    (void)argv;
     if (skip_without_gpu()) return seppia::test::k_skip_code;
-    return seppia::test::run("vmm_elastic_roundtrip", [fast_mode] {
+    return seppia::test::run("vmm_elastic_roundtrip", [] {
         GpuContext ctx;
         test_remapped_recovery(ctx);
-        test_elastic_vmm_roundtrip_and_oom_rollback(ctx, fast_mode);
+        test_elastic_vmm_roundtrip_and_oom_rollback(ctx, false);
         test_vmm_transfer_rollback(ctx);
         test_vmm_transfer_zero_cold_succeeds_below_floor(ctx);
         test_fallback_heap_grow_and_zero(ctx);
-        test_vmm_grow_elastic_partial_attach_oom_rollback(ctx, fast_mode);
-        test_inkling2_state_vmm_grow_and_shrink(ctx, fast_mode);
+        test_vmm_grow_elastic_partial_attach_oom_rollback(ctx, false);
+        test_inkling2_state_vmm_grow_and_shrink(ctx, false);
         test_graphed_kv_replay_across_elastic_shrink_regrow(ctx);
-        test_graph_capture_oom_unwind_raii(ctx, fast_mode);
+        test_graph_capture_oom_unwind_raii(ctx, false);
         test_long_ctx_512k_1m_rope_and_kv_offset_overflow(ctx);
         test_park_async_followed_by_overwrite_and_vmm_shrink(ctx);
         test_vision_vram_guard_reclaim_order(ctx);

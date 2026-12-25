@@ -16,7 +16,7 @@ struct CUstream_st;
 
 namespace seppia {
 
-inline constexpr std::string_view k_version = "0.8.5";
+inline constexpr std::string_view k_version = "0.8.6";
 
 using Stream = CUstream_st*;
 
@@ -27,7 +27,7 @@ struct HostMemInfo {
     std::size_t reclaimable_ws_bytes = 0;
 
     constexpr std::size_t effective_available_bytes() const noexcept {
-        return total_bytes > 0 ? std::min(available_bytes, commit_available_bytes) : std::size_t{0};
+        return total_bytes > 0 ? (std::min)(available_bytes, commit_available_bytes) : std::size_t{0};
     }
 };
 
@@ -47,14 +47,14 @@ constexpr std::size_t default_host_pin_limit_bytes(std::size_t total_bytes,
         }
         const std::size_t frac_bytes = total_bytes / 2;
         return total_bytes > k_os_reserve_bytes
-                   ? std::min(frac_bytes, total_bytes - k_os_reserve_bytes)
+                   ? (std::min)(frac_bytes, total_bytes - k_os_reserve_bytes)
                    : frac_bytes;
     }
     const std::size_t frac_bytes =
         total_bytes > k_os_reserve_bytes
             ? ((total_bytes / 4) * 3 + ((total_bytes % 4) * 3) / 4)
             : (total_bytes / 2);
-    return total_bytes > k_os_reserve_bytes ? std::min(frac_bytes, total_bytes - k_os_reserve_bytes)
+    return total_bytes > k_os_reserve_bytes ? (std::min)(frac_bytes, total_bytes - k_os_reserve_bytes)
                                             : frac_bytes;
 }
 

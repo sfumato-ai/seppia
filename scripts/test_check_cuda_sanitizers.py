@@ -153,6 +153,47 @@ class CheckCudaSanitizersTest(unittest.TestCase):
                 rc_empty = mod.main(["--build", str(root), "--filter", "does_not_exist"])
                 self.assertEqual(rc_empty, 2)
 
+                # All-skipped (passed=0, skipped>0) must fail closed (rc=1).
+                rc_all_skip = mod.main(["--build", str(root), "--filter", "^skip_one$", "--tools", "memcheck"])
+                self.assertEqual(rc_all_skip, 1)
+
+    def test_wrapper_target_processes_all_and_missing_summary_fails_closed(self) -> None:
+        wrapper = mod.DiscoveredTest(
+            name="allocation_parity",
+            command=("/usr/bin/python3", "scripts/check_allocation_trace.py", "/build/test_allocation_trace"),
+            supports_fast=False,
+        )
+        cmd = mod.build_sanitizer_cmd("/fake/compute-sanitizer", wrapper, "memcheck", True, False)
+        self.assertIn("--target-processes", cmd)
+        self.assertEqual(cmd[cmd.index("--target-processes") + 1], "all")
+
+        direct = mod.DiscoveredTest(
+            name="kernels_gdn",
+            command=("/build/test_kernels_gdn",),
+            supports_fast=True,
+        )
+        cmd_direct = mod.build_sanitizer_cmd("/fake/compute-sanitizer", direct, "memcheck", True, False)
+        self.assertNotIn("--target-processes", cmd_direct)
+
+        # Exit 0 without a verified 0-error compute-sanitizer summary must FAIL closed.
+        with mock.patch.object(
+            mod.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["cmd"], 0, stdout="plain test output\n", stderr=""),
+        ):
+            res = mod.run_one("/fake/compute-sanitizer", direct, "memcheck", True, False, 30)
+        self.assertEqual(res.status, "FAIL")
+        self.assertIn("missing", res.summary)
+
+        # Exit 0 with non-zero error summary must FAIL closed.
+        with mock.patch.object(
+            mod.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["cmd"], 0, stdout="========= ERROR SUMMARY: 2 errors\n", stderr=""),
+        ):
+            res2 = mod.run_one("/fake/compute-sanitizer", direct, "memcheck", True, False, 30)
+        self.assertEqual(res2.status, "FAIL")
+
 
 if __name__ == "__main__":
     unittest.main()

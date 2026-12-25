@@ -378,10 +378,12 @@ class Drafter {
 constexpr std::string_view name_of(Kind kind) noexcept { return lookup_name(k_kind_names, kind); }
 constexpr std::optional<Kind> parse(std::string_view s) noexcept { return lookup_value(k_kind_names, s); }
 
+#if defined(SEPPIA_HAS_CUDA)
 std::unique_ptr<Drafter> make(Kind kind, const Settings& settings,
                               const gpu::Facts& facts, bool use_cuda_graphs,
                               const std::filesystem::path& model_path,
                               const SharedWeights* shared_weights,
                               int max_ctx_tokens, Stream stream);
+#endif
 
 }  // namespace seppia::draft

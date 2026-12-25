@@ -642,8 +642,10 @@ def analyze_reachability(members: list[MemberGraph]) -> tuple[list[DeadKernelRep
     return sorted(reports, key=lambda r: r.canonical_key), stats
 
 
-def load_allowlist(path: Path) -> dict[str, dict[str, str]]:
+def load_allowlist(path: Path, *, required: bool = False) -> dict[str, dict[str, str]]:
     if not path.is_file():
+        if required:
+            raise FileNotFoundError(f"allowlist file not found: {path}")
         return {}
     raw = json.loads(path.read_text(encoding="utf-8"))
     allow = raw.get("allow", {})
@@ -680,7 +682,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--build", default="build/sm89", help="CMake build directory (default: build/sm89)")
     ap.add_argument(
         "--allowlist",
-        default=str(DEFAULT_ALLOWLIST),
+        default=None,
         help="Path to shrinking JSON allowlist (default: scripts/dead_kernels_allowlist.json)",
     )
     ap.add_argument("--no-allowlist", action="store_true", help="Ignore allowlist and flag every dead kernel")
@@ -692,9 +694,24 @@ def main(argv: list[str] | None = None) -> int:
     if not build_dir.is_absolute():
         build_dir = ROOT / build_dir
 
+    explicit_allowlist = args.allowlist is not None
+    allowlist_path = Path(args.allowlist) if explicit_allowlist else DEFAULT_ALLOWLIST
+    try:
+        allowlist = {} if args.no_allowlist else load_allowlist(allowlist_path, required=explicit_allowlist)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"check_dead_kernels: FAILED to load --allowlist {allowlist_path}: {exc}", file=sys.stderr)
+        return 1
+
     members = scan_build_objects(build_dir)
     dead_reports, stats = analyze_reachability(members)
-    allowlist = {} if args.no_allowlist else load_allowlist(Path(args.allowlist))
+    if stats["cuda_tus"] == 0 or stats["total_kernel_instantiations"] == 0:
+        print(
+            f"check_dead_kernels: FAILED — 0 CUDA kernel instantiations discovered "
+            f"(cuda_tus={stats['cuda_tus']}, total_kernel_instantiations={stats['total_kernel_instantiations']}); "
+            "refusing to pass on CPU-only or unbuilt tree",
+            file=sys.stderr,
+        )
+        return 1
     new_dead, stale = evaluate_allowlist(dead_reports, allowlist, bool(stats["has_120a"]))
 
     if args.json_out:

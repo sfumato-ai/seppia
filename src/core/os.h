@@ -344,7 +344,7 @@ class DirLock {
     static std::optional<DirLock> acquire(const std::filesystem::path& dir, bool blocking);
 };
 
-void* open_library(std::initializer_list<const char*> names) noexcept;
+void* open_library(std::initializer_list<const char*> names, bool system_only = false) noexcept;
 void* library_symbol(void* lib, const char* symbol) noexcept;
 void* open_cuda_driver_library() noexcept;
 void* load_nvml_library() noexcept;

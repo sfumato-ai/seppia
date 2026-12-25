@@ -245,7 +245,7 @@ void build_synthetic_deepseek_dir(const std::filesystem::path& dir, bool with_en
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return 0;
+    if (skip_without_gpu()) return seppia::test::k_skip_code;
     models::deepseek::register_family();
 
     TempDir tmp_base("seppia_test_deepseek_contract");

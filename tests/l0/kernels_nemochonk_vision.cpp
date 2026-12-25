@@ -10,6 +10,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -102,10 +103,95 @@ void test_pixtral_vision_kernels(bool fast_mode, Stream stream) {
                                            stream);
     CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
 
+    const auto got_q = download<uint16_t>(d_q, static_cast<std::size_t>(n_patches) * hidden);
+    const auto got_k = download<uint16_t>(d_k, static_cast<std::size_t>(n_patches) * hidden);
     const auto got_attn =
         download<uint16_t>(d_attn, static_cast<std::size_t>(n_patches) * hidden);
     const auto got_merged =
         download<uint16_t>(d_merged, static_cast<std::size_t>(mh) * mw * 4u * hidden);
+
+    std::vector<double> ref_qk(static_cast<std::size_t>(n_patches) * hidden, 0.0);
+    {
+        const int half = hd / 2;
+        const int quarter = half / 2;
+        double max_rope_err = 0.0;
+        for (int tok = 0; tok < n_patches; ++tok) {
+            const int row = tok / gw;
+            const int col = tok - row * gw;
+            for (int head = 0; head < heads; ++head) {
+                const std::size_t base =
+                    static_cast<std::size_t>(tok) * hidden + static_cast<std::size_t>(head) * hd;
+                for (int pair = 0; pair < half; ++pair) {
+                    const bool is_h = pair < quarter;
+                    const int freq_idx = is_h ? (2 * pair) : (2 * (pair - quarter) + 1);
+                    const double freq =
+                        std::pow(10000.0, -2.0 * static_cast<double>(freq_idx) / static_cast<double>(hd));
+                    const double angle = static_cast<double>(is_h ? row : col) * freq;
+                    const double c = std::cos(angle);
+                    const double s = std::sin(angle);
+                    const std::size_t off = base + static_cast<std::size_t>(2 * pair);
+                    const double x0 = seppia::bf16_to_f32(got_patch[off]);
+                    const double x1 = seppia::bf16_to_f32(got_patch[off + 1]);
+                    const double r0 = x0 * c - x1 * s;
+                    const double r1 = x0 * s + x1 * c;
+                    ref_qk[off] = r0;
+                    ref_qk[off + 1] = r1;
+                    const double q0 = seppia::bf16_to_f32(got_q[off]);
+                    const double q1 = seppia::bf16_to_f32(got_q[off + 1]);
+                    const double k0 = seppia::bf16_to_f32(got_k[off]);
+                    const double k1 = seppia::bf16_to_f32(got_k[off + 1]);
+                    SEPPIA_TEST_CHECK(std::isfinite(q0) && std::isfinite(q1) &&
+                                      std::isfinite(k0) && std::isfinite(k1));
+                    max_rope_err = std::max(max_rope_err, std::abs(q0 - r0));
+                    max_rope_err = std::max(max_rope_err, std::abs(q1 - r1));
+                    max_rope_err = std::max(max_rope_err, std::abs(k0 - r0));
+                    max_rope_err = std::max(max_rope_err, std::abs(k1 - r1));
+                }
+            }
+        }
+        SEPPIA_TEST_CHECK(max_rope_err < 2e-2);
+    }
+
+    {
+        const double scale = 1.0 / std::sqrt(static_cast<double>(hd));
+        double max_attn_err = 0.0;
+        for (int qi = 0; qi < n_patches; ++qi) {
+            for (int head = 0; head < heads; ++head) {
+                const std::size_t q_base =
+                    static_cast<std::size_t>(qi) * hidden + static_cast<std::size_t>(head) * hd;
+                std::vector<double> scores(static_cast<std::size_t>(n_patches), 0.0);
+                double max_s = -1e300;
+                for (int ki = 0; ki < n_patches; ++ki) {
+                    const std::size_t k_base =
+                        static_cast<std::size_t>(ki) * hidden + static_cast<std::size_t>(head) * hd;
+                    double dot = 0.0;
+                    for (int d = 0; d < hd; ++d) {
+                        dot += ref_qk[q_base + d] * ref_qk[k_base + d];
+                    }
+                    scores[static_cast<std::size_t>(ki)] = dot * scale;
+                    max_s = std::max(max_s, scores[static_cast<std::size_t>(ki)]);
+                }
+                double sum_e = 0.0;
+                for (double& s : scores) {
+                    s = std::exp(s - max_s);
+                    sum_e += s;
+                }
+                for (int d = 0; d < hd; ++d) {
+                    double ref = 0.0;
+                    for (int ki = 0; ki < n_patches; ++ki) {
+                        const std::size_t v_base = static_cast<std::size_t>(ki) * hidden +
+                                                   static_cast<std::size_t>(head) * hd;
+                        ref += (scores[static_cast<std::size_t>(ki)] / sum_e) *
+                               static_cast<double>(seppia::bf16_to_f32(got_patch[v_base + d]));
+                    }
+                    const double got = seppia::bf16_to_f32(got_attn[q_base + d]);
+                    SEPPIA_TEST_CHECK(std::isfinite(got));
+                    max_attn_err = std::max(max_attn_err, std::abs(got - ref));
+                }
+            }
+        }
+        SEPPIA_TEST_CHECK(max_attn_err < 2e-2);
+    }
 
     for (int my = 0; my < mh; ++my) {
         for (int mx = 0; mx < mw; ++mx) {

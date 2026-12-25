@@ -90,14 +90,14 @@ struct GridSpec {
             const int64_t cap = max_tokens > 0 ? max_tokens : 4096;
             const int64_t tile_area = int64_t{step} * step;
             if (tiles > cap) {
-                rows = std::max(1, floor_root(cap * height_px / width_px));
-                cols = std::max(1, floor_root(cap * width_px / height_px));
+                rows = (std::max)(1, floor_root(cap * height_px / width_px));
+                cols = (std::max)(1, floor_root(cap * width_px / height_px));
             } else if (min_pixels > 0 && tiles <= (min_pixels - 1) / tile_area) {
                 rows = 1 + floor_root((int64_t{min_pixels} * height_px - 1) / width_px / tile_area);
                 cols = 1 + floor_root((int64_t{min_pixels} * width_px - 1) / height_px / tile_area);
             }
         } else {
-            const int longest = std::max(height_px, width_px);
+            const int longest = (std::max)(height_px, width_px);
             if (max_side_px > 0 && longest > max_side_px) {
                 height_px = round_axis(int64_t{height_px} * max_side_px, longest);
                 width_px = round_axis(int64_t{width_px} * max_side_px, longest);
@@ -122,7 +122,7 @@ struct GridSpec {
         const auto twice_remainder = 2 * (numerator % denominator);
         const bool round_up = twice_remainder > denominator ||
                               (twice_remainder == denominator && whole % 2 != 0);
-        return std::max(1, static_cast<int>(whole + round_up));
+        return (std::max)(1, static_cast<int>(whole + round_up));
     }
 
     static constexpr int floor_root(int64_t value) noexcept {
@@ -552,7 +552,9 @@ class Engine {
     int device_index_ = 0;
 };
 
+#if defined(SEPPIA_HAS_CUDA)
 std::unique_ptr<Engine> open_engine(const Options& options);
 std::optional<std::filesystem::path> find_dflash2(const std::filesystem::path& model_path);
+#endif
 
 }  // namespace seppia

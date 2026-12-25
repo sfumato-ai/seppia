@@ -1464,6 +1464,8 @@ def filter_unexpected_perf_warns(
 
 def _check_graph_gate(name: str, val: Any, failures: list[str], case_id: str, required: bool) -> None:
     if val is None:
+        if required:
+            failures.append(f"{case_id}: {name} is missing (expected ON)")
         return
     s = str(val)
     if s == "N/A":
@@ -3182,6 +3184,19 @@ def _is_graph_ok(val: Any, *, required: bool) -> bool:
     return s.startswith("ON") and "partial=" not in s
 
 
+def _soak_decode_graph(*soaks: dict[str, Any]) -> str:
+    if not soaks:
+        return "N/A"
+    if any(int(s.get("decode_graph_off_count") or 0) > 0 for s in soaks):
+        return "OFF(soak)"
+    if all(
+        int(s.get("perf_lines_seen") or 0) > 0 and int(s.get("decode_graph_on_count") or 0) > 0
+        for s in soaks
+    ):
+        return "ON(soak)"
+    return "N/A"
+
+
 def _worst_graph(a: Any, b: Any, *, required: bool) -> str:
     return str(a) if not _is_graph_ok(a, required=required) else str(b)
 
@@ -4138,9 +4153,7 @@ def _run_case(
             "soak": soak_res,
             "vram_leak_mb": max(0.0, float(soak_res.get("vram_delta_mib") or 0.0)),
             "fd_leak": max(0, int(soak_res.get("fd_delta") or 0)),
-            "decode_graph": (
-                "OFF(soak)" if int(soak_res.get("decode_graph_off_count") or 0) > 0 else "ON(soak)"
-            ),
+            "decode_graph": _soak_decode_graph(soak_res),
             "perf_warns": list(soak_res.get("forbidden_warns") or []),
         }
 
@@ -4151,6 +4164,7 @@ def _run_case(
         followup = prompt + "\nConfirm again concisely."
         rungs: list[dict[str, Any]] = []
         all_warns: list[str] = []
+        ladder_decode_graph: str | None = None
         gpu_mon = profile_mem.GpuMonitor(None)
         try:
             for b_gb in budgets:
@@ -4183,20 +4197,45 @@ def _run_case(
                     raise RuntimeError(f"M5 budget {b_str}gb emitted 0 [seppia:perf] lines")
                 last_rec = recs[-1]
                 kv_d = stats_raw.get("kv") or {}
-                live_slots = sstats.get("min_layer_live_slots") or int(
-                    (stats_raw.get("moe_cache") or {}).get("live_slots") or 0
+                adm_d = stats_raw.get("admission") or {}
+                fitted_ctx = int(kv_d.get("max_tokens") or 0)
+                live_slots = int(
+                    sstats.get("min_layer_live_slots")
+                    or (stats_raw.get("moe_cache") or {}).get("live_slots")
+                    or 0
                 )
+                decode_tok_s = float(last_rec["decode_tok_s"])
+                batch_slots = int(sstats["actual_slots"] or 0)
                 warns = sorted(set(perf["perf_warns"] + sstats["perf_warns"]))
                 all_warns.extend(warns)
+                rung_dg = str(last_rec.get("decode_graph") or "N/A")
+                if sstats.get("decode_graph") not in (None, "N/A"):
+                    rung_dg = _worst_graph(rung_dg, sstats["decode_graph"], required=True)
+                ladder_decode_graph = (
+                    rung_dg
+                    if ladder_decode_graph is None
+                    else _worst_graph(ladder_decode_graph, rung_dg, required=True)
+                )
+                floor_collapsed = bool(
+                    kv_d.get("floor_collapsed")
+                    or adm_d.get("floor_collapsed")
+                    or stats_raw.get("floor_collapsed")
+                    or fitted_ctx <= 0
+                    or live_slots <= 0
+                    or decode_tok_s <= 0.0
+                    or batch_slots < 1
+                    or any("floor_collapse" in w or "kv_grow_oom_clamped" in w for w in warns)
+                )
                 rungs.append({
                     "budget_gb": float(b_gb),
                     "budget_bytes": int(round(b_gb * (1024 ** 3))),
                     "nvml_process_vram_bytes": nvml_bytes,
-                    "fitted_ctx_tokens": int(kv_d.get("max_tokens") or 0),
-                    "live_moe_slots": int(live_slots),
-                    "decode_tok_s": float(last_rec["decode_tok_s"]),
-                    "max_batch_slots": int(sstats["actual_slots"] or 1),
-                    "floor_collapsed": False,
+                    "fitted_ctx_tokens": fitted_ctx,
+                    "live_moe_slots": live_slots,
+                    "decode_tok_s": decode_tok_s,
+                    "max_batch_slots": batch_slots,
+                    "decode_graph": rung_dg,
+                    "floor_collapsed": floor_collapsed,
                     "perf_warns": warns,
                 })
         finally:
@@ -4204,7 +4243,7 @@ def _run_case(
         return {
             "model_id": "qwen4_iq4xs",
             "ladder_rungs": rungs,
-            "decode_graph": "ON(ladder)",
+            "decode_graph": ladder_decode_graph if ladder_decode_graph is not None else "N/A",
             "perf_warns": sorted(set(all_warns)),
         }
 
@@ -4378,9 +4417,7 @@ def _run_case(
             "vram_leak_mb": max(0.0, float(soak_res.get("vram_delta_mib") or 0.0)),
             "fd_leak": max(0, int(soak_res.get("fd_delta") or 0)),
             "orphans": orphans,
-            "decode_graph": (
-                "OFF(soak)" if int(soak_res.get("decode_graph_off_count") or 0) > 0 else "ON(soak)"
-            ),
+            "decode_graph": _soak_decode_graph(soak_res),
             "perf_warns": list(soak_res.get("forbidden_warns") or []),
         }
 
@@ -4510,11 +4547,7 @@ def _run_case(
             "soak_gpu1": soak1,
             "cross_gpu_exhausted_count": exhausted_cnt,
             "bit_exact_parity": bool(out0.strip()) and out0 == out1,
-            "decode_graph": (
-                "OFF(soak)"
-                if (int(soak0.get("decode_graph_off_count") or 0) + int(soak1.get("decode_graph_off_count") or 0)) > 0
-                else "ON(soak)"
-            ),
+            "decode_graph": _soak_decode_graph(soak0, soak1),
             "perf_warns": sorted(set([*(soak0.get("forbidden_warns") or []), *(soak1.get("forbidden_warns") or [])])),
         }
 
@@ -5080,9 +5113,19 @@ def run_multiarch_l0_suite(
             errors="replace",
         )
         dt = round(time.monotonic() - t0, 2)
-        ok = proc.returncode == 0
+        combined = proc.stdout + "\n" + proc.stderr
+        passed_lines = sum(1 for ln in combined.splitlines() if re.search(r"   Passed\s+\d", ln))
+        skipped_hit = bool(re.search(r"\*\*\*Skipped|Not Run|did not run", combined))
+        summary_m = re.search(r"100% tests passed(?:, 0 tests failed)? out of (\d+)\b", combined)
+        expected_cnt = int(summary_m.group(1)) if summary_m else 0
+        ok = (
+            proc.returncode == 0
+            and not skipped_hit
+            and expected_cnt > 0
+            and passed_lines == expected_cnt
+        )
         all_ok = all_ok and ok
-        tail = (proc.stdout + "\n" + proc.stderr).strip().splitlines()[-20:]
+        tail = combined.strip().splitlines()[-20:]
         arches[arch] = {
             "status": "PASS" if ok else "FAIL",
             "host": item["host"],
@@ -5090,6 +5133,9 @@ def run_multiarch_l0_suite(
             "returncode": proc.returncode,
             "duration_s": dt,
             "passed": ok,
+            "passed_tests": passed_lines,
+            "expected_tests": expected_cnt,
+            "skipped_detected": skipped_hit,
             "output_tail": tail,
         }
     return {
@@ -5403,10 +5449,13 @@ def main(argv: list[str] | None = None) -> int:
         failures.extend(case_fails)
         print(f"    -> {'PASS' if not case_fails else 'FAIL'} ({len(case_fails)} floor issues)", flush=True)
 
-    if case_filter is not None and executed_count == 0:
-        failures.append(
-            f"explicit --cases ({args.cases}) executed 0 cases (all selected cases were skipped)"
-        )
+    if executed_count == 0 and not l0_plan:
+        if case_filter is not None:
+            failures.append(
+                f"explicit --cases ({args.cases}) executed 0 cases (all selected cases were skipped)"
+            )
+        else:
+            failures.append("release gate executed 0 cases (all cases were skipped or missing)")
 
     if l0_plan:
         print(

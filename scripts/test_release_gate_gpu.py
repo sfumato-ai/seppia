@@ -2011,7 +2011,12 @@ signal.pause()
         def fake_run(cmd: list[str], **_kwargs):
             if cmd[0] == "ssh":
                 return mock.Mock(returncode=1, stdout="", stderr="sm_86 l0 failed")
-            return mock.Mock(returncode=0, stdout="100% tests passed", stderr="")
+            return mock.Mock(
+                returncode=0,
+                stdout="1/1 Test #1: kernels_gdn ......................   Passed    0.42 sec\n"
+                       "100% tests passed, 0 tests failed out of 1\n",
+                stderr="",
+            )
 
         with mock.patch.object(gate.subprocess, "run", fake_run):
             res = gate.run_multiarch_l0_suite(plan, dry_run=False)
@@ -2020,6 +2025,21 @@ signal.pause()
         self.assertFalse(res["arches"]["sm_86"]["passed"])
         fails = gate.evaluate_case_floors("L0_multiarch_ctest", res)
         self.assertTrue(any("sm_86" in f for f in fails))
+
+        # All-skipped (exit 77 -> ctest rc=0 with ***Skipped) MUST fail closed.
+        def fake_all_skipped(cmd: list[str], **_kwargs):
+            return mock.Mock(
+                returncode=0,
+                stdout="1/1 Test #1: kernels_gdn ......................***Skipped   0.01 sec\n"
+                       "100% tests passed, 0 tests failed out of 1\n",
+                stderr="",
+            )
+
+        with mock.patch.object(gate.subprocess, "run", fake_all_skipped):
+            res_skip = gate.run_multiarch_l0_suite(plan[:1], dry_run=False)
+        self.assertFalse(res_skip["l0_multiarch_pass"])
+        self.assertFalse(res_skip["arches"]["sm_89"]["passed"])
+        self.assertTrue(res_skip["arches"]["sm_89"]["skipped_detected"])
 
     def test_v1_vision_serve_matrix_floors(self) -> None:
         v1_spec = next(s for s in gate.CASE_SPECS if s["id"] == "V1_vision_serve_matrix")
@@ -3025,9 +3045,81 @@ signal.pause()
             with self.subTest(m5=label):
                 fails = gate.evaluate_case_floors(
                     "M5_vram_budget_ladder",
-                    {"ladder_rungs": rungs, "decode_graph": "ON(ladder)", "perf_warns": []},
+                    {"ladder_rungs": rungs, "decode_graph": "ON(replays=12)", "perf_warns": []},
                 )
                 self.assertTrue(any(needle in f for f in fails), f"{label}: {fails}")
+
+        # Real _run_case("M5_vram_budget_ladder") propagation: decode_graph=OFF & floor_collapsed must FAIL closed.
+        with tempfile.TemporaryDirectory(prefix="seppia_m5_prop_") as td:
+            m5_log_off = Path(td) / "off.log"
+            m5_log_off.write_text(
+                "[seppia:perf] decode_graph=OFF(disabled) spec_graph=N/A l2_hints=ON "
+                "kv_format=int8 reuse=none reused=0 prefilled=2048 generated=64 "
+                "prefill=0.200s decode=0.640s ttft=0.200s total=0.840s vram=17.00/24.00GiB\n",
+                encoding="utf-8",
+            )
+            m5_log_clamp = Path(td) / "clamp.log"
+            m5_log_clamp.write_text(
+                "[seppia:perf] decode_graph=ON(replays=32) spec_graph=N/A l2_hints=ON "
+                "kv_format=int8 reuse=none reused=0 prefilled=2048 generated=64 "
+                "prefill=0.200s decode=0.640s ttft=0.200s total=0.840s vram=17.00/24.00GiB\n"
+                "[seppia:perf:warn] kv_grow_oom_clamped(x1): clamped\n",
+                encoding="utf-8",
+            )
+            for tag, log_f, expect_needle in (
+                ("m5_decode_graph_off", m5_log_off, "decode_graph"),
+                ("m5_floor_collapse_from_warn", m5_log_clamp, "floor-collapse"),
+            ):
+                @contextlib.contextmanager
+                def fake_m5_srv(_bin: Path, _model: Path, _extra: list[str], _port: int, *, pid_out=None, _lf=log_f):
+                    if pid_out is not None:
+                        pid_out.append(7777)
+                    yield "http://127.0.0.1:19985", _lf
+
+                class _FakeGpuMon:
+                    def __init__(self, *_a: Any) -> None:
+                        pass
+
+                    def sample(self) -> tuple[float, dict[int, float]]:
+                        return 17000.0, {7777: 17000.0}
+
+                    def close(self) -> None:
+                        pass
+
+                with (
+                    mock.patch.object(gate, "managed_server", fake_m5_srv),
+                    mock.patch.object(gate, "_chat_completion", return_value="ok"),
+                    mock.patch.object(
+                        gate,
+                        "_http_json",
+                        return_value={
+                            "gpu": {"vram_used_bytes": 17 * gib},
+                            "kv": {"max_tokens": 32768},
+                            "moe_cache": {"live_slots": 160},
+                            "batch": {"max": 2},
+                            "perf_gates": {"decode_graph": "ON(replays=32)", "fallback_notes": []},
+                        },
+                    ),
+                    mock.patch.object(gate.profile_mem, "GpuMonitor", _FakeGpuMon),
+                ):
+                    m5_res = gate._run_case(
+                        by_id["M5_vram_budget_ladder"],
+                        seppia_bin=Path("seppia"),
+                        manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                        port=19985,
+                        with_nsys=False,
+                        with_truetok=False,
+                        tier="quick",
+                    )
+                fails = gate.evaluate_case_floors("M5_vram_budget_ladder", m5_res)
+                self.assertTrue(any(expect_needle in f for f in fails), f"{tag}: {fails}")
+                if tag == "m5_floor_collapse_from_warn":
+                    self.assertTrue(all(r["floor_collapsed"] for r in m5_res["ladder_rungs"]))
+
+        # _check_graph_gate(required=True) must fail closed on val=None.
+        none_fails: list[str] = []
+        gate._check_graph_gate("decode_graph", None, none_fails, "X_none", required=True)
+        self.assertTrue(any("missing" in f for f in none_fails), none_fails)
 
         # M6_1m_grow_shrink_direct_recovery GREEN & RED checks
         good_m6 = {
@@ -3101,6 +3193,8 @@ signal.pause()
                     "vram_delta_mib": 0.0,
                     "fd_delta": 0,
                     "decode_graph_off_count": 0,
+                    "decode_graph_on_count": 10,
+                    "perf_lines_seen": 10,
                     "forbidden_warns": [],
                 },
             ) as m7_soak_mock,
@@ -3502,7 +3596,10 @@ signal.pause()
                 return_value={
                     "passed": True, "failures": [], "admin_control_cycles": 10,
                     "disk_tmp_files_remaining": 0, "vram_delta_mib": 0.0, "fd_delta": 0,
-                    "decode_graph_off_count": 0, "forbidden_warns": [],
+                    "decode_graph_off_count": 0,
+                    "decode_graph_on_count": 10,
+                    "perf_lines_seen": 10,
+                    "forbidden_warns": [],
                 },
             ),
         ):
@@ -3534,7 +3631,14 @@ signal.pause()
 
             def fake_m9_soak(*_args: Any, **kwargs: Any) -> dict[str, Any]:
                 seen_m9_gpu_indices.append(kwargs.get("gpu_index"))
-                return {"passed": True, "failures": [], "decode_graph_off_count": 0, "forbidden_warns": []}
+                return {
+                    "passed": True,
+                    "failures": [],
+                    "decode_graph_off_count": 0,
+                    "decode_graph_on_count": 10,
+                    "perf_lines_seen": 10,
+                    "forbidden_warns": [],
+                }
 
             with (
                 mock.patch.object(gate, "managed_server", fake_m9_srv),

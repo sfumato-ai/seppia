@@ -213,7 +213,7 @@ class Store {
         if (chunks.size() == 1) return park_bytes(std::move(entry), chunks[0], protected_id);
         std::size_t total_bytes = 0;
         for (const std::span<const std::byte> chunk : chunks) {
-            if (chunk.size() > std::numeric_limits<std::size_t>::max() - total_bytes) {
+            if (chunk.size() > (std::numeric_limits<std::size_t>::max)() - total_bytes) {
                 throw std::overflow_error("tier::Store::park_chunks: total bytes overflow");
             }
             total_bytes += chunk.size();
@@ -260,7 +260,9 @@ class Store {
 
 inline constexpr std::size_t k_default_disk_budget_bytes = std::size_t{16} << 30;
 
+#if defined(SEPPIA_HAS_CUDA)
 std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerprint,
                             std::size_t full_snapshot_bytes);
+#endif
 
 }  // namespace seppia::tier

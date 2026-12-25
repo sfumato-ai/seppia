@@ -108,12 +108,7 @@ __device__ __forceinline__ void load_block_scale_pair(const void* scales, int ro
 
 __device__ __forceinline__ float2 mx_e4m3x2_to_f32x2(uint32_t word, bool high) {
     const uint16_t packed = static_cast<uint16_t>(high ? (word >> 16) : (word & 0xFFFFu));
-#if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
-    const uint32_t bf2 = fp8x::e4m3x2_to_bf16x2(packed);
-    return make_float2(bf16_lo_to_f32(bf2), bf16_hi_to_f32(bf2));
-#else
     return fp8x::e4m3x2_to_f32x2(packed);
-#endif
 }
 
 template <DenseFormat k_fmt, int Values>

@@ -186,6 +186,35 @@ void test_mhc_oracles_and_mutations(GpuContext& ctx, bool fast) {
 
     DeviceArray<uint16_t> mean_dev(static_cast<std::size_t>(tokens) * hidden);
     mhc::mean_streams(x_dev.get(), tokens, hidden, hc, mean_dev.get(), ctx.stream.get());
+    ctx.sync();
+    {
+        const auto got_pre_col = pre_col_dev.download();
+        const auto got_mean = mean_dev.download();
+        double max_pre_col_err = 0.0;
+        double max_mean_err = 0.0;
+        for (int t = 0; t < tokens; ++t) {
+            for (int d = 0; d < hidden; ++d) {
+                double ref_pre_col = 0.0;
+                double ref_mean = 0.0;
+                for (int s = 0; s < hc; ++s) {
+                    const double xv = static_cast<double>(
+                        x_f32[static_cast<std::size_t>((t * hc + s) * hidden + d)]);
+                    ref_pre_col +=
+                        static_cast<double>(got_pre[static_cast<std::size_t>(t * hc + s)]) * xv;
+                    ref_mean += xv;
+                }
+                ref_mean /= static_cast<double>(hc);
+                const std::size_t idx = static_cast<std::size_t>(t * hidden + d);
+                const double g_pc = static_cast<double>(bf16_to_f32(got_pre_col[idx]));
+                const double g_mn = static_cast<double>(bf16_to_f32(got_mean[idx]));
+                SEPPIA_TEST_CHECK(std::isfinite(g_pc) && std::isfinite(g_mn));
+                max_pre_col_err = std::max(max_pre_col_err, std::abs(g_pc - ref_pre_col));
+                max_mean_err = std::max(max_mean_err, std::abs(g_mn - ref_mean));
+            }
+        }
+        SEPPIA_TEST_CHECK(max_pre_col_err < 3e-2);
+        SEPPIA_TEST_CHECK(max_mean_err < 2e-2);
+    }
 
     std::vector<uint16_t> sub_bf(static_cast<std::size_t>(tokens) * hidden);
     std::vector<float> sub_f32(sub_bf.size());
@@ -251,10 +280,25 @@ void test_mhc_oracles_and_mutations(GpuContext& ctx, bool fast) {
     const auto v_init = out_init_dev.download();
     const auto v_shift = out_shift_dev.download();
     double diff_shift = 0.0;
+    double max_init_err = 0.0;
+    double max_shift_err = 0.0;
     for (int d = 0; d < hidden; ++d) {
-        diff_shift += std::abs(bf16_to_f32(v_init[static_cast<std::size_t>(d)]) -
-                               bf16_to_f32(v_shift[static_cast<std::size_t>(d)]));
+        const double g_init = static_cast<double>(bf16_to_f32(v_init[static_cast<std::size_t>(d)]));
+        const double g_shift =
+            static_cast<double>(bf16_to_f32(v_shift[static_cast<std::size_t>(d)]));
+        double ref_init = 0.0;
+        double ref_shift = 0.0;
+        for (int s = 0; s < hc; ++s) {
+            const double xv = static_cast<double>(x_f32[static_cast<std::size_t>(s * hidden + d)]);
+            ref_init += static_cast<double>(init_pre[static_cast<std::size_t>(s)]) * xv;
+            ref_shift += static_cast<double>(shifted_pre[static_cast<std::size_t>(s)]) * xv;
+        }
+        max_init_err = std::max(max_init_err, std::abs(g_init - ref_init));
+        max_shift_err = std::max(max_shift_err, std::abs(g_shift - ref_shift));
+        diff_shift += std::abs(g_init - g_shift);
     }
+    SEPPIA_TEST_CHECK(max_init_err < 2e-2);
+    SEPPIA_TEST_CHECK(max_shift_err < 2e-2);
     SEPPIA_TEST_CHECK(diff_shift > 1.0);
 
     mhc::compute_mixes(x_dev.get(), 0, fn_dev.get(), alpha_dev.get(), bias_dev.get(),
@@ -288,7 +332,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast = true;
     }
-    if (skip_without_gpu()) return 0;
+    if (skip_without_gpu()) return seppia::test::k_skip_code;
     GpuContext ctx;
     VramScope vram;
     test_mhc_oracles_and_mutations(ctx, fast);

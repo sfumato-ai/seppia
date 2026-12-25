@@ -261,58 +261,59 @@ void RequestScope::record_note(const char* tag, const char* reason, std::size_t 
     entry.already_counted = already_counted;
 }
 
-void Gate::hit(bool active, std::string_view off_reason, bool is_warn) {
+void Gate::hit(bool active, std::string_view off_reason, bool is_warn, std::string_view on_mode) {
     if (RequestScope* sc = t_current_scope; sc != nullptr && sc->engine_perf != nullptr) {
         State& st = state();
         EnginePerf& ep = *sc->engine_perf;
         if (this == &st.decode_graph) {
-            ep.decode_graph.hit_direct(active, off_reason, is_warn);
+            ep.decode_graph.hit_direct(active, off_reason, is_warn, on_mode);
             return;
         }
         if (this == &st.spec_graph) {
-            ep.spec_graph.hit_direct(active, off_reason, is_warn);
+            ep.spec_graph.hit_direct(active, off_reason, is_warn, on_mode);
             return;
         }
         if (this == &st.mega_graph) {
-            ep.mega_graph.hit_direct(active, off_reason, is_warn);
+            ep.mega_graph.hit_direct(active, off_reason, is_warn, on_mode);
             return;
         }
         if (this == &st.wide_suffix) {
-            ep.wide_suffix.hit_direct(active, off_reason, is_warn);
+            ep.wide_suffix.hit_direct(active, off_reason, is_warn, on_mode);
             return;
         }
         if (this == &st.batch_tree) {
-            ep.batch_tree.hit_direct(active, off_reason, is_warn);
+            ep.batch_tree.hit_direct(active, off_reason, is_warn, on_mode);
             return;
         }
         if (this == &st.l2_hints) {
-            ep.l2_hints.hit_direct(active, off_reason, is_warn);
+            ep.l2_hints.hit_direct(active, off_reason, is_warn, on_mode);
             return;
         }
         if (this == &st.l2_persist) {
-            ep.l2_persist.hit_direct(active, off_reason, is_warn);
+            ep.l2_persist.hit_direct(active, off_reason, is_warn, on_mode);
             return;
         }
         if (this == &st.prefill_gemm_pin) {
-            ep.prefill_gemm_pin.hit_direct(active, off_reason, is_warn);
+            ep.prefill_gemm_pin.hit_direct(active, off_reason, is_warn, on_mode);
             return;
         }
         if (this == &st.sliding_l2_split) {
-            ep.sliding_l2_split.hit_direct(active, off_reason, is_warn);
+            ep.sliding_l2_split.hit_direct(active, off_reason, is_warn, on_mode);
             return;
         }
         if (this == &st.moe_mma) {
-            ep.moe_mma.hit_direct(active, off_reason, is_warn);
+            ep.moe_mma.hit_direct(active, off_reason, is_warn, on_mode);
             return;
         }
     }
-    hit_direct(active, off_reason, is_warn);
+    hit_direct(active, off_reason, is_warn, on_mode);
 }
 
 std::string Gate::format() const {
     if (!seen.load(std::memory_order_acquire)) return "N/A";
-    if (!off.load(std::memory_order_acquire)) return "ON";
-    return std::format("OFF({})", reason_str());
+    if (off.load(std::memory_order_acquire)) return std::format("OFF({})", reason_str());
+    std::lock_guard<std::mutex> lk(reason_mu);
+    return mode.empty() ? std::string("ON") : std::format("ON({})", mode);
 }
 
 void GraphStats::record_capture() noexcept {

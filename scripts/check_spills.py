@@ -46,8 +46,9 @@ COLD_ALLOWLIST = (
     "eval_weight_mse", "eval_act_mse", "quantize_w4", "pack_weight_scales",
     "unpack_weight_scales", "fold_smooth", "build_rope", "stream_read_f4",
     "stream_copy_f4", "fill_pattern_u32", "fill_bf16_small", "fill_f16_small",
-    "fill_f32_const", "fill_identity_i32", "fill_small", "test_",
+    "fill_f32_const", "fill_identity_i32", "fill_small",
 )
+COLD_TEST_NAME_RE = re.compile(r"(?:^|[/\\:\s(<,])test_")
 
 
 def find_tool(name: str, explicit: str | None = None) -> str:
@@ -359,6 +360,8 @@ def shorten_symbol(name: str) -> str:
 def is_cold_allowlisted(low: str, allowlist: tuple[str, ...] = COLD_ALLOWLIST) -> bool:
     """Match a COLD_ALLOWLIST token against demangled or, without a demangler, mangled identifiers."""
     low = low.lower()
+    if COLD_TEST_NAME_RE.search(low):
+        return True
     for tok in allowlist:
         tok = tok.lower()
         if tok in low:
@@ -569,7 +572,10 @@ def main(argv: list[str] | None = None) -> int:
         }, indent=2) + "\n", encoding="utf-8")
 
     strict = args.strict_all or args.strict_hot
-    if zero_parsed_fail:
+    zero_matched_fail = strict and (len(records) == 0) and has_nonempty_target and (not args.allow_unparsed)
+    if zero_matched_fail and not zero_parsed_fail:
+        print("check_spills: 0 kernel-arch entries matched filter/arch under --strict-*; failing closed", file=sys.stderr)
+    if zero_parsed_fail or zero_matched_fail:
         return 1
     if uninspected and strict and not args.allow_unparsed:
         return 1

@@ -159,11 +159,33 @@ def test_canonical_demangled_base() -> None:
         assert got == want, f"{raw!r} -> {got!r} != {want!r}"
 
 
+def test_fail_closed_zero_cuda_tus_and_missing_allowlist() -> None:
+    from unittest import mock
+
+    with tempfile.TemporaryDirectory() as td:
+        bdir = Path(td)
+        # Missing explicit --allowlist path must fail closed (rc=1).
+        rc_bad_al = cdk.main(["--build", str(bdir), "--allowlist", str(bdir / "does_not_exist.json")])
+        assert rc_bad_al == 1, f"expected rc=1 for missing --allowlist, got {rc_bad_al}"
+
+        # CPU-only build (0 CUDA TUs / 0 kernel instantiations) must fail closed (rc=1).
+        nm_cli = """
+Symbols from seppia[main.cpp.o]:
+Name | Value | Class| Type | Size | Line | Section
+main |0000000000000000 | T | FUNC|0000000000000010 | | .text
+"""
+        cpu_only = list(cdk.parse_nm_sysv(nm_cli, "seppia").values())
+        with mock.patch.object(cdk, "scan_build_objects", return_value=cpu_only):
+            rc_cpu = cdk.main(["--build", str(bdir), "--no-allowlist"])
+        assert rc_cpu == 1, f"expected rc=1 for 0 CUDA TUs, got {rc_cpu}"
+
+
 def main() -> int:
     test_sti_immunity_and_dead_detection()
     test_allowlist_and_stale_detection()
     test_canonical_demangled_base()
-    print("test_check_dead_kernels OK (3/3 tests passed)")
+    test_fail_closed_zero_cuda_tus_and_missing_allowlist()
+    print("test_check_dead_kernels OK (4/4 tests passed)")
     return 0
 
 

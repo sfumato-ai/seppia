@@ -330,7 +330,15 @@ def evaluate_gates(m: dict[str, Any], args: argparse.Namespace, is_warm: bool) -
         ) if cond
     ]
     for flag, key, _, unit, warm_only in GATES:
-        if not (warm_only and not is_warm) and (limit := getattr(args, flag.replace("-", "_"))) is not None and (val := m[key]) is not None and val > limit:
+        if warm_only and not is_warm:
+            continue
+        limit = getattr(args, flag.replace("-", "_"))
+        if limit is None:
+            continue
+        val = m[key]
+        if val is None:
+            fails.append(f"{flag}: metric '{key}' unavailable (NVML/GPU monitor disabled)")
+        elif val > limit:
             suf = f" {unit}" if unit else ""
             fails.append(f"{flag}: {val}{suf} > {limit}{suf}" if isinstance(limit, int) and isinstance(val, int) else f"{flag}: {val:.2f}{suf} > {limit:.2f}{suf}")
     return fails

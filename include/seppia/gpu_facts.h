@@ -68,23 +68,7 @@ constexpr bool resolve_is_wddm(bool is_windows, bool is_wsl, bool is_integrated,
     return is_wsl || (is_windows && tcc_driver == 0);
 }
 
-constexpr bool has_sm120a_image(int cc) noexcept {
-#if defined(SEPPIA_HAS_SM120F)
-    return cc >= 120 && cc < 130;
-#elif defined(SEPPIA_HAS_SM120A)
-    return
-#if defined(SEPPIA_HAS_SM120A_ARCH)
-        (cc == 120) ||
-#endif
-#if defined(SEPPIA_HAS_SM121A_ARCH)
-        (cc == 121) ||
-#endif
-        false;
-#else
-    (void)cc;
-    return false;
-#endif
-}
+bool has_sm120a_image(int cc) noexcept;
 
 constexpr bool prefers_pinned_prefill_gemm(const Facts& facts) noexcept {
     return facts.cc() == 89;

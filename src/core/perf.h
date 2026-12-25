@@ -28,6 +28,7 @@ struct Gate {
     std::atomic<bool> warn_off{false};
     mutable std::mutex reason_mu;
     std::string reason;
+    std::string mode;
 
     Gate() noexcept = default;
     Gate(const Gate&) = delete;
@@ -39,17 +40,28 @@ struct Gate {
         off.store(false, std::memory_order_relaxed);
         warn_off.store(false, std::memory_order_relaxed);
         reason.clear();
+        mode.clear();
     }
 
-    void hit(bool active, std::string_view off_reason = {}, bool is_warn = true);
+    void hit(bool active, std::string_view off_reason = {}, bool is_warn = true,
+             std::string_view on_mode = {});
 
-    void hit(bool active, const char* off_reason, bool is_warn = true) {
-        hit(active, off_reason ? std::string_view(off_reason) : std::string_view{}, is_warn);
+    void hit(bool active, const char* off_reason, bool is_warn = true,
+             std::string_view on_mode = {}) {
+        hit(active, off_reason ? std::string_view(off_reason) : std::string_view{}, is_warn,
+            on_mode);
     }
 
-    void hit_direct(bool active, std::string_view off_reason = {}, bool is_warn = true) {
+    void hit_direct(bool active, std::string_view off_reason = {}, bool is_warn = true,
+                    std::string_view on_mode = {}) {
         if (!seen.load(std::memory_order_relaxed)) seen.store(true, std::memory_order_release);
-        if (active) return;
+        if (active) {
+            if (!on_mode.empty()) {
+                std::lock_guard<std::mutex> lk(reason_mu);
+                mode = std::string(on_mode);
+            }
+            return;
+        }
         std::lock_guard<std::mutex> lk(reason_mu);
         const bool was_off = off.load(std::memory_order_acquire);
         const bool was_warn = warn_off.load(std::memory_order_acquire);

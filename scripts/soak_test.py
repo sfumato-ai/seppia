@@ -584,6 +584,8 @@ def run_soak(
     rss_kib_ys: list[float] = []
 
     log_offset = 0
+    perf_lines_seen = 0
+    decode_graph_on_count = 0
     if log_path is not None and log_path.is_file():
         log_offset = len(log_path.read_text(encoding="utf-8", errors="replace"))
 
@@ -591,10 +593,14 @@ def run_soak(
     active_sampler = sampler
 
     def _drain_log() -> None:
-        nonlocal log_offset, decode_graph_off_count
+        nonlocal log_offset, perf_lines_seen, decode_graph_on_count, decode_graph_off_count
         if log_path is None or not log_path.is_file():
             return
-        off_c, warn_tags, log_offset = memory_growth.parse_perf_log_delta(log_path, log_offset)
+        seen_c, on_c, off_c, warn_tags, log_offset = memory_growth.parse_perf_log_delta_stats(
+            log_path, log_offset
+        )
+        perf_lines_seen += seen_c
+        decode_graph_on_count += on_c
         decode_graph_off_count += off_c
         forbidden_warns.extend(_filter_warn_tags(warn_tags, eff_allowed, forbid_tags))
 
@@ -926,6 +932,11 @@ def run_soak(
         failures.append(f"validate_max_kl={validate_max_kl} > 0.0")
     if decode_graph_off_count > 0:
         failures.append(f"decode_graph_off_count={decode_graph_off_count} > 0")
+    if log_path is not None:
+        if perf_lines_seen == 0:
+            failures.append("perf_lines_seen=0 (no [seppia:perf] lines observed in server log)")
+        elif decode_graph_on_count == 0 and decode_graph_off_count == 0:
+            failures.append("decode_graph_on_count=0 (no decode_graph=ON observed in server log)")
     if forbidden_warns:
         failures.append(f"forbidden_warns={sorted(set(forbidden_warns))}")
 
@@ -961,6 +972,8 @@ def run_soak(
         "tok_s_end": round(tok_s_end, 3),
         "throughput_retention_ratio": retention,
         "decode_graph_off_count": decode_graph_off_count,
+        "decode_graph_on_count": decode_graph_on_count,
+        "perf_lines_seen": perf_lines_seen,
         "forbidden_warns": sorted(set(forbidden_warns)),
         "failures": failures,
         "passed": len(failures) == 0,

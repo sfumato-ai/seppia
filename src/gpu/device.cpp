@@ -99,7 +99,7 @@ Facts read(int device_index) {
         if (is_image_err) {
             throw std::runtime_error(
                 "gpu::read: no runnable CUDA kernel image for " + dev_info +
-                "; select a supported sm_80/sm_86/sm_89/sm_120 GPU (--device / CUDA_VISIBLE_DEVICES), "
+                "; select a supported sm_86/sm_89/sm_120 GPU (--device / CUDA_VISIBLE_DEVICES), "
                 "update your NVIDIA driver or use the cu128 build, or rebuild with "
                 "-DCMAKE_CUDA_ARCHITECTURES=" + std::to_string(f.cc()));
         }

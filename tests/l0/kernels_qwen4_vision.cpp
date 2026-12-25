@@ -472,14 +472,17 @@ bool test_w4a8_mlp_parity(const GpuContext& ctx, Rng& rng) {
     double dot = 0.0;
     double n1 = 0.0;
     double n2 = 0.0;
+    double err_bf16 = 0.0;
     for (std::size_t i = 0; i < y_bf16.size(); ++i) {
         const double a = y_bf16[i];
         const double b = y_w4a8[i];
         dot += a * b;
         n1 += a * a;
         n2 += b * b;
+        err_bf16 += (a - b) * (a - b);
     }
     const double cos = dot / (std::sqrt(n1) * std::sqrt(n2));
+    const double rel_l2_bf16 = std::sqrt(err_bf16 / std::max(n1, 1e-12));
     vk::BlasScratch blas_nofp8 = blas;
     blas_nofp8.has_fp8 = false;
     DeviceArray<float> d_h_i4bf16(h_init);
@@ -487,16 +490,22 @@ bool test_w4a8_mlp_parity(const GpuContext& ctx, Rng& rng) {
                   ctx.stream.get());
     ctx.sync();
     const auto y_i4bf16 = d_h_i4bf16.download();
-    double d_fp8 = 0.0, na = 0.0, nb = 0.0;
+    double d_fp8 = 0.0, na = 0.0, nb = 0.0, err_fp8 = 0.0;
     for (std::size_t i = 0; i < y_w4a8.size(); ++i) {
-        d_fp8 += static_cast<double>(y_w4a8[i]) * static_cast<double>(y_i4bf16[i]);
-        na += static_cast<double>(y_w4a8[i]) * static_cast<double>(y_w4a8[i]);
-        nb += static_cast<double>(y_i4bf16[i]) * static_cast<double>(y_i4bf16[i]);
+        const double a = static_cast<double>(y_w4a8[i]);
+        const double b = static_cast<double>(y_i4bf16[i]);
+        d_fp8 += a * b;
+        na += a * a;
+        nb += b * b;
+        err_fp8 += (a - b) * (a - b);
     }
     const double cos_w4a8_vs_i4bf16 = d_fp8 / (std::sqrt(na) * std::sqrt(nb));
-    const bool ok = cos > 0.990 && cos_w4a8_vs_i4bf16 > 0.999;
-    std::printf("%s mlp_block bf16 vs w4a8(fp8=%d): cos=%.6f (w4a8_vs_i4bf16=%.6f)\n",
-                ok ? "PASS" : "FAIL", ctx.facts.has_fp8 ? 1 : 0, cos, cos_w4a8_vs_i4bf16);
+    const double rel_l2_w4a8_vs_i4bf16 = std::sqrt(err_fp8 / std::max(nb, 1e-12));
+    const bool ok = cos > 0.990 && rel_l2_bf16 < 0.16 &&
+                    cos_w4a8_vs_i4bf16 > 0.999 && rel_l2_w4a8_vs_i4bf16 < 0.06;
+    std::printf("%s mlp_block bf16 vs w4a8(fp8=%d): cos=%.6f rel_l2=%.4f (w4a8_vs_i4bf16 cos=%.6f rel_l2=%.4f)\n",
+                ok ? "PASS" : "FAIL", ctx.facts.has_fp8 ? 1 : 0, cos, rel_l2_bf16,
+                cos_w4a8_vs_i4bf16, rel_l2_w4a8_vs_i4bf16);
     return ok;
 }
 
@@ -1592,19 +1601,29 @@ int main(int argc, char** argv) {
                 const double after_mib =
                     free0 > free2 ? static_cast<double>(free0 - free2) / (1024.0 * 1024.0) : 0.0;
                 double cos = 1.0;
+                double rel_l2 = 0.0;
                 if (is_ref) {
                     ref_bf16 = out;
                 } else {
                     cos = cosine_bf16(ref_bf16, out);
+                    double err2 = 0.0, ref2 = 0.0;
+                    for (std::size_t i = 0; i < ref_bf16.size(); ++i) {
+                        const double r = static_cast<double>(bf16_to_f32(ref_bf16[i]));
+                        const double g = static_cast<double>(bf16_to_f32(out[i]));
+                        err2 += (g - r) * (g - r);
+                        ref2 += r * r;
+                    }
+                    rel_l2 = std::sqrt(err2 / std::max(ref2, 1e-12));
                 }
                 std::printf("  [mmproj %s] host=%.1f MiB idle_vram=%.1f MiB after_vram=%.1f MiB "
-                            "cold=%.2f ms warm=%.2f ms cos_vs_bf16=%.6f\n",
+                            "cold=%.2f ms warm=%.2f ms cos_vs_bf16=%.6f rel_l2=%.4f\n",
                             label, static_cast<double>(enc.host_bytes()) / (1024.0 * 1024.0),
-                            idle_mib, after_mib, cold_ms, warm_ms, cos);
+                            idle_mib, after_mib, cold_ms, warm_ms, cos, rel_l2);
                 const bool is_4bit =
                     (fmt == gpu::VisionFormat::int4 || fmt == gpu::VisionFormat::nvfp4);
                 const double min_cos = is_4bit ? 0.93 : 0.96;
-                return after_mib <= 4.0 && (is_ref ? true : (cos > min_cos));
+                const double max_rel = is_4bit ? 0.40 : 0.30;
+                return after_mib <= 4.0 && (is_ref ? true : (cos > min_cos && rel_l2 < max_rel));
             };
             ok &= run_fmt(gpu::VisionFormat::bf16, "bf16", true);
             ok &= run_fmt(gpu::VisionFormat::int8, "int8", false);
