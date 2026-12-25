@@ -1,18 +1,16 @@
-# GPU auto-detection for single-architecture "native" builds.
+# GPU auto-detection and compiler-adaptive tuning for single-architecture
+# "native"/"custom" builds.
 #
-# Included from CMakeLists.txt when SEPPIA_ENABLE_LEGACY_ARCH=OFF. Every
-# failure mode is fail-safe: an empty result from
-# seppia_detect_native_gpu_arch() means "keep the default CUDA architectures"
-# and never breaks configuration.
+# Included from CMakeLists.txt; every detection/tuning path is fail-safe:
+# an empty result means "keep the default behaviour" and never breaks
+# configuration. The module is inert until its functions are called, so an
+# untouched default configure gains no cache entries, flags, or messages.
 #
 # Optional inputs:
 #   SEPPIA_NVIDIA_SMI  Path to the nvidia-smi binary (auto-detected when
 #                      unset; point it anywhere to override detection).
 #   SEPPIA_GPU_INDEX   Zero-based GPU index to target on multi-GPU hosts
 #                      (default: the first GPU reported by nvidia-smi).
-
-set(SEPPIA_GPU_INDEX "" CACHE STRING
-    "GPU index to build for when SEPPIA_ENABLE_LEGACY_ARCH=OFF (default: first GPU)")
 
 function(seppia_map_compute_cap cap out_var)
   set(_arch "")
@@ -40,6 +38,8 @@ function(seppia_map_compute_cap cap out_var)
 endfunction()
 
 function(seppia_detect_native_gpu_arch out_var)
+  set(SEPPIA_GPU_INDEX "" CACHE STRING
+      "GPU index to build for when SEPPIA_ENABLE_LEGACY_ARCH=OFF (default: first GPU)")
   set(${out_var} "" PARENT_SCOPE)
   if(NOT SEPPIA_NVIDIA_SMI)
     find_program(SEPPIA_NVIDIA_SMI NAMES nvidia-smi)
@@ -117,6 +117,88 @@ function(seppia_detect_native_gpu_arch out_var)
   set(${out_var} "${_seppia_sel_arch}" PARENT_SCOPE)
 endfunction()
 
+# Probe the fastest available link driver (mold, then lld) for GNU/Clang ELF
+# toolchains. Result is empty when neither is present or the platform is not
+# Linux. Note: lld cannot read GCC GIMPLE LTO objects, so callers must not
+# select it while GCC LTO/IPO is active (seppia_apply_adaptive_optimizations
+# enforces that).
+function(seppia_probe_fast_linker out_var)
+  set(${out_var} "" PARENT_SCOPE)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    return()
+  endif()
+  if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    return()
+  endif()
+  include(CheckLinkerFlag)
+  foreach(_seppia_ld IN ITEMS mold lld)
+    unset(_seppia_linker_probe CACHE)
+    check_linker_flag(CXX "-fuse-ld=${_seppia_ld}" _seppia_linker_probe)
+    if(_seppia_linker_probe)
+      set(${out_var} "${_seppia_ld}" PARENT_SCOPE)
+      return()
+    endif()
+  endforeach()
+endfunction()
+
+# Apply the safe compiler/linker tuning for "tuned" builds (native/custom
+# modes): strict IEEE-754 math flags (never -ffast-math/-Ofast/-use_fast_math,
+# which would break NaN/Inf handling in samplers and quantizers), section
+# splitting with dead-code stripping, and fast-linker auto-detection. Every
+# flag is probed and skipped when unsupported. Non-CUDA link targets only:
+# nvcc rejects -Wl,/-fuse-ld options outright.
+function(seppia_apply_adaptive_optimizations)
+  set(SEPPIA_ADAPTIVE_FLAGS "")
+  set(SEPPIA_FAST_LINKER "")
+  if(NOT MSVC)
+    foreach(_seppia_flag IN ITEMS -fno-math-errno -fno-trapping-math
+                                   -ffunction-sections -fdata-sections)
+      unset(_seppia_has_adaptive_flag CACHE)
+      check_cxx_compiler_flag("${_seppia_flag}" _seppia_has_adaptive_flag)
+      if(_seppia_has_adaptive_flag)
+        list(APPEND SEPPIA_ADAPTIVE_FLAGS "${_seppia_flag}")
+        add_compile_options(
+          "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CONFIG:Debug>>>:${_seppia_flag}>")
+        if(SEPPIA_ENABLE_CUDA)
+          add_compile_options(
+            "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-Xcompiler=${_seppia_flag}>")
+        endif()
+      else()
+        message(STATUS "seppia: host compiler does not support ${_seppia_flag}; skipping it")
+      endif()
+    endforeach()
+    include(CheckLinkerFlag)
+    if(UNIX AND NOT APPLE)
+      foreach(_seppia_link_flag IN ITEMS -Wl,--gc-sections -Wl,-O1 -Wl,--as-needed)
+        unset(_seppia_has_link_flag CACHE)
+        check_linker_flag(CXX "${_seppia_link_flag}" _seppia_has_link_flag)
+        if(_seppia_has_link_flag)
+          add_link_options("$<$<NOT:$<LINK_LANGUAGE:CUDA>>:${_seppia_link_flag}>")
+          list(APPEND SEPPIA_ADAPTIVE_FLAGS "${_seppia_link_flag}")
+        endif()
+      endforeach()
+    elseif(APPLE)
+      unset(_seppia_has_link_flag CACHE)
+      check_linker_flag(CXX "-Wl,-dead_strip" _seppia_has_link_flag)
+      if(_seppia_has_link_flag)
+        add_link_options("$<$<NOT:$<LINK_LANGUAGE:CUDA>>:-Wl,-dead_strip>")
+        list(APPEND SEPPIA_ADAPTIVE_FLAGS "-Wl,-dead_strip")
+      endif()
+    endif()
+    seppia_probe_fast_linker(SEPPIA_FAST_LINKER)
+    if(SEPPIA_FAST_LINKER STREQUAL "lld" AND CMAKE_INTERPROCEDURAL_OPTIMIZATION
+       AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      message(STATUS "seppia: lld cannot link GCC LTO objects; keeping the default linker")
+      set(SEPPIA_FAST_LINKER "")
+    endif()
+    if(SEPPIA_FAST_LINKER)
+      add_link_options("$<$<NOT:$<LINK_LANGUAGE:CUDA>>:-fuse-ld=${SEPPIA_FAST_LINKER}>")
+    endif()
+  endif()
+  set(SEPPIA_ADAPTIVE_FLAGS "${SEPPIA_ADAPTIVE_FLAGS}" PARENT_SCOPE)
+  set(SEPPIA_FAST_LINKER "${SEPPIA_FAST_LINKER}" PARENT_SCOPE)
+endfunction()
+
 function(seppia_native_build_summary)
   message(STATUS "seppia: CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")
   if(SEPPIA_HOST_NATIVE_FLAGS)
@@ -124,6 +206,19 @@ function(seppia_native_build_summary)
     message(STATUS "seppia: host-native flags: ${_seppia_native_flags}")
   else()
     message(STATUS "seppia: host-native flags: none")
+  endif()
+  if(DEFINED SEPPIA_ADAPTIVE_FLAGS)
+    if(SEPPIA_ADAPTIVE_FLAGS)
+      string(REPLACE ";" " " _seppia_adaptive "${SEPPIA_ADAPTIVE_FLAGS}")
+      message(STATUS "seppia: adaptive flags: ${_seppia_adaptive}")
+    else()
+      message(STATUS "seppia: adaptive flags: none supported")
+    endif()
+    if(SEPPIA_FAST_LINKER)
+      message(STATUS "seppia: fast linker: ${SEPPIA_FAST_LINKER}")
+    else()
+      message(STATUS "seppia: fast linker: default")
+    endif()
   endif()
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "/proc/meminfo")
     file(STRINGS "/proc/meminfo" _seppia_meminfo REGEX "^MemAvailable:")
