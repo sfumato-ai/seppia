@@ -536,8 +536,8 @@ bool socket_peer_reset(SocketHandle fd) noexcept {
     }
     WSAPOLLFD pfd{};
     pfd.fd = s;
-    pfd.events = 0;
-    return ::WSAPoll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0;
+    pfd.events = POLLWRNORM;
+    return ::WSAPoll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLERR | POLLNVAL)) != 0;
 #else
     const int s = to_native(fd);
     int err = 0;
