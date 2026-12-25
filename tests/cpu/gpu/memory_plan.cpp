@@ -4153,7 +4153,7 @@ void test_prepare_only_auto_expand_caps_verify_rows_for_moe_residency() {
     fp.default_kv_format = kv::Format::k8v4;
 
     const std::array<gpu::DeviceSnapshot, 1> dev24{make_dev(0, 24, 23, false, false, true)};
-    const gpu::HostSnapshot host = make_host(64, 48, 48);
+    const gpu::HostSnapshot host = make_host(64, 48, false);
 
     gpu::PlanRequest req{};
     req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
