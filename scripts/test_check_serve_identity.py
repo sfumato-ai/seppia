@@ -26,6 +26,7 @@ class MockState:
         self.lock = threading.Lock()
         self.serial_exec_lock = threading.Lock()
         self.in_flight = 0
+        self.active_flags: list[list[bool]] = []
         self.saw_concurrent = False
         self.prompt_calls: dict[str, int] = {}
         self.post_batch_hit = False
@@ -110,10 +111,14 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
             digest = hashlib.sha1(digest_input.encode("utf-8")).hexdigest()[:12]
             is_vision = len(image_urls) > 0
 
+            req_flag = [False]
             with state.lock:
                 state.in_flight += 1
+                state.active_flags.append(req_flag)
                 concurrent = state.in_flight > 1
                 if concurrent:
+                    for active in state.active_flags:
+                        active[0] = True
                     state.saw_concurrent = True
                     if is_vision:
                         state.vision_concurrent_seen = True
@@ -164,13 +169,18 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                     "vision_concurrent_fail",
                     "vision_post_text_drift",
                 ) and not (state.mode in ("post_batch_crash", "post_batch_micro_tie") and after_batch):
-                    time.sleep(0.015)
+                    time.sleep(0.05)
                     with state.lock:
-                        if state.in_flight > 1:
+                        if state.in_flight > 1 or req_flag[0]:
                             concurrent = True
+                            for active in state.active_flags:
+                                active[0] = True
                             state.saw_concurrent = True
                             if is_vision:
                                 state.vision_concurrent_seen = True
+                        after_batch = state.saw_concurrent and not concurrent
+                        if after_batch:
+                            state.post_batch_hit = True
                 if state.mode == "vision_multi_fail" and len(image_urls) >= 2:
                     self._send_json(500, {"error": "multi-image encoder error"})
                     return
@@ -377,6 +387,8 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                 )
             finally:
                 with state.lock:
+                    if req_flag in state.active_flags:
+                        state.active_flags.remove(req_flag)
                     state.in_flight -= 1
 
     class _LargeBacklogHTTPServer(ThreadingHTTPServer):
