@@ -1655,6 +1655,9 @@ void test_supports_predicates_and_cpuid_matrix() {
     SEPPIA_TEST_CHECK(supports_cpu_miss_compute_layer(
         Fmt::exl3, weights::ExpertLayout::row_major, Fmt::exl3, weights::ExpertLayout::row_major,
         weights::GateUpLayout::split, 256, 256, 4, 3, mcg, exl3_ok_flags));
+    SEPPIA_TEST_CHECK(supports_cpu_miss_compute_layer(
+        Fmt::exl3, weights::ExpertLayout::row_major, Fmt::exl3, weights::ExpertLayout::row_major,
+        weights::GateUpLayout::nongated, 256, 256, 4, 4, mcg, exl3_ok_flags));
     SEPPIA_TEST_CHECK(!supports_cpu_miss_compute_layer(
         Fmt::exl3, weights::ExpertLayout::row_major, Fmt::exl3, weights::ExpertLayout::row_major,
         weights::GateUpLayout::split, 256, 256, 4, 3, mcg, weights::k_exl3_flag_moe_strips));
@@ -1664,6 +1667,81 @@ void test_supports_predicates_and_cpuid_matrix() {
     SEPPIA_TEST_CHECK(!supports_cpu_miss_compute_layer(
         Fmt::exl3, weights::ExpertLayout::row_major, Fmt::exl3, weights::ExpertLayout::row_major,
         weights::GateUpLayout::split, 64, 128, 4, 4, mcg, exl3_ok_flags));
+
+    for (const Fmt fmt : {Fmt::q4_k, Fmt::q6_k, Fmt::q8_0, Fmt::iq4_xs, Fmt::nvfp4, Fmt::fp8,
+                          Fmt::bf16, Fmt::q5_k, Fmt::q3_k, Fmt::q2_k}) {
+        SEPPIA_TEST_CHECK(supports_cpu_miss_compute_layer(
+            fmt, weights::ExpertLayout::row_major, fmt, weights::ExpertLayout::row_major,
+            weights::GateUpLayout::split, 256, 256));
+        SEPPIA_TEST_CHECK(supports_cpu_miss_compute_layer(
+            fmt, weights::ExpertLayout::row_major, fmt, weights::ExpertLayout::row_major,
+            weights::GateUpLayout::nongated, 256, 256));
+        SEPPIA_TEST_CHECK(!supports_cpu_miss_compute_layer(
+            fmt, weights::ExpertLayout::s8tc_16x256, fmt, weights::ExpertLayout::row_major,
+            weights::GateUpLayout::split, 256, 256));
+
+        kernels::MoeShape shape{};
+        shape.hidden = 256;
+        shape.inter = 256;
+        shape.experts = 4;
+        shape.top_k = 2;
+
+        kernels::Expert dev_ex{};
+        dev_ex.w13_format = fmt;
+        dev_ex.w2_format = fmt;
+        dev_ex.gate_up = weights::GateUpLayout::split;
+        const std::size_t w13_req = required_expert_plane_bytes(dev_ex, shape, 0u);
+        const std::size_t w2_req = required_expert_plane_bytes(dev_ex, shape, 3u);
+        SEPPIA_TEST_CHECK(w13_req > 0u && w2_req > 0u);
+
+        std::vector<uint8_t> h_w13(static_cast<std::size_t>(shape.experts) * w13_req, 0u);
+        std::vector<uint8_t> h_w2(static_cast<std::size_t>(shape.experts) * w2_req, 0u);
+        std::vector<uint8_t> h_s13;
+        std::vector<uint8_t> h_s2;
+        std::vector<float> h_f13;
+        std::vector<float> h_f2;
+        std::vector<HostSpanMapping> maps;
+        const auto dev_ptr = [](std::uintptr_t slot) noexcept {
+            return reinterpret_cast<const void*>(std::uintptr_t{0x70000000u} +
+                                                 slot * std::uintptr_t{0x04000000u});
+        };
+        dev_ex.w13 = dev_ptr(0u);
+        dev_ex.w2 = dev_ptr(1u);
+        maps.push_back({dev_ex.w13, h_w13.data(), h_w13.size()});
+        maps.push_back({dev_ex.w2, h_w2.data(), h_w2.size()});
+        if (fmt == Fmt::nvfp4) {
+            const std::size_t s13_req = required_expert_plane_bytes(dev_ex, shape, 1u);
+            const std::size_t s2_req = required_expert_plane_bytes(dev_ex, shape, 4u);
+            h_s13.assign(static_cast<std::size_t>(shape.experts) * s13_req, 0u);
+            h_s2.assign(static_cast<std::size_t>(shape.experts) * s2_req, 0u);
+            h_f13.assign(static_cast<std::size_t>(shape.experts), 1.0f);
+            h_f2.assign(static_cast<std::size_t>(shape.experts), 1.0f);
+            dev_ex.w13_scale = dev_ptr(2u);
+            dev_ex.w2_scale = dev_ptr(3u);
+            dev_ex.w13_factor = static_cast<const float*>(dev_ptr(4u));
+            dev_ex.w2_factor = static_cast<const float*>(dev_ptr(5u));
+            maps.push_back({dev_ex.w13_scale, h_s13.data(), h_s13.size()});
+            maps.push_back({dev_ex.w2_scale, h_s2.data(), h_s2.size()});
+            maps.push_back({dev_ex.w13_factor, h_f13.data(), h_f13.size() * sizeof(float)});
+            maps.push_back({dev_ex.w2_factor, h_f2.data(), h_f2.size() * sizeof(float)});
+        }
+
+        kernels::Expert resolved{};
+        std::array<std::size_t, k_spill_planes> strides{};
+        SEPPIA_TEST_CHECK(resolve_host_expert_planes(maps, dev_ex, shape, resolved, strides));
+        SEPPIA_TEST_EQ(resolved.w13, static_cast<const void*>(h_w13.data()));
+        SEPPIA_TEST_EQ(resolved.w2, static_cast<const void*>(h_w2.data()));
+        SEPPIA_TEST_EQ(strides[0u], w13_req);
+        SEPPIA_TEST_EQ(strides[3u], w2_req);
+        if (fmt == Fmt::nvfp4) {
+            SEPPIA_TEST_EQ(resolved.w13_scale, static_cast<const void*>(h_s13.data()));
+            SEPPIA_TEST_EQ(resolved.w2_scale, static_cast<const void*>(h_s2.data()));
+            SEPPIA_TEST_EQ(resolved.w13_factor, h_f13.data());
+            SEPPIA_TEST_EQ(resolved.w2_factor, h_f2.data());
+            SEPPIA_TEST_EQ(strides[2u], sizeof(float));
+            SEPPIA_TEST_EQ(strides[5u], sizeof(float));
+        }
+    }
 
     constexpr uint32_t k_r1_base = (1u << 27) | (1u << 28) | (1u << 12) | (1u << 29);
     constexpr uint32_t k_avx2_ebx = (1u << 5);

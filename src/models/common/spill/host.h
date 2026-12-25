@@ -167,10 +167,18 @@ inline std::size_t measure_spill_hybrid_stage_bytes(
         if (offloaded <= 0) continue;
         const std::size_t plane_count =
             std::min(max_miss_plane_bytes.size(), layer.plane_strides.size());
+        bool has_plane_stride = false;
         for (std::size_t plane_idx = 0; plane_idx < plane_count; ++plane_idx) {
+            if (layer.plane_strides[plane_idx] == 0u) continue;
+            has_plane_stride = true;
             max_miss_plane_bytes[plane_idx] = std::max(
                 max_miss_plane_bytes[plane_idx],
                 checked::mul(offloaded, layer.plane_strides[plane_idx]));
+        }
+        if (!has_plane_stride && layer.expert_slab_bytes > 0u) {
+            max_miss_plane_bytes[0] = std::max(
+                max_miss_plane_bytes[0],
+                checked::mul(offloaded, layer.expert_slab_bytes));
         }
         const std::size_t map_elems =
             checked::add(layer.experts, checked::mul(k_spill_pe128_tail_tokens, layer.top_k));

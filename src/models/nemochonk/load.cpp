@@ -1455,6 +1455,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
     bool use_hybrid_spill =
         spill_experts && cfg.memory_plan.resolved_spill_mode == SpillMode::hybrid;
+    bool has_st_exl3 = false;
+    bool has_gguf_nvfp4 = false;
     if (use_hybrid_spill) {
         for (int b = 0; b < n_blocks; ++b) {
             const BlockSpec& bs = arch.schedule.blocks[static_cast<std::size_t>(b)];
@@ -1469,18 +1471,93 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             if (is_gguf) {
                 const auto* up_ti = bundle.find(pfx + "ffn_up_exps.weight");
                 const auto* dn_ti = bundle.find(pfx + "ffn_down_exps.weight");
-                if (up_ti == nullptr || dn_ti == nullptr ||
-                    up_ti->storage != weights::Storage::mxfp4 ||
-                    dn_ti->storage != weights::Storage::mxfp4) {
+                if (up_ti == nullptr || dn_ti == nullptr) {
                     use_hybrid_spill = false;
                     break;
                 }
-            } else if (!ctx.resolve_exl3_stem(pfx + "experts.0.w1.weight").empty()) {
-                use_hybrid_spill = false;
-                break;
+                const bool up_nv = up_ti->storage == weights::Storage::nvfp4_ggml;
+                const bool dn_nv = dn_ti->storage == weights::Storage::nvfp4_ggml;
+                has_gguf_nvfp4 = has_gguf_nvfp4 || up_nv || dn_nv;
+                const auto ef1 =
+                    up_nv ? std::optional<weights::ExpertFormat>{weights::ExpertFormat::nvfp4}
+                          : model::storage_to_expert(up_ti->storage);
+                const auto ef2 =
+                    dn_nv ? std::optional<weights::ExpertFormat>{weights::ExpertFormat::nvfp4}
+                          : model::storage_to_expert(dn_ti->storage);
+                if (!ef1.has_value() || !ef2.has_value() ||
+                    !supports_cpu_miss_compute_layer(*ef1, weights::ExpertLayout::row_major, *ef2,
+                                                     weights::ExpertLayout::row_major,
+                                                     weights::GateUpLayout::nongated,
+                                                     arch.moe_latent_dim, arch.moe_inter_size)) {
+                    use_hybrid_spill = false;
+                    break;
+                }
+            } else if (const std::string exl3_w1 = ctx.resolve_exl3_stem(pfx + "experts.0.w1.weight");
+                       !exl3_w1.empty()) {
+                has_st_exl3 = true;
+                const std::string exl3_w2 = ctx.resolve_exl3_stem(pfx + "experts.0.w2.weight");
+                const checkpoint::TensorInfo* t1 = bundle.find(exl3_w1 + ".trellis");
+                const checkpoint::TensorInfo* t2 =
+                    exl3_w2.empty() ? nullptr : bundle.find(exl3_w2 + ".trellis");
+                if (t1 == nullptr || t2 == nullptr) {
+                    use_hybrid_spill = false;
+                    break;
+                }
+                const int b1 = model::parse_exl3_trellis_bits(*t1, arch.moe_inter_size,
+                                                              arch.moe_latent_dim, "load");
+                const int b2 = model::parse_exl3_trellis_bits(*t2, arch.moe_latent_dim,
+                                                              arch.moe_inter_size, "load");
+                const uint8_t cb =
+                    (bundle.contains(exl3_w1 + ".mcg") && bundle.contains(exl3_w2 + ".mcg"))
+                        ? static_cast<uint8_t>(weights::Exl3Codebook::mcg)
+                        : uint8_t{0};
+                const uint8_t req_flags = static_cast<uint8_t>(
+                    weights::k_exl3_flag_moe_strips | weights::k_exl3_flag_shared_w13_suh);
+                if (!supports_cpu_miss_compute_layer(
+                        weights::ExpertFormat::exl3, weights::ExpertLayout::row_major,
+                        weights::ExpertFormat::exl3, weights::ExpertLayout::row_major,
+                        weights::GateUpLayout::nongated, arch.moe_latent_dim, arch.moe_inter_size,
+                        static_cast<uint8_t>(b1), static_cast<uint8_t>(b2), cb, req_flags, true)) {
+                    use_hybrid_spill = false;
+                    break;
+                }
             }
         }
     }
+
+    struct DeferredExl3Lru {
+        int block_idx = 0;
+        int moe_idx = 0;
+    };
+    std::vector<DeferredExl3Lru> exl3_spill_candidates;
+    auto bind_exl3_gpu_lru = [&](LayerWeights& lw, weights::Expert& exp, std::size_t moe_idx,
+                                 bool layer_elastic) {
+        if ((exp.exl3_flags & weights::k_exl3_flag_shared_w13_suh) != 0u) {
+            const std::size_t suh_bytes =
+                static_cast<std::size_t>(arch.moe_latent_dim) * sizeof(uint16_t);
+            void* gpu_suh = w->heap.alloc(suh_bytes, model::k_align_bytes);
+            CUDA_CHECK(cudaMemcpyAsync(gpu_suh, exp.w13_scale, suh_bytes, cudaMemcpyDefault,
+                                       stream));
+            exp.w13_scale = gpu_suh;
+        }
+        const int layer_slots = layer_elastic ? m.experts : spill_plan.layer_vram_slots[moe_idx];
+        const int fetch_scratch_slots =
+            layer_elastic ? 0 : spill_plan.layer_fetch_scratch_slots[moe_idx];
+        const int max_lru = fetch_scratch_slots > 0
+                                ? std::max(0, m.experts - 1 - fetch_scratch_slots)
+                                : m.experts;
+        const int clamped_slots = std::clamp(layer_slots, 0, max_lru);
+        const int decode_m = cfg.enable_spec ? 8 : 1;
+        const int min_live_floor =
+            std::min(std::max(1, m.experts - 1), std::max(1, decode_m * std::max(1, m.top_k)));
+        const int layer_floor_slots = std::min(
+            clamped_slots,
+            fetch_scratch_slots > 0 ? 0 : std::max(spill_plan.floor_slots, min_live_floor));
+        const auto backed = w->moe_cache.add_layer(
+            lw.block_idx, m.experts, clamped_slots, fetch_scratch_slots, layer_floor_slots,
+            cfg.kv_grow, exp, lw.moe.cache, w->moe_pinned, w->heap, stream);
+        SEPPIA_CHECK(backed > 0, "nemochonk::load: missing EXL3 expert cache source");
+    };
 
     std::vector<SpillMoeLayerDesc> spill_descs;
     std::vector<int> spill_layer_blocks;
@@ -1530,7 +1607,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
     constexpr std::size_t k_host_ram_floor = std::size_t{2} << 30;
     const bool use_file_mmap_spill =
-        use_hybrid_spill && !planned_spilled_blocks.empty() &&
+        use_hybrid_spill && !has_st_exl3 && !has_gguf_nvfp4 && !planned_spilled_blocks.empty() &&
         (cfg.memory_plan.expert_backing == gpu::ExpertBacking::file_mmap ||
          !os::has_ram_headroom(total_spilled_host_bytes, k_host_ram_floor) ||
          total_spilled_host_bytes > os::host_pin_limit_bytes());
@@ -1540,42 +1617,45 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     std::size_t repacked_layer_stride = 0;
     std::size_t repacked_layer_cursor = 0;
     std::size_t spill_mmap_total_bytes = 0;
-    if (use_file_mmap_spill && !is_gguf) {
+    if (use_file_mmap_spill && !is_gguf && !has_st_exl3) {
         repacked_st_mmap = open_or_build_repacked_mxfp4_mmap(
             cfg, ctx, planned_spilled_blocks, m.experts, st_w1_exp_bytes, st_w2_exp_bytes,
             repacked_w2_off, repacked_layer_stride);
         spill_host_owners.push_back(repacked_st_mmap);
     }
 
-    auto push_hybrid_spill_desc = [&](const LayerWeights& lw, const weights::Expert& exp,
-                                      std::size_t w1_stride, std::size_t w2_stride,
-                                      int clamped_slots, bool is_unpinned,
-                                      const os::MappedFile* w1_file = nullptr,
-                                      const os::MappedFile* w2_file = nullptr) {
-        SpillMoeLayerDesc desc{};
-        desc.layer = lw.block_idx;
-        desc.vram_slots = clamped_slots;
-        const std::size_t mi = static_cast<std::size_t>(lw.moe_index);
-        desc.slot_weight = (mi < k_moe_miss_weights.size()) ? k_moe_miss_weights[mi] : 1.0f;
-        desc.w13_stride_bytes = w1_stride;
-        desc.w2_stride_bytes = w2_stride;
-        desc.host_experts = exp;
-        desc.w13_file = w1_file;
-        desc.w2_file = w2_file;
-        desc.is_host_unpinned = is_unpinned;
-        desc.shape = kernels::MoeShape{
-            .hidden = arch.moe_latent_dim,
-            .inter = arch.moe_inter_size,
-            .experts = m.experts,
-            .top_k = m.top_k,
-            .softcap_act = false,
-            .swiglu_limit = 0.0f,
-            .act = kernels::MoeAct::squared_relu_tanh,
-            .act_clamp = arch.act_clamp,
-        };
-        spill_descs.push_back(desc);
-        spill_layer_blocks.push_back(lw.block_idx);
+    const kernels::MoeShape moe_shape{
+        .hidden = arch.moe_latent_dim,
+        .inter = arch.moe_inter_size,
+        .experts = m.experts,
+        .top_k = m.top_k,
+        .softcap_act = false,
+        .swiglu_limit = 0.0f,
+        .act = kernels::MoeAct::squared_relu_tanh,
+        .act_clamp = arch.act_clamp,
     };
+
+    auto push_hybrid_spill_desc =
+        [&](const LayerWeights& lw, const weights::Expert& exp,
+            const std::array<std::size_t, k_spill_planes>& plane_strides, int clamped_slots,
+            bool is_unpinned, const os::MappedFile* w1_file = nullptr,
+            const os::MappedFile* w2_file = nullptr) {
+            SpillMoeLayerDesc desc{};
+            desc.layer = lw.block_idx;
+            desc.vram_slots = clamped_slots;
+            const std::size_t mi = static_cast<std::size_t>(lw.moe_index);
+            desc.slot_weight = (mi < k_moe_miss_weights.size()) ? k_moe_miss_weights[mi] : 1.0f;
+            desc.plane_strides = plane_strides;
+            desc.w13_stride_bytes = plane_strides[0];
+            desc.w2_stride_bytes = plane_strides[3];
+            desc.host_experts = exp;
+            desc.w13_file = w1_file;
+            desc.w2_file = w2_file;
+            desc.is_host_unpinned = is_unpinned;
+            desc.shape = moe_shape;
+            spill_descs.push_back(desc);
+            spill_layer_blocks.push_back(lw.block_idx);
+        };
 
     auto register_hybrid_mmap_layer =
         [&](LayerWeights& lw, weights::Expert& exp, const os::MappedFile* w1_mapped,
@@ -1586,8 +1666,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             exp.w13 = const_cast<std::byte*>(h_w1);
             exp.w2 = const_cast<std::byte*>(h_w2);
             const int clamped_slots = std::clamp(layer_slots, 1, m.experts - 1);
-            push_hybrid_spill_desc(lw, exp, w1_stride, w2_stride, clamped_slots, true, w1_mapped,
-                                   w2_mapped);
+            std::array<std::size_t, k_spill_planes> strides{};
+            strides[0] = w1_stride;
+            strides[3] = w2_stride;
+            push_hybrid_spill_desc(lw, exp, strides, clamped_slots, true, w1_mapped, w2_mapped);
             mmap_advise_entries.push_back(MmapAdviseEntry{
                 .w13_mapped = w1_mapped,
                 .w13_base = h_w1,
@@ -1698,7 +1780,19 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             if (layer_use_hybrid) {
                 exp.w13 = h_w1;
                 exp.w2 = h_w2;
-                push_hybrid_spill_desc(lw, exp, w1_stride, w2_stride,
+                exp.w13_scale = h_w1_sc;
+                exp.w2_scale = h_w2_sc;
+                const std::array<std::size_t, k_spill_planes> strides{
+                    w1_stride,
+                    w1_sc_stride,
+                    exp.w13_factor != nullptr ? sizeof(float) : std::size_t{0},
+                    w2_stride,
+                    w2_sc_stride,
+                    exp.w2_factor != nullptr ? sizeof(float) : std::size_t{0},
+                    std::size_t{0},
+                    std::size_t{0},
+                };
+                push_hybrid_spill_desc(lw, exp, strides,
                                        std::clamp(layer_slots, 1, m.experts - 1), is_unpinned);
                 return;
             }
@@ -1938,17 +2032,31 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 exp.w13_format = *ef1;
                 exp.w2_format = *ef2;
 
+                const std::size_t moe_idx = static_cast<std::size_t>(bs.moe_index);
+                const bool layer_elastic = is_layer_elastic_full(b);
+                const bool layer_spilled =
+                    spill_experts && spill_plan.layer_vram_slots[moe_idx] < m.experts;
+                const bool gguf_hybrid = use_hybrid_spill && layer_spilled && !layer_elastic;
+
                 if (up_nvfp4) {
-                    exp.w13_factor = upload_f32_vec(
-                        w->heap,
-                        model::read_gguf_nvfp4_expert_scales(bundle, up_ti->name, m.experts),
-                        stream);
+                    auto factors = std::make_shared<std::vector<float>>(
+                        model::read_gguf_nvfp4_expert_scales(bundle, up_ti->name, m.experts));
+                    if (gguf_hybrid) {
+                        exp.w13_factor = factors->data();
+                        spill_host_owners.push_back(std::move(factors));
+                    } else {
+                        exp.w13_factor = upload_f32_vec(w->heap, *factors, stream);
+                    }
                 }
                 if (dn_nvfp4) {
-                    exp.w2_factor = upload_f32_vec(
-                        w->heap,
-                        model::read_gguf_nvfp4_expert_scales(bundle, dn_ti->name, m.experts),
-                        stream);
+                    auto factors = std::make_shared<std::vector<float>>(
+                        model::read_gguf_nvfp4_expert_scales(bundle, dn_ti->name, m.experts));
+                    if (gguf_hybrid) {
+                        exp.w2_factor = factors->data();
+                        spill_host_owners.push_back(std::move(factors));
+                    } else {
+                        exp.w2_factor = upload_f32_vec(w->heap, *factors, stream);
+                    }
                 }
 
                 const std::size_t w1_stride =
@@ -1968,10 +2076,6 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                 static_cast<std::size_t>(arch.moe_inter_size / 16))
                              : std::size_t{0};
 
-                const std::size_t moe_idx = static_cast<std::size_t>(bs.moe_index);
-                const bool layer_elastic = is_layer_elastic_full(b);
-                const bool layer_spilled =
-                    spill_experts && spill_plan.layer_vram_slots[moe_idx] < m.experts;
                 std::vector<std::byte> raw_tmp;
                 if (!layer_spilled && !layer_elastic) {
                     auto upload_resident = [&](const checkpoint::TensorInfo& ti, bool is_nvfp4,
@@ -2040,7 +2144,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                     arch.moe_latent_dim, arch.moe_inter_size, repack_threads);
                             }
                         },
-                        layer_elastic || up_nvfp4 || dn_nvfp4, w1_sc_stride, w2_sc_stride);
+                        layer_elastic, w1_sc_stride, w2_sc_stride);
                 }
             } else if (!ctx.resolve_exl3_stem(pfx + "experts.0.w1.weight").empty()) {
                 const std::string e0_w1 = ctx.resolve_exl3_stem(pfx + "experts.0.w1.weight");
@@ -2089,37 +2193,30 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 exp = model::exl3_load_expert_slab(bundle, ctx.uploader, alloc_gpu, stream, er);
                 exp.gate_up = kernels::GateUpLayout::nongated;
                 if (use_gpu_lru) {
-                    if ((exp.exl3_flags & weights::k_exl3_flag_shared_w13_suh) != 0u) {
-                        const std::size_t suh_bytes =
-                            static_cast<std::size_t>(arch.moe_latent_dim) * sizeof(uint16_t);
-                        void* gpu_suh = alloc_gpu(suh_bytes);
-                        CUDA_CHECK(cudaMemcpyAsync(gpu_suh, exp.w13_scale, suh_bytes,
-                                                   cudaMemcpyDefault, stream));
-                        exp.w13_scale = gpu_suh;
-                    }
                     w->moe_host_layers++;
                     w->moe_host_bytes += exl3_host_bytes;
-                    const int layer_slots =
-                        layer_elastic ? m.experts : spill_plan.layer_vram_slots[moe_idx];
-                    const int fetch_scratch_slots =
-                        layer_elastic ? 0 : spill_plan.layer_fetch_scratch_slots[moe_idx];
-                    const int max_lru = fetch_scratch_slots > 0
-                                            ? std::max(0, m.experts - 1 - fetch_scratch_slots)
-                                            : m.experts;
-                    const int clamped_slots = std::clamp(layer_slots, 0, max_lru);
-                    const int decode_m = cfg.enable_spec ? 8 : 1;
-                    const int min_live_floor =
-                        std::min(std::max(1, m.experts - 1),
-                                 std::max(1, decode_m * std::max(1, m.top_k)));
-                    const int layer_floor_slots = std::min(
-                        clamped_slots,
-                        fetch_scratch_slots > 0 ? 0
-                                                : std::max(spill_plan.floor_slots, min_live_floor));
-                    const auto backed = w->moe_cache.add_layer(
-                        lw.block_idx, m.experts, clamped_slots, fetch_scratch_slots,
-                        layer_floor_slots, cfg.kv_grow, exp, lw.moe.cache, w->moe_pinned, w->heap,
-                        stream);
-                    SEPPIA_CHECK(backed > 0, "nemochonk::load: missing EXL3 expert cache source");
+                    if (use_hybrid_spill && layer_spilled && !layer_elastic) {
+                        kernels::Expert host_ex{};
+                        std::array<std::size_t, k_spill_planes> plane_strides{};
+                        const bool can_hybrid =
+                            supports_cpu_miss_compute_layer(
+                                exp.w13_format, exp.w13_layout, exp.w2_format, exp.w2_layout,
+                                exp.gate_up, moe_shape.hidden, moe_shape.inter, exp.exl3_w13_bits,
+                                exp.exl3_w2_bits, exp.exl3_codebook, exp.exl3_flags, true) &&
+                            resolve_pinned_host_experts(w->moe_pinned, exp, moe_shape, host_ex,
+                                                        plane_strides);
+                        exl3_spill_candidates.push_back(DeferredExl3Lru{b, bs.moe_index});
+                        if (can_hybrid) {
+                            push_hybrid_spill_desc(
+                                lw, host_ex, plane_strides,
+                                std::clamp(spill_plan.layer_vram_slots[moe_idx], 1, m.experts - 1),
+                                false);
+                        } else {
+                            use_hybrid_spill = false;
+                        }
+                    } else {
+                        bind_exl3_gpu_lru(lw, exp, moe_idx, layer_elastic);
+                    }
                 }
             } else {
                 const std::size_t w1_exp_bytes =
@@ -2248,6 +2345,15 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             h = hash_mix(h, static_cast<uint64_t>(exp.w2_format));
             h = hash_mix(h, static_cast<uint64_t>(exp.w13_layout));
             h = hash_mix(h, static_cast<uint64_t>(exp.w2_layout));
+        }
+    }
+
+    if (!use_hybrid_spill && !exl3_spill_candidates.empty()) {
+        spill_descs.clear();
+        spill_layer_blocks.clear();
+        for (const DeferredExl3Lru& cand : exl3_spill_candidates) {
+            LayerWeights& lw = w->layers[static_cast<std::size_t>(cand.block_idx)];
+            bind_exl3_gpu_lru(lw, lw.moe.experts, static_cast<std::size_t>(cand.moe_idx), false);
         }
     }
 

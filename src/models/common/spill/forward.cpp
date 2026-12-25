@@ -2361,7 +2361,6 @@ bool SpillMoe::is_fallback_vmm() const noexcept {
     return impl_ != nullptr ? impl_->is_fallback_vmm : true;
 }
 
-// dead-wiring-ok: model-loader-seam
 bool resolve_pinned_host_experts(std::span<const cuda::PinnedHost> pinned,
                                  const kernels::Expert& dev_expert, const kernels::MoeShape& shape,
                                  kernels::Expert& host_expert_out,

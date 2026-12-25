@@ -516,7 +516,19 @@ void check_weights(const FamilyFixtureSpec& spec, EncodedRow row,
         SEPPIA_TEST_EQ(layer.experts, static_cast<int>(experts));
         SEPPIA_TEST_EQ(layer.expert_slab_bytes * experts,
                        expected_aligned(row.bytes_per_256 * rows_per_expert * experts));
-        SEPPIA_TEST_EQ(fp.supports_cpu_miss_compute, row.storage == Storage::mxfp4);
+        const auto expected_fmt =
+            row.storage == Storage::nvfp4_ggml
+                ? std::optional<weights::ExpertFormat>{weights::ExpertFormat::nvfp4}
+                : model::storage_to_expert(row.storage);
+        const bool expect_cpu_miss =
+            expected_fmt.has_value() &&
+            supports_cpu_miss_compute_format(*expected_fmt, weights::ExpertLayout::row_major);
+        SEPPIA_TEST_EQ(fp.supports_cpu_miss_compute, expect_cpu_miss);
+        SEPPIA_TEST_EQ(fp.measure_hybrid_stage_bytes != nullptr, expect_cpu_miss);
+        if (spec.id == ArchFamily::nemochonk) {
+            SEPPIA_TEST_EQ(fp.supports_mmap_experts,
+                           expect_cpu_miss && row.storage != Storage::nvfp4_ggml);
+        }
     }
 }
 
@@ -2117,6 +2129,72 @@ void test_tensor_conservation_zero_silent_drops() {
                    expected_aligned(a.size()) + expected_aligned(b.size()));
 }
 
+void test_safetensors_cpu_miss_footprint_matrix() {
+    test::TempDir tmp("seppia_st_cpu_miss");
+    ModelConfig cfg{};
+    cfg.hidden = 256;
+    cfg.num_layers = 2;
+    cfg.vocab_size = 1024;
+    cfg.experts = 4;
+    cfg.top_k = 2;
+
+    auto probe_st = [&](const std::string& fname,
+                        const std::vector<safetensors::WriteTensor>& tensors) {
+        const fs::path p = tmp.child(fname);
+        safetensors::write_file(p, tensors);
+        FootprintProbeInput in{};
+        in.model_path = p;
+        in.config = cfg;
+        in.profile.precision.dense = weights::DenseFormat::bf16;
+        in.use_pruned_unembed = false;
+        return probe_standard_footprint(in);
+    };
+
+    const std::vector<std::byte> bf16_w(256u * 128u * 2u, std::byte{0});
+    const gpu::ModelFootprint fp_bf16 = probe_st("bf16.safetensors", {
+        {"model.layers.0.mlp.experts.0.gate_proj.weight", Storage::bf16, {128, 256}, bf16_w},
+    });
+    SEPPIA_TEST_CHECK(fp_bf16.supports_cpu_miss_compute);
+    SEPPIA_TEST_CHECK(fp_bf16.measure_hybrid_stage_bytes != nullptr);
+    const std::array<int, 1> offloaded{2};
+    SEPPIA_TEST_CHECK(fp_bf16.measure_hybrid_stage_bytes(fp_bf16.moe_layers, offloaded) >
+                      2u * fp_bf16.moe_layers[0].expert_slab_bytes);
+
+    const std::vector<std::byte> fp8_w(128u * 256u, std::byte{0});
+    const std::vector<std::byte> fp8_sc(2u * 4u, std::byte{0});
+    const gpu::ModelFootprint fp_fp8 = probe_st("fp8_block.safetensors", {
+        {"model.layers.0.mlp.experts.0.gate_proj.weight", Storage::fp8_e4m3, {128, 256}, fp8_w},
+        {"model.layers.0.mlp.experts.0.gate_proj.weight_scale_inv", Storage::f32, {1, 2}, fp8_sc},
+    });
+    SEPPIA_TEST_CHECK(fp_fp8.supports_cpu_miss_compute);
+
+    const gpu::ModelFootprint fp_fp8_unscaled = probe_st("fp8_raw.safetensors", {
+        {"model.layers.0.mlp.experts.0.gate_proj.weight", Storage::fp8_e4m3, {128, 256}, fp8_w},
+    });
+    SEPPIA_TEST_CHECK(!fp_fp8_unscaled.supports_cpu_miss_compute);
+
+    const std::vector<std::byte> nv_w(128u * 128u, std::byte{0});
+    const std::vector<std::byte> nv_s2(4u, std::byte{0});
+    const gpu::ModelFootprint fp_nv = probe_st("nvfp4.safetensors", {
+        {"model.layers.0.mlp.experts.0.gate_proj.weight", Storage::u8, {128, 128}, nv_w},
+        {"model.layers.0.mlp.experts.0.gate_proj.weight_scale_2", Storage::f32, {1}, nv_s2},
+    });
+    SEPPIA_TEST_CHECK(fp_nv.supports_cpu_miss_compute);
+
+    const std::vector<std::byte> tr_w(128u * 256u / 2u, std::byte{0});
+    const std::vector<std::byte> mcg_b(4u, std::byte{0});
+    const gpu::ModelFootprint fp_exl3_ok = probe_st("exl3_mcg.safetensors", {
+        {"model.layers.0.mlp.experts.0.gate_proj.trellis", Storage::i16, {128, 64}, tr_w},
+        {"model.layers.0.mlp.experts.0.gate_proj.mcg", Storage::i32, {1}, mcg_b},
+    });
+    SEPPIA_TEST_CHECK(fp_exl3_ok.supports_cpu_miss_compute);
+
+    const gpu::ModelFootprint fp_exl3_bad = probe_st("exl3_nomcg.safetensors", {
+        {"model.layers.0.mlp.experts.0.gate_proj.trellis", Storage::i16, {128, 64}, tr_w},
+    });
+    SEPPIA_TEST_CHECK(!fp_exl3_bad.supports_cpu_miss_compute);
+}
+
 }  // namespace
 
 int main() {
@@ -2140,5 +2218,6 @@ int main() {
         test_exl3_head();
         test_overlaid_weight_stream();
         test_tensor_conservation_zero_silent_drops();
+        test_safetensors_cpu_miss_footprint_matrix();
     });
 }

@@ -388,6 +388,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         std::array<std::size_t, 6> planes{stride, 0, 0, stride};
         auto slab = checked::add(stride, stride);
         bool is_exl3 = false;
+        bool exl3_cpu_miss_ok = false;
         bool has_mxfp4_scales = false;
         if (bundle_is_safetensors) {
             for (std::string_view nm : bundle.names()) {
@@ -410,6 +411,20 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                         slab = checked::add(checked::add(e1, e2),
                                             checked::add(checked::add(w1_suh, w1_svh),
                                                          checked::add(w2_suh, w2_svh)));
+                        const std::string_view stem =
+                            nm.substr(0, nm.size() - std::string_view(".trellis").size());
+                        const uint8_t cb =
+                            bundle.contains(std::string(stem) + ".mcg")
+                                ? static_cast<uint8_t>(weights::Exl3Codebook::mcg)
+                                : uint8_t{0};
+                        const uint8_t req_flags = static_cast<uint8_t>(
+                            weights::k_exl3_flag_moe_strips | weights::k_exl3_flag_shared_w13_suh);
+                        exl3_cpu_miss_ok = supports_cpu_miss_compute_layer(
+                            weights::ExpertFormat::exl3, weights::ExpertLayout::row_major,
+                            weights::ExpertFormat::exl3, weights::ExpertLayout::row_major,
+                            weights::GateUpLayout::nongated, arch.moe_latent_dim,
+                            arch.moe_inter_size, static_cast<uint8_t>(bits),
+                            static_cast<uint8_t>(bits), cb, req_flags, true);
                     }
                 }
                 if (nm.find(".experts.0.w1.weight_scale") != std::string_view::npos) {
@@ -441,9 +456,14 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                 layer.plane_strides = planes;
                 layer.resident_only = false;
             }
-            fp.supports_cpu_miss_compute = !is_exl3 && has_mxfp4_scales;
+            fp.supports_cpu_miss_compute = (is_exl3 && exl3_cpu_miss_ok) || has_mxfp4_scales;
         }
-        fp.supports_mmap_experts = fp.supports_cpu_miss_compute;
+        const bool is_single_plane_gguf =
+            !bundle_is_safetensors && !fp.moe_layers.empty() &&
+            fp.moe_layers[0].plane_strides[1] == 0u && fp.moe_layers[0].plane_strides[4] == 0u;
+        fp.supports_mmap_experts =
+            fp.supports_cpu_miss_compute &&
+            (bundle_is_safetensors ? (!is_exl3 && has_mxfp4_scales) : is_single_plane_gguf);
         fp.measure_hybrid_stage_bytes =
             fp.supports_cpu_miss_compute ? measure_spill_hybrid_stage_bytes : nullptr;
 

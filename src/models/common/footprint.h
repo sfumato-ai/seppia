@@ -872,7 +872,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
     };
     std::map<int, ExpertTensors> experts;
     bool has_moe_weight_tensor = false;
-    bool all_moe_mxfp4_row_major = true;
+    bool all_moe_cpu_miss_supported = true;
 
     for (const auto& ti : bundle.tensors()) {
         const std::string_view name = ti.name;
@@ -938,10 +938,35 @@ inline gpu::ModelFootprint probe_standard_footprint(
                 }
                 if (!is_moe_aux_meta_tensor(name)) {
                     has_moe_weight_tensor = true;
-                    const auto fmt = model::storage_to_expert(ti.storage);
-                    if (!fmt.has_value() || *fmt != weights::ExpertFormat::mxfp4 ||
+                    std::optional<weights::ExpertFormat> fmt;
+                    if (ti.storage == weights::Storage::nvfp4_ggml) {
+                        fmt = weights::ExpertFormat::nvfp4;
+                    } else if (!name.starts_with("blk.")) {
+                        if (ti.storage == weights::Storage::fp8_e4m3 &&
+                            bundle.contains(std::string(name) + "_scale_inv")) {
+                            fmt = weights::ExpertFormat::fp8_block;
+                        } else if (ti.storage == weights::Storage::u8) {
+                            const auto stem = strip_tensor_weight_suffix(name);
+                            if (!stem.empty() &&
+                                (bundle.contains(std::string(stem) + ".weight_scale_2") ||
+                                 bundle.contains(std::string(stem) + ".weight_global_scale"))) {
+                                fmt = weights::ExpertFormat::nvfp4;
+                            }
+                        } else if (name.ends_with(".trellis") &&
+                                   ti.storage == weights::Storage::i16) {
+                            const auto stem = strip_tensor_weight_suffix(name);
+                            if (!stem.empty() && bundle.contains(std::string(stem) + ".mcg")) {
+                                fmt = weights::ExpertFormat::exl3;
+                            }
+                        } else {
+                            fmt = model::storage_to_expert(ti.storage);
+                        }
+                    } else {
+                        fmt = model::storage_to_expert(ti.storage);
+                    }
+                    if (!fmt.has_value() ||
                         !supports_cpu_miss_compute_format(*fmt, weights::ExpertLayout::row_major)) {
-                        all_moe_mxfp4_row_major = false;
+                        all_moe_cpu_miss_supported = false;
                     }
                 }
                 continue;
@@ -1020,7 +1045,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
             });
         }
         fp.supports_cpu_miss_compute =
-            has_moe_weight_tensor && all_moe_mxfp4_row_major && !fp.moe_layers.empty();
+            has_moe_weight_tensor && all_moe_cpu_miss_supported && !fp.moe_layers.empty();
         if (fp.supports_cpu_miss_compute) {
             fp.measure_hybrid_stage_bytes = measure_spill_hybrid_stage_bytes;
         }
