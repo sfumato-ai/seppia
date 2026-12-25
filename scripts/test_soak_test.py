@@ -79,7 +79,6 @@ class _FakeSoakServer:
         wedged_slots_after_abort: int = 0,
         drift_solo_on_call: int | None = None,
         drift_batch_on_call: int | None = None,
-        slow_after_calls: int | None = None,
         enable_kv_grow: bool = False,
         disable_vmm_shrink: bool = False,
         enable_tiering: bool = False,
@@ -93,7 +92,6 @@ class _FakeSoakServer:
         self.wedged_slots_after_abort = wedged_slots_after_abort
         self.drift_solo_on_call = drift_solo_on_call
         self.drift_batch_on_call = drift_batch_on_call
-        self.slow_after_calls = slow_after_calls
         self.enable_kv_grow = enable_kv_grow
         self.disable_vmm_shrink = disable_vmm_shrink
         self.enable_tiering = enable_tiering
@@ -291,8 +289,6 @@ class _FakeSoakServer:
                         if parent.drift_batch_on_call is not None and call_no >= parent.drift_batch_on_call and concurrent_now >= 2:
                             reply = "CORRUPTED BATCH OUTPUT DRIFT"
                         comp_toks = 16
-                        if parent.slow_after_calls is not None and call_no >= parent.slow_after_calls:
-                            comp_toks = 4
                         self._send_json(
                             200,
                             {
@@ -410,6 +406,47 @@ class _SequenceSampler:
 
 
 class SoakTestSuite(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tok_s_patcher = mock.patch.object(soak_test, "_extract_cycle_tok_s", return_value=100.0)
+        self._tok_s_patcher.start()
+        self.addCleanup(self._tok_s_patcher.stop)
+
+    def test_extract_cycle_tok_s_batch_and_solo_calculation(self) -> None:
+        self._tok_s_patcher.stop()
+        self.assertAlmostEqual(
+            soak_test._extract_cycle_tok_s({"batch_agg_tok_s": 142.5, "solo": {"p0": {"completion_tokens": 10, "elapsed_s": 1.0}}}),
+            142.5,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            soak_test._extract_cycle_tok_s({"batch_agg_tok_s": 80}),
+            80.0,
+            places=6,
+        )
+        solo_rep = {
+            "solo": {
+                "p0": {"completion_tokens": 30, "elapsed_s": 0.5},
+                "p1": {"completion_tokens": 90, "elapsed_s": 1.5},
+            }
+        }
+        self.assertAlmostEqual(soak_test._extract_cycle_tok_s(solo_rep), 60.0, places=6)
+        for bad_batch in (None, False, True, 0.0, -10.0, float("nan"), float("inf"), "100"):
+            with self.subTest(bad_batch=bad_batch):
+                self.assertAlmostEqual(
+                    soak_test._extract_cycle_tok_s({"batch_agg_tok_s": bad_batch, **solo_rep}),
+                    60.0,
+                    places=6,
+                )
+        self.assertEqual(soak_test._extract_cycle_tok_s({}), 0.0)
+        self.assertEqual(
+            soak_test._extract_cycle_tok_s({"solo": {"p0": {"completion_tokens": 16, "elapsed_s": 0.0}}}),
+            0.0,
+        )
+        self.assertEqual(
+            soak_test._extract_cycle_tok_s({"solo": {"p0": {"completion_tokens": 0, "elapsed_s": 1.0}}}),
+            0.0,
+        )
+
     def test_strictly_acyclic_imports_no_release_gate_gpu(self) -> None:
         src = (SCRIPTS_DIR / "soak_test.py").read_text(encoding="utf-8")
         tree = ast.parse(src)

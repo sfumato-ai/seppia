@@ -36,7 +36,6 @@ FORBIDDEN_ALWAYS_WARN_TAGS: frozenset[str] = frozenset(
 AUTO_MAX_CTX_ALLOWED_WARN_TAGS: frozenset[str] = frozenset(
     {"auto_embed_host", "ctx_reconciled_post_capture"}
 )
-AUTO_MAX_CTX_FORBIDDEN_WARN_TAGS: frozenset[str] = FORBIDDEN_ALWAYS_WARN_TAGS
 _WARN_TAG_RE = re.compile(r"^([A-Za-z0-9_]+)\(")
 _DECODE_GRAPH_OFF_RE = re.compile(r"\bdecode_graph=OFF(?:\([^)]*\))?(?=\s|$)")
 
@@ -288,9 +287,6 @@ def stats_active_slots(stats: Any) -> int:
             if type(val) is int:
                 return val
     return 0
-
-
-_stats_active_slots = stats_active_slots
 
 
 def exercise_auto_max_ctx(
