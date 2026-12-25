@@ -137,7 +137,7 @@ void test_anti_thrash_cancel_timeout_and_lease_lifetime() {
 
     std::atomic<bool> swap_started{false};
     std::atomic<bool> swap_done{false};
-    serve::RouterStatus swap_res{};
+    serve::RouterResult swap_res{};
     std::thread swapper([&] {
         swap_started.store(true, std::memory_order_release);
         swap_res = slow_router.load("m-b");
