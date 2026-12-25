@@ -439,6 +439,11 @@ CgroupMemCap read_cgroup_v1_mem(
     const std::filesystem::path& proc_cgroup_path, const std::filesystem::path& cgroup_root,
     std::size_t host_total_bytes = std::numeric_limits<std::size_t>::max()) noexcept;
 HostMemInfo clamp_cgroup_mem(HostMemInfo info, const CgroupMemCap& cg) noexcept;
+HostCapacity finalize_host_capacity(HostMemInfo info, const CgroupMemCap& cg,
+                                    std::size_t cma_total_bytes, std::size_t ram_cap_bytes,
+                                    std::optional<std::size_t> pin_limit_override_bytes,
+                                    std::optional<std::size_t> pin_headroom_override_bytes,
+                                    bool live, bool wddm_host) noexcept;
 
 inline constexpr std::size_t k_pagefile_reserve_bytes = std::size_t{4} << 30;
 

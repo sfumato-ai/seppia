@@ -41,6 +41,8 @@ struct MockNvmlState {
     std::vector<NvmlProcessInfo> graphics_procs;
     std::atomic<bool> use_proc_lists{false};
     std::atomic<int> gfx_grow_steps_remaining{0};
+    std::atomic<bool> endless_grow{false};
+    std::atomic<unsigned int> forced_insufficient_count{0};
 };
 
 MockNvmlState* g_mock = nullptr;
@@ -108,6 +110,15 @@ NvmlReturn mock_temp(NvmlDevice, unsigned int, unsigned int* temp) {
 NvmlReturn serve_proc_list(const std::vector<NvmlProcessInfo>& list, NvmlReturn rc,
                            unsigned int* count, NvmlProcessInfo* out,
                            std::atomic<int>* extra_grow_steps = nullptr) {
+    const unsigned int forced = g_mock->forced_insufficient_count.load(std::memory_order_acquire);
+    if (forced != 0U) {
+        *count = forced;
+        return k_nvml_err_insufficient_size;
+    }
+    if (g_mock->endless_grow.load(std::memory_order_acquire)) {
+        *count = *count + 1U;
+        return k_nvml_err_insufficient_size;
+    }
     if (rc != k_nvml_success) {
         if (rc == k_nvml_err_insufficient_size) *count = 2;
         return rc;
@@ -519,6 +530,41 @@ void test_soft_errors_and_uuid_index_fallback() {
     }
 }
 
+void test_process_usage_retry_cap_and_entry_cap() {
+    constexpr uint64_t k_pid = 4242;
+    NvmlDevice dev = reinterpret_cast<NvmlDevice>(static_cast<std::uintptr_t>(0x5000));
+
+    {
+        MockNvmlState st{};
+        g_mock = &st;
+        st.use_proc_lists.store(true, std::memory_order_release);
+        st.endless_grow.store(true, std::memory_order_release);
+        perf::state().reset();
+        NvmlClient client(make_mock_ops(), true);
+        SEPPIA_TEST_CHECK(!client.process_usage_bytes(dev, k_pid).has_value());
+        SEPPIA_TEST_CHECK(st.proc_calls.load() > 0 && st.proc_calls.load() <= 8);
+        SEPPIA_TEST_CHECK(st.gfx_proc_calls.load() > 0 && st.gfx_proc_calls.load() <= 8);
+        SEPPIA_TEST_CHECK(client.is_ready());
+        SEPPIA_TEST_CHECK(!client.is_faulted());
+        SEPPIA_TEST_EQ(test::perf_note_count("nvml_unavailable"), std::size_t{1});
+    }
+
+    for (unsigned int huge_count : {65537U, 0xFFFFFFFFU}) {
+        MockNvmlState st{};
+        g_mock = &st;
+        st.use_proc_lists.store(true, std::memory_order_release);
+        st.forced_insufficient_count.store(huge_count, std::memory_order_release);
+        perf::state().reset();
+        NvmlClient client(make_mock_ops(), true);
+        SEPPIA_TEST_CHECK(!client.process_usage_bytes(dev, k_pid).has_value());
+        SEPPIA_TEST_EQ(st.proc_calls.load(), 1);
+        SEPPIA_TEST_EQ(st.gfx_proc_calls.load(), 1);
+        SEPPIA_TEST_CHECK(client.is_ready());
+        SEPPIA_TEST_CHECK(!client.is_faulted());
+        SEPPIA_TEST_EQ(test::perf_note_count("nvml_unavailable"), std::size_t{1});
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -528,5 +574,6 @@ int main() {
         test_reset_required_and_init_fault_and_concurrent_race();
         test_process_usage_bytes_compute_and_graphics();
         test_soft_errors_and_uuid_index_fallback();
+        test_process_usage_retry_cap_and_entry_cap();
     });
 }

@@ -595,12 +595,87 @@ void test_vmm_grow_rollback_and_transfer_batched_sync() {
     cuda::memory_ledger().verify();
 }
 
+void test_headroom_overflow_no_exception_leak() {
+    constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+    std::string err;
+
+    for (std::size_t huge_headroom : {k_max, k_max - 1024}) {
+        perf::state().reset();
+        err.clear();
+        SEPPIA_TEST_CHECK(!cuda::try_pin(4096, huge_headroom, &err).has_value());
+        SEPPIA_TEST_CHECK(err.find("exceeds available host RAM") != std::string::npos);
+        SEPPIA_TEST_EQ(test::perf_note_count("host_pin_pageable"), std::size_t{0});
+
+        SEPPIA_TEST_CHECK(!cuda::try_map(4096, huge_headroom).has_value());
+
+        cuda::PinnedHost buf = cuda::PinnedHost::unpinned(4096);
+        perf::state().reset();
+        err.clear();
+        SEPPIA_TEST_CHECK(
+            !buf.pin(0, 4096, huge_headroom, "host_pin_pageable", &err));
+        SEPPIA_TEST_CHECK(!buf.is_pinned());
+        SEPPIA_TEST_CHECK(err.find("exceeds available host RAM") != std::string::npos);
+        SEPPIA_TEST_EQ(test::perf_note_reason("host_pin_pageable"), std::string("low_host_ram"));
+        buf.reset();
+
+        SEPPIA_TEST_THROWS((void)cuda::PinnedHost(4096, huge_headroom), admission::Exhausted);
+        SEPPIA_TEST_THROWS((void)cuda::MappedHost(4096, huge_headroom), admission::Exhausted);
+    }
+
+    cuda::memory_ledger().verify();
+}
+
+void test_pinned_host_reset_unregister_failure_preserves_ram_accounting() {
+    if (!has_cuda_device()) return;
+    using namespace admission;
+    auto& ledger = cuda::memory_ledger();
+    constexpr Resource k_ram{ResourceKind::ram};
+    constexpr Resource k_commit{ResourceKind::commit};
+    constexpr Resource k_pin{ResourceKind::pin};
+    const std::size_t page = os::page_size_bytes();
+
+    auto buf = cuda::try_pin(page, 0);
+    SEPPIA_TEST_CHECK(buf.has_value());
+    SEPPIA_TEST_CHECK(buf->is_pinned());
+    void* const raw_ptr = buf->data();
+    SEPPIA_TEST_CHECK(raw_ptr != nullptr);
+
+    const auto ram_before = ledger.inspect(k_ram)->account;
+    const auto commit_before = ledger.inspect(k_commit)->account;
+    const auto pin_before = ledger.inspect(k_pin)->account;
+    SEPPIA_TEST_CHECK(ram_before.owned_bytes >= page);
+    SEPPIA_TEST_CHECK(commit_before.owned_bytes >= page);
+    SEPPIA_TEST_CHECK(pin_before.owned_bytes >= page);
+
+    SEPPIA_TEST_EQ(cudaHostUnregister(raw_ptr), cudaSuccess);
+
+    buf->reset();
+    (void)cudaGetLastError();
+
+    SEPPIA_TEST_CHECK(buf->data() == nullptr);
+    SEPPIA_TEST_CHECK(!buf->is_pinned());
+    SEPPIA_TEST_CHECK(!ledger.snapshot().healthy);
+
+    const auto ram_after = ledger.inspect(k_ram)->account;
+    const auto commit_after = ledger.inspect(k_commit)->account;
+    const auto pin_after = ledger.inspect(k_pin)->account;
+    SEPPIA_TEST_EQ(ram_after.owned_bytes, ram_before.owned_bytes);
+    SEPPIA_TEST_EQ(ram_after.returned_bytes, ram_before.returned_bytes);
+    SEPPIA_TEST_EQ(commit_after.owned_bytes, commit_before.owned_bytes);
+    SEPPIA_TEST_EQ(commit_after.returned_bytes, commit_before.returned_bytes);
+    SEPPIA_TEST_EQ(pin_after.owned_bytes, pin_before.owned_bytes);
+    SEPPIA_TEST_EQ(pin_after.returned_bytes, pin_before.returned_bytes);
+
+    SEPPIA_TEST_CHECK(os::free_host(raw_ptr, page));
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::run("core_cuda_memory", [] {
         test_host_grants();
         test_try_pin_contract();
+        test_headroom_overflow_no_exception_leak();
         test_try_map_and_try_pin_concurrent_cap_tsan();
         test_host_refresh();
         test_heap_reserve_policy();
@@ -610,5 +685,6 @@ int main() {
         test_heap_vmm_lifecycle();
         test_pinned_host_rollback_and_upfront_floor();
         test_vmm_grow_rollback_and_transfer_batched_sync();
+        test_pinned_host_reset_unregister_failure_preserves_ram_accounting();
     });
 }

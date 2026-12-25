@@ -1323,6 +1323,84 @@ void test_cma_total_clamps_bogus_cma_free() {
     SEPPIA_TEST_EQ(pin_limit_base_bytes(4 * k_gib, real_cma.total_bytes), std::size_t{0});
 }
 
+void test_cgroup_cma_pin_limit_scenarios() {
+    using os::detail::CgroupMemCap;
+    using os::detail::finalize_host_capacity;
+
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+    const HostMemInfo host64{64 * k_gib, 48 * k_gib, 48 * k_gib, 0};
+    constexpr std::size_t k_cma16 = 16 * k_gib;
+
+    for (bool wddm : {false, true}) {
+        for (bool live : {false, true}) {
+            const auto scen_a = finalize_host_capacity(host64, CgroupMemCap{}, k_cma16, 0,
+                                                       std::nullopt, std::nullopt, live, wddm);
+            SEPPIA_TEST_EQ(scen_a.pin_limit_bytes,
+                           default_host_pin_limit_bytes(48 * k_gib, wddm));
+
+            const CgroupMemCap cg16{16 * k_gib, 12 * k_gib};
+            const auto scen_b = finalize_host_capacity(host64, cg16, k_cma16, 0, std::nullopt,
+                                                       std::nullopt, live, wddm);
+            SEPPIA_TEST_EQ(scen_b.pin_limit_bytes,
+                           default_host_pin_limit_bytes(16 * k_gib, wddm));
+            SEPPIA_TEST_CHECK(scen_b.pin_limit_bytes != k_max);
+            SEPPIA_TEST_CHECK(scen_b.pin_limit_bytes > 0);
+
+            const CgroupMemCap cg8{8 * k_gib, 6 * k_gib};
+            const auto scen_c = finalize_host_capacity(host64, cg8, k_cma16, 0, std::nullopt,
+                                                       std::nullopt, live, wddm);
+            SEPPIA_TEST_EQ(scen_c.pin_limit_bytes,
+                           default_host_pin_limit_bytes(8 * k_gib, wddm));
+            SEPPIA_TEST_CHECK(scen_c.pin_limit_bytes != k_max);
+            SEPPIA_TEST_CHECK(scen_c.pin_limit_bytes > 0);
+
+            const CgroupMemCap cg20{20 * k_gib, 16 * k_gib};
+            const auto scen_d = finalize_host_capacity(host64, cg20, k_cma16, 0, std::nullopt,
+                                                       std::nullopt, live, wddm);
+            SEPPIA_TEST_EQ(scen_d.pin_limit_bytes,
+                           default_host_pin_limit_bytes(20 * k_gib, wddm));
+
+            const CgroupMemCap cg56{56 * k_gib, 40 * k_gib};
+            const auto scen_e = finalize_host_capacity(host64, cg56, k_cma16, 0, std::nullopt,
+                                                       std::nullopt, live, wddm);
+            SEPPIA_TEST_EQ(scen_e.pin_limit_bytes,
+                           default_host_pin_limit_bytes(48 * k_gib, wddm));
+
+            const HostMemInfo host16{16 * k_gib, 12 * k_gib, 12 * k_gib, 0};
+            const auto cma_eq = finalize_host_capacity(host16, CgroupMemCap{}, 16 * k_gib, 0,
+                                                       std::nullopt, std::nullopt, live, wddm);
+            SEPPIA_TEST_EQ(cma_eq.pin_limit_bytes, std::size_t{0});
+
+            const auto cma_gt = finalize_host_capacity(host16, cg8, 20 * k_gib, 0, std::nullopt,
+                                                       std::nullopt, live, wddm);
+            SEPPIA_TEST_EQ(cma_gt.pin_limit_bytes, std::size_t{0});
+
+            const auto unknown = finalize_host_capacity(HostMemInfo{}, CgroupMemCap{}, 0, 0,
+                                                        std::nullopt, std::nullopt, live, wddm);
+            SEPPIA_TEST_EQ(unknown.pin_limit_bytes, k_max);
+
+            const auto unknown_with_cg = finalize_host_capacity(
+                HostMemInfo{}, cg16, 0, 0, std::nullopt, std::nullopt, live, wddm);
+            SEPPIA_TEST_EQ(unknown_with_cg.pin_limit_bytes, k_max);
+
+            const auto overridden = finalize_host_capacity(
+                host16, cg8, 20 * k_gib, 0, std::size_t{32} << 20, std::nullopt, live, wddm);
+            SEPPIA_TEST_EQ(overridden.pin_limit_bytes, std::size_t{32} << 20);
+        }
+
+        const auto ram_cap_plan = finalize_host_capacity(
+            host64, CgroupMemCap{}, k_cma16, 16 * k_gib, std::nullopt, std::nullopt, false, wddm);
+        SEPPIA_TEST_EQ(ram_cap_plan.pin_limit_bytes,
+                       default_host_pin_limit_bytes(16 * k_gib, wddm));
+
+        const auto ram_cap_live = finalize_host_capacity(
+            host64, CgroupMemCap{}, k_cma16, 60 * k_gib, std::nullopt, std::nullopt, true, wddm);
+        SEPPIA_TEST_EQ(ram_cap_live.pin_limit_bytes,
+                       default_host_pin_limit_bytes(48 * k_gib, wddm));
+    }
+}
+
 void test_windows_live_and_plan_commit_parity() {
     using os::detail::windows_commit_available_bytes;
     constexpr std::size_t k_gib = std::size_t{1} << 30;
@@ -1361,6 +1439,7 @@ int main() {
         test_wave_r2_durability_inode_cgroups_win_numa_env_and_signals();
         test_wsl_and_cma_free_policy();
         test_cma_total_clamps_bogus_cma_free();
+        test_cgroup_cma_pin_limit_scenarios();
         test_windows_live_and_plan_commit_parity();
     });
 }

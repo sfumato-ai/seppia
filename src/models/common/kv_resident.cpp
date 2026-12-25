@@ -302,7 +302,7 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
     KvResidentSlabOps ops{};
     ops.alloc_slab = [this](std::size_t bytes) -> KvResidentSlab {
         const std::size_t avail_ram = os::ram_available_bytes();
-        SEPPIA_CHECK(avail_ram == 0 || avail_ram >= bytes + headroom_bytes_,
+        SEPPIA_CHECK(avail_ram == 0 || avail_ram >= vram::sat_add(bytes, headroom_bytes_),
                      "kv_resident: insufficient host RAM for mapped slab");
         if (os::is_wsl()) {
             return models::detail::alloc_wsl_kv_slab(bytes, headroom_bytes_, slabs_);

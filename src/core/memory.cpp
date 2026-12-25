@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <span>
 #include <stdexcept>
@@ -44,6 +45,26 @@ std::size_t align_page_checked(std::size_t bytes) {
     return checked::align_up(bytes, os::page_size_bytes());
 }
 
+void check_host_headroom_overflow(const Ledger& ledger, std::span<const Amount> demand) {
+    constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+    for (const auto& req : demand) {
+        if (req.floor_bytes == 0) continue;
+        if (req.bytes > k_max - req.floor_bytes) {
+            throw Exhausted(req.resource, "host headroom", k_max, req.bytes);
+        }
+        const auto inspected = ledger.inspect(req.resource);
+        if (!inspected || !inspected->is_resolved) continue;
+        const auto& acc = inspected->account;
+        const std::size_t eff_floor = std::max(acc.floor_bytes, req.floor_bytes);
+        const bool overflows_required =
+            eff_floor > k_max - acc.charged_bytes || req.bytes > k_max - acc.pending_bytes ||
+            (eff_floor + acc.charged_bytes) > k_max - (acc.pending_bytes + req.bytes);
+        if (overflows_required) {
+            throw Exhausted(req.resource, "host headroom", k_max, req.bytes);
+        }
+    }
+}
+
 Ledger::Grant reserve_host(std::size_t bytes, std::optional<std::size_t> pin_bytes = {},
                            std::size_t floor_bytes = 0) {
     auto& ledger = memory_ledger();
@@ -52,17 +73,27 @@ Ledger::Grant reserve_host(std::size_t bytes, std::optional<std::size_t> pin_byt
     if (ledger.inspect(k_cgroup)) requests[count++] = {k_cgroup, bytes, floor_bytes};
     if (pin_bytes) requests[count++] = {k_pin, *pin_bytes, 0};
     const auto demand = std::span(requests).first(count);
+    auto reserve_checked = [&] {
+        check_host_headroom_overflow(ledger, demand);
+        try {
+            return ledger.reserve(demand);
+        } catch (const std::overflow_error&) {
+            if (floor_bytes == 0) throw;
+            throw Exhausted(k_ram, "host headroom", std::numeric_limits<std::size_t>::max(), bytes);
+        }
+    };
     try {
-        return ledger.reserve(demand);
+        return reserve_checked();
     } catch (const Exhausted& error) {
         if (!os::k_is_windows || (error.resource != k_ram && error.resource != k_commit)) throw;
+        if (bytes > std::numeric_limits<std::size_t>::max() - floor_bytes) throw;
         const auto pin = ledger.inspect(k_pin)->account;
         if (pin_bytes && *pin_bytes && pin.cap_bytes &&
             !detail::fits_pin_quota(*pin_bytes, pin.owned_bytes + pin.pending_owned_bytes,
                                     *pin.cap_bytes, os::page_size_bytes())) throw;
         os::trim_working_set();
         refresh_host_memory();
-        return ledger.reserve(demand);
+        return reserve_checked();
     }
 }
 
@@ -377,7 +408,7 @@ void PinnedHost::reset() noexcept {
             });
         }
     } else {
-        backing_.teardown([] {});
+        backing_ = {};
     }
     clear_views();
 }

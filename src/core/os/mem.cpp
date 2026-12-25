@@ -729,20 +729,21 @@ std::size_t page_size_bytes() noexcept {
 
 namespace {
 
-std::size_t pin_limit_bytes(std::size_t total) noexcept {
-    if (const auto bytes = parse_env_mib("SEPPIA_HOST_PIN_LIMIT_MB")) return *bytes;
-    if (total == 0) return std::numeric_limits<std::size_t>::max();
-    return seppia::default_host_pin_limit_bytes(total, is_wddm_host());
+std::size_t pin_limit_bytes(std::size_t pin_base, bool host_total_known,
+                            std::optional<std::size_t> override_bytes, bool wddm_host) noexcept {
+    if (override_bytes) return *override_bytes;
+    if (!host_total_known) return std::numeric_limits<std::size_t>::max();
+    return seppia::default_host_pin_limit_bytes(pin_base, wddm_host);
 }
 
-std::size_t pin_headroom_bytes(std::size_t total) noexcept {
-    if (const auto bytes = parse_env_mib("SEPPIA_HOST_PIN_HEADROOM_MB")) return *bytes;
-    return vram::host_pin_headroom_bytes(total, 0, is_wddm_host());
+std::size_t pin_headroom_bytes(std::size_t total, std::optional<std::size_t> override_bytes,
+                               bool wddm_host) noexcept {
+    if (override_bytes) return *override_bytes;
+    return vram::host_pin_headroom_bytes(total, 0, wddm_host);
 }
 
 HostCapacity read_host_capacity(bool live) noexcept {
-    HostCapacity host{};
-    auto& info = host.memory;
+    HostMemInfo info{};
     detail::CgroupMemCap cg;
     std::size_t cma_total_bytes = 0;
 #ifdef _WIN32
@@ -801,26 +802,10 @@ HostCapacity read_host_capacity(bool live) noexcept {
     }
 #endif
 #endif
-    if (!live) info = detail::clamp_cgroup_mem(info, cg);
-    const std::size_t raw_total = info.total_bytes;
-    const std::size_t over = ram_override_bytes();
-    if (over > 0) {
-        info.total_bytes = live ? std::min(info.total_bytes, over) : over;
-        info.available_bytes = std::min(info.available_bytes, over);
-        info.commit_available_bytes = std::min(info.commit_available_bytes, over);
-        info.reclaimable_ws_bytes = std::min(info.reclaimable_ws_bytes, info.available_bytes);
-    }
-    const auto total = live ? std::min(info.total_bytes, cg.limit_bytes) : info.total_bytes;
-    if (live && cg.limit_bytes != std::numeric_limits<std::size_t>::max()) {
-        host.cgroup_available_bytes = cg.available_bytes;
-    }
-    const std::size_t pin_base =
-        over > 0 ? (live ? std::min(detail::pin_limit_base_bytes(raw_total, cma_total_bytes), total)
-                         : total)
-                 : detail::pin_limit_base_bytes(total, cma_total_bytes);
-    host.pin_limit_bytes = pin_limit_bytes(pin_base);
-    host.pin_headroom_bytes = pin_headroom_bytes(total);
-    return host;
+    return detail::finalize_host_capacity(info, cg, cma_total_bytes, ram_override_bytes(),
+                                          parse_env_mib("SEPPIA_HOST_PIN_LIMIT_MB"),
+                                          parse_env_mib("SEPPIA_HOST_PIN_HEADROOM_MB"), live,
+                                          is_wddm_host());
 }
 
 }  // namespace
@@ -830,6 +815,36 @@ HostMemInfo host_mem_info() noexcept { return read_host_capacity(false).memory; 
 HostCapacity host_capacity() noexcept { return read_host_capacity(true); }
 
 namespace detail {
+
+HostCapacity finalize_host_capacity(HostMemInfo info, const CgroupMemCap& cg,
+                                    std::size_t cma_total_bytes, std::size_t ram_cap_bytes,
+                                    std::optional<std::size_t> pin_limit_override_bytes,
+                                    std::optional<std::size_t> pin_headroom_override_bytes,
+                                    bool live, bool wddm_host) noexcept {
+    HostCapacity host{};
+    const std::size_t host_raw_total = info.total_bytes;
+    if (!live) info = clamp_cgroup_mem(info, cg);
+    if (ram_cap_bytes > 0) {
+        info.total_bytes = live ? std::min(info.total_bytes, ram_cap_bytes) : ram_cap_bytes;
+        info.available_bytes = std::min(info.available_bytes, ram_cap_bytes);
+        info.commit_available_bytes = std::min(info.commit_available_bytes, ram_cap_bytes);
+        info.reclaimable_ws_bytes = std::min(info.reclaimable_ws_bytes, info.available_bytes);
+    }
+    const std::size_t total =
+        live ? std::min(info.total_bytes, cg.limit_bytes) : info.total_bytes;
+    host.memory = info;
+    if (live && cg.limit_bytes != std::numeric_limits<std::size_t>::max()) {
+        host.cgroup_available_bytes = cg.available_bytes;
+    }
+    const std::size_t non_cma_host = pin_limit_base_bytes(host_raw_total, cma_total_bytes);
+    const std::size_t pin_base =
+        (ram_cap_bytes > 0 && !live) ? total : std::min(non_cma_host, total);
+    const bool host_total_known = host_raw_total > 0 || ram_cap_bytes > 0;
+    host.pin_limit_bytes =
+        pin_limit_bytes(pin_base, host_total_known, pin_limit_override_bytes, wddm_host);
+    host.pin_headroom_bytes = pin_headroom_bytes(total, pin_headroom_override_bytes, wddm_host);
+    return host;
+}
 
 CmaMemInfo parse_proc_meminfo_cma_bytes(std::string_view meminfo) noexcept {
     constexpr std::string_view k_total_prefix = "CmaTotal:";

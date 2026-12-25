@@ -15,7 +15,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <variant>
 #include <vector>
@@ -184,6 +186,54 @@ void test_case3_fallback_seam_and_no_double_charge() {
     vram.check_clean("case3_fallback_seam_and_no_double_charge");
 }
 
+void test_case4_max_headroom_no_wraparound_or_overflow() {
+    test::VramScope vram;
+    constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+    const std::array<model::KvResidentPlaneSpec, 1> planes{
+        model::KvResidentPlaneSpec{4096, 4096, 0},
+    };
+
+    for (std::size_t huge_headroom : {k_max, k_max - 1024}) {
+        model::KvResidentConfig cfg = make_test_config(planes);
+        cfg.headroom_bytes = huge_headroom;
+        cuda::OwnedStream stream = cuda::OwnedStream::create();
+        model::KvResident res;
+        bool threw_runtime = false;
+        bool threw_overflow = false;
+        try {
+            res.init(cfg, stream.get());
+        } catch (const std::overflow_error&) {
+            threw_overflow = true;
+        } catch (const std::runtime_error&) {
+            threw_runtime = true;
+        }
+        SEPPIA_TEST_CHECK(!threw_overflow);
+        SEPPIA_TEST_CHECK(threw_runtime);
+        SEPPIA_TEST_CHECK(!res.is_active());
+        SEPPIA_TEST_CHECK(!res.uses_pinned_slabs());
+        cuda::memory_ledger().verify();
+    }
+
+    {
+        std::vector<models::detail::KvSlabStorage> slabs;
+        bool threw_exhausted = false;
+        bool threw_overflow = false;
+        try {
+            (void)models::detail::alloc_wsl_kv_slab(std::size_t{2} << 20, k_max, slabs);
+        } catch (const std::overflow_error&) {
+            threw_overflow = true;
+        } catch (const admission::Exhausted&) {
+            threw_exhausted = true;
+        }
+        SEPPIA_TEST_CHECK(!threw_overflow);
+        SEPPIA_TEST_CHECK(threw_exhausted);
+        SEPPIA_TEST_CHECK(slabs.empty());
+        cuda::memory_ledger().verify();
+    }
+
+    vram.check_clean("case4_max_headroom_no_wraparound_or_overflow");
+}
+
 }  // namespace
 
 int main() {
@@ -194,5 +244,6 @@ int main() {
         test_case1_wsl2_pinned_slab_happy_path();
         test_case2_k_pin_quota_exhaustion_throws_without_false_fallback();
         test_case3_fallback_seam_and_no_double_charge();
+        test_case4_max_headroom_no_wraparound_or_overflow();
     });
 }

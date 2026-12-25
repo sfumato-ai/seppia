@@ -208,13 +208,16 @@ std::optional<std::size_t> NvmlClient::process_usage_bytes(NvmlDevice dev, uint6
         std::numeric_limits<unsigned long long>::max();
     std::optional<std::size_t> max_usage;
     auto scan_list = [&](auto query_fn) {
+        constexpr int k_max_attempts = 8;
+        constexpr unsigned int k_max_process_entries = 65536u;
         std::vector<NvmlProcessInfo> entries;
-        for (;;) {
+        for (int attempt = 0; attempt < k_max_attempts; ++attempt) {
             unsigned int count = checked::narrow<unsigned int>(entries.size());
             const NvmlReturn status =
                 query_fn(&count, entries.empty() ? nullptr : entries.data());
             if (status == k_nvml_err_insufficient_size) {
-                if (count <= entries.size()) {
+                if (count <= entries.size() || count > k_max_process_entries ||
+                    attempt + 1 == k_max_attempts) {
                     note_unavailable(status);
                     return;
                 }
