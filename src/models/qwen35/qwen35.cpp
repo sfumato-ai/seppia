@@ -11,7 +11,9 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "models/common/registry.h"
-#include "models/common/vision_vram.h"
+#include "models/common/vision/layout.h"
+#include "models/common/vram_reclaim.h"
+#include "kernels/dense/dense.h"
 #include "models/common/weight_layout.h"
 
 #include <cuda_runtime.h>
@@ -95,6 +97,7 @@ Qwen35Runtime::Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
 
     weights_ = load_weights(cfg_, model_, stream_.get());
+    weights_->moe_cache.bind_dispatch_change([this](bool direct) { bind_expert_dispatch(direct); });
     if (weights_->spill_moe != nullptr) {
         weights_->spill_moe->set_reservoir(&state_->vmm_reservoir);
     }
@@ -168,6 +171,10 @@ draft::SharedWeights Qwen35Runtime::shared_drafter_weights() const noexcept {
         sw.valid_vocab_size = model_.vocab_size;
         sw.image_placeholder_token_id = model_.ple_image_token_id;
         sw.embed_on_host = weights_->embed_on_host;
+    }
+    if (state_ != nullptr) {
+        sw.q8_workspace_dev = state_->q8_workspace.data();
+        sw.q8_workspace_bytes = state_->q8_workspace.bytes();
     }
     return sw;
 }
@@ -275,7 +282,7 @@ void Qwen35Runtime::ensure_taps_capacity(int rows, int slots) {
         static_cast<std::size_t>(new_rows) * static_cast<std::size_t>(new_slots) *
         static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
     clear_all_graphs();
-    state_->taps_arena = cuda::Arena(math::align_up(bytes, model::k_align_bytes));
+    state_->taps_arena.resize(math::align_up(bytes, model::k_align_bytes), stream_.get());
     state_->dev_taps = reinterpret_cast<uint16_t*>(state_->taps_arena.data());
     state_->taps_capacity_rows = new_rows;
     state_->taps_capacity_slots = new_slots;
@@ -323,6 +330,8 @@ model::GraphCaptureResult Qwen35Runtime::run_step_graph(const StepGraphKey& key,
         set_l2_window_suspended(suspend_l2);
     }
     Stream stream = stream_.get();
+    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                              state_->q8_workspace.bytes());
     if (weights_->spill_moe != nullptr) {
         if (state_->pending_spill_settle_rows > 0) {
             weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
@@ -395,6 +404,8 @@ const float* Qwen35Runtime::run_step(int m) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "qwen35::run_step: invalid width");
     ensure_unpaged_kv_pages(last_input_pos_ + m);
     Stream stream = stream_.get();
+    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                              state_->q8_workspace.bytes());
     flush_pending_gdn_if_needed(stream);
     wait_step_in_consumed();
 
@@ -431,6 +442,8 @@ void Qwen35Runtime::run_greedy_step1() {
     ensure_pool_initialized();
     ensure_unpaged_kv_pages(last_input_pos_ + 1);
     Stream stream = stream_.get();
+    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                              state_->q8_workspace.bytes());
     flush_pending_gdn_if_needed(stream);
     wait_step_in_consumed();
 
@@ -463,6 +476,8 @@ const float* Qwen35Runtime::decode_logits(int32_t token, int position) {
 PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
     ensure_pool_initialized();
     Stream stream = stream_.get();
+    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                              state_->q8_workspace.bytes());
     flush_pending_gdn_if_needed(stream);
 
     const int total = static_cast<int>(req.tokens.size());
@@ -495,26 +510,33 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
                                                              : k_image_placeholder_token_id;
 
     std::vector<int32_t> mrope_thw;
+    VramLoan vis_loan;
     std::vector<EncodedImage> encoded_imgs;
     if (has_images) {
         const std::vector<PromptImage> active_imgs =
             filter_active_prompt_images(req.images, vision_grid(), req.start_pos, full_len);
-        VisionVramGuard vis_guard;
-        if (!active_imgs.empty() && vision_ != nullptr) {
-            VisionVramReclaimContext vis_ctx{};
-            vis_ctx.required_floor = cfg_.required_vram_floor();
-            vis_ctx.stream = stream;
-            vis_ctx.reservoir = &state_->vmm_reservoir;
-            vis_ctx.spill_moe = weights_->spill_moe.get();
-            vis_ctx.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
-            vis_ctx.release_prefill_scratch = [&]() {
-                state_->prefill_scratch = cuda::Arena{};
-                state_->prefill_scratch_cap_bytes = 0;
-                state_->prefill_scratch_hwm = 0;
-                state_->prefill_measured_kv_len = 0;
-            };
-            vis_guard = VisionVramGuard::acquire(vis_ctx, vision_encode_scratch_bytes(active_imgs));
-        }
+        const std::size_t vis_need =
+            !active_imgs.empty() ? vision_encode_scratch_bytes(active_imgs) : std::size_t{0};
+        ReclaimTargets targets{};
+        targets.stream = stream;
+        targets.vram_floor_bytes = cfg_.vram_floor_bytes;
+        targets.required_floor = cfg_.required_vram_floor();
+        targets.reservoir = &state_->vmm_reservoir;
+        targets.moe_bank = &weights_->moe_cache;
+        targets.spill_moe = weights_->spill_moe.get();
+        targets.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
+        targets.clear_caches = [this] {
+            clear_all_graphs();
+            if (drafter_) drafter_->clear_caches();
+        };
+        targets.release_scratch = [this, stream] {
+            state_->prefill_scratch.resize(0, stream);
+            state_->prefill_scratch_cap_bytes = 0;
+            state_->prefill_scratch_hwm = 0;
+            state_->prefill_measured_kv_len = 0;
+        };
+        vis_loan = reclaim_vram(targets, vis_need);
+        VisionScratchGuard vis_guard(vision_.get(), stream);
         mrope_thw.resize(static_cast<std::size_t>(full_len) * 3u);
         const bool incremental_imgs =
             req.start_pos > 0 &&
@@ -539,6 +561,7 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
                     mrope_thw[off + 2] = p + j % nx;
                 }
                 if (c_pos + n_im > req.start_pos && c_pos < full_len) {
+                    if (req.cancel.is_requested()) return PrefillResult{nullptr, 0, true};
                     encoded_imgs.push_back(EncodedImage{
                         .begin = c_pos,
                         .end = c_pos + n_im,
@@ -553,7 +576,6 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
                 ++c_pos;
             }
         }
-        vis_guard.release();
         state_->rope_pos_delta[static_cast<std::size_t>(slot_id)] =
             static_cast<int64_t>(p) - static_cast<int64_t>(full_len);
     } else if (req.start_pos == 0) {
@@ -593,9 +615,9 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
         if (spill_guard.is_staged()) {
             state_->active_spill_prefill = &spill_guard;
             spill_bind.st = state_.get();
-            if (const auto vram_info = cuda::try_device_vram_info()) {
-                const std::size_t avail =
-                    vram_info->free_bytes + state_->prefill_scratch.capacity_bytes();
+            if (const auto free_avail =
+                    cuda::try_available_vram_above_floor(-1, cfg_.vram_floor_bytes)) {
+                const std::size_t avail = *free_avail + state_->prefill_scratch.capacity_bytes();
                 constexpr std::size_t k_headroom = std::size_t{64} << 20;
                 const std::size_t budget = avail > k_headroom ? (avail - k_headroom) : 0;
                 while (eff_chunk_cap > 128 &&
@@ -625,7 +647,7 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
         if (has_images) {
             const std::size_t mb = static_cast<std::size_t>(n) * 3u * sizeof(int32_t);
             if (state_->mrope_arena.capacity_bytes() < mb) {
-                state_->mrope_arena = cuda::Arena(math::align_up(mb, model::k_align_bytes));
+                state_->mrope_arena.resize(math::align_up(mb, model::k_align_bytes), stream);
             }
             CUDA_CHECK(cudaMemcpyAsync(state_->mrope_arena.data(),
                                        mrope_thw.data() + static_cast<std::size_t>(pos0) * 3u, mb,
@@ -711,9 +733,12 @@ void Qwen35Runtime::copy_logits_to_host(const float* logits_dev, std::span<float
 
 void Qwen35Runtime::clear_caches() {
     clear_all_graphs();
-    state_->prefill_scratch = cuda::Arena{};
-    state_->prefill_scratch_cap_bytes = 0;
-    state_->mrope_arena = cuda::Arena{};
+    if (state_) {
+        state_->prefill_scratch_hwm = 0;
+        state_->prefill_measured_kv_len = 0;
+    }
+    if (vision_) vision_->release_scratch();
+    if (drafter_) drafter_->clear_caches();
 }
 
 }  // namespace seppia::models::qwen35

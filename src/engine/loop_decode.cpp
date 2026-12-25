@@ -353,7 +353,10 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
                 return false;
             }
         }
-        if (is_sealed_kv) ensure_sealkv_private_page(active_req);
+        if (is_sealed_kv && !ensure_sealkv_private_page(active_req, pos_tokens + rows)) {
+            hit_oom_ctx = true;
+            return false;
+        }
         return true;
     };
     hook.after_round = [&](int new_pos_tokens, std::span<const int32_t> committed) -> bool {
@@ -2085,23 +2088,56 @@ void Loop::step_batched_decode() {
         }
     }
 
-    std::vector<KvStepReserveRequest> reserve_reqs;
-    reserve_reqs.reserve(static_cast<std::size_t>(active_decode_count));
     for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
         const auto didx = static_cast<std::size_t>(decode_index);
-        const ActiveReq& active_req = *active_[decode_indices[didx]];
-        const int current_pages = static_cast<int>(kv_pool_.slot_pages(active_req.slot_id).size());
+        ActiveReq& active_req = *active_[decode_indices[didx]];
         const int start_pos_tokens = std::max(0, active_req.seq_tokens - 1);
-        const int needed_pages =
-            math::ceil_div(start_pos_tokens + 1 + chosen_draft_counts[didx], page_tokens);
-        reserve_reqs.push_back(
-            KvStepReserveRequest{active_req.slot_id, std::max(0, needed_pages - current_pages)});
+        if (!ensure_sealkv_private_page(active_req,
+                                        start_pos_tokens + 1 + chosen_draft_counts[didx])) {
+            if (active_.size() == 1) finish_active(0, FinishReason::ctx_limit, true);
+            else preempt_one_victim();
+            return;
+        }
     }
+
+    std::vector<KvStepReserveRequest> reserve_reqs;
+    reserve_reqs.reserve(static_cast<std::size_t>(active_decode_count));
+    auto build_reserve_reqs = [&] {
+        reserve_reqs.clear();
+        for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
+            const auto didx = static_cast<std::size_t>(decode_index);
+            const ActiveReq& active_req = *active_[decode_indices[didx]];
+            const int current_pages =
+                static_cast<int>(kv_pool_.slot_pages(active_req.slot_id).size());
+            const int start_pos_tokens = std::max(0, active_req.seq_tokens - 1);
+            const int needed_pages =
+                math::ceil_div(start_pos_tokens + 1 + chosen_draft_counts[didx], page_tokens);
+            reserve_reqs.push_back(KvStepReserveRequest{
+                active_req.slot_id, std::max(0, needed_pages - current_pages)});
+        }
+    };
+    build_reserve_reqs();
     std::vector<KvStepAllocation> allocs;
     if (!ensure_pages_for_step(reserve_reqs, allocs)) {
-        if (active_.size() == 1) finish_active(0, FinishReason::ctx_limit, true);
-        else preempt_one_victim();
-        return;
+        bool recovered = false;
+        if (window_plan.use_spec) {
+            window_plan.use_spec = false;
+            batch_tree_nodes = 0;
+            draft_tokens_flat.clear();
+            chosen_draft_counts.fill(0);
+            build_reserve_reqs();
+            allocs.clear();
+            recovered = ensure_pages_for_step(reserve_reqs, allocs);
+            if (recovered) {
+                perf::state().note("spec_kv_page_fallback",
+                                   "dropped to 1-token decode under KV page pressure");
+            }
+        }
+        if (!recovered) {
+            if (active_.size() == 1) finish_active(0, FinishReason::ctx_limit, true);
+            else preempt_one_victim();
+            return;
+        }
     }
 
     std::array<int, models::k_max_active_slots> new_pages_per_slot{};
@@ -2130,7 +2166,6 @@ void Loop::step_batched_decode() {
     for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
         const auto didx = static_cast<std::size_t>(decode_index);
         ActiveReq& active_req = *active_[decode_indices[didx]];
-        ensure_sealkv_private_page(active_req);
         if (new_pages_per_slot[didx] >= 2) {
             sync_slot_pages(active_req.slot_id);
             single_new_page_id[didx] = -1;

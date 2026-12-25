@@ -298,6 +298,10 @@ void MtpDrafter::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, cons
     const LayerWeights& lw = weights_->layer;
 
     auto sc = c.scope();
+    std::optional<kernels::dense::Q8WorkspaceScope> q8_scope;
+    if (!c.is_measuring() && rt_.state_ != nullptr && rt_.state_->q8_workspace.data() != nullptr) {
+        q8_scope.emplace(rt_.state_->q8_workspace.data(), rt_.state_->q8_workspace.bytes());
+    }
     auto hc_state = c.alloc<__nv_bfloat16>(tokens, hc_dim);
     emit_input_proj(c, tokens, tok_dev, host_tokens, nullptr, hc_in, hc_state);
 
@@ -397,6 +401,10 @@ void MtpDrafter::emit_kv_only_slots(nn::Ctx& c, int total_rows, int bucket_slots
     const LayerWeights& lw = weights_->layer;
 
     auto sc = c.scope();
+    std::optional<kernels::dense::Q8WorkspaceScope> q8_scope;
+    if (!c.is_measuring() && rt_.state_ != nullptr && rt_.state_->q8_workspace.data() != nullptr) {
+        q8_scope.emplace(rt_.state_->q8_workspace.data(), rt_.state_->q8_workspace.bytes());
+    }
     auto hc_state = c.alloc<__nv_bfloat16>(total_rows, hc_dim);
     emit_input_proj(c, total_rows, tok_dev, {}, nullptr, hc_in, hc_state);
 

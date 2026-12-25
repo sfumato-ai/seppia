@@ -375,6 +375,7 @@ struct State {
     PendingGdnState pending_gdn{};
 
     cuda::Arena fixed_arena;
+    cuda::DeviceBuffer q8_workspace;
     StepInDev* dev_step_in = nullptr;
     StepOutDev* dev_step_out = nullptr;
     float* dev_batch_logits = nullptr;
@@ -523,8 +524,9 @@ class Qwen35Runtime final : public ModelRuntime {
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
                            std::size_t vram_floor_bytes = 0) override;
-    int grow_kv_pages(int target_pages) override;
-    int shrink_kv_pages(int target_pages) override;
+    int grow_kv_pages(int target_pages, int min_target_pages = 0) override;
+    int shrink_kv_pages(int target_pages, bool release_to_driver = false) override;
+    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override;
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;
     void recover() override;

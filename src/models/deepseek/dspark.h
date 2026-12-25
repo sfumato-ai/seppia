@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 namespace seppia::models::deepseek {
@@ -158,6 +159,10 @@ class DeepSeekDSpark final : public draft::Drafter {
     std::vector<DeviceSpan> checkpoint_write_spans() override;
     std::span<const int32_t> context_tokens() const noexcept override { return ctx_tokens_; }
     bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
+    draft::SlotCaps slot_caps() const noexcept override {
+        return draft::SlotCaps{.max_neural_slots = 1, .max_suffix_slots = 0, .neural_slot_bytes = 0};
+    }
+    void clear_caches() override;
 
   private:
     void init_meta_storage();
@@ -213,5 +218,7 @@ class DeepSeekDSpark final : public draft::Drafter {
     std::vector<int32_t> ckpt_ctx_tokens_;
     int ckpt_committed_pos_ = 0;
 };
+
+static_assert(std::is_same_v<decltype(&DeepSeekDSpark::clear_caches), void (DeepSeekDSpark::*)()>);
 
 }  // namespace seppia::models::deepseek

@@ -2,6 +2,7 @@
 
 #include "core/bump.h"
 #include "core/checkpoint.h"
+#include "image/image.h"
 #include "seppia/engine.h"
 #include "seppia/gpu_facts.h"
 
@@ -11,9 +12,11 @@
 #include <initializer_list>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace seppia::models::vision_host {
 
@@ -224,3 +227,39 @@ inline bool has_projection(const checkpoint::Bundle& bundle,
 }
 
 }  // namespace seppia::models::vision_host
+
+namespace seppia::models {
+
+inline std::vector<PromptImage> filter_active_prompt_images(std::span<const PromptImage> images,
+                                                            const image::GridSpec& grid,
+                                                            int start_pos, int end_pos) {
+    std::vector<PromptImage> out;
+    for (const PromptImage& img : images) {
+        (void)vision_host::area(img.height_px, img.width_px, 3);
+        const int64_t n_tokens = grid.tokens(img.height_px, img.width_px);
+        if (img.token_pos + n_tokens > start_pos && img.token_pos < end_pos) {
+            out.push_back(img);
+        }
+    }
+    return out;
+}
+
+template <class Encoder>
+std::size_t measure_vision_request(std::span<const PromptImage> images, Encoder* encoder) {
+    if (encoder == nullptr) return 0;
+    std::size_t outputs = 0;
+    std::size_t scratch = 0;
+    std::size_t stage = 0;
+    std::size_t peak = 0;
+    for (const PromptImage& img : images) {
+        const auto m = encoder->measure_image(img.height_px, img.width_px);
+        outputs = vision_host::sum(outputs, m.output_bytes);
+        scratch = std::max(scratch, m.scratch_growth_bytes);
+        stage = std::max(stage, m.stage_growth_bytes);
+        const auto retained = vision_host::sum(outputs, vision_host::sum(scratch, stage));
+        peak = std::max(peak, vision_host::sum(retained, m.temporary_bytes));
+    }
+    return peak;
+}
+
+}  // namespace seppia::models

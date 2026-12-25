@@ -294,6 +294,10 @@ void MtpDrafter::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* to
     };
 
     auto sc = c.scope();
+    std::optional<kernels::dense::Q8WorkspaceScope> q8_scope;
+    if (!c.is_measuring() && rt_.state_ != nullptr && rt_.state_->q8_workspace.data() != nullptr) {
+        q8_scope.emplace(rt_.state_->q8_workspace.data(), rt_.state_->q8_workspace.bytes());
+    }
     nn::Tensor<__nv_bfloat16> hc_state{dev_hc_cur_, rows, hc_dim};
     emit_input_proj(c, rows, tok_dev, {}, host_emb_dev, hc_in, hc_state);
 

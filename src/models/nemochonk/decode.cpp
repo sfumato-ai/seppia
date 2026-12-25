@@ -1588,13 +1588,14 @@ void NemochonkRuntime::measure_and_alloc_decode_scratch() {
     }
     const std::size_t alloc_bytes = std::max<std::size_t>(peak, 4096);
     if (state_->decode_scratch.capacity_bytes() < alloc_bytes) {
-        state_->decode_scratch = cuda::Arena{};
-        state_->decode_scratch = cuda::Arena(alloc_bytes);
+        state_->decode_scratch.resize(alloc_bytes, stream_.get());
     }
 }
 
 void NemochonkRuntime::run_or_replay_step(const StepGraphKey& key,
                                           const std::function<void(nn::Ctx&)>& emit) {
+    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                              state_->q8_workspace.bytes());
     Stream s = stream_.get();
     const bool is_spec_metric =
         (key.step_kind == StepKind::wide_verify || key.step_kind == StepKind::mtp_propose);

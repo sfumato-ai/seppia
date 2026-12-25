@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -55,6 +56,9 @@ class SealFakeRuntime final : public models::ModelRuntime {
     std::string_view default_model_id() const noexcept override { return "seal-fake"; }
     int vocab_size() const noexcept override { return cfg_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return max_ctx_; }
+    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override {
+        if (new_max_ctx_tokens > 0 && new_max_ctx_tokens < max_ctx_) max_ctx_ = new_max_ctx_tokens;
+    }
     kv::Format kv_format() const noexcept override { return kv_format_; }
     bool has_vision() const noexcept override { return false; }
     bool has_drafter() const noexcept override { return false; }
@@ -75,14 +79,14 @@ class SealFakeRuntime final : public models::ModelRuntime {
 
     void warm_batch_graphs(std::span<const int>, std::span<const int>, std::size_t) override {}
 
-    int grow_kv_pages(int target_pages) override {
+    int grow_kv_pages(int target_pages, int = 0) override {
         const int cap = grow_kv_pages_cap > 0 ? std::min(spec_.max_kv_pages, grow_kv_pages_cap)
                                               : spec_.max_kv_pages;
         spec_.mapped_kv_pages = std::min(cap, std::max(spec_.mapped_kv_pages, target_pages));
         return spec_.mapped_kv_pages;
     }
 
-    int shrink_kv_pages(int target_pages) override {
+    int shrink_kv_pages(int target_pages, bool = false) override {
         spec_.mapped_kv_pages = std::max(0, std::min(spec_.mapped_kv_pages, target_pages));
         return spec_.mapped_kv_pages;
     }
@@ -115,6 +119,11 @@ class SealFakeRuntime final : public models::ModelRuntime {
     void copy_kv_pages(std::span<const int32_t> dst_pages,
                        std::span<const int32_t> src_pages) override {
         SEPPIA_TEST_EQ(dst_pages.size(), src_pages.size());
+        ++copy_kv_calls;
+        for (std::size_t i = 0; i < src_pages.size(); ++i) {
+            copied_src_pages.push_back(src_pages[i]);
+            copied_dst_pages.push_back(dst_pages[i]);
+        }
     }
 
     models::PrefillResult prefill(const models::PrefillRequest& req, draft::Drafter*) override {
@@ -177,12 +186,27 @@ class SealFakeRuntime final : public models::ModelRuntime {
     void run_greedy_step1() override {}
     const float* decode_logits(int32_t, int) override { return &dummy_logit_; }
 
-    models::SpecStats run_spec_decode(const float*, int, int, const Sampling&,
-                                      std::span<const int32_t>, draft::Drafter&,
-                                      const std::function<bool(std::span<const int32_t>)>&,
-                                      CancelToken, std::span<const int32_t>,
-                                      const models::SpecRoundHook*) override {
-        return {};
+    bool supports_paged_solo_spec() const noexcept override { return enable_solo_spec; }
+
+    models::SpecStats run_spec_decode(
+        const float*, int start_pos, int max_new_tokens, const Sampling&, std::span<const int32_t>,
+        draft::Drafter&, const std::function<bool(std::span<const int32_t>)>& on_tokens,
+        CancelToken, std::span<const int32_t>, const models::SpecRoundHook* hook) override {
+        models::SpecStats out{};
+        if (!enable_solo_spec || max_new_tokens <= 0) return out;
+        int pos = start_pos;
+        if (hook && hook->before_round && !hook->before_round(pos, std::min(4, max_new_tokens))) {
+            out.finish = FinishReason::ctx_limit;
+            return out;
+        }
+        const std::array<int32_t, 1> tok{42};
+        if (on_tokens) (void)on_tokens(tok);
+        pos += 1;
+        out.generated_tokens = 1;
+        out.rounds = 1;
+        out.finish = (max_new_tokens <= 1) ? FinishReason::length : FinishReason::stop;
+        if (hook && hook->after_round) (void)hook->after_round(pos, tok);
+        return out;
     }
 
     void copy_logits_to_host(const float*, std::span<float> out_host) const override {
@@ -195,6 +219,10 @@ class SealFakeRuntime final : public models::ModelRuntime {
 
     int grow_kv_pages_cap = 0;
     int prefill_delay_us = 0;
+    bool enable_solo_spec = false;
+    int copy_kv_calls = 0;
+    std::vector<int32_t> copied_src_pages;
+    std::vector<int32_t> copied_dst_pages;
     std::function<void(const models::BatchRequest&)> on_step_batch;
     std::atomic<int> max_observed_active_slots{0};
 
@@ -1207,6 +1235,142 @@ void test_issue589_sealkv_checkpoint_gates_reuse_and_disk_flush() {
     }
 }
 
+class MinimalSealDrafter final : public draft::Drafter {
+  public:
+    draft::Kind kind() const noexcept override { return draft::Kind::suffix; }
+    std::string_view display_name() const noexcept override { return "minimal-seal-drafter"; }
+    bool has_taps() const noexcept override { return false; }
+    std::span<const int> requested_tap_layers() const noexcept override { return {}; }
+    int max_tokens() const noexcept override { return 4; }
+    uint64_t fingerprint_hash() const noexcept override { return 1; }
+    draft::Proposal proposal_buffers() const noexcept override { return {}; }
+    void reset(Stream) override {}
+    void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+    draft::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
+    draft::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
+                            uint64_t, Stream) override {
+        return {};
+    }
+    void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                      Stream) override {}
+    void save_checkpoint(Stream) override {}
+    void restore_checkpoint(Stream) override {}
+    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+    std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
+    void clear_caches() override {}
+};
+
+void test_sealkv_cow_240_vs_208_all_four_callers() {
+    auto make_rt = [](int max_slots, int reserved_pages, int mapped_pages, int ckpt_slots,
+                      int packed_cap = 0) {
+        models::BatchSpec spec{.branch_mode = models::BranchMode::any_page,
+                               .page_tokens = 16,
+                               .min_prefix_align_tokens = 16,
+                               .max_slots = max_slots,
+                               .recommended_max_slots = max_slots,
+                               .max_kv_pages = reserved_pages,
+                               .mapped_kv_pages = mapped_pages,
+                               .checkpoint_slots = ckpt_slots,
+                               .packed_prefill_cap_tokens = packed_cap};
+        return SealFakeRuntime(spec, reserved_pages * 16, kv::Format::seal4);
+    };
+
+    {
+        auto rt = make_rt(2, 128, 128, 0);
+        rt.init_batch_pool({2, 128, 128, 0, 0});
+        engine::Loop loop(rt, nullptr, nullptr, {.prefill_chunk_tokens = 128});
+        const auto base_short = make_tokens(160, 100);
+        (void)loop.generate(Prompt{.ids = base_short}, 1, Sampling{}, {}, {});
+        auto ext_short = base_short;
+        for (int i = 0; i < 32; ++i) ext_short.push_back(900 + i);
+        rt.copy_kv_calls = 0;
+        const GenerateStats gs = loop.generate(Prompt{.ids = ext_short}, 1, Sampling{}, {}, {});
+        SEPPIA_TEST_EQ(gs.generated_tokens, 1);
+        SEPPIA_TEST_EQ(rt.copy_kv_calls, 0);
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        auto rt = make_rt(2, 256, 256, 0);
+        rt.init_batch_pool({2, 256, 256, 0, 0});
+        engine::Loop loop(rt, nullptr, nullptr, {.prefill_chunk_tokens = 128});
+        const auto shared512 = make_tokens(528, 500);
+        (void)loop.generate(Prompt{.ids = shared512}, 0, Sampling{}, {}, {});
+        auto p2 = make_tokens(512, 500);
+        for (int i = 0; i < 32; ++i) p2.push_back(4000 + i);
+        rt.copy_kv_calls = 0;
+        rt.copied_src_pages.clear();
+        const GenerateStats gs = loop.generate(Prompt{.ids = p2}, 2, Sampling{}, {}, {});
+        SEPPIA_TEST_EQ(gs.generated_tokens, 2);
+        SEPPIA_TEST_CHECK(rt.copy_kv_calls >= 1);
+        SEPPIA_TEST_CHECK(!rt.copied_src_pages.empty());
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        auto rt = make_rt(4, 256, 256, 0, 256);
+        rt.init_batch_pool({4, 256, 256, 0, 0});
+        engine::Loop loop(rt, nullptr, nullptr, {.prefill_chunk_tokens = 128});
+        const auto shared512 = make_tokens(528, 600);
+        (void)loop.generate(Prompt{.ids = shared512}, 0, Sampling{}, {}, {});
+        auto pa = make_tokens(512, 600);
+        auto pb = make_tokens(512, 600);
+        for (int i = 0; i < 32; ++i) {
+            pa.push_back(5000 + i);
+            pb.push_back(6000 + i);
+        }
+        rt.copy_kv_calls = 0;
+        rt.copied_src_pages.clear();
+        auto fa = std::async(std::launch::async, [&] {
+            return loop.generate(Prompt{.ids = pa}, 2, Sampling{}, {}, {});
+        });
+        auto fb = std::async(std::launch::async, [&] {
+            return loop.generate(Prompt{.ids = pb}, 2, Sampling{}, {}, {});
+        });
+        SEPPIA_TEST_EQ(fa.get().generated_tokens, 2);
+        SEPPIA_TEST_EQ(fb.get().generated_tokens, 2);
+        SEPPIA_TEST_CHECK(rt.copy_kv_calls >= 2);
+        SEPPIA_TEST_CHECK(rt.copied_src_pages.size() >= std::size_t{2});
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        auto rt = make_rt(2, 256, 256, 0);
+        rt.enable_solo_spec = true;
+        rt.init_batch_pool({2, 256, 256, 0, 0});
+        MinimalSealDrafter drafter;
+        engine::Loop loop(rt, &drafter, nullptr, {.prefill_chunk_tokens = 256});
+        const auto shared512 = make_tokens(528, 700);
+        (void)loop.generate(Prompt{.ids = shared512}, 0, Sampling{}, {}, {});
+        auto p2 = make_tokens(512, 700);
+        p2.push_back(7777);
+        rt.copy_kv_calls = 0;
+        rt.copied_src_pages.clear();
+        const GenerateStats gs = loop.generate(Prompt{.ids = p2}, 4, Sampling{}, {}, {});
+        SEPPIA_TEST_CHECK(gs.generated_tokens >= 1);
+        SEPPIA_TEST_CHECK(rt.copy_kv_calls >= 1);
+        SEPPIA_TEST_CHECK(!rt.copied_src_pages.empty());
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        auto rt = make_rt(2, 48, 36, 0);
+        rt.grow_kv_pages_cap = 36;
+        rt.init_batch_pool({2, 48, 36, 0, 0});
+        engine::Loop loop(rt, nullptr, nullptr, {.prefill_chunk_tokens = 128});
+        const auto shared512 = make_tokens(528, 800);
+        (void)loop.generate(Prompt{.ids = shared512}, 0, Sampling{}, {}, {});
+        auto p2 = make_tokens(512, 800);
+        for (int i = 0; i < 16; ++i) p2.push_back(8800 + i);
+        const GenerateStats gs = loop.generate(Prompt{.ids = p2}, 4, Sampling{}, {}, {});
+        SEPPIA_TEST_CHECK(gs.finish == FinishReason::ctx_limit ||
+                          gs.finish == FinishReason::length);
+        loop.kv_pool().verify_invariants();
+    }
+}
+
 }
 
 int main() {
@@ -1220,5 +1384,6 @@ int main() {
         test_tier_attach_detach_ghost_and_stale_id_protection();
         test_soak_evict_heap_and_freed_pages_bounded();
         test_issue589_sealkv_checkpoint_gates_reuse_and_disk_flush();
+        test_sealkv_cow_240_vs_208_all_four_callers();
     });
 }

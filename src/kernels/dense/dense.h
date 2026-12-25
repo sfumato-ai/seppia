@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <limits>
 #include <type_traits>
+#include <utility>
 
 namespace seppia::kernels::dense {
 
@@ -236,6 +237,53 @@ struct SiluQ8Spec {
 };
 static_assert(std::is_trivially_copyable_v<SiluQ8Spec>);
 static_assert(!std::is_polymorphic_v<SiluQ8Spec>);
+
+struct Q8WorkspaceView {
+    void* data = nullptr;
+    std::size_t bytes = 0;
+};
+static_assert(std::is_trivially_copyable_v<Q8WorkspaceView>);
+static_assert(!std::is_polymorphic_v<Q8WorkspaceView>);
+
+constexpr std::size_t q8_workspace_bytes() noexcept {
+    constexpr std::size_t k_inputs = 3;
+    constexpr std::size_t k_blocks = static_cast<std::size_t>(k_max_batch_decode_m) * 1024u;
+    constexpr std::size_t k_qs = k_inputs * k_blocks * 8u * sizeof(int32_t);
+    constexpr std::size_t k_ds = k_inputs * k_blocks * 2u * sizeof(float);
+    constexpr std::size_t k_partial = std::size_t{262144} * sizeof(float);
+    constexpr std::size_t k_done = std::size_t{1024} * sizeof(uint32_t);
+    return k_qs + k_ds + k_partial + k_done;
+}
+
+void init_q8_workspace(void* base, std::size_t bytes, Stream stream);
+
+Q8WorkspaceView bind_q8_workspace(Q8WorkspaceView ws) noexcept;
+
+class Q8WorkspaceScope {
+  public:
+    Q8WorkspaceScope(void* data, std::size_t bytes) noexcept
+        : prev_(bind_q8_workspace({data, bytes})), active_(true) {}
+    ~Q8WorkspaceScope() noexcept {
+        if (active_) (void)bind_q8_workspace(prev_);
+    }
+    Q8WorkspaceScope(const Q8WorkspaceScope&) = delete;
+    Q8WorkspaceScope& operator=(const Q8WorkspaceScope&) = delete;
+    Q8WorkspaceScope(Q8WorkspaceScope&& other) noexcept
+        : prev_(other.prev_), active_(std::exchange(other.active_, false)) {}
+    Q8WorkspaceScope& operator=(Q8WorkspaceScope&& other) noexcept {
+        if (this != &other) {
+            if (active_) (void)bind_q8_workspace(prev_);
+            prev_ = other.prev_;
+            active_ = std::exchange(other.active_, false);
+        }
+        return *this;
+    }
+
+  private:
+    Q8WorkspaceView prev_{};
+    bool active_ = false;
+};
+static_assert(!std::is_polymorphic_v<Q8WorkspaceScope>);
 
 Q8Scratch q8_1_scratch(int slot = 0);
 

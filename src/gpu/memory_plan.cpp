@@ -30,14 +30,13 @@ constexpr int k_kv_resident_slab_pages = 512;
 constexpr std::size_t k_kv_resident_plane_align_bytes = 256;
 constexpr std::size_t k_kv_resident_transient_prefill_stage_budget_bytes = std::size_t{64} << 20;
 constexpr std::size_t k_prepare_blas_workspace_bytes = std::size_t{32} << 20;
-constexpr std::size_t k_prepare_graph_per_layer_bytes = std::size_t{3} << 20;
-constexpr std::size_t k_prepare_graph_per_layer_per_bucket_bytes = std::size_t{1280} << 10;
-constexpr std::size_t k_prepare_graph_per_layer_per_verify_bucket_bytes = std::size_t{256} << 10;
+constexpr std::size_t k_prepare_graph_context_baseline_bytes = std::size_t{16} << 20;
+constexpr std::size_t k_prepare_graph_per_layer_per_graph_bytes = std::size_t{512} << 10;
 constexpr int k_prepare_verify_base_rows = 32;
 constexpr int k_prepare_verify_bucket_step_rows = 16;
 constexpr int k_initial_auto_expand_verify_rows = 48;
-constexpr std::size_t k_prepare_drafter_graph_bytes = std::size_t{48} << 20;
-constexpr std::size_t k_prepare_drafter_batch8_graph_bytes = std::size_t{16} << 20;
+constexpr std::size_t k_prepare_drafter_graph_bytes = std::size_t{32} << 20;
+constexpr std::size_t k_prepare_drafter_batch8_graph_bytes = std::size_t{12} << 20;
 
 using checked::add;
 using checked::mul;
@@ -55,10 +54,10 @@ std::size_t sum_bytes(std::initializer_list<std::size_t> terms) {
     return total_bytes;
 }
 
-std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
-                                const PoolConfig& pool) {
-    if (num_layers <= 0 || !use_cuda_graphs) return 0;
-    const std::size_t layers = static_cast<std::size_t>(num_layers);
+std::size_t prepare_graph_bytes(const ModelFootprint& footprint, bool use_cuda_graphs,
+                                bool has_drafter, const PoolConfig& pool) {
+    if (footprint.num_layers <= 0 || !use_cuda_graphs) return 0;
+    const std::size_t layers = static_cast<std::size_t>(footprint.num_layers);
     const std::size_t extra_buckets =
         static_cast<std::size_t>(std::max(0, warm_slot_bucket_count(pool.max_slots) - 1));
     const std::size_t extra_verify_buckets =
@@ -68,19 +67,21 @@ std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_d
                    k_prepare_verify_bucket_step_rows - 1) /
                   k_prepare_verify_bucket_step_rows)
             : std::size_t{0};
-    const std::size_t base_bytes = mul(layers, k_prepare_graph_per_layer_bytes);
-    const std::size_t bucket_bytes =
-        mul(mul(layers, extra_buckets), k_prepare_graph_per_layer_per_bucket_bytes);
+    const std::size_t decode_graphs =
+        footprint.expected_warm_graph_count > 0
+            ? static_cast<std::size_t>(footprint.expected_warm_graph_count)
+            : add(std::size_t{2}, mul(extra_buckets, std::size_t{2}));
     const std::size_t verify_slot_buckets = std::max<std::size_t>(1, extra_buckets);
-    const std::size_t verify_bucket_bytes =
-        mul(mul(layers, mul(extra_verify_buckets, verify_slot_buckets)),
-            k_prepare_graph_per_layer_per_verify_bucket_bytes);
+    const std::size_t verify_graphs = mul(extra_verify_buckets, verify_slot_buckets);
+    const std::size_t graph_bytes =
+        mul(mul(layers, add(decode_graphs, verify_graphs)),
+            k_prepare_graph_per_layer_per_graph_bytes);
     const std::size_t drafter_bytes =
         has_drafter
             ? add(k_prepare_drafter_graph_bytes,
                   pool.neural_slots >= 8 ? k_prepare_drafter_batch8_graph_bytes : std::size_t{0})
             : std::size_t{0};
-    return sum_bytes({base_bytes, bucket_bytes, verify_bucket_bytes, drafter_bytes});
+    return sum_bytes({k_prepare_graph_context_baseline_bytes, graph_bytes, drafter_bytes});
 }
 
 std::size_t find_reclaim_bytes(const PlanRequest& request, int device_id) noexcept {
@@ -790,14 +791,6 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
         const auto build_candidate = [&](int count) {
             PoolConfig next = pool;
             next.*field = count;
-            if (field == &PoolConfig::max_slots && pool.max_spec_verify_rows > 0) {
-                if (pool.neural_slots == pool.max_slots) {
-                    next.neural_slots = std::min(count, max_neural_slots);
-                }
-                if (pool.suffix_slots == pool.max_slots) {
-                    next.suffix_slots = std::min(count, max_suffix_slots);
-                }
-            }
             if (field == &PoolConfig::max_spec_verify_rows) {
                 next.*field = floor_verify_bucket_rows(count);
                 if (next.*field > 0) {
@@ -840,7 +833,15 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
     fit_draft_slots();
     if (prepare_only) return pool;
     if (limits.auto_expand_slots) {
-        maximize(&PoolConfig::max_slots, std::min(max_slots, limits.recommended_max_slots));
+        const int target_slots = std::min(max_slots, limits.recommended_max_slots);
+        const int draft_paired_slots = (pool.max_spec_verify_rows > 0 && max_neural_slots > 0)
+                                           ? std::min(target_slots, max_neural_slots)
+                                           : 0;
+        if (draft_paired_slots > pool.max_slots) {
+            maximize(&PoolConfig::max_slots, draft_paired_slots);
+            fit_draft_slots();
+        }
+        maximize(&PoolConfig::max_slots, target_slots);
         fit_draft_slots();
         fit_verify_rows(max_verify_rows);
         fit_draft_slots();
@@ -856,7 +857,8 @@ struct PolicyVariant {
     bool is_embed_host = false;
     bool dense_repack = false;
     std::size_t profile_order = 0;
-    std::size_t dispatch_order = 0;
+    std::size_t tier_order = 0;
+    std::size_t upgrade_order = 0;
     uint64_t policy_index = 0;
 };
 
@@ -869,6 +871,7 @@ struct PlannerState {
     Frontier frontier;
     MemoryPlan best;
     std::array<int, kv::k_format_count> max_ctx_by_fmt{};
+    std::array<int, kv::k_format_count> gpu_floor_max_ctx_by_fmt{};
     Fit refusal{};
     bool minimum_only = false;
     bool moe_host_budget_exceeded = false;
@@ -891,6 +894,12 @@ struct PlannerState {
         return checked::round_up(bytes, host.page_bytes);
     }
 
+    std::size_t effective_aux_pin_bytes() const {
+        const std::size_t raw = align_pin_bytes(footprint.aux_pinned_ram_bytes);
+        const std::size_t pin_free = find_account(observed, k_pin).free_bytes;
+        return raw <= pin_free ? raw : 0;
+    }
+
     std::size_t non_expert_pin_bytes(const PolicyVariant& policy,
                                      bool uses_kv_resident = false) const {
         const std::size_t ple_pin_bytes =
@@ -900,7 +909,7 @@ struct PlannerState {
              request.kv_host_mode == tier::HostMode::fixed_bytes)
                 ? align_pin_bytes(request.kv_host_budget_bytes)
                 : 0;
-        return sum_bytes({align_pin_bytes(footprint.aux_pinned_ram_bytes),
+        return sum_bytes({effective_aux_pin_bytes(),
                           policy.is_embed_host ? footprint.embed_host_bytes(host.page_bytes) : 0,
                           policy.drafter ? align_pin_bytes(policy.drafter->pinned_host_bytes) : 0,
                           ple_pin_bytes, fixed_kv_pin_bytes});
@@ -1010,7 +1019,7 @@ struct PlannerState {
         const std::size_t total_weights_bytes = add(target_weights_bytes, draft_weights_bytes);
 
         const std::size_t pinned_aux_bytes = sum_bytes(
-            {align_pin_bytes(footprint.aux_pinned_ram_bytes),
+            {effective_aux_pin_bytes(),
              policy.is_embed_host ? footprint.embed_host_bytes(host.page_bytes) : 0,
              draft ? align_pin_bytes(draft->pinned_host_bytes) : 0, inventory.host_bytes,
              inventory.pinned_stage_bytes});
@@ -1018,6 +1027,11 @@ struct PlannerState {
         const bool is_ple_pinned = policy.ple_io == PleIoPreference::ram;
         const std::size_t load_pin_bytes = add(pinned_aux_bytes, is_ple_pinned ? ple_host_aligned_bytes : 0);
         const std::size_t load_ram_bytes = add(pinned_aux_bytes, ple_host_aligned_bytes);
+
+        const bool fmt_has_checkpoints = footprint.format_has_slot_checkpoints(format);
+        const std::size_t fmt_slot_state_bytes = footprint.format_bytes_per_slot_state(format);
+        const std::size_t fmt_checkpoint_bytes = footprint.format_bytes_per_checkpoint(format);
+        const std::size_t fmt_verify_row_bytes = footprint.format_bytes_per_verify_row(format);
 
         if (uses_kv_resident) {
             plan.host_kv_budget_bytes = 0;
@@ -1043,7 +1057,7 @@ struct PlannerState {
                     vram::avail_pin_for_host_kv(raw_avail_pin_bytes);
                 plan.host_kv_budget_bytes = vram::auto_host_kv_budget_bytes(
                     host.mem.total_bytes, add(host.pinned_bytes, load_pin_bytes), avail_pin_bytes,
-                    add(reserved_kv_base_bytes, footprint.bytes_per_checkpoint), host.page_bytes);
+                    add(reserved_kv_base_bytes, fmt_checkpoint_bytes), host.page_bytes);
                 if (!plan.host_kv_budget_bytes) {
                     plan.host_kv_disable_reason = "insufficient_free_ram";
                 }
@@ -1061,14 +1075,14 @@ struct PlannerState {
         choice.id.extension = checked::narrow<uint64_t>(prefix_slots);
         choice.preference = {ctx_tokens,
                              add(mul(format_rank, kv::k_format_count), policy.profile_order), 0,
-                             policy.dispatch_order, {}, uses_kv_resident};
+                             policy.tier_order, policy.upgrade_order, {}, uses_kv_resident};
 
         auto& prepare_costs = choice.prepare;
+        charge_resource(prepare_costs, Phase::load, primary_resource, target_weights_bytes);
         charge_host(prepare_costs, Phase::load, pinned_aux_bytes, true);
         charge_host(prepare_costs, Phase::load, ple_host_aligned_bytes, is_ple_pinned);
         charge_resource(prepare_costs, Phase::load, k_file,
                         add(inventory.mapped_bytes, footprint.aux_mmap_bytes));
-        charge_resource(prepare_costs, Phase::load, primary_resource, target_weights_bytes);
         for (std::size_t idx = 0; idx < devices.size(); ++idx) {
             const std::size_t expert_load_bytes =
                 (idx == 0 && uses_kv_resident)
@@ -1108,7 +1122,7 @@ struct PlannerState {
             (footprint.num_layers > 0 && footprint.supports_tier_parking &&
              request.charge_park_bounce)
                 ? vram::choose_vram_park_bounce_bytes(
-                      add(reserved_kv_base_bytes, footprint.bytes_per_checkpoint),
+                      add(reserved_kv_base_bytes, fmt_checkpoint_bytes),
                       primary_vram_headroom_bytes)
                 : std::size_t{0};
         const std::size_t prepare_blas_bytes =
@@ -1162,15 +1176,19 @@ struct PlannerState {
             choice.base = choice.capacity;
 
             prepare_costs.resize(load_cost_count);
+            const int solo_verify_rows = request.has_drafter ? std::max(1, request.max_decode_m) : 1;
             const int verify_rows =
-                std::max(pool_candidate.max_spec_verify_rows, pool_candidate.max_slots);
+                std::max({pool_candidate.max_spec_verify_rows, pool_candidate.max_slots,
+                          solo_verify_rows});
             const std::size_t graph_prepare_bytes = prepare_graph_bytes(
-                footprint.num_layers, request.use_cuda_graphs, request.has_drafter, pool_candidate);
+                footprint, request.use_cuda_graphs, request.has_drafter, pool_candidate);
             const std::size_t kv_res_meta_bytes =
                 uses_kv_resident
                     ? kv_resident_metadata_vram_bytes(
                           plan.kv_layout, footprint.kv_resident, plan.kv_reserved_pages,
-                          resident_pages, std::max(verify_rows, request.max_decode_m),
+                          resident_pages,
+                          kv_resident_max_step_rows(verify_rows, request.max_decode_m,
+                                                    pool_candidate.max_slots),
                           pool_candidate.prefill_chunk_tokens > 0
                               ? pool_candidate.prefill_chunk_tokens
                               : prefill_chunk)
@@ -1180,9 +1198,9 @@ struct PlannerState {
             const std::size_t working_bytes = sum_bytes(
                 {base_scratch_bytes, fixed_prepare_bytes, graph_prepare_bytes,
                  inventory.stage_bytes,
-                 mul(pool_candidate.max_slots, footprint.bytes_per_slot_state),
-                 mul(pool_candidate.checkpoint_slots, footprint.bytes_per_checkpoint),
-                 mul(verify_rows, footprint.bytes_per_verify_row),
+                 mul(pool_candidate.max_slots, fmt_slot_state_bytes),
+                 mul(pool_candidate.checkpoint_slots, fmt_checkpoint_bytes),
+                 mul(verify_rows, fmt_verify_row_bytes),
                  mul(std::max(0, pool_candidate.neural_slots - 1), neural_ring_bytes)});
             charge_resource(prepare_costs, Phase::prepare, primary_resource, working_bytes);
             charge_resource(prepare_costs, Phase::prepare, primary_resource, initial_kv_bytes);
@@ -1277,16 +1295,21 @@ struct PlannerState {
         PoolConfig pool{.max_slots = request.is_max_batch_explicit ? request.max_batch_slots : 1,
                         .reserved_kv_pages = plan.kv_reserved_pages,
                         .initial_kv_pages = plan.kv_initial_mapped_pages,
-                        .checkpoint_slots = footprint.has_slot_checkpoints ? 1 : 0,
+                        .checkpoint_slots = fmt_has_checkpoints ? 1 : 0,
                         .ctx_tokens = ctx_tokens,
                         .prefill_chunk_tokens = prefill_chunk};
         if (fixed_pool) {
             pool = *fixed_pool;
         } else if (request.pool_limits) {
+            PoolLimits eff_limits = *request.pool_limits;
+            if (!fmt_has_checkpoints) {
+                eff_limits.checkpoint_slots = 0;
+                eff_limits.target_checkpoint_slots = 0;
+            }
             const int chunk_tokens =
                 request.preferred_prefill_tokens > 0 ? request.preferred_prefill_tokens : prefill_chunk;
             pool = fit_pool_config(
-                *request.pool_limits, plan, chunk_tokens,
+                eff_limits, plan, chunk_tokens,
                 [&](const PoolConfig& candidate) {
                     if (minimum_only &&
                         (candidate.max_slots > 1 || candidate.checkpoint_slots > 0 ||
@@ -1378,6 +1401,11 @@ struct PlannerState {
                     const auto fitted_ctx = largest_fitting({&ctx_range, 1}, fits_context);
                     if (fitted_ctx) {
                         format_max_ctx = std::max(format_max_ctx, *fitted_ctx);
+                        if (placement.mode == SpillMode::gpu) {
+                            auto& gpu_max =
+                                gpu_floor_max_ctx_by_fmt[static_cast<std::size_t>(format)];
+                            gpu_max = std::max(gpu_max, *fitted_ctx);
+                        }
                         const Preference& winner_pref = best.selected.preference;
                         const bool skip_full =
                             !is_vram_competitive ||
@@ -1388,10 +1416,11 @@ struct PlannerState {
                                (profile_order > winner_pref.profile_order ||
                                 (profile_order == winner_pref.profile_order &&
                                  !request.pool_limits &&
-                                 (variant.dispatch_order > winner_pref.dispatch_order ||
-                                  (variant.dispatch_order == winner_pref.dispatch_order &&
-                                   best.selected.capacity.is_fully_resident &&
-                                   !best.selected.preference.uses_kv_resident)))))));
+                                 best.selected.capacity.is_fully_resident &&
+                                 !best.selected.preference.uses_kv_resident &&
+                                 (variant.tier_order > winner_pref.tier_order ||
+                                  (variant.tier_order == winner_pref.tier_order &&
+                                   variant.upgrade_order > winner_pref.upgrade_order)))))));
                         if (!skip_full) {
                             if (extra_slots == 0) {
                                 evaluate_candidate(variant, placement, floor_inventory, format,
@@ -1541,10 +1570,11 @@ struct PlannerState {
                  (*res_fitted_ctx == best.fitted_ctx_tokens &&
                   (profile_order > winner_pref.profile_order ||
                    (profile_order == winner_pref.profile_order && !request.pool_limits &&
-                    (variant.dispatch_order > winner_pref.dispatch_order ||
-                     (variant.dispatch_order == winner_pref.dispatch_order &&
-                      best.selected.capacity.is_fully_resident &&
-                      !best.selected.preference.uses_kv_resident))))))) {
+                    best.selected.capacity.is_fully_resident &&
+                    !best.selected.preference.uses_kv_resident &&
+                    (variant.tier_order > winner_pref.tier_order ||
+                     (variant.tier_order == winner_pref.tier_order &&
+                      variant.upgrade_order > winner_pref.upgrade_order))))))) {
                 continue;
             }
 
@@ -1746,10 +1776,10 @@ struct PlannerState {
             }
             const auto eval_policy = [&](bool repack, bool embed_host, PleIoPreference ple_mode,
                                          const draft::Placement* draft, VisionMode vision_mode,
-                                         std::size_t profile_order, std::size_t& dispatch_idx) {
-                const std::size_t dispatch_order = add(mul(tier_order, 16), dispatch_idx++);
-                const PolicyVariant policy{draft, vision_mode, ple_mode, embed_host, repack,
-                                           profile_order, dispatch_order, next_policy_index++};
+                                         std::size_t profile_order, std::size_t& upgrade_idx) {
+                const PolicyVariant policy{draft,       vision_mode, ple_mode,
+                                           embed_host,  repack,      profile_order,
+                                           tier_order,  upgrade_idx++, next_policy_index++};
                 const std::size_t reserved_pin_bytes = non_expert_pin_bytes(policy);
                 const std::size_t base_expert_pin_bytes =
                     add(base_placement.fixed.host_bytes, base_placement.fixed.pinned_stage_bytes);
@@ -1805,7 +1835,8 @@ struct PlannerState {
             if (best.is_feasible && best.selected.capacity.is_fully_resident &&
                 best.fitted_ctx_tokens == target.tokens &&
                 best.selected.preference.profile_order == 0 &&
-                best.selected.preference.dispatch_order == 0 && !request.pool_limits &&
+                best.selected.preference.tier_order == 0 &&
+                best.selected.preference.upgrade_order == 0 && !request.pool_limits &&
                 std::ranges::all_of(formats, [&](kv::Format format) {
                     return max_ctx_by_fmt[static_cast<std::size_t>(format)] == target.tokens;
                 })) {
@@ -1896,6 +1927,9 @@ struct PlannerState {
         if (best.has_spilled_experts && best.resolved_spill_mode == SpillMode::gpu) {
             best.spill_mode_fallback_reason = spill.fallback_reason;
         }
+        best.gpu_floor_fits_reserved_kv =
+            gpu_floor_max_ctx_by_fmt[static_cast<std::size_t>(best.resolved_kv_format)] >=
+            best.fitted_ctx_tokens;
         const ResidencySummary residency = summarize_residency(
             best, checked::narrow<int>(footprint.moe_layers.size()),
             footprint.moe_layers.empty() ? 0 : footprint.moe_layers.front().experts);

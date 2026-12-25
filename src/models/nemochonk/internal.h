@@ -440,6 +440,7 @@ struct State {
     int64_t win_slot_stride = 0;
 
     cuda::Arena slot_meta_arena;
+    cuda::DeviceBuffer q8_workspace;
     int32_t* dev_block_tables = nullptr;
     int32_t* dev_batch_tokens = nullptr;
     kernels::SlotInput* dev_batch_slots = nullptr;
@@ -583,8 +584,9 @@ class NemochonkRuntime final : public ModelRuntime {
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
                            std::size_t vram_floor_bytes = 0) override;
-    int grow_kv_pages(int target_pages) override;
-    int shrink_kv_pages(int target_pages) override;
+    int grow_kv_pages(int target_pages, int min_target_pages = 0) override;
+    int shrink_kv_pages(int target_pages, bool release_to_driver = false) override;
+    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override;
 
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;
@@ -674,7 +676,7 @@ class NemochonkRuntime final : public ModelRuntime {
     std::size_t step_graph_cache_size() const noexcept { return step_graphs_.entries.size(); }  // dead-wiring-ok: test-hook
 
     void flush_pending_gdp_if_needed(Stream s);
-    void invalidate_step_graphs() noexcept { step_graphs_.clear(); }
+    void invalidate_step_graphs() noexcept { step_graphs_.clear(stream_.get()); }
 
     void emit_step_body(nn::Ctx& c, const StepGraphKey& key, int rows, int pos0,
                         const int64_t* pos_dev, const int32_t* tok_dev,

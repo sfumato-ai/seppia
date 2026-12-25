@@ -21,6 +21,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <variant>
 #include <vector>
 
@@ -113,6 +114,7 @@ class MtpDrafter final : public draft::Drafter {
     std::span<const int32_t> context_tokens() const noexcept override { return ctx_tokens_; }
     bool can_adopt_checkpoint(std::span<const int32_t> ctx_tokens) const noexcept override;
     bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
+    void clear_caches() override;
 
     void bind_policy(draft::DraftPolicy* policy) noexcept { policy_ = policy; }
     void set_deterministic_policy(bool deterministic) noexcept {
@@ -278,6 +280,8 @@ class MtpDrafter final : public draft::Drafter {
     int last_propose_kv_pos_ = -1;
     int32_t last_propose_anchor_ = -1;
 };
+
+static_assert(std::is_same_v<decltype(&MtpDrafter::clear_caches), void (MtpDrafter::*)()>);
 
 class MtpHybridDrafter final : public SuffixHybridMixin<MtpDrafter> {
   public:

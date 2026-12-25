@@ -266,11 +266,12 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
                              "messages");
         }
         total_rgb_bytes += img_rgb_bytes;
-    }
-    if (total_image_tokens > options.max_total_tokens) {
-        throw BadRequest("the images of the request take " + std::to_string(total_image_tokens) +
-                             " tokens; at most " + std::to_string(options.max_total_tokens) + " are accepted",
-                         "messages");
+        if (total_image_tokens > options.max_total_tokens) {
+            throw BadRequest("the images of the request take " +
+                                 std::to_string(total_image_tokens) + " tokens; at most " +
+                                 std::to_string(options.max_total_tokens) + " are accepted",
+                             "messages");
+        }
     }
 
     std::vector<int32_t> expanded;

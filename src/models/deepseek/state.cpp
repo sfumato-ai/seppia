@@ -4,6 +4,7 @@
 #include "core/cuda_check.h"
 #include "core/perf.h"
 #include "kernels/attn/sparse_indexer.h"
+#include "kernels/dense/dense.h"
 
 #include <cuda_runtime.h>
 
@@ -120,6 +121,8 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
     logits_dev = cuda::DeviceBuffer(static_cast<std::size_t>(max_batch) *
                                     static_cast<std::size_t>(cfg.vocab_size) * sizeof(float));
     argmax_dev = cuda::DeviceBuffer(static_cast<std::size_t>(max_batch) * sizeof(int32_t));
+    q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
+    kernels::dense::init_q8_workspace(q8_workspace.data(), q8_workspace.bytes(), main_stream);
 
     reset(main_stream);
 }

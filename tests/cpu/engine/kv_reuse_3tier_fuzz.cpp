@@ -111,6 +111,7 @@ class StrictKvFuzzRuntime final : public models::ModelRuntime {
     std::string_view default_model_id() const noexcept override { return "strict-kv-fuzz"; }
     int vocab_size() const noexcept override { return cfg_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return spec_.max_kv_pages * spec_.page_tokens; }
+    void clamp_max_ctx_tokens(int) override {}
     kv::Format kv_format() const noexcept override { return kv::Format::fp8; }
     bool has_vision() const noexcept override { return has_vision_; }
     image::GridSpec vision_grid() const noexcept override {
@@ -143,7 +144,7 @@ class StrictKvFuzzRuntime final : public models::ModelRuntime {
         slot_state_.assign(static_cast<std::size_t>(cfg.max_slots + cfg.checkpoint_slots), {});
     }
 
-    int grow_kv_pages(int min_pages) override {
+    int grow_kv_pages(int min_pages, int = 0) override {
         std::lock_guard lk(mu_);
         const int target = std::clamp(min_pages, spec_.mapped_kv_pages, spec_.max_kv_pages);
         if (target > spec_.mapped_kv_pages) {
@@ -156,7 +157,7 @@ class StrictKvFuzzRuntime final : public models::ModelRuntime {
         return spec_.mapped_kv_pages;
     }
 
-    int shrink_kv_pages(int target_pages) override {
+    int shrink_kv_pages(int target_pages, bool = false) override {
         std::lock_guard lk(mu_);
         const int next = std::clamp(target_pages, init_pages_, spec_.mapped_kv_pages);
         if (next < spec_.mapped_kv_pages) ++shrink_calls_;

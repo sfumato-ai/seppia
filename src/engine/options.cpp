@@ -1438,36 +1438,31 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
         const auto* family = models::find_family(out.detected.family);
         if (!family) throw std::invalid_argument("missing runtime geometry");
         const auto& batch = family->caps.batch;
-        const int checkpoint_cap = out.footprint.has_slot_checkpoints ? batch.checkpoint_slots : 0;
-        const int target_checkpoints =
-            resolved.options.cache_isolation == tier::CacheIsolation::off
-                ? 0
-                : std::min(checkpoint_cap, resolved.options.checkpoint_slots.value_or(1));
-        gpu::PoolLimits pool_limits{
+        gpu::PoolLimitsInput lim_in{
             .max_slots = batch.max_slots,
             .recommended_max_slots = batch.recommended_max_slots,
-            .target_active_slots =
-                resolved.options.max_batch_slots ? resolved.options.max_batch_slots : 2,
-            .checkpoint_slots = checkpoint_cap,
-            .target_checkpoint_slots = target_checkpoints,
+            .checkpoint_slots = batch.checkpoint_slots,
             .max_spec_verify_rows =
                 std::min(batch.max_spec_verify_rows, draft::k_batch_max_verify_rows),
+            .requested_max_batch_slots = resolved.options.max_batch_slots,
+            .requested_checkpoint_slots = resolved.options.checkpoint_slots,
+            .cache_isolation_enabled = resolved.options.cache_isolation != tier::CacheIsolation::off,
+            .use_multi_slot_spec = resolved.options.use_multi_slot_spec,
             .hybrid_max_decode_rows = models::k_spill_max_decode_rows,
             .auto_expand_slots = resolved.options.max_batch_slots == 0,
-            .use_multi_slot_spec = resolved.options.use_multi_slot_spec,
         };
         if (enable_spec && with_drafter && batch.max_spec_verify_rows > 0) {
             if (choice.kind != draft::Kind::suffix) {
-                pool_limits.max_neural_slots =
+                lim_in.max_neural_slots =
                     mtp ? models::k_mtp_max_neural_slots : out.footprint.drafter.max_neural_slots;
-                pool_limits.use_drafter_placement_neural_cap = true;
+                lim_in.use_drafter_placement_neural_cap = true;
             }
             if (choice.kind == draft::Kind::suffix || choice.kind == draft::Kind::hybrid ||
                 (choice.kind == draft::Kind::dflash2 && settings.has_dflash2_suffix)) {
-                pool_limits.max_suffix_slots = batch.max_slots;
+                lim_in.max_suffix_slots = batch.max_slots;
             }
         }
-        req.pool_limits = pool_limits;
+        req.pool_limits = gpu::build_pool_limits(lim_in);
         return req;
     };
     gpu::MemoryPlan& plan = out.plan;

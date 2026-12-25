@@ -1,7 +1,10 @@
 #pragma once
 
+#include "core/check.h"
+#include "core/cuda_check.h"
 #include "core/layout.h"
 #include "core/memory.h"
+#include "seppia/types.h"
 
 #include <cstddef>
 
@@ -12,7 +15,20 @@ class Arena {
     Arena() noexcept = default;
     explicit Arena(std::size_t bytes) : storage_(bytes) {}
 
+    void resize(std::size_t bytes, Stream stream) {
+        if (bytes == storage_.bytes()) return;
+        if (storage_) {
+            if (stream != nullptr) cuda::sync_setup(stream);
+            storage_.reset();
+        }
+        if (bytes > 0) storage_ = DeviceBuffer(bytes);
+    }
+    void resize(const layout::Placement& placement, Stream stream) {
+        resize(placement.total_bytes, stream);
+    }
     void resize(std::size_t bytes) {
+        SEPPIA_CHECK(!storage_ || bytes == storage_.bytes(),
+                     "cuda::Arena::resize: pass Stream when resizing non-empty arena");
         if (bytes != storage_.bytes()) storage_ = DeviceBuffer(bytes);
     }
     void resize(const layout::Placement& placement) { resize(placement.total_bytes); }

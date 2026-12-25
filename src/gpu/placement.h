@@ -51,7 +51,8 @@ struct Preference {
     int ctx_tokens = 0;
     std::size_t profile_order = 0;
     std::size_t working_set_order = 0;
-    std::size_t dispatch_order = 0;
+    std::size_t tier_order = 0;
+    std::size_t upgrade_order = 0;
     std::array<int, 7> protected_work{};
     bool uses_kv_resident = false;
 };

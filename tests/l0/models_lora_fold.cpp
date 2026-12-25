@@ -203,6 +203,34 @@ void test_zero_delta_bit_exact(Rng& rng, const GpuContext& gpu, void* scratch,
     }
 }
 
+void test_m2_lora_fold_exception_no_async_uaf(Rng& rng, const GpuContext& gpu) {
+    VramScope vram;
+    {
+        const int rows = 128;
+        const int cols = 256;
+        const int rank = 8;
+        const auto w_bf = rand_bf16_bits(rng, static_cast<std::size_t>(rows) * cols, 0.5);
+        const auto a = rand_bf16_bits(rng, static_cast<std::size_t>(rank) * cols, 0.25);
+        const auto b = rand_bf16_bits(rng, static_cast<std::size_t>(rows) * rank, 0.25);
+
+        DeviceArray<uint16_t> dw(w_bf);
+        DeviceArray<uint16_t> da(a);
+        DeviceArray<uint16_t> db(b);
+
+        const lora::Factors valid_f =
+            lora::Factors::make_lora(da.get(), db.get(), rank, rows, 1.0f, 1.0f, 1.0f);
+        lora::Factors invalid_f = valid_f;
+        invalid_f.row_offset = rows + 16;
+
+        const std::array<lora::Factors, 2> mixed{valid_f, invalid_f};
+        SEPPIA_TEST_THROWS(
+            lora::fold_bf16(dw.get(), rows, cols, mixed, gpu.stream.get(), nullptr, 0),
+            std::exception);
+        gpu.sync();
+    }
+    vram.check_clean("m2_lora_fold_exception_no_async_uaf");
+}
+
 }  // namespace
 
 int main() {
@@ -215,5 +243,6 @@ int main() {
         test_stacking_and_row_offset(rng, gpu, scratch.data(), scratch.capacity_bytes());
         test_kron_and_small_strip(rng, gpu);
         test_zero_delta_bit_exact(rng, gpu, scratch.data(), scratch.capacity_bytes());
+        test_m2_lora_fold_exception_no_async_uaf(rng, gpu);
     });
 }

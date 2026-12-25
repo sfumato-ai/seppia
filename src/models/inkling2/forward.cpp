@@ -7,7 +7,7 @@
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/head/topk_lm_head.h"
-#include "models/common/vision_vram.h"
+#include "models/common/vram_reclaim.h"
 #include "models/inkling2/kernels/vision/vision.h"
 #include "nn/attn.h"
 #include "nn/head.h"
@@ -1203,6 +1203,8 @@ model::GraphCaptureResult Inkling2Runtime::run_step_graph(const StepGraphKey& ke
 
     StepGraphPayload local_payload{};
     auto emit = [&] {
+        kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                                  state_->q8_workspace.bytes());
         nn::Ctx c = nn::Ctx::over(arena_base, arena_bytes, s);
         forward_step(c, key, batch_req, &local_payload);
     };
@@ -1230,8 +1232,11 @@ model::GraphCaptureResult Inkling2Runtime::run_step_graph(const StepGraphKey& ke
         }
         emit();
         if (payload_out != nullptr) *payload_out = local_payload;
-    } else if (payload_out != nullptr && entry != nullptr) {
+    } else if (res.status == model::GraphReplay::hit && payload_out != nullptr &&
+               entry != nullptr) {
         *payload_out = entry->payload;
+    } else if (res.status == model::GraphReplay::captured && payload_out != nullptr) {
+        *payload_out = local_payload;
     }
     return res;
 }
@@ -1239,6 +1244,8 @@ model::GraphCaptureResult Inkling2Runtime::run_step_graph(const StepGraphKey& ke
 void Inkling2Runtime::run_decode(int m, const int64_t* pos_dev, bool history, bool record_taps,
                                  Stream s, const uint64_t* tree_mask_dev,
                                  const int8_t* pos_delta_dev, bool emit_logits) {
+    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                              state_->q8_workspace.bytes());
     nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
     decode_pass(c, m, &scratch_->out(m), &scratch_->tables(m), pos_dev, history, record_taps,
                 tree_mask_dev, pos_delta_dev, emit_logits);
@@ -1335,8 +1342,13 @@ PrefillResult Inkling2Runtime::prefill(const PrefillRequest& req, draft::Drafter
         const bool is_last = (processed + t_len == total) && req.wants_logits;
 
         nn::Ctx c = nn::Ctx::over(scratch_->prefill_base, scratch_->prefill_bytes, stream_.get());
-        prefill_chunk(c, scratch_->max_prefill_chunk, t_len, pos0, record_taps, chunk_imgs,
-                      chunk_tokens, active_drafter, is_last, slot_id, block_table, logits_dst);
+        kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                                  state_->q8_workspace.bytes());
+        if (!prefill_chunk(c, scratch_->max_prefill_chunk, t_len, pos0, record_taps, chunk_imgs,
+                           chunk_tokens, active_drafter, is_last, slot_id, block_table, logits_dst,
+                           req.cancel)) {
+            return PrefillResult{nullptr, processed, true};
+        }
 
         processed += t_len;
         if (!paged && slot_id == 0) state_->length = req.start_pos + processed;
@@ -1496,14 +1508,14 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
     }
 }
 
-void Inkling2Runtime::prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualBlocks& rb,
+bool Inkling2Runtime::prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualBlocks& rb,
                                           const std::vector<ChunkImageSpan>& chunk_imgs,
                                           std::span<const int32_t> chunk_tokens,
-                                          const gpu::Paths& no_pdl_paths) {
+                                          const gpu::Paths& no_pdl_paths, CancelToken cancel) {
     auto emb_scope = c.scope();
     auto tokens_i32 = c.alloc<int32_t>(t_len, 1);
     auto ids = c.alloc<int64_t>(t_len, 1);
-    if (c.is_measuring()) return;
+    if (c.is_measuring()) return true;
 
     const std::size_t tok_bytes = static_cast<std::size_t>(t_len) * sizeof(int32_t);
     if (scratch_->token_stage_host && scratch_->token_stage_host.bytes() >= sizeof(int32_t)) {
@@ -1530,21 +1542,26 @@ void Inkling2Runtime::prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualB
         cuda::sync_setup(c.stream);
     }
 
+    VramLoan vis_loan;
     std::vector<cuda::DeviceBuffer> encoded_imgs;
     if (!chunk_imgs.empty()) {
         if (vision_ == nullptr) {
             throw std::runtime_error("inkling2: prompt contains images but vision is disabled");
         }
-        if (cfg_.has_user_vram_limit) {
-            std::vector<PromptImage> active;
-            active.reserve(chunk_imgs.size());
-            for (const auto& ci : chunk_imgs) active.push_back(*ci.img);
-            VisionVramReclaimContext ctx{};
-            ctx.required_floor = cfg_.required_vram_floor();
-            (void)VisionVramGuard::acquire(ctx, vision_encode_scratch_bytes(active));
-        }
+        std::vector<PromptImage> active;
+        active.reserve(chunk_imgs.size());
+        for (const auto& ci : chunk_imgs) active.push_back(*ci.img);
+        ReclaimTargets targets{};
+        targets.stream = c.stream;
+        targets.vram_floor_bytes = cfg_.vram_floor_bytes;
+        targets.required_floor = cfg_.required_vram_floor();
+        targets.reservoir = &state_->kv_reservoir;
+        targets.clear_caches = [this] { clear_caches(); };
+        vis_loan = reclaim_vram(targets, vision_encode_scratch_bytes(active));
+        VisionScratchGuard vis_guard(vision_.get(), c.stream);
         encoded_imgs.reserve(chunk_imgs.size());
         for (const ChunkImageSpan& ci : chunk_imgs) {
+            if (cancel.is_requested()) return false;
             encoded_imgs.push_back(
                 vision_->encode(ci.img->rgb->data(), ci.img->height_px, ci.img->width_px));
         }
@@ -1563,6 +1580,7 @@ void Inkling2Runtime::prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualB
         cuda::sync_setup(c.stream);
         encoded_imgs.clear();
     }
+    return true;
 }
 
 void Inkling2Runtime::prefill_visit_attn(
@@ -1968,11 +1986,12 @@ void Inkling2Runtime::prefill_visit_moe(nn::Ctx& c, int v, int t_len, const Laye
     }
 }
 
-void Inkling2Runtime::run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int pos0,
+bool Inkling2Runtime::run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int pos0,
                                      bool record_taps, const std::vector<ChunkImageSpan>& chunk_imgs,
                                      std::span<const int32_t> chunk_tokens, const BlockTables* bt,
                                      const WideVerifyRuntime* wide, uint16_t*& taps_io,
-                                     uint16_t*& xf_io, int slot_id, const int32_t* block_table) {
+                                     uint16_t*& xf_io, int slot_id, const int32_t* block_table,
+                                     CancelToken cancel) {
     const ResidualBlocks rb = alloc_residual_blocks(c, max_chunk);
     auto part = c.alloc<float>(t_len, k_hidden);
     auto y = c.alloc<float>(t_len, k_hidden);
@@ -1986,7 +2005,9 @@ void Inkling2Runtime::run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int p
     gpu::Paths no_pdl_paths = paths;
     no_pdl_paths.pdl = gpu::PdlMode::off;
 
-    prefill_embed_chunk(c, t_len, rb, chunk_imgs, chunk_tokens, no_pdl_paths);
+    if (!prefill_embed_chunk(c, t_len, rb, chunk_imgs, chunk_tokens, no_pdl_paths, cancel)) {
+        return false;
+    }
 
     const int kpos_rows = math::align_up(k_window + t_len, attn::k_prefill_key_tile);
     SEPPIA_CHECK(kpos_rows / attn::k_prefill_key_tile <= attn::k_prefill_max_tiles,
@@ -2029,7 +2050,7 @@ void Inkling2Runtime::run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int p
     if (wide == nullptr) {
         xf_io = c.alloc<uint16_t>(t_len, k_hidden).data;
     }
-    if (c.is_measuring()) return;
+    if (c.is_measuring()) return true;
 
     dense::Mix fp = make_mix_args(t_len, bt->final_blocks_dev, 4, part.data, y2.data,
                                   edit_.mlp_at(prev_v), nullptr, weights_->final_query, 1,
@@ -2044,19 +2065,22 @@ void Inkling2Runtime::run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int p
             static_cast<std::size_t>(k_hidden) * sizeof(uint16_t), static_cast<std::size_t>(t_len),
             cudaMemcpyDeviceToDevice, c.stream));
     }
+    return true;
 }
 
-void Inkling2Runtime::prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int pos0,
+bool Inkling2Runtime::prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int pos0,
                                     bool record_taps, const std::vector<ChunkImageSpan>& chunk_imgs,
                                     std::span<const int32_t> chunk_tokens, draft::Drafter* drafter,
                                     bool emit_last_logits, int slot_id, const int32_t* block_table,
-                                    float* logits_dst) {
+                                    float* logits_dst, CancelToken cancel) {
     const BlockTables* bt = c.is_measuring() ? nullptr : &scratch_->prefill_tables;
     uint16_t* taps_ptr = nullptr;
     uint16_t* xf_ptr = nullptr;
-    run_chunk_pass(c, max_chunk, t_len, pos0, record_taps, chunk_imgs, chunk_tokens, bt, nullptr,
-                   taps_ptr, xf_ptr, slot_id, block_table);
-    if (c.is_measuring()) return;
+    if (!run_chunk_pass(c, max_chunk, t_len, pos0, record_taps, chunk_imgs, chunk_tokens, bt,
+                        nullptr, taps_ptr, xf_ptr, slot_id, block_table, cancel)) {
+        return false;
+    }
+    if (c.is_measuring()) return true;
 
     if (drafter != nullptr) {
         std::span<const int32_t> draft_toks = chunk_tokens;
@@ -2080,6 +2104,7 @@ void Inkling2Runtime::prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int po
                     logits_dst ? logits_dst : scratch_->last_logits_dev, cfg_.facts, no_pdl_paths,
                     c.stream);
     }
+    return true;
 }
 
 std::size_t Inkling2Runtime::measure_prefill_scratch(int max_chunk) {

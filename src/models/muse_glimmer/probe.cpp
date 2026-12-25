@@ -184,6 +184,11 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
 
     const std::size_t full_layers = static_cast<std::size_t>(arch.num_full_layers());
     const int page_tokens = kernels::attn::k_kv_page_tokens;
+    const std::size_t swa_bytes = swa_ring_slot_bytes(arch);
+    const std::size_t sampler_slot_bytes = sampler_per_slot_state_bytes(arch.vocab_size);
+    const std::size_t verify_row_bytes =
+        sampler_per_verify_row_bytes(arch.vocab_size) +
+        static_cast<std::size_t>(std::max(0, arch.vocab_size)) * sizeof(float);
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
         fp.kv_fallback[i] = def_kv;
@@ -191,28 +196,38 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
             fp.kv_by_format[i] = gpu::KvFormatFootprint{};
             continue;
         }
-        fp.kv_by_format[i] = gpu::KvFormatFootprint::layered(
+        auto& kv_fp = fp.kv_by_format[i];
+        kv_fp = gpu::KvFormatFootprint::layered(
             page_tokens, full_layers,
             kernels::attn::gqa_k_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim),
             kernels::attn::gqa_v_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim),
             kernels::attn::gqa_aux_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim));
+        const std::size_t fmt_seal_bytes =
+            kv::is_sealed(fmt)
+                ? full_layers * std::size_t{2} *
+                      (math::align_up(
+                           kernels::attn::gqa_seal_sink_bytes(arch.kv_heads, arch.head_dim),
+                           std::size_t{256}) +
+                       math::align_up(
+                           kernels::attn::gqa_seal_win_bytes(arch.kv_heads, arch.head_dim),
+                           std::size_t{256}))
+                : std::size_t{0};
+        const std::size_t fmt_ckpt_bytes = swa_bytes + fmt_seal_bytes;
+        kv_fp.has_slot_checkpoints = (fmt_ckpt_bytes > 0);
+        kv_fp.bytes_per_checkpoint = fmt_ckpt_bytes;
+        kv_fp.bytes_per_slot_state =
+            std::max(fp.bytes_per_slot_state, fmt_ckpt_bytes) + sampler_slot_bytes;
+        kv_fp.bytes_per_verify_row = verify_row_bytes;
+        kv_fp.vmm_grow_chunk_bytes = std::size_t{2} << 20;
     }
 
     const kv::Format probe_kv_fmt =
         is_supported_kv_format(in.profile.precision.kv) ? in.profile.precision.kv : def_kv;
-    const std::size_t swa_bytes = swa_ring_slot_bytes(arch);
-    const std::size_t seal_bytes =
-        kv::is_sealed(probe_kv_fmt)
-            ? full_layers * std::size_t{2} *
-                  (math::align_up(kernels::attn::gqa_seal_sink_bytes(arch.kv_heads, arch.head_dim),
-                                  std::size_t{256}) +
-                   math::align_up(kernels::attn::gqa_seal_win_bytes(arch.kv_heads, arch.head_dim),
-                                  std::size_t{256}))
-            : std::size_t{0};
-    const std::size_t slot_state_bytes = swa_bytes + seal_bytes;
-    fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, slot_state_bytes);
-    fp.has_slot_checkpoints = (slot_state_bytes > 0);
-    fp.bytes_per_checkpoint = slot_state_bytes;
+    const auto& probe_kv = fp.kv_by_format[static_cast<std::size_t>(probe_kv_fmt)];
+    fp.bytes_per_slot_state = probe_kv.bytes_per_slot_state;
+    fp.has_slot_checkpoints = probe_kv.has_slot_checkpoints.value_or(false);
+    fp.bytes_per_checkpoint = probe_kv.bytes_per_checkpoint;
+    fp.bytes_per_verify_row = verify_row_bytes;
     fp.aliases_prefill_decode_scratch = true;
 
     return fp;

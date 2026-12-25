@@ -1,5 +1,6 @@
 #include "models/nemochonk/load.h"
 
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/convert.h"
@@ -1609,7 +1610,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     const bool use_file_mmap_spill =
         use_hybrid_spill && !has_st_exl3 && !has_gguf_nvfp4 && !planned_spilled_blocks.empty() &&
         (cfg.memory_plan.expert_backing == gpu::ExpertBacking::file_mmap ||
-         !os::has_ram_headroom(total_spilled_host_bytes, k_host_ram_floor) ||
+         cuda::available_ram_above_floor(k_host_ram_floor) < total_spilled_host_bytes ||
          total_spilled_host_bytes > os::host_pin_limit_bytes());
 
     std::shared_ptr<RepackedMxfp4Owner> repacked_st_mmap;

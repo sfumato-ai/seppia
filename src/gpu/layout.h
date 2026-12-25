@@ -83,6 +83,11 @@ struct KvFormatFootprint {
     std::size_t fixed_bytes = 0;
     std::size_t granularity_bytes = 0;
     Plane keys{}, values{}, auxiliary{}, index{};
+    std::optional<bool> has_slot_checkpoints{};
+    std::size_t bytes_per_slot_state = 0;
+    std::size_t bytes_per_checkpoint = 0;
+    std::size_t bytes_per_verify_row = 0;
+    std::size_t vmm_grow_chunk_bytes = 0;
 
     constexpr KvFormatFootprint() = default;
     constexpr KvFormatFootprint(int tokens, std::size_t stride, std::size_t fixed = 0) noexcept
@@ -265,6 +270,29 @@ struct ModelFootprint {
     bool supports_tier_parking = true;
     int max_position_embeddings = 0;
     int num_layers = 0;
+    int max_prefill_chunk_tokens = 0;
+    int expected_warm_graph_count = 0;
+
+    constexpr bool format_has_slot_checkpoints(kv::Format fmt) const noexcept {
+        const auto& kv = kv_by_format[static_cast<std::size_t>(fmt)];
+        return kv.has_slot_checkpoints.value_or(has_slot_checkpoints);
+    }
+
+    constexpr std::size_t format_bytes_per_slot_state(kv::Format fmt) const noexcept {
+        const auto& kv = kv_by_format[static_cast<std::size_t>(fmt)];
+        return kv.bytes_per_slot_state ? kv.bytes_per_slot_state : bytes_per_slot_state;
+    }
+
+    constexpr std::size_t format_bytes_per_checkpoint(kv::Format fmt) const noexcept {
+        const auto& kv = kv_by_format[static_cast<std::size_t>(fmt)];
+        if (kv.has_slot_checkpoints.has_value() && !*kv.has_slot_checkpoints) return 0;
+        return kv.bytes_per_checkpoint ? kv.bytes_per_checkpoint : bytes_per_checkpoint;
+    }
+
+    constexpr std::size_t format_bytes_per_verify_row(kv::Format fmt) const noexcept {
+        const auto& kv = kv_by_format[static_cast<std::size_t>(fmt)];
+        return kv.bytes_per_verify_row ? kv.bytes_per_verify_row : bytes_per_verify_row;
+    }
 };
 
 struct MemoryPlan;
@@ -425,6 +453,7 @@ struct MemoryPlan {
     std::size_t runtime_pin_overhead_bytes = 0;
     SpillMode resolved_spill_mode = SpillMode::gpu;
     bool spill_mode_explicit = false;
+    bool gpu_floor_fits_reserved_kv = false;
     bool has_spilled_experts = false;
     std::string spill_mode_fallback_reason;
     std::array<int, kv::k_format_count> max_startable_ctx_by_fmt{};
@@ -435,6 +464,50 @@ struct MemoryPlan {
     std::string adjustment;
 
 };
+
+struct PoolLimitsInput {
+    int max_slots = 1;
+    int recommended_max_slots = 1;
+    int checkpoint_slots = 0;
+    int max_spec_verify_rows = 0;
+    int requested_max_batch_slots = 0;
+    std::optional<int> requested_checkpoint_slots{};
+    bool cache_isolation_enabled = true;
+    bool use_multi_slot_spec = true;
+    int max_neural_slots = 0;
+    int max_suffix_slots = 0;
+    int hybrid_max_decode_rows = 0;
+    bool auto_expand_slots = false;
+    bool use_drafter_placement_neural_cap = false;
+};
+static_assert(std::is_trivially_copyable_v<PoolLimitsInput>);
+static_assert(!std::is_polymorphic_v<PoolLimitsInput>);
+
+constexpr PoolLimits build_pool_limits(const PoolLimitsInput& in) noexcept {
+    const int target_checkpoints =
+        !in.cache_isolation_enabled
+            ? 0
+            : std::min(in.checkpoint_slots, in.requested_checkpoint_slots.value_or(1));
+    return PoolLimits{
+        .max_slots = in.max_slots,
+        .recommended_max_slots = in.recommended_max_slots,
+        .target_active_slots = in.requested_max_batch_slots ? in.requested_max_batch_slots : 2,
+        .checkpoint_slots = in.checkpoint_slots,
+        .target_checkpoint_slots = target_checkpoints,
+        .max_spec_verify_rows = in.max_spec_verify_rows,
+        .max_neural_slots = in.max_neural_slots,
+        .max_suffix_slots = in.max_suffix_slots,
+        .hybrid_max_decode_rows = in.hybrid_max_decode_rows,
+        .auto_expand_slots = in.auto_expand_slots,
+        .use_multi_slot_spec = in.use_multi_slot_spec,
+        .use_drafter_placement_neural_cap = in.use_drafter_placement_neural_cap,
+    };
+}
+
+constexpr int kv_resident_max_step_rows(int verify_rows, int max_decode_m,
+                                        int max_slots) noexcept {
+    return std::max({1, verify_rows, max_decode_m, max_slots});
+}
 
 DeviceSnapshot snapshot_device(int device_id, int primary_device_id = 0,
                                bool is_blas_prewarmed = false);

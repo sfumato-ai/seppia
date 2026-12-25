@@ -5,6 +5,7 @@
 #include "tier/slab.h"
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -50,8 +51,11 @@ using AllocChunkFn =
 
 class ChunkedSlab {
   public:
+    static constexpr std::chrono::milliseconds k_default_pin_clamp_cooldown{30000};
+
     ChunkedSlab(std::size_t budget_bytes, std::size_t chunk_bytes, AllocChunkFn alloc_chunk,
-                std::size_t align_bytes = 256);
+                std::size_t align_bytes = 256,
+                std::chrono::milliseconds pin_clamp_cooldown = k_default_pin_clamp_cooldown);
 
     ChunkedSlab(const ChunkedSlab&) = delete;
     ChunkedSlab& operator=(const ChunkedSlab&) = delete;
@@ -60,6 +64,9 @@ class ChunkedSlab {
         std::unique_lock<std::mutex>& lock, Entry& entry, std::size_t total_bytes,
         std::vector<SlabEvicted>* evicted_out = nullptr, uint64_t protected_id = 0,
         bool restorable = true);
+    bool maybe_clear_pin_clamp_locked() noexcept;
+    bool try_grow_backing_locked(std::unique_lock<std::mutex>& lock, std::size_t need_end);
+    void release_all_chunks_locked() noexcept;
 
     void slices_locked(std::size_t offset_bytes, std::size_t len_bytes,
                        std::vector<ByteSlice>& out) const;
@@ -73,6 +80,8 @@ class ChunkedSlab {
     const Slab& slab() const noexcept { return slab_; }
     std::mutex& mutex() const noexcept { return mu_; }
     std::condition_variable& pin_cv() noexcept { return pin_cv_; }
+    bool has_pin_in_flight_locked() const noexcept { return pin_in_flight_; }
+    std::size_t allocated_bytes_locked() const noexcept { return allocated_bytes_; }
 
     std::size_t allocated_bytes() const noexcept {  // dead-wiring-ok: test-hook
         std::lock_guard lock(mu_);
@@ -81,6 +90,10 @@ class ChunkedSlab {
     bool is_pin_clamped() const noexcept {  // dead-wiring-ok: test-hook
         std::lock_guard lock(mu_);
         return pin_clamped_;
+    }
+    void set_pin_clamp_cooldown(std::chrono::milliseconds cooldown) noexcept {  // dead-wiring-ok: test-hook
+        std::lock_guard lock(mu_);
+        pin_clamp_cooldown_ = cooldown;
     }
 
   private:
@@ -96,13 +109,17 @@ class ChunkedSlab {
     std::size_t allocated_bytes_ = 0;
     bool pin_in_flight_ = false;
     bool pin_clamped_ = false;
+    std::chrono::steady_clock::time_point pin_clamped_until_{};
+    std::chrono::milliseconds pin_clamp_cooldown_{k_default_pin_clamp_cooldown};
     AllocChunkFn alloc_chunk_;
 };
 
 class ChunkedHostStore : public Store {
   public:
     ChunkedHostStore(std::size_t budget_bytes, std::size_t chunk_bytes, AllocChunkFn alloc_chunk,
-                     std::unique_ptr<Store> spill_tier = nullptr, std::size_t align_bytes = 256);
+                     std::unique_ptr<Store> spill_tier = nullptr, std::size_t align_bytes = 256,
+                     std::chrono::milliseconds pin_clamp_cooldown =
+                         ChunkedSlab::k_default_pin_clamp_cooldown);
     ~ChunkedHostStore() noexcept override = default;
 
     Kind kind() const noexcept override;
@@ -134,6 +151,9 @@ class ChunkedHostStore : public Store {
     bool is_pin_clamped() const noexcept {  // dead-wiring-ok: test-hook
         return chunks_.is_pin_clamped();
     }
+    void set_pin_clamp_cooldown(std::chrono::milliseconds cooldown) noexcept {  // dead-wiring-ok: test-hook
+        chunks_.set_pin_clamp_cooldown(cooldown);
+    }
 
   protected:
     virtual void wait_slot_locked(uint64_t /*id*/, Stream /*stream*/) {}
@@ -146,8 +166,10 @@ class ChunkedHostStore : public Store {
     std::mutex& store_mutex() const noexcept { return chunks_.mutex(); }
 
   private:
-    void drain_and_spill_locked(const std::vector<SlabEvicted>& evicted,
-                                uint64_t disk_protected = 0);
+    std::optional<SlabAllocation> alloc_with_spill_locked(
+        std::unique_lock<std::mutex>& lock, Entry& entry, std::size_t total_bytes,
+        uint64_t host_protected, uint64_t disk_protected, bool restorable = true);
+    void drain_evicted_locked(const std::vector<SlabEvicted>& evicted);
 
     ChunkedSlab chunks_;
     std::unique_ptr<Store> spill_tier_;

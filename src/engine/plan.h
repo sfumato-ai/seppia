@@ -30,6 +30,44 @@ void bind_pool(models::ModelRuntime& runtime, draft::Drafter* drafter, const mod
 void validate_bound_pool(const models::ModelRuntime& runtime, const draft::Drafter* drafter,
                          const models::PoolConfig& pool);
 
+struct PostCaptureReconcileInput {
+    int planned_reserved_pages = 0;
+    int initial_mapped_pages = 0;
+    std::size_t free_vram_bytes = 0;
+    std::size_t steady_floor_bytes = 0;
+    std::optional<std::size_t> cap_bytes = std::nullopt;
+    std::size_t observed_used_bytes = 0;
+    std::size_t vmm_granularity_bytes = 0;
+    std::size_t elastic_reclaimable_bytes = 0;
+    gpu::KvFormatFootprint kv_layout{};
+    bool uses_kv_resident = false;
+    std::size_t host_pin_headroom_bytes = 0;
+    bool is_wddm = false;
+    bool is_auto_ctx = false;
+};
+static_assert(std::is_trivially_copyable_v<PostCaptureReconcileInput>);
+static_assert(!std::is_polymorphic_v<PostCaptureReconcileInput>);
+
+int reconcile_post_capture_pages(const PostCaptureReconcileInput& in) noexcept;
+
+constexpr int sealkv_checkpoint_tail_pages(kv::Format kv_fmt, bool has_checkpoints,
+                                           int page_tokens) noexcept {
+    if (!kv::is_sealed(kv_fmt) || !has_checkpoints || page_tokens <= 0) return 0;
+    return (kv::k_seal_eff_tail_tokens + page_tokens - 1) / page_tokens;
+}
+
+constexpr int max_prompt_tokens(int admissible_ctx_tokens, int reserved_kv_pages, int page_tokens,
+                                kv::Format kv_fmt, bool has_checkpoints) noexcept {
+    if (admissible_ctx_tokens <= 1 || reserved_kv_pages <= 0 || page_tokens <= 0) return 0;
+    const int tail_pages = sealkv_checkpoint_tail_pages(kv_fmt, has_checkpoints, page_tokens);
+    const int usable_pages = reserved_kv_pages > tail_pages ? (reserved_kv_pages - tail_pages) : 0;
+    const int64_t pool_ctx =
+        static_cast<int64_t>(usable_pages) * static_cast<int64_t>(page_tokens);
+    const int64_t usable_ctx =
+        admissible_ctx_tokens < pool_ctx ? static_cast<int64_t>(admissible_ctx_tokens) : pool_ctx;
+    return usable_ctx > 1 ? static_cast<int>(usable_ctx - 1) : 0;
+}
+
 void validate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
               int max_ctx_tokens, int prefill_chunk_tokens, bool has_vision,
               const image::GridSpec& vision_grid, bool supports_logprobs,

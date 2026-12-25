@@ -279,6 +279,8 @@ struct State {
     int64_t win_slot_stride = 0;
 
     cuda::Arena slot_meta_arena;
+    cuda::DeviceBuffer q8_workspace;
+    std::size_t decode_scratch_min_bytes = 0;
     int32_t* dev_block_tables = nullptr;
     int32_t* dev_batch_tokens = nullptr;
     kernels::TreeSpec* dev_batch_slot_trees = nullptr;
@@ -411,8 +413,9 @@ class Runtime final : public ModelRuntime {
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
                            std::size_t vram_floor_bytes = 0) override;
-    int grow_kv_pages(int target_pages) override;
-    int shrink_kv_pages(int target_pages) override;
+    int grow_kv_pages(int target_pages, int min_target_pages = 0) override;
+    int shrink_kv_pages(int target_pages, bool release_to_driver = false) override;
+    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override;
 
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;
@@ -463,7 +466,7 @@ class Runtime final : public ModelRuntime {
     KvMemoryStats kv_memory_stats() const noexcept override;
 
     void flush_pending_swa_if_needed(Stream s);
-    void invalidate_step_graphs() noexcept { step_graphs_.clear(); }
+    void invalidate_step_graphs() noexcept { step_graphs_.clear(stream_.get()); }
     uint64_t step_graph_captures() const noexcept { return step_graph_captures_; }
     std::size_t step_graph_cache_size() const noexcept { return step_graphs_.entries.size(); }
 

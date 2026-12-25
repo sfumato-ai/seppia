@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "core/graph.h"
 #include "core/perf.h"
 #include "kernels/attn/mla.h"
 #include "kernels/blas/blas.h"
@@ -88,6 +89,16 @@ void DeepSeekDSpark::reset(Stream stream) {
     }
     CUDA_CHECK(cudaMemsetAsync(tap_ring_dev_.data(), 0, tap_ring_dev_.bytes(), stream));
     CUDA_CHECK(cudaMemsetAsync(tap_committed_dev_.data(), 0, tap_committed_dev_.bytes(), stream));
+}
+
+void DeepSeekDSpark::clear_caches() {
+    if (commit_ev_recorded_ && commit_done_ev_) {
+        cuda::sync_stage(commit_done_ev_);
+        commit_ev_recorded_ = false;
+    }
+    if (side_stream_.get() != nullptr) cuda::sync_setup(side_stream_.get());
+    if (main_stream_ != nullptr) cuda::sync_setup(main_stream_);
+    cuda::trim_device_mem_pools(main_stream_);
 }
 
 void DeepSeekDSpark::stage_taps(const __nv_bfloat16* taps_bf16_dev, int n_rows, int base_pos,

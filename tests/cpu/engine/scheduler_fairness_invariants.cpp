@@ -68,6 +68,7 @@ class TimedMockRuntime final : public models::ModelRuntime {
     std::string_view default_model_id() const noexcept override { return "timed-mock"; }
     int vocab_size() const noexcept override { return cfg_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return spec_.max_kv_pages * spec_.page_tokens; }
+    void clamp_max_ctx_tokens(int) override {}
     kv::Format kv_format() const noexcept override { return kv_format_override_; }
     void set_kv_format(kv::Format fmt) noexcept { kv_format_override_ = fmt; }
     void set_branch_mode(models::BranchMode mode, int ckpt_slots) noexcept {
@@ -79,7 +80,7 @@ class TimedMockRuntime final : public models::ModelRuntime {
         spec_.max_kv_pages = reserved_pages;
         exhaust_on_grow_.store(exhaust_on_grow, std::memory_order_release);
     }
-    int grow_kv_pages(int target_pages) override {
+    int grow_kv_pages(int target_pages, int = 0) override {
         if (exhaust_on_grow_.load(std::memory_order_acquire)) {
             throw admission::Exhausted({}, "synthetic VMM exhaustion");
         }
@@ -87,7 +88,7 @@ class TimedMockRuntime final : public models::ModelRuntime {
             std::min(spec_.max_kv_pages, std::max(spec_.mapped_kv_pages, target_pages));
         return spec_.mapped_kv_pages;
     }
-    int shrink_kv_pages(int target_pages) override {
+    int shrink_kv_pages(int target_pages, bool = false) override {
         spec_.mapped_kv_pages = std::max(0, std::min(spec_.mapped_kv_pages, target_pages));
         return spec_.mapped_kv_pages;
     }

@@ -11,7 +11,9 @@
 #include "kernels/head/pruned_unembed.h"
 #include "models/common/graph.h"
 #include "models/common/hybrid.h"
-#include "models/common/vision_vram.h"
+#include "models/common/vram_reclaim.h"
+#include "core/admission.h"
+#include "kernels/dense/dense.h"
 #include "models/common/weight_layout.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
@@ -865,11 +867,12 @@ void Runtime::measure_and_alloc_decode_scratch() {
             peak = std::max(peak, m.total_bytes());
         }
     }
+    state_->decode_scratch_min_bytes = std::max(state_->decode_scratch_min_bytes, peak);
     const int chunk_sz = effective_prefill_chunk_tokens();
     peak = std::max(peak, measure_prefill_scratch_bytes(chunk_sz));
     if (state_->decode_scratch.capacity_bytes() < peak) {
         invalidate_step_graphs();
-        state_->decode_scratch = cuda::Arena(peak);
+        state_->decode_scratch.resize(peak, stream_.get());
     }
 }
 
@@ -897,11 +900,21 @@ void Runtime::ensure_prefill_scratch(int chunk_tokens) {
     const std::size_t need = measure_prefill_scratch_bytes(target);
     if (state_->decode_scratch.capacity_bytes() < need) {
         invalidate_step_graphs();
-        state_->decode_scratch = cuda::Arena(need);
+        try {
+            state_->decode_scratch.resize(need, stream_.get());
+        } catch (const admission::Exhausted&) {
+            if (state_->decode_scratch_min_bytes > 0) {
+                try {
+                    state_->decode_scratch.resize(state_->decode_scratch_min_bytes, stream_.get());
+                } catch (...) {
+                }
+            }
+            throw;
+        }
     }
     const PrefillIoLayout io = layout_prefill_io(target, model_.hidden);
     if (state_->prefill_io_arena.capacity_bytes() < io.total_bytes) {
-        state_->prefill_io_arena = cuda::Arena(io.total_bytes);
+        state_->prefill_io_arena.resize(io.total_bytes, stream_.get());
     }
     auto* base = static_cast<std::byte*>(state_->prefill_io_arena.data());
     state_->prefill_tok_dev = reinterpret_cast<int32_t*>(base + io.tok_off);
@@ -911,6 +924,8 @@ void Runtime::ensure_prefill_scratch(int chunk_tokens) {
 
 void Runtime::run_or_replay_step(const StepGraphKey& key,
                                  const std::function<void(nn::Ctx&)>& emit) {
+    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                              state_->q8_workspace.bytes());
     Stream s = stream_.get();
     const bool is_spec_metric = (key.step_kind == StepKind::wide_verify);
     auto& metric = is_spec_metric ? perf::state().spec_graph : perf::state().decode_graph;
@@ -962,6 +977,8 @@ void Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
 const float* Runtime::run_step(int m) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "muse_glimmer::run_step: invalid width");
     Stream s = stream_.get();
+    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                              state_->q8_workspace.bytes());
     flush_pending_swa_if_needed(s);
     ensure_mapped_ctx(state_->cur_pos + m);
 
@@ -1010,6 +1027,8 @@ const float* Runtime::run_step_eager(int m) {
 
 void Runtime::run_greedy_step1() {
     Stream s = stream_.get();
+    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                              state_->q8_workspace.bytes());
     flush_pending_swa_if_needed(s);
     ensure_mapped_ctx(state_->cur_pos + 1);
 
@@ -1073,6 +1092,8 @@ PrefillResult Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafte
                  "muse_glimmer::prefill: prompt exceeds max_ctx_tokens");
 
     Stream s = stream_.get();
+    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                              state_->q8_workspace.bytes());
     flush_pending_swa_if_needed(s);
     ensure_mapped_ctx(req.start_pos + n_tok);
 
@@ -1088,18 +1109,25 @@ PrefillResult Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafte
         max_pages = bt != nullptr ? state_->max_pages_per_slot : 0;
     }
 
+    VramLoan vis_loan;
     std::vector<EncodedVisionImage> enc_imgs;
     if (!req.images.empty()) {
         SEPPIA_CHECK(vision_ != nullptr,
                      "muse_glimmer::prefill: image supplied but vision encoder is not loaded");
-        VisionVramReclaimContext vis_ctx{};
-        vis_ctx.required_floor = cfg_.required_vram_floor();
-        vis_ctx.stream = s;
-        vis_ctx.reservoir = &state_->kv_reservoir;
-        VisionVramGuard vis_guard =
-            VisionVramGuard::acquire(vis_ctx, vision_encode_scratch_bytes(req.images));
+        ReclaimTargets targets{};
+        targets.stream = s;
+        targets.vram_floor_bytes = cfg_.vram_floor_bytes;
+        targets.required_floor = cfg_.required_vram_floor();
+        targets.reservoir = &state_->kv_reservoir;
+        targets.clear_caches = [this] { clear_caches(); };
+        vis_loan = reclaim_vram(targets, vision_encode_scratch_bytes(req.images));
+        VisionScratchGuard vis_guard(vision_.get(), s);
         enc_imgs.reserve(req.images.size());
         for (const PromptImage& img : req.images) {
+            if (req.cancel.is_requested()) {
+                out.cancelled = true;
+                return out;
+            }
             SEPPIA_CHECK(img.rgb != nullptr && !img.rgb->empty(),
                          "muse_glimmer::prefill: empty image payload");
             enc_imgs.push_back(vision_->encode(img.rgb->data(), img.height_px, img.width_px));

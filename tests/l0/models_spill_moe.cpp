@@ -10,7 +10,7 @@
 #include "kernels/moe/moe.h"
 #include "models/common/elastic_vmm.h"
 #include "models/common/spill_moe.h"
-#include "models/common/vision_vram.h"
+#include "models/common/vram_reclaim.h"
 #include "nn/ctx.h"
 #include "nn/moe.h"
 #include "seppia/gpu.h"
@@ -725,6 +725,7 @@ void test_protected_spill_fill(GpuCtx& ctx) {
     }
     auto& ledger = cuda::memory_ledger();
     const admission::Resource device{admission::ResourceKind::device, 0};
+    ledger.refresh(cuda::observe_memory);
     const auto acc = ledger.inspect(device).value().account;
     const auto owned = acc.owned_bytes;
     const auto base_used = std::max(acc.owned_bytes, acc.observed_used_bytes);
@@ -1172,18 +1173,18 @@ void test_vision_vram_guard_spill_borrow_and_raii_restore(GpuCtx& ctx) {
     const int initial_live = spill->live_slots(0);
     bool released_scratch = false;
     {
-        VisionVramReclaimContext vctx{};
+        ReclaimTargets vctx{};
         vctx.stream = ctx.stream.get();
         vctx.reservoir = &reservoir;
         vctx.spill_moe = spill.get();
-        vctx.release_prefill_scratch = [&] { released_scratch = true; };
+        vctx.release_scratch = [&] { released_scratch = true; };
         vctx.query_free_vram_bytes = [&]() -> std::optional<std::size_t> {
             return std::size_t{16} << 20;
         };
-        VisionVramGuard guard = VisionVramGuard::acquire(vctx, std::size_t{48} << 20);
+        VramLoan guard = reclaim_vram(vctx, std::size_t{48} << 20);
         SEPPIA_TEST_CHECK(released_scratch);
         SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
-        SEPPIA_TEST_CHECK(guard.borrowed_spill());
+        SEPPIA_TEST_CHECK(guard.is_armed());
         SEPPIA_TEST_CHECK(guard.borrowed_bytes() > 0);
         SEPPIA_TEST_CHECK(spill->lent_bytes() > initial_lent);
         SEPPIA_TEST_CHECK(spill->live_slots(0) < initial_live);
@@ -1191,7 +1192,7 @@ void test_vision_vram_guard_spill_borrow_and_raii_restore(GpuCtx& ctx) {
     SEPPIA_TEST_EQ(spill->lent_bytes(), initial_lent);
     SEPPIA_TEST_EQ(spill->live_slots(0), initial_live);
     for (bool unknown : {false, true}) {
-        VisionVramReclaimContext vctx{};
+        ReclaimTargets vctx{};
         vctx.stream = ctx.stream.get();
         vctx.reservoir = &reservoir;
         vctx.spill_moe = spill.get();
@@ -1202,7 +1203,7 @@ void test_vision_vram_guard_spill_borrow_and_raii_restore(GpuCtx& ctx) {
             if (observed_borrow && unknown) return std::nullopt;
             return std::size_t{16} << 20;
         };
-        SEPPIA_TEST_THROWS((void)VisionVramGuard::acquire(vctx, std::size_t{44} << 20),
+        SEPPIA_TEST_THROWS((void)reclaim_vram(vctx, std::size_t{44} << 20),
                            std::runtime_error);
         SEPPIA_TEST_CHECK(observed_borrow);
         SEPPIA_TEST_EQ(spill->lent_bytes(), initial_lent);

@@ -713,8 +713,17 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
 
         if (args.compute_logits && (args.logits_out_dev != nullptr || c.is_measuring())) {
             nn::LmHead head{.w = weights.lm_head, .facts = &facts, .paths = &paths};
-            nn::Tensor<float> logits_t{args.logits_out_dev, tokens, cfg.vocab_size};
-            head.forward(c, norm_in, logits_t);
+            if (args.logits_last_row_only && tokens > 1) {
+                nn::Tensor<const __nv_bfloat16> last_row{
+                    norm_in.data +
+                        static_cast<std::size_t>(tokens - 1) * static_cast<std::size_t>(hidden),
+                    1, hidden};
+                nn::Tensor<float> logits_t{args.logits_out_dev, 1, cfg.vocab_size};
+                head.forward(c, last_row, logits_t);
+            } else {
+                nn::Tensor<float> logits_t{args.logits_out_dev, tokens, cfg.vocab_size};
+                head.forward(c, norm_in, logits_t);
+            }
         }
     }
 }
@@ -770,6 +779,7 @@ std::size_t measure_scratch_bytes(const LoadedWeights& weights, const gpu::Facts
         args.tokens = t;
         args.max_ctx_tokens = max_ctx_tokens;
         args.compute_logits = true;
+        args.logits_last_row_only = t > kernels::dense::k_max_decode_m;
         args.record_taps = true;
         emit_forward(c, weights, nullptr, empty_edit, facts, paths, args);
         return c.total_bytes();

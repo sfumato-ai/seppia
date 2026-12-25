@@ -38,6 +38,7 @@ struct ForwardArgs {
     std::span<const int32_t> prev_tokens{};
     bool record_taps = false;
     bool compute_logits = true;
+    bool logits_last_row_only = false;
     bool allow_prompt_skip = false;
     bool use_pruned_head = false;
     int pruned_top_k = 0;

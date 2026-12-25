@@ -59,7 +59,16 @@ MtpDrafter::~MtpDrafter() noexcept {
         cuda::drain_teardown(tok_stage_done_);
         tok_stage_in_flight_ = false;
     }
-    draft_graphs_.clear();
+    draft_graphs_.clear(rt_.stream());
+}
+
+void MtpDrafter::clear_caches() {
+    batch_staging_.drain_in_flight();
+    if (tok_stage_in_flight_) {
+        cuda::sync_stage(tok_stage_done_);
+        tok_stage_in_flight_ = false;
+    }
+    draft_graphs_.clear(rt_.stream());
 }
 
 int32_t MtpDrafter::image_token_id() const noexcept {
@@ -196,7 +205,7 @@ void MtpDrafter::allocate_scratch() {
         emit_kv_only_slot(m_kv, 0, kv_m, nullptr, {}, {nullptr, kv_m, hidden}, 0, 0, nullptr);
         bytes = std::max(bytes, m_kv.total_bytes());
     }
-    scratch_arena_.resize(bytes);
+    scratch_arena_.resize(bytes, rt_.stream());
 }
 
 void MtpDrafter::allocate_kv_pool(int slot0_ctx, int slot_count, Stream stream) {

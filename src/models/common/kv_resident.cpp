@@ -1,12 +1,15 @@
 #include "models/common/kv_resident.h"
 
+#include "core/admission.h"
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
 #include "models/common/stage.h"
+#include "seppia/vram.h"
 
 #include <cuda_runtime.h>
 
@@ -169,7 +172,7 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
     resident_pages_ = cfg.resident_pages;
     sparse_block_tokens_ = std::max(1, cfg.sparse_block_tokens);
     prefill_stage_pages_ = std::max(1, cfg.prefill_stage_pages);
-    headroom_bytes_ = cfg.headroom_bytes;
+    headroom_bytes_ = std::max(cfg.headroom_bytes, vram::k_min_host_headroom_bytes);
     bound_compute_stream_ = compute_stream;
 
     const KvResidentMirrorConfig mcfg{
@@ -214,7 +217,7 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
     const std::size_t plan_words =
         static_cast<std::size_t>(kernels::attn::k_kv_resident_max_plan_spans) + 1u;
     const std::size_t plan_off = bump_off(mb, plan_words * sizeof(int32_t));
-    map_arena_.resize(mb.used_bytes(k_align_bytes));
+    map_arena_.resize(mb.used_bytes(k_align_bytes), compute_stream);
 
     maps_.resize(static_cast<std::size_t>(cfg.num_layers));
     for (int f = 0; f < cfg.num_layers; ++f) {
@@ -266,7 +269,7 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
         sv_off[b] = max_v_stride > 0 ? bump_off(sb, sp * max_v_stride) : 0;
         sa_off[b] = max_aux_stride > 0 ? bump_off(sb, sp * max_aux_stride) : 0;
     }
-    stage_arena_.resize(sb.used_bytes(k_align_bytes));
+    stage_arena_.resize(sb.used_bytes(k_align_bytes), compute_stream);
     for (int b = 0; b < 2; ++b) {
         stage_views_[b] = StageView{
             .k = max_k_stride > 0 ? stage_arena_.at(sk_off[b]) : nullptr,
@@ -307,9 +310,12 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
     slabs_.reserve(static_cast<std::size_t>(layout.max_slabs));
     KvResidentSlabOps ops{};
     ops.alloc_slab = [this](std::size_t bytes) -> KvResidentSlab {
-        const std::size_t avail_ram = os::ram_available_bytes();
-        SEPPIA_CHECK(avail_ram == 0 || avail_ram >= vram::sat_add(bytes, headroom_bytes_),
-                     "kv_resident: insufficient host RAM for mapped slab");
+        const std::size_t avail_ram = cuda::available_ram_above_floor(headroom_bytes_);
+        if (avail_ram < bytes) {
+            throw admission::Exhausted(admission::Resource{admission::ResourceKind::ram},
+                                       "kv_resident: insufficient host RAM for mapped slab",
+                                       bytes - avail_ram, bytes);
+        }
         if (os::is_wsl()) {
             return models::detail::alloc_wsl_kv_slab(bytes, headroom_bytes_, slabs_);
         }
@@ -795,24 +801,40 @@ void KvResident::run_prefill(int layer, const kernels::attn::GqaPrefill& pf, voi
     if (dense_prefix > 0) {
         const int dense_kv_len = pf.pos0 + dense_prefix;
         const int dense_pages = math::ceil_div(dense_kv_len, pt);
-        const StageView sv = stage_prefill_dense(layer, pf.block_table, dense_pages, vram_k, vram_v,
-                                                 vram_aux, c.stream);
-        kernels::attn::GqaPrefill dpf = pf;
-        dpf.k_cache = sv.k;
-        dpf.v_cache = sv.v;
-        dpf.aux_cache = sv.aux;
-        dpf.tokens = dense_prefix;
-        dpf.kv_len = dense_kv_len;
-        dpf.selected_blocks = nullptr;
-        dpf.top_blocks = 0;
-        dpf.block_table = nullptr;
-        dpf.max_pages = 0;
-        dpf.k_page_stride_bytes = 0;
-        dpf.v_page_stride_bytes = 0;
-        dpf.aux_page_stride_bytes = 0;
-        dpf.res_table = nullptr;
-        dpf.res_table_pages = 0;
-        kernels::attn::gqa_prefill(dpf, c.stream);
+        if (dense_pages <= prefill_stage_pages_) {
+            const StageView sv = stage_prefill_dense(layer, pf.block_table, dense_pages, vram_k,
+                                                     vram_v, vram_aux, c.stream);
+            kernels::attn::GqaPrefill dpf = pf;
+            dpf.k_cache = sv.k;
+            dpf.v_cache = sv.v;
+            dpf.aux_cache = sv.aux;
+            dpf.tokens = dense_prefix;
+            dpf.kv_len = dense_kv_len;
+            dpf.selected_blocks = nullptr;
+            dpf.top_blocks = 0;
+            dpf.block_table = nullptr;
+            dpf.max_pages = 0;
+            dpf.k_page_stride_bytes = 0;
+            dpf.v_page_stride_bytes = 0;
+            dpf.aux_page_stride_bytes = 0;
+            dpf.res_table = nullptr;
+            dpf.res_table_pages = 0;
+            kernels::attn::gqa_prefill(dpf, c.stream);
+        } else {
+            resolve_and_copy_solo(layer, pf.pos0, dense_prefix, pf.block_table, pf.max_pages,
+                                  nullptr, 0, false, vram_k, vram_v, vram_aux, c.stream);
+            kernels::attn::GqaPrefill dpf = pf;
+            dpf.k_cache = vram_k;
+            dpf.v_cache = vram_v;
+            dpf.aux_cache = vram_aux;
+            dpf.tokens = dense_prefix;
+            dpf.kv_len = dense_kv_len;
+            dpf.selected_blocks = nullptr;
+            dpf.top_blocks = 0;
+            dpf.res_table = res_table(layer);
+            dpf.res_table_pages = max_pages_;
+            kernels::attn::gqa_prefill(dpf, c.stream);
+        }
     }
 
     if (dense_prefix < pf.tokens) {
@@ -866,11 +888,17 @@ void KvResident::copy_pages(std::span<const int32_t> dst_pages, std::span<const 
                             Stream compute_stream) {
     SEPPIA_CHECK(dst_pages.size() == src_pages.size(), "kv_resident::copy_pages: size mismatch");
     if (!active_ || dst_pages.empty()) return;
+    int max_pid = 0;
+    for (int32_t p : dst_pages) {
+        SEPPIA_CHECK(p >= 0 && p < max_pages_, "kv_resident::copy_pages: dst page out of bounds");
+        max_pid = std::max(max_pid, static_cast<int>(p));
+    }
+    for (int32_t p : src_pages) {
+        SEPPIA_CHECK(p >= 0 && p < max_pages_, "kv_resident::copy_pages: src page out of bounds");
+        max_pid = std::max(max_pid, static_cast<int>(p));
+    }
     drain_d2h_host();
     cuda::sync_download(compute_stream);
-    int max_pid = 0;
-    for (int32_t p : dst_pages) max_pid = std::max(max_pid, static_cast<int>(p));
-    for (int32_t p : src_pages) max_pid = std::max(max_pid, static_cast<int>(p));
     ensure_pages(max_pid + 1, compute_stream);
     const int nl = num_layers();
     for (int f = 0; f < nl; ++f) {

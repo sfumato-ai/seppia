@@ -329,23 +329,6 @@ void fold_impl(WeightT* w, int rows, int cols, std::span<const Factors> factors,
     FoldWorkspace workspace;
     for (const Factors& f : factors) {
         if (f.strength == 0.0f || (f.dora_scale == nullptr && f.scale == 0.0f)) continue;
-        workspace.include(f.kind, f.out_rows > 0 ? f.out_rows : rows, cols,
-                          f.dora_scale && f.dora_input_axis);
-    }
-
-    cuda::Arena local_arena;
-    auto* work = static_cast<std::byte*>(scratch);
-    std::size_t work_bytes = work ? scratch_bytes : 0;
-    if (work_bytes < workspace.minimum) {
-        const auto alloc_bytes = workspace.bytes();
-        local_arena.resize(alloc_bytes);
-        work = local_arena.at(0);
-        work_bytes = local_arena.capacity_bytes();
-    }
-
-    constexpr std::uintptr_t k_w_vec_mask = sizeof(WeightT) * 4 - 1;
-    for (const Factors& f : factors) {
-        if (f.strength == 0.0f || (f.dora_scale == nullptr && f.scale == 0.0f)) continue;
         const int eff_rows = f.out_rows > 0 ? f.out_rows : rows;
         const int64_t end = static_cast<int64_t>(f.row_offset) + eff_rows;
         if (f.row_offset < 0 || eff_rows <= 0 || end > rows) {
@@ -354,6 +337,31 @@ void fold_impl(WeightT* w, int rows, int cols, std::span<const Factors> factors,
                                     std::to_string(rows));
         }
         validate_factor(f, eff_rows, cols);
+        workspace.include(f.kind, eff_rows, cols, f.dora_scale && f.dora_input_axis);
+    }
+
+    cuda::Arena local_arena;
+    struct ArenaSyncGuard {
+        Stream s = nullptr;
+        bool active = false;
+        ~ArenaSyncGuard() noexcept {
+            if (active) cuda::drain_teardown(s);
+        }
+    } sync_guard{stream, false};
+    auto* work = static_cast<std::byte*>(scratch);
+    std::size_t work_bytes = work ? scratch_bytes : 0;
+    if (work_bytes < workspace.minimum) {
+        const auto alloc_bytes = workspace.bytes();
+        local_arena.resize(alloc_bytes);
+        sync_guard.active = true;
+        work = local_arena.at(0);
+        work_bytes = local_arena.capacity_bytes();
+    }
+
+    constexpr std::uintptr_t k_w_vec_mask = sizeof(WeightT) * 4 - 1;
+    for (const Factors& f : factors) {
+        if (f.strength == 0.0f || (f.dora_scale == nullptr && f.scale == 0.0f)) continue;
+        const int eff_rows = f.out_rows > 0 ? f.out_rows : rows;
 
         WeightT* dst = w + static_cast<std::size_t>(f.row_offset) * static_cast<std::size_t>(cols);
         std::byte* cur = work;
@@ -432,7 +440,10 @@ void fold_impl(WeightT* w, int rows, int cols, std::span<const Factors> factors,
             CUDA_CHECK(cudaGetLastError());
         }
     }
-    if (local_arena.capacity_bytes() > 0) cuda::sync_setup(stream);
+    if (local_arena.capacity_bytes() > 0) {
+        cuda::sync_setup(stream);
+        sync_guard.active = false;
+    }
 }
 
 }  // namespace

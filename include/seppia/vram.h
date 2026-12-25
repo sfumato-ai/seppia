@@ -203,6 +203,7 @@ constexpr std::size_t probe_host_budget(const HostMemInfo& mem, std::size_t pinn
                              std::nullopt);
 }
 
+inline constexpr std::size_t k_min_host_headroom_bytes = std::size_t{1} << 30;
 inline constexpr std::size_t k_host_kv_runtime_pin_reserve_bytes = std::size_t{256} << 20;
 
 constexpr std::size_t avail_pin_for_host_kv(std::size_t avail_pin_bytes) noexcept {

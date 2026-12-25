@@ -158,6 +158,32 @@ std::optional<SlabEvicted> Slab::evict_lru(uint64_t protected_id) {
     return erase_at(best, false);
 }
 
+std::optional<SlabAllocation> Slab::pick_lru_victim(uint64_t protected_id) const {
+    std::size_t best = slots_.size();
+    for (std::size_t i = 0; i < slots_.size(); ++i) {
+        if (slots_[i].id == protected_id || slots_[i].in_flight_pins > 0 ||
+            !slots_[i].is_restorable) {
+            continue;
+        }
+        if (best == slots_.size() || slots_[i].last_used_tick < slots_[best].last_used_tick) {
+            best = i;
+        }
+    }
+    if (best == slots_.size()) return std::nullopt;
+    const Slot& s = slots_[best];
+    return SlabAllocation{
+        s.id,
+        s.offset_bytes,
+        s.meta ? s.meta->payload_bytes : 0,
+        s.aligned_bytes,
+        s.meta,
+    };
+}
+
+bool Slab::has_gap_without_eviction(std::size_t payload_bytes) const {
+    return find_gap(align_size(payload_bytes)).has_value();
+}
+
 std::vector<SlabEvicted> Slab::clear() {
     std::vector<SlabEvicted> out;
     out.reserve(slots_.size());
@@ -295,6 +321,10 @@ bool Slab::shrink_budget(std::size_t new_budget_bytes) noexcept {
     if (new_budget_bytes < highest_live_end_bytes()) return false;
     if (new_budget_bytes < budget_bytes_) budget_bytes_ = new_budget_bytes;
     return true;
+}
+
+void Slab::restore_budget(std::size_t new_budget_bytes) noexcept {
+    if (new_budget_bytes > budget_bytes_) budget_bytes_ = new_budget_bytes;
 }
 
 std::optional<std::size_t> Slab::plan_alloc_end_bytes(const Entry& entry, std::size_t payload_bytes,

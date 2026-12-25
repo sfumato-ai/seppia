@@ -180,25 +180,26 @@ void test_pressure() {
 }
 
 void test_rank() {
-    std::array<Choice, 13> choices{};
+    std::array<Choice, 14> choices{};
     choices.fill(prepare(2, 2, 10, 10));
     for (auto& choice : choices) {
-        choice.preference = {4096, 1, 1, 1};
+        choice.preference = {4096, 1, 1, 1, 1};
         choice.base = choice.capacity = {true, 20, 2, 2, 1};
         choice.id.extension = 1;
     }
     choices[0].preference.ctx_tokens = 4095;
     choices[1].preference.profile_order = 2;
     choices[2].preference.working_set_order = 2;
-    choices[3].preference.dispatch_order = 2;
-    choices[4].capacity.is_fully_resident = false;
+    choices[3].capacity.is_fully_resident = false;
+    choices[4].preference.tier_order = 2;
     choices[5].capacity.resident_experts = 19;
     choices[6].capacity.min_cached_slots = 1;
     choices[7].capacity.active_slots = 1;
-    choices[8].capacity.checkpoint_slots = 0;
-    choices[9].id.path.policy_index = 3;
-    choices[10].id.preparation.ctx_tokens = 3;
-    choices[11].id.extension = 2;
+    choices[8].preference.upgrade_order = 2;
+    choices[9].capacity.checkpoint_slots = 0;
+    choices[10].id.path.policy_index = 3;
+    choices[11].id.preparation.ctx_tokens = 3;
+    choices[12].id.extension = 2;
     for (auto& choice : choices) choice.base = choice.capacity;
     for (std::size_t i = 0; i < choices.size(); ++i) {
         for (std::size_t j = 0; j < choices.size(); ++j) {
@@ -405,6 +406,31 @@ void test_observed_used_and_fallback_pressure_symmetry() {
     SEPPIA_TEST_CHECK(saw_ownership);
 }
 
+void test_m2_frontier_outranks_resident_over_hybrid() {
+    const Snapshot snapshot{{{k_device, Account{.free_bytes = 1000}}}};
+    Frontier f(snapshot);
+    Choice hybrid = prepare(1, 4096, 100, 100);
+    hybrid.preference = {.ctx_tokens = 4096, .tier_order = 0, .upgrade_order = 0};
+    hybrid.base = hybrid.capacity = {.is_fully_resident = false,
+                                     .resident_experts = 16,
+                                     .min_cached_slots = 1,
+                                     .active_slots = 1,
+                                     .checkpoint_slots = 0};
+
+    Choice resident = prepare(2, 4096, 100, 100);
+    resident.preference = {.ctx_tokens = 4096, .tier_order = 1, .upgrade_order = 2};
+    resident.base = resident.capacity = {.is_fully_resident = true,
+                                         .resident_experts = 16,
+                                         .min_cached_slots = 1,
+                                         .active_slots = 1,
+                                         .checkpoint_slots = 0};
+
+    SEPPIA_TEST_CHECK(f.consider(hybrid));
+    SEPPIA_TEST_CHECK(f.consider(resident));
+    SEPPIA_TEST_CHECK(f.winner().has_value());
+    SEPPIA_TEST_CHECK(f.winner()->capacity.is_fully_resident);
+}
+
 }  // namespace
 
 int main() {
@@ -418,5 +444,6 @@ int main() {
         test_pressure_retry_loop();
         test_calibrated_pressure_skips_micro_steps();
         test_observed_used_and_fallback_pressure_symmetry();
+        test_m2_frontier_outranks_resident_over_hybrid();
     });
 }

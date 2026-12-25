@@ -69,9 +69,7 @@ MODEL_LEAK_LEGACY_ALLOWLIST: dict[str, int] = {
     "src/lora/stack_parse.cpp": 1,
     "src/models/common/spec/make.cpp": 1,
 }
-STATIC_GPU_BUFFER_LEGACY_ALLOWLIST: dict[str, int] = {
-    "src/kernels/dense/gemv_q8_quant.cu": 1,
-}
+STATIC_GPU_BUFFER_LEGACY_ALLOWLIST: dict[str, int] = {}
 
 PERF_SHADOW_FIELDS = (
     "decode_graph",
@@ -1846,7 +1844,7 @@ def scan_file(
         if is_kernel and STATIC_DEV_MAILBOX_RE.search(code):
             out.append(Finding(rel, ln, "static-device-mailbox", "mutable __device__ global mailbox (use caller Arena workspace)"))
         if is_pin and UNBOUNDED_PIN_RE.search(code):
-            if not has_nearby(lines, idx, ("ram_available_bytes", "ram_total_bytes", "host_mem_info", "budget", "try_pin", "try_map"), 25):
+            if not has_nearby(lines, idx, ("ram_available_bytes", "ram_total_bytes", "available_ram_above_floor", "host_mem_info", "budget", "try_pin", "try_map"), 25):
                 out.append(Finding(rel, ln, "unbounded-pin", "Pinned/mapped host alloc without host-RAM budget check or cuda::try_pin()"))
         if is_pin and has_zero_headroom_pin(code):
             out.append(Finding(rel, ln, "zero-headroom-pin", "PinnedHost/try_pin/try_map with 0 headroom (use os::host_pin_headroom_bytes())"))

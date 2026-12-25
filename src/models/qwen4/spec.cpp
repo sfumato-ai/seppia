@@ -865,7 +865,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             cuda::sync_download(stream_.get());
             const auto sync_now = std::chrono::steady_clock::now();
             harvest_tree_meta_after_sync();
-            if (replay.status != model::GraphReplay::captured) {
+            if (replay.status == model::GraphReplay::hit) {
                 const double verify_ms =
                     std::chrono::duration<double, std::milli>(sync_now - verify_t0).count();
                 double round_ms = verify_ms;
@@ -1176,7 +1176,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
             const auto sync_now = std::chrono::steady_clock::now();
             harvest_tree_meta_after_sync();
-            if (replay.status != model::GraphReplay::captured) {
+            if (replay.status == model::GraphReplay::hit) {
                 const double verify_ms =
                     std::chrono::duration<double, std::milli>(sync_now - verify_t0).count();
                 double round_ms = verify_ms;

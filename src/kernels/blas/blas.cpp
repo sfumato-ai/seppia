@@ -1,5 +1,7 @@
 #include "kernels/blas/blas.h"
 
+#include "core/admission.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/check.h"
 #include "core/memory.h"
@@ -56,8 +58,39 @@ cublasLtHandle_t handle(int device_id) {
     std::lock_guard lock(handles.mu);
     if (auto it = handles.map.find(device_id); it != handles.map.end()) return it->second;
     cuda::DeviceGuard guard(device_id);
+    struct CaptureRelaxedGuard {
+        cudaStreamCaptureMode prev = cudaStreamCaptureModeRelaxed;
+        bool active = false;
+        CaptureRelaxedGuard() noexcept {
+            cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+            if (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess) {
+                prev = mode;
+                active = true;
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+        ~CaptureRelaxedGuard() noexcept {
+            if (active) {
+                cudaStreamCaptureMode mode = prev;
+                if (cudaThreadExchangeStreamCaptureMode(&mode) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                }
+            }
+        }
+    } capture_guard;
     cublasLtHandle_t created = nullptr;
-    check(cublasLtCreate(&created), "cublasLtCreate");
+    const admission::Resource target{admission::ResourceKind::device, device_id};
+    cuda::memory_ledger().opaque(
+        [] {}, cuda::observe_memory,
+        [&] {
+            const cublasStatus_t status = cublasLtCreate(&created);
+            if (status == CUBLAS_STATUS_ALLOC_FAILED) {
+                throw admission::Exhausted(target, "cublasLtCreate");
+            }
+            check(status, "cublasLtCreate");
+        },
+        target);
     handles.map.emplace(device_id, created);
     return created;
 }
@@ -822,7 +855,9 @@ void prewarm(int device_id, Stream stream) {
         throw std::invalid_argument("blas::prewarm: device_id " + std::to_string(device_id) +
                                     " out of range [0, " + std::to_string(count) + ")");
     }
-    thread_local std::unordered_set<int> prewarmed;
+    static std::mutex prewarm_mu;
+    static std::unordered_set<int> prewarmed;
+    std::lock_guard lock(prewarm_mu);
     if (prewarmed.contains(device_id)) return;
 
     cuda::DeviceGuard guard(device_id);

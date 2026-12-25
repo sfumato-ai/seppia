@@ -16,7 +16,7 @@
 #include "models/common/elastic_vmm.h"
 #include "models/common/graph.h"
 #include "models/common/spill_moe.h"
-#include "models/common/vision_vram.h"
+#include "models/common/vram_reclaim.h"
 #include "models/inkling2/internal.h"
 #include "seppia/kv.h"
 
@@ -74,9 +74,9 @@ void test_remapped_recovery(const GpuContext& ctx) {
         ledger.refresh(cuda::observe_memory);
         const auto acc = ledger.inspect(resource)->account;
         const auto owned = acc.owned_bytes;
-        const auto effective_owned = std::max(acc.owned_bytes, acc.observed_used_bytes);
+        const auto base_used = std::max(acc.owned_bytes, acc.observed_used_bytes);
         const auto after_owned = owned + unit * (target - 1);
-        const auto cap_after = effective_owned + unit * (target - 1);
+        const auto after_cap = base_used + unit * (target - 1);
         std::optional<Ledger::Budget> budget;
         int attempts = 0;
         int rollbacks = 0;
@@ -84,7 +84,7 @@ void test_remapped_recovery(const GpuContext& ctx) {
             if (direct) {
                 ++attempts;
                 SEPPIA_TEST_EQ(table.live_slots, experts);
-                budget.emplace(ledger, std::vector<Ledger::Ceiling>{{resource, 0, cap_after}});
+                budget.emplace(ledger, std::vector<Ledger::Ceiling>{{resource, 0, after_cap}});
                 throw admission::Exhausted(resource, "injected direct capture pressure", 1);
             }
             ++rollbacks;
@@ -129,7 +129,6 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
             .heap = &kv_heaps[static_cast<std::size_t>(i)],
             .base = kv_heaps[static_cast<std::size_t>(i)].base(),
             .page_stride_bytes = k_page_stride,
-            .chunk_bytes = gran,
         });
     }
 
@@ -192,7 +191,6 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
         .moe_bank = &bank,
         .spill_moe = nullptr,
         .stream = ctx.stream.get(),
-        .aux_sync_stream = nullptr,
         .vram_floor_bytes = tight_floor,
         .init_mapped_pages = k_init_pages,
         .max_pages = k_max_pages,
@@ -209,12 +207,14 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
 
     auto& ledger = cuda::memory_ledger();
     const admission::Resource device{admission::ResourceKind::device, 0};
-    const auto acc_before = ledger.inspect(device).value().account;
-    const auto owned = acc_before.owned_bytes;
-    const auto effective_owned = std::max(acc_before.owned_bytes, acc_before.observed_used_bytes);
+    ledger.refresh(cuda::observe_memory);
+    const auto acc = ledger.inspect(device).value().account;
+    const auto owned = acc.owned_bytes;
+    const auto base_used = std::max(acc.owned_bytes, acc.observed_used_bytes);
     constexpr auto growth = k_kv_planes * (k_grow_pages - k_init_pages) * k_page_stride;
     const auto lendable = 2 * k_moe_layers * (k_moe_max_slots - bank.floor_slots) * k_moe_slot_stride;
-    const auto cap = effective_owned + growth - lendable;
+    const auto expected_owned = owned + growth - lendable;
+    const auto cap = base_used + growth - lendable;
     gctx.vram_floor_bytes = free_baseline - growth;
     {
         admission::Ledger::Budget below(ledger, {{device, 0, cap - 1}});
@@ -225,7 +225,7 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
     }
     admission::Ledger::Budget exact(ledger, {{device, 0, cap}});
     const model::ElasticVmmResult gres = model::ElasticVmmController::grow(gctx, k_grow_pages);
-    SEPPIA_TEST_EQ(ledger.inspect(device).value().account.owned_bytes, owned + growth - lendable);
+    SEPPIA_TEST_EQ(ledger.inspect(device).value().account.owned_bytes, expected_owned);
     for (const auto& table : tables) SEPPIA_TEST_EQ(table.live_slots, bank.floor_slots);
     SEPPIA_TEST_CHECK(!gres.oom_clamped);
     SEPPIA_TEST_EQ(gres.mapped_pages, k_grow_pages);
@@ -285,7 +285,6 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
             .heap = &oom_heap,
             .base = oom_heap.base(),
             .page_stride_bytes = oom_stride,
-            .chunk_bytes = std::max<std::size_t>(oom_heap.granularity_bytes(), 2 * k_mib),
         });
 
         perf::EnginePerf ep;
@@ -303,9 +302,10 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
             SEPPIA_TEST_EQ(bank.live_slots, k_moe_max_slots);
             SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
             for (int i = 0; i < k_kv_planes; ++i) {
-                SEPPIA_TEST_EQ(kv_heaps[static_cast<std::size_t>(i)].mapped_bytes(),
-                               math::align_up(static_cast<std::size_t>(k_init_pages) * k_page_stride,
-                                              kv_planes[static_cast<std::size_t>(i)].chunk_bytes));
+                SEPPIA_TEST_EQ(
+                    kv_heaps[static_cast<std::size_t>(i)].mapped_bytes(),
+                    math::align_up(static_cast<std::size_t>(k_init_pages) * k_page_stride,
+                                   kv_heaps[static_cast<std::size_t>(i)].granularity_bytes()));
             }
             SEPPIA_TEST_EQ(oom_heap.mapped_bytes(), std::size_t{0});
         }
@@ -440,14 +440,13 @@ void test_fallback_heap_grow_and_zero(const GpuContext& ctx) {
                                ctx.stream.get()));
     ctx.sync();
 
-    std::vector<model::KvVmmPlane> planes{{&fb, fb.base(), k_page_stride, 0}};
+    std::vector<model::KvVmmPlane> planes{{&fb, fb.base(), k_page_stride}};
     const model::ElasticVmmContext ectx{
         .kv_planes = planes,
         .reservoir = nullptr,
         .moe_bank = nullptr,
         .spill_moe = nullptr,
         .stream = ctx.stream.get(),
-        .aux_sync_stream = nullptr,
         .vram_floor_bytes = 0,
         .init_mapped_pages = k_init_pages,
         .max_pages = k_max_pages,
@@ -592,7 +591,6 @@ void test_graphed_kv_replay_across_elastic_shrink_regrow(const GpuContext& ctx) 
             .heap = &kv_heaps[i],
             .base = kv_heaps[i].base(),
             .page_stride_bytes = strides[i],
-            .chunk_bytes = gran,
         });
     }
 
@@ -738,7 +736,6 @@ void test_graphed_kv_replay_across_elastic_shrink_regrow(const GpuContext& ctx) 
         .moe_bank = &bank,
         .spill_moe = nullptr,
         .stream = ctx.stream.get(),
-        .aux_sync_stream = nullptr,
         .vram_floor_bytes = tight_floor,
         .init_mapped_pages = k_init_pages,
         .max_pages = k_max_pages,
@@ -1232,31 +1229,31 @@ void test_vision_vram_guard_reclaim_order(const GpuContext& ctx) {
 
     {
         bool released_scratch = false;
-        models::VisionVramReclaimContext vctx{};
+        models::ReclaimTargets vctx{};
         vctx.stream = ctx.stream.get();
         vctx.reservoir = &reservoir;
-        vctx.release_prefill_scratch = [&] { released_scratch = true; };
+        vctx.release_scratch = [&] { released_scratch = true; };
         vctx.query_free_vram_bytes = [&]() -> std::optional<std::size_t> { return 512 * k_mib; };
-        models::VisionVramGuard g = models::VisionVramGuard::acquire(vctx, 256 * k_mib);
+        models::VramLoan g = models::reclaim_vram(vctx, 256 * k_mib);
         SEPPIA_TEST_EQ(reservoir.cached_bytes(), 3 * gran);
         SEPPIA_TEST_CHECK(!released_scratch);
-        SEPPIA_TEST_CHECK(!g.borrowed_spill());
+        SEPPIA_TEST_CHECK(!g.is_armed());
     }
 
     {
         int query_n = 0;
         bool released_scratch = false;
-        models::VisionVramReclaimContext vctx{};
+        models::ReclaimTargets vctx{};
         vctx.stream = ctx.stream.get();
         vctx.reservoir = &reservoir;
-        vctx.release_prefill_scratch = [&] { released_scratch = true; };
+        vctx.release_scratch = [&] { released_scratch = true; };
         vctx.query_free_vram_bytes = [&]() -> std::optional<std::size_t> {
             return (query_n++ == 0) ? (128 * k_mib) : (300 * k_mib);
         };
-        models::VisionVramGuard g = models::VisionVramGuard::acquire(vctx, 256 * k_mib);
+        models::VramLoan g = models::reclaim_vram(vctx, 256 * k_mib);
         SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
         SEPPIA_TEST_CHECK(!released_scratch);
-        SEPPIA_TEST_CHECK(!g.borrowed_spill());
+        SEPPIA_TEST_CHECK(!g.is_armed());
     }
 
     (void)cuda::vmm_shrink_elastic(donor, 0, ctx.stream.get(), &reservoir);
@@ -1264,35 +1261,35 @@ void test_vision_vram_guard_reclaim_order(const GpuContext& ctx) {
     {
         bool released_scratch = false;
         cuda::Arena fake_prefill_scratch(4 * k_mib);
-        models::VisionVramReclaimContext vctx{};
+        models::ReclaimTargets vctx{};
         vctx.stream = ctx.stream.get();
         vctx.reservoir = &reservoir;
-        vctx.release_prefill_scratch = [&] {
+        vctx.release_scratch = [&] {
             released_scratch = true;
-            fake_prefill_scratch = cuda::Arena{};
+            fake_prefill_scratch.resize(0, ctx.stream.get());
         };
         vctx.query_free_vram_bytes = [&]() -> std::optional<std::size_t> {
             return released_scratch ? (400 * k_mib) : (64 * k_mib);
         };
-        models::VisionVramGuard g = models::VisionVramGuard::acquire(vctx, 256 * k_mib);
+        models::VramLoan g = models::reclaim_vram(vctx, 256 * k_mib);
         SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
         SEPPIA_TEST_CHECK(released_scratch);
         SEPPIA_TEST_EQ(fake_prefill_scratch.capacity_bytes(), std::size_t{0});
-        SEPPIA_TEST_CHECK(!g.borrowed_spill());
+        SEPPIA_TEST_CHECK(!g.is_armed());
     }
     {
-        models::VisionVramReclaimContext vctx{};
+        models::ReclaimTargets vctx{};
         vctx.required_floor = 8 * k_mib;
         vctx.query_free_vram_bytes = [] { return std::nullopt; };
-        SEPPIA_TEST_THROWS((void)models::VisionVramGuard::acquire(vctx, 16 * k_mib), std::runtime_error);
+        SEPPIA_TEST_THROWS((void)models::reclaim_vram(vctx, 16 * k_mib), std::runtime_error);
         vctx.query_free_vram_bytes = []() -> std::optional<std::size_t> {
             throw std::runtime_error("injected query failure");
         };
-        SEPPIA_TEST_THROWS((void)models::VisionVramGuard::acquire(vctx, 16 * k_mib), std::runtime_error);
+        SEPPIA_TEST_THROWS((void)models::reclaim_vram(vctx, 16 * k_mib), std::runtime_error);
         vctx.query_free_vram_bytes = [] { return 24 * k_mib - 1; };
-        SEPPIA_TEST_THROWS((void)models::VisionVramGuard::acquire(vctx, 16 * k_mib), std::runtime_error);
+        SEPPIA_TEST_THROWS((void)models::reclaim_vram(vctx, 16 * k_mib), std::runtime_error);
         vctx.query_free_vram_bytes = [] { return 24 * k_mib; };
-        SEPPIA_TEST_CHECK(!models::VisionVramGuard::acquire(vctx, 16 * k_mib).borrowed_spill());
+        SEPPIA_TEST_CHECK(!models::reclaim_vram(vctx, 16 * k_mib).is_armed());
     }
     {
         constexpr int k_experts = 8;
@@ -1351,14 +1348,14 @@ void test_vision_vram_guard_reclaim_order(const GpuContext& ctx) {
         SEPPIA_TEST_EQ(spill->live_slots(0), k_vram_slots);
 
         perf::state().reset();
-        models::VisionVramReclaimContext tight_ctx{};
+        models::ReclaimTargets tight_ctx{};
         tight_ctx.stream = ctx.stream.get();
         tight_ctx.spill_moe = spill.get();
         tight_ctx.required_floor = std::nullopt;
         tight_ctx.query_free_vram_bytes = []() -> std::optional<std::size_t> { return 1 * k_mib; };
-        models::VisionVramGuard g = models::VisionVramGuard::acquire(tight_ctx, 256 * k_mib);
-        SEPPIA_TEST_CHECK(g.borrowed_spill());
-        SEPPIA_TEST_EQ(test::perf_note_count("vision_vram_tight"), std::size_t{1});
+        models::VramLoan g = models::reclaim_vram(tight_ctx, 256 * k_mib);
+        SEPPIA_TEST_CHECK(g.is_armed());
+        SEPPIA_TEST_EQ(test::perf_note_count("vram_reclaim_tight"), std::size_t{1});
     }
     donor.release();
 }
@@ -1385,7 +1382,6 @@ void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
             .heap = &kv_heap,
             .base = kv_heap.base(),
             .page_stride_bytes = gran / 4,
-            .chunk_bytes = gran,
         }};
 
         auto& ledger = cuda::memory_ledger();
@@ -1405,7 +1401,6 @@ void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
                 .moe_bank = nullptr,
                 .spill_moe = nullptr,
                 .stream = ctx.stream.get(),
-                .aux_sync_stream = nullptr,
                 .vram_floor_bytes = gpu_snap->account.free_bytes,
                 .init_mapped_pages = 4,
                 .max_pages = 8,
@@ -1460,7 +1455,6 @@ void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
                 .moe_bank = &bank,
                 .spill_moe = nullptr,
                 .stream = ctx.stream.get(),
-                .aux_sync_stream = nullptr,
                 .vram_floor_bytes = snap_tight->account.free_bytes + gran * 8,
                 .init_mapped_pages = 4,
                 .max_pages = 8,
@@ -1502,6 +1496,78 @@ void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
     vram.check_clean("transition_faults_bind_experts_and_warm_reservoir");
 }
 
+void test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(const GpuContext& ctx) {
+    if (!cuda::vmm_supported()) return;
+    namespace cache = kernels::moe::cache;
+    VramScope vram;
+    {
+        constexpr int experts = 4;
+        cuda::Arena arena(cache::bytes(experts, experts, 0));
+        auto table = cache::bind(arena.data(), experts, experts, 0, 2);
+        cache::seed(table, ctx.stream.get());
+        ctx.sync();
+
+        model::MoeCacheBank bank;
+        bank.layers.push_back({0, 1, experts, 1});
+        bank.tables.push_back(&table);
+        bank.layer_live_slots.push_back(2);
+        bank.layer_max_slots.push_back(experts);
+        auto& plane = bank.planes.emplace_back();
+        const auto unit = cuda::vmm_granularity_bytes();
+        plane.layer_index = 0;
+        plane.max_slots = experts;
+        plane.stride_bytes = plane.chunk_bytes = unit;
+        plane.heap.reserve(experts * unit);
+        plane.heap.grow(experts * unit, unit);
+        bank.floor_slots = 1;
+        bank.live_slots = 2;
+        bank.max_slots = experts;
+
+        int prepare_worker_calls = 0;
+        int dispatch_direct_calls = 0;
+        int dispatch_remapped_calls = 0;
+        bool fail_direct_bind = false;
+        bank.bind_dispatch_change([&](bool direct) {
+            if (direct) {
+                ++dispatch_direct_calls;
+                if (fail_direct_bind) {
+                    throw admission::Exhausted({admission::ResourceKind::device, 0},
+                                               "injected bind_dispatch pressure");
+                }
+            } else {
+                ++dispatch_remapped_calls;
+            }
+        });
+
+        const std::array<int, 1> full_counts{experts};
+        bank.commit_slots(full_counts, ctx.stream.get());
+        ctx.sync();
+        SEPPIA_TEST_EQ(prepare_worker_calls, 0);
+        SEPPIA_TEST_EQ(dispatch_direct_calls, 1);
+        SEPPIA_TEST_EQ(table.live_slots, experts);
+        SEPPIA_TEST_CHECK(!table.has_remapped);
+
+        const std::array<int, 1> shrunk_counts{2};
+        bank.commit_slots(shrunk_counts, ctx.stream.get());
+        ctx.sync();
+        SEPPIA_TEST_EQ(table.live_slots, 2);
+        SEPPIA_TEST_CHECK(table.has_remapped);
+        SEPPIA_TEST_CHECK(dispatch_remapped_calls >= 1);
+
+        perf::state().reset();
+        fail_direct_bind = true;
+        const int remapped_before = dispatch_remapped_calls;
+        bank.commit_slots(full_counts, ctx.stream.get());
+        ctx.sync();
+        SEPPIA_TEST_EQ(prepare_worker_calls, 0);
+        SEPPIA_TEST_EQ(dispatch_direct_calls, 2);
+        SEPPIA_TEST_EQ(dispatch_remapped_calls, remapped_before + 1);
+        SEPPIA_TEST_CHECK(table.has_remapped);
+        SEPPIA_TEST_EQ(test::perf_note_count("expert_dispatch_pressure"), std::size_t{1});
+    }
+    vram.check_clean("m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1525,6 +1591,7 @@ int main(int argc, char** argv) {
         test_park_async_followed_by_overwrite_and_vmm_shrink(ctx);
         test_vision_vram_guard_reclaim_order(ctx);
         test_transition_faults_bind_experts_and_warm_reservoir(ctx);
+        test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(ctx);
         ctx.sync();
     });
 }

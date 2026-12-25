@@ -9,7 +9,7 @@
 #include "models/common/footprint.h"
 #include "models/common/pruned_head.h"
 #include "models/common/registry.h"
-#include "models/common/vision_vram.h"
+#include "models/common/vram_reclaim_host.h"
 #include "models/qwen35/arch.h"
 #include "models/qwen4/arch.h"
 #include "plan_fixtures.h"
@@ -3264,30 +3264,60 @@ void test_wave_r2_pin_budget_conservation_uma_and_seal2_probe() {
     }
 
     {
-        const auto noop = models::next_vision_vram_step(600 * k_mib, 500 * k_mib, 64 * k_mib, true,
-                                                        true, 128 * k_mib);
-        SEPPIA_TEST_CHECK(noop.action == models::VisionReclaimAction::none);
+        const auto noop = models::next_reclaim_step(models::ReclaimState{
+            .free_vram_bytes = 600 * k_mib,
+            .need_bytes = 500 * k_mib,
+            .reservoir_bytes = 64 * k_mib,
+            .can_release_scratch = true,
+            .can_clear_caches = false,
+            .can_lend_moe = true,
+            .prev_lent_bytes = 128 * k_mib,
+        });
+        SEPPIA_TEST_CHECK(noop.action == models::ReclaimAction::none);
         SEPPIA_TEST_EQ(noop.deficit_bytes, std::size_t{0});
 
-        const auto tier1 = models::next_vision_vram_step(400 * k_mib, 500 * k_mib, 128 * k_mib,
-                                                         true, true, 128 * k_mib);
-        SEPPIA_TEST_CHECK(tier1.action == models::VisionReclaimAction::clear_reservoir);
+        const auto tier1 = models::next_reclaim_step(models::ReclaimState{
+            .free_vram_bytes = 400 * k_mib,
+            .need_bytes = 500 * k_mib,
+            .reservoir_bytes = 128 * k_mib,
+            .can_release_scratch = true,
+            .can_clear_caches = false,
+            .can_lend_moe = true,
+            .prev_lent_bytes = 128 * k_mib,
+        });
+        SEPPIA_TEST_CHECK(tier1.action == models::ReclaimAction::clear_reservoir);
         SEPPIA_TEST_EQ(tier1.deficit_bytes, 100 * k_mib);
 
-        const auto tier2 = models::next_vision_vram_step(164 * k_mib, 500 * k_mib, 0, true, true,
-                                                         128 * k_mib);
-        SEPPIA_TEST_CHECK(tier2.action == models::VisionReclaimAction::release_scratch);
+        const auto tier2 = models::next_reclaim_step(models::ReclaimState{
+            .free_vram_bytes = 164 * k_mib,
+            .need_bytes = 500 * k_mib,
+            .reservoir_bytes = 0,
+            .can_release_scratch = true,
+            .can_clear_caches = false,
+            .can_lend_moe = true,
+            .prev_lent_bytes = 128 * k_mib,
+        });
+        SEPPIA_TEST_CHECK(tier2.action == models::ReclaimAction::release_scratch);
         SEPPIA_TEST_EQ(tier2.deficit_bytes, 336 * k_mib);
 
-        const auto tier3 = models::next_vision_vram_step(200 * k_mib, 500 * k_mib, 0, false, true,
-                                                         128 * k_mib);
-        SEPPIA_TEST_CHECK(tier3.action == models::VisionReclaimAction::borrow_spill);
+        const auto tier3 = models::next_reclaim_step(models::ReclaimState{
+            .free_vram_bytes = 200 * k_mib,
+            .need_bytes = 500 * k_mib,
+            .reservoir_bytes = 0,
+            .can_release_scratch = false,
+            .can_clear_caches = false,
+            .can_lend_moe = true,
+            .prev_lent_bytes = 128 * k_mib,
+        });
+        SEPPIA_TEST_CHECK(tier3.action == models::ReclaimAction::lend_moe);
         SEPPIA_TEST_EQ(tier3.deficit_bytes, 300 * k_mib);
-        SEPPIA_TEST_EQ(tier3.target_spill_lent_bytes, 128 * k_mib + 300 * k_mib);
+        SEPPIA_TEST_EQ(tier3.target_lent_bytes, 128 * k_mib + 300 * k_mib);
 
-        const auto exhausted =
-            models::next_vision_vram_step(200 * k_mib, 500 * k_mib, 0, false, false, 0);
-        SEPPIA_TEST_CHECK(exhausted.action == models::VisionReclaimAction::none);
+        const auto exhausted = models::next_reclaim_step(models::ReclaimState{
+            .free_vram_bytes = 200 * k_mib,
+            .need_bytes = 500 * k_mib,
+        });
+        SEPPIA_TEST_CHECK(exhausted.action == models::ReclaimAction::none);
         SEPPIA_TEST_EQ(exhausted.deficit_bytes, 300 * k_mib);
 
         const auto rgb = std::make_shared<std::vector<uint8_t>>(64u * 64u * 3u, 0u);
@@ -3540,11 +3570,11 @@ void test_prepare_graph_per_slot_bucket_scaling() {
     const gpu::MemoryPlan no_graph_1 = plan_for(1, false, false);
     const gpu::MemoryPlan graph_1 = plan_for(1, true, false);
     SEPPIA_TEST_EQ(graph_1.cards[0].scratch_and_graph_bytes,
-                   no_graph_1.cards[0].scratch_and_graph_bytes + 120 * k_mib);
+                   no_graph_1.cards[0].scratch_and_graph_bytes + 56 * k_mib);
 
     const gpu::MemoryPlan graph_1_draft = plan_for(1, true, true);
     SEPPIA_TEST_EQ(graph_1_draft.cards[0].scratch_and_graph_bytes,
-                   graph_1.cards[0].scratch_and_graph_bytes + 48 * k_mib);
+                   graph_1.cards[0].scratch_and_graph_bytes + 32 * k_mib);
 
     std::size_t prev_graph_delta = 0;
     for (const auto& [slots, extra_buckets] :
@@ -3553,7 +3583,7 @@ void test_prepare_graph_per_slot_bucket_scaling() {
         const gpu::MemoryPlan without_g = plan_for(slots, false, false);
         const std::size_t graph_delta =
             with_g.cards[0].scratch_and_graph_bytes - without_g.cards[0].scratch_and_graph_bytes;
-        const std::size_t expected_graph_bytes = (120 + extra_buckets * 50) * k_mib;
+        const std::size_t expected_graph_bytes = (56 + extra_buckets * 40) * k_mib;
         SEPPIA_TEST_EQ(graph_delta, expected_graph_bytes);
         SEPPIA_TEST_CHECK(graph_delta >= prev_graph_delta);
         prev_graph_delta = graph_delta;
@@ -3590,7 +3620,7 @@ void test_prepare_graph_per_slot_bucket_scaling() {
     SEPPIA_TEST_EQ(pool_n7_g.pool.neural_slots, 7);
     SEPPIA_TEST_EQ(pool_n7_g.cards[0].scratch_and_graph_bytes -
                        pool_n7_ng.cards[0].scratch_and_graph_bytes,
-                   (120 + 4 * 50 + 48) * k_mib);
+                   (56 + 4 * 40 + 32) * k_mib);
 
     const gpu::MemoryPlan pool_n12_g = plan_pool(12, 12, true);
     const gpu::MemoryPlan pool_n12_ng = plan_pool(12, 12, false);
@@ -3598,7 +3628,7 @@ void test_prepare_graph_per_slot_bucket_scaling() {
     SEPPIA_TEST_EQ(pool_n12_g.pool.neural_slots, 12);
     SEPPIA_TEST_EQ(pool_n12_g.cards[0].scratch_and_graph_bytes -
                        pool_n12_ng.cards[0].scratch_and_graph_bytes,
-                   (120 + 4 * 50 + 48 + 16) * k_mib);
+                   (56 + 4 * 40 + 32 + 12) * k_mib);
 
     const auto& card12 = pool_n12_g.cards[0];
     const std::size_t used_12 =
@@ -4389,6 +4419,60 @@ void test_issue589_vision_dynamic_preserves_checkpoint_slot() {
     }
 }
 
+void test_m2_per_format_kv_footprint_and_pruned_graphs() {
+    const std::array<gpu::DeviceSnapshot, 1> dev24{make_dev(0, 24, 22, false, false, true)};
+    const gpu::HostSnapshot host = make_host(64, 48, false);
+    gpu::ModelFootprint fp{};
+    fp.static_dense_bytes = 6 * k_gib;
+    fp.prefill = {256 * k_mib, 512 * k_mib};
+    fp.decode_scratch_bytes = 128 * k_mib;
+    fp.default_kv_format = kv::Format::fp8;
+    fp.max_position_embeddings = 65536;
+    fp.num_layers = 32;
+    fp.max_prefill_chunk_tokens = 2048;
+
+    auto& fp8_kv = fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)];
+    fp8_kv = gpu::KvFormatFootprint::layered(16, 32, 65536, 65536);
+    fp8_kv.has_slot_checkpoints = false;
+    fp8_kv.bytes_per_slot_state = 2 * k_mib;
+    fp8_kv.bytes_per_checkpoint = 0;
+    fp8_kv.bytes_per_verify_row = 1 * k_mib;
+    fp8_kv.vmm_grow_chunk_bytes = 2 * k_mib;
+
+    auto& seal4_kv = fp.kv_by_format[static_cast<std::size_t>(kv::Format::seal4)];
+    seal4_kv = gpu::KvFormatFootprint::layered(16, 32, 32768, 32768);
+    seal4_kv.has_slot_checkpoints = true;
+    seal4_kv.bytes_per_slot_state = 16 * k_mib;
+    seal4_kv.bytes_per_checkpoint = 12 * k_mib;
+    seal4_kv.bytes_per_verify_row = 2 * k_mib;
+    seal4_kv.vmm_grow_chunk_bytes = 2 * k_mib;
+
+    SEPPIA_TEST_CHECK(!fp.format_has_slot_checkpoints(kv::Format::fp8));
+    SEPPIA_TEST_CHECK(fp.format_has_slot_checkpoints(kv::Format::seal4));
+    SEPPIA_TEST_EQ(fp.format_bytes_per_checkpoint(kv::Format::fp8), std::size_t{0});
+    SEPPIA_TEST_EQ(fp.format_bytes_per_checkpoint(kv::Format::seal4), 12 * k_mib);
+
+    gpu::PlanRequest req{};
+    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 8192};
+    req.kv_format = kv::Format::seal4;
+    req.is_kv_format_explicit = true;
+    req.use_cuda_graphs = true;
+    req.pool_limits = gpu::build_pool_limits(gpu::PoolLimitsInput{
+        .max_slots = 8,
+        .recommended_max_slots = 4,
+        .checkpoint_slots = 4,
+        .requested_max_batch_slots = 2,
+    });
+    const gpu::MemoryPlan seal_plan = gpu::plan_memory(dev24, host, fp, req);
+    SEPPIA_TEST_CHECK(seal_plan.is_feasible);
+    SEPPIA_TEST_CHECK(seal_plan.pool.checkpoint_slots >= 1);
+
+    req.kv_format = kv::Format::fp8;
+    const gpu::MemoryPlan fp8_plan = gpu::plan_memory(dev24, host, fp, req);
+    SEPPIA_TEST_CHECK(fp8_plan.is_feasible);
+    SEPPIA_TEST_EQ(fp8_plan.pool.checkpoint_slots, 0);
+}
+
 }  // namespace
 
 int main() {
@@ -4428,5 +4512,6 @@ int main() {
         test_auto_fit_uncapped_1m_and_vram_bound();
         test_prepare_only_auto_expand_caps_verify_rows_for_moe_residency();
         test_issue589_vision_dynamic_preserves_checkpoint_slot();
+        test_m2_per_format_kv_footprint_and_pruned_graphs();
     });
 }

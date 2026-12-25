@@ -9,6 +9,7 @@
 #include "models/common/exl3_host.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
+#include "models/common/spec/window.h"
 #include "models/common/vision/probe.h"
 #include "models/nemochonk/load_host.h"
 #include "models/nemochonk/names.h"
@@ -328,8 +329,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         }
     }
 
-    const std::size_t dsa_layers =
-        static_cast<std::size_t>(arch.schedule.num_dsa) + (has_mtp ? std::size_t{1} : std::size_t{0});
+    const std::size_t dsa_layers = static_cast<std::size_t>(arch.schedule.num_dsa);
     if (arch.schedule.num_dsa > 0) {
         const int ratio = cfg.indexer_compress_ratio > 0 ? cfg.indexer_compress_ratio : k_idx_compress;
         const int budget = cfg.indexer_budget > 0 ? cfg.indexer_budget : k_idx_topk;
@@ -343,6 +343,15 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     ModelConfig kv_cfg = cfg;
     kv_cfg.full_visits = static_cast<int>(dsa_layers);
 
+    constexpr std::size_t k_slot_align = 256;
+    const std::size_t gdp_bytes = gdp_state_bytes(arch.schedule.num_gdp, cfg.gdn_k_heads,
+                                                  cfg.gdn_head_dim, arch.gdp_v_head_dim,
+                                                  cfg.gdn_conv_k, arch.num_householder);
+    const std::size_t sampler_slot_bytes = sampler_per_slot_state_bytes(cfg.vocab_size);
+    const std::size_t verify_row_bytes =
+        sampler_per_verify_row_bytes(cfg.vocab_size) +
+        static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float);
+
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
         fp.kv_fallback[i] = default_kv;
@@ -352,25 +361,50 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         }
         const int page_tokens = kernels::attn::k_kv_page_tokens;
         const KvLayerBytes page_lb = single_layer_kv_bytes(fmt, page_tokens, kv_cfg);
-        fp.kv_by_format[i] = gpu::KvFormatFootprint::layered(
+        auto& kv_fp = fp.kv_by_format[i];
+        kv_fp = gpu::KvFormatFootprint::layered(
             page_tokens, dsa_layers, page_lb.k, page_lb.v, page_lb.aux, page_lb.pool);
+        const std::size_t fmt_seal_bytes =
+            kv::is_sealed(fmt)
+                ? dsa_layers * 2u *
+                      (math::align_up(kv::seal_sink_visit_bytes(cfg), k_slot_align) +
+                       math::align_up(kv::seal_win_visit_bytes(cfg), k_slot_align))
+                : std::size_t{0};
+        const std::size_t fmt_ckpt_bytes = gdp_bytes + fmt_seal_bytes;
+        kv_fp.has_slot_checkpoints = true;
+        kv_fp.bytes_per_checkpoint = fmt_ckpt_bytes;
+        kv_fp.bytes_per_slot_state = fmt_ckpt_bytes + sampler_slot_bytes;
+        kv_fp.bytes_per_verify_row = verify_row_bytes;
+        kv_fp.vmm_grow_chunk_bytes = std::size_t{2} << 20;
     }
 
     const kv::Format probe_kv_fmt =
         is_supported_kv_format(in.profile.precision.kv) ? in.profile.precision.kv : default_kv;
-    constexpr std::size_t k_slot_align = 256;
-    const std::size_t seal_slot_bytes =
-        kv::is_sealed(probe_kv_fmt)
-            ? dsa_layers * 2u *
-                  (math::align_up(kv::seal_sink_visit_bytes(cfg), k_slot_align) +
-                   math::align_up(kv::seal_win_visit_bytes(cfg), k_slot_align))
-            : std::size_t{0};
-    const std::size_t gdp_bytes = gdp_state_bytes(arch.schedule.num_gdp, cfg.gdn_k_heads,
-                                                  cfg.gdn_head_dim, arch.gdp_v_head_dim,
-                                                  cfg.gdn_conv_k, arch.num_householder);
-    fp.bytes_per_slot_state = gdp_bytes + seal_slot_bytes;
+    const auto& probe_kv = fp.kv_by_format[static_cast<std::size_t>(probe_kv_fmt)];
+    fp.bytes_per_slot_state = probe_kv.bytes_per_slot_state;
     fp.has_slot_checkpoints = true;
-    fp.bytes_per_checkpoint = fp.bytes_per_slot_state;
+    fp.bytes_per_checkpoint = probe_kv.bytes_per_checkpoint;
+    fp.bytes_per_verify_row = verify_row_bytes;
+    if (has_mtp) {
+        const int page_toks = kernels::attn::k_kv_page_tokens;
+        const KvLayerBytes mtp_page = single_layer_kv_bytes(probe_kv_fmt, page_toks, cfg);
+        const std::size_t mtp_page_bytes = mtp_page.k + mtp_page.v + mtp_page.aux + mtp_page.pool;
+        const std::size_t pending_h_bytes =
+            static_cast<std::size_t>(std::max(1, cfg.hidden)) * sizeof(uint16_t);
+        const MtpFootprintPlan mtp_plan = plan_mtp_footprint(MtpFootprintSpec{
+            .fitted_ctx_tokens = std::max(64, cfg.max_position_embeddings),
+            .min_ctx_tokens = 64,
+            .page_tokens = page_toks,
+            .bytes_per_page = mtp_page_bytes,
+            .fixed_extra_slot_bytes = pending_h_bytes,
+            .page_table_entry_bytes = sizeof(int32_t),
+            .requested_slots = k_mtp_max_neural_slots,
+            .usable_vram_bytes = in.facts.vram_bytes / 4u,
+            .total_vram_bytes = in.facts.vram_bytes,
+        });
+        fp.drafter.max_neural_slots = mtp_plan.max_neural_slots;
+        fp.drafter.neural_slot_bytes = mtp_plan.extra_slot_bytes;
+    }
     const std::size_t prefill_taps_bytes =
         (has_mtp && cfg.hidden > 0)
             ? static_cast<std::size_t>(std::clamp(in.profile.prefill_chunk_tokens, 64, 512)) *

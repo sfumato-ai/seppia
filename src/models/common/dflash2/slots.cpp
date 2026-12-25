@@ -188,8 +188,12 @@ void DFlash2::prepare_draft_buckets(std::span<const int> slot_counts, int verify
             if (block_tokens < 2 || active_slot_count * block_tokens > k_max_batch_draft_rows) {
                 continue;
             }
+            auto warm_tier = [&](int tier) noexcept {
+                return tier_count <= 2 || tier == 0 || tier == tier_count - 1;
+            };
             bool need_any_tier = false;
             for (int tier = 0; tier < tier_count; ++tier) {
+                if (!warm_tier(tier)) continue;
                 if (!batch_draft_graphs_.prepared(
                         BatchGraphKey{active_slot_count, block_tokens, tier, is_tree, tree_tier})) {
                     need_any_tier = true;
@@ -222,6 +226,7 @@ void DFlash2::prepare_draft_buckets(std::span<const int> slot_counts, int verify
                                        cudaMemcpyHostToDevice, stream));
 
             for (int tier = 0; tier < tier_count; ++tier) {
+                if (!warm_tier(tier)) continue;
                 const BatchGraphKey key{active_slot_count, block_tokens, tier, is_tree, tree_tier};
                 if (batch_draft_graphs_.prepared(key)) continue;
                 auto run_pass = [&]() {
@@ -572,7 +577,7 @@ void DFlash2::observe_slots(std::span<const draft::ObserveSlot> slots,
                 cudaMemcpyDeviceToDevice, stream));
         }
         kernels::set_commit_pos(params_dev_, segments[0].start_pos, stream);
-        commit_graphs_[static_cast<std::size_t>(total_rows - 1)].launch(stream);
+        launch_commit_graph(total_rows, stream);
         length_ = static_cast<int>(segments[0].start_pos) + total_rows;
         return;
     }

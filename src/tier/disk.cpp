@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -58,7 +59,15 @@ bool has_seppia_kv_filename(std::string_view name) noexcept {
            is_hex16(name.substr(17, 16));
 }
 
-enum class WriteStatus : uint8_t { ok, io_error, budget_exceeded };
+enum class WriteStatus : uint8_t { ok, io_error, budget_exceeded, no_space };
+
+bool is_no_space_errno(int err) noexcept {
+    return err == ENOSPC
+#ifdef EDQUOT
+           || err == EDQUOT
+#endif
+        ;
+}
 
 struct FileHeader {
     Fingerprint fingerprint{};
@@ -310,55 +319,71 @@ WriteStatus write_buffered_file(const std::filesystem::path& tmp_path,
                 (void)std::fwrite(s.data(), 1, fail_write_after_bytes - written, fp);
             }
             st = WriteStatus::budget_exceeded;
-        } else if (std::fwrite(s.data(), 1, s.size(), fp) != s.size()) {
-            st = WriteStatus::io_error;
         } else {
-            written += s.size();
+            errno = 0;
+            if (std::fwrite(s.data(), 1, s.size(), fp) != s.size()) {
+                st = is_no_space_errno(errno) ? WriteStatus::no_space : WriteStatus::io_error;
+            } else {
+                written += s.size();
+            }
         }
     };
     write_span(meta_prefix);
     for (const std::span<const std::byte> chunk : chunks) write_span(chunk);
-    if (st == WriteStatus::ok && std::fflush(fp) != 0) st = WriteStatus::io_error;
+    if (st == WriteStatus::ok) {
+        errno = 0;
+        if (std::fflush(fp) != 0) {
+            st = is_no_space_errno(errno) ? WriteStatus::no_space : WriteStatus::io_error;
+        }
+    }
     if (st == WriteStatus::ok) {
         try {
             os::sync_file(fp, tmp_path);
         } catch (const std::exception&) {
-            st = WriteStatus::io_error;
+            st = is_no_space_errno(errno) ? WriteStatus::no_space : WriteStatus::io_error;
         }
     }
-    if (std::fclose(fp) != 0 && st == WriteStatus::ok) st = WriteStatus::io_error;
+    errno = 0;
+    if (std::fclose(fp) != 0 && st == WriteStatus::ok) {
+        st = is_no_space_errno(errno) ? WriteStatus::no_space : WriteStatus::io_error;
+    }
     return st;
 }
 
-bool write_atomic(const std::filesystem::path& file_path, const FileHeader& hdr,
-                  const Entry& entry, std::span<const std::span<const std::byte>> chunks,
-                  std::size_t payload_bytes, const OpenOptions& options) {
-    if (options.fail_open_temp) return false;
+WriteStatus write_atomic(const std::filesystem::path& file_path, const FileHeader& hdr,
+                         const Entry& entry, std::span<const std::span<const std::byte>> chunks,
+                         std::size_t payload_bytes, const OpenOptions& options) {
+    if (options.fail_open_temp) return WriteStatus::io_error;
+    if (options.fail_no_space) return WriteStatus::no_space;
     const std::filesystem::path tmp_path = os::unique_temp_path(file_path);
-    auto fail = [&]() noexcept {
+    auto fail = [&](WriteStatus status) noexcept {
         std::error_code ec;
         std::filesystem::remove(tmp_path, ec);
-        return false;
+        return status;
     };
     const std::vector<std::byte> meta_prefix = serialize_meta_prefix(hdr, entry);
     WriteStatus st = WriteStatus::io_error;
     if (meta_prefix.size() + payload_bytes >= k_direct_io_min_bytes) {
         try {
+            errno = 0;
             st = write_direct_file(tmp_path, meta_prefix, chunks, payload_bytes,
                                    options.fail_write_after_bytes);
         } catch (const std::exception&) {
-            st = WriteStatus::io_error;
+            st = is_no_space_errno(errno) ? WriteStatus::no_space : WriteStatus::io_error;
         }
-        if (st == WriteStatus::budget_exceeded) return fail();
-        if (st != WriteStatus::ok) (void)fail();
+        if (st == WriteStatus::budget_exceeded || st == WriteStatus::no_space) return fail(st);
+        if (st != WriteStatus::ok) (void)fail(st);
     }
-    if (st != WriteStatus::ok &&
-        write_buffered_file(tmp_path, meta_prefix, chunks, options.fail_write_after_bytes) !=
-            WriteStatus::ok) {
-        return fail();
+    if (st != WriteStatus::ok) {
+        st = write_buffered_file(tmp_path, meta_prefix, chunks, options.fail_write_after_bytes);
+        if (st != WriteStatus::ok) return fail(st);
     }
-    try { os::atomic_replace(tmp_path, file_path, false); return true; }
-    catch (const std::exception&) { return fail(); }
+    try {
+        os::atomic_replace(tmp_path, file_path, false);
+        return WriteStatus::ok;
+    } catch (const std::exception&) {
+        return fail(WriteStatus::io_error);
+    }
 }
 
 bool read_payload_direct(const std::filesystem::path& path, uint64_t offset_bytes,
@@ -484,7 +509,7 @@ class DiskStore final : public Store {
 
         std::lock_guard lock(mu_);
         const auto dir_lock = os::DirLock::lock_exclusive(dir_);
-        reap_zombies_locked();
+        sweep_unlinked_locked();
         if (payload_bytes > budget_bytes_) return std::nullopt;
         const std::size_t remaining_bytes = budget_bytes_ - payload_bytes;
 
@@ -492,6 +517,7 @@ class DiskStore final : public Store {
             entry_path(entry.tokens, entry.tenant_ns, entry.image_digests, entry.warmed_prefix);
         std::size_t pinned_bytes = 0;
         for (const Slot& slot : slots_) {
+            if (slot.unlink_pending) continue;
             const bool is_prot = (protected_id != 0 && slot.id == protected_id);
             const bool is_warm = !entry.warmed_prefix && slot.is_restorable &&
                                  slot.meta->entry.warmed_prefix;
@@ -536,14 +562,24 @@ class DiskStore final : public Store {
         const uint64_t id = next_id_;
         auto m = std::make_shared<const Meta>(Meta{id, std::move(entry), payload_bytes, Location::disk});
         Slot next{id, target, payload_offset, payload_cs, tick, std::move(m)};
-        if (!write_atomic(target, hdr, next.meta->entry, chunks, payload_bytes, options_)) {
+        WriteStatus ws =
+            write_atomic(target, hdr, next.meta->entry, chunks, payload_bytes, options_);
+        bool victims_committed = false;
+        if (ws == WriteStatus::no_space &&
+            (!plan->victim_ids.empty() || !plan->foreign_victims.empty())) {
+            commit_victims_locked(*plan);
+            victims_committed = true;
+            ws = write_atomic(target, hdr, next.meta->entry, chunks, payload_bytes, options_);
+        }
+        if (ws != WriteStatus::ok) {
             sweep_orphan_temps_locked();
             return std::nullopt;
         }
+        if (!victims_committed) commit_victims_locked(*plan);
 
-        commit_victims_locked(*plan);
-        const auto replaced = std::find_if(slots_.begin(), slots_.end(),
-                                           [&](const Slot& s) { return s.file_path == target; });
+        const auto replaced = std::find_if(slots_.begin(), slots_.end(), [&](const Slot& s) {
+            return !s.unlink_pending && s.file_path == target;
+        });
         std::size_t old_bytes = 0;
         if (replaced == slots_.end()) {
             slots_.push_back(std::move(next));
@@ -600,6 +636,7 @@ class DiskStore final : public Store {
                 discard_at_locked(idx);
                 return false;
             }
+            evicted_ids_.push_back(it->id);
             used_bytes_ -= it->meta->payload_bytes;
             slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(idx));
             return false;
@@ -624,16 +661,34 @@ class DiskStore final : public Store {
             std::lock_guard lock(mu_);
             const auto it = std::find_if(slots_.begin(), slots_.end(),
                                          [id](const Slot& s) { return s.id == id; });
-            if (it == slots_.end() || !it->is_restorable) return false;
+            if (it == slots_.end() || !it->is_restorable || it->unlink_pending) return false;
             if (total_bytes != it->meta->payload_bytes) {
                 throw std::invalid_argument(
                     "tier::disk::restore_chunked: total_bytes mismatch payload_bytes");
             }
+            ++it->in_flight_reads;
             source = it->meta;
             file_path = it->file_path;
             payload_offset_bytes = it->payload_offset_bytes;
             expected_checksum = it->payload_checksum;
         }
+
+        struct ReadGuard {
+            DiskStore& store;
+            uint64_t slot_id = 0;
+            bool released = false;
+            void release_locked() noexcept {
+                if (released) return;
+                released = true;
+                store.end_read_locked(slot_id);
+            }
+            ~ReadGuard() noexcept {
+                if (!released) {
+                    std::lock_guard lock(store.mu_);
+                    store.end_read_locked(slot_id);
+                }
+            }
+        } read_guard{*this, id, false};
 
         math::Checksum64 checksum{};
         bool io_failed = false;
@@ -672,7 +727,15 @@ class DiskStore final : public Store {
         std::lock_guard lock(mu_);
         const auto it = std::find_if(slots_.begin(), slots_.end(),
                                      [id](const Slot& s) { return s.id == id; });
-        if (it == slots_.end() || !it->is_restorable || it->meta != source) return false;
+        if (it == slots_.end() || it->meta != source) {
+            read_guard.release_locked();
+            return false;
+        }
+        if (it->unlink_pending || !it->is_restorable) {
+            read_guard.release_locked();
+            return !io_failed && !cancel.is_requested() && checksum.finish() == expected_checksum;
+        }
+        read_guard.release_locked();
         const auto dir_lock = os::DirLock::lock_exclusive(dir_);
         InspectResult current = inspect_file(file_path);
         if (cancel.is_requested() || current.status == InspectStatus::unreadable) return false;
@@ -708,7 +771,7 @@ class DiskStore final : public Store {
     void remove(uint64_t id) override {
         std::lock_guard lock(mu_);
         const auto dir_lock = os::DirLock::lock_exclusive(dir_);
-        reap_zombies_locked();
+        sweep_unlinked_locked();
         for (std::size_t i = 0; i < slots_.size(); ++i) {
             if (slots_[i].id == id) {
                 discard_at_locked(i);
@@ -721,7 +784,7 @@ class DiskStore final : public Store {
         if (!has_tier(mask, TierMask::l3_disk)) return;
         std::lock_guard lock(mu_);
         const auto dir_lock = os::DirLock::lock_exclusive(dir_);
-        reap_zombies_locked();
+        sweep_unlinked_locked();
         for (std::size_t i = slots_.size(); i > 0; --i) {
             discard_at_locked(i - 1);
         }
@@ -779,6 +842,9 @@ class DiskStore final : public Store {
         uint64_t last_used_tick = 0;
         std::shared_ptr<const Meta> meta;
         bool is_restorable = true;
+        uint32_t in_flight_reads = 0;
+        bool unlink_pending = false;
+        bool used_bytes_accounted = true;
     };
 
     struct LoadedEntry {
@@ -877,7 +943,7 @@ class DiskStore final : public Store {
             return true;
         };
         for (std::size_t i = 0; i < slots_.size(); ++i) {
-            if (slots_[i].id == protected_id) continue;
+            if (slots_[i].unlink_pending || slots_[i].id == protected_id) continue;
             if (slots_[i].file_path == target) plan.replaced_bytes = slots_[i].meta->payload_bytes;
             else if (slots_[i].is_restorable && !slots_[i].meta->entry.warmed_prefix &&
                      is_superseded_by(slots_[i].meta->entry, entry) && !mark(i)) return std::nullopt;
@@ -930,7 +996,8 @@ class DiskStore final : public Store {
         std::size_t best = slots_.size();
         for (std::size_t i = 0; i < slots_.size(); ++i) {
             const Slot& s = slots_[i];
-            if (!s.is_restorable || (skip && (*skip)[i]) || s.id == protected_id ||
+            if (s.unlink_pending || !s.is_restorable || (skip && (*skip)[i]) ||
+                s.id == protected_id ||
                 s.file_path == protected_path || (!allow_warmed_prefix && prio(s).first)) {
                 continue;
             }
@@ -948,30 +1015,64 @@ class DiskStore final : public Store {
         evicted_ids_.push_back(id);
     }
 
-    bool erase_at_locked(std::size_t idx, bool record_eviction = true) {
-        const Slot& slot = slots_[idx];
-        const uint64_t erased_id = slot.id;
-        const bool was_restorable = slot.is_restorable;
+    void release_used_bytes_locked(Slot& slot) noexcept {
+        if (slot.used_bytes_accounted) {
+            used_bytes_ -= slot.meta->payload_bytes;
+            slot.used_bytes_accounted = false;
+        }
+    }
+
+    void sweep_unlinked_locked() noexcept {
+        std::error_code ec;
+        for (std::size_t i = slots_.size(); i > 0; --i) {
+            const std::size_t idx = i - 1;
+            if (!slots_[idx].unlink_pending || slots_[idx].in_flight_reads > 0) continue;
+            ec.clear();
+            std::filesystem::remove(slots_[idx].file_path, ec);
+            if (!ec) {
+                release_used_bytes_locked(slots_[idx]);
+                slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(idx));
+            }
+        }
+    }
+
+    void end_read_locked(uint64_t slot_id) noexcept {
+        for (std::size_t i = 0; i < slots_.size(); ++i) {
+            if (slots_[i].id != slot_id) continue;
+            if (slots_[i].in_flight_reads > 0) --slots_[i].in_flight_reads;
+            if (slots_[i].unlink_pending && slots_[i].in_flight_reads == 0) {
+                std::error_code ec;
+                std::filesystem::remove(slots_[i].file_path, ec);
+                if (!ec) {
+                    release_used_bytes_locked(slots_[i]);
+                    slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(i));
+                }
+            }
+            return;
+        }
+    }
+
+    bool erase_at_locked(std::size_t idx) {
+        Slot& slot = slots_[idx];
+        if (!slot.unlink_pending) {
+            if (slot.is_restorable) push_evicted_id_locked(slot.id);
+            slot.is_restorable = false;
+            slot.unlink_pending = true;
+        }
+        if (slot.in_flight_reads > 0) {
+            release_used_bytes_locked(slot);
+            return true;
+        }
         std::error_code ec;
         std::filesystem::remove(slot.file_path, ec);
         if (ec) return false;
-        used_bytes_ -= slot.meta->payload_bytes;
+        release_used_bytes_locked(slot);
         slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(idx));
-        if (record_eviction && was_restorable) push_evicted_id_locked(erased_id);
         return true;
     }
 
     void discard_at_locked(std::size_t idx) {
-        if (!erase_at_locked(idx)) {
-            if (slots_[idx].is_restorable) push_evicted_id_locked(slots_[idx].id);
-            slots_[idx].is_restorable = false;
-        }
-    }
-
-    void reap_zombies_locked() {
-        for (std::size_t i = slots_.size(); i > 0; --i) {
-            if (!slots_[i - 1].is_restorable) (void)erase_at_locked(i - 1, false);
-        }
+        (void)erase_at_locked(idx);
     }
 
     void sweep_orphan_temps_locked() {

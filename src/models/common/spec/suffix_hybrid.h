@@ -68,6 +68,8 @@ class SuffixHybridMixin : public Base {
         aimd_.reset();
     }
 
+    void clear_caches() override { inner_.clear_caches(); }
+
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
                      int start_token_pos, Stream stream) override {
         if (!tokens.empty()) solo_suffix().append(start_token_pos, tokens);

@@ -269,6 +269,8 @@ void State::map_ctx(int fitted_ctx_tokens, Stream stream) {
 
     auto map_plane = [&](cuda::Heap& heap, void*& ptr, std::size_t bytes) {
         if (ptr != nullptr && heap.is_fallback() && bytes > heap.mapped_bytes()) {
+            SEPPIA_CHECK(max_ctx_tokens == 0,
+                         "inkling2::State::map_ctx: fallback heap cannot reallocate live KV");
             cuda::sync_setup(stream);
             heap.release();
             ptr = nullptr;
@@ -279,6 +281,10 @@ void State::map_ctx(int fitted_ctx_tokens, Stream stream) {
         }
         grow_and_zero(heap, ptr, bytes, stream);
     };
+    if (!q8_workspace.data()) {
+        q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
+        kernels::dense::init_q8_workspace(q8_workspace.data(), q8_workspace.bytes(), stream);
+    }
     try {
         for (int i = 0; i < k_full_visits; ++i) {
             const auto idx = static_cast<std::size_t>(i);

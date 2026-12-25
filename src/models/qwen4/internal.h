@@ -504,6 +504,7 @@ struct State {
     models::Sampler batch_sampler;
 
     cuda::Arena fixed_io_arena;
+    cuda::DeviceBuffer q8_workspace;
     StepInDev* step_in_dev = nullptr;
     StepOutDev* step_out_dev = nullptr;
     kernels::TreeSpec* dev_tree_spec = nullptr;
@@ -637,6 +638,7 @@ class Qwen4Runtime final : public ModelRuntime {
     }
     int vocab_size() const noexcept override { return model_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
+    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override;
     kv::Format kv_format() const noexcept override { return state_->kv_fmt; }
     std::size_t kv_bytes_for(int ctx_tokens) const noexcept override {
         return kv_cache_bytes(state_->kv_fmt, ctx_tokens, model_);
@@ -675,8 +677,8 @@ class Qwen4Runtime final : public ModelRuntime {
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
                            std::size_t vram_floor_bytes = 0) override;
-    int grow_kv_pages(int target_pages) override;
-    int shrink_kv_pages(int target_pages) override;
+    int grow_kv_pages(int target_pages, int min_target_pages = 0) override;
+    int shrink_kv_pages(int target_pages, bool release_to_driver = false) override;
     void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) override;
     void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                             std::span<const int32_t> history_tokens) override;
@@ -731,7 +733,7 @@ class Qwen4Runtime final : public ModelRuntime {
                               const SpecRoundHook* hook = nullptr) override;
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
-    void clear_caches() override { clear_all_graphs(); }
+    void clear_caches() override;
     SpillStats spill_stats() const noexcept override;
     void bind_expert_dispatch(bool direct) override {
         step_graphs_.bind_experts(direct, stream_.get());
@@ -795,8 +797,8 @@ class Qwen4Runtime final : public ModelRuntime {
     void init_pruned_unembed();
     void ensure_kv_capacity(int needed_tokens);
     void set_kv_mapped_tokens(int target_tokens);
-    void grow_kv_mapped(int target_tokens);
-    void shrink_kv_mapped(int target_tokens);
+    void grow_kv_mapped(int target_tokens, int min_target_tokens = 0);
+    void shrink_kv_mapped(int target_tokens, bool release_to_driver = false);
     void stage_ple_from_slot(int slot, int slot_id, std::span<const int32_t> tokens);
     void stage_ple_slot0_for_step(std::span<const int32_t> tokens);
     bool allow_staged_ple_graph() const noexcept;

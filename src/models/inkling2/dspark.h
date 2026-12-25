@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 namespace seppia::draft {
@@ -39,7 +40,8 @@ class Dspark final : public DeviceDrafter {
 
     Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
            const std::filesystem::path& model_path, const SharedWeights& shared_weights,
-           int max_ctx_tokens, Stream stream, bool emit_linear_tree = false);
+           int max_ctx_tokens, Stream stream, bool emit_linear_tree = false,
+           std::size_t vram_floor_bytes = 0);
     ~Dspark() noexcept override;
 
     Dspark(const Dspark&) = delete;
@@ -70,6 +72,10 @@ class Dspark final : public DeviceDrafter {
     std::vector<DeviceSpan> checkpoint_write_spans() override;
     std::span<const int32_t> context_tokens() const noexcept override;
     bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
+    SlotCaps slot_caps() const noexcept override {
+        return SlotCaps{.max_neural_slots = 1, .max_suffix_slots = 0, .neural_slot_bytes = 0};
+    }
+    void clear_caches() override;
 
     const kernels::draft::TreeProposal* tree_proposal_dev() const noexcept override { return tree_prop_; }
     bool native_tree_enabled_at(int pos) const noexcept override {
@@ -272,10 +278,13 @@ class Dspark final : public DeviceDrafter {
     cuda::Graph commit_graph_;
 };
 
+static_assert(std::is_same_v<decltype(&Dspark::clear_caches), void (Dspark::*)()>);
+
 std::unique_ptr<Drafter> make_inkling2_drafter(Kind kind, const Settings& settings,
                                                const gpu::Facts& facts, bool use_cuda_graphs,
                                                const std::filesystem::path& model_path,
                                                const SharedWeights& shared_weights,
-                                               int max_ctx_tokens, Stream stream);
+                                               int max_ctx_tokens, Stream stream,
+                                               std::size_t vram_floor_bytes = 0);
 
 }  // namespace seppia::draft

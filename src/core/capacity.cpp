@@ -179,6 +179,10 @@ std::optional<DeviceVramInfo> try_device_vram_info(int device) noexcept {
     }
 }
 
+std::optional<DeviceVramInfo> telemetry_vram_info(int device) noexcept {
+    return try_device_vram_info(device);
+}
+
 std::size_t available_vram_above_floor(int device, std::size_t floor_bytes) {
     if (device == -1) CUDA_CHECK(cudaGetDevice(&device));
     const auto free_bytes = free_device_bytes(device);
@@ -200,6 +204,24 @@ std::size_t available_vram_above_floor(int device, std::size_t floor_bytes) {
         return std::min(physical_headroom, cap_headroom);
     }
     return free_bytes > floor_bytes ? free_bytes - floor_bytes : 0;
+}
+
+std::optional<std::size_t> try_available_vram_above_floor(int device,
+                                                          std::size_t floor_bytes) noexcept {
+    try {
+        return available_vram_above_floor(device, floor_bytes);
+    } catch (...) {
+        (void)cudaGetLastError();
+        return std::nullopt;
+    }
+}
+
+std::size_t available_ram_above_floor(std::size_t floor_bytes) noexcept {
+    try {
+        (void)refresh_host_memory();
+    } catch (...) {
+    }
+    return admission::available_ram_above_floor(&memory_ledger(), os::host_mem_info(), floor_bytes);
 }
 
 std::optional<std::size_t> nvml_free_bytes(int device) {

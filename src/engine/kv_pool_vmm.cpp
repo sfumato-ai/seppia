@@ -32,6 +32,16 @@ int KvPool::grow_mapped(int new_mapped_pages) {
     return mapped_pages_;
 }
 
+void KvPool::clamp_reserved_max_pages(int new_reserved_max_pages) {
+    std::lock_guard lock(mu_);
+    if (new_reserved_max_pages >= cfg_.reserved_max_pages) return;
+    require_arg(new_reserved_max_pages >= std::max(1, mapped_pages_),
+                "KvPool::clamp_reserved_max_pages: new_reserved_max_pages below mapped_pages");
+    cfg_.reserved_max_pages = new_reserved_max_pages;
+    cfg_.grow_step_pages = std::min(cfg_.grow_step_pages, cfg_.reserved_max_pages);
+    pages_.resize(static_cast<std::size_t>(cfg_.reserved_max_pages));
+}
+
 int KvPool::highest_live_page_id_locked() const noexcept {
     for (int32_t p = mapped_pages_ - 1; p >= 0; --p) {
         if (!pages_[static_cast<std::size_t>(p)].is_in_free_heap) return p;
@@ -153,6 +163,60 @@ int KvPool::evict_cached_above(int page_limit) {
         }
     }
     if (evicted_pages > 0) compact_evict_heap_locked();
+    return evicted_pages;
+}
+
+int KvPool::evict_unpinned_excluding(std::span<const int32_t> protected_pages) {
+    std::lock_guard lock(mu_);
+    std::vector<uint8_t> is_protected(static_cast<std::size_t>(std::max(0, mapped_pages_)), 0);
+    for (int32_t pid : protected_pages) {
+        if (pid >= 0 && pid < mapped_pages_) {
+            is_protected[static_cast<std::size_t>(pid)] = 1;
+        }
+    }
+    int evicted_pages = 0;
+    if (kv::is_sealed(cfg_.kv_format)) {
+        for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
+            const SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(c)];
+            if (!ckpt.is_alive || is_seal_checkpoint_in_use_locked(c)) continue;
+            bool overlaps = false;
+            for (int32_t pid : ckpt.tail_pages) {
+                if (pid >= 0 && pid < mapped_pages_ &&
+                    is_protected[static_cast<std::size_t>(pid)]) {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if (overlaps) continue;
+            evicted_pages += static_cast<int>(ckpt.tail_pages.size());
+            release_seal_checkpoint_locked(c);
+            ++evictions_;
+        }
+    }
+    bool progressed = true;
+    while (progressed) {
+        progressed = false;
+        for (int32_t nid = 1; nid < static_cast<int32_t>(nodes_.size()); ++nid) {
+            const RadixNode& leaf = nodes_[static_cast<std::size_t>(nid)];
+            if (!leaf.is_alive || leaf.child_count > 0 || leaf.self_pin_count > 0 ||
+                node_has_active_pinned_seal_checkpoint_locked(nid)) {
+                continue;
+            }
+            bool overlaps = false;
+            for (int32_t pid : leaf.pages) {
+                if (pid >= 0 && pid < mapped_pages_ &&
+                    is_protected[static_cast<std::size_t>(pid)]) {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if (overlaps) continue;
+            const int free_before = free_page_count_;
+            evict_leaf_node_locked(nid);
+            evicted_pages += (free_page_count_ - free_before);
+            progressed = true;
+        }
+    }
     return evicted_pages;
 }
 

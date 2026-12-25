@@ -186,14 +186,14 @@ void verify_graph_admission(const GpuContext& ctx) {
     result = model::prepare_graph(cache, 4, stream, unexpected);
     SEPPIA_TEST_EQ(result.status, GraphReplay::hit);
     check_marker(25);
-    cache.bind_experts(true);
+    cache.bind_experts(true, stream);
     SEPPIA_TEST_CHECK(!cache.contains(4));
     SEPPIA_TEST_EQ(cache.entries.size(), 0u);
     result = model::prepare_graph(cache, 4, stream, [&] { emit(26); });
     SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
     check_marker(26);
     SEPPIA_TEST_EQ(cache.entries.size(), 1u);
-    cache.bind_experts(false);
+    cache.bind_experts(false, stream);
     SEPPIA_TEST_EQ(cache.entries.size(), 0u);
     result = model::capture_or_replay(cache, 4, stream, [&] { emit(24); });
     SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
@@ -483,7 +483,7 @@ void verify_graph_and_park_restore_parity(const GpuContext& ctx) {
     SEPPIA_TEST_NEAR(rms_ratio(post_y, eager_m4), 1.0, 1e-12);
 
     store->clear();
-    cache.clear();
+    cache.clear(ctx.stream.get());
 }
 
 }  // namespace

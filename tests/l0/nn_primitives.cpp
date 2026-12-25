@@ -1004,7 +1004,7 @@ void test_ctx_and_graph_cache(Rng& rng, const GpuContext& gpu) {
     SEPPIA_TEST_CHECK(cache.contains(2));
     SEPPIA_TEST_CHECK(cache.contains(3));
 
-    cache.clear();
+    cache.clear(gpu.stream.get());
     SEPPIA_TEST_CHECK(cache.entries.empty());
 }
 
