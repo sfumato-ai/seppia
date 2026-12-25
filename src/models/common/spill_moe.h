@@ -4,6 +4,7 @@
 #include "models/common/spill/host.h"
 #include "seppia/engine.h"
 #include "seppia/gpu_facts.h"
+#include "seppia/memory_plan.h"
 #include "seppia/types.h"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <limits>
 #include <memory>
 #include <span>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -218,6 +220,20 @@ bool resolve_pinned_host_experts(std::span<const cuda::PinnedHost> pinned,
                                  const kernels::Expert& dev_expert, const kernels::MoeShape& shape,
                                  kernels::Expert& host_expert_out,
                                  std::array<std::size_t, k_spill_planes>& plane_strides_out);
+
+struct PinnedSpillLayerBinding {
+    int layer_id = 0;
+    kernels::Expert* experts = nullptr;
+    int* spill_index = nullptr;
+};
+static_assert(std::is_trivially_copyable_v<PinnedSpillLayerBinding>);
+
+class SpillMoe;
+
+std::unique_ptr<SpillMoe> try_create_pinned_hybrid_spill(
+    const gpu::MemoryPlan& plan, const kernels::MoeShape& shape,
+    std::span<const cuda::PinnedHost> moe_pinned, std::span<const PinnedSpillLayerBinding> layers,
+    bool use_vmm, const gpu::Facts& facts, Stream stream, std::string_view log_prefix);
 
 struct SpillMoeConfig {
     int device_id = 0;

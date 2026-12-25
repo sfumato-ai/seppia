@@ -549,6 +549,15 @@ void test_choose_ple_ring_bytes_and_probe_parity() {
     });
     SEPPIA_TEST_EQ(small_chunk, static_cast<std::size_t>(q4::k_max_step_rows) * k_bf16_per_tok);
 
+    const std::size_t huge_saturated = q4::choose_ple_ring_bytes(q4::PleRingBudget{
+        .chunk_tokens = 16384,
+        .min_step_rows = q4::k_max_step_rows,
+        .per_tok_bytes = std::numeric_limits<std::size_t>::max(),
+        .vram_bytes = 96u * k_gib,
+    });
+    SEPPIA_TEST_EQ(huge_saturated,
+                   std::numeric_limits<std::size_t>::max() - (q4::k_ple_ring_align_bytes - 1u));
+
     ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
     cfg.ple_layer_idx = 1;
     cfg.ple_embed_dim = q4::k_ple_embed_dim;

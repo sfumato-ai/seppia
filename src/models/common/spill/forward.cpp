@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -2388,6 +2389,83 @@ bool resolve_pinned_host_experts(std::span<const cuda::PinnedHost> pinned,
     }
     return resolve_host_expert_planes(mappings, dev_expert, shape, host_expert_out,
                                       plane_strides_out);
+}
+
+std::unique_ptr<SpillMoe> try_create_pinned_hybrid_spill(
+    const gpu::MemoryPlan& plan, const kernels::MoeShape& shape,
+    std::span<const cuda::PinnedHost> moe_pinned, std::span<const PinnedSpillLayerBinding> layers,
+    bool use_vmm, const gpu::Facts& facts, Stream stream, std::string_view log_prefix) {
+    if (plan.resolved_spill_mode != SpillMode::hybrid || !plan.has_spilled_experts ||
+        layers.empty()) {
+        return nullptr;
+    }
+    const auto plan_for_layer = [&](int layer_id) noexcept {
+        for (const gpu::LayerExpertPlan& lp : plan.expert_layers) {
+            if (lp.layer == layer_id) return lp;
+        }
+        return gpu::LayerExpertPlan{.layer = layer_id, .primary_vram_slots = shape.experts};
+    };
+
+    SpillMoeConfig scfg{};
+    scfg.device_id = plan.cards.empty() ? 0 : plan.cards[0].device_id;
+    scfg.max_decode_rows = k_spill_max_decode_rows;
+    scfg.is_wddm = os::k_is_windows;
+    scfg.use_l2_prefetch = true;
+    scfg.use_vmm = use_vmm;
+    const bool use_initial_vmm_slots = scfg.use_vmm && cuda::vmm_supported(scfg.device_id);
+
+    std::vector<PinnedSpillLayerBinding> bound_layers;
+    int total_spilled_layers = 0;
+    for (const PinnedSpillLayerBinding& binding : layers) {
+        const gpu::LayerExpertPlan lp = plan_for_layer(binding.layer_id);
+        if (lp.peer_vram_slots != 0 || lp.primary_vram_slots >= shape.experts) continue;
+        ++total_spilled_layers;
+        if (lp.primary_vram_slots <= 0 || binding.experts == nullptr) continue;
+        const weights::Expert& ex = *binding.experts;
+        if (!supports_cpu_miss_compute_layer(
+                ex.w13_format, ex.w13_layout, ex.w2_format, ex.w2_layout, ex.gate_up, shape.hidden,
+                shape.inter, ex.exl3_w13_bits, ex.exl3_w2_bits, ex.exl3_codebook, ex.exl3_flags,
+                true)) {
+            continue;
+        }
+        SpillMoeLayerDesc desc{};
+        desc.layer = binding.layer_id;
+        desc.vram_slots = lp.primary_vram_slots;
+        desc.slot_weight = 1.0f;
+        desc.shape = shape;
+        if (!resolve_pinned_host_experts(moe_pinned, ex, desc.shape, desc.host_experts,
+                                         desc.plane_strides)) {
+            continue;
+        }
+        desc.w13_stride_bytes = desc.plane_strides[0];
+        desc.w2_stride_bytes = desc.plane_strides[3];
+        if (use_initial_vmm_slots) {
+            desc.initial_slots = std::min(desc.vram_slots, desc.shape.top_k);
+        }
+        scfg.layers.push_back(desc);
+        bound_layers.push_back(binding);
+    }
+    if (scfg.layers.empty() || static_cast<int>(scfg.layers.size()) != total_spilled_layers) {
+        return nullptr;
+    }
+
+    auto spill = SpillMoe::create(scfg, facts, stream);
+    for (std::size_t si = 0; si < bound_layers.size(); ++si) {
+        *bound_layers[si].experts = spill->layer_gpu_view(static_cast<int>(si));
+        if (bound_layers[si].spill_index != nullptr) {
+            *bound_layers[si].spill_index = static_cast<int>(si);
+        }
+    }
+    char msg[224];
+    std::snprintf(
+        msg, sizeof(msg),
+        "%.*s: spill-moe hybrid active (%zu layers, m_cross=%d, %.2f GiB pinned host)",
+        static_cast<int>(log_prefix.size()), log_prefix.data(), bound_layers.size(),
+        spill->crossover_tokens(),
+        static_cast<double>(cuda::PinnedHost::total_pinned_bytes()) /
+            static_cast<double>(std::size_t{1} << 30));
+    log::info(msg);
+    return spill;
 }
 
 }  // namespace seppia::models

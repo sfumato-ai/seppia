@@ -1699,13 +1699,18 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             int layer_slots, int fetch_scratch_slots,
             const std::function<void(std::byte*, std::byte*, std::byte*, std::byte*)>& fill_host,
             bool force_gpu_cache = false, std::size_t w1_sc_stride = 0,
-            std::size_t w2_sc_stride = 0) {
+            std::size_t w2_sc_stride = 0, std::span<const float> w1_factors = {},
+            std::span<const float> w2_factors = {}) {
             const bool layer_use_hybrid = use_hybrid_spill && !force_gpu_cache;
             const std::size_t w1_total = w1_stride * static_cast<std::size_t>(m.experts);
             const std::size_t w2_total = w2_stride * static_cast<std::size_t>(m.experts);
             const std::size_t w1_sc_total = w1_sc_stride * static_cast<std::size_t>(m.experts);
             const std::size_t w2_sc_total = w2_sc_stride * static_cast<std::size_t>(m.experts);
-            const std::size_t host_bytes = w1_total + w2_total + w1_sc_total + w2_sc_total;
+            const std::size_t factor_total =
+                layer_use_hybrid ? (w1_factors.size() + w2_factors.size()) * sizeof(float)
+                                 : std::size_t{0};
+            const std::size_t host_bytes =
+                w1_total + w2_total + w1_sc_total + w2_sc_total + factor_total;
 
             std::size_t pending_unpinned_bytes = 0;
             auto alloc_spilled_buf = [&](std::size_t bytes, const char* tag, bool& unpinned_out,
@@ -1778,10 +1783,23 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             w->moe_host_bytes += host_bytes;
 
             if (layer_use_hybrid) {
+                auto stage_factors = [&](std::span<const float> src,
+                                         const char* tag) -> const float* {
+                    if (src.empty()) return nullptr;
+                    const std::size_t bytes = src.size() * sizeof(float);
+                    const std::byte* dev_f = nullptr;
+                    cuda::PinnedHost f_buf = alloc_spilled_buf(bytes, tag, is_unpinned, dev_f);
+                    std::memcpy(f_buf.data(), src.data(), bytes);
+                    const auto* host_ptr = reinterpret_cast<const float*>(f_buf.data());
+                    w->moe_pinned.push_back(std::move(f_buf));
+                    return host_ptr;
+                };
                 exp.w13 = h_w1;
                 exp.w2 = h_w2;
                 exp.w13_scale = h_w1_sc;
                 exp.w2_scale = h_w2_sc;
+                if (!w1_factors.empty()) exp.w13_factor = stage_factors(w1_factors, "w1_factor");
+                if (!w2_factors.empty()) exp.w2_factor = stage_factors(w2_factors, "w2_factor");
                 const std::array<std::size_t, k_spill_planes> strides{
                     w1_stride,
                     w1_sc_stride,
@@ -2038,25 +2056,17 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     spill_experts && spill_plan.layer_vram_slots[moe_idx] < m.experts;
                 const bool gguf_hybrid = use_hybrid_spill && layer_spilled && !layer_elastic;
 
+                std::vector<float> up_factors;
+                std::vector<float> dn_factors;
                 if (up_nvfp4) {
-                    auto factors = std::make_shared<std::vector<float>>(
-                        model::read_gguf_nvfp4_expert_scales(bundle, up_ti->name, m.experts));
-                    if (gguf_hybrid) {
-                        exp.w13_factor = factors->data();
-                        spill_host_owners.push_back(std::move(factors));
-                    } else {
-                        exp.w13_factor = upload_f32_vec(w->heap, *factors, stream);
-                    }
+                    up_factors =
+                        model::read_gguf_nvfp4_expert_scales(bundle, up_ti->name, m.experts);
+                    if (!gguf_hybrid) exp.w13_factor = upload_f32_vec(w->heap, up_factors, stream);
                 }
                 if (dn_nvfp4) {
-                    auto factors = std::make_shared<std::vector<float>>(
-                        model::read_gguf_nvfp4_expert_scales(bundle, dn_ti->name, m.experts));
-                    if (gguf_hybrid) {
-                        exp.w2_factor = factors->data();
-                        spill_host_owners.push_back(std::move(factors));
-                    } else {
-                        exp.w2_factor = upload_f32_vec(w->heap, *factors, stream);
-                    }
+                    dn_factors =
+                        model::read_gguf_nvfp4_expert_scales(bundle, dn_ti->name, m.experts);
+                    if (!gguf_hybrid) exp.w2_factor = upload_f32_vec(w->heap, dn_factors, stream);
                 }
 
                 const std::size_t w1_stride =
@@ -2144,7 +2154,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                     arch.moe_latent_dim, arch.moe_inter_size, repack_threads);
                             }
                         },
-                        layer_elastic, w1_sc_stride, w2_sc_stride);
+                        layer_elastic, w1_sc_stride, w2_sc_stride,
+                        gguf_hybrid ? std::span<const float>(up_factors) : std::span<const float>{},
+                        gguf_hybrid ? std::span<const float>(dn_factors)
+                                    : std::span<const float>{});
                 }
             } else if (!ctx.resolve_exl3_stem(pfx + "experts.0.w1.weight").empty()) {
                 const std::string e0_w1 = ctx.resolve_exl3_stem(pfx + "experts.0.w1.weight");

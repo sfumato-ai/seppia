@@ -91,14 +91,15 @@ constexpr std::size_t choose_ple_ring_bytes(const PleRingBudget& in) noexcept {
     if (in.per_tok_bytes == 0u) return 0u;
     const int min_rows = std::max(1, in.min_step_rows);
     const int chunk = std::max(min_rows, std::min(in.chunk_tokens, k_max_prefill_chunk_tokens));
-    const std::size_t max_sz = std::numeric_limits<std::size_t>::max();
+    const std::size_t max_aligned =
+        std::numeric_limits<std::size_t>::max() - (k_ple_ring_align_bytes - 1u);
     const std::size_t min_bytes =
-        in.per_tok_bytes > max_sz / static_cast<std::size_t>(min_rows)
-            ? max_sz
+        in.per_tok_bytes > max_aligned / static_cast<std::size_t>(min_rows)
+            ? max_aligned
             : static_cast<std::size_t>(min_rows) * in.per_tok_bytes;
     const std::size_t want_bytes =
-        in.per_tok_bytes > max_sz / static_cast<std::size_t>(chunk)
-            ? max_sz
+        in.per_tok_bytes > max_aligned / static_cast<std::size_t>(chunk)
+            ? max_aligned
             : static_cast<std::size_t>(chunk) * in.per_tok_bytes;
 
     std::size_t cap_bytes =

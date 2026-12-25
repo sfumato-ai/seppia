@@ -91,10 +91,6 @@ gpu::LayerExpertPlan layer_expert_plan_for(const gpu::MemoryPlan& plan, int laye
     return gpu::LayerExpertPlan{.layer = layer, .primary_vram_slots = experts};
 }
 
-bool is_layer_spilled(const gpu::LayerExpertPlan& lp, int experts) noexcept {
-    return lp.peer_vram_slots == 0 && lp.primary_vram_slots < experts;
-}
-
 bool is_layer_host_backed(const gpu::LayerExpertPlan& lp, int experts) noexcept {
     return lp.peer_vram_slots == 0 && (lp.primary_vram_slots < experts || lp.ram_slots > 0);
 }
@@ -1354,22 +1350,15 @@ class WeightLoader {
             }
         }
 
-        if (on_host) {
-            const void* f13_dev = nullptr;
-            std::byte* f13_dst =
-                alloc_plane(w13_factors.size() * sizeof(float), pfx + "w13.factors", f13_dev);
-            std::memcpy(f13_dst, w13_factors.data(), w13_factors.size() * sizeof(float));
-            ex.w13_factor = static_cast<const float*>(f13_dev);
-
-            const void* f2_dev = nullptr;
-            std::byte* f2_dst =
-                alloc_plane(down_s2.size() * sizeof(float), pfx + "w2.factors", f2_dev);
-            std::memcpy(f2_dst, down_s2.data(), down_s2.size() * sizeof(float));
-            ex.w2_factor = static_cast<const float*>(f2_dev);
-        } else {
-            ex.w13_factor = upload_f32(w13_factors);
-            ex.w2_factor = upload_f32(down_s2);
-        }
+        auto upload_factors = [&](std::span<const float> vals, std::string_view tag) {
+            if (!on_host) return upload_f32(vals);
+            const void* dev = nullptr;
+            std::byte* dst = alloc_plane(vals.size() * sizeof(float), tag, dev);
+            std::memcpy(dst, vals.data(), vals.size() * sizeof(float));
+            return static_cast<const float*>(dev);
+        };
+        ex.w13_factor = upload_factors(w13_factors, pfx + "w13.factors");
+        ex.w2_factor = upload_factors(down_s2, pfx + "w2.factors");
         ex.w13_format = weights::ExpertFormat::nvfp4;
         ex.w2_format = weights::ExpertFormat::nvfp4;
         ex.gate_up = weights::GateUpLayout::interleaved;
@@ -1413,67 +1402,20 @@ weights::DenseFormat resolve_dense_format(const RuntimeConfig& cfg) {
 bool try_init_hybrid_spill(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model,
                            Stream stream) {
     if (w.moe_host_layers <= 0) return false;
-    const int experts = model.experts;
-    if (cfg.memory_plan.resolved_spill_mode != SpillMode::hybrid ||
-        !cfg.memory_plan.has_spilled_experts) {
-        return false;
+    std::vector<PinnedSpillLayerBinding> bindings;
+    bindings.reserve(w.layers.size());
+    for (LayerWeights& lw : w.layers) {
+        bindings.push_back(PinnedSpillLayerBinding{
+            .layer_id = lw.idx,
+            .experts = &lw.moe.experts,
+            .spill_index = &lw.moe.spill_index,
+        });
     }
-    SpillMoeConfig scfg{};
-    scfg.device_id = cfg.memory_plan.cards.empty() ? 0 : cfg.memory_plan.cards[0].device_id;
-    scfg.max_decode_rows = k_spill_max_decode_rows;
-    scfg.is_wddm = os::k_is_windows;
-    scfg.use_l2_prefetch = true;
-    scfg.use_vmm = cfg.kv_grow;
-    std::vector<std::size_t> spill_layer_indices;
-    int total_spilled_layers = 0;
-    const kernels::MoeShape shape = nn::moe_shape(model, false);
-    for (std::size_t il = 0; il < w.layers.size(); ++il) {
-        LayerWeights& lw = w.layers[il];
-        const gpu::LayerExpertPlan lp = layer_expert_plan_for(cfg.memory_plan, lw.idx, experts);
-        if (!is_layer_spilled(lp, experts)) continue;
-        ++total_spilled_layers;
-        if (lp.primary_vram_slots <= 0) continue;
-        const weights::Expert& ex = lw.moe.experts;
-        if (!supports_cpu_miss_compute_layer(
-                ex.w13_format, ex.w13_layout, ex.w2_format, ex.w2_layout, ex.gate_up, shape.hidden,
-                shape.inter, ex.exl3_w13_bits, ex.exl3_w2_bits, ex.exl3_codebook, ex.exl3_flags,
-                true)) {
-            continue;
-        }
-        SpillMoeLayerDesc desc{};
-        desc.layer = lw.idx;
-        desc.vram_slots = lp.primary_vram_slots;
-        desc.slot_weight = 1.0f;
-        desc.shape = shape;
-        if (!resolve_pinned_host_experts(w.moe_pinned, ex, desc.shape, desc.host_experts,
-                                         desc.plane_strides)) {
-            continue;
-        }
-        desc.w13_stride_bytes = desc.plane_strides[0];
-        desc.w2_stride_bytes = desc.plane_strides[3];
-        if (scfg.use_vmm && cuda::vmm_supported(scfg.device_id)) {
-            desc.initial_slots = std::min(desc.vram_slots, desc.shape.top_k);
-        }
-        scfg.layers.push_back(desc);
-        spill_layer_indices.push_back(il);
-    }
-    if (scfg.layers.empty() || static_cast<int>(scfg.layers.size()) != total_spilled_layers) {
-        return false;
-    }
-    w.spill_moe = SpillMoe::create(scfg, cfg.facts, stream);
+    w.spill_moe = try_create_pinned_hybrid_spill(
+        cfg.memory_plan, nn::moe_shape(model, false), w.moe_pinned, bindings, cfg.kv_grow,
+        cfg.facts, stream, "qwen35");
+    if (!w.spill_moe) return false;
     w.moe_cache.bind_spill(*w.spill_moe);
-    for (std::size_t si = 0; si < spill_layer_indices.size(); ++si) {
-        LayerWeights& lw = w.layers[spill_layer_indices[si]];
-        lw.moe.experts = w.spill_moe->layer_gpu_view(static_cast<int>(si));
-        lw.moe.spill_index = static_cast<int>(si);
-    }
-    char msg[224];
-    std::snprintf(msg, sizeof(msg),
-                  "qwen35: spill-moe hybrid active (%zu layers, m_cross=%d, %.2f GiB pinned host)",
-                  spill_layer_indices.size(), w.spill_moe->crossover_tokens(),
-                  static_cast<double>(cuda::PinnedHost::total_pinned_bytes()) /
-                      (k_mib_bytes * 1024.0));
-    log::info(msg);
     return true;
 }
 

@@ -784,6 +784,34 @@ struct StackedLayout {
     }
 };
 
+inline std::optional<weights::ExpertFormat> infer_moe_expert_format(
+    const checkpoint::TensorInfo& ti, const checkpoint::Bundle& bundle) {
+    const std::string_view name = ti.name;
+    if (ti.storage == weights::Storage::nvfp4_ggml) return weights::ExpertFormat::nvfp4;
+    if (name.starts_with("blk.")) return model::storage_to_expert(ti.storage);
+    if (ti.storage == weights::Storage::fp8_e4m3) {
+        return bundle.contains(std::string(name) + "_scale_inv")
+                   ? std::optional<weights::ExpertFormat>{weights::ExpertFormat::fp8_block}
+                   : std::nullopt;
+    }
+    if (ti.storage == weights::Storage::u8) {
+        const auto stem = strip_tensor_weight_suffix(name);
+        if (!stem.empty() && (bundle.contains(std::string(stem) + ".weight_scale_2") ||
+                              bundle.contains(std::string(stem) + ".weight_global_scale"))) {
+            return weights::ExpertFormat::nvfp4;
+        }
+        return std::nullopt;
+    }
+    if (name.ends_with(".trellis") && ti.storage == weights::Storage::i16) {
+        const auto stem = strip_tensor_weight_suffix(name);
+        if (!stem.empty() && bundle.contains(std::string(stem) + ".mcg")) {
+            return weights::ExpertFormat::exl3;
+        }
+        return std::nullopt;
+    }
+    return model::storage_to_expert(ti.storage);
+}
+
 struct WordTablePolicy {
     bool reload_tied_head = false;
     bool native_host_only = false;
@@ -938,32 +966,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
                 }
                 if (!is_moe_aux_meta_tensor(name)) {
                     has_moe_weight_tensor = true;
-                    std::optional<weights::ExpertFormat> fmt;
-                    if (ti.storage == weights::Storage::nvfp4_ggml) {
-                        fmt = weights::ExpertFormat::nvfp4;
-                    } else if (!name.starts_with("blk.")) {
-                        if (ti.storage == weights::Storage::fp8_e4m3 &&
-                            bundle.contains(std::string(name) + "_scale_inv")) {
-                            fmt = weights::ExpertFormat::fp8_block;
-                        } else if (ti.storage == weights::Storage::u8) {
-                            const auto stem = strip_tensor_weight_suffix(name);
-                            if (!stem.empty() &&
-                                (bundle.contains(std::string(stem) + ".weight_scale_2") ||
-                                 bundle.contains(std::string(stem) + ".weight_global_scale"))) {
-                                fmt = weights::ExpertFormat::nvfp4;
-                            }
-                        } else if (name.ends_with(".trellis") &&
-                                   ti.storage == weights::Storage::i16) {
-                            const auto stem = strip_tensor_weight_suffix(name);
-                            if (!stem.empty() && bundle.contains(std::string(stem) + ".mcg")) {
-                                fmt = weights::ExpertFormat::exl3;
-                            }
-                        } else {
-                            fmt = model::storage_to_expert(ti.storage);
-                        }
-                    } else {
-                        fmt = model::storage_to_expert(ti.storage);
-                    }
+                    const auto fmt = infer_moe_expert_format(ti, bundle);
                     if (!fmt.has_value() ||
                         !supports_cpu_miss_compute_format(*fmt, weights::ExpertLayout::row_major)) {
                         all_moe_cpu_miss_supported = false;
