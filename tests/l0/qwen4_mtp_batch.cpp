@@ -68,7 +68,8 @@ ModelConfig make_tiny_qwen4_config() {
     return m;
 }
 
-void write_tiny_qwen4_mtp_gguf(const std::filesystem::path& path, const ModelConfig& m) {
+void write_tiny_qwen4_mtp_gguf(const std::filesystem::path& path, const ModelConfig& m,
+                               bool q8_eh_proj = false) {
     test::GgufWriter w;
     w.header(0, 22);
     w.kv_str("general.architecture", "qwen4exp");
@@ -156,7 +157,11 @@ void write_tiny_qwen4_mtp_gguf(const std::filesystem::path& path, const ModelCon
     const std::string mp = "blk.1.";
     w.add_det_f32_tensor(mp + "nextn.enorm.weight", {H}, seed, 0.1f, 1.0f);
     w.add_det_f32_tensor(mp + "nextn.hnorm.weight", {HD}, seed, 0.1f, 1.0f);
-    w.add_det_bf16_tensor(mp + "nextn.eh_proj.weight", {2 * H, H}, seed, 0.04f);
+    if (q8_eh_proj) {
+        w.add_det_q8_0_tensor(mp + "nextn.eh_proj.weight", {2 * H, H}, seed, 0.04f);
+    } else {
+        w.add_det_bf16_tensor(mp + "nextn.eh_proj.weight", {2 * H, H}, seed, 0.04f);
+    }
     add_hc(mp + "nextn.hc_head", false);
     add_full_layer(1, false);
 
@@ -611,6 +616,41 @@ float max_abs_diff_f32(std::span<const float> a, std::span<const float> b) {
     return best;
 }
 
+void run_observe_width_sweep(const GpuContext& ctx, const std::filesystem::path& gguf_path,
+                             const ModelConfig& m) {
+    constexpr int k_slots = 8;
+    constexpr int k_max_rows = models::k_mtp_max_batch_observe_rows;
+    q4::Qwen4Runtime rt(make_runtime_cfg(gguf_path, ctx, m, false), edit::Plan{});
+    rt.init_batch_pool({.max_slots = k_slots, .reserved_kv_pages = 8, .initial_kv_pages = 8});
+    const Stream stream = rt.stream();
+    draft::Settings settings{};
+    settings.max_tokens = 4;
+    q4::MtpDrafter mtp(rt, settings, 64);
+    mtp.init_slots(k_slots, 0, stream);
+
+    constexpr std::size_t k_max_tokens = k_max_rows + k_slots;
+    const int hc_dim = m.hc_count * m.hidden;
+    const DeviceArray<uint16_t> taps(std::vector<uint16_t>(
+        k_max_tokens * static_cast<std::size_t>(hc_dim), f32_to_bf16(0.05f)));
+    const std::vector<int32_t> tokens(k_max_tokens, 7);
+    for (int rows = 1; rows <= k_max_rows; ++rows) {
+        std::vector<draft::ObserveSlot> slots;
+        int offset_rows = 0;
+        for (int slot_id = 0; slot_id < k_slots; ++slot_id) {
+            mtp.reset_slot(slot_id, stream);
+            const int accepted = 1 + rows / k_slots + (slot_id < rows % k_slots ? 1 : 0);
+            slots.push_back({.slot_id = slot_id,
+                             .start_pos = 1,
+                             .offset_rows = offset_rows,
+                             .accepted_tokens = accepted});
+            offset_rows += accepted;
+        }
+        mtp.observe_slots(slots, tokens, taps.get(), hc_dim, stream);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    SEPPIA_TEST_CHECK(!has_note("mtp_batch_observe_fallback"));
+}
+
 void run_vision_rope_delta_tests(const GpuContext& ctx, const std::filesystem::path& gguf_path,
                                  const ModelConfig& m) {
     models::RuntimeConfig cfg = make_runtime_cfg(gguf_path, ctx, m, false);
@@ -987,16 +1027,23 @@ int main(int argc, char** argv) {
                           ("seppia_tiny_qwen4_mtp_" + std::to_string(stamp) + ".gguf")};
         TempFileGuard tmp_vis{std::filesystem::temp_directory_path() /
                               ("seppia_tiny_qwen4_vis_" + std::to_string(stamp) + ".gguf")};
+        ModelConfig m_wide = m;
+        m_wide.hidden = 2048;
+        TempFileGuard tmp_wide{std::filesystem::temp_directory_path() /
+                               ("seppia_tiny_qwen4_wide_" + std::to_string(stamp) + ".gguf")};
+        write_tiny_qwen4_mtp_gguf(tmp_wide.path, m_wide, true);
         write_tiny_qwen4_mtp_gguf(tmp.path, m);
         write_tiny_qwen4_mtp_gguf(tmp_vis.path, m_vis);
 
         run_mtp_batch_tests(ctx, tmp.path, m, true);
+        run_observe_width_sweep(ctx, tmp_wide.path, m_wide);
         run_vision_rope_delta_tests(ctx, tmp_vis.path, m_vis);
         run_r6b_qwen4_parity_contracts(ctx, tmp_vis.path, m_vis);
         CUDA_CHECK(cudaDeviceSynchronize());
 
         VramScope vram;
         run_mtp_batch_tests(ctx, tmp.path, m, fast);
+        run_observe_width_sweep(ctx, tmp_wide.path, m_wide);
         run_vision_rope_delta_tests(ctx, tmp_vis.path, m_vis);
         run_r6b_qwen4_parity_contracts(ctx, tmp_vis.path, m_vis);
         vram.check_clean("qwen4_mtp_batch");

@@ -802,7 +802,7 @@ void MtpDrafter::allocate_batch_scratch() {
         }
     }
     const int obs_slots = std::min(n_slots, k_mtp_max_batch_slots);
-    for (int obs_m : {8, 16, 32, 64, 96, 128}) {
+    for (int obs_m : mtp_kv_scratch_probe_tokens(k_mtp_max_batch_observe_rows)) {
         nn::Ctx m_obs = nn::Ctx::measure();
         auto sc = m_obs.scope();
         auto h_in = m_obs.alloc<__nv_bfloat16>(obs_m, dim);
