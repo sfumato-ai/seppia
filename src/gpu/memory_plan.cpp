@@ -1350,17 +1350,11 @@ struct PlannerState {
         const bool is_coupled_hybrid = placement.mode == SpillMode::hybrid &&
                                        !placement.is_elastic &&
                                        footprint.measure_hybrid_stage_bytes != nullptr;
-        const bool cand_has_host_table =
-            footprint.aux_mmap_bytes > 0 && variant.ple_io == PleIoPreference::ram;
         const auto loses_dispatch = [&](const Preference& winner_pref) noexcept {
-            if (cand_has_host_table != winner_pref.has_pinned_host_table) {
-                return !cand_has_host_table;
-            }
             return variant.dispatch_order > winner_pref.dispatch_order;
         };
         const auto ties_dispatch = [&](const Preference& winner_pref) noexcept {
-            return cand_has_host_table == winner_pref.has_pinned_host_table &&
-                   variant.dispatch_order == winner_pref.dispatch_order;
+            return variant.dispatch_order == winner_pref.dispatch_order;
         };
 
         for (std::size_t format_rank = 0; format_rank < formats.size(); ++format_rank) {
@@ -1813,18 +1807,18 @@ struct PlannerState {
                 for (const draft::Placement* draft : drafter_choices) {
                     std::size_t dispatch_idx = 0;
                     if (base_placement.backing == ExpertBacking::none) {
-                        for (const bool embed_host : placement_embed_modes) {
-                            for (const bool repack : repack_modes) {
-                                for (const PleIoPreference ple_mode : ple_modes) {
+                        for (const PleIoPreference ple_mode : ple_modes) {
+                            for (const bool embed_host : placement_embed_modes) {
+                                for (const bool repack : repack_modes) {
                                     eval_policy(repack, embed_host, ple_mode, draft, vision_mode,
                                                 profile_order, dispatch_idx);
                                 }
                             }
                         }
                     } else {
-                        for (const bool repack : repack_modes) {
-                            for (const bool embed_host : placement_embed_modes) {
-                                for (const PleIoPreference ple_mode : ple_modes) {
+                        for (const PleIoPreference ple_mode : ple_modes) {
+                            for (const bool repack : repack_modes) {
+                                for (const bool embed_host : placement_embed_modes) {
                                     eval_policy(repack, embed_host, ple_mode, draft, vision_mode,
                                                 profile_order, dispatch_idx);
                                 }

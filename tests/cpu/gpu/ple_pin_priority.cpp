@@ -24,7 +24,8 @@ using test_fixtures::k_kib;
 using test_fixtures::k_mib;
 
 gpu::ModelFootprint make_moe_with_ple_footprint(bool supports_nvme_experts,
-                                                std::size_t ple_bytes) {
+                                                std::size_t ple_bytes,
+                                                std::size_t expert_slab_kib = 2400) {
     gpu::ModelFootprint fp{};
     fp.static_dense_bytes = 3200 * k_mib;
     fp.embed_bytes = 512 * k_mib;
@@ -51,7 +52,7 @@ gpu::ModelFootprint make_moe_with_ple_footprint(bool supports_nvme_experts,
             .layer = l,
             .experts = 256,
             .top_k = 8,
-            .expert_slab_bytes = 1600 * k_kib,
+            .expert_slab_bytes = expert_slab_kib * k_kib,
             .size_class_id = 0,
         });
     }
@@ -97,7 +98,7 @@ void test_host_pin_priority_tiered_and_untiered() {
 
     {
         const std::array<gpu::DeviceSnapshot, 1> dev12{test_fixtures::make_dev_gib(0, 12, 12)};
-        const gpu::ModelFootprint fp = make_moe_with_ple_footprint(false, 11 * k_gib);
+        const gpu::ModelFootprint fp = make_moe_with_ple_footprint(false, 11 * k_gib, 1400);
         const gpu::HostSnapshot host_impossible_ple = test_fixtures::make_host(64, 14);
 
         gpu::PlanRequest req{};
@@ -152,7 +153,7 @@ void test_outranks_host_table_priority_and_non_regression() {
 
     gpu::Choice with_uva = base;
     with_uva.preference.has_pinned_host_table = true;
-    with_uva.preference.dispatch_order = 12;
+    with_uva.preference.dispatch_order = 0;
 
     gpu::Choice without_uva = base;
     without_uva.preference.has_pinned_host_table = false;
@@ -230,10 +231,9 @@ void test_probe_footprint_pure_host_determinism() {
         {16, 128},
         ple_payload};
     safetensors::write_file(st_path, std::span(&wt, 1));
-    const checkpoint::Bundle ple_bundle(st_path);
 
     models::FootprintProbeInput in_small_chunk = in;
-    in_small_chunk.bundle = &ple_bundle;
+    in_small_chunk.model_path = st_path;
     in_small_chunk.profile.prefill_chunk_tokens = 128;
     const gpu::ModelFootprint fp_small_chunk = q4::family().probe_footprint(in_small_chunk);
     SEPPIA_TEST_CHECK(fp_small_chunk.supports_ple_ram);
