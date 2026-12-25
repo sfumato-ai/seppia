@@ -206,7 +206,7 @@ __device__ __forceinline__ void rmsnorm_neox_rope_head(
     if (tid < half_dim) {
         float s = 0.0f;
         float c = 0.0f;
-        rope_sincos_cody_waite(tid, pos, neg_2_log_theta_over_d, s, c);
+        rope_sincos_cody_waite(tid, pos, neg_2_log2_theta_over_d, s, c);
         const int i0 = interleaved_rope ? (tid << 1) : tid;
         const int i1 = interleaved_rope ? (i0 + 1) : (tid + half_dim);
         const float x0 = s_rot[i0];
