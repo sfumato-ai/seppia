@@ -103,6 +103,8 @@ struct AdminDeps {
     std::function<void(int)> set_max_connections;
     std::function<void()> on_cache_flush;
     std::function<std::string(std::string_view job_id)> protocol_for_job;
+    std::function<std::vector<JobSnapshot>()> extra_in_flight_requests;
+    std::function<bool(std::string_view id, CancelReason reason)> cancel_extra_request;
     std::filesystem::path canonical_lora_dir;
     RuntimeLimits initial_limits{};
     bool zdr = false;
@@ -116,7 +118,8 @@ class Admin {
     Admin& operator=(const Admin&) = delete;
 
     HttpResponse handle(const HttpRequest& req,
-                        std::vector<std::pair<std::string, std::string>> hdrs);
+                        std::vector<std::pair<std::string, std::string>> hdrs,
+                        CancelToken cancel = {});
 
     RuntimeLimits limits() const;
 
@@ -125,15 +128,20 @@ class Admin {
                               std::vector<std::pair<std::string, std::string>> hdrs);
     HttpResponse handle_resume(std::vector<std::pair<std::string, std::string>> hdrs);
     HttpResponse handle_cache_flush(const HttpRequest& req,
-                                    std::vector<std::pair<std::string, std::string>> hdrs);
+                                    std::vector<std::pair<std::string, std::string>> hdrs,
+                                    CancelToken cancel);
     HttpResponse handle_cache_park(const HttpRequest& req,
-                                   std::vector<std::pair<std::string, std::string>> hdrs);
+                                   std::vector<std::pair<std::string, std::string>> hdrs,
+                                   CancelToken cancel);
     HttpResponse handle_model_op(const HttpRequest& req,
-                                 std::vector<std::pair<std::string, std::string>> hdrs);
+                                 std::vector<std::pair<std::string, std::string>> hdrs,
+                                 CancelToken cancel);
     HttpResponse handle_lora_load(const HttpRequest& req,
-                                  std::vector<std::pair<std::string, std::string>> hdrs);
+                                  std::vector<std::pair<std::string, std::string>> hdrs,
+                                  CancelToken cancel);
     HttpResponse handle_lora_unload(const HttpRequest& req,
-                                    std::vector<std::pair<std::string, std::string>> hdrs);
+                                    std::vector<std::pair<std::string, std::string>> hdrs,
+                                    CancelToken cancel);
     HttpResponse handle_requests_list(std::vector<std::pair<std::string, std::string>> hdrs);
     HttpResponse handle_request_cancel(std::string_view id,
                                        std::vector<std::pair<std::string, std::string>> hdrs);

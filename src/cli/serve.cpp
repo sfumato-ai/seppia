@@ -326,9 +326,9 @@ int serve(int argc, char** argv) {
         });
 
         (void)signals.wait(-1);
+        panel.stop();
         server.begin_drain(f.drain_timeout_s);
         if (listener.joinable()) listener.join();
-        panel.stop();
 
         if (!listened) {
             log::error("listen failed on " + f.host + ":" + std::to_string(server.port()));

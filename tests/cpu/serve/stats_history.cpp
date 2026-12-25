@@ -158,6 +158,75 @@ void test_public_hud_and_history_endpoints() {
     SEPPIA_TEST_CHECK(hist.contains("recent_requests") && hist.at("recent_requests").is_array());
 }
 
+void test_f4d_history_uaf_and_multi_server_log_sink_registry() {
+    // C02-13: attach_sse after close_all_sse returns false (no zombie subscriber),
+    // and destroying StatsHistory while SSE is active causes zero UAF.
+    {
+        serve::StatsHistory hist(16, 50, false);
+        hist.close_all_sse();
+        serve::AsyncResponseHandle empty_handle;
+        SEPPIA_TEST_CHECK(!hist.attach_sse(empty_handle, {}, 1));
+        SEPPIA_TEST_EQ(hist.sse_subscriber_count(), std::size_t{0});
+    }
+    {
+        auto hist = std::make_unique<serve::StatsHistory>(16, 50, false);
+        serve::AsyncServer srv(
+            serve::AsyncServerOptions{},
+            [](const serve::HttpRequest&) { return false; },
+            [](const serve::HttpRequest&) { return serve::HttpResponse{}; },
+            [&](serve::HttpRequest, serve::AsyncResponseHandle handle) {
+                if (!hist->attach_sse(handle, {}, 0)) {
+                    serve::HttpResponse r;
+                    r.status = 503;
+                    handle.send(std::move(r));
+                }
+            });
+        SEPPIA_TEST_CHECK(srv.bind("127.0.0.1", 0));
+        srv.start();
+        const int port = srv.port();
+
+        test::SocketGuard sock(test::connect_raw(port));
+        const std::string req =
+            "GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        test::send_all(sock.fd, req);
+        std::string head;
+        char buf[512];
+        while (head.find("\r\n\r\n") == std::string::npos) {
+            const auto n = ::recv(sock.fd, buf, static_cast<int>(sizeof(buf)), 0);
+            if (n <= 0) break;
+            head.append(buf, static_cast<std::size_t>(n));
+        }
+        SEPPIA_TEST_CHECK(head.find("200 OK") != std::string::npos);
+
+        // Destroy StatsHistory BEFORE stopping AsyncServer: callbacks must NOT UAF.
+        hist.reset();
+        sock.close();
+        srv.stop();
+    }
+
+    // C02-14: ID-keyed log entry sink registry isolates multiple concurrent Servers.
+    {
+        std::atomic<int> hits_a{0};
+        std::atomic<int> hits_b{0};
+        const log::EntrySinkId id_a =
+            log::add_entry_sink([&](const log::Entry&) { hits_a.fetch_add(1, std::memory_order_relaxed); });
+        const log::EntrySinkId id_b =
+            log::add_entry_sink([&](const log::Entry&) { hits_b.fetch_add(1, std::memory_order_relaxed); });
+        SEPPIA_TEST_CHECK(id_a != 0 && id_b != 0 && id_a != id_b);
+        log::record("info", "sink-test-1");
+        SEPPIA_TEST_CHECK(hits_a.load(std::memory_order_relaxed) >= 1);
+        SEPPIA_TEST_CHECK(hits_b.load(std::memory_order_relaxed) >= 1);
+
+        log::remove_entry_sink(id_b);
+        const int before_a = hits_a.load(std::memory_order_relaxed);
+        const int before_b = hits_b.load(std::memory_order_relaxed);
+        log::record("info", "sink-test-2");
+        SEPPIA_TEST_CHECK(hits_a.load(std::memory_order_relaxed) > before_a);
+        SEPPIA_TEST_EQ(hits_b.load(std::memory_order_relaxed), before_b);
+        log::remove_entry_sink(id_a);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -166,5 +235,6 @@ int main() {
         test_throttle_mask_decode_and_stats_json_186();
         test_stats_history_ring_and_histograms();
         test_public_hud_and_history_endpoints();
+        test_f4d_history_uaf_and_multi_server_log_sink_registry();
     });
 }

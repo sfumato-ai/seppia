@@ -17,6 +17,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <exception>
 #include <filesystem>
@@ -45,6 +46,13 @@ std::optional<std::string_view> extract_model_card_id(std::string_view path) noe
         if (!id.empty() && id != "load" && id != "unload") return id;
     }
     return std::nullopt;
+}
+
+bool is_admin_cancel_route(const HttpRequest& req) noexcept {
+    static constexpr std::string_view k_pfx = "/admin/requests/";
+    static constexpr std::string_view k_sfx = "/cancel";
+    return req.method == "POST" && req.path.starts_with(k_pfx) && req.path.ends_with(k_sfx) &&
+           req.path.size() > k_pfx.size() + k_sfx.size();
 }
 
 bool is_mode_b_admin_path(std::string_view path) noexcept {
@@ -278,6 +286,8 @@ struct Server::Impl {
     std::unique_ptr<AsyncServer> admin_server;
     std::string bound_public_host;
     std::mutex stop_mu;
+    bool started = false;
+    log::EntrySinkId log_sink_id = 0;
 
     Impl(ModelRouter& router_in, ServerOptions options)
         : router(router_in),
@@ -321,6 +331,10 @@ struct Server::Impl {
         };
         adeps.on_cache_flush = [this] { chat.clear_image_cache(); };
         adeps.protocol_for_job = [this](std::string_view id) { return chat.protocol_for_job(id); };
+        adeps.extra_in_flight_requests = [this] { return chat.pending_in_flight_requests(); };
+        adeps.cancel_extra_request = [this](std::string_view id, CancelReason r) {
+            return chat.cancel_pending_request(id, r);
+        };
         adeps.canonical_lora_dir = canon_lora;
         adeps.initial_limits = RuntimeLimits{
             .max_queue = router.max_queue(),
@@ -384,11 +398,9 @@ struct Server::Impl {
     }
 
     bool wait_drain(uint64_t expected_epoch, double timeout_s) noexcept {
-        if (timeout_s <= 0.0) return chat.active_requests() > 0;
+        if (!std::isfinite(timeout_s) || timeout_s <= 0.0) return chat.active_requests() > 0;
         std::unique_lock lk(drain_mu);
-        const auto deadline =
-            Clock::now() + std::chrono::duration_cast<Clock::duration>(
-                               std::chrono::duration<double>(timeout_s));
+        const auto deadline = Clock::now() + clamp_timeout_duration(timeout_s);
         drain_cv.wait_until(lk, deadline, [&] {
             return chat.active_requests() <= 0 || drain_epoch != expected_epoch ||
                    phase.load(std::memory_order_acquire) == ServerPhase::stopped;
@@ -404,6 +416,7 @@ struct Server::Impl {
 
     bool is_fast_route(const HttpRequest& req, bool is_admin_listener) const noexcept {
         if (req.method == "OPTIONS") return true;
+        if (is_admin_listener && is_admin_cancel_route(req)) return true;
         const bool is_get = (req.method == "GET");
         const bool is_public_head = (!is_admin_listener && req.method == "HEAD");
         if (!is_get && !is_public_head) return false;
@@ -688,7 +701,8 @@ struct Server::Impl {
             return finalize_fast(
                 make_json_response(200, Json{{"logs", std::move(arr)}}, std::move(hdrs)));
         }
-        if (is_admin_listener && (p == "/admin/requests" || p == "/admin/limits")) {
+        if (is_admin_listener &&
+            (p == "/admin/requests" || p == "/admin/limits" || is_admin_cancel_route(req))) {
             return admin->handle(req, std::move(hdrs));
         }
         metrics.record_rejection(404, RejectReason::not_found);
@@ -729,7 +743,14 @@ struct Server::Impl {
                 }
                 return;
             }
-            handle.send(admin->handle(req, std::move(hdrs)));
+            auto cancel_reason = std::make_shared<std::atomic<uint8_t>>(0);
+            handle.set_disconnect_callback([cancel_reason] {
+                uint8_t expected = 0;
+                cancel_reason->compare_exchange_strong(
+                    expected, static_cast<uint8_t>(CancelReason::client_disconnect),
+                    std::memory_order_acq_rel, std::memory_order_acquire);
+            });
+            handle.send(admin->handle(req, std::move(hdrs), CancelToken{cancel_reason.get()}));
             return;
         }
 
@@ -782,10 +803,10 @@ struct Server::Impl {
         }
     }
 
-    void start_background_telemetry() {
-        if (!zdr) {
+    void start_background_telemetry_locked() {
+        if (!zdr && log_sink_id == 0) {
             std::weak_ptr<StatsHistory> weak = stats_history;
-            log::set_entry_sink([weak](const log::Entry& e) {
+            log_sink_id = log::add_entry_sink([weak](const log::Entry& e) {
                 if (auto sh = weak.lock()) sh->record_log(e);
             });
         }
@@ -793,6 +814,26 @@ struct Server::Impl {
             stats_history->start_sampler([this] { return collect_history_sample(router); },
                                          stats_interval_ms);
         }
+    }
+
+    bool start_servers() {
+        std::lock_guard lk(stop_mu);
+        if (phase.load(std::memory_order_acquire) == ServerPhase::stopped) return false;
+        if (started) return true;
+        start_background_telemetry_locked();
+        try {
+            if (admin_server) admin_server->start();
+            public_server->start();
+        } catch (...) {
+            if (public_server) public_server->stop();
+            if (admin_server) admin_server->stop();
+            stats_history->stop_sampler();
+            log::remove_entry_sink(std::exchange(log_sink_id, 0));
+            stats_history->close_all_sse();
+            throw;
+        }
+        started = true;
+        return true;
     }
 
     bool bind(const std::string& host, int port) {
@@ -822,9 +863,9 @@ struct Server::Impl {
             drain_cv.notify_all();
         }
         router.begin_drain();
-        if (timeout_s > 0.0) chat.wait_drained(timeout_s);
+        if (timeout_s > 0.0 && std::isfinite(timeout_s)) chat.wait_drained(timeout_s);
         stats_history->stop_sampler();
-        log::set_entry_sink(nullptr);
+        log::remove_entry_sink(std::exchange(log_sink_id, 0));
         stats_history->close_all_sse();
         {
             std::lock_guard dlk(drain_mu);
@@ -832,10 +873,11 @@ struct Server::Impl {
             ++drain_epoch;
             drain_cv.notify_all();
         }
-        if (admin_server) admin_server->stop();
+        // Strict unwind order: public_server + chat (release leases) BEFORE router.close() BEFORE admin_server.
         if (public_server) public_server->stop();
         chat.close();
         router.close();
+        if (admin_server) admin_server->stop();
     }
 };
 
@@ -853,17 +895,15 @@ int Server::admin_port() const noexcept {
 }
 
 bool Server::listen() {
-    impl_->start_background_telemetry();
-    if (impl_->admin_server) impl_->admin_server->start();
-    impl_->public_server->run();
+    if (!impl_->start_servers()) return false;
+    std::unique_lock lk(impl_->drain_mu);
+    impl_->drain_cv.wait(lk, [&] {
+        return impl_->phase.load(std::memory_order_acquire) == ServerPhase::stopped;
+    });
     return true;
 }
 
-void Server::start() {
-    impl_->start_background_telemetry();
-    if (impl_->admin_server) impl_->admin_server->start();
-    impl_->public_server->start();
-}
+void Server::start() { (void)impl_->start_servers(); }
 
 void Server::set_ready(bool ready) noexcept {
     std::lock_guard dlk(impl_->drain_mu);

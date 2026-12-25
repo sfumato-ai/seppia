@@ -148,9 +148,16 @@ class StatsHistory {
         bool closed = false;
     };
 
+    struct SseBroker {
+        mutable std::mutex mu;
+        bool closed = false;
+        std::vector<std::shared_ptr<SseSubscriber>> subscribers;
+
+        void remove(const std::shared_ptr<SseSubscriber>& sub) noexcept;
+    };
+
     void stop_sampler_locked() noexcept;
     void broadcast_sse(std::string_view event_name, std::string_view json_payload);
-    void remove_subscriber(const std::shared_ptr<SseSubscriber>& sub);
 
     const std::size_t capacity_;
     std::atomic<int> interval_ms_{1000};
@@ -163,8 +170,7 @@ class StatsHistory {
     MinMaxBucket hot_minmax_{};
     std::string last_error_;
 
-    mutable std::mutex sse_broker_mu_;
-    std::vector<std::shared_ptr<SseSubscriber>> subscribers_;
+    std::shared_ptr<SseBroker> broker_;
 
     std::mutex sampler_lifecycle_mu_;
     std::mutex sampler_mu_;

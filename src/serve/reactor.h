@@ -62,9 +62,17 @@ struct HttpResponse {
     void set_header(std::string name, std::string value);
 };
 
+enum class SsePumpStatus : uint8_t {
+    more = 0,
+    eof_clean = 1,
+    abort_close = 2,
+};
+
 struct SseStreamHandler {
     std::vector<std::pair<std::string, std::string>> headers;
     std::function<bool(std::string& out)> pump;
+    std::function<SsePumpStatus(std::string& out)> pump_ex;
+    std::function<bool()> abort_if_stalled;
     std::function<void()> on_disconnect;
 };
 
@@ -86,6 +94,8 @@ struct ConnState {
     bool sse_finished = false;
     bool sse_end_framed = false;
     bool want_write = false;
+    bool peer_read_eof = false;
+    bool in_reactor = false;
     std::size_t expected_body_bytes = 0;
     std::size_t chunk_wire_bytes = 0;
     std::size_t write_offset = 0;

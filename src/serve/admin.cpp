@@ -20,6 +20,8 @@ namespace seppia::serve {
 namespace {
 
 constexpr std::size_t k_max_safetensors_hdr_bytes = std::size_t{64} << 20;
+constexpr uint64_t k_max_adapter_config_bytes = uint64_t{1} << 20;
+constexpr std::size_t k_max_stacked_adapters = 4;
 
 int64_t steady_now_ms() noexcept {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -37,8 +39,89 @@ bool is_path_within(const std::filesystem::path& base, const std::filesystem::pa
 }
 
 int retry_after_seconds(double deficit, int limit_per_min) noexcept {
+    if (!std::isfinite(deficit) || deficit <= 0.0 || limit_per_min <= 0) return 1;
     const double rate_s = static_cast<double>(limit_per_min) / 60.0;
-    return std::max(1, static_cast<int>(std::ceil(deficit / std::max(rate_s, 1e-9))));
+    const double raw = std::ceil(deficit / std::max(rate_s, 1e-9));
+    if (!std::isfinite(raw) || raw >= static_cast<double>(std::numeric_limits<int>::max())) {
+        return std::numeric_limits<int>::max();
+    }
+    return std::max(1, static_cast<int>(raw));
+}
+
+bool validate_adapter_config_in_jail(const std::filesystem::path& canonical_lora_dir,
+                                     const std::filesystem::path& parent_dir, int& http_status_out,
+                                     std::string& err_out) {
+    const std::filesystem::path cfg_path = parent_dir / "adapter_config.json";
+    std::error_code ec;
+    const std::filesystem::file_status st = std::filesystem::symlink_status(cfg_path, ec);
+    if (ec || st.type() == std::filesystem::file_type::not_found) return true;
+    if (st.type() == std::filesystem::file_type::symlink) {
+        http_status_out = 403;
+        err_out = "adapter_config.json symlink escapes --lora-dir jail";
+        return false;
+    }
+    const std::filesystem::path cfg_canon = std::filesystem::canonical(cfg_path, ec);
+    if (ec || !is_path_within(canonical_lora_dir, cfg_canon) ||
+        !std::filesystem::is_regular_file(cfg_canon, ec)) {
+        http_status_out = 403;
+        err_out = "adapter_config.json escapes --lora-dir jail";
+        return false;
+    }
+    const uint64_t fsize = std::filesystem::file_size(cfg_canon, ec);
+    if (ec || fsize > k_max_adapter_config_bytes) {
+        http_status_out = 400;
+        err_out = "adapter_config.json exceeds 1 MiB limit";
+        return false;
+    }
+    std::string raw;
+    try {
+        raw = os::read_text(cfg_canon);
+    } catch (...) {
+        http_status_out = 400;
+        err_out = "cannot read adapter_config.json";
+        return false;
+    }
+    if (raw.size() > k_max_adapter_config_bytes || !parse::check_json_depth(raw, 32)) {
+        http_status_out = 400;
+        err_out = "adapter_config.json exceeds size or nesting limit";
+        return false;
+    }
+    try {
+        const auto parsed = nlohmann::json::parse(raw);
+        if (!parsed.is_object()) {
+            http_status_out = 400;
+            err_out = "adapter_config.json must be a JSON object";
+            return false;
+        }
+    } catch (...) {
+        http_status_out = 400;
+        err_out = "invalid adapter_config.json";
+        return false;
+    }
+    return true;
+}
+
+bool parse_optional_timeout_s(const Json& body, std::optional<double>& out, std::string& err) {
+    const Json* t = find_non_null(body, "timeout_s");
+    if (!t) return true;
+    if (!t->is_number() || t->is_boolean()) {
+        err = "'timeout_s' must be a number";
+        return false;
+    }
+    const double v = t->get<double>();
+    if (!std::isfinite(v) || v < 0.0 || v > 300.0) {
+        err = "'timeout_s' must be in [0, 300]";
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+std::string sanitize_admin_router_detail(const RouterResult& r, bool zdr,
+                                         std::string_view fallback_msg) {
+    if (!zdr) return r.detail;
+    if (r.error == RouterError::load_failed) return std::string(fallback_msg);
+    return log::sanitize_error_for_log(r.detail);
 }
 
 bool has_safetensors_ext(const std::filesystem::path& p) {
@@ -203,7 +286,9 @@ void RateLimiter::refill_locked(int64_t now_ms) noexcept {
         return;
     }
     if (now_ms <= last_ms_) return;
-    const double dt_ms = static_cast<double>(now_ms - last_ms_);
+    const uint64_t diff_ms =
+        static_cast<uint64_t>(now_ms) - static_cast<uint64_t>(last_ms_);
+    const double dt_ms = static_cast<double>(diff_ms);
     last_ms_ = now_ms;
     if (rpm_limit_ > 0) {
         const double cap = static_cast<double>(rpm_limit_);
@@ -345,6 +430,10 @@ bool resolve_lora_path(const std::filesystem::path& canonical_lora_dir, std::str
     }
     if (std::filesystem::is_regular_file(canon, ec)) {
         if (has_safetensors_ext(canon)) {
+            if (!validate_adapter_config_in_jail(canonical_lora_dir, canon.parent_path(),
+                                                 http_status_out, err_out)) {
+                return false;
+            }
             if (!validate_safetensors_header(canon, err_out)) {
                 http_status_out = 400;
                 return false;
@@ -376,6 +465,14 @@ bool resolve_lora_path(const std::filesystem::path& canonical_lora_dir, std::str
             !std::filesystem::is_regular_file(adapter_canon, ec)) {
             http_status_out = 403;
             err_out = "PEFT adapter_model.safetensors escapes --lora-dir jail";
+            return false;
+        }
+        if (!validate_adapter_config_in_jail(canonical_lora_dir, canon, http_status_out, err_out)) {
+            return false;
+        }
+        if (adapter_canon.parent_path() != canon &&
+            !validate_adapter_config_in_jail(canonical_lora_dir, adapter_canon.parent_path(),
+                                             http_status_out, err_out)) {
             return false;
         }
         if (!validate_safetensors_header(adapter_canon, err_out)) {
@@ -415,45 +512,54 @@ HttpResponse Admin::fail(int status, std::string_view msg,
 }
 
 HttpResponse Admin::handle(const HttpRequest& req,
-                           std::vector<std::pair<std::string, std::string>> hdrs) {
-    if (req.body.size() > k_admin_max_body_bytes) {
-        return fail(413, "admin request body exceeds 64 KiB limit", std::move(hdrs),
-                    RejectReason::payload_too_large);
-    }
-    const std::string_view p = req.path;
-    if (req.method == "GET") {
-        if (p == "/admin/requests") return handle_requests_list(std::move(hdrs));
-        if (p == "/admin/limits") return handle_get_limits(std::move(hdrs));
-    }
-    if (req.method == "PATCH") {
-        if (p == "/admin/limits") return handle_patch_limits(req, std::move(hdrs));
-    }
-    if (req.method == "POST") {
-        if (p == "/admin/drain") return handle_drain(req, std::move(hdrs));
-        if (p == "/admin/resume") return handle_resume(std::move(hdrs));
-        if (p == "/admin/cache/flush") return handle_cache_flush(req, std::move(hdrs));
-        if (p == "/admin/cache/park") return handle_cache_park(req, std::move(hdrs));
-        if (p == "/admin/models/load" || p == "/admin/models/unload" ||
-            p == "/admin/models/sleep" || p == "/admin/models/wake") {
-            return handle_model_op(req, std::move(hdrs));
+                           std::vector<std::pair<std::string, std::string>> hdrs,
+                           CancelToken cancel) {
+    const auto err_hdrs = hdrs;
+    try {
+        if (req.body.size() > k_admin_max_body_bytes) {
+            return fail(413, "admin request body exceeds 64 KiB limit", std::move(hdrs),
+                        RejectReason::payload_too_large);
         }
-        if (p == "/admin/lora/load") return handle_lora_load(req, std::move(hdrs));
-        if (p == "/admin/lora/unload") return handle_lora_unload(req, std::move(hdrs));
-        static constexpr std::string_view k_req_pfx = "/admin/requests/";
-        static constexpr std::string_view k_cancel_sfx = "/cancel";
-        if (p.starts_with(k_req_pfx) && p.ends_with(k_cancel_sfx) &&
-            p.size() > k_req_pfx.size() + k_cancel_sfx.size()) {
-            const std::string_view id =
-                p.substr(k_req_pfx.size(), p.size() - k_req_pfx.size() - k_cancel_sfx.size());
-            return handle_request_cancel(id, std::move(hdrs));
+        const std::string_view p = req.path;
+        if (req.method == "GET") {
+            if (p == "/admin/requests") return handle_requests_list(std::move(hdrs));
+            if (p == "/admin/limits") return handle_get_limits(std::move(hdrs));
         }
+        if (req.method == "PATCH") {
+            if (p == "/admin/limits") return handle_patch_limits(req, std::move(hdrs));
+        }
+        if (req.method == "POST") {
+            if (p == "/admin/drain") return handle_drain(req, std::move(hdrs));
+            if (p == "/admin/resume") return handle_resume(std::move(hdrs));
+            if (p == "/admin/cache/flush") return handle_cache_flush(req, std::move(hdrs), cancel);
+            if (p == "/admin/cache/park") return handle_cache_park(req, std::move(hdrs), cancel);
+            if (p == "/admin/models/load" || p == "/admin/models/unload" ||
+                p == "/admin/models/sleep" || p == "/admin/models/wake") {
+                return handle_model_op(req, std::move(hdrs), cancel);
+            }
+            if (p == "/admin/lora/load") return handle_lora_load(req, std::move(hdrs), cancel);
+            if (p == "/admin/lora/unload") return handle_lora_unload(req, std::move(hdrs), cancel);
+            static constexpr std::string_view k_req_pfx = "/admin/requests/";
+            static constexpr std::string_view k_cancel_sfx = "/cancel";
+            if (p.starts_with(k_req_pfx) && p.ends_with(k_cancel_sfx) &&
+                p.size() > k_req_pfx.size() + k_cancel_sfx.size()) {
+                const std::string_view id =
+                    p.substr(k_req_pfx.size(), p.size() - k_req_pfx.size() - k_cancel_sfx.size());
+                return handle_request_cancel(id, std::move(hdrs));
+            }
+        }
+        if (const std::string_view allow = allowed_admin_methods(p); !allow.empty()) {
+            hdrs.emplace_back("Allow", std::string(allow));
+            return fail(405, "method not allowed", std::move(hdrs), RejectReason::bad_request);
+        }
+        return fail(404, "no admin route for " + req.method + " " + req.path, std::move(hdrs),
+                    RejectReason::not_found);
+    } catch (const std::exception& e) {
+        return fail(500, deps_.zdr ? std::string("internal error") : std::string(e.what()),
+                    err_hdrs, RejectReason::internal_error);
+    } catch (...) {
+        return fail(500, "internal error", err_hdrs, RejectReason::internal_error);
     }
-    if (const std::string_view allow = allowed_admin_methods(p); !allow.empty()) {
-        hdrs.emplace_back("Allow", std::string(allow));
-        return fail(405, "method not allowed", std::move(hdrs), RejectReason::bad_request);
-    }
-    return fail(404, "no admin route for " + req.method + " " + req.path, std::move(hdrs),
-                RejectReason::not_found);
 }
 
 HttpResponse Admin::handle_drain(const HttpRequest& req,
@@ -503,7 +609,8 @@ HttpResponse Admin::handle_resume(std::vector<std::pair<std::string, std::string
 }
 
 HttpResponse Admin::handle_cache_flush(const HttpRequest& req,
-                                       std::vector<std::pair<std::string, std::string>> hdrs) {
+                                       std::vector<std::pair<std::string, std::string>> hdrs,
+                                       CancelToken cancel) {
     Json body;
     std::string err;
     if (!parse_json_object(req.body, true, deps_.zdr, body, err)) {
@@ -519,18 +626,21 @@ HttpResponse Admin::handle_cache_flush(const HttpRequest& req,
         if (!t->is_string()) return fail(400, "'tier' must be a string", std::move(hdrs));
         tier_str = parse::ascii_lower(parse::trim_ascii(t->get<std::string>()));
     }
+    std::optional<double> timeout_s;
+    if (!parse_optional_timeout_s(body, timeout_s, err)) return fail(400, err, std::move(hdrs));
     const auto mask = tier::parse_tier_mask(tier_str);
     if (!mask.has_value()) {
         return fail(400, "invalid tier (expected all, l1, l2, or l3)", std::move(hdrs),
                     RejectReason::bad_request, "tier");
     }
-    const RouterResult r = deps_.router->clear_caches(model, *mask);
+    const RouterResult r = deps_.router->clear_caches(model, *mask, cancel, timeout_s);
     if (!r.ok()) {
         const int code = map_router_status(r.error);
         const RejectReason rr = code == 404   ? RejectReason::unknown_model
                                 : code == 409 ? RejectReason::conflict
                                               : RejectReason::internal_error;
-        return fail(code, r.detail, std::move(hdrs), rr);
+        return fail(code, sanitize_admin_router_detail(r, deps_.zdr, "cache flush failed"),
+                    std::move(hdrs), rr);
     }
     if (deps_.on_cache_flush) deps_.on_cache_flush();
     return make_json_response(
@@ -542,7 +652,8 @@ HttpResponse Admin::handle_cache_flush(const HttpRequest& req,
 }
 
 HttpResponse Admin::handle_cache_park(const HttpRequest& req,
-                                      std::vector<std::pair<std::string, std::string>> hdrs) {
+                                      std::vector<std::pair<std::string, std::string>> hdrs,
+                                      CancelToken cancel) {
     Json body;
     std::string err;
     if (!parse_json_object(req.body, true, deps_.zdr, body, err)) {
@@ -553,14 +664,17 @@ HttpResponse Admin::handle_cache_park(const HttpRequest& req,
         if (!m->is_string()) return fail(400, "'model' must be a string", std::move(hdrs));
         model = m->get<std::string>();
     }
+    std::optional<double> timeout_s;
+    if (!parse_optional_timeout_s(body, timeout_s, err)) return fail(400, err, std::move(hdrs));
     std::size_t parked = 0;
-    const RouterResult r = deps_.router->force_park_caches(model, &parked);
+    const RouterResult r = deps_.router->force_park_caches(model, &parked, cancel, timeout_s);
     if (!r.ok()) {
         const int code = map_router_status(r.error);
         const RejectReason rr = code == 404   ? RejectReason::unknown_model
                                 : code == 409 ? RejectReason::conflict
                                               : RejectReason::internal_error;
-        return fail(code, r.detail, std::move(hdrs), rr);
+        return fail(code, sanitize_admin_router_detail(r, deps_.zdr, "cache park failed"),
+                    std::move(hdrs), rr);
     }
     return make_json_response(
         200,
@@ -571,7 +685,8 @@ HttpResponse Admin::handle_cache_park(const HttpRequest& req,
 }
 
 HttpResponse Admin::handle_model_op(const HttpRequest& req,
-                                    std::vector<std::pair<std::string, std::string>> hdrs) {
+                                    std::vector<std::pair<std::string, std::string>> hdrs,
+                                    CancelToken cancel) {
     Json body;
     std::string err;
     if (!parse_json_object(req.body, true, deps_.zdr, body, err)) {
@@ -582,20 +697,23 @@ HttpResponse Admin::handle_model_op(const HttpRequest& req,
         if (!m->is_string()) return fail(400, "'model' must be a string", std::move(hdrs));
         target = m->get<std::string>();
     }
+    std::optional<double> timeout_s;
+    if (!parse_optional_timeout_s(body, timeout_s, err)) return fail(400, err, std::move(hdrs));
     if (target.empty()) target = deps_.router->default_model_id();
 
     RouterResult r{};
-    if (req.path == "/admin/models/load") r = deps_.router->load(target);
-    else if (req.path == "/admin/models/unload") r = deps_.router->unload(target);
-    else if (req.path == "/admin/models/sleep") r = deps_.router->sleep(target);
-    else if (req.path == "/admin/models/wake") r = deps_.router->wake(target);
+    if (req.path == "/admin/models/load") r = deps_.router->load(target, cancel);
+    else if (req.path == "/admin/models/unload") r = deps_.router->unload(target, cancel, timeout_s);
+    else if (req.path == "/admin/models/sleep") r = deps_.router->sleep(target, cancel, timeout_s);
+    else if (req.path == "/admin/models/wake") r = deps_.router->wake(target, cancel);
     if (!r.ok()) {
         const int code = map_router_status(r.error);
         const RejectReason rr = code == 404   ? RejectReason::unknown_model
                                 : code == 409 ? RejectReason::conflict
                                 : code == 400 ? RejectReason::bad_request
                                               : RejectReason::internal_error;
-        return fail(code, r.detail, std::move(hdrs), rr);
+        return fail(code, sanitize_admin_router_detail(r, deps_.zdr, "model operation failed"),
+                    std::move(hdrs), rr);
     }
     const auto snap = deps_.router->find(target);
     const std::string st = snap.has_value() ? std::string(name_of(snap->state)) : "unknown";
@@ -604,7 +722,8 @@ HttpResponse Admin::handle_model_op(const HttpRequest& req,
 }
 
 HttpResponse Admin::handle_lora_load(const HttpRequest& req,
-                                     std::vector<std::pair<std::string, std::string>> hdrs) {
+                                     std::vector<std::pair<std::string, std::string>> hdrs,
+                                     CancelToken cancel) {
     if (deps_.canonical_lora_dir.empty()) {
         return fail(403, "LoRA admin loading is disabled (configure --lora-dir)", std::move(hdrs),
                     RejectReason::forbidden);
@@ -643,11 +762,13 @@ HttpResponse Admin::handle_lora_load(const HttpRequest& req,
     if (!std::isfinite(strength) || strength < -10.0 || strength > 10.0) {
         return fail(400, "'strength' must be finite and in [-10, 10]", std::move(hdrs));
     }
+    std::optional<double> timeout_s;
+    if (!parse_optional_timeout_s(body, timeout_s, err)) return fail(400, err, std::move(hdrs));
 
+    const std::string req_path = path_f->get<std::string>();
     std::filesystem::path resolved;
     int path_status = 400;
-    if (!resolve_lora_path(deps_.canonical_lora_dir, path_f->get<std::string>(), resolved,
-                           path_status, err)) {
+    if (!resolve_lora_path(deps_.canonical_lora_dir, req_path, resolved, path_status, err)) {
         const RejectReason rr = path_status == 403   ? RejectReason::forbidden
                                 : path_status == 404 ? RejectReason::not_found
                                                      : RejectReason::bad_request;
@@ -656,29 +777,48 @@ HttpResponse Admin::handle_lora_load(const HttpRequest& req,
 
     const std::string adapter_id = id_f->get<std::string>();
     bool duplicate = false;
+    int revalidate_status = 0;
     const RouterResult r = deps_.router->mutate_loras(
-        model, [&](std::vector<LoraAdapterSpec>& loras) -> RouterResult {
+        model,
+        [&](std::vector<LoraAdapterSpec>& loras) -> RouterResult {
             for (const LoraAdapterSpec& existing : loras) {
                 if (existing.id == adapter_id) {
                     duplicate = true;
                     return {RouterError::busy, "duplicate adapter_id '" + adapter_id + "'"};
                 }
             }
+            if (loras.size() >= k_max_stacked_adapters) {
+                return {RouterError::unsupported,
+                        "maximum of 4 stacked LoRA adapters exceeded"};
+            }
+            std::filesystem::path rechecked;
+            int rstatus = 400;
+            std::string rerr;
+            if (!resolve_lora_path(deps_.canonical_lora_dir, req_path, rechecked, rstatus, rerr)) {
+                revalidate_status = rstatus;
+                return {RouterError::unsupported, std::move(rerr)};
+            }
             loras.push_back(LoraAdapterSpec{
                 .id = adapter_id,
-                .path = resolved,
+                .path = std::move(rechecked),
                 .strength = static_cast<float>(strength),
                 .mode = LoraMode::folded,
             });
             return {RouterError::none, {}};
-        });
+        },
+        cancel, timeout_s);
     if (!r.ok()) {
-        const int code = duplicate ? 409 : map_router_status(r.error);
-        const RejectReason rr = code == 409   ? RejectReason::conflict
+        const int code = revalidate_status > 0 ? revalidate_status
+                         : duplicate           ? 409
+                                               : map_router_status(r.error);
+        const RejectReason rr = code == 403   ? RejectReason::forbidden
+                                : code == 409 ? RejectReason::conflict
                                 : code == 404 ? RejectReason::unknown_model
+                                : code == 400 ? RejectReason::bad_request
                                 : code == 503 ? RejectReason::draining
                                               : RejectReason::internal_error;
-        return fail(code, r.detail, std::move(hdrs), rr);
+        return fail(code, sanitize_admin_router_detail(r, deps_.zdr, "LoRA load failed"),
+                    std::move(hdrs), rr);
     }
     return make_json_response(
         200, Json{{"status", "ok"}, {"model", model}, {"adapter_id", adapter_id}},
@@ -686,7 +826,8 @@ HttpResponse Admin::handle_lora_load(const HttpRequest& req,
 }
 
 HttpResponse Admin::handle_lora_unload(const HttpRequest& req,
-                                       std::vector<std::pair<std::string, std::string>> hdrs) {
+                                       std::vector<std::pair<std::string, std::string>> hdrs,
+                                       CancelToken cancel) {
     if (deps_.canonical_lora_dir.empty()) {
         return fail(403, "LoRA admin unloading is disabled (configure --lora-dir)", std::move(hdrs),
                     RejectReason::forbidden);
@@ -710,10 +851,13 @@ HttpResponse Admin::handle_lora_unload(const HttpRequest& req,
     if (!id_f || !id_f->is_string() || id_f->get<std::string>().empty()) {
         return fail(400, "'adapter_id' must be a non-empty string", std::move(hdrs));
     }
+    std::optional<double> timeout_s;
+    if (!parse_optional_timeout_s(body, timeout_s, err)) return fail(400, err, std::move(hdrs));
     const std::string adapter_id = id_f->get<std::string>();
     bool missing = false;
     const RouterResult r = deps_.router->mutate_loras(
-        model, [&](std::vector<LoraAdapterSpec>& loras) -> RouterResult {
+        model,
+        [&](std::vector<LoraAdapterSpec>& loras) -> RouterResult {
             const std::size_t before = loras.size();
             loras.erase(std::remove_if(loras.begin(), loras.end(),
                                        [&](const LoraAdapterSpec& l) { return l.id == adapter_id; }),
@@ -723,7 +867,8 @@ HttpResponse Admin::handle_lora_unload(const HttpRequest& req,
                 return {RouterError::unknown_model, "unknown adapter_id '" + adapter_id + "'"};
             }
             return {RouterError::none, {}};
-        });
+        },
+        cancel, timeout_s);
     if (!r.ok()) {
         const int code = missing ? 404 : map_router_status(r.error);
         const RejectReason rr = missing       ? RejectReason::not_found
@@ -731,7 +876,8 @@ HttpResponse Admin::handle_lora_unload(const HttpRequest& req,
                                 : code == 404 ? RejectReason::unknown_model
                                 : code == 503 ? RejectReason::draining
                                               : RejectReason::internal_error;
-        return fail(code, r.detail, std::move(hdrs), rr);
+        return fail(code, sanitize_admin_router_detail(r, deps_.zdr, "LoRA unload failed"),
+                    std::move(hdrs), rr);
     }
     return make_json_response(
         200, Json{{"status", "ok"}, {"model", model}, {"adapter_id", adapter_id}},
@@ -740,7 +886,7 @@ HttpResponse Admin::handle_lora_unload(const HttpRequest& req,
 
 HttpResponse Admin::handle_requests_list(std::vector<std::pair<std::string, std::string>> hdrs) {
     Json arr = Json::array();
-    for (const JobSnapshot& s : deps_.router->in_flight_requests()) {
+    auto append_snap = [&](const JobSnapshot& s) {
         const std::string proto =
             deps_.protocol_for_job ? deps_.protocol_for_job(s.job_id) : std::string();
         arr.push_back(Json{
@@ -760,13 +906,21 @@ HttpResponse Admin::handle_requests_list(std::vector<std::pair<std::string, std:
             {"tok_s", s.tok_s},
             {"cancel_requested", s.cancel_requested},
         });
+    };
+    for (const JobSnapshot& s : deps_.router->in_flight_requests()) append_snap(s);
+    if (deps_.extra_in_flight_requests) {
+        for (const JobSnapshot& s : deps_.extra_in_flight_requests()) append_snap(s);
     }
     return make_json_response(200, Json{{"requests", std::move(arr)}}, std::move(hdrs));
 }
 
 HttpResponse Admin::handle_request_cancel(std::string_view id,
                                           std::vector<std::pair<std::string, std::string>> hdrs) {
-    if (!deps_.router->cancel_request(id, CancelReason::admin_cancel)) {
+    bool cancelled = deps_.router->cancel_request(id, CancelReason::admin_cancel);
+    if (!cancelled && deps_.cancel_extra_request) {
+        cancelled = deps_.cancel_extra_request(id, CancelReason::admin_cancel);
+    }
+    if (!cancelled) {
         return fail(404, "request not found: " + std::string(id), std::move(hdrs),
                     RejectReason::not_found);
     }

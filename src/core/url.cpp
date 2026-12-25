@@ -31,6 +31,13 @@ constexpr std::size_t k_max_chunk_line_bytes = 4096;
 constexpr std::size_t k_io_chunk_bytes = 16384;
 constexpr std::size_t k_max_initial_reserve_bytes = 256u * 1024u;
 constexpr int k_cancel_poll_slice_ms = 50;
+constexpr int k_connect_cancel_initial_slice_ms = 200;
+constexpr int k_connect_cancel_max_slice_ms = 1000;
+
+bool is_timeout_error_msg(std::string_view msg) noexcept {
+    return msg == "tls: read timed out" || msg == "tls: write timed out" ||
+           msg == "os::connect_tcp_ip: connect timed out" || msg == "os::connect_tcp_ip: timed out";
+}
 
 bool has_uri_scheme(std::string_view s) noexcept {
     const std::size_t colon = s.find(':');
@@ -323,6 +330,14 @@ struct Connection {
 
     void write_all(std::span<const std::byte> data, Clock::time_point deadline) {
         if (use_tls) {
+            if (cancel.reason != nullptr) {
+                if (!wait_socket_cancellable(fd, false, true, deadline, cancel)) {
+                    throw std::runtime_error("url: write timed out");
+                }
+                const int rem = deadline_remaining_ms(deadline, cancel);
+                tls.write_all(data, std::min(rem, k_connect_cancel_max_slice_ms));
+                return;
+            }
             tls.write_all(data, deadline_remaining_ms(deadline, cancel));
             return;
         }
@@ -344,7 +359,20 @@ struct Connection {
     }
 
     int64_t read_some(std::span<std::byte> dst, Clock::time_point deadline) {
-        if (use_tls) return tls.read_some(dst, deadline_remaining_ms(deadline, cancel));
+        if (use_tls) {
+            for (;;) {
+                const int rem = deadline_remaining_ms(deadline, cancel);
+                if (cancel.reason == nullptr) return tls.read_some(dst, rem);
+                const int slice = std::min(rem, k_cancel_poll_slice_ms);
+                try {
+                    return tls.read_some(dst, slice);
+                } catch (const std::runtime_error& e) {
+                    if (std::string_view(e.what()) != "tls: read timed out") throw;
+                    if (cancel.is_requested()) throw std::runtime_error("url: request cancelled");
+                    if (Clock::now() >= deadline) throw std::runtime_error("url: read timed out");
+                }
+            }
+        }
         for (;;) {
             if (cancel.is_requested()) throw std::runtime_error("url: request cancelled");
             bool would_block = false;
@@ -558,20 +586,34 @@ Connection open_pinned_connection(const ParsedUrl& target, const std::vector<std
     const bool is_ip_host = os::parse_ip_literal(target.host).has_value();
     std::string last_err = "url: connection failed";
     for (const std::string& ip : pinned_ips) {
-        if (cancel.is_requested()) throw std::runtime_error("url: request cancelled");
-        try {
-            Connection conn;
-            conn.cancel = cancel;
-            conn.fd = os::connect_tcp_ip(ip, target.port, deadline_remaining_ms(deadline, cancel));
-            if (target.scheme == "https") {
-                conn.use_tls = true;
-                conn.tls = os::TlsStream::connect(conn.fd, target.host, is_ip_host,
-                                                  deadline_remaining_ms(deadline, cancel));
+        int slice_ms = k_connect_cancel_initial_slice_ms;
+        for (;;) {
+            if (cancel.is_requested()) throw std::runtime_error("url: request cancelled");
+            try {
+                Connection conn;
+                conn.cancel = cancel;
+                const int tcp_rem = deadline_remaining_ms(deadline, cancel);
+                const int tcp_slice =
+                    cancel.reason != nullptr ? std::min(tcp_rem, slice_ms) : tcp_rem;
+                conn.fd = os::connect_tcp_ip(ip, target.port, tcp_slice);
+                if (target.scheme == "https") {
+                    conn.use_tls = true;
+                    const int tls_rem = deadline_remaining_ms(deadline, cancel);
+                    const int tls_slice =
+                        cancel.reason != nullptr ? std::min(tls_rem, slice_ms) : tls_rem;
+                    conn.tls = os::TlsStream::connect(conn.fd, target.host, is_ip_host, tls_slice);
+                }
+                return conn;
+            } catch (const std::exception& e) {
+                last_err = e.what();
+                if (cancel.is_requested()) throw std::runtime_error("url: request cancelled");
+                if (Clock::now() >= deadline) throw;
+                if (cancel.reason != nullptr && is_timeout_error_msg(last_err)) {
+                    slice_ms = std::min(slice_ms * 2, k_connect_cancel_max_slice_ms);
+                    continue;
+                }
+                break;
             }
-            return conn;
-        } catch (const std::exception& e) {
-            last_err = e.what();
-            if (cancel.is_requested() || Clock::now() >= deadline) throw;
         }
     }
     throw std::runtime_error(last_err);

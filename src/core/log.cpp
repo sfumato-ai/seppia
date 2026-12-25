@@ -40,6 +40,8 @@ struct SinkState {
     std::mutex mu;
     Sink sink;
     EntrySink entry_sink;
+    uint64_t next_entry_sink_id = 1;
+    std::vector<std::pair<EntrySinkId, EntrySink>> entry_sinks;
     std::atomic<bool> echo{true};
     std::atomic<uint8_t> fmt{static_cast<uint8_t>(Format::text)};
     std::atomic<bool> zdr{false};
@@ -156,14 +158,27 @@ Entry make_entry(std::string_view level, std::string_view message) {
         st.entries.push_back(entry);
     }
     EntrySink esink;
+    std::vector<EntrySink> extra_sinks;
     {
         auto& sst = sink_state();
         std::lock_guard lk(sst.mu);
         esink = sst.entry_sink;
+        if (!sst.entry_sinks.empty()) {
+            extra_sinks.reserve(sst.entry_sinks.size());
+            for (const auto& [_, fn] : sst.entry_sinks) {
+                if (fn) extra_sinks.push_back(fn);
+            }
+        }
     }
     if (esink) {
         try {
             esink(entry);
+        } catch (...) {
+        }
+    }
+    for (const auto& fn : extra_sinks) {
+        try {
+            fn(entry);
         } catch (...) {
         }
     }
@@ -251,6 +266,25 @@ void set_entry_sink(EntrySink sink) {
     auto& st = sink_state();
     std::lock_guard<std::mutex> lk(st.mu);
     st.entry_sink = std::move(sink);
+}
+
+EntrySinkId add_entry_sink(EntrySink sink) {
+    if (!sink) return 0;
+    auto& st = sink_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    const EntrySinkId id = st.next_entry_sink_id++;
+    st.entry_sinks.emplace_back(id, std::move(sink));
+    return id;
+}
+
+void remove_entry_sink(EntrySinkId id) noexcept {
+    if (id == 0) return;
+    auto& st = sink_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.entry_sinks.erase(
+        std::remove_if(st.entry_sinks.begin(), st.entry_sinks.end(),
+                       [id](const auto& kv) { return kv.first == id; }),
+        st.entry_sinks.end());
 }
 
 void set_console_echo(bool enabled) { sink_state().echo.store(enabled, std::memory_order_release); }
