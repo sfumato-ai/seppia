@@ -44,6 +44,7 @@ class LogitsSession {
                                                            int rounds = 2);
 
   private:
+    int device_index_ = 0;
     std::unique_ptr<models::ModelRuntime> runtime_;
     bool batch_verify_enabled_ = false;
     int batch_max_slots_ = 1;

@@ -213,9 +213,18 @@ class CudaDisk final : public Store {
         if (total_bytes == 0) {
             return inner_->park_bytes(std::move(entry), {}, protected_id);
         }
+        struct StreamDrainGuard {
+            Stream stream = nullptr;
+            bool armed = true;
+            ~StreamDrainGuard() noexcept {
+                if (armed) cuda::drain_teardown(stream);
+            }
+        };
         if (auto pinned = cuda::try_pin(total_bytes)) {
+            StreamDrainGuard drain{stream, true};
             copy_spans_d2h(pinned->data(), src, stream);
             cuda::sync_download(stream);
+            drain.armed = false;
             return inner_->park_bytes(std::move(entry),
                                       std::span<const std::byte>(pinned->data(), total_bytes),
                                       protected_id);
@@ -225,8 +234,10 @@ class CudaDisk final : public Store {
             copy_spans_staged<true>(host.data(), src, stage, stream);
         } else {
             perf::state().note("tier_disk_pageable_d2h", "disk KV park copies via pageable host buffer");
+            StreamDrainGuard drain{stream, true};
             copy_spans_d2h(host.data(), src, stream);
             cuda::sync_download(stream);
+            drain.armed = false;
         }
         return inner_->park_bytes(std::move(entry), host, protected_id);
     }
@@ -238,24 +249,42 @@ class CudaDisk final : public Store {
         if (dst_bytes != m->payload_bytes) {
             throw std::invalid_argument("tier::CudaDisk::restore: dst bytes mismatch payload_bytes");
         }
+        auto restore_bytes_toctou_safe = [&](std::span<std::byte> buf) -> bool {
+            try {
+                return inner_->restore_bytes(id, buf);
+            } catch (const std::invalid_argument&) {
+                return false;
+            }
+        };
         if (dst_bytes == 0) {
-            return inner_->restore_bytes(id, {});
+            return restore_bytes_toctou_safe({});
         }
+        struct StreamDrainGuard {
+            Stream stream = nullptr;
+            bool armed = true;
+            ~StreamDrainGuard() noexcept {
+                if (armed) cuda::drain_teardown(stream);
+            }
+        };
         if (auto pinned = cuda::try_pin(dst_bytes)) {
             const std::span<std::byte> buf(pinned->data(), dst_bytes);
-            if (!inner_->restore_bytes(id, buf)) return false;
+            if (!restore_bytes_toctou_safe(buf)) return false;
+            StreamDrainGuard drain{stream, true};
             copy_spans_h2d(buf.data(), dst, stream);
             cuda::sync_setup(stream);
+            drain.armed = false;
             return true;
         }
         std::vector<std::byte> host(dst_bytes);
-        if (!inner_->restore_bytes(id, host)) return false;
+        if (!restore_bytes_toctou_safe(host)) return false;
         if (auto stage = try_pin_stage_ring(dst_bytes, platform_pin_budget_bytes_)) {
             copy_spans_staged<false>(host.data(), dst, stage, stream);
         } else {
             perf::state().note("tier_disk_pageable_h2d", "disk KV restore copies via pageable host buffer");
+            StreamDrainGuard drain{stream, true};
             copy_spans_h2d(host.data(), dst, stream);
             cuda::sync_setup(stream);
+            drain.armed = false;
         }
         return true;
     }

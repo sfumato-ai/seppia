@@ -126,9 +126,20 @@ int KvPool::evict_cached_above(int page_limit) {
         for (int32_t nid = 1; nid < static_cast<int32_t>(nodes_.size()); ++nid) {
             const RadixNode& leaf = nodes_[static_cast<std::size_t>(nid)];
             if (!leaf.is_alive || leaf.child_count > 0 || leaf.self_pin_count > 0) continue;
+            if (node_has_active_pinned_seal_checkpoint_locked(nid)) continue;
+            if (leaf.checkpoint_slot >= 0 &&
+                is_checkpoint_pinned_by_active_slot_locked(leaf.checkpoint_slot)) {
+                continue;
+            }
             bool blocks = false;
             for (int32_t cur = nid; cur > 0; cur = nodes_[static_cast<std::size_t>(cur)].parent) {
-                if (nodes_[static_cast<std::size_t>(cur)].self_pin_count > 0) break;
+                const RadixNode& cur_node = nodes_[static_cast<std::size_t>(cur)];
+                if (cur_node.self_pin_count > 0 ||
+                    node_has_active_pinned_seal_checkpoint_locked(cur) ||
+                    (cur_node.checkpoint_slot >= 0 &&
+                     is_checkpoint_pinned_by_active_slot_locked(cur_node.checkpoint_slot))) {
+                    break;
+                }
                 if (node_has_high(cur)) {
                     blocks = true;
                     break;
@@ -141,6 +152,7 @@ int KvPool::evict_cached_above(int page_limit) {
             progressed = true;
         }
     }
+    if (evicted_pages > 0) compact_evict_heap_locked();
     return evicted_pages;
 }
 
@@ -160,6 +172,7 @@ int KvPool::shrink_mapped(int desired_mapped_pages) {
     }
     mapped_pages_ = actual;
     rebuild_free_heap_locked();
+    compact_evict_heap_locked();
     return mapped_pages_;
 }
 

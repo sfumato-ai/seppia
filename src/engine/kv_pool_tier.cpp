@@ -85,6 +85,7 @@ bool KvPool::attach_tier_entry(std::span<const int32_t> prefix_tokens,
     if (tier_store_id == 0) return false;
     std::lock_guard lock(mu_);
     if (cfg_.isolation == tier::CacheIsolation::off) return false;
+    if (detached_tier_ids_.contains(tier_store_id)) return false;
     const int32_t aligned_tokens =
         align_down_tokens(static_cast<int32_t>(prefix_tokens.size()), cfg_.min_prefix_align_tokens);
     if (aligned_tokens <= 0) return false;
@@ -106,6 +107,9 @@ bool KvPool::attach_tier_entry(std::span<const int32_t> prefix_tokens,
             tier_nodes_[static_cast<std::size_t>(prev_nid)].tier_store_id == tier_store_id) {
             tier_nodes_[static_cast<std::size_t>(prev_nid)].tier_store_id = 0;
             prune_tier_node_locked(prev_nid);
+        }
+        for (RadixNode& node : nodes_) {
+            if (node.is_alive && node.tier_store_id == tier_store_id) node.tier_store_id = 0;
         }
     }
 
@@ -151,7 +155,17 @@ bool KvPool::attach_tier_entry(std::span<const int32_t> prefix_tokens,
     }
     TierNode& leaf = tier_nodes_[static_cast<std::size_t>(cur)];
     if (leaf.tier_store_id != 0 && leaf.tier_store_id != tier_store_id) {
-        tier_store_index_.erase(leaf.tier_store_id);
+        constexpr uint64_t k_spill_bit = uint64_t{1} << 63;
+        const bool same_tier =
+            ((leaf.tier_store_id & k_spill_bit) == (tier_store_id & k_spill_bit));
+        if (same_tier && (tier_store_id & ~k_spill_bit) < (leaf.tier_store_id & ~k_spill_bit)) {
+            return false;
+        }
+        const uint64_t old_id = leaf.tier_store_id;
+        tier_store_index_.erase(old_id);
+        for (RadixNode& node : nodes_) {
+            if (node.is_alive && node.tier_store_id == old_id) node.tier_store_id = 0;
+        }
     }
     leaf.tier_store_id = tier_store_id;
     tier_store_index_[tier_store_id] = cur;
@@ -229,6 +243,13 @@ int32_t KvPool::find_checkpoint_slot(std::span<const int32_t> prefix_tokens,
 void KvPool::detach_tier_entry(uint64_t tier_store_id) {
     if (tier_store_id == 0) return;
     std::lock_guard lock(mu_);
+    if (detached_tier_ids_.insert(tier_store_id).second) {
+        detached_tier_ring_.push_back(tier_store_id);
+        while (detached_tier_ring_.size() > k_max_detached_tier_ids) {
+            detached_tier_ids_.erase(detached_tier_ring_.front());
+            detached_tier_ring_.pop_front();
+        }
+    }
     for (RadixNode& node : nodes_) {
         if (node.is_alive && node.tier_store_id == tier_store_id) node.tier_store_id = 0;
     }
@@ -253,6 +274,8 @@ void KvPool::clear_tier_entries() {
     tier_nodes_.clear();
     free_tier_nodes_.clear();
     tier_store_index_.clear();
+    detached_tier_ids_.clear();
+    detached_tier_ring_.clear();
     tier_nodes_.emplace_back();
     tier_nodes_[0].is_alive = true;
 }

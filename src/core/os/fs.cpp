@@ -234,11 +234,23 @@ std::string read_text(const fs::path& path) { return read_stream<std::string>(pa
 
 std::FILE* open_file_write(const fs::path& path, bool exclusive) noexcept {
 #ifdef _WIN32
-    if (!exclusive) return ::_wfopen(path.c_str(), L"wb");
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (!exclusive) {
+        const DWORD attrs = GetFileAttributesW(path.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            return nullptr;
+        }
+    }
+    const DWORD disp = exclusive ? CREATE_NEW : CREATE_ALWAYS;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+                           nullptr, disp, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                           nullptr);
     if (h == INVALID_HANDLE_VALUE) return nullptr;
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(h, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        (void)CloseHandle(h);
+        return nullptr;
+    }
     const int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(h), 0);
     if (fd < 0) {
         (void)CloseHandle(h);
@@ -253,7 +265,10 @@ std::FILE* open_file_write(const fs::path& path, bool exclusive) noexcept {
 #else
     const int flags =
         O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | (exclusive ? O_EXCL : O_TRUNC);
-    const int fd = ::open(path.c_str(), flags, 0600);
+    int fd = -1;
+    do {
+        fd = ::open(path.c_str(), flags, 0600);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) return nullptr;
     std::FILE* fp = ::fdopen(fd, "wb");
     if (!fp) {
@@ -297,7 +312,12 @@ void sync_file(std::FILE* fp, const fs::path& path) {
     if (fd < 0 || ::_commit(fd) != 0) throw std::runtime_error(path_utf8(path) + ": _commit failed");
 #else
     const int fd = ::fileno(fp);
-    if (fd < 0 || ::fsync(fd) != 0) throw std::runtime_error(path_utf8(path) + ": fsync failed");
+    if (fd < 0) throw std::runtime_error(path_utf8(path) + ": fsync failed");
+    for (;;) {
+        if (::fsync(fd) == 0) break;
+        if (errno == EINTR) continue;
+        throw std::runtime_error(path_utf8(path) + ": fsync failed");
+    }
 #endif
 }
 
@@ -313,7 +333,10 @@ FileHandle open_readonly(const fs::path& path) {
     }
     return reinterpret_cast<FileHandle>(h);
 #else
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = -1;
+    do {
+        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         throw std::runtime_error("os::open_readonly: cannot open " + path_utf8(path) + ": " +
                                  std::generic_category().message(errno));
@@ -424,7 +447,9 @@ void atomic_replace(const fs::path& tmp, const fs::path& final_path,
         const std::size_t name_bytes = dst.size() * sizeof(wchar_t);
         const std::size_t buf_bytes =
             offsetof(FILE_RENAME_INFO, FileName) + name_bytes + sizeof(wchar_t);
-        std::vector<std::byte> buf(buf_bytes, std::byte{0});
+        const std::size_t words =
+            (buf_bytes + sizeof(std::uintptr_t) - 1) / sizeof(std::uintptr_t);
+        std::vector<std::uintptr_t> buf(words, 0);
         HANDLE h = ::CreateFileW(tmp.c_str(), DELETE,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
@@ -435,7 +460,7 @@ void atomic_replace(const fs::path& tmp, const fs::path& final_path,
         info->FileNameLength = static_cast<DWORD>(name_bytes);
         std::memcpy(info->FileName, dst.data(), name_bytes);
         const BOOL ok = ::SetFileInformationByHandle(h, FileRenameInfoEx, info,
-                                                     static_cast<DWORD>(buf.size()));
+                                                     static_cast<DWORD>(buf_bytes));
         (void)::CloseHandle(h);
         return ok != 0;
     };
@@ -467,6 +492,16 @@ void atomic_replace(const fs::path& tmp, const fs::path& final_path,
     std::error_code ec;
     fs::rename(tmp, final_path, ec);
     if (ec) throw std::runtime_error(path_utf8(tmp) + ": rename failed: " + ec.message());
+    const fs::path parent = final_path.has_parent_path() ? final_path.parent_path() : fs::path(".");
+    int dir_fd = -1;
+    do {
+        dir_fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } while (dir_fd < 0 && errno == EINTR);
+    if (dir_fd >= 0) {
+        while (::fsync(dir_fd) != 0 && errno == EINTR) {
+        }
+        (void)::close(dir_fd);
+    }
 #endif
 }
 
@@ -535,7 +570,7 @@ std::optional<DirLock> DirLock::acquire(const fs::path& dir, bool blocking) {
 #ifdef _WIN32
     const fs::path lock_path = dir / ".seppia.lock";
     HANDLE h = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                            OPEN_ALWAYS, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         throw std::runtime_error("os::DirLock: CreateFileW failed for " + path_utf8(lock_path) +
@@ -553,7 +588,10 @@ std::optional<DirLock> DirLock::acquire(const fs::path& dir, bool blocking) {
     throw std::runtime_error("os::DirLock: LockFileEx failed for " + path_utf8(lock_path) +
                              " (win32 error " + std::to_string(err) + ")");
 #else
-    const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int fd = -1;
+    do {
+        fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         throw std::runtime_error("os::DirLock: cannot open directory " + path_utf8(dir) + ": " +
                                  std::generic_category().message(errno));

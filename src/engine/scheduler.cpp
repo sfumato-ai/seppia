@@ -35,6 +35,25 @@ JobSpec make_simple_spec(std::vector<int32_t>&& prompt_ids, int max_new_tokens,
     return spec;
 }
 
+void invoke_wake_noexcept(const std::function<void()>& cb) noexcept {
+    if (!cb) return;
+    try {
+        cb();
+    } catch (const std::exception& e) {
+        try {
+            if (!log::is_zdr()) {
+                log::warn(std::string("scheduler wake callback threw: ") + e.what());
+            }
+        } catch (...) {
+        }
+    } catch (...) {
+        try {
+            if (!log::is_zdr()) log::warn("scheduler wake callback threw: unknown exception");
+        } catch (...) {
+        }
+    }
+}
+
 }  // namespace
 
 Job::Job(JobSpec spec)
@@ -63,18 +82,32 @@ void Job::set_wake_callback(std::function<void()> cb) {
     std::function<void()> fire_cb;
     {
         std::lock_guard lock(mu_);
-        wake_cb_ = std::move(cb);
-        should_fire = wake_cb_ && (!tokens_.empty() || !logprobs_.empty() || failure_.has_value() ||
-                                   end_ || finished_ ||
-                                   prefill_done_.load(std::memory_order_acquire));
-        if (should_fire) fire_cb = wake_cb_;
+        if (finished_) {
+            should_fire = static_cast<bool>(cb);
+            fire_cb = std::move(cb);
+            wake_cb_ = {};
+        } else {
+            wake_cb_ = std::move(cb);
+            should_fire = wake_cb_ && (!tokens_.empty() || !logprobs_.empty() ||
+                                       failure_.has_value() || end_ ||
+                                       prefill_done_.load(std::memory_order_acquire));
+            if (should_fire) fire_cb = wake_cb_;
+        }
     }
-    if (should_fire && fire_cb) fire_cb();
+    if (should_fire) invoke_wake_noexcept(fire_cb);
 }
 
 void Job::set_completion_sentinel(std::shared_ptr<void> sentinel) {
-    std::lock_guard lock(mu_);
-    completion_sentinel_ = std::move(sentinel);
+    std::shared_ptr<void> drop;
+    {
+        std::lock_guard lock(mu_);
+        if (finished_) {
+            drop = std::move(sentinel);
+        } else {
+            drop = std::exchange(completion_sentinel_, std::move(sentinel));
+        }
+    }
+    drop.reset();
 }
 
 void Job::release_completion_sentinel() noexcept {
@@ -165,7 +198,7 @@ void Job::record_prefill(int reused, int created) {
         cb = wake_cb_;
     }
     cv_.notify_all();
-    if (cb) cb();
+    invoke_wake_noexcept(cb);
 }
 
 void Job::record_generated(int count) noexcept {
@@ -207,7 +240,7 @@ bool Job::push_bounded(std::span<const int32_t> tokens, std::span<TokenLogprob> 
         cb = wake_cb_;
     }
     cv_.notify_all();
-    if (cb) cb();
+    invoke_wake_noexcept(cb);
     return !overflow;
 }
 
@@ -220,7 +253,7 @@ void Job::fail(std::string message, int status) {
         cb = wake_cb_;
     }
     cv_.notify_all();
-    if (cb) cb();
+    invoke_wake_noexcept(cb);
 }
 
 void Job::finish() {
@@ -229,10 +262,10 @@ void Job::finish() {
         std::lock_guard lock(mu_);
         end_ = true;
         finished_ = true;
-        cb = wake_cb_;
+        cb = std::move(wake_cb_);
     }
     cv_.notify_all();
-    if (cb) cb();
+    invoke_wake_noexcept(cb);
 }
 
 JobSnapshot Job::snapshot(bool is_active, Clock::time_point now) const {
@@ -280,8 +313,13 @@ Scheduler::Scheduler(Engine& engine, std::vector<int32_t> stop_ids, int max_queu
       max_slots_(std::clamp(engine.max_batch_slots(), 1, 64)),
       max_queue_(std::max(0, max_queue)) {
     workers_.reserve(static_cast<std::size_t>(max_slots_));
-    for (int i = 0; i < max_slots_; ++i) {
-        workers_.emplace_back([this] { worker_loop(); });
+    try {
+        for (int i = 0; i < max_slots_; ++i) {
+            workers_.emplace_back([this] { worker_loop(); });
+        }
+    } catch (...) {
+        close();
+        throw;
     }
 }
 
@@ -356,7 +394,10 @@ bool Scheduler::cancel_by_id(std::string_view id, CancelReason reason) {
     }
     if (removed_queued) {
         removed_queued->cancel(reason);
-        removed_queued->fail("request cancelled by admin");
+        try {
+            removed_queued->fail("request cancelled by admin");
+        } catch (...) {
+        }
         removed_queued->finish();
         removed_queued->release_completion_sentinel();
         return true;
@@ -410,7 +451,10 @@ void Scheduler::close() {
     }
     for (auto& job : drained) {
         job->cancel(CancelReason::shutdown);
-        job->fail("server shutting down");
+        try {
+            job->fail("server shutting down");
+        } catch (...) {
+        }
         job->finish();
         job->release_completion_sentinel();
     }
@@ -436,24 +480,26 @@ void Scheduler::worker_loop() {
             try {
                 run_job(*job);
             } catch (const std::exception& e) {
-                log::error(std::string("scheduler worker exception: ") + e.what());
+                if (!log::is_zdr()) {
+                    log::error(std::string("scheduler worker exception: ") + e.what());
+                }
                 job->fail(std::string("generation failed: ") + e.what());
             } catch (...) {
-                log::error("scheduler worker exception: unknown");
+                if (!log::is_zdr()) log::error("scheduler worker exception: unknown");
                 job->fail("generation failed: unknown exception");
             }
-            job->finish();
             {
                 std::lock_guard lock(mu_);
                 auto it = std::find(active_.begin(), active_.end(), job);
                 if (it != active_.end()) active_.erase(it);
             }
+            job->finish();
             job->release_completion_sentinel();
         }
     } catch (const std::exception& e) {
-        log::error(std::string("scheduler fatal worker error: ") + e.what());
+        if (!log::is_zdr()) log::error(std::string("scheduler fatal worker error: ") + e.what());
     } catch (...) {
-        log::error("scheduler fatal worker error: unknown");
+        if (!log::is_zdr()) log::error("scheduler fatal worker error: unknown");
     }
 }
 

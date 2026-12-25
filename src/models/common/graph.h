@@ -176,11 +176,12 @@ GraphCaptureResult prepare_graph(GraphCache<Key, Payload, MaxEntries>& cache, co
         }
     }
 
-    auto* slot = cache.vacancy();
+    GraphCacheEntry<Key, Payload>* slot = nullptr;
     GraphCacheEntry<Key, Payload> next{.key = key, .graph = {},
                                        .is_required = mode != GraphUse::replay,
                                        .direct_experts = cache.direct_experts};
     try {
+        slot = cache.vacancy();
         next.graph.capture(stream, std::forward<RunFn>(run_capture));
         if constexpr (!std::is_same_v<MakePayload, std::nullptr_t>) next.payload = make_payload();
         next.graph.instantiate(stream);
@@ -194,14 +195,17 @@ GraphCaptureResult prepare_graph(GraphCache<Key, Payload, MaxEntries>& cache, co
             next.graph.reset();
             return {GraphReplay::fallback, cudaGetErrorName(cudaErrorStreamCaptureUnsupported)};
         }
-    } catch (const admission::Exhausted&) {
+    } catch (const admission::Exhausted& error) {
         if constexpr (mode != GraphUse::replay) {
             throw;
         } else {
             if (cache.preparing) throw;
             next.graph.reset();
             cuda::trim_graph_mem_pool(stream);
-            return {GraphReplay::fallback, "vram_pressure"};
+            return {GraphReplay::fallback,
+                    error.resource.kind == admission::ResourceKind::graph_keys
+                        ? "graph_cache_full"
+                        : "vram_pressure"};
         }
     }
 
@@ -210,6 +214,7 @@ GraphCaptureResult prepare_graph(GraphCache<Key, Payload, MaxEntries>& cache, co
         perf::state().note("step_graph_lru_evict",
                            "step graph cache full; evicting least-recently-used graph");
         slot->graph.release();
+        cuda::trim_graph_mem_pool(stream);
         *slot = std::move(next);
     } else {
         slot = &cache.entries.emplace_back(std::move(next));

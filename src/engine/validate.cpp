@@ -25,8 +25,9 @@ constexpr int k_validate_batch_verify_rows = 20;
 
 }  // namespace
 
-LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape) {
-    CUDA_CHECK(cudaSetDevice(options.device_index));
+LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape)
+    : device_index_(options.device_index) {
+    cuda::DeviceGuard dev_guard(device_index_);
 
     Options plan_opts = options;
     plan_opts.use_pruned_unembed = false;
@@ -89,7 +90,11 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape) {
 }
 
 LogitsSession::~LogitsSession() noexcept {
-    if (runtime_) cuda::drain_teardown(runtime_->stream());
+    cuda::NothrowDeviceGuard dev_guard(device_index_);
+    if (runtime_) {
+        cuda::drain_teardown(runtime_->stream());
+        runtime_.reset();
+    }
 }
 
 int LogitsSession::max_ctx_tokens() const noexcept { return runtime_->max_ctx_tokens(); }
@@ -112,6 +117,8 @@ std::vector<float> LogitsSession::prefill_logits(std::span<const int32_t> ids) {
         throw std::invalid_argument(
             "validate::LogitsSession::prefill_logits: prompt exceeds max_ctx_tokens");
     }
+    cuda::DeviceGuard dev_guard(device_index_);
+    slot0_pages_.clear();
     runtime_->reset_state();
     models::PrefillRequest req{
         .tokens = ids,
@@ -123,10 +130,14 @@ std::vector<float> LogitsSession::prefill_logits(std::span<const int32_t> ids) {
     if (kv_resident_active_) {
         const int num_pages =
             std::max(1, (static_cast<int>(ids.size()) + page_tokens_ - 1) / page_tokens_);
-        (void)runtime_->grow_kv_pages(num_pages);
-        slot0_pages_.resize(static_cast<std::size_t>(num_pages));
-        for (int p = 0; p < num_pages; ++p) slot0_pages_[static_cast<std::size_t>(p)] = p;
-        runtime_->set_slot_pages(0, slot0_pages_);
+        if (runtime_->grow_kv_pages(num_pages) < num_pages) {
+            throw std::runtime_error(
+                "validate::LogitsSession::prefill_logits: insufficient KV pages");
+        }
+        std::vector<int32_t> pages(static_cast<std::size_t>(num_pages));
+        for (int p = 0; p < num_pages; ++p) pages[static_cast<std::size_t>(p)] = p;
+        runtime_->set_slot_pages(0, pages);
+        slot0_pages_ = std::move(pages);
         req.slot_id = 0;
         req.page_ids = slot0_pages_;
         req.total_seq_tokens = static_cast<int>(ids.size());
@@ -142,13 +153,18 @@ std::vector<float> LogitsSession::decode_logits(int32_t token, int pos) {
     if (pos < 0 || pos >= runtime_->max_ctx_tokens()) {
         throw std::invalid_argument("validate::LogitsSession::decode_logits: pos out of range");
     }
+    cuda::DeviceGuard dev_guard(device_index_);
     if (kv_resident_active_) {
         const int need_pages = std::max(1, (pos + 1 + page_tokens_ - 1) / page_tokens_);
         if (need_pages > static_cast<int>(slot0_pages_.size())) {
-            (void)runtime_->grow_kv_pages(need_pages);
-            slot0_pages_.resize(static_cast<std::size_t>(need_pages));
-            for (int p = 0; p < need_pages; ++p) slot0_pages_[static_cast<std::size_t>(p)] = p;
-            runtime_->set_slot_pages(0, slot0_pages_);
+            if (runtime_->grow_kv_pages(need_pages) < need_pages) {
+                throw std::runtime_error(
+                    "validate::LogitsSession::decode_logits: insufficient KV pages");
+            }
+            std::vector<int32_t> pages(static_cast<std::size_t>(need_pages));
+            for (int p = 0; p < need_pages; ++p) pages[static_cast<std::size_t>(p)] = p;
+            runtime_->set_slot_pages(0, pages);
+            slot0_pages_ = std::move(pages);
         }
         models::SlotInput slot_in{};
         slot_in.slot_id = 0;
@@ -196,6 +212,8 @@ std::vector<std::vector<float>> LogitsSession::verify_width_logits(
         throw std::invalid_argument(
             "validate::LogitsSession::verify_width_logits: sequence exceeds max_ctx_tokens");
     }
+    cuda::DeviceGuard dev_guard(device_index_);
+    slot0_pages_.clear();
     runtime_->reset_state();
     const models::PrefillRequest pre_req{
         .tokens = prompt,
@@ -250,14 +268,26 @@ std::vector<BatchVerifyRow> LogitsSession::verify_batch_rounds_logits(
     }
     const int prompt_len = static_cast<int>(prompt.size());
     const int decode_len = static_cast<int>(decode_tokens.size());
-    const int max_seq = prompt_len + rounds * rows_per_slot;
+    const int64_t max_seq_i64 =
+        static_cast<int64_t>(prompt_len) +
+        static_cast<int64_t>(rounds) * static_cast<int64_t>(rows_per_slot);
+    if (max_seq_i64 > runtime_->max_ctx_tokens()) {
+        throw std::invalid_argument(
+            "validate::LogitsSession::verify_batch_rounds_logits: sequence exceeds max_ctx_tokens");
+    }
+    const int max_seq = static_cast<int>(max_seq_i64);
     const int pages_per_slot = (max_seq + page_tokens_ - 1) / page_tokens_ + 1;
     const int total_pages = slots * pages_per_slot;
     if (total_pages > reserved_kv_pages_) {
         throw std::runtime_error(
             "validate::LogitsSession::verify_batch_rounds_logits: insufficient KV pages for batch");
     }
-    (void)runtime_->grow_kv_pages(total_pages);
+    cuda::DeviceGuard dev_guard(device_index_);
+    slot0_pages_.clear();
+    if (runtime_->grow_kv_pages(total_pages) < total_pages) {
+        throw std::runtime_error(
+            "validate::LogitsSession::verify_batch_rounds_logits: insufficient KV pages for batch");
+    }
 
     std::vector<std::vector<int32_t>> slot_pages(static_cast<std::size_t>(slots));
     for (int b = 0; b < slots; ++b) {

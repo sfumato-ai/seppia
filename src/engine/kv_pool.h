@@ -8,12 +8,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <optional>
 #include <queue>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace seppia {
@@ -249,11 +251,14 @@ class KvPool {
 
     KvPoolStats stats() const;
     std::vector<int32_t> take_freed_pages();
+    std::size_t evict_heap_size() const;
+    std::size_t freed_pages_size() const;
     const KvPoolConfig& config() const noexcept { return cfg_; }
     void verify_invariants() const;
 
   private:
     static constexpr int32_t k_invalid_node = -1;
+    static constexpr std::size_t k_max_detached_tier_ids = 4096;
 
     struct PageSlot {
         int32_t refcount = 0;
@@ -261,6 +266,7 @@ class KvPool {
         int32_t checkpoint_slot = -1;
         uint64_t epoch = 0;
         bool is_in_free_heap = false;
+        bool is_freed_pending = false;
     };
 
     struct SealCheckpoint {
@@ -376,7 +382,9 @@ class KvPool {
     void push_free_page_locked(int32_t page_id);
     int evict_pages_locked(int need_pages, int32_t protected_ckpt = -1,
                            KvEvictPolicy evict_policy = KvEvictPolicy::all,
-                           std::vector<KvEvictedCheckpoint>* out_evicted = nullptr);
+                           std::vector<KvEvictedCheckpoint>* out_evicted = nullptr,
+                           int32_t extra_protected_node = k_invalid_node);
+    void compact_evict_heap_locked();
     void evict_leaf_node_locked(int32_t node_id,
                                 std::vector<KvEvictedCheckpoint>* out_evicted = nullptr);
     void trim_leaf_tail_locked(int32_t node_id, int32_t trim_pages,
@@ -432,6 +440,8 @@ class KvPool {
     std::vector<TierNode> tier_nodes_;
     std::vector<int32_t> free_tier_nodes_;
     std::unordered_map<uint64_t, int32_t> tier_store_index_;
+    std::unordered_set<uint64_t> detached_tier_ids_;
+    std::deque<uint64_t> detached_tier_ring_;
 };
 
 }  // namespace seppia
