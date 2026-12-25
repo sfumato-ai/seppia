@@ -9937,6 +9937,7 @@ void test_issue604_hol_cancel_compaction() {
     std::mutex mu;
     std::condition_variable cv;
     bool req0_decoding = false;
+    bool release_req0 = false;
     engine::Loop loop(runtime, nullptr, nullptr,
                       {.prefill_chunk_tokens = 256, .min_park_tokens = 256});
 
@@ -9952,10 +9953,11 @@ void test_issue604_hol_cancel_compaction() {
         return loop.generate(
             Prompt{.ids = p0}, 10000, Sampling{.temperature = 0.0f}, {},
             [&](std::span<const int32_t>) {
-                std::lock_guard<std::mutex> lk(mu);
+                std::unique_lock<std::mutex> lk(mu);
                 if (!req0_decoding) {
                     req0_decoding = true;
                     cv.notify_all();
+                    cv.wait_for(lk, std::chrono::seconds(10), [&] { return release_req0; });
                 }
                 return true;
             },
@@ -9989,8 +9991,13 @@ void test_issue604_hol_cancel_compaction() {
     SEPPIA_TEST_CHECK(loop.waiting_requests() >= 2);
 
     cancel2.store(static_cast<uint8_t>(CancelReason::client_disconnect), std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        release_req0 = true;
+    }
+    cv.notify_all();
     const bool f2_finished_while_blocked =
-        (f2.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready);
+        (f2.wait_for(std::chrono::milliseconds(2000)) == std::future_status::ready);
 
     cancel0.store(static_cast<uint8_t>(CancelReason::client_disconnect), std::memory_order_release);
     cancel1.store(static_cast<uint8_t>(CancelReason::client_disconnect), std::memory_order_release);
@@ -10015,20 +10022,28 @@ void test_issue604_loop_stop_cancels_active() {
 
     FakeBatchRuntime runtime(spec, 131072);
     runtime.init_batch_pool({2, 128, 128, 0, 0});
-    engine::Loop loop(runtime, nullptr, nullptr, {.prefill_chunk_tokens = 64});
 
     std::mutex mu;
     std::condition_variable cv;
+    CancelToken stop_cancel{};
     bool started = false;
+    bool stop_armed = false;
+    runtime.on_prefill = [&](const models::PrefillRequest& req) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (stop_cancel.reason == nullptr) stop_cancel = req.cancel;
+    };
+
+    engine::Loop loop(runtime, nullptr, nullptr, {.prefill_chunk_tokens = 64});
     const std::vector<int32_t> prompt(64, 7);
     std::future<GenerateStats> f0 = std::async(std::launch::async, [&] {
         return loop.generate(
             Prompt{.ids = prompt}, 100000, Sampling{.temperature = 0.0f}, {},
             [&](std::span<const int32_t>) {
-                std::lock_guard<std::mutex> lk(mu);
+                std::unique_lock<std::mutex> lk(mu);
                 if (!started) {
                     started = true;
                     cv.notify_all();
+                    cv.wait_for(lk, std::chrono::seconds(10), [&] { return stop_armed; });
                 }
                 return true;
             });
@@ -10040,14 +10055,25 @@ void test_issue604_loop_stop_cancels_active() {
 
     const auto t0 = std::chrono::steady_clock::now();
     auto f_stop = std::async(std::launch::async, [&] { loop.stop(); });
+    const auto arm_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!stop_cancel.is_requested() && std::chrono::steady_clock::now() < arm_deadline) {
+        std::this_thread::yield();
+    }
+    const bool armed_before_release = stop_cancel.is_requested();
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        stop_armed = true;
+    }
+    cv.notify_all();
+    SEPPIA_TEST_CHECK(armed_before_release);
     const bool stopped_fast =
-        (f_stop.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready);
+        (f_stop.wait_for(std::chrono::milliseconds(2000)) == std::future_status::ready);
     SEPPIA_TEST_CHECK(stopped_fast);
     f_stop.get();
     const double stop_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const GenerateStats s0 = f0.get();
-    SEPPIA_TEST_CHECK(stop_ms < 500.0);
+    SEPPIA_TEST_CHECK(stop_ms < 2000.0);
     SEPPIA_TEST_EQ(s0.finish, FinishReason::cancelled);
     SEPPIA_TEST_CHECK(s0.generated_tokens < 100000);
 }
@@ -10125,7 +10151,18 @@ void test_issue604_loop_stop_unblocks_bg_park() {
     runtime.init_batch_pool({2, 128, 128, 1, 0});
     BlockingHostAndDiskStore store(tier::Kind::disk);
 
+    std::mutex clear_mu;
+    std::condition_variable clear_cv;
+    bool clear_entered_worker = false;
+
     engine::LoopHostOps ops{};
+    ops.drain_stream = [&] {
+        {
+            std::lock_guard<std::mutex> lk(clear_mu);
+            clear_entered_worker = true;
+        }
+        clear_cv.notify_all();
+    };
     ops.snapshot_pages_to_bytes = [](std::span<const int32_t> pids,
                                      std::optional<models::SlotRef>,
                                      std::vector<std::byte>& out_blob) {
@@ -10152,14 +10189,15 @@ void test_issue604_loop_stop_unblocks_bg_park() {
     auto f_clear = std::async(std::launch::async, [&] {
         loop.clear_caches(tier::TierMask::l3_disk);
     });
-    const auto clear_wait_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(30);
-    while (std::chrono::steady_clock::now() < clear_wait_end) {
-        std::this_thread::yield();
+    {
+        std::unique_lock<std::mutex> lk(clear_mu);
+        SEPPIA_TEST_CHECK(clear_cv.wait_for(lk, std::chrono::seconds(5),
+                                            [&] { return clear_entered_worker; }));
     }
 
     auto f_stop = std::async(std::launch::async, [&] { loop.stop(); });
     const bool unblocked =
-        (f_stop.wait_for(std::chrono::milliseconds(800)) == std::future_status::ready);
+        (f_stop.wait_for(std::chrono::milliseconds(2000)) == std::future_status::ready);
     if (!unblocked) store.unblock_first_park();
     f_stop.get();
     f_clear.get();

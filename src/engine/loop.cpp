@@ -1062,31 +1062,27 @@ void Loop::try_admit_waiting() {
             cand->done_cv.notify_all();
             ++tick_progress_events_;
         };
+        auto try_admit_front = [&](bool& out_admitted) -> bool {
+            try {
+                out_admitted = admit_one(cand);
+                return true;
+            } catch (const DeviceError& e) {
+                fail_admit_front(std::current_exception(), e.is_fatal());
+                return false;
+            } catch (...) {
+                fail_admit_front(std::current_exception(), false);
+                return false;
+            }
+        };
         bool admitted = false;
-        try {
-            admitted = admit_one(cand);
-        } catch (const DeviceError& e) {
-            fail_admit_front(std::current_exception(), e.is_fatal());
-            continue;
-        } catch (...) {
-            fail_admit_front(std::current_exception(), false);
-            continue;
-        }
+        if (!try_admit_front(admitted)) continue;
         if (!admitted) {
             if (!active_.empty() || is_stopping_requested()) {
                 compact_cancelled_waiting();
                 return;
             }
             force_release_orphan_slots_and_evict_l1();
-            try {
-                admitted = admit_one(cand);
-            } catch (const DeviceError& e) {
-                fail_admit_front(std::current_exception(), e.is_fatal());
-                continue;
-            } catch (...) {
-                fail_admit_front(std::current_exception(), false);
-                continue;
-            }
+            if (!try_admit_front(admitted)) continue;
             if (!admitted) {
                 if (!active_.empty() || is_stopping_requested()) return;
                 fail_admit_front(
@@ -2205,8 +2201,12 @@ void Loop::worker_tick() {
             }
             ++loop.zero_progress_streak_;
             if (loop.zero_progress_streak_ == 3) {
-                perf::state().note_engine("loop_zero_progress_spin",
-                                          "worker_tick observed consecutive zero-progress ticks");
+                try {
+                    perf::state().note_engine(
+                        "loop_zero_progress_spin",
+                        "worker_tick observed consecutive zero-progress ticks");
+                } catch (...) {
+                }
             }
             uint64_t cur = loop.max_zero_progress_streak_.load(std::memory_order_relaxed);
             while (loop.zero_progress_streak_ > cur &&

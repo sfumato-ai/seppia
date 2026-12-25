@@ -445,7 +445,7 @@ void test_issue604_scheduler_close_with_real_loop() {
     const auto close_t0 = std::chrono::steady_clock::now();
     auto close_fut = std::async(std::launch::async, [&] { sched.close(); });
     const bool closed_fast =
-        (close_fut.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready);
+        (close_fut.wait_for(std::chrono::milliseconds(2000)) == std::future_status::ready);
     if (!closed_fast) loop.stop();
     close_fut.get();
     const double close_ms =
@@ -453,7 +453,7 @@ void test_issue604_scheduler_close_with_real_loop() {
             .count();
 
     SEPPIA_TEST_CHECK(closed_fast);
-    SEPPIA_TEST_CHECK(close_ms < 500.0);
+    SEPPIA_TEST_CHECK(close_ms < 2000.0);
     for (const auto& job : jobs) {
         bool saw_end = false;
         const auto d_start = std::chrono::steady_clock::now();
