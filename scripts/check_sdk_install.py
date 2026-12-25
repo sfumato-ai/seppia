@@ -19,7 +19,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-find_package(Seppia 0.8.4 EXACT REQUIRED)
+find_package(Seppia 0.8.5 EXACT REQUIRED)
 
 add_executable(consumer main.cpp)
 target_link_libraries(consumer PRIVATE seppia::sdk)
@@ -86,7 +86,7 @@ def check_crossed_sdk(root: Path, previous_build: Path, current: Path) -> None:
             '#include "seppia/memory_plan.h"\nusing namespace seppia::gpu;\n'
             f"int main() {{ return {call}; }}\n", encoding="utf-8")
         (source / "CMakeLists.txt").write_text(
-            CONSUMER_CMAKE.replace("Seppia 0.8.4 EXACT REQUIRED", "Seppia REQUIRED") +
+            CONSUMER_CMAKE.replace("Seppia 0.8.5 EXACT REQUIRED", "Seppia REQUIRED") +
             f'target_include_directories(consumer BEFORE PRIVATE "{headers.as_posix()}/include")\n',
             encoding="utf-8")
         for libraries in (previous, current):
