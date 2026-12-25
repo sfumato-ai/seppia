@@ -111,7 +111,7 @@ std::vector<text::ChatDialect> registered_dialects(ArchFamily preferred) {
 
 struct RegistryState {
     std::mutex mu;
-    std::array<RuntimeFactory, k_arch_family_names.size()> factories{};
+    std::array<MakeRuntimeFn, k_arch_family_names.size()> factories{};
 };
 
 std::optional<std::filesystem::path> scan_sidecar_drafter_dir(
@@ -338,7 +338,7 @@ text::ChatFormat load_chat_format(const std::filesystem::path& model_path) {
     return text::ChatFormat::load(resolved, dialects);
 }
 
-void register_factory(ArchFamily family, RuntimeFactory factory) {
+void register_factory(ArchFamily family, MakeRuntimeFn factory) {
     const auto idx = static_cast<std::size_t>(family);
     auto& st = registry_state();
     SEPPIA_CHECK(idx < st.factories.size(), "models::register_factory: family index out of range");
@@ -391,7 +391,7 @@ void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan,
 
 std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan) {
     const DetectedModel detected = detect_model(cfg.model_path);
-    RuntimeFactory fn = nullptr;
+    MakeRuntimeFn fn = nullptr;
     if (has_runtime(detected.family)) {
         const auto idx = static_cast<std::size_t>(detected.family);
         auto& st = registry_state();

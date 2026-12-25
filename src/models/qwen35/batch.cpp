@@ -118,7 +118,7 @@ void Qwen35Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                     solo(rows, StepKind::solo_verify_only, head);
                 }
             }
-            for (int rows : {draft::DraftPolicy::k_cascade_bucket_rows, 32}) {
+            for (int rows : {draft::DraftCostModel::k_cascade_bucket_rows, 32}) {
                 solo(rows, StepKind::solo_verify_only, head);
             }
         }
@@ -846,9 +846,9 @@ SpecStats Qwen35Runtime::run_spec_decode(
         constexpr int k_min_wide_draft_tokens = 15;
         const int budget_nodes = drafter.max_verify_nodes();
         const int cascade_cap = (budget_nodes > k_max_decode_m)
-                                    ? std::min(budget_nodes, draft::DraftPolicy::k_cascade_bucket_rows)
+                                    ? std::min(budget_nodes, draft::DraftCostModel::k_cascade_bucket_rows)
                                     : 0;
-        constexpr int k_cascade_bucket = draft::DraftPolicy::k_cascade_bucket_rows;
+        constexpr int k_cascade_bucket = draft::DraftCostModel::k_cascade_bucket_rows;
         const bool greedy_det = (sp.temperature <= 0.0f);
         int tree_m = k_max_decode_m;
         if (supports_tree_verify && prop.tree_spec_evict_dev != nullptr && have_prev_tree_meta) {
@@ -970,7 +970,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
                 continue;
             }
         }
-        const WideVerifyPolicy wide_policy{
+        const WideVerifyConfig wide_policy{
             .max_decode_m = k_max_decode_m,
             .min_wide_draft_tokens = k_min_wide_draft_tokens,
             .max_wide_draft_tokens = std::min(max_wide_rows - 1, k_max_step_rows - 1),

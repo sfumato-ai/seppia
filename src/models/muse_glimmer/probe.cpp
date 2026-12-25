@@ -152,10 +152,10 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
             native_in.profile.precision.dense = weights::DenseFormat::bf16;
             if (const auto* target = tensor.folded_linear()) {
                 return folded_layout(tensor, *target, native_in, bundle,
-                                     ProjectionPolicy{.native_fp8 = true});
+                                     ProjectionConfig{.native_fp8 = true});
             }
             if (auto scaled = scaled_projection_layout(
-                    tensor, native_in, bundle, ProjectionPolicy{.native_fp8 = true})) {
+                    tensor, native_in, bundle, ProjectionConfig{.native_fp8 = true})) {
                 return *scaled;
             }
         }

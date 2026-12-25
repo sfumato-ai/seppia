@@ -81,7 +81,7 @@ struct BatchWindowPlan {
 static_assert(std::is_trivially_copyable_v<BatchWindowPlan>);
 static_assert(!std::is_polymorphic_v<BatchWindowPlan>);
 
-class DraftPolicy {
+class DraftCostModel {
   public:
     static constexpr int k_max_rows = models::k_max_spec_verify_rows;
     static constexpr int k_chance_bins = 9;
@@ -96,7 +96,7 @@ class DraftPolicy {
     static constexpr int k_batch_breakeven_cooldown = 32;
     static constexpr double k_prior_chain_step_frac = 0.15;
 
-    explicit DraftPolicy(bool has_offloaded_experts = false) noexcept;
+    explicit DraftCostModel(bool has_offloaded_experts = false) noexcept;
 
     void configure(bool has_offloaded_experts) noexcept;
     void reset() noexcept;
@@ -161,13 +161,13 @@ class DraftPolicy {
     int batch_low_breakeven_streak_ = 0;
     int batch_plain_cooldown_rounds_ = 0;
 };
-static_assert(std::is_trivially_copyable_v<DraftPolicy>);
-static_assert(!std::is_polymorphic_v<DraftPolicy>);
+static_assert(std::is_trivially_copyable_v<DraftCostModel>);
+static_assert(!std::is_polymorphic_v<DraftCostModel>);
 
 BatchWindowPlan plan_batch_window(std::span<const SlotDraftCandidate> slots, int max_verify_rows,
                                   bool has_offloaded_experts = false, float min_cum_prob = 0.15f,
                                   int max_slots = models::k_max_active_slots,
-                                  const DraftPolicy* policy = nullptr) noexcept;
+                                  const DraftCostModel* policy = nullptr) noexcept;
 
 inline constexpr int k_spec_min_warm_rounds = 8;
 inline constexpr int k_spec_default_plain_probe_rounds = 4;
@@ -182,7 +182,7 @@ enum class SpecGateMode : uint8_t {
     paused = 3,
 };
 
-struct SpecPolicyConfig {
+struct SpecGateConfig {
     int min_warm_rounds = k_spec_min_warm_rounds;
     int plain_probe_rounds = k_spec_default_plain_probe_rounds;
     int confirm_spec_rounds = k_spec_default_confirm_rounds;
@@ -197,16 +197,16 @@ struct SpecPolicyConfig {
     float spill_max_miss_rate = 0.45f;
     bool adaptive_depth_enabled = false;
 };
-static_assert(std::is_trivially_copyable_v<SpecPolicyConfig>);
-static_assert(!std::is_polymorphic_v<SpecPolicyConfig>);
+static_assert(std::is_trivially_copyable_v<SpecGateConfig>);
+static_assert(!std::is_polymorphic_v<SpecGateConfig>);
 
-class SpecPolicy {
+class SpecGate {
   public:
-    SpecPolicy() noexcept = default;
-    explicit SpecPolicy(SpecPolicyConfig cfg) noexcept;
+    SpecGate() noexcept = default;
+    explicit SpecGate(SpecGateConfig cfg) noexcept;
 
-    void configure(SpecPolicyConfig cfg) noexcept;
-    const SpecPolicyConfig& config() const noexcept { return cfg_; }
+    void configure(SpecGateConfig cfg) noexcept;
+    const SpecGateConfig& config() const noexcept { return cfg_; }
 
     void reset_request() noexcept;
     void renew_lone_request(double anchor_plain_tok_s = 0.0) noexcept;
@@ -251,7 +251,7 @@ class SpecPolicy {
     void finish_confirm_window() noexcept;
     void finish_plain_probe() noexcept;
 
-    SpecPolicyConfig cfg_{};
+    SpecGateConfig cfg_{};
     SpecGateMode mode_ = SpecGateMode::active;
     int spec_rounds_ = 0;
     int low_accept_streak_ = 0;
@@ -268,24 +268,24 @@ class SpecPolicy {
     double confirm_ms_ = 0.0;
     float spill_miss_rate_ = 0.0f;
 };
-static_assert(std::is_trivially_copyable_v<SpecPolicy>);
-static_assert(!std::is_polymorphic_v<SpecPolicy>);
+static_assert(std::is_trivially_copyable_v<SpecGate>);
+static_assert(!std::is_polymorphic_v<SpecGate>);
 
 class BatchSpecGate {
   public:
     BatchSpecGate() noexcept = default;
-    explicit BatchSpecGate(SpecPolicyConfig cfg) noexcept;
+    explicit BatchSpecGate(SpecGateConfig cfg) noexcept;
 
-    void configure(SpecPolicyConfig cfg) noexcept;
-    const SpecPolicyConfig& config() const noexcept { return cfg_; }
+    void configure(SpecGateConfig cfg) noexcept;
+    const SpecGateConfig& config() const noexcept { return cfg_; }
 
     void reset_all() noexcept;
     void bind_slot(int32_t slot_id, uint64_t request_id) noexcept;
     void release_slot(int32_t slot_id) noexcept;
 
-    SpecPolicy& lone(int32_t slot_id, uint64_t request_id) noexcept;
-    SpecPolicy& slot(int32_t slot_id, uint64_t request_id) noexcept;
-    const SpecPolicy& slot_policy(int32_t slot_id) const noexcept;
+    SpecGate& lone(int32_t slot_id, uint64_t request_id) noexcept;
+    SpecGate& slot(int32_t slot_id, uint64_t request_id) noexcept;
+    const SpecGate& slot_policy(int32_t slot_id) const noexcept;
 
     void observe_spill_miss_rate(float miss_frac_ema) noexcept;
     float spill_miss_rate() const noexcept { return spill_miss_rate_; }
@@ -296,8 +296,8 @@ class BatchSpecGate {
     static std::size_t slot_index(int32_t slot_id) noexcept;
     void capture_lone_anchor(int32_t slot_id) noexcept;
 
-    SpecPolicyConfig cfg_{};
-    std::array<SpecPolicy, models::k_max_active_slots> slots_{};
+    SpecGateConfig cfg_{};
+    std::array<SpecGate, models::k_max_active_slots> slots_{};
     std::array<uint64_t, models::k_max_active_slots> slot_req_ids_{};
     uint64_t lone_req_id_ = 0;
     int32_t lone_slot_id_ = -1;
@@ -307,7 +307,7 @@ class BatchSpecGate {
 static_assert(std::is_trivially_copyable_v<BatchSpecGate>);
 static_assert(!std::is_polymorphic_v<BatchSpecGate>);
 
-class MleDepthController {
+class MleDepthEstimator {
   public:
     void reset() noexcept {
         acc_num_ema_ = 0.0;
@@ -394,7 +394,7 @@ class MleDepthController {
     int bypass_rounds_ = 0;
     int initial_depth_ = 2;
 };
-static_assert(std::is_trivially_copyable_v<MleDepthController>);
-static_assert(!std::is_polymorphic_v<MleDepthController>);
+static_assert(std::is_trivially_copyable_v<MleDepthEstimator>);
+static_assert(!std::is_polymorphic_v<MleDepthEstimator>);
 
 }  // namespace seppia::draft

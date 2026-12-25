@@ -241,7 +241,7 @@ struct State {
     cuda::Arena swa_stash_arena;
     std::vector<void*> swa_k_stash;
     std::vector<void*> swa_v_stash;
-    kernels_mg::SwaLayerRingDesc* dev_swa_descs = nullptr;
+    kernels_mg::SwaLayerRingArgs* dev_swa_descs = nullptr;
     kernels::TreeCommit* dev_swa_flush_commit = nullptr;
     kernels::SlotInput* dev_swa_flush_slots = nullptr;
     int32_t* dev_swa_flush_accepted = nullptr;

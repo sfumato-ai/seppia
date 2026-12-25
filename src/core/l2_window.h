@@ -20,14 +20,14 @@ struct L2PersistDeviceState {
     std::size_t active_bytes = 0;
 };
 
-struct L2PersistRegistry {
+struct L2PersistTable {
     static constexpr int k_max_devices = 32;
     std::mutex mu;
     std::array<L2PersistDeviceState, k_max_devices> devs{};
 };
 
-inline L2PersistRegistry& l2_persist_registry() noexcept {
-    static L2PersistRegistry reg{};
+inline L2PersistTable& l2_persist_registry() noexcept {
+    static L2PersistTable reg{};
     return reg;
 }
 
@@ -82,7 +82,7 @@ class L2PersistPartition {
         if (target_dev < 0) {
             CUDA_CHECK(cudaGetDevice(&target_dev));
         }
-        SEPPIA_CHECK(target_dev >= 0 && target_dev < detail::L2PersistRegistry::k_max_devices,
+        SEPPIA_CHECK(target_dev >= 0 && target_dev < detail::L2PersistTable::k_max_devices,
                      "cuda::L2PersistPartition: device index out of range");
 
         auto& reg = detail::l2_persist_registry();
@@ -125,7 +125,7 @@ class L2PersistPartition {
         device_ = -1;
         bytes_ = 0;
         active_ = false;
-        if (target_dev < 0 || target_dev >= detail::L2PersistRegistry::k_max_devices) return;
+        if (target_dev < 0 || target_dev >= detail::L2PersistTable::k_max_devices) return;
         auto& reg = detail::l2_persist_registry();
         std::lock_guard<std::mutex> lock(reg.mu);
         auto& st = reg.devs[static_cast<std::size_t>(target_dev)];
@@ -145,7 +145,7 @@ class L2PersistPartition {
     [[nodiscard]] int device() const noexcept { return device_; }
 
     [[nodiscard]] static int refcount(int device) noexcept {
-        if (device < 0 || device >= detail::L2PersistRegistry::k_max_devices) return 0;
+        if (device < 0 || device >= detail::L2PersistTable::k_max_devices) return 0;
         auto& reg = detail::l2_persist_registry();
         std::lock_guard<std::mutex> lock(reg.mu);
         return reg.devs[static_cast<std::size_t>(device)].refcount;

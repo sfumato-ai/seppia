@@ -70,7 +70,7 @@ exl3_moe_prefill_gu_v2_kernel(const uint32_t* __restrict__ w13,
     const int nb = static_cast<int>(blockIdx.x);
     const int tile_idx = static_cast<int>(blockIdx.y);
     if (tile_idx >= *work.tiles_n) return;
-    const TileDesc td = work.tiles[tile_idx];
+    const TileArgs td = work.tiles[tile_idx];
     if (td.pairs <= 0) return;
 
     const int e = td.expert;
@@ -385,7 +385,7 @@ exl3_moe_prefill_down_v2_kernel(const uint32_t* __restrict__ w2,
     const int nb = static_cast<int>(blockIdx.x);
     const int tile_idx = static_cast<int>(blockIdx.y);
     if (tile_idx >= *work.tiles_n) return;
-    const TileDesc td = work.tiles[tile_idx];
+    const TileArgs td = work.tiles[tile_idx];
     if (td.pairs <= 0) return;
 
     const int e = td.expert;

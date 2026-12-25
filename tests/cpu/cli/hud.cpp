@@ -363,7 +363,7 @@ std::string line_with(std::string_view text, std::string_view needle) {
 }
 
 void test_prefill_progress_is_exact() {
-    cli::HudTracker t;
+    cli::HudStats t;
     t.feed("start", "id=p1 prompt=100000");
     t.tick(0.5);
 
@@ -396,14 +396,14 @@ void test_prefill_progress_is_exact() {
     t.feed("chat", "id=p1 reused=0 prefilled=100000 prefill_s=9.000");
     SEPPIA_TEST_EQ(t.state().in_flight.prefill_total, 0);
 
-    cli::HudTracker idle;
+    cli::HudStats idle;
     idle.feed("prefill", "done=5 total=10");
     SEPPIA_TEST_EQ(idle.state().in_flight.prefill_total, 0);
     SEPPIA_TEST_CHECK(!idle.state().in_flight.active);
 }
 
 void test_prefill_falls_back_without_progress() {
-    cli::HudTracker t;
+    cli::HudStats t;
     t.feed("start", "id=w1 prompt=50000");
     t.tick(1.0);
     cli::HudState& st = t.state();
@@ -415,7 +415,7 @@ void test_prefill_falls_back_without_progress() {
 }
 
 void test_events_arrive_out_of_order() {
-    cli::HudTracker t;
+    cli::HudStats t;
     t.feed("start", "id=abc prompt=105466");
     SEPPIA_TEST_CHECK(t.state().in_flight.active);
     SEPPIA_TEST_EQ(t.state().in_flight.prompt_tokens, 105466);

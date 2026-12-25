@@ -125,7 +125,7 @@ void coalesce_and_read_segments(
 
 ExpertTier::~ExpertTier() noexcept { release(); }
 
-void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerDesc> layers,
+void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerSpec> layers,
                       std::size_t ram_budget_bytes, uint64_t model_hash, Stream compute_stream,
                       std::function<void()> on_clear_graphs) {
     release();
@@ -142,7 +142,7 @@ void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerDesc> la
 
     std::vector<int> experts_per_layer;
     experts_per_layer.reserve(layers.size());
-    for (const ExpertLayerDesc& desc : layers) {
+    for (const ExpertLayerSpec& desc : layers) {
         SEPPIA_CHECK(desc.experts > 0, "ExpertTier::init: experts must be positive");
         SEPPIA_CHECK(desc.plane_count >= 0 && desc.plane_count <= kernels::moe::cache::k_max_planes,
                      "ExpertTier::init: plane_count out of range");
@@ -157,7 +157,7 @@ void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerDesc> la
     const auto host_page = os::page_size_bytes();
 
     for (std::size_t i = 0; i < layers.size(); ++i) {
-        const ExpertLayerDesc& desc = layers[i];
+        const ExpertLayerSpec& desc = layers[i];
         LayerRuntime& lr = layers_[i];
         lr.layer = desc.layer;
         lr.experts = desc.experts;
@@ -197,7 +197,7 @@ void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerDesc> la
         }
 
         for (int p = 0; p < desc.plane_count; ++p) {
-            const ExpertPlaneDesc& pd = desc.planes[static_cast<std::size_t>(p)];
+            const ExpertPlaneSpec& pd = desc.planes[static_cast<std::size_t>(p)];
             PlaneRuntime& pr = lr.planes[static_cast<std::size_t>(p)];
             pr.stride_bytes = pd.stride_bytes;
             pr.external_host_src = pd.host_src;
@@ -848,7 +848,7 @@ LentVmmBatch ExpertTier::release_vmm_chunks(std::size_t max_detach_bytes, Stream
     if (!policy_.begin_vmm_reclaim()) return batch;
 
     struct ReclaimScope {
-        ExpertTierPolicy* p = nullptr;
+        ExpertTierPlanner* p = nullptr;
         ~ReclaimScope() noexcept {
             if (p != nullptr) p->end_vmm_reclaim();
         }

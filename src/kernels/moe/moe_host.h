@@ -23,7 +23,7 @@ using kernels::resolve_up_act_mode;
 using Shape = MoeShape;
 using kernels::UpActMode;
 
-struct LaunchPolicy {
+struct LaunchConfig {
     int cc = 0;
     int sms = 0;
     int smem_block_optin_bytes = 0;
@@ -48,21 +48,21 @@ struct Workspace {
     std::size_t counter_bytes = 0;
 };
 
-struct alignas(16) TileDesc {
+struct alignas(16) TileArgs {
     int32_t expert = 0;
     int32_t pair_begin = 0;
     int32_t pairs = 0;
     int32_t pad = 0;
 };
-static_assert(sizeof(TileDesc) == 16 && alignof(TileDesc) == 16);
-static_assert(std::is_trivially_copyable_v<LaunchPolicy>);
+static_assert(sizeof(TileArgs) == 16 && alignof(TileArgs) == 16);
+static_assert(std::is_trivially_copyable_v<LaunchConfig>);
 static_assert(std::is_trivially_copyable_v<Shape>);
-static_assert(std::is_trivially_copyable_v<TileDesc>);
+static_assert(std::is_trivially_copyable_v<TileArgs>);
 
 struct RouteWork {
     int32_t* counts = nullptr;
     int32_t* tiles_n = nullptr;
-    TileDesc* tiles = nullptr;
+    TileArgs* tiles = nullptr;
     int32_t* pair_token = nullptr;
     int32_t* pair_dst = nullptr;
     int max_tiles = 0;
@@ -219,13 +219,13 @@ constexpr std::size_t route_scratch_bytes(int max_prefill_tokens, const Shape& s
     bytes += math::align_up(static_cast<std::size_t>(shape.experts) * sizeof(int32_t),
                             k_workspace_align_bytes);
     bytes += math::align_up(sizeof(int32_t), k_workspace_align_bytes);
-    bytes += math::align_up(cap_tiles * sizeof(TileDesc), k_workspace_align_bytes);
+    bytes += math::align_up(cap_tiles * sizeof(TileArgs), k_workspace_align_bytes);
     bytes += math::align_up(pairs * sizeof(int32_t), k_workspace_align_bytes);
     bytes += math::align_up(pairs * sizeof(int32_t), k_workspace_align_bytes);
     return bytes;
 }
 
-constexpr WorkspaceBytes workspace_bytes(const LaunchPolicy& policy, int max_m,
+constexpr WorkspaceBytes workspace_bytes(const LaunchConfig& policy, int max_m,
                                          int max_prefill_tokens, const Shape& shape = {}) noexcept {
     const int m_clamped = max_m > k_max_decode_m ? k_max_decode_m : max_m;
     const bool has_split_u = m_clamped >= 1 && shape.hidden > 0 && shape.inter > 0;
@@ -276,7 +276,7 @@ inline RouteWork bind_route_work(const Workspace& ws, int max_prefill_tokens,
     w.counts =
         static_cast<int32_t*>(take(static_cast<std::size_t>(shape.experts) * sizeof(int32_t)));
     w.tiles_n = static_cast<int32_t*>(take(sizeof(int32_t)));
-    w.tiles = static_cast<TileDesc*>(take(static_cast<std::size_t>(cap_tiles) * sizeof(TileDesc)));
+    w.tiles = static_cast<TileArgs*>(take(static_cast<std::size_t>(cap_tiles) * sizeof(TileArgs)));
     w.pair_token = static_cast<int32_t*>(take(pairs * sizeof(int32_t)));
     w.pair_dst = static_cast<int32_t*>(take(pairs * sizeof(int32_t)));
     w.max_tiles = cap_tiles;

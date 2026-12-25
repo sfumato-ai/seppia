@@ -793,36 +793,36 @@ void launch_quantize_q8_mma_u4(const uint16_t* act, int nslots, int inter, uint3
                                float2* q8_ds, bool enable_pdl, cudaStream_t stream);
 
 void up_s8tc(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-             uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
+             uint16_t* out_bf16, const LaunchConfig& policy, cudaStream_t stream,
              const Shape& shape, const float2* delta_gu = nullptr,
              const Workspace* ws = nullptr);
 
 void down_s8tc(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
                float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
-               const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape);
+               const LaunchConfig& policy, cudaStream_t stream, const Shape& shape);
 
 bool supports_mxfp4_up_decode(const Expert& expert, int m, const Shape& shape,
                               const float2* delta_gu) noexcept;
 bool supports_mxfp4_down_decode(const Expert& expert, int m, const Shape& shape,
                                 const float* conv_w) noexcept;
 void up_mxfp4_decode(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-                     uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
+                     uint16_t* out_bf16, const LaunchConfig& policy, cudaStream_t stream,
                      const Shape& shape);
 void down_mxfp4_decode(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                        const Expert& expert, float* out_f32, const Workspace& ws,
-                       const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape);
+                       const LaunchConfig& policy, cudaStream_t stream, const Shape& shape);
 
 bool supports_iq_dp4a_up_decode(const Expert& expert, int m, const Shape& shape,
                                 const float2* delta_gu, const Workspace* ws) noexcept;
 bool supports_iq_dp4a_down_decode(const Expert& expert, int m, const Shape& shape,
                                   const float* conv_w, const Workspace& ws) noexcept;
 void up_iq_dp4a(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-                uint16_t* out_bf16, const Workspace& ws, const LaunchPolicy& policy,
+                uint16_t* out_bf16, const Workspace& ws, const LaunchConfig& policy,
                 cudaStream_t stream, const Shape& shape);
 void down_iq_dp4a(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                   const Expert& expert, float* out_f32, const Workspace& ws,
-                  const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape);
+                  const LaunchConfig& policy, cudaStream_t stream, const Shape& shape);
 
 inline bool is_accelerated_decode_moe_fmt(ExpertFormat fmt) noexcept {
     return fmt == ExpertFormat::mxfp4 || fmt == ExpertFormat::iq1_s || fmt == ExpertFormat::iq1_m ||
@@ -864,26 +864,26 @@ inline void dispatch_exl3_moe_bits(uint8_t bits, Fn&& fn) {
 }
 
 void up_kquant(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-               uint16_t* out_bf16, const LaunchPolicy& policy, bool split, bool softcap,
+               uint16_t* out_bf16, const LaunchConfig& policy, bool split, bool softcap,
                bool evict_first, bool enable_pdl, cudaStream_t stream);
 
 void down_kquant(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                  const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
                  float* conv_hist_f32, const uint64_t* active_tree_mask, const Workspace& ws,
-                 const LaunchPolicy& policy, bool use_tree, bool evict_first, bool enable_pdl,
+                 const LaunchConfig& policy, bool use_tree, bool evict_first, bool enable_pdl,
                  cudaStream_t stream);
 
 #ifdef SEPPIA_HAS_SM120A
 
 void up_120a(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-             uint16_t* out_bf16, const LaunchPolicy& policy, bool split, bool evict_first,
+             uint16_t* out_bf16, const LaunchConfig& policy, bool split, bool evict_first,
              bool enable_pdl, const Shape& shape, cudaStream_t stream,
              const float2* delta_gu = nullptr);
 
 void down_120a(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
                float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
-               const LaunchPolicy& policy, bool evict_first, bool enable_pdl, const Shape& shape,
+               const LaunchConfig& policy, bool evict_first, bool enable_pdl, const Shape& shape,
                cudaStream_t stream);
 
 #endif

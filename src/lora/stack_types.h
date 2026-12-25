@@ -99,7 +99,7 @@ struct ParsedAdapter {
 std::unordered_map<std::string, const Linear*> build_linear_index(std::span<const Linear> linears);
 ParsedAdapter parse_adapter_file(std::size_t file_idx, const File& file,
                                  const std::unordered_map<std::string, const Linear*>& by_key,
-                                 const KeyPolicy& policy);
+                                 const KeyOps& policy);
 std::string join_samples(const std::vector<std::string>& samples);
 
 }  // namespace seppia::lora::detail

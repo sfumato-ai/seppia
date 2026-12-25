@@ -69,7 +69,7 @@ void test_stage_plan_and_guards(GpuContext& ctx) {
         SEPPIA_TEST_CHECK(pro && pro.data() == ok_stage.slot(1));
         auto moved_ctor(std::move(pro));
         SEPPIA_TEST_CHECK(!pro && moved_ctor.data() == ok_stage.slot(1));
-        vh::LayerStreamer::Lease moved_assign;
+        vh::LayerStreamer::Pin moved_assign;
         moved_assign = std::move(moved_ctor);
         SEPPIA_TEST_CHECK(!moved_ctor && moved_assign.data() == ok_stage.slot(1));
         SEPPIA_TEST_THROWS((void)streamer.acquire_layer(storage, 0, 2, ok_stage, 4096u, 4096u,

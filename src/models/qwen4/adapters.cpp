@@ -350,7 +350,7 @@ lora::Stack open_adapters(const checkpoint::Bundle& bundle, const ModelConfig& m
         .hc_lowrank = model.hc_lowrank > 0 ? model.hc_lowrank : k_hc_lowrank,
     };
     const auto linears = collect_dense_linears(aliases, model, embed_host);
-    lora::KeyPolicy policy{};
+    lora::KeyOps policy{};
     policy.ctx = &aliases;
     policy.alias = &resolve_lora_alias;
     if (const auto* file = bundle.gguf()) {

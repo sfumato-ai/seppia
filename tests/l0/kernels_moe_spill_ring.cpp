@@ -85,7 +85,7 @@ struct MappedRingState {
 
 void run_gpu_mxfp4_chunked(const uint16_t* x_bf16, int rows, const int32_t* idx, const float* wts,
                            const weights::Expert& ex, uint16_t* act_bf16, float* out_f32,
-                           const kmoe::Workspace& ws, const kmoe::LaunchPolicy& pol,
+                           const kmoe::Workspace& ws, const kmoe::LaunchConfig& pol,
                            Stream stream, const kmoe::Shape& shape) {
     for (int r0 = 0; r0 < rows; r0 += kmoe::k_max_decode_m) {
         const int m = std::min(kmoe::k_max_decode_m, rows - r0);
@@ -174,7 +174,7 @@ void test_cpu_vs_gpu_mxfp4_parity_and_100pct_miss(const GpuContext& ctx) {
     const int top_k = 4;
     const int vram_slots = 4;
     const bool pdl = ctx.paths.pdl == gpu::PdlMode::on && ctx.facts.has_pdl;
-    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
 
     struct ModeSpec {
         weights::GateUpLayout layout;
@@ -374,7 +374,7 @@ void test_per_slot_abort_graph_and_warmer(const GpuContext& ctx, bool fast_mode)
     const int top_k = 4;
     const int rows = 2;
     const bool pdl = ctx.paths.pdl == gpu::PdlMode::on && ctx.facts.has_pdl;
-    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
 
     {
         MappedRingState ring(rows, top_k, hidden);
@@ -705,19 +705,19 @@ void test_per_slot_abort_graph_and_warmer(const GpuContext& ctx, bool fast_mode)
 
 void test_split_tiles_by_slot_map(const GpuContext& ctx) {
     const int experts = 8;
-    std::vector<kmoe::TileDesc> h_tiles{
+    std::vector<kmoe::TileArgs> h_tiles{
         {.expert = 0, .pair_begin = 0, .pairs = 8, .pad = 0},
         {.expert = 1, .pair_begin = 8, .pairs = 6, .pad = 0},
         {.expert = 3, .pair_begin = 14, .pairs = 4, .pad = 0},
         {.expert = 4, .pair_begin = 18, .pairs = 5, .pad = 0},
         {.expert = 7, .pair_begin = 23, .pairs = 7, .pad = 0},
     };
-    DeviceArray<kmoe::TileDesc> d_in_tiles(h_tiles);
+    DeviceArray<kmoe::TileArgs> d_in_tiles(h_tiles);
     DeviceArray<int32_t> d_in_n(std::vector<int32_t>{static_cast<int32_t>(h_tiles.size())});
     DeviceArray<int32_t> d_slot_table(std::vector<int32_t>{2, -1, 0, -1, 1, -1, 3, -1});
     DeviceArray<int32_t> d_miss_map(std::vector<int32_t>{-1, 10, -1, 11, -1, 12, -1, 13});
-    DeviceArray<kmoe::TileDesc> d_hit_tiles(h_tiles.size());
-    DeviceArray<kmoe::TileDesc> d_miss_tiles(h_tiles.size());
+    DeviceArray<kmoe::TileArgs> d_hit_tiles(h_tiles.size());
+    DeviceArray<kmoe::TileArgs> d_miss_tiles(h_tiles.size());
     DeviceArray<int32_t> d_hit_n(1);
     DeviceArray<int32_t> d_miss_n(1);
 

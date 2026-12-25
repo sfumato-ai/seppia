@@ -2633,7 +2633,7 @@ class RecipientThinkingBudgetConstraint final : public TokenConstraint {
 
 }  // namespace
 
-struct GrammarEngine::Impl {
+struct GrammarCache::Impl {
     struct CompilerShard {
         std::mutex mu;
         std::optional<xgrammar::GrammarCompiler> compiler;
@@ -2649,14 +2649,14 @@ struct GrammarEngine::Impl {
     std::array<CompilerShard, k_compiler_shards> shards;
 };
 
-GrammarEngine::GrammarEngine(ChatFormat fmt)
+GrammarCache::GrammarCache(ChatFormat fmt)
     : fmt_(std::move(fmt)), impl_(std::make_unique<Impl>()) {}
 
-GrammarEngine::~GrammarEngine() = default;
-GrammarEngine::GrammarEngine(GrammarEngine&&) noexcept = default;
-GrammarEngine& GrammarEngine::operator=(GrammarEngine&&) noexcept = default;
+GrammarCache::~GrammarCache() = default;
+GrammarCache::GrammarCache(GrammarCache&&) noexcept = default;
+GrammarCache& GrammarCache::operator=(GrammarCache&&) noexcept = default;
 
-void GrammarEngine::ensure_initialized() {
+void GrammarCache::ensure_initialized() {
     std::call_once(impl_->init_once, [this] {
         const Tokenizer& tok = fmt_.tokenizer();
         const int vocab_size = static_cast<int>(tok.vocab_size());
@@ -2722,7 +2722,7 @@ void GrammarEngine::ensure_initialized() {
     });
 }
 
-std::shared_ptr<TokenConstraint> GrammarEngine::create_constraint(
+std::shared_ptr<TokenConstraint> GrammarCache::create_constraint(
     const ResponseFormat& format, std::span<const int32_t> prefill_ids) {
     if (!format.is_constrained()) return nullptr;
     ensure_initialized();
@@ -2800,7 +2800,7 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_constraint(
     return std::make_shared<GrammarConstraint>(compiled, std::move(cfg));
 }
 
-std::shared_ptr<TokenConstraint> GrammarEngine::create_tool_constraint(
+std::shared_ptr<TokenConstraint> GrammarCache::create_tool_constraint(
     const ToolChoice& choice, const nlohmann::ordered_json& tools, bool parallel_tool_calls,
     bool enable_thinking, std::span<const int32_t> prefill_ids) {
     const bool single_call_auto = choice.kind == ToolChoiceKind::auto_mode && !parallel_tool_calls;
@@ -3104,7 +3104,7 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_tool_constraint(
     return std::make_shared<GrammarConstraint>(compiled, std::move(cfg));
 }
 
-void GrammarEngine::clear_cache() noexcept {
+void GrammarCache::clear_cache() noexcept {
     if (!impl_) return;
     for (auto& shard : impl_->shards) {
         std::lock_guard<std::mutex> lock(shard.mu);
@@ -3112,7 +3112,7 @@ void GrammarEngine::clear_cache() noexcept {
     }
 }
 
-std::shared_ptr<TokenConstraint> GrammarEngine::wrap_thinking_guard(
+std::shared_ptr<TokenConstraint> GrammarCache::wrap_thinking_guard(
     const ThinkingGuardOptions& options, std::span<const int32_t> prefill_ids,
     std::shared_ptr<TokenConstraint> inner) {
     const int budget_tokens = options.budget_tokens > 0 ? options.budget_tokens : 0;

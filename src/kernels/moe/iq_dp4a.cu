@@ -307,7 +307,7 @@ bool supports_iq_dp4a_down_decode(const Expert& expert, int m, const Shape& shap
 }
 
 void up_iq_dp4a(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-                uint16_t* out_bf16, const Workspace& ws, const LaunchPolicy& policy,
+                uint16_t* out_bf16, const Workspace& ws, const LaunchConfig& policy,
                 cudaStream_t stream, const Shape& shape) {
     SEPPIA_CHECK(supports_iq_dp4a_up_decode(expert, m, shape, nullptr, &ws),
                  "moe::up_iq_dp4a: unsupported shape or workspace");
@@ -327,7 +327,7 @@ void up_iq_dp4a(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert&
 
 void down_iq_dp4a(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                   const Expert& expert, float* out_f32, const Workspace& ws,
-                  const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape) {
+                  const LaunchConfig& policy, cudaStream_t stream, const Shape& shape) {
     SEPPIA_CHECK(supports_iq_dp4a_down_decode(expert, m, shape, nullptr, ws),
                  "moe::down_iq_dp4a: unsupported shape or workspace");
     const int nslots = m * shape.top_k;

@@ -31,11 +31,11 @@
 #include <vector>
 
 namespace seppia::model {
-struct MoeCacheBank;
+struct MoeCache;
 }
 
 namespace seppia::draft {
-class SpecPolicy;
+class SpecGate;
 }
 
 namespace seppia::models {
@@ -125,7 +125,7 @@ struct PrefillRequest {
 struct SpecRoundHook {
     std::function<bool(int pos_tokens, int max_verify_tokens)> before_round;
     std::function<bool(int new_pos_tokens, std::span<const int32_t> committed_tokens)> after_round;
-    draft::SpecPolicy* spec_policy = nullptr;
+    draft::SpecGate* spec_policy = nullptr;
     std::function<std::chrono::steady_clock::time_point()> clock;
 };
 
@@ -351,7 +351,7 @@ class ModelRuntime {
     virtual void clear_caches() = 0;
     virtual KvMemoryStats kv_memory_stats() const noexcept = 0;
     virtual SpillStats spill_stats() const noexcept { return {}; }
-    virtual model::MoeCacheBank* expert_cache() noexcept { return nullptr; }
+    virtual model::MoeCache* expert_cache() noexcept { return nullptr; }
     virtual void bind_expert_dispatch(bool) { throw std::logic_error("no expert cache"); }
     virtual ElasticCacheState elastic_cache_state() const noexcept { return {}; }
     virtual int effective_prefill_chunk_tokens() const noexcept { return 0; }

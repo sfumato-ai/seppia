@@ -146,7 +146,7 @@ void test_moe_chain(const GpuContext& ctx, Rng& rng) {
     expert.w2_format = weights::ExpertFormat::bf16;
     expert.gate_up = weights::GateUpLayout::split;
 
-    moe::LaunchPolicy pol_off{};
+    moe::LaunchConfig pol_off{};
     pol_off.cc = ctx.facts.cc_major * 10 + ctx.facts.cc_minor;
     pol_off.sms = ctx.facts.sms;
     pol_off.smem_block_optin_bytes = ctx.facts.smem_block_optin_bytes;
@@ -154,9 +154,9 @@ void test_moe_chain(const GpuContext& ctx, Rng& rng) {
     pol_off.has_clusters = ctx.facts.has_clusters;
     pol_off.pdl = false;
 
-    moe::LaunchPolicy pol_on = pol_off;
+    moe::LaunchConfig pol_on = pol_off;
     pol_on.pdl = true;
-    const moe::LaunchPolicy& pol_graph = ctx.facts.has_pdl ? pol_on : pol_off;
+    const moe::LaunchConfig& pol_graph = ctx.facts.has_pdl ? pol_on : pol_off;
 
     const moe::WorkspaceBytes wb = moe::workspace_bytes(pol_graph, 4, 0, shape);
     DeviceArray<uint8_t> ws_scratch(std::max<std::size_t>(wb.scratch_bytes, 256));
@@ -195,7 +195,7 @@ void test_moe_chain(const GpuContext& ctx, Rng& rng) {
         DeviceArray<uint16_t> act_buf(static_cast<std::size_t>(m) * shape.top_k * shape.inter);
         DeviceArray<float> out_buf(static_cast<std::size_t>(m) * shape.hidden);
 
-        auto run_waves = [&](const moe::LaunchPolicy& pol) {
+        auto run_waves = [&](const moe::LaunchConfig& pol) {
             std::vector<std::vector<float>> outs(k_waves);
             for (int w = 0; w < k_waves; ++w) {
                 ws_scratch.poison(0xFF, ctx.stream.get());
@@ -516,16 +516,16 @@ void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
         for (uint8_t& b : buf) b = static_cast<uint8_t>(rng.next() & 0x3Fu);
         return DeviceArray<uint8_t>(buf);
     };
-    moe::LaunchPolicy pol_off{};
+    moe::LaunchConfig pol_off{};
     pol_off.cc = ctx.facts.cc_major * 10 + ctx.facts.cc_minor;
     pol_off.sms = 188;
     pol_off.smem_block_optin_bytes = ctx.facts.smem_block_optin_bytes;
     pol_off.has_fp8 = ctx.facts.has_fp8;
     pol_off.has_clusters = ctx.facts.has_clusters;
     pol_off.pdl = false;
-    moe::LaunchPolicy pol_on = pol_off;
+    moe::LaunchConfig pol_on = pol_off;
     pol_on.pdl = true;
-    const moe::LaunchPolicy& pol_graph = ctx.facts.has_pdl ? pol_on : pol_off;
+    const moe::LaunchConfig& pol_graph = ctx.facts.has_pdl ? pol_on : pol_off;
     const moe::WorkspaceBytes mwb = moe::workspace_bytes(pol_graph, k_q4_max_m, 0, q4_sh);
     DeviceArray<uint8_t> mscr(std::max<std::size_t>(mwb.scratch_bytes, 256));
     DeviceArray<uint32_t> mcnt(std::max<std::size_t>(mwb.counter_bytes / sizeof(uint32_t), 128));
@@ -551,7 +551,7 @@ void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
         ex.w2_format = fmt;
         for (int q4_m : {1, k_q4_max_m}) {
             DeviceArray<float> mout(static_cast<std::size_t>(q4_m) * q4_sh.hidden);
-            auto run_once = [&](const moe::LaunchPolicy& pol) {
+            auto run_once = [&](const moe::LaunchConfig& pol) {
                 mscr.poison(0xFF, ctx.stream.get());
                 mout.poison_nan(ctx.stream.get());
                 moe::down(act_buf.get(), q4_m, didx.get(), dwts.get(), ex, nullptr, nullptr,
@@ -608,12 +608,12 @@ void test_wave2a_s8tc_m64_and_sh9_pdl(const GpuContext& ctx, Rng& rng) {
     ex.w2_layout = weights::ExpertLayout::s8tc_16x256;
     ex.gate_up = weights::GateUpLayout::split;
 
-    moe::LaunchPolicy pol_off{};
+    moe::LaunchConfig pol_off{};
     pol_off.cc = ctx.facts.cc();
     pol_off.sms = ctx.facts.sms;
     pol_off.smem_block_optin_bytes = ctx.facts.smem_block_optin_bytes;
     pol_off.pdl = false;
-    moe::LaunchPolicy pol_on = pol_off;
+    moe::LaunchConfig pol_on = pol_off;
     pol_on.pdl = true;
 
     if (!ctx.facts.has_pdl) {

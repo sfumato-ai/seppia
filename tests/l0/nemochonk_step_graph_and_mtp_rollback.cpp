@@ -760,7 +760,7 @@ void test_mtp_step_graph_no_slot_overwrite(const GpuContext& gpu) {
         }
     }
 
-    draft::DraftPolicy pol(false);
+    draft::DraftCostModel pol(false);
     SEPPIA_TEST_CHECK(!pol.should_continue_chain(1, 1, 2, 3, 1.99, 0.99, 0.0, false));
     SEPPIA_TEST_CHECK(!pol.should_continue_chain(1, 1, 2, 3, 1.99, 0.99, 0.0, true));
 

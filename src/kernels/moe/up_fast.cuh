@@ -437,7 +437,7 @@ moe_up_multi_stream_mxfp8_interleaved_kernel(const uint16_t* __restrict__ x,
 
 template <int kH, int kI, int kExperts, int k_fmt, bool k_softcap>
 inline void launch_up_fast_impl(const uint16_t* x, int m, const int32_t* idx, const Expert& expert,
-                                uint16_t* out, const LaunchPolicy& policy, bool split,
+                                uint16_t* out, const LaunchConfig& policy, bool split,
                                 bool evict_first, bool enable_pdl, cudaStream_t stream,
                                 const float2* delta_gu, float swiglu_limit = 0.0f) {
     static_assert(k_fmt == 1 || k_fmt == 2);

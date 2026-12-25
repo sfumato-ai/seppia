@@ -592,8 +592,8 @@ std::vector<lora::Linear> lora_linears(int emb_rows) {
     return out;
 }
 
-lora::KeyPolicy lora_policy(std::string expected_arch) {
-    lora::KeyPolicy p{};
+lora::KeyOps lora_policy(std::string expected_arch) {
+    lora::KeyOps p{};
     p.alias = &map_lora_alias;
     p.expected_arch = std::move(expected_arch);
     return p;

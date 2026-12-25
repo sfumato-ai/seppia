@@ -119,7 +119,7 @@ bool test_solo_tree_two_bank_deferred(const GpuContext& ctx, Rng& rng) {
     DeviceArray<__nv_bfloat16> d_qkv_ref_tmp(std::vector<__nv_bfloat16>(static_cast<std::size_t>(max_m) * qkv_dim));
     DeviceArray<__nv_bfloat16> d_out_ref(std::vector<__nv_bfloat16>(static_cast<std::size_t>(max_m) * val_dim));
 
-    kernels::gdn::DeferredBanks banks{};
+    kernels::gdn::DeferredConvBufs banks{};
     banks.conv_state[0] = d_conv_bank0.get();
     banks.conv_state[1] = d_conv_bank1.get();
     banks.qkv_conv[0] = d_qkv_stash0.get();
@@ -236,7 +236,7 @@ bool test_solo_tree_two_bank_deferred(const GpuContext& ctx, Rng& rng) {
         for (int i = 0; i < plen; ++i) prev_tc.path[i] = static_cast<int8_t>(path[static_cast<std::size_t>(i)]);
     }
 
-    kernels::gdn::CommitLayerDesc desc{};
+    kernels::gdn::CommitLayerArgs desc{};
     desc.qkv_conv = (cur_bank == 1) ? d_qkv_stash1.get() : d_qkv_stash0.get();
     desc.conv_in = (cur_bank == 1) ? d_cin_stash1.get() : d_cin_stash0.get();
     desc.a = (cur_bank == 1) ? d_a_stash1.get() : d_a_stash0.get();
@@ -248,7 +248,7 @@ bool test_solo_tree_two_bank_deferred(const GpuContext& ctx, Rng& rng) {
     desc.qkv_stride = qkv_dim;
     desc.ba_stride = v_heads;
     desc.a_is_neg_exp = false;
-    DeviceArray<kernels::gdn::CommitLayerDesc> d_desc(std::vector<kernels::gdn::CommitLayerDesc>{desc});
+    DeviceArray<kernels::gdn::CommitLayerArgs> d_desc(std::vector<kernels::gdn::CommitLayerArgs>{desc});
     CUDA_CHECK(cudaMemcpyAsync(d_prev_tc.get(), &prev_tc, sizeof(prev_tc), cudaMemcpyHostToDevice,
                                ctx.stream.get()));
     kernels::gdn::commit_all_layers(shape, d_desc.get(), 1, d_prev_tc.get(), 0, ctx.stream.get());
@@ -331,7 +331,7 @@ bool test_batch_slots_two_bank_and_departure(const GpuContext& ctx, Rng& rng) {
     DeviceArray<__nv_bfloat16> d_qkv_ref_tmp(std::vector<__nv_bfloat16>(static_cast<std::size_t>(max_rows) * qkv_dim));
     DeviceArray<__nv_bfloat16> d_out_ref(std::vector<__nv_bfloat16>(static_cast<std::size_t>(max_rows) * val_dim));
 
-    kernels::gdn::DeferredBanks banks{};
+    kernels::gdn::DeferredConvBufs banks{};
     banks.conv_state[0] = d_conv0.get();
     banks.conv_state[1] = d_conv1.get();
     banks.qkv_conv[0] = d_qkv_s0.get();
@@ -368,7 +368,7 @@ bool test_batch_slots_two_bank_and_departure(const GpuContext& ctx, Rng& rng) {
     std::vector<int32_t> prev_acc_by_slot(static_cast<std::size_t>(max_slots), 0);
 
     auto flush_batch = [&](int bank) {
-        kernels::gdn::CommitLayerDesc desc{};
+        kernels::gdn::CommitLayerArgs desc{};
         desc.qkv_conv = (bank == 1) ? d_qkv_s1.get() : d_qkv_s0.get();
         desc.conv_in = (bank == 1) ? d_cin_s1.get() : d_cin_s0.get();
         desc.a = (bank == 1) ? d_a_s1.get() : d_a_s0.get();
@@ -382,7 +382,7 @@ bool test_batch_slots_two_bank_and_departure(const GpuContext& ctx, Rng& rng) {
         desc.a_is_neg_exp = false;
         desc.conv_slot_stride_elems = conv_stride;
         desc.rec_slot_stride_elems = rec_stride;
-        DeviceArray<kernels::gdn::CommitLayerDesc> d_desc(std::vector<kernels::gdn::CommitLayerDesc>{desc});
+        DeviceArray<kernels::gdn::CommitLayerArgs> d_desc(std::vector<kernels::gdn::CommitLayerArgs>{desc});
         DeviceArray<kernels::SlotInput> d_fslots(prev_slots);
         DeviceArray<int32_t> d_facc(prev_acc_by_lane);
         kernels::gdn::commit_all_layers_slots(shape, d_desc.get(), 1, d_fslots.get(), d_facc.get(),
@@ -596,7 +596,7 @@ bool test_back_to_back_pinned_flush_h2d_race(const GpuContext& ctx, Rng& rng) {
         d_b_all.emplace_back(rand_bf16(static_cast<std::size_t>(k_tokens) * v_heads, 0.35f));
     }
 
-    kernels::gdn::DeferredBanks banks{};
+    kernels::gdn::DeferredConvBufs banks{};
     banks.conv_state[0] = d_conv0.get();
     banks.conv_state[1] = d_conv1.get();
     banks.qkv_conv[0] = d_qkv_stash0.get();
@@ -613,7 +613,7 @@ bool test_back_to_back_pinned_flush_h2d_race(const GpuContext& ctx, Rng& rng) {
     banks.prev_slot_offsets = d_prev_off.get();
     banks.prev_slot_accepted = d_prev_acc.get();
 
-    kernels::gdn::CommitLayerDesc desc{};
+    kernels::gdn::CommitLayerArgs desc{};
     desc.qkv_conv = d_qkv_stash1.get();
     desc.conv_in = d_cin_stash1.get();
     desc.a = d_a_stash1.get();
@@ -627,7 +627,7 @@ bool test_back_to_back_pinned_flush_h2d_race(const GpuContext& ctx, Rng& rng) {
     desc.a_is_neg_exp = false;
     desc.conv_slot_stride_elems = conv_stride;
     desc.rec_slot_stride_elems = rec_stride;
-    DeviceArray<kernels::gdn::CommitLayerDesc> d_desc(std::vector<kernels::gdn::CommitLayerDesc>{desc});
+    DeviceArray<kernels::gdn::CommitLayerArgs> d_desc(std::vector<kernels::gdn::CommitLayerArgs>{desc});
 
     auto pin_opt = cuda::try_pin(sizeof(kernels::SlotInput) * 2u + sizeof(int32_t));
     cuda::PinnedHost pinned =

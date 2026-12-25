@@ -144,7 +144,7 @@ void run_decode_case(const GpuContext& ctx, int hidden, int inter, int experts, 
     shape.act = act;
     shape.act_clamp = act_clamp;
 
-    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
     const auto wb = kmoe::workspace_bytes(pol, 8, 0, shape);
     DeviceArray<uint8_t> d_scratch(std::max<std::size_t>(wb.scratch_bytes, 256));
     DeviceArray<uint32_t> d_counters(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64));
@@ -288,7 +288,7 @@ void test_graph_replay_split_u4(const GpuContext& ctx) {
     shape.act = kmoe::MoeAct::squared_relu_tanh;
     shape.act_clamp = 16.0f;
 
-    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
     const auto wb = kmoe::workspace_bytes(pol, 1, 0, shape);
     DeviceArray<uint8_t> d_scratch(std::max<std::size_t>(wb.scratch_bytes, 256));
     DeviceArray<uint32_t> d_counters(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64));
@@ -376,7 +376,7 @@ void test_wgemm_mxfp4_prefill(const GpuContext& ctx) {
     const kmoe::RouteWork rw = kmoe::bind_route_work(rws, tokens, shape);
     kmoe::route(d_idx.get(), tokens, rw, ctx.stream.get());
 
-    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
     DeviceArray<uint16_t> d_act(static_cast<std::size_t>(nslots) * inter);
     DeviceArray<uint16_t> d_down(static_cast<std::size_t>(nslots) * hidden);
     kmoe::wgemm_gate_up(ex, d_x.get(), tokens, rw, d_act.get(), pol, ctx.stream.get());
@@ -449,7 +449,7 @@ void test_wgemm_mxfp4_w4a8_tr96_boundaries(const GpuContext& ctx) {
     shape.act = kmoe::MoeAct::squared_relu_tanh;
     shape.act_clamp = 16.0f;
 
-    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
     const bool has_w4a8 =
         kmoe::wgemm_mxfp4_w4a8_supported(weights::ExpertFormat::mxfp4,
                                          weights::GateUpLayout::nongated, true, pol, shape) &&
@@ -536,7 +536,7 @@ void test_wgemm_mxfp4_120a_fulltile_partial_cta(const GpuContext& ctx) {
     const int inter = 256;
     const int experts = 2;
     const int top_k = 1;
-    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
 
     const std::array<int, 19> k_pairs{1,  15, 16, 17, 31, 32, 33, 47,  48, 49,
                                       63, 64, 65, 80, 95, 96, 97, 144, 192};
@@ -821,7 +821,7 @@ void test_unhappy_paths(const GpuContext& ctx) {
     bad_act.top_k = 2;
     bad_act.act = kmoe::MoeAct::swiglu;
 
-    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
     bool threw = false;
     try {
         kmoe::up(reinterpret_cast<const uint16_t*>(0x1000), 1,
@@ -836,7 +836,7 @@ void test_unhappy_paths(const GpuContext& ctx) {
     const kmoe::Shape sh_ng{4096, 1536, 8, 4, false, 0.0f, kmoe::MoeAct::squared_relu_tanh, 16.0f};
     const kmoe::Shape sh_bad_k{192, 256, 4, 2, false};
     const kmoe::Shape sh_bad_n{256, 192, 4, 2, false, 0.0f, kmoe::MoeAct::squared_relu_tanh, 16.0f};
-    kmoe::LaunchPolicy pol_sm75 = pol;
+    kmoe::LaunchConfig pol_sm75 = pol;
     pol_sm75.cc = 75;
     SEPPIA_TEST_CHECK(
         kmoe::wgemm_q8_supported(weights::ExpertFormat::mxfp4, weights::GateUpLayout::split, true,
@@ -866,7 +866,7 @@ void test_unhappy_paths(const GpuContext& ctx) {
     kmoe::RouteWork dummy_rw{};
     dummy_rw.shape = sh_ok;
     dummy_rw.tiles_n = reinterpret_cast<int32_t*>(0x1000);
-    dummy_rw.tiles = reinterpret_cast<kmoe::TileDesc*>(0x1000);
+    dummy_rw.tiles = reinterpret_cast<kmoe::TileArgs*>(0x1000);
     dummy_rw.pair_token = reinterpret_cast<int32_t*>(0x1000);
     dummy_rw.pair_dst = reinterpret_cast<int32_t*>(0x1000);
     SEPPIA_TEST_THROWS(
@@ -905,7 +905,7 @@ void run_q8_prefill_case(const GpuContext& ctx, int hidden, int inter, int exper
     shape.act = act;
     shape.act_clamp = act_clamp;
 
-    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
     SEPPIA_TEST_CHECK(kmoe::wgemm_q8_supported(weights::ExpertFormat::mxfp4, layout, true, pol,
                                                shape));
     SEPPIA_TEST_CHECK(kmoe::wgemm_q8_supported(weights::ExpertFormat::mxfp4,
@@ -1054,7 +1054,7 @@ void test_nn_moe_prefill_dispatch(const GpuContext& ctx) {
     kmoe::topk(d_logits.get(), nullptr, tokens, d_idx.get(), d_wts.get(), rw.counts,
                ctx.stream.get(), shape, RouterScore::softmax);
     kmoe::route(d_idx.get(), tokens, rw, ctx.stream.get());
-    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
     DeviceArray<uint16_t> d_act(static_cast<std::size_t>(tokens * top_k) * inter);
     DeviceArray<uint16_t> d_dn(static_cast<std::size_t>(tokens * top_k) * hidden);
     DeviceArray<uint16_t> d_ref(static_cast<std::size_t>(tokens) * hidden);
@@ -1135,7 +1135,7 @@ void test_decode_misses_and_overlap(const GpuContext& ctx) {
         shape.act = tc.act;
         shape.act_clamp = tc.act_clamp;
 
-        kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+        kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
         pol.sms = tc.sms_override;
         const auto wb = kmoe::workspace_bytes(pol, 8, 0, shape);
         DeviceArray<uint8_t> d_scratch(std::max<std::size_t>(wb.scratch_bytes, 256));
@@ -1277,7 +1277,7 @@ void test_decode_misses_and_overlap(const GpuContext& ctx) {
         shape.act = kmoe::MoeAct::squared_relu_tanh;
         shape.act_clamp = 16.0f;
 
-        const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+        const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
         const auto wb = kmoe::workspace_bytes(pol, 8, 0, shape);
         DeviceArray<uint8_t> d_scratch(std::max<std::size_t>(wb.scratch_bytes, 256));
         DeviceArray<uint32_t> d_counters(
@@ -1401,7 +1401,7 @@ void run_decode_bench(const GpuContext& ctx) {
         shape.act = cfg.act;
         shape.act_clamp = (cfg.act == kmoe::MoeAct::squared_relu_tanh) ? 16.0f : 0.0f;
 
-        kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+        kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
         if (cfg.sms_override > 0) pol.sms = cfg.sms_override;
         const auto wb = kmoe::workspace_bytes(pol, 8, 0, shape);
         DeviceArray<uint8_t> d_scratch(std::max<std::size_t>(wb.scratch_bytes, 256));
@@ -1522,7 +1522,7 @@ void run_bench_or_ncu(const GpuContext& ctx, RunMode mode, int ncu_m, int ncu_in
                          {ncu_m}});
     }
 
-    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
     cuda::Event ev0 = cuda::Event::create(0);
     cuda::Event ev1 = cuda::Event::create(0);
 
@@ -1784,7 +1784,7 @@ void test_mxfp4_down_sparse_col_bitexact(const GpuContext& ctx) {
     shape.act = kmoe::MoeAct::squared_relu_tanh;
     shape.act_clamp = 16.0f;
 
-    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
     const auto wb = kmoe::workspace_bytes(pol, 32, 0, shape);
     const std::size_t scratch_b = std::max<std::size_t>(
         wb.scratch_bytes, static_cast<std::size_t>(32) * 4u * hidden * sizeof(float));
@@ -1894,7 +1894,7 @@ void test_wgemm_mxfp4_col_g32_prefill(const GpuContext& ctx) {
     shape.act = kmoe::MoeAct::squared_relu_tanh;
     shape.act_clamp = 16.0f;
 
-    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
     for (int tokens : {17, 64, 160}) {
         const int nslots = tokens * top_k;
         const auto h_af = gen.vec_bf16(static_cast<std::size_t>(nslots) * inter, 0.5f);

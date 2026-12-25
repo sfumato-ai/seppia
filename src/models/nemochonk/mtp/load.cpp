@@ -210,8 +210,8 @@ void parse_mtp_json_override(const std::filesystem::path& path, MtpConfig& cfg) 
             }
             if (m->contains("norm_strategy") && (*m)["norm_strategy"].is_string()) {
                 cfg.norm_strategy = ((*m)["norm_strategy"].get<std::string>() == "eagle")
-                                        ? MtpNormStrategy::eagle
-                                        : MtpNormStrategy::megatron;
+                                        ? MtpNormMode::eagle
+                                        : MtpNormMode::megatron;
             }
             if (m->contains("dsa_heads") && (*m)["dsa_heads"].is_number_integer()) {
                 cfg.dsa_heads = (*m)["dsa_heads"].get<int>();
@@ -324,7 +324,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
     const std::string ml = "mtp.layers.0.";
     const std::string lml = "language_model.mtp.layers.0.";
 
-    if (w->cfg.norm_strategy == MtpNormStrategy::megatron) {
+    if (w->cfg.norm_strategy == MtpNormMode::megatron) {
         const auto* enorm_ti = find_canon_or(
             "mtp.enorm.weight",
             {bp + "nextn.enorm.weight", mp + "enorm.weight", "language_model.mtp.enorm.weight",

@@ -162,7 +162,7 @@ void validate_up_args(const uint16_t* x_bf16, int m, const int32_t* idx, const E
 
 template <int kH, int kI, int kExperts, bool k_softcap>
 void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-             uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
+             uint16_t* out_bf16, const LaunchConfig& policy, cudaStream_t stream,
              const float2* delta_gu, float swiglu_limit) {
     using D = MoeDims<kH, kI, kExperts>;
     const ExpertFormat fmt = expert.w13_format;
@@ -465,7 +465,7 @@ void launch_up_runtime_s8tc(dim3 grid, const uint16_t* x_bf16, const int32_t* id
 }
 
 void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-                uint16_t* out_bf16, const LaunchPolicy& policy, const Shape& shape,
+                uint16_t* out_bf16, const LaunchConfig& policy, const Shape& shape,
                 cudaStream_t stream, const float2* delta_gu) {
     const ExpertFormat fmt = expert.w13_format;
     const auto* w = static_cast<const uint8_t*>(expert.w13);
@@ -534,7 +534,7 @@ UpPath pick_up_path(const Expert& expert, int m, const Shape& shape, const float
 }
 
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-        uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
+        uint16_t* out_bf16, const LaunchConfig& policy, cudaStream_t stream,
         const Shape& shape, const float2* delta_gu, const Workspace* ws) {
     validate_up_args(x_bf16, m, idx, expert, out_bf16, shape, delta_gu);
     switch (pick_up_path(expert, m, shape, delta_gu, ws)) {

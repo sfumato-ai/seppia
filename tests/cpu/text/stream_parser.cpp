@@ -2079,7 +2079,7 @@ void test_shared_chat_format_and_grammar_16_thread_tsan() {
         k_recipient_specials_lit_sep, k_tmpl,
         make_recipient_dialect(ToolFraming::inline_xml, true, false));
 
-    GrammarEngine engine(fmt_rec);
+    GrammarCache engine(fmt_rec);
 
     const std::vector<int32_t> hdr_ids = fmt_hdr.tokenizer().encode(
         "<|msg|><|think|>t<|end|><|msg|><|text|>中文🚀<|end|><|msg|>f<|tool|>"

@@ -73,7 +73,7 @@ struct MoeCachePlane {
     }
 };
 
-struct MoeCacheBank {
+struct MoeCache {
     std::vector<MoeCachePlane> planes;
     std::vector<gpu::CacheLayer> layers;
     std::vector<kernels::moe::cache::Table*> tables;
@@ -137,7 +137,7 @@ static_assert(std::is_trivially_copyable_v<KvVmmPlane>);
 struct ElasticVmmContext {
     std::span<const KvVmmPlane> kv_planes;
     cuda::VmmReservoir* reservoir = nullptr;
-    MoeCacheBank* moe_bank = nullptr;
+    MoeCache* moe_bank = nullptr;
     models::SpillMoe* spill_moe = nullptr;
     draft::Drafter* drafter = nullptr;
     Stream stream = nullptr;
@@ -165,11 +165,8 @@ struct ElasticVmmResult {
 };
 static_assert(std::is_trivially_copyable_v<ElasticVmmResult>);
 
-struct ElasticVmmController {
-    static ElasticVmmResult grow(const ElasticVmmContext& ctx, int target_pages);
-    static ElasticVmmResult shrink(const ElasticVmmContext& ctx, int target_pages);
-};
-static_assert(!std::is_polymorphic_v<ElasticVmmController>);
+ElasticVmmResult elastic_vmm_grow(const ElasticVmmContext& ctx, int target_pages);
+ElasticVmmResult elastic_vmm_shrink(const ElasticVmmContext& ctx, int target_pages);
 
 }  // namespace seppia::model
 
@@ -178,9 +175,9 @@ struct ElasticCacheState;
 }
 
 namespace seppia::model {
-models::ElasticCacheState summarize_elastic_cache_state(const MoeCacheBank& bank,
+models::ElasticCacheState summarize_elastic_cache_state(const MoeCache& bank,
                                                         const models::SpillMoe* spill) noexcept;
-SpillStats summarize_spill_stats(const MoeCacheBank& bank, const models::SpillMoe* spill,
+SpillStats summarize_spill_stats(const MoeCache& bank, const models::SpillMoe* spill,
                                  const gpu::MemoryPlan& plan) noexcept;
 void report_moe_cache_stats(std::string_view tag,
                             std::span<const kernels::moe::cache::Stats* const> stat_ptrs,

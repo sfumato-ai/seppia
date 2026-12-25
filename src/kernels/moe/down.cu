@@ -371,7 +371,7 @@ template <int kH, int kI, int kExperts>
 void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                const Expert& expert, const float* conv_w, float* conv_state,
                float* out_f32, float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
-               const LaunchPolicy& policy, cudaStream_t stream) {
+               const LaunchConfig& policy, cudaStream_t stream) {
     const ExpertFormat fmt = expert.w2_format;
 
     bool use_split = false;
@@ -542,7 +542,7 @@ void launch_down_runtime_s8tc(dim3 grid, const uint16_t* act_bf16, int m, const 
 
 void down_runtime(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                   const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
-                  float* conv_hist_f32, const uint64_t* tree_mask, const LaunchPolicy& policy,
+                  float* conv_hist_f32, const uint64_t* tree_mask, const LaunchConfig& policy,
                   const Shape& shape, cudaStream_t stream) {
     SEPPIA_CHECK(conv_w == nullptr || m <= k_max_m, "moe::down: conv_w requires m <= 8");
     const ExpertFormat fmt = expert.w2_format;
@@ -595,7 +595,7 @@ void down_runtime(const uint16_t* act_bf16, int m, const int32_t* idx, const flo
 void down_dispatch(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                    const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
                    float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
-                   const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape,
+                   const LaunchConfig& policy, cudaStream_t stream, const Shape& shape,
                    const char* err) {
     validate_down_args(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                        shape);
@@ -688,7 +688,7 @@ DownPath pick_down_path(const Expert& expert, int m, const Shape& shape, const f
 
 void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
           const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
-          float* conv_hist_f32, const Workspace& ws, const LaunchPolicy& policy,
+          float* conv_hist_f32, const Workspace& ws, const LaunchConfig& policy,
           cudaStream_t stream, const Shape& shape) {
     down_dispatch(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                   nullptr, ws, policy, stream, shape, "moe::down: unsupported MoE shape");
@@ -697,7 +697,7 @@ void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
 void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
                float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
-               const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape) {
+               const LaunchConfig& policy, cudaStream_t stream, const Shape& shape) {
     down_dispatch(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                   tree_mask, ws, policy, stream, shape, "moe::down_tree: unsupported MoE shape");
 }

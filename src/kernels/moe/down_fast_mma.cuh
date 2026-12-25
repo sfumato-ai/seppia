@@ -331,7 +331,7 @@ template <int kH, int kI, int kExperts, int k_fmt, bool Tree>
 inline void launch_down_fast_impl(const uint16_t* act, int m, const int32_t* idx, const float* wts,
                                   const Expert& expert, const float* conv_w, float* conv_state,
                                   float* out, float* conv_hist, const uint64_t* tree_mask,
-                                  const Workspace& ws, const LaunchPolicy& policy, bool evict_first,
+                                  const Workspace& ws, const LaunchConfig& policy, bool evict_first,
                                   bool enable_pdl, cudaStream_t stream) {
     static_assert(k_fmt == 1 || k_fmt == 2);
     using D = MoeDims<kH, kI, kExperts>;

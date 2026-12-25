@@ -268,11 +268,11 @@ void eval_up_act_row_scalar(kernels::UpActMode mode, const float* gate, const fl
 
 }  // namespace
 
-LayerLruState::LayerLruState(int experts, int slots, LruPolicyConfig cfg) {
+LayerLruState::LayerLruState(int experts, int slots, LruConfig cfg) {
     reset(experts, slots, cfg);
 }
 
-void LayerLruState::reset(int experts, int slots, LruPolicyConfig cfg) {
+void LayerLruState::reset(int experts, int slots, LruConfig cfg) {
     SEPPIA_CHECK(experts >= 0 && slots >= 0, "LayerLruState::reset: negative count");
     experts_ = experts;
     capacity_slots_ = slots;

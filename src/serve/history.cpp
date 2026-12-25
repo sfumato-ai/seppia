@@ -381,7 +381,7 @@ StatsHistory::StatsHistory(std::size_t capacity, int interval_ms, bool zdr)
       zdr_(zdr),
       broker_(std::make_shared<SseBroker>()) {}
 
-void StatsHistory::SseBroker::remove(const std::shared_ptr<SseSubscriber>& sub) noexcept {
+void StatsHistory::SseBroker::remove(const std::shared_ptr<SseClient>& sub) noexcept {
     std::lock_guard lk(mu);
     subscribers.erase(std::remove(subscribers.begin(), subscribers.end(), sub), subscribers.end());
 }
@@ -490,7 +490,7 @@ void StatsHistory::record_log(const log::Entry& entry) {
 }
 
 void StatsHistory::broadcast_sse(std::string_view event_name, std::string_view json_payload) {
-    std::vector<std::shared_ptr<SseSubscriber>> targets;
+    std::vector<std::shared_ptr<SseClient>> targets;
     {
         std::lock_guard lk(broker_->mu);
         if (broker_->closed || broker_->subscribers.empty()) return;
@@ -532,7 +532,7 @@ void StatsHistory::broadcast_sse(std::string_view event_name, std::string_view j
 bool StatsHistory::attach_sse(AsyncResponseHandle handle,
                               std::vector<std::pair<std::string, std::string>> headers,
                               int max_events) {
-    auto sub = std::make_shared<SseSubscriber>();
+    auto sub = std::make_shared<SseClient>();
     sub->handle = handle;
     sub->max_events = std::max(0, max_events);
     {
@@ -540,7 +540,7 @@ bool StatsHistory::attach_sse(AsyncResponseHandle handle,
         if (broker_->closed) return false;
         broker_->subscribers.erase(
             std::remove_if(broker_->subscribers.begin(), broker_->subscribers.end(),
-                           [](const std::shared_ptr<SseSubscriber>& s) {
+                           [](const std::shared_ptr<SseClient>& s) {
                                return !s || s->handle.is_closed();
                            }),
             broker_->subscribers.end());
@@ -548,7 +548,7 @@ bool StatsHistory::attach_sse(AsyncResponseHandle handle,
         broker_->subscribers.push_back(sub);
     }
 
-    SseStreamHandler sse;
+    SseStreamOps sse;
     sse.headers = std::move(headers);
     std::shared_ptr<SseBroker> broker = broker_;
     sse.pump = [broker, sub](std::string& out) -> bool {
@@ -591,7 +591,7 @@ std::size_t StatsHistory::sse_subscriber_count() const {
 }
 
 void StatsHistory::close_all_sse() noexcept {
-    std::vector<std::shared_ptr<SseSubscriber>> targets;
+    std::vector<std::shared_ptr<SseClient>> targets;
     {
         std::lock_guard lk(broker_->mu);
         broker_->closed = true;

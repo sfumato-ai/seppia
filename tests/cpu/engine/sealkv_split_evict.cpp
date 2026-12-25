@@ -470,18 +470,18 @@ void test_short_prompt_sealkv_preserves_pin() {
         SEPPIA_TEST_EQ(pool.stats().evictable_unpinned_pages(), 10);
 
         std::vector<int32_t> extra;
-        SEPPIA_TEST_CHECK(pool.reserve_slot_pages(s0, 15, extra, KvEvictPolicy::unpinned));
+        SEPPIA_TEST_CHECK(pool.reserve_slot_pages(s0, 15, extra, KvEvictMode::unpinned));
         SEPPIA_TEST_EQ(pool.find_checkpoint_slot(short_b, {}, 0), -1);
         SEPPIA_TEST_EQ(pool.find_checkpoint_slot(short_a, {}, 0), ck_a.checkpoint_slot);
         SEPPIA_TEST_EQ(pool.stats().active_pinned_checkpoint_pages, 10);
         SEPPIA_TEST_EQ(pool.stats().evictable_unpinned_pages(), 0);
 
-        SEPPIA_TEST_CHECK(pool.reserve_slot_pages(s0, 5, extra, KvEvictPolicy::unpinned));
+        SEPPIA_TEST_CHECK(pool.reserve_slot_pages(s0, 5, extra, KvEvictMode::unpinned));
         SEPPIA_TEST_EQ(pool.stats().free_pages, 0);
-        SEPPIA_TEST_CHECK(!pool.reserve_slot_pages(s0, 5, extra, KvEvictPolicy::unpinned));
+        SEPPIA_TEST_CHECK(!pool.reserve_slot_pages(s0, 5, extra, KvEvictMode::unpinned));
         SEPPIA_TEST_EQ(pool.find_checkpoint_slot(short_a, {}, 0), ck_a.checkpoint_slot);
 
-        SEPPIA_TEST_CHECK(pool.reserve_slot_pages(s0, 5, extra, KvEvictPolicy::all));
+        SEPPIA_TEST_CHECK(pool.reserve_slot_pages(s0, 5, extra, KvEvictMode::all));
         SEPPIA_TEST_EQ(pool.find_checkpoint_slot(short_a, {}, 0), -1);
         SEPPIA_TEST_EQ(pool.stats().active_pinned_checkpoint_pages, 0);
         pool.release_slot(s0);
@@ -732,13 +732,13 @@ void test_post_attach_radix_split_under_active_pressure() {
         const int drain_free = pool.stats().free_pages;
         std::vector<int32_t> extra;
         if (drain_free > 0) {
-            SEPPIA_TEST_CHECK(pool.reserve_slot_pages(s0, drain_free, extra, KvEvictPolicy::none));
+            SEPPIA_TEST_CHECK(pool.reserve_slot_pages(s0, drain_free, extra, KvEvictMode::none));
         }
         SEPPIA_TEST_EQ(pool.stats().free_pages, 0);
 
         const int evictable = pool.stats().evictable_unpinned_pages();
         SEPPIA_TEST_CHECK(evictable >= 15);
-        SEPPIA_TEST_CHECK(pool.reserve_slot_pages(s0, evictable, extra, KvEvictPolicy::unpinned));
+        SEPPIA_TEST_CHECK(pool.reserve_slot_pages(s0, evictable, extra, KvEvictMode::unpinned));
         SEPPIA_TEST_EQ(pool.find_checkpoint_slot(p_idle, {}, 0), -1);
         SEPPIA_TEST_EQ(pool.find_checkpoint_slot(p0, {}, 0), ck_s0_1024.checkpoint_slot);
         SEPPIA_TEST_EQ(pool.find_checkpoint_slot(std::span<const int32_t>(p0.data(), 800), {}, 0),
@@ -749,7 +749,7 @@ void test_post_attach_radix_split_under_active_pressure() {
                        ck_s1_800.checkpoint_slot);
         SEPPIA_TEST_EQ(pool.stats().free_pages, 0);
         SEPPIA_TEST_EQ(pool.stats().evictable_unpinned_pages(), 0);
-        SEPPIA_TEST_CHECK(!pool.reserve_slot_pages(s0, 1, extra, KvEvictPolicy::unpinned));
+        SEPPIA_TEST_CHECK(!pool.reserve_slot_pages(s0, 1, extra, KvEvictMode::unpinned));
 
         pool.release_slot(s1);
         SEPPIA_TEST_EQ(pool.stats().active_pinned_checkpoint_pages, 45);
@@ -757,9 +757,9 @@ void test_post_attach_radix_split_under_active_pressure() {
         const int free_after_s1 = pool.stats().free_pages;
         if (free_after_s1 > 0) {
             SEPPIA_TEST_CHECK(
-                pool.reserve_slot_pages(s0, free_after_s1, extra, KvEvictPolicy::none));
+                pool.reserve_slot_pages(s0, free_after_s1, extra, KvEvictMode::none));
         }
-        SEPPIA_TEST_CHECK(pool.reserve_slot_pages(s0, 15, extra, KvEvictPolicy::unpinned));
+        SEPPIA_TEST_CHECK(pool.reserve_slot_pages(s0, 15, extra, KvEvictMode::unpinned));
         SEPPIA_TEST_EQ(pool.find_checkpoint_slot(std::span<const int32_t>(p1.data(), 800), {}, 0),
                        -1);
         SEPPIA_TEST_EQ(pool.find_checkpoint_slot(p0, {}, 0), ck_s0_1024.checkpoint_slot);
@@ -768,7 +768,7 @@ void test_post_attach_radix_split_under_active_pressure() {
         SEPPIA_TEST_EQ(pool.find_checkpoint_slot(std::span<const int32_t>(p1.data(), 640), {}, 0),
                        ck_shared_640.checkpoint_slot);
 
-        const KvCowResult cow = pool.cow_page(s0, 34, KvEvictPolicy::all);
+        const KvCowResult cow = pool.cow_page(s0, 34, KvEvictMode::all);
         SEPPIA_TEST_CHECK(cow.is_ok && cow.is_copied);
         SEPPIA_TEST_EQ(pool.stats().active_pinned_checkpoint_pages, 15);
         SEPPIA_TEST_EQ(pool.find_checkpoint_slot(std::span<const int32_t>(p1.data(), 640), {}, 0),
@@ -871,10 +871,10 @@ void test_concurrent_c4_8thread_hard_cap_tsan() {
                         const uint64_t req_id =
                             static_cast<uint64_t>(t * 10000 + it + 1);
                         int32_t sid = pool.admit_slot(req_id, m, extra_pages, 0, -1,
-                                                      KvEvictPolicy::unpinned);
+                                                      KvEvictMode::unpinned);
                         if (sid < 0) {
                             sid = pool.admit_slot(req_id, m, extra_pages, 0, -1,
-                                                  KvEvictPolicy::all);
+                                                  KvEvictMode::all);
                         }
                         if (sid < 0) {
                             (void)pool.stats();
@@ -886,13 +886,13 @@ void test_concurrent_c4_8thread_hard_cap_tsan() {
 
                         if (is_short) {
                             (void)pool.attach_checkpoint(sid, prompt, {}, false, true,
-                                                         KvEvictPolicy::unpinned);
+                                                         KvEvictMode::unpinned);
                         } else {
                             (void)pool.attach_checkpoint(
                                 sid, std::span<const int32_t>(prompt.data(), 512), {}, false, false,
-                                KvEvictPolicy::unpinned);
+                                KvEvictMode::unpinned);
                             (void)pool.attach_checkpoint(sid, prompt, {}, false, false,
-                                                         KvEvictPolicy::all);
+                                                         KvEvictMode::all);
                         }
 
                         const KvPoolStats ks = pool.stats();
@@ -903,11 +903,11 @@ void test_concurrent_c4_8thread_hard_cap_tsan() {
 
                         std::vector<int32_t> alloc_pages;
                         if (!pool.reserve_slot_pages(sid, 4, alloc_pages,
-                                                     KvEvictPolicy::unpinned)) {
-                            (void)pool.reserve_slot_pages(sid, 4, alloc_pages, KvEvictPolicy::all);
+                                                     KvEvictMode::unpinned)) {
+                            (void)pool.reserve_slot_pages(sid, 4, alloc_pages, KvEvictMode::all);
                         }
                         if ((rng() & 3u) == 0u && !is_short) {
-                            (void)pool.cow_page(sid, 10, KvEvictPolicy::unpinned);
+                            (void)pool.cow_page(sid, 10, KvEvictMode::unpinned);
                         }
                         (void)pool.find_checkpoint_slot(prompt, {}, 0);
                         pool.release_slot(sid);
@@ -1051,7 +1051,7 @@ void test_evict_cached_above_preserves_active_pinned_seal_checkpoint() {
     const int32_t s1 = pool.admit_slot(3, {}, 18, 0);
     SEPPIA_TEST_CHECK(s1 >= 0);
     const KvCheckpointResult ckpt =
-        pool.attach_checkpoint(s1, p288, {}, false, true, KvEvictPolicy::all);
+        pool.attach_checkpoint(s1, p288, {}, false, true, KvEvictMode::all);
     SEPPIA_TEST_CHECK(ckpt.checkpoint_slot >= 0 && ckpt.is_newly_attached);
 
     (void)pool.evict_cached_above(20);
@@ -1089,13 +1089,13 @@ void test_attach_seal_checkpoint_does_not_evict_own_sealed_node() {
     SEPPIA_TEST_CHECK(s1 >= 0 && s2 >= 0);
 
     const KvCheckpointResult tight =
-        pool.attach_checkpoint(s1, p288, {}, false, true, KvEvictPolicy::all);
+        pool.attach_checkpoint(s1, p288, {}, false, true, KvEvictMode::all);
     SEPPIA_TEST_CHECK(tight.checkpoint_slot < 0);
     pool.verify_invariants();
 
     pool.release_slot(s2);
     const KvCheckpointResult ok =
-        pool.attach_checkpoint(s1, p288, {}, false, true, KvEvictPolicy::all);
+        pool.attach_checkpoint(s1, p288, {}, false, true, KvEvictMode::all);
     SEPPIA_TEST_CHECK(ok.checkpoint_slot >= 0 && ok.is_newly_attached);
     pool.verify_invariants();
 

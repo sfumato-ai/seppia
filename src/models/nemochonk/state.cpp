@@ -374,7 +374,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
                 model_.gdn_k_heads * sizeof(uint16_t),
             k_align);
         const std::size_t desc_b = math::align_up(
-            static_cast<std::size_t>(st.num_gdp) * sizeof(kernels_nc::GdpCommitLayerDesc), k_align);
+            static_cast<std::size_t>(st.num_gdp) * sizeof(kernels_nc::GdpCommitLayerArgs), k_align);
         const std::size_t stash_total =
             static_cast<std::size_t>(st.num_gdp) * (cin_b + a_b + b_b) + desc_b +
             math::align_up(sizeof(kernels::TreeCommit), k_align) +
@@ -394,7 +394,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
             st.gdp_a_stash[gi] = reinterpret_cast<__nv_bfloat16*>(sp); sp += a_b;
             st.gdp_b_stash[gi] = reinterpret_cast<__nv_bfloat16*>(sp); sp += b_b;
         }
-        st.dev_gdp_commit_descs = reinterpret_cast<kernels_nc::GdpCommitLayerDesc*>(sp);
+        st.dev_gdp_commit_descs = reinterpret_cast<kernels_nc::GdpCommitLayerArgs*>(sp);
         sp += desc_b;
         st.dev_flush_tree_commit = reinterpret_cast<kernels::TreeCommit*>(sp);
         sp += math::align_up(sizeof(kernels::TreeCommit), k_align);
@@ -404,12 +404,12 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         sp += math::align_up(k_max_active_slots * sizeof(int32_t), k_align);
         st.dev_flush_commits = reinterpret_cast<kernels::SlotTreeCommit*>(sp);
 
-        std::vector<kernels_nc::GdpCommitLayerDesc> h_descs(
+        std::vector<kernels_nc::GdpCommitLayerArgs> h_descs(
             static_cast<std::size_t>(st.num_gdp));
         for (const LayerWeights& lw : weights_->layers) {
             if (lw.mixer != MixerKind::gdp) continue;
             const auto gi = static_cast<std::size_t>(lw.gdp_index);
-            h_descs[gi] = kernels_nc::GdpCommitLayerDesc{
+            h_descs[gi] = kernels_nc::GdpCommitLayerArgs{
                 .a_stash = st.gdp_a_stash[gi],
                 .b_stash = st.gdp_b_stash[gi],
                 .conv_in_stash = st.gdp_conv_in_stash[gi],
@@ -425,7 +425,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
             };
         }
         CUDA_CHECK(cudaMemcpyAsync(st.dev_gdp_commit_descs, h_descs.data(),
-                                   h_descs.size() * sizeof(kernels_nc::GdpCommitLayerDesc),
+                                   h_descs.size() * sizeof(kernels_nc::GdpCommitLayerArgs),
                                    cudaMemcpyHostToDevice, stream_.get()));
     }
 
@@ -796,8 +796,8 @@ model::ElasticVmmResult run_nemochonk_elastic_kv(State& st, Weights& weights,
         .before_remap = std::move(before_remap),
     };
     const model::ElasticVmmResult res =
-        is_grow ? model::ElasticVmmController::grow(ctx, target_pages)
-                : model::ElasticVmmController::shrink(ctx, target_pages);
+        is_grow ? model::elastic_vmm_grow(ctx, target_pages)
+                : model::elastic_vmm_shrink(ctx, target_pages);
     if (kv_res && is_grow && res.mapped_pages > prev_pages) {
         try {
             st.kv_resident.ensure_pages(res.mapped_pages, stream);
@@ -806,7 +806,7 @@ model::ElasticVmmResult run_nemochonk_elastic_kv(State& st, Weights& weights,
             rb.current_mapped_pages = res.mapped_pages;
             rb.init_mapped_pages = prev_pages;
             rb.before_remap = {};
-            (void)model::ElasticVmmController::shrink(rb, prev_pages);
+            (void)model::elastic_vmm_shrink(rb, prev_pages);
             return model::ElasticVmmResult{.mapped_pages = prev_pages,
                                            .graphs_invalidated = res.graphs_invalidated,
                                            .oom_clamped = true};

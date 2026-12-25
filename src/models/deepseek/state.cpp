@@ -615,7 +615,7 @@ int RuntimeState::grow_kv_pages(int target_pages, int min_target_pages,
         .log_prefix = "deepseek",
         .before_remap = std::move(before_remap),
     };
-    const model::ElasticVmmResult res = model::ElasticVmmController::grow(ctx, clamped);
+    const model::ElasticVmmResult res = model::elastic_vmm_grow(ctx, clamped);
     if (kv_res && res.mapped_pages > prev_pages) {
         try {
             kv_resident->ensure_pages(res.mapped_pages, stream);
@@ -624,7 +624,7 @@ int RuntimeState::grow_kv_pages(int target_pages, int min_target_pages,
             rb.current_mapped_pages = res.mapped_pages;
             rb.init_mapped_pages = std::max(1, prev_pages);
             rb.before_remap = {};
-            (void)model::ElasticVmmController::shrink(rb, std::max(1, prev_pages));
+            (void)model::elastic_vmm_shrink(rb, std::max(1, prev_pages));
             mapped_kv_pages = prev_pages;
             return mapped_kv_pages;
         }
@@ -672,7 +672,7 @@ int RuntimeState::shrink_kv_pages(int target_pages, bool release_to_driver,
         .log_prefix = "deepseek",
         .before_remap = std::move(before_remap),
     };
-    const model::ElasticVmmResult res = model::ElasticVmmController::shrink(ctx, clamped);
+    const model::ElasticVmmResult res = model::elastic_vmm_shrink(ctx, clamped);
     mapped_kv_pages = res.mapped_pages;
     return mapped_kv_pages;
 }

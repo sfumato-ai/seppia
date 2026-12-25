@@ -368,8 +368,8 @@ model::ElasticVmmResult run_inkling2_elastic_kv(State& st, const RuntimeConfig& 
         .log_prefix = "inkling2",
         .before_remap = std::move(before_remap),
     };
-    return is_grow ? model::ElasticVmmController::grow(ctx, target_pages)
-                   : model::ElasticVmmController::shrink(ctx, target_pages);
+    return is_grow ? model::elastic_vmm_grow(ctx, target_pages)
+                   : model::elastic_vmm_shrink(ctx, target_pages);
 }
 
 }  // namespace

@@ -67,7 +67,7 @@ inline int clip_constrained_draft(TokenConstraint* constraint,
     return valid_tokens;
 }
 
-struct WideVerifyPolicy {
+struct WideVerifyConfig {
     int max_decode_m = 8;
     int min_wide_draft_tokens = 15;
     int max_wide_draft_tokens = draft::k_suffix_wide_max_tokens;
@@ -105,8 +105,8 @@ struct WideVerifyPolicy {
     }
 };
 
-static_assert(std::is_trivially_copyable_v<WideVerifyPolicy>);
-static_assert(!std::is_polymorphic_v<WideVerifyPolicy>);
+static_assert(std::is_trivially_copyable_v<WideVerifyConfig>);
+static_assert(!std::is_polymorphic_v<WideVerifyConfig>);
 
 struct SoloConstraintGate {
     bool constrain_round = false;

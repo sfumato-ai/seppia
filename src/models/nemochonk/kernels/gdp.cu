@@ -517,7 +517,7 @@ gdp_decode_slots_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat
 }
 
 __global__ void __launch_bounds__(256, 2)
-gdp_commit_all_layers_kernel(const GdpCommitLayerDesc* __restrict__ descs, int num_layers,
+gdp_commit_all_layers_kernel(const GdpCommitLayerArgs* __restrict__ descs, int num_layers,
                              const kernels::TreeCommit* __restrict__ commit_dev, int heads,
                              int channels, float decay_min) {
     __shared__ float s_qh[3][k_gdp_dk];
@@ -533,7 +533,7 @@ gdp_commit_all_layers_kernel(const GdpCommitLayerDesc* __restrict__ descs, int n
     const int acc = commit_dev->count;
     if (acc <= 0) return;
 
-    const GdpCommitLayerDesc d = descs[layer];
+    const GdpCommitLayerArgs d = descs[layer];
     const bool has_conv_state = (d.conv_state != nullptr && d.conv_in_stash != nullptr);
     const bool has_rec = (d.rec_state != nullptr && d.conv_in_stash != nullptr &&
                           d.a_stash != nullptr && d.b_stash != nullptr);
@@ -809,7 +809,7 @@ __device__ __forceinline__ void gdp_commit_step_warp32(
 }
 
 __global__ void __launch_bounds__(256, 2)
-gdp_commit_conv_slots_inplace_kernel(const GdpCommitLayerDesc* __restrict__ descs, int num_layers,
+gdp_commit_conv_slots_inplace_kernel(const GdpCommitLayerArgs* __restrict__ descs, int num_layers,
                                      const kernels::SlotInput* __restrict__ slots_dev,
                                      const int32_t* __restrict__ slot_accepted_dev,
                                      const kernels::SlotTreeCommit* __restrict__ slot_commits_dev,
@@ -826,7 +826,7 @@ gdp_commit_conv_slots_inplace_kernel(const GdpCommitLayerDesc* __restrict__ desc
         (slot_commits_dev != nullptr) ? slot_commits_dev[b_slot].count : slot_accepted_dev[b_slot];
     if (acc <= 0) return;
 
-    const GdpCommitLayerDesc d = descs[layer];
+    const GdpCommitLayerArgs d = descs[layer];
     if (d.conv_state == nullptr || d.conv_in_stash == nullptr) return;
     (void)conv_k;
 
@@ -850,7 +850,7 @@ gdp_commit_conv_slots_inplace_kernel(const GdpCommitLayerDesc* __restrict__ desc
 }
 
 __global__ void __launch_bounds__(64, 16)
-gdp_commit_rec_slots_kernel(const GdpCommitLayerDesc* __restrict__ descs, int num_layers,
+gdp_commit_rec_slots_kernel(const GdpCommitLayerArgs* __restrict__ descs, int num_layers,
                             const kernels::SlotInput* __restrict__ slots_dev,
                             const int32_t* __restrict__ slot_accepted_dev,
                             const kernels::SlotTreeCommit* __restrict__ slot_commits_dev,
@@ -874,7 +874,7 @@ gdp_commit_rec_slots_kernel(const GdpCommitLayerDesc* __restrict__ descs, int nu
         (slot_commits_dev != nullptr) ? slot_commits_dev[b_slot].count : slot_accepted_dev[b_slot];
     if (acc <= 0) return;
 
-    const GdpCommitLayerDesc& d = descs[layer];
+    const GdpCommitLayerArgs& d = descs[layer];
     if (d.rec_state == nullptr || d.conv_in_stash == nullptr || d.a_stash == nullptr ||
         d.b_stash == nullptr) {
         return;
@@ -1153,7 +1153,7 @@ void gdp_decode_slots(const void* qkv_bf16, const void* a_bf16, const void* b_bf
         shape.channels(), shape.decay_min, update_state));
 }
 
-void gdp_commit_all_layers(const GdpCommitLayerDesc* descs_dev, int num_layers,
+void gdp_commit_all_layers(const GdpCommitLayerArgs* descs_dev, int num_layers,
                            const kernels::TreeCommit* commit_dev, const GdpShape& shape,
                            Stream stream) {
     if (num_layers <= 0) return;
@@ -1170,7 +1170,7 @@ void gdp_commit_all_layers(const GdpCommitLayerDesc* descs_dev, int num_layers,
     CUDA_CHECK(cudaGetLastError());
 }
 
-void gdp_commit_slots_all_layers(const GdpCommitLayerDesc* descs_dev, int num_layers,
+void gdp_commit_slots_all_layers(const GdpCommitLayerArgs* descs_dev, int num_layers,
                                  const kernels::SlotInput* slots_dev,
                                  const int32_t* slot_accepted_dev,
                                  const kernels::SlotTreeCommit* slot_commits_dev, int bucket_slots,

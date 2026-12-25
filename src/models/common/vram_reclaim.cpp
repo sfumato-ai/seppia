@@ -62,7 +62,7 @@ VramLoan reclaim_vram(const ReclaimTargets& targets, std::size_t need_bytes) {
     SpillMoe* const spill = targets.spill_moe
                                 ? targets.spill_moe
                                 : (targets.moe_bank ? targets.moe_bank->spill : nullptr);
-    model::MoeCacheBank* const bank =
+    model::MoeCache* const bank =
         (spill == nullptr && targets.moe_bank && targets.moe_bank->has_planes())
             ? targets.moe_bank
             : nullptr;

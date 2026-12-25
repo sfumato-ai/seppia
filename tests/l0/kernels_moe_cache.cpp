@@ -136,7 +136,7 @@ void test_split_fill_graph_replay(const GpuContext& ctx) {
     DeviceArray<uint16_t> x(to_bf16(randn_bf16(rng, sz(m, sh.hidden), 0.5)));
     DeviceArray<float> wts(std::vector<float>(pairs, 0.25f));
     DeviceArray<int32_t> ids(std::vector<int32_t>{8, 9, 10, 11, 12, 13, 14, 15});
-    const moe::LaunchPolicy policy{.cc = ctx.facts.cc(),
+    const moe::LaunchConfig policy{.cc = ctx.facts.cc(),
                                    .sms = ctx.facts.sms,
                                    .smem_block_optin_bytes = ctx.facts.smem_block_optin_bytes};
     struct Replay {
@@ -288,7 +288,7 @@ void test_split_fill_event_reuse(const GpuContext& ctx) {
         DeviceArray<uint32_t>(marker_elems),
         DeviceArray<uint32_t>(marker_elems),
     };
-    const moe::LaunchPolicy policy{.cc = ctx.facts.cc(),
+    const moe::LaunchConfig policy{.cc = ctx.facts.cc(),
                                    .sms = ctx.facts.sms,
                                    .smem_block_optin_bytes = ctx.facts.smem_block_optin_bytes};
 
@@ -518,18 +518,18 @@ void test_active_set_pinning(Fixture& fx) {
 void test_split_tiles_preserves_cache(Fixture& fx) {
     const std::vector<int32_t> es_before = fx.expert_slot();
     const std::vector<int> experts{1, 8, 9, 10, 11, 12};
-    std::vector<moe::TileDesc> tiles;
+    std::vector<moe::TileArgs> tiles;
     for (std::size_t i = 0; i < experts.size(); ++i) {
         const int e = experts[i];
-        tiles.push_back(moe::TileDesc{e, static_cast<int32_t>(i) * 64, 32, 0});
-        tiles.push_back(moe::TileDesc{e, static_cast<int32_t>(i) * 64 + 32, 32, 0});
+        tiles.push_back(moe::TileArgs{e, static_cast<int32_t>(i) * 64, 32, 0});
+        tiles.push_back(moe::TileArgs{e, static_cast<int32_t>(i) * 64 + 32, 32, 0});
     }
     const int n_tiles = static_cast<int>(tiles.size());
-    DeviceArray<moe::TileDesc> d_tiles(tiles);
+    DeviceArray<moe::TileArgs> d_tiles(tiles);
     DeviceArray<int32_t> d_n(std::vector<int32_t>{n_tiles});
-    DeviceArray<moe::TileDesc> d_hit(tiles.size());
+    DeviceArray<moe::TileArgs> d_hit(tiles.size());
     DeviceArray<int32_t> d_hit_n(1);
-    DeviceArray<moe::TileDesc> d_miss(tiles.size());
+    DeviceArray<moe::TileArgs> d_miss(tiles.size());
     DeviceArray<int32_t> d_miss_n(1);
     moe::RouteWork work{};
     work.tiles = d_tiles.get();
@@ -549,8 +549,8 @@ void test_split_tiles_preserves_cache(Fixture& fx) {
     SEPPIA_TEST_EQ(got_miss, 8);
     SEPPIA_TEST_CHECK(fx.expert_slot() == es_before);
 
-    const std::vector<moe::TileDesc> hit_out = d_hit.download();
-    const std::vector<moe::TileDesc> miss_out = d_miss.download();
+    const std::vector<moe::TileArgs> hit_out = d_hit.download();
+    const std::vector<moe::TileArgs> miss_out = d_miss.download();
     std::set<int32_t> hit_experts;
     for (int i = 0; i < got_hit; i += 2) {
         const int slot = hit_out[static_cast<std::size_t>(i)].expert;
@@ -585,7 +585,7 @@ void test_split_tiles_preserves_cache(Fixture& fx) {
     sp.planes[1] = cache::Plane{static_cast<const std::byte*>(fx.host_f.device_ptr()),
                                 static_cast<std::byte*>(stage_f.data()), k_factor_stride};
     sp.plane_count = 2;
-    DeviceArray<moe::TileDesc> d_batch(tiles.size());
+    DeviceArray<moe::TileArgs> d_batch(tiles.size());
     DeviceArray<int32_t> d_batch_n(1);
     DeviceArray<int32_t> d_batch_cnt(1);
     std::set<int32_t> staged_seen;
@@ -597,7 +597,7 @@ void test_split_tiles_preserves_cache(Fixture& fx) {
         SEPPIA_TEST_EQ(d_batch_cnt.download()[0], 2);
         const int bn = d_batch_n.download()[0];
         SEPPIA_TEST_EQ(bn, 4);
-        const std::vector<moe::TileDesc> bout = d_batch.download();
+        const std::vector<moe::TileArgs> bout = d_batch.download();
         for (int i = 0; i < bn; i += 2) {
             const int s = bout[static_cast<std::size_t>(i)].expert;
             SEPPIA_TEST_CHECK(s >= 0 && s < k_stage_cap);

@@ -911,7 +911,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
 
     const bool can_wide_verify = !forced && !modifier.has_penalties() && has_width(8) &&
                                  (scratch_->max_prefill_chunk >= 16);
-    const WideVerifyPolicy wide_policy{8, 15, draft::k_suffix_wide_max_tokens, true};
+    const WideVerifyConfig wide_policy{8, 15, draft::k_suffix_wide_max_tokens, true};
 
     const TreeHwConfig tree_hw_cfg{
         .base_hw_ready = drafter.supports_tree_mode() && has_width(k_inkling2_max_tree_nodes) &&

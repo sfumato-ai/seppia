@@ -613,10 +613,10 @@ void emit_batch_deferred_commit(const State& st, const Weights& w, const ModelCo
     kernels::attn::gqa_seal_commit_slots(seal_commit, stream);
 }
 
-kernels::gdn::DeferredBanks make_gdn_deferred_banks(const State& st, int gdn_idx,
+kernels::gdn::DeferredConvBufs make_gdn_deferred_banks(const State& st, int gdn_idx,
                                                     const kernels::gdn::Shape& shape,
                                                     bool is_batch) noexcept {
-    kernels::gdn::DeferredBanks banks{};
+    kernels::gdn::DeferredConvBufs banks{};
     const auto gi = static_cast<std::size_t>(gdn_idx);
     banks.qkv_stride = shape.qkv_dim();
     banks.ba_stride = shape.v_heads;

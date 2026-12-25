@@ -651,7 +651,7 @@ void test_custom_chat_dialect() {
     static constexpr ChatDialect k_custom{
         .name = "custom_bot",
         .framing = ChatFraming::structured_header,
-        .effort_policy = EffortPolicy::passthrough,
+        .effort_policy = EffortMode::passthrough,
         .strip_generation_tags = false,
         .require_template = false,
         .add_generation_prompt = false,
@@ -882,7 +882,7 @@ void test_passthrough_inline_enable_thinking_and_effort_none() {
     static constexpr ChatDialect k_qwen35_like{
         .name = "qwen35-like",
         .framing = ChatFraming::inline_tags,
-        .effort_policy = EffortPolicy::passthrough,
+        .effort_policy = EffortMode::passthrough,
         .strip_generation_tags = true,
         .require_template = true,
         .add_generation_prompt = true,

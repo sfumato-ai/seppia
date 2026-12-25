@@ -476,7 +476,7 @@ bool test_gdn_slots_parity_and_deferred_commit(GpuContext& ctx, Rng& rng) {
     const bool ro_ok = (d_cstate_def.download() == cstate0 && d_rstate_def.download() == rstate0);
     std::printf("%s gdn deferred_slots read-only state invariance\n", ro_ok ? "PASS" : "FAIL");
 
-    gdn::CommitLayerDesc desc{};
+    gdn::CommitLayerArgs desc{};
     desc.qkv_conv = reinterpret_cast<const __nv_bfloat16*>(d_qkv_def.get());
     desc.conv_in = reinterpret_cast<const __nv_bfloat16*>(d_stash.get());
     desc.a = reinterpret_cast<const __nv_bfloat16*>(d_a.get());
@@ -490,7 +490,7 @@ bool test_gdn_slots_parity_and_deferred_commit(GpuContext& ctx, Rng& rng) {
     desc.a_is_neg_exp = false;
     desc.conv_slot_stride_elems = conv_stride;
     desc.rec_slot_stride_elems = rec_stride;
-    DeviceArray<gdn::CommitLayerDesc> d_desc(std::vector<gdn::CommitLayerDesc>{desc});
+    DeviceArray<gdn::CommitLayerArgs> d_desc(std::vector<gdn::CommitLayerArgs>{desc});
     gdn::commit_all_layers_slots(shape, d_desc.get(), 1, d_slots.get(), d_acc.get(), k_slots,
                                  ctx.stream.get());
 

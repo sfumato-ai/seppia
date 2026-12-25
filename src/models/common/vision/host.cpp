@@ -56,24 +56,24 @@ void WeightStorage::promote_resident(Stream stream) {
     host_fallback.shrink_to_fit();
 }
 
-LayerStreamer::Lease::Lease(LayerStreamer* owner, const std::byte* ptr, Kind kind,
-                            Stream stream) noexcept
+LayerStreamer::Pin::Pin(LayerStreamer* owner, const std::byte* ptr, Kind kind,
+                        Stream stream) noexcept
     : owner_(owner),
       ptr_(ptr),
       compute_stream_(stream),
       kind_(kind),
       uncaught_on_create_(std::uncaught_exceptions()) {}
 
-LayerStreamer::Lease::~Lease() noexcept { release(); }
+LayerStreamer::Pin::~Pin() noexcept { release(); }
 
-LayerStreamer::Lease::Lease(Lease&& other) noexcept
+LayerStreamer::Pin::Pin(Pin&& other) noexcept
     : owner_(std::exchange(other.owner_, nullptr)),
       ptr_(std::exchange(other.ptr_, nullptr)),
       compute_stream_(std::exchange(other.compute_stream_, nullptr)),
       kind_(std::exchange(other.kind_, Kind::none)),
       uncaught_on_create_(std::exchange(other.uncaught_on_create_, 0)) {}
 
-LayerStreamer::Lease& LayerStreamer::Lease::operator=(Lease&& other) noexcept {
+LayerStreamer::Pin& LayerStreamer::Pin::operator=(Pin&& other) noexcept {
     if (this != &other) {
         release();
         owner_ = std::exchange(other.owner_, nullptr);
@@ -85,14 +85,14 @@ LayerStreamer::Lease& LayerStreamer::Lease::operator=(Lease&& other) noexcept {
     return *this;
 }
 
-void LayerStreamer::Lease::release() noexcept {
+void LayerStreamer::Pin::release() noexcept {
     if (owner_ != nullptr) {
         LayerStreamer* owner = std::exchange(owner_, nullptr);
         const Kind kind = std::exchange(kind_, Kind::none);
         Stream stream = std::exchange(compute_stream_, nullptr);
         const int uncaught = std::exchange(uncaught_on_create_, 0);
         ptr_ = nullptr;
-        owner->release_lease(kind, stream);
+        owner->release_pin(kind, stream);
         if (std::uncaught_exceptions() > uncaught) {
             owner->drain();
         }
@@ -115,13 +115,13 @@ void LayerStreamer::drain() noexcept {
     }
 }
 
-void LayerStreamer::release_lease(Lease::Kind kind, Stream compute_stream) noexcept {
+void LayerStreamer::release_pin(Pin::Kind kind, Stream compute_stream) noexcept {
     cudaError_t err = cudaSuccess;
-    if (kind == Lease::Kind::slot0) {
+    if (kind == Pin::Kind::slot0) {
         err = cudaEventRecord(compute_done_[0].get(), compute_stream);
-    } else if (kind == Lease::Kind::slot1) {
+    } else if (kind == Pin::Kind::slot1) {
         err = cudaEventRecord(compute_done_[1].get(), compute_stream);
-    } else if (kind == Lease::Kind::epilogue) {
+    } else if (kind == Pin::Kind::epilogue) {
         err = cudaEventRecord(epilogue_done_.get(), compute_stream);
         if (err == cudaSuccess) epilogue_recorded_ = true;
     }
@@ -129,7 +129,7 @@ void LayerStreamer::release_lease(Lease::Kind kind, Stream compute_stream) noexc
         (void)cudaGetLastError();
         if (pending_release_error_ == cudaSuccess) pending_release_error_ = err;
     }
-    has_active_lease_ = false;
+    has_active_pin_ = false;
 }
 
 void LayerStreamer::wait_epilogue_if_recorded() {
@@ -145,12 +145,12 @@ void LayerStreamer::check_pending_error() {
     }
 }
 
-LayerStreamer::Lease LayerStreamer::begin_prologue_and_layer0(
+LayerStreamer::Pin LayerStreamer::begin_prologue_and_layer0(
     const WeightStorage& st, const StageBuffer& stage, std::size_t pro_off, std::size_t pro_bytes,
     std::size_t layers_off, std::size_t layer_stride_bytes, int num_layers, Stream compute_stream) {
     check_pending_error();
-    SEPPIA_CHECK(!has_active_lease_,
-                 "LayerStreamer::begin_prologue_and_layer0: previous lease still active");
+    SEPPIA_CHECK(!has_active_pin_,
+                 "LayerStreamer::begin_prologue_and_layer0: previous pin still active");
     SEPPIA_CHECK(num_layers >= 0, "LayerStreamer::begin_prologue_and_layer0: negative num_layers");
     SEPPIA_CHECK(pro_off <= st.total_bytes && pro_bytes <= st.total_bytes - pro_off,
                  "LayerStreamer::begin_prologue_and_layer0: prologue range out of bounds");
@@ -160,8 +160,8 @@ LayerStreamer::Lease LayerStreamer::begin_prologue_and_layer0(
                      "LayerStreamer::begin_prologue_and_layer0: layer range out of bounds");
     }
     if (st.is_resident()) {
-        has_active_lease_ = true;
-        return Lease(this, st.resident_base() + pro_off, Lease::Kind::resident, nullptr);
+        has_active_pin_ = true;
+        return Pin(this, st.resident_base() + pro_off, Pin::Kind::resident, nullptr);
     }
     SEPPIA_CHECK(stage.base != nullptr,
                  "LayerStreamer::begin_prologue_and_layer0: null staging buffer");
@@ -189,24 +189,24 @@ LayerStreamer::Lease LayerStreamer::begin_prologue_and_layer0(
         h2d_done_[0].record(copy_stream_.get());
     }
     h2d_done_[1].wait(compute_stream);
-    has_active_lease_ = true;
-    return Lease(this, stage.slot(1), Lease::Kind::slot1, compute_stream);
+    has_active_pin_ = true;
+    return Pin(this, stage.slot(1), Pin::Kind::slot1, compute_stream);
 }
 
-LayerStreamer::Lease LayerStreamer::acquire_layer(const WeightStorage& st, int i, int num_layers,
-                                                  const StageBuffer& stage, std::size_t layers_off,
-                                                  std::size_t layer_stride_bytes,
-                                                  Stream compute_stream) {
+LayerStreamer::Pin LayerStreamer::acquire_layer(const WeightStorage& st, int i, int num_layers,
+                                                const StageBuffer& stage, std::size_t layers_off,
+                                                std::size_t layer_stride_bytes,
+                                                Stream compute_stream) {
     check_pending_error();
-    SEPPIA_CHECK(!has_active_lease_, "LayerStreamer::acquire_layer: previous lease still active");
+    SEPPIA_CHECK(!has_active_pin_, "LayerStreamer::acquire_layer: previous pin still active");
     SEPPIA_CHECK(i >= 0 && i < num_layers, "LayerStreamer::acquire_layer: layer index out of range");
     SEPPIA_CHECK(layers_off <= st.total_bytes &&
                      layer_stride_bytes <= (st.total_bytes - layers_off) / num_layers,
                  "LayerStreamer::acquire_layer: layer range out of bounds");
     if (st.is_resident()) {
         const std::size_t cur_off = layers_off + static_cast<std::size_t>(i) * layer_stride_bytes;
-        has_active_lease_ = true;
-        return Lease(this, st.resident_base() + cur_off, Lease::Kind::resident, nullptr);
+        has_active_pin_ = true;
+        return Pin(this, st.resident_base() + cur_off, Pin::Kind::resident, nullptr);
     }
     SEPPIA_CHECK(stage.base != nullptr && layer_stride_bytes <= stage.slot_stride_bytes &&
                      stage.slot_stride_bytes <= stage.total_bytes / 2u,
@@ -225,22 +225,22 @@ LayerStreamer::Lease LayerStreamer::acquire_layer(const WeightStorage& st, int i
         h2d_done_[nxt].record(copy_stream_.get());
     }
     h2d_done_[cur].wait(compute_stream);
-    has_active_lease_ = true;
-    return Lease(this, stage.slot(cur), cur == 0 ? Lease::Kind::slot0 : Lease::Kind::slot1,
-                 compute_stream);
+    has_active_pin_ = true;
+    return Pin(this, stage.slot(cur), cur == 0 ? Pin::Kind::slot0 : Pin::Kind::slot1,
+               compute_stream);
 }
 
-LayerStreamer::Lease LayerStreamer::acquire_epilogue(const WeightStorage& st,
-                                                     const StageBuffer& stage, std::size_t ep_off,
-                                                     std::size_t ep_bytes, Stream compute_stream) {
+LayerStreamer::Pin LayerStreamer::acquire_epilogue(const WeightStorage& st,
+                                                   const StageBuffer& stage, std::size_t ep_off,
+                                                   std::size_t ep_bytes, Stream compute_stream) {
     check_pending_error();
-    SEPPIA_CHECK(!has_active_lease_,
-                 "LayerStreamer::acquire_epilogue: previous lease still active");
+    SEPPIA_CHECK(!has_active_pin_,
+                 "LayerStreamer::acquire_epilogue: previous pin still active");
     SEPPIA_CHECK(ep_off <= st.total_bytes && ep_bytes <= st.total_bytes - ep_off,
                  "LayerStreamer::acquire_epilogue: epilogue range out of bounds");
     if (st.is_resident()) {
-        has_active_lease_ = true;
-        return Lease(this, st.resident_base() + ep_off, Lease::Kind::resident, nullptr);
+        has_active_pin_ = true;
+        return Pin(this, st.resident_base() + ep_off, Pin::Kind::resident, nullptr);
     }
     SEPPIA_CHECK(stage.base != nullptr && ep_bytes <= stage.total_bytes,
                  "LayerStreamer::acquire_epilogue: epilogue exceeds staging buffer");
@@ -253,8 +253,8 @@ LayerStreamer::Lease LayerStreamer::acquire_epilogue(const WeightStorage& st,
     }
     h2d_done_[0].record(copy_stream_.get());
     h2d_done_[0].wait(compute_stream);
-    has_active_lease_ = true;
-    return Lease(this, stage.base, Lease::Kind::epilogue, compute_stream);
+    has_active_pin_ = true;
+    return Pin(this, stage.base, Pin::Kind::epilogue, compute_stream);
 }
 
 const checkpoint::TensorInfo& require_first(const checkpoint::Bundle& b,

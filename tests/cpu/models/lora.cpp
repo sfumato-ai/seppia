@@ -128,7 +128,7 @@ void test_peft_safetensors_and_config() {
     const std::vector<lora::Linear> linears = {
         {"blk.0.attn_qkv.weight", 12, 8},
     };
-    lora::KeyPolicy policy{};
+    lora::KeyOps policy{};
     policy.alias = [](const void*, std::string_view key) -> std::optional<lora::Alias> {
         if (key == "layers.0.self_attn.q_proj") {
             return lora::Alias{"blk.0.attn_qkv.weight", 4, false};
@@ -249,7 +249,7 @@ void test_gguf_rank1_1d_and_stacking() {
     const std::vector<lora::Linear> linears = {
         {"blk.0.attn_qkv_gate.weight", 8, 8},
     };
-    lora::KeyPolicy policy{};
+    lora::KeyOps policy{};
     policy.expected_arch = "test_arch";
     policy.alias = [](const void*, std::string_view key) -> std::optional<lora::Alias> {
         if (key == "blk.0.attn_qkv.weight") return lora::Alias{"blk.0.attn_qkv_gate.weight", 0, false};
@@ -273,7 +273,7 @@ void test_gguf_rank1_1d_and_stacking() {
     SEPPIA_TEST_EQ(hf.items[1].out_rows, 4);
     SEPPIA_TEST_NEAR(hf.items[1].scale, 0.75f, 1e-6f);
 
-    lora::KeyPolicy bad_arch = policy;
+    lora::KeyOps bad_arch = policy;
     bad_arch.expected_arch = "other_arch";
     SEPPIA_TEST_THROWS((void)lora::open(files, linears, bad_arch), std::runtime_error);
 }
@@ -492,7 +492,7 @@ void test_zero_delta_lora_noop() {
         {"layers.0.self_attn.o_proj.weight", 4, 8},
         {"layers.1.self_attn.qkv_proj.weight", 8, 8},
     };
-    lora::KeyPolicy policy{};
+    lora::KeyOps policy{};
     policy.alias = [](const void*, std::string_view raw_key) -> std::optional<lora::Alias> {
         if (raw_key == "layers.1.self_attn.q_proj") {
             return lora::Alias{"layers.1.self_attn.qkv_proj.weight", 0, false};

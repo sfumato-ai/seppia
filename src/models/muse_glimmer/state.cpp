@@ -77,8 +77,8 @@ model::ElasticVmmResult run_muse_elastic_kv(State& st, const ArchParams& arch,
         .log_prefix = "muse_glimmer",
         .before_remap = std::move(before_remap),
     };
-    return is_grow ? model::ElasticVmmController::grow(ctx, target_pages)
-                   : model::ElasticVmmController::shrink(ctx, target_pages);
+    return is_grow ? model::elastic_vmm_grow(ctx, target_pages)
+                   : model::elastic_vmm_shrink(ctx, target_pages);
 }
 
 void describe_muse_glimmer_segments(const State& st, const ArchParams& arch,
@@ -410,7 +410,7 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
                 sizeof(uint16_t),
             k_align);
         const std::size_t desc_b = math::align_up(
-            static_cast<std::size_t>(st.num_swa) * sizeof(kernels_mg::SwaLayerRingDesc), k_align);
+            static_cast<std::size_t>(st.num_swa) * sizeof(kernels_mg::SwaLayerRingArgs), k_align);
         const std::size_t stash_total =
             static_cast<std::size_t>(st.num_swa) * 2u * stash_plane_b + desc_b +
             math::align_up(sizeof(kernels::TreeCommit), k_align) +
@@ -428,7 +428,7 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
             st.swa_v_stash[static_cast<std::size_t>(s)] = sp;
             sp += stash_plane_b;
         }
-        st.dev_swa_descs = reinterpret_cast<kernels_mg::SwaLayerRingDesc*>(sp);
+        st.dev_swa_descs = reinterpret_cast<kernels_mg::SwaLayerRingArgs*>(sp);
         sp += desc_b;
         st.dev_swa_flush_commit = reinterpret_cast<kernels::TreeCommit*>(sp);
         sp += math::align_up(sizeof(kernels::TreeCommit), k_align);
@@ -438,10 +438,10 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
         sp += math::align_up(k_max_active_slots * sizeof(int32_t), k_align);
         st.dev_swa_flush_commits = reinterpret_cast<kernels::SlotTreeCommit*>(sp);
 
-        std::vector<kernels_mg::SwaLayerRingDesc> h_descs(static_cast<std::size_t>(st.num_swa));
+        std::vector<kernels_mg::SwaLayerRingArgs> h_descs(static_cast<std::size_t>(st.num_swa));
         for (int s = 0; s < st.num_swa; ++s) {
             const auto si = static_cast<std::size_t>(s);
-            h_descs[si] = kernels_mg::SwaLayerRingDesc{
+            h_descs[si] = kernels_mg::SwaLayerRingArgs{
                 .k_stash = st.swa_k_stash[si],
                 .v_stash = st.swa_v_stash[si],
                 .k_ring_base = st.swa_k_ring[si],
@@ -449,7 +449,7 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
             };
         }
         CUDA_CHECK(cudaMemcpyAsync(st.dev_swa_descs, h_descs.data(),
-                                   h_descs.size() * sizeof(kernels_mg::SwaLayerRingDesc),
+                                   h_descs.size() * sizeof(kernels_mg::SwaLayerRingArgs),
                                    cudaMemcpyHostToDevice, stream_.get()));
     }
 

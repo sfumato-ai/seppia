@@ -288,7 +288,7 @@ void Qwen35Runtime::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn
         }
     } else if (bs != nullptr) {
         if (!c.is_measuring()) {
-            kernels::gdn::DeferredBanks banks{};
+            kernels::gdn::DeferredConvBufs banks{};
             for (int b = 0; b < 2; ++b) {
                 const auto bu = static_cast<std::size_t>(b);
                 banks.conv_state[b] = state_->gdn_conv[bu][gi];
@@ -313,7 +313,7 @@ void Qwen35Runtime::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn
         }
     } else if (is_solo_deferred) {
         if (!c.is_measuring()) {
-            kernels::gdn::DeferredBanks banks{};
+            kernels::gdn::DeferredConvBufs banks{};
             for (int b = 0; b < 2; ++b) {
                 const auto bu = static_cast<std::size_t>(b);
                 banks.conv_state[b] = state_->gdn_conv[bu][gi];

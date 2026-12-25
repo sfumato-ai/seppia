@@ -471,7 +471,7 @@ void test_moe_v2_and_hc_suite(const gpu::Facts& facts, cudaStream_t stream) {
         const auto h_xf = gen.vec_bf16(static_cast<std::size_t>(tokens) * hidden, 0.7f);
         std::vector<uint16_t> h_xb(h_xf.size());
         for (std::size_t i = 0; i < h_xf.size(); ++i) h_xb[i] = f32_to_bf16(h_xf[i]);
-        std::vector<kmoe::TileDesc> h_tiles;
+        std::vector<kmoe::TileArgs> h_tiles;
         std::vector<int32_t> h_ptok, h_pdst;
         std::vector<int32_t> h_assign(static_cast<std::size_t>(p_count));
         for (int p = 0; p < p_count; ++p) h_assign[static_cast<std::size_t>(p)] = (p * 5) % experts;
@@ -484,11 +484,11 @@ void test_moe_v2_and_hc_suite(const gpu::Facts& facts, cudaStream_t stream) {
                 }
             }
             const int cnt = static_cast<int>(h_ptok.size()) - begin;
-            if (cnt > 0) h_tiles.push_back(kmoe::TileDesc{e, begin, cnt});
+            if (cnt > 0) h_tiles.push_back(kmoe::TileArgs{e, begin, cnt});
         }
         const int32_t n_tiles = static_cast<int32_t>(h_tiles.size());
         DeviceArray<int32_t> d_tn(std::span<const int32_t>(&n_tiles, 1));
-        DeviceArray<kmoe::TileDesc> d_tiles(h_tiles);
+        DeviceArray<kmoe::TileArgs> d_tiles(h_tiles);
         DeviceArray<int32_t> d_ptok(h_ptok), d_pdst(h_pdst);
         kmoe::RouteWork rw{};
         rw.tiles = d_tiles.get();

@@ -105,21 +105,21 @@ void compute_model_spec_hashes(const ModelSpec& spec, const Engine& engine,
     edit_hash_out = has_edit ? (eh != 0 ? eh : 1ULL) : 0ULL;
 }
 
-class SlotReadLease {
+class SlotPin {
   public:
-    SlotReadLease() noexcept = default;
-    SlotReadLease(std::shared_ptr<ModelSlot> slot, std::shared_ptr<ModelHandle> handle,
+    SlotPin() noexcept = default;
+    SlotPin(std::shared_ptr<ModelSlot> slot, std::shared_ptr<ModelHandle> handle,
                   std::shared_ptr<Scheduler> scheduler) noexcept
         : slot_(std::move(slot)), handle_(std::move(handle)), scheduler_(std::move(scheduler)) {}
-    ~SlotReadLease() noexcept { release(); }
+    ~SlotPin() noexcept { release(); }
 
-    SlotReadLease(const SlotReadLease&) = delete;
-    SlotReadLease& operator=(const SlotReadLease&) = delete;
-    SlotReadLease(SlotReadLease&& other) noexcept
+    SlotPin(const SlotPin&) = delete;
+    SlotPin& operator=(const SlotPin&) = delete;
+    SlotPin(SlotPin&& other) noexcept
         : slot_(std::move(other.slot_)),
           handle_(std::move(other.handle_)),
           scheduler_(std::move(other.scheduler_)) {}
-    SlotReadLease& operator=(SlotReadLease&& other) noexcept {
+    SlotPin& operator=(SlotPin&& other) noexcept {
         if (this != &other) {
             release();
             slot_ = std::move(other.slot_);
@@ -129,7 +129,7 @@ class SlotReadLease {
         return *this;
     }
 
-    static SlotReadLease acquire_locked(const std::shared_ptr<ModelSlot>& slot,
+    static SlotPin acquire_locked(const std::shared_ptr<ModelSlot>& slot,
                                         bool ready_only, bool router_closing) noexcept {
         if (router_closing || !slot || !slot->handle) return {};
         if (ready_only && slot->state != ModelState::ready) return {};
@@ -143,7 +143,7 @@ class SlotReadLease {
             std::lock_guard slk(slot->mu);
             ++slot->read_refs;
         }
-        return SlotReadLease(slot, std::move(h), std::move(sc));
+        return SlotPin(slot, std::move(h), std::move(sc));
     }
 
     explicit operator bool() const noexcept { return handle_ != nullptr; }
@@ -220,16 +220,16 @@ ModelHandle::~ModelHandle() {
     if (scheduler) scheduler->close();
 }
 
-ModelLease::ModelLease(std::shared_ptr<ModelSlot> slot,
+ModelPin::ModelPin(std::shared_ptr<ModelSlot> slot,
                        std::shared_ptr<ModelHandle> handle) noexcept
     : slot_(std::move(slot)), handle_(std::move(handle)) {}
 
-ModelLease::~ModelLease() noexcept { release(); }
+ModelPin::~ModelPin() noexcept { release(); }
 
-ModelLease::ModelLease(ModelLease&& other) noexcept
+ModelPin::ModelPin(ModelPin&& other) noexcept
     : slot_(std::move(other.slot_)), handle_(std::move(other.handle_)) {}
 
-ModelLease& ModelLease::operator=(ModelLease&& other) noexcept {
+ModelPin& ModelPin::operator=(ModelPin&& other) noexcept {
     if (this != &other) {
         release();
         slot_ = std::move(other.slot_);
@@ -238,12 +238,12 @@ ModelLease& ModelLease::operator=(ModelLease&& other) noexcept {
     return *this;
 }
 
-void ModelLease::release() noexcept {
+void ModelPin::release() noexcept {
     if (!slot_) return;
     handle_.reset();
     bool notify = false;
     {
-        // Level 2 lock only: never acquire router_mu_ inside ~ModelLease to prevent inversion.
+        // Level 2 lock only: never acquire router_mu_ inside ~ModelPin to prevent inversion.
         std::lock_guard lk(slot_->mu);
         if (slot_->busy > 0) --slot_->busy;
         notify = (slot_->busy == 0 && slot_->read_refs == 0);
@@ -343,7 +343,7 @@ struct ModelRouter::ScopedOpGuard {
     explicit operator bool() const noexcept { return active; }
 };
 
-ModelRouter::ModelRouter(std::vector<ModelSpec> specs, RouterOptions options, ModelFactory factory)
+ModelRouter::ModelRouter(std::vector<ModelSpec> specs, RouterOptions options, ModelLoaderFn factory)
     : opts_(std::move(options)),
       factory_(std::move(factory)),
       supports_vmm_park_(os::supports_vmm_ram_parking()),
@@ -704,7 +704,7 @@ AcquireResult ModelRouter::try_acquire_ready(std::string_view id) {
         target->last_used_tick = ++lru_clock_;
         std::lock_guard slot_lk(target->mu);
         ++target->busy;
-        return {ModelLease(target, target->handle), {RouterError::none, {}}};
+        return {ModelPin(target, target->handle), {RouterError::none, {}}};
     }
     return {{}, {RouterError::busy, "model is not immediately ready"}};
 }
@@ -732,7 +732,7 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
             target->last_used_tick = ++lru_clock_;
             std::lock_guard slot_lk(target->mu);
             ++target->busy;
-            return {ModelLease(target, target->handle), {RouterError::none, {}}};
+            return {ModelPin(target, target->handle), {RouterError::none, {}}};
         }
     }
 
@@ -757,7 +757,7 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
                     target->last_used_tick = ++lru_clock_;
                     std::lock_guard slot_lk(target->mu);
                     ++target->busy;
-                    return {ModelLease(target, target->handle), {RouterError::none, {}}};
+                    return {ModelPin(target, target->handle), {RouterError::none, {}}};
                 }
             } else if (target->state == ModelState::unloaded ||
                        target->state == ModelState::parked) {
@@ -934,7 +934,7 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
                     router_cv_->notify_all();
                     lk.unlock();
                     old_sched.reset();
-                    return {ModelLease(target, std::move(committed)), {RouterError::none, {}}};
+                    return {ModelPin(target, std::move(committed)), {RouterError::none, {}}};
                 }
                 drain_rejected = true;
             }
@@ -1013,7 +1013,7 @@ std::vector<ModelSnapshot> ModelRouter::list() const {
         std::shared_ptr<ModelSlot> slot;
         ModelState state;
         std::size_t parked_bytes;
-        SlotReadLease read_lease;
+        SlotPin read_lease;
     };
     std::vector<RawSlot> raw;
     {
@@ -1021,7 +1021,7 @@ std::vector<ModelSnapshot> ModelRouter::list() const {
         raw.reserve(catalog_.size());
         for (const auto& s : catalog_) {
             raw.push_back(RawSlot{s, s->state, s->parked_bytes,
-                                  SlotReadLease::acquire_locked(s, true, closing_ || closed_)});
+                                  SlotPin::acquire_locked(s, true, closing_ || closed_)});
         }
     }
     std::vector<ModelSnapshot> out;
@@ -1061,11 +1061,11 @@ std::optional<ModelSnapshot> ModelRouter::find(std::string_view id) const {
 }
 
 std::optional<MemoryMap> ModelRouter::memory_map(std::string_view id) const {
-    SlotReadLease read_lease;
+    SlotPin read_lease;
     {
         std::lock_guard lk(router_mu_);
         if (const auto s = find_slot_locked(id)) {
-            read_lease = SlotReadLease::acquire_locked(s, true, closing_ || closed_);
+            read_lease = SlotPin::acquire_locked(s, true, closing_ || closed_);
         }
     }
     if (!read_lease || !read_lease.handle()->engine) return std::nullopt;
@@ -1648,12 +1648,12 @@ RouterResult ModelRouter::reload_with_loras_serialized(const std::shared_ptr<Mod
 
 bool ModelRouter::cancel_request(std::string_view id, CancelReason reason) {
     if (id.empty()) return false;
-    std::vector<SlotReadLease> leases;
+    std::vector<SlotPin> leases;
     {
         std::lock_guard lk(router_mu_);
         leases.reserve(catalog_.size());
         for (const auto& s : catalog_) {
-            if (auto rl = SlotReadLease::acquire_locked(s, false, closing_ || closed_)) {
+            if (auto rl = SlotPin::acquire_locked(s, false, closing_ || closed_)) {
                 leases.push_back(std::move(rl));
             }
         }
@@ -1665,12 +1665,12 @@ bool ModelRouter::cancel_request(std::string_view id, CancelReason reason) {
 }
 
 std::vector<JobSnapshot> ModelRouter::in_flight_requests() const {
-    std::vector<SlotReadLease> leases;
+    std::vector<SlotPin> leases;
     {
         std::lock_guard lk(router_mu_);
         leases.reserve(catalog_.size());
         for (const auto& s : catalog_) {
-            if (auto rl = SlotReadLease::acquire_locked(s, false, closing_ || closed_)) {
+            if (auto rl = SlotPin::acquire_locked(s, false, closing_ || closed_)) {
                 leases.push_back(std::move(rl));
             }
         }
@@ -1692,10 +1692,10 @@ void ModelRouter::set_max_queue(int max_queue) noexcept {
     max_queue_.store(clamped, std::memory_order_release);
     const std::size_t n = catalog_.size();
     for (std::size_t i = 0; i < n; ++i) {
-        SlotReadLease rl;
+        SlotPin rl;
         {
             std::lock_guard lk(router_mu_);
-            rl = SlotReadLease::acquire_locked(catalog_[i], false, closing_ || closed_);
+            rl = SlotPin::acquire_locked(catalog_[i], false, closing_ || closed_);
         }
         if (rl && rl.scheduler()) rl.scheduler()->set_max_queue(clamped);
     }

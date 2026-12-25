@@ -288,7 +288,7 @@ void test_gptq_mappings() {
 
 void test_inkling2_lora_mappings() {
     namespace i2 = seppia::models::inkling2;
-    const lora::KeyPolicy policy = i2::lora_policy();
+    const lora::KeyOps policy = i2::lora_policy();
     SEPPIA_TEST_CHECK(policy.alias != nullptr);
 
     auto resolve = [&](std::string_view raw) {

@@ -117,7 +117,7 @@ const text::ChatDialect& chat_dialect() noexcept {
     static constexpr text::ChatDialect k_dialect{
         .name = "deepseek41",
         .framing = text::ChatFraming::inline_tags,
-        .effort_policy = text::EffortPolicy::passthrough,
+        .effort_policy = text::EffortMode::passthrough,
         .strip_generation_tags = true,
         .require_template = false,
         .add_generation_prompt = true,

@@ -95,7 +95,7 @@ struct LoadedModel {
     text::ChatFormat fmt;
 };
 
-using ModelFactory = std::function<LoadedModel(const ModelSpec&)>;
+using ModelLoaderFn = std::function<LoadedModel(const ModelSpec&)>;
 
 struct ModelHandle {
     ModelHandle(std::string model_id_in, std::vector<int> devices_in, int max_len_in,
@@ -116,22 +116,22 @@ struct ModelHandle {
     uint64_t edit_hash = 0;
     std::unique_ptr<Engine> engine;
     text::ChatFormat fmt;
-    text::GrammarEngine grammar;
+    text::GrammarCache grammar;
     std::shared_ptr<Scheduler> scheduler;
 };
 
 struct ModelSlot;
 
-class ModelLease {
+class ModelPin {
   public:
-    ModelLease() noexcept = default;
-    ModelLease(std::shared_ptr<ModelSlot> slot, std::shared_ptr<ModelHandle> handle) noexcept;
-    ~ModelLease() noexcept;
+    ModelPin() noexcept = default;
+    ModelPin(std::shared_ptr<ModelSlot> slot, std::shared_ptr<ModelHandle> handle) noexcept;
+    ~ModelPin() noexcept;
 
-    ModelLease(const ModelLease&) = delete;
-    ModelLease& operator=(const ModelLease&) = delete;
-    ModelLease(ModelLease&& other) noexcept;
-    ModelLease& operator=(ModelLease&& other) noexcept;
+    ModelPin(const ModelPin&) = delete;
+    ModelPin& operator=(const ModelPin&) = delete;
+    ModelPin(ModelPin&& other) noexcept;
+    ModelPin& operator=(ModelPin&& other) noexcept;
 
     explicit operator bool() const noexcept { return handle_ != nullptr; }
     ModelHandle* get() const noexcept { return handle_.get(); }
@@ -146,7 +146,7 @@ class ModelLease {
 };
 
 struct AcquireResult {
-    ModelLease lease;
+    ModelPin lease;
     RouterResult status;
 };
 
@@ -172,7 +172,7 @@ void validate_router_options(std::vector<ModelSpec>& specs, const RouterOptions&
 class ModelRouter {
   public:
     ModelRouter(std::vector<ModelSpec> specs, RouterOptions options = {},
-                ModelFactory factory = {});
+                ModelLoaderFn factory = {});
     ~ModelRouter() noexcept;
 
     ModelRouter(const ModelRouter&) = delete;
@@ -269,7 +269,7 @@ class ModelRouter {
     void apply_max_batch_override(Engine& engine) const noexcept;
 
     RouterOptions opts_;
-    ModelFactory factory_;
+    ModelLoaderFn factory_;
     bool supports_vmm_park_ = false;
     mutable std::mutex router_mu_;
     std::shared_ptr<std::condition_variable> router_cv_;

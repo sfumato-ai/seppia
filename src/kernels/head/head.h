@@ -301,7 +301,7 @@ void verify_accept_tree_topk(const int32_t* topk_ids, const float* topk_vals, in
                              uint64_t rng_seed, uint64_t rng_counter, AcceptResult* accept_out,
                              TreeCommit* commit_out, int32_t* emitted_out, Stream stream);
 
-struct SlotModifierDesc {
+struct SlotModifierArgs {
     const uint32_t* counts_dev = nullptr;
     const int32_t* bias_ids_dev = nullptr;
     const float* bias_vals_dev = nullptr;
@@ -309,12 +309,12 @@ struct SlotModifierDesc {
     int32_t num_biases = 0;
     bool has_penalties = false;
 };
-static_assert(std::is_trivially_copyable_v<SlotModifierDesc>);
-static_assert(!std::is_polymorphic_v<SlotModifierDesc>);
+static_assert(std::is_trivially_copyable_v<SlotModifierArgs>);
+static_assert(!std::is_polymorphic_v<SlotModifierArgs>);
 
 void apply_slot_modifiers_slots(float* logits_dev, int bucket_slots, int vocab,
                                 int64_t logits_stride_elems, const SlotInput* slots_dev,
-                                const SlotModifierDesc* modifiers_dev,
+                                const SlotModifierArgs* modifiers_dev,
                                 const int32_t* draft_tokens_dev, Stream stream);
 
 void verify_coupled_argmax_slots(const int32_t* target_argmax_dev, int bucket_slots, int vocab,

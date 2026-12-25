@@ -183,7 +183,7 @@ inline FixedArenaLayout plan_fixed_arena(const ModelConfig& model, const gpu::Fa
         .softcap_act = false,
         .swiglu_limit = model.swiglu_limit,
     };
-    const kernels::moe::LaunchPolicy mpol{
+    const kernels::moe::LaunchConfig mpol{
         .cc = facts.cc(),
         .sms = facts.sms,
         .smem_block_optin_bytes = facts.smem_block_optin_bytes,

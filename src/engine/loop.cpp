@@ -644,13 +644,13 @@ bool Loop::ensure_sealkv_private_page(ActiveReq& ar, int next_pos_tokens) {
     const std::vector<int32_t> pages = kv_pool_.slot_pages(ar.slot_id);
     if (logical_page < 0 || logical_page >= static_cast<int>(pages.size())) return true;
     const uint64_t evictions_before = kv_pool_.stats().evictions;
-    KvCowResult cow = kv_pool_.cow_page(ar.slot_id, logical_page, KvEvictPolicy::none);
+    KvCowResult cow = kv_pool_.cow_page(ar.slot_id, logical_page, KvEvictMode::none);
     if (!cow.is_ok) {
         const int need_pages = static_cast<int>(pages.size()) - logical_page;
-        const KvEvictPolicy pol = ensure_kv_capacity(need_pages);
+        const KvEvictMode pol = ensure_kv_capacity(need_pages);
         cow = kv_pool_.cow_page(ar.slot_id, logical_page, pol);
-        if (!cow.is_ok && pol != KvEvictPolicy::all) {
-            cow = kv_pool_.cow_page(ar.slot_id, logical_page, KvEvictPolicy::all);
+        if (!cow.is_ok && pol != KvEvictMode::all) {
+            cow = kv_pool_.cow_page(ar.slot_id, logical_page, KvEvictMode::all);
         }
     }
     if (kv_pool_.stats().evictions != evictions_before) fence_park_reads();
@@ -703,28 +703,28 @@ int preferred_pages(const KvPoolStats& ks, int step) noexcept {
 
 }  // namespace
 
-KvEvictPolicy Loop::ensure_kv_capacity(int need_pages, uint64_t protected_id) {
-    if (need_pages <= 0) return KvEvictPolicy::none;
+KvEvictMode Loop::ensure_kv_capacity(int need_pages, uint64_t protected_id) {
+    if (need_pages <= 0) return KvEvictMode::none;
     KvPoolStats ks = kv_pool_.stats();
-    if (ks.free_pages >= need_pages) return KvEvictPolicy::none;
+    if (ks.free_pages >= need_pages) return KvEvictMode::none;
     const int avail = ks.free_pages + ks.evictable_unpinned_pages();
     if (avail < need_pages && ks.mapped_pages < ks.reserved_max_pages) {
         const int required = ks.mapped_pages +
                              std::min(ks.reserved_max_pages - ks.mapped_pages, need_pages - avail);
         (void)try_grow_kv_pages(required, preferred_pages(ks, kv_pool_.config().grow_step_pages));
         ks = kv_pool_.stats();
-        if (ks.free_pages >= need_pages) return KvEvictPolicy::none;
+        if (ks.free_pages >= need_pages) return KvEvictMode::none;
     }
     if (ks.free_pages + ks.evictable_unpinned_pages() >= need_pages) {
         if (store_ != nullptr && kv_pool_.needs_eviction_park(need_pages, false)) {
             (void)park_cached_branches_above(0, protected_id);
         }
-        return KvEvictPolicy::unpinned;
+        return KvEvictMode::unpinned;
     }
     if (store_ != nullptr && kv_pool_.needs_eviction_park(need_pages, true)) {
         (void)park_cached_branches_above(0, protected_id);
     }
-    return KvEvictPolicy::all;
+    return KvEvictMode::all;
 }
 
 bool Loop::ensure_pages_for_step(std::span<const KvStepReserveRequest> reqs,
@@ -735,16 +735,16 @@ bool Loop::ensure_pages_for_step(std::span<const KvStepReserveRequest> reqs,
     auto check_evict_fence = [&] {
         if (kv_pool_.stats().evictions != evictions_before) fence_park_reads();
     };
-    const KvEvictPolicy pol = ensure_kv_capacity(need);
+    const KvEvictMode pol = ensure_kv_capacity(need);
     if (kv_pool_.try_reserve_step(reqs, out_allocs, pol)) {
         check_evict_fence();
         return true;
     }
-    if (pol != KvEvictPolicy::all) {
+    if (pol != KvEvictMode::all) {
         if (store_ != nullptr && need > 0 && kv_pool_.needs_eviction_park(need, true)) {
             (void)park_cached_branches_above(0);
         }
-        if (kv_pool_.try_reserve_step(reqs, out_allocs, KvEvictPolicy::all)) {
+        if (kv_pool_.try_reserve_step(reqs, out_allocs, KvEvictMode::all)) {
             check_evict_fence();
             return true;
         }
@@ -1466,13 +1466,13 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     const int admit_extra_need =
         static_cast<int>(admit_match.checkpoint_tail_pages.size()) + initial_extra_pages;
     const uint64_t evictions_before_admit = kv_pool_.stats().evictions;
-    const KvEvictPolicy admit_pol =
+    const KvEvictMode admit_pol =
         ensure_kv_capacity(admit_extra_need, source ? source->id : 0);
     int32_t slot_id = kv_pool_.admit_slot(req->id, admit_match, initial_extra_pages, req->tenant_ns,
                                           pref_slot, admit_pol);
-    if (slot_id < 0 && admit_pol != KvEvictPolicy::all) {
+    if (slot_id < 0 && admit_pol != KvEvictMode::all) {
         slot_id = kv_pool_.admit_slot(req->id, admit_match, initial_extra_pages, req->tenant_ns,
-                                      pref_slot, KvEvictPolicy::all);
+                                      pref_slot, KvEvictMode::all);
     }
     if (slot_id < 0) {
         if (!active_.empty() || kv_pool_.stats().active_slots > 0) return false;
@@ -1482,7 +1482,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             l1_reused = 0;
             reuse = ReuseMode::none;
             slot_id = kv_pool_.admit_slot(req->id, KvMatchResult{}, 1, req->tenant_ns, pref_slot,
-                                          KvEvictPolicy::all);
+                                          KvEvictMode::all);
         }
         if (slot_id < 0) {
             throw std::runtime_error("engine::Loop::admit_one: prompt exceeds KV pool capacity");
@@ -1805,7 +1805,7 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
 
     if (active_req.req->cache_prompt && active_req.req->cache_parkable && split.split_to_save > 0 &&
         batch_spec_.checkpoint_slots > 0) {
-        KvEvictPolicy ckpt_pol = KvEvictPolicy::unpinned;
+        KvEvictMode ckpt_pol = KvEvictMode::unpinned;
         if (kv::is_sealed(runtime_.kv_format())) {
             const int page_tokens = kv_pool_.config().page_tokens;
             const int total_pages = split.split_to_save / page_tokens;

@@ -43,7 +43,7 @@ bool accept_sequence(seppia::TokenConstraint& c, const Tokenizer& tok, std::stri
 
 void test_json_object_and_leading_whitespace() {
     const ChatFormat fmt = seppia::test::make_qwen4_chat_format();
-    GrammarEngine engine(fmt);
+    GrammarCache engine(fmt);
     const auto prefill = fmt.no_thinking_prefill();
 
     ResponseFormat rf{};
@@ -72,7 +72,7 @@ void test_json_object_and_leading_whitespace() {
 
 void test_issue37_schema_and_special_exclusion() {
     const ChatFormat fmt = seppia::test::make_qwen4_chat_format();
-    GrammarEngine engine(fmt);
+    GrammarCache engine(fmt);
     const auto prefill = fmt.no_thinking_prefill();
 
     ResponseFormat rf{};
@@ -135,7 +135,7 @@ void test_issue37_schema_and_special_exclusion() {
 
 void test_think_trigger_and_rollback() {
     const ChatFormat fmt = seppia::test::make_qwen4_chat_format();
-    GrammarEngine engine(fmt);
+    GrammarCache engine(fmt);
     const int32_t think_start = *fmt.tokenizer().token_id("<think>");
     const int32_t think_end = *fmt.tokenizer().token_id("</think>");
 
@@ -167,7 +167,7 @@ void test_think_trigger_and_rollback() {
 
 void test_inkling_trigger_and_soft_stop() {
     const ChatFormat fmt = seppia::test::make_inkling2_chat_format("{{ messages[0].content }}");
-    GrammarEngine engine(fmt);
+    GrammarCache engine(fmt);
 
     ResponseFormat rf{};
     rf.kind = ResponseFormatKind::json_object;
@@ -202,7 +202,7 @@ void test_inkling_trigger_and_soft_stop() {
 
 void test_invalid_schema_throws() {
     const ChatFormat fmt = seppia::test::make_qwen4_chat_format();
-    GrammarEngine engine(fmt);
+    GrammarCache engine(fmt);
     ResponseFormat rf{};
     rf.kind = ResponseFormatKind::json_schema;
     rf.schema_json = "{not valid json";
@@ -263,7 +263,7 @@ std::vector<int32_t> pick_plain_tokens(const ChatFormat& fmt, std::size_t count)
 
 void test_thinking_guard_budget_and_loop_exact() {
     const ChatFormat fmt = seppia::test::make_qwen4_chat_format();
-    GrammarEngine engine(fmt);
+    GrammarCache engine(fmt);
     const int32_t think_open = *fmt.tokenizer().token_id("<think>");
     const int32_t think_close = *fmt.tokenizer().token_id("</think>");
     const int words = static_cast<int>((fmt.tokenizer().vocab_size() + 31) / 32);
@@ -425,7 +425,7 @@ void test_thinking_guard_budget_and_loop_exact() {
 void test_thinking_guard_rollback_and_zero_false_latch() {
     seppia::perf::state().reset();
     const ChatFormat fmt = seppia::test::make_qwen4_chat_format();
-    GrammarEngine engine(fmt);
+    GrammarCache engine(fmt);
     const int32_t think_open = *fmt.tokenizer().token_id("<think>");
     const int32_t think_close = *fmt.tokenizer().token_id("</think>");
     const std::vector<int32_t> pool = pick_plain_tokens(fmt, 24);
@@ -488,7 +488,7 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
 
     {
         const ChatFormat qfmt = seppia::test::make_qwen4_chat_format();
-        GrammarEngine engine(qfmt);
+        GrammarCache engine(qfmt);
         const int32_t think_open = *qfmt.tokenizer().token_id("<think>");
         const int32_t think_close = *qfmt.tokenizer().token_id("</think>");
         const std::vector<int32_t> pool = pick_plain_tokens(qfmt, 12);
@@ -531,7 +531,7 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
 
     {
         const ChatFormat ifmt = seppia::test::make_inkling2_test_format();
-        GrammarEngine engine(ifmt);
+        GrammarCache engine(ifmt);
         const int32_t msg_model = *ifmt.tokenizer().token_id(k_message_model);
         const int32_t think_open = *ifmt.tokenizer().token_id(k_content_thinking);
         const int32_t think_close = *ifmt.tokenizer().token_id(k_end_message);
@@ -594,7 +594,7 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
 
     {
         const ChatFormat plain_fmt = make_non_thinking_format();
-        GrammarEngine engine(plain_fmt);
+        GrammarCache engine(plain_fmt);
         auto none = engine.wrap_thinking_guard(ThinkingGuardOptions{16, 16}, {}, nullptr);
         SEPPIA_TEST_CHECK(none == nullptr);
         auto inner = engine.create_constraint(rf, {});
@@ -611,7 +611,7 @@ void test_thinking_guard_close_note_and_rollback() {
     const auto run_format_suite = [&](const ChatFormat& fmt,
                                       const std::vector<int32_t>& open_prefill,
                                       int32_t think_close) {
-        GrammarEngine engine(fmt);
+        GrammarCache engine(fmt);
         const int words = static_cast<int>((fmt.tokenizer().vocab_size() + 31) / 32);
         std::vector<uint32_t> mask(static_cast<std::size_t>(words), 0u);
         const std::vector<int32_t> pool = pick_plain_tokens(fmt, 12);
@@ -821,7 +821,7 @@ void test_thinking_guard_close_note_and_rollback() {
         const int32_t q_close = *qfmt.tokenizer().token_id("</think>");
         run_format_suite(qfmt, {q_open}, q_close);
 
-        GrammarEngine engine(qfmt);
+        GrammarCache engine(qfmt);
         ResponseFormat rf{};
         rf.kind = ResponseFormatKind::json_schema;
         rf.is_strict = true;
@@ -874,7 +874,7 @@ void test_thinking_guard_mid_round_and_forced_tokens() {
     const ChatFormat qfmt = seppia::test::make_qwen4_chat_format();
     const int32_t q_open = *qfmt.tokenizer().token_id("<think>");
     const int32_t q_close = *qfmt.tokenizer().token_id("</think>");
-    GrammarEngine engine(qfmt);
+    GrammarCache engine(qfmt);
     const std::vector<int32_t> pool = pick_plain_tokens(qfmt, 8);
 
     auto c = engine.wrap_thinking_guard(
@@ -963,14 +963,14 @@ void test_thinking_guard_solo_gate_boundaries() {
     const ChatFormat qfmt = seppia::test::make_qwen4_chat_format();
     const int32_t q_open = *qfmt.tokenizer().token_id("<think>");
     const int32_t q_close = *qfmt.tokenizer().token_id("</think>");
-    GrammarEngine engine(qfmt);
+    GrammarCache engine(qfmt);
     const std::vector<int32_t> pool = pick_plain_tokens(qfmt, 32);
 
     constexpr int k_tree_m = 8;
     constexpr int k_evict_m = 5;
     constexpr int k_min_wide = 15;
     constexpr int k_cascade = 16;
-    const seppia::models::WideVerifyPolicy wide_pol{
+    const seppia::models::WideVerifyConfig wide_pol{
         .max_decode_m = k_tree_m,
         .min_wide_draft_tokens = k_min_wide,
         .max_wide_draft_tokens = 63,
@@ -1147,7 +1147,7 @@ void test_thinking_guard_spec_round_forcing_close() {
     const ChatFormat qfmt = seppia::test::make_qwen4_chat_format();
     const int32_t q_open = *qfmt.tokenizer().token_id("<think>");
     const int32_t q_close = *qfmt.tokenizer().token_id("</think>");
-    GrammarEngine engine(qfmt);
+    GrammarCache engine(qfmt);
     const std::vector<int32_t> pool = pick_plain_tokens(qfmt, 16);
     const int vocab_words = static_cast<int>((qfmt.tokenizer().vocab_size() + 31u) / 32u);
     std::vector<uint32_t> bm(static_cast<std::size_t>(vocab_words), 0u);
@@ -1236,7 +1236,7 @@ void test_thinking_guard_spec_round_forcing_close() {
         for (int rep = 0; rep < 4; ++rep) {
             for (int i = 0; i < 8; ++i) loop_drafter.pattern.push_back(pool[static_cast<std::size_t>(i)]);
         }
-        const seppia::models::WideVerifyPolicy wide_pol{
+        const seppia::models::WideVerifyConfig wide_pol{
             .max_decode_m = 8, .min_wide_draft_tokens = 15, .max_wide_draft_tokens = 63,
             .allow_sampled = true};
         std::array<int32_t, 64> wide_buf{};
@@ -1324,7 +1324,7 @@ void test_control_token_json_and_optional_think() {
     const ChatDialect& dial = seppia::models::nemochonk::chat_dialect();
     const ChatFormat fmt =
         ChatFormat::from_parts(tok, std::string(dial.fallback_template), dial);
-    GrammarEngine engine(fmt);
+    GrammarCache engine(fmt);
 
     const nlohmann::ordered_json tools = nlohmann::ordered_json::parse(
         R"([{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}])");
@@ -1378,7 +1378,7 @@ void test_multi_token_trigger_sequence_overlap_and_rollback() {
         SEPPIA_TEST_CHECK(spec.trigger_sequence.size() >= 3);
         SEPPIA_TEST_CHECK(!spec.structured_trigger_sequence.empty());
 
-        GrammarEngine engine(fmt);
+        GrammarCache engine(fmt);
         ResponseFormat rf{};
         rf.kind = ResponseFormatKind::json_schema;
         rf.is_strict = true;
@@ -1460,7 +1460,7 @@ void test_multi_token_trigger_sequence_overlap_and_rollback() {
         d.required_stops = {"<|eot|>"};
         d.grammar_hard_stops = {"<|eot|>"};
         const ChatFormat fmt = seppia::test::make_chat_format(k_specials, "{{ messages[0].content }}", d);
-        GrammarEngine engine(fmt);
+        GrammarCache engine(fmt);
         ResponseFormat rf{};
         rf.kind = ResponseFormatKind::json_object;
         auto c = engine.create_constraint(rf, {});
@@ -1474,7 +1474,7 @@ void test_multi_token_trigger_sequence_overlap_and_rollback() {
 
 void test_strict_empty_properties_open_object() {
     const ChatFormat fmt = seppia::test::make_qwen4_chat_format();
-    GrammarEngine engine(fmt);
+    GrammarCache engine(fmt);
     const auto prefill = fmt.no_thinking_prefill();
 
     {
@@ -1534,7 +1534,7 @@ void test_strict_empty_properties_open_object() {
 
 void test_v26_thinking_guard_loop_may_activate_and_branch_rollback() {
     const ChatFormat fmt = seppia::test::make_qwen4_chat_format();
-    GrammarEngine engine(fmt);
+    GrammarCache engine(fmt);
     const int32_t think_open = *fmt.tokenizer().token_id("<think>");
     const int32_t think_close = *fmt.tokenizer().token_id("</think>");
     const std::vector<int32_t> pool = pick_plain_tokens(fmt, 24);
@@ -1597,7 +1597,7 @@ void test_v26_thinking_guard_loop_may_activate_and_branch_rollback() {
 void test_g6_mistral5_grammar_reliability_pack() {
     const ChatFormat nc_fmt = seppia::test::make_nemochonk_chat_format();
     const Tokenizer& tok = nc_fmt.tokenizer();
-    GrammarEngine engine(nc_fmt);
+    GrammarCache engine(nc_fmt);
     const int32_t think_open = *tok.token_id("[THINK]");
     const int32_t think_close = *tok.token_id("[/THINK]");
     const int32_t tool_open = *tok.token_id("[TOOL_CALLS]");
@@ -1785,7 +1785,7 @@ void test_wave_r5_utf8_ebnf_and_parallel_loop() {
 
     {
         const ChatFormat qwen = seppia::test::make_qwen4_chat_format();
-        GrammarEngine ge(qwen);
+        GrammarCache ge(qwen);
         const ToolChoice tc{ToolChoiceKind::named, "write"};
         auto c = ge.create_tool_constraint(tc, tools, false, false, qwen.no_thinking_prefill());
         SEPPIA_TEST_CHECK(c != nullptr);
@@ -1807,7 +1807,7 @@ void test_wave_r5_utf8_ebnf_and_parallel_loop() {
             "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<think>", "</think>", "<｜image｜>",
         };
         const ChatFormat ds = seppia::test::make_chat_format(ds_specials, ds_d.fallback_template, ds_d);
-        GrammarEngine ge(ds);
+        GrammarCache ge(ds);
         const ToolChoice tc{ToolChoiceKind::named, "write"};
         auto c = ge.create_tool_constraint(tc, tools, false, false, ds.no_thinking_prefill());
         SEPPIA_TEST_CHECK(c != nullptr);
@@ -1924,7 +1924,7 @@ void test_wave_r5_utf8_ebnf_and_parallel_loop() {
     }
 
     for (const DialectParallelCase& dc : dialect_cases) {
-        GrammarEngine ge(dc.fmt);
+        GrammarCache ge(dc.fmt);
         const ToolChoice allowed_req{
             .kind = ToolChoiceKind::allowed_tools,
             .function_name = {},
@@ -1969,7 +1969,7 @@ void test_wave_r5_utf8_ebnf_and_parallel_loop() {
 
     {
         const ChatFormat qwen = seppia::test::make_qwen4_chat_format();
-        GrammarEngine ge(qwen);
+        GrammarCache ge(qwen);
         const auto think_open = *qwen.tokenizer().token_id("<think>");
         const auto think_close = *qwen.tokenizer().token_id("</think>");
         const std::vector<int32_t> multiturn_open_think = {think_open, think_close, think_open};
@@ -2025,7 +2025,7 @@ void test_issue547_recipient_header_constrained_tool_choice() {
     SEPPIA_TEST_CHECK(rendered.text.ends_with("<|start|>assistant"));
     SEPPIA_TEST_CHECK(rendered.prefill_ids.empty());
 
-    GrammarEngine engine(fmt);
+    GrammarCache engine(fmt);
     const std::string weather_xml =
         "<atem:function_calls>\n"
         "<atem:invoke name=\"get_weather\">\n"
@@ -2208,7 +2208,7 @@ void test_f4e_grammar_eos_backtick_ws_single_call_and_muse_guard() {
     {
         const ChatFormat qfmt = seppia::test::make_qwen4_chat_format();
         const Tokenizer& tok = qfmt.tokenizer();
-        GrammarEngine engine(qfmt);
+        GrammarCache engine(qfmt);
         const int32_t open_think = *tok.token_id("<think>");
         const int32_t eos_id = *tok.token_id("<|im_end|>");
 
@@ -2235,7 +2235,7 @@ void test_f4e_grammar_eos_backtick_ws_single_call_and_muse_guard() {
     {
         const ChatFormat qfmt = seppia::test::make_qwen4_chat_format();
         const Tokenizer& tok = qfmt.tokenizer();
-        GrammarEngine engine(qfmt);
+        GrammarCache engine(qfmt);
         const ToolChoice single_auto{
             .kind = ToolChoiceKind::auto_mode,
             .enforce_single_call = true,
@@ -2258,7 +2258,7 @@ void test_f4e_grammar_eos_backtick_ws_single_call_and_muse_guard() {
     {
         const ChatFormat mfmt = seppia::test::make_muse_glimmer_chat_format();
         const Tokenizer& tok = mfmt.tokenizer();
-        GrammarEngine engine(mfmt);
+        GrammarCache engine(mfmt);
         const int32_t eom_id = *tok.token_id("<|eom|>");
         const int32_t msg_id = *tok.token_id("<|message|>");
         auto c = engine.wrap_thinking_guard(
@@ -2306,7 +2306,7 @@ void test_f4e_grammar_eos_backtick_ws_single_call_and_muse_guard() {
 
     {
         const ChatFormat qfmt = seppia::test::make_qwen4_chat_format();
-        GrammarEngine engine(qfmt);
+        GrammarCache engine(qfmt);
         const bool prev_zdr = seppia::log::is_zdr();
         seppia::log::set_zdr(true);
         try {
@@ -2360,7 +2360,7 @@ void test_probing_think_close_bitmask_parity_and_split_ticks() {
             "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}
         }}
     ])");
-    GrammarEngine engine(qfmt);
+    GrammarCache engine(qfmt);
     const ToolChoice req{.kind = ToolChoiceKind::required};
     const int vocab_size = static_cast<int>(tok.vocab_size());
     const int words = (vocab_size + 31) / 32;

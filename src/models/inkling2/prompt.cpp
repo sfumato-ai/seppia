@@ -6,7 +6,7 @@ const text::ChatDialect& chat_dialect() noexcept {
     static constexpr text::ChatDialect k_dialect{
         .name = "inkling2",
         .framing = text::ChatFraming::structured_header,
-        .effort_policy = text::EffortPolicy::passthrough,
+        .effort_policy = text::EffortMode::passthrough,
         .strip_generation_tags = false,
         .require_template = false,
         .add_generation_prompt = false,

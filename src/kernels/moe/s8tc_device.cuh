@@ -622,13 +622,13 @@ __device__ __forceinline__ void s8tc_mma_strip(const uint8_t* __restrict__ w_str
 }
 
 void up_s8tc_fused_emit_q8(const S8tcScratch& s, const uint16_t* x_bf16, const int32_t* idx, int m,
-                           const Expert& expert, const LaunchPolicy& policy, const Shape& shape,
+                           const Expert& expert, const LaunchConfig& policy, const Shape& shape,
                            const float2* delta_gu, const uint32_t* x_qs, const float2* x_ds,
                            bool has_x_q8, cudaStream_t stream);
 
 void up_s8tc_shared_emit_q8(const S8tcScratch& s, const uint16_t* x_bf16, const int32_t* idx, int m,
                             const Expert& expert, const SharedExpert& shared,
-                            const LaunchPolicy& policy, const Shape& shape, const float2* delta_gu,
+                            const LaunchConfig& policy, const Shape& shape, const float2* delta_gu,
                             const uint32_t* x_qs, const float2* x_ds, bool has_x_q8,
                             cudaStream_t stream);
 

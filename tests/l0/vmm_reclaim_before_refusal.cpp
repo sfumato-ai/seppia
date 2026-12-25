@@ -47,7 +47,7 @@ void test_elastic_partial_grow_and_reclaim_under_ledger_budget(const GpuContext&
             .is_initial_map = true,
             .log_prefix = "reclaim_test",
         };
-        const model::ElasticVmmResult r0 = model::ElasticVmmController::grow(init_ctx, 8);
+        const model::ElasticVmmResult r0 = model::elastic_vmm_grow(init_ctx, 8);
         SEPPIA_TEST_EQ(r0.mapped_pages, 8);
 
         auto& ledger = cuda::memory_ledger();
@@ -78,7 +78,7 @@ void test_elastic_partial_grow_and_reclaim_under_ledger_budget(const GpuContext&
                 .before_remap = [&] { ++remap_calls; },
             };
             const model::ElasticVmmResult partial =
-                model::ElasticVmmController::grow(grow_ctx, k_max_pages);
+                model::elastic_vmm_grow(grow_ctx, k_max_pages);
             SEPPIA_TEST_CHECK(partial.mapped_pages >= 16);
             SEPPIA_TEST_CHECK(partial.mapped_pages < k_max_pages);
             SEPPIA_TEST_CHECK(partial.oom_clamped);
@@ -94,7 +94,7 @@ void test_elastic_partial_grow_and_reclaim_under_ledger_budget(const GpuContext&
                 .release_to_driver = true,
                 .log_prefix = "reclaim_test",
             };
-            const model::ElasticVmmResult shrunk = model::ElasticVmmController::shrink(shrink_ctx, 8);
+            const model::ElasticVmmResult shrunk = model::elastic_vmm_shrink(shrink_ctx, 8);
             SEPPIA_TEST_EQ(shrunk.mapped_pages, 8);
             SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
         }

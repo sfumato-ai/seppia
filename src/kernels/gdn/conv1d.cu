@@ -393,7 +393,7 @@ conv1d_deferred_prefill_kernel(const __nv_bfloat16* __restrict__ x, int x_row_st
 
 template <int k_conv>
 __global__ void __launch_bounds__(k_prefill_threads)
-commit_conv_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int channels,
+commit_conv_all_layers_kernel(const CommitLayerArgs* __restrict__ layers, int channels,
                               const TreeCommit* __restrict__ commit_dev, int linear_count,
                               const int32_t* __restrict__ linear_count_dev) {
     const int c = static_cast<int>(blockIdx.x) * k_prefill_threads + static_cast<int>(threadIdx.x);
@@ -406,7 +406,7 @@ commit_conv_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int ch
         return;
     }
 
-    const CommitLayerDesc desc = layers[blockIdx.y];
+    const CommitLayerArgs desc = layers[blockIdx.y];
     const std::size_t C = static_cast<std::size_t>(channels);
     float old_s[k_conv - 1];
 #pragma unroll
@@ -547,7 +547,7 @@ void conv1d_silu_deferred(const __nv_bfloat16* x, int x_row_stride, const float*
     }
 }
 
-void commit_conv_all_layers(const CommitLayerDesc* layers_dev, int num_layers, int channels,
+void commit_conv_all_layers(const CommitLayerArgs* layers_dev, int num_layers, int channels,
                             int conv_k, const TreeCommit* commit_dev, int linear_count,
                             cudaStream_t stream, const int32_t* linear_count_dev) {
     SEPPIA_CHECK(num_layers >= 0 && channels > 0, "gdn::commit_conv_all_layers: invalid shape");

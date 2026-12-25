@@ -311,13 +311,13 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
                 1, weights.expert_tier->live_slots(tier_idx) +
                        weights.expert_tier->fetch_scratch_slots(tier_idx));
             const int tr = work.tile_rows > 0 ? work.tile_rows : kernels::moe::tile_rows(tokens);
-            const kernels::moe::LaunchPolicy pol = nn::moe_policy(facts, paths);
+            const kernels::moe::LaunchConfig pol = nn::moe_policy(facts, paths);
             const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x.data);
             auto* act_u16 = reinterpret_cast<std::uint16_t*>(act.data);
             auto* down_u16 = reinterpret_cast<std::uint16_t*>(down_buf.data);
 
             std::vector<int32_t> wave_slots(static_cast<std::size_t>(avail_slots), 0);
-            std::vector<kernels::moe::TileDesc> wave_tiles;
+            std::vector<kernels::moe::TileArgs> wave_tiles;
             for (std::size_t w0 = 0; w0 < active_experts.size();
                  w0 += static_cast<std::size_t>(avail_slots)) {
                 const std::size_t wn =
@@ -332,7 +332,7 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
                     const int cnt = exp_counts[static_cast<std::size_t>(e)];
                     const int off0 = exp_offs[static_cast<std::size_t>(e)];
                     for (int o = 0; o < cnt; o += tr) {
-                        wave_tiles.push_back(kernels::moe::TileDesc{
+                        wave_tiles.push_back(kernels::moe::TileArgs{
                             slot, off0 + o, std::min(tr, cnt - o), 0});
                     }
                 }
@@ -341,7 +341,7 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
                 SEPPIA_CHECK(n_tiles <= work.max_tiles,
                              "deepseek::run_layer_moe: wave tiles exceed RouteWork capacity");
                 state->stage_nvme_wave_h2d(work.tiles, wave_tiles.data(),
-                                           wave_tiles.size() * sizeof(kernels::moe::TileDesc),
+                                           wave_tiles.size() * sizeof(kernels::moe::TileArgs),
                                            c.stream);
                 state->stage_nvme_wave_h2d(work.tiles_n, &n_tiles, sizeof(int32_t), c.stream);
                 kernels::moe::wgemm_gate_up(lw.experts, x_u16, tokens, work, act_u16, pol,

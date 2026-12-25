@@ -431,7 +431,7 @@ __device__ __forceinline__ void wgemm_q8_body(const WgemmQ8Args& g,
     const int init_tile_idx = static_cast<int>(blockIdx.x) / ntiles_n;
     if (init_tile_idx >= *g.w.tiles_n) return;
     if (tid == 0) {
-        const TileDesc td = g.w.tiles[init_tile_idx];
+        const TileArgs td = g.w.tiles[init_tile_idx];
         tile_hdr[0] = td.expert;
         tile_hdr[1] = td.pair_begin;
         tile_hdr[2] = td.pairs;
@@ -616,7 +616,7 @@ void launch_wgemm_q8_fmt(bool split, bool nongated, bool softcap, int tile_m, in
 template <WgemmMode k_mode>
 void run_wgemm_q8(const void* codes, const float* factors, ExpertFormat fmt, GateUpLayout layout,
                   ExpertLayout exp_layout, const int8_t* a_i8, const float* a_ds, int tokens,
-                  const RouteWork& work, uint16_t* out_bf16, const LaunchPolicy& policy,
+                  const RouteWork& work, uint16_t* out_bf16, const LaunchConfig& policy,
                   cudaStream_t stream, const char* tag) {
     constexpr bool k_is_up = k_mode == WgemmMode::up;
     SEPPIA_CHECK(tokens >= 0, tag);
@@ -741,7 +741,7 @@ void run_wgemm_q8(const void* codes, const float* factors, ExpertFormat fmt, Gat
 }  // namespace
 
 bool wgemm_q8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
-                        const LaunchPolicy& policy, const Shape& shape) noexcept {
+                        const LaunchConfig& policy, const Shape& shape) noexcept {
     if (policy.cc < 80) return false;
     if (is_up && !is_supported_moe_act_layout(layout, shape.act)) return false;
     const int k = is_up ? shape.hidden : shape.inter;
@@ -767,7 +767,7 @@ void quantize_q8(const uint16_t* x_bf16, int rows, int cols, int8_t* out_i8, flo
 }
 
 void wgemm_gate_up_q8(const Expert& expert, const int8_t* x_i8, const float* x_ds, int tokens,
-                      const RouteWork& work, uint16_t* act_bf16, const LaunchPolicy& policy,
+                      const RouteWork& work, uint16_t* act_bf16, const LaunchConfig& policy,
                       cudaStream_t stream) {
     run_wgemm_q8<WgemmMode::up>(expert.w13, expert.w13_factor, expert.w13_format, expert.gate_up,
                                 expert.w13_layout, x_i8, x_ds, tokens, work, act_bf16, policy,
@@ -775,7 +775,7 @@ void wgemm_gate_up_q8(const Expert& expert, const int8_t* x_i8, const float* x_d
 }
 
 void wgemm_down_q8(const Expert& expert, const int8_t* act_i8, const float* act_ds, int tokens,
-                   const RouteWork& work, uint16_t* down_bf16, const LaunchPolicy& policy,
+                   const RouteWork& work, uint16_t* down_bf16, const LaunchConfig& policy,
                    cudaStream_t stream) {
     run_wgemm_q8<WgemmMode::down>(expert.w2, expert.w2_factor, expert.w2_format,
                                   GateUpLayout::interleaved, expert.w2_layout, act_i8, act_ds,

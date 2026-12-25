@@ -213,15 +213,15 @@ class CudaDisk final : public Store {
         if (total_bytes == 0) {
             return inner_->park_bytes(std::move(entry), {}, protected_id);
         }
-        struct StreamDrainGuard {
+        struct StreamDrain {
             Stream stream = nullptr;
             bool armed = true;
-            ~StreamDrainGuard() noexcept {
+            ~StreamDrain() noexcept {
                 if (armed) cuda::drain_teardown(stream);
             }
         };
         if (auto pinned = cuda::try_pin(total_bytes)) {
-            StreamDrainGuard drain{stream, true};
+            StreamDrain drain{stream, true};
             copy_spans_d2h(pinned->data(), src, stream);
             cuda::sync_download(stream);
             drain.armed = false;
@@ -234,7 +234,7 @@ class CudaDisk final : public Store {
             copy_spans_staged<true>(host.data(), src, stage, stream);
         } else {
             perf::state().note("tier_disk_pageable_d2h", "disk KV park copies via pageable host buffer");
-            StreamDrainGuard drain{stream, true};
+            StreamDrain drain{stream, true};
             copy_spans_d2h(host.data(), src, stream);
             cuda::sync_download(stream);
             drain.armed = false;
@@ -259,17 +259,17 @@ class CudaDisk final : public Store {
         if (dst_bytes == 0) {
             return restore_bytes_toctou_safe({});
         }
-        struct StreamDrainGuard {
+        struct StreamDrain {
             Stream stream = nullptr;
             bool armed = true;
-            ~StreamDrainGuard() noexcept {
+            ~StreamDrain() noexcept {
                 if (armed) cuda::drain_teardown(stream);
             }
         };
         if (auto pinned = cuda::try_pin(dst_bytes)) {
             const std::span<std::byte> buf(pinned->data(), dst_bytes);
             if (!restore_bytes_toctou_safe(buf)) return false;
-            StreamDrainGuard drain{stream, true};
+            StreamDrain drain{stream, true};
             copy_spans_h2d(buf.data(), dst, stream);
             cuda::sync_setup(stream);
             drain.armed = false;
@@ -281,7 +281,7 @@ class CudaDisk final : public Store {
             copy_spans_staged<false>(host.data(), dst, stage, stream);
         } else {
             perf::state().note("tier_disk_pageable_h2d", "disk KV restore copies via pageable host buffer");
-            StreamDrainGuard drain{stream, true};
+            StreamDrain drain{stream, true};
             copy_spans_h2d(host.data(), dst, stream);
             cuda::sync_setup(stream);
             drain.armed = false;

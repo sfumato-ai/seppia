@@ -217,7 +217,7 @@ const text::ChatDialect& chat_dialect() noexcept {
     static constexpr text::ChatDialect k_dialect{
         .name = "chatml",
         .framing = text::ChatFraming::inline_tags,
-        .effort_policy = text::EffortPolicy::quantized_four_tier,
+        .effort_policy = text::EffortMode::quantized_four_tier,
         .strip_generation_tags = true,
         .require_template = true,
         .add_generation_prompt = true,

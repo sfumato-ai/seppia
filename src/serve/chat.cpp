@@ -431,9 +431,9 @@ bool resolve_multi_model_images_enabled(std::span<const ModelSpec> specs, bool i
     return false;
 }
 
-struct ChatService::ActiveGuard {
-    ChatService* svc = nullptr;
-    explicit ActiveGuard(ChatService* s) noexcept : svc(s) {
+struct ChatDispatcher::ActiveGuard {
+    ChatDispatcher* svc = nullptr;
+    explicit ActiveGuard(ChatDispatcher* s) noexcept : svc(s) {
         if (svc) svc->active_requests_.fetch_add(1, std::memory_order_acq_rel);
     }
     ~ActiveGuard() noexcept {
@@ -456,14 +456,14 @@ struct ChatService::ActiveGuard {
     ActiveGuard& operator=(const ActiveGuard&) = delete;
 };
 
-struct ChatService::JobKeepalive {
-    ModelLease lease;
+struct ChatDispatcher::JobKeepalive {
+    ModelPin lease;
     std::shared_ptr<ActiveGuard> active_guard;
-    ChatService* svc = nullptr;
+    ChatDispatcher* svc = nullptr;
     std::string job_id;
 
-    JobKeepalive(ModelLease lease_in, std::shared_ptr<ActiveGuard> guard_in,
-                 ChatService* svc_in, std::string job_id_in, ApiProtocol protocol)
+    JobKeepalive(ModelPin lease_in, std::shared_ptr<ActiveGuard> guard_in,
+                 ChatDispatcher* svc_in, std::string job_id_in, ApiProtocol protocol)
         : lease(std::move(lease_in)),
           active_guard(std::move(guard_in)),
           svc(svc_in),
@@ -479,7 +479,7 @@ struct ChatService::JobKeepalive {
     }
 };
 
-struct ChatService::PendingSwapEntry {
+struct ChatDispatcher::PendingSwapEntry {
     uint64_t task_id = 0;
     std::string request_id;
     std::string trace_id;
@@ -490,7 +490,7 @@ struct ChatService::PendingSwapEntry {
     std::function<void()> cancel_queued;
 };
 
-struct ChatService::WorkPool {
+struct ChatDispatcher::WorkPool {
     struct Task {
         uint64_t id = 0;
         std::function<void()> fn;
@@ -586,7 +586,7 @@ struct ChatService::WorkPool {
     std::vector<std::thread> threads;
 };
 
-ChatService::ChatService(ModelRouter& router, Metrics& metrics, ServerOptions options,
+ChatDispatcher::ChatDispatcher(ModelRouter& router, Metrics& metrics, ServerOptions options,
                          StatsHistory* stats_history, RateLimiter* rate_limiter,
                          std::function<void()> on_idle)
         : router_(router), metrics_(metrics), stats_history_(stats_history),
@@ -624,9 +624,9 @@ ChatService::ChatService(ModelRouter& router, Metrics& metrics, ServerOptions op
     for (const ModelSnapshot& snap : router_.list()) metrics_.register_model(snap.id);
 }
 
-ChatService::~ChatService() { close(); }
+ChatDispatcher::~ChatDispatcher() { close(); }
 
-void ChatService::close() noexcept {
+void ChatDispatcher::close() noexcept {
     image_cache_.set_enabled(false);
     {
         std::vector<std::shared_ptr<PendingSwapEntry>> entries;
@@ -655,7 +655,7 @@ void ChatService::close() noexcept {
     dropped_entries.clear();
 }
 
-void ChatService::wait_drained(double timeout_s) noexcept {
+void ChatDispatcher::wait_drained(double timeout_s) noexcept {
     if (timeout_s <= 0.0 || !std::isfinite(timeout_s)) return;
     std::unique_lock lk(drain_mu_);
     const auto deadline = Clock::now() + clamp_timeout_duration(timeout_s);
@@ -664,29 +664,29 @@ void ChatService::wait_drained(double timeout_s) noexcept {
     });
 }
 
-int ChatService::max_model_len() const noexcept {
+int ChatDispatcher::max_model_len() const noexcept {
     const auto snap = router_.find(default_model_id_);
     if (snap.has_value() && snap->max_model_len > 0) return snap->max_model_len;
     return max_model_len_override_;
 }
 
-void ChatService::register_job_protocol(const std::string& job_id, ApiProtocol protocol) {
+void ChatDispatcher::register_job_protocol(const std::string& job_id, ApiProtocol protocol) {
     std::lock_guard lk(job_proto_mu_);
     job_protocols_[job_id] = std::string(protocol_name(protocol));
 }
 
-void ChatService::unregister_job_protocol(const std::string& job_id) {
+void ChatDispatcher::unregister_job_protocol(const std::string& job_id) {
     std::lock_guard lk(job_proto_mu_);
     job_protocols_.erase(job_id);
 }
 
-void ChatService::register_pending_swap(const std::shared_ptr<PendingSwapEntry>& entry) {
+void ChatDispatcher::register_pending_swap(const std::shared_ptr<PendingSwapEntry>& entry) {
     if (!entry) return;
     std::lock_guard lk(pending_mu_);
     pending_swaps_.push_back(entry);
 }
 
-void ChatService::unregister_pending_swap(const std::shared_ptr<PendingSwapEntry>& entry) noexcept {
+void ChatDispatcher::unregister_pending_swap(const std::shared_ptr<PendingSwapEntry>& entry) noexcept {
     if (!entry) return;
     std::function<void()> dropped;
     {
@@ -698,7 +698,7 @@ void ChatService::unregister_pending_swap(const std::shared_ptr<PendingSwapEntry
     dropped = nullptr;
 }
 
-std::vector<JobSnapshot> ChatService::pending_in_flight_requests() const {
+std::vector<JobSnapshot> ChatDispatcher::pending_in_flight_requests() const {
     std::vector<std::shared_ptr<PendingSwapEntry>> snap;
     {
         std::lock_guard lk(pending_mu_);
@@ -724,7 +724,7 @@ std::vector<JobSnapshot> ChatService::pending_in_flight_requests() const {
     return out;
 }
 
-bool ChatService::cancel_pending_request(std::string_view id, CancelReason reason) {
+bool ChatDispatcher::cancel_pending_request(std::string_view id, CancelReason reason) {
     if (id.empty()) return false;
     std::shared_ptr<PendingSwapEntry> match;
     std::function<void()> cancel_fn;
@@ -749,7 +749,7 @@ bool ChatService::cancel_pending_request(std::string_view id, CancelReason reaso
     return true;
 }
 
-std::string ChatService::protocol_for_job(std::string_view job_id) const {
+std::string ChatDispatcher::protocol_for_job(std::string_view job_id) const {
     {
         std::lock_guard lk(job_proto_mu_);
         const auto it = job_protocols_.find(std::string(job_id));
@@ -762,7 +762,7 @@ std::string ChatService::protocol_for_job(std::string_view job_id) const {
     return {};
 }
 
-void ChatService::record_completed(const Job& job, std::string_view model_id, ApiProtocol protocol,
+void ChatDispatcher::record_completed(const Job& job, std::string_view model_id, ApiProtocol protocol,
                                    const GenerateStats& stats, int output_tokens,
                                    const std::optional<Clock::time_point>& first_token_at,
                                    const std::optional<std::string>& finish_str) {
@@ -820,7 +820,7 @@ Json sampling_defaults_json(const Sampling& s) {
 
 }  // namespace
 
-Json ChatService::model_card(const ModelSnapshot& snap) const {
+Json ChatDispatcher::model_card(const ModelSnapshot& snap) const {
     return Json{
         {"id", snap.id},
         {"object", "model"},
@@ -835,19 +835,19 @@ Json ChatService::model_card(const ModelSnapshot& snap) const {
     };
 }
 
-Json ChatService::models_list_json() const {
+Json ChatDispatcher::models_list_json() const {
     Json arr = Json::array();
     for (const ModelSnapshot& snap : router_.list()) arr.push_back(model_card(snap));
     return Json{{"object", "list"}, {"data", std::move(arr)}};
 }
 
-std::optional<Json> ChatService::model_card_by_id(std::string_view id) const {
+std::optional<Json> ChatDispatcher::model_card_by_id(std::string_view id) const {
     const auto snap = router_.find(id);
     if (!snap.has_value()) return std::nullopt;
     return model_card(*snap);
 }
 
-Json ChatService::health_json(bool is_ready, bool is_draining) const {
+Json ChatDispatcher::health_json(bool is_ready, bool is_draining) const {
     int waiting = 0;
     int running = 0;
     int max_queue = 0;
@@ -869,7 +869,7 @@ Json ChatService::health_json(bool is_ready, bool is_draining) const {
     };
 }
 
-Json ChatService::live_stats_json() const {
+Json ChatDispatcher::live_stats_json() const {
     Json out;
     bool found = false;
     int fallback_device = -1;
@@ -909,7 +909,7 @@ Json ChatService::live_stats_json() const {
     return out;
 }
 
-void ChatService::handle_count_tokens(
+void ChatDispatcher::handle_count_tokens(
     HttpRequest req, AsyncResponseHandle handle,
     std::vector<std::pair<std::string, std::string>> base_headers,
     std::string_view presented_api_key) {
@@ -978,7 +978,7 @@ void ChatService::handle_count_tokens(
                      handle = std::move(handle), base_headers = std::move(base_headers),
                      tenant_ns = tenant.ns, active_guard = std::move(active_guard),
                      needs_remote_fetch](
-                        ModelLease pre_lease,
+                        ModelPin pre_lease,
                         std::shared_ptr<std::atomic<uint8_t>> cancel_reason) mutable {
         log::ScopedContext lctx(log::LogContext{{}, {}, {}, target_model});
         try {
@@ -996,7 +996,7 @@ void ChatService::handle_count_tokens(
                     return;
                 }
             }
-            ModelLease lease = std::move(pre_lease);
+            ModelPin lease = std::move(pre_lease);
             if (!lease) {
                 auto acq = router_.acquire(target_model, cancel);
                 if (!acq.status.ok()) {
@@ -1064,7 +1064,7 @@ void ChatService::handle_count_tokens(
             attach_disconnect_cancel(handle, [this, tid] { (void)media_pool_->cancel_queued(tid); });
         auto task_runner = std::make_shared<decltype(run_with)>(std::move(run_with));
         if (!media_pool_->submit(tid, [task_runner, cancel_reason]() mutable {
-                (*task_runner)(ModelLease{}, std::move(cancel_reason));
+                (*task_runner)(ModelPin{}, std::move(cancel_reason));
             })) {
             metrics_.record_rejection(503, RejectReason::server_busy);
             fail_headers.emplace_back("Retry-After", "1");
@@ -1093,7 +1093,7 @@ void ChatService::handle_count_tokens(
         attach_disconnect_cancel(handle, [this, tid] { (void)swap_pool_->cancel_queued(tid); });
     auto task_runner = std::make_shared<decltype(run_with)>(std::move(run_with));
     if (!swap_pool_->submit(tid, [task_runner, cancel_reason]() mutable {
-            (*task_runner)(ModelLease{}, std::move(cancel_reason));
+            (*task_runner)(ModelPin{}, std::move(cancel_reason));
         })) {
         metrics_.record_rejection(503, RejectReason::server_busy);
         fail_headers.emplace_back("Retry-After", "1");
@@ -1102,7 +1102,7 @@ void ChatService::handle_count_tokens(
     }
 }
 
-bool ChatService::validate_protocol_cheap(
+bool ChatDispatcher::validate_protocol_cheap(
     ApiProtocol protocol, const Json& body, AsyncResponseHandle& handle,
     std::vector<std::pair<std::string, std::string>>& base_headers) {
     try {
@@ -1136,7 +1136,7 @@ bool ChatService::validate_protocol_cheap(
     return false;
 }
 
-void ChatService::enqueue_protocol_work(
+void ChatDispatcher::enqueue_protocol_work(
     WorkPool& pool, std::string_view busy_msg, bool prefetch_media, HttpRequest req,
     AsyncResponseHandle handle, ApiProtocol protocol, std::string req_id, TraceContext trace,
     std::vector<std::pair<std::string, std::string>> base_headers,
@@ -1168,7 +1168,7 @@ void ChatService::enqueue_protocol_work(
               target_model = std::move(target_model), active_guard = std::move(active_guard),
               entry]() mutable {
             struct UnregGuard {
-                ChatService* svc;
+                ChatDispatcher* svc;
                 std::shared_ptr<PendingSwapEntry> e;
                 ~UnregGuard() noexcept { svc->unregister_pending_swap(e); }
             } unreg{this, entry};
@@ -1194,7 +1194,7 @@ void ChatService::enqueue_protocol_work(
             }
             execute_protocol(std::move(req), std::move(handle), protocol, std::move(req_id), trace,
                              std::move(base_headers), api_key_copy, std::move(body),
-                             std::move(target_model), std::move(active_guard), ModelLease{},
+                             std::move(target_model), std::move(active_guard), ModelPin{},
                              entry->cancel_reason);
         });
     if (!submitted) {
@@ -1205,7 +1205,7 @@ void ChatService::enqueue_protocol_work(
     }
 }
 
-void ChatService::handle_protocol(HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
+void ChatDispatcher::handle_protocol(HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
                                   std::string req_id, TraceContext trace,
                                   std::vector<std::pair<std::string, std::string>> base_headers,
                                   std::string_view presented_api_key) {
@@ -1282,8 +1282,8 @@ void ChatService::handle_protocol(HttpRequest req, AsyncResponseHandle handle, A
                           std::move(target_model), std::move(active_guard));
 }
 
-bool ChatService::parse_protocol_request(
-    const ModelLease& lease, ApiProtocol protocol, const Json& body, CancelToken cancel,
+bool ChatDispatcher::parse_protocol_request(
+    const ModelPin& lease, ApiProtocol protocol, const Json& body, CancelToken cancel,
     uint64_t tenant_ns, AsyncResponseHandle& handle,
     std::vector<std::pair<std::string, std::string>>& base_headers, ChatRequest& parsed) {
     try {
@@ -1383,13 +1383,13 @@ bool ChatService::parse_protocol_request(
     return false;
 }
 
-void ChatService::execute_protocol(HttpRequest req, AsyncResponseHandle handle,
+void ChatDispatcher::execute_protocol(HttpRequest req, AsyncResponseHandle handle,
                                    ApiProtocol protocol, std::string req_id, TraceContext trace,
                                    std::vector<std::pair<std::string, std::string>> base_headers,
                                    std::string_view presented_api_key, Json body,
                                    std::string target_model,
                                    std::shared_ptr<ActiveGuard> active_guard,
-                                   ModelLease pre_acquired_lease,
+                                   ModelPin pre_acquired_lease,
                                    std::shared_ptr<std::atomic<uint8_t>> existing_cancel) {
     log::ScopedContext lctx(
         log::LogContext{req_id, trace_id_hex(trace), span_id_hex(trace), target_model});
@@ -1402,7 +1402,7 @@ void ChatService::execute_protocol(HttpRequest req, AsyncResponseHandle handle,
         const CancelToken cancel{cancel_reason.get()};
         if (cancel.is_requested()) return;
 
-        ModelLease lease = std::move(pre_acquired_lease);
+        ModelPin lease = std::move(pre_acquired_lease);
         if (!lease) {
             AcquireResult acq = router_.acquire(target_model, cancel);
             if (!acq.status.ok()) {
@@ -1479,7 +1479,7 @@ void ChatService::execute_protocol(HttpRequest req, AsyncResponseHandle handle,
     }
 }
 
-struct ChatService::JobSession {
+struct ChatDispatcher::JobSession {
     enum class DeliveryMode : uint8_t {
         sync = 0,
         sse = 1,
@@ -1487,7 +1487,7 @@ struct ChatService::JobSession {
 
     DeliveryMode mode = DeliveryMode::sync;
     std::shared_ptr<JobKeepalive> keepalive;
-    ChatService* svc = nullptr;
+    ChatDispatcher* svc = nullptr;
     const std::string model_id;
     ApiProtocol protocol = ApiProtocol::chat_completions;
     std::shared_ptr<Job> job;
@@ -1523,7 +1523,7 @@ struct ChatService::JobSession {
     bool sync_running = false;
     bool sync_pending = false;
 
-    JobSession(DeliveryMode m, std::shared_ptr<JobKeepalive> ka, ChatService* s, ApiProtocol p,
+    JobSession(DeliveryMode m, std::shared_ptr<JobKeepalive> ka, ChatDispatcher* s, ApiProtocol p,
                std::shared_ptr<Job> j, text::StreamParser tp, AsyncResponseHandle h,
                std::vector<std::pair<std::string, std::string>> hdrs)
         : mode(m),
@@ -2065,8 +2065,8 @@ struct ChatService::JobSession {
     }
 };
 
-void ChatService::launch_session(
-    ModelLease lease, ChatRequest request, ApiProtocol protocol, AsyncResponseHandle handle,
+void ChatDispatcher::launch_session(
+    ModelPin lease, ChatRequest request, ApiProtocol protocol, AsyncResponseHandle handle,
     std::string req_id, TraceContext trace, std::string prefix_hash, tier::TenantKey tenant,
     std::vector<std::pair<std::string, std::string>> base_headers,
     std::shared_ptr<ActiveGuard> active_guard) {
@@ -2162,7 +2162,7 @@ void ChatService::launch_session(
 
     try {
         if (mode == JobSession::DeliveryMode::sse) {
-            SseStreamHandler sse;
+            SseStreamOps sse;
             sse.headers = std::move(base_headers);
             sse.pump_ex = [session](std::string& out) { return session->pump_sse(out); };
             sse.abort_if_stalled = [session] { return session->should_abort_when_stalled(); };

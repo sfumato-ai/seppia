@@ -32,13 +32,13 @@ enum class PrefillGemmKind : std::uint8_t {
 
 PrefillGemmKind pick_moe_prefill_gemm(weights::ExpertFormat fmt, weights::GateUpLayout layout,
                                       bool is_gate_up, int tokens,
-                                      const kernels::moe::LaunchPolicy& policy,
+                                      const kernels::moe::LaunchConfig& policy,
                                       const kernels::moe::Shape& shape,
                                       bool force_bf16 = false) noexcept;
 
-constexpr kernels::moe::LaunchPolicy moe_policy(const gpu::Facts& facts,
+constexpr kernels::moe::LaunchConfig moe_policy(const gpu::Facts& facts,
                                                 const gpu::Paths& paths = {}) noexcept {
-    return kernels::moe::LaunchPolicy{
+    return kernels::moe::LaunchConfig{
         .cc = facts.cc(),
         .sms = facts.sms,
         .smem_block_optin_bytes = facts.smem_block_optin_bytes,

@@ -982,10 +982,10 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     arena_ = cuda::DeviceBuffer(selected->arena_bytes);
     cuda::Uploader uploader;
     cuda::DeviceBuffer stage(selected->stage_bytes);
-    struct StreamDrainGuard {
+    struct StreamDrain {
         Stream s;
         bool armed = true;
-        ~StreamDrainGuard() noexcept {
+        ~StreamDrain() noexcept {
             if (armed) cuda::drain_teardown(s);
         }
     } drain_guard{stream};

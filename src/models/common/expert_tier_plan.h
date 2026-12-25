@@ -44,13 +44,13 @@ struct ExpertUsageProfile {
     std::vector<std::vector<float>> scores;
 };
 
-class ExpertTierPolicy {
+class ExpertTierPlanner {
   public:
-    ExpertTierPolicy() = default;
-    explicit ExpertTierPolicy(std::span<const int> experts_per_layer, uint64_t model_hash = 0);
+    ExpertTierPlanner() = default;
+    explicit ExpertTierPlanner(std::span<const int> experts_per_layer, uint64_t model_hash = 0);
 
-    ExpertTierPolicy(const ExpertTierPolicy&) = delete;
-    ExpertTierPolicy& operator=(const ExpertTierPolicy&) = delete;
+    ExpertTierPlanner(const ExpertTierPlanner&) = delete;
+    ExpertTierPlanner& operator=(const ExpertTierPlanner&) = delete;
 
     void reset(std::span<const int> experts_per_layer, uint64_t model_hash = 0);
     void record_hits(int layer, std::span<const int32_t> expert_ids, uint64_t tokens = 1);

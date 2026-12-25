@@ -471,36 +471,36 @@ void launch_nvfp4_build_worklist(const int32_t* idx, int m, int top_k, Nvfp4Work
 
 #ifdef SEPPIA_HAS_SM120A
 void up_nvfp4_bf16tc_120a(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-                          uint16_t* out_bf16, const Nvfp4Worklist* wl, const LaunchPolicy& policy,
+                          uint16_t* out_bf16, const Nvfp4Worklist* wl, const LaunchConfig& policy,
                           const Shape& shape, cudaStream_t stream, const float2* delta_gu);
 
 void down_nvfp4_bf16tc_120a(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                             const Expert& expert, const float* conv_w, float* conv_state,
                             float* out_f32, float* conv_hist_f32, const uint64_t* tree_mask,
-                            const float* y_shared, const Workspace& ws, const LaunchPolicy& policy,
+                            const float* y_shared, const Workspace& ws, const LaunchConfig& policy,
                             const Shape& shape, cudaStream_t stream);
 
 void down_nvfp4_bf16tc_slots_120a(const uint16_t* act_bf16, int m, const int32_t* idx,
                                   const Nvfp4Worklist* wl, const float* wts, const Expert& expert,
-                                  float* slots_f32, const LaunchPolicy& policy, const Shape& shape,
+                                  float* slots_f32, const LaunchConfig& policy, const Shape& shape,
                                   cudaStream_t stream);
 
 void down_nvfp4_bf16tc_residual_120a(const uint16_t* act_bf16, int m, const int32_t* idx,
                                      const float* wts, const Expert& expert, float* dst_f32,
                                      const float* y_shared, const float* scale, const Workspace& ws,
-                                     const LaunchPolicy& policy, const Shape& shape,
+                                     const LaunchConfig& policy, const Shape& shape,
                                      cudaStream_t stream);
 
 void down_nvfp4_bf16tc_sigmoid_gate_120a(const uint16_t* act_bf16, int m, const int32_t* idx,
                                          const float* wts, const Expert& expert, float* dst_f32,
                                          const float* y_shared, const float* gate,
                                          bool per_token_gate, const Workspace& ws,
-                                         const LaunchPolicy& policy, const Shape& shape,
+                                         const LaunchConfig& policy, const Shape& shape,
                                          cudaStream_t stream);
 
 void down_nvfp4_bf16tc_hc_write_120a(const uint16_t* act_bf16, int m, const int32_t* idx,
                                      const float* wts, const Expert& expert, const HcWrite& hc,
-                                     const Workspace& ws, const LaunchPolicy& policy,
+                                     const Workspace& ws, const LaunchConfig& policy,
                                      const Shape& shape, cudaStream_t stream);
 #endif
 
@@ -1262,7 +1262,7 @@ nvfp4_down_reduce_epilogue_kernel(const float* __restrict__ slots_f32,
 
 inline void launch_up_nvfp4_bf16tc_impl(const uint16_t* x, int m, const int32_t* idx,
                                         const Expert& expert, uint16_t* out,
-                                        const Nvfp4Worklist* wl, const LaunchPolicy& policy,
+                                        const Nvfp4Worklist* wl, const LaunchConfig& policy,
                                         const Shape& shape, cudaStream_t stream,
                                         const float2* delta_gu) {
     const auto* w = static_cast<const uint8_t*>(expert.w13);
@@ -1341,7 +1341,7 @@ template <class Epilogue>
 inline void launch_down_nvfp4_bf16tc_combine_epilogue(const uint16_t* act, int m,
                                                       const int32_t* idx, const float* wts,
                                                       const Expert& expert,
-                                                      const LaunchPolicy& policy,
+                                                      const LaunchConfig& policy,
                                                       const Shape& shape, cudaStream_t stream,
                                                       const Epilogue& epilogue) {
     const auto* w = static_cast<const uint8_t*>(expert.w2);
@@ -1368,7 +1368,7 @@ inline void launch_down_nvfp4_bf16tc_combine_epilogue(const uint16_t* act, int m
 
 inline void launch_down_nvfp4_bf16tc_slots_persistent_impl(
     const uint16_t* act, int m, const Nvfp4Worklist* wl, const float* wts, const Expert& expert,
-    float* slots_f32, const LaunchPolicy& policy, const Shape& shape, cudaStream_t stream) {
+    float* slots_f32, const LaunchConfig& policy, const Shape& shape, cudaStream_t stream) {
     const auto* w = static_cast<const uint8_t*>(expert.w2);
     const auto* sc = static_cast<const uint8_t*>(expert.w2_scale);
     const float* wf = expert.w2_factor;
@@ -1387,7 +1387,7 @@ inline void launch_down_nvfp4_bf16tc_slots_persistent_impl(
 template <class Epilogue>
 inline void launch_down_nvfp4_bf16tc_epilogue(const uint16_t* act, int m, const int32_t* idx,
                                               const float* wts, const Expert& expert,
-                                              const Workspace& ws, const LaunchPolicy& policy,
+                                              const Workspace& ws, const LaunchConfig& policy,
                                               const Shape& shape, cudaStream_t stream,
                                               const Epilogue& epilogue) {
     if (m <= k_max_decode_m && shape.top_k <= 8) {
@@ -1416,7 +1416,7 @@ inline void launch_down_nvfp4_bf16tc_epilogue(const uint16_t* act, int m, const 
 inline void launch_down_nvfp4_bf16tc_slots_impl(const uint16_t* act, int m, const int32_t* idx,
                                                 const Nvfp4Worklist* wl, const float* wts,
                                                 const Expert& expert, float* slots_f32,
-                                                const LaunchPolicy& policy, const Shape& shape,
+                                                const LaunchConfig& policy, const Shape& shape,
                                                 cudaStream_t stream) {
     if (m <= k_max_decode_m && shape.top_k <= 8) {
         launch_down_nvfp4_bf16tc_combine_epilogue(act, m, idx, wts, expert, policy, shape, stream,
@@ -1432,7 +1432,7 @@ inline void launch_down_nvfp4_bf16tc_default_impl(
     const uint16_t* act, int m, const int32_t* idx, const float* wts, const Expert& expert,
     const float* conv_w, float* conv_state, float* out_f32, float* conv_hist_f32,
     const uint64_t* tree_mask, const float* y_shared, const Workspace& ws,
-    const LaunchPolicy& policy, const Shape& shape, cudaStream_t stream) {
+    const LaunchConfig& policy, const Shape& shape, cudaStream_t stream) {
     if (conv_w != nullptr) {
         const bool use_tree = (tree_mask != nullptr && m > 1);
         if (use_tree) {
@@ -1455,7 +1455,7 @@ inline void launch_down_nvfp4_bf16tc_default_impl(
 inline void launch_down_nvfp4_bf16tc_hc_write_impl(const uint16_t* act, int m, const int32_t* idx,
                                                    const float* wts, const Expert& expert,
                                                    const HcWrite& hc, const Workspace& ws,
-                                                   const LaunchPolicy& policy, const Shape& shape,
+                                                   const LaunchConfig& policy, const Shape& shape,
                                                    cudaStream_t stream) {
     if (hc.state_is_f32) {
         launch_down_nvfp4_bf16tc_epilogue(

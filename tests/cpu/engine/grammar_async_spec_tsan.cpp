@@ -607,7 +607,7 @@ void test_grammar_async_worker_double_buffer_and_exception_tsan() {
 
 void test_clip_constrained_draft_exact_rollback() {
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
-    text::GrammarEngine grammar_engine(fmt);
+    text::GrammarCache grammar_engine(fmt);
     const auto prefill = fmt.no_thinking_prefill();
 
     text::ResponseFormat rf{};
@@ -658,7 +658,7 @@ void test_clip_constrained_draft_exact_rollback() {
 
 void test_loop_concurrent_json_and_tool_spec_tsan() {
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
-    text::GrammarEngine grammar_engine(fmt);
+    text::GrammarCache grammar_engine(fmt);
     const auto prefill_ids = fmt.no_thinking_prefill();
     const int vocab_size = fmt.tokenizer().vocab_size();
     const int32_t stop_id = fmt.tokenizer().encode("<|im_end|>", true)[0];

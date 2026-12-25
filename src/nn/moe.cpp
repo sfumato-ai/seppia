@@ -86,7 +86,7 @@ bool is_block_scaled_moe_fmt(weights::ExpertFormat fmt) noexcept {
 template <typename LaunchFn>
 void dispatch_stage_with_misses(Ctx& c, const weights::Expert& experts, bool is_gate_up,
                                 const kernels::moe::RouteWork& work, const MissContext* miss,
-                                const kernels::moe::LaunchPolicy& policy,
+                                const kernels::moe::LaunchConfig& policy,
                                 const kernels::moe::Shape& shape, LaunchFn&& launch_fn) {
     auto stage_scope = c.scope();
     const bool reserve_stage =
@@ -102,11 +102,11 @@ void dispatch_stage_with_misses(Ctx& c, const weights::Expert& experts, bool is_
     if (reserve_stage) {
         stage = bind_stage(c, experts, *miss->cache, is_gate_up, stage_slots);
         const std::size_t tile_ws_bytes =
-            static_cast<std::size_t>(miss->max_tiles) * sizeof(kernels::moe::TileDesc) +
+            static_cast<std::size_t>(miss->max_tiles) * sizeof(kernels::moe::TileArgs) +
             2 * sizeof(std::int32_t);
         auto bws = c.alloc_ws(tile_ws_bytes);
         if (!c.is_measuring()) {
-            batch_work.tiles = static_cast<kernels::moe::TileDesc*>(bws.data);
+            batch_work.tiles = static_cast<kernels::moe::TileArgs*>(bws.data);
             batch_work.tiles_n = reinterpret_cast<std::int32_t*>(batch_work.tiles + miss->max_tiles);
             batch_count = batch_work.tiles_n + 1;
         }
@@ -133,7 +133,7 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
                        weights::GateUpLayout layout, bool is_gate_up, const std::uint16_t* in_bf16,
                        int q_rows, int q_cols, int tokens, const kernels::moe::RouteWork& work,
                        const MissContext* miss, std::uint16_t* out_bf16,
-                       const kernels::moe::LaunchPolicy& policy, const kernels::moe::Shape& shape,
+                       const kernels::moe::LaunchConfig& policy, const kernels::moe::Shape& shape,
                        bool force_bf16 = false, const float2* delta_gu = nullptr) {
     force_bf16 = force_bf16 || (delta_gu != nullptr);
     const bool has_non_nvfp4_factor =
@@ -338,7 +338,7 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
     const bool use_exl3_v2 =
         !use_stage && !has_lora_up &&
         kernels::moe::exl3_prefill_v2_supported(self.experts, self.shape);
-    const kernels::moe::LaunchPolicy pol = moe_policy(f, p);
+    const kernels::moe::LaunchConfig pol = moe_policy(f, p);
     const bool use_mxfp4_w4a8 =
         !use_exl3_v2 && !has_lora_up && !has_lora_down &&
         self.experts.w13_factor == nullptr && self.experts.w2_factor == nullptr &&
@@ -393,7 +393,7 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
             const int max_tiles = kernels::moe::tiles_capacity(tokens, self.shape);
             const std::size_t one_bytes =
                 math::align_up(static_cast<std::size_t>(max_tiles) *
-                                       sizeof(kernels::moe::TileDesc) +
+                                       sizeof(kernels::moe::TileArgs) +
                                    sizeof(std::int32_t),
                                std::size_t{256});
             auto hit_ws = c.alloc_ws(one_bytes);
@@ -407,12 +407,12 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
                 miss_ctx.prefill_stage = stage_active ? prefill_miss_stage : nullptr;
                 miss_ctx.active = stage_active;
                 if (!c.is_measuring() && stage_active) {
-                    hit_work.tiles = static_cast<kernels::moe::TileDesc*>(hit_ws.data);
+                    hit_work.tiles = static_cast<kernels::moe::TileArgs*>(hit_ws.data);
                     hit_work.tiles_n = reinterpret_cast<std::int32_t*>(hit_work.tiles + max_tiles);
-                    miss_work.tiles = static_cast<kernels::moe::TileDesc*>(miss_ws.data);
+                    miss_work.tiles = static_cast<kernels::moe::TileArgs*>(miss_ws.data);
                     miss_work.tiles_n =
                         reinterpret_cast<std::int32_t*>(miss_work.tiles + max_tiles);
-                    wave_work.tiles = static_cast<kernels::moe::TileDesc*>(wave_ws.data);
+                    wave_work.tiles = static_cast<kernels::moe::TileArgs*>(wave_ws.data);
                     wave_work.tiles_n =
                         reinterpret_cast<std::int32_t*>(wave_work.tiles + max_tiles);
                     kernels::moe::cache::split_tiles_by_slot_map(
@@ -429,9 +429,9 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
                 miss_ctx.max_misses =
                     std::min(unique_max, std::max(0, cache->experts - cache->min_occupied_slots));
                 if (!c.is_measuring() && use_cache) {
-                    hit_work.tiles = static_cast<kernels::moe::TileDesc*>(hit_ws.data);
+                    hit_work.tiles = static_cast<kernels::moe::TileArgs*>(hit_ws.data);
                     hit_work.tiles_n = reinterpret_cast<std::int32_t*>(hit_work.tiles + max_tiles);
-                    miss_work.tiles = static_cast<kernels::moe::TileDesc*>(miss_ws.data);
+                    miss_work.tiles = static_cast<kernels::moe::TileArgs*>(miss_ws.data);
                     miss_work.tiles_n =
                         reinterpret_cast<std::int32_t*>(miss_work.tiles + max_tiles);
                     auto* miss_exp = static_cast<std::int32_t*>(exp_ws.data);
@@ -620,7 +620,7 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
 
 PrefillGemmKind pick_moe_prefill_gemm(weights::ExpertFormat fmt, weights::GateUpLayout layout,
                                       bool is_gate_up, int tokens,
-                                      const kernels::moe::LaunchPolicy& policy,
+                                      const kernels::moe::LaunchConfig& policy,
                                       const kernels::moe::Shape& shape, bool force_bf16) noexcept {
     if (force_bf16) return PrefillGemmKind::bf16;
     if (tokens >= k_w4a4_min_tokens &&
@@ -686,7 +686,7 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
         conv_w == nullptr && tree_mask == nullptr && !has_lora_up && !has_lora_down &&
         kernels::moe::exl3_supports_v2(experts, x.rows, shape);
 
-    const kernels::moe::LaunchPolicy pol =
+    const kernels::moe::LaunchConfig pol =
         moe_policy(detail::resolve_facts(facts), detail::resolve_paths(paths));
     if (use_exl3_v2) {
         auto tmp = c.scope();
@@ -886,7 +886,7 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
             logits = logits_buf.data;
         }
 
-        const kernels::moe::LaunchPolicy pol = moe_policy(f, p);
+        const kernels::moe::LaunchConfig pol = moe_policy(f, p);
         kernels::moe::Workspace mws = ws;
         kernels::moe::WorkspaceBytes wb{};
         wb.scratch_bytes = kernels::moe::nvfp4_down_slots_scratch_bytes(tokens, shape);

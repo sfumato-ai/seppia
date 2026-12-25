@@ -72,7 +72,7 @@ void GrammarAsyncWorker::prefetch(int32_t slot_id, uint64_t request_id, int seq_
         dropped_constraint = std::move(slot.job_constraint);
         ++slot.generation;
         const uint8_t back_bank = static_cast<uint8_t>(slot.front_bank ^ 1u);
-        SlotBank& bank = slot.banks[back_bank];
+        SlotBuf& bank = slot.banks[back_bank];
         ensure_bank_capacity(bank.words, stride_words);
         bank.is_valid = false;
         bank.error = nullptr;
@@ -114,7 +114,7 @@ GrammarBitmaskView GrammarAsyncWorker::acquire(int32_t slot_id, uint64_t request
 
         if (slot.state == SlotJobState::ready) {
             const uint8_t ready_bank = slot.job_bank;
-            SlotBank& bank = slot.banks[ready_bank];
+            SlotBuf& bank = slot.banks[ready_bank];
             slot.state = SlotJobState::idle;
             const bool is_match =
                 bank.is_valid && bank.request_id == request_id &&
@@ -145,7 +145,7 @@ GrammarBitmaskView GrammarAsyncWorker::acquire(int32_t slot_id, uint64_t request
         }
         const uint8_t next_front = static_cast<uint8_t>(slot.front_bank ^ 1u);
         slot.front_bank = next_front;
-        SlotBank& bank = slot.banks[next_front];
+        SlotBuf& bank = slot.banks[next_front];
         ensure_bank_capacity(bank.words, stride_words);
         bank.is_valid = false;
         bank.error = nullptr;
@@ -177,7 +177,7 @@ void GrammarAsyncWorker::cancel_slot(int32_t slot_id) noexcept {
         } else {
             slot.state = SlotJobState::idle;
         }
-        for (SlotBank& bank : slot.banks) {
+        for (SlotBuf& bank : slot.banks) {
             bank.is_valid = false;
             bank.error = nullptr;
         }
@@ -199,7 +199,7 @@ void GrammarAsyncWorker::cancel_all() noexcept {
             } else if (slot.state == SlotJobState::ready) {
                 slot.state = SlotJobState::idle;
             }
-            for (SlotBank& bank : slot.banks) {
+            for (SlotBuf& bank : slot.banks) {
                 bank.is_valid = false;
                 bank.error = nullptr;
             }
@@ -230,7 +230,7 @@ void GrammarAsyncWorker::shutdown() noexcept {
             } else if (slot.state == SlotJobState::ready) {
                 slot.state = SlotJobState::idle;
             }
-            for (SlotBank& bank : slot.banks) {
+            for (SlotBuf& bank : slot.banks) {
                 bank.is_valid = false;
                 bank.error = nullptr;
             }
@@ -292,7 +292,7 @@ void GrammarAsyncWorker::worker_main() noexcept {
         {
             std::lock_guard lock(mu_);
             SlotEntry& slot = slots_[static_cast<std::size_t>(slot_id)];
-            SlotBank& bank = slot.banks[bank_index];
+            SlotBuf& bank = slot.banks[bank_index];
             if (slot.generation == generation && !is_stopping_) {
                 bank.request_id = request_id;
                 bank.seq_tokens = seq_tokens;

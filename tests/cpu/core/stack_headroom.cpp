@@ -146,7 +146,7 @@ void exercise_hot_stack_paths() {
         const Json resp_chat = serve::responses_to_chat_body(resp_body);
         SEPPIA_TEST_CHECK(resp_chat.contains("messages"));
 
-        text::GrammarEngine ge(fmt_i2);
+        text::GrammarCache ge(fmt_i2);
         auto constraint = ge.create_constraint(req_i2.response_format, req_i2.prefill_ids);
         SEPPIA_TEST_CHECK(constraint != nullptr);
     }

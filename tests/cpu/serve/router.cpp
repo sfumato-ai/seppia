@@ -737,7 +737,7 @@ void test_f4d_router_c02_c05_invariants() {
         router.close();
     }
 
-    // C02-02 + C02-03 + C05-02: SlotReadLease blocks reload_with_loras until list() exits,
+    // C02-02 + C02-03 + C05-02: SlotPin blocks reload_with_loras until list() exits,
     // and old Engine destructor completes BEFORE factory_(next_spec) runs (live <= 1 always).
     {
         std::atomic<int> live{0};

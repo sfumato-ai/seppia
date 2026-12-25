@@ -13,7 +13,7 @@
 namespace seppia::kernels::moe::detail {
 
 void up_120a(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-             uint16_t* out_bf16, const LaunchPolicy& policy, bool split, bool evict_first,
+             uint16_t* out_bf16, const LaunchConfig& policy, bool split, bool evict_first,
              bool enable_pdl, const Shape& shape, cudaStream_t stream,
              const float2* delta_gu) {
     dispatch_tile_spec(shape, "moe::up_120a: unsupported MoE shape", [&](auto dims) {

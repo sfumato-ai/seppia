@@ -12,7 +12,7 @@
 #include "kernels/common/attr_cache.h"
 #include "kernels/common/format_predicates.h"
 #include "kernels/dense/dense.h"
-#include "models/common/expert_tier_policy.h"
+#include "models/common/expert_tier_plan.h"
 #include "models/common/head_policy.h"
 #include "models/common/model.h"
 #include "models/common/nvfp4_reorder.h"
@@ -287,7 +287,7 @@ void test_kernel_attr_cache_stress() {
 }
 
 void run_grammar_stress_for_format(const text::ChatFormat& fmt, bool is_qwen) {
-    text::GrammarEngine engine(fmt);
+    text::GrammarCache engine(fmt);
     const std::vector<int32_t> prefill = fmt.no_thinking_prefill();
     const int vocab_size = static_cast<int>(fmt.tokenizer().vocab_size());
     const int bitmask_words = (vocab_size + 31) / 32;
@@ -931,8 +931,8 @@ void test_disk_tier_concurrent_stress() {
 void test_thinking_guard_concurrent_stress() {
     const text::ChatFormat qfmt = test::make_qwen4_chat_format();
     const text::ChatFormat ifmt = make_inkling2_test_format();
-    text::GrammarEngine qengine(qfmt);
-    text::GrammarEngine iengine(ifmt);
+    text::GrammarCache qengine(qfmt);
+    text::GrammarCache iengine(ifmt);
     const int32_t q_open = *qfmt.tokenizer().token_id("<think>");
     const int32_t q_close = *qfmt.tokenizer().token_id("</think>");
     const int32_t i_open = *ifmt.tokenizer().token_id(models::inkling2::k_content_thinking);
@@ -969,7 +969,7 @@ void test_thinking_guard_concurrent_stress() {
             gate.arrive_and_wait();
             try {
                 const bool use_qwen = (t & 1) == 0;
-                text::GrammarEngine& eng = use_qwen ? qengine : iengine;
+                text::GrammarCache& eng = use_qwen ? qengine : iengine;
                 const std::vector<int32_t>& pool = use_qwen ? q_pool : i_pool;
                 const std::vector<int32_t>& close_seq = use_qwen ? q_close_seq : i_close_seq;
                 const int32_t open_tok = use_qwen ? q_open : i_open;
@@ -1773,7 +1773,7 @@ void test_tokenizer_parallel_tsan_stress() {
 
 void test_expert_tier_policy_concurrent_stress() {
     const std::array<int, 4> experts_per_layer = {64, 64, 64, 64};
-    models::ExpertTierPolicy policy(experts_per_layer, 0x5E991A0011223344ULL);
+    models::ExpertTierPlanner policy(experts_per_layer, 0x5E991A0011223344ULL);
 
     constexpr int k_threads = 8;
     StartGate gate(k_threads);

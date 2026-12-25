@@ -742,10 +742,10 @@ void KvPool::trim_leaf_tail_locked(int32_t node_id, int32_t trim_pages,
     schedule_evict_if_eligible_locked(node_id);
 }
 
-int KvPool::evict_pages_locked(int need_pages, int32_t protected_ckpt, KvEvictPolicy evict_policy,
+int KvPool::evict_pages_locked(int need_pages, int32_t protected_ckpt, KvEvictMode evict_policy,
                                std::vector<KvEvictedCheckpoint>* out_evicted,
                                int32_t extra_protected_node) {
-    if (need_pages <= 0 || evict_policy == KvEvictPolicy::none) return 0;
+    if (need_pages <= 0 || evict_policy == KvEvictMode::none) return 0;
     int reclaimed = 0;
     const int32_t protected_node =
         (kv::is_sealed(cfg_.kv_format) && protected_ckpt >= 0 &&
@@ -806,7 +806,7 @@ int KvPool::evict_pages_locked(int need_pages, int32_t protected_ckpt, KvEvictPo
     };
 
     run_pass(true);
-    if (reclaimed < need_pages && evict_policy == KvEvictPolicy::all) {
+    if (reclaimed < need_pages && evict_policy == KvEvictMode::all) {
         for (const EvictEntry& entry : pinned_deferred) evict_heap_.push(entry);
         pinned_deferred.clear();
         run_pass(false);
@@ -983,7 +983,7 @@ void KvPool::check_slot_active_locked(int32_t slot_id, const char* caller) const
 
 int32_t KvPool::admit_slot(uint64_t request_id, const KvMatchResult& match, int initial_extra_pages,
                            uint64_t tenant_ns, int32_t preferred_slot_id,
-                           KvEvictPolicy evict_policy) {
+                           KvEvictMode evict_policy) {
     require_arg(initial_extra_pages >= 0, "KvPool::admit_slot: initial_extra_pages must be >= 0");
     std::lock_guard lock(mu_);
     if (!has_free_slot_locked()) return -1;
@@ -1062,7 +1062,7 @@ void KvPool::rebind_slot_request(int32_t slot_id, uint64_t request_id) {
 
 bool KvPool::try_reserve_step(std::span<const KvStepReserveRequest> requests,
                               std::vector<KvStepAllocation>& out_allocs,
-                              KvEvictPolicy evict_policy) {
+                              KvEvictMode evict_policy) {
     std::lock_guard lock(mu_);
     int total_needed = 0;
     for (const KvStepReserveRequest& r : requests) {
@@ -1098,7 +1098,7 @@ bool KvPool::try_reserve_step(std::span<const KvStepReserveRequest> requests,
 
 bool KvPool::reserve_slot_pages(int32_t slot_id, int32_t extra_pages,
                                 std::vector<int32_t>& out_new_pages,
-                                KvEvictPolicy evict_policy) {
+                                KvEvictMode evict_policy) {
     const KvStepReserveRequest req{slot_id, extra_pages};
     std::vector<KvStepAllocation> allocs;
     if (!try_reserve_step(std::span<const KvStepReserveRequest>(&req, 1), allocs, evict_policy)) {
@@ -1124,7 +1124,7 @@ void KvPool::trim_tail_pages(int32_t slot_id, int32_t keep_pages) {
 }
 
 KvCowResult KvPool::cow_page(int32_t slot_id, int32_t logical_page_idx,
-                             KvEvictPolicy evict_policy) {
+                             KvEvictMode evict_policy) {
     std::lock_guard lock(mu_);
     check_slot_active_locked(slot_id, "cow_page");
     ActiveSlot& slot = slots_[static_cast<std::size_t>(slot_id)];
@@ -1353,7 +1353,7 @@ void KvPool::clear_prompt_end_pin_locked(int32_t ckpt_slot) noexcept {
 KvCheckpointResult KvPool::attach_seal_checkpoint_locked(
     int32_t slot_id, std::span<const int32_t> prefix_tokens,
     std::span<const tier::ImageDigest> images, bool is_intermediate, bool pin_as_prompt_end,
-    KvEvictPolicy evict_policy) {
+    KvEvictMode evict_policy) {
     const int32_t prefix_len = static_cast<int32_t>(prefix_tokens.size());
     if (prefix_len <= 0 || (prefix_len % cfg_.page_tokens) != 0) return {};
     const int32_t total_pages = prefix_len / cfg_.page_tokens;
@@ -1515,7 +1515,7 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
                                              std::span<const int32_t> prefix_tokens,
                                              std::span<const tier::ImageDigest> images,
                                              bool is_intermediate, bool pin_as_prompt_end,
-                                             KvEvictPolicy evict_policy) {
+                                             KvEvictMode evict_policy) {
     std::lock_guard lock(mu_);
     check_slot_active_locked(slot_id, "attach_checkpoint");
     if (cfg_.isolation == tier::CacheIsolation::off || cfg_.checkpoint_slots == 0) return {};

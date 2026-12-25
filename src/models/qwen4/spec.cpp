@@ -726,9 +726,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
         constexpr int k_min_wide_draft_tokens = 15;
         const int budget_nodes = drafter.max_verify_nodes();
         const int cascade_cap = (budget_nodes > k_max_decode_m)
-                                    ? std::min(budget_nodes, draft::DraftPolicy::k_cascade_bucket_rows)
+                                    ? std::min(budget_nodes, draft::DraftCostModel::k_cascade_bucket_rows)
                                     : 0;
-        constexpr int k_cascade_bucket = draft::DraftPolicy::k_cascade_bucket_rows;
+        constexpr int k_cascade_bucket = draft::DraftCostModel::k_cascade_bucket_rows;
         const SoloConstraintGate pre_gate = eval_solo_constraint_gate(
             constraint, rem_gen, k_max_decode_m, k_min_wide_draft_tokens, k_cascade_bucket);
         const bool constrain_round = pre_gate.constrain_round;
@@ -736,7 +736,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const bool use_fast_topk = !constrain_round && supports_fast_topk;
         const bool round_tree_ok = !constrain_round && supports_tree_verify;
         const bool can_mega_head = use_fast_greedy || use_fast_topk;
-        const WideVerifyPolicy wide_policy{
+        const WideVerifyConfig wide_policy{
             .max_decode_m = k_max_decode_m,
             .min_wide_draft_tokens = k_min_wide_draft_tokens,
             .max_wide_draft_tokens = std::min(max_wide_rows - 1, k_max_step_rows - 1),

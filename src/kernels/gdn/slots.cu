@@ -884,7 +884,7 @@ struct SlotBankSmem {
 };
 
 __device__ __forceinline__ void load_slot_banks_pdl(
-    const DeferredBanks& banks, int slot_id, int64_t conv_slot_stride_elems, SlotBankSmem& out,
+    const DeferredConvBufs& banks, int slot_id, int64_t conv_slot_stride_elems, SlotBankSmem& out,
     int& out_prev_acc, int& out_prev_row0) {
     const int cb = banks.cur_bank_dev ? (pdl_load_dep_i32(banks.cur_bank_dev) & 1) : 0;
     const int pb = cb ^ 1;
@@ -933,7 +933,7 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
     const __nv_bfloat16* __restrict__ z, int z_stride, const float* __restrict__ norm_w,
     __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds,
     const SlotInput* __restrict__ slots, int k_heads, int v_heads, int v_per_k, float eps,
-    DeferredBanks banks, bool gate_silu, uint32_t zero_opaque) {
+    DeferredConvBufs banks, bool gate_silu, uint32_t zero_opaque) {
     using V = SlotVecTraits<128>;
     using Vec = typename V::Vec;
     constexpr int k_head_dim = 128;
@@ -1388,7 +1388,7 @@ conv1d_recurrent_deferred_norm_gated_slots_tree_128_kernel(
     const __nv_bfloat16* __restrict__ z, int z_stride, const float* __restrict__ norm_w,
     __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds,
     const SlotInput* __restrict__ slots, const TreeSpec* __restrict__ slot_trees, int k_heads,
-    int v_heads, int v_per_k, float eps, DeferredBanks banks, bool gate_silu, uint32_t zero_opaque) {
+    int v_heads, int v_per_k, float eps, DeferredConvBufs banks, bool gate_silu, uint32_t zero_opaque) {
     using V = SlotVecTraits<128>;
     using Vec = typename V::Vec;
     constexpr int k_head_dim = 128;
@@ -2025,7 +2025,7 @@ bool conv1d_recurrent_deferred_norm_gated_slots(
         SEPPIA_CHECK(total_rows <= bucket_slots * k_gdn_max_tree_nodes,
                      "gdn::conv1d_recurrent_deferred_norm_gated_slots(tree): exceeds 8 nodes/slot");
         (void)head_counters;
-        const DeferredBanks empty_banks{};
+        const DeferredConvBufs empty_banks{};
         const int gate_stride = ba_stride > 0 ? ba_stride : shape.v_heads;
         const dim3 grid(static_cast<unsigned>(shape.v_heads), 1u,
                         static_cast<unsigned>(bucket_slots));
@@ -2051,7 +2051,7 @@ bool conv1d_recurrent_deferred_norm_gated_slots(
     }
     if (shape.conv_k == 4 && aligned) {
         (void)head_counters;
-        const DeferredBanks empty_banks{};
+        const DeferredConvBufs empty_banks{};
         const int gate_stride = ba_stride > 0 ? ba_stride : shape.v_heads;
         const dim3 grid(static_cast<unsigned>(shape.v_heads), 1u,
                         static_cast<unsigned>(bucket_slots));
@@ -2094,7 +2094,7 @@ bool conv1d_recurrent_deferred_norm_gated_slots(
     const float* a_log, const float* dt_bias, bool a_is_neg_exp, float* rec_state_base,
     int64_t rec_slot_stride_elems, const __nv_bfloat16* z, int z_stride, const float* norm_w,
     __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters,
-    const SlotInput* slots_dev, int bucket_slots, int total_rows, const DeferredBanks& banks_in,
+    const SlotInput* slots_dev, int bucket_slots, int total_rows, const DeferredConvBufs& banks_in,
     cudaStream_t stream, int ba_stride, const TreeSpec* slot_trees) {
     SEPPIA_CHECK(shape.k_heads > 0 && shape.v_heads > 0 && (shape.v_heads % shape.k_heads) == 0,
                  "gdn::conv1d_recurrent_deferred_norm_gated_slots(banks): invalid head counts");
@@ -2116,7 +2116,7 @@ bool conv1d_recurrent_deferred_norm_gated_slots(
     SEPPIA_CHECK(eff_z_stride >= shape.value_dim() && (eff_z_stride & 3) == 0,
                  "gdn::conv1d_recurrent_deferred_norm_gated_slots(banks): invalid z_stride");
 
-    DeferredBanks banks = banks_in;
+    DeferredConvBufs banks = banks_in;
     if (banks.qkv_stride <= 0) banks.qkv_stride = qkv_dim;
     if (banks.ba_stride <= 0) banks.ba_stride = shape.v_heads;
     const bool emit_q8 = (total_rows <= 32 && q8_qs != nullptr && q8_ds != nullptr);

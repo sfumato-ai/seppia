@@ -13,7 +13,7 @@
 
 namespace seppia::text::detail {
 
-struct JsonStringTracker {
+struct JsonStringState {
     bool is_in_string = false;
     bool is_escaped = false;
 
@@ -93,9 +93,9 @@ class JsonToolParser {
     int call_index_ = -1;
     std::string prefix_buf_;
     std::string close_hold_;
-    JsonStringTracker json_str_{};
-    JsonStringTracker close_scan_str_{};
-    JsonStringTracker args_str_{};
+    JsonStringState json_str_{};
+    JsonStringState close_scan_str_{};
+    JsonStringState args_str_{};
     bool is_prefix_matched_ = false;
     bool defer_to_full_parse_ = false;
     bool args_object_closed_ = false;
@@ -167,7 +167,7 @@ class TagToolParser {
     std::string buf_;
     std::string param_key_;
     ValueScanState scan_{};
-    JsonStringTracker raw_json_str_{};
+    JsonStringState raw_json_str_{};
     bool is_raw_json_ = false;
     bool has_any_invoke_ = false;
     bool has_any_param_ = false;
@@ -204,7 +204,7 @@ class TokenToolParser {
     std::string fn_name_;
     std::string args_buf_;
     int brace_depth_ = 0;
-    JsonStringTracker json_str_{};
+    JsonStringState json_str_{};
     bool is_args_started_ = false;
     bool has_open_brace_ = false;
 };

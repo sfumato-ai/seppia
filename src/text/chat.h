@@ -32,7 +32,7 @@ enum class ChatFraming : uint8_t {
     recipient_header,
 };
 
-enum class EffortPolicy : uint8_t {
+enum class EffortMode : uint8_t {
     passthrough = 0,
     quantized_four_tier,
     three_tier_lhm,
@@ -74,7 +74,7 @@ static_assert(!std::is_polymorphic_v<TagToolSpec>);
 struct ChatDialect {
     std::string_view name;
     ChatFraming framing = ChatFraming::structured_header;
-    EffortPolicy effort_policy = EffortPolicy::passthrough;
+    EffortMode effort_policy = EffortMode::passthrough;
 
     bool strip_generation_tags = false;
     bool require_template = false;

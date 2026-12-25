@@ -99,7 +99,7 @@ double probe_pcie_h2d_gbps(int device_id, Stream stream) noexcept {
     }
 }
 
-void normalize_layer_desc(SpillMoeLayerDesc& d) noexcept {
+void normalize_layer_desc(SpillLayerSpec& d) noexcept {
     if (d.plane_strides[0u] == 0u && d.w13_stride_bytes > 0u) {
         d.plane_strides[0u] = d.w13_stride_bytes;
     }
@@ -193,7 +193,7 @@ double probe_host_buffer_dram_gbps(const void* ptr, std::size_t bytes, int worke
     }
 }
 
-double probe_pool_cpu_gflops(ExpertPool& pool, const SpillMoeLayerDesc& desc,
+double probe_pool_cpu_gflops(ExpertPool& pool, const SpillLayerSpec& desc,
                              int max_decode_rows) noexcept {
     try {
         const int rows = std::clamp(std::min(k_spill_tile_nt, max_decode_rows), 1,
@@ -243,7 +243,7 @@ double probe_pool_cpu_gflops(ExpertPool& pool, const SpillMoeLayerDesc& desc,
 
 struct SpillMoe::Impl {
     struct LayerRuntime {
-        SpillMoeLayerDesc desc{};
+        SpillLayerSpec desc{};
         int max_slots = 0;
         int floor_slots = 0;
         int live_slots = 0;
@@ -1452,10 +1452,10 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
         impl.prefill.io_stage_ev[b] = cuda::Event::create();
     }
 
-    for (SpillMoeLayerDesc& d : impl.cfg.layers) normalize_layer_desc(d);
+    for (SpillLayerSpec& d : impl.cfg.layers) normalize_layer_desc(d);
 
     std::size_t total_host_expert_bytes = 0;
-    for (const SpillMoeLayerDesc& d : impl.cfg.layers) {
+    for (const SpillLayerSpec& d : impl.cfg.layers) {
         SEPPIA_CHECK(d.shape.experts > 0 && d.shape.top_k > 0 && d.shape.hidden > 0 &&
                          d.shape.inter > 0,
                      "SpillMoe::create: invalid MoE shape");
@@ -1495,7 +1495,7 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
     const HostComputeProbe host_probe = probe_host_compute(impl.pool->worker_count());
     const double pcie_gbps = probe_pcie_h2d_gbps(cfg.device_id, setup_stream);
     impl.measured_pcie_gbps = pcie_gbps;
-    const SpillMoeLayerDesc& l0_desc = impl.cfg.layers[0];
+    const SpillLayerSpec& l0_desc = impl.cfg.layers[0];
     const std::size_t l0_w13_bytes =
         static_cast<std::size_t>(l0_desc.shape.experts) * l0_desc.plane_strides[0u];
     const double buf_dram_gbps = probe_host_buffer_dram_gbps(
@@ -1528,7 +1528,7 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
     }
 
     std::size_t max_unpinned_slab = 0;
-    for (const SpillMoeLayerDesc& d : impl.cfg.layers) {
+    for (const SpillLayerSpec& d : impl.cfg.layers) {
         if (d.is_host_unpinned) {
             max_unpinned_slab = std::max(max_unpinned_slab, aligned_plane_slab_bytes(d.plane_strides));
         }
@@ -1548,7 +1548,7 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
 
     impl.layers.resize(impl.cfg.layers.size());
     for (std::size_t i = 0; i < impl.cfg.layers.size(); ++i) {
-        const SpillMoeLayerDesc& d = impl.cfg.layers[i];
+        const SpillLayerSpec& d = impl.cfg.layers[i];
         const int minimum = std::min(d.vram_slots, d.shape.top_k);
 
         bool any_vmm_plane = false;
@@ -2660,7 +2660,7 @@ std::unique_ptr<SpillMoe> try_create_pinned_hybrid_spill(
                 true)) {
             continue;
         }
-        SpillMoeLayerDesc desc{};
+        SpillLayerSpec desc{};
         desc.layer = binding.layer_id;
         desc.vram_slots = lp.primary_vram_slots;
         desc.slot_weight = 1.0f;

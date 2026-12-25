@@ -632,7 +632,7 @@ ElasticApplyResult apply_elastic_step(ElasticStepInput input,
     }
 }
 
-SpillStats summarize_spill_stats_host(const MoeCacheBankSnapshot& bank,
+SpillStats summarize_spill_stats_host(const MoeCacheSnapshot& bank,
                                       const SpillStats* spill_moe_stats,
                                       const gpu::MemoryPlan& plan) noexcept {
     int elastic = 0;

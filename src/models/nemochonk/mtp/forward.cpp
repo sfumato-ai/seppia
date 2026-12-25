@@ -130,7 +130,7 @@ void MtpDrafter::emit_single_step(nn::Ctx& c, const int32_t* tok_dev,
 
     const __nv_bfloat16* e_cat = emb.data;
     nn::Tensor<__nv_bfloat16> e_norm{};
-    if (weights_->cfg.norm_strategy == MtpNormStrategy::megatron && weights_->enorm != nullptr) {
+    if (weights_->cfg.norm_strategy == MtpNormMode::megatron && weights_->enorm != nullptr) {
         e_norm = c.alloc<__nv_bfloat16>(rows, dim);
         nn::RmsNorm<__nv_bfloat16, float>{weights_->enorm, m.rms_norm_eps}.forward(c, emb, e_norm);
         e_cat = e_norm.data;
@@ -138,7 +138,7 @@ void MtpDrafter::emit_single_step(nn::Ctx& c, const int32_t* tok_dev,
 
     const __nv_bfloat16* h_cat = h_in_dev;
     nn::Tensor<__nv_bfloat16> h_norm{};
-    if (weights_->cfg.norm_strategy == MtpNormStrategy::megatron && weights_->hnorm != nullptr) {
+    if (weights_->cfg.norm_strategy == MtpNormMode::megatron && weights_->hnorm != nullptr) {
         h_norm = c.alloc<__nv_bfloat16>(rows, dim);
         nn::RmsNorm<__nv_bfloat16, float>{weights_->hnorm, m.rms_norm_eps}.forward(
             c, nn::Tensor<const __nv_bfloat16>{h_in_dev, rows, dim}, h_norm);
@@ -595,7 +595,7 @@ void MtpDrafter::emit_batch_step(nn::Ctx& c, int rows, int bucket_slots, int ste
 
     const __nv_bfloat16* e_cat = emb.data;
     nn::Tensor<__nv_bfloat16> e_norm{};
-    if (weights_->cfg.norm_strategy == MtpNormStrategy::megatron && weights_->enorm != nullptr) {
+    if (weights_->cfg.norm_strategy == MtpNormMode::megatron && weights_->enorm != nullptr) {
         e_norm = c.alloc<__nv_bfloat16>(rows, dim);
         nn::RmsNorm<__nv_bfloat16, float>{weights_->enorm, m.rms_norm_eps}.forward(c, emb, e_norm);
         e_cat = e_norm.data;
@@ -603,7 +603,7 @@ void MtpDrafter::emit_batch_step(nn::Ctx& c, int rows, int bucket_slots, int ste
 
     const __nv_bfloat16* h_cat = h_in_dev;
     nn::Tensor<__nv_bfloat16> h_norm{};
-    if (weights_->cfg.norm_strategy == MtpNormStrategy::megatron && weights_->hnorm != nullptr) {
+    if (weights_->cfg.norm_strategy == MtpNormMode::megatron && weights_->hnorm != nullptr) {
         h_norm = c.alloc<__nv_bfloat16>(rows, dim);
         nn::RmsNorm<__nv_bfloat16, float>{weights_->hnorm, m.rms_norm_eps}.forward(
             c, nn::Tensor<const __nv_bfloat16>{h_in_dev, rows, dim}, h_norm);

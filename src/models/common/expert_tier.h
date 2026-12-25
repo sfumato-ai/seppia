@@ -6,7 +6,7 @@
 #include "core/os.h"
 #include "core/stream.h"
 #include "kernels/moe/cache.h"
-#include "models/common/expert_tier_policy.h"
+#include "models/common/expert_tier_plan.h"
 #include "gpu/layout.h"
 #include "seppia/types.h"
 
@@ -20,7 +20,7 @@
 
 namespace seppia::models {
 
-struct ExpertPlaneDesc {
+struct ExpertPlaneSpec {
     std::size_t stride_bytes = 0;
     const std::byte* host_src = nullptr;
     const os::MappedFile* nvme_file = nullptr;
@@ -34,7 +34,7 @@ struct ExpertFetchItem {
     int phys_slot = 0;
 };
 
-struct ExpertLayerDesc {
+struct ExpertLayerSpec {
     int layer = 0;
     int experts = 0;
     int fetch_scratch_slots = 0;
@@ -44,7 +44,7 @@ struct ExpertLayerDesc {
     int ram_slots = 0;
     int nvme_slots = 0;
     bool supports_p2p = false;
-    std::array<ExpertPlaneDesc, kernels::moe::cache::k_max_planes> planes{};
+    std::array<ExpertPlaneSpec, kernels::moe::cache::k_max_planes> planes{};
     int plane_count = 0;
 };
 
@@ -74,7 +74,7 @@ class ExpertTier {
     ExpertTier(const ExpertTier&) = delete;
     ExpertTier& operator=(const ExpertTier&) = delete;
 
-    void init(int primary_device_id, std::span<const ExpertLayerDesc> layers,
+    void init(int primary_device_id, std::span<const ExpertLayerSpec> layers,
               std::size_t ram_budget_bytes, uint64_t model_hash, Stream compute_stream,
               std::function<void()> on_clear_graphs = {});
 
@@ -86,8 +86,8 @@ class ExpertTier {
     int fetch_scratch_slots(std::size_t layer_index) const noexcept;
     const kernels::moe::cache::Table& table(std::size_t layer_index) const;
     kernels::moe::cache::Table& table(std::size_t layer_index);
-    ExpertTierPolicy& policy() noexcept { return policy_; }
-    const ExpertTierPolicy& policy() const noexcept { return policy_; }
+    ExpertTierPlanner& policy() noexcept { return policy_; }
+    const ExpertTierPlanner& policy() const noexcept { return policy_; }
     Stream copy_stream() const noexcept { return copy_stream_.get(); }
 
     void fetch_nvme_expert_to_slot(std::size_t layer_index, int plane_index, int expert_id,
@@ -182,7 +182,7 @@ class ExpertTier {
     cuda::Event copy_done_ev_;
     cuda::DmaBatch dma_batch_;
     cuda::DeviceBuffer swap_stage_dev_;
-    ExpertTierPolicy policy_;
+    ExpertTierPlanner policy_;
 
     cuda::PinnedHost nvme_stage_pinned_;
     std::vector<std::byte> nvme_stage_fallback_;

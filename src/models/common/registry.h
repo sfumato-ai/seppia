@@ -59,7 +59,7 @@ struct VisionSource {
     vision_host::Layout layout{};
 };
 
-using RuntimeFactory = std::unique_ptr<ModelRuntime> (*)(const RuntimeConfig&, edit::Plan);
+using MakeRuntimeFn = std::unique_ptr<ModelRuntime> (*)(const RuntimeConfig&, edit::Plan);
 
 struct FamilyCaps {
     bool has_runtime = false;
@@ -115,7 +115,7 @@ gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const Footpri
 gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in);
 text::ChatFormat load_chat_format(const std::filesystem::path& model_path);
 
-void register_factory(ArchFamily family, RuntimeFactory factory);
+void register_factory(ArchFamily family, MakeRuntimeFn factory);
 
 void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan);
 void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan,

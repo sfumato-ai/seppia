@@ -486,7 +486,7 @@ std::vector<MoeFactors> pack_experts(const Stack& stack, Apply apply, std::strin
 
 }  // namespace
 
-Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPolicy policy) {
+Stack open(std::span<const File> files, std::span<const Linear> linears, KeyOps policy) {
     Stack stack;
     stack.files.assign(files.begin(), files.end());
     stack.stats.resize(files.size());
@@ -534,7 +534,7 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
     return stack;
 }
 
-Stack open_folded(AdapterFiles adapters, std::span<const Linear> linears, KeyPolicy policy) {
+Stack open_folded(AdapterFiles adapters, std::span<const Linear> linears, KeyOps policy) {
     std::vector<File> files;
     files.reserve(adapters.size());
     for (const auto& [path, scale] : adapters) files.push_back({path, scale, Apply::fold});

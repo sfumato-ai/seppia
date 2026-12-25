@@ -1194,7 +1194,7 @@ __device__ __forceinline__ void stage_tc_dense_seal_kv_paged_cta(
     }
 }
 
-struct DenseMSharedDesc {
+struct DenseMSharedArgs {
     const int32_t* bt;
     const void* k_sink;
     const void* v_sink;
@@ -1212,7 +1212,7 @@ struct DenseMSharedDesc {
     int boundary;
     int eff_splits;
 };
-static_assert(sizeof(DenseMSharedDesc) <= 128);
+static_assert(sizeof(DenseMSharedArgs) <= 128);
 
 template <class Tag, int HeadDim, bool HasResTable = false>
 __global__ void __launch_bounds__(k_dm_nt, 2)
@@ -1220,7 +1220,7 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, int m_groups, f
                                 float* partials, uint32_t zero_opaque) {
     using S = GqaTcDenseMSmem<Tag::k_is_seal, HeadDim>;
     extern __shared__ __align__(128) char smc[];
-    __shared__ DenseMSharedDesc s_desc;
+    __shared__ DenseMSharedArgs s_desc;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;

@@ -2585,7 +2585,7 @@ void test_summarize_spill_stats_parity() {
 
     {
         const gpu::MemoryPlan plan = make_layers(40, 0, 256, 0);
-        const model::MoeCacheBankSnapshot bank{};
+        const model::MoeCacheSnapshot bank{};
         const SpillStats s = model::summarize_spill_stats_host(bank, nullptr, plan);
         SEPPIA_TEST_CHECK(!s.is_active);
         SEPPIA_TEST_EQ(s.mode, SpillMode::gpu);
@@ -2597,7 +2597,7 @@ void test_summarize_spill_stats_parity() {
 
     {
         const gpu::MemoryPlan plan = make_layers(40, 0, 256, 12);
-        const model::MoeCacheBankSnapshot before{
+        const model::MoeCacheSnapshot before{
             .has_planes = true,
             .is_degraded = false,
             .table_count = 12,
@@ -2612,7 +2612,7 @@ void test_summarize_spill_stats_parity() {
         SEPPIA_TEST_EQ(s_before.min_layer_live_slots, 256);
         SEPPIA_TEST_EQ(s_before.max_layer_slots, 256);
 
-        const model::MoeCacheBankSnapshot shrunk{
+        const model::MoeCacheSnapshot shrunk{
             .has_planes = true,
             .is_degraded = true,
             .table_count = 12,
@@ -2630,7 +2630,7 @@ void test_summarize_spill_stats_parity() {
 
     for (int slots : {246, 106}) {
         const gpu::MemoryPlan plan = make_layers(40, 40, slots, 0);
-        const model::MoeCacheBankSnapshot bank{
+        const model::MoeCacheSnapshot bank{
             .has_planes = true,
             .is_degraded = false,
             .table_count = 40,
@@ -2645,7 +2645,7 @@ void test_summarize_spill_stats_parity() {
         SEPPIA_TEST_EQ(s.min_layer_live_slots, slots);
         SEPPIA_TEST_EQ(s.max_layer_slots, slots);
 
-        const model::MoeCacheBankSnapshot degraded{
+        const model::MoeCacheSnapshot degraded{
             .has_planes = true,
             .is_degraded = true,
             .table_count = 40,
@@ -2663,7 +2663,7 @@ void test_summarize_spill_stats_parity() {
 
     {
         const gpu::MemoryPlan plan = make_layers(40, 20, 246, 10);
-        const model::MoeCacheBankSnapshot steady{
+        const model::MoeCacheSnapshot steady{
             .has_planes = true,
             .is_degraded = false,
             .table_count = 30,
@@ -2676,7 +2676,7 @@ void test_summarize_spill_stats_parity() {
         SEPPIA_TEST_EQ(s_steady.elastic_layers, 10);
         SEPPIA_TEST_EQ(s_steady.spilled_layers, 20);
 
-        const model::MoeCacheBankSnapshot shrunk{
+        const model::MoeCacheSnapshot shrunk{
             .has_planes = true,
             .is_degraded = true,
             .table_count = 30,
@@ -2691,7 +2691,7 @@ void test_summarize_spill_stats_parity() {
 
     {
         const gpu::MemoryPlan plan = make_layers(40, 40, 0, 0);
-        const model::MoeCacheBankSnapshot zero_copy{};
+        const model::MoeCacheSnapshot zero_copy{};
         const SpillStats s = model::summarize_spill_stats_host(zero_copy, nullptr, plan);
         SEPPIA_TEST_CHECK(s.is_active);
         SEPPIA_TEST_EQ(s.mode, SpillMode::gpu);
@@ -2710,7 +2710,7 @@ void test_summarize_spill_stats_parity() {
         spill_moe.min_layer_live_slots = 106;
         spill_moe.max_layer_slots = 106;
         const SpillStats s0 =
-            model::summarize_spill_stats_host(model::MoeCacheBankSnapshot{}, &spill_moe,
+            model::summarize_spill_stats_host(model::MoeCacheSnapshot{}, &spill_moe,
                                               plan_no_elastic);
         SEPPIA_TEST_CHECK(s0.is_active);
         SEPPIA_TEST_EQ(s0.mode, SpillMode::hybrid);
@@ -2722,7 +2722,7 @@ void test_summarize_spill_stats_parity() {
         const gpu::MemoryPlan plan_with_elastic = make_layers(40, 32, 106, 8);
         spill_moe.spilled_layers = 32;
         const SpillStats s1 =
-            model::summarize_spill_stats_host(model::MoeCacheBankSnapshot{}, &spill_moe,
+            model::summarize_spill_stats_host(model::MoeCacheSnapshot{}, &spill_moe,
                                               plan_with_elastic);
         SEPPIA_TEST_CHECK(s1.is_active);
         SEPPIA_TEST_EQ(s1.mode, SpillMode::hybrid);

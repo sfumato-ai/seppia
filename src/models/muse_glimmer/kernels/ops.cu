@@ -120,7 +120,7 @@ swa_ring_commit_range_kernel(const uint16_t* __restrict__ k_new,
 }
 
 __global__ void __launch_bounds__(64)
-swa_ring_commit_layers_kernel(const SwaLayerRingDesc* __restrict__ descs, int num_layers,
+swa_ring_commit_layers_kernel(const SwaLayerRingArgs* __restrict__ descs, int num_layers,
                               int64_t pos0, const int64_t* __restrict__ pos_dev, int count,
                               const kernels::TreeCommit* __restrict__ commit_dev, int window,
                               int row_elems) {
@@ -135,7 +135,7 @@ swa_ring_commit_layers_kernel(const SwaLayerRingDesc* __restrict__ descs, int nu
     if (idx >= n) return;
     const int src_row = (commit_dev != nullptr) ? static_cast<int>(commit_dev->path[idx]) : idx;
     if (src_row < 0) return;
-    const SwaLayerRingDesc d = descs[layer];
+    const SwaLayerRingArgs d = descs[layer];
     const int64_t dst_slot = (p0 + static_cast<int64_t>(idx)) % static_cast<int64_t>(window);
     const int64_t src_off = static_cast<int64_t>(src_row) * static_cast<int64_t>(row_elems);
     const int64_t dst_off = dst_slot * static_cast<int64_t>(row_elems);
@@ -180,7 +180,7 @@ swa_ring_write_slots_kernel(const uint16_t* __restrict__ k_src,
 }
 
 __global__ void __launch_bounds__(64)
-swa_ring_commit_slots_layers_kernel(const SwaLayerRingDesc* __restrict__ descs, int num_layers,
+swa_ring_commit_slots_layers_kernel(const SwaLayerRingArgs* __restrict__ descs, int num_layers,
                                     int64_t ring_slot_stride_bytes,
                                     const kernels::SlotInput* __restrict__ slots_dev,
                                     const int32_t* __restrict__ slot_accepted_dev,
@@ -195,7 +195,7 @@ swa_ring_commit_slots_layers_kernel(const SwaLayerRingDesc* __restrict__ descs, 
                         ? static_cast<int>(slot_commits_dev[slot_idx].count)
                         : (slot_accepted_dev != nullptr ? slot_accepted_dev[slot_idx] : 1);
     if (acc <= 0) return;
-    const SwaLayerRingDesc d = descs[layer];
+    const SwaLayerRingArgs d = descs[layer];
     auto* const k_ring = reinterpret_cast<uint16_t*>(
         static_cast<char*>(d.k_ring_base) +
         static_cast<int64_t>(s.slot_id) * ring_slot_stride_bytes);
@@ -400,7 +400,7 @@ void swa_ring_commit_range(const void* k_new_bf16, const void* v_new_bf16, void*
     CUDA_CHECK(cudaGetLastError());
 }
 
-void swa_ring_commit_layers(const SwaLayerRingDesc* descs_dev, int num_layers, int64_t pos0,
+void swa_ring_commit_layers(const SwaLayerRingArgs* descs_dev, int num_layers, int64_t pos0,
                             const int64_t* pos_dev, int count,
                             const kernels::TreeCommit* commit_dev, int window, int kv_heads,
                             int head_dim, Stream stream) {
@@ -434,7 +434,7 @@ void swa_ring_write_slots(const void* k_src_bf16, const void* v_src_bf16, void* 
     CUDA_CHECK(cudaGetLastError());
 }
 
-void swa_ring_commit_slots_layers(const SwaLayerRingDesc* descs_dev, int num_layers,
+void swa_ring_commit_slots_layers(const SwaLayerRingArgs* descs_dev, int num_layers,
                                   int64_t ring_slot_stride_bytes,
                                   const kernels::SlotInput* slots_dev,
                                   const int32_t* slot_accepted_dev,

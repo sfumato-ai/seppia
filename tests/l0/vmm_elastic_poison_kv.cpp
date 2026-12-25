@@ -45,7 +45,7 @@ void test_poison_kv_fills_newly_mapped_pages_with_0xff(const GpuContext& ctx) {
             .is_initial_map = true,
             .log_prefix = "poison_kv_test",
         };
-        const model::ElasticVmmResult r0 = model::ElasticVmmController::grow(init_ctx, 4);
+        const model::ElasticVmmResult r0 = model::elastic_vmm_grow(init_ctx, 4);
         SEPPIA_TEST_EQ(r0.mapped_pages, 4);
 
         const std::size_t initial_bytes = static_cast<std::size_t>(r0.mapped_pages) * k_page_stride;
@@ -62,7 +62,7 @@ void test_poison_kv_fills_newly_mapped_pages_with_0xff(const GpuContext& ctx) {
             .is_initial_map = false,
             .log_prefix = "poison_kv_test",
         };
-        const model::ElasticVmmResult r1 = model::ElasticVmmController::grow(grow_ctx, 16);
+        const model::ElasticVmmResult r1 = model::elastic_vmm_grow(grow_ctx, 16);
         SEPPIA_TEST_EQ(r1.mapped_pages, 16);
         ctx.sync();
 

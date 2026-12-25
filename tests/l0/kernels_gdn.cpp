@@ -926,7 +926,7 @@ bool test_commit_all_layers_dev_count(const GpuContext& ctx, Rng& rng) {
             std::vector<DeviceArray<float>> d_cs_dev;
             std::vector<DeviceArray<float>> d_rs_ref;
             std::vector<DeviceArray<float>> d_rs_dev;
-            std::vector<gdn::CommitLayerDesc> h_descs(k_layers);
+            std::vector<gdn::CommitLayerArgs> h_descs(k_layers);
 
             for (int l = 0; l < k_layers; ++l) {
                 d_qkv_in.emplace_back(to_bf16(randn_bf16(rng, std::size_t{k_bucket} * qkv_dim, 0.5)));
@@ -943,7 +943,7 @@ bool test_commit_all_layers_dev_count(const GpuContext& ctx, Rng& rng) {
                 d_rs_ref.emplace_back(rs0);
                 d_rs_dev.emplace_back(rs0);
 
-                gdn::CommitLayerDesc d{};
+                gdn::CommitLayerArgs d{};
                 d.qkv_conv = reinterpret_cast<const __nv_bfloat16*>(d_qkv_conv[l].get());
                 d.conv_in = reinterpret_cast<const __nv_bfloat16*>(d_conv_in[l].get());
                 d.b = reinterpret_cast<const __nv_bfloat16*>(d_ba[l].get());
@@ -957,7 +957,7 @@ bool test_commit_all_layers_dev_count(const GpuContext& ctx, Rng& rng) {
                 d.a_is_neg_exp = false;
                 h_descs[l] = d;
             }
-            DeviceArray<gdn::CommitLayerDesc> d_descs(h_descs);
+            DeviceArray<gdn::CommitLayerArgs> d_descs(h_descs);
             DeviceArray<int32_t> d_keep(std::vector<int32_t>{0});
             DeviceArray<uint16_t> d_out_tmp(std::size_t{k_bucket} * s.value_dim());
             DeviceArray<uint16_t> d_qkv_ref(std::size_t{k_bucket} * qkv_dim);
@@ -1099,7 +1099,7 @@ bool test_deferred_commit_fold_slots(const GpuContext& ctx, Rng& rng) {
                 const auto* ba_p = reinterpret_cast<const __nv_bfloat16*>(d_ba.get());
 
                 if (r > 0) {
-                    gdn::CommitLayerDesc desc{};
+                    gdn::CommitLayerArgs desc{};
                     desc.qkv_conv = reinterpret_cast<const __nv_bfloat16*>(d_prev_qkv_conv.get());
                     desc.conv_in = reinterpret_cast<const __nv_bfloat16*>(d_prev_conv_in.get());
                     desc.b = reinterpret_cast<const __nv_bfloat16*>(d_prev_ba.get());
@@ -1113,7 +1113,7 @@ bool test_deferred_commit_fold_slots(const GpuContext& ctx, Rng& rng) {
                     desc.a_is_neg_exp = false;
                     desc.conv_slot_stride_elems = static_cast<int64_t>(conv_stride);
                     desc.rec_slot_stride_elems = static_cast<int64_t>(rec_stride);
-                    DeviceArray<gdn::CommitLayerDesc> d_desc(std::vector<gdn::CommitLayerDesc>{desc});
+                    DeviceArray<gdn::CommitLayerArgs> d_desc(std::vector<gdn::CommitLayerArgs>{desc});
                     gdn::commit_all_layers_slots(s, d_desc.get(), 1, d_prev_slots.get(),
                                                  d_prev_acc.get(), k_slots, ctx.stream.get());
                 }
@@ -2646,7 +2646,7 @@ bool test_conv1d_recurrent_deferred_norm_gated_slots_tree(const GpuContext& ctx,
             DeviceArray<int32_t> d_prev_off(h_prev_off), d_prev_acc(h_prev_acc);
             DeviceArray<kernels::SlotTreeCommit> d_prev_commits(h_prev_commits);
 
-            gdn::DeferredBanks banks{};
+            gdn::DeferredConvBufs banks{};
             banks.conv_state[0] = d_cs0.get();
             banks.conv_state[1] = d_cs1.get();
             banks.qkv_conv[0] = reinterpret_cast<__nv_bfloat16*>(d_qkv0.get());

@@ -71,7 +71,7 @@ void run_expert_tier_lifecycle(GpuContext& ctx, bool fast) {
         perf::state().reset();
         int graph_clears = 0;
 
-        std::vector<ExpertLayerDesc> nvme_descs(static_cast<std::size_t>(num_layers));
+        std::vector<ExpertLayerSpec> nvme_descs(static_cast<std::size_t>(num_layers));
         for (int l = 0; l < num_layers; ++l) {
             auto& d = nvme_descs[static_cast<std::size_t>(l)];
             d.layer = l;
@@ -181,7 +181,7 @@ void run_expert_tier_lifecycle(GpuContext& ctx, bool fast) {
                 host_bytes[static_cast<std::size_t>(e) * stride_bytes + b] = expert_byte(0, e, b);
             }
         }
-        std::vector<ExpertLayerDesc> uva_descs(1);
+        std::vector<ExpertLayerSpec> uva_descs(1);
         uva_descs[0].layer = 0;
         uva_descs[0].experts = experts;
         uva_descs[0].fetch_scratch_slots = 4;
@@ -227,7 +227,7 @@ void run_expert_tier_lifecycle(GpuContext& ctx, bool fast) {
     }
 
     {
-        std::vector<ExpertLayerDesc> unbacked_descs(1);
+        std::vector<ExpertLayerSpec> unbacked_descs(1);
         unbacked_descs[0].layer = 0;
         unbacked_descs[0].experts = experts;
         unbacked_descs[0].fetch_scratch_slots = 4;
@@ -258,7 +258,7 @@ void run_expert_tier_lifecycle(GpuContext& ctx, bool fast) {
         }
         int can_p2p = 0;
         (void)cudaDeviceCanAccessPeer(&can_p2p, 0, 1);
-        std::vector<ExpertLayerDesc> peer_descs(1);
+        std::vector<ExpertLayerSpec> peer_descs(1);
         peer_descs[0].layer = 1;
         peer_descs[0].experts = experts;
         peer_descs[0].fetch_scratch_slots = 4;
@@ -302,7 +302,7 @@ void run_coalesced_split_nvme_and_lru(GpuContext& ctx, bool fast) {
     const os::MappedFile gate_file(gate_path);
     const os::MappedFile up_file(up_path);
 
-    std::vector<ExpertLayerDesc> descs(1);
+    std::vector<ExpertLayerSpec> descs(1);
     descs[0].layer = 0;
     descs[0].experts = experts;
     descs[0].fetch_scratch_slots = 4;
@@ -368,7 +368,7 @@ void run_swap_staging(GpuContext& ctx) {
     const auto before = owned();
     std::size_t expected = k_strides_bytes.back();
     const auto gran = cuda::vmm_granularity_bytes(0);
-    std::array<ExpertLayerDesc, 2> descs{};
+    std::array<ExpertLayerSpec, 2> descs{};
     for (int l = 0; l < 2; ++l) {
         auto& desc = descs[l];
         desc.layer = l;
@@ -427,7 +427,7 @@ void run_nvme_staging_shrink_then_fallback(GpuContext& ctx) {
     const os::MappedFile small_file(small_path);
     const os::MappedFile large_file(large_path);
 
-    std::vector<ExpertLayerDesc> descs(2);
+    std::vector<ExpertLayerSpec> descs(2);
     descs[0].layer = 0;
     descs[0].experts = k_experts;
     descs[0].fetch_scratch_slots = 2;
@@ -493,7 +493,7 @@ void expert_tier_nvme_staging_overflow_throws(GpuContext& ctx) {
     write_nvme_backing(file_path, 1, k_experts, k_stride, 4096u);
     const os::MappedFile backing(file_path);
 
-    std::vector<ExpertLayerDesc> descs(1);
+    std::vector<ExpertLayerSpec> descs(1);
     descs[0].layer = 0;
     descs[0].experts = k_experts;
     descs[0].fetch_scratch_slots = 1;

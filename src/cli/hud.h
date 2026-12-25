@@ -64,7 +64,7 @@ struct HudState {
 
 std::string format_hud(const HudState& state, bool color, std::size_t rows, int term_cols = 0);
 
-class HudTracker {
+class HudStats {
   public:
     void feed(std::string_view word, std::string_view fields);
     void note_accept(double accept);

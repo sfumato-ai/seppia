@@ -189,7 +189,7 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
 
     const int tile_idx = blockIdx.x / ntiles_n;
     if (tile_idx >= *g.w.tiles_n) return;
-    const TileDesc tile = g.w.tiles[tile_idx];
+    const TileArgs tile = g.w.tiles[tile_idx];
     const int e = tile.expert;
     const int pb = tile.pair_begin;
     const int n = tile.pairs;
@@ -560,7 +560,7 @@ wgemm_q6k_bf16_kernel(const WgemmArgs g) {
     const int blk = static_cast<int>(blockIdx.x);
     const int tile_idx = blk / ntiles_n;
     if (tile_idx >= *g.w.tiles_n) return;
-    const TileDesc tile = g.w.tiles[tile_idx];
+    const TileArgs tile = g.w.tiles[tile_idx];
     const int e = tile.expert;
     const int pb = tile.pair_begin;
     const int n = tile.pairs;
@@ -890,7 +890,7 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
 }  // namespace
 
 void wgemm_gate_up(const Expert& expert, const uint16_t* x_bf16, int tokens,
-                   const RouteWork& work, uint16_t* act_bf16, const LaunchPolicy&,
+                   const RouteWork& work, uint16_t* act_bf16, const LaunchConfig&,
                    cudaStream_t stream, const float2* delta_gu) {
     dispatch_wgemm_shape<WgemmMode::up>(work.shape, [&](auto h_c, auto i_c, auto soft_c) {
         run_wgemm_bf16<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
@@ -902,7 +902,7 @@ void wgemm_gate_up(const Expert& expert, const uint16_t* x_bf16, int tokens,
 }
 
 void wgemm_down(const Expert& expert, const uint16_t* act_bf16, int tokens,
-                const RouteWork& work, uint16_t* down_bf16, const LaunchPolicy&, cudaStream_t stream) {
+                const RouteWork& work, uint16_t* down_bf16, const LaunchConfig&, cudaStream_t stream) {
     dispatch_wgemm_shape<WgemmMode::down>(work.shape, [&](auto h_c, auto i_c, auto soft_c) {
         run_wgemm_bf16<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
                        WgemmMode::down, std::decay_t<decltype(soft_c)>::value>(
@@ -913,7 +913,7 @@ void wgemm_down(const Expert& expert, const uint16_t* act_bf16, int tokens,
 }
 
 #ifndef SEPPIA_HAS_SM120A
-bool wgemm_nvfp4_supported(ExpertFormat, GateUpLayout, bool, const LaunchPolicy&,
+bool wgemm_nvfp4_supported(ExpertFormat, GateUpLayout, bool, const LaunchConfig&,
                            const Shape&) noexcept {
     return false;
 }
@@ -923,16 +923,16 @@ void quantize_nvfp4(const uint16_t*, int, int, uint8_t*, uint8_t*, float*, cudaS
 }
 
 void wgemm_gate_up_nvfp4(const Expert&, const uint8_t*, const uint8_t*, const float*, int,
-                         const RouteWork&, uint16_t*, const LaunchPolicy&, cudaStream_t) {
+                         const RouteWork&, uint16_t*, const LaunchConfig&, cudaStream_t) {
     SEPPIA_CHECK(false, "moe::wgemm_gate_up_nvfp4: requires sm_120a/sm_120f build");
 }
 
 void wgemm_down_nvfp4(const Expert&, const uint8_t*, const uint8_t*, const float*, int,
-                      const RouteWork&, uint16_t*, const LaunchPolicy&, cudaStream_t) {
+                      const RouteWork&, uint16_t*, const LaunchConfig&, cudaStream_t) {
     SEPPIA_CHECK(false, "moe::wgemm_down_nvfp4: requires sm_120a/sm_120f build");
 }
 
-bool wgemm_mxfp4_supported(ExpertFormat, GateUpLayout, bool, const LaunchPolicy&,
+bool wgemm_mxfp4_supported(ExpertFormat, GateUpLayout, bool, const LaunchConfig&,
                            const Shape&) noexcept {
     return false;
 }
@@ -942,32 +942,32 @@ void quantize_mxfp4(const uint16_t*, int, int, uint8_t*, uint8_t*, cudaStream_t)
 }
 
 void wgemm_gate_up_mxfp4(const Expert&, const uint8_t*, const uint8_t*, int, const RouteWork&,
-                         uint16_t*, const LaunchPolicy&, cudaStream_t) {
+                         uint16_t*, const LaunchConfig&, cudaStream_t) {
     SEPPIA_CHECK(false, "moe::wgemm_gate_up_mxfp4: requires sm_120a/sm_120f build");
 }
 
 void wgemm_down_mxfp4(const Expert&, const uint8_t*, const uint8_t*, int, const RouteWork&,
-                      uint16_t*, const LaunchPolicy&, cudaStream_t) {
+                      uint16_t*, const LaunchConfig&, cudaStream_t) {
     SEPPIA_CHECK(false, "moe::wgemm_down_mxfp4: requires sm_120a/sm_120f build");
 }
 
-bool wgemm_mxfp4_w4a8_supported(ExpertFormat, GateUpLayout, bool, const LaunchPolicy&,
+bool wgemm_mxfp4_w4a8_supported(ExpertFormat, GateUpLayout, bool, const LaunchConfig&,
                                 const Shape&) noexcept {
     return false;
 }
 
 void wgemm_gate_up_mxfp4_w4a8_quant(const Expert&, const uint8_t*, const uint8_t*, int,
-                                    const RouteWork&, uint8_t*, uint8_t*, const LaunchPolicy&,
+                                    const RouteWork&, uint8_t*, uint8_t*, const LaunchConfig&,
                                     cudaStream_t) {
     SEPPIA_CHECK(false, "moe::wgemm_gate_up_mxfp4_w4a8_quant: requires sm_120a/sm_120f build");
 }
 
 void wgemm_down_mxfp4_w4a8(const Expert&, const uint8_t*, const uint8_t*, int, const RouteWork&,
-                           uint16_t*, const LaunchPolicy&, cudaStream_t) {
+                           uint16_t*, const LaunchConfig&, cudaStream_t) {
     SEPPIA_CHECK(false, "moe::wgemm_down_mxfp4_w4a8: requires sm_120a/sm_120f build");
 }
 
-bool wgemm_mxfp8_120a_supported(ExpertFormat, GateUpLayout, bool, const LaunchPolicy&,
+bool wgemm_mxfp8_120a_supported(ExpertFormat, GateUpLayout, bool, const LaunchConfig&,
                                 const Shape&) noexcept {
     return false;
 }
@@ -977,12 +977,12 @@ void quantize_mxfp8(const uint16_t*, int, int, uint8_t*, uint8_t*, cudaStream_t)
 }
 
 void wgemm_gate_up_mxfp8_120a(const Expert&, const uint8_t*, const uint8_t*, int, const RouteWork&,
-                              uint16_t*, const LaunchPolicy&, cudaStream_t) {
+                              uint16_t*, const LaunchConfig&, cudaStream_t) {
     SEPPIA_CHECK(false, "moe::wgemm_gate_up_mxfp8_120a: requires sm_120a/sm_120f build");
 }
 
 void wgemm_down_mxfp8_120a(const Expert&, const uint8_t*, const uint8_t*, int, const RouteWork&,
-                           uint16_t*, const LaunchPolicy&, cudaStream_t) {
+                           uint16_t*, const LaunchConfig&, cudaStream_t) {
     SEPPIA_CHECK(false, "moe::wgemm_down_mxfp8_120a: requires sm_120a/sm_120f build");
 }
 #endif

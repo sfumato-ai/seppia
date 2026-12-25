@@ -146,7 +146,7 @@ void check_tucker_1x1(const std::string& where, const std::string& name,
     }
 }
 
-bool is_overlay_tensor(std::string_view name, const KeyPolicy& policy,
+bool is_overlay_tensor(std::string_view name, const KeyOps& policy,
                        const std::unordered_map<std::string, const Linear*>& by_key) {
     if (policy.is_overlay && policy.is_overlay(policy.ctx, name)) return true;
     const std::string_view bare = strip_prefixes(name);
@@ -169,7 +169,7 @@ const Linear* lookup_linear(const std::unordered_map<std::string, const Linear*>
 
 TargetMatch resolve_target(std::string_view raw_stem,
                            const std::unordered_map<std::string, const Linear*>& by_key,
-                           const KeyPolicy& policy) {
+                           const KeyOps& policy) {
     const std::string_view canonical = strip_prefixes(raw_stem);
     if (const Linear* lin = lookup_linear(by_key, canonical)) return {lin, 0, false, false};
     if (canonical != raw_stem) {
@@ -481,7 +481,7 @@ double read_gguf_alpha(const gguf::File& gf, const std::filesystem::path& path) 
 ParsedAdapter parse_gguf_file(std::size_t file_idx, const File& file,
                               const std::filesystem::path& resolved_path,
                               const std::unordered_map<std::string, const Linear*>& by_key,
-                              const KeyPolicy& policy) {
+                              const KeyOps& policy) {
     ParsedAdapter out{};
     out.resolved_path = resolved_path;
     out.source.gf = std::make_unique<gguf::File>(resolved_path);
@@ -646,7 +646,7 @@ ParsedAdapter parse_gguf_file(std::size_t file_idx, const File& file,
 ParsedAdapter parse_safetensors_file(std::size_t file_idx, const File& file,
                                      const std::filesystem::path& resolved_path,
                                      const std::unordered_map<std::string, const Linear*>& by_key,
-                                     const KeyPolicy& policy) {
+                                     const KeyOps& policy) {
     ParsedAdapter out{};
     out.resolved_path = resolved_path;
     out.source.st = std::make_unique<safetensors::File>(resolved_path);
@@ -894,7 +894,7 @@ std::unordered_map<std::string, const Linear*> build_linear_index(std::span<cons
 
 ParsedAdapter parse_adapter_file(std::size_t file_idx, const File& file,
                                  const std::unordered_map<std::string, const Linear*>& by_key,
-                                 const KeyPolicy& policy) {
+                                 const KeyOps& policy) {
     const std::filesystem::path resolved = resolve_adapter_path(file.path);
     if (checkpoint::is_gguf_file(resolved)) {
         return parse_gguf_file(file_idx, file, resolved, by_key, policy);

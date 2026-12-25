@@ -1561,7 +1561,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         SEPPIA_CHECK(backed > 0, "nemochonk::load: missing EXL3 expert cache source");
     };
 
-    std::vector<SpillMoeLayerDesc> spill_descs;
+    std::vector<SpillLayerSpec> spill_descs;
     std::vector<int> spill_layer_blocks;
     std::vector<std::shared_ptr<const void>> spill_host_owners;
     std::vector<MmapAdviseEntry> mmap_advise_entries;
@@ -1642,7 +1642,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             const std::array<std::size_t, k_spill_planes>& plane_strides, int clamped_slots,
             bool is_unpinned, const os::MappedFile* w1_file = nullptr,
             const os::MappedFile* w2_file = nullptr) {
-            SpillMoeLayerDesc desc{};
+            SpillLayerSpec desc{};
             desc.layer = lw.block_idx;
             desc.vram_slots = clamped_slots;
             const std::size_t mi = static_cast<std::size_t>(lw.moe_index);
@@ -2402,7 +2402,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 mexp.gate_up = weights::GateUpLayout::nongated;
                 spill_host_owners.push_back(std::move(h1));
                 spill_host_owners.push_back(std::move(h2));
-                SpillMoeLayerDesc desc{};
+                SpillLayerSpec desc{};
                 desc.layer = n_blocks;
                 desc.vram_slots = std::clamp(spill_plan.mtp_vram_slots, 1, m.experts - 1);
                 desc.slot_weight = k_mtp_moe_slot_weight;
@@ -2523,7 +2523,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         scfg.use_l2_prefetch = true;
         scfg.use_vmm = cfg.kv_grow && cuda::vmm_supported();
         if (scfg.use_vmm) {
-            for (SpillMoeLayerDesc& d : spill_descs) {
+            for (SpillLayerSpec& d : spill_descs) {
                 d.initial_slots = std::min(d.vram_slots, d.shape.top_k);
             }
         }

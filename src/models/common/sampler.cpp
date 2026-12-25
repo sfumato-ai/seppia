@@ -382,7 +382,7 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
         dev.add(static_cast<std::size_t>(k_max_active_slots) * sizeof(SlotSampling));
     const std::size_t off_mods =
         dev.add(static_cast<std::size_t>(k_max_active_slots) *
-                sizeof(kernels::head::SlotModifierDesc));
+                sizeof(kernels::head::SlotModifierArgs));
     const std::size_t off_draft =
         dev.add(static_cast<std::size_t>(k_max_spec_verify_rows) * sizeof(int32_t));
     const std::size_t off_out =
@@ -413,7 +413,7 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
     auto* dbase = static_cast<std::byte*>(dev_arena_.data());
     dev_slot_inputs_ = reinterpret_cast<SlotInput*>(dbase + off_in);
     dev_slot_sampling_ = reinterpret_cast<SlotSampling*>(dbase + off_samp);
-    dev_slot_modifiers_ = reinterpret_cast<kernels::head::SlotModifierDesc*>(dbase + off_mods);
+    dev_slot_modifiers_ = reinterpret_cast<kernels::head::SlotModifierArgs*>(dbase + off_mods);
     dev_draft_token_ids_ = reinterpret_cast<int32_t*>(dbase + off_draft);
     dev_sampled_tokens_ = reinterpret_cast<int32_t*>(dbase + off_out);
     dev_slot_accepted_tokens_ = reinterpret_cast<int32_t*>(dbase + off_acc);
@@ -432,7 +432,7 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
     head_ws_.counter_bytes = head_wb.counter_bytes;
     CUDA_CHECK(cudaMemsetAsync(dev_slot_modifiers_, 0,
                                static_cast<std::size_t>(k_max_active_slots) *
-                                   sizeof(kernels::head::SlotModifierDesc),
+                                   sizeof(kernels::head::SlotModifierArgs),
                                stream));
     if (head_wb.counter_bytes > 0) {
         CUDA_CHECK(cudaMemsetAsync(head_ws_.counters, 0, head_wb.counter_bytes, stream));
@@ -445,7 +445,7 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
         host.add(static_cast<std::size_t>(k_max_active_slots) * sizeof(SlotSampling));
     const std::size_t hoff_mods =
         host.add(static_cast<std::size_t>(k_max_active_slots) *
-                 sizeof(kernels::head::SlotModifierDesc));
+                 sizeof(kernels::head::SlotModifierArgs));
     const std::size_t hoff_draft =
         host.add(static_cast<std::size_t>(k_max_spec_verify_rows) * sizeof(int32_t));
     const std::size_t hoff_out =
@@ -493,7 +493,7 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
     host_slot_inputs_ = reinterpret_cast<SlotInput*>(host_base_ + hoff_in);
     host_slot_sampling_ = reinterpret_cast<SlotSampling*>(host_base_ + hoff_samp);
     host_slot_modifiers_ =
-        reinterpret_cast<kernels::head::SlotModifierDesc*>(host_base_ + hoff_mods);
+        reinterpret_cast<kernels::head::SlotModifierArgs*>(host_base_ + hoff_mods);
     host_draft_token_ids_ = reinterpret_cast<int32_t*>(host_base_ + hoff_draft);
     host_sampled_tokens_ = reinterpret_cast<int32_t*>(host_base_ + hoff_out);
     host_slot_accepted_tokens_ = reinterpret_cast<int32_t*>(host_base_ + hoff_acc);
@@ -504,7 +504,7 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
     host_penalty_tokens_ = reinterpret_cast<int32_t*>(host_base_ + hoff_ptok);
     host_bias_ids_ = reinterpret_cast<int32_t*>(host_base_ + hoff_bids);
     host_bias_vals_ = reinterpret_cast<float*>(host_base_ + hoff_bvals);
-    std::fill_n(host_slot_modifiers_, k_max_active_slots, kernels::head::SlotModifierDesc{});
+    std::fill_n(host_slot_modifiers_, k_max_active_slots, kernels::head::SlotModifierArgs{});
 
     slot_penalties_.assign(static_cast<std::size_t>(max_slots_), SlotPenalty{});
     host_logprobs_.clear();
@@ -698,7 +698,7 @@ void Sampler::stage_request(const BatchRequest& req, Stream stream) {
     const int bucket_slots = req.bucket_slots;
     bool any_modifiers = false;
     for (int slot_idx = 0; slot_idx < bucket_slots; ++slot_idx) {
-        host_slot_modifiers_[slot_idx] = kernels::head::SlotModifierDesc{};
+        host_slot_modifiers_[slot_idx] = kernels::head::SlotModifierArgs{};
         if (slot_idx < req.active_slots) {
             host_slot_inputs_[slot_idx] = req.slots[static_cast<std::size_t>(slot_idx)];
             host_slot_sampling_[slot_idx] = req.sampling[static_cast<std::size_t>(slot_idx)];
@@ -737,7 +737,7 @@ void Sampler::stage_request(const BatchRequest& req, Stream stream) {
     if (any_modifiers) {
         CUDA_CHECK(cudaMemcpyAsync(
             dev_slot_modifiers_, host_slot_modifiers_,
-            static_cast<std::size_t>(bucket_slots) * sizeof(kernels::head::SlotModifierDesc),
+            static_cast<std::size_t>(bucket_slots) * sizeof(kernels::head::SlotModifierArgs),
             cudaMemcpyHostToDevice, stream));
     }
 

@@ -4254,7 +4254,7 @@ void test_loop_solo_spec_policy_pause_and_paged_run2_renewal() {
         SEPPIA_TEST_CHECK(hook != nullptr);
         SEPPIA_TEST_CHECK(hook->spec_policy != nullptr);
         SEPPIA_TEST_CHECK(hook->clock != nullptr);
-        draft::SpecPolicy* policy = hook->spec_policy;
+        draft::SpecGate* policy = hook->spec_policy;
 
         models::SpecStats st{};
         int pos = start_pos;

@@ -623,7 +623,7 @@ moe_down_shared_s8tc_kernel(const S8tcWorklist* __restrict__ wl,
 template <ExpertFormat k_fmt>
 void launch_down_s8tc_shared_fmt(const S8tcScratch& s, int m, const float* wts, const uint8_t* w,
                                  const float* wfactor, const SharedExpert& shared,
-                                 const LaunchPolicy& policy, const Shape& shape,
+                                 const LaunchConfig& policy, const Shape& shape,
                                  cudaStream_t stream) {
     const int max_active = std::min(m * shape.top_k, shape.experts);
     constexpr int k_warps = 4;
@@ -644,7 +644,7 @@ void launch_down_s8tc_shared_fmt(const S8tcScratch& s, int m, const float* wts, 
 
 template <ExpertFormat k_fmt>
 void launch_down_s8tc_slots_fmt(const S8tcScratch& s, int m, const float* wts, const uint8_t* w,
-                                const float* wfactor, const LaunchPolicy& policy,
+                                const float* wfactor, const LaunchConfig& policy,
                                 const Shape& shape, cudaStream_t stream) {
     const int max_active = std::min(m * shape.top_k, shape.experts);
     constexpr int k_warps = 4;
@@ -669,7 +669,7 @@ void launch_down_s8tc_slots_fmt(const S8tcScratch& s, int m, const float* wts, c
 
 void launch_down_reduce(const float* part_f32, const int32_t* idx, int m, const float* conv_w,
                         float* conv_state, float* out_f32, float* conv_hist_f32,
-                        const uint64_t* active_tree_mask, const LaunchPolicy& policy, bool use_tree,
+                        const uint64_t* active_tree_mask, const LaunchConfig& policy, bool use_tree,
                         const Shape& shape, cudaStream_t stream) {
     const int n_tiles = down_tiles(shape.hidden);
     const unsigned gy = static_cast<unsigned>(conv_w == nullptr ? ((m + k_max_m - 1) / k_max_m) : 1);
@@ -687,7 +687,7 @@ void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, c
                           const uint8_t* w, const float* wfactor, const float* conv_w,
                           float* conv_state, float* out_f32, float* conv_hist_f32,
                           const uint64_t* active_tree_mask, const Workspace& ws,
-                          const LaunchPolicy& policy, bool use_tree, const Shape& shape,
+                          const LaunchConfig& policy, bool use_tree, const Shape& shape,
                           cudaStream_t stream) {
     if (m == 1) {
         const int n_tiles = down_tiles(shape.hidden);
@@ -776,7 +776,7 @@ bool supports_fused_s8tc_shared_decode(const Expert& expert, const SharedExpert&
 
 const float* up_down_s8tc_slots(const uint16_t* x_bf16, int m, const int32_t* idx,
                                 const float* wts, const Expert& expert, const Workspace& ws,
-                                const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape,
+                                const LaunchConfig& policy, cudaStream_t stream, const Shape& shape,
                                 const float2* delta_gu, const int32_t* x_q8_qs,
                                 const float* x_q8_ds, const SharedExpert* shared,
                                 cudaEvent_t down_ready) {
@@ -817,7 +817,7 @@ const float* up_down_s8tc_slots(const uint16_t* x_bf16, int m, const int32_t* id
 void up_down_s8tc(const uint16_t* x_bf16, int m, const int32_t* idx, const float* wts,
                   const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
                   float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
-                  const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape,
+                  const LaunchConfig& policy, cudaStream_t stream, const Shape& shape,
                   const float2* delta_gu, const int32_t* x_q8_qs, const float* x_q8_ds,
                   cudaEvent_t down_ready) {
     SEPPIA_CHECK(out_f32 != nullptr, "moe::up_down_s8tc: null output");
@@ -847,7 +847,7 @@ void launch_quantize_q8_mma_u4(const uint16_t* act, int nslots, int inter, uint3
 void down_s8tc(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
                float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
-               const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape) {
+               const LaunchConfig& policy, cudaStream_t stream, const Shape& shape) {
     SEPPIA_CHECK(supports_moe_s8tc(expert.w2_format, shape.hidden, shape.inter),
                  "moe::down(s8tc): unsupported format or shape");
     SEPPIA_CHECK(shape.top_k <= k_s8tc_m1_max_slots, "moe::down(s8tc): top_k exceeds 64");

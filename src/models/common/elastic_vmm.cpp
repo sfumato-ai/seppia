@@ -47,7 +47,7 @@ std::vector<KvPlaneSpec> snapshot_kv_specs(std::span<const KvVmmPlane> planes) {
     return specs;
 }
 
-std::vector<MoePlaneSpec> snapshot_moe_specs(const MoeCacheBank& bank) {
+std::vector<MoePlaneSpec> snapshot_moe_specs(const MoeCache& bank) {
     std::vector<MoePlaneSpec> specs;
     specs.reserve(bank.planes.size());
     for (const MoeCachePlane& mp : bank.planes) specs.push_back(mp.spec());
@@ -56,7 +56,7 @@ std::vector<MoePlaneSpec> snapshot_moe_specs(const MoeCacheBank& bank) {
 
 }  // namespace
 
-std::size_t MoeCacheBank::add_layer(int id, int experts, int slots, int fetch, int floor,
+std::size_t MoeCache::add_layer(int id, int experts, int slots, int fetch, int floor,
                                     bool elastic, kernels::Expert& ex,
                                     kernels::moe::cache::Table& table,
                                     std::span<const cuda::PinnedHost> pinned,
@@ -148,13 +148,13 @@ std::size_t MoeCacheBank::add_layer(int id, int experts, int slots, int fetch, i
     return backed;
 }
 
-std::size_t MoeCacheBank::current_mapped_bytes() const noexcept {
+std::size_t MoeCache::current_mapped_bytes() const noexcept {
     std::size_t total = 0;
     for (const auto& plane : planes) total += plane.heap.mapped_bytes();
     return total;
 }
 
-void MoeCacheBank::sync_slot_summary() noexcept {
+void MoeCache::sync_slot_summary() noexcept {
     if (layer_live_slots.empty() || layer_live_slots.size() != layer_max_slots.size()) return;
     live_slots = *std::ranges::min_element(layer_live_slots);
     max_slots = *std::ranges::max_element(layer_max_slots);
@@ -171,12 +171,12 @@ void MoeCacheBank::sync_slot_summary() noexcept {
     }
 }
 
-void MoeCacheBank::bind_spill(models::SpillMoe& owner) {
+void MoeCache::bind_spill(models::SpillMoe& owner) {
     if (spill || !layers.empty()) throw std::logic_error("duplicate expert cache owner");
     spill = &owner;
 }
 
-void MoeCacheBank::report(std::span<gpu::LayerExpertPlan> placement) const {
+void MoeCache::report(std::span<gpu::LayerExpertPlan> placement) const {
     const auto report_layer = [&](int id, int live, int fetch) {
         auto layer = std::ranges::find(placement, id, &gpu::LayerExpertPlan::layer);
         if (layer == placement.end()) throw std::logic_error("unplanned expert layer");
@@ -194,7 +194,7 @@ void MoeCacheBank::report(std::span<gpu::LayerExpertPlan> placement) const {
     }
 }
 
-void MoeCacheBank::fill(int device, Stream stream,
+void MoeCache::fill(int device, Stream stream,
                         const std::function<void(bool)>& bind_dispatch) {
     cuda::DeviceGuard guard(device);
     if (spill) return spill->fill(stream);
@@ -322,7 +322,7 @@ void MoeCacheBank::fill(int device, Stream stream,
     }
 }
 
-MoeCacheView MoeCacheBank::cache_view() {
+MoeCacheView MoeCache::cache_view() {
     MoeCacheView view;
     view.layers = layers;
     view.planes = snapshot_moe_specs(*this);
@@ -331,7 +331,7 @@ MoeCacheView MoeCacheBank::cache_view() {
     return view;
 }
 
-void MoeCacheBank::commit_slots(std::span<const int> counts, Stream stream) {
+void MoeCache::commit_slots(std::span<const int> counts, Stream stream) {
     namespace cache = kernels::moe::cache;
     if (layer_max_slots.size() != layers.size()) {
         layer_max_slots.resize(layers.size());
@@ -379,7 +379,7 @@ void MoeCacheBank::commit_slots(std::span<const int> counts, Stream stream) {
     sync_slot_summary();
 }
 
-std::size_t MoeCacheBank::lend_vram(std::size_t target_lent_bytes, Stream stream,
+std::size_t MoeCache::lend_vram(std::size_t target_lent_bytes, Stream stream,
                                     cuda::VmmReservoir* reservoir) {
     if (spill) return spill->set_kv_lend_bytes(target_lent_bytes, stream);
     if (!has_planes() || layers.empty()) return 0;
@@ -411,7 +411,7 @@ std::size_t MoeCacheBank::lend_vram(std::size_t target_lent_bytes, Stream stream
     return lent_bytes_;
 }
 
-void MoeCacheBank::restore_vram(Stream stream) {
+void MoeCache::restore_vram(Stream stream) {
     if (spill) {
         (void)spill->set_kv_lend_bytes(0, stream);
         return;
@@ -693,15 +693,15 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
 
 }  // namespace
 
-ElasticVmmResult ElasticVmmController::grow(const ElasticVmmContext& ctx, int target_pages) {
+ElasticVmmResult elastic_vmm_grow(const ElasticVmmContext& ctx, int target_pages) {
     return resize_kv(ctx, target_pages, false);
 }
 
-ElasticVmmResult ElasticVmmController::shrink(const ElasticVmmContext& ctx, int target_pages) {
+ElasticVmmResult elastic_vmm_shrink(const ElasticVmmContext& ctx, int target_pages) {
     return resize_kv(ctx, target_pages, true);
 }
 
-models::ElasticCacheState summarize_elastic_cache_state(const MoeCacheBank& bank,
+models::ElasticCacheState summarize_elastic_cache_state(const MoeCache& bank,
                                                         const models::SpillMoe* spill) noexcept {
     models::ElasticCacheState out{};
     if (spill != nullptr) {
@@ -752,7 +752,7 @@ models::ElasticCacheState summarize_elastic_cache_state(const MoeCacheBank& bank
     return out;
 }
 
-SpillStats summarize_spill_stats(const MoeCacheBank& bank, const models::SpillMoe* spill,
+SpillStats summarize_spill_stats(const MoeCache& bank, const models::SpillMoe* spill,
                                  const gpu::MemoryPlan& plan) noexcept {
     std::size_t off_gpu_bytes = 0;
     for (const MoeCachePlane& plane : bank.planes) {
@@ -767,7 +767,7 @@ SpillStats summarize_spill_stats(const MoeCacheBank& bank, const models::SpillMo
             off_gpu_bytes += static_cast<std::size_t>(total - live) * plane.stride_bytes;
         }
     }
-    const MoeCacheBankSnapshot snap{
+    const MoeCacheSnapshot snap{
         .has_planes = bank.has_planes(),
         .is_degraded = bank.is_degraded(),
         .table_count = static_cast<int>(bank.tables.size()),

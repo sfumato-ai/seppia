@@ -824,11 +824,19 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
     }
 
     DeviceArray<uint8_t> d_table(table);
+    auto make_uva_view = [&](const void* ptr) {
+        q4k::PleUvaView view{};
+        view.slice_ptrs[0] = ptr;
+        view.slice_count = 1;
+        view.total_rows = dp.total_rows;
+        return view;
+    };
+    const q4k::PleUvaView table_view = make_uva_view(d_table.get());
     DeviceArray<int32_t> d_tok(tok_h);
     DeviceArray<int32_t> d_prev(prev_h);
     DeviceArray<uint16_t> d_out(out_elems);
     CUDA_CHECK(cudaMemsetAsync(d_out.get(), 0xFF, d_out.bytes(), ctx.stream.get()));
-    q4k::ple_uva_gather_dequant(storage, d_table.get(), dp, d_tok.get(), d_prev.get(), nullptr,
+    q4k::ple_uva_gather_dequant(storage, table_view, dp, d_tok.get(), d_prev.get(), nullptr,
                                 tokens, reinterpret_cast<__nv_bfloat16*>(d_out.get()),
                                 ctx.stream.get());
     ctx.sync();
@@ -857,7 +865,7 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
         DeviceArray<uint16_t> d_slots_out(out_elems);
         CUDA_CHECK(cudaMemsetAsync(d_slots_out.get(), 0xFF, d_slots_out.bytes(), ctx.stream.get()));
         q4k::ple_uva_gather_dequant_slots(
-            storage, d_table.get(), dp, d_tok.get(), d_slot_prev.get(), n_prev, d_slots.get(), 2,
+            storage, table_view, dp, d_tok.get(), d_slot_prev.get(), n_prev, d_slots.get(), 2,
             tokens, reinterpret_cast<__nv_bfloat16*>(d_slots_out.get()), ctx.stream.get());
         ctx.sync();
         ok &= OracleCheck{"ple_uva_gather_dequant_slots", rel_bar, abs_bar, 0.0}(
@@ -883,8 +891,9 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
                 DeviceArray<uint16_t> d_uva_out(out_elems);
                 CUDA_CHECK(
                     cudaMemsetAsync(d_uva_out.get(), 0xFF, d_uva_out.bytes(), ctx.stream.get()));
-                q4k::ple_uva_gather_dequant(storage, uva_dev, dp, d_tok.get(), d_prev.get(), nullptr,
-                                            tokens, reinterpret_cast<__nv_bfloat16*>(d_uva_out.get()),
+                q4k::ple_uva_gather_dequant(storage, make_uva_view(uva_dev), dp, d_tok.get(),
+                                            d_prev.get(), nullptr, tokens,
+                                            reinterpret_cast<__nv_bfloat16*>(d_uva_out.get()),
                                             ctx.stream.get());
                 ctx.sync();
                 ok &= OracleCheck{"ple_uva_pinned", rel_bar, abs_bar, 0.0}(bf16_download(d_uva_out),
@@ -893,10 +902,10 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
                 std::memcpy(uva_pin->data() + 2, table.data(), table.size());
                 CUDA_CHECK(
                     cudaMemsetAsync(d_uva_out.get(), 0xFF, d_uva_out.bytes(), ctx.stream.get()));
-                q4k::ple_uva_gather_dequant(storage, static_cast<const uint8_t*>(uva_dev) + 2, dp,
-                                            d_tok.get(), d_prev.get(), nullptr, tokens,
-                                            reinterpret_cast<__nv_bfloat16*>(d_uva_out.get()),
-                                            ctx.stream.get());
+                q4k::ple_uva_gather_dequant(
+                    storage, make_uva_view(static_cast<const uint8_t*>(uva_dev) + 2), dp,
+                    d_tok.get(), d_prev.get(), nullptr, tokens,
+                    reinterpret_cast<__nv_bfloat16*>(d_uva_out.get()), ctx.stream.get());
                 ctx.sync();
                 ok &= OracleCheck{"ple_uva_pinned_unaligned", rel_bar, abs_bar, 0.0}(
                     bf16_download(d_uva_out), ref);
@@ -946,7 +955,7 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
         DeviceArray<int8_t> d_parent(tree_parent);
         DeviceArray<uint16_t> d_tree_out(out_elems);
         CUDA_CHECK(cudaMemsetAsync(d_tree_out.get(), 0xFF, d_tree_out.bytes(), ctx.stream.get()));
-        q4k::ple_uva_gather_dequant(storage, d_table.get(), dp, d_tok.get(), d_prev.get(),
+        q4k::ple_uva_gather_dequant(storage, table_view, dp, d_tok.get(), d_prev.get(),
                                     d_parent.get(), tokens,
                                     reinterpret_cast<__nv_bfloat16*>(d_tree_out.get()),
                                     ctx.stream.get());
@@ -960,8 +969,8 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
             bad_dp.fp8_scale = bad;
             bool threw = false;
             try {
-                q4k::ple_uva_gather_dequant(storage, d_table.get(), bad_dp, d_tok.get(),
-                                            d_prev.get(), nullptr, tokens,
+                q4k::ple_uva_gather_dequant(storage, table_view, bad_dp, d_tok.get(), d_prev.get(),
+                                            nullptr, tokens,
                                             reinterpret_cast<__nv_bfloat16*>(d_out.get()),
                                             ctx.stream.get());
             } catch (const std::exception&) {
@@ -1340,12 +1349,12 @@ bool test_gdn_deferred_fold_and_l2_persist_lifecycle(const GpuContext& ctx, Rng&
             st_ba[p].emplace_back(std::size_t(k_max_rows) * ba_dim);
         }
     }
-    std::array<DeviceArray<kernels::gdn::CommitLayerDesc>, 2> d_descs = {
-        DeviceArray<kernels::gdn::CommitLayerDesc>(k_layers),
-        DeviceArray<kernels::gdn::CommitLayerDesc>(k_layers),
+    std::array<DeviceArray<kernels::gdn::CommitLayerArgs>, 2> d_descs = {
+        DeviceArray<kernels::gdn::CommitLayerArgs>(k_layers),
+        DeviceArray<kernels::gdn::CommitLayerArgs>(k_layers),
     };
     for (int p = 0; p < 2; ++p) {
-        std::vector<kernels::gdn::CommitLayerDesc> hd(k_layers);
+        std::vector<kernels::gdn::CommitLayerArgs> hd(k_layers);
         for (int l = 0; l < k_layers; ++l) {
             hd[l].qkv_conv = reinterpret_cast<const __nv_bfloat16*>(st_qkv[p][l].get());
             hd[l].conv_in = reinterpret_cast<const __nv_bfloat16*>(st_cin[p][l].get());
@@ -1361,7 +1370,7 @@ bool test_gdn_deferred_fold_and_l2_persist_lifecycle(const GpuContext& ctx, Rng&
             hd[l].rec_slot_stride_elems = rec_slot_stride;
         }
         CUDA_CHECK(cudaMemcpyAsync(d_descs[p].get(), hd.data(),
-                                   hd.size() * sizeof(kernels::gdn::CommitLayerDesc),
+                                   hd.size() * sizeof(kernels::gdn::CommitLayerArgs),
                                    cudaMemcpyHostToDevice, ctx.stream.get()));
     }
 
@@ -1481,7 +1490,7 @@ bool test_gdn_deferred_fold_and_l2_persist_lifecycle(const GpuContext& ctx, Rng&
                 rec_slot_stride, reinterpret_cast<const __nv_bfloat16*>(d_z.get()), val_dim,
                 d_nw[l].get(), reinterpret_cast<__nv_bfloat16*>(d_out_ref.get()), nullptr, nullptr,
                 d_cnt.get(), d_slots.get(), k_slots, total_rows, ctx.stream.get(), ba_dim);
-            kernels::gdn::CommitLayerDesc rd{};
+            kernels::gdn::CommitLayerArgs rd{};
             rd.qkv_conv = ref_qkv_ptr;
             rd.conv_in = reinterpret_cast<const __nv_bfloat16*>(d_cin_ref.get());
             rd.b = ref_ba_ptr;
@@ -1494,8 +1503,8 @@ bool test_gdn_deferred_fold_and_l2_persist_lifecycle(const GpuContext& ctx, Rng&
             rd.ba_stride = ba_dim;
             rd.conv_slot_stride_elems = conv_stride;
             rd.rec_slot_stride_elems = rec_slot_stride;
-            DeviceArray<kernels::gdn::CommitLayerDesc> d_rd(
-                std::vector<kernels::gdn::CommitLayerDesc>{rd});
+            DeviceArray<kernels::gdn::CommitLayerArgs> d_rd(
+                std::vector<kernels::gdn::CommitLayerArgs>{rd});
             kernels::gdn::commit_all_layers_slots(gshape, d_rd.get(), 1, d_slots.get(), d_acc.get(),
                                                   k_slots, ctx.stream.get());
             ctx.sync();

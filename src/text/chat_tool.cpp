@@ -660,7 +660,7 @@ std::size_t find_tag_respecting_json_strings(std::string_view body, std::string_
     if (trimmed.empty() || (trimmed[0] != '{' && trimmed[0] != '[')) {
         return body.find(tag);
     }
-    JsonStringTracker str;
+    JsonStringState str;
     for (std::size_t i = 0; i + tag.size() <= body.size(); ++i) {
         if (!str.is_in_string && body.compare(i, tag.size(), tag) == 0) return i;
         str.feed(body[i]);
@@ -746,7 +746,7 @@ ToolParseResult JsonToolParser::feed(std::string_view chunk, const ToolSink& sin
 
     if (!close_tag_.empty()) {
         close_hold_.append(chunk);
-        JsonStringTracker scan = close_scan_str_;
+        JsonStringState scan = close_scan_str_;
         std::size_t safe_end = close_hold_.size();
         for (std::size_t i = 0; i < close_hold_.size(); ++i) {
             if (!scan.is_in_string && close_hold_[i] == close_tag_[0]) {

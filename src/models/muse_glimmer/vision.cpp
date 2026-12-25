@@ -333,7 +333,7 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConf
     vision_host::run_parallel_load(
         cfg_.num_layers,
         [&](int l) {
-            VisionLayerDesc& ld = layout_.layers[static_cast<std::size_t>(l)];
+            VisionLayerOffsets& ld = layout_.layers[static_cast<std::size_t>(l)];
             const VisionLayerPlan& lp = plan.plans[static_cast<std::size_t>(l)];
             std::byte* lb = host + ld.layer_off;
             const std::string p0 = "model.vision_tower.layers." + std::to_string(l) + ".";
@@ -418,7 +418,7 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
         auto patches = c.alloc<__nv_bfloat16>(n_patches, patch_in);
         auto proj_out = c.alloc<__nv_bfloat16>(n_patches, d);
 
-        vision_host::LayerStreamer::Lease pro_lease;
+        vision_host::LayerStreamer::Pin pro_lease;
         const std::byte* pro_base = meas_base + layout_.prologue_off;
         if (!c.is_measuring()) {
             CUDA_CHECK(cudaMemcpyAsync(rgb_dev.data, rgb_norm_host.data(),
@@ -444,8 +444,8 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
     }
 
     for (int l = 0; l < cfg_.num_layers; ++l) {
-        const VisionLayerDesc& ld = layout_.layers[static_cast<std::size_t>(l)];
-        vision_host::LayerStreamer::Lease layer_lease;
+        const VisionLayerOffsets& ld = layout_.layers[static_cast<std::size_t>(l)];
+        vision_host::LayerStreamer::Pin layer_lease;
         const std::byte* lb = meas_base + ld.layer_off;
         if (!c.is_measuring()) {
             layer_lease = streamer_.acquire_layer(storage_, l, cfg_.num_layers, stage, layout_.layers_off,
@@ -527,7 +527,7 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
 
     {
         auto ep_sc = c.scope();
-        vision_host::LayerStreamer::Lease ep_lease;
+        vision_host::LayerStreamer::Pin ep_lease;
         const std::byte* eb = meas_base + layout_.epilogue_off;
         if (!c.is_measuring()) {
             ep_lease = streamer_.acquire_epilogue(storage_, stage, layout_.epilogue_off, layout_.epilogue_bytes,

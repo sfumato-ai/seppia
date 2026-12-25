@@ -984,8 +984,8 @@ model::ElasticVmmResult run_qwen4_elastic_kv(State& state, Weights& weights,
         .before_remap = std::move(before_remap),
     };
     const model::ElasticVmmResult res =
-        is_grow ? model::ElasticVmmController::grow(ctx, target_pages)
-                : model::ElasticVmmController::shrink(ctx, target_pages);
+        is_grow ? model::elastic_vmm_grow(ctx, target_pages)
+                : model::elastic_vmm_shrink(ctx, target_pages);
     if (kv_res && is_grow && res.mapped_pages > prev_pages) {
         try {
             state.kv_resident.ensure_pages(res.mapped_pages, stream);
@@ -994,7 +994,7 @@ model::ElasticVmmResult run_qwen4_elastic_kv(State& state, Weights& weights,
             rb.current_mapped_pages = res.mapped_pages;
             rb.init_mapped_pages = std::max(1, prev_pages);
             rb.before_remap = {};
-            (void)model::ElasticVmmController::shrink(rb, std::max(1, prev_pages));
+            (void)model::elastic_vmm_shrink(rb, std::max(1, prev_pages));
             return model::ElasticVmmResult{.mapped_pages = prev_pages,
                                            .graphs_invalidated = res.graphs_invalidated,
                                            .oom_clamped = true};

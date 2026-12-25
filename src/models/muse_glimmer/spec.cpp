@@ -117,8 +117,8 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
     std::array<int32_t, k_max_step_rows> draft_host{};
     std::array<int32_t, k_max_step_rows> wide_probe{};
     int32_t host_count_tmp = 0;
-    draft::SpecPolicy* const spec_policy = hook != nullptr ? hook->spec_policy : nullptr;
-    draft::DraftPolicy draft_policy(false);
+    draft::SpecGate* const spec_policy = hook != nullptr ? hook->spec_policy : nullptr;
+    draft::DraftCostModel draft_policy(false);
     auto clock_now = [&]() {
         return (hook != nullptr && hook->clock) ? hook->clock() : std::chrono::steady_clock::now();
     };
@@ -318,7 +318,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
 
         if (max_draft > 0 && fast_greedy_eligible && gate.allow_wide && !kv::is_sealed(st.kv_fmt)) {
             constexpr int k_min_wide_draft_tokens = 15;
-            const WideVerifyPolicy wide_policy{
+            const WideVerifyConfig wide_policy{
                 .max_decode_m = k_max_decode_m,
                 .min_wide_draft_tokens = k_min_wide_draft_tokens,
                 .max_wide_draft_tokens = max_wide_rows - 1,

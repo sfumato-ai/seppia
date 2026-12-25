@@ -60,7 +60,7 @@ inline constexpr int k_kv_grow_step_tokens = 8192;
 inline constexpr int k_max_checkpoint_slots = models::k_max_checkpoint_slots;
 inline constexpr int k_max_total_slots = k_max_active_slots + k_max_checkpoint_slots;
 inline constexpr int k_lm_head_strip_rows = 8;
-inline constexpr int k_evict_tree_m = draft::DraftPolicy::k_evict_tree_rows;
+inline constexpr int k_evict_tree_m = draft::DraftCostModel::k_evict_tree_rows;
 inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
 inline constexpr int k_step_graph_cache_cap = 256;
 inline constexpr int k_short_prefill_tokens = 16;
@@ -346,7 +346,7 @@ struct Weights {
     cuda::PinnedHost embed_pinned;
     std::vector<cuda::PinnedHost> moe_pinned;
     std::unique_ptr<SpillMoe> spill_moe;
-    model::MoeCacheBank moe_cache;
+    model::MoeCache moe_cache;
     int moe_host_layers = 0;
     std::size_t moe_host_bytes = 0;
 
@@ -428,7 +428,7 @@ struct State {
     std::array<std::vector<__nv_bfloat16*>, 2> gdn_conv_in_stash{};
     std::array<std::vector<__nv_bfloat16*>, 2> gdn_a_stash{};
     std::array<std::vector<__nv_bfloat16*>, 2> gdn_b_stash{};
-    std::array<kernels::gdn::CommitLayerDesc*, 2> dev_gdn_commit_descs{};
+    std::array<kernels::gdn::CommitLayerArgs*, 2> dev_gdn_commit_descs{};
     __nv_bfloat16* ple_conv_in_stash = nullptr;
     std::array<__nv_bfloat16*, kv::k_max_full_visits> qsa_k_idx_stash{};
     std::array<void*, kv::k_max_full_visits> seal_kv_stash{};
@@ -746,7 +746,7 @@ class Qwen4Runtime final : public ModelRuntime {
     void bind_expert_dispatch(bool direct) override {
         step_graphs_.bind_experts(direct, stream_.get());
     }
-    model::MoeCacheBank* expert_cache() noexcept override {
+    model::MoeCache* expert_cache() noexcept override {
         return weights_ ? &weights_->moe_cache : nullptr;
     }
     ElasticCacheState elastic_cache_state() const noexcept override {
@@ -950,7 +950,7 @@ class Qwen4Runtime final : public ModelRuntime {
     int num_taps_ = 0;
     bool wants_raw_hc_ = false;
     model::GraphCache<StepGraphKey, std::monostate, 2 * k_step_graph_cache_cap> step_graphs_;
-    draft::DraftPolicy solo_draft_policy_{};
+    draft::DraftCostModel solo_draft_policy_{};
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;
 };

@@ -72,15 +72,15 @@ struct ThinkingGuardOptions {
     std::string loop_note{k_default_thinking_loop_note};
 };
 
-class GrammarEngine {
+class GrammarCache {
   public:
-    explicit GrammarEngine(ChatFormat fmt);
-    ~GrammarEngine();
+    explicit GrammarCache(ChatFormat fmt);
+    ~GrammarCache();
 
-    GrammarEngine(const GrammarEngine&) = delete;
-    GrammarEngine& operator=(const GrammarEngine&) = delete;
-    GrammarEngine(GrammarEngine&&) noexcept;
-    GrammarEngine& operator=(GrammarEngine&&) noexcept;
+    GrammarCache(const GrammarCache&) = delete;
+    GrammarCache& operator=(const GrammarCache&) = delete;
+    GrammarCache(GrammarCache&&) noexcept;
+    GrammarCache& operator=(GrammarCache&&) noexcept;
 
     std::shared_ptr<TokenConstraint> create_constraint(const ResponseFormat& format,
                                                        std::span<const int32_t> prefill_ids);

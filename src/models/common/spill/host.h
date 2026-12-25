@@ -205,7 +205,7 @@ enum class CpuMoeIsa : uint8_t {
     avx512_bf16 = 4,
 };
 
-struct LruPolicyConfig {
+struct LruConfig {
     int admit_uses = 2;
     int use_half_life_tokens = 128;
     int victim_half_life_tokens = 256;
@@ -213,7 +213,7 @@ struct LruPolicyConfig {
     int max_claims_per_row = 128;
     int look_cap = 15;
 };
-static_assert(std::is_trivially_copyable_v<LruPolicyConfig>);
+static_assert(std::is_trivially_copyable_v<LruConfig>);
 
 struct PromoClaim {
     int layer = 0;
@@ -226,9 +226,9 @@ static_assert(std::is_trivially_copyable_v<PromoClaim>);
 class LayerLruState {
   public:
     LayerLruState() = default;
-    LayerLruState(int experts, int slots, LruPolicyConfig cfg = {});
+    LayerLruState(int experts, int slots, LruConfig cfg = {});
 
-    void reset(int experts, int slots, LruPolicyConfig cfg = {});
+    void reset(int experts, int slots, LruConfig cfg = {});
     void seed_initial(int live_slots);
     void seed_experts(std::span<const int32_t> experts);
     void warm_slot(int slot, int32_t expert);
@@ -264,7 +264,7 @@ class LayerLruState {
     int experts_ = 0;
     int capacity_slots_ = 0;
     int live_slots_ = 0;
-    LruPolicyConfig cfg_{};
+    LruConfig cfg_{};
     uint64_t stamp_clock_ = 0;
     uint64_t tokens_seen_ = 0;
     uint64_t next_use_decay_tokens_ = 0;

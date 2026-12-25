@@ -225,7 +225,7 @@ void test_slot_bucket_clamps_to_non_power_of_two_max_slots() {
 }
 
 void test_draft_policy_evict_cascade_and_online_knapsack() {
-    draft::DraftPolicy policy(false);
+    draft::DraftCostModel policy(false);
     SEPPIA_TEST_CHECK(policy.is_configured());
 
     for (int i = 0; i < 8; ++i) {
@@ -312,7 +312,7 @@ void test_draft_policy_batch_tree_nodes() {
     SEPPIA_TEST_EQ(batch_tree_nodes(16, 64, 15, false), 4);
     SEPPIA_TEST_EQ(batch_tree_nodes(32, 128, 15, false), 4);
 
-    draft::DraftPolicy cold(false);
+    draft::DraftCostModel cold(false);
     SEPPIA_TEST_EQ(cold.choose_batch_tree_nodes(8, 4), 4);
     SEPPIA_TEST_EQ(cold.choose_batch_tree_nodes(8, 4, true), 4);
     SEPPIA_TEST_CHECK(cold.choose_batch_tree_nodes(5, 8, true) >= 4);
@@ -335,7 +335,7 @@ void test_draft_policy_batch_tree_nodes() {
     SEPPIA_TEST_EQ(probed[6], 6);
     SEPPIA_TEST_EQ(probed[7], 8);
 
-    draft::DraftPolicy steep(false);
+    draft::DraftCostModel steep(false);
     for (int i = 0; i < 6; ++i) {
         steep.observe_cost(16, 12.0);
         steep.observe_cost(20, 15.5);
@@ -349,7 +349,7 @@ void test_draft_policy_batch_tree_nodes() {
     SEPPIA_TEST_EQ(steep.choose_batch_tree_nodes(4, 8), 4);
     SEPPIA_TEST_EQ(steep.choose_batch_tree_nodes(8, 4), 4);
 
-    draft::DraftPolicy flat(false);
+    draft::DraftCostModel flat(false);
     for (int i = 0; i < 6; ++i) {
         flat.observe_cost(16, 12.0);
         flat.observe_cost(20, 12.3);
@@ -366,7 +366,7 @@ void test_draft_policy_batch_tree_nodes() {
 }
 
 void test_draft_policy_live_breakeven_and_mt() {
-    draft::DraftPolicy p(false);
+    draft::DraftCostModel p(false);
     for (int i = 0; i < 4; ++i) p.observe_batch_plain_round(4, 10.0);
     SEPPIA_TEST_CHECK(!p.is_batch_spec_paused());
 
@@ -384,14 +384,14 @@ void test_draft_policy_live_breakeven_and_mt() {
     p.observe_batch_spec_round(4, 10, 12.0);
     SEPPIA_TEST_EQ(p.batch_low_breakeven_streak(), 0);
 
-    for (int i = 0; i < draft::DraftPolicy::k_batch_breakeven_streak; ++i) {
+    for (int i = 0; i < draft::DraftCostModel::k_batch_breakeven_streak; ++i) {
         p.observe_batch_spec_round(4, 5, 13.0);
     }
     SEPPIA_TEST_CHECK(p.is_batch_spec_paused());
-    SEPPIA_TEST_EQ(p.batch_plain_cooldown_rounds(), draft::DraftPolicy::k_batch_breakeven_cooldown);
+    SEPPIA_TEST_EQ(p.batch_plain_cooldown_rounds(), draft::DraftCostModel::k_batch_breakeven_cooldown);
     SEPPIA_TEST_EQ(p.choose_batch_tree_nodes(4, 6), 0);
 
-    for (int i = 0; i < draft::DraftPolicy::k_batch_breakeven_cooldown - 1; ++i) {
+    for (int i = 0; i < draft::DraftCostModel::k_batch_breakeven_cooldown - 1; ++i) {
         p.observe_batch_plain_round(4, 10.0);
         SEPPIA_TEST_CHECK(p.is_batch_spec_paused());
     }
@@ -409,7 +409,7 @@ void test_draft_policy_live_breakeven_and_mt() {
         threads.emplace_back([&, t]() {
             sync_point.arrive_and_wait();
             try {
-                draft::DraftPolicy local = p;
+                draft::DraftCostModel local = p;
                 for (int r = 0; r < 64; ++r) {
                     local.observe_batch_plain_round(4, 10.0 + 0.01 * t);
                     local.observe_batch_spec_round(4, 9, 12.0);
@@ -427,7 +427,7 @@ void test_draft_policy_live_breakeven_and_mt() {
 }
 
 void test_mle_depth_controller_and_mt() {
-    draft::MleDepthController ctrl{};
+    draft::MleDepthEstimator ctrl{};
     SEPPIA_TEST_EQ(ctrl.choose_depth(3, 1, 1024, false), 2);
     SEPPIA_TEST_EQ(ctrl.choose_depth(3, 2, 1024, false), 1);
     SEPPIA_TEST_CHECK(ctrl.choose_depth(3, 1, 262144, false) > 0);
@@ -464,7 +464,7 @@ void test_mle_depth_controller_and_mt() {
         threads.emplace_back([&, t]() {
             sync_point.arrive_and_wait();
             try {
-                draft::MleDepthController local{};
+                draft::MleDepthEstimator local{};
                 for (int r = 0; r < 64; ++r) {
                     local.observe(3, (t + r) % 4);
                     const int kd = local.choose_depth(3, 1, 4096, false);
@@ -481,7 +481,7 @@ void test_mle_depth_controller_and_mt() {
 }
 
 void test_spec_policy_warm_hysteresis_and_reset() {
-    draft::SpecPolicy policy{};
+    draft::SpecGate policy{};
     SEPPIA_TEST_EQ(policy.config().min_warm_rounds, draft::k_spec_min_warm_rounds);
     SEPPIA_TEST_CHECK(policy.should_speculate());
     SEPPIA_TEST_CHECK(!policy.is_paused());
@@ -532,7 +532,7 @@ void test_spec_policy_warm_hysteresis_and_reset() {
 }
 
 void test_spec_policy_plain_probe_and_confirming() {
-    auto warm_borderline_spec = [](draft::SpecPolicy& policy) {
+    auto warm_borderline_spec = [](draft::SpecGate& policy) {
         for (int round = 0; round < draft::k_spec_min_warm_rounds; ++round) {
             const int accepted = (round % 2 == 0) ? 1 : 0;
             const double round_ms = accepted == 1 ? 20.0 : 10.0;
@@ -540,7 +540,7 @@ void test_spec_policy_plain_probe_and_confirming() {
         }
     };
 
-    draft::SpecPolicy noisy_probe{};
+    draft::SpecGate noisy_probe{};
     warm_borderline_spec(noisy_probe);
     SEPPIA_TEST_CHECK(noisy_probe.is_probing_plain());
     SEPPIA_TEST_CHECK(!noisy_probe.should_speculate());
@@ -558,7 +558,7 @@ void test_spec_policy_plain_probe_and_confirming() {
     SEPPIA_TEST_CHECK(noisy_probe.should_speculate());
     SEPPIA_TEST_CHECK(!noisy_probe.is_paused());
 
-    draft::SpecPolicy confirmed_pause{};
+    draft::SpecGate confirmed_pause{};
     warm_borderline_spec(confirmed_pause);
     SEPPIA_TEST_CHECK(confirmed_pause.is_probing_plain());
     for (int i = 0; i < draft::k_spec_default_plain_probe_rounds; ++i) {
@@ -571,7 +571,7 @@ void test_spec_policy_plain_probe_and_confirming() {
     SEPPIA_TEST_CHECK(confirmed_pause.is_paused());
     SEPPIA_TEST_CHECK(!confirmed_pause.should_speculate());
 
-    draft::SpecPolicy decisive_pause{};
+    draft::SpecGate decisive_pause{};
     warm_borderline_spec(decisive_pause);
     SEPPIA_TEST_CHECK(decisive_pause.is_probing_plain());
     for (int i = 0; i < draft::k_spec_default_plain_probe_rounds; ++i) {
@@ -579,7 +579,7 @@ void test_spec_policy_plain_probe_and_confirming() {
     }
     SEPPIA_TEST_CHECK(decisive_pause.is_paused());
 
-    draft::SpecPolicy spec_wins{};
+    draft::SpecGate spec_wins{};
     warm_borderline_spec(spec_wins);
     SEPPIA_TEST_CHECK(spec_wins.is_probing_plain());
     for (int i = 0; i < draft::k_spec_default_plain_probe_rounds; ++i) {
@@ -588,9 +588,9 @@ void test_spec_policy_plain_probe_and_confirming() {
     SEPPIA_TEST_EQ(spec_wins.mode(), draft::SpecGateMode::active);
     SEPPIA_TEST_CHECK(spec_wins.should_speculate());
 
-    draft::SpecPolicyConfig retry_cfg{};
+    draft::SpecGateConfig retry_cfg{};
     retry_cfg.paused_retry_rounds = 6;
-    draft::SpecPolicy retry_policy(retry_cfg);
+    draft::SpecGate retry_policy(retry_cfg);
     for (int round = 0; round < draft::k_spec_min_warm_rounds; ++round) {
         retry_policy.observe_spec_round(4, 0, 15.0);
     }
@@ -606,7 +606,7 @@ void test_spec_policy_plain_probe_and_confirming() {
     SEPPIA_TEST_CHECK(retry_policy.plain_tok_s() > 90.0);
 
     draft::BatchSpecGate pro6000_gate{};
-    draft::SpecPolicy& run1 = pro6000_gate.lone(0, 1);
+    draft::SpecGate& run1 = pro6000_gate.lone(0, 1);
     for (int round = 1; round < draft::k_spec_min_warm_rounds; ++round) {
         run1.observe_spec_round(3, (round % 4 == 0) ? 2 : 1, 18.66);
         SEPPIA_TEST_CHECK(run1.should_speculate());
@@ -623,7 +623,7 @@ void test_spec_policy_plain_probe_and_confirming() {
     pro6000_gate.release_slot(0);
     SEPPIA_TEST_CHECK(pro6000_gate.lone_plain_anchor_tok_s() > 180.0);
 
-    draft::SpecPolicy& run2_code = pro6000_gate.lone(0, 2);
+    draft::SpecGate& run2_code = pro6000_gate.lone(0, 2);
     SEPPIA_TEST_EQ(run2_code.mode(), draft::SpecGateMode::active);
     SEPPIA_TEST_EQ(run2_code.spec_rounds(), 0);
     for (int round = 0; round < 12; ++round) {
@@ -636,7 +636,7 @@ void test_spec_policy_plain_probe_and_confirming() {
 void test_batch_spec_gate_lone_renewal_and_isolation() {
     draft::BatchSpecGate gate{};
 
-    draft::SpecPolicy& req1 = gate.lone(0, 101);
+    draft::SpecGate& req1 = gate.lone(0, 101);
     req1.observe_plain_round(1, 1000.0 / 120.0);
     for (int round = 0; round < draft::k_spec_min_warm_rounds; ++round) {
         req1.observe_spec_round(4, 0, 12.0);
@@ -644,13 +644,13 @@ void test_batch_spec_gate_lone_renewal_and_isolation() {
     SEPPIA_TEST_CHECK(req1.is_paused());
     SEPPIA_TEST_CHECK(!req1.should_speculate());
 
-    draft::SpecPolicy& req1_same = gate.lone(0, 101);
+    draft::SpecGate& req1_same = gate.lone(0, 101);
     SEPPIA_TEST_CHECK(req1_same.is_paused());
 
     gate.release_slot(0);
     SEPPIA_TEST_NEAR(gate.lone_plain_anchor_tok_s(), 120.0, 1e-6);
 
-    draft::SpecPolicy& req2 = gate.lone(0, 102);
+    draft::SpecGate& req2 = gate.lone(0, 102);
     SEPPIA_TEST_EQ(gate.lone_request_id(), uint64_t{102});
     SEPPIA_TEST_EQ(req2.mode(), draft::SpecGateMode::active);
     SEPPIA_TEST_CHECK(req2.should_speculate());
@@ -663,8 +663,8 @@ void test_batch_spec_gate_lone_renewal_and_isolation() {
     SEPPIA_TEST_EQ(req2.mode(), draft::SpecGateMode::active);
     SEPPIA_TEST_CHECK(req2.should_speculate());
 
-    draft::SpecPolicy& slot_a = gate.slot(0, 201);
-    draft::SpecPolicy& slot_b = gate.slot(1, 202);
+    draft::SpecGate& slot_a = gate.slot(0, 201);
+    draft::SpecGate& slot_b = gate.slot(1, 202);
     for (int round = 0; round < draft::k_spec_min_warm_rounds; ++round) {
         slot_a.observe_spec_round(4, 0, 15.0);
         slot_b.observe_spec_round(4, 3, 15.0);
@@ -682,14 +682,14 @@ void test_batch_spec_gate_lone_renewal_and_isolation() {
     gate.release_slot(1);
     SEPPIA_TEST_NEAR(gate.lone_plain_anchor_tok_s(), 120.0, 1e-6);
 
-    draft::SpecPolicy& slot_c = gate.slot(0, 203);
+    draft::SpecGate& slot_c = gate.slot(0, 203);
     SEPPIA_TEST_EQ(slot_c.mode(), draft::SpecGateMode::active);
     SEPPIA_TEST_CHECK(slot_c.should_speculate());
     SEPPIA_TEST_EQ(slot_c.spec_rounds(), 0);
 }
 
 void test_spec_policy_adaptive_depth_spill_and_confidence() {
-    draft::SpecPolicy policy{};
+    draft::SpecGate policy{};
     SEPPIA_TEST_CHECK(!policy.config().adaptive_depth_enabled);
     SEPPIA_TEST_EQ(policy.choose_draft_depth(7), 7);
 
@@ -711,9 +711,9 @@ void test_spec_policy_adaptive_depth_spill_and_confidence() {
     SEPPIA_TEST_CHECK(policy.should_speculate());
     SEPPIA_TEST_EQ(policy.choose_draft_depth(7), 7);
 
-    draft::SpecPolicyConfig adaptive_cfg{};
+    draft::SpecGateConfig adaptive_cfg{};
     adaptive_cfg.adaptive_depth_enabled = true;
-    draft::SpecPolicy adaptive_policy(adaptive_cfg);
+    draft::SpecGate adaptive_policy(adaptive_cfg);
     for (int round = 0; round < draft::k_spec_min_warm_rounds; ++round) {
         adaptive_policy.observe_spec_round(7, round == 7 ? 1 : 0, 0.0);
     }
@@ -732,9 +732,9 @@ void test_spec_policy_adaptive_depth_spill_and_confidence() {
     SEPPIA_TEST_CHECK(!policy.should_early_stop(0.01f, 0.001f));
     SEPPIA_TEST_EQ(policy.trim_draft_by_confidence(probs, 5), 5);
 
-    draft::SpecPolicyConfig step_cut_cfg{};
+    draft::SpecGateConfig step_cut_cfg{};
     step_cut_cfg.min_confidence = 0.25f;
-    draft::SpecPolicy step_cut(step_cut_cfg);
+    draft::SpecGate step_cut(step_cut_cfg);
     SEPPIA_TEST_CHECK(step_cut.has_confidence_early_stop());
     SEPPIA_TEST_CHECK(!step_cut.should_early_stop(0.25f, 0.25f));
     SEPPIA_TEST_CHECK(step_cut.should_early_stop(0.24f, 0.24f));
@@ -743,18 +743,18 @@ void test_spec_policy_adaptive_depth_spill_and_confidence() {
     const std::array<float, 3> low_first = {0.10f, 0.99f, 0.99f};
     SEPPIA_TEST_EQ(step_cut.trim_draft_by_confidence(low_first, 3), 0);
 
-    draft::SpecPolicyConfig cum_cut_cfg{};
+    draft::SpecGateConfig cum_cut_cfg{};
     cum_cut_cfg.min_cum_confidence = 0.50f;
-    draft::SpecPolicy cum_cut(cum_cut_cfg);
+    draft::SpecGate cum_cut(cum_cut_cfg);
     const std::array<float, 4> decay_probs = {0.80f, 0.70f, 0.70f, 0.90f};
     SEPPIA_TEST_EQ(cum_cut.trim_draft_by_confidence(decay_probs, 4), 2);
 
-    draft::SpecPolicyConfig bad_cfg{};
+    draft::SpecGateConfig bad_cfg{};
     bad_cfg.min_warm_rounds = -5;
     bad_cfg.plain_lead_margin = 0.5;
     bad_cfg.plain_far_margin = 0.2;
     bad_cfg.min_confidence = std::numeric_limits<float>::quiet_NaN();
-    draft::SpecPolicy sanitized(bad_cfg);
+    draft::SpecGate sanitized(bad_cfg);
     SEPPIA_TEST_EQ(sanitized.config().min_warm_rounds, 1);
     SEPPIA_TEST_CHECK(sanitized.config().plain_lead_margin >= 1.0);
     SEPPIA_TEST_CHECK(sanitized.config().plain_far_margin >= sanitized.config().plain_lead_margin);
@@ -762,7 +762,7 @@ void test_spec_policy_adaptive_depth_spill_and_confidence() {
 }
 
 void test_draft_policy_spill_miss_rate_guard() {
-    draft::DraftPolicy p(true);
+    draft::DraftCostModel p(true);
     SEPPIA_TEST_EQ(p.spill_miss_rate(), 0.0f);
     const double base_ratio = p.cost_ms(8) / p.cost_ms(1);
 
@@ -796,7 +796,7 @@ void test_draft_policy_spill_miss_rate_guard() {
 }
 
 void test_draft_policy_chain_calibration_and_sunk_cost() {
-    draft::DraftPolicy p(false);
+    draft::DraftCostModel p(false);
     const double init_d0 = p.chain_chance_rate(0, 0.85f);
     const double init_d1 = p.chain_chance_rate(1, 0.85f);
     const double init_best = p.best_chained_rate();
@@ -817,7 +817,7 @@ void test_draft_policy_chain_calibration_and_sunk_cost() {
     SEPPIA_TEST_NEAR(p.chain_chance_rate(1, 0.85f), init_d1, 1e-9);
     SEPPIA_TEST_NEAR(p.best_chained_rate(), init_best, 1e-9);
 
-    draft::DraftPolicy sunk(false);
+    draft::DraftCostModel sunk(false);
     for (int rep = 0; rep < 3; ++rep) {
         for (int r = 1; r <= 7; ++r) {
             sunk.observe_cost(r, 10.0 + 0.5 * static_cast<double>(r - 1));
@@ -830,7 +830,7 @@ void test_draft_policy_chain_calibration_and_sunk_cost() {
     SEPPIA_TEST_CHECK(!sunk.should_continue_chain(2, 6, 3, 4, 2.6, 0.45, 0.0, false));
     SEPPIA_TEST_CHECK(sunk.should_continue_chain(2, 6, 3, 4, 2.6, 0.45, 20.0, false));
 
-    draft::DraftPolicy probe(false);
+    draft::DraftCostModel probe(false);
     for (int rep = 0; rep < 3; ++rep) {
         probe.observe_cost(1, 10.0);
         probe.observe_cost(2, 10.5);
@@ -868,8 +868,8 @@ void test_draft_policy_chain_calibration_and_sunk_cost() {
 }
 
 void test_draft_policy_chain_deterministic_timing_invariance() {
-    draft::DraftPolicy a(false);
-    draft::DraftPolicy b(false);
+    draft::DraftCostModel a(false);
+    draft::DraftCostModel b(false);
     const std::array<float, 3> p1{0.92f, 0.88f, 0.75f};
     const std::array<float, 2> p2{0.60f, 0.40f};
     for (int i = 0; i < 12; ++i) {
@@ -893,7 +893,7 @@ void test_draft_policy_chain_deterministic_timing_invariance() {
         }
     }
 
-    draft::DraftPolicy fresh(false);
+    draft::DraftCostModel fresh(false);
     SEPPIA_TEST_CHECK(fresh.is_unmeasured(4));
     SEPPIA_TEST_CHECK(!fresh.should_continue_chain(2, 6, 3, 4, 8.0, 0.50, 0.0, true));
 }
@@ -957,7 +957,7 @@ void test_v24_a6_invariants_audit() {
         {"slow_steep_prefer_5", 15.0, 24.0, 3.0f, 3.2f, 5},
     }};
     for (const Regime& reg : k_regimes) {
-        draft::DraftPolicy pol(false);
+        draft::DraftCostModel pol(false);
         for (int warm = 0; warm < 2; ++warm) {
             pol.observe_cost(5, 50.0);
             pol.observe_cost(8, 50.0);
@@ -972,7 +972,7 @@ void test_v24_a6_invariants_audit() {
         SEPPIA_TEST_CHECK(est8 <= reg.ms_8 * 1.25);
     }
 
-    draft::DraftPolicy det(false);
+    draft::DraftCostModel det(false);
     for (int i = 0; i < 8; ++i) {
         det.observe_cost(5, 6.0);
         det.observe_cost(8, 7.6);
@@ -981,7 +981,7 @@ void test_v24_a6_invariants_audit() {
     SEPPIA_TEST_CHECK(det.should_try_solo_cascade(0.80f, 5.5f, true));
     SEPPIA_TEST_CHECK(!det.should_try_solo_cascade(0.20f, 5.5f, true));
 
-    draft::MleDepthController mle{};
+    draft::MleDepthEstimator mle{};
     for (int i = 0; i < 12; ++i) mle.observe(3, 3);
     for (int64_t ctx : {int64_t{4096}, int64_t{131072}, int64_t{224000}, int64_t{262144},
                         int64_t{700000}, int64_t{1048576}}) {
@@ -993,7 +993,7 @@ void test_v24_a6_invariants_audit() {
 }
 
 void test_choose_solo_verify_width_long_ctx() {
-    draft::DraftPolicy p(false);
+    draft::DraftCostModel p(false);
     SEPPIA_TEST_EQ(p.choose_solo_verify_width(4096, 16), 16);
     SEPPIA_TEST_EQ(p.choose_solo_verify_width(8191, 8), 8);
 
@@ -1060,7 +1060,7 @@ void test_batch_scale_caps_32_64_slots() {
     SEPPIA_TEST_EQ(plan64.verify_bucket_rows, 128);
     SEPPIA_TEST_EQ(plan64.total_rows, 128);
 
-    MleDepthController mle{};
+    MleDepthEstimator mle{};
     for (int i = 0; i < 16; ++i) mle.observe(8, 8);
     SEPPIA_TEST_CHECK(mle.choose_depth(16, 32, 131072, false) >= 2);
 

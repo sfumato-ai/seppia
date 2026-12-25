@@ -98,8 +98,8 @@ model::ElasticVmmResult run_qwen35_elastic_kv(State& state, Weights& weights,
         .log_prefix = "qwen35",
         .before_remap = std::move(before_remap),
     };
-    return is_grow ? model::ElasticVmmController::grow(ctx, target_pages)
-                   : model::ElasticVmmController::shrink(ctx, target_pages);
+    return is_grow ? model::elastic_vmm_grow(ctx, target_pages)
+                   : model::elastic_vmm_shrink(ctx, target_pages);
 }
 
 void drain_prefill_tok_ring(State& st) {
@@ -234,7 +234,7 @@ void Qwen35Runtime::allocate_gdn_stash(int max_rows) {
     }
     const std::size_t desc_b =
         static_cast<std::size_t>(std::max(1, state_->num_gdn)) *
-        sizeof(kernels::gdn::CommitLayerDesc);
+        sizeof(kernels::gdn::CommitLayerArgs);
     const std::size_t desc_off0 = model::bump_offset(sb, desc_b, k_align);
     const std::size_t desc_off1 = model::bump_offset(sb, desc_b, k_align);
 
@@ -257,9 +257,9 @@ void Qwen35Runtime::allocate_gdn_stash(int max_rows) {
         }
     }
     state_->dev_gdn_commit_descs[0] =
-        reinterpret_cast<kernels::gdn::CommitLayerDesc*>(base + desc_off0);
+        reinterpret_cast<kernels::gdn::CommitLayerArgs*>(base + desc_off0);
     state_->dev_gdn_commit_descs[1] =
-        reinterpret_cast<kernels::gdn::CommitLayerDesc*>(base + desc_off1);
+        reinterpret_cast<kernels::gdn::CommitLayerArgs*>(base + desc_off1);
     state_->gdn_stash_max_rows = max_rows;
 
     state_->seal_kv_stash.assign(static_cast<std::size_t>(state_->num_full), nullptr);
@@ -291,13 +291,13 @@ void Qwen35Runtime::upload_gdn_commit_descs(Stream stream) {
 
     for (int bank = 0; bank < 2; ++bank) {
         const auto bu = static_cast<std::size_t>(bank);
-        std::vector<kernels::gdn::CommitLayerDesc> descs(static_cast<std::size_t>(state_->num_gdn));
+        std::vector<kernels::gdn::CommitLayerArgs> descs(static_cast<std::size_t>(state_->num_gdn));
         for (int il = 0; il < model_.num_layers; ++il) {
             if (is_full_layer(il, full_iv)) continue;
             const int g = gdn_layer_slot(il, full_iv);
             const auto gi = static_cast<std::size_t>(g);
             const GdnWeights& gw = weights_->layers[static_cast<std::size_t>(il)].gdn;
-            descs[gi] = kernels::gdn::CommitLayerDesc{
+            descs[gi] = kernels::gdn::CommitLayerArgs{
                 .qkv_conv = state_->gdn_qkv_conv_stash[bu][gi],
                 .conv_in = state_->gdn_conv_in_stash[bu][gi],
                 .a = state_->gdn_a_stash[bu][gi],
@@ -315,7 +315,7 @@ void Qwen35Runtime::upload_gdn_commit_descs(Stream stream) {
             state_->pending_gdn.head_map = gw.head_map;
         }
         CUDA_CHECK(cudaMemcpyAsync(state_->dev_gdn_commit_descs[bu], descs.data(),
-                                   descs.size() * sizeof(kernels::gdn::CommitLayerDesc),
+                                   descs.size() * sizeof(kernels::gdn::CommitLayerArgs),
                                    cudaMemcpyHostToDevice, stream));
     }
     cuda::sync_setup(stream);

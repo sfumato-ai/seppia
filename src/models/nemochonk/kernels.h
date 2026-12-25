@@ -32,7 +32,7 @@ struct GdpShape {
 static_assert(std::is_trivially_copyable_v<GdpShape>);
 static_assert(!std::is_polymorphic_v<GdpShape>);
 
-struct GdpCommitLayerDesc {
+struct GdpCommitLayerArgs {
     const void* a_stash = nullptr;
     const void* b_stash = nullptr;
     const void* conv_in_stash = nullptr;
@@ -46,8 +46,8 @@ struct GdpCommitLayerDesc {
     int a_stride = 0;
     int b_stride = 0;
 };
-static_assert(std::is_trivially_copyable_v<GdpCommitLayerDesc>);
-static_assert(!std::is_polymorphic_v<GdpCommitLayerDesc>);
+static_assert(std::is_trivially_copyable_v<GdpCommitLayerArgs>);
+static_assert(!std::is_polymorphic_v<GdpCommitLayerArgs>);
 
 struct WideResOutSpec {
     const float* read_w3 = nullptr;
@@ -134,11 +134,11 @@ void gdp_decode_slots(const void* qkv_bf16, const void* a_bf16, const void* b_bf
                       int bucket_slots, void* out_bf16, const GdpShape& shape, bool update_state,
                       Stream stream, bool enable_pdl = false);
 
-void gdp_commit_all_layers(const GdpCommitLayerDesc* descs_dev, int num_layers,
+void gdp_commit_all_layers(const GdpCommitLayerArgs* descs_dev, int num_layers,
                            const kernels::TreeCommit* commit_dev, const GdpShape& shape,
                            Stream stream);
 
-void gdp_commit_slots_all_layers(const GdpCommitLayerDesc* descs_dev, int num_layers,
+void gdp_commit_slots_all_layers(const GdpCommitLayerArgs* descs_dev, int num_layers,
                                  const kernels::SlotInput* slots_dev,
                                  const int32_t* slot_accepted_dev,
                                  const kernels::SlotTreeCommit* slot_commits_dev, int bucket_slots,

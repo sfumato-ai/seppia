@@ -30,7 +30,7 @@ constexpr double k_spec_accept_ema_alpha = 0.25;
 constexpr double k_spec_rate_ema_alpha = 0.25;
 constexpr double k_spec_depth_floor_accept = 0.35;
 
-SpecPolicyConfig sanitize_spec_policy_config(SpecPolicyConfig cfg) noexcept {
+SpecGateConfig sanitize_spec_policy_config(SpecGateConfig cfg) noexcept {
     cfg.min_warm_rounds = std::max(1, cfg.min_warm_rounds);
     cfg.plain_probe_rounds = std::max(0, cfg.plain_probe_rounds);
     cfg.confirm_spec_rounds = std::max(1, cfg.confirm_spec_rounds);
@@ -62,13 +62,13 @@ SpecPolicyConfig sanitize_spec_policy_config(SpecPolicyConfig cfg) noexcept {
     return cfg;
 }
 
-constexpr std::array<double, DraftPolicy::k_batch_tree_slots> k_tree_accept_prior = {
+constexpr std::array<double, DraftCostModel::k_batch_tree_slots> k_tree_accept_prior = {
     1.50, 1.78, 1.98, 2.08, 2.15};
 
-constexpr std::array<float, DraftPolicy::k_chance_bins - 1> k_chance_edges = {
+constexpr std::array<float, DraftCostModel::k_chance_bins - 1> k_chance_edges = {
     0.30f, 0.50f, 0.70f, 0.80f, 0.90f, 0.95f, 0.98f, 0.995f};
 
-constexpr std::array<double, DraftPolicy::k_chance_bins> k_chance_bin_priors = {
+constexpr std::array<double, DraftCostModel::k_chance_bins> k_chance_bin_priors = {
     0.15, 0.40, 0.60, 0.75, 0.85, 0.925, 0.965, 0.9875, 0.9975};
 
 struct StepCandidate {
@@ -78,7 +78,7 @@ struct StepCandidate {
 };
 
 void build_prior_shape(bool has_offloaded_experts,
-                       std::array<double, DraftPolicy::k_max_rows + 1>& shape) noexcept {
+                       std::array<double, DraftCostModel::k_max_rows + 1>& shape) noexcept {
     constexpr double k_unhit_prob = 248.0 / 256.0;
     constexpr double k_one_hit = 1.0 - k_unhit_prob;
     const double expert_slope = has_offloaded_experts ? 0.12 : 0.035;
@@ -86,7 +86,7 @@ void build_prior_shape(bool has_offloaded_experts,
     shape[0] = 0.0;
     shape[1] = 1.0;
     double unhit_pow = k_unhit_prob;
-    for (int rows = 2; rows <= DraftPolicy::k_max_rows; ++rows) {
+    for (int rows = 2; rows <= DraftCostModel::k_max_rows; ++rows) {
         unhit_pow *= k_unhit_prob;
         const double unique_mult = (1.0 - unhit_pow) / k_one_hit;
         shape[static_cast<std::size_t>(rows)] =
@@ -96,7 +96,7 @@ void build_prior_shape(bool has_offloaded_experts,
 
 BatchWindowPlan plan_batch_window_online(std::span<const SlotDraftCandidate> slots, int active_slots,
                                          int row_cap, int min_bucket_rows,
-                                         const DraftPolicy& policy) noexcept {
+                                         const DraftCostModel& policy) noexcept {
     BatchWindowPlan out{};
     out.total_rows = active_slots;
 
@@ -225,18 +225,18 @@ BatchWindowPlan plan_batch_window_online(std::span<const SlotDraftCandidate> slo
 
 }  // namespace
 
-DraftPolicy::DraftPolicy(bool has_offloaded_experts) noexcept {
+DraftCostModel::DraftCostModel(bool has_offloaded_experts) noexcept {
     configure(has_offloaded_experts);
 }
 
-void DraftPolicy::configure(bool has_offloaded_experts) noexcept {
+void DraftCostModel::configure(bool has_offloaded_experts) noexcept {
     has_offloaded_experts_ = has_offloaded_experts;
     is_configured_ = true;
     build_prior_shape(has_offloaded_experts_, prior_shape_);
     reset();
 }
 
-void DraftPolicy::reset() noexcept {
+void DraftCostModel::reset() noexcept {
     scale_ms_ = 0.0;
     spill_miss_rate_ = 0.0f;
     round_count_ = 0;
@@ -253,7 +253,7 @@ void DraftPolicy::reset() noexcept {
     batch_plain_cooldown_rounds_ = 0;
 }
 
-int DraftPolicy::chance_bin(float prob) noexcept {
+int DraftCostModel::chance_bin(float prob) noexcept {
     int bin = 0;
     while (bin < k_chance_bins - 1 && prob >= k_chance_edges[static_cast<std::size_t>(bin)]) {
         ++bin;
@@ -261,7 +261,7 @@ int DraftPolicy::chance_bin(float prob) noexcept {
     return bin;
 }
 
-double DraftPolicy::chain_chance_rate(int depth, float prob) const noexcept {
+double DraftCostModel::chain_chance_rate(int depth, float prob) const noexcept {
     const float clamped_f = std::isfinite(prob) ? std::clamp(prob, 0.0f, 1.0f) : 0.0f;
     const std::size_t bucket = (depth > 0) ? 1u : 0u;
     const auto bi = static_cast<std::size_t>(chance_bin(clamped_f));
@@ -269,7 +269,7 @@ double DraftPolicy::chain_chance_rate(int depth, float prob) const noexcept {
            (chance_trials_[bucket][bi] + k_chance_prior_trials);
 }
 
-double DraftPolicy::best_chained_rate() const noexcept {
+double DraftCostModel::best_chained_rate() const noexcept {
     double total_trials = 0.0;
     double best_obs = 0.0;
     for (int b = 0; b < k_chance_bins; ++b) {
@@ -288,18 +288,18 @@ double DraftPolicy::best_chained_rate() const noexcept {
     return (total_trials * best_obs + prior_weight * prior_rate) / (total_trials + prior_weight);
 }
 
-bool DraftPolicy::is_recent(int rows) const noexcept {
+bool DraftCostModel::is_recent(int rows) const noexcept {
     const auto idx = static_cast<std::size_t>(std::clamp(rows, 1, k_max_rows));
     return base_samples_[idx] > 0.0 && (round_count_ - seen_round_[idx]) <= k_stale_rounds;
 }
 
-bool DraftPolicy::is_unmeasured(int rows) const noexcept {
+bool DraftCostModel::is_unmeasured(int rows) const noexcept {
     const auto idx = static_cast<std::size_t>(std::clamp(rows, 1, k_max_rows));
     return base_samples_[idx] < (k_base_prior_samples + static_cast<double>(k_probe_rounds)) ||
            !is_recent(rows);
 }
 
-double DraftPolicy::scaled_prior_shape(int rows) const noexcept {
+double DraftCostModel::scaled_prior_shape(int rows) const noexcept {
     const int clamped = std::clamp(rows, 1, k_max_rows);
     const double base = prior_shape_[static_cast<std::size_t>(clamped)];
     if (clamped <= 1 || spill_miss_rate_ <= 0.0f) return base;
@@ -307,7 +307,7 @@ double DraftPolicy::scaled_prior_shape(int rows) const noexcept {
                              static_cast<double>(clamped - 1));
 }
 
-double DraftPolicy::base_cost_from(int rows, bool recent_only) const noexcept {
+double DraftCostModel::base_cost_from(int rows, bool recent_only) const noexcept {
     int lo = 0;
     int hi = 0;
     int below = 0;
@@ -346,7 +346,7 @@ double DraftPolicy::base_cost_from(int rows, bool recent_only) const noexcept {
     return -1.0;
 }
 
-double DraftPolicy::base_cost(int rows) const noexcept {
+double DraftCostModel::base_cost(int rows) const noexcept {
     const int clamped = std::clamp(rows, 1, k_max_rows);
     const auto idx = static_cast<std::size_t>(clamped);
     if (is_recent(clamped)) return base_cost_[idx];
@@ -357,13 +357,13 @@ double DraftPolicy::base_cost(int rows) const noexcept {
     return scaled_prior_shape(clamped);
 }
 
-double DraftPolicy::cost_ms(int rows) const noexcept {
+double DraftCostModel::cost_ms(int rows) const noexcept {
     const int clamped = std::clamp(rows, 1, k_max_rows);
     const double scale = scale_ms_ > 0.0 ? scale_ms_ : 1.0;
     return std::max(1e-6, scale * base_cost(clamped));
 }
 
-int DraftPolicy::choose_solo_tree_rows(float exp_tokens_5, float exp_tokens_8,
+int DraftCostModel::choose_solo_tree_rows(float exp_tokens_5, float exp_tokens_8,
                                        bool deterministic) const noexcept {
     if (exp_tokens_5 <= 0.0f || exp_tokens_8 <= 0.0f) return k_full_tree_rows;
     const double e5 = static_cast<double>(exp_tokens_5);
@@ -384,7 +384,7 @@ int DraftPolicy::choose_solo_tree_rows(float exp_tokens_5, float exp_tokens_8,
     return (e5 * c8 > e8 * c5 * k_evict_hysteresis) ? k_evict_tree_rows : k_full_tree_rows;
 }
 
-int DraftPolicy::choose_solo_verify_width(int pos_tokens, int max_verify_nodes,
+int DraftCostModel::choose_solo_verify_width(int pos_tokens, int max_verify_nodes,
                                           std::span<const float> step_probs, float exp_tokens_5,
                                           float exp_tokens_8) const noexcept {
     const int cap = std::clamp(max_verify_nodes, 1, k_max_rows);
@@ -434,7 +434,7 @@ int DraftPolicy::choose_solo_verify_width(int pos_tokens, int max_verify_nodes,
     return best_width;
 }
 
-int DraftPolicy::choose_batch_tree_nodes(int active_slots, int max_nodes,
+int DraftCostModel::choose_batch_tree_nodes(int active_slots, int max_nodes,
                                          bool deterministic) const noexcept {
     if (!deterministic && is_batch_spec_paused()) return 0;
     const int cap = std::min(max_nodes, k_max_batch_tree_nodes);
@@ -515,7 +515,7 @@ int DraftPolicy::choose_batch_tree_nodes(int active_slots, int max_nodes,
     return best_k;
 }
 
-bool DraftPolicy::should_try_solo_cascade(float depth7_prob, float exp_tokens_8,
+bool DraftCostModel::should_try_solo_cascade(float depth7_prob, float exp_tokens_8,
                                           bool deterministic) const noexcept {
     if (depth7_prob < k_cascade_min_depth7_prob || exp_tokens_8 <= 1.0f) {
         return false;
@@ -532,7 +532,7 @@ bool DraftPolicy::should_try_solo_cascade(float depth7_prob, float exp_tokens_8,
     return optimistic_e16 * c8 > e8 * c16_total;
 }
 
-bool DraftPolicy::should_commit_solo_cascade(float exp_tokens_8, float exp_tokens_cascade,
+bool DraftCostModel::should_commit_solo_cascade(float exp_tokens_8, float exp_tokens_cascade,
                                              int cascade_bucket_rows,
                                              bool deterministic) const noexcept {
     if (exp_tokens_cascade <= exp_tokens_8 + 0.5f) return false;
@@ -546,7 +546,7 @@ bool DraftPolicy::should_commit_solo_cascade(float exp_tokens_8, float exp_token
            static_cast<double>(exp_tokens_8) * cb;
 }
 
-bool DraftPolicy::should_continue_chain(int cur_depth, int max_depth, int cur_verify_rows,
+bool DraftCostModel::should_continue_chain(int cur_depth, int max_depth, int cur_verify_rows,
                                         int next_verify_rows, double exp_tokens, double run_prob,
                                         double spent_draft_ms, bool deterministic) const noexcept {
     if (cur_depth <= 0 || cur_depth >= max_depth || !std::isfinite(exp_tokens) ||
@@ -574,7 +574,7 @@ bool DraftPolicy::should_continue_chain(int cur_depth, int max_depth, int cur_ve
     return r_next > r_cur * 1.01;
 }
 
-void DraftPolicy::observe_cost(int rows, double round_ms) noexcept {
+void DraftCostModel::observe_cost(int rows, double round_ms) noexcept {
     if (!std::isfinite(round_ms) || round_ms <= 0.0) return;
     const int clamped = std::clamp(rows, 1, k_max_rows);
     const auto idx = static_cast<std::size_t>(clamped);
@@ -600,7 +600,7 @@ void DraftPolicy::observe_cost(int rows, double round_ms) noexcept {
     seen_round_[idx] = round_count_;
 }
 
-void DraftPolicy::observe_chain(std::span<const float> step_probs, int accepted_drafts,
+void DraftCostModel::observe_chain(std::span<const float> step_probs, int accepted_drafts,
                                 double draft_step_ms) noexcept {
     const int n = static_cast<int>(step_probs.size());
     if (n <= 0) return;
@@ -624,7 +624,7 @@ void DraftPolicy::observe_chain(std::span<const float> step_probs, int accepted_
     }
 }
 
-void DraftPolicy::observe_batch_tree_accept(int tree_nodes,
+void DraftCostModel::observe_batch_tree_accept(int tree_nodes,
                                             double mean_accepted_drafts_per_slot) noexcept {
     if (tree_nodes < k_min_batch_tree_nodes || tree_nodes > k_max_batch_tree_nodes ||
         !std::isfinite(mean_accepted_drafts_per_slot)) {
@@ -640,7 +640,7 @@ void DraftPolicy::observe_batch_tree_accept(int tree_nodes,
     tree_accept_samples_[ti] = samples + 1.0;
 }
 
-void DraftPolicy::observe_batch_spec_round(int active_slots, int committed_tokens,
+void DraftCostModel::observe_batch_spec_round(int active_slots, int committed_tokens,
                                            double round_ms) noexcept {
     if (active_slots < 2 || committed_tokens < active_slots || !std::isfinite(round_ms) ||
         round_ms <= 0.0) {
@@ -660,14 +660,14 @@ void DraftPolicy::observe_batch_spec_round(int active_slots, int committed_token
     }
 }
 
-void DraftPolicy::observe_batch_plain_round(int active_slots, double round_ms) noexcept {
+void DraftCostModel::observe_batch_plain_round(int active_slots, double round_ms) noexcept {
     if (active_slots >= 1 && std::isfinite(round_ms) && round_ms > 0.0) {
         observe_cost(active_slots, round_ms);
     }
     if (batch_plain_cooldown_rounds_ > 0) --batch_plain_cooldown_rounds_;
 }
 
-void DraftPolicy::observe_spill_miss_rate(float miss_frac_ema) noexcept {
+void DraftCostModel::observe_spill_miss_rate(float miss_frac_ema) noexcept {
     if (!std::isfinite(miss_frac_ema) || miss_frac_ema <= 0.0f) {
         spill_miss_rate_ = 0.0f;
         return;
@@ -677,7 +677,7 @@ void DraftPolicy::observe_spill_miss_rate(float miss_frac_ema) noexcept {
 
 BatchWindowPlan plan_batch_window(std::span<const SlotDraftCandidate> slots, int max_verify_rows,
                                   bool has_offloaded_experts, float min_cum_prob, int max_slots,
-                                  const DraftPolicy* policy) noexcept {
+                                  const DraftCostModel* policy) noexcept {
     BatchWindowPlan out{};
     const int active_slots = std::min(static_cast<int>(slots.size()), models::k_max_active_slots);
     out.total_rows = active_slots;
@@ -764,14 +764,14 @@ BatchWindowPlan plan_batch_window(std::span<const SlotDraftCandidate> slots, int
     return out;
 }
 
-SpecPolicy::SpecPolicy(SpecPolicyConfig cfg) noexcept { configure(cfg); }
+SpecGate::SpecGate(SpecGateConfig cfg) noexcept { configure(cfg); }
 
-void SpecPolicy::configure(SpecPolicyConfig cfg) noexcept {
+void SpecGate::configure(SpecGateConfig cfg) noexcept {
     cfg_ = sanitize_spec_policy_config(cfg);
     reset_request();
 }
 
-void SpecPolicy::clear_request_state() noexcept {
+void SpecGate::clear_request_state() noexcept {
     mode_ = SpecGateMode::active;
     spec_rounds_ = 0;
     low_accept_streak_ = 0;
@@ -787,12 +787,12 @@ void SpecPolicy::clear_request_state() noexcept {
     confirm_ms_ = 0.0;
 }
 
-void SpecPolicy::reset_request() noexcept {
+void SpecGate::reset_request() noexcept {
     clear_request_state();
     plain_tok_s_ = 0.0;
 }
 
-void SpecPolicy::renew_lone_request(double anchor_plain_tok_s) noexcept {
+void SpecGate::renew_lone_request(double anchor_plain_tok_s) noexcept {
     const double preserved_plain =
         (std::isfinite(anchor_plain_tok_s) && anchor_plain_tok_s > 0.0) ? anchor_plain_tok_s
                                                                         : plain_tok_s_;
@@ -800,7 +800,7 @@ void SpecPolicy::renew_lone_request(double anchor_plain_tok_s) noexcept {
     plain_tok_s_ = (std::isfinite(preserved_plain) && preserved_plain > 0.0) ? preserved_plain : 0.0;
 }
 
-void SpecPolicy::observe_spill_miss_rate(float miss_frac_ema) noexcept {
+void SpecGate::observe_spill_miss_rate(float miss_frac_ema) noexcept {
     if (!std::isfinite(miss_frac_ema) || miss_frac_ema <= 0.0f) {
         spill_miss_rate_ = 0.0f;
         return;
@@ -808,7 +808,7 @@ void SpecPolicy::observe_spill_miss_rate(float miss_frac_ema) noexcept {
     spill_miss_rate_ = std::min(miss_frac_ema, 1.0f);
 }
 
-void SpecPolicy::observe_spec_round(int proposed_draft_tokens, int accepted_draft_tokens,
+void SpecGate::observe_spec_round(int proposed_draft_tokens, int accepted_draft_tokens,
                                     double round_ms) noexcept {
     if (proposed_draft_tokens <= 0) return;
     const int accepted = std::clamp(accepted_draft_tokens, 0, proposed_draft_tokens);
@@ -848,7 +848,7 @@ void SpecPolicy::observe_spec_round(int proposed_draft_tokens, int accepted_draf
     }
 }
 
-void SpecPolicy::evaluate_active_gate() noexcept {
+void SpecGate::evaluate_active_gate() noexcept {
     if (spec_rounds_ < cfg_.min_warm_rounds) return;
 
     if (accept_ema_tokens_ < cfg_.min_accept_tokens &&
@@ -883,7 +883,7 @@ void SpecPolicy::evaluate_active_gate() noexcept {
     }
 }
 
-void SpecPolicy::finish_confirm_window() noexcept {
+void SpecGate::finish_confirm_window() noexcept {
     if (confirm_ms_ > 0.0 && confirm_tokens_ > 0.0) {
         const double fresh_spec_tok_s = confirm_tokens_ * 1000.0 / confirm_ms_;
         spec_tok_s_ = fresh_spec_tok_s;
@@ -897,7 +897,7 @@ void SpecPolicy::finish_confirm_window() noexcept {
     rounds_since_probe_ = 0;
 }
 
-void SpecPolicy::observe_plain_round(int emitted_tokens, double round_ms) noexcept {
+void SpecGate::observe_plain_round(int emitted_tokens, double round_ms) noexcept {
     const int tokens = std::max(1, emitted_tokens);
     const bool has_timing = std::isfinite(round_ms) && round_ms > 0.0;
 
@@ -929,7 +929,7 @@ void SpecPolicy::observe_plain_round(int emitted_tokens, double round_ms) noexce
     }
 }
 
-void SpecPolicy::finish_plain_probe() noexcept {
+void SpecGate::finish_plain_probe() noexcept {
     if (probe_ms_ <= 0.0 || probe_tokens_ <= 0.0) {
         mode_ = SpecGateMode::active;
         rounds_since_probe_ = 0;
@@ -960,7 +960,7 @@ void SpecPolicy::finish_plain_probe() noexcept {
     }
 }
 
-bool SpecPolicy::should_early_stop(float step_prob, float cumulative_prob) const noexcept {
+bool SpecGate::should_early_stop(float step_prob, float cumulative_prob) const noexcept {
     if (!has_confidence_early_stop()) return false;
     if (cfg_.min_confidence > 0.0f &&
         (!std::isfinite(step_prob) || step_prob < cfg_.min_confidence)) {
@@ -973,7 +973,7 @@ bool SpecPolicy::should_early_stop(float step_prob, float cumulative_prob) const
     return false;
 }
 
-int SpecPolicy::trim_draft_by_confidence(std::span<const float> step_probs,
+int SpecGate::trim_draft_by_confidence(std::span<const float> step_probs,
                                          int max_draft_tokens) const noexcept {
     const int limit = std::min(static_cast<int>(step_probs.size()), std::max(0, max_draft_tokens));
     if (limit <= 0 || !has_confidence_early_stop()) return limit;
@@ -990,7 +990,7 @@ int SpecPolicy::trim_draft_by_confidence(std::span<const float> step_probs,
     return kept;
 }
 
-int SpecPolicy::choose_draft_depth(int max_draft_tokens, bool max_tokens_explicit) const noexcept {
+int SpecGate::choose_draft_depth(int max_draft_tokens, bool max_tokens_explicit) const noexcept {
     if (max_draft_tokens <= 0 || !should_speculate()) return 0;
     if (max_tokens_explicit) return max_draft_tokens;
 
@@ -1014,13 +1014,13 @@ int SpecPolicy::choose_draft_depth(int max_draft_tokens, bool max_tokens_explici
     return std::max(1, depth);
 }
 
-BatchSpecGate::BatchSpecGate(SpecPolicyConfig cfg) noexcept { configure(cfg); }
+BatchSpecGate::BatchSpecGate(SpecGateConfig cfg) noexcept { configure(cfg); }
 
 std::size_t BatchSpecGate::slot_index(int32_t slot_id) noexcept {
     return static_cast<std::size_t>(std::clamp(slot_id, 0, models::k_max_active_slots - 1));
 }
 
-void BatchSpecGate::configure(SpecPolicyConfig cfg) noexcept {
+void BatchSpecGate::configure(SpecGateConfig cfg) noexcept {
     cfg_ = sanitize_spec_policy_config(cfg);
     reset_all();
 }
@@ -1031,7 +1031,7 @@ void BatchSpecGate::reset_all() noexcept {
     lone_plain_anchor_tok_s_ = 0.0;
     spill_miss_rate_ = 0.0f;
     slot_req_ids_.fill(0);
-    for (SpecPolicy& policy : slots_) {
+    for (SpecGate& policy : slots_) {
         policy.configure(cfg_);
     }
 }
@@ -1067,7 +1067,7 @@ void BatchSpecGate::release_slot(int32_t slot_id) noexcept {
     slots_[idx].observe_spill_miss_rate(spill_miss_rate_);
 }
 
-SpecPolicy& BatchSpecGate::lone(int32_t slot_id, uint64_t request_id) noexcept {
+SpecGate& BatchSpecGate::lone(int32_t slot_id, uint64_t request_id) noexcept {
     const std::size_t idx = slot_index(slot_id);
     const int32_t clamped_slot = static_cast<int32_t>(idx);
     if (request_id != 0 && request_id != lone_req_id_) {
@@ -1086,14 +1086,14 @@ SpecPolicy& BatchSpecGate::lone(int32_t slot_id, uint64_t request_id) noexcept {
     return slots_[idx];
 }
 
-SpecPolicy& BatchSpecGate::slot(int32_t slot_id, uint64_t request_id) noexcept {
+SpecGate& BatchSpecGate::slot(int32_t slot_id, uint64_t request_id) noexcept {
     const std::size_t idx = slot_index(slot_id);
     const int32_t clamped_slot = static_cast<int32_t>(idx);
     bind_slot(clamped_slot, request_id);
     return slots_[idx];
 }
 
-const SpecPolicy& BatchSpecGate::slot_policy(int32_t slot_id) const noexcept {
+const SpecGate& BatchSpecGate::slot_policy(int32_t slot_id) const noexcept {
     return slots_[slot_index(slot_id)];
 }
 
@@ -1103,7 +1103,7 @@ void BatchSpecGate::observe_spill_miss_rate(float miss_frac_ema) noexcept {
     } else {
         spill_miss_rate_ = std::min(miss_frac_ema, 1.0f);
     }
-    for (SpecPolicy& policy : slots_) {
+    for (SpecGate& policy : slots_) {
         policy.observe_spill_miss_rate(spill_miss_rate_);
     }
 }

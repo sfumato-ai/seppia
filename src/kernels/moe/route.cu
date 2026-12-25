@@ -235,7 +235,7 @@ route_coop_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int 
                 }
                 if (e == experts - 1) *w.tiles_n = t0 + tc;
                 for (int i = 0; i * tr < running; ++i) {
-                    w.tiles[t0 + i] = TileDesc{e, o + i * tr, min(tr, running - i * tr), 0};
+                    w.tiles[t0 + i] = TileArgs{e, o + i * tr, min(tr, running - i * tr), 0};
                 }
                 for (int g = 0; g < g_n; ++g) w.pair_dst[g * experts + e] += o;
             }
@@ -372,7 +372,7 @@ route_smem_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int 
         const int c = sh_counts[tid];
         if (tid == experts - 1) *w.tiles_n = t0 + (c + tr - 1) / tr;
         for (int i = 0; i * tr < c; ++i) {
-            w.tiles[t0 + i] = TileDesc{tid, o + i * tr, min(tr, c - i * tr), 0};
+            w.tiles[t0 + i] = TileArgs{tid, o + i * tr, min(tr, c - i * tr), 0};
         }
     }
     __syncthreads();
@@ -424,7 +424,7 @@ route_generic_kernel(const int32_t* __restrict__ idx, int tokens, int experts, i
             const int c = w.counts[e];
             const int nt = c > 0 ? (c + tr - 1) / tr : 0;
             for (int i = 0; i < nt; ++i) {
-                w.tiles[tile_off + i] = TileDesc{e, pair_off + i * tr, min(tr, c - i * tr), 0};
+                w.tiles[tile_off + i] = TileArgs{e, pair_off + i * tr, min(tr, c - i * tr), 0};
             }
             w.counts[e] = pair_off;
             pair_off += c;

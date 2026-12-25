@@ -505,14 +505,14 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
     }
 
     {
-        MleDepthController mle{};
+        MleDepthEstimator mle{};
         mle.set_initial_depth(3);
         for (int i = 0; i < 12; ++i) mle.observe(6, 6);
         for (int64_t ctx : {int64_t{4096}, int64_t{131072}, int64_t{262144}, int64_t{700000},
                             int64_t{1048576}}) {
             const int d = mle.choose_depth(6, 1, ctx, false);
             std::ostringstream os;
-            os << "MleDepthController ctx=" << ctx << " returned depth=" << d << " (want >=4)";
+            os << "MleDepthEstimator ctx=" << ctx << " returned depth=" << d << " (want >=4)";
             b_mle_1m.record(d >= 4, os.str());
         }
     }

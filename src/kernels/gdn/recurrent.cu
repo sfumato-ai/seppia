@@ -959,7 +959,7 @@ conv1d_recurrent_deferred_norm_gated_128_g16_kernel(
     float* rec_state_io, const __nv_bfloat16* __restrict__ z, int z_stride,
     const float* __restrict__ norm_w, __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs,
     float2* __restrict__ q8_ds, int32_t* __restrict__ head_counters, int k_heads, int v_heads,
-    int v_per_k, int tokens, float eps, DeferredBanks banks, bool gate_silu) {
+    int v_per_k, int tokens, float eps, DeferredConvBufs banks, bool gate_silu) {
     using V = VecTraits<128>;
     using Vec = typename V::Vec;
     constexpr int k_head_dim = 128;
@@ -1213,7 +1213,7 @@ conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
     const float* __restrict__ norm_w, __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs,
     float2* __restrict__ q8_ds, int32_t* __restrict__ head_counters, int k_heads, int v_heads,
     int v_per_k, int tokens, float eps, const TreeSpec* __restrict__ tree_spec,
-    DeferredBanks banks, bool gate_silu) {
+    DeferredConvBufs banks, bool gate_silu) {
     using V = VecTraits<128>;
     using Vec = typename V::Vec;
     constexpr int k_head_dim = 128;
@@ -1488,7 +1488,7 @@ conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
 
 template <int k_head_dim, bool k_tiled_heads, bool k_evict_state>
 __global__ void __launch_bounds__(k_threads, 6)
-commit_rec_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int k_heads, int v_heads,
+commit_rec_all_layers_kernel(const CommitLayerArgs* __restrict__ layers, int k_heads, int v_heads,
                              int v_per_k, float eps, const TreeCommit* __restrict__ commit_dev,
                              int linear_count, const int32_t* __restrict__ linear_count_dev) {
     using V = VecTraits<k_head_dim>;
@@ -1503,7 +1503,7 @@ commit_rec_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int k_h
         return;
     }
 
-    const CommitLayerDesc desc = layers[blockIdx.z];
+    const CommitLayerArgs desc = layers[blockIdx.z];
     const int h = static_cast<int>(blockIdx.x);
     const int hk = detail::key_head_of<k_tiled_heads>(h, k_heads, v_per_k);
     const int tid = static_cast<int>(threadIdx.x);
@@ -2043,7 +2043,7 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
     const bool use_pdl = pdl_device_enabled();
 
     if (shape.head_dim == 128 && shape.conv_k == 4 && aligned && head_counters != nullptr) {
-        const DeferredBanks empty_banks{};
+        const DeferredConvBufs empty_banks{};
         const dim3 grid(static_cast<unsigned>(shape.v_heads),
                         static_cast<unsigned>(shape.head_dim / k_c16_cta_rows));
         if (tree_spec == nullptr) {
@@ -2104,7 +2104,7 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
     const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log, const float* dt_bias,
     bool a_is_neg_exp, float* rec_state, const __nv_bfloat16* z, int z_stride, const float* norm_w,
     __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters, int tokens,
-    const TreeSpec* tree_spec, const DeferredBanks& banks_in, cudaStream_t stream, int ba_stride) {
+    const TreeSpec* tree_spec, const DeferredConvBufs& banks_in, cudaStream_t stream, int ba_stride) {
     SEPPIA_CHECK(shape.k_heads > 0 && shape.v_heads > 0 && (shape.v_heads % shape.k_heads) == 0,
                  "gdn::conv1d_recurrent_deferred_norm_gated_q8(banks): invalid head counts");
     SEPPIA_CHECK(shape.head_dim == 128 && shape.conv_k == 4,
@@ -2124,7 +2124,7 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
     SEPPIA_CHECK(eff_z_stride >= shape.value_dim() && (eff_z_stride & 3) == 0,
                  "gdn::conv1d_recurrent_deferred_norm_gated_q8(banks): invalid z_stride");
 
-    DeferredBanks banks = banks_in;
+    DeferredConvBufs banks = banks_in;
     if (banks.qkv_stride <= 0) banks.qkv_stride = qkv_dim;
     if (banks.ba_stride <= 0) banks.ba_stride = shape.v_heads;
     const bool emit_q8 = (q8_qs != nullptr && q8_ds != nullptr);
@@ -2174,7 +2174,7 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
     return emit_q8;
 }
 
-void commit_rec_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
+void commit_rec_all_layers(const Shape& shape, const CommitLayerArgs* layers_dev, int num_layers,
                            const TreeCommit* commit_dev, int linear_count, cudaStream_t stream,
                            const int32_t* linear_count_dev) {
     SEPPIA_CHECK(num_layers >= 0 && shape.k_heads > 0 && shape.v_heads > 0 &&
@@ -2202,7 +2202,7 @@ void commit_rec_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev
         shape.head_dim == 128, shape.head_map == HeadMap::tiled, !shape.persist_state_l2);
 }
 
-void commit_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
+void commit_all_layers(const Shape& shape, const CommitLayerArgs* layers_dev, int num_layers,
                        const TreeCommit* commit_dev, int linear_count, cudaStream_t stream,
                        const int32_t* linear_count_dev) {
     commit_conv_all_layers(layers_dev, num_layers, shape.qkv_dim(), shape.conv_k, commit_dev,

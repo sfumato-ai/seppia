@@ -516,11 +516,11 @@ void test_verbatim_chat_template_and_prompt_metadata() {
     SEPPIA_TEST_EQ(dialect.required_stops[1], mg::k_eot_token);
     SEPPIA_TEST_CHECK(dialect.allow_bare_recipient_switch);
     SEPPIA_TEST_CHECK(dialect.inject_json_schema_in_system);
-    SEPPIA_TEST_EQ(dialect.effort_policy, text::EffortPolicy::four_tier_lmhx);
+    SEPPIA_TEST_EQ(dialect.effort_policy, text::EffortMode::four_tier_lmhx);
 
     const text::ChatFormat fmt = test::make_muse_glimmer_chat_format();
     SEPPIA_TEST_EQ(fmt.dialect().name, std::string_view("muse_glimmer"));
-    SEPPIA_TEST_EQ(fmt.dialect().effort_policy, text::EffortPolicy::four_tier_lmhx);
+    SEPPIA_TEST_EQ(fmt.dialect().effort_policy, text::EffortMode::four_tier_lmhx);
 
     const auto bos_id = fmt.tokenizer().bos_token_id();
     const auto eos_id = fmt.tokenizer().token_id("<|end_of_text|>");
@@ -1287,7 +1287,7 @@ void test_issue598_commentary_backtick_and_grammar() {
     }
 
     {
-        text::GrammarEngine engine(byte_fmt);
+        text::GrammarCache engine(byte_fmt);
         const text::Tokenizer& tok = byte_fmt.tokenizer();
         const std::string weather_xml =
             "<atem:function_calls>\n"

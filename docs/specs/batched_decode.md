@@ -322,7 +322,7 @@ virtual void unpack_pages(std::span<const int32_t> /*page_ids*/, int /*checkpoin
 
 ### 6.2 Thread-Safe Telemetry, HTTP Pool, Graceful Drain & Prometheus `/metrics`
 1. **Thread-Safe Telemetry (`src/core/perf.{h,cpp}`):** Ensure `perf::Gate` uses atomics / `notes_mu` (synced from `feat/tela-doctor-perf`, verified `cpu-tsan`-clean) and keep per-request metrics in a value-typed `RequestPerf` on each `Job` (`batch_max`, `batch_steps`, `batch_sum`, `kv_pages_peak`, `reused_tokens`, `cache_created_tokens`, `prefill_s`, `decode_s`, `ttft_s`, per-request notes like `kv_preempt`/`spec_bypass_batch`).
-2. **`GrammarEngine` Concurrency (`src/text/grammar.cpp`):** Audit upstream XGrammar `CompileGrammar` thread safety; initialize via `std::call_once` and release the global mutex around parallel compilation if reentrant.
+2. **`GrammarCache` Concurrency (`src/text/grammar.cpp`):** Audit upstream XGrammar `CompileGrammar` thread safety; initialize via `std::call_once` and release the global mutex around parallel compilation if reentrant.
 3. **`httplib::ThreadPool` & Keep-Alive Hardening (`src/serve/http.cpp`):** Replace hardcoded `ThreadPool(8, 1024)` with `ThreadPool(std::clamp(max_batch + max_queue + 16, 32, 256), 1024)`, plus `set_keep_alive_timeout(15)` and `set_read_timeout(30)`.
 4. **`ServerPhase` & Zero-Downtime `SIGTERM` Drain (`src/core/os/`, `src/serve/http.cpp`):**
    - `enum class ServerPhase : uint8_t { loading, ready, draining, stopped };` (signal registration quarantined in `src/core/os/` for Windows MSVC; outer `try/catch` wrapping every `std::thread`).

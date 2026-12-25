@@ -106,7 +106,7 @@ struct SlotVecTraits<64> {
 
 template <int k_conv>
 __global__ void __launch_bounds__(k_commit_conv_threads)
-commit_conv_all_layers_slots_kernel(const CommitLayerDesc* __restrict__ layers, int channels,
+commit_conv_all_layers_slots_kernel(const CommitLayerArgs* __restrict__ layers, int channels,
                                     const SlotInput* __restrict__ slots,
                                     const int32_t* __restrict__ slot_accepted,
                                     const SlotTreeCommit* __restrict__ slot_commits,
@@ -124,7 +124,7 @@ commit_conv_all_layers_slots_kernel(const CommitLayerDesc* __restrict__ layers, 
         return;
     }
 
-    const CommitLayerDesc desc = layers[layer_idx];
+    const CommitLayerArgs desc = layers[layer_idx];
     const int64_t ch = static_cast<int64_t>(channels);
     float* const conv_state =
         desc.conv_state + static_cast<int64_t>(s.slot_id) * desc.conv_slot_stride_elems;
@@ -162,7 +162,7 @@ commit_conv_all_layers_slots_kernel(const CommitLayerDesc* __restrict__ layers, 
 
 template <int k_head_dim, bool k_tiled_heads, bool k_evict_state>
 __global__ void __launch_bounds__(k_threads, 6)
-commit_rec_all_layers_slots_kernel(const CommitLayerDesc* __restrict__ layers, int k_heads,
+commit_rec_all_layers_slots_kernel(const CommitLayerArgs* __restrict__ layers, int k_heads,
                                    int v_per_k, float eps, const SlotInput* __restrict__ slots,
                                    const int32_t* __restrict__ slot_accepted,
                                    const SlotTreeCommit* __restrict__ slot_commits,
@@ -182,7 +182,7 @@ commit_rec_all_layers_slots_kernel(const CommitLayerDesc* __restrict__ layers, i
         return;
     }
 
-    const CommitLayerDesc desc = layers[layer_idx];
+    const CommitLayerArgs desc = layers[layer_idx];
     const int h = static_cast<int>(blockIdx.x);
     const int hk = detail::key_head_of<k_tiled_heads>(h, k_heads, v_per_k);
     const int tid = static_cast<int>(threadIdx.x);
@@ -304,7 +304,7 @@ commit_rec_all_layers_slots_kernel(const CommitLayerDesc* __restrict__ layers, i
 }  // namespace
 
 
-void commit_conv_all_layers_slots(const CommitLayerDesc* layers_dev, int num_layers, int channels,
+void commit_conv_all_layers_slots(const CommitLayerArgs* layers_dev, int num_layers, int channels,
                                   int conv_k, const SlotInput* slots_dev,
                                   const int32_t* slot_accepted_dev, int bucket_slots,
                                   cudaStream_t stream, const SlotTreeCommit* slot_commits_dev) {
@@ -337,7 +337,7 @@ void commit_conv_all_layers_slots(const CommitLayerDesc* layers_dev, int num_lay
     }
 }
 
-void commit_rec_all_layers_slots(const Shape& shape, const CommitLayerDesc* layers_dev,
+void commit_rec_all_layers_slots(const Shape& shape, const CommitLayerArgs* layers_dev,
                                  int num_layers, const SlotInput* slots_dev,
                                  const int32_t* slot_accepted_dev, int bucket_slots,
                                  cudaStream_t stream, const SlotTreeCommit* slot_commits_dev) {
@@ -366,7 +366,7 @@ void commit_rec_all_layers_slots(const Shape& shape, const CommitLayerDesc* laye
         shape.head_dim == 128, shape.head_map == HeadMap::tiled, evict);
 }
 
-void commit_all_layers_slots(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
+void commit_all_layers_slots(const Shape& shape, const CommitLayerArgs* layers_dev, int num_layers,
                              const SlotInput* slots_dev, const int32_t* slot_accepted_dev,
                              int bucket_slots, cudaStream_t stream,
                              const SlotTreeCommit* slot_commits_dev) {

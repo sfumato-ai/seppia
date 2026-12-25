@@ -209,7 +209,7 @@ wgemm_int8_kernel(const Wgemm8BitArgs<int8_t> g) {
     const int blk = static_cast<int>(blockIdx.x);
     const int tile_idx = blk / ntiles_n;
     if (tile_idx >= *g.w.tiles_n) return;
-    const TileDesc tile = g.w.tiles[tile_idx];
+    const TileArgs tile = g.w.tiles[tile_idx];
     const int e = tile.expert;
     const int pb = tile.pair_begin;
     const int n = tile.pairs;
@@ -554,7 +554,7 @@ template <int kH, int kI, WgemmMode k_mode, bool k_softcap, bool k_split = false
 void run_wgemm_int8(const void* codes, const void* scales, const float* factors,
                     ExpertFormat fmt, GateUpLayout layout, const int8_t* a_i8,
                     const float* a_scales, int tokens, const RouteWork& work, uint16_t* out_bf16,
-                    const LaunchPolicy& policy, cudaStream_t stream, const char* tag) {
+                    const LaunchConfig& policy, cudaStream_t stream, const char* tag) {
     constexpr int k_k = k_mode == WgemmMode::up ? kH : kI;
     const int k_val = k_k > 0 ? k_k : (k_mode == WgemmMode::up ? work.shape.hidden : work.shape.inter);
     SEPPIA_CHECK(tokens >= 0, tag);
@@ -641,7 +641,7 @@ void launch_quantize_8bit(bool is_fp8, const uint16_t* x_bf16, int rows, int col
 }  // namespace detail
 
 bool wgemm_int8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
-                          const LaunchPolicy& policy, const Shape& shape) noexcept {
+                          const LaunchConfig& policy, const Shape& shape) noexcept {
     if (policy.cc < 80) return false;
     if (is_up && !is_supported_moe_act_layout(layout, shape.act)) return false;
     if (format != ExpertFormat::nvfp4 && format != ExpertFormat::mxfp8 &&
@@ -669,7 +669,7 @@ void quantize_int8(const uint16_t* x_bf16, int rows, int cols, int8_t* out_i8,
 
 void wgemm_gate_up_int8(const Expert& expert, const int8_t* x_i8, const float* x_scales,
                         int tokens, const RouteWork& work, uint16_t* act_bf16,
-                        const LaunchPolicy& policy, cudaStream_t stream) {
+                        const LaunchConfig& policy, cudaStream_t stream) {
     SEPPIA_CHECK(expert.w13_layout == ExpertLayout::row_major,
                  "moe::wgemm_gate_up_int8: unsupported expert layout");
     if (expert.gate_up == GateUpLayout::nongated) {
@@ -699,7 +699,7 @@ void wgemm_gate_up_int8(const Expert& expert, const int8_t* x_i8, const float* x
 
 void wgemm_down_int8(const Expert& expert, const int8_t* act_i8, const float* act_scales,
                      int tokens, const RouteWork& work, uint16_t* down_bf16,
-                     const LaunchPolicy& policy, cudaStream_t stream) {
+                     const LaunchConfig& policy, cudaStream_t stream) {
     SEPPIA_CHECK(expert.w2_layout == ExpertLayout::row_major,
                  "moe::wgemm_down_int8: unsupported expert layout");
     dispatch_wgemm_shape<WgemmMode::down>(work.shape, [&](auto h_c, auto i_c, auto soft_c) {

@@ -286,7 +286,7 @@ seppia_static_library(seppia_models_common_host
   src/models/common/dflash2/config.cpp
   src/models/common/elastic_vmm_host.cpp
   src/models/common/exl3_host.cpp
-  src/models/common/expert_tier_policy.cpp
+  src/models/common/expert_tier_plan.cpp
   src/models/common/host_table.cpp
   src/models/common/kv_resident_host.cpp
   src/models/common/logprob_math.cpp

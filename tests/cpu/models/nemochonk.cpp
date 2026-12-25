@@ -488,7 +488,7 @@ void test_names_and_probe() {
 
     const text::ChatDialect& dial = nc::chat_dialect();
     SEPPIA_TEST_EQ(dial.tool_framing, text::ToolFraming::control_token_json);
-    SEPPIA_TEST_EQ(dial.effort_policy, text::EffortPolicy::three_tier_lhm);
+    SEPPIA_TEST_EQ(dial.effort_policy, text::EffortMode::three_tier_lhm);
     SEPPIA_TEST_EQ(dial.think_open, std::string_view("[THINK]"));
     SEPPIA_TEST_EQ(dial.think_close, std::string_view("[/THINK]"));
     SEPPIA_TEST_EQ(dial.tool_open, std::string_view("[TOOL_CALLS]"));

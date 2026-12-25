@@ -66,7 +66,7 @@ struct LoopConfig {
     std::size_t vram_floor_bytes = 0;
     bool use_multi_slot_spec = true;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
-    draft::SpecPolicyConfig spec_policy{};
+    draft::SpecGateConfig spec_policy{};
     gpu::KvFormatFootprint kv_layout{};
     bool uses_kv_resident = false;
 };
@@ -301,7 +301,7 @@ class Loop {
                              uint64_t protected_id = 0, bool force_evict_unparked = false,
                              bool release_to_driver = false);
     void reclaim_kv_for_vision_scratch(std::span<const PromptImage> chunk_imgs);
-    KvEvictPolicy ensure_kv_capacity(int need_pages, uint64_t protected_id = 0);
+    KvEvictMode ensure_kv_capacity(int need_pages, uint64_t protected_id = 0);
     int effective_prefill_chunk_tokens() const noexcept;
     bool try_grow_kv_pages(int min_needed_pages, int preferred_pages);
     void restore_expert_cache(int mapped_pages);
@@ -470,7 +470,7 @@ class Loop {
     ClockFn clock_{};
 
     models::BatchSpec batch_spec_{};
-    draft::DraftPolicy batch_draft_policy_{};
+    draft::DraftCostModel batch_draft_policy_{};
     draft::BatchSpecGate spec_gate_{};
     std::chrono::steady_clock::time_point batch_prev_step_end_{};
     bool has_batch_prev_step_end_ = false;

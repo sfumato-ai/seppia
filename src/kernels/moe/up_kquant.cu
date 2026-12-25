@@ -631,7 +631,7 @@ moe_up_q8_multi_cpasync_kernel(const uint16_t* __restrict__ x, const int32_t* __
 template <int kH, int kI, int kExperts, ExpertFormat k_fmt, bool k_split, bool k_softcap,
           l2::Evict E>
 void launch_up_q8_multi_cpasync(const uint16_t* x_bf16, const int32_t* idx, const uint8_t* w,
-                                int m, const LaunchPolicy& policy, bool enable_pdl, uint16_t* out_bf16,
+                                int m, const LaunchConfig& policy, bool enable_pdl, uint16_t* out_bf16,
                                 cudaStream_t stream) {
     constexpr auto k_fn =
         moe_up_q8_multi_cpasync_kernel<kH, kI, kExperts, k_fmt, k_split, k_softcap, E>;
@@ -647,7 +647,7 @@ void launch_up_q8_multi_cpasync(const uint16_t* x_bf16, const int32_t* idx, cons
 }  // namespace
 
 void up_kquant(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-               uint16_t* out_bf16, const LaunchPolicy& policy, bool split, bool softcap,
+               uint16_t* out_bf16, const LaunchConfig& policy, bool split, bool softcap,
                bool evict_first, bool enable_pdl, cudaStream_t stream) {
     constexpr int k_h = 2048;
     constexpr int k_i = 512;

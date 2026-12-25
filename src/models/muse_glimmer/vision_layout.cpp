@@ -197,7 +197,7 @@ VisionWeightPlan plan_vision_weights(const checkpoint::Bundle& bundle, const Vis
             {p0 + "mlp.fc2.bias", p1 + "mlp.fc2.bias", gp + "ffn_down.bias"}, d, inter);
 
         Bump lb;
-        VisionLayerDesc& ld = out.layout.layers[static_cast<std::size_t>(l)];
+        VisionLayerOffsets& ld = out.layout.layers[static_cast<std::size_t>(l)];
         ld.ln1_w = vision_host::alloc_off(lb, static_cast<std::size_t>(d) * sizeof(float));
         ld.ln1_b = vision_host::alloc_off(lb, static_cast<std::size_t>(d) * sizeof(float));
         ld.ln2_w = vision_host::alloc_off(lb, static_cast<std::size_t>(d) * sizeof(float));

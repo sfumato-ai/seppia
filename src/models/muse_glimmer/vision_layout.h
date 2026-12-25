@@ -52,7 +52,7 @@ struct VisionLinearSlot {
 
 };
 
-struct VisionLayerDesc {
+struct VisionLayerOffsets {
     std::size_t ln1_w = 0;
     std::size_t ln1_b = 0;
     std::size_t ln2_w = 0;
@@ -75,7 +75,7 @@ struct VisionLayout : vision_host::TowerLayout {
     std::size_t ln_pre_w_off = 0;
     std::size_t ln_pre_b_off = 0;
 
-    std::vector<VisionLayerDesc> layers;
+    std::vector<VisionLayerOffsets> layers;
 
     std::size_t ln_post_w_off = 0;
     std::size_t ln_post_b_off = 0;

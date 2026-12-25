@@ -53,7 +53,7 @@ namespace seppia::models::qwen35 {
 inline constexpr int k_max_checkpoint_slots = models::k_max_checkpoint_slots;
 inline constexpr int k_qwen35_max_tree_nodes = 8;
 inline constexpr int k_max_total_slots = k_max_active_slots + k_max_checkpoint_slots;
-inline constexpr int k_evict_tree_m = draft::DraftPolicy::k_evict_tree_rows;
+inline constexpr int k_evict_tree_m = draft::DraftCostModel::k_evict_tree_rows;
 inline constexpr int k_step_graph_cache_cap = 256;
 inline constexpr std::array<uint8_t, 13> k_step_row_buckets = {
     1, 4, 8, 16, 20, 24, 32, 48, 64, 80, 96, 112, 128};
@@ -285,7 +285,7 @@ struct Weights {
     bool embed_on_host = false;
     std::vector<cuda::PinnedHost> moe_pinned;
     std::unique_ptr<SpillMoe> spill_moe;
-    model::MoeCacheBank moe_cache;
+    model::MoeCache moe_cache;
     int moe_host_layers = 0;
     weights::Dense embed{};
     const float* final_norm = nullptr;
@@ -371,7 +371,7 @@ struct State {
     std::array<std::vector<__nv_bfloat16*>, 2> gdn_conv_in_stash;
     std::array<std::vector<__nv_bfloat16*>, 2> gdn_a_stash;
     std::array<std::vector<__nv_bfloat16*>, 2> gdn_b_stash;
-    std::array<kernels::gdn::CommitLayerDesc*, 2> dev_gdn_commit_descs{nullptr, nullptr};
+    std::array<kernels::gdn::CommitLayerArgs*, 2> dev_gdn_commit_descs{nullptr, nullptr};
     PendingGdnState pending_gdn{};
 
     cuda::Arena fixed_arena;
@@ -580,7 +580,7 @@ class Qwen35Runtime final : public ModelRuntime {
     void bind_expert_dispatch(bool direct) override {
         step_graphs_.bind_experts(direct, stream_.get());
     }
-    model::MoeCacheBank* expert_cache() noexcept override {
+    model::MoeCache* expert_cache() noexcept override {
         return weights_ ? &weights_->moe_cache : nullptr;
     }
     ElasticCacheState elastic_cache_state() const noexcept override {
@@ -671,7 +671,7 @@ class Qwen35Runtime final : public ModelRuntime {
     bool graphs_enabled_ = true;
     int last_input_pos_ = 0;
     std::array<int32_t, k_max_step_rows> last_input_tokens_{};
-    draft::DraftPolicy solo_draft_policy_{};
+    draft::DraftCostModel solo_draft_policy_{};
     model::GraphCache<StepGraphKey, std::monostate, 2 * k_step_graph_cache_cap> step_graphs_;
 };
 

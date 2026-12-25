@@ -139,7 +139,7 @@ class StatsHistory {
     Json history_json(const Metrics* metrics = nullptr) const;
 
   private:
-    struct SseSubscriber {
+    struct SseClient {
         std::mutex mu;
         std::deque<std::string> frames;
         AsyncResponseHandle handle;
@@ -151,9 +151,9 @@ class StatsHistory {
     struct SseBroker {
         mutable std::mutex mu;
         bool closed = false;
-        std::vector<std::shared_ptr<SseSubscriber>> subscribers;
+        std::vector<std::shared_ptr<SseClient>> subscribers;
 
-        void remove(const std::shared_ptr<SseSubscriber>& sub) noexcept;
+        void remove(const std::shared_ptr<SseClient>& sub) noexcept;
     };
 
     void stop_sampler_locked() noexcept;

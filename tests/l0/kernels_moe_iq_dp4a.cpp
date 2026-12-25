@@ -123,7 +123,7 @@ void test_format(const GpuContext& ctx, weights::ExpertFormat fmt, weights::Gate
     shape.act = act;
     shape.act_clamp = act_clamp;
 
-    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
 
     for (int m : {1, 4}) {
         const int nslots = m * top_k;

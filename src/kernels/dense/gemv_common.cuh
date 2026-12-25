@@ -191,7 +191,7 @@ struct GemvEpi {
 };
 
 template <int M, bool Tree>
-struct ConvEpiBase {
+struct ConvEpiState {
     static constexpr int k_inputs = 1;
     static constexpr bool k_scatter = false;
     static constexpr bool k_allow_splitk = false;
@@ -288,8 +288,8 @@ struct ConvEpiBase {
     }
 };
 
-template <int M> using ConvEpi = ConvEpiBase<M, false>;
-template <int M> using ConvTreeEpi = ConvEpiBase<M, true>;
+template <int M> using ConvEpi = ConvEpiState<M, false>;
+template <int M> using ConvTreeEpi = ConvEpiState<M, true>;
 
 template <weights::DenseFormat Fmt>
 __device__ __forceinline__ float native_row_scale(const float* scales, std::size_t wrow) {

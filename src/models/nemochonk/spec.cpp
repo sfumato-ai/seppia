@@ -191,8 +191,8 @@ SpecStats NemochonkRuntime::run_spec_decode(
         mtp_drafter_->bind_policy(&solo_draft_policy_);
         mtp_drafter_->set_deterministic_policy(sampling.seed.has_value());
     }
-    draft::SpecPolicy* const spec_policy = hook != nullptr ? hook->spec_policy : nullptr;
-    draft::MleDepthController mle_depth{};
+    draft::SpecGate* const spec_policy = hook != nullptr ? hook->spec_policy : nullptr;
+    draft::MleDepthEstimator mle_depth{};
     if (mtp_drafter_ != nullptr) {
         mle_depth.set_initial_depth(mtp_drafter_->initial_steps());
     }

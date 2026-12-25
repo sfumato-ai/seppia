@@ -65,7 +65,7 @@ class GrammarAsyncWorker {
         ready,
     };
 
-    struct SlotBank {
+    struct SlotBuf {
         std::vector<uint32_t> words;
         uint64_t request_id = 0;
         int seq_tokens = -1;
@@ -78,7 +78,7 @@ class GrammarAsyncWorker {
     };
 
     struct SlotEntry {
-        std::array<SlotBank, 2> banks{};
+        std::array<SlotBuf, 2> banks{};
         uint8_t front_bank = 0;
         SlotJobState state = SlotJobState::idle;
         uint64_t generation = 0;

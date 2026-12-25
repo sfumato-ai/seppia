@@ -188,7 +188,7 @@ wgemm_mxfp8_120a_kernel(const WgemmMxArgs g) {
     const int blk = static_cast<int>(blockIdx.x);
     const int tile_idx = blk / ntiles_n;
     if (tile_idx >= *g.w.tiles_n) return;
-    const TileDesc* const tile_p = g.w.tiles + tile_idx;
+    const TileArgs* const tile_p = g.w.tiles + tile_idx;
     const int e = tile_p->expert;
     const int pb = tile_p->pair_begin;
     const int n = tile_p->pairs;
@@ -407,7 +407,7 @@ template <WgemmMode k_mode>
 void run_wgemm_mxfp8(const void* codes, const void* scales, ExpertFormat fmt, GateUpLayout layout,
                      ExpertLayout exp_layout, const uint8_t* a_codes, const uint8_t* a_scales,
                      int tokens, const RouteWork& work, uint16_t* out_bf16,
-                     const LaunchPolicy& policy, cudaStream_t stream, const char* tag) {
+                     const LaunchConfig& policy, cudaStream_t stream, const char* tag) {
     constexpr bool k_is_up = (k_mode == WgemmMode::up);
     SEPPIA_CHECK(tokens >= 0, tag);
     if (tokens == 0) return;
@@ -445,7 +445,7 @@ void run_wgemm_mxfp8(const void* codes, const void* scales, ExpertFormat fmt, Ga
 }  // namespace
 
 bool wgemm_mxfp8_120a_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
-                                const LaunchPolicy& policy, const Shape& shape) noexcept {
+                                const LaunchConfig& policy, const Shape& shape) noexcept {
     if (!policy.block_scaled_mma) return false;
     if (is_up && (layout == GateUpLayout::nongated || shape.act != MoeAct::swiglu)) return false;
     if (format != ExpertFormat::mxfp8 && format != ExpertFormat::mxfp8_block32 &&
@@ -482,7 +482,7 @@ void quantize_mxfp8(const uint16_t* x_bf16, int rows, int cols, uint8_t* out_cod
 
 void wgemm_gate_up_mxfp8_120a(const Expert& expert, const uint8_t* x_codes, const uint8_t* x_scales,
                               int tokens, const RouteWork& work, uint16_t* act_bf16,
-                              const LaunchPolicy& policy, cudaStream_t stream) {
+                              const LaunchConfig& policy, cudaStream_t stream) {
     run_wgemm_mxfp8<WgemmMode::up>(expert.w13, expert.w13_scale, expert.w13_format, expert.gate_up,
                                    expert.w13_layout, x_codes, x_scales, tokens, work, act_bf16,
                                    policy, stream,
@@ -491,7 +491,7 @@ void wgemm_gate_up_mxfp8_120a(const Expert& expert, const uint8_t* x_codes, cons
 
 void wgemm_down_mxfp8_120a(const Expert& expert, const uint8_t* act_codes,
                            const uint8_t* act_scales, int tokens, const RouteWork& work,
-                           uint16_t* down_bf16, const LaunchPolicy& policy, cudaStream_t stream) {
+                           uint16_t* down_bf16, const LaunchConfig& policy, cudaStream_t stream) {
     run_wgemm_mxfp8<WgemmMode::down>(expert.w2, expert.w2_scale, expert.w2_format,
                                      GateUpLayout::interleaved, expert.w2_layout, act_codes,
                                      act_scales, tokens, work, down_bf16, policy, stream,

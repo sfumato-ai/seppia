@@ -54,7 +54,7 @@ void validate_nvfp4_down(const uint16_t* act_bf16, int m, const int32_t* idx, co
 }
 
 void dispatch_up_with_wl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-                         uint16_t* out_bf16, const Nvfp4Worklist* wl, const LaunchPolicy& policy,
+                         uint16_t* out_bf16, const Nvfp4Worklist* wl, const LaunchConfig& policy,
                          const Shape& shape, cudaStream_t stream, const float2* delta_gu) {
 #ifdef SEPPIA_HAS_SM120A
     if (policy.block_scaled_mma) {
@@ -69,7 +69,7 @@ void dispatch_up_with_wl(const uint16_t* x_bf16, int m, const int32_t* idx, cons
 
 void dispatch_down_slots_with_wl(const uint16_t* act_bf16, int m, const int32_t* idx,
                                  const Nvfp4Worklist* wl, const float* wts, const Expert& expert,
-                                 float* slots_f32, const LaunchPolicy& policy, const Shape& shape,
+                                 float* slots_f32, const LaunchConfig& policy, const Shape& shape,
                                  cudaStream_t stream) {
 #ifdef SEPPIA_HAS_SM120A
     if (policy.block_scaled_mma) {
@@ -113,7 +113,7 @@ bool supports_nvfp4_bf16tc_decode(const Expert& expert, int m, const Shape& shap
 }
 
 void up_nvfp4_bf16tc(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-                     uint16_t* out_bf16, const Workspace* ws, const LaunchPolicy& policy,
+                     uint16_t* out_bf16, const Workspace* ws, const LaunchConfig& policy,
                      cudaStream_t stream, const Shape& shape, const float2* delta_gu) {
     validate_nvfp4_up(x_bf16, m, idx, expert, out_bf16, shape);
     const bool need_wl = (m > k_max_decode_m || shape.top_k > 8);
@@ -130,7 +130,7 @@ void up_nvfp4_bf16tc(const uint16_t* x_bf16, int m, const int32_t* idx, const Ex
 void down_nvfp4_bf16tc(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                        const Expert& expert, const float* conv_w, float* conv_state,
                        float* out_f32, float* conv_hist_f32, const uint64_t* tree_mask,
-                       const Workspace& ws, const LaunchPolicy& policy, cudaStream_t stream,
+                       const Workspace& ws, const LaunchConfig& policy, cudaStream_t stream,
                        const Shape& shape, const float* y_shared) {
     validate_nvfp4_down(act_bf16, m, idx, wts, expert, out_f32, shape,
                         "moe::down_nvfp4_bf16tc: invalid argument");
@@ -153,7 +153,7 @@ void down_nvfp4_bf16tc(const uint16_t* act_bf16, int m, const int32_t* idx, cons
 
 void down_nvfp4_bf16tc_slots(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                              const Expert& expert, float* slots_f32, const Workspace& ws,
-                             const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape) {
+                             const LaunchConfig& policy, cudaStream_t stream, const Shape& shape) {
     validate_nvfp4_down(act_bf16, m, idx, wts, expert, slots_f32, shape,
                         "moe::down_nvfp4_bf16tc_slots: invalid argument");
     const bool need_wl = (m > k_max_decode_m || shape.top_k > 8);
@@ -172,7 +172,7 @@ void down_nvfp4_bf16tc_slots(const uint16_t* act_bf16, int m, const int32_t* idx
 void down_nvfp4_bf16tc_residual(const uint16_t* act_bf16, int m, const int32_t* idx,
                                 const float* wts, const Expert& expert, float* dst_f32,
                                 const float* y_shared, const float* scale, const Workspace& ws,
-                                const LaunchPolicy& policy, cudaStream_t stream,
+                                const LaunchConfig& policy, cudaStream_t stream,
                                 const Shape& shape) {
     validate_nvfp4_down(act_bf16, m, idx, wts, expert, dst_f32, shape,
                         "moe::down_nvfp4_bf16tc_residual: invalid argument");
@@ -191,7 +191,7 @@ void down_nvfp4_bf16tc_residual(const uint16_t* act_bf16, int m, const int32_t* 
 void down_nvfp4_bf16tc_sigmoid_gate(const uint16_t* act_bf16, int m, const int32_t* idx,
                                     const float* wts, const Expert& expert, float* dst_f32,
                                     const float* y_shared, const float* gate, bool per_token_gate,
-                                    const Workspace& ws, const LaunchPolicy& policy,
+                                    const Workspace& ws, const LaunchConfig& policy,
                                     cudaStream_t stream, const Shape& shape) {
     validate_nvfp4_down(act_bf16, m, idx, wts, expert, dst_f32, shape,
                         "moe::down_nvfp4_bf16tc_sigmoid_gate: invalid argument");
@@ -211,7 +211,7 @@ void down_nvfp4_bf16tc_sigmoid_gate(const uint16_t* act_bf16, int m, const int32
 
 void down_nvfp4_bf16tc_hc_write(const uint16_t* act_bf16, int m, const int32_t* idx,
                                 const float* wts, const Expert& expert, const HcWrite& hc,
-                                const Workspace& ws, const LaunchPolicy& policy,
+                                const Workspace& ws, const LaunchConfig& policy,
                                 cudaStream_t stream, const Shape& shape) {
     validate_nvfp4_down(act_bf16, m, idx, wts, expert, hc.hc_state, shape,
                         "moe::down_nvfp4_bf16tc_hc_write: invalid argument");
@@ -232,7 +232,7 @@ void down_nvfp4_bf16tc_hc_write(const uint16_t* act_bf16, int m, const int32_t* 
 
 const float* up_down_nvfp4_slots(const uint16_t* x_bf16, int m, const int32_t* idx,
                                  const float* wts, const Expert& expert, const Workspace& ws,
-                                 const LaunchPolicy& policy, cudaStream_t stream,
+                                 const LaunchConfig& policy, cudaStream_t stream,
                                  const Shape& shape, const float2* delta_gu) {
     SEPPIA_CHECK(supports_nvfp4_bf16tc_decode(expert, m, shape),
                  "moe::up_down_nvfp4_slots: unsupported format or shape");

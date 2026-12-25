@@ -5,7 +5,7 @@
 namespace seppia::kernels::attn::detail {
 
 template <bool Tq>
-struct K4RegsBase {
+struct K4Tile {
     static constexpr int k_k_data_chunks = 64;
     static constexpr int k_k_lane_chunks = 2;
     uint32_t k[8];
@@ -49,8 +49,8 @@ struct K4RegsBase {
 
     __device__ __forceinline__ float2 k_scale() const { return __half22float2(h2_of(ks)); }
 };
-using K4Regs = K4RegsBase<false>;
-using KTq4Regs = K4RegsBase<true>;
+using K4Regs = K4Tile<false>;
+using KTq4Regs = K4Tile<true>;
 
 struct KTq3Regs {
     static constexpr int k_k_data_chunks = 32;
@@ -187,7 +187,7 @@ struct KFRegs {
 };
 
 template <bool Tq>
-struct V4RegsBase {
+struct V4Tile {
     static constexpr int k_v_data_chunks = 64;
     static constexpr int k_v_lane_chunks = 2;
     uint32_t v[8];
@@ -216,8 +216,8 @@ struct V4RegsBase {
         }
     }
 };
-using V4Regs = V4RegsBase<false>;
-using VTq4Regs = V4RegsBase<true>;
+using V4Regs = V4Tile<false>;
+using VTq4Regs = V4Tile<true>;
 
 struct VTq3Regs {
     static constexpr int k_v_data_chunks = 32;

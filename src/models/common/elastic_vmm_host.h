@@ -245,7 +245,7 @@ bool execute_elastic_remap(const ElasticStepPlan& plan, BeforeRemapFn&& before_r
     return true;
 }
 
-struct MoeCacheBankSnapshot {
+struct MoeCacheSnapshot {
     bool has_planes = false;
     bool is_degraded = false;
     int table_count = 0;
@@ -253,10 +253,10 @@ struct MoeCacheBankSnapshot {
     int max_slots = 0;
     std::size_t off_gpu_expert_bytes = 0;
 };
-static_assert(std::is_trivially_copyable_v<MoeCacheBankSnapshot>);
-static_assert(!std::is_polymorphic_v<MoeCacheBankSnapshot>);
+static_assert(std::is_trivially_copyable_v<MoeCacheSnapshot>);
+static_assert(!std::is_polymorphic_v<MoeCacheSnapshot>);
 
-SpillStats summarize_spill_stats_host(const MoeCacheBankSnapshot& bank,
+SpillStats summarize_spill_stats_host(const MoeCacheSnapshot& bank,
                                       const SpillStats* spill_moe_stats,
                                       const gpu::MemoryPlan& plan) noexcept;
 

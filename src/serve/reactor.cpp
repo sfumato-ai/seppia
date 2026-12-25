@@ -526,7 +526,7 @@ struct AsyncResponseHandle::Inbox {
     struct Item {
         Kind kind = Kind::wake_sse;
         uint64_t conn_id = 0;
-        std::variant<std::monostate, HttpResponse, SseStreamHandler, std::function<void()>,
+        std::variant<std::monostate, HttpResponse, SseStreamOps, std::function<void()>,
                      os::SocketHandle, FallbackError>
             payload;
     };
@@ -544,7 +544,7 @@ struct AsyncResponseHandle::Inbox {
                 *fd = os::k_invalid_socket;
             }
         } else if (item.kind == Kind::start_sse) {
-            if (auto* sse = std::get_if<SseStreamHandler>(&item.payload);
+            if (auto* sse = std::get_if<SseStreamOps>(&item.payload);
                 sse != nullptr && sse->on_disconnect) {
                 try {
                     sse->on_disconnect();
@@ -607,8 +607,8 @@ void AsyncResponseHandle::send(HttpResponse response) const {
     }
 }
 
-void AsyncResponseHandle::start_sse(SseStreamHandler handler) const {
-    auto invoke_disc = [](SseStreamHandler& h) noexcept {
+void AsyncResponseHandle::start_sse(SseStreamOps handler) const {
+    auto invoke_disc = [](SseStreamOps& h) noexcept {
         if (h.on_disconnect) {
             try {
                 h.on_disconnect();
@@ -625,7 +625,7 @@ void AsyncResponseHandle::start_sse(SseStreamHandler handler) const {
         Inbox::Item item;
         item.kind = Inbox::Kind::start_sse;
         item.conn_id = conn_id_;
-        item.payload.emplace<SseStreamHandler>(std::move(handler));
+        item.payload.emplace<SseStreamOps>(std::move(handler));
         in->push(std::move(item));
     } else {
         invoke_disc(handler);
@@ -691,8 +691,8 @@ struct AsyncServer::Impl {
 
     AsyncServerOptions opts;
     FastRoutePredicate is_fast;
-    FastRequestHandler fast_handler;
-    AsyncRequestHandler async_handler;
+    FastRouteFn fast_handler;
+    AsyncRouteFn async_handler;
 
     os::SocketHandle listen_fd = os::k_invalid_socket;
     std::atomic<int> bound_port{0};
@@ -707,8 +707,8 @@ struct AsyncServer::Impl {
     std::vector<std::unique_ptr<Shard>> shards;
     std::shared_ptr<ParsePool> parse_pool;
 
-    Impl(AsyncServerOptions options, FastRoutePredicate fast_pred, FastRequestHandler fast_fn,
-         AsyncRequestHandler async_fn)
+    Impl(AsyncServerOptions options, FastRoutePredicate fast_pred, FastRouteFn fast_fn,
+         AsyncRouteFn async_fn)
         : opts(options),
           is_fast(std::move(fast_pred)),
           fast_handler(std::move(fast_fn)),
@@ -847,7 +847,7 @@ struct AsyncServer::Impl {
         c.decoded_body.shrink_to_fit();
         c.pending_req = HttpRequest{};
         c.disconnect_cb = nullptr;
-        c.sse = SseStreamHandler{};
+        c.sse = SseStreamOps{};
         if (c.closed_flag) c.closed_flag->store(true, std::memory_order_release);
         update_conn_interest(shard, c, false);
         drain_lingering_read(shard, c);
@@ -951,7 +951,7 @@ struct AsyncServer::Impl {
         const bool done_sse = (c.phase == ConnState::Phase::streaming_sse && c.sse_end_framed);
         if (done_resp || done_sse) {
             if (done_sse) {
-                c.sse = SseStreamHandler{};
+                c.sse = SseStreamOps{};
                 c.sse_finished = false;
                 c.sse_end_framed = false;
             }
@@ -1358,7 +1358,7 @@ struct AsyncServer::Impl {
                 c.decoded_body.clear();
                 c.decoded_body.shrink_to_fit();
                 c.pending_req = HttpRequest{};
-                c.sse = std::move(std::get<SseStreamHandler>(item.payload));
+                c.sse = std::move(std::get<SseStreamOps>(item.payload));
                 c.sse_finished = false;
                 c.sse_end_framed = false;
                 c.phase = ConnState::Phase::streaming_sse;
@@ -1702,7 +1702,7 @@ struct AsyncServer::Impl {
 };
 
 AsyncServer::AsyncServer(AsyncServerOptions options, FastRoutePredicate is_fast,
-                         FastRequestHandler fast_handler, AsyncRequestHandler async_handler)
+                         FastRouteFn fast_handler, AsyncRouteFn async_handler)
     : impl_(std::make_unique<Impl>(options, std::move(is_fast), std::move(fast_handler),
                                    std::move(async_handler))) {}
 

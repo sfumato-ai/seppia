@@ -97,7 +97,7 @@ __device__ __forceinline__ void store_wgemm_mx_epilogue(unsigned char* smem,
                                                   g.inter, g.w, g.out);
 }
 
-__device__ __forceinline__ void discard_down_tile_a_codes(unsigned char* smem, TileDesc* tiles,
+__device__ __forceinline__ void discard_down_tile_a_codes(unsigned char* smem, TileArgs* tiles,
                                                           int tile_idx, int ntiles_n,
                                                           const uint8_t* a_codes, int pb, int n,
                                                           std::size_t row_bytes, int tid,

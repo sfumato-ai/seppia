@@ -524,8 +524,8 @@ fp8_a16_gemv_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, Output ou
     }
 }
 
-template <int KWarps, int TokenMmas>
-struct Fp8KsplitSmemBase {
+template <int KWarps, int TokenMmas, int SplitMode = 0>
+struct Fp8KsplitSmem {
     static constexpr int k_tile_k = 64;
     static constexpr int k_group_k = KWarps * k_tile_k;
     static constexpr int k_tile_tokens = TokenMmas * 8;
@@ -538,16 +538,13 @@ struct Fp8KsplitSmemBase {
     };
 };
 
-template <int KWarps, int TokenMmas, int SplitMode>
-struct Fp8KsplitSmem : Fp8KsplitSmemBase<KWarps, TokenMmas> {};
-
 template <int KWarps, int TokenMmas>
-struct Fp8KsplitSmem<KWarps, TokenMmas, 2> : Fp8KsplitSmemBase<KWarps, TokenMmas> {
+struct Fp8KsplitSmem<KWarps, TokenMmas, 2> : Fp8KsplitSmem<KWarps, TokenMmas, 0> {
     alignas(16) float4 cluster_partial[1][TokenMmas][32];
 };
 
 template <int KWarps, int TokenMmas>
-struct Fp8KsplitSmem<KWarps, TokenMmas, 4> : Fp8KsplitSmemBase<KWarps, TokenMmas> {
+struct Fp8KsplitSmem<KWarps, TokenMmas, 4> : Fp8KsplitSmem<KWarps, TokenMmas, 0> {
     alignas(16) float4 cluster_partial[3][TokenMmas][32];
 };
 

@@ -415,7 +415,7 @@ inline bool is_excluded_fp8_repack_tensor(std::string_view name) noexcept {
            bf16_projection(name);
 }
 
-struct ProjectionPolicy {
+struct ProjectionConfig {
     bool native_fp8 = false;
     bool retain_quantized_folds = false;
     std::size_t fold_scratch = 0;
@@ -434,7 +434,7 @@ struct ProjectionPolicy {
 
 inline model::DensePlanes folded_layout(DenseTensor& tensor, const lora::Linear& target,
                                          const FootprintProbeInput& in,
-                                         const checkpoint::Bundle& bundle, ProjectionPolicy policy) {
+                                         const checkpoint::Bundle& bundle, ProjectionConfig policy) {
     using F = weights::DenseFormat;
     if (!is_weight_payload_tensor_name(tensor.src.name)) return {};
     const int rows = target.rows, cols = target.cols;
@@ -465,7 +465,7 @@ inline model::DensePlanes folded_layout(DenseTensor& tensor, const lora::Linear&
 
 inline std::optional<model::DensePlanes> scaled_projection_layout(
     DenseTensor& tensor, const FootprintProbeInput& in, const checkpoint::Bundle& bundle,
-    ProjectionPolicy policy) {
+    ProjectionConfig policy) {
     using F = weights::DenseFormat;
     using S = weights::Storage;
     const auto& src = tensor.src;
@@ -596,7 +596,7 @@ inline bool has_merged_projection(const checkpoint::Bundle& bundle, std::string_
 inline model::DensePlanes stacked_projection_layout(DenseTensor& tensor,
                                                      const FootprintProbeInput& in,
                                                      const checkpoint::Bundle& bundle,
-                                                     ProjectionPolicy policy,
+                                                     ProjectionConfig policy,
                                                      bool allow_tiles = true) {
     if (const auto* target = tensor.folded_linear()) {
         return folded_layout(tensor, *target, in, bundle, policy);
@@ -838,7 +838,7 @@ inline std::optional<weights::ExpertFormat> infer_moe_expert_format(
     return model::storage_to_expert(ti.storage);
 }
 
-struct WordTablePolicy {
+struct WordTableConfig {
     bool reload_tied_head = false;
     bool native_host_only = false;
     void (*host_table)(const checkpoint::Bundle&, const ModelConfig&, gpu::ModelFootprint&) = nullptr;
@@ -848,7 +848,7 @@ template <class SelectLayout = StackedLayout, class OpenAdapters = std::nullptr_
 inline gpu::ModelFootprint probe_standard_footprint(
     const FootprintProbeInput& in, const TensorNamingSchema& schema = {},
     checkpoint::Bundle* bundle_out = nullptr, SelectLayout select = {},
-    WordTablePolicy tables = {}, OpenAdapters open_adapters = {}) {
+    WordTableConfig tables = {}, OpenAdapters open_adapters = {}) {
     const ModelConfig& cfg = in.config;
     const gpu::Profile& profile = in.profile;
     gpu::ModelFootprint fp{};

@@ -280,7 +280,7 @@ struct Server::Impl {
     std::mutex drain_mu;
     std::condition_variable drain_cv;
     uint64_t drain_epoch = 0;
-    ChatService chat;
+    ChatDispatcher chat;
     std::unique_ptr<Admin> admin;
     std::unique_ptr<AsyncServer> public_server;
     std::unique_ptr<AsyncServer> admin_server;

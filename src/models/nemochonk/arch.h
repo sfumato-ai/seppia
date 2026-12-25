@@ -95,7 +95,7 @@ enum class FfnKind : uint8_t {
     moe = 2,
 };
 
-enum class MtpNormStrategy : uint8_t {
+enum class MtpNormMode : uint8_t {
     megatron = 0,
     eagle = 1,
 };
@@ -146,7 +146,7 @@ struct MtpConfig {
     int depth = k_mtp_default_depth;
     bool is_moe = true;
     bool shortcut_moe = true;
-    MtpNormStrategy norm_strategy = MtpNormStrategy::megatron;
+    MtpNormMode norm_strategy = MtpNormMode::megatron;
     bool index_share_for_mtp_iteration = false;
     bool fp8_kv_cache = true;
     int dsa_heads = 0;

@@ -194,7 +194,7 @@ void VisionEncoder::run_encode_pass(nn::Ctx& c, const vision_host::EncodeGrid& p
     for (int l = 0; l < measure_layers; ++l) {
         const auto layer =
             c.is_measuring()
-                ? vision_host::LayerStreamer::Lease{}
+                ? vision_host::LayerStreamer::Pin{}
                 : streamer->acquire_layer(storage_, l, cfg_.num_layers, stage, layout_.layers_off,
                                           layout_.layer_stride_bytes, c.stream);
         const std::byte* lb = layer.data();

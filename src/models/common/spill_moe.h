@@ -199,7 +199,7 @@ void for_each_contiguous_run(std::span<const int32_t> ids, Fn&& fn) {
     }
 }
 
-struct SpillMoeLayerDesc {
+struct SpillLayerSpec {
     int layer = 0;
     int vram_slots = 0;
     float slot_weight = 1.0f;
@@ -241,8 +241,8 @@ struct SpillMoeConfig {
     bool use_l2_prefetch = true;
     bool use_vmm = true;
     bool require_profitable = false;
-    LruPolicyConfig policy{};
-    std::vector<SpillMoeLayerDesc> layers;
+    LruConfig policy{};
+    std::vector<SpillLayerSpec> layers;
     std::vector<std::shared_ptr<const void>> host_owners;
 };
 

@@ -446,7 +446,7 @@ lora::Stack open_adapters(const GlobalTensorMap& gm, std::span<const LayerTensor
             by_key[hp + "mlp.experts.down_proj.weight"] = k2;
         }
     }
-    lora::KeyPolicy policy{};
+    lora::KeyOps policy{};
     policy.ctx = &by_key;
     policy.alias = &resolve_deepseek_lora_alias;
     policy.expected_arch = "deepseek_v41";

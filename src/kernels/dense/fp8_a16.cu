@@ -226,7 +226,7 @@ fp8_proj_conv_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sc
     for (int m = 0; m < M; ++m) vals[m] = warp_reduce_sum(acc[m]) * sc;
 
     if (lane == 0) {
-        detail::ConvEpiBase<M, Tree> epi{act, conv_w, pdl_coherent(conv_state), out, conv_hist,
+        detail::ConvEpiState<M, Tree> epi{act, conv_w, pdl_coherent(conv_state), out, conv_hist,
                                          pdl_coherent(tree_mask)};
         epi.store_row(c, vals);
     }

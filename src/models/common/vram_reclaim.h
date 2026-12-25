@@ -15,7 +15,7 @@ class VmmReservoir;
 }
 
 namespace seppia::model {
-struct MoeCacheBank;
+struct MoeCache;
 }
 
 namespace seppia::models {
@@ -27,7 +27,7 @@ struct ReclaimTargets {
     std::size_t vram_floor_bytes = 0;
     std::optional<std::size_t> required_floor = std::nullopt;
     cuda::VmmReservoir* reservoir = nullptr;
-    model::MoeCacheBank* moe_bank = nullptr;
+    model::MoeCache* moe_bank = nullptr;
     SpillMoe* spill_moe = nullptr;
     int* pending_spill_settle_rows = nullptr;
     std::function<void()> release_scratch{};
@@ -53,7 +53,7 @@ class [[nodiscard]] VramLoan {
   private:
     friend VramLoan reclaim_vram(const ReclaimTargets& targets, std::size_t need_bytes);
 
-    model::MoeCacheBank* moe_bank_ = nullptr;
+    model::MoeCache* moe_bank_ = nullptr;
     SpillMoe* spill_moe_ = nullptr;
     Stream stream_ = nullptr;
     std::size_t prev_lent_bytes_ = 0;

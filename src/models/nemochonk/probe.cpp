@@ -81,9 +81,9 @@ RouterScore parse_router_bias_space(std::string_view s) {
     throw std::invalid_argument("nemochonk: invalid router_bias_space '" + std::string(s) + "'");
 }
 
-MtpNormStrategy parse_mtp_norm_strategy(std::string_view s) {
-    if (s == "megatron") return MtpNormStrategy::megatron;
-    if (s == "eagle") return MtpNormStrategy::eagle;
+MtpNormMode parse_mtp_norm_strategy(std::string_view s) {
+    if (s == "megatron") return MtpNormMode::megatron;
+    if (s == "eagle") return MtpNormMode::eagle;
     throw std::invalid_argument("nemochonk: invalid mtp.norm_strategy '" + std::string(s) + "'");
 }
 
@@ -823,7 +823,7 @@ ArchConfig parse_arch_gguf(const gguf::File& file, std::string_view pfx) {
         const int mtp_bid = arch.schedule.num_blocks();
         const bool has_enorm =
             file.find(gguf_block_key(mtp_bid, "nextn.enorm.weight")) != nullptr;
-        arch.mtp.norm_strategy = has_enorm ? MtpNormStrategy::megatron : MtpNormStrategy::eagle;
+        arch.mtp.norm_strategy = has_enorm ? MtpNormMode::megatron : MtpNormMode::eagle;
         arch.mtp.is_moe =
             file.find(gguf_block_key(mtp_bid, "ffn_gate_inp.weight")) != nullptr;
         arch.mtp.shortcut_moe =

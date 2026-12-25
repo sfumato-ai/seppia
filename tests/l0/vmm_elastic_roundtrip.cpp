@@ -54,7 +54,7 @@ void test_remapped_recovery(const GpuContext& ctx) {
     for (int target = 1; target <= experts; ++target) {
         cuda::Arena arena(cache::bytes(experts, experts, 0));
         auto table = cache::bind(arena.data(), experts, experts, 0, 1);
-        model::MoeCacheBank bank;
+        model::MoeCache bank;
         bank.layers.push_back({0, 1, experts, 1});
         bank.tables.push_back(&table);
         bank.layer_live_slots.push_back(1);
@@ -135,7 +135,7 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
     const std::size_t table_bytes = kernels::moe::cache::bytes(k_moe_experts, k_moe_max_slots, 0);
     std::vector<cuda::Arena> table_arenas;
     std::vector<kernels::moe::cache::Table> tables(k_moe_layers);
-    model::MoeCacheBank bank{};
+    model::MoeCache bank{};
     bank.max_slots = k_moe_max_slots;
     bank.live_slots = k_moe_max_slots;
     bank.floor_slots = 8;
@@ -199,7 +199,7 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
         .log_prefix = "l0_vmm",
     };
 
-    const auto denied = model::ElasticVmmController::grow(gctx, k_grow_pages);
+    const auto denied = model::elastic_vmm_grow(gctx, k_grow_pages);
     SEPPIA_TEST_CHECK(denied.oom_clamped);
     SEPPIA_TEST_EQ(denied.mapped_pages, k_init_pages);
     SEPPIA_TEST_EQ(bank.live_slots, bank.max_slots);
@@ -218,13 +218,13 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
     gctx.vram_floor_bytes = free_baseline - growth;
     {
         admission::Ledger::Budget below(ledger, {{device, 0, cap - 1}});
-        const auto short_by_one = model::ElasticVmmController::grow(gctx, k_grow_pages);
+        const auto short_by_one = model::elastic_vmm_grow(gctx, k_grow_pages);
         SEPPIA_TEST_CHECK(short_by_one.oom_clamped);
         SEPPIA_TEST_EQ(short_by_one.mapped_pages, k_init_pages);
         SEPPIA_TEST_EQ(ledger.inspect(device).value().account.owned_bytes, owned);
     }
     admission::Ledger::Budget exact(ledger, {{device, 0, cap}});
-    const model::ElasticVmmResult gres = model::ElasticVmmController::grow(gctx, k_grow_pages);
+    const model::ElasticVmmResult gres = model::elastic_vmm_grow(gctx, k_grow_pages);
     SEPPIA_TEST_EQ(ledger.inspect(device).value().account.owned_bytes, expected_owned);
     for (const auto& table : tables) SEPPIA_TEST_EQ(table.live_slots, bank.floor_slots);
     SEPPIA_TEST_CHECK(!gres.oom_clamped);
@@ -249,7 +249,7 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
 
     // Shrink back to k_init_pages: MUST restore exact 64/64 (100%) MoE slots & leak 0 MiB VRAM!
     gctx.current_mapped_pages = gres.mapped_pages;
-    const model::ElasticVmmResult sres = model::ElasticVmmController::shrink(gctx, k_init_pages);
+    const model::ElasticVmmResult sres = model::elastic_vmm_shrink(gctx, k_init_pages);
     SEPPIA_TEST_EQ(sres.mapped_pages, k_init_pages);
     SEPPIA_TEST_EQ(bank.live_slots, k_moe_max_slots);
     SEPPIA_TEST_EQ(ledger.inspect(device).value().account.owned_bytes, owned);
@@ -263,14 +263,14 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
 
     // Re-grow after shrink (simulating L1 flush -> large prompt) and verify page 127 is accessible
     gctx.current_mapped_pages = k_init_pages;
-    const model::ElasticVmmResult gres2 = model::ElasticVmmController::grow(gctx, k_grow_pages);
+    const model::ElasticVmmResult gres2 = model::elastic_vmm_grow(gctx, k_grow_pages);
     SEPPIA_TEST_EQ(gres2.mapped_pages, k_grow_pages);
     CUDA_CHECK(cudaMemcpyAsync(hi_ptr, sentinel_hi.data(), sentinel_words * sizeof(uint32_t),
                                cudaMemcpyHostToDevice, ctx.stream.get()));
     ctx.sync();
 
     gctx.current_mapped_pages = gres2.mapped_pages;
-    const model::ElasticVmmResult sres2 = model::ElasticVmmController::shrink(gctx, k_init_pages);
+    const model::ElasticVmmResult sres2 = model::elastic_vmm_shrink(gctx, k_init_pages);
     SEPPIA_TEST_EQ(sres2.mapped_pages, k_init_pages);
     SEPPIA_TEST_EQ(bank.live_slots, k_moe_max_slots);
 
@@ -296,7 +296,7 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
             octx.max_pages = oom_target_pages;
             octx.current_mapped_pages = k_init_pages;
             const model::ElasticVmmResult ores =
-                model::ElasticVmmController::grow(octx, oom_target_pages);
+                model::elastic_vmm_grow(octx, oom_target_pages);
             SEPPIA_TEST_CHECK(ores.oom_clamped);
             SEPPIA_TEST_EQ(ores.mapped_pages, k_init_pages);
             SEPPIA_TEST_EQ(bank.live_slots, k_moe_max_slots);
@@ -454,7 +454,7 @@ void test_fallback_heap_grow_and_zero(const GpuContext& ctx) {
         .is_initial_map = true,
         .log_prefix = "fallback_test",
     };
-    const model::ElasticVmmResult res = model::ElasticVmmController::grow(ectx, k_init_pages);
+    const model::ElasticVmmResult res = model::elastic_vmm_grow(ectx, k_init_pages);
     ctx.sync();
     SEPPIA_TEST_CHECK(!res.oom_clamped);
     SEPPIA_TEST_EQ(res.mapped_pages, k_init_pages);
@@ -602,7 +602,7 @@ void test_graphed_kv_replay_across_elastic_shrink_regrow(const GpuContext& ctx) 
     const std::size_t table_bytes = kernels::moe::cache::bytes(k_moe_experts, k_moe_max_slots, 0);
     std::vector<cuda::Arena> table_arenas;
     std::vector<kernels::moe::cache::Table> tables(k_moe_layers);
-    model::MoeCacheBank bank{};
+    model::MoeCache bank{};
     bank.max_slots = k_moe_max_slots;
     bank.live_slots = k_moe_max_slots;
     bank.floor_slots = 8;
@@ -744,14 +744,14 @@ void test_graphed_kv_replay_across_elastic_shrink_regrow(const GpuContext& ctx) 
         .log_prefix = "l0_graph_vmm",
     };
 
-    const auto gres = model::ElasticVmmController::grow(gctx, k_grow_pages);
+    const auto gres = model::elastic_vmm_grow(gctx, k_grow_pages);
     SEPPIA_TEST_CHECK(!gres.oom_clamped);
     SEPPIA_TEST_EQ(gres.mapped_pages, k_grow_pages);
     SEPPIA_TEST_CHECK(bank.live_slots < bank.max_slots);
     assert_graph_matches("while_shrunk");
 
     gctx.current_mapped_pages = gres.mapped_pages;
-    const auto sres = model::ElasticVmmController::shrink(gctx, k_init_pages);
+    const auto sres = model::elastic_vmm_shrink(gctx, k_init_pages);
     SEPPIA_TEST_EQ(sres.mapped_pages, k_init_pages);
     SEPPIA_TEST_EQ(bank.live_slots, k_moe_max_slots);
     assert_graph_matches("after_regrow");
@@ -1314,7 +1314,7 @@ void test_vision_vram_guard_reclaim_order(const GpuContext& ctx) {
         models::SpillMoeConfig scfg{};
         scfg.device_id = 0;
         scfg.use_vmm = true;
-        scfg.layers.push_back(models::SpillMoeLayerDesc{
+        scfg.layers.push_back(models::SpillLayerSpec{
             .layer = 0,
             .vram_slots = k_vram_slots,
             .w13_stride_bytes = w13_stride,
@@ -1330,7 +1330,7 @@ void test_vision_vram_guard_reclaim_order(const GpuContext& ctx) {
         SEPPIA_TEST_EQ(spill->layer_count(), 1);
         SEPPIA_TEST_EQ(spill->num_experts(0), k_experts);
         const models::ElasticCacheState ecs_before =
-            model::summarize_elastic_cache_state(model::MoeCacheBank{}, spill.get());
+            model::summarize_elastic_cache_state(model::MoeCache{}, spill.get());
         SEPPIA_TEST_EQ(ecs_before.layer_residency.size(), std::size_t{1});
         SEPPIA_TEST_EQ(ecs_before.layer_residency[0].layer_idx, uint16_t{0});
         SEPPIA_TEST_EQ(ecs_before.layer_residency[0].gpu_slots,
@@ -1341,7 +1341,7 @@ void test_vision_vram_guard_reclaim_order(const GpuContext& ctx) {
         const std::size_t lent_bytes = spill->set_kv_lend_bytes(16 * k_mib, ctx.stream.get());
         SEPPIA_TEST_CHECK(lent_bytes > 0);
         const models::ElasticCacheState ecs_lent =
-            model::summarize_elastic_cache_state(model::MoeCacheBank{}, spill.get());
+            model::summarize_elastic_cache_state(model::MoeCache{}, spill.get());
         SEPPIA_TEST_EQ(ecs_lent.layer_residency[0].gpu_slots, uint16_t{2});
         SEPPIA_TEST_EQ(ecs_lent.layer_residency[0].total_slots, static_cast<uint16_t>(k_experts));
         SEPPIA_TEST_EQ(spill->set_kv_lend_bytes(0, ctx.stream.get()), std::size_t{0});
@@ -1409,7 +1409,7 @@ void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
                 .log_prefix = "transition_faults",
                 .before_remap = [&] { ++grow_remap_calls; },
             };
-            const model::ElasticVmmResult after = model::ElasticVmmController::grow(gctx, 8);
+            const model::ElasticVmmResult after = model::elastic_vmm_grow(gctx, 8);
             SEPPIA_TEST_EQ(after.mapped_pages, 8);
             SEPPIA_TEST_EQ(grow_remap_calls, 1);
             SEPPIA_TEST_EQ(warm_reservoir.cached_bytes(), std::size_t{0});
@@ -1417,7 +1417,7 @@ void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
             int shrink_remap_calls = 0;
             gctx.current_mapped_pages = 8;
             gctx.before_remap = [&] { ++shrink_remap_calls; };
-            const model::ElasticVmmResult shrunk = model::ElasticVmmController::shrink(gctx, 4);
+            const model::ElasticVmmResult shrunk = model::elastic_vmm_shrink(gctx, 4);
             SEPPIA_TEST_EQ(shrunk.mapped_pages, 4);
             SEPPIA_TEST_EQ(shrink_remap_calls, 1);
             warm_reservoir.clear();
@@ -1428,7 +1428,7 @@ void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
             constexpr int k_experts = 4;
             cuda::Arena tbl_arena(cache::bytes(k_experts, k_experts, 0));
             auto table = cache::bind(tbl_arena.data(), k_experts, k_experts, 0, 1);
-            model::MoeCacheBank bank;
+            model::MoeCache bank;
             bank.layers.push_back({0, 1, k_experts, 1});
             bank.tables.push_back(&table);
             bank.layer_live_slots.push_back(1);
@@ -1463,7 +1463,7 @@ void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
                 .log_prefix = "shrink_unfit",
                 .before_remap = [&] { ++fallback_shrink_calls; },
             };
-            const model::ElasticVmmResult sres = model::ElasticVmmController::shrink(sctx, 4);
+            const model::ElasticVmmResult sres = model::elastic_vmm_shrink(sctx, 4);
             SEPPIA_TEST_EQ(sres.mapped_pages, 4);
             SEPPIA_TEST_EQ(fallback_shrink_calls, 1);
             SEPPIA_TEST_EQ(kv_heap.mapped_bytes(), gran);
@@ -1507,7 +1507,7 @@ void test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(const GpuC
         cache::seed(table, ctx.stream.get());
         ctx.sync();
 
-        model::MoeCacheBank bank;
+        model::MoeCache bank;
         bank.layers.push_back({0, 1, experts, 1});
         bank.tables.push_back(&table);
         bank.layer_live_slots.push_back(2);

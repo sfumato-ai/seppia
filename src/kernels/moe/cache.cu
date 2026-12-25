@@ -314,9 +314,9 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
 }
 
 __global__ void __launch_bounds__(k_max_experts)
-split_tiles_kernel(Table t, const TileDesc* __restrict__ in_tiles,
-                   const int32_t* __restrict__ in_tiles_n, TileDesc* __restrict__ hit_tiles,
-                   int32_t* __restrict__ hit_n, TileDesc* __restrict__ miss_tiles,
+split_tiles_kernel(Table t, const TileArgs* __restrict__ in_tiles,
+                   const int32_t* __restrict__ in_tiles_n, TileArgs* __restrict__ hit_tiles,
+                   int32_t* __restrict__ hit_n, TileArgs* __restrict__ miss_tiles,
                    int32_t* __restrict__ miss_n, int32_t* __restrict__ miss_experts,
                    int32_t* __restrict__ miss_exp_n) {
     __shared__ SplitSmem sh;
@@ -335,7 +335,7 @@ split_tiles_kernel(Table t, const TileDesc* __restrict__ in_tiles,
     int miss_base = 0;
     for (int i0 = 0; i0 < tiles; i0 += stride) {
         const int i = i0 + tid;
-        TileDesc td{};
+        TileArgs td{};
         int slot = -1;
         bool is_hit = false;
         bool is_miss = false;
@@ -349,7 +349,7 @@ split_tiles_kernel(Table t, const TileDesc* __restrict__ in_tiles,
         int h_cnt = 0;
         const int h_pos = block_rank(is_hit, sh.warp_base, h_cnt);
         if (is_hit) {
-            TileDesc htd = td;
+            TileArgs htd = td;
             htd.expert = fs_base + slot;
             hit_tiles[hit_base + h_pos] = htd;
         }
@@ -382,10 +382,10 @@ split_tiles_kernel(Table t, const TileDesc* __restrict__ in_tiles,
 }
 
 __global__ void __launch_bounds__(k_max_experts)
-stage_select_kernel(int experts, const TileDesc* __restrict__ miss_tiles,
+stage_select_kernel(int experts, const TileArgs* __restrict__ miss_tiles,
                     const int32_t* __restrict__ miss_n, const int32_t* __restrict__ miss_experts,
                     const int32_t* __restrict__ miss_exp_n, int start, int cap,
-                    TileDesc* __restrict__ out_tiles, int32_t* __restrict__ out_n,
+                    TileArgs* __restrict__ out_tiles, int32_t* __restrict__ out_n,
                     int32_t* __restrict__ batch_count) {
     __shared__ StageSelectSmem sh;
     const int tid = static_cast<int>(threadIdx.x);
@@ -408,7 +408,7 @@ stage_select_kernel(int experts, const TileDesc* __restrict__ miss_tiles,
     int out_base = 0;
     for (int i0 = 0; i0 < tiles; i0 += stride) {
         const int i = i0 + tid;
-        TileDesc td{};
+        TileArgs td{};
         int slot = -1;
         if (i < tiles) {
             td = miss_tiles[i];
@@ -536,8 +536,8 @@ void remap(const Table& t, const int32_t* idx, int n, int32_t* out, cudaStream_t
                           enable_pdl, t, idx, n, out, zero_opaque));
 }
 
-void split_tiles(const Table& t, const RouteWork& work, TileDesc* hit_tiles, int32_t* hit_n,
-                 TileDesc* miss_tiles, int32_t* miss_n, int32_t* miss_experts, int32_t* miss_exp_n,
+void split_tiles(const Table& t, const RouteWork& work, TileArgs* hit_tiles, int32_t* hit_n,
+                 TileArgs* miss_tiles, int32_t* miss_n, int32_t* miss_experts, int32_t* miss_exp_n,
                  cudaStream_t stream) {
     SEPPIA_CHECK(work.tiles != nullptr && work.tiles_n != nullptr && hit_tiles != nullptr &&
                      hit_n != nullptr && miss_tiles != nullptr && miss_n != nullptr &&
@@ -549,9 +549,9 @@ void split_tiles(const Table& t, const RouteWork& work, TileDesc* hit_tiles, int
     CUDA_CHECK(cudaGetLastError());
 }
 
-void stage_batch(int experts, const TileDesc* miss_tiles, const int32_t* miss_n,
+void stage_batch(int experts, const TileArgs* miss_tiles, const int32_t* miss_n,
                  const int32_t* miss_experts, const int32_t* miss_exp_n, int start, int cap,
-                 TileDesc* out_tiles, int32_t* out_n, int32_t* batch_count,
+                 TileArgs* out_tiles, int32_t* out_n, int32_t* batch_count,
                  const StagePlanes& stage, int sms, cudaStream_t stream) {
     SEPPIA_CHECK(experts > 0 && experts <= k_max_experts && cap > 0 && start >= 0 &&
                      miss_tiles != nullptr && miss_n != nullptr && miss_experts != nullptr &&

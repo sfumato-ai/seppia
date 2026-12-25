@@ -914,7 +914,7 @@ void test_f4d_reactor_half_close_compaction_exceptions_and_stop_order() {
                     throw std::runtime_error("async boom");
                 }
                 if (req.path == "/throw_pump") {
-                    serve::SseStreamHandler sse;
+                    serve::SseStreamOps sse;
                     sse.pump = [](std::string& out) -> bool {
                         out = "data: partial\n\n";
                         throw std::runtime_error("pump boom");
@@ -927,7 +927,7 @@ void test_f4d_reactor_half_close_compaction_exceptions_and_stop_order() {
                 }
                 if (req.path == "/big_sse") {
                     auto emitted = std::make_shared<int>(0);
-                    serve::SseStreamHandler sse;
+                    serve::SseStreamOps sse;
                     sse.pump = [emitted, &chunk_counter](std::string& out) -> bool {
                         if (*emitted >= 120) return false;
                         ++(*emitted);
@@ -1031,7 +1031,7 @@ void test_f4d_abort_backpressure_keepalive_sync_drain_and_metrics() {
                           std::future_status::ready);
 
         // While stalled socket is STILL OPEN, /admin/cache/flush with short timeout MUST succeed
-        // (proving ModelLease was released immediately without waiting 30s write_stall_timeout!).
+        // (proving ModelPin was released immediately without waiting 30s write_stall_timeout!).
         httplib::Client adm("127.0.0.1", server.admin_port());
         adm.set_read_timeout(5, 0);
         const auto flush_res = test::post_json(

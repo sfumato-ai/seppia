@@ -241,7 +241,7 @@ wgemm_nvfp4_120a_kernel(const WgemmNvfp4Args g) {
     const int blk_stride = static_cast<int>(gridDim.x);
     for (int blk = static_cast<int>(blockIdx.x); blk < total_blks; blk += blk_stride) {
         const int tile_idx = blk / ntiles_n;
-        const TileDesc tile = g.w.tiles[tile_idx];
+        const TileArgs tile = g.w.tiles[tile_idx];
         const int e = tile.expert;
         const int pb = tile.pair_begin;
         const int n = tile.pairs;
@@ -392,7 +392,7 @@ wgemm_nvfp4_120a_kernel(const WgemmNvfp4Args g) {
         cp_async_wait<0>();
         __syncthreads();
 
-        const TileDesc ep_tile = g.w.tiles[blk / ntiles_n];
+        const TileArgs ep_tile = g.w.tiles[blk / ntiles_n];
         const int ep_n0 = (blk % ntiles_n) * k_tn;
         const float w_factor = __ldg(g.factors + ep_tile.expert);
         store_wgemm_2x4_smem_epilogue<k_mode, k_tm, k_softcap>(smem, acc, ep_tile.pairs,
@@ -455,7 +455,7 @@ wgemm_nvfp4_k256_120a_kernel(const WgemmNvfp4Args g) {
     };
 
     auto init_task = [&](int blk, TaskState& ts) SEPPIA_INLINE_LAMBDA {
-        const TileDesc tile = g.w.tiles[blk / ntiles_n];
+        const TileArgs tile = g.w.tiles[blk / ntiles_n];
         const int e = tile.expert;
         ts.pb = tile.pair_begin;
         ts.n = tile.pairs;
@@ -611,7 +611,7 @@ wgemm_nvfp4_k256_120a_kernel(const WgemmNvfp4Args g) {
 }
 
 template <WgemmMode k_mode, bool k_softcap>
-void launch_wgemm_nvfp4_tile(int tr, int max_grid, const LaunchPolicy& policy, cudaStream_t stream,
+void launch_wgemm_nvfp4_tile(int tr, int max_grid, const LaunchConfig& policy, cudaStream_t stream,
                              const WgemmNvfp4Args& g) {
     const int sms = policy.sms;
     const bool use_k256 =
@@ -642,7 +642,7 @@ void run_wgemm_nvfp4(const void* codes, const void* scales, const float* factors
                      ExpertFormat fmt, GateUpLayout layout, ExpertLayout exp_layout,
                      const uint8_t* a_codes, const uint8_t* a_scales, const float* a_factors,
                      int tokens, const RouteWork& work, uint16_t* out_bf16,
-                     const LaunchPolicy& policy, cudaStream_t stream, const char* tag) {
+                     const LaunchConfig& policy, cudaStream_t stream, const char* tag) {
     constexpr bool k_is_up = (k_mode == WgemmMode::up);
     SEPPIA_CHECK(tokens >= 0, tag);
     if (tokens == 0) return;
@@ -689,7 +689,7 @@ void run_wgemm_nvfp4(const void* codes, const void* scales, const float* factors
 }  // namespace
 
 bool wgemm_nvfp4_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
-                           const LaunchPolicy& policy, const Shape& shape) noexcept {
+                           const LaunchConfig& policy, const Shape& shape) noexcept {
     if (!policy.block_scaled_mma) return false;
     if (format != ExpertFormat::nvfp4) return false;
     if (is_up && (layout != GateUpLayout::interleaved || shape.act != MoeAct::swiglu)) return false;
@@ -707,7 +707,7 @@ void quantize_nvfp4(const uint16_t* x_bf16, int rows, int cols, uint8_t* out_cod
 
 void wgemm_gate_up_nvfp4(const Expert& expert, const uint8_t* x_codes, const uint8_t* x_scales,
                          const float* x_factors, int tokens, const RouteWork& work,
-                         uint16_t* act_bf16, const LaunchPolicy& policy, cudaStream_t stream) {
+                         uint16_t* act_bf16, const LaunchConfig& policy, cudaStream_t stream) {
     run_wgemm_nvfp4<WgemmMode::up>(expert.w13, expert.w13_scale, expert.w13_factor,
                                    expert.w13_format, expert.gate_up, expert.w13_layout, x_codes,
                                    x_scales, x_factors, tokens, work, act_bf16, policy, stream,
@@ -716,7 +716,7 @@ void wgemm_gate_up_nvfp4(const Expert& expert, const uint8_t* x_codes, const uin
 
 void wgemm_down_nvfp4(const Expert& expert, const uint8_t* act_codes, const uint8_t* act_scales,
                       const float* act_factors, int tokens, const RouteWork& work,
-                      uint16_t* down_bf16, const LaunchPolicy& policy, cudaStream_t stream) {
+                      uint16_t* down_bf16, const LaunchConfig& policy, cudaStream_t stream) {
     run_wgemm_nvfp4<WgemmMode::down>(expert.w2, expert.w2_scale, expert.w2_factor, expert.w2_format,
                                      GateUpLayout::interleaved, expert.w2_layout, act_codes,
                                      act_scales, act_factors, tokens, work, down_bf16, policy,

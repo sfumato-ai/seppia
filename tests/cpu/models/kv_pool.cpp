@@ -1333,7 +1333,7 @@ void test_wave_r2_tier_node_leak_bound_and_atomic_cow() {
         SEPPIA_TEST_CHECK(s1 >= 0);
         SEPPIA_TEST_EQ(pool.stats().free_pages, 4);
 
-        const KvCowResult cow = pool.cow_page(s1, 1, KvEvictPolicy::none);
+        const KvCowResult cow = pool.cow_page(s1, 1, KvEvictMode::none);
         SEPPIA_TEST_CHECK(cow.is_ok && cow.is_copied);
         SEPPIA_TEST_EQ(cow.copies.size(), std::size_t{3});
         const auto s0_pages_after = pool.slot_pages(s0);
@@ -1358,10 +1358,10 @@ void test_wave_r2_tier_node_leak_bound_and_atomic_cow() {
         pool.verify_invariants();
 
         std::vector<int32_t> extra;
-        SEPPIA_TEST_CHECK(pool.reserve_slot_pages(s1, 1, extra, KvEvictPolicy::none));
+        SEPPIA_TEST_CHECK(pool.reserve_slot_pages(s1, 1, extra, KvEvictMode::none));
         SEPPIA_TEST_EQ(pool.stats().free_pages, 0);
         const auto s0_snap = pool.slot_pages(s0);
-        const KvCowResult oom = pool.cow_page(s0, 1, KvEvictPolicy::none);
+        const KvCowResult oom = pool.cow_page(s0, 1, KvEvictMode::none);
         SEPPIA_TEST_CHECK(!oom.is_ok && !oom.is_copied && oom.copies.empty());
         SEPPIA_TEST_CHECK(pool.slot_pages(s0) == s0_snap);
         pool.verify_invariants();

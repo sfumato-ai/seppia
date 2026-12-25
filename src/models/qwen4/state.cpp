@@ -178,7 +178,7 @@ void Qwen4Runtime::allocate_gdn_stash(int max_rows) {
     const std::size_t qsa_ptrs_off =
         qsa_ptrs_b > 0 ? model::bump_offset(sb, qsa_ptrs_b, k_align) : 0;
     const std::size_t desc_b =
-        static_cast<std::size_t>(state_->num_gdn) * sizeof(kernels::gdn::CommitLayerDesc);
+        static_cast<std::size_t>(state_->num_gdn) * sizeof(kernels::gdn::CommitLayerArgs);
     std::array<std::size_t, 2> desc_off{};
     for (int bank = 0; bank < 2; ++bank) {
         desc_off[static_cast<std::size_t>(bank)] =
@@ -213,7 +213,7 @@ void Qwen4Runtime::allocate_gdn_stash(int max_rows) {
                 reinterpret_cast<__nv_bfloat16*>(state_->gdn_stash_arena.at(b_off[bu][gi]));
         }
         state_->dev_gdn_commit_descs[bu] =
-            desc_b > 0 ? reinterpret_cast<kernels::gdn::CommitLayerDesc*>(
+            desc_b > 0 ? reinterpret_cast<kernels::gdn::CommitLayerArgs*>(
                              state_->gdn_stash_arena.at(desc_off[bu]))
                        : nullptr;
     }
@@ -259,7 +259,7 @@ void Qwen4Runtime::populate_gdn_commit_descs() {
     const int head_dim = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim;
     const int qkv_dim = (2 * k_heads + v_heads) * head_dim;
     const int full_iv = model_.full_attn_interval > 0 ? model_.full_attn_interval : k_full_interval;
-    std::vector<kernels::gdn::CommitLayerDesc> descs;
+    std::vector<kernels::gdn::CommitLayerArgs> descs;
     descs.reserve(static_cast<std::size_t>(state_->num_gdn));
     for (int bank = 0; bank < 2; ++bank) {
         const auto bu = static_cast<std::size_t>(bank);
@@ -268,7 +268,7 @@ void Qwen4Runtime::populate_gdn_commit_descs() {
             const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
             if (lw.full_attn) continue;
             const auto gi = static_cast<std::size_t>(gdn_index(il, full_iv));
-            kernels::gdn::CommitLayerDesc d{};
+            kernels::gdn::CommitLayerArgs d{};
             d.qkv_conv = state_->gdn_qkv_stash[bu][gi];
             d.conv_in = state_->gdn_conv_in_stash[bu][gi];
             d.a = state_->gdn_a_stash[bu][gi];
@@ -285,7 +285,7 @@ void Qwen4Runtime::populate_gdn_commit_descs() {
             descs.push_back(d);
         }
         CUDA_CHECK(cudaMemcpyAsync(state_->dev_gdn_commit_descs[bu], descs.data(),
-                                   descs.size() * sizeof(kernels::gdn::CommitLayerDesc),
+                                   descs.size() * sizeof(kernels::gdn::CommitLayerArgs),
                                    cudaMemcpyHostToDevice, stream_.get()));
     }
     cuda::sync_setup(stream_.get());

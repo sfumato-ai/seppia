@@ -558,7 +558,7 @@ void test_chat_xgrammar_and_unicode_64bit_offsets() {
     }
 
     {
-        text::GrammarEngine ge(qwen_fmt);
+        text::GrammarCache ge(qwen_fmt);
         const auto prefill = qwen_fmt.no_thinking_prefill();
 
         std::string deep_schema = R"({"type":"integer"})";

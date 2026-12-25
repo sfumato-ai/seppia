@@ -846,7 +846,7 @@ void test_f4d_admin_lora_jail_sigterm_fast_cancel_zdr_and_bias_verify() {
         (void)test::post_raw(adm, "/admin/cache/park", R"({"model":"f4d-sigterm-m"})", 500,
                              adm_hdr);
 
-        // Start a public request holding a ModelLease.
+        // Start a public request holding a ModelPin.
         std::thread pub_req([&] {
             httplib::Client pub("127.0.0.1", server.port());
             pub.set_read_timeout(5, 0);
@@ -894,7 +894,7 @@ void test_f4d_admin_lora_jail_sigterm_fast_cancel_zdr_and_bias_verify() {
         lora_req.join();
         SEPPIA_TEST_EQ(lora_status.load(std::memory_order_acquire), 200);
 
-        // Now test SIGTERM/stop() while a second /admin/lora/load is blocked on a held ModelLease.
+        // Now test SIGTERM/stop() while a second /admin/lora/load is blocked on a held ModelPin.
         auto held_lease = router.acquire("f4d-sigterm-m");
         SEPPIA_TEST_CHECK(held_lease.status.ok() && held_lease.lease);
         std::thread blocked_lora([&] {

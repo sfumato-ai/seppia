@@ -531,7 +531,7 @@ void test_block_gemm_120a_nvfp4(const gpu::Facts& facts, const gpu::Paths& paths
 void test_moe_quant_matrix(Rng& rng, const gpu::Facts& facts, const gpu::Paths& paths,
                            Stream stream, bool fast) {
     using EF = weights::ExpertFormat;
-    const kernels::moe::LaunchPolicy pol = nn::moe_policy(facts, paths);
+    const kernels::moe::LaunchConfig pol = nn::moe_policy(facts, paths);
     const int E = 4;
     const int H = 256;
     const int I = 256;

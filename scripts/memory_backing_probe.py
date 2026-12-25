@@ -1,4 +1,4 @@
-"""Load in GDB after memory_probe.py. Linux x86-64 ABI of VmmChunk, Table and MoeCacheBank."""
+"""Load in GDB after memory_probe.py. Linux x86-64 ABI of VmmChunk, Table and MoeCache."""
 
 import json
 import struct
@@ -27,7 +27,7 @@ def bank(address):
     base, end, tables, limit = struct.unpack("<QQ8xQQ", read(address + 24, 40))
     n = (limit - tables) // 8
     if not (0 <= n <= 1024 and end - base == n * 16 and limit - tables == n * 8):
-        raise ValueError("invalid MoeCacheBank vectors")
+        raise ValueError("invalid MoeCache vectors")
     if n == 0:
         return []
     layers = struct.iter_unpack("<iiii", read(base, 16 * n))
@@ -102,7 +102,7 @@ unmap = None
 backing_hooks = [Probe("seppia::cuda::VmmChunk::map", watch_map)]
 for symbol, operation in (("cudaMalloc", "alloc"), ("cudaFree", "free"),
                           ("seppia::kernels::moe::cache::seed", "seed"),
-                          ("seppia::model::MoeCacheBank::fill", "fill"),
+                          ("seppia::model::MoeCache::fill", "fill"),
                           ("seppia::models::ExpertTier::plane_gpu_base", "plane"),
                           ("seppia::models::ExpertTier::table(unsigned long)", "tier"),
                           ("seppia::models::SpillMoe::live_slots", "spill")):

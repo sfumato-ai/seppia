@@ -143,7 +143,7 @@ const text::ChatDialect& chat_dialect() noexcept {
     static constexpr text::ChatDialect k_dialect{
         .name = "tekken_v15",
         .framing = text::ChatFraming::inline_tags,
-        .effort_policy = text::EffortPolicy::three_tier_lhm,
+        .effort_policy = text::EffortMode::three_tier_lhm,
         .strip_generation_tags = false,
         .require_template = false,
         .add_generation_prompt = true,

@@ -82,15 +82,15 @@ std::string compute_prefix_hash_hex(std::string_view model_id, uint64_t tenant_n
                                     uint64_t edit_hash = 0);
 std::string resolve_request_id(std::string_view incoming, bool& invalid_crlf);
 
-class ChatService {
+class ChatDispatcher {
   public:
-    ChatService(ModelRouter& router, Metrics& metrics, ServerOptions options = {},
+    ChatDispatcher(ModelRouter& router, Metrics& metrics, ServerOptions options = {},
                 StatsHistory* stats_history = nullptr, RateLimiter* rate_limiter = nullptr,
                 std::function<void()> on_idle = {});
-    ~ChatService();
+    ~ChatDispatcher();
 
-    ChatService(const ChatService&) = delete;
-    ChatService& operator=(const ChatService&) = delete;
+    ChatDispatcher(const ChatDispatcher&) = delete;
+    ChatDispatcher& operator=(const ChatDispatcher&) = delete;
 
     const std::string& model_id() const noexcept { return default_model_id_; }
     int max_model_len() const noexcept;
@@ -146,7 +146,7 @@ class ChatService {
     bool validate_protocol_cheap(ApiProtocol protocol, const Json& body,
                                  AsyncResponseHandle& handle,
                                  std::vector<std::pair<std::string, std::string>>& base_headers);
-    bool parse_protocol_request(const ModelLease& lease, ApiProtocol protocol, const Json& body,
+    bool parse_protocol_request(const ModelPin& lease, ApiProtocol protocol, const Json& body,
                                 CancelToken cancel, uint64_t tenant_ns, AsyncResponseHandle& handle,
                                 std::vector<std::pair<std::string, std::string>>& base_headers,
                                 ChatRequest& out);
@@ -155,9 +155,9 @@ class ChatService {
                           std::vector<std::pair<std::string, std::string>> base_headers,
                           std::string_view presented_api_key, Json body, std::string target_model,
                           std::shared_ptr<ActiveGuard> active_guard,
-                          ModelLease pre_acquired_lease = {},
+                          ModelPin pre_acquired_lease = {},
                           std::shared_ptr<std::atomic<uint8_t>> existing_cancel = {});
-    void launch_session(ModelLease lease, ChatRequest request, ApiProtocol protocol,
+    void launch_session(ModelPin lease, ChatRequest request, ApiProtocol protocol,
                         AsyncResponseHandle handle, std::string req_id, TraceContext trace,
                         std::string prefix_hash, tier::TenantKey tenant,
                         std::vector<std::pair<std::string, std::string>> base_headers,

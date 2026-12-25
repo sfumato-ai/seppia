@@ -1085,7 +1085,7 @@ void test_tagframer_and_thinktagfilter_matrix() {
 
     {
         const ChatFormat fmt = test::make_qwen4_chat_format();
-        GrammarEngine engine(fmt);
+        GrammarCache engine(fmt);
         const int32_t open_id = *fmt.tokenizer().token_id("<think>");
         const int32_t close_id = *fmt.tokenizer().token_id("</think>");
         const int32_t tool_open_id = *fmt.tokenizer().token_id("<tool_call>");

@@ -309,7 +309,7 @@ struct Weights {
     EmbedResidency embed_residency = EmbedResidency::vram;
     std::vector<cuda::PinnedHost> moe_pinned;
     std::unique_ptr<SpillMoe> spill_moe;
-    model::MoeCacheBank moe_cache;
+    model::MoeCache moe_cache;
     int mtp_spill_index = -1;
     std::filesystem::path mtp_spill_source_path;
     int moe_host_layers = 0;
@@ -412,7 +412,7 @@ struct State {
     std::vector<__nv_bfloat16*> gdp_conv_in_stash;
     std::vector<__nv_bfloat16*> gdp_a_stash;
     std::vector<__nv_bfloat16*> gdp_b_stash;
-    kernels_nc::GdpCommitLayerDesc* dev_gdp_commit_descs = nullptr;
+    kernels_nc::GdpCommitLayerArgs* dev_gdp_commit_descs = nullptr;
     kernels::TreeCommit* dev_flush_tree_commit = nullptr;
     kernels::SlotInput* dev_flush_slots = nullptr;
     int32_t* dev_flush_accepted = nullptr;
@@ -656,7 +656,7 @@ class NemochonkRuntime final : public ModelRuntime {
     void bind_expert_dispatch(bool direct) override {
         step_graphs_.bind_experts(direct, stream_.get());
     }
-    model::MoeCacheBank* expert_cache() noexcept override {
+    model::MoeCache* expert_cache() noexcept override {
         return weights_ ? &weights_->moe_cache : nullptr;
     }
     ElasticCacheState elastic_cache_state() const noexcept override {
@@ -763,7 +763,7 @@ class NemochonkRuntime final : public ModelRuntime {
     std::unique_ptr<VisionEncoder> vision_;
     draft::Drafter* drafter_ = nullptr;
     MtpDrafter* mtp_drafter_ = nullptr;
-    draft::DraftPolicy solo_draft_policy_{};
+    draft::DraftCostModel solo_draft_policy_{};
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
     bool graphs_enabled_ = true;

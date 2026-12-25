@@ -1,5 +1,5 @@
 #include "core/os.h"
-#include "models/common/expert_tier_policy.h"
+#include "models/common/expert_tier_plan.h"
 #include "test_support.h"
 
 #include <array>
@@ -65,7 +65,7 @@ void write_bytes_file(const std::filesystem::path& p, std::span<const std::byte>
 
 void test_ema_bus_and_size_class_floor() {
     const std::array<int, 2> counts{8, 8};
-    ExpertTierPolicy policy(counts, 0xABCD1234ULL);
+    ExpertTierPlanner policy(counts, 0xABCD1234ULL);
 
     const std::array<int32_t, 2> hot{3, 5};
     for (int i = 0; i < 64; ++i) {
@@ -117,7 +117,7 @@ void test_ema_bus_and_size_class_floor() {
 
 void test_swap_state_machine_and_vmm_serialization() {
     const std::array<int, 2> counts{8, 8};
-    ExpertTierPolicy policy(counts, 0x1111ULL);
+    ExpertTierPlanner policy(counts, 0x1111ULL);
     SEPPIA_TEST_CHECK(policy.swap_state() == SwapState::idle);
     SEPPIA_TEST_CHECK(policy.try_begin_swap());
     SEPPIA_TEST_CHECK(!policy.try_begin_swap());
@@ -147,7 +147,7 @@ void test_usage_profile_roundtrip_and_unhappy_paths() {
     const std::filesystem::path p = tmp.child("usage.eup");
     const std::array<int, 2> counts{4, 4};
 
-    ExpertTierPolicy policy(counts, 0xCAFEBABE12345678ULL);
+    ExpertTierPlanner policy(counts, 0xCAFEBABE12345678ULL);
     const std::array<int32_t, 2> ids{1, 2};
     policy.record_hits(0, ids, 100);
     SEPPIA_TEST_CHECK(!save_usage_profile(p, policy.snapshot_profile()));
@@ -166,7 +166,7 @@ void test_usage_profile_roundtrip_and_unhappy_paths() {
         }
     }
 
-    ExpertTierPolicy applied(counts, 0xCAFEBABE12345678ULL);
+    ExpertTierPlanner applied(counts, 0xCAFEBABE12345678ULL);
     applied.apply_profile(loaded);
     SEPPIA_TEST_NEAR(applied.combined_score(0, 1), policy.combined_score(0, 1), 1e-5f);
 
@@ -293,7 +293,7 @@ void test_concurrent_policy_and_profile_stress() {
     test::TempDir tmp("seppia_eup_mt");
     const std::filesystem::path shared_path = tmp.child("shared.eup");
     const std::array<int, 4> counts{16, 16, 16, 16};
-    ExpertTierPolicy policy(counts, 0x5E991A0042ULL);
+    ExpertTierPlanner policy(counts, 0x5E991A0042ULL);
     const std::array<int32_t, 4> seed_ids{0, 1, 2, 3};
     policy.record_hits(0, seed_ids, 512);
     SEPPIA_TEST_CHECK(save_usage_profile(shared_path, policy.snapshot_profile()));

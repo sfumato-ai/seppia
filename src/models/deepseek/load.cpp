@@ -900,7 +900,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
     nv_stage.drain();
     cuda::sync_setup(stream);
 
-    std::vector<ExpertLayerDesc> tier_descs;
+    std::vector<ExpertLayerSpec> tier_descs;
     tier_descs.reserve(expert_metas.size());
     for (const auto& em : expert_metas) {
         const auto lp = expert_binding(cfg.memory_plan, em.layout, expert_metas.size());
@@ -910,7 +910,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
                                                out->cfg.inter_size, stream, nv_stage);
             continue;
         }
-        ExpertLayerDesc desc{};
+        ExpertLayerSpec desc{};
         desc.layer = lp.layer;
         desc.experts = em.layout.experts;
         desc.fetch_scratch_slots = lp.fetch_scratch_slots;

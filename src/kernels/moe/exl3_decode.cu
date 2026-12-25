@@ -916,7 +916,7 @@ std::size_t exl3_v2_scratch_bytes(int m, const Shape& shape) noexcept {
 
 const float* exl3_up_down_slots(const uint16_t* x_bf16, int m, const int32_t* idx, const float* wts,
                                 const Expert& expert, void* ws, std::size_t ws_bytes,
-                                const LaunchPolicy& policy, cudaStream_t stream,
+                                const LaunchConfig& policy, cudaStream_t stream,
                                 const Shape& shape, uint16_t* opt_act_bf16) {
     SEPPIA_CHECK(exl3_supports_v2(expert, m, shape),
                  "moe::exl3_up_down_slots: expert or shape does not satisfy V2 requirements");

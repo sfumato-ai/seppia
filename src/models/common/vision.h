@@ -52,15 +52,15 @@ struct WeightStorage {
 
 class LayerStreamer {
   public:
-    class [[nodiscard]] Lease {
+    class [[nodiscard]] Pin {
       public:
-        Lease() noexcept = default;
-        ~Lease() noexcept;
+        Pin() noexcept = default;
+        ~Pin() noexcept;
 
-        Lease(const Lease&) = delete;
-        Lease& operator=(const Lease&) = delete;
-        Lease(Lease&& other) noexcept;
-        Lease& operator=(Lease&& other) noexcept;
+        Pin(const Pin&) = delete;
+        Pin& operator=(const Pin&) = delete;
+        Pin(Pin&& other) noexcept;
+        Pin& operator=(Pin&& other) noexcept;
 
         const std::byte* data() const noexcept { return ptr_; }
         explicit operator bool() const noexcept { return ptr_ != nullptr; }
@@ -69,7 +69,7 @@ class LayerStreamer {
         friend class LayerStreamer;
         enum class Kind : uint8_t { none = 0, slot0 = 1, slot1 = 2, epilogue = 3, resident = 4 };
 
-        Lease(LayerStreamer* owner, const std::byte* ptr, Kind kind, Stream stream) noexcept;
+        Pin(LayerStreamer* owner, const std::byte* ptr, Kind kind, Stream stream) noexcept;
         void release() noexcept;
 
         LayerStreamer* owner_ = nullptr;
@@ -86,21 +86,21 @@ class LayerStreamer {
 
     void drain() noexcept;
 
-    [[nodiscard]] Lease begin_prologue_and_layer0(const WeightStorage& st, const StageBuffer& stage,
-                                                  std::size_t pro_off, std::size_t pro_bytes,
-                                                  std::size_t layers_off,
-                                                  std::size_t layer_stride_bytes, int num_layers,
-                                                  Stream compute_stream);
-    [[nodiscard]] Lease acquire_layer(const WeightStorage& st, int i, int num_layers,
-                                      const StageBuffer& stage, std::size_t layers_off,
-                                      std::size_t layer_stride_bytes, Stream compute_stream);
-    [[nodiscard]] Lease acquire_epilogue(const WeightStorage& st, const StageBuffer& stage,
-                                         std::size_t ep_off, std::size_t ep_bytes,
-                                         Stream compute_stream);
+    [[nodiscard]] Pin begin_prologue_and_layer0(const WeightStorage& st, const StageBuffer& stage,
+                                                std::size_t pro_off, std::size_t pro_bytes,
+                                                std::size_t layers_off,
+                                                std::size_t layer_stride_bytes, int num_layers,
+                                                Stream compute_stream);
+    [[nodiscard]] Pin acquire_layer(const WeightStorage& st, int i, int num_layers,
+                                    const StageBuffer& stage, std::size_t layers_off,
+                                    std::size_t layer_stride_bytes, Stream compute_stream);
+    [[nodiscard]] Pin acquire_epilogue(const WeightStorage& st, const StageBuffer& stage,
+                                       std::size_t ep_off, std::size_t ep_bytes,
+                                       Stream compute_stream);
 
   private:
     void wait_epilogue_if_recorded();
-    void release_lease(Lease::Kind kind, Stream compute_stream) noexcept;
+    void release_pin(Pin::Kind kind, Stream compute_stream) noexcept;
     void check_pending_error();
 
     cuda::OwnedStream copy_stream_;
@@ -109,7 +109,7 @@ class LayerStreamer {
     cuda::Event epilogue_done_;
     cudaError_t pending_release_error_ = cudaSuccess;
     bool epilogue_recorded_ = false;
-    bool has_active_lease_ = false;
+    bool has_active_pin_ = false;
 };
 
 const checkpoint::TensorInfo& require_first(const checkpoint::Bundle& b,

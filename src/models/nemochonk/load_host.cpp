@@ -239,7 +239,7 @@ std::vector<lora::Linear> build_lora_linear_table(const ArchConfig& arch) {
 }  // namespace
 
 lora::Stack open_adapters(const ArchConfig& arch, lora::AdapterFiles files) {
-    lora::KeyPolicy policy{};
+    lora::KeyOps policy{};
     policy.ctx = &arch.schedule;
     policy.alias = &resolve_lora_alias_cb;
     policy.expected_arch = "nemochonk";

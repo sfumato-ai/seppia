@@ -261,7 +261,7 @@ class Sampler {
 
     SlotInput* dev_slot_inputs_ = nullptr;
     SlotSampling* dev_slot_sampling_ = nullptr;
-    kernels::head::SlotModifierDesc* dev_slot_modifiers_ = nullptr;
+    kernels::head::SlotModifierArgs* dev_slot_modifiers_ = nullptr;
     int32_t* dev_draft_token_ids_ = nullptr;
     int32_t* dev_sampled_tokens_ = nullptr;
     int32_t* dev_slot_accepted_tokens_ = nullptr;
@@ -277,7 +277,7 @@ class Sampler {
 
     SlotInput* host_slot_inputs_ = nullptr;
     SlotSampling* host_slot_sampling_ = nullptr;
-    kernels::head::SlotModifierDesc* host_slot_modifiers_ = nullptr;
+    kernels::head::SlotModifierArgs* host_slot_modifiers_ = nullptr;
     int32_t* host_draft_token_ids_ = nullptr;
     int32_t* host_sampled_tokens_ = nullptr;
     int32_t* host_slot_accepted_tokens_ = nullptr;

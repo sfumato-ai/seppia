@@ -50,7 +50,7 @@ struct Alias {
     bool swap_up_halves = false;
 };
 
-struct KeyPolicy {
+struct KeyOps {
     const void* ctx = nullptr;
     std::optional<Alias> (*alias)(const void* ctx, std::string_view raw_key) = nullptr;
     bool (*is_overlay)(const void* ctx, std::string_view tensor_name) = nullptr;
@@ -272,9 +272,9 @@ struct FactorLayout {
 
 using AdapterFiles = std::span<const std::pair<std::filesystem::path, float>>;
 
-Stack open_folded(AdapterFiles adapters, std::span<const Linear> linears, KeyPolicy policy = {});
+Stack open_folded(AdapterFiles adapters, std::span<const Linear> linears, KeyOps policy = {});
 FactorLayout factor_layout(const Stack& stack, Apply apply = Apply::fold);
-Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPolicy policy = {});
+Stack open(std::span<const File> files, std::span<const Linear> linears, KeyOps policy = {});
 const Linear* active_linear(const Stack& stack, Apply apply, std::string_view key) noexcept;
 inline bool has_entries(const Stack& stack, Apply apply, std::string_view key) noexcept {
     return active_linear(stack, apply, key) != nullptr;

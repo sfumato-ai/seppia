@@ -819,9 +819,9 @@ void pack_dense_to_q4_0_s8tc_chunked(const weights::Dense& src, void* dst_s8tc, 
     SEPPIA_CHECK(scratch_bytes > 0,
                  "dense::pack_dense_to_q4_0_s8tc_chunked: invalid scratch size");
     cuda::DeviceBuffer scratch(scratch_bytes);
-    struct StreamDrainGuard {
+    struct StreamDrain {
         Stream s = nullptr;
-        ~StreamDrainGuard() noexcept {
+        ~StreamDrain() noexcept {
             if (s != nullptr) cuda::drain_teardown(s);
         }
     } drain_guard{stream};

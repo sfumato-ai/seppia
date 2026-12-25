@@ -159,7 +159,7 @@ void fuzz_chat_corpus(const fs::path& dir) {
 void fuzz_grammar_corpus(const fs::path& dir) {
     const auto seeds = list_seeds(dir);
     const text::ChatFormat fmt = test::make_inkling2_test_format();
-    text::GrammarEngine gf(fmt);
+    text::GrammarCache gf(fmt);
     std::string prefill_txt(models::inkling2::k_message_model);
     prefill_txt.append(models::inkling2::k_content_text);
     const std::vector<int32_t> prefill_ids = fmt.tokenizer().encode(prefill_txt, true);

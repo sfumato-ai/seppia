@@ -181,7 +181,7 @@ struct SyntheticTwoLayerMoe {
         cfg.use_l2_prefetch = true;
         cfg.use_vmm = use_vmm;
         for (int l = 0; l < 2; ++l) {
-            SpillMoeLayerDesc d{};
+            SpillLayerSpec d{};
             d.layer = l;
             d.vram_slots = vram_slots;
             d.slot_weight = (l == 0) ? 1.5f : 1.0f;
@@ -621,7 +621,7 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
             ex.gate_up = kernels::GateUpLayout::interleaved;
             ex.w13_layout = kernels::ExpertLayout::row_major;
             ex.w2_layout = kernels::ExpertLayout::row_major;
-            SpillMoeLayerDesc ld{};
+            SpillLayerSpec ld{};
             ld.layer = l;
             ld.vram_slots = 4 + (l % 4);
             ld.w13_stride_bytes = syn.w13_stride;
@@ -696,7 +696,7 @@ void test_protected_spill_fill(GpuCtx& ctx) {
     cfg.layers[1].vram_slots = syn.vram_slots - 1;
     cfg.layers[1].is_host_unpinned = true;
     auto spill = SpillMoe::create(cfg, ctx.facts, ctx.stream.get());
-    model::MoeCacheBank bank;
+    model::MoeCache bank;
     bank.bind_spill(*spill);
     std::array<gpu::LayerExpertPlan, 2> placement{{{.layer = 1}, {.layer = 7}}};
     bank.report(placement);
@@ -966,7 +966,7 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
         ex.w13_layout = kernels::ExpertLayout::row_major;
         ex.w2_layout = kernels::ExpertLayout::row_major;
 
-        SpillMoeLayerDesc ld{};
+        SpillLayerSpec ld{};
         ld.layer = l;
         ld.vram_slots = k_vram_slots;
         ld.w13_stride_bytes = w13_stride;

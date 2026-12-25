@@ -476,7 +476,7 @@ lora::Stack open_adapters(const ArchParams& arch, const WeightNames& names,
         linears.push_back({lp + "mlp_down", h, inter, h, false, 0});
     }
     const LoraAliasCtx aliases{&arch, names.fuse_qkvg, names.fuse_gate_up};
-    lora::KeyPolicy policy{};
+    lora::KeyOps policy{};
     policy.ctx = &aliases;
     policy.alias = &resolve_muse_lora_alias;
     return lora::open_folded(files, linears, std::move(policy));

@@ -146,7 +146,7 @@ bool test_sh9_hc_post_combine_pdl_and_graph_parity(const GpuContext& ctx, Rng& r
                 }
                 const auto q8 = x_q8_ready ? dense::q8_1_scratch(0) : dense::Q8Scratch{};
 
-                auto run_chain = [&](const moe::LaunchPolicy& pol,
+                auto run_chain = [&](const moe::LaunchConfig& pol,
                                      DeviceArray<uint16_t>& hc_st,
                                      DeviceArray<uint16_t>& hc_n) {
                     d_ws.poison(0xFF, stream);

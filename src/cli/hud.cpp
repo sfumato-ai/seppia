@@ -401,18 +401,18 @@ std::string format_hud(const HudState& state, bool color, std::size_t rows, int 
     return out;
 }
 
-void HudTracker::note_accept(double accept) { last_accept_ = accept; }
+void HudStats::note_accept(double accept) { last_accept_ = accept; }
 
-void HudTracker::reset_in_flight() {
+void HudStats::reset_in_flight() {
     state_.in_flight = HudInFlight{};
     state_.in_flight.rate_tok_s = rate_tok_s_;
 }
 
-void HudTracker::tick(double elapsed_s) {
+void HudStats::tick(double elapsed_s) {
     if (state_.in_flight.active) state_.in_flight.elapsed_s = elapsed_s;
 }
 
-void HudTracker::feed(std::string_view word, std::string_view fields) {
+void HudStats::feed(std::string_view word, std::string_view fields) {
     if (word == "start") {
         reset_in_flight();
         state_.in_flight.active = true;
@@ -614,7 +614,7 @@ struct Hud::Impl {
     std::thread painter;
     std::mutex mu;
     std::condition_variable cv;
-    HudTracker tracker;
+    HudStats tracker;
     std::chrono::steady_clock::time_point started{};
 
     void note_perf(const perf::Summary& s) {

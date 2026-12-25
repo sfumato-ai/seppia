@@ -24,14 +24,14 @@ void swa_ring_commit_range(const void* k_new_bf16, const void* v_new_bf16, void*
                            const kernels::TreeCommit* commit_dev, int window, int kv_heads,
                            int head_dim, Stream stream);
 
-struct SwaLayerRingDesc {
+struct SwaLayerRingArgs {
     const void* k_stash = nullptr;
     const void* v_stash = nullptr;
     void* k_ring_base = nullptr;
     void* v_ring_base = nullptr;
 };
 
-void swa_ring_commit_layers(const SwaLayerRingDesc* descs_dev, int num_layers, int64_t pos0,
+void swa_ring_commit_layers(const SwaLayerRingArgs* descs_dev, int num_layers, int64_t pos0,
                             const int64_t* pos_dev, int count,
                             const kernels::TreeCommit* commit_dev, int window, int kv_heads,
                             int head_dim, Stream stream);
@@ -41,7 +41,7 @@ void swa_ring_write_slots(const void* k_src_bf16, const void* v_src_bf16, void* 
                           const kernels::SlotInput* slots_dev, int bucket_slots, int max_rows,
                           int window, int kv_heads, int head_dim, Stream stream);
 
-void swa_ring_commit_slots_layers(const SwaLayerRingDesc* descs_dev, int num_layers,
+void swa_ring_commit_slots_layers(const SwaLayerRingArgs* descs_dev, int num_layers,
                                   int64_t ring_slot_stride_bytes,
                                   const kernels::SlotInput* slots_dev,
                                   const int32_t* slot_accepted_dev,

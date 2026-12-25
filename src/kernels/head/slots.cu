@@ -556,12 +556,12 @@ __device__ __forceinline__ float penalize_logit_slot(float z, int count, float p
 __global__ void __launch_bounds__(256)
 apply_penalties_slots_kernel(float* __restrict__ logits, int vocab, int64_t stride,
                              const SlotInput* __restrict__ slots,
-                             const SlotModifierDesc* __restrict__ mods,
+                             const SlotModifierArgs* __restrict__ mods,
                              const int32_t* __restrict__ draft_tokens) {
     const int b = static_cast<int>(blockIdx.y);
     const SlotInput si = slots[b];
     if (si.slot_id < 0) return;
-    const SlotModifierDesc md = mods[b];
+    const SlotModifierArgs md = mods[b];
     if (!md.has_penalties || md.counts_dev == nullptr) return;
     const int v = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (v >= vocab) return;
@@ -602,11 +602,11 @@ apply_penalties_slots_kernel(float* __restrict__ logits, int vocab, int64_t stri
 __global__ void __launch_bounds__(128)
 apply_logit_bias_slots_kernel(float* __restrict__ logits, int vocab, int64_t stride,
                               const SlotInput* __restrict__ slots,
-                              const SlotModifierDesc* __restrict__ mods) {
+                              const SlotModifierArgs* __restrict__ mods) {
     const int b = static_cast<int>(blockIdx.y);
     const SlotInput si = slots[b];
     if (si.slot_id < 0) return;
-    const SlotModifierDesc md = mods[b];
+    const SlotModifierArgs md = mods[b];
     const int idx = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
     if (idx >= md.num_biases || md.bias_ids_dev == nullptr || md.bias_vals_dev == nullptr) return;
     const int32_t tok = md.bias_ids_dev[idx];
@@ -831,7 +831,7 @@ verify_coupled_topk_slots_kernel(const int32_t* __restrict__ topk_ids,
 
 void apply_slot_modifiers_slots(float* logits_dev, int bucket_slots, int vocab,
                                 int64_t logits_stride_elems, const SlotInput* slots_dev,
-                                const SlotModifierDesc* modifiers_dev,
+                                const SlotModifierArgs* modifiers_dev,
                                 const int32_t* draft_tokens_dev, Stream stream) {
     SEPPIA_CHECK(bucket_slots >= 1 && bucket_slots <= k_max_active_slots,
                  "head::apply_slot_modifiers_slots: bucket_slots out of range");

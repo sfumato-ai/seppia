@@ -1039,7 +1039,7 @@ struct StubWideDrafter final : seppia::draft::Drafter {
 
 bool test_wide_verify_policy() {
     bool ok = true;
-    const models::WideVerifyPolicy pol{};
+    const models::WideVerifyConfig pol{};
     for (const auto& [in, want] : std::array<std::pair<int, int>, 10>{
              {{0, 0}, {14, 0}, {15, 15}, {30, 15}, {31, 31}, {62, 31}, {63, 63}, {126, 63}, {127, 127}, {200, 127}}}) {
         ok &= (pol.bucket_draft_tokens(in) == want);
@@ -1056,7 +1056,7 @@ bool test_wide_verify_policy() {
     ok &= (pol.plan(d, buf, 128, 20, 256, 0.0f, nullptr, &raw) == 15 && raw == 19);
     ok &= (pol.plan(d, buf, 128, 256, 10, 0.0f, nullptr, &raw) == 0 && raw == 9 &&
            pol.plan(d, buf, 128, 256, 10, 0.0f, nullptr) == 0);
-    models::WideVerifyPolicy greedy_only = pol;
+    models::WideVerifyConfig greedy_only = pol;
     greedy_only.allow_sampled = false;
     ok &= (greedy_only.plan(d, buf, 128, 256, 256, 0.7f, nullptr, &raw) == 0 && raw == 0);
 
@@ -1068,7 +1068,7 @@ bool test_wide_verify_policy() {
     acc = 0;
     next_tok = -1;
     ok &= (!models::match_wide_slice(hit_all, batch, 0, acc, next_tok) && acc == 4 && next_tok == 88);
-    std::printf("%s WideVerifyPolicy bucketing & bounds\n", ok ? "PASS" : "FAIL");
+    std::printf("%s WideVerifyConfig bucketing & bounds\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 

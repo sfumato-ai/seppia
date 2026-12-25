@@ -221,7 +221,7 @@ lora::Stack open_adapters(const checkpoint::Bundle& bundle, const ModelConfig& m
         .gdn_v_heads = gdn_v,
     };
     const auto linears = collect_dense_linears(aliases, model, embed_host);
-    lora::KeyPolicy policy{};
+    lora::KeyOps policy{};
     policy.ctx = &aliases;
     policy.alias = &resolve_lora_alias;
     if (const auto* file = bundle.gguf()) {
