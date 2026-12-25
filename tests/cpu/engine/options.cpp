@@ -2992,10 +2992,21 @@ void test_drafter_candidate_boundaries() {
         SEPPIA_TEST_CHECK(!selected.plan.spec_plan->is_auto);
     }
     {
+        Options forced = opts;
+        forced.drafter.host_codebooks = false;
+        std::size_t lo = 1;
+        std::size_t hi = test_fixtures::k_gib;
+        while (lo < hi) {
+            const std::size_t mid = lo + (hi - lo) / 2;
+            PlanHardware probe_hw = hw;
+            probe_hw.host.has_pin_limit_override = true;
+            probe_hw.host.pin_limit_bytes = mid;
+            if (plan_model_memory(forced, detected, probe_hw).plan.is_feasible) hi = mid;
+            else lo = mid + 1;
+        }
         PlanHardware tight = hw;
         tight.host.has_pin_limit_override = true;
-        tight.host.pin_limit_bytes = 1;
-        Options forced = opts;
+        tight.host.pin_limit_bytes = lo;
         forced.drafter.host_codebooks = true;
         const auto rejected = plan_model_memory(forced, detected, tight);
         SEPPIA_TEST_CHECK(!rejected.plan.is_feasible && !rejected.drafter_dropped_for_vram);
