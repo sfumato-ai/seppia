@@ -1,10 +1,13 @@
 #include "core/checkpoint.h"
+#include "core/os.h"
 #include "core/perf.h"
 #include "core/safetensors.h"
 #include "gguf_writer.h"
 #include "gpu/layout.h"
 #include "models/common/host_table.h"
+#include "models/qwen4/arch.h"
 #include "models/qwen4/ple.h"
+#include "models/qwen4/probe.h"
 #include "seppia/vram.h"
 #include "seppia/weights.h"
 #include "test_support.h"
@@ -457,6 +460,138 @@ void test_host_table_cache_ssot_pure_mem_and_planner_parity() {
     }
 }
 
+void test_choose_ple_ring_bytes_and_probe_parity() {
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    constexpr std::size_t k_bf16_per_tok = std::size_t{q4::k_ple_embed_dim} * sizeof(uint16_t);
+
+    SEPPIA_TEST_EQ(q4::choose_ple_ring_bytes(q4::PleRingBudget{}), std::size_t{0});
+
+    const std::size_t default_24g_2k = q4::choose_ple_ring_bytes(q4::PleRingBudget{
+        .chunk_tokens = 2048,
+        .min_step_rows = q4::k_max_step_rows,
+        .per_tok_bytes = k_bf16_per_tok,
+        .vram_bytes = 24u * k_gib,
+        .ram_avail_bytes = 64u * k_gib,
+        .ram_headroom_bytes = 4u * k_gib,
+        .host_pin_limit_bytes = 32u * k_gib,
+    });
+    SEPPIA_TEST_EQ(default_24g_2k, 8u * k_mib);
+
+    const std::size_t default_24g_16k = q4::choose_ple_ring_bytes(q4::PleRingBudget{
+        .chunk_tokens = 16384,
+        .min_step_rows = q4::k_max_step_rows,
+        .per_tok_bytes = k_bf16_per_tok,
+        .vram_bytes = 24u * k_gib,
+        .ram_avail_bytes = 64u * k_gib,
+        .ram_headroom_bytes = 4u * k_gib,
+        .host_pin_limit_bytes = 32u * k_gib,
+    });
+    SEPPIA_TEST_EQ(default_24g_16k, 32u * k_mib);
+
+    const std::size_t high_96g_16k = q4::choose_ple_ring_bytes(q4::PleRingBudget{
+        .chunk_tokens = 16384,
+        .min_step_rows = q4::k_max_step_rows,
+        .per_tok_bytes = k_bf16_per_tok,
+        .vram_bytes = 96u * k_gib,
+        .ram_avail_bytes = 128u * k_gib,
+        .ram_headroom_bytes = 4u * k_gib,
+        .host_pin_limit_bytes = 64u * k_gib,
+    });
+    SEPPIA_TEST_EQ(high_96g_16k, 64u * k_mib);
+
+    const std::size_t high_96g_wide = q4::choose_ple_ring_bytes(q4::PleRingBudget{
+        .chunk_tokens = 16384,
+        .min_step_rows = q4::k_max_step_rows,
+        .per_tok_bytes = 4u * k_bf16_per_tok,
+        .vram_bytes = 96u * k_gib,
+        .ram_avail_bytes = 128u * k_gib,
+        .ram_headroom_bytes = 4u * k_gib,
+        .host_pin_limit_bytes = 64u * k_gib,
+    });
+    SEPPIA_TEST_EQ(high_96g_wide, 128u * k_mib);
+
+    const std::size_t low_ram = q4::choose_ple_ring_bytes(q4::PleRingBudget{
+        .chunk_tokens = 16384,
+        .min_step_rows = q4::k_max_step_rows,
+        .per_tok_bytes = k_bf16_per_tok,
+        .vram_bytes = 96u * k_gib,
+        .ram_avail_bytes = 2u * k_gib,
+        .ram_headroom_bytes = 4u * k_gib,
+        .host_pin_limit_bytes = 64u * k_gib,
+    });
+    SEPPIA_TEST_EQ(low_ram, q4::k_ple_ring_floor_bytes);
+
+    const std::size_t tight_pin = q4::choose_ple_ring_bytes(q4::PleRingBudget{
+        .chunk_tokens = 16384,
+        .min_step_rows = q4::k_max_step_rows,
+        .per_tok_bytes = k_bf16_per_tok,
+        .vram_bytes = 96u * k_gib,
+        .ram_avail_bytes = 64u * k_gib,
+        .ram_headroom_bytes = 4u * k_gib,
+        .host_pin_limit_bytes = 128u * k_mib,
+    });
+    SEPPIA_TEST_EQ(tight_pin, q4::k_ple_ring_floor_bytes);
+
+    const std::size_t unknown_vram = q4::choose_ple_ring_bytes(q4::PleRingBudget{
+        .chunk_tokens = 16384,
+        .min_step_rows = q4::k_max_step_rows,
+        .per_tok_bytes = k_bf16_per_tok,
+        .vram_bytes = 0u,
+    });
+    SEPPIA_TEST_EQ(unknown_vram, q4::k_ple_ring_default_cap_bytes);
+
+    const std::size_t small_chunk = q4::choose_ple_ring_bytes(q4::PleRingBudget{
+        .chunk_tokens = 32,
+        .min_step_rows = q4::k_max_step_rows,
+        .per_tok_bytes = k_bf16_per_tok,
+        .vram_bytes = 24u * k_gib,
+    });
+    SEPPIA_TEST_EQ(small_chunk, static_cast<std::size_t>(q4::k_max_step_rows) * k_bf16_per_tok);
+
+    ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
+    cfg.ple_layer_idx = 1;
+    cfg.ple_embed_dim = q4::k_ple_embed_dim;
+    models::FootprintProbeInput in{};
+    in.config = cfg;
+    in.profile.prefill_chunk_tokens = 16384;
+    in.profile.precision.kv = kv::Format::fp8;
+    in.facts.cc_major = 8;
+    in.facts.cc_minor = 9;
+    in.facts.has_fp8 = true;
+
+    const std::size_t ram_avail = os::ram_available_bytes();
+    const std::size_t ram_headroom = os::host_pin_headroom_bytes();
+    const std::size_t pin_limit = os::host_pin_limit_bytes();
+
+    in.facts.vram_bytes = 24u * k_gib;
+    const gpu::ModelFootprint fp24 = q4::family().probe_footprint(in);
+    const std::size_t ring24 = q4::choose_ple_ring_bytes(q4::PleRingBudget{
+        .chunk_tokens = 16384,
+        .min_step_rows = q4::k_max_step_rows,
+        .per_tok_bytes = k_bf16_per_tok,
+        .vram_bytes = 24u * k_gib,
+        .ram_avail_bytes = ram_avail,
+        .ram_headroom_bytes = ram_headroom,
+        .host_pin_limit_bytes = pin_limit,
+    });
+
+    in.facts.vram_bytes = 96u * k_gib;
+    const gpu::ModelFootprint fp96 = q4::family().probe_footprint(in);
+    const std::size_t ring96 = q4::choose_ple_ring_bytes(q4::PleRingBudget{
+        .chunk_tokens = 16384,
+        .min_step_rows = q4::k_max_step_rows,
+        .per_tok_bytes = k_bf16_per_tok,
+        .vram_bytes = 96u * k_gib,
+        .ram_avail_bytes = ram_avail,
+        .ram_headroom_bytes = ram_headroom,
+        .host_pin_limit_bytes = pin_limit,
+    });
+
+    SEPPIA_TEST_CHECK(ring96 >= ring24);
+    SEPPIA_TEST_EQ(fp96.decode_scratch_bytes - fp24.decode_scratch_bytes, 2u * (ring96 - ring24));
+}
+
 }  // namespace
 
 int main() {
@@ -467,5 +602,6 @@ int main() {
         test_ple_from_bundle_and_load_reject_corrupt_metadata();
         test_ple_io_modes_cache_clamp_and_prefetch_tsan();
         test_host_table_cache_ssot_pure_mem_and_planner_parity();
+        test_choose_ple_ring_bytes_and_probe_parity();
     });
 }

@@ -679,17 +679,16 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         state_->ple_active_slot = 0;
         state_->ple_row_bytes = weights_->ple_table.row_bytes();
         const int n_heads = weights_->ple_table.params().n_heads;
-        const int chunk_cap = std::max(k_max_step_rows, cfg_.profile.prefill_chunk_tokens);
         const std::size_t per_tok_bytes = static_cast<std::size_t>(n_heads) * state_->ple_row_bytes;
-        std::size_t max_ring_bytes = k_max_ple_ring_bytes;
-        if (!os::has_ram_headroom(max_ring_bytes * 2u, os::host_pin_headroom_bytes())) {
-            max_ring_bytes = std::min(max_ring_bytes, std::size_t{8} << 20);
-        }
-        const std::size_t want_bytes =
-            std::min(max_ring_bytes, static_cast<std::size_t>(chunk_cap) * per_tok_bytes);
-        const std::size_t stage_bytes = math::align_up(
-            std::max(want_bytes, static_cast<std::size_t>(k_max_step_rows) * per_tok_bytes),
-            k_align_bytes);
+        const std::size_t stage_bytes = choose_ple_ring_bytes(PleRingBudget{
+            .chunk_tokens = cfg_.profile.prefill_chunk_tokens,
+            .min_step_rows = k_max_step_rows,
+            .per_tok_bytes = per_tok_bytes,
+            .vram_bytes = cfg_.facts.vram_bytes,
+            .ram_avail_bytes = os::ram_available_bytes(),
+            .ram_headroom_bytes = os::host_pin_headroom_bytes(),
+            .host_pin_limit_bytes = os::host_pin_limit_bytes(),
+        });
         state_->ple_max_stage_tokens = static_cast<int>(stage_bytes / per_tok_bytes);
         for (int s = 0; s < 2; ++s) {
             const auto idx = static_cast<std::size_t>(s);

@@ -12,11 +12,13 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace seppia::models::qwen4 {
@@ -69,7 +71,58 @@ inline constexpr int k_max_ple_ngram = 4;
 inline constexpr int k_max_ple_heads = 32;
 inline constexpr int k_max_prefill_chunk_tokens = 16384;
 inline constexpr int k_min_vram_clamped_chunk = 2048;
-inline constexpr std::size_t k_max_ple_ring_bytes = std::size_t{32} << 20;
+inline constexpr std::size_t k_ple_ring_floor_bytes = std::size_t{8} << 20;
+inline constexpr std::size_t k_ple_ring_default_cap_bytes = std::size_t{32} << 20;
+inline constexpr std::size_t k_ple_ring_max_cap_bytes = std::size_t{128} << 20;
+inline constexpr std::size_t k_ple_ring_align_bytes = 256;
+
+struct PleRingBudget {
+    int chunk_tokens = 0;
+    int min_step_rows = 1;
+    std::size_t per_tok_bytes = 0;
+    std::size_t vram_bytes = 0;
+    std::size_t ram_avail_bytes = 0;
+    std::size_t ram_headroom_bytes = 0;
+    std::size_t host_pin_limit_bytes = 0;
+};
+static_assert(std::is_trivially_copyable_v<PleRingBudget>);
+
+constexpr std::size_t choose_ple_ring_bytes(const PleRingBudget& in) noexcept {
+    if (in.per_tok_bytes == 0u) return 0u;
+    const int min_rows = std::max(1, in.min_step_rows);
+    const int chunk = std::max(min_rows, std::min(in.chunk_tokens, k_max_prefill_chunk_tokens));
+    const std::size_t max_sz = std::numeric_limits<std::size_t>::max();
+    const std::size_t min_bytes =
+        in.per_tok_bytes > max_sz / static_cast<std::size_t>(min_rows)
+            ? max_sz
+            : static_cast<std::size_t>(min_rows) * in.per_tok_bytes;
+    const std::size_t want_bytes =
+        in.per_tok_bytes > max_sz / static_cast<std::size_t>(chunk)
+            ? max_sz
+            : static_cast<std::size_t>(chunk) * in.per_tok_bytes;
+
+    std::size_t cap_bytes =
+        in.vram_bytes > 0u
+            ? std::clamp(in.vram_bytes / std::size_t{768}, k_ple_ring_floor_bytes,
+                         k_ple_ring_max_cap_bytes)
+            : k_ple_ring_default_cap_bytes;
+
+    if (in.ram_avail_bytes > 0u || in.ram_headroom_bytes > 0u) {
+        const std::size_t ram_excess =
+            in.ram_avail_bytes > in.ram_headroom_bytes
+                ? (in.ram_avail_bytes - in.ram_headroom_bytes)
+                : std::size_t{0};
+        const std::size_t ram_slot_cap = ram_excess / std::size_t{2};
+        cap_bytes = std::min(cap_bytes, std::max(k_ple_ring_floor_bytes, ram_slot_cap));
+    }
+    if (in.host_pin_limit_bytes > 0u) {
+        const std::size_t pin_slot_cap = in.host_pin_limit_bytes / std::size_t{16};
+        cap_bytes = std::min(cap_bytes, std::max(k_ple_ring_floor_bytes, pin_slot_cap));
+    }
+
+    const std::size_t bounded = std::max(min_bytes, std::min(want_bytes, cap_bytes));
+    return math::align_up(bounded, k_ple_ring_align_bytes);
+}
 
 constexpr bool is_full_attn(int layer, int interval = k_full_interval) noexcept {
     return interval > 0 && ((layer + 1) % interval) == 0;
