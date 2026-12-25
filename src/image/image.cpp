@@ -27,7 +27,8 @@ int checked_tokens(const GridSpec& grid, int height_px, int width_px) {
     return count;
 }
 
-void check_dimensions(int width_px, int height_px, int raw_channels, const Limits& limits) {
+void check_dimensions(int width_px, int height_px, int raw_channels, const Limits& limits,
+                      bool is_16bit = false) {
     if (width_px < 1 || height_px < 1) throw Error("image has no pixels");
     const std::int64_t pixels = std::int64_t(width_px) * height_px;
     if (width_px > limits.max_side_px || height_px > limits.max_side_px ||
@@ -36,8 +37,9 @@ void check_dimensions(int width_px, int height_px, int raw_channels, const Limit
                     " pixels is too large (at most " + std::to_string(limits.max_side_px) +
                     " per side and " + std::to_string(limits.max_pixels) + " in all)");
     }
-    const std::size_t bytes_per_pixel =
-        static_cast<std::size_t>(std::clamp(raw_channels, 1, 4)) + 3u;
+    const std::size_t raw_bpp =
+        static_cast<std::size_t>(std::clamp(raw_channels, 1, 4)) * (is_16bit ? 2u : 1u);
+    const std::size_t bytes_per_pixel = raw_bpp + 3u;
     if (limits.max_decoded_bytes > 0 &&
         static_cast<std::uint64_t>(pixels) > limits.max_decoded_bytes / bytes_per_pixel) {
         throw Error("image of " + std::to_string(width_px) + "x" + std::to_string(height_px) +
@@ -49,6 +51,49 @@ void check_dimensions(int width_px, int height_px, int raw_channels, const Limit
 bool is_webp(std::span<const std::uint8_t> bytes) noexcept {
     return bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
            std::memcmp(bytes.data() + 8, "WEBP", 4) == 0;
+}
+
+bool is_png(std::span<const std::uint8_t> bytes) noexcept {
+    static constexpr std::array<std::uint8_t, 8> k_sig = {
+        0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au,
+    };
+    return bytes.size() >= k_sig.size() &&
+           std::memcmp(bytes.data(), k_sig.data(), k_sig.size()) == 0;
+}
+
+std::uint32_t read_be32(const std::uint8_t* p) noexcept {
+    return (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) |
+           (std::uint32_t(p[2]) << 8) | std::uint32_t(p[3]);
+}
+
+std::uint32_t read_le32(const std::uint8_t* p) noexcept {
+    return std::uint32_t(p[0]) | (std::uint32_t(p[1]) << 8) |
+           (std::uint32_t(p[2]) << 16) | (std::uint32_t(p[3]) << 24);
+}
+
+int parse_tiff_exif_orientation(std::span<const std::uint8_t> tiff) noexcept {
+    if (tiff.size() < 8) return 1;
+    const std::uint8_t* t = tiff.data();
+    const std::size_t tlen = tiff.size();
+    const bool le = (t[0] == 'I' && t[1] == 'I');
+    if (!le && !(t[0] == 'M' && t[1] == 'M')) return 1;
+    auto r16 = [&](std::size_t o) noexcept {
+        return std::uint16_t(le ? (t[o] | (std::uint16_t(t[o + 1]) << 8))
+                                : ((std::uint16_t(t[o]) << 8) | t[o + 1]));
+    };
+    auto r32 = [&](std::size_t o) noexcept {
+        return le ? (std::uint32_t(r16(o)) | (std::uint32_t(r16(o + 2)) << 16))
+                  : ((std::uint32_t(r16(o)) << 16) | r16(o + 2));
+    };
+    const std::size_t ifd = r16(2) == 0x002Au ? r32(4) : 0u;
+    if (ifd < 8 || ifd + 2 > tlen) return 1;
+    for (std::size_t i = 0, n = r16(ifd); i < n && ifd + 2 + (i + 1) * 12 <= tlen; ++i) {
+        const std::size_t e = ifd + 2 + i * 12;
+        if (r16(e) == 0x0112u && r16(e + 2) == 3u && r32(e + 4) == 1u) {
+            return (r16(e + 8) >= 1 && r16(e + 8) <= 8) ? static_cast<int>(r16(e + 8)) : 1;
+        }
+    }
+    return 1;
 }
 
 int parse_jpeg_exif_orientation(std::span<const std::uint8_t> bytes) noexcept {
@@ -64,31 +109,77 @@ int parse_jpeg_exif_orientation(std::span<const std::uint8_t> bytes) noexcept {
         const std::size_t len = (std::size_t(bytes[pos]) << 8) | bytes[pos + 1];
         if (len < 2 || pos + len > bytes.size()) return 1;
         if (m == 0xE1 && len >= 16 && std::memcmp(bytes.data() + pos + 2, "Exif\0\0", 6) == 0) {
-            const std::uint8_t* t = bytes.data() + pos + 8;
-            const std::size_t tlen = len - 8;
-            const bool le = (t[0] == 'I' && t[1] == 'I');
-            if (!le && !(t[0] == 'M' && t[1] == 'M')) return 1;
-            auto r16 = [&](std::size_t o) noexcept {
-                return std::uint16_t(le ? (t[o] | (std::uint16_t(t[o + 1]) << 8))
-                                        : ((std::uint16_t(t[o]) << 8) | t[o + 1]));
-            };
-            auto r32 = [&](std::size_t o) noexcept {
-                return le ? (std::uint32_t(r16(o)) | (std::uint32_t(r16(o + 2)) << 16))
-                          : ((std::uint32_t(r16(o)) << 16) | r16(o + 2));
-            };
-            const std::size_t ifd = r16(2) == 0x002Au ? r32(4) : 0u;
-            if (ifd < 8 || ifd + 2 > tlen) return 1;
-            for (std::size_t i = 0, n = r16(ifd); i < n && ifd + 2 + (i + 1) * 12 <= tlen; ++i) {
-                const std::size_t e = ifd + 2 + i * 12;
-                if (r16(e) == 0x0112u && r16(e + 2) == 3u && r32(e + 4) == 1u) {
-                    return (r16(e + 8) >= 1 && r16(e + 8) <= 8) ? static_cast<int>(r16(e + 8)) : 1;
-                }
-            }
-            return 1;
+            return parse_tiff_exif_orientation(bytes.subspan(pos + 8, len - 8));
         }
         pos += len;
     }
     return 1;
+}
+
+struct PngPreScan {
+    bool valid_ihdr = false;
+    bool is_16bit = false;
+    int exif_orientation = 1;
+};
+
+PngPreScan prescan_png(std::span<const std::uint8_t> bytes, const Limits& limits) {
+    PngPreScan info{};
+    if (!is_png(bytes)) return info;
+    std::size_t pos = 8;
+    std::size_t total_idat_bytes = 0;
+    const std::size_t max_idat_bytes =
+        limits.max_decoded_bytes > 0 ? std::max<std::size_t>(limits.max_decoded_bytes, std::size_t{16} << 20)
+                                     : (std::size_t{192} << 20);
+    while (pos + 12 <= bytes.size()) {
+        const std::uint32_t len = read_be32(bytes.data() + pos);
+        if (len > 0x7FFFFFFFu || std::size_t(len) > bytes.size() - pos - 12u) {
+            throw Error("PNG image has malformed or truncated chunk");
+        }
+        const std::uint8_t* type = bytes.data() + pos + 4;
+        const std::span<const std::uint8_t> payload = bytes.subspan(pos + 8, len);
+        if (std::memcmp(type, "IHDR", 4) == 0 && len >= 13) {
+            info.valid_ihdr = true;
+            info.is_16bit = (payload[8] == 16u);
+        } else if (std::memcmp(type, "IDAT", 4) == 0) {
+            if (len > max_idat_bytes || total_idat_bytes > max_idat_bytes - len) {
+                throw Error("PNG image compressed data exceeds decoded memory limit");
+            }
+            total_idat_bytes += len;
+        } else if (std::memcmp(type, "eXIf", 4) == 0 && info.exif_orientation == 1) {
+            info.exif_orientation = parse_tiff_exif_orientation(payload);
+        } else if (std::memcmp(type, "IEND", 4) == 0) {
+            break;
+        }
+        pos += 12u + std::size_t(len);
+    }
+    return info;
+}
+
+int parse_webp_exif_orientation(std::span<const std::uint8_t> bytes) noexcept {
+    if (!is_webp(bytes)) return 1;
+    std::size_t pos = 12;
+    while (pos + 8 <= bytes.size()) {
+        const std::uint8_t* fourcc = bytes.data() + pos;
+        const std::uint32_t len = read_le32(bytes.data() + pos + 4);
+        if (std::size_t(len) > bytes.size() - pos - 8u) return 1;
+        if (std::memcmp(fourcc, "EXIF", 4) == 0) {
+            std::span<const std::uint8_t> payload = bytes.subspan(pos + 8, len);
+            if (payload.size() >= 6 && std::memcmp(payload.data(), "Exif\0\0", 6) == 0) {
+                payload = payload.subspan(6);
+            }
+            return parse_tiff_exif_orientation(payload);
+        }
+        const std::size_t advance = 8u + std::size_t(len) + (std::size_t(len) & 1u);
+        if (advance > bytes.size() - pos) return 1;
+        pos += advance;
+    }
+    return 1;
+}
+
+int parse_exif_orientation(std::span<const std::uint8_t> bytes, int png_orient) noexcept {
+    if (png_orient > 1 && png_orient <= 8) return png_orient;
+    if (is_webp(bytes)) return parse_webp_exif_orientation(bytes);
+    return parse_jpeg_exif_orientation(bytes);
 }
 
 void apply_exif_orientation(std::vector<std::uint8_t>& rgb, int& width_px, int& height_px, int orient) {
@@ -210,8 +301,8 @@ void decode_webp_to_rgb(std::span<const std::uint8_t> bytes, const Limits& limit
                      limits.grid.alpha_bg);
 }
 
-void decode_stb_to_rgb(std::span<const std::uint8_t> bytes, const Limits& limits, int& width_out,
-                       int& height_out, std::vector<std::uint8_t>& rgb) {
+void decode_stb_to_rgb(std::span<const std::uint8_t> bytes, const Limits& limits, bool is_16bit,
+                       int& width_out, int& height_out, std::vector<std::uint8_t>& rgb) {
     std::vector<std::uint8_t> bmp_copy;
     bool flip_top_down_bmp = false;
     if (bytes.size() >= 26 && bytes[0] == 'B' && bytes[1] == 'M') {
@@ -237,13 +328,28 @@ void decode_stb_to_rgb(std::span<const std::uint8_t> bytes, const Limits& limits
     int width_px = 0;
     int height_px = 0;
     int channels = 0;
+    const std::size_t base_budget =
+        limits.max_decoded_bytes > 0 ? limits.max_decoded_bytes : (std::size_t{192} << 20);
+    const std::size_t stbi_budget =
+        base_budget > std::numeric_limits<std::size_t>::max() - (std::size_t{512} << 10)
+            ? base_budget
+            : (base_budget + (std::size_t{512} << 10));
+    detail::StbiBudgetGuard budget_guard(stbi_budget);
     if (!stbi_info_from_memory(bytes.data(), length, &width_px, &height_px, &channels)) {
+        if (budget_guard.exceeded()) {
+            throw Error("image exceeds decoded memory limit of " + std::to_string(base_budget) +
+                        " bytes");
+        }
         throw Error("image is not a supported PNG, JPEG, WebP, GIF or BMP file");
     }
-    check_dimensions(width_px, height_px, channels, limits);
+    check_dimensions(width_px, height_px, channels, limits, is_16bit);
     stbi_uc* pixels =
         stbi_load_from_memory(bytes.data(), length, &width_px, &height_px, &channels, 0);
     if (!pixels) {
+        if (budget_guard.exceeded()) {
+            throw Error("image exceeds decoded memory limit of " + std::to_string(base_budget) +
+                        " bytes");
+        }
         const char* reason = stbi_failure_reason();
         throw Error(std::string("image could not be decoded") +
                     (reason ? std::string(": ") + reason : std::string()));
@@ -251,7 +357,7 @@ void decode_stb_to_rgb(std::span<const std::uint8_t> bytes, const Limits& limits
     const std::unique_ptr<std::uint8_t, void (*)(void*)> guard(
         pixels, +[](void* p) { stbi_image_free(p); });
     if (channels < 1 || channels > 4) throw Error("image has an unsupported number of channels");
-    check_dimensions(width_px, height_px, channels, limits);
+    check_dimensions(width_px, height_px, channels, limits, is_16bit);
     if (flip_top_down_bmp && height_px > 1) {
         const std::size_t row_bytes = std::size_t(width_px) * std::size_t(channels);
         for (int y = 0; y < height_px / 2; ++y) {
@@ -311,16 +417,17 @@ std::string decode_base64(std::string_view text) {
     std::uint32_t buffer = 0;
     int bits = 0;
     std::size_t symbols = 0;
-    bool padded = false;
+    std::size_t pad_count = 0;
     for (const char ch : text) {
         const auto c = static_cast<unsigned char>(ch);
         if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
         if (c == '=') {
-            padded = true;
+            ++pad_count;
+            if (pad_count > 2u) throw Error("image data is not valid base64");
             continue;
         }
         const int v = k_table[c];
-        if (v < 0 || padded) throw Error("image data is not valid base64");
+        if (v < 0 || pad_count > 0u) throw Error("image data is not valid base64");
         buffer = (buffer << 6) | std::uint32_t(v);
         bits += 6;
         ++symbols;
@@ -330,6 +437,9 @@ std::string decode_base64(std::string_view text) {
         }
     }
     if (symbols % 4 == 1) throw Error("image data is not valid base64");
+    if (pad_count > 0u && ((symbols + pad_count) % 4u != 0u || symbols == 0u)) {
+        throw Error("image data is not valid base64");
+    }
     return out;
 }
 
@@ -362,14 +472,17 @@ Image decode(std::span<const std::uint8_t> bytes, const Limits& limits) {
     int width_px = 0;
     int height_px = 0;
     std::vector<std::uint8_t> rgb;
+    int png_orient = 1;
     if (is_webp(bytes)) {
         decode_webp_to_rgb(bytes, limits, width_px, height_px, rgb);
     } else {
-        decode_stb_to_rgb(bytes, limits, width_px, height_px, rgb);
+        const PngPreScan png = prescan_png(bytes, limits);
+        png_orient = png.exif_orientation;
+        decode_stb_to_rgb(bytes, limits, png.is_16bit, width_px, height_px, rgb);
     }
 
     Image image;
-    apply_exif_orientation(rgb, width_px, height_px, parse_jpeg_exif_orientation(bytes));
+    apply_exif_orientation(rgb, width_px, height_px, parse_exif_orientation(bytes, png_orient));
     image.source_width_px = width_px;
     image.source_height_px = height_px;
 

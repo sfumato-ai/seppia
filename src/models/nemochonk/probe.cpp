@@ -855,13 +855,13 @@ ArchConfig load_arch_config(const std::filesystem::path& model_path) {
         return arch;
     }
     if (const auto text = checkpoint::read_optional_meta_text(resolved, "params.json")) {
-        const nlohmann::json j = nlohmann::json::parse(*text);
+        const nlohmann::json j = parse::json_checked<nlohmann::json>(*text);
         const nlohmann::json& sub =
             (j.contains("text_config") && j["text_config"].is_object()) ? j["text_config"] : j;
         return parse_arch_json(JsonProbeView{j, sub});
     }
     if (const auto text = checkpoint::read_optional_meta_text(resolved, "config.json")) {
-        const nlohmann::json j = nlohmann::json::parse(*text);
+        const nlohmann::json j = parse::json_checked<nlohmann::json>(*text);
         const nlohmann::json& sub =
             (j.contains("text_config") && j["text_config"].is_object()) ? j["text_config"] : j;
         return parse_arch_json(JsonProbeView{j, sub});

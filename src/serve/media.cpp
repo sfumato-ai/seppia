@@ -19,7 +19,9 @@ std::span<const uint8_t> as_bytes(std::string_view text) noexcept {
 ImageCache::ImageCache(ImageCacheConfig config) noexcept : cfg_(config) {}
 
 std::size_t ImageCache::KeyHash::operator()(const Key& k) const noexcept {
-    uint64_t h = math::splitmix64(static_cast<uint64_t>(k.kind) ^ (static_cast<uint64_t>(k.payload_bytes) << 8));
+    uint64_t h = math::splitmix64(static_cast<uint64_t>(k.kind) ^
+                                  (static_cast<uint64_t>(k.payload_bytes) << 8) ^
+                                  math::splitmix64(k.tenant_ns));
     for (const uint64_t word : k.payload_sha256) {
         h = math::splitmix64(h ^ word);
     }
@@ -40,8 +42,9 @@ std::size_t ImageCache::KeyHash::operator()(const Key& k) const noexcept {
 }
 
 ImageCache::Key ImageCache::make_key(ImageSourceKind kind, std::span<const uint8_t> payload,
-                                     const image::Limits& limits) noexcept {
+                                     const image::Limits& limits, uint64_t tenant_ns) noexcept {
     return Key{
+        .tenant_ns = tenant_ns,
         .kind = kind,
         .payload_sha256 = sha256_bytes(payload),
         .payload_bytes = payload.size(),
@@ -61,17 +64,17 @@ ImageCache::Key ImageCache::make_key(ImageSourceKind kind, std::span<const uint8
     };
 }
 
-CachedImage ImageCache::wrap_decoded(image::Image img, const image::Limits& limits) {
+CachedImage ImageCache::wrap_decoded(image::Image img, const image::Limits& /*limits*/) {
     CachedImage out{};
     out.width_px = img.width_px;
     out.height_px = img.height_px;
     out.token_count = img.tokens();
     out.pixel_hash = img.hash;
     out.rgb = std::make_shared<const std::vector<uint8_t>>(std::move(img.rgb));
-    if (limits.grid.tile_px > 0 && out.width_px > 0 && out.height_px > 0) {
+    if (img.grid.tile_px > 0 && out.width_px > 0 && out.height_px > 0) {
         out.digest = PromptImageDigest{
-            .grid = limits.grid,
-            .sha256 = compute_image_rgb_digest(out.width_px, out.height_px, *out.rgb, limits.grid),
+            .grid = img.grid,
+            .sha256 = compute_image_rgb_digest(out.width_px, out.height_px, *out.rgb, img.grid),
             .valid = true,
         };
     }
@@ -102,7 +105,8 @@ void ImageCache::evict_to_fit_locked(std::size_t incoming_bytes) noexcept {
 
 template <class DecodeFn>
 CachedImage ImageCache::get_or_decode(ImageSourceKind kind, std::span<const uint8_t> payload,
-                                      const image::Limits& limits, DecodeFn&& decode_fn) {
+                                      const image::Limits& limits, uint64_t tenant_ns,
+                                      DecodeFn&& decode_fn) {
     bool bypass = false;
     {
         std::lock_guard lk(mu_);
@@ -114,7 +118,7 @@ CachedImage ImageCache::get_or_decode(ImageSourceKind kind, std::span<const uint
     }
     if (bypass) return wrap_decoded(decode_fn(), limits);
 
-    const Key key = make_key(kind, payload, limits);
+    const Key key = make_key(kind, payload, limits, tenant_ns);
     {
         std::lock_guard lk(mu_);
         if (!active_locked()) {
@@ -158,13 +162,15 @@ CachedImage ImageCache::get_or_decode(ImageSourceKind kind, std::span<const uint
     return decoded;
 }
 
-CachedImage ImageCache::decode_data_uri(std::string_view uri, const image::Limits& limits) {
-    return get_or_decode(ImageSourceKind::data_uri, as_bytes(uri), limits,
+CachedImage ImageCache::decode_data_uri(std::string_view uri, const image::Limits& limits,
+                                        uint64_t tenant_ns) {
+    return get_or_decode(ImageSourceKind::data_uri, as_bytes(uri), limits, tenant_ns,
                          [&] { return image::decode_data_uri(uri, limits); });
 }
 
-CachedImage ImageCache::decode_base64(std::string_view b64, const image::Limits& limits) {
-    return get_or_decode(ImageSourceKind::base64, as_bytes(b64), limits, [&] {
+CachedImage ImageCache::decode_base64(std::string_view b64, const image::Limits& limits,
+                                      uint64_t tenant_ns) {
+    return get_or_decode(ImageSourceKind::base64, as_bytes(b64), limits, tenant_ns, [&] {
         const std::string raw = image::decode_base64(b64);
         const std::span<const uint8_t> view(reinterpret_cast<const uint8_t*>(raw.data()),
                                             raw.size());
@@ -172,8 +178,9 @@ CachedImage ImageCache::decode_base64(std::string_view b64, const image::Limits&
     });
 }
 
-CachedImage ImageCache::decode_bytes(std::span<const uint8_t> bytes, const image::Limits& limits) {
-    return get_or_decode(ImageSourceKind::raw_bytes, bytes, limits,
+CachedImage ImageCache::decode_bytes(std::span<const uint8_t> bytes, const image::Limits& limits,
+                                     uint64_t tenant_ns) {
+    return get_or_decode(ImageSourceKind::raw_bytes, bytes, limits, tenant_ns,
                          [&] { return image::decode(bytes, limits); });
 }
 

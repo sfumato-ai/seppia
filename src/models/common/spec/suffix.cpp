@@ -2,6 +2,7 @@
 #include "models/common/spec/suffix.h"
 
 #include "core/check.h"
+#include "core/log.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "models/common/batch.h"
@@ -262,10 +263,21 @@ void SuffixIndex::bump_gen() noexcept {
     }
 }
 
+void scrub_vec(std::vector<int32_t>& vec) noexcept {
+    volatile int32_t* p = vec.data();
+    for (std::size_t i = 0; i < vec.size(); ++i) p[i] = 0;
+}
+
 void SuffixIndex::reset() noexcept {
+    if (log::is_zdr()) {
+        scrub_vec(hist_);
+        scrub_vec(ckpt_hist_);
+    }
     hist_.clear();
     prev_.clear();
+    ckpt_hist_.clear();
     origin_pos_ = 0;
+    ckpt_origin_pos_ = 0;
     bump_gen();
 }
 

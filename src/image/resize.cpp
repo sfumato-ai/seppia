@@ -161,9 +161,9 @@ std::vector<float> resize_bicubic_opencv(std::span<const std::uint8_t> rgb, int 
                     acc[2] += static_cast<float>(p[2]) * w;
                 }
             }
-            out[dst_off++] = acc[0] * k_inv_255;
-            out[dst_off++] = acc[1] * k_inv_255;
-            out[dst_off++] = acc[2] * k_inv_255;
+            out[dst_off++] = std::clamp(acc[0], 0.0f, 255.0f) * k_inv_255;
+            out[dst_off++] = std::clamp(acc[1], 0.0f, 255.0f) * k_inv_255;
+            out[dst_off++] = std::clamp(acc[2], 0.0f, 255.0f) * k_inv_255;
         }
     }
     return out;

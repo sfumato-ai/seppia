@@ -91,7 +91,7 @@ std::optional<ParsedJsonToolCall> parse_json_tool_call(std::string_view body,
 
     std::optional<Json> obj;
     try {
-        obj = py::json_loads(stripped);
+        obj = py::json_loads(stripped, true);
     } catch (const py::JsonDecodeError&) {
         obj.reset();
     }
@@ -114,14 +114,18 @@ std::optional<ParsedJsonToolCall> parse_json_tool_call(std::string_view body,
                     serialized_args = "{}";
                 } else {
                     try {
-                        const Json parsed = py::json_loads(raw);
-                        serialized_args = parsed.is_object() ? py::json_dumps(parsed) : raw;
+                        const Json parsed = py::json_loads(raw, true);
+                        serialized_args = parsed.is_object() ? py::json_dumps(parsed, true) : raw;
                     } catch (const py::JsonDecodeError&) {
                         serialized_args = raw;
                     }
                 }
             } else {
-                serialized_args = py::json_dumps(*a);
+                try {
+                    serialized_args = py::json_dumps(*a, true);
+                } catch (const py::JsonDecodeError&) {
+                    return std::nullopt;
+                }
             }
             break;
         }
@@ -164,7 +168,48 @@ void erase_to_next_tag(std::string& buf) {
     buf.erase(0, lt == std::string::npos ? buf.size() : lt);
 }
 
-const Json* function_properties(const Json& tools, std::string_view function) {
+constexpr int k_max_schema_depth = 16;
+
+const Json* resolve_json_pointer(const Json& root, std::string_view ref) {
+    if (ref == "#") return &root;
+    if (!ref.starts_with("#/")) return nullptr;
+    const Json* cur = &root;
+    std::size_t pos = 2;
+    while (pos <= ref.size()) {
+        const std::size_t slash = ref.find('/', pos);
+        const std::string_view raw_seg =
+            slash == std::string_view::npos ? ref.substr(pos) : ref.substr(pos, slash - pos);
+        std::string seg;
+        seg.reserve(raw_seg.size());
+        for (std::size_t i = 0; i < raw_seg.size(); ++i) {
+            if (raw_seg[i] == '~' && i + 1 < raw_seg.size()) {
+                if (raw_seg[i + 1] == '1') {
+                    seg.push_back('/');
+                    ++i;
+                    continue;
+                }
+                if (raw_seg[i + 1] == '0') {
+                    seg.push_back('~');
+                    ++i;
+                    continue;
+                }
+            }
+            seg.push_back(raw_seg[i]);
+        }
+        if (cur->is_object()) {
+            const auto it = cur->find(seg);
+            if (it == cur->end()) return nullptr;
+            cur = &*it;
+        } else {
+            return nullptr;
+        }
+        if (slash == std::string_view::npos) break;
+        pos = slash + 1;
+    }
+    return cur;
+}
+
+const Json* function_params_root(const Json& tools, std::string_view function) {
     if (!tools.is_array()) return nullptr;
     for (const Json& tool : tools) {
         const Json* func = get_field(tool, "function");
@@ -176,17 +221,104 @@ const Json* function_properties(const Json& tools, std::string_view function) {
         }
         const Json* params = get_field(*func, "parameters");
         if (params == nullptr) params = get_field(*func, "input_schema");
-        const Json* props = params != nullptr ? get_field(*params, "properties") : nullptr;
-        return props != nullptr && props->is_object() ? props : nullptr;
+        return params != nullptr && params->is_object() ? params : nullptr;
     }
     return nullptr;
 }
 
+const Json* find_param_in_object_schema(const Json& node, const Json& root, std::string_view param,
+                                        int depth, std::vector<const Json*>& visited) {
+    if (!node.is_object() || depth > k_max_schema_depth) return nullptr;
+    if (std::find(visited.begin(), visited.end(), &node) != visited.end()) return nullptr;
+    visited.push_back(&node);
+    const auto pop_guard = [&] { visited.pop_back(); };
+
+    if (const Json* ref = get_field(node, "$ref"); ref != nullptr && ref->is_string()) {
+        if (const Json* target = resolve_json_pointer(root, ref->get_ref<const std::string&>())) {
+            if (const Json* found =
+                    find_param_in_object_schema(*target, root, param, depth + 1, visited)) {
+                pop_guard();
+                return found;
+            }
+        }
+    }
+    if (const Json* props = get_field(node, "properties");
+        props != nullptr && props->is_object()) {
+        if (const auto it = props->find(std::string(param)); it != props->end()) {
+            pop_guard();
+            return &*it;
+        }
+    }
+    for (const char* comb : {"allOf", "anyOf", "oneOf"}) {
+        const Json* branches = get_field(node, comb);
+        if (branches == nullptr || !branches->is_array()) continue;
+        for (const Json& branch : *branches) {
+            if (const Json* found =
+                    find_param_in_object_schema(branch, root, param, depth + 1, visited)) {
+                pop_guard();
+                return found;
+            }
+        }
+    }
+    pop_guard();
+    return nullptr;
+}
+
+struct ParamSchemaView {
+    const Json* schema = nullptr;
+    const Json* root = nullptr;
+};
+
+ParamSchemaView param_schema_view(const Json& tools, std::string_view function,
+                                  std::string_view param) {
+    const Json* root = function_params_root(tools, function);
+    if (root == nullptr) return {};
+    std::vector<const Json*> visited;
+    const Json* found = find_param_in_object_schema(*root, *root, param, 0, visited);
+    return {found, root};
+}
+
 const Json* param_schema(const Json& tools, std::string_view function, std::string_view param) {
-    const Json* props = function_properties(tools, function);
-    if (props == nullptr) return nullptr;
-    const auto it = props->find(std::string(param));
-    return it == props->end() ? nullptr : &*it;
+    return param_schema_view(tools, function, param).schema;
+}
+
+bool object_schema_has_any_properties(const Json& node, const Json& root, int depth,
+                                      std::vector<const Json*>& visited) {
+    if (!node.is_object() || depth > k_max_schema_depth) return false;
+    if (std::find(visited.begin(), visited.end(), &node) != visited.end()) return false;
+    visited.push_back(&node);
+    const auto done = [&](bool res) {
+        visited.pop_back();
+        return res;
+    };
+    if (const Json* ref = get_field(node, "$ref"); ref != nullptr && ref->is_string()) {
+        if (const Json* target = resolve_json_pointer(root, ref->get_ref<const std::string&>())) {
+            if (object_schema_has_any_properties(*target, root, depth + 1, visited)) {
+                return done(true);
+            }
+        }
+    }
+    if (const Json* props = get_field(node, "properties");
+        props != nullptr && props->is_object() && !props->empty()) {
+        return done(true);
+    }
+    for (const char* comb : {"allOf", "anyOf", "oneOf"}) {
+        const Json* branches = get_field(node, comb);
+        if (branches == nullptr || !branches->is_array()) continue;
+        for (const Json& branch : *branches) {
+            if (object_schema_has_any_properties(branch, root, depth + 1, visited)) {
+                return done(true);
+            }
+        }
+    }
+    return done(false);
+}
+
+bool function_has_schema_properties(const Json& tools, std::string_view function) {
+    const Json* root = function_params_root(tools, function);
+    if (root == nullptr) return false;
+    std::vector<const Json*> visited;
+    return object_schema_has_any_properties(*root, *root, 0, visited);
 }
 
 constexpr std::size_t k_max_value_probe_bytes = 192;
@@ -243,32 +375,75 @@ struct StringSchemaKind {
     bool is_nullable = false;
 };
 
-bool is_null_only_schema(const Json& schema) {
-    if (!schema.is_object()) return false;
-    const Json* type = get_field(schema, "type");
-    if (type != nullptr && type->is_string()) return *type == "null";
-    if (type != nullptr && type->is_array()) {
-        return !type->empty() &&
-               std::all_of(type->begin(), type->end(), [](const Json& t) { return t == "null"; });
+bool is_null_only_schema(const Json& schema, const Json* root, int depth,
+                         std::vector<const Json*>& visited) {
+    if (!schema.is_object() || depth > k_max_schema_depth) return false;
+    if (std::find(visited.begin(), visited.end(), &schema) != visited.end()) return false;
+    visited.push_back(&schema);
+    if (const Json* ref = get_field(schema, "$ref");
+        ref != nullptr && ref->is_string() && root != nullptr) {
+        if (const Json* target = resolve_json_pointer(*root, ref->get_ref<const std::string&>())) {
+            const bool res = is_null_only_schema(*target, root, depth + 1, visited);
+            visited.pop_back();
+            return res;
+        }
     }
-    if (const Json* c = get_field(schema, "const"); c != nullptr) return c->is_null();
+    const Json* type = get_field(schema, "type");
+    if (type != nullptr && type->is_string()) {
+        const bool res = (*type == "null");
+        visited.pop_back();
+        return res;
+    }
+    if (type != nullptr && type->is_array()) {
+        const bool res = !type->empty() &&
+                         std::all_of(type->begin(), type->end(),
+                                     [](const Json& t) { return t == "null"; });
+        visited.pop_back();
+        return res;
+    }
+    if (const Json* c = get_field(schema, "const"); c != nullptr) {
+        const bool res = c->is_null();
+        visited.pop_back();
+        return res;
+    }
     if (const Json* values = get_field(schema, "enum");
         values != nullptr && values->is_array() && !values->empty()) {
-        return std::all_of(values->begin(), values->end(),
-                           [](const Json& v) { return v.is_null(); });
+        const bool res = std::all_of(values->begin(), values->end(),
+                                     [](const Json& v) { return v.is_null(); });
+        visited.pop_back();
+        return res;
     }
+    visited.pop_back();
     return false;
 }
 
-StringSchemaKind classify_string_schema(const Json& schema, int depth = 0) {
-    if (!schema.is_object() || depth > 16) return {};
+StringSchemaKind classify_string_schema_impl(const Json& schema, const Json* root, int depth,
+                                             std::vector<const Json*>& visited) {
+    if (!schema.is_object() || depth > k_max_schema_depth) return {};
+    if (std::find(visited.begin(), visited.end(), &schema) != visited.end()) return {};
+    visited.push_back(&schema);
+    const auto finish = [&](StringSchemaKind r) {
+        visited.pop_back();
+        return r;
+    };
+
     const Json* nullable_field = get_field(schema, "nullable");
     const bool nullable_flag =
         nullable_field != nullptr && nullable_field->is_boolean() && nullable_field->get<bool>();
 
+    if (const Json* ref = get_field(schema, "$ref");
+        ref != nullptr && ref->is_string() && root != nullptr) {
+        if (const Json* target = resolve_json_pointer(*root, ref->get_ref<const std::string&>())) {
+            StringSchemaKind sub = classify_string_schema_impl(*target, root, depth + 1, visited);
+            if (sub.is_string) sub.is_nullable = sub.is_nullable || nullable_flag;
+            return finish(sub);
+        }
+        return finish({});
+    }
+
     const Json* type = get_field(schema, "type");
     if (type != nullptr && type->is_string()) {
-        return {*type == "string", *type == "string" && nullable_flag};
+        return finish({*type == "string", *type == "string" && nullable_flag});
     }
     if (type != nullptr && type->is_array()) {
         bool has_str = false;
@@ -279,10 +454,28 @@ StringSchemaKind classify_string_schema(const Json& schema, int depth = 0) {
             } else if (t == "string") {
                 has_str = true;
             } else {
-                return {};
+                return finish({});
             }
         }
-        return {has_str, has_str && has_null};
+        return finish({has_str, has_str && has_null});
+    }
+    if (const Json* all_of = get_field(schema, "allOf");
+        all_of != nullptr && all_of->is_array() && !all_of->empty()) {
+        bool found_str = false;
+        bool all_nullable = true;
+        for (const Json& branch : *all_of) {
+            if (!branch.is_object()) continue;
+            const StringSchemaKind sub =
+                classify_string_schema_impl(branch, root, depth + 1, visited);
+            if (sub.is_string) {
+                found_str = true;
+                all_nullable = all_nullable && sub.is_nullable;
+            } else if (const Json* bt = get_field(branch, "type");
+                       bt != nullptr && bt->is_string() && *bt != "string") {
+                return finish({});
+            }
+        }
+        if (found_str) return finish({true, nullable_flag || all_nullable});
     }
     for (const char* union_key : {"anyOf", "oneOf"}) {
         const Json* branches = get_field(schema, union_key);
@@ -290,20 +483,21 @@ StringSchemaKind classify_string_schema(const Json& schema, int depth = 0) {
         bool has_str = false;
         bool has_null = nullable_flag;
         for (const Json& branch : *branches) {
-            if (!branch.is_object()) return {};
-            if (is_null_only_schema(branch)) {
+            if (!branch.is_object()) return finish({});
+            if (is_null_only_schema(branch, root, depth + 1, visited)) {
                 has_null = true;
                 continue;
             }
-            const StringSchemaKind sub = classify_string_schema(branch, depth + 1);
-            if (!sub.is_string) return {};
+            const StringSchemaKind sub =
+                classify_string_schema_impl(branch, root, depth + 1, visited);
+            if (!sub.is_string) return finish({});
             has_str = true;
             has_null = has_null || sub.is_nullable;
         }
-        return {has_str, has_str && has_null};
+        return finish({has_str, has_str && has_null});
     }
     if (const Json* c = get_field(schema, "const"); c != nullptr && c->is_string()) {
-        return {true, nullable_flag};
+        return finish({true, nullable_flag});
     }
     const Json* values = get_field(schema, "enum");
     if (type == nullptr && values != nullptr && values->is_array() && !values->empty()) {
@@ -315,23 +509,43 @@ StringSchemaKind classify_string_schema(const Json& schema, int depth = 0) {
             } else if (v.is_string()) {
                 has_str = true;
             } else {
-                return {};
+                return finish({});
             }
         }
-        return {has_str, has_str && has_null};
+        return finish({has_str, has_str && has_null});
     }
-    return {};
+    return finish({});
 }
 
-bool is_string_schema(const Json& schema) { return classify_string_schema(schema).is_string; }
+StringSchemaKind classify_string_schema(const Json& schema, const Json* root = nullptr) {
+    std::vector<const Json*> visited;
+    return classify_string_schema_impl(schema, root, 0, visited);
+}
 
-bool is_known_string_param(const Json& tools, std::string_view function, std::string_view param,
-                           std::optional<bool> attr) {
-    if (attr.has_value()) return *attr;
-    const Json* schema = param_schema(tools, function, param);
-    if (schema == nullptr) return false;
-    const StringSchemaKind sk = classify_string_schema(*schema);
-    return sk.is_string && !sk.is_nullable;
+StringSchemaKind param_string_kind(const Json& tools, std::string_view function,
+                                   std::string_view param, std::optional<bool> attr) {
+    if (attr.has_value()) return {*attr, false};
+    const ParamSchemaView view = param_schema_view(tools, function, param);
+    if (view.schema == nullptr) return {};
+    return classify_string_schema(*view.schema, view.root);
+}
+
+bool can_still_be_nullable_literal(std::string_view raw, bool unwrap_leading_nl) noexcept {
+    if (unwrap_leading_nl && raw.starts_with('\n')) raw.remove_prefix(1);
+    while (!raw.empty() &&
+           (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '\r' || raw.front() == '\n')) {
+        raw.remove_prefix(1);
+    }
+    if (raw.empty()) return true;
+    constexpr std::string_view k_null = "null";
+    constexpr std::string_view k_none = "None";
+    if (raw.size() <= 4u) {
+        return k_null.starts_with(raw) || k_none.starts_with(raw);
+    }
+    if (raw.starts_with(k_null) || raw.starts_with(k_none)) {
+        return parse::trim_ascii(raw.substr(4)).empty();
+    }
+    return false;
 }
 
 std::size_t trim_trailing_utf8_split(std::string_view buf, std::size_t cut) noexcept {
@@ -346,8 +560,10 @@ std::size_t trim_trailing_utf8_split(std::string_view buf, std::size_t cut) noex
 
 std::string coerce_param(const Json& tools, std::string_view function, std::string_view param,
                          std::string_view raw, bool force_non_string) {
-    const Json* schema = force_non_string ? nullptr : param_schema(tools, function, param);
-    const StringSchemaKind sk = schema != nullptr ? classify_string_schema(*schema) : StringSchemaKind{};
+    const ParamSchemaView view =
+        force_non_string ? ParamSchemaView{} : param_schema_view(tools, function, param);
+    const StringSchemaKind sk =
+        view.schema != nullptr ? classify_string_schema(*view.schema, view.root) : StringSchemaKind{};
     if (sk.is_string) {
         if (sk.is_nullable) {
             const std::string_view lit = parse::trim_ascii(raw);
@@ -360,9 +576,9 @@ std::string coerce_param(const Json& tools, std::string_view function, std::stri
     if (lit == "False") return "false";
     if (lit == "None") return "null";
     try {
-        const Json value = py::json_loads(raw);
+        const Json value = py::json_loads(raw, true);
         if (!value.is_number_float() || std::isfinite(value.get<double>())) {
-            return py::json_dumps(value);
+            return py::json_dumps(value, true);
         }
     } catch (const py::JsonDecodeError&) {
     }
@@ -574,6 +790,7 @@ void TagToolParser::reset() {
     has_any_invoke_ = false;
     has_any_param_ = false;
     is_streaming_string_ = false;
+    is_probing_nullable_string_ = false;
     has_checked_leading_nl_ = false;
     param_is_string_.reset();
     active_call_index_.reset();
@@ -896,15 +1113,16 @@ TagToolParser::CloseVerdict TagToolParser::validate_next_param(std::string_view 
                                                                const Json& tools) const {
     const bool is_seen =
         std::find(seen_params_.begin(), seen_params_.end(), param_name) != seen_params_.end();
-    const Json* cur_schema = param_schema(tools, active_fn_name_, param_key_);
+    const ParamSchemaView cur_view = param_schema_view(tools, active_fn_name_, param_key_);
     const bool cur_is_string_like =
-        is_streaming_string_ ||
-        (!param_is_string_.has_value() && (cur_schema == nullptr || is_string_schema(*cur_schema)));
+        is_streaming_string_ || is_probing_nullable_string_ ||
+        (!param_is_string_.has_value() &&
+         (cur_view.schema == nullptr ||
+          classify_string_schema(*cur_view.schema, cur_view.root).is_string));
     if (is_seen && cur_is_string_like) return CloseVerdict::reject_literal;
 
-    const Json* props = function_properties(tools, active_fn_name_);
-    const bool has_schema = props != nullptr && !props->empty();
-    const bool declared = has_schema && props->contains(std::string(param_name));
+    const bool has_schema = function_has_schema_properties(tools, active_fn_name_);
+    const bool declared = has_schema && param_schema(tools, active_fn_name_, param_name) != nullptr;
     if (has_schema && !declared && !has_string_attr) return CloseVerdict::reject_literal;
     if (has_explicit_close && declared) {
         if (after_param_open.empty()) {
@@ -1030,8 +1248,8 @@ TagToolParser::CloseVerdict TagToolParser::classify_value_close(std::size_t pos,
         std::find(seen_params_.begin(), seen_params_.end(), name) != seen_params_.end()) {
         return CloseVerdict::reject_literal;
     }
-    const Json* props = function_properties(tools, active_fn_name_);
-    if (props != nullptr && !props->empty() && !props->contains(std::string(name))) {
+    if (function_has_schema_properties(tools, active_fn_name_) &&
+        param_schema(tools, active_fn_name_, name) == nullptr) {
         return CloseVerdict::reject_literal;
     }
     const std::string_view body = from_tag.substr(pm.end);
@@ -1052,6 +1270,11 @@ TagToolParser::CloseVerdict TagToolParser::classify_value_close(std::size_t pos,
 }
 
 TagToolParser::StepOutcome TagToolParser::step_value(const ToolSink& sink, bool is_eof) {
+    if (is_probing_nullable_string_ && !buf_.empty() &&
+        !can_still_be_nullable_literal(buf_, tag_spec_.unwrap_param_newlines)) {
+        is_probing_nullable_string_ = false;
+        if (active_call_index_.has_value()) begin_streaming_string(sink);
+    }
     if (is_streaming_string_ && tag_spec_.unwrap_param_newlines && !has_checked_leading_nl_ &&
         !buf_.empty()) {
         has_checked_leading_nl_ = true;
@@ -1199,10 +1422,16 @@ TagToolParser::StepOutcome TagToolParser::step_invoke(const ToolSink& sink) {
         phase_ = Phase::value;
         scan_.reset();
         is_streaming_string_ = false;
+        is_probing_nullable_string_ = false;
         has_checked_leading_nl_ = false;
-        if (active_call_index_.has_value() &&
-            is_known_string_param(sink.tools(), active_fn_name_, param_key_, param_is_string_)) {
-            begin_streaming_string(sink);
+        if (active_call_index_.has_value()) {
+            const StringSchemaKind sk =
+                param_string_kind(sink.tools(), active_fn_name_, param_key_, param_is_string_);
+            if (sk.is_string && !sk.is_nullable) {
+                begin_streaming_string(sink);
+            } else if (sk.is_string && sk.is_nullable) {
+                is_probing_nullable_string_ = true;
+            }
         }
         return StepOutcome::continue_loop;
     }
@@ -1304,7 +1533,12 @@ bool TagToolParser::flush(const ToolSink& sink, bool is_truncated) {
             hit_limit = close_invoke(sink);
         }
     } else if (phase_ == Phase::invoke) {
-        if (!is_truncated) hit_limit = close_invoke(sink);
+        if (!is_truncated) {
+            hit_limit = close_invoke(sink);
+        } else if (active_call_index_.has_value()) {
+            sink.append_args(*active_call_index_, has_any_param_ ? "}" : "{}");
+            active_call_index_.reset();
+        }
     } else if (phase_ == Phase::raw) {
         hit_limit = close_raw(buf_, sink) && !is_truncated;
     } else if (phase_ == Phase::open) {
@@ -1344,11 +1578,13 @@ void TagToolParser::finish_streaming_string(std::string_view tail, const ToolSin
     out.push_back('"');
     sink.append_args(*active_call_index_, out);
     is_streaming_string_ = false;
+    is_probing_nullable_string_ = false;
     has_checked_leading_nl_ = false;
     param_is_string_.reset();
 }
 
 void TagToolParser::emit_param(std::string_view value, const ToolSink& sink) {
+    is_probing_nullable_string_ = false;
     if (!active_call_index_.has_value()) return;
     std::string args = has_any_param_ ? "," : "{";
     args += py::json_dumps(Json(param_key_));
@@ -1420,7 +1656,7 @@ bool TokenToolParser::commit_call(const ToolSink& sink, bool& hit_limit, bool is
     const int idx = sink.open_call(fn_name_, call_id_);
     if (!trimmed.empty()) {
         sink.append_args(idx, trimmed);
-    } else if (!is_truncated) {
+    } else {
         sink.append_args(idx, "{}");
     }
     hit_limit = !is_truncated && sink.finish_call();

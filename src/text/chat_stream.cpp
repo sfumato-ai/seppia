@@ -89,13 +89,21 @@ std::size_t incomplete_utf8_tail(std::string_view bytes) noexcept {
     return 0u;
 }
 
-std::string random_call_id() {
+std::string random_call_id(CallIdStyle style) {
     thread_local std::mt19937_64 rng{std::random_device{}() ^
                                      (static_cast<std::uint64_t>(std::random_device{}()) << 32)};
+    if (style == CallIdStyle::alnum9) {
+        static constexpr char k_alnum[] =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        std::string id;
+        id.reserve(9);
+        for (int i = 0; i < 9; ++i) id.push_back(k_alnum[rng() % 62u]);
+        return id;
+    }
     static constexpr char k_hex[] = "0123456789abcdef";
-    std::string id = "call_";
-    id.reserve(29);
-    for (int i = 0; i < 24; ++i) id.push_back(k_hex[rng() & 15]);
+    std::string id = (style == CallIdStyle::toolu_hex24) ? "toolu_" : "call_";
+    id.reserve(id.size() + 24u);
+    for (int i = 0; i < 24; ++i) id.push_back(k_hex[rng() & 15u]);
     return id;
 }
 
@@ -411,8 +419,12 @@ struct StreamDriver {
 
     StreamDriver(std::shared_ptr<const FormatData> format_data, StreamOptions options)
         : fmt(std::move(format_data)),
-          new_id(options.id_factory ? std::move(options.id_factory)
-                                    : std::function<std::string()>(random_call_id)),
+          new_id(options.id_factory
+                     ? std::move(options.id_factory)
+                     : std::function<std::string()>([style = options.call_id_style.value_or(
+                                                         fmt->dialect.call_id_style)] {
+                           return random_call_id(style);
+                       })),
           tools(std::move(options.tools)),
           should_accumulate(options.accumulate),
           allow_parallel_tool_calls(options.parallel_tool_calls),

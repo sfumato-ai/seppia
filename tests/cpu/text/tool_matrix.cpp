@@ -432,7 +432,7 @@ void test_nemochonk_truncated_and_invalid_fallbacks() {
                 SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
                 SEPPIA_TEST_EQ(c.tool_calls[0].name, tc.name);
                 const std::string expect_args =
-                    (tc.args.empty() && with_eos) ? std::string("{}") : tc.args;
+                    tc.args.empty() ? std::string("{}") : tc.args;
                 SEPPIA_TEST_EQ(c.tool_calls[0].arguments, expect_args);
                 SEPPIA_TEST_EQ(c.content, "");
                 SEPPIA_TEST_EQ(*c.finish_reason, with_eos ? "tool_calls" : "length");
@@ -2922,6 +2922,110 @@ void test_wave_r5_coercion_and_parsers() {
     }
 }
 
+void test_f4e_schema_ref_nullable_probe_call_id_and_utf8_flush() {
+    {
+        const ChatFormat qwen4 = test::make_qwen4_chat_format();
+        const OJson tools = OJson::parse(R"([{
+            "type": "function",
+            "function": {
+                "name": "deploy",
+                "parameters": {
+                    "type": "object",
+                    "$defs": {
+                        "StrRef": {"type": "string"},
+                        "Cyclic": {"$ref": "#/$defs/Cyclic"}
+                    },
+                    "definitions": {
+                        "LegacyStr": {"type": "string"}
+                    },
+                    "properties": {
+                        "tag": {"$ref": "#/$defs/StrRef"},
+                        "legacy": {"$ref": "#/definitions/LegacyStr"},
+                        "composed": {"allOf": [{"$ref": "#/$defs/StrRef"}]},
+                        "note": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "note_null": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "note_prefix": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "loop": {"$ref": "#/$defs/Cyclic"}
+                    }
+                }
+            }
+        }])");
+
+        const std::string xml =
+            "<tool_call>\n<function=deploy>\n"
+            "<parameter=tag>\n1e5\n</parameter>\n"
+            "<parameter=legacy>\ntrue\n</parameter>\n"
+            "<parameter=composed>\n42\n</parameter>\n"
+            "<parameter=note>\nhello\n</parameter>\n"
+            "<parameter=note_null>\nnull\n</parameter>\n"
+            "<parameter=note_prefix>\nnullify\n</parameter>\n"
+            "<parameter=loop>\n7\n</parameter>\n"
+            "</function>\n</tool_call><|im_end|>";
+        const auto ids = qwen4.tokenizer().encode(xml, true);
+        StreamOptions sopts{};
+        sopts.tools = tools;
+        const ParsedPair pair = parse_both_modes(qwen4, ids, {}, sopts);
+        SEPPIA_TEST_EQ(pair.accumulated.tool_calls.size(), std::size_t{1});
+        const OJson args = OJson::parse(pair.accumulated.tool_calls[0].arguments);
+        SEPPIA_TEST_CHECK(args.at("tag").is_string());
+        SEPPIA_TEST_EQ(args.at("tag").get<std::string>(), std::string("1e5"));
+        SEPPIA_TEST_CHECK(args.at("legacy").is_string());
+        SEPPIA_TEST_EQ(args.at("legacy").get<std::string>(), std::string("true"));
+        SEPPIA_TEST_CHECK(args.at("composed").is_string());
+        SEPPIA_TEST_EQ(args.at("composed").get<std::string>(), std::string("42"));
+        SEPPIA_TEST_EQ(args.at("note").get<std::string>(), std::string("hello"));
+        SEPPIA_TEST_CHECK(args.at("note_null").is_null());
+        SEPPIA_TEST_EQ(args.at("note_prefix").get<std::string>(), std::string("nullify"));
+
+        const std::string trunc_xml = "<tool_call>\n<function=deploy>\n";
+        const ParsedPair trunc = parse_both_modes(qwen4, qwen4.tokenizer().encode(trunc_xml, true),
+                                                  {}, sopts);
+        SEPPIA_TEST_EQ(trunc.accumulated.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(trunc.accumulated.tool_calls[0].arguments, std::string("{}"));
+        SEPPIA_TEST_CHECK(OJson::parse(trunc.accumulated.tool_calls[0].arguments).is_object());
+    }
+
+    {
+        const ChatFormat nemo = test::make_nemochonk_chat_format();
+        const std::string call_text = "[TOOL_CALLS]ping[ARGS]{\"ok\":true}</s>";
+        const Completion c = nemo.parse(nemo.tokenizer().encode(call_text, true));
+        SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+        const std::string& cid = c.tool_calls[0].id;
+        SEPPIA_TEST_EQ(cid.size(), std::size_t{9});
+        for (const char ch : cid) {
+            const bool is_alnum =
+                (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+            SEPPIA_TEST_CHECK(is_alnum);
+        }
+
+        const OJson msgs = OJson::array({
+            {{"role", "user"}, {"content", "run"}},
+            {{"role", "assistant"},
+             {"content", ""},
+             {"tool_calls",
+              OJson::array({{{"id", "abc123XYZ"},
+                             {"type", "function"},
+                             {"function", {{"name", "ping"}, {"arguments", "{}"}}}}})}},
+            {{"role", "tool"}, {"tool_call_id", "abc123XYZ"}, {"content", "pong"}},
+        });
+        const auto rendered = nemo.render(msgs, OJson::array(), ChatOptions{});
+        SEPPIA_TEST_CHECK(rendered.text.find("[CALL_ID]abc123XYZ") != std::string::npos);
+    }
+
+    {
+        const ChatFormat qwen4 = test::make_qwen4_chat_format();
+        const std::string utf8_xml =
+            "<tool_call>\n<function=echo>\n<parameter=msg>\ncaf\xC3\xA9 \xF0\x9F\x9A\x80\n"
+            "</parameter>\n</function>\n</tool_call><|im_end|>";
+        const ParsedPair pair = parse_both_modes(qwen4, qwen4.tokenizer().encode(utf8_xml, true));
+        SEPPIA_TEST_EQ(pair.accumulated.tool_calls.size(), std::size_t{1});
+        const OJson args = OJson::parse(pair.accumulated.tool_calls[0].arguments);
+        const std::string val = args.at("msg").get<std::string>();
+        SEPPIA_TEST_EQ(val, std::string("caf\xC3\xA9 \xF0\x9F\x9A\x80"));
+        SEPPIA_TEST_CHECK(val.find("\xEF\xBF\xBD") == std::string::npos);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2939,5 +3043,6 @@ int main() {
         test_xml_literal_inner_tags_matrix();
         test_exhaustive_combinatorial_delimiter_fuzzer();
         test_wave_r5_coercion_and_parsers();
+        test_f4e_schema_ref_nullable_probe_call_id_and_utf8_flush();
     });
 }

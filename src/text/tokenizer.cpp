@@ -49,7 +49,7 @@ constexpr std::string_view k_cjk_num_stage0_pattern = "\\p{N}{1,3}";
 constexpr std::int32_t k_gguf_token_control = 3;
 constexpr std::int32_t k_gguf_token_user_defined = 4;
 constexpr std::int32_t k_gguf_token_unused = 5;
-constexpr std::int32_t k_max_vocab_id = 16 * 1024 * 1024;
+constexpr std::int32_t k_max_vocab_id = 2 * 1024 * 1024;
 constexpr std::uint64_t k_vacant_key = 1ULL;
 constexpr std::uint16_t k_empty_bucket = 0xFFFFu;
 constexpr std::uint64_t k_safe_mask = 1ULL << 30U;
@@ -1070,7 +1070,7 @@ struct Tokenizer::Impl {
     std::string pre_tokenizer;
     bool rank_bpe = false;
     bool nfc_normalize = false;
-    bool ignore_merges = true;
+    bool ignore_merges = false;
 
     std::string_view token_view(std::int32_t id) const noexcept {
         if (id < 0 || static_cast<std::size_t>(id) >= vocab_count) return {};
@@ -1727,7 +1727,7 @@ Tokenizer Tokenizer::load(const std::filesystem::path& model_path) {
         const auto text = checkpoint::read_optional_meta_text(resolved, filename);
         if (!text.has_value()) return;
         try {
-            const Json root = Json::parse(*text);
+            const Json root = parse::json_checked<Json>(*text);
             const Json& text_obj = (root.is_object() && root.contains("text_config") &&
                                     root["text_config"].is_object())
                                        ? root["text_config"]
@@ -1756,7 +1756,7 @@ Tokenizer Tokenizer::load(const std::filesystem::path& model_path) {
                     }
                 }
             }
-        } catch (const Json::exception&) {
+        } catch (const std::exception&) {
         }
     };
     apply_meta_ids("generation_config.json");
@@ -1771,7 +1771,7 @@ Tokenizer Tokenizer::load(const std::filesystem::path& model_path) {
 }
 
 Tokenizer Tokenizer::from_tekken(std::string_view tekken_json) {
-    const Json root = Json::parse(tekken_json);
+    const Json root = parse::json_checked<Json>(tekken_json);
     if (!root.is_object() || !root.contains("config") || !root["config"].is_object() ||
         !root.contains("vocab") || !root["vocab"].is_array()) {
         throw std::invalid_argument("tekken.json: missing config or vocab");
@@ -1919,7 +1919,7 @@ Tokenizer Tokenizer::from_tiktoken(std::string_view tiktoken_model,
     Json cfg;
     std::vector<AddedToken> parsed_added;
     if (!tokenizer_config_json.empty()) {
-        cfg = Json::parse(tokenizer_config_json);
+        cfg = parse::json_checked<Json>(tokenizer_config_json);
         if (cfg.is_object()) {
             if (cfg.contains("pretokenize_regex") && cfg["pretokenize_regex"].is_string()) {
                 const std::string& regex = cfg["pretokenize_regex"].get_ref<const std::string&>();
@@ -1954,6 +1954,7 @@ Tokenizer Tokenizer::from_tiktoken(std::string_view tiktoken_model,
     std::array<bool, 256> seen_byte{};
 
     for (auto& [rank, bytes] : base_entries) {
+        if (bytes.empty()) throw std::invalid_argument("tiktoken.model: empty vocab token");
         const auto idx = static_cast<std::size_t>(rank);
         if (present[idx]) throw std::invalid_argument("tiktoken.model: duplicate rank");
         present[idx] = true;
@@ -1973,7 +1974,12 @@ Tokenizer Tokenizer::from_tiktoken(std::string_view tiktoken_model,
 
     for (AddedToken& t : parsed_added) {
         const auto idx = static_cast<std::size_t>(t.id);
-        if (present[idx]) throw std::invalid_argument("tokenizer_config.json: added token overlaps vocabulary");
+        if (present[idx]) {
+            if (raw_tokens[idx] != t.content) {
+                throw std::invalid_argument("tokenizer_config.json: added token overlaps vocabulary");
+            }
+            in_vocab[idx] = false;
+        }
         present[idx] = true;
         raw_tokens[idx] = t.content;
         impl->special[idx] = t.special;
@@ -1991,14 +1997,17 @@ Tokenizer Tokenizer::from_tiktoken(std::string_view tiktoken_model,
         }
         if (const std::string eos = extract_config_token(cfg, "eos_token"); !eos.empty()) {
             const std::int32_t idx = impl->added_buckets.lookup_added_index(eos);
-            if (idx >= 0) impl->eos_id = impl->added_tokens[static_cast<std::size_t>(idx)].id;
+            if (idx >= 0) {
+                impl->eos_id = impl->added_tokens[static_cast<std::size_t>(idx)].id;
+                append_unique_eos(impl->eos_ids, *impl->eos_id, size);
+            }
         }
     }
     return Tokenizer(std::move(impl));
 }
 
 Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
-    const Json root = Json::parse(tokenizer_json);
+    const Json root = parse::json_checked<Json>(tokenizer_json);
     const Json& model = root.at("model");
     const PipelineSpec spec = validate_pipeline(root, model);
 
@@ -2040,6 +2049,7 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
     std::vector<bool> present(size, false);
     std::vector<bool> in_vocab(size, false);
     for (const auto& [symbol, id] : by_symbol) {
+        if (symbol.empty()) throw std::invalid_argument("tokenizer.json: empty vocabulary token");
         const auto idx = static_cast<std::size_t>(id);
         if (present[idx]) throw std::invalid_argument("tokenizer.json: duplicate vocabulary id");
         present[idx] = true;
@@ -2057,7 +2067,12 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
             throw std::invalid_argument("tokenizer.json: unsupported added token " + t.content);
         }
         const auto index = static_cast<std::size_t>(t.id);
-        if (present[index]) throw std::invalid_argument("tokenizer.json: added token overlaps the vocabulary");
+        if (present[index]) {
+            if (raw_tokens[index] != t.content) {
+                throw std::invalid_argument("tokenizer.json: added token overlaps the vocabulary");
+            }
+            in_vocab[index] = false;
+        }
         present[index] = true;
         raw_tokens[index] = t.content;
         impl->special[index] = t.special;
@@ -2106,6 +2121,9 @@ Tokenizer Tokenizer::from_gguf(const gguf::File& file) {
         throw std::invalid_argument("gguf: missing tokenizer.ggml.tokens");
     }
     const std::size_t vocab_size = tokens->size();
+    if (vocab_size > static_cast<std::size_t>(k_max_vocab_id)) {
+        throw std::invalid_argument("gguf: tokenizer.ggml.tokens exceeds maximum vocab size");
+    }
     const std::vector<std::int32_t> token_types = read_gguf_token_types(file, vocab_size);
 
     const auto b2c = byte_to_codepoint();
@@ -2153,7 +2171,11 @@ Tokenizer Tokenizer::from_gguf(const gguf::File& file) {
             is_added_token = true;
             is_special_token = false;
         } else if (token_types.empty()) {
-            const bool looks_special = symbol.size() >= 5u && symbol.starts_with("<|") && symbol.ends_with("|>");
+            const bool looks_special =
+                (symbol.size() >= 5u && symbol.starts_with("<|") && symbol.ends_with("|>")) ||
+                symbol == "<s>" || symbol == "</s>" || symbol == "[INST]" || symbol == "[/INST]" ||
+                (symbol.size() >= 8u && symbol.starts_with("<\xef\xbd\x9c") &&
+                 symbol.ends_with("\xef\xbd\x9c>"));
             if (looks_special || !try_byte_level_to_bytes(symbol, byte_decoder, decoded_bytes)) {
                 is_added_token = true;
                 is_special_token = true;

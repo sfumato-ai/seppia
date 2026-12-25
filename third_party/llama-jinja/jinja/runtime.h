@@ -104,6 +104,23 @@ struct context {
     std::time_t current_time; // for functions that need current time
 
     std::function<void()> checkpoint;
+    std::size_t max_string_bytes = 16u * 1024u * 1024u;
+    std::size_t max_output_bytes = 16u * 1024u * 1024u;
+    std::size_t max_array_len    = 65536u;
+    int max_call_depth           = 64;
+    int call_depth               = 0;
+
+    void check_string_bytes(std::size_t bytes) const {
+        if (bytes > max_string_bytes) {
+            throw std::runtime_error("template string size limit exceeded");
+        }
+    }
+
+    void check_array_len(std::size_t len) const {
+        if (len > max_array_len) {
+            throw std::runtime_error("template array size limit exceeded");
+        }
+    }
 
     visitor_fn visitor;
 
@@ -133,7 +150,12 @@ struct context {
     // Scope of a macro or caller-block call: reads through to the scope it was defined in.
     context(const context& caller, const std::weak_ptr<scope_frame>& lexical_scope)
         : src(caller.src), current_time(caller.current_time), checkpoint(caller.checkpoint),
-          captured_scopes(caller.captured_scopes) {
+          max_string_bytes(caller.max_string_bytes), max_output_bytes(caller.max_output_bytes),
+          max_array_len(caller.max_array_len), max_call_depth(caller.max_call_depth),
+          call_depth(caller.call_depth + 1), captured_scopes(caller.captured_scopes) {
+        if (call_depth > max_call_depth) {
+            throw std::runtime_error("template macro recursion depth limit exceeded");
+        }
         auto scope = lexical_scope.lock();
         if (!scope) throw std::runtime_error("macro definition scope has expired");
         frame = std::make_shared<scope_frame>(std::move(scope));
@@ -142,7 +164,10 @@ struct context {
     // New scope (for example, a for loop) reading through to the parent's.
     context(const context& parent)
         : src(parent.src), current_time(parent.current_time), checkpoint(parent.checkpoint),
-          frame(std::make_shared<scope_frame>(parent.frame)), captured_scopes(parent.captured_scopes) {}
+          max_string_bytes(parent.max_string_bytes), max_output_bytes(parent.max_output_bytes),
+          max_array_len(parent.max_array_len), max_call_depth(parent.max_call_depth),
+          call_depth(parent.call_depth), frame(std::make_shared<scope_frame>(parent.frame)),
+          captured_scopes(parent.captured_scopes) {}
 
     value get_val(const std::string& name) {
         for (scope_frame* f = frame.get(); f != nullptr; f = f->parent.get()) {
@@ -827,17 +852,42 @@ struct rethrown_exception : public std::exception {
 
 //////////////////////
 
-static void gather_string_parts_recursive(const value& val, value_string& parts) {
+static void gather_string_parts_recursive(const value& val, value_string& parts,
+                                          std::vector<const value_t*>& ancestors,
+                                          std::size_t max_bytes = 16u * 1024u * 1024u) {
     if (is_val<value_string>(val)) {
         const auto& str_val = cast_val<value_string>(val)->val_str;
+        if (str_val.byte_size() > max_bytes ||
+            parts->val_str.byte_size() > max_bytes - str_val.byte_size()) {
+            throw std::runtime_error("template output size limit exceeded");
+        }
         parts->val_str.append(str_val);
     } else if (is_val<value_int>(val) || is_val<value_float>(val) || is_val<value_bool>(val)) {
         std::string str_val = val->as_string().str();
+        if (str_val.size() > max_bytes || parts->val_str.byte_size() > max_bytes - str_val.size()) {
+            throw std::runtime_error("template output size limit exceeded");
+        }
         parts->val_str.append(str_val);
     } else if (is_val<value_array>(val)) {
+        if (std::find(ancestors.begin(), ancestors.end(), val.get()) != ancestors.end()) {
+            throw std::runtime_error("Circular value in template output");
+        }
+        if (ancestors.size() >= 64) {
+            throw std::runtime_error("template output nesting depth limit exceeded");
+        }
+        ancestors.push_back(val.get());
         const auto& items = cast_val<value_array>(val)->as_array();
-        for (const auto& item : items) { gather_string_parts_recursive(item, parts); }
+        for (const auto& item : items) {
+            gather_string_parts_recursive(item, parts, ancestors, max_bytes);
+        }
+        ancestors.pop_back();
     }
+}
+
+static void gather_string_parts_recursive(const value& val, value_string& parts,
+                                          std::size_t max_bytes = 16u * 1024u * 1024u) {
+    std::vector<const value_t*> ancestors;
+    gather_string_parts_recursive(val, parts, ancestors, max_bytes);
 }
 
 static std::string render_string_parts(const value_string& parts) {

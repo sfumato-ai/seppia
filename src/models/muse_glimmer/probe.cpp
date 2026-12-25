@@ -4,6 +4,7 @@
 #include "core/checkpoint.h"
 #include "core/gguf.h"
 #include "core/math.h"
+#include "core/parse.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
@@ -374,7 +375,7 @@ ArchParams load_arch_params(const std::filesystem::path& model_path) {
         return parse_arch_gguf(*pg, pfx);
     }
     if (const auto cfg_text = checkpoint::read_optional_meta_text(resolved, "config.json")) {
-        const nlohmann::json root = nlohmann::json::parse(*cfg_text);
+        const nlohmann::json root = parse::json_checked<nlohmann::json>(*cfg_text);
         const nlohmann::json& text =
             (root.contains("text_config") && root["text_config"].is_object()) ? root["text_config"]
                                                                               : root;

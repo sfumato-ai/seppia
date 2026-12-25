@@ -6,7 +6,7 @@
 
 #include <atomic>
 #include <cstdio>
-
+#include <random>
 #include <string>
 #include <utility>
 
@@ -167,15 +167,14 @@ bool parse_json_object(std::string_view raw, bool allow_empty, bool zdr, Json& o
         out = Json::object();
         return true;
     }
-    if (!parse::check_json_depth(raw, max_depth)) {
-        err = "JSON nesting depth exceeds maximum limit";
-        return false;
-    }
     try {
-        out = Json::parse(raw);
+        out = parse::json_checked<Json>(raw, max_depth);
     } catch (const Json::parse_error& e) {
         err = zdr ? std::string("invalid JSON body")
                   : (std::string("invalid JSON body: ") + e.what());
+        return false;
+    } catch (const std::exception& e) {
+        err = zdr ? std::string("invalid JSON body") : std::string(e.what());
         return false;
     }
     if (!out.is_object()) {
@@ -328,7 +327,6 @@ namespace {
 constexpr uint64_t k_sip_k0 = 0x7365707069613234ULL;
 constexpr uint64_t k_sip_k1 = 0x7072656669786873ULL;
 constexpr std::size_t k_prefix_hash_max_tokens = 256;
-constexpr std::size_t k_max_cache_ns_bytes = 128;
 
 uint64_t rotl64(uint64_t x, int b) noexcept { return (x << b) | (x >> (64 - b)); }
 
@@ -373,19 +371,41 @@ uint64_t siphash24(uint64_t k0, uint64_t k1, std::span<const uint8_t> data) noex
     return v0 ^ v1 ^ v2 ^ v3;
 }
 
+struct ProcessSipKey {
+    uint64_t k0 = 0;
+    uint64_t k1 = 0;
+};
+
+const ProcessSipKey& tenant_sip_key() noexcept {
+    static const ProcessSipKey key = [] {
+        std::random_device rd;
+        auto next64 = [&]() -> uint64_t {
+            return (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+        };
+        uint64_t k0 = next64();
+        uint64_t k1 = next64();
+        if (k0 == 0 && k1 == 0) {
+            k0 = k_sip_k0;
+            k1 = k_sip_k1;
+        }
+        return ProcessSipKey{k0, k1};
+    }();
+    return key;
+}
+
 tier::TenantKey derive_tenant_key(std::string_view cache_ns_header,
                                   std::string_view presented_api_key,
                                   tier::CacheIsolation isolation) noexcept {
     if (isolation == tier::CacheIsolation::off) return tier::TenantKey{0, false};
+    const ProcessSipKey& pk = tenant_sip_key();
     const std::string_view key = parse::trim_ascii(presented_api_key);
-    std::string_view raw = parse::trim_ascii(cache_ns_header);
-    if (raw.size() > k_max_cache_ns_bytes) raw = raw.substr(0, k_max_cache_ns_bytes);
+    const std::string_view raw = parse::trim_ascii(cache_ns_header);
     if (!raw.empty()) {
-        uint64_t k0 = k_sip_k0;
-        uint64_t k1 = k_sip_k1;
+        uint64_t k0 = pk.k0;
+        uint64_t k1 = pk.k1;
         if (!key.empty()) {
             const uint64_t key_tag = siphash24(
-                k_sip_k1, k_sip_k0,
+                pk.k1, pk.k0,
                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(key.data()), key.size()));
             k0 ^= key_tag;
             k1 ^= key_tag * 0x9E3779B97F4A7C15ULL;
@@ -398,7 +418,7 @@ tier::TenantKey derive_tenant_key(std::string_view cache_ns_header,
     if (isolation == tier::CacheIsolation::tenant) {
         if (!key.empty()) {
             const uint64_t h = siphash24(
-                k_sip_k1, k_sip_k0,
+                pk.k1, pk.k0,
                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(key.data()), key.size()));
             return tier::TenantKey{h != 0 ? h : 1ULL, true};
         }

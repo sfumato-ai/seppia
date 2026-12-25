@@ -328,7 +328,7 @@ void TagFramer::commit_probe_as_tool(const FrameSink& sink) {
         probe_->origin == ProbeOrigin::thinking ? (probe_->probed_tokens + 1) : 0;
     probe_.reset();
     if (rollback_tokens > 0) sink.adjust_reasoning_tokens(-rollback_tokens);
-    close_body(sink);
+    close_body(sink, false, false);
     if (sink.is_stopped()) return;
     body_kind_ = BodyKind::tool;
     sink.on_tool_begin(ToolFraming::inline_xml);
@@ -394,13 +394,15 @@ void TagFramer::flush_tool_tag_buf(const FrameSink& sink) {
     sink.on_content(held);
 }
 
-void TagFramer::close_body(const FrameSink& sink, bool is_truncated) {
-    const std::string tail = sink.detok_flush();
-    if (!tail.empty()) {
-        feed(tail, sink);
-        sink.drain_pending_text();
+void TagFramer::close_body(const FrameSink& sink, bool is_truncated, bool flush_utf8) {
+    if (flush_utf8) {
+        const std::string tail = sink.detok_flush();
+        if (!tail.empty()) {
+            feed(tail, sink);
+            sink.drain_pending_text();
+        }
+        if (sink.is_stopped()) return;
     }
-    if (sink.is_stopped()) return;
     if (body_kind_ == BodyKind::content) {
         flush_tool_tag_buf(sink);
         if (sink.is_stopped()) return;

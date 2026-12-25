@@ -817,9 +817,10 @@ void test_anthropic_messages_and_openai_responses() {
              {"output", Json::array({{{"type", "input_image"}, {"image_url", "https://example.com/a.png"}}})}},
         })},
     });
+    SEPPIA_TEST_EQ(resp_img_tool.at("messages").size(), std::size_t{2});
     SEPPIA_TEST_EQ(resp_img_tool.at("messages").at(1).at("role").get<std::string>(), "tool");
-    SEPPIA_TEST_EQ(resp_img_tool.at("messages").at(2).at("role").get<std::string>(), "user");
-    SEPPIA_TEST_EQ(resp_img_tool.at("messages").at(2).at("content").at(0).at("type").get<std::string>(), "input_image");
+    SEPPIA_TEST_EQ(resp_img_tool.at("messages").at(1).at("tool_call_id").get<std::string>(), "c1");
+    SEPPIA_TEST_EQ(resp_img_tool.at("messages").at(1).at("content").at(0).at("type").get<std::string>(), "image");
 
     const Json anth_ordered = serve::anthropic_to_chat_body(Json{
         {"max_tokens", 32},
@@ -831,15 +832,15 @@ void test_anthropic_messages_and_openai_responses() {
             {{"type", "text"}, {"text", "after"}},
         })}}})},
     });
-    SEPPIA_TEST_EQ(anth_ordered.at("messages").size(), std::size_t{4});
+    SEPPIA_TEST_EQ(anth_ordered.at("messages").size(), std::size_t{3});
     SEPPIA_TEST_EQ(anth_ordered.at("messages").at(0).at("role").get<std::string>(), "user");
     SEPPIA_TEST_EQ(anth_ordered.at("messages").at(0).at("content").at(0).at("text").get<std::string>(), "before");
     SEPPIA_TEST_EQ(anth_ordered.at("messages").at(1).at("role").get<std::string>(), "tool");
-    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(1).at("content").get<std::string>(), "ok");
+    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(1).at("tool_call_id").get<std::string>(), "tu_1");
+    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(1).at("content").at(0).at("text").get<std::string>(), "ok");
+    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(1).at("content").at(1).at("type").get<std::string>(), "image");
     SEPPIA_TEST_EQ(anth_ordered.at("messages").at(2).at("role").get<std::string>(), "user");
-    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(2).at("content").at(0).at("type").get<std::string>(), "image");
-    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(3).at("role").get<std::string>(), "user");
-    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(3).at("content").at(0).at("text").get<std::string>(), "after");
+    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(2).at("content").at(0).at("text").get<std::string>(), "after");
 
     const Json bad_m = Json::parse(post_raw(ts.cli, "/v1/messages", R"({"messages":[{"role":"user","content":"hi"}]})", 400).body);
     SEPPIA_TEST_EQ(bad_m.at("type").get<std::string>(), "error");

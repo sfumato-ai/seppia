@@ -341,7 +341,7 @@ std::vector<serve::ModelSpec> load_models_config_file(const std::string& path_st
                                                       const ArgParser& ap, const ServeFlags& f,
                                                       const Options& base_opts) {
     const std::string content = os::read_text(os::path_from_utf8(path_str));
-    const auto doc = nlohmann::json::parse(content);
+    const auto doc = parse::json_checked<nlohmann::json>(content);
     const nlohmann::json& arr = doc.is_object() && doc.contains("models") ? doc.at("models") : doc;
     if (!arr.is_array() || arr.empty()) {
         throw std::invalid_argument("--models-config must be a non-empty JSON array or {models:[...]}");
@@ -436,9 +436,13 @@ serve::ModelSpec build_preset_spec(const PresetModel& pm, const std::vector<std:
     ArgParser sap("seppia serve", "per-model preset");
     add_flags(sap, sf);
     std::vector<std::string> args{"seppia serve", pm.model};
-    for (const std::string& tok : pm.tokens) {
-        if (zdr && is_zdr_overridden_preset_token(tok)) continue;
-        args.push_back(tok);
+    for (std::size_t i = 0; i < pm.tokens.size(); ++i) {
+        const std::string_view tok = pm.tokens[i];
+        if (zdr && is_zdr_overridden_preset_token(tok)) {
+            if (tok.find('=') == std::string_view::npos && i + 1 < pm.tokens.size()) ++i;
+            continue;
+        }
+        args.push_back(pm.tokens[i]);
     }
     for (std::size_t i = 0; i < cli_tokens.size(); ++i) {
         const std::string_view tok = cli_tokens[i];

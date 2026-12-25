@@ -19,10 +19,14 @@ namespace uni = unicode;
 
 constexpr char k_hex[] = "0123456789abcdef";
 constexpr int k_max_json_depth = 900;
+constexpr std::size_t k_max_dump_bytes = 16u * 1024u * 1024u;
 
 class Scanner {
   public:
-    explicit Scanner(std::vector<char32_t> s) : s_(std::move(s)), len_(static_cast<std::ptrdiff_t>(s_.size())) {}
+    Scanner(std::vector<char32_t> s, bool strict_json)
+        : s_(std::move(s)),
+          len_(static_cast<std::ptrdiff_t>(s_.size())),
+          strict_json_(strict_json) {}
 
     Json decode() {
         if (len_ > 0 && s_[0] == 0xFEFF) fail("Unexpected UTF-8 BOM (decode using utf-8-sig)", 0);
@@ -208,17 +212,17 @@ class Scanner {
                 if (idx + 4 < len_ && matches(idx + 1, "alse")) return next_idx = idx + 5, Json(false);
                 break;
             case 'N':
-                if (idx + 2 < len_ && matches(idx + 1, "aN")) {
+                if (!strict_json_ && idx + 2 < len_ && matches(idx + 1, "aN")) {
                     return next_idx = idx + 3, Json(std::numeric_limits<double>::quiet_NaN());
                 }
                 break;
             case 'I':
-                if (idx + 7 < len_ && matches(idx + 1, "nfinity")) {
+                if (!strict_json_ && idx + 7 < len_ && matches(idx + 1, "nfinity")) {
                     return next_idx = idx + 8, Json(std::numeric_limits<double>::infinity());
                 }
                 break;
             case '-':
-                if (idx + 8 < len_ && matches(idx + 1, "Infinity")) {
+                if (!strict_json_ && idx + 8 < len_ && matches(idx + 1, "Infinity")) {
                     return next_idx = idx + 9, Json(-std::numeric_limits<double>::infinity());
                 }
                 break;
@@ -273,11 +277,23 @@ class Scanner {
             std::uint64_t u = 0;
             if (auto [p, ec] = std::from_chars(num.data(), num.data() + num.size(), u); ec == std::errc{}) return Json(u);
         }
-        return Json(std::strtod(num.c_str(), nullptr));
+        double dv = 0.0;
+        const auto [p, ec] = std::from_chars(num.data(), num.data() + num.size(), dv);
+        if (ec == std::errc::result_out_of_range) {
+            dv = (!num.empty() && num[0] == '-') ? -std::numeric_limits<double>::infinity()
+                                                 : std::numeric_limits<double>::infinity();
+        } else if (ec != std::errc{} || p != num.data() + num.size()) {
+            fail("Invalid number", start);
+        }
+        if (strict_json_ && !std::isfinite(dv)) {
+            fail("Out of range float value in strict JSON", start);
+        }
+        return Json(dv);
     }
 
     std::vector<char32_t> s_;
     std::ptrdiff_t len_;
+    bool strict_json_ = false;
 };
 
 void dump_string(std::string& out, std::string_view s) {
@@ -286,7 +302,13 @@ void dump_string(std::string& out, std::string_view s) {
     out.push_back('"');
 }
 
-void dump_value(std::string& out, const Json& v) {
+void dump_value(std::string& out, const Json& v, bool strict_json, int depth) {
+    if (depth > k_max_json_depth) {
+        throw JsonDecodeError("maximum recursion depth exceeded while encoding JSON");
+    }
+    if (out.size() > k_max_dump_bytes) {
+        throw JsonDecodeError("JSON output size limit exceeded");
+    }
     switch (v.type()) {
         case Json::value_t::null: out += "null"; break;
         case Json::value_t::boolean: out += v.get<bool>() ? "true" : "false"; break;
@@ -295,8 +317,10 @@ void dump_value(std::string& out, const Json& v) {
         case Json::value_t::number_float: {
             const double d = v.get<double>();
             if (std::isnan(d)) {
+                if (strict_json) throw JsonDecodeError("NaN is not valid in strict JSON");
                 out += "NaN";
             } else if (std::isinf(d)) {
+                if (strict_json) throw JsonDecodeError("Infinity is not valid in strict JSON");
                 out += d < 0 ? "-Infinity" : "Infinity";
             } else {
                 out += float_repr(d);
@@ -310,7 +334,7 @@ void dump_value(std::string& out, const Json& v) {
             for (const auto& item : v) {
                 if (!first) out.push_back(',');
                 first = false;
-                dump_value(out, item);
+                dump_value(out, item, strict_json, depth + 1);
             }
             out.push_back(']');
             break;
@@ -323,16 +347,26 @@ void dump_value(std::string& out, const Json& v) {
                 first = false;
                 dump_string(out, key);
                 out.push_back(':');
-                dump_value(out, item);
+                dump_value(out, item, strict_json, depth + 1);
             }
             out.push_back('}');
             break;
         }
         default: throw std::invalid_argument("json_dumps: unsupported value");
     }
+    if (out.size() > k_max_dump_bytes) {
+        throw JsonDecodeError("JSON output size limit exceeded");
+    }
 }
 
-void repr_value(std::string& out, const Json& v) {
+void repr_value(std::string& out, const Json& v, int depth) {
+    if (depth > k_max_json_depth) {
+        out += "...";
+        return;
+    }
+    if (out.size() > k_max_dump_bytes) {
+        throw JsonDecodeError("repr output size limit exceeded");
+    }
     switch (v.type()) {
         case Json::value_t::null: out += "None"; break;
         case Json::value_t::boolean: out += v.get<bool>() ? "True" : "False"; break;
@@ -346,7 +380,7 @@ void repr_value(std::string& out, const Json& v) {
             for (const auto& item : v) {
                 if (!first) out += ", ";
                 first = false;
-                repr_value(out, item);
+                repr_value(out, item, depth + 1);
             }
             out.push_back(']');
             break;
@@ -359,7 +393,7 @@ void repr_value(std::string& out, const Json& v) {
                 first = false;
                 out += str_repr(key);
                 out += ": ";
-                repr_value(out, item);
+                repr_value(out, item, depth + 1);
             }
             out.push_back('}');
             break;
@@ -370,11 +404,17 @@ void repr_value(std::string& out, const Json& v) {
 
 }  // namespace
 
-Json json_loads(std::string_view text) {
+Json json_loads(std::string_view text, bool strict_json) {
     std::vector<char32_t> cps;
     cps.reserve(text.size());
-    for (const auto& cp : uni::utf8_codepoints(text, "JSON text")) cps.push_back(static_cast<char32_t>(cp.value));
-    return Scanner(std::move(cps)).decode();
+    try {
+        for (const auto& cp : uni::utf8_codepoints(text, "JSON text")) {
+            cps.push_back(static_cast<char32_t>(cp.value));
+        }
+    } catch (const std::invalid_argument& e) {
+        throw JsonDecodeError(e.what());
+    }
+    return Scanner(std::move(cps), strict_json).decode();
 }
 
 void append_json_escaped(std::string& out, std::string_view text) {
@@ -400,9 +440,9 @@ void append_json_escaped(std::string& out, std::string_view text) {
     }
 }
 
-std::string json_dumps(const Json& value) {
+std::string json_dumps(const Json& value, bool strict_json) {
     std::string out;
-    dump_value(out, value);
+    dump_value(out, value, strict_json, 0);
     return out;
 }
 
@@ -459,6 +499,11 @@ std::string float_repr(double value) {
 }
 
 std::string str_repr(std::string_view text) {
+    std::string cleaned;
+    if (!uni::is_valid_utf8(text)) {
+        cleaned = uni::utf8_lossy(text);
+        text = cleaned;
+    }
     const bool has_single = text.find('\'') != std::string_view::npos;
     const bool has_double = text.find('"') != std::string_view::npos;
     const char quote = has_single && !has_double ? '"' : '\'';
@@ -505,23 +550,27 @@ std::string str_repr(std::string_view text) {
 
 std::string repr(const Json& value) {
     std::string out;
-    repr_value(out, value);
+    repr_value(out, value, 0);
     return out;
 }
 
 std::optional<double> parse_float(std::string_view text) {
     std::string ascii;
     ascii.reserve(text.size());
-    for (const auto& cp : uni::utf8_codepoints(text, "float")) {
-        if (cp.value < 0x80) {
-            ascii.push_back(static_cast<char>(cp.value));
-        } else if (uni::is_py_space(cp.value)) {
-            ascii.push_back(' ');
-        } else if (const int d = uni::decimal_value(cp.value); d >= 0) {
-            ascii.push_back(static_cast<char>('0' + d));
-        } else {
-            return std::nullopt;
+    try {
+        for (const auto& cp : uni::utf8_codepoints(text, "float")) {
+            if (cp.value < 0x80) {
+                ascii.push_back(static_cast<char>(cp.value));
+            } else if (uni::is_py_space(cp.value)) {
+                ascii.push_back(' ');
+            } else if (const int d = uni::decimal_value(cp.value); d >= 0) {
+                ascii.push_back(static_cast<char>('0' + d));
+            } else {
+                return std::nullopt;
+            }
         }
+    } catch (const std::invalid_argument&) {
+        return std::nullopt;
     }
     const auto is_ws = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r') || (c >= 0x1C && c <= 0x1F); };
     std::size_t b = 0;
@@ -573,7 +622,15 @@ std::optional<double> parse_float(std::string_view text) {
         if (exp_digits == 0) return std::nullopt;
     }
     if (k != rest.size()) return std::nullopt;
-    return std::strtod(t.c_str(), nullptr);
+    const char* num_start = (!t.empty() && t[0] == '+') ? (t.data() + 1) : t.data();
+    double parsed = 0.0;
+    const auto [ptr, ec] = std::from_chars(num_start, t.data() + t.size(), parsed);
+    if (ec == std::errc::result_out_of_range) {
+        return negative ? -std::numeric_limits<double>::infinity()
+                        : std::numeric_limits<double>::infinity();
+    }
+    if (ec != std::errc{} || ptr != t.data() + t.size()) return std::nullopt;
+    return parsed;
 }
 
 bool truthy(const Json& value) {

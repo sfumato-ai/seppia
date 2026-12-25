@@ -142,6 +142,12 @@ ChatRequest parse_completions_request(const Json& body, const text::ChatFormat& 
                          "prompt");
     }
 
+    const int32_t image_ph = fmt.image_placeholder_id();
+    if (image_ph >= 0 &&
+        std::find(prompt_ids.begin(), prompt_ids.end(), image_ph) != prompt_ids.end()) {
+        throw BadRequest("prompt must not contain unbacked image placeholder tokens", "prompt");
+    }
+
     const int64_t room = static_cast<int64_t>(max_model_len) - static_cast<int64_t>(prompt_ids.size());
     if (room <= 0) {
         throw BadRequest("prompt has " + std::to_string(prompt_ids.size()) +
@@ -189,10 +195,10 @@ ChatRequest parse_completions_request(const Json& body, const text::ChatFormat& 
 Json legacy_completion_json(std::string_view id, int64_t created, std::string_view model_id,
                             std::string_view text, const std::optional<std::string>& finish_reason,
                             int prompt_tokens, int completion_tokens, int cached_tokens,
-                            const std::optional<GenerateStats>& timings,
+                            const std::optional<GenerateStats>& /*timings*/,
                             const std::vector<TokenLogprob>* logprobs,
                             const text::Tokenizer* tok, std::size_t text_offset_base) {
-    Json out{
+    return Json{
         {"id", id},
         {"object", "text_completion"},
         {"created", created},
@@ -206,13 +212,11 @@ Json legacy_completion_json(std::string_view id, int64_t created, std::string_vi
          }})},
         {"usage", legacy_usage_json(prompt_tokens, completion_tokens, cached_tokens)},
     };
-    if (timings.has_value()) out["timings"] = timings_json(*timings);
-    return out;
 }
 
 Json legacy_chunk_json(std::string_view id, int64_t created, std::string_view model_id,
                        std::string_view text, const std::optional<std::string>& finish_reason,
-                       bool include_usage, const std::optional<GenerateStats>& timings,
+                       bool include_usage, const std::optional<GenerateStats>& /*timings*/,
                        const std::vector<TokenLogprob>* logprobs, const text::Tokenizer* tok,
                        std::size_t text_offset_base) {
     Json out{
@@ -229,14 +233,13 @@ Json legacy_chunk_json(std::string_view id, int64_t created, std::string_view mo
          }})},
     };
     if (include_usage) out["usage"] = nullptr;
-    if (timings.has_value()) out["timings"] = timings_json(*timings);
     return out;
 }
 
 Json legacy_usage_chunk_json(std::string_view id, int64_t created, std::string_view model_id,
                              int prompt_tokens, int completion_tokens, int cached_tokens,
-                             const std::optional<GenerateStats>& timings) {
-    Json out{
+                             const std::optional<GenerateStats>& /*timings*/) {
+    return Json{
         {"id", id},
         {"object", "text_completion"},
         {"created", created},
@@ -244,8 +247,6 @@ Json legacy_usage_chunk_json(std::string_view id, int64_t created, std::string_v
         {"choices", Json::array()},
         {"usage", legacy_usage_json(prompt_tokens, completion_tokens, cached_tokens)},
     };
-    if (timings.has_value()) out["timings"] = timings_json(*timings);
-    return out;
 }
 
 }  // namespace seppia::serve

@@ -51,9 +51,12 @@ class ImageCache {
     ImageCache(const ImageCache&) = delete;
     ImageCache& operator=(const ImageCache&) = delete;
 
-    CachedImage decode_data_uri(std::string_view uri, const image::Limits& limits);
-    CachedImage decode_base64(std::string_view b64, const image::Limits& limits);
-    CachedImage decode_bytes(std::span<const uint8_t> bytes, const image::Limits& limits);
+    CachedImage decode_data_uri(std::string_view uri, const image::Limits& limits,
+                                uint64_t tenant_ns = 0);
+    CachedImage decode_base64(std::string_view b64, const image::Limits& limits,
+                              uint64_t tenant_ns = 0);
+    CachedImage decode_bytes(std::span<const uint8_t> bytes, const image::Limits& limits,
+                             uint64_t tenant_ns = 0);
 
     void set_enabled(bool enabled) noexcept;
     bool is_enabled() const noexcept;
@@ -62,6 +65,7 @@ class ImageCache {
 
   private:
     struct Key {
+        uint64_t tenant_ns = 0;
         ImageSourceKind kind = ImageSourceKind::data_uri;
         std::array<uint64_t, 4> payload_sha256{};
         std::size_t payload_bytes = 0;
@@ -93,12 +97,12 @@ class ImageCache {
     };
 
     static Key make_key(ImageSourceKind kind, std::span<const uint8_t> payload,
-                        const image::Limits& limits) noexcept;
+                        const image::Limits& limits, uint64_t tenant_ns) noexcept;
     static CachedImage wrap_decoded(image::Image img, const image::Limits& limits);
 
     template <class DecodeFn>
     CachedImage get_or_decode(ImageSourceKind kind, std::span<const uint8_t> payload,
-                              const image::Limits& limits, DecodeFn&& decode_fn);
+                              const image::Limits& limits, uint64_t tenant_ns, DecodeFn&& decode_fn);
 
     void clear_locked() noexcept;
     void evict_to_fit_locked(std::size_t incoming_bytes) noexcept;

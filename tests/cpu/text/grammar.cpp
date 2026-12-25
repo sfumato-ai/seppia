@@ -1,3 +1,4 @@
+#include "core/log.h"
 #include "core/perf.h"
 #include "models/common/spec/round.h"
 #include "models/deepseek/prompt.h"
@@ -2194,6 +2195,108 @@ void test_issue547_recipient_header_constrained_tool_choice() {
     }
 }
 
+void test_f4e_grammar_eos_backtick_ws_single_call_and_muse_guard() {
+    const Json tools = Json::parse(R"([
+        {"type":"function","function":{
+            "name":"get_weather",
+            "description":"Get weather",
+            "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}
+        }}
+    ])");
+
+    {
+        const ChatFormat qfmt = seppia::test::make_qwen4_chat_format();
+        const Tokenizer& tok = qfmt.tokenizer();
+        GrammarEngine engine(qfmt);
+        const int32_t open_think = *tok.token_id("<think>");
+        const int32_t eos_id = *tok.token_id("<|im_end|>");
+
+        const ToolChoice req{.kind = ToolChoiceKind::required};
+        auto c = engine.create_tool_constraint(
+            req, tools, false, true, std::vector<int32_t>{open_think});
+        SEPPIA_TEST_CHECK(c != nullptr);
+
+        const std::size_t words = (tok.vocab_size() + 31) / 32;
+        std::vector<uint32_t> bm(words, 0u);
+        SEPPIA_TEST_CHECK(c->fill_bitmask(bm.data(), words));
+        SEPPIA_TEST_CHECK(!bit_allowed(bm, eos_id));
+        SEPPIA_TEST_CHECK(!c->try_accept(eos_id));
+
+        const int bt_mark = c->checkpoint();
+        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, "mention `</think>` inline "));
+        SEPPIA_TEST_CHECK(!c->try_accept(eos_id));
+        c->rollback_to(bt_mark);
+
+        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, "plan</think>\n\n"));
+        SEPPIA_TEST_CHECK(c->is_active());
+    }
+
+    {
+        const ChatFormat qfmt = seppia::test::make_qwen4_chat_format();
+        const Tokenizer& tok = qfmt.tokenizer();
+        GrammarEngine engine(qfmt);
+        const ToolChoice single_auto{
+            .kind = ToolChoiceKind::auto_mode,
+            .enforce_single_call = true,
+        };
+        auto c = engine.create_tool_constraint(
+            single_auto, tools, false, false, qfmt.no_thinking_prefill());
+        SEPPIA_TEST_CHECK(c != nullptr);
+        const int m = c->checkpoint();
+        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, "Just a plain text answer.<|im_end|>"));
+
+        c->rollback_to(m);
+        const std::string one_call =
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, one_call + "<|im_end|>"));
+
+        c->rollback_to(m);
+        SEPPIA_TEST_CHECK(!accept_sequence(*c, tok, one_call + "\n" + one_call + "<|im_end|>"));
+    }
+
+    {
+        const ChatFormat mfmt = seppia::test::make_muse_glimmer_chat_format();
+        const Tokenizer& tok = mfmt.tokenizer();
+        GrammarEngine engine(mfmt);
+        const int32_t eom_id = *tok.token_id("<|eom|>");
+        auto c = engine.wrap_thinking_guard(
+            ThinkingGuardOptions{.budget_tokens = 3, .loop_ngram_tokens = 0, .max_new_tokens = 64},
+            {}, nullptr);
+        SEPPIA_TEST_CHECK(c != nullptr);
+        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, " to=self<|message|>"));
+        const int mark = c->checkpoint();
+        SEPPIA_TEST_EQ(c->remaining_before_forced_close(), 3);
+        const std::vector<int32_t> step_toks = tok.encode("alpha beta gamma", false);
+        SEPPIA_TEST_CHECK(step_toks.size() >= 3);
+        SEPPIA_TEST_CHECK(c->try_accept(step_toks[0]));
+        SEPPIA_TEST_CHECK(c->try_accept(step_toks[1]));
+        SEPPIA_TEST_CHECK(c->try_accept(step_toks[2]));
+        SEPPIA_TEST_CHECK(c->is_active());
+        const auto forced = c->pending_forced_tokens();
+        SEPPIA_TEST_CHECK(!forced.empty() && forced.back() == eom_id);
+        c->rollback_to(mark);
+        SEPPIA_TEST_EQ(c->remaining_before_forced_close(), 3);
+    }
+
+    {
+        const ChatFormat qfmt = seppia::test::make_qwen4_chat_format();
+        GrammarEngine engine(qfmt);
+        const bool prev_zdr = seppia::log::is_zdr();
+        seppia::log::set_zdr(true);
+        try {
+            ResponseFormat rf{};
+            rf.kind = ResponseFormatKind::json_object;
+            auto c = engine.create_constraint(rf, qfmt.no_thinking_prefill());
+            SEPPIA_TEST_CHECK(c != nullptr);
+            engine.clear_cache();
+        } catch (...) {
+            seppia::log::set_zdr(prev_zdr);
+            throw;
+        }
+        seppia::log::set_zdr(prev_zdr);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2217,5 +2320,6 @@ int main() {
         test_g6_mistral5_grammar_reliability_pack();
         test_wave_r5_utf8_ebnf_and_parallel_loop();
         test_issue547_recipient_header_constrained_tool_choice();
+        test_f4e_grammar_eos_backtick_ws_single_call_and_muse_guard();
     });
 }

@@ -1,11 +1,22 @@
 #include "serve/protocol.h"
 
+#include "core/parse.h"
+
 #include <algorithm>
 #include <string>
 #include <utility>
 
 namespace seppia::serve {
 namespace {
+
+std::string ensure_anthropic_tool_id(std::string_view raw, int index) {
+    if (raw.starts_with("toolu_")) return std::string(raw);
+    if (raw.starts_with("call_") && raw.size() > 5u) {
+        return std::string("toolu_") + std::string(raw.substr(5u));
+    }
+    if (!raw.empty()) return std::string("toolu_") + std::string(raw);
+    return "toolu_" + std::to_string(index);
+}
 
 bool check_cache_control(const Json& obj, int& total_breakpoints) {
     if (!obj.is_object()) return false;
@@ -38,23 +49,15 @@ void push_breakpoint(CacheBreakpointPlan* plan, int msg_index) {
 bool convert_anthropic_user_blocks(const Json& blocks, Json& out_messages, int& total_breakpoints) {
     bool has_bp = false;
     Json user_parts = Json::array();
-    Json tool_images = Json::array();
     auto flush_user = [&] {
         if (!user_parts.empty()) {
             out_messages.push_back(Json{{"role", "user"}, {"content", std::move(user_parts)}});
             user_parts = Json::array();
         }
     };
-    auto flush_tool_images = [&] {
-        if (!tool_images.empty()) {
-            out_messages.push_back(Json{{"role", "user"}, {"content", std::move(tool_images)}});
-            tool_images = Json::array();
-        }
-    };
 
     for (const Json& block : blocks) {
         if (block.is_string()) {
-            flush_tool_images();
             user_parts.push_back(Json{{"type", "text"}, {"text", block}});
             continue;
         }
@@ -69,21 +72,16 @@ bool convert_anthropic_user_blocks(const Json& blocks, Json& out_messages, int& 
             if (!call_id || call_id->empty()) {
                 throw BadRequest("tool_result block requires 'tool_use_id'", "messages");
             }
-            const auto content_it = block.find("content");
-            std::string text = content_it == block.end()
-                                   ? std::string{}
-                                   : flatten_text_blocks(*content_it, "messages");
+            bool is_error = false;
             if (const auto err_it = block.find("is_error");
                 err_it != block.end() && !err_it->is_null()) {
                 if (!err_it->is_boolean()) {
                     throw BadRequest("tool_result 'is_error' must be a boolean", "messages");
                 }
-                if (err_it->get<bool>()) {
-                    text = "[Tool Error]\n" + text;
-                }
+                is_error = err_it->get<bool>();
             }
-            out_messages.push_back(
-                Json{{"role", "tool"}, {"tool_call_id", *call_id}, {"content", std::move(text)}});
+            const auto content_it = block.find("content");
+            bool has_images = false;
             if (content_it != block.end() && content_it->is_array()) {
                 for (const Json& sub : *content_it) {
                     if (sub.is_string()) continue;
@@ -94,7 +92,7 @@ bool convert_anthropic_user_blocks(const Json& blocks, Json& out_messages, int& 
                     if (check_cache_control(sub, total_breakpoints)) has_bp = true;
                     const std::string* sub_type = str_at(sub, "type");
                     if (sub_type && *sub_type == "image") {
-                        tool_images.push_back(sub);
+                        has_images = true;
                     } else if (!sub_type || *sub_type != "text") {
                         throw BadRequest(
                             "unsupported tool_result content block type: " +
@@ -103,11 +101,39 @@ bool convert_anthropic_user_blocks(const Json& blocks, Json& out_messages, int& 
                     }
                 }
             }
+            if (has_images) {
+                Json tool_parts = Json::array();
+                if (is_error) {
+                    tool_parts.push_back(Json{{"type", "text"}, {"text", "[Tool Error]\n"}});
+                }
+                for (const Json& sub : *content_it) {
+                    if (sub.is_string()) {
+                        tool_parts.push_back(Json{{"type", "text"}, {"text", sub}});
+                    } else {
+                        const std::string* sub_type = str_at(sub, "type");
+                        if (sub_type && *sub_type == "text") {
+                            const std::string* t = str_at(sub, "text");
+                            if (!t) throw BadRequest("text block requires string 'text'", "messages");
+                            tool_parts.push_back(Json{{"type", "text"}, {"text", *t}});
+                        } else {
+                            tool_parts.push_back(sub);
+                        }
+                    }
+                }
+                out_messages.push_back(Json{{"role", "tool"},
+                                            {"tool_call_id", *call_id},
+                                            {"content", std::move(tool_parts)}});
+            } else {
+                std::string text = content_it == block.end()
+                                       ? std::string{}
+                                       : flatten_text_blocks(*content_it, "messages");
+                if (is_error) text = "[Tool Error]\n" + text;
+                out_messages.push_back(
+                    Json{{"role", "tool"}, {"tool_call_id", *call_id}, {"content", std::move(text)}});
+            }
         } else if (type && *type == "image") {
-            flush_tool_images();
             user_parts.push_back(block);
         } else if (type && *type == "text") {
-            flush_tool_images();
             const std::string* t = str_at(block, "text");
             if (!t) throw BadRequest("text block requires string 'text'", "messages");
             user_parts.push_back(Json{{"type", "text"}, {"text", *t}});
@@ -117,7 +143,6 @@ bool convert_anthropic_user_blocks(const Json& blocks, Json& out_messages, int& 
                 "messages");
         }
     }
-    flush_tool_images();
     flush_user();
     return has_bp;
 }
@@ -259,7 +284,9 @@ class AnthropicSseWriter final : public SseWriter {
                          {"index", block_index_},
                          {"content_block",
                           {{"type", "tool_use"},
-                           {"id", tc.id.value_or("call_" + std::to_string(tc.index))},
+                           {"id", ensure_anthropic_tool_id(
+                                      tc.id.has_value() ? std::string_view(*tc.id) : std::string_view{},
+                                      tc.index)},
                            {"name", tc.name.value_or("")},
                            {"input", Json::object()}}}}));
             }
@@ -424,8 +451,12 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens,
             }
             mapped.push_back(make_function_tool(t, "input_schema", "tools"));
         }
-        if (tool_bp && !messages.empty()) {
-            push_breakpoint(cache_plan_out, static_cast<int>(messages.size()) - 1);
+        if (tool_bp) {
+            if (!messages.empty()) {
+                push_breakpoint(cache_plan_out, static_cast<int>(messages.size()) - 1);
+            } else if (cache_plan_out != nullptr) {
+                cache_plan_out->has_tools_breakpoint = true;
+            }
         }
         out["tools"] = std::move(mapped);
     }
@@ -573,10 +604,10 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens,
 
 std::string anthropic_stop_reason(const std::optional<std::string>& finish_reason,
                                   bool has_stop_sequence) {
+    if (finish_reason.has_value() && *finish_reason == "tool_calls") return "tool_use";
     if (has_stop_sequence) return "stop_sequence";
     if (!finish_reason.has_value()) return "end_turn";
     if (*finish_reason == "length") return "max_tokens";
-    if (*finish_reason == "tool_calls") return "tool_use";
     return "end_turn";
 }
 
@@ -591,18 +622,19 @@ Json anthropic_message_json(std::string_view id, std::string_view model_id,
     if (!result.content.empty() || (result.reasoning_content.empty() && result.tool_calls.empty())) {
         content.push_back(Json{{"type", "text"}, {"text", result.content}});
     }
+    int tool_idx = 0;
     for (const text::ToolCall& tc : result.tool_calls) {
         Json parsed_input = Json::object();
         if (!tc.arguments.empty()) {
             try {
-                parsed_input = Json::parse(tc.arguments);
+                parsed_input = parse::json_checked<Json>(tc.arguments);
                 if (!parsed_input.is_object()) parsed_input = Json{{"raw", std::move(parsed_input)}};
             } catch (...) {
                 parsed_input = Json{{"raw", tc.arguments}};
             }
         }
         content.push_back(Json{{"type", "tool_use"},
-                               {"id", tc.id},
+                               {"id", ensure_anthropic_tool_id(tc.id, tool_idx++)},
                                {"name", tc.name},
                                {"input", std::move(parsed_input)}});
     }

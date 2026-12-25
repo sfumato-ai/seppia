@@ -40,6 +40,7 @@ struct ToolChoice {
     std::string function_name;
     std::vector<std::string> allowed_names;
     bool require_tool = false;
+    bool enforce_single_call = false;
 
     bool forces_tool_call() const noexcept {
         return kind == ToolChoiceKind::required || kind == ToolChoiceKind::named ||
@@ -47,7 +48,8 @@ struct ToolChoice {
     }
 
     bool is_constrained() const noexcept {
-        return forces_tool_call() || kind == ToolChoiceKind::allowed_tools;
+        return forces_tool_call() || kind == ToolChoiceKind::allowed_tools ||
+               (kind == ToolChoiceKind::auto_mode && enforce_single_call);
     }
 };
 
@@ -92,6 +94,8 @@ class GrammarEngine {
     std::shared_ptr<TokenConstraint> wrap_thinking_guard(const ThinkingGuardOptions& options,
                                                          std::span<const int32_t> prefill_ids,
                                                          std::shared_ptr<TokenConstraint> inner);
+
+    void clear_cache() noexcept;
 
   private:
     struct Impl;

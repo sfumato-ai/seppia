@@ -2,6 +2,7 @@
 
 #include "core/checkpoint.h"
 #include "core/gguf.h"
+#include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "text/pyjson.h"
@@ -23,13 +24,20 @@ namespace detail {
 
 struct RenderCache {
     struct Entry {
+        uint64_t tenant_ns = 0;
         std::string text;
         std::vector<int32_t> ids;
         std::vector<TokenBoundary> boundaries;
+        std::size_t approx_bytes() const noexcept {
+            return text.size() + ids.size() * sizeof(int32_t) +
+                   boundaries.size() * sizeof(TokenBoundary);
+        }
     };
     static constexpr std::size_t k_entries = 4;
+    static constexpr std::size_t k_max_bytes = std::size_t{8} << 20;
     std::mutex mu;
     std::deque<std::shared_ptr<const Entry>> entries;
+    std::size_t total_bytes = 0;
 };
 
 struct AddedTokenIndex {
@@ -183,11 +191,11 @@ void validate_content(const Json* content, std::string_view role) {
                             throw ChatError(
                                 "refusal content part must have a string 'refusal' field");
                         }
-                    } else if (is_output_text_part) {
+                    } else if (is_output_text_part || *type == "text" || *type == "input_text") {
                         const Json* text = detail::get_field(part, "text");
-                        if (text == nullptr || !text->is_string()) {
+                        if (text != nullptr && !text->is_null() && !text->is_string()) {
                             throw ChatError(
-                                "output_text content part must have a string 'text' field");
+                                "text content part must have a string 'text' field");
                         }
                     }
                 }
@@ -302,6 +310,42 @@ Json normalize_tools(const Json& tools) {
     return out;
 }
 
+std::string flatten_reasoning_field(const Json& field) {
+    if (field.is_string()) return field.get<std::string>();
+    if (field.is_array()) {
+        std::string out;
+        for (const Json& item : field) {
+            if (item.is_string()) {
+                out += item.get_ref<const std::string&>();
+                continue;
+            }
+            if (!item.is_object()) continue;
+            if (const Json* text = detail::get_field(item, "text");
+                text != nullptr && text->is_string()) {
+                out += text->get_ref<const std::string&>();
+            } else if (const Json* thinking = detail::get_field(item, "thinking");
+                       thinking != nullptr && thinking->is_string()) {
+                out += thinking->get_ref<const std::string&>();
+            } else if (const Json* summary = detail::get_field(item, "summary");
+                       summary != nullptr && summary->is_string()) {
+                out += summary->get_ref<const std::string&>();
+            }
+        }
+        return out;
+    }
+    if (field.is_object()) {
+        if (const Json* text = detail::get_field(field, "text");
+            text != nullptr && text->is_string()) {
+            return text->get<std::string>();
+        }
+        if (const Json* summary = detail::get_field(field, "summary");
+            summary != nullptr && summary->is_string()) {
+            return summary->get<std::string>();
+        }
+    }
+    return {};
+}
+
 Json normalize_messages(const Json& messages) {
     if (!messages.is_array() || messages.empty()) {
         throw ChatError("'messages' must be a non-empty list");
@@ -330,12 +374,30 @@ Json normalize_messages(const Json& messages) {
 
         const Json* rc = detail::get_field(message, "reasoning_content");
         const Json* reasoning = detail::get_field(message, "reasoning");
+        const Json* reasoning_details = detail::get_field(message, "reasoning_details");
         const Json* thinking = detail::get_field(message, "thinking");
-        const bool promote_reasoning = is_assistant && !(rc != nullptr && py::truthy(*rc)) &&
-                                       reasoning != nullptr && reasoning->is_string();
+        Json promoted_reasoning_json;
+        const bool has_rc = rc != nullptr && py::truthy(*rc);
+        if (is_assistant && !has_rc) {
+            if (reasoning != nullptr && !reasoning->is_null()) {
+                if (reasoning->is_string()) {
+                    promoted_reasoning_json = *reasoning;
+                } else {
+                    std::string flat = flatten_reasoning_field(*reasoning);
+                    if (!flat.empty()) promoted_reasoning_json = Json(std::move(flat));
+                }
+            }
+            if (promoted_reasoning_json.is_null() && reasoning_details != nullptr &&
+                !reasoning_details->is_null()) {
+                std::string flat = flatten_reasoning_field(*reasoning_details);
+                if (!flat.empty()) promoted_reasoning_json = Json(std::move(flat));
+            }
+        }
+        const bool promote_reasoning = !promoted_reasoning_json.is_null();
 
         const Json* effective_rc =
-            promote_reasoning ? reasoning : (rc != nullptr && !rc->is_null() ? rc : nullptr);
+            promote_reasoning ? &promoted_reasoning_json
+                              : (rc != nullptr && !rc->is_null() ? rc : nullptr);
         Json extracted_thinking_json;
         const Json* alias_reasoning = nullptr;
         const bool has_extracted_thinking = !norm_assistant.extracted_thinking.empty();
@@ -449,6 +511,10 @@ Json content_parts(const Json& content) {
     if (!content.is_array()) return content;
     Json parts = Json::array();
     for (const Json& part : content) {
+        if (part.is_string()) {
+            parts.push_back(Json{{"type", "text"}, {"text", part}});
+            continue;
+        }
         const Json* type = detail::get_field(part, "type");
         if (!part.is_object() ||
             (type != nullptr && type->is_string() && *type != "input_text" &&
@@ -729,8 +795,21 @@ bool needs_part_isolation(const RenderedParts& rendered, const detail::AddedToke
     return false;
 }
 
-std::vector<int32_t> encode_prompt(const detail::FormatData& fmt, const std::string& text) {
+std::vector<int32_t> encode_prompt(const detail::FormatData& fmt, const std::string& text,
+                                   uint64_t tenant_ns, bool cache_prompt) {
     detail::RenderCache& cache = *fmt.cache;
+    if (log::is_zdr() || !cache_prompt) {
+        if (log::is_zdr()) {
+            std::lock_guard lock(cache.mu);
+            cache.entries.clear();
+            cache.total_bytes = 0;
+        }
+        std::vector<int32_t> ids;
+        ids.reserve(text.size() / 3u + 1u);
+        fmt.tokenizer.encode_special(text, ids, nullptr, 0);
+        return ids;
+    }
+
     std::deque<std::shared_ptr<const detail::RenderCache::Entry>> entries;
     {
         std::lock_guard lock(cache.mu);
@@ -739,6 +818,7 @@ std::vector<int32_t> encode_prompt(const detail::FormatData& fmt, const std::str
     std::shared_ptr<const detail::RenderCache::Entry> base;
     std::size_t common = 0;
     for (const auto& e : entries) {
+        if (e->tenant_ns != tenant_ns) continue;
         const std::size_t p = common_prefix(e->text, text);
         if (p > common || !base) {
             base = e;
@@ -747,6 +827,7 @@ std::vector<int32_t> encode_prompt(const detail::FormatData& fmt, const std::str
     }
 
     auto entry = std::make_shared<detail::RenderCache::Entry>();
+    entry->tenant_ns = tenant_ns;
     entry->text = text;
     if (base && common == text.size() && base->text.size() == text.size()) {
         entry->ids = base->ids;
@@ -776,14 +857,29 @@ std::vector<int32_t> encode_prompt(const detail::FormatData& fmt, const std::str
                                      &entry->boundaries, byte);
     }
     std::vector<int32_t> ids = entry->ids;
-    {
+    const std::size_t entry_bytes = entry->approx_bytes();
+    if (entry_bytes <= detail::RenderCache::k_max_bytes) {
         std::lock_guard lock(cache.mu);
-        if (base && common >= base->text.size() - base->text.size() / 10) {
-            cache.entries.erase(std::remove(cache.entries.begin(), cache.entries.end(), base),
-                                cache.entries.end());
+        if (!log::is_zdr()) {
+            if (base && common >= base->text.size() - base->text.size() / 10) {
+                const auto it = std::find(cache.entries.begin(), cache.entries.end(), base);
+                if (it != cache.entries.end()) {
+                    const std::size_t b = (*it)->approx_bytes();
+                    cache.total_bytes = cache.total_bytes >= b ? (cache.total_bytes - b) : 0;
+                    cache.entries.erase(it);
+                }
+            }
+            cache.entries.push_front(std::move(entry));
+            cache.total_bytes += entry_bytes;
+            while (cache.entries.size() > detail::RenderCache::k_entries ||
+                   (cache.total_bytes > detail::RenderCache::k_max_bytes &&
+                    cache.entries.size() > 1)) {
+                const std::size_t back_bytes = cache.entries.back()->approx_bytes();
+                cache.total_bytes =
+                    cache.total_bytes >= back_bytes ? (cache.total_bytes - back_bytes) : 0;
+                cache.entries.pop_back();
+            }
         }
-        cache.entries.push_front(std::move(entry));
-        while (cache.entries.size() > detail::RenderCache::k_entries) cache.entries.pop_back();
     }
     return ids;
 }
@@ -817,7 +913,7 @@ std::string read_sidecar_chat_template(const std::filesystem::path& resolved) {
     }
     if (const auto tok_cfg =
             checkpoint::read_optional_meta_text(resolved, "tokenizer_config.json")) {
-        const auto j = nlohmann::json::parse(*tok_cfg);
+        const auto j = parse::json_checked<nlohmann::json>(*tok_cfg);
         if (j.is_object() && j.contains("chat_template") && j["chat_template"].is_string()) {
             return j["chat_template"].get<std::string>();
         }
@@ -1148,9 +1244,18 @@ ChatFormat::GrammarSpec ChatFormat::grammar_spec() const {
             spec.thinking_channel_alt = data_->dialect.thinking_channel_alt;
             spec.text_channel = data_->dialect.text_channel;
             spec.allow_bare_recipient_switch = data_->dialect.allow_bare_recipient_switch;
+            spec.call_id_style = data_->dialect.call_id_style;
             return spec;
     }
+    spec.call_id_style = data_->dialect.call_id_style;
     return spec;
+}
+
+void ChatFormat::clear_render_cache() const noexcept {
+    if (!data_ || !data_->cache) return;
+    std::lock_guard lock(data_->cache->mu);
+    data_->cache->entries.clear();
+    data_->cache->total_bytes = 0;
 }
 
 std::string ChatFormat::decode(std::span<const int32_t> ids) const {
@@ -1203,20 +1308,20 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     const bool passthrough_thinking_on = py::truthy(options.enable_thinking) && !effort_is_none;
     if (const auto bos = data_->tokenizer.bos_token_id()) {
         context["bos_token"] = std::string(data_->tokenizer.token_bytes_view(*bos));
+    } else {
+        context["bos_token"] = "";
     }
     if (const auto eos = data_->tokenizer.eos_token_id()) {
         context["eos_token"] = std::string(data_->tokenizer.token_bytes_view(*eos));
+    } else {
+        context["eos_token"] = "";
     }
 
     if (!options.response_json_schema.empty()) {
-        if (!parse::check_json_depth(options.response_json_schema)) {
-            throw ChatError("response_json_schema exceeds maximum JSON nesting depth",
-                            "response_format");
-        }
         Json parsed_schema;
         try {
-            parsed_schema = Json::parse(options.response_json_schema);
-        } catch (const nlohmann::json::exception& e) {
+            parsed_schema = parse::json_checked<Json>(options.response_json_schema);
+        } catch (const std::exception& e) {
             throw ChatError(std::string("invalid response_json_schema: ") + e.what(),
                             "response_format");
         }
@@ -1391,6 +1496,7 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
             break;
         }
     }
+    if (log::is_zdr()) clear_render_cache();
     if (needs_part_isolation(rendered, *data_->added_index)) {
         std::vector<TextPart> spans;
         spans.reserve(rendered.parts.size());
@@ -1402,7 +1508,7 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
         prompt.text = std::move(rendered.text);
     } else {
         prompt.text = std::move(rendered.text);
-        prompt.ids = encode_prompt(*data_, prompt.text);
+        prompt.ids = encode_prompt(*data_, prompt.text, options.tenant_ns, options.cache_prompt);
     }
     if (data_->framing() == ChatFraming::inline_tags && data_->think_open_id >= 0 &&
         data_->think_close_id >= 0) {

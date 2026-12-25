@@ -1,3 +1,4 @@
+#include "core/url.h"
 #include "image/image.h"
 #include "test_support.h"
 
@@ -576,6 +577,119 @@ void test_high_compression_8192x8192_png_and_webp_bombs_rejected() {
     SEPPIA_TEST_THROWS((void)image::decode(medium_png, tight_bytes), image::Error);
 }
 
+void test_f4e_png_zlib_bomb_exif_strict_base64_and_ssrf() {
+    auto append_be32 = [](std::vector<std::uint8_t>& out, std::uint32_t v) {
+        out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+        out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+        out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+        out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+    };
+    auto crc32 = [](const std::uint8_t* data, std::size_t len) -> std::uint32_t {
+        std::uint32_t c = 0xFFFFFFFFu;
+        for (std::size_t i = 0; i < len; ++i) {
+            c ^= data[i];
+            for (int bit = 0; bit < 8; ++bit) {
+                c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+            }
+        }
+        return ~c;
+    };
+    auto append_chunk = [&](std::vector<std::uint8_t>& out, const char tag[4],
+                            const std::vector<std::uint8_t>& payload) {
+        append_be32(out, static_cast<std::uint32_t>(payload.size()));
+        const std::size_t start = out.size();
+        out.insert(out.end(), tag, tag + 4);
+        out.insert(out.end(), payload.begin(), payload.end());
+        append_be32(out, crc32(out.data() + start, out.size() - start));
+    };
+
+    {
+        std::vector<std::uint8_t> idat = {0x78u, 0x01u};
+        std::uint32_t bit_buf = 0;
+        int bit_count = 0;
+        auto push_lsb = [&](std::uint32_t bits, int n) {
+            bit_buf |= (bits << bit_count);
+            bit_count += n;
+            while (bit_count >= 8) {
+                idat.push_back(static_cast<std::uint8_t>(bit_buf & 0xFFu));
+                bit_buf >>= 8;
+                bit_count -= 8;
+            }
+        };
+        auto push_msb = [&](std::uint32_t bits, int n) {
+            for (int i = n - 1; i >= 0; --i) push_lsb((bits >> i) & 1u, 1);
+        };
+        push_lsb(1u, 1);
+        push_lsb(1u, 2);
+        push_msb(0x30u, 8);
+        int rem = 2 * 1024 * 1024;
+        while (rem >= 258) {
+            push_msb(197u, 8);
+            push_msb(0u, 5);
+            rem -= 258;
+        }
+        push_msb(0u, 7);
+        if (bit_count > 0) idat.push_back(static_cast<std::uint8_t>(bit_buf & 0xFFu));
+        append_be32(idat, 1u);
+
+        std::vector<std::uint8_t> bomb_png = {0x89u, 'P', 'N', 'G', '\r', '\n', 0x1Au, '\n'};
+        std::vector<std::uint8_t> ihdr;
+        append_be32(ihdr, 1u);
+        append_be32(ihdr, 1u);
+        ihdr.insert(ihdr.end(), {8u, 6u, 0u, 0u, 0u});
+        append_chunk(bomb_png, "IHDR", ihdr);
+        append_chunk(bomb_png, "IDAT", idat);
+        append_chunk(bomb_png, "IEND", {});
+
+        image::Limits tight{};
+        tight.max_decoded_bytes = 256u << 10;
+        bool hit_mem_limit = false;
+        try {
+            (void)image::decode(bomb_png, tight);
+        } catch (const image::Error& e) {
+            hit_mem_limit =
+                std::string_view(e.what()).find("memory limit") != std::string_view::npos;
+        }
+        SEPPIA_TEST_CHECK(hit_mem_limit);
+    }
+
+    {
+        std::vector<std::uint8_t> png = make_solid_rgba_png(4, 2, 12, 34, 56, 255);
+        SEPPIA_TEST_CHECK(png.size() > 12);
+        const std::vector<std::uint8_t> exif_tiff = {
+            'M', 'M', 0x00u, 0x2Au, 0x00u, 0x00u, 0x00u, 0x08u,
+            0x00u, 0x01u,
+            0x01u, 0x12u, 0x00u, 0x03u, 0x00u, 0x00u, 0x00u, 0x01u, 0x00u, 0x06u, 0x00u, 0x00u,
+            0x00u, 0x00u, 0x00u, 0x00u,
+        };
+        std::vector<std::uint8_t> with_exif(png.begin(), png.end() - 12);
+        append_chunk(with_exif, "eXIf", exif_tiff);
+        append_chunk(with_exif, "IEND", {});
+
+        const image::Image rotated = image::decode(with_exif);
+        SEPPIA_TEST_EQ(rotated.source_width_px, 2);
+        SEPPIA_TEST_EQ(rotated.source_height_px, 4);
+    }
+
+    {
+        SEPPIA_TEST_THROWS((void)image::decode_base64("QQ========"), image::Error);
+        SEPPIA_TEST_THROWS((void)image::decode_base64("="), image::Error);
+        SEPPIA_TEST_THROWS((void)image::decode_base64("=="), image::Error);
+        SEPPIA_TEST_THROWS((void)image::decode_base64("QQ="), image::Error);
+        SEPPIA_TEST_THROWS((void)image::decode_base64("Zm9v=="), image::Error);
+    }
+
+    {
+        SEPPIA_TEST_CHECK(seppia::url::is_private_ip("2001:0:4136:e378:8000:63bf:3fff:fdd2"));
+        SEPPIA_TEST_CHECK(seppia::url::is_private_ip("2001:2::1"));
+        SEPPIA_TEST_CHECK(seppia::url::is_private_ip("2001:10::1"));
+        SEPPIA_TEST_CHECK(seppia::url::is_private_ip("2001:20::1"));
+        SEPPIA_TEST_CHECK(seppia::url::is_private_ip("3fff::1"));
+        SEPPIA_TEST_CHECK(seppia::url::is_private_ip("5f00::1"));
+        SEPPIA_TEST_CHECK(!seppia::url::is_private_ip("2606:4700:4700::1111"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -592,5 +706,6 @@ int main() {
         test_deferred_smart_resize();
         test_max_side_deferred_f32_resize_and_limits();
         test_high_compression_8192x8192_png_and_webp_bombs_rejected();
+        test_f4e_png_zlib_bomb_exif_strict_base64_and_ssrf();
     });
 }

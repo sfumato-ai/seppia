@@ -7,6 +7,7 @@
 #include "core/log.h"
 #include "core/math.h"
 #include "core/memory.h"
+#include "core/parse.h"
 #include "core/perf.h"
 #include "core/uploader.h"
 #include "kernels/blas/blas.h"
@@ -389,7 +390,7 @@ std::vector<std::string> load_vocab_pieces(const checkpoint::Bundle& bundle) {
     const auto tok_json = checkpoint::read_optional_meta_text(bundle.path(), "tokenizer.json");
     if (!tok_json.has_value()) return {};
     try {
-        const nlohmann::json j = nlohmann::json::parse(*tok_json);
+        const nlohmann::json j = parse::json_checked<nlohmann::json>(*tok_json);
         if (!j.contains("model") || !j["model"].contains("vocab") || !j["model"]["vocab"].is_object()) {
             return {};
         }

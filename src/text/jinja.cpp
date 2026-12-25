@@ -11,13 +11,17 @@ namespace seppia::text {
 namespace {
 
 constexpr std::size_t k_max_template_steps = 1000000;
+constexpr int k_max_convert_json_depth = 64;
 
 struct Raised {
     std::string message;
 };
 
-jinja::value convert_json(const nlohmann::ordered_json& input, bool is_literal) {
+jinja::value convert_json(const nlohmann::ordered_json& input, bool is_literal, int depth = 0) {
     using namespace jinja;
+    if (depth > k_max_convert_json_depth) {
+        throw std::invalid_argument("template context JSON nesting depth limit exceeded");
+    }
     if (input.is_null()) return mk_val<value_none>();
     if (input.is_boolean()) return mk_val<value_bool>(input.get<bool>());
     if (input.is_number_float()) return mk_val<value_float>(input.get<double>());
@@ -35,14 +39,14 @@ jinja::value convert_json(const nlohmann::ordered_json& input, bool is_literal) 
     }
     if (input.is_array()) {
         auto array = mk_val<value_array>();
-        for (const auto& item : input) array->push_back(convert_json(item, is_literal));
+        for (const auto& item : input) array->push_back(convert_json(item, is_literal, depth + 1));
         return array;
     }
     if (input.is_object()) {
         auto object = mk_val<value_object>();
         for (const auto& item : input.items()) {
             object->insert(mk_val<value_string>(jinja::string(item.key(), 0, is_literal)),
-                           convert_json(item.value(), is_literal));
+                           convert_json(item.value(), is_literal, depth + 1));
         }
         return object;
     }

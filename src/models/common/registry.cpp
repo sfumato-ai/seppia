@@ -236,13 +236,13 @@ DetectedModel detect_model(const std::filesystem::path& model_path) {
     }
 
     if (const auto cfg_text = checkpoint::read_optional_meta_text(resolved, "config.json")) {
-        nlohmann::json j = nlohmann::json::parse(*cfg_text);
+        nlohmann::json j = parse::json_checked<nlohmann::json>(*cfg_text);
         parse_json_config(j, out);
         return out;
     }
 
     if (const auto params_text = checkpoint::read_optional_meta_text(resolved, "params.json")) {
-        nlohmann::json j = nlohmann::json::parse(*params_text);
+        nlohmann::json j = parse::json_checked<nlohmann::json>(*params_text);
         parse_json_config(j, out);
         return out;
     }

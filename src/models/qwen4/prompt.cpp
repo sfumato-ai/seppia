@@ -143,7 +143,7 @@ inline constexpr std::string_view k_qwen4_default_template = R"jinja({%- macro r
         {%- set content = message.get('content') -%}
         {%- if content is iterable and content is not string and content is not mapping -%}
             {%- for part in content -%}
-                {%- if part is not string and (part is not mapping or part.get('type') != 'text') -%}
+                {%- if part is not string and (part is not mapping or part.get('type') not in ('text', 'image', 'image_url', 'video', 'video_url', 'audio', 'audio_url')) -%}
                     {%- set order.unresolved = true -%}
                 {%- endif -%}
             {%- endfor -%}

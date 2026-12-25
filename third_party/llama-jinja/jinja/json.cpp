@@ -47,26 +47,37 @@ string value_float_t::as_string() const {
 
 namespace {
 
-void write_json(std::ostringstream& out, const value& input, int level, int indent,
+constexpr std::size_t k_max_json_output_bytes = 16u * 1024u * 1024u;
+constexpr int k_max_json_serialize_depth = 64;
+
+void write_json(std::string& out, const value& input, int level, int indent,
                 std::string_view item_separator, std::string_view key_separator, bool ensure_ascii,
                 bool sort_keys, std::vector<const value_t*>& ancestors) {
     using Json = nlohmann::ordered_json;
+    if (level > k_max_json_serialize_depth) {
+        throw std::runtime_error("JSON serialization depth limit exceeded");
+    }
+    auto check_size = [&]() {
+        if (out.size() > k_max_json_output_bytes) {
+            throw std::runtime_error("JSON serialization output size limit exceeded");
+        }
+    };
     if (is_val<value_none>(input))
-        out << "null";
+        out += "null";
     else if (is_val<value_bool>(input))
-        out << (input->as_bool() ? "true" : "false");
+        out += (input->as_bool() ? "true" : "false");
     else if (is_val<value_int>(input))
-        out << input->as_int();
+        out += std::to_string(input->as_int());
     else if (is_val<value_float>(input)) {
         const auto number = input->as_float();
         if (std::isnan(number))
-            out << "NaN";
+            out += "NaN";
         else if (std::isinf(number))
-            out << (number < 0 ? "-Infinity" : "Infinity");
+            out += (number < 0 ? "-Infinity" : "Infinity");
         else
-            out << python_float_repr(number);
+            out += python_float_repr(number);
     } else if (is_val<value_string>(input)) {
-        out << Json(input->as_string().str()).dump(-1, ' ', ensure_ascii);
+        out += Json(input->as_string().str()).dump(-1, ' ', ensure_ascii);
     } else if (is_val<value_array>(input) || is_val<value_object>(input)) {
         if (std::find(ancestors.begin(), ancestors.end(), input.get()) != ancestors.end()) {
             throw std::runtime_error("Circular value cannot be serialized to JSON");
@@ -80,10 +91,17 @@ void write_json(std::ostringstream& out, const value& input, int level, int inde
             });
         }
         const auto size = object ? entries.size() : input->val_arr.size();
-        out << (object ? '{' : '[');
+        out.push_back(object ? '{' : '[');
         for (size_t i = 0; i < size; ++i) {
-            if (i) out << item_separator;
-            if (indent >= 0) out << '\n' << std::string((level + 1) * indent, ' ');
+            if (i) out.append(item_separator.data(), item_separator.size());
+            if (indent >= 0) {
+                out.push_back('\n');
+                const std::size_t pad = static_cast<std::size_t>(level + 1) * static_cast<std::size_t>(indent);
+                if (pad > k_max_json_output_bytes || out.size() + pad > k_max_json_output_bytes) {
+                    throw std::runtime_error("JSON serialization output size limit exceeded");
+                }
+                out.append(pad, ' ');
+            }
             if (object) {
                 const auto& key = entries[i].first;
                 std::string name;
@@ -97,28 +115,40 @@ void write_json(std::ostringstream& out, const value& input, int level, int inde
                     name = key->as_string().str();
                 else
                     throw std::runtime_error("Invalid JSON object key: " + key->type());
-                out << Json(name).dump(-1, ' ', ensure_ascii) << key_separator;
+                out += Json(name).dump(-1, ' ', ensure_ascii);
+                out.append(key_separator.data(), key_separator.size());
             }
+            check_size();
             write_json(out, object ? entries[i].second : input->val_arr[i], level + 1, indent,
                        item_separator, key_separator, ensure_ascii, sort_keys, ancestors);
+            check_size();
         }
-        if (size && indent >= 0) out << '\n' << std::string(level * indent, ' ');
-        out << (object ? '}' : ']');
+        if (size && indent >= 0) {
+            out.push_back('\n');
+            const std::size_t pad = static_cast<std::size_t>(level) * static_cast<std::size_t>(indent);
+            if (pad > k_max_json_output_bytes || out.size() + pad > k_max_json_output_bytes) {
+                throw std::runtime_error("JSON serialization output size limit exceeded");
+            }
+            out.append(pad, ' ');
+        }
+        out.push_back(object ? '}' : ']');
         ancestors.pop_back();
     } else {
         throw std::runtime_error("Cannot serialize " + input->type() + " to JSON");
     }
+    check_size();
 }
 
 } // namespace
 
 std::string value_to_json(const value& input, int indent, std::string_view item_separator,
                           std::string_view key_separator, bool ensure_ascii, bool sort_keys) {
-    std::ostringstream out;
+    if (indent > 64) indent = 64;
+    std::string out;
     std::vector<const value_t*> ancestors;
     write_json(out, input, 0, indent, item_separator, key_separator, ensure_ascii, sort_keys,
                ancestors);
-    return out.str();
+    return out;
 }
 
 } // namespace jinja

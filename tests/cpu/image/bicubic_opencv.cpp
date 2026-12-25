@@ -60,7 +60,8 @@ std::vector<float> ref_bicubic_opencv(const std::vector<uint8_t>& rgb, int src_h
                     }
                     acc += wy[ky] * row;
                 }
-                out[(static_cast<std::size_t>(dy) * dst_w + dx) * 3u + c] = static_cast<float>(acc);
+                out[(static_cast<std::size_t>(dy) * dst_w + dx) * 3u + c] =
+                    static_cast<float>(std::clamp(acc, 0.0, 1.0));
             }
         }
     }
@@ -117,7 +118,7 @@ void test_v26_extreme_aspect_bicubic_and_exotic_headers() {
         SEPPIA_TEST_EQ(out.size(),
                        static_cast<std::size_t>(dh) * static_cast<std::size_t>(dw) * 3u);
         for (float v : out) {
-            SEPPIA_TEST_CHECK(std::isfinite(v) && v >= -0.05f && v <= 1.05f);
+            SEPPIA_TEST_CHECK(std::isfinite(v) && v >= 0.0f && v <= 1.0f);
         }
     }
 

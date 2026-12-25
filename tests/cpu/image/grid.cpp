@@ -119,6 +119,15 @@ void test_limits() {
     constexpr GridSpec k_smart{.tile_px = 1, .max_tokens = k_max,
                                .resize_policy = ResizePolicy::smart_resize_deferred};
     expect_grid(k_smart, k_max, k_max, {46340, 46340, 2'147'395'600});
+
+    constexpr GridSpec k_extreme{.tile_px = 32, .max_tokens = 256,
+                                 .resize_policy = ResizePolicy::smart_resize_deferred};
+    const GridDims tall = k_extreme.dims(1, 16384);
+    SEPPIA_TEST_CHECK(tall.rows > 0 && tall.cols > 0);
+    SEPPIA_TEST_CHECK(tall.tokens <= k_extreme.max_tokens);
+    const GridDims wide = k_extreme.dims(16384, 1);
+    SEPPIA_TEST_CHECK(wide.rows > 0 && wide.cols > 0);
+    SEPPIA_TEST_CHECK(wide.tokens <= k_extreme.max_tokens);
 }
 
 }  // namespace

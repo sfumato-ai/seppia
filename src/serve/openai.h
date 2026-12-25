@@ -53,6 +53,7 @@ struct ImageOptions {
 struct CacheBreakpointPlan {
     std::array<int, 4> message_indices{-1, -1, -1, -1};
     int count = 0;
+    bool has_tools_breakpoint = false;
 };
 
 struct ChatRequest {
@@ -79,6 +80,8 @@ struct ChatRequest {
     std::string echo_prefix;
     std::string suffix;
     bool cache_prompt = true;
+    std::string prompt_cache_key;
+    std::string service_tier;
 };
 
 class ImageCache;
@@ -90,6 +93,7 @@ struct ParseOptions {
     std::string_view default_effort{};
     CancelToken cancel{};
     ImageCache* image_cache = nullptr;
+    uint64_t tenant_ns = 0;
 };
 
 void validate_chat_body_cheap(const Json& body, bool structured_outputs);

@@ -96,6 +96,13 @@ struct GridSpec {
                 rows = 1 + floor_root((int64_t{min_pixels} * height_px - 1) / width_px / tile_area);
                 cols = 1 + floor_root((int64_t{min_pixels} * width_px - 1) / height_px / tile_area);
             }
+            if (int64_t{rows} * cols > cap) {
+                if (cols >= rows) {
+                    cols = std::max(1, static_cast<int>(cap / rows));
+                } else {
+                    rows = std::max(1, static_cast<int>(cap / cols));
+                }
+            }
         } else {
             const int longest = std::max(height_px, width_px);
             if (max_side_px > 0 && longest > max_side_px) {
