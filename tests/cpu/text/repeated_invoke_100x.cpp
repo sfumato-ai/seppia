@@ -51,14 +51,11 @@ struct EncodedStream {
 
 struct StreamAudit {
     Completion accumulated;
-    Completion reconstructed;
-    std::vector<std::string> emitted_names;
-    std::vector<std::size_t> arg_delta_counts;
     std::vector<Delta> raw_deltas;
 };
 
-std::string encode_bytelevel_piece(std::string_view raw) {
-    static const std::array<std::string, 256> k_map = [] {
+const std::array<std::string, 256>& bytelevel_lut() {
+    static const std::array<std::string, 256> k_lut = [] {
         std::array<std::string, 256> out{};
         std::int32_t next_cp = 256;
         for (int b = 0; b < 256; ++b) {
@@ -68,9 +65,14 @@ std::string encode_bytelevel_piece(std::string_view raw) {
         }
         return out;
     }();
+    return k_lut;
+}
+
+std::string encode_bytelevel_piece(std::string_view raw) {
+    const auto& lut = bytelevel_lut();
     std::string sym;
     sym.reserve(raw.size() * 2u);
-    for (const char c : raw) sym += k_map[static_cast<unsigned char>(c)];
+    for (const char c : raw) sym += lut[static_cast<unsigned char>(c)];
     return sym;
 }
 
@@ -79,11 +81,9 @@ EncodedStream build_chunked_stream(std::span<const std::string_view> specials,
                                    const std::vector<WireChunk>& chunks) {
     Json vocab = Json::object();
     std::unordered_map<std::string, int32_t> piece_ids;
-    std::int32_t next_cp = 256;
+    const auto& lut = bytelevel_lut();
     for (int b = 0; b < 256; ++b) {
-        const bool visible =
-            (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
-        const std::string sym = unicode::codepoint_to_utf8(visible ? b : next_cp++);
+        const std::string& sym = lut[static_cast<std::size_t>(b)];
         vocab[sym] = b;
         piece_ids[sym] = b;
     }
@@ -177,37 +177,48 @@ StreamAudit run_audited(const ChatFormat& fmt, std::span<const int32_t> ids, Str
     for (const int32_t id : ids) parser.feed(id, audit.raw_deltas);
     parser.finish(audit.raw_deltas);
 
+    Completion reconstructed;
     for (const Delta& d : audit.raw_deltas) {
-        audit.reconstructed.reasoning_content += d.reasoning_content;
-        audit.reconstructed.content += d.content;
+        reconstructed.reasoning_content += d.reasoning_content;
+        reconstructed.content += d.content;
         if (!d.tool_call.has_value()) continue;
         const ToolCallDelta& tc = *d.tool_call;
         const std::size_t idx = static_cast<std::size_t>(tc.index);
         if (tc.name.has_value()) {
-            audit.emitted_names.push_back(*tc.name);
-            SEPPIA_TEST_EQ(idx, audit.reconstructed.tool_calls.size());
-            audit.reconstructed.tool_calls.push_back(
+            SEPPIA_TEST_EQ(idx, reconstructed.tool_calls.size());
+            reconstructed.tool_calls.push_back(
                 ToolCall{tc.id.value_or(""), *tc.name, tc.arguments});
-            audit.arg_delta_counts.push_back(tc.arguments.empty() ? 0u : 1u);
         } else {
-            SEPPIA_TEST_CHECK(idx < audit.reconstructed.tool_calls.size());
-            audit.reconstructed.tool_calls[idx].arguments += tc.arguments;
-            if (!tc.arguments.empty()) ++audit.arg_delta_counts[idx];
+            SEPPIA_TEST_CHECK(idx < reconstructed.tool_calls.size());
+            reconstructed.tool_calls[idx].arguments += tc.arguments;
         }
     }
 
     audit.accumulated = parser.result();
-    SEPPIA_TEST_EQ(audit.reconstructed.reasoning_content, audit.accumulated.reasoning_content);
-    SEPPIA_TEST_EQ(audit.reconstructed.content, audit.accumulated.content);
-    SEPPIA_TEST_EQ(audit.reconstructed.tool_calls.size(), audit.accumulated.tool_calls.size());
-    SEPPIA_TEST_EQ(audit.emitted_names.size(), audit.accumulated.tool_calls.size());
+    SEPPIA_TEST_EQ(reconstructed.reasoning_content, audit.accumulated.reasoning_content);
+    SEPPIA_TEST_EQ(reconstructed.content, audit.accumulated.content);
+    SEPPIA_TEST_EQ(reconstructed.tool_calls.size(), audit.accumulated.tool_calls.size());
     for (std::size_t i = 0; i < audit.accumulated.tool_calls.size(); ++i) {
-        SEPPIA_TEST_EQ(audit.reconstructed.tool_calls[i].name, audit.accumulated.tool_calls[i].name);
-        SEPPIA_TEST_EQ(audit.reconstructed.tool_calls[i].arguments,
+        SEPPIA_TEST_EQ(reconstructed.tool_calls[i].name, audit.accumulated.tool_calls[i].name);
+        SEPPIA_TEST_EQ(reconstructed.tool_calls[i].arguments,
                        audit.accumulated.tool_calls[i].arguments);
-        SEPPIA_TEST_EQ(audit.emitted_names[i], audit.accumulated.tool_calls[i].name);
     }
     return audit;
+}
+
+ToolCall run_single_invoke(const ChatFormat& fmt, const OJson& tools, std::string_view recipient,
+                           std::string_view emitted, std::string_view param_name,
+                           std::string_view param_value) {
+    const std::string raw =
+        " to=self<|message|>plan<|eom|><|start|>assistant to=" + std::string(recipient) +
+        "<|message|><atem:function_calls>\n<atem:invoke name=\"" + std::string(emitted) +
+        "\">\n<atem:parameter name=\"" + std::string(param_name) + "\">" +
+        std::string(param_value) + "</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+    StreamOptions opts;
+    opts.tools = tools;
+    const StreamAudit got = run_audited(fmt, fmt.tokenizer().encode(raw, true), opts);
+    SEPPIA_TEST_EQ(got.accumulated.tool_calls.size(), std::size_t{1});
+    return got.accumulated.tool_calls[0];
 }
 
 std::string repeat_dotted(std::string_view unit, std::size_t count) {
@@ -381,18 +392,9 @@ void test_algebraic_collapse_oracle_and_permutations() {
         for (const std::size_t idx : perm) tools.push_back(base_tools[idx]);
         for (std::size_t k = 1; k <= 12; ++k) {
             const std::string emitted = repeat_dotted("a", k);
-            const std::string expected = oracle_collapse(tools, emitted);
-            const std::string raw =
-                " to=self<|message|>plan<|eom|><|start|>assistant to=a<|message|>"
-                "<atem:function_calls>\n<atem:invoke name=\"" + emitted +
-                "\">\n<atem:parameter name=\"v\">123</atem:parameter>\n"
-                "</atem:invoke>\n</atem:function_calls><|eot|>";
-            StreamOptions opts;
-            opts.tools = tools;
-            const StreamAudit got = run_audited(fmt, fmt.tokenizer().encode(raw, true), opts);
-            SEPPIA_TEST_EQ(got.accumulated.tool_calls.size(), std::size_t{1});
-            SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].name, expected);
-            SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].arguments, std::string(R"({"v":"123"})"));
+            const ToolCall tc = run_single_invoke(fmt, tools, "a", emitted, "v", "123");
+            SEPPIA_TEST_EQ(tc.name, oracle_collapse(tools, emitted));
+            SEPPIA_TEST_EQ(tc.arguments, std::string(R"({"v":"123"})"));
         }
     } while (std::next_permutation(perm.begin(), perm.end()));
 
@@ -413,19 +415,10 @@ void test_algebraic_collapse_oracle_and_permutations() {
                 const std::string emitted = repeat_dotted("a", k);
                 const std::string expected = oracle_collapse(tools, emitted);
                 const bool expect_str = oracle_has_string_param(tools, expected, "v");
-                const std::string raw =
-                    " to=self<|message|>plan<|eom|><|start|>assistant to=a<|message|>"
-                    "<atem:function_calls>\n<atem:invoke name=\"" + emitted +
-                    "\">\n<atem:parameter name=\"v\">123</atem:parameter>\n"
-                    "</atem:invoke>\n</atem:function_calls><|eot|>";
-                StreamOptions opts;
-                opts.tools = tools;
-                const StreamAudit got = run_audited(fmt, fmt.tokenizer().encode(raw, true), opts);
-                SEPPIA_TEST_EQ(got.accumulated.tool_calls.size(), std::size_t{1});
-                SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].name, expected);
-                SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].arguments,
-                               expect_str ? std::string(R"({"v":"123"})")
-                                          : std::string(R"({"v":123})"));
+                const ToolCall tc = run_single_invoke(fmt, tools, "a", emitted, "v", "123");
+                SEPPIA_TEST_EQ(tc.name, expected);
+                SEPPIA_TEST_EQ(tc.arguments, expect_str ? std::string(R"({"v":"123"})")
+                                                        : std::string(R"({"v":123})"));
             }
         }
     }
@@ -451,19 +444,10 @@ void test_algebraic_collapse_oracle_and_permutations() {
              std::pair{"search.open.search", "search.open.search"},
          }) {
         SEPPIA_TEST_EQ(oracle_collapse(ns_tools, emitted), std::string(expected));
-        const std::string raw =
-            " to=self<|message|>plan<|eom|><|start|>assistant to=search<|message|>"
-            "<atem:function_calls>\n<atem:invoke name=\"" + std::string(emitted) +
-            "\">\n<atem:parameter name=\"v\">123</atem:parameter>\n"
-            "</atem:invoke>\n</atem:function_calls><|eot|>";
-        StreamOptions opts;
-        opts.tools = ns_tools;
-        const StreamAudit got = run_audited(fmt, fmt.tokenizer().encode(raw, true), opts);
-        SEPPIA_TEST_EQ(got.accumulated.tool_calls.size(), std::size_t{1});
-        SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].name, std::string(expected));
-        SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].arguments,
-                       emitted == "search" ? std::string(R"({"v":"123"})")
-                                           : std::string(R"({"v":123})"));
+        const ToolCall tc = run_single_invoke(fmt, ns_tools, "search", emitted, "v", "123");
+        SEPPIA_TEST_EQ(tc.name, std::string(expected));
+        SEPPIA_TEST_EQ(tc.arguments, emitted == "search" ? std::string(R"({"v":"123"})")
+                                                         : std::string(R"({"v":123})"));
     }
 
     const std::array<OJson, 2> empty_name_namespaces = {
@@ -474,15 +458,9 @@ void test_algebraic_collapse_oracle_and_permutations() {
                             {"tools", OJson::array({make_openai_fn("Bash", str_prop)})}}}),
     };
     for (const OJson& empty_ns_tools : empty_name_namespaces) {
-        const std::string raw =
-            " to=Bash<|message|><atem:function_calls>\n<atem:invoke name=\".Bash..Bash\">\n"
-            "<atem:parameter name=\"v\">123</atem:parameter>\n"
-            "</atem:invoke>\n</atem:function_calls><|eot|>";
-        StreamOptions opts;
-        opts.tools = empty_ns_tools;
-        const StreamAudit got = run_audited(fmt, fmt.tokenizer().encode(raw, true), opts);
-        SEPPIA_TEST_EQ(got.accumulated.tool_calls.size(), std::size_t{1});
-        SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].name, std::string(".Bash..Bash"));
+        const ToolCall tc =
+            run_single_invoke(fmt, empty_ns_tools, "Bash", ".Bash..Bash", "v", "123");
+        SEPPIA_TEST_EQ(tc.name, std::string(".Bash..Bash"));
     }
 
     for (const OJson& dotted_ns : {
@@ -499,19 +477,10 @@ void test_algebraic_collapse_oracle_and_permutations() {
                  std::tuple{"a.a.a.a", "a.a.a.a", false},
              }) {
             SEPPIA_TEST_EQ(oracle_collapse(dotted_tools, emitted), std::string(expected));
-            const std::string raw =
-                " to=a<|message|><atem:function_calls>\n<atem:invoke name=\"" +
-                std::string(emitted) +
-                "\">\n<atem:parameter name=\"v\">123</atem:parameter>\n"
-                "</atem:invoke>\n</atem:function_calls><|eot|>";
-            StreamOptions opts;
-            opts.tools = dotted_tools;
-            const StreamAudit got = run_audited(fmt, fmt.tokenizer().encode(raw, true), opts);
-            SEPPIA_TEST_EQ(got.accumulated.tool_calls.size(), std::size_t{1});
-            SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].name, std::string(expected));
-            SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].arguments,
-                           expect_str ? std::string(R"({"v":"123"})")
-                                      : std::string(R"({"v":123})"));
+            const ToolCall tc = run_single_invoke(fmt, dotted_tools, "a", emitted, "v", "123");
+            SEPPIA_TEST_EQ(tc.name, std::string(expected));
+            SEPPIA_TEST_EQ(tc.arguments, expect_str ? std::string(R"({"v":"123"})")
+                                                    : std::string(R"({"v":123})"));
         }
     }
 
@@ -528,16 +497,9 @@ void test_algebraic_collapse_oracle_and_permutations() {
                  std::pair{"a.a.a.a.a.a", "a.a.a"},
              }) {
             SEPPIA_TEST_EQ(oracle_collapse(dotted_member_tools, emitted), std::string(expected));
-            const std::string raw =
-                " to=a<|message|><atem:function_calls>\n<atem:invoke name=\"" +
-                std::string(emitted) +
-                "\">\n<atem:parameter name=\"v\">123</atem:parameter>\n"
-                "</atem:invoke>\n</atem:function_calls><|eot|>";
-            StreamOptions opts;
-            opts.tools = dotted_member_tools;
-            const StreamAudit got = run_audited(fmt, fmt.tokenizer().encode(raw, true), opts);
-            SEPPIA_TEST_EQ(got.accumulated.tool_calls.size(), std::size_t{1});
-            SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].name, std::string(expected));
+            const ToolCall tc =
+                run_single_invoke(fmt, dotted_member_tools, "a", emitted, "v", "123");
+            SEPPIA_TEST_EQ(tc.name, std::string(expected));
         }
     }
 }
@@ -871,9 +833,6 @@ void test_bpe_boundary_framing_and_truncation_sweep() {
         for (const ToolCall& tc : got.accumulated.tool_calls) {
             SEPPIA_TEST_CHECK(tc.name == "Bash" || tc.name == "Read");
         }
-        for (const std::string& nm : got.emitted_names) {
-            SEPPIA_TEST_CHECK(nm == "Bash" || nm == "Read");
-        }
     }
 
     const std::vector<WireChunk> multi_block_turn = {
@@ -948,17 +907,10 @@ void test_adversarial_scale_unicode_options_and_all_families() {
     for (const std::size_t repeat :
          {std::size_t{2}, std::size_t{3}, std::size_t{4}, std::size_t{5}, std::size_t{10},
           std::size_t{25}, std::size_t{64}, std::size_t{100}}) {
-        const std::string repeated = repeat_dotted("Bash", repeat);
-        const std::string raw =
-            " to=Bash<|message|><atem:function_calls>\n<atem:invoke name=\"" + repeated +
-            "\">\n<atem:parameter name=\"x\">42</atem:parameter>\n"
-            "</atem:invoke>\n</atem:function_calls><|eot|>";
-        StreamOptions opts;
-        opts.tools = bash_tools;
-        const StreamAudit got = run_audited(fmt, fmt.tokenizer().encode(raw, true), opts);
-        SEPPIA_TEST_EQ(got.accumulated.tool_calls.size(), std::size_t{1});
-        SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].name, std::string("Bash"));
-        SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].arguments, std::string(R"({"x":"42"})"));
+        const ToolCall tc =
+            run_single_invoke(fmt, bash_tools, "Bash", repeat_dotted("Bash", repeat), "x", "42");
+        SEPPIA_TEST_EQ(tc.name, std::string("Bash"));
+        SEPPIA_TEST_EQ(tc.arguments, std::string(R"({"x":"42"})"));
     }
 
     OJson big_catalog = OJson::array();
@@ -1042,16 +994,9 @@ void test_adversarial_scale_unicode_options_and_all_families() {
              std::tuple{"x.x.x.x", "x", true},
              std::tuple{"bash.bash", "bash.bash", false},
          }) {
-        const std::string raw =
-            " to=Bash<|message|><atem:function_calls>\n<atem:invoke name=\"" + emitted +
-            "\">\n<atem:parameter name=\"x\">9</atem:parameter>\n"
-            "</atem:invoke>\n</atem:function_calls><|eot|>";
-        StreamOptions opts;
-        opts.tools = unicode_tools;
-        const StreamAudit got = run_audited(fmt, fmt.tokenizer().encode(raw, true), opts);
-        SEPPIA_TEST_EQ(got.accumulated.tool_calls.size(), std::size_t{1});
-        SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].name, expected);
-        SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].arguments,
+        const ToolCall tc = run_single_invoke(fmt, unicode_tools, "Bash", emitted, "x", "9");
+        SEPPIA_TEST_EQ(tc.name, expected);
+        SEPPIA_TEST_EQ(tc.arguments,
                        expect_str ? std::string(R"({"x":"9"})") : std::string(R"({"x":9})"));
     }
 
@@ -1244,34 +1189,22 @@ void test_deterministic_property_fuzz_10k_mt() {
                     const std::string expected_args =
                         expect_str ? std::string(R"({"arg":"123"})") : std::string(R"({"arg":123})");
 
-                    const auto run_one = [&](const OJson& tool_list, std::string_view call_name) {
-                        const std::string raw =
-                            " to=self<|message|>plan<|eom|><|start|>assistant to=tool<|message|>"
-                            "<atem:function_calls>\n<atem:invoke name=\"" +
-                            std::string(call_name) +
-                            "\">\n<atem:parameter name=\"arg\">123</atem:parameter>\n"
-                            "</atem:invoke>\n</atem:function_calls><|eot|>";
-                        StreamOptions opts;
-                        opts.tools = tool_list;
-                        return run_audited(shared_fmt, shared_fmt.tokenizer().encode(raw, true), opts);
-                    };
+                    const ToolCall got =
+                        run_single_invoke(shared_fmt, tools, "tool", emitted, "arg", "123");
+                    SEPPIA_TEST_EQ(got.name, expected);
+                    SEPPIA_TEST_EQ(got.arguments, expected_args);
 
-                    const StreamAudit got = run_one(tools, emitted);
-                    SEPPIA_TEST_EQ(got.accumulated.tool_calls.size(), std::size_t{1});
-                    SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].name, expected);
-                    SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].arguments, expected_args);
-
-                    const StreamAudit idem = run_one(tools, expected);
-                    SEPPIA_TEST_EQ(idem.accumulated.tool_calls.size(), std::size_t{1});
-                    SEPPIA_TEST_EQ(idem.accumulated.tool_calls[0].name, expected);
-                    SEPPIA_TEST_EQ(idem.accumulated.tool_calls[0].arguments, expected_args);
+                    const ToolCall idem =
+                        run_single_invoke(shared_fmt, tools, "tool", expected, "arg", "123");
+                    SEPPIA_TEST_EQ(idem.name, expected);
+                    SEPPIA_TEST_EQ(idem.arguments, expected_args);
 
                     if ((iter & 3u) == 0u && tools.size() > 1u) {
                         OJson shuffled = tools;
                         std::shuffle(shuffled.begin(), shuffled.end(), rng);
-                        const StreamAudit perm_got = run_one(shuffled, emitted);
-                        SEPPIA_TEST_EQ(perm_got.accumulated.tool_calls.size(), std::size_t{1});
-                        SEPPIA_TEST_EQ(perm_got.accumulated.tool_calls[0].name, expected);
+                        const ToolCall perm_got =
+                            run_single_invoke(shared_fmt, shuffled, "tool", emitted, "arg", "123");
+                        SEPPIA_TEST_EQ(perm_got.name, expected);
                     }
 
                     if ((iter & 31u) == 0u) {

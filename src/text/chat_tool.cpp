@@ -204,7 +204,7 @@ std::string collapse_repeated_name(const Json& tools, std::string_view name) {
             continue;
         }
         const std::string_view ns = declared_name(tool);
-        if (ns.empty()) continue;
+        if (ns.empty() || !name.starts_with(ns)) continue;
         const Json* members = get_field(tool, "tools");
         if (members == nullptr || !members->is_array()) continue;
         const std::string prefix = std::string(ns) + ".";
