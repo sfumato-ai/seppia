@@ -1038,7 +1038,8 @@ void test_muse_glimmer_repeated_tool_names_100x_http_multiturn_and_tsan() {
                 if (tc.contains("function") && tc.at("function").contains("name") &&
                     tc.at("function").at("name").is_string()) {
                     const std::string nm = tc.at("function").at("name").get<std::string>();
-                    SEPPIA_TEST_CHECK(nm != "Bash.Bash" && nm != "Read.Read.Read");
+                    SEPPIA_TEST_CHECK(nm != "Bash.Bash" && nm != "Read.Read.Read" &&
+                                      nm != "ns.ns.ns.ns");
                 }
             }
         }
@@ -1059,6 +1060,20 @@ void test_muse_glimmer_repeated_tool_names_100x_http_multiturn_and_tsan() {
             post_raw(srv.cli, "/v1/chat/completions", single_req.dump(), 200).body);
         SEPPIA_TEST_EQ(single_sse.tool_calls.size(), std::size_t{1});
         SEPPIA_TEST_EQ(single_sse.tool_calls[0].at("name").get<std::string>(), std::string("Bash"));
+
+        Json none_req = {{"model", model},
+                         {"tools", oa_tools},
+                         {"messages", messages},
+                         {"tool_choice", "none"}};
+        const SyncResponse none_sync =
+            parse_sync_chat(post_json(srv.cli, "/v1/chat/completions", none_req));
+        SEPPIA_TEST_CHECK(none_sync.tool_calls.empty());
+        SEPPIA_TEST_CHECK(none_sync.content.find("Bash.Bash") != std::string::npos);
+        none_req["stream"] = true;
+        const CollectedSse none_sse = collect_openai_sse(
+            post_raw(srv.cli, "/v1/chat/completions", none_req.dump(), 200).body);
+        SEPPIA_TEST_CHECK(none_sse.tool_calls.empty());
+        SEPPIA_TEST_CHECK(none_sse.content.find("Bash.Bash") != std::string::npos);
 
         Json assistant_t1_calls = Json::array();
         for (const Json& tc : t1_sync.tool_calls) {

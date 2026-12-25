@@ -236,7 +236,7 @@ bool oracle_is_repeat(std::string_view text, std::string_view unit) noexcept {
 std::string oracle_collapse(const OJson& tools, std::string_view emitted) {
     if (!tools.is_array()) return std::string(emitted);
     std::vector<std::string> candidates;
-    std::unordered_set<std::string> namespace_names;
+    std::vector<std::string> namespace_names;
 
     const auto get_str_field = [](const OJson& obj, const char* key) -> std::string_view {
         if (!obj.is_object()) return {};
@@ -262,7 +262,8 @@ std::string oracle_collapse(const OJson& tools, std::string_view emitted) {
             continue;
         }
         const std::string_view ns_name = get_str_field(tool, "name");
-        namespace_names.emplace(ns_name);
+        if (ns_name.empty()) continue;
+        namespace_names.emplace_back(ns_name);
         const auto mem_it = tool.find("tools");
         if (mem_it == tool.end() || !mem_it->is_array()) continue;
         for (const OJson& mem : *mem_it) {
@@ -279,7 +280,15 @@ std::string oracle_collapse(const OJson& tools, std::string_view emitted) {
             best = cand;
         }
     }
-    if (best.empty() || namespace_names.contains(best)) return std::string(emitted);
+    if (best.empty() || best == emitted) return std::string(emitted);
+    const bool ambiguous = std::any_of(namespace_names.begin(), namespace_names.end(),
+                                       [&](const std::string& ns) {
+                                           return ns.size() >= best.size() &&
+                                                  emitted.size() > ns.size() &&
+                                                  emitted.starts_with(ns) &&
+                                                  emitted[ns.size()] == '.';
+                                       });
+    if (ambiguous) return std::string(emitted);
     return best;
 }
 
@@ -455,6 +464,81 @@ void test_algebraic_collapse_oracle_and_permutations() {
         SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].arguments,
                        emitted == "search" ? std::string(R"({"v":"123"})")
                                            : std::string(R"({"v":123})"));
+    }
+
+    const std::array<OJson, 2> empty_name_namespaces = {
+        OJson::array({OJson{{"type", "namespace"},
+                            {"name", ""},
+                            {"tools", OJson::array({make_openai_fn("Bash", str_prop)})}}}),
+        OJson::array({OJson{{"type", "namespace"},
+                            {"tools", OJson::array({make_openai_fn("Bash", str_prop)})}}}),
+    };
+    for (const OJson& empty_ns_tools : empty_name_namespaces) {
+        const std::string raw =
+            " to=Bash<|message|><atem:function_calls>\n<atem:invoke name=\".Bash..Bash\">\n"
+            "<atem:parameter name=\"v\">123</atem:parameter>\n"
+            "</atem:invoke>\n</atem:function_calls><|eot|>";
+        StreamOptions opts;
+        opts.tools = empty_ns_tools;
+        const StreamAudit got = run_audited(fmt, fmt.tokenizer().encode(raw, true), opts);
+        SEPPIA_TEST_EQ(got.accumulated.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].name, std::string(".Bash..Bash"));
+    }
+
+    for (const OJson& dotted_ns : {
+             OJson{{"type", "namespace"}, {"name", "a.a"}},
+             OJson{{"type", "namespace"}, {"name", "a.a"}, {"tools", OJson::array()}},
+             OJson{{"type", "namespace"}, {"name", "a.a"}, {"tools", OJson::array({OJson{{"name", "b"}}})}},
+         }) {
+        const OJson dotted_tools = OJson::array({make_openai_fn("a", str_prop), dotted_ns});
+        for (const auto& [emitted, expected, expect_str] :
+             std::array<std::tuple<std::string_view, std::string_view, bool>, 4>{
+                 std::tuple{"a", "a", true},
+                 std::tuple{"a.a", "a", true},
+                 std::tuple{"a.a.a", "a.a.a", false},
+                 std::tuple{"a.a.a.a", "a.a.a.a", false},
+             }) {
+            SEPPIA_TEST_EQ(oracle_collapse(dotted_tools, emitted), std::string(expected));
+            const std::string raw =
+                " to=a<|message|><atem:function_calls>\n<atem:invoke name=\"" +
+                std::string(emitted) +
+                "\">\n<atem:parameter name=\"v\">123</atem:parameter>\n"
+                "</atem:invoke>\n</atem:function_calls><|eot|>";
+            StreamOptions opts;
+            opts.tools = dotted_tools;
+            const StreamAudit got = run_audited(fmt, fmt.tokenizer().encode(raw, true), opts);
+            SEPPIA_TEST_EQ(got.accumulated.tool_calls.size(), std::size_t{1});
+            SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].name, std::string(expected));
+            SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].arguments,
+                           expect_str ? std::string(R"({"v":"123"})")
+                                      : std::string(R"({"v":123})"));
+        }
+    }
+
+    {
+        const OJson dotted_member_tools = OJson::array({
+            make_openai_fn("a", str_prop),
+            OJson{{"type", "namespace"},
+                  {"name", "a.a"},
+                  {"tools", OJson::array({OJson{{"name", "a"}}})}},
+        });
+        for (const auto& [emitted, expected] : std::array<std::pair<std::string_view, std::string_view>, 3>{
+                 std::pair{"a.a.a", "a.a.a"},
+                 std::pair{"a.a.a.a", "a.a.a.a"},
+                 std::pair{"a.a.a.a.a.a", "a.a.a"},
+             }) {
+            SEPPIA_TEST_EQ(oracle_collapse(dotted_member_tools, emitted), std::string(expected));
+            const std::string raw =
+                " to=a<|message|><atem:function_calls>\n<atem:invoke name=\"" +
+                std::string(emitted) +
+                "\">\n<atem:parameter name=\"v\">123</atem:parameter>\n"
+                "</atem:invoke>\n</atem:function_calls><|eot|>";
+            StreamOptions opts;
+            opts.tools = dotted_member_tools;
+            const StreamAudit got = run_audited(fmt, fmt.tokenizer().encode(raw, true), opts);
+            SEPPIA_TEST_EQ(got.accumulated.tool_calls.size(), std::size_t{1});
+            SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].name, std::string(expected));
+        }
     }
 }
 
@@ -791,6 +875,69 @@ void test_bpe_boundary_framing_and_truncation_sweep() {
             SEPPIA_TEST_CHECK(nm == "Bash" || nm == "Read");
         }
     }
+
+    const std::vector<WireChunk> multi_block_turn = {
+        {false, " to=Bash"},
+        {true, "<|message|>"},
+        {false, "<atem:function_calls>\n<atem:invoke name=\"Bash.Bash\">\n"
+                "<atem:parameter name=\"command\">ls -la</atem:parameter>\n</atem:invoke>\n"
+                "<atem:invoke name=\"Read.Read.Read\">\n"
+                "<atem:parameter name=\"file_path\">7</atem:parameter>\n"
+                "<atem:parameter name=\"limit\">7</atem:parameter>\n</atem:invoke>\n"
+                "</atem:function_calls>"},
+        {true, "<|eot|>"},
+    };
+    for (const std::size_t step : {std::size_t{0}, std::size_t{1}, std::size_t{3}}) {
+        const EncodedStream enc =
+            build_chunked_stream(k_mg_specials, models::muse_glimmer::chat_dialect(),
+                                 slice_chunks(multi_block_turn, step, 0u));
+        StreamOptions single_opts;
+        single_opts.tools = tools;
+        single_opts.parallel_tool_calls = false;
+        const StreamAudit single_got = run_audited(enc.fmt, enc.ids, single_opts);
+        SEPPIA_TEST_EQ(single_got.accumulated.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(single_got.accumulated.tool_calls[0].name, std::string("Bash"));
+        SEPPIA_TEST_EQ(single_got.accumulated.tool_calls[0].arguments,
+                       std::string(R"({"command":"ls -la"})"));
+    }
+
+    const std::vector<WireChunk> two_blocks_turn = {
+        {false, " to=Bash"},
+        {true, "<|message|>"},
+        {false, "<atem:function_calls>\n<atem:invoke name=\"Bash.Bash\">\n"
+                "<atem:parameter name=\"command\">11</atem:parameter>\n</atem:invoke>\n"
+                "</atem:function_calls>"},
+        {true, "<|eom|>"},
+        {true, "<|start|>"},
+        {false, "assistant to=user"},
+        {true, "<|message|>"},
+        {false, "Keeping Bash.Bash literal between blocks."},
+        {true, "<|eom|>"},
+        {true, "<|start|>"},
+        {false, "assistant to=Read"},
+        {true, "<|message|>"},
+        {false, "<atem:function_calls>\n<atem:invoke name=\"Read.Read.Read\">\n"
+                "<atem:parameter name=\"file_path\">22</atem:parameter>\n"
+                "<atem:parameter name=\"limit\">22</atem:parameter>\n</atem:invoke>\n"
+                "</atem:function_calls>"},
+        {true, "<|eot|>"},
+    };
+    for (const std::size_t step : {std::size_t{0}, std::size_t{1}, std::size_t{4}}) {
+        const EncodedStream enc =
+            build_chunked_stream(k_mg_specials, models::muse_glimmer::chat_dialect(),
+                                 slice_chunks(two_blocks_turn, step, 0u));
+        StreamOptions opts;
+        opts.tools = tools;
+        const StreamAudit got = run_audited(enc.fmt, enc.ids, opts);
+        SEPPIA_TEST_EQ(got.accumulated.content,
+                       std::string("Keeping Bash.Bash literal between blocks."));
+        SEPPIA_TEST_EQ(got.accumulated.tool_calls.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].name, std::string("Bash"));
+        SEPPIA_TEST_EQ(got.accumulated.tool_calls[0].arguments, std::string(R"({"command":"11"})"));
+        SEPPIA_TEST_EQ(got.accumulated.tool_calls[1].name, std::string("Read"));
+        SEPPIA_TEST_EQ(got.accumulated.tool_calls[1].arguments,
+                       std::string(R"({"file_path":"22","limit":22})"));
+    }
 }
 
 void test_adversarial_scale_unicode_options_and_all_families() {
@@ -1042,7 +1189,7 @@ void test_deterministic_property_fuzz_10k_mt() {
                             tools.push_back(OJson{{"name", atom}});
                             declared_pool.emplace_back(atom);
                         } else {
-                            switch (rng() % 5u) {
+                            switch (rng() % 7u) {
                                 case 0u:
                                     tools.push_back(nullptr);
                                     break;
@@ -1055,8 +1202,17 @@ void test_deterministic_property_fuzz_10k_mt() {
                                 case 3u:
                                     tools.push_back(OJson{{"function", {{"name", nullptr}}}});
                                     break;
-                                default:
+                                case 4u:
                                     tools.push_back(OJson{{"type", "namespace"}, {"tools", OJson::object()}});
+                                    break;
+                                case 5u:
+                                    tools.push_back(OJson{{"type", "namespace"},
+                                                          {"name", ""},
+                                                          {"tools", OJson::array({OJson{{"name", atom}}})}});
+                                    break;
+                                default:
+                                    tools.push_back(OJson{{"type", "namespace"},
+                                                          {"tools", OJson::array({OJson{{"name", atom}}})}});
                                     break;
                             }
                         }

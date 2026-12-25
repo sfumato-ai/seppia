@@ -203,18 +203,24 @@ std::string collapse_repeated_name(const Json& tools, std::string_view name) {
             consider(declared_name(function_object(tool)));
             continue;
         }
+        const std::string_view ns = declared_name(tool);
+        if (ns.empty()) continue;
         const Json* members = get_field(tool, "tools");
         if (members == nullptr || !members->is_array()) continue;
-        const std::string prefix = std::string(declared_name(tool)) + ".";
+        const std::string prefix = std::string(ns) + ".";
         for (const Json& member : *members) {
             const std::string_view fn = declared_name(function_object(member));
             if (!fn.empty()) consider(prefix + std::string(fn));
         }
     }
+    if (collapsed.empty() || collapsed == name) return std::string(name);
     const bool is_ambiguous = std::any_of(tools.begin(), tools.end(), [&](const Json& tool) {
-        return is_namespace(tool) && declared_name(tool) == collapsed;
+        if (!is_namespace(tool)) return false;
+        const std::string_view ns = declared_name(tool);
+        return ns.size() >= collapsed.size() && name.size() > ns.size() && name.starts_with(ns) &&
+               name[ns.size()] == '.';
     });
-    return collapsed.empty() || is_ambiguous ? std::string(name) : collapsed;
+    return is_ambiguous ? std::string(name) : collapsed;
 }
 
 const Json* function_properties(const Json& tools, std::string_view function) {
