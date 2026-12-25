@@ -570,6 +570,27 @@ void KvPool::schedule_evict_if_eligible_locked(int32_t node_id) {
     }
     node.is_in_evict_queue = true;
     evict_heap_.push(EvictEntry{node.last_used_tick, node_id});
+    if (evict_heap_.size() > 2 * nodes_.size() + 64) {
+        compact_evict_heap_locked();
+    }
+}
+
+void KvPool::compact_evict_heap_locked() {
+    std::vector<EvictEntry> live;
+    live.reserve(static_cast<std::size_t>(std::max(0, alive_radix_nodes_)));
+    for (int32_t nid = 1; nid < static_cast<int32_t>(nodes_.size()); ++nid) {
+        RadixNode& node = nodes_[static_cast<std::size_t>(nid)];
+        if (node.is_alive && node.child_count == 0 && node.self_pin_count == 0 &&
+            node.checkpoint_slot < 0) {
+            node.is_in_evict_queue = true;
+            live.push_back(EvictEntry{node.last_used_tick, nid});
+        } else {
+            node.is_in_evict_queue = false;
+        }
+    }
+    evict_heap_ = std::priority_queue<EvictEntry, std::vector<EvictEntry>,
+                                      std::greater<EvictEntry>>(
+        std::greater<EvictEntry>{}, std::move(live));
 }
 
 void KvPool::pin_page_locked(int32_t page_id) {
@@ -643,7 +664,10 @@ void KvPool::push_free_page_locked(int32_t page_id) {
     ps.epoch = ++page_epoch_;
     ps.is_in_free_heap = true;
     free_pages_.push(page_id);
-    freed_pages_.push_back(page_id);
+    if (!ps.is_freed_pending) {
+        ps.is_freed_pending = true;
+        freed_pages_.push_back(page_id);
+    }
     ++free_page_count_;
 }
 
@@ -651,7 +675,22 @@ std::vector<int32_t> KvPool::take_freed_pages() {
     std::lock_guard lock(mu_);
     std::vector<int32_t> out;
     out.swap(freed_pages_);
+    for (int32_t pid : out) {
+        if (pid >= 0 && pid < static_cast<int32_t>(pages_.size())) {
+            pages_[static_cast<std::size_t>(pid)].is_freed_pending = false;
+        }
+    }
     return out;
+}
+
+std::size_t KvPool::evict_heap_size() const {  // dead-wiring-ok: test-hook
+    std::lock_guard lock(mu_);
+    return evict_heap_.size();
+}
+
+std::size_t KvPool::freed_pages_size() const {  // dead-wiring-ok: test-hook
+    std::lock_guard lock(mu_);
+    return freed_pages_.size();
 }
 
 void KvPool::evict_leaf_node_locked(int32_t node_id,
@@ -704,7 +743,8 @@ void KvPool::trim_leaf_tail_locked(int32_t node_id, int32_t trim_pages,
 }
 
 int KvPool::evict_pages_locked(int need_pages, int32_t protected_ckpt, KvEvictPolicy evict_policy,
-                               std::vector<KvEvictedCheckpoint>* out_evicted) {
+                               std::vector<KvEvictedCheckpoint>* out_evicted,
+                               int32_t extra_protected_node) {
     if (need_pages <= 0 || evict_policy == KvEvictPolicy::none) return 0;
     int reclaimed = 0;
     const int32_t protected_node =
@@ -730,7 +770,8 @@ int KvPool::evict_pages_locked(int need_pages, int32_t protected_ckpt, KvEvictPo
                 evict_heap_.push(EvictEntry{node.last_used_tick, top.node_id});
                 continue;
             }
-            if (protected_node > 0 && top.node_id == protected_node) {
+            if ((protected_node > 0 && top.node_id == protected_node) ||
+                (extra_protected_node > 0 && top.node_id == extra_protected_node)) {
                 deferred.push_back(top);
                 continue;
             }
@@ -1393,7 +1434,12 @@ KvCheckpointResult KvPool::attach_seal_checkpoint_locked(
     KvCheckpointResult res{};
     if (free_page_count_ + victim_tail_pages < tail_count) {
         evict_pages_locked(tail_count - (free_page_count_ + victim_tail_pages), victim_ckpt,
-                           evict_policy, &res.extra_evicted);
+                           evict_policy, &res.extra_evicted, sealed_node_id);
+    }
+    if (sealed_node_id > 0 &&
+        (sealed_node_id >= static_cast<int32_t>(nodes_.size()) ||
+         !nodes_[static_cast<std::size_t>(sealed_node_id)].is_alive)) {
+        return res;
     }
     const int32_t live_victim_pages =
         (victim_ckpt >= 0 && seal_checkpoints_[static_cast<std::size_t>(victim_ckpt)].is_alive)

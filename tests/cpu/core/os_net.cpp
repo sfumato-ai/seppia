@@ -3,9 +3,15 @@
 
 #include <atomic>
 #include <barrier>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -241,6 +247,145 @@ void test_reactor_peer_close_signals_readable() {
     os::close_socket(lfd);
 }
 
+void test_signal_waiter_refcount_sighup_and_errno() {
+    {
+        auto sw1 = std::make_unique<os::SignalWaiter>();
+        auto sw2 = std::make_unique<os::SignalWaiter>();
+        SEPPIA_TEST_CHECK(!sw1->is_signaled());
+        SEPPIA_TEST_CHECK(!sw2->is_signaled());
+        sw1.reset();
+        sw2->trigger();
+        SEPPIA_TEST_CHECK(sw2->wait(1000));
+        SEPPIA_TEST_CHECK(sw2->is_signaled());
+        sw2.reset();
+
+        os::SignalWaiter sw3;
+        SEPPIA_TEST_CHECK(!sw3.is_signaled());
+    }
+
+#ifndef _WIN32
+    {
+        struct sigaction orig_int{};
+        SEPPIA_TEST_EQ(::sigaction(SIGINT, nullptr, &orig_int), 0);
+        {
+            os::SignalWaiter sw;
+            struct sigaction cur_int{};
+            struct sigaction cur_term{};
+            SEPPIA_TEST_EQ(::sigaction(SIGINT, nullptr, &cur_int), 0);
+            SEPPIA_TEST_EQ(::sigaction(SIGTERM, nullptr, &cur_term), 0);
+            SEPPIA_TEST_CHECK((cur_int.sa_flags & SA_RESTART) != 0);
+            SEPPIA_TEST_CHECK((cur_term.sa_flags & SA_RESTART) != 0);
+
+            struct sigaction cur_hup{};
+            SEPPIA_TEST_EQ(::sigaction(SIGHUP, nullptr, &cur_hup), 0);
+            if (cur_hup.sa_handler != SIG_IGN) {
+                errno = ENOENT;
+                SEPPIA_TEST_EQ(std::raise(SIGHUP), 0);
+                SEPPIA_TEST_EQ(errno, ENOENT);
+                SEPPIA_TEST_CHECK(sw.wait(1000));
+                SEPPIA_TEST_CHECK(sw.is_signaled());
+            }
+        }
+        struct sigaction after_int{};
+        SEPPIA_TEST_EQ(::sigaction(SIGINT, nullptr, &after_int), 0);
+        SEPPIA_TEST_EQ(after_int.sa_handler, orig_int.sa_handler);
+    }
+
+    {
+        struct sigaction ign{};
+        struct sigaction prev_hup{};
+        ign.sa_handler = SIG_IGN;
+        sigemptyset(&ign.sa_mask);
+        SEPPIA_TEST_EQ(::sigaction(SIGHUP, &ign, &prev_hup), 0);
+        {
+            os::SignalWaiter sw;
+            struct sigaction cur_hup{};
+            SEPPIA_TEST_EQ(::sigaction(SIGHUP, nullptr, &cur_hup), 0);
+            SEPPIA_TEST_EQ(cur_hup.sa_handler, SIG_IGN);
+        }
+        (void)::sigaction(SIGHUP, &prev_hup, nullptr);
+    }
+#endif
+}
+
+void test_env_concurrent_read_write_tsan() {
+    constexpr const char* k_key = "SEPPIA_TEST_ENV_RACE_F4C";
+    constexpr int k_threads = 4;
+    std::barrier gate(k_threads);
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            gate.arrive_and_wait();
+            for (int i = 0; i < 64; ++i) {
+                if ((t & 1) == 0) {
+                    const std::string val = "v" + std::to_string(t * 100 + i);
+                    os::set_env(k_key, val.c_str());
+                    if ((i & 7) == 0) os::unset_env(k_key);
+                } else {
+                    (void)os::has_env(k_key);
+                    (void)os::env_var(k_key);
+                }
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    os::unset_env(k_key);
+}
+
+void test_fs_atomic_replace_dir_lock_direct_writer_and_mapped_bounds() {
+    seppia::test::TempDir tmp("core_os_f4c_fs");
+    const auto final_path = tmp.child("state.bin");
+    const auto tmp_path = os::unique_temp_path(final_path);
+
+    {
+        std::FILE* fp = os::open_file_write(tmp_path, true);
+        SEPPIA_TEST_CHECK(fp != nullptr);
+        const char msg[] = "atomic-payload-v1";
+        SEPPIA_TEST_EQ(std::fwrite(msg, 1, sizeof(msg) - 1, fp), sizeof(msg) - 1);
+        SEPPIA_TEST_EQ(std::fflush(fp), 0);
+        os::sync_file(fp, tmp_path);
+        SEPPIA_TEST_EQ(std::fclose(fp), 0);
+        os::atomic_replace(tmp_path, final_path, false);
+        SEPPIA_TEST_EQ(os::read_text(final_path), std::string("atomic-payload-v1"));
+    }
+
+    {
+        os::DirLock lock1 = os::DirLock::lock_exclusive(tmp.path());
+        SEPPIA_TEST_CHECK(lock1.is_locked());
+        auto lock2 = os::DirLock::try_lock_exclusive(tmp.path());
+        SEPPIA_TEST_CHECK(!lock2.has_value());
+        lock1.unlock();
+        auto lock3 = os::DirLock::try_lock_exclusive(tmp.path());
+        SEPPIA_TEST_CHECK(lock3.has_value() && lock3->is_locked());
+    }
+
+    {
+        const auto direct_path = tmp.child("direct.bin");
+        constexpr std::size_t k_exact = 5000;
+        std::vector<std::byte> payload(k_exact);
+        for (std::size_t i = 0; i < k_exact; ++i) {
+            payload[i] = static_cast<std::byte>((i * 31u + 7u) & 0xFFu);
+        }
+        {
+            os::DirectWriter writer(direct_path, 8192);
+            writer.write_at(0, payload.data(), payload.size());
+            writer.truncate_and_close(k_exact);
+        }
+        os::MappedFile mf(direct_path);
+        SEPPIA_TEST_EQ(mf.size(), k_exact);
+        std::vector<std::byte> readback(k_exact);
+        mf.read_cached(0, readback.data(), readback.size());
+        SEPPIA_TEST_EQ(readback, payload);
+        (void)mf.is_cached(0, k_exact);
+        (void)mf.is_cached(4096, k_exact - 4096);
+        std::byte tiny[8]{};
+        SEPPIA_TEST_THROWS(mf.read_cached(k_exact, tiny, 1), std::out_of_range);
+        SEPPIA_TEST_THROWS(mf.read_direct(k_exact, tiny, 4096), std::out_of_range);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -253,5 +398,8 @@ int main() {
         test_tls_renegotiate_cap_and_loopback_peer_verification();
         test_reactor_concurrent_wake_vs_poll_no_lost_wakeup();
         test_reactor_peer_close_signals_readable();
+        test_signal_waiter_refcount_sighup_and_errno();
+        test_env_concurrent_read_write_tsan();
+        test_fs_atomic_replace_dir_lock_direct_writer_and_mapped_bounds();
     });
 }

@@ -36,6 +36,7 @@ constexpr uint64_t k_max_image_digests = uint64_t{1} << 16;
 constexpr std::size_t k_direct_io_min_bytes = std::size_t{64} << 10;
 constexpr std::size_t k_direct_io_chunk_bytes = std::size_t{4} << 20;
 constexpr std::size_t k_restore_chunk_bytes = std::size_t{16} << 20;
+constexpr std::size_t k_max_pending_evicted_ids = 65536;
 
 bool is_hex16(std::string_view s) noexcept {
     if (s.size() != 16) return false;
@@ -483,6 +484,7 @@ class DiskStore final : public Store {
 
         std::lock_guard lock(mu_);
         const auto dir_lock = os::DirLock::lock_exclusive(dir_);
+        reap_zombies_locked();
         if (payload_bytes > budget_bytes_) return std::nullopt;
         const std::size_t remaining_bytes = budget_bytes_ - payload_bytes;
 
@@ -535,19 +537,22 @@ class DiskStore final : public Store {
         auto m = std::make_shared<const Meta>(Meta{id, std::move(entry), payload_bytes, Location::disk});
         Slot next{id, target, payload_offset, payload_cs, tick, std::move(m)};
         if (!write_atomic(target, hdr, next.meta->entry, chunks, payload_bytes, options_)) {
+            sweep_orphan_temps_locked();
             return std::nullopt;
         }
 
         commit_victims_locked(*plan);
         const auto replaced = std::find_if(slots_.begin(), slots_.end(),
                                            [&](const Slot& s) { return s.file_path == target; });
+        std::size_t old_bytes = 0;
         if (replaced == slots_.end()) {
             slots_.push_back(std::move(next));
         } else {
-            evicted_ids_.push_back(replaced->id);
+            old_bytes = replaced->meta->payload_bytes;
+            if (replaced->is_restorable) push_evicted_id_locked(replaced->id);
             *replaced = std::move(next);
         }
-        used_bytes_ = used_bytes_ - plan->replaced_bytes + payload_bytes;
+        used_bytes_ = used_bytes_ - old_bytes + payload_bytes;
         ++next_id_;
         return id;
     }
@@ -674,7 +679,7 @@ class DiskStore final : public Store {
         const std::size_t remaining = used_bytes_ - source->payload_bytes;
         if (!current.entry || remaining > budget_bytes_ ||
             current.entry->payload_bytes > budget_bytes_ - remaining) {
-            evicted_ids_.push_back(id);
+            push_evicted_id_locked(id);
             used_bytes_ = remaining;
             slots_.erase(it);
             return false;
@@ -703,9 +708,10 @@ class DiskStore final : public Store {
     void remove(uint64_t id) override {
         std::lock_guard lock(mu_);
         const auto dir_lock = os::DirLock::lock_exclusive(dir_);
+        reap_zombies_locked();
         for (std::size_t i = 0; i < slots_.size(); ++i) {
             if (slots_[i].id == id) {
-                erase_at_locked(i);
+                discard_at_locked(i);
                 return;
             }
         }
@@ -715,6 +721,7 @@ class DiskStore final : public Store {
         if (!has_tier(mask, TierMask::l3_disk)) return;
         std::lock_guard lock(mu_);
         const auto dir_lock = os::DirLock::lock_exclusive(dir_);
+        reap_zombies_locked();
         for (std::size_t i = slots_.size(); i > 0; --i) {
             discard_at_locked(i - 1);
         }
@@ -833,7 +840,8 @@ class DiskStore final : public Store {
         std::error_code ec;
         for (const auto& dir_ent : std::filesystem::directory_iterator(dir_, ec)) {
             if (ec) break;
-            if (!dir_ent.is_regular_file(ec) || ec) continue;
+            const auto st = dir_ent.symlink_status(ec);
+            if (ec || !std::filesystem::is_regular_file(st)) continue;
             const std::filesystem::path p = dir_ent.path();
             if (p == exclude_path || p.extension() != ".kv") continue;
             const std::string name = os::path_utf8(p.filename());
@@ -871,7 +879,7 @@ class DiskStore final : public Store {
         for (std::size_t i = 0; i < slots_.size(); ++i) {
             if (slots_[i].id == protected_id) continue;
             if (slots_[i].file_path == target) plan.replaced_bytes = slots_[i].meta->payload_bytes;
-            else if (!slots_[i].meta->entry.warmed_prefix &&
+            else if (slots_[i].is_restorable && !slots_[i].meta->entry.warmed_prefix &&
                      is_superseded_by(slots_[i].meta->entry, entry) && !mark(i)) return std::nullopt;
         }
         auto total_live_bytes = [&]() noexcept -> std::size_t {
@@ -917,13 +925,13 @@ class DiskStore final : public Store {
                                        uint64_t protected_id,
                                        const std::vector<bool>* skip = nullptr) const noexcept {
         auto prio = [](const Slot& s) {
-            return std::pair{s.is_restorable && s.meta->entry.warmed_prefix, s.last_used_tick};
+            return std::pair{s.meta->entry.warmed_prefix, s.last_used_tick};
         };
         std::size_t best = slots_.size();
         for (std::size_t i = 0; i < slots_.size(); ++i) {
             const Slot& s = slots_[i];
-            if ((skip && (*skip)[i]) || s.id == protected_id || s.file_path == protected_path ||
-                (!allow_warmed_prefix && prio(s).first)) {
+            if (!s.is_restorable || (skip && (*skip)[i]) || s.id == protected_id ||
+                s.file_path == protected_path || (!allow_warmed_prefix && prio(s).first)) {
                 continue;
             }
             if (best == slots_.size() || prio(s) < prio(slots_[best])) best = i;
@@ -931,22 +939,52 @@ class DiskStore final : public Store {
         return best;
     }
 
-    bool erase_at_locked(std::size_t idx) {
+    void push_evicted_id_locked(uint64_t id) {
+        if (evicted_ids_.size() >= k_max_pending_evicted_ids) {
+            evicted_ids_.erase(
+                evicted_ids_.begin(),
+                evicted_ids_.begin() + static_cast<std::ptrdiff_t>(evicted_ids_.size() / 2));
+        }
+        evicted_ids_.push_back(id);
+    }
+
+    bool erase_at_locked(std::size_t idx, bool record_eviction = true) {
         const Slot& slot = slots_[idx];
         const uint64_t erased_id = slot.id;
+        const bool was_restorable = slot.is_restorable;
         std::error_code ec;
         std::filesystem::remove(slot.file_path, ec);
         if (ec) return false;
         used_bytes_ -= slot.meta->payload_bytes;
         slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(idx));
-        evicted_ids_.push_back(erased_id);
+        if (record_eviction && was_restorable) push_evicted_id_locked(erased_id);
         return true;
     }
 
     void discard_at_locked(std::size_t idx) {
         if (!erase_at_locked(idx)) {
-            if (slots_[idx].is_restorable) evicted_ids_.push_back(slots_[idx].id);
+            if (slots_[idx].is_restorable) push_evicted_id_locked(slots_[idx].id);
             slots_[idx].is_restorable = false;
+        }
+    }
+
+    void reap_zombies_locked() {
+        for (std::size_t i = slots_.size(); i > 0; --i) {
+            if (!slots_[i - 1].is_restorable) (void)erase_at_locked(i - 1, false);
+        }
+    }
+
+    void sweep_orphan_temps_locked() {
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(dir_, ec)) {
+            if (ec) break;
+            const auto st = entry.symlink_status(ec);
+            if (ec || !std::filesystem::is_regular_file(st)) continue;
+            const std::filesystem::path p = entry.path();
+            if (os::path_utf8(p.filename()).find(".kv.tmp.") != std::string::npos) {
+                std::filesystem::remove(p, ec);
+                ec.clear();
+            }
         }
     }
 
@@ -955,7 +993,11 @@ class DiskStore final : public Store {
                           uint64_t protected_id = 0) {
         const std::size_t best =
             pick_lru_victim_locked(allow_warmed_prefix, protected_path, protected_id);
-        if (best == slots_.size() || !erase_at_locked(best)) return false;
+        if (best == slots_.size()) return false;
+        if (!erase_at_locked(best)) {
+            discard_at_locked(best);
+            return false;
+        }
         perf::state().note("tier_disk_lru_evict", "disk KV parking evicted LRU conversation",
                            perf::NoteSeverity::info);
         return true;
@@ -1135,7 +1177,9 @@ class DiskStore final : public Store {
         std::size_t swept_files = 0;
         uint64_t swept_bytes = 0;
         for (const auto& entry : std::filesystem::directory_iterator(dir_, ec)) {
-            if (!entry.is_regular_file(ec)) continue;
+            if (ec) break;
+            const auto st = entry.symlink_status(ec);
+            if (ec || !std::filesystem::is_regular_file(st)) continue;
             const std::filesystem::path p = entry.path();
             const std::string name = os::path_utf8(p.filename());
             if (name.find(".kv.tmp.") != std::string::npos) {
@@ -1212,7 +1256,9 @@ class DiskStore final : public Store {
                                        "disk KV parking evicted LRU conversation",
                                        perf::NoteSeverity::info);
                 }
-            } else if (!evict_lru_locked(true)) {
+            } else if (has_own) {
+                if (!evict_lru_locked(true)) continue;
+            } else {
                 break;
             }
         }

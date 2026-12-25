@@ -791,5 +791,135 @@ int main() {
         SEPPIA_TEST_CHECK(!pin_slab.has_pinned_slots());
     }
 
+    {
+        using namespace seppia::tier;
+        class FaultSpillStore final : public Store {
+          public:
+            explicit FaultSpillStore(bool throw_on_park, std::vector<std::byte> seed_blob = {})
+                : throw_on_park_(throw_on_park), blob_(std::move(seed_blob)) {
+                if (!blob_.empty()) {
+                    entry_meta_ = std::make_shared<const Meta>(
+                        Meta{77, make_entry({50, 51, 52}), blob_.size(), Location::disk});
+                }
+            }
+
+            Kind kind() const noexcept override { return Kind::disk; }
+            std::optional<PrefixMatch> find_prefix(std::span<const int32_t>, int, uint64_t,
+                                                   std::span<const ImageDigest>) const override {
+                if (!entry_meta_) return std::nullopt;
+                return PrefixMatch{entry_meta_->id,
+                                   static_cast<int>(entry_meta_->entry.tokens.size()),
+                                   Location::disk};
+            }
+            std::shared_ptr<const Meta> meta(uint64_t id) const override {
+                return (entry_meta_ && entry_meta_->id == id) ? entry_meta_ : nullptr;
+            }
+            std::optional<uint64_t> park(Entry, std::span<const seppia::ConstDeviceSpan>,
+                                         seppia::Stream, uint64_t) override {
+                return std::nullopt;
+            }
+            bool restore(uint64_t, std::span<const seppia::DeviceSpan>, seppia::Stream) override {
+                return false;
+            }
+            std::optional<uint64_t> park_bytes(Entry, std::span<const std::byte>,
+                                               uint64_t) override {
+                if (throw_on_park_) throw std::runtime_error("injected L3 spill failure");
+                return std::nullopt;
+            }
+            std::optional<uint64_t> park_chunks(Entry, std::span<const std::span<const std::byte>>,
+                                                uint64_t) override {
+                if (throw_on_park_) throw std::runtime_error("injected L3 spill failure");
+                return std::nullopt;
+            }
+            bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) override {
+                if (!entry_meta_ || entry_meta_->id != id || out_blob.size() != blob_.size()) {
+                    return false;
+                }
+                std::memcpy(out_blob.data(), blob_.data(), blob_.size());
+                entry_meta_.reset();
+                return true;
+            }
+            bool restore_chunked(uint64_t id, std::size_t total_bytes,
+                                 const ChunkReader& read_chunk, seppia::Stream stream,
+                                 seppia::CancelToken) override {
+                if (!entry_meta_ || entry_meta_->id != id || total_bytes != blob_.size()) {
+                    return false;
+                }
+                const bool ok = read_chunk(0, blob_.size(), blob_.data(), false, stream);
+                entry_meta_.reset();
+                return ok;
+            }
+            void remove(uint64_t) override { entry_meta_.reset(); }
+            void clear(TierMask) override { entry_meta_.reset(); }
+            Stats stats() const override { return {}; }
+
+          private:
+            bool throw_on_park_ = false;
+            std::vector<std::byte> blob_;
+            std::shared_ptr<const Meta> entry_meta_;
+        };
+
+        constexpr std::size_t k_kib = std::size_t{1} << 10;
+        std::atomic<int> alloc_calls{0};
+        ChunkedHostStore store(64 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&alloc_calls),
+                               std::make_unique<FaultSpillStore>(true));
+        const auto pat_a = make_pattern(48 * k_kib, 0xA1);
+        const auto pat_b = make_pattern(48 * k_kib, 0xB2);
+        const auto id_a = store.park_bytes(make_entry({11, 12, 13}), pat_a);
+        SEPPIA_TEST_CHECK(id_a.has_value());
+
+        SEPPIA_TEST_THROWS((void)store.park_bytes(make_entry({21, 22, 23}), pat_b),
+                           std::runtime_error);
+        SEPPIA_TEST_EQ(store.stats().host->slots_used, 0);
+        SEPPIA_TEST_CHECK(!store.find_prefix(std::vector<int32_t>{21, 22, 23, 24}, 2).has_value());
+        std::vector<uint64_t> evicted;
+        store.drain_evicted_ids(evicted);
+        SEPPIA_TEST_CHECK(std::find(evicted.begin(), evicted.end(), *id_a) != evicted.end());
+
+        const auto id_a2 = store.park_bytes(make_entry({11, 12, 13}), pat_a);
+        SEPPIA_TEST_CHECK(id_a2.has_value());
+        SEPPIA_TEST_THROWS(
+            (void)store.park_chunked(
+                make_entry({31, 32, 33}), pat_b.size(),
+                [&](std::size_t off, std::size_t len, std::byte* dst, bool, seppia::Stream) {
+                    std::memcpy(dst, pat_b.data() + off, len);
+                    return true;
+                },
+                nullptr),
+            std::runtime_error);
+        SEPPIA_TEST_EQ(store.stats().host->slots_used, 0);
+        SEPPIA_TEST_CHECK(!store.find_prefix(std::vector<int32_t>{31, 32, 33, 34}, 2).has_value());
+
+        const auto disk_blob = make_pattern(32 * k_kib, 0x5C);
+        ChunkedHostStore promo_store(64 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&alloc_calls),
+                                     std::make_unique<FaultSpillStore>(false, disk_blob));
+        const auto hit = promo_store.find_prefix(std::vector<int32_t>{50, 51, 52, 53}, 2);
+        SEPPIA_TEST_CHECK(hit.has_value() && hit->resident == Location::disk);
+        std::vector<std::byte> out(disk_blob.size());
+        SEPPIA_TEST_CHECK(promo_store.restore_chunked(
+            hit->id, disk_blob.size(),
+            [&](std::size_t off, std::size_t len, const std::byte* src, bool, seppia::Stream) {
+                std::memcpy(out.data() + off, src, len);
+                return true;
+            },
+            nullptr));
+        SEPPIA_TEST_EQ(out, disk_blob);
+        SEPPIA_TEST_EQ(promo_store.stats().host->slots_used, 1);
+
+        ChunkedHostStore direct_store(16 * k_kib, 16 * k_kib, make_cpu_chunk_allocator(&alloc_calls),
+                                      std::make_unique<FaultSpillStore>(false, disk_blob));
+        const auto hit2 = direct_store.find_prefix(std::vector<int32_t>{50, 51, 52, 53}, 2);
+        SEPPIA_TEST_CHECK(hit2.has_value() && hit2->resident == Location::disk);
+        std::vector<std::byte> out2(disk_blob.size());
+        SEPPIA_TEST_CHECK(direct_store.restore_chunked(
+            hit2->id, disk_blob.size(),
+            [&](std::size_t off, std::size_t len, const std::byte* src, bool, seppia::Stream) {
+                std::memcpy(out2.data() + off, src, len);
+                return true;
+            },
+            nullptr));
+        SEPPIA_TEST_EQ(out2, disk_blob);
+    }
+
     });
 }

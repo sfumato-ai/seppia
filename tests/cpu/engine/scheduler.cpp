@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -333,6 +334,92 @@ void test_wake_callback_reentrancy_and_late_bind() {
     SEPPIA_TEST_EQ(late_hits.load(std::memory_order_acquire), 1);
 }
 
+void test_throwing_wake_callback_does_not_hang_or_leak_sentinel() {
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool started_first = false;
+    bool release_first = false;
+
+    FakeConfig cfg;
+    cfg.responder = [&](const Prompt& p) {
+        if (!p.ids.empty() && p.ids[0] == 1) {
+            std::unique_lock lk(gate_mu);
+            started_first = true;
+            gate_cv.notify_all();
+            gate_cv.wait(lk, [&] { return release_first; });
+        }
+        return std::vector<int32_t>{42, 999};
+    };
+
+    FakeEngine engine(std::move(cfg));
+    Scheduler sched(engine, {999}, 4);
+
+    std::atomic<int> live_sentinels{0};
+    auto make_sentinel = [&]() -> std::shared_ptr<void> {
+        live_sentinels.fetch_add(1, std::memory_order_acq_rel);
+        return std::shared_ptr<void>(new int(1), [&](void* ptr) noexcept {
+            delete static_cast<int*>(ptr);
+            live_sentinels.fetch_sub(1, std::memory_order_acq_rel);
+        });
+    };
+
+    auto j1 = std::make_shared<Job>(std::vector<int32_t>{1}, 8, Sampling{});
+    j1->set_completion_sentinel(make_sentinel());
+    j1->set_wake_callback([] { throw std::runtime_error("wake boom j1"); });
+    SEPPIA_TEST_CHECK(sched.submit(j1));
+
+    {
+        std::unique_lock lk(gate_mu);
+        gate_cv.wait(lk, [&] { return started_first; });
+    }
+
+    auto j2 = std::make_shared<Job>(std::vector<int32_t>{2}, 8, Sampling{});
+    auto j3 = std::make_shared<Job>(std::vector<int32_t>{3}, 8, Sampling{});
+    auto j4 = std::make_shared<Job>(std::vector<int32_t>{4}, 8, Sampling{});
+    for (auto* jp : {&j2, &j3, &j4}) {
+        (*jp)->set_completion_sentinel(make_sentinel());
+        (*jp)->set_wake_callback([] { throw std::runtime_error("wake boom queued"); });
+        SEPPIA_TEST_CHECK(sched.submit(*jp));
+    }
+
+    sched.withdraw(j2);
+    (void)drain_job(*j2);
+    SEPPIA_TEST_CHECK(sched.cancel_by_id(j3->id));
+    std::optional<std::string> cancel_err;
+    (void)drain_job(*j3, &cancel_err);
+    SEPPIA_TEST_CHECK(cancel_err.has_value());
+
+    {
+        std::lock_guard lk(gate_mu);
+        release_first = true;
+    }
+    gate_cv.notify_all();
+
+    sched.close();
+    std::optional<std::string> close_err;
+    (void)drain_job(*j4, &close_err);
+    SEPPIA_TEST_CHECK(close_err.has_value());
+    (void)drain_job(*j1);
+    SEPPIA_TEST_EQ(live_sentinels.load(std::memory_order_acquire), 0);
+
+    j2->set_completion_sentinel(make_sentinel());
+    SEPPIA_TEST_EQ(live_sentinels.load(std::memory_order_acquire), 0);
+}
+
+void test_submit_immediately_after_finish_no_spurious_503() {
+    FakeConfig cfg;
+    cfg.default_tokens = {7, 999};
+    FakeEngine engine(std::move(cfg));
+    Scheduler sched(engine, {999}, 0);
+
+    for (int i = 0; i < 64; ++i) {
+        auto job = std::make_shared<Job>(std::vector<int32_t>{i + 1}, 4, Sampling{});
+        SEPPIA_TEST_CHECK(sched.submit(job));
+        const auto toks = drain_job(*job);
+        SEPPIA_TEST_EQ(toks.size(), std::size_t{2});
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -345,5 +432,7 @@ int main() {
         test_logprob_stop_token_never_pops_prior_row();
         test_multi_batch_emit_and_buffer_reuse();
         test_wake_callback_reentrancy_and_late_bind();
+        test_throwing_wake_callback_does_not_hang_or_leak_sentinel();
+        test_submit_immediately_after_finish_no_spurious_503();
     });
 }

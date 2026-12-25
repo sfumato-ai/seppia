@@ -71,9 +71,8 @@ class HostRam final : public ChunkedHostStore {
 
   protected:
     void wait_slot_locked(uint64_t id, Stream stream) override {
-        if (auto ev_it = events_.find(id); ev_it != events_.end()) {
-            for (auto& ev : ev_it->second) ev.wait(stream);
-        }
+        (void)stream;
+        sync_slot_locked(id);
     }
 
     void record_slot_locked(uint64_t id, Stream stream) override {

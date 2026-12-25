@@ -176,6 +176,7 @@ struct DirectUring {
             ::close(static_cast<int>(fd));
             return false;
         }
+        (void)::fcntl(static_cast<int>(fd), F_SETFD, FD_CLOEXEC);
         ring_fd = static_cast<int>(fd);
 
         sq_ring_bytes = static_cast<std::size_t>(params.sq_off.array) +
@@ -251,24 +252,10 @@ struct DirectUring {
         uint32_t to_submit = count;
         uint32_t completed = 0;
         int transient_retries = 0;
-        while (completed < count) {
-            const uint32_t min_complete = count - completed;
-            const long ret = ::syscall(__NR_io_uring_enter, static_cast<unsigned int>(ring_fd),
-                                       to_submit, min_complete,
-                                       static_cast<unsigned int>(IORING_ENTER_GETEVENTS), nullptr,
-                                       std::size_t{0});
-            const int err = ret < 0 ? errno : 0;
-            if (ret < 0 && err != EINTR && err != EAGAIN && err != EBUSY) {
-                close();
-                return false;
-            }
-            const uint32_t sq_h = __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
-            to_submit = tail - sq_h;
-
+        auto reap_cqes = [&]() noexcept {
             uint32_t c_head = __atomic_load_n(cq_head, __ATOMIC_RELAXED);
             // Acquire barrier pairs with kernel CQE writes before reading cqes.
             const uint32_t c_tail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
-            const uint32_t prev_completed = completed;
             while (c_head != c_tail) {
                 const struct io_uring_cqe& cqe = cqes[c_head & cq_mask];
                 const uint64_t ud = cqe.user_data;
@@ -279,10 +266,44 @@ struct DirectUring {
                 ++completed;
             }
             __atomic_store_n(cq_head, c_head, __ATOMIC_RELEASE);
+        };
+        auto drain_in_flight = [&]() noexcept {
+            const uint32_t sq_h = __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
+            const uint32_t unsubmitted = tail - sq_h;
+            const uint32_t submitted = unsubmitted < count ? (count - unsubmitted) : 0U;
+            reap_cqes();
+            while (completed < submitted) {
+                const uint32_t wait_n = submitted - completed;
+                const long dr = ::syscall(__NR_io_uring_enter, static_cast<unsigned int>(ring_fd),
+                                          0U, wait_n,
+                                          static_cast<unsigned int>(IORING_ENTER_GETEVENTS),
+                                          nullptr, std::size_t{0});
+                reap_cqes();
+                if (dr < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) break;
+            }
+        };
+        while (completed < count) {
+            const uint32_t min_complete = count - completed;
+            const long ret = ::syscall(__NR_io_uring_enter, static_cast<unsigned int>(ring_fd),
+                                       to_submit, min_complete,
+                                       static_cast<unsigned int>(IORING_ENTER_GETEVENTS), nullptr,
+                                       std::size_t{0});
+            const int err = ret < 0 ? errno : 0;
+            if (ret < 0 && err != EINTR && err != EAGAIN && err != EBUSY) {
+                drain_in_flight();
+                close();
+                return false;
+            }
+            const uint32_t sq_h = __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
+            to_submit = tail - sq_h;
+
+            const uint32_t prev_completed = completed;
+            reap_cqes();
 
             if (ret >= 0 || completed > prev_completed) {
                 transient_retries = 0;
             } else if (err != EINTR && ++transient_retries > 64) {
+                drain_in_flight();
                 close();
                 return false;
             }
@@ -560,6 +581,8 @@ DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) 
     if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN) || !SetEndOfFile(h)) {
         const DWORD err = GetLastError();
         CloseHandle(h);
+        std::error_code rm_ec;
+        fs::remove(path, rm_ec);
         throw std::runtime_error("DirectWriter: resize failed for " + path_utf8(path) +
                                  " (win32 error " + std::to_string(err) + ")");
     }
@@ -569,24 +592,36 @@ DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) 
     int fd = -1;
     const int base_flags = O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR | O_CLOEXEC;
 #ifdef __linux__
-    fd = ::open(path.c_str(), base_flags | O_DIRECT, 0600);
+    do {
+        fd = ::open(path.c_str(), base_flags | O_DIRECT, 0600);
+    } while (fd < 0 && errno == EINTR);
     if (fd >= 0) {
         is_direct_.store(true, std::memory_order_release);
     } else if (errno == EINVAL || errno == EOPNOTSUPP) {
-        fd = ::open(path.c_str(), base_flags, 0600);
+        do {
+            fd = ::open(path.c_str(), base_flags, 0600);
+        } while (fd < 0 && errno == EINTR);
         is_direct_.store(false, std::memory_order_release);
     }
 #else
-    fd = ::open(path.c_str(), base_flags, 0600);
+    do {
+        fd = ::open(path.c_str(), base_flags, 0600);
+    } while (fd < 0 && errno == EINTR);
     is_direct_.store(false, std::memory_order_release);
 #endif
     if (fd < 0) {
         throw std::runtime_error("DirectWriter: cannot create " + path_utf8(path) + ": " +
                                  std::generic_category().message(errno));
     }
-    if (::ftruncate(fd, static_cast<off_t>(preallocate_bytes)) != 0) {
+    int trunc_rc = 0;
+    do {
+        trunc_rc = ::ftruncate(fd, static_cast<off_t>(preallocate_bytes));
+    } while (trunc_rc != 0 && errno == EINTR);
+    if (trunc_rc != 0) {
         const int err = errno;
         ::close(fd);
+        std::error_code rm_ec;
+        fs::remove(path, rm_ec);
         throw std::runtime_error("DirectWriter: ftruncate failed for " + path_utf8(path) + ": " +
                                  std::generic_category().message(err));
     }
@@ -623,14 +658,20 @@ DirectWriter& DirectWriter::operator=(DirectWriter&& other) noexcept {
 void DirectWriter::truncate_and_close(std::size_t exact_bytes) {
 #ifdef _WIN32
     if (handle_ == nullptr) return;
-    close();
-    HANDLE h = CreateFileW(path_.c_str(), GENERIC_WRITE,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        throw std::runtime_error("DirectWriter::truncate_and_close: cannot reopen " +
-                                 path_utf8(path_) + " (win32 error " +
-                                 std::to_string(GetLastError()) + ")");
+    HANDLE old_h = static_cast<HANDLE>(std::exchange(handle_, nullptr));
+    const bool was_direct = is_direct_.exchange(false, std::memory_order_acq_rel);
+    HANDLE h = old_h;
+    if (was_direct) {
+        h = ReOpenFile(old_h, GENERIC_WRITE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       FILE_ATTRIBUTE_NORMAL);
+        const DWORD reopen_err = h == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+        (void)CloseHandle(old_h);
+        if (h == INVALID_HANDLE_VALUE) {
+            throw std::runtime_error("DirectWriter::truncate_and_close: cannot reopen " +
+                                     path_utf8(path_) + " (win32 error " +
+                                     std::to_string(reopen_err) + ")");
+        }
     }
     LARGE_INTEGER li{};
     li.QuadPart = static_cast<LONGLONG>(exact_bytes);
@@ -654,7 +695,11 @@ void DirectWriter::truncate_and_close(std::size_t exact_bytes) {
     const int fd = fd_;
     fd_ = -1;
     is_direct_.store(false, std::memory_order_release);
-    bool ok = (::ftruncate(fd, static_cast<off_t>(exact_bytes)) == 0);
+    int trunc_rc = 0;
+    do {
+        trunc_rc = ::ftruncate(fd, static_cast<off_t>(exact_bytes));
+    } while (trunc_rc != 0 && errno == EINTR);
+    bool ok = (trunc_rc == 0);
     int err = ok ? 0 : errno;
     if (ok) {
         for (;;) {
@@ -707,8 +752,20 @@ void DirectWriter::pwrite_aligned(std::size_t aligned_offset, const void* aligne
         ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
         DWORD wrote = 0;
         if (!WriteFile(static_cast<HANDLE>(handle_), p + done, req, &wrote, &ov) || wrote == 0) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_INVALID_PARAMETER &&
+                is_direct_.exchange(false, std::memory_order_acq_rel)) {
+                HANDLE buffered = ReOpenFile(
+                    static_cast<HANDLE>(handle_), GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_ATTRIBUTE_NORMAL);
+                if (buffered != INVALID_HANDLE_VALUE) {
+                    (void)CloseHandle(static_cast<HANDLE>(handle_));
+                    handle_ = buffered;
+                    continue;
+                }
+            }
             throw std::runtime_error("DirectWriter: write failed for " + path_utf8(path_) +
-                                     " (win32 error " + std::to_string(GetLastError()) + ")");
+                                     " (win32 error " + std::to_string(err) + ")");
         }
         done += wrote;
     }

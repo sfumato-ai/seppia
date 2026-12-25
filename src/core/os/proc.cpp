@@ -163,7 +163,14 @@ void* open_library(std::initializer_list<const char*> names) noexcept {
         try {
             const std::wstring w = win_utf8_to_wide(name);
             if (!w.empty()) {
-                if (HMODULE lib = LoadLibraryW(w.c_str())) return reinterpret_cast<void*>(lib);
+                const bool has_sep =
+                    (w.find(L'\\') != std::wstring::npos || w.find(L'/') != std::wstring::npos);
+                const DWORD flags =
+                    has_sep ? (LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
+                            : LOAD_LIBRARY_SEARCH_SYSTEM32;
+                if (HMODULE lib = LoadLibraryExW(w.c_str(), nullptr, flags)) {
+                    return reinterpret_cast<void*>(lib);
+                }
             }
         } catch (...) {
         }
@@ -235,7 +242,10 @@ FdLimitInfo fd_limit_info() noexcept {
         const int fd = ::open("/proc/sys/vm/max_map_count", O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
             char buf[64]{};
-            const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+            ssize_t n = 0;
+            do {
+                n = ::read(fd, buf, sizeof(buf) - 1);
+            } while (n < 0 && errno == EINTR);
             ::close(fd);
             if (n > 0) {
                 uint64_t val = 0;
@@ -258,7 +268,10 @@ FdLimitInfo fd_limit_info() noexcept {
             char buf[16384];
             uint64_t lines = 0;
             for (;;) {
-                const ssize_t n = ::read(fd, buf, sizeof(buf));
+                ssize_t n = 0;
+                do {
+                    n = ::read(fd, buf, sizeof(buf));
+                } while (n < 0 && errno == EINTR);
                 if (n <= 0) break;
                 for (ssize_t i = 0; i < n; ++i) {
                     if (buf[i] == '\n') ++lines;
@@ -452,6 +465,15 @@ fs::path home_dir() {
 #endif
 }
 
+#ifndef _WIN32
+namespace {
+std::mutex& posix_env_mutex() noexcept {
+    static std::mutex mu;
+    return mu;
+}
+}  // namespace
+#endif
+
 std::string env_var(const char* name) {
     if (!name || !*name) return {};
 #ifdef _WIN32
@@ -459,6 +481,7 @@ std::string env_var(const char* name) {
     if (wname.empty()) return {};
     return win_wide_to_utf8(win_env_wide(wname.c_str()));
 #else
+    std::lock_guard lk(posix_env_mutex());
     const char* val = std::getenv(name);
     return val ? std::string(val) : std::string{};
 #endif
@@ -477,6 +500,7 @@ bool has_env(const char* name) noexcept {  // dead-wiring-ok: test-hook
         return false;
     }
 #else
+    std::lock_guard lk(posix_env_mutex());
     return std::getenv(name) != nullptr;
 #endif
 }
@@ -493,6 +517,7 @@ void set_env(const char* name, const char* value) {
         (void)SetEnvironmentVariableW(wname.c_str(), nullptr);
     }
 #else
+    std::lock_guard lk(posix_env_mutex());
     if (value != nullptr) {
         ::setenv(name, value, 1);
     } else {
@@ -508,6 +533,7 @@ void unset_env(const char* name) {
     if (wname.empty()) return;
     (void)SetEnvironmentVariableW(wname.c_str(), nullptr);
 #else
+    std::lock_guard lk(posix_env_mutex());
     ::unsetenv(name);
 #endif
 }
@@ -564,42 +590,91 @@ std::string utc_time_iso8601_ms() {
 
 namespace {
 
-std::mutex g_sig_mu;
-std::atomic<bool> g_sig_flag{false};
+constexpr std::size_t k_max_signal_waiters = 16;
 
-#ifdef _WIN32
-std::atomic<void*> g_sig_event{nullptr};
-std::atomic<int> g_sig_in_flight{0};
+std::mutex g_sig_mu;
+int g_sig_refcount = 0;
+std::atomic<bool> g_sig_flag{false};
+std::atomic<int> g_sig_count{0};
+static_assert(std::atomic<bool>::is_always_lock_free);
 static_assert(std::atomic<int>::is_always_lock_free);
 
-void win_crt_signal_handler(int) noexcept {
-    g_sig_flag.store(true, std::memory_order_release);
+#ifdef _WIN32
+std::array<std::atomic<void*>, k_max_signal_waiters> g_sig_events{};
+std::atomic<int> g_sig_in_flight{0};
+void (*g_prev_sigint)(int) = SIG_DFL;
+void (*g_prev_sigterm)(int) = SIG_DFL;
+bool g_ctrl_installed = false;
+
+void win_wake_all_events() noexcept {
     g_sig_in_flight.fetch_add(1, std::memory_order_seq_cst);
-    if (void* ev = g_sig_event.load(std::memory_order_seq_cst)) {
-        (void)SetEvent(static_cast<HANDLE>(ev));
+    for (auto& slot : g_sig_events) {
+        if (void* ev = slot.load(std::memory_order_seq_cst)) {
+            (void)SetEvent(static_cast<HANDLE>(ev));
+        }
     }
     g_sig_in_flight.fetch_sub(1, std::memory_order_release);
+}
+
+void win_crt_signal_handler(int signo) noexcept {
+    const int prev = g_sig_count.fetch_add(1, std::memory_order_acq_rel);
+    g_sig_flag.store(true, std::memory_order_release);
+    if (prev >= 1) {
+        (void)std::signal(signo, SIG_DFL);
+        (void)std::raise(signo);
+    }
 }
 
 BOOL WINAPI win_console_ctrl_handler(DWORD) noexcept {
-    win_crt_signal_handler(SIGINT);
+    const int prev = g_sig_count.fetch_add(1, std::memory_order_acq_rel);
+    g_sig_flag.store(true, std::memory_order_release);
+    if (prev >= 1) return FALSE;
+    win_wake_all_events();
     return TRUE;
 }
 #else
-std::atomic<int> g_sig_write_fd{-1};
+struct AtomicFd {
+    std::atomic<int> fd{-1};
+};
+std::array<AtomicFd, k_max_signal_waiters> g_sig_write_fds{};
 std::atomic<int> g_sig_in_flight{0};
-static_assert(std::atomic<int>::is_always_lock_free);
+struct sigaction g_prev_sigint{};
+struct sigaction g_prev_sigterm{};
+struct sigaction g_prev_sighup{};
+bool g_installed_sighup = false;
 
-void posix_signal_handler(int) noexcept {
-    g_sig_flag.store(true, std::memory_order_release);
+void posix_wake_all_pipes() noexcept {
     g_sig_in_flight.fetch_add(1, std::memory_order_seq_cst);
-    const int fd = g_sig_write_fd.load(std::memory_order_seq_cst);
-    if (fd >= 0) {
-        const char ch = 's';
-        const ssize_t r = ::write(fd, &ch, 1);
-        (void)r;
+    for (auto& slot : g_sig_write_fds) {
+        const int fd = slot.fd.load(std::memory_order_seq_cst);
+        if (fd >= 0) {
+            const char ch = 's';
+            const ssize_t r = ::write(fd, &ch, 1);
+            (void)r;
+        }
     }
     g_sig_in_flight.fetch_sub(1, std::memory_order_release);
+}
+
+void posix_signal_handler(int signo) noexcept {
+    const int saved_errno = errno;
+    const int prev = g_sig_count.fetch_add(1, std::memory_order_acq_rel);
+    g_sig_flag.store(true, std::memory_order_release);
+    if (prev >= 1) {
+        struct sigaction dfl{};
+        dfl.sa_handler = SIG_DFL;
+        sigemptyset(&dfl.sa_mask);
+        (void)::sigaction(signo, &dfl, nullptr);
+        sigset_t unblock{};
+        sigemptyset(&unblock);
+        sigaddset(&unblock, signo);
+        (void)::sigprocmask(SIG_UNBLOCK, &unblock, nullptr);
+        (void)::raise(signo);
+        errno = saved_errno;
+        return;
+    }
+    posix_wake_all_pipes();
+    errno = saved_errno;
 }
 #endif
 
@@ -608,54 +683,87 @@ void posix_signal_handler(int) noexcept {
 struct SignalWaiter::Impl {
 #ifdef _WIN32
     HANDLE event = nullptr;
-    void (*prev_sigint)(int) = SIG_DFL;
-    void (*prev_sigterm)(int) = SIG_DFL;
-    bool ctrl_installed = false;
+    std::size_t slot_idx = k_max_signal_waiters;
 
     Impl() {
         std::lock_guard lk(g_sig_mu);
         event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (event == nullptr) throw std::runtime_error("os::SignalWaiter: CreateEventW failed");
-        g_sig_flag.store(false, std::memory_order_release);
-        g_sig_event.store(event, std::memory_order_release);
-        ctrl_installed = SetConsoleCtrlHandler(win_console_ctrl_handler, TRUE) != 0;
-        prev_sigint = std::signal(SIGINT, win_crt_signal_handler);
-        prev_sigterm = std::signal(SIGTERM, win_crt_signal_handler);
+        for (std::size_t i = 0; i < k_max_signal_waiters; ++i) {
+            if (g_sig_events[i].load(std::memory_order_relaxed) == nullptr) {
+                slot_idx = i;
+                g_sig_events[i].store(event, std::memory_order_release);
+                break;
+            }
+        }
+        if (g_sig_refcount == 0) {
+            g_sig_flag.store(false, std::memory_order_release);
+            g_sig_count.store(0, std::memory_order_release);
+            g_ctrl_installed = SetConsoleCtrlHandler(win_console_ctrl_handler, TRUE) != 0;
+            g_prev_sigint = std::signal(SIGINT, win_crt_signal_handler);
+            g_prev_sigterm = std::signal(SIGTERM, win_crt_signal_handler);
+        } else if (g_sig_flag.load(std::memory_order_acquire)) {
+            (void)SetEvent(event);
+        }
+        ++g_sig_refcount;
     }
 
     ~Impl() noexcept {
         std::lock_guard lk(g_sig_mu);
-        (void)std::signal(SIGINT, prev_sigint);
-        (void)std::signal(SIGTERM, prev_sigterm);
-        if (ctrl_installed) (void)SetConsoleCtrlHandler(win_console_ctrl_handler, FALSE);
-        g_sig_event.store(nullptr, std::memory_order_seq_cst);
+        if (slot_idx < k_max_signal_waiters) {
+            g_sig_events[slot_idx].store(nullptr, std::memory_order_seq_cst);
+        }
+        if (g_sig_refcount > 0 && --g_sig_refcount == 0) {
+            (void)std::signal(SIGINT, g_prev_sigint);
+            (void)std::signal(SIGTERM, g_prev_sigterm);
+            if (g_ctrl_installed) {
+                (void)SetConsoleCtrlHandler(win_console_ctrl_handler, FALSE);
+                g_ctrl_installed = false;
+            }
+            g_sig_flag.store(false, std::memory_order_release);
+            g_sig_count.store(0, std::memory_order_release);
+        }
         while (g_sig_in_flight.load(std::memory_order_seq_cst) > 0) cpu_relax();
         if (event != nullptr) CloseHandle(event);
     }
 
     bool wait(int timeout_ms) noexcept {
         if (g_sig_flag.load(std::memory_order_acquire)) return true;
-        const DWORD ms = timeout_ms < 0 ? INFINITE : static_cast<DWORD>(timeout_ms);
-        const DWORD r = WaitForSingleObject(event, ms);
-        return r == WAIT_OBJECT_0 || g_sig_flag.load(std::memory_order_acquire);
+        if (timeout_ms == 0) {
+            return WaitForSingleObject(event, 0) == WAIT_OBJECT_0 ||
+                   g_sig_flag.load(std::memory_order_acquire);
+        }
+        constexpr DWORD k_poll_slice_ms = 25;
+        const bool has_deadline = timeout_ms > 0;
+        const auto deadline = has_deadline
+                                  ? (std::chrono::steady_clock::now() +
+                                     std::chrono::milliseconds(timeout_ms))
+                                  : std::chrono::steady_clock::time_point{};
+        for (;;) {
+            DWORD step_ms = k_poll_slice_ms;
+            if (has_deadline) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) return g_sig_flag.load(std::memory_order_acquire);
+                const auto rem =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                step_ms = static_cast<DWORD>(std::clamp<int64_t>(rem, 1, k_poll_slice_ms));
+            }
+            const DWORD r = WaitForSingleObject(event, step_ms);
+            if (r == WAIT_OBJECT_0 || g_sig_flag.load(std::memory_order_acquire)) return true;
+        }
     }
 
     bool is_signaled() const noexcept { return g_sig_flag.load(std::memory_order_acquire); }
 
     void trigger() noexcept {
         g_sig_flag.store(true, std::memory_order_release);
-        g_sig_in_flight.fetch_add(1, std::memory_order_seq_cst);
-        if (void* ev = g_sig_event.load(std::memory_order_seq_cst)) {
-            (void)SetEvent(static_cast<HANDLE>(ev));
-        }
-        g_sig_in_flight.fetch_sub(1, std::memory_order_release);
+        win_wake_all_events();
+        if (event != nullptr) (void)SetEvent(event);
     }
 #else
     int pipe_fd[2] = {-1, -1};
     std::atomic<int> local_write_fd{-1};
-    struct sigaction prev_sigint{};
-    struct sigaction prev_sigterm{};
-    bool installed = false;
+    std::size_t slot_idx = k_max_signal_waiters;
 
     Impl() {
         std::lock_guard lk(g_sig_mu);
@@ -674,27 +782,53 @@ struct SignalWaiter::Impl {
             if (dfl >= 0) (void)::fcntl(fd, F_SETFD, dfl | FD_CLOEXEC);
         }
 #endif
-        g_sig_flag.store(false, std::memory_order_release);
         local_write_fd.store(pipe_fd[1], std::memory_order_release);
-        g_sig_write_fd.store(pipe_fd[1], std::memory_order_release);
-        (void)std::signal(SIGPIPE, SIG_IGN);
-        struct sigaction sa{};
-        sa.sa_handler = posix_signal_handler;
-        sigemptyset(&sa.sa_mask);
-        sa.sa_flags = 0;
-        (void)::sigaction(SIGINT, &sa, &prev_sigint);
-        (void)::sigaction(SIGTERM, &sa, &prev_sigterm);
-        installed = true;
+        for (std::size_t i = 0; i < k_max_signal_waiters; ++i) {
+            if (g_sig_write_fds[i].fd.load(std::memory_order_relaxed) < 0) {
+                slot_idx = i;
+                g_sig_write_fds[i].fd.store(pipe_fd[1], std::memory_order_release);
+                break;
+            }
+        }
+        if (g_sig_refcount == 0) {
+            g_sig_flag.store(false, std::memory_order_release);
+            g_sig_count.store(0, std::memory_order_release);
+            (void)std::signal(SIGPIPE, SIG_IGN);
+            struct sigaction sa{};
+            sa.sa_handler = posix_signal_handler;
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = SA_RESTART;
+            (void)::sigaction(SIGINT, &sa, &g_prev_sigint);
+            (void)::sigaction(SIGTERM, &sa, &g_prev_sigterm);
+            g_installed_sighup = false;
+            struct sigaction cur_hup{};
+            if (::sigaction(SIGHUP, nullptr, &cur_hup) == 0 && cur_hup.sa_handler != SIG_IGN) {
+                if (::sigaction(SIGHUP, &sa, &g_prev_sighup) == 0) g_installed_sighup = true;
+            }
+        } else if (g_sig_flag.load(std::memory_order_acquire)) {
+            const char ch = 's';
+            const ssize_t r = ::write(pipe_fd[1], &ch, 1);
+            (void)r;
+        }
+        ++g_sig_refcount;
     }
 
     ~Impl() noexcept {
         std::lock_guard lk(g_sig_mu);
-        if (installed) {
-            (void)::sigaction(SIGINT, &prev_sigint, nullptr);
-            (void)::sigaction(SIGTERM, &prev_sigterm, nullptr);
+        if (slot_idx < k_max_signal_waiters) {
+            g_sig_write_fds[slot_idx].fd.store(-1, std::memory_order_seq_cst);
         }
-        g_sig_write_fd.store(-1, std::memory_order_seq_cst);
         local_write_fd.store(-1, std::memory_order_seq_cst);
+        if (g_sig_refcount > 0 && --g_sig_refcount == 0) {
+            (void)::sigaction(SIGINT, &g_prev_sigint, nullptr);
+            (void)::sigaction(SIGTERM, &g_prev_sigterm, nullptr);
+            if (g_installed_sighup) {
+                (void)::sigaction(SIGHUP, &g_prev_sighup, nullptr);
+                g_installed_sighup = false;
+            }
+            g_sig_flag.store(false, std::memory_order_release);
+            g_sig_count.store(0, std::memory_order_release);
+        }
         while (g_sig_in_flight.load(std::memory_order_seq_cst) > 0) cpu_relax();
         if (pipe_fd[0] >= 0) ::close(pipe_fd[0]);
         if (pipe_fd[1] >= 0) ::close(pipe_fd[1]);
@@ -725,7 +859,11 @@ struct SignalWaiter::Impl {
             }
             if (n > 0) {
                 char buf[32];
-                while (::read(pipe_fd[0], buf, sizeof(buf)) > 0) {
+                for (;;) {
+                    const ssize_t r = ::read(pipe_fd[0], buf, sizeof(buf));
+                    if (r > 0) continue;
+                    if (r < 0 && errno == EINTR) continue;
+                    break;
                 }
                 return true;
             }
@@ -737,6 +875,7 @@ struct SignalWaiter::Impl {
 
     void trigger() noexcept {
         g_sig_flag.store(true, std::memory_order_release);
+        posix_wake_all_pipes();
         g_sig_in_flight.fetch_add(1, std::memory_order_seq_cst);
         const int fd = local_write_fd.load(std::memory_order_seq_cst);
         if (fd >= 0) {
