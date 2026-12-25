@@ -40,6 +40,7 @@ class Graph {
 
   private:
     static Graph create(Stream stream);
+    void arm_done_event(Stream stream) const;
 
     cudaGraph_t graph_ = nullptr;
     cudaGraphExec_t exec_ = nullptr;

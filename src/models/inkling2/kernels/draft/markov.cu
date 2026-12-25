@@ -1022,14 +1022,16 @@ __global__ void __launch_bounds__(32)
     __shared__ SuffixGraft sh_sg;
     __shared__ int32_t sh_dchain[k_gamma];
 
-    pdl_trigger();
     pdl_wait();
-    if (threadIdx.x != 0) return;
-    sh_tp = *prop;
-    sh_sg = graft;
-    if (graft_suffix_plan(sh_tp, sh_sg, sh_dchain)) {
-        *prop = sh_tp;
+    if (threadIdx.x == 0) {
+        sh_tp = *prop;
+        sh_sg = graft;
+        if (graft_suffix_plan(sh_tp, sh_sg, sh_dchain)) {
+            *prop = sh_tp;
+        }
     }
+    __syncthreads();
+    pdl_trigger();
 }
 
 __global__ void __launch_bounds__(32)

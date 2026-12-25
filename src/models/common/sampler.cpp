@@ -318,7 +318,6 @@ const float* apply_single_bitmask(const BitmaskBuf& bm, const float* logits_dev,
     CUDA_CHECK(cudaMemcpyAsync(bm.dev_words, bm.host_words,
                                static_cast<std::size_t>(bm.words) * sizeof(uint32_t),
                                cudaMemcpyHostToDevice, stream));
-    cuda::sync_setup(stream);
     kernels::head::apply_bitmask(dst_logits_dev, bm.dev_words, 1, vocab, logits_stride_elems,
                                  bm.stride_words, stream);
     return dst_logits_dev;
@@ -335,7 +334,6 @@ void apply_batch_bitmask(const BitmaskBuf& bm, float* logits_dev, int vocab,
     const std::size_t bytes =
         static_cast<std::size_t>(rows) * static_cast<std::size_t>(bm.stride_words) * sizeof(uint32_t);
     CUDA_CHECK(cudaMemcpyAsync(bm.dev_words, bm.host_words, bytes, cudaMemcpyHostToDevice, stream));
-    cuda::sync_setup(stream);
     kernels::head::apply_bitmask(logits_dev, bm.dev_words, rows, vocab, logits_stride_elems,
                                  bm.stride_words, stream);
 }

@@ -10,6 +10,7 @@
 #include <cuda_runtime.h>
 
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace seppia::models::deepseek {
@@ -19,6 +20,31 @@ EngramStageBuffer::~EngramStageBuffer() noexcept {
         cuda::drain_teardown(h2d_done_ev_);
         h2d_inflight_ = false;
     }
+}
+
+EngramStageBuffer::EngramStageBuffer(EngramStageBuffer&& other) noexcept
+    : pinned_(std::move(other.pinned_)),
+      pageable_(std::move(other.pageable_)),
+      dev_(std::move(other.dev_)),
+      h2d_done_ev_(std::move(other.h2d_done_ev_)),
+      h2d_inflight_(std::exchange(other.h2d_inflight_, false)),
+      cap_bytes_(std::exchange(other.cap_bytes_, 0)),
+      noted_unpinned_(std::exchange(other.noted_unpinned_, false)) {}
+
+EngramStageBuffer& EngramStageBuffer::operator=(EngramStageBuffer&& other) noexcept {
+    if (this == &other) return *this;
+    if (h2d_inflight_ && h2d_done_ev_) {
+        cuda::drain_teardown(h2d_done_ev_);
+        h2d_inflight_ = false;
+    }
+    pinned_ = std::move(other.pinned_);
+    pageable_ = std::move(other.pageable_);
+    dev_ = std::move(other.dev_);
+    h2d_done_ev_ = std::move(other.h2d_done_ev_);
+    h2d_inflight_ = std::exchange(other.h2d_inflight_, false);
+    cap_bytes_ = std::exchange(other.cap_bytes_, 0);
+    noted_unpinned_ = std::exchange(other.noted_unpinned_, false);
+    return *this;
 }
 
 void EngramStageBuffer::wait_host_ready() {

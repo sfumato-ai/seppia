@@ -50,18 +50,20 @@ struct HostEmbedStageRing {
             failed_pin_limit = cur_limit;
             return false;
         }
+        cuda::Event ev0 = cuda::Event::create(cudaEventDisableTiming);
         {
             std::lock_guard<std::mutex> slk(slots[0].mu);
             slots[0].buf = std::move(*p0);
-            slots[0].done = cuda::Event::create(cudaEventDisableTiming);
+            slots[0].done = std::move(ev0);
             slots[0].in_flight = false;
         }
         active_slots = 1;
         if (auto p1 = cuda::try_pin(k_host_embed_stage_bytes);
             p1 && p1->is_pinned()) {
+            cuda::Event ev1 = cuda::Event::create(cudaEventDisableTiming);
             std::lock_guard<std::mutex> slk(slots[1].mu);
             slots[1].buf = std::move(*p1);
-            slots[1].done = cuda::Event::create(cudaEventDisableTiming);
+            slots[1].done = std::move(ev1);
             slots[1].in_flight = false;
             active_slots = 2;
         }
@@ -75,8 +77,14 @@ struct HostEmbedStageRing {
         return idx;
     }
 
-    void release() noexcept {
+    void release(int device_id) noexcept {
         std::lock_guard<std::mutex> lk(mu);
+        if (active_slots == 0) {
+            pin_failed = false;
+            failed_pin_limit = 0;
+            return;
+        }
+        cuda::NothrowDeviceGuard guard(device_id);
         for (int i = 0; i < 2; ++i) {
             std::lock_guard<std::mutex> slk(slots[static_cast<std::size_t>(i)].mu);
             HostEmbedStageSlot& s = slots[static_cast<std::size_t>(i)];
@@ -302,8 +310,7 @@ void Embedding::forward_host(Ctx& c, std::span<const std::int32_t> host_token_id
 void release_host_embed_staging() noexcept {
     auto& rings = host_embed_stage_rings();
     for (int d = 0; d < k_max_stage_devices; ++d) {
-        cuda::NothrowDeviceGuard guard(d);
-        rings[static_cast<std::size_t>(d)].release();
+        rings[static_cast<std::size_t>(d)].release(d);
     }
 }
 

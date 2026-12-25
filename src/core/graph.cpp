@@ -142,10 +142,20 @@ void Graph::instantiate(Stream upload_stream) {
     acquire(device_, upload_stream, "cudaGraphUpload", [&] {
         return cudaGraphUpload(next.exec_, upload_stream);
     });
-    next.done_event_.record(upload_stream);
-    next.event_armed_ = true;
+    next.arm_done_event(upload_stream);
     release();
     *this = std::move(next);
+}
+
+void Graph::arm_done_event(Stream stream) const {
+    try {
+        done_event_.record(stream);
+        event_armed_ = true;
+    } catch (...) {
+        drain_teardown(stream);
+        event_armed_ = false;
+        throw;
+    }
 }
 
 void Graph::launch(Stream stream) const {
@@ -164,8 +174,7 @@ void Graph::launch(Stream stream) const {
                                [&] { CUDA_CHECK(cudaGraphLaunch(exec_, stream)); }, target);
         has_replayed_ = true;
     }
-    done_event_.record(stream);
-    event_armed_ = true;
+    arm_done_event(stream);
     last_stream_ = stream;
 }
 

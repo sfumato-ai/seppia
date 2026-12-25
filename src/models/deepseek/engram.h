@@ -55,8 +55,8 @@ class EngramStageBuffer {
     ~EngramStageBuffer() noexcept;
     EngramStageBuffer(const EngramStageBuffer&) = delete;
     EngramStageBuffer& operator=(const EngramStageBuffer&) = delete;
-    EngramStageBuffer(EngramStageBuffer&&) noexcept = default;
-    EngramStageBuffer& operator=(EngramStageBuffer&&) noexcept = default;
+    EngramStageBuffer(EngramStageBuffer&& other) noexcept;
+    EngramStageBuffer& operator=(EngramStageBuffer&& other) noexcept;
 
     void reserve(std::size_t bytes, Stream active_stream = nullptr);
     void wait_host_ready();

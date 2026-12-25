@@ -373,6 +373,25 @@ struct SpillMoe::Impl {
 
     PrefillState prefill;
 
+    struct WindowCloseGuard {
+        Impl& impl;
+        bool committed = false;
+        void commit() noexcept {
+            committed = true;
+            impl.window_active.store(false, std::memory_order_release);
+        }
+        ~WindowCloseGuard() noexcept {
+            if (!committed) {
+                if (impl.bell_mapped) {
+                    std::atomic_ref<uint32_t>(impl.bell_host()->abort)
+                        .store(1u, std::memory_order_release);
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                }
+                impl.window_active.store(false, std::memory_order_release);
+            }
+        }
+    };
+
     kernels::moe::MoeBell* bell_host() noexcept {
         return reinterpret_cast<kernels::moe::MoeBell*>(bell_mapped.data());
     }
@@ -1215,10 +1234,6 @@ struct SpillMoe::Impl {
             if (copy_stream) cuda::drain_teardown(copy_stream.get());
             if (prefill.stream != nullptr) cuda::drain_teardown(prefill.stream);
         }
-        {
-            cuda::NothrowDeviceGuard dg(cfg.device_id);
-            if (copy_stream) cuda::drain_teardown(copy_stream.get());
-        }
         prefill.restore_slots.clear();
         prefill.pe128_tokens.assign(layers.size(), 0);
         prefill.pe128_cursor.assign(layers.size(), 0);
@@ -1885,25 +1900,13 @@ void SpillMoe::settle_accepted(int accepted_rows) {
     SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::settle_accepted: null instance");
     Impl& impl = *impl_;
     cuda::DeviceGuard dev_guard(impl.cfg.device_id);
-    struct WindowCloseGuard {
-        Impl& impl;
-        bool committed = false;
-        ~WindowCloseGuard() noexcept {
-            if (!committed && impl.bell_mapped) {
-                std::atomic_ref<uint32_t>(impl.bell_host()->abort)
-                    .store(1u, std::memory_order_release);
-                std::atomic_thread_fence(std::memory_order_seq_cst);
-            }
-            impl.window_active.store(false, std::memory_order_release);
-        }
-    } close_guard{impl};
+    Impl::WindowCloseGuard close_guard{impl};
 
     if (impl.log_in_flight) {
         cuda::sync_download(impl.log_done_ev);
         impl.log_in_flight = false;
     }
-    close_guard.committed = true;
-    impl.window_active.store(false, std::memory_order_release);
+    close_guard.commit();
     impl.check_server_error();
 
     const int rows = std::clamp(accepted_rows, 0, impl.cfg.max_decode_rows);
@@ -1959,26 +1962,14 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
 
     cuda::DeviceGuard dev_guard(impl.cfg.device_id);
     {
-        struct PrefillDrainGuard {
-            Impl& impl;
-            bool committed = false;
-            ~PrefillDrainGuard() noexcept {
-                if (!committed && impl.bell_mapped) {
-                    std::atomic_ref<uint32_t>(impl.bell_host()->abort)
-                        .store(1u, std::memory_order_release);
-                    std::atomic_thread_fence(std::memory_order_seq_cst);
-                }
-                impl.window_active.store(false, std::memory_order_release);
-            }
-        } drain_guard{impl};
+        Impl::WindowCloseGuard drain_guard{impl};
         if (impl.log_in_flight) {
             cuda::sync_download(impl.log_done_ev);
             impl.log_in_flight = false;
         }
         cuda::sync_setup(impl.copy_stream.get());
         if (compute_stream != nullptr) cuda::sync_setup(compute_stream);
-        drain_guard.committed = true;
-        impl.window_active.store(false, std::memory_order_release);
+        drain_guard.commit();
     }
     impl.wait_server_idle();
 
@@ -2259,26 +2250,14 @@ void SpillMoe::fence_lending() {
     impl_->check_server_error();
     if (impl_->window_active.load(std::memory_order_acquire)) {
         cuda::DeviceGuard dev_guard(impl_->cfg.device_id);
-        struct CloseGuard {
-            Impl& impl;
-            bool ok = false;
-            ~CloseGuard() noexcept {
-                if (!ok && impl.bell_mapped) {
-                    std::atomic_ref<uint32_t>(impl.bell_host()->abort)
-                        .store(1u, std::memory_order_release);
-                    std::atomic_thread_fence(std::memory_order_seq_cst);
-                }
-                impl.window_active.store(false, std::memory_order_release);
-            }
-        } guard{*impl_};
+        Impl::WindowCloseGuard guard{*impl_};
         if (impl_->log_in_flight) {
             cuda::sync_download(impl_->log_done_ev);
             impl_->log_in_flight = false;
         } else if (impl_->bound_compute_stream != nullptr) {
             cuda::sync_setup(impl_->bound_compute_stream);
         }
-        guard.ok = true;
-        impl_->window_active.store(false, std::memory_order_release);
+        guard.commit();
     }
     impl_->wait_server_idle();
     cuda::DeviceGuard dev_guard(impl_->cfg.device_id);
