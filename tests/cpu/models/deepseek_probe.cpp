@@ -665,7 +665,7 @@ void test_yarn_mscale_hf_and_gguf_parity() {
         test::TempDir gtmp("seppia_ds_yarn_gguf");
         const fs::path gpath = gtmp.child("yarn.gguf");
         test::GgufWriter w;
-        w.header(3, 1);
+        w.header(0, 3);
         w.kv_str("general.architecture", "deepseek41");
         w.kv_f32("deepseek41.rope.scaling.factor", 16.0f);
         w.kv_f32("deepseek41.rope.scaling.yarn_log_multiplier", 0.1f);
