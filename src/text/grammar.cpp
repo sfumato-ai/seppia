@@ -24,6 +24,16 @@
 #include <vector>
 
 namespace seppia::text {
+namespace detail {
+
+struct BacktickToken {
+    int32_t id = 0;
+    uint8_t leading_ticks = 0;
+    bool all_ticks = false;
+};
+
+}  // namespace detail
+
 namespace {
 
 constexpr int64_t k_grammar_cache_max_bytes = int64_t{256} << 20;
@@ -583,7 +593,7 @@ struct ConstraintConfig {
     std::optional<int32_t> soft_stop_token;
     std::vector<int32_t> hard_stop_ids;
     std::vector<int32_t> ws_token_ids;
-    std::vector<int32_t> bt_token_ids;
+    std::vector<detail::BacktickToken> bt_tokens;
     std::optional<std::vector<int>> override_stop_tokens;
     bool force_hard_stop_after_soft = true;
     bool loop_after_soft_stop = false;
@@ -617,7 +627,7 @@ class GrammarConstraint final : public TokenConstraint {
           soft_stop_token_(cfg.soft_stop_token),
           hard_stop_ids_(std::move(cfg.hard_stop_ids)),
           ws_token_ids_(std::move(cfg.ws_token_ids)),
-          bt_token_ids_(std::move(cfg.bt_token_ids)),
+          bt_tokens_(std::move(cfg.bt_tokens)),
           force_hard_stop_after_soft_(cfg.force_hard_stop_after_soft),
           loop_after_soft_stop_(cfg.loop_after_soft_stop),
           reset_to_dormant_after_soft_(cfg.reset_to_dormant_after_soft),
@@ -690,7 +700,9 @@ class GrammarConstraint final : public TokenConstraint {
             return true;
         }
         if (phase_ == Phase::probing_think_close) {
-            if (!prefix_tokens_.empty()) {
+            if (probe_consumed_tick_) {
+                std::memset(dst_words, 0, static_cast<std::size_t>(word_count) * sizeof(uint32_t));
+            } else if (!prefix_tokens_.empty()) {
                 std::memset(dst_words, 0, static_cast<std::size_t>(word_count) * sizeof(uint32_t));
                 add_allowed_token(dst_words, word_count, prefix_tokens_[0]);
                 if (allow_ws_before_prefix_) {
@@ -704,8 +716,11 @@ class GrammarConstraint final : public TokenConstraint {
             } else {
                 std::memset(dst_words, 0, static_cast<std::size_t>(word_count) * sizeof(uint32_t));
             }
-            for (const int32_t bt_id : bt_token_ids_) {
-                add_allowed_token(dst_words, word_count, bt_id);
+            for (const detail::BacktickToken bt : bt_tokens_) {
+                if (bt.leading_ticks == probe_ticks_remaining_ ||
+                    (bt.all_ticks && bt.leading_ticks < probe_ticks_remaining_)) {
+                    add_allowed_token(dst_words, word_count, bt.id);
+                }
             }
             return true;
         }
@@ -801,37 +816,43 @@ class GrammarConstraint final : public TokenConstraint {
         if (phase_ == Phase::probing_think_close) {
             const detail::ThinkBacktickState prev_bt = think_bt_;
             const uint8_t prev_probe = probe_ticks_remaining_;
-            if (tokenizer_ != nullptr && !tokenizer_->is_special(token)) {
+            const bool prev_consumed = probe_consumed_tick_;
+            if (tokenizer_ != nullptr && !tokenizer_->is_special(token) &&
+                !tokenizer_->is_added(token)) {
                 const std::string_view bytes = tokenizer_->token_bytes_view(token);
                 std::size_t ticks = 0;
                 while (ticks < bytes.size() && bytes[ticks] == '`') ++ticks;
-                if (ticks > 0u) {
-                    if (ticks >= prev_probe) {
-                        history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_,
-                                                false, in_think_, -1, prev_bt,
-                                                ws_before_prefix_count_, prev_probe});
-                        think_bt_.advance(tokenizer_->token_bytes_view(think_close_token_));
-                        think_bt_.advance(bytes);
-                        probe_ticks_remaining_ = 0;
-                        phase_ = Phase::dormant;
-                        return true;
-                    }
-                    if (bytes.size() == ticks) {
-                        history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_,
-                                                false, in_think_, -1, prev_bt,
-                                                ws_before_prefix_count_, prev_probe});
-                        probe_ticks_remaining_ = static_cast<uint8_t>(prev_probe - ticks);
-                        return true;
-                    }
+                if (ticks == static_cast<std::size_t>(prev_probe)) {
+                    history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_,
+                                            false, in_think_, -1, prev_bt,
+                                            ws_before_prefix_count_, prev_probe, prev_consumed});
+                    think_bt_.advance(bytes);
+                    probe_ticks_remaining_ = 0;
+                    probe_consumed_tick_ = false;
+                    phase_ = Phase::dormant;
+                    return true;
+                }
+                if (ticks > 0u && bytes.size() == ticks &&
+                    ticks < static_cast<std::size_t>(prev_probe)) {
+                    history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_,
+                                            false, in_think_, -1, prev_bt,
+                                            ws_before_prefix_count_, prev_probe, prev_consumed});
+                    think_bt_.advance(bytes);
+                    probe_ticks_remaining_ = static_cast<uint8_t>(prev_probe - ticks);
+                    probe_consumed_tick_ = true;
+                    return true;
                 }
             }
+            if (probe_consumed_tick_) return false;
             if (!prefix_tokens_.empty()) {
-                if (allow_ws_before_prefix_ && contains_token(ws_token_ids_, token)) {
+                if (allow_ws_before_prefix_ &&
+                    std::binary_search(ws_token_ids_.begin(), ws_token_ids_.end(), token)) {
                     history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_,
                                             false, in_think_, -1, prev_bt, ws_before_prefix_count_,
-                                            prev_probe});
+                                            prev_probe, prev_consumed});
                     think_bt_.reset();
                     probe_ticks_remaining_ = 0;
+                    probe_consumed_tick_ = false;
                     prefix_pos_ = 0;
                     ws_before_prefix_count_ = 1;
                     phase_ = Phase::forcing_prefix;
@@ -840,9 +861,10 @@ class GrammarConstraint final : public TokenConstraint {
                 if (token != prefix_tokens_[0]) return false;
                 history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_, false,
                                         in_think_, -1, prev_bt, ws_before_prefix_count_,
-                                        prev_probe});
+                                        prev_probe, prev_consumed});
                 think_bt_.reset();
                 probe_ticks_remaining_ = 0;
+                probe_consumed_tick_ = false;
                 ws_before_prefix_count_ = 0;
                 prefix_pos_ = 1;
                 phase_ = prefix_pos_ >= prefix_tokens_.size() ? Phase::active
@@ -864,9 +886,10 @@ class GrammarConstraint final : public TokenConstraint {
             }
             history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_, true,
                                     in_think_, snap_idx, prev_bt, ws_before_prefix_count_,
-                                    prev_probe});
+                                    prev_probe, prev_consumed});
             think_bt_.reset();
             probe_ticks_remaining_ = 0;
+            probe_consumed_tick_ = false;
             ws_before_prefix_count_ = 0;
             if (matcher_.IsTerminated()) {
                 on_matcher_terminated(token);
@@ -932,9 +955,12 @@ class GrammarConstraint final : public TokenConstraint {
                     if (open_ticks > 0u) {
                         history_.push_back(Step{Phase::dormant, prefix_pos_, trigger_pos_,
                                                 alt_trigger_pos_, false, in_think_, -1, prev_bt,
-                                                ws_before_prefix_count_, probe_ticks_remaining_});
+                                                ws_before_prefix_count_, probe_ticks_remaining_,
+                                                probe_consumed_tick_});
+                        think_bt_.advance(tokenizer_->token_bytes_view(think_close_token_));
                         phase_ = Phase::probing_think_close;
                         probe_ticks_remaining_ = open_ticks;
+                        probe_consumed_tick_ = false;
                         return true;
                     }
                 }
@@ -1062,6 +1088,7 @@ class GrammarConstraint final : public TokenConstraint {
             think_bt_ = s.prev_think_bt;
             ws_before_prefix_count_ = s.prev_ws_before_prefix_count;
             probe_ticks_remaining_ = s.prev_probe_ticks_remaining;
+            probe_consumed_tick_ = s.prev_probe_consumed_tick;
         }
         history_.resize(static_cast<std::size_t>(mark));
     }
@@ -1091,6 +1118,7 @@ class GrammarConstraint final : public TokenConstraint {
         detail::ThinkBacktickState prev_think_bt{};
         int prev_ws_before_prefix_count = 0;
         uint8_t prev_probe_ticks_remaining = 0;
+        bool prev_probe_consumed_tick = false;
     };
 
     void on_matcher_terminated(int32_t token) noexcept {
@@ -1123,7 +1151,7 @@ class GrammarConstraint final : public TokenConstraint {
     std::optional<int32_t> soft_stop_token_;
     std::vector<int32_t> hard_stop_ids_;
     std::vector<int32_t> ws_token_ids_;
-    std::vector<int32_t> bt_token_ids_;
+    std::vector<detail::BacktickToken> bt_tokens_;
     bool force_hard_stop_after_soft_ = true;
     bool loop_after_soft_stop_ = false;
     bool reset_to_dormant_after_soft_ = false;
@@ -1140,6 +1168,7 @@ class GrammarConstraint final : public TokenConstraint {
     detail::ThinkBacktickState think_bt_{};
     int ws_before_prefix_count_ = 0;
     uint8_t probe_ticks_remaining_ = 0;
+    bool probe_consumed_tick_ = false;
     std::vector<Step> history_;
     std::vector<xgrammar::GrammarMatcher> snapshots_;
 };
@@ -2616,7 +2645,7 @@ struct GrammarEngine::Impl {
     std::optional<xgrammar::TokenizerInfo> tokenizer_info;
     std::optional<xgrammar::Grammar> leading_ws;
     std::vector<int32_t> ws_token_ids;
-    std::vector<int32_t> bt_token_ids;
+    std::vector<detail::BacktickToken> bt_tokens;
     std::array<CompilerShard, k_compiler_shards> shards;
 };
 
@@ -2647,7 +2676,7 @@ void GrammarEngine::ensure_initialized() {
 
         std::vector<std::string> encoded_vocab;
         std::vector<int32_t> local_ws_tokens;
-        std::vector<int32_t> local_bt_tokens;
+        std::vector<detail::BacktickToken> local_bt_tokens;
         encoded_vocab.reserve(static_cast<std::size_t>(vocab_size));
         for (int32_t id = 0; id < vocab_size; ++id) {
             if ((tok.is_special(id) || tok.is_added(id)) && !contains_token(xgrammar_stops, id)) {
@@ -2657,7 +2686,14 @@ void GrammarEngine::ensure_initialized() {
                 encoded_vocab.emplace_back(bytes.data(), bytes.size());
                 if (!tok.is_special(id) && !tok.is_added(id)) {
                     if (is_ascii_whitespace_only(bytes)) local_ws_tokens.push_back(id);
-                    if (!bytes.empty() && bytes.front() == '`') local_bt_tokens.push_back(id);
+                    if (!bytes.empty() && bytes.front() == '`') {
+                        std::size_t ticks = 0;
+                        while (ticks < bytes.size() && bytes[ticks] == '`') ++ticks;
+                        if (ticks <= 2u) {
+                            local_bt_tokens.push_back(detail::BacktickToken{
+                                id, static_cast<uint8_t>(ticks), ticks == bytes.size()});
+                        }
+                    }
                 }
             }
         }
@@ -2678,7 +2714,7 @@ void GrammarEngine::ensure_initialized() {
         impl_->tokenizer_info.emplace(std::move(local_tok));
         impl_->leading_ws.emplace(std::move(local_ws));
         impl_->ws_token_ids = std::move(local_ws_tokens);
-        impl_->bt_token_ids = std::move(local_bt_tokens);
+        impl_->bt_tokens = std::move(local_bt_tokens);
         for (int s = 0; s < k_compiler_shards; ++s) {
             impl_->shards[static_cast<std::size_t>(s)].compiler =
                 std::move(local_compilers[static_cast<std::size_t>(s)]);
@@ -2978,7 +3014,7 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_tool_constraint(
     ConstraintConfig cfg{};
     cfg.vocab_size = vocab_size;
     cfg.hard_stop_ids = spec.hard_stop_ids;
-    cfg.bt_token_ids = impl_->bt_token_ids;
+    cfg.bt_tokens = impl_->bt_tokens;
     cfg.tokenizer = &fmt_.tokenizer();
 
     if (spec.tool_framing == ToolFraming::inline_xml) {
