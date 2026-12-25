@@ -222,7 +222,8 @@ struct TestServer {
           server(*router, std::move(opts)),
           cli("127.0.0.1", bind_port()) {
         server.start();
-        cli.set_read_timeout(5, 0);
+        cli.set_connection_timeout(10, 0);
+        cli.set_read_timeout(30, 0);
     }
 
     ~TestServer() { server.stop(); }

@@ -5,6 +5,7 @@
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/common/registry.h"
+#include "models/common/spec/window.h"
 #include "models/nemochonk/arch.h"
 #include "models/nemochonk/load_host.h"
 #include "models/nemochonk/names.h"
@@ -1574,6 +1575,77 @@ void test_sidecar_gguf_mtp_expert_tiering_ssot() {
     SEPPIA_TEST_EQ(slots_q8.mtp_vram_slots, -1);
 }
 
+void test_mtp_ring_ctx_and_slot_caps_pro6000_geometry() {
+    constexpr int k_page_tokens = kernels::attn::k_kv_page_tokens;
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    constexpr std::size_t k_pro6000_vram = 96u * k_gib;
+
+    for (const int hidden : {3072, 4096}) {
+        ModelConfig cfg{};
+        cfg.hidden = hidden;
+        cfg.kv_heads = nc::k_kv_heads;
+        cfg.head_dim = nc::k_head_dim;
+        cfg.indexer_head_dim = nc::k_idx_dim;
+        cfg.indexer_compress_ratio = nc::k_idx_compress;
+        const std::size_t pending_h_bytes = static_cast<std::size_t>(hidden) * sizeof(uint16_t);
+
+        for (const kv::Format fmt : {kv::Format::fp8, kv::Format::bf16}) {
+            const nc::KvLayerBytes page_lb = nc::single_layer_kv_bytes(fmt, k_page_tokens, cfg);
+            const std::size_t page_bytes = page_lb.sum();
+            SEPPIA_TEST_CHECK(page_bytes > 0);
+
+            for (const int fitted_ctx : {131072, 262144, 1048576}) {
+                for (const std::size_t usable_vram : {2u * k_gib, 8u * k_gib, 32u * k_gib}) {
+                    for (const int target : {1, 8, 16, 32, 64}) {
+                        const int target_extra =
+                            target > 1 ? (target - 1) : (models::k_mtp_max_batch_slots - 1);
+                        const models::MtpRingSizing ring = models::plan_mtp_ring_ctx(
+                            fitted_ctx, 64, k_page_tokens, page_bytes, usable_vram, k_pro6000_vram,
+                            target_extra, pending_h_bytes, sizeof(int32_t));
+                        const nc::KvLayerBytes kb0 =
+                            nc::single_layer_kv_bytes(fmt, ring.slot0_ctx_tokens, cfg);
+                        const nc::KvLayerBytes kbe =
+                            nc::single_layer_kv_bytes(fmt, ring.extra_slot_ctx_tokens, cfg);
+
+                        models::MtpSlotPoolSpec spec{};
+                        spec.max_slots = models::k_mtp_max_neural_slots;
+                        spec.min_slots = 2;
+                        spec.slot0_ctx_tokens = ring.slot0_ctx_tokens;
+                        spec.extra_slot_ctx_tokens = ring.extra_slot_ctx_tokens;
+                        spec.slot0_planes = models::MtpPlaneBytes{
+                            .k_bytes = kb0.k,
+                            .v_bytes = kb0.v,
+                            .aux_bytes = kb0.aux,
+                            .extra_plane_bytes = kb0.pool,
+                        };
+                        spec.extra_planes = models::MtpPlaneBytes{
+                            .k_bytes = kbe.k,
+                            .v_bytes = kbe.v,
+                            .aux_bytes = kbe.aux,
+                            .extra_plane_bytes = kbe.pool,
+                        };
+                        spec.pending_h_bytes = pending_h_bytes;
+                        spec.extra_vram_budget_bytes = ring.extra_vram_budget_bytes;
+                        spec.paged_kv = true;
+                        spec.kv_page_tokens = k_page_tokens;
+
+                        int planned_slots = 0;
+                        const draft::SlotCaps caps =
+                            models::plan_mtp_slot_caps(spec, target, usable_vram, planned_slots);
+                        SEPPIA_TEST_EQ(planned_slots, target);
+                        SEPPIA_TEST_EQ(caps.max_neural_slots, target);
+                        if (target > 1) {
+                            const std::size_t per_extra = models::mtp_extra_slot_bytes(spec);
+                            SEPPIA_TEST_CHECK(per_extra * static_cast<std::size_t>(target - 1) <=
+                                              spec.extra_vram_budget_bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1595,5 +1667,6 @@ int main() {
     test_prefill_chunk_ceiling_invariants();
     test_repack_cache_dir_skips_readonly_and_honors_qcache_off();
     test_sidecar_gguf_mtp_expert_tiering_ssot();
+    test_mtp_ring_ctx_and_slot_caps_pro6000_geometry();
     return 0;
 }

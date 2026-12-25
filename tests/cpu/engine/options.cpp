@@ -164,18 +164,18 @@ void test_env_parsing() {
     SEPPIA_TEST_EQ(opt.tier.min_park_tokens, 512);
     SEPPIA_TEST_CHECK(!opt.use_cuda_graphs && !opt.drafter.host_codebooks.has_value() && opt.drafter.has_dflash2_suffix);
 
-    for (const std::pair<const char*, std::optional<bool>> tc :
+    for (const auto& tc :
          {std::pair{"0", std::optional<bool>{false}}, {"1", std::optional<bool>{true}}, {"auto", std::nullopt}}) {
         test::ScopedEnv g("SEPPIA_DFLASH2_HOST_CODEBOOKS", tc.first);
         Options base;
         base.drafter.host_codebooks = true;
         SEPPIA_TEST_CHECK(options_from_env(base).drafter.host_codebooks == tc.second);
     }
-    for (const std::pair<const char*, bool> tc : {std::pair{"0", false}, {"1", true}}) {
+    for (const auto& tc : {std::pair{"0", false}, {"1", true}}) {
         test::ScopedEnv g("SEPPIA_DFLASH2_SUFFIX", tc.first);
         SEPPIA_TEST_EQ(options_from_env().drafter.has_dflash2_suffix, tc.second);
     }
-    for (const std::pair<const char*, const char*> bad : {
+    for (const auto& bad : {
              std::pair{"SEPPIA_DFLASH2_HOST_CODEBOOKS", "bogus"},
              {"SEPPIA_DFLASH2_SUFFIX", "bogus"},
              {"SEPPIA_PROFILE", "bogus"},
@@ -581,7 +581,7 @@ void test_warm_prefix() {
 void test_vram_budget_and_moe_host() {
     constexpr std::size_t k_mib = std::size_t{1} << 20;
     constexpr std::size_t k_gib = std::size_t{1} << 30;
-    for (const std::pair<const char*, std::size_t> tc : {
+    for (const auto& tc : {
              std::pair{"auto", std::size_t{0}}, {"off", std::size_t{0}}, {"0", std::size_t{0}},
              {"8gb", 8 * k_gib}, {"12gb", 12 * k_gib}, {"16GiB", 16 * k_gib},
              {"24gb", 24 * k_gib}, {"12288mb", 12288 * k_mib},
@@ -593,13 +593,13 @@ void test_vram_budget_and_moe_host() {
     }
 
     SEPPIA_TEST_CHECK(!parse_moe_host("--moe-host-mb", "auto").has_value());
-    for (const std::pair<const char*, std::size_t> tc : {
+    for (const auto& tc : {
              std::pair{"off", std::size_t{0}}, {"0", std::size_t{0}}, {"4096", 4096 * k_mib}, {"6gb", 6 * k_gib}}) {
         SEPPIA_TEST_EQ(parse_moe_host("--moe-host-mb", tc.first).value(), tc.second);
     }
     SEPPIA_TEST_THROWS((void)parse_moe_host("--moe-host-mb", "bogus"), std::invalid_argument);
 
-    for (const std::pair<const char*, std::size_t> tc : {
+    for (const auto& tc : {
              std::pair{"0", std::size_t{0}}, {"512", 512 * k_mib}, {"2048", 2048 * k_mib},
              {"1gb", 1 * k_gib}}) {
         SEPPIA_TEST_EQ(parse_vram_reserve("--vram-reserve-mib", tc.first), tc.second);
@@ -1239,7 +1239,7 @@ void test_control_vector_cli_and_env() {
     }
     SEPPIA_TEST_THROWS(parse_control_vector_item("--control-vector-scaled", "/tmp/v.gguf", true), std::invalid_argument);
 
-    for (const std::tuple<const char*, int, int> tc : {std::tuple{"5:30", 5, 30}, {"-1:-1", -1, -1}}) {
+    for (const auto& tc : {std::tuple{"5:30", 5, 30}, {"-1:-1", -1, -1}}) {
         const auto [s, e] = parse_control_layer_range("--control-vector-layer-range", std::get<0>(tc));
         SEPPIA_TEST_EQ(s, std::get<1>(tc));
         SEPPIA_TEST_EQ(e, std::get<2>(tc));
@@ -1279,7 +1279,7 @@ void test_control_vector_cli_and_env() {
 }
 
 void test_ple_io_and_cache_cli_and_env() {
-    for (const std::pair<const char*, PleIoPreference> tc : {
+    for (const auto& tc : {
              std::pair{"auto", PleIoPreference::auto_pick}, {"DIRECT", PleIoPreference::direct},
              {"mmap", PleIoPreference::mmap}, {"ram", PleIoPreference::ram}}) {
         SEPPIA_TEST_CHECK(parse_ple_io("--ple-io", tc.first) == tc.second);
@@ -1288,7 +1288,7 @@ void test_ple_io_and_cache_cli_and_env() {
         SEPPIA_TEST_THROWS(parse_ple_io("--ple-io", bad), std::invalid_argument);
     }
     SEPPIA_TEST_CHECK(!parse_ple_cache("--ple-cache", "auto").has_value());
-    for (const std::pair<const char*, std::size_t> tc : {
+    for (const auto& tc : {
              std::pair{"off", std::size_t{0}}, {"none", std::size_t{0}}, {"0", std::size_t{0}},
              {"512", std::size_t{512} << 20}, {"512mb", std::size_t{512} << 20},
              {"1gb", std::size_t{1} << 30}, {"2gb", std::size_t{2} << 30}}) {

@@ -318,7 +318,7 @@ void run_cublaslt_sweep(const GpuContext& ctx, Rng& rng, bool fast) {
                         ctx.paths.prefill_gemm, ctx.facts.sms);
         ctx.sync();
         const double tol = s.y_f32 ? 0.02 : 0.03;
-        for (const std::pair<int, int> pos : {std::pair{0, 0}, std::pair{s.m - 1, s.n - 1}}) {
+        for (const auto& pos : {std::pair{0, 0}, std::pair{s.m - 1, s.n - 1}}) {
             const float got_v = read_y_elem(s.y_f32, static_cast<std::size_t>(pos.first) * s.n + pos.second);
             double ref_v = 0.0;
             const std::size_t x_off = static_cast<std::size_t>(pos.first) * s.k;
@@ -362,7 +362,7 @@ void run_cublaslt_sweep(const GpuContext& ctx, Rng& rng, bool fast) {
                                            ctx.stream.get(), ctx.paths.prefill_gemm, ctx.facts.sms);
             SEPPIA_TEST_CHECK(ok);
             ctx.sync();
-            for (const std::pair<int, int> pos : {std::pair{0, 0}, std::pair{s.m - 1, s.n - 1}}) {
+            for (const auto& pos : {std::pair{0, 0}, std::pair{s.m - 1, s.n - 1}}) {
                 const float got_v = read_y_elem(false, static_cast<std::size_t>(pos.first) * s.n + pos.second);
                 double ref_v = 0.0;
                 const std::size_t x_off = static_cast<std::size_t>(pos.first) * s.k;
@@ -396,7 +396,7 @@ void run_cublaslt_sweep(const GpuContext& ctx, Rng& rng, bool fast) {
                                             ctx.paths.prefill_gemm, ctx.facts.sms);
             SEPPIA_TEST_CHECK(ok);
             ctx.sync();
-            for (const std::pair<int, int> pos : {std::pair{0, 0}, std::pair{s.m - 1, s.n - 1}}) {
+            for (const auto& pos : {std::pair{0, 0}, std::pair{s.m - 1, s.n - 1}}) {
                 int32_t sample_i32 = 0;
                 const std::size_t y_idx = static_cast<std::size_t>(pos.first) * s.n + pos.second;
                 CUDA_CHECK(cudaMemcpy(&sample_i32, y_i32.get() + y_idx, sizeof(int32_t),

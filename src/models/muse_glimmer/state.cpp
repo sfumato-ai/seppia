@@ -423,12 +423,9 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
         const std::size_t btok_off = model::bump_offset(mb, k_max_step_rows * sizeof(int32_t));
         const std::size_t btree_off =
             model::bump_offset(mb, kernels::k_max_batch_tree_slots * sizeof(kernels::TreeSpec));
-        const int bl_rows =
-            st.max_slots > 1
-                ? static_cast<int>(pick_step_row_bucket(
-                      std::clamp(std::max({st.max_slots, max_verify_rows, k_max_decode_m}),
-                                 k_max_decode_m, k_max_spec_verify_rows)))
-                : k_max_decode_m;
+        const int bl_rows = static_cast<int>(pick_step_row_bucket(
+            std::clamp(std::max({st.max_slots, max_verify_rows, k_max_decode_m}),
+                       k_max_decode_m, k_max_spec_verify_rows)));
         const std::size_t blog_off = model::bump_offset(
             mb, static_cast<std::size_t>(bl_rows) * static_cast<std::size_t>(model_.vocab_size) *
                     sizeof(float));

@@ -61,7 +61,22 @@ void validate_bound_pool(const models::ModelRuntime& runtime, const draft::Draft
         bound.max_spec_verify_rows < pool.max_spec_verify_rows ||
         draft.max_neural_slots < pool.neural_slots || draft.max_suffix_slots < pool.suffix_slots ||
         (chunk && chunk < pool.prefill_chunk_tokens)) {
-        throw std::logic_error("bound capacity differs from selected pool");
+        throw std::logic_error(
+            "bound capacity differs from selected pool: slots=" + std::to_string(bound.max_slots) +
+            "/" + std::to_string(pool.max_slots) +
+            " reserved_kv=" + std::to_string(bound.max_kv_pages) + "/" +
+            std::to_string(pool.reserved_kv_pages) +
+            " mapped_kv=" + std::to_string(bound.mapped_kv_pages) + "/" +
+            std::to_string(pool.initial_kv_pages) +
+            " ckpt=" + std::to_string(bound.checkpoint_slots) + "/" +
+            std::to_string(pool.checkpoint_slots) +
+            " verify_rows=" + std::to_string(bound.max_spec_verify_rows) + "/" +
+            std::to_string(pool.max_spec_verify_rows) +
+            " neural=" + std::to_string(draft.max_neural_slots) + "/" +
+            std::to_string(pool.neural_slots) +
+            " suffix=" + std::to_string(draft.max_suffix_slots) + "/" +
+            std::to_string(pool.suffix_slots) +
+            " chunk=" + std::to_string(chunk) + "/" + std::to_string(pool.prefill_chunk_tokens));
     }
 }
 

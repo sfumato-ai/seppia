@@ -401,11 +401,9 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         const std::size_t btok_off = model::bump_offset(mb, k_max_step_rows * sizeof(int32_t));
         const std::size_t bsl_off =
             model::bump_offset(mb, k_max_active_slots * sizeof(kernels::SlotInput));
-        const int bl_rows =
-            st.max_slots > 1
-                ? std::clamp(std::max({st.max_slots, max_verify_rows, k_max_decode_m}),
-                             k_max_decode_m, k_max_step_rows)
-                : k_max_decode_m;
+        const int bl_rows = static_cast<int>(pick_step_row_bucket(
+            std::clamp(std::max({st.max_slots, max_verify_rows, k_max_decode_m}),
+                       k_max_decode_m, k_max_step_rows)));
         const std::size_t blog_off = model::bump_offset(
             mb, static_cast<std::size_t>(bl_rows) * static_cast<std::size_t>(model_.vocab_size) *
                     sizeof(float));

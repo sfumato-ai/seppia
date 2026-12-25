@@ -735,11 +735,12 @@ MtpSlotPoolSpec MtpDrafter::make_pool_spec(int slot0_ctx, std::size_t usable_vra
     const std::size_t page_bytes =
         kb_page.k + kb_page.v + kb_page.aux +
         (weights_->has_indexer ? kb_page.pool : std::size_t{0});
+    const std::size_t pending_h_bytes = static_cast<std::size_t>(m.hidden) * sizeof(uint16_t);
     const int target_extra =
         requested_slots > 1 ? (requested_slots - 1) : (k_mtp_max_batch_slots - 1);
     const MtpRingSizing ring =
         plan_mtp_ring_ctx(slot0_ctx, 64, page_toks, page_bytes, usable_vram_bytes,
-                          rt_.facts().vram_bytes, target_extra);
+                          rt_.facts().vram_bytes, target_extra, pending_h_bytes, sizeof(int32_t));
     const KvLayerBytes kb0 = single_layer_kv_bytes(kv_fmt_, ring.slot0_ctx_tokens, m);
     const KvLayerBytes kbe = single_layer_kv_bytes(kv_fmt_, ring.extra_slot_ctx_tokens, m);
 
@@ -760,7 +761,7 @@ MtpSlotPoolSpec MtpDrafter::make_pool_spec(int slot0_ctx, std::size_t usable_vra
         .aux_bytes = kbe.aux,
         .extra_plane_bytes = weights_->has_indexer ? kbe.pool : std::size_t{0},
     };
-    spec.pending_h_bytes = static_cast<std::size_t>(m.hidden) * sizeof(uint16_t);
+    spec.pending_h_bytes = pending_h_bytes;
     spec.extra_vram_budget_bytes = ring.extra_vram_budget_bytes;
     spec.paged_kv = true;
     spec.kv_page_tokens = page_toks;

@@ -826,13 +826,13 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
 
     maximize(&PoolConfig::max_slots, active_cap);
     maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
-    if (prepare_only || !limits.auto_expand_slots) {
-        fit_verify_rows(max_verify_rows);
-        fit_draft_slots();
-        if (prepare_only) return pool;
-    } else {
-        fit_verify_rows(std::min(max_verify_rows, k_initial_auto_expand_verify_rows));
-        fit_draft_slots();
+    const int initial_verify_cap = limits.auto_expand_slots
+                                       ? std::min(max_verify_rows, k_initial_auto_expand_verify_rows)
+                                       : max_verify_rows;
+    fit_verify_rows(initial_verify_cap);
+    fit_draft_slots();
+    if (prepare_only) return pool;
+    if (limits.auto_expand_slots) {
         maximize(&PoolConfig::max_slots, std::min(max_slots, limits.recommended_max_slots));
         fit_draft_slots();
         fit_verify_rows(max_verify_rows);
@@ -1117,10 +1117,15 @@ struct PlannerState {
                 return false;
             }
             const int protected_slots = std::min(active_target, pool_candidate.max_slots);
+            const int protected_verify_rows =
+                (request.pool_limits && request.pool_limits->auto_expand_slots)
+                    ? std::min(pool_candidate.max_spec_verify_rows,
+                               k_initial_auto_expand_verify_rows)
+                    : pool_candidate.max_spec_verify_rows;
             choice.preference.protected_work = {pool_candidate.prefill_chunk_tokens,
                                                 protected_slots,
                                                 std::min(1, pool_candidate.checkpoint_slots),
-                                                pool_candidate.max_spec_verify_rows,
+                                                protected_verify_rows,
                                                 std::min(protected_slots, pool_candidate.neural_slots),
                                                 std::min(protected_slots, pool_candidate.suffix_slots),
                                                 pool_candidate.initial_kv_pages};

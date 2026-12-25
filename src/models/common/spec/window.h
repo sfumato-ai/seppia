@@ -93,7 +93,9 @@ constexpr MtpRingSizing plan_mtp_ring_ctx(int fitted_ctx_tokens, int min_ctx_tok
                                           int page_tokens, std::size_t bytes_per_page,
                                           std::size_t usable_vram_bytes,
                                           std::size_t total_vram_bytes,
-                                          int target_extra_slots = 15) noexcept {
+                                          int target_extra_slots = 15,
+                                          std::size_t fixed_extra_slot_bytes = 0,
+                                          std::size_t page_table_entry_bytes = 0) noexcept {
     const int eff_page = page_tokens > 0 ? page_tokens : 16;
     const int eff_min = math::align_up(std::max(min_ctx_tokens, eff_page), eff_page);
     const int eff_max = math::align_up(std::max(fitted_ctx_tokens, eff_min), eff_page);
@@ -120,7 +122,20 @@ constexpr MtpRingSizing plan_mtp_ring_ctx(int fitted_ctx_tokens, int min_ctx_tok
 
     const int eff_extra_slots = std::max(1, target_extra_slots);
     const std::size_t per_slot_budget = extra_budget / static_cast<std::size_t>(eff_extra_slots);
-    const std::size_t fit_extra = per_slot_budget / bytes_per_page;
+    const std::size_t fixed_aligned =
+        fixed_extra_slot_bytes > 0
+            ? math::align_up(fixed_extra_slot_bytes, k_mtp_pool_align_bytes)
+            : std::size_t{0};
+    const std::size_t block_table_bytes =
+        page_table_entry_bytes > 0
+            ? math::align_up(static_cast<std::size_t>(slot0_pages) * page_table_entry_bytes,
+                             k_mtp_pool_align_bytes)
+            : std::size_t{0};
+    const std::size_t plane_align_slack = 4u * k_mtp_pool_align_bytes;
+    const std::size_t per_slot_fixed = fixed_aligned + block_table_bytes + plane_align_slack;
+    const std::size_t per_slot_kv_budget =
+        (per_slot_budget > per_slot_fixed) ? (per_slot_budget - per_slot_fixed) : 0u;
+    const std::size_t fit_extra = per_slot_kv_budget / bytes_per_page;
     const int extra_pages = static_cast<int>(
         std::clamp<std::size_t>(fit_extra, static_cast<std::size_t>(min_pages),
                                 static_cast<std::size_t>(slot0_pages)));

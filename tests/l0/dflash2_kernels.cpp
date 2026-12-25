@@ -281,7 +281,7 @@ void test_selector_walk(GpuContext& ctx) {
                                               to_f64(succ_f), anchor, slots, top_k, rank, 30.0, 0.0, 0);
 
     std::vector<float> conf_t0;
-    for (const std::pair<float, float> tc : {std::pair{0.0f, 0.0f}, {0.7f, 0.0f}, {0.0f, 0.35f}}) {
+    for (const auto& tc : {std::pair{0.0f, 0.0f}, {0.7f, 0.0f}, {0.0f, 0.35f}}) {
         dflash2::kernels::selector_walk(cand_dev.get(), unary_dev.get(), bf16_c(h_dev), pred_bf16, succ_bf16,
                                         nullptr, anchor, nullptr, tc.first, slots, top_k, rank, 30.0f,
                                         out_toks.get(), out_cnt.get(), out_conf.get(), tc.second, ctx.stream.get());

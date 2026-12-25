@@ -76,11 +76,14 @@ MtpSlotPoolSpec MtpDrafter::make_pool_spec(int slot0_ctx, std::size_t usable_vra
         kernels::attn::gqa_k_bytes(kv_fmt_, page_toks, kv_heads, head_dim) +
         kernels::attn::gqa_v_bytes(kv_fmt_, page_toks, kv_heads, head_dim) +
         kernels::attn::gqa_aux_bytes(kv_fmt_, page_toks, kv_heads, head_dim);
+    const std::size_t pending_h_bytes =
+        static_cast<std::size_t>(rt_.config().hidden) * sizeof(uint16_t);
     const int target_extra =
         requested_slots > 1 ? (requested_slots - 1) : (k_mtp_max_batch_slots - 1);
     const MtpRingSizing ring =
         plan_mtp_ring_ctx(slot0_ctx, 16, page_toks, page_bytes, usable_vram_bytes,
-                          rt_.runtime_config().facts.vram_bytes, target_extra);
+                          rt_.runtime_config().facts.vram_bytes, target_extra, pending_h_bytes,
+                          sizeof(int32_t));
 
     MtpSlotPoolSpec spec{};
     spec.max_slots = k_mtp_max_neural_slots;
@@ -102,7 +105,7 @@ MtpSlotPoolSpec MtpDrafter::make_pool_spec(int slot0_ctx, std::size_t usable_vra
             kernels::attn::gqa_aux_bytes(kv_fmt_, ring.extra_slot_ctx_tokens, kv_heads, head_dim),
         .extra_plane_bytes = 0,
     };
-    spec.pending_h_bytes = static_cast<std::size_t>(rt_.config().hidden) * sizeof(uint16_t);
+    spec.pending_h_bytes = pending_h_bytes;
     spec.extra_vram_budget_bytes = ring.extra_vram_budget_bytes;
     spec.paged_kv = true;
     spec.kv_page_tokens = page_toks;

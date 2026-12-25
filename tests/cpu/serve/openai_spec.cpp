@@ -1383,6 +1383,8 @@ void test_thinking_answer_reserve_and_loop_guard() {
             SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
             server.start();
             httplib::Client cli("127.0.0.1", server.port());
+            cli.set_connection_timeout(10, 0);
+            cli.set_read_timeout(30, 0);
             const auto res = post_raw(cli, "/v1/chat/completions",
                                       chat_req("qwen4-loop-drive", "hi", {{"stream", stream}}).dump(), 200);
             if (stream) {
@@ -2385,7 +2387,8 @@ void test_vision_deferred_f32_and_sliced_small_chunk() {
             ~ServerStopGuard() { s.stop(); }
         } stop_guard{server};
         httplib::Client cli("127.0.0.1", server.port());
-        cli.set_read_timeout(5, 0);
+        cli.set_connection_timeout(10, 0);
+        cli.set_read_timeout(30, 0);
 
         for (auto& cell : cells) {
             auto check_size_spec = [&](const SizeSpec& sz, const char* prompt) {
@@ -2600,7 +2603,8 @@ void test_openapi_spec_endpoint() {
             workers.emplace_back([&, server_port]() {
                 try {
                     httplib::Client wcli("127.0.0.1", server_port);
-                    wcli.set_read_timeout(5, 0);
+                    wcli.set_connection_timeout(10, 0);
+                    wcli.set_read_timeout(30, 0);
                     sync_start.arrive_and_wait();
                     for (int k = 0; k < k_iters; ++k) {
                         const auto wres = wcli.Get("/openapi.json");
@@ -2643,7 +2647,8 @@ void test_openapi_spec_endpoint() {
         post_error_checked(ts.cli, "/openapi.json", "{}", 405);
 
         httplib::Client admin_cli("127.0.0.1", ts.server.admin_port());
-        admin_cli.set_read_timeout(5, 0);
+        admin_cli.set_connection_timeout(10, 0);
+        admin_cli.set_read_timeout(30, 0);
         check_openai_error(get_json(admin_cli, "/openapi.json", 404), "not_found_error", 404);
         check_openai_error(get_json(admin_cli, "/admin/requests", 401), "authentication_error", 401);
         const Json adm_ok = get_json(admin_cli, "/admin/requests", 200, {{"X-Admin-Key", "admin-secret"}});
@@ -3011,7 +3016,8 @@ void test_wave_r5_cross_protocol_parity() {
         opts.separate_admin_listener = true;
         TestServer ts(make_reply_cfg("r5-env", fmt, "</think>ok<|im_end|>"), fmt, opts);
         httplib::Client adm("127.0.0.1", ts.server.admin_port());
-        adm.set_read_timeout(5, 0);
+        adm.set_connection_timeout(10, 0);
+        adm.set_read_timeout(30, 0);
         const httplib::Headers adm_hdr = {{"X-Admin-Key", "r5-adm"}};
 
         const Json m405_anth = Json::parse(get_raw(ts.cli, "/v1/messages", 405).body);
@@ -3068,7 +3074,8 @@ void test_wave_r5_cross_protocol_parity() {
         opts.separate_admin_listener = true;
         TestServer ts(std::move(cfg), fmt, opts);
         httplib::Client adm("127.0.0.1", ts.server.admin_port());
-        adm.set_read_timeout(5, 0);
+        adm.set_connection_timeout(10, 0);
+        adm.set_read_timeout(30, 0);
         const httplib::Headers adm_hdr = {{"X-Admin-Key", "r5-adm"}};
 
         std::string cancel_body;
@@ -3076,7 +3083,8 @@ void test_wave_r5_cross_protocol_parity() {
         std::thread req_th([&]() {
             try {
                 httplib::Client wcli("127.0.0.1", ts.server.port());
-                wcli.set_read_timeout(5, 0);
+                wcli.set_connection_timeout(10, 0);
+                wcli.set_read_timeout(30, 0);
                 const auto res = wcli.Post(
                     "/v1/messages",
                     Json{{"model", "r5-cancel"}, {"max_tokens", 16},

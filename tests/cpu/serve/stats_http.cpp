@@ -845,7 +845,7 @@ void test_anthropic_messages_and_openai_responses() {
     SEPPIA_TEST_EQ(bad_m.at("type").get<std::string>(), "error");
     SEPPIA_TEST_EQ(bad_m.at("error").at("type").get<std::string>(), "invalid_request_error");
     SEPPIA_TEST_EQ(Json::parse(post_raw(ts.cli, "/v1/messages", "{not-json", 400).body).at("type").get<std::string>(), "error");
-    for (const std::pair<const char*, const char*> bad : {
+    for (const auto& bad : {
              std::pair{"/v1/responses", R"({"instructions":"hi"})"},
              {"/v1/responses", R"({"input":"hi","tools":[{"type":"unknown_tool"}]})"},
              {"/v1/responses", R"({"input":"hi","previous_response_id":"resp_1"})"},
