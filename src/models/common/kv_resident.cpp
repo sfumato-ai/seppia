@@ -141,8 +141,14 @@ void KvResident::release() noexcept {
 
 void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
     release();
-    try {
-        SEPPIA_CHECK(cfg.num_layers > 0, "kv_resident::init: num_layers must be positive");
+    struct Rollback {
+        KvResident* self = nullptr;
+        ~Rollback() noexcept {
+            if (self) self->release();
+        }
+    };
+    Rollback rollback{this};
+    SEPPIA_CHECK(cfg.num_layers > 0, "kv_resident::init: num_layers must be positive");
     SEPPIA_CHECK(cfg.max_pages > 0, "kv_resident::init: max_pages must be positive");
     SEPPIA_CHECK(cfg.resident_pages >= kernels::attn::k_kv_resident_min_pages_floor,
                  "kv_resident::init: resident_pages below minimum floor");
@@ -346,10 +352,7 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
                  "kv_resident::init: host slab address table mismatch");
     active_ = true;
     reset_maps(compute_stream);
-    } catch (...) {
-        release();
-        throw;
-    }
+    rollback.self = nullptr;
 }
 
 bool KvResident::uses_pinned_slabs() const noexcept {  // dead-wiring-ok: test-hook

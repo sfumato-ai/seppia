@@ -37,9 +37,9 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <windows.h>
 #include <dxgi1_4.h>
 #include <malloc.h>
-#include <windows.h>
 #else
 #include <sys/mman.h>
 #include <unistd.h>
@@ -856,7 +856,8 @@ CmaMemInfo parse_proc_meminfo_cma_bytes(std::string_view meminfo) noexcept {
         const std::string_view num =
             (sp == std::string_view::npos) ? trimmed : trimmed.substr(0, sp);
         if (const auto kib = parse_u64(num)) {
-            return *kib > k_max_kib ? std::numeric_limits<std::size_t>::max() : (*kib * 1024u);
+            return *kib > k_max_kib ? std::numeric_limits<std::size_t>::max()
+                                    : static_cast<std::size_t>(*kib) * std::size_t{1024};
         }
         return std::nullopt;
     };

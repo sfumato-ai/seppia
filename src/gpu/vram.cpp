@@ -49,7 +49,7 @@ DeviceSnapshot snapshot_device(int device_id, int primary_device_id, bool is_bla
     if (os::k_is_windows) {
         cudaDeviceProp prop{};
         CUDA_CHECK(cudaGetDeviceProperties(&prop, device_id));
-        if (os::k_is_windows && prop.luidDeviceNodeMask != 0) {
+        if (prop.luidDeviceNodeMask != 0) {
             static_assert(sizeof(prop.luid) == sizeof(snap.luid));
             std::memcpy(snap.luid.data(), prop.luid, sizeof(snap.luid));
             snap.luid_node_mask = static_cast<uint32_t>(prop.luidDeviceNodeMask);

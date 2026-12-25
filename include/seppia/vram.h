@@ -174,6 +174,7 @@ constexpr std::size_t probe_host_budget(
     const std::size_t pin_rem_bytes = sat_sub(pin_limit_bytes, pinned_bytes);
     const std::size_t avail_headroom_bytes =
         host_pin_headroom_bytes(mem.total_bytes, pin_headroom_bytes, is_wddm_host);
+    std::size_t cap_bytes = 0;
     if (is_windows) {
         constexpr std::size_t k_win_commit_cap_bytes = std::size_t{4352} << 20;
         const std::size_t commit_headroom_bytes =
@@ -181,14 +182,11 @@ constexpr std::size_t probe_host_budget(
         const std::size_t avail_cap_bytes =
             std::min(sat_sub(mem.available_bytes, avail_headroom_bytes),
                      sat_sub(mem.commit_available_bytes, commit_headroom_bytes));
-        std::size_t cap_bytes = std::min(avail_cap_bytes, pin_rem_bytes);
-        if (!has_pin_limit_override && platform_pin_budget_bytes.has_value()) {
-            cap_bytes = std::min(cap_bytes, *platform_pin_budget_bytes);
-        }
-        return cap_bytes;
+        cap_bytes = std::min(avail_cap_bytes, pin_rem_bytes);
+    } else {
+        cap_bytes =
+            std::min(pin_rem_bytes, sat_sub(mem.effective_available_bytes(), avail_headroom_bytes));
     }
-    std::size_t cap_bytes =
-        std::min(pin_rem_bytes, sat_sub(mem.effective_available_bytes(), avail_headroom_bytes));
     if (!has_pin_limit_override && platform_pin_budget_bytes.has_value()) {
         cap_bytes = std::min(cap_bytes, *platform_pin_budget_bytes);
     }

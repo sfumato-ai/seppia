@@ -296,15 +296,14 @@ class LiveEngine final : public Engine {
         tier::Settings tier_settings = resolved.options.tier;
         if (os::k_is_windows && !tier_settings.platform_pin_budget_bytes.has_value()) {
             cudaDeviceProp prop{};
-            if (cudaGetDeviceProperties(&prop, device_index_) == cudaSuccess &&
-                prop.luidDeviceNodeMask != 0) {
+            if (cudaGetDeviceProperties(&prop, device_index_) != cudaSuccess) {
+                (void)cudaGetLastError();
+            } else if (prop.luidDeviceNodeMask != 0) {
                 std::array<char, 8> luid{};
                 static_assert(sizeof(prop.luid) == sizeof(luid));
                 std::memcpy(luid.data(), prop.luid, sizeof(luid));
                 tier_settings.platform_pin_budget_bytes = os::windows_dxgi_non_local_budget_bytes(
                     luid, static_cast<uint32_t>(prop.luidDeviceNodeMask));
-            } else {
-                (void)cudaGetLastError();
             }
         }
         if (tier_settings.host_mode == tier::HostMode::auto_size) {
