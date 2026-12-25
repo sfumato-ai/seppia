@@ -192,6 +192,26 @@ constexpr int seal_boundary(int tokens) noexcept {
     return stage - k_seal_eff_tail_tokens;
 }
 
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr int seal_pack_block_begin(int tokens) noexcept {
+    constexpr int k_sink_blocks = k_seal_sink_tokens / k_seal_block_tokens;
+    const int b = seal_boundary(tokens) / k_seal_block_tokens;
+    return b > k_sink_blocks ? b : k_sink_blocks;
+}
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr int seal_pack_block_end(int tokens) noexcept {
+    constexpr int k_sink_blocks = k_seal_sink_tokens / k_seal_block_tokens;
+    const int boundary = seal_boundary(tokens);
+    const int delta_hi = tokens - k_seal_distance_tokens + k_seal_block_tokens - 1;
+    const int seal_hi = boundary > delta_hi ? boundary : delta_hi;
+    return seal_hi > k_seal_sink_tokens ? (seal_hi / k_seal_block_tokens) : k_sink_blocks;
+}
+
 constexpr std::size_t seal_sink_visit_bytes(
     const ModelConfig& cfg = ModelConfig::inkling2_mini()) noexcept {
     return static_cast<std::size_t>(cfg.kv_heads) * k_seal_sink_tokens *

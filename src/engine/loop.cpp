@@ -591,7 +591,8 @@ void Loop::ensure_sealkv_private_page(ActiveReq& ar) {
     if (!kv::is_sealed(runtime_.kv_format())) return;
     if (ar.seq_tokens < kv::k_seal_distance_tokens) return;
     const int page_tokens = kv_pool_.config().page_tokens;
-    const int logical_page = (ar.seq_tokens - kv::k_seal_distance_tokens) / page_tokens;
+    const int logical_page =
+        (kv::seal_pack_block_begin(ar.seq_tokens) * kv::k_seal_block_tokens) / page_tokens;
     const std::vector<int32_t> pages = kv_pool_.slot_pages(ar.slot_id);
     if (logical_page < 0 || logical_page >= static_cast<int>(pages.size())) return;
     const uint64_t evictions_before = kv_pool_.stats().evictions;

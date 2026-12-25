@@ -273,11 +273,8 @@ seal_step_slots_kernel(SealStepSlots args, int kv_base, uint32_t zero_opaque) {
         pdl_launch_dependents();
         return;
     }
-    constexpr int k_sink_blocks = k_seal_sink >> 4;
-    const int raw_old_b = kv::seal_boundary(s.seq_tokens) >> 4;
-    const int raw_new_b = kv::seal_boundary(s.seq_tokens + acc) >> 4;
-    const int old_b = raw_old_b > k_sink_blocks ? raw_old_b : k_sink_blocks;
-    const int new_b = raw_new_b > k_sink_blocks ? raw_new_b : k_sink_blocks;
+    const int old_b = kv::seal_pack_block_begin(s.seq_tokens);
+    const int new_b = kv::seal_pack_block_end(s.seq_tokens + acc);
     if (new_b <= old_b) {
         pdl_launch_dependents();
         return;
@@ -601,11 +598,8 @@ void pack_kv_paged_impl(const PackKvPaged& args, Stream stream) {
     const int64_t as = args.aux_page_stride_bytes > 0
                            ? args.aux_page_stride_bytes
                            : static_cast<int64_t>(kv::aux_bytes(args.format, k_pg_page));
-    constexpr int64_t k_sink_blocks = k_seal_sink >> 4;
-    const int64_t old_b =
-        std::max<int64_t>(k_sink_blocks, kv::seal_boundary(static_cast<int>(args.pos0)) >> 4);
-    const int64_t new_b = std::max<int64_t>(
-        k_sink_blocks, kv::seal_boundary(static_cast<int>(args.pos0 + args.tokens)) >> 4);
+    const int64_t old_b = kv::seal_pack_block_begin(static_cast<int>(args.pos0));
+    const int64_t new_b = kv::seal_pack_block_end(static_cast<int>(args.pos0 + args.tokens));
     const int n_blocks = new_b > old_b ? static_cast<int>(new_b - old_b) : 0;
     if (n_blocks > 0) {
         const int kb = (args.format == kv::Format::seal4 || args.format == kv::Format::seal42)

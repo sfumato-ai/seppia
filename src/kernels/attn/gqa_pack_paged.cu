@@ -783,11 +783,8 @@ gqa_seal_step_slots_kernel(GqaSealStepSlots args, int kv_base, uint32_t zero_opa
         return;
     }
 
-    constexpr int k_sink_blocks = k_seal_sink >> 4;
-    const int raw_old_b = kv::seal_boundary(s.seq_tokens) >> 4;
-    const int raw_new_b = kv::seal_boundary(s.seq_tokens + acc) >> 4;
-    const int old_b = raw_old_b > k_sink_blocks ? raw_old_b : k_sink_blocks;
-    const int new_b = raw_new_b > k_sink_blocks ? raw_new_b : k_sink_blocks;
+    const int old_b = kv::seal_pack_block_begin(s.seq_tokens);
+    const int new_b = kv::seal_pack_block_end(s.seq_tokens + acc);
     if (new_b <= old_b) {
         pdl_launch_dependents();
         return;
@@ -897,13 +894,9 @@ void run_gqa_pack_kv_paged_hd(const GqaPackKvPaged& args, int64_t ks, int64_t vs
     SEPPIA_CHECK(kv::is_sealed(args.format) && args.aux_cache && args.k_sink && args.v_sink &&
                      args.k_win && args.v_win,
                  "attn::gqa_pack_kv_paged: invalid sealed arguments");
-    constexpr int64_t k_sink_blocks = k_seal_sink >> 4;
-    const int64_t old_b =
-        std::max<int64_t>(k_sink_blocks, kv::seal_boundary(static_cast<int>(args.pos0)) >> 4);
+    const int64_t old_b = kv::seal_pack_block_begin(static_cast<int>(args.pos0));
     const int64_t n_end = args.pos0 + args.tokens;
-    const int64_t seal_hi = std::max<int64_t>(kv::seal_boundary(static_cast<int>(n_end)),
-                                              n_end - k_seal_delta + k_seal_blk - 1);
-    const int64_t new_b = std::max<int64_t>(k_sink_blocks, seal_hi >> 4);
+    const int64_t new_b = kv::seal_pack_block_end(static_cast<int>(n_end));
     const int n_blocks = new_b > old_b ? static_cast<int>(new_b - old_b) : 0;
 
     if (n_blocks > 0) {
