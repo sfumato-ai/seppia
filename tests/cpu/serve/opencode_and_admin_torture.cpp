@@ -731,7 +731,18 @@ void test_admin_sleep_wake_under_traffic() {
     SEPPIA_TEST_EQ(auto_wake_chat.at("choices").at(0).at("message").at("content").get<std::string>(),
                    std::string("wake_ok"));
 
-    const auto final_snap = router.find("sleep-m1");
+    auto final_snap = router.find("sleep-m1");
+    {
+        const auto wait_end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < wait_end) {
+            final_snap = router.find("sleep-m1");
+            if (final_snap.has_value() && final_snap->active_leases == 0 &&
+                final_snap->queue.running == 0 && final_snap->queue.waiting == 0) {
+                break;
+            }
+            std::this_thread::yield();
+        }
+    }
     SEPPIA_TEST_CHECK(final_snap.has_value());
     SEPPIA_TEST_CHECK(final_snap->state == serve::ModelState::ready);
     SEPPIA_TEST_EQ(final_snap->active_leases, 0);

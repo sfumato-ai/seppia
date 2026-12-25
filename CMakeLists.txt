@@ -1339,7 +1339,13 @@ if(SEPPIA_BUILD_TESTS)
   set_tests_properties(text_multiturn_chat_matrix text_tool_matrix release_matrix
                        models_footprint_conservation planner_properties placement_frontier
                        PROPERTIES TIMEOUT 360)
-  set_tests_properties(text_jinja_tokenizer_dos engine_loop PROPERTIES RUN_SERIAL TRUE)
+  set_tests_properties(elastic_vmm_invariants serve_openai_spec serve_tool_matrix
+                       PROPERTIES TIMEOUT 180)
+  set_tests_properties(text_jinja_tokenizer_dos engine_loop models_kv_pool
+                       scheduler_fairness_invariants mixed_prefill_decode_fairness
+                       serve_opencode_and_admin_torture serve_async_sse
+                       serve_openai_spec serve_tool_matrix
+                       PROPERTIES RUN_SERIAL TRUE)
 
   set_tests_properties(
     core_admission
