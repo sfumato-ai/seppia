@@ -280,6 +280,14 @@ void test_log_ring_buffer() {
 void test_family_table_and_chat_format() {
     const auto fams = models::families();
     SEPPIA_TEST_CHECK(fams.size() >= std::size_t{6});
+    int default_cfg_count = 0;
+    for (const models::Family& fam : fams) {
+        if (fam.default_config == nullptr) continue;
+        ++default_cfg_count;
+        const ModelConfig def_cfg = fam.default_config();
+        SEPPIA_TEST_CHECK(def_cfg.max_position_embeddings > 0);
+    }
+    SEPPIA_TEST_CHECK(default_cfg_count >= 6);
 
     const models::Family* ink = models::find_family(models::ArchFamily::inkling2);
     const models::Family* q4 = models::find_family(models::ArchFamily::qwen4);

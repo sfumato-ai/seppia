@@ -1779,7 +1779,7 @@ signal.pause()
             self.assertTrue(res["nsys_checked"])
             nsys_cmd = next(c for c in seen_cmds if any("profile_nsys.sh" in a for a in c))
             self.assertIn("--suite", nsys_cmd)
-            self.assertEqual(nsys_cmd[nsys_cmd.index("--suite") + 1], "chat")
+            self.assertEqual(nsys_cmd[nsys_cmd.index("--suite") + 1], "smoke")
 
     def test_c1_c2_forward_allow_fallback_notes_to_serve_identity(self) -> None:
         with tempfile.TemporaryDirectory(prefix="seppia_test_fwd_notes_") as tmp_s:

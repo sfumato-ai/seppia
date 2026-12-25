@@ -1524,9 +1524,8 @@ void NemochonkRuntime::emit_step_body(nn::Ctx& c, const StepGraphKey& key, int r
     if (key.head_kind == StepHeadKind::pruned_argmax && state_->pruned_unembed.ready &&
         rows <= kernels::head::pruned::k_max_batch_rows) {
         if (!c.is_measuring()) {
-            const auto h = state_->pruned_unembed.handle();
-            kernels::head::pruned::argmax(y_final.data, rows, h.weights, h.index,
-                                          state_->dev_argmax, h.ws, c.stream, nullptr, softcap);
+            state_->pruned_unembed.argmax_rows(y_final.data, rows, state_->dev_argmax, c.stream,
+                                               nullptr, softcap);
         }
         return;
     }
@@ -1534,10 +1533,9 @@ void NemochonkRuntime::emit_step_body(nn::Ctx& c, const StepGraphKey& key, int r
     if (key.head_kind == StepHeadKind::pruned_topk && state_->pruned_unembed.ready &&
         rows <= kernels::head::pruned::k_max_batch_rows) {
         if (!c.is_measuring()) {
-            const auto h = state_->pruned_unembed.handle();
-            kernels::head::pruned::topk(y_final.data, rows, k_graph_top_k, h.weights, h.index,
-                                        state_->dev_topk_ids, state_->dev_topk_vals, h.ws, c.stream,
-                                        nullptr, true);
+            state_->pruned_unembed.topk_rows(y_final.data, rows, k_graph_top_k,
+                                             state_->dev_topk_ids, state_->dev_topk_vals, c.stream,
+                                             nullptr, true);
         }
         return;
     }

@@ -19,7 +19,7 @@
 namespace seppia::tier {
 
 inline constexpr std::size_t k_host_chunk_min_bytes = std::size_t{64} << 20;
-inline constexpr std::size_t k_host_chunk_max_bytes = std::size_t{256} << 20;
+inline constexpr std::size_t k_host_chunk_max_bytes = std::size_t{64} << 20;
 
 constexpr std::size_t choose_host_chunk_bytes(std::size_t budget_bytes,
                                               std::size_t page_bytes) noexcept {

@@ -381,12 +381,11 @@ void MtpDrafter::emit_head(nn::Ctx& c, int rows, int step_idx,
         (!stochastic || top_k <= k_graph_top_k)) {
         if (!c.is_measuring()) {
             if (!stochastic) {
-                kernels::head::pruned::argmax(final_h.data, rows, pu.weights, pu.index, cand_ids,
-                                              pu.ws, c.stream, nullptr, 0.0f);
+                pu.argmax_rows(final_h.data, rows, cand_ids, c.stream, nullptr, 0.0f);
                 if (batched) emit_commit();
             } else {
-                kernels::head::pruned::topk(final_h.data, rows, top_k, pu.weights, pu.index,
-                                            cand_ids, cand_vals, pu.ws, c.stream, nullptr, false);
+                pu.topk_rows(final_h.data, rows, top_k, cand_ids, cand_vals, c.stream, nullptr,
+                             false);
                 emit_commit();
             }
         }

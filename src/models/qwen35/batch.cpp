@@ -366,7 +366,6 @@ BatchResult Qwen35Runtime::step_batch(const BatchRequest& req) {
         for (int b = 0; b < k_max_active_slots; ++b) in.draft_src_idx[b] = -1;
     }
 
-    if (state_->pending_gdn.solo_active) flush_pending_gdn_if_needed(stream);
     if (state_->pending_gdn.batch_active) {
         for (int pi = 0; pi < state_->pending_gdn.batch_bucket_slots; ++pi) {
             const auto piu = static_cast<std::size_t>(pi);
@@ -857,6 +856,73 @@ SpecStats Qwen35Runtime::run_spec_decode(
         }
         const SoloConstraintGate pre_gate = eval_solo_constraint_gate(
             constraint, remaining_gen_tokens, tree_m, k_min_wide_draft_tokens, k_cascade_bucket);
+        if (pre_gate.has_pending_forced) {
+            const int take = std::min({static_cast<int>(constraint->pending_forced_tokens().size()),
+                                       remaining_gen_tokens, remaining_ctx_tokens});
+            if (take > 0) {
+                flush_pending_gdn_if_needed(stream);
+                const PendingForcedStep pf = take_pending_forced_tokens(
+                    constraint, anchor, remaining_gen_tokens, remaining_ctx_tokens, stop_ids);
+                const int n_f = static_cast<int>(pf.emitted.size());
+                if (hook == nullptr || !hook->before_round) {
+                    ensure_unpaged_kv_pages(round_pos + n_f);
+                }
+                std::span<const int32_t> pages0{};
+                if (state_->batch_pool_initialized && !state_->host_block_tables.empty()) {
+                    pages0 = state_->host_block_tables[0];
+                }
+                const PrefillResult pr = prefill(
+                    PrefillRequest{.tokens = pf.feed,
+                                   .start_pos = round_pos,
+                                   .record_taps = need_taps,
+                                   .cancel = cancel,
+                                   .slot_id = 0,
+                                   .page_ids = pages0,
+                                   .total_seq_tokens = round_pos + n_f,
+                                   .wants_logits = false},
+                    &drafter);
+                if (pr.cancelled) {
+                    stats.drafter_synced = false;
+                    stats.finish = FinishReason::cancelled;
+                    break;
+                }
+                state_->sampler.commit_slot_tokens(0, pf.emitted, stream);
+                pos = round_pos + n_f;
+                anchor = pf.emitted.back();
+                stats.generated_tokens += n_f;
+                ++stats.rounds;
+                if (on_tokens && !on_tokens(pf.emitted)) {
+                    stats.drafter_synced = false;
+                    stats.finish = FinishReason::cancelled;
+                    break;
+                }
+                if (pf.hit_stop) {
+                    stats.finish = FinishReason::stop;
+                    break;
+                }
+                if (stats.generated_tokens >= max_new_tokens) {
+                    stats.finish = FinishReason::length;
+                    break;
+                }
+                if (pos >= state_->max_ctx) {
+                    stats.finish = FinishReason::ctx_limit;
+                    break;
+                }
+                if (hook != nullptr && hook->after_round && !hook->after_round(pos, pf.emitted)) {
+                    stats.drafter_synced = false;
+                    stats.finish = FinishReason::cancelled;
+                    break;
+                }
+                sync_tree_mode(supports_tree_verify &&
+                               !(constraint != nullptr && constraint->is_active()));
+                prop = drafter.propose(anchor, pos, sampling.temperature, next_draft_seed(),
+                                       stream);
+                queue_tree_meta(prop);
+                high_accept_streak = 0;
+                has_prev_sync_time = false;
+                continue;
+            }
+        }
         const WideVerifyPolicy wide_policy{
             .max_decode_m = k_max_decode_m,
             .min_wide_draft_tokens = k_min_wide_draft_tokens,

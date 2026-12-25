@@ -419,6 +419,7 @@ struct MemoryPlan {
     std::string host_kv_disable_reason;
     std::size_t runtime_pin_overhead_bytes = 0;
     SpillMode resolved_spill_mode = SpillMode::gpu;
+    bool spill_mode_explicit = false;
     bool has_spilled_experts = false;
     std::string spill_mode_fallback_reason;
     std::array<int, kv::k_format_count> max_startable_ctx_by_fmt{};

@@ -395,10 +395,9 @@ void MtpDrafter::emit_single_step(nn::Ctx& c, const int32_t* tok_dev,
     if (use_pruned_argmax && argmax_out != nullptr && rt_.state().pruned_unembed.ready &&
         lm_head_override == nullptr) {
         if (!c.is_measuring()) {
-            const auto h = rt_.state().pruned_unembed.handle();
-            kernels::head::pruned::argmax(h_final.data, rows, h.weights, h.index, argmax_out, h.ws,
-                                          c.stream, nullptr, arch.softmax_tanh_gating,
-                                          max_prob_out);
+            rt_.state().pruned_unembed.argmax_rows(h_final.data, rows, argmax_out, c.stream,
+                                                   nullptr, arch.softmax_tanh_gating,
+                                                   max_prob_out);
         }
         return;
     }
@@ -502,10 +501,9 @@ void MtpDrafter::emit_batch_head(nn::Ctx& c, int exec_slots, int step_idx,
     if (!stochastic && use_pruned_argmax && rt_.state().pruned_unembed.ready &&
         lm_head_override == nullptr && exec_slots <= kernels::head::pruned::k_max_batch_rows) {
         if (!c.is_measuring()) {
-            const auto h = rt_.state().pruned_unembed.handle();
-            kernels::head::pruned::argmax(h_final.data, exec_slots, h.weights, h.index,
-                                          cand_ids.data, h.ws, c.stream, nullptr,
-                                          arch.softmax_tanh_gating, nullptr, pruned_vocab_limit);
+            rt_.state().pruned_unembed.argmax_rows(h_final.data, exec_slots, cand_ids.data,
+                                                   c.stream, nullptr, arch.softmax_tanh_gating,
+                                                   nullptr, pruned_vocab_limit);
             emit_commit();
         }
         return;

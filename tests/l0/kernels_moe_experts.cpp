@@ -4522,10 +4522,8 @@ int main(int argc, char** argv) {
                 sh.act = act;
                 sh.act_clamp = (act == moe::MoeAct::squared_relu_tanh) ? 16.0f : 0.0f;
                 moe::LaunchPolicy p = pol;
-                if (force_int8) {
-                    p.has_fp8 = false;
-                    p.block_scaled_mma = false;
-                }
+                p.block_scaled_mma = false;
+                if (force_int8) p.has_fp8 = false;
                 const int tokens = 24;
                 const auto kind_up =
                     nn::pick_moe_prefill_gemm(fmt, layout, true, tokens, p, sh, false);

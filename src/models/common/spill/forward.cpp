@@ -1385,6 +1385,79 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
 
     for (SpillMoeLayerDesc& d : impl.cfg.layers) normalize_layer_desc(d);
 
+    std::size_t total_host_expert_bytes = 0;
+    for (const SpillMoeLayerDesc& d : impl.cfg.layers) {
+        SEPPIA_CHECK(d.shape.experts > 0 && d.shape.top_k > 0 && d.shape.hidden > 0 &&
+                         d.shape.inter > 0,
+                     "SpillMoe::create: invalid MoE shape");
+        SEPPIA_CHECK(d.vram_slots > 0 && d.vram_slots < d.shape.experts,
+                     "SpillMoe::create: vram_slots must be in (0, experts)");
+        const int minimum = std::min(d.vram_slots, d.shape.top_k);
+        SEPPIA_CHECK(!d.initial_slots ||
+                         (d.initial_slots >= minimum && d.initial_slots <= d.vram_slots),
+                     "SpillMoe::create: invalid protected slot count");
+        SEPPIA_CHECK(std::isfinite(d.slot_weight) && d.slot_weight > 0.0f,
+                     "SpillMoe::create: slot_weight must be positive finite");
+        validate_expert_planes(d.host_experts, d.shape, d.plane_strides, true);
+        impl.max_hidden = std::max(impl.max_hidden, d.shape.hidden);
+        impl.max_inter = std::max(impl.max_inter, d.shape.inter);
+        impl.max_top_k = std::max(impl.max_top_k, d.shape.top_k);
+        impl.max_experts = std::max(impl.max_experts, d.shape.experts);
+        const std::size_t layer_slab = sum_plane_strides(d.plane_strides);
+        total_host_expert_bytes =
+            checked::add(total_host_expert_bytes, checked::mul(d.shape.experts, layer_slab));
+    }
+
+    const os::CpuTopology topo = os::probe_cpu_topology();
+    char pci_buf[32]{};
+    const bool has_pci =
+        (cudaDeviceGetPCIBusId(pci_buf, static_cast<int>(sizeof(pci_buf)), cfg.device_id) ==
+         cudaSuccess);
+    if (!has_pci) (void)cudaGetLastError();
+    const int gpu_numa = has_pci ? os::pci_device_numa_node(pci_buf) : -1;
+    const std::size_t gpu_numa_free =
+        gpu_numa >= 0 ? os::numa_node_free_bytes(gpu_numa) : std::size_t{0};
+    const bool gpu_numa_ok = gpu_numa >= 0 ? os::is_numa_node_allowed(gpu_numa) : false;
+    const ExpertPoolPlan plan =
+        plan_expert_pool(topo, gpu_numa, total_host_expert_bytes, gpu_numa_free, gpu_numa_ok);
+    impl.pool = std::make_unique<ExpertPool>(plan, impl.max_hidden, impl.max_inter,
+                                             cfg.max_decode_rows, impl.max_top_k);
+
+    const HostComputeProbe host_probe = probe_host_compute(impl.pool->worker_count());
+    const double pcie_gbps = probe_pcie_h2d_gbps(cfg.device_id, setup_stream);
+    impl.measured_pcie_gbps = pcie_gbps;
+    const SpillMoeLayerDesc& l0_desc = impl.cfg.layers[0];
+    const std::size_t l0_w13_bytes =
+        static_cast<std::size_t>(l0_desc.shape.experts) * l0_desc.plane_strides[0u];
+    const double buf_dram_gbps = probe_host_buffer_dram_gbps(
+        l0_desc.host_experts.w13, l0_w13_bytes, impl.pool->worker_count());
+    const double pool_gflops =
+        probe_pool_cpu_gflops(*impl.pool, l0_desc, cfg.max_decode_rows);
+    const std::size_t l0_slab = sum_plane_strides(l0_desc.plane_strides);
+    const std::size_t l0_weights =
+        static_cast<std::size_t>(
+            kernels::w13_rows(l0_desc.host_experts.gate_up, l0_desc.shape.inter) +
+            l0_desc.shape.inter) *
+        static_cast<std::size_t>(l0_desc.shape.hidden);
+    CrossoverInput cin{};
+    cin.dram_gbps = std::max(host_probe.dram_gbps, buf_dram_gbps);
+    cin.pcie_h2d_gbps = pcie_gbps;
+    cin.hbm_gbps = facts.mem_bw_gbps > 0 ? static_cast<double>(facts.mem_bw_gbps) : 900.0;
+    cin.cpu_gflops = pool_gflops > 0.0 ? pool_gflops : host_probe.cpu_gflops;
+    cin.hit_rate =
+        static_cast<double>(l0_desc.vram_slots) / static_cast<double>(l0_desc.shape.experts);
+    cin.experts = l0_desc.shape.experts;
+    cin.top_k = l0_desc.shape.top_k;
+    cin.hidden = l0_desc.shape.hidden;
+    cin.expert_slab_bytes = l0_slab;
+    cin.eff_bytes_per_weight =
+        l0_weights > 0u ? (static_cast<double>(l0_slab) / static_cast<double>(l0_weights))
+                        : (17.0 / 32.0);
+    if (cfg.require_profitable && !l0_desc.is_host_unpinned &&
+        !is_pinned_hybrid_spill_profitable(cin)) {
+        return nullptr;
+    }
+
     std::size_t max_unpinned_slab = 0;
     for (const SpillMoeLayerDesc& d : impl.cfg.layers) {
         if (d.is_host_unpinned) {
@@ -1405,21 +1478,9 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
     }
 
     impl.layers.resize(impl.cfg.layers.size());
-    std::size_t total_host_expert_bytes = 0;
     for (std::size_t i = 0; i < impl.cfg.layers.size(); ++i) {
         const SpillMoeLayerDesc& d = impl.cfg.layers[i];
-        SEPPIA_CHECK(d.shape.experts > 0 && d.shape.top_k > 0 && d.shape.hidden > 0 &&
-                         d.shape.inter > 0,
-                     "SpillMoe::create: invalid MoE shape");
-        SEPPIA_CHECK(d.vram_slots > 0 && d.vram_slots < d.shape.experts,
-                     "SpillMoe::create: vram_slots must be in (0, experts)");
         const int minimum = std::min(d.vram_slots, d.shape.top_k);
-        SEPPIA_CHECK(!d.initial_slots ||
-                         (d.initial_slots >= minimum && d.initial_slots <= d.vram_slots),
-                     "SpillMoe::create: invalid protected slot count");
-        SEPPIA_CHECK(std::isfinite(d.slot_weight) && d.slot_weight > 0.0f,
-                     "SpillMoe::create: slot_weight must be positive finite");
-        validate_expert_planes(d.host_experts, d.shape, d.plane_strides, true);
 
         bool any_vmm_plane = false;
         if (use_vmm) {
@@ -1448,13 +1509,6 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
         impl.total_tab_elems += static_cast<std::size_t>(d.shape.experts);
         impl.total_log_elems +=
             static_cast<std::size_t>(cfg.max_decode_rows) * static_cast<std::size_t>(d.shape.top_k);
-        impl.max_hidden = std::max(impl.max_hidden, d.shape.hidden);
-        impl.max_inter = std::max(impl.max_inter, d.shape.inter);
-        impl.max_top_k = std::max(impl.max_top_k, d.shape.top_k);
-        impl.max_experts = std::max(impl.max_experts, d.shape.experts);
-        const std::size_t layer_slab = sum_plane_strides(d.plane_strides);
-        total_host_expert_bytes =
-            checked::add(total_host_expert_bytes, checked::mul(d.shape.experts, layer_slab));
 
         if (is_shared_exl3_w13_suh(d.host_experts)) {
             const std::size_t suh_bytes =
@@ -1548,52 +1602,8 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
                                impl.total_log_elems * sizeof(int32_t), setup_stream));
     impl.upload_slot_tables_async(setup_stream);
 
-    const os::CpuTopology topo = os::probe_cpu_topology();
-    char pci_buf[32]{};
-    const bool has_pci =
-        (cudaDeviceGetPCIBusId(pci_buf, static_cast<int>(sizeof(pci_buf)), cfg.device_id) ==
-         cudaSuccess);
-    if (!has_pci) (void)cudaGetLastError();
-    const int gpu_numa = has_pci ? os::pci_device_numa_node(pci_buf) : -1;
-    const std::size_t gpu_numa_free =
-        gpu_numa >= 0 ? os::numa_node_free_bytes(gpu_numa) : std::size_t{0};
-    const bool gpu_numa_ok = gpu_numa >= 0 ? os::is_numa_node_allowed(gpu_numa) : false;
-    const ExpertPoolPlan plan =
-        plan_expert_pool(topo, gpu_numa, total_host_expert_bytes, gpu_numa_free, gpu_numa_ok);
-    impl.pool = std::make_unique<ExpertPool>(plan, impl.max_hidden, impl.max_inter,
-                                             cfg.max_decode_rows, impl.max_top_k);
-
-    const HostComputeProbe host_probe = probe_host_compute(impl.pool->worker_count());
-    const double pcie_gbps = probe_pcie_h2d_gbps(cfg.device_id, setup_stream);
-    impl.measured_pcie_gbps = pcie_gbps;
-    const Impl::LayerRuntime& l0 = impl.layers[0];
-    const std::size_t l0_w13_bytes =
-        static_cast<std::size_t>(l0.desc.shape.experts) * l0.desc.plane_strides[0u];
-    const double buf_dram_gbps = probe_host_buffer_dram_gbps(
-        l0.desc.host_experts.w13, l0_w13_bytes, impl.pool->worker_count());
-    const double pool_gflops =
-        probe_pool_cpu_gflops(*impl.pool, l0.desc, cfg.max_decode_rows);
-    const double init_hit =
-        static_cast<double>(l0.live_slots) / static_cast<double>(l0.desc.shape.experts);
-    const std::size_t l0_slab = sum_plane_strides(l0.desc.plane_strides);
-    const std::size_t l0_weights =
-        static_cast<std::size_t>(
-            kernels::w13_rows(l0.desc.host_experts.gate_up, l0.desc.shape.inter) +
-            l0.desc.shape.inter) *
-        static_cast<std::size_t>(l0.desc.shape.hidden);
-    CrossoverInput cin{};
-    cin.dram_gbps = std::max(host_probe.dram_gbps, buf_dram_gbps);
-    cin.pcie_h2d_gbps = pcie_gbps;
-    cin.hbm_gbps = facts.mem_bw_gbps > 0 ? static_cast<double>(facts.mem_bw_gbps) : 900.0;
-    cin.cpu_gflops = pool_gflops > 0.0 ? pool_gflops : host_probe.cpu_gflops;
-    cin.hit_rate = init_hit;
-    cin.experts = l0.desc.shape.experts;
-    cin.top_k = l0.desc.shape.top_k;
-    cin.hidden = l0.desc.shape.hidden;
-    cin.expert_slab_bytes = l0_slab;
-    cin.eff_bytes_per_weight =
-        l0_weights > 0u ? (static_cast<double>(l0_slab) / static_cast<double>(l0_weights))
-                        : (17.0 / 32.0);
+    cin.hit_rate = static_cast<double>(impl.layers[0].live_slots) /
+                   static_cast<double>(impl.layers[0].desc.shape.experts);
     impl.crossover_tokens = compute_crossover_tokens(cin);
 
     impl.prefill.pe128_offsets.resize(impl.layers.size());
@@ -2412,6 +2422,7 @@ std::unique_ptr<SpillMoe> try_create_pinned_hybrid_spill(
     scfg.is_wddm = os::k_is_windows;
     scfg.use_l2_prefetch = true;
     scfg.use_vmm = use_vmm;
+    scfg.require_profitable = !plan.spill_mode_explicit;
     const bool use_initial_vmm_slots = scfg.use_vmm && cuda::vmm_supported(scfg.device_id);
 
     std::vector<PinnedSpillLayerBinding> bound_layers;
@@ -2450,6 +2461,15 @@ std::unique_ptr<SpillMoe> try_create_pinned_hybrid_spill(
     }
 
     auto spill = SpillMoe::create(scfg, facts, stream);
+    if (!spill) {
+        char msg[192];
+        std::snprintf(
+            msg, sizeof(msg),
+            "%.*s: spill-moe hybrid skipped (GPU moe_cache faster for pinned host)",
+            static_cast<int>(log_prefix.size()), log_prefix.data());
+        log::info(msg);
+        return nullptr;
+    }
     for (std::size_t si = 0; si < bound_layers.size(); ++si) {
         *bound_layers[si].experts = spill->layer_gpu_view(static_cast<int>(si));
         if (bound_layers[si].spill_index != nullptr) {

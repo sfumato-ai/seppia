@@ -225,6 +225,8 @@ class Sampler {
                                           const uint32_t* bitmask_host, int bitmask_stride_words,
                                           Stream stream);
 
+    void commit_slot_tokens(int slot_id, std::span<const int32_t> tokens, Stream stream);
+
   private:
     struct SlotPenalty {
         bool active = false;
@@ -237,7 +239,6 @@ class Sampler {
     };
 
     bool slot_uses_modifiers(const BatchRequest& req, int slot_idx) const noexcept;
-    void commit_slot_tokens(int slot_id, std::span<const int32_t> tokens, Stream stream);
     uint32_t* slot_counts_dev(int slot_id) noexcept {
         return dev_penalty_counts_ + static_cast<std::size_t>(slot_id) *
                                          static_cast<std::size_t>(vocab_size_);

@@ -582,7 +582,7 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
             uint32_t pb1 = 0u;
             if (active_tile) {
                 float s[4];
-                gqa_tc_qk_score<Tag, HeadDim>(s_k, s_q_w, lane, s);
+                gqa_tc_qk_score<Tag, HeadDim, true>(s_k, s_q_w, lane, s);
                 const int k0 = t0 + gid;
                 const int k1 = t0 + gid + 8;
                 const int p0_i = static_cast<int>(p0);
@@ -594,7 +594,8 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
                     (k1 >= my_k_lo) && (k1 < my_lim) &&
                     (!is_tree || k1 < p0_i ||
                      (k1 < max_ctx && ((my_tree_mask >> (k1 - p0_i)) & 1ULL) != 0ULL));
-                gqa_tc_softmax_step<HeadDim>(s, v0, v1, scale_log2e, m0, m1, l0, l1, o, pb0, pb1);
+                gqa_tc_softmax_step<HeadDim, true>(s, v0, v1, scale_log2e, m0, m1, l0, l1, o, pb0,
+                                                   pb1);
             }
             __syncthreads();
 
@@ -630,7 +631,7 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
             uint32_t pb1 = 0u;
             if (active_tile) {
                 float s[4];
-                gqa_tc_qk_score<Tag, HeadDim>(s_k, s_q_w, lane, s);
+                gqa_tc_qk_score<Tag, HeadDim, false>(s_k, s_q_w, lane, s);
                 const int k0 = t0 + gid;
                 const int k1 = t0 + gid + 8;
                 const int p0_i = static_cast<int>(p0);
@@ -642,7 +643,8 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
                     (k1 >= my_k_lo) && (k1 < my_lim) &&
                     (!is_tree || k1 < p0_i ||
                      (k1 < max_ctx && ((my_tree_mask >> (k1 - p0_i)) & 1ULL) != 0ULL));
-                gqa_tc_softmax_step<HeadDim>(s, v0, v1, scale_log2e, m0, m1, l0, l1, o, pb0, pb1);
+                gqa_tc_softmax_step<HeadDim, false>(s, v0, v1, scale_log2e, m0, m1, l0, l1, o, pb0,
+                                                    pb1);
             }
             __syncthreads();
 
@@ -656,13 +658,15 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
         }
     }
 
-    if (mi < m) {
-        l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 4);
-        l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 8);
-        l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 16);
-        l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 4);
-        l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 8);
-        l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 16);
+    if constexpr (Tag::k_is_seal) {
+        if (mi < m) {
+            l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 4);
+            l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 8);
+            l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 16);
+            l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 4);
+            l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 8);
+            l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 16);
+        }
     }
     __syncthreads();
     if (mi >= m) return;

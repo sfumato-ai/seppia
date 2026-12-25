@@ -599,9 +599,7 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                     const std::size_t ws_b =
                         use_prefill_kernel
                             ? kernels::attn::gqa_prefill_scratch_bytes(
-                                  st.kv_fmt,
-                                  std::min(est_kv_len, kernels::attn::k_gqa_prefill_unpack_max_kv),
-                                  gqa_shape)
+                                  st.kv_fmt, std::max(1, est_kv_len), gqa_shape)
                             : kernels::attn::gqa_decode_scratch_bytes(active_rows, gqa_shape);
                     auto ws = ws_b > 0 ? c.alloc_ws(ws_b) : nn::Workspace{};
                     if (!c.is_measuring()) {
@@ -817,31 +815,16 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
 
     if (key.head_kind == StepHeadKind::pruned_argmax) {
         if (!c.is_measuring()) {
-            for (int r0 = 0; r0 < out_rows; r0 += kernels::head::pruned::k_max_rows) {
-                const int cur = std::min(kernels::head::pruned::k_max_rows, out_rows - r0);
-                kernels::head::pruned::argmax(
-                    y_final.data +
-                        static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden),
-                    cur, st.pruned_unembed.weights, st.pruned_unembed.index, st.dev_argmax + r0,
-                    st.pruned_unembed.ws, c.stream, nullptr, 0.0f);
-            }
+            st.pruned_unembed.argmax_rows(y_final.data, out_rows, st.dev_argmax, c.stream, nullptr,
+                                          0.0f);
         }
         return;
     }
 
     if (key.head_kind == StepHeadKind::pruned_topk) {
         if (!c.is_measuring()) {
-            for (int r0 = 0; r0 < out_rows; r0 += kernels::head::pruned::k_max_rows) {
-                const int cur = std::min(kernels::head::pruned::k_max_rows, out_rows - r0);
-                const std::size_t tk_off =
-                    static_cast<std::size_t>(r0) * static_cast<std::size_t>(k_graph_top_k);
-                kernels::head::pruned::topk(
-                    y_final.data +
-                        static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden),
-                    cur, k_graph_top_k, st.pruned_unembed.weights, st.pruned_unembed.index,
-                    st.dev_topk_ids + tk_off, st.dev_topk_vals + tk_off, st.pruned_unembed.ws,
-                    c.stream, nullptr, false);
-            }
+            st.pruned_unembed.topk_rows(y_final.data, out_rows, k_graph_top_k, st.dev_topk_ids,
+                                        st.dev_topk_vals, c.stream, nullptr, false);
             kernels::head::apply_logit_softcap(
                 st.dev_topk_vals,
                 static_cast<std::size_t>(out_rows) * static_cast<std::size_t>(k_graph_top_k),

@@ -1969,6 +1969,62 @@ void test_pruned_wide_cols_gt_8192(const GpuContext& ctx) {
     std::printf("PASS pruned_unembed wide cols=%d (>8192) b1_xor + s8 m=1,4\n", k_cols);
 }
 
+void test_pruned_chunked_rows_16_and_32(const GpuContext& ctx) {
+    Rng rng(20261225);
+    constexpr int k_rows = 1024;
+    constexpr int k_cols = 2048;
+    constexpr int k_top_k = 8;
+
+    std::vector<float> w_f32(sz(k_rows, k_cols));
+    for (float& v : w_f32) v = 0.04f * static_cast<float>(rng.normal());
+    const auto w_bf16 = to_bf16(w_f32);
+    for (std::size_t i = 0; i < w_f32.size(); ++i) w_f32[i] = bf16_to_f32(w_bf16[i]);
+    DeviceArray<uint16_t> w_dev(w_bf16);
+    WeightBundle wb =
+        make_native_weights(w_dev, k_rows, k_cols, weights::DenseFormat::bf16, ctx.stream.get());
+
+    PrunedHarness h(k_rows, k_cols, false, head::pruned::k_max_rows);
+    auto idx = h.idx(ctx.facts.sms);
+    head::pruned::build(wb.desc, idx, ctx.stream.get());
+    ctx.sync();
+
+    for (int m : {16, 32}) {
+        const auto x_bf16 = to_bf16(
+            make_boosted_queries(rng, m, k_rows, k_cols, w_f32, 0.4, 10.0f, false, true, true));
+        DeviceArray<uint16_t> x_dev(x_bf16);
+        std::vector<float> ref_logits;
+        std::vector<int32_t> ref_argmax;
+        compute_ref_logits_and_argmax(ctx, m, k_rows, k_cols, w_f32, x_bf16, x_dev, wb.desc,
+                                      ref_logits, ref_argmax);
+
+        DeviceArray<int32_t> out_argmax(m);
+        DeviceArray<int32_t> out_ids(sz(m, k_top_k));
+        DeviceArray<float> out_vals(sz(m, k_top_k));
+        for (int r0 = 0; r0 < m; r0 += head::pruned::k_max_rows) {
+            const int cur = std::min(head::pruned::k_max_rows, m - r0);
+            const uint16_t* x_slice = x_dev.get() + sz(r0, k_cols);
+            head::pruned::argmax(x_slice, cur, wb.desc, idx, out_argmax.get() + r0, h.ws(),
+                                 ctx.stream.get(), nullptr, 0.0f);
+            head::pruned::topk(x_slice, cur, k_top_k, wb.desc, idx,
+                               out_ids.get() + sz(r0, k_top_k), out_vals.get() + sz(r0, k_top_k),
+                               h.ws(), ctx.stream.get(), nullptr, false);
+        }
+        ctx.sync();
+        const auto got_argmax = out_argmax.download();
+        const auto got_ids = out_ids.download();
+        const auto got_vals = out_vals.download();
+        for (int r = 0; r < m; ++r) {
+            SEPPIA_TEST_EQ(got_argmax[sz(r)], ref_argmax[sz(r)]);
+            SEPPIA_TEST_EQ(got_ids[sz(r, k_top_k)], ref_argmax[sz(r)]);
+            for (int k = 1; k < k_top_k; ++k) {
+                SEPPIA_TEST_CHECK(got_vals[sz(r, k_top_k) + sz(k - 1)] >=
+                                  got_vals[sz(r, k_top_k) + sz(k)]);
+            }
+        }
+    }
+    std::printf("PASS pruned_unembed chunked 8-row ws for m=16,32\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1999,6 +2055,7 @@ int main(int argc, char** argv) {
         test_pruned_argmax_max_prob_matrix(ctx, fast);
         test_pruned_argmax_vocab_limit(ctx, fast);
         test_pruned_wide_cols_gt_8192(ctx);
+        test_pruned_chunked_rows_16_and_32(ctx);
         if (!fast) run_real_inkling_suite(ctx);
     });
 }

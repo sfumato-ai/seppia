@@ -241,6 +241,7 @@ struct SpillMoeConfig {
     bool is_wddm = false;
     bool use_l2_prefetch = true;
     bool use_vmm = true;
+    bool require_profitable = false;
     LruPolicyConfig policy{};
     std::vector<SpillMoeLayerDesc> layers;
     std::vector<std::shared_ptr<const void>> host_owners;

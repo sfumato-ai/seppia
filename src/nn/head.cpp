@@ -14,7 +14,7 @@
 namespace seppia::nn {
 
 namespace {
-constexpr int k_head_strip_max_rows = 64;
+constexpr int k_head_strip_max_rows = 128;
 constexpr int k_head_vocab_strip_rows = 16384;
 
 std::optional<weights::Dense> slice_head_vocab_strip(const weights::Dense& w, int row_off,

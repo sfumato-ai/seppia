@@ -850,8 +850,14 @@ void qsa_run_prefill_slices(nn::Ctx& c, State& st, const LayerWeights& lw,
                     : qsa_select_ws_bytes(tokens, st.max_qsa_blocks, l2_bytes);
             (void)c.alloc_ws(ws_bytes);
         }
-        if (st.kv_resident.is_active() && pos_dev == nullptr && tokens > k_max_step_rows) {
-            st.kv_resident.measure_prefill_stage(full_idx, c);
+        {
+            auto pf_sc = c.scope();
+            const std::size_t pf_ws_bytes = kernels::attn::gqa_prefill_scratch_bytes(
+                st.kv_fmt, std::max(1, std::max(st.max_ctx, tokens)), shape);
+            if (pf_ws_bytes > 0) (void)c.alloc_ws(pf_ws_bytes);
+            if (st.kv_resident.is_active() && pos_dev == nullptr && tokens > k_max_step_rows) {
+                st.kv_resident.measure_prefill_stage(full_idx, c);
+            }
         }
         return;
     }
@@ -955,12 +961,19 @@ void qsa_run_prefill_slices(nn::Ctx& c, State& st, const LayerWeights& lw,
         const bool direct_bf16 =
             (!has_deferred && pos_dev == nullptr && sl.start_pos == 0 && kv::is_sealed(st.kv_fmt));
         const bool use_paged = !direct_bf16 && sl.block_table != nullptr;
+        const kv::Format pf_fmt = direct_bf16 ? kv::Format::bf16 : st.kv_fmt;
+        const int pf_kv_len = pos_dev ? 0 : (sl.start_pos + sl.tokens);
+        const int ws_kv_len = pos_dev ? std::max(1, st.max_ctx) : std::max(1, pf_kv_len);
+        auto pf_sc = c.scope();
+        const std::size_t pf_ws_bytes =
+            kernels::attn::gqa_prefill_scratch_bytes(pf_fmt, ws_kv_len, shape);
+        auto pf_ws = pf_ws_bytes > 0 ? c.alloc_ws(pf_ws_bytes) : nn::Workspace{};
         const kernels::attn::GqaPrefill pf{
             .q = q_s,
             .gate = row_ptr(gate_ptr, sl.offset, gate_rs),
             .gate_head_stride = gate_hs,
             .gate_row_stride = gate_rs,
-            .format = direct_bf16 ? kv::Format::bf16 : st.kv_fmt,
+            .format = pf_fmt,
             .k_cache = direct_bf16 ? static_cast<const void*>(k_s) : st.kv_k[full_idx],
             .v_cache = direct_bf16 ? static_cast<const void*>(v_s) : st.kv_v[full_idx],
             .aux_cache = direct_bf16 ? nullptr : st.kv_aux[full_idx],
@@ -971,13 +984,15 @@ void qsa_run_prefill_slices(nn::Ctx& c, State& st, const LayerWeights& lw,
             .tokens = sl.tokens,
             .pos0 = pos_dev ? 0 : sl.start_pos,
             .pos_dev = pos_dev,
-            .kv_len = pos_dev ? 0 : (sl.start_pos + sl.tokens),
+            .kv_len = pf_kv_len,
             .selected_blocks = use_sparse_s ? sel_blocks.data : nullptr,
             .top_blocks = use_sparse_s ? d.top_blocks : 0,
             .compress_ratio = d.idx_ratio,
             .budget_tokens = d.idx_budget,
             .out = row_ptr(attn_out, sl.offset, q_dim),
             .shape = shape,
+            .scratch = pf_ws.data,
+            .scratch_bytes = pf_ws.bytes,
             .block_table = use_paged ? sl.block_table : nullptr,
             .max_pages = use_paged ? st.max_pages_per_slot : 0,
             .k_page_stride_bytes = use_paged ? st.kv_k_page_stride : 0,

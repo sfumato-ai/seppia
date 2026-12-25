@@ -116,8 +116,8 @@ void test_chunked_slab_lazy_alloc_and_3chunk_rw() {
 
     SEPPIA_TEST_EQ(choose_host_chunk_bytes(0, 4096), std::size_t{0});
     SEPPIA_TEST_EQ(choose_host_chunk_bytes(std::size_t{32} << 20, 4096), std::size_t{32} << 20);
-    SEPPIA_TEST_EQ(choose_host_chunk_bytes(std::size_t{128} << 20, 4096), std::size_t{128} << 20);
-    SEPPIA_TEST_EQ(choose_host_chunk_bytes(std::size_t{64} << 30, 4096), std::size_t{256} << 20);
+    SEPPIA_TEST_EQ(choose_host_chunk_bytes(std::size_t{128} << 20, 4096), std::size_t{64} << 20);
+    SEPPIA_TEST_EQ(choose_host_chunk_bytes(std::size_t{64} << 30, 4096), std::size_t{64} << 20);
 
     std::atomic<int> alloc_calls{0};
     ChunkedHostStore store(k_budget, k_chunk, make_cpu_chunk_allocator(&alloc_calls));

@@ -2962,7 +2962,7 @@ def _run_case(
                         str(manifest["qwen4_iq4xs"]),
                         "--drafter", "dflash2",
                         "--drafter-path", str(manifest["qwen4_dflash2"]),
-                        "--suite", "chat",
+                        "--suite", "smoke",
                         "--limit", "1",
                         "--runs", "1",
                     ],

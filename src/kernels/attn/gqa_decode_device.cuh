@@ -146,7 +146,7 @@ __device__ __forceinline__ void gqa_tc_qk_quarter(const uint16_t* s_k, const uin
     constexpr int k_dch = HeadDim / 8;
     constexpr int k_ksub = HeadDim / 64;
     acc[0] = acc[1] = acc[2] = acc[3] = 0.0f;
-#pragma unroll
+#pragma unroll 1
     for (int k_sub = 0; k_sub < k_ksub; ++k_sub) {
         const int kk = q_idx * k_ksub + k_sub;
         uint32_t ka[4];
@@ -180,16 +180,19 @@ __device__ __forceinline__ void gqa_tc_qk_score(const uint16_t* s_k, const uint1
             }
         }
     } else {
-        float p0[4];
-        float p1[4];
-        gqa_tc_qk_quarter<Tag, HeadDim>(s_k, s_q, lane, 0, p0);
-        gqa_tc_qk_quarter<Tag, HeadDim>(s_k, s_q, lane, 1, p1);
+        s[0] = s[1] = s[2] = s[3] = 0.0f;
+#pragma unroll 1
+        for (int half = 0; half < 2; ++half) {
+            float p0[4];
+            float p1[4];
+            gqa_tc_qk_quarter<Tag, HeadDim>(s_k, s_q, lane, half * 2 + 0, p0);
+            gqa_tc_qk_quarter<Tag, HeadDim>(s_k, s_q, lane, half * 2 + 1, p1);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) s[i] = p0[i] + p1[i];
-        gqa_tc_qk_quarter<Tag, HeadDim>(s_k, s_q, lane, 2, p0);
-        gqa_tc_qk_quarter<Tag, HeadDim>(s_k, s_q, lane, 3, p1);
-#pragma unroll
-        for (int i = 0; i < 4; ++i) s[i] += p0[i] + p1[i];
+            for (int i = 0; i < 4; ++i) {
+                const float h = p0[i] + p1[i];
+                s[i] = (half == 0) ? h : (s[i] + h);
+            }
+        }
     }
 }
 
@@ -237,12 +240,14 @@ __device__ __forceinline__ void gqa_tc_softmax_step(float (&s)[4], bool v0, bool
     const float p1_v = ex2_approx_ftz(s[1] - mref1);
     const float p2_v = ex2_approx_ftz(s[2] - mref0);
     const float p3_v = ex2_approx_ftz(s[3] - mref1);
+    pb0 = movmatrix_x1(pack_f16x2(p0_v, p1_v));
+    pb1 = movmatrix_x1(pack_f16x2(p2_v, p3_v));
     if constexpr (ReduceLPerTile) {
         float l_add0 = p0_v + p2_v;
+        float l_add1 = p1_v + p3_v;
         l_add0 += __shfl_xor_sync(0xFFFFFFFFu, l_add0, 16);
         l_add0 += __shfl_xor_sync(0xFFFFFFFFu, l_add0, 8);
         l_add0 += __shfl_xor_sync(0xFFFFFFFFu, l_add0, 4);
-        float l_add1 = p1_v + p3_v;
         l_add1 += __shfl_xor_sync(0xFFFFFFFFu, l_add1, 16);
         l_add1 += __shfl_xor_sync(0xFFFFFFFFu, l_add1, 8);
         l_add1 += __shfl_xor_sync(0xFFFFFFFFu, l_add1, 4);
@@ -252,8 +257,6 @@ __device__ __forceinline__ void gqa_tc_softmax_step(float (&s)[4], bool v0, bool
         l0 += p0_v + p2_v;
         l1 += p1_v + p3_v;
     }
-    pb0 = movmatrix_x1(pack_f16x2(p0_v, p1_v));
-    pb1 = movmatrix_x1(pack_f16x2(p2_v, p3_v));
 }
 
 template <bool ConvertBf16, int HeadDim = k_gqa_head_dim>

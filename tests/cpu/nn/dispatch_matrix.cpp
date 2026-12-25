@@ -948,6 +948,13 @@ void test_head_dispatch_matrix() {
                         SEPPIA_TEST_CHECK(chosen[gi] != nn::HeadPath::mx_mma);
                     }
                 }
+                if (fmt != weights::DenseFormat::bf16 && m <= 128 &&
+                    (kernels::dense::supports_gemv(w, 1) ||
+                     kernels::dense::supports_small_gemm_q8(w, 1))) {
+                    for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
+                        SEPPIA_TEST_CHECK(chosen[gi] != nn::HeadPath::bf16_dequant);
+                    }
+                }
             }
         }
     }

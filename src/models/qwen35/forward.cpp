@@ -451,6 +451,11 @@ void Qwen35Runtime::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int 
         attn_ws_bytes = kernels::attn::gqa_decode_paged_scratch_bytes(tokens, gqa_shape);
     } else if (tokens <= kernels::attn::k_gqa_max_m) {
         attn_ws_bytes = kernels::attn::gqa_decode_scratch_bytes(tokens, gqa_shape);
+    } else {
+        const int est_kv_len =
+            pos_dev != nullptr ? state_->max_ctx : (static_cast<int>(pos0) + tokens);
+        attn_ws_bytes = kernels::attn::gqa_prefill_scratch_bytes(fmt, std::max(1, est_kv_len),
+                                                                 gqa_shape);
     }
     auto attn_ws = c.alloc_ws(attn_ws_bytes);
 
@@ -790,6 +795,8 @@ void Qwen35Runtime::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int 
                      .scale = attn_scale,
                      .out = attn_out.data,
                      .shape = gqa_shape,
+                     .scratch = attn_ws.data,
+                     .scratch_bytes = attn_ws.bytes,
                      .block_table = bt,
                      .max_pages = state_->max_pages_per_slot,
                      .k_page_stride_bytes = state_->k_page_stride_bytes,

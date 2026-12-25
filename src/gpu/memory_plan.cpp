@@ -31,7 +31,11 @@ constexpr std::size_t k_kv_resident_plane_align_bytes = 256;
 constexpr std::size_t k_kv_resident_transient_prefill_stage_budget_bytes = std::size_t{64} << 20;
 constexpr std::size_t k_prepare_blas_workspace_bytes = std::size_t{32} << 20;
 constexpr std::size_t k_prepare_graph_per_layer_bytes = std::size_t{3} << 20;
-constexpr std::size_t k_prepare_graph_per_layer_per_bucket_bytes = std::size_t{1} << 20;
+constexpr std::size_t k_prepare_graph_per_layer_per_bucket_bytes = std::size_t{1280} << 10;
+constexpr std::size_t k_prepare_graph_per_layer_per_verify_bucket_bytes = std::size_t{256} << 10;
+constexpr int k_prepare_verify_base_rows = 32;
+constexpr int k_prepare_verify_bucket_step_rows = 16;
+constexpr int k_initial_auto_expand_verify_rows = 48;
 constexpr std::size_t k_prepare_drafter_graph_bytes = std::size_t{48} << 20;
 constexpr std::size_t k_prepare_drafter_batch8_graph_bytes = std::size_t{16} << 20;
 
@@ -57,15 +61,26 @@ std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_d
     const std::size_t layers = static_cast<std::size_t>(num_layers);
     const std::size_t extra_buckets =
         static_cast<std::size_t>(std::max(0, warm_slot_bucket_count(pool.max_slots) - 1));
+    const std::size_t extra_verify_buckets =
+        pool.max_spec_verify_rows > k_prepare_verify_base_rows
+            ? static_cast<std::size_t>(
+                  (pool.max_spec_verify_rows - k_prepare_verify_base_rows +
+                   k_prepare_verify_bucket_step_rows - 1) /
+                  k_prepare_verify_bucket_step_rows)
+            : std::size_t{0};
     const std::size_t base_bytes = mul(layers, k_prepare_graph_per_layer_bytes);
     const std::size_t bucket_bytes =
         mul(mul(layers, extra_buckets), k_prepare_graph_per_layer_per_bucket_bytes);
+    const std::size_t verify_slot_buckets = std::max<std::size_t>(1, extra_buckets);
+    const std::size_t verify_bucket_bytes =
+        mul(mul(layers, mul(extra_verify_buckets, verify_slot_buckets)),
+            k_prepare_graph_per_layer_per_verify_bucket_bytes);
     const std::size_t drafter_bytes =
         has_drafter
             ? add(k_prepare_drafter_graph_bytes,
                   pool.neural_slots >= 8 ? k_prepare_drafter_batch8_graph_bytes : std::size_t{0})
             : std::size_t{0};
-    return sum_bytes({base_bytes, bucket_bytes, drafter_bytes});
+    return sum_bytes({base_bytes, bucket_bytes, verify_bucket_bytes, drafter_bytes});
 }
 
 std::size_t find_reclaim_bytes(const PlanRequest& request, int device_id) noexcept {
@@ -784,8 +799,8 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
             if (field == &PoolConfig::max_spec_verify_rows) {
                 next.*field = floor_verify_bucket_rows(count);
                 if (next.*field > 0) {
-                    if (max_neural_slots > 0) next.neural_slots = 1;
-                    else next.suffix_slots = 1;
+                    if (max_neural_slots > 0) next.neural_slots = std::max(next.neural_slots, 1);
+                    else next.suffix_slots = std::max(next.suffix_slots, 1);
                 }
             }
             return next;
@@ -797,21 +812,30 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
         if (best) pool = build_candidate(*best);
     };
 
-    maximize(&PoolConfig::max_slots, active_cap);
-    maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
-    const int draft_slots = limits.use_multi_slot_spec ? pool.max_slots : 1;
-    if (draft_slots > 1 && (max_neural_slots > 0 || max_suffix_slots > 0)) {
-        maximize(&PoolConfig::max_spec_verify_rows, max_verify_rows);
-    }
     const auto fit_draft_slots = [&] {
         const int slot_cap = pool.max_spec_verify_rows > 0 ? pool.max_slots : 1;
         maximize(&PoolConfig::neural_slots, std::min(max_neural_slots, slot_cap));
         maximize(&PoolConfig::suffix_slots, std::min(max_suffix_slots, slot_cap));
     };
-    fit_draft_slots();
-    if (prepare_only) return pool;
-    if (limits.auto_expand_slots) {
+    const auto fit_verify_rows = [&](int cap) {
+        const int draft_slots = limits.use_multi_slot_spec ? pool.max_slots : 1;
+        if (draft_slots > 1 && (max_neural_slots > 0 || max_suffix_slots > 0)) {
+            maximize(&PoolConfig::max_spec_verify_rows, cap);
+        }
+    };
+
+    maximize(&PoolConfig::max_slots, active_cap);
+    maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
+    if (prepare_only || !limits.auto_expand_slots) {
+        fit_verify_rows(max_verify_rows);
+        fit_draft_slots();
+        if (prepare_only) return pool;
+    } else {
+        fit_verify_rows(std::min(max_verify_rows, k_initial_auto_expand_verify_rows));
+        fit_draft_slots();
         maximize(&PoolConfig::max_slots, std::min(max_slots, limits.recommended_max_slots));
+        fit_draft_slots();
+        fit_verify_rows(max_verify_rows);
         fit_draft_slots();
     }
     maximize(&PoolConfig::checkpoint_slots, checkpoint_cap);
@@ -955,6 +979,7 @@ struct PlannerState {
                        : 0);
         plan.lm_head_q6 = request.lm_head_q6 && footprint.lm_head_q6_bytes > 0;
         plan.resolved_spill_mode = placement.mode;
+        plan.spill_mode_explicit = (request.spill_mode == SpillMode::hybrid);
         plan.has_spilled_experts = !placement.cache_layers.empty();
         plan.expert_backing = placement.backing;
         plan.expert_ram_bytes = inventory.host_bytes;

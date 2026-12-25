@@ -328,6 +328,7 @@ struct CrossoverInput {
 static_assert(std::is_trivially_copyable_v<CrossoverInput>);
 
 int compute_crossover_tokens(const CrossoverInput& in) noexcept;
+bool is_pinned_hybrid_spill_profitable(const CrossoverInput& in) noexcept;
 
 CpuMoeIsa select_cpu_moe_isa(const os::CpuFeatures& features) noexcept;
 bool is_cpu_moe_isa_supported(const os::CpuFeatures& features, CpuMoeIsa isa) noexcept;

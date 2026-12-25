@@ -41,6 +41,34 @@ struct PrunedHead {
         return kernels::head::pruned::Handle{index, ws, weights, ready};
     }
 
+    void argmax_rows(const void* x_bf16, int rows, int32_t* out_ids, Stream stream,
+                     kernels::head::pruned::Stats* stats_dev = nullptr, float softcap = 30.0f,
+                     float* max_prob_out = nullptr, int vocab_limit = 0) const {
+        const auto* const x_u16 = static_cast<const uint16_t*>(x_bf16);
+        for (int r0 = 0; r0 < rows; r0 += kernels::head::pruned::k_max_rows) {
+            const int cur = std::min(kernels::head::pruned::k_max_rows, rows - r0);
+            kernels::head::pruned::argmax(
+                x_u16 + static_cast<std::size_t>(r0) * static_cast<std::size_t>(weights.cols), cur,
+                weights, index, out_ids + r0, ws, stream, stats_dev, softcap,
+                max_prob_out != nullptr ? (max_prob_out + r0) : nullptr, vocab_limit);
+        }
+    }
+
+    void topk_rows(const void* x_bf16, int rows, int top_k, int32_t* ids_out, float* vals_out,
+                   Stream stream, kernels::head::pruned::Stats* stats_dev = nullptr,
+                   bool round_bf16_out = true, const int32_t* active_k_dev = nullptr) const {
+        const auto* const x_u16 = static_cast<const uint16_t*>(x_bf16);
+        for (int r0 = 0; r0 < rows; r0 += kernels::head::pruned::k_max_rows) {
+            const int cur = std::min(kernels::head::pruned::k_max_rows, rows - r0);
+            const std::size_t tk_off =
+                static_cast<std::size_t>(r0) * static_cast<std::size_t>(top_k);
+            kernels::head::pruned::topk(
+                x_u16 + static_cast<std::size_t>(r0) * static_cast<std::size_t>(weights.cols), cur,
+                top_k, weights, index, ids_out + tk_off, vals_out + tk_off, ws, stream, stats_dev,
+                round_bf16_out, active_k_dev);
+        }
+    }
+
     static constexpr bool supports(const weights::Dense& w) noexcept {
         return kernels::head::pruned::supports_weights(w);
     }

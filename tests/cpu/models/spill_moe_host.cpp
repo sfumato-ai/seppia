@@ -310,6 +310,36 @@ void test_crossover_and_pool_plan() {
     const int m_coarse = compute_crossover_tokens(coarse_moe);
     SEPPIA_TEST_CHECK(m_coarse >= 32 && m_coarse < 300);
 
+    CrossoverInput small_exp_avx2{};
+    small_exp_avx2.dram_gbps = 42.0;
+    small_exp_avx2.pcie_h2d_gbps = 24.0;
+    small_exp_avx2.hbm_gbps = 936.0;
+    small_exp_avx2.cpu_gflops = 300.0;
+    small_exp_avx2.hit_rate = 110.0 / 256.0;
+    small_exp_avx2.experts = 256;
+    small_exp_avx2.top_k = 8;
+    small_exp_avx2.hidden = 2048;
+    small_exp_avx2.expert_slab_bytes = 1750000;
+    small_exp_avx2.eff_bytes_per_weight = 0.56;
+    SEPPIA_TEST_CHECK(!is_pinned_hybrid_spill_profitable(small_exp_avx2));
+
+    CrossoverInput large_exp_avx2 = small_exp_avx2;
+    large_exp_avx2.hit_rate = 20.0 / 128.0;
+    large_exp_avx2.experts = 128;
+    large_exp_avx2.top_k = 6;
+    large_exp_avx2.hidden = 4096;
+    large_exp_avx2.expert_slab_bytes = 10485760;
+    SEPPIA_TEST_CHECK(is_pinned_hybrid_spill_profitable(large_exp_avx2));
+
+    CrossoverInput small_exp_avx512 = small_exp_avx2;
+    small_exp_avx512.dram_gbps = 110.0;
+    small_exp_avx512.cpu_gflops = 1200.0;
+    SEPPIA_TEST_CHECK(is_pinned_hybrid_spill_profitable(small_exp_avx512));
+
+    CrossoverInput small_exp_slow_pcie = small_exp_avx2;
+    small_exp_slow_pcie.pcie_h2d_gbps = 8.0;
+    SEPPIA_TEST_CHECK(is_pinned_hybrid_spill_profitable(small_exp_slow_pcie));
+
     os::CpuTopology i9_14900kf{};
     i9_14900kf.logical_cpus = 32;
     i9_14900kf.physical_cores = 24;

@@ -1180,66 +1180,116 @@ __device__ __forceinline__ void stage_tc_dense_seal_kv_paged_cta(
     }
 }
 
+struct DenseMSharedDesc {
+    const int32_t* bt;
+    const void* k_sink;
+    const void* v_sink;
+    const void* k_win;
+    const void* v_win;
+    int slot_id;
+    int pos0;
+    int row0;
+    int slot_m;
+    int m_base;
+    int s_lo;
+    int s_hi;
+    int q_group;
+    int gqa;
+    int boundary;
+    int eff_splits;
+};
+static_assert(sizeof(DenseMSharedDesc) <= 128);
+
 template <class Tag, int HeadDim, bool HasResTable = false>
 __global__ void __launch_bounds__(k_dm_nt, 2)
 gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, int m_groups, float scale_log2e,
                                 float* partials, uint32_t zero_opaque) {
     using S = GqaTcDenseMSmem<Tag::k_is_seal, HeadDim>;
     extern __shared__ __align__(128) char smc[];
-    __shared__ int s_meta[7];
+    __shared__ DenseMSharedDesc s_desc;
 
     const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
     const int lane = tid & 31;
     const int gid = lane >> 2;
-    const int t4 = lane & 3;
     auto* const s_lut = Tag::k_is_seal ? reinterpret_cast<uint16_t*>(smc + S::k_lut_off) : nullptr;
     if constexpr (Tag::k_is_seal) fill_seal_lut(s_lut, tid, k_dm_nt);
 
     pdl_wait_fenced(zero_opaque);
 
-    const int sp = static_cast<int>(blockIdx.x);
-    const int g = static_cast<int>(blockIdx.y);
-    const int q_heads = args.shape.q_heads;
-    const int kv_heads = args.shape.kv_heads;
-    const int gqa = q_heads / kv_heads;
-    const int q_groups = (gqa + 7) / 8;
-    const int z = static_cast<int>(blockIdx.z);
-    const int q_group = z % q_groups;
-
     if (tid == 0) {
+        const int sp = static_cast<int>(blockIdx.x);
+        const int gqa = args.shape.q_heads / args.shape.kv_heads;
+        const int q_groups = (gqa + 7) / 8;
+        const int z = static_cast<int>(blockIdx.z);
         const int sm_idx = z / q_groups;
         const int m_group = sm_idx % m_groups;
         const int slot_b = sm_idx / m_groups;
         const SlotInput s = args.slots_dev[slot_b];
-        s_meta[0] = s.slot_id;
-        s_meta[1] = s.seq_tokens;
-        s_meta[2] = s.offset_rows;
-        s_meta[3] = 1 + s.draft_tokens;
-        s_meta[4] = m_group * k_dm_nw;
+        const int slot_id = s.slot_id;
+        const int pos0 = s.seq_tokens;
+        const int slot_m = 1 + s.draft_tokens;
+        const int m_base0 = m_group * k_dm_nw;
+        s_desc.slot_id = slot_id;
+        s_desc.pos0 = pos0;
+        s_desc.row0 = s.offset_rows;
+        s_desc.slot_m = slot_m;
+        s_desc.m_base = m_base0;
+        s_desc.q_group = z % q_groups;
+        s_desc.gqa = gqa;
+        if (slot_id >= 0 && m_base0 < slot_m) {
+            const int max_ctx = pos0 + slot_m;
+            const int k_base = (!Tag::k_is_seal && args.window > 0 && pos0 + 1 > args.window)
+                                   ? ((pos0 + 1 - args.window) & ~15)
+                                   : 0;
+            const int span = max_ctx - k_base;
+            const int eff_splits =
+                (splits == 1 || span <= 16) ? 1 : min(splits, (span + 15) / 16);
+            const int chunk = (((span + eff_splits - 1) / eff_splits) + 15) & ~15;
+            const int init_lo = k_base + sp * chunk;
+            s_desc.eff_splits = eff_splits;
+            s_desc.boundary = Tag::k_is_seal ? kv::seal_boundary(pos0) : 0;
+            s_desc.s_lo = init_lo;
+            s_desc.s_hi = (init_lo + chunk < max_ctx) ? (init_lo + chunk) : max_ctx;
+            s_desc.bt =
+                args.block_tables
+                    ? (args.block_tables + static_cast<int64_t>(slot_id) * args.max_pages_per_slot)
+                    : nullptr;
+            s_desc.k_sink = args.k_sink_base
+                                ? (static_cast<const char*>(args.k_sink_base) +
+                                   static_cast<int64_t>(slot_id) * args.sink_slot_stride_bytes)
+                                : nullptr;
+            s_desc.v_sink = args.v_sink_base
+                                ? (static_cast<const char*>(args.v_sink_base) +
+                                   static_cast<int64_t>(slot_id) * args.sink_slot_stride_bytes)
+                                : nullptr;
+            s_desc.k_win = args.k_win_base
+                               ? (static_cast<const char*>(args.k_win_base) +
+                                  static_cast<int64_t>(slot_id) * args.win_slot_stride_bytes)
+                               : nullptr;
+            s_desc.v_win = args.v_win_base
+                               ? (static_cast<const char*>(args.v_win_base) +
+                                  static_cast<int64_t>(slot_id) * args.win_slot_stride_bytes)
+                               : nullptr;
+        }
     }
     __syncthreads();
 
-    const int slot_id = s_meta[0];
-    const int pos0 = s_meta[1];
-    const int row0 = s_meta[2];
-    const int slot_m = s_meta[3];
-    const int m_base0 = s_meta[4];
-    if (slot_id < 0 || m_base0 >= slot_m) {
+    if (s_desc.slot_id < 0 || s_desc.m_base >= s_desc.slot_m) {
         pdl_launch_dependents();
         return;
     }
 
-    const int max_ctx = pos0 + slot_m;
-    const int boundary = Tag::k_is_seal ? kv::seal_boundary(pos0) : 0;
-    const int k_base = (!Tag::k_is_seal && args.window > 0 && pos0 + 1 > args.window)
-                           ? ((pos0 + 1 - args.window) & ~15)
-                           : 0;
-    const int span = max_ctx - k_base;
-    const int eff_splits = (splits == 1 || span <= 16) ? 1 : min(splits, (span + 15) / 16);
-    const int m_stride = m_groups * k_dm_nw;
-    if (splits > 1 && sp >= eff_splits) {
-        for (int m_base = m_base0; m_base < slot_m; m_base += m_stride) {
+    if (splits > 1 && static_cast<int>(blockIdx.x) >= s_desc.eff_splits) {
+        const int sp = static_cast<int>(blockIdx.x);
+        const int g = static_cast<int>(blockIdx.y);
+        const int warp = tid >> 5;
+        const int q_heads = args.shape.q_heads;
+        const int gqa = s_desc.gqa;
+        const int q_group = s_desc.q_group;
+        const int row0 = s_desc.row0;
+        const int slot_m = s_desc.slot_m;
+        const int m_stride = m_groups * k_dm_nw;
+        for (int m_base = s_desc.m_base; m_base < slot_m; m_base += m_stride) {
             const int local_m = slot_m - m_base;
             if (warp < local_m && lane < 8) {
                 const int q_local = q_group * 8 + lane;
@@ -1260,62 +1310,35 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, int m_groups, f
     auto* const s_q = reinterpret_cast<uint16_t*>(smc + S::k_q_off);
     auto* const s_k = reinterpret_cast<uint16_t*>(smc + S::k_k_off);
     auto* const s_v = reinterpret_cast<uint16_t*>(smc + S::k_v_off);
-    const int32_t* const bt =
-        args.block_tables
-            ? (args.block_tables + static_cast<int64_t>(slot_id) * args.max_pages_per_slot)
-            : nullptr;
-    const void* const k_sink =
-        args.k_sink_base
-            ? (static_cast<const char*>(args.k_sink_base) +
-               static_cast<int64_t>(slot_id) * args.sink_slot_stride_bytes)
-            : nullptr;
-    const void* const v_sink =
-        args.v_sink_base
-            ? (static_cast<const char*>(args.v_sink_base) +
-               static_cast<int64_t>(slot_id) * args.sink_slot_stride_bytes)
-            : nullptr;
-    const void* const k_win =
-        args.k_win_base
-            ? (static_cast<const char*>(args.k_win_base) +
-               static_cast<int64_t>(slot_id) * args.win_slot_stride_bytes)
-            : nullptr;
-    const void* const v_win =
-        args.v_win_base
-            ? (static_cast<const char*>(args.v_win_base) +
-               static_cast<int64_t>(slot_id) * args.win_slot_stride_bytes)
-            : nullptr;
-    const auto* const seal_stash = static_cast<const uint16_t*>(args.seal_kv_stash);
-
-    const int chunk = (((span + eff_splits - 1) / eff_splits) + 15) & ~15;
-    const int init_lo = k_base + sp * chunk;
-    const int init_hi = (init_lo + chunk < max_ctx) ? (init_lo + chunk) : max_ctx;
-    if (tid == 0) {
-        s_meta[5] = init_lo;
-        s_meta[6] = init_hi;
-    }
 
     for (;;) {
-        const int cur_m_base = s_meta[4];
-        const int cur_local_m = s_meta[3] - cur_m_base;
-        if (warp < cur_local_m) {
-            uint16_t* const s_q_w = s_q + warp * 8 * HeadDim;
-            const auto* const q_ptr = static_cast<const uint16_t*>(args.q);
-            const int q_row = row0 + cur_m_base + warp;
-            for (int r = 0; r < 8; ++r) {
-                stage_paged_q_row<Tag, HeadDim>(s_q_w, r, q_group * 8 + r, gqa, g, q_row, q_heads,
-                                                q_ptr, lane);
+        {
+            const int warp = tid >> 5;
+            const int cur_m_base = s_desc.m_base;
+            const int cur_local_m = s_desc.slot_m - cur_m_base;
+            if (warp < cur_local_m) {
+                uint16_t* const s_q_w = s_q + warp * 8 * HeadDim;
+                const auto* const q_ptr = static_cast<const uint16_t*>(args.q);
+                const int q_row = s_desc.row0 + cur_m_base + warp;
+                const int g = static_cast<int>(blockIdx.y);
+                const int q_heads = args.shape.q_heads;
+                const int gqa = s_desc.gqa;
+                const int q_group = s_desc.q_group;
+                for (int r = 0; r < 8; ++r) {
+                    stage_paged_q_row<Tag, HeadDim>(s_q_w, r, q_group * 8 + r, gqa, g, q_row,
+                                                    q_heads, q_ptr, lane);
+                }
             }
         }
         __syncthreads();
 
-        const int s_lo = s_meta[5];
-        const int s_hi = s_meta[6];
-        const int my_ctx = pos0 + s_meta[4] + warp + 1;
-        const int my_lim = (warp < (s_meta[3] - s_meta[4])) ? (s_hi < my_ctx ? s_hi : my_ctx) : -1;
+        const int my_ctx = s_desc.pos0 + s_desc.m_base + (tid >> 5) + 1;
+        const int my_lim = ((tid >> 5) < (s_desc.slot_m - s_desc.m_base))
+                               ? (s_desc.s_hi < my_ctx ? s_desc.s_hi : my_ctx)
+                               : -1;
         const int my_k_lo = (!Tag::k_is_seal && args.window > 0 && my_ctx > args.window)
                                 ? (my_ctx - args.window)
                                 : 0;
-        const uint16_t* const s_q_w = s_q + warp * 8 * HeadDim;
 
         float o[HeadDim / 16][4];
 #pragma unroll
@@ -1328,36 +1351,42 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, int m_groups, f
         float l1 = 0.0f;
 
         if constexpr (!Tag::k_is_seal) {
-            if (s_lo < s_hi) {
+            const int g = static_cast<int>(blockIdx.y);
+            const int kv_heads = args.shape.kv_heads;
+            if (s_desc.s_lo < s_desc.s_hi) {
                 issue_tc_dense_kv_paged_async<Tag, false, HeadDim, HasResTable>(
-                    s_k, args.k_cache, args.k_page_stride_bytes, k_win, bt, args.max_pages_per_slot,
-                    kv_heads, g, s_lo, s_hi, pos0, row0, args.window, args.ring_slot_stride_bytes,
-                    slot_id, tid, args.res_table, args.res_table_pages);
+                    s_k, args.k_cache, args.k_page_stride_bytes, s_desc.k_win, s_desc.bt,
+                    args.max_pages_per_slot, kv_heads, g, s_desc.s_lo, s_desc.s_hi, s_desc.pos0,
+                    s_desc.row0, args.window, args.ring_slot_stride_bytes, s_desc.slot_id, tid,
+                    args.res_table, args.res_table_pages);
                 cp_async_commit();
             }
 #pragma unroll 1
-            for (int t0 = s_lo; t0 < s_hi; t0 += k_dm_tile) {
+            for (int t0 = s_desc.s_lo; t0 < s_desc.s_hi; t0 += k_dm_tile) {
                 issue_tc_dense_kv_paged_async<Tag, true, HeadDim, HasResTable>(
-                    s_v, args.v_cache, args.v_page_stride_bytes, v_win, bt, args.max_pages_per_slot,
-                    kv_heads, g, t0, s_hi, pos0, row0, args.window, args.ring_slot_stride_bytes,
-                    slot_id, tid, args.res_table, args.res_table_pages);
+                    s_v, args.v_cache, args.v_page_stride_bytes, s_desc.v_win, s_desc.bt,
+                    args.max_pages_per_slot, kv_heads, g, t0, s_desc.s_hi, s_desc.pos0, s_desc.row0,
+                    args.window, args.ring_slot_stride_bytes, s_desc.slot_id, tid, args.res_table,
+                    args.res_table_pages);
                 cp_async_commit();
                 cp_async_wait<1>();
                 unpack_tc_dense_kv_paged_smem<Tag, false, HeadDim, HasResTable>(
-                    s_k, args.aux_cache, args.aux_page_stride_bytes, bt, args.max_pages_per_slot,
-                    kv_heads, g, t0, s_hi, tid, args.res_table, args.res_table_pages);
+                    s_k, args.aux_cache, args.aux_page_stride_bytes, s_desc.bt,
+                    args.max_pages_per_slot, kv_heads, g, t0, s_desc.s_hi, tid, args.res_table,
+                    args.res_table_pages);
                 __syncthreads();
 
                 const bool page_res =
                     !HasResTable ||
-                    gqa_map_page_res<true>(bt, args.max_pages_per_slot, args.res_table,
+                    gqa_map_page_res<true>(s_desc.bt, args.max_pages_per_slot, args.res_table,
                                            args.res_table_pages, t0 >> 4) >= 0;
                 const bool active_tile = page_res && (t0 < my_lim && (t0 + k_dm_tile) > my_k_lo);
                 uint32_t pb0 = 0u;
                 uint32_t pb1 = 0u;
                 if (active_tile) {
                     float s[4];
-                    gqa_tc_qk_score<Tag, HeadDim, true>(s_k, s_q_w, lane, s);
+                    gqa_tc_qk_score<Tag, HeadDim, true>(s_k, s_q + (tid >> 5) * 8 * HeadDim, lane,
+                                                        s);
                     const int k0 = t0 + gid;
                     const int k1 = t0 + gid + 8;
                     const bool v0 = (k0 >= my_k_lo) && (k0 < my_lim);
@@ -1367,35 +1396,39 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, int m_groups, f
                 }
                 __syncthreads();
 
-                if (t0 + k_dm_tile < s_hi) {
+                if (t0 + k_dm_tile < s_desc.s_hi) {
                     issue_tc_dense_kv_paged_async<Tag, false, HeadDim, HasResTable>(
-                        s_k, args.k_cache, args.k_page_stride_bytes, k_win, bt,
-                        args.max_pages_per_slot, kv_heads, g, t0 + k_dm_tile, s_hi, pos0, row0,
-                        args.window, args.ring_slot_stride_bytes, slot_id, tid, args.res_table,
-                        args.res_table_pages);
+                        s_k, args.k_cache, args.k_page_stride_bytes, s_desc.k_win, s_desc.bt,
+                        args.max_pages_per_slot, kv_heads, g, t0 + k_dm_tile, s_desc.s_hi,
+                        s_desc.pos0, s_desc.row0, args.window, args.ring_slot_stride_bytes,
+                        s_desc.slot_id, tid, args.res_table, args.res_table_pages);
                     cp_async_commit();
                     cp_async_wait<1>();
                 } else {
                     cp_async_wait<0>();
                 }
                 unpack_tc_dense_kv_paged_smem<Tag, true, HeadDim, HasResTable>(
-                    s_v, args.aux_cache, args.aux_page_stride_bytes, bt, args.max_pages_per_slot,
-                    kv_heads, g, t0, s_hi, tid, args.res_table, args.res_table_pages);
+                    s_v, args.aux_cache, args.aux_page_stride_bytes, s_desc.bt,
+                    args.max_pages_per_slot, kv_heads, g, t0, s_desc.s_hi, tid, args.res_table,
+                    args.res_table_pages);
                 __syncthreads();
 
                 if (active_tile) {
                     gqa_tc_accum_v<Tag::k_kind == GqaKvKind::bf16, HeadDim>(s_v, pb0, pb1, lane, o);
                 }
-                if (t0 + k_dm_tile < s_hi) __syncthreads();
+                if (t0 + k_dm_tile < s_desc.s_hi) __syncthreads();
             }
         } else {
+            const int g = static_cast<int>(blockIdx.y);
+            const int kv_heads = args.shape.kv_heads;
+            const auto* const seal_stash = static_cast<const uint16_t*>(args.seal_kv_stash);
 #pragma unroll 1
-            for (int t0 = s_lo; t0 < s_hi; t0 += k_dm_tile) {
+            for (int t0 = s_desc.s_lo; t0 < s_desc.s_hi; t0 += k_dm_tile) {
                 stage_tc_dense_seal_kv_paged_cta<Tag, false, HeadDim>(
                     s_k, args.k_cache, args.aux_cache, args.k_page_stride_bytes,
-                    args.aux_page_stride_bytes, k_sink, k_win, seal_stash, bt,
-                    args.max_pages_per_slot, kv_heads, g, t0, s_hi, pos0, row0, boundary, s_lut,
-                    warp, lane);
+                    args.aux_page_stride_bytes, s_desc.k_sink, s_desc.k_win, seal_stash, s_desc.bt,
+                    args.max_pages_per_slot, kv_heads, g, t0, s_desc.s_hi, s_desc.pos0, s_desc.row0,
+                    s_desc.boundary, s_lut, tid >> 5, lane);
                 __syncthreads();
 
                 const bool active_tile = (t0 < my_lim);
@@ -1403,7 +1436,7 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, int m_groups, f
                 uint32_t pb1 = 0u;
                 if (active_tile) {
                     float s[4];
-                    gqa_tc_qk_score<Tag, HeadDim>(s_k, s_q_w, lane, s);
+                    gqa_tc_qk_score<Tag, HeadDim>(s_k, s_q + (tid >> 5) * 8 * HeadDim, lane, s);
                     const int k0 = t0 + gid;
                     const int k1 = t0 + gid + 8;
                     gqa_tc_softmax_step<HeadDim, false>(s, k0 < my_lim, k1 < my_lim, scale_log2e,
@@ -1413,18 +1446,19 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, int m_groups, f
 
                 stage_tc_dense_seal_kv_paged_cta<Tag, true, HeadDim>(
                     s_v, args.v_cache, args.aux_cache, args.v_page_stride_bytes,
-                    args.aux_page_stride_bytes, v_sink, v_win, seal_stash, bt,
-                    args.max_pages_per_slot, kv_heads, g, t0, s_hi, pos0, row0, boundary, s_lut,
-                    warp, lane);
+                    args.aux_page_stride_bytes, s_desc.v_sink, s_desc.v_win, seal_stash, s_desc.bt,
+                    args.max_pages_per_slot, kv_heads, g, t0, s_desc.s_hi, s_desc.pos0, s_desc.row0,
+                    s_desc.boundary, s_lut, tid >> 5, lane);
                 __syncthreads();
 
                 if (active_tile) gqa_tc_accum_v<false, HeadDim>(s_v, pb0, pb1, lane, o);
-                if (t0 + k_dm_tile < s_hi) __syncthreads();
+                if (t0 + k_dm_tile < s_desc.s_hi) __syncthreads();
             }
         }
 
-        const int ep_m_base = s_meta[4];
-        const int ep_local_m = s_meta[3] - ep_m_base;
+        const int warp = tid >> 5;
+        const int ep_m_base = s_desc.m_base;
+        const int ep_local_m = s_desc.slot_m - ep_m_base;
         if constexpr (Tag::k_is_seal) {
             if (warp < ep_local_m) {
                 l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 4);
@@ -1438,7 +1472,13 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, int m_groups, f
         __syncthreads();
 
         if (warp < ep_local_m) {
-            const int my_row = row0 + ep_m_base + warp;
+            const int sp = static_cast<int>(blockIdx.x);
+            const int g = static_cast<int>(blockIdx.y);
+            const int t4 = lane & 3;
+            const int q_heads = args.shape.q_heads;
+            const int gqa = s_desc.gqa;
+            const int q_group = s_desc.q_group;
+            const int my_row = s_desc.row0 + ep_m_base + warp;
             float* const s_out_w = reinterpret_cast<float*>(s_q) + warp * 2 * HeadDim;
 #pragma unroll 1
             for (int pair = 0; pair < 4; ++pair) {
@@ -1483,9 +1523,9 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, int m_groups, f
             }
         }
         const int next_m_base = ep_m_base + m_groups * k_dm_nw;
-        if (next_m_base >= s_meta[3]) break;
+        if (next_m_base >= s_desc.slot_m) break;
         __syncthreads();
-        if (tid == 0) s_meta[4] = next_m_base;
+        if (tid == 0) s_desc.m_base = next_m_base;
         __syncthreads();
     }
     pdl_launch_dependents();

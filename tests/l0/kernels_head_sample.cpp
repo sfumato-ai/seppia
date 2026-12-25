@@ -2071,8 +2071,8 @@ bool test_wave_r6a_extreme_temp_and_all_neg_inf(GpuContext& ctx, bool fast) {
     return ok;
 }
 
-bool test_lm_head_vocab_strip_rows128(const GpuContext& ctx, Rng& rng, bool fast) {
-    const int rows = fast ? 72 : 128;
+bool test_lm_head_vocab_strip_rows256(const GpuContext& ctx, Rng& rng, bool fast) {
+    const int rows = fast ? 136 : 256;
     const int vocab_strip_test = fast ? (16384 + 128) : (16384 + 257);
     constexpr int k_hidden = 256;
     constexpr std::size_t k_blas_ws_bytes = std::size_t{4} << 20;
@@ -2197,7 +2197,7 @@ bool test_lm_head_vocab_strip_rows128(const GpuContext& ctx, Rng& rng, bool fast
         for (std::size_t i = 0; i < ref.size(); ++i) ref_f64[i] = static_cast<double>(ref[i]);
         const double err = rel_l2(got, ref_f64);
         const bool pass = err < 1e-4;
-        std::printf("%s lm_head_vocab_strip_rows128 [%s]: scratch=%zu B rel_l2=%.2e\n",
+        std::printf("%s lm_head_vocab_strip_rows256 [%s]: scratch=%zu B rel_l2=%.2e\n",
                     pass ? "PASS" : "FAIL", tc.name, mc.total_bytes(), err);
         ok &= pass;
     }
@@ -2235,7 +2235,7 @@ int main(int argc, char** argv) {
         ok &= test_v26_all_zero_bitmask_and_padded_vocab_poison(ctx);
         ok &= test_verify_accept_64_rows_and_tree(ctx);
         ok &= test_wave_r6a_extreme_temp_and_all_neg_inf(ctx, fast);
-        ok &= test_lm_head_vocab_strip_rows128(ctx, rng, fast);
+        ok &= test_lm_head_vocab_strip_rows256(ctx, rng, fast);
         SEPPIA_TEST_CHECK(ok);
     });
 }

@@ -746,6 +746,29 @@ int compute_crossover_tokens(const CrossoverInput& in) noexcept {
     return std::clamp(static_cast<int>(std::floor(raw)), k_min_cross, k_max_cross);
 }
 
+bool is_pinned_hybrid_spill_profitable(const CrossoverInput& in) noexcept {
+    constexpr double k_hybrid_fixed_us = 60.0;
+    constexpr double k_min_hybrid_speedup = 1.35;
+    if (in.dram_gbps <= 0.0 || in.pcie_h2d_gbps <= 0.0 || in.cpu_gflops <= 0.0 || in.top_k <= 0 ||
+        in.expert_slab_bytes == 0 || in.eff_bytes_per_weight <= 0.0) {
+        return false;
+    }
+    const double alpha = std::clamp(in.hit_rate, 0.0, 1.0);
+    const double miss_frac = 1.0 - alpha;
+    const double eff_misses =
+        std::max(1.0, static_cast<double>(in.top_k) * std::pow(miss_frac, 2.5));
+    const double slab_kb = static_cast<double>(in.expert_slab_bytes) * 1e-3;
+    const double weights_k = slab_kb / in.eff_bytes_per_weight;
+    const double t_cpu_expert_us =
+        std::max(slab_kb / in.dram_gbps, (2.0 * weights_k) / in.cpu_gflops);
+    const double t_gpu_expert_us =
+        slab_kb * ((1.0 / in.pcie_h2d_gbps) + (in.hbm_gbps > 0.0 ? (1.0 / in.hbm_gbps) : 0.0));
+    const double t_cpu_layer_us = k_hybrid_fixed_us + eff_misses * t_cpu_expert_us;
+    const double t_gpu_layer_us = eff_misses * t_gpu_expert_us;
+    return std::isfinite(t_cpu_layer_us) && std::isfinite(t_gpu_layer_us) &&
+           t_gpu_layer_us >= k_min_hybrid_speedup * t_cpu_layer_us;
+}
+
 bool is_cpu_moe_isa_supported(const os::CpuFeatures& features, CpuMoeIsa isa) noexcept {
     if (isa == CpuMoeIsa::scalar) return true;
 #if defined(__x86_64__) || defined(_M_X64)
