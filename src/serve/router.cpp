@@ -332,13 +332,9 @@ struct ModelRouter::ScopedOpGuard {
 
     ~ScopedOpGuard() noexcept {
         if (!active) return;
-        bool notify = false;
-        {
-            std::lock_guard lk(router.router_mu_);
-            if (router.in_flight_ops_ > 0) --router.in_flight_ops_;
-            notify = (router.in_flight_ops_ == 0);
-        }
-        if (notify) router.ops_cv_.notify_all();
+        std::lock_guard lk(router.router_mu_);
+        if (router.in_flight_ops_ > 0) --router.in_flight_ops_;
+        if (router.in_flight_ops_ == 0) router.ops_cv_.notify_all();
     }
 
     ScopedOpGuard(const ScopedOpGuard&) = delete;

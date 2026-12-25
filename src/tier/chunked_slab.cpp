@@ -432,7 +432,8 @@ bool ChunkedHostStore::restore_chunked(uint64_t id, std::size_t total_bytes,
             }
 
             lock.lock();
-            if (cancel.is_requested()) return false;
+            const auto after_meta = spill_tier_->meta(disk_id);
+            if ((after_meta && after_meta != disk_meta) || cancel.is_requested()) return false;
             record_slot_locked(alloc->id, stream);
             chunks_.slab().mark_restorable(alloc->id);
             pin_guard.reset();
@@ -443,8 +444,12 @@ bool ChunkedHostStore::restore_chunked(uint64_t id, std::size_t total_bytes,
         drain_and_spill_locked(evicted, disk_id);
         Store* const spill = spill_tier_.get();
         lock.unlock();
-        return spill->restore_chunked(disk_id, total_bytes, read_chunk, stream, cancel) &&
-               !cancel.is_requested();
+        if (!spill->restore_chunked(disk_id, total_bytes, read_chunk, stream, cancel) ||
+            cancel.is_requested()) {
+            return false;
+        }
+        const auto after_meta = spill->meta(disk_id);
+        return !after_meta || after_meta == disk_meta;
     }
 
     const auto alloc = chunks_.slab().lookup(id);

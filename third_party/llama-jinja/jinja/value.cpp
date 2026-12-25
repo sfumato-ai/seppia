@@ -1045,6 +1045,7 @@ const func_builtins& value_array_t::get_builtins() const {
              // need to use const_cast here to modify the array
              value_array_t* arr_editable = const_cast<value_array_t*>(arr);
              arr_editable->push_back(args.get_pos(1));
+             args.ctx.track_mutated(args.get_pos(0));
              return args.get_pos(0);
          }},
         {"pop",

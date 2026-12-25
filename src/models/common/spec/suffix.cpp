@@ -272,12 +272,12 @@ void SuffixIndex::reset() noexcept {
     if (log::is_zdr()) {
         scrub_vec(hist_);
         scrub_vec(ckpt_hist_);
+        ckpt_hist_.clear();
+        ckpt_origin_pos_ = 0;
     }
     hist_.clear();
     prev_.clear();
-    ckpt_hist_.clear();
     origin_pos_ = 0;
-    ckpt_origin_pos_ = 0;
     bump_gen();
 }
 

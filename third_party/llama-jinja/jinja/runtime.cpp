@@ -684,6 +684,7 @@ value set_statement::execute_impl(context& ctx) {
         }
         auto obj_ptr = cast_val<value_object>(object);
         obj_ptr->insert(prop_name, rhs);
+        ctx.track_mutated(object);
 
     } else {
         throw std::runtime_error("Invalid LHS inside assignment expression: " + assignee->type());

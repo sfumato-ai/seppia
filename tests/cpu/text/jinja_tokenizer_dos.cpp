@@ -795,6 +795,14 @@ void test_f4e_json_checked_jinja_pyjson_tokenizer_and_zdr_cache() {
             "{{ " + std::string(140, '(') + "1" + std::string(140, ')') + " }}";
         SEPPIA_TEST_THROWS((void)text::JinjaTemplate(deep_ast), text::TemplateError);
 
+        std::string deep_not = "{{ ";
+        for (int i = 0; i < 64; ++i) deep_not += "not ";
+        deep_not += "true }}";
+        SEPPIA_TEST_THROWS((void)text::JinjaTemplate(deep_not), text::TemplateError);
+
+        const std::string deep_unary = "{{ " + std::string(64, '-') + "1 }}";
+        SEPPIA_TEST_THROWS((void)text::JinjaTemplate(deep_unary), text::TemplateError);
+
         OrderedJson deep_ctx = 1;
         for (int i = 0; i < 70; ++i) {
             OrderedJson wrap = OrderedJson::object();
@@ -808,6 +816,14 @@ void test_f4e_json_checked_jinja_pyjson_tokenizer_and_zdr_cache() {
             "{% set a = [] %}{% set _ = a.append(a) %}{{ a }}");
         const std::string cyc = self_ref.render(OrderedJson::object());
         SEPPIA_TEST_CHECK(cyc.find("...") != std::string::npos);
+
+        text::JinjaTemplate self_ref_overwritten(
+            "{% set a = [] %}{% set _ = a.append(a) %}{% set a = 0 %}{{ a }}");
+        SEPPIA_TEST_EQ(self_ref_overwritten.render(OrderedJson::object()), std::string("0"));
+
+        text::JinjaTemplate self_ref_ns(
+            "{% set ns = namespace() %}{% set ns.self = ns %}{{ ns }}");
+        SEPPIA_TEST_CHECK(self_ref_ns.render(OrderedJson::object()).find("...") != std::string::npos);
 
         text::JinjaTemplate div0("{{ 5 is divisibleby(0) }}");
         SEPPIA_TEST_THROWS((void)div0.render(OrderedJson::object()), text::TemplateError);

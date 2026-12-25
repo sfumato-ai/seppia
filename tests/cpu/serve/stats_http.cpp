@@ -301,14 +301,28 @@ void test_queue_full_503() {
     TestServer ts(std::move(cfg), fmt, opts);
     const std::string payload = chat_req("inkling-2-mini-busy", "hold", {{"stream", false}}).dump();
 
+    std::exception_ptr first_err;
     std::thread first([&] {
-        httplib::Client c1("127.0.0.1", ts.server.port());
-        c1.set_read_timeout(5, 0);
-        (void)post_raw(c1, "/v1/chat/completions", payload, 200);
+        try {
+            httplib::Client c1("127.0.0.1", ts.server.port());
+            c1.set_read_timeout(5, 0);
+            (void)post_raw(c1, "/v1/chat/completions", payload, 200);
+        } catch (...) {
+            first_err = std::current_exception();
+            {
+                std::lock_guard lk(mu);
+                started = true;
+            }
+            cv.notify_all();
+        }
     });
     {
         std::unique_lock lk(mu);
         cv.wait(lk, [&] { return started; });
+    }
+    if (first_err) {
+        first.join();
+        std::rethrow_exception(first_err);
     }
     const auto r2 = post_raw(ts.cli, "/v1/chat/completions", payload, 503);
     SEPPIA_TEST_EQ(r2.get_header_value("Retry-After"), std::string("1"));
@@ -318,6 +332,7 @@ void test_queue_full_503() {
     }
     cv.notify_all();
     first.join();
+    if (first_err) std::rethrow_exception(first_err);
 }
 
 void test_lazy_start_is_ready() {
@@ -1673,6 +1688,7 @@ void test_serve_stats_live_elastic_vmm_tsan() {
                             good_reads.fetch_add(1, std::memory_order_relaxed);
                         }
                     }
+                    std::this_thread::yield();
                 } while (!stop_readers.load(std::memory_order_acquire));
             } catch (...) {
                 reader_errors[static_cast<std::size_t>(t)] = std::current_exception();

@@ -100,6 +100,16 @@ def _ctest_zero_skip(
     if repeat > 1:
         cmd += ["--repeat", f"until-fail:{repeat}"]
     env = os.environ.copy()
+    if "LSAN_OPTIONS" in env:
+        parts = []
+        for token in env["LSAN_OPTIONS"].split(":"):
+            if token.startswith("suppressions="):
+                raw_path = token[len("suppressions="):]
+                p = Path(raw_path)
+                if not p.is_absolute() and (ROOT / p).is_file():
+                    token = f"suppressions={(ROOT / p).resolve()}"
+            parts.append(token)
+        env["LSAN_OPTIONS"] = ":".join(parts)
     if hide_gpu:
         env["CUDA_VISIBLE_DEVICES"] = ""
         print(f"\n==> CUDA_VISIBLE_DEVICES=\"\" {_fmt_cmd(cmd)}", flush=True)

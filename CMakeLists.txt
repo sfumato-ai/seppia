@@ -1349,7 +1349,7 @@ if(SEPPIA_BUILD_TESTS)
                        models_footprint_conservation planner_properties placement_frontier
                        PROPERTIES TIMEOUT 360)
   set_tests_properties(planner_properties planner_exhaustive PROPERTIES PROCESSORS 4)
-  set_tests_properties(elastic_vmm_invariants serve_openai_spec serve_tool_matrix concurrency
+  set_tests_properties(elastic_vmm_invariants serve_stats_http serve_openai_spec serve_tool_matrix concurrency
                        PROPERTIES TIMEOUT 180)
   set_tests_properties(text_jinja_tokenizer_dos engine_loop models_kv_pool
                        scheduler_fairness_invariants mixed_prefill_decode_fairness

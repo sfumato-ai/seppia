@@ -96,6 +96,11 @@ struct value_t {
     value_t(const value_t&) = default;
     virtual ~value_t()      = default;
 
+    virtual void clear_children() noexcept {
+        val_arr.clear();
+        val_obj.clear();
+    }
+
     // Note: only for debugging and error reporting purposes
     virtual std::string type() const { return ""; }
 
@@ -594,6 +599,12 @@ struct value_object_t : public value_t {
     }
 
     virtual bool as_bool() const override { return !unordered.empty(); }
+
+    void clear_children() noexcept override {
+        val_arr.clear();
+        val_obj.clear();
+        unordered.clear();
+    }
 
     virtual bool has_key(const value& key) override {
         if (!key->is_immutable() || !key->is_hashable()) {

@@ -107,7 +107,7 @@ struct context {
     std::size_t max_string_bytes = 16u * 1024u * 1024u;
     std::size_t max_output_bytes = 16u * 1024u * 1024u;
     std::size_t max_array_len    = 65536u;
-    int max_call_depth           = 64;
+    int max_call_depth           = 32;
     int call_depth               = 0;
 
     void check_string_bytes(std::size_t bytes) const {
@@ -136,7 +136,17 @@ struct context {
         current_time = std::time(nullptr);
     }
 
-    ~context() = default;
+    ~context() noexcept {
+        if (mutated_containers && mutated_containers.use_count() == 1) {
+            for (const auto& wp : *mutated_containers) {
+                if (auto ptr = wp.lock()) ptr->clear_children();
+            }
+        }
+    }
+
+    void track_mutated(const value& val) {
+        if (val && mutated_containers) mutated_containers->emplace_back(val);
+    }
 
     // Keep macro definition scopes alive for this render. Callables refer back weakly,
     // so an environment containing its own macro does not form an ownership cycle.
@@ -152,7 +162,8 @@ struct context {
         : src(caller.src), current_time(caller.current_time), checkpoint(caller.checkpoint),
           max_string_bytes(caller.max_string_bytes), max_output_bytes(caller.max_output_bytes),
           max_array_len(caller.max_array_len), max_call_depth(caller.max_call_depth),
-          call_depth(caller.call_depth + 1), captured_scopes(caller.captured_scopes) {
+          call_depth(caller.call_depth + 1), captured_scopes(caller.captured_scopes),
+          mutated_containers(caller.mutated_containers) {
         if (call_depth > max_call_depth) {
             throw std::runtime_error("template macro recursion depth limit exceeded");
         }
@@ -167,7 +178,7 @@ struct context {
           max_string_bytes(parent.max_string_bytes), max_output_bytes(parent.max_output_bytes),
           max_array_len(parent.max_array_len), max_call_depth(parent.max_call_depth),
           call_depth(parent.call_depth), frame(std::make_shared<scope_frame>(parent.frame)),
-          captured_scopes(parent.captured_scopes) {}
+          captured_scopes(parent.captured_scopes), mutated_containers(parent.mutated_containers) {}
 
     value get_val(const std::string& name) {
         for (scope_frame* f = frame.get(); f != nullptr; f = f->parent.get()) {
@@ -197,6 +208,8 @@ private:
     scope_frame_ptr frame;
     std::shared_ptr<std::vector<scope_frame_ptr>> captured_scopes =
         std::make_shared<std::vector<scope_frame_ptr>>();
+    std::shared_ptr<std::vector<std::weak_ptr<value_t>>> mutated_containers =
+        std::make_shared<std::vector<std::weak_ptr<value_t>>>();
 };
 
 // utils for visiting AST nodes

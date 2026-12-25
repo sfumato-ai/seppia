@@ -33,11 +33,13 @@ void test_wide_verify_oom_atomic_and_unpoisoned(GpuContext& ctx) {
     ledger.refresh(cuda::observe_memory, false, {&k_gpu, 1});
     const auto snap = ledger.inspect(k_gpu);
     SEPPIA_TEST_CHECK(snap.has_value());
+    const std::size_t base_used =
+        std::max(snap->account.owned_bytes, snap->account.observed_used_bytes);
 
     {
         perf::state().reset();
         const admission::Ledger::Budget tight(
-            ledger, {{k_gpu, snap->account.free_bytes, snap->account.owned_bytes}});
+            ledger, {{k_gpu, snap->account.free_bytes, base_used}});
         WideVerifyRuntime wide{};
         const bool ok1 = init_wide_verify_runtime(wide, 128, false, 0, ctx.stream.get(),
                                                   synthetic_scratch_bytes, noop_bind_tables);
@@ -89,8 +91,8 @@ void test_wide_verify_oom_atomic_and_unpoisoned(GpuContext& ctx) {
             const std::size_t sc = synthetic_scratch_bytes(cand, p);
             return sc + static_cast<std::size_t>(cand) * (std::size_t{4} << 20);
         };
-        const std::size_t cap_16 = snap->account.owned_bytes + probe_need(16) + (std::size_t{80} << 20);
-        const std::size_t cap_128 = snap->account.owned_bytes + probe_need(128);
+        const std::size_t cap_16 = base_used + probe_need(16) + (std::size_t{80} << 20);
+        const std::size_t cap_128 = base_used + probe_need(128);
         if (cap_16 < cap_128) {
             const admission::Ledger::Budget step_down_budget(
                 ledger, {{k_gpu, std::size_t{0}, cap_16}});

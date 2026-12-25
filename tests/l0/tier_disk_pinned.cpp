@@ -269,6 +269,7 @@ int main() {
         {
             test::ScopedEnv ram_env("SEPPIA_HOST_RAM_MB", "8");
             test::ScopedEnv pin_env("SEPPIA_HOST_PIN_LIMIT_MB", "4");
+            test::ScopedEnv headroom_env("SEPPIA_HOST_PIN_HEADROOM_MB", "8");
             perf::state().reset();
             tier::Settings auto_cfg{};
             auto_cfg.host_mode = tier::HostMode::auto_size;

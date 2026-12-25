@@ -12,7 +12,8 @@
 
 namespace jinja {
 
-constexpr int k_max_parse_depth = 128;
+constexpr int k_max_parse_depth = 96;
+constexpr int k_max_expr_depth  = 32;
 
 // Helper to check type without asserting (useful for logic)
 template <typename T>
@@ -24,13 +25,14 @@ class parser {
     const std::vector<token>& tokens;
     size_t current = 0;
     int depth      = 0;
+    int expr_depth = 0;
 
     std::string source; // for error reporting
 
     struct DepthGuard {
         int& depth;
-        DepthGuard(int& d, const std::string& src, size_t pos) : depth(d) {
-            if (++depth > k_max_parse_depth) {
+        DepthGuard(int& d, int limit, const std::string& src, size_t pos) : depth(d) {
+            if (++depth > limit) {
                 --depth;
                 throw parser_exception("Parser Error: maximum AST nesting depth exceeded", src, pos);
             }
@@ -104,7 +106,7 @@ private:
     }
 
     statement_ptr parse_any() {
-        DepthGuard guard(depth, source, peek().pos);
+        DepthGuard guard(depth, k_max_parse_depth, source, peek().pos);
         size_t start_pos = current;
         switch (peek().t) {
         case token::comment:
@@ -246,7 +248,7 @@ private:
     }
 
     statement_ptr parse_if_statement(size_t start_pos) {
-        DepthGuard guard(depth, source, peek().pos);
+        DepthGuard guard(depth, k_max_parse_depth, source, peek().pos);
         auto test = parse_expression();
         expect(token::close_statement, "Expected %}");
 
@@ -323,7 +325,7 @@ private:
     }
 
     statement_ptr parse_expression() {
-        DepthGuard guard(depth, source, peek().pos);
+        DepthGuard guard(expr_depth, k_max_expr_depth, source, peek().pos);
         // Choose parse function with lowest precedence
         return parse_if_expression();
     }
@@ -375,6 +377,7 @@ private:
     statement_ptr parse_logical_negation_expression() {
         // Try parse unary operators
         if (is_identifier("not")) {
+            DepthGuard guard(expr_depth, k_max_expr_depth, source, peek().pos);
             size_t start_pos = current;
             auto op          = next();
             return mk_stmt<unary_expression>(start_pos, op, parse_logical_negation_expression());
@@ -472,6 +475,7 @@ private:
 
     statement_ptr parse_unary_expression() {
         if (is(token::unary_operator)) {
+            DepthGuard guard(expr_depth, k_max_expr_depth, source, peek().pos);
             size_t start_pos = current;
             auto op          = next();
             return mk_stmt<unary_expression>(start_pos, op, parse_unary_expression());
@@ -576,7 +580,7 @@ private:
     }
 
     statement_ptr parse_primary_expression() {
-        DepthGuard guard(depth, source, peek().pos);
+        DepthGuard guard(depth, k_max_parse_depth, source, peek().pos);
         size_t start_pos = current;
         auto t           = next();
         switch (t.t) {

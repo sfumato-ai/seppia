@@ -39,6 +39,7 @@ quantize_x_q8_topk_s8tc_kernel(const __nv_bfloat16* __restrict__ x, int m, int c
     const float xf = __bfloat162float(
         x[static_cast<std::size_t>(mi) * static_cast<std::size_t>(cols) +
           static_cast<std::size_t>(b) * 32u + static_cast<std::size_t>(lane)]);
+    const bool has_nan = __any_sync(0xFFFFFFFFu, isnan(xf));
     float amax = fabsf(xf);
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -46,8 +47,9 @@ quantize_x_q8_topk_s8tc_kernel(const __nv_bfloat16* __restrict__ x, int m, int c
     }
     float d = 0.0f;
     float inv_d = 0.0f;
-    const bool valid = valid_quant_amax(amax);
+    const bool valid = !has_nan && valid_quant_amax(amax);
     quant_scale_pair(amax, 127.0f, d, inv_d);
+    if (has_nan) d = __int_as_float(0x7FC00000);
     const int32_t q = valid ? max(-127, min(127, __float2int_rn(xf * inv_d))) : 0;
     const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
     const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);

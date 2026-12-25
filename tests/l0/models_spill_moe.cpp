@@ -725,8 +725,10 @@ void test_protected_spill_fill(GpuCtx& ctx) {
     }
     auto& ledger = cuda::memory_ledger();
     const admission::Resource device{admission::ResourceKind::device, 0};
-    const auto owned = ledger.inspect(device).value().account.owned_bytes;
-    admission::Ledger::Budget cap(ledger, {{device, 0, owned}});
+    const auto acc = ledger.inspect(device).value().account;
+    const auto owned = acc.owned_bytes;
+    const auto base_used = std::max(acc.owned_bytes, acc.observed_used_bytes);
+    admission::Ledger::Budget cap(ledger, {{device, 0, base_used}});
     const int tokens = spill->crossover_tokens() + 64;
     const auto gran = cuda::vmm_granularity_bytes();
     std::array<const void*, 2> banks{};

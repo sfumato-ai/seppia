@@ -62,9 +62,20 @@ void test_device_budget() {
         }
         return std::size_t{0};
     };
+    const auto effective_used = [&] {
+        for (const auto& limit : ledger.snapshot().limits) {
+            if (limit.resource == device) {
+                return std::max(limit.account.owned_bytes, limit.account.observed_used_bytes);
+            }
+        }
+        return std::size_t{0};
+    };
+    const Ledger::Budget base_budget(ledger, {{device, 0, {}}});
+    ledger.refresh(cuda::observe_memory);
     const auto before = owned();
     {
-        const Ledger::Budget budget(ledger, {{device, 0, before + 4096}});
+        const auto base_used = effective_used();
+        const Ledger::Budget budget(ledger, {{device, 0, base_used + 4096}});
         ledger.refresh(cuda::observe_memory);
         cuda::Arena arena(4096);
         void* const pointer = arena.data();
@@ -93,7 +104,8 @@ void test_device_budget() {
     }
     SEPPIA_TEST_EQ(owned(), before);
     {
-        const Ledger::Budget budget(ledger, {{device, 0, before + 4096}});
+        const auto base_used = effective_used();
+        const Ledger::Budget budget(ledger, {{device, 0, base_used + 4096}});
         auto contiguous = cuda::Heap::make_fallback();
         contiguous.reserve(4096);
         SEPPIA_TEST_EQ(owned(), before + 4096);
@@ -103,7 +115,8 @@ void test_device_budget() {
     }
     SEPPIA_TEST_EQ(owned(), before);
     if (const auto granule = cuda::vmm_granularity_bytes(id)) {
-        const Ledger::Budget budget(ledger, {{device, 0, before + 2 * granule}});
+        const auto base_used = effective_used();
+        const Ledger::Budget budget(ledger, {{device, 0, base_used + 2 * granule}});
         cuda::Heap source, target;
         source.reserve(3 * granule);
         target.reserve(2 * granule);

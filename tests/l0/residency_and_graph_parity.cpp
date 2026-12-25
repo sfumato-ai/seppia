@@ -148,7 +148,10 @@ void verify_graph_admission(const GpuContext& ctx) {
     } catch (const Exhausted& error) {
         SEPPIA_TEST_EQ(error.resource.kind, ResourceKind::graph_keys);
     }
-    SEPPIA_TEST_THROWS(model::capture_or_replay(cache, 4, stream, unexpected), Exhausted);
+    const auto full = model::capture_or_replay(cache, 4, stream, unexpected);
+    SEPPIA_TEST_EQ(full.status, GraphReplay::fallback);
+    SEPPIA_TEST_CHECK(full.error != nullptr &&
+                      std::string_view(full.error) == "graph_cache_full");
     SEPPIA_TEST_EQ(cache.entries.size(), 2u);
     {
         cuda::DeviceBuffer retained(256);

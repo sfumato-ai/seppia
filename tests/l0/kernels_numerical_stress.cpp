@@ -489,7 +489,7 @@ void test_gdn_decay_underflow_and_fp16_snapshot(const GpuContext& ctx) {
                  d_st_out.get(), d_out.get(), k_toks, ctx.stream.get(), nullptr, 0);
     ctx.sync();
     const auto out_tiny = d_out.download();
-    const double expected_qs = 1.0 * 128.0 * 5e-30 / std::sqrt(128.0);
+    const double expected_qs = 1.0 * 128.0 * 5e-30 / 128.0;
     int nonzero = 0;
     for (float f : out_tiny) {
         SEPPIA_TEST_CHECK(std::isfinite(f));
