@@ -123,10 +123,11 @@ void test_layer_streamer_unwind(const GpuContext& ctx) {
         auto pin = cuda::try_pin(st.total_bytes);
         if (pin.has_value()) {
             st.host_pinned = std::move(*pin);
+            std::memset(st.host_pinned.data(), 0x3C, st.total_bytes);
         } else {
             st.host_fallback.resize(st.total_bytes);
+            std::memset(st.host_fallback.data(), 0x3C, st.total_bytes);
         }
-        std::memset(st.host_base(), 0x3C, st.total_bytes);
 
         cuda::DeviceBuffer stage_dev(2u * k_slot_bytes);
         vh::StageBuffer stage{};
