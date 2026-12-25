@@ -1444,6 +1444,96 @@ void test_f4d_abort_backpressure_keepalive_sync_drain_and_metrics() {
     }
 }
 
+void test_sse_no_lost_terminal_wake_between_record_stats_and_finish() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    FakeConfig cfg;
+    cfg.model_id = "wake-race-model";
+    cfg.default_tokens = fmt.tokenizer().encode("ack", true);
+
+    serve::ServerOptions opts;
+    opts.model_id = "wake-race-model";
+    opts.max_queue = 16;
+    opts.http.heartbeat_interval_ms = 0;
+    opts.http.parse_threads = 2;
+    opts.http.reactor_shards = 1;
+    test::TestServer ts(std::move(cfg), fmt, std::move(opts));
+    ts.cli.set_read_timeout(2, 0);
+
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool client_saw_sse = false;
+
+    const log::EntrySinkId sink_id = log::add_entry_sink([&](const log::Entry& e) {
+        if (e.message.starts_with("request id=")) {
+            std::unique_lock lk(gate_mu);
+            gate_cv.wait_for(lk, std::chrono::milliseconds(50), [&] { return client_saw_sse; });
+        }
+    });
+    struct SinkGuard {
+        log::EntrySinkId id;
+        ~SinkGuard() noexcept { log::remove_entry_sink(id); }
+    } sink_guard{sink_id};
+
+    std::atomic<bool> stop_noise{false};
+    std::vector<std::thread> noise;
+    for (int t = 0; t < 2; ++t) {
+        noise.emplace_back([&] {
+            while (!stop_noise.load(std::memory_order_relaxed)) {
+                (void)ts.router->in_flight_requests();
+            }
+        });
+    }
+    struct NoiseGuard {
+        std::atomic<bool>& stop;
+        std::vector<std::thread>& threads;
+        ~NoiseGuard() noexcept {
+            stop.store(true, std::memory_order_release);
+            for (auto& w : threads) {
+                if (w.joinable()) w.join();
+            }
+        }
+    } noise_guard{stop_noise, noise};
+
+    const Json req{
+        {"model", "wake-race-model"},
+        {"max_tokens", 16},
+        {"thinking", {{"type", "disabled"}}},
+        {"stream", true},
+        {"messages", Json::array({{{"role", "user"}, {"content", "ping"}}})},
+    };
+    const std::string req_dump = req.dump();
+
+    for (int iter = 0; iter < 64; ++iter) {
+        {
+            std::lock_guard lk(gate_mu);
+            client_saw_sse = false;
+        }
+        std::string body;
+        auto res = ts.cli.Post(
+            "/v1/messages", httplib::Headers{}, req_dump, "application/json",
+            [&](const char* data, std::size_t len) {
+                body.append(data, len);
+                if (body.find("text_delta") != std::string::npos) {
+                    std::lock_guard lk(gate_mu);
+                    client_saw_sse = true;
+                    gate_cv.notify_all();
+                }
+                return true;
+            });
+        {
+            std::lock_guard lk(gate_mu);
+            client_saw_sse = true;
+            gate_cv.notify_all();
+        }
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 200);
+        const auto evs = test::parse_named_sse(body);
+        SEPPIA_TEST_CHECK(!evs.empty());
+        SEPPIA_TEST_EQ(evs.front().event, std::string("message_start"));
+        SEPPIA_TEST_EQ(evs.back().event, std::string("message_stop"));
+    }
+}
+
 int run_bench_server(int port, double token_delay_ms, int max_queue, int max_conns) {
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
     FakeConfig cfg;
@@ -1514,5 +1604,6 @@ int main(int argc, char** argv) {
         test_sse_rst_holds_lease_until_worker_exits_and_swap_pool_drain();
         test_f4d_reactor_half_close_compaction_exceptions_and_stop_order();
         test_f4d_abort_backpressure_keepalive_sync_drain_and_metrics();
+        test_sse_no_lost_terminal_wake_between_record_stats_and_finish();
     });
 }

@@ -1684,7 +1684,7 @@ struct ChatService::JobSession {
     }
 
     SsePumpStatus pump_sse(std::string& out) {
-        wake_pending.store(false, std::memory_order_release);
+        wake_pending.store(false, std::memory_order_seq_cst);
         std::shared_ptr<JobKeepalive> released_ka;
         std::shared_ptr<Scheduler> sched_to_withdraw;
         SsePumpStatus result = SsePumpStatus::more;
@@ -1975,7 +1975,9 @@ struct ChatService::JobSession {
     void run_sync_drain() {
         struct RunningReset {
             JobSession& self;
+            bool cleared = false;
             ~RunningReset() noexcept {
+                if (cleared) return;
                 std::lock_guard lk(self.sync_mu);
                 self.sync_running = false;
                 self.sync_pending = false;
@@ -1990,7 +1992,12 @@ struct ChatService::JobSession {
                 std::lock_guard slk(session_mu);
                 done = finished;
             }
-            if (done || !sync_pending) return;
+            if (done || !sync_pending) {
+                sync_running = false;
+                sync_pending = false;
+                reset_guard.cleared = true;
+                return;
+            }
             sync_pending = false;
         }
     }
@@ -2168,7 +2175,7 @@ void ChatService::launch_session(
                         if (!s->terminal_wake_sent.exchange(true, std::memory_order_acq_rel)) {
                             handle.wake_sse();
                         }
-                    } else if (!s->wake_pending.exchange(true, std::memory_order_acq_rel)) {
+                    } else if (!s->wake_pending.exchange(true, std::memory_order_seq_cst)) {
                         handle.wake_sse();
                     }
                 }

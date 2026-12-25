@@ -1,3 +1,4 @@
+#include "core/log.h"
 #include "engine/fake.h"
 #include "engine/scheduler.h"
 #include "test_support.h"
@@ -420,6 +421,38 @@ void test_submit_immediately_after_finish_no_spurious_503() {
     }
 }
 
+void test_try_stats_held_until_finish() {
+    FakeConfig cfg;
+    cfg.default_tokens = {7, 8};
+    FakeEngine engine(std::move(cfg));
+    Scheduler sched(engine, {999}, 1);
+
+    auto job = std::make_shared<Job>(std::vector<int32_t>{1, 2}, 4, Sampling{});
+    std::atomic<bool> saw_request_log{false};
+    std::atomic<bool> had_stats_before_finish{false};
+    const log::EntrySinkId sink_id = log::add_entry_sink([&](const log::Entry& e) {
+        if (e.message.starts_with("request id=" + job->id + " ")) {
+            saw_request_log.store(true, std::memory_order_release);
+            if (job->try_stats().has_value()) {
+                had_stats_before_finish.store(true, std::memory_order_release);
+            }
+        }
+    });
+    struct SinkGuard {
+        log::EntrySinkId id;
+        ~SinkGuard() noexcept { log::remove_entry_sink(id); }
+    } sink_guard{sink_id};
+
+    SEPPIA_TEST_CHECK(sched.submit(job));
+    const auto toks = drain_job(*job);
+    SEPPIA_TEST_EQ(toks.size(), std::size_t{2});
+    SEPPIA_TEST_CHECK(saw_request_log.load(std::memory_order_acquire));
+    SEPPIA_TEST_CHECK(!had_stats_before_finish.load(std::memory_order_acquire));
+    const auto st = job->try_stats();
+    SEPPIA_TEST_CHECK(st.has_value());
+    SEPPIA_TEST_EQ(st->generated_tokens, 2);
+}
+
 }  // namespace
 
 int main() {
@@ -434,5 +467,6 @@ int main() {
         test_wake_callback_reentrancy_and_late_bind();
         test_throwing_wake_callback_does_not_hang_or_leak_sentinel();
         test_submit_immediately_after_finish_no_spurious_503();
+        test_try_stats_held_until_finish();
     });
 }

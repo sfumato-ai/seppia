@@ -138,8 +138,8 @@ GenerateStats Job::wait_stats() const {
 
 std::optional<GenerateStats> Job::try_stats() const {
     std::lock_guard lock(mu_);
-    if (stats_.has_value()) return stats_;
     if (!finished_) return std::nullopt;
+    if (stats_.has_value()) return stats_;
     GenerateStats fallback{};
     fallback.prompt_tokens = static_cast<int>(prompt_ids.size());
     fallback.reused_tokens = reused_tokens_.load(std::memory_order_acquire);
