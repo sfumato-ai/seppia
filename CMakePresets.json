@@ -89,6 +89,40 @@
       }
     },
     {
+      "name": "native-win",
+      "displayName": "Native Windows build (auto GPU arch + /arch:AVX2 + LTO)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/native",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "SEPPIA_ENABLE_LEGACY_ARCH": "OFF",
+        "SEPPIA_TARGET_ARCH": "",
+        "SEPPIA_HOST_NATIVE": "ON",
+        "CMAKE_INTERPROCEDURAL_OPTIMIZATION": "ON"
+      }
+    },
+    {
+      "name": "custom-win",
+      "displayName": "Custom Windows build (explicit CPU target; edit SEPPIA_CPU_ARCH)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/custom",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "SEPPIA_ENABLE_LEGACY_ARCH": "OFF",
+        "SEPPIA_CPU_ARCH": "AVX2"
+      }
+    },
+    {
       "name": "release",
       "inherits": "dev",
       "displayName": "Release build (sm_86, sm_89, sm_120, CLI only)",
@@ -156,6 +190,14 @@
     {
       "name": "native",
       "configurePreset": "native"
+    },
+    {
+      "name": "native-win",
+      "configurePreset": "native-win"
+    },
+    {
+      "name": "custom-win",
+      "configurePreset": "custom-win"
     },
     {
       "name": "release",

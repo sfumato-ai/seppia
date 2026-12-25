@@ -42,7 +42,14 @@ function(seppia_detect_native_gpu_arch out_var)
       "GPU index to build for when SEPPIA_ENABLE_LEGACY_ARCH=OFF (default: first GPU)")
   set(${out_var} "" PARENT_SCOPE)
   if(NOT SEPPIA_NVIDIA_SMI)
-    find_program(SEPPIA_NVIDIA_SMI NAMES nvidia-smi)
+    if(WIN32)
+      # The driver package installs nvidia-smi.exe under %SystemRoot%; PATH
+      # lookup alone misses it in shells that do not carry the driver env.
+      find_program(SEPPIA_NVIDIA_SMI NAMES nvidia-smi
+        HINTS "$ENV{SystemRoot}/System32")
+    else()
+      find_program(SEPPIA_NVIDIA_SMI NAMES nvidia-smi)
+    endif()
   endif()
   if(NOT SEPPIA_NVIDIA_SMI)
     message(WARNING
@@ -117,11 +124,112 @@ function(seppia_detect_native_gpu_arch out_var)
   set(${out_var} "${_seppia_sel_arch}" PARENT_SCOPE)
 endfunction()
 
+# Windows counterpart of seppia_configure_host_tuning: maps the same inputs
+# onto MSVC / clang-cl flags. MSVC has no -march=native equivalent, so
+# SEPPIA_HOST_NATIVE maps to a conservative /arch:AVX2 baseline; explicit
+# SEPPIA_CPU_ARCH values are matched against the MSVC /arch allowlist (or
+# used as a clang -march value under clang-cl). SEPPIA_CPU_TUNE has no MSVC
+# equivalent and is ignored with a status note. Tuning flags apply to C++
+# targets only: they are deliberately not forwarded to nvcc, because /arch
+# values do not survive -Xcompiler quoting reliably.
+function(seppia_configure_msvc_tuning)
+  set(SEPPIA_HOST_NATIVE_FLAGS "")
+  if(NOT SEPPIA_HOST_NATIVE AND NOT SEPPIA_CPU_ARCH AND NOT SEPPIA_CPU_TUNE)
+    return()
+  endif()
+  set(_seppia_tuning_flags "")
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    set(_seppia_march "")
+    set(_seppia_mtune "")
+    if(SEPPIA_CPU_ARCH)
+      set(_seppia_march "${SEPPIA_CPU_ARCH}")
+    elseif(SEPPIA_HOST_NATIVE)
+      set(_seppia_march "native")
+    endif()
+    if(SEPPIA_CPU_TUNE)
+      set(_seppia_mtune "${SEPPIA_CPU_TUNE}")
+    elseif(SEPPIA_HOST_NATIVE)
+      set(_seppia_mtune "native")
+    endif()
+    if(_seppia_march)
+      if(NOT _seppia_march MATCHES "^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+        message(WARNING "seppia: rejecting SEPPIA_CPU_ARCH='${_seppia_march}' (unexpected characters)")
+      else()
+        unset(_seppia_has_march CACHE)
+        check_cxx_compiler_flag("-march=${_seppia_march}" _seppia_has_march)
+        if(_seppia_has_march)
+          list(APPEND _seppia_tuning_flags "-march=${_seppia_march}")
+        else()
+          message(WARNING "seppia: clang-cl does not accept -march=${_seppia_march}; ignoring it")
+        endif()
+      endif()
+    endif()
+    if(_seppia_mtune)
+      if(NOT _seppia_mtune MATCHES "^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+        message(WARNING "seppia: rejecting SEPPIA_CPU_TUNE='${_seppia_mtune}' (unexpected characters)")
+      else()
+        unset(_seppia_has_tune CACHE)
+        check_cxx_compiler_flag("-mtune=${_seppia_mtune}" _seppia_has_tune)
+        if(_seppia_has_tune)
+          list(APPEND _seppia_tuning_flags "-mtune=${_seppia_mtune}")
+        else()
+          message(WARNING "seppia: clang-cl does not accept -mtune=${_seppia_mtune}; ignoring it")
+        endif()
+      endif()
+    endif()
+    if(SEPPIA_HOST_NATIVE)
+      foreach(_seppia_extra IN ITEMS -O3 -fno-semantic-interposition)
+        unset(_seppia_has_extra CACHE)
+        check_cxx_compiler_flag("${_seppia_extra}" _seppia_has_extra)
+        if(_seppia_has_extra)
+          list(APPEND _seppia_tuning_flags "${_seppia_extra}")
+        else()
+          message(STATUS "seppia: clang-cl does not support ${_seppia_extra}; skipping it")
+        endif()
+      endforeach()
+    endif()
+  elseif(MSVC)
+    set(_seppia_arch_allowlist
+        "SSE2;SSE3;SSSE3;SSE4.0;SSE4.1;SSE4.2;AVX;AVX2;AVX512;ARM64;ARM64EC")
+    if(SEPPIA_CPU_ARCH)
+      string(TOUPPER "${SEPPIA_CPU_ARCH}" _seppia_arch_upper)
+      if(NOT _seppia_arch_upper IN_LIST _seppia_arch_allowlist)
+        message(WARNING
+          "seppia: SEPPIA_CPU_ARCH='${SEPPIA_CPU_ARCH}' is not a supported MSVC /arch target "
+          "(allowed: ${_seppia_arch_allowlist}); ignoring it")
+      else()
+        list(APPEND _seppia_tuning_flags "/arch:${_seppia_arch_upper}")
+      endif()
+    elseif(SEPPIA_HOST_NATIVE)
+      message(STATUS
+        "seppia: SEPPIA_HOST_NATIVE on MSVC maps to /arch:AVX2 (MSVC has no -march=native equivalent)")
+      list(APPEND _seppia_tuning_flags "/arch:AVX2")
+    endif()
+    if(SEPPIA_CPU_TUNE)
+      message(STATUS "seppia: SEPPIA_CPU_TUNE has no MSVC equivalent; ignoring it")
+    endif()
+  else()
+    message(WARNING
+      "seppia: CPU tuning on Windows needs MSVC or clang-cl (got ${CMAKE_CXX_COMPILER_ID}); ignoring")
+    return()
+  endif()
+  foreach(_seppia_flag IN LISTS _seppia_tuning_flags)
+    add_compile_options(
+      "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CONFIG:Debug>>>:${_seppia_flag}>")
+  endforeach()
+  set(SEPPIA_HOST_NATIVE_FLAGS "${_seppia_tuning_flags}" PARENT_SCOPE)
+endfunction()
+
 # Resolve host CPU tuning from SEPPIA_HOST_NATIVE / SEPPIA_CPU_ARCH /
 # SEPPIA_CPU_TUNE and apply the resulting flags to C++ targets (forwarded to
 # CUDA host compilation). SEPPIA_CPU_ARCH / SEPPIA_CPU_TUNE override the
 # -march/-mtune values implied by SEPPIA_HOST_NATIVE.
 function(seppia_configure_host_tuning)
+  if(WIN32)
+    seppia_configure_msvc_tuning()
+    set(SEPPIA_HOST_NATIVE_FLAGS "${SEPPIA_HOST_NATIVE_FLAGS}" PARENT_SCOPE)
+    return()
+  endif()
   set(SEPPIA_HOST_NATIVE_FLAGS "")
   set(_seppia_march "")
   set(_seppia_mtune "")
@@ -138,14 +246,9 @@ function(seppia_configure_host_tuning)
   if(NOT _seppia_march AND NOT _seppia_mtune AND NOT SEPPIA_HOST_NATIVE)
     return()
   endif()
-  if(WIN32)
-    message(WARNING
-      "seppia: Windows CPU tuning (SEPPIA_HOST_NATIVE/SEPPIA_CPU_ARCH/SEPPIA_CPU_TUNE) is not wired up yet; ignoring")
-    return()
-  endif()
   if(NOT CMAKE_SYSTEM_NAME MATCHES "Linux|Darwin")
     message(WARNING
-      "seppia: CPU tuning is only supported on Linux, macOS, and Windows; ignoring")
+      "seppia: CPU tuning is only supported on Linux, macOS, and Windows (got ${CMAKE_SYSTEM_NAME}); ignoring")
     return()
   endif()
   if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -339,11 +442,30 @@ endfunction()
 # which would break NaN/Inf handling in samplers and quantizers), section
 # splitting with dead-code stripping, and fast-linker auto-detection. Every
 # flag is probed and skipped when unsupported. Non-CUDA link targets only:
-# nvcc rejects -Wl,/-fuse-ld options outright.
+# nvcc rejects -Wl,/-fuse-ld options outright. On MSVC the equivalent set is
+# /Gy plus /OPT:REF /OPT:ICF (MSVC defaults are already strict-IEEE).
 function(seppia_apply_adaptive_optimizations)
   set(SEPPIA_ADAPTIVE_FLAGS "")
   set(SEPPIA_FAST_LINKER "")
-  if(NOT MSVC)
+  if(MSVC)
+    unset(_seppia_has_gy CACHE)
+    check_cxx_compiler_flag("/Gy" _seppia_has_gy)
+    if(_seppia_has_gy)
+      add_compile_options(
+        "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CONFIG:Debug>>>:/Gy>")
+      list(APPEND SEPPIA_ADAPTIVE_FLAGS "/Gy")
+    endif()
+    include(CheckLinkerFlag)
+    foreach(_seppia_msvc_link_flag IN ITEMS /OPT:REF /OPT:ICF)
+      unset(_seppia_has_link_flag CACHE)
+      check_linker_flag(CXX "${_seppia_msvc_link_flag}" _seppia_has_link_flag)
+      if(_seppia_has_link_flag)
+        add_link_options(
+          "$<$<AND:$<NOT:$<CONFIG:Debug>>,$<NOT:$<LINK_LANGUAGE:CUDA>>>:${_seppia_msvc_link_flag}>")
+        list(APPEND SEPPIA_ADAPTIVE_FLAGS "${_seppia_msvc_link_flag}")
+      endif()
+    endforeach()
+  else()
     foreach(_seppia_flag IN ITEMS -fno-math-errno -fno-trapping-math
                                    -ffunction-sections -fdata-sections)
       unset(_seppia_has_adaptive_flag CACHE)
