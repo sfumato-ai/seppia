@@ -83,6 +83,7 @@ struct ConnState {
         waiting_dispatch,
         writing_response,
         streaming_sse,
+        lingering_close,
     };
 
     uint64_t id = 0;
@@ -99,6 +100,7 @@ struct ConnState {
     std::size_t expected_body_bytes = 0;
     std::size_t chunk_wire_bytes = 0;
     std::size_t write_offset = 0;
+    std::size_t linger_drained_bytes = 0;
     std::chrono::steady_clock::time_point phase_started_at{};
     std::chrono::steady_clock::time_point last_write_at{};
     std::string read_buf;

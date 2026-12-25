@@ -298,6 +298,15 @@ int64_t send_nonblock(SocketHandle fd, std::span<const std::byte> src, bool& wou
 #endif
 }
 
+void shutdown_socket_write(SocketHandle fd) noexcept {
+    if (fd == k_invalid_socket) return;
+#ifdef _WIN32
+    (void)::shutdown(to_native(fd), SD_SEND);
+#else
+    (void)::shutdown(to_native(fd), SHUT_WR);
+#endif
+}
+
 void close_socket(SocketHandle fd) noexcept {
     if (fd == k_invalid_socket) return;
 #ifdef _WIN32

@@ -1534,6 +1534,196 @@ void test_sse_no_lost_terminal_wake_between_record_stats_and_finish() {
     }
 }
 
+void test_rfc7230_lingering_close_mid_upload_rejection() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+
+    struct WireResult {
+        std::string response;
+        bool saw_clean_eof = false;
+    };
+
+    auto blast_then_read = [](int port, std::string_view wire, std::size_t chunk_bytes,
+                              bool keep_open, os::SocketHandle* out_fd = nullptr) -> WireResult {
+        const os::SocketHandle fd =
+            os::connect_tcp_ip("127.0.0.1", static_cast<uint16_t>(port), 2000);
+        SEPPIA_TEST_CHECK(fd != os::k_invalid_socket);
+        for (std::size_t off = 0; off < wire.size();) {
+            const std::size_t n = std::min(chunk_bytes, wire.size() - off);
+            bool wb = false;
+            const int64_t sent = os::send_nonblock(
+                fd,
+                std::span<const std::byte>(reinterpret_cast<const std::byte*>(wire.data() + off),
+                                           n),
+                wb);
+            if (sent > 0) {
+                off += static_cast<std::size_t>(sent);
+            } else if (wb && os::wait_socket(fd, false, true, 2000)) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        WireResult res{};
+        std::array<std::byte, 4096> buf{};
+        for (;;) {
+            bool wb = false;
+            const int64_t n = os::recv_nonblock(fd, buf, wb);
+            if (n > 0) {
+                res.response.append(reinterpret_cast<const char*>(buf.data()),
+                                    static_cast<std::size_t>(n));
+            } else if (n == 0) {
+                res.saw_clean_eof = true;
+                break;
+            } else if (wb && os::wait_socket(fd, true, false, 2000)) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        if (keep_open && out_fd != nullptr) {
+            *out_fd = fd;
+        } else {
+            os::close_socket(fd);
+        }
+        return res;
+    };
+
+    auto wait_zero_conns = [](const serve::Server& srv, int timeout_ms) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (srv.stats().active_connections == 0) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return srv.stats().active_connections == 0;
+    };
+
+    {
+        serve::ServerOptions opts;
+        opts.model_id = "linger-413";
+        opts.http.max_body_bytes = 4096;
+        opts.http.keep_alive_timeout_ms = 2000;
+        opts.http.reactor_shards = 1;
+        test::TestServer ts(test::make_reply_cfg("linger-413", fmt, "</think>ok<|im_end|>"), fmt,
+                            opts);
+        const int port = ts.server.port();
+
+        const std::string body(160u * 1024u, 'x');
+        const std::string cl_req =
+            "POST /v1/chat/completions HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " +
+            std::to_string(body.size()) + "\r\nConnection: keep-alive\r\n\r\n" + body;
+        for (int iter = 0; iter < 8; ++iter) {
+            const WireResult r = blast_then_read(port, cl_req, 4096, false);
+            SEPPIA_TEST_CHECK(r.response.starts_with("HTTP/1.1 413 "));
+            SEPPIA_TEST_CHECK(r.response.find("exceeds maximum body size") != std::string::npos);
+            SEPPIA_TEST_CHECK(r.saw_clean_eof);
+        }
+        SEPPIA_TEST_CHECK(wait_zero_conns(ts.server, 1000));
+
+        std::string bomb =
+            "POST /v1/chat/completions HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n\r\n";
+        const std::string ext(900, 'e');
+        for (int i = 0; i < 160; ++i) {
+            bomb += "1;" + ext + "\r\na\r\n";
+        }
+        bomb += "0\r\n\r\n";
+        for (int iter = 0; iter < 8; ++iter) {
+            const WireResult r = blast_then_read(port, bomb, 512, false);
+            SEPPIA_TEST_CHECK(r.response.starts_with("HTTP/1.1 413 "));
+            SEPPIA_TEST_CHECK(r.response.find("exceeds maximum body size") != std::string::npos);
+            SEPPIA_TEST_CHECK(r.saw_clean_eof);
+        }
+        SEPPIA_TEST_CHECK(wait_zero_conns(ts.server, 1000));
+
+        os::SocketHandle flood_fd = os::k_invalid_socket;
+        const WireResult flood_res = blast_then_read(port, bomb, 4096, true, &flood_fd);
+        SEPPIA_TEST_CHECK(flood_res.response.starts_with("HTTP/1.1 413 "));
+        SEPPIA_TEST_CHECK(flood_res.saw_clean_eof);
+        const std::string junk(512u * 1024u, 'z');
+        for (std::size_t off = 0; off < junk.size();) {
+            const std::size_t n = std::min<std::size_t>(4096, junk.size() - off);
+            bool wb = false;
+            const int64_t sent = os::send_nonblock(
+                flood_fd,
+                std::span<const std::byte>(reinterpret_cast<const std::byte*>(junk.data() + off),
+                                           n),
+                wb);
+            if (sent > 0) {
+                off += static_cast<std::size_t>(sent);
+            } else if (wb && os::wait_socket(flood_fd, false, true, 500)) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        SEPPIA_TEST_CHECK(wait_zero_conns(ts.server, 1000));
+        os::close_socket(flood_fd);
+    }
+
+    {
+        serve::ServerOptions opts;
+        opts.model_id = "linger-timeout";
+        opts.http.max_body_bytes = 4096;
+        opts.http.keep_alive_timeout_ms = 100;
+        opts.http.reactor_shards = 1;
+        test::TestServer ts(test::make_reply_cfg("linger-timeout", fmt, "</think>ok<|im_end|>"),
+                            fmt, opts);
+        const std::string req =
+            "POST /v1/chat/completions HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Length: 65536\r\n"
+            "Connection: close\r\n\r\n" +
+            std::string(8192, 'a');
+        os::SocketHandle held_fd = os::k_invalid_socket;
+        const WireResult r = blast_then_read(ts.server.port(), req, 4096, true, &held_fd);
+        SEPPIA_TEST_CHECK(r.response.starts_with("HTTP/1.1 413 "));
+        SEPPIA_TEST_CHECK(r.saw_clean_eof);
+        SEPPIA_TEST_CHECK(wait_zero_conns(ts.server, 1000));
+        os::close_socket(held_fd);
+    }
+
+    {
+        serve::ServerOptions opts;
+        opts.model_id = "linger-fast-stop";
+        opts.http.max_body_bytes = 4096;
+        opts.http.keep_alive_timeout_ms = 2000;
+        opts.http.reactor_shards = 1;
+        FakeEngine eng(test::make_reply_cfg("linger-fast-stop", fmt, "</think>ok<|im_end|>"));
+        auto router = test::make_single_model_router(eng, fmt, opts);
+        serve::Server server(*router, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+
+        const std::string req =
+            "POST /v1/chat/completions HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Length: 65536\r\n"
+            "Connection: close\r\n\r\n" +
+            std::string(8192, 'a');
+        os::SocketHandle held_fd = os::k_invalid_socket;
+        const WireResult r = blast_then_read(server.port(), req, 4096, true, &held_fd);
+        SEPPIA_TEST_CHECK(r.response.starts_with("HTTP/1.1 413 "));
+        SEPPIA_TEST_CHECK(r.saw_clean_eof);
+        SEPPIA_TEST_EQ(server.stats().active_connections, 1);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        server.stop();
+        const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
+        os::close_socket(held_fd);
+        SEPPIA_TEST_CHECK(dt_ms < 500);
+        SEPPIA_TEST_EQ(server.stats().active_connections, 0);
+    }
+}
+
 int run_bench_server(int port, double token_delay_ms, int max_queue, int max_conns) {
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
     FakeConfig cfg;
@@ -1605,5 +1795,6 @@ int main(int argc, char** argv) {
         test_f4d_reactor_half_close_compaction_exceptions_and_stop_order();
         test_f4d_abort_backpressure_keepalive_sync_drain_and_metrics();
         test_sse_no_lost_terminal_wake_between_record_stats_and_finish();
+        test_rfc7230_lingering_close_mid_upload_rejection();
     });
 }

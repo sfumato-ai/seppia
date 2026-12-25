@@ -21,6 +21,7 @@ namespace {
 using namespace seppia;
 
 void test_invalid_socket_safety() {
+    os::shutdown_socket_write(os::k_invalid_socket);
     os::close_socket(os::k_invalid_socket);
     os::set_tcp_options(os::k_invalid_socket);
     std::byte buf[8]{};
@@ -247,6 +248,66 @@ void test_reactor_peer_close_signals_readable() {
     os::close_socket(lfd);
 }
 
+void test_shutdown_socket_write_delivers_clean_eof() {
+    int port = 0;
+    const os::SocketHandle lfd = os::listen_tcp("127.0.0.1", 0, 4, port);
+    SEPPIA_TEST_CHECK(lfd != os::k_invalid_socket && port > 0);
+
+    const os::SocketHandle client =
+        os::connect_tcp_ip("127.0.0.1", static_cast<uint16_t>(port), 2000);
+    SEPPIA_TEST_CHECK(client != os::k_invalid_socket);
+    SEPPIA_TEST_CHECK(os::wait_socket(lfd, true, false, 2000));
+    const os::SocketHandle server = os::accept_nonblock(lfd);
+    SEPPIA_TEST_CHECK(server != os::k_invalid_socket);
+
+    const std::string reply = "HTTP/1.1 413 Payload Too Large\r\n\r\n";
+    bool wb = false;
+    SEPPIA_TEST_EQ(
+        os::send_nonblock(
+            server,
+            std::span<const std::byte>(reinterpret_cast<const std::byte*>(reply.data()),
+                                       reply.size()),
+            wb),
+        static_cast<int64_t>(reply.size()));
+    os::shutdown_socket_write(server);
+
+    std::string received;
+    bool saw_eof = false;
+    std::byte buf[64]{};
+    for (;;) {
+        bool rwb = false;
+        const int64_t n = os::recv_nonblock(client, buf, rwb);
+        if (n > 0) {
+            received.append(reinterpret_cast<const char*>(buf), static_cast<std::size_t>(n));
+        } else if (n == 0) {
+            saw_eof = true;
+            break;
+        } else if (rwb && os::wait_socket(client, true, false, 2000)) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    SEPPIA_TEST_EQ(received, reply);
+    SEPPIA_TEST_CHECK(saw_eof);
+
+    const std::string tail = "trailing";
+    bool swb = false;
+    SEPPIA_TEST_EQ(
+        os::send_nonblock(
+            client,
+            std::span<const std::byte>(reinterpret_cast<const std::byte*>(tail.data()), tail.size()),
+            swb),
+        static_cast<int64_t>(tail.size()));
+    SEPPIA_TEST_CHECK(os::wait_socket(server, true, false, 2000));
+    bool drwb = false;
+    SEPPIA_TEST_EQ(os::recv_nonblock(server, buf, drwb), static_cast<int64_t>(tail.size()));
+
+    os::close_socket(client);
+    os::close_socket(server);
+    os::close_socket(lfd);
+}
+
 void test_signal_waiter_refcount_sighup_and_errno() {
     {
         auto sw1 = std::make_unique<os::SignalWaiter>();
@@ -398,6 +459,7 @@ int main() {
         test_tls_renegotiate_cap_and_loopback_peer_verification();
         test_reactor_concurrent_wake_vs_poll_no_lost_wakeup();
         test_reactor_peer_close_signals_readable();
+        test_shutdown_socket_write_delivers_clean_eof();
         test_signal_waiter_refcount_sighup_and_errno();
         test_env_concurrent_read_write_tsan();
         test_fs_atomic_replace_dir_lock_direct_writer_and_mapped_bounds();

@@ -678,6 +678,7 @@ void AsyncResponseHandle::set_disconnect_callback(std::function<void()> cb) cons
 struct AsyncServer::Impl {
     static constexpr uint64_t k_listen_tag = 0;
     static constexpr int k_max_reactor_shards = 4;
+    static constexpr std::size_t k_max_linger_drain_bytes = std::size_t{256} << 10;
 
     struct Shard {
         std::shared_ptr<AsyncResponseHandle::Inbox> inbox =
@@ -805,8 +806,86 @@ struct AsyncServer::Impl {
         }
     }
 
+    int linger_timeout_ms() const noexcept {
+        int limit = 2000;
+        if (opts.keep_alive_timeout_ms > 0) limit = std::min(limit, opts.keep_alive_timeout_ms);
+        if (opts.read_timeout_ms > 0) limit = std::min(limit, opts.read_timeout_ms);
+        return std::max(limit, 50);
+    }
+
+    void drain_lingering_read(Shard& shard, ConnState& c) {
+        const uint64_t cid = c.id;
+        std::array<std::byte, 4096> discard{};
+        for (;;) {
+            bool would_block = false;
+            const int64_t n = os::recv_nonblock(c.fd, discard, would_block);
+            if (n > 0) {
+                c.linger_drained_bytes += static_cast<std::size_t>(n);
+                if (c.linger_drained_bytes >= k_max_linger_drain_bytes) {
+                    close_conn(shard, cid);
+                    return;
+                }
+                continue;
+            }
+            if (n == 0 || !would_block) {
+                close_conn(shard, cid);
+                return;
+            }
+            return;
+        }
+    }
+
+    void begin_lingering_close(Shard& shard, ConnState& c) {
+        os::shutdown_socket_write(c.fd);
+        c.phase = ConnState::Phase::lingering_close;
+        c.phase_started_at = SteadyClock::now();
+        c.keep_alive = false;
+        c.linger_drained_bytes = 0;
+        c.read_buf.clear();
+        c.read_buf.shrink_to_fit();
+        c.decoded_body.clear();
+        c.decoded_body.shrink_to_fit();
+        c.pending_req = HttpRequest{};
+        c.disconnect_cb = nullptr;
+        c.sse = SseStreamHandler{};
+        if (c.closed_flag) c.closed_flag->store(true, std::memory_order_release);
+        update_conn_interest(shard, c, false);
+        drain_lingering_read(shard, c);
+    }
+
+    bool reclaim_lingering_conn(Shard& shard) {
+        uint64_t oldest_cid = 0;
+        SteadyClock::time_point oldest_at{};
+        bool found_oldest = false;
+        std::vector<uint64_t> lingering;
+        for (const auto& [cid, ptr] : shard.conns) {
+            if (ptr->phase == ConnState::Phase::lingering_close) {
+                lingering.push_back(cid);
+                if (!found_oldest || ptr->phase_started_at < oldest_at) {
+                    found_oldest = true;
+                    oldest_at = ptr->phase_started_at;
+                    oldest_cid = cid;
+                }
+            }
+        }
+        bool reclaimed = false;
+        for (uint64_t cid : lingering) {
+            const auto it = shard.conns.find(cid);
+            if (it == shard.conns.end()) continue;
+            drain_lingering_read(shard, *it->second);
+            if (!shard.conns.contains(cid)) reclaimed = true;
+        }
+        if (reclaimed) return true;
+        if (found_oldest && shard.conns.contains(oldest_cid)) {
+            close_conn(shard, oldest_cid);
+            return true;
+        }
+        return false;
+    }
+
     void begin_write_response(Shard& shard, ConnState& c, const HttpResponse& res) {
         c.close_after_write = res.close_connection || !c.keep_alive;
+        if (c.close_after_write) c.keep_alive = false;
         queue_write(c, format_http_response(res, c.keep_alive));
         c.phase = ConnState::Phase::writing_response;
         const auto now = SteadyClock::now();
@@ -877,6 +956,11 @@ struct AsyncServer::Impl {
                 c.sse_end_framed = false;
             }
             if (c.close_after_write || (done_sse && !c.keep_alive)) {
+                if (done_resp && !c.peer_read_eof &&
+                    !stop_requested.load(std::memory_order_acquire)) {
+                    begin_lingering_close(shard, c);
+                    return shard.conns.contains(cid);
+                }
                 close_conn(shard, cid);
                 return false;
             }
@@ -1111,8 +1195,13 @@ struct AsyncServer::Impl {
     }
 
     void handle_readable(Shard& shard, ConnState& c) {
+        if (c.phase == ConnState::Phase::lingering_close) {
+            drain_lingering_read(shard, c);
+            return;
+        }
         const uint64_t cid = c.id;
         std::array<std::byte, 8192> buf{};
+        int discarded_reads = 0;
         for (;;) {
             bool would_block = false;
             const int64_t n = os::recv_nonblock(c.fd, buf, would_block);
@@ -1132,6 +1221,8 @@ struct AsyncServer::Impl {
                         opts.max_header_bytes + std::min<std::size_t>(opts.max_body_bytes, std::size_t{1} << 20);
                     if (c.read_buf.size() + static_cast<std::size_t>(n) > cap) { close_conn(shard, cid); return; }
                     c.read_buf.append(reinterpret_cast<const char*>(buf.data()), static_cast<std::size_t>(n));
+                } else if (++discarded_reads >= 4) {
+                    return;
                 }
                 continue;
             }
@@ -1183,8 +1274,12 @@ struct AsyncServer::Impl {
         for (;;) {
             const os::SocketHandle fd = os::accept_nonblock(listen_fd);
             if (fd == os::k_invalid_socket) break;
-            const int cur = total_conns.fetch_add(1, std::memory_order_acq_rel) + 1;
-            if (cur > max_connections_limit.load(std::memory_order_acquire)) {
+            const int limit = max_connections_limit.load(std::memory_order_acquire);
+            int cur = total_conns.fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (cur > limit && reclaim_lingering_conn(shard0)) {
+                cur = total_conns.load(std::memory_order_acquire);
+            }
+            if (cur > limit) {
                 total_conns.fetch_sub(1, std::memory_order_acq_rel);
                 if (opts.on_reject) opts.on_reject(503);
                 const std::string wire =
@@ -1199,6 +1294,7 @@ struct AsyncServer::Impl {
                     std::span<const std::byte>(reinterpret_cast<const std::byte*>(wire.data()),
                                                wire.size()),
                     wb);
+                os::shutdown_socket_write(fd);
                 os::close_socket(fd);
                 continue;
             }
@@ -1244,6 +1340,10 @@ struct AsyncServer::Impl {
                 continue;
             }
             ConnState& c = *it->second;
+            if (c.phase == ConnState::Phase::lingering_close) {
+                AsyncResponseHandle::Inbox::cleanup_item(item);
+                continue;
+            }
             if (item.kind == AsyncResponseHandle::Inbox::Kind::response) {
                 c.disconnect_cb = nullptr;
                 begin_write_response(shard, c, std::get<HttpResponse>(item.payload));
@@ -1324,6 +1424,10 @@ struct AsyncServer::Impl {
                         to_heartbeat.push_back(cid);
                     }
                 }
+            } else if (c.phase == ConnState::Phase::lingering_close) {
+                if (phase_ms >= linger_timeout_ms()) {
+                    to_close.push_back(cid);
+                }
             }
         }
         for (uint64_t cid : to_flush_eof) {
@@ -1364,6 +1468,8 @@ struct AsyncServer::Impl {
                                  it->second->pending_req.path);
         }
         for (uint64_t cid : to_close) close_conn(shard, cid);
+        mem_total = 0;
+        for (const auto& [_, ptr] : shard.conns) mem_total += conn_memory_bytes(*ptr);
         shard.active_conns.store(static_cast<int>(shard.conns.size()), std::memory_order_relaxed);
         shard.conn_bytes.store(mem_total, std::memory_order_relaxed);
     }
@@ -1409,10 +1515,11 @@ struct AsyncServer::Impl {
             while (!stop_requested.load(std::memory_order_acquire)) {
                 const int n = shard.inbox->reactor.wait(events, 25);
                 if (stop_requested.load(std::memory_order_acquire)) break;
+                bool accept_ready = false;
                 for (int i = 0; i < n; ++i) {
                     const os::NetEvent& ev = events[static_cast<std::size_t>(i)];
                     if (shard_idx == 0 && ev.tag == k_listen_tag) {
-                        accept_pending(shard);
+                        accept_ready = true;
                         continue;
                     }
                     const auto it = shard.conns.find(ev.tag);
@@ -1420,6 +1527,14 @@ struct AsyncServer::Impl {
                     ConnState& c = *it->second;
                     if (os::has_mask(ev.mask, os::NetEventMask::error)) {
                         close_conn(shard, ev.tag);
+                        continue;
+                    }
+                    if (c.phase == ConnState::Phase::lingering_close) {
+                        drain_lingering_read(shard, c);
+                        if (shard.conns.contains(ev.tag) &&
+                            os::has_mask(ev.mask, os::NetEventMask::hangup)) {
+                            close_conn(shard, ev.tag);
+                        }
                         continue;
                     }
                     if (os::has_mask(ev.mask, os::NetEventMask::hangup)) {
@@ -1448,6 +1563,7 @@ struct AsyncServer::Impl {
                         }
                     }
                 }
+                if (accept_ready) accept_pending(shard);
                 drain_inbox(shard);
                 const auto now = SteadyClock::now();
                 if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_sweep).count() >=
