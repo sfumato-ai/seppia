@@ -110,17 +110,36 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> ser
 - **Casing:** `PascalCase` types/enums/aliases, `snake_case` functions/variables/enum values, `member_` trailing underscore for private fields, `k_snake_case` for `constexpr` constants, `is_`/`has_` for booleans, `supports_*` for capability predicates.
 - **Single-Word Sibling Law:** Inside `src/models/<family>/`, the main entry carries the family name (`<family>.{h,cpp}`); every sibling file drops the prefix and stays a crisp single word (`load.cpp`, `state.cpp`, `batch.cpp`, `forward.cpp`, `prompt.cpp`, `names.cpp`; and `reactor.{h,cpp}`, `history.{h,cpp}` in `src/serve/`). Compound `foo_bar.{h,cpp}` is permitted **only** for a hard CUDA-free `_host` CMake target boundary (`<slot>_host.{h,cpp}`, `mtp_window.h`) or until a subsystem reaches graduation into a zero-stutter subfolder.
 - **Cryptic-Abbreviation Ban (Review Rule):** Outside standard 1-letter loop/tensor indices (`i, j, k, m, n, r, c, h, l, b, t, d, q, v, s, p, x, y, w`), math constants (`pi`), and CUDA thread/warp coords (`tid, wid, bid, lane, cta, warp`), ban vowel-stripped or opaque host locals (`di`, `si`, `sid`, `cnt`, `p_cnts`, `src_t`, `dst_t`, `n_dec`, `rem_gen`, `rem_ctx`). Use crisp nouns with units (`slot_id`, `draft_count`, `active_slots`, `remaining_tokens`).
+- **Java-Enterprise Suffix Ban:** Never name types, files, or helpers with enterprise filler (`*Manager`, `*Controller`, `*Coercer`, `*Policy`, `*Engine`, `*Base`, `*Desc`, `*Machine`, `*Tx`, `*Factory`, `*Service`, `*Provider`, `*Lease`, `*Token`). Put the subsystem in the namespace and keep the type/function a blunt 1–2 word C++20 noun or verb:
+
+| Avoid (Java-Enterprise Filler) | Prefer (Blunt `seppia` C++20) |
+| :--- | :--- |
+| `StreamChannelRouter`, `ThinkStateMachine` | `text::Channels`, `text::ThinkState` (`src/text/channels.{h,cpp}`) |
+| `ToolSchemaCoercer` | `text::coerce_tool_args` (`src/text/tool_args.{h,cpp}`) |
+| `StbiBudgetGuard` | `image::DecodeScope` |
+| `L2PersistController`, `CoopGridToken` | `l2::Persist`, `sync::CoopGrid` |
+| `SpecVerifyEngine`, `DeferredCommitQueue` | `spec::Verify` (`spec/verify.{h,cpp}`), `spec::PendingCommits` |
+| `MtpDrafterHost`, `MtpBackend` | `spec::MtpHost`, `spec::MtpOps` (`spec/mtp.{h,cpp}`) |
+| `ModelRuntimeBase`, `WeightLoader` | `models::RuntimeCore` (composition only), `models::Loader` (`loader.{h,cpp}`) |
+| `StateBundleDesc`, `KvStateMachine`, `TierCatalog`, `DiskTx` | `models::StateBundle`, `engine::KvState` (`kv_admit`/`kv_shrink`), `engine::TierIndex`, `tier::DiskWrite` |
+| `ZdrPolicy`, `CacheRegistry`, `SlotReadLease` | `serve::Zdr`, `serve::Caches`, `serve::SlotPin` |
+| `DmaLease`, `StreamDrainGuard`, `DoorbellHost`, `SpillWindowGuard` | `cuda::DmaSlot`, `cuda::StreamDrain`, `cuda::Doorbell`, `spill::Window` |
+| `FaultOutcome`, `ScopedPlan` | `fault::Kind` (`Recoverable`, `Fatal`), `fault::Scope` |
 
 ```cpp
 // BAD
 bool fast_lagged = false;
 Placement place(std::span<const Slot> slots);
 void ResidencyManagerEnsureVramBudget(size_t s);
+class StreamChannelRouter;
+struct L2PersistController;
 
 // GOOD
 bool reuse_kv_stats = false;
 layout::Placement layout::pack_slots(std::span<const layout::Slot> slots, std::size_t align_bytes = 256);
 void tier::evict_to_fit(std::size_t need_bytes);
+struct text::Channels;
+struct l2::Persist;
 ```
 
 ---
