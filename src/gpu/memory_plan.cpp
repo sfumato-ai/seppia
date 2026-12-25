@@ -826,8 +826,13 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
         }
     };
 
-    maximize(&PoolConfig::max_slots, active_cap);
-    maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
+    if (limits.auto_expand_slots) {
+        maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
+        maximize(&PoolConfig::max_slots, active_cap);
+    } else {
+        maximize(&PoolConfig::max_slots, active_cap);
+        maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
+    }
     const int initial_verify_cap = limits.auto_expand_slots
                                        ? std::min(max_verify_rows, k_initial_auto_expand_verify_rows)
                                        : max_verify_rows;
@@ -1119,18 +1124,30 @@ struct PlannerState {
                 return false;
             }
             const int protected_slots = std::min(active_target, pool_candidate.max_slots);
+            const bool auto_expand =
+                request.pool_limits && request.pool_limits->auto_expand_slots;
             const int protected_verify_rows =
-                (request.pool_limits && request.pool_limits->auto_expand_slots)
+                auto_expand
                     ? std::min(pool_candidate.max_spec_verify_rows,
                                k_initial_auto_expand_verify_rows)
                     : pool_candidate.max_spec_verify_rows;
-            choice.preference.protected_work = {pool_candidate.prefill_chunk_tokens,
-                                                protected_slots,
-                                                std::min(1, pool_candidate.checkpoint_slots),
-                                                protected_verify_rows,
-                                                std::min(protected_slots, pool_candidate.neural_slots),
-                                                std::min(protected_slots, pool_candidate.suffix_slots),
-                                                pool_candidate.initial_kv_pages};
+            const int has_checkpoint = std::min(1, pool_candidate.checkpoint_slots);
+            choice.preference.protected_work =
+                auto_expand
+                    ? std::array<int, 7>{pool_candidate.prefill_chunk_tokens,
+                                         has_checkpoint,
+                                         protected_slots,
+                                         protected_verify_rows,
+                                         std::min(protected_slots, pool_candidate.neural_slots),
+                                         std::min(protected_slots, pool_candidate.suffix_slots),
+                                         pool_candidate.initial_kv_pages}
+                    : std::array<int, 7>{pool_candidate.prefill_chunk_tokens,
+                                         protected_slots,
+                                         has_checkpoint,
+                                         protected_verify_rows,
+                                         std::min(protected_slots, pool_candidate.neural_slots),
+                                         std::min(protected_slots, pool_candidate.suffix_slots),
+                                         pool_candidate.initial_kv_pages};
             choice.id.preparation = PreparationId{
                 .ctx_tokens = ctx_tokens,
                 .max_slots = pool_candidate.max_slots,
