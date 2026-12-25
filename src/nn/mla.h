@@ -22,6 +22,9 @@ struct DualLatentCacheView {
     void* compressed_kv = nullptr;
     void* indexer_k = nullptr;
     const std::int32_t* block_table = nullptr;
+    const std::int32_t* res_table = nullptr;
+    int res_table_pages = 0;
+    kernels::attn::mla::KvResidentWrite resident_write{};
     kernels::attn::mla::CompressState compress_state{};
     int ring_slots = 136;
     int page_tokens = kernels::attn::mla::k_default_page_tokens;
@@ -29,9 +32,24 @@ struct DualLatentCacheView {
     int max_compress_len = 0;
     const std::int32_t* compress_len_dev = nullptr;
     const std::int32_t* post_compress_len_dev = nullptr;
+    std::int32_t* post_compress_len_mut_dev = nullptr;
     const std::int64_t* comp_pos_i64_dev = nullptr;
+    const std::int32_t* batch_slot_ids = nullptr;
+    std::size_t window_slot_stride_bytes = 0;
+    int block_table_stride = 0;
+    std::size_t state_kv_slot_stride_elems = kernels::attn::mla::k_latent_dim;
+    std::size_t state_score_slot_stride_elems = kernels::attn::mla::k_latent_dim;
     int compress_ratio = 2;
     kernels::attn::mla::LatentKvFormat kv_format = kernels::attn::mla::LatentKvFormat::fp8_fp4;
+    void (*on_compressed_ready)(void* user, const void* comp_bf16, int count, int prev_comp_row,
+                                Stream stream) = nullptr;
+    void* on_compressed_user = nullptr;
+    void (*on_before_attn)(void* user, const std::int32_t* selected_indices, int tokens, int top_k,
+                           DualLatentCacheView& view, Stream stream) = nullptr;
+    void* on_before_attn_user = nullptr;
+    void (*on_run_prefill)(void* user, const kernels::attn::mla::DualBranchArgs& args,
+                           Ctx& c) = nullptr;
+    void* on_run_prefill_user = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<DualLatentCacheView>);
 static_assert(!std::is_polymorphic_v<DualLatentCacheView>);

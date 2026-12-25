@@ -2237,7 +2237,7 @@ void test_probe_vs_finalize_reserve_vs_pool_ssot() {
         ds_cfg.head_dim = 128;
         ds_cfg.vocab_size = 65536;
         const gpu::ModelFootprint ds_fp = probe_family(models::ArchFamily::deepseek, ds_cfg);
-        SEPPIA_TEST_CHECK(!ds_fp.supports_kv_grow());
+        SEPPIA_TEST_CHECK(ds_fp.supports_kv_grow());
     }
 
     {
@@ -3253,12 +3253,8 @@ void test_wave_r2_pin_budget_conservation_uma_and_seal2_probe() {
     {
         bool saw_deepseek = false;
         for (const models::Family& fam : models::families()) {
-            if (fam.id == models::ArchFamily::deepseek) {
-                saw_deepseek = true;
-                SEPPIA_TEST_CHECK(!fam.caps.supports_tier_parking);
-            } else {
-                SEPPIA_TEST_CHECK(fam.caps.supports_tier_parking);
-            }
+            if (fam.id == models::ArchFamily::deepseek) saw_deepseek = true;
+            SEPPIA_TEST_CHECK(fam.caps.supports_tier_parking);
         }
         SEPPIA_TEST_CHECK(saw_deepseek);
     }

@@ -53,13 +53,15 @@ KvResidentMirrorLayout compute_kv_resident_layout(const KvResidentMirrorConfig& 
     std::size_t cursor = 0;
 
     for (const KvResidentPlaneSpec& spec : planes) {
-        SEPPIA_CHECK(spec.k_page_stride_bytes > 0 && spec.v_page_stride_bytes > 0,
-                     "kv_resident: k and v page strides must be positive");
+        SEPPIA_CHECK(spec.k_page_stride_bytes > 0, "kv_resident: k page stride must be positive");
+        SEPPIA_CHECK(spec.sparse_block_tokens >= 0,
+                     "kv_resident: sparse_block_tokens must be non-negative");
 
         KvResidentLayerLayout lay{};
         lay.k_page_stride_bytes = spec.k_page_stride_bytes;
         lay.v_page_stride_bytes = spec.v_page_stride_bytes;
         lay.aux_page_stride_bytes = spec.aux_page_stride_bytes;
+        lay.sparse_block_tokens = spec.sparse_block_tokens;
 
         cursor = checked_align_up(cursor, config.plane_align_bytes,
                                   "kv_resident: k plane offset overflow");
@@ -69,13 +71,15 @@ KvResidentMirrorLayout compute_kv_resident_layout(const KvResidentMirrorConfig& 
                                      "kv_resident: k plane size overflow"),
             "kv_resident: slab offset overflow after k");
 
-        cursor = checked_align_up(cursor, config.plane_align_bytes,
-                                  "kv_resident: v plane offset overflow");
-        lay.v_slab_offset_bytes = cursor;
-        cursor = checked_add_size(
-            cursor, checked_mul_size(pages_u, spec.v_page_stride_bytes,
-                                     "kv_resident: v plane size overflow"),
-            "kv_resident: slab offset overflow after v");
+        if (spec.v_page_stride_bytes > 0) {
+            cursor = checked_align_up(cursor, config.plane_align_bytes,
+                                      "kv_resident: v plane offset overflow");
+            lay.v_slab_offset_bytes = cursor;
+            cursor = checked_add_size(
+                cursor, checked_mul_size(pages_u, spec.v_page_stride_bytes,
+                                         "kv_resident: v plane size overflow"),
+                "kv_resident: slab offset overflow after v");
+        }
 
         if (spec.aux_page_stride_bytes > 0) {
             cursor = checked_align_up(cursor, config.plane_align_bytes,
@@ -278,6 +282,7 @@ std::vector<std::uint64_t> KvResidentMirrorCore::device_addrs_snapshot() const {
 
 std::byte* KvResidentMirrorCore::host_plane_ptr(int layer, int hpid, PlaneKind kind) const {
     const KvResidentLayerLayout& lay = layer_layout(layer);
+    if (kind == PlaneKind::v && lay.v_page_stride_bytes == 0) return nullptr;
     if (kind == PlaneKind::aux && lay.aux_page_stride_bytes == 0) return nullptr;
     SEPPIA_CHECK(hpid >= 0 && hpid < layout_.max_pages, "kv_resident: hpid out of bounds");
 

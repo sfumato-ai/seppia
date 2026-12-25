@@ -19,6 +19,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -69,9 +70,14 @@ void validate_schedule(const Schedule& s, int num_layers) {
                  "deepseek::Schedule: kv_source_layer_ids length mismatch");
     SEPPIA_CHECK(static_cast<int>(s.index_source_layer_ids.size()) == num_layers,
                  "deepseek::Schedule: index_source_layer_ids length mismatch");
+    const int page_toks = s.page_tokens();
+    SEPPIA_CHECK(page_toks > 0, "deepseek::Schedule: invalid page_tokens");
     for (int l = 0; l < num_layers; ++l) {
         const int r = s.compress_ratios[static_cast<std::size_t>(l)];
-        SEPPIA_CHECK(r == 0 || r == 1 || r == 2, "deepseek::Schedule: invalid compress_ratio");
+        SEPPIA_CHECK(r == 0 || r == 1 || r == 2 || r == 4,
+                     "deepseek::Schedule: invalid compress_ratio");
+        SEPPIA_CHECK(r == 0 || (page_toks % r) == 0,
+                     "deepseek::Schedule: compress_ratio must divide page_tokens");
         const int kv_src = s.kv_source_layer_ids[static_cast<std::size_t>(l)];
         const int idx_src = s.index_source_layer_ids[static_cast<std::size_t>(l)];
         SEPPIA_CHECK(kv_src >= -1 && kv_src <= l, "deepseek::Schedule: invalid kv_source_layer_id");
@@ -520,6 +526,24 @@ int Schedule::kv_source_slot(int layer) const noexcept {
     return -1;
 }
 
+int Schedule::num_kv_sources() const noexcept {
+    int count = 0;
+    for (int l = 0; l < static_cast<int>(compress_ratios.size()); ++l) {
+        if (is_kv_source(l)) ++count;
+    }
+    return count;
+}
+
+int Schedule::page_tokens() const noexcept {
+    int p = 16;
+    for (int l = 0; l < static_cast<int>(compress_ratios.size()); ++l) {
+        if (!is_kv_source(l)) continue;
+        const int r = compress_ratios[static_cast<std::size_t>(l)];
+        if (r > 1) p = std::lcm(p, r);
+    }
+    return p;
+}
+
 int Schedule::kv_bytes_per_token(bool fp16) const noexcept {
     const int row_total = fp16 ? (1024 + 256) : (288 + 80);
     int total = 0;
@@ -615,31 +639,68 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     }
     fp.supports_cpu_miss_compute = false;
     fp.supports_nvme_experts = true;
-    fp.kv_backing = gpu::KvBacking::linear;
+    fp.kv_backing = gpu::KvBacking::vmm;
+    fp.supports_tier_parking = true;
     fp.supports_embed_host = false;
+    fp.aux_pinned_ram_bytes = std::max(fp.aux_pinned_ram_bytes, std::size_t{64} << 20);
     if (cfg.max_position_embeddings > 0) {
         fp.max_position_embeddings = cfg.max_position_embeddings;
     }
-    const std::size_t bpt_fp8 = static_cast<std::size_t>(sched.kv_bytes_per_token(false));
-    const std::size_t bpt_fp16 = static_cast<std::size_t>(sched.kv_bytes_per_token(true));
+    const int page_toks = sched.page_tokens();
     const std::size_t ring_fp8 =
         static_cast<std::size_t>(cfg.num_layers) * k_window_ring_slots * 528u;
     const std::size_t ring_fp16 =
         static_cast<std::size_t>(cfg.num_layers) * k_window_ring_slots * 1024u;
-    int min_ratio = 2;
+
+    struct RatioGroup {
+        int ratio = 0;
+        std::size_t copies = 0;
+    };
+    std::array<RatioGroup, 3> ratio_groups{};
+    std::size_t num_ratio_groups = 0;
+    int min_ratio = 0;
+    int num_kv_sources = 0;
     for (int l = 0; l < cfg.num_layers; ++l) {
-        if (sched.is_kv_source(l)) {
-            min_ratio = std::min(min_ratio, std::max(1, sched.compress_ratio_of(l)));
+        if (!sched.is_kv_source(l)) continue;
+        const int r = std::max(1, sched.compress_ratio_of(l));
+        ++num_kv_sources;
+        min_ratio = (min_ratio == 0) ? r : std::min(min_ratio, r);
+        bool merged = false;
+        for (std::size_t g = 0; g < num_ratio_groups; ++g) {
+            if (ratio_groups[g].ratio == r) {
+                ++ratio_groups[g].copies;
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) {
+            SEPPIA_CHECK(num_ratio_groups < ratio_groups.size(),
+                         "deepseek::probe: more than 3 distinct compress_ratios");
+            ratio_groups[num_ratio_groups++] = RatioGroup{r, 1u};
         }
     }
+    if (min_ratio <= 0) min_ratio = 2;
+
+    const int idx_topk = cfg.indexer_budget > 0 ? cfg.indexer_budget : k_indexer_topk;
+    if (num_kv_sources > 0) {
+        fp.kv_resident = gpu::KvResidentCapability{
+            .supported = true,
+            .sparse_block_tokens = min_ratio,
+            .max_selected_blocks_per_row = idx_topk,
+            .min_resident_pages = 1024,
+        };
+    }
+
     const int probe_ctx = cfg.max_position_embeddings > 0
                               ? std::min(cfg.max_position_embeddings, k_max_context_tokens)
                               : k_orig_max_pos;
     const int max_comp = std::max(1, (probe_ctx + min_ratio - 1) / min_ratio);
-    const int block_sz = cfg.candidate_block_size > 0 ? cfg.candidate_block_size
-                                                      : k_candidate_block_size;
-    const std::size_t score_scratch = static_cast<std::size_t>(k_prefill_chunk_tokens) *
-                                      static_cast<std::size_t>(max_comp) * sizeof(float);
+    const int block_sz =
+        cfg.candidate_block_size > 0 ? cfg.candidate_block_size : k_candidate_block_size;
+    constexpr std::size_t k_max_score_scratch_bytes = std::size_t{64} << 20;
+    const std::size_t raw_score_scratch = static_cast<std::size_t>(k_prefill_chunk_tokens) *
+                                          static_cast<std::size_t>(max_comp) * sizeof(float);
+    const std::size_t score_scratch = std::min(raw_score_scratch, k_max_score_scratch_bytes);
     const std::size_t mask_bytes =
         static_cast<std::size_t>(k_prefill_chunk_tokens) *
         static_cast<std::size_t>(std::max(1, (max_comp + block_sz - 1) / block_sz));
@@ -657,6 +718,11 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     const std::size_t base_verify_row =
         sampler_per_verify_row_bytes(cfg.vocab_size) + ckpt_logits_bytes;
     const std::size_t sampler_slot = sampler_per_slot_state_bytes(cfg.vocab_size);
+    const std::size_t comp_state_bytes =
+        static_cast<std::size_t>(num_kv_sources) *
+        (2u * static_cast<std::size_t>(std::max(1, cfg.head_dim)) * sizeof(float) +
+         3u * sizeof(int32_t));
+    constexpr std::size_t k_engram_recent_bytes = 8u * sizeof(int32_t);
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
         const bool is_16 = (fmt == kv::Format::bf16);
@@ -666,20 +732,48 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
             fp.kv_by_format[i] = gpu::KvFormatFootprint{};
             continue;
         }
+        const std::size_t comp_row_b = is_16 ? 1024u : 288u;
+        const std::size_t idx_row_b = is_16 ? 256u : 80u;
         const std::size_t ring_b = is_16 ? ring_fp16 : ring_fp8;
+        const std::size_t slot_rec_b = ring_b + comp_state_bytes + k_engram_recent_bytes;
         auto& kv_fp = fp.kv_by_format[i];
-        kv_fp = gpu::KvFormatFootprint{16, (is_16 ? bpt_fp16 : bpt_fp8) * 16u, ring_b};
+        kv_fp = gpu::KvFormatFootprint{};
+        kv_fp.page_tokens = page_toks;
+        kv_fp.fixed_bytes = 0;
+        if (num_ratio_groups > 0) {
+            kv_fp.keys = {static_cast<std::size_t>(page_toks / ratio_groups[0].ratio) * comp_row_b,
+                          ratio_groups[0].copies};
+        }
+        if (num_ratio_groups > 1) {
+            kv_fp.values = {
+                static_cast<std::size_t>(page_toks / ratio_groups[1].ratio) * comp_row_b,
+                ratio_groups[1].copies};
+        }
+        if (num_ratio_groups > 2) {
+            kv_fp.auxiliary = {
+                static_cast<std::size_t>(page_toks / ratio_groups[2].ratio) * comp_row_b,
+                ratio_groups[2].copies};
+        }
+        if (num_kv_sources > 0) {
+            kv_fp.index = {static_cast<std::size_t>(page_toks / min_ratio) * idx_row_b,
+                           static_cast<std::size_t>(num_kv_sources)};
+        } else {
+            const std::size_t bpt = static_cast<std::size_t>(sched.kv_bytes_per_token(is_16));
+            kv_fp.keys = {bpt * static_cast<std::size_t>(page_toks), 1u};
+        }
         kv_fp.has_slot_checkpoints = true;
-        kv_fp.bytes_per_checkpoint = ring_b + ckpt_logits_bytes;
-        kv_fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, ring_b) + sampler_slot;
+        kv_fp.bytes_per_checkpoint = slot_rec_b + ckpt_logits_bytes;
+        kv_fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, slot_rec_b) + sampler_slot;
         kv_fp.bytes_per_verify_row = base_verify_row;
+        kv_fp.vmm_grow_chunk_bytes = std::size_t{2} << 20;
     }
-    const bool is_bf16_kv = (eff.profile.precision.kv == kv::Format::bf16);
-    const std::size_t ring_bytes = is_bf16_kv ? ring_fp16 : ring_fp8;
-    fp.has_slot_checkpoints = true;
-    fp.bytes_per_checkpoint = ring_bytes + ckpt_logits_bytes;
-    fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, ring_bytes) + sampler_slot;
-    fp.bytes_per_verify_row = base_verify_row;
+    const kv::Format probe_kv_fmt =
+        (eff.profile.precision.kv == kv::Format::bf16) ? kv::Format::bf16 : kv::Format::fp8;
+    const auto& probe_kv = fp.kv_by_format[static_cast<std::size_t>(probe_kv_fmt)];
+    fp.has_slot_checkpoints = probe_kv.has_slot_checkpoints.value_or(true);
+    fp.bytes_per_checkpoint = probe_kv.bytes_per_checkpoint;
+    fp.bytes_per_slot_state = probe_kv.bytes_per_slot_state;
+    fp.bytes_per_verify_row = probe_kv.bytes_per_verify_row;
     return fp;
 }
 
@@ -739,10 +833,12 @@ const Family& family() noexcept {
                 .supports_peer_vram_experts = false,
                 .supports_ablation = false,
                 .supports_vision_resident = true,
-                .supports_tier_parking = false,
+                .supports_tier_parking = true,
                 .max_verify_nodes = 8,
-                .batch = {.max_slots = 1, .recommended_max_slots = 1,
-                          .checkpoint_slots = 1, .max_spec_verify_rows = 0},
+                .batch = {.max_slots = k_max_active_slots,
+                          .recommended_max_slots = 8,
+                          .checkpoint_slots = k_max_checkpoint_slots,
+                          .max_spec_verify_rows = 0},
             },
         .drafter_for_path = &drafter_for_path,
         .probe_vision = &probe_vision,

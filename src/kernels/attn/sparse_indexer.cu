@@ -31,14 +31,30 @@ constexpr int k_keys_per_warp = 8;
 
 __global__ void __launch_bounds__(64)
 pack_k_mxfp4_kernel(const __nv_bfloat16* __restrict__ k_unrot, int count, int dst_offset,
-                    const int32_t* __restrict__ dst_offset_dev, int compress_ratio,
+                    const int32_t* __restrict__ dst_offset_dev,
+                    const int32_t* __restrict__ dst_row_ids, int compress_ratio,
                     uint8_t* __restrict__ cache_out, const int32_t* __restrict__ block_table,
-                    int page_tokens, YarnCoeff yc, mla::LatentKvFormat kv_format) {
+                    int page_tokens, const int32_t* __restrict__ batch_slot_ids,
+                    int block_table_stride, YarnCoeff yc, mla::LatentKvFormat kv_format) {
     const int row = static_cast<int>(blockIdx.x);
     if (row >= count) return;
+    const int slot_id = (batch_slot_ids != nullptr) ? __ldg(batch_slot_ids + row) : 0;
+    if (slot_id < 0) return;
     const int tid = static_cast<int>(threadIdx.x);
-    const int base = (dst_offset_dev != nullptr) ? __ldg(dst_offset_dev) : dst_offset;
-    const int dst_row_idx = base + row;
+    const int dst_row_idx =
+        (dst_row_ids != nullptr)
+            ? __ldg(dst_row_ids + row)
+            : (((dst_offset_dev != nullptr) ? __ldg(dst_offset_dev + slot_id) : dst_offset) + row);
+    if (dst_row_idx < 0) return;
+    const int32_t* const bt =
+        (block_table != nullptr)
+            ? (block_table + static_cast<std::size_t>(slot_id) * block_table_stride)
+            : nullptr;
+    const std::size_t rbytes = (kv_format == mla::LatentKvFormat::fp16)
+                                   ? static_cast<std::size_t>(k_indexer_row_fp16_bytes)
+                                   : static_cast<std::size_t>(k_indexer_row_mxfp4_bytes);
+    const int64_t row_off = paged_row_offset(dst_row_idx, rbytes, bt, page_tokens);
+    if (row_off < 0) return;
     const int64_t pos = static_cast<int64_t>(dst_row_idx) * static_cast<int64_t>(compress_ratio);
 
     const __nv_bfloat16* src = k_unrot + static_cast<std::size_t>(row) * k_indexer_head_dim;
@@ -59,10 +75,7 @@ pack_k_mxfp4_kernel(const __nv_bfloat16* __restrict__ k_unrot, int count, int ds
         v1 = r1;
     }
 
-    const std::size_t rbytes = (kv_format == mla::LatentKvFormat::fp16)
-                                   ? static_cast<std::size_t>(k_indexer_row_fp16_bytes)
-                                   : static_cast<std::size_t>(k_indexer_row_mxfp4_bytes);
-    uint8_t* dst = cache_out + paged_row_offset(dst_row_idx, rbytes, block_table, page_tokens);
+    uint8_t* dst = cache_out + row_off;
     if (kv_format == mla::LatentKvFormat::fp16) {
         auto* dst_h2 = reinterpret_cast<__half2*>(dst);
         dst_h2[tid] = f32x2_to_f16x2_clamped(v0, v1);
@@ -101,6 +114,7 @@ template <bool Masked, mla::LatentKvFormat KvFmt>
 __global__ void __launch_bounds__(256)
 score_rows_tiled_kernel(const __nv_bfloat16* __restrict__ iq, const float* __restrict__ iw,
                         const uint8_t* __restrict__ ik_cache, const int32_t* __restrict__ block_table,
+                        const int32_t* __restrict__ batch_slot_ids, int block_table_stride,
                         int tokens, int heads, int compress_len,
                         const int32_t* __restrict__ compress_len_dev, int pos_base,
                         const int32_t* __restrict__ pos_dev, int compress_ratio, int top_k,
@@ -109,12 +123,21 @@ score_rows_tiled_kernel(const __nv_bfloat16* __restrict__ iq, const float* __res
                         int candidate_mask_stride, float* __restrict__ scores_out) {
     const int tok = static_cast<int>(blockIdx.y);
     if (tok >= tokens) return;
-    const int raw_clen = (compress_len_dev != nullptr) ? __ldg(compress_len_dev) : compress_len;
+    const int slot_id = (batch_slot_ids != nullptr) ? __ldg(batch_slot_ids + tok) : 0;
+    if (slot_id < 0) return;
+    const int raw_clen =
+        (compress_len_dev != nullptr) ? __ldg(compress_len_dev + slot_id) : compress_len;
     const int clen = min(raw_clen, scratch_stride);
     if (clen <= top_k || clen <= 0) return;
 
     const int pos = (pos_dev != nullptr) ? __ldg(pos_dev + tok) : (pos_base + tok);
+    if (pos < 0) return;
     const int valid_len = min(clen, (pos + 1) / compress_ratio);
+    const int32_t* const bt =
+        (block_table != nullptr)
+            ? (block_table + static_cast<std::size_t>(slot_id) * block_table_stride)
+            : nullptr;
+    const int mask_row_idx = (batch_slot_ids != nullptr) ? slot_id : tok;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -145,8 +168,9 @@ score_rows_tiled_kernel(const __nv_bfloat16* __restrict__ iq, const float* __res
                     const int blk = r / candidate_block_size;
                     if (blk < candidate_mask_stride) {
                         keep = (__ldg(candidate_block_mask +
-                                      static_cast<std::size_t>(tok) * candidate_mask_stride + blk) !=
-                                0u);
+                                      static_cast<std::size_t>(mask_row_idx) *
+                                          candidate_mask_stride +
+                                      blk) != 0u);
                     }
                 }
                 if (keep) active_mask |= static_cast<uint8_t>(1u << k);
@@ -169,10 +193,12 @@ score_rows_tiled_kernel(const __nv_bfloat16* __restrict__ iq, const float* __res
 #pragma unroll
         for (int k = 0; k < k_keys_per_warp; ++k) {
             total[k] = 0.0f;
+            int64_t row_off = -1;
             if ((active_mask & (1u << k)) != 0u) {
-                const int r = row_base + k;
-                const uint8_t* kptr =
-                    ik_cache + paged_row_offset(r, k_rbytes, block_table, page_tokens);
+                row_off = paged_row_offset(row_base + k, k_rbytes, bt, page_tokens);
+            }
+            if (row_off >= 0) {
+                const uint8_t* kptr = ik_cache + row_off;
                 if constexpr (KvFmt == mla::LatentKvFormat::fp16) {
                     const auto* kh = reinterpret_cast<const __half2*>(kptr);
                     const float2 a = __half22float2(__ldg(kh + lane * 2));
@@ -351,7 +377,8 @@ __device__ __forceinline__ void emit_candidate_block_mask(
 }
 
 __global__ void __launch_bounds__(256)
-select_topk_radix_kernel(const float* __restrict__ scores, int tokens, int compress_len,
+select_topk_radix_kernel(const float* __restrict__ scores, int tokens,
+                         const int32_t* __restrict__ batch_slot_ids, int compress_len,
                          const int32_t* __restrict__ compress_len_dev, int pos_base,
                          const int32_t* __restrict__ pos_dev, int compress_ratio, int top_k,
                          int scratch_stride, int candidate_block_size, int candidate_topk_blocks,
@@ -366,14 +393,22 @@ select_topk_radix_kernel(const float* __restrict__ scores, int tokens, int compr
     const int tok = static_cast<int>(blockIdx.x);
     if (tok >= tokens) return;
     const int tid = static_cast<int>(threadIdx.x);
-    const int raw_clen = (compress_len_dev != nullptr) ? __ldg(compress_len_dev) : compress_len;
+    int32_t* dst = out_indices + static_cast<std::size_t>(tok) * top_k;
+    const int slot_id = (batch_slot_ids != nullptr) ? __ldg(batch_slot_ids + tok) : 0;
+    if (slot_id < 0) {
+        for (int i = tid; i < top_k; i += 256) dst[i] = -1;
+        return;
+    }
+    const int raw_clen =
+        (compress_len_dev != nullptr) ? __ldg(compress_len_dev + slot_id) : compress_len;
     const int clen = (scratch_stride > 0) ? min(raw_clen, scratch_stride) : raw_clen;
     const int pos = (pos_dev != nullptr) ? __ldg(pos_dev + tok) : (pos_base + tok);
-    const int valid_len = (clen > 0) ? min(clen, (pos + 1) / compress_ratio) : 0;
-    int32_t* dst = out_indices + static_cast<std::size_t>(tok) * top_k;
+    const int valid_len = (clen > 0 && pos >= 0) ? min(clen, (pos + 1) / compress_ratio) : 0;
+    const int mask_row_idx = (batch_slot_ids != nullptr) ? slot_id : tok;
     uint8_t* mask_row =
         (out_candidate_block_mask != nullptr && candidate_mask_stride > 0)
-            ? (out_candidate_block_mask + static_cast<std::size_t>(tok) * candidate_mask_stride)
+            ? (out_candidate_block_mask +
+               static_cast<std::size_t>(mask_row_idx) * candidate_mask_stride)
             : nullptr;
 
     if (valid_len <= 0) {
@@ -405,7 +440,9 @@ select_topk_radix_kernel(const float* __restrict__ scores, int tokens, int compr
                                   sm_sum, s_out_cnt);
     }
 
-    const bool block_mode = (mode == IndexMode::level2 && candidate_block_size > 1);
+    const int l2_thresh = candidate_topk_blocks * candidate_block_size;
+    const bool block_mode = (mode == IndexMode::level2 && candidate_block_size > 1 &&
+                             (batch_slot_ids == nullptr || clen > l2_thresh));
 
     if (!block_mode) {
         uint32_t lo = 0u;
@@ -563,8 +600,9 @@ void pack_k_mxfp4(const PackKArgs& args, Stream stream) {
     const YarnCoeff yc = make_yarn_coeff(args.rope);
     pack_k_mxfp4_kernel<<<static_cast<unsigned>(args.count), 64, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(args.k_unrot_bf16), args.count, args.dst_offset,
-        args.dst_offset_dev, args.compress_ratio, static_cast<uint8_t*>(args.cache_out),
-        args.block_table, args.page_tokens, yc, args.kv_format);
+        args.dst_offset_dev, args.dst_row_ids, args.compress_ratio,
+        static_cast<uint8_t*>(args.cache_out), args.block_table, args.page_tokens,
+        args.batch_slot_ids, args.block_table_stride, yc, args.kv_format);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -604,18 +642,20 @@ void score_and_select(const SelectArgs& args, Stream stream) {
             if (args.kv_format == mla::LatentKvFormat::fp16) {
                 score_rows_tiled_kernel<true, mla::LatentKvFormat::fp16><<<grid, 256, 0, stream>>>(
                     static_cast<const __nv_bfloat16*>(args.iq_bf16), args.iw_f32,
-                    static_cast<const uint8_t*>(args.ik_cache), args.block_table, args.tokens,
-                    args.heads, args.compress_len, args.compress_len_dev, args.pos_base,
-                    args.pos_dev, args.compress_ratio, args.top_k, args.page_tokens, stride,
-                    args.weight_scale, bsz, args.candidate_block_mask, args.candidate_mask_stride,
+                    static_cast<const uint8_t*>(args.ik_cache), args.block_table,
+                    args.batch_slot_ids, args.block_table_stride, args.tokens, args.heads,
+                    args.compress_len, args.compress_len_dev, args.pos_base, args.pos_dev,
+                    args.compress_ratio, args.top_k, args.page_tokens, stride, args.weight_scale,
+                    bsz, args.candidate_block_mask, args.candidate_mask_stride,
                     args.scratch_scores);
             } else {
                 score_rows_tiled_kernel<true, mla::LatentKvFormat::fp8_fp4>
                     <<<grid, 256, 0, stream>>>(
                         static_cast<const __nv_bfloat16*>(args.iq_bf16), args.iw_f32,
-                        static_cast<const uint8_t*>(args.ik_cache), args.block_table, args.tokens,
-                        args.heads, args.compress_len, args.compress_len_dev, args.pos_base,
-                        args.pos_dev, args.compress_ratio, args.top_k, args.page_tokens, stride,
+                        static_cast<const uint8_t*>(args.ik_cache), args.block_table,
+                        args.batch_slot_ids, args.block_table_stride, args.tokens, args.heads,
+                        args.compress_len, args.compress_len_dev, args.pos_base, args.pos_dev,
+                        args.compress_ratio, args.top_k, args.page_tokens, stride,
                         args.weight_scale, bsz, args.candidate_block_mask,
                         args.candidate_mask_stride, args.scratch_scores);
             }
@@ -623,17 +663,19 @@ void score_and_select(const SelectArgs& args, Stream stream) {
             if (args.kv_format == mla::LatentKvFormat::fp16) {
                 score_rows_tiled_kernel<false, mla::LatentKvFormat::fp16><<<grid, 256, 0, stream>>>(
                     static_cast<const __nv_bfloat16*>(args.iq_bf16), args.iw_f32,
-                    static_cast<const uint8_t*>(args.ik_cache), args.block_table, args.tokens,
-                    args.heads, args.compress_len, args.compress_len_dev, args.pos_base,
-                    args.pos_dev, args.compress_ratio, args.top_k, args.page_tokens, stride,
-                    args.weight_scale, bsz, nullptr, 0, args.scratch_scores);
+                    static_cast<const uint8_t*>(args.ik_cache), args.block_table,
+                    args.batch_slot_ids, args.block_table_stride, args.tokens, args.heads,
+                    args.compress_len, args.compress_len_dev, args.pos_base, args.pos_dev,
+                    args.compress_ratio, args.top_k, args.page_tokens, stride, args.weight_scale,
+                    bsz, nullptr, 0, args.scratch_scores);
             } else {
                 score_rows_tiled_kernel<false, mla::LatentKvFormat::fp8_fp4>
                     <<<grid, 256, 0, stream>>>(
                         static_cast<const __nv_bfloat16*>(args.iq_bf16), args.iw_f32,
-                        static_cast<const uint8_t*>(args.ik_cache), args.block_table, args.tokens,
-                        args.heads, args.compress_len, args.compress_len_dev, args.pos_base,
-                        args.pos_dev, args.compress_ratio, args.top_k, args.page_tokens, stride,
+                        static_cast<const uint8_t*>(args.ik_cache), args.block_table,
+                        args.batch_slot_ids, args.block_table_stride, args.tokens, args.heads,
+                        args.compress_len, args.compress_len_dev, args.pos_base, args.pos_dev,
+                        args.compress_ratio, args.top_k, args.page_tokens, stride,
                         args.weight_scale, bsz, nullptr, 0, args.scratch_scores);
             }
         }
@@ -641,10 +683,10 @@ void score_and_select(const SelectArgs& args, Stream stream) {
     }
 
     select_topk_radix_kernel<<<static_cast<unsigned>(args.tokens), 256, 0, stream>>>(
-        args.scratch_scores, args.tokens, args.compress_len, args.compress_len_dev, args.pos_base,
-        args.pos_dev, args.compress_ratio, args.top_k, stride, args.candidate_block_size,
-        args.candidate_topk_blocks, args.mode, args.out_indices, args.out_candidate_block_mask,
-        args.candidate_mask_stride);
+        args.scratch_scores, args.tokens, args.batch_slot_ids, args.compress_len,
+        args.compress_len_dev, args.pos_base, args.pos_dev, args.compress_ratio, args.top_k, stride,
+        args.candidate_block_size, args.candidate_topk_blocks, args.mode, args.out_indices,
+        args.out_candidate_block_mask, args.candidate_mask_stride);
     CUDA_CHECK(cudaGetLastError());
 }
 

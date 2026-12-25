@@ -153,6 +153,7 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
     Rollback rollback{this};
     SEPPIA_CHECK(cfg.num_layers > 0, "kv_resident::init: num_layers must be positive");
     SEPPIA_CHECK(cfg.max_pages > 0, "kv_resident::init: max_pages must be positive");
+    SEPPIA_CHECK(cfg.page_tokens > 0, "kv_resident::init: page_tokens must be positive");
     SEPPIA_CHECK(cfg.resident_pages >= kernels::attn::k_kv_resident_min_pages_floor,
                  "kv_resident::init: resident_pages below minimum floor");
     SEPPIA_CHECK(static_cast<int>(cfg.planes.size()) == cfg.num_layers,
@@ -170,7 +171,13 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
 
     max_pages_ = cfg.max_pages;
     resident_pages_ = cfg.resident_pages;
+    page_tokens_ = cfg.page_tokens;
     sparse_block_tokens_ = std::max(1, cfg.sparse_block_tokens);
+    for (const KvResidentPlaneSpec& spec : cfg.planes) {
+        const int sbt = spec.sparse_block_tokens > 0 ? spec.sparse_block_tokens : sparse_block_tokens_;
+        SEPPIA_CHECK(sbt > 0 && (page_tokens_ % sbt) == 0,
+                     "kv_resident::init: sparse_block_tokens must divide page_tokens");
+    }
     prefill_stage_pages_ = std::max(1, cfg.prefill_stage_pages);
     headroom_bytes_ = std::max(cfg.headroom_bytes, vram::k_min_host_headroom_bytes);
     bound_compute_stream_ = compute_stream;
@@ -430,19 +437,40 @@ void KvResident::drain_d2h_host() {
     }
 }
 
+int KvResident::layer_sparse_block_tokens(int layer) const {
+    const int sbt = mirror_.layer_layout(layer).sparse_block_tokens;
+    return sbt > 0 ? sbt : sparse_block_tokens_;
+}
+
+KvResidentPackView KvResident::pack_view(int layer) const {
+    const KvResidentLayerLayout& lay = mirror_.layer_layout(layer);
+    return KvResidentPackView{
+        .res_table = map(layer).page_table,
+        .res_table_pages = max_pages_,
+        .host_chunks = d_chunks_dev_,
+        .host_slab_pages = mirror_.slab_pages(),
+        .host_k_slab_offset_bytes = lay.k_slab_offset_bytes,
+        .host_v_slab_offset_bytes = lay.v_slab_offset_bytes,
+        .host_aux_slab_offset_bytes = lay.aux_slab_offset_bytes,
+        .host_k_page_stride_bytes = static_cast<int64_t>(lay.k_page_stride_bytes),
+        .host_v_page_stride_bytes = static_cast<int64_t>(lay.v_page_stride_bytes),
+        .host_aux_page_stride_bytes = static_cast<int64_t>(lay.aux_page_stride_bytes),
+    };
+}
+
 template <class PackArgs>
 void KvResident::fill_pack_fields_impl(int layer, PackArgs& pk) const {
-    const KvResidentLayerLayout& lay = mirror_.layer_layout(layer);
-    pk.res_table = map(layer).page_table;
-    pk.res_table_pages = max_pages_;
-    pk.host_chunks = d_chunks_dev_;
-    pk.host_slab_pages = mirror_.slab_pages();
-    pk.host_k_slab_offset_bytes = lay.k_slab_offset_bytes;
-    pk.host_v_slab_offset_bytes = lay.v_slab_offset_bytes;
-    pk.host_aux_slab_offset_bytes = lay.aux_slab_offset_bytes;
-    pk.host_k_page_stride_bytes = static_cast<int64_t>(lay.k_page_stride_bytes);
-    pk.host_v_page_stride_bytes = static_cast<int64_t>(lay.v_page_stride_bytes);
-    pk.host_aux_page_stride_bytes = static_cast<int64_t>(lay.aux_page_stride_bytes);
+    const KvResidentPackView pv = pack_view(layer);
+    pk.res_table = pv.res_table;
+    pk.res_table_pages = pv.res_table_pages;
+    pk.host_chunks = pv.host_chunks;
+    pk.host_slab_pages = pv.host_slab_pages;
+    pk.host_k_slab_offset_bytes = pv.host_k_slab_offset_bytes;
+    pk.host_v_slab_offset_bytes = pv.host_v_slab_offset_bytes;
+    pk.host_aux_slab_offset_bytes = pv.host_aux_slab_offset_bytes;
+    pk.host_k_page_stride_bytes = pv.host_k_page_stride_bytes;
+    pk.host_v_page_stride_bytes = pv.host_v_page_stride_bytes;
+    pk.host_aux_page_stride_bytes = pv.host_aux_page_stride_bytes;
 }
 
 void KvResident::fill_pack_fields(int layer, kernels::attn::GqaPackKvPaged& pk) const {
@@ -469,8 +497,8 @@ void KvResident::resolve_and_copy(int layer, const kernels::SlotInput* slots_dev
          .max_pages_per_slot = max_pages_per_slot,
          .selected_blocks = selected_blocks,
          .top_blocks = top_blocks,
-         .sparse_block_tokens = sparse_block_tokens_,
-         .page_tokens = kernels::attn::k_kv_resident_page_tokens,
+         .sparse_block_tokens = layer_sparse_block_tokens(layer),
+         .page_tokens = page_tokens_,
          .read_only_verify = read_only_verify},
         compute_stream);
 
@@ -531,21 +559,18 @@ void KvResident::flush_slab_slice_d2h(int layer, int buf_idx, int stage_start, i
     }
 }
 
-void KvResident::prefill_pack_and_d2h(int layer, kv::Format fmt,
-                                      const kernels::attn::GqaShape& shape, const void* k,
-                                      const void* v, int tokens, int pos0,
-                                      const int32_t* block_table_dev,
-                                      std::span<const int32_t> host_slot_pages, void* vram_k,
-                                      void* vram_v, void* vram_aux, Stream compute_stream) {
-    SEPPIA_CHECK(active_ && tokens > 0, "kv_resident::prefill_pack_and_d2h: invalid args");
-    const int pt = kernels::attn::k_kv_resident_page_tokens;
-    const int p_first = pos0 / pt;
-    const int p_last = (pos0 + tokens - 1) / pt;
-    const int n_pages = p_last - p_first + 1;
-    SEPPIA_CHECK(n_pages <= prefill_stage_pages_,
-                 "kv_resident::prefill_pack_and_d2h: chunk exceeds staging capacity");
-    SEPPIA_CHECK(p_last < static_cast<int>(host_slot_pages.size()),
-                 "kv_resident::prefill_pack_and_d2h: host_slot_pages out of bounds");
+void KvResident::prefill_stage_and_d2h(
+    int layer, int first_page, int num_pages, bool preserve_first_page,
+    const int32_t* block_table_dev, std::span<const int32_t> host_slot_pages, void* vram_k,
+    void* vram_v, void* vram_aux, Stream compute_stream,
+    const std::function<void(const KvResidentStageTarget&)>& pack_fn) {
+    SEPPIA_CHECK(active_ && first_page >= 0 && num_pages > 0 && static_cast<bool>(pack_fn),
+                 "kv_resident::prefill_stage_and_d2h: invalid args");
+    const int last_page = first_page + num_pages - 1;
+    SEPPIA_CHECK(num_pages <= prefill_stage_pages_,
+                 "kv_resident::prefill_stage_and_d2h: chunk exceeds staging capacity");
+    SEPPIA_CHECK(last_page < static_cast<int>(host_slot_pages.size()),
+                 "kv_resident::prefill_stage_and_d2h: host_slot_pages out of bounds");
 
     const int b = stage_buf_idx_ & 1;
     stage_buf_idx_ ^= 1;
@@ -556,10 +581,10 @@ void KvResident::prefill_pack_and_d2h(int layer, kv::Format fmt,
 
     const KvResidentLayerLayout& lay = mirror_.layer_layout(layer);
     const StageView& sv = stage_views_[b];
-    if ((pos0 % pt) != 0) {
+    if (preserve_first_page) {
         wait_d2h_on_compute(compute_stream);
         kernels::attn::KvResidentStagePrefill stg{
-            .hpids = block_table_dev + p_first,
+            .hpids = block_table_dev + first_page,
             .num_pages = 1,
             .res_table = map(layer).page_table,
             .reserved_max_pages = max_pages_,
@@ -570,24 +595,17 @@ void KvResident::prefill_pack_and_d2h(int layer, kv::Format fmt,
         kernels::attn::kv_resident_stage_prefill(stg, compute_stream);
     }
 
-    kernels::attn::gqa_pack_kv_paged(
-        {.format = fmt,
-         .k = k,
-         .v = v,
-         .tokens = tokens,
-         .pos0 = pos0 % pt,
-         .block_table = identity_bt_dev_,
-         .max_pages = n_pages,
-         .k_cache = sv.k,
-         .v_cache = sv.v,
-         .aux_cache = sv.aux,
-         .k_page_stride_bytes = static_cast<int64_t>(lay.k_page_stride_bytes),
-         .v_page_stride_bytes = static_cast<int64_t>(lay.v_page_stride_bytes),
-         .aux_page_stride_bytes = static_cast<int64_t>(lay.aux_page_stride_bytes),
-         .shape = shape},
-        compute_stream);
+    pack_fn(KvResidentStageTarget{
+        .k = sv.k,
+        .v = sv.v,
+        .aux = sv.aux,
+        .identity_block_table = identity_bt_dev_,
+        .capacity_pages = num_pages,
+        .page_tokens = page_tokens_,
+        .sparse_block_tokens = layer_sparse_block_tokens(layer),
+    });
 
-    kernels::attn::kv_resident_invalidate(map(layer), block_table_dev + p_first, n_pages,
+    kernels::attn::kv_resident_invalidate(map(layer), block_table_dev + first_page, num_pages,
                                           compute_stream);
 
     stage_ready_ev_[b].record(compute_stream);
@@ -595,12 +613,12 @@ void KvResident::prefill_pack_and_d2h(int layer, kv::Format fmt,
 
     const int sp = mirror_.slab_pages();
     int i = 0;
-    while (i < n_pages) {
-        const int first_hpid = host_slot_pages[static_cast<std::size_t>(p_first + i)];
+    while (i < num_pages) {
+        const int first_hpid = host_slot_pages[static_cast<std::size_t>(first_page + i)];
         const int slab_id = first_hpid / sp;
         int run = 1;
-        while (i + run < n_pages) {
-            const int next_hpid = host_slot_pages[static_cast<std::size_t>(p_first + i + run)];
+        while (i + run < num_pages) {
+            const int next_hpid = host_slot_pages[static_cast<std::size_t>(first_page + i + run)];
             if (next_hpid != first_hpid + run || (next_hpid / sp) != slab_id) break;
             ++run;
         }
@@ -610,6 +628,40 @@ void KvResident::prefill_pack_and_d2h(int layer, kv::Format fmt,
     d2h_done_ev_[b].record(copy_stream_.get());
     d2h_pending_compute_[b] = true;
     d2h_pending_host_[b] = true;
+}
+
+void KvResident::prefill_pack_and_d2h(int layer, kv::Format fmt,
+                                      const kernels::attn::GqaShape& shape, const void* k,
+                                      const void* v, int tokens, int pos0,
+                                      const int32_t* block_table_dev,
+                                      std::span<const int32_t> host_slot_pages, void* vram_k,
+                                      void* vram_v, void* vram_aux, Stream compute_stream) {
+    SEPPIA_CHECK(active_ && tokens > 0, "kv_resident::prefill_pack_and_d2h: invalid args");
+    const int pt = page_tokens_;
+    const int p_first = pos0 / pt;
+    const int p_last = (pos0 + tokens - 1) / pt;
+    const int n_pages = p_last - p_first + 1;
+    const KvResidentLayerLayout& lay = mirror_.layer_layout(layer);
+    prefill_stage_and_d2h(
+        layer, p_first, n_pages, (pos0 % pt) != 0, block_table_dev, host_slot_pages, vram_k, vram_v,
+        vram_aux, compute_stream, [&](const KvResidentStageTarget& target) {
+            kernels::attn::gqa_pack_kv_paged(
+                {.format = fmt,
+                 .k = k,
+                 .v = v,
+                 .tokens = tokens,
+                 .pos0 = pos0 % pt,
+                 .block_table = target.identity_block_table,
+                 .max_pages = target.capacity_pages,
+                 .k_cache = target.k,
+                 .v_cache = target.v,
+                 .aux_cache = target.aux,
+                 .k_page_stride_bytes = static_cast<int64_t>(lay.k_page_stride_bytes),
+                 .v_page_stride_bytes = static_cast<int64_t>(lay.v_page_stride_bytes),
+                 .aux_page_stride_bytes = static_cast<int64_t>(lay.aux_page_stride_bytes),
+                 .shape = shape},
+                compute_stream);
+        });
 }
 
 int KvResident::transient_stage_cap_pages(int layer, std::size_t budget_bytes) const noexcept {
@@ -700,13 +752,14 @@ KvResident::StageView KvResident::stage_prefill_dense(int layer, const int32_t* 
 }
 
 std::span<const int32_t> KvResident::plan_sparse_prefill_spans(
-    int pos0, int num_rows, const int32_t* selected_blocks, int top_blocks, int max_pages,
-    int row_align, Stream compute_stream) {
+    int layer, int pos0, int num_rows, const int32_t* selected_blocks, int top_blocks,
+    int max_pages, int row_align, Stream compute_stream) {
     SEPPIA_CHECK(active_ && num_rows > 0 && top_blocks > 0 && selected_blocks != nullptr,
                  "kv_resident::plan_sparse_prefill_spans: invalid args");
     auto* const host_buf = reinterpret_cast<int32_t*>(plan_stage_.data());
-    const int max_span_pages = std::min(resident_pages_, maps_[0].max_misses);
-    const int page_tokens = kernels::attn::k_kv_resident_page_tokens;
+    const int max_span_pages = std::min(resident_pages_, map(layer).max_misses);
+    const int page_tokens = page_tokens_;
+    const int sbt = layer_sparse_block_tokens(layer);
     const int seq_pages = std::min(max_pages, math::ceil_div(pos0 + num_rows, page_tokens));
     const std::int64_t worst_pages =
         static_cast<std::int64_t>(num_rows) * (static_cast<std::int64_t>(top_blocks) + 2);
@@ -735,7 +788,7 @@ std::span<const int32_t> KvResident::plan_sparse_prefill_spans(
          .top_blocks = top_blocks,
          .pos0 = pos0,
          .domain_pages = seq_pages,
-         .sparse_block_tokens = sparse_block_tokens_,
+         .sparse_block_tokens = sbt,
          .page_tokens = page_tokens,
          .max_span_pages = max_span_pages,
          .row_align = std::max(1, row_align),
@@ -761,13 +814,16 @@ void KvResident::measure_prefill_stage(int layer, nn::Ctx& c) const {
     }
 }
 
-void KvResident::run_prefill(int layer, const kernels::attn::GqaPrefill& pf, void* vram_k,
-                             void* vram_v, void* vram_aux, nn::Ctx& c,
-                             bool allow_transient_stage) {
-    SEPPIA_CHECK(active_ && pf.block_table != nullptr && pf.pos_dev == nullptr,
-                 "kv_resident::run_prefill: invalid args");
-    const int pt = kernels::attn::k_kv_page_tokens;
-    const int seq_pages = math::ceil_div(pf.kv_len, pt);
+void KvResident::run_prefill_staged(
+    int layer, int pos0, int num_rows, int kv_len, const int32_t* block_table_dev, int max_pages,
+    const int32_t* selected_blocks, int top_blocks, int budget_tokens, void* vram_k, void* vram_v,
+    void* vram_aux, nn::Ctx& c, const std::function<void(const KvResidentPrefillSlice&)>& attn_fn,
+    bool allow_transient_stage) {
+    SEPPIA_CHECK(active_ && block_table_dev != nullptr && num_rows > 0 &&
+                     static_cast<bool>(attn_fn),
+                 "kv_resident::run_prefill_staged: invalid args");
+    const int pt = page_tokens_;
+    const int seq_pages = math::ceil_div(kv_len, pt);
     const int stage_cap =
         allow_transient_stage
             ? transient_stage_cap_pages(layer, k_transient_prefill_stage_budget_bytes)
@@ -775,79 +831,71 @@ void KvResident::run_prefill(int layer, const kernels::attn::GqaPrefill& pf, voi
     if (seq_pages > 0 && seq_pages <= stage_cap) {
         auto stg_sc = c.scope();
         auto stg_ws = c.alloc_ws(transient_stage_bytes(layer, seq_pages));
-        const StageView sv = stage_prefill_into_scratch(layer, pf.block_table, seq_pages, vram_k,
+        const StageView sv = stage_prefill_into_scratch(layer, block_table_dev, seq_pages, vram_k,
                                                         vram_v, vram_aux, stg_ws.data, stg_ws.bytes,
                                                         c.stream);
-        kernels::attn::GqaPrefill spf = pf;
-        spf.k_cache = sv.k;
-        spf.v_cache = sv.v;
-        spf.aux_cache = sv.aux;
-        spf.block_table = nullptr;
-        spf.max_pages = 0;
-        spf.k_page_stride_bytes = 0;
-        spf.v_page_stride_bytes = 0;
-        spf.aux_page_stride_bytes = 0;
-        spf.res_table = nullptr;
-        spf.res_table_pages = 0;
-        kernels::attn::gqa_prefill(spf, c.stream);
+        attn_fn(KvResidentPrefillSlice{
+            .row_offset = 0,
+            .num_rows = num_rows,
+            .k_cache = sv.k,
+            .v_cache = sv.v,
+            .aux_cache = sv.aux,
+            .res_table = nullptr,
+            .res_table_pages = 0,
+            .is_linear_staged = true,
+            .is_dense_prefix = false,
+        });
         return;
     }
 
-    const bool use_sparse = (pf.selected_blocks != nullptr && pf.top_blocks > 0);
-    const int cr = std::max(1, pf.compress_ratio);
-    const int dense_limit = use_sparse ? std::max(pf.budget_tokens, pf.top_blocks * cr) : 0;
+    const bool use_sparse = (selected_blocks != nullptr && top_blocks > 0);
+    const int sbt = layer_sparse_block_tokens(layer);
+    const int dense_limit = use_sparse ? std::max(budget_tokens, top_blocks * sbt) : 0;
     const int dense_prefix =
-        use_sparse ? std::clamp(dense_limit - pf.pos0, 0, pf.tokens) : pf.tokens;
+        use_sparse ? std::clamp(dense_limit - pos0, 0, num_rows) : num_rows;
     if (dense_prefix > 0) {
-        const int dense_kv_len = pf.pos0 + dense_prefix;
+        const int dense_kv_len = pos0 + dense_prefix;
         const int dense_pages = math::ceil_div(dense_kv_len, pt);
         if (dense_pages <= prefill_stage_pages_) {
-            const StageView sv = stage_prefill_dense(layer, pf.block_table, dense_pages, vram_k,
+            const StageView sv = stage_prefill_dense(layer, block_table_dev, dense_pages, vram_k,
                                                      vram_v, vram_aux, c.stream);
-            kernels::attn::GqaPrefill dpf = pf;
-            dpf.k_cache = sv.k;
-            dpf.v_cache = sv.v;
-            dpf.aux_cache = sv.aux;
-            dpf.tokens = dense_prefix;
-            dpf.kv_len = dense_kv_len;
-            dpf.selected_blocks = nullptr;
-            dpf.top_blocks = 0;
-            dpf.block_table = nullptr;
-            dpf.max_pages = 0;
-            dpf.k_page_stride_bytes = 0;
-            dpf.v_page_stride_bytes = 0;
-            dpf.aux_page_stride_bytes = 0;
-            dpf.res_table = nullptr;
-            dpf.res_table_pages = 0;
-            kernels::attn::gqa_prefill(dpf, c.stream);
+            attn_fn(KvResidentPrefillSlice{
+                .row_offset = 0,
+                .num_rows = dense_prefix,
+                .k_cache = sv.k,
+                .v_cache = sv.v,
+                .aux_cache = sv.aux,
+                .res_table = nullptr,
+                .res_table_pages = 0,
+                .is_linear_staged = true,
+                .is_dense_prefix = true,
+            });
         } else {
-            resolve_and_copy_solo(layer, pf.pos0, dense_prefix, pf.block_table, pf.max_pages,
-                                  nullptr, 0, false, vram_k, vram_v, vram_aux, c.stream);
-            kernels::attn::GqaPrefill dpf = pf;
-            dpf.k_cache = vram_k;
-            dpf.v_cache = vram_v;
-            dpf.aux_cache = vram_aux;
-            dpf.tokens = dense_prefix;
-            dpf.kv_len = dense_kv_len;
-            dpf.selected_blocks = nullptr;
-            dpf.top_blocks = 0;
-            dpf.res_table = res_table(layer);
-            dpf.res_table_pages = max_pages_;
-            kernels::attn::gqa_prefill(dpf, c.stream);
+            resolve_and_copy_solo(layer, pos0, dense_prefix, block_table_dev, max_pages, nullptr, 0,
+                                  false, vram_k, vram_v, vram_aux, c.stream);
+            attn_fn(KvResidentPrefillSlice{
+                .row_offset = 0,
+                .num_rows = dense_prefix,
+                .k_cache = vram_k,
+                .v_cache = vram_v,
+                .aux_cache = vram_aux,
+                .res_table = res_table(layer),
+                .res_table_pages = max_pages_,
+                .is_linear_staged = false,
+                .is_dense_prefix = true,
+            });
         }
     }
 
-    if (dense_prefix < pf.tokens) {
-        const int q_dim = pf.shape.q_heads * pf.shape.head_dim;
-        const int gate_rs = pf.gate_row_stride;
+    if (dense_prefix < num_rows) {
         const int max_plan = kernels::attn::k_kv_resident_max_plan_spans;
-        for (int base = dense_prefix; base < pf.tokens; base += max_plan) {
-            const int slice_rows = std::min(max_plan, pf.tokens - base);
+        for (int base = dense_prefix; base < num_rows; base += max_plan) {
+            const int slice_rows = std::min(max_plan, num_rows - base);
             const int32_t* const slice_sel =
-                pf.selected_blocks +
-                static_cast<std::size_t>(base) * static_cast<std::size_t>(pf.top_blocks);
+                selected_blocks +
+                static_cast<std::size_t>(base) * static_cast<std::size_t>(top_blocks);
             const std::span<const int32_t> span_ends = plan_sparse_prefill_spans(
-                pf.pos0 + base, slice_rows, slice_sel, pf.top_blocks, pf.max_pages, 8, c.stream);
+                layer, pos0 + base, slice_rows, slice_sel, top_blocks, max_pages, 8, c.stream);
             int prev_end = 0;
             for (int32_t end_row : span_ends) {
                 const int off = base + prev_end;
@@ -855,33 +903,76 @@ void KvResident::run_prefill(int layer, const kernels::attn::GqaPrefill& pf, voi
                 prev_end = end_row;
                 if (step <= 0) continue;
                 const int32_t* const sub_sel =
-                    pf.selected_blocks +
-                    static_cast<std::size_t>(off) * static_cast<std::size_t>(pf.top_blocks);
-                resolve_and_copy_solo(layer, pf.pos0 + off, step, pf.block_table, pf.max_pages,
-                                      sub_sel, pf.top_blocks, false, vram_k, vram_v, vram_aux,
-                                      c.stream);
-                kernels::attn::GqaPrefill spf = pf;
-                spf.q = static_cast<const uint16_t*>(pf.q) +
-                        static_cast<std::size_t>(off) * static_cast<std::size_t>(q_dim);
-                spf.gate = pf.gate != nullptr
-                               ? (static_cast<const uint16_t*>(pf.gate) +
-                                  static_cast<std::size_t>(off) * static_cast<std::size_t>(gate_rs))
-                               : nullptr;
-                spf.k_cache = vram_k;
-                spf.v_cache = vram_v;
-                spf.aux_cache = vram_aux;
-                spf.tokens = step;
-                spf.pos0 = pf.pos0 + off;
-                spf.kv_len = pf.pos0 + off + step;
-                spf.selected_blocks = sub_sel;
-                spf.out = static_cast<uint16_t*>(pf.out) +
-                          static_cast<std::size_t>(off) * static_cast<std::size_t>(q_dim);
-                spf.res_table = res_table(layer);
-                spf.res_table_pages = max_pages_;
-                kernels::attn::gqa_prefill(spf, c.stream);
+                    selected_blocks +
+                    static_cast<std::size_t>(off) * static_cast<std::size_t>(top_blocks);
+                resolve_and_copy_solo(layer, pos0 + off, step, block_table_dev, max_pages, sub_sel,
+                                      top_blocks, false, vram_k, vram_v, vram_aux, c.stream);
+                attn_fn(KvResidentPrefillSlice{
+                    .row_offset = off,
+                    .num_rows = step,
+                    .k_cache = vram_k,
+                    .v_cache = vram_v,
+                    .aux_cache = vram_aux,
+                    .res_table = res_table(layer),
+                    .res_table_pages = max_pages_,
+                    .is_linear_staged = false,
+                    .is_dense_prefix = false,
+                });
             }
         }
     }
+}
+
+void KvResident::run_prefill(int layer, const kernels::attn::GqaPrefill& pf, void* vram_k,
+                             void* vram_v, void* vram_aux, nn::Ctx& c,
+                             bool allow_transient_stage) {
+    SEPPIA_CHECK(active_ && pf.block_table != nullptr && pf.pos_dev == nullptr,
+                 "kv_resident::run_prefill: invalid args");
+    const int q_dim = pf.shape.q_heads * pf.shape.head_dim;
+    const int gate_rs = pf.gate_row_stride;
+    run_prefill_staged(
+        layer, pf.pos0, pf.tokens, pf.kv_len, pf.block_table, pf.max_pages, pf.selected_blocks,
+        pf.top_blocks, pf.budget_tokens, vram_k, vram_v, vram_aux, c,
+        [&](const KvResidentPrefillSlice& slice) {
+            kernels::attn::GqaPrefill spf = pf;
+            spf.q = static_cast<const uint16_t*>(pf.q) +
+                    static_cast<std::size_t>(slice.row_offset) * static_cast<std::size_t>(q_dim);
+            spf.gate = pf.gate != nullptr
+                           ? (static_cast<const uint16_t*>(pf.gate) +
+                              static_cast<std::size_t>(slice.row_offset) *
+                                  static_cast<std::size_t>(gate_rs))
+                           : nullptr;
+            spf.out = static_cast<uint16_t*>(pf.out) +
+                      static_cast<std::size_t>(slice.row_offset) * static_cast<std::size_t>(q_dim);
+            spf.tokens = slice.num_rows;
+            spf.pos0 = pf.pos0 + slice.row_offset;
+            spf.kv_len = pf.pos0 + slice.row_offset + slice.num_rows;
+            spf.k_cache = slice.k_cache;
+            spf.v_cache = slice.v_cache;
+            spf.aux_cache = slice.aux_cache;
+            if (slice.is_linear_staged) {
+                spf.block_table = nullptr;
+                spf.max_pages = 0;
+                spf.k_page_stride_bytes = 0;
+                spf.v_page_stride_bytes = 0;
+                spf.aux_page_stride_bytes = 0;
+                spf.res_table = nullptr;
+                spf.res_table_pages = 0;
+            } else {
+                spf.res_table = slice.res_table;
+                spf.res_table_pages = slice.res_table_pages;
+            }
+            if (slice.is_dense_prefix) {
+                spf.selected_blocks = nullptr;
+                spf.top_blocks = 0;
+            } else if (!slice.is_linear_staged && pf.selected_blocks != nullptr) {
+                spf.selected_blocks = pf.selected_blocks +
+                                      static_cast<std::size_t>(slice.row_offset) *
+                                          static_cast<std::size_t>(pf.top_blocks);
+            }
+            kernels::attn::gqa_prefill(spf, c.stream);
+        },
+        allow_transient_stage);
 }
 
 void KvResident::copy_pages(std::span<const int32_t> dst_pages, std::span<const int32_t> src_pages,

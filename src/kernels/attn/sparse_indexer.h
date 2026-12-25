@@ -26,10 +26,13 @@ struct PackKArgs {
     int count = 0;
     int dst_offset = 0;
     const int32_t* dst_offset_dev = nullptr;
+    const int32_t* dst_row_ids = nullptr;
     int compress_ratio = 2;
     void* cache_out = nullptr;
     const int32_t* block_table = nullptr;
     int page_tokens = mla::k_default_page_tokens;
+    const int32_t* batch_slot_ids = nullptr;
+    int block_table_stride = 0;
     mla::RopeSpec rope{};
     mla::LatentKvFormat kv_format = mla::LatentKvFormat::fp8_fp4;
 };
@@ -41,6 +44,8 @@ struct SelectArgs {
     const float* iw_f32 = nullptr;
     const void* ik_cache = nullptr;
     const int32_t* block_table = nullptr;
+    const int32_t* batch_slot_ids = nullptr;
+    int block_table_stride = 0;
     float* scratch_scores = nullptr;
     int32_t* out_indices = nullptr;
     const uint8_t* candidate_block_mask = nullptr;

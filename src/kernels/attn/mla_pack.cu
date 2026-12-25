@@ -19,7 +19,8 @@ namespace {
 using namespace detail;
 
 __device__ __forceinline__ void pack_one_row_fp4_cta256(const float* __restrict__ row_f32,
-                                                        uint8_t* __restrict__ dst_row) {
+                                                        uint8_t* __restrict__ dst_primary,
+                                                        uint8_t* __restrict__ dst_secondary = nullptr) {
     const int tid = static_cast<int>(threadIdx.x);
     const int blk = tid >> 3;
     const int sub = tid & 7;
@@ -39,31 +40,41 @@ __device__ __forceinline__ void pack_one_row_fp4_cta256(const float* __restrict_
 
     const uint8_t q0 = quant_e2m1_nibble(v0 * inv_sc);
     const uint8_t q1 = quant_e2m1_nibble(v1 * inv_sc);
-    dst_row[blk * 8 + sub] = static_cast<uint8_t>(q0 | (q1 << 4));
-    if (sub == 0) {
-        dst_row[(k_latent_dim / 2) + blk] = sc_raw;
+    const uint8_t packed = static_cast<uint8_t>(q0 | (q1 << 4));
+    if (dst_primary != nullptr) {
+        dst_primary[blk * 8 + sub] = packed;
+        if (sub == 0) dst_primary[(k_latent_dim / 2) + blk] = sc_raw;
+    }
+    if (dst_secondary != nullptr) {
+        dst_secondary[blk * 8 + sub] = packed;
+        if (sub == 0) dst_secondary[(k_latent_dim / 2) + blk] = sc_raw;
     }
 }
 
-__device__ __forceinline__ void pack_one_row_fp16_cta256(const float* __restrict__ row_f32,
-                                                         uint8_t* __restrict__ dst_row) {
+__device__ __forceinline__ void pack_one_row_fp16_cta256(
+    const float* __restrict__ row_f32, uint8_t* __restrict__ dst_primary,
+    uint8_t* __restrict__ dst_secondary = nullptr) {
     const int tid = static_cast<int>(threadIdx.x);
-    auto* dst = reinterpret_cast<__half2*>(dst_row);
-    dst[tid] = f32x2_to_f16x2_clamped(row_f32[tid * 2], row_f32[tid * 2 + 1]);
+    const __half2 h2 = f32x2_to_f16x2_clamped(row_f32[tid * 2], row_f32[tid * 2 + 1]);
+    if (dst_primary != nullptr) reinterpret_cast<__half2*>(dst_primary)[tid] = h2;
+    if (dst_secondary != nullptr) reinterpret_cast<__half2*>(dst_secondary)[tid] = h2;
 }
 
 __global__ void __launch_bounds__(256)
 pack_window_fp8_kernel(const __nv_bfloat16* __restrict__ src, int count, int start_pos,
                        const int32_t* __restrict__ pos_dev, int ring_slots,
-                       uint8_t* __restrict__ ring_out) {
+                       uint8_t* __restrict__ ring_out, const int32_t* __restrict__ batch_slot_ids,
+                       std::size_t window_slot_stride_bytes) {
     const int row = static_cast<int>(blockIdx.x);
     if (row >= count) return;
+    const int slot_id = (batch_slot_ids != nullptr) ? __ldg(batch_slot_ids + row) : 0;
+    if (slot_id < 0) return;
+    const int pos = (pos_dev != nullptr) ? __ldg(pos_dev + row) : (start_pos + row);
+    if (pos < 0) return;
     const int tid = static_cast<int>(threadIdx.x);
     const int blk = tid >> 4;
     const int sub = tid & 15;
     const uint32_t gmask = 0xFFFFu << ((tid & 31) & ~15);
-
-    const int pos = (pos_dev != nullptr) ? __ldg(pos_dev + row) : (start_pos + row);
     const int slot = ((pos % ring_slots) + ring_slots) % ring_slots;
 
     const __nv_bfloat16* xrow = src + static_cast<std::size_t>(row) * k_latent_dim;
@@ -80,7 +91,8 @@ pack_window_fp8_kernel(const __nv_bfloat16* __restrict__ src, int count, int sta
     const uint8_t exp_b = ceil_ue8m0_exp(amax * (1.0f / 448.0f));
     const float inv_sc = seppia::ue8m0_to_f32(static_cast<uint8_t>(254u - exp_b));
 
-    uint8_t* dst = ring_out + static_cast<std::size_t>(slot) * k_window_row_fp8_bytes;
+    uint8_t* dst = ring_out + static_cast<std::size_t>(slot_id) * window_slot_stride_bytes +
+                   static_cast<std::size_t>(slot) * k_window_row_fp8_bytes;
     dst[blk * 32 + sub * 2] = f32_to_fp8_e4m3_finite(v0 * inv_sc);
     dst[blk * 32 + sub * 2 + 1] = f32_to_fp8_e4m3_finite(v1 * inv_sc);
     if (sub == 0) {
@@ -91,26 +103,50 @@ pack_window_fp8_kernel(const __nv_bfloat16* __restrict__ src, int count, int sta
 __global__ void __launch_bounds__(256)
 pack_window_fp16_kernel(const __nv_bfloat16* __restrict__ src, int count, int start_pos,
                         const int32_t* __restrict__ pos_dev, int ring_slots,
-                        uint8_t* __restrict__ ring_out) {
+                        uint8_t* __restrict__ ring_out,
+                        const int32_t* __restrict__ batch_slot_ids,
+                        std::size_t window_slot_stride_bytes) {
     const int row = static_cast<int>(blockIdx.x);
     if (row >= count) return;
-    const int tid = static_cast<int>(threadIdx.x);
+    const int slot_id = (batch_slot_ids != nullptr) ? __ldg(batch_slot_ids + row) : 0;
+    if (slot_id < 0) return;
     const int pos = (pos_dev != nullptr) ? __ldg(pos_dev + row) : (start_pos + row);
+    if (pos < 0) return;
+    const int tid = static_cast<int>(threadIdx.x);
     const int slot = ((pos % ring_slots) + ring_slots) % ring_slots;
     const __nv_bfloat16* xrow = src + static_cast<std::size_t>(row) * k_latent_dim;
     auto* dst = reinterpret_cast<__half2*>(
-        ring_out + static_cast<std::size_t>(slot) * k_latent_row_fp16_bytes);
+        ring_out + static_cast<std::size_t>(slot_id) * window_slot_stride_bytes +
+        static_cast<std::size_t>(slot) * k_latent_row_fp16_bytes);
     dst[tid] = f32x2_to_f16x2_clamped(__bfloat162float(xrow[tid * 2]),
                                       __bfloat162float(xrow[tid * 2 + 1]));
 }
 
+template <bool HasResTable>
 __global__ void __launch_bounds__(256)
 pack_compressed_fp4_kernel(const __nv_bfloat16* __restrict__ src, int count, int dst_offset,
                            const int32_t* __restrict__ dst_offset_dev,
                            uint8_t* __restrict__ cache_out, const int32_t* __restrict__ block_table,
-                           int page_tokens) {
+                           int page_tokens, KvResidentWrite resident,
+                           const int32_t* __restrict__ batch_slot_ids, int block_table_stride,
+                           const int32_t* __restrict__ dst_row_ids) {
     const int row = static_cast<int>(blockIdx.x);
     if (row >= count) return;
+    const int slot_id = (batch_slot_ids != nullptr) ? __ldg(batch_slot_ids + row) : 0;
+    if (slot_id < 0) return;
+    const int dst_row =
+        (dst_row_ids != nullptr)
+            ? __ldg(dst_row_ids + row)
+            : (((dst_offset_dev != nullptr) ? __ldg(dst_offset_dev + slot_id) : dst_offset) + row);
+    if (dst_row < 0) return;
+    const int32_t* const bt =
+        (block_table != nullptr)
+            ? (block_table + static_cast<std::size_t>(slot_id) * block_table_stride)
+            : nullptr;
+    const ResidentRowPtrs dst = resolve_pack_row_ptrs<HasResTable>(
+        dst_row, k_compressed_row_fp4_bytes, cache_out, bt, page_tokens, resident);
+    if (dst.primary == nullptr && dst.secondary == nullptr) return;
+
     __shared__ float row_f32[k_latent_dim];
     const int tid = static_cast<int>(threadIdx.x);
     const __nv_bfloat16* xrow = src + static_cast<std::size_t>(row) * k_latent_dim;
@@ -118,27 +154,40 @@ pack_compressed_fp4_kernel(const __nv_bfloat16* __restrict__ src, int count, int
     row_f32[tid * 2 + 1] = __bfloat162float(xrow[tid * 2 + 1]);
     __syncthreads();
 
-    const int base = (dst_offset_dev != nullptr) ? __ldg(dst_offset_dev) : dst_offset;
-    const std::size_t off =
-        paged_row_offset(base + row, k_compressed_row_fp4_bytes, block_table, page_tokens);
-    pack_one_row_fp4_cta256(row_f32, cache_out + off);
+    pack_one_row_fp4_cta256(row_f32, dst.primary, dst.secondary);
 }
 
+template <bool HasResTable>
 __global__ void __launch_bounds__(256)
 pack_compressed_fp16_kernel(const __nv_bfloat16* __restrict__ src, int count, int dst_offset,
                             const int32_t* __restrict__ dst_offset_dev,
                             uint8_t* __restrict__ cache_out,
-                            const int32_t* __restrict__ block_table, int page_tokens) {
+                            const int32_t* __restrict__ block_table, int page_tokens,
+                            KvResidentWrite resident, const int32_t* __restrict__ batch_slot_ids,
+                            int block_table_stride, const int32_t* __restrict__ dst_row_ids) {
     const int row = static_cast<int>(blockIdx.x);
     if (row >= count) return;
+    const int slot_id = (batch_slot_ids != nullptr) ? __ldg(batch_slot_ids + row) : 0;
+    if (slot_id < 0) return;
+    const int dst_row =
+        (dst_row_ids != nullptr)
+            ? __ldg(dst_row_ids + row)
+            : (((dst_offset_dev != nullptr) ? __ldg(dst_offset_dev + slot_id) : dst_offset) + row);
+    if (dst_row < 0) return;
+    const int32_t* const bt =
+        (block_table != nullptr)
+            ? (block_table + static_cast<std::size_t>(slot_id) * block_table_stride)
+            : nullptr;
+    const ResidentRowPtrs dst = resolve_pack_row_ptrs<HasResTable>(
+        dst_row, k_latent_row_fp16_bytes, cache_out, bt, page_tokens, resident);
+    if (dst.primary == nullptr && dst.secondary == nullptr) return;
+
     const int tid = static_cast<int>(threadIdx.x);
     const __nv_bfloat16* xrow = src + static_cast<std::size_t>(row) * k_latent_dim;
-    const int base = (dst_offset_dev != nullptr) ? __ldg(dst_offset_dev) : dst_offset;
-    const std::size_t off =
-        paged_row_offset(base + row, k_latent_row_fp16_bytes, block_table, page_tokens);
-    auto* dst = reinterpret_cast<__half2*>(cache_out + off);
-    dst[tid] = f32x2_to_f16x2_clamped(__bfloat162float(xrow[tid * 2]),
-                                      __bfloat162float(xrow[tid * 2 + 1]));
+    const __half2 h2 = f32x2_to_f16x2_clamped(__bfloat162float(xrow[tid * 2]),
+                                              __bfloat162float(xrow[tid * 2 + 1]));
+    if (dst.primary != nullptr) reinterpret_cast<__half2*>(dst.primary)[tid] = h2;
+    if (dst.secondary != nullptr) reinterpret_cast<__half2*>(dst.secondary)[tid] = h2;
 }
 
 __device__ __forceinline__ void apply_rms_norm_256(float* row_f32, const float* norm_w,
@@ -379,6 +428,147 @@ compress_ratio2_scored_tail_kernel(const __nv_bfloat16* __restrict__ kv_src,
     }
 }
 
+__global__ void __launch_bounds__(256)
+compress_pool_slots_kernel(CompressSlotsArgs args) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= args.count) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int slot_id = (args.batch_slot_ids != nullptr) ? __ldg(args.batch_slot_ids + row) : row;
+    auto* const out_row =
+        static_cast<__nv_bfloat16*>(args.out_bf16) + static_cast<std::size_t>(row) * k_latent_dim;
+    if (slot_id < 0) {
+        out_row[tid * 2] = __float2bfloat16_rn(0.0f);
+        out_row[tid * 2 + 1] = __float2bfloat16_rn(0.0f);
+        if (tid == 0) {
+            if (args.out_dst_row_ids != nullptr) args.out_dst_row_ids[row] = -1;
+            if (args.out_comp_pos_i64 != nullptr) args.out_comp_pos_i64[row] = 0;
+        }
+        return;
+    }
+
+    __shared__ float sm[8];
+    __shared__ float row_f32[k_latent_dim];
+    const auto* const kv_row = static_cast<const __nv_bfloat16*>(args.kv_bf16) +
+                               static_cast<std::size_t>(row) * k_latent_dim;
+    const float b0 = __bfloat162float(kv_row[tid * 2]);
+    const float b1 = __bfloat162float(kv_row[tid * 2 + 1]);
+    const int cur_clen =
+        (args.compress_len_dev != nullptr) ? __ldg(args.compress_len_dev + slot_id) : 0;
+
+    if (args.ratio == 1) {
+        row_f32[tid * 2] = b0;
+        row_f32[tid * 2 + 1] = b1;
+        __syncthreads();
+        if (args.norm_w_f32 != nullptr) {
+            apply_rms_norm_256(row_f32, args.norm_w_f32, args.rms_eps, sm);
+        }
+        out_row[tid * 2] = __float2bfloat16_rn(row_f32[tid * 2]);
+        out_row[tid * 2 + 1] = __float2bfloat16_rn(row_f32[tid * 2 + 1]);
+        if (tid == 0) {
+            if (args.out_dst_row_ids != nullptr) args.out_dst_row_ids[row] = cur_clen;
+            if (args.out_comp_pos_i64 != nullptr) {
+                args.out_comp_pos_i64[row] = static_cast<int64_t>(cur_clen);
+            }
+            if (args.post_compress_len_dev != nullptr) {
+                args.post_compress_len_dev[slot_id] = cur_clen + 1;
+            }
+        }
+        return;
+    }
+
+    float* const st_kv =
+        args.state_kv_base + static_cast<std::size_t>(slot_id) * args.state_kv_slot_stride_elems;
+    float* const st_sc = args.state_score_base +
+                         static_cast<std::size_t>(slot_id) * args.state_score_slot_stride_elems;
+    int32_t* const st_valid = args.state_valid_base + slot_id;
+    const int prev_valid = *st_valid;
+
+    if (args.scored) {
+        const auto* const sc_row = static_cast<const __nv_bfloat16*>(args.scores_bf16) +
+                                   static_cast<std::size_t>(row) * k_latent_dim;
+        const float sb0 = __bfloat162float(sc_row[tid * 2]);
+        const float sb1 = __bfloat162float(sc_row[tid * 2 + 1]);
+        if (prev_valid == 0) {
+            st_kv[tid * 2] = b0;
+            st_kv[tid * 2 + 1] = b1;
+            st_sc[tid * 2] = sb0;
+            st_sc[tid * 2 + 1] = sb1;
+            out_row[tid * 2] = __float2bfloat16_rn(0.0f);
+            out_row[tid * 2 + 1] = __float2bfloat16_rn(0.0f);
+            if (tid == 0) {
+                *st_valid = 1;
+                if (args.out_dst_row_ids != nullptr) args.out_dst_row_ids[row] = -1;
+                if (args.out_comp_pos_i64 != nullptr) args.out_comp_pos_i64[row] = 0;
+                if (args.post_compress_len_dev != nullptr) {
+                    args.post_compress_len_dev[slot_id] = cur_clen;
+                }
+            }
+            return;
+        }
+        const float a0 = st_kv[tid * 2];
+        const float a1 = st_kv[tid * 2 + 1];
+        const float sa0 = st_sc[tid * 2];
+        const float sa1 = st_sc[tid * 2 + 1];
+        const float m0 = fmaxf(sa0, sb0);
+        const float ea0 = expf(sa0 - m0);
+        const float eb0 = expf(sb0 - m0);
+        row_f32[tid * 2] = (ea0 * a0 + eb0 * b0) / (ea0 + eb0);
+        const float m1 = fmaxf(sa1, sb1);
+        const float ea1 = expf(sa1 - m1);
+        const float eb1 = expf(sb1 - m1);
+        row_f32[tid * 2 + 1] = (ea1 * a1 + eb1 * b1) / (ea1 + eb1);
+        __syncthreads();
+    } else {
+        const float g0 = args.gate_w_f32 ? __ldg(args.gate_w_f32 + tid * 2) : 0.0f;
+        const float g1 = args.gate_w_f32 ? __ldg(args.gate_w_f32 + tid * 2 + 1) : 0.0f;
+        const float sc = kernels::block_reduce_sum_256(b0 * g0 + b1 * g1, sm);
+        if (prev_valid == 0) {
+            st_kv[tid * 2] = b0;
+            st_kv[tid * 2 + 1] = b1;
+            out_row[tid * 2] = __float2bfloat16_rn(0.0f);
+            out_row[tid * 2 + 1] = __float2bfloat16_rn(0.0f);
+            if (tid == 0) {
+                *st_sc = sc;
+                *st_valid = 1;
+                if (args.out_dst_row_ids != nullptr) args.out_dst_row_ids[row] = -1;
+                if (args.out_comp_pos_i64 != nullptr) args.out_comp_pos_i64[row] = 0;
+                if (args.post_compress_len_dev != nullptr) {
+                    args.post_compress_len_dev[slot_id] = cur_clen;
+                }
+            }
+            return;
+        }
+        const float s0 = *st_sc;
+        const float mx = fmaxf(s0, sc);
+        const float e0 = expf(s0 - mx);
+        const float e1 = expf(sc - mx);
+        const float inv_e = 1.0f / (e0 + e1);
+        const float w0 = e0 * inv_e;
+        const float w1 = e1 * inv_e;
+        row_f32[tid * 2] = w0 * st_kv[tid * 2] + w1 * b0;
+        row_f32[tid * 2 + 1] = w0 * st_kv[tid * 2 + 1] + w1 * b1;
+        __syncthreads();
+    }
+
+    if (args.norm_w_f32 != nullptr) {
+        apply_rms_norm_256(row_f32, args.norm_w_f32, args.rms_eps, sm);
+    }
+    out_row[tid * 2] = __float2bfloat16_rn(row_f32[tid * 2]);
+    out_row[tid * 2 + 1] = __float2bfloat16_rn(row_f32[tid * 2 + 1]);
+    if (tid == 0) {
+        *st_valid = 0;
+        if (args.out_dst_row_ids != nullptr) args.out_dst_row_ids[row] = cur_clen;
+        if (args.out_comp_pos_i64 != nullptr) {
+            args.out_comp_pos_i64[row] =
+                static_cast<int64_t>(cur_clen) * static_cast<int64_t>(args.ratio);
+        }
+        if (args.post_compress_len_dev != nullptr) {
+            args.post_compress_len_dev[slot_id] = cur_clen + 1;
+        }
+    }
+}
+
+template <bool HasResTable>
 #if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
 __global__ void __launch_bounds__(256, 4)
 #else
@@ -392,7 +582,7 @@ compress_window_seq_kernel(const __nv_bfloat16* __restrict__ src, int n_tokens,
                            __nv_bfloat16* __restrict__ out_bf16, int dst_offset,
                            const int32_t* __restrict__ dst_offset_dev,
                            uint8_t* __restrict__ cache_out, const int32_t* __restrict__ block_table,
-                           int page_tokens, LatentKvFormat kv_format) {
+                           int page_tokens, LatentKvFormat kv_format, KvResidentWrite resident) {
     __shared__ float sm[8];
     __shared__ float buf_prev[k_latent_dim];
     __shared__ float row_f32[k_latent_dim];
@@ -428,17 +618,19 @@ compress_window_seq_kernel(const __nv_bfloat16* __restrict__ src, int n_tokens,
                 o[tid * 2] = __float2bfloat16_rn(row_f32[tid * 2]);
                 o[tid * 2 + 1] = __float2bfloat16_rn(row_f32[tid * 2 + 1]);
             }
-            if (cache_out != nullptr) {
+            if (cache_out != nullptr || HasResTable) {
                 const std::size_t rbytes =
                     (kv_format == LatentKvFormat::fp16)
                         ? static_cast<std::size_t>(k_latent_row_fp16_bytes)
                         : static_cast<std::size_t>(k_compressed_row_fp4_bytes);
-                const std::size_t off =
-                    paged_row_offset(base_off + emitted, rbytes, block_table, page_tokens);
-                if (kv_format == LatentKvFormat::fp16) {
-                    pack_one_row_fp16_cta256(row_f32, cache_out + off);
-                } else {
-                    pack_one_row_fp4_cta256(row_f32, cache_out + off);
+                const ResidentRowPtrs dst = resolve_pack_row_ptrs<HasResTable>(
+                    base_off + emitted, rbytes, cache_out, block_table, page_tokens, resident);
+                if (dst.primary != nullptr || dst.secondary != nullptr) {
+                    if (kv_format == LatentKvFormat::fp16) {
+                        pack_one_row_fp16_cta256(row_f32, dst.primary, dst.secondary);
+                    } else {
+                        pack_one_row_fp4_cta256(row_f32, dst.primary, dst.secondary);
+                    }
                 }
             }
             __syncthreads();
@@ -473,17 +665,19 @@ compress_window_seq_kernel(const __nv_bfloat16* __restrict__ src, int n_tokens,
                 o[tid * 2] = __float2bfloat16_rn(row_f32[tid * 2]);
                 o[tid * 2 + 1] = __float2bfloat16_rn(row_f32[tid * 2 + 1]);
             }
-            if (cache_out != nullptr) {
+            if (cache_out != nullptr || HasResTable) {
                 const std::size_t rbytes =
                     (kv_format == LatentKvFormat::fp16)
                         ? static_cast<std::size_t>(k_latent_row_fp16_bytes)
                         : static_cast<std::size_t>(k_compressed_row_fp4_bytes);
-                const std::size_t off =
-                    paged_row_offset(base_off + emitted, rbytes, block_table, page_tokens);
-                if (kv_format == LatentKvFormat::fp16) {
-                    pack_one_row_fp16_cta256(row_f32, cache_out + off);
-                } else {
-                    pack_one_row_fp4_cta256(row_f32, cache_out + off);
+                const ResidentRowPtrs dst = resolve_pack_row_ptrs<HasResTable>(
+                    base_off + emitted, rbytes, cache_out, block_table, page_tokens, resident);
+                if (dst.primary != nullptr || dst.secondary != nullptr) {
+                    if (kv_format == LatentKvFormat::fp16) {
+                        pack_one_row_fp16_cta256(row_f32, dst.primary, dst.secondary);
+                    } else {
+                        pack_one_row_fp4_cta256(row_f32, dst.primary, dst.secondary);
+                    }
                 }
             }
             __syncthreads();
@@ -507,56 +701,82 @@ compress_window_seq_kernel(const __nv_bfloat16* __restrict__ src, int n_tokens,
 }  // namespace
 
 void pack_window_fp8(const void* latent_bf16, int count, int start_pos, int ring_slots,
-                     void* ring_out, Stream stream, const int32_t* pos_dev) {
+                     void* ring_out, Stream stream, const int32_t* pos_dev,
+                     const int32_t* batch_slot_ids, std::size_t window_slot_stride_bytes) {
     SEPPIA_CHECK(count >= 0, "mla::pack_window_fp8: negative count");
     if (count == 0) return;
     SEPPIA_CHECK(latent_bf16 != nullptr && ring_out != nullptr && ring_slots > 0,
                  "mla::pack_window_fp8: invalid arguments");
     pack_window_fp8_kernel<<<static_cast<unsigned>(count), 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(latent_bf16), count, start_pos, pos_dev, ring_slots,
-        static_cast<uint8_t*>(ring_out));
+        static_cast<uint8_t*>(ring_out), batch_slot_ids, window_slot_stride_bytes);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void pack_window_fp16(const void* latent_bf16, int count, int start_pos, int ring_slots,
-                      void* ring_out, Stream stream, const int32_t* pos_dev) {
+                      void* ring_out, Stream stream, const int32_t* pos_dev,
+                      const int32_t* batch_slot_ids, std::size_t window_slot_stride_bytes) {
     SEPPIA_CHECK(count >= 0, "mla::pack_window_fp16: negative count");
     if (count == 0) return;
     SEPPIA_CHECK(latent_bf16 != nullptr && ring_out != nullptr && ring_slots > 0,
                  "mla::pack_window_fp16: invalid arguments");
     pack_window_fp16_kernel<<<static_cast<unsigned>(count), 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(latent_bf16), count, start_pos, pos_dev, ring_slots,
-        static_cast<uint8_t*>(ring_out));
+        static_cast<uint8_t*>(ring_out), batch_slot_ids, window_slot_stride_bytes);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void pack_compressed_fp4(const void* latent_bf16, int count, int dst_offset, void* cache_out,
                          const int32_t* block_table, int page_tokens, Stream stream,
-                         const int32_t* dst_offset_dev) {
+                         const int32_t* dst_offset_dev, const KvResidentWrite* resident,
+                         const int32_t* batch_slot_ids, int block_table_stride,
+                         const int32_t* dst_row_ids) {
     SEPPIA_CHECK(count >= 0, "mla::pack_compressed_fp4: negative count");
     if (count == 0) return;
-    SEPPIA_CHECK(latent_bf16 != nullptr && cache_out != nullptr,
+    const bool has_res = (resident != nullptr && resident->active());
+    SEPPIA_CHECK(latent_bf16 != nullptr && (cache_out != nullptr || has_res),
                  "mla::pack_compressed_fp4: null pointer");
     SEPPIA_CHECK(block_table == nullptr || page_tokens > 0,
                  "mla::pack_compressed_fp4: invalid page_tokens");
-    pack_compressed_fp4_kernel<<<static_cast<unsigned>(count), 256, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(latent_bf16), count, dst_offset, dst_offset_dev,
-        static_cast<uint8_t*>(cache_out), block_table, page_tokens);
+    const KvResidentWrite rv = has_res ? *resident : KvResidentWrite{};
+    if (has_res) {
+        pack_compressed_fp4_kernel<true><<<static_cast<unsigned>(count), 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(latent_bf16), count, dst_offset, dst_offset_dev,
+            static_cast<uint8_t*>(cache_out), block_table, page_tokens, rv, batch_slot_ids,
+            block_table_stride, dst_row_ids);
+    } else {
+        pack_compressed_fp4_kernel<false><<<static_cast<unsigned>(count), 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(latent_bf16), count, dst_offset, dst_offset_dev,
+            static_cast<uint8_t*>(cache_out), block_table, page_tokens, rv, batch_slot_ids,
+            block_table_stride, dst_row_ids);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
 void pack_compressed_fp16(const void* latent_bf16, int count, int dst_offset, void* cache_out,
                           const int32_t* block_table, int page_tokens, Stream stream,
-                          const int32_t* dst_offset_dev) {
+                          const int32_t* dst_offset_dev, const KvResidentWrite* resident,
+                          const int32_t* batch_slot_ids, int block_table_stride,
+                          const int32_t* dst_row_ids) {
     SEPPIA_CHECK(count >= 0, "mla::pack_compressed_fp16: negative count");
     if (count == 0) return;
-    SEPPIA_CHECK(latent_bf16 != nullptr && cache_out != nullptr,
+    const bool has_res = (resident != nullptr && resident->active());
+    SEPPIA_CHECK(latent_bf16 != nullptr && (cache_out != nullptr || has_res),
                  "mla::pack_compressed_fp16: null pointer");
     SEPPIA_CHECK(block_table == nullptr || page_tokens > 0,
                  "mla::pack_compressed_fp16: invalid page_tokens");
-    pack_compressed_fp16_kernel<<<static_cast<unsigned>(count), 256, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(latent_bf16), count, dst_offset, dst_offset_dev,
-        static_cast<uint8_t*>(cache_out), block_table, page_tokens);
+    const KvResidentWrite rv = has_res ? *resident : KvResidentWrite{};
+    if (has_res) {
+        pack_compressed_fp16_kernel<true><<<static_cast<unsigned>(count), 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(latent_bf16), count, dst_offset, dst_offset_dev,
+            static_cast<uint8_t*>(cache_out), block_table, page_tokens, rv, batch_slot_ids,
+            block_table_stride, dst_row_ids);
+    } else {
+        pack_compressed_fp16_kernel<false><<<static_cast<unsigned>(count), 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(latent_bf16), count, dst_offset, dst_offset_dev,
+            static_cast<uint8_t*>(cache_out), block_table, page_tokens, rv, batch_slot_ids,
+            block_table_stride, dst_row_ids);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -624,6 +844,26 @@ void compress_pool_scored(const void* kv_bf16, const void* scores_bf16, int coun
     CUDA_CHECK(cudaGetLastError());
 }
 
+void compress_pool_slots(const CompressSlotsArgs& args, Stream stream) {
+    SEPPIA_CHECK(args.count >= 0, "mla::compress_pool_slots: negative count");
+    SEPPIA_CHECK(args.ratio == 1 || args.ratio == 2,
+                 "mla::compress_pool_slots: ratio must be 1 or 2");
+    if (args.count == 0) return;
+    SEPPIA_CHECK(args.kv_bf16 != nullptr && args.out_bf16 != nullptr,
+                 "mla::compress_pool_slots: null pointer");
+    if (args.ratio == 2) {
+        SEPPIA_CHECK(args.state_kv_base != nullptr && args.state_score_base != nullptr &&
+                         args.state_valid_base != nullptr,
+                     "mla::compress_pool_slots: ratio=2 requires state arrays");
+        if (args.scored) {
+            SEPPIA_CHECK(args.scores_bf16 != nullptr,
+                         "mla::compress_pool_slots: scored mode requires scores_bf16");
+        }
+    }
+    compress_pool_slots_kernel<<<static_cast<unsigned>(args.count), 256, 0, stream>>>(args);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void compress_window(const void* latent_bf16, int count, int ratio, const float* gate_w_f32,
                      const float* norm_w_f32, float rms_eps, CompressState state,
                      void* scratch_out_bf16, float* scratch_kv, float* scratch_score,
@@ -633,11 +873,11 @@ void compress_window(const void* latent_bf16, int count, int ratio, const float*
     if (count == 0) return;
     SEPPIA_CHECK(latent_bf16 != nullptr && scratch_out_bf16 != nullptr,
                  "mla::compress_window: null pointer");
-    compress_window_seq_kernel<<<1, 256, 0, stream>>>(
+    compress_window_seq_kernel<false><<<1, 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(latent_bf16), count, nullptr, ratio, gate_w_f32,
         norm_w_f32, rms_eps, state, scratch_kv, scratch_score, scratch_valid,
         static_cast<__nv_bfloat16*>(scratch_out_bf16), 0, nullptr, nullptr, nullptr,
-        k_default_page_tokens, LatentKvFormat::fp8_fp4);
+        k_default_page_tokens, LatentKvFormat::fp8_fp4, KvResidentWrite{});
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -645,16 +885,27 @@ void compress_window_commit(const void* latent_bf16, int n_acc, const int32_t* n
                             const float* gate_w_f32, const float* norm_w_f32, float rms_eps,
                             CompressState state, int dst_offset, const int32_t* dst_offset_dev,
                             void* out_bf16_opt, void* cache_out, const int32_t* block_table,
-                            int page_tokens, LatentKvFormat kv_format, Stream stream) {
+                            int page_tokens, LatentKvFormat kv_format, Stream stream,
+                            const KvResidentWrite* resident) {
     SEPPIA_CHECK(n_acc >= 0, "mla::compress_window_commit: negative n_acc");
     SEPPIA_CHECK(ratio == 1 || ratio == 2, "mla::compress_window_commit: ratio must be 1 or 2");
     if (n_acc == 0 && n_acc_dev == nullptr) return;
     SEPPIA_CHECK(latent_bf16 != nullptr, "mla::compress_window_commit: null latent_bf16");
-    compress_window_seq_kernel<<<1, 256, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(latent_bf16), n_acc, n_acc_dev, ratio, gate_w_f32,
-        norm_w_f32, rms_eps, state, state.state_kv, state.state_score, state.state_valid,
-        static_cast<__nv_bfloat16*>(out_bf16_opt), dst_offset, dst_offset_dev,
-        static_cast<uint8_t*>(cache_out), block_table, page_tokens, kv_format);
+    const bool has_res = (resident != nullptr && resident->active());
+    const KvResidentWrite rv = has_res ? *resident : KvResidentWrite{};
+    if (has_res) {
+        compress_window_seq_kernel<true><<<1, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(latent_bf16), n_acc, n_acc_dev, ratio, gate_w_f32,
+            norm_w_f32, rms_eps, state, state.state_kv, state.state_score, state.state_valid,
+            static_cast<__nv_bfloat16*>(out_bf16_opt), dst_offset, dst_offset_dev,
+            static_cast<uint8_t*>(cache_out), block_table, page_tokens, kv_format, rv);
+    } else {
+        compress_window_seq_kernel<false><<<1, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(latent_bf16), n_acc, n_acc_dev, ratio, gate_w_f32,
+            norm_w_f32, rms_eps, state, state.state_kv, state.state_score, state.state_valid,
+            static_cast<__nv_bfloat16*>(out_bf16_opt), dst_offset, dst_offset_dev,
+            static_cast<uint8_t*>(cache_out), block_table, page_tokens, kv_format, rv);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
