@@ -652,15 +652,26 @@ void test_bug8_admit_one_grows_for_concurrent_active_kv_ratio() {
         (void)loop.generate(
             Prompt{p1, {}}, 1000, Sampling{}, {},
             [&](std::span<const int32_t>) {
+                bool is_first_token = false;
                 {
                     std::lock_guard lk(mu);
                     if (!t1_active) {
                         t1_active = true;
+                        is_first_token = true;
                         cv.notify_all();
                     }
                 }
+                if (is_first_token) {
+                    const auto deadline =
+                        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                    while (loop.waiting_requests() == 0 &&
+                           !t2_admitted.load(std::memory_order_acquire) &&
+                           std::chrono::steady_clock::now() < deadline) {
+                        std::this_thread::yield();
+                    }
+                    return true;
+                }
                 if (t2_admitted.load(std::memory_order_acquire)) return false;
-                std::this_thread::yield();
                 return true;
             });
     });

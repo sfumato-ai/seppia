@@ -174,10 +174,10 @@ void validate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling
 }
 
 bool can_admit(const KvPoolStats& stats, int page_tokens, int unmatched_tokens, int headroom_tokens,
-               double max_active_kv_ratio, int active_pending_prefill_pages,
+               double max_active_kv_ratio, int active_pending_pages,
                int newly_pinned_pages) noexcept {
     if (stats.active_slots >= stats.max_slots || page_tokens <= 0) return false;
-    const int64_t pending_pages = std::max<int64_t>(0, active_pending_prefill_pages);
+    const int64_t pending_pages = std::max<int64_t>(0, active_pending_pages);
     const int64_t pin_pages = std::max<int64_t>(0, newly_pinned_pages);
     const int64_t unmatched_clamped = static_cast<int64_t>(std::max(0, unmatched_tokens));
     const int64_t headroom_clamped = static_cast<int64_t>(std::max(0, headroom_tokens));

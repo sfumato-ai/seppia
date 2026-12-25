@@ -363,6 +363,13 @@ class Loop {
     CancelToken effective_cancel_token(const Request& req) const noexcept {
         return req.cancel.reason != nullptr ? req.cancel : CancelToken{&stop_cancel_flag_};
     }
+    struct AdmitHeadroom {
+        int remaining_gen_tokens = 0;
+        int spec_tokens = 0;
+        int seal_tail_tokens = 0;
+    };
+
+    AdmitHeadroom compute_admit_headroom(const Request& req) const noexcept;
     void compact_cancelled_waiting();
     void force_release_orphan_slots_and_evict_l1() noexcept;
     void try_admit_waiting();

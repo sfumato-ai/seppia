@@ -183,24 +183,17 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
 
     const int page_tokens = kv_pool_.config().page_tokens;
     const int slot0_pages = static_cast<int>(kv_pool_.slot_pages(0).size());
-    const int rem_gen_tokens =
-        std::max(0, req->max_new_tokens - static_cast<int>(req->committed_gen.size()));
-    const int min_gen_tokens = (rem_gen_tokens > 1) ? 1 : 0;
+    const AdmitHeadroom headroom = compute_admit_headroom(*req);
+    const int min_gen_tokens = (headroom.remaining_gen_tokens > 1) ? 1 : 0;
     const int pref_gen_tokens =
-        (rem_gen_tokens > 0) ? std::min(256, std::max(page_tokens, rem_gen_tokens)) : 0;
-    const int spec_tokens =
-        (rem_gen_tokens > 1 && drafter_ != nullptr && cfg_.use_multi_slot_spec)
-            ? std::min(drafter_->max_tokens(), rem_gen_tokens - 1)
-            : 0;
-    const int seal_tail_tokens =
-        (kv::is_sealed(runtime_.kv_format()) && batch_spec_.checkpoint_slots > 0 &&
-         req->cache_prompt && req->cache_parkable)
-            ? kv::k_seal_eff_tail_tokens
+        (headroom.remaining_gen_tokens > 0)
+            ? std::min(256, std::max(page_tokens, headroom.remaining_gen_tokens))
             : 0;
     const int min_total_pages = checked::narrow<int>(
         checked::ceil_div(checked::add(full_tokens.size(), min_gen_tokens), page_tokens));
     const int pref_total_pages = checked::narrow<int>(checked::ceil_div(
-        checked::add(full_tokens.size(), pref_gen_tokens + spec_tokens + seal_tail_tokens),
+        checked::add(full_tokens.size(),
+                     pref_gen_tokens + headroom.spec_tokens + headroom.seal_tail_tokens),
         page_tokens));
     const int min_delta_pages = std::max(0, min_total_pages - slot0_pages);
     const int pref_delta_pages = std::max(0, pref_total_pages - slot0_pages);
@@ -212,7 +205,9 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
         if (max_possible_avail < min_delta_pages) {
             if (store_ != nullptr) (void)park_idle_slot0_to_tier(0, true);
             release_idle_slot0();
-            if (avail_pages + ks.active_pinned_checkpoint_pages >= min_delta_pages) return false;
+            if (max_possible_avail + ks.active_pinned_checkpoint_pages >= min_delta_pages) {
+                return false;
+            }
             throw std::runtime_error(
                 "engine::Loop::try_admit_idle_slot0: prompt exceeds KV pool capacity");
         }

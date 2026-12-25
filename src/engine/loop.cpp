@@ -123,12 +123,12 @@ Loop::~Loop() noexcept { stop(); }
 
 void Loop::stop() noexcept {
     std::lock_guard stop_lock(stop_mu_);
-    stop_cancel_flag_.store(static_cast<uint8_t>(CancelReason::shutdown),
-                            std::memory_order_release);
     {
         std::lock_guard lock(mu_);
         if (stopping_) return;
         stopping_ = true;
+        stop_cancel_flag_.store(static_cast<uint8_t>(CancelReason::shutdown),
+                                std::memory_order_release);
     }
     cancel_bg_park();
     cv_.notify_all();
@@ -816,7 +816,30 @@ void Loop::worker_main() noexcept {
         if (should_stop) {
             discard_pending_batch_draft();
             while (!active_.empty()) {
-                finish_active(active_.size() - 1, FinishReason::cancelled, false);
+                std::shared_ptr<Request> req = active_.back()->req;
+                const std::size_t idx = active_.size() - 1;
+                try {
+                    finish_active(idx, FinishReason::cancelled, false);
+                } catch (...) {
+                    fatal_device_error_.store(true, std::memory_order_release);
+                    if (!active_.empty() && active_.back()->req == req) {
+                        active_.pop_back();
+                        active_request_count_.store(static_cast<int>(active_.size()),
+                                                    std::memory_order_release);
+                    }
+                    if (req) {
+                        bool should_notify = false;
+                        {
+                            std::lock_guard dlk(req->done_mu);
+                            if (!req->done) {
+                                req->stats.finish = FinishReason::cancelled;
+                                req->done = true;
+                                should_notify = true;
+                            }
+                        }
+                        if (should_notify) req->done_cv.notify_all();
+                    }
+                }
             }
             std::deque<std::shared_ptr<Request>> cancelled_waiting;
             std::deque<std::shared_ptr<ControlCmd>> cancelled_cmds;
@@ -954,6 +977,7 @@ void Loop::force_release_orphan_slots_and_evict_l1() noexcept {
         const int max_slots = kv_pool_.config().max_slots;
         for (int32_t s = 0; s < max_slots; ++s) {
             if (kv_pool_.is_slot_active(s)) {
+                spec_gate_.release_slot(s);
                 try {
                     kv_pool_.release_slot(s);
                 } catch (...) {
@@ -968,6 +992,21 @@ void Loop::force_release_orphan_slots_and_evict_l1() noexcept {
     } catch (...) {
     }
     fence_park_reads();
+}
+
+Loop::AdmitHeadroom Loop::compute_admit_headroom(const Request& req) const noexcept {
+    const int remaining_gen_tokens =
+        std::max(0, req.max_new_tokens - static_cast<int>(req.committed_gen.size()));
+    const int spec_tokens =
+        (remaining_gen_tokens > 1 && drafter_ != nullptr && cfg_.use_multi_slot_spec)
+            ? std::min(drafter_->max_tokens(), remaining_gen_tokens - 1)
+            : 0;
+    const int seal_tail_tokens =
+        (kv::is_sealed(runtime_.kv_format()) && batch_spec_.checkpoint_slots > 0 &&
+         req.cache_prompt && req.cache_parkable)
+            ? kv::k_seal_eff_tail_tokens
+            : 0;
+    return AdmitHeadroom{remaining_gen_tokens, spec_tokens, seal_tail_tokens};
 }
 
 void Loop::try_admit_waiting() {
@@ -1143,20 +1182,10 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
         checked::narrow<int>(checked::add(unmatched, checked::mul(copy_pages, page_tokens)));
 
     const bool is_sealed_kv = kv::is_sealed(runtime_.kv_format());
-    const int rem_gen_tokens =
-        std::max(0, req->max_new_tokens - static_cast<int>(req->committed_gen.size()));
-    const int spec_headroom_tokens =
-        (rem_gen_tokens > 1 && drafter_ != nullptr && cfg_.use_multi_slot_spec)
-            ? std::min(drafter_->max_tokens(), rem_gen_tokens - 1)
-            : 0;
-    const int seal_tail_headroom_tokens =
-        (is_sealed_kv && batch_spec_.checkpoint_slots > 0 && req->cache_prompt &&
-         req->cache_parkable)
-            ? kv::k_seal_eff_tail_tokens
-            : 0;
-    const int decode_headroom_tokens = (rem_gen_tokens > 0) ? 256 : 0;
+    const AdmitHeadroom headroom = compute_admit_headroom(*req);
+    const int decode_headroom_tokens = (headroom.remaining_gen_tokens > 0) ? 256 : 0;
     const int admit_headroom_tokens =
-        decode_headroom_tokens + spec_headroom_tokens + seal_tail_headroom_tokens;
+        decode_headroom_tokens + headroom.spec_tokens + headroom.seal_tail_tokens;
 
     const int mapped_on_entry = kv_pool_.stats().mapped_pages;
     bool tried_restore = false;
@@ -1197,24 +1226,25 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
                     break;
                 }
             }
-            const int entry_rem_gen = std::max(
+            const int entry_remaining_gen_tokens = std::max(
                 0, entry->req->max_new_tokens - static_cast<int>(entry->req->committed_gen.size()));
             if (entry->is_prefilling) {
                 const int target_tokens =
-                    entry->target_prefill_tokens + (entry_rem_gen > 0 ? 1 : 0);
+                    entry->target_prefill_tokens + (entry_remaining_gen_tokens > 0 ? 1 : 0);
                 const int target_pages = math::ceil_div(target_tokens, page_tokens);
                 pending_sum += std::max(0, target_pages - current_pages);
                 if (seal_tail_pages > 0 && entry->req->cache_prompt &&
                     entry->req->cache_parkable) {
                     pending_sum += seal_tail_pages;
                 }
-            } else if (entry_rem_gen > 0) {
+            } else if (entry_remaining_gen_tokens > 0) {
                 const int entry_spec_tokens =
                     (drafter_ != nullptr && cfg_.use_multi_slot_spec)
-                        ? std::min(drafter_->max_tokens(), std::max(0, entry_rem_gen - 1))
+                        ? std::min(drafter_->max_tokens(),
+                                   std::max(0, entry_remaining_gen_tokens - 1))
                         : 0;
-                const int step_growth =
-                    std::min(entry_rem_gen, std::max(page_tokens, 1 + entry_spec_tokens));
+                const int step_growth = std::min(
+                    entry_remaining_gen_tokens, std::max(page_tokens, 1 + entry_spec_tokens));
                 const int next_pages =
                     math::ceil_div(entry->seq_tokens + step_growth, page_tokens);
                 pending_sum += std::max(0, next_pages - current_pages);
@@ -1238,13 +1268,13 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     KvPoolStats ks = kv_pool_.stats();
     const int min_admit_headroom_tokens = [&]() noexcept -> int {
         if (ks.active_slots == 0) {
-            return rem_gen_tokens > 1 ? 1 : 0;
+            return headroom.remaining_gen_tokens > 1 ? 1 : 0;
         }
-        if (rem_gen_tokens <= 0) return seal_tail_headroom_tokens;
+        if (headroom.remaining_gen_tokens <= 0) return headroom.seal_tail_tokens;
         const int pool_eighth_tokens =
             std::max(page_tokens, (ks.reserved_max_pages / 8) * page_tokens);
         const int min_decode = std::min(decode_headroom_tokens, pool_eighth_tokens);
-        return std::max(page_tokens, min_decode) + spec_headroom_tokens + seal_tail_headroom_tokens;
+        return std::max(page_tokens, min_decode) + headroom.spec_tokens + headroom.seal_tail_tokens;
     }();
     auto fits = [&](int pages, int lookahead) {
         auto after = ks;
