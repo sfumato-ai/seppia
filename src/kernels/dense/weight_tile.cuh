@@ -482,9 +482,7 @@ struct WeightTile<weights::DenseFormat::q5_k>
     : BlockTileBase<WeightTile<weights::DenseFormat::q5_k>, k_qk_q5_k> {
 
     struct BlockState {
-        const uint8_t* qh;
-        const uint8_t* qs;
-        const uint8_t* scales;
+        const uint8_t* blk;
         float d;
         float dmin;
     };
@@ -492,7 +490,7 @@ struct WeightTile<weights::DenseFormat::q5_k>
     __device__ __forceinline__ static BlockState load_block(const weights::Dense& w, int phys_row,
                                                             int block_idx) {
         const uint8_t* ptr = block_ptr<BlockQ5_K>(w, phys_row, block_idx, k_block_k);
-        return BlockState{ptr + 16, ptr + 48, ptr + 4, quant_f16_to_f32(load_u16_unaligned(ptr)),
+        return BlockState{ptr, quant_f16_to_f32(load_u16_unaligned(ptr)),
                           quant_f16_to_f32(load_u16_unaligned(ptr + 2))};
     }
 
@@ -503,18 +501,26 @@ struct WeightTile<weights::DenseFormat::q5_k>
         const int off32 = sub_k & 31;
         uint8_t sc = 0;
         uint8_t m = 0;
-        decode_k4_scale_min(chunk64 * 2 + half32, st.scales, sc, m);
+        decode_k4_scale_min(chunk64 * 2 + half32, st.blk + 4, sc, m);
         const float ds = st.d * static_cast<float>(sc);
         const float ms = st.dmin * static_cast<float>(m);
-        const uint8_t ubit = static_cast<uint8_t>(1u << (chunk64 * 2 + half32));
-        const uint8_t* ql = st.qs + chunk64 * 32 + off32;
-        const uint8_t* qh = st.qh + off32;
+        const uint32_t ubit = 1u << (chunk64 * 2 + half32);
+        const uint8_t* ql = st.blk + 48 + chunk64 * 32 + off32;
+        const uint8_t* qh = st.blk + 16 + off32;
+        const bool aligned4 = (reinterpret_cast<std::uintptr_t>(st.blk) & 3u) == 0u;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const uint8_t b = __ldg(ql + i);
-            const int lo = half32 ? static_cast<int>(b >> 4) : static_cast<int>(b & 0x0Fu);
-            const int hi = (__ldg(qh + i) & ubit) ? 16 : 0;
-            out[i] = ds * static_cast<float>(lo + hi) - ms;
+        for (int g = 0; g < 2; ++g) {
+            const uint32_t wl = aligned4 ? __ldg(reinterpret_cast<const uint32_t*>(ql + 4 * g))
+                                         : load_u32_unaligned(ql + 4 * g);
+            const uint32_t wh = aligned4 ? __ldg(reinterpret_cast<const uint32_t*>(qh + 4 * g))
+                                         : load_u32_unaligned(qh + 4 * g);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t b = (wl >> (8 * j)) & 0xFFu;
+                const int lo = half32 ? static_cast<int>(b >> 4) : static_cast<int>(b & 0x0Fu);
+                const int hi = (((wh >> (8 * j)) & ubit) != 0u) ? 16 : 0;
+                out[4 * g + j] = ds * static_cast<float>(lo + hi) - ms;
+            }
         }
     }
 };

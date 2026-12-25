@@ -1248,17 +1248,15 @@ qsa_qkv_prep_slots_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv
     }
 
     const __nv_bfloat16* src = nullptr;
-    __nv_bfloat16* dst = nullptr;
-    uint8_t* dst_fp8 = nullptr;
-    float* dst_fp8_scale = nullptr;
-    int8_t* dst_i8 = nullptr;
-    uint16_t* dst_i8_scales = nullptr;
+    void* dst_data = nullptr;
+    void* dst_aux = nullptr;
+    kv::Format dst_fmt = kv::Format::bf16;
     const float* norm_w = nullptr;
     float post_scale = 1.0f;
     if (slot < q_heads) {
         src = qg + static_cast<int64_t>(row_idx) * qg_row_stride +
               static_cast<int64_t>(slot) * static_cast<int64_t>(q_head_stride);
-        dst = q_out + (static_cast<int64_t>(row_idx) * q_heads + slot) * head_dim;
+        dst_data = q_out + (static_cast<int64_t>(row_idx) * q_heads + slot) * head_dim;
         norm_w = q_norm_w;
         post_scale = q_scale;
     } else {
@@ -1278,29 +1276,29 @@ qsa_qkv_prep_slots_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv
                 char* const aux_page = static_cast<char*>(kv_store.aux_cache) +
                                        static_cast<int64_t>(s_phys_page) *
                                            kv_store.aux_page_stride_bytes;
-                dst_fp8 = reinterpret_cast<uint8_t*>(k_page) + sub_off;
-                dst_fp8_scale = &(reinterpret_cast<float2*>(aux_page)[sub_tok_h].x);
+                dst_data = reinterpret_cast<uint8_t*>(k_page) + sub_off;
+                dst_aux = &(reinterpret_cast<float2*>(aux_page)[sub_tok_h].x);
+                dst_fmt = kv::Format::fp8;
             } else if (kv_store.kv_fmt == kv::Format::int8) {
                 char* const aux_page = static_cast<char*>(kv_store.aux_cache) +
                                        static_cast<int64_t>(s_phys_page) *
                                            kv_store.aux_page_stride_bytes;
                 const int groups = head_dim >> 5;
-                dst_i8 = reinterpret_cast<int8_t*>(k_page) + sub_off;
-                dst_i8_scales =
-                    reinterpret_cast<uint16_t*>(aux_page) + sub_tok_h * (2 * groups);
+                dst_data = reinterpret_cast<int8_t*>(k_page) + sub_off;
+                dst_aux = reinterpret_cast<uint16_t*>(aux_page) + sub_tok_h * (2 * groups);
+                dst_fmt = kv::Format::int8;
             } else {
-                dst = reinterpret_cast<__nv_bfloat16*>(k_page) + sub_off;
+                dst_data = reinterpret_cast<__nv_bfloat16*>(k_page) + sub_off;
             }
         } else {
-            dst = k_out + (static_cast<int64_t>(row_idx) * kv_heads + kh) * head_dim;
+            dst_data = k_out + (static_cast<int64_t>(row_idx) * kv_heads + kh) * head_dim;
         }
         norm_w = k_norm_w;
     }
 
-    slot_rmsnorm_neox_rope<k_threads>(src, norm_w, dst, head_dim, rotary_dim, eps,
+    slot_rmsnorm_neox_rope<k_threads>(src, norm_w, dst_data, head_dim, rotary_dim, eps,
                                       neg_2_log2_theta_over_d, s_pos, apply_rope, smem, s_rot,
-                                      dst_fp8, dst_fp8_scale, dst_i8, dst_i8_scales, post_scale,
-                                      interleaved_rope);
+                                      dst_aux, dst_fmt, post_scale, interleaved_rope);
     kernels::pdl_launch_dependents();
 }
 

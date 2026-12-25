@@ -28,7 +28,8 @@ __device__ __forceinline__ __half2 f32x2_to_f16x2_clamped(float lo, float hi) {
 }
 
 __device__ __forceinline__ bool valid_quant_amax(float amax) {
-    return isfinite(amax) && amax >= k_quant_min_amax;
+    // Ordered compare against +Inf avoids LOP3 mask + ISETP extra GPR.
+    return (amax >= k_quant_min_amax) && (amax < __int_as_float(0x7F800000));
 }
 
 __device__ __forceinline__ void quant_scale_pair(float amax, float qmax, float& d, float& inv_d,
@@ -39,18 +40,24 @@ __device__ __forceinline__ void quant_scale_pair(float amax, float qmax, float& 
 }
 
 __device__ __forceinline__ float e4m3_scale_f32(uint8_t sb) {
-    const uint32_t u = static_cast<uint32_t>(sb) & 0x7Fu;
-    return (u == 0x7Fu) ? 0.0f : fp8x::e4m3_pos_to_f32(u);
+    const uint32_t mag = static_cast<uint32_t>(sb) & 0x7Fu;
+    const float norm = __uint_as_float((mag == 0x7Fu) ? 0u : ((mag << 20) + 0x3C000000u));
+    const float sub = __uint_as_float(0x3C800000u | (mag << 20)) - 0.015625f;
+    return (mag >= 8u) ? norm : sub;
 }
 
 __device__ __forceinline__ float ue8m0_scale_f32(uint8_t bits, uint8_t max_exp = 0xF6u) {
-    if (bits == 0xFFu) return 0.0f;
-    return seppia::ue8m0_to_f32(bits > max_exp ? max_exp : bits);
+    const uint32_t b = min(static_cast<uint32_t>(bits), static_cast<uint32_t>(max_exp));
+    const uint32_t u = (bits == 0xFFu) ? 0u : ((b == 0u) ? 0x00400000u : (b << 23));
+    return __uint_as_float(u);
 }
 
 __device__ __forceinline__ float ue8m0_scale_half_f32(uint8_t bits, uint8_t max_exp = 0xFCu) {
-    if (bits == 0xFFu) return 0.0f;
-    return seppia::ue8m0_to_f32_half(bits > max_exp ? max_exp : bits);
+    const uint32_t b = min(static_cast<uint32_t>(bits), static_cast<uint32_t>(max_exp));
+    const uint32_t u = (bits == 0xFFu) ? 0u
+                     : (b < 2u)        ? (0x00200000u << b)
+                                       : ((b - 1u) << 23);
+    return __uint_as_float(u);
 }
 
 __device__ __forceinline__ float online_softmax_alpha(float m_old, float m_new) {

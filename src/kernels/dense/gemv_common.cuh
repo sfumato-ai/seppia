@@ -460,21 +460,34 @@ __device__ __forceinline__ void dp4a_row_accum(const weights::Dense& w, int phys
                                                const float2* __restrict__ q8_ds, int nblocks,
                                                uint64_t wpol, int lane, float (&acc)[M]) {
     if constexpr (Fmt == weights::DenseFormat::q8_0) {
-        const bool use_512 = (w.scales != nullptr) && ((nchunks & 1) == 0) &&
-                             ((nchunks >> 1) >= WarpsPerRow) &&
-                             ((reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
-        if (use_512) {
-            const int nchunks512 = nchunks >> 1;
-            for (int cb = sk; cb < nchunks512; cb += WarpsPerRow) {
-                dot512_q8_0_split<M, Evict>(w, phys_row, cb, nchunks512, q8_qs, q8_ds, nblocks,
-                                            wpol, lane, acc);
+        if (w.scales != nullptr) {
+            if (((nchunks & 1) == 0) && ((nchunks >> 1) >= WarpsPerRow) &&
+                ((reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u)) {
+                const int nchunks512 = nchunks >> 1;
+#pragma unroll 1
+                for (int cb = sk; cb < nchunks512; cb += WarpsPerRow) {
+                    dot512_q8_0_split<M, Evict>(w, phys_row, cb, nchunks512, q8_qs, q8_ds, nblocks,
+                                                wpol, lane, acc);
+                }
+                return;
+            }
+#pragma unroll 1
+            for (int cb = sk; cb < nchunks; cb += WarpsPerRow) {
+                dot256_q8_0<M, Evict, true>(w, phys_row, cb, nchunks, q8_qs, q8_ds, nblocks, wpol,
+                                            lane, acc);
             }
             return;
         }
-    }
-    for (int cb = sk; cb < nchunks; cb += WarpsPerRow) {
-        dot256_dp4a<Fmt, M, Evict>(w, phys_row, cb, nchunks, q8_qs, q8_ds, nblocks, wpol, lane,
-                                   acc);
+#pragma unroll 1
+        for (int cb = sk; cb < nchunks; cb += WarpsPerRow) {
+            dot256_q8_0<M, Evict, false>(w, phys_row, cb, nchunks, q8_qs, q8_ds, nblocks, wpol,
+                                         lane, acc);
+        }
+    } else {
+        for (int cb = sk; cb < nchunks; cb += WarpsPerRow) {
+            dot256_dp4a<Fmt, M, Evict>(w, phys_row, cb, nchunks, q8_qs, q8_ds, nblocks, wpol, lane,
+                                       acc);
+        }
     }
 }
 

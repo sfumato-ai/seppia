@@ -133,6 +133,67 @@ __device__ __forceinline__ void load_q6k_raw_warp(const uint8_t* w_data, std::si
     }
 }
 
+template <int M, l2::Evict Evict, bool SplitScales>
+__device__ __forceinline__ void dot256_q8_0(const weights::Dense& w, int phys_row, int chunk_idx,
+                                            int nchunks, const int32_t* __restrict__ q8_qs,
+                                            const float2* __restrict__ q8_ds, int nblocks,
+                                            uint64_t wpol, int lane, float (&acc)[M]) {
+    const int blk_base = chunk_idx << 3;
+    const std::size_t global_blk = static_cast<std::size_t>(phys_row) * nchunks + chunk_idx;
+    const int sb = lane >> 2;
+    const int q = lane & 3;
+    int32_t q0 = 0;
+    int32_t q1 = 0;
+    float d = 0.0f;
+    if constexpr (SplitScales) {
+        const auto* qs_u2 =
+            reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(w.data) + global_blk * 256);
+        const auto* ds_u32 =
+            reinterpret_cast<const uint32_t*>(static_cast<const uint16_t*>(w.scales) + global_blk * 8);
+        const uint2 qw = detail::ld_u64_stream<Evict>(qs_u2 + lane, wpol);
+        const uint32_t d_pair =
+            (lane < 4) ? detail::ld_u32_stream<Evict>(ds_u32 + lane, wpol) : 0u;
+        const uint32_t d_w = __shfl_sync(0xFFFFFFFFu, d_pair, sb >> 1);
+        d = quant_f16_to_f32(static_cast<uint16_t>((sb & 1) ? (d_w >> 16) : (d_w & 0xFFFFu)));
+        q0 = static_cast<int32_t>(qw.x);
+        q1 = static_cast<int32_t>(qw.y);
+    } else {
+        const auto* base_u2 = reinterpret_cast<const uint2*>(
+            static_cast<const uint8_t*>(w.data) + global_blk * (8 * sizeof(BlockQ8_0)));
+        const uint2 v0 = detail::ld_u64_stream<Evict>(base_u2 + lane, wpol);
+        const uint32_t d_src = (lane & 8) ? v0.y : v0.x;
+        const uint32_t d_w = __shfl_sync(0xFFFFFFFFu, d_src, (sb * 17) >> 2);
+        d = quant_f16_to_f32(static_cast<uint16_t>((sb & 1) ? (d_w >> 16) : (d_w & 0xFFFFu)));
+        const int w_base = ((sb * 17 + 1) >> 1) + (q << 1);
+        const int u = w_base >> 1;
+        const bool odd_w = (w_base & 1) != 0;
+        const uint32_t u0x = __shfl_sync(0xFFFFFFFFu, v0.x, u & 31);
+        const uint32_t u0y = __shfl_sync(0xFFFFFFFFu, v0.y, u & 31);
+        const uint32_t u1x = __shfl_sync(0xFFFFFFFFu, v0.x, (u + 1) & 31);
+        const uint32_t u1y = __shfl_sync(0xFFFFFFFFu, v0.y, (u + 1) & 31);
+        uint32_t w0 = odd_w ? u0y : u0x;
+        uint32_t w1 = odd_w ? u1x : u0y;
+        const uint32_t w2 = odd_w ? u1y : u1x;
+        const uint2 v1 = (lane < 2) ? detail::ld_u64_stream<Evict>(base_u2 + 32 + lane, wpol)
+                                    : make_uint2(0u, 0u);
+        const uint32_t t_x = __shfl_sync(0xFFFFFFFFu, v1.x, q & 1);
+        const uint32_t t_y = __shfl_sync(0xFFFFFFFFu, v1.y, q & 1);
+        if (u >= 32) {
+            w0 = t_x;
+            w1 = t_y;
+        }
+        q0 = static_cast<int32_t>((sb & 1) ? w0 : __byte_perm(w0, w1, 0x5432u));
+        q1 = static_cast<int32_t>((sb & 1) ? w1 : __byte_perm(w1, w2, 0x5432u));
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        const std::size_t b = static_cast<std::size_t>(m) * nblocks + blk_base + sb;
+        const int2 xq = __ldg(reinterpret_cast<const int2*>(q8_qs + b * 8) + q);
+        const int32_t dp = __dp4a(q1, xq.y, __dp4a(q0, xq.x, 0));
+        acc[m] = fmaf(d * __ldg(q8_ds + b).x, static_cast<float>(dp), acc[m]);
+    }
+}
+
 template <weights::DenseFormat Fmt, int M, l2::Evict Evict>
 __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_row, int chunk_idx,
                                             int nchunks, const int32_t* __restrict__ q8_qs,
@@ -143,53 +204,12 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
     const std::size_t global_blk = static_cast<std::size_t>(phys_row) * nchunks + chunk_idx;
 
     if constexpr (Fmt == F::q8_0) {
-        const int sb = lane >> 2;
-        const int q = lane & 3;
-        int32_t q0 = 0;
-        int32_t q1 = 0;
-        float d = 0.0f;
         if (w.scales != nullptr) {
-            const auto* qs_u2 =
-                reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(w.data) + global_blk * 256);
-            const auto* ds_u32 =
-                reinterpret_cast<const uint32_t*>(static_cast<const uint16_t*>(w.scales) + global_blk * 8);
-            const uint2 qw = detail::ld_u64_stream<Evict>(qs_u2 + lane, wpol);
-            const uint32_t d_pair =
-                (lane < 4) ? detail::ld_u32_stream<Evict>(ds_u32 + lane, wpol) : 0u;
-            const uint32_t d_w = __shfl_sync(0xFFFFFFFFu, d_pair, sb >> 1);
-            d = quant_f16_to_f32(static_cast<uint16_t>((sb & 1) ? (d_w >> 16) : (d_w & 0xFFFFu)));
-            q0 = static_cast<int32_t>(qw.x);
-            q1 = static_cast<int32_t>(qw.y);
+            dot256_q8_0<M, Evict, true>(w, phys_row, chunk_idx, nchunks, q8_qs, q8_ds, nblocks,
+                                        wpol, lane, acc);
         } else {
-            const uint8_t* base =
-                static_cast<const uint8_t*>(w.data) + global_blk * (8 * sizeof(BlockQ8_0));
-            const auto* base_u2 = reinterpret_cast<const uint2*>(base);
-            const uint2 v0 = detail::ld_u64_stream<Evict>(base_u2 + lane, wpol);
-            const uint2 v1 = (lane < 2) ? detail::ld_u64_stream<Evict>(base_u2 + 32 + lane, wpol)
-                                        : make_uint2(0u, 0u);
-            const int w_base = ((sb * 17 + 1) >> 1) + (q << 1);
-            const int u = w_base >> 1;
-            const uint32_t u0x = __shfl_sync(0xFFFFFFFFu, v0.x, u & 31);
-            const uint32_t u0y = __shfl_sync(0xFFFFFFFFu, v0.y, u & 31);
-            const uint32_t u1x = __shfl_sync(0xFFFFFFFFu, v0.x, (u + 1) & 31);
-            const uint32_t u1y = __shfl_sync(0xFFFFFFFFu, v0.y, (u + 1) & 31);
-            const uint32_t t_x = __shfl_sync(0xFFFFFFFFu, v1.x, q & 1);
-            const uint32_t t_y = __shfl_sync(0xFFFFFFFFu, v1.y, q & 1);
-            const uint32_t w0 = (u >= 32) ? t_x : ((w_base & 1) ? u0y : u0x);
-            const uint32_t w1 = (u >= 32) ? t_y : ((w_base & 1) ? u1x : u0y);
-            const uint32_t w2 = (w_base & 1) ? u1y : u1x;
-            q0 = static_cast<int32_t>((sb & 1) ? w0 : __byte_perm(w0, w1, 0x5432u));
-            q1 = static_cast<int32_t>((sb & 1) ? w1 : __byte_perm(w1, w2, 0x5432u));
-            const uint32_t d_src = ((lane >= 8 && lane <= 15) || lane >= 24) ? v0.y : v0.x;
-            const uint32_t d_w = __shfl_sync(0xFFFFFFFFu, d_src, (sb * 17) >> 2);
-            d = quant_f16_to_f32(static_cast<uint16_t>((sb & 1) ? (d_w >> 16) : (d_w & 0xFFFFu)));
-        }
-#pragma unroll
-        for (int m = 0; m < M; ++m) {
-            const std::size_t b = static_cast<std::size_t>(m) * nblocks + blk_base + sb;
-            const int2 xq = __ldg(reinterpret_cast<const int2*>(q8_qs + b * 8) + q);
-            const int32_t dp = __dp4a(q1, xq.y, __dp4a(q0, xq.x, 0));
-            acc[m] = fmaf(d * __ldg(q8_ds + b).x, static_cast<float>(dp), acc[m]);
+            dot256_q8_0<M, Evict, false>(w, phys_row, chunk_idx, nchunks, q8_qs, q8_ds, nblocks,
+                                         wpol, lane, acc);
         }
     } else if constexpr (Fmt == F::q2_k) {
         qdec::dp4a_256_q2_k<M, Evict>(

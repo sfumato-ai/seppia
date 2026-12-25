@@ -47,21 +47,33 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
             on ? reinterpret_cast<const uint8_t*>(x + static_cast<std::size_t>(g) * k_k + 32 * chunk)
                : nullptr;
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if constexpr (k_fmt == ExpertFormat::q3_k) {
+        if constexpr (k_fmt == ExpertFormat::q3_k || k_fmt == ExpertFormat::q6_k) {
+            constexpr std::size_t k_blk_bytes =
+                (k_fmt == ExpertFormat::q3_k) ? sizeof(BlockQ3_K) : sizeof(BlockQ6_K);
             const int sb = chunk >> 3;
             const int sub = chunk & 7;
-            const uint8_t* blk0 = w + row0 * k_rb + static_cast<std::size_t>(sb) * sizeof(BlockQ3_K);
-            const uint8_t* blk1 = w + row1 * k_rb + static_cast<std::size_t>(sb) * sizeof(BlockQ3_K);
+            const uint8_t* blk0 = w + row0 * k_rb + static_cast<std::size_t>(sb) * k_blk_bytes;
+            const uint8_t* blk1 = w + row1 * k_rb + static_cast<std::size_t>(sb) * k_blk_bytes;
             float ds0_0 = 0.0f, ds0_1 = 0.0f;
             float ds1_0 = 0.0f, ds1_1 = 0.0f;
-            decode_q3_k_scales(blk0, sub, ds0_0, ds0_1);
-            decode_q3_k_scales(blk1, sub, ds1_0, ds1_1);
+            if constexpr (k_fmt == ExpertFormat::q3_k) {
+                decode_q3_k_scales(blk0, sub, ds0_0, ds0_1);
+                decode_q3_k_scales(blk1, sub, ds1_0, ds1_1);
+            } else {
+                decode_q6_k_scales(blk0, sub, ds0_0, ds0_1);
+                decode_q6_k_scales(blk1, sub, ds1_0, ds1_1);
+            }
 #pragma unroll 1
             for (int v = 0; v < 4; ++v) {
                 uint32_t a0[4];
                 uint32_t a1[4];
-                decode_q3_k_quarter8(blk0, sub, v, (v < 2) ? ds0_0 : ds0_1, a0);
-                decode_q3_k_quarter8(blk1, sub, v, (v < 2) ? ds1_0 : ds1_1, a1);
+                if constexpr (k_fmt == ExpertFormat::q3_k) {
+                    decode_q3_k_quarter8(blk0, sub, v, (v < 2) ? ds0_0 : ds0_1, a0);
+                    decode_q3_k_quarter8(blk1, sub, v, (v < 2) ? ds1_0 : ds1_1, a1);
+                } else {
+                    decode_q6_k_quarter8(blk0, sub, v, (v < 2) ? ds0_0 : ds0_1, a0);
+                    decode_q6_k_quarter8(blk1, sub, v, (v < 2) ? ds1_0 : ds1_1, a1);
+                }
                 const uint4 qx = xp != nullptr ? pdl_load_gpu_relaxed_u4(xp + 16 * v)
                                                : make_uint4(0u, 0u, 0u, 0u);
                 const uint32_t am0[4] = {a0[0], a1[0], a0[1], a1[1]};

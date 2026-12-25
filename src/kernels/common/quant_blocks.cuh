@@ -224,10 +224,12 @@ SEPPIA_HD float bits_to_f32(uint32_t bits) {
 }
 
 SEPPIA_HD float quant_f16_to_f32(uint16_t bits) {
-    if ((bits & 0x7C00u) == 0x7C00u) return 0.0f;
 #ifdef __CUDA_ARCH__
-    return __half2float(__ushort_as_half(bits));
+    // Branchless FSETP.GTU(|f|, 65504) + FSEL avoids diamond CFG / extra-GPR spills.
+    const float f = __half2float(__ushort_as_half(bits));
+    return (fabsf(f) <= 65504.0f) ? f : 0.0f;
 #else
+    if ((bits & 0x7C00u) == 0x7C00u) return 0.0f;
     const uint32_t sign = static_cast<uint32_t>(bits >> 15) << 31;
     const uint32_t exp = (bits >> 10) & 0x1Fu;
     const uint32_t mant = bits & 0x3FFu;
