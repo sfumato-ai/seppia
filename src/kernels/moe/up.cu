@@ -112,7 +112,9 @@ void validate_up_args(const uint16_t* x_bf16, int m, const int32_t* idx, const E
     const ExpertFormat fmt = expert.w13_format;
     Expert up_ex = expert;
     up_ex.w2_format = fmt;
-    up_ex.w2_layout = expert.w13_layout;
+    up_ex.w2_layout = (expert.w13_layout == ExpertLayout::s8tc_16x256)
+                          ? ExpertLayout::s8tc_16x256
+                          : ExpertLayout::row_major;
     const int max_m = std::max(
         k_max_m, decode_chunk_limit(up_ex, shape, false, false, delta_gu != nullptr, false));
     SEPPIA_CHECK(m >= 1 && m <= max_m, "moe::up: m out of range");

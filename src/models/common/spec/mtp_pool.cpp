@@ -652,13 +652,17 @@ MtpBatchStaging::FilteredBatch MtpBatchStaging::filter_slots(
     int max_steps) const noexcept {
     FilteredBatch out{};
     if (!pool.initialized() || slots.empty() || max_steps <= 0) return out;
+    static_assert(k_mtp_max_neural_slots <= 64);
     const int capped_steps = std::min(max_steps, k_max_steps);
     const std::size_t scan_n = std::min<std::size_t>(slots.size(), k_max_batch_slots);
+    uint64_t seen_slots = 0;
     for (std::size_t i = 0; i < scan_n; ++i) {
         const draft::ProposeSlot& req = slots[i];
         if (req.slot_id < 0 || req.slot_id >= pool.slot_count() || req.max_draft_tokens <= 0) {
             continue;
         }
+        const uint64_t slot_bit = uint64_t{1} << static_cast<unsigned>(req.slot_id);
+        if ((seen_slots & slot_bit) != 0) continue;
         const int abs_pos0 = req.token_pos - 1;
         const MtpSlotView& st = pool.slot(req.slot_id);
         if (abs_pos0 < 0 || st.pending_h_pos != abs_pos0) continue;
@@ -666,6 +670,7 @@ MtpBatchStaging::FilteredBatch MtpBatchStaging::filter_slots(
         if (rem <= 0) continue;
         const int steps_i = std::min({req.max_draft_tokens, capped_steps, rem});
         if (steps_i <= 0) continue;
+        seen_slots |= slot_bit;
         out.request_indices[static_cast<std::size_t>(out.active_count)] = static_cast<int>(i);
         out.effective_steps[static_cast<std::size_t>(out.active_count)] = steps_i;
         out.max_effective_steps = std::max(out.max_effective_steps, steps_i);

@@ -603,11 +603,11 @@ void test_pruned_unembed_eligibility() {
     bad.row_map = &dummy_map;
     check_head(bad, false);
     bad.row_map = nullptr;
-    for (int ok_cols : {512, 1536, 8192}) {
+    for (int ok_cols : {512, 1536, 8192, 8448, 16384}) {
         bad.cols = ok_cols;
         check_head(bad, true);
     }
-    for (int bad_cols : {256, 1664, 8448}) {
+    for (int bad_cols : {0, 256, 1664, 8320}) {
         bad.cols = bad_cols;
         check_head(bad, false);
     }

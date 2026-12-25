@@ -3,6 +3,7 @@
 
 #include "core/cuda_check.h"
 #include "core/perf.h"
+#include "models/common/spec/window.h"
 #include "models/qwen4/internal.h"
 #include "models/qwen4/mtp.h"
 #include "seppia/gpu.h"
@@ -455,27 +456,54 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
 
     {
         perf::state().reset_request();
-        mtp->init_slots(8, 0, stream);
-        for (int s = 0; s < 8; ++s) {
-            mtp->observe_slot(s, 0, prompts[static_cast<std::size_t>(s)],
-                              taps[static_cast<std::size_t>(s)].get(), stream);
+        mtp->init_slots(models::k_mtp_max_batch_slots, 0, stream);
+        for (int s = 0; s < models::k_mtp_max_batch_slots; ++s) {
+            mtp->observe_slot(s, 0, prompts[static_cast<std::size_t>(s % 8)],
+                              taps[static_cast<std::size_t>(s % 8)].get(), stream);
         }
-        std::vector<draft::ProposeSlot> over_reqs(20);
-        for (int i = 0; i < 20; ++i) {
-            over_reqs[static_cast<std::size_t>(i)] = draft::ProposeSlot{
-                .slot_id = (i == 0) ? -1 : ((i == 1) ? 99 : (i % 8)),
-                .anchor_token_id = 15 + i,
-                .token_pos = static_cast<int>(prompts[static_cast<std::size_t>(i % 8)].size()),
-                .max_draft_tokens = 2,
-            };
+        auto make_propose_reqs = [&](int count) {
+            std::vector<draft::ProposeSlot> reqs(static_cast<std::size_t>(count));
+            for (int i = 0; i < count; ++i) {
+                const int slot_id =
+                    (i == 0) ? -1
+                             : ((i == 1) ? 99 : ((i - 2) % models::k_mtp_max_batch_slots));
+                const std::size_t prompt_idx =
+                    static_cast<std::size_t>((slot_id >= 0 ? slot_id : 0) % 8);
+                reqs[static_cast<std::size_t>(i)] = draft::ProposeSlot{
+                    .slot_id = slot_id,
+                    .anchor_token_id = 15 + i,
+                    .token_pos = static_cast<int>(prompts[prompt_idx].size()),
+                    .max_draft_tokens = 2,
+                };
+            }
+            return reqs;
+        };
+
+        {
+            const auto within_reqs = make_propose_reqs(20);
+            std::vector<int32_t> ot(20u * 2u, -1), oc(20u, -1);
+            std::vector<float> ocf(20u * 2u, 0.0f);
+            mtp->propose_slots(draft::Source::neural, within_reqs, ot, ocf, oc, 2, stream);
+            SEPPIA_TEST_CHECK(!has_note("mtp_batch_slot_chunk_fallback"));
+            SEPPIA_TEST_EQ(oc[0], 0);
+            SEPPIA_TEST_EQ(oc[1], 0);
+            SEPPIA_TEST_EQ(oc[2], 2);
         }
-        std::vector<int32_t> ot(20u * 2u, -1), oc(20u, -1);
-        std::vector<float> ocf(20u * 2u, 0.0f);
-        mtp->propose_slots(draft::Source::neural, over_reqs, ot, ocf, oc, 2, stream);
-        SEPPIA_TEST_CHECK(has_note("mtp_batch_slot_chunk_fallback"));
-        SEPPIA_TEST_EQ(oc[0], 0);
-        SEPPIA_TEST_EQ(oc[1], 0);
-        SEPPIA_TEST_EQ(oc[2], 2);
+
+        {
+            perf::state().reset_request();
+            constexpr int k_over_count = models::k_mtp_max_batch_slots + 4;
+            const auto over_reqs = make_propose_reqs(k_over_count);
+            std::vector<int32_t> ot(static_cast<std::size_t>(k_over_count) * 2u, -1);
+            std::vector<int32_t> oc(static_cast<std::size_t>(k_over_count), -1);
+            std::vector<float> ocf(static_cast<std::size_t>(k_over_count) * 2u, 0.0f);
+            mtp->propose_slots(draft::Source::neural, over_reqs, ot, ocf, oc, 2, stream);
+            SEPPIA_TEST_CHECK(has_note("mtp_batch_slot_chunk_fallback"));
+            SEPPIA_TEST_EQ(oc[0], 0);
+            SEPPIA_TEST_EQ(oc[1], 0);
+            SEPPIA_TEST_EQ(oc[2], 2);
+            SEPPIA_TEST_EQ(oc[static_cast<std::size_t>(k_over_count - 1)], 2);
+        }
     }
 
     {

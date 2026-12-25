@@ -28,12 +28,12 @@ class TestTrace(unittest.TestCase):
 
     def test_device_capture(self):
         peaks = verify(EVENTS)
-        self.assertEqual(len(EVENTS), 379)
+        self.assertEqual(len(EVENTS), 368)
         self.assertEqual(peaks["device"]["bytes"], 566231040)
         self.assertEqual(peaks["pinned"]["bytes"], 565248)
         self.assertEqual(peaks["transfer"], {
-            "bytes": 29360128, "event": 315,
-            "backing_events": [297, 300, 303, 307, 315],
+            "bytes": 29360128, "event": 305,
+            "backing_events": [289, 291, 293, 297, 305],
         })
 
     def test_missing_repeated_or_failed_calls(self):

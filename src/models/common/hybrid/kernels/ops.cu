@@ -2127,10 +2127,10 @@ void mtp_gather_slot_hc(const __nv_bfloat16* pool, const int32_t* slot_ids_dev, 
     CUDA_CHECK(cudaGetLastError());
 }
 
-__global__ void __launch_bounds__(32)
+__global__ void __launch_bounds__(64)
 mtp_gather_step_tokens_kernel(const int32_t* __restrict__ draft_tokens_mat, int exec_slots,
                               int stride, int src_step, int32_t* __restrict__ out_step_toks) {
-    const int b = static_cast<int>(threadIdx.x);
+    const int b = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);
     if (b < exec_slots) {
         out_step_toks[b] = draft_tokens_mat[b * stride + src_step];
     }
@@ -2139,19 +2139,20 @@ mtp_gather_step_tokens_kernel(const int32_t* __restrict__ draft_tokens_mat, int 
 void mtp_gather_step_tokens(const int32_t* draft_tokens_mat, int exec_slots, int stride,
                             int src_step, int32_t* out_step_toks, cudaStream_t stream) {
     if (exec_slots <= 0) return;
-    SEPPIA_CHECK(draft_tokens_mat != nullptr && out_step_toks != nullptr && exec_slots <= 32 &&
-                     src_step >= 0 && src_step < stride,
+    SEPPIA_CHECK(draft_tokens_mat != nullptr && out_step_toks != nullptr && src_step >= 0 &&
+                     src_step < stride,
                  "hybrid_ops::mtp_gather_step_tokens: invalid arguments");
-    mtp_gather_step_tokens_kernel<<<1, 32, 0, stream>>>(draft_tokens_mat, exec_slots, stride,
-                                                        src_step, out_step_toks);
+    const unsigned blocks = static_cast<unsigned>(math::ceil_div(exec_slots, 64));
+    mtp_gather_step_tokens_kernel<<<blocks, 64, 0, stream>>>(draft_tokens_mat, exec_slots, stride,
+                                                             src_step, out_step_toks);
     CUDA_CHECK(cudaGetLastError());
 }
 
-__global__ void __launch_bounds__(32)
+__global__ void __launch_bounds__(64)
 mtp_scatter_draft_step_tokens_kernel(const int32_t* __restrict__ step_toks, int exec_slots,
                                      int stride, int dst_step,
                                      int32_t* __restrict__ draft_tokens_mat) {
-    const int b = static_cast<int>(threadIdx.x);
+    const int b = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);
     if (b < exec_slots) {
         draft_tokens_mat[b * stride + dst_step] = step_toks[b];
     }
@@ -2160,11 +2161,12 @@ mtp_scatter_draft_step_tokens_kernel(const int32_t* __restrict__ step_toks, int 
 void mtp_scatter_draft_step_tokens(const int32_t* step_toks, int exec_slots, int stride,
                                    int dst_step, int32_t* draft_tokens_mat, cudaStream_t stream) {
     if (exec_slots <= 0) return;
-    SEPPIA_CHECK(step_toks != nullptr && draft_tokens_mat != nullptr && exec_slots <= 32 &&
-                     dst_step >= 0 && dst_step < stride,
+    SEPPIA_CHECK(step_toks != nullptr && draft_tokens_mat != nullptr && dst_step >= 0 &&
+                     dst_step < stride,
                  "hybrid_ops::mtp_scatter_draft_step_tokens: invalid arguments");
-    mtp_scatter_draft_step_tokens_kernel<<<1, 32, 0, stream>>>(step_toks, exec_slots, stride,
-                                                               dst_step, draft_tokens_mat);
+    const unsigned blocks = static_cast<unsigned>(math::ceil_div(exec_slots, 64));
+    mtp_scatter_draft_step_tokens_kernel<<<blocks, 64, 0, stream>>>(step_toks, exec_slots, stride,
+                                                                    dst_step, draft_tokens_mat);
     CUDA_CHECK(cudaGetLastError());
 }
 

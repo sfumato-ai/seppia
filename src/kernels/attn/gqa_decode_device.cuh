@@ -141,25 +141,59 @@ __device__ __forceinline__ void gqa_tc_stage_q_row(uint16_t* s_q, int r, int q_l
 }
 
 template <class Tag, int HeadDim = k_gqa_head_dim>
-__device__ __forceinline__ void gqa_tc_qk_score(const uint16_t* s_k, const uint16_t* s_q,
-                                                int lane, float (&s)[4]) {
+__device__ __forceinline__ void gqa_tc_qk_quarter(const uint16_t* s_k, const uint16_t* s_q,
+                                                  int lane, int q_idx, float (&acc)[4]) {
     constexpr int k_dch = HeadDim / 8;
-    s[0] = s[1] = s[2] = s[3] = 0.0f;
-#pragma unroll 4
-    for (int kk = 0; kk < k_dch / 2; ++kk) {
+    constexpr int k_ksub = HeadDim / 64;
+    acc[0] = acc[1] = acc[2] = acc[3] = 0.0f;
+#pragma unroll
+    for (int k_sub = 0; k_sub < k_ksub; ++k_sub) {
+        const int kk = q_idx * k_ksub + k_sub;
         uint32_t ka[4];
         ldmatrix_x4(ka, s_k + swizzle_chunk<k_dch>(lane & 15, kk * 2 + (lane >> 4)));
         uint32_t qb[2];
         ldmatrix_x2(qb, s_q + swizzle_chunk<k_dch>(lane & 7, kk * 2 + ((lane >> 3) & 1)));
         if constexpr (Tag::k_kind == GqaKvKind::bf16) {
-            mma_m16n8k16_bf16(s, ka, qb[0], qb[1]);
+            mma_m16n8k16_bf16(acc, ka, qb[0], qb[1]);
         } else {
-            mma_m16n8k16_f16(s, ka, qb[0], qb[1]);
+            mma_m16n8k16_f16(acc, ka, qb[0], qb[1]);
         }
     }
 }
 
-template <int HeadDim = k_gqa_head_dim>
+template <class Tag, int HeadDim = k_gqa_head_dim, bool TreeOrder = false>
+__device__ __forceinline__ void gqa_tc_qk_score(const uint16_t* s_k, const uint16_t* s_q,
+                                                int lane, float (&s)[4]) {
+    if constexpr (!TreeOrder) {
+        constexpr int k_dch = HeadDim / 8;
+        s[0] = s[1] = s[2] = s[3] = 0.0f;
+#pragma unroll 4
+        for (int kk = 0; kk < k_dch / 2; ++kk) {
+            uint32_t ka[4];
+            ldmatrix_x4(ka, s_k + swizzle_chunk<k_dch>(lane & 15, kk * 2 + (lane >> 4)));
+            uint32_t qb[2];
+            ldmatrix_x2(qb, s_q + swizzle_chunk<k_dch>(lane & 7, kk * 2 + ((lane >> 3) & 1)));
+            if constexpr (Tag::k_kind == GqaKvKind::bf16) {
+                mma_m16n8k16_bf16(s, ka, qb[0], qb[1]);
+            } else {
+                mma_m16n8k16_f16(s, ka, qb[0], qb[1]);
+            }
+        }
+    } else {
+        float p0[4];
+        float p1[4];
+        gqa_tc_qk_quarter<Tag, HeadDim>(s_k, s_q, lane, 0, p0);
+        gqa_tc_qk_quarter<Tag, HeadDim>(s_k, s_q, lane, 1, p1);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s[i] = p0[i] + p1[i];
+        gqa_tc_qk_quarter<Tag, HeadDim>(s_k, s_q, lane, 2, p0);
+        gqa_tc_qk_quarter<Tag, HeadDim>(s_k, s_q, lane, 3, p1);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s[i] += p0[i] + p1[i];
+    }
+}
+
+template <int HeadDim = k_gqa_head_dim, bool ReduceLPerTile = false>
 __device__ __forceinline__ void gqa_tc_softmax_step(float (&s)[4], bool v0, bool v1,
                                                     float scale_log2e, float& m0, float& m1,
                                                     float& l0, float& l1,
@@ -185,8 +219,10 @@ __device__ __forceinline__ void gqa_tc_softmax_step(float (&s)[4], bool v0, bool
     const float a1 = (m1 == -INFINITY) ? 0.0f : ex2_approx_ftz(m1 - mref1);
     m0 = rm0;
     m1 = rm1;
-    l0 *= a0;
-    l1 *= a1;
+    if constexpr (!ReduceLPerTile) {
+        l0 *= a0;
+        l1 *= a1;
+    }
     if (__any_sync(0xFFFFFFFFu, a0 != 1.0f || a1 != 1.0f)) {
 #pragma unroll
         for (int dt = 0; dt < HeadDim / 16; ++dt) {
@@ -201,8 +237,21 @@ __device__ __forceinline__ void gqa_tc_softmax_step(float (&s)[4], bool v0, bool
     const float p1_v = ex2_approx_ftz(s[1] - mref1);
     const float p2_v = ex2_approx_ftz(s[2] - mref0);
     const float p3_v = ex2_approx_ftz(s[3] - mref1);
-    l0 += p0_v + p2_v;
-    l1 += p1_v + p3_v;
+    if constexpr (ReduceLPerTile) {
+        float l_add0 = p0_v + p2_v;
+        l_add0 += __shfl_xor_sync(0xFFFFFFFFu, l_add0, 16);
+        l_add0 += __shfl_xor_sync(0xFFFFFFFFu, l_add0, 8);
+        l_add0 += __shfl_xor_sync(0xFFFFFFFFu, l_add0, 4);
+        float l_add1 = p1_v + p3_v;
+        l_add1 += __shfl_xor_sync(0xFFFFFFFFu, l_add1, 16);
+        l_add1 += __shfl_xor_sync(0xFFFFFFFFu, l_add1, 8);
+        l_add1 += __shfl_xor_sync(0xFFFFFFFFu, l_add1, 4);
+        l0 = fmaf(l0, a0, l_add0);
+        l1 = fmaf(l1, a1, l_add1);
+    } else {
+        l0 += p0_v + p2_v;
+        l1 += p1_v + p3_v;
+    }
     pb0 = movmatrix_x1(pack_f16x2(p0_v, p1_v));
     pb1 = movmatrix_x1(pack_f16x2(p2_v, p3_v));
 }

@@ -699,7 +699,7 @@ void test_gqa_geometries_and_seal_tail(const GpuContext& ctx, Rng& rng) {
                 attn::gqa_pack_kv(pk, ctx.stream.get());
             }
 
-            const std::size_t pre_sc = attn::gqa_prefill_scratch_bytes(fmt, pre_tail, g.shape);
+            const std::size_t pre_sc = attn::gqa_prefill_scratch_bytes(fmt, total_ctx, g.shape);
             DeviceArray<uint8_t> d_pre_sc(std::max<std::size_t>(pre_sc, 256u));
             attn::GqaPrefill pre{};
             pre.q = d_q.get();
@@ -801,7 +801,7 @@ void test_gqa_seal_paged_partial_tail(const GpuContext& ctx, Rng& rng) {
         }
         SEPPIA_TEST_EQ(cur, k_total);
 
-        const std::size_t psc = attn::gqa_prefill_scratch_bytes(fmt, tail_q, shape);
+        const std::size_t psc = attn::gqa_prefill_scratch_bytes(fmt, k_total, shape);
         DeviceArray<uint8_t> d_psc(std::max<std::size_t>(psc, 256u));
         DeviceArray<uint16_t> d_out(q_tail.size());
         attn::GqaPrefill gp{};
@@ -828,7 +828,7 @@ void test_gqa_seal_paged_partial_tail(const GpuContext& ctx, Rng& rng) {
                     std::string(kv::name_of(fmt)).c_str(), k_total, rel, cos);
         SEPPIA_TEST_CHECK(rel <= bar.max_rel && cos >= bar.min_cos);
 
-        const std::size_t wsc = attn::gqa_prefill_scratch_bytes(fmt, wide_q, shape);
+        const std::size_t wsc = attn::gqa_prefill_scratch_bytes(fmt, k_total, shape);
         DeviceArray<uint8_t> d_wsc(std::max<std::size_t>(wsc, 256u));
         DeviceArray<uint16_t> d_out_w(q_wide.size());
         gp.q = d_qw.get();

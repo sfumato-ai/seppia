@@ -2175,7 +2175,7 @@ bool test_gqa_paged_seal_regime_sweep(GpuContext& ctx, Rng& rng, kv::Format fmt)
         static_cast<std::size_t>(k_chunk2) * k_shape.q_heads * k_shape.head_dim;
     DeviceArray<uint16_t> d_q(to_bf16(randn_bf16(rng, q_elems, 0.35)));
     DeviceArray<uint16_t> d_out_ref(q_elems), d_out_pg(q_elems);
-    const std::size_t psc = attn::gqa_prefill_scratch_bytes(fmt, k_chunk2, k_shape);
+    const std::size_t psc = attn::gqa_prefill_scratch_bytes(fmt, k_max_tokens, k_shape);
     DeviceArray<uint8_t> d_psc(std::max<std::size_t>(psc, 256u));
 
     pack_ref(k_max_tokens);

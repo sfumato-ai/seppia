@@ -91,13 +91,26 @@ class Trace:
         self.acquire("reservations", base, size)
         return base
 
+    def bind_range(self, specs: list[tuple[int, int, int | None]]):
+        if not specs:
+            raise ValueError(f"empty bind_range at event {self.index}")
+        start = specs[0][0]
+        total = 0
+        chunks = []
+        for address, size, handle in specs:
+            if address != start + total:
+                raise ValueError(f"discontiguous bind_range at event {self.index}")
+            if handle is None:
+                handle = self.expect("create", None, size, 1, 1, 0, 0)[0]
+                self.acquire("handles", handle, size)
+            self.expect("map", address, size, 0, handle, 0)
+            chunks.append((address, size, handle))
+            total += size
+        self.expect("access", start, total, 1, 1, 0, 3)
+        return chunks
+
     def bind(self, address: int, size: int, handle: int | None = None):
-        if handle is None:
-            handle = self.expect("create", None, size, 1, 1, 0, 0)[0]
-            self.acquire("handles", handle, size)
-        self.expect("map", address, size, 0, handle, 0)
-        self.expect("access", address, size, 1, 1, 0, 3)
-        return address, size, handle
+        return self.bind_range([(address, size, handle)])[0]
 
     def drop(self, chunks):
         self.expect("drain")
@@ -145,7 +158,9 @@ class Trace:
         for _ in range(steps - sliding):
             for plane, size in zip(planes, sizes):
                 start = self.reserve(size)
-                chunks = [self.bind(start + step, granule) for step in range(0, size, granule)]
+                chunks = self.bind_range(
+                    [(start + step, granule, None) for step in range(0, size, granule)]
+                )
                 self.fill(start, 0, size)
                 plane.append((start, size, chunks))
         self.expect("fence", self.stream)
@@ -157,8 +172,11 @@ class Trace:
         for layer in zip(*planes):
             for start, size, chunks in layer:
                 if size > granule:
-                    for step in range(granule, size, granule):
-                        chunks.append(self.bind(start + step, granule))
+                    chunks.extend(
+                        self.bind_range(
+                            [(start + step, granule, None) for step in range(granule, size, granule)]
+                        )
+                    )
                     self.fill(start + granule, 0, size - granule)
         self.expect("fence", self.stream)
         for plane in reversed(planes):
@@ -170,9 +188,9 @@ class Trace:
     def check_transfer(self):
         g = self.granule
         source = self.reserve(5 * g)
-        head = self.bind(source, 2 * g)
-        second = self.bind(source + 2 * g, 2 * g)
-        last = self.bind(source + 4 * g, g)
+        head, second, last = self.bind_range(
+            [(source, 2 * g, None), (source + 2 * g, 2 * g, None), (source + 4 * g, g, None)]
+        )
         dest = self.reserve(4 * g)
         first = self.bind(dest, g)
         self.fill(source + 2 * g, 125, 1)
@@ -191,8 +209,9 @@ class Trace:
         }
         self.fill(slab, 6, 1)
         self.fill(slab + 256, 7, 1)
-        moved = self.bind(dest + g, 2 * g, second[2])
-        tail = self.bind(dest + 3 * g, g, last[2])
+        moved, tail = self.bind_range(
+            [(dest + g, 2 * g, second[2]), (dest + 3 * g, g, last[2])]
+        )
         host = self.expect("copy", None, dest + g, 1, 2, self.stream)[0]
         self.expect("copy", host + 1, dest + 3 * g, 1, 2, self.stream)
         self.expect("fence", self.stream)

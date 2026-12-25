@@ -4655,7 +4655,25 @@ int main(int argc, char** argv) {
             ok &= run_prefill_parity(F::nvfp4, G::split, moe::MoeAct::swiglu, false, false, "nvfp4_fp8_split");
             ok &= run_prefill_parity(F::nvfp4, G::nongated, moe::MoeAct::squared_relu_tanh, false, false, "nvfp4_fp8_nongated");
             ok &= run_prefill_parity(F::nvfp4, G::split, moe::MoeAct::swiglu, false, true, "nvfp4_int8_split");
-            ok &= run_prefill_parity(F::fp8_block, G::nongated, moe::MoeAct::squared_relu_tanh, false, false, "fp8_block_nongated");
+            if (pol.has_fp8) {
+                ok &= run_prefill_parity(F::fp8_block, G::nongated, moe::MoeAct::squared_relu_tanh,
+                                         false, false, "fp8_block_nongated");
+            } else {
+                moe::Shape fallback_shape{};
+                fallback_shape.hidden = 256;
+                fallback_shape.inter = 256;
+                fallback_shape.experts = k_e_alloc;
+                fallback_shape.top_k = 2;
+                fallback_shape.act = moe::MoeAct::squared_relu_tanh;
+                fallback_shape.act_clamp = 16.0f;
+                SEPPIA_TEST_EQ(nn::pick_moe_prefill_gemm(F::fp8_block, G::nongated, true, 24, pol,
+                                                         fallback_shape, false),
+                               nn::PrefillGemmKind::bf16);
+                SEPPIA_TEST_EQ(nn::pick_moe_prefill_gemm(F::fp8_block, G::interleaved, false, 24,
+                                                         pol, fallback_shape, false),
+                               nn::PrefillGemmKind::bf16);
+                std::printf("PASS moe_prefill fp8_block_nongated (has_fp8=0 bf16 fallback)\n");
+            }
 
             {
                 moe::Shape sh_ng{};
