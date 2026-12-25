@@ -607,7 +607,8 @@ void test_tekken_chat_template_and_tool_fallback() {
     const text::RenderedPrompt rendered = fmt.render(msgs, tools, opts);
     SEPPIA_TEST_CHECK(rendered.text.find("[AVAILABLE_TOOLS]") != std::string::npos);
     SEPPIA_TEST_CHECK(rendered.text.find("get_weather") != std::string::npos);
-    SEPPIA_TEST_CHECK(rendered.text.find("[TOOL_CALLS]get_weather[ARGS]") != std::string::npos);
+    SEPPIA_TEST_CHECK(rendered.text.find("[TOOL_CALLS]get_weather[CALL_ID]call_1[ARGS]") !=
+                      std::string::npos);
     SEPPIA_TEST_CHECK(rendered.text.find("[TOOL_RESULTS]20C sunny[/TOOL_RESULTS]") != std::string::npos);
     SEPPIA_TEST_CHECK(rendered.text.find("Checking   ") == std::string::npos);
     SEPPIA_TEST_CHECK(rendered.text.find("Checking") != std::string::npos);

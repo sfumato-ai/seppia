@@ -242,16 +242,15 @@ void test_http_endpoints_and_completions() {
         bool saw_done = false;
         bool saw_usage = false;
         int usage_ct = 0;
-        int last_xt = 0;
-        int x_chunks = 0;
+        int delta_chunks = 0;
         std::string reasoning;
         std::string content;
         std::string finish;
         for (const Json& chunk : parse_openai_sse_chunks(res.body, saw_done)) {
+            SEPPIA_TEST_CHECK(!chunk.contains("x_completion_tokens"));
             if (chunk.contains("usage") && !chunk["usage"].is_null()) {
                 saw_usage = true;
                 usage_ct = chunk["usage"].at("completion_tokens").get<int>();
-                SEPPIA_TEST_CHECK(!chunk.contains("x_completion_tokens"));
             }
             if (chunk.at("choices").empty()) continue;
             const Json& c0 = chunk.at("choices")[0];
@@ -263,20 +262,12 @@ void test_http_endpoints_and_completions() {
                                !d["content"].get_ref<const std::string&>().empty();
             if (has_r) reasoning += d["reasoning_content"].get<std::string>();
             if (has_c) content += d["content"].get<std::string>();
-            if (chunk.contains("x_completion_tokens")) {
-                SEPPIA_TEST_CHECK(chunk.contains("usage") && chunk["usage"].is_null());
-                const int xt = chunk.at("x_completion_tokens").get<int>();
-                SEPPIA_TEST_CHECK(xt > 0 && xt >= last_xt);
-                last_xt = xt;
-            }
             if (has_r || has_c) {
-                SEPPIA_TEST_CHECK(chunk.contains("usage") && chunk["usage"].is_null() &&
-                                  chunk.contains("x_completion_tokens"));
-                ++x_chunks;
+                SEPPIA_TEST_CHECK(chunk.contains("usage") && chunk["usage"].is_null());
+                ++delta_chunks;
             }
         }
-        SEPPIA_TEST_CHECK(saw_done && saw_usage && x_chunks > 0 && last_xt > x_chunks);
-        SEPPIA_TEST_EQ(last_xt, usage_ct);
+        SEPPIA_TEST_CHECK(saw_done && saw_usage && delta_chunks > 0 && usage_ct > 0);
         SEPPIA_TEST_EQ(reasoning, "step 1");
         SEPPIA_TEST_EQ(content, "Hello from seppia!");
         SEPPIA_TEST_EQ(finish, "stop");
@@ -817,9 +808,10 @@ void test_anthropic_messages_and_openai_responses() {
              {"output", Json::array({{{"type", "input_image"}, {"image_url", "https://example.com/a.png"}}})}},
         })},
     });
+    SEPPIA_TEST_EQ(resp_img_tool.at("messages").size(), std::size_t{2});
     SEPPIA_TEST_EQ(resp_img_tool.at("messages").at(1).at("role").get<std::string>(), "tool");
-    SEPPIA_TEST_EQ(resp_img_tool.at("messages").at(2).at("role").get<std::string>(), "user");
-    SEPPIA_TEST_EQ(resp_img_tool.at("messages").at(2).at("content").at(0).at("type").get<std::string>(), "input_image");
+    SEPPIA_TEST_EQ(resp_img_tool.at("messages").at(1).at("tool_call_id").get<std::string>(), "c1");
+    SEPPIA_TEST_EQ(resp_img_tool.at("messages").at(1).at("content").at(0).at("type").get<std::string>(), "image");
 
     const Json anth_ordered = serve::anthropic_to_chat_body(Json{
         {"max_tokens", 32},
@@ -831,15 +823,15 @@ void test_anthropic_messages_and_openai_responses() {
             {{"type", "text"}, {"text", "after"}},
         })}}})},
     });
-    SEPPIA_TEST_EQ(anth_ordered.at("messages").size(), std::size_t{4});
+    SEPPIA_TEST_EQ(anth_ordered.at("messages").size(), std::size_t{3});
     SEPPIA_TEST_EQ(anth_ordered.at("messages").at(0).at("role").get<std::string>(), "user");
     SEPPIA_TEST_EQ(anth_ordered.at("messages").at(0).at("content").at(0).at("text").get<std::string>(), "before");
     SEPPIA_TEST_EQ(anth_ordered.at("messages").at(1).at("role").get<std::string>(), "tool");
-    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(1).at("content").get<std::string>(), "ok");
+    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(1).at("tool_call_id").get<std::string>(), "tu_1");
+    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(1).at("content").at(0).at("text").get<std::string>(), "ok");
+    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(1).at("content").at(1).at("type").get<std::string>(), "image");
     SEPPIA_TEST_EQ(anth_ordered.at("messages").at(2).at("role").get<std::string>(), "user");
-    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(2).at("content").at(0).at("type").get<std::string>(), "image");
-    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(3).at("role").get<std::string>(), "user");
-    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(3).at("content").at(0).at("text").get<std::string>(), "after");
+    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(2).at("content").at(0).at("text").get<std::string>(), "after");
 
     const Json bad_m = Json::parse(post_raw(ts.cli, "/v1/messages", R"({"messages":[{"role":"user","content":"hi"}]})", 400).body);
     SEPPIA_TEST_EQ(bad_m.at("type").get<std::string>(), "error");
@@ -1658,7 +1650,7 @@ void test_serve_stats_live_elastic_vmm_tsan() {
                 httplib::Client cli("127.0.0.1", server.port());
                 cli.set_read_timeout(5, 0);
                 gate.arrive_and_wait();
-                while (!stop_readers.load(std::memory_order_acquire)) {
+                do {
                     if (t % 2 == 0) {
                         const auto res = cli.Get("/v1/stats");
                         if (!res || res->status != 200) {
@@ -1681,7 +1673,7 @@ void test_serve_stats_live_elastic_vmm_tsan() {
                             good_reads.fetch_add(1, std::memory_order_relaxed);
                         }
                     }
-                }
+                } while (!stop_readers.load(std::memory_order_acquire));
             } catch (...) {
                 reader_errors[static_cast<std::size_t>(t)] = std::current_exception();
             }

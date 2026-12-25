@@ -100,8 +100,19 @@ bool is_private_ipv6(const std::array<uint8_t, 16>& b) noexcept {
         return true;
     }
     if (b[0] == 0x01u && b[1] == 0x00u && bytes_zero(b, 2, 8)) return true;
+    if (b[0] == 0x20u && b[1] == 0x01u && b[2] == 0x00u && b[3] == 0x00u) return true;
+    if (b[0] == 0x20u && b[1] == 0x01u && b[2] == 0x00u && b[3] == 0x02u && b[4] == 0x00u &&
+        b[5] == 0x00u) {
+        return true;
+    }
+    if (b[0] == 0x20u && b[1] == 0x01u && b[2] == 0x00u &&
+        ((b[3] & 0xF0u) == 0x10u || (b[3] & 0xF0u) == 0x20u)) {
+        return true;
+    }
     if (b[0] == 0x20u && b[1] == 0x01u && b[2] == 0x0Du && b[3] == 0xB8u) return true;
     if (b[0] == 0x20u && b[1] == 0x02u) return is_private_ipv4(read_u32_be(b.data() + 2));
+    if (b[0] == 0x3Fu && b[1] == 0xFFu && (b[2] & 0xF0u) == 0x00u) return true;
+    if (b[0] == 0x5Fu && b[1] == 0x00u) return true;
     if ((b[0] & 0xFEu) == 0xFCu) return true;
     if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0x80u) return true;
     if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0xC0u) return true;

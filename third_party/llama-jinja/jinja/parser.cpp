@@ -3,12 +3,16 @@
 #include "parser.h"
 
 #include <algorithm>
+#include <charconv>
+#include <cmath>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace jinja {
+
+constexpr int k_max_parse_depth = 128;
 
 // Helper to check type without asserting (useful for logic)
 template <typename T>
@@ -19,8 +23,20 @@ static bool is_type(const statement_ptr& ptr) {
 class parser {
     const std::vector<token>& tokens;
     size_t current = 0;
+    int depth      = 0;
 
     std::string source; // for error reporting
+
+    struct DepthGuard {
+        int& depth;
+        DepthGuard(int& d, const std::string& src, size_t pos) : depth(d) {
+            if (++depth > k_max_parse_depth) {
+                --depth;
+                throw parser_exception("Parser Error: maximum AST nesting depth exceeded", src, pos);
+            }
+        }
+        ~DepthGuard() noexcept { --depth; }
+    };
 
 public:
     parser(const std::vector<token>& t, const std::string& src) : tokens(t), source(src) {}
@@ -88,6 +104,7 @@ private:
     }
 
     statement_ptr parse_any() {
+        DepthGuard guard(depth, source, peek().pos);
         size_t start_pos = current;
         switch (peek().t) {
         case token::comment:
@@ -198,8 +215,8 @@ private:
         } else if (name == "generation" || name == "endgeneration") {
             // Ignore generation blocks (transformers-specific)
             // See https://github.com/huggingface/transformers/pull/30650 for more information.
+            expect(token::close_statement, "Expected %}");
             result = mk_stmt<noop_statement>(start_pos);
-            ++current;
 
         } else {
             throw std::runtime_error("Unknown statement: " + name);
@@ -229,6 +246,7 @@ private:
     }
 
     statement_ptr parse_if_statement(size_t start_pos) {
+        DepthGuard guard(depth, source, peek().pos);
         auto test = parse_expression();
         expect(token::close_statement, "Expected %}");
 
@@ -305,6 +323,7 @@ private:
     }
 
     statement_ptr parse_expression() {
+        DepthGuard guard(depth, source, peek().pos);
         // Choose parse function with lowest precedence
         return parse_if_expression();
     }
@@ -557,15 +576,34 @@ private:
     }
 
     statement_ptr parse_primary_expression() {
+        DepthGuard guard(depth, source, peek().pos);
         size_t start_pos = current;
         auto t           = next();
         switch (t.t) {
-        case token::numeric_literal:
-            if (t.value.find('.') != std::string::npos) {
-                return mk_stmt<float_literal>(start_pos, std::stod(t.value));
+        case token::numeric_literal: {
+            const char* first = t.value.data();
+            const char* last = first + t.value.size();
+            if (first < last && *first == '+') ++first;
+            if (t.value.find('.') != std::string::npos ||
+                t.value.find('e') != std::string::npos ||
+                t.value.find('E') != std::string::npos) {
+                double val = 0.0;
+                const auto [ptr, ec] = std::from_chars(first, last, val);
+                if (ec != std::errc{} || ptr != last || !std::isfinite(val)) {
+                    throw parser_exception("Parser Error: invalid float literal: " + t.value,
+                                           source, t.pos);
+                }
+                return mk_stmt<float_literal>(start_pos, val);
             } else {
-                return mk_stmt<integer_literal>(start_pos, std::stoll(t.value));
+                int64_t val = 0;
+                const auto [ptr, ec] = std::from_chars(first, last, val, 10);
+                if (ec != std::errc{} || ptr != last) {
+                    throw parser_exception("Parser Error: integer literal out of range: " + t.value,
+                                           source, t.pos);
+                }
+                return mk_stmt<integer_literal>(start_pos, val);
             }
+        }
         case token::string_literal: {
             std::string val = t.value;
             while (is(token::string_literal)) { val += next().value; }

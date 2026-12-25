@@ -37,8 +37,8 @@ void test_smart_resize() {
 
     auto narrow = k_spec;
     narrow.max_tokens = 32;
-    expect_grid(narrow, 28, 1024, {1, 34, 34});
-    SEPPIA_TEST_CHECK(fit(28, 1024, narrow) == std::pair{25, 910});
+    expect_grid(narrow, 28, 1024, {1, 32, 32});
+    SEPPIA_TEST_CHECK(fit(28, 1024, narrow) == std::pair{28, 1024});
     narrow.max_tokens = 4;
     narrow.min_pixels = 4 * 784;
     expect_grid(narrow, 42, 70, {2, 2, 4});
@@ -119,6 +119,15 @@ void test_limits() {
     constexpr GridSpec k_smart{.tile_px = 1, .max_tokens = k_max,
                                .resize_policy = ResizePolicy::smart_resize_deferred};
     expect_grid(k_smart, k_max, k_max, {46340, 46340, 2'147'395'600});
+
+    constexpr GridSpec k_extreme{.tile_px = 32, .max_tokens = 256,
+                                 .resize_policy = ResizePolicy::smart_resize_deferred};
+    const GridDims tall = k_extreme.dims(1, 16384);
+    SEPPIA_TEST_CHECK(tall.rows > 0 && tall.cols > 0);
+    SEPPIA_TEST_CHECK(tall.tokens <= k_extreme.max_tokens);
+    const GridDims wide = k_extreme.dims(16384, 1);
+    SEPPIA_TEST_CHECK(wide.rows > 0 && wide.cols > 0);
+    SEPPIA_TEST_CHECK(wide.tokens <= k_extreme.max_tokens);
 }
 
 }  // namespace

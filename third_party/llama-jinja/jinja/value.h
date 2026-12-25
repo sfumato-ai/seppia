@@ -76,7 +76,7 @@ using func_hptr     = value(const func_args&);
 using func_handler  = std::function<func_hptr>;
 using func_builtins = std::map<std::string, func_handler>;
 
-enum value_compare_op { eq, ge, gt, lt, ne };
+enum value_compare_op { eq, ge, gt, le, lt, ne };
 
 bool value_compare(const value& a, const value& b, value_compare_op op);
 
@@ -188,6 +188,44 @@ std::string value_to_json(const value& val, int indent = -1, const std::string_v
 
 // Note: only used for debugging purposes
 std::string value_to_string_repr(const value& val);
+std::string value_to_string_repr_visited(const value& val, std::vector<const value_t*>& ancestors);
+
+constexpr double k_int64_min_double = -9223372036854775808.0;
+constexpr double k_int64_max_excl_double = 9223372036854775808.0;
+
+inline bool int64_equals_double(int64_t i, double d) noexcept {
+    if (!std::isfinite(d) || d < k_int64_min_double || d >= k_int64_max_excl_double) return false;
+    if (std::trunc(d) != d) return false;
+    return static_cast<int64_t>(d) == i;
+}
+
+inline int int64_compare_double(int64_t i, double d) noexcept {
+    if (std::isnan(d)) return 0;
+    if (d < k_int64_min_double) return 1;
+    if (d >= k_int64_max_excl_double) return -1;
+    const double tr = std::trunc(d);
+    const int64_t di = static_cast<int64_t>(tr);
+    if (i < di) return -1;
+    if (i > di) return 1;
+    if (d > tr) return -1;
+    if (d < tr) return 1;
+    return 0;
+}
+
+inline int& eq_recursion_depth() noexcept {
+    thread_local int depth = 0;
+    return depth;
+}
+
+struct EqDepthGuard {
+    bool ok = true;
+    EqDepthGuard() noexcept {
+        if (++eq_recursion_depth() > 64) {
+            ok = false;
+        }
+    }
+    ~EqDepthGuard() noexcept { --eq_recursion_depth(); }
+};
 
 struct not_implemented_exception : public std::runtime_error {
     not_implemented_exception(const std::string& msg)
@@ -218,7 +256,6 @@ struct value_int_t : public value_t {
     value_int_t(int64_t v) {
         val_int = v;
         val_flt = static_cast<double>(v);
-        if (static_cast<int64_t>(val_flt) != v) { val_flt = v < 0 ? -INFINITY : INFINITY; }
     }
 
     virtual std::string type() const override { return "Integer"; }
@@ -241,13 +278,15 @@ struct value_int_t : public value_t {
 
     // unique_hash() of value_int_t(v), without making one (floats and bools hash like their integer).
     static hasher hash_of(int64_t v) noexcept {
-        double f = static_cast<double>(v);
-        if (static_cast<int64_t>(f) != v) { f = v < 0 ? -INFINITY : INFINITY; }
-        return hasher(typeid(value_int_t)).update(&v, sizeof(v)).update(&f, sizeof(f));
+        return hasher(typeid(value_int_t)).update(&v, sizeof(v));
     }
 protected:
     virtual bool equivalent(const value_t& other) const override {
-        return other.is_numeric() && val_int == other.val_int && val_flt == other.val_flt;
+        if (!other.is_numeric()) return false;
+        if (typeid(other) == typeid(value_int_t) || other.type() == "Boolean") {
+            return val_int == other.val_int;
+        }
+        return int64_equals_double(val_int, other.val_flt);
     }
 
     virtual bool nonequal(const value_t& other) const override {
@@ -260,7 +299,9 @@ using value_int = std::shared_ptr<value_int_t>;
 struct value_float_t : public value_t {
     value_float_t(double v) {
         val_flt = v;
-        val_int = std::isfinite(v) ? static_cast<int64_t>(v) : 0;
+        val_int = (std::isfinite(v) && v >= k_int64_min_double && v < k_int64_max_excl_double)
+                      ? static_cast<int64_t>(v)
+                      : 0;
     }
 
     virtual std::string type() const override { return "Float"; }
@@ -280,7 +321,7 @@ struct value_float_t : public value_t {
     virtual bool is_hashable() const override { return true; }
 
     virtual hasher unique_hash() const noexcept override {
-        if (static_cast<double>(val_int) == val_flt) {
+        if (int64_equals_double(val_int, val_flt)) {
             return value_int_t::hash_of(val_int);
         } else {
             return hasher(typeid(*this))
@@ -290,7 +331,11 @@ struct value_float_t : public value_t {
     }
 protected:
     virtual bool equivalent(const value_t& other) const override {
-        return other.is_numeric() && val_int == other.val_int && val_flt == other.val_flt;
+        if (!other.is_numeric()) return false;
+        if (typeid(other) == typeid(value_float_t)) {
+            return val_flt == other.val_flt;
+        }
+        return int64_equals_double(other.val_int, val_flt);
     }
 
     virtual bool nonequal(const value_t& other) const override {
@@ -359,7 +404,11 @@ struct value_bool_t : public value_t {
     virtual hasher unique_hash() const noexcept override { return value_int_t::hash_of(val_int); }
 protected:
     virtual bool equivalent(const value_t& other) const override {
-        return other.is_numeric() && val_int == other.val_int && val_flt == other.val_flt;
+        if (!other.is_numeric()) return false;
+        if (typeid(other) == typeid(value_float_t)) {
+            return int64_equals_double(val_int, other.val_flt);
+        }
+        return val_int == other.val_int;
     }
 
     virtual bool nonequal(const value_t& other) const override {
@@ -413,13 +462,14 @@ struct value_array_t : public value_t {
     virtual const std::vector<value>& as_array() const override { return val_arr; }
 
     virtual string as_string() const override {
+        std::vector<const value_t*> ancestors;
+        ancestors.push_back(this);
         const bool immutable = is_immutable();
         std::ostringstream ss;
         ss << (immutable ? "(" : "[");
         for (size_t i = 0; i < val_arr.size(); i++) {
             if (i > 0) ss << ", ";
-            value val = val_arr.at(i);
-            ss << value_to_string_repr(val);
+            ss << value_to_string_repr_visited(val_arr.at(i), ancestors);
         }
         if (immutable && val_arr.size() == 1) { ss << ","; }
         ss << (immutable ? ")" : "]");
@@ -467,8 +517,12 @@ struct value_array_t : public value_t {
     }
 protected:
     virtual bool equivalent(const value_t& other) const override {
-        return typeid(*this) == typeid(other) && is_hashable() && other.is_hashable() &&
-               std::equal(val_arr.begin(), val_arr.end(), other.val_arr.begin(),
+        if (typeid(*this) != typeid(other)) return false;
+        if (this == &other) return true;
+        if (val_arr.size() != other.val_arr.size()) return false;
+        EqDepthGuard guard;
+        if (!guard.ok) return false;
+        return std::equal(val_arr.begin(), val_arr.end(), other.val_arr.begin(),
                           other.val_arr.end(), value_equivalence());
     }
 };
@@ -525,12 +579,15 @@ struct value_object_t : public value_t {
     }
 
     virtual string as_string() const override {
+        std::vector<const value_t*> ancestors;
+        ancestors.push_back(this);
         std::ostringstream ss;
         ss << "{";
         for (size_t i = 0; i < val_obj.size(); i++) {
             if (i > 0) ss << ", ";
             auto& [key, val] = val_obj.at(i);
-            ss << value_to_string_repr(key) << ": " << value_to_string_repr(val);
+            ss << value_to_string_repr_visited(key, ancestors) << ": "
+               << value_to_string_repr_visited(val, ancestors);
         }
         ss << "}";
         return string(ss.str(), 0, true);
@@ -611,9 +668,17 @@ struct value_object_t : public value_t {
     }
 protected:
     virtual bool equivalent(const value_t& other) const override {
-        return typeid(*this) == typeid(other) && is_hashable() && other.is_hashable() &&
-               std::equal(val_obj.begin(), val_obj.end(), other.val_obj.begin(),
-                          other.val_obj.end(), value_equivalence());
+        if (typeid(*this) != typeid(other)) return false;
+        if (this == &other) return true;
+        const auto* other_obj = dynamic_cast<const value_object_t*>(&other);
+        if (!other_obj || unordered.size() != other_obj->unordered.size()) return false;
+        EqDepthGuard guard;
+        if (!guard.ok) return false;
+        for (const auto& [k, v] : val_obj) {
+            const auto it = other_obj->unordered.find(k);
+            if (it == other_obj->unordered.end() || !(*v == *it->second)) return false;
+        }
+        return true;
     }
 };
 

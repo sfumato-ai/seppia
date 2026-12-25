@@ -172,6 +172,7 @@ class TagToolParser {
     bool has_any_invoke_ = false;
     bool has_any_param_ = false;
     bool is_streaming_string_ = false;
+    bool is_probing_nullable_string_ = false;
     bool has_checked_leading_nl_ = false;
     std::optional<bool> param_is_string_;
     std::optional<int> active_call_index_;

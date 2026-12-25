@@ -10,7 +10,7 @@ const text::ChatDialect& chat_dialect() noexcept {
         .strip_generation_tags = false,
         .require_template = false,
         .add_generation_prompt = false,
-        .normalize_content_parts = false,
+        .normalize_content_parts = true,
         .trim_stream_text = false,
         .probe_token = k_message_model,
         .probe_token_alt = {},

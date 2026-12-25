@@ -792,7 +792,7 @@ struct Server::Impl {
             chat.handle_protocol(std::move(req), std::move(handle), ApiProtocol::anthropic_messages,
                                  std::move(req_id), trace, std::move(hdrs), presented);
         } else if (p == "/v1/messages/count_tokens") {
-            chat.handle_count_tokens(std::move(req), std::move(handle), std::move(hdrs));
+            chat.handle_count_tokens(std::move(req), std::move(handle), std::move(hdrs), presented);
         } else if (p == "/v1/responses") {
             chat.handle_protocol(std::move(req), std::move(handle), ApiProtocol::openai_responses,
                                  std::move(req_id), trace, std::move(hdrs), presented);

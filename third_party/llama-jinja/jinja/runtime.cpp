@@ -8,6 +8,7 @@
 #include <vector>
 #include <memory>
 #include <cmath>
+#include <limits>
 
 namespace jinja {
 
@@ -17,7 +18,7 @@ static value_string exec_statements(const statements& stmts, context& ctx) {
     for (const auto& stmt : stmts) { result.push_back(stmt->execute(ctx)); }
     // convert to string parts
     value_string str = mk_val<value_string>();
-    for (const auto& item : result) { gather_string_parts_recursive(item, str); }
+    for (const auto& item : result) { gather_string_parts_recursive(item, str, ctx.max_output_bytes); }
     return str;
 }
 
@@ -113,7 +114,12 @@ value binary_expression::execute_impl(context& ctx) {
     }
 
     if (op.value == "~") {
-        return mk_val<value_string>(left_val->as_string().append(right_val->as_string()));
+        const auto lhs_s = left_val->as_string();
+        const auto rhs_s = right_val->as_string();
+        ctx.check_string_bytes(lhs_s.byte_size() + rhs_s.byte_size());
+        auto out = lhs_s;
+        out.append(rhs_s);
+        return mk_val<value_string>(std::move(out));
     }
 
     auto test_is_in = [&]() -> bool {
@@ -141,37 +147,84 @@ value binary_expression::execute_impl(context& ctx) {
         throw std::runtime_error("Cannot perform operation on null values");
     }
 
-    // Float operations
+    // Numeric operations (exact int64 when both are integers, guarded against UB / SIGFPE)
     if ((is_val<value_int>(left_val) || is_val<value_float>(left_val)) &&
         (is_val<value_int>(right_val) || is_val<value_float>(right_val))) {
+        const bool both_int = is_val<value_int>(left_val) && is_val<value_int>(right_val);
+        if (both_int) {
+            const int64_t ai = left_val->as_int();
+            const int64_t bi = right_val->as_int();
+            if (op.value == "+") {
+                if ((bi > 0 && ai > std::numeric_limits<int64_t>::max() - bi) ||
+                    (bi < 0 && ai < std::numeric_limits<int64_t>::min() - bi)) {
+                    return mk_val<value_float>(static_cast<double>(ai) + static_cast<double>(bi));
+                }
+                return mk_val<value_int>(ai + bi);
+            } else if (op.value == "-") {
+                if ((bi < 0 && ai > std::numeric_limits<int64_t>::max() + bi) ||
+                    (bi > 0 && ai < std::numeric_limits<int64_t>::min() + bi)) {
+                    return mk_val<value_float>(static_cast<double>(ai) - static_cast<double>(bi));
+                }
+                return mk_val<value_int>(ai - bi);
+            } else if (op.value == "*") {
+                constexpr int64_t k_max = std::numeric_limits<int64_t>::max();
+                constexpr int64_t k_min = std::numeric_limits<int64_t>::min();
+                bool overflows = false;
+                if (ai > 0) {
+                    if (bi > 0) {
+                        overflows = ai > k_max / bi;
+                    } else if (bi < 0) {
+                        overflows = bi < k_min / ai;
+                    }
+                } else if (ai < 0) {
+                    if (bi > 0) {
+                        overflows = ai < k_min / bi;
+                    } else if (bi < 0) {
+                        overflows = ai < k_max / bi;
+                    }
+                }
+                if (overflows) {
+                    return mk_val<value_float>(static_cast<double>(ai) * static_cast<double>(bi));
+                }
+                return mk_val<value_int>(ai * bi);
+            } else if (op.value == "/") {
+                if (bi == 0) throw std::runtime_error("division by zero");
+                return mk_val<value_float>(static_cast<double>(ai) / static_cast<double>(bi));
+            } else if (op.value == "%") {
+                if (bi == 0) throw std::runtime_error("modulo by zero");
+                if (ai == std::numeric_limits<int64_t>::min() && bi == -1) {
+                    return mk_val<value_int>(0);
+                }
+                return mk_val<value_int>(ai % bi);
+            } else if (op.value == "<") {
+                return mk_val<value_bool>(ai < bi);
+            } else if (op.value == ">") {
+                return mk_val<value_bool>(ai > bi);
+            } else if (op.value == ">=") {
+                return mk_val<value_bool>(ai >= bi);
+            } else if (op.value == "<=") {
+                return mk_val<value_bool>(ai <= bi);
+            }
+        }
         double a = left_val->as_float();
         double b = right_val->as_float();
         if (op.value == "+" || op.value == "-" || op.value == "*") {
-            double res    = (op.value == "+") ? a + b : (op.value == "-") ? a - b : a * b;
-            bool is_float = is_val<value_float>(left_val) || is_val<value_float>(right_val);
-            if (is_float) {
-                return mk_val<value_float>(res);
-            } else {
-                return mk_val<value_int>(static_cast<int64_t>(res));
-            }
+            double res = (op.value == "+") ? a + b : (op.value == "-") ? a - b : a * b;
+            return mk_val<value_float>(res);
         } else if (op.value == "/") {
+            if (b == 0.0) throw std::runtime_error("division by zero");
             return mk_val<value_float>(a / b);
         } else if (op.value == "%") {
-            double rem    = std::fmod(a, b);
-            bool is_float = is_val<value_float>(left_val) || is_val<value_float>(right_val);
-            if (is_float) {
-                return mk_val<value_float>(rem);
-            } else {
-                return mk_val<value_int>(static_cast<int64_t>(rem));
-            }
+            if (b == 0.0) throw std::runtime_error("modulo by zero");
+            return mk_val<value_float>(std::fmod(a, b));
         } else if (op.value == "<") {
-            return mk_val<value_bool>(a < b);
+            return mk_val<value_bool>(value_compare(left_val, right_val, lt));
         } else if (op.value == ">") {
-            return mk_val<value_bool>(a > b);
+            return mk_val<value_bool>(value_compare(left_val, right_val, gt));
         } else if (op.value == ">=") {
-            return mk_val<value_bool>(a >= b);
+            return mk_val<value_bool>(value_compare(left_val, right_val, ge));
         } else if (op.value == "<=") {
-            return mk_val<value_bool>(a <= b);
+            return mk_val<value_bool>(value_compare(left_val, right_val, le));
         }
     }
 
@@ -180,9 +233,16 @@ value binary_expression::execute_impl(context& ctx) {
         if (op.value == "+") {
             auto& left_arr  = left_val->as_array();
             auto& right_arr = right_val->as_array();
+            ctx.check_array_len(left_arr.size() + right_arr.size());
             auto result     = mk_val<value_array>();
-            for (const auto& item : left_arr) { result->push_back(item); }
-            for (const auto& item : right_arr) { result->push_back(item); }
+            for (const auto& item : left_arr) {
+                if (ctx.checkpoint) ctx.checkpoint();
+                result->push_back(item);
+            }
+            for (const auto& item : right_arr) {
+                if (ctx.checkpoint) ctx.checkpoint();
+                result->push_back(item);
+            }
             return result;
         }
     } else if (is_val<value_array>(right_val)) {
@@ -197,7 +257,11 @@ value binary_expression::execute_impl(context& ctx) {
 
     // String concatenation with ~ and +
     if (is_val<value_string>(left_val) && is_val<value_string>(right_val) && op.value == "+") {
-        auto output  = left_val->as_string().append(right_val->as_string());
+        const auto lhs_s = left_val->as_string();
+        const auto rhs_s = right_val->as_string();
+        ctx.check_string_bytes(lhs_s.byte_size() + rhs_s.byte_size());
+        auto output  = lhs_s;
+        output.append(rhs_s);
         auto res     = mk_val<value_string>();
         res->val_str = std::move(output);
         return res;
@@ -212,7 +276,11 @@ value binary_expression::execute_impl(context& ctx) {
         const int64_t repeat =
             is_val<value_int>(right_val) ? right_val->as_int() : left_val->as_int();
         auto res = mk_val<value_string>();
-        if (repeat <= 0) { return res; }
+        if (repeat <= 0 || str.byte_size() == 0) { return res; }
+        const std::size_t unit = str.byte_size();
+        if (static_cast<std::uint64_t>(repeat) > ctx.max_string_bytes / unit) {
+            throw std::runtime_error("template string size limit exceeded");
+        }
         for (int64_t i = 0; i < repeat; ++i) {
             if (ctx.checkpoint) ctx.checkpoint();
             res->val_str.append(str);
@@ -275,6 +343,9 @@ static value apply_filter(value input, const statement_ptr& filter, context& ctx
         auto filter_id = cast_stmt<identifier>(filter)->val;
 
         set_filter_alias(filter_id);
+        if (filter_id == "default") {
+            return input->is_undefined() ? mk_val<value_string>("") : input;
+        }
         // TODO: Refactor filters so this coercion can be done automatically
         if (!input->is_undefined() && !is_val<value_string>(input) &&
             (filter_id == "capitalize" || filter_id == "lower" || filter_id == "replace" ||
@@ -294,6 +365,16 @@ static value apply_filter(value input, const statement_ptr& filter, context& ctx
         set_filter_alias(filter_id);
         func_args args(ctx);
         for (const auto& arg_expr : call->args) { args.push_back(arg_expr->execute(ctx)); }
+        if (filter_id == "default") {
+            func_args full_args(ctx);
+            full_args.push_back(input);
+            for (const auto& a : args.get_args()) full_args.push_back(a);
+            full_args.ensure_count(1, 3);
+            const bool use_default =
+                input->is_undefined() ||
+                (full_args.get_kwarg_or_pos("boolean", 2)->as_bool() && !input->as_bool());
+            return use_default ? full_args.get_pos(1, mk_val<value_string>("")) : input;
+        }
 
         return try_builtin_func(ctx, filter_id, input)->invoke(args);
 
@@ -357,7 +438,11 @@ value unary_expression::execute_impl(context& ctx) {
         return mk_val<value_bool>(!operand_val->as_bool());
     } else if (op.value == "-") {
         if (is_val<value_int>(operand_val)) {
-            return mk_val<value_int>(-operand_val->as_int());
+            const int64_t v = operand_val->as_int();
+            if (v == std::numeric_limits<int64_t>::min()) {
+                return mk_val<value_float>(-static_cast<double>(v));
+            }
+            return mk_val<value_int>(-v);
         } else if (is_val<value_float>(operand_val)) {
             return mk_val<value_float>(-operand_val->as_float());
         } else {
@@ -382,7 +467,7 @@ value if_statement::execute_impl(context& ctx) {
     for (auto& stmt : test_val->as_bool() ? body : alternate) { out.push_back(stmt->execute(ctx)); }
     // convert to string parts
     value_string str = mk_val<value_string>();
-    for (const auto& item : out) { gather_string_parts_recursive(item, str); }
+    for (const auto& item : out) { gather_string_parts_recursive(item, str, ctx.max_output_bytes); }
     return str;
 }
 
@@ -551,7 +636,7 @@ value for_statement::execute_impl(context& ctx) {
 
     // convert to string parts
     value_string str = mk_val<value_string>();
-    for (const auto& item : result) { gather_string_parts_recursive(item, str); }
+    for (const auto& item : result) { gather_string_parts_recursive(item, str, ctx.max_output_bytes); }
     return str;
 }
 

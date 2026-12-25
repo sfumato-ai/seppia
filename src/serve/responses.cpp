@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -32,7 +33,13 @@ Json convert_responses_content(const Json& content) {
             if (!r) throw BadRequest("refusal part requires string 'refusal'", "input");
             parts.push_back(Json{{"type", "text"}, {"text", *r}});
         } else if (type && (*type == "input_image" || *type == "image_url" || *type == "image")) {
-            parts.push_back(p);
+            if (*type == "input_image") {
+                Json normalized = p;
+                normalized["type"] = "image";
+                parts.push_back(std::move(normalized));
+            } else {
+                parts.push_back(p);
+            }
         } else {
             throw BadRequest(
                 "unsupported content part type: " + (type ? *type : std::string("<missing>")),
@@ -163,6 +170,10 @@ class ResponsesSseWriter final : public SseWriter {
         if (d.tool_call.has_value()) {
             const text::ToolCallDelta& tc = *d.tool_call;
             if (item_ != Item::function_call || tc.index != active_tool_index_) {
+                if (!tc.id.has_value() && !tc.name.has_value() &&
+                    closed_tool_indices_.contains(tc.index)) {
+                    return;
+                }
                 close_item();
                 ++output_index_;
                 item_ = Item::function_call;
@@ -194,7 +205,7 @@ class ResponsesSseWriter final : public SseWriter {
 
     void finish(const std::optional<std::string>& finish_reason,
                 const std::optional<std::string>&, int output_tokens, int cached_tokens,
-                int reasoning_tokens, const std::optional<GenerateStats>&, int) override {
+                int reasoning_tokens, int) override {
         const bool is_incomplete = finish_reason.has_value() && *finish_reason == "length";
         if (item_ == Item::none && completed_output_.empty()) {
             ++output_index_;
@@ -320,23 +331,26 @@ class ResponsesSseWriter final : public SseWriter {
                             {"item", done_item}});
             completed_output_.push_back(std::move(done_item));
         } else if (item_ == Item::function_call) {
+            const std::string final_args =
+                item_tool_.arguments.empty() ? std::string("{}") : item_tool_.arguments;
             send_event("response.function_call_arguments.done",
                        Json{{"type", "response.function_call_arguments.done"},
                             {"item_id", active_item_id_},
                             {"output_index", output_index_},
                             {"name", item_tool_.name},
-                            {"arguments", item_tool_.arguments}});
+                            {"arguments", final_args}});
             Json done_item{{"id", active_item_id_},
                            {"type", "function_call"},
                            {"status", item_status},
                            {"call_id", item_tool_.id},
                            {"name", item_tool_.name},
-                           {"arguments", item_tool_.arguments}};
+                           {"arguments", final_args}};
             send_event("response.output_item.done",
                        Json{{"type", "response.output_item.done"},
                             {"output_index", output_index_},
                             {"item", done_item}});
             completed_output_.push_back(std::move(done_item));
+            closed_tool_indices_.insert(active_tool_index_);
         }
         item_ = Item::none;
     }
@@ -354,6 +368,7 @@ class ResponsesSseWriter final : public SseWriter {
     std::string item_reasoning_;
     std::string item_text_;
     text::ToolCall item_tool_;
+    std::unordered_set<int> closed_tool_indices_;
     Json completed_output_ = Json::array();
 };
 
@@ -381,7 +396,10 @@ Json responses_to_chat_body(const Json& body) {
         if (!meta->is_object()) throw BadRequest("'metadata' must be an object", "metadata");
     }
     if (const auto tier = body.find("service_tier"); tier != body.end() && !tier->is_null()) {
-        if (!tier->is_string()) throw BadRequest("'service_tier' must be a string", "service_tier");
+        validate_service_tier(*tier);
+    }
+    if (const auto pck = body.find("prompt_cache_key"); pck != body.end() && !pck->is_null()) {
+        validate_prompt_cache_key(*pck);
     }
     if (const auto user = body.find("user"); user != body.end() && !user->is_null()) {
         if (!user->is_string()) throw BadRequest("'user' must be a string", "user");
@@ -420,7 +438,6 @@ Json responses_to_chat_body(const Json& body) {
         messages.push_back(Json{{"role", "user"}, {"content", *input_it}});
     } else if (input_it->is_array()) {
         Json pending_calls = Json::array();
-        Json pending_tool_images = Json::array();
         std::string pending_reasoning;
         auto flush_pending_turn = [&] {
             if (pending_calls.empty() && pending_reasoning.empty()) return;
@@ -442,17 +459,9 @@ Json responses_to_chat_body(const Json& body) {
                                     {"reasoning_content", std::move(pending_reasoning)}});
             pending_reasoning.clear();
         };
-        auto flush_tool_images = [&] {
-            if (!pending_tool_images.empty()) {
-                messages.push_back(
-                    Json{{"role", "user"}, {"content", std::move(pending_tool_images)}});
-                pending_tool_images = Json::array();
-            }
-        };
         for (const Json& item : *input_it) {
             if (item.is_string()) {
                 flush_pending_turn();
-                flush_tool_images();
                 messages.push_back(Json{{"role", "user"}, {"content", item}});
                 continue;
             }
@@ -462,12 +471,7 @@ Json responses_to_chat_body(const Json& body) {
 
             if ((!type || *type == "message") && role) {
                 const std::string mapped_role = (*role == "developer") ? "system" : *role;
-                if (mapped_role == "assistant") {
-                    flush_tool_images();
-                } else {
-                    flush_pending_turn();
-                    flush_tool_images();
-                }
+                if (mapped_role != "assistant") flush_pending_turn();
                 const auto content_it = item.find("content");
                 Json content = (content_it == item.end() || content_it->is_null())
                                    ? Json("")
@@ -479,7 +483,6 @@ Json responses_to_chat_body(const Json& body) {
                 }
                 messages.push_back(std::move(msg));
             } else if (type && *type == "function_call") {
-                flush_tool_images();
                 const std::string* call_id = str_at(item, "call_id");
                 if (!call_id) call_id = str_at(item, "id");
                 const std::string* name = str_at(item, "name");
@@ -508,18 +511,13 @@ Json responses_to_chat_body(const Json& body) {
                     if (!objective) {
                         throw BadRequest("goal_objective requires a string 'output'", "input");
                     }
-                    flush_tool_images();
                     messages.push_back(Json{{"role", "tool"},
                                             {"name", *name},
                                             {"content", *name + ":\n" + *objective}});
                     continue;
                 }
                 const auto out_it = item.find("output");
-                const std::string text = out_it == item.end() || out_it->is_null()
-                                             ? std::string{}
-                                             : flatten_text_blocks(*out_it, "input");
-                messages.push_back(
-                    Json{{"role", "tool"}, {"tool_call_id", *call_id}, {"content", text}});
+                bool has_images = false;
                 if (out_it != item.end() && out_it->is_array()) {
                     for (const Json& sub : *out_it) {
                         if (sub.is_string()) continue;
@@ -530,7 +528,7 @@ Json responses_to_chat_body(const Json& body) {
                         const std::string* sub_type = str_at(sub, "type");
                         if (sub_type && (*sub_type == "input_image" || *sub_type == "image_url" ||
                                          *sub_type == "image")) {
-                            pending_tool_images.push_back(sub);
+                            has_images = true;
                         } else if (!sub_type || (*sub_type != "input_text" &&
                                                 *sub_type != "output_text" && *sub_type != "text")) {
                             throw BadRequest(
@@ -540,8 +538,18 @@ Json responses_to_chat_body(const Json& body) {
                         }
                     }
                 }
+                if (has_images) {
+                    messages.push_back(Json{{"role", "tool"},
+                                            {"tool_call_id", *call_id},
+                                            {"content", convert_responses_content(*out_it)}});
+                } else {
+                    const std::string text = out_it == item.end() || out_it->is_null()
+                                                 ? std::string{}
+                                                 : flatten_text_blocks(*out_it, "input");
+                    messages.push_back(
+                        Json{{"role", "tool"}, {"tool_call_id", *call_id}, {"content", text}});
+                }
             } else if (type && *type == "reasoning") {
-                flush_tool_images();
                 std::string text = extract_responses_reasoning(item);
                 if (!text.empty()) pending_reasoning += text;
             } else {
@@ -551,7 +559,6 @@ Json responses_to_chat_body(const Json& body) {
             }
         }
         flush_pending_turn();
-        flush_tool_images();
     } else {
         throw BadRequest("'input' must be a string or an array", "input");
     }
@@ -637,7 +644,8 @@ Json responses_to_chat_body(const Json& body) {
     for (const char* k :
          {"temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
           "repeat_penalty", "repetition_penalty", "repeat_last_n", "logit_bias", "seed", "stop",
-          "parallel_tool_calls", "stream", "store", "cache_prompt"}) {
+          "parallel_tool_calls", "stream", "store", "cache_prompt", "prompt_cache_key",
+          "service_tier"}) {
         if (const auto it = body.find(k); it != body.end() && !it->is_null()) out[k] = *it;
     }
     return out;
@@ -681,7 +689,7 @@ Json responses_object_json(std::string_view id, int64_t created, std::string_vie
                                   {"status", resolved_status},
                                   {"call_id", tc.id},
                                   {"name", tc.name},
-                                  {"arguments", tc.arguments}});
+                                  {"arguments", tc.arguments.empty() ? std::string("{}") : tc.arguments}});
         }
     }
 

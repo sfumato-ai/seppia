@@ -1,6 +1,7 @@
 #include "models/nemochonk/mtp.h"
 #include "core/bump.h"
 #include "core/capacity.h"
+#include "core/parse.h"
 #include "core/perf.h"
 #include "seppia/vram.h"
 #include <cuda_bf16.h>
@@ -178,7 +179,7 @@ void parse_mtp_json_override(const std::filesystem::path& path, MtpConfig& cfg) 
         const std::string text = read_small_file(jp);
         if (text.empty()) continue;
         try {
-            const nlohmann::json root = nlohmann::json::parse(text);
+            const nlohmann::json root = parse::json_checked<nlohmann::json>(text);
             const nlohmann::json* m = nullptr;
             if (root.contains("mtp") && root["mtp"].is_object()) {
                 m = &root["mtp"];

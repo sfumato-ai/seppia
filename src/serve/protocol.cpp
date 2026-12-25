@@ -6,7 +6,7 @@
 
 #include <atomic>
 #include <cstdio>
-
+#include <random>
 #include <string>
 #include <utility>
 
@@ -30,14 +30,13 @@ class OpenAiSseWriter final : public SseWriter {
                                               std::nullopt, include_usage_))));
     }
 
-    void write_delta(const text::Delta& delta, int output_tokens) override {
+    void write_delta(const text::Delta& delta, int) override {
         const Json d = delta_json(delta);
         if (!d.empty()) {
             const std::vector<TokenLogprob>* lp =
                 lp_pending_.empty() ? nullptr : &lp_pending_;
             sink_.write(sse_frame(dump(chunk_json(job_id_, created_, model_id_, d, std::nullopt,
-                                                  include_usage_, output_tokens,
-                                                  std::nullopt, lp, tok_))));
+                                                  include_usage_, lp, tok_))));
             lp_pending_.clear();
         }
     }
@@ -48,17 +47,17 @@ class OpenAiSseWriter final : public SseWriter {
 
     void finish(const std::optional<std::string>& finish_reason,
                 const std::optional<std::string>&, int output_tokens, int cached_tokens,
-                int reasoning_tokens, const std::optional<GenerateStats>& timings, int) override {
+                int reasoning_tokens, int) override {
         const std::vector<TokenLogprob>* lp =
             lp_pending_.empty() ? nullptr : &lp_pending_;
         sink_.write(sse_frame(dump(chunk_json(
-            job_id_, created_, model_id_, Json::object(), finish_reason, include_usage_,
-            output_tokens, include_usage_ ? std::nullopt : timings, lp, tok_))));
+            job_id_, created_, model_id_, Json::object(), finish_reason, include_usage_, lp,
+            tok_))));
         lp_pending_.clear();
         if (include_usage_) {
             sink_.write(sse_frame(dump(usage_chunk_json(job_id_, created_, model_id_, input_tokens_,
                                                         output_tokens, cached_tokens,
-                                                        reasoning_tokens, timings))));
+                                                        reasoning_tokens))));
         }
         sink_.write(sse_frame("[DONE]"));
     }
@@ -95,8 +94,8 @@ class LegacyCompletionsSseWriter final : public SseWriter {
           suffix_(suffix) {
         if (!echo_prefix.empty()) {
             sink_.write(sse_frame(dump(legacy_chunk_json(job_id_, created_, model_id_, echo_prefix,
-                                                         std::nullopt, include_usage_,
-                                                         std::nullopt, nullptr, tok_, 0))));
+                                                         std::nullopt, include_usage_, nullptr,
+                                                         tok_, 0))));
             text_offset_ = echo_prefix.size();
         }
     }
@@ -106,8 +105,8 @@ class LegacyCompletionsSseWriter final : public SseWriter {
         if (piece.empty() && lp_pending_.empty()) return;
         const std::vector<TokenLogprob>* lp = lp_pending_.empty() ? nullptr : &lp_pending_;
         sink_.write(sse_frame(dump(legacy_chunk_json(job_id_, created_, model_id_, piece,
-                                                     std::nullopt, include_usage_, std::nullopt,
-                                                     lp, tok_, text_offset_))));
+                                                     std::nullopt, include_usage_, lp, tok_,
+                                                     text_offset_))));
         text_offset_ += piece.size();
         lp_pending_.clear();
     }
@@ -118,16 +117,15 @@ class LegacyCompletionsSseWriter final : public SseWriter {
 
     void finish(const std::optional<std::string>& finish_reason,
                 const std::optional<std::string>&, int output_tokens, int cached_tokens, int,
-                const std::optional<GenerateStats>& timings, int) override {
+                int) override {
         const std::vector<TokenLogprob>* lp = lp_pending_.empty() ? nullptr : &lp_pending_;
         sink_.write(sse_frame(dump(legacy_chunk_json(
-            job_id_, created_, model_id_, suffix_, finish_reason, include_usage_,
-            include_usage_ ? std::nullopt : timings, lp, tok_, text_offset_))));
+            job_id_, created_, model_id_, suffix_, finish_reason, include_usage_, lp, tok_,
+            text_offset_))));
         lp_pending_.clear();
         if (include_usage_) {
             sink_.write(sse_frame(dump(legacy_usage_chunk_json(
-                job_id_, created_, model_id_, input_tokens_, output_tokens, cached_tokens,
-                timings))));
+                job_id_, created_, model_id_, input_tokens_, output_tokens, cached_tokens))));
         }
         sink_.write(sse_frame("[DONE]"));
     }
@@ -167,15 +165,14 @@ bool parse_json_object(std::string_view raw, bool allow_empty, bool zdr, Json& o
         out = Json::object();
         return true;
     }
-    if (!parse::check_json_depth(raw, max_depth)) {
-        err = "JSON nesting depth exceeds maximum limit";
-        return false;
-    }
     try {
-        out = Json::parse(raw);
+        out = parse::json_checked<Json>(raw, max_depth);
     } catch (const Json::parse_error& e) {
         err = zdr ? std::string("invalid JSON body")
                   : (std::string("invalid JSON body: ") + e.what());
+        return false;
+    } catch (const std::exception& e) {
+        err = zdr ? std::string("invalid JSON body") : std::string(e.what());
         return false;
     }
     if (!out.is_object()) {
@@ -276,7 +273,6 @@ Json protocol_error_body(ApiProtocol protocol, int status, std::string_view mess
 Json protocol_completion_json(ApiProtocol protocol, std::string_view id, int64_t created,
                               std::string_view model_id, const text::Completion& result,
                               int input_tokens, int output_tokens, int cached_tokens,
-                              const std::optional<GenerateStats>& timings,
                               const std::vector<TokenLogprob>* logprobs,
                               const text::Tokenizer* tok, int cache_created_tokens,
                               std::string_view echo_prefix, std::string_view suffix) {
@@ -289,8 +285,8 @@ Json protocol_completion_json(ApiProtocol protocol, std::string_view id, int64_t
         full_text.append(result.content);
         full_text.append(suffix);
         return legacy_completion_json(id, created, model_id, full_text, result.finish_reason,
-                                      input_tokens, output_tokens, cached_tokens, timings,
-                                      logprobs, tok, echo_prefix.size());
+                                      input_tokens, output_tokens, cached_tokens, logprobs, tok,
+                                      echo_prefix.size());
     }
     if (protocol == ApiProtocol::anthropic_messages) {
         return anthropic_message_json(id, model_id, result, input_tokens, output_tokens,
@@ -301,7 +297,7 @@ Json protocol_completion_json(ApiProtocol protocol, std::string_view id, int64_t
                                      "completed", cached_tokens);
     }
     return completion_json(id, created, model_id, result, input_tokens, output_tokens,
-                           cached_tokens, timings, logprobs, tok);
+                           cached_tokens, logprobs, tok);
 }
 
 std::unique_ptr<SseWriter> make_sse_writer(ApiProtocol protocol, SseSink& sink,
@@ -328,7 +324,6 @@ namespace {
 constexpr uint64_t k_sip_k0 = 0x7365707069613234ULL;
 constexpr uint64_t k_sip_k1 = 0x7072656669786873ULL;
 constexpr std::size_t k_prefix_hash_max_tokens = 256;
-constexpr std::size_t k_max_cache_ns_bytes = 128;
 
 uint64_t rotl64(uint64_t x, int b) noexcept { return (x << b) | (x >> (64 - b)); }
 
@@ -373,19 +368,41 @@ uint64_t siphash24(uint64_t k0, uint64_t k1, std::span<const uint8_t> data) noex
     return v0 ^ v1 ^ v2 ^ v3;
 }
 
+struct ProcessSipKey {
+    uint64_t k0 = 0;
+    uint64_t k1 = 0;
+};
+
+const ProcessSipKey& tenant_sip_key() noexcept {
+    static const ProcessSipKey key = [] {
+        std::random_device rd;
+        auto next64 = [&]() -> uint64_t {
+            return (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+        };
+        uint64_t k0 = next64();
+        uint64_t k1 = next64();
+        if (k0 == 0 && k1 == 0) {
+            k0 = k_sip_k0;
+            k1 = k_sip_k1;
+        }
+        return ProcessSipKey{k0, k1};
+    }();
+    return key;
+}
+
 tier::TenantKey derive_tenant_key(std::string_view cache_ns_header,
                                   std::string_view presented_api_key,
                                   tier::CacheIsolation isolation) noexcept {
     if (isolation == tier::CacheIsolation::off) return tier::TenantKey{0, false};
+    const ProcessSipKey& pk = tenant_sip_key();
     const std::string_view key = parse::trim_ascii(presented_api_key);
-    std::string_view raw = parse::trim_ascii(cache_ns_header);
-    if (raw.size() > k_max_cache_ns_bytes) raw = raw.substr(0, k_max_cache_ns_bytes);
+    const std::string_view raw = parse::trim_ascii(cache_ns_header);
     if (!raw.empty()) {
-        uint64_t k0 = k_sip_k0;
-        uint64_t k1 = k_sip_k1;
+        uint64_t k0 = pk.k0;
+        uint64_t k1 = pk.k1;
         if (!key.empty()) {
             const uint64_t key_tag = siphash24(
-                k_sip_k1, k_sip_k0,
+                pk.k1, pk.k0,
                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(key.data()), key.size()));
             k0 ^= key_tag;
             k1 ^= key_tag * 0x9E3779B97F4A7C15ULL;
@@ -398,7 +415,7 @@ tier::TenantKey derive_tenant_key(std::string_view cache_ns_header,
     if (isolation == tier::CacheIsolation::tenant) {
         if (!key.empty()) {
             const uint64_t h = siphash24(
-                k_sip_k1, k_sip_k0,
+                pk.k1, pk.k0,
                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(key.data()), key.size()));
             return tier::TenantKey{h != 0 ? h : 1ULL, true};
         }

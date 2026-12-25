@@ -53,6 +53,7 @@ struct ImageOptions {
 struct CacheBreakpointPlan {
     std::array<int, 4> message_indices{-1, -1, -1, -1};
     int count = 0;
+    bool has_tools_breakpoint = false;
 };
 
 struct ChatRequest {
@@ -90,10 +91,13 @@ struct ParseOptions {
     std::string_view default_effort{};
     CancelToken cancel{};
     ImageCache* image_cache = nullptr;
+    uint64_t tenant_ns = 0;
 };
 
 void validate_chat_body_cheap(const Json& body, bool structured_outputs);
 void validate_completions_body_cheap(const Json& body);
+void validate_service_tier(const Json& value);
+void validate_prompt_cache_key(const Json& value);
 
 const Json* find_non_null(const Json& body, const char* key);
 std::optional<bool> parse_bool_field(const Json& body, const char* key);
@@ -122,36 +126,29 @@ Json delta_json(const text::Delta& delta);
 Json timings_json(const GenerateStats& stats);
 Json chunk_json(std::string_view id, int64_t created, std::string_view model_id, Json delta,
                 const std::optional<std::string>& finish_reason, bool include_usage,
-                std::optional<int> completion_tokens = std::nullopt,
-                const std::optional<GenerateStats>& timings = std::nullopt,
                 const std::vector<TokenLogprob>* logprobs = nullptr,
                 const text::Tokenizer* tok = nullptr);
 Json usage_chunk_json(std::string_view id, int64_t created, std::string_view model_id,
                       int prompt_tokens, int completion_tokens, int cached_tokens = 0,
-                      int reasoning_tokens = 0,
-                      const std::optional<GenerateStats>& timings = std::nullopt);
+                      int reasoning_tokens = 0);
 Json completion_json(std::string_view id, int64_t created, std::string_view model_id,
                      const text::Completion& result, int prompt_tokens, int completion_tokens,
                      int cached_tokens = 0,
-                     const std::optional<GenerateStats>& timings = std::nullopt,
                      const std::vector<TokenLogprob>* logprobs = nullptr,
                      const text::Tokenizer* tok = nullptr);
 Json legacy_completion_json(std::string_view id, int64_t created, std::string_view model_id,
                             std::string_view text, const std::optional<std::string>& finish_reason,
                             int prompt_tokens, int completion_tokens, int cached_tokens = 0,
-                            const std::optional<GenerateStats>& timings = std::nullopt,
                             const std::vector<TokenLogprob>* logprobs = nullptr,
                             const text::Tokenizer* tok = nullptr,
                             std::size_t text_offset_base = 0);
 Json legacy_chunk_json(std::string_view id, int64_t created, std::string_view model_id,
                        std::string_view text, const std::optional<std::string>& finish_reason,
                        bool include_usage,
-                       const std::optional<GenerateStats>& timings = std::nullopt,
                        const std::vector<TokenLogprob>* logprobs = nullptr,
                        const text::Tokenizer* tok = nullptr, std::size_t text_offset_base = 0);
 Json legacy_usage_chunk_json(std::string_view id, int64_t created, std::string_view model_id,
-                             int prompt_tokens, int completion_tokens, int cached_tokens = 0,
-                             const std::optional<GenerateStats>& timings = std::nullopt);
+                             int prompt_tokens, int completion_tokens, int cached_tokens = 0);
 
 std::string dump(const Json& value);
 

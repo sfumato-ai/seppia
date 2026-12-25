@@ -42,7 +42,6 @@ class SseWriter {
     virtual void finish(const std::optional<std::string>& finish_reason,
                         const std::optional<std::string>& stop_sequence, int output_tokens,
                         int cached_tokens = 0, int reasoning_tokens = 0,
-                        const std::optional<GenerateStats>& timings = std::nullopt,
                         int cache_created_tokens = 0) = 0;
     virtual void fail(std::string_view message, int output_tokens, int status = 500) = 0;
 };
@@ -82,7 +81,6 @@ Json protocol_error_body(ApiProtocol protocol, int status, std::string_view mess
 Json protocol_completion_json(ApiProtocol protocol, std::string_view id, int64_t created,
                               std::string_view model_id, const text::Completion& result,
                               int input_tokens, int output_tokens, int cached_tokens = 0,
-                              const std::optional<GenerateStats>& timings = std::nullopt,
                               const std::vector<TokenLogprob>* logprobs = nullptr,
                               const text::Tokenizer* tok = nullptr,
                               int cache_created_tokens = 0,

@@ -78,4 +78,23 @@ struct Image {
 
 [[nodiscard]] std::int32_t token_id(std::uint64_t hash, int index) noexcept;
 
+namespace detail {
+
+class StbiBudgetGuard {
+  public:
+    explicit StbiBudgetGuard(std::size_t limit_bytes) noexcept;
+    ~StbiBudgetGuard() noexcept;
+    StbiBudgetGuard(const StbiBudgetGuard&) = delete;
+    StbiBudgetGuard& operator=(const StbiBudgetGuard&) = delete;
+
+    [[nodiscard]] bool exceeded() const noexcept;
+
+  private:
+    std::size_t prev_limit_bytes_ = 0;
+    std::size_t prev_live_bytes_ = 0;
+    bool prev_exceeded_ = false;
+};
+
+}  // namespace detail
+
 }  // namespace seppia::image

@@ -134,7 +134,7 @@ class TagFramer {
     void release_probe(const FrameSink& sink);
     void commit_probe_as_tool(const FrameSink& sink);
     void flush_tool_tag_buf(const FrameSink& sink);
-    void close_body(const FrameSink& sink, bool is_truncated = false);
+    void close_body(const FrameSink& sink, bool is_truncated = false, bool flush_utf8 = true);
     void route_content(std::string_view chunk, const FrameSink& sink);
 
     const FormatData* fmt_ = nullptr;

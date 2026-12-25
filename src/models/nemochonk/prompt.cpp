@@ -66,11 +66,15 @@ inline constexpr std::string_view k_nemochonk_default_template =
             {%- set ns.first_user = false -%}
             {%- if tools -%}
                 {{- '[AVAILABLE_TOOLS][' -}}
+                {%- set tns = namespace(first=true) -%}
                 {%- for tool in tools -%}
-                    {%- set fn = tool.function -%}
-                    {%- set spec = {'name': fn.name, 'description': fn.description or '', 'parameters': fn.parameters or {}} -%}
-                    {{- {'type': 'function', 'function': spec} | tojson -}}
-                    {%- if not loop.last %}{{ ', ' }}{% endif -%}
+                    {%- if tool is mapping and tool.function is mapping -%}
+                        {%- if not tns.first %}{{ ', ' }}{% endif -%}
+                        {%- set tns.first = false -%}
+                        {%- set fn = tool.function -%}
+                        {%- set spec = {'name': fn.name, 'description': fn.description or '', 'parameters': fn.parameters or {}} -%}
+                        {{- {'type': 'function', 'function': spec} | tojson -}}
+                    {%- endif -%}
                 {%- endfor -%}
                 {{- '][/AVAILABLE_TOOLS]' -}}
             {%- endif -%}
@@ -100,7 +104,9 @@ inline constexpr std::string_view k_nemochonk_default_template =
         {%- if last -%}
             {%- for call in ns.calls -%}
                 {%- set args = call.function.arguments or {} -%}
-                {{- '[TOOL_CALLS]' + call.function.name + '[ARGS]' -}}
+                {{- '[TOOL_CALLS]' + call.function.name -}}
+                {%- if call.get('id') -%}{{- '[CALL_ID]' + (call.id | string) -}}{%- endif -%}
+                {{- '[ARGS]' -}}
                 {{- args if args is string else args | tojson -}}
             {%- endfor -%}
             {%- if not message.prefix %}{{ eos_token }}{% endif -%}
@@ -108,13 +114,19 @@ inline constexpr std::string_view k_nemochonk_default_template =
     {%- elif message.role == 'tool' -%}
         {%- set ns.results = ns.results + [message] -%}
         {%- if last -%}
-            {%- set ids = ns.calls | map(attribute='id') | list -%}
-            {%- for id in ids if id -%}
+            {%- set seen = namespace(ids=[]) -%}
+            {%- for call in ns.calls -%}
+                {%- set cid = call.get('id') -%}
+                {%- if cid and cid not in seen.ids -%}
+                    {%- set seen.ids = seen.ids + [cid] -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- for id in seen.ids -%}
                 {%- for result in ns.results if result.tool_call_id == id -%}
                     {{- '[TOOL_RESULTS]' + content(result, namespace(text=false)) + '[/TOOL_RESULTS]' -}}
                 {%- endfor -%}
             {%- endfor -%}
-            {%- for result in ns.results if not result.tool_call_id or result.tool_call_id not in ids -%}
+            {%- for result in ns.results if not result.tool_call_id or result.tool_call_id not in seen.ids -%}
                 {{- '[TOOL_RESULTS]' + content(result, namespace(text=false)) + '[/TOOL_RESULTS]' -}}
             {%- endfor -%}
             {%- set ns.results = [] -%}
@@ -162,6 +174,7 @@ const text::ChatDialect& chat_dialect() noexcept {
         .tool_framing = text::ToolFraming::control_token_json,
         .tool_args_sep = "[ARGS]",
         .tool_call_id_sep = "[CALL_ID]",
+        .call_id_style = text::CallIdStyle::alnum9,
     };
     return k_dialect;
 }

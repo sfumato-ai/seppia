@@ -131,10 +131,10 @@ File::File(const std::filesystem::path& path) : mapped_(path) {
 
     nlohmann::ordered_json header;
     try {
-        header = nlohmann::ordered_json::parse(
-            reinterpret_cast<const char*>(base + 8),
-            reinterpret_cast<const char*>(data_base));
-    } catch (const nlohmann::json::exception& e) {
+        header = parse::json_checked<nlohmann::ordered_json>(
+            std::string_view(reinterpret_cast<const char*>(base + 8),
+                             static_cast<std::size_t>(header_len)));
+    } catch (const std::exception& e) {
         fail(path, std::string("malformed JSON header: ") + e.what());
     }
     if (!header.is_object()) fail(path, "header is not a JSON object");
@@ -487,8 +487,8 @@ Manifest discover(const std::filesystem::path& path) {
     const std::string raw = os::read_text(index_path);
     nlohmann::json j;
     try {
-        j = nlohmann::json::parse(raw);
-    } catch (const nlohmann::json::exception& e) {
+        j = parse::json_checked<nlohmann::json>(raw);
+    } catch (const std::exception& e) {
         fail(index_path, std::string("invalid JSON: ") + e.what());
     }
     if (!j.is_object() || !j.contains("weight_map") || !j["weight_map"].is_object()) {

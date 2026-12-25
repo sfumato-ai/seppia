@@ -16,16 +16,21 @@
 #include "cli/args.h"
 #include "cli/plan_core.h"
 #include "core/gguf.h"
+#include "core/log.h"
 #include "core/os.h"
+#include "core/parse.h"
 #include "core/safetensors.h"
 #include "engine/options.h"
 #include "inkling2_chat_fixture.h"
+#include "models/common/spec/suffix.h"
 #include "nemochonk_chat_fixture.h"
 #include "qwen4_chat_fixture.h"
 #include "test_support.h"
 #include "text/grammar.h"
 #include "text/jinja.h"
+#include "text/pyjson.h"
 #include "text/tokenizer.h"
+#include "text/unicode.h"
 
 #include <nlohmann/json.hpp>
 
@@ -748,6 +753,260 @@ void test_wave_r5_jinja_dict_step_cap_and_nemochonk_linear() {
     }
 }
 
+void test_f4e_json_checked_jinja_pyjson_tokenizer_and_zdr_cache() {
+    {
+        const std::string ok_json = std::string(64, '[') + "1" + std::string(64, ']');
+        const auto parsed = parse::json_checked<nlohmann::json>(ok_json);
+        SEPPIA_TEST_CHECK(parsed.is_array());
+
+        const std::string deep_json = std::string(65, '[') + "1" + std::string(65, ']');
+        SEPPIA_TEST_THROWS((void)parse::json_checked<nlohmann::json>(deep_json), std::runtime_error);
+        SEPPIA_TEST_THROWS((void)parse::json_checked<nlohmann::json>("{\"a\":1}", 64, 4),
+                           std::runtime_error);
+    }
+
+    {
+        text::JinjaTemplate dbl(
+            "{% set ns = namespace(s='a') %}"
+            "{% for i in range(30) %}{% set ns.s = ns.s ~ ns.s %}{% endfor %}{{ ns.s }}");
+        SEPPIA_TEST_THROWS((void)dbl.render(OrderedJson::object()), text::TemplateError);
+
+        text::JinjaTemplate rep(
+            "{% set base = 'a' * 65536 %}{{ base | replace('', 'x' * 512) }}");
+        SEPPIA_TEST_THROWS((void)rep.render(OrderedJson::object()), text::TemplateError);
+
+        text::JinjaTemplate ind_neg("{{ s | indent(-1) }}");
+        SEPPIA_TEST_EQ(ind_neg.render(OrderedJson{{"s", "a\nb"}}), std::string("a\nb"));
+
+        text::JinjaTemplate ind_big("{{ s | indent(1000000000) }}");
+        SEPPIA_TEST_EQ(ind_big.render(OrderedJson{{"s", "a\nb"}}),
+                       "a\n" + std::string(64, ' ') + "b");
+
+        text::JinjaTemplate tojson_big("{{ {'a': 1} | tojson(indent=1000000000) }}");
+        const std::string tj = tojson_big.render(OrderedJson::object());
+        SEPPIA_TEST_CHECK(tj.size() < 256);
+        SEPPIA_TEST_EQ(OrderedJson::parse(tj).at("a").get<int>(), 1);
+
+        text::JinjaTemplate rec_macro(
+            "{% macro f(n) %}{{ f(n + 1) }}{% endmacro %}{{ f(0) }}");
+        SEPPIA_TEST_THROWS((void)rec_macro.render(OrderedJson::object()), text::TemplateError);
+
+        const std::string deep_ast =
+            "{{ " + std::string(140, '(') + "1" + std::string(140, ')') + " }}";
+        SEPPIA_TEST_THROWS((void)text::JinjaTemplate(deep_ast), text::TemplateError);
+
+        OrderedJson deep_ctx = 1;
+        for (int i = 0; i < 70; ++i) {
+            OrderedJson wrap = OrderedJson::object();
+            wrap["k"] = std::move(deep_ctx);
+            deep_ctx = std::move(wrap);
+        }
+        text::JinjaTemplate echo("{{ x }}");
+        SEPPIA_TEST_THROWS((void)echo.render(OrderedJson{{"x", deep_ctx}}), text::TemplateError);
+
+        text::JinjaTemplate self_ref(
+            "{% set a = [] %}{% set _ = a.append(a) %}{{ a }}");
+        const std::string cyc = self_ref.render(OrderedJson::object());
+        SEPPIA_TEST_CHECK(cyc.find("...") != std::string::npos);
+
+        text::JinjaTemplate div0("{{ 5 is divisibleby(0) }}");
+        SEPPIA_TEST_THROWS((void)div0.render(OrderedJson::object()), text::TemplateError);
+
+        text::JinjaTemplate div_min("{{ v is divisibleby(-1) }}");
+        SEPPIA_TEST_EQ(
+            div_min.render(OrderedJson{{"v", std::numeric_limits<int64_t>::min()}}),
+            std::string("True"));
+
+        text::JinjaTemplate snowflake(
+            "{% if a == b %}EQ{% else %}NE{% endif %}-{% if a == a %}EQ{% else %}NE{% endif %}");
+        SEPPIA_TEST_EQ(
+            snowflake.render(OrderedJson{{"a", int64_t{9007199254740993LL}},
+                                         {"b", int64_t{9007199254740992LL}}}),
+            std::string("NE-EQ"));
+
+        text::JinjaTemplate def_dict(
+            "{{ d | default('fallback') | tojson }}|{{ missing | default('fallback') }}");
+        SEPPIA_TEST_EQ(def_dict.render(OrderedJson{{"d", OrderedJson{{"k", 1}}}}),
+                       std::string("{\"k\": 1}|fallback"));
+
+        text::JinjaTemplate struct_eq(
+            "{% if [[1, 2]] == [[1, 2]] and {'a': 1, 'b': 2} == {'b': 2, 'a': 1} %}OK{% endif %}");
+        SEPPIA_TEST_EQ(struct_eq.render(OrderedJson::object()), std::string("OK"));
+
+        SEPPIA_TEST_THROWS((void)text::JinjaTemplate("{{ } }}"), text::TemplateError);
+
+        text::JinjaTemplate sci("{{ 1e3 }}");
+        SEPPIA_TEST_EQ(sci.render(OrderedJson::object()), std::string("1000.0"));
+    }
+
+    {
+        const std::string bad_utf8 = std::string("\"") + "\xFF\xFE" + "\"";
+        SEPPIA_TEST_THROWS((void)text::py::json_loads(bad_utf8), text::py::JsonDecodeError);
+        SEPPIA_TEST_CHECK(!text::py::str_repr(std::string("\xFF\xFE")).empty());
+        SEPPIA_TEST_CHECK(!text::py::parse_float(std::string("\xFF\xFE")).has_value());
+
+        SEPPIA_TEST_THROWS((void)text::py::json_loads("NaN", true), text::py::JsonDecodeError);
+        SEPPIA_TEST_THROWS((void)text::py::json_loads("Infinity", true), text::py::JsonDecodeError);
+        SEPPIA_TEST_CHECK(text::py::json_loads("NaN", false).is_number_float());
+        SEPPIA_TEST_THROWS(
+            (void)text::py::json_dumps(
+                text::py::Json(std::numeric_limits<double>::quiet_NaN()), true),
+            text::py::JsonDecodeError);
+
+        text::py::Json deep_arr = 1;
+        for (int i = 0; i < 80; ++i) {
+            deep_arr = text::py::Json::array({std::move(deep_arr)});
+        }
+        SEPPIA_TEST_THROWS((void)text::py::json_dumps(deep_arr, true), text::py::JsonDecodeError);
+    }
+
+    {
+        test::TempDir tmp("seppia_tok_sparse");
+        const nlohmann::json pre_tok = {
+            {"type", "Sequence"},
+            {"pretokenizers",
+             nlohmann::json::array({
+                 {{"type", "Split"},
+                  {"pattern",
+                   {{"Regex",
+                     "(?i:'s|'t|'re|'ve|'m|'ll|'d)"
+                     "|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*"
+                     "|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}}},
+                  {"behavior", "Isolated"},
+                  {"invert", false}},
+                 {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}},
+             })},
+        };
+        auto make_byte_vocab = []() {
+            nlohmann::json v = nlohmann::json::object();
+            std::int32_t next = 256;
+            for (int b = 0; b < 256; ++b) {
+                const bool vis =
+                    (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+                v[text::unicode::codepoint_to_utf8(vis ? b : next++)] = b;
+            }
+            return v;
+        };
+        nlohmann::json sparse_vocab = make_byte_vocab();
+        sparse_vocab["sparse_huge"] = 3000000;
+        const nlohmann::json sparse = {
+            {"version", "1.0"},
+            {"pre_tokenizer", pre_tok},
+            {"decoder", {{"type", "ByteLevel"}}},
+            {"model",
+             {{"type", "BPE"},
+              {"vocab", std::move(sparse_vocab)},
+              {"merges", nlohmann::json::array()}}},
+            {"added_tokens", nlohmann::json::array()},
+        };
+        {
+            std::ofstream f(tmp.path() / "tokenizer.json", std::ios::binary | std::ios::trunc);
+            f << sparse.dump();
+        }
+        SEPPIA_TEST_THROWS((void)text::Tokenizer::load(tmp.path()), std::exception);
+
+        nlohmann::json empty_vocab = make_byte_vocab();
+        empty_vocab[""] = 256;
+        const nlohmann::json empty_tok = {
+            {"version", "1.0"},
+            {"pre_tokenizer", pre_tok},
+            {"decoder", {{"type", "ByteLevel"}}},
+            {"model",
+             {{"type", "BPE"},
+              {"vocab", std::move(empty_vocab)},
+              {"merges", nlohmann::json::array()}}},
+            {"added_tokens", nlohmann::json::array()},
+        };
+        {
+            std::ofstream f(tmp.path() / "tokenizer.json", std::ios::binary | std::ios::trunc);
+            f << empty_tok.dump();
+        }
+        SEPPIA_TEST_THROWS((void)text::Tokenizer::load(tmp.path()), std::exception);
+
+        nlohmann::json overlap_vocab = make_byte_vocab();
+        overlap_vocab["<eos>"] = 256;
+        const nlohmann::json overlap_ok = {
+            {"version", "1.0"},
+            {"pre_tokenizer", pre_tok},
+            {"decoder", {{"type", "ByteLevel"}}},
+            {"model",
+             {{"type", "BPE"},
+              {"vocab", std::move(overlap_vocab)},
+              {"merges", nlohmann::json::array()}}},
+            {"added_tokens",
+             nlohmann::json::array({{{"id", 256}, {"content", "<eos>"}, {"special", true}}})},
+        };
+        {
+            std::ofstream f(tmp.path() / "tokenizer.json", std::ios::binary | std::ios::trunc);
+            f << overlap_ok.dump();
+        }
+        const text::Tokenizer tok = text::Tokenizer::load(tmp.path());
+        SEPPIA_TEST_EQ(tok.vocab_size(), std::size_t{257});
+    }
+
+    {
+        const text::ChatFormat qfmt = test::make_qwen4_chat_format();
+        const OrderedJson arr_reason_msgs = OrderedJson::array({
+            {{"role", "user"}, {"content", "check"}},
+            {{"role", "assistant"},
+             {"content", "done"},
+             {"reasoning",
+              OrderedJson::array({{{"type", "thinking"}, {"thinking", "step one"}},
+                                  {{"type", "text"}, {"text", " step two"}}})}},
+            {{"role", "user"}, {"content", "next"}},
+        });
+        text::ChatOptions co{};
+        co.template_kwargs = OrderedJson{{"preserve_thinking", true}};
+        co.tenant_ns = 101;
+        const auto r_arr = qfmt.render(arr_reason_msgs, OrderedJson::array(), co);
+        SEPPIA_TEST_CHECK(r_arr.text.find("step one") != std::string::npos);
+
+        const OrderedJson details_msgs = OrderedJson::array({
+            {{"role", "user"}, {"content", "check"}},
+            {{"role", "assistant"},
+             {"content", "ok"},
+             {"reasoning_details",
+              OrderedJson::array({{{"type", "reasoning.text"}, {"text", "detail trace"}}})}},
+            {{"role", "user"}, {"content", "next"}},
+        });
+        const auto r_det = qfmt.render(details_msgs, OrderedJson::array(), co);
+        SEPPIA_TEST_CHECK(r_det.text.find("detail trace") != std::string::npos);
+
+        co.tenant_ns = 202;
+        co.cache_prompt = false;
+        const auto r_nocache = qfmt.render(details_msgs, OrderedJson::array(), co);
+        SEPPIA_TEST_EQ(r_nocache.text, r_det.text);
+
+        const bool prev_zdr = log::is_zdr();
+        log::set_zdr(true);
+        try {
+            co.cache_prompt = true;
+            const auto r_zdr = qfmt.render(details_msgs, OrderedJson::array(), co);
+            SEPPIA_TEST_EQ(r_zdr.text, r_det.text);
+            qfmt.clear_render_cache();
+        } catch (...) {
+            log::set_zdr(prev_zdr);
+            throw;
+        }
+        log::set_zdr(prev_zdr);
+    }
+
+    {
+        draft::SuffixIndex idx(64);
+        const std::array<int32_t, 12> seq{10, 11, 12, 13, 14, 15, 10, 11, 12, 13, 14, 15};
+        idx.append(0, seq);
+        idx.save_checkpoint();
+        const bool prev_zdr = log::is_zdr();
+        log::set_zdr(true);
+        idx.reset();
+        log::set_zdr(prev_zdr);
+        idx.restore_checkpoint();
+        SEPPIA_TEST_EQ(idx.size(), std::size_t{0});
+        std::array<int32_t, 8> out{};
+        SEPPIA_TEST_EQ(idx.lookup_wide(out).count, 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -760,5 +1019,6 @@ int main() {
         test_chat_xgrammar_and_unicode_64bit_offsets();
         test_cli_zdr_kv_disk_conflict_contract();
         test_wave_r5_jinja_dict_step_cap_and_nemochonk_linear();
+        test_f4e_json_checked_jinja_pyjson_tokenizer_and_zdr_cache();
     });
 }

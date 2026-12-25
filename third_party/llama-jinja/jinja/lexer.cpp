@@ -41,20 +41,20 @@ lexer_result lexer::tokenize(const std::string& source) {
 
     if (source.empty()) { return {tokens, src}; }
 
-    // Normalize \r\n or \r to \n
-    for (std::string::size_type pos = 0; (pos = src.find("\r\n", pos)) != std::string::npos;) {
-        src.erase(pos, 1);
-        ++pos;
+    // Normalize \r\n or \r to \n in O(N)
+    std::string normalized;
+    normalized.reserve(src.size());
+    for (size_t i = 0; i < src.size(); ++i) {
+        if (src[i] == '\r') {
+            normalized.push_back('\n');
+            if (i + 1 < src.size() && src[i + 1] == '\n') ++i;
+        } else {
+            normalized.push_back(src[i]);
+        }
     }
-    for (std::string::size_type pos = 0; (pos = src.find("\r", pos)) != std::string::npos;) {
-        src.replace(pos, 1, 1, '\n');
-        ++pos;
-    }
+    src = std::move(normalized);
 
-    // In the default configuration:
-    //  - a single trailing newline is stripped if present
-    //  - other whitespace (spaces, tabs, newlines etc.) is returned unchanged
-    if (source.back() == '\n') { src.pop_back(); }
+    if (!src.empty() && src.back() == '\n') { src.pop_back(); }
 
     size_t pos                 = 0;
     size_t start_pos           = 0;
@@ -99,6 +99,15 @@ lexer_result lexer::tokenize(const std::string& source) {
             ++pos; // Consume '.'
             std::string frac = consume_while(is_integer);
             num += "." + frac;
+        }
+        if (pos < src.size() && (src[pos] == 'e' || src[pos] == 'E')) {
+            size_t exp_pos = pos + 1;
+            if (exp_pos < src.size() && (src[exp_pos] == '+' || src[exp_pos] == '-')) ++exp_pos;
+            if (exp_pos < src.size() && is_integer(src[exp_pos])) {
+                num += src[pos++];
+                if (pos < src.size() && (src[pos] == '+' || src[pos] == '-')) num += src[pos++];
+                num += consume_while(is_integer);
+            }
         }
         return num;
     };
@@ -285,7 +294,7 @@ lexer_result lexer::tokenize(const std::string& source) {
                 } else if (typ == token::open_curly_bracket) {
                     ++curly_bracket_depth;
                 } else if (typ == token::close_curly_bracket) {
-                    --curly_bracket_depth;
+                    if (curly_bracket_depth > 0) --curly_bracket_depth;
                 }
 
                 pos += seq.size();

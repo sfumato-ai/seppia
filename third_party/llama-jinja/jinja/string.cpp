@@ -111,13 +111,22 @@ string string::slice(std::optional<std::int64_t> start, std::optional<std::int64
                                : chars[bounds.stop].begin;
         return cut_bytes(begin, end);
     }
-    string result;
+    std::string out_buf;
+    out_buf.reserve(text.size());
+    bool any_literal = false;
+    for (const auto& part : parts) {
+        if (part.literal) {
+            any_literal = true;
+            break;
+        }
+    }
     for (auto i = bounds.start; step > 0 ? i < bounds.stop : i > bounds.stop;) {
-        result.append(cut_bytes(chars[i].begin, chars[i].end));
+        out_buf.append(text, chars[i].begin, chars[i].end - chars[i].begin);
         if (step > 0 ? step >= bounds.stop - i : step <= bounds.stop - i) break;
         i += step;
     }
-    return result;
+    if (out_buf.empty()) return {};
+    return string(std::move(out_buf), 0, any_literal);
 }
 
 std::vector<string> string::split(const std::optional<std::string>& separator, int64_t maxsplit,

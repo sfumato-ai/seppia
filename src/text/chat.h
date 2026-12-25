@@ -45,6 +45,11 @@ enum class ToolFraming : uint8_t {
     control_token_json = 2,
 };
 
+enum class CallIdStyle : uint8_t {
+    call_hex24 = 0,
+    alnum9 = 1,
+};
+
 struct TagToolSpec {
     std::string_view invoke_open;
     std::string_view invoke_name_close;
@@ -116,6 +121,7 @@ struct ChatDialect {
     bool inject_json_schema_in_system = false;
     std::string_view image_start{};
     std::string_view image_end{};
+    CallIdStyle call_id_style = CallIdStyle::call_hex24;
 };
 
 static_assert(std::is_trivially_copyable_v<ChatDialect>);
@@ -135,6 +141,8 @@ struct ChatOptions {
     bool force_tool_call = false;
     bool constrain_json = false;
     std::string response_json_schema;
+    uint64_t tenant_ns = 0;
+    bool cache_prompt = true;
 };
 
 struct StreamOptions {
@@ -273,11 +281,13 @@ class ChatFormat {
         std::string_view thinking_channel_alt;
         std::string_view text_channel;
         bool allow_bare_recipient_switch = false;
+        CallIdStyle call_id_style = CallIdStyle::call_hex24;
     };
 
     std::vector<int32_t> stop_ids() const;
     std::vector<int32_t> no_thinking_prefill() const;
     GrammarSpec grammar_spec() const;
+    void clear_render_cache() const noexcept;
     std::string decode(std::span<const int32_t> ids) const;
     const Tokenizer& tokenizer() const;
     const ChatDialect& dialect() const noexcept;

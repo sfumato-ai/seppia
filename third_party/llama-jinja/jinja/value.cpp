@@ -5,6 +5,8 @@
 #include <sstream>
 #include <string>
 #include <cctype>
+#include <cmath>
+#include <limits>
 #include <vector>
 #include <optional>
 #include <algorithm>
@@ -88,6 +90,8 @@ static value split_string(const func_args& args, bool reverse) {
     auto result = mk_val<value_array>();
     for (const auto& part :
          source.split(delimiter, count->is_undefined() ? -1 : count->as_int(), reverse)) {
+        if (args.ctx.checkpoint) args.ctx.checkpoint();
+        args.ctx.check_array_len(result->as_array().size() + 1);
         result->push_back(mk_val<value_string>(part));
     }
     return result;
@@ -142,7 +146,10 @@ static value tojson(const func_args& args) {
     value val_sort       = args.get_kwarg_or_pos("sort_keys", 4);
     int indent           = -1;
 
-    if (is_val<value_int>(val_indent)) { indent = static_cast<int>(val_indent->as_int()); }
+    if (is_val<value_int>(val_indent)) {
+        const int64_t raw = val_indent->as_int();
+        indent = raw < 0 ? 0 : (raw > 64 ? 64 : static_cast<int>(raw));
+    }
     const bool ensure_ascii = val_ascii->as_bool(); // undefined == false
     auto separators =
         (is_val<value_array>(val_separators) ? val_separators : mk_val<value_array>())->as_array();
@@ -176,13 +183,17 @@ static value selectattr(const func_args& args) {
     if (args.count() == 2) {
         // example: array | selectattr("active")
         for (const auto& item : arr) {
+            if (args.ctx.checkpoint) args.ctx.checkpoint();
             if (!is_val<value_object>(item)) {
                 throw raised_exception("selectattr: item is not an object");
             }
             value attr_val   = item->at(attribute, val_default);
             bool is_selected = attr_val->as_bool();
             if constexpr (is_reject) is_selected = !is_selected;
-            if (is_selected) out->push_back(item);
+            if (is_selected) {
+                args.ctx.check_array_len(out->as_array().size() + 1);
+                out->push_back(item);
+            }
         }
         return out;
 
@@ -198,13 +209,17 @@ static value selectattr(const func_args& args) {
         }
         auto test_fn = it->second;
         for (const auto& item : arr) {
+            if (args.ctx.checkpoint) args.ctx.checkpoint();
             func_args test_args(args.ctx);
             test_args.push_back(item);     // current object
             test_args.push_back(test_val); // extra argument
             value test_result = test_fn(test_args);
             bool is_selected  = test_result->as_bool();
             if constexpr (is_reject) is_selected = !is_selected;
-            if (is_selected) out->push_back(item);
+            if (is_selected) {
+                args.ctx.check_array_len(out->as_array().size() + 1);
+                out->push_back(item);
+            }
         }
         return out;
 
@@ -220,6 +235,7 @@ static value selectattr(const func_args& args) {
         }
         auto test_fn = it->second;
         for (const auto& item : arr) {
+            if (args.ctx.checkpoint) args.ctx.checkpoint();
             if (!is_val<value_object>(item)) {
                 throw raised_exception("selectattr: item is not an object");
             }
@@ -230,7 +246,10 @@ static value selectattr(const func_args& args) {
             value test_result = test_fn(test_args);
             bool is_selected  = test_result->as_bool();
             if constexpr (is_reject) is_selected = !is_selected;
-            if (is_selected) out->push_back(item);
+            if (is_selected) {
+                args.ctx.check_array_len(out->as_array().size() + 1);
+                out->push_back(item);
+            }
         }
         return out;
     } else {
@@ -394,8 +413,13 @@ const func_builtins& global_builtins() {
         {"test_is_divisibleby",
          [](const func_args& args) -> value {
              args.ensure_vals<value_int, value_int>();
-             bool res = args.get_pos(0)->val_int % args.get_pos(1)->val_int == 0;
-             return mk_val<value_bool>(res);
+             const int64_t a = args.get_pos(0)->val_int;
+             const int64_t b = args.get_pos(1)->val_int;
+             if (b == 0) throw raised_exception("divisibleby: division by zero");
+             if (a == std::numeric_limits<int64_t>::min() && b == -1) {
+                 return mk_val<value_bool>(true);
+             }
+             return mk_val<value_bool>(a % b == 0);
          }},
         {"test_is_string", test_type_fn<value_string>},
         {"test_is_integer", test_type_fn<value_int>},
@@ -501,6 +525,9 @@ const func_builtins& value_int_t::get_builtins() const {
          [](const func_args& args) -> value {
              args.ensure_vals<value_int>();
              int64_t val = args.get_pos(0)->as_int();
+             if (val == std::numeric_limits<int64_t>::min()) {
+                 return mk_val<value_float>(-static_cast<double>(val));
+             }
              return mk_val<value_int>(val < 0 ? -val : val);
          }},
         {"int",
@@ -660,12 +687,16 @@ const func_builtins& value_string_t::get_builtins() const {
              string result;
              size_t cursor = 0;
              if (old_str.empty()) {
+                 args.ctx.check_string_bytes(new_str.byte_size());
                  result.append(new_str);
                  if (remaining > 0) --remaining;
                  for (const auto& ch : unicode::characters(text)) {
+                     if (args.ctx.checkpoint) args.ctx.checkpoint();
+                     args.ctx.check_string_bytes(result.byte_size() + (ch.end - ch.begin));
                      result.append(source.cut_bytes(ch.begin, ch.end));
                      cursor = ch.end;
                      if (remaining == 0) break;
+                     args.ctx.check_string_bytes(result.byte_size() + new_str.byte_size());
                      result.append(new_str);
                      if (remaining > 0) --remaining;
                  }
@@ -674,11 +705,14 @@ const func_builtins& value_string_t::get_builtins() const {
                      if (args.ctx.checkpoint) args.ctx.checkpoint();
                      const auto pos = text.find(old_str, cursor);
                      if (pos == std::string::npos) break;
+                     args.ctx.check_string_bytes(result.byte_size() + (pos - cursor) +
+                                                 new_str.byte_size());
                      result.append(source.cut_bytes(cursor, pos)).append(new_str);
                      cursor = pos + old_str.size();
                      if (remaining > 0) --remaining;
                  }
              }
+             args.ctx.check_string_bytes(result.byte_size() + (text.size() - cursor));
              result.append(source.cut_bytes(cursor, text.size()));
              return mk_val<value_string>(result);
          }},
@@ -767,9 +801,12 @@ const func_builtins& value_string_t::get_builtins() const {
              }
              jinja::string indent;
              if (is_val<value_int>(val_width)) {
-                 indent = string(std::string(val_width->as_int(), ' '));
+                 const int64_t w = val_width->as_int();
+                 const int64_t clamped = w < 0 ? 0 : (w > 64 ? 64 : w);
+                 indent = string(std::string(static_cast<size_t>(clamped), ' '));
              } else if (is_val<value_string>(val_width)) {
                  indent = val_width->as_string();
+                 args.ctx.check_string_bytes(indent.byte_size());
              } else {
                  indent = string("    ");
              }
@@ -777,14 +814,22 @@ const func_builtins& value_string_t::get_builtins() const {
              const auto source = val_input->as_string();
              const auto input  = source.str();
              for (size_t begin = 0; begin < input.size();) {
+                 if (args.ctx.checkpoint) args.ctx.checkpoint();
                  const auto newline = input.find('\n', begin);
                  const auto end     = newline == std::string::npos ? input.size() : newline;
-                 if (begin == 0 ? first : (begin != end || blank)) result.append(indent);
+                 if (begin == 0 ? first : (begin != end || blank)) {
+                     args.ctx.check_string_bytes(result.byte_size() + indent.byte_size());
+                     result.append(indent);
+                 }
                  const auto next = newline == std::string::npos ? end : end + 1;
+                 args.ctx.check_string_bytes(result.byte_size() + (next - begin));
                  result.append(source.cut_bytes(begin, next));
                  begin = next;
              }
-             if (!input.empty() && input.back() == '\n' && blank) result.append(indent);
+             if (!input.empty() && input.back() == '\n' && blank) {
+                 args.ctx.check_string_bytes(result.byte_size() + indent.byte_size());
+                 result.append(indent);
+             }
              return mk_val<value_string>(result);
          }},
         {"join", string_join_not_implemented},
@@ -924,6 +969,7 @@ const func_builtins& value_array_t::get_builtins() const {
              const auto delim       = val_delim->is_undefined() ? string() : val_delim->as_string();
              jinja::string result;
              for (size_t i = 0; i < arr.size(); ++i) {
+                 if (args.ctx.checkpoint) args.ctx.checkpoint();
                  value val_arr = arr[i];
                  if (!attribute->is_undefined()) {
                      if (attr_is_int && is_val<value_array>(val_arr)) {
@@ -936,8 +982,13 @@ const func_builtins& value_array_t::get_builtins() const {
                      !is_val<value_float>(val_arr)) {
                      throw raised_exception("join() can only join arrays of strings or numerics");
                  }
-                 result.append(val_arr->as_string());
-                 if (i < arr.size() - 1) result.append(delim);
+                 const auto piece = val_arr->as_string();
+                 args.ctx.check_string_bytes(result.byte_size() + piece.byte_size());
+                 result.append(piece);
+                 if (i < arr.size() - 1) {
+                     args.ctx.check_string_bytes(result.byte_size() + delim.byte_size());
+                     result.append(delim);
+                 }
              }
              return mk_val<value_string>(result);
          }},
@@ -968,6 +1019,7 @@ const func_builtins& value_array_t::get_builtins() const {
              auto out               = mk_val<value_array>();
              auto arr               = val->as_array();
              for (const auto& item : arr) {
+                 if (args.ctx.checkpoint) args.ctx.checkpoint();
                  value attr_val;
                  if (attr_is_int) {
                      attr_val =
@@ -976,6 +1028,7 @@ const func_builtins& value_array_t::get_builtins() const {
                      attr_val = is_val<value_object>(item) ? item->at(attribute, default_val)
                                                            : default_val;
                  }
+                 args.ctx.check_array_len(out->as_array().size() + 1);
                  out->push_back(attr_val);
              }
              return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(out->as_array()))
@@ -988,6 +1041,7 @@ const func_builtins& value_array_t::get_builtins() const {
                  throw raised_exception("append: first argument must be an array");
              }
              const value_array_t* arr = cast_val<value_array>(args.get_pos(0));
+             args.ctx.check_array_len(arr->as_array().size() + 1);
              // need to use const_cast here to modify the array
              value_array_t* arr_editable = const_cast<value_array_t*>(arr);
              arr_editable->push_back(args.get_pos(1));
@@ -1020,6 +1074,7 @@ const func_builtins& value_array_t::get_builtins() const {
              const int64_t attr_int = attr_is_int ? attribute->as_int() : 0;
              std::vector<value> arr = val->as_array(); // copy
              std::sort(arr.begin(), arr.end(), [&](const value& a, const value& b) {
+                 if (args.ctx.checkpoint) args.ctx.checkpoint();
                  value val_a = a;
                  value val_b = b;
                  if (!attribute->is_undefined()) {
@@ -1262,16 +1317,31 @@ bool value_compare(const value& a, const value& b, value_compare_op op) {
     auto compare = [op](const auto& lhs, const auto& rhs) {
         if (op == ge) return lhs >= rhs;
         if (op == gt) return lhs > rhs;
+        if (op == le) return lhs <= rhs;
         return lhs < rhs;
     };
-    if (a->is_numeric() && b->is_numeric()) return compare(a->val_flt, b->val_flt);
+    if (a->is_numeric() && b->is_numeric()) {
+        const bool a_int = is_val<value_int>(a) || is_val<value_bool>(a);
+        const bool b_int = is_val<value_int>(b) || is_val<value_bool>(b);
+        if (a_int && b_int) return compare(a->val_int, b->val_int);
+        if (a_int && !b_int) {
+            if (std::isnan(b->val_flt)) return false;
+            const int cmp = int64_compare_double(a->val_int, b->val_flt);
+            return compare(cmp, 0);
+        }
+        if (!a_int && b_int) {
+            if (std::isnan(a->val_flt)) return false;
+            const int cmp = -int64_compare_double(b->val_int, a->val_flt);
+            return compare(cmp, 0);
+        }
+        return compare(a->val_flt, b->val_flt);
+    }
     if (is_val<value_string>(a) && is_val<value_string>(b))
         return compare(a->as_string().str(), b->as_string().str());
     throw raised_exception("Cannot order " + a->type() + " and " + b->type());
 }
 
-// TODO: avoid circular references
-std::string value_to_string_repr(const value& val) {
+std::string value_to_string_repr_visited(const value& val, std::vector<const value_t*>& ancestors) {
     if (is_val<value_string>(val)) {
         const std::string val_str = val->as_string().str();
 
@@ -1280,9 +1350,50 @@ std::string value_to_string_repr(const value& val) {
         } else {
             return "'" + val_str + "'";
         }
-    } else {
-        return val->as_repr();
     }
+    if (is_val<value_array>(val)) {
+        if (std::find(ancestors.begin(), ancestors.end(), val.get()) != ancestors.end()) {
+            return val->is_immutable() ? "(...)" : "[...]";
+        }
+        if (ancestors.size() >= 64) return val->is_immutable() ? "(...)" : "[...]";
+        ancestors.push_back(val.get());
+        const bool immutable = val->is_immutable();
+        std::ostringstream ss;
+        ss << (immutable ? "(" : "[");
+        const auto& arr = val->as_array();
+        for (size_t i = 0; i < arr.size(); ++i) {
+            if (i > 0) ss << ", ";
+            ss << value_to_string_repr_visited(arr[i], ancestors);
+        }
+        if (immutable && arr.size() == 1) ss << ",";
+        ss << (immutable ? ")" : "]");
+        ancestors.pop_back();
+        return ss.str();
+    }
+    if (is_val<value_object>(val)) {
+        if (std::find(ancestors.begin(), ancestors.end(), val.get()) != ancestors.end()) {
+            return "{...}";
+        }
+        if (ancestors.size() >= 64) return "{...}";
+        ancestors.push_back(val.get());
+        std::ostringstream ss;
+        ss << "{";
+        const auto& obj = val->as_ordered_object();
+        for (size_t i = 0; i < obj.size(); ++i) {
+            if (i > 0) ss << ", ";
+            ss << value_to_string_repr_visited(obj[i].first, ancestors) << ": "
+               << value_to_string_repr_visited(obj[i].second, ancestors);
+        }
+        ss << "}";
+        ancestors.pop_back();
+        return ss.str();
+    }
+    return val->as_repr();
+}
+
+std::string value_to_string_repr(const value& val) {
+    std::vector<const value_t*> ancestors;
+    return value_to_string_repr_visited(val, ancestors);
 }
 
 } // namespace jinja

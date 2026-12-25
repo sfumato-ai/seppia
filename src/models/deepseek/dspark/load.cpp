@@ -4,6 +4,7 @@
 #include "core/checkpoint.h"
 #include "core/convert.h"
 #include "core/cuda_check.h"
+#include "core/parse.h"
 #include "core/perf.h"
 #include "kernels/attn/mla.h"
 #include "kernels/blas/blas.h"
@@ -135,7 +136,7 @@ std::vector<int32_t> load_expert_profile(const std::filesystem::path& path, int 
     std::vector<int32_t> ids;
     const auto trimmed_pos = text.find_first_not_of(" \t\r\n");
     if (trimmed_pos != std::string::npos && (text[trimmed_pos] == '[' || text[trimmed_pos] == '{')) {
-        auto j = nlohmann::json::parse(text);
+        auto j = parse::json_checked<nlohmann::json>(text);
         const auto& arr = j.is_object() && j.contains("experts") ? j.at("experts") : j;
         if (!arr.is_array()) {
             throw std::invalid_argument("deepseek::load_expert_profile: expected JSON array");

@@ -189,7 +189,7 @@ void Config::validate() const {
 }
 
 Config parse_config_json(std::string_view json_text) {
-    const nlohmann::json j = nlohmann::json::parse(json_text.begin(), json_text.end());
+    const nlohmann::json j = parse::json_checked<nlohmann::json>(json_text);
     Config cfg{};
     cfg.hidden_size = j.at("hidden_size").get<int>();
     cfg.intermediate_size = j.at("intermediate_size").get<int>();
@@ -669,7 +669,8 @@ bool is_dflash2_checkpoint(const std::filesystem::path& path) {
             const auto arch = gf.kv_string("general.architecture");
             return arch.has_value() && *arch == "dflash";
         }
-        const nlohmann::json j = nlohmann::json::parse(os::read_text(*resolved / "config.json"));
+        const nlohmann::json j =
+            parse::json_checked<nlohmann::json>(os::read_text(*resolved / "config.json"));
         if (j.contains("architectures") && j["architectures"].is_array()) {
             for (const auto& a : j["architectures"]) {
                 if (a.is_string() && is_dflash2_arch_name(a.get<std::string>())) return true;

@@ -43,10 +43,17 @@ inline std::string_view presented_admin_key(std::string_view x_admin_key,
 }
 
 inline bool is_loopback_host(std::string_view host) noexcept {
-    const std::string_view trimmed = parse::trim_ascii(host);
+    std::string_view trimmed = parse::trim_ascii(host);
     if (trimmed.empty()) return false;
-    if (parse::iequals_ascii(trimmed, "localhost") || trimmed == "::1" || trimmed == "[::1]") {
+    if (trimmed.size() >= 2 && trimmed.front() == '[' && trimmed.back() == ']') {
+        trimmed = trimmed.substr(1, trimmed.size() - 2);
+    }
+    if (parse::iequals_ascii(trimmed, "localhost") || trimmed == "::1" ||
+        trimmed == "0:0:0:0:0:0:0:1") {
         return true;
+    }
+    if (parse::starts_with_icase(trimmed, "::ffff:")) {
+        trimmed = trimmed.substr(7);
     }
     int octets = 0;
     std::size_t pos = 0;
@@ -162,7 +169,8 @@ inline bool is_same_origin_or_absent(std::string_view origin_hdr,
 }
 
 inline bool public_route_needs_key(std::string_view path) noexcept {
-    return path.starts_with("/v1/") || path == "/metrics";
+    return path.starts_with("/v1/") || path == "/models" || path.starts_with("/models/") ||
+           path == "/metrics";
 }
 
 inline bool is_admin_route(std::string_view path) noexcept {

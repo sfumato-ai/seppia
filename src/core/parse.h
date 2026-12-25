@@ -303,4 +303,19 @@ inline std::string format_gib(std::size_t bytes_value) {
 
 [[nodiscard]] bool check_json_depth(std::string_view raw, int max_depth = 64) noexcept;
 
+inline constexpr int k_default_json_max_depth = 64;
+inline constexpr std::size_t k_default_json_max_bytes = std::size_t{64} << 20;
+
+template <class JsonT>
+[[nodiscard]] JsonT json_checked(std::string_view raw, int max_depth = k_default_json_max_depth,
+                                 std::size_t max_bytes = k_default_json_max_bytes) {
+    if (max_bytes > 0 && raw.size() > max_bytes) {
+        throw std::runtime_error("JSON payload exceeds maximum size limit");
+    }
+    if (!check_json_depth(raw, max_depth)) {
+        throw std::runtime_error("JSON nesting depth exceeds maximum limit");
+    }
+    return JsonT::parse(raw);
+}
+
 }  // namespace seppia::parse

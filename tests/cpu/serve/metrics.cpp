@@ -1,6 +1,7 @@
 #include "core/perf.h"
 #include "engine/fake.h"
 #include "qwen4_chat_fixture.h"
+#include "serve/auth.h"
 #include "serve/http.h"
 #include "serve/metrics.h"
 #include "serve/router.h"
@@ -22,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -34,11 +36,22 @@ void validate_prometheus_004(const std::string& body) {
     std::istringstream iss(body);
     std::string line;
     int metric_lines = 0;
+    std::unordered_set<std::string> closed_families;
+    std::string active_family;
     while (std::getline(iss, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
         if (line[0] == '#') {
             SEPPIA_TEST_CHECK(line.starts_with("# HELP ") || line.starts_with("# TYPE "));
+            const std::size_t name_start = 7;
+            const std::size_t name_end = line.find(' ', name_start);
+            SEPPIA_TEST_CHECK(name_end != std::string::npos);
+            const std::string family = line.substr(name_start, name_end - name_start);
+            SEPPIA_TEST_CHECK(!closed_families.contains(family));
+            if (!active_family.empty() && active_family != family) {
+                closed_families.insert(active_family);
+            }
+            active_family = family;
             continue;
         }
         const std::size_t sp = line.rfind(' ');
@@ -51,6 +64,17 @@ void validate_prometheus_004(const std::string& body) {
         SEPPIA_TEST_CHECK(!val_sv.empty());
         SEPPIA_TEST_CHECK(val_sv.find("nan") == std::string_view::npos);
         SEPPIA_TEST_CHECK(val_sv.find("NaN") == std::string_view::npos);
+        const std::size_t brace = name_and_labels.find('{');
+        const std::string_view sample_name =
+            brace == std::string_view::npos ? name_and_labels : name_and_labels.substr(0, brace);
+        if (!active_family.empty()) {
+            const bool matches_family =
+                sample_name == active_family ||
+                sample_name == active_family + "_bucket" ||
+                sample_name == active_family + "_sum" ||
+                sample_name == active_family + "_count";
+            SEPPIA_TEST_CHECK(matches_family);
+        }
         ++metric_lines;
     }
     SEPPIA_TEST_CHECK(metric_lines > 10);
@@ -378,8 +402,7 @@ void test_cached_tokens_billing_tiers_and_perf_scope() {
         const auto r1 = test::post_json(cli, "/v1/chat/completions", test::chat_req("billing-m", long_msg), 200);
         SEPPIA_TEST_EQ(r1.at("usage").at("prompt_tokens").get<int>(), p0);
         SEPPIA_TEST_EQ(r1.at("usage").at("prompt_tokens_details").at("cached_tokens").get<int>(), 8);
-        SEPPIA_TEST_EQ(r1.at("timings").at("cache_n").get<int>(), 8);
-        SEPPIA_TEST_EQ(r1.at("timings").at("prompt_n").get<int>(), p0 - 8);
+        SEPPIA_TEST_CHECK(!r1.contains("timings"));
 
         const auto r2 = test::post_json(
             cli, "/v1/messages",
@@ -897,6 +920,46 @@ void test_issue567_prometheus_and_v1_stats() {
     server.stop();
 }
 
+void test_f4e_prometheus_contiguity_escaping_and_auth() {
+    serve::Metrics m;
+    m.register_model("alpha");
+    m.register_model("beta");
+    m.record_tokens("alpha", 100, 40, 20, ReuseMode::extend, tier::Location::host_ram);
+    m.record_tokens("beta", 200, 50, 30, ReuseMode::checkpoint, tier::Location::host_ram);
+    m.record_spec("alpha", 16, 12, 3.25);
+    m.record_spec("beta", 8, 6, std::numeric_limits<double>::quiet_NaN());
+    m.record_preemptions("alpha", 2);
+    m.record_preemptions("beta", 1);
+    m.observe_ttft(1e12);
+    m.observe_ttft(1e12);
+
+    const std::string prom = m.render_prometheus(nullptr, {});
+    validate_prometheus_004(prom);
+
+    const std::string bad_label("a\rb\"\\c\nd" + std::string(1, '\0') + "e");
+    const std::string escaped = serve::Metrics::escape_label(bad_label);
+    SEPPIA_TEST_CHECK(escaped.find('\r') == std::string::npos);
+    SEPPIA_TEST_CHECK(escaped.find('\0') == std::string::npos);
+    SEPPIA_TEST_CHECK(escaped.find('\n') == std::string::npos);
+    SEPPIA_TEST_CHECK(escaped.find("\\\"") != std::string::npos);
+    SEPPIA_TEST_CHECK(escaped.find("\\\\") != std::string::npos);
+    SEPPIA_TEST_CHECK(escaped.find("\\n") != std::string::npos);
+
+    SEPPIA_TEST_CHECK(serve::public_route_needs_key("/models"));
+    SEPPIA_TEST_CHECK(serve::public_route_needs_key("/models/qwen"));
+    SEPPIA_TEST_CHECK(serve::public_route_needs_key("/v1/models"));
+    SEPPIA_TEST_CHECK(!serve::public_route_needs_key("/health"));
+    SEPPIA_TEST_CHECK(!serve::public_route_needs_key("/ready"));
+
+    SEPPIA_TEST_CHECK(serve::is_loopback_host("127.0.0.1"));
+    SEPPIA_TEST_CHECK(serve::is_loopback_host("::1"));
+    SEPPIA_TEST_CHECK(serve::is_loopback_host("::ffff:127.0.0.1"));
+    SEPPIA_TEST_CHECK(serve::is_loopback_host("::ffff:127.1.2.3"));
+    SEPPIA_TEST_CHECK(serve::is_loopback_host("0:0:0:0:0:0:0:1"));
+    SEPPIA_TEST_CHECK(!serve::is_loopback_host("::ffff:10.0.0.1"));
+    SEPPIA_TEST_CHECK(!serve::is_loopback_host("0.0.0.0"));
+}
+
 }  // namespace
 
 int main() {
@@ -907,5 +970,6 @@ int main() {
         test_live_inflight_gauges_mid_stream();
         test_wave_r4_rejection_metrics_spec_draft_tokens_and_slow_loris();
         test_issue567_prometheus_and_v1_stats();
+        test_f4e_prometheus_contiguity_escaping_and_auth();
     });
 }
