@@ -1,0 +1,29 @@
+# User-level systemd unit for the seppia OpenAI-compatible inference server.
+#
+# Build and install first (the native preset auto-detects your GPU and CPU):
+#   cmake --preset native && cmake --build --preset native
+#   cmake --install build/native --prefix ~/.local
+#
+# Then install this unit (no root required):
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/systemd/seppia.service ~/.config/systemd/user/
+#   $EDITOR ~/.config/systemd/user/seppia.service   # point ExecStart at your model
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now seppia
+#   journalctl --user -u seppia -f
+#
+# Full flag reference: docs/CLI.md (seppia serve).
+[Unit]
+Description=Seppia LLM inference server (OpenAI-compatible API)
+Documentation=https://github.com/sfumato-ai/seppia/blob/main/docs/CLI.md
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/seppia serve nvidia/Qwen4-35B-A3B-NVFP4 --vram-budget auto --port 8003
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target

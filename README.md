@@ -204,6 +204,13 @@ git clone https://github.com/sfumato-ai/seppia.git && cd seppia
 cmake --preset sm89 && cmake --build --preset sm89 -j   # presets: sm86, sm89, sm120, dev
 cmake --workflow --preset cpu-tests
 ```
+Native Linux build (auto-detects your GPU architecture, compiles with `-march=native`, LTO, then installs a stripped single-arch binary):
+```bash
+cmake --preset native && cmake --build --preset native -j
+cmake --install build/native --prefix ~/.local   # -> ~/.local/bin/seppia
+```
+Windows: `cmake --preset native-win` (auto GPU-arch detection, `/arch:AVX2`, LTO) or `custom-win` for an explicit `/arch` target; run both from a Developer Command Prompt. For a custom CPU target on Linux, configure with `-DSEPPIA_ENABLE_LEGACY_ARCH=OFF -DSEPPIA_CPU_ARCH=<target>` (add `-DSEPPIA_CPU_TUNE=<target>`, `-DSEPPIA_LTO_MODE=auto|off|thin|full`).
+A ready-to-edit user-level systemd unit ships at [deploy/systemd/seppia.service](deploy/systemd/seppia.service).
 Docs: [CLI](docs/CLI.md) · [Design](DESIGN.md) · [Modules](docs/MODULES.md) · [SealKV](docs/sealkv.md) · [Perf](docs/PERF_ENGINEERING.md) · [Style](docs/CODING_STYLE.md)
 
 ## License
