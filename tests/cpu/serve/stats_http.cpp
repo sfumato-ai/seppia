@@ -308,21 +308,23 @@ void test_queue_full_503() {
             c1.set_read_timeout(5, 0);
             (void)post_raw(c1, "/v1/chat/completions", payload, 200);
         } catch (...) {
-            first_err = std::current_exception();
             {
                 std::lock_guard lk(mu);
+                first_err = std::current_exception();
                 started = true;
             }
             cv.notify_all();
         }
     });
+    std::exception_ptr early_err;
     {
         std::unique_lock lk(mu);
         cv.wait(lk, [&] { return started; });
+        early_err = first_err;
     }
-    if (first_err) {
+    if (early_err) {
         first.join();
-        std::rethrow_exception(first_err);
+        std::rethrow_exception(early_err);
     }
     const auto r2 = post_raw(ts.cli, "/v1/chat/completions", payload, 503);
     SEPPIA_TEST_EQ(r2.get_header_value("Retry-After"), std::string("1"));
