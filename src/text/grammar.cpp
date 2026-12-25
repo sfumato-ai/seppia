@@ -2337,7 +2337,8 @@ class RecipientThinkingBudgetConstraint final : public TokenConstraint {
                     force_pos_ = 0;
                     if (hit_loop && !is_loop_cut_noted_) {
                         is_loop_cut_noted_ = true;
-                        perf::state().note("thinking_loop_cut");
+                        perf::state().note("thinking_loop_cut",
+                                           "repeated recipient thinking n-gram forced close");
                     }
                     if (max_new_tokens_ > 0 &&
                         static_cast<int>(active_force_sequence().size()) >
