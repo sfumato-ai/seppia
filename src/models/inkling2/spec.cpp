@@ -1016,16 +1016,16 @@ SpecStats Inkling2Runtime::run_spec_decode(
                 take_pending_forced_tokens(constraint, anchor, rem_gen, rem_ctx, stop_ids);
             if (!pf.emitted.empty()) {
                 const int n_f = static_cast<int>(pf.emitted.size());
-                std::span<const int32_t> pages0{};
+                std::vector<int32_t> pages_copy;
                 if (state_->batch_pool_initialized && !state_->host_slot_pages.empty()) {
-                    pages0 = state_->host_slot_pages[0];
+                    pages_copy = state_->host_slot_pages[0];
                 }
                 (void)prefill(PrefillRequest{.tokens = pf.feed,
                                              .start_pos = pos,
                                              .record_taps = drafter.has_taps(),
                                              .cancel = cancel,
                                              .slot_id = 0,
-                                             .page_ids = pages0,
+                                             .page_ids = pages_copy,
                                              .total_seq_tokens = pos + n_f,
                                              .wants_logits = false},
                               &drafter);

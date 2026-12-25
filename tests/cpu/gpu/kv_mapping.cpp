@@ -117,9 +117,9 @@ void test_growth_and_pool_boundaries() {
     for (const auto gran : {0u, 256u, 65536u, 2097152u, 16777216u}) {
         dev.vmm_granularity_bytes = gran;
         for (const std::size_t layers : {1u, 3u, 40u}) {
-            for (const auto strides : {std::array<std::size_t, 4>{127, 17, 0, 0},
-                                       std::array<std::size_t, 4>{65535, 32768, 128, 4097},
-                                       std::array<std::size_t, 4>{196609, 131071, 4095, 0}}) {
+            for (const auto& strides : {std::array<std::size_t, 4>{127, 17, 0, 0},
+                                        std::array<std::size_t, 4>{65535, 32768, 128, 4097},
+                                        std::array<std::size_t, 4>{196609, 131071, 4095, 0}}) {
                 layout = gpu::KvFormatFootprint::layered(
                     16, layers, strides[0], strides[1], strides[2], strides[3]);
                 const auto logical = layers *

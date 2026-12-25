@@ -3071,7 +3071,7 @@ void test_drafter_candidate_boundaries() {
 
 void test_runtime_vram_floor() {
     for (std::size_t budget : {0u, 1024u}) {
-        for (const auto reserve : std::array<std::optional<std::size_t>, 3>{std::nullopt, 0, 256}) {
+        for (const auto& reserve : std::array<std::optional<std::size_t>, 3>{std::nullopt, 0, 256}) {
             MemoryPlanResult selected{};
             selected.resolved.options.vram_budget_bytes = budget;
             selected.resolved.options.vram_reserve_bytes = reserve;

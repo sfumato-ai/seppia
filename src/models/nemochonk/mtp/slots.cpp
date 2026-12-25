@@ -87,7 +87,8 @@ void MtpDrafter::init_slots(int neural_slots, int suffix_slots, Stream stream) {
         cuda::available_vram_above_floor(-1, rt_.runtime_cfg().vram_floor_bytes);
     const std::size_t usable =
         live_usable + (slot_pool_.initialized() ? slot_pool_.pool_bytes() : std::size_t{0});
-    const MtpSlotPoolSpec spec = make_pool_spec(std::max(max_ctx_, 64), usable, target);
+    MtpSlotPoolSpec spec = make_pool_spec(std::max(max_ctx_, 64), usable, target);
+    spec.min_slots = target;
     slot_pool_.init(spec, target, usable, stream);
     slots_initialized_ = true;
     max_ctx_ = spec.slot0_ctx_tokens;

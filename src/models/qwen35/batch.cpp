@@ -860,32 +860,42 @@ SpecStats Qwen35Runtime::run_spec_decode(
             const int take = std::min({static_cast<int>(constraint->pending_forced_tokens().size()),
                                        remaining_gen_tokens, remaining_ctx_tokens});
             if (take > 0) {
-                if (hook != nullptr && hook->before_round && take > max_wide_rows &&
-                    !hook->before_round(round_pos, take)) {
+                const PendingForcedStep pf = take_pending_forced_tokens(
+                    constraint, anchor, remaining_gen_tokens, remaining_ctx_tokens, stop_ids);
+                const int forced_tokens = static_cast<int>(pf.emitted.size());
+                const bool sample_post = !pf.hit_stop && forced_tokens < remaining_gen_tokens &&
+                                         (round_pos + forced_tokens) < state_->max_ctx;
+                const int prefill_rows = sample_post ? (forced_tokens + 1) : forced_tokens;
+                if (hook != nullptr && hook->before_round && prefill_rows > max_wide_rows &&
+                    !hook->before_round(round_pos, prefill_rows)) {
                     stats.drafter_synced = false;
                     stats.finish = FinishReason::cancelled;
                     break;
                 }
                 flush_pending_gdn_if_needed(stream);
-                const PendingForcedStep pf = take_pending_forced_tokens(
-                    constraint, anchor, remaining_gen_tokens, remaining_ctx_tokens, stop_ids);
-                const int forced_tokens = static_cast<int>(pf.emitted.size());
                 if (hook == nullptr || !hook->before_round) {
-                    ensure_unpaged_kv_pages(round_pos + forced_tokens);
+                    ensure_unpaged_kv_pages(round_pos + prefill_rows);
                 }
-                std::span<const int32_t> pages0{};
+                std::vector<int32_t> pages_copy;
                 if (state_->batch_pool_initialized && !state_->host_block_tables.empty()) {
-                    pages0 = state_->host_block_tables[0];
+                    pages_copy = state_->host_block_tables[0];
+                }
+                std::vector<int32_t> prefill_toks;
+                if (sample_post) {
+                    prefill_toks.reserve(static_cast<std::size_t>(forced_tokens + 1));
+                    prefill_toks.push_back(anchor);
+                    prefill_toks.insert(prefill_toks.end(), pf.emitted.begin(), pf.emitted.end());
                 }
                 const PrefillResult pr = prefill(
-                    PrefillRequest{.tokens = pf.feed,
+                    PrefillRequest{.tokens = sample_post ? std::span<const int32_t>(prefill_toks)
+                                                         : std::span<const int32_t>(pf.feed),
                                    .start_pos = round_pos,
                                    .record_taps = need_taps,
                                    .cancel = cancel,
                                    .slot_id = 0,
-                                   .page_ids = pages0,
-                                   .total_seq_tokens = round_pos + forced_tokens,
-                                   .wants_logits = false},
+                                   .page_ids = pages_copy,
+                                   .total_seq_tokens = round_pos + prefill_rows,
+                                   .wants_logits = sample_post},
                     &drafter);
                 if (pr.cancelled) {
                     stats.drafter_synced = false;
@@ -893,28 +903,59 @@ SpecStats Qwen35Runtime::run_spec_decode(
                     break;
                 }
                 state_->sampler.commit_slot_tokens(0, pf.emitted, stream);
-                pos = round_pos + forced_tokens;
-                anchor = pf.emitted.back();
-                stats.generated_tokens += forced_tokens;
+                if (!sample_post) {
+                    pos = round_pos + forced_tokens;
+                    anchor = pf.emitted.back();
+                    stats.generated_tokens += forced_tokens;
+                    ++stats.rounds;
+                    const bool hit_len_f = stats.generated_tokens >= max_new_tokens;
+                    const bool hit_ctx_f = pos >= state_->max_ctx;
+                    const bool hit_cancel_f =
+                        cancel.is_requested() || (on_tokens && !on_tokens(pf.emitted));
+                    stats.drafter_synced = !hit_cancel_f;
+                    stats.finish =
+                        finish_reason_of(hit_cancel_f, pf.hit_stop, hit_len_f, hit_ctx_f);
+                    break;
+                }
+
+                const bool mask_post =
+                    constraint != nullptr && constraint->is_active() &&
+                    constraint->fill_bitmask(state_->host_spec_bitmask.data(), bm_words);
+                const SlotSampling ss_post =
+                    make_slot_sampling(sampling, seed, rng_counter++, has_mods, mask_post);
+                const SlotSampleResult post_res = state_->sampler.sample_single_logits(
+                    0, pr.last_logits_dev, model_.vocab_size, ss_post,
+                    mask_post ? state_->host_spec_bitmask.data() : nullptr, bm_stride, stream);
+                const int32_t post_tok = post_res.token_id;
+                validate_sampled_token(post_tok, model_.vocab_size);
+                if (constraint != nullptr) {
+                    constraint->accept(post_tok);
+                    constraint->commit();
+                }
+
+                std::vector<int32_t> emitted;
+                emitted.reserve(static_cast<std::size_t>(forced_tokens + 1));
+                emitted.insert(emitted.end(), pf.emitted.begin(), pf.emitted.end());
+                emitted.push_back(post_tok);
+
+                pos = round_pos + forced_tokens + 1;
+                anchor = post_tok;
+                stats.generated_tokens += forced_tokens + 1;
                 ++stats.rounds;
-                if (on_tokens && !on_tokens(pf.emitted)) {
-                    stats.drafter_synced = false;
-                    stats.finish = FinishReason::cancelled;
+                const bool hit_stop_post = is_stop_token(post_tok, stop_ids);
+                const bool hit_len_post = stats.generated_tokens >= max_new_tokens;
+                const bool hit_ctx_post = pos >= state_->max_ctx;
+                const bool pre_cancel_post = cancel.is_requested();
+                if (pre_cancel_post || hit_stop_post || hit_len_post || hit_ctx_post) {
+                    const bool hit_cancel_post =
+                        pre_cancel_post || (on_tokens && !on_tokens(emitted));
+                    stats.drafter_synced = !hit_cancel_post;
+                    stats.finish = finish_reason_of(hit_cancel_post, hit_stop_post, hit_len_post,
+                                                    hit_ctx_post);
                     break;
                 }
-                if (pf.hit_stop) {
-                    stats.finish = FinishReason::stop;
-                    break;
-                }
-                if (stats.generated_tokens >= max_new_tokens) {
-                    stats.finish = FinishReason::length;
-                    break;
-                }
-                if (pos >= state_->max_ctx) {
-                    stats.finish = FinishReason::ctx_limit;
-                    break;
-                }
-                if (hook != nullptr && hook->after_round && !hook->after_round(pos, pf.emitted)) {
+                if ((on_tokens && !on_tokens(emitted)) ||
+                    (hook != nullptr && hook->after_round && !hook->after_round(pos, emitted))) {
                     stats.drafter_synced = false;
                     stats.finish = FinishReason::cancelled;
                     break;

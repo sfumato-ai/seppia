@@ -1143,7 +1143,23 @@ void test_init_runtime_pool_single_shot_no_poison() {
     SEPPIA_TEST_THROWS(plan::bind_pool(poisoned, &drafter, pool), std::logic_error);
     SEPPIA_TEST_EQ(poisoned.init_batch_pool_calls, 1);
     runtime.grow_kv_pages(pool.initial_kv_pages + 1);
-    SEPPIA_TEST_THROWS(plan::validate_bound_pool(runtime, &drafter, pool), std::logic_error);
+    {
+        bool threw = false;
+        try {
+            plan::validate_bound_pool(runtime, &drafter, pool);
+        } catch (const std::logic_error& e) {
+            threw = true;
+            const std::string msg(e.what());
+            SEPPIA_TEST_CHECK(msg.find("bound capacity differs from selected pool") !=
+                              std::string::npos);
+            SEPPIA_TEST_CHECK(
+                msg.find("mapped_kv=" + std::to_string(pool.initial_kv_pages + 1) + "/" +
+                         std::to_string(pool.initial_kv_pages)) != std::string::npos);
+            SEPPIA_TEST_CHECK(msg.find("verify_rows=") != std::string::npos);
+            SEPPIA_TEST_CHECK(msg.find("neural=") != std::string::npos);
+        }
+        SEPPIA_TEST_CHECK(threw);
+    }
 }
 
 void test_loop_sequential_shared_prefix_solo_and_paged_spec() {
@@ -4938,7 +4954,7 @@ void test_loop_restore_boundaries() {
     constexpr auto k_chunk_bytes = RestoreProbe::k_chunk_bytes;
     SlabAndDiskStore restarted(2 * k_chunk_bytes, nullptr);
     check_restore(restarted, {RestoreEvent::complete, k_chunk_bytes, true, &restarted});
-    for (const auto scenario : {
+    for (const auto& scenario : {
              RestoreCase{RestoreEvent::complete, k_chunk_bytes},
              RestoreCase{RestoreEvent::complete, k_chunk_bytes + 1},
              RestoreCase{RestoreEvent::pressure, k_chunk_bytes - 1},

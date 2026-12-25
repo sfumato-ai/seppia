@@ -250,7 +250,8 @@ void MtpDrafter::allocate_kv_pool(int slot0_ctx, int slot_count, Stream stream) 
         cuda::available_vram_above_floor(-1, rt_.cfg_.vram_floor_bytes);
     const std::size_t usable =
         slot_pool_.initialized() ? (live_usable + slot_pool_.pool_bytes()) : live_usable;
-    const MtpSlotPoolSpec spec = make_pool_spec(slot0_ctx, usable, clamped_slots);
+    MtpSlotPoolSpec spec = make_pool_spec(slot0_ctx, usable, clamped_slots);
+    spec.min_slots = clamped_slots;
     if (spec.slot0_ctx_tokens < math::align_up(std::max(slot0_ctx, 16), spec.kv_page_tokens)) {
         perf::state().note("mtp_ctx_vram_clamped",
                            "qwen4::mtp: clamped MTP KV ring to available VRAM headroom");

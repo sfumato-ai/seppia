@@ -1642,6 +1642,32 @@ void test_mtp_ring_ctx_and_slot_caps_pro6000_geometry() {
                     }
                 }
             }
+
+            const std::size_t tight_post_bind_vram = std::size_t{64} << 20;
+            constexpr int k_bound_neural_slots = 32;
+            const models::MtpRingSizing tight_ring = models::plan_mtp_ring_ctx(
+                131072, 64, k_page_tokens, page_bytes, tight_post_bind_vram, k_pro6000_vram,
+                k_bound_neural_slots - 1, pending_h_bytes, sizeof(int32_t));
+            const nc::KvLayerBytes kb0 =
+                nc::single_layer_kv_bytes(fmt, tight_ring.slot0_ctx_tokens, cfg);
+            const nc::KvLayerBytes kbe =
+                nc::single_layer_kv_bytes(fmt, tight_ring.extra_slot_ctx_tokens, cfg);
+            models::MtpSlotPoolSpec bound_spec{};
+            bound_spec.max_slots = models::k_mtp_max_neural_slots;
+            bound_spec.min_slots = k_bound_neural_slots;
+            bound_spec.slot0_ctx_tokens = tight_ring.slot0_ctx_tokens;
+            bound_spec.extra_slot_ctx_tokens = tight_ring.extra_slot_ctx_tokens;
+            bound_spec.slot0_planes = {kb0.k, kb0.v, kb0.aux, kb0.pool};
+            bound_spec.extra_planes = {kbe.k, kbe.v, kbe.aux, kbe.pool};
+            bound_spec.pending_h_bytes = pending_h_bytes;
+            bound_spec.extra_vram_budget_bytes = tight_ring.extra_vram_budget_bytes;
+            bound_spec.paged_kv = true;
+            bound_spec.kv_page_tokens = k_page_tokens;
+            int bound_planned = 0;
+            const draft::SlotCaps bound_caps = models::plan_mtp_slot_caps(
+                bound_spec, k_bound_neural_slots, tight_post_bind_vram, bound_planned);
+            SEPPIA_TEST_EQ(bound_planned, k_bound_neural_slots);
+            SEPPIA_TEST_EQ(bound_caps.max_neural_slots, k_bound_neural_slots);
         }
     }
 }
