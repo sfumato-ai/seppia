@@ -1784,10 +1784,6 @@ constexpr int gqa_paged_max_splits(int max_rows) noexcept {
     return max_rows > 0 ? k_gqa_paged_det_splits : 1;
 }
 
-constexpr int pick_paged_splits(int max_rows) noexcept {
-    return gqa_paged_max_splits(max_rows);
-}
-
 template <int HeadDim>
 void run_gqa_decode_paged_hd(const GqaDecodePaged& a, bool use_dense_slot, int m_groups, int splits,
                              float scale_log2e, float* partials, cudaStream_t cu_stream,
@@ -1922,7 +1918,7 @@ bool gqa_decode_paged(const GqaDecodePaged& args, Stream stream) {
     const bool use_dense_slot = !kv::is_sealed(a.format) && plan.use_dense_slot;
     const int splits = (a.scratch != nullptr &&
                         a.scratch_bytes >= gqa_decode_paged_scratch_bytes(a.max_rows, a.shape))
-                           ? pick_paged_splits(a.max_rows)
+                           ? gqa_paged_max_splits(a.max_rows)
                            : 1;
     auto cu_stream = static_cast<cudaStream_t>(stream);
     const bool use_pdl = pdl_device_enabled();

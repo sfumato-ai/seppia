@@ -364,8 +364,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         .has_pruned = state_->pruned_unembed.ready,
         .has_s8tc_q6k = kernels::dense::supports_s8tc_q6k_topk(
             weights_->lm_head, k_max_decode_m, tree_top_k),
-        .has_exl3_topk = kernels::dense::exl3_supports_gemv_topk(
-            weights_->lm_head, 1, tree_top_k),
+        .has_exl3_topk = (tree_top_k == 1) && supports_exl3_greedy,
     };
     const bool tree_kv_ok = is_supported_kv_format(state_->kv_fmt);
     const bool tree_ple_ok = !state_->has_ple || ple_uva || static_cast<bool>(state_->ple_copy_stream);

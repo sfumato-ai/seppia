@@ -2825,60 +2825,6 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         const bool fused_nvfp4_hc_write =
             fused_nvfp4_combine && next_norm_w == nullptr && cvec_dir == nullptr &&
             hc_count == k_hc_count && shared_out.cols == hidden && shared_gate.cols == 1;
-        auto run_decode_chunked_with_lora = [&](nn::Tensor<const __nv_bfloat16> x_in,
-                                              const int32_t* phys_idx, const int32_t* logical_idx,
-                                              const float* wts_in, float* out_f32) {
-            if (!has_expert_lora || phys_idx == logical_idx) {
-                moe.decode_chunked(c, x_in, phys_idx, wts_in, out_f32, mws);
-                return;
-            }
-            const auto& lora = lw.moe.expert_lora;
-            const bool has_lora_up = lora.has_up();
-            const bool has_lora_down = lora.has_down();
-            const int step = kernels::moe::decode_chunk_limit(
-                lw.moe.experts, shape, false, false, has_lora_up, has_lora_down);
-            for (int r0 = 0; r0 < x_in.rows; r0 += step) {
-                auto sc = c.scope();
-                const int chunk = std::min(step, x_in.rows - r0);
-                auto act = c.alloc<__nv_bfloat16>(chunk * shape.top_k, shape.inter);
-                nn::Tensor<float2> delta_gu{};
-                nn::Tensor<float> z_up{};
-                if (has_lora_up) {
-                    delta_gu = c.alloc<float2>(chunk * shape.top_k, shape.inter);
-                    z_up = c.alloc<float>(chunk * shape.top_k, lora.max_up_rank());
-                }
-                nn::Tensor<float> z_down{};
-                nn::Tensor<float> z_sum{};
-                if (has_lora_down) {
-                    const int r_down = lora.max_down_rank();
-                    z_down = c.alloc<float>(chunk * shape.top_k, r_down);
-                    z_sum = c.alloc<float>(chunk, r_down);
-                }
-                const std::size_t x_off =
-                    static_cast<std::size_t>(r0) * static_cast<std::size_t>(x_in.cols);
-                const std::size_t pair_off =
-                    static_cast<std::size_t>(r0) * static_cast<std::size_t>(shape.top_k);
-                const std::size_t out_off =
-                    static_cast<std::size_t>(r0) * static_cast<std::size_t>(shape.hidden);
-                const auto* x_c = reinterpret_cast<const uint16_t*>(x_in.data + x_off);
-                auto* act_u16 = reinterpret_cast<uint16_t*>(act.data);
-                if (has_lora_up) {
-                    kernels::moe::lora_gate_up_decode(x_c, chunk, logical_idx + pair_off, lora,
-                                                      delta_gu.data, z_up.data, shape, c.stream);
-                }
-                kernels::moe::up(x_c, chunk, phys_idx + pair_off, lw.moe.experts, act_u16, mpol,
-                                 c.stream, shape, has_lora_up ? delta_gu.data : nullptr, &mws);
-                kernels::moe::down(act_u16, chunk, phys_idx + pair_off, wts_in + pair_off,
-                                   lw.moe.experts, nullptr, nullptr, out_f32 + out_off, nullptr,
-                                   mws, mpol, c.stream, shape);
-                if (has_lora_down) {
-                    kernels::moe::lora_down_decode(act_u16, chunk, logical_idx + pair_off,
-                                                   wts_in + pair_off, lora, nullptr, nullptr,
-                                                   out_f32 + out_off, nullptr, nullptr, z_down.data,
-                                                   z_sum.data, shape, c.stream);
-                }
-            }
-        };
         if (spill_wave_decode) {
             for (int row0 = 0; row0 < tokens; row0 += k_spill_max_decode_rows) {
                 const int wave = spill_decode_wave_rows(tokens, row0);
@@ -2890,8 +2836,8 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                     lw.moe.spill_index, wave, top_idx.data + k_off, slot_idx.data + k_off,
                     x_u16 + x_off, c.stream, use_pdl, row0 == 0);
                 const nn::Tensor<const __nv_bfloat16> x_wave{x.data + x_off, wave, hidden};
-                run_decode_chunked_with_lora(x_wave, slot_idx.data + k_off, top_idx.data + k_off,
-                                             top_wts.data + k_off, moe_acc.data + x_off);
+                moe.decode_chunked(c, x_wave, slot_idx.data + k_off, top_wts.data + k_off,
+                                   moe_acc.data + x_off, mws, top_idx.data + k_off);
                 const bool is_last_wave = (row0 + wave >= tokens);
                 weights_->spill_moe->record_layer_merge(
                     lw.moe.spill_index, wave, top_idx.data + k_off, top_wts.data + k_off,
@@ -2935,7 +2881,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, mws, mpol, c.stream, shape,
                 nullptr);
         } else {
-            run_decode_chunked_with_lora(x, exec_idx, top_idx.data, top_wts.data, moe_acc.data);
+            moe.decode_chunked(c, x, exec_idx, top_wts.data, moe_acc.data, mws, top_idx.data);
             if (use_spill_moe) {
                 weights_->spill_moe->record_layer_merge(lw.moe.spill_index, tokens, top_idx.data,
                                                         top_wts.data, moe_acc.data, false, nullptr,
@@ -3386,9 +3332,7 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
                     .has_pruned =
                         c.is_measuring() ? can_use_pruned_unembed() : state_->pruned_unembed.ready,
                     .has_s8tc_q6k =
-                        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, rows, top_k),
-                    .has_exl3_topk =
-                        kernels::dense::exl3_supports_gemv_topk(weights_->lm_head, 1, top_k)}) ==
+                        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, rows, top_k)}) ==
                models::HeadPath::s8tc_q6k_topk;
     };
     const auto use_exl3_head = [&](int top_k) noexcept -> bool {

@@ -584,18 +584,6 @@ __device__ __forceinline__ void stage_tc_coop_kv_cta(
     }
 }
 
-__device__ __forceinline__ int gqa_coop_eff_splits(int splits, int ctx_len, int64_t p0,
-                                                   int top_blocks, int compress_ratio,
-                                                   bool has_sparse, bool is_tree, int window = 0) {
-    const int n_pool_blocks = (is_tree ? static_cast<int>(p0) : ctx_len) / compress_ratio;
-    const bool is_sparse = (has_sparse && top_blocks > 0 && n_pool_blocks > top_blocks);
-    const int tail_len = ctx_len - n_pool_blocks * compress_ratio;
-    const int dense_slots = (window > 0 && ctx_len > window) ? window : ctx_len;
-    const int total_slots = is_sparse ? (top_blocks * compress_ratio + tail_len) : dense_slots;
-    const int n_tiles = (total_slots + k_tc_tile - 1) / k_tc_tile;
-    return (splits <= 1 || n_tiles <= 1) ? 1 : min(splits, n_tiles);
-}
-
 template <class Tag, bool IsV, int HeadDim = k_gqa_head_dim, bool HasResTable = false>
 __device__ __forceinline__ void issue_tc_dense_kv_async(
     uint16_t* dst, const void* __restrict__ cache, const void* __restrict__ win, int kv_heads,

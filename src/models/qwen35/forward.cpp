@@ -1019,61 +1019,6 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
         const float* moe_slots_f32 = nullptr;
         bool shared_ran = false;
 
-        auto run_decode_chunked_with_lora = [&](nn::Tensor<const __nv_bfloat16> x_in,
-                                              const int32_t* phys_idx, const int32_t* logical_idx,
-                                              const float* wts_in, float* out_f32) {
-            if (!has_expert_lora || phys_idx == logical_idx) {
-                moe.decode_chunked(c, x_in, phys_idx, wts_in, out_f32, mws);
-                return;
-            }
-            const auto& lora = mw.expert_lora;
-            const bool has_lora_up = lora.has_up();
-            const bool has_lora_down = lora.has_down();
-            const int step = kernels::moe::decode_chunk_limit(
-                mw.experts, shape, false, false, has_lora_up, has_lora_down);
-            for (int r0 = 0; r0 < x_in.rows; r0 += step) {
-                auto chunk_sc = c.scope();
-                const int chunk = std::min(step, x_in.rows - r0);
-                auto act = c.alloc<__nv_bfloat16>(chunk * shape.top_k, shape.inter);
-                nn::Tensor<float2> delta_gu{};
-                nn::Tensor<float> z_up{};
-                if (has_lora_up) {
-                    delta_gu = c.alloc<float2>(chunk * shape.top_k, shape.inter);
-                    z_up = c.alloc<float>(chunk * shape.top_k, lora.max_up_rank());
-                }
-                nn::Tensor<float> z_down{};
-                nn::Tensor<float> z_sum{};
-                if (has_lora_down) {
-                    const int r_down = lora.max_down_rank();
-                    z_down = c.alloc<float>(chunk * shape.top_k, r_down);
-                    z_sum = c.alloc<float>(chunk, r_down);
-                }
-                const std::size_t x_off =
-                    static_cast<std::size_t>(r0) * static_cast<std::size_t>(x_in.cols);
-                const std::size_t pair_off =
-                    static_cast<std::size_t>(r0) * static_cast<std::size_t>(shape.top_k);
-                const std::size_t out_off =
-                    static_cast<std::size_t>(r0) * static_cast<std::size_t>(shape.hidden);
-                const auto* x_c = reinterpret_cast<const uint16_t*>(x_in.data + x_off);
-                auto* act_u16 = reinterpret_cast<uint16_t*>(act.data);
-                if (has_lora_up) {
-                    kernels::moe::lora_gate_up_decode(x_c, chunk, logical_idx + pair_off, lora,
-                                                      delta_gu.data, z_up.data, shape, c.stream);
-                }
-                kernels::moe::up(x_c, chunk, phys_idx + pair_off, mw.experts, act_u16, mpol,
-                                 c.stream, shape, has_lora_up ? delta_gu.data : nullptr, &mws);
-                kernels::moe::down(act_u16, chunk, phys_idx + pair_off, wts_in + pair_off,
-                                   mw.experts, nullptr, nullptr, out_f32 + out_off, nullptr, mws,
-                                   mpol, c.stream, shape);
-                if (has_lora_down) {
-                    kernels::moe::lora_down_decode(act_u16, chunk, logical_idx + pair_off,
-                                                   wts_in + pair_off, lora, nullptr, nullptr,
-                                                   out_f32 + out_off, nullptr, nullptr, z_down.data,
-                                                   z_sum.data, shape, c.stream);
-                }
-            }
-        };
-
         if (spill_wave_decode) {
             const auto [next_ptr, next_bytes] = next_layer_dense_prefetch(*weights_, mw);
             for (int row0 = 0; row0 < tokens; row0 += k_spill_max_decode_rows) {
@@ -1089,8 +1034,8 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
                     launch_forked_shared();
                 }
                 const nn::Tensor<const __nv_bfloat16> x_wave{x.data + x_off, wave, hidden};
-                run_decode_chunked_with_lora(x_wave, slot_idx.data + k_off, top_idx.data + k_off,
-                                             top_wts.data + k_off, moe_acc.data + x_off);
+                moe.decode_chunked(c, x_wave, slot_idx.data + k_off, top_wts.data + k_off,
+                                   moe_acc.data + x_off, mws, top_idx.data + k_off);
                 if (row0 == 0 && !fork_shared) {
                     run_shared(c, piggyback_gate);
                     shared_ran = true;
@@ -1109,7 +1054,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
             moe_slots_f32 = kernels::moe::up_down_nvfp4_slots(
                 x_u16, tokens, exec_idx, top_wts.data, mw.experts, mws, mpol, c.stream, shape);
         } else {
-            run_decode_chunked_with_lora(x, exec_idx, top_idx.data, top_wts.data, moe_acc.data);
+            moe.decode_chunked(c, x, exec_idx, top_wts.data, moe_acc.data, mws, top_idx.data);
             if (use_spill_moe) {
                 if (!fork_shared) {
                     run_shared(c, piggyback_gate);

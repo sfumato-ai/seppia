@@ -664,7 +664,7 @@ kernels::moe::WorkspaceBytes MoE::workspace_bytes(int max_m,
 void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx, const float* wts,
                  const float* conv_w, float* conv_state, float* out_f32, float* conv_hist_f32,
                  const std::uint64_t* tree_mask, const kernels::moe::Workspace& ws,
-                 cudaEvent_t down_ready) const {
+                 cudaEvent_t down_ready, const std::int32_t* lora_idx) const {
     if ((experts.gate_up == weights::GateUpLayout::nongated) !=
         (shape.act == kernels::moe::MoeAct::squared_relu_tanh)) {
         throw std::invalid_argument("MoE::decode: gate_up layout and activation mismatch");
@@ -727,9 +727,10 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
     }
     if (!detail::bind_scratch(c, mws, wb)) return;
 
+    const std::int32_t* const l_idx = lora_idx != nullptr ? lora_idx : idx;
     const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x.data);
     if (has_lora_up) {
-        kernels::moe::lora_gate_up_decode(x_u16, x.rows, idx, *lora, delta_gu.data, z_up.data,
+        kernels::moe::lora_gate_up_decode(x_u16, x.rows, l_idx, *lora, delta_gu.data, z_up.data,
                                           shape, c.stream);
     }
     if (fused_s8tc) {
@@ -751,7 +752,7 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
             kernels::moe::down(act_u16, x.rows, idx, wts, experts, nullptr, nullptr, out_f32,
                                nullptr, mws, pol, c.stream, shape);
         }
-        kernels::moe::lora_down_decode(act_u16, x.rows, idx, wts, *lora, conv_w, conv_state,
+        kernels::moe::lora_down_decode(act_u16, x.rows, l_idx, wts, *lora, conv_w, conv_state,
                                        out_f32, conv_hist_f32, tree_mask, z_down.data, z_sum.data,
                                        shape, c.stream);
     } else if (tree_mask != nullptr) {
@@ -764,15 +765,15 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
 }
 
 void MoE::decode_chunked(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
-                         const float* wts, float* out_f32,
-                         const kernels::moe::Workspace& ws) const {
+                         const float* wts, float* out_f32, const kernels::moe::Workspace& ws,
+                         const std::int32_t* lora_idx) const {
     if (x.rows <= 0) return;
     const bool has_lora_up = (lora != nullptr && lora->has_up());
     const bool has_lora_down = (lora != nullptr && lora->has_down());
     const int step =
         kernels::moe::decode_chunk_limit(experts, shape, false, false, has_lora_up, has_lora_down);
     if (x.rows <= step) {
-        decode(c, x, idx, wts, nullptr, nullptr, out_f32, nullptr, nullptr, ws);
+        decode(c, x, idx, wts, nullptr, nullptr, out_f32, nullptr, nullptr, ws, nullptr, lora_idx);
         return;
     }
     for (int r0 = 0; r0 < x.rows; r0 += step) {
@@ -787,7 +788,8 @@ void MoE::decode_chunked(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32
             static_cast<std::size_t>(r0) * static_cast<std::size_t>(shape.hidden);
         decode(c, x_slice, idx != nullptr ? (idx + pair_off) : nullptr,
                wts != nullptr ? (wts + pair_off) : nullptr, nullptr, nullptr,
-               out_f32 != nullptr ? (out_f32 + out_off) : nullptr, nullptr, nullptr, ws);
+               out_f32 != nullptr ? (out_f32 + out_off) : nullptr, nullptr, nullptr, ws, nullptr,
+               lora_idx != nullptr ? (lora_idx + pair_off) : nullptr);
     }
 }
 
