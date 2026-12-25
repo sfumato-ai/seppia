@@ -4247,7 +4247,7 @@ void test_issue589_vision_dynamic_preserves_checkpoint_slot() {
         .use_drafter_placement_neural_cap = true,
     };
 
-    for (const auto [kv_fmt, ctx_tokens] : std::array<std::pair<kv::Format, int>, 2>{
+    for (const auto& [kv_fmt, ctx_tokens] : std::array<std::pair<kv::Format, int>, 2>{
              {{kv::Format::seal4, 524288}, {kv::Format::seal2, 1048576}}}) {
         gpu::PlanRequest req{};
         req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, ctx_tokens};
