@@ -258,7 +258,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast = true;
     }
-    if (skip_without_gpu()) return 0;
+    if (skip_without_gpu()) return seppia::test::k_skip_code;
     GpuContext ctx;
     VramScope vram;
     test_markov_conf_and_gumbel(ctx, fast);

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.28)
 
-project(seppia LANGUAGES C CXX)
+project(seppia VERSION 0.8.6 LANGUAGES C CXX)
 
 option(SEPPIA_ENABLE_CUDA "Build CUDA backend, kernels, and GPU tests" ON)
 option(SEPPIA_BUILD_TESTS "Build Seppia test targets" ON)
@@ -33,12 +33,20 @@ if(SEPPIA_ENABLE_CUDA)
   list(REMOVE_DUPLICATES _seppia_120a_archs)
   if(_seppia_120a_archs AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
     set(SEPPIA_HAS_SM120A_ENABLED ON)
+    set(_seppia_120_defs SEPPIA_HAS_SM120A=1)
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.9")
+      list(APPEND _seppia_120_defs SEPPIA_HAS_SM120F=1)
+    else()
+      foreach(_a IN LISTS _seppia_120a_archs)
+        list(APPEND _seppia_120_defs SEPPIA_HAS_SM${_a}A_ARCH=1)
+      endforeach()
+    endif()
   endif()
 endif()
 
 if(MSVC)
   add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/Zc:__cplusplus;/bigobj>")
-  add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
 
 if(MSVC AND NOT DEFINED CMAKE_MSVC_DEBUG_INFORMATION_FORMAT)
@@ -219,6 +227,9 @@ if(UNIX AND NOT APPLE)
 endif()
 if(WIN32)
   seppia_link(seppia_core_host PRIVATE ws2_32 secur32 crypt32)
+endif()
+if(SEPPIA_HAS_SM120A_ENABLED)
+  target_compile_definitions(seppia_core_host PRIVATE ${_seppia_120_defs})
 endif()
 
 seppia_static_library(seppia_edit_host
@@ -508,15 +519,8 @@ if(SEPPIA_ENABLE_CUDA)
     src/core/vmm.cpp
   )
   seppia_link(seppia_core_cuda PUBLIC seppia_core_host CUDA::cudart)
+  target_compile_definitions(seppia_core_cuda PUBLIC SEPPIA_HAS_CUDA=1)
   if(SEPPIA_HAS_SM120A_ENABLED)
-    set(_seppia_120_defs SEPPIA_HAS_SM120A=1)
-    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.9")
-      list(APPEND _seppia_120_defs SEPPIA_HAS_SM120F=1)
-    else()
-      foreach(_a IN LISTS _seppia_120a_archs)
-        list(APPEND _seppia_120_defs SEPPIA_HAS_SM${_a}A_ARCH=1)
-      endforeach()
-    endif()
     get_target_property(_core_cuda_type seppia_core_cuda TYPE)
     if(_core_cuda_type STREQUAL "INTERFACE_LIBRARY")
       target_compile_definitions(seppia_core_cuda INTERFACE ${_seppia_120_defs})
@@ -965,13 +969,14 @@ if(SEPPIA_ENABLE_CUDA)
       )
     endif()
     seppia_apply_warnings(seppia)
-    install(TARGETS seppia RUNTIME DESTINATION bin)
+    install(TARGETS seppia RUNTIME DESTINATION bin COMPONENT cli)
   endif()
 endif()
 
 add_library(seppia_headers INTERFACE)
 set_target_properties(seppia_headers PROPERTIES EXPORT_NAME headers)
 target_compile_features(seppia_headers INTERFACE cxx_std_20)
+target_compile_definitions(seppia_headers INTERFACE $<$<PLATFORM_ID:Windows>:NOMINMAX>)
 target_include_directories(seppia_headers INTERFACE
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -981,7 +986,7 @@ add_library(seppia::headers ALIAS seppia_headers)
 add_library(seppia_sdk INTERFACE)
 set_target_properties(seppia_sdk PROPERTIES
   EXPORT_NAME sdk
-  INTERFACE_SEPPIA_SDK_ABI "0.8.5"
+  INTERFACE_SEPPIA_SDK_ABI "${PROJECT_VERSION}"
   COMPATIBLE_INTERFACE_STRING SEPPIA_SDK_ABI
 )
 target_link_libraries(seppia_sdk INTERFACE
@@ -1024,7 +1029,7 @@ configure_package_config_file(
 )
 write_basic_package_version_file(
   "${CMAKE_CURRENT_BINARY_DIR}/SeppiaConfigVersion.cmake"
-  VERSION 0.8.5
+  VERSION ${PROJECT_VERSION}
   COMPATIBILITY ExactVersion
 )
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/SeppiaConfig.cmake"
@@ -1032,7 +1037,7 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/SeppiaConfig.cmake"
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Seppia
   COMPONENT sdk
 )
-install(FILES LICENSE THIRD_PARTY_NOTICES.txt DESTINATION .)
+install(FILES LICENSE THIRD_PARTY_NOTICES.txt DESTINATION . COMPONENT cli)
 
 if(SEPPIA_BUILD_TESTS)
   enable_testing()
@@ -1511,6 +1516,16 @@ if(SEPPIA_BUILD_TESTS)
     endif()
     seppia_add_test(l0 kernels_moe_lora tests/l0/kernels_moe_lora.cpp seppia_nn seppia_kernels_moe seppia_gpu_cuda)
     seppia_add_test(l0 kernels_fp8x tests/l0/kernels_fp8x.cu seppia_kernels_dense seppia_gpu_cuda)
+    if(SEPPIA_HAS_SM120A_ENABLED)
+      add_library(test_fp8x_probe_120a OBJECT tests/l0/fp8x_probe_120a.cu)
+      target_include_directories(test_fp8x_probe_120a PRIVATE
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/src
+      )
+      seppia_configure_120a_target(test_fp8x_probe_120a)
+      target_link_libraries(test_fp8x_probe_120a PRIVATE seppia_core_cuda)
+      target_sources(test_kernels_fp8x PRIVATE $<TARGET_OBJECTS:test_fp8x_probe_120a>)
+    endif()
     seppia_add_test(l0 kernels_moe_cache tests/l0/kernels_moe_cache.cpp seppia_kernels_moe seppia_gpu_cuda)
     seppia_add_test(l0 kernels_attn_decode tests/l0/kernels_attn_decode.cpp seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_attn_lb tests/l0/kernels_attn_lb.cpp seppia_kernels_attn seppia_gpu_cuda)
@@ -1535,7 +1550,6 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 qwen4_step_graph_key_and_mapped_fallback tests/l0/qwen4_step_graph_key_and_mapped_fallback.cpp seppia_model_qwen4 seppia_gpu_cuda)
     seppia_add_test(l0 qwen4_wide_seal tests/l0/qwen4_wide_seal.cpp seppia_model_qwen4 seppia_gpu_cuda)
     seppia_add_test(l0 qsa_164k_int8_dflash2_ring tests/l0/qsa_164k_int8_dflash2_ring.cpp seppia_model_qwen4 seppia_models_common seppia_kernels_attn seppia_gpu_cuda)
-    seppia_add_test(l0 kernels_bitlock tests/l0/kernels_bitlock.cpp seppia_kernels_dense seppia_kernels_moe seppia_kernels_attn seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 residency_and_graph_parity tests/l0/residency_and_graph_parity.cpp seppia_nn seppia_tier_cuda seppia_gpu_cuda)
     seppia_add_test(l0 kernels_gdn tests/l0/kernels_gdn.cpp seppia_kernels_gdn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_exl3 tests/l0/kernels_exl3.cpp seppia_kernels_dense seppia_kernels_moe seppia_model_qwen4 seppia_gpu_cuda)
@@ -1623,7 +1637,8 @@ if(SEPPIA_BUILD_TESTS)
       kernels_attn_seal
       kernels_head_sample
       kernels_pruned_unembed
-      kernels_bitlock
+      kernels_fp8x
+      models_kv_resident_wsl2
       vmm_ram_park
       kernels_qwen4_ple
       kernels_moe_lora

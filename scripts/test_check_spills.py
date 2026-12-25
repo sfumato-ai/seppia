@@ -554,6 +554,30 @@ def main() -> int:
             failures += 1
             print(f"  odr_out={out_odr.strip()[:300]}\n  multi_out={out_multi.strip()[:300]}")
 
+        # 7. Fail closed when --arch or --filter matches 0 kernel-arch records under --strict-*
+        checks += 1
+        rc_miss_arch, out_miss_arch = run_gate(stubs["clean"], ("--strict-hot", "--arch", "sm_120"), work)
+        rc_miss_filt, out_miss_filt = run_gate(stubs["clean"], ("--strict-hot", "--filter", "nonexistent_kern"), work)
+        ok = (rc_miss_arch == 1 and "0 kernel-arch entries matched" in out_miss_arch
+              and rc_miss_filt == 1 and "0 kernel-arch entries matched" in out_miss_filt)
+        print(f"{'PASS' if ok else 'FAIL'} fail-closed-zero-matched: arch_rc={rc_miss_arch} filt_rc={rc_miss_filt}")
+        if not ok:
+            failures += 1
+            print(f"  arch_out={out_miss_arch.strip()[:200]}\n  filt_out={out_miss_filt.strip()[:200]}")
+
+        # 8. Anchored test_ allowlist does not exempt fastest_/latest_/greatest_/smallest_
+        checks += 1
+        ok = (gate.is_cold_allowlisted("test_gemv_kernel") is True
+              and gate.is_cold_allowlisted("src/test_helper.cu") is True
+              and gate.is_cold_allowlisted("ns::test_probe") is True
+              and gate.is_cold_allowlisted("fastest_gemv_kernel") is False
+              and gate.is_cold_allowlisted("latest_attn_decode") is False
+              and gate.is_cold_allowlisted("greatest_reduce") is False
+              and gate.is_cold_allowlisted("smallest_tile_gemm") is False)
+        print(f"{'PASS' if ok else 'FAIL'} anchored-test-allowlist")
+        if not ok:
+            failures += 1
+
     print(f"\n{checks - failures}/{checks} checks passed")
     return 1 if failures else 0
 

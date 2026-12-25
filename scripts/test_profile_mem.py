@@ -368,6 +368,22 @@ def build_controls(d: Path, use_gpu: bool, gpu_idx: int) -> list[Case]:
         assert rc_bad == 2, f"expected exit 2 for invalid --vram-balloon, got {rc_bad}"
         return "parse_mib_spec + --ram-cap + --vram-balloon + --warm-max-write-mb ok"
 
+    def n06_vram_gate_missing_nvml() -> str:
+        args = pm.build_parser().parse_args(["--max-vram-leak-mb", "0", "--max-vram-mb", "1024", "--", "true"])
+        metrics = {
+            "timed_out": False, "oom_killed": False, "cgroup_oom_kills": 0, "exit_code": 0,
+            "status": "ok", "wall_s": 0.1, "orphan_count": 0, "orphan_pids": [],
+            "peak_rss_mb": 10.0, "peak_pss_mb": 10.0, "peak_swap_mb": 0.0,
+            "cgroup_peak_mb": None, "cgroup_file_mb": None, "major_faults": 0, "minor_faults": 0,
+            "io_read_mb": 0.0, "io_write_mb": 0.0, "write_mb": 0.0, "read_mb": 0.0,
+            "io_rchar_mb": 0.0, "io_wchar_mb": 0.0, "peak_fds": 8, "peak_vmas": 32, "peak_threads": 1,
+            "peak_vram_mb": None, "peak_gpu_delta_mb": None, "vram_leak_mb": None,
+        }
+        fails = pm.evaluate_gates(metrics, args, False)
+        assert any("max-vram-leak-mb" in f and "unavailable" in f for f in fails), fails
+        assert any("max-vram-mb" in f and "unavailable" in f for f in fails), fails
+        return "max-vram-leak-mb + max-vram-mb unavailable fail-closed OK"
+
     out = [
         Case("N01", "Control", "Clean CPU workload (0 false positives)",
              ["--max-wall-s", "5", "--max-rss-mb", "128", "--max-pss-mb", "128", "--max-major-faults", "0", "--max-minor-faults", "20000",
@@ -381,6 +397,7 @@ def build_controls(d: Path, use_gpu: bool, gpu_idx: int) -> list[Case]:
              ["--ram-cap", "256M", "--forbid-oom", "--forbid-nonzero", "--max-rss-mb", "128"], touch_ba(24, 0.06),
              check=lambda x: f"rss={x['runs'][0]['peak_rss_mb']} MB cg_peak={x['runs'][0]['cgroup_peak_mb']} MB"),
         Case("N05", "Control", "CLI flag parser (--ram-cap/--vram-balloon/--warm-max-write-mb)", custom=n05_cli_flags),
+        Case("N06", "Control", "Fail-closed when --max-vram* set without NVML", custom=n06_vram_gate_missing_nvml),
     ]
     if use_gpu:
         out.append(Case(

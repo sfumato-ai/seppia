@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import subprocess
 import sys
@@ -12,14 +13,31 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-CONSUMER_CMAKE = """\
+
+def read_project_version() -> str:
+    cmake_text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    m_cmake = re.search(r"project\s*\(\s*seppia\b[^)]*\bVERSION\s+([0-9]+\.[0-9]+\.[0-9]+)", cmake_text)
+    if not m_cmake:
+        raise RuntimeError("CMakeLists.txt missing project(seppia VERSION X.Y.Z ...)")
+    ver = m_cmake.group(1)
+    types_text = (ROOT / "include" / "seppia" / "types.h").read_text(encoding="utf-8")
+    m_hdr = re.search(r'k_version\s*=\s*"([^"]+)"', types_text)
+    if not m_hdr or m_hdr.group(1) != ver:
+        raise RuntimeError(
+            f"version mismatch: CMakeLists.txt={ver!r} vs include/seppia/types.h={m_hdr.group(1) if m_hdr else None!r}"
+        )
+    return ver
+
+
+def consumer_cmake(version: str) -> str:
+    return f"""\
 cmake_minimum_required(VERSION 3.28)
 project(seppia_sdk_consumer LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-find_package(Seppia 0.8.5 EXACT REQUIRED)
+find_package(Seppia {version} EXACT REQUIRED)
 
 add_executable(consumer main.cpp)
 target_link_libraries(consumer PRIVATE seppia::sdk)
@@ -86,7 +104,9 @@ def check_crossed_sdk(root: Path, previous_build: Path, current: Path) -> None:
             '#include "seppia/memory_plan.h"\nusing namespace seppia::gpu;\n'
             f"int main() {{ return {call}; }}\n", encoding="utf-8")
         (source / "CMakeLists.txt").write_text(
-            CONSUMER_CMAKE.replace("Seppia 0.8.5 EXACT REQUIRED", "Seppia REQUIRED") +
+            consumer_cmake(read_project_version()).replace(
+                f"Seppia {read_project_version()} EXACT REQUIRED", "Seppia REQUIRED"
+            ) +
             f'target_include_directories(consumer BEFORE PRIVATE "{headers.as_posix()}/include")\n',
             encoding="utf-8")
         for libraries in (previous, current):
@@ -161,7 +181,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
 
-        (consumer_src / "CMakeLists.txt").write_text(CONSUMER_CMAKE, encoding="utf-8")
+        sdk_version = read_project_version()
+        (consumer_src / "CMakeLists.txt").write_text(consumer_cmake(sdk_version), encoding="utf-8")
         (consumer_src / "main.cpp").write_text(build_consumer_cpp(installed_headers), encoding="utf-8")
 
         subprocess.run(

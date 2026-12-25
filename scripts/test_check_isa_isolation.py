@@ -72,6 +72,10 @@ class TestCheckIsaIsolation(unittest.TestCase):
         self.assertEqual(len(errs), 1)
         self.assertIn("forbidden bf16_vbmi", errs[0])
 
+        empty_errs = isa.check_object_disasm("", "stripped.cpp.o", "avx2")
+        self.assertEqual(len(empty_errs), 1)
+        self.assertIn("0 functions disassembled", empty_errs[0])
+
     def test_linked_disasm_catches_comdat_evex_leak_and_fnptr(self) -> None:
         poisoned_linked = "\n".join([
             "0000000000001000 <seppia::models::detail::quant::matvec_scalar(seppia::models::detail::quant::QuantMatvecArgs const&)>:",
@@ -84,9 +88,18 @@ class TestCheckIsaIsolation(unittest.TestCase):
             "  3000:\tc5 f9 ef c0             vpxor  %xmm0,%xmm0,%xmm0",
             "  3004:\t62 f1 7f 48 7f 7c 24 04 vmovdqu8 %zmm7,0x100(%rsp)",
             "  300c:\tc3                      ret",
+            "0000000000004000 <seppia::models::detail::quant::matvec_avx2(seppia::models::detail::quant::QuantMatvecArgs const&)>:",
+            "  4000:\tc5 f8 57 c0             vxorps %xmm0,%xmm0,%xmm0",
+            "  4004:\tc3                      ret",
+            "0000000000005000 <seppia::models::detail::quant::matvec_vnni(seppia::models::detail::quant::QuantMatvecArgs const&)>:",
+            "  5000:\tc4 e2 7d 50 c1          {vex} vpdpbusd %ymm1,%ymm0,%ymm0",
+            "  5005:\tc3                      ret",
+            "0000000000006000 <seppia::models::detail::quant::matvec_avx512(seppia::models::detail::quant::QuantMatvecArgs const&, bool)>:",
+            "  6000:\t62 f1 7f 48 7f 07       vmovdqu8 %zmm0,(%rdi)",
+            "  6006:\tc3                      ret",
         ])
         errs, roots = isa.check_linked_disasm(poisoned_linked, "test_models_spill_all_quants")
-        self.assertEqual(roots, 1)
+        self.assertEqual(roots, 4)
         self.assertEqual(len(errs), 1)
         self.assertIn("forbidden evex", errs[0])
         self.assertIn("vmovdqu8", errs[0])
@@ -101,6 +114,12 @@ class TestCheckIsaIsolation(unittest.TestCase):
             "0000000000003000 <scalar_run_matvec_rows>:",
             "  3000:\t0f 57 c0                xorps  %xmm0,%xmm0",
             "  3003:\tc3                      ret",
+            "0000000000003800 <seppia::models::detail::quant::matvec_avx2(seppia::models::detail::quant::QuantMatvecArgs const&)>:",
+            "  3800:\tc5 f8 57 c0             vxorps %xmm0,%xmm0,%xmm0",
+            "  3804:\tc3                      ret",
+            "0000000000003c00 <seppia::models::detail::quant::matvec_vnni(seppia::models::detail::quant::QuantMatvecArgs const&)>:",
+            "  3c00:\tc4 e2 7d 50 c1          {vex} vpdpbusd %ymm1,%ymm0,%ymm0",
+            "  3c05:\tc3                      ret",
             "0000000000004000 <seppia::models::detail::quant::matvec_avx512(seppia::models::detail::quant::QuantMatvecArgs const&, bool)>:",
             "  4000:\te8 fb 0f 00 00          call   5000 <bf16_matvec_avx512_bf16_impl>",
             "  4005:\t62 f1 7f 48 7f 07       vmovdqu8 %zmm0,(%rdi)",
@@ -110,8 +129,20 @@ class TestCheckIsaIsolation(unittest.TestCase):
             "  5006:\tc3                      ret",
         ])
         errs, roots = isa.check_linked_disasm(clean_linked, "test_models_spill_all_quants")
-        self.assertEqual(roots, 2)
+        self.assertEqual(roots, 4)
         self.assertEqual(errs, [])
+
+        # Missing any single tier (e.g. only scalar present) must fail closed for each missing tier.
+        scalar_only = "\n".join([
+            "0000000000001000 <seppia::models::detail::quant::matvec_scalar(seppia::models::detail::quant::QuantMatvecArgs const&)>:",
+            "  1000:\t0f 57 c0                xorps  %xmm0,%xmm0",
+            "  1003:\tc3                      ret",
+        ])
+        missing_errs, missing_roots = isa.check_linked_disasm(scalar_only, "test_models_spill_all_quants")
+        self.assertEqual(missing_roots, 1)
+        self.assertEqual(len(missing_errs), 3)
+        for tier in ("avx2", "avx2_vnni", "avx512"):
+            self.assertTrue(any(f"[{tier}]" in e for e in missing_errs), missing_errs)
 
     def test_premerge_gate_gating_rules(self) -> None:
         import os

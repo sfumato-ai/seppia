@@ -321,7 +321,7 @@ constexpr FormatSpec expert_spec(ExpertFormat fmt) noexcept {
 namespace detail {
 
 constexpr std::optional<std::size_t> checked_mul_bytes(std::size_t a, std::size_t b) noexcept {
-    if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a) return std::nullopt;
+    if (a != 0 && b > (std::numeric_limits<std::size_t>::max)() / a) return std::nullopt;
     return a * b;
 }
 
@@ -626,7 +626,7 @@ constexpr std::optional<std::size_t> storage_bytes(Storage type, std::size_t row
     if (block_bytes == 0 || (row_elems % qk) != 0) return std::nullopt;
     if (rows == 0) return std::size_t{0};
     const std::size_t blocks_per_row = row_elems / qk;
-    if (blocks_per_row > (std::numeric_limits<std::size_t>::max() / block_bytes) / rows) {
+    if (blocks_per_row > ((std::numeric_limits<std::size_t>::max)() / block_bytes) / rows) {
         return std::nullopt;
     }
     return blocks_per_row * block_bytes * rows;

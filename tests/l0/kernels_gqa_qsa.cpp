@@ -1474,10 +1474,18 @@ void test_gqa_outlier_dynamic_range(const GpuContext& gpu) {
                 cos_bf16, rel_bf16, err_bf16, cos_fp8, rel_fp8, err_fp8);
     SEPPIA_TEST_CHECK(std::isfinite(cos_fp8) && cos_fp8 > 0.999 && rel_fp8 < 0.03 && err_fp8 < 60.0);
 
-    for (kv::Format seal_fmt :
-         {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
+    const std::array<std::tuple<kv::Format, const char*, double, double>, 4> seal_specs{{
+        {kv::Format::seal4, "seal4", 0.995, 0.12},
+        {kv::Format::seal42, "seal42", 0.990, 0.16},
+        {kv::Format::seal3, "seal3", 0.980, 0.22},
+        {kv::Format::seal2, "seal2", 0.920, 0.42},
+    }};
+    for (const auto& [seal_fmt, name, min_cos, max_rel] : seal_specs) {
         const auto [cos_s, rel_s, err_s] = run_fmt(seal_fmt);
+        std::printf("  gqa_outlier_dynamic_range %s: cos=%.6f rel=%.5f err=%.2f\n", name, cos_s,
+                    rel_s, err_s);
         SEPPIA_TEST_CHECK(std::isfinite(cos_s) && std::isfinite(rel_s) && std::isfinite(err_s));
+        SEPPIA_TEST_CHECK(cos_s >= min_cos && rel_s <= max_rel);
     }
 }
 

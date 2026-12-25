@@ -18,7 +18,7 @@ param(
   if ($ExplicitCuda) {
     $CudaVariant = $ExplicitCuda.Trim().ToLowerInvariant()
     if ($CudaVariant -eq "cu134") {
-      Write-Host "Using requested CUDA variant: cu134 (L2 hints ON; requires NVIDIA driver CUDA 13.0+)"
+      Write-Host "Using requested CUDA variant: cu134 (L2 hints ON; requires NVIDIA driver CUDA 13.4+, or 13.0+ on sm_86/sm_89/sm_120)"
     } elseif ($CudaVariant -eq "cu128") {
       Write-Host "Using requested CUDA variant: cu128 (CUDA 12.8+ driver)"
     } else {
@@ -27,6 +27,8 @@ param(
   } else {
     $DriverCuda = ""
     $DriverMajor = 0
+    $DriverMinor = 0
+    $NativeCu134CubinsOnly = $false
     $SmiCmd = Get-Command nvidia-smi -ErrorAction SilentlyContinue
     $SmiExe = if ($SmiCmd) { $SmiCmd.Source } elseif ($env:ProgramFiles) { Join-Path $env:ProgramFiles "NVIDIA Corporation\NVSMI\nvidia-smi.exe" } else { "" }
     if ($SmiExe -and (Test-Path $SmiExe)) {
@@ -36,7 +38,13 @@ param(
         $SmiOut = (& $SmiExe 2>$null | Out-String)
         if ($SmiOut -match 'CUDA(?:\s+UMD)?\s+Version:\s*(\d+)\.(\d+)') {
           $DriverMajor = [int]$Matches[1]
+          $DriverMinor = [int]$Matches[2]
           $DriverCuda = "$($Matches[1]).$($Matches[2])"
+        }
+        $CapLines = @(& $SmiExe --query-gpu=compute_cap --format=csv,noheader 2>$null | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+        if ($CapLines.Count -gt 0) {
+          $NativeCaps = @("8.6", "8.9", "12.0")
+          $NativeCu134CubinsOnly = ($CapLines | Where-Object { $NativeCaps -notcontains $_ }).Count -eq 0
         }
       } catch {
         $DriverCuda = ""
@@ -46,12 +54,12 @@ param(
     }
 
     if ($DriverCuda) {
-      if ($DriverMajor -ge 13) {
+      if ($DriverMajor -gt 13 -or ($DriverMajor -eq 13 -and ($DriverMinor -ge 4 -or $NativeCu134CubinsOnly))) {
         $CudaVariant = "cu134"
         Write-Host "Detected NVIDIA driver CUDA $DriverCuda -> installing cu134 (L2 hints ON)"
       } else {
         $CudaVariant = "cu128"
-        Write-Host "Detected NVIDIA driver CUDA $DriverCuda -> installing cu128 (CUDA 12.x driver fallback)"
+        Write-Host "Detected NVIDIA driver CUDA $DriverCuda -> installing cu128 (PTX-safe fallback; cu134 requires driver 13.4+ on non-sm_86/89/120 GPUs)"
       }
     } else {
       $CudaVariant = "cu128"

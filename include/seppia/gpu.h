@@ -138,8 +138,10 @@ struct Profile {
     VisionMode vision_mode = VisionMode::resident;
 };
 
+#if defined(SEPPIA_HAS_CUDA)
 Facts read(int device_index = 0);
 std::vector<std::string> device_pci_bus_ids();
+#endif
 
 bool is_supported(kv::Format fmt, const Facts& facts) noexcept;
 bool is_supported(weights::DenseFormat fmt, const Facts& facts) noexcept;

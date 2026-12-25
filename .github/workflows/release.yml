@@ -192,7 +192,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cmake --install build --prefix stage
+          cmake --install build --component cli --prefix stage
           mkdir -p stage/lib
           cuda_lib="/usr/local/cuda-${{ matrix.cuda_ver }}/targets/x86_64-linux/lib"
           cp -L "${cuda_lib}/libcudart.so.${{ matrix.cuda_major }}" stage/lib/
@@ -234,10 +234,16 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cmake --install build --prefix stage
+          cmake --install build --component cli --prefix stage
           $dllDir = "$env:CUDA_PATH\${{ matrix.win_dll_subdir }}"
           Copy-Item "$dllDir\cudart64_${{ matrix.cuda_major }}.dll" stage\bin\
           Copy-Item "$dllDir\cublasLt64_${{ matrix.cuda_major }}.dll" stage\bin\
+          $crtDir = Join-Path $env:VCToolsRedistDir "x64\Microsoft.VC143.CRT"
+          foreach ($crtDll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
+            $crtSrc = Join-Path $crtDir $crtDll
+            if (-not (Test-Path $crtSrc)) { throw "Missing VC++ redist DLL: $crtSrc" }
+            Copy-Item $crtSrc stage\bin\
+          }
           $helpOut = (& .\stage\bin\seppia.exe --help 2>&1 | Out-String)
           if ($LASTEXITCODE -ne 0 -or $helpOut -notmatch "usage:") {
             throw "seppia.exe --help failed (exit $LASTEXITCODE): $helpOut"

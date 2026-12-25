@@ -22,6 +22,7 @@ using namespace seppia;
 using Json = nlohmann::json;
 
 void test_gpu_telemetry_live_sample() {
+    if (test::skip_without_gpu()) SEPPIA_TEST_SKIP("no CUDA GPU");
     const auto snap = seppia::serve::telemetry::sample();
     SEPPIA_TEST_CHECK(snap.system.ram_total_bytes > 0);
     if (snap.gpu.util_pct.has_value()) {
@@ -34,7 +35,7 @@ void test_gpu_telemetry_live_sample() {
 
 void test_gpu_admin_limits_max_batch_clamped_persistence() {
     const auto model_path = test::l1::skip_unless_gpu_and_model();
-    if (!model_path.has_value()) return;
+    if (!model_path.has_value()) SEPPIA_TEST_SKIP("SEPPIA_MODEL_PATH not set or no CUDA GPU");
 
     test::VramScope vram;
     serve::ModelSpec spec_a;

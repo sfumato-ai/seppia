@@ -265,24 +265,75 @@ void test_vit_2d_rope_aligner_and_geometry(GpuContext& ctx) {
     ctx.sync();
     const auto q_rot = q_dev.download();
     SEPPIA_TEST_CHECK(q_rot != q_bf);
+    {
+        const int axis_dim = hd / 2;
+        const int quarter_dim = axis_dim / 2;
+        double max_rope_err = 0.0;
+        for (int t = 0; t < n_tok; ++t) {
+            for (int h = 0; h < heads; ++h) {
+                const std::size_t base =
+                    (static_cast<std::size_t>(t) * heads + static_cast<std::size_t>(h)) * hd;
+                for (int axis = 0; axis < 2; ++axis) {
+                    const double pos = static_cast<double>(
+                        axis == 0 ? hpos[static_cast<std::size_t>(t)]
+                                  : wpos[static_cast<std::size_t>(t)]);
+                    const std::size_t aoff = base + static_cast<std::size_t>(axis * axis_dim);
+                    for (int p = 0; p < quarter_dim; ++p) {
+                        const double inv_freq = std::pow(
+                            10000.0, -2.0 * static_cast<double>(p) / static_cast<double>(axis_dim));
+                        const double ang = pos * inv_freq;
+                        const double c = std::cos(ang);
+                        const double s = std::sin(ang);
+                        const double x0 = bf16_to_f32(q_bf[aoff + static_cast<std::size_t>(p)]);
+                        const double x1 =
+                            bf16_to_f32(q_bf[aoff + static_cast<std::size_t>(p + quarter_dim)]);
+                        const double ref0 = x0 * c - x1 * s;
+                        const double ref1 = x0 * s + x1 * c;
+                        const double got0 = bf16_to_f32(q_rot[aoff + static_cast<std::size_t>(p)]);
+                        const double got1 =
+                            bf16_to_f32(q_rot[aoff + static_cast<std::size_t>(p + quarter_dim)]);
+                        SEPPIA_TEST_CHECK(std::isfinite(got0) && std::isfinite(got1));
+                        max_rope_err = std::max(max_rope_err, std::abs(got0 - ref0));
+                        max_rope_err = std::max(max_rope_err, std::abs(got1 - ref1));
+                    }
+                }
+            }
+        }
+        SEPPIA_TEST_CHECK(max_rope_err < 2e-2);
+    }
 
-    const int grid_h = 3;
-    const int grid_w = 3;
+    const int grid_h = 6;
+    const int grid_w = 6;
     const int vit_h = 16;
-    const int merge = 3;
+    const int llm_h = grid_h / 3;
+    const int llm_w = grid_w / 3;
     std::vector<uint16_t> vit_out(static_cast<std::size_t>(grid_h) * grid_w * vit_h);
     for (std::size_t i = 0; i < vit_out.size(); ++i) {
-        vit_out[i] = f32_to_bf16(static_cast<float>(i % 13) * 0.125f);
+        vit_out[i] = f32_to_bf16(static_cast<float>((i % 97) - 48) * 0.125f);
     }
     DeviceArray<uint16_t> vit_dev(vit_out);
-    DeviceArray<uint16_t> merged_dev(static_cast<std::size_t>(merge * merge * vit_h));
+    DeviceArray<uint16_t> merged_dev(static_cast<std::size_t>(llm_h * llm_w * 9 * vit_h));
     vk::vit_spatial_merge_3x3(vit_dev.get(), grid_h, grid_w, vit_h, merged_dev.get(),
                               ctx.stream.get());
     ctx.sync();
     const auto merged = merged_dev.download();
     SEPPIA_TEST_EQ(merged.size(), vit_out.size());
-    for (std::size_t i = 0; i < merged.size(); ++i) {
-        SEPPIA_TEST_EQ(merged[i], vit_out[i]);
+    SEPPIA_TEST_CHECK(merged != vit_out);
+    for (int oy = 0; oy < llm_h; ++oy) {
+        for (int ox = 0; ox < llm_w; ++ox) {
+            const int out_tok = oy * llm_w + ox;
+            for (int sub = 0; sub < 9; ++sub) {
+                const int iy = oy * 3 + (sub / 3);
+                const int ix = ox * 3 + (sub % 3);
+                for (int d = 0; d < vit_h; ++d) {
+                    const std::size_t dst_idx =
+                        static_cast<std::size_t>(out_tok * 9 + sub) * vit_h + d;
+                    const std::size_t src_idx =
+                        static_cast<std::size_t>(iy * grid_w + ix) * vit_h + d;
+                    SEPPIA_TEST_EQ(merged[dst_idx], vit_out[src_idx]);
+                }
+            }
+        }
     }
 }
 
@@ -404,7 +455,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast = true;
     }
-    if (skip_without_gpu()) return 0;
+    if (skip_without_gpu()) return seppia::test::k_skip_code;
     GpuContext ctx;
     test_deepseek_vision_streaming_vs_resident_busy_stream(ctx, 1);
     ctx.sync();

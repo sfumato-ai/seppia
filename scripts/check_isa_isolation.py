@@ -191,6 +191,8 @@ def check_object_disasm(objdump_text: str, obj_name: str, tier: str) -> list[str
     """Check every instruction in an object file against its ISA tier ceiling."""
     forbidden = TIER_FORBIDDEN_CLASSES[tier]
     funcs = parse_objdump(objdump_text)
+    if not funcs:
+        return [f"{obj_name} [{tier}]: 0 functions disassembled (empty or stripped object)"]
     errors: list[str] = []
     for fn in funcs.values():
         allow_bf16 = tier == "avx512" and "bf16" in fn.name.lower()
@@ -213,13 +215,19 @@ def check_linked_disasm(objdump_text: str, bin_name: str) -> tuple[list[str], in
         forbidden = TIER_FORBIDDEN_CLASSES[tier]
         queue: deque[tuple[int, str]] = deque()
         visited: set[int] = set()
+        tier_roots = 0
 
         for addr, fn in funcs.items():
             if any(fn.name.startswith(pref) for pref in root_prefixes):
                 roots_checked += 1
+                tier_roots += 1
                 if addr not in visited:
                     visited.add(addr)
                     queue.append((addr, fn.name))
+
+        if tier_roots == 0:
+            errors.append(f"{bin_name} [{tier}]: 0 spill ISA entrypoints found for tier '{tier}'")
+            continue
 
         while queue:
             addr, via = queue.popleft()

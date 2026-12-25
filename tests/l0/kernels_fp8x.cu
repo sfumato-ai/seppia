@@ -20,6 +20,13 @@ using namespace seppia;
 using namespace seppia::kernels;
 using namespace seppia::test::l0;
 
+namespace seppia::test::l0 {
+#if defined(SEPPIA_HAS_SM120A)
+void launch_fp8x_probe_120a(uint32_t* out_bf_lo, uint32_t* out_bf_hi, uint32_t* out_splat_lo,
+                            uint32_t* out_splat_hi, uint32_t* out_e2m1_bf2, cudaStream_t stream);
+#endif
+}  // namespace seppia::test::l0
+
 namespace {
 
 __global__ void probe_fp8_unpack_kernel(uint32_t* out_f16_hw_lo, uint32_t* out_f16_sw_lo,
@@ -330,20 +337,72 @@ void test_dedup_kernel_subnormals_and_large_unpack(const GpuContext& ctx) {
         const auto h_qs = d_qs.download();
         for (int r : {0, 1, 65535, 65536, 65539}) {
             const int phys = row_map[static_cast<std::size_t>(r)];
-            const float got =
-                static_cast<float>(h_i8[static_cast<std::size_t>(r) * k_c]) * h_qs[phys];
             const float exp = static_cast<float>((phys % 11) - 5);
-            SEPPIA_TEST_CHECK(std::abs(got - exp) < 0.1f);
+            for (int c = 0; c < k_c; ++c) {
+                const float got =
+                    static_cast<float>(h_i8[static_cast<std::size_t>(r) * k_c +
+                                            static_cast<std::size_t>(c)]) *
+                    h_qs[phys];
+                SEPPIA_TEST_CHECK(std::abs(got - exp) < 0.1f);
+            }
         }
     }
     std::printf("PASS dedup WeightTile/fp8_a16 subnormals+NaN & unpack_int8_rows(rows=65540)\n");
 }
 
+#if defined(SEPPIA_HAS_SM120A)
+void test_fp8x_120a_blackwell_cvt(const GpuContext& ctx) {
+    if (!gpu::has_sm120a_image(ctx.facts.cc())) return;
+    DeviceArray<uint32_t> bf_lo(256), bf_hi(256), splat_lo(256), splat_hi(256), e2m1_bf2(16);
+    launch_fp8x_probe_120a(bf_lo.get(), bf_hi.get(), splat_lo.get(), splat_hi.get(), e2m1_bf2.get(),
+                           ctx.stream.get());
+    ctx.sync();
+    const auto h_bf_lo = bf_lo.download();
+    const auto h_bf_hi = bf_hi.download();
+    const auto h_splat_lo = splat_lo.download();
+    const auto h_splat_hi = splat_hi.download();
+    const auto h_e2m1 = e2m1_bf2.download();
+    for (int i = 0; i < 256; ++i) {
+        const auto b = static_cast<uint8_t>(i);
+        if (b == 0x7Fu || b == 0xFFu) {
+            SEPPIA_TEST_CHECK(is_bf16_nan(static_cast<uint16_t>(h_bf_lo[i] & 0xFFFFu)));
+            SEPPIA_TEST_EQ(h_bf_lo[i] >> 16, 0x3F80u);
+            SEPPIA_TEST_EQ(h_bf_hi[i] & 0xFFFFu, 0x3F80u);
+            SEPPIA_TEST_CHECK(is_bf16_nan(static_cast<uint16_t>(h_bf_hi[i] >> 16)));
+            SEPPIA_TEST_CHECK(is_bf16_nan(static_cast<uint16_t>(h_splat_lo[i] & 0xFFFFu)));
+            SEPPIA_TEST_CHECK(is_bf16_nan(static_cast<uint16_t>(h_splat_lo[i] >> 16)));
+            SEPPIA_TEST_EQ(h_splat_hi[i], 0x3F803F80u);
+        } else {
+            const uint16_t ref_bf = seppia::e4m3_to_bf16_bits(b);
+            SEPPIA_TEST_EQ(h_bf_lo[i], static_cast<uint32_t>(ref_bf) | (0x3F80u << 16));
+            SEPPIA_TEST_EQ(h_bf_hi[i], 0x3F80u | (static_cast<uint32_t>(ref_bf) << 16));
+            SEPPIA_TEST_EQ(h_splat_lo[i],
+                           static_cast<uint32_t>(ref_bf) | (static_cast<uint32_t>(ref_bf) << 16));
+            SEPPIA_TEST_EQ(h_splat_hi[i], 0x3F803F80u);
+        }
+    }
+    for (int i = 0; i < 16; ++i) {
+        const uint16_t lo_exp =
+            seppia::f32_to_bf16(seppia::e2m1_nibble_to_f32(static_cast<uint8_t>(i)));
+        const uint16_t hi_exp =
+            seppia::f32_to_bf16(seppia::e2m1_nibble_to_f32(static_cast<uint8_t>(i ^ 8)));
+        SEPPIA_TEST_EQ(static_cast<uint16_t>(h_e2m1[i] & 0xFFFFu), lo_exp);
+        SEPPIA_TEST_EQ(static_cast<uint16_t>(h_e2m1[i] >> 16), hi_exp);
+    }
+    std::printf("PASS fp8x sm_120a Blackwell cvt.rn.bf16x2.e4m3x2/e2m1x2 probe\n");
+}
+#endif
+
 }  // namespace
 
 int main() {
-    GpuContext ctx;
-    test_fp8x_exhaustive_hw_and_sw(ctx);
-    test_dedup_kernel_subnormals_and_large_unpack(ctx);
-    return 0;
+    if (seppia::test::skip_without_gpu()) return seppia::test::k_skip_code;
+    return seppia::test::run("kernels_fp8x", [] {
+        GpuContext ctx;
+        test_fp8x_exhaustive_hw_and_sw(ctx);
+        test_dedup_kernel_subnormals_and_large_unpack(ctx);
+#if defined(SEPPIA_HAS_SM120A)
+        test_fp8x_120a_blackwell_cvt(ctx);
+#endif
+    });
 }

@@ -96,16 +96,28 @@ void test_pack_oracles(GpuContext& ctx) {
     const auto dec_comp0 = dequant_compressed_fp4_row(comp_h.data() + 1u * 288u);
 
     double err_w = 0.0;
+    double err_c = 0.0;
+    double dot_c = 0.0;
+    double norm_c = 0.0;
     double ref_n = 0.0;
     for (int d = 0; d < 512; ++d) {
-        const double diff = dec_win0[static_cast<std::size_t>(d)] - lat_f64[static_cast<std::size_t>(d)];
+        const double ref_d = lat_f64[static_cast<std::size_t>(d)];
+        const double diff = dec_win0[static_cast<std::size_t>(d)] - ref_d;
         err_w += diff * diff;
-        ref_n += lat_f64[static_cast<std::size_t>(d)] * lat_f64[static_cast<std::size_t>(d)];
+        ref_n += ref_d * ref_d;
         SEPPIA_TEST_CHECK(std::isfinite(dec_win1[static_cast<std::size_t>(d)]));
         SEPPIA_TEST_CHECK(std::abs(dec_win1[static_cast<std::size_t>(d)]) < 1e-6);
-        SEPPIA_TEST_CHECK(std::isfinite(dec_comp0[static_cast<std::size_t>(d)]));
+        const double comp_d = dec_comp0[static_cast<std::size_t>(d)];
+        SEPPIA_TEST_CHECK(std::isfinite(comp_d));
+        const double dc = comp_d - ref_d;
+        err_c += dc * dc;
+        dot_c += comp_d * ref_d;
+        norm_c += comp_d * comp_d;
     }
     SEPPIA_TEST_CHECK(std::sqrt(err_w / std::max(ref_n, 1e-12)) < 0.08);
+    const double rel_c = std::sqrt(err_c / std::max(ref_n, 1e-12));
+    const double cos_c = dot_c / (std::sqrt(std::max(ref_n, 1e-12)) * std::sqrt(std::max(norm_c, 1e-12)));
+    SEPPIA_TEST_CHECK(rel_c < 0.25 && cos_c > 0.96);
 }
 
 void test_interleaved_rope_and_indexer_pitfall(GpuContext& ctx) {
@@ -1236,7 +1248,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast = true;
     }
-    if (skip_without_gpu()) return 0;
+    if (skip_without_gpu()) return seppia::test::k_skip_code;
     GpuContext ctx;
     test_pack_oracles(ctx);
     test_interleaved_rope_and_indexer_pitfall(ctx);

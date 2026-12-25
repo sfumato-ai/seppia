@@ -793,6 +793,42 @@ def test_driver_sync_in_nvtx_zero_remap_fail_closed_and_admit_union_report() -> 
         assert "inst=2 (window=1, nvtx_admit=1" in report_txt
 
 
+def test_fail_closed_missing_cupti_tables_and_dropped_driver_table() -> None:
+    with tempfile.TemporaryDirectory(prefix="seppia_nsys_tables_") as td:
+        base_db = _build_clean_trace(Path(td) / "base.sqlite", layers=4)
+        base_rep = cnb.analyze_sqlite(base_db, layers=4)
+        assert base_rep["passed"], base_rep["violations"]
+
+        # Drop CUPTI_ACTIVITY_KIND_RUNTIME -> must fail closed.
+        no_rt_db = Path(td) / "no_rt.sqlite"
+        _build_clean_trace(no_rt_db, layers=4)
+        con = sqlite3.connect(str(no_rt_db))
+        con.execute("DROP TABLE CUPTI_ACTIVITY_KIND_RUNTIME")
+        con.commit()
+        con.close()
+        rep_no_rt = cnb.analyze_sqlite(no_rt_db, layers=4)
+        assert not rep_no_rt["passed"]
+        assert any(v["gate"] == "runtime_table_missing" for v in rep_no_rt["violations"]), rep_no_rt["violations"]
+
+        # Drop CUPTI_ACTIVITY_KIND_MEMCPY -> must fail closed when max_pageable_h2d >= 0.
+        no_mc_db = Path(td) / "no_mc.sqlite"
+        _build_clean_trace(no_mc_db, layers=4)
+        con = sqlite3.connect(str(no_mc_db))
+        con.execute("DROP TABLE CUPTI_ACTIVITY_KIND_MEMCPY")
+        con.commit()
+        con.close()
+        rep_no_mc = cnb.analyze_sqlite(no_mc_db, layers=4)
+        assert not rep_no_mc["passed"]
+        assert any(v["gate"] == "memcpy_table_missing" for v in rep_no_mc["violations"]), rep_no_mc["violations"]
+
+        # Baseline had has_driver_table=True, current drops it -> compare_baseline must fail closed.
+        no_drv_db = _build_clean_trace(Path(td) / "no_drv.sqlite", layers=4, include_driver_table=False)
+        cur_no_drv = cnb.analyze_sqlite(no_drv_db, layers=4)
+        diff = cnb.compare_baseline(cur_no_drv, base_rep)
+        assert not diff["passed"], diff
+        assert any(r["name"] == "startup:driver_table_missing" for r in diff["regressions"]), diff["regressions"]
+
+
 def main() -> int:
     test_clean_pass_with_warmup_and_initial_prefill_trimmed()
     test_forbidden_fallback_kernels()
@@ -807,7 +843,8 @@ def main() -> int:
     test_forbid_nvtx_sync_dual_schema_tid_isolation_and_fail_closed()
     test_default_nvtx_sync_vmm_sync_per_remap_and_live_graph_inst_on_admit()
     test_driver_sync_in_nvtx_zero_remap_fail_closed_and_admit_union_report()
-    print("PASS test_check_nsys_budget (13/13)")
+    test_fail_closed_missing_cupti_tables_and_dropped_driver_table()
+    print("PASS test_check_nsys_budget (14/14)")
     return 0
 
 

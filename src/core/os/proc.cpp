@@ -156,18 +156,29 @@ bool is_wsl() noexcept {
     return cached;
 }
 
-void* open_library(std::initializer_list<const char*> names) noexcept {
+void* open_library(std::initializer_list<const char*> names, bool system_only) noexcept {
     for (const char* name : names) {
         if (!name || !*name) continue;
 #ifdef _WIN32
         try {
             const std::wstring w = win_utf8_to_wide(name);
             if (!w.empty()) {
-                if (HMODULE lib = LoadLibraryW(w.c_str())) return reinterpret_cast<void*>(lib);
+                const bool has_sep = w.find(L'\\') != std::wstring::npos ||
+                                     w.find(L'/') != std::wstring::npos;
+                DWORD flags = 0;
+                if (system_only) {
+                    flags = has_sep
+                                ? (LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
+                                : LOAD_LIBRARY_SEARCH_SYSTEM32;
+                }
+                if (HMODULE lib = LoadLibraryExW(w.c_str(), nullptr, flags)) {
+                    return reinterpret_cast<void*>(lib);
+                }
             }
         } catch (...) {
         }
 #else
+        (void)system_only;
         if (void* lib = ::dlopen(name, RTLD_LAZY | RTLD_LOCAL)) return lib;
 #endif
     }
@@ -184,23 +195,23 @@ void* library_symbol(void* lib, const char* symbol) noexcept {
 }
 
 void* open_cuda_driver_library() noexcept {
-    return open_library({"nvcuda.dll", "libcuda.so.1", "libcuda.so"});
+    return open_library({"nvcuda.dll", "libcuda.so.1", "libcuda.so"}, true);
 }
 
 void* load_nvml_library() noexcept {
 #ifdef _WIN32
-    if (void* lib = open_library({"nvml.dll"})) return lib;
+    if (void* lib = open_library({"nvml.dll"}, true)) return lib;
     try {
         const std::string pf = env_var("ProgramFiles");
         if (!pf.empty()) {
             const std::string path = pf + "\\NVIDIA Corporation\\NVSMI\\nvml.dll";
-            return open_library({path.c_str()});
+            return open_library({path.c_str()}, true);
         }
     } catch (...) {
     }
     return nullptr;
 #else
-    return open_library({"libnvidia-ml.so.1"});
+    return open_library({"libnvidia-ml.so.1"}, true);
 #endif
 }
 

@@ -226,10 +226,13 @@ inline std::string format_build_value(const DoctorReport& r, std::string_view se
     const std::string cuda_str =
         r.build.cuda_toolkit.empty() ? std::string("CUDA unknown") : std::format("CUDA {}", r.build.cuda_toolkit);
     const bool l2_on = r.build.l2_hints && (!r.cuda_ok || r.has_l2_evict_first);
+    const bool l2_cs = !r.build.l2_hints && r.cuda_ok && r.has_l2_evict_first;
     std::string l2_reason = !r.build.l2_hints ? r.build.l2_hints_reason : r.l2_evict_first_reason;
     if (l2_reason.empty()) l2_reason = "needs CUDA 13.4+ toolkit";
-    std::string out = std::format("{}{}{}", cuda_str, sep,
-                                  l2_on ? std::string("l2_hints=on") : std::format("l2_hints=off ({})", l2_reason));
+    const std::string l2_str = l2_on   ? std::string("l2_hints=on")
+                               : l2_cs ? std::format("l2_hints=cs ({})", l2_reason)
+                                       : std::format("l2_hints=off ({})", l2_reason);
+    std::string out = std::format("{}{}{}", cuda_str, sep, l2_str);
     const std::string drv = gpu::format_cuda_version(r.driver_version);
     const std::string rt = gpu::format_cuda_version(r.runtime_version);
     if (!drv.empty()) out += std::format("{}driver {}", sep, drv);

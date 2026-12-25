@@ -726,6 +726,19 @@ def analyze_sqlite(sqlite_path: Path, *, layers: int = 40, gdn_layers: int = 30,
         viols.append({"gate": "startup_vmm_handles", "detail": f"startup cuMemCreate={startup['vmm_create_calls']} (map={startup['vmm_map_calls']}, set_access={startup['vmm_set_access_calls']}, {startup['vmm_api_ms']:.2f} ms) > max {max_vmm_handles}"})
     if max_load_and_capture_ms is not None and startup["load_and_capture_ms"] > max_load_and_capture_ms:
         viols.append({"gate": "startup_load_and_capture_ms", "detail": f"load_and_capture={startup['load_and_capture_ms']:.2f} ms > max {max_load_and_capture_ms:.2f} ms"})
+    if not has_rt and (
+        require_graph
+        or expect_mega_graph
+        or max_live_graph_inst >= 0
+        or max_device_sync >= 0
+        or max_cuda_alloc >= 0
+        or max_event_sync_ms is not None
+    ):
+        viols.append({"gate": "runtime_table_missing", "detail": "CUPTI_ACTIVITY_KIND_RUNTIME table missing from trace"})
+    if not has_memcpy and max_pageable_h2d >= 0:
+        viols.append({"gate": "memcpy_table_missing", "detail": "CUPTI_ACTIVITY_KIND_MEMCPY table missing from trace"})
+    if not krows and (require_graph or expect_mega_graph):
+        viols.append({"gate": "no_kernels", "detail": "0 GPU kernels recorded in decode window"})
     if api["live_graph_inst"] > max_live_graph_inst:
         viols.append({"gate": "live_graph_inst", "detail": f"live cudaGraphInstantiate*={api['live_graph_inst']} ({api_ms['live_graph_inst_ms']:.2f} ms) > max {max_live_graph_inst}"})
     if api["device_sync"] > max_device_sync:
@@ -832,7 +845,18 @@ def compare_baseline(
         if reg_hr:
             regs.append(hr_row)
 
-        if base_st.get("has_driver_table") and cur_st.get("has_driver_table"):
+        if base_st.get("has_driver_table") and not cur_st.get("has_driver_table"):
+            missing_drv_row = {
+                "name": "startup:driver_table_missing",
+                "baseline_ms": 1.0,
+                "current_ms": 0.0,
+                "delta_ms": -1.0,
+                "delta_pct": None,
+                "status": "REGRESS",
+            }
+            startup_rows.append(missing_drv_row)
+            regs.append(missing_drv_row)
+        elif base_st.get("has_driver_table") and cur_st.get("has_driver_table"):
             for key in ("vmm_create_calls", "vmm_map_calls", "vmm_set_access_calls"):
                 b_v = int(base_st.get(key, 0))
                 c_v = int(cur_st.get(key, 0))

@@ -829,9 +829,6 @@ __device__ __forceinline__ uint32_t f32_to_e2m1_nib_sw(float x) {
 }
 
 __device__ __forceinline__ uint32_t quant_bf16x8_e2m1(const uint4& v, float inv_q) {
-#if SEPPIA_HAS_SM120_FAMILY
-    return kernels::nvfp4::quantize_bf16x8_to_e2m1x8(v, inv_q);
-#else
     float f[8];
     kernels::unpack_bf16x8(v, f);
     uint32_t out = 0u;
@@ -841,7 +838,6 @@ __device__ __forceinline__ uint32_t quant_bf16x8_e2m1(const uint4& v, float inv_
         out |= (f32_to_e2m1_nib_sw(val) << (i * 4));
     }
     return out;
-#endif
 }
 
 __global__ void __launch_bounds__(256)

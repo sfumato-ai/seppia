@@ -55,11 +55,43 @@ detect_driver_cuda() {
   printf '%s\n' "$cuda_ver"
 }
 
+detect_native_cu134_cubins_only() {
+  command -v nvidia-smi >/dev/null 2>&1 || return 1
+  caps="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null || true)"
+  [ -n "$caps" ] || return 1
+  saw_any=0
+  for cap in $caps; do
+    cap="$(printf '%s' "$cap" | tr -d ',\r')"
+    [ -n "$cap" ] || continue
+    saw_any=1
+    case "$cap" in
+      8.6|8.9|12.0) ;;
+      *) return 1 ;;
+    esac
+  done
+  [ "$saw_any" -eq 1 ]
+}
+
+select_cuda_variant() {
+  ver="$1"
+  native_only="$2"
+  major="${ver%%.*}"
+  minor="${ver#*.}"
+  minor="${minor%%.*}"
+  if [ "$major" -gt 13 ] || { [ "$major" -eq 13 ] && [ "$minor" -ge 4 ]; }; then
+    printf 'cu134\n'
+  elif [ "$major" -eq 13 ] && [ "$native_only" = "1" ]; then
+    printf 'cu134\n'
+  else
+    printf 'cu128\n'
+  fi
+}
+
 if [ -n "$REQUESTED_CUDA" ]; then
   case "$REQUESTED_CUDA" in
     cu134)
       CUDA_VARIANT="cu134"
-      printf 'Using requested CUDA variant: cu134 (L2 hints ON; requires NVIDIA driver CUDA 13.0+)\n'
+      printf 'Using requested CUDA variant: cu134 (L2 hints ON; requires NVIDIA driver CUDA 13.4+, or 13.0+ on sm_86/sm_89/sm_120)\n'
       ;;
     cu128)
       CUDA_VARIANT="cu128"
@@ -71,13 +103,15 @@ if [ -n "$REQUESTED_CUDA" ]; then
   esac
 else
   if driver_cuda="$(detect_driver_cuda)"; then
-    driver_major="${driver_cuda%%.*}"
-    if [ "$driver_major" -ge 13 ]; then
-      CUDA_VARIANT="cu134"
+    native_only="0"
+    if detect_native_cu134_cubins_only; then
+      native_only="1"
+    fi
+    CUDA_VARIANT="$(select_cuda_variant "$driver_cuda" "$native_only")"
+    if [ "$CUDA_VARIANT" = "cu134" ]; then
       printf 'Detected NVIDIA driver CUDA %s -> installing cu134 (L2 hints ON)\n' "$driver_cuda"
     else
-      CUDA_VARIANT="cu128"
-      printf 'Detected NVIDIA driver CUDA %s -> installing cu128 (CUDA 12.x driver fallback)\n' "$driver_cuda"
+      printf 'Detected NVIDIA driver CUDA %s -> installing cu128 (PTX-safe fallback; cu134 requires driver 13.4+ on non-sm_86/89/120 GPUs)\n' "$driver_cuda"
     fi
   else
     CUDA_VARIANT="cu128"

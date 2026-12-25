@@ -1,5 +1,6 @@
 #include "cli/args.h"
 #include "cli/commands.h"
+#include "core/os.h"
 
 #include <array>
 #include <cstdio>
@@ -25,6 +26,7 @@ constexpr std::array<std::pair<std::string_view, Command>, 8> k_commands{{
 }
 
 int main(int argc, char** argv) {
+    (void)seppia::os::enable_utf8_output();
     const std::string_view cmd = argc > 1 ? std::string_view(argv[1]) : std::string_view{};
     for (const auto& [name, run] : k_commands) {
         if (cmd == name) return run(argc - 1, argv + 1);

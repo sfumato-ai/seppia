@@ -103,10 +103,13 @@ void test_norm_dense_chain(const GpuContext& ctx, Rng& rng) {
         };
 
         const auto ref_waves = run_waves(paths_off);
-        const auto pdl_waves = run_waves(paths_on);
-        for (int w = 0; w < k_waves; ++w) {
-            SEPPIA_TEST_CHECK(ref_waves[w] == pdl_waves[w]);
+        if (ctx.facts.has_pdl) {
+            const auto pdl_waves = run_waves(paths_on);
+            for (int w = 0; w < k_waves; ++w) {
+                SEPPIA_TEST_CHECK(ref_waves[w] == pdl_waves[w]);
+            }
         }
+        const gpu::Paths& graph_paths = ctx.facts.has_pdl ? paths_on : paths_off;
 
         verify_graph_capture_parity(
             ctx.stream.get(),
@@ -115,12 +118,14 @@ void test_norm_dense_chain(const GpuContext& ctx, Rng& rng) {
                                norm_w.get(), m, k_cols, 1e-6f,
                                reinterpret_cast<__nv_bfloat16*>(norm_out.get()), ctx.stream.get());
                 dense::gemv_bf16(norm_out.get(), m, k_cols, w_desc, y_out.get(), ctx.facts,
-                                 paths_on, ctx.stream.get());
+                                 graph_paths, ctx.stream.get());
             },
             y_out,
             [&] { norm_out.poison_nan(ctx.stream.get()); });
     }
-    std::printf("PASS pdl_graph norm+s8tc_q6k (30 waves x M=1,4 + CUDA graph)\n");
+    std::printf("PASS %s norm+s8tc_q6k (30 waves x M=1,4 + CUDA graph; pdl=%s)\n",
+                ctx.facts.has_pdl ? "pdl_graph" : "graph_only",
+                ctx.facts.has_pdl ? "tested" : "skipped_cc<90");
 }
 
 void test_moe_chain(const GpuContext& ctx, Rng& rng) {
@@ -150,9 +155,10 @@ void test_moe_chain(const GpuContext& ctx, Rng& rng) {
     pol_off.pdl = false;
 
     moe::LaunchPolicy pol_on = pol_off;
-    pol_on.pdl = ctx.facts.has_pdl;
+    pol_on.pdl = true;
+    const moe::LaunchPolicy& pol_graph = ctx.facts.has_pdl ? pol_on : pol_off;
 
-    const moe::WorkspaceBytes wb = moe::workspace_bytes(pol_on, 4, 0, shape);
+    const moe::WorkspaceBytes wb = moe::workspace_bytes(pol_graph, 4, 0, shape);
     DeviceArray<uint8_t> ws_scratch(std::max<std::size_t>(wb.scratch_bytes, 256));
     DeviceArray<uint32_t> ws_cnt(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 16));
     moe::Workspace ws{ws_scratch.get(), ws_scratch.bytes(), ws_cnt.get(), ws_cnt.bytes()};
@@ -207,19 +213,21 @@ void test_moe_chain(const GpuContext& ctx, Rng& rng) {
         };
 
         const auto ref_waves = run_waves(pol_off);
-        const auto pdl_waves = run_waves(pol_on);
-        for (int w = 0; w < k_waves; ++w) {
-            SEPPIA_TEST_CHECK(std::memcmp(ref_waves[w].data(), pdl_waves[w].data(),
-                                          ref_waves[w].size() * sizeof(float)) == 0);
+        if (ctx.facts.has_pdl) {
+            const auto pdl_waves = run_waves(pol_on);
+            for (int w = 0; w < k_waves; ++w) {
+                SEPPIA_TEST_CHECK(std::memcmp(ref_waves[w].data(), pdl_waves[w].data(),
+                                              ref_waves[w].size() * sizeof(float)) == 0);
+            }
         }
 
         verify_graph_capture_parity(
             ctx.stream.get(),
             [&] {
-                moe::up(x_waves[0].get(), m, idx_waves[0].get(), expert, act_buf.get(), pol_on,
+                moe::up(x_waves[0].get(), m, idx_waves[0].get(), expert, act_buf.get(), pol_graph,
                         ctx.stream.get(), shape);
                 moe::down(act_buf.get(), m, idx_waves[0].get(), wts_waves[0].get(), expert, nullptr,
-                          nullptr, out_buf.get(), nullptr, ws, pol_on, ctx.stream.get(), shape);
+                          nullptr, out_buf.get(), nullptr, ws, pol_graph, ctx.stream.get(), shape);
             },
             out_buf,
             [&] {
@@ -227,7 +235,9 @@ void test_moe_chain(const GpuContext& ctx, Rng& rng) {
                 act_buf.poison_nan(ctx.stream.get());
             });
     }
-    std::printf("PASS pdl_graph moe up+down (30 waves x M=1,4 + CUDA graph)\n");
+    std::printf("PASS %s moe up+down (30 waves x M=1,4 + CUDA graph; pdl=%s)\n",
+                ctx.facts.has_pdl ? "pdl_graph" : "graph_only",
+                ctx.facts.has_pdl ? "tested" : "skipped_cc<90");
 }
 
 void test_gdn_head_chain(const GpuContext& ctx, Rng& rng) {
@@ -329,16 +339,19 @@ void test_gdn_head_chain(const GpuContext& ctx, Rng& rng) {
     };
 
     const auto ref_waves = run_waves(paths_off);
-    const auto pdl_waves = run_waves(paths_on);
-    for (int w = 0; w < k_waves; ++w) {
-        SEPPIA_TEST_CHECK(std::memcmp(ref_waves[w].logits.data(), pdl_waves[w].logits.data(),
-                                      ref_waves[w].logits.size() * sizeof(float)) == 0);
-        SEPPIA_TEST_CHECK(ref_waves[w].argmax == pdl_waves[w].argmax);
+    if (ctx.facts.has_pdl) {
+        const auto pdl_waves = run_waves(paths_on);
+        for (int w = 0; w < k_waves; ++w) {
+            SEPPIA_TEST_CHECK(std::memcmp(ref_waves[w].logits.data(), pdl_waves[w].logits.data(),
+                                          ref_waves[w].logits.size() * sizeof(float)) == 0);
+            SEPPIA_TEST_CHECK(ref_waves[w].argmax == pdl_waves[w].argmax);
+        }
     }
+    const gpu::Paths& graph_paths = ctx.facts.has_pdl ? paths_on : paths_off;
 
     verify_graph_capture_parity(
         ctx.stream.get(),
-        [&] { launch_step(0, paths_on); },
+        [&] { launch_step(0, graph_paths); },
         argmax_out,
         [&] {
             CUDA_CHECK(cudaMemcpyAsync(conv_state.get(), init_conv_dev.get(), conv_state.bytes(),
@@ -350,7 +363,9 @@ void test_gdn_head_chain(const GpuContext& ctx, Rng& rng) {
             logits.poison_nan(ctx.stream.get());
             hws_scratch.poison(0xFF, ctx.stream.get());
         });
-    std::printf("PASS pdl_graph gdn+head+argmax (30 waves M=%d + CUDA graph)\n", k_m);
+    std::printf("PASS %s gdn+head+argmax (30 waves M=%d + CUDA graph; pdl=%s)\n",
+                ctx.facts.has_pdl ? "pdl_graph" : "graph_only", k_m,
+                ctx.facts.has_pdl ? "tested" : "skipped_cc<90");
 }
 
 void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
@@ -460,16 +475,19 @@ void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
         };
 
         const auto [ref_i, ref_w] = run_waves(paths_off);
-        const auto [pdl_i, pdl_w] = run_waves(paths_on);
-        for (int w = 0; w < k_waves; ++w) {
-            SEPPIA_TEST_CHECK(ref_i[w] == pdl_i[w]);
-            SEPPIA_TEST_CHECK(std::memcmp(ref_w[w].data(), pdl_w[w].data(),
-                                          ref_w[w].size() * sizeof(float)) == 0);
+        if (ctx.facts.has_pdl) {
+            const auto [pdl_i, pdl_w] = run_waves(paths_on);
+            for (int w = 0; w < k_waves; ++w) {
+                SEPPIA_TEST_CHECK(ref_i[w] == pdl_i[w]);
+                SEPPIA_TEST_CHECK(std::memcmp(ref_w[w].data(), pdl_w[w].data(),
+                                              ref_w[w].size() * sizeof(float)) == 0);
+            }
         }
+        const gpu::Paths& graph_paths = ctx.facts.has_pdl ? paths_on : paths_off;
 
         verify_graph_capture_parity(
             ctx.stream.get(),
-            [&] { launch_chain(0, paths_on); },
+            [&] { launch_chain(0, graph_paths); },
             wts,
             [&] {
                 CUDA_CHECK(cudaMemsetAsync(rcnt.get(), 0, rcnt.bytes(), ctx.stream.get()));
@@ -480,7 +498,9 @@ void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
                 rscr.poison(0xFF, ctx.stream.get());
             });
     }
-    std::printf("PASS pdl_graph s8tc_split+router256 (30 waves x M=1,8 + CUDA graph)\n");
+    std::printf("PASS %s s8tc_split+router256 (30 waves x M=1,8 + CUDA graph; pdl=%s)\n",
+                ctx.facts.has_pdl ? "pdl_graph" : "graph_only",
+                ctx.facts.has_pdl ? "tested" : "skipped_cc<90");
 
     const moe::Shape q4_sh{.hidden = 2048, .inter = 512, .experts = 256, .top_k = 8, .softcap_act = false};
     constexpr int k_q4_max_m = 8;
@@ -504,8 +524,9 @@ void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
     pol_off.has_clusters = ctx.facts.has_clusters;
     pol_off.pdl = false;
     moe::LaunchPolicy pol_on = pol_off;
-    pol_on.pdl = ctx.facts.has_pdl;
-    const moe::WorkspaceBytes mwb = moe::workspace_bytes(pol_on, k_q4_max_m, 0, q4_sh);
+    pol_on.pdl = true;
+    const moe::LaunchPolicy& pol_graph = ctx.facts.has_pdl ? pol_on : pol_off;
+    const moe::WorkspaceBytes mwb = moe::workspace_bytes(pol_graph, k_q4_max_m, 0, q4_sh);
     DeviceArray<uint8_t> mscr(std::max<std::size_t>(mwb.scratch_bytes, 256));
     DeviceArray<uint32_t> mcnt(std::max<std::size_t>(mwb.counter_bytes / sizeof(uint32_t), 128));
     moe::Workspace mws{mscr.get(), mscr.bytes(), mcnt.get(), mcnt.bytes()};
@@ -539,20 +560,24 @@ void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
                 return mout.download();
             };
             const auto ref_o = run_once(pol_off);
-            const auto pdl_o = run_once(pol_on);
-            SEPPIA_TEST_CHECK(
-                std::memcmp(ref_o.data(), pdl_o.data(), ref_o.size() * sizeof(float)) == 0);
+            if (ctx.facts.has_pdl) {
+                const auto pdl_o = run_once(pol_on);
+                SEPPIA_TEST_CHECK(
+                    std::memcmp(ref_o.data(), pdl_o.data(), ref_o.size() * sizeof(float)) == 0);
+            }
             verify_graph_capture_parity(
                 ctx.stream.get(),
                 [&] {
                     moe::down(act_buf.get(), q4_m, didx.get(), dwts.get(), ex, nullptr, nullptr,
-                              mout.get(), nullptr, mws, pol_on, ctx.stream.get(), q4_sh);
+                              mout.get(), nullptr, mws, pol_graph, ctx.stream.get(), q4_sh);
                 },
                 mout,
                 [&] { mscr.poison(0xFF, ctx.stream.get()); });
         }
     }
-    std::printf("PASS pdl_graph qwen4 moe::down q4_k/q5_k/q6_k (M=1,8 + CUDA graph)\n");
+    std::printf("PASS %s qwen4 moe::down q4_k/q5_k/q6_k (M=1,8 + CUDA graph; pdl=%s)\n",
+                ctx.facts.has_pdl ? "pdl_graph" : "graph_only",
+                ctx.facts.has_pdl ? "tested" : "skipped_cc<90");
 }
 
 void test_wave2a_s8tc_m64_and_sh9_pdl(const GpuContext& ctx, Rng& rng) {
@@ -589,7 +614,13 @@ void test_wave2a_s8tc_m64_and_sh9_pdl(const GpuContext& ctx, Rng& rng) {
     pol_off.smem_block_optin_bytes = ctx.facts.smem_block_optin_bytes;
     pol_off.pdl = false;
     moe::LaunchPolicy pol_on = pol_off;
-    pol_on.pdl = ctx.facts.has_pdl;
+    pol_on.pdl = true;
+
+    if (!ctx.facts.has_pdl) {
+        std::printf("SKIP pdl_graph wave2a s8tc M=64 & SharedExpert (sm_%d < sm_90 lacks PDL)\n",
+                    ctx.facts.cc());
+        return;
+    }
 
     {
         constexpr int m = 64;

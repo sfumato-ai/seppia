@@ -37,6 +37,7 @@ AUTO_MAX_CTX_ALLOWED_WARN_TAGS: frozenset[str] = frozenset(
     {"auto_embed_host", "ctx_reconciled_post_capture"}
 )
 _WARN_TAG_RE = re.compile(r"^([A-Za-z0-9_]+)\(")
+_DECODE_GRAPH_ON_RE = re.compile(r"\bdecode_graph=ON(?:\([^)]*\))?(?=\s|$)")
 _DECODE_GRAPH_OFF_RE = re.compile(r"\bdecode_graph=OFF(?:\([^)]*\))?(?=\s|$)")
 
 # Different salts force cold admissions. Equal salts make true prefix extensions.
@@ -173,11 +174,13 @@ def exercise(
             "growth_recoveries": recovered, "growth_turns": turns}
 
 
-def parse_perf_log_delta(log_path: Path, offset: int) -> tuple[int, list[str], int]:
-    """Read new log bytes from offset and return (decode_graph_off_count, warn_tags, new_offset)."""
+def parse_perf_log_delta_stats(log_path: Path, offset: int) -> tuple[int, int, int, list[str], int]:
+    """Read new log bytes from offset and return (perf_lines_seen, decode_graph_on_count, decode_graph_off_count, warn_tags, new_offset)."""
     text = log_path.read_text(encoding="utf-8", errors="replace")
     start = max(0, min(offset, len(text)))
     delta = text[start:]
+    perf_lines_seen = 0
+    decode_graph_on_count = 0
     decode_graph_off_count = 0
     warn_tags: list[str] = []
     for line in delta.splitlines():
@@ -186,9 +189,19 @@ def parse_perf_log_delta(log_path: Path, offset: int) -> tuple[int, list[str], i
             for raw_item in body.split(";"):
                 if tag := _extract_warn_tag(raw_item):
                     warn_tags.append(tag)
-        elif "[seppia:perf]" in line and _DECODE_GRAPH_OFF_RE.search(line):
-            decode_graph_off_count += 1
-    return decode_graph_off_count, warn_tags, len(text)
+        elif "[seppia:perf]" in line:
+            perf_lines_seen += 1
+            if _DECODE_GRAPH_OFF_RE.search(line):
+                decode_graph_off_count += 1
+            elif _DECODE_GRAPH_ON_RE.search(line):
+                decode_graph_on_count += 1
+    return perf_lines_seen, decode_graph_on_count, decode_graph_off_count, warn_tags, len(text)
+
+
+def parse_perf_log_delta(log_path: Path, offset: int) -> tuple[int, list[str], int]:
+    """Read new log bytes from offset and return (decode_graph_off_count, warn_tags, new_offset)."""
+    _, _, decode_graph_off_count, warn_tags, new_offset = parse_perf_log_delta_stats(log_path, offset)
+    return decode_graph_off_count, warn_tags, new_offset
 
 
 def _extract_warn_tag(raw_item: str) -> str:

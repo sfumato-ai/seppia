@@ -87,8 +87,10 @@ class _FakeSoakServer:
         restore_via_metrics_only: bool = False,
         enable_admin_listener: bool = False,
         admin_api_key: str = "",
+        log_path: Path | None = None,
     ) -> None:
         self.max_ctx = max_ctx
+        self.log_path = log_path
         self.wedged_slots_after_abort = wedged_slots_after_abort
         self.drift_solo_on_call = drift_solo_on_call
         self.drift_batch_on_call = drift_batch_on_call
@@ -289,6 +291,9 @@ class _FakeSoakServer:
                         if parent.drift_batch_on_call is not None and call_no >= parent.drift_batch_on_call and concurrent_now >= 2:
                             reply = "CORRUPTED BATCH OUTPUT DRIFT"
                         comp_toks = 16
+                        if parent.log_path is not None:
+                            with parent._lock, parent.log_path.open("a", encoding="utf-8") as lf:
+                                lf.write("[seppia:perf] decode_graph=ON(replays=12) generated=16\n")
                         self._send_json(
                             200,
                             {
@@ -469,42 +474,63 @@ class SoakTestSuite(unittest.TestCase):
         self.assertAlmostEqual(slope, 2.5, places=6)
 
     def test_clean_multi_cycle_soak_green_and_exact_schema(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="seppia_soak_ok_") as td, _FakeSoakServer() as srv:
+        with tempfile.TemporaryDirectory(prefix="seppia_soak_ok_") as td:
             log = Path(td) / "server.log"
-            log.write_text("[seppia:perf] decode_graph=ON(replays=12) generated=16\n", encoding="utf-8")
-            samples = [
-                soak_test.ProcessSample(vram_mib=18432.0, rss_mib=2048.0, fd_count=32),
-                soak_test.ProcessSample(vram_mib=18432.0, rss_mib=2048.0, fd_count=32),
-                soak_test.ProcessSample(vram_mib=18432.0, rss_mib=2048.0, fd_count=32),
-                soak_test.ProcessSample(vram_mib=18432.0, rss_mib=2048.0, fd_count=32),
-            ]
-            rep = soak_test.run_soak(
-                srv.url,
-                server_pid=12345,
-                log_path=log,
-                max_cycles=3,
-                concurrency=2,
-                cancel_burst_size=2,
-                allowed_warn_tags=frozenset({"auto_embed_host", "ctx_reconciled_post_capture"}),
-                validate_fn=lambda: 0.0,
-                sampler=_SequenceSampler(samples),
-                clock=_FakeClock(step_s=60.0),
-                sleep_fn=lambda _s: None,
-            )
-            self.assertTrue(rep["passed"], rep["failures"])
-            for key in REQUIRED_RECEIPT_KEYS:
-                self.assertIn(key, rep)
-            self.assertEqual(rep["cycles"], 3)
-            self.assertEqual(rep["vram_delta_mib"], 0.0)
-            self.assertEqual(rep["fd_delta"], 0)
-            self.assertEqual(rep["rss_slope_kib_per_cycle"], 0.0)
-            self.assertEqual(rep["rss_slope_mib_per_hr"], 0.0)
-            self.assertEqual(rep["solo_accuracy_mismatches"], 0)
-            self.assertEqual(rep["batch_identity_mismatches"], 0)
-            self.assertEqual(rep["validate_max_kl"], 0.0)
-            self.assertEqual(rep["decode_graph_off_count"], 0)
-            self.assertEqual(rep["forbidden_warns"], [])
-            self.assertGreaterEqual(rep["aborts_total"], 8)
+            log.write_text("", encoding="utf-8")
+            with _FakeSoakServer(log_path=log) as srv:
+                samples = [
+                    soak_test.ProcessSample(vram_mib=18432.0, rss_mib=2048.0, fd_count=32),
+                    soak_test.ProcessSample(vram_mib=18432.0, rss_mib=2048.0, fd_count=32),
+                    soak_test.ProcessSample(vram_mib=18432.0, rss_mib=2048.0, fd_count=32),
+                    soak_test.ProcessSample(vram_mib=18432.0, rss_mib=2048.0, fd_count=32),
+                ]
+                rep = soak_test.run_soak(
+                    srv.url,
+                    server_pid=12345,
+                    log_path=log,
+                    max_cycles=3,
+                    concurrency=2,
+                    cancel_burst_size=2,
+                    allowed_warn_tags=frozenset({"auto_embed_host", "ctx_reconciled_post_capture"}),
+                    validate_fn=lambda: 0.0,
+                    sampler=_SequenceSampler(samples),
+                    clock=_FakeClock(step_s=60.0),
+                    sleep_fn=lambda _s: None,
+                )
+                self.assertTrue(rep["passed"], rep["failures"])
+                for key in REQUIRED_RECEIPT_KEYS:
+                    self.assertIn(key, rep)
+                self.assertEqual(rep["cycles"], 3)
+                self.assertEqual(rep["vram_delta_mib"], 0.0)
+                self.assertEqual(rep["fd_delta"], 0)
+                self.assertEqual(rep["rss_slope_kib_per_cycle"], 0.0)
+                self.assertEqual(rep["rss_slope_mib_per_hr"], 0.0)
+                self.assertEqual(rep["solo_accuracy_mismatches"], 0)
+                self.assertEqual(rep["batch_identity_mismatches"], 0)
+                self.assertEqual(rep["validate_max_kl"], 0.0)
+                self.assertEqual(rep["decode_graph_off_count"], 0)
+                self.assertGreater(rep["perf_lines_seen"], 0)
+                self.assertGreater(rep["decode_graph_on_count"], 0)
+                self.assertEqual(rep["forbidden_warns"], [])
+                self.assertGreaterEqual(rep["aborts_total"], 8)
+
+            # Silent log emitting 0 [seppia:perf] lines during soak MUST fail closed.
+            silent_log = Path(td) / "silent.log"
+            silent_log.write_text("[seppia:perf] decode_graph=ON(replays=12) generated=16\n", encoding="utf-8")
+            with _FakeSoakServer() as silent_srv:
+                rep_silent = soak_test.run_soak(
+                    silent_srv.url,
+                    server_pid=12345,
+                    log_path=silent_log,
+                    max_cycles=2,
+                    concurrency=2,
+                    cancel_burst_size=1,
+                    sampler=_SequenceSampler([soak_test.ProcessSample(18432.0, 2048.0, 32)]),
+                    clock=_FakeClock(step_s=60.0),
+                    sleep_fn=lambda _s: None,
+                )
+                self.assertFalse(rep_silent["passed"])
+                self.assertTrue(any("perf_lines_seen=0" in f for f in rep_silent["failures"]), rep_silent["failures"])
 
     def test_red_vram_rss_fd_leaks_and_zero_sampler_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory(prefix="seppia_soak_leaks_") as td, _FakeSoakServer() as srv:
@@ -860,6 +886,8 @@ class SoakTestSuite(unittest.TestCase):
             "tok_s_end": 119.5,
             "throughput_retention_ratio": 0.9958,
             "decode_graph_off_count": 0,
+            "decode_graph_on_count": 12,
+            "perf_lines_seen": 12,
             "forbidden_warns": [],
             "failures": [],
             "passed": True,
@@ -890,6 +918,10 @@ class SoakTestSuite(unittest.TestCase):
 
         bad_m4 = dict(m4_res, soak=dict(fake_soak, passed=False, failures=["vram_delta_mib=16.0 > 0.0"]))
         self.assertTrue(any("soak failed" in f for f in gate.evaluate_case_floors("M4_soak_smoke", bad_m4)))
+
+        # Never fabricate ON(soak) when perf_lines_seen == 0.
+        silent_soak = dict(fake_soak, perf_lines_seen=0, decode_graph_on_count=0)
+        self.assertEqual(gate._soak_decode_graph(silent_soak), "N/A")
 
     def test_vmm_shrink_and_tier_park_restore_transitions_green_and_red(self) -> None:
         steady = _SequenceSampler([soak_test.ProcessSample(18000.0, 2048.0, 32)])

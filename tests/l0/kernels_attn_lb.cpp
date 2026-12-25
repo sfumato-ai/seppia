@@ -485,7 +485,8 @@ bool check_pack(const LbFmt& f, const std::vector<float>& rk, const std::vector<
     return ok;
 }
 
-bool run_decode_lb(const GpuContext& ctx, Rng& rng, const LbFmt& f, int m, int p0) {
+bool run_decode_lb(const GpuContext& ctx, Rng& rng, const LbFmt& f, int m, int p0,
+                   bool check_packed) {
     std::vector<float> proj(static_cast<std::size_t>(m) * k_r);
     for (int mi = 0; mi < m; ++mi) {
         for (int r = 0; r < k_r; ++r) {
@@ -522,7 +523,6 @@ bool run_decode_lb(const GpuContext& ctx, Rng& rng, const LbFmt& f, int m, int p
     attn::pack_kv(pk, ctx.stream.get());
     ctx.sync();
 
-    const bool check_packed = (p0 == 0 && m == 1);
     const auto packed_k = check_packed ? dk.download() : std::vector<uint8_t>{};
     const auto packed_v = check_packed ? dv.download() : std::vector<uint8_t>{};
 
@@ -702,10 +702,11 @@ int main(int argc, char** argv) {
         for (const LbFmt& f : k_formats) {
             for (int p0 : p0s) {
                 for (int m : ms) {
-                    ok &= run_decode_lb(ctx, rng, f, m, p0);
+                    const bool check_packed = (p0 == p0s.front() && m == 1);
+                    ok &= run_decode_lb(ctx, rng, f, m, p0, check_packed);
                 }
             }
-            if (!fast) ok &= run_decode_lb(ctx, rng, f, 3, 4637);
+            if (!fast) ok &= run_decode_lb(ctx, rng, f, 3, 4637, false);
             ok &= run_prefill_lb(ctx, rng, f, 0, 77);
             if (!fast) ok &= run_prefill_lb(ctx, rng, f, 1500, 256);
         }
