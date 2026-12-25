@@ -1,9 +1,9 @@
 {
   "allow": {
     "libseppia_kernels_moe.a:up.cu.o:dequant_chunk32_kernel": "L0 test oracle (moe::dequant_experts)",
+    "libseppia_kernels_moe.a:up.cu.o:dequant_mxfp4_col_g32_kernel": "L0 test oracle (moe::dequant_experts)",
     "libseppia_kernels_moe.a:up.cu.o:dequant_mxfp8_kernel": "L0 test oracle (moe::dequant_experts)",
     "libseppia_kernels_moe.a:up.cu.o:dequant_nvfp4_kernel": "L0 test oracle (moe::dequant_experts)",
-    "libseppia_kernels_attn.a:gqa_pack.cu.o:gqa_seal_win_copy_kernel": "test-only legacy wrapper (gqa_backup_seal_win / gqa_restore_seal_win)",
     "libseppia_kernels_attn.a:mla_pack.cu.o:compress_window_seq_kernel": "test-only legacy wrapper (compress_window / compress_window_commit)",
     "libseppia_kernels_attn.a:prefill.cu.o:rel_logits_kernel": "test-only legacy wrapper (rel_logits_impl)",
     "libseppia_kernels_dense.a:rows.cu.o:head_logits_kernel": "test-only legacy wrapper (dense::head_logits)",
@@ -16,19 +16,6 @@
     "libseppia_model_deepseek.a:dspark.cu.o:remap_expert_indices_kernel": "test-only legacy wrapper (deepseek::dspark::remap_expert_indices)",
     "libseppia_models_common.a:ops.cu.o:scale_unpad_kernel": "test-only legacy wrapper (hybrid_ops::scale_bf16_unpad)",
     "libseppia_models_common.a:ops.cu.o:scale_unpad_vec4_multirow_kernel": "test-only legacy wrapper (hybrid_ops::scale_bf16_unpad)",
-    "shared:seppia::models::hybrid_ops::apply_solo_step_args_kernel": "test-only legacy wrapper (hybrid_ops::apply_solo_step_args)",
-    "shared:seppia::models::hybrid_ops::copy_strided_bf16_kernel": "test-only legacy wrapper (hybrid_ops::copy_strided_bf16)",
-    "shared:seppia::kernels::nvfp4::quantize_cta_kernel": {
-      "reason": "header kernel live in sm_120a builds (block_gemm_120a / wgemm_120a); uncalled on non-120a builds",
-      "arch": "non_sm120a"
-    },
-    "shared:seppia::kernels::nvfp4::quantize_large_kernel": {
-      "reason": "header kernel live in sm_120a builds (block_gemm_120a / wgemm_120a); uncalled on non-120a builds",
-      "arch": "non_sm120a"
-    },
-    "shared:seppia::kernels::nvfp4::quantize_warp_kernel": {
-      "reason": "header kernel live in sm_120a builds (block_gemm_120a / wgemm_120a); uncalled on non-120a builds",
-      "arch": "non_sm120a"
-    }
+    "shared:seppia::models::hybrid_ops::apply_solo_step_args_kernel": "test-only legacy wrapper (hybrid_ops::apply_solo_step_args)"
   }
 }
