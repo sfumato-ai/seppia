@@ -574,9 +574,12 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
             st.flush_h2d_in_flight = false;
         }
         auto pinned_opt = cuda::try_pin(pinned_bytes);
-        SEPPIA_CHECK(pinned_opt.has_value(),
-                     "nemochonk::allocate_state_core: failed to pin host IO buffer");
-        st.io_pinned = std::move(*pinned_opt);
+        if (!pinned_opt.has_value()) {
+            perf::state().note("unpinned_host",
+                               "nemochonk: IO staging buffer fell back to pageable");
+        }
+        st.io_pinned = pinned_opt.has_value() ? std::move(*pinned_opt)
+                                              : cuda::PinnedHost::unpinned(pinned_bytes);
         auto* hp = static_cast<std::byte*>(st.io_pinned.data());
         st.host_out_token_pinned = reinterpret_cast<int32_t*>(hp);
         hp += math::align_up(sizeof(int32_t) * k_max_step_rows, k_align);

@@ -667,8 +667,8 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
                 for (int t = lo; t < hi; ++t) vis_rows.push_back(t - pos0);
             }
             if (!vis_rows.empty()) {
-                vis_stage =
-                    cuda::Arena(math::align_up(vis_rows.size() * row_b, model::k_align_bytes));
+                vis_stage.resize(
+                    math::align_up(vis_rows.size() * row_b, model::k_align_bytes));
                 auto* dst = reinterpret_cast<uint16_t*>(vis_stage.data());
                 std::size_t out_idx = 0;
                 for (const EncodedImage& ei : encoded_imgs) {

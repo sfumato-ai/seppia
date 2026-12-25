@@ -1,5 +1,6 @@
 #include "models/nemochonk/load.h"
 
+#include "core/admission.h"
 #include "core/capacity.h"
 #include "core/check.h"
 #include "core/checkpoint.h"
@@ -1725,9 +1726,12 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                         dev_out = static_cast<const std::byte*>(pin->device_ptr());
                         return std::move(*pin);
                     }
-                    SEPPIA_CHECK(
-                        os::has_ram_headroom(pending_unpinned_bytes + bytes, k_host_ram_floor),
-                        "nemochonk::load: insufficient host RAM headroom for spilled experts");
+                    if (!os::has_ram_headroom(pending_unpinned_bytes + bytes, k_host_ram_floor)) {
+                        throw admission::Exhausted(
+                            {admission::ResourceKind::ram},
+                            "nemochonk::load: insufficient host RAM headroom for spilled experts",
+                            {}, pending_unpinned_bytes + bytes);
+                    }
                     pending_unpinned_bytes += bytes;
                     unpinned_out = true;
                     if (!noted_unpinned_host) {
@@ -1747,8 +1751,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                   "(layer %d, %s, requested %.1f MiB): ",
                                   lw.block_idx, tag,
                                   static_cast<double>(bytes) / static_cast<double>(std::size_t{1} << 20));
-                    SEPPIA_CHECK(false, std::string(hdr) +
-                                            (pin_err.empty() ? "unknown error" : pin_err));
+                    const std::string msg =
+                        std::string(hdr) + (pin_err.empty() ? "unknown error" : pin_err);
+                    throw admission::Exhausted({admission::ResourceKind::pin}, msg.c_str(), {},
+                                               bytes);
                 }
                 dev_out = static_cast<const std::byte*>(dev);
                 return std::move(*pin);
@@ -2180,10 +2186,14 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     std::string pin_err;
                     auto pin = cuda::try_pin(bytes, os::host_pin_headroom_bytes(), &pin_err);
                     void* dev = pin ? pin->device_ptr(&pin_err) : nullptr;
-                    SEPPIA_CHECK(
-                        pin.has_value() && dev != nullptr,
-                        "nemochonk::load: failed to pin host RAM for EXL3 experts (" +
-                            std::string(tag) + "): " + (pin_err.empty() ? "unknown error" : pin_err));
+                    if (!pin.has_value() || dev == nullptr) {
+                        const std::string msg =
+                            "nemochonk::load: failed to pin host RAM for EXL3 experts (" +
+                            std::string(tag) + "): " +
+                            (pin_err.empty() ? "unknown error" : pin_err);
+                        throw admission::Exhausted({admission::ResourceKind::pin}, msg.c_str(), {},
+                                                   bytes);
+                    }
                     void* host = pin->data();
                     exl3_host_bytes += bytes;
                     w->moe_pinned.push_back(std::move(*pin));

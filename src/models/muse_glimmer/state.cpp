@@ -580,9 +580,12 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
             st.flush_h2d_in_flight = false;
         }
         auto pinned_opt = cuda::try_pin(pb.offset);
-        SEPPIA_CHECK(pinned_opt.has_value(),
-                     "muse_glimmer::allocate_state_core: failed to pin host IO buffer");
-        st.io_pinned = std::move(*pinned_opt);
+        if (!pinned_opt.has_value()) {
+            perf::state().note("unpinned_host",
+                               "muse_glimmer: IO staging buffer fell back to pageable");
+        }
+        st.io_pinned = pinned_opt.has_value() ? std::move(*pinned_opt)
+                                              : cuda::PinnedHost::unpinned(pb.offset);
         if (!st.ev_flush_h2d_done) st.ev_flush_h2d_done = cuda::Event::create();
         st.flush_h2d_in_flight = false;
         auto* hp = static_cast<std::byte*>(st.io_pinned.data());

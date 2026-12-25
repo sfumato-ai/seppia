@@ -1212,6 +1212,529 @@ def test_pp_branch_header_and_launch_dense_pdl() -> None:
         ], f"expected pdl-missing-wait on line 19, got {by_rule}"
 
 
+def test_s1_raw_device_vram_info() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_s1_") as td:
+        root = Path(td)
+        for rel in (
+            "src/models/qwen4/state.cpp",
+            "src/nn/linear.cpp",
+            "src/tier/host.cpp",
+            "src/engine/live.cpp",
+            "src/lora/fold.cpp",
+            "src/edit/upload.cpp",
+        ):
+            p = write_case(
+                root,
+                rel,
+                "\n".join(
+                    [
+                        "void f(int dev, std::size_t* a, std::size_t* b) {",
+                        "  (void)cuda::device_vram_info(dev);",
+                        "  (void)cuda::try_device_vram_info(dev);",
+                        "  cudaMemGetInfo(a, b);",
+                        "  cuMemGetInfo(a, b);",
+                        "  (void)cuda::telemetry_vram_info(dev);",
+                        "  (void)cuda::available_vram_above_floor(dev, 1024);",
+                        "}",
+                    ]
+                )
+                + "\n",
+            )
+            hits = [f for f in perf_lint.scan_file(p, root=root) if f.rule == "raw-device-vram-info"]
+            assert [h.line for h in hits] == [2, 3, 4, 5], f"{rel}: {hits}"
+
+        for rel in ("src/core/capacity.cpp", "src/gpu/vram.cpp", "src/cli/doctor.cpp"):
+            p = write_case(
+                root,
+                rel,
+                "void f(int d) { (void)cuda::device_vram_info(d); (void)cuda::try_device_vram_info(d); }\n",
+            )
+            hits = [f for f in perf_lint.scan_file(p, root=root) if f.rule == "raw-device-vram-info"]
+            assert not hits, f"{rel} should be allowed, got {hits}"
+
+
+def test_s2_raw_ram_available_bytes() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_s2_") as td:
+        root = Path(td)
+        write_case(
+            root,
+            "CMakeLists.txt",
+            "seppia_static_library(seppia_models_common_host\n  src/models/common/custom_host_only.cpp\n)\n",
+        )
+        bad_cuda = write_case(
+            root,
+            "src/models/qwen4/load.cpp",
+            "\n".join(
+                [
+                    "void f() {",
+                    "  (void)os::ram_available_bytes();",
+                    "  (void)os::host_capacity();",
+                    "  (void)os::host_mem_info();",
+                    "  (void)os::ram_total_bytes();",
+                    "  (void)cuda::available_ram_above_floor(0);",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        hits = [f for f in perf_lint.scan_file(bad_cuda, root=root) if f.rule == "raw-ram-available-bytes"]
+        assert [h.line for h in hits] == [2, 3, 4], hits
+
+        bad_kernel = write_case(
+            root,
+            "src/kernels/dense/op.cu",
+            "void f() { (void)os::ram_available_bytes(); (void)os::host_mem_info(); }\n",
+        )
+        khits = [f for f in perf_lint.scan_file(bad_kernel, root=root) if f.rule == "raw-ram-available-bytes"]
+        assert [h.line for h in khits] == [1, 1], khits
+
+        live_file = write_case(
+            root,
+            "src/engine/live.cpp",
+            "\n".join(
+                [
+                    "void probe_live_hardware() {",
+                    "  auto m = os::host_mem_info();",
+                    "  (void)m;",
+                    "}",
+                    "void bad() {",
+                    "  (void)os::ram_available_bytes();",
+                    "  (void)os::host_capacity();",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        lhits = [f for f in perf_lint.scan_file(live_file, root=root) if f.rule == "raw-ram-available-bytes"]
+        assert [h.line for h in lhits] == [6, 7], lhits
+
+        tier_file = write_case(
+            root,
+            "src/tier/make.cpp",
+            "\n".join(
+                [
+                    "void ok() { (void)vram::probe_host_budget(os::host_mem_info()); }",
+                    "void bad() { (void)os::ram_available_bytes(); (void)os::host_capacity(); }",
+                ]
+            )
+            + "\n",
+        )
+        thits = [f for f in perf_lint.scan_file(tier_file, root=root) if f.rule == "raw-ram-available-bytes"]
+        assert [h.line for h in thits] == [2], thits
+
+        for ok_rel in (
+            "src/models/qwen4/load_host.cpp",
+            "src/models/common/custom_host_only.cpp",
+            "src/models/common/host_table.cpp",
+            "src/cli/doctor.cpp",
+        ):
+            p = write_case(
+                root,
+                ok_rel,
+                "void f() { (void)os::ram_available_bytes(); (void)os::host_mem_info(); }\n",
+            )
+            ok_hits = [f for f in perf_lint.scan_file(p, root=root) if f.rule == "raw-ram-available-bytes"]
+            assert not ok_hits, f"{ok_rel} should be allowed, got {ok_hits}"
+
+
+def test_s3_arena_double_peak_assign() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_s3_") as td:
+        root = Path(td)
+        bad = write_case(
+            root,
+            "src/models/qwen4/state.cpp",
+            "\n".join(
+                [
+                    "void f(cuda::Arena& a, std::size_t n, Stream s) {",
+                    "  a = cuda::Arena(n);",
+                    "  a = cuda::Arena{};",
+                    "  a = cuda::Arena();",
+                    "  auto fresh = cuda::Arena(n);",
+                    "  a.resize(n, s);",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        hits = [f for f in perf_lint.scan_file(bad, root=root) if f.rule == "arena-double-peak-assign"]
+        assert [h.line for h in hits] == [2], hits
+
+        storage_case = write_case(
+            root,
+            "src/core/bad_arena.h",
+            "\n".join(
+                [
+                    "struct BadArena {",
+                    "  cuda::DeviceBuffer storage_;",
+                    "  void bad_resize(std::size_t n) {",
+                    "    storage_ = DeviceBuffer(n);",
+                    "  }",
+                    "  void good_resize(std::size_t n) {",
+                    "    storage_.reset();",
+                    "    if (n > 0) storage_ = DeviceBuffer(n);",
+                    "  }",
+                    "  void good_empty_check(std::size_t n) {",
+                    "    SEPPIA_CHECK(!storage_, \"must be empty\");",
+                    "    storage_ = DeviceBuffer(n);",
+                    "  }",
+                    "};",
+                ]
+            )
+            + "\n",
+        )
+        shits = [f for f in perf_lint.scan_file(storage_case, root=root) if f.rule == "arena-double-peak-assign"]
+        assert [h.line for h in shits] == [4], shits
+
+
+def test_s4_discarded_raii_guard() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_s4_") as td:
+        root = Path(td)
+        case = write_case(
+            root,
+            "src/models/qwen4/guards.cpp",
+            "\n".join(
+                [
+                    "void f(const ReclaimTargets& t, admission::Ledger& ledger, SpillMoe* spill, Stream s) {",
+                    "  (void)reclaim_vram(t, 1024);",
+                    "  static_cast<void>(admission::Ledger::Budget(ledger, {}));",
+                    "  (void)spill->begin_prefill(64, 1024, s, 64);",
+                    "  reclaim_vram(t, 1024);",
+                    "  admission::Ledger::Budget(ledger, {});",
+                    "  spill->begin_prefill(64, 1024, s, 64);",
+                    "  (void)reclaim_vram_host(ops, 1024, 0);",
+                    "  VramLoan loan = reclaim_vram(t, 1024);",
+                    "  admission::Ledger::Budget ok_budget(ledger, {});",
+                    "  SpillMoe::PrefillGuard ok_guard = spill->begin_prefill(64, 1024, s, 64);",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        hits = [f for f in perf_lint.scan_file(case, root=root) if f.rule == "discarded-raii-guard"]
+        assert [h.line for h in hits] == [2, 3, 4, 5, 6, 7], hits
+
+        bad_loan = write_case(root, "src/models/common/vram_reclaim_bad.h", "class VramLoan { public: VramLoan() = default; };\n")
+        bl_hits = [f for f in perf_lint.scan_file(bad_loan, root=root) if f.rule == "discarded-raii-guard"]
+        assert [h.line for h in bl_hits] == [1], bl_hits
+
+        good_loan = write_case(root, "src/models/common/vram_reclaim_ok.h", "class [[nodiscard]] VramLoan { public: VramLoan() = default; };\n")
+        gl_hits = [f for f in perf_lint.scan_file(good_loan, root=root) if f.rule == "discarded-raii-guard"]
+        assert not gl_hits, gl_hits
+
+
+def test_s5_drafter_missing_clear_caches() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_s5_") as td:
+        root = Path(td)
+        write_case(
+            root,
+            "src/models/common/spec/suffix_hybrid.h",
+            "template <class Inner, class Base = draft::Drafter>\n"
+            "class SuffixHybridMixin : public Base {\n"
+            "  void reset(Stream s) override {}\n"
+            "};\n",
+        )
+        write_case(
+            root,
+            "src/models/common/spec/suffix_drafter.cpp",
+            "class SuffixDrafter final : public Drafter {\n"
+            "  Kind kind() const noexcept override { return Kind::suffix; }\n"
+            "};\n",
+        )
+        write_case(
+            root,
+            "src/models/alpha/dspark.h",
+            "class DeviceDrafter : public Drafter {\n"
+            "  virtual const void* prop() const noexcept = 0;\n"
+            "};\n"
+            "class BadDspark final : public DeviceDrafter {\n"
+            "  cuda::Heap heap_;\n"
+            "  const void* prop() const noexcept override { return nullptr; }\n"
+            "};\n"
+            "class GoodDspark final : public DeviceDrafter {\n"
+            "  cuda::Heap heap_;\n"
+            "  const void* prop() const noexcept override { return nullptr; }\n"
+            "  void clear_caches() override;\n"
+            "};\n"
+            "class GoodHybrid final : public SuffixHybridMixin<GoodDspark> {};\n",
+        )
+        findings, _ = perf_lint.scan_tree(root)
+        hits = [(f.file, f.line) for f in findings if f.rule == "drafter-missing-clear-caches"]
+        assert hits == [
+            ("src/models/alpha/dspark.h", 4),
+            ("src/models/common/spec/suffix_hybrid.h", 2),
+        ], hits
+
+
+def test_s6_wddm_compile_time_windows() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_s6_") as td:
+        root = Path(td)
+        bad = write_case(
+            root,
+            "src/models/common/elastic_vmm.cpp",
+            "\n".join(
+                [
+                    "void f(bool& is_wddm, bool& vmm_ram_parking, std::size_t r, std::size_t c, std::size_t g) {",
+                    "  if constexpr (os::k_is_windows) { return; }",
+                    "  is_wddm = os::k_is_windows;",
+                    "  vmm_ram_parking = !os::k_is_windows;",
+                    "  (void)choose_vmm_grow_step_bytes(r, c, g, os::k_is_windows, true);",
+                    "  is_wddm = facts.is_wddm;",
+                    "  (void)choose_vmm_grow_step_bytes(r, c, g, is_wddm, true);",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        hits = [f for f in perf_lint.scan_file(bad, root=root) if f.rule == "wddm-compile-time-windows"]
+        assert [h.line for h in hits] == [2, 3, 4, 5], hits
+
+        for ok_rel, content in (
+            ("src/core/os/mem.cpp", "void f() { if constexpr (os::k_is_windows) {} }\n"),
+            ("src/gpu/vram.cpp", "void f() { if (os::k_is_windows) { /* LUID check */ } }\n"),
+            ("src/engine/live.cpp", "void f() { HostSnapshot h{.is_windows = os::k_is_windows}; (void)h; }\n"),
+            ("src/core/memory.cpp", "void f() { if (!os::k_is_windows) return; os::trim_working_set(); }\n"),
+        ):
+            p = write_case(root, ok_rel, content)
+            ok_hits = [f for f in perf_lint.scan_file(p, root=root) if f.rule == "wddm-compile-time-windows"]
+            assert not ok_hits, f"{ok_rel} should be allowed, got {ok_hits}"
+
+
+def test_s7_graph_clear_missing_stream() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_s7_") as td:
+        root = Path(td)
+        write_case(
+            root,
+            "src/models/alpha/internal.h",
+            "\n".join(
+                [
+                    "struct Alpha {",
+                    "  model::GraphCache<int, int, 8> custom_graphs_;",
+                    "  std::vector<cuda::Graph> bucket_graphs_;",
+                    "};",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "src/models/alpha/forward.cpp",
+            "\n".join(
+                [
+                    "void Alpha::bad_clears(Stream s, cuda::Graph& g) {",
+                    "  custom_graphs_.clear();",
+                    "  custom_graphs_.clear(nullptr);",
+                    "  step_graphs_.clear(0);",
+                    "  bucket_graphs_.clear();",
+                    "  custom_graphs_.clear(s);",
+                    "  try { g.launch(s); } catch (const admission::Exhausted&) {",
+                    "    g.reset();",
+                    "  }",
+                    "}",
+                    "void Alpha::good_catch(Stream s, cuda::Graph& g) {",
+                    "  try { g.launch(s); } catch (const admission::Exhausted&) {",
+                    "    g.reset();",
+                    "    cuda::trim_device_mem_pools(s);",
+                    "  }",
+                    "}",
+                    "void Alpha::clear_caches() {",
+                    "  commit_graph_.reset();",
+                    "}",
+                    "void Alpha::recapture_in_place(Stream s) {",
+                    "  greedy_graph_.reset();",
+                    "  greedy_graph_ = cuda::Graph::capture(s, [&] {});",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        findings, _ = perf_lint.scan_tree(root)
+        hits = [(f.file, f.line) for f in findings if f.rule == "graph-clear-missing-stream"]
+        assert hits == [
+            ("src/models/alpha/forward.cpp", 2),
+            ("src/models/alpha/forward.cpp", 3),
+            ("src/models/alpha/forward.cpp", 4),
+            ("src/models/alpha/forward.cpp", 8),
+            ("src/models/alpha/forward.cpp", 18),
+        ], hits
+
+
+def test_s8_seppia_check_host_memory() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_s8_") as td:
+        root = Path(td)
+        bad = write_case(
+            root,
+            "src/models/alpha/load.cpp",
+            "\n".join(
+                [
+                    "void f(std::size_t n) {",
+                    '  SEPPIA_CHECK(os::has_ram_headroom(n, 1024), "no ram");',
+                    "  auto pin = cuda::try_pin(n);",
+                    '  SEPPIA_CHECK(pin.has_value(), "failed to pin buffer");',
+                    '  SEPPIA_CHECK(false, "cannot pin host table");',
+                    '  SEPPIA_CHECK(n > 0, "invalid count");',
+                    "  if (!pin) throw admission::Exhausted({admission::ResourceKind::pin}, \"pin\");",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        hits = [f for f in perf_lint.scan_file(bad, root=root) if f.rule == "seppia-check-host-memory"]
+        assert [h.line for h in hits] == [2, 4, 5], hits
+
+        ok_core = write_case(
+            root,
+            "src/core/memory.cpp",
+            'void f(std::size_t n) { SEPPIA_CHECK(os::has_ram_headroom(n, 0), "core ok"); }\n',
+        )
+        assert not [f for f in perf_lint.scan_file(ok_core, root=root) if f.rule == "seppia-check-host-memory"]
+
+
+def test_s9_fatal_cuda_error_completeness() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_s9_") as td:
+        root = Path(td)
+        write_case(
+            root,
+            "src/core/capacity_host.h",
+            "constexpr bool is_fatal_cuda_error_code(int c) noexcept {\n"
+            "  switch (c) { case 700: return true; default: return false; }\n"
+            "}\n",
+        )
+        write_case(
+            root,
+            "src/core/cuda_check.h",
+            "constexpr bool is_fatal_error(cudaError_t e) noexcept {\n"
+            "  return is_fatal_cuda_error_code(static_cast<int>(e));\n"
+            "}\n",
+        )
+        findings, _ = perf_lint.scan_tree(root)
+        hits = [(f.file, f.line) for f in findings if f.rule == "fatal-cuda-error-completeness"]
+        assert hits == [
+            ("src/core/capacity_host.h", 1),
+            ("src/core/cuda_check.h", 1),
+        ], hits
+
+        write_case(
+            root,
+            "src/core/capacity_host.h",
+            "constexpr bool is_fatal_cuda_error_code(int c) noexcept {\n"
+            "  switch (c) { case 700: case 702: return true; default: return false; }\n"
+            "}\n",
+        )
+        write_case(
+            root,
+            "src/core/cuda_check.h",
+            "static_assert(static_cast<int>(cudaErrorLaunchTimeout) == 702);\n"
+            "constexpr bool is_fatal_error(cudaError_t e) noexcept {\n"
+            "  return is_fatal_cuda_error_code(static_cast<int>(e));\n"
+            "}\n",
+        )
+        findings_ok, _ = perf_lint.scan_tree(root)
+        assert not [f for f in findings_ok if f.rule == "fatal-cuda-error-completeness"], findings_ok
+
+
+def test_s10_verify_inside_exhausted_catch() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_s10_") as td:
+        root = Path(td)
+        case = write_case(
+            root,
+            "src/engine/live.cpp",
+            "\n".join(
+                [
+                    "void f(admission::Ledger& ledger, admission::Resource dev) {",
+                    "  ledger.verify();",
+                    "  try { work(); } catch (const admission::Exhausted&) {",
+                    "    ledger.verify();",
+                    "    ledger.verify({&dev, 1});",
+                    "  }",
+                    "  auto on_exhausted = [&] {",
+                    "    ledger.verify();",
+                    "  };",
+                    "  retry_on_pressure(plan, open, [&] { ledger.verify(); });",
+                    "  retry_on_pressure(plan, open, [&] { ledger.verify({&dev, 1}); });",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        hits = [f for f in perf_lint.scan_file(case, root=root) if f.rule == "verify-inside-exhausted-catch"]
+        assert [h.line for h in hits] == [4, 8, 10], hits
+
+
+def test_s11_zero_shortfall_collapse() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_s11_") as td:
+        root = Path(td)
+        case = write_case(
+            root,
+            "src/gpu/placement.cpp",
+            "\n".join(
+                [
+                    "std::size_t f(const admission::Exhausted& e) {",
+                    "  auto a = e.shortfall_bytes.value_or(0);",
+                    "  auto b = e.shortfall_bytes.value_or(0ull);",
+                    "  auto c = e.shortfall_bytes.value_or(std::size_t{0});",
+                    "  auto ok = e.shortfall_bytes.value_or(1);",
+                    "  return a + b + c + ok;",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        hits = [f for f in perf_lint.scan_file(case, root=root) if f.rule == "zero-shortfall-collapse"]
+        assert [h.line for h in hits] == [2, 3, 4], hits
+
+
+def test_s12_zero_floor_vram_query_and_nn_static_gpu_buffer() -> None:
+    assert not perf_lint.STATIC_GPU_BUFFER_LEGACY_ALLOWLIST, (
+        f"STATIC_GPU_BUFFER_LEGACY_ALLOWLIST must stay empty, got {perf_lint.STATIC_GPU_BUFFER_LEGACY_ALLOWLIST}"
+    )
+    with tempfile.TemporaryDirectory(prefix="perf_lint_s12_") as td:
+        root = Path(td)
+        bad_model = write_case(
+            root,
+            "src/models/qwen4/state.cpp",
+            "\n".join(
+                [
+                    "void f(std::size_t floor_b) {",
+                    "  (void)cuda::available_vram_above_floor(-1, 0);",
+                    "  (void)cuda::try_available_vram_above_floor(-1, 0u);",
+                    "  (void)cuda::try_available_vram_above_floor(-1);",
+                    "  (void)cuda::available_vram_above_floor(-1, floor_b);",
+                    "  (void)cuda::try_available_vram_above_floor(-1, floor_b);",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        hits = [f for f in perf_lint.scan_file(bad_model, root=root) if f.rule == "zero-floor-vram-query"]
+        assert [h.line for h in hits] == [2, 3, 4], hits
+
+        ok_engine = write_case(
+            root,
+            "src/engine/live.cpp",
+            "void f(int dev) { (void)cuda::try_available_vram_above_floor(dev, 0); }\n",
+        )
+        assert not [f for f in perf_lint.scan_file(ok_engine, root=root) if f.rule == "zero-floor-vram-query"]
+
+        nn_buf = write_case(
+            root,
+            "src/nn/linear.cpp",
+            "\n".join(
+                [
+                    "namespace {",
+                    "cuda::Arena g_nn_arena;",
+                    "void run() {",
+                    "  static cuda::DeviceBuffer s_nn_tmp;",
+                    "  cuda::DeviceBuffer ok_local;",
+                    "}",
+                    "}  // namespace",
+                ]
+            )
+            + "\n",
+        )
+        nn_hits = [f for f in perf_lint.scan_file(nn_buf, root=root) if f.rule == "static-gpu-buffer"]
+        assert [h.line for h in nn_hits] == [2, 4], nn_hits
+
+
 def test_empty_tree_fails_closed() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_empty_") as td:
         findings, counts = perf_lint.scan_tree(Path(td))
@@ -1247,9 +1770,21 @@ def main() -> int:
     test_raw_mem_get_info_guardrail()
     test_static_gpu_buffer_rule()
     test_pp_branch_header_and_launch_dense_pdl()
+    test_s1_raw_device_vram_info()
+    test_s2_raw_ram_available_bytes()
+    test_s3_arena_double_peak_assign()
+    test_s4_discarded_raii_guard()
+    test_s5_drafter_missing_clear_caches()
+    test_s6_wddm_compile_time_windows()
+    test_s7_graph_clear_missing_stream()
+    test_s8_seppia_check_host_memory()
+    test_s9_fatal_cuda_error_completeness()
+    test_s10_verify_inside_exhausted_catch()
+    test_s11_zero_shortfall_collapse()
+    test_s12_zero_floor_vram_query_and_nn_static_gpu_buffer()
     test_empty_tree_fails_closed()
     test_live_repo_clean()
-    print("PASS test_perf_lint (23/23)")
+    print("PASS test_perf_lint (35/35)")
     return 0
 
 

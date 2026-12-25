@@ -602,7 +602,7 @@ ElasticApplyResult apply_elastic_step(ElasticStepInput input,
             out.shortfall_bytes = e.shortfall_bytes;
             out.plan.fit = {.status = gpu::FitStatus::exhausted,
                             .resource = e.resource,
-                            .shortfall_bytes = e.shortfall_bytes.value_or(0)};
+                            .shortfall_bytes = e.shortfall_bytes.value_or(1)};
             if (input.shrink) {
                 int mapped_now = cur;
                 if (out.plan.clamped_target_pages < cur) {

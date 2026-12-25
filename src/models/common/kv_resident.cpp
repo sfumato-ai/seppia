@@ -295,7 +295,11 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
     auto pin_required = [](std::size_t bytes) -> cuda::PinnedHost {
         const std::size_t actual = std::max<std::size_t>(bytes, 256);
         auto pinned = cuda::try_pin(actual);
-        SEPPIA_CHECK(pinned.has_value(), "kv_resident::init: failed to pin staging buffer");
+        if (!pinned.has_value()) {
+            throw admission::Exhausted(admission::Resource{admission::ResourceKind::pin},
+                                       "kv_resident::init: failed to pin staging buffer", {},
+                                       actual);
+        }
         return std::move(*pinned);
     };
     d_chunks_stage_ =

@@ -877,9 +877,13 @@ void MtpDrafter::alloc_kv_and_buffers(int max_ctx_tokens, Stream stream) {
     const std::size_t h_out_b = math::align_up(sizeof(StepOutHost), k_align);
     const std::size_t h_btok_b =
         math::align_up(static_cast<std::size_t>(64) * sizeof(int32_t), k_align);
-    auto hpin = cuda::try_pin(h_stage_b + h_out_b + h_btok_b);
-    SEPPIA_CHECK(hpin.has_value(), "nemochonk::mtp: failed to pin host IO buffer");
-    host_io_pinned_ = std::move(*hpin);
+    const std::size_t h_io_b = h_stage_b + h_out_b + h_btok_b;
+    auto hpin = cuda::try_pin(h_io_b);
+    if (!hpin.has_value()) {
+        perf::state().note("unpinned_host",
+                           "nemochonk::mtp: IO staging buffer fell back to pageable");
+    }
+    host_io_pinned_ = hpin.has_value() ? std::move(*hpin) : cuda::PinnedHost::unpinned(h_io_b);
     auto* hp = static_cast<std::byte*>(host_io_pinned_.data());
     host_stage_ = reinterpret_cast<HostStepSlot*>(hp);
     host_stage_idx_ = 0;

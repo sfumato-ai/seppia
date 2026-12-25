@@ -63,6 +63,8 @@ CASES = (
     Case("ctest-labels-ok", "ctest_labels_ok", ("--strict",), 0, ("4_tests_build_docs",)),
     Case("ctest-missing-mt-bad", "ctest_missing_mt_bad", ("--strict",), 1, ("ctest_missing_mt",)),
     Case("ctest-missing-sfast-bad", "ctest_missing_sfast_bad", ("--strict",), 1, ("ctest_missing_sanitizer_fast",)),
+    Case("l0-fast-skips-budget-bad", "l0_fast_skips_budget_bad", ("--strict",), 1, ("l0_fast_skips_budget_oom",)),
+    Case("l0-fast-budget-ok", "l0_fast_budget_ok", ("--strict",), 0, ("4_tests_build_docs",)),
 )
 
 
@@ -261,18 +263,24 @@ def make_repo(root: Path, layout: str) -> Path:
         (root / "tests" / "cpu").mkdir(parents=True, exist_ok=True)
         (root / "tests" / "l0").mkdir(parents=True, exist_ok=True)
         (root / "tests" / "cpu" / "t_thr.cpp").write_text("std::thread t([]{});\n", encoding="utf-8")
+        (root / "tests" / "cpu" / "t_jthr.cpp").write_text("std::jthread t([]{});\n", encoding="utf-8")
+        (root / "tests" / "cpu" / "t_async.cpp").write_text("auto f = std::async([]{ return 1; });\n", encoding="utf-8")
         (root / "tests" / "cpu" / "t_pt.cpp").write_text("pthread_create(nullptr, nullptr, nullptr, nullptr);\n", encoding="utf-8")
         (root / "tests" / "cpu" / "t_srv.cpp").write_text("serve::Server s;\n", encoding="utf-8")
+        (root / "tests" / "cpu" / "t_loop.cpp").write_text("engine::Loop loop;\n", encoding="utf-8")
         (root / "tests" / "l0" / "t_gpu.cpp").write_text('bool f = (arg == "--fast");\n', encoding="utf-8")
         (root / "tests" / "l0" / "t_gpu_comment.cpp").write_text('// mentions "--fast" only in comment\n', encoding="utf-8")
         (root / "CMakeLists.txt").write_text(
             "# leading comment line\n"
             "seppia_add_test(cpu t_thr tests/cpu/t_thr.cpp)\n"
+            "seppia_add_test(cpu t_jthr tests/cpu/t_jthr.cpp)\n"
+            "seppia_add_test(cpu t_async tests/cpu/t_async.cpp)\n"
             "seppia_add_test(cpu t_pt tests/cpu/t_pt.cpp)\n"
             "seppia_add_test(cpu t_srv tests/cpu/t_srv.cpp)\n"
+            "seppia_add_test(cpu t_loop tests/cpu/t_loop.cpp)\n"
             "seppia_add_test(l0 t_gpu tests/l0/t_gpu.cpp)\n"
             "seppia_add_test(l0 t_gpu_comment tests/l0/t_gpu_comment.cpp)\n"
-            'set_tests_properties(t_thr t_pt t_srv PROPERTIES LABELS "cpu;mt")\n'
+            'set_tests_properties(t_thr t_jthr t_async t_pt t_srv t_loop PROPERTIES LABELS "cpu;mt")\n'
             'set_tests_properties(t_gpu PROPERTIES LABELS "l0;sanitizer_fast")\n',
             encoding="utf-8",
         )
@@ -280,12 +288,18 @@ def make_repo(root: Path, layout: str) -> Path:
     if layout == "ctest_missing_mt_bad":
         (root / "tests" / "cpu").mkdir(parents=True, exist_ok=True)
         (root / "tests" / "cpu" / "t_thr.cpp").write_text("std::thread t([]{});\n", encoding="utf-8")
+        (root / "tests" / "cpu" / "t_jthr.cpp").write_text("std::jthread t([]{});\n", encoding="utf-8")
+        (root / "tests" / "cpu" / "t_async.cpp").write_text("auto f = std::async([]{ return 1; });\n", encoding="utf-8")
         (root / "tests" / "cpu" / "t_pt.cpp").write_text("pthread_create(nullptr, nullptr, nullptr, nullptr);\n", encoding="utf-8")
         (root / "tests" / "cpu" / "t_srv.cpp").write_text("serve::Server s;\n", encoding="utf-8")
+        (root / "tests" / "cpu" / "t_loop.cpp").write_text("engine::Loop loop;\n", encoding="utf-8")
         (root / "CMakeLists.txt").write_text(
             "seppia_add_test(cpu t_thr tests/cpu/t_thr.cpp)\n"
+            "seppia_add_test(cpu t_jthr tests/cpu/t_jthr.cpp)\n"
+            "seppia_add_test(cpu t_async tests/cpu/t_async.cpp)\n"
             "seppia_add_test(cpu t_pt tests/cpu/t_pt.cpp)\n"
-            "seppia_add_test(cpu t_srv tests/cpu/t_srv.cpp)\n",
+            "seppia_add_test(cpu t_srv tests/cpu/t_srv.cpp)\n"
+            "seppia_add_test(cpu t_loop tests/cpu/t_loop.cpp)\n",
             encoding="utf-8",
         )
         return root
@@ -295,6 +309,56 @@ def make_repo(root: Path, layout: str) -> Path:
         (root / "CMakeLists.txt").write_text(
             "# a long leading comment to verify line numbers survive comment stripping\n"
             "seppia_add_test(l0 t_gpu tests/l0/t_gpu.cpp)\n",
+            encoding="utf-8",
+        )
+        return root
+    if layout == "l0_fast_skips_budget_bad":
+        (root / "tests" / "l0").mkdir(parents=True, exist_ok=True)
+        (root / "tests" / "l0" / "t_bad.cpp").write_text(
+            "void test_oom_helper(bool skip_oom) {\n"
+            "    if (skip_oom) return;\n"
+            "    admission::Ledger::Budget cap(ledger, {});\n"
+            "}\n"
+            "void test_direct_oom() {\n"
+            "    admission::Ledger::Budget cap(ledger, {});\n"
+            "}\n"
+            "int main(int argc, char** argv) {\n"
+            "    bool fast_mode = false;\n"
+            '    for (int i = 1; i < argc; ++i) { if (std::string_view(argv[i]) == "--fast") fast_mode = true; }\n'
+            "    test_oom_helper(fast_mode);\n"
+            "    if (!fast_mode) test_direct_oom();\n"
+            "    if (!fast_mode) {\n"
+            "        admission::Ledger::Budget inline_cap(ledger, {});\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (root / "CMakeLists.txt").write_text(
+            "seppia_add_test(l0 t_bad tests/l0/t_bad.cpp)\n"
+            'set_tests_properties(t_bad PROPERTIES LABELS "l0;sanitizer_fast")\n',
+            encoding="utf-8",
+        )
+        return root
+    if layout == "l0_fast_budget_ok":
+        (root / "tests" / "l0").mkdir(parents=True, exist_ok=True)
+        (root / "tests" / "l0" / "t_ok.cpp").write_text(
+            "void test_budget_always(bool skip_oom_inject) {\n"
+            "    const int iters = skip_oom_inject ? 2 : 8;\n"
+            "    admission::Ledger::Budget cap(ledger, {});\n"
+            "    if (!skip_oom_inject) {\n"
+            "        raw_physical_oom(iters);\n"
+            "    }\n"
+            "}\n"
+            "int main(int argc, char** argv) {\n"
+            "    bool fast_mode = false;\n"
+            '    for (int i = 1; i < argc; ++i) { if (std::string_view(argv[i]) == "--fast") fast_mode = true; }\n'
+            "    test_budget_always(fast_mode);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (root / "CMakeLists.txt").write_text(
+            "seppia_add_test(l0 t_ok tests/l0/t_ok.cpp)\n"
+            'set_tests_properties(t_ok PROPERTIES LABELS "l0;sanitizer_fast")\n',
             encoding="utf-8",
         )
         return root
@@ -974,8 +1038,9 @@ def main() -> int:
             ("shared-family-bad-count", "shared_family_bad", "shared_family_filename", 8),
             ("model-subdir-canonical-count", "model_subdir_bad", "canonical_filename", 3),
             ("model-subdir-allowlist-count", "model_subdir_bad", "model_family_allowlist", 3),
-            ("ctest-missing-mt-count", "ctest_missing_mt_bad", "ctest_missing_mt", 3),
+            ("ctest-missing-mt-count", "ctest_missing_mt_bad", "ctest_missing_mt", 6),
             ("ctest-missing-sfast-count", "ctest_missing_sfast_bad", "ctest_missing_sanitizer_fast", 1),
+            ("l0-fast-skips-budget-count", "l0_fast_skips_budget_bad", "l0_fast_skips_budget_oom", 3),
         ):
             checks += 1
             repo = make_repo(base / cid, layout)

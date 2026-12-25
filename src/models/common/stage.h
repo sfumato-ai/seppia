@@ -46,11 +46,16 @@ void upload_host_embedding(Owner& out, const checkpoint::Bundle& bundle, std::st
             out.embed_pinned = std::move(*pinned);
             host = out.embed_pinned.data();
             device = out.embed_pinned.device_ptr(&error);
-            SEPPIA_CHECK(device || layout->format == weights::DenseFormat::bf16,
-                         "quantized host embedding requires a device mapping: " + error);
+            if (!device && layout->format != weights::DenseFormat::bf16) {
+                const std::string msg =
+                    "quantized host embedding requires a device mapping: " + error;
+                throw admission::Exhausted({admission::ResourceKind::pin}, msg.c_str(), {}, bytes);
+            }
         } else {
-            SEPPIA_CHECK(layout->format == weights::DenseFormat::bf16,
-                         "unable to pin host embedding: " + error);
+            if (layout->format != weights::DenseFormat::bf16) {
+                const std::string msg = "unable to pin host embedding: " + error;
+                throw admission::Exhausted({admission::ResourceKind::pin}, msg.c_str(), {}, bytes);
+            }
             out.embed_pinned = cuda::PinnedHost::unpinned(bytes);
             host = out.embed_pinned.data();
             device = nullptr;

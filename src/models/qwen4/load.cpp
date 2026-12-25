@@ -3,6 +3,7 @@
 #include "models/qwen4/mtp.h"
 #include "models/qwen4/internal.h"
 
+#include "core/admission.h"
 #include "core/cuda_check.h"
 #include "core/uploader.h"
 #include "core/check.h"
@@ -2721,7 +2722,11 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 auto uva = HostTableUvaSlices::try_create(
                     w->ple_table.host_table(), k_default_uva_slice_bytes,
                     os::host_pin_headroom_bytes(), &pin_err);
-                SEPPIA_CHECK(uva, "qwen4: cannot pin PLE table: " + pin_err);
+                if (!uva) {
+                    const std::string msg = "qwen4: cannot pin PLE table: " + pin_err;
+                    throw admission::Exhausted({admission::ResourceKind::pin}, msg.c_str(), {},
+                                               ple_bytes);
+                }
                 w->ple_uva = std::move(*uva);
 
                 const PleParams& pp = w->ple_table.params();
@@ -2752,8 +2757,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     static_cast<double>(ple_bytes) / k_gib_bytes, w->ple_uva.slice_count());
                 log::info(msg);
             } else {
-                const std::size_t ple_headroom_bytes =
-                    host_table_ram_headroom_bytes(os::host_mem_info());
+                const std::size_t ple_headroom_bytes = host_table_ram_headroom_bytes(
+                    os::HostMemInfo{.total_bytes = os::ram_total_bytes()});
                 const std::size_t avail_ram_above_headroom =
                     cuda::available_ram_above_floor(ple_headroom_bytes);
                 const std::size_t avail_ram_bytes = cuda::available_ram_above_floor(0);

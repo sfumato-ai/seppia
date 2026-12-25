@@ -713,12 +713,17 @@ class Loader {
             return;
         }
         auto pinned = cuda::try_pin(bf16_bytes);
-        SEPPIA_CHECK(pinned.has_value(),
-                     "muse_glimmer::load: failed to allocate host pinned buffer for embed_tokens");
-        fill_host_bf16(pinned->data());
-        perf::state().note("embed_host_unmapped",
-                           "muse_glimmer: embed_tokens fell back from UVA to pinned host staging");
-        out_w.embed_pinned = std::move(*pinned);
+        if (pinned.has_value()) {
+            perf::state().note(
+                "embed_host_unmapped",
+                "muse_glimmer: embed_tokens fell back from UVA to pinned host staging");
+            out_w.embed_pinned = std::move(*pinned);
+        } else {
+            perf::state().note("unpinned_host",
+                               "muse_glimmer: embed_tokens fell back to pageable host RAM");
+            out_w.embed_pinned = cuda::PinnedHost::unpinned(bf16_bytes);
+        }
+        fill_host_bf16(out_w.embed_pinned.data());
         out_w.embed = weights::Dense{out_w.embed_pinned.data(), nullptr, nullptr, nullptr, rows,
                                      cols, 0, weights::DenseFormat::bf16};
         out_w.embed_on_host = true;

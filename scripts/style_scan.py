@@ -689,7 +689,203 @@ def find_dead_sources(root: Path, pfx: str, include_tests: bool, changed: set[st
     return dead
 
 
-MT_TEST_RE = re.compile(r"\b(std::thread|pthread_create|serve::Server)\b")
+MT_TEST_RE = re.compile(r"\b(std::(?:j)?thread|std::async|pthread_create|serve::Server|engine::Loop)\b")
+_L0_CMT_RE = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/")
+_L0_FAST_ASSIGN_RE = re.compile(
+    r"(?:"
+    r'"--fast"[^\n;{}]*?(?:\)\s*\{\s*|\)\s*)([A-Za-z_]\w*)\s*=\s*true\b'
+    r"|\b(?:const\s+)?bool\s+([A-Za-z_]\w*)\s*=\s*[^\n;]*\"--fast\""
+    r")",
+    re.S,
+)
+_L0_BUDGET_RE = re.compile(r"\bLedger::Budget\b")
+
+
+def _l0_skip_balanced(text: str, pos: int, open_ch: str, close_ch: str) -> int:
+    depth = 1
+    i = pos + 1
+    n = len(text)
+    while i < n and depth > 0:
+        ch = text[i]
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+        i += 1
+    return i
+
+
+def _l0_strip_comments(text: str) -> str:
+    def repl(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        return "\n" * tok.count("\n")
+
+    return _L0_CMT_RE.sub(repl, text)
+
+
+def _l0_parse_functions(code: str) -> list[tuple[str, str, int, int]]:
+    funcs: list[tuple[str, str, int, int]] = []
+    n = len(code)
+    i = 0
+    depth = 0
+    while i < n:
+        ch = code[i]
+        if ch == "{":
+            if depth <= 2:
+                prefix = code[max(0, i - 320) : i]
+                cut = max(prefix.rfind(";"), prefix.rfind("}"), prefix.rfind("{"))
+                cand = prefix[cut + 1 :].strip()
+                if (
+                    cand
+                    and not cand.startswith(("namespace", "struct", "class", "enum", "if", "else", "for", "while", "switch", "try", "catch"))
+                    and "(" in cand
+                    and ")" in cand
+                ):
+                    close_p = cand.rfind(")")
+                    pdepth = 1
+                    k = close_p - 1
+                    while k >= 0 and pdepth > 0:
+                        if cand[k] == ")":
+                            pdepth += 1
+                        elif cand[k] == "(":
+                            pdepth -= 1
+                        k -= 1
+                    if pdepth == 0:
+                        open_p = k + 1
+                        nm = re.search(r"([A-Za-z_]\w*)\s*$", cand[:open_p].rstrip())
+                        if nm and (nm.group(1) == "main" or nm.group(1) not in SKIP_FUNC_NAMES):
+                            end = _l0_skip_balanced(code, i, "{", "}")
+                            funcs.append((nm.group(1), cand[open_p + 1 : close_p], i, end))
+                            i = end
+                            continue
+            depth += 1
+        elif ch == "}" and depth > 0:
+            depth -= 1
+        i += 1
+    return funcs
+
+
+def _l0_stmt_span(code: str, start: int) -> tuple[int, int]:
+    n = len(code)
+    i = start
+    while i < n and code[i].isspace():
+        i += 1
+    if i >= n:
+        return i, i
+    if code[i] == "{":
+        return i, _l0_skip_balanced(code, i, "{", "}")
+    j = i
+    paren = 0
+    while j < n:
+        ch = code[j]
+        if ch == "(":
+            paren += 1
+        elif ch == ")" and paren > 0:
+            paren -= 1
+        elif ch == ";" and paren == 0:
+            return i, j + 1
+        j += 1
+    return i, n
+
+
+def _find_l0_fast_budget_skips(src_text: str) -> list[dict]:
+    code = _l0_strip_comments(src_text)
+    if '"--fast"' not in code or not _L0_BUDGET_RE.search(code):
+        return []
+    fast_vars: set[str] = set()
+    for m in _L0_FAST_ASSIGN_RE.finditer(code):
+        var = m.group(1) or m.group(2)
+        if var:
+            fast_vars.add(var)
+    if not fast_vars:
+        fast_vars = {"fast", "fast_mode", "is_fast"}
+
+    funcs = _l0_parse_functions(code)
+    budget_funcs = {nm for nm, _, bs, be in funcs if _L0_BUDGET_RE.search(code[bs:be])}
+    fn_fast_params: dict[str, set[str]] = collections.defaultdict(set)
+    for nm, params, _, _ in funcs:
+        for pm in re.finditer(r"\bbool\s+([A-Za-z_]\w*)\b", params):
+            if re.search(r"fast|skip_oom", pm.group(1), re.IGNORECASE):
+                fn_fast_params[nm].add(pm.group(1))
+    # Propagate --fast local variables passed into helper calls.
+    param_lists = {
+        nm: [p.strip() for p in params.split(",") if p.strip()]
+        for nm, params, _, _ in funcs
+    }
+    for nm, _, bs, be in funcs:
+        if nm != "main":
+            continue
+        main_body = code[bs:be]
+        for callee, plist in param_lists.items():
+            if callee == "main" or not plist:
+                continue
+            for cm in re.finditer(rf"\b{re.escape(callee)}\s*\(", main_body):
+                end_p = _l0_skip_balanced(main_body, cm.end() - 1, "(", ")")
+                call_args = [a.strip() for a in main_body[cm.end() : max(cm.end(), end_p - 1)].split(",")]
+                for idx, arg in enumerate(call_args):
+                    if arg in fast_vars and idx < len(plist):
+                        pm = re.search(r"\b([A-Za-z_]\w*)\s*(?:=.*)?$", plist[idx])
+                        if pm:
+                            fn_fast_params[callee].add(pm.group(1))
+
+    budget_call_re = (
+        re.compile(r"\b(?:" + "|".join(re.escape(f) for f in sorted(budget_funcs)) + r")\s*\(")
+        if budget_funcs
+        else None
+    )
+
+    def has_budget_work(snippet: str) -> bool:
+        return bool(_L0_BUDGET_RE.search(snippet)) or (
+            budget_call_re is not None and bool(budget_call_re.search(snippet))
+        )
+
+    hits: list[dict] = []
+    seen_lines: set[int] = set()
+    for nm, _, bs, be in funcs:
+        flags = fast_vars if nm == "main" else fn_fast_params.get(nm, set())
+        if not flags:
+            continue
+        flag_alt = "|".join(re.escape(v) for v in sorted(flags))
+        neg_flag_re = re.compile(rf"!\s*(?:\(\s*)?(?:{flag_alt})\b|\b(?:{flag_alt})\s*==\s*false\b")
+        pos_flag_re = re.compile(rf"(?<!\!)\b(?:{flag_alt})\b")
+        for im in re.finditer(r"\bif\s*\(", code[bs:be]):
+            open_p = bs + im.end() - 1
+            close_p = _l0_skip_balanced(code, open_p, "(", ")")
+            cond = code[open_p + 1 : max(open_p + 1, close_p - 1)]
+            then_s, then_e = _l0_stmt_span(code, close_p)
+            then_body = code[then_s:then_e]
+            ln = code.count("\n", 0, bs + im.start()) + 1
+            if ln in seen_lines:
+                continue
+            if neg_flag_re.search(cond) and has_budget_work(then_body):
+                seen_lines.add(ln)
+                hits.append({
+                    "line": ln,
+                    "rule": "l0_fast_skips_budget_oom",
+                    "detail": f"L0 test skips Ledger::Budget OOM check under --fast in {nm}()",
+                })
+                continue
+            if pos_flag_re.search(cond) and not neg_flag_re.search(cond):
+                if re.search(r"\breturn\b", then_body) and has_budget_work(code[then_e:be]):
+                    seen_lines.add(ln)
+                    hits.append({
+                        "line": ln,
+                        "rule": "l0_fast_skips_budget_oom",
+                        "detail": f"L0 test returns early under --fast before Ledger::Budget OOM check in {nm}()",
+                    })
+                    continue
+                after = code[then_e:be]
+                em = re.match(r"\s*else\b", after)
+                if em:
+                    else_s, else_e = _l0_stmt_span(code, then_e + em.end())
+                    if has_budget_work(code[else_s:else_e]):
+                        seen_lines.add(ln)
+                        hits.append({
+                            "line": ln,
+                            "rule": "l0_fast_skips_budget_oom",
+                            "detail": f"L0 test skips Ledger::Budget OOM else-branch under --fast in {nm}()",
+                        })
+    return hits
 
 
 def check_ctest_labels(root: Path, pfx: str, changed: set[str] | None) -> list[tuple[str, dict]]:
@@ -747,6 +943,8 @@ def check_ctest_labels(root: Path, pfx: str, changed: set[str] | None) -> list[t
                         "detail": f"L0 test '{name}' ({rel_src}) accepts '--fast' without 'sanitizer_fast' CTest label",
                     },
                 ))
+            for hit in _find_l0_fast_budget_skips(src_text):
+                out.append((full_rel, hit))
     return out
 
 
