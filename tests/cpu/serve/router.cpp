@@ -651,10 +651,7 @@ class TrackingEngine final : public Engine {
     std::string_view model_id() const noexcept override { return id_; }
     int max_ctx_tokens() const noexcept override { return 4096; }
     bool has_vision() const noexcept override { return false; }
-    std::size_t resident_vram_bytes() const noexcept override {
-        if (throw_on_vram) throw std::runtime_error("injected vram query failure");
-        return vram_bytes_;
-    }
+    std::size_t resident_vram_bytes() const noexcept override { return vram_bytes_; }
     bool sleep_to_ram(std::size_t) override {
         if (on_sleep) on_sleep();
         if (throw_on_sleep) throw std::runtime_error("injected sleep_to_ram failure");
@@ -690,7 +687,6 @@ class TrackingEngine final : public Engine {
     }
 
     bool throw_on_sleep = false;
-    bool throw_on_vram = false;
     std::function<void()> on_live_stats;
     std::function<void()> on_sleep;
     std::function<void()> on_destroy;
