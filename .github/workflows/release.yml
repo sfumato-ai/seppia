@@ -217,7 +217,6 @@ jobs:
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
-            -DCMAKE_CUDA_FLAGS="-t=2" \
             -DSEPPIA_WARNINGS_AS_ERRORS=ON \
             -DSEPPIA_BUILD_TESTS=ON \
             -DSEPPIA_BUILD_CLI=ON \
@@ -227,7 +226,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cmake --build build --target seppia test_dispatch_matrix --parallel 3
+          cmake --build build --target seppia test_dispatch_matrix --parallel
 
       - name: Show sccache stats & stop server
         if: ${{ !cancelled() }}
