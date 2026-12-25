@@ -18,6 +18,7 @@ struct KvResidentPlaneSpec {
     std::size_t k_page_stride_bytes = 0;
     std::size_t v_page_stride_bytes = 0;
     std::size_t aux_page_stride_bytes = 0;
+    int sparse_block_tokens = 0;
 };
 static_assert(std::is_trivially_copyable_v<KvResidentPlaneSpec>);
 static_assert(!std::is_polymorphic_v<KvResidentPlaneSpec>);
@@ -29,6 +30,7 @@ struct KvResidentLayerLayout {
     std::size_t k_slab_offset_bytes = 0;
     std::size_t v_slab_offset_bytes = 0;
     std::size_t aux_slab_offset_bytes = 0;
+    int sparse_block_tokens = 0;
 
     constexpr std::size_t page_bytes() const noexcept {
         return k_page_stride_bytes + v_page_stride_bytes + aux_page_stride_bytes;
