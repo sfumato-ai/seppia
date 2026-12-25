@@ -18,6 +18,7 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace seppia::serve {
@@ -26,6 +27,7 @@ namespace {
 using SteadyClock = std::chrono::steady_clock;
 
 constexpr std::string_view k_heartbeat_comment = ": keep-alive\n\n";
+constexpr std::string_view k_eof_probe_comment = ":\n\n";
 
 const char* http_reason_phrase(int status) noexcept {
     switch (status) {
@@ -44,6 +46,7 @@ const char* http_reason_phrase(int status) noexcept {
         case 431: return "Request Header Fields Too Large";
         case 500: return "Internal Server Error";
         case 503: return "Service Unavailable";
+        case 504: return "Gateway Timeout";
         default: return "OK";
     }
 }
@@ -213,11 +216,25 @@ ChunkDecodeStatus decode_chunked_incremental(ConnState& c, std::size_t max_body_
     }
 }
 
+void compact_write_buf(ConnState& c) noexcept {
+    if (c.write_offset == 0) return;
+    if (c.write_offset >= c.write_buf.size()) {
+        c.write_buf.clear();
+        c.write_offset = 0;
+        return;
+    }
+    if (c.write_offset >= 4096 && c.write_offset * 2 >= c.write_buf.size()) {
+        c.write_buf.erase(0, c.write_offset);
+        c.write_offset = 0;
+    }
+}
+
 void queue_write(ConnState& c, std::string wire) {
     if (c.write_offset >= c.write_buf.size()) {
         c.write_buf = std::move(wire);
         c.write_offset = 0;
     } else {
+        compact_write_buf(c);
         c.write_buf.append(wire);
     }
 }
@@ -497,15 +514,21 @@ struct AsyncResponseHandle::Inbox {
         wake_sse,
         set_disconnect,
         adopt_conn,
+        fallback_error,
+    };
+
+    struct FallbackError {
+        int status = 500;
+        std::string message;
+        std::string req_path;
     };
 
     struct Item {
         Kind kind = Kind::wake_sse;
         uint64_t conn_id = 0;
-        HttpResponse response;
-        SseStreamHandler sse;
-        std::function<void()> disconnect_cb;
-        os::SocketHandle new_fd = os::k_invalid_socket;
+        std::variant<std::monostate, HttpResponse, SseStreamHandler, std::function<void()>,
+                     os::SocketHandle, FallbackError>
+            payload;
     };
 
     os::NetReactor reactor;
@@ -513,18 +536,41 @@ struct AsyncResponseHandle::Inbox {
     std::mutex mu;
     std::deque<Item> queue;
 
+    static void cleanup_item(Item& item) noexcept {
+        if (item.kind == Kind::adopt_conn) {
+            if (auto* fd = std::get_if<os::SocketHandle>(&item.payload);
+                fd != nullptr && *fd != os::k_invalid_socket) {
+                os::close_socket(*fd);
+                *fd = os::k_invalid_socket;
+            }
+        } else if (item.kind == Kind::start_sse) {
+            if (auto* sse = std::get_if<SseStreamHandler>(&item.payload);
+                sse != nullptr && sse->on_disconnect) {
+                try {
+                    sse->on_disconnect();
+                } catch (...) {
+                }
+                sse->on_disconnect = nullptr;
+            }
+        } else if (item.kind == Kind::set_disconnect) {
+            if (auto* cb = std::get_if<std::function<void()>>(&item.payload);
+                cb != nullptr && *cb) {
+                try {
+                    (*cb)();
+                } catch (...) {
+                }
+                *cb = nullptr;
+            }
+        }
+    }
+
     ~Inbox() noexcept {
         std::deque<Item> pending;
         {
             std::lock_guard lk(mu);
             pending.swap(queue);
         }
-        for (auto& item : pending) {
-            if (item.kind == Kind::adopt_conn && item.new_fd != os::k_invalid_socket) {
-                os::close_socket(item.new_fd);
-                item.new_fd = os::k_invalid_socket;
-            }
-        }
+        for (auto& item : pending) cleanup_item(item);
     }
 
     void push(Item item) {
@@ -556,18 +602,33 @@ void AsyncResponseHandle::send(HttpResponse response) const {
         Inbox::Item item;
         item.kind = Inbox::Kind::response;
         item.conn_id = conn_id_;
-        item.response = std::move(response);
+        item.payload.emplace<HttpResponse>(std::move(response));
         in->push(std::move(item));
     }
 }
 
 void AsyncResponseHandle::start_sse(SseStreamHandler handler) const {
+    auto invoke_disc = [](SseStreamHandler& h) noexcept {
+        if (h.on_disconnect) {
+            try {
+                h.on_disconnect();
+            } catch (...) {
+            }
+            h.on_disconnect = nullptr;
+        }
+    };
+    if (is_closed()) {
+        invoke_disc(handler);
+        return;
+    }
     if (auto in = inbox_.lock()) {
         Inbox::Item item;
         item.kind = Inbox::Kind::start_sse;
         item.conn_id = conn_id_;
-        item.sse = std::move(handler);
+        item.payload.emplace<SseStreamHandler>(std::move(handler));
         in->push(std::move(item));
+    } else {
+        invoke_disc(handler);
     }
 }
 
@@ -590,16 +651,27 @@ bool AsyncResponseHandle::is_closed() const noexcept {
 }
 
 void AsyncResponseHandle::set_disconnect_callback(std::function<void()> cb) const {
+    auto run_now = [](std::function<void()>& fn) noexcept {
+        if (fn) {
+            try {
+                fn();
+            } catch (...) {
+            }
+            fn = nullptr;
+        }
+    };
     if (is_closed()) {
-        if (cb) cb();
+        run_now(cb);
         return;
     }
     if (auto in = inbox_.lock()) {
         Inbox::Item item;
         item.kind = Inbox::Kind::set_disconnect;
         item.conn_id = conn_id_;
-        item.disconnect_cb = std::move(cb);
+        item.payload.emplace<std::function<void()>>(std::move(cb));
         in->push(std::move(item));
+    } else {
+        run_now(cb);
     }
 }
 
@@ -622,7 +694,7 @@ struct AsyncServer::Impl {
     AsyncRequestHandler async_handler;
 
     os::SocketHandle listen_fd = os::k_invalid_socket;
-    int bound_port = 0;
+    std::atomic<int> bound_port{0};
     std::atomic<bool> running{false};
     std::atomic<bool> stop_requested{false};
     std::atomic<uint64_t> next_conn_id{1};
@@ -658,18 +730,45 @@ struct AsyncServer::Impl {
             os::close_socket(listen_fd);
             listen_fd = os::k_invalid_socket;
         }
-        bound_port = 0;
-        listen_fd = os::listen_tcp(host, port, std::max(128, opts.max_connections), bound_port);
+        bound_port.store(0, std::memory_order_release);
+        int bp = 0;
+        listen_fd = os::listen_tcp(host, port, std::max(128, opts.max_connections), bp);
+        bound_port.store(bp, std::memory_order_release);
         return listen_fd != os::k_invalid_socket;
     }
 
     void update_conn_interest(Shard& shard, ConnState& c, bool want_write) {
-        if (c.want_write == want_write) return;
+        if (c.peer_read_eof) {
+            c.want_write = want_write;
+            return;
+        }
+        if (c.want_write == want_write && c.in_reactor) return;
         c.want_write = want_write;
         const os::NetEventMask mask = want_write
                                           ? (os::NetEventMask::readable | os::NetEventMask::writable)
                                           : os::NetEventMask::readable;
-        (void)shard.inbox->reactor.modify(c.fd, c.id, mask);
+        if (c.in_reactor) {
+            (void)shard.inbox->reactor.modify(c.fd, c.id, mask);
+        } else if (shard.inbox->reactor.add(c.fd, c.id, mask)) {
+            c.in_reactor = true;
+        }
+    }
+
+    void mark_peer_read_eof(Shard& shard, ConnState& c) {
+        if (c.peer_read_eof) return;
+        c.peer_read_eof = true;
+        c.keep_alive = false;
+        c.close_after_write = true;
+        if (c.in_reactor) {
+            shard.inbox->reactor.remove(c.fd);
+            c.in_reactor = false;
+        }
+        if (c.phase == ConnState::Phase::streaming_sse && !c.sse_finished &&
+            c.write_offset >= c.write_buf.size()) {
+            append_chunked_bytes(c.write_buf, k_eof_probe_comment);
+            c.last_write_at = SteadyClock::now();
+            (void)flush_writes(shard, c);
+        }
     }
 
     void close_conn(Shard& shard, uint64_t conn_id) {
@@ -677,7 +776,10 @@ struct AsyncServer::Impl {
         if (it == shard.conns.end()) return;
         std::unique_ptr<ConnState> c = std::move(it->second);
         shard.conns.erase(it);
-        shard.inbox->reactor.remove(c->fd);
+        if (c->in_reactor) {
+            shard.inbox->reactor.remove(c->fd);
+            c->in_reactor = false;
+        }
         os::close_socket(c->fd);
         c->fd = os::k_invalid_socket;
         if (c->closed_flag) c->closed_flag->store(true, std::memory_order_release);
@@ -687,6 +789,8 @@ struct AsyncServer::Impl {
         std::function<void()> disc = std::move(c->sse.on_disconnect);
         std::function<void()> extra_disc = std::move(c->disconnect_cb);
         c->sse.pump = nullptr;
+        c->sse.pump_ex = nullptr;
+        c->sse.abort_if_stalled = nullptr;
         if (disc) {
             try {
                 disc();
@@ -750,6 +854,7 @@ struct AsyncServer::Impl {
                 continue;
             }
             if (would_block) {
+                compact_write_buf(c);
                 update_conn_interest(shard, c, true);
                 return true;
             }
@@ -771,7 +876,7 @@ struct AsyncServer::Impl {
                 c.sse_finished = false;
                 c.sse_end_framed = false;
             }
-            if ((done_resp && c.close_after_write) || (done_sse && !c.keep_alive)) {
+            if (c.close_after_write || (done_sse && !c.keep_alive)) {
                 close_conn(shard, cid);
                 return false;
             }
@@ -787,36 +892,90 @@ struct AsyncServer::Impl {
 
     void pump_sse(Shard& shard, ConnState& c) {
         if (c.phase != ConnState::Phase::streaming_sse) return;
-        if (!c.sse_finished && c.sse.pump) {
-            while (!c.sse_finished &&
-                   (c.write_buf.size() - c.write_offset) < opts.write_ring_bytes) {
-                std::string chunk;
-                bool more = false;
-                try {
-                    more = c.sse.pump(chunk);
-                } catch (const std::exception& e) {
-                    log::error(std::string("sse pump error: ") + e.what());
-                    more = false;
-                } catch (...) {
-                    more = false;
-                }
-                if (!chunk.empty()) append_chunked_bytes(c.write_buf, chunk);
-                if (!more) {
-                    c.sse_finished = true;
-                    break;
-                }
-                if (chunk.empty()) break;
+        const uint64_t cid = c.id;
+        if (!c.sse_finished &&
+            (c.write_buf.size() - c.write_offset) >= opts.write_ring_bytes &&
+            c.sse.abort_if_stalled) {
+            bool abort_now = false;
+            try {
+                abort_now = c.sse.abort_if_stalled();
+            } catch (...) {
+                abort_now = true;
+            }
+            if (abort_now) {
+                close_conn(shard, cid);
+                return;
             }
         }
-        if (c.sse_finished && !c.sse_end_framed) {
-            c.write_buf.append("0\r\n\r\n");
-            c.sse_end_framed = true;
+        const std::size_t tick_cap = std::max<std::size_t>(opts.write_ring_bytes, 1024u) * 4u;
+        std::size_t tick_bytes = 0;
+        for (;;) {
+            bool hit_ring_cap = false;
+            if (!c.sse_finished && (c.sse.pump_ex || c.sse.pump)) {
+                while (!c.sse_finished &&
+                       (c.write_buf.size() - c.write_offset) < opts.write_ring_bytes) {
+                    std::string chunk;
+                    SsePumpStatus st = SsePumpStatus::eof_clean;
+                    try {
+                        if (c.sse.pump_ex) {
+                            st = c.sse.pump_ex(chunk);
+                        } else {
+                            st = c.sse.pump(chunk) ? SsePumpStatus::more : SsePumpStatus::eof_clean;
+                        }
+                    } catch (const std::exception& e) {
+                        log::error(std::string("sse pump error: ") + e.what());
+                        close_conn(shard, cid);
+                        return;
+                    } catch (...) {
+                        log::error("sse pump error: unknown exception");
+                        close_conn(shard, cid);
+                        return;
+                    }
+                    if (!chunk.empty()) {
+                        tick_bytes += chunk.size();
+                        compact_write_buf(c);
+                        append_chunked_bytes(c.write_buf, chunk);
+                    }
+                    if (st == SsePumpStatus::abort_close) {
+                        if (c.write_offset >= c.write_buf.size()) {
+                            close_conn(shard, cid);
+                            return;
+                        }
+                        c.sse_finished = true;
+                        c.sse_end_framed = true;
+                        c.keep_alive = false;
+                        c.close_after_write = true;
+                        break;
+                    }
+                    if (st == SsePumpStatus::eof_clean) {
+                        c.sse_finished = true;
+                        break;
+                    }
+                    if (chunk.empty()) break;
+                }
+                if (!c.sse_finished &&
+                    (c.write_buf.size() - c.write_offset) >= opts.write_ring_bytes) {
+                    hit_ring_cap = true;
+                }
+            }
+            if (c.sse_finished && !c.sse_end_framed) {
+                compact_write_buf(c);
+                c.write_buf.append("0\r\n\r\n");
+                c.sse_end_framed = true;
+            }
+            if (!flush_writes(shard, c)) return;
+            if (c.phase != ConnState::Phase::streaming_sse || c.sse_finished) return;
+            if (c.write_offset < c.write_buf.size()) return;
+            if (!hit_ring_cap) return;
+            if (tick_bytes >= tick_cap) {
+                shard.inbox->wake_conn(cid);
+                return;
+            }
         }
-        (void)flush_writes(shard, c);
     }
 
     void dispatch_request(Shard& shard, ConnState& c, HttpRequest req) {
-        c.keep_alive = req.keep_alive;
+        c.keep_alive = req.keep_alive && !c.peer_read_eof;
         if (c.read_buf.empty() && c.read_buf.capacity() > 8192) c.read_buf.shrink_to_fit();
         c.decoded_body.clear();
         c.decoded_body.shrink_to_fit();
@@ -831,6 +990,11 @@ struct AsyncServer::Impl {
                 res.status = 500;
                 res.body = "{\"error\":{\"message\":" + json_quote_string(safe_msg) +
                            ",\"type\":\"server_error\",\"param\":null,\"code\":500}}";
+            } catch (...) {
+                res.status = 500;
+                res.body =
+                    "{\"error\":{\"message\":\"internal error\",\"type\":\"server_error\","
+                    "\"param\":null,\"code\":500}}";
             }
             begin_write_response(shard, c, res);
             return;
@@ -838,11 +1002,45 @@ struct AsyncServer::Impl {
 
         c.phase = ConnState::Phase::waiting_dispatch;
         c.phase_started_at = SteadyClock::now();
-        AsyncResponseHandle handle(shard.inbox, c.id, c.closed_flag);
-        parse_pool->submit([this, req = std::move(req), handle = std::move(handle)]() mutable {
-            if (handle.is_closed()) return;
-            async_handler(std::move(req), std::move(handle));
-        });
+        const uint64_t cid = c.id;
+        std::string req_path = req.path;
+        std::weak_ptr<AsyncResponseHandle::Inbox> weak_inbox = shard.inbox;
+        AsyncResponseHandle handle(shard.inbox, cid, c.closed_flag);
+        const bool submitted =
+            parse_pool &&
+            parse_pool->submit([this, req = std::move(req), handle = std::move(handle),
+                                weak_inbox = std::move(weak_inbox), cid,
+                                req_path = std::move(req_path)]() mutable {
+                if (handle.is_closed()) return;
+                auto send_fallback = [&](std::string msg) noexcept {
+                    if (handle.is_closed()) return;
+                    if (auto in = weak_inbox.lock()) {
+                        try {
+                            AsyncResponseHandle::Inbox::Item item;
+                            item.kind = AsyncResponseHandle::Inbox::Kind::fallback_error;
+                            item.conn_id = cid;
+                            item.payload.emplace<AsyncResponseHandle::Inbox::FallbackError>(
+                                AsyncResponseHandle::Inbox::FallbackError{500, std::move(msg),
+                                                                          req_path});
+                            in->push(std::move(item));
+                        } catch (...) {
+                        }
+                    }
+                };
+                try {
+                    async_handler(std::move(req), handle);
+                } catch (const std::exception& e) {
+                    log::error(std::string("async_server handler error: ") + e.what());
+                    send_fallback(log::is_zdr() ? std::string("internal error")
+                                                : std::string(e.what()));
+                } catch (...) {
+                    log::error("async_server handler error: unknown exception");
+                    send_fallback("internal error");
+                }
+            });
+        if (!submitted) {
+            send_error_and_close(shard, c, 503, "server is shutting down", req_path);
+        }
     }
 
     void process_read_buffer(Shard& shard, ConnState& c) {
@@ -938,7 +1136,12 @@ struct AsyncServer::Impl {
                 continue;
             }
             if (n == 0) {
-                close_conn(shard, cid);
+                if (c.phase == ConnState::Phase::reading_headers ||
+                    c.phase == ConnState::Phase::reading_body) {
+                    close_conn(shard, cid);
+                } else {
+                    mark_peer_read_eof(shard, c);
+                }
                 return;
             }
             if (would_block) return;
@@ -947,23 +1150,33 @@ struct AsyncServer::Impl {
         }
     }
 
-    void adopt_connection(Shard& shard, os::SocketHandle fd) {
-        const uint64_t cid = next_conn_id.fetch_add(1, std::memory_order_relaxed);
-        auto c = std::make_unique<ConnState>();
-        c->id = cid;
-        c->fd = fd;
-        c->phase = ConnState::Phase::reading_headers;
-        const auto now = SteadyClock::now();
-        c->phase_started_at = now;
-        c->last_write_at = now;
-        c->closed_flag = std::make_shared<std::atomic<bool>>(false);
-        if (!shard.inbox->reactor.add(fd, cid, os::NetEventMask::readable)) {
+    void adopt_connection(Shard& shard, os::SocketHandle fd) noexcept {
+        bool registered = false;
+        try {
+            const uint64_t cid = next_conn_id.fetch_add(1, std::memory_order_relaxed);
+            auto c = std::make_unique<ConnState>();
+            c->id = cid;
+            c->fd = fd;
+            c->phase = ConnState::Phase::reading_headers;
+            const auto now = SteadyClock::now();
+            c->phase_started_at = now;
+            c->last_write_at = now;
+            c->closed_flag = std::make_shared<std::atomic<bool>>(false);
+            if (!shard.inbox->reactor.add(fd, cid, os::NetEventMask::readable)) {
+                os::close_socket(fd);
+                total_conns.fetch_sub(1, std::memory_order_relaxed);
+                return;
+            }
+            registered = true;
+            c->in_reactor = true;
+            shard.conns.emplace(cid, std::move(c));
+            shard.active_conns.store(static_cast<int>(shard.conns.size()),
+                                     std::memory_order_relaxed);
+        } catch (...) {
+            if (registered) shard.inbox->reactor.remove(fd);
             os::close_socket(fd);
             total_conns.fetch_sub(1, std::memory_order_relaxed);
-            return;
         }
-        shard.conns.emplace(cid, std::move(c));
-        shard.active_conns.store(static_cast<int>(shard.conns.size()), std::memory_order_relaxed);
     }
 
     void accept_pending(Shard& shard0) {
@@ -998,10 +1211,15 @@ struct AsyncServer::Impl {
                 if (idx == 0) {
                     adopt_connection(shard0, fd);
                 } else {
-                    AsyncResponseHandle::Inbox::Item item;
-                    item.kind = AsyncResponseHandle::Inbox::Kind::adopt_conn;
-                    item.new_fd = fd;
-                    shards[idx]->inbox->push(std::move(item));
+                    try {
+                        AsyncResponseHandle::Inbox::Item item;
+                        item.kind = AsyncResponseHandle::Inbox::Kind::adopt_conn;
+                        item.payload.emplace<os::SocketHandle>(fd);
+                        shards[idx]->inbox->push(std::move(item));
+                    } catch (...) {
+                        os::close_socket(fd);
+                        total_conns.fetch_sub(1, std::memory_order_relaxed);
+                    }
                 }
             }
         }
@@ -1015,36 +1233,32 @@ struct AsyncServer::Impl {
         }
         for (auto& item : items) {
             if (item.kind == AsyncResponseHandle::Inbox::Kind::adopt_conn) {
-                adopt_connection(shard, item.new_fd);
+                const auto fd = std::get<os::SocketHandle>(item.payload);
+                item.payload.emplace<std::monostate>();
+                adopt_connection(shard, fd);
                 continue;
             }
             const auto it = shard.conns.find(item.conn_id);
             if (it == shard.conns.end()) {
-                if (item.kind == AsyncResponseHandle::Inbox::Kind::start_sse &&
-                    item.sse.on_disconnect) {
-                    try {
-                        item.sse.on_disconnect();
-                    } catch (...) {
-                    }
-                } else if (item.kind == AsyncResponseHandle::Inbox::Kind::set_disconnect &&
-                           item.disconnect_cb) {
-                    try {
-                        item.disconnect_cb();
-                    } catch (...) {
-                    }
-                }
+                AsyncResponseHandle::Inbox::cleanup_item(item);
                 continue;
             }
             ConnState& c = *it->second;
             if (item.kind == AsyncResponseHandle::Inbox::Kind::response) {
                 c.disconnect_cb = nullptr;
-                begin_write_response(shard, c, item.response);
+                begin_write_response(shard, c, std::get<HttpResponse>(item.payload));
+            } else if (item.kind == AsyncResponseHandle::Inbox::Kind::fallback_error) {
+                if (c.phase == ConnState::Phase::waiting_dispatch) {
+                    c.disconnect_cb = nullptr;
+                    const auto& fe = std::get<AsyncResponseHandle::Inbox::FallbackError>(item.payload);
+                    send_error_and_close(shard, c, fe.status, fe.message, fe.req_path);
+                }
             } else if (item.kind == AsyncResponseHandle::Inbox::Kind::start_sse) {
                 c.disconnect_cb = nullptr;
                 c.decoded_body.clear();
                 c.decoded_body.shrink_to_fit();
                 c.pending_req = HttpRequest{};
-                c.sse = std::move(item.sse);
+                c.sse = std::move(std::get<SseStreamHandler>(item.payload));
                 c.sse_finished = false;
                 c.sse_end_framed = false;
                 c.phase = ConnState::Phase::streaming_sse;
@@ -1056,7 +1270,7 @@ struct AsyncServer::Impl {
             } else if (item.kind == AsyncResponseHandle::Inbox::Kind::wake_sse) {
                 pump_sse(shard, c);
             } else if (item.kind == AsyncResponseHandle::Inbox::Kind::set_disconnect) {
-                c.disconnect_cb = std::move(item.disconnect_cb);
+                c.disconnect_cb = std::move(std::get<std::function<void()>>(item.payload));
             }
         }
     }
@@ -1066,6 +1280,8 @@ struct AsyncServer::Impl {
         std::vector<uint64_t> to_close;
         std::vector<uint64_t> to_timeout_408;
         std::vector<uint64_t> to_heartbeat;
+        std::vector<uint64_t> to_flush_eof;
+        std::vector<uint64_t> to_probe_eof;
         std::size_t mem_total = 0;
         for (auto& [cid, ptr] : shard.conns) {
             ConnState& c = *ptr;
@@ -1086,25 +1302,57 @@ struct AsyncServer::Impl {
                 if (opts.read_timeout_ms > 0 && phase_ms >= opts.read_timeout_ms) {
                     to_timeout_408.push_back(cid);
                 }
+            } else if (c.phase == ConnState::Phase::waiting_dispatch) {
+                if (c.peer_read_eof) to_probe_eof.push_back(cid);
             } else if (c.phase == ConnState::Phase::writing_response) {
                 if (opts.write_stall_timeout_ms > 0 && write_ms >= opts.write_stall_timeout_ms) {
                     to_close.push_back(cid);
+                } else if (c.peer_read_eof && c.write_offset < c.write_buf.size()) {
+                    to_flush_eof.push_back(cid);
                 }
             } else if (c.phase == ConnState::Phase::streaming_sse) {
                 if (c.write_offset < c.write_buf.size()) {
                     if (opts.write_stall_timeout_ms > 0 && write_ms >= opts.write_stall_timeout_ms) {
                         to_close.push_back(cid);
+                    } else if (c.peer_read_eof) {
+                        to_flush_eof.push_back(cid);
                     }
-                } else if (!c.sse_finished && opts.heartbeat_interval_ms > 0 &&
-                           write_ms >= opts.heartbeat_interval_ms) {
-                    to_heartbeat.push_back(cid);
+                } else {
+                    if (c.peer_read_eof) to_probe_eof.push_back(cid);
+                    if (!c.sse_finished && opts.heartbeat_interval_ms > 0 &&
+                        write_ms >= opts.heartbeat_interval_ms) {
+                        to_heartbeat.push_back(cid);
+                    }
                 }
             }
+        }
+        for (uint64_t cid : to_flush_eof) {
+            const auto it = shard.conns.find(cid);
+            if (it == shard.conns.end()) continue;
+            ConnState& c = *it->second;
+            if (!flush_writes(shard, c)) continue;
+            if (c.phase == ConnState::Phase::streaming_sse && !c.sse_finished) {
+                pump_sse(shard, c);
+            }
+        }
+        for (uint64_t cid : to_probe_eof) {
+            const auto it = shard.conns.find(cid);
+            if (it == shard.conns.end()) continue;
+            ConnState& c = *it->second;
+            if (os::socket_peer_reset(c.fd)) {
+                close_conn(shard, cid);
+                continue;
+            }
+            std::array<std::byte, 1> probe{};
+            bool would_block = false;
+            const int64_t n = os::recv_nonblock(c.fd, probe, would_block);
+            if (n < 0 && !would_block) close_conn(shard, cid);
         }
         for (uint64_t cid : to_heartbeat) {
             const auto it = shard.conns.find(cid);
             if (it == shard.conns.end()) continue;
             ConnState& c = *it->second;
+            compact_write_buf(c);
             append_chunked_bytes(c.write_buf, k_heartbeat_comment);
             c.last_write_at = now;
             (void)flush_writes(shard, c);
@@ -1120,7 +1368,7 @@ struct AsyncServer::Impl {
         shard.conn_bytes.store(mem_total, std::memory_order_relaxed);
     }
 
-    void drain_inbox_shutdown(Shard& shard) noexcept {
+    void drain_inbox_shutdown(Shard& shard, bool flush_responses = false) noexcept {
         std::deque<AsyncResponseHandle::Inbox::Item> items;
         {
             std::lock_guard lk(shard.inbox->mu);
@@ -1128,23 +1376,27 @@ struct AsyncServer::Impl {
         }
         for (auto& item : items) {
             if (item.kind == AsyncResponseHandle::Inbox::Kind::adopt_conn) {
-                if (item.new_fd != os::k_invalid_socket) {
-                    os::close_socket(item.new_fd);
-                    item.new_fd = os::k_invalid_socket;
+                if (auto* fd = std::get_if<os::SocketHandle>(&item.payload);
+                    fd != nullptr && *fd != os::k_invalid_socket) {
+                    os::close_socket(*fd);
+                    *fd = os::k_invalid_socket;
                     total_conns.fetch_sub(1, std::memory_order_relaxed);
                 }
-            } else if (item.kind == AsyncResponseHandle::Inbox::Kind::start_sse &&
-                       item.sse.on_disconnect) {
-                try {
-                    item.sse.on_disconnect();
-                } catch (...) {
+            } else if (flush_responses &&
+                       item.kind == AsyncResponseHandle::Inbox::Kind::response) {
+                if (const auto it = shard.conns.find(item.conn_id); it != shard.conns.end()) {
+                    ConnState& c = *it->second;
+                    if (c.phase == ConnState::Phase::waiting_dispatch) {
+                        c.disconnect_cb = nullptr;
+                        c.keep_alive = false;
+                        try {
+                            begin_write_response(shard, c, std::get<HttpResponse>(item.payload));
+                        } catch (...) {
+                        }
+                    }
                 }
-            } else if (item.kind == AsyncResponseHandle::Inbox::Kind::set_disconnect &&
-                       item.disconnect_cb) {
-                try {
-                    item.disconnect_cb();
-                } catch (...) {
-                }
+            } else {
+                AsyncResponseHandle::Inbox::cleanup_item(item);
             }
         }
     }
@@ -1166,22 +1418,26 @@ struct AsyncServer::Impl {
                     const auto it = shard.conns.find(ev.tag);
                     if (it == shard.conns.end()) continue;
                     ConnState& c = *it->second;
-                    if (os::has_mask(ev.mask, os::NetEventMask::error) ||
-                        os::has_mask(ev.mask, os::NetEventMask::hangup)) {
+                    if (os::has_mask(ev.mask, os::NetEventMask::error)) {
+                        close_conn(shard, ev.tag);
+                        continue;
+                    }
+                    if (os::has_mask(ev.mask, os::NetEventMask::hangup)) {
                         if (os::has_mask(ev.mask, os::NetEventMask::readable) &&
                             (c.phase == ConnState::Phase::reading_headers ||
                              c.phase == ConnState::Phase::reading_body)) {
                             handle_readable(shard, c);
                             if (!shard.conns.contains(ev.tag)) continue;
                         }
-                        if (c.phase == ConnState::Phase::streaming_sse ||
-                            c.phase == ConnState::Phase::waiting_dispatch ||
-                            os::has_mask(ev.mask, os::NetEventMask::error)) {
+                        if (c.phase == ConnState::Phase::reading_headers ||
+                            c.phase == ConnState::Phase::reading_body) {
                             close_conn(shard, ev.tag);
                             continue;
                         }
+                        mark_peer_read_eof(shard, c);
+                        if (!shard.conns.contains(ev.tag)) continue;
                     }
-                    if (os::has_mask(ev.mask, os::NetEventMask::readable)) {
+                    if (!c.peer_read_eof && os::has_mask(ev.mask, os::NetEventMask::readable)) {
                         handle_readable(shard, c);
                         if (!shard.conns.contains(ev.tag)) continue;
                     }
@@ -1206,11 +1462,12 @@ struct AsyncServer::Impl {
             log::error("async_server reactor error: unknown exception");
         }
 
+        drain_inbox_shutdown(shard, true);
         std::vector<uint64_t> remaining;
         remaining.reserve(shard.conns.size());
         for (const auto& [cid, _] : shard.conns) remaining.push_back(cid);
         for (uint64_t cid : remaining) close_conn(shard, cid);
-        drain_inbox_shutdown(shard);
+        drain_inbox_shutdown(shard, false);
         shard.active_conns.store(0, std::memory_order_relaxed);
         shard.conn_bytes.store(0, std::memory_order_relaxed);
     }
@@ -1232,11 +1489,32 @@ struct AsyncServer::Impl {
             shards.push_back(std::move(s));
         }
         if (!shards[0]->inbox->reactor.add(listen_fd, k_listen_tag, os::NetEventMask::readable)) {
+            parse_pool->stop();
+            parse_pool.reset();
+            shards.clear();
             throw std::runtime_error("AsyncServer::start: failed to register listen socket");
         }
         running.store(true, std::memory_order_release);
-        for (std::size_t i = 0; i < shards.size(); ++i) {
-            shards[i]->thread = std::thread([this, i] { shard_loop(i); });
+        try {
+            for (std::size_t i = 0; i < shards.size(); ++i) {
+                shards[i]->thread = std::thread([this, i] { shard_loop(i); });
+            }
+        } catch (...) {
+            stop_requested.store(true, std::memory_order_release);
+            running.store(false, std::memory_order_release);
+            for (auto& s : shards) {
+                if (s && s->inbox) s->inbox->reactor.wake();
+            }
+            for (auto& s : shards) {
+                if (s && s->thread.joinable()) s->thread.join();
+            }
+            if (parse_pool) parse_pool->stop();
+            for (auto& s : shards) {
+                if (s) drain_inbox_shutdown(*s);
+            }
+            parse_pool.reset();
+            shards.clear();
+            throw;
         }
     }
 
@@ -1269,10 +1547,10 @@ struct AsyncServer::Impl {
             pool = std::move(parse_pool);
             lfd = std::exchange(listen_fd, os::k_invalid_socket);
         }
+        if (pool) pool->stop();
         for (auto& s : local_shards) {
             if (s) drain_inbox_shutdown(*s);
         }
-        if (pool) pool->stop();
         if (lfd != os::k_invalid_socket) os::close_socket(lfd);
         total_conns.store(0, std::memory_order_relaxed);
         pool.reset();
@@ -1316,7 +1594,7 @@ AsyncServer::~AsyncServer() noexcept = default;
 
 bool AsyncServer::bind(std::string_view host, int port) { return impl_->bind(host, port); }
 
-int AsyncServer::port() const noexcept { return impl_->bound_port; }
+int AsyncServer::port() const noexcept { return impl_->bound_port.load(std::memory_order_acquire); }
 
 bool AsyncServer::is_running() const noexcept {
     return impl_->running.load(std::memory_order_acquire);

@@ -6,7 +6,10 @@
 #include "text/chat.h"
 #include "text/grammar.h"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +25,15 @@
 #include <vector>
 
 namespace seppia::serve {
+
+constexpr double k_max_router_timeout_s = 86400.0;
+
+inline Clock::duration clamp_timeout_duration(double seconds) noexcept {
+    if (!std::isfinite(seconds) || seconds <= 0.0) return Clock::duration::zero();
+    const double clamped = std::min(seconds, k_max_router_timeout_s);
+    const auto us = static_cast<int64_t>(clamped * 1000000.0);
+    return std::chrono::duration_cast<Clock::duration>(std::chrono::microseconds(us));
+}
 
 enum class ModelState : uint8_t {
     unloaded,
@@ -88,7 +100,8 @@ using ModelFactory = std::function<LoadedModel(const ModelSpec&)>;
 struct ModelHandle {
     ModelHandle(std::string model_id_in, std::vector<int> devices_in, int max_len_in,
                 int64_t created_in, Sampling sampling_in, std::unique_ptr<Engine> engine_in,
-                text::ChatFormat fmt_in, int max_queue);
+                text::ChatFormat fmt_in, int max_queue, uint64_t model_hash_in = 0,
+                uint64_t edit_hash_in = 0);
     ~ModelHandle();
 
     ModelHandle(const ModelHandle&) = delete;
@@ -99,6 +112,8 @@ struct ModelHandle {
     int max_model_len = 0;
     int64_t created = 0;
     Sampling sampling_defaults{};
+    uint64_t model_hash = 0;
+    uint64_t edit_hash = 0;
     std::unique_ptr<Engine> engine;
     text::ChatFormat fmt;
     text::GrammarEngine grammar;
@@ -166,6 +181,7 @@ class ModelRouter {
     void adopt_loaded(const std::string& id, std::unique_ptr<Engine> engine, text::ChatFormat fmt);
 
     AcquireResult acquire(std::string_view id, CancelToken cancel = {});
+    AcquireResult try_acquire_ready(std::string_view id);
     bool is_ready(std::string_view id) const noexcept;
     bool has_model(std::string_view id) const noexcept;
     std::size_t catalog_size() const noexcept;
@@ -174,16 +190,25 @@ class ModelRouter {
     std::optional<ModelSnapshot> find(std::string_view id) const;
     std::optional<MemoryMap> memory_map(std::string_view id) const;
 
-    RouterResult load(std::string_view id);
-    RouterResult unload(std::string_view id);
-    RouterResult sleep(std::string_view id);
-    RouterResult wake(std::string_view id);
-    RouterResult clear_caches(std::string_view id = {}, tier::TierMask mask = tier::TierMask::all);
-    RouterResult force_park_caches(std::string_view id = {}, std::size_t* parked_out = nullptr);
-    RouterResult reload_with_loras(std::string_view id, std::vector<LoraAdapterSpec> loras);
+    RouterResult load(std::string_view id, CancelToken cancel = {});
+    RouterResult unload(std::string_view id, CancelToken cancel = {},
+                        std::optional<double> timeout_s = std::nullopt);
+    RouterResult sleep(std::string_view id, CancelToken cancel = {},
+                       std::optional<double> timeout_s = std::nullopt);
+    RouterResult wake(std::string_view id, CancelToken cancel = {});
+    RouterResult clear_caches(std::string_view id = {}, tier::TierMask mask = tier::TierMask::all,
+                              CancelToken cancel = {},
+                              std::optional<double> timeout_s = std::nullopt);
+    RouterResult force_park_caches(std::string_view id = {}, std::size_t* parked_out = nullptr,
+                                   CancelToken cancel = {},
+                                   std::optional<double> timeout_s = std::nullopt);
+    RouterResult reload_with_loras(std::string_view id, std::vector<LoraAdapterSpec> loras,
+                                   CancelToken cancel = {},
+                                   std::optional<double> timeout_s = std::nullopt);
     RouterResult mutate_loras(
         std::string_view id,
-        const std::function<RouterResult(std::vector<LoraAdapterSpec>&)>& mutator);
+        const std::function<RouterResult(std::vector<LoraAdapterSpec>&)>& mutator,
+        CancelToken cancel = {}, std::optional<double> timeout_s = std::nullopt);
     std::vector<LoraAdapterSpec> configured_loras(std::string_view id) const;
 
     bool cancel_request(std::string_view id, CancelReason reason = CancelReason::admin_cancel);
@@ -206,38 +231,64 @@ class ModelRouter {
     void close() noexcept;
 
   private:
-    struct PendingSwapGuard;
+    struct TransparentStringHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+        std::size_t operator()(const std::string& s) const noexcept {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
 
-    std::shared_ptr<ModelSlot> find_slot_locked(std::string_view id) const;
+    struct PendingSwapGuard;
+    struct ScopedOpGuard;
+
+    std::shared_ptr<ModelSlot> find_slot_locked(std::string_view id) const noexcept;
     bool has_conflicting_pending_swap_locked(const ModelSlot& slot) const;
     int active_resident_count_locked() const noexcept;
     bool cards_busy_locked(const std::vector<int>& devices, std::string_view self_id) const;
     bool plan_victims_locked(const std::shared_ptr<ModelSlot>& target,
                              std::vector<std::shared_ptr<ModelSlot>>& victims_out);
-    void wait_slot_drained(const std::shared_ptr<ModelSlot>& slot);
-    void evict_or_park_victim(const std::shared_ptr<ModelSlot>& victim, bool force_unload);
+    RouterResult wait_slot_drained(const std::shared_ptr<ModelSlot>& slot, CancelToken cancel = {},
+                                   std::optional<double> timeout_s = std::nullopt);
+    RouterResult evict_or_park_victim(const std::shared_ptr<ModelSlot>& victim, bool force_unload,
+                                      CancelToken cancel = {},
+                                      std::optional<double> timeout_s = std::nullopt);
+    void wake_all_slot_drains_locked() noexcept;
     void watchdog_loop();
     std::size_t current_mem_avail_bytes() const noexcept;
     RouterResult for_each_ready_engine(std::string_view id,
-                                       const std::function<void(Engine&)>& fn);
+                                       const std::function<void(Engine&)>& fn,
+                                       CancelToken cancel = {},
+                                       std::optional<double> timeout_s = std::nullopt);
     RouterResult reload_with_loras_serialized(const std::shared_ptr<ModelSlot>& slot,
-                                              std::vector<LoraAdapterSpec> loras);
+                                              std::vector<LoraAdapterSpec> loras,
+                                              CancelToken cancel = {},
+                                              std::optional<double> timeout_s = std::nullopt);
     void apply_max_batch_override(Engine& engine) const noexcept;
 
     RouterOptions opts_;
     ModelFactory factory_;
     bool supports_vmm_park_ = false;
     mutable std::mutex router_mu_;
-    std::condition_variable router_cv_;
+    std::shared_ptr<std::condition_variable> router_cv_;
+    std::condition_variable ops_cv_;
     std::vector<std::shared_ptr<ModelSlot>> catalog_;
-    std::unordered_map<std::string, std::shared_ptr<ModelSlot>> by_id_;
+    std::unordered_map<std::string, std::shared_ptr<ModelSlot>, TransparentStringHash,
+                       std::equal_to<>>
+        by_id_;
     std::unordered_map<int, std::string> card_owner_;
     std::unordered_map<std::string, int> pending_swaps_;
     uint64_t lru_clock_ = 0;
+    std::size_t ram_park_reserved_bytes_ = 0;
     std::atomic<int> max_queue_{64};
     std::atomic<int> max_batch_override_{0};
     std::atomic<std::size_t> parked_total_bytes_{0};
+    std::atomic<bool> drain_abort_{false};
+    int in_flight_ops_ = 0;
     bool draining_ = false;
+    bool closing_ = false;
     bool closed_ = false;
 
     std::mutex watchdog_mu_;

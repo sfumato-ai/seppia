@@ -1312,13 +1312,13 @@ void test_http11_sse_keepalive_and_expect_100_contract(int& contract_failures) {
         test::send_all(sock.fd, req1);
         std::string r1;
         char buf[1024];
-        while (r1.find("0\r\n\r\n") == std::string::npos) {
+        while (r1.find("\r\n0\r\n\r\n") == std::string::npos) {
             const auto n = ::recv(sock.fd, buf, static_cast<int>(sizeof(buf)), 0);
             if (n <= 0) break;
             r1.append(buf, static_cast<std::size_t>(n));
         }
         SEPPIA_TEST_EQ(parse_http_status_code(r1), 200);
-        SEPPIA_TEST_CHECK(r1.find("0\r\n\r\n") != std::string::npos);
+        SEPPIA_TEST_CHECK(r1.find("\r\n0\r\n\r\n") != std::string::npos);
 
         const bool advertised_keep_alive =
             r1.find("Connection: keep-alive") != std::string::npos;
@@ -1356,9 +1356,9 @@ void test_http11_sse_keepalive_and_expect_100_contract(int& contract_failures) {
             if (n <= 0) break;
             all.append(buf, static_cast<std::size_t>(n));
         }
-        const std::size_t end_sse = all.find("0\r\n\r\n");
+        const std::size_t end_sse = all.find("\r\n0\r\n\r\n");
         SEPPIA_TEST_CHECK(end_sse != std::string::npos);
-        SEPPIA_TEST_EQ(parse_http_status_code(all.substr(end_sse + 5)), 200);
+        SEPPIA_TEST_EQ(parse_http_status_code(all.substr(end_sse + 7)), 200);
     }
 
     {

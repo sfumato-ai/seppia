@@ -68,6 +68,7 @@ struct Entry {
 
 using Sink = std::function<void(std::string_view word, std::string_view fields)>;
 using EntrySink = std::function<void(const Entry&)>;
+using EntrySinkId = uint64_t;
 
 void init(Level level = Level::info);
 void set_format(Format fmt) noexcept;
@@ -76,6 +77,8 @@ void set_zdr(bool enabled) noexcept;
 bool is_zdr() noexcept;
 void set_sink(Sink sink);
 void set_entry_sink(EntrySink sink);
+EntrySinkId add_entry_sink(EntrySink sink);
+void remove_entry_sink(EntrySinkId id) noexcept;
 
 std::string sanitize_error_for_log(std::string_view msg);
 

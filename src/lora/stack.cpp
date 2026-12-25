@@ -588,7 +588,15 @@ std::vector<std::string> matched_targets(const Stack& stack, Apply apply) {
             break;
         }
     }
+    for (const auto& [target, entries] : stack.impl->bias_by_target) {
+        for (const BiasEntry& b : entries) {
+            if (stack.files[b.file_idx].apply != apply || b.strength == 0.0f) continue;
+            out.push_back(target);
+            break;
+        }
+    }
     std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
     return out;
 }
 

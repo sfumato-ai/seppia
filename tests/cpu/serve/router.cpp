@@ -625,6 +625,406 @@ void test_wave_r4_reload_sleep_close_races_park_budget_and_max_batch_clamp() {
     }
 }
 
+class TrackingEngine final : public Engine {
+  public:
+    TrackingEngine(std::string id, int dev, std::atomic<int>& live_count,
+                   std::atomic<int>& max_live, int max_batch_val = 4, bool reject_batch = false,
+                   std::size_t vram_bytes = std::size_t{64} << 20)
+        : id_(std::move(id)),
+          live_count_(live_count),
+          max_live_(max_live),
+          max_batch_(max_batch_val),
+          reject_batch_(reject_batch),
+          vram_bytes_(vram_bytes) {
+        device_index_ = dev;
+        const int cur = live_count_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        int prev = max_live_.load(std::memory_order_relaxed);
+        while (cur > prev && !max_live_.compare_exchange_weak(prev, cur)) {
+        }
+    }
+
+    ~TrackingEngine() override {
+        if (on_destroy) on_destroy();
+        live_count_.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+    std::string_view model_id() const noexcept override { return id_; }
+    int max_ctx_tokens() const noexcept override { return 4096; }
+    bool has_vision() const noexcept override { return false; }
+    std::size_t resident_vram_bytes() const noexcept override { return vram_bytes_; }
+    bool sleep_to_ram(std::size_t) override {
+        if (on_sleep) on_sleep();
+        if (throw_on_sleep) throw std::runtime_error("injected sleep_to_ram failure");
+        parked_ = true;
+        return true;
+    }
+    bool wake_from_ram() override {
+        parked_ = false;
+        return true;
+    }
+    bool is_parked() const noexcept override { return parked_; }
+    int max_batch() const noexcept override { return max_batch_; }
+    bool set_max_batch_limit(int n) noexcept override {
+        if (reject_batch_) return false;
+        cur_batch_.store(n, std::memory_order_release);
+        return true;
+    }
+    int current_batch_limit() const noexcept { return cur_batch_.load(std::memory_order_acquire); }
+    MemoryMap memory_map() const override {
+        if (on_memory_map) on_memory_map();
+        return MemoryMap{};
+    }
+    LiveStats live_stats() const override {
+        if (on_live_stats) on_live_stats();
+        LiveStats st{};
+        st.model_id = id_;
+        return st;
+    }
+    GenerateStats generate(const Prompt& p, int, const Sampling&, std::span<const int32_t>,
+                           const std::function<bool(std::span<const int32_t>)>&, CancelToken,
+                           const std::function<void(int, int)>&,
+                           const std::function<void(std::span<const TokenLogprob>)>&,
+                           const std::function<void(int, int)>&) override {
+        GenerateStats st{};
+        st.prompt_tokens = static_cast<int>(p.ids.size());
+        return st;
+    }
+
+    bool throw_on_sleep = false;
+    std::function<void()> on_live_stats;
+    std::function<void()> on_memory_map;
+    std::function<void()> on_sleep;
+    std::function<void()> on_destroy;
+
+  private:
+    std::string id_;
+    std::atomic<int>& live_count_;
+    std::atomic<int>& max_live_;
+    int max_batch_ = 4;
+    bool reject_batch_ = false;
+    std::size_t vram_bytes_ = 0;
+    bool parked_ = false;
+    std::atomic<int> cur_batch_{4};
+};
+
+void test_f4d_router_c02_c05_invariants() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+
+    // C02-01: Throwing evict_or_park_victim rolls back cleanly without deadlocking target/victim.
+    {
+        std::atomic<int> live{0};
+        std::atomic<int> max_live{0};
+        serve::RouterOptions opts;
+        opts.max_loaded_models = 1;
+        opts.queue_timeout_s = 5.0;
+        if (os::supports_vmm_ram_parking()) {
+            opts.ram_park_budget_bytes = std::size_t{1} << 30;
+            opts.ram_floor_bytes = 0;
+        }
+        serve::ModelRouter router(
+            {make_spec("v-a", {0}), make_spec("v-b", {0})}, opts,
+            [&](const serve::ModelSpec& spec) -> serve::LoadedModel {
+                auto eng = std::make_unique<TrackingEngine>(spec.id, 0, live, max_live);
+                if (spec.id == "v-a") eng->throw_on_sleep = true;
+                return {std::move(eng), fmt};
+            });
+        SEPPIA_TEST_CHECK(router.load("v-a").ok());
+        // Evicting v-a throws in sleep_to_ram -> falls back to full unload cleanly and loads v-b.
+        SEPPIA_TEST_CHECK(router.load("v-b").ok());
+        SEPPIA_TEST_CHECK(router.is_ready("v-b"));
+        SEPPIA_TEST_CHECK(!router.is_ready("v-a"));
+        SEPPIA_TEST_EQ(max_live.load(std::memory_order_acquire), 1);
+        router.close();
+    }
+
+    // C02-02 + C02-03 + C05-02: SlotReadLease blocks reload_with_loras until list() exits,
+    // and old Engine destructor completes BEFORE factory_(next_spec) runs (live <= 1 always).
+    {
+        std::atomic<int> live{0};
+        std::atomic<int> max_live{0};
+        std::promise<void> in_stats_p;
+        auto in_stats_f = in_stats_p.get_future();
+        std::promise<void> release_stats_p;
+        auto release_stats_f = release_stats_p.get_future().share();
+        std::atomic<bool> hooked{false};
+        std::atomic<bool> first_destroyed{false};
+        std::atomic<bool> saw_old_alive_in_factory{false};
+        std::atomic<int> build_idx{0};
+
+        serve::RouterOptions opts;
+        opts.max_loaded_models = 1;
+        opts.queue_timeout_s = 5.0;
+        serve::ModelRouter router(
+            {make_spec("lease-m", {0})}, opts,
+            [&](const serve::ModelSpec& spec) -> serve::LoadedModel {
+                const int idx = build_idx.fetch_add(1, std::memory_order_acq_rel);
+                if (idx > 0 && !first_destroyed.load(std::memory_order_acquire)) {
+                    saw_old_alive_in_factory.store(true, std::memory_order_release);
+                }
+                auto eng = std::make_unique<TrackingEngine>(spec.id, 0, live, max_live);
+                if (idx == 0) {
+                    eng->on_live_stats = [&] {
+                        if (!hooked.exchange(true, std::memory_order_acq_rel)) {
+                            in_stats_p.set_value();
+                            (void)release_stats_f.wait_for(std::chrono::seconds(5));
+                        }
+                    };
+                    eng->on_destroy = [&] {
+                        first_destroyed.store(true, std::memory_order_release);
+                    };
+                }
+                return {std::move(eng), fmt};
+            });
+        SEPPIA_TEST_CHECK(router.load("lease-m").ok());
+
+        std::thread reader([&] { (void)router.list(); });
+        SEPPIA_TEST_CHECK(in_stats_f.wait_for(std::chrono::seconds(5)) ==
+                          std::future_status::ready);
+
+        serve::RouterResult reload_res{};
+        std::thread reloader([&] {
+            reload_res = router.reload_with_loras(
+                "lease-m", {LoraAdapterSpec{"a1", "a1.safetensors", 1.0f, LoraMode::folded}});
+        });
+        release_stats_p.set_value();
+        reader.join();
+        reloader.join();
+        SEPPIA_TEST_CHECK(reload_res.ok());
+        SEPPIA_TEST_CHECK(!saw_old_alive_in_factory.load(std::memory_order_acquire));
+        SEPPIA_TEST_EQ(max_live.load(std::memory_order_acquire), 1);
+        router.close();
+    }
+
+    // C02-04 + C05-03: ~ModelRouter / close() waits for in-flight factory_() (in_flight_ops_ barrier).
+    {
+        std::atomic<int> live{0};
+        std::atomic<int> max_live{0};
+        std::promise<void> in_factory_p;
+        auto in_factory_f = in_factory_p.get_future();
+        std::promise<void> release_factory_p;
+        auto release_factory_f = release_factory_p.get_future().share();
+        std::atomic<int> call_n{0};
+
+        serve::RouterOptions opts;
+        opts.max_loaded_models = 1;
+        opts.queue_timeout_s = 5.0;
+        auto router = std::make_unique<serve::ModelRouter>(
+            std::vector<serve::ModelSpec>{make_spec("close-uaf", {0})}, opts,
+            [&](const serve::ModelSpec& spec) -> serve::LoadedModel {
+                if (call_n.fetch_add(1, std::memory_order_acq_rel) == 1) {
+                    in_factory_p.set_value();
+                    (void)release_factory_f.wait_for(std::chrono::seconds(5));
+                }
+                return {std::make_unique<TrackingEngine>(spec.id, 0, live, max_live), fmt};
+            });
+        SEPPIA_TEST_CHECK(router->load("close-uaf").ok());
+
+        serve::RouterResult reload_res{};
+        std::thread reloader([&] {
+            reload_res = router->reload_with_loras(
+                "close-uaf", {LoraAdapterSpec{"l1", "l1.safetensors", 1.0f, LoraMode::folded}});
+        });
+        SEPPIA_TEST_CHECK(in_factory_f.wait_for(std::chrono::seconds(5)) ==
+                          std::future_status::ready);
+
+        serve::ModelRouter* raw_router = router.get();
+        std::atomic<bool> destroyed{false};
+        std::thread destroyer([&] {
+            router.reset();
+            destroyed.store(true, std::memory_order_release);
+        });
+        const auto wait_dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < wait_dl) {
+            if (raw_router->try_acquire_ready("close-uaf").status.error ==
+                serve::RouterError::server_draining) {
+                break;
+            }
+            std::this_thread::yield();
+        }
+        SEPPIA_TEST_CHECK(!destroyed.load(std::memory_order_acquire));
+        release_factory_p.set_value();
+        reloader.join();
+        destroyer.join();
+        SEPPIA_TEST_CHECK(destroyed.load(std::memory_order_acquire));
+        SEPPIA_TEST_EQ(reload_res.error, serve::RouterError::server_draining);
+        SEPPIA_TEST_EQ(live.load(std::memory_order_acquire), 0);
+    }
+
+    // C02-06: Per-device PendingSwapGuard does NOT freeze disjoint card 0 when card 1 swaps,
+    // and concurrent acquire() waiter classifies begin_drain() as server_draining (not load_failed).
+    {
+        std::atomic<int> live{0};
+        std::atomic<int> max_live{0};
+        std::promise<void> card1_loading_p;
+        auto card1_loading_f = card1_loading_p.get_future();
+        std::promise<void> release_card1_p;
+        auto release_card1_f = release_card1_p.get_future().share();
+
+        serve::RouterOptions opts;
+        opts.max_loaded_models = 2;
+        opts.queue_timeout_s = 5.0;
+        serve::ModelRouter router(
+            {make_spec("c0-a", {0}), make_spec("c1-a", {1}), make_spec("c1-b", {1})}, opts,
+            [&](const serve::ModelSpec& spec) -> serve::LoadedModel {
+                if (spec.id == "c1-b") {
+                    card1_loading_p.set_value();
+                    (void)release_card1_f.wait_for(std::chrono::seconds(5));
+                }
+                return {std::make_unique<TrackingEngine>(spec.id, spec.device_indices[0], live,
+                                                         max_live),
+                        fmt};
+            });
+        SEPPIA_TEST_CHECK(router.load("c0-a").ok());
+        SEPPIA_TEST_CHECK(router.load("c1-a").ok());
+
+        serve::AcquireResult c1b_res{};
+        std::thread swapper([&] { c1b_res = router.acquire("c1-b"); });
+        SEPPIA_TEST_CHECK(card1_loading_f.wait_for(std::chrono::seconds(5)) ==
+                          std::future_status::ready);
+
+        // Card 0 MUST remain immediately acquirable while card 1 swaps c1-a -> c1-b!
+        auto c0_fast = router.try_acquire_ready("c0-a");
+        SEPPIA_TEST_CHECK(c0_fast.status.ok() && c0_fast.lease);
+        c0_fast.lease.release();
+
+        serve::AcquireResult waiter_res{};
+        std::thread waiter([&] { waiter_res = router.acquire("c1-b"); });
+        router.begin_drain();
+        release_card1_p.set_value();
+        swapper.join();
+        waiter.join();
+        SEPPIA_TEST_EQ(c1b_res.status.error, serve::RouterError::server_draining);
+        SEPPIA_TEST_EQ(waiter_res.status.error, serve::RouterError::server_draining);
+        router.close();
+    }
+
+    // C02-07: set_max_batch_limit rolls back engine 0 if engine 1 rejects.
+    {
+        std::atomic<int> live{0};
+        std::atomic<int> max_live{0};
+        TrackingEngine* eng0_ptr = nullptr;
+        serve::RouterOptions opts;
+        opts.max_loaded_models = 2;
+        serve::ModelRouter router(
+            {make_spec("mb-0", {0}), make_spec("mb-1", {1})}, opts,
+            [&](const serve::ModelSpec& spec) -> serve::LoadedModel {
+                const bool reject = (spec.id == "mb-1");
+                auto eng = std::make_unique<TrackingEngine>(spec.id, spec.device_indices[0], live,
+                                                            max_live, 4, reject);
+                if (spec.id == "mb-0") eng0_ptr = eng.get();
+                return {std::move(eng), fmt};
+            });
+        SEPPIA_TEST_CHECK(router.load("mb-0").ok());
+        SEPPIA_TEST_CHECK(router.load("mb-1").ok());
+        SEPPIA_TEST_CHECK(eng0_ptr != nullptr);
+        SEPPIA_TEST_CHECK(!router.set_max_batch_limit(2));
+        SEPPIA_TEST_EQ(eng0_ptr->current_batch_limit(), 4);
+        router.close();
+    }
+
+    // C02-05: Concurrent multi-card RAM parking atomically enforces ram_park_budget_bytes.
+    if (os::supports_vmm_ram_parking()) {
+        std::atomic<int> live{0};
+        std::atomic<int> max_live{0};
+        std::barrier sleep_gate(2);
+        serve::RouterOptions opts;
+        opts.max_loaded_models = 2;
+        opts.ram_park_budget_bytes = std::size_t{96} << 20;
+        opts.ram_floor_bytes = 0;
+        opts.mem_avail_fn = [] { return std::size_t{16} << 30; };
+        serve::ModelRouter router(
+            {make_spec("pk-0", {0}), make_spec("pk-1", {1})}, opts,
+            [&](const serve::ModelSpec& spec) -> serve::LoadedModel {
+                auto eng = std::make_unique<TrackingEngine>(spec.id, spec.device_indices[0], live,
+                                                            max_live, 4, false,
+                                                            std::size_t{64} << 20);
+                return {std::move(eng), fmt};
+            });
+        SEPPIA_TEST_CHECK(router.load("pk-0").ok());
+        SEPPIA_TEST_CHECK(router.load("pk-1").ok());
+        serve::RouterResult r0{};
+        serve::RouterResult r1{};
+        std::thread t0([&] {
+            sleep_gate.arrive_and_wait();
+            r0 = router.sleep("pk-0");
+        });
+        std::thread t1([&] {
+            sleep_gate.arrive_and_wait();
+            r1 = router.sleep("pk-1");
+        });
+        t0.join();
+        t1.join();
+        const int ok_count = (r0.ok() ? 1 : 0) + (r1.ok() ? 1 : 0);
+        SEPPIA_TEST_EQ(ok_count, 1);
+        SEPPIA_TEST_CHECK(router.parked_bytes() <= opts.ram_park_budget_bytes);
+        router.close();
+    }
+
+    {
+        std::atomic<int> live{0};
+        std::atomic<int> max_live{0};
+        std::promise<void> in_read_p;
+        auto in_read_f = in_read_p.get_future();
+        std::promise<void> release_read_p;
+        auto release_read_f = release_read_p.get_future().share();
+        std::atomic<bool> read_entered{false};
+
+        serve::RouterOptions opts;
+        opts.max_loaded_models = 1;
+        opts.queue_timeout_s = 5.0;
+        serve::ModelRouter router(
+            {make_spec("np-a", {0}), make_spec("np-b", {0})}, opts,
+            [&](const serve::ModelSpec& spec) -> serve::LoadedModel {
+                auto eng = std::make_unique<TrackingEngine>(spec.id, spec.device_indices[0], live,
+                                                            max_live);
+                if (spec.id == "np-a") {
+                    eng->on_memory_map = [&] {
+                        if (!read_entered.exchange(true, std::memory_order_acq_rel)) {
+                            in_read_p.set_value();
+                        }
+                        (void)release_read_f.wait_for(std::chrono::seconds(5));
+                    };
+                }
+                return {std::move(eng), fmt};
+            });
+        SEPPIA_TEST_CHECK(router.load("np-a").ok());
+
+        std::thread reader([&] { (void)router.memory_map("np-a"); });
+        SEPPIA_TEST_CHECK(in_read_f.wait_for(std::chrono::seconds(5)) ==
+                          std::future_status::ready);
+
+        std::atomic<uint8_t> cancel_1{0};
+        serve::AcquireResult res_1{};
+        std::thread t1([&] { res_1 = router.acquire("np-b", CancelToken{&cancel_1}); });
+
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < dl) {
+            const auto snap = router.find("np-b");
+            if (snap.has_value() && snap->state == serve::ModelState::loading) break;
+            std::this_thread::yield();
+        }
+        const auto snap_loading = router.find("np-b");
+        SEPPIA_TEST_CHECK(snap_loading.has_value() &&
+                          snap_loading->state == serve::ModelState::loading);
+
+        serve::AcquireResult res_2{};
+        std::thread t2([&] { res_2 = router.acquire("np-b"); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+        cancel_1.store(static_cast<uint8_t>(CancelReason::client_disconnect),
+                       std::memory_order_release);
+        t1.join();
+        SEPPIA_TEST_EQ(res_1.status.error, serve::RouterError::queue_timeout);
+
+        release_read_p.set_value();
+        reader.join();
+        t2.join();
+        SEPPIA_TEST_CHECK(res_2.status.ok() && res_2.lease);
+        res_2.lease.release();
+        router.close();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -637,5 +1037,6 @@ int main() {
         test_concurrent_16_thread_tsan_hammer();
         test_router_concurrent_sleep_lora_reload_and_error_epoch();
         test_wave_r4_reload_sleep_close_races_park_budget_and_max_batch_clamp();
+        test_f4d_router_c02_c05_invariants();
     });
 }

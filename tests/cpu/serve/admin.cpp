@@ -2,6 +2,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "engine/fake.h"
+#include "lora/lora.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/admin.h"
 #include "serve/auth.h"
@@ -22,9 +23,12 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -621,6 +625,9 @@ void test_wave_r4_two_phase_rl_gguf_lora_concurrency_cache_409_and_max_batch() {
         {{"model", "r4-a"}, {"adapter_id", "g1"}, {"path", "good.gguf"}, {"strength", 0.5}}, 200,
         adm_hdr);
     SEPPIA_TEST_EQ(load_gguf.at("status").get<std::string>(), std::string("ok"));
+    const auto unload_gguf = test::post_json(
+        adm, "/admin/lora/unload", {{"model", "r4-a"}, {"adapter_id", "g1"}}, 200, adm_hdr);
+    SEPPIA_TEST_EQ(unload_gguf.at("status").get<std::string>(), std::string("ok"));
 
     constexpr int k_threads = 8;
     std::barrier gate(k_threads);
@@ -659,6 +666,309 @@ void test_wave_r4_two_phase_rl_gguf_lora_concurrency_cache_409_and_max_batch() {
     std::filesystem::remove_all(lora_root);
 }
 
+void test_f4d_admin_lora_jail_sigterm_fast_cancel_zdr_and_bias_verify() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    const auto lora_root =
+        std::filesystem::temp_directory_path() / "seppia_f4d_admin_lora_torture";
+    const auto outside_cfg =
+        std::filesystem::temp_directory_path() / "seppia_f4d_outside_secret.json";
+    std::filesystem::remove_all(lora_root);
+    std::filesystem::remove(outside_cfg);
+    std::filesystem::create_directories(lora_root / "peft_sym");
+    write_minimal_safetensors(lora_root / "a1.safetensors");
+    write_minimal_safetensors(lora_root / "a2.safetensors");
+    write_minimal_safetensors(lora_root / "a3.safetensors");
+    write_minimal_safetensors(lora_root / "a4.safetensors");
+    write_minimal_safetensors(lora_root / "a5.safetensors");
+    write_minimal_safetensors(lora_root / "peft_sym" / "adapter_model.safetensors");
+    {
+        std::ofstream out(outside_cfg, std::ios::binary | std::ios::trunc);
+        out << R"({"lora_alpha":16})";
+    }
+
+    // C05-06: symlinked adapter_config.json escaping --lora-dir MUST be rejected with 403.
+    {
+        std::error_code ec;
+        std::filesystem::create_symlink(outside_cfg, lora_root / "peft_sym" / "adapter_config.json",
+                                        ec);
+        if (!ec) {
+            const auto canon_root = std::filesystem::canonical(lora_root);
+            std::filesystem::path resolved;
+            int st = 0;
+            std::string err;
+            SEPPIA_TEST_CHECK(
+                !serve::resolve_lora_path(canon_root, "peft_sym", resolved, st, err));
+            SEPPIA_TEST_EQ(st, 403);
+        }
+    }
+
+    // C05-06: 5th stacked adapter rejected with 400 BEFORE draining live slot,
+    // and ZDR sanitizes load_failed details (no host paths leaked).
+    {
+        std::atomic<int> reload_count{0};
+        std::atomic<bool> fail_next_load{false};
+        serve::ModelSpec spec;
+        spec.id = "f4d-lora-m";
+        spec.device_indices = {0};
+        spec.max_model_len = 4096;
+        serve::RouterOptions ropts;
+        ropts.max_loaded_models = 1;
+        serve::ModelRouter router({spec}, ropts, [&](const serve::ModelSpec& s) -> serve::LoadedModel {
+            const int n = reload_count.fetch_add(1, std::memory_order_acq_rel);
+            if (n > 0 && fail_next_load.load(std::memory_order_acquire)) {
+                throw std::runtime_error("/secret/host/path/adapter.safetensors: boom");
+            }
+            FakeConfig cfg = test::make_reply_cfg(s.id, fmt, "</think>ok<|im_end|>");
+            return {std::make_unique<FakeEngine>(std::move(cfg)), fmt};
+        });
+        SEPPIA_TEST_CHECK(router.load("f4d-lora-m").ok());
+
+        serve::ServerOptions sopts;
+        sopts.model_id = "f4d-lora-m";
+        sopts.separate_admin_listener = true;
+        sopts.admin_host = "127.0.0.1";
+        sopts.admin_api_key = "k-adm";
+        sopts.lora_dir = lora_root;
+        sopts.zdr = true;
+        serve::Server server(router, sopts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+
+        httplib::Client adm("127.0.0.1", server.admin_port());
+        adm.set_read_timeout(5, 0);
+        const httplib::Headers adm_hdr = {{"X-Admin-Key", "k-adm"}};
+
+        for (int i = 1; i <= 4; ++i) {
+            const auto r = test::post_json(
+                adm, "/admin/lora/load",
+                {{"model", "f4d-lora-m"},
+                 {"adapter_id", "l" + std::to_string(i)},
+                 {"path", "a" + std::to_string(i) + ".safetensors"}},
+                200, adm_hdr);
+            SEPPIA_TEST_EQ(r.at("status").get<std::string>(), std::string("ok"));
+        }
+        const int reloads_at_4 = reload_count.load(std::memory_order_acquire);
+        (void)test::post_raw(
+            adm, "/admin/lora/load",
+            Json{{"model", "f4d-lora-m"}, {"adapter_id", "l5"}, {"path", "a5.safetensors"}}.dump(),
+            400, adm_hdr);
+        SEPPIA_TEST_EQ(reload_count.load(std::memory_order_acquire), reloads_at_4);
+
+        // Unload l4, then trigger ZDR-sanitized load_failed.
+        (void)test::post_json(adm, "/admin/lora/unload",
+                              {{"model", "f4d-lora-m"}, {"adapter_id", "l4"}}, 200, adm_hdr);
+        fail_next_load.store(true, std::memory_order_release);
+        const auto fail_res = test::post_raw(
+            adm, "/admin/lora/load",
+            Json{{"model", "f4d-lora-m"}, {"adapter_id", "l4"}, {"path", "a4.safetensors"}}.dump(),
+            500, adm_hdr);
+        SEPPIA_TEST_CHECK(fail_res.body.find("/secret/host/path") == std::string::npos);
+        SEPPIA_TEST_CHECK(fail_res.body.find("boom") == std::string::npos);
+        server.stop();
+    }
+
+    {
+        std::promise<void> in_gen_p;
+        auto in_gen_f = in_gen_p.get_future();
+        std::atomic<bool> in_gen_set{false};
+
+        class HoldingEngine final : public Engine {
+          public:
+            HoldingEngine(std::string id, std::function<void()> on_enter, bool throw_park = false)
+                : id_(std::move(id)), on_enter_(std::move(on_enter)), throw_park_(throw_park) {}
+            std::string_view model_id() const noexcept override { return id_; }
+            int max_ctx_tokens() const noexcept override { return 4096; }
+            bool has_vision() const noexcept override { return false; }
+            LiveStats live_stats() const override { return LiveStats{.model_id = id_}; }
+            std::size_t flush_kv_to_disk() override {
+                if (throw_park_) throw std::runtime_error("disk full");
+                return 0;
+            }
+            GenerateStats generate(const Prompt& p, int, const Sampling&,
+                                   std::span<const int32_t>,
+                                   const std::function<bool(std::span<const int32_t>)>&,
+                                   CancelToken cancel,
+                                   const std::function<void(int, int)>&,
+                                   const std::function<void(std::span<const TokenLogprob>)>&,
+                                   const std::function<void(int, int)>&) override {
+                if (on_enter_) on_enter_();
+                const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!cancel.is_requested() && std::chrono::steady_clock::now() < dl) {
+                    std::this_thread::yield();
+                }
+                GenerateStats st{};
+                st.prompt_tokens = static_cast<int>(p.ids.size());
+                st.finish = FinishReason::cancelled;
+                return st;
+            }
+
+          private:
+            std::string id_;
+            std::function<void()> on_enter_;
+            bool throw_park_ = false;
+        };
+
+        serve::ModelSpec spec;
+        spec.id = "f4d-sigterm-m";
+        spec.device_indices = {0};
+        spec.max_model_len = 4096;
+        serve::RouterOptions ropts;
+        ropts.max_loaded_models = 1;
+        serve::ModelRouter router({spec}, ropts, [&](const serve::ModelSpec& s) -> serve::LoadedModel {
+            return {std::make_unique<HoldingEngine>(
+                        s.id,
+                        [&] {
+                            if (!in_gen_set.exchange(true, std::memory_order_acq_rel)) {
+                                in_gen_p.set_value();
+                            }
+                        },
+                        true),
+                    fmt};
+        });
+        SEPPIA_TEST_CHECK(router.load("f4d-sigterm-m").ok());
+
+        serve::ServerOptions sopts;
+        sopts.model_id = "f4d-sigterm-m";
+        sopts.separate_admin_listener = true;
+        sopts.admin_host = "127.0.0.1";
+        sopts.admin_api_key = "k-adm";
+        sopts.lora_dir = lora_root;
+        sopts.http.parse_threads = 1;
+        serve::Server server(router, sopts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+
+        httplib::Client adm("127.0.0.1", server.admin_port());
+        adm.set_read_timeout(5, 0);
+        const httplib::Headers adm_hdr = {{"X-Admin-Key", "k-adm"}};
+
+        // C07-04: Throwing flush_kv_to_disk in /admin/cache/park returns HTTP 500 (never hangs).
+        (void)test::post_raw(adm, "/admin/cache/park", R"({"model":"f4d-sigterm-m"})", 500,
+                             adm_hdr);
+
+        // Start a public request holding a ModelLease.
+        std::thread pub_req([&] {
+            httplib::Client pub("127.0.0.1", server.port());
+            pub.set_read_timeout(5, 0);
+            (void)pub.Post(
+                "/v1/chat/completions", {{"X-Request-Id", "req-hold-1"}},
+                test::chat_req("f4d-sigterm-m", "hi", {{"stream", false}}).dump(),
+                "application/json");
+        });
+        SEPPIA_TEST_CHECK(in_gen_f.wait_for(std::chrono::seconds(5)) ==
+                          std::future_status::ready);
+
+        // C07-08: /admin/cache/flush with timeout_s returns 409 and restores slot to ready.
+        (void)test::post_raw(adm, "/admin/cache/flush",
+                             R"({"model":"f4d-sigterm-m","timeout_s":0.03})", 409, adm_hdr);
+        SEPPIA_TEST_CHECK(router.is_ready("f4d-sigterm-m"));
+
+        // Saturate admin_server->parse_pool (1 thread) with a blocking /admin/lora/load.
+        std::atomic<int> lora_status{0};
+        std::thread lora_req([&] {
+            httplib::Client adm2("127.0.0.1", server.admin_port());
+            adm2.set_read_timeout(5, 0);
+            const auto r = adm2.Post(
+                "/admin/lora/load", adm_hdr,
+                Json{{"model", "f4d-sigterm-m"}, {"adapter_id", "a1"}, {"path", "a1.safetensors"}}
+                    .dump(),
+                "application/json");
+            if (r) lora_status.store(r->status, std::memory_order_release);
+        });
+
+        // Wait until slot transitions to draining (wait_slot_drained active on admin parse_pool).
+        const auto wait_dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < wait_dl) {
+            const auto snap = router.find("f4d-sigterm-m");
+            if (snap && snap->state == serve::ModelState::draining) break;
+            std::this_thread::yield();
+        }
+
+        // Fast-path POST /admin/requests/req-hold-1/cancel MUST succeed even while parse_pool is
+        // 100% blocked in wait_slot_drained!
+        const auto cancel_res =
+            test::post_json(adm, "/admin/requests/req-hold-1/cancel", Json::object(), 200, adm_hdr);
+        SEPPIA_TEST_EQ(cancel_res.at("status").get<std::string>(), std::string("cancelled"));
+
+        pub_req.join();
+        lora_req.join();
+        SEPPIA_TEST_EQ(lora_status.load(std::memory_order_acquire), 200);
+
+        // Now test SIGTERM/stop() while a second /admin/lora/load is blocked on a held ModelLease.
+        auto held_lease = router.acquire("f4d-sigterm-m");
+        SEPPIA_TEST_CHECK(held_lease.status.ok() && held_lease.lease);
+        std::thread blocked_lora([&] {
+            httplib::Client adm3("127.0.0.1", server.admin_port());
+            adm3.set_read_timeout(5, 0);
+            (void)adm3.Post(
+                "/admin/lora/load", adm_hdr,
+                Json{{"model", "f4d-sigterm-m"}, {"adapter_id", "a2"}, {"path", "a2.safetensors"}}
+                    .dump(),
+                "application/json");
+        });
+        const auto wait_dl2 = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < wait_dl2) {
+            const auto snap = router.find("f4d-sigterm-m");
+            if (snap && snap->state == serve::ModelState::draining) break;
+            std::this_thread::yield();
+        }
+        // Release lease right after stop() begins draining; stop() must NOT deadlock!
+        std::thread stopper([&] { server.stop(); });
+        held_lease.lease.release();
+        stopper.join();
+        blocked_lora.join();
+    }
+
+    // C05-08: compute_prefix_hash_hex distinguishes model_hash / edit_hash,
+    // and lora::verify_all_applied catches unapplied .diff_b bias targets.
+    {
+        const std::vector<int32_t> ids = {1, 2, 3, 4};
+        const std::string h_base = serve::compute_prefix_hash_hex("m", 0, ids, 100, 0);
+        const std::string h_steer1 = serve::compute_prefix_hash_hex("m", 0, ids, 100, 201);
+        const std::string h_steer2 = serve::compute_prefix_hash_hex("m", 0, ids, 100, 202);
+        const std::string h_lora = serve::compute_prefix_hash_hex("m", 0, ids, 101, 0);
+        SEPPIA_TEST_CHECK(h_base != h_steer1);
+        SEPPIA_TEST_CHECK(h_steer1 != h_steer2);
+        SEPPIA_TEST_CHECK(h_base != h_lora);
+
+        // Build a minimal safetensors file containing ONLY a .diff_b bias tensor.
+        const auto bias_st = lora_root / "only_bias.safetensors";
+        {
+            const std::string hdr =
+                R"({"blk.0.p0.diff_b":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})";
+            const uint64_t len = static_cast<uint64_t>(hdr.size());
+            const float vals[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+            std::ofstream f(bias_st, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(&len), sizeof(len));
+            f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+            f.write(reinterpret_cast<const char*>(vals), sizeof(vals));
+        }
+        const lora::Linear lin{"blk.0.p0", 4, 4, 4, true, 0};
+        const lora::File lf{bias_st, 1.0f, lora::Apply::fold};
+        const lora::Stack stack = lora::open(std::span(&lf, 1), std::span(&lin, 1));
+        std::unordered_set<std::string> empty_applied;
+        bool threw = false;
+        try {
+            lora::verify_all_applied(stack, lora::Apply::fold, empty_applied, "bias-check");
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        SEPPIA_TEST_CHECK(threw);
+    }
+
+    // C02-15: RateLimiter extreme custom clock delta has zero signed overflow UB.
+    {
+        int64_t t = std::numeric_limits<int64_t>::min() / 2;
+        serve::RateLimiter rl(1, 10, [&] { return t; });
+        SEPPIA_TEST_CHECK(rl.try_admit(10).allowed);
+        t = std::numeric_limits<int64_t>::max() / 2;
+        SEPPIA_TEST_CHECK(rl.try_admit(10).allowed);
+    }
+
+    std::filesystem::remove_all(lora_root);
+    std::filesystem::remove(outside_cfg);
+}
+
 }  // namespace
 
 int main() {
@@ -669,5 +979,6 @@ int main() {
         test_admin_cancel_inflight_sync_and_sse();
         test_admin_host_zdr_count_tokens_and_tenant_isolation();
         test_wave_r4_two_phase_rl_gguf_lora_concurrency_cache_409_and_max_batch();
+        test_f4d_admin_lora_jail_sigterm_fast_cancel_zdr_and_bias_verify();
     });
 }

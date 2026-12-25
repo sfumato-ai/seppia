@@ -1,5 +1,6 @@
 #include "core/log.h"
 #include "core/os.h"
+#include "core/url.h"
 #include "engine/fake.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/reactor.h"
@@ -459,14 +460,14 @@ class LatchEngine final : public Engine {
         const Prompt&, int, const Sampling&, std::span<const int32_t>,
         const std::function<bool(std::span<const int32_t>)>&, CancelToken)>;
 
-    LatchEngine(std::string id, int slots, GenerateFn fn)
-        : id_(std::move(id)), max_slots_(slots), fn_(std::move(fn)) {}
+    LatchEngine(std::string id, int slots, GenerateFn fn, bool vision = false)
+        : id_(std::move(id)), max_slots_(slots), fn_(std::move(fn)), has_vision_(vision) {}
 
     std::string_view model_id() const noexcept override { return id_; }
     int max_ctx_tokens() const noexcept override { return 4096; }
     int max_batch() const noexcept override { return max_slots_; }
     int max_batch_slots() const noexcept override { return max_slots_; }
-    bool has_vision() const noexcept override { return false; }
+    bool has_vision() const noexcept override { return has_vision_; }
     LiveStats live_stats() const override {
         LiveStats st{};
         st.model_id = id_;
@@ -489,6 +490,7 @@ class LatchEngine final : public Engine {
     std::string id_;
     int max_slots_ = 1;
     GenerateFn fn_;
+    bool has_vision_ = false;
 };
 
 void test_single_shard_stop_sequence_teardown_latch() {
@@ -838,6 +840,610 @@ void test_sse_rst_holds_lease_until_worker_exits_and_swap_pool_drain() {
     }
 }
 
+void rst_close_socket(test::SocketGuard& sock) noexcept {
+    if (sock.fd == INVALID_SOCKET) return;
+    struct linger lg{};
+    lg.l_onoff = 1;
+    lg.l_linger = 0;
+    (void)::setsockopt(sock.fd, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&lg),
+                       static_cast<int>(sizeof(lg)));
+    sock.close();
+}
+
+void test_f4d_reactor_half_close_compaction_exceptions_and_stop_order() {
+    // C02-10: Half-closed TCP (shutdown(SHUT_WR) == 1) works for fast, async sync, and SSE routes.
+    {
+        const text::ChatFormat fmt = test::make_qwen4_chat_format();
+        serve::ServerOptions opts;
+        opts.model_id = "half-close";
+        opts.http.reactor_shards = 1;
+        test::TestServer ts(test::make_reply_cfg("half-close", fmt, "</think>hello world<|im_end|>"),
+                            fmt, opts);
+        const int port = ts.server.port();
+
+        auto run_half_closed = [&](const std::string& raw_req) {
+            test::SocketGuard sock(test::connect_raw(port));
+            test::send_all(sock.fd, raw_req);
+            (void)::shutdown(sock.fd, 1);
+            std::string resp;
+            char buf[4096];
+            for (;;) {
+                const auto n = ::recv(sock.fd, buf, static_cast<int>(sizeof(buf)), 0);
+                if (n <= 0) break;
+                resp.append(buf, static_cast<std::size_t>(n));
+            }
+            return resp;
+        };
+
+        const std::string fast_r = run_half_closed(
+            "GET /livez HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        SEPPIA_TEST_CHECK(fast_r.find("HTTP/1.1 200 OK") == 0);
+        SEPPIA_TEST_CHECK(fast_r.find("\"alive\":true") != std::string::npos);
+
+        const std::string sync_body =
+            test::chat_req("half-close", "hi", {{"stream", false}, {"max_tokens", 16}}).dump();
+        const std::string sync_r = run_half_closed(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+            std::to_string(sync_body.size()) + "\r\nConnection: close\r\n\r\n" + sync_body);
+        SEPPIA_TEST_CHECK(sync_r.find("HTTP/1.1 200 OK") == 0);
+        SEPPIA_TEST_CHECK(sync_r.find("hello world") != std::string::npos);
+
+        const std::string sse_body =
+            test::chat_req("half-close", "hi", {{"stream", true}, {"max_tokens", 16}}).dump();
+        const std::string sse_r = run_half_closed(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+            std::to_string(sse_body.size()) + "\r\nConnection: close\r\n\r\n" + sse_body);
+        SEPPIA_TEST_CHECK(sse_r.find("HTTP/1.1 200 OK") == 0);
+        SEPPIA_TEST_CHECK(sse_r.find("[DONE]") != std::string::npos);
+    }
+
+    {
+        std::atomic<int> pump_disconnects{0};
+        std::atomic<int> chunk_counter{0};
+        serve::AsyncServerOptions aopts;
+        aopts.reactor_shards = 1;
+        aopts.parse_threads = 2;
+        aopts.write_ring_bytes = 4096;
+        serve::AsyncServer srv(
+            aopts, [](const serve::HttpRequest&) { return false; },
+            [](const serve::HttpRequest&) { return serve::HttpResponse{}; },
+            [&](serve::HttpRequest req, serve::AsyncResponseHandle handle) {
+                if (req.path == "/throw_async") {
+                    throw std::runtime_error("async boom");
+                }
+                if (req.path == "/throw_pump") {
+                    serve::SseStreamHandler sse;
+                    sse.pump = [](std::string& out) -> bool {
+                        out = "data: partial\n\n";
+                        throw std::runtime_error("pump boom");
+                    };
+                    sse.on_disconnect = [&] {
+                        pump_disconnects.fetch_add(1, std::memory_order_acq_rel);
+                    };
+                    handle.start_sse(std::move(sse));
+                    return;
+                }
+                if (req.path == "/big_sse") {
+                    auto emitted = std::make_shared<int>(0);
+                    serve::SseStreamHandler sse;
+                    sse.pump = [emitted, &chunk_counter](std::string& out) -> bool {
+                        if (*emitted >= 120) return false;
+                        ++(*emitted);
+                        chunk_counter.fetch_add(1, std::memory_order_relaxed);
+                        out = "data: " + std::string(1024, 'x') + "\n\n";
+                        return true;
+                    };
+                    handle.start_sse(std::move(sse));
+                    return;
+                }
+                serve::HttpResponse r;
+                r.status = 200;
+                r.body = "{}";
+                handle.send(std::move(r));
+            });
+        SEPPIA_TEST_CHECK(srv.bind("127.0.0.1", 0));
+        srv.start();
+        const int port = srv.port();
+
+        const std::string r500 = send_raw_and_read_all(
+            port, "GET /throw_async HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        SEPPIA_TEST_CHECK(r500.find("HTTP/1.1 500") == 0);
+
+        const std::string rpump = send_raw_and_read_all(
+            port, "GET /throw_pump HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        SEPPIA_TEST_CHECK(rpump.find("0\r\n\r\n") == std::string::npos);
+        SEPPIA_TEST_EQ(pump_disconnects.load(std::memory_order_acquire), 1);
+
+        const std::string rbig = send_raw_and_read_all(
+            port, "GET /big_sse HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        SEPPIA_TEST_CHECK(rbig.find("0\r\n\r\n") != std::string::npos);
+        SEPPIA_TEST_EQ(chunk_counter.load(std::memory_order_acquire), 120);
+        SEPPIA_TEST_CHECK(srv.stats().conn_bytes_allocated < 65536u);
+        srv.stop();
+    }
+}
+
+void test_f4d_abort_backpressure_keepalive_sync_drain_and_metrics() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    const std::vector<int32_t> tok_a = fmt.tokenizer().encode("a ", false);
+    SEPPIA_TEST_CHECK(!tok_a.empty());
+
+    {
+        std::promise<void> worker_done_p;
+        auto worker_done_f = worker_done_p.get_future();
+        std::atomic<bool> done_set{false};
+
+        LatchEngine eng(
+            "slow-sse", 1,
+            [&](const Prompt& prompt, int, const Sampling&, std::span<const int32_t>,
+                const std::function<bool(std::span<const int32_t>)>& on_tokens,
+                CancelToken cancel) -> GenerateStats {
+                int emitted = 0;
+                for (int i = 0; i < 900 && !cancel.is_requested(); ++i) {
+                    const int32_t t = tok_a[0];
+                    if (!on_tokens(std::span<const int32_t>(&t, 1))) break;
+                    ++emitted;
+                }
+                if (!done_set.exchange(true, std::memory_order_acq_rel)) {
+                    worker_done_p.set_value();
+                }
+                GenerateStats st{};
+                st.prompt_tokens = static_cast<int>(prompt.ids.size());
+                st.generated_tokens = emitted;
+                st.finish = cancel.is_requested() ? FinishReason::cancelled : FinishReason::length;
+                return st;
+            });
+
+        serve::ServerOptions opts;
+        opts.model_id = "slow-sse";
+        opts.separate_admin_listener = true;
+        opts.admin_host = "127.0.0.1";
+        opts.admin_api_key = "k-adm";
+        opts.http.reactor_shards = 1;
+        opts.http.write_ring_bytes = 2048;
+        auto router = test::make_single_model_router(eng, fmt, opts);
+        serve::Server server(*router, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+
+        test::SocketGuard sock(test::connect_raw(server.port()));
+        const int small_buf = 4096;
+        (void)::setsockopt(sock.fd, SOL_SOCKET, SO_RCVBUF,
+                           reinterpret_cast<const char*>(&small_buf), sizeof(small_buf));
+        (void)::setsockopt(sock.fd, SOL_SOCKET, SO_SNDBUF,
+                           reinterpret_cast<const char*>(&small_buf), sizeof(small_buf));
+        const std::string body =
+            test::chat_req("slow-sse", "hi", {{"stream", true}, {"max_tokens", 900}}).dump();
+        const std::string req =
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\nConnection: keep-alive\r\n\r\n" + body;
+        test::send_all(sock.fd, req);
+
+        // Read headers only, then stall reading completely while keeping socket open.
+        const std::string head = recv_response_head(sock.fd, 5000);
+        SEPPIA_TEST_CHECK(head.find("200 OK") != std::string::npos);
+
+        // Wait for GPU worker to exit after slow_loris_cancel (or completion).
+        SEPPIA_TEST_CHECK(worker_done_f.wait_for(std::chrono::seconds(5)) ==
+                          std::future_status::ready);
+
+        // While stalled socket is STILL OPEN, /admin/cache/flush with short timeout MUST succeed
+        // (proving ModelLease was released immediately without waiting 30s write_stall_timeout!).
+        httplib::Client adm("127.0.0.1", server.admin_port());
+        adm.set_read_timeout(5, 0);
+        const auto flush_res = test::post_json(
+            adm, "/admin/cache/flush", {{"model", "slow-sse"}, {"timeout_s", 1.0}}, 200,
+            {{"X-Admin-Key", "k-adm"}});
+        SEPPIA_TEST_EQ(flush_res.at("status").get<std::string>(), std::string("ok"));
+
+        // Drain whatever arrived on stalled socket; must NOT end with clean 0\r\n\r\n if aborted.
+        std::string rest;
+        char tmp[4096];
+        for (;;) {
+            const auto n = ::recv(sock.fd, tmp, static_cast<int>(sizeof(tmp)), 0);
+            if (n <= 0) break;
+            rest.append(tmp, static_cast<std::size_t>(n));
+        }
+        if (rest.find("[DONE]") == std::string::npos) {
+            SEPPIA_TEST_CHECK(rest.find("0\r\n\r\n") == std::string::npos);
+        }
+        server.stop();
+    }
+
+    // C07-02: Healthy stream:false (600 tokens) drains via dedicated SyncDrainPool even if
+    // ParsePool is busy, and url::fetch polls CancelToken in short slices on a tarpit socket.
+    {
+        LatchEngine eng(
+            "sync-drain-600", 2,
+            [&](const Prompt& prompt, int, const Sampling&, std::span<const int32_t>,
+                const std::function<bool(std::span<const int32_t>)>& on_tokens,
+                CancelToken cancel) -> GenerateStats {
+                int emitted = 0;
+                for (int i = 0; i < 600 && !cancel.is_requested(); ++i) {
+                    if (i > 0 && (i % 128) == 0) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                    const int32_t t = tok_a[0];
+                    if (!on_tokens(std::span<const int32_t>(&t, 1))) break;
+                    ++emitted;
+                }
+                GenerateStats st{};
+                st.prompt_tokens = static_cast<int>(prompt.ids.size());
+                st.generated_tokens = emitted;
+                st.finish = cancel.is_requested() ? FinishReason::cancelled : FinishReason::length;
+                return st;
+            });
+
+        serve::ServerOptions opts;
+        opts.model_id = "sync-drain-600";
+        opts.http.parse_threads = 1;
+        opts.http.reactor_shards = 1;
+        auto router = test::make_single_model_router(eng, fmt, opts);
+        serve::Server server(*router, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_read_timeout(5, 0);
+        const auto res = test::post_json(
+            cli, "/v1/chat/completions",
+            test::chat_req("sync-drain-600", "go", {{"stream", false}, {"max_tokens", 600}}), 200);
+        SEPPIA_TEST_EQ(res.at("usage").at("completion_tokens").get<int>(), 600);
+        server.stop();
+    }
+    {
+        // Local loopback tarpit accepting TCP and never sending bytes; url::fetch must abort fast!
+        int tarpit_port = 0;
+        const os::SocketHandle lfd = os::listen_tcp("127.0.0.1", 0, 8, tarpit_port);
+        SEPPIA_TEST_CHECK(lfd != os::k_invalid_socket && tarpit_port > 0);
+        std::atomic<bool> stop_tarpit{false};
+        std::promise<void> accepted_p;
+        auto accepted_f = accepted_p.get_future();
+        std::thread tarpit([&] {
+            os::SocketHandle cfd = os::k_invalid_socket;
+            while (!stop_tarpit.load(std::memory_order_acquire)) {
+                if (cfd == os::k_invalid_socket) {
+                    if (os::wait_socket(lfd, true, false, 10)) {
+                        cfd = os::accept_nonblock(lfd);
+                        if (cfd != os::k_invalid_socket) accepted_p.set_value();
+                    }
+                } else {
+                    (void)os::wait_socket(lfd, true, false, 10);
+                }
+            }
+            os::close_socket(cfd);
+            os::close_socket(lfd);
+        });
+
+        std::atomic<uint8_t> cancel_flag{0};
+        url::FetchOptions fopts{};
+        fopts.allow_http = true;
+        fopts.timeout_ms = 10000;
+        fopts.cancel = CancelToken{&cancel_flag};
+
+        std::thread canceller([&] {
+            if (accepted_f.wait_for(std::chrono::seconds(5)) == std::future_status::ready) {
+                cancel_flag.store(static_cast<uint8_t>(CancelReason::client_disconnect),
+                                  std::memory_order_release);
+            }
+        });
+
+        const auto t0 = std::chrono::steady_clock::now();
+        bool caught_cancel = false;
+        try {
+            (void)url::detail::fetch_with(
+                "http://tarpit.example:" + std::to_string(tarpit_port) + "/img.png", fopts,
+                [](std::string_view, uint16_t) { return std::vector<std::string>{"127.0.0.1"}; });
+        } catch (const std::exception& e) {
+            caught_cancel = std::string_view(e.what()).find("cancelled") != std::string_view::npos;
+        }
+        const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
+        stop_tarpit.store(true, std::memory_order_release);
+        canceller.join();
+        tarpit.join();
+        SEPPIA_TEST_CHECK(caught_cancel);
+        SEPPIA_TEST_CHECK(dt_ms < 2000);
+    }
+
+    {
+        std::atomic<int> mode{0};
+        LatchEngine eng(
+            "term-err", 1,
+            [&](const Prompt& prompt, int, const Sampling&, std::span<const int32_t>,
+                const std::function<bool(std::span<const int32_t>)>& on_tokens,
+                CancelToken cancel) -> GenerateStats {
+                const int m = mode.load(std::memory_order_acquire);
+                int emitted = 0;
+                for (int i = 0; i < 50; ++i) {
+                    const int32_t t = tok_a[0];
+                    if (!on_tokens(std::span<const int32_t>(&t, 1))) break;
+                    ++emitted;
+                }
+                if (m == 1) {
+                    throw std::runtime_error("cuda oom mid-gen");
+                }
+                const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!cancel.is_requested() && std::chrono::steady_clock::now() < dl) {
+                    std::this_thread::yield();
+                }
+                GenerateStats st{};
+                st.prompt_tokens = static_cast<int>(prompt.ids.size());
+                st.generated_tokens = emitted;
+                st.finish = FinishReason::cancelled;
+                return st;
+            });
+
+        serve::ServerOptions opts;
+        opts.model_id = "term-err";
+        opts.tpm_limit = 100;
+        opts.stats_history_capacity = 16;
+        auto router = test::make_single_model_router(eng, fmt, opts);
+        serve::Server server(*router, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+
+        // 1) Mid-generation failure charges TPM and records in StatsHistory!
+        mode.store(1, std::memory_order_release);
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_read_timeout(5, 0);
+        (void)test::post_raw(
+            cli, "/v1/chat/completions",
+            test::chat_req("term-err", "hi", {{"stream", false}, {"max_tokens", 100}}).dump(), 500);
+        const Json hist = server.stats_history().history_json(&server.metrics());
+        SEPPIA_TEST_CHECK(!hist.at("recent_requests").empty());
+        SEPPIA_TEST_EQ(hist.at("recent_requests")[0].at("finish").get<std::string>(),
+                       std::string("error"));
+        SEPPIA_TEST_CHECK(hist.at("recent_requests")[0].at("generated_tokens").get<int>() >= 50);
+        // 50 completion tokens + prompt tokens charged against tpm_limit=100 -> 60 prompt tokens must be 429!
+        SEPPIA_TEST_CHECK(!server.rate_limiter().try_admit_tpm(60).allowed);
+
+        // 2) CancelReason::timeout -> HTTP 504 (NEVER HTTP 200!).
+        server.rate_limiter().set_limits(0, 0);
+        mode.store(0, std::memory_order_release);
+        std::atomic<int> timeout_status{0};
+        std::thread timeout_cli([&] {
+            httplib::Client cli2("127.0.0.1", server.port());
+            cli2.set_read_timeout(5, 0);
+            const auto r = cli2.Post(
+                "/v1/chat/completions", {{"X-Request-Id", "req-timeout-1"}},
+                test::chat_req("term-err", "hi", {{"stream", false}, {"max_tokens", 100}}).dump(),
+                "application/json");
+            if (r) timeout_status.store(r->status, std::memory_order_release);
+        });
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < dl) {
+            if (router->cancel_request("req-timeout-1", CancelReason::timeout)) break;
+            std::this_thread::yield();
+        }
+        timeout_cli.join();
+        SEPPIA_TEST_EQ(timeout_status.load(std::memory_order_acquire), 504);
+
+        // 3) CancelReason::shutdown -> HTTP 503 (NEVER HTTP 200!).
+        std::atomic<int> shutdown_status{0};
+        std::thread shutdown_cli([&] {
+            httplib::Client cli3("127.0.0.1", server.port());
+            cli3.set_read_timeout(5, 0);
+            const auto r = cli3.Post(
+                "/v1/chat/completions", {{"X-Request-Id", "req-shutdown-1"}},
+                test::chat_req("term-err", "hi", {{"stream", false}, {"max_tokens", 100}}).dump(),
+                "application/json");
+            if (r) shutdown_status.store(r->status, std::memory_order_release);
+        });
+        const auto dl2 = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < dl2) {
+            if (router->cancel_request("req-shutdown-1", CancelReason::shutdown)) break;
+            std::this_thread::yield();
+        }
+        shutdown_cli.join();
+        SEPPIA_TEST_EQ(shutdown_status.load(std::memory_order_acquire), 503);
+        server.stop();
+    }
+
+    // C07-08: Queued SwapPool requests are visible to GET /admin/requests and RST drops them cleanly.
+    {
+        std::promise<void> in_factory_p;
+        auto in_factory_f = in_factory_p.get_future();
+        std::promise<void> release_factory_p;
+        auto release_factory_f = release_factory_p.get_future().share();
+        std::atomic<bool> promised{false};
+
+        serve::ModelSpec spec;
+        spec.id = "swap-vis";
+        spec.device_indices = {0};
+        spec.max_model_len = 4096;
+        serve::RouterOptions ropts;
+        ropts.max_loaded_models = 1;
+        ropts.queue_timeout_s = 5.0;
+        serve::ModelRouter router({spec}, ropts, [&](const serve::ModelSpec& s) {
+            if (!promised.exchange(true, std::memory_order_acq_rel)) in_factory_p.set_value();
+            (void)release_factory_f.wait_for(std::chrono::seconds(5));
+            return serve::LoadedModel{
+                std::make_unique<FakeEngine>(test::make_reply_cfg(s.id, fmt, "</think>ok<|im_end|>")),
+                fmt};
+        });
+
+        serve::ServerOptions opts;
+        opts.separate_admin_listener = true;
+        opts.admin_host = "127.0.0.1";
+        opts.admin_api_key = "k-adm";
+        opts.http.parse_threads = 2;
+        serve::Server server(router, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+
+        const std::string body =
+            test::chat_req("swap-vis", "hi", {{"stream", false}, {"max_tokens", 8}}).dump();
+        std::vector<test::SocketGuard> clients;
+        for (int i = 0; i < 6; ++i) {
+            test::SocketGuard s(test::connect_raw(server.port()));
+            const std::string req =
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                "X-Request-Id: swap-req-" + std::to_string(i) + "\r\n"
+                "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            test::send_all(s.fd, req);
+            clients.push_back(std::move(s));
+        }
+
+        SEPPIA_TEST_CHECK(in_factory_f.wait_for(std::chrono::seconds(5)) ==
+                          std::future_status::ready);
+
+        httplib::Client adm("127.0.0.1", server.admin_port());
+        adm.set_read_timeout(5, 0);
+        const auto reqs_json =
+            test::get_json(adm, "/admin/requests", 200, {{"X-Admin-Key", "k-adm"}});
+        SEPPIA_TEST_CHECK(reqs_json.at("requests").is_array() &&
+                          !reqs_json.at("requests").empty());
+
+        for (auto& s : clients) rst_close_socket(s);
+        release_factory_p.set_value();
+        server.stop();
+    }
+
+    {
+        const std::vector<int32_t> holdback_burst = fmt.tokenizer().encode(
+            "</think><tool_call>\n<function=search>\n<parameter=query>"
+            "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi "
+            "rho sigma tau upsilon phi chi psi omega</parameter>\n</function>\n</tool_call>",
+            true);
+        const std::vector<int32_t> eos_toks = fmt.tokenizer().encode("<|im_end|>", true);
+        SEPPIA_TEST_CHECK(holdback_burst.size() > 24);
+        SEPPIA_TEST_CHECK(!eos_toks.empty());
+
+        std::promise<void> tool_chunk_seen_p;
+        auto tool_chunk_seen_f = tool_chunk_seen_p.get_future();
+        LatchEngine eng(
+            "sse-holdback", 1,
+            [&](const Prompt& prompt, int, const Sampling&, std::span<const int32_t>,
+                const std::function<bool(std::span<const int32_t>)>& on_tokens,
+                CancelToken cancel) -> GenerateStats {
+                (void)on_tokens(holdback_burst);
+                (void)tool_chunk_seen_f.wait_for(std::chrono::seconds(5));
+                if (!cancel.is_requested()) (void)on_tokens(eos_toks);
+                GenerateStats st{};
+                st.prompt_tokens = static_cast<int>(prompt.ids.size());
+                st.generated_tokens =
+                    static_cast<int>(holdback_burst.size() + eos_toks.size());
+                st.finish = FinishReason::stop;
+                return st;
+            });
+
+        serve::ServerOptions opts;
+        opts.model_id = "sse-holdback";
+        opts.http.reactor_shards = 1;
+        auto router = test::make_single_model_router(eng, fmt, opts);
+        serve::Server server(*router, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+
+        const Json req_json = {
+            {"model", "sse-holdback"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "search"}}})},
+            {"tools",
+             Json::array({{{"type", "function"},
+                           {"function",
+                            {{"name", "search"},
+                             {"parameters",
+                              {{"type", "object"},
+                               {"properties", {{"query", {{"type", "string"}}}}}}}}}}})},
+            {"stream", true},
+            {"max_tokens", 128},
+        };
+        const std::string body = req_json.dump();
+        const std::string http_req =
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+
+        test::SocketGuard sock(test::connect_raw(server.port()));
+        test::send_all(sock.fd, http_req);
+
+        std::string stream_buf;
+        char rbuf[4096];
+        bool saw_tool_call = false;
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < dl) {
+            const auto n = ::recv(sock.fd, rbuf, static_cast<int>(sizeof(rbuf)), 0);
+            if (n <= 0) break;
+            stream_buf.append(rbuf, static_cast<std::size_t>(n));
+            if (!saw_tool_call && stream_buf.find("\"tool_calls\"") != std::string::npos) {
+                saw_tool_call = true;
+                tool_chunk_seen_p.set_value();
+            }
+        }
+        if (!saw_tool_call) tool_chunk_seen_p.set_value();
+        SEPPIA_TEST_CHECK(saw_tool_call);
+        SEPPIA_TEST_CHECK(stream_buf.find("[DONE]") != std::string::npos);
+        server.stop();
+    }
+
+    {
+        std::string captured_prompt;
+        const std::vector<int32_t> ok_toks = fmt.tokenizer().encode("</think>ok<|im_end|>", true);
+        LatchEngine eng(
+            "tool-url-no-ssrf", 1,
+            [&](const Prompt& prompt, int, const Sampling&, std::span<const int32_t>,
+                const std::function<bool(std::span<const int32_t>)>& on_tokens,
+                CancelToken) -> GenerateStats {
+                captured_prompt = fmt.tokenizer().decode(prompt.ids);
+                (void)on_tokens(ok_toks);
+                GenerateStats st{};
+                st.prompt_tokens = static_cast<int>(prompt.ids.size());
+                st.generated_tokens = static_cast<int>(ok_toks.size());
+                st.finish = FinishReason::stop;
+                return st;
+            },
+            true);
+
+        serve::ServerOptions opts;
+        opts.model_id = "tool-url-no-ssrf";
+        opts.images.enabled = true;
+        opts.images.allow_remote_urls = true;
+        opts.images.fetch_total_timeout_ms = 500;
+        auto router = test::make_single_model_router(eng, fmt, opts);
+        serve::Server server(*router, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_read_timeout(5, 0);
+        const Json anth_req = {
+            {"model", "tool-url-no-ssrf"},
+            {"max_tokens", 16},
+            {"messages",
+             Json::array({
+                 {{"role", "user"}, {"content", "check url"}},
+                 {{"role", "assistant"},
+                  {"content",
+                   Json::array({{{"type", "tool_use"},
+                                 {"id", "toolu_01"},
+                                 {"name", "web_fetch"},
+                                 {"input",
+                                  {{"url", "https://example.com"},
+                                   {"private_url", "https://127.0.0.1:1/must-not-fetch"}}}}})}},
+                 {{"role", "user"},
+                  {"content",
+                   Json::array({{{"type", "tool_result"},
+                                 {"tool_use_id", "toolu_01"},
+                                 {"content", "done"}}})}},
+             })},
+        };
+        const auto res = test::post_json(cli, "/v1/messages", anth_req, 200);
+        SEPPIA_TEST_CHECK(res.contains("content"));
+        SEPPIA_TEST_CHECK(captured_prompt.find("https://example.com") != std::string::npos);
+        SEPPIA_TEST_CHECK(captured_prompt.find("https://127.0.0.1:1/must-not-fetch") !=
+                          std::string::npos);
+        SEPPIA_TEST_CHECK(captured_prompt.find("data:application/octet-stream;base64,") ==
+                          std::string::npos);
+        server.stop();
+    }
+}
+
 int run_bench_server(int port, double token_delay_ms, int max_queue, int max_conns) {
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
     FakeConfig cfg;
@@ -906,5 +1512,7 @@ int main(int argc, char** argv) {
         test_job_session_parse_pool_saturation_and_thread_affinity();
         test_multi_shard_accept_flood_shutdown_zero_fd_leak();
         test_sse_rst_holds_lease_until_worker_exits_and_swap_pool_drain();
+        test_f4d_reactor_half_close_compaction_exceptions_and_stop_order();
+        test_f4d_abort_backpressure_keepalive_sync_drain_and_metrics();
     });
 }

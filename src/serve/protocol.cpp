@@ -408,14 +408,17 @@ tier::TenantKey derive_tenant_key(std::string_view cache_ns_header,
 }
 
 std::string compute_prefix_hash_hex(std::string_view model_id, uint64_t tenant_ns,
-                                    std::span<const int32_t> prompt_ids) {
+                                    std::span<const int32_t> prompt_ids, uint64_t model_hash,
+                                    uint64_t edit_hash) {
     const std::size_t n = std::min(prompt_ids.size(), k_prefix_hash_max_tokens);
     std::vector<uint8_t> buf;
-    buf.reserve(model_id.size() + 1 + 8 + n * 4);
+    buf.reserve(model_id.size() + 1 + 8 + 8 + 8 + n * 4);
     buf.insert(buf.end(), reinterpret_cast<const uint8_t*>(model_id.data()),
                reinterpret_cast<const uint8_t*>(model_id.data() + model_id.size()));
     buf.push_back(0);
     for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((tenant_ns >> (i * 8)) & 0xFF));
+    for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((model_hash >> (i * 8)) & 0xFF));
+    for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((edit_hash >> (i * 8)) & 0xFF));
     for (std::size_t i = 0; i < n; ++i) {
         const uint32_t tok = static_cast<uint32_t>(prompt_ids[i]);
         for (int b = 0; b < 4; ++b) buf.push_back(static_cast<uint8_t>((tok >> (b * 8)) & 0xFF));

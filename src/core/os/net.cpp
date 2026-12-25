@@ -524,6 +524,33 @@ bool wait_socket(SocketHandle fd, bool want_read, bool want_write, int timeout_m
 #endif
 }
 
+bool socket_peer_reset(SocketHandle fd) noexcept {
+    if (fd == k_invalid_socket) return true;
+#ifdef _WIN32
+    const SOCKET s = to_native(fd);
+    int err = 0;
+    int len = static_cast<int>(sizeof(err));
+    if (::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len) == 0 &&
+        err != 0) {
+        return true;
+    }
+    WSAPOLLFD pfd{};
+    pfd.fd = s;
+    pfd.events = POLLWRNORM;
+    return ::WSAPoll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLERR | POLLNVAL)) != 0;
+#else
+    const int s = to_native(fd);
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (::getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err != 0) return true;
+    pollfd pfd{};
+    pfd.fd = s;
+    pfd.events = 0;
+    const int rc = ::poll(&pfd, 1, 0);
+    return rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0;
+#endif
+}
+
 SocketHandle connect_tcp_ip(std::string_view ip_literal, uint16_t port, int timeout_ms) {
     if (ip_literal.empty() || ip_literal.find('\0') != std::string_view::npos) {
         throw std::runtime_error("os::connect_tcp_ip: invalid IP literal");

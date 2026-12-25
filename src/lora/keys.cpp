@@ -2,6 +2,7 @@
 #include "lora/lora_internal.cuh"
 
 #include "core/os.h"
+#include "core/parse.h"
 #include "core/safetensors.h"
 
 #include <nlohmann/json.hpp>
@@ -76,14 +77,30 @@ double read_alpha_checked(const safetensors::File& map, const std::filesystem::p
 }
 
 AdapterConfig read_adapter_config(const std::filesystem::path& weights_path) {
+    constexpr uint64_t k_max_adapter_config_bytes = uint64_t{1} << 20;
     AdapterConfig cfg{};
     const std::filesystem::path cfg_path = weights_path.parent_path() / "adapter_config.json";
     std::error_code ec;
     if (!std::filesystem::is_regular_file(cfg_path, ec)) return cfg;
+    const uint64_t cfg_size = std::filesystem::file_size(cfg_path, ec);
+    if (ec || cfg_size > k_max_adapter_config_bytes) {
+        throw std::runtime_error(os::path_utf8(cfg_path) +
+                                 ": adapter_config.json exceeds 1 MiB limit");
+    }
+
+    const std::string raw = os::read_text(cfg_path);
+    if (raw.size() > k_max_adapter_config_bytes) {
+        throw std::runtime_error(os::path_utf8(cfg_path) +
+                                 ": adapter_config.json exceeds 1 MiB limit");
+    }
+    if (!parse::check_json_depth(raw, 32)) {
+        throw std::runtime_error(os::path_utf8(cfg_path) +
+                                 ": adapter_config.json nesting depth exceeded");
+    }
 
     nlohmann::json j;
     try {
-        j = nlohmann::json::parse(os::read_text(cfg_path));
+        j = nlohmann::json::parse(raw);
     } catch (const std::exception& e) {
         throw std::runtime_error(os::path_utf8(cfg_path) + ": invalid adapter_config.json: " + e.what());
     }
