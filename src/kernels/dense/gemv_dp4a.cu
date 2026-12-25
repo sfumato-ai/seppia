@@ -12,21 +12,23 @@ namespace {
 
 using namespace detail;
 
-template <weights::DenseFormat Fmt, int M, class Epi, bool Gather>
 #if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
-__global__ void __launch_bounds__(256, 4) gemv_tile_kernel(weights::Dense w, uint32_t zero_opaque,
-                                                           Epi epi) {
+#define SEPPIA_GEMV_TILE_LB __launch_bounds__(256, 4)
 #else
-__global__ void __launch_bounds__(256) gemv_tile_kernel(weights::Dense w, uint32_t zero_opaque,
-                                                        Epi epi) {
+#define SEPPIA_GEMV_TILE_LB __launch_bounds__(256)
 #endif
+
+template <weights::DenseFormat Fmt, int M, class Epi, bool Gather>
+__global__ void SEPPIA_GEMV_TILE_LB gemv_tile_kernel(weights::Dense w, uint32_t zero_opaque,
+                                                     Epi epi) {
+#undef SEPPIA_GEMV_TILE_LB
     using Tile = WeightTile<Fmt>;
     const int row = static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (row >= w.rows) return;
     const int in = epi.input_of(row);
     if (in < 0) return;
-    const int phys_row = Gather ? __ldg(w.row_map + row) : row;
+    const int phys_row = Gather ? pdl_load_gpu_relaxed_i32(w.row_map + row) : row;
     const __nv_bfloat16* x_base = epi.x_of(in);
     const int cols = w.cols;
 
@@ -112,7 +114,7 @@ gemv_dp4a_q8_smallk_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
     const int gl = tid & (L - 1);
     const int row = static_cast<int>(blockIdx.x) * k_rows_per_cta + local_row;
     const bool valid = row < w.rows;
-    const int phys_row = (valid && w.row_map != nullptr) ? __ldg(w.row_map + row) : row;
+    const int phys_row = (valid && w.row_map != nullptr) ? pdl_load_gpu_relaxed_i32(w.row_map + row) : row;
     const int nblocks = w.cols >> 5;
     const uint64_t wpol = l2::policy<Evict>();
     const bool split_aligned16 =
@@ -163,17 +165,18 @@ gemv_dp4a_q8_smallk_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
 #pragma unroll
             for (int m = 0; m < M; ++m) {
                 const std::size_t xb = static_cast<std::size_t>(m) * nblocks + b;
-                const int4 x0 = __ldg(reinterpret_cast<const int4*>(q8_qs + xb * 8) + 0);
-                const int4 x1 = __ldg(reinterpret_cast<const int4*>(q8_qs + xb * 8) + 1);
-                int32_t dp = __dp4a(static_cast<int32_t>(wq[0]), x0.x, 0);
-                dp = __dp4a(static_cast<int32_t>(wq[1]), x0.y, dp);
-                dp = __dp4a(static_cast<int32_t>(wq[2]), x0.z, dp);
-                dp = __dp4a(static_cast<int32_t>(wq[3]), x0.w, dp);
-                dp = __dp4a(static_cast<int32_t>(wq[4]), x1.x, dp);
-                dp = __dp4a(static_cast<int32_t>(wq[5]), x1.y, dp);
-                dp = __dp4a(static_cast<int32_t>(wq[6]), x1.z, dp);
-                dp = __dp4a(static_cast<int32_t>(wq[7]), x1.w, dp);
-                acc[m] = fmaf(d * __ldg(q8_ds + xb).x, static_cast<float>(dp), acc[m]);
+                const uint4 x0 = pdl_load_gpu_relaxed_u4(q8_qs + xb * 8);
+                const uint4 x1 = pdl_load_gpu_relaxed_u4(q8_qs + xb * 8 + 4);
+                int32_t dp = __dp4a(static_cast<int32_t>(wq[0]), static_cast<int32_t>(x0.x), 0);
+                dp = __dp4a(static_cast<int32_t>(wq[1]), static_cast<int32_t>(x0.y), dp);
+                dp = __dp4a(static_cast<int32_t>(wq[2]), static_cast<int32_t>(x0.z), dp);
+                dp = __dp4a(static_cast<int32_t>(wq[3]), static_cast<int32_t>(x0.w), dp);
+                dp = __dp4a(static_cast<int32_t>(wq[4]), static_cast<int32_t>(x1.x), dp);
+                dp = __dp4a(static_cast<int32_t>(wq[5]), static_cast<int32_t>(x1.y), dp);
+                dp = __dp4a(static_cast<int32_t>(wq[6]), static_cast<int32_t>(x1.z), dp);
+                dp = __dp4a(static_cast<int32_t>(wq[7]), static_cast<int32_t>(x1.w), dp);
+                acc[m] =
+                    fmaf(d * pdl_load_gpu_relaxed_f32x2(q8_ds + xb).x, static_cast<float>(dp), acc[m]);
             }
         }
     }
@@ -203,7 +206,7 @@ gemv_dp4a_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs_base,
     bool valid = row < w.rows;
     const int in = valid ? epi.input_of(row) : -1;
     if (in < 0) valid = false;
-    const int phys_row = (valid && w.row_map != nullptr) ? __ldg(w.row_map + row) : row;
+    const int phys_row = (valid && w.row_map != nullptr) ? pdl_load_gpu_relaxed_i32(w.row_map + row) : row;
     const int cols = w.cols;
     const int nblocks = cols >> 5;
     const int nchunks = cols >> 8;

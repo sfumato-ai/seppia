@@ -127,7 +127,13 @@ NULL_STREAM_ARG_RE = re.compile(
 HOT_EVENT_SYNC_RE = re.compile(r"\bcudaEventSynchronize\s*\(")
 HOT_DOT_SYNC_RE = re.compile(r"(?<!\.)\.\s*sync(?:_nothrow|_noexcept)?\s*\(")
 PDL_WAIT_RE = re.compile(r"\bpdl_wait(?:_fenced)?\s*\(|griddepcontrol\.wait\b")
-PDL_LAUNCH_RE = re.compile(r"\b(pdl_launch|launch_pdl)\s*\(")
+PDL_LAUNCH_RE = re.compile(r"\b(pdl_launch|launch_pdl|pdl_cluster_launch|launch_dense)\s*\(")
+PDL_LAUNCH_SPECS: dict[str, tuple[int, int]] = {
+    "launch_pdl": (5, 4),
+    "pdl_launch": (6, 5),
+    "pdl_cluster_launch": (7, 6),
+    "launch_dense": (8, 6),
+}
 PDL_NONCOHERENT_LDG_RE = re.compile(r"\b(__ldg|load_ro_(?:f32|i32|u32|u4))\s*\(")
 DSMEM_STORE_RE = re.compile(r"\bst\.(?:async\.)?shared::cluster\b")
 CLUSTER_ARRIVE_RELAXED_RE = re.compile(r"\bbarrier\.cluster\.arrive\.relaxed\b")
@@ -404,8 +410,46 @@ def _skip_balanced(s: str, i: int, open_ch: str, close_ch: str) -> int:
     return i
 
 
+_PP_IF_RE = re.compile(r"^\s*#\s*(?:if|ifdef|ifndef)\b")
+_PP_ELIF_ELSE_RE = re.compile(r"^\s*#\s*(?:elif|else)\b")
+_PP_ENDIF_RE = re.compile(r"^\s*#\s*endif\b")
+
+
+def _mask_pp_imbalanced_alt_branches(masked: str) -> str:
+    """Mask #elif/#else branches only when the matching #if branch has unbalanced braces (e.g. duplicated function headers)."""
+    lines = masked.splitlines(keepends=True)
+    stack: list[list[list[int]]] = []
+    mask_lines: set[int] = set()
+    for idx, line in enumerate(lines):
+        if _PP_IF_RE.match(line):
+            stack.append([[idx]])
+        elif _PP_ELIF_ELSE_RE.match(line):
+            if stack:
+                stack[-1].append([idx])
+        elif _PP_ENDIF_RE.match(line):
+            if stack:
+                branches = stack.pop()
+                if len(branches) >= 2:
+                    first_txt = "".join(lines[i] for i in branches[0])
+                    if first_txt.count("{") != first_txt.count("}"):
+                        for alt in branches[1:]:
+                            mask_lines.update(alt)
+        elif stack:
+            stack[-1][-1].append(idx)
+    if not mask_lines:
+        return masked
+    out: list[str] = []
+    for idx, line in enumerate(lines):
+        if idx in mask_lines:
+            out.append("".join(ch if ch in "\r\n" else " " for ch in line))
+        else:
+            out.append(line)
+    return "".join(out)
+
+
 def index_cuda_functions(comment_free: str, masked: str) -> list[CudaFunc]:
     """Parse __global__ and __device__ function bodies for PDL wait & device-scope checks."""
+    masked = _mask_pp_imbalanced_alt_branches(masked)
     funcs: list[CudaFunc] = []
     n = len(masked)
     cursor = 0
@@ -467,7 +511,7 @@ def index_cuda_functions(comment_free: str, masked: str) -> list[CudaFunc]:
 
 
 def parse_pdl_launch_calls(masked: str) -> list[tuple[str, int, int, list[str]]]:
-    """Return (callee, start_line, end_line, args) for each pdl_launch/launch_pdl call."""
+    """Return (callee, start_line, end_line, args) for each PDL-capable launch call."""
     calls: list[tuple[str, int, int, list[str]]] = []
     n = len(masked)
     for m in PDL_LAUNCH_RE.finditer(masked):
@@ -475,7 +519,7 @@ def parse_pdl_launch_calls(masked: str) -> list[tuple[str, int, int, list[str]]]
         if prefix.endswith(("cudaError_t", "void", "auto")):
             continue
         callee = m.group(1)
-        min_args = 5 if callee == "launch_pdl" else 6
+        min_args, _ = PDL_LAUNCH_SPECS[callee]
         i = m.end()
         paren = 1
         brace = 0
@@ -2095,15 +2139,20 @@ def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> 
 
         if (
             path.suffix in {".cu", ".cuh"}
-            and rel not in {"src/kernels/common/pdl.cuh", "src/models/inkling2/kernels/draft/device.cuh"}
-            and ("pdl_launch" in masked_by_file[rel] or "launch_pdl" in masked_by_file[rel])
+            and rel
+            not in {
+                "src/kernels/common/pdl.cuh",
+                "src/kernels/dense/reduce.cuh",
+                "src/models/inkling2/kernels/draft/device.cuh",
+            }
+            and PDL_LAUNCH_RE.search(masked_by_file[rel])
         ):
             raw_lines = raw_lines_by_file[rel]
             masked_lines = masked_by_file[rel].splitlines()
             for callee, start_ln, end_ln, args in parse_pdl_launch_calls(masked_by_file[rel]):
                 if any(is_allowed(raw_lines, ln - 1) for ln in range(start_ln, end_ln + 1)):
                     continue
-                enable_idx = 4 if callee == "launch_pdl" else 5
+                _, enable_idx = PDL_LAUNCH_SPECS[callee]
                 if re.fullmatch(r"(?:false|0)", args[enable_idx].strip()):
                     continue
                 kname = extract_kernel_name(args[0])

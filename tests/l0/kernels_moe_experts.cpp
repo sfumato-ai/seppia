@@ -4823,6 +4823,211 @@ int main(int argc, char** argv) {
                     SEPPIA_TEST_CHECK(err < 4e-2);
                     std::printf("PASS moe_nvfp4_nongated (m=%d): rel_l2=%.2e\n", m, err);
                 }
+
+                {
+                    constexpr int k_chunk_m = 4;
+                    MoeWs ws_tail(pol, k_chunk_m, 0, sh_ng);
+                    auto ws_tv = ws_tail.view();
+                    for (int m : {1, 2, 3, 4, 5, 9, 16, 17, 32, 33}) {
+                        const auto x = randn_bf16(arb_rng, sz(m, sh_ng.hidden), 0.35);
+                        const auto idx = make_routing(arb_rng, m, sh_ng.top_k, k_e_alloc);
+                        std::vector<float> wts(sz(m, sh_ng.top_k), 0.5f);
+                        DeviceArray<uint16_t> d_x(to_bf16(x));
+                        DeviceArray<int32_t> d_idx(idx);
+                        DeviceArray<float> d_wts(wts);
+                        DeviceArray<uint16_t> d_act(sz(m, sh_ng.top_k, sh_ng.inter));
+                        DeviceArray<float> d_out_s8(sz(m, sh_ng.hidden));
+                        DeviceArray<float> d_out_rm(sz(m, sh_ng.hidden));
+
+                        for (int r0 = 0; r0 < m; r0 += k_chunk_m) {
+                            const int cm = std::min(k_chunk_m, m - r0);
+                            const std::size_t x_off = sz(r0, sh_ng.hidden);
+                            const std::size_t sl_off = sz(r0, sh_ng.top_k);
+                            const bool fused_ok =
+                                moe::supports_fused_s8tc_decode(ex_s8, cm, sh_ng);
+                            SEPPIA_TEST_EQ(fused_ok, cm >= 2);
+                            if (fused_ok) {
+                                moe::up_down_s8tc(d_x.get() + x_off, cm, d_idx.get() + sl_off,
+                                                  d_wts.get() + sl_off, ex_s8, nullptr, nullptr,
+                                                  d_out_s8.get() + x_off, nullptr, nullptr, ws_tv,
+                                                  pol, ctx.stream.get(), sh_ng);
+                            } else {
+                                moe::up(d_x.get() + x_off, cm, d_idx.get() + sl_off, ex_s8,
+                                        d_act.get() + sl_off * sh_ng.inter, pol, ctx.stream.get(),
+                                        sh_ng, nullptr, &ws_tv);
+                                moe::down(d_act.get() + sl_off * sh_ng.inter, cm,
+                                          d_idx.get() + sl_off, d_wts.get() + sl_off, ex_s8,
+                                          nullptr, nullptr, d_out_s8.get() + x_off, nullptr, ws_tv,
+                                          pol, ctx.stream.get(), sh_ng);
+                            }
+                            moe::up(d_x.get() + x_off, cm, d_idx.get() + sl_off, ex_rm,
+                                    d_act.get() + sl_off * sh_ng.inter, pol, ctx.stream.get(),
+                                    sh_ng, nullptr, &ws_tv);
+                            moe::down(d_act.get() + sl_off * sh_ng.inter, cm, d_idx.get() + sl_off,
+                                      d_wts.get() + sl_off, ex_rm, nullptr, nullptr,
+                                      d_out_rm.get() + x_off, nullptr, ws_tv, pol, ctx.stream.get(),
+                                      sh_ng);
+                        }
+                        ctx.sync();
+                        const auto ref_f = d_out_rm.download();
+                        std::vector<double> ref_d(ref_f.begin(), ref_f.end());
+                        const double err = rel_l2(d_out_s8.download(), ref_d);
+                        SEPPIA_TEST_CHECK(err < 4e-2);
+                    }
+                    std::printf("PASS moe_s8tc_chunk_tail_m1_to_33 (#599)\n");
+
+                    const moe::Workspace empty_ws{};
+                    SEPPIA_TEST_EQ(moe::pick_up_path(ex_s8, 4, sh_ng, nullptr, nullptr),
+                                   moe::UpPath::runtime);
+                    SEPPIA_TEST_EQ(moe::pick_up_path(ex_s8, 4, sh_ng, nullptr, &empty_ws),
+                                   moe::UpPath::runtime);
+                    SEPPIA_TEST_EQ(moe::pick_down_path(ex_s8, 4, sh_ng, nullptr, empty_ws),
+                                   moe::DownPath::runtime);
+                    {
+                        constexpr int k_m_fb = 4;
+                        const auto x = randn_bf16(arb_rng, sz(k_m_fb, sh_ng.hidden), 0.35);
+                        const auto idx = make_routing(arb_rng, k_m_fb, sh_ng.top_k, k_e_alloc);
+                        std::vector<float> wts(sz(k_m_fb, sh_ng.top_k), 0.5f);
+                        DeviceArray<uint16_t> d_x(to_bf16(x));
+                        DeviceArray<int32_t> d_idx(idx);
+                        DeviceArray<float> d_wts(wts);
+                        DeviceArray<uint16_t> d_act_fb(sz(k_m_fb, sh_ng.top_k, sh_ng.inter));
+                        DeviceArray<uint16_t> d_act_rm(sz(k_m_fb, sh_ng.top_k, sh_ng.inter));
+                        DeviceArray<float> d_out_fb(sz(k_m_fb, sh_ng.hidden));
+                        DeviceArray<float> d_out_rm(sz(k_m_fb, sh_ng.hidden));
+                        moe::up(d_x.get(), k_m_fb, d_idx.get(), ex_s8, d_act_fb.get(), pol,
+                                ctx.stream.get(), sh_ng, nullptr, nullptr);
+                        moe::down(d_act_fb.get(), k_m_fb, d_idx.get(), d_wts.get(), ex_s8, nullptr,
+                                  nullptr, d_out_fb.get(), nullptr, empty_ws, pol, ctx.stream.get(),
+                                  sh_ng);
+                        moe::up(d_x.get(), k_m_fb, d_idx.get(), ex_rm, d_act_rm.get(), pol,
+                                ctx.stream.get(), sh_ng, nullptr, &ws_tv);
+                        moe::down(d_act_rm.get(), k_m_fb, d_idx.get(), d_wts.get(), ex_rm, nullptr,
+                                  nullptr, d_out_rm.get(), nullptr, ws_tv, pol, ctx.stream.get(),
+                                  sh_ng);
+                        ctx.sync();
+                        const auto ref_f = d_out_rm.download();
+                        std::vector<double> ref_d(ref_f.begin(), ref_f.end());
+                        SEPPIA_TEST_CHECK(rel_l2(d_out_fb.download(), ref_d) < 4e-2);
+                    }
+                    std::printf("PASS moe_s8tc_null_ws_runtime_fallback (G05)\n");
+
+                    {
+                        constexpr int k_m_wg = 4;
+                        const auto x = randn_bf16(arb_rng, sz(k_m_wg, sh_ng.hidden), 0.35);
+                        const auto idx = make_routing(arb_rng, k_m_wg, sh_ng.top_k, k_e_alloc);
+                        DeviceArray<uint16_t> d_x(to_bf16(x));
+                        DeviceArray<int32_t> d_idx(idx);
+                        DeviceArray<uint16_t> d_act_s8(sz(k_m_wg, sh_ng.top_k, sh_ng.inter));
+                        DeviceArray<uint16_t> d_act_rm(sz(k_m_wg, sh_ng.top_k, sh_ng.inter));
+                        MoeWs ws_wg(pol, 0, k_m_wg, sh_ng);
+                        auto ws_wgv = ws_wg.view();
+                        moe::RouteWork rw = moe::bind_route_work(ws_wgv, k_m_wg, sh_ng);
+                        moe::route(d_idx.get(), k_m_wg, rw, ctx.stream.get());
+                        moe::wgemm_gate_up(ex_s8, d_x.get(), k_m_wg, rw, d_act_s8.get(), pol,
+                                           ctx.stream.get());
+                        moe::wgemm_gate_up(ex_rm, d_x.get(), k_m_wg, rw, d_act_rm.get(), pol,
+                                           ctx.stream.get());
+                        ctx.sync();
+                        const auto got = bf16_download(d_act_s8);
+                        const auto ref = bf16_download(d_act_rm);
+                        std::vector<double> ref_d(ref.begin(), ref.end());
+                        SEPPIA_TEST_CHECK(rel_l2(got, ref_d) < 4e-2);
+                    }
+                    std::printf("PASS moe_wgemm_nongated_s8tc_bf16_fallback (G05)\n");
+
+                    {
+                        moe::Shape sh_mx_fb = sh_ng;
+                        sh_mx_fb.hidden = 96;
+                        const ExpertMatrix w2_mx_col = make_expert_matrix(
+                            arb_rng, sh_mx_fb.hidden, sh_mx_fb.inter, F::mxfp4, 0.04);
+                        const auto h_raw = w2_mx_col.codes->download();
+                        const int n_groups = sh_mx_fb.inter / 32;
+                        const int half_d = sh_mx_fb.hidden / 2;
+                        const std::size_t g_bytes = sz(sh_mx_fb.hidden) * 17u;
+                        const std::size_t e_bytes = sz(n_groups) * g_bytes;
+                        std::vector<uint8_t> h_col(h_raw.size(), 0u);
+                        for (int e = 0; e < k_e_alloc; ++e) {
+                            const uint8_t* se = h_raw.data() + sz(e) * e_bytes;
+                            uint8_t* de = h_col.data() + sz(e) * e_bytes;
+                            for (int g = 0; g < n_groups; ++g) {
+                                uint8_t* dg = de + sz(g) * g_bytes;
+                                uint8_t* dc = dg + sh_mx_fb.hidden;
+                                for (int r = 0; r < sh_mx_fb.hidden; ++r) {
+                                    dg[r] = se[(sz(r) * sz(n_groups) + sz(g)) * 17u];
+                                }
+                                for (int j = 0; j < half_d; ++j) {
+                                    const std::size_t b0 =
+                                        (sz(2 * j) * sz(n_groups) + sz(g)) * 17u + 1u;
+                                    const std::size_t b1 =
+                                        (sz(2 * j + 1) * sz(n_groups) + sz(g)) * 17u + 1u;
+                                    for (int q = 0; q < 16; ++q) {
+                                        const uint8_t v0 = se[b0 + sz(q)];
+                                        const uint8_t v1 = se[b1 + sz(q)];
+                                        dc[sz(q) * sz(half_d) + sz(j)] = static_cast<uint8_t>(
+                                            (v0 & 0x0Fu) | ((v1 & 0x0Fu) << 4));
+                                        dc[sz(q + 16) * sz(half_d) + sz(j)] = static_cast<uint8_t>(
+                                            (v0 >> 4) | (v1 & 0xF0u));
+                                    }
+                                }
+                            }
+                        }
+                        DeviceArray<uint8_t> d_col(h_col);
+                        weights::Expert ex_mx_rm{};
+                        ex_mx_rm.w2 = w2_mx_col.codes->get();
+                        ex_mx_rm.w2_format = F::mxfp4;
+                        ex_mx_rm.w2_layout = weights::ExpertLayout::row_major;
+                        ex_mx_rm.gate_up = G::nongated;
+                        weights::Expert ex_mx_col = ex_mx_rm;
+                        ex_mx_col.w2 = d_col.get();
+                        ex_mx_col.w2_layout = weights::ExpertLayout::mxfp4_col_g32;
+
+                        constexpr int k_m_mx_fb = 4;
+                        SEPPIA_TEST_EQ(
+                            moe::pick_down_path(ex_mx_col, k_m_mx_fb, sh_mx_fb, nullptr, empty_ws),
+                            moe::DownPath::runtime);
+                        const auto act_f =
+                            randn_bf16(arb_rng, sz(k_m_mx_fb, sh_mx_fb.top_k, sh_mx_fb.inter), 0.35);
+                        const auto idx = make_routing(arb_rng, k_m_mx_fb, sh_mx_fb.top_k, k_e_alloc);
+                        std::vector<float> wts(sz(k_m_mx_fb, sh_mx_fb.top_k), 0.5f);
+                        DeviceArray<uint16_t> d_act_mx(to_bf16(act_f));
+                        DeviceArray<int32_t> d_idx(idx);
+                        DeviceArray<float> d_wts(wts);
+                        DeviceArray<float> d_out_col(sz(k_m_mx_fb, sh_mx_fb.hidden));
+                        DeviceArray<float> d_out_rm(sz(k_m_mx_fb, sh_mx_fb.hidden));
+                        moe::down(d_act_mx.get(), k_m_mx_fb, d_idx.get(), d_wts.get(), ex_mx_col,
+                                  nullptr, nullptr, d_out_col.get(), nullptr, empty_ws, pol,
+                                  ctx.stream.get(), sh_mx_fb);
+                        moe::down(d_act_mx.get(), k_m_mx_fb, d_idx.get(), d_wts.get(), ex_mx_rm,
+                                  nullptr, nullptr, d_out_rm.get(), nullptr, empty_ws, pol,
+                                  ctx.stream.get(), sh_mx_fb);
+                        ctx.sync();
+                        const auto ref_f = d_out_rm.download();
+                        std::vector<double> ref_d(ref_f.begin(), ref_f.end());
+                        SEPPIA_TEST_CHECK(rel_l2(d_out_col.download(), ref_d) < 1e-2);
+
+                        std::vector<float> conv_w(sz(4, sh_mx_fb.hidden), 0.1f);
+                        std::vector<float> conv_st(sz(3, sh_mx_fb.hidden), 0.0f);
+                        DeviceArray<float> d_cw(conv_w), d_cs_col(conv_st), d_cs_rm(conv_st);
+                        SEPPIA_TEST_EQ(
+                            moe::pick_down_path(ex_mx_col, k_m_mx_fb, sh_mx_fb, d_cw.get(),
+                                                empty_ws),
+                            moe::DownPath::runtime);
+                        SEPPIA_TEST_EQ(
+                            moe::pick_down_path(ex_mx_rm, k_m_mx_fb, sh_mx_fb, d_cw.get(),
+                                                empty_ws),
+                            moe::DownPath::runtime);
+                        moe::down(d_act_mx.get(), k_m_mx_fb, d_idx.get(), d_wts.get(), ex_mx_col,
+                                  d_cw.get(), d_cs_col.get(), d_out_col.get(), nullptr, empty_ws,
+                                  pol, ctx.stream.get(), sh_mx_fb);
+                        moe::down(d_act_mx.get(), k_m_mx_fb, d_idx.get(), d_wts.get(), ex_mx_rm,
+                                  d_cw.get(), d_cs_rm.get(), d_out_rm.get(), nullptr, empty_ws, pol,
+                                  ctx.stream.get(), sh_mx_fb);
+                        ctx.sync();
+                        SEPPIA_TEST_CHECK(d_out_col.download() == d_out_rm.download());
+                    }
+                    std::printf("PASS moe_down_mxfp4_col_g32_runtime_fallback (G05)\n");
+                }
             }
         }
         }

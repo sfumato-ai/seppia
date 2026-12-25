@@ -987,7 +987,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
                                     : nullptr},
                 cfg_.facts, cfg_.profile.precision.paths, c.stream);
         }
-        if (active_rows_dev != nullptr && tokens > 1 && !cache.active()) {
+        if (active_rows_dev != nullptr && tokens > 1) {
             hybrid_ops::mask_inactive_router_rows(top_idx.data, top_wts.data, tokens, shape.top_k,
                                                   active_rows_dev, c.stream);
         }
@@ -1035,7 +1035,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
                 }
                 const nn::Tensor<const __nv_bfloat16> x_wave{x.data + x_off, wave, hidden};
                 moe.decode_chunked(c, x_wave, slot_idx.data + k_off, top_wts.data + k_off,
-                                   moe_acc.data + x_off, mws);
+                                   moe_acc.data + x_off, mws, top_idx.data + k_off);
                 if (row0 == 0 && !fork_shared) {
                     run_shared(c, piggyback_gate);
                     shared_ran = true;
@@ -1054,7 +1054,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
             moe_slots_f32 = kernels::moe::up_down_nvfp4_slots(
                 x_u16, tokens, exec_idx, top_wts.data, mw.experts, mws, mpol, c.stream, shape);
         } else {
-            moe.decode_chunked(c, x, exec_idx, top_wts.data, moe_acc.data, mws);
+            moe.decode_chunked(c, x, exec_idx, top_wts.data, moe_acc.data, mws, top_idx.data);
             if (use_spill_moe) {
                 if (!fork_shared) {
                     run_shared(c, piggyback_gate);

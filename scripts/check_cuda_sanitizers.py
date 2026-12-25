@@ -143,11 +143,19 @@ def extract_summary(output: str) -> str:
     return matches[-1].strip() if matches else ""
 
 
-def _is_wrapper_command(command: tuple[str, ...]) -> bool:
-    if len(command) <= 1:
+WRAPPER_SUFFIXES = (".py", ".sh", ".ps1", ".bat", ".cmd")
+
+
+def is_wrapper_command(command: tuple[str, ...]) -> bool:
+    if not command:
         return False
-    exe = Path(command[0]).name.lower()
-    if exe in WRAPPER_EXES or re.fullmatch(r"python3(?:\.\d+)?(?:\.exe)?", exe):
+    exe_name = Path(command[0]).name.lower()
+    exe_stem = exe_name[:-4] if exe_name.endswith(".exe") else exe_name
+    if exe_name in WRAPPER_EXES or exe_stem in WRAPPER_EXES or re.fullmatch(r"python3(?:\.\d+)?(?:\.exe)?", exe_name):
+        return True
+    if any(exe_name.endswith(suf) for suf in WRAPPER_SUFFIXES):
+        return True
+    if len(command) >= 2 and any(Path(command[1]).name.lower().endswith(suf) for suf in WRAPPER_SUFFIXES):
         return True
     return False
 
@@ -160,7 +168,7 @@ def build_sanitizer_cmd(
     full: bool,
 ) -> list[str]:
     cmd = [sanitizer, "--tool", tool, "--error-exitcode", "1"]
-    if _is_wrapper_command(test.command):
+    if is_wrapper_command(test.command):
         cmd += ["--target-processes", "all"]
     if tool == "memcheck":
         cmd += ["--leak-check", "full" if full else "no"]

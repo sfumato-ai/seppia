@@ -370,7 +370,7 @@ __device__ __forceinline__ void gates_l2_body(const gate::Args& a, int g, int ra
         const float* nw_base = a.norm_w + static_cast<std::size_t>(g) * k_h + c_base;
 #pragma unroll
         for (int it = 0; it < k_c_iters; ++it) {
-            nw_reg[it] = __ldg(nw_base + it * k_l2_grps + grp);
+            nw_reg[it] = ld_ro_weight_f32(nw_base + it * k_l2_grps + grp);
         }
     }
 

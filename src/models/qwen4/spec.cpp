@@ -234,6 +234,7 @@ void Qwen4Runtime::run_greedy_step1() {
     stage_ple_slot0_for_step(tok_span);
     set_l2_window_suspended(false);
     const bool fast_greedy = kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1) ||
+                             kernels::dense::exl3_supports_gemv_topk(weights_->lm_head, 1, 1) ||
                              state_->pruned_unembed.ready;
     const StepGraphKey key{
         1, fast_greedy ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits,
@@ -341,9 +342,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
     const bool need_dflash_taps = drafter.has_taps() && num_taps_ > 0;
     const bool ple_uva = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
+    const bool supports_exl3_greedy =
+        kernels::dense::exl3_supports_gemv_topk(weights_->lm_head, 1, 1);
     const bool supports_fast_greedy =
         (kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, k_max_decode_m, 1) ||
-         state_->pruned_unembed.ready) &&
+         supports_exl3_greedy || state_->pruned_unembed.ready) &&
         !modifier.is_active() && sampler.params.temperature <= 0.0f;
     const bool supports_fast_topk =
         (kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, k_max_decode_m, k_graph_top_k) ||
@@ -361,6 +364,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         .has_pruned = state_->pruned_unembed.ready,
         .has_s8tc_q6k = kernels::dense::supports_s8tc_q6k_topk(
             weights_->lm_head, k_max_decode_m, tree_top_k),
+        .has_exl3_topk = (tree_top_k == 1) && supports_exl3_greedy,
     };
     const bool tree_kv_ok = is_supported_kv_format(state_->kv_fmt);
     const bool tree_ple_ok = !state_->has_ple || ple_uva || static_cast<bool>(state_->ple_copy_stream);

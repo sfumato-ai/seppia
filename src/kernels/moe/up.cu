@@ -488,7 +488,18 @@ UpPath pick_up_path(const Expert& expert, int m, const Shape& shape, const float
     const bool gated_swiglu =
         (expert.gate_up != GateUpLayout::nongated && shape.act == MoeAct::swiglu);
     if (expert.w13_layout == ExpertLayout::s8tc_16x256) {
-        return (valid_act && shape.top_k <= 64) ? UpPath::s8tc : UpPath::runtime;
+        if (!valid_act || shape.top_k <= 0 || shape.top_k > 64 ||
+            !supports_moe_s8tc_gate_up(expert.w13_format, expert.gate_up, shape.inter,
+                                       shape.hidden)) {
+            return UpPath::runtime;
+        }
+        const int max_m_chunk = std::max(1, 64 / shape.top_k);
+        const int mc = std::min(m, max_m_chunk);
+        if (mc > 1 && (ws == nullptr || ws->scratch == nullptr ||
+                       ws->scratch_bytes < s8tc_decode_scratch_bytes(mc, shape))) {
+            return UpPath::runtime;
+        }
+        return UpPath::s8tc;
     }
     if (valid_act && expert.w13_format == ExpertFormat::nvfp4 &&
         static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) <=

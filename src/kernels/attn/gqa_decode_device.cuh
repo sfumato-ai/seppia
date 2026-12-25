@@ -259,7 +259,7 @@ __device__ __forceinline__ void gqa_tc_softmax_step(float (&s)[4], bool v0, bool
     }
 }
 
-template <bool ConvertBf16, int HeadDim = k_gqa_head_dim>
+template <int HeadDim = k_gqa_head_dim>
 __device__ __forceinline__ void gqa_tc_accum_v(const uint16_t* s_v, uint32_t pb0, uint32_t pb1,
                                                int lane, float (&o)[HeadDim / 16][4]) {
     constexpr int k_dch = HeadDim / 8;
@@ -269,13 +269,23 @@ __device__ __forceinline__ void gqa_tc_accum_v(const uint16_t* s_v, uint32_t pb0
         ldmatrix_x4_trans(
             va, s_v + swizzle_chunk<k_dch>((lane & 7) + ((lane >> 4) << 3),
                                            dt * 2 + ((lane >> 3) & 1)));
-        if constexpr (ConvertBf16) {
-            va[0] = bf16x2_to_f16x2_clamped(va[0]);
-            va[1] = bf16x2_to_f16x2_clamped(va[1]);
-            va[2] = bf16x2_to_f16x2_clamped(va[2]);
-            va[3] = bf16x2_to_f16x2_clamped(va[3]);
-        }
         mma_m16n8k16_f16(o[dt], va, pb0, pb1);
+    }
+}
+
+template <int HeadDim>
+__device__ __forceinline__ void convert_tc_dense_v_bf16_to_f16_smem(uint16_t* dst, int tid) {
+    constexpr int k_dch = HeadDim / 8;
+    // Matches issue_tc_dense_kv_{,paged_}async tid mapping so each thread converts its own cp.async tile before CTA sync.
+#pragma unroll
+    for (int u = 0; u < (k_dm_tile * k_dch) / k_dm_nt; ++u) {
+        const int id = tid + u * k_dm_nt;
+        const int row = id / k_dch;
+        const int c = id % k_dch;
+        auto* const p = reinterpret_cast<uint4*>(dst + swizzle_chunk<k_dch>(row, c));
+        const uint4 r = *p;
+        *p = make_uint4(bf16x2_to_f16x2_clamped(r.x), bf16x2_to_f16x2_clamped(r.y),
+                        bf16x2_to_f16x2_clamped(r.z), bf16x2_to_f16x2_clamped(r.w));
     }
 }
 
@@ -574,18 +584,6 @@ __device__ __forceinline__ void stage_tc_coop_kv_cta(
     }
 }
 
-__device__ __forceinline__ int gqa_coop_eff_splits(int splits, int ctx_len, int64_t p0,
-                                                   int top_blocks, int compress_ratio,
-                                                   bool has_sparse, bool is_tree, int window = 0) {
-    const int n_pool_blocks = (is_tree ? static_cast<int>(p0) : ctx_len) / compress_ratio;
-    const bool is_sparse = (has_sparse && top_blocks > 0 && n_pool_blocks > top_blocks);
-    const int tail_len = ctx_len - n_pool_blocks * compress_ratio;
-    const int dense_slots = (window > 0 && ctx_len > window) ? window : ctx_len;
-    const int total_slots = is_sparse ? (top_blocks * compress_ratio + tail_len) : dense_slots;
-    const int n_tiles = (total_slots + k_tc_tile - 1) / k_tc_tile;
-    return (splits <= 1 || n_tiles <= 1) ? 1 : min(splits, n_tiles);
-}
-
 template <class Tag, bool IsV, int HeadDim = k_gqa_head_dim, bool HasResTable = false>
 __device__ __forceinline__ void issue_tc_dense_kv_async(
     uint16_t* dst, const void* __restrict__ cache, const void* __restrict__ win, int kv_heads,
@@ -700,13 +698,17 @@ __device__ __forceinline__ void unpack_tc_dense_kv_smem(
         __syncthreads();
         if (active) gqa_tc_store_i8x16_f16<HeadDim>(dst, row, c, raw, sc);
     } else {
-        (void)dst;
+        if constexpr (Tag::k_kind == GqaKvKind::bf16 && IsV) {
+            convert_tc_dense_v_bf16_to_f16_smem<HeadDim>(dst, tid);
+        } else {
+            (void)dst;
+            (void)tid;
+        }
         (void)aux_cache;
         (void)kv_heads;
         (void)g;
         (void)t0;
         (void)s_hi;
-        (void)tid;
         (void)block_table;
         (void)max_pages;
         (void)res_table;

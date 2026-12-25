@@ -11,6 +11,7 @@
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
+#include "kernels/head/topk_lm_head.h"
 #include "kernels/moe/moe.h"
 #include "kernels/moe/nvfp4_decode.h"
 #include "kernels/norm/norm.h"
@@ -2531,7 +2532,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             : 0;
     const bool chunk_s8tc_cache =
         !is_prefill && !use_spill_moe && cache.active() && !has_expert_lora &&
-        lw.moe.shared_gate_inp.rows == 1 && cache_chunk_m >= 1 && tokens > cache_chunk_m &&
+        lw.moe.shared_gate_inp.rows == 1 && cache_chunk_m >= 2 && tokens > cache_chunk_m &&
         tokens <= k_max_step_rows &&
         kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, cache_chunk_m, shape);
     const bool can_s8tc =
@@ -2690,6 +2691,12 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 auto dec_sc = c.scope();
                 moe.decode_chunked(c, x, nullptr, nullptr, nullptr, mws);
             }
+            if (chunk_s8tc_cache) {
+                auto tail_sc = c.scope();
+                (void)c.alloc<float>(1, hidden);
+                const nn::Tensor<const __nv_bfloat16> x_tail{x.data, 1, hidden};
+                moe.decode_chunked(c, x_tail, nullptr, nullptr, nullptr, mws);
+            }
             if (cache.is_backed() && weights_->moe_cache.floor_slots < shape.experts &&
                 !moe_cache_fits_decode(true, weights_->moe_cache.floor_slots,
                                        cache.fetch_scratch_slots, shape.experts, tokens,
@@ -2726,8 +2733,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         run_router_chunked(x.data, tokens, lw.moe.router_w, top_idx.data, top_wts.data, shape, rws,
                            piggyback_gate, lw.moe.shared_gate_inp.data, shared_gate.data,
                            cfg_.facts, cfg_.profile.precision.paths, c.stream);
-        if (mask_inactive_rows && tokens > 1 && !cache.active() &&
-            state_->step_in_dev != nullptr) {
+        if (mask_inactive_rows && tokens > 1 && state_->step_in_dev != nullptr) {
             kernels_q4::mask_inactive_router_rows(top_idx.data, top_wts.data, tokens, shape.top_k,
                                                   &state_->step_in_dev->active_rows, c.stream);
         }
@@ -2751,22 +2757,43 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 kernels::moe::cache::remap(cache, chunk_top, cm * shape.top_k, chunk_slot, c.stream,
                                            use_pdl);
                 kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream, use_pdl);
-                const float* const chunk_slots_f32 = kernels::moe::up_down_s8tc_slots(
-                    x_u16 + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden), cm,
-                    chunk_slot, chunk_wts, lw.moe.experts, mws, mpol, c.stream, shape, nullptr,
-                    nullptr, nullptr, nullptr, nullptr);
                 __nv_bfloat16* const chunk_hc_norm =
                     hc_norm_out.data != nullptr
                         ? (hc_norm_out.data + static_cast<std::size_t>(r0) * hc_stride)
                         : nullptr;
-                (void)kernels_q4::hc_post_combine_moe_slots(
-                    hc_state.data + static_cast<std::size_t>(r0) * hc_stride, chunk_slots_f32,
-                    chunk_slot, shape.top_k, shape.experts,
-                    shared_out.data + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden),
-                    shared_gate.data + static_cast<std::size_t>(r0),
-                    inject_w + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hc_count),
-                    next_norm_w, chunk_hc_norm, cm, hidden, hc_count, model_.rms_norm_eps, c.stream,
-                    nullptr, nullptr, cvec_dir);
+                if (kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, cm, shape)) {
+                    const float* const chunk_slots_f32 = kernels::moe::up_down_s8tc_slots(
+                        x_u16 + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden), cm,
+                        chunk_slot, chunk_wts, lw.moe.experts, mws, mpol, c.stream, shape, nullptr,
+                        nullptr, nullptr, nullptr, nullptr);
+                    (void)kernels_q4::hc_post_combine_moe_slots(
+                        hc_state.data + static_cast<std::size_t>(r0) * hc_stride, chunk_slots_f32,
+                        chunk_slot, shape.top_k, shape.experts,
+                        shared_out.data +
+                            static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden),
+                        shared_gate.data + static_cast<std::size_t>(r0),
+                        inject_w +
+                            static_cast<std::size_t>(r0) * static_cast<std::size_t>(hc_count),
+                        next_norm_w, chunk_hc_norm, cm, hidden, hc_count, model_.rms_norm_eps,
+                        c.stream, nullptr, nullptr, cvec_dir);
+                } else {
+                    auto tail_sc = c.scope();
+                    auto tail_acc = c.alloc<float>(cm, hidden);
+                    const nn::Tensor<const __nv_bfloat16> x_tail{
+                        x.data + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden),
+                        cm, hidden};
+                    moe.decode_chunked(c, x_tail, chunk_slot, chunk_wts, tail_acc.data, mws);
+                    (void)kernels_q4::hc_post_combine(
+                        hc_state.data + static_cast<std::size_t>(r0) * hc_stride, tail_acc.data,
+                        nullptr,
+                        shared_out.data +
+                            static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden),
+                        shared_gate.data + static_cast<std::size_t>(r0),
+                        inject_w +
+                            static_cast<std::size_t>(r0) * static_cast<std::size_t>(hc_count),
+                        next_norm_w, chunk_hc_norm, cm, hidden, hc_count, model_.rms_norm_eps,
+                        c.stream, nullptr, nullptr, cvec_dir);
+                }
             }
             if (hc_cache != nullptr) hc_cache->valid = false;
             return;
@@ -2810,7 +2837,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                     x_u16 + x_off, c.stream, use_pdl, row0 == 0);
                 const nn::Tensor<const __nv_bfloat16> x_wave{x.data + x_off, wave, hidden};
                 moe.decode_chunked(c, x_wave, slot_idx.data + k_off, top_wts.data + k_off,
-                                   moe_acc.data + x_off, mws);
+                                   moe_acc.data + x_off, mws, top_idx.data + k_off);
                 const bool is_last_wave = (row0 + wave >= tokens);
                 weights_->spill_moe->record_layer_merge(
                     lw.moe.spill_index, wave, top_idx.data + k_off, top_wts.data + k_off,
@@ -2854,7 +2881,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, mws, mpol, c.stream, shape,
                 nullptr);
         } else {
-            moe.decode_chunked(c, x, exec_idx, top_wts.data, moe_acc.data, mws);
+            moe.decode_chunked(c, x, exec_idx, top_wts.data, moe_acc.data, mws, top_idx.data);
             if (use_spill_moe) {
                 weights_->spill_moe->record_layer_merge(lw.moe.spill_index, tokens, top_idx.data,
                                                         top_wts.data, moe_acc.data, false, nullptr,
@@ -3308,6 +3335,11 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
                         kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, rows, top_k)}) ==
                models::HeadPath::s8tc_q6k_topk;
     };
+    const auto use_exl3_head = [&](int top_k) noexcept -> bool {
+        return !use_s8tc_head(top_k) &&
+               !(c.is_measuring() ? can_use_pruned_unembed() : state_->pruned_unembed.ready) &&
+               kernels::dense::exl3_supports_gemv_topk(weights_->lm_head, 1, top_k);
+    };
 
     const auto emit_pruned_or_s8tc = [&](int top_k, int32_t* ids_dst, float* vals_dst) {
         auto sc = c.scope();
@@ -3319,6 +3351,27 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
                                               model_.vocab_size, top_k, ids_dst,
                                               top_k == 1 ? nullptr : vals_dst, ws.data, ws.bytes,
                                               cfg_.facts, cfg_.profile.precision.paths, c.stream);
+            }
+            return;
+        }
+        if (use_exl3_head(top_k)) {
+            const int n_blocks =
+                kernels::dense::exl3_gemv_topk_blocks(weights_->lm_head, model_.vocab_size);
+            auto stage_vals = c.alloc<float>(rows, n_blocks * top_k);
+            auto stage_ids = c.alloc<int32_t>(rows, n_blocks * top_k);
+            auto exl3_ws = c.alloc_ws(kernels::dense::exl3_gemv_scratch_bytes(
+                rows, weights_->lm_head, cfg_.facts.sms, model_.vocab_size));
+            auto dummy_vals =
+                (vals_dst == nullptr) ? c.alloc<float>(rows, top_k) : nn::Tensor<float>{};
+            if (!c.is_measuring()) {
+                kernels::dense::exl3_gemv_topk(final_h.data, rows, weights_->lm_head,
+                                               model_.vocab_size, top_k, stage_vals.data,
+                                               stage_ids.data, exl3_ws.data, exl3_ws.bytes,
+                                               cfg_.facts.sms, c.stream);
+                kernels::head::topk_merge(stage_vals.data, stage_ids.data, rows, n_blocks, top_k,
+                                          1.0f, 0.0f, ids_dst,
+                                          vals_dst != nullptr ? vals_dst : dummy_vals.data,
+                                          c.stream, nullptr);
             }
             return;
         }
@@ -3373,7 +3426,7 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
             auto sc = c.scope();
             auto ids = c.alloc<int32_t>(rows, top_k);
             auto vals = (top_k > 1) ? c.alloc<float>(rows, top_k) : nn::Tensor<float>{};
-            if (!c.is_measuring() && rows > 1 && !use_s8tc_head(top_k)) {
+            if (!c.is_measuring() && rows > 1 && !use_s8tc_head(top_k) && !use_exl3_head(top_k)) {
                 kernels_q4::zero_inactive_rows_bf16(final_h.data, slots_dev, capture_slots, rows,
                                                     hidden, c.stream);
             }

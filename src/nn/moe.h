@@ -93,11 +93,13 @@ struct MoE {
     void decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx, const float* wts,
                 const float* conv_w, float* conv_state, float* out_f32,
                 float* conv_hist_f32 = nullptr, const std::uint64_t* tree_mask = nullptr,
-                const kernels::moe::Workspace& ws = {}, cudaEvent_t down_ready = nullptr) const;
+                const kernels::moe::Workspace& ws = {}, cudaEvent_t down_ready = nullptr,
+                const std::int32_t* lora_idx = nullptr) const;
 
     void decode_chunked(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
                         const float* wts, float* out_f32,
-                        const kernels::moe::Workspace& ws = {}) const;
+                        const kernels::moe::Workspace& ws = {},
+                        const std::int32_t* lora_idx = nullptr) const;
 
     bool can_prefill_routed(int tokens, const kernels::moe::cache::Table* cache = nullptr,
                             const PrefillMissStage* prefill_miss_stage = nullptr) const noexcept;

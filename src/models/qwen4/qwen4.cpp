@@ -116,10 +116,13 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
             vision::VitMergerConfig::standard_27l(), cfg_.vision_layout);
     }
 
+    const kernels::moe::Shape moe_shape = nn::moe_shape(model_);
     const bool has_s8tc_moe = std::any_of(
-        weights_->layers.begin(), weights_->layers.end(), [](const LayerWeights& lw) noexcept {
+        weights_->layers.begin(), weights_->layers.end(),
+        [&](const LayerWeights& lw) noexcept {
             return lw.moe.experts.w13_layout == weights::ExpertLayout::s8tc_16x256 ||
-                   lw.moe.experts.w2_layout == weights::ExpertLayout::s8tc_16x256;
+                   lw.moe.experts.w2_layout == weights::ExpertLayout::s8tc_16x256 ||
+                   kernels::moe::exl3_supports_v2(lw.moe.experts, 1, moe_shape);
         });
     init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, graphs_enabled_, has_s8tc_moe, true);
     auto& ps = perf::state();

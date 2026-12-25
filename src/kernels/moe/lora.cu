@@ -25,22 +25,28 @@ __device__ __forceinline__ float dot_bf16_vec(const uint16_t* __restrict__ a_row
                                               const uint16_t* __restrict__ x_row, int cols,
                                               int tid) {
     float acc = 0.0f;
-    const int n8 = cols >> 3;
-    const auto* a4 = reinterpret_cast<const uint4*>(a_row);
-    const auto* x4 = reinterpret_cast<const uint4*>(x_row);
-    for (int i = tid; i < n8; i += k_threads) {
-        const uint4 av = __ldg(a4 + i);
-        const uint4 xv = x4[i];
-        acc = fmaf(bf16_lo_to_f32(av.x), bf16_lo_to_f32(xv.x), acc);
-        acc = fmaf(bf16_hi_to_f32(av.x), bf16_hi_to_f32(xv.x), acc);
-        acc = fmaf(bf16_lo_to_f32(av.y), bf16_lo_to_f32(xv.y), acc);
-        acc = fmaf(bf16_hi_to_f32(av.y), bf16_hi_to_f32(xv.y), acc);
-        acc = fmaf(bf16_lo_to_f32(av.z), bf16_lo_to_f32(xv.z), acc);
-        acc = fmaf(bf16_hi_to_f32(av.z), bf16_hi_to_f32(xv.z), acc);
-        acc = fmaf(bf16_lo_to_f32(av.w), bf16_lo_to_f32(xv.w), acc);
-        acc = fmaf(bf16_hi_to_f32(av.w), bf16_hi_to_f32(xv.w), acc);
+    const bool aligned16 =
+        ((reinterpret_cast<std::uintptr_t>(a_row) & 15u) == 0u) &&
+        ((reinterpret_cast<std::uintptr_t>(x_row) & 15u) == 0u);
+    int tail_start = 0;
+    if (aligned16) {
+        const int n8 = cols >> 3;
+        const auto* a4 = reinterpret_cast<const uint4*>(a_row);
+        const auto* x4 = reinterpret_cast<const uint4*>(x_row);
+        for (int i = tid; i < n8; i += k_threads) {
+            const uint4 av = __ldg(a4 + i);
+            const uint4 xv = x4[i];
+            acc = fmaf(bf16_lo_to_f32(av.x), bf16_lo_to_f32(xv.x), acc);
+            acc = fmaf(bf16_hi_to_f32(av.x), bf16_hi_to_f32(xv.x), acc);
+            acc = fmaf(bf16_lo_to_f32(av.y), bf16_lo_to_f32(xv.y), acc);
+            acc = fmaf(bf16_hi_to_f32(av.y), bf16_hi_to_f32(xv.y), acc);
+            acc = fmaf(bf16_lo_to_f32(av.z), bf16_lo_to_f32(xv.z), acc);
+            acc = fmaf(bf16_hi_to_f32(av.z), bf16_hi_to_f32(xv.z), acc);
+            acc = fmaf(bf16_lo_to_f32(av.w), bf16_lo_to_f32(xv.w), acc);
+            acc = fmaf(bf16_hi_to_f32(av.w), bf16_hi_to_f32(xv.w), acc);
+        }
+        tail_start = n8 << 3;
     }
-    const int tail_start = n8 << 3;
     for (int c = tail_start + tid; c < cols; c += k_threads) {
         acc = fmaf(bf16_bits_to_f32(__ldg(a_row + c)), bf16_bits_to_f32(x_row[c]), acc);
     }
@@ -51,7 +57,7 @@ __device__ __forceinline__ float dot_b_row_chunk(const uint16_t* __restrict__ b_
                                                  const float* __restrict__ sh_z, int r_end,
                                                  int lane8, bool vec8) {
     float acc = 0.0f;
-    if (vec8) {
+    if (vec8 && ((reinterpret_cast<std::uintptr_t>(b_ptr) & 15u) == 0u)) {
         const int n8 = r_end >> 3;
         const auto* b4 = reinterpret_cast<const uint4*>(b_ptr);
 #pragma unroll 1
@@ -171,8 +177,12 @@ proj_b_gu_dual_kernel(const float* __restrict__ z1, const float* __restrict__ z3
     const int col = static_cast<int>(blockIdx.y) * k_b_rows_per_block + row_local;
     const int slot = k_routed ? pair_dst[pos] : pos;
     const int e = idx[slot];
-    const int e_safe = (e >= 0) ? e : 0;
-    const int eff_rank = (e >= 0) ? rank : 0;
+    if (e < 0) {
+        if (lane8 == 0 && col < inter) {
+            delta_gu[static_cast<std::size_t>(pos) * inter + col] = make_float2(0.0f, 0.0f);
+        }
+        return;
+    }
     const int tok = k_routed ? pair_token[pos] : (pos / top_k);
     const std::size_t z_off = static_cast<std::size_t>(tok) * rank;
     const bool vec8 = ((rank & 7) == 0);
@@ -466,7 +476,7 @@ down_b_broadcast_conv_decode_kernel(const float* __restrict__ z_sum, const uint1
         }
         __syncthreads();
         if (b_row != nullptr) {
-            if (vec8) {
+            if (vec8 && ((reinterpret_cast<std::uintptr_t>(b_row + r0) & 15u) == 0u)) {
                 const int n8 = r_end >> 3;
                 const auto* b4 = reinterpret_cast<const uint4*>(b_row + r0);
                 for (int v = lane8; v < n8; v += k_b_group) {
@@ -677,7 +687,10 @@ void lora_down_decode(const uint16_t* act_bf16, int m, const int32_t* idx, const
     SEPPIA_CHECK(act_bf16 != nullptr && idx != nullptr && wts != nullptr && out_f32 != nullptr &&
                      z_buf != nullptr && z_sum != nullptr,
                  "moe::lora_down_decode: null pointer");
-    if (lora.n_w2 == 1 && lora.w2[0].b_experts == 1 && lora.w2[0].a != nullptr &&
+    if (conv_w != nullptr) {
+        SEPPIA_CHECK(m <= k_max_m, "moe::lora_down_decode: conv_w requires m <= 8");
+    }
+    if (m <= k_max_m && lora.n_w2 == 1 && lora.w2[0].b_experts == 1 && lora.w2[0].a != nullptr &&
         lora.w2[0].b != nullptr && lora.w2[0].rank > 0 && lora.w2[0].scale != 0.0f) {
         const LoraProj& p = lora.w2[0];
         const int total_pairs = m * shape.top_k;
