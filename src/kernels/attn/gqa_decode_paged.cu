@@ -1101,7 +1101,12 @@ __device__ __forceinline__ void unpack_tc_dense_kv_paged_smem(
         __syncthreads();
         if (active) gqa_tc_store_i8x16_f16<HeadDim>(dst, row, c, raw, sc);
     } else {
-        (void)dst;
+        if constexpr (Tag::k_kind == GqaKvKind::bf16 && IsV) {
+            convert_tc_dense_v_bf16_to_f16_smem<HeadDim>(dst, tid);
+        } else {
+            (void)dst;
+            (void)tid;
+        }
         (void)aux_cache;
         (void)aux_page_stride;
         (void)bt;
@@ -1110,7 +1115,6 @@ __device__ __forceinline__ void unpack_tc_dense_kv_paged_smem(
         (void)g;
         (void)t0;
         (void)s_hi;
-        (void)tid;
         (void)res_table;
         (void)res_table_pages;
     }
@@ -1430,7 +1434,7 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, int m_groups, f
                 __syncthreads();
 
                 if (active_tile) {
-                    gqa_tc_accum_v<Tag::k_kind == GqaKvKind::bf16, HeadDim>(s_v, pb0, pb1, lane, o);
+                    gqa_tc_accum_v<HeadDim>(s_v, pb0, pb1, lane, o);
                 }
                 if (t0 + k_dm_tile < s_desc.s_hi) __syncthreads();
             }
@@ -1467,7 +1471,7 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, int m_groups, f
                     s_desc.boundary, s_lut, tid >> 5, lane);
                 __syncthreads();
 
-                if (active_tile) gqa_tc_accum_v<false, HeadDim>(s_v, pb0, pb1, lane, o);
+                if (active_tile) gqa_tc_accum_v<HeadDim>(s_v, pb0, pb1, lane, o);
                 if (t0 + k_dm_tile < s_desc.s_hi) __syncthreads();
             }
         }

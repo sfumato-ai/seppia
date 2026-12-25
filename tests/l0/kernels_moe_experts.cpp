@@ -4937,9 +4937,9 @@ int main(int argc, char** argv) {
                     std::printf("PASS moe_wgemm_nongated_s8tc_bf16_fallback (G05)\n");
 
                     {
-                        const ExpertMatrix w2_mx =
+                        const ExpertMatrix w2_mx_col =
                             make_expert_matrix(arb_rng, sh_ng.hidden, sh_ng.inter, F::mxfp4, 0.04);
-                        const auto h_raw = w2_mx.codes->download();
+                        const auto h_raw = w2_mx_col.codes->download();
                         const int n_groups = sh_ng.inter / 32;
                         const int half_d = sh_ng.hidden / 2;
                         const std::size_t g_bytes = sz(sh_ng.hidden) * 17u;
@@ -4972,7 +4972,7 @@ int main(int argc, char** argv) {
                         }
                         DeviceArray<uint8_t> d_col(h_col);
                         weights::Expert ex_mx_rm{};
-                        ex_mx_rm.w2 = w2_mx.codes->get();
+                        ex_mx_rm.w2 = w2_mx_col.codes->get();
                         ex_mx_rm.w2_format = F::mxfp4;
                         ex_mx_rm.w2_layout = weights::ExpertLayout::row_major;
                         ex_mx_rm.gate_up = G::nongated;

@@ -259,7 +259,7 @@ __device__ __forceinline__ void gqa_tc_softmax_step(float (&s)[4], bool v0, bool
     }
 }
 
-template <bool ConvertBf16, int HeadDim = k_gqa_head_dim>
+template <int HeadDim = k_gqa_head_dim>
 __device__ __forceinline__ void gqa_tc_accum_v(const uint16_t* s_v, uint32_t pb0, uint32_t pb1,
                                                int lane, float (&o)[HeadDim / 16][4]) {
     constexpr int k_dch = HeadDim / 8;
@@ -269,13 +269,23 @@ __device__ __forceinline__ void gqa_tc_accum_v(const uint16_t* s_v, uint32_t pb0
         ldmatrix_x4_trans(
             va, s_v + swizzle_chunk<k_dch>((lane & 7) + ((lane >> 4) << 3),
                                            dt * 2 + ((lane >> 3) & 1)));
-        if constexpr (ConvertBf16) {
-            va[0] = bf16x2_to_f16x2_clamped(va[0]);
-            va[1] = bf16x2_to_f16x2_clamped(va[1]);
-            va[2] = bf16x2_to_f16x2_clamped(va[2]);
-            va[3] = bf16x2_to_f16x2_clamped(va[3]);
-        }
         mma_m16n8k16_f16(o[dt], va, pb0, pb1);
+    }
+}
+
+template <int HeadDim>
+__device__ __forceinline__ void convert_tc_dense_v_bf16_to_f16_smem(uint16_t* dst, int tid) {
+    constexpr int k_dch = HeadDim / 8;
+    // Matches issue_tc_dense_kv_{,paged_}async tid mapping so each thread converts its own cp.async tile before CTA sync.
+#pragma unroll
+    for (int u = 0; u < (k_dm_tile * k_dch) / k_dm_nt; ++u) {
+        const int id = tid + u * k_dm_nt;
+        const int row = id / k_dch;
+        const int c = id % k_dch;
+        auto* const p = reinterpret_cast<uint4*>(dst + swizzle_chunk<k_dch>(row, c));
+        const uint4 r = *p;
+        *p = make_uint4(bf16x2_to_f16x2_clamped(r.x), bf16x2_to_f16x2_clamped(r.y),
+                        bf16x2_to_f16x2_clamped(r.z), bf16x2_to_f16x2_clamped(r.w));
     }
 }
 
@@ -700,13 +710,17 @@ __device__ __forceinline__ void unpack_tc_dense_kv_smem(
         __syncthreads();
         if (active) gqa_tc_store_i8x16_f16<HeadDim>(dst, row, c, raw, sc);
     } else {
-        (void)dst;
+        if constexpr (Tag::k_kind == GqaKvKind::bf16 && IsV) {
+            convert_tc_dense_v_bf16_to_f16_smem<HeadDim>(dst, tid);
+        } else {
+            (void)dst;
+            (void)tid;
+        }
         (void)aux_cache;
         (void)kv_heads;
         (void)g;
         (void)t0;
         (void)s_hi;
-        (void)tid;
         (void)block_table;
         (void)max_pages;
         (void)res_table;

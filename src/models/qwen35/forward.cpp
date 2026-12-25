@@ -1032,7 +1032,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
             const int step = kernels::moe::decode_chunk_limit(
                 mw.experts, shape, false, false, has_lora_up, has_lora_down);
             for (int r0 = 0; r0 < x_in.rows; r0 += step) {
-                auto sc = c.scope();
+                auto chunk_sc = c.scope();
                 const int chunk = std::min(step, x_in.rows - r0);
                 auto act = c.alloc<__nv_bfloat16>(chunk * shape.top_k, shape.inter);
                 nn::Tensor<float2> delta_gu{};
