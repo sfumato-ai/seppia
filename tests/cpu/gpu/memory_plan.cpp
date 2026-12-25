@@ -2237,7 +2237,7 @@ void test_probe_vs_finalize_reserve_vs_pool_ssot() {
         ds_cfg.head_dim = 128;
         ds_cfg.vocab_size = 65536;
         const gpu::ModelFootprint ds_fp = probe_family(models::ArchFamily::deepseek, ds_cfg);
-        SEPPIA_TEST_CHECK(!ds_fp.supports_kv_grow());
+        SEPPIA_TEST_CHECK(ds_fp.supports_kv_grow());
     }
 
     {
@@ -3253,12 +3253,8 @@ void test_wave_r2_pin_budget_conservation_uma_and_seal2_probe() {
     {
         bool saw_deepseek = false;
         for (const models::Family& fam : models::families()) {
-            if (fam.id == models::ArchFamily::deepseek) {
-                saw_deepseek = true;
-                SEPPIA_TEST_CHECK(!fam.caps.supports_tier_parking);
-            } else {
-                SEPPIA_TEST_CHECK(fam.caps.supports_tier_parking);
-            }
+            if (fam.id == models::ArchFamily::deepseek) saw_deepseek = true;
+            SEPPIA_TEST_CHECK(fam.caps.supports_tier_parking);
         }
         SEPPIA_TEST_CHECK(saw_deepseek);
     }
@@ -4213,8 +4209,8 @@ void test_prepare_only_auto_expand_caps_verify_rows_for_moe_residency() {
 }
 
 void test_m2_per_format_kv_footprint_and_pruned_graphs() {
-    const std::array<gpu::DeviceSnapshot, 1> dev24{make_dev(0, 24 * k_gib, 22 * k_gib, 8, 9)};
-    const gpu::HostSnapshot host = make_host(64 * k_gib, 48 * k_gib, false);
+    const std::array<gpu::DeviceSnapshot, 1> dev24{make_dev(0, 24, 22, false, false, true)};
+    const gpu::HostSnapshot host = make_host(64, 48, false);
     gpu::ModelFootprint fp{};
     fp.static_dense_bytes = 6 * k_gib;
     fp.prefill = {256 * k_mib, 512 * k_mib};

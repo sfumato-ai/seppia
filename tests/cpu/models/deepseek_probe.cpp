@@ -252,17 +252,24 @@ void test_arch_detection_and_kv_math() {
     fpin.model_path = td.path;
     fpin.config = det.config;
     const gpu::ModelFootprint fp = models::probe_footprint(det, fpin);
-    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)].bytes_per_page(),
-                   std::size_t{920} * 16u);
-    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::bf16)].bytes_per_page(),
-                   std::size_t{3200} * 16u);
+    const auto& fp8_kv = fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)];
+    const auto& bf16_kv = fp.kv_by_format[static_cast<std::size_t>(kv::Format::bf16)];
+    SEPPIA_TEST_EQ(fp8_kv.kv_planes_extent(1, 1), std::size_t{3} * 2304u + 4608u);
+    SEPPIA_TEST_EQ(fp8_kv.index_plane_extent(1, 1), std::size_t{4} * 1280u);
+    SEPPIA_TEST_EQ(fp8_kv.bytes_per_page(), std::size_t{3} * 2304u + 4608u + std::size_t{4} * 1280u);
+    SEPPIA_TEST_EQ(bf16_kv.kv_planes_extent(1, 1), std::size_t{3} * 8192u + 16384u);
+    SEPPIA_TEST_EQ(bf16_kv.index_plane_extent(1, 1), std::size_t{4} * 4096u);
+    SEPPIA_TEST_EQ(bf16_kv.bytes_per_page(),
+                   std::size_t{3} * 8192u + 16384u + std::size_t{4} * 4096u);
+    SEPPIA_TEST_CHECK(fp.supports_kv_grow());
+    SEPPIA_TEST_CHECK(fp.supports_tier_parking);
     {
         models::FootprintProbeInput fpin_512k = fpin;
         fpin_512k.config.max_position_embeddings = 512000;
         const gpu::ModelFootprint fp_512k = models::probe_footprint(det, fpin_512k);
-        const std::size_t min_score_scratch =
+        const std::size_t unbounded_score_scratch =
             static_cast<std::size_t>(k_prefill_chunk_tokens) * std::size_t{512000} * sizeof(float);
-        SEPPIA_TEST_CHECK(fp_512k.prefill.minimum_bytes > min_score_scratch);
+        SEPPIA_TEST_CHECK(fp_512k.prefill.minimum_bytes < unbounded_score_scratch);
     }
     for (kv::Format fmt : {kv::Format::int8, kv::Format::k8v4, kv::Format::int4, kv::Format::fp4,
                            kv::Format::tq4, kv::Format::tq3, kv::Format::seal4, kv::Format::seal42,

@@ -46,7 +46,7 @@ constexpr auto k_runtimes = std::to_array<Runtime>({
     {Family::inkling2, "inkling2", Draft::dspark, true, true, true},
     {Family::qwen4, "qwen4", Draft::mtp, false, false, true},
     {Family::qwen35, "qwen35", Draft::hybrid, false, false, true},
-    {Family::deepseek, "deepseek", Draft::dspark, false, false, false},
+    {Family::deepseek, "deepseek", Draft::dspark, false, false, true},
     {Family::nemochonk, "nemochonk", Draft::mtp, false, false, true},
     {Family::muse_glimmer, "muse_glimmer", Draft::none, true, false, true},
 });
