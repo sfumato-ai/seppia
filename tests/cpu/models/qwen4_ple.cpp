@@ -569,9 +569,18 @@ void test_choose_ple_ring_bytes_and_probe_parity() {
     in.facts.cc_minor = 9;
     in.facts.has_fp8 = true;
 
-    const std::size_t ram_avail = os::ram_available_bytes();
-    const std::size_t ram_headroom = os::host_pin_headroom_bytes();
-    const std::size_t pin_limit = os::host_pin_limit_bytes();
+    gpu::HostSnapshot synth_host{};
+    synth_host.mem.total_bytes = 128u * k_gib;
+    synth_host.mem.available_bytes = 96u * k_gib;
+    synth_host.mem.commit_available_bytes = 96u * k_gib;
+    synth_host.pin_limit_bytes = 64u * k_gib;
+    synth_host.pin_headroom_bytes = 4u * k_gib;
+    synth_host.page_bytes = 4096;
+    in.host = synth_host;
+
+    const std::size_t ram_avail = synth_host.mem.effective_available_bytes();
+    const std::size_t ram_headroom = synth_host.pin_headroom_bytes;
+    const std::size_t pin_limit = synth_host.pin_limit_bytes;
 
     in.facts.vram_bytes = 24u * k_gib;
     const gpu::ModelFootprint fp24 = q4::family().probe_footprint(in);
@@ -599,6 +608,289 @@ void test_choose_ple_ring_bytes_and_probe_parity() {
 
     SEPPIA_TEST_CHECK(ring96 >= ring24);
     SEPPIA_TEST_EQ(fp96.decode_scratch_bytes - fp24.decode_scratch_bytes, 2u * (ring96 - ring24));
+    SEPPIA_TEST_EQ(fp24.aux_pinned_ram_bytes, q4::k_qwen4_base_pinned_ram_bytes + 2u * ring24);
+    SEPPIA_TEST_EQ(fp96.aux_pinned_ram_bytes, q4::k_qwen4_base_pinned_ram_bytes + 2u * ring96);
+}
+
+void test_plan_uva_slices_matrix() {
+    constexpr std::array<weights::Storage, 10> k_ple_storages = {
+        weights::Storage::f32,      weights::Storage::f16,  weights::Storage::bf16,
+        weights::Storage::fp8_e4m3, weights::Storage::q4_0, weights::Storage::q4_1,
+        weights::Storage::q5_0,     weights::Storage::q5_1, weights::Storage::q8_0,
+        weights::Storage::iq4_nl,
+    };
+    for (weights::Storage st : k_ple_storages) {
+        const std::size_t row_bytes = q4::storage_row_bytes(st, 128);
+        const std::size_t total_rows = 4096u + 137u;
+        const std::size_t max_slice = row_bytes * 700u;
+        const models::UvaSlicePlan plan = models::plan_uva_slices(total_rows, row_bytes, max_slice);
+        SEPPIA_TEST_CHECK(plan.valid);
+        SEPPIA_TEST_CHECK(plan.slice_count >= 2u && plan.slice_count <= models::k_max_uva_slices);
+        SEPPIA_TEST_EQ(plan.rows_per_slice & (plan.rows_per_slice - 1u), std::size_t{0});
+        SEPPIA_TEST_EQ(plan.row_mask, static_cast<uint64_t>(plan.rows_per_slice - 1u));
+        SEPPIA_TEST_EQ(std::size_t{1} << plan.row_shift, plan.rows_per_slice);
+        std::size_t sum_bytes = 0;
+        for (std::size_t s = 0; s < plan.slice_count; ++s) {
+            SEPPIA_TEST_CHECK(plan.slice_bytes[s] > 0u);
+            SEPPIA_TEST_CHECK(plan.slice_bytes[s] <= max_slice);
+            sum_bytes += plan.slice_bytes[s];
+        }
+        SEPPIA_TEST_EQ(sum_bytes, total_rows * row_bytes);
+        SEPPIA_TEST_EQ(plan.total_bytes(), total_rows * row_bytes);
+
+        const std::array<uint64_t, 6> check_rows = {
+            0u, 1u, static_cast<uint64_t>(plan.rows_per_slice - 1u),
+            static_cast<uint64_t>(plan.rows_per_slice),
+            static_cast<uint64_t>(plan.rows_per_slice + 1u),
+            static_cast<uint64_t>(total_rows - 1u),
+        };
+        for (uint64_t r : check_rows) {
+            const uint32_t sl = static_cast<uint32_t>(r >> plan.row_shift);
+            const uint64_t loc = r & plan.row_mask;
+            SEPPIA_TEST_CHECK(sl < static_cast<uint32_t>(plan.slice_count));
+            SEPPIA_TEST_EQ(static_cast<uint64_t>(sl) * plan.rows_per_slice + loc, r);
+        }
+    }
+
+    for (weights::Storage k_st : {weights::Storage::q4_k, weights::Storage::iq4_xs}) {
+        const auto rb = weights::storage_bytes(k_st, 256);
+        SEPPIA_TEST_CHECK(rb.has_value());
+        const models::UvaSlicePlan plan = models::plan_uva_slices(2000u, *rb, (*rb) * 512u);
+        SEPPIA_TEST_CHECK(plan.valid);
+        SEPPIA_TEST_EQ(plan.slice_count, std::size_t{4});
+        SEPPIA_TEST_EQ(plan.rows_per_slice, std::size_t{512});
+    }
+
+    const models::UvaSlicePlan single = models::plan_uva_slices(100u, 256u, std::size_t{1} << 20);
+    SEPPIA_TEST_CHECK(single.valid);
+    SEPPIA_TEST_EQ(single.slice_count, std::size_t{1});
+    SEPPIA_TEST_EQ(single.slice_bytes[0], std::size_t{25600});
+
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    const models::UvaSlicePlan large_10g =
+        models::plan_uva_slices(std::size_t{40} << 20, 256u, 2u * k_gib);
+    SEPPIA_TEST_CHECK(large_10g.valid);
+    SEPPIA_TEST_CHECK(large_10g.slice_count >= 5u &&
+                      large_10g.slice_count <= models::k_max_uva_slices);
+
+    SEPPIA_TEST_CHECK(!models::plan_uva_slices(0u, 256u, 4096u).valid);
+    SEPPIA_TEST_CHECK(!models::plan_uva_slices(100u, 0u, 4096u).valid);
+    SEPPIA_TEST_CHECK(!models::plan_uva_slices(100u, 256u, 128u).valid);
+    SEPPIA_TEST_CHECK(!models::plan_uva_slices(100000u, 256u, 256u).valid);
+    SEPPIA_TEST_CHECK(
+        !models::plan_uva_slices(std::numeric_limits<std::size_t>::max(), 256u, 2u * k_gib).valid);
+}
+
+void test_dedup_row_ids_u64_matrix() {
+    std::vector<uint64_t> empty_in;
+    std::vector<uint64_t> empty_uniq;
+    std::vector<uint16_t> empty_inv;
+    SEPPIA_TEST_EQ(models::dedup_row_ids_u64(empty_in, empty_uniq, empty_inv), std::size_t{0});
+
+    ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
+    const q4::PleParams pp = q4::PleParams::from_config(cfg);
+    const std::array<int32_t, 8> tree_tokens = {
+        42, pp.eos_token_id, pp.eos_token_id, 100, 100, pp.eos_token_id, 200, 100};
+    const std::array<int8_t, 8> tree_parents = {-1, 0, 0, 1, 2, 0, 3, 2};
+    const std::array<int32_t, 2> prev = {7, 9};
+    const std::size_t n_rows = tree_tokens.size() * static_cast<std::size_t>(pp.n_heads);
+    std::vector<int32_t> hashed(n_rows, 0);
+    q4::hash_tokens(pp, tree_tokens, prev, hashed, tree_parents);
+
+    std::vector<uint64_t> in_u64(n_rows);
+    for (std::size_t i = 0; i < n_rows; ++i) {
+        in_u64[i] = static_cast<uint64_t>(hashed[i]);
+    }
+    std::vector<uint64_t> uniq(n_rows, 0u);
+    std::vector<uint16_t> inv(n_rows, 0u);
+    const std::size_t u = models::dedup_row_ids_u64(in_u64, uniq, inv);
+    SEPPIA_TEST_CHECK(u > 0u && u < n_rows);
+    for (std::size_t i = 0; i < n_rows; ++i) {
+        SEPPIA_TEST_CHECK(inv[i] < u);
+        SEPPIA_TEST_EQ(uniq[inv[i]], in_u64[i]);
+    }
+
+    for (std::size_t worst_n : {std::size_t{128}, std::size_t{512}, std::size_t{1024},
+                                std::size_t{1200}}) {
+        std::vector<uint64_t> all_distinct(worst_n);
+        for (std::size_t i = 0; i < worst_n; ++i) {
+            all_distinct[i] = static_cast<uint64_t>(i) * 1000003u + 17u;
+        }
+        std::vector<uint64_t> out_u(worst_n, 0u);
+        std::vector<uint16_t> out_inv(worst_n, 0u);
+        const std::size_t got_u = models::dedup_row_ids_u64(all_distinct, out_u, out_inv);
+        SEPPIA_TEST_EQ(got_u, worst_n);
+        for (std::size_t i = 0; i < worst_n; ++i) {
+            SEPPIA_TEST_EQ(out_inv[i], static_cast<uint16_t>(i));
+            SEPPIA_TEST_EQ(out_u[out_inv[i]], all_distinct[i]);
+        }
+    }
+
+    std::vector<uint64_t> short_uniq(1);
+    std::vector<uint16_t> short_inv(1);
+    SEPPIA_TEST_EQ(models::dedup_row_ids_u64(in_u64, short_uniq, inv), std::size_t{0});
+    SEPPIA_TEST_EQ(models::dedup_row_ids_u64(in_u64, uniq, short_inv), std::size_t{0});
+}
+
+void test_ple_mmap_fallback_note_and_ring_policy() {
+    gpu::Facts discrete{};
+    discrete.is_unified_memory = false;
+    gpu::Facts uma{};
+    uma.is_unified_memory = true;
+
+    SEPPIA_TEST_CHECK(q4::should_note_ple_mmap_fallback(
+        PleIoPreference::auto_pick, PleIoPreference::mmap, discrete));
+    SEPPIA_TEST_CHECK(!q4::should_note_ple_mmap_fallback(
+        PleIoPreference::auto_pick, PleIoPreference::mmap, uma));
+    SEPPIA_TEST_CHECK(!q4::should_note_ple_mmap_fallback(
+        PleIoPreference::mmap, PleIoPreference::mmap, discrete));
+    SEPPIA_TEST_CHECK(!q4::should_note_ple_mmap_fallback(
+        PleIoPreference::auto_pick, PleIoPreference::ram, discrete));
+    SEPPIA_TEST_CHECK(!q4::should_note_ple_mmap_fallback(
+        PleIoPreference::auto_pick, PleIoPreference::direct, discrete));
+
+    SEPPIA_TEST_CHECK(!q4::needs_ple_staging_ring(false, false, 16384));
+    SEPPIA_TEST_CHECK(!q4::needs_ple_staging_ring(true, true, 128));
+    SEPPIA_TEST_CHECK(!q4::needs_ple_staging_ring(true, true, q4::k_ple_async_min_tokens - 1));
+    SEPPIA_TEST_CHECK(q4::needs_ple_staging_ring(true, true, q4::k_ple_async_min_tokens));
+    SEPPIA_TEST_CHECK(q4::needs_ple_staging_ring(true, false, 1));
+}
+
+void test_ple_staging_ring_state_machine_and_cancel_drain() {
+    q4::PleStagingRing ring;
+    SEPPIA_TEST_EQ(ring.active_slot(), 0);
+    SEPPIA_TEST_EQ(ring.next_slot(), 1);
+    SEPPIA_TEST_EQ(ring.acquire_prefetch_slot(), 0);
+    SEPPIA_TEST_EQ(ring.acquire_prefetch_slot(), 1);
+    SEPPIA_TEST_EQ(ring.acquire_prefetch_slot(), 0);
+
+    ring.mark_tree_spec_d2h_queued(1);
+    SEPPIA_TEST_CHECK(ring.has_tree_spec_d2h_pending(1));
+    SEPPIA_TEST_CHECK(!ring.has_tree_spec_d2h_pending(0));
+    ring.mark_tree_spec_d2h_ready(1);
+    SEPPIA_TEST_CHECK(!ring.has_tree_spec_d2h_pending(1));
+
+    ring.mark_host_in_flight(1);
+    ring.activate_slot(1, 8, 73, true);
+    SEPPIA_TEST_EQ(ring.active_slot(), 1);
+    SEPPIA_TEST_EQ(ring.next_slot(), 0);
+    SEPPIA_TEST_CHECK(ring.is_host_in_flight(1));
+    SEPPIA_TEST_EQ(ring.slot(1).staged_tree_rows, 8);
+    SEPPIA_TEST_EQ(ring.slot(1).staged_unique_rows, 73);
+    SEPPIA_TEST_CHECK(ring.slot(1).staged_deduped);
+
+    ring.mark_dev_in_use(1);
+    ring.mark_tree_spec_d2h_queued(0);
+    std::array<int, 2> drained_counts{0, 0};
+    ring.drain_all([&](int s, const q4::PleStagingSlotState& st) {
+        if (s == 0) {
+            SEPPIA_TEST_CHECK(st.tree_spec_d2h_pending);
+        } else {
+            SEPPIA_TEST_CHECK(st.host_in_flight && st.dev_in_use);
+        }
+        drained_counts[static_cast<std::size_t>(s)] += 1;
+    });
+    SEPPIA_TEST_EQ(drained_counts[0], 1);
+    SEPPIA_TEST_EQ(drained_counts[1], 1);
+    SEPPIA_TEST_EQ(ring.active_slot(), 0);
+    SEPPIA_TEST_EQ(ring.acquire_prefetch_slot(), 0);
+    SEPPIA_TEST_CHECK(!ring.is_host_in_flight(1));
+    SEPPIA_TEST_CHECK(!ring.is_dev_in_use(1));
+    SEPPIA_TEST_CHECK(!ring.has_tree_spec_d2h_pending(0));
+}
+
+void test_host_table_sliced_adopt_and_direct_release_tsan() {
+    test::TempDir tmp("seppia_qwen4_ple_sliced_direct");
+    constexpr int k_head_dim = 128;
+    constexpr int k_rows = 300;
+    const std::size_t row_bytes = static_cast<std::size_t>(k_head_dim) * sizeof(uint16_t);
+    std::vector<std::byte> payload(row_bytes * static_cast<std::size_t>(k_rows));
+    for (std::size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<std::byte>((i * 53u + 19u) & 0xFFu);
+    }
+    const std::filesystem::path st_path = tmp.child("ple_sliced.safetensors");
+    const std::vector<safetensors::WriteTensor> st = {
+        {"model.language_model.layers.0.ple.ple_embedding.ngram_embedding.weight",
+         weights::Storage::bf16, {k_rows, k_head_dim}, payload},
+    };
+    safetensors::write_file(st_path, st);
+
+    q4::PleParams pp{};
+    pp.layer_idx = 0;
+    pp.ngram_size = 3;
+    pp.heads_per_ngram = 4;
+    pp.n_heads = 8;
+    pp.embed_dim = 8 * k_head_dim;
+    pp.head_dim = k_head_dim;
+    pp.conv_k = 4;
+    pp.total_rows = k_rows;
+
+    const checkpoint::Bundle bundle(st_path);
+    q4::PleHostTable mmap_tbl;
+    q4::PleHostTable sliced_tbl;
+    q4::PleHostTable dir_tbl;
+    SEPPIA_TEST_CHECK(mmap_tbl.load_from_bundle(pp, bundle, false));
+    SEPPIA_TEST_CHECK(sliced_tbl.load_from_bundle(pp, bundle, false));
+    SEPPIA_TEST_CHECK(dir_tbl.load_from_bundle(pp, bundle, false));
+
+    const models::UvaSlicePlan plan = models::plan_uva_slices(k_rows, row_bytes, 16384u);
+    SEPPIA_TEST_CHECK(plan.valid && plan.slice_count >= 5u);
+    std::vector<std::vector<std::byte>> slice_backing(plan.slice_count);
+    std::array<std::byte*, models::k_max_uva_slices> slice_dsts{};
+    std::array<uint64_t, models::k_max_uva_slices> slice_rows{};
+    std::array<models::HostTable::ExternalSlice, models::k_max_uva_slices> ext_slices{};
+    for (std::size_t s = 0; s < plan.slice_count; ++s) {
+        slice_backing[s].resize(plan.slice_bytes[s]);
+        slice_dsts[s] = slice_backing[s].data();
+        slice_rows[s] = static_cast<uint64_t>(plan.slice_rows[s]);
+        ext_slices[s] = models::HostTable::ExternalSlice{slice_backing[s].data(), slice_rows[s]};
+    }
+    sliced_tbl.host_table().copy_all_shards_to_slices(
+        std::span<std::byte* const>(slice_dsts.data(), plan.slice_count),
+        std::span<const uint64_t>(slice_rows.data(), plan.slice_count));
+    sliced_tbl.host_table().adopt_external_slices(
+        std::span<const models::HostTable::ExternalSlice>(ext_slices.data(), plan.slice_count));
+    SEPPIA_TEST_EQ(sliced_tbl.io_mode(), models::HostTableIoMode::ram);
+
+    const bool direct_ok = dir_tbl.enable_direct_io(std::size_t{32} << 10);
+    if (direct_ok && dir_tbl.is_unbuffered_direct()) {
+        std::vector<std::byte> dummy(dir_tbl.total_bytes());
+        SEPPIA_TEST_THROWS(dir_tbl.copy_all_shards_to(dummy.data()), std::runtime_error);
+    }
+
+    constexpr int k_threads = 8;
+    std::barrier gate(k_threads);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        threads.emplace_back([&, t] {
+            try {
+                std::vector<uint64_t> ids(24);
+                std::vector<std::byte> ref(ids.size() * row_bytes);
+                std::vector<std::byte> got_sliced(ids.size() * row_bytes);
+                std::vector<std::byte> got_dir(ids.size() * row_bytes);
+                gate.arrive_and_wait();
+                for (int iter = 0; iter < 32; ++iter) {
+                    for (std::size_t i = 0; i < ids.size(); ++i) {
+                        ids[i] = static_cast<uint64_t>(
+                            (t * 29 + iter * 13 + static_cast<int>(i) * 11) % k_rows);
+                    }
+                    mmap_tbl.gather_rows_u64(ids, ref.data());
+                    sliced_tbl.gather_rows_u64(ids, got_sliced.data());
+                    dir_tbl.gather_rows_u64(ids, got_dir.data());
+                    if (std::memcmp(ref.data(), got_sliced.data(), ref.size()) != 0 ||
+                        std::memcmp(ref.data(), got_dir.data(), ref.size()) != 0) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (std::thread& th : threads) th.join();
+    SEPPIA_TEST_EQ(failures.load(), 0);
 }
 
 }  // namespace
@@ -612,5 +904,10 @@ int main() {
         test_ple_io_modes_cache_clamp_and_prefetch_tsan();
         test_host_table_cache_ssot_pure_mem_and_planner_parity();
         test_choose_ple_ring_bytes_and_probe_parity();
+        test_plan_uva_slices_matrix();
+        test_dedup_row_ids_u64_matrix();
+        test_ple_mmap_fallback_note_and_ring_policy();
+        test_ple_staging_ring_state_machine_and_cancel_drain();
+        test_host_table_sliced_adopt_and_direct_release_tsan();
     });
 }

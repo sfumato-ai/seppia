@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace seppia::cuda {
 
@@ -124,9 +125,52 @@ constexpr bool fits_pin_quota(std::size_t bytes, std::size_t pinned_bytes, std::
 
 }  // namespace detail
 
+class SlicedPinnedHost {
+  public:
+    static constexpr std::size_t k_max_slices = 16;
+    static constexpr std::size_t k_default_slice_bytes = std::size_t{2} << 30;
+
+    SlicedPinnedHost() noexcept = default;
+    ~SlicedPinnedHost() noexcept = default;
+
+    SlicedPinnedHost(const SlicedPinnedHost&) = delete;
+    SlicedPinnedHost& operator=(const SlicedPinnedHost&) = delete;
+    SlicedPinnedHost(SlicedPinnedHost&& other) noexcept = default;
+    SlicedPinnedHost& operator=(SlicedPinnedHost&& other) noexcept = default;
+
+    std::size_t slice_count() const noexcept { return slices_.size(); }
+    std::size_t total_bytes() const noexcept { return total_bytes_; }
+    std::size_t slice_bytes() const noexcept { return slice_bytes_; }
+    bool empty() const noexcept { return slices_.empty(); }
+    explicit operator bool() const noexcept { return !slices_.empty(); }
+
+    const PinnedHost& slice(std::size_t idx) const { return slices_.at(idx); }
+    PinnedHost& slice(std::size_t idx) { return slices_.at(idx); }
+    std::byte* slice_data(std::size_t idx) const { return slices_.at(idx).data(); }
+    void* slice_device_ptr(std::size_t idx) const { return slices_.at(idx).device_ptr(); }
+    void reset() noexcept {
+        slices_.clear();
+        total_bytes_ = 0;
+        slice_bytes_ = 0;
+    }
+
+  private:
+    friend std::optional<SlicedPinnedHost> try_pin_sliced(std::size_t, std::size_t, std::size_t,
+                                                          std::string*, const char*);
+
+    std::vector<PinnedHost> slices_;
+    std::size_t total_bytes_ = 0;
+    std::size_t slice_bytes_ = 0;
+};
+
 std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes = 0,
                                   std::string* error_out = nullptr,
                                   const char* perf_key = "host_pin_pageable");
+std::optional<SlicedPinnedHost> try_pin_sliced(
+    std::size_t total_bytes, std::size_t slice_bytes = SlicedPinnedHost::k_default_slice_bytes,
+    std::size_t headroom_bytes = 0, std::string* error_out = nullptr,
+    const char* perf_key = "host_pin_pageable");
 std::optional<MappedHost> try_map(std::size_t bytes, std::size_t headroom_bytes = 0);
+std::size_t available_ram_above_floor(std::size_t floor_bytes = 0) noexcept;
 
 }  // namespace seppia::cuda

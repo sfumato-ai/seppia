@@ -1346,6 +1346,10 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     auto probe = build_footprint_probe_input(resolved, out.detected, wants_drafter);
     probe.facts = out.facts;
     probe.supports_nvfp4_gemm = primary.supports_nvfp4_gemm;
+    probe.host = hardware.host;
+    if (resolved.options.vram_budget_bytes > 0) {
+        probe.vram_budget_bytes = resolved.options.vram_budget_bytes;
+    }
     const auto vision = models::resolve_vision(out.detected.family, probe);
     if (!vision.path) {
         if (options.overrides.vision_mode && *options.overrides.vision_mode != gpu::VisionMode::off) {

@@ -886,6 +886,47 @@ struct PlannerState {
         return checked::round_up(bytes, host.page_bytes);
     }
 
+    struct AdjustedExperts {
+        ExpertPlacement placement{};
+        std::size_t promoted_layers = 0;
+        bool ok = false;
+    };
+
+    AdjustedExperts fit_spilled_experts_with_pin_reserve(const ExpertPlacement& base_placement,
+                                                         bool use_peers,
+                                                         std::size_t promoted_layers,
+                                                         std::size_t reserved_pin_bytes) const {
+        if (base_placement.uses_tier) {
+            ExpertPlacement adj = place_experts(
+                observed, devices, host, footprint, request, base_placement.mode,
+                base_placement.backing, use_peers, promoted_layers, reserved_pin_bytes);
+            const bool valid = adj.is_valid;
+            return {std::move(adj), promoted_layers, valid};
+        }
+        const std::size_t n_layers = footprint.moe_layers.size();
+        if (promoted_layers + 1 >= n_layers) return {};
+        std::size_t lo = promoted_layers + 1;
+        std::size_t hi = n_layers - 1;
+        std::optional<std::size_t> best_promoted;
+        ExpertPlacement best_layout{};
+        while (lo <= hi) {
+            const std::size_t mid = lo + (hi - lo) / 2;
+            ExpertPlacement cand = place_experts(
+                observed, devices, host, footprint, request, base_placement.mode,
+                base_placement.backing, use_peers, mid, reserved_pin_bytes);
+            if (cand.is_valid) {
+                best_promoted = mid;
+                best_layout = std::move(cand);
+                if (mid == lo) break;
+                hi = mid - 1;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        if (!best_promoted) return {};
+        return {std::move(best_layout), *best_promoted, true};
+    }
+
     std::size_t non_expert_pin_bytes(const PolicyVariant& policy,
                                      bool uses_kv_resident = false) const {
         const std::size_t ple_pin_bytes =
@@ -1054,9 +1095,15 @@ struct PlannerState {
             .static_prefix_slots = placement.is_elastic ? 0 : prefix_slots,
         };
         choice.id.extension = checked::narrow<uint64_t>(prefix_slots);
+        const bool has_pinned_host_table =
+            footprint.aux_mmap_bytes > 0 && policy.ple_io == PleIoPreference::ram;
+        const bool downgraded_host_table_mmap =
+            footprint.aux_mmap_bytes > 0 && request.ple_io == PleIoPreference::auto_pick &&
+            policy.ple_io == PleIoPreference::mmap;
         choice.preference = {ctx_tokens,
                              add(mul(format_rank, kv::k_format_count), policy.profile_order), 0,
-                             policy.dispatch_order, {}, uses_kv_resident};
+                             policy.dispatch_order, {}, uses_kv_resident, has_pinned_host_table,
+                             downgraded_host_table_mmap};
 
         auto& prepare_costs = choice.prepare;
         charge_host(prepare_costs, Phase::load, pinned_aux_bytes, true);
@@ -1303,6 +1350,18 @@ struct PlannerState {
         const bool is_coupled_hybrid = placement.mode == SpillMode::hybrid &&
                                        !placement.is_elastic &&
                                        footprint.measure_hybrid_stage_bytes != nullptr;
+        const bool cand_has_host_table =
+            footprint.aux_mmap_bytes > 0 && variant.ple_io == PleIoPreference::ram;
+        const auto loses_dispatch = [&](const Preference& winner_pref) noexcept {
+            if (cand_has_host_table != winner_pref.has_pinned_host_table) {
+                return !cand_has_host_table;
+            }
+            return variant.dispatch_order > winner_pref.dispatch_order;
+        };
+        const auto ties_dispatch = [&](const Preference& winner_pref) noexcept {
+            return cand_has_host_table == winner_pref.has_pinned_host_table &&
+                   variant.dispatch_order == winner_pref.dispatch_order;
+        };
 
         for (std::size_t format_rank = 0; format_rank < formats.size(); ++format_rank) {
             const kv::Format format = formats[format_rank];
@@ -1371,8 +1430,8 @@ struct PlannerState {
                                (profile_order > winner_pref.profile_order ||
                                 (profile_order == winner_pref.profile_order &&
                                  !request.pool_limits &&
-                                 (variant.dispatch_order > winner_pref.dispatch_order ||
-                                  (variant.dispatch_order == winner_pref.dispatch_order &&
+                                 (loses_dispatch(winner_pref) ||
+                                  (ties_dispatch(winner_pref) &&
                                    best.selected.capacity.is_fully_resident &&
                                    !best.selected.preference.uses_kv_resident)))))));
                         if (!skip_full) {
@@ -1458,11 +1517,10 @@ struct PlannerState {
                     add(placement.fixed.host_bytes, placement.fixed.pinned_stage_bytes);
                 if (reserved_pin_bytes > 0 && reserved_pin_bytes <= pin_free_bytes &&
                     base_expert_pin_bytes > pin_free_bytes - reserved_pin_bytes) {
-                    ExpertPlacement adj = place_experts(
-                        observed, devices, host, footprint, request, placement.mode,
-                        placement.backing, use_peers, promoted_layers, reserved_pin_bytes);
-                    if (!adj.is_valid) continue;
-                    adjusted_res_placement = std::move(adj);
+                    AdjustedExperts adj = fit_spilled_experts_with_pin_reserve(
+                        placement, use_peers, promoted_layers, reserved_pin_bytes);
+                    if (!adj.ok) continue;
+                    adjusted_res_placement = std::move(adj.placement);
                     adjusted_res_schedule.emplace(adjusted_res_placement->cache_layers);
                     res_placement_ptr = &*adjusted_res_placement;
                     res_schedule_ptr = &*adjusted_res_schedule;
@@ -1524,8 +1582,8 @@ struct PlannerState {
                  (*res_fitted_ctx == best.fitted_ctx_tokens &&
                   (profile_order > winner_pref.profile_order ||
                    (profile_order == winner_pref.profile_order && !request.pool_limits &&
-                    (variant.dispatch_order > winner_pref.dispatch_order ||
-                     (variant.dispatch_order == winner_pref.dispatch_order &&
+                    (loses_dispatch(winner_pref) ||
+                     (ties_dispatch(winner_pref) &&
                       best.selected.capacity.is_fully_resident &&
                       !best.selected.preference.uses_kv_resident))))))) {
                 continue;
@@ -1736,17 +1794,15 @@ struct PlannerState {
                 const std::size_t reserved_pin_bytes = non_expert_pin_bytes(policy);
                 const std::size_t base_expert_pin_bytes =
                     add(base_placement.fixed.host_bytes, base_placement.fixed.pinned_stage_bytes);
-                if (base_placement.uses_tier &&
-                    base_placement.backing == ExpertBacking::pinned_ram &&
+                if (base_placement.backing == ExpertBacking::pinned_ram &&
                     reserved_pin_bytes > 0 && reserved_pin_bytes <= pin_free_bytes &&
                     base_expert_pin_bytes > pin_free_bytes - reserved_pin_bytes) {
-                    const ExpertPlacement adjusted = place_experts(
-                        observed, devices, host, footprint, request, base_placement.mode,
-                        base_placement.backing, use_peers, promoted_layers, reserved_pin_bytes);
-                    if (!adjusted.is_valid) return;
-                    const CacheSchedule adjusted_schedule(adjusted.cache_layers);
-                    search_formats(policy, adjusted, adjusted_schedule, formats, target, use_peers,
-                                   promoted_layers);
+                    const AdjustedExperts adjusted = fit_spilled_experts_with_pin_reserve(
+                        base_placement, use_peers, promoted_layers, reserved_pin_bytes);
+                    if (!adjusted.ok) return;
+                    const CacheSchedule adjusted_schedule(adjusted.placement.cache_layers);
+                    search_formats(policy, adjusted.placement, adjusted_schedule, formats, target,
+                                   use_peers, adjusted.promoted_layers);
                 } else {
                     search_formats(policy, base_placement, base_schedule, formats, target,
                                    use_peers, promoted_layers);

@@ -712,7 +712,10 @@ void check_budgets(const gpu::ModelFootprint& fp, const gpu::DeviceSnapshot& dev
         const std::size_t exact =
             alloc.static_weights_bytes + alloc.expert_vram_bytes + alloc.kv_reserved_bytes +
             alloc.scratch_and_graph_bytes +
-            (dev.is_unified_memory ? vram::pin_charge(fp.aux_mmap_bytes, host.page_bytes) : 0u);
+            (dev.is_unified_memory
+                 ? (vram::pin_charge(fp.aux_mmap_bytes, host.page_bytes) +
+                    vram::pin_charge(fp.aux_pinned_ram_bytes, host.page_bytes))
+                 : 0u);
         for (const std::size_t bytes : {exact - 1u, exact, exact + 1u}) {
             tight.cuda_free_bytes = bytes;
             const auto planned = gpu::plan_memory(std::span{&tight, 1u}, host, fp, fit);

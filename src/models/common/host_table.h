@@ -16,6 +16,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -34,8 +35,49 @@ struct HostTableCacheStats {
     uint64_t disk_reads = 0;
 };
 
+inline constexpr std::size_t k_max_uva_slices = 16;
+inline constexpr std::size_t k_default_uva_slice_bytes = std::size_t{2} << 30;
+
+struct UvaSlicePlan {
+    std::size_t total_rows = 0;
+    std::size_t row_bytes = 0;
+    std::size_t rows_per_slice = 0;
+    uint32_t row_shift = 0;
+    uint64_t row_mask = 0;
+    std::size_t slice_count = 0;
+    std::array<std::size_t, k_max_uva_slices> slice_rows{};
+    std::array<std::size_t, k_max_uva_slices> slice_bytes{};
+    bool valid = false;
+
+    constexpr std::size_t total_bytes() const noexcept {
+        return valid ? total_rows * row_bytes : 0;
+    }
+};
+static_assert(std::is_trivially_copyable_v<UvaSlicePlan>);
+static_assert(!std::is_polymorphic_v<UvaSlicePlan>);
+
+struct HostTableUvaView {
+    std::array<const void*, k_max_uva_slices> slice_ptrs{};
+    uint32_t slice_count = 0;
+    uint32_t row_shift = 0;
+    uint64_t row_mask = 0;
+    uint64_t total_rows = 0;
+
+    constexpr bool active() const noexcept {
+        return slice_count > 0 && slice_count <= k_max_uva_slices && slice_ptrs[0] != nullptr;
+    }
+};
+static_assert(std::is_trivially_copyable_v<HostTableUvaView>);
+static_assert(!std::is_polymorphic_v<HostTableUvaView>);
+
+UvaSlicePlan plan_uva_slices(std::size_t total_rows, std::size_t row_bytes,
+                             std::size_t max_slice_bytes = k_default_uva_slice_bytes) noexcept;
+std::size_t dedup_row_ids_u64(std::span<const uint64_t> row_ids, std::span<uint64_t> unique_out,
+                              std::span<uint16_t> inverse_out) noexcept;
+
 std::size_t host_table_ram_headroom_bytes(const os::HostMemInfo& mem) noexcept;
-HostTableIoMode select_host_table_io_mode(std::size_t table_bytes) noexcept;
+HostTableIoMode select_host_table_io_mode(
+    std::size_t table_bytes, std::optional<std::size_t> avail_ram_bytes = std::nullopt) noexcept;
 std::size_t select_host_table_cache_bytes(std::size_t table_bytes,
                                           std::optional<std::size_t> requested,
                                           const os::HostMemInfo& mem,
@@ -44,7 +86,8 @@ std::size_t select_host_table_cache_bytes(std::size_t table_bytes,
 std::size_t select_host_table_cache_bytes(std::size_t table_bytes,
                                           std::optional<std::size_t> requested,
                                           const char* clamp_note_key = "host_table_cache_clamped",
-                                          const char* label = "host_table");
+                                          const char* label = "host_table",
+                                          std::optional<std::size_t> avail_ram_bytes = std::nullopt);
 
 class HostTable {
   public:
@@ -73,8 +116,16 @@ class HostTable {
         return static_cast<std::size_t>(total_rows_) * row_bytes_;
     }
 
+    struct ExternalSlice {
+        const std::byte* data = nullptr;
+        uint64_t row_count = 0;
+    };
+
     void copy_all_shards_to(std::byte* dst);
+    void copy_all_shards_to_slices(std::span<std::byte* const> dst_slices,
+                                   std::span<const uint64_t> slice_row_counts);
     void adopt_external_contiguous(const std::byte* data) noexcept;
+    void adopt_external_slices(std::span<const ExternalSlice> slices) noexcept;
     bool enable_direct_io(std::size_t cache_bytes = 0,
                           const char* alloc_fail_note = "host_table_cache_alloc_failed") noexcept;
     bool has_ram_cache() const noexcept;
@@ -82,7 +133,8 @@ class HostTable {
     std::size_t ram_cache_slots() const noexcept;
     HostTableCacheStats cache_stats() const noexcept;
 
-    void start_prefault(std::optional<bool> override_flag = std::nullopt);
+    void start_prefault(std::optional<bool> override_flag = std::nullopt,
+                        std::optional<std::size_t> avail_ram_bytes = std::nullopt);
     bool prefault_done() const noexcept { return prefaulter_.finished(); }
     std::size_t prefaulted_bytes() const noexcept { return prefaulter_.prefaulted_bytes(); }
     void stop_prefault() noexcept { prefaulter_.stop(); }

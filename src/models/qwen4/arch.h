@@ -6,6 +6,7 @@
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
+#include "seppia/types.h"
 #include "seppia/weights.h"
 
 #include <algorithm>
@@ -75,6 +76,20 @@ inline constexpr std::size_t k_ple_ring_floor_bytes = std::size_t{8} << 20;
 inline constexpr std::size_t k_ple_ring_default_cap_bytes = std::size_t{32} << 20;
 inline constexpr std::size_t k_ple_ring_max_cap_bytes = std::size_t{128} << 20;
 inline constexpr std::size_t k_ple_ring_align_bytes = 256;
+inline constexpr int k_ple_async_min_tokens = 256;
+inline constexpr std::size_t k_qwen4_base_pinned_ram_bytes = std::size_t{64} << 20;
+
+constexpr bool needs_ple_staging_ring(bool has_ple, bool ple_uva_active,
+                                      int prefill_chunk_tokens) noexcept {
+    return has_ple && (!ple_uva_active || prefill_chunk_tokens >= k_ple_async_min_tokens);
+}
+
+constexpr bool should_note_ple_mmap_fallback(PleIoPreference requested_io,
+                                             PleIoPreference resolved_io,
+                                             const gpu::Facts& facts) noexcept {
+    return !facts.is_unified_memory && requested_io == PleIoPreference::auto_pick &&
+           resolved_io == PleIoPreference::mmap;
+}
 
 struct PleRingBudget {
     int chunk_tokens = 0;
@@ -427,6 +442,7 @@ struct StepGraphKey {
     StepKind mode = StepKind::linear_decode;
     uint8_t flags = 0;
     uint8_t bucket_slots = 1;
+    uint8_t ple_active_slot = 0;
 
     constexpr bool paged() const noexcept { return (flags & k_step_flag_paged) != 0u; }
     constexpr bool uses_solo_stash(kv::Format format, int full_layers) const noexcept {

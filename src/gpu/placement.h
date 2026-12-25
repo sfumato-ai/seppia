@@ -54,6 +54,8 @@ struct Preference {
     std::size_t dispatch_order = 0;
     std::array<int, 7> protected_work{};
     bool uses_kv_resident = false;
+    bool has_pinned_host_table = false;
+    bool downgraded_host_table_mmap = false;
 };
 
 struct Capacity {

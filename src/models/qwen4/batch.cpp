@@ -44,7 +44,7 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
             if (slots == 1 && state_->max_slots > 1) prepare_decode(*this, 1, fast, taps, 1);
             for (int rows : verify_row_buckets) {
                 if (rows <= slots || rows > slots * k_max_decode_m ||
-                    pick_step_row_bucket(rows, cfg_.facts.vram_bytes) > state_->batch_logits_rows) {
+                    pick_step_row_bucket(rows, effective_vram_bytes()) > state_->batch_logits_rows) {
                     continue;
                 }
                 const bool tree = trees && slots >= 2 && slots <= kernels::k_max_batch_tree_slots &&
@@ -52,7 +52,7 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                 prepare_verify(*this, slots, rows, fast, taps, tree);
             }
         }
-        if (!state_->has_ple || weights_->ple_uva_dev_ptr != nullptr) {
+        if (!state_->has_ple || weights_->ple_uva.active()) {
             for (int rows : k_step_row_buckets) {
                 if (rows > k_short_prefill_tokens || rows > state_->batch_logits_rows ||
                     rows >= state_->max_ctx) break;
@@ -157,7 +157,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     sync_pending_draft_prompt();
 
     Stream stream = stream_.get();
-    const bool use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
+    const bool use_uva_ple = state_->has_ple && weights_->ple_uva.active();
     const bool is_solo_linear_t1 =
         (!state_->kv_resident.is_active() && req.active_slots == 1 && !req.is_spec_verify() &&
          !req.slots.empty() && !req.sampling.empty() && req.slots[0].slot_id == 0 &&
@@ -196,7 +196,6 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
             state_->ple_prefetch.drain();
             stage_ple_from_slot(0, 0, tok_arr);
             state_->ple_ready_event[0].wait(stream);
-            state_->ple_active_slot = 0;
         }
 
         BatchRequest effective_req = req;
@@ -214,16 +213,14 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         const bool sparse_qsa = wants_sparse_qsa(slot0.seq_tokens + 1);
         const StepGraphKey key{1, head_kind, StepKind::linear_decode,
                                current_step_flags(paged, sparse_qsa, false), 1};
-        const bool allow_graph =
-            effective_req.allow_graph &&
-            (!state_->has_ple || use_uva_ple || state_->ple_dev_raw[0].data() != nullptr);
+        const bool allow_graph = effective_req.allow_graph && allow_staged_ple_graph();
         if (graphs_enabled_ && !allow_graph) {
             perf::state().note("batch_graph_bypass",
                                !effective_req.allow_graph ? "disabled by request"
                                                           : "PLE staging buffer unavailable");
         }
         if (allow_graph && state_->has_ple && !use_uva_ple) {
-            SEPPIA_CHECK(state_->ple_active_slot == 0,
+            SEPPIA_CHECK(state_->ple_ring.active_slot() == 0,
                          "qwen4::step_batch: graphed staged PLE requires ple_active_slot == 0");
         }
         if (head_kind != StepHeadKind::pruned_argmax) {
@@ -233,7 +230,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         const model::GraphCaptureResult replay = run_step_graph(key, allow_graph, &effective_req);
         if (state_->has_ple && !use_uva_ple) {
             state_->ple_consumed_event[0].record(stream);
-            state_->ple_dev_in_use[0] = true;
+            state_->ple_ring.mark_dev_in_use(0);
         }
 
         BatchResult result{};
@@ -298,7 +295,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         req.verify_bucket_rows > 0
             ? req.verify_bucket_rows
             : std::max({req.total_rows, req.active_slots, req.bucket_slots, 1});
-    const uint8_t bucket_rows = pick_step_row_bucket(req_rows, cfg_.facts.vram_bytes);
+    const uint8_t bucket_rows = pick_step_row_bucket(req_rows, effective_vram_bytes());
     const int exec_rows = static_cast<int>(bucket_rows);
     const int capture_slots = std::min(
         exec_rows, models::pick_slot_bucket(std::max(1, req.active_slots), state_->max_slots));
@@ -546,20 +543,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
                     row_ids.data() + static_cast<std::size_t>(slot_input.offset_rows) * pp.n_heads,
                     static_cast<std::size_t>(slot_rows) * pp.n_heads));
         }
-        if (state_->ple_host_in_flight[0]) {
-            cuda::sync_stage(state_->ple_host_done[0]);
-            state_->ple_host_in_flight[0] = false;
-        }
-        weights_->ple_table.gather_rows_raw(row_ids, state_->ple_host_ring[0].data());
-        if (state_->ple_dev_in_use[0]) {
-            state_->ple_consumed_event[0].wait(stream);
-            state_->ple_dev_in_use[0] = false;
-        }
-        state_->ple_dev_raw[0].copy_from_host_async(
-            state_->ple_host_ring[0].data(), row_ids.size() * state_->ple_row_bytes, stream);
-        state_->ple_host_done[0].record(stream);
-        state_->ple_host_in_flight[0] = true;
-        state_->ple_active_slot = 0;
+        stage_ple_rows_deduped(0, row_ids, exec_rows, stream);
     }
 
     const bool supports_s8tc_q6k =
@@ -588,23 +572,21 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     }
     const StepGraphKey key{bucket_rows, head_kind, StepKind::batch_verify, step_flags,
                            static_cast<uint8_t>(capture_slots)};
-    const bool allow_graph =
-        effective_req.allow_graph &&
-        (!state_->has_ple || use_uva_ple || state_->ple_dev_raw[0].data() != nullptr);
+    const bool allow_graph = effective_req.allow_graph && allow_staged_ple_graph();
     if (graphs_enabled_ && !allow_graph) {
         perf::state().note("batch_graph_bypass",
                            !effective_req.allow_graph ? "disabled by request"
                                                       : "PLE staging buffer unavailable");
     }
     if (allow_graph && state_->has_ple && !use_uva_ple) {
-        SEPPIA_CHECK(state_->ple_active_slot == 0,
+        SEPPIA_CHECK(state_->ple_ring.active_slot() == 0,
                      "qwen4::step_batch: graphed staged PLE requires ple_active_slot == 0");
     }
 
     const model::GraphCaptureResult replay = run_step_graph(key, allow_graph, &effective_req);
     if (state_->has_ple && !use_uva_ple) {
         state_->ple_consumed_event[0].record(stream);
-        state_->ple_dev_in_use[0] = true;
+        state_->ple_ring.mark_dev_in_use(0);
     }
     if (overlap_ctx_proj && drafter_ != nullptr && state_->dev_batch_taps != nullptr) {
         drafter_->note_context_preprojected(state_->dev_batch_taps, exec_rows);

@@ -193,7 +193,8 @@ bool outranks(const Choice& left, const Choice& right) noexcept {
         const auto& pref = choice.preference;
         const auto& cap = choice.capacity;
         return std::tuple{pref.ctx_tokens, ~pref.profile_order, pref.protected_work,
-                          ~pref.working_set_order, ~pref.dispatch_order,
+                          ~pref.working_set_order, pref.has_pinned_host_table,
+                          ~pref.dispatch_order,
                           cap.is_fully_resident, cap.resident_experts, cap.min_cached_slots,
                           !pref.uses_kv_resident,
                           cap.active_slots, cap.checkpoint_slots};

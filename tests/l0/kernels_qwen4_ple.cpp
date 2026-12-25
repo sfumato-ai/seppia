@@ -1,7 +1,16 @@
+#include "core/admission.h"
+#include "core/capacity.h"
+#include "core/checkpoint.h"
 #include "core/convert.h"
 #include "core/memory.h"
+#include "core/safetensors.h"
+#include "core/stream.h"
 #include "kernels/common/slot_input.h"
+#include "kernels/common/tree_spec.h"
 #include "l0_common.h"
+#include "models/common/host_table.h"
+#include "models/common/host_table_uva.h"
+#include "models/qwen4/arch.h"
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/ple.h"
 #include "seppia/weights.h"
@@ -10,11 +19,13 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -146,7 +157,8 @@ std::vector<uint8_t> build_random_ple_table(weights::Storage st, int total_rows,
                     break;
                 case weights::Storage::bf16:
                     for (int i = 0; i < 32; ++i) {
-                        write_u16(bp + i * 2, seppia::f32_to_bf16(static_cast<float>(rng.normal())));
+                        write_u16(bp + i * 2,
+                                  seppia::f32_to_bf16(static_cast<float>(rng.normal())));
                     }
                     break;
                 case weights::Storage::fp8_e4m3:
@@ -189,7 +201,53 @@ std::vector<uint8_t> build_random_ple_table(weights::Storage st, int total_rows,
     return raw;
 }
 
+q4::PleParams make_test_ple_params(int head_dim) {
+    q4::PleParams pp{};
+    pp.layer_idx = 0;
+    pp.ngram_size = 3;
+    pp.heads_per_ngram = 4;
+    pp.n_heads = 8;
+    pp.embed_dim = pp.n_heads * head_dim;
+    pp.head_dim = head_dim;
+    pp.conv_k = 4;
+    pp.eos_token_id = 2;
+    pp.image_token_id = 3;
+    pp.multipliers[0] = 0x9E3779B97F4A7C15ULL | 1ULL;
+    pp.multipliers[1] = 0xBF58476D1CE4E5B9ULL | 1ULL;
+    pp.multipliers[2] = 0x94D049BB133111EBULL | 1ULL;
+    uint32_t offset = 0;
+    const std::array<uint32_t, 8> primes = {17, 19, 23, 29, 31, 37, 41, 43};
+    for (int h = 0; h < pp.n_heads; ++h) {
+        pp.head_offsets[static_cast<std::size_t>(h)] = offset;
+        pp.head_vocab_sizes[static_cast<std::size_t>(h)] = primes[static_cast<std::size_t>(h)];
+        offset += primes[static_cast<std::size_t>(h)];
+    }
+    pp.total_rows = offset;
+    return pp;
+}
+
+q4k::PleDeviceParams make_device_params(const q4::PleParams& pp, float fp8_scale = 0.75f) noexcept {
+    q4k::PleDeviceParams dp{};
+    for (int i = 0; i < q4::k_max_ple_ngram; ++i) {
+        dp.multipliers[i] = pp.multipliers[static_cast<std::size_t>(i)];
+    }
+    for (int h = 0; h < q4::k_max_ple_heads; ++h) {
+        dp.head_vocab_sizes[h] = pp.head_vocab_sizes[static_cast<std::size_t>(h)];
+        dp.head_offsets[h] = pp.head_offsets[static_cast<std::size_t>(h)];
+    }
+    dp.total_rows = pp.total_rows;
+    dp.ngram_size = pp.ngram_size;
+    dp.heads_per_ngram = pp.heads_per_ngram;
+    dp.n_heads = pp.n_heads;
+    dp.head_dim = pp.head_dim;
+    dp.eos_token_id = pp.eos_token_id;
+    dp.fallback_token_id = pp.image_token_id;
+    dp.fp8_scale = fp8_scale;
+    return dp;
+}
+
 void test_ple_uva_storage_matrix(Stream stream) {
+    VramScope vram_guard("ple_uva_storage_matrix");
     constexpr std::array<weights::Storage, 10> k_storages = {
         weights::Storage::f32,      weights::Storage::f16,  weights::Storage::bf16,
         weights::Storage::fp8_e4m3, weights::Storage::q4_0, weights::Storage::q4_1,
@@ -199,46 +257,10 @@ void test_ple_uva_storage_matrix(Stream stream) {
 
     Rng rng(440);
     for (int head_dim : {128, 64}) {
-        q4::PleParams pp{};
-        pp.layer_idx = 0;
-        pp.ngram_size = 3;
-        pp.heads_per_ngram = 4;
-        pp.n_heads = 8;
-        pp.embed_dim = pp.n_heads * head_dim;
-        pp.head_dim = head_dim;
-        pp.conv_k = 4;
-        pp.eos_token_id = 2;
-        pp.image_token_id = 3;
-        pp.multipliers[0] = 0x9E3779B97F4A7C15ULL | 1ULL;
-        pp.multipliers[1] = 0xBF58476D1CE4E5B9ULL | 1ULL;
-        pp.multipliers[2] = 0x94D049BB133111EBULL | 1ULL;
-        uint32_t offset = 0;
-        const std::array<uint32_t, 8> primes = {17, 19, 23, 29, 31, 37, 41, 43};
-        for (int h = 0; h < pp.n_heads; ++h) {
-            pp.head_offsets[static_cast<std::size_t>(h)] = offset;
-            pp.head_vocab_sizes[static_cast<std::size_t>(h)] = primes[static_cast<std::size_t>(h)];
-            offset += primes[static_cast<std::size_t>(h)];
-        }
-        pp.total_rows = offset;
+        const q4::PleParams pp = make_test_ple_params(head_dim);
+        const q4k::PleDeviceParams dp = make_device_params(pp, 0.75f);
 
-        q4k::PleDeviceParams dp{};
-        for (int i = 0; i < q4::k_max_ple_ngram; ++i) {
-            dp.multipliers[i] = pp.multipliers[static_cast<std::size_t>(i)];
-        }
-        for (int h = 0; h < q4::k_max_ple_heads; ++h) {
-            dp.head_vocab_sizes[h] = pp.head_vocab_sizes[static_cast<std::size_t>(h)];
-            dp.head_offsets[h] = pp.head_offsets[static_cast<std::size_t>(h)];
-        }
-        dp.total_rows = pp.total_rows;
-        dp.ngram_size = pp.ngram_size;
-        dp.heads_per_ngram = pp.heads_per_ngram;
-        dp.n_heads = pp.n_heads;
-        dp.head_dim = pp.head_dim;
-        dp.eos_token_id = pp.eos_token_id;
-        dp.fallback_token_id = pp.image_token_id;
-        dp.fp8_scale = 0.75f;
-
-        const std::vector<int32_t> tokens = {11, 27, 2, 42, -1, 99};
+        const std::vector<int32_t> tokens = {11, 27, 2, 42, -1, 99, 2, 42};
         const std::vector<int32_t> prev = {5, 8};
         std::vector<int32_t> cpu_rows(tokens.size() * static_cast<std::size_t>(pp.n_heads));
         q4::hash_tokens(pp, tokens, prev, cpu_rows);
@@ -268,40 +290,103 @@ void test_ple_uva_storage_matrix(Stream stream) {
         DeviceArray<int32_t> d_slot_prev(slot_prev);
         DeviceArray<kernels::SlotInput> d_slots{std::span<const kernels::SlotInput>(slot_inputs)};
 
+        std::vector<uint64_t> cpu_rows_u64(cpu_rows.size());
+        for (std::size_t i = 0; i < cpu_rows.size(); ++i) {
+            cpu_rows_u64[i] = static_cast<uint64_t>(cpu_rows[i]);
+        }
+        std::vector<uint64_t> uniq_rows(cpu_rows.size(), 0u);
+        std::vector<uint16_t> inv_rows(cpu_rows.size(), 0u);
+        const std::size_t unique_count =
+            models::dedup_row_ids_u64(cpu_rows_u64, uniq_rows, inv_rows);
+        SEPPIA_TEST_CHECK(unique_count > 0u && unique_count < cpu_rows.size());
+        DeviceArray<uint16_t> d_inv(inv_rows);
+
         for (weights::Storage st : k_storages) {
             SEPPIA_TEST_CHECK(q4k::supports_ple_uva_storage(st));
             const std::size_t row_bytes = q4::storage_row_bytes(st, head_dim);
-            SEPPIA_TEST_EQ(row_bytes, *weights::storage_bytes(st, static_cast<std::size_t>(head_dim)));
+            SEPPIA_TEST_EQ(row_bytes,
+                           *weights::storage_bytes(st, static_cast<std::size_t>(head_dim)));
 
             const std::vector<uint8_t> table =
                 build_random_ple_table(st, static_cast<int>(pp.total_rows), head_dim, rng);
             DeviceArray<uint8_t> d_table(table);
+            q4k::PleUvaView single_view{};
+            single_view.slice_ptrs[0] = d_table.get();
+            single_view.slice_count = 1;
+            single_view.total_rows = pp.total_rows;
+
+            const models::UvaSlicePlan plan = models::plan_uva_slices(
+                static_cast<std::size_t>(pp.total_rows), row_bytes, row_bytes * 64u);
+            SEPPIA_TEST_CHECK(plan.valid && plan.slice_count >= 4u);
+            std::vector<cuda::PinnedHost> pinned_slices;
+            pinned_slices.reserve(plan.slice_count);
+            q4k::PleUvaView sliced_view{};
+            sliced_view.slice_count = static_cast<uint32_t>(plan.slice_count);
+            sliced_view.row_shift = plan.row_shift;
+            sliced_view.row_mask = plan.row_mask;
+            sliced_view.total_rows = static_cast<uint64_t>(plan.total_rows);
+            std::size_t byte_off = 0;
+            for (std::size_t s = 0; s < plan.slice_count; ++s) {
+                const std::size_t sz = plan.slice_bytes[s];
+                auto pin = cuda::try_pin(sz);
+                SEPPIA_TEST_CHECK(pin.has_value() && pin->device_ptr() != nullptr);
+                std::memcpy(pin->data(), table.data() + byte_off, sz);
+                sliced_view.slice_ptrs[s] = pin->device_ptr();
+                pinned_slices.push_back(std::move(*pin));
+                byte_off += sz;
+            }
+            SEPPIA_TEST_EQ(byte_off, table.size());
 
             const int n_blocks = head_dim / 32;
             const std::size_t blk_bytes = row_bytes / static_cast<std::size_t>(n_blocks);
-
             const std::size_t solo_elems = tokens.size() * static_cast<std::size_t>(pp.embed_dim);
-            DeviceArray<uint16_t> d_out(solo_elems);
-            q4k::ple_uva_gather_dequant(st, d_table.get(), dp, d_tokens.get(), d_prev.get(),
-                                        nullptr, static_cast<int>(tokens.size()),
-                                        reinterpret_cast<__nv_bfloat16*>(d_out.get()),
+
+            DeviceArray<uint16_t> d_out_single(solo_elems);
+            DeviceArray<uint16_t> d_out_sliced(solo_elems);
+            DeviceArray<uint16_t> d_out_indexed(solo_elems);
+
+            q4k::ple_uva_gather_dequant(st, single_view, dp, d_tokens.get(), d_prev.get(), nullptr,
+                                        static_cast<int>(tokens.size()),
+                                        reinterpret_cast<__nv_bfloat16*>(d_out_single.get()),
                                         static_cast<cudaStream_t>(stream));
-            CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
-            const std::vector<uint16_t> got = d_out.download();
+            q4k::ple_uva_gather_dequant(st, sliced_view, dp, d_tokens.get(), d_prev.get(), nullptr,
+                                        static_cast<int>(tokens.size()),
+                                        reinterpret_cast<__nv_bfloat16*>(d_out_sliced.get()),
+                                        static_cast<cudaStream_t>(stream));
+
+            std::vector<uint8_t> raw_unique(unique_count * row_bytes, 0u);
+            for (std::size_t u = 0; u < unique_count; ++u) {
+                std::memcpy(raw_unique.data() + u * row_bytes,
+                            table.data() + uniq_rows[u] * row_bytes, row_bytes);
+            }
+            DeviceArray<uint8_t> d_raw_unique(raw_unique);
+            q4k::ple_gather_dequant_indexed(
+                st, d_raw_unique.get(), d_inv.get(), static_cast<int>(cpu_rows.size()), head_dim,
+                dp.fp8_scale, reinterpret_cast<__nv_bfloat16*>(d_out_indexed.get()),
+                static_cast<cudaStream_t>(stream));
+            cuda::sync_download(stream);
+
+            const std::vector<uint16_t> got_single = d_out_single.download();
+            const std::vector<uint16_t> got_sliced = d_out_sliced.download();
+            const std::vector<uint16_t> got_indexed = d_out_indexed.download();
+            SEPPIA_TEST_EQ(got_sliced, got_single);
+            SEPPIA_TEST_EQ(got_indexed, got_single);
 
             for (std::size_t t = 0; t < tokens.size(); ++t) {
                 for (int h = 0; h < pp.n_heads; ++h) {
                     const int32_t row = cpu_rows[t * static_cast<std::size_t>(pp.n_heads) + h];
-                    const uint8_t* row_ptr = table.data() + static_cast<std::size_t>(row) * row_bytes;
+                    const uint8_t* row_ptr =
+                        table.data() + static_cast<std::size_t>(row) * row_bytes;
                     for (int blk = 0; blk < n_blocks; ++blk) {
                         const uint8_t* bp = row_ptr + static_cast<std::size_t>(blk) * blk_bytes;
                         for (int off = 0; off < 32; ++off) {
                             const uint16_t exp = ref_dequant_elem_bf16(st, bp, off, dp.fp8_scale);
                             const std::size_t idx =
-                                (t * static_cast<std::size_t>(pp.n_heads) + static_cast<std::size_t>(h)) *
+                                (t * static_cast<std::size_t>(pp.n_heads) +
+                                 static_cast<std::size_t>(h)) *
                                     static_cast<std::size_t>(head_dim) +
                                 static_cast<std::size_t>(blk * 32 + off);
-                            SEPPIA_TEST_EQ(got[idx], exp);
+                            SEPPIA_TEST_EQ(got_single[idx], exp);
                         }
                     }
                 }
@@ -309,25 +394,37 @@ void test_ple_uva_storage_matrix(Stream stream) {
 
             const std::size_t slot_elems =
                 batch_tokens.size() * static_cast<std::size_t>(pp.embed_dim);
-            DeviceArray<uint16_t> d_slot_out(slot_elems);
+            DeviceArray<uint16_t> d_slot_single(slot_elems);
+            DeviceArray<uint16_t> d_slot_sliced(slot_elems);
             q4k::ple_uva_gather_dequant_slots(
-                st, d_table.get(), dp, d_batch_tokens.get(), d_slot_prev.get(), 4, d_slots.get(),
+                st, single_view, dp, d_batch_tokens.get(), d_slot_prev.get(), 4, d_slots.get(),
                 static_cast<int>(slot_inputs.size()), static_cast<int>(batch_tokens.size()),
-                reinterpret_cast<__nv_bfloat16*>(d_slot_out.get()),
+                reinterpret_cast<__nv_bfloat16*>(d_slot_single.get()),
                 static_cast<cudaStream_t>(stream));
-            CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
-            const std::vector<uint16_t> got_slots = d_slot_out.download();
+            q4k::ple_uva_gather_dequant_slots(
+                st, sliced_view, dp, d_batch_tokens.get(), d_slot_prev.get(), 4, d_slots.get(),
+                static_cast<int>(slot_inputs.size()), static_cast<int>(batch_tokens.size()),
+                reinterpret_cast<__nv_bfloat16*>(d_slot_sliced.get()),
+                static_cast<cudaStream_t>(stream));
+            cuda::sync_download(stream);
+
+            const std::vector<uint16_t> got_slots = d_slot_single.download();
+            const std::vector<uint16_t> got_slots_sliced = d_slot_sliced.download();
+            SEPPIA_TEST_EQ(got_slots_sliced, got_slots);
 
             for (std::size_t r = 0; r < batch_tokens.size(); ++r) {
                 for (int h = 0; h < pp.n_heads; ++h) {
-                    const int32_t row = slot_cpu_rows[r * static_cast<std::size_t>(pp.n_heads) + h];
-                    const uint8_t* row_ptr = table.data() + static_cast<std::size_t>(row) * row_bytes;
+                    const int32_t row =
+                        slot_cpu_rows[r * static_cast<std::size_t>(pp.n_heads) + h];
+                    const uint8_t* row_ptr =
+                        table.data() + static_cast<std::size_t>(row) * row_bytes;
                     for (int blk = 0; blk < n_blocks; ++blk) {
                         const uint8_t* bp = row_ptr + static_cast<std::size_t>(blk) * blk_bytes;
                         for (int off = 0; off < 32; ++off) {
                             const uint16_t exp = ref_dequant_elem_bf16(st, bp, off, dp.fp8_scale);
                             const std::size_t idx =
-                                (r * static_cast<std::size_t>(pp.n_heads) + static_cast<std::size_t>(h)) *
+                                (r * static_cast<std::size_t>(pp.n_heads) +
+                                 static_cast<std::size_t>(h)) *
                                     static_cast<std::size_t>(head_dim) +
                                 static_cast<std::size_t>(blk * 32 + off);
                             SEPPIA_TEST_EQ(got_slots[idx], exp);
@@ -339,6 +436,314 @@ void test_ple_uva_storage_matrix(Stream stream) {
     }
 }
 
+void test_host_table_uva_slices_and_direct_parity(Stream stream) {
+    VramScope vram_guard("host_table_uva_slices_and_direct_parity");
+    test::TempDir tmp("seppia_l0_ple_uva_direct");
+    constexpr int k_head_dim = 128;
+    const q4::PleParams pp = make_test_ple_params(k_head_dim);
+    const q4k::PleDeviceParams dp = make_device_params(pp, 1.0f);
+    Rng rng(901);
+
+    const std::vector<uint8_t> raw_u8 =
+        build_random_ple_table(weights::Storage::bf16, static_cast<int>(pp.total_rows),
+                               k_head_dim, rng);
+    std::vector<std::byte> payload(raw_u8.size());
+    std::memcpy(payload.data(), raw_u8.data(), raw_u8.size());
+
+    const std::filesystem::path st_path = tmp.child("ple_l0.safetensors");
+    const std::vector<safetensors::WriteTensor> st = {
+        {"model.language_model.layers.0.ple.ple_embedding.ngram_embedding.weight",
+         weights::Storage::bf16, {static_cast<int64_t>(pp.total_rows), k_head_dim}, payload},
+    };
+    safetensors::write_file(st_path, st);
+
+    const checkpoint::Bundle bundle(st_path);
+    q4::PleHostTable uva_tbl;
+    q4::PleHostTable mmap_tbl;
+    q4::PleHostTable dir_tbl;
+    SEPPIA_TEST_CHECK(uva_tbl.load_from_bundle(pp, bundle, false));
+    SEPPIA_TEST_CHECK(mmap_tbl.load_from_bundle(pp, bundle, false));
+    SEPPIA_TEST_CHECK(dir_tbl.load_from_bundle(pp, bundle, false));
+    (void)dir_tbl.enable_direct_io(std::size_t{32} << 10);
+
+    std::string uva_err;
+    auto uva_slices = models::HostTableUvaSlices::try_create(
+        uva_tbl.host_table(), uva_tbl.row_bytes() * 64u, 0, &uva_err);
+    SEPPIA_TEST_CHECK(uva_slices.has_value() && uva_slices->active());
+    SEPPIA_TEST_CHECK(uva_slices->slice_count() >= 4u);
+
+    const std::array<int32_t, 8> tree_tokens = {11, 2, 2, 27, 42, 2, 99, 42};
+    const std::array<int8_t, 8> tree_parents = {-1, 0, 0, 1, 2, 0, 3, 2};
+    const std::array<int32_t, 2> prev = {5, 8};
+    const std::size_t n_rows = tree_tokens.size() * static_cast<std::size_t>(pp.n_heads);
+    std::vector<int32_t> row_ids(n_rows, 0);
+    q4::hash_tokens(pp, tree_tokens, prev, row_ids, tree_parents);
+
+    std::vector<uint64_t> in_u64(n_rows);
+    for (std::size_t i = 0; i < n_rows; ++i) in_u64[i] = static_cast<uint64_t>(row_ids[i]);
+    std::vector<uint64_t> uniq_u64(n_rows, 0u);
+    std::vector<uint16_t> inv_u16(n_rows, 0u);
+    const std::size_t unique_count = models::dedup_row_ids_u64(in_u64, uniq_u64, inv_u16);
+    SEPPIA_TEST_CHECK(unique_count < n_rows);
+
+    std::vector<std::byte> mmap_raw(unique_count * uva_tbl.row_bytes());
+    std::vector<std::byte> dir_raw(unique_count * uva_tbl.row_bytes());
+    mmap_tbl.gather_rows_u64(std::span<const uint64_t>(uniq_u64.data(), unique_count),
+                             mmap_raw.data());
+    dir_tbl.gather_rows_u64(std::span<const uint64_t>(uniq_u64.data(), unique_count),
+                            dir_raw.data());
+    SEPPIA_TEST_EQ(std::memcmp(mmap_raw.data(), dir_raw.data(), mmap_raw.size()), 0);
+
+    DeviceArray<int32_t> d_tok(std::vector<int32_t>(tree_tokens.begin(), tree_tokens.end()));
+    DeviceArray<int32_t> d_prev(std::vector<int32_t>(prev.begin(), prev.end()));
+    DeviceArray<int8_t> d_par(std::vector<int8_t>(tree_parents.begin(), tree_parents.end()));
+    DeviceArray<uint16_t> d_inv(inv_u16);
+    DeviceArray<std::byte> d_mmap_raw(mmap_raw);
+    DeviceArray<std::byte> d_dir_raw(dir_raw);
+
+    const std::size_t out_elems = tree_tokens.size() * static_cast<std::size_t>(pp.embed_dim);
+    DeviceArray<uint16_t> d_out_uva(out_elems);
+    DeviceArray<uint16_t> d_out_mmap(out_elems);
+    DeviceArray<uint16_t> d_out_dir(out_elems);
+
+    q4k::ple_uva_gather_dequant(weights::Storage::bf16, uva_slices->view(), dp, d_tok.get(),
+                                d_prev.get(), d_par.get(), static_cast<int>(tree_tokens.size()),
+                                reinterpret_cast<__nv_bfloat16*>(d_out_uva.get()),
+                                static_cast<cudaStream_t>(stream));
+    q4k::ple_gather_dequant_indexed(weights::Storage::bf16, d_mmap_raw.get(), d_inv.get(),
+                                    static_cast<int>(n_rows), k_head_dim, dp.fp8_scale,
+                                    reinterpret_cast<__nv_bfloat16*>(d_out_mmap.get()),
+                                    static_cast<cudaStream_t>(stream));
+    q4k::ple_gather_dequant_indexed(weights::Storage::bf16, d_dir_raw.get(), d_inv.get(),
+                                    static_cast<int>(n_rows), k_head_dim, dp.fp8_scale,
+                                    reinterpret_cast<__nv_bfloat16*>(d_out_dir.get()),
+                                    static_cast<cudaStream_t>(stream));
+    cuda::sync_download(stream);
+
+    const std::vector<uint16_t> got_uva = d_out_uva.download();
+    const std::vector<uint16_t> got_mmap = d_out_mmap.download();
+    const std::vector<uint16_t> got_dir = d_out_dir.download();
+    SEPPIA_TEST_EQ(got_mmap, got_uva);
+    SEPPIA_TEST_EQ(got_dir, got_uva);
+}
+
+void test_upfront_uva_ring_policy_and_large_prefill(Stream stream) {
+    VramScope vram_guard("upfront_uva_ring_policy_and_large_prefill");
+    SEPPIA_TEST_CHECK(!q4::needs_ple_staging_ring(true, true, 128));
+    SEPPIA_TEST_CHECK(q4::needs_ple_staging_ring(true, true, 320));
+
+    constexpr int k_head_dim = 128;
+    constexpr int k_prefill_tokens = 320;
+    const q4::PleParams pp = make_test_ple_params(k_head_dim);
+    const q4k::PleDeviceParams dp = make_device_params(pp, 1.0f);
+    Rng rng(1203);
+
+    const std::size_t row_bytes = q4::storage_row_bytes(weights::Storage::q4_0, k_head_dim);
+    const std::vector<uint8_t> table =
+        build_random_ple_table(weights::Storage::q4_0, static_cast<int>(pp.total_rows),
+                               k_head_dim, rng);
+    DeviceArray<uint8_t> d_table(table);
+    q4k::PleUvaView uva_view{};
+    uva_view.slice_ptrs[0] = d_table.get();
+    uva_view.slice_count = 1;
+    uva_view.total_rows = pp.total_rows;
+
+    std::vector<int32_t> prefill_tokens(static_cast<std::size_t>(k_prefill_tokens));
+    for (int i = 0; i < k_prefill_tokens; ++i) {
+        prefill_tokens[static_cast<std::size_t>(i)] = static_cast<int32_t>((i * 37 + 13) % 5000);
+    }
+    const std::vector<int32_t> prev = {1, 2};
+    const std::size_t n_rows =
+        static_cast<std::size_t>(k_prefill_tokens) * static_cast<std::size_t>(pp.n_heads);
+    std::vector<int32_t> row_ids(n_rows, 0);
+    q4::hash_tokens(pp, prefill_tokens, prev, row_ids);
+
+    std::vector<uint8_t> staged_raw(n_rows * row_bytes);
+    for (std::size_t r = 0; r < n_rows; ++r) {
+        std::memcpy(staged_raw.data() + r * row_bytes,
+                    table.data() + static_cast<std::size_t>(row_ids[r]) * row_bytes, row_bytes);
+    }
+    DeviceArray<int32_t> d_tokens(prefill_tokens);
+    DeviceArray<int32_t> d_prev(prev);
+    DeviceArray<uint8_t> d_staged_raw(staged_raw);
+
+    const std::size_t out_elems =
+        static_cast<std::size_t>(k_prefill_tokens) * static_cast<std::size_t>(pp.embed_dim);
+    DeviceArray<uint16_t> d_out_uva(out_elems);
+    DeviceArray<uint16_t> d_out_staged(out_elems);
+
+    q4k::ple_uva_gather_dequant(weights::Storage::q4_0, uva_view, dp, d_tokens.get(), d_prev.get(),
+                                nullptr, k_prefill_tokens,
+                                reinterpret_cast<__nv_bfloat16*>(d_out_uva.get()),
+                                static_cast<cudaStream_t>(stream));
+    q4k::ple_gather_dequant_indexed(weights::Storage::q4_0, d_staged_raw.get(), nullptr,
+                                    static_cast<int>(n_rows), k_head_dim, dp.fp8_scale,
+                                    reinterpret_cast<__nv_bfloat16*>(d_out_staged.get()),
+                                    static_cast<cudaStream_t>(stream));
+    cuda::sync_download(stream);
+
+    SEPPIA_TEST_EQ(d_out_staged.download(), d_out_uva.download());
+}
+
+void test_ple_ping_pong_events_and_cancel_drain(Stream compute_stream) {
+    VramScope vram_guard("ple_ping_pong_events_and_cancel_drain");
+    constexpr int k_head_dim = 128;
+    constexpr int k_tree_m = 8;
+    const q4::PleParams pp = make_test_ple_params(k_head_dim);
+    const std::size_t row_bytes = q4::storage_row_bytes(weights::Storage::bf16, k_head_dim);
+    const std::size_t n_rows = static_cast<std::size_t>(k_tree_m * pp.n_heads);
+    Rng rng(1777);
+    const std::vector<uint8_t> table =
+        build_random_ple_table(weights::Storage::bf16, static_cast<int>(pp.total_rows),
+                               k_head_dim, rng);
+
+    cuda::OwnedStream copy_stream = cuda::OwnedStream::create(false);
+    std::array<cuda::Event, 2> ready_ev{cuda::Event::create(), cuda::Event::create()};
+    std::array<cuda::Event, 2> consumed_ev{cuda::Event::create(), cuda::Event::create()};
+    std::array<cuda::Event, 2> host_done_ev{cuda::Event::create(), cuda::Event::create()};
+    std::array<cuda::Event, 2> spec_ready_ev{cuda::Event::create(), cuda::Event::create()};
+    std::array<cuda::Event, 2> spec_d2h_ev{cuda::Event::create(), cuda::Event::create()};
+
+    std::array<cuda::PinnedHost, 2> host_ring;
+    std::array<cuda::DeviceBuffer, 2> dev_raw;
+    std::array<cuda::PinnedHost, 2> inv_host;
+    std::array<cuda::DeviceBuffer, 2> inv_dev;
+    std::array<cuda::PinnedHost, 2> spec_host;
+    for (int s = 0; s < 2; ++s) {
+        const auto su = static_cast<std::size_t>(s);
+        auto p_raw = cuda::try_pin(n_rows * row_bytes);
+        auto p_inv = cuda::try_pin(n_rows * sizeof(uint16_t));
+        auto p_spec = cuda::try_pin(sizeof(kernels::TreeSpec));
+        SEPPIA_TEST_CHECK(p_raw && p_inv && p_spec);
+        host_ring[su] = std::move(*p_raw);
+        inv_host[su] = std::move(*p_inv);
+        spec_host[su] = std::move(*p_spec);
+        dev_raw[su] = cuda::DeviceBuffer(n_rows * row_bytes);
+        inv_dev[su] = cuda::DeviceBuffer(n_rows * sizeof(uint16_t));
+    }
+
+    auto src_spec_pin = cuda::try_pin(sizeof(kernels::TreeSpec));
+    SEPPIA_TEST_CHECK(src_spec_pin.has_value());
+    auto* src_spec_host = reinterpret_cast<kernels::TreeSpec*>(src_spec_pin->data());
+
+    DeviceArray<kernels::TreeSpec> d_tree_spec(1);
+    DeviceArray<uint16_t> d_out(static_cast<std::size_t>(k_tree_m * pp.embed_dim));
+    q4::PleStagingRing ring;
+
+    for (int round = 0; round < 12; ++round) {
+        *src_spec_host = kernels::make_linear_tree_spec(k_tree_m);
+        for (int i = 0; i < k_tree_m; ++i) src_spec_host->tokens[i] = 10 + round * 3 + (i % 3);
+        CUDA_CHECK(cudaMemcpyAsync(d_tree_spec.get(), src_spec_host, sizeof(kernels::TreeSpec),
+                                   cudaMemcpyHostToDevice, compute_stream));
+
+        const int slot = ring.next_slot();
+        const auto idx = static_cast<std::size_t>(slot);
+        spec_ready_ev[idx].record(compute_stream);
+        spec_ready_ev[idx].wait(copy_stream.get());
+        CUDA_CHECK(cudaMemcpyAsync(spec_host[idx].data(), d_tree_spec.get(),
+                                   sizeof(kernels::TreeSpec), cudaMemcpyDeviceToHost,
+                                   copy_stream.get()));
+        spec_d2h_ev[idx].record(copy_stream.get());
+        ring.mark_tree_spec_d2h_queued(slot);
+
+        if (!spec_d2h_ev[idx].is_ready()) cuda::sync_stage(spec_d2h_ev[idx]);
+        ring.mark_tree_spec_d2h_ready(slot);
+
+        if (ring.is_host_in_flight(slot)) {
+            if (!host_done_ev[idx].is_ready()) cuda::sync_stage(host_done_ev[idx]);
+            ring.mark_host_done(slot);
+        }
+
+        const auto* h_ts = reinterpret_cast<const kernels::TreeSpec*>(spec_host[idx].data());
+        std::vector<int32_t> row_ids(n_rows, 0);
+        q4::hash_tokens(pp, std::span<const int32_t>(h_ts->tokens, k_tree_m), {}, row_ids,
+                        std::span<const int8_t>(h_ts->parent, k_tree_m));
+        std::vector<uint64_t> in_u64(n_rows);
+        for (std::size_t i = 0; i < n_rows; ++i) in_u64[i] = static_cast<uint64_t>(row_ids[i]);
+        std::vector<uint64_t> uniq_u64(n_rows, 0u);
+        auto* inv_ptr = reinterpret_cast<uint16_t*>(inv_host[idx].data());
+        const std::size_t unique_count = models::dedup_row_ids_u64(
+            in_u64, uniq_u64, std::span<uint16_t>(inv_ptr, n_rows));
+        for (std::size_t u = 0; u < unique_count; ++u) {
+            std::memcpy(host_ring[idx].data() + u * row_bytes,
+                        table.data() + uniq_u64[u] * row_bytes, row_bytes);
+        }
+        if (ring.is_dev_in_use(slot)) {
+            consumed_ev[idx].wait(copy_stream.get());
+            ring.mark_dev_consumed(slot);
+        }
+        dev_raw[idx].copy_from_host_async(host_ring[idx].data(), unique_count * row_bytes,
+                                          copy_stream.get());
+        inv_dev[idx].copy_from_host_async(inv_ptr, n_rows * sizeof(uint16_t), copy_stream.get());
+        ready_ev[idx].record(copy_stream.get());
+        host_done_ev[idx].record(copy_stream.get());
+        ring.mark_host_in_flight(slot);
+        ring.activate_slot(slot, k_tree_m, static_cast<int>(unique_count), true);
+
+        ready_ev[idx].wait(compute_stream);
+        q4k::ple_gather_dequant_indexed(weights::Storage::bf16, dev_raw[idx].data(),
+                                        reinterpret_cast<const uint16_t*>(inv_dev[idx].data()),
+                                        static_cast<int>(n_rows), k_head_dim, 1.0f,
+                                        reinterpret_cast<__nv_bfloat16*>(d_out.get()),
+                                        static_cast<cudaStream_t>(compute_stream));
+        consumed_ev[idx].record(compute_stream);
+        ring.mark_dev_in_use(slot);
+    }
+
+    ring.drain_all([&](int s, const q4::PleStagingSlotState& st) {
+        const auto idx = static_cast<std::size_t>(s);
+        if (st.tree_spec_d2h_pending) cuda::drain_teardown(spec_d2h_ev[idx]);
+        if (st.host_in_flight) cuda::drain_teardown(host_done_ev[idx]);
+        if (st.dev_in_use) cuda::drain_teardown(consumed_ev[idx]);
+    });
+    cuda::sync_download(compute_stream);
+    cuda::sync_download(copy_stream.get());
+}
+
+void test_try_pin_sliced_atomic_partial_rollback() {
+    VramScope vram_guard("try_pin_sliced_atomic_partial_rollback");
+    {
+        auto prime = cuda::try_pin(4096u);
+        SEPPIA_TEST_CHECK(prime.has_value());
+    }
+    const std::size_t pinned_before = cuda::PinnedHost::total_pinned_bytes();
+    constexpr std::size_t k_slice_bytes = std::size_t{256} << 10;
+
+    const auto pin_lim = cuda::memory_ledger().inspect(Resource{ResourceKind::pin});
+    SEPPIA_TEST_CHECK(pin_lim.has_value());
+    const std::size_t base_owned =
+        std::max(pin_lim->account.owned_bytes, pin_lim->account.observed_used_bytes);
+
+    {
+        admission::Ledger::Budget tight_pin(
+            cuda::memory_ledger(),
+            {admission::Ledger::Ceiling{Resource{ResourceKind::pin}, 0u,
+                                        base_owned + 2u * k_slice_bytes}});
+        std::string err;
+        auto failed = cuda::try_pin_sliced(3u * k_slice_bytes, k_slice_bytes, 0u, &err);
+        SEPPIA_TEST_CHECK(!failed.has_value());
+        SEPPIA_TEST_CHECK(!err.empty());
+        SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), pinned_before);
+    }
+
+    cuda::memory_ledger().verify();
+
+    {
+        std::string err;
+        auto ok = cuda::try_pin_sliced(3u * k_slice_bytes, k_slice_bytes, 0u, &err);
+        SEPPIA_TEST_CHECK(ok.has_value());
+        SEPPIA_TEST_EQ(ok->slice_count(), std::size_t{3});
+        SEPPIA_TEST_EQ(ok->total_bytes(), 3u * k_slice_bytes);
+        for (std::size_t s = 0; s < ok->slice_count(); ++s) {
+            SEPPIA_TEST_CHECK(ok->slice_data(s) != nullptr);
+            SEPPIA_TEST_CHECK(ok->slice_device_ptr(s) != nullptr);
+            SEPPIA_TEST_EQ(ok->slice(s).bytes(), k_slice_bytes);
+        }
+    }
+    SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), pinned_before);
+    cuda::memory_ledger().verify();
+}
+
 }  // namespace
 
 int main() {
@@ -346,5 +751,9 @@ int main() {
     return seppia::test::run("kernels_qwen4_ple", [] {
         GpuContext gpu;
         test_ple_uva_storage_matrix(gpu.stream.get());
+        test_host_table_uva_slices_and_direct_parity(gpu.stream.get());
+        test_upfront_uva_ring_policy_and_large_prefill(gpu.stream.get());
+        test_ple_ping_pong_events_and_cancel_drain(gpu.stream.get());
+        test_try_pin_sliced_atomic_partial_rollback();
     });
 }

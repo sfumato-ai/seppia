@@ -131,9 +131,25 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     }
 }
 
+void Qwen4Runtime::drain_ple_staging() noexcept {
+    if (!state_ || !state_->has_ple) return;
+    state_->ple_prefetch.cancel_noexcept();
+    state_->ple_ring.drain_all([&](int s, const PleStagingSlotState&) noexcept {
+        const auto idx = static_cast<std::size_t>(s);
+        if (state_->tree_spec_d2h_ev[idx]) cuda::drain_teardown(state_->tree_spec_d2h_ev[idx]);
+        if (state_->ple_ready_event[idx]) cuda::drain_teardown(state_->ple_ready_event[idx]);
+        if (state_->ple_host_done[idx]) cuda::drain_teardown(state_->ple_host_done[idx]);
+        if (state_->ple_consumed_event[idx]) cuda::drain_teardown(state_->ple_consumed_event[idx]);
+        state_->tree_spec_shadow_src[idx] = nullptr;
+    });
+}
+
 Qwen4Runtime::~Qwen4Runtime() noexcept {
     if (weights_ != nullptr && weights_->spill_moe != nullptr) weights_->spill_moe->abort();
-    if (state_) state_->ple_prefetch.shutdown();
+    if (state_) {
+        drain_ple_staging();
+        state_->ple_prefetch.shutdown();
+    }
     clear_all_graphs();
     if (state_) state_->kv_resident.release();
     vision_.reset();
@@ -480,7 +496,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
     }
 
     const int max_bucket_rows =
-        static_cast<int>(pick_step_row_bucket(k_max_step_rows, cfg_.facts.vram_bytes));
+        static_cast<int>(pick_step_row_bucket(k_max_step_rows, effective_vram_bytes()));
     const int stash_rows =
         std::max({max_bucket_rows, state_->max_slots, state_->fitted_spec_verify_rows});
     allocate_gdn_stash(stash_rows);
@@ -639,6 +655,8 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
                                      static_cast<std::size_t>(state_->bitmask_stride_words);
         auto layout_io = [&](Bump& b) {
             state_->host_tree_meta_pinned = b.alloc<draft::TreeDraftMeta>(1, k_align_bytes);
+            state_->host_tree_spec_ring[0] = b.alloc<kernels::TreeSpec>(1, k_align_bytes);
+            state_->host_tree_spec_ring[1] = b.alloc<kernels::TreeSpec>(1, k_align_bytes);
             state_->host_out_token_pinned = b.alloc<int32_t>(1, k_align_bytes);
             state_->host_accept_pinned = b.alloc<kernels::head::AcceptResult>(1, k_align_bytes);
             state_->host_draft_count_pinned = b.alloc<int32_t>(1, k_align_bytes);
@@ -663,42 +681,65 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
     }
 
     if (state_->has_ple) {
+        drain_ple_staging();
         state_->ple_prefetch.drain();
         if (state_->ple_copy_stream) cuda::sync_setup(state_->ple_copy_stream.get());
         CUDA_CHECK(cudaGetDevice(&state_->ple_device_id));
-        state_->ple_copy_stream = cuda::OwnedStream::create(false);
-        for (int s = 0; s < 2; ++s) {
-            const auto idx = static_cast<std::size_t>(s);
-            state_->ple_ready_event[idx] = cuda::Event::create();
-            state_->ple_consumed_event[idx] = cuda::Event::create();
-            state_->ple_host_done[idx] = cuda::Event::create();
-        }
-        state_->ple_host_in_flight = {false, false};
-        state_->ple_dev_in_use = {false, false};
-        state_->ple_ring_slot = 0;
-        state_->ple_active_slot = 0;
+        state_->ple_ring.reset();
+        state_->tree_spec_shadow_src = {nullptr, nullptr};
         state_->ple_row_bytes = weights_->ple_table.row_bytes();
-        const int n_heads = weights_->ple_table.params().n_heads;
-        const std::size_t per_tok_bytes = static_cast<std::size_t>(n_heads) * state_->ple_row_bytes;
-        const std::size_t stage_bytes = choose_ple_ring_bytes(PleRingBudget{
-            .chunk_tokens = cfg_.profile.prefill_chunk_tokens,
-            .min_step_rows = k_max_step_rows,
-            .per_tok_bytes = per_tok_bytes,
-            .vram_bytes = cfg_.facts.vram_bytes,
-            .ram_avail_bytes = os::ram_available_bytes(),
-            .ram_headroom_bytes = os::host_pin_headroom_bytes(),
-            .host_pin_limit_bytes = os::host_pin_limit_bytes(),
-        });
-        state_->ple_max_stage_tokens = static_cast<int>(stage_bytes / per_tok_bytes);
+        state_->ple_max_stage_tokens = 0;
         for (int s = 0; s < 2; ++s) {
             const auto idx = static_cast<std::size_t>(s);
-            auto pinned = cuda::try_pin(stage_bytes);
-            if (!pinned) {
-                perf::state().note("unpinned_host", "qwen4: PLE staging ring fell back to pageable");
+            state_->ple_host_ring[idx].reset();
+            state_->ple_dev_raw[idx].reset();
+            state_->ple_inv_host[idx].reset();
+            state_->ple_inv_dev[idx].reset();
+        }
+        if (needs_ple_staging_ring(state_->has_ple, weights_->ple_uva.active(),
+                                   cfg_.profile.prefill_chunk_tokens)) {
+            state_->ple_copy_stream = cuda::OwnedStream::create(false);
+            for (int s = 0; s < 2; ++s) {
+                const auto idx = static_cast<std::size_t>(s);
+                state_->ple_ready_event[idx] = cuda::Event::create();
+                state_->ple_consumed_event[idx] = cuda::Event::create();
+                state_->ple_host_done[idx] = cuda::Event::create();
+                state_->tree_spec_ready_ev[idx] = cuda::Event::create();
+                state_->tree_spec_d2h_ev[idx] = cuda::Event::create();
             }
-            state_->ple_host_ring[idx] =
-                pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(stage_bytes);
-            state_->ple_dev_raw[idx] = cuda::DeviceBuffer(stage_bytes);
+            const int n_heads = weights_->ple_table.params().n_heads;
+            const std::size_t per_tok_bytes =
+                static_cast<std::size_t>(n_heads) * state_->ple_row_bytes;
+            const std::size_t stage_bytes = choose_ple_ring_bytes(PleRingBudget{
+                .chunk_tokens = cfg_.profile.prefill_chunk_tokens,
+                .min_step_rows = k_max_step_rows,
+                .per_tok_bytes = per_tok_bytes,
+                .vram_bytes = effective_vram_bytes(),
+                .ram_avail_bytes = cuda::available_ram_above_floor(0),
+                .ram_headroom_bytes = os::host_pin_headroom_bytes(),
+                .host_pin_limit_bytes = vram::sat_sub(
+                    os::host_pin_limit_bytes(), cuda::PinnedHost::total_pinned_bytes()),
+            });
+            state_->ple_max_stage_tokens = static_cast<int>(stage_bytes / per_tok_bytes);
+            const std::size_t inv_bytes = math::align_up(
+                static_cast<std::size_t>(k_max_step_rows) *
+                    static_cast<std::size_t>(k_max_ple_heads) * sizeof(uint16_t),
+                k_align_bytes);
+            for (int s = 0; s < 2; ++s) {
+                const auto idx = static_cast<std::size_t>(s);
+                auto pinned = cuda::try_pin(stage_bytes);
+                if (!pinned) {
+                    perf::state().note("unpinned_host",
+                                       "qwen4: PLE staging ring fell back to pageable");
+                }
+                state_->ple_host_ring[idx] =
+                    pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(stage_bytes);
+                state_->ple_dev_raw[idx] = cuda::DeviceBuffer(stage_bytes);
+                auto inv_pinned = cuda::try_pin(inv_bytes);
+                state_->ple_inv_host[idx] =
+                    inv_pinned ? std::move(*inv_pinned) : cuda::PinnedHost::unpinned(inv_bytes);
+                state_->ple_inv_dev[idx] = cuda::DeviceBuffer(inv_bytes);
+            }
         }
     }
 }
@@ -707,7 +748,7 @@ std::size_t Qwen4Runtime::measure_decode_scratch_bytes(int max_batch_rows) const
     std::size_t decode_bytes = 4096;
     const int cap_rows = std::clamp(
         std::max(max_batch_rows,
-                 static_cast<int>(pick_step_row_bucket(k_max_step_rows, cfg_.facts.vram_bytes))),
+                 static_cast<int>(pick_step_row_bucket(k_max_step_rows, effective_vram_bytes()))),
         1, k_max_step_rows);
     const uint8_t base_probe_flags = static_cast<uint8_t>(
         (edit_plan_.is_active() ? k_step_flag_cvec_steer : uint8_t{0}) | k_step_flag_sparse_qsa |
@@ -791,7 +832,7 @@ std::size_t Qwen4Runtime::measure_prefill_scratch_bytes(int m_chunk) const {
                                     : mp.alloc<__nv_bfloat16>(m_chunk, hc_dim);
     if (num_taps_ > 0) (void)mp.alloc<uint16_t>(m_chunk, num_taps_ * model_.hidden);
     (void)mp.alloc<int32_t>(m_chunk, 3);
-    if (state_->has_ple && weights_->ple_uva_dev_ptr != nullptr) {
+    if (state_->has_ple && weights_->ple_uva.active()) {
         (void)mp.alloc<int32_t>(m_chunk, 1);
     }
     {
@@ -842,7 +883,7 @@ void Qwen4Runtime::allocate_scratch() {
     const int raw_batch_rows = std::max({1, state_->max_slots, state_->fitted_spec_verify_rows});
     const int max_batch_rows = std::max(
         raw_batch_rows,
-        static_cast<int>(pick_step_row_bucket(raw_batch_rows, cfg_.facts.vram_bytes)));
+        static_cast<int>(pick_step_row_bucket(raw_batch_rows, effective_vram_bytes())));
     state_->decode_scratch.resize(measure_decode_scratch_bytes(max_batch_rows));
 
     int cap = std::clamp(cfg_.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
@@ -977,7 +1018,10 @@ void Qwen4Runtime::reset_state() {
         }
         weights_->spill_moe->recover(stream_.get());
     }
-    if (state_->has_ple) state_->ple_prefetch.drain();
+    if (state_->has_ple) {
+        drain_ple_staging();
+        state_->ple_prefetch.drain();
+    }
     if (state_->gdn_arena) {
         CUDA_CHECK(cudaMemsetAsync(state_->gdn_arena.data(), 0, state_->gdn_arena.capacity_bytes(),
                                    stream_.get()));

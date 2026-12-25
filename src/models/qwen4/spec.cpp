@@ -67,48 +67,107 @@ std::pair<const int32_t*, const float*> slice_topk_rows(nn::Ctx& c, const State&
     return {p_ids.data, p_vals.data};
 }
 
-void stage_ple_tree_async(State& st, const Weights& w, const kernels::TreeSpec* dev_tree_spec,
-                          kernels::TreeSpec* host_tree_spec_buf,
-                          std::span<const int32_t> prev_tokens, int tree_m,
-                          Stream compute_stream) {
-    if (!st.has_ple || tree_m <= 0) return;
+int stage_ple_tree_async(State& st, const Weights& w, const void* src_spec,
+                         const kernels::TreeSpec* dev_tree_spec,
+                         kernels::TreeSpec* fallback_host_buf,
+                         std::span<const int32_t> prev_tokens, int tree_m,
+                         Stream compute_stream) {
+    perf::Range nvtx_range("stage_ple_tree_async");
+    if (!st.has_ple || tree_m <= 0) return 0;
     SEPPIA_CHECK(tree_m <= k_qwen4_max_tree_nodes && tree_m <= st.ple_max_stage_tokens,
                  "qwen4: tree_m exceeds PLE staging capacity");
-    st.ple_prefetch.wait_slot(0);
-    st.ple_prefetch.wait_slot(1);
+    const int slot = st.ple_ring.next_slot();
+    const auto idx = static_cast<std::size_t>(slot);
+    st.ple_prefetch.wait_slot(slot);
     const Stream copy_stream = st.ple_copy_stream.get();
-    st.ple_consumed_event[1].record(compute_stream);
-    st.ple_consumed_event[1].wait(copy_stream);
-    CUDA_CHECK(cudaMemcpyAsync(host_tree_spec_buf, dev_tree_spec, sizeof(kernels::TreeSpec),
-                               cudaMemcpyDeviceToHost, copy_stream));
-    st.ple_ready_event[1].record(copy_stream);
-    cuda::sync_stage(st.ple_ready_event[1]);
 
-    if (st.ple_host_in_flight[0]) {
-        cuda::sync_stage(st.ple_host_done[0]);
-        st.ple_host_in_flight[0] = false;
+    kernels::TreeSpec* const ring_buf = st.host_tree_spec_ring[idx];
+    kernels::TreeSpec* const host_tree_buf = ring_buf != nullptr ? ring_buf : fallback_host_buf;
+    if (ring_buf != nullptr && st.ple_ring.has_tree_spec_d2h_pending(slot) &&
+        st.tree_spec_shadow_src[idx] == src_spec) {
+        if (!st.tree_spec_d2h_ev[idx].is_ready()) {
+            cuda::sync_stage(st.tree_spec_d2h_ev[idx]);
+        }
+        st.ple_ring.mark_tree_spec_d2h_ready(slot);
+        st.tree_spec_shadow_src[idx] = nullptr;
+    } else {
+        if (st.ple_ring.has_tree_spec_d2h_pending(slot)) {
+            if (!st.tree_spec_d2h_ev[idx].is_ready()) {
+                cuda::sync_stage(st.tree_spec_d2h_ev[idx]);
+            }
+            st.ple_ring.mark_tree_spec_d2h_ready(slot);
+            st.tree_spec_shadow_src[idx] = nullptr;
+        }
+        st.tree_spec_ready_ev[idx].record(compute_stream);
+        st.tree_spec_ready_ev[idx].wait(copy_stream);
+        CUDA_CHECK(cudaMemcpyAsync(host_tree_buf, dev_tree_spec, sizeof(kernels::TreeSpec),
+                                   cudaMemcpyDeviceToHost, copy_stream));
+        st.tree_spec_d2h_ev[idx].record(copy_stream);
+        if (!st.tree_spec_d2h_ev[idx].is_ready()) {
+            cuda::sync_stage(st.tree_spec_d2h_ev[idx]);
+        }
     }
+
+    if (st.ple_ring.is_host_in_flight(slot)) {
+        if (!st.ple_host_done[idx].is_ready()) {
+            cuda::sync_stage(st.ple_host_done[idx]);
+        }
+        st.ple_ring.mark_host_done(slot);
+    }
+
     const PleParams& pp = w.ple_table.params();
-    const std::size_t n_rows = static_cast<std::size_t>(tree_m) * static_cast<std::size_t>(pp.n_heads);
-    std::array<int32_t, static_cast<std::size_t>(k_qwen4_max_tree_nodes) * k_max_ple_heads>
-        row_ids{};
+    const std::size_t n_rows =
+        static_cast<std::size_t>(tree_m) * static_cast<std::size_t>(pp.n_heads);
+    constexpr std::size_t k_max_tree_rows =
+        static_cast<std::size_t>(k_qwen4_max_tree_nodes) * static_cast<std::size_t>(k_max_ple_heads);
+    std::array<int32_t, k_max_tree_rows> row_ids{};
     const std::span<int32_t> ids(row_ids.data(), n_rows);
     hash_tokens(
-        pp, std::span<const int32_t>(host_tree_spec_buf->tokens, static_cast<std::size_t>(tree_m)),
+        pp, std::span<const int32_t>(host_tree_buf->tokens, static_cast<std::size_t>(tree_m)),
         prev_tokens, ids,
-        std::span<const int8_t>(host_tree_spec_buf->parent, static_cast<std::size_t>(tree_m)));
-    std::byte* const host_dst = st.ple_host_ring[0].data();
-    w.ple_table.gather_rows_raw(ids, host_dst);
-    if (st.ple_dev_in_use[0]) {
-        st.ple_consumed_event[0].wait(copy_stream);
-        st.ple_dev_in_use[0] = false;
+        std::span<const int8_t>(host_tree_buf->parent, static_cast<std::size_t>(tree_m)));
+
+    std::byte* const host_dst = st.ple_host_ring[idx].data();
+    const bool use_dedup =
+        can_map_ple(w.ple_table.storage(), pp.head_dim) &&
+        static_cast<bool>(st.ple_inv_host[idx]) && static_cast<bool>(st.ple_inv_dev[idx]);
+    std::size_t unique_count = n_rows;
+    if (use_dedup) {
+        std::array<uint64_t, k_max_tree_rows> in_u64{};
+        std::array<uint64_t, k_max_tree_rows> uniq_u64{};
+        for (std::size_t i = 0; i < n_rows; ++i) {
+            in_u64[i] = static_cast<uint64_t>(std::max<int32_t>(0, ids[i]));
+        }
+        auto* const inv_host = reinterpret_cast<uint16_t*>(st.ple_inv_host[idx].data());
+        unique_count = models::dedup_row_ids_u64(
+            std::span<const uint64_t>(in_u64.data(), n_rows),
+            std::span<uint64_t>(uniq_u64.data(), n_rows),
+            std::span<uint16_t>(inv_host, n_rows));
+        w.ple_table.gather_rows_u64(
+            std::span<const uint64_t>(uniq_u64.data(), unique_count), host_dst);
+        if (st.ple_ring.is_dev_in_use(slot)) {
+            st.ple_consumed_event[idx].wait(copy_stream);
+            st.ple_ring.mark_dev_consumed(slot);
+        }
+        st.ple_dev_raw[idx].copy_from_host_async(
+            host_dst, unique_count * st.ple_row_bytes, copy_stream);
+        st.ple_inv_dev[idx].copy_from_host_async(
+            inv_host, n_rows * sizeof(uint16_t), copy_stream);
+    } else {
+        w.ple_table.gather_rows_raw(ids, host_dst);
+        if (st.ple_ring.is_dev_in_use(slot)) {
+            st.ple_consumed_event[idx].wait(copy_stream);
+            st.ple_ring.mark_dev_consumed(slot);
+        }
+        st.ple_dev_raw[idx].copy_from_host_async(
+            host_dst, n_rows * st.ple_row_bytes, copy_stream);
     }
-    st.ple_dev_raw[0].copy_from_host_async(host_dst, n_rows * st.ple_row_bytes, copy_stream);
-    st.ple_ready_event[0].record(copy_stream);
-    st.ple_host_done[0].record(copy_stream);
-    st.ple_host_in_flight[0] = true;
-    st.ple_active_slot = 0;
-    st.ple_ready_event[0].wait(compute_stream);
+    st.ple_ready_event[idx].record(copy_stream);
+    st.ple_host_done[idx].record(copy_stream);
+    st.ple_ring.mark_host_in_flight(slot);
+    st.ple_ring.activate_slot(slot, tree_m, static_cast<int>(unique_count), use_dedup);
+    st.ple_ready_event[idx].wait(compute_stream);
+    return slot;
 }
 
 void commit_solo_seal_wide_slots(State& st, const ModelConfig& model, int keep_tokens,
@@ -176,16 +235,14 @@ void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
 }
 
 bool Qwen4Runtime::allow_staged_ple_graph() const noexcept {
-    return !state_->has_ple || weights_->ple_uva_dev_ptr != nullptr ||
-           state_->ple_dev_raw[0].data() != nullptr;
+    return !state_->has_ple || weights_->ple_uva.active() || state_->has_ple_staging_ring();
 }
 
 void Qwen4Runtime::stage_ple_slot0_for_step(std::span<const int32_t> tokens) {
-    if (!state_->has_ple || weights_->ple_uva_dev_ptr != nullptr) return;
+    if (!state_->has_ple || weights_->ple_uva.active()) return;
     state_->ple_prefetch.drain();
     stage_ple_from_slot(0, 0, tokens);
     state_->ple_ready_event[0].wait(stream_.get());
-    state_->ple_active_slot = 0;
 }
 
 const float* Qwen4Runtime::run_step(int m) {
@@ -197,7 +254,7 @@ const float* Qwen4Runtime::run_step(int m) {
     const std::span<const int32_t> tok_span(state_->last_set_tokens.data(),
                                             static_cast<std::size_t>(m));
     stage_embed_if_host(tok_span);
-    const bool ple_uva = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
+    const bool ple_uva = state_->has_ple && weights_->ple_uva.active();
     stage_ple_slot0_for_step(tok_span);
     set_l2_window_suspended(false);
     const StepGraphKey key{
@@ -207,7 +264,7 @@ const float* Qwen4Runtime::run_step(int m) {
     (void)run_step_graph(key, allow_staged_ple_graph());
     if (state_->has_ple && !ple_uva) {
         state_->ple_consumed_event[0].record(stream_.get());
-        state_->ple_dev_in_use[0] = true;
+        state_->ple_ring.mark_dev_in_use(0);
     }
     return state_->dev_logits;
 }
@@ -230,7 +287,7 @@ void Qwen4Runtime::run_greedy_step1() {
     ensure_kv_capacity(state_->cur_pos + 1);
     const std::span<const int32_t> tok_span(state_->last_set_tokens.data(), 1);
     stage_embed_if_host(tok_span);
-    const bool ple_uva = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
+    const bool ple_uva = state_->has_ple && weights_->ple_uva.active();
     stage_ple_slot0_for_step(tok_span);
     set_l2_window_suspended(false);
     const bool fast_greedy = kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1) ||
@@ -252,7 +309,7 @@ void Qwen4Runtime::run_greedy_step1() {
     }
     if (state_->has_ple && !ple_uva) {
         state_->ple_consumed_event[0].record(stream_.get());
-        state_->ple_dev_in_use[0] = true;
+        state_->ple_ring.mark_dev_in_use(0);
     }
 }
 
@@ -281,6 +338,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         ~SpecExitGuard() noexcept {
             rt->sync_pending_draft_prompt();
             rt->flush_pending_gdn_if_needed(rt->stream_.get());
+            rt->drain_ple_staging();
         }
     } exit_guard{this};
 
@@ -340,7 +398,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                       : (drafter.has_taps() ? state_->dev_taps : nullptr);
 
     const bool need_dflash_taps = drafter.has_taps() && num_taps_ > 0;
-    const bool ple_uva = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
+    const bool ple_uva = state_->has_ple && weights_->ple_uva.active();
     const bool supports_fast_greedy =
         (kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, k_max_decode_m, 1) ||
          state_->pruned_unembed.ready) &&
@@ -363,7 +421,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
             weights_->lm_head, k_max_decode_m, tree_top_k),
     };
     const bool tree_kv_ok = is_supported_kv_format(state_->kv_fmt);
-    const bool tree_ple_ok = !state_->has_ple || ple_uva || static_cast<bool>(state_->ple_copy_stream);
+    const bool tree_ple_ok =
+        !state_->has_ple || ple_uva ||
+        (static_cast<bool>(state_->ple_copy_stream) && state_->has_ple_staging_ring());
     const bool supports_tree_verify =
         drafter.supports_tree_mode() && !weights_->embed_on_host && tree_ple_ok && tree_kv_ok &&
         !modifier.is_active() &&
@@ -406,9 +466,45 @@ SpecStats Qwen4Runtime::run_spec_decode(
             tree_meta_queued = true;
         }
     };
+    auto fence_pending_tree_spec_shadow = [&]() {
+        if (!state_->has_ple || ple_uva || !state_->has_ple_staging_ring()) return;
+        for (int s = 0; s < PleStagingRing::k_slots; ++s) {
+            if (!state_->ple_ring.has_tree_spec_d2h_pending(s)) continue;
+            const auto idx = static_cast<std::size_t>(s);
+            state_->tree_spec_d2h_ev[idx].wait(stream_.get());
+            state_->ple_ring.mark_tree_spec_d2h_ready(s);
+            state_->tree_spec_shadow_src[idx] = nullptr;
+        }
+    };
+    auto queue_tree_spec_shadow = [&](const draft::Proposal& p) {
+        if (!state_->has_ple || ple_uva || !state_->has_ple_staging_ring() ||
+            !supports_tree_verify || p.tree_spec_dev == nullptr ||
+            state_->host_tree_spec_ring[0] == nullptr ||
+            state_->host_tree_spec_ring[1] == nullptr) {
+            return;
+        }
+        const int next_slot = state_->ple_ring.next_slot();
+        const auto idx = static_cast<std::size_t>(next_slot);
+        if (state_->ple_ring.has_tree_spec_d2h_pending(next_slot)) {
+            if (!state_->tree_spec_d2h_ev[idx].is_ready()) {
+                cuda::sync_stage(state_->tree_spec_d2h_ev[idx]);
+            }
+            state_->ple_ring.mark_tree_spec_d2h_ready(next_slot);
+            state_->tree_spec_shadow_src[idx] = nullptr;
+        }
+        const Stream copy_stream = state_->ple_copy_stream.get();
+        state_->tree_spec_ready_ev[idx].record(stream_.get());
+        state_->tree_spec_ready_ev[idx].wait(copy_stream);
+        CUDA_CHECK(cudaMemcpyAsync(state_->host_tree_spec_ring[idx], p.tree_spec_dev,
+                                   sizeof(kernels::TreeSpec), cudaMemcpyDeviceToHost, copy_stream));
+        state_->tree_spec_d2h_ev[idx].record(copy_stream);
+        state_->tree_spec_shadow_src[idx] = p.tree_spec_dev;
+        state_->ple_ring.mark_tree_spec_d2h_queued(next_slot);
+    };
     draft::Proposal prop = drafter.propose(anchor, pos, sampler.params.temperature,
                                            next_draft_seed(), stream_.get());
     queue_tree_meta(prop);
+    queue_tree_spec_shadow(prop);
     bool have_prev_tree_meta = false;
     draft::TreeDraftMeta prev_tree_meta{};
     float ema_exp_5 = 0.0f;
@@ -607,9 +703,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
             anchor = post_tok;
             sync_tree_mode(supports_tree_verify && !constraint->is_active());
+            fence_pending_tree_spec_shadow();
             prop = drafter.propose(anchor, pos, sampler.params.temperature, next_draft_seed(),
                                    stream_.get());
             queue_tree_meta(prop);
+            queue_tree_spec_shadow(prop);
             high_accept_streak = 0;
             has_prev_sync_time = false;
             if ((on_tokens && !on_tokens(emit_fspan)) ||
@@ -782,22 +880,23 @@ SpecStats Qwen4Runtime::run_spec_decode(
             in.solo_args.softcap = sampler.params.softcap;
             in.solo_args.top_k = sampler.params.top_k;
 
+            const void* const src_spec =
+                (tree_m == k_evict_tree_m && prop.tree_spec_evict_dev != nullptr)
+                    ? prop.tree_spec_evict_dev
+                    : prop.tree_spec_dev;
             if (!tree_spec_staged) {
-                const void* const src_spec =
-                    (tree_m == k_evict_tree_m && prop.tree_spec_evict_dev != nullptr)
-                        ? prop.tree_spec_evict_dev
-                        : prop.tree_spec_dev;
                 CUDA_CHECK(cudaMemcpyAsync(state_->dev_tree_spec, src_spec,
                                            sizeof(kernels::TreeSpec), cudaMemcpyDeviceToDevice,
                                            stream_.get()));
             }
+            int tree_ple_slot = 0;
             if (state_->has_ple && !ple_uva) {
                 kernels::TreeSpec* const host_tree_buf =
                     state_->host_batch_slot_trees_pinned != nullptr
                         ? state_->host_batch_slot_trees_pinned
                         : &in.tree_spec;
-                stage_ple_tree_async(
-                    *state_, *weights_, state_->dev_tree_spec, host_tree_buf,
+                tree_ple_slot = stage_ple_tree_async(
+                    *state_, *weights_, src_spec, state_->dev_tree_spec, host_tree_buf,
                     std::span<const int32_t>(in.ple_prev,
                                              static_cast<std::size_t>(ple_prev_count(*weights_))),
                     tree_m, stream_.get());
@@ -816,6 +915,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 use_mega ? StepKind::solo_drafter_mega : StepKind::solo_verify_only,
                 tree_flags,
                 1,
+                static_cast<uint8_t>(tree_ple_slot),
             };
             if (snap_mega_rollback) {
                 snapshot_mega_rollback_state(round_pos, tree_m, stream_.get());
@@ -823,8 +923,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
             const auto verify_t0 = std::chrono::steady_clock::now();
             const model::GraphCaptureResult replay = run_step_graph(key, allow_staged_ple_graph());
             if (state_->has_ple && !ple_uva) {
-                state_->ple_consumed_event[0].record(stream_.get());
-                state_->ple_dev_in_use[0] = true;
+                const auto slot_idx = static_cast<std::size_t>(tree_ple_slot);
+                state_->ple_consumed_event[slot_idx].record(stream_.get());
+                state_->ple_ring.mark_dev_in_use(tree_ple_slot);
             }
 
             if (!use_mega) {
@@ -956,7 +1057,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     }
                     if (state_->has_ple && !ple_uva) {
                         state_->ple_consumed_event[0].record(stream_.get());
-                        state_->ple_dev_in_use[0] = true;
+                        state_->ple_ring.mark_dev_in_use(0);
                     }
                     shift_slot_ple_prev(0, tok_arr);
                     state_->cur_pos = round_pos + 1;
@@ -990,10 +1091,12 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 anchor = single_tok;
                 sync_tree_mode(supports_tree_verify &&
                                !(constraint != nullptr && constraint->is_active()));
+                fence_pending_tree_spec_shadow();
                 prop = drafter.advance(verified, nullptr, taps_dev, round_pos + 1,
                                        sampler.params.temperature, next_draft_seed(),
                                        stream_.get());
                 queue_tree_meta(prop);
+                queue_tree_spec_shadow(prop);
                 high_accept_streak = 0;
                 has_prev_sync_time = false;
                 if ((on_tokens && !on_tokens(verified)) ||
@@ -1006,7 +1109,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
 
             const int m = k_draft + 1;
-            const uint8_t bucket_rows = pick_solo_verify_rows(m, cfg_.facts.vram_bytes);
+            const uint8_t bucket_rows = pick_solo_verify_rows(m, effective_vram_bytes());
             const int exec_rows = static_cast<int>(bucket_rows);
             ensure_kv_capacity(round_pos + exec_rows);
 
@@ -1081,7 +1184,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
             if (state_->has_ple && !ple_uva) {
                 state_->ple_consumed_event[0].record(stream_.get());
-                state_->ple_dev_in_use[0] = true;
+                state_->ple_ring.mark_dev_in_use(0);
             }
 
             if (m > k_max_decode_m) {
@@ -1314,11 +1417,13 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 std::span<const int16_t>(round_gdn_commit.path,
                                          static_cast<std::size_t>(round_len)));
         }
+        fence_pending_tree_spec_shadow();
         prop = drafter.advance(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
             nullptr, taps_dev, round_pos + 1, sampler.params.temperature, next_draft_seed(),
             stream_.get());
         queue_tree_meta(prop);
+        queue_tree_spec_shadow(prop);
 
         if ((on_tokens && !emit_span.empty() && !on_tokens(emit_span)) ||
             (hook != nullptr && hook->after_round && !hook->after_round(pos, emit_span))) {

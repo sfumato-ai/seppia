@@ -110,7 +110,7 @@ BatchSpec Qwen4Runtime::batch_spec() const noexcept {
           (weights_->spill_moe != nullptr && weights_->spill_moe->lent_bytes() > 0)));
     s.supports_device_drafts =
         weights_ != nullptr && supports_device_drafts(weights_->embed_on_host, state_->has_ple,
-                                                      weights_->ple_uva_dev_ptr != nullptr);
+                                                      weights_->ple_uva.active());
     const int gdn_hd = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim;
     const int gdn_ck = model_.gdn_conv_k > 0 ? model_.gdn_conv_k : k_gdn_conv_k;
     s.supports_batch_trees =
@@ -905,6 +905,7 @@ KvResidentRuntimeStats Qwen4Runtime::kv_resident_stats() const noexcept {
 
 void Qwen4Runtime::recover() {
     sync_pending_draft_prompt();
+    drain_ple_staging();
     if (weights_ != nullptr && weights_->spill_moe != nullptr) {
         weights_->spill_moe->recover(stream_.get());
     }

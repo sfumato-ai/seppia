@@ -341,16 +341,71 @@ std::size_t storage_row_bytes(weights::Storage storage, int cols) {
     return *rb;
 }
 
-PleIoMode select_ple_host_io_mode(std::size_t table_bytes) noexcept {
-    return select_host_table_io_mode(table_bytes);
+PleIoMode select_ple_host_io_mode(std::size_t table_bytes,
+                                  std::optional<std::size_t> avail_ram_bytes) noexcept {
+    return select_host_table_io_mode(table_bytes, avail_ram_bytes);
 }
 
-std::size_t select_ple_cache_bytes(std::size_t table_bytes, std::optional<std::size_t> requested) {
-    return select_host_table_cache_bytes(table_bytes, requested, "ple_cache_clamped", "qwen4");
+std::size_t select_ple_cache_bytes(std::size_t table_bytes, std::optional<std::size_t> requested,
+                                   std::optional<std::size_t> avail_ram_bytes) {
+    return select_host_table_cache_bytes(table_bytes, requested, "ple_cache_clamped", "qwen4",
+                                         avail_ram_bytes);
 }
 
-void PleHostTable::start_prefault() {
-    table_.start_prefault(env::flag("SEPPIA_PLE_PREFAULT"));
+void PleStagingRing::reset() noexcept {
+    slots_ = {};
+    active_slot_ = 0;
+    prefetch_slot_ = 0;
+}
+
+void PleStagingRing::mark_tree_spec_d2h_queued(int slot_idx) noexcept {
+    slots_[static_cast<std::size_t>(slot_idx & 1)].tree_spec_d2h_pending = true;
+}
+
+bool PleStagingRing::has_tree_spec_d2h_pending(int slot_idx) const noexcept {
+    return slots_[static_cast<std::size_t>(slot_idx & 1)].tree_spec_d2h_pending;
+}
+
+void PleStagingRing::mark_tree_spec_d2h_ready(int slot_idx) noexcept {
+    slots_[static_cast<std::size_t>(slot_idx & 1)].tree_spec_d2h_pending = false;
+}
+
+void PleStagingRing::mark_host_in_flight(int slot_idx) noexcept {
+    slots_[static_cast<std::size_t>(slot_idx & 1)].host_in_flight = true;
+}
+
+bool PleStagingRing::is_host_in_flight(int slot_idx) const noexcept {
+    return slots_[static_cast<std::size_t>(slot_idx & 1)].host_in_flight;
+}
+
+void PleStagingRing::mark_host_done(int slot_idx) noexcept {
+    slots_[static_cast<std::size_t>(slot_idx & 1)].host_in_flight = false;
+}
+
+void PleStagingRing::mark_dev_in_use(int slot_idx) noexcept {
+    slots_[static_cast<std::size_t>(slot_idx & 1)].dev_in_use = true;
+}
+
+bool PleStagingRing::is_dev_in_use(int slot_idx) const noexcept {
+    return slots_[static_cast<std::size_t>(slot_idx & 1)].dev_in_use;
+}
+
+void PleStagingRing::mark_dev_consumed(int slot_idx) noexcept {
+    slots_[static_cast<std::size_t>(slot_idx & 1)].dev_in_use = false;
+}
+
+void PleStagingRing::activate_slot(int slot_idx, int tree_rows, int unique_rows,
+                                   bool deduped) noexcept {
+    const int s = slot_idx & 1;
+    active_slot_ = s;
+    auto& st = slots_[static_cast<std::size_t>(s)];
+    st.staged_tree_rows = tree_rows;
+    st.staged_unique_rows = unique_rows;
+    st.staged_deduped = deduped;
+}
+
+void PleHostTable::start_prefault(std::optional<std::size_t> avail_ram_bytes) {
+    table_.start_prefault(env::flag("SEPPIA_PLE_PREFAULT"), avail_ram_bytes);
 }
 
 bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::Bundle& bundle,
