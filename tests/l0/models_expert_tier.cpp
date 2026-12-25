@@ -208,7 +208,7 @@ void run_expert_tier_lifecycle(GpuContext& ctx, bool fast) {
         const auto r1 = model::capture_or_replay(gcache, 1, ctx.stream.get(), run_wave);
         ctx.sync();
         SEPPIA_TEST_CHECK(r1.status == model::GraphReplay::captured);
-        gcache.clear();
+        gcache.clear(ctx.stream.get());
 
         const ExpertSwapJob uva_job{.layer = 0, .plane = 0, .promote_expert = 14,
                                     .demote_expert = 0, .dst_slot = 5};

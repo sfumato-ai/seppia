@@ -480,7 +480,7 @@ void verify_graph_and_park_restore_parity(const GpuContext& ctx) {
     SEPPIA_TEST_NEAR(rms_ratio(post_y, eager_m4), 1.0, 1e-12);
 
     store->clear();
-    cache.clear();
+    cache.clear(ctx.stream.get());
 }
 
 }  // namespace
