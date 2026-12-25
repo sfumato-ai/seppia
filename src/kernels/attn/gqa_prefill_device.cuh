@@ -925,6 +925,12 @@ void launch_gqa_prefill_sparse_grouped_bf16_rot(const GqaPrefill& args, const ui
                                                 int kv_len, int gate_hs, int gate_rs,
                                                 float scale_log2e, int g_offset,
                                                 cudaStream_t stream, int tail_tok_bias = 0);
+void launch_gqa_prefill_sparse_grouped_u8_seal_cached(const GqaPrefill& args, int kv_len,
+                                                      int gate_hs, int gate_rs, float scale_log2e,
+                                                      const uint16_t* d_k_bf16,
+                                                      const uint16_t* d_v_bf16,
+                                                      const int32_t* d_blk_to_slot, int g_offset,
+                                                      cudaStream_t stream);
 void launch_gqa_prefill_sparse_seal_cached(const GqaPrefill& args, int qi_offset, int qb_n,
                                            int kv_len, int gate_hs, int gate_rs, float scale_log2e,
                                            const uint16_t* d_k_bf16, const uint16_t* d_v_bf16,
