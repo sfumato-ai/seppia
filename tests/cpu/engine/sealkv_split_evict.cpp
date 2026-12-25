@@ -994,6 +994,68 @@ void test_concurrent_c4_8thread_hard_cap_tsan() {
     }
 }
 
+void test_issue589_sealkv_checkpoint_gates_reuse_and_disk_flush() {
+    auto make_fingerprint = [] {
+        tier::Fingerprint fp{};
+        fp.model_hash = 0x5E41BEEFULL;
+        fp.kv_format = kv::Format::seal4;
+        fp.kv_page_tokens = 16;
+        return fp;
+    };
+    const auto prompt = make_tokens(1029, 4200);
+    const int aligned_prompt = (static_cast<int>(prompt.size()) / 16) * 16;
+
+    for (const int ckpt_slots : {0, 1}) {
+        test::TempDir tmp(ckpt_slots == 0 ? "sealkv_issue589_ckpt0" : "sealkv_issue589_ckpt1");
+        auto disk = tier::disk::open(tmp.path(), std::size_t{32} << 20, make_fingerprint());
+        HostAndDiskTierStore store(std::size_t{4} << 20, std::move(disk));
+        std::atomic<int> park_calls{0};
+        std::atomic<int> restore_calls{0};
+
+        const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                     .page_tokens = 16,
+                                     .min_prefix_align_tokens = 16,
+                                     .max_slots = 1,
+                                     .recommended_max_slots = 1,
+                                     .max_kv_pages = 512,
+                                     .mapped_kv_pages = 128,
+                                     .checkpoint_slots = ckpt_slots};
+        SealFakeRuntime runtime(spec, 8192, kv::Format::seal4);
+        runtime.init_batch_pool({1, 512, 128, ckpt_slots, 0});
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = 512;
+        cfg.min_park_tokens = 256;
+        engine::Loop loop(runtime, nullptr, &store, cfg,
+                          make_host_tier_ops(store, park_calls, restore_calls));
+
+        const GenerateStats st1 = loop.generate(Prompt{.ids = prompt}, 16,
+                                                Sampling{.temperature = 0.0f}, {},
+                                                [](std::span<const int32_t>) { return true; });
+        SEPPIA_TEST_EQ(st1.finish, FinishReason::length);
+        SEPPIA_TEST_EQ(st1.reuse, ReuseMode::none);
+
+        const GenerateStats st2 = loop.generate(Prompt{.ids = prompt}, 16,
+                                                Sampling{.temperature = 0.0f}, {},
+                                                [](std::span<const int32_t>) { return true; });
+        SEPPIA_TEST_EQ(st2.finish, FinishReason::length);
+        SEPPIA_TEST_CHECK(store.stats().disk.has_value());
+        SEPPIA_TEST_EQ(store.stats().disk->slots_used, 0);
+        if (ckpt_slots == 0) {
+            SEPPIA_TEST_EQ(st2.reuse, ReuseMode::none);
+            SEPPIA_TEST_EQ(st2.reused_tokens, 0);
+            SEPPIA_TEST_EQ(loop.force_park_to_disk(), std::size_t{0});
+            SEPPIA_TEST_EQ(store.stats().disk->slots_used, 0);
+        } else {
+            SEPPIA_TEST_EQ(st2.reuse, ReuseMode::checkpoint);
+            SEPPIA_TEST_EQ(st2.reused_tokens, aligned_prompt);
+            SEPPIA_TEST_CHECK(loop.force_park_to_disk() >= 1u);
+            SEPPIA_TEST_CHECK(store.stats().disk->slots_used >= 1);
+        }
+        loop.stop();
+        loop.kv_pool().verify_invariants();
+    }
+}
+
 }
 
 int main() {
@@ -1002,5 +1064,6 @@ int main() {
         test_multi_split_sealkv_with_host_disk_tier();
         test_post_attach_radix_split_under_active_pressure();
         test_concurrent_c4_8thread_hard_cap_tsan();
+        test_issue589_sealkv_checkpoint_gates_reuse_and_disk_flush();
     });
 }
