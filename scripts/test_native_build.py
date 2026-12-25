@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Configure-probe tests for the native build options (no compilation, no GPU).
 
-Probes the SEPPIA_TARGET_ARCH / SEPPIA_ENABLE_LEGACY_ARCH / SEPPIA_HOST_NATIVE
-knobs and the cmake/NativeHardwareDetect.cmake GPU auto-detection by running
-CMake configure-only passes against the real CMakeLists.txt. Skipped when no
+Probes the SEPPIA_TARGET_ARCH / SEPPIA_ENABLE_LEGACY_ARCH / SEPPIA_HOST_NATIVE /
+SEPPIA_CPU_ARCH / SEPPIA_CPU_TUNE / SEPPIA_LTO_MODE knobs and the
+cmake/NativeHardwareDetect.cmake GPU auto-detection by running CMake
+configure-only passes against the real CMakeLists.txt. Skipped when no
 CMake, C++ compiler, or CUDA toolkit is available.
 """
 
@@ -149,6 +150,68 @@ class NativeBuildConfigureProbes(unittest.TestCase):
         out = _norm(proc.stdout + proc.stderr)
         self.assertIn("detected GPU 0 -> CUDA architecture 120a", out)
         self.assertIn("single-arch build restricted to 120a", out)
+
+    def test_lto_mode_resolution(self) -> None:
+        cases = {
+            "off": r"LTO mode: off",
+            "thin": r"LTO mode: thin( \(unsupported, off\))?",
+            "full": r"LTO mode: full( \(unsupported, off\))?",
+        }
+        for mode, expected in cases.items():
+            with self.subTest(mode=mode):
+                build_dir = os.path.join(self._tmp, f"lto-{mode}")
+                proc = self._configure(
+                    build_dir,
+                    [
+                        "-DSEPPIA_ENABLE_LEGACY_ARCH=OFF",
+                        f"-DSEPPIA_LTO_MODE={mode}",
+                    ],
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                out = _norm(proc.stdout + proc.stderr)
+                self.assertRegex(out, expected)
+        with self.subTest(mode="bogus"):
+            # Unknown values warn (CMake prints warnings at the end of the
+            # output, after the summary) and fall back to auto.
+            build_dir = os.path.join(self._tmp, "lto-bogus")
+            proc = self._configure(
+                build_dir,
+                [
+                    "-DSEPPIA_ENABLE_LEGACY_ARCH=OFF",
+                    "-DSEPPIA_LTO_MODE=bogus",
+                ],
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            out = _norm(proc.stdout + proc.stderr)
+            self.assertIn("unknown SEPPIA_LTO_MODE='bogus'", out)
+            self.assertRegex(out, r"LTO mode: auto \(off\)")
+
+    def test_custom_cpu_arch_tuning(self) -> None:
+        build_dir = os.path.join(self._tmp, "custom-cpu")
+        proc = self._configure(
+            build_dir,
+            [
+                "-DSEPPIA_ENABLE_LEGACY_ARCH=OFF",
+                "-DSEPPIA_CPU_ARCH=x86-64-v2",
+                "-DSEPPIA_CPU_TUNE=generic",
+            ],
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        out = _norm(proc.stdout + proc.stderr)
+        self.assertIn("host-native flags: -march=x86-64-v2 -mtune=generic", out)
+
+    def test_cpu_arch_rejects_shell_metacharacters(self) -> None:
+        build_dir = os.path.join(self._tmp, "cpu-injection")
+        proc = self._configure(
+            build_dir,
+            [
+                "-DSEPPIA_ENABLE_LEGACY_ARCH=OFF",
+                "-DSEPPIA_CPU_ARCH=x86_64;rm",
+            ],
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        out = _norm(proc.stdout + proc.stderr)
+        self.assertRegex(out, r"rejecting SEPPIA_CPU_ARCH='x86_64;rm'")
 
     def test_default_configure_is_untouched(self) -> None:
         build_dir = os.path.join(self._tmp, "default")
