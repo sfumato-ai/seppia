@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import os
 import platform
 import re
@@ -11,6 +12,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,7 +40,29 @@ def _ctest_cfg_flags(build_dir: Path) -> list[str]:
 
 
 def _default_ctest_jobs() -> int:
-    return 1
+    return max(1, os.cpu_count() or 1)
+
+
+def _run_parallel(cmds: list[list[str]], max_workers: int) -> None:
+    def _exec(cmd: list[str]) -> tuple[list[str], int, float, str]:
+        t0 = time.monotonic()
+        res = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        return cmd, res.returncode, time.monotonic() - t0, res.stdout
+
+    workers = max(1, min(max_workers, len(cmds)))
+    failures: list[tuple[list[str], int, str]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        for cmd, rc, dt, out in pool.map(_exec, cmds):
+            label = cmd[-1] if len(cmd) >= 2 else _fmt_cmd(cmd)
+            if rc == 0:
+                print(f"PASS  {label} ({dt:.2f}s)", flush=True)
+            else:
+                print(f"FAIL  {label} (exit {rc}, {dt:.2f}s)", file=sys.stderr, flush=True)
+                failures.append((cmd, rc, out))
+    if failures:
+        for cmd, rc, out in failures:
+            print(f"\n==> FAILED (exit {rc}): {_fmt_cmd(cmd)}\n{out}", file=sys.stderr, flush=True)
+        raise SystemExit(failures[0][1])
 
 
 def _ctest_zero_skip(
@@ -178,8 +202,9 @@ def step_lint(base: str | None = None) -> None:
     ]
     if sys.platform.startswith("linux"):
         self_tests.append("scripts/test_profile_mem.py")
-    for self_test in self_tests:
-        _run([py, self_test])
+    max_workers = min(8, os.cpu_count() or 4)
+    print(f"\n==> Running {len(self_tests)} Python self-tests in parallel (workers={max_workers})", flush=True)
+    _run_parallel([[py, t] for t in self_tests], max_workers=max_workers)
 
 
 def _maybe_check_isa_isolation(build_dir: Path) -> None:
@@ -258,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--baseline", default=None, help="Optional spills ratchet baseline JSON")
     ap.add_argument("--base", default=None, help="Optional git base ref for diff-scoped dead-wiring lint check")
     ap.add_argument("--repeat", type=int, default=5, help="Repeat count for ctest-mt (default: 5)")
-    ap.add_argument("--jobs", type=int, default=None, help="Parallel CTest workers for CPU/MT steps (default: 1)")
+    ap.add_argument("--jobs", type=int, default=None, help="Parallel CTest workers for CPU/MT steps (default: all CPU cores)")
     ap.add_argument("--bin", dest="seppia_bin", default=None, help="seppia binary for --step release-gpu")
     ap.add_argument("--manifest", default=None, help="Checkpoint manifest JSON for --step release-gpu")
     ap.add_argument("--compare-baseline", default=None, help="Release baseline JSON for --step release-gpu")

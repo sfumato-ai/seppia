@@ -157,6 +157,9 @@
     {
       "name": "cpu-tests",
       "configurePreset": "cpu-tests",
+      "execution": {
+        "jobs": 4
+      },
       "output": {
         "outputOnFailure": true
       },
@@ -169,6 +172,9 @@
     {
       "name": "dev",
       "configurePreset": "dev",
+      "execution": {
+        "jobs": 4
+      },
       "output": {
         "outputOnFailure": true
       },

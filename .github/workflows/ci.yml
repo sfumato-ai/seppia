@@ -5,6 +5,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -12,7 +15,7 @@ concurrency:
 jobs:
   lint:
     name: Static Lint & Python Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -22,7 +25,7 @@ jobs:
   cpu-tests:
     name: CPU Tests (${{ matrix.os_label }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -33,88 +36,36 @@ jobs:
           - runner: windows-2022
             os_label: windows-x86_64
             cache_prefix: ci-cpu-win-msvc2022
-
     steps:
-      - name: Configure Windows Defender exclusions and D-drive temp
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $fastTmp = "$env:RUNNER_TEMP\tmp"
-          New-Item -ItemType Directory -Force -Path $fastTmp | Out-Null
-          "TEMP=$fastTmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "TMP=$fastTmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          try {
-            foreach ($p in @(
-              $env:GITHUB_WORKSPACE,
-              $env:RUNNER_TEMP,
-              "C:\Program Files\Microsoft Visual Studio"
-            )) {
-              if ($p) { Add-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue }
-            }
-            foreach ($proc in @("cl.exe", "link.exe", "lib.exe", "ninja.exe", "sccache.exe")) {
-              Add-MpPreference -ExclusionProcess $proc -ErrorAction SilentlyContinue
-            }
-          } catch {
-            Write-Warning "Skipping Windows Defender exclusions: $_"
-          }
+      - uses: actions/checkout@v4
 
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Setup Windows fast build environment
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/setup-windows-fast
 
       - name: Install Linux C++20 toolchain (g++-13, Ninja, libsqlite3)
         if: runner.os == 'Linux'
+        uses: ./.github/actions/install-apt
+        with:
+          packages: "g++-13 gcc-13 ninja-build libsqlite3-0"
+
+      - name: Configure Linux compiler env
+        if: runner.os == 'Linux'
         shell: bash
         run: |
-          set -euo pipefail
-          for attempt in 1 2 3 4 5; do
-            sudo apt-get -o Acquire::Retries=10 update && \
-              sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-                g++-13 gcc-13 ninja-build libsqlite3-0 && break
-            if [[ "${attempt}" -eq 5 ]]; then
-              echo "apt failed after 5 attempts" >&2
-              exit 1
-            fi
-            echo "apt attempt ${attempt} failed, retrying in 15s..." >&2
-            sleep 15
-          done
-          command -v g++-13 >/dev/null
           echo "CC=gcc-13" >> "$GITHUB_ENV"
           echo "CXX=g++-13" >> "$GITHUB_ENV"
           echo "CMAKE_GENERATOR=Ninja" >> "$GITHUB_ENV"
 
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Setup sccache (Cloudflare R2)
+        uses: ./.github/actions/setup-sccache-r2
         with:
-          version: "v0.22.0"
-          disable_annotations: "true"
-
-      - name: Configure sccache (Cloudflare R2 with local fallback)
-        shell: bash
-        env:
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: |
-          set -euo pipefail
-          sccache --version
-          echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
-          echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
-          if [[ -n "${R2_BUCKET}" && -n "${R2_ENDPOINT}" && -n "${R2_ACCESS_KEY_ID}" && -n "${R2_SECRET_ACCESS_KEY}" ]]; then
-            echo "SCCACHE_BUCKET=${R2_BUCKET}" >> "$GITHUB_ENV"
-            echo "SCCACHE_ENDPOINT=${R2_ENDPOINT}" >> "$GITHUB_ENV"
-            echo "SCCACHE_REGION=auto" >> "$GITHUB_ENV"
-            echo "SCCACHE_S3_KEY_PREFIX=${{ matrix.cache_prefix }}" >> "$GITHUB_ENV"
-            echo "SCCACHE_S3_USE_SSL=true" >> "$GITHUB_ENV"
-            echo "AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}" >> "$GITHUB_ENV"
-            echo "AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}" >> "$GITHUB_ENV"
-            echo "sccache remote storage: Cloudflare R2 (${R2_BUCKET}/${{ matrix.cache_prefix }})"
-          else
-            echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache" >> "$GITHUB_ENV"
-            echo "SCCACHE_CACHE_SIZE=2G" >> "$GITHUB_ENV"
-            echo "sccache remote storage: disabled (fork PR or missing secrets), using local cache"
-          fi
+          prefix: ${{ matrix.cache_prefix }}
+          fallback-size: "2G"
+          bucket: ${{ secrets.R2_BUCKET }}
+          endpoint: ${{ secrets.R2_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
       - name: Setup MSVC 2022 environment
         if: runner.os == 'Windows'
@@ -122,7 +73,7 @@ jobs:
         with:
           arch: x64
 
-      - name: Configure Windows CMake environment
+      - name: Configure Windows compiler env
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -135,18 +86,15 @@ jobs:
         run: |
           set -euo pipefail
           sccache --zero-stats || true
-          if [[ "${RUNNER_OS}" == "Linux" ]]; then
-            cmake --preset cpu-tests \
-              -DSEPPIA_WARNINGS_AS_ERRORS=ON \
-              -DCMAKE_C_COMPILER_LAUNCHER=sccache \
-              -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
-          else
-            cmake --preset cpu-tests \
-              -DSEPPIA_WARNINGS_AS_ERRORS=ON \
-              -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded \
-              -DCMAKE_C_COMPILER_LAUNCHER=sccache \
-              -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          EXTRA_FLAGS=()
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            EXTRA_FLAGS+=(-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded)
           fi
+          cmake --preset cpu-tests \
+            -DSEPPIA_WARNINGS_AS_ERRORS=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
           cmake --build --preset cpu-tests --parallel
 
       - name: Show sccache stats & stop server
@@ -174,61 +122,31 @@ jobs:
   linux-cpu-asan:
     name: Linux CPU Tests (Clang 18 · ASan + LSan + UBSan)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 35
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Install Linux C++20 toolchain (clang-18, Ninja, libsqlite3)
+        uses: ./.github/actions/install-apt
+        with:
+          packages: "clang-18 libstdc++-14-dev ninja-build libsqlite3-0"
+
+      - name: Configure Clang 18 compiler env
         shell: bash
         run: |
-          set -euo pipefail
-          for attempt in 1 2 3 4 5; do
-            sudo apt-get -o Acquire::Retries=10 update && \
-              sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-                clang-18 libstdc++-14-dev ninja-build libsqlite3-0 && break
-            if [[ "${attempt}" -eq 5 ]]; then
-              echo "apt failed after 5 attempts" >&2
-              exit 1
-            fi
-            echo "apt attempt ${attempt} failed, retrying in 15s..." >&2
-            sleep 15
-          done
           clang++-18 --version
           echo "CC=clang-18" >> "$GITHUB_ENV"
           echo "CXX=clang++-18" >> "$GITHUB_ENV"
 
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Setup sccache (Cloudflare R2)
+        uses: ./.github/actions/setup-sccache-r2
         with:
-          version: "v0.22.0"
-          disable_annotations: "true"
-
-      - name: Configure sccache (Cloudflare R2 with local fallback)
-        shell: bash
-        env:
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: |
-          set -euo pipefail
-          sccache --version
-          echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
-          echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
-          if [[ -n "${R2_BUCKET}" && -n "${R2_ENDPOINT}" && -n "${R2_ACCESS_KEY_ID}" && -n "${R2_SECRET_ACCESS_KEY}" ]]; then
-            echo "SCCACHE_BUCKET=${R2_BUCKET}" >> "$GITHUB_ENV"
-            echo "SCCACHE_ENDPOINT=${R2_ENDPOINT}" >> "$GITHUB_ENV"
-            echo "SCCACHE_REGION=auto" >> "$GITHUB_ENV"
-            echo "SCCACHE_S3_KEY_PREFIX=ci-asan-linux-ubuntu24-clang18" >> "$GITHUB_ENV"
-            echo "SCCACHE_S3_USE_SSL=true" >> "$GITHUB_ENV"
-            echo "AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}" >> "$GITHUB_ENV"
-            echo "AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}" >> "$GITHUB_ENV"
-            echo "sccache remote storage: Cloudflare R2 (${R2_BUCKET}/ci-asan-linux-ubuntu24-clang18)"
-          else
-            echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache" >> "$GITHUB_ENV"
-            echo "SCCACHE_CACHE_SIZE=2G" >> "$GITHUB_ENV"
-          fi
+          prefix: ci-asan-linux-ubuntu24-clang18
+          fallback-size: "2G"
+          bucket: ${{ secrets.R2_BUCKET }}
+          endpoint: ${{ secrets.R2_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
       - name: Configure and build CPU ASan + UBSan + LSan (-DSEPPIA_WARNINGS_AS_ERRORS=ON)
         shell: bash
@@ -259,63 +177,42 @@ jobs:
           python3 scripts/premerge_gate.py --step ctest-cpu --build build/cpu-asan --jobs "$(nproc)"
 
   linux-cpu-tsan:
-    name: Linux CPU Tests (GCC 13 · TSan + 5x MT Stress)
+    name: Linux CPU Tests (GCC 13 · ${{ matrix.label }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: "TSan CPU Suite"
+            step: "ctest-cpu"
+            extra_args: ""
+          - label: "TSan 5x MT Stress"
+            step: "ctest-mt"
+            extra_args: "--repeat 5"
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Install Linux C++20 toolchain (g++-13, Ninja, libsqlite3)
+        uses: ./.github/actions/install-apt
+        with:
+          packages: "g++-13 gcc-13 ninja-build libsqlite3-0"
+
+      - name: Configure GCC 13 compiler env
         shell: bash
         run: |
-          set -euo pipefail
-          for attempt in 1 2 3 4 5; do
-            sudo apt-get -o Acquire::Retries=10 update && \
-              sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-                g++-13 gcc-13 ninja-build libsqlite3-0 && break
-            if [[ "${attempt}" -eq 5 ]]; then
-              echo "apt failed after 5 attempts" >&2
-              exit 1
-            fi
-            echo "apt attempt ${attempt} failed, retrying in 15s..." >&2
-            sleep 15
-          done
-          command -v g++-13 >/dev/null
           echo "CC=gcc-13" >> "$GITHUB_ENV"
           echo "CXX=g++-13" >> "$GITHUB_ENV"
 
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Setup sccache (Cloudflare R2)
+        uses: ./.github/actions/setup-sccache-r2
         with:
-          version: "v0.22.0"
-          disable_annotations: "true"
-
-      - name: Configure sccache (Cloudflare R2 with local fallback)
-        shell: bash
-        env:
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: |
-          set -euo pipefail
-          sccache --version
-          echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
-          echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
-          if [[ -n "${R2_BUCKET}" && -n "${R2_ENDPOINT}" && -n "${R2_ACCESS_KEY_ID}" && -n "${R2_SECRET_ACCESS_KEY}" ]]; then
-            echo "SCCACHE_BUCKET=${R2_BUCKET}" >> "$GITHUB_ENV"
-            echo "SCCACHE_ENDPOINT=${R2_ENDPOINT}" >> "$GITHUB_ENV"
-            echo "SCCACHE_REGION=auto" >> "$GITHUB_ENV"
-            echo "SCCACHE_S3_KEY_PREFIX=ci-tsan-linux-ubuntu24-gcc13" >> "$GITHUB_ENV"
-            echo "SCCACHE_S3_USE_SSL=true" >> "$GITHUB_ENV"
-            echo "AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}" >> "$GITHUB_ENV"
-            echo "AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}" >> "$GITHUB_ENV"
-            echo "sccache remote storage: Cloudflare R2 (${R2_BUCKET}/ci-tsan-linux-ubuntu24-gcc13)"
-          else
-            echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache" >> "$GITHUB_ENV"
-            echo "SCCACHE_CACHE_SIZE=2G" >> "$GITHUB_ENV"
-          fi
+          prefix: ci-tsan-linux-ubuntu24-gcc13
+          fallback-size: "2G"
+          bucket: ${{ secrets.R2_BUCKET }}
+          endpoint: ${{ secrets.R2_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
       - name: Configure and build CPU TSan (-DSEPPIA_WARNINGS_AS_ERRORS=ON)
         shell: bash
@@ -335,12 +232,10 @@ jobs:
           sccache --show-stats || true
           sccache --stop-server || true
 
-      - name: Run CPU tests under TSan (zero skips + 5x all-MT stress)
+      - name: Run ${{ matrix.label }} under TSan
         shell: bash
         env:
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
         run: |
           set -euo pipefail
-          JOBS="$(nproc)"
-          python3 scripts/premerge_gate.py --step ctest-cpu --build build/cpu-tsan --jobs "${JOBS}"
-          python3 scripts/premerge_gate.py --step ctest-mt --build build/cpu-tsan --repeat 5 --jobs "${JOBS}"
+          python3 scripts/premerge_gate.py --step "${{ matrix.step }}" --build build/cpu-tsan --jobs "$(nproc)" ${{ matrix.extra_args }}
