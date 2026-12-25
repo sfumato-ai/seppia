@@ -41,6 +41,31 @@ namespace fs = std::filesystem;
 #ifdef _WIN32
 constexpr std::size_t k_max_win_read_bytes = std::size_t{64} << 20;
 
+HANDLE reopen_buffered_no_reparse(const fs::path& path, DWORD access,
+                                  DWORD* out_err = nullptr) noexcept {
+    HANDLE h = CreateFileW(path.c_str(), access | FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                           nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (out_err) *out_err = GetLastError();
+        return INVALID_HANDLE_VALUE;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(h, &info)) {
+        if (out_err) *out_err = GetLastError();
+        (void)CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        if (out_err) *out_err = ERROR_ACCESS_DENIED;
+        (void)CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (out_err) *out_err = ERROR_SUCCESS;
+    return h;
+}
+
 struct WinBatchEvents {
     std::array<HANDLE, detail::k_direct_batch_max_ops> handles{};
 
@@ -662,11 +687,9 @@ void DirectWriter::truncate_and_close(std::size_t exact_bytes) {
     const bool was_direct = is_direct_.exchange(false, std::memory_order_acq_rel);
     HANDLE h = old_h;
     if (was_direct) {
-        h = ReOpenFile(old_h, GENERIC_WRITE,
-                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                       FILE_ATTRIBUTE_NORMAL);
-        const DWORD reopen_err = h == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
         (void)CloseHandle(old_h);
+        DWORD reopen_err = ERROR_SUCCESS;
+        h = reopen_buffered_no_reparse(path_, GENERIC_WRITE, &reopen_err);
         if (h == INVALID_HANDLE_VALUE) {
             throw std::runtime_error("DirectWriter::truncate_and_close: cannot reopen " +
                                      path_utf8(path_) + " (win32 error " +
@@ -755,11 +778,11 @@ void DirectWriter::pwrite_aligned(std::size_t aligned_offset, const void* aligne
             const DWORD err = GetLastError();
             if (err == ERROR_INVALID_PARAMETER &&
                 is_direct_.exchange(false, std::memory_order_acq_rel)) {
-                HANDLE buffered = ReOpenFile(
-                    static_cast<HANDLE>(handle_), GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_ATTRIBUTE_NORMAL);
+                (void)CloseHandle(static_cast<HANDLE>(handle_));
+                handle_ = nullptr;
+                HANDLE buffered =
+                    reopen_buffered_no_reparse(path_, GENERIC_READ | GENERIC_WRITE);
                 if (buffered != INVALID_HANDLE_VALUE) {
-                    (void)CloseHandle(static_cast<HANDLE>(handle_));
                     handle_ = buffered;
                     continue;
                 }

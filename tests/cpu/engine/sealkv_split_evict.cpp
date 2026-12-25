@@ -1011,20 +1011,28 @@ void test_evict_cached_above_preserves_active_pinned_seal_checkpoint() {
     SEPPIA_TEST_CHECK(dummy >= 0);
 
     const auto p288 = make_tokens(288, 1000);
-    const int32_t s1 = pool.admit_slot(2, {}, 18, 0);
-    SEPPIA_TEST_CHECK(s1 >= 0);
-    const KvSealResult sealed = pool.seal_pages(s1, p288);
+    const int32_t s0 = pool.admit_slot(2, {}, 18, 0);
+    SEPPIA_TEST_CHECK(s0 >= 0);
+    const KvSealResult sealed = pool.seal_pages(s0, p288);
     SEPPIA_TEST_CHECK(sealed.newly_sealed_pages > 0);
+    pool.release_slot(s0);
+
+    SEPPIA_TEST_EQ(pool.page_refcount(20), 0);
+    SEPPIA_TEST_EQ(pool.page_refcount(21), 0);
+
+    const int32_t s1 = pool.admit_slot(3, {}, 18, 0);
+    SEPPIA_TEST_CHECK(s1 >= 0);
     const KvCheckpointResult ckpt =
         pool.attach_checkpoint(s1, p288, {}, false, true, KvEvictPolicy::all);
     SEPPIA_TEST_CHECK(ckpt.checkpoint_slot >= 0 && ckpt.is_newly_attached);
 
-    pool.trim_tail_pages(s1, 0);
     (void)pool.evict_cached_above(20);
     SEPPIA_TEST_EQ(pool.find_checkpoint_slot(p288, {}, 0), ckpt.checkpoint_slot);
     pool.verify_invariants();
 
     pool.release_slot(s1);
+    (void)pool.evict_cached_above(20);
+    SEPPIA_TEST_EQ(pool.find_checkpoint_slot(p288, {}, 0), -1);
     pool.release_slot(dummy);
     pool.verify_invariants();
 }
