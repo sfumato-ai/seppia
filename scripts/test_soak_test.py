@@ -1043,7 +1043,8 @@ class SoakTestSuite(unittest.TestCase):
                 return 1
 
             def CloseHandle(self, handle: Any) -> int:
-                self.closed.append(int(handle))
+                val = handle.value if isinstance(handle, ctypes.c_void_p) else int(handle)
+                self.closed.append(int(val))
                 return 1
 
         fk = FakeKernel32()
@@ -1098,6 +1099,187 @@ class SoakTestSuite(unittest.TestCase):
                 self.assertAlmostEqual(procs.get(777, 0.0), 1024.0, places=1)
             finally:
                 mon.close()
+
+    def test_windows_64bit_handle_argtypes_and_restype_no_truncation(self) -> None:
+        import ctypes
+
+        high_handle = 0x1_0000_8000_BEEF
+
+        class _StubFn:
+            def __init__(self, impl: Any) -> None:
+                self._impl = impl
+                self.argtypes: Any = None
+                self.restype: Any = None
+                self.calls: list[tuple[Any, ...]] = []
+
+            def __call__(self, *args: Any) -> Any:
+                self.calls.append(args)
+                return self._impl(*args)
+
+        seen_handles: list[int] = []
+
+        def open_impl(_access: Any, _inherit: Any, pid: Any) -> int:
+            return high_handle if int(pid.value) == 999 else 0
+
+        def mem_impl(handle: Any, counters_ptr: Any, _size: Any) -> int:
+            self.assertIsInstance(handle, ctypes.c_void_p)
+            seen_handles.append(int(handle.value))
+            counters_ptr._obj.WorkingSetSize = 256 * 1024 * 1024
+            return 1
+
+        def hcnt_impl(handle: Any, out_ptr: Any) -> int:
+            self.assertIsInstance(handle, ctypes.c_void_p)
+            seen_handles.append(int(handle.value))
+            out_ptr._obj.value = 42
+            return 1
+
+        def close_impl(handle: Any) -> int:
+            self.assertIsInstance(handle, ctypes.c_void_p)
+            seen_handles.append(int(handle.value))
+            return 1
+
+        class FakeWin64:
+            def __init__(self) -> None:
+                self.OpenProcess = _StubFn(open_impl)
+                self.K32GetProcessMemoryInfo = _StubFn(mem_impl)
+                self.GetProcessHandleCount = _StubFn(hcnt_impl)
+                self.CloseHandle = _StubFn(close_impl)
+
+        w64 = FakeWin64()
+        rss_mib, fd_count = soak_test._sample_windows_host(999, kernel32=w64, psapi=w64)
+        self.assertAlmostEqual(rss_mib, 256.0, places=3)
+        self.assertEqual(fd_count, 42)
+        self.assertIs(w64.OpenProcess.restype, ctypes.c_void_p)
+        self.assertEqual(w64.OpenProcess.argtypes, [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32])
+        self.assertEqual(w64.CloseHandle.argtypes, [ctypes.c_void_p])
+        self.assertIs(w64.CloseHandle.restype, ctypes.c_int)
+        self.assertEqual(w64.GetProcessHandleCount.argtypes[0], ctypes.c_void_p)
+        self.assertEqual(w64.K32GetProcessMemoryInfo.argtypes[0], ctypes.c_void_p)
+        self.assertEqual(seen_handles, [high_handle, high_handle, high_handle])
+
+    def test_validate_cmd_fail_closed_cancel_storm_empty_golden_and_gpu_index(self) -> None:
+        # BUG 5: _run_validate_cmd must NEVER silently return 0.0 on bad/empty/pass=False output
+        for label, stdout in (
+            ("empty", ""),
+            ("non_json", "not json at all"),
+            ("json_list", "[1, 2, 3]"),
+            ("missing_max_kl", '{"pass": true}'),
+            ("bool_max_kl", '{"pass": true, "max_kl": false}'),
+            ("str_max_kl", '{"pass": true, "max_kl": "0.0"}'),
+            ("nan_max_kl", '{"pass": true, "max_kl": NaN}'),
+            ("pass_false", '{"pass": false, "max_kl": 0.0}'),
+        ):
+            with (
+                self.subTest(validate=label),
+                mock.patch.object(
+                    soak_test.subprocess,
+                    "run",
+                    return_value=mock.Mock(returncode=0, stdout=stdout, stderr=""),
+                ),
+                self.assertRaises(RuntimeError),
+            ):
+                soak_test._run_validate_cmd("seppia validate")
+
+        with mock.patch.object(
+            soak_test.subprocess,
+            "run",
+            return_value=mock.Mock(returncode=0, stdout='{"pass": true, "max_kl": 0.0002}', stderr=""),
+        ):
+            self.assertAlmostEqual(soak_test._run_validate_cmd("seppia validate"), 0.0002, places=6)
+
+        # BUG 6a: _run_cancel_storm fails closed if any abort stream returns False (0 SSE chunks)
+        with (
+            mock.patch.object(soak_test, "_abort_one_sse_stream", side_effect=[True, False]),
+            self.assertRaisesRegex(RuntimeError, "0 data chunks"),
+        ):
+            soak_test._run_cancel_storm("http://127.0.0.1:8080", "mock", 2, timeout_s=5.0)
+
+        # BUG 6b: empty golden_solo from warmup identity suite fails closed
+        steady = _SequenceSampler([soak_test.ProcessSample(18000.0, 2048.0, 32)])
+        with _FakeSoakServer() as srv:
+            real_id = soak_test.serve_id.run_identity_suite
+            calls = {"n": 0}
+
+            def empty_warm_solo(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                calls["n"] += 1
+                res = real_id(*args, **kwargs)
+                if calls["n"] == 1:
+                    res["solo"] = {}
+                return res
+
+            with mock.patch.object(soak_test.serve_id, "run_identity_suite", side_effect=empty_warm_solo):
+                rep_empty = soak_test.run_soak(
+                    srv.url,
+                    server_pid=1,
+                    log_path=None,
+                    max_cycles=2,
+                    concurrency=2,
+                    cancel_burst_size=1,
+                    sampler=steady,
+                    clock=_FakeClock(step_s=60.0),
+                    sleep_fn=lambda _s: None,
+                )
+            self.assertFalse(rep_empty["passed"])
+            self.assertTrue(any("empty golden_solo" in f for f in rep_empty["failures"]), rep_empty["failures"])
+
+        # BUG 3: gpu_index forwarded from CLI and run_soak -> ProcessSampler -> profile_mem.GpuMonitor
+        seen_gpu_indices: list[int | None] = []
+
+        class _RecordingSampler:
+            def __init__(self, gpu_index: int | None = None) -> None:
+                seen_gpu_indices.append(gpu_index)
+
+            def sample(self, _pid: int) -> soak_test.ProcessSample:
+                return soak_test.ProcessSample(18000.0, 2048.0, 32)
+
+            def close(self) -> None:
+                return
+
+        with (
+            _FakeSoakServer() as srv,
+            mock.patch.object(soak_test, "ProcessSampler", _RecordingSampler),
+        ):
+            rc = soak_test.main([
+                "--url", srv.url,
+                "--cycles", "2",
+                "--concurrency", "2",
+                "--cancel-burst-size", "1",
+                "--server-pid", "4242",
+                "--gpu-index", "1",
+            ])
+            self.assertEqual(rc, 0)
+        self.assertEqual(seen_gpu_indices, [1])
+
+        # CUT 1 & 2 & 3: single source of truth imports + warn tag forwarding into exercise_auto_max_ctx
+        self.assertIs(soak_test.DEFAULT_FORBIDDEN_WARN_TAGS, soak_test.memory_growth.FORBIDDEN_ALWAYS_WARN_TAGS)
+        self.assertIs(soak_test._extract_active_slots, soak_test.memory_growth.stats_active_slots)
+
+        with _FakeSoakServer() as srv:
+            seen_kwargs: list[dict[str, Any]] = []
+            orig_probe = soak_test.memory_growth.exercise_auto_max_ctx
+
+            def wrap_probe(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                seen_kwargs.append(dict(kwargs))
+                return orig_probe(*args, **kwargs)
+
+            with mock.patch.object(soak_test.memory_growth, "exercise_auto_max_ctx", side_effect=wrap_probe):
+                rep = soak_test.run_soak(
+                    srv.url,
+                    server_pid=1,
+                    log_path=None,
+                    max_cycles=2,
+                    concurrency=2,
+                    cancel_burst_size=1,
+                    allowed_warn_tags=frozenset({"auto_embed_host"}),
+                    sampler=steady,
+                    clock=_FakeClock(step_s=60.0),
+                    sleep_fn=lambda _s: None,
+                )
+            self.assertTrue(rep["passed"], rep["failures"])
+            self.assertGreaterEqual(len(seen_kwargs), 3)
+            for kw in seen_kwargs:
+                self.assertEqual(kw.get("allowed_warn_tags"), frozenset({"auto_embed_host"}))
+                self.assertEqual(kw.get("forbidden_warn_tags"), soak_test.DEFAULT_FORBIDDEN_WARN_TAGS)
 
 
 if __name__ == "__main__":

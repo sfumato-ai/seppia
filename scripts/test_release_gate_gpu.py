@@ -2818,7 +2818,13 @@ signal.pause()
         self.assertEqual(
             gate.evaluate_case_floors(
                 "M1_auto_ctx_near_max_admit",
-                {"decode_graph": "ON(replays=10)", "perf_warns": ["auto_embed_host(x1)", "ctx_reconciled_post_capture(x1)"]},
+                {
+                    "fitted_ctx_tokens": 32768,
+                    "rejected_exact_max_tokens": True,
+                    "decode_graph": "ON(replays=10)",
+                    "decode_graph_off_count": 0,
+                    "perf_warns": ["auto_embed_host(x1)", "ctx_reconciled_post_capture(x1)"],
+                },
             ),
             [],
         )
@@ -2997,7 +3003,13 @@ signal.pause()
             {"budget_gb": 22.0, "budget_bytes": 22 * gib, "nvml_process_vram_bytes": 21 * gib, "fitted_ctx_tokens": 65536, "live_moe_slots": 220, "decode_tok_s": 110.0, "max_batch_slots": 3, "floor_collapsed": False, "perf_warns": []},
             {"budget_gb": 23.0, "budget_bytes": 23 * gib, "nvml_process_vram_bytes": 22 * gib, "fitted_ctx_tokens": 65536, "live_moe_slots": 240, "decode_tok_s": 108.0, "max_batch_slots": 4, "floor_collapsed": False, "perf_warns": []},
         ]
-        self.assertEqual(gate.evaluate_case_floors("M5_vram_budget_ladder", {"ladder_rungs": good_rungs, "perf_warns": []}), [])
+        self.assertEqual(
+            gate.evaluate_case_floors(
+                "M5_vram_budget_ladder",
+                {"ladder_rungs": good_rungs, "decode_graph": "ON(ladder)", "perf_warns": []},
+            ),
+            [],
+        )
 
         for label, mutate, needle in (
             ("over_budget", lambda r: r[0].__setitem__("nvml_process_vram_bytes", 19 * gib), "exceeds budget_bytes"),
@@ -3011,18 +3023,24 @@ signal.pause()
             rungs = copy.deepcopy(good_rungs)
             mutate(rungs)
             with self.subTest(m5=label):
-                fails = gate.evaluate_case_floors("M5_vram_budget_ladder", {"ladder_rungs": rungs, "perf_warns": []})
+                fails = gate.evaluate_case_floors(
+                    "M5_vram_budget_ladder",
+                    {"ladder_rungs": rungs, "decode_graph": "ON(ladder)", "perf_warns": []},
+                )
                 self.assertTrue(any(needle in f for f in fails), f"{label}: {fails}")
 
         # M6_1m_grow_shrink_direct_recovery GREEN & RED checks
         good_m6 = {
             "near_1m_http_200": True,
+            "fitted_ctx_tokens": 1_048_576,
             "baseline_live_slots": 240,
             "post_live_slots": 240,
             "baseline_direct_experts": 128,
             "post_direct_experts": 128,
             "baseline_decode_tok_s": 100.0,
             "post_decode_tok_s": 98.0,
+            "baseline_vram_mib": 18432.0,
+            "post_vram_mib": 18432.0,
             "vram_leak_mb": 0.0,
             "live_graph_inst_count": 0,
             "decode_graph": "ON(replays=32)",
@@ -3071,6 +3089,7 @@ signal.pause()
 
         with (
             mock.patch.object(gate, "managed_server", fake_m7_server),
+            mock.patch.object(gate.profile_mem, "discover_tree", return_value=(set(), {})),
             mock.patch.object(
                 soak_test,
                 "run_soak",
@@ -3095,9 +3114,12 @@ signal.pause()
                 with_truetok=False,
             )
         self.assertIn("--admin-port", seen_m7_args)
+        self.assertIn("--kv-disk", seen_m7_args)
+        self.assertNotIn("--kv-disk-dir", seen_m7_args)
         self.assertEqual(seen_m7_args[seen_m7_args.index("--admin-port") + 1], "19981")
         self.assertEqual(m7_soak_mock.call_args.kwargs["admin_url"], "http://127.0.0.1:19981")
         self.assertTrue(m7_soak_mock.call_args.kwargs["exercise_admin_controls"])
+        self.assertIsNotNone(m7_soak_mock.call_args.kwargs["vision_fixture"])
         self.assertEqual(gate.evaluate_case_floors("M7_mixed_soak_vision_abort_diskfull", m7_res), [])
 
         # M8_wddm_wsl2_native_parity GREEN & RED checks
@@ -3140,6 +3162,470 @@ signal.pause()
         self.assertTrue(any("cross_gpu_exhausted_count" in f for f in gate.evaluate_case_floors("M9_multigpu_isolation", {**good_m9, "cross_gpu_exhausted_count": 1})))
         self.assertTrue(any("bit_exact_parity" in f for f in gate.evaluate_case_floors("M9_multigpu_isolation", {**good_m9, "bit_exact_parity": False})))
         self.assertTrue(any("soak_gpu1" in f for f in gate.evaluate_case_floors("M9_multigpu_isolation", {**good_m9, "soak_gpu1": {"passed": False, "failures": ["vram leak"]}})))
+
+    def test_v086_bug1_m8_fail_closed_missing_fields_small_host_and_tdr_scan(self) -> None:
+        by_id = {s["id"]: s for s in gate.CASE_SPECS}
+        gib = 1024 ** 3
+
+        # Pin cap math consistent on < 12 GiB hosts (8 GiB -> 2 GiB, 10 GiB -> 3 GiB, never clamped up to 4 GiB)
+        self.assertEqual(gate.compute_wddm_pin_cap_bytes(8 * gib, 2 * gib), 2 * gib)
+        self.assertEqual(gate.compute_wddm_pin_cap_bytes(10 * gib, 2 * gib), 3 * gib)
+        self.assertEqual(gate.compute_wddm_pin_cap_bytes(32 * gib, 2 * gib), 14 * gib)
+        self.assertEqual(gate.compute_wddm_pin_cap_bytes(4 * gib, 2 * gib), 0)
+
+        # TDR / 304 / 702 crash scanner: missing log fails closed; clean log with 304/702 tokens == 0; crash markers > 0
+        with tempfile.TemporaryDirectory(prefix="seppia_m8_tdr_") as td:
+            tmp = Path(td)
+            with self.assertRaisesRegex(RuntimeError, "missing or unreadable"):
+                gate.count_tdr_or_304_crashes(tmp / "nonexistent.log")
+            clean_log = tmp / "clean.log"
+            clean_log.write_text(
+                "[seppia:perf] decode_graph=ON(replays=304) reused=702 prefilled=304 current=702\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(gate.count_tdr_or_304_crashes(clean_log), 0)
+
+            for marker in (
+                "CUDA error 304: operating system call failed",
+                "cuMemMap failed with status 304",
+                "CUDA error 702: launch timeout",
+                "cudaErrorOperatingSystem during allocation",
+                "cudaErrorLaunchTimeout on decode kernel",
+                "Windows WDDM TDR reset detected",
+            ):
+                bad_log = tmp / "bad.log"
+                bad_log.write_text(marker + "\n", encoding="utf-8")
+                with self.subTest(marker=marker):
+                    self.assertEqual(gate.count_tdr_or_304_crashes(bad_log), 1)
+
+        # _run_case M8: missing plan_doc fields fail closed; < 12 GiB host passes exact cap; TDR in log recorded
+        with tempfile.TemporaryDirectory(prefix="seppia_m8_run_") as td:
+            log = Path(td) / "m8.log"
+            log.write_text("[seppia:perf] decode_graph=ON(replays=8)\n", encoding="utf-8")
+            seen_env: dict[str, str] = {}
+
+            @contextlib.contextmanager
+            def fake_m8_server(_bin: Path, _model: Path, _extra: list[str], _port: int, *, env=None):
+                seen_env.clear()
+                if env:
+                    seen_env.update(env)
+                yield "http://127.0.0.1:19975", log
+
+            stats_ok = {
+                "gpu": {"vram_total_bytes": 24 * gib, "vram_used_bytes": 18 * gib},
+                "perf_gates": {"decode_graph": "ON(replays=8)", "fallback_notes": []},
+            }
+            probe_ok = {"fitted_ctx_tokens": 65536, "decode_graph": "ON(replays=8)", "perf_warns": []}
+
+            # RED: empty plan_doc (missing is_wddm, vmm_ram_parking, host_pin_limit_bytes) must raise RuntimeError
+            for missing_field in ("is_wddm", "vmm_ram_parking", "host_pin_limit_bytes"):
+                partial_plan = {
+                    "is_wddm": True,
+                    "vmm_ram_parking": False,
+                    "host_pin_limit_bytes": 2 * gib,
+                }
+                del partial_plan[missing_field]
+                with (
+                    self.subTest(missing=missing_field),
+                    mock.patch.object(gate, "collect_hardware_metadata", return_value={"host_ram_gib": 8.0, "vram_gib": 24.0}),
+                    mock.patch.object(gate.platform, "system", return_value="Linux"),
+                    mock.patch.object(gate.platform, "release", return_value="6.8.0"),
+                    mock.patch.object(gate.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=json.dumps(partial_plan), stderr="")),
+                    mock.patch.object(gate, "managed_server", fake_m8_server),
+                    mock.patch.object(gate, "_http_json", return_value=stats_ok),
+                    mock.patch.object(gate.memory_growth, "exercise_auto_max_ctx", return_value=probe_ok),
+                    self.assertRaisesRegex(RuntimeError, missing_field),
+                ):
+                    gate._run_case(
+                        by_id["M8_wddm_wsl2_native_parity"],
+                        seppia_bin=Path("seppia"),
+                        manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                        port=19975,
+                        with_nsys=False,
+                        with_truetok=False,
+                    )
+
+            # GREEN on 8 GiB (< 12 GiB) host: SEPPIA_HOST_PIN_LIMIT_MB == 2048, passes evaluate_case_floors
+            full_plan_8g = {"is_wddm": True, "vmm_ram_parking": False, "host_pin_limit_bytes": 2 * gib}
+            with (
+                mock.patch.object(gate, "collect_hardware_metadata", return_value={"host_ram_gib": 8.0, "vram_gib": 24.0}),
+                mock.patch.object(gate.platform, "system", return_value="Linux"),
+                mock.patch.object(gate.platform, "release", return_value="6.8.0"),
+                mock.patch.object(gate.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=json.dumps(full_plan_8g), stderr="")),
+                mock.patch.object(gate, "managed_server", fake_m8_server),
+                mock.patch.object(gate, "_http_json", return_value=stats_ok),
+                mock.patch.object(gate.memory_growth, "exercise_auto_max_ctx", return_value=probe_ok),
+            ):
+                m8_res = gate._run_case(
+                    by_id["M8_wddm_wsl2_native_parity"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                    port=19975,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+            self.assertEqual(seen_env.get("SEPPIA_HOST_PIN_LIMIT_MB"), "2048")
+            self.assertEqual(m8_res["tdr_or_304_crashes"], 0)
+            self.assertEqual(gate.evaluate_case_floors("M8_wddm_wsl2_native_parity", m8_res), [])
+
+            # RED: real TDR / 304 crash line in server log is counted and fails floor check
+            log.write_text("[seppia:perf] decode_graph=ON(replays=8)\ncudaErrorOperatingSystem (304)\n", encoding="utf-8")
+            with (
+                mock.patch.object(gate, "collect_hardware_metadata", return_value={"host_ram_gib": 8.0, "vram_gib": 24.0}),
+                mock.patch.object(gate.platform, "system", return_value="Linux"),
+                mock.patch.object(gate.platform, "release", return_value="6.8.0"),
+                mock.patch.object(gate.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=json.dumps(full_plan_8g), stderr="")),
+                mock.patch.object(gate, "managed_server", fake_m8_server),
+                mock.patch.object(gate, "_http_json", return_value=stats_ok),
+                mock.patch.object(gate.memory_growth, "exercise_auto_max_ctx", return_value=probe_ok),
+            ):
+                m8_tdr = gate._run_case(
+                    by_id["M8_wddm_wsl2_native_parity"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                    port=19975,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+            self.assertEqual(m8_tdr["tdr_or_304_crashes"], 1)
+            self.assertTrue(any("tdr_or_304_crashes" in f for f in gate.evaluate_case_floors("M8_wddm_wsl2_native_parity", m8_tdr)))
+
+    def test_v086_bug2_m6_vram_zero_direct_experts_1m_floor_and_graph_inst(self) -> None:
+        by_id = {s["id"]: s for s in gate.CASE_SPECS}
+        good_m6 = {
+            "near_1m_http_200": True,
+            "fitted_ctx_tokens": 1_048_576,
+            "baseline_live_slots": 240,
+            "post_live_slots": 240,
+            "baseline_direct_experts": 128,
+            "post_direct_experts": 128,
+            "baseline_decode_tok_s": 100.0,
+            "post_decode_tok_s": 98.0,
+            "baseline_vram_mib": 18432.0,
+            "post_vram_mib": 18432.0,
+            "vram_leak_mb": 0.0,
+            "live_graph_inst_count": 0,
+            "decode_graph": "ON(replays=32)",
+            "perf_warns": [],
+        }
+        # Floor checks: 0 live_slots, 0 direct_experts, sub-1M fitted_ctx, 0 VRAM, unmeasured graph_inst all FAIL
+        for field, bad_val, needle in (
+            ("baseline_live_slots", 0, "invalid live_slots"),
+            ("baseline_direct_experts", 0, "invalid direct_experts"),
+            ("fitted_ctx_tokens", 65536, "near-1M floor"),
+            ("baseline_vram_mib", 0.0, "invalid VRAM"),
+            ("post_vram_mib", 0.0, "invalid VRAM"),
+            ("live_graph_inst_count", None, "missing required metrics"),
+        ):
+            with self.subTest(m6_floor=field):
+                bad = dict(good_m6)
+                bad[field] = bad_val
+                if field == "baseline_live_slots":
+                    bad["post_live_slots"] = 0
+                if field == "baseline_direct_experts":
+                    bad["post_direct_experts"] = 0
+                fails = gate.evaluate_case_floors("M6_1m_grow_shrink_direct_recovery", bad)
+                self.assertTrue(any(needle in f for f in fails), f"{field}: {fails}")
+
+        # _run_case M6 wiring: fail closed on 0 VRAM, missing direct_experts, unmeasured live_graph_inst; detect real log hit
+        with tempfile.TemporaryDirectory(prefix="seppia_m6_run_") as td:
+            log = Path(td) / "m6.log"
+            base_line = (
+                "[seppia:perf] decode_graph=ON(replays=16) spec_graph=N/A kv_format=seal2 "
+                "reuse=none reused=0 prefilled=32 generated=64 accept=N/A "
+                "prefill=0.010s decode=0.500s ttft=0.010s total=0.510s\n"
+            )
+
+            def run_m6(
+                *,
+                vram_samples: list[float],
+                base_stats: dict[str, Any],
+                post_stats: dict[str, Any],
+                extra_post_log: str = "",
+                fitted_ctx: int = 1_048_576,
+            ) -> dict[str, Any]:
+                log.write_text(base_line, encoding="utf-8")
+                v_iter = iter(vram_samples)
+                s_iter = iter([base_stats, post_stats])
+
+                class FakeGpuMon:
+                    def __init__(self, _idx: Any) -> None:
+                        pass
+
+                    def sample(self) -> tuple[float, dict[int, float]]:
+                        val = next(v_iter)
+                        return val, {7001: val}
+
+                    def close(self) -> None:
+                        return
+
+                @contextlib.contextmanager
+                def fake_srv(_bin: Path, _model: Path, _extra: list[str], _port: int, **kw: Any):
+                    if kw.get("pid_out") is not None:
+                        kw["pid_out"].append(7001)
+                    yield "http://127.0.0.1:19974", log
+
+                def fake_chat(_url: str, _prompt: str, **_kw: Any) -> str:
+                    with log.open("a", encoding="utf-8") as fh:
+                        fh.write(base_line + extra_post_log)
+                    return "ok"
+
+                with (
+                    mock.patch.object(gate.profile_mem, "GpuMonitor", FakeGpuMon),
+                    mock.patch.object(gate, "managed_server", fake_srv),
+                    mock.patch.object(gate, "_chat_completion", side_effect=fake_chat),
+                    mock.patch.object(gate, "_http_json", side_effect=lambda *_a, **_kw: next(s_iter)),
+                    mock.patch.object(
+                        gate.memory_growth,
+                        "exercise_auto_max_ctx",
+                        return_value={"fitted_ctx_tokens": fitted_ctx, "rejected_exact_max_tokens": True},
+                    ),
+                ):
+                    return gate._run_case(
+                        by_id["M6_1m_grow_shrink_direct_recovery"],
+                        seppia_bin=Path("seppia"),
+                        manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                        port=19974,
+                        with_nsys=False,
+                        with_truetok=False,
+                    )
+
+            stats_full = {
+                "moe_cache": {"live_slots": 240, "direct_experts": 128},
+                "spill": {"min_layer_live_slots": 240},
+                "perf_gates": {"decode_graph": "ON(replays=16)", "live_graph_inst_count": 0, "fallback_notes": []},
+            }
+
+            # RED: 0.0 -> 0.0 VRAM must fail closed (never 0.0 - 0.0 = 0.0)
+            with self.assertRaisesRegex(RuntimeError, "VRAM measurement failed closed"):
+                run_m6(vram_samples=[0.0, 0.0], base_stats=stats_full, post_stats=stats_full)
+
+            # RED: missing direct_experts must fail closed (never alias live_slots)
+            stats_no_direct = copy.deepcopy(stats_full)
+            del stats_no_direct["moe_cache"]["direct_experts"]
+            with self.assertRaisesRegex(RuntimeError, "direct_experts"):
+                run_m6(vram_samples=[18000.0, 18000.0], base_stats=stats_no_direct, post_stats=stats_no_direct)
+
+            # RED: unmeasured live_graph_inst_count must fail closed
+            stats_no_lgi = copy.deepcopy(stats_full)
+            del stats_no_lgi["perf_gates"]["live_graph_inst_count"]
+            with self.assertRaisesRegex(RuntimeError, "live_graph_inst_count unmeasured"):
+                run_m6(vram_samples=[18000.0, 18000.0], base_stats=stats_no_lgi, post_stats=stats_no_lgi)
+
+            # RED: cudaGraphInstantiate marker in post-baseline log is detected and fails floor
+            m6_rebuild = run_m6(
+                vram_samples=[18000.0, 18000.0],
+                base_stats=stats_full,
+                post_stats=stats_full,
+                extra_post_log="WARN: cudaGraphInstantiate triggered after VMM shrink\n",
+            )
+            self.assertGreater(m6_rebuild["live_graph_inst_count"], 0)
+            self.assertTrue(any("live_graph_inst_count" in f for f in gate.evaluate_case_floors("M6_1m_grow_shrink_direct_recovery", m6_rebuild)))
+
+            # GREEN: real VRAM, real direct_experts, >= 900K ctx, measured 0 graph inst
+            m6_ok = run_m6(vram_samples=[18000.0, 18000.0], base_stats=stats_full, post_stats=stats_full)
+            self.assertEqual(gate.evaluate_case_floors("M6_1m_grow_shrink_direct_recovery", m6_ok), [])
+
+    def test_v086_bug3_bug7_bug8_m9_gpu_index_required_keys_m5_dups_m7_orphans_hwm_and_zero_cases(self) -> None:
+        by_id = {s["id"]: s for s in gate.CASE_SPECS}
+        gib = 1024 ** 3
+
+        # CUT 1: single source of truth FORBIDDEN_ALWAYS_WARN_TAGS
+        self.assertIs(gate.FORBIDDEN_ALWAYS_WARN_TAGS, gate.memory_growth.FORBIDDEN_ALWAYS_WARN_TAGS)
+
+        # BUG 7a: Empty dict {} AND partial dict {"perf_warns": []} fail closed for ALL of M1, M4, M5, M6, M7, M8, M9
+        for cid in (
+            "M1_auto_ctx_near_max_admit",
+            "M4_soak_smoke",
+            "M5_vram_budget_ladder",
+            "M6_1m_grow_shrink_direct_recovery",
+            "M7_mixed_soak_vision_abort_diskfull",
+            "M8_wddm_wsl2_native_parity",
+            "M9_multigpu_isolation",
+        ):
+            with self.subTest(empty_case=cid):
+                empty_fails = gate.evaluate_case_floors(cid, {})
+                self.assertTrue(len(empty_fails) > 0, f"{cid}: empty dict must fail closed")
+                partial_fails = gate.evaluate_case_floors(cid, {"perf_warns": []})
+                self.assertTrue(
+                    any("missing required metrics" in f for f in partial_fails),
+                    f"{cid}: {partial_fails}",
+                )
+
+        # BUG 7b: M5 fails closed on duplicate or non-strictly-increasing budget_gb
+        rung_a = {
+            "budget_gb": 18.0, "budget_bytes": 18 * gib, "nvml_process_vram_bytes": 17 * gib,
+            "fitted_ctx_tokens": 32768, "live_moe_slots": 160, "decode_tok_s": 100.0,
+            "max_batch_slots": 2, "floor_collapsed": False, "perf_warns": [],
+        }
+        rung_b = {
+            "budget_gb": 22.0, "budget_bytes": 22 * gib, "nvml_process_vram_bytes": 21 * gib,
+            "fitted_ctx_tokens": 65536, "live_moe_slots": 220, "decode_tok_s": 110.0,
+            "max_batch_slots": 3, "floor_collapsed": False, "perf_warns": [],
+        }
+        dup_fails = gate.evaluate_vram_budget_ladder("M5_vram_budget_ladder", [rung_a, copy.deepcopy(rung_a), rung_b])
+        self.assertTrue(any("duplicate or non-strictly-increasing" in f for f in dup_fails), dup_fails)
+        rev_fails = gate.evaluate_vram_budget_ladder("M5_vram_budget_ladder", [rung_b, rung_a])
+        self.assertTrue(any("duplicate or non-strictly-increasing" in f for f in rev_fails), rev_fails)
+
+        # BUG 7c: M7 fails closed on missing vision fixture & records real orphan count
+        with (
+            tempfile.TemporaryDirectory(prefix="seppia_m7_nofix_") as td,
+            mock.patch.object(gate, "ROOT", Path(td)),
+            self.assertRaisesRegex(RuntimeError, "vision fixture not found"),
+        ):
+            gate._run_case(
+                by_id["M7_mixed_soak_vision_abort_diskfull"],
+                seppia_bin=Path("seppia"),
+                manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                port=19973,
+                with_nsys=False,
+                with_truetok=False,
+            )
+
+        @contextlib.contextmanager
+        def fake_m7_srv(_bin: Path, _model: Path, _extra: list[str], _port: int, *, pid_out=None):
+            if pid_out is not None:
+                pid_out.append(6666)
+            yield "http://127.0.0.1:19973", Path("/dev/null")
+
+        with (
+            mock.patch.object(gate, "managed_server", fake_m7_srv),
+            mock.patch.object(
+                gate.profile_mem,
+                "discover_tree",
+                side_effect=[({6666, 6667}, {}), ({6666, 6667}, {}), ({6667}, {})],
+            ),
+            mock.patch.object(
+                gate.soak_test,
+                "run_soak",
+                return_value={
+                    "passed": True, "failures": [], "admin_control_cycles": 10,
+                    "disk_tmp_files_remaining": 0, "vram_delta_mib": 0.0, "fd_delta": 0,
+                    "decode_graph_off_count": 0, "forbidden_warns": [],
+                },
+            ),
+        ):
+            m7_orph = gate._run_case(
+                by_id["M7_mixed_soak_vision_abort_diskfull"],
+                seppia_bin=Path("seppia"),
+                manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                port=19973,
+                with_nsys=False,
+                with_truetok=False,
+            )
+        self.assertEqual(m7_orph["orphans"], 1)
+        self.assertTrue(any("orphans=1" in f for f in gate.evaluate_case_floors("M7_mixed_soak_vision_abort_diskfull", m7_orph)))
+
+        # BUG 3: M9 passes gpu_index=0 and gpu_index=1 to soak_test.run_soak
+        with tempfile.TemporaryDirectory(prefix="seppia_m9_gpu_") as td:
+            log0 = Path(td) / "g0.log"
+            log1 = Path(td) / "g1.log"
+            log0.write_text("ok\n", encoding="utf-8")
+            log1.write_text("ok\n", encoding="utf-8")
+            seen_m9_gpu_indices: list[int | None] = []
+
+            @contextlib.contextmanager
+            def fake_m9_srv(_bin: Path, _model: Path, extra: list[str], port: int, *, pid_out=None):
+                dev = extra[extra.index("--device") + 1]
+                if pid_out is not None:
+                    pid_out.append(8000 + int(dev))
+                yield f"http://127.0.0.1:{port}", (log0 if dev == "0" else log1)
+
+            def fake_m9_soak(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+                seen_m9_gpu_indices.append(kwargs.get("gpu_index"))
+                return {"passed": True, "failures": [], "decode_graph_off_count": 0, "forbidden_warns": []}
+
+            with (
+                mock.patch.object(gate, "managed_server", fake_m9_srv),
+                mock.patch.object(gate.soak_test, "run_soak", side_effect=fake_m9_soak),
+                mock.patch.object(gate, "_chat_completion", return_value="1147"),
+            ):
+                m9_res = gate._run_case(
+                    by_id["M9_multigpu_isolation"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                    port=19970,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+            self.assertEqual(sorted(seen_m9_gpu_indices), [0, 1])
+            self.assertEqual(gate.evaluate_case_floors("M9_multigpu_isolation", m9_res), [])
+
+        # BUG 8a: compare_against_baselines fails closed on 0 overlapping cases when hwm_active (even if prev_doc is None)
+        hwm_only = {
+            "tag": "v0.8.0",
+            "cases": {"A1_kv_8bit_reuse": {"decode_tok_s": 200.0}},
+            "hwm_tags": {"A1_kv_8bit_reuse": {"decode_tok_s": "v0.8.0"}},
+        }
+        zero_ov_fails = gate.compare_against_baselines(
+            {"A3_kv_seal2_1m": {"decode_tok_s": 180.0}}, None, hwm_only
+        )
+        self.assertTrue(any("0 overlapping" in f for f in zero_ov_fails), zero_ov_fails)
+
+        # BUG 8b & 8c: --compare-baseline still runs HWM discovery in --tier quick; explicit --cases with 0 executed fails closed
+        with tempfile.TemporaryDirectory(prefix="seppia_bug8_") as td:
+            tmp = Path(td)
+            bdir = tmp / "ledger"
+            bdir.mkdir()
+            cid = "A1_kv_8bit_reuse"
+            for name, tag, dec in (
+                ("v0.8.0_release_gate_rtx4090_a.json", "v0.8.0", 200.0),
+                ("v0.8.5_release_gate_rtx4090_b.json", "v0.8.5", 191.0),
+            ):
+                doc = copy.deepcopy(SAMPLE_BASELINE)
+                doc["tag"] = tag
+                doc["hardware"] = {"gpu_name": "NVIDIA GeForce RTX 4090", "cc": "sm_89", "vram_gib": 24.0}
+                doc["cases"] = {cid: dict(SAMPLE_BASELINE["cases"][cid], decode_tok_s=dec)}
+                (bdir / name).write_text(json.dumps(doc), encoding="utf-8")
+
+            fake_bin = tmp / "seppia"
+            fake_bin.write_bytes(b"#!/bin/sh\n")
+            fake_model = tmp / "qwen4.gguf"
+            fake_model.write_bytes(b"GGUF")
+            fake_df = tmp / "dflash2"
+            fake_df.mkdir()
+            manifest_path = tmp / "manifest.json"
+            manifest_path.write_text(
+                json.dumps({"qwen4_iq4xs": str(fake_model), "qwen4_dflash2": str(fake_df)}),
+                encoding="utf-8",
+            )
+
+            with (
+                mock.patch.object(
+                    gate,
+                    "collect_hardware_metadata",
+                    return_value={"gpu_name": "NVIDIA GeForce RTX 4090", "cc": "sm_89", "vram_gib": 24.0, "gpu_count": 1},
+                ),
+                mock.patch.object(
+                    gate,
+                    "_run_case",
+                    return_value=dict(SAMPLE_BASELINE["cases"][cid], decode_tok_s=186.0),
+                ),
+            ):
+                # 186.0 passes PREV (191.0 * 0.97 = 185.27), but MUST FAIL HWM (200.0 * 0.95 = 190.0) even with --compare-baseline!
+                rc_cmp_hwm = gate.main([
+                    "--bin", str(fake_bin),
+                    "--manifest", str(manifest_path),
+                    "--tier", "quick",
+                    "--cases", cid,
+                    "--tag", "v0.8.6",
+                    "--compare-baseline", str(bdir / "v0.8.5_release_gate_rtx4090_b.json"),
+                ])
+                self.assertEqual(rc_cmp_hwm, 1)
+
+                # Explicit --cases M9_multigpu_isolation on a 1-GPU host executes 0 cases -> MUST fail closed (rc=1)
+                empty_bdir = tmp / "empty_ledger"
+                empty_bdir.mkdir()
+                rc_zero_exec = gate.main([
+                    "--bin", str(fake_bin),
+                    "--manifest", str(manifest_path),
+                    "--tier", "release",
+                    "--cases", "M9_multigpu_isolation",
+                    "--baseline-dir", str(empty_bdir),
+                    "--allow-no-baseline",
+                ])
+                self.assertEqual(rc_zero_exec, 1)
 
 
 if __name__ == "__main__":

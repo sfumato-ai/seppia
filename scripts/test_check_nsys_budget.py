@@ -694,6 +694,105 @@ def test_default_nvtx_sync_vmm_sync_per_remap_and_live_graph_inst_on_admit() -> 
         assert cnb.main(["--sqlite", str(bad_admit), "--layers", "4", "--forbid-live-graph-inst-on-admit"]) == 1
 
 
+def test_driver_sync_in_nvtx_zero_remap_fail_closed_and_admit_union_report() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsys_m5a_bug9_") as td:
+        tmp = Path(td)
+        base_t = 1_310_000_000
+
+        # BUG 9a: cuStreamSynchronize / cuCtxSynchronize in CUPTI_ACTIVITY_KIND_DRIVER inside forbidden NVTX range
+        for drv_api in ("cuStreamSynchronize", "cuCtxSynchronize"):
+            drv_db = _build_nvtx_sync_db(
+                tmp / f"drv_{drv_api}.sqlite",
+                nvtx_schema="text",
+                nvtx_events=[(base_t, base_t + 50_000, "decode_step", 1001)],
+                sync_events=[],
+            )
+            con = sqlite3.connect(str(drv_db))
+            con.execute("ALTER TABLE CUPTI_ACTIVITY_KIND_DRIVER ADD COLUMN globalTid INTEGER")
+            max_sid = int(con.execute("SELECT MAX(id) FROM StringIds").fetchone()[0]) + 1
+            con.execute("INSERT INTO StringIds VALUES (?, ?)", (max_sid, drv_api))
+            # Different globalTid must NOT trigger false positive
+            con.execute(
+                "INSERT INTO CUPTI_ACTIVITY_KIND_DRIVER (start, end, nameId, globalTid) VALUES (?, ?, ?, ?)",
+                (base_t + 5_000, base_t + 10_000, max_sid, 2002),
+            )
+            con.commit()
+            con.close()
+            rep_other_tid = cnb.analyze_sqlite(drv_db, layers=4, forbid_nvtx_sync=[r"^decode_step$"])
+            assert rep_other_tid["passed"], f"other globalTid should pass: {rep_other_tid['violations']}"
+
+            con = sqlite3.connect(str(drv_db))
+            con.execute(
+                "INSERT INTO CUPTI_ACTIVITY_KIND_DRIVER (start, end, nameId, globalTid) VALUES (?, ?, ?, ?)",
+                (base_t + 15_000, base_t + 20_000, max_sid, 1001),
+            )
+            con.commit()
+            con.close()
+            rep_same_tid = cnb.analyze_sqlite(drv_db, layers=4, forbid_nvtx_sync=[r"^decode_step$"])
+            assert not rep_same_tid["passed"], f"expected {drv_api} inside NVTX range to fail"
+            assert any(v["gate"] == "nvtx_forbidden_sync" for v in rep_same_tid["violations"])
+            assert drv_api in rep_same_tid["nvtx_sync_checks"][0]["sync_apis"]
+            assert cnb.main(["--sqlite", str(drv_db), "--layers", "4", "--forbid-nvtx-sync", r"^decode_step$"]) == 1
+
+        # BUG 9b: --max-vmm-sync-per-remap with 0 remap calls must fail closed (both sync_count=1 and sync_count=0)
+        zero_remap_with_sync = _build_clean_trace(
+            tmp / "zero_remap_sync.sqlite",
+            rounds=2,
+            layers=4,
+            extra_decode_apis=[("cudaStreamSynchronize_v3020", 10)],
+        )
+        rep_zr_sync = cnb.analyze_sqlite(zero_remap_with_sync, layers=4, max_vmm_sync_per_remap=2.0)
+        assert not rep_zr_sync["passed"]
+        assert any(v["gate"] == "vmm_sync_no_remaps" for v in rep_zr_sync["violations"])
+        assert rep_zr_sync["vmm_sync_check"]["remap_count"] == 0
+        assert rep_zr_sync["vmm_sync_check"]["sync_count"] >= 1
+        assert rep_zr_sync["vmm_sync_check"]["sync_per_remap"] is None
+        assert cnb.main(["--sqlite", str(zero_remap_with_sync), "--layers", "4", "--max-vmm-sync-per-remap", "2"]) == 1
+
+        zero_remap_zero_sync = _build_clean_trace(tmp / "zero_remap_nosync.sqlite", rounds=2, layers=4)
+        rep_zr_zero = cnb.analyze_sqlite(zero_remap_zero_sync, layers=4, max_vmm_sync_per_remap=2.0)
+        assert not rep_zr_zero["passed"]
+        assert any(v["gate"] == "vmm_sync_no_remaps" for v in rep_zr_zero["violations"])
+        assert cnb.main(["--sqlite", str(zero_remap_zero_sync), "--layers", "4", "--max-vmm-sync-per-remap", "2"]) == 1
+
+        # CUT 6: Set union for live_graph_inst_on_admit (1 in window + 1 distinct in NVTX outside window == 2)
+        union_db = _build_nvtx_sync_db(
+            tmp / "admit_union.sqlite",
+            nvtx_schema="text",
+            nvtx_events=[(500_000_000, 500_100_000, "prefill_admit", 1001)],
+            sync_events=[],
+        )
+        con = sqlite3.connect(str(union_db))
+        inst_sid = int(con.execute("SELECT id FROM StringIds WHERE value='cudaGraphInstantiate_v12000'").fetchone()[0])
+        # Event 1: outside burst window, inside NVTX admit range
+        con.execute(
+            "INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME (start, end, nameId, globalTid) VALUES (?, ?, ?, ?)",
+            (500_010_000, 500_020_000, inst_sid, 1001),
+        )
+        # Event 2: inside admit/decode burst window, outside NVTX admit range
+        con.execute(
+            "INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME (start, end, nameId, globalTid) VALUES (?, ?, ?, ?)",
+            (1_300_200_000, 1_300_250_000, inst_sid, 1001),
+        )
+        con.commit()
+        con.close()
+        rep_union = cnb.analyze_sqlite(
+            union_db,
+            layers=4,
+            max_vmm_sync_per_remap=2.0,
+            forbid_live_graph_inst_on_admit=True,
+        )
+        chk = rep_union["admit_graph_inst_check"]
+        assert chk["window_inst_count"] == 1
+        assert chk["nvtx_admit_inst_count"] == 1
+        assert chk["inst_count"] == 2, f"expected set union count 2, got {chk}"
+
+        report_txt = cnb.format_report(rep_union)
+        assert "VMM Sync Check:" in report_txt
+        assert "Admit Graph Inst Check:" in report_txt
+        assert "inst=2 (window=1, nvtx_admit=1" in report_txt
+
+
 def main() -> int:
     test_clean_pass_with_warmup_and_initial_prefill_trimmed()
     test_forbidden_fallback_kernels()
@@ -707,7 +806,8 @@ def main() -> int:
     test_per_kernel_regression_catches_diluted_q4_topk()
     test_forbid_nvtx_sync_dual_schema_tid_isolation_and_fail_closed()
     test_default_nvtx_sync_vmm_sync_per_remap_and_live_graph_inst_on_admit()
-    print("PASS test_check_nsys_budget (12/12)")
+    test_driver_sync_in_nvtx_zero_remap_fail_closed_and_admit_union_report()
+    print("PASS test_check_nsys_budget (13/13)")
     return 0
 
 

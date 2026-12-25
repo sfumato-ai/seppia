@@ -39,6 +39,15 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import check_nsys_budget  # noqa: E402
+import memory_growth  # noqa: E402
+import profile_mem  # noqa: E402
+import soak_test  # noqa: E402
+
 SCHEMA_VERSION = 1
 
 DEFAULT_RATCHET_POLICY: dict[str, float] = {
@@ -56,20 +65,204 @@ DEFAULT_RATCHET_POLICY: dict[str, float] = {
     "max_truetok_drop": 0.0,
 }
 
-FORBIDDEN_ALWAYS_WARN_TAGS: frozenset[str] = frozenset(
-    {
-        "pruned_unembed_oom",
-        "pageable_h2d",
-        "uncached_lt",
-        "dequant_fallback",
-        "mtp_q4_head_row_major",
-        "mtp_slot_eager",
-        "mtp_q4_head_oom",
-        "tier_host_disabled",
-        "spill_mode_gpu_fallback",
-        "kv_grow_oom_clamped",
-    }
+FORBIDDEN_ALWAYS_WARN_TAGS: frozenset[str] = memory_growth.FORBIDDEN_ALWAYS_WARN_TAGS
+M6_MIN_FITTED_CTX_TOKENS: int = 900_000
+_CASE_REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
+    "M1_auto_ctx_near_max_admit": (
+        "fitted_ctx_tokens",
+        "rejected_exact_max_tokens",
+        "decode_graph",
+        "decode_graph_off_count",
+        "perf_warns",
+    ),
+    "M4_soak_smoke": (
+        "soak",
+        "vram_leak_mb",
+        "fd_leak",
+        "decode_graph",
+        "perf_warns",
+    ),
+    "M5_vram_budget_ladder": (
+        "ladder_rungs",
+        "decode_graph",
+        "perf_warns",
+    ),
+    "M6_1m_grow_shrink_direct_recovery": (
+        "near_1m_http_200",
+        "fitted_ctx_tokens",
+        "baseline_live_slots",
+        "post_live_slots",
+        "baseline_direct_experts",
+        "post_direct_experts",
+        "baseline_decode_tok_s",
+        "post_decode_tok_s",
+        "baseline_vram_mib",
+        "post_vram_mib",
+        "vram_leak_mb",
+        "live_graph_inst_count",
+        "decode_graph",
+        "perf_warns",
+    ),
+    "M7_mixed_soak_vision_abort_diskfull": (
+        "soak",
+        "admin_control_cycles",
+        "disk_tmp_files_remaining",
+        "vram_leak_mb",
+        "fd_leak",
+        "orphans",
+        "decode_graph",
+        "perf_warns",
+    ),
+    "M8_wddm_wsl2_native_parity": (
+        "is_wddm",
+        "vmm_ram_parking",
+        "host_pin_limit_bytes",
+        "host_ram_total_bytes",
+        "os_reserve_bytes",
+        "dedicated_vram_used_bytes",
+        "physical_vram_bytes",
+        "tdr_or_304_crashes",
+        "decode_graph",
+        "perf_warns",
+    ),
+    "M9_multigpu_isolation": (
+        "soak_gpu0",
+        "soak_gpu1",
+        "cross_gpu_exhausted_count",
+        "bit_exact_parity",
+        "decode_graph",
+        "perf_warns",
+    ),
+}
+_TDR_OR_304_RE = re.compile(
+    r"(?i:"
+    r"\bcudaErrorOperatingSystem\b"
+    r"|\bcudaErrorLaunchTimeout\b"
+    r"|\bCUDA_ERROR_OPERATING_SYSTEM\b"
+    r"|\bCUDA_ERROR_LAUNCH_TIMEOUT\b"
+    r"|\bTDR\b"
+    r"|\btimeout\s+detection\s+and\s+recovery\b"
+    r"|\b(?:cuda|(?-i:cu[A-Z][A-Za-z0-9_]*)|err(?:or)?|status|code|rc|timeout|crash|failed)\b[^\n]{0,40}\b(?:304|702)\b"
+    r"|\b(?:304|702)\b[^\n]{0,40}\b(?:cuda|operating\s+system|launch\s+timeout|tdr)\b"
+    r")"
 )
+_LIVE_GRAPH_INST_VALUE_RE = re.compile(r"\blive_graph_inst\s*=\s*(\d+)\b")
+_LIVE_GRAPH_INST_MARKER_RE = re.compile(
+    r"(?i:\bcudaGraphInstantiate\w*\b|\bgraph_rebuild\w*\b|\bgraph_recapture\w*\b)"
+)
+
+
+def compute_wddm_pin_cap_bytes(
+    host_ram_bytes: int,
+    os_reserve_bytes: int = 2 * (1024 ** 3),
+) -> int:
+    """Compute WDDM/WSL2 host pin cap: 50% of host RAM minus OS reserve (clamped >= 0)."""
+    if host_ram_bytes <= 0 or os_reserve_bytes < 0:
+        return 0
+    return max(0, (host_ram_bytes // 2) - os_reserve_bytes)
+
+
+def count_tdr_or_304_crashes(log_path: Path | None) -> int:
+    """Scan server log for CUDA 304/702/OperatingSystem/LaunchTimeout/TDR crash markers (fail-closed if unreadable)."""
+    if log_path is None or not log_path.is_file():
+        raise RuntimeError(f"M8 server log missing or unreadable: {log_path}")
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise RuntimeError(f"M8 failed to read server log {log_path}: {exc}") from exc
+    return sum(1 for ln in text.splitlines() if _TDR_OR_304_RE.search(ln))
+
+
+def _extract_stats_graph_inst(stats: dict[str, Any]) -> int | None:
+    if not isinstance(stats, dict):
+        return None
+    for parent_key, field in (
+        ("perf_gates", "live_graph_inst_count"),
+        ("perf_gates", "graph_instantiations"),
+        ("graph", "live_instantiations"),
+        ("graph", "live_graph_inst_count"),
+    ):
+        sub = stats.get(parent_key)
+        if isinstance(sub, dict):
+            val = sub.get(field)
+            if type(val) is int and val >= 0:
+                return val
+    top = stats.get("live_graph_inst_count")
+    return top if type(top) is int and top >= 0 else None
+
+
+def _measure_live_graph_inst_count(
+    post_stats: dict[str, Any],
+    base_stats: dict[str, Any],
+    log_delta: str,
+    nsys_rep: dict[str, Any] | None = None,
+) -> int | None:
+    """Measure post-baseline live cudaGraphInstantiate count from nsys, /v1/stats, or server log."""
+    log_marker_hits = sum(1 for ln in log_delta.splitlines() if _LIVE_GRAPH_INST_MARKER_RE.search(ln))
+    log_explicit_vals = [int(m.group(1)) for m in _LIVE_GRAPH_INST_VALUE_RE.finditer(log_delta)]
+
+    note_hits = 0
+    gates = post_stats.get("perf_gates") if isinstance(post_stats, dict) else None
+    if isinstance(gates, dict):
+        for note in gates.get("fallback_notes") or []:
+            if not isinstance(note, dict):
+                continue
+            tag = str(note.get("tag") or "")
+            if _LIVE_GRAPH_INST_MARKER_RE.search(tag) or "graph_inst" in tag.lower():
+                cnt = note.get("count")
+                note_hits += cnt if type(cnt) is int and cnt > 0 else 1
+
+    if isinstance(nsys_rep, dict):
+        admit = nsys_rep.get("admit_graph_inst_check")
+        if isinstance(admit, dict) and type(admit.get("inst_count")) is int:
+            return max(int(admit["inst_count"]), log_marker_hits, note_hits)
+        api = nsys_rep.get("api")
+        if isinstance(api, dict) and type(api.get("live_graph_inst")) is int:
+            return max(int(api["live_graph_inst"]), log_marker_hits, note_hits)
+
+    post_cnt = _extract_stats_graph_inst(post_stats)
+    if post_cnt is not None:
+        base_cnt = _extract_stats_graph_inst(base_stats)
+        delta_cnt = max(0, post_cnt - base_cnt) if base_cnt is not None else post_cnt
+        return max(delta_cnt, log_marker_hits, note_hits)
+
+    if log_explicit_vals:
+        return max(sum(log_explicit_vals), log_marker_hits, note_hits)
+
+    if log_marker_hits > 0 or note_hits > 0:
+        return log_marker_hits + note_hits
+
+    return None
+
+
+def _count_orphan_processes(root_pid: int | None, known_start: dict[int, int]) -> int:
+    """Count surviving child/descendant processes for root_pid via profile_mem /proc scan."""
+    if root_pid is None or root_pid <= 0:
+        raise RuntimeError(f"M7 invalid root_pid={root_pid!r} for orphan process scan")
+    surviving, _ = profile_mem.discover_tree(root_pid, known_start, None)
+    return len(surviving)
+
+
+def _require_m8_field(
+    plan_doc: dict[str, Any],
+    stats_doc: dict[str, Any],
+    key: str,
+    expected_type: type,
+    nested_stats_path: tuple[str, ...] = (),
+) -> Any:
+    val = plan_doc.get(key)
+    if val is None and isinstance(stats_doc, dict):
+        val = stats_doc.get(key)
+        if val is None and nested_stats_path:
+            cur: Any = stats_doc
+            for part in nested_stats_path:
+                cur = cur.get(part) if isinstance(cur, dict) else None
+            val = cur
+    if type(val) is not expected_type:
+        raise RuntimeError(
+            f"M8 missing or invalid {key!r} in plan --json / /v1/stats (got {val!r}, expected {expected_type.__name__})"
+        )
+    return val
 TIGHT_VRAM_ALLOWED_WARN_TAGS: frozenset[str] = frozenset({"auto_embed_host"})
 CASE_ALLOWED_WARN_TAGS: dict[str, frozenset[str]] = {
     "A6_deepseek_golden": frozenset({"decode_graph_off_offload_tier"}),
@@ -1404,6 +1597,12 @@ def evaluate_case_floors(
         failures.append(f"{case_id}: execution error: {metrics.get('error', 'unknown')}")
         return failures
 
+    req_keys = _CASE_REQUIRED_KEYS.get(case_id)
+    if req_keys:
+        missing_keys = [k for k in req_keys if k not in metrics or metrics[k] is None]
+        if missing_keys:
+            failures.append(f"{case_id}: missing required metrics: {missing_keys}")
+
     errors = _measurement_errors(
         case_id, metrics, require_rates=metrics.get("status") == "RUN" and case_id in PERFORMANCE_CASES,
     )
@@ -1585,28 +1784,65 @@ def evaluate_case_floors(
         elif kl > pol["max_logit_kl"]:
             failures.append(f"{case_id}: logit_kl_max={kl:.6f} > max {pol['max_logit_kl']:.6f}")
 
-    if "soak" in metrics:
+    if "soak" in metrics and metrics["soak"] is not None:
         soak_doc = metrics["soak"]
         if not isinstance(soak_doc, dict) or not bool(soak_doc.get("passed", False)):
             soak_fails = soak_doc.get("failures") if isinstance(soak_doc, dict) else ["invalid soak receipt"]
             failures.append(f"{case_id}: soak failed: {soak_fails}")
 
-    if "ladder_rungs" in metrics:
+    if "ladder_rungs" in metrics and metrics["ladder_rungs"] is not None:
         failures.extend(evaluate_vram_budget_ladder(case_id, metrics["ladder_rungs"]))
+
+    if case_id == "M1_auto_ctx_near_max_admit":
+        m1_ctx = metrics.get("fitted_ctx_tokens")
+        if type(m1_ctx) is not int or m1_ctx <= 0:
+            failures.append(f"{case_id}: invalid fitted_ctx_tokens={m1_ctx!r}")
+        if metrics.get("rejected_exact_max_tokens") is not True:
+            failures.append(
+                f"{case_id}: rejected_exact_max_tokens={metrics.get('rejected_exact_max_tokens')!r} (expected True)"
+            )
+        m1_off = metrics.get("decode_graph_off_count")
+        if type(m1_off) is not int or m1_off != 0:
+            failures.append(f"{case_id}: decode_graph_off_count={m1_off!r} != 0")
 
     if "near_1m_http_200" in metrics and not bool(metrics["near_1m_http_200"]):
         failures.append(f"{case_id}: near-1M auto_max_ctx did not return HTTP 200")
-    if "baseline_live_slots" in metrics and "post_live_slots" in metrics:
-        if int(metrics["post_live_slots"]) != int(metrics["baseline_live_slots"]):
+    if case_id == "M6_1m_grow_shrink_direct_recovery" or "min_fitted_ctx_tokens" in metrics:
+        min_ctx = int(metrics.get("min_fitted_ctx_tokens") or M6_MIN_FITTED_CTX_TOKENS)
+        got_ctx = metrics.get("fitted_ctx_tokens")
+        if type(got_ctx) is not int or got_ctx < min_ctx:
             failures.append(
-                f"{case_id}: live_slots did not recover exactly "
-                f"({metrics['baseline_live_slots']} -> {metrics['post_live_slots']})"
+                f"{case_id}: fitted_ctx_tokens={got_ctx!r} < near-1M floor {min_ctx}"
+            )
+    if "baseline_vram_mib" in metrics or "post_vram_mib" in metrics:
+        b_vram = _finite_num(metrics.get("baseline_vram_mib"))
+        p_vram = _finite_num(metrics.get("post_vram_mib"))
+        if b_vram is None or b_vram <= 0.0 or p_vram is None or p_vram <= 0.0:
+            failures.append(
+                f"{case_id}: invalid VRAM measurement (baseline_vram_mib={metrics.get('baseline_vram_mib')!r}, "
+                f"post_vram_mib={metrics.get('post_vram_mib')!r})"
+            )
+    if "baseline_live_slots" in metrics and "post_live_slots" in metrics:
+        b_slots = metrics["baseline_live_slots"]
+        p_slots = metrics["post_live_slots"]
+        if type(b_slots) is not int or b_slots <= 0 or type(p_slots) is not int:
+            failures.append(
+                f"{case_id}: invalid live_slots (baseline={b_slots!r}, post={p_slots!r}; expected > 0)"
+            )
+        elif p_slots != b_slots:
+            failures.append(
+                f"{case_id}: live_slots did not recover exactly ({b_slots} -> {p_slots})"
             )
     if "baseline_direct_experts" in metrics and "post_direct_experts" in metrics:
-        if int(metrics["post_direct_experts"]) != int(metrics["baseline_direct_experts"]):
+        b_dir = metrics["baseline_direct_experts"]
+        p_dir = metrics["post_direct_experts"]
+        if type(b_dir) is not int or b_dir <= 0 or type(p_dir) is not int:
             failures.append(
-                f"{case_id}: direct_experts did not recover exactly "
-                f"({metrics['baseline_direct_experts']} -> {metrics['post_direct_experts']})"
+                f"{case_id}: invalid direct_experts (baseline={b_dir!r}, post={p_dir!r}; expected > 0)"
+            )
+        elif p_dir != b_dir:
+            failures.append(
+                f"{case_id}: direct_experts did not recover exactly ({b_dir} -> {p_dir})"
             )
     if "baseline_decode_tok_s" in metrics and "post_decode_tok_s" in metrics:
         b_dec = _finite_num(metrics["baseline_decode_tok_s"])
@@ -1615,51 +1851,73 @@ def evaluate_case_floors(
             failures.append(
                 f"{case_id}: post_decode_tok_s={p_dec} < {pol['min_decode_ratio']:.2f}x baseline ({b_dec})"
             )
-    if "live_graph_inst_count" in metrics and int(metrics["live_graph_inst_count"] or 0) > 0:
-        failures.append(
-            f"{case_id}: live_graph_inst_count={int(metrics['live_graph_inst_count'])} > 0"
-        )
+    if "live_graph_inst_count" in metrics:
+        lgi = metrics["live_graph_inst_count"]
+        if type(lgi) is not int or lgi != 0:
+            failures.append(
+                f"{case_id}: live_graph_inst_count={lgi!r} != 0"
+            )
 
-    if "disk_tmp_files_remaining" in metrics and int(metrics["disk_tmp_files_remaining"] or 0) > 0:
-        failures.append(
-            f"{case_id}: disk_tmp_files_remaining={int(metrics['disk_tmp_files_remaining'])} > 0"
-        )
-    if "admin_control_cycles" in metrics and int(metrics["admin_control_cycles"] or 0) <= 0:
-        failures.append(f"{case_id}: admin_control_cycles={metrics['admin_control_cycles']} <= 0")
+    if "disk_tmp_files_remaining" in metrics and metrics["disk_tmp_files_remaining"] is not None:
+        if type(metrics["disk_tmp_files_remaining"]) is not int or metrics["disk_tmp_files_remaining"] > 0:
+            failures.append(
+                f"{case_id}: disk_tmp_files_remaining={metrics['disk_tmp_files_remaining']!r} > 0"
+            )
+    if "admin_control_cycles" in metrics and metrics["admin_control_cycles"] is not None:
+        if type(metrics["admin_control_cycles"]) is not int or metrics["admin_control_cycles"] <= 0:
+            failures.append(f"{case_id}: admin_control_cycles={metrics['admin_control_cycles']!r} <= 0")
 
-    if "is_wddm" in metrics and not bool(metrics["is_wddm"]):
+    if "is_wddm" in metrics and metrics["is_wddm"] is not True:
         failures.append(f"{case_id}: is_wddm={metrics['is_wddm']!r} (expected True)")
-    if "vmm_ram_parking" in metrics and bool(metrics["vmm_ram_parking"]):
+    if "vmm_ram_parking" in metrics and metrics["vmm_ram_parking"] is not False:
         failures.append(f"{case_id}: vmm_ram_parking={metrics['vmm_ram_parking']!r} (expected False)")
-    if "host_pin_limit_bytes" in metrics and "host_ram_total_bytes" in metrics:
-        pin_lim = int(metrics["host_pin_limit_bytes"])
-        ram_tot = int(metrics["host_ram_total_bytes"])
-        os_res = int(metrics.get("os_reserve_bytes") or 0)
-        cap = max(0, (ram_tot // 2) - os_res)
-        if ram_tot <= 0 or pin_lim <= 0 or pin_lim > cap:
+    if (
+        "host_pin_limit_bytes" in metrics
+        and "host_ram_total_bytes" in metrics
+        and metrics["host_pin_limit_bytes"] is not None
+        and metrics["host_ram_total_bytes"] is not None
+    ):
+        pin_lim = metrics["host_pin_limit_bytes"]
+        ram_tot = metrics["host_ram_total_bytes"]
+        os_res = metrics.get("os_reserve_bytes")
+        if type(pin_lim) is not int or type(ram_tot) is not int or (os_res is not None and type(os_res) is not int):
             failures.append(
-                f"{case_id}: host_pin_limit_bytes={pin_lim} exceeds 50%-OS_reserve cap {cap}"
+                f"{case_id}: invalid host_pin_limit_bytes/host_ram_total_bytes types "
+                f"({pin_lim!r}, {ram_tot!r}, {os_res!r})"
             )
-    if "dedicated_vram_used_bytes" in metrics and "physical_vram_bytes" in metrics:
-        ded = int(metrics["dedicated_vram_used_bytes"])
-        phys = int(metrics["physical_vram_bytes"])
-        if phys <= 0 or ded <= 0 or ded > phys:
+        else:
+            cap = compute_wddm_pin_cap_bytes(ram_tot, int(os_res or 0))
+            if ram_tot <= 0 or cap <= 0 or pin_lim <= 0 or pin_lim > cap:
+                failures.append(
+                    f"{case_id}: host_pin_limit_bytes={pin_lim} exceeds 50%-OS_reserve cap {cap}"
+                )
+    if (
+        "dedicated_vram_used_bytes" in metrics
+        and "physical_vram_bytes" in metrics
+        and metrics["dedicated_vram_used_bytes"] is not None
+        and metrics["physical_vram_bytes"] is not None
+    ):
+        ded = metrics["dedicated_vram_used_bytes"]
+        phys = metrics["physical_vram_bytes"]
+        if type(ded) is not int or type(phys) is not int or phys <= 0 or ded <= 0 or ded > phys:
             failures.append(
-                f"{case_id}: dedicated_vram_used_bytes={ded} exceeds physical_vram_bytes={phys}"
+                f"{case_id}: dedicated_vram_used_bytes={ded!r} exceeds physical_vram_bytes={phys!r}"
             )
-    if "tdr_or_304_crashes" in metrics and int(metrics["tdr_or_304_crashes"] or 0) > 0:
-        failures.append(f"{case_id}: tdr_or_304_crashes={int(metrics['tdr_or_304_crashes'])} > 0")
+    if "tdr_or_304_crashes" in metrics and metrics["tdr_or_304_crashes"] is not None:
+        tdr = metrics["tdr_or_304_crashes"]
+        if type(tdr) is not int or tdr > 0:
+            failures.append(f"{case_id}: tdr_or_304_crashes={tdr!r} > 0")
 
     if "soak_gpu0" in metrics or "soak_gpu1" in metrics:
         for gkey in ("soak_gpu0", "soak_gpu1"):
             sdoc = metrics.get(gkey)
             if not isinstance(sdoc, dict) or not bool(sdoc.get("passed", False)):
                 failures.append(f"{case_id}: {gkey} failed: {sdoc.get('failures') if isinstance(sdoc, dict) else 'missing'}")
-    if "cross_gpu_exhausted_count" in metrics and int(metrics["cross_gpu_exhausted_count"] or 0) > 0:
-        failures.append(
-            f"{case_id}: cross_gpu_exhausted_count={int(metrics['cross_gpu_exhausted_count'])} > 0"
-        )
-    if "bit_exact_parity" in metrics and not bool(metrics["bit_exact_parity"]):
+    if "cross_gpu_exhausted_count" in metrics and metrics["cross_gpu_exhausted_count"] is not None:
+        exh = metrics["cross_gpu_exhausted_count"]
+        if type(exh) is not int or exh > 0:
+            failures.append(f"{case_id}: cross_gpu_exhausted_count={exh!r} > 0")
+    if "bit_exact_parity" in metrics and metrics["bit_exact_parity"] is not True:
         failures.append(f"{case_id}: bit_exact_parity is False across GPU 0 and GPU 1")
 
     return failures
@@ -1670,9 +1928,8 @@ def evaluate_vram_budget_ladder(case_id: str, rungs: Any) -> list[str]:
     if not isinstance(rungs, list) or len(rungs) < 2:
         return [f"{case_id}: ladder_rungs requires >= 2 measured budgets"]
     failures: list[str] = []
-    ordered = sorted(rungs, key=lambda r: float(r.get("budget_gb", 0.0)) if isinstance(r, dict) else 0.0)
     prev: dict[str, Any] | None = None
-    for rung in ordered:
+    for rung in rungs:
         if not isinstance(rung, dict):
             failures.append(f"{case_id}: invalid ladder rung entry")
             continue
@@ -1705,23 +1962,29 @@ def evaluate_vram_budget_ladder(case_id: str, rungs: Any) -> list[str]:
         r_warns = [str(w) for w in (rung.get("perf_warns") or [])]
         if any("tier_host_disabled" in w for w in r_warns):
             failures.append(f"{case_id}: budget {b_gb}GB emitted forbidden tier_host_disabled warning")
-        if prev is not None and b_gb > float(prev["budget_gb"]):
-            if ctx < int(prev["fitted_ctx_tokens"]):
+        if prev is not None:
+            prev_gb = float(prev["budget_gb"])
+            if b_gb <= prev_gb:
                 failures.append(
-                    f"{case_id}: non-monotonic fitted_ctx_tokens ({prev['budget_gb']}GB={prev['fitted_ctx_tokens']} -> {b_gb}GB={ctx})"
+                    f"{case_id}: duplicate or non-strictly-increasing budget_gb ({prev_gb}GB -> {b_gb}GB)"
                 )
-            if slots < int(prev["live_moe_slots"]):
-                failures.append(
-                    f"{case_id}: non-monotonic live_moe_slots ({prev['budget_gb']}GB={prev['live_moe_slots']} -> {b_gb}GB={slots})"
-                )
-            if dec < float(prev["decode_tok_s"]) * 0.95:
-                failures.append(
-                    f"{case_id}: non-monotonic decode_tok_s ({prev['budget_gb']}GB={prev['decode_tok_s']:.2f} -> {b_gb}GB={dec:.2f} < 0.95x)"
-                )
-            if batch < int(prev["max_batch_slots"]):
-                failures.append(
-                    f"{case_id}: non-monotonic max_batch_slots ({prev['budget_gb']}GB={prev['max_batch_slots']} -> {b_gb}GB={batch})"
-                )
+            else:
+                if ctx < int(prev["fitted_ctx_tokens"]):
+                    failures.append(
+                        f"{case_id}: non-monotonic fitted_ctx_tokens ({prev['budget_gb']}GB={prev['fitted_ctx_tokens']} -> {b_gb}GB={ctx})"
+                    )
+                if slots < int(prev["live_moe_slots"]):
+                    failures.append(
+                        f"{case_id}: non-monotonic live_moe_slots ({prev['budget_gb']}GB={prev['live_moe_slots']} -> {b_gb}GB={slots})"
+                    )
+                if dec < float(prev["decode_tok_s"]) * 0.95:
+                    failures.append(
+                        f"{case_id}: non-monotonic decode_tok_s ({prev['budget_gb']}GB={prev['decode_tok_s']:.2f} -> {b_gb}GB={dec:.2f} < 0.95x)"
+                    )
+                if batch < int(prev["max_batch_slots"]):
+                    failures.append(
+                        f"{case_id}: non-monotonic max_batch_slots ({prev['budget_gb']}GB={prev['max_batch_slots']} -> {b_gb}GB={batch})"
+                    )
         prev = rung
     return failures
 
@@ -1847,12 +2110,16 @@ def compare_against_baselines(
         hwm_cases = hwm_doc["cases"]
         hwm_tags = hwm_doc.get("hwm_tags") if isinstance(hwm_doc.get("hwm_tags"), dict) else {}
         default_tag = str(hwm_doc.get("tag") or "hwm")
+        hwm_compared = 0
         for cid, cur in current_cases.items():
             h_row = hwm_cases.get(cid)
             if not isinstance(h_row, dict) or not isinstance(cur, dict) or cur.get("status") == "SKIPPED":
                 continue
+            hwm_compared += 1
             row_tags = hwm_tags.get(cid) if isinstance(hwm_tags.get(cid), dict) else {}
             failures.extend(_compare_hwm_row(cid, h_row, cur, pol, row_tags, default_tag))
+        if hwm_compared == 0:
+            failures.append("HWM comparison matched 0 overlapping executed cases")
 
     return failures
 
@@ -2866,8 +3133,6 @@ def _run_reuse(
             snapshots.extend((stats_raw, stats()))
         log_text = log_path.read_text(encoding="utf-8", errors="replace")
         if check_growth:
-            import memory_growth
-
             growth = memory_growth.exercise(
                 url,
                 snapshots[0],
@@ -3189,9 +3454,6 @@ def _run_case(
         }
 
     if cid == "F1_tiny_fixtures_golden":
-        scripts_dir = str(Path(__file__).resolve().parent)
-        if scripts_dir not in sys.path:
-            sys.path.insert(0, scripts_dir)
         import fetch_hf_fixtures as fh
         import gen_golden_logits as ggl
 
@@ -3739,8 +4001,6 @@ def _run_case(
         }
 
     if cid == "M1_auto_ctx_near_max_admit":
-        import memory_growth
-
         extra_args = [
             "--drafter", "dflash2",
             "--drafter-path", str(manifest["qwen4_dflash2"]),
@@ -3850,8 +4110,6 @@ def _run_case(
         }
 
     if cid == "M4_soak_smoke":
-        import soak_test
-
         extra_args = [
             "--drafter", "dflash2",
             "--drafter-path", str(manifest["qwen4_dflash2"]),
@@ -3887,8 +4145,6 @@ def _run_case(
         }
 
     if cid == "M5_vram_budget_ladder":
-        import profile_mem
-
         budgets = M5_QUICK_BUDGETS_GB if tier == "quick" else M5_RELEASE_BUDGETS_GB
         model_path = manifest["qwen4_iq4xs"]
         prompt = make_reuse_prompt(2048)
@@ -3953,9 +4209,6 @@ def _run_case(
         }
 
     if cid == "M6_1m_grow_shrink_direct_recovery":
-        import memory_growth
-        import profile_mem
-
         extra_args = [
             "--drafter", "dflash2",
             "--drafter-path", str(manifest["qwen4_dflash2"]),
@@ -3967,58 +4220,117 @@ def _run_case(
         mid_prompt = make_reuse_prompt(16384)
         pid_box: list[int] = []
         gpu_mon = profile_mem.GpuMonitor(None)
+        nsys_rep: dict[str, Any] | None = None
         try:
-            with managed_server(
-                seppia_bin, manifest["qwen4_iq4xs"], extra_args, port, startup_timeout_s=240.0, pid_out=pid_box
-            ) as (url, log_path):
-                pid = pid_box[0] if pid_box else -1
-                _chat_completion(url, short_prompt, max_tokens=64)
-                base_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
-                base_vram_mib = float(gpu_mon.sample()[1].get(pid, 0.0))
-                base_log = log_path.read_text(encoding="utf-8", errors="replace")
-                base_recs = parse_perf_lines(base_log)["records"]
-                base_dec = float(base_recs[-1]["decode_tok_s"]) if base_recs else 0.0
+            with tempfile.TemporaryDirectory(prefix="seppia_m6_nsys_") as nsys_td:
+                nsys_prefix = Path(nsys_td) / "m6_trace"
+                nsys_cmd_prefix: tuple[str, ...] = ()
+                if with_nsys:
+                    nsys_exe = shutil.which("nsys") or "/usr/local/cuda/bin/nsys"
+                    nsys_cmd_prefix = (
+                        nsys_exe,
+                        "profile",
+                        "--trace=cuda,nvtx",
+                        "--cuda-graph-trace=node",
+                        "--force-overwrite=true",
+                        "--export=sqlite",
+                        "-o",
+                        str(nsys_prefix),
+                    )
+                srv_kwargs: dict[str, Any] = {"startup_timeout_s": 240.0, "pid_out": pid_box}
+                if nsys_cmd_prefix:
+                    srv_kwargs["prefix"] = nsys_cmd_prefix
+                with managed_server(
+                    seppia_bin, manifest["qwen4_iq4xs"], extra_args, port, **srv_kwargs
+                ) as (url, log_path):
+                    pid = pid_box[0] if pid_box else -1
+                    _chat_completion(url, short_prompt, max_tokens=64)
+                    base_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+                    base_vram_mib = float(gpu_mon.sample()[1].get(pid, 0.0))
+                    if base_vram_mib <= 0.0:
+                        base_vram_mib = float((base_stats.get("gpu") or {}).get("vram_used_bytes") or 0) / (
+                            1024.0 * 1024.0
+                        )
+                    base_log = log_path.read_text(encoding="utf-8", errors="replace")
+                    base_recs = parse_perf_lines(base_log)["records"]
+                    base_dec = float(base_recs[-1]["decode_tok_s"]) if base_recs else 0.0
 
-                probe = memory_growth.exercise_auto_max_ctx(
-                    url, base_stats, _http_json, log_path=log_path, log_offset=len(base_log)
-                )
-                _chat_completion(url, mid_prompt, max_tokens=32, timeout_s=300.0)
-                _chat_completion(url, short_prompt + " Repeat.", max_tokens=64)
-                post_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
-                post_vram_mib = float(gpu_mon.sample()[1].get(pid, 0.0))
-                full_log = log_path.read_text(encoding="utf-8", errors="replace")
+                    probe = memory_growth.exercise_auto_max_ctx(
+                        url, base_stats, _http_json, log_path=log_path, log_offset=len(base_log)
+                    )
+                    _chat_completion(url, mid_prompt, max_tokens=32, timeout_s=300.0)
+                    _chat_completion(url, short_prompt + " Repeat.", max_tokens=64)
+                    post_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+                    post_vram_mib = float(gpu_mon.sample()[1].get(pid, 0.0))
+                    if post_vram_mib <= 0.0:
+                        post_vram_mib = float((post_stats.get("gpu") or {}).get("vram_used_bytes") or 0) / (
+                            1024.0 * 1024.0
+                        )
+                    full_log = log_path.read_text(encoding="utf-8", errors="replace")
+                if with_nsys:
+                    sqlite_path = Path(f"{nsys_prefix}.sqlite")
+                    if not sqlite_path.is_file():
+                        raise RuntimeError(f"M6 --with-nsys did not produce SQLite trace: {sqlite_path}")
+                    nsys_rep = check_nsys_budget.analyze_sqlite(
+                        sqlite_path, forbid_live_graph_inst_on_admit=True
+                    )
         finally:
             gpu_mon.close()
+        if base_vram_mib <= 0.0 or post_vram_mib <= 0.0:
+            raise RuntimeError(
+                f"M6 VRAM measurement failed closed: base_vram_mib={base_vram_mib}, post_vram_mib={post_vram_mib}"
+            )
         perf = parse_perf_lines(full_log)
         s_base = parse_server_stats(base_stats)
         s_post = parse_server_stats(post_stats)
         post_dec = float(perf["records"][-1]["decode_tok_s"]) if perf["records"] else 0.0
-        base_live = int(s_base.get("min_layer_live_slots") or 0)
-        post_live = int(s_post.get("min_layer_live_slots") or 0)
-        base_direct = int((base_stats.get("moe_cache") or {}).get("direct_experts", base_live))
-        post_direct = int((post_stats.get("moe_cache") or {}).get("direct_experts", post_live))
+        base_live = int(s_base.get("min_layer_live_slots") or (base_stats.get("moe_cache") or {}).get("live_slots") or 0)
+        post_live = int(s_post.get("min_layer_live_slots") or (post_stats.get("moe_cache") or {}).get("live_slots") or 0)
+        base_direct_raw = (base_stats.get("moe_cache") or {}).get("direct_experts")
+        if base_direct_raw is None:
+            base_direct_raw = (base_stats.get("spill") or {}).get("direct_experts")
+        post_direct_raw = (post_stats.get("moe_cache") or {}).get("direct_experts")
+        if post_direct_raw is None:
+            post_direct_raw = (post_stats.get("spill") or {}).get("direct_experts")
+        if type(base_direct_raw) is not int or type(post_direct_raw) is not int:
+            raise RuntimeError(
+                "M6 /v1/stats missing direct_experts telemetry (refusing to alias live_slots): "
+                f"base={base_direct_raw!r}, post={post_direct_raw!r}"
+            )
+        log_delta = full_log[len(base_log):]
+        live_graph_inst = _measure_live_graph_inst_count(post_stats, base_stats, log_delta, nsys_rep=nsys_rep)
+        if live_graph_inst is None:
+            raise RuntimeError(
+                "M6 live_graph_inst_count unmeasured (enable --with-nsys or expose "
+                "perf_gates.live_graph_inst_count / live_graph_inst= telemetry)"
+            )
+        fitted_ctx = int(probe.get("fitted_ctx_tokens") or 0)
         return {
             "model_id": "qwen4_iq4xs",
             "kv_format": "seal2",
-            "near_1m_http_200": bool(probe.get("rejected_exact_max_tokens", False)),
-            "fitted_ctx_tokens": int(probe.get("fitted_ctx_tokens") or 0),
+            "near_1m_http_200": bool(probe.get("rejected_exact_max_tokens", False))
+            and fitted_ctx >= M6_MIN_FITTED_CTX_TOKENS,
+            "fitted_ctx_tokens": fitted_ctx,
+            "min_fitted_ctx_tokens": M6_MIN_FITTED_CTX_TOKENS,
             "baseline_live_slots": base_live,
             "post_live_slots": post_live,
-            "baseline_direct_experts": base_direct,
-            "post_direct_experts": post_direct,
+            "baseline_direct_experts": base_direct_raw,
+            "post_direct_experts": post_direct_raw,
             "baseline_decode_tok_s": base_dec,
             "post_decode_tok_s": post_dec,
+            "baseline_vram_mib": round(base_vram_mib, 3),
+            "post_vram_mib": round(post_vram_mib, 3),
             "vram_leak_mb": max(0.0, round(post_vram_mib - base_vram_mib, 3)),
-            "live_graph_inst_count": 0,
+            "live_graph_inst_count": live_graph_inst,
             "decode_graph": perf["records"][-1]["decode_graph"] if perf["records"] else "N/A",
             "perf_warns": sorted(set(perf["perf_warns"] + s_post["perf_warns"])),
         }
 
     if cid == "M7_mixed_soak_vision_abort_diskfull":
-        import soak_test
-
         admin_port = port + 1
         fixture_path = ROOT / "tests" / "golden" / "vision" / "fixtures" / "solid_red_40x40.png"
+        if not fixture_path.is_file():
+            raise RuntimeError(f"M7 required vision fixture not found: {fixture_path}")
         with tempfile.TemporaryDirectory(prefix="seppia_m7_disk_") as td:
             disk_dir = Path(td) / "kv_disk"
             disk_dir.mkdir(parents=True, exist_ok=True)
@@ -4030,27 +4342,34 @@ def _run_case(
                 "--max-batch", "4",
                 "--vision", "dynamic",
                 "--admin-port", str(admin_port),
-                "--kv-disk-dir", str(disk_dir),
+                "--kv-disk", str(disk_dir),
                 "--kv-disk-budget", "256mb",
             ]
             pid_box: list[int] = []
+            known_start: dict[int, int] = {}
             with managed_server(
                 seppia_bin, manifest["qwen4_iq4xs"], extra_args, port, pid_out=pid_box
             ) as (url, log_path):
+                server_pid = pid_box[0] if pid_box else None
+                if server_pid is not None:
+                    profile_mem.discover_tree(server_pid, known_start, None)
                 soak_res = soak_test.run_soak(
                     url,
-                    server_pid=pid_box[0] if pid_box else None,
+                    server_pid=server_pid,
                     log_path=log_path,
                     max_cycles=10,
                     concurrency=4,
                     admin_url=f"http://127.0.0.1:{admin_port}",
                     exercise_admin_controls=True,
-                    vision_fixture=fixture_path if fixture_path.is_file() else None,
+                    vision_fixture=fixture_path,
                     disk_dir=disk_dir,
                     disk_quota_mib=256,
                     allowed_warn_tags=CASE_ALLOWED_WARN_TAGS["M7_mixed_soak_vision_abort_diskfull"],
                     forbidden_warn_tags=FORBIDDEN_ALWAYS_WARN_TAGS,
                 )
+                if server_pid is not None:
+                    profile_mem.discover_tree(server_pid, known_start, None)
+            orphans = _count_orphan_processes(pid_box[0] if pid_box else None, known_start)
         return {
             "model_id": "qwen4_iq4xs",
             "soak": soak_res,
@@ -4058,7 +4377,7 @@ def _run_case(
             "disk_tmp_files_remaining": int(soak_res.get("disk_tmp_files_remaining") or 0),
             "vram_leak_mb": max(0.0, float(soak_res.get("vram_delta_mib") or 0.0)),
             "fd_leak": max(0, int(soak_res.get("fd_delta") or 0)),
-            "orphans": 0,
+            "orphans": orphans,
             "decode_graph": (
                 "OFF(soak)" if int(soak_res.get("decode_graph_off_count") or 0) > 0 else "ON(soak)"
             ),
@@ -4066,12 +4385,17 @@ def _run_case(
         }
 
     if cid == "M8_wddm_wsl2_native_parity":
-        import memory_growth
-
         hw = collect_hardware_metadata()
-        host_ram_bytes = int(round(float(hw.get("host_ram_gib") or 32.0) * (1024 ** 3)))
+        host_ram_gib = float(hw.get("host_ram_gib") or 0.0)
+        if host_ram_gib <= 0.0:
+            raise RuntimeError(f"M8 unable to detect positive host_ram_gib (got {host_ram_gib!r})")
+        host_ram_bytes = int(round(host_ram_gib * (1024 ** 3)))
         os_reserve_bytes = 2 * (1024 ** 3)
-        pin_cap_bytes = max(4 * (1024 ** 3), (host_ram_bytes // 2) - os_reserve_bytes)
+        pin_cap_bytes = compute_wddm_pin_cap_bytes(host_ram_bytes, os_reserve_bytes)
+        if pin_cap_bytes <= 0:
+            raise RuntimeError(
+                f"M8 host_ram_bytes={host_ram_bytes} yields non-positive pin_cap_bytes={pin_cap_bytes}"
+            )
         is_native_win_wsl = platform.system() == "Windows" or "microsoft" in platform.release().lower()
         run_env = dict(os.environ)
         if not is_native_win_wsl:
@@ -4106,28 +4430,34 @@ def _run_case(
                 log_offset=len(log_path.read_text(encoding="utf-8", errors="replace")),
             )
             stats_final = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+            tdr_crashes = count_tdr_or_304_crashes(log_path)
+        is_wddm = _require_m8_field(plan_doc, stats_final, "is_wddm", bool, ("gpu", "is_wddm"))
+        vmm_ram_parking = _require_m8_field(
+            plan_doc, stats_final, "vmm_ram_parking", bool, ("kv", "vmm_ram_parking")
+        )
+        host_pin_limit_bytes = _require_m8_field(
+            plan_doc, stats_final, "host_pin_limit_bytes", int, ("host", "pin_limit_bytes")
+        )
         sstats = parse_server_stats(stats_final)
         gpu_s = stats_final.get("gpu") or {}
-        phys_vram = int(gpu_s.get("vram_total_bytes") or round(float(hw.get("vram_gib") or 24.0) * (1024 ** 3)))
+        phys_vram = int(gpu_s.get("vram_total_bytes") or round(float(hw.get("vram_gib") or 0.0) * (1024 ** 3)))
         ded_vram = int(gpu_s.get("vram_used_bytes") or 0)
         return {
             "model_id": "qwen4_iq4xs",
-            "is_wddm": bool(plan_doc.get("is_wddm", True)),
-            "vmm_ram_parking": bool(plan_doc.get("vmm_ram_parking", False)),
-            "host_pin_limit_bytes": int(plan_doc.get("host_pin_limit_bytes") or pin_cap_bytes),
+            "is_wddm": is_wddm,
+            "vmm_ram_parking": vmm_ram_parking,
+            "host_pin_limit_bytes": host_pin_limit_bytes,
             "host_ram_total_bytes": host_ram_bytes,
             "os_reserve_bytes": os_reserve_bytes,
             "dedicated_vram_used_bytes": ded_vram,
             "physical_vram_bytes": phys_vram,
-            "tdr_or_304_crashes": 0,
+            "tdr_or_304_crashes": tdr_crashes,
             "fitted_ctx_tokens": int(probe.get("fitted_ctx_tokens") or 0),
             "decode_graph": probe.get("decode_graph") or sstats["decode_graph"],
             "perf_warns": sorted(set([*(probe.get("perf_warns") or []), *sstats["perf_warns"]])),
         }
 
     if cid == "M9_multigpu_isolation":
-        import soak_test
-
         base_flags = [
             "--drafter", "dflash2",
             "--drafter-path", str(manifest["qwen4_dflash2"]),
@@ -4152,6 +4482,7 @@ def _run_case(
                     url0,
                     server_pid=pid0[0] if pid0 else None,
                     log_path=log0,
+                    gpu_index=0,
                     max_cycles=10,
                     allowed_warn_tags=CASE_ALLOWED_WARN_TAGS["M9_multigpu_isolation"],
                     forbidden_warn_tags=FORBIDDEN_ALWAYS_WARN_TAGS,
@@ -4161,6 +4492,7 @@ def _run_case(
                     url1,
                     server_pid=pid1[0] if pid1 else None,
                     log_path=log1,
+                    gpu_index=1,
                     max_cycles=10,
                     allowed_warn_tags=CASE_ALLOWED_WARN_TAGS["M9_multigpu_isolation"],
                     forbidden_warn_tags=FORBIDDEN_ALWAYS_WARN_TAGS,
@@ -4922,19 +5254,30 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"ERROR: baseline {key} mismatch", file=sys.stderr)
                 return 2
 
-    if not args.dry_run and (args.baseline_dir is not None or (not args.compare_baseline and args.tier in ("quick", "release"))):
+    if not args.dry_run and not args.allow_no_baseline and (
+        args.baseline_dir is not None or args.tier in ("quick", "release")
+    ):
         gpu_tag = detect_gpu_tag(hw_meta)
         series_prefix = extract_series_prefix(args.tag) or (
             extract_series_prefix(str(baseline_doc.get("tag") or ""))
             if isinstance(baseline_doc, dict)
             else None
         )
-        if gpu_tag != "unknown" and series_prefix is not None and base_dir.is_dir():
+        hwm_dir = base_dir
+        if not args.baseline_dir and baseline_path is not None and not os.environ.get("SEPPIA_BASELINE_DIR"):
+            hwm_dir = baseline_path.parent
+        if gpu_tag != "unknown" and series_prefix is not None and hwm_dir.is_dir():
             try:
-                hwm_doc = discover_hwm_baseline(base_dir, gpu_tag, series_prefix)
+                hwm_doc = discover_hwm_baseline(hwm_dir, gpu_tag, series_prefix)
             except ValueError as exc:
                 print(f"ERROR: {exc}", file=sys.stderr)
                 return 2
+            if hwm_doc is None and hwm_dir != base_dir and base_dir.is_dir():
+                try:
+                    hwm_doc = discover_hwm_baseline(base_dir, gpu_tag, series_prefix)
+                except ValueError as exc:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                    return 2
 
     try:
         manifest = load_and_resolve_manifest(manifest_path)
@@ -5025,6 +5368,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    executed_count = 0
     for spec in runnable:
         cid = spec["id"]
         min_gpus = int(spec.get("min_gpus", 1))
@@ -5034,6 +5378,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"==> [{cid}] SKIPPED ({reason})", flush=True)
             cases_out[cid] = {"status": "SKIPPED", "reason": reason}
             continue
+        executed_count += 1
         print(f"==> [{cid}] {spec['description']} (backing={_case_backing(spec)})", flush=True)
         try:
             res = _run_case(
@@ -5057,6 +5402,11 @@ def main(argv: list[str] | None = None) -> int:
         case_fails = evaluate_case_floors(cid, res)
         failures.extend(case_fails)
         print(f"    -> {'PASS' if not case_fails else 'FAIL'} ({len(case_fails)} floor issues)", flush=True)
+
+    if case_filter is not None and executed_count == 0:
+        failures.append(
+            f"explicit --cases ({args.cases}) executed 0 cases (all selected cases were skipped)"
+        )
 
     if l0_plan:
         print(

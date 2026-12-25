@@ -497,6 +497,49 @@ class AutoMaxCtxTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_canonical_active_slots_and_custom_warn_tag_overrides(self):
+        self.assertEqual(growth.stats_active_slots("not-a-dict"), -1)
+        self.assertEqual(growth.stats_active_slots({"active_slots": True}), 0)
+        self.assertEqual(growth.stats_active_slots({"active_slots": 3}), 3)
+        self.assertEqual(growth.stats_active_slots({"batch": {"current": 2}}), 2)
+        self.assertIn("kv_grow_oom_clamped", growth.FORBIDDEN_ALWAYS_WARN_TAGS)
+
+        def inject_custom_note(kind, call_idx, stats):
+            if kind == "stats" and call_idx == 3:
+                stats["perf_gates"]["fallback_notes"] = [{"tag": "custom_ok_tag", "count": 1}]
+
+        res = growth.exercise_auto_max_ctx(
+            "http://test",
+            {"kv": {"max_tokens": 512}},
+            AutoMaxCtxRecords(512, inject_custom_note),
+            sleep_fn=lambda _s: None,
+            allowed_warn_tags=frozenset({"custom_ok_tag"}),
+        )
+        self.assertEqual(res["fitted_ctx_tokens"], 512)
+
+        with self.assertRaisesRegex(ValueError, "auto_embed_host"):
+            growth.exercise_auto_max_ctx(
+                "http://test",
+                {"kv": {"max_tokens": 512}},
+                AutoMaxCtxRecords(512),
+                sleep_fn=lambda _s: None,
+                allowed_warn_tags=frozenset(),
+            )
+
+        with tempfile.TemporaryDirectory() as raw:
+            log = Path(raw) / "server.log"
+            log.write_text("[seppia:perf:warn] kv_grow_oom_clamped(x1)\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "kv_grow_oom_clamped"):
+                growth.exercise_auto_max_ctx(
+                    "http://test",
+                    {"kv": {"max_tokens": 512}},
+                    AutoMaxCtxRecords(512),
+                    log_path=log,
+                    sleep_fn=lambda _s: None,
+                    allowed_warn_tags=frozenset({"auto_embed_host", "kv_grow_oom_clamped"}),
+                    forbidden_warn_tags=growth.FORBIDDEN_ALWAYS_WARN_TAGS,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

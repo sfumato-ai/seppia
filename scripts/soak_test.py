@@ -41,20 +41,7 @@ import check_serve_identity as serve_id  # noqa: E402
 import memory_growth  # noqa: E402
 import profile_mem  # noqa: E402
 
-DEFAULT_FORBIDDEN_WARN_TAGS: frozenset[str] = frozenset(
-    {
-        "pruned_unembed_oom",
-        "pageable_h2d",
-        "uncached_lt",
-        "dequant_fallback",
-        "mtp_q4_head_row_major",
-        "mtp_slot_eager",
-        "mtp_q4_head_oom",
-        "tier_host_disabled",
-        "spill_mode_gpu_fallback",
-        "kv_grow_oom_clamped",
-    }
-)
+DEFAULT_FORBIDDEN_WARN_TAGS: frozenset[str] = memory_growth.FORBIDDEN_ALWAYS_WARN_TAGS
 
 
 _METRICS_TIER_HIT_RE = re.compile(
@@ -88,6 +75,15 @@ def _sample_linux_host(pid: int) -> tuple[float, int]:
     return rss_mib, fd_count
 
 
+def _configure_win_api(fn: Any, argtypes: list[Any], restype: Any) -> None:
+    """Configure ctypes argtypes/restype on real Win32 FFI pointers or mock FFI stubs."""
+    cfunc_base = getattr(ctypes, "_CFuncPtr", None)
+    is_cfunc = cfunc_base is not None and isinstance(fn, cfunc_base)
+    if is_cfunc or (hasattr(fn, "argtypes") and hasattr(fn, "restype")):
+        fn.argtypes = argtypes
+        fn.restype = restype
+
+
 def _sample_windows_host(
     pid: int,
     *,
@@ -101,21 +97,34 @@ def _sample_windows_host(
     mem_fn = getattr(ps, "K32GetProcessMemoryInfo", None) or getattr(ps, "GetProcessMemoryInfo", None)
     if mem_fn is None:
         return 0.0, 0
+    open_fn = k32.OpenProcess
+    handle_cnt_fn = k32.GetProcessHandleCount
+    close_fn = k32.CloseHandle
+    _configure_win_api(open_fn, [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32], ctypes.c_void_p)
+    _configure_win_api(
+        mem_fn,
+        [ctypes.c_void_p, ctypes.POINTER(_ProcessMemoryCounters), ctypes.c_uint32],
+        ctypes.c_int,
+    )
+    _configure_win_api(handle_cnt_fn, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)], ctypes.c_int)
+    _configure_win_api(close_fn, [ctypes.c_void_p], ctypes.c_int)
     access = 0x1000 | 0x0010  # PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ
-    handle = k32.OpenProcess(ctypes.c_uint32(access), ctypes.c_int(0), ctypes.c_uint32(pid))
-    if not handle:
+    raw_handle = open_fn(ctypes.c_uint32(access), ctypes.c_int(0), ctypes.c_uint32(pid))
+    handle_val = raw_handle.value if isinstance(raw_handle, ctypes.c_void_p) else raw_handle
+    if not handle_val:
         return 0.0, 0
+    handle_ptr = ctypes.c_void_p(handle_val)
     try:
         counters = _ProcessMemoryCounters()
         counters.cb = ctypes.sizeof(_ProcessMemoryCounters)
-        ok_mem = mem_fn(handle, ctypes.byref(counters), ctypes.c_uint32(counters.cb))
+        ok_mem = mem_fn(handle_ptr, ctypes.byref(counters), ctypes.c_uint32(counters.cb))
         rss_mib = (float(counters.WorkingSetSize) / (1024.0 * 1024.0)) if ok_mem else 0.0
         handles = ctypes.c_uint32(0)
-        ok_hd = k32.GetProcessHandleCount(handle, ctypes.byref(handles))
+        ok_hd = handle_cnt_fn(handle_ptr, ctypes.byref(handles))
         fd_count = int(handles.value) if ok_hd else 0
         return rss_mib, fd_count
     finally:
-        k32.CloseHandle(handle)
+        close_fn(handle_ptr)
 
 
 @dataclass(frozen=True)
@@ -181,18 +190,7 @@ def ols_slope(xs: list[float], ys: list[float]) -> float | None:
     return slope if math.isfinite(slope) else None
 
 
-def _extract_active_slots(stats: dict[str, Any]) -> int:
-    if not isinstance(stats, dict):
-        return -1
-    if isinstance(stats.get("active_slots"), int) and not isinstance(stats["active_slots"], bool):
-        return int(stats["active_slots"])
-    batch = stats.get("batch")
-    if isinstance(batch, dict):
-        for key in ("active_slots", "current", "active"):
-            val = batch.get(key)
-            if isinstance(val, int) and not isinstance(val, bool):
-                return int(val)
-    return 0
+_extract_active_slots = memory_growth.stats_active_slots
 
 
 def _poll_until_idle(
@@ -283,7 +281,8 @@ def _run_cancel_storm(
             for i in range(burst_size)
         ]
         for fut in futs:
-            fut.result()
+            if not bool(fut.result()):
+                raise RuntimeError("SSE cancel probe received 0 data chunks before abort (fail-closed)")
             aborted += 1
     return aborted
 
@@ -459,15 +458,25 @@ def _run_validate_cmd(validate_cmd: str) -> float:
     if proc.returncode != 0:
         raise RuntimeError(f"validate command failed (rc={proc.returncode}): {proc.stderr[-300:]}")
     raw = proc.stdout.strip()
-    if raw:
-        with contextlib.suppress(json.JSONDecodeError, TypeError, ValueError):
-            doc = json.loads(raw)
-            if isinstance(doc, dict) and "max_kl" in doc:
-                val = float(doc["max_kl"])
-                if not math.isfinite(val):
-                    raise RuntimeError(f"validate returned non-finite max_kl={val!r}")
-                return val
-    return 0.0
+    if not raw:
+        raise RuntimeError("validate command produced empty stdout (expected JSON with finite max_kl)")
+    try:
+        doc = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"validate command stdout is not valid JSON: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise RuntimeError(f"validate command JSON must be an object, got {type(doc).__name__}")
+    if doc.get("pass") is False:
+        raise RuntimeError(f"validate command reported pass=False: {doc}")
+    if "max_kl" not in doc:
+        raise RuntimeError("validate command JSON missing required 'max_kl' field")
+    raw_kl = doc["max_kl"]
+    if isinstance(raw_kl, bool) or not isinstance(raw_kl, (int, float)):
+        raise RuntimeError(f"validate command returned non-numeric max_kl={raw_kl!r}")
+    val = float(raw_kl)
+    if not math.isfinite(val):
+        raise RuntimeError(f"validate returned non-finite max_kl={val!r}")
+    return val
 
 
 def run_soak(
@@ -475,6 +484,7 @@ def run_soak(
     *,
     server_pid: int | None,
     log_path: Path | None,
+    gpu_index: int | None = None,
     duration_s: float | None = None,
     max_cycles: int | None = None,
     concurrency: int = 4,
@@ -588,8 +598,7 @@ def run_soak(
         decode_graph_off_count += off_c
         forbidden_warns.extend(_filter_warn_tags(warn_tags, eff_allowed, forbid_tags))
 
-    soak_t0 = now()
-    steady_t0 = soak_t0
+    steady_t0 = now()
     park_prompt = (
         "Deterministic tiering anchor prompt for L2/L3 KV cache park and restore verification. "
         + " ".join(f"segment_{i:03d}=0x{(i * 2654435761) & 0xFFFF:04x}" for i in range(64))
@@ -599,7 +608,7 @@ def run_soak(
 
     try:
         if server_pid is not None and active_sampler is None:
-            owned_sampler = ProcessSampler()
+            owned_sampler = ProcessSampler(gpu_index=gpu_index)
             active_sampler = owned_sampler
         if validate_fn is not None:
             kl_before = float(validate_fn())
@@ -627,6 +636,8 @@ def run_soak(
             for name, rec in (warm_id.get("solo") or {}).items()
             if isinstance(rec, dict) and "text" in rec
         }
+        if not golden_solo:
+            failures.append("warmup identity suite returned empty golden_solo baseline (fail-closed)")
         if not warm_id.get("passed", False):
             batch_identity_mismatches += max(1, len(warm_id.get("failures") or ()))
         tok_s_start = _extract_cycle_tok_s(warm_id)
@@ -637,7 +648,15 @@ def run_soak(
             kv_grow_active = _detect_kv_grow_active(stats_warm)
         if require_tier_park is None:
             tiering_enabled = _detect_tiering_enabled(stats_warm)
-        memory_growth.exercise_auto_max_ctx(base_url, stats_warm, http_fn, log_path=None, sleep_fn=wait_fn)
+        memory_growth.exercise_auto_max_ctx(
+            base_url,
+            stats_warm,
+            http_fn,
+            log_path=None,
+            sleep_fn=wait_fn,
+            allowed_warn_tags=eff_allowed,
+            forbidden_warn_tags=forbid_tags,
+        )
         requests_total += 6
 
         if vision_uri is not None:
@@ -730,7 +749,13 @@ def run_soak(
 
             stats_pre = http_fn(f"{base_url}/v1/stats", None, timeout_s=10.0)
             probe = memory_growth.exercise_auto_max_ctx(
-                base_url, stats_pre, http_fn, log_path=None, sleep_fn=wait_fn
+                base_url,
+                stats_pre,
+                http_fn,
+                log_path=None,
+                sleep_fn=wait_fn,
+                allowed_warn_tags=eff_allowed,
+                forbidden_warn_tags=forbid_tags,
             )
             requests_total += 6
 
@@ -960,6 +985,7 @@ def build_parser() -> argparse.ArgumentParser:
     stop.add_argument("--duration-s", type=float, default=None, help="Time-boxed post-warmup duration in seconds")
     stop.add_argument("--hours", type=float, default=None, help="Overnight wall-clock soak duration in hours")
     ap.add_argument("--server-pid", type=int, default=None, help="PID of live seppia serve process for VRAM/RSS/FD sampling")
+    ap.add_argument("--gpu-index", type=int, default=None, help="Explicit NVML GPU index for VRAM sampling")
     ap.add_argument("--log-path", default=None, help="Path to server.log for incremental perf/warn verification")
     ap.add_argument("--concurrency", type=int, default=4, help="Concurrent batch width (default: 4)")
     ap.add_argument("--cancel-burst-size", type=int, default=4, help="Mid-stream SSE abort burst size (default: 4)")
@@ -994,6 +1020,7 @@ def main(argv: list[str] | None = None) -> int:
         args.url,
         server_pid=args.server_pid,
         log_path=Path(args.log_path) if args.log_path else None,
+        gpu_index=args.gpu_index,
         duration_s=duration_s,
         max_cycles=args.cycles,
         concurrency=args.concurrency,

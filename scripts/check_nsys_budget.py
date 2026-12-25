@@ -278,6 +278,7 @@ def _read_sync_events(
     if include_driver and _has_table(con, "CUPTI_ACTIVITY_KIND_DRIVER") and _has_table(con, "StringIds"):
         dcols = _cols(con, "CUPTI_ACTIVITY_KIND_DRIVER")
         has_d_tid = "globalTid" in dcols
+        has_tid = has_tid or has_d_tid
         d_tid_expr = "d.globalTid" if has_d_tid else "NULL"
         where = "WHERE d.start IS NOT NULL AND d.end IS NOT NULL"
         params = ()
@@ -295,12 +296,12 @@ def _read_sync_events(
     return sync_rows, has_tid
 
 
-def _count_overlapping_events(
+def _overlapping_event_indices(
     events: list[tuple[int, int, str, int | None]],
     ranges: list[tuple[int, int, str, int | None]],
     *,
     match_tid: bool,
-) -> tuple[int, dict[str, int]]:
+) -> tuple[set[int], dict[str, int]]:
     hit_apis: dict[str, int] = {}
     hit_indices: set[int] = set()
     for r_idx, (rs, re_ns, api_name, rtid) in enumerate(events):
@@ -312,6 +313,16 @@ def _count_overlapping_events(
                     hit_indices.add(r_idx)
                     hit_apis[api_name] = hit_apis.get(api_name, 0) + 1
                 break
+    return hit_indices, hit_apis
+
+
+def _count_overlapping_events(
+    events: list[tuple[int, int, str, int | None]],
+    ranges: list[tuple[int, int, str, int | None]],
+    *,
+    match_tid: bool,
+) -> tuple[int, dict[str, int]]:
+    hit_indices, hit_apis = _overlapping_event_indices(events, ranges, match_tid=match_tid)
     return len(hit_indices), hit_apis
 
 
@@ -339,7 +350,7 @@ def _analyze_nvtx_syncs(
             [{"gate": "nvtx_sync_runtime_table_missing", "detail": "--forbid-nvtx-sync requires CUPTI_ACTIVITY_KIND_RUNTIME table"}],
         )
 
-    sync_rows, has_rt_tid = _read_sync_events(con, include_driver=False)
+    sync_rows, has_rt_tid = _read_sync_events(con, include_driver=True)
     checks: list[dict[str, Any]] = []
     viols: list[dict[str, str]] = []
     for pat, rx in compiled:
@@ -444,7 +455,26 @@ def _analyze_vmm_syncs(
     remap_count = unmap_calls if unmap_calls > 0 else map_calls
     sync_rows, _ = _read_sync_events(con, w0=w0, w1=w1, include_driver=True)
     sync_count = len(sync_rows)
-    ratio = (float(sync_count) / float(remap_count)) if remap_count > 0 else float(sync_count)
+    if remap_count == 0:
+        return (
+            {
+                "enabled": True,
+                "source": "driver",
+                "remap_count": 0,
+                "sync_count": sync_count,
+                "sync_per_remap": None,
+                "max_vmm_sync_per_remap": max_vmm_sync_per_remap,
+                "passed": False,
+            },
+            [{
+                "gate": "vmm_sync_no_remaps",
+                "detail": (
+                    f"--max-vmm-sync-per-remap observed 0 VMM remap calls across NVTX/driver tables "
+                    f"with {sync_count} sync call(s) (fail-closed)"
+                ),
+            }],
+        )
+    ratio = float(sync_count) / float(remap_count)
     passed = ratio <= max_vmm_sync_per_remap
     check = {
         "enabled": True,
@@ -460,7 +490,7 @@ def _analyze_vmm_syncs(
         if passed
         else [{
             "gate": "vmm_sync_per_remap",
-            "detail": f"VMM remap syncs/remap={ratio:.2f} ({sync_count}/{remap_count or 1}) > max {max_vmm_sync_per_remap:.2f}",
+            "detail": f"VMM remap syncs/remap={ratio:.2f} ({sync_count}/{remap_count}) > max {max_vmm_sync_per_remap:.2f}",
         }]
     )
     return check, viols
@@ -487,7 +517,7 @@ def _analyze_live_graph_inst_on_admit(
     has_rt_tid = "globalTid" in rcols
     rt_tid_expr = "r.globalTid" if has_rt_tid else "NULL"
     inst_events: list[tuple[int, int, str, int | None]] = []
-    window_inst_count = 0
+    window_hit_indices: set[int] = set()
     window_inst_ns = 0
     for s, e, nm, tid in con.execute(
         f"SELECT r.start, r.end, s.value, {rt_tid_expr} "
@@ -498,21 +528,25 @@ def _analyze_live_graph_inst_on_admit(
         if not _api_match(api_name, "cudaGraphInstantiate"):
             continue
         si, ei = int(s), int(e)
+        idx = len(inst_events)
         inst_events.append((si, ei, api_name, None if tid is None else int(tid)))
         if auto_burst_start_ns <= si <= w1:
-            window_inst_count += 1
+            window_hit_indices.add(idx)
             window_inst_ns += max(0, ei - si)
 
-    nvtx_inst_count = 0
+    nvtx_hit_indices: set[int] = set()
     nvtx_ranges, has_nvtx_tid, _ = _read_nvtx_ranges(con)
     if nvtx_ranges is not None:
         admit_ranges = [r for r in nvtx_ranges if _ADMIT_NVTX_RE.search(r[2])]
         if admit_ranges:
-            nvtx_inst_count, _ = _count_overlapping_events(
+            nvtx_hit_indices, _ = _overlapping_event_indices(
                 inst_events, admit_ranges, match_tid=(has_nvtx_tid and has_rt_tid)
             )
 
-    total_hits = max(window_inst_count, nvtx_inst_count)
+    union_hits = window_hit_indices | nvtx_hit_indices
+    total_hits = len(union_hits)
+    window_inst_count = len(window_hit_indices)
+    nvtx_inst_count = len(nvtx_hit_indices)
     passed = total_hits == 0
     check = {
         "enabled": True,
@@ -842,6 +876,25 @@ def format_report(r: dict[str, Any], diff: dict[str, Any] | None = None) -> str:
         for chk in r["nvtx_sync_checks"]:
             st_lbl = "PASS" if chk["passed"] else "FAIL"
             out.append(f"  [{st_lbl}] /{chk['pattern']}/ ranges={chk['matched_ranges']} syncs={chk['sync_count']}")
+    vmm_chk = r.get("vmm_sync_check")
+    if isinstance(vmm_chk, dict) and vmm_chk.get("enabled"):
+        st_lbl = "PASS" if vmm_chk.get("passed") else "FAIL"
+        spr = vmm_chk.get("sync_per_remap")
+        spr_s = "N/A" if spr is None else f"{spr:.2f}"
+        out.append(
+            f"\nVMM Sync Check:\n  [{st_lbl}] source={vmm_chk.get('source', 'unknown')} "
+            f"remaps={vmm_chk.get('remap_count', 0)} syncs={vmm_chk.get('sync_count', 0)} "
+            f"syncs/remap={spr_s} (max={vmm_chk.get('max_vmm_sync_per_remap')})"
+        )
+    admit_chk = r.get("admit_graph_inst_check")
+    if isinstance(admit_chk, dict) and admit_chk.get("enabled"):
+        st_lbl = "PASS" if admit_chk.get("passed") else "FAIL"
+        out.append(
+            f"\nAdmit Graph Inst Check:\n  [{st_lbl}] inst={admit_chk.get('inst_count', 0)} "
+            f"(window={admit_chk.get('window_inst_count', 0)}, "
+            f"nvtx_admit={admit_chk.get('nvtx_admit_inst_count', 0)}, "
+            f"{admit_chk.get('inst_ms', 0.0):.2f} ms)"
+        )
     if diff is not None:
         out.append(f"\nBaseline Diff (max_regress={diff['max_regress_pct']:.1f}%):\n  Metric         Baseline    Current   Δ ms/rnd       Δ %  Status")
         for x in diff["rows"]:

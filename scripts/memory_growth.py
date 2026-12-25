@@ -19,10 +19,24 @@ INITIAL = 512
 SHORT = 128
 GROW = INITIAL * PAGE
 
+FORBIDDEN_ALWAYS_WARN_TAGS: frozenset[str] = frozenset(
+    {
+        "pruned_unembed_oom",
+        "pageable_h2d",
+        "uncached_lt",
+        "dequant_fallback",
+        "mtp_q4_head_row_major",
+        "mtp_slot_eager",
+        "mtp_q4_head_oom",
+        "tier_host_disabled",
+        "spill_mode_gpu_fallback",
+        "kv_grow_oom_clamped",
+    }
+)
 AUTO_MAX_CTX_ALLOWED_WARN_TAGS: frozenset[str] = frozenset(
     {"auto_embed_host", "ctx_reconciled_post_capture"}
 )
-AUTO_MAX_CTX_FORBIDDEN_WARN_TAGS: frozenset[str] = frozenset({"kv_grow_oom_clamped"})
+AUTO_MAX_CTX_FORBIDDEN_WARN_TAGS: frozenset[str] = FORBIDDEN_ALWAYS_WARN_TAGS
 _WARN_TAG_RE = re.compile(r"^([A-Za-z0-9_]+)\(")
 _DECODE_GRAPH_OFF_RE = re.compile(r"\bdecode_graph=OFF(?:\([^)]*\))?(?=\s|$)")
 
@@ -220,7 +234,13 @@ def _stats_vram_and_fds(stats: dict[str, Any]) -> tuple[int | None, int | None]:
     return vram, fds
 
 
-def _check_stats_perf_gates(stats: dict[str, Any], label: str) -> str:
+def _check_stats_perf_gates(
+    stats: dict[str, Any],
+    label: str,
+    *,
+    allowed_warn_tags: frozenset[str] = AUTO_MAX_CTX_ALLOWED_WARN_TAGS,
+    forbidden_warn_tags: frozenset[str] = FORBIDDEN_ALWAYS_WARN_TAGS,
+) -> str:
     gates = stats.get("perf_gates")
     if not isinstance(gates, dict):
         return "N/A"
@@ -231,6 +251,7 @@ def _check_stats_perf_gates(stats: dict[str, Any], label: str) -> str:
             raise ValueError(f"{label}: spec_graph={spec_graph!r} degraded after recovery")
     elif not decode_graph.startswith("ON") or "partial=" in decode_graph:
         raise ValueError(f"{label}: decode_graph={decode_graph!r} degraded after recovery")
+    eff_allowed = allowed_warn_tags - forbidden_warn_tags
     bad_notes: list[str] = []
     for note in gates.get("fallback_notes") or []:
         if not isinstance(note, dict):
@@ -238,7 +259,7 @@ def _check_stats_perf_gates(stats: dict[str, Any], label: str) -> str:
         tag = _extract_warn_tag(str(note.get("tag") or ""))
         if not tag:
             continue
-        if tag in AUTO_MAX_CTX_FORBIDDEN_WARN_TAGS or tag not in AUTO_MAX_CTX_ALLOWED_WARN_TAGS:
+        if tag in forbidden_warn_tags or tag not in eff_allowed:
             bad_notes.append(tag)
     if bad_notes:
         raise ValueError(f"{label}: forbidden or unexpected perf warnings in /v1/stats: {bad_notes}")
@@ -253,19 +274,23 @@ def _stats_mapped_pages(stats: dict[str, Any]) -> int | None:
     return val if type(val) is int and val >= 0 else None
 
 
-def _stats_active_slots(stats: dict[str, Any]) -> int:
+def stats_active_slots(stats: Any) -> int:
+    """Return active batch slot count from /v1/stats, or -1 if payload is not a dict."""
     if not isinstance(stats, dict):
-        return 0
+        return -1
     raw = stats.get("active_slots")
     if type(raw) is int:
         return raw
     batch = stats.get("batch")
     if isinstance(batch, dict):
-        for key in ("current", "active_slots", "active"):
+        for key in ("active_slots", "current", "active"):
             val = batch.get(key)
             if type(val) is int:
                 return val
     return 0
+
+
+_stats_active_slots = stats_active_slots
 
 
 def exercise_auto_max_ctx(
@@ -276,8 +301,13 @@ def exercise_auto_max_ctx(
     log_path: Path | None = None,
     log_offset: int = 0,
     sleep_fn: Callable[[float], None] = time.sleep,
+    allowed_warn_tags: frozenset[str] | None = None,
+    forbidden_warn_tags: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Probe live --ctx auto advertised kv.max_tokens at near-max, exact max_tokens-1, and max_tokens."""
+    eff_forbid = FORBIDDEN_ALWAYS_WARN_TAGS if forbidden_warn_tags is None else forbidden_warn_tags
+    base_allowed = AUTO_MAX_CTX_ALLOWED_WARN_TAGS if allowed_warn_tags is None else allowed_warn_tags
+    eff_allowed = base_allowed - eff_forbid
     init_kv = initial.get("kv") if isinstance(initial, dict) else None
     init_max = init_kv.get("max_tokens") if isinstance(init_kv, dict) else None
     if type(init_max) is int and init_max > 8:
@@ -377,11 +407,16 @@ def exercise_auto_max_ctx(
     post_stats: dict[str, Any] = {}
     for poll_idx in range(20):
         post_stats = http(f"{url}/v1/stats", None, timeout_s=10.0)
-        if _stats_active_slots(post_stats) == 0 or poll_idx == 19:
+        if stats_active_slots(post_stats) == 0 or poll_idx == 19:
             break
         sleep_fn(0.05)
     end_mapped_pages = _stats_mapped_pages(post_stats)
-    decode_graph = _check_stats_perf_gates(post_stats, "auto_max_ctx_recovery")
+    decode_graph = _check_stats_perf_gates(
+        post_stats,
+        "auto_max_ctx_recovery",
+        allowed_warn_tags=eff_allowed,
+        forbidden_warn_tags=eff_forbid,
+    )
     vram_after, fds_after = _stats_vram_and_fds(post_stats)
     if vram_before is not None and vram_after is not None and vram_after > vram_before:
         raise ValueError(f"VRAM grew across auto_max_ctx probe: {vram_before} -> {vram_after} bytes")
@@ -397,7 +432,7 @@ def exercise_auto_max_ctx(
             raise ValueError(f"decode_graph=OFF observed {decode_graph_off_count} time(s) during auto_max_ctx probe")
         bad_warns = [
             tag for tag in warn_tags
-            if tag in AUTO_MAX_CTX_FORBIDDEN_WARN_TAGS or tag not in AUTO_MAX_CTX_ALLOWED_WARN_TAGS
+            if tag in eff_forbid or tag not in eff_allowed
         ]
         if bad_warns:
             raise ValueError(f"forbidden or unexpected perf warnings during auto_max_ctx probe: {bad_warns}")
