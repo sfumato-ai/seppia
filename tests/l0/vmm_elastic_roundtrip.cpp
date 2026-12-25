@@ -71,8 +71,12 @@ void test_remapped_recovery(const GpuContext& ctx) {
         bank.max_slots = experts;
         cache::seed(table, ctx.stream.get());
         ctx.sync();
-        const auto owned = ledger.inspect(resource)->account.owned_bytes;
-        const auto after = owned + unit * (target - 1);
+        ledger.refresh(cuda::observe_memory);
+        const auto acc = ledger.inspect(resource)->account;
+        const auto owned = acc.owned_bytes;
+        const auto effective_owned = std::max(acc.owned_bytes, acc.observed_used_bytes);
+        const auto after_owned = owned + unit * (target - 1);
+        const auto cap_after = effective_owned + unit * (target - 1);
         std::optional<Ledger::Budget> budget;
         int attempts = 0;
         int rollbacks = 0;
@@ -80,7 +84,7 @@ void test_remapped_recovery(const GpuContext& ctx) {
             if (direct) {
                 ++attempts;
                 SEPPIA_TEST_EQ(table.live_slots, experts);
-                budget.emplace(ledger, std::vector<Ledger::Ceiling>{{resource, 0, after}});
+                budget.emplace(ledger, std::vector<Ledger::Ceiling>{{resource, 0, cap_after}});
                 throw admission::Exhausted(resource, "injected direct capture pressure", 1);
             }
             ++rollbacks;
@@ -90,7 +94,7 @@ void test_remapped_recovery(const GpuContext& ctx) {
         SEPPIA_TEST_CHECK(table.active());
         SEPPIA_TEST_EQ(table.live_slots, target);
         SEPPIA_TEST_EQ(plane.heap.mapped_bytes(), unit * target);
-        SEPPIA_TEST_EQ(ledger.inspect(resource)->account.owned_bytes, after);
+        SEPPIA_TEST_EQ(ledger.inspect(resource)->account.owned_bytes, after_owned);
         ledger.verify();
     }
 }
@@ -205,10 +209,12 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
 
     auto& ledger = cuda::memory_ledger();
     const admission::Resource device{admission::ResourceKind::device, 0};
-    const auto owned = ledger.inspect(device).value().account.owned_bytes;
+    const auto acc_before = ledger.inspect(device).value().account;
+    const auto owned = acc_before.owned_bytes;
+    const auto effective_owned = std::max(acc_before.owned_bytes, acc_before.observed_used_bytes);
     constexpr auto growth = k_kv_planes * (k_grow_pages - k_init_pages) * k_page_stride;
     const auto lendable = 2 * k_moe_layers * (k_moe_max_slots - bank.floor_slots) * k_moe_slot_stride;
-    const auto cap = owned + growth - lendable;
+    const auto cap = effective_owned + growth - lendable;
     gctx.vram_floor_bytes = free_baseline - growth;
     {
         admission::Ledger::Budget below(ledger, {{device, 0, cap - 1}});
@@ -219,7 +225,7 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
     }
     admission::Ledger::Budget exact(ledger, {{device, 0, cap}});
     const model::ElasticVmmResult gres = model::ElasticVmmController::grow(gctx, k_grow_pages);
-    SEPPIA_TEST_EQ(ledger.inspect(device).value().account.owned_bytes, cap);
+    SEPPIA_TEST_EQ(ledger.inspect(device).value().account.owned_bytes, owned + growth - lendable);
     for (const auto& table : tables) SEPPIA_TEST_EQ(table.live_slots, bank.floor_slots);
     SEPPIA_TEST_CHECK(!gres.oom_clamped);
     SEPPIA_TEST_EQ(gres.mapped_pages, k_grow_pages);
@@ -360,7 +366,9 @@ void test_vmm_transfer_rollback(const GpuContext& ctx) {
     }};
     SEPPIA_TEST_THROWS(cuda::transfer_vmm(heaps, targets, pool), std::out_of_range);
     verify();
-    admission::Ledger::Budget cap(ledger, {{device, 0, owned + g}});
+    const auto xfer_acc = ledger.inspect(device).value().account;
+    const auto xfer_cap = std::max(xfer_acc.owned_bytes, xfer_acc.observed_used_bytes) + g;
+    admission::Ledger::Budget cap(ledger, {{device, 0, xfer_cap}});
     targets[1] = {.bytes = g, .cold = g};
     targets[2] = {.bytes = g, .cold = g};
     SEPPIA_TEST_THROWS(cuda::transfer_vmm(heaps, targets, pool), admission::Exhausted);
@@ -1385,9 +1393,11 @@ void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
         ledger.refresh(cuda::observe_memory);
         const auto gpu_snap = ledger.inspect(k_gpu);
         SEPPIA_TEST_CHECK(gpu_snap.has_value());
+        const std::size_t zero_new_cap =
+            std::max(gpu_snap->account.owned_bytes, gpu_snap->account.observed_used_bytes);
         {
             const admission::Ledger::Budget zero_new_vram(
-                ledger, {{k_gpu, gpu_snap->account.free_bytes, gpu_snap->account.owned_bytes}});
+                ledger, {{k_gpu, gpu_snap->account.free_bytes, zero_new_cap}});
             int grow_remap_calls = 0;
             model::ElasticVmmContext gctx{
                 .kv_planes = planes,
