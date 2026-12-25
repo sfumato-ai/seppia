@@ -60,7 +60,12 @@ class GpuMonitor:
                 self.total_bytes, self._use_smi, self.available, self.index = int(float(out.splitlines()[0]) * MIB), True, True, idx
 
     def _init_nvml(self, idx: int) -> bool:
-        for lib in ("libnvidia-ml.so.1", "libnvidia-ml.so"):
+        nvml_libs = (
+            ("nvml.dll", "libnvidia-ml.so.1", "libnvidia-ml.so")
+            if os.name == "nt"
+            else ("libnvidia-ml.so.1", "libnvidia-ml.so", "nvml.dll")
+        )
+        for lib in nvml_libs:
             try:
                 nvml = ctypes.CDLL(lib)
             except OSError:
@@ -72,7 +77,10 @@ class GpuMonitor:
                 nvml.nvmlShutdown()
                 return False
             self._nvml, self._handle, self.total_bytes = nvml, h, int(mem.total)
-            for names in (("nvmlDeviceGetComputeRunningProcesses_v3", "nvmlDeviceGetComputeRunningProcesses_v2"), ("nvmlDeviceGetGraphicsRunningProcesses_v3",)):
+            for names in (
+                ("nvmlDeviceGetComputeRunningProcesses_v3", "nvmlDeviceGetComputeRunningProcesses_v2"),
+                ("nvmlDeviceGetGraphicsRunningProcesses_v3", "nvmlDeviceGetGraphicsRunningProcesses_v2"),
+            ):
                 if (fn := next((getattr(nvml, n) for n in names if hasattr(nvml, n)), None)) is not None:
                     self._proc_fns.append(fn)
             return True

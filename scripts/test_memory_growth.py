@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Independent HTTP records for 16-token pages and the 64K serving contract."""
 
+import ast
 import copy
+import http.server
 import io
 import json
 import tempfile
+import threading
 import unittest
 import urllib.error
 from pathlib import Path
@@ -178,6 +181,321 @@ class LiveGrowthTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "incomplete growth trace"):
                 growth.exercise("http://test", INITIAL, Records(),
                                 log_path=log, log_offset=len(prefix))
+
+
+class AutoMaxCtxRecords:
+    def __init__(self, max_tokens: int = 4096, mutate=lambda *_: None):
+        self.max_tokens = max_tokens
+        self.mutate = mutate
+        self.lengths: list[int] = []
+        self.prompts: list[list[int]] = []
+        self.events: list[str] = []
+        self.stats_calls = 0
+        self.mapped_pages = 32
+
+    def __call__(self, url: str, request, *, timeout_s: float = 10.0):
+        if request is None:
+            if not url.endswith("/v1/stats"):
+                raise AssertionError(f"unexpected GET endpoint: {url}")
+            self.stats_calls += 1
+            self.events.append(f"stats:{self.stats_calls}:pages={self.mapped_pages}")
+            stats = {
+                "kv": {
+                    "max_tokens": self.max_tokens,
+                    "format": "seal3",
+                    "mapped_pages": self.mapped_pages,
+                    "reserved_pages": max(256, self.max_tokens // 16),
+                },
+                "gpu": {"vram_used_bytes": 18 * 1024 * 1024 * 1024},
+                "open_fds": 24,
+                "perf_gates": {
+                    "decode_graph": "ON(replays=32)",
+                    "spec_graph": "ON(replays=12)",
+                    "fallback_notes": [{"tag": "auto_embed_host", "count": 1}],
+                },
+            }
+            self.mutate("stats", self.stats_calls, stats)
+            return stats
+
+        if not url.endswith("/v1/completions"):
+            raise AssertionError(f"unexpected POST endpoint: {url}")
+        ids = request["prompt"]
+        if not isinstance(ids, list):
+            raise AssertionError("auto_max_ctx must send raw token ID lists")
+        n = len(ids)
+        self.lengths.append(n)
+        self.prompts.append(ids)
+        self.events.append(f"comp:{n}")
+        if n >= self.max_tokens:
+            err = {
+                "status": 400,
+                "error": {"param": "prompt", "message": "context_length_exceeded"},
+            }
+            self.mutate("reject", n, err)
+            if err["status"] == 200:
+                return {
+                    "usage": {"prompt_tokens": n, "completion_tokens": 1, "total_tokens": n + 1},
+                    "choices": [{"text": "ok", "finish_reason": "length"}],
+                }
+            raise urllib.error.HTTPError(
+                url,
+                err["status"],
+                "rejected",
+                {},
+                io.BytesIO(json.dumps(err).encode("utf-8")),
+            )
+
+        if n >= self.max_tokens // 2:
+            self.mapped_pages = max(256, (n + 15) // 16)
+        else:
+            self.mapped_pages = 32
+
+        action = {"status": 200, "error_body": ""}
+        reply = {
+            "usage": {
+                "prompt_tokens": n,
+                "completion_tokens": request["max_tokens"],
+                "total_tokens": n + request["max_tokens"],
+            },
+            "choices": [{"text": f"tok_{n}", "finish_reason": "length"}],
+        }
+        self.mutate("completion", n, {"action": action, "reply": reply})
+        if action["status"] != 200:
+            raise urllib.error.HTTPError(
+                url,
+                action["status"],
+                "error",
+                {},
+                io.BytesIO(action["error_body"].encode("utf-8")),
+            )
+        return reply
+
+
+class AutoMaxCtxTests(unittest.TestCase):
+    def test_parse_perf_log_delta_incremental_offsets_and_semicolon_warns(self):
+        with tempfile.TemporaryDirectory() as raw:
+            log = Path(raw) / "server.log"
+            part1 = (
+                "[seppia:perf] decode_graph=ON(replays=8) generated=16\n"
+                "[seppia:perf:warn] auto_embed_host(x1: tight vram); ctx_reconciled_post_capture(x1)\n"
+            )
+            log.write_text(part1, encoding="utf-8")
+            off_cnt, warns, off1 = growth.parse_perf_log_delta(log, 0)
+            self.assertEqual(off_cnt, 0)
+            self.assertEqual(warns, ["auto_embed_host", "ctx_reconciled_post_capture"])
+            self.assertEqual(off1, len(part1))
+
+            part2 = (
+                "[seppia:perf] decode_graph=OFF(eager_fallback) generated=16\n"
+                "[seppia:perf:warn] kv_grow_oom_clamped(x1: vmm alloc failed)\n"
+            )
+            log.write_text(part1 + part2, encoding="utf-8")
+            off_cnt2, warns2, off2 = growth.parse_perf_log_delta(log, off1)
+            self.assertEqual(off_cnt2, 1)
+            self.assertEqual(warns2, ["kv_grow_oom_clamped"])
+            self.assertEqual(off2, len(part1) + len(part2))
+
+    def test_strictly_acyclic_imports_no_release_gate_gpu_or_soak_test(self):
+        src = (Path(__file__).resolve().parent / "memory_growth.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module.split(".")[0])
+        self.assertNotIn("release_gate_gpu", imported)
+        self.assertNotIn("soak_test", imported)
+
+    def test_auto_max_ctx_green_at_near_and_max_minus_1_and_400_at_max(self):
+        rec = AutoMaxCtxRecords(max_tokens=4096)
+        initial = {"kv": {"max_tokens": 4096}}
+        with tempfile.TemporaryDirectory() as raw:
+            log = Path(raw) / "server.log"
+            prefix = "[seppia:perf] decode_graph=ON(replays=1) generated=4\n"
+            body = (
+                "[seppia:perf] decode_graph=ON(replays=12) generated=16\n"
+                "[seppia:perf:warn] auto_embed_host(x1); ctx_reconciled_post_capture(x1)\n"
+            )
+            log.write_text(prefix + body, encoding="utf-8")
+            res = growth.exercise_auto_max_ctx(
+                "http://test", initial, rec, log_path=log, log_offset=len(prefix), sleep_fn=lambda _s: None
+            )
+        near = min(4096 - 16, (4096 * 95) // 100)
+        self.assertEqual(res["auto_max_ctx_tokens"], 4096)
+        self.assertEqual(res["near_max_prompt_tokens"], near)
+        self.assertEqual(res["exact_max_minus_1_tokens"], 4095)
+        self.assertEqual(res["peak_mapped_pages"], 256)
+        self.assertEqual(res["end_mapped_pages"], 32)
+        self.assertGreater(res["peak_mapped_pages"], res["end_mapped_pages"])
+        self.assertTrue(res["rejected_exact_max_tokens"])
+        self.assertEqual(res["decode_graph_off_count"], 0)
+        self.assertEqual(rec.lengths, [128, 256, near, 4095, 4096, 128])
+        self.assertEqual(rec.prompts[0], rec.prompts[1][:128])
+        self.assertEqual(
+            rec.events,
+            [
+                "comp:128",
+                "comp:256",
+                "stats:1:pages=32",
+                f"comp:{near}",
+                "comp:4095",
+                "stats:2:pages=256",
+                "comp:4096",
+                "comp:128",
+                "stats:3:pages=32",
+            ],
+        )
+
+    def test_auto_max_ctx_idle_polls_until_active_slots_zero(self):
+        def delayed_idle(kind, call_idx, stats):
+            if kind == "stats" and call_idx == 3:
+                stats["batch"] = {"current": 1, "max": 4}
+                stats["kv"]["mapped_pages"] = 256
+            elif kind == "stats" and call_idx == 4:
+                stats["batch"] = {"current": 0, "max": 4}
+                stats["kv"]["mapped_pages"] = 32
+
+        rec = AutoMaxCtxRecords(max_tokens=4096, mutate=delayed_idle)
+        res = growth.exercise_auto_max_ctx(
+            "http://test", {"kv": {"max_tokens": 4096}}, rec, sleep_fn=lambda _s: None
+        )
+        self.assertEqual(res["peak_mapped_pages"], 256)
+        self.assertEqual(res["end_mapped_pages"], 32)
+        self.assertEqual(rec.stats_calls, 4)
+
+    def test_auto_max_ctx_red_on_http_500_or_400_at_max_minus_1(self):
+        for status, msg in (
+            (500, '{"error":{"message":"after growth refusal"}}'),
+            (400, '{"error":{"message":"context_length_exceeded"}}'),
+        ):
+            def fail_exact(kind, n, obj):
+                if kind == "completion" and n == 4095:
+                    obj["action"]["status"] = status
+                    obj["action"]["error_body"] = msg
+
+            with self.subTest(status=status), self.assertRaisesRegex(ValueError, f"HTTP {status}"):
+                growth.exercise_auto_max_ctx(
+                    "http://test", {"kv": {"max_tokens": 4096}}, AutoMaxCtxRecords(4096, fail_exact)
+                )
+
+    def test_auto_max_ctx_red_on_http_500_or_200_at_exact_max(self):
+        for status, body_msg in ((500, "after growth refusal"), (200, "admitted"), (400, "unrelated error")):
+            def bad_reject(kind, _n, obj):
+                if kind == "reject":
+                    obj["status"] = status
+                    obj["error"]["message"] = body_msg
+
+            with self.subTest(status=status, msg=body_msg), self.assertRaises(ValueError):
+                growth.exercise_auto_max_ctx(
+                    "http://test", {"kv": {"max_tokens": 4096}}, AutoMaxCtxRecords(4096, bad_reject)
+                )
+
+    def test_auto_max_ctx_red_on_truncated_prompt_tokens(self):
+        def truncate(kind, n, obj):
+            if kind == "completion" and n == 4095:
+                obj["reply"]["usage"]["prompt_tokens"] = 4094
+
+        with self.assertRaisesRegex(ValueError, "prompt_tokens"):
+            growth.exercise_auto_max_ctx(
+                "http://test", {"kv": {"max_tokens": 4096}}, AutoMaxCtxRecords(4096, truncate)
+            )
+
+    def test_auto_max_ctx_red_on_decode_graph_off_and_forbidden_warns(self):
+        def stats_graph_off(kind, call_idx, stats):
+            if kind == "stats" and call_idx == 3:
+                stats["perf_gates"]["decode_graph"] = "OFF(oom)"
+
+        with self.assertRaisesRegex(ValueError, "decode_graph"):
+            growth.exercise_auto_max_ctx(
+                "http://test", {"kv": {"max_tokens": 4096}}, AutoMaxCtxRecords(4096, stats_graph_off)
+            )
+
+        with tempfile.TemporaryDirectory() as raw:
+            log = Path(raw) / "server.log"
+            log.write_text("[seppia:perf] decode_graph=OFF(fallback) generated=1\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "decode_graph=OFF"):
+                growth.exercise_auto_max_ctx(
+                    "http://test", {"kv": {"max_tokens": 4096}}, AutoMaxCtxRecords(4096), log_path=log
+                )
+
+            log.write_text("[seppia:perf:warn] kv_grow_oom_clamped(x1: oom)\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "kv_grow_oom_clamped"):
+                growth.exercise_auto_max_ctx(
+                    "http://test", {"kv": {"max_tokens": 4096}}, AutoMaxCtxRecords(4096), log_path=log
+                )
+
+            log.write_text("[seppia:perf:warn] ple_mmap_fallback(x1: pin cap)\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "ple_mmap_fallback"):
+                growth.exercise_auto_max_ctx(
+                    "http://test", {"kv": {"max_tokens": 4096}}, AutoMaxCtxRecords(4096), log_path=log
+                )
+
+    def test_auto_max_ctx_red_on_vram_or_fd_leak(self):
+        def vram_leak(kind, call_idx, stats):
+            if kind == "stats" and call_idx == 3:
+                stats["gpu"]["vram_used_bytes"] += 64 * 1024 * 1024
+
+        with self.assertRaisesRegex(ValueError, "VRAM grew"):
+            growth.exercise_auto_max_ctx(
+                "http://test", {"kv": {"max_tokens": 4096}}, AutoMaxCtxRecords(4096, vram_leak)
+            )
+
+        def fd_leak(kind, call_idx, stats):
+            if kind == "stats" and call_idx == 3:
+                stats["open_fds"] += 2
+
+        with self.assertRaisesRegex(ValueError, "FD leak"):
+            growth.exercise_auto_max_ctx(
+                "http://test", {"kv": {"max_tokens": 4096}}, AutoMaxCtxRecords(4096, fd_leak)
+            )
+
+    def test_standalone_cli_probe_auto_max_ctx_over_loopback_http(self):
+        rec = AutoMaxCtxRecords(max_tokens=512)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_GET(self):
+                body = json.dumps(rec(self.path, None)).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(n).decode("utf-8"))
+                try:
+                    out = rec(self.path, req)
+                except urllib.error.HTTPError as err:
+                    with err:
+                        body = err.read()
+                        code = err.code
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                body = json.dumps(out).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            rc = growth.main(["--url", f"http://127.0.0.1:{port}", "--probe-auto-max-ctx"])
+            self.assertEqual(rc, 0)
+            self.assertIn(511, rec.lengths)
+            self.assertIn(512, rec.lengths)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

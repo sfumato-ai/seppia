@@ -35,6 +35,12 @@ _CAT_RULES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("dense", ("seppia::kernels::dense::", "cublasLt::", "cutlass::"), ("s8tc_gemv_", "s8tc_silu_", "s8tc_gated_mix", "s8tc_swiglu_", "small_gemm_", "gemv_", "w8a8_gemm", "q8_tc_gemm", "dequant_", "quantize_x_q8", "quantize_act_", "quantize_q8", "pad_bf16_n", "ampere_", "splitKreduce", "bf16_row1_dot", "int8_rows", "repack_s8tc", "Kernel2")),
 )
 _DECODE_START = ("moe_up", "moe_down", "conv1d_recurrent", "gqa_decode")
+_FORBID_NVTX_SYNC_APIS = ("cudaEventSynchronize", "cudaStreamSynchronize", "cudaDeviceSynchronize")
+_DRIVER_SYNC_APIS = ("cuCtxSynchronize", "cuStreamSynchronize")
+DEFAULT_FORBID_NVTX_SYNC_REGEX = r"^(stage_ple_tree_async|decode_step|verify_step)$"
+PLE_SYNC_REGEX = r"^stage_ple_tree_async$"
+_VMM_REMAP_NVTX_RE = re.compile(r"(?:vmm_remap|elastic_remap|kv_grow|kv_shrink)")
+_ADMIT_NVTX_RE = re.compile(r"(?:admit|kv_grow|prefill_admit|slot_admit)")
 
 
 def classify_kernel(short_name: str, demangled_name: str = "") -> str:
@@ -212,7 +218,322 @@ def _api_match(name: str, base: str) -> bool:
     return name == base or name.startswith(base + "_") or name.startswith(base + "With")
 
 
-def analyze_sqlite(sqlite_path: Path, *, layers: int = 40, gdn_layers: int = 30, arch: str | None = None, warmup_gap_ms: float = 200.0, window_start_s: float | None = None, window_end_s: float | None = None, middle_pct: float = 100.0, include_initial_prefill: bool = False, idle_gap_us: float = 50.0, expect_pruned_head: bool = False, expect_mega_graph: bool = False, max_graphs_per_round: float | None = None, max_live_graph_inst: int = 0, max_device_sync: int = 0, max_cuda_alloc: int = 0, max_pageable_h2d: int = 0, max_event_sync_ms: float | None = None, max_eager_per_round: float = 25.0, max_decode_prefills: int = 0, min_gpu_busy_pct: float | None = None, max_idle_gap_ms: float | None = None, max_host_register_ms: float | None = None, max_vmm_handles: int | None = None, max_load_and_capture_ms: float | None = None, strict_startup: bool = False, require_graph: bool = True, extra_forbid: list[str] | None = None, allow_patterns: list[str] | None = None, rules_json: Path | None = None) -> dict[str, Any]:
+def _read_nvtx_ranges(con: sqlite3.Connection) -> tuple[list[tuple[int, int, str, int | None]] | None, bool, str | None]:
+    if not _has_table(con, "NVTX_EVENTS"):
+        return None, False, "nvtx_events_table_missing"
+    ncols = _cols(con, "NVTX_EVENTS")
+    has_text = "text" in ncols
+    has_text_id = "textId" in ncols
+    if not ({"start", "end"} <= ncols) or not (has_text or has_text_id):
+        return None, False, "nvtx_events_schema_invalid"
+    if has_text and has_text_id:
+        txt_expr = "COALESCE(NULLIF(n.text, ''), s.value, '')"
+        nvtx_join = "LEFT JOIN StringIds s ON n.textId = s.id"
+    elif has_text:
+        txt_expr = "COALESCE(n.text, '')"
+        nvtx_join = ""
+    else:
+        txt_expr = "COALESCE(s.value, '')"
+        nvtx_join = "LEFT JOIN StringIds s ON n.textId = s.id"
+    has_nvtx_tid = "globalTid" in ncols
+    nvtx_tid_expr = "n.globalTid" if has_nvtx_tid else "NULL"
+    rows: list[tuple[int, int, str, int | None]] = [
+        (int(s), int(e), str(lbl or ""), None if tid is None else int(tid))
+        for s, e, lbl, tid in con.execute(
+            f"SELECT n.start, n.end, {txt_expr}, {nvtx_tid_expr} "
+            f"FROM NVTX_EVENTS n {nvtx_join} "
+            "WHERE n.start IS NOT NULL AND n.end IS NOT NULL AND n.end >= n.start"
+        )
+    ]
+    return rows, has_nvtx_tid, None
+
+
+def _read_sync_events(
+    con: sqlite3.Connection,
+    *,
+    w0: int | None = None,
+    w1: int | None = None,
+    include_driver: bool = False,
+) -> tuple[list[tuple[int, int, str, int | None]], bool]:
+    sync_rows: list[tuple[int, int, str, int | None]] = []
+    has_tid = False
+    if _has_table(con, "CUPTI_ACTIVITY_KIND_RUNTIME") and _has_table(con, "StringIds"):
+        rcols = _cols(con, "CUPTI_ACTIVITY_KIND_RUNTIME")
+        has_rt_tid = "globalTid" in rcols
+        has_tid = has_rt_tid
+        rt_tid_expr = "r.globalTid" if has_rt_tid else "NULL"
+        where = "WHERE r.start IS NOT NULL AND r.end IS NOT NULL"
+        params: tuple[Any, ...] = ()
+        if w0 is not None and w1 is not None:
+            where += " AND r.start >= ? AND r.start <= ?"
+            params = (w0, w1)
+        for s, e, nm, tid in con.execute(
+            f"SELECT r.start, r.end, s.value, {rt_tid_expr} "
+            f"FROM CUPTI_ACTIVITY_KIND_RUNTIME r JOIN StringIds s ON r.nameId = s.id {where}",
+            params,
+        ):
+            api_name = str(nm or "")
+            if any(_api_match(api_name, b) for b in _FORBID_NVTX_SYNC_APIS):
+                sync_rows.append((int(s), int(e), api_name, None if tid is None else int(tid)))
+    if include_driver and _has_table(con, "CUPTI_ACTIVITY_KIND_DRIVER") and _has_table(con, "StringIds"):
+        dcols = _cols(con, "CUPTI_ACTIVITY_KIND_DRIVER")
+        has_d_tid = "globalTid" in dcols
+        d_tid_expr = "d.globalTid" if has_d_tid else "NULL"
+        where = "WHERE d.start IS NOT NULL AND d.end IS NOT NULL"
+        params = ()
+        if w0 is not None and w1 is not None:
+            where += " AND d.start >= ? AND d.start <= ?"
+            params = (w0, w1)
+        for s, e, nm, tid in con.execute(
+            f"SELECT d.start, d.end, s.value, {d_tid_expr} "
+            f"FROM CUPTI_ACTIVITY_KIND_DRIVER d JOIN StringIds s ON d.nameId = s.id {where}",
+            params,
+        ):
+            api_name = str(nm or "")
+            if any(_api_match(api_name, b) for b in _DRIVER_SYNC_APIS):
+                sync_rows.append((int(s), int(e), api_name, None if tid is None else int(tid)))
+    return sync_rows, has_tid
+
+
+def _count_overlapping_events(
+    events: list[tuple[int, int, str, int | None]],
+    ranges: list[tuple[int, int, str, int | None]],
+    *,
+    match_tid: bool,
+) -> tuple[int, dict[str, int]]:
+    hit_apis: dict[str, int] = {}
+    hit_indices: set[int] = set()
+    for r_idx, (rs, re_ns, api_name, rtid) in enumerate(events):
+        for ns, ne, _lbl, ntid in ranges:
+            if match_tid and ntid is not None and rtid is not None and ntid != rtid:
+                continue
+            if (rs < ne and re_ns > ns) or (rs == re_ns and ns <= rs <= ne):
+                if r_idx not in hit_indices:
+                    hit_indices.add(r_idx)
+                    hit_apis[api_name] = hit_apis.get(api_name, 0) + 1
+                break
+    return len(hit_indices), hit_apis
+
+
+def _analyze_nvtx_syncs(
+    con: sqlite3.Connection,
+    patterns: list[str],
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    if not patterns:
+        return [], []
+    compiled = [(p, re.compile(p)) for p in patterns]
+    nvtx_ranges, has_nvtx_tid, err_gate = _read_nvtx_ranges(con)
+    if err_gate is not None or nvtx_ranges is None:
+        detail = (
+            "--forbid-nvtx-sync requires NVTX_EVENTS table in SQLite trace"
+            if err_gate == "nvtx_events_table_missing"
+            else "NVTX_EVENTS missing start/end or text/textId columns"
+        )
+        return (
+            [{"pattern": p, "matched_ranges": 0, "sync_count": 0, "sync_apis": {}, "passed": False} for p in patterns],
+            [{"gate": err_gate or "nvtx_events_table_missing", "detail": detail}],
+        )
+    if not _has_table(con, "CUPTI_ACTIVITY_KIND_RUNTIME"):
+        return (
+            [{"pattern": p, "matched_ranges": 0, "sync_count": 0, "sync_apis": {}, "passed": False} for p in patterns],
+            [{"gate": "nvtx_sync_runtime_table_missing", "detail": "--forbid-nvtx-sync requires CUPTI_ACTIVITY_KIND_RUNTIME table"}],
+        )
+
+    sync_rows, has_rt_tid = _read_sync_events(con, include_driver=False)
+    checks: list[dict[str, Any]] = []
+    viols: list[dict[str, str]] = []
+    for pat, rx in compiled:
+        matched = [(ns, ne, lbl, ntid) for (ns, ne, lbl, ntid) in nvtx_ranges if rx.search(lbl)]
+        if not matched:
+            checks.append({"pattern": pat, "matched_ranges": 0, "sync_count": 0, "sync_apis": {}, "passed": False})
+            viols.append({"gate": "nvtx_sync_no_ranges", "detail": f"--forbid-nvtx-sync /{pat}/ matched 0 NVTX_EVENTS ranges (fail-closed)"})
+            continue
+        sync_count, hit_apis = _count_overlapping_events(
+            sync_rows, matched, match_tid=(has_nvtx_tid and has_rt_tid)
+        )
+        checks.append({
+            "pattern": pat,
+            "matched_ranges": len(matched),
+            "sync_count": sync_count,
+            "sync_apis": hit_apis,
+            "passed": sync_count == 0,
+        })
+        if sync_count > 0:
+            api_summary = ", ".join(f"{k}={v}" for k, v in sorted(hit_apis.items()))
+            viols.append({
+                "gate": "nvtx_forbidden_sync",
+                "detail": f"--forbid-nvtx-sync /{pat}/ overlapped {sync_count} forbidden syncs across {len(matched)} ranges [{api_summary}]",
+            })
+    return checks, viols
+
+
+def _analyze_vmm_syncs(
+    con: sqlite3.Connection,
+    w0: int,
+    w1: int,
+    max_vmm_sync_per_remap: float | None,
+) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
+    if max_vmm_sync_per_remap is None:
+        return None, []
+    if not math.isfinite(max_vmm_sync_per_remap) or max_vmm_sync_per_remap < 0.0:
+        raise ValueError(f"--max-vmm-sync-per-remap must be finite >= 0, got {max_vmm_sync_per_remap!r}")
+
+    nvtx_ranges, has_nvtx_tid, _ = _read_nvtx_ranges(con)
+    matched_nvtx = (
+        [r for r in nvtx_ranges if _VMM_REMAP_NVTX_RE.search(r[2])]
+        if nvtx_ranges is not None
+        else []
+    )
+    if matched_nvtx:
+        sync_rows, has_rt_tid = _read_sync_events(con, include_driver=True)
+        sync_count, hit_apis = _count_overlapping_events(
+            sync_rows, matched_nvtx, match_tid=(has_nvtx_tid and has_rt_tid)
+        )
+        remap_count = len(matched_nvtx)
+        ratio = float(sync_count) / float(remap_count)
+        passed = ratio <= max_vmm_sync_per_remap
+        check = {
+            "enabled": True,
+            "source": "nvtx",
+            "remap_count": remap_count,
+            "sync_count": sync_count,
+            "sync_per_remap": round(ratio, 4),
+            "max_vmm_sync_per_remap": max_vmm_sync_per_remap,
+            "sync_apis": hit_apis,
+            "passed": passed,
+        }
+        viols = (
+            []
+            if passed
+            else [{
+                "gate": "vmm_sync_per_remap",
+                "detail": f"VMM remap syncs/remap={ratio:.2f} ({sync_count}/{remap_count}) > max {max_vmm_sync_per_remap:.2f}",
+            }]
+        )
+        return check, viols
+
+    if not _has_table(con, "CUPTI_ACTIVITY_KIND_DRIVER"):
+        return (
+            {
+                "enabled": True,
+                "source": "driver",
+                "remap_count": 0,
+                "sync_count": 0,
+                "sync_per_remap": None,
+                "max_vmm_sync_per_remap": max_vmm_sync_per_remap,
+                "passed": False,
+            },
+            [{
+                "gate": "vmm_sync_driver_table_missing",
+                "detail": "--max-vmm-sync-per-remap requires CUPTI_ACTIVITY_KIND_DRIVER or NVTX remap ranges",
+            }],
+        )
+
+    unmap_calls = 0
+    map_calls = 0
+    for nm, cnt in con.execute(
+        "SELECT s.value, COUNT(*) FROM CUPTI_ACTIVITY_KIND_DRIVER d "
+        "JOIN StringIds s ON d.nameId = s.id WHERE d.start >= ? AND d.start <= ? GROUP BY s.value",
+        (w0, w1),
+    ):
+        api_name = str(nm or "")
+        if _api_match(api_name, "cuMemUnmap"):
+            unmap_calls += int(cnt)
+        elif _api_match(api_name, "cuMemMap"):
+            map_calls += int(cnt)
+    remap_count = unmap_calls if unmap_calls > 0 else map_calls
+    sync_rows, _ = _read_sync_events(con, w0=w0, w1=w1, include_driver=True)
+    sync_count = len(sync_rows)
+    ratio = (float(sync_count) / float(remap_count)) if remap_count > 0 else float(sync_count)
+    passed = ratio <= max_vmm_sync_per_remap
+    check = {
+        "enabled": True,
+        "source": "driver",
+        "remap_count": remap_count,
+        "sync_count": sync_count,
+        "sync_per_remap": round(ratio, 4),
+        "max_vmm_sync_per_remap": max_vmm_sync_per_remap,
+        "passed": passed,
+    }
+    viols = (
+        []
+        if passed
+        else [{
+            "gate": "vmm_sync_per_remap",
+            "detail": f"VMM remap syncs/remap={ratio:.2f} ({sync_count}/{remap_count or 1}) > max {max_vmm_sync_per_remap:.2f}",
+        }]
+    )
+    return check, viols
+
+
+def _analyze_live_graph_inst_on_admit(
+    con: sqlite3.Connection,
+    auto_burst_start_ns: int,
+    w1: int,
+    enabled: bool,
+) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
+    if not enabled:
+        return None, []
+    if not _has_table(con, "CUPTI_ACTIVITY_KIND_RUNTIME"):
+        return (
+            {"enabled": True, "inst_count": 0, "inst_ms": 0.0, "passed": False},
+            [{
+                "gate": "live_graph_inst_on_admit_runtime_missing",
+                "detail": "--forbid-live-graph-inst-on-admit requires CUPTI_ACTIVITY_KIND_RUNTIME table",
+            }],
+        )
+
+    rcols = _cols(con, "CUPTI_ACTIVITY_KIND_RUNTIME")
+    has_rt_tid = "globalTid" in rcols
+    rt_tid_expr = "r.globalTid" if has_rt_tid else "NULL"
+    inst_events: list[tuple[int, int, str, int | None]] = []
+    window_inst_count = 0
+    window_inst_ns = 0
+    for s, e, nm, tid in con.execute(
+        f"SELECT r.start, r.end, s.value, {rt_tid_expr} "
+        "FROM CUPTI_ACTIVITY_KIND_RUNTIME r JOIN StringIds s ON r.nameId = s.id "
+        "WHERE r.start IS NOT NULL AND r.end IS NOT NULL"
+    ):
+        api_name = str(nm or "")
+        if not _api_match(api_name, "cudaGraphInstantiate"):
+            continue
+        si, ei = int(s), int(e)
+        inst_events.append((si, ei, api_name, None if tid is None else int(tid)))
+        if auto_burst_start_ns <= si <= w1:
+            window_inst_count += 1
+            window_inst_ns += max(0, ei - si)
+
+    nvtx_inst_count = 0
+    nvtx_ranges, has_nvtx_tid, _ = _read_nvtx_ranges(con)
+    if nvtx_ranges is not None:
+        admit_ranges = [r for r in nvtx_ranges if _ADMIT_NVTX_RE.search(r[2])]
+        if admit_ranges:
+            nvtx_inst_count, _ = _count_overlapping_events(
+                inst_events, admit_ranges, match_tid=(has_nvtx_tid and has_rt_tid)
+            )
+
+    total_hits = max(window_inst_count, nvtx_inst_count)
+    passed = total_hits == 0
+    check = {
+        "enabled": True,
+        "inst_count": total_hits,
+        "window_inst_count": window_inst_count,
+        "nvtx_admit_inst_count": nvtx_inst_count,
+        "inst_ms": round(window_inst_ns / 1e6, 3),
+        "passed": passed,
+    }
+    viols = (
+        []
+        if passed
+        else [{
+            "gate": "live_graph_inst_on_admit",
+            "detail": f"live cudaGraphInstantiate* on admit/decode={total_hits} (window={window_inst_count}, nvtx_admit={nvtx_inst_count}) > 0",
+        }]
+    )
+    return check, viols
+
+
+def analyze_sqlite(sqlite_path: Path, *, layers: int = 40, gdn_layers: int = 30, arch: str | None = None, warmup_gap_ms: float = 200.0, window_start_s: float | None = None, window_end_s: float | None = None, middle_pct: float = 100.0, include_initial_prefill: bool = False, idle_gap_us: float = 50.0, expect_pruned_head: bool = False, expect_mega_graph: bool = False, max_graphs_per_round: float | None = None, max_live_graph_inst: int = 0, max_device_sync: int = 0, max_cuda_alloc: int = 0, max_pageable_h2d: int = 0, max_event_sync_ms: float | None = None, max_eager_per_round: float = 25.0, max_decode_prefills: int = 0, min_gpu_busy_pct: float | None = None, max_idle_gap_ms: float | None = None, max_host_register_ms: float | None = None, max_vmm_handles: int | None = None, max_load_and_capture_ms: float | None = None, strict_startup: bool = False, require_graph: bool = True, extra_forbid: list[str] | None = None, allow_patterns: list[str] | None = None, rules_json: Path | None = None, forbid_nvtx_sync: list[str] | None = None, max_vmm_sync_per_remap: float | None = None, forbid_live_graph_inst_on_admit: bool = False) -> dict[str, Any]:
     if not sqlite_path.is_file():
         raise FileNotFoundError(f"SQLite file not found: {sqlite_path}")
     if layers <= 0 or gdn_layers <= 0:
@@ -319,6 +640,12 @@ def analyze_sqlite(sqlite_path: Path, *, layers: int = 40, gdn_layers: int = 30,
                     pageable_h2d_count = int(row[0] or 0)
                     pageable_h2d_bytes = int(row[1] or 0)
                     pageable_h2d_ms = float(row[2] or 0) / 1e6
+
+        nvtx_sync_checks, nvtx_sync_viols = _analyze_nvtx_syncs(con, list(forbid_nvtx_sync or []))
+        vmm_sync_check, vmm_sync_viols = _analyze_vmm_syncs(con, w0, w1, max_vmm_sync_per_remap)
+        admit_graph_inst_check, admit_graph_inst_viols = _analyze_live_graph_inst_on_admit(
+            con, win["auto_burst_start_ns"], w1, forbid_live_graph_inst_on_admit
+        )
     finally:
         con.close()
 
@@ -394,9 +721,12 @@ def analyze_sqlite(sqlite_path: Path, *, layers: int = 40, gdn_layers: int = 30,
             continue
         top_names = ", ".join(f"{k}={v}" for k, v in sorted(h["kernels"].items(), key=lambda kv: -kv[1])[:3])
         viols.append({"gate": f"forbidden:{h['rule']}", "detail": f"{h['rule']}: {h['count']} launches ({h['total_ms']:.2f} ms) — {h['reason']} [{top_names}]"})
+    viols.extend(nvtx_sync_viols)
+    viols.extend(vmm_sync_viols)
+    viols.extend(admit_graph_inst_viols)
 
     api_out = {**api, **{k: round(v, 3) for k, v in api_ms.items()}, "has_runtime_table": has_rt, "has_memcpy_table": has_memcpy, "pageable_h2d_count": pageable_h2d_count, "pageable_h2d_bytes": pageable_h2d_bytes, "pageable_h2d_ms": round(pageable_h2d_ms, 3)}
-    return {"sqlite": str(sqlite_path), "gpu_arch": gpu_arch, "window": win, "startup": startup, "layers": layers, "gdn_layers": gdn_layers, "rounds": round(rounds, 3), "moe_up_launches": moe_up_cnt, "total_kernels": len(krows), "graph_kernels": graph_k, "eager_kernels": eager_k, "wall_ms_per_round": round(wall_ms / denom, 4), "gpu_ms_per_round": round(gpu_sum_ms / denom, 4), "gpu_sum_ms": round(gpu_sum_ms, 3), "gpu_busy_ms": round(busy_ns / 1e6, 3), "gpu_busy_pct": round(gpu_busy_pct, 2), "idle_gap_threshold_us": idle_gap_us, "idle_gaps_over_threshold": len(big_gaps), "idle_gaps_total_ms": round(sum(big_gaps) / 1e3, 3), "idle_gap_max_ms": round(idle_max_ms, 3), "graphs_per_round": round(graphs_per_rnd, 2), "eager_launches_per_round": round(eager_per_rnd, 2), "eager_kernels_per_round": round(eager_k / denom, 2), "decode_prefill_storms": storms, "api": api_out, "categories": cats, "hot_kernels": hot_kernels, "top_kernels": top_k, "forbidden": flist, "violations": viols, "passed": len(viols) == 0}
+    return {"sqlite": str(sqlite_path), "gpu_arch": gpu_arch, "window": win, "startup": startup, "layers": layers, "gdn_layers": gdn_layers, "rounds": round(rounds, 3), "moe_up_launches": moe_up_cnt, "total_kernels": len(krows), "graph_kernels": graph_k, "eager_kernels": eager_k, "wall_ms_per_round": round(wall_ms / denom, 4), "gpu_ms_per_round": round(gpu_sum_ms / denom, 4), "gpu_sum_ms": round(gpu_sum_ms, 3), "gpu_busy_ms": round(busy_ns / 1e6, 3), "gpu_busy_pct": round(gpu_busy_pct, 2), "idle_gap_threshold_us": idle_gap_us, "idle_gaps_over_threshold": len(big_gaps), "idle_gaps_total_ms": round(sum(big_gaps) / 1e3, 3), "idle_gap_max_ms": round(idle_max_ms, 3), "graphs_per_round": round(graphs_per_rnd, 2), "eager_launches_per_round": round(eager_per_rnd, 2), "eager_kernels_per_round": round(eager_k / denom, 2), "decode_prefill_storms": storms, "api": api_out, "categories": cats, "hot_kernels": hot_kernels, "top_kernels": top_k, "forbidden": flist, "nvtx_sync_checks": nvtx_sync_checks, "vmm_sync_check": vmm_sync_check, "admit_graph_inst_check": admit_graph_inst_check, "violations": viols, "passed": len(viols) == 0}
 
 
 def compare_baseline(
@@ -507,6 +837,11 @@ def format_report(r: dict[str, Any], diff: dict[str, Any] | None = None) -> str:
     ] + [f"  {c:<12} {r['categories'][c]['total_ms']:10.2f} {r['categories'][c]['ms_per_round']:10.3f} {r['categories'][c]['pct_gpu']:7.2f}% {r['categories'][c]['count']:8d}" for c in CATEGORIES]
     out.append("\nTop-10 Kernels:\n  Kernel                                                 Cat         ms/rnd   GPU%   Calls  Eager")
     out += [f"  {tk['name'][:54]:<54} {tk['category']:<9} {tk['ms_per_round']:8.3f} {tk['pct_gpu']:5.1f}% {tk['count']:7d} {tk['eager_count']:6d}" for tk in r["top_kernels"]]
+    if r.get("nvtx_sync_checks"):
+        out.append("\nNVTX Sync Checks:")
+        for chk in r["nvtx_sync_checks"]:
+            st_lbl = "PASS" if chk["passed"] else "FAIL"
+            out.append(f"  [{st_lbl}] /{chk['pattern']}/ ranges={chk['matched_ranges']} syncs={chk['sync_count']}")
     if diff is not None:
         out.append(f"\nBaseline Diff (max_regress={diff['max_regress_pct']:.1f}%):\n  Metric         Baseline    Current   Δ ms/rnd       Δ %  Status")
         for x in diff["rows"]:
@@ -554,6 +889,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--strict-startup", action="store_true")
     ap.add_argument("--no-require-graph", action="store_true")
     ap.add_argument("--forbid-pattern", action="append", default=[])
+    ap.add_argument(
+        "--forbid-nvtx-sync",
+        nargs="?",
+        const=DEFAULT_FORBID_NVTX_SYNC_REGEX,
+        action="append",
+        default=[],
+        metavar="REGEX",
+        help="Repeatable: fail closed if matching NVTX range is missing or overlaps runtime sync on same globalTid (default regex if omitted)",
+    )
+    ap.add_argument("--forbid-ple-sync", action="store_true", help="Alias for --forbid-nvtx-sync '^stage_ple_tree_async$'")
+    ap.add_argument("--max-vmm-sync-per-remap", type=float, default=None, help="Fail closed if VMM sync calls per remap exceed threshold (e.g. 2)")
+    ap.add_argument("--forbid-live-graph-inst-on-admit", action="store_true", help="Fail closed if any live cudaGraphInstantiate* occurs on admit or decode")
     ap.add_argument("--allow-pattern", action="append", default=[])
     ap.add_argument("--rules-json", default=None)
     ap.add_argument("--save-baseline", default=None)
@@ -563,9 +910,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", default=None)
     ap.add_argument("--strict", action="store_true")
     a = ap.parse_args(argv)
+    forbid_nvtx_sync = list(a.forbid_nvtx_sync)
+    if a.forbid_ple_sync:
+        forbid_nvtx_sync.append(PLE_SYNC_REGEX)
     try:
-        rep = analyze_sqlite(Path(a.sqlite), layers=a.layers, gdn_layers=a.gdn_layers, arch=a.arch, warmup_gap_ms=a.warmup_gap_ms, window_start_s=a.window_start_s, window_end_s=a.window_end_s, middle_pct=a.middle_pct, include_initial_prefill=a.include_initial_prefill, idle_gap_us=a.idle_gap_us, expect_pruned_head=a.expect_pruned_head, expect_mega_graph=a.expect_mega_graph, max_graphs_per_round=a.max_graphs_per_round, max_live_graph_inst=a.max_live_graph_inst, max_device_sync=a.max_device_sync, max_cuda_alloc=a.max_cuda_alloc, max_pageable_h2d=a.max_pageable_h2d, max_event_sync_ms=a.max_event_sync_ms, max_eager_per_round=a.max_eager_per_round, max_decode_prefills=a.max_decode_prefills, min_gpu_busy_pct=a.min_gpu_busy_pct, max_idle_gap_ms=a.max_idle_gap_ms, max_host_register_ms=a.max_host_register_ms, max_vmm_handles=a.max_vmm_handles, max_load_and_capture_ms=a.max_load_and_capture_ms, strict_startup=a.strict_startup, require_graph=not a.no_require_graph, extra_forbid=a.forbid_pattern, allow_patterns=a.allow_pattern, rules_json=Path(a.rules_json) if a.rules_json else None)
-    except (FileNotFoundError, ValueError, sqlite3.Error, json.JSONDecodeError) as exc:
+        rep = analyze_sqlite(Path(a.sqlite), layers=a.layers, gdn_layers=a.gdn_layers, arch=a.arch, warmup_gap_ms=a.warmup_gap_ms, window_start_s=a.window_start_s, window_end_s=a.window_end_s, middle_pct=a.middle_pct, include_initial_prefill=a.include_initial_prefill, idle_gap_us=a.idle_gap_us, expect_pruned_head=a.expect_pruned_head, expect_mega_graph=a.expect_mega_graph, max_graphs_per_round=a.max_graphs_per_round, max_live_graph_inst=a.max_live_graph_inst, max_device_sync=a.max_device_sync, max_cuda_alloc=a.max_cuda_alloc, max_pageable_h2d=a.max_pageable_h2d, max_event_sync_ms=a.max_event_sync_ms, max_eager_per_round=a.max_eager_per_round, max_decode_prefills=a.max_decode_prefills, min_gpu_busy_pct=a.min_gpu_busy_pct, max_idle_gap_ms=a.max_idle_gap_ms, max_host_register_ms=a.max_host_register_ms, max_vmm_handles=a.max_vmm_handles, max_load_and_capture_ms=a.max_load_and_capture_ms, strict_startup=a.strict_startup, require_graph=not a.no_require_graph, extra_forbid=a.forbid_pattern, allow_patterns=a.allow_pattern, rules_json=Path(a.rules_json) if a.rules_json else None, forbid_nvtx_sync=forbid_nvtx_sync, max_vmm_sync_per_remap=a.max_vmm_sync_per_remap, forbid_live_graph_inst_on_admit=a.forbid_live_graph_inst_on_admit)
+    except (FileNotFoundError, ValueError, sqlite3.Error, json.JSONDecodeError, re.error) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     diff = None
@@ -582,7 +932,10 @@ def main(argv: list[str] | None = None) -> int:
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
     print(format_report(rep, diff))
-    return 1 if ((a.strict and not rep["passed"]) or (diff is not None and not diff["passed"])) else 0
+    nvtx_sync_failed = any(not c["passed"] for c in rep.get("nvtx_sync_checks", ()))
+    vmm_sync_failed = isinstance(rep.get("vmm_sync_check"), dict) and not rep["vmm_sync_check"]["passed"]
+    admit_inst_failed = isinstance(rep.get("admit_graph_inst_check"), dict) and not rep["admit_graph_inst_check"]["passed"]
+    return 1 if ((a.strict and not rep["passed"]) or nvtx_sync_failed or vmm_sync_failed or admit_inst_failed or (diff is not None and not diff["passed"])) else 0
 
 
 if __name__ == "__main__":

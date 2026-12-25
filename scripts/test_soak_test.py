@@ -1,0 +1,1104 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/soak_test.py (pure stdlib, mock HTTP/sampler, zero GPU, zero sleep)."""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import http.server
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import release_gate_gpu as gate  # noqa: E402
+import profile_mem  # noqa: E402
+import soak_test  # noqa: E402
+
+REQUIRED_RECEIPT_KEYS = (
+    "duration_s",
+    "cycles",
+    "requests_total",
+    "aborts_total",
+    "kv_grow_active",
+    "vmm_grow_shrink_cycles",
+    "tiering_enabled",
+    "tier_park_restore_cycles",
+    "admin_control_cycles",
+    "vision_requests_total",
+    "disk_tmp_files_remaining",
+    "vram_start_mib",
+    "vram_end_mib",
+    "vram_delta_mib",
+    "rss_start_mib",
+    "rss_end_mib",
+    "rss_slope_mib_per_hr",
+    "rss_slope_kib_per_cycle",
+    "fd_start",
+    "fd_end",
+    "fd_delta",
+    "solo_accuracy_mismatches",
+    "batch_identity_mismatches",
+    "validate_max_kl",
+    "tok_s_start",
+    "tok_s_end",
+    "throughput_retention_ratio",
+    "decode_graph_off_count",
+    "forbidden_warns",
+    "failures",
+    "passed",
+)
+
+
+class _FakeClock:
+    def __init__(self, step_s: float = 10.0) -> None:
+        self.t = 1000.0
+        self.step_s = step_s
+
+    def __call__(self) -> float:
+        val = self.t
+        self.t += self.step_s
+        return val
+
+
+class _FakeSoakServer:
+    """In-process loopback HTTP mock implementing /v1/models, /v1/stats, /v1/completions, /v1/chat/completions."""
+
+    def __init__(
+        self,
+        *,
+        max_ctx: int = 512,
+        wedged_slots_after_abort: int = 0,
+        drift_solo_on_call: int | None = None,
+        drift_batch_on_call: int | None = None,
+        slow_after_calls: int | None = None,
+        enable_kv_grow: bool = False,
+        disable_vmm_shrink: bool = False,
+        enable_tiering: bool = False,
+        disable_tier_park: bool = False,
+        disable_tier_restore: bool = False,
+        restore_via_metrics_only: bool = False,
+        enable_admin_listener: bool = False,
+        admin_api_key: str = "",
+    ) -> None:
+        self.max_ctx = max_ctx
+        self.wedged_slots_after_abort = wedged_slots_after_abort
+        self.drift_solo_on_call = drift_solo_on_call
+        self.drift_batch_on_call = drift_batch_on_call
+        self.slow_after_calls = slow_after_calls
+        self.enable_kv_grow = enable_kv_grow
+        self.disable_vmm_shrink = disable_vmm_shrink
+        self.enable_tiering = enable_tiering
+        self.disable_tier_park = disable_tier_park
+        self.disable_tier_restore = disable_tier_restore
+        self.restore_via_metrics_only = restore_via_metrics_only
+        self.enable_admin_listener = enable_admin_listener
+        self.admin_api_key = admin_api_key
+        self._lock = threading.Lock()
+        self.chat_calls = 0
+        self.stream_aborts = 0
+        self.active_slots = 0
+        self.in_flight_chat = 0
+        self.mapped_pages = 8
+        self.reserved_pages = max(32, max_ctx // 16)
+        self.l1_prompts: set[str] = set()
+        self.parked_prompts: set[str] = set()
+        self.l2_hit_tokens = 0
+        self.last_reuse = "none"
+        self.last_reused_tokens = 0
+        self.admin_calls: list[tuple[str, dict[str, Any], str]] = []
+        self._server: http.server.ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._admin_server: http.server.ThreadingHTTPServer | None = None
+        self._admin_thread: threading.Thread | None = None
+        self.url = ""
+        self.admin_url = ""
+
+    def __enter__(self) -> _FakeSoakServer:
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args: Any) -> None:
+                return
+
+            def _send_json(self, code: int, obj: dict[str, Any]) -> None:
+                body = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _send_text(self, code: int, txt: str) -> None:
+                body = txt.encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "text/plain; version=0.0.4")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                if self.path == "/v1/models":
+                    self._send_json(200, {"data": [{"id": "mock-qwen4"}]})
+                    return
+                if self.path == "/metrics":
+                    with parent._lock:
+                        l2_hits = parent.l2_hit_tokens
+                    self._send_text(
+                        200,
+                        f'seppia_prefix_cache_hits_tokens_total{{model="mock-qwen4",tier="l1_vram"}} 0\n'
+                        f'seppia_prefix_cache_hits_tokens_total{{model="mock-qwen4",tier="l2_ram"}} {l2_hits}\n'
+                        f'seppia_prefix_cache_hits_tokens_total{{model="mock-qwen4",tier="l3_disk"}} 0\n',
+                    )
+                    return
+                if self.path == "/v1/stats":
+                    with parent._lock:
+                        active = parent.active_slots
+                        mapped = parent.mapped_pages
+                        reserved = parent.reserved_pages
+                        parked_n = len(parent.parked_prompts)
+                        last_reuse = parent.last_reuse
+                        last_reused = parent.last_reused_tokens
+                    kv_obj: dict[str, Any] = {"format": "seal3", "max_tokens": parent.max_ctx}
+                    if parent.enable_kv_grow:
+                        kv_obj.update(
+                            mapped_pages=mapped,
+                            reserved_pages=reserved,
+                            vmm_reserved_bytes=reserved * 65536,
+                        )
+                    payload: dict[str, Any] = {
+                        "kv": kv_obj,
+                        "batch": {"current": active, "max": 4},
+                        "active_slots": active,
+                        "last_request": {"reuse": last_reuse, "reused_tokens": last_reused},
+                        "perf_gates": {
+                            "decode_graph": "ON(replays=32)",
+                            "spec_graph": "ON(replays=16)",
+                            "fallback_notes": [],
+                        },
+                    }
+                    if parent.enable_tiering:
+                        payload["parking"] = {
+                            "host": {
+                                "slots_used": parked_n,
+                                "used_bytes": parked_n * 4 * 1024 * 1024,
+                                "budget_bytes": 256 * 1024 * 1024,
+                            },
+                            "disk": None,
+                        }
+                    self._send_json(200, payload)
+                    return
+                self._send_json(404, {"error": {"message": "not found"}})
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                if self.path == "/v1/completions":
+                    ids = req["prompt"]
+                    n = len(ids)
+                    if n >= parent.max_ctx:
+                        self._send_json(
+                            400,
+                            {"error": {"param": "prompt", "message": "context_length_exceeded"}},
+                        )
+                        return
+                    with parent._lock:
+                        if parent.enable_kv_grow:
+                            if n >= parent.max_ctx // 2:
+                                parent.mapped_pages = parent.reserved_pages
+                            elif not parent.disable_vmm_shrink:
+                                parent.mapped_pages = 8
+                        if parent.enable_tiering and not parent.disable_tier_park and n >= parent.max_ctx // 2:
+                            if parent.l1_prompts:
+                                parent.parked_prompts.update(parent.l1_prompts)
+                                parent.l1_prompts.clear()
+                    gen = int(req.get("max_tokens", 1))
+                    self._send_json(
+                        200,
+                        {
+                            "usage": {
+                                "prompt_tokens": n,
+                                "completion_tokens": gen,
+                                "total_tokens": n + gen,
+                            },
+                            "choices": [{"text": f"tok_{n}", "finish_reason": "length"}],
+                        },
+                    )
+                    return
+
+                if self.path == "/v1/chat/completions":
+                    if req.get("stream"):
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Transfer-Encoding", "chunked")
+                        self.end_headers()
+                        try:
+                            for idx in range(6):
+                                chunk = (
+                                    f"data: {json.dumps({'choices': [{'delta': {'content': f't{idx} '}}]})}\n\n"
+                                ).encode("utf-8")
+                                self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                                self.wfile.flush()
+                        except OSError:
+                            pass
+                        with parent._lock:
+                            parent.stream_aborts += 1
+                            if parent.wedged_slots_after_abort > 0:
+                                parent.active_slots = parent.wedged_slots_after_abort
+                        return
+
+                    raw_content = (req.get("messages") or [{}])[0].get("content") or ""
+                    if isinstance(raw_content, list):
+                        msg_txt = " ".join(
+                            str(item.get("text") or "img") for item in raw_content if isinstance(item, dict)
+                        )
+                    else:
+                        msg_txt = str(raw_content)
+                    with parent._lock:
+                        parent.chat_calls += 1
+                        call_no = parent.chat_calls
+                        parent.in_flight_chat += 1
+                        concurrent_now = parent.in_flight_chat
+                        if parent.enable_tiering:
+                            if msg_txt in parent.parked_prompts and not parent.disable_tier_restore:
+                                parent.l2_hit_tokens += 128
+                                if parent.restore_via_metrics_only:
+                                    parent.last_reuse = "none"
+                                    parent.last_reused_tokens = 0
+                                else:
+                                    parent.last_reuse = "parked"
+                                    parent.last_reused_tokens = 128
+                            else:
+                                parent.last_reuse = "none"
+                                parent.last_reused_tokens = 0
+                                parent.l1_prompts.add(msg_txt)
+                    try:
+                        reply = f"deterministic answer for {msg_txt[:24]}"
+                        if "SLOT_TAG_01" in msg_txt:
+                            reply = '{"slot":"SLOT_TAG_01","planet":"Saturn","moons":146,"rings":true}'
+                        if parent.drift_solo_on_call is not None and call_no == parent.drift_solo_on_call:
+                            reply = "CORRUPTED SOLO OUTPUT DRIFT"
+                        if parent.drift_batch_on_call is not None and call_no >= parent.drift_batch_on_call and concurrent_now >= 2:
+                            reply = "CORRUPTED BATCH OUTPUT DRIFT"
+                        comp_toks = 16
+                        if parent.slow_after_calls is not None and call_no >= parent.slow_after_calls:
+                            comp_toks = 4
+                        self._send_json(
+                            200,
+                            {
+                                "usage": {
+                                    "prompt_tokens": 24,
+                                    "completion_tokens": comp_toks,
+                                    "total_tokens": 24 + comp_toks,
+                                },
+                                "choices": [{"message": {"content": reply}, "finish_reason": "stop"}],
+                            },
+                        )
+                    finally:
+                        with parent._lock:
+                            parent.in_flight_chat -= 1
+                    return
+                self._send_json(404, {"error": {"message": "not found"}})
+
+        class AdminHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args: Any) -> None:
+                return
+
+            def _send_json(self, code: int, obj: dict[str, Any]) -> None:
+                body = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                if self.path == "/metrics":
+                    with parent._lock:
+                        l2_hits = parent.l2_hit_tokens
+                    body = (
+                        f'seppia_prefix_cache_hits_tokens_total{{model="mock-qwen4",tier="l2_ram"}} {l2_hits}\n'
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; version=0.0.4")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self._send_json(404, {"error": {"message": "not found"}})
+
+            def do_POST(self) -> None:
+                got_key = self.headers.get("X-API-Key", "")
+                if parent.admin_api_key and got_key != parent.admin_api_key:
+                    self._send_json(401, {"error": {"message": "unauthorized"}})
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+                req = json.loads(raw) if raw.strip() else {}
+                with parent._lock:
+                    parent.admin_calls.append((self.path, req, got_key))
+                    if self.path == "/admin/cache/park":
+                        parked = 0
+                        if not parent.disable_tier_park:
+                            parked = max(1, len(parent.l1_prompts))
+                            parent.parked_prompts.update(parent.l1_prompts)
+                        self._send_json(200, {"status": "ok", "model": req.get("model", "all"), "parked": parked})
+                        return
+                    if self.path == "/admin/cache/flush":
+                        tier = str(req.get("tier", "all"))
+                        if tier in ("l1", "all"):
+                            parent.l1_prompts.clear()
+                        if tier == "all":
+                            parent.parked_prompts.clear()
+                        self._send_json(200, {"status": "ok", "model": req.get("model", "all"), "tier": tier})
+                        return
+                    if self.path == "/admin/models/sleep":
+                        self._send_json(200, {"status": "ok", "model": req.get("model", "mock-qwen4"), "state": "sleeping"})
+                        return
+                    if self.path == "/admin/models/wake":
+                        self._send_json(200, {"status": "ok", "model": req.get("model", "mock-qwen4"), "state": "ready"})
+                        return
+                self._send_json(404, {"error": {"message": "unknown admin route"}})
+
+        class QuietThreadingHTTPServer(http.server.ThreadingHTTPServer):
+            def handle_error(self, request: Any, client_address: Any) -> None:
+                return
+
+        self._server = QuietThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = self._server.server_address[1]
+        self.url = f"http://127.0.0.1:{port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        if self.enable_admin_listener:
+            self._admin_server = QuietThreadingHTTPServer(("127.0.0.1", 0), AdminHandler)
+            aport = self._admin_server.server_address[1]
+            self.admin_url = f"http://127.0.0.1:{aport}"
+            self._admin_thread = threading.Thread(target=self._admin_server.serve_forever, daemon=True)
+            self._admin_thread.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._admin_server is not None:
+            self._admin_server.shutdown()
+            self._admin_server.server_close()
+
+
+class _SequenceSampler:
+    def __init__(self, samples: list[soak_test.ProcessSample]) -> None:
+        self._samples = list(samples)
+        self._idx = 0
+
+    def sample(self, _pid: int) -> soak_test.ProcessSample:
+        item = self._samples[min(self._idx, len(self._samples) - 1)]
+        self._idx += 1
+        return item
+
+
+class SoakTestSuite(unittest.TestCase):
+    def test_strictly_acyclic_imports_no_release_gate_gpu(self) -> None:
+        src = (SCRIPTS_DIR / "soak_test.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module.split(".")[0])
+        self.assertNotIn("release_gate_gpu", imported)
+        self.assertIn("profile_mem", imported)
+        self.assertIn("check_serve_identity", imported)
+        self.assertIn("memory_growth", imported)
+
+    def test_ols_slope_exact_math_and_degenerate_guards(self) -> None:
+        self.assertIsNone(soak_test.ols_slope([0.0], [100.0]))
+        self.assertIsNone(soak_test.ols_slope([1.0, 1.0, 1.0], [100.0, 101.0, 102.0]))
+        slope = soak_test.ols_slope([0.0, 1.0, 2.0, 3.0], [100.0, 102.5, 105.0, 107.5])
+        assert slope is not None
+        self.assertAlmostEqual(slope, 2.5, places=6)
+
+    def test_clean_multi_cycle_soak_green_and_exact_schema(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="seppia_soak_ok_") as td, _FakeSoakServer() as srv:
+            log = Path(td) / "server.log"
+            log.write_text("[seppia:perf] decode_graph=ON(replays=12) generated=16\n", encoding="utf-8")
+            samples = [
+                soak_test.ProcessSample(vram_mib=18432.0, rss_mib=2048.0, fd_count=32),
+                soak_test.ProcessSample(vram_mib=18432.0, rss_mib=2048.0, fd_count=32),
+                soak_test.ProcessSample(vram_mib=18432.0, rss_mib=2048.0, fd_count=32),
+                soak_test.ProcessSample(vram_mib=18432.0, rss_mib=2048.0, fd_count=32),
+            ]
+            rep = soak_test.run_soak(
+                srv.url,
+                server_pid=12345,
+                log_path=log,
+                max_cycles=3,
+                concurrency=2,
+                cancel_burst_size=2,
+                allowed_warn_tags=frozenset({"auto_embed_host", "ctx_reconciled_post_capture"}),
+                validate_fn=lambda: 0.0,
+                sampler=_SequenceSampler(samples),
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertTrue(rep["passed"], rep["failures"])
+            for key in REQUIRED_RECEIPT_KEYS:
+                self.assertIn(key, rep)
+            self.assertEqual(rep["cycles"], 3)
+            self.assertEqual(rep["vram_delta_mib"], 0.0)
+            self.assertEqual(rep["fd_delta"], 0)
+            self.assertEqual(rep["rss_slope_kib_per_cycle"], 0.0)
+            self.assertEqual(rep["rss_slope_mib_per_hr"], 0.0)
+            self.assertEqual(rep["solo_accuracy_mismatches"], 0)
+            self.assertEqual(rep["batch_identity_mismatches"], 0)
+            self.assertEqual(rep["validate_max_kl"], 0.0)
+            self.assertEqual(rep["decode_graph_off_count"], 0)
+            self.assertEqual(rep["forbidden_warns"], [])
+            self.assertGreaterEqual(rep["aborts_total"], 8)
+
+    def test_red_vram_rss_fd_leaks_and_zero_sampler_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="seppia_soak_leaks_") as td, _FakeSoakServer() as srv:
+            log = Path(td) / "server.log"
+            log.write_text("", encoding="utf-8")
+
+            rep_vram = soak_test.run_soak(
+                srv.url,
+                server_pid=12345,
+                log_path=log,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=_SequenceSampler([
+                    soak_test.ProcessSample(18000.0, 2048.0, 32),
+                    soak_test.ProcessSample(18008.0, 2048.0, 32),
+                    soak_test.ProcessSample(18016.0, 2048.0, 32),
+                ]),
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(rep_vram["passed"])
+            self.assertTrue(any("vram_delta_mib" in f for f in rep_vram["failures"]), rep_vram["failures"])
+
+            rep_rss_cyc = soak_test.run_soak(
+                srv.url,
+                server_pid=12345,
+                log_path=log,
+                max_cycles=3,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=_SequenceSampler([
+                    soak_test.ProcessSample(18000.0, 2048.0, 32),
+                    soak_test.ProcessSample(18000.0, 2049.0, 32),
+                    soak_test.ProcessSample(18000.0, 2050.0, 32),
+                    soak_test.ProcessSample(18000.0, 2051.0, 32),
+                ]),
+                clock=_FakeClock(step_s=600.0),
+                sleep_fn=lambda _s: None,
+                max_rss_slope_kib_per_cycle=64.0,
+            )
+            self.assertFalse(rep_rss_cyc["passed"])
+            self.assertAlmostEqual(rep_rss_cyc["rss_slope_kib_per_cycle"], 1024.0, places=2)
+            self.assertTrue(any("rss_slope_kib_per_cycle" in f for f in rep_rss_cyc["failures"]), rep_rss_cyc["failures"])
+
+            rep_rss_hr = soak_test.run_soak(
+                srv.url,
+                server_pid=12345,
+                log_path=log,
+                duration_s=180.0,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=_SequenceSampler([
+                    soak_test.ProcessSample(18000.0, 2048.0, 32),
+                    soak_test.ProcessSample(18000.0, 2058.0, 32),
+                    soak_test.ProcessSample(18000.0, 2068.0, 32),
+                    soak_test.ProcessSample(18000.0, 2078.0, 32),
+                ]),
+                clock=_FakeClock(step_s=30.0),
+                sleep_fn=lambda _s: None,
+                max_rss_slope_mib_per_hr=5.0,
+            )
+            self.assertFalse(rep_rss_hr["passed"])
+            self.assertTrue(any("rss_slope_mib_per_hr" in f for f in rep_rss_hr["failures"]), rep_rss_hr["failures"])
+
+            rep_fd = soak_test.run_soak(
+                srv.url,
+                server_pid=12345,
+                log_path=log,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=_SequenceSampler([
+                    soak_test.ProcessSample(18000.0, 2048.0, 32),
+                    soak_test.ProcessSample(18000.0, 2048.0, 33),
+                    soak_test.ProcessSample(18000.0, 2048.0, 34),
+                ]),
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(rep_fd["passed"])
+            self.assertTrue(any("fd_delta" in f for f in rep_fd["failures"]), rep_fd["failures"])
+
+            for label, bad_sample, expected in (
+                ("zero_vram", soak_test.ProcessSample(0.0, 2048.0, 32), "vram_start_mib"),
+                ("zero_rss", soak_test.ProcessSample(18000.0, 0.0, 32), "rss_start_mib"),
+                ("zero_fd", soak_test.ProcessSample(18000.0, 2048.0, 0), "fd_start"),
+            ):
+                with self.subTest(label=label):
+                    rep_zero = soak_test.run_soak(
+                        srv.url,
+                        server_pid=12345,
+                        log_path=log,
+                        max_cycles=2,
+                        concurrency=2,
+                        cancel_burst_size=1,
+                        sampler=_SequenceSampler([bad_sample, bad_sample, bad_sample]),
+                        clock=_FakeClock(step_s=60.0),
+                        sleep_fn=lambda _s: None,
+                    )
+                    self.assertFalse(rep_zero["passed"])
+                    self.assertTrue(any(expected in f for f in rep_zero["failures"]), rep_zero["failures"])
+
+            def broken_sampler(_pid: int) -> soak_test.ProcessSample:
+                raise RuntimeError("NVML init failed")
+
+            rep_err = soak_test.run_soak(
+                srv.url,
+                server_pid=12345,
+                log_path=log,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=broken_sampler,
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(rep_err["passed"])
+            self.assertTrue(any("process sampler failed" in f for f in rep_err["failures"]), rep_err["failures"])
+
+    def test_red_accuracy_batch_validate_retention_log_wedged_and_min_cycles(self) -> None:
+        steady_sampler = _SequenceSampler([soak_test.ProcessSample(18000.0, 2048.0, 32)])
+
+        with _FakeSoakServer(drift_solo_on_call=8) as srv:
+            rep = soak_test.run_soak(
+                srv.url,
+                server_pid=1,
+                log_path=None,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=steady_sampler,
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(rep["passed"])
+            self.assertGreater(rep["solo_accuracy_mismatches"], 0)
+
+        with _FakeSoakServer() as srv:
+            call_n = {"n": 0}
+            real_id = soak_test.serve_id.run_identity_suite
+
+            def bad_batch_identity(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                call_n["n"] += 1
+                res = real_id(*args, **kwargs)
+                if call_n["n"] == 2:
+                    first_k = next(iter(res["batch"]))
+                    res["batch"][first_k]["text"] = "MISMATCHED BATCH OUTPUT"
+                    res["passed"] = False
+                    res["failures"].append("batch mismatch")
+                return res
+
+            with mock.patch.object(soak_test.serve_id, "run_identity_suite", side_effect=bad_batch_identity):
+                rep = soak_test.run_soak(
+                    srv.url,
+                    server_pid=1,
+                    log_path=None,
+                    max_cycles=2,
+                    concurrency=2,
+                    cancel_burst_size=1,
+                    sampler=steady_sampler,
+                    clock=_FakeClock(step_s=60.0),
+                    sleep_fn=lambda _s: None,
+                )
+            self.assertFalse(rep["passed"])
+            self.assertGreater(rep["batch_identity_mismatches"], 0)
+
+        with _FakeSoakServer() as srv:
+            kl_vals = iter([0.0, 0.0025])
+            rep = soak_test.run_soak(
+                srv.url,
+                server_pid=1,
+                log_path=None,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=1,
+                validate_fn=lambda: next(kl_vals),
+                sampler=steady_sampler,
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(rep["passed"])
+            self.assertTrue(any("validate_max_kl" in f for f in rep["failures"]), rep["failures"])
+
+        with _FakeSoakServer() as srv:
+            tps_vals = iter([100.0, 96.0, 88.0])
+            with mock.patch.object(soak_test, "_extract_cycle_tok_s", side_effect=lambda _r: next(tps_vals)):
+                rep = soak_test.run_soak(
+                    srv.url,
+                    server_pid=1,
+                    log_path=None,
+                    max_cycles=2,
+                    concurrency=2,
+                    cancel_burst_size=1,
+                    sampler=steady_sampler,
+                    clock=_FakeClock(step_s=60.0),
+                    sleep_fn=lambda _s: None,
+                )
+            self.assertFalse(rep["passed"])
+            self.assertLess(rep["throughput_retention_ratio"], 0.95)
+            self.assertTrue(any("throughput_retention_ratio" in f for f in rep["failures"]), rep["failures"])
+
+        with tempfile.TemporaryDirectory(prefix="seppia_soak_log_") as td, _FakeSoakServer() as srv:
+            log = Path(td) / "server.log"
+            log.write_text("", encoding="utf-8")
+
+            def inject_log_line(line: str):
+                orig = soak_test.memory_growth.exercise_auto_max_ctx
+
+                def _wrapped(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                    with log.open("a", encoding="utf-8") as fh:
+                        fh.write(line)
+                    return orig(*args, **kwargs)
+
+                return _wrapped
+
+            with mock.patch.object(
+                soak_test.memory_growth,
+                "exercise_auto_max_ctx",
+                side_effect=inject_log_line("[seppia:perf] decode_graph=OFF(eager) generated=8\n"),
+            ):
+                rep_off = soak_test.run_soak(
+                    srv.url,
+                    server_pid=1,
+                    log_path=log,
+                    max_cycles=2,
+                    concurrency=2,
+                    cancel_burst_size=1,
+                    sampler=steady_sampler,
+                    clock=_FakeClock(step_s=60.0),
+                    sleep_fn=lambda _s: None,
+                )
+            self.assertFalse(rep_off["passed"])
+            self.assertGreater(rep_off["decode_graph_off_count"], 0)
+
+            log.write_text("", encoding="utf-8")
+            with mock.patch.object(
+                soak_test.memory_growth,
+                "exercise_auto_max_ctx",
+                side_effect=inject_log_line("[seppia:perf:warn] kv_grow_oom_clamped(x1: oom)\n"),
+            ):
+                rep_warn = soak_test.run_soak(
+                    srv.url,
+                    server_pid=1,
+                    log_path=log,
+                    max_cycles=2,
+                    concurrency=2,
+                    cancel_burst_size=1,
+                    allowed_warn_tags=frozenset({"auto_embed_host"}),
+                    sampler=steady_sampler,
+                    clock=_FakeClock(step_s=60.0),
+                    sleep_fn=lambda _s: None,
+                )
+            self.assertFalse(rep_warn["passed"])
+            self.assertIn("kv_grow_oom_clamped", rep_warn["forbidden_warns"])
+
+        with _FakeSoakServer(wedged_slots_after_abort=2) as srv:
+            rep_wedged = soak_test.run_soak(
+                srv.url,
+                server_pid=1,
+                log_path=None,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=2,
+                sampler=steady_sampler,
+                clock=_FakeClock(step_s=5.0),
+                sleep_fn=lambda _s: None,
+                idle_poll_timeout_s=10.0,
+            )
+            self.assertFalse(rep_wedged["passed"])
+            self.assertTrue(any("active_slots=2" in f for f in rep_wedged["failures"]), rep_wedged["failures"])
+
+        with _FakeSoakServer() as srv:
+            rep_short = soak_test.run_soak(
+                srv.url,
+                server_pid=1,
+                log_path=None,
+                duration_s=5.0,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=steady_sampler,
+                clock=_FakeClock(step_s=10.0),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(rep_short["passed"])
+            self.assertLess(rep_short["cycles"], 2)
+            self.assertTrue(any("insufficient post-warmup cycles" in f for f in rep_short["failures"]))
+
+            rep_frozen = soak_test.run_soak(
+                srv.url,
+                server_pid=1,
+                log_path=None,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=steady_sampler,
+                clock=lambda: 100.0,
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(rep_frozen["passed"])
+            self.assertTrue(any("zero elapsed time span" in f for f in rep_frozen["failures"]), rep_frozen["failures"])
+
+    def test_cli_mutual_exclusion_json_out_and_m4_soak_smoke_embedding(self) -> None:
+        for bad_argv in (
+            ["--url", "http://127.0.0.1:8080"],
+            ["--url", "http://127.0.0.1:8080", "--cycles", "5", "--hours", "1"],
+            ["--url", "http://127.0.0.1:8080", "--duration-s", "60", "--hours", "1"],
+        ):
+            with self.subTest(argv=bad_argv), self.assertRaises(SystemExit) as cm:
+                soak_test.build_parser().parse_args(bad_argv)
+            self.assertEqual(cm.exception.code, 2)
+
+        self.assertEqual(soak_test.main(["--url", "http://127.0.0.1:8080", "--cycles", "1"]), 2)
+
+        with tempfile.TemporaryDirectory(prefix="seppia_soak_cli_") as td, _FakeSoakServer() as srv:
+            out_json = Path(td) / "soak.json"
+            rc = soak_test.main([
+                "--url", srv.url,
+                "--cycles", "2",
+                "--concurrency", "2",
+                "--cancel-burst-size", "1",
+                "--json-out", str(out_json),
+            ])
+            self.assertEqual(rc, 0)
+            doc = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertTrue(doc["passed"])
+            self.assertEqual(doc["cycles"], 2)
+
+        self.assertEqual(
+            gate.CASE_ALLOWED_WARN_TAGS["M4_soak_smoke"],
+            frozenset({"auto_embed_host", "ctx_reconciled_post_capture"}),
+        )
+        m4_spec = next(s for s in gate.CASE_SPECS if s["id"] == "M4_soak_smoke")
+        fake_soak = {
+            "duration_s": 12.3,
+            "cycles": 25,
+            "requests_total": 300,
+            "aborts_total": 100,
+            "vram_start_mib": 18000.0,
+            "vram_end_mib": 18000.0,
+            "vram_delta_mib": 0.0,
+            "rss_start_mib": 2048.0,
+            "rss_end_mib": 2048.0,
+            "rss_slope_mib_per_hr": 0.0,
+            "rss_slope_kib_per_cycle": 0.0,
+            "fd_start": 32,
+            "fd_end": 32,
+            "fd_delta": 0,
+            "solo_accuracy_mismatches": 0,
+            "batch_identity_mismatches": 0,
+            "validate_max_kl": None,
+            "tok_s_start": 120.0,
+            "tok_s_end": 119.5,
+            "throughput_retention_ratio": 0.9958,
+            "decode_graph_off_count": 0,
+            "forbidden_warns": [],
+            "failures": [],
+            "passed": True,
+        }
+
+        @contextlib.contextmanager
+        def fake_server(_bin: Path, _model: Path, _extra: list[str], _port: int, *, pid_out=None):
+            if pid_out is not None:
+                pid_out.append(4242)
+            yield "http://127.0.0.1:19991", Path("/dev/null")
+
+        with (
+            mock.patch.object(gate, "managed_server", fake_server),
+            mock.patch.object(soak_test, "run_soak", return_value=fake_soak) as run_mock,
+        ):
+            m4_res = gate._run_case(
+                m4_spec,
+                seppia_bin=Path("seppia"),
+                manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                port=19991,
+                with_nsys=False,
+                with_truetok=False,
+            )
+        self.assertEqual(m4_res["soak"], fake_soak)
+        self.assertEqual(run_mock.call_args.kwargs["server_pid"], 4242)
+        self.assertEqual(run_mock.call_args.kwargs["allowed_warn_tags"], gate.CASE_ALLOWED_WARN_TAGS["M4_soak_smoke"])
+        self.assertEqual(gate.evaluate_case_floors("M4_soak_smoke", m4_res), [])
+
+        bad_m4 = dict(m4_res, soak=dict(fake_soak, passed=False, failures=["vram_delta_mib=16.0 > 0.0"]))
+        self.assertTrue(any("soak failed" in f for f in gate.evaluate_case_floors("M4_soak_smoke", bad_m4)))
+
+    def test_vmm_shrink_and_tier_park_restore_transitions_green_and_red(self) -> None:
+        steady = _SequenceSampler([soak_test.ProcessSample(18000.0, 2048.0, 32)])
+
+        # Mode A (no --admin-url): VMM grow->shrink + natural L1 eviction park->restore GREEN
+        with _FakeSoakServer(enable_kv_grow=True, enable_tiering=True) as srv:
+            rep = soak_test.run_soak(
+                srv.url,
+                server_pid=1,
+                log_path=None,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=steady,
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertTrue(rep["passed"], rep["failures"])
+            self.assertTrue(rep["kv_grow_active"])
+            self.assertEqual(rep["vmm_grow_shrink_cycles"], 2)
+            self.assertTrue(rep["tiering_enabled"])
+            self.assertEqual(rep["tier_park_restore_cycles"], 2)
+
+        # Mode A restore verified via Prometheus /metrics l2_ram delta alone
+        with _FakeSoakServer(enable_kv_grow=True, enable_tiering=True, restore_via_metrics_only=True) as srv:
+            rep = soak_test.run_soak(
+                srv.url,
+                server_pid=1,
+                log_path=None,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=steady,
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertTrue(rep["passed"], rep["failures"])
+            self.assertEqual(rep["tier_park_restore_cycles"], 2)
+
+        # RED: kv_grow active but VMM never shrinks -> vmm_grow_shrink_cycles == 0 fail-closed
+        with _FakeSoakServer(enable_kv_grow=True, disable_vmm_shrink=True) as srv:
+            rep_no_shrink = soak_test.run_soak(
+                srv.url,
+                server_pid=1,
+                log_path=None,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=steady,
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(rep_no_shrink["passed"])
+            self.assertEqual(rep_no_shrink["vmm_grow_shrink_cycles"], 0)
+            self.assertTrue(any("vmm_grow_shrink_cycles=0" in f for f in rep_no_shrink["failures"]))
+
+        # RED: tiering enabled but park never happens -> tier_park_restore_cycles == 0 fail-closed
+        with _FakeSoakServer(enable_tiering=True, disable_tier_park=True) as srv:
+            rep_no_park = soak_test.run_soak(
+                srv.url,
+                server_pid=1,
+                log_path=None,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=steady,
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(rep_no_park["passed"])
+            self.assertEqual(rep_no_park["tier_park_restore_cycles"], 0)
+            self.assertTrue(any("tier_park_restore_cycles=0" in f for f in rep_no_park["failures"]))
+
+        # RED: tiering enabled, parked OK, but restore never hits L2/L3 -> fail-closed
+        with _FakeSoakServer(enable_tiering=True, disable_tier_restore=True) as srv:
+            rep_no_restore = soak_test.run_soak(
+                srv.url,
+                server_pid=1,
+                log_path=None,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=steady,
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(rep_no_restore["passed"])
+            self.assertEqual(rep_no_restore["tier_park_restore_cycles"], 0)
+            self.assertTrue(any("tier_park_restore_cycles=0" in f for f in rep_no_restore["failures"]))
+
+    def test_admin_controls_mode_b_missing_admin_url_vision_and_disk_tmp_red(self) -> None:
+        # RED: --exercise-admin-controls without --admin-url fails closed in CLI and run_soak
+        rc_missing = soak_test.main([
+            "--url", "http://127.0.0.1:8080",
+            "--cycles", "2",
+            "--exercise-admin-controls",
+        ])
+        self.assertEqual(rc_missing, 2)
+        with self.assertRaisesRegex(ValueError, "--admin-url"):
+            soak_test.run_soak(
+                "http://127.0.0.1:8080",
+                server_pid=None,
+                log_path=None,
+                max_cycles=2,
+                exercise_admin_controls=True,
+            )
+
+        steady = _SequenceSampler([soak_test.ProcessSample(18000.0, 2048.0, 32)])
+        with tempfile.TemporaryDirectory(prefix="seppia_soak_m7_") as td:
+            tmp = Path(td)
+            img = tmp / "red.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\nstub")
+            disk_dir = tmp / "disk"
+            disk_dir.mkdir()
+
+            with _FakeSoakServer(
+                enable_kv_grow=True,
+                enable_tiering=True,
+                enable_admin_listener=True,
+                admin_api_key="secret-admin",
+            ) as srv:
+                rep = soak_test.run_soak(
+                    srv.url,
+                    server_pid=1,
+                    log_path=None,
+                    max_cycles=2,
+                    concurrency=2,
+                    cancel_burst_size=1,
+                    admin_url=srv.admin_url,
+                    admin_api_key="secret-admin",
+                    exercise_admin_controls=True,
+                    vision_fixture=img,
+                    disk_dir=disk_dir,
+                    disk_quota_mib=256,
+                    sampler=steady,
+                    clock=_FakeClock(step_s=60.0),
+                    sleep_fn=lambda _s: None,
+                )
+                self.assertTrue(rep["passed"], rep["failures"])
+                self.assertEqual(rep["admin_control_cycles"], 2)
+                self.assertEqual(rep["vmm_grow_shrink_cycles"], 2)
+                self.assertEqual(rep["tier_park_restore_cycles"], 2)
+                self.assertEqual(rep["vision_requests_total"], 3)
+                self.assertEqual(rep["disk_tmp_files_remaining"], 0)
+                paths = [p for p, _, _ in srv.admin_calls]
+                for route in ("/admin/cache/park", "/admin/cache/flush", "/admin/models/sleep", "/admin/models/wake"):
+                    self.assertIn(route, paths)
+                self.assertTrue(all(k == "secret-admin" for _, _, k in srv.admin_calls))
+
+                # RED: leftover .kv.tmp.* file in --disk-dir fails closed
+                (disk_dir / "slot0.kv.tmp.1234").write_bytes(b"partial")
+                rep_tmp = soak_test.run_soak(
+                    srv.url,
+                    server_pid=1,
+                    log_path=None,
+                    max_cycles=2,
+                    concurrency=2,
+                    cancel_burst_size=1,
+                    admin_url=srv.admin_url,
+                    admin_api_key="secret-admin",
+                    exercise_admin_controls=True,
+                    disk_dir=disk_dir,
+                    sampler=steady,
+                    clock=_FakeClock(step_s=60.0),
+                    sleep_fn=lambda _s: None,
+                )
+                self.assertFalse(rep_tmp["passed"])
+                self.assertEqual(rep_tmp["disk_tmp_files_remaining"], 1)
+                self.assertTrue(any("disk_tmp_files_remaining" in f for f in rep_tmp["failures"]))
+
+    def test_windows_process_sampler_and_profile_mem_nvml_dll_graphics_v2_fallback(self) -> None:
+        import ctypes
+
+        class FakeKernel32:
+            def __init__(self) -> None:
+                self.closed: list[int] = []
+
+            def OpenProcess(self, _access: Any, _inherit: Any, pid: Any) -> int:
+                return 0xBEEF if int(pid.value) == 777 else 0
+
+            def K32GetProcessMemoryInfo(self, _handle: Any, counters_ptr: Any, _size: Any) -> int:
+                counters = counters_ptr._obj
+                counters.WorkingSetSize = 512 * 1024 * 1024
+                return 1
+
+            def GetProcessHandleCount(self, _handle: Any, out_ptr: Any) -> int:
+                out_ptr._obj.value = 88
+                return 1
+
+            def CloseHandle(self, handle: Any) -> int:
+                self.closed.append(int(handle))
+                return 1
+
+        fk = FakeKernel32()
+        rss_mib, handles = soak_test._sample_windows_host(777, kernel32=fk, psapi=fk)
+        self.assertAlmostEqual(rss_mib, 512.0, places=3)
+        self.assertEqual(handles, 88)
+        self.assertEqual(fk.closed, [0xBEEF])
+
+        # Verify profile_mem.GpuMonitor loads nvml.dll and binds nvmlDeviceGetGraphicsRunningProcesses_v2
+        tried_libs: list[str] = []
+
+        class FakeWinNvml:
+            def nvmlInit_v2(self) -> int:
+                return 0
+
+            def nvmlDeviceGetHandleByIndex_v2(self, _idx: Any, h_ptr: Any) -> int:
+                h_ptr._obj.value = 1
+                return 0
+
+            def nvmlDeviceGetMemoryInfo(self, _h: Any, mem_ptr: Any) -> int:
+                mem_ptr._obj.total = 24 * 1024 * 1024 * 1024
+                mem_ptr._obj.used = 8 * 1024 * 1024 * 1024
+                return 0
+
+            def nvmlDeviceGetComputeRunningProcesses_v2(self, _h: Any, cnt_ptr: Any, _arr: Any) -> int:
+                cnt_ptr._obj.value = 0
+                return 0
+
+            def nvmlDeviceGetGraphicsRunningProcesses_v2(self, _h: Any, cnt_ptr: Any, arr: Any) -> int:
+                cnt_ptr._obj.value = 1
+                arr[0].pid = 777
+                arr[0].usedGpuMemory = 1024 * 1024 * 1024
+                return 0
+
+            def nvmlShutdown(self) -> int:
+                return 0
+
+        def fake_cdll(name: str) -> Any:
+            tried_libs.append(name)
+            if name == "nvml.dll":
+                return FakeWinNvml()
+            raise OSError(f"not found: {name}")
+
+        with mock.patch.object(profile_mem.ctypes, "CDLL", side_effect=fake_cdll):
+            mon = profile_mem.GpuMonitor(0)
+            try:
+                self.assertTrue(mon.available)
+                self.assertIn("nvml.dll", tried_libs)
+                self.assertEqual(len(mon._proc_fns), 2)
+                tot_mib, procs = mon.sample()
+                self.assertAlmostEqual(tot_mib, 8192.0, places=1)
+                self.assertAlmostEqual(procs.get(777, 0.0), 1024.0, places=1)
+            finally:
+                mon.close()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

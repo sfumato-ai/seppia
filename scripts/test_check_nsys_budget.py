@@ -441,6 +441,259 @@ def test_per_kernel_regression_catches_diluted_q4_topk() -> None:
         assert "kernel:q4_topk_kernel" in report_txt
 
 
+def _build_nvtx_sync_db(
+    path: Path,
+    *,
+    nvtx_schema: str,
+    nvtx_events: list[tuple[int, int, str, int]],
+    sync_events: list[tuple[int, int, str, int]],
+) -> Path:
+    db = _build_clean_trace(path, rounds=2, layers=4)
+    con = sqlite3.connect(str(db))
+    con.execute("ALTER TABLE CUPTI_ACTIVITY_KIND_RUNTIME ADD COLUMN globalTid INTEGER")
+    con.execute("UPDATE CUPTI_ACTIVITY_KIND_RUNTIME SET globalTid = 1001")
+
+    max_sid = int(con.execute("SELECT COALESCE(MAX(id), 0) FROM StringIds").fetchone()[0])
+    str_map: dict[str, int] = {
+        str(val): int(idx) for idx, val in con.execute("SELECT id, value FROM StringIds")
+    }
+
+    def sid(val: str) -> int:
+        nonlocal max_sid
+        if val not in str_map:
+            max_sid += 1
+            str_map[val] = max_sid
+            con.execute("INSERT INTO StringIds (id, value) VALUES (?, ?)", (max_sid, val))
+        return str_map[val]
+
+    if nvtx_schema == "text":
+        con.execute("CREATE TABLE NVTX_EVENTS (start INTEGER, end INTEGER, text TEXT, globalTid INTEGER)")
+        for s, e, lbl, tid in nvtx_events:
+            con.execute("INSERT INTO NVTX_EVENTS VALUES (?, ?, ?, ?)", (s, e, lbl, tid))
+    elif nvtx_schema == "textId":
+        con.execute("CREATE TABLE NVTX_EVENTS (start INTEGER, end INTEGER, textId INTEGER, globalTid INTEGER)")
+        for s, e, lbl, tid in nvtx_events:
+            con.execute("INSERT INTO NVTX_EVENTS VALUES (?, ?, ?, ?)", (s, e, sid(lbl), tid))
+    elif nvtx_schema == "both":
+        con.execute("CREATE TABLE NVTX_EVENTS (start INTEGER, end INTEGER, text TEXT, textId INTEGER, globalTid INTEGER)")
+        for idx, (s, e, lbl, tid) in enumerate(nvtx_events):
+            if idx % 2 == 0:
+                con.execute("INSERT INTO NVTX_EVENTS VALUES (?, ?, ?, NULL, ?)", (s, e, lbl, tid))
+            else:
+                con.execute("INSERT INTO NVTX_EVENTS VALUES (?, ?, NULL, ?, ?)", (s, e, sid(lbl), tid))
+
+    for s, e, api, tid in sync_events:
+        con.execute(
+            "INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME (start, end, nameId, globalTid) VALUES (?, ?, ?, ?)",
+            (s, e, sid(api), tid),
+        )
+    con.commit()
+    con.close()
+    return db
+
+
+def test_forbid_nvtx_sync_dual_schema_tid_isolation_and_fail_closed() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsys_nvtx_") as td:
+        tmp = Path(td)
+        base_t = 1_310_000_000
+
+        no_nvtx = _build_clean_trace(tmp / "no_nvtx.sqlite", rounds=2, layers=4)
+        rep_missing = cnb.analyze_sqlite(no_nvtx, layers=4, forbid_nvtx_sync=[r"^stage_ple_tree_async$"])
+        assert not rep_missing["passed"]
+        assert any(v["gate"] == "nvtx_events_table_missing" for v in rep_missing["violations"])
+        assert cnb.main(["--sqlite", str(no_nvtx), "--layers", "4", "--forbid-ple-sync"]) == 1
+
+        for schema in ("text", "textId", "both"):
+            clean_db = _build_nvtx_sync_db(
+                tmp / f"clean_{schema}.sqlite",
+                nvtx_schema=schema,
+                nvtx_events=[
+                    (base_t, base_t + 50_000, "stage_ple_tree_async", 1001),
+                    (base_t + 100_000, base_t + 150_000, "stage_ple_tree_async", 1001),
+                    (base_t + 200_000, base_t + 260_000, "draft_tree_async", 1001),
+                ],
+                sync_events=[
+                    (base_t + 10_000, base_t + 20_000, "cudaEventSynchronize_v3020", 2002),
+                    (base_t + 60_000, base_t + 70_000, "cudaEventSynchronize_v3020", 1001),
+                ],
+            )
+            rep_ok = cnb.analyze_sqlite(
+                clean_db,
+                layers=4,
+                forbid_nvtx_sync=[r"^stage_ple_tree_async$", r"^draft_tree_async$"],
+            )
+            assert rep_ok["passed"], f"schema={schema} expected PASS, got {rep_ok['violations']}"
+            assert len(rep_ok["nvtx_sync_checks"]) == 2
+            assert rep_ok["nvtx_sync_checks"][0]["matched_ranges"] == 2
+            assert rep_ok["nvtx_sync_checks"][0]["sync_count"] == 0
+            assert (
+                cnb.main([
+                    "--sqlite", str(clean_db), "--layers", "4",
+                    "--forbid-ple-sync",
+                    "--forbid-nvtx-sync", r"^draft_tree_async$",
+                    "--strict",
+                ])
+                == 0
+            )
+
+            rep_zero = cnb.analyze_sqlite(clean_db, layers=4, forbid_nvtx_sync=[r"^nonexistent_nvtx_range$"])
+            assert not rep_zero["passed"]
+            assert any(v["gate"] == "nvtx_sync_no_ranges" for v in rep_zero["violations"])
+            assert (
+                cnb.main([
+                    "--sqlite", str(clean_db), "--layers", "4",
+                    "--forbid-nvtx-sync", r"^nonexistent_nvtx_range$",
+                ])
+                == 1
+            )
+
+            bad_db = _build_nvtx_sync_db(
+                tmp / f"bad_{schema}.sqlite",
+                nvtx_schema=schema,
+                nvtx_events=[
+                    (base_t, base_t + 50_000, "stage_ple_tree_async", 1001),
+                    (base_t + 200_000, base_t + 260_000, "draft_tree_async", 1001),
+                ],
+                sync_events=[
+                    (base_t + 10_000, base_t + 20_000, "cudaEventSynchronize_v3020", 1001),
+                ],
+            )
+            rep_bad = cnb.analyze_sqlite(
+                bad_db,
+                layers=4,
+                forbid_nvtx_sync=[r"^stage_ple_tree_async$", r"^draft_tree_async$"],
+            )
+            assert not rep_bad["passed"]
+            assert any(v["gate"] == "nvtx_forbidden_sync" for v in rep_bad["violations"])
+            assert rep_bad["nvtx_sync_checks"][0]["sync_count"] == 1
+            assert rep_bad["nvtx_sync_checks"][1]["sync_count"] == 0
+            assert cnb.main(["--sqlite", str(bad_db), "--layers", "4", "--forbid-ple-sync"]) == 1
+
+            bad_second = _build_nvtx_sync_db(
+                tmp / f"bad2_{schema}.sqlite",
+                nvtx_schema=schema,
+                nvtx_events=[
+                    (base_t, base_t + 50_000, "stage_ple_tree_async", 1001),
+                    (base_t + 200_000, base_t + 260_000, "draft_tree_async", 1001),
+                ],
+                sync_events=[
+                    (base_t + 210_000, base_t + 220_000, "cudaStreamSynchronize_v3020", 1001),
+                ],
+            )
+            assert (
+                cnb.main([
+                    "--sqlite", str(bad_second), "--layers", "4",
+                    "--forbid-nvtx-sync", r"^stage_ple_tree_async$",
+                    "--forbid-nvtx-sync", r"^draft_tree_async$",
+                ])
+                == 1
+            )
+
+
+def test_default_nvtx_sync_vmm_sync_per_remap_and_live_graph_inst_on_admit() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsys_m5a_gates_") as td:
+        tmp = Path(td)
+        base_t = 1_310_000_000
+
+        default_nvtx_ok = _build_nvtx_sync_db(
+            tmp / "default_nvtx_ok.sqlite",
+            nvtx_schema="both",
+            nvtx_events=[
+                (base_t, base_t + 30_000, "stage_ple_tree_async", 1001),
+                (base_t + 40_000, base_t + 70_000, "decode_step", 1001),
+                (base_t + 80_000, base_t + 110_000, "verify_step", 1001),
+            ],
+            sync_events=[
+                (base_t + 10_000, base_t + 20_000, "cudaStreamSynchronize_v3020", 9999),
+            ],
+        )
+        assert cnb.main(["--sqlite", str(default_nvtx_ok), "--layers", "4", "--forbid-nvtx-sync", "--strict"]) == 0
+
+        default_nvtx_bad = _build_nvtx_sync_db(
+            tmp / "default_nvtx_bad.sqlite",
+            nvtx_schema="text",
+            nvtx_events=[
+                (base_t, base_t + 30_000, "decode_step", 1001),
+            ],
+            sync_events=[
+                (base_t + 10_000, base_t + 20_000, "cudaStreamSynchronize_v3020", 1001),
+            ],
+        )
+        assert cnb.main(["--sqlite", str(default_nvtx_bad), "--layers", "4", "--forbid-nvtx-sync"]) == 1
+
+        # --max-vmm-sync-per-remap via NVTX ranges
+        vmm_nvtx_ok = _build_nvtx_sync_db(
+            tmp / "vmm_nvtx_ok.sqlite",
+            nvtx_schema="text",
+            nvtx_events=[
+                (base_t, base_t + 50_000, "vmm_remap", 1001),
+                (base_t + 100_000, base_t + 150_000, "kv_grow", 1001),
+            ],
+            sync_events=[
+                (base_t + 5_000, base_t + 10_000, "cudaStreamSynchronize_v3020", 1001),
+                (base_t + 105_000, base_t + 110_000, "cudaDeviceSynchronize_v3020", 1001),
+            ],
+        )
+        assert cnb.main(["--sqlite", str(vmm_nvtx_ok), "--layers", "4", "--max-vmm-sync-per-remap", "2"]) == 0
+
+        vmm_nvtx_bad = _build_nvtx_sync_db(
+            tmp / "vmm_nvtx_bad.sqlite",
+            nvtx_schema="text",
+            nvtx_events=[(base_t, base_t + 50_000, "vmm_remap", 1001)],
+            sync_events=[
+                (base_t + 5_000, base_t + 10_000, "cudaStreamSynchronize_v3020", 1001),
+                (base_t + 15_000, base_t + 20_000, "cudaEventSynchronize_v3020", 1001),
+                (base_t + 25_000, base_t + 30_000, "cudaDeviceSynchronize_v3020", 1001),
+            ],
+        )
+        rep_vmm_bad = cnb.analyze_sqlite(vmm_nvtx_bad, layers=4, max_vmm_sync_per_remap=2.0)
+        assert not rep_vmm_bad["passed"]
+        assert any(v["gate"] == "vmm_sync_per_remap" for v in rep_vmm_bad["violations"])
+        assert cnb.main(["--sqlite", str(vmm_nvtx_bad), "--layers", "4", "--max-vmm-sync-per-remap", "2"]) == 1
+
+        # --max-vmm-sync-per-remap via driver cuMemUnmap fallback + fail-closed on missing driver table
+        vmm_drv_bad = _build_clean_trace(
+            tmp / "vmm_drv_bad.sqlite",
+            rounds=2,
+            layers=4,
+            extra_decode_apis=[
+                ("cudaStreamSynchronize_v3020", 10),
+                ("cudaStreamSynchronize_v3020", 10),
+                ("cudaDeviceSynchronize_v3020", 10),
+            ],
+        )
+        con = sqlite3.connect(str(vmm_drv_bad))
+        max_sid = int(con.execute("SELECT MAX(id) FROM StringIds").fetchone()[0]) + 1
+        con.execute("INSERT INTO StringIds VALUES (?, 'cuMemUnmap')", (max_sid,))
+        w_start = int(con.execute("SELECT MAX(start) FROM CUPTI_ACTIVITY_KIND_KERNEL").fetchone()[0]) - 200_000
+        con.execute("INSERT INTO CUPTI_ACTIVITY_KIND_DRIVER VALUES (?, ?, ?)", (w_start, w_start + 5_000, max_sid))
+        con.commit()
+        con.close()
+        assert cnb.main(["--sqlite", str(vmm_drv_bad), "--layers", "4", "--max-vmm-sync-per-remap", "2"]) == 1
+
+        no_drv = _build_clean_trace(tmp / "vmm_no_drv.sqlite", rounds=2, layers=4, include_driver_table=False)
+        rep_no_drv = cnb.analyze_sqlite(no_drv, layers=4, max_vmm_sync_per_remap=2.0)
+        assert any(v["gate"] == "vmm_sync_driver_table_missing" for v in rep_no_drv["violations"])
+        assert cnb.main(["--sqlite", str(no_drv), "--layers", "4", "--max-vmm-sync-per-remap", "2"]) == 1
+
+        # --forbid-live-graph-inst-on-admit: warmup OK, admit-window or decode inst RED
+        clean_admit = _build_clean_trace(tmp / "clean_admit.sqlite", rounds=2, layers=4)
+        assert cnb.main(["--sqlite", str(clean_admit), "--layers", "4", "--forbid-live-graph-inst-on-admit", "--strict"]) == 0
+
+        bad_admit = _build_clean_trace(tmp / "bad_admit.sqlite", rounds=2, layers=4)
+        con = sqlite3.connect(str(bad_admit))
+        inst_sid = int(con.execute("SELECT id FROM StringIds WHERE value='cudaGraphInstantiate_v12000'").fetchone()[0])
+        # Inject cudaGraphInstantiate during initial prefill/admit (after 300ms warmup gap, before decode)
+        admit_t = 1_300_200_000
+        con.execute("INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (?, ?, ?)", (admit_t, admit_t + 50_000, inst_sid))
+        con.commit()
+        con.close()
+        rep_bad_admit = cnb.analyze_sqlite(bad_admit, layers=4, forbid_live_graph_inst_on_admit=True)
+        assert not rep_bad_admit["passed"]
+        assert any(v["gate"] == "live_graph_inst_on_admit" for v in rep_bad_admit["violations"])
+        assert cnb.main(["--sqlite", str(bad_admit), "--layers", "4", "--forbid-live-graph-inst-on-admit"]) == 1
+
+
 def main() -> int:
     test_clean_pass_with_warmup_and_initial_prefill_trimmed()
     test_forbidden_fallback_kernels()
@@ -452,7 +705,9 @@ def main() -> int:
     test_startup_host_register_and_vmm_ioctl_storms()
     test_arch_and_layer_mismatch_fail_closed_exit_2()
     test_per_kernel_regression_catches_diluted_q4_topk()
-    print("PASS test_check_nsys_budget (10/10)")
+    test_forbid_nvtx_sync_dual_schema_tid_isolation_and_fail_closed()
+    test_default_nvtx_sync_vmm_sync_per_remap_and_live_graph_inst_on_admit()
+    print("PASS test_check_nsys_budget (12/12)")
     return 0
 
 
