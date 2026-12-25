@@ -828,7 +828,15 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
     fit_draft_slots();
     if (prepare_only) return pool;
     if (limits.auto_expand_slots) {
-        maximize(&PoolConfig::max_slots, std::min(max_slots, limits.recommended_max_slots));
+        const int target_slots = std::min(max_slots, limits.recommended_max_slots);
+        const int draft_paired_slots = (pool.max_spec_verify_rows > 0 && max_neural_slots > 0)
+                                           ? std::min(target_slots, max_neural_slots)
+                                           : 0;
+        if (draft_paired_slots > pool.max_slots) {
+            maximize(&PoolConfig::max_slots, draft_paired_slots);
+            fit_draft_slots();
+        }
+        maximize(&PoolConfig::max_slots, target_slots);
         fit_draft_slots();
         fit_verify_rows(max_verify_rows);
         fit_draft_slots();
@@ -882,7 +890,6 @@ struct PlannerState {
     }
 
     std::size_t effective_aux_pin_bytes() const {
-        if (devices.empty() || devices.front().is_unified_memory) return 0;
         const std::size_t raw = align_pin_bytes(footprint.aux_pinned_ram_bytes);
         const std::size_t pin_free = find_account(observed, k_pin).free_bytes;
         return raw <= pin_free ? raw : 0;
@@ -1066,11 +1073,11 @@ struct PlannerState {
                              policy.tier_order, policy.upgrade_order, {}, uses_kv_resident};
 
         auto& prepare_costs = choice.prepare;
+        charge_resource(prepare_costs, Phase::load, primary_resource, target_weights_bytes);
         charge_host(prepare_costs, Phase::load, pinned_aux_bytes, true);
         charge_host(prepare_costs, Phase::load, ple_host_aligned_bytes, is_ple_pinned);
         charge_resource(prepare_costs, Phase::load, k_file,
                         add(inventory.mapped_bytes, footprint.aux_mmap_bytes));
-        charge_resource(prepare_costs, Phase::load, primary_resource, target_weights_bytes);
         for (std::size_t idx = 0; idx < devices.size(); ++idx) {
             const std::size_t expert_load_bytes =
                 (idx == 0 && uses_kv_resident)

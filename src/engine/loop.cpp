@@ -1149,8 +1149,11 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             (!source && l1_reused > 0) ? static_cast<int>(match.page_ids.size()) : 0;
         const int req_need_pages = checked::narrow<int>(
             checked::ceil_div(checked::add(admit_need_tokens, admit_headroom_tokens), page_tokens));
+        const int ratio_fit_pages = static_cast<int>(
+            std::ceil(static_cast<double>(matched_pages + req_need_pages) / max_kv_ratio));
         const int desired =
-            std::max({init_mapped_pages_, max_match_page, matched_pages + req_need_pages});
+            std::max({init_mapped_pages_, max_match_page, matched_pages + req_need_pages,
+                      ratio_fit_pages});
         if (desired < mapped_on_entry) {
             (void)sync_shrink_kv_pages(desired, store_ != nullptr, source ? source->id : 0, true);
             tried_restore = true;
@@ -1223,35 +1226,17 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             throw make_capacity_error("");
         }
         if (!fits(ks.mapped_pages, admit_headroom_tokens)) {
-            if (!source && !match.page_ids.empty()) {
-                (void)kv_pool_.evict_unpinned_excluding(match.page_ids);
-                flush_invalidated_kv_pages();
-                ks = kv_pool_.stats();
-            }
-            if (!fits(ks.mapped_pages, admit_headroom_tokens) && ks.cached_unpinned_pages > 0) {
-                if (store_ != nullptr) {
-                    (void)park_cached_branches_above(0, source ? source->id : 0);
+            const auto compute_min_fit_pages = [&]() {
+                int lo = ks.mapped_pages;
+                int hi = ks.reserved_max_pages;
+                while (lo < hi) {
+                    const int mid = lo + (hi - lo) / 2;
+                    if (fits(mid, 0)) hi = mid;
+                    else lo = mid + 1;
                 }
-                (void)kv_pool_.evict_cached_above(0);
-                flush_invalidated_kv_pages();
-                if (!source && (!match.page_ids.empty() || l1_reused > 0)) {
-                    drop_reuse_match();
-                }
-                ks = kv_pool_.stats();
-            }
-        }
-        if (!fits(ks.mapped_pages, admit_headroom_tokens)) {
-            if (!fits(ks.reserved_max_pages, 0)) {
-                if (ks.active_slots) return false;
-                throw make_capacity_error("");
-            }
-            int lo = ks.mapped_pages;
-            int hi = ks.reserved_max_pages;
-            while (lo < hi) {
-                const int mid = lo + (hi - lo) / 2;
-                if (fits(mid, 0)) hi = mid;
-                else lo = mid + 1;
-            }
+                return lo;
+            };
+            int lo = compute_min_fit_pages();
             std::exception_ptr grow_err;
             runtime_.sync_pending_draft_prompt();
             discard_pending_batch_draft();
@@ -1262,6 +1247,26 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
                 grow_err = std::current_exception();
             }
             ks = kv_pool_.stats();
+            if (!fits(ks.mapped_pages, 0) && !source && !match.page_ids.empty() &&
+                ks.cached_unpinned_pages > 0) {
+                (void)kv_pool_.evict_unpinned_excluding(match.page_ids);
+                flush_invalidated_kv_pages();
+                ks = kv_pool_.stats();
+                if (!fits(ks.mapped_pages, 0) && ks.cached_unpinned_pages > 0) {
+                    if (store_ != nullptr) {
+                        (void)park_cached_branches_above(0, 0);
+                    }
+                    (void)kv_pool_.evict_cached_above(0);
+                    flush_invalidated_kv_pages();
+                    drop_reuse_match();
+                    ks = kv_pool_.stats();
+                    if (!fits(ks.reserved_max_pages, 0)) {
+                        if (ks.active_slots) return false;
+                        throw make_capacity_error("");
+                    }
+                    lo = compute_min_fit_pages();
+                }
+            }
             if (!fits(ks.mapped_pages, 0) && lo > ks.mapped_pages) {
                 runtime_.clear_caches();
                 if (drafter_ != nullptr) drafter_->clear_caches();

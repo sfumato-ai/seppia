@@ -4509,8 +4509,8 @@ void test_loop_admit_error_isolation_raii_and_tier_restore_fallback() {
         bool caught_cap = false;
         try {
             (void)loop.generate(Prompt{.ids = make_prompt(256, 50)}, 2, Sampling{}, {}, sink);
-        } catch (const std::runtime_error& e) {
-            caught_cap = std::string_view(e.what()).find("exceeds KV pool capacity") !=
+        } catch (const std::invalid_argument& e) {
+            caught_cap = std::string_view(e.what()).find("does not fit max_ctx 128") !=
                          std::string_view::npos;
         }
         SEPPIA_TEST_CHECK(caught_cap);

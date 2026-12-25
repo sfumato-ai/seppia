@@ -719,12 +719,17 @@ class DiskStore final : public Store {
         if (cancel.is_requested()) return false;
 
         std::lock_guard lock(mu_);
-        read_guard.release_locked();
         const auto it = std::find_if(slots_.begin(), slots_.end(),
                                      [id](const Slot& s) { return s.id == id; });
-        if (it == slots_.end() || !it->is_restorable || it->unlink_pending || it->meta != source) {
+        if (it == slots_.end() || it->meta != source) {
+            read_guard.release_locked();
             return false;
         }
+        if (it->unlink_pending || !it->is_restorable) {
+            read_guard.release_locked();
+            return !io_failed && !cancel.is_requested() && checksum.finish() == expected_checksum;
+        }
+        read_guard.release_locked();
         const auto dir_lock = os::DirLock::lock_exclusive(dir_);
         InspectResult current = inspect_file(file_path);
         if (cancel.is_requested() || current.status == InspectStatus::unreadable) return false;
@@ -832,6 +837,7 @@ class DiskStore final : public Store {
         bool is_restorable = true;
         uint32_t in_flight_reads = 0;
         bool unlink_pending = false;
+        bool used_bytes_accounted = true;
     };
 
     struct LoadedEntry {
@@ -991,6 +997,13 @@ class DiskStore final : public Store {
         return best;
     }
 
+    void release_used_bytes_locked(Slot& slot) noexcept {
+        if (slot.used_bytes_accounted) {
+            used_bytes_ -= slot.meta->payload_bytes;
+            slot.used_bytes_accounted = false;
+        }
+    }
+
     void sweep_unlinked_locked() noexcept {
         std::error_code ec;
         for (std::size_t i = slots_.size(); i > 0; --i) {
@@ -999,7 +1012,7 @@ class DiskStore final : public Store {
             ec.clear();
             std::filesystem::remove(slots_[idx].file_path, ec);
             if (!ec) {
-                used_bytes_ -= slots_[idx].meta->payload_bytes;
+                release_used_bytes_locked(slots_[idx]);
                 slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(idx));
             }
         }
@@ -1013,7 +1026,7 @@ class DiskStore final : public Store {
                 std::error_code ec;
                 std::filesystem::remove(slots_[i].file_path, ec);
                 if (!ec) {
-                    used_bytes_ -= slots_[i].meta->payload_bytes;
+                    release_used_bytes_locked(slots_[i]);
                     slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(i));
                 }
             }
@@ -1024,15 +1037,18 @@ class DiskStore final : public Store {
     bool erase_at_locked(std::size_t idx) {
         Slot& slot = slots_[idx];
         if (!slot.unlink_pending) {
-            evicted_ids_.push_back(slot.id);
+            if (slot.is_restorable) evicted_ids_.push_back(slot.id);
             slot.is_restorable = false;
             slot.unlink_pending = true;
         }
-        if (slot.in_flight_reads > 0) return true;
+        if (slot.in_flight_reads > 0) {
+            release_used_bytes_locked(slot);
+            return true;
+        }
         std::error_code ec;
         std::filesystem::remove(slot.file_path, ec);
         if (ec) return false;
-        used_bytes_ -= slot.meta->payload_bytes;
+        release_used_bytes_locked(slot);
         slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(idx));
         return true;
     }

@@ -761,7 +761,10 @@ void test_concurrent_probe_and_chat_tsan() {
                     fpin.facts.cc_major = 12;
                     fpin.facts.has_fp8 = true;
                     const gpu::ModelFootprint fp = models::probe_footprint(det_gguf, fpin);
-                    SEPPIA_TEST_EQ(fp.bytes_per_slot_state, std::size_t{78} << 20);
+                    SEPPIA_TEST_EQ(fp.bytes_per_slot_state,
+                                   (std::size_t{78} << 20) +
+                                       models::sampler_per_slot_state_bytes(
+                                           det_gguf.config.vocab_size));
 
                     const auto mapped = mg::build_safetensors_key_map(sample_keys, default_params);
                     SEPPIA_TEST_EQ(mapped.size(), sample_keys.size());
