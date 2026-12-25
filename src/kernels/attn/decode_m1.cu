@@ -424,7 +424,7 @@ __global__ void __launch_bounds__(k_m1_nt, 4) decode_m1_kernel(const M1Params p)
             const int hq = g * k_gqa + row;
             const float4 gl = __ldg(reinterpret_cast<const float4*>(
                 p.proj + k_off_gate + hq * k_d + 4 * d4));
-            store_gated_bf16x4(o, 1.0f / l, gl, p.out + hq * k_d + 4 * d4);
+            store_gated_bf16x4(o, safe_inv_l(l), gl, p.out + hq * k_d + 4 * d4);
         }
         owner_writes();
         pdl_launch_dependents();

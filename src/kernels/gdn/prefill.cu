@@ -158,20 +158,23 @@ __device__ __forceinline__ void mma_m16n8k8_tf32(float (&d)[4], uint32_t a0, uin
 }
 
 __device__ __forceinline__ int fp16_scale_exp(float amax) {
-    if (!(amax > 1e-30f)) return 0;
+    if (!(amax > 1e-30f) || !isfinite(amax)) return 0;
     const int e = static_cast<int>((__float_as_uint(amax) >> 23) & 0xFFu) - 127;
-    return max(-110, min(110, 14 - e));
+    return max(-109, min(109, 14 - e));
 }
 
 __device__ __forceinline__ float pow2_f32(int e) {
-    return __uint_as_float(static_cast<uint32_t>(e + 127) << 23);
+    const int clamped = max(-126, min(127, e));
+    return __uint_as_float(static_cast<uint32_t>(clamped + 127) << 23);
 }
 
 __device__ __forceinline__ void split_f16x2(float x0, float x1, uint32_t& hi, uint32_t& lo) {
-    const __half2 h = __floats2half2_rn(x0, x1);
+    const float c0 = clamp_f16_f32(x0);
+    const float c1 = clamp_f16_f32(x1);
+    const __half2 h = __floats2half2_rn(c0, c1);
     hi = *reinterpret_cast<const uint32_t*>(&h);
     const float2 r = __half22float2(h);
-    const __half2 l = __floats2half2_rn(x0 - r.x, x1 - r.y);
+    const __half2 l = f32x2_to_f16x2_clamped(c0 - r.x, c1 - r.y);
     lo = *reinterpret_cast<const uint32_t*>(&l);
 }
 
@@ -196,7 +199,7 @@ __device__ __forceinline__ float2 load_state_pair(const StateT* p) {
 template <class StateT>
 __device__ __forceinline__ void store_state_pair(StateT* p, float x, float y) {
     if constexpr (std::is_same_v<StateT, __half>) {
-        *reinterpret_cast<__half2*>(p) = __floats2half2_rn(x, y);
+        *reinterpret_cast<uint32_t*>(p) = clamped_f16x2(x, y);
     } else {
         *reinterpret_cast<float2*>(p) = make_float2(x, y);
     }
@@ -318,7 +321,8 @@ gdn_prepare_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __r
         const float ss = smem.ss[is_k][r][0] + smem.ss[is_k][r][1] + smem.ss[is_k][r][2] +
                          smem.ss[is_k][r][3];
         const float inv = (r < valid) ? (rsqrtf(ss + eps) * extra) : 0.0f;
-        smem_dst[swizzle_chunk<16>(r, c8) + sub] = __half_as_ushort(__float2half_rn(vals[r] * inv));
+        smem_dst[swizzle_chunk<16>(r, c8) + sub] =
+            __half_as_ushort(f32_to_f16_clamped(vals[r] * inv));
     }
     __syncthreads();
 
@@ -824,10 +828,10 @@ gdn_chunk_kernel(const ChunkQk16* __restrict__ qk_buf, const __nv_bfloat16* __re
         const std::size_t r1 =
             state_head_off + static_cast<std::size_t>(j0 + v0 + vc + 1) * k_head_dim + kb;
         if constexpr (std::is_same_v<StateT, __half>) {
-            state_out[r0] = __float2half_rn(s[mt][0]);
-            state_out[r1] = __float2half_rn(s[mt][1]);
-            state_out[r0 + 8] = __float2half_rn(s[mt][2]);
-            state_out[r1 + 8] = __float2half_rn(s[mt][3]);
+            state_out[r0] = f32_to_f16_clamped(s[mt][0]);
+            state_out[r1] = f32_to_f16_clamped(s[mt][1]);
+            state_out[r0 + 8] = f32_to_f16_clamped(s[mt][2]);
+            state_out[r1 + 8] = f32_to_f16_clamped(s[mt][3]);
         } else {
             state_out[r0] = s[mt][0];
             state_out[r1] = s[mt][1];
@@ -972,10 +976,10 @@ __device__ __forceinline__ float split_store_col32(const float (&v)[k_chunk],
     const float sc = pow2_f32(e);
 #pragma unroll
     for (int t = 0; t < k_chunk; ++t) {
-        const float x = v[t] * sc;
+        const float x = clamp_f16_f32(v[t] * sc);
         const __half hi = __float2half_rn(x);
         hi_dst[t][lane] = __half_as_ushort(hi);
-        lo_dst[t][lane] = __half_as_ushort(__float2half_rn(x - __half2float(hi)));
+        lo_dst[t][lane] = __half_as_ushort(f32_to_f16_clamped(x - __half2float(hi)));
     }
     return pow2_f32(-e);
 }
@@ -1014,8 +1018,8 @@ __device__ __forceinline__ void mma_state_kq(
             mma3_f16(qs[2 * np + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
         }
     }
-    const float descale_x = pow2_f32(-(k_k_exp + es));
-    const float descale_q = pow2_f32(-(k_q_exp + es));
+    const float descale_x = pow2_f32(-k_k_exp) * pow2_f32(-es);
+    const float descale_q = pow2_f32(-k_q_exp) * pow2_f32(-es);
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
 #pragma unroll

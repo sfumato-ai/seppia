@@ -3,6 +3,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/numerics.cuh"
 #include "kernels/dense/dense.h"
 #include "kernels/dense/s8tc_tiles.cuh"
 #include "kernels/dense/weight_tile.cuh"
@@ -304,12 +305,18 @@ dequant_tile_8bit_rows_kernel(weights::Dense w, uint8_t* __restrict__ out,
         for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(f[j]));
     }
     amax = warp_reduce_max(amax);
-    const float scale = amax * (1.0f / k_qmax);
-    const float inv_s = amax > 0.0f ? (k_qmax / amax) : 0.0f;
+    float scale = 0.0f;
+    float inv_s = 0.0f;
+    const bool valid = valid_quant_amax(amax);
+    quant_scale_pair(amax, k_qmax, scale, inv_s);
     if (lane == 0) out_scales[row] = scale;
 
     auto* dst = reinterpret_cast<uint2*>(out + static_cast<std::size_t>(row) * w.cols);
     for (int i8 = lane; i8 < cols8; i8 += 32) {
+        if (!valid) {
+            dst[i8] = make_uint2(0u, 0u);
+            continue;
+        }
         const int col = i8 * 8;
         const typename Tile::BlockState st = Tile::load_block(w, phys_row, col / Tile::k_block_k);
         float f[8];

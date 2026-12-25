@@ -5,6 +5,7 @@
 #include "core/memory.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
+#include "kernels/common/numerics.cuh"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/common/quant_decode.cuh"
 
@@ -553,11 +554,13 @@ dequant_s8tc_8bit_kernel(const uint8_t* __restrict__ w_tiles, uint8_t* __restric
     float amax1 = 0.0f;
     reduce_fp8_amax_range<Fmt>(tp, 0, n_blks, wid, lane, gid, gth, sm_amax, amax0, amax1);
 
-    const float inv0 = (amax0 > 0.0f) ? (k_qmax / amax0) : 0.0f;
-    const float inv1 = (amax1 > 0.0f) ? (k_qmax / amax1) : 0.0f;
+    float s0 = 0.0f, inv0 = 0.0f;
+    float s1 = 0.0f, inv1 = 0.0f;
+    quant_scale_pair(amax0, k_qmax, s0, inv0);
+    quant_scale_pair(amax1, k_qmax, s1, inv1);
     if (wid == 0 && gth == 0) {
-        if (r0 < rows) out_scales[r0] = amax0 * (1.0f / k_qmax);
-        if (r1 < rows) out_scales[r1] = amax1 * (1.0f / k_qmax);
+        if (r0 < rows) out_scales[r0] = s0;
+        if (r1 < rows) out_scales[r1] = s1;
     }
 
     write_8bit_range<Fmt, k_to_int8>(tp, dst_q, rows, cols, 0, n_blks, wid, lane, gid, gth, r0, r1,
@@ -593,8 +596,8 @@ dequant_s8tc_8bit_amax_kernel(const uint8_t* __restrict__ w_tiles, float* __rest
     reduce_fp8_amax_range<Fmt>(tp, blk_begin, blk_end, wid, lane, gid, gth, sm_amax, m0, m1);
 
     if (wid == 0 && gth == 0) {
-        const float sf0 = m0 * (1.0f / k_qmax);
-        const float sf1 = m1 * (1.0f / k_qmax);
+        const float sf0 = valid_quant_amax(m0) ? (m0 * (1.0f / k_qmax)) : 0.0f;
+        const float sf1 = valid_quant_amax(m1) ? (m1 * (1.0f / k_qmax)) : 0.0f;
         if (r0 < rows && sf0 > 0.0f) {
             atomicMax(reinterpret_cast<unsigned int*>(out_scales + r0), __float_as_uint(sf0));
         }
@@ -629,8 +632,8 @@ dequant_s8tc_8bit_write_kernel(const uint8_t* __restrict__ w_tiles, uint8_t* __r
 
     const float s0 = (r0 < rows) ? __ldg(scales + r0) : 0.0f;
     const float s1 = (r1 < rows) ? __ldg(scales + r1) : 0.0f;
-    const float inv0 = (s0 > 0.0f) ? (1.0f / s0) : 0.0f;
-    const float inv1 = (s1 > 0.0f) ? (1.0f / s1) : 0.0f;
+    const float inv0 = valid_quant_amax(s0) ? (1.0f / s0) : 0.0f;
+    const float inv1 = valid_quant_amax(s1) ? (1.0f / s1) : 0.0f;
 
     write_8bit_range<Fmt, k_to_int8>(tp, dst_q, rows, cols, blk_begin, blk_end, wid, lane, gid, gth,
                                      r0, r1, inv0, inv1);
@@ -687,10 +690,10 @@ dequant_s8tc_8bit_q8_0_kernel(const uint8_t* __restrict__ w_tiles, uint8_t* __re
                               fmaxf(sm_dmax[2][gid + 8], sm_dmax[3][gid + 8])) *
                         k_q8_0_qmax;
 
-    const float s0 = amax0 * (1.0f / k_qmax);
-    const float s1 = amax1 * (1.0f / k_qmax);
-    const float inv0 = (amax0 > 0.0f) ? (k_qmax / amax0) : 0.0f;
-    const float inv1 = (amax1 > 0.0f) ? (k_qmax / amax1) : 0.0f;
+    float s0 = 0.0f, inv0 = 0.0f;
+    float s1 = 0.0f, inv1 = 0.0f;
+    quant_scale_pair(amax0, k_qmax, s0, inv0);
+    quant_scale_pair(amax1, k_qmax, s1, inv1);
     if (blockIdx.y == 0 && wid == 0 && gth == 0) {
         if (r0 < rows) out_scales[r0] = s0;
         if (r1 < rows) out_scales[r1] = s1;

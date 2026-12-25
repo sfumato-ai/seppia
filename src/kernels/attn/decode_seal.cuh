@@ -407,7 +407,8 @@ seal_decode_kernel(const SealDecodeParams p) {
                         const float sink = f32(L::k_sink)[row] * k_log2e;
                         const float mx = fmaxf(sink, bm[nn][h]);
                         const float f = ex2_approx_ftz(bm[nn][h] - mx);
-                        const float inv_l = 1.0f / (ex2_approx_ftz(sink - mx) + bl[nn][h] * f);
+                        const float denom = ex2_approx_ftz(sink - mx) + bl[nn][h] * f;
+                        const float inv_l = safe_inv_l(denom);
 #pragma unroll
                         for (int dt = 0; dt < 8; ++dt) {
                             red[row * k_d + 16 * dt + gid] = st.acc[dt][nn][h] * f * inv_l;

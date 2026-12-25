@@ -4,6 +4,7 @@
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/numerics.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -16,19 +17,19 @@ namespace {
 constexpr int k_block_threads = 256;
 
 struct YarnCoeff {
-    float neg_2_log_theta_over_d = 0.0f;
-    float inv_scale = 1.0f;
-    float yarn_low = 0.0f;
-    float yarn_inv_span = 0.0f;
+    double neg_2_log2_theta_over_d = 0.0;
+    double inv_scale = 1.0;
+    double yarn_low = 0.0;
+    double yarn_inv_span = 0.0;
 };
 
 YarnCoeff compute_yarn_coeff(const Params& p, int rotary_dim) {
     const int half_dim = rotary_dim / 2;
     const double log_theta = std::log(static_cast<double>(p.theta));
+    const double log2_theta = std::log2(static_cast<double>(p.theta));
     YarnCoeff out{};
-    out.neg_2_log_theta_over_d =
-        static_cast<float>(-2.0 * log_theta / static_cast<double>(rotary_dim));
-    out.inv_scale = 1.0f / p.scale;
+    out.neg_2_log2_theta_over_d = -2.0 * log2_theta / static_cast<double>(rotary_dim);
+    out.inv_scale = 1.0 / static_cast<double>(p.scale);
     if (p.orig_max_pos > 0 && p.scale > 1.0f) {
         constexpr double k_two_pi = 6.283185307179586476925286766559;
         auto corr_dim = [&](double n_rot) {
@@ -40,22 +41,34 @@ YarnCoeff compute_yarn_coeff(const Params& p, int rotary_dim) {
         const double hi = std::min(static_cast<double>(half_dim - 1),
                                    std::ceil(corr_dim(static_cast<double>(p.yarn_beta_slow))));
         const double span = (hi > lo) ? (hi - lo) : 1e-3;
-        out.yarn_low = static_cast<float>(lo);
-        out.yarn_inv_span = static_cast<float>(1.0 / span);
+        out.yarn_low = lo;
+        out.yarn_inv_span = 1.0 / span;
     }
     return out;
 }
 
-__device__ __forceinline__ float pair_inv_freq(int pair, float neg_2_log_theta_over_d,
-                                               float inv_scale, float yarn_low,
-                                               float yarn_inv_span) {
-    const float base_inv_freq = expf(static_cast<float>(pair) * neg_2_log_theta_over_d);
-    if (yarn_inv_span > 0.0f) {
-        const float ramp =
-            1.0f - fminf(fmaxf((static_cast<float>(pair) - yarn_low) * yarn_inv_span, 0.0f), 1.0f);
-        return base_inv_freq * fmaf(ramp, 1.0f - inv_scale, inv_scale);
+__device__ __forceinline__ double pair_inv_freq(int pair, double neg_2_log2_theta_over_d,
+                                                double inv_scale, double yarn_low,
+                                                double yarn_inv_span) {
+    const double base_inv_freq = rope_base_inv_freq_f64(pair, neg_2_log2_theta_over_d);
+    if (yarn_inv_span > 0.0) {
+        const double ramp =
+            1.0 - fmin(fmax((static_cast<double>(pair) - yarn_low) * yarn_inv_span, 0.0), 1.0);
+        return base_inv_freq * fma(ramp, 1.0 - inv_scale, inv_scale);
     }
     return base_inv_freq * inv_scale;
+}
+
+__device__ __forceinline__ std::int64_t token_pos(int token, std::int64_t pos_offset,
+                                                  const std::int64_t* positions, int pos_stride) {
+    if (positions != nullptr) {
+        return (pos_stride != 0
+                    ? positions[static_cast<std::int64_t>(token) * pos_stride]
+                    : (positions[0] + token)) +
+               pos_offset;
+    }
+    const std::int64_t step = (pos_stride != 0) ? static_cast<std::int64_t>(pos_stride) : 1;
+    return pos_offset + static_cast<std::int64_t>(token) * step;
 }
 
 __global__ void __launch_bounds__(k_block_threads)
@@ -63,8 +76,8 @@ neox_rope_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__
                       int total_heads, int head_dim, int half_dim, int rope_offset,
                       int q_row_stride, int k_row_stride, std::int64_t pos_offset,
                       const std::int64_t* __restrict__ positions, int pos_stride,
-                      float neg_2_log_theta_over_d, float inv_scale, float yarn_low,
-                      float yarn_inv_span, float attn_scale, float sin_sign) {
+                      double neg_2_log2_theta_over_d, double inv_scale, double yarn_low,
+                      double yarn_inv_span, float attn_scale, float sin_sign) {
     const int token = static_cast<int>(blockIdx.x);
     const int idx = static_cast<int>(blockIdx.y) * k_block_threads + static_cast<int>(threadIdx.x);
     const int total_pairs = total_heads * half_dim;
@@ -72,15 +85,13 @@ neox_rope_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__
 
     const int head = idx / half_dim;
     const int pair = idx - head * half_dim;
-    const std::int64_t pos =
-        positions ? ((pos_stride != 0 ? positions[token] : (positions[0] + token)) + pos_offset)
-                  : (pos_offset + token);
+    const std::int64_t pos = token_pos(token, pos_offset, positions, pos_stride);
 
-    const float inv_freq =
-        pair_inv_freq(pair, neg_2_log_theta_over_d, inv_scale, yarn_low, yarn_inv_span);
+    const double inv_freq =
+        pair_inv_freq(pair, neg_2_log2_theta_over_d, inv_scale, yarn_low, yarn_inv_span);
     float s = 0.0f;
     float c = 0.0f;
-    sincos_cody_waite(static_cast<float>(pos) * inv_freq, s, c);
+    sincos_cody_waite_f64(static_cast<double>(pos) * inv_freq, s, c);
 
     const float ce = c * attn_scale;
     const float se = s * attn_scale * sin_sign;
@@ -102,8 +113,8 @@ interleaved_rope_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __res
                              int q_heads, int total_heads, int head_dim, int half_dim,
                              int rope_offset, int q_row_stride, int k_row_stride,
                              std::int64_t pos_offset, const std::int64_t* __restrict__ positions,
-                             int pos_stride, float neg_2_log_theta_over_d, float inv_scale,
-                             float yarn_low, float yarn_inv_span, float attn_scale,
+                             int pos_stride, double neg_2_log2_theta_over_d, double inv_scale,
+                             double yarn_low, double yarn_inv_span, float attn_scale,
                              float sin_sign) {
     const int token = static_cast<int>(blockIdx.x);
     const int idx = static_cast<int>(blockIdx.y) * k_block_threads + static_cast<int>(threadIdx.x);
@@ -112,15 +123,13 @@ interleaved_rope_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __res
 
     const int head = idx / half_dim;
     const int pair = idx - head * half_dim;
-    const std::int64_t pos =
-        positions ? ((pos_stride != 0 ? positions[token] : (positions[0] + token)) + pos_offset)
-                  : (pos_offset + token);
+    const std::int64_t pos = token_pos(token, pos_offset, positions, pos_stride);
 
-    const float inv_freq =
-        pair_inv_freq(pair, neg_2_log_theta_over_d, inv_scale, yarn_low, yarn_inv_span);
+    const double inv_freq =
+        pair_inv_freq(pair, neg_2_log2_theta_over_d, inv_scale, yarn_low, yarn_inv_span);
     float s = 0.0f;
     float c = 0.0f;
-    sincos_cody_waite(static_cast<float>(pos) * inv_freq, s, c);
+    sincos_cody_waite_f64(static_cast<double>(pos) * inv_freq, s, c);
 
     const float ce = c * attn_scale;
     const float se = s * attn_scale * sin_sign;
@@ -143,7 +152,7 @@ neox_2d_rope_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restric
                          const std::int32_t* __restrict__ hpos,
                          const std::int32_t* __restrict__ wpos, int q_heads, int total_heads,
                          int head_dim, int q_row_stride, int k_row_stride,
-                         float neg_2_log_theta_over_axis) {
+                         double neg_2_log2_theta_over_axis) {
     const int token = static_cast<int>(blockIdx.x);
     const int axis_dim = head_dim / 2;
     const int quarter_dim = axis_dim / 2;
@@ -155,11 +164,11 @@ neox_2d_rope_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restric
     const int pair = idx - head * half_dim;
     const bool is_w = pair >= quarter_dim;
     const int local_pair = is_w ? (pair - quarter_dim) : pair;
-    const float pos = static_cast<float>(is_w ? wpos[token] : hpos[token]);
-    const float inv_freq = expf(static_cast<float>(local_pair) * neg_2_log_theta_over_axis);
+    const double pos = static_cast<double>(is_w ? wpos[token] : hpos[token]);
+    const double inv_freq = rope_base_inv_freq_f64(local_pair, neg_2_log2_theta_over_axis);
     float s = 0.0f;
     float c = 0.0f;
-    sincos_cody_waite(pos * inv_freq, s, c);
+    sincos_cody_waite_f64(pos * inv_freq, s, c);
 
     __nv_bfloat16* vec =
         ((head < q_heads)
@@ -181,8 +190,9 @@ void validate_1d_args(const Args& args, const char* tag, int& head_dim, int& rot
     SEPPIA_CHECK(head_dim > 0 && rotary_dim > 0 && args.rope_offset >= 0 &&
                      args.rope_offset + rotary_dim <= head_dim && (rotary_dim % 2 == 0),
                  std::string(tag) + ": invalid head_dim, rotary_dim, or rope_offset");
-    SEPPIA_CHECK(args.params.theta > 1.0f && args.params.scale > 0.0f,
-                 std::string(tag) + ": invalid theta or scale");
+    SEPPIA_CHECK(args.params.theta > 1.0f && args.params.scale > 0.0f &&
+                     args.params.yarn_attn_scale > 0.0f && args.pos_stride >= 0,
+                 std::string(tag) + ": invalid theta, scale, yarn_attn_scale, or pos_stride");
     SEPPIA_CHECK(args.q != nullptr && args.q_heads > 0, std::string(tag) + ": invalid q");
     active_kv_heads = args.k != nullptr ? args.kv_heads : 0;
     SEPPIA_CHECK(args.k == nullptr || active_kv_heads > 0, std::string(tag) + ": invalid kv_heads");
@@ -203,6 +213,8 @@ void apply_neox(const Args& args, cudaStream_t stream) {
     const int k_stride = args.k_row_stride > 0 ? args.k_row_stride : active_kv_heads * head_dim;
     const YarnCoeff yc = compute_yarn_coeff(args.params, rotary_dim);
     const float sin_sign = args.inverse ? -1.0f : 1.0f;
+    const float eff_attn_scale =
+        args.inverse ? (1.0f / args.params.yarn_attn_scale) : args.params.yarn_attn_scale;
 
     const unsigned blocks_y = static_cast<unsigned>(
         math::ceil_div(static_cast<std::size_t>(total_heads) * static_cast<std::size_t>(half_dim),
@@ -210,8 +222,8 @@ void apply_neox(const Args& args, cudaStream_t stream) {
     const dim3 grid(static_cast<unsigned>(args.tokens), blocks_y);
     neox_rope_bf16_kernel<<<grid, k_block_threads, 0, stream>>>(
         args.q, args.k, args.q_heads, total_heads, head_dim, half_dim, args.rope_offset, q_stride,
-        k_stride, args.pos_offset, args.positions, args.pos_stride, yc.neg_2_log_theta_over_d,
-        yc.inv_scale, yc.yarn_low, yc.yarn_inv_span, args.params.yarn_attn_scale, sin_sign);
+        k_stride, args.pos_offset, args.positions, args.pos_stride, yc.neg_2_log2_theta_over_d,
+        yc.inv_scale, yc.yarn_low, yc.yarn_inv_span, eff_attn_scale, sin_sign);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -228,6 +240,8 @@ void apply_interleaved(const Args& args, cudaStream_t stream) {
     const int k_stride = args.k_row_stride > 0 ? args.k_row_stride : active_kv_heads * head_dim;
     const YarnCoeff yc = compute_yarn_coeff(args.params, rotary_dim);
     const float sin_sign = args.inverse ? -1.0f : 1.0f;
+    const float eff_attn_scale =
+        args.inverse ? (1.0f / args.params.yarn_attn_scale) : args.params.yarn_attn_scale;
 
     const unsigned blocks_y = static_cast<unsigned>(
         math::ceil_div(static_cast<std::size_t>(total_heads) * static_cast<std::size_t>(half_dim),
@@ -235,8 +249,8 @@ void apply_interleaved(const Args& args, cudaStream_t stream) {
     const dim3 grid(static_cast<unsigned>(args.tokens), blocks_y);
     interleaved_rope_bf16_kernel<<<grid, k_block_threads, 0, stream>>>(
         args.q, args.k, args.q_heads, total_heads, head_dim, half_dim, args.rope_offset, q_stride,
-        k_stride, args.pos_offset, args.positions, args.pos_stride, yc.neg_2_log_theta_over_d,
-        yc.inv_scale, yc.yarn_low, yc.yarn_inv_span, args.params.yarn_attn_scale, sin_sign);
+        k_stride, args.pos_offset, args.positions, args.pos_stride, yc.neg_2_log2_theta_over_d,
+        yc.inv_scale, yc.yarn_low, yc.yarn_inv_span, eff_attn_scale, sin_sign);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -256,8 +270,8 @@ void apply_2d_neox(const Args2d& args, cudaStream_t stream) {
     const int q_stride = args.q_row_stride > 0 ? args.q_row_stride : args.q_heads * args.head_dim;
     const int k_stride =
         args.k_row_stride > 0 ? args.k_row_stride : active_kv_heads * args.head_dim;
-    const float neg_2_log_theta_over_axis = static_cast<float>(
-        -2.0 * std::log(static_cast<double>(args.theta)) / static_cast<double>(half_dim));
+    const double neg_2_log2_theta_over_axis =
+        -2.0 * std::log2(static_cast<double>(args.theta)) / static_cast<double>(half_dim);
 
     const unsigned blocks_y = static_cast<unsigned>(
         math::ceil_div(static_cast<std::size_t>(total_heads) * static_cast<std::size_t>(half_dim),
@@ -265,7 +279,7 @@ void apply_2d_neox(const Args2d& args, cudaStream_t stream) {
     const dim3 grid(static_cast<unsigned>(args.tokens), blocks_y);
     neox_2d_rope_bf16_kernel<<<grid, k_block_threads, 0, stream>>>(
         args.q, args.k, args.hpos, args.wpos, args.q_heads, total_heads, args.head_dim, q_stride,
-        k_stride, neg_2_log_theta_over_axis);
+        k_stride, neg_2_log2_theta_over_axis);
     CUDA_CHECK(cudaGetLastError());
 }
 

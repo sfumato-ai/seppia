@@ -101,14 +101,16 @@ __device__ __forceinline__ void quantize_block32_q8(const uint16_t* __restrict__
     float amax = fmaxf(fm.x, fm.y);
     amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 2));
     amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 1));
-    const float d = amax * (1.0f / 127.0f);
-    const float inv_d = (amax >= 1e-30f) ? (127.0f / amax) : 0.0f;
+    float d = 0.0f;
+    float inv_d = 0.0f;
+    const bool valid = valid_quant_amax(amax);
+    quant_scale_pair(amax, 127.0f, d, inv_d);
     const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
     const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
     const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
     const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
-    const uint32_t q0 = f32x4_to_i8x4(f0.x, f0.y, f1.x, f1.y, inv_d);
-    const uint32_t q1 = f32x4_to_i8x4(f2.x, f2.y, f3.x, f3.y, inv_d);
+    const uint32_t q0 = valid ? f32x4_to_i8x4(f0.x, f0.y, f1.x, f1.y, inv_d) : 0u;
+    const uint32_t q1 = valid ? f32x4_to_i8x4(f2.x, f2.y, f3.x, f3.y, inv_d) : 0u;
     int sq = __dp4a(static_cast<int32_t>(q0), 0x01010101,
                     __dp4a(static_cast<int32_t>(q1), 0x01010101, 0));
     sq += __shfl_xor_sync(gmask, sq, 2);

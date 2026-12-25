@@ -272,22 +272,27 @@ void copy_f32_padded(std::byte* base, std::size_t off, const std::vector<float>&
 void quantize_row_8bit(const float* src, std::size_t cols, gpu::VisionFormat fmt, uint8_t* dst,
                        float* out_scales) noexcept {
     constexpr std::size_t k_g = k_weight_group_8bit;
+    constexpr float k_min_amax = 1e-30f;
     const std::size_t groups = cols / k_g;
     for (std::size_t g = 0; g < groups; ++g) {
         const float* x = src + g * k_g;
         float amax = 0.0f;
         for (std::size_t c = 0; c < k_g; ++c) amax = std::max(amax, std::fabs(x[c]));
+        const bool valid = std::isfinite(amax) && amax >= k_min_amax;
         if (fmt == gpu::VisionFormat::fp8) {
-            out_scales[g] = amax > 0.0f ? (amax / k_fp8_max) : 1.0f;
-            const float inv = amax > 0.0f ? (k_fp8_max / amax) : 0.0f;
+            out_scales[g] = valid ? (amax / k_fp8_max) : 1.0f;
+            const float inv = valid ? (k_fp8_max / amax) : 0.0f;
             uint8_t* d = dst + g * k_g;
-            for (std::size_t c = 0; c < k_g; ++c) d[c] = f32_to_fp8_e4m3(x[c] * inv);
+            for (std::size_t c = 0; c < k_g; ++c) {
+                d[c] = valid ? f32_to_fp8_e4m3(x[c] * inv) : 0u;
+            }
         } else {
-            out_scales[g] = amax > 0.0f ? (amax / k_int8_max) : 1.0f;
-            const float inv = amax > 0.0f ? (k_int8_max / amax) : 0.0f;
+            out_scales[g] = valid ? (amax / k_int8_max) : 1.0f;
+            const float inv = valid ? (k_int8_max / amax) : 0.0f;
             auto* d = reinterpret_cast<int8_t*>(dst + g * k_g);
             for (std::size_t c = 0; c < k_g; ++c) {
-                d[c] = static_cast<int8_t>(std::clamp(std::lrintf(x[c] * inv), -127L, 127L));
+                d[c] = valid ? static_cast<int8_t>(std::clamp(std::lrintf(x[c] * inv), -127L, 127L))
+                             : int8_t{0};
             }
         }
     }
@@ -295,11 +300,13 @@ void quantize_row_8bit(const float* src, std::size_t cols, gpu::VisionFormat fmt
 
 void quantize_row_fp8_per_row(const float* src, std::size_t cols, uint8_t* dst,
                               float& out_row_scale) noexcept {
+    constexpr float k_min_amax = 1e-30f;
     float amax = 0.0f;
     for (std::size_t c = 0; c < cols; ++c) amax = std::max(amax, std::fabs(src[c]));
-    out_row_scale = amax > 0.0f ? (amax / k_fp8_max) : 1.0f;
-    const float inv = amax > 0.0f ? (k_fp8_max / amax) : 0.0f;
-    for (std::size_t c = 0; c < cols; ++c) dst[c] = f32_to_fp8_e4m3(src[c] * inv);
+    const bool valid = std::isfinite(amax) && amax >= k_min_amax;
+    out_row_scale = valid ? (amax / k_fp8_max) : 1.0f;
+    const float inv = valid ? (k_fp8_max / amax) : 0.0f;
+    for (std::size_t c = 0; c < cols; ++c) dst[c] = valid ? f32_to_fp8_e4m3(src[c] * inv) : 0u;
 }
 
 void quantize_row_mxfp8(const float* src, std::size_t cols, uint8_t* dst, uint8_t* out_ue8m0,
@@ -327,8 +334,10 @@ void quantize_row_mxfp8(const float* src, std::size_t cols, uint8_t* dst, uint8_
         uint8_t* d = dst + g * k_g;
         for (std::size_t c = 0; c < k_g; ++c) d[c] = f32_to_fp8_e4m3(x[c] * inv);
     }
-    out_row_scale = row_amax > 0.0f ? (row_amax / k_fp8_max) : 1.0f;
-    out_inv_row_scale = row_amax > 0.0f ? (k_fp8_max / row_amax) : 0.0f;
+    constexpr float k_min_amax = 1e-30f;
+    const bool valid_row = std::isfinite(row_amax) && row_amax >= k_min_amax;
+    out_row_scale = valid_row ? (row_amax / k_fp8_max) : 1.0f;
+    out_inv_row_scale = valid_row ? (k_fp8_max / row_amax) : 0.0f;
 }
 
 void quantize_row_nvfp4(const float* src, std::size_t cols, uint8_t* dst, uint8_t* out_e4m3_scales,
@@ -337,8 +346,10 @@ void quantize_row_nvfp4(const float* src, std::size_t cols, uint8_t* dst, uint8_
     const std::size_t groups = cols / k_g;
     float row_amax = 0.0f;
     for (std::size_t c = 0; c < cols; ++c) row_amax = std::max(row_amax, std::fabs(src[c]));
-    out_row_scale = row_amax > 0.0f ? (row_amax / k_fp8_max) : 1.0f;
-    out_inv_row_scale = row_amax > 0.0f ? (k_fp8_max / row_amax) : 0.0f;
+    constexpr float k_min_amax = 1e-30f;
+    const bool valid_row = std::isfinite(row_amax) && row_amax >= k_min_amax;
+    out_row_scale = valid_row ? (row_amax / k_fp8_max) : 1.0f;
+    out_inv_row_scale = valid_row ? (k_fp8_max / row_amax) : 0.0f;
 
     auto encode_e2m1 = [](float v) noexcept -> uint8_t {
         const uint8_t sign = v < 0.0f ? 8u : 0u;
@@ -402,8 +413,10 @@ void quantize_row_int4(const float* src, std::size_t cols, uint8_t* dst, float* 
             d[c / 2] = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
         }
     }
-    out_row_scale = row_amax > 0.0f ? (row_amax / k_fp8_max) : 1.0f;
-    out_inv_row_scale = row_amax > 0.0f ? (k_fp8_max / row_amax) : 0.0f;
+    constexpr float k_min_amax = 1e-30f;
+    const bool valid_row = std::isfinite(row_amax) && row_amax >= k_min_amax;
+    out_row_scale = valid_row ? (row_amax / k_fp8_max) : 1.0f;
+    out_inv_row_scale = valid_row ? (k_fp8_max / row_amax) : 0.0f;
 }
 
 void pack_matrix(const checkpoint::Bundle& b, std::initializer_list<std::string_view> names,

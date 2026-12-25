@@ -133,10 +133,10 @@ void test_fp8x_exhaustive_hw_and_sw(const GpuContext& ctx) {
             SEPPIA_TEST_EQ(h_bf_hw_hi[i] & 0xFFFFu, 0x3F80u);
             SEPPIA_TEST_CHECK(is_bf16_nan(static_cast<uint16_t>(h_bf_hw_hi[i] >> 16)));
 
-            SEPPIA_TEST_CHECK(is_bf16_nan(static_cast<uint16_t>(h_splat_lo[i] & 0xFFFFu)));
-            SEPPIA_TEST_CHECK(is_bf16_nan(static_cast<uint16_t>(h_splat_lo[i] >> 16)));
+            SEPPIA_TEST_EQ(h_splat_lo[i], 0x00000000u);
             SEPPIA_TEST_EQ(h_splat_hi[i], 0x3F803F80u);
         } else {
+            const uint16_t ref_pos_bf = seppia::e4m3_to_bf16_bits(static_cast<uint8_t>(b & 0x7Fu));
             SEPPIA_TEST_EQ(h_f16_sw_lo[i], static_cast<uint32_t>(ref_f16) | (0x3C00u << 16));
             SEPPIA_TEST_EQ(h_f16_sw_hi[i], 0x3C00u | (static_cast<uint32_t>(ref_f16) << 16));
             SEPPIA_TEST_EQ(h_bf_sw_lo[i], static_cast<uint32_t>(ref_bf) | (0x3F80u << 16));
@@ -145,8 +145,9 @@ void test_fp8x_exhaustive_hw_and_sw(const GpuContext& ctx) {
             SEPPIA_TEST_EQ(h_f16_hw_hi[i], h_f16_sw_hi[i]);
             SEPPIA_TEST_EQ(h_bf_hw_lo[i], h_bf_sw_lo[i]);
             SEPPIA_TEST_EQ(h_bf_hw_hi[i], h_bf_sw_hi[i]);
-            SEPPIA_TEST_EQ(h_splat_lo[i],
-                           static_cast<uint32_t>(ref_bf) | (static_cast<uint32_t>(ref_bf) << 16));
+            SEPPIA_TEST_EQ(
+                h_splat_lo[i],
+                static_cast<uint32_t>(ref_pos_bf) | (static_cast<uint32_t>(ref_pos_bf) << 16));
             SEPPIA_TEST_EQ(h_splat_hi[i], 0x3F803F80u);
         }
 

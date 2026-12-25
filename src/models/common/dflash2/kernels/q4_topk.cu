@@ -6,6 +6,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
+#include "kernels/common/numerics.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/common/topk.cuh"
@@ -58,9 +59,11 @@ quantize_x_q8_1_dflash2_kernel(const __nv_bfloat16* __restrict__ x, int m, int c
         pdl_ldg_dep_bf16(x + static_cast<std::size_t>(mi) * static_cast<std::size_t>(cols) +
                          static_cast<std::size_t>(b) * 32u + static_cast<std::size_t>(lane)));
     const float amax = warp_reduce_max(fabsf(xf));
-    const float d = amax * (1.0f / 127.0f);
-    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    const int32_t q = max(-127, min(127, __float2int_rn(xf * inv_d)));
+    float d = 0.0f;
+    float inv_d = 0.0f;
+    const bool valid = seppia::kernels::valid_quant_amax(amax);
+    seppia::kernels::quant_scale_pair(amax, 127.0f, d, inv_d);
+    const int32_t q = valid ? max(-127, min(127, __float2int_rn(xf * inv_d))) : 0;
     const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
     const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
     const uint32_t b2 = __shfl_xor_sync(0xFFFFFFFFu, b0, 2);
@@ -112,7 +115,7 @@ __device__ __forceinline__ void store_q4_block_paired(Q4BlockTile* __restrict__ 
         reinterpret_cast<uint8_t*>(dst_tiles + static_cast<std::size_t>(tile_idx) *
                                                    static_cast<std::size_t>(n_blks));
     const int paired_blks = n_blks & ~1;
-    const __half2 dh = __floats2half2_rn(d0, d1);
+    const __half2 dh = seppia::kernels::f32x2_to_f16x2_clamped(d0, d1);
     const uint32_t dh_bits = *reinterpret_cast<const uint32_t*>(&dh);
     if (blk < paired_blks) {
         auto* dst2 = reinterpret_cast<Q4BlockTile2K*>(row_bytes) + (blk >> 1);
@@ -134,16 +137,17 @@ __device__ __forceinline__ void quant_q4_lane_pair(const float (&v_lo)[4], const
     for (int j = 0; j < 4; ++j) amax = fmaxf(amax, fmaxf(fabsf(v_lo[j]), fabsf(v_hi[j])));
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
-    const float d = amax * (1.0f / 7.0f);
-    const float inv_d = (amax > 1e-12f) ? (7.0f / amax) : 0.0f;
+    const bool valid = isfinite(amax) && amax > 1e-12f;
+    const float d = valid ? (amax * (1.0f / 7.0f)) : 0.0f;
+    const float inv_d = valid ? (7.0f / amax) : 0.0f;
     d_out = d;
     uint32_t pack = 0u;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const uint32_t ql =
-            static_cast<uint32_t>(max(1, min(15, __float2int_rn(v_lo[j] * inv_d) + 8)));
+            static_cast<uint32_t>(valid ? max(1, min(15, __float2int_rn(v_lo[j] * inv_d) + 8)) : 8);
         const uint32_t qh =
-            static_cast<uint32_t>(max(1, min(15, __float2int_rn(v_hi[j] * inv_d) + 8)));
+            static_cast<uint32_t>(valid ? max(1, min(15, __float2int_rn(v_hi[j] * inv_d) + 8)) : 8);
         pack |= ((ql | (qh << 4)) << (j * 8));
     }
     q_pack = pack;

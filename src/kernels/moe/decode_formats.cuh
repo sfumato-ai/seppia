@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/common/fp8x.cuh"
+#include "kernels/common/numerics.cuh"
 #include "kernels/common/nvfp4_quant.cuh"
 #include "kernels/common/quant_decode.cuh"
 #include "kernels/common/s8tc_moe_layout.h"
@@ -197,13 +198,14 @@ __device__ __forceinline__ FastChunk<k_fmt> load_fast_chunk(const uint8_t* codes
 }
 
 __device__ __forceinline__ float e8m0_to_f32(uint8_t s) {
-    return seppia::ue8m0_to_f32(s);
+    return ue8m0_scale_f32(s);
 }
 
 __device__ __forceinline__ __nv_bfloat162 mxfp8_scale_bf16x2(uint8_t s) {
+    const uint8_t c = (s > 0xF6u) ? uint8_t{0xF6u} : s;
     const uint16_t bits = (s == 0xFFu)
-                              ? static_cast<uint16_t>(0x7FC0u)
-                              : (s ? static_cast<uint16_t>(static_cast<uint32_t>(s) << 7)
+                              ? static_cast<uint16_t>(0x0000u)
+                              : (c ? static_cast<uint16_t>(static_cast<uint32_t>(c) << 7)
                                    : static_cast<uint16_t>(0x0040u));
     return __bfloat162bfloat162(__ushort_as_bfloat16(bits));
 }

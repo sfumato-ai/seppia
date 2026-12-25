@@ -235,7 +235,7 @@ struct VecTraits<128> {
     template <class StateT, bool k_evict = true>
     __device__ __forceinline__ static void store_state(StateT* p, Vec v) {
         if constexpr (std::is_same_v<StateT, __half>) {
-            const uint2 u = make_uint2(pack_f16x2(v.x, v.y), pack_f16x2(v.z, v.w));
+            const uint2 u = make_uint2(clamped_f16x2(v.x, v.y), clamped_f16x2(v.z, v.w));
             if constexpr (k_evict) l2::store_u32x2_cs(p, u);
             else *reinterpret_cast<uint2*>(p) = u;
         } else {
@@ -286,7 +286,7 @@ struct VecTraits<64> {
     template <class StateT, bool k_evict = true>
     __device__ __forceinline__ static void store_state(StateT* p, Vec v) {
         if constexpr (std::is_same_v<StateT, __half>) {
-            const uint32_t u = pack_f16x2(v.x, v.y);
+            const uint32_t u = clamped_f16x2(v.x, v.y);
             if constexpr (k_evict) l2::store_u32_cs(p, u);
             else *reinterpret_cast<uint32_t*>(p) = u;
         } else {

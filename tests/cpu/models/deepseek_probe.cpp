@@ -22,6 +22,7 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -639,6 +640,53 @@ void test_gguf_nvfp4_scale_slot_routing() {
     SEPPIA_TEST_EQ(lm.experts_w3_factor, std::string("blk.0.ffn_up_exps.scale"));
 }
 
+void test_yarn_mscale_hf_and_gguf_parity() {
+    {
+        TempDir td("yarn_default");
+        nlohmann::json cfg = {
+            {"model_type", "deepseek_v41"},
+            {"rope_scaling", {{"type", "yarn"}, {"factor", 16.0}}},
+        };
+        write_file(td.path / "config.json", cfg.dump());
+        const auto det = models::detect_model(td.path);
+        SEPPIA_TEST_NEAR(det.config.yarn_mscale, 1.0f, 1e-6f);
+    }
+    {
+        TempDir td("yarn_mscale");
+        nlohmann::json cfg = {
+            {"model_type", "deepseek_v41"},
+            {"rope_scaling", {{"type", "yarn"}, {"factor", 16.0}, {"mscale", 1.0}}},
+        };
+        write_file(td.path / "config.json", cfg.dump());
+        const auto det = models::detect_model(td.path);
+        const float expected = 0.1f * std::log(16.0f) + 1.0f;
+        SEPPIA_TEST_NEAR(det.config.yarn_mscale, expected, 1e-5f);
+
+        test::TempDir gtmp("seppia_ds_yarn_gguf");
+        const fs::path gpath = gtmp.child("yarn.gguf");
+        test::GgufWriter w;
+        w.header(3, 1);
+        w.kv_str("general.architecture", "deepseek41");
+        w.kv_f32("deepseek41.rope.scaling.factor", 16.0f);
+        w.kv_f32("deepseek41.rope.scaling.yarn_log_multiplier", 0.1f);
+        w.emit_tensors();
+        w.write_to(gpath);
+        const auto gdet = models::detect_model(gpath);
+        SEPPIA_TEST_NEAR(gdet.config.yarn_mscale, det.config.yarn_mscale, 1e-5f);
+    }
+    {
+        TempDir td("yarn_mscale_all_dim");
+        nlohmann::json cfg = {
+            {"model_type", "deepseek_v41"},
+            {"rope_scaling",
+             {{"type", "yarn"}, {"factor", 16.0}, {"mscale", 1.0}, {"mscale_all_dim", 1.0}}},
+        };
+        write_file(td.path / "config.json", cfg.dump());
+        const auto det = models::detect_model(td.path);
+        SEPPIA_TEST_NEAR(det.config.yarn_mscale, 1.0f, 1e-6f);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -653,5 +701,6 @@ int main() {
     test_v41_schedule_gguf_aliases_quant_and_suffix_bounds();
     test_spilled_moe_split_fill_eligibility();
     test_gguf_nvfp4_scale_slot_routing();
+    test_yarn_mscale_hf_and_gguf_parity();
     return 0;
 }

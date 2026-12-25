@@ -657,10 +657,11 @@ moe_up_s8tc_persistent_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __re
                 if constexpr (k_emit_q8) {
                     (void)out_bf16;
                     const float amax = warp_reduce_max(fabsf(v));
-                    const float d = amax * (1.0f / 127.0f);
-                    const float inv_d = (amax >= 1e-30f) ? (127.0f / amax) : 0.0f;
-                    const int q =
-                        (amax >= 1e-30f) ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
+                    float d = 0.0f;
+                    float inv_d = 0.0f;
+                    const bool valid = valid_quant_amax(amax);
+                    quant_scale_pair(amax, 127.0f, d, inv_d);
+                    const int q = valid ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
                     const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
                     const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
                     const uint32_t b2 = __shfl_xor_sync(0xFFFFFFFFu, b0, 2);
@@ -813,9 +814,11 @@ moe_up_shared_s8tc_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __restri
         if (wid < m) {
             const float v = s_g[0][wid][lane];
             const float amax = warp_reduce_max(fabsf(v));
-            const float d = amax * (1.0f / 127.0f);
-            const float inv_d = (amax >= 1e-30f) ? (127.0f / amax) : 0.0f;
-            const int q = (amax >= 1e-30f) ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
+            float d = 0.0f;
+            float inv_d = 0.0f;
+            const bool valid = valid_quant_amax(amax);
+            quant_scale_pair(amax, 127.0f, d, inv_d);
+            const int q = valid ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
             const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
             const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
             const uint32_t b2 = __shfl_xor_sync(0xFFFFFFFFu, b0, 2);
@@ -966,9 +969,11 @@ moe_up_shared_s8tc_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __restri
             }
             const float v = round_bf16(swiglu_act<k_softcap>(g_val, u_val, swiglu_limit));
             const float amax = warp_reduce_max(fabsf(v));
-            const float d = amax * (1.0f / 127.0f);
-            const float inv_d = (amax >= 1e-30f) ? (127.0f / amax) : 0.0f;
-            const int q = (amax >= 1e-30f) ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
+            float d = 0.0f;
+            float inv_d = 0.0f;
+            const bool valid = valid_quant_amax(amax);
+            quant_scale_pair(amax, 127.0f, d, inv_d);
+            const int q = valid ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
             const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
             const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
             const uint32_t b2 = __shfl_xor_sync(0xFFFFFFFFu, b0, 2);

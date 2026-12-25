@@ -3,6 +3,7 @@
 #include "core/cuda_check.h"
 #include "core/check.h"
 #include "kernels/blas/blas.h"
+#include "kernels/common/numerics.cuh"
 #include "models/inkling2/kernels/draft/device.cuh"
 
 #include <algorithm>
@@ -472,14 +473,15 @@ __global__ void __launch_bounds__(256)
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
     }
 
-    const __half sh = __float2half_rn(amax / 7.0f);
+    const bool valid = valid_quant_amax(amax);
+    const __half sh = valid ? f32_to_f16_clamped(amax / 7.0f) : __float2half_rn(0.0f);
     const float scale = __half2float(sh);
-    const float inv_s = scale > 0.0f ? (1.0f / scale) : 0.0f;
+    const float inv_s = (valid && scale > 0.0f) ? (1.0f / scale) : 0.0f;
 
     uint32_t u[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const int q = min(7, max(-8, __float2int_rn(f[i] * inv_s)));
+        const int q = valid ? min(7, max(-8, __float2int_rn(f[i] * inv_s))) : 0;
         u[i] = static_cast<uint32_t>(q + 8);
     }
     const uint32_t word = u[0] | (u[2] << 4) | (u[4] << 8) | (u[6] << 12) | (u[1] << 16) |

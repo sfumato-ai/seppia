@@ -253,7 +253,7 @@ __global__ void dequant_mxfp8_kernel(const __nv_fp8_e4m3* __restrict__ codes,
     const int64_t within = b % blocks_per_expert;
     const int64_t e = experts[slot];
     const int64_t src = e * blocks_per_expert + within;
-    const float s = seppia::ue8m0_to_f32(scales[src]) * (factor != nullptr ? factor[e] : 1.0f);
+    const float s = ue8m0_scale_f32(scales[src]) * (factor != nullptr ? factor[e] : 1.0f);
     const auto* c = reinterpret_cast<const uint4*>(codes + src * 32);
     auto* dst = reinterpret_cast<uint4*>(out + (slot * blocks_per_expert + within) * 32);
 #pragma unroll
@@ -290,7 +290,7 @@ __global__ void dequant_mxfp4_col_g32_kernel(const uint8_t* __restrict__ codes,
         codes + (static_cast<std::size_t>(e) * static_cast<std::size_t>(n_groups) +
                  static_cast<std::size_t>(g)) *
                     group_bytes;
-    const float sc = seppia::ue8m0_to_f32_half(g_ptr[row]);
+    const float sc = ue8m0_scale_half_f32(g_ptr[row]);
     const uint8_t* const col_base = g_ptr + rows + j;
 
     alignas(16) uint16_t v[32];

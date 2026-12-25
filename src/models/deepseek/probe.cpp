@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -273,9 +274,26 @@ void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
         cfg.yarn_factor = json_float(*it, "factor", cfg.yarn_factor);
         cfg.yarn_beta_fast = json_float(*it, "beta_fast", cfg.yarn_beta_fast);
         cfg.yarn_beta_slow = json_float(*it, "beta_slow", cfg.yarn_beta_slow);
-        cfg.yarn_mscale = json_float(*it, "mscale", cfg.yarn_mscale);
         cfg.orig_max_pos =
             json_int(*it, "original_max_position_embeddings", cfg.orig_max_pos);
+        auto yarn_get_mscale = [](float scale, float mscale) noexcept {
+            return (scale <= 1.0f || mscale <= 0.0f)
+                       ? 1.0f
+                       : (0.1f * mscale * std::log(scale) + 1.0f);
+        };
+        if (it->contains("attn_factor")) {
+            cfg.yarn_mscale = json_float(*it, "attn_factor", cfg.yarn_mscale);
+        } else if (it->contains("mscale")) {
+            const float raw_mscale = json_float(*it, "mscale", 0.0f);
+            const float num = yarn_get_mscale(cfg.yarn_factor, raw_mscale);
+            if (it->contains("mscale_all_dim")) {
+                const float raw_all = json_float(*it, "mscale_all_dim", 0.0f);
+                const float den = yarn_get_mscale(cfg.yarn_factor, raw_all);
+                cfg.yarn_mscale = (den > 0.0f) ? (num / den) : num;
+            } else {
+                cfg.yarn_mscale = num;
+            }
+        }
     }
     cfg.yarn_rope_theta = json_float(text, "yarn_rope_theta",
                                      json_float(text, "rope_theta_long", cfg.yarn_rope_theta));
@@ -352,6 +370,13 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
     cfg.yarn_beta_fast = gguf_float(file, pfx, "rope.scaling.yarn_beta_fast", cfg.yarn_beta_fast);
     cfg.yarn_beta_slow = gguf_float(file, pfx, "rope.scaling.yarn_beta_slow", cfg.yarn_beta_slow);
     cfg.orig_max_pos = gguf_int(file, pfx, "rope.scaling.original_context_length", cfg.orig_max_pos);
+    if (const auto af = file.kv_f64(std::string(pfx) + "rope.scaling.attn_factor");
+        af.has_value() && *af > 0.0) {
+        cfg.yarn_mscale = static_cast<float>(*af);
+    } else if (const auto lm = file.kv_f64(std::string(pfx) + "rope.scaling.yarn_log_multiplier");
+               lm.has_value() && *lm > 0.0 && cfg.yarn_factor > 1.0f) {
+        cfg.yarn_mscale = static_cast<float>(1.0 + (*lm) * std::log(static_cast<double>(cfg.yarn_factor)));
+    }
     cfg.ple_ngram_size = gguf_int(file, pfx, "ple.ngram_size", cfg.ple_ngram_size);
     cfg.ple_heads_per_ngram = gguf_int(file, pfx, "ple.heads_per_ngram", cfg.ple_heads_per_ngram);
     const int ple_hdim =

@@ -4,6 +4,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/mma.cuh"
+#include "kernels/common/numerics.cuh"
 #include "models/common/vision/kernels/device.cuh"
 #include "models/common/vision/kernels.h"
 
@@ -181,11 +182,13 @@ layernorm_fp8_kernel(const float* __restrict__ x, const float* __restrict__ w,
     const float4 y = vc::layernorm_row4<k_hidden, k_row_threads>(x, w, b, k_ln_eps, smem_dd, off, c);
     const float local_max = fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w)));
     const float amax = vc::block_max_f32<k_row_warps>(local_max, smem_max);
-    const float scale = amax > 0.0f ? (amax / k_fp8_max) : 1.0f;
-    const float inv = amax > 0.0f ? (k_fp8_max / amax) : 0.0f;
+    float scale = 1.0f;
+    float inv = 0.0f;
+    const bool valid = valid_quant_amax(amax);
+    quant_scale_pair(amax, k_fp8_max, scale, inv, 1.0f);
     if (threadIdx.x == 0) out_scales[row] = scale;
     *reinterpret_cast<uint32_t*>(out_fp8 + off) =
-        fp8x::f32x4_to_e4m3x4(y.x * inv, y.y * inv, y.z * inv, y.w * inv);
+        valid ? fp8x::f32x4_to_e4m3x4(y.x * inv, y.y * inv, y.z * inv, y.w * inv) : 0u;
 }
 
 __global__ void __launch_bounds__(k_vec_threads)
@@ -213,8 +216,10 @@ quantize_bf16_to_fp8_kernel(const uint16_t* __restrict__ x_bf16, int cols,
             }
         }
         const float amax = vc::block_max_f32<k_vec_warps>(local_max, smem);
-        const float scale = amax > 0.0f ? (amax / k_fp8_max) : 1.0f;
-        const float inv = amax > 0.0f ? (k_fp8_max / amax) : 0.0f;
+        float scale = 1.0f;
+        float inv = 0.0f;
+        const bool valid = valid_quant_amax(amax);
+        quant_scale_pair(amax, k_fp8_max, scale, inv, 1.0f);
         if (threadIdx.x == 0) out_scales[row] = scale;
 #pragma unroll
         for (int i = 0; i < k_cache; ++i) {
@@ -222,7 +227,7 @@ quantize_bf16_to_fp8_kernel(const uint16_t* __restrict__ x_bf16, int cols,
             if (c < cols) {
                 const float4 y = cache[i];
                 *reinterpret_cast<uint32_t*>(out_fp8 + base + c) =
-                    fp8x::f32x4_to_e4m3x4(y.x * inv, y.y * inv, y.z * inv, y.w * inv);
+                    valid ? fp8x::f32x4_to_e4m3x4(y.x * inv, y.y * inv, y.z * inv, y.w * inv) : 0u;
             }
         }
         return;
@@ -236,10 +241,16 @@ quantize_bf16_to_fp8_kernel(const uint16_t* __restrict__ x_bf16, int cols,
                                            fmaxf(fabsf(p1.x), fabsf(p1.y))));
     }
     const float amax = vc::block_max_f32<k_vec_warps>(local_max, smem);
-    const float scale = amax > 0.0f ? (amax / k_fp8_max) : 1.0f;
-    const float inv = amax > 0.0f ? (k_fp8_max / amax) : 0.0f;
+    float scale = 1.0f;
+    float inv = 0.0f;
+    const bool valid = valid_quant_amax(amax);
+    quant_scale_pair(amax, k_fp8_max, scale, inv, 1.0f);
     if (threadIdx.x == 0) out_scales[row] = scale;
     for (int c = c0; c < cols; c += k_step) {
+        if (!valid) {
+            *reinterpret_cast<uint32_t*>(out_fp8 + base + c) = 0u;
+            continue;
+        }
         const uint2 raw = *reinterpret_cast<const uint2*>(x_bf16 + base + c);
         const float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
         const float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
@@ -624,14 +635,16 @@ bias_act_fp8_kernel(const float* __restrict__ x, const float* __restrict__ bias,
             }
         }
         const float amax = vc::block_max_f32<k_vec_warps>(local_max, smem);
-        const float scale = amax > 0.0f ? (amax / k_fp8_max) : 1.0f;
-        const float inv = amax > 0.0f ? (k_fp8_max / amax) : 0.0f;
+        float scale = 1.0f;
+        float inv = 0.0f;
+        const bool valid = valid_quant_amax(amax);
+        quant_scale_pair(amax, k_fp8_max, scale, inv, 1.0f);
         if (threadIdx.x == 0) out_scales[row] = scale;
 #pragma unroll
         for (int i = 0; i < k_cache; ++i) {
             const int c = c0 + i * k_step;
             if (c < cols) {
-                if (c >= valid_cols) {
+                if (c >= valid_cols || !valid) {
                     *reinterpret_cast<uint32_t*>(out_fp8 + base + c) = 0u;
                 } else {
                     const float4 y = cache[i];
@@ -650,11 +663,13 @@ bias_act_fp8_kernel(const float* __restrict__ x, const float* __restrict__ bias,
                                            fmaxf(fabsf(y.z), fabsf(y.w))));
     }
     const float amax = vc::block_max_f32<k_vec_warps>(local_max, smem);
-    const float scale = amax > 0.0f ? (amax / k_fp8_max) : 1.0f;
-    const float inv = amax > 0.0f ? (k_fp8_max / amax) : 0.0f;
+    float scale = 1.0f;
+    float inv = 0.0f;
+    const bool valid = valid_quant_amax(amax);
+    quant_scale_pair(amax, k_fp8_max, scale, inv, 1.0f);
     if (threadIdx.x == 0) out_scales[row] = scale;
     for (int c = c0; c < cols; c += k_step) {
-        if (c >= valid_cols) {
+        if (c >= valid_cols || !valid) {
             *reinterpret_cast<uint32_t*>(out_fp8 + base + c) = 0u;
             continue;
         }
@@ -734,11 +749,13 @@ residual_layernorm_kernel(const float* __restrict__ y, const float* __restrict__
         const float local_max =
             fmaxf(fmaxf(fabsf(ny.x), fabsf(ny.y)), fmaxf(fabsf(ny.z), fabsf(ny.w)));
         const float amax = vc::block_max_f32<k_row_warps>(local_max, smem_max);
-        const float scale = amax > 0.0f ? (amax / k_fp8_max) : 1.0f;
-        const float inv = amax > 0.0f ? (k_fp8_max / amax) : 0.0f;
+        float scale = 1.0f;
+        float inv = 0.0f;
+        const bool valid = valid_quant_amax(amax);
+        quant_scale_pair(amax, k_fp8_max, scale, inv, 1.0f);
         if (threadIdx.x == 0) out_scales[row] = scale;
         *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(out_norm) + off) =
-            fp8x::f32x4_to_e4m3x4(ny.x * inv, ny.y * inv, ny.z * inv, ny.w * inv);
+            valid ? fp8x::f32x4_to_e4m3x4(ny.x * inv, ny.y * inv, ny.z * inv, ny.w * inv) : 0u;
     } else {
         *reinterpret_cast<uint2*>(static_cast<uint16_t*>(out_norm) + off) =
             make_uint2(pack_bf16x2(ny.x, ny.y), pack_bf16x2(ny.z, ny.w));

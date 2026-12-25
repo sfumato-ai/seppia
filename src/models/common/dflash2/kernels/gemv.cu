@@ -6,6 +6,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
+#include "kernels/common/numerics.cuh"
 #include "kernels/common/pdl.cuh"
 
 #include <cuda_bf16.h>
@@ -97,13 +98,19 @@ quantize_int4_g128_kernel(const __nv_bfloat16* __restrict__ w_bf16, int rows, in
     const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
     const float local_max = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
     const float amax = warp_reduce_max(local_max);
-    const __half s_h = __float2half_rn(amax * (1.0f / 7.0f));
+    const bool valid = seppia::kernels::valid_quant_amax(amax);
+    const __half s_h = valid ? seppia::kernels::f32_to_f16_clamped(amax * (1.0f / 7.0f))
+                             : __float2half_rn(0.0f);
     const float s_q = __half2float(s_h);
-    const float inv_s = (s_q > 0.0f) ? (1.0f / s_q) : 0.0f;
-    const uint32_t q0 = static_cast<uint32_t>(max(0, min(15, __float2int_rn(f0.x * inv_s) + 8)));
-    const uint32_t q1 = static_cast<uint32_t>(max(0, min(15, __float2int_rn(f0.y * inv_s) + 8)));
-    const uint32_t q2 = static_cast<uint32_t>(max(0, min(15, __float2int_rn(f1.x * inv_s) + 8)));
-    const uint32_t q3 = static_cast<uint32_t>(max(0, min(15, __float2int_rn(f1.y * inv_s) + 8)));
+    const float inv_s = (valid && s_q > 0.0f) ? (1.0f / s_q) : 0.0f;
+    const uint32_t q0 =
+        static_cast<uint32_t>(valid ? max(0, min(15, __float2int_rn(f0.x * inv_s) + 8)) : 8);
+    const uint32_t q1 =
+        static_cast<uint32_t>(valid ? max(0, min(15, __float2int_rn(f0.y * inv_s) + 8)) : 8);
+    const uint32_t q2 =
+        static_cast<uint32_t>(valid ? max(0, min(15, __float2int_rn(f1.x * inv_s) + 8)) : 8);
+    const uint32_t q3 =
+        static_cast<uint32_t>(valid ? max(0, min(15, __float2int_rn(f1.y * inv_s) + 8)) : 8);
     const uint32_t lo16 = q0 | (q1 << 4) | (q2 << 8) | (q3 << 12);
     const uint32_t hi16 = __shfl_down_sync(0xFFFFFFFFu, lo16, 1);
     if ((lane & 1) == 0) {
@@ -141,13 +148,19 @@ quantize_int4_g32_kernel(const __nv_bfloat16* __restrict__ w_bf16, int rows, int
     for (int offset = 4; offset > 0; offset >>= 1) {
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, offset));
     }
-    const __half s_h = __float2half_rn(amax * (1.0f / 7.0f));
+    const bool valid = seppia::kernels::valid_quant_amax(amax);
+    const __half s_h = valid ? seppia::kernels::f32_to_f16_clamped(amax * (1.0f / 7.0f))
+                             : __float2half_rn(0.0f);
     const float s_q = __half2float(s_h);
-    const float inv_s = (s_q > 0.0f) ? (1.0f / s_q) : 0.0f;
-    const uint32_t q0 = static_cast<uint32_t>(max(0, min(15, __float2int_rn(f0.x * inv_s) + 8)));
-    const uint32_t q1 = static_cast<uint32_t>(max(0, min(15, __float2int_rn(f0.y * inv_s) + 8)));
-    const uint32_t q2 = static_cast<uint32_t>(max(0, min(15, __float2int_rn(f1.x * inv_s) + 8)));
-    const uint32_t q3 = static_cast<uint32_t>(max(0, min(15, __float2int_rn(f1.y * inv_s) + 8)));
+    const float inv_s = (valid && s_q > 0.0f) ? (1.0f / s_q) : 0.0f;
+    const uint32_t q0 =
+        static_cast<uint32_t>(valid ? max(0, min(15, __float2int_rn(f0.x * inv_s) + 8)) : 8);
+    const uint32_t q1 =
+        static_cast<uint32_t>(valid ? max(0, min(15, __float2int_rn(f0.y * inv_s) + 8)) : 8);
+    const uint32_t q2 =
+        static_cast<uint32_t>(valid ? max(0, min(15, __float2int_rn(f1.x * inv_s) + 8)) : 8);
+    const uint32_t q3 =
+        static_cast<uint32_t>(valid ? max(0, min(15, __float2int_rn(f1.y * inv_s) + 8)) : 8);
     const uint32_t lo16 = q0 | (q1 << 4) | (q2 << 8) | (q3 << 12);
     const uint32_t hi16 = __shfl_down_sync(0xFFFFFFFFu, lo16, 1);
     if ((sub & 1) == 0) {

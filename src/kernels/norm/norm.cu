@@ -5,6 +5,7 @@
 #include "core/math.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/dispatch.cuh"
+#include "kernels/common/numerics.cuh"
 #include "kernels/common/q8_quant.cuh"
 
 #include <cstdint>
@@ -21,7 +22,7 @@ template <class T>
 __device__ __forceinline__ T from_f32(float v) {
     if constexpr (std::is_same_v<T, float>) return v;
     else if constexpr (std::is_same_v<T, __nv_bfloat16>) return __float2bfloat16_rn(v);
-    else return __float2half_rn(v);
+    else return f32_to_f16_clamped(v);
 }
 
 template <class InT, class OutT, class WeightT, bool CenterMean>
@@ -44,19 +45,49 @@ row_norm_kernel(const InT* x, const WeightT* __restrict__ weight, const WeightT*
     }
 
     float ss = 0.0f;
+    float local_max = 0.0f;
     for (int c = static_cast<int>(threadIdx.x); c < cols; c += k_block_threads) {
-        const float d = to_f32(xr[c]) - mean;
+        const float xv = to_f32(xr[c]);
+        local_max = fmaxf(local_max, fabsf(xv));
+        const float d = xv - mean;
         ss = fmaf(d, d, ss);
     }
-    const float inv = rsqrtf(block_reduce_sum_256(ss, shared) / static_cast<float>(cols) + eps);
+    const float total_ss = block_reduce_sum_256(ss, shared);
+    float inv_m = 1.0f;
+    float mean_scaled = mean;
+    float inv = 0.0f;
+    if (isfinite(total_ss) && (!CenterMean || isfinite(mean))) {
+        inv = safe_inv_rms(total_ss / static_cast<float>(cols), eps);
+    } else {
+        const float amax = block_reduce_max_256(local_max, shared, 0.0f);
+        if (amax > 0.0f && isfinite(amax)) {
+            inv_m = 1.0f / amax;
+            if constexpr (CenterMean) {
+                float ssum = 0.0f;
+                for (int c = static_cast<int>(threadIdx.x); c < cols; c += k_block_threads) {
+                    ssum += to_f32(xr[c]) * inv_m;
+                }
+                mean_scaled = block_reduce_sum_256(ssum, shared) / static_cast<float>(cols);
+            } else {
+                mean_scaled = 0.0f;
+            }
+            float sss = 0.0f;
+            for (int c = static_cast<int>(threadIdx.x); c < cols; c += k_block_threads) {
+                const float ds = to_f32(xr[c]) * inv_m - mean_scaled;
+                sss = fmaf(ds, ds, sss);
+            }
+            const float total_sss = block_reduce_sum_256(sss, shared);
+            inv = safe_inv_rms(total_sss / static_cast<float>(cols), (eps * inv_m) * inv_m);
+        }
+    }
 
     for (int c = static_cast<int>(threadIdx.x); c < cols; c += k_block_threads) {
         const float w = weight ? to_f32(weight[c]) : 1.0f;
         if constexpr (CenterMean) {
             const float b = bias ? to_f32(bias[c]) : 0.0f;
-            yr[c] = from_f32<OutT>(fmaf((to_f32(xr[c]) - mean) * inv, w, b));
+            yr[c] = from_f32<OutT>(fmaf((to_f32(xr[c]) * inv_m - mean_scaled) * inv, w, b));
         } else {
-            yr[c] = from_f32<OutT>(to_f32(xr[c]) * inv * w);
+            yr[c] = from_f32<OutT>((to_f32(xr[c]) * inv_m) * inv * w);
         }
     }
 }

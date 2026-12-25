@@ -5,6 +5,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
+#include "kernels/common/numerics.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/common/topk.cuh"
@@ -55,9 +56,11 @@ quantize_x_q8_1_topk_kernel(const __nv_bfloat16* __restrict__ x, int m, int cols
         pdl_ldg_dep_bf16(x + static_cast<std::size_t>(mi) * static_cast<std::size_t>(cols) +
                          static_cast<std::size_t>(b) * 32u + static_cast<std::size_t>(lane)));
     const float amax = warp_reduce_max(fabsf(xf));
-    const float d = amax * (1.0f / 127.0f);
-    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    const int32_t q = max(-127, min(127, __float2int_rn(xf * inv_d)));
+    float d = 0.0f;
+    float inv_d = 0.0f;
+    const bool valid = valid_quant_amax(amax);
+    quant_scale_pair(amax, 127.0f, d, inv_d);
+    const int32_t q = valid ? max(-127, min(127, __float2int_rn(xf * inv_d))) : 0;
     const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
     const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
     const uint32_t b2 = __shfl_xor_sync(0xFFFFFFFFu, b0, 2);

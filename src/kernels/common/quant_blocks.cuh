@@ -224,6 +224,7 @@ SEPPIA_HD float bits_to_f32(uint32_t bits) {
 }
 
 SEPPIA_HD float quant_f16_to_f32(uint16_t bits) {
+    if ((bits & 0x7C00u) == 0x7C00u) return 0.0f;
 #ifdef __CUDA_ARCH__
     return __half2float(__ushort_as_half(bits));
 #else
@@ -235,13 +236,13 @@ SEPPIA_HD float quant_f16_to_f32(uint16_t bits) {
         const float v = static_cast<float>(mant) * (1.0f / 16777216.0f);
         return sign ? -v : v;
     }
-    if (exp == 31) return bits_to_f32(sign | 0x7F800000u | (mant << 13));
     return bits_to_f32(sign | ((exp + 112u) << 23) | (mant << 13));
 #endif
 }
 
 SEPPIA_HD float quant_e8m0_to_f32_half(uint8_t bits) {
-    return seppia::ue8m0_to_f32_half(bits);
+    if (bits == 0xFFu) return 0.0f;
+    return seppia::ue8m0_to_f32_half(bits > 0xFCu ? uint8_t{0xFCu} : bits);
 }
 
 SEPPIA_HD int8_t iq4nl_value(uint8_t idx) {

@@ -1,6 +1,7 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "kernels/common/format_predicates.h"
+#include "kernels/common/numerics.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/moe/wgemm_q8_formats.cuh"
 
@@ -68,13 +69,15 @@ quantize_q8_kernel(const uint16_t* __restrict__ x, int64_t total_blocks, int8_t*
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
 
-    const float d = amax * (1.0f / 127.0f);
-    const float inv_d = (amax >= 1e-30f) ? (127.0f / amax) : 0.0f;
+    float d = 0.0f;
+    float inv_d = 0.0f;
+    const bool valid = valid_quant_amax(amax);
+    quant_scale_pair(amax, 127.0f, d, inv_d);
 
     int q[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        q[i] = min(127, max(-127, __float2int_rn(f[i] * inv_d)));
+        q[i] = valid ? min(127, max(-127, __float2int_rn(f[i] * inv_d))) : 0;
     }
     int sum_q = q[0] + q[1] + q[2] + q[3] + q[4] + q[5] + q[6] + q[7];
     sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, 2);

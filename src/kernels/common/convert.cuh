@@ -116,13 +116,13 @@ __device__ __forceinline__ void load_f16x4(const __half* p, float (&v)[4]) {
     v[3] = b.y;
 }
 
-__device__ __forceinline__ void store_f16x4(__half* p, const float (&v)[4]) {
-    *reinterpret_cast<uint2*>(p) = make_uint2(pack_f16x2(v[0], v[1]), pack_f16x2(v[2], v[3]));
-}
-
 __device__ __forceinline__ uint32_t clamped_f16x2(float lo, float hi) {
     return pack_f16x2(fminf(fmaxf(lo, -65504.0f), 65504.0f),
                       fminf(fmaxf(hi, -65504.0f), 65504.0f));
+}
+
+__device__ __forceinline__ void store_f16x4(__half* p, const float (&v)[4]) {
+    *reinterpret_cast<uint2*>(p) = make_uint2(clamped_f16x2(v[0], v[1]), clamped_f16x2(v[2], v[3]));
 }
 
 __device__ __forceinline__ uint32_t bf16x2_to_f16x2(uint32_t u) {
