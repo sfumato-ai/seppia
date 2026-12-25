@@ -89,7 +89,9 @@ __device__ __forceinline__ double rope_base_inv_freq_f64(int pair,
     p = fma(p, u, 0.5);
     p = fma(p, u, 1.0);
     p = fma(p, u, 1.0);
-    const long long bits = __double_as_longlong(p) + (static_cast<long long>(k_clamped) << 52);
+    const long long bits = static_cast<long long>(
+        static_cast<uint64_t>(__double_as_longlong(p)) +
+        (static_cast<uint64_t>(static_cast<std::int64_t>(k_clamped)) << 52));
     return __longlong_as_double(bits);
 }
 

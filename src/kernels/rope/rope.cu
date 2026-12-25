@@ -67,7 +67,8 @@ __device__ __forceinline__ std::int64_t token_pos(int token, std::int64_t pos_of
                     : (positions[0] + token)) +
                pos_offset;
     }
-    return pos_offset + static_cast<std::int64_t>(token) * pos_stride;
+    const std::int64_t step = (pos_stride != 0) ? static_cast<std::int64_t>(pos_stride) : 1;
+    return pos_offset + static_cast<std::int64_t>(token) * step;
 }
 
 __global__ void __launch_bounds__(k_block_threads)

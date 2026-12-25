@@ -170,6 +170,19 @@ void test_rope_yarn_and_pos_stride(const GpuContext& ctx) {
     ctx.sync();
     SEPPIA_TEST_CHECK(d_null_s.download() == d_ref_s.download());
 
+    DeviceArray<uint16_t> d_null_s0(h_multi);
+    DeviceArray<uint16_t> d_null_s1(h_multi);
+    rope::Args a_s0 = a_ns;
+    a_s0.q = reinterpret_cast<__nv_bfloat16*>(d_null_s0.get());
+    a_s0.pos_stride = 0;
+    rope::Args a_s1 = a_ns;
+    a_s1.q = reinterpret_cast<__nv_bfloat16*>(d_null_s1.get());
+    a_s1.pos_stride = 1;
+    rope::apply_neox(a_s0, ctx.stream.get());
+    rope::apply_neox(a_s1, ctx.stream.get());
+    ctx.sync();
+    SEPPIA_TEST_CHECK(d_null_s0.download() == d_null_s1.download());
+
     constexpr int k_cr = 4;
     constexpr int k_qsa_hd = 128;
     constexpr int k_qsa_rot = 64;
