@@ -70,8 +70,18 @@ gqa_prefill_sparse_grouped_tc_kernel(
         const int qg_pro = static_cast<int>(blockIdx.z);
         const int gqa_pro = q_heads / kv_heads;
         if (tid == 0) {
+            const int p0_init = (pos_dev != nullptr) ? static_cast<int>(*pos_dev) : pos0;
+            const int kvl_init = (pos_dev != nullptr) ? (p0_init + total_tokens) : kv_len;
+            const int cr_mask_init = compress_ratio - 1;
+            const int min_tail_init = min(p0_init + qi_base + 1, kvl_init) & ~cr_mask_init;
+            const int max_kv_end_init = min(p0_init + qi_base + n_q, kvl_init);
             s_bkt[9] = static_cast<uint32_t>(gqa_pro);
             s_bkt[10] = static_cast<uint32_t>(g_pro * gqa_pro);
+            s_bkt[11] = static_cast<uint32_t>(p0_init);
+            s_bkt[12] = static_cast<uint32_t>(kvl_init);
+            s_bkt[13] = static_cast<uint32_t>(min_tail_init);
+            s_bkt[14] = static_cast<uint32_t>(max_kv_end_init);
+            s_bkt[15] = static_cast<uint32_t>((max_kv_end_init - min_tail_init + 15) >> 4);
         }
         uint16_t* const s_q_stage = s_k;
         for (int r = 0; r < 8; ++r) {
@@ -108,10 +118,6 @@ gqa_prefill_sparse_grouped_tc_kernel(
     }
     __syncthreads();
 
-    const int p0 = (pos_dev != nullptr) ? static_cast<int>(*pos_dev) : pos0;
-    const int kvl = (pos_dev != nullptr) ? (p0 + total_tokens) : kv_len;
-    const int boundary = Tag::k_is_seal ? kv::seal_boundary(kvl) : 0;
-
     float o[k_gqa_d / 16][4];
 #pragma unroll
     for (int dt = 0; dt < k_gqa_d / 16; ++dt) o[dt][0] = o[dt][1] = o[dt][2] = o[dt][3] = 0.0f;
@@ -123,11 +129,6 @@ gqa_prefill_sparse_grouped_tc_kernel(
     const int cr_shift = __ffs(compress_ratio) - 1;
     const int cr_mask = compress_ratio - 1;
     const int blocks_per_tile = 16 >> cr_shift;
-
-    const int min_kv_end = min(p0 + qi_base + 1, kvl);
-    const int min_tail = min_kv_end & ~cr_mask;
-    const int max_kv_end = min(p0 + qi_base + n_q, kvl);
-    const int n_tail_tiles = (max_kv_end - min_tail + 15) >> 4;
 
     const int ka_row = lane & 15;
     const int ka_c_lo = lane >> 4;
@@ -222,18 +223,23 @@ gqa_prefill_sparse_grouped_tc_kernel(
         __syncthreads();
 
         const int n_u_tiles = (n_unique + blocks_per_tile - 1) / blocks_per_tile;
-        const int total_tiles = n_u_tiles + (is_last_chunk ? n_tail_tiles : 0);
+        const int total_tiles = n_u_tiles + (is_last_chunk ? static_cast<int>(s_bkt[15]) : 0);
 
         auto resolve_row = [&](int tile, int row, uint32_t& qm) -> int {
-            const int tok = resolve_grouped_tok(tile, row, n_u_tiles, n_unique, blocks_per_tile,
-                                                cr_shift, cr_mask, min_tail, max_kv_end, p0,
-                                                qi_base, n_q, kvl, u_list, qm, tail_tok_bias);
+            const int tok = resolve_grouped_tok(
+                tile, row, n_u_tiles, n_unique, blocks_per_tile, cr_shift, cr_mask,
+                static_cast<int>(s_bkt[13]), static_cast<int>(s_bkt[14]),
+                static_cast<int>(s_bkt[11]), qi_base, n_q, static_cast<int>(s_bkt[12]), u_list, qm,
+                tail_tok_bias);
             if constexpr (HasResTable) {
-                if (tok >= 0 && gqa_map_tok_res<true>(block_table, max_pages, res_table,
-                                                      res_table_pages, tok) < 0) {
+                if (tok < 0) return -1;
+                const int ptok = gqa_map_tok_res<true>(block_table, max_pages, res_table,
+                                                       res_table_pages, tok);
+                if (ptok < 0) {
                     qm = 0u;
                     return -1;
                 }
+                return ptok;
             }
             return tok;
         };
@@ -300,10 +306,9 @@ gqa_prefill_sparse_grouped_tc_kernel(
                 for (int r = 0; r < 4; ++r) {
                     uint32_t qm_dummy = 0u;
                     const int tok = resolve_row(tile, row_base + r, qm_dummy);
-                    const int ptok = tok >= 0 ? gqa_map_tok_res<HasResTable>(
-                                                    block_table, max_pages, res_table, res_table_pages,
-                                                    tok)
-                                              : -1;
+                    const int ptok =
+                        HasResTable ? tok
+                                    : (tok >= 0 ? gqa_map_tok(block_table, max_pages, tok) : -1);
                     const int bytes = ptok >= 0 ? 16 : 0;
                     const int t_safe = ptok >= 0 ? ptok : 0;
                     const uint16_t* const src =
@@ -366,26 +371,22 @@ gqa_prefill_sparse_grouped_tc_kernel(
                 sc0 = 0.0f;
                 sc1 = 0.0f;
                 if (tok0 >= 0) {
-                    const int p0_tok = gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
-                                                                    res_table_pages, tok0);
-                    if (!HasResTable || p0_tok >= 0) {
-                        const std::size_t tok_h =
-                            static_cast<std::size_t>(p0_tok) * cache_kv_heads + cache_g;
-                        raw0 = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
-                        const float2 s2 = __ldg(a_ptr + tok_h);
-                        sc0 = is_v ? s2.y : s2.x;
-                    }
+                    const int p0_tok =
+                        HasResTable ? tok0 : gqa_map_tok(block_table, max_pages, tok0);
+                    const std::size_t tok_h =
+                        static_cast<std::size_t>(p0_tok) * cache_kv_heads + cache_g;
+                    raw0 = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
+                    const float2 s2 = __ldg(a_ptr + tok_h);
+                    sc0 = is_v ? s2.y : s2.x;
                 }
                 if (tok1 >= 0) {
-                    const int p1_tok = gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
-                                                                    res_table_pages, tok1);
-                    if (!HasResTable || p1_tok >= 0) {
-                        const std::size_t tok_h =
-                            static_cast<std::size_t>(p1_tok) * cache_kv_heads + cache_g;
-                        raw1 = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
-                        const float2 s2 = __ldg(a_ptr + tok_h);
-                        sc1 = is_v ? s2.y : s2.x;
-                    }
+                    const int p1_tok =
+                        HasResTable ? tok1 : gqa_map_tok(block_table, max_pages, tok1);
+                    const std::size_t tok_h =
+                        static_cast<std::size_t>(p1_tok) * cache_kv_heads + cache_g;
+                    raw1 = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
+                    const float2 s2 = __ldg(a_ptr + tok_h);
+                    sc1 = is_v ? s2.y : s2.x;
                 }
             };
             auto store_fp8_pair = [&](uint16_t* dst, const uint4& r0, const uint4& r1, float sc0,
@@ -447,24 +448,20 @@ gqa_prefill_sparse_grouped_tc_kernel(
                 sc0 = 0u;
                 sc1 = 0u;
                 if (tok0 >= 0) {
-                    const int p0_tok = gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
-                                                                    res_table_pages, tok0);
-                    if (!HasResTable || p0_tok >= 0) {
-                        const std::size_t tok_h =
-                            static_cast<std::size_t>(p0_tok) * cache_kv_heads + cache_g;
-                        raw0 = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
-                        sc0 = __ldg(a_ptr + tok_h * (2 * k_gqa_i8_groups) + kv_off + (c >> 1));
-                    }
+                    const int p0_tok =
+                        HasResTable ? tok0 : gqa_map_tok(block_table, max_pages, tok0);
+                    const std::size_t tok_h =
+                        static_cast<std::size_t>(p0_tok) * cache_kv_heads + cache_g;
+                    raw0 = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
+                    sc0 = __ldg(a_ptr + tok_h * (2 * k_gqa_i8_groups) + kv_off + (c >> 1));
                 }
                 if (tok1 >= 0) {
-                    const int p1_tok = gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
-                                                                    res_table_pages, tok1);
-                    if (!HasResTable || p1_tok >= 0) {
-                        const std::size_t tok_h =
-                            static_cast<std::size_t>(p1_tok) * cache_kv_heads + cache_g;
-                        raw1 = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
-                        sc1 = __ldg(a_ptr + tok_h * (2 * k_gqa_i8_groups) + kv_off + (c >> 1));
-                    }
+                    const int p1_tok =
+                        HasResTable ? tok1 : gqa_map_tok(block_table, max_pages, tok1);
+                    const std::size_t tok_h =
+                        static_cast<std::size_t>(p1_tok) * cache_kv_heads + cache_g;
+                    raw1 = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
+                    sc1 = __ldg(a_ptr + tok_h * (2 * k_gqa_i8_groups) + kv_off + (c >> 1));
                 }
             };
             auto store_i8_pair = [&](uint16_t* dst, const uint4& r0, const uint4& r1, uint16_t sc0,
@@ -508,6 +505,7 @@ gqa_prefill_sparse_grouped_tc_kernel(
                 if (has_next) store_i8_pair(s_k, rk0, rk1, sk0, sk1);
             }
         } else {
+            const int boundary = kv::seal_boundary(static_cast<int>(s_bkt[12]));
             auto* const s_v = s_buf_base + 16 * k_gqa_d;
             if (total_tiles > 0) {
                 stage_grouped_seal_tile<Tag, false>(s_k, k_cache, aux_cache, k_sink, k_win,
@@ -989,11 +987,14 @@ gqa_prefill_sparse_grouped_u8_tc_kernel(
                                                    cr_shift, cr_mask, min_tail, max_kv_end, pos0,
                                                    qi_base, n_q, kv_len, u_list, qm, tail_tok_bias);
             if constexpr (HasResTable) {
-                if (tok >= 0 && gqa_map_tok_res<true>(block_table, max_pages, res_table,
-                                                      res_table_pages, tok) < 0) {
+                if (tok < 0) return -1;
+                const int ptok = gqa_map_tok_res<true>(block_table, max_pages, res_table,
+                                                       res_table_pages, tok);
+                if (ptok < 0) {
                     qm = 0u;
                     return -1;
                 }
+                return ptok;
             }
             return tok;
         };
@@ -1129,10 +1130,9 @@ gqa_prefill_sparse_grouped_u8_tc_kernel(
                 for (int r = 0; r < 8; ++r) {
                     uint32_t qm_dummy = 0u;
                     const int tok = resolve_row(tile, row_base + r, qm_dummy);
-                    const int ptok = tok >= 0 ? gqa_map_tok_res<HasResTable>(
-                                                    block_table, max_pages, res_table, res_table_pages,
-                                                    tok)
-                                              : -1;
+                    const int ptok =
+                        HasResTable ? tok
+                                    : (tok >= 0 ? gqa_map_tok(block_table, max_pages, tok) : -1);
                     const int bytes = ptok >= 0 ? 16 : 0;
                     const int t_safe = ptok >= 0 ? ptok : 0;
                     const uint16_t* const src =
@@ -1182,19 +1182,14 @@ gqa_prefill_sparse_grouped_u8_tc_kernel(
                     uint32_t qm_dummy = 0u;
                     const int tok = resolve_row(tile, r0 + p * 16, qm_dummy);
                     if (tok >= 0) {
-                        const int ptok = gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
-                                                                      res_table_pages, tok);
-                        if (!HasResTable || ptok >= 0) {
-                            const std::size_t tok_h =
-                                static_cast<std::size_t>(ptok) * cache_kv_heads + cache_g;
-                            raw[p] =
-                                __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
-                            const float2 s2 = __ldg(a_ptr + tok_h);
-                            sc[p] = is_v ? s2.y : s2.x;
-                        } else {
-                            raw[p] = make_uint4(0u, 0u, 0u, 0u);
-                            sc[p] = 0.0f;
-                        }
+                        const int ptok =
+                            HasResTable ? tok : gqa_map_tok(block_table, max_pages, tok);
+                        const std::size_t tok_h =
+                            static_cast<std::size_t>(ptok) * cache_kv_heads + cache_g;
+                        raw[p] =
+                            __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
+                        const float2 s2 = __ldg(a_ptr + tok_h);
+                        sc[p] = is_v ? s2.y : s2.x;
                     } else {
                         raw[p] = make_uint4(0u, 0u, 0u, 0u);
                         sc[p] = 0.0f;
@@ -1258,18 +1253,13 @@ gqa_prefill_sparse_grouped_u8_tc_kernel(
                     uint32_t qm_dummy = 0u;
                     const int tok = resolve_row(tile, r0 + p * 16, qm_dummy);
                     if (tok >= 0) {
-                        const int ptok = gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
-                                                                      res_table_pages, tok);
-                        if (!HasResTable || ptok >= 0) {
-                            const std::size_t tok_h =
-                                static_cast<std::size_t>(ptok) * cache_kv_heads + cache_g;
-                            raw[p] =
-                                __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
-                            sc[p] = __ldg(a_ptr + tok_h * (2 * k_gqa_i8_groups) + kv_off + (c >> 1));
-                        } else {
-                            raw[p] = make_uint4(0u, 0u, 0u, 0u);
-                            sc[p] = 0u;
-                        }
+                        const int ptok =
+                            HasResTable ? tok : gqa_map_tok(block_table, max_pages, tok);
+                        const std::size_t tok_h =
+                            static_cast<std::size_t>(ptok) * cache_kv_heads + cache_g;
+                        raw[p] =
+                            __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
+                        sc[p] = __ldg(a_ptr + tok_h * (2 * k_gqa_i8_groups) + kv_off + (c >> 1));
                     } else {
                         raw[p] = make_uint4(0u, 0u, 0u, 0u);
                         sc[p] = 0u;

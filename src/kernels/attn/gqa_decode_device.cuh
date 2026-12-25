@@ -534,11 +534,12 @@ __device__ __forceinline__ int gqa_coop_eff_splits(int splits, int ctx_len, int6
     return (splits <= 1 || n_tiles <= 1) ? 1 : min(splits, n_tiles);
 }
 
-template <class Tag, bool IsV, int HeadDim = k_gqa_head_dim>
+template <class Tag, bool IsV, int HeadDim = k_gqa_head_dim, bool HasResTable = false>
 __device__ __forceinline__ void issue_tc_dense_kv_async(
     uint16_t* dst, const void* __restrict__ cache, const void* __restrict__ win, int kv_heads,
     int g, int t0, int s_hi, int tid, const int32_t* __restrict__ block_table = nullptr,
-    int max_pages = 0, bool ring_mode = false, int64_t p0 = 0, int window = 0) {
+    int max_pages = 0, bool ring_mode = false, int64_t p0 = 0, int window = 0,
+    const int32_t* __restrict__ res_table = nullptr, int res_table_pages = 0) {
     constexpr int k_dch = HeadDim / 8;
     constexpr int k_d16 = HeadDim / 16;
     if constexpr (Tag::k_kind == GqaKvKind::bf16) {
@@ -552,13 +553,17 @@ __device__ __forceinline__ void issue_tc_dense_kv_async(
             const int row = id / k_dch;
             const int c = id % k_dch;
             const int tok = t0 + row;
-            const bool valid = (tok >= 0 && tok < s_hi);
+            bool valid = (tok >= 0 && tok < s_hi);
             const bool from_ov = valid && (ov_ptr != nullptr && tok >= p0_i);
-            const int ptok =
-                !valid ? 0
-                       : (from_ov ? (tok - p0_i)
-                                  : (ring_mode ? (tok % window)
-                                               : gqa_map_tok(block_table, max_pages, tok)));
+            int ptok = 0;
+            if (valid) {
+                ptok = from_ov ? (tok - p0_i)
+                               : (ring_mode ? (tok % window)
+                                            : gqa_map_tok_res<HasResTable>(block_table, max_pages,
+                                                                           res_table,
+                                                                           res_table_pages, tok));
+                if (HasResTable && !from_ov && !ring_mode && ptok < 0) valid = false;
+            }
             const uint16_t* const src =
                 valid ? ((from_ov ? ov_ptr : ptr) +
                          (static_cast<std::size_t>(ptok) * kv_heads + g) * HeadDim + c * 8)
@@ -575,22 +580,28 @@ __device__ __forceinline__ void issue_tc_dense_kv_async(
             const int row = tid / k_d16;
             const int c = tid % k_d16;
             const int tok = t0 + row;
-            const bool valid = (tok >= 0 && tok < s_hi);
+            bool valid = (tok >= 0 && tok < s_hi);
             const uint8_t* src = ptr;
             if (valid) {
-                const int ptok = gqa_map_tok(block_table, max_pages, tok);
-                const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
-                src = ptr + tok_h * HeadDim + c * 16;
+                const int ptok = gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                              res_table_pages, tok);
+                if (!HasResTable || ptok >= 0) {
+                    const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
+                    src = ptr + tok_h * HeadDim + c * 16;
+                } else {
+                    valid = false;
+                }
             }
             cp_async16(reinterpret_cast<uint8_t*>(dst) + tid * 16, src, valid ? 16 : 0);
         }
     }
 }
 
-template <class Tag, bool IsV, int HeadDim = k_gqa_head_dim>
+template <class Tag, bool IsV, int HeadDim = k_gqa_head_dim, bool HasResTable = false>
 __device__ __forceinline__ void unpack_tc_dense_kv_smem(
     uint16_t* dst, const void* __restrict__ aux_cache, int kv_heads, int g, int t0, int s_hi,
-    int tid, const int32_t* __restrict__ block_table = nullptr, int max_pages = 0) {
+    int tid, const int32_t* __restrict__ block_table = nullptr, int max_pages = 0,
+    const int32_t* __restrict__ res_table = nullptr, int res_table_pages = 0) {
     constexpr int k_d16 = HeadDim / 16;
     constexpr int k_i8_grps = HeadDim / k_gqa_i8_group;
     if constexpr (Tag::k_kind == GqaKvKind::fp8) {
@@ -604,10 +615,13 @@ __device__ __forceinline__ void unpack_tc_dense_kv_smem(
             raw = *(reinterpret_cast<const uint4*>(dst) + tid);
             const int tok = t0 + row;
             if (tok >= 0 && tok < s_hi) {
-                const int ptok = gqa_map_tok(block_table, max_pages, tok);
-                const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
-                const float2 s2 = __ldg(a_ptr + tok_h);
-                sc = IsV ? s2.y : s2.x;
+                const int ptok = gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                              res_table_pages, tok);
+                if (!HasResTable || ptok >= 0) {
+                    const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
+                    const float2 s2 = __ldg(a_ptr + tok_h);
+                    sc = IsV ? s2.y : s2.x;
+                }
             }
         }
         __syncthreads();
@@ -623,9 +637,12 @@ __device__ __forceinline__ void unpack_tc_dense_kv_smem(
             raw = *(reinterpret_cast<const uint4*>(dst) + tid);
             const int tok = t0 + row;
             if (tok >= 0 && tok < s_hi) {
-                const int ptok = gqa_map_tok(block_table, max_pages, tok);
-                const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
-                sc = __ldg(a_ptr + tok_h * (2 * k_i8_grps) + (IsV ? k_i8_grps : 0) + (c >> 1));
+                const int ptok = gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                              res_table_pages, tok);
+                if (!HasResTable || ptok >= 0) {
+                    const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
+                    sc = __ldg(a_ptr + tok_h * (2 * k_i8_grps) + (IsV ? k_i8_grps : 0) + (c >> 1));
+                }
             }
         }
         __syncthreads();
@@ -640,6 +657,8 @@ __device__ __forceinline__ void unpack_tc_dense_kv_smem(
         (void)tid;
         (void)block_table;
         (void)max_pages;
+        (void)res_table;
+        (void)res_table_pages;
     }
 }
 

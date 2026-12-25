@@ -457,7 +457,7 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
     }
 }
 
-template <class Tag, int HeadDim>
+template <class Tag, int HeadDim, bool HasResTable = false>
 __global__ void __launch_bounds__(k_dm_nt, 2)
 gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate,
                              int gate_head_stride, int gate_row_stride,
@@ -468,7 +468,8 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
                              int splits, int64_t pos0_val, const int64_t* __restrict__ pos_dev,
                              float scale_log2e, const uint64_t* __restrict__ tree_attn_mask,
                              const int32_t* __restrict__ block_table,
-                             int max_pages, int window, float* __restrict__ partials,
+                             int max_pages, int window, const int32_t* __restrict__ res_table,
+                             int res_table_pages, float* __restrict__ partials,
                              uint16_t* __restrict__ out) {
     using S = GqaTcDenseMSmem<Tag::k_is_seal, HeadDim>;
     extern __shared__ __align__(128) char smc[];
@@ -554,23 +555,29 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
 
     if constexpr (!Tag::k_is_seal) {
         if (s_lo < s_hi) {
-            issue_tc_dense_kv_async<Tag, false, HeadDim>(s_k, k_cache, k_win, kv_heads, g, s_lo,
-                                                         s_hi, tid, block_table, max_pages,
-                                                         ring_mode, p0, window);
+            issue_tc_dense_kv_async<Tag, false, HeadDim, HasResTable>(
+                s_k, k_cache, k_win, kv_heads, g, s_lo, s_hi, tid, block_table, max_pages,
+                ring_mode, p0, window, res_table, res_table_pages);
             cp_async_commit();
         }
 #pragma unroll 1
         for (int t0 = s_lo; t0 < s_hi; t0 += k_dm_tile) {
-            issue_tc_dense_kv_async<Tag, true, HeadDim>(s_v, v_cache, v_win, kv_heads, g, t0, s_hi,
-                                                        tid, block_table, max_pages, ring_mode, p0,
-                                                        window);
+            issue_tc_dense_kv_async<Tag, true, HeadDim, HasResTable>(
+                s_v, v_cache, v_win, kv_heads, g, t0, s_hi, tid, block_table, max_pages, ring_mode,
+                p0, window, res_table, res_table_pages);
             cp_async_commit();
             cp_async_wait<1>();
-            unpack_tc_dense_kv_smem<Tag, false, HeadDim>(s_k, aux_cache, kv_heads, g, t0, s_hi, tid,
-                                                         block_table, max_pages);
+            unpack_tc_dense_kv_smem<Tag, false, HeadDim, HasResTable>(
+                s_k, aux_cache, kv_heads, g, t0, s_hi, tid, block_table, max_pages, res_table,
+                res_table_pages);
             __syncthreads();
 
-            const bool active_tile = (mi < m && t0 < my_lim && (t0 + k_dm_tile) > my_k_lo);
+            const bool page_res =
+                !HasResTable ||
+                gqa_map_page_res<true>(block_table, max_pages, res_table, res_table_pages,
+                                       t0 >> 4) >= 0;
+            const bool active_tile =
+                page_res && (mi < m && t0 < my_lim && (t0 + k_dm_tile) > my_k_lo);
             uint32_t pb0 = 0u;
             uint32_t pb1 = 0u;
             if (active_tile) {
@@ -592,16 +599,17 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
             __syncthreads();
 
             if (t0 + k_dm_tile < s_hi) {
-                issue_tc_dense_kv_async<Tag, false, HeadDim>(s_k, k_cache, k_win, kv_heads, g,
-                                                             t0 + k_dm_tile, s_hi, tid, block_table,
-                                                             max_pages, ring_mode, p0, window);
+                issue_tc_dense_kv_async<Tag, false, HeadDim, HasResTable>(
+                    s_k, k_cache, k_win, kv_heads, g, t0 + k_dm_tile, s_hi, tid, block_table,
+                    max_pages, ring_mode, p0, window, res_table, res_table_pages);
                 cp_async_commit();
                 cp_async_wait<1>();
             } else {
                 cp_async_wait<0>();
             }
-            unpack_tc_dense_kv_smem<Tag, true, HeadDim>(s_v, aux_cache, kv_heads, g, t0, s_hi, tid,
-                                                        block_table, max_pages);
+            unpack_tc_dense_kv_smem<Tag, true, HeadDim, HasResTable>(
+                s_v, aux_cache, kv_heads, g, t0, s_hi, tid, block_table, max_pages, res_table,
+                res_table_pages);
             __syncthreads();
 
             if (active_tile) {
@@ -712,14 +720,30 @@ void run_gqa_decode_tc_dense_m_hd(const GqaDecode& args, int splits, int gate_hs
         using Tag = decltype(tag);
         constexpr std::size_t k_smem =
             static_cast<std::size_t>(GqaTcDenseMSmem<Tag::k_is_seal, HeadDim>::k_bytes);
-        auto fn = gqa_decode_tc_dense_m_kernel<Tag, HeadDim>;
+        if constexpr (!Tag::k_is_seal) {
+            if (args.res_table != nullptr) {
+                auto fn = gqa_decode_tc_dense_m_kernel<Tag, HeadDim, true>;
+                set_dynamic_smem_once(fn, k_smem);
+                fn<<<grid, k_dm_nt, k_smem, stream>>>(
+                    static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate),
+                    gate_hs, gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink,
+                    args.v_sink, args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads,
+                    args.m, splits, args.pos0, args.pos_dev, scale_log2e, args.tree_attn_mask,
+                    args.block_table, args.max_pages, args.window, args.res_table,
+                    args.res_table_pages, static_cast<float*>(args.scratch),
+                    static_cast<uint16_t*>(args.out));
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+        }
+        auto fn = gqa_decode_tc_dense_m_kernel<Tag, HeadDim, false>;
         set_dynamic_smem_once(fn, k_smem);
         fn<<<grid, k_dm_nt, k_smem, stream>>>(
             static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
             gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
             args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, args.m, splits,
             args.pos0, args.pos_dev, scale_log2e, args.tree_attn_mask, args.block_table,
-            args.max_pages, args.window, static_cast<float*>(args.scratch),
+            args.max_pages, args.window, nullptr, 0, static_cast<float*>(args.scratch),
             static_cast<uint16_t*>(args.out));
         CUDA_CHECK(cudaGetLastError());
     });

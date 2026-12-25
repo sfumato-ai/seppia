@@ -504,7 +504,7 @@ bool gqa_decode(const GqaDecode& args, Stream stream) {
     const int base_ctas_dense_m = std::max(1, m_groups * args.shape.kv_heads * q_groups);
     const int base_ctas_coop = std::max(1, args.m * args.shape.kv_heads * q_groups);
     const bool prefer_coop =
-        is_tree || (args.res_table != nullptr) ||
+        is_tree ||
         (!has_scratch && args.m >= 2 && args.sms > 0 && base_ctas_dense_m < args.sms &&
          base_ctas_coop > base_ctas_dense_m);
     const bool use_tc_dense_m =
