@@ -4764,13 +4764,13 @@ int main(int argc, char** argv) {
                 std::printf("PASS moe_down_s8tc_64slot_wave (m=%d top_k=%d)\n", m_wave,
                             sh_wave.top_k);
 
-                const ExpertMatrix w13_nv =
+                const ExpertMatrix w13_ng_nv =
                     make_expert_matrix(arb_rng, sh_ng.inter, sh_ng.hidden, F::nvfp4, 0.04);
-                const ExpertMatrix w2_nv =
+                const ExpertMatrix w2_ng_nv =
                     make_expert_matrix(arb_rng, sh_ng.hidden, sh_ng.inter, F::nvfp4, 0.04);
-                weights::Expert ex_nv = make_expert_desc(w13_nv, w2_nv, G::nongated);
-                DeviceArray<uint16_t> d_w13_nv_bf(to_bf16(w13_nv.decoded));
-                DeviceArray<uint16_t> d_w2_nv_bf(to_bf16(w2_nv.decoded));
+                weights::Expert ex_nv = make_expert_desc(w13_ng_nv, w2_ng_nv, G::nongated);
+                DeviceArray<uint16_t> d_w13_nv_bf(to_bf16(w13_ng_nv.decoded));
+                DeviceArray<uint16_t> d_w2_nv_bf(to_bf16(w2_ng_nv.decoded));
                 weights::Expert ex_nv_bf{};
                 ex_nv_bf.w13 = d_w13_nv_bf.get();
                 ex_nv_bf.w2 = d_w2_nv_bf.get();
