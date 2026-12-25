@@ -1,5 +1,6 @@
 #include "models/deepseek/deepseek.h"
-#include "models/common/vision_vram.h"
+#include "models/common/vision/layout.h"
+#include "models/common/vram_reclaim.h"
 
 #include "core/check.h"
 #include "core/capacity.h"
@@ -8,6 +9,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "kernels/attn/mla.h"
+#include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "kernels/norm/mhc.h"
 #include "kernels/norm/norm.h"
@@ -112,7 +114,7 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
 }
 
 DeepSeekRuntime::~DeepSeekRuntime() noexcept {
-    if (state_) state_->clear_graphs();
+    if (state_) state_->clear_graphs(stream_.get());
     if (stream_.get() != nullptr) cuda::drain_teardown(stream_.get());
 }
 
@@ -134,6 +136,8 @@ draft::SharedWeights DeepSeekRuntime::shared_drafter_weights() const noexcept {
         .valid_vocab_size = weights_->cfg.vocab_size,
         .image_placeholder_token_id = k_image_token_id,
         .embed_on_host = false,
+        .q8_workspace_dev = state_ ? state_->q8_workspace.data() : nullptr,
+        .q8_workspace_bytes = state_ ? state_->q8_workspace.bytes() : 0,
     };
 }
 
@@ -253,7 +257,7 @@ void DeepSeekRuntime::init_batch_pool(const PoolConfig& cfg) {
     if (!batch_sampler_.is_initialized()) {
         batch_sampler_.init(weights_->cfg.vocab_size, 1, 8, stream_.get());
     }
-    state_->clear_graphs();
+    state_->clear_graphs(stream_.get());
 }
 
 void DeepSeekRuntime::warm_batch_graphs(std::span<const int> slot_buckets,
@@ -263,6 +267,7 @@ void DeepSeekRuntime::warm_batch_graphs(std::span<const int> slot_buckets,
     const bool decode = std::ranges::find(slot_buckets, 1) != slot_buckets.end();
     if (!decode && verify_row_buckets.empty()) return;
     ensure_state();
+    kernels::blas::prewarm(cfg_.device_id, stream_.get());
     if (!weights_->supports_in_graph_experts) {
         if (decode) prepare_batch(*this, {.slots = 1, .rows = 1, .allow_graph = false});
         return;
@@ -470,6 +475,8 @@ GraphKey DeepSeekRuntime::make_graph_key(int m, bool record_taps, bool record_ve
 
 const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record_verify_history) {
     ensure_state();
+    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                              state_->q8_workspace.bytes());
     SEPPIA_CHECK(m > 0 && m <= state_->max_batch,
                  "deepseek::DeepSeekRuntime::run_step: m out of range");
     const bool record_taps = bound_drafter_ != nullptr && bound_drafter_->has_taps();
@@ -695,7 +702,10 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
         schedule_.kv_source_layer_ids.empty() ? -1 : schedule_.kv_source_layer_ids.back();
     const int mask_stride = state_->l20_block_mask_stride;
 
-    const std::size_t free_vram = cuda::device_vram_info().free_bytes;
+    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                              state_->q8_workspace.bytes());
+    const std::size_t free_vram =
+        cuda::try_available_vram_above_floor(-1, cfg_.vram_floor_bytes).value_or(0);
     const std::size_t per_tok_bytes =
         static_cast<std::size_t>(hc_count) * hidden * sizeof(__nv_bfloat16) +
         static_cast<std::size_t>(hc_count) * sizeof(float) +
@@ -703,7 +713,7 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
         static_cast<std::size_t>(mask_stride) + sizeof(int32_t) + 1u;
     const std::size_t budget_vram = free_vram > (256u << 20) ? (free_vram - (256u << 20)) / 2u : 0u;
     const int max_sb = std::clamp(
-        per_tok_bytes > 0 ? static_cast<int>(budget_vram / per_tok_bytes) : 1024, 512, 4096);
+        per_tok_bytes > 0 ? static_cast<int>(budget_vram / per_tok_bytes) : 1024, 64, 4096);
 
     const std::vector<int32_t> init_recent = state_->recent_tokens;
 
@@ -728,6 +738,12 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
                                       sizeof(int32_t));
         cuda::DeviceBuffer chunk_emb(static_cast<std::size_t>(chunk_tokens) * hidden *
                                      sizeof(__nv_bfloat16));
+        struct SbDrainGuard {
+            Stream s = nullptr;
+            ~SbDrainGuard() noexcept {
+                if (s != nullptr) cuda::drain_teardown(s);
+            }
+        } sb_drain{stream_.get()};
 
         std::vector<uint8_t> h_mask(static_cast<std::size_t>(sb_n), 0u);
         std::vector<int32_t> h_safe(static_cast<std::size_t>(sb_n), 0);
@@ -953,17 +969,27 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
 
     const int hidden = weights_->cfg.hidden;
     const int full_end = req.start_pos + total;
+    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                              state_->q8_workspace.bytes());
+    VramLoan vis_loan;
     std::vector<EncodedImageSlice> img_embs;
     if (!req.images.empty()) {
         SEPPIA_CHECK(has_vision(), "deepseek::prefill: prompt contains images but vision is disabled");
         const auto active = filter_active_prompt_images(req.images, vision_grid(), req.start_pos, full_end);
-        if (cfg_.has_user_vram_limit) {
-            VisionVramReclaimContext ctx{};
-            ctx.required_floor = cfg_.required_vram_floor();
-            (void)VisionVramGuard::acquire(ctx, vision_encode_scratch_bytes(active));
-        }
+        const std::size_t vis_need = vision_encode_scratch_bytes(active);
+        ReclaimTargets targets{};
+        targets.stream = stream_.get();
+        targets.vram_floor_bytes = cfg_.vram_floor_bytes;
+        targets.required_floor = cfg_.required_vram_floor();
+        targets.clear_caches = [this] { clear_caches(); };
+        vis_loan = reclaim_vram(targets, vis_need);
+        VisionScratchGuard vis_guard(vision_.get(), stream_.get());
         img_embs.reserve(active.size());
         for (const auto& img : active) {
+            if (req.cancel.is_requested()) {
+                res.cancelled = true;
+                return res;
+            }
             cuda::DeviceBuffer enc =
                 vision_->encode(img.rgb->data(), img.height_px, img.width_px);
             const int img_rows =
@@ -979,12 +1005,30 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
 
     const int chunk_tokens = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
     const int tail_start = std::max(0, total - k_prompt_skip_tail_tokens);
-    cuda::DeviceBuffer chunk_toks(static_cast<std::size_t>(chunk_tokens) * sizeof(int32_t));
-    cuda::DeviceBuffer chunk_mask(static_cast<std::size_t>(chunk_tokens));
-    cuda::DeviceBuffer chunk_emb(static_cast<std::size_t>(chunk_tokens) * hidden *
-                                 sizeof(__nv_bfloat16));
-    cuda::DeviceBuffer chunk_taps(static_cast<std::size_t>(chunk_tokens) * 3u * hidden *
-                                  sizeof(__nv_bfloat16));
+    constexpr std::size_t k_io_align = 256;
+    std::size_t io_off = 0;
+    auto io_slice = [&](std::size_t bytes) {
+        io_off = math::align_up(io_off, k_io_align);
+        const std::size_t cur = io_off;
+        io_off += bytes;
+        return cur;
+    };
+    const std::size_t off_toks =
+        io_slice(static_cast<std::size_t>(chunk_tokens) * sizeof(int32_t));
+    const std::size_t off_mask = io_slice(static_cast<std::size_t>(chunk_tokens));
+    const std::size_t off_emb = io_slice(static_cast<std::size_t>(chunk_tokens) *
+                                         static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16));
+    const std::size_t off_taps =
+        io_slice(static_cast<std::size_t>(chunk_tokens) * 3u * static_cast<std::size_t>(hidden) *
+                 sizeof(__nv_bfloat16));
+    if (state_->prefill_io_arena.capacity_bytes() < io_off) {
+        state_->prefill_io_arena.resize(io_off, stream_.get());
+    }
+    auto* io_base = static_cast<std::byte*>(state_->prefill_io_arena.data());
+    auto* chunk_toks_dev = reinterpret_cast<int32_t*>(io_base + off_toks);
+    auto* chunk_mask_dev = reinterpret_cast<uint8_t*>(io_base + off_mask);
+    auto* chunk_emb_dev = reinterpret_cast<__nv_bfloat16*>(io_base + off_emb);
+    auto* chunk_taps_dev = reinterpret_cast<__nv_bfloat16*>(io_base + off_taps);
 
     for (int off = 0; off < total; off += chunk_tokens) {
         if (req.cancel.is_requested()) {
@@ -1011,19 +1055,18 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
                 safe_toks[static_cast<std::size_t>(i)] = t;
             }
         }
-        CUDA_CHECK(cudaMemcpyAsync(chunk_toks.data(), safe_toks.data(),
+        CUDA_CHECK(cudaMemcpyAsync(chunk_toks_dev, safe_toks.data(),
                                    static_cast<std::size_t>(n) * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, stream_.get()));
-        CUDA_CHECK(cudaMemcpyAsync(chunk_mask.data(), mask.data(), static_cast<std::size_t>(n),
+        CUDA_CHECK(cudaMemcpyAsync(chunk_mask_dev, mask.data(), static_cast<std::size_t>(n),
                                    cudaMemcpyHostToDevice, stream_.get()));
 
         const __nv_bfloat16* emb_override = nullptr;
         if (has_img_in_chunk && !img_embs.empty()) {
             nn::Ctx c_emb = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), stream_.get());
             nn::Embedding emb_op{.table = weights_->embed};
-            emb_op.forward(c_emb, static_cast<const int32_t*>(chunk_toks.data()), n,
-                           nn::Tensor<__nv_bfloat16>{static_cast<__nv_bfloat16*>(chunk_emb.data()),
-                                                     n, hidden});
+            emb_op.forward(c_emb, chunk_toks_dev, n,
+                           nn::Tensor<__nv_bfloat16>{chunk_emb_dev, n, hidden});
             const int chunk_beg = req.start_pos + off;
             const int chunk_end = chunk_beg + n;
             for (const EncodedImageSlice& sl : img_embs) {
@@ -1033,38 +1076,31 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
                 const int count = hi - lo;
                 const auto* src = static_cast<const __nv_bfloat16*>(sl.emb.data()) +
                                   static_cast<std::size_t>(lo - sl.begin_pos) * hidden;
-                auto* dst = static_cast<__nv_bfloat16*>(chunk_emb.data()) +
-                            static_cast<std::size_t>(lo - chunk_beg) * hidden;
+                auto* dst = chunk_emb_dev + static_cast<std::size_t>(lo - chunk_beg) * hidden;
                 CUDA_CHECK(cudaMemcpyAsync(
                     dst, src, static_cast<std::size_t>(count) * hidden * sizeof(uint16_t),
                     cudaMemcpyDeviceToDevice, stream_.get()));
             }
-            emb_override = static_cast<const __nv_bfloat16*>(chunk_emb.data());
+            emb_override = chunk_emb_dev;
         }
 
         nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), stream_.get());
         ForwardArgs fargs{};
         fargs.tokens = n;
         fargs.pos_base = req.start_pos + off;
-        fargs.tok_dev = static_cast<const int32_t*>(chunk_toks.data());
+        fargs.tok_dev = chunk_toks_dev;
         fargs.embed_override_dev = emb_override;
-        fargs.image_mask_dev = static_cast<const uint8_t*>(chunk_mask.data());
+        fargs.image_mask_dev = chunk_mask_dev;
         fargs.host_tokens = tok_span;
         fargs.prev_tokens = state_->recent_tokens;
         fargs.record_taps = req.record_taps && drafter != nullptr;
         fargs.compute_logits = is_last_chunk;
+        fargs.logits_last_row_only = true;
         fargs.allow_prompt_skip = skip_chunk;
         fargs.update_cache = true;
-        fargs.taps_out_dev = static_cast<__nv_bfloat16*>(chunk_taps.data());
+        fargs.taps_out_dev = chunk_taps_dev;
         fargs.logits_out_dev = is_last_chunk ? static_cast<float*>(state_->logits_dev.data())
                                              : nullptr;
-
-        cuda::DeviceBuffer chunk_logits;
-        if (is_last_chunk && n > 8) {
-            chunk_logits = cuda::DeviceBuffer(static_cast<std::size_t>(n) *
-                                              weights_->cfg.vocab_size * sizeof(float));
-            fargs.logits_out_dev = static_cast<float*>(chunk_logits.data());
-        }
 
         run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts, cfg_.profile.precision.paths, fargs);
         for (auto& src : state_->kv_sources) {
@@ -1072,17 +1108,8 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
                                        sizeof(int32_t), cudaMemcpyHostToDevice, stream_.get()));
         }
 
-        if (is_last_chunk && n > 1) {
-            const float* last_row = fargs.logits_out_dev +
-                                    static_cast<std::size_t>(n - 1) * weights_->cfg.vocab_size;
-            CUDA_CHECK(cudaMemcpyAsync(
-                state_->logits_dev.data(), last_row,
-                static_cast<std::size_t>(weights_->cfg.vocab_size) * sizeof(float),
-                cudaMemcpyDeviceToDevice, stream_.get()));
-        }
-
         if (drafter != nullptr && req.record_taps) {
-            drafter->note_prompt(tok_span, reinterpret_cast<const uint16_t*>(chunk_taps.data()),
+            drafter->note_prompt(tok_span, reinterpret_cast<const uint16_t*>(chunk_taps_dev),
                                  req.start_pos + off, stream_.get());
         }
 
@@ -1126,7 +1153,7 @@ void DeepSeekRuntime::ensure_spec_buffers() {
     const std::size_t d_draft = add_d(static_cast<std::size_t>(k_max_rows) * sizeof(int32_t));
     const std::size_t d_acc = add_d(sizeof(kernels::head::AcceptResult));
 
-    spec_buf_dev_ = cuda::Arena(db);
+    spec_buf_dev_.resize(db, stream_.get());
     auto* dbase = static_cast<std::byte*>(spec_buf_dev_.data());
     bind_penalty_dev(dbase + d_pen, vocab, penalty_buf_);
     bitmask_buf_.dev_words = reinterpret_cast<uint32_t*>(dbase + d_bm);
@@ -1498,22 +1525,31 @@ void DeepSeekRuntime::copy_logits_to_host(const float* logits_dev,
 }
 
 bool DeepSeekRuntime::sleep_to_ram(std::size_t /*ram_floor_bytes*/) {
-    if (state_) state_->clear_graphs();
+    if (state_) state_->clear_graphs(stream_.get());
     weights_->sleep_to_ram(stream_.get());
     return true;
 }
 
 bool DeepSeekRuntime::wake_from_ram() {
     weights_->wake_from_ram(stream_.get());
-    if (state_) state_->clear_graphs();
+    if (state_) state_->clear_graphs(stream_.get());
     return true;
 }
 
 void DeepSeekRuntime::clear_caches() {
     if (state_) {
-        state_->clear_graphs();
-        state_->reset(stream_.get());
+        state_->clear_graphs(stream_.get());
+        state_->prefill_io_arena.resize(0, stream_.get());
     }
+    if (bound_drafter_) bound_drafter_->clear_caches();
+}
+
+void DeepSeekRuntime::clamp_max_ctx_tokens(int new_max_ctx_tokens) {
+    if (new_max_ctx_tokens <= 0 || new_max_ctx_tokens >= max_ctx_) return;
+    max_ctx_ = new_max_ctx_tokens;
+    if (state_) state_->max_ctx = std::min(state_->max_ctx, new_max_ctx_tokens);
+    const int page_tokens = std::max(1, batch_spec().page_tokens);
+    mapped_kv_pages_ = std::min(mapped_kv_pages_, math::ceil_div(max_ctx_, page_tokens));
 }
 
 KvMemoryStats DeepSeekRuntime::kv_memory_stats() const noexcept {

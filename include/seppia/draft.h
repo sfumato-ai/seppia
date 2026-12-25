@@ -204,6 +204,8 @@ struct SharedWeights {
     int valid_vocab_size = 0;
     int32_t image_placeholder_token_id = 0;
     bool embed_on_host = false;
+    void* q8_workspace_dev = nullptr;
+    std::size_t q8_workspace_bytes = 0;
 };
 
 inline constexpr int k_max_round_widths = 4;

@@ -66,6 +66,8 @@ struct LoopConfig {
     bool use_multi_slot_spec = true;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
     draft::SpecPolicyConfig spec_policy{};
+    gpu::KvFormatFootprint kv_layout{};
+    bool uses_kv_resident = false;
 };
 
 struct LoopStats {
@@ -234,6 +236,7 @@ class Loop {
                 loop.invalidate_pending_batch_draft_slot(slot_id);
                 if (spec_bound) loop.spec_gate_.release_slot(slot_id);
                 if (!restore_order) loop.kv_pool_.release_slot(slot_id);
+                loop.flush_invalidated_kv_pages();
             } catch (...) {
             }
             loop.reset_slot_and_drafter(slot_id);
@@ -291,7 +294,8 @@ class Loop {
                               std::vector<int32_t>& full_tokens);
     void flush_invalidated_kv_pages();
     int sync_shrink_kv_pages(int desired_pages, bool park_before_evict = false,
-                             uint64_t protected_id = 0, bool force_evict_unparked = false);
+                             uint64_t protected_id = 0, bool force_evict_unparked = false,
+                             bool release_to_driver = false);
     void reclaim_kv_for_vision_scratch(std::span<const PromptImage> chunk_imgs);
     KvEvictPolicy ensure_kv_capacity(int need_pages, uint64_t protected_id = 0);
     int effective_prefill_chunk_tokens() const noexcept;
@@ -392,7 +396,7 @@ class Loop {
     void preempt_one_victim();
     bool ensure_pages_for_step(std::span<const KvStepReserveRequest> reqs,
                                std::vector<KvStepAllocation>& out_allocs);
-    void ensure_sealkv_private_page(ActiveReq& ar);
+    bool ensure_sealkv_private_page(ActiveReq& ar, int next_pos_tokens = 0);
     void sync_slot_pages(int32_t slot_id);
     void sync_slot_pages_trimmed(int32_t slot_id, int prev_pages);
     void seal_and_sync(ActiveReq& ar, bool force_seal_tail = false);
@@ -496,6 +500,7 @@ class Loop {
     std::deque<BgParkJob> bg_park_queue_;
     tier::Entry bg_park_active_entry_{};
     std::size_t bg_park_queued_bytes_ = 0;
+    std::size_t bg_park_inflight_bytes_ = 0;
     bool bg_park_busy_ = false;
     bool bg_park_stopping_ = false;
     std::thread bg_park_worker_;

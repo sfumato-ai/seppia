@@ -259,6 +259,7 @@ class DFlash2 final : public draft::Drafter {
                            int slot_stride_tokens, Stream stream) override;
     void consume_pending_device_draft(const draft::BatchProposeHandle& handle,
                                       Stream stream) override;
+    void clear_caches() override;
 
   private:
     struct ShortlistTier {
@@ -294,7 +295,9 @@ class DFlash2 final : public draft::Drafter {
     void prepare_commit_buckets(int verify_row_cap, Stream stream);
     void ensure_graph(Stream stream);
     void ensure_tree_graph(Stream stream, int max_nodes_tier);
+    void launch_commit_graph(int rows, Stream stream);
     void launch_draft_graph(Stream stream);
+    void launch_tree_graph(int max_nodes_tier, int target_nodes, Stream stream);
 
     Config cfg_{};
     gpu::Facts facts_{};
@@ -421,6 +424,8 @@ class DFlash2 final : public draft::Drafter {
     std::array<int16_t, k_max_block_size> preprojected_row_indices_{};
     int preprojected_row_index_count_ = 0;
 };
+
+static_assert(std::is_same_v<decltype(&DFlash2::clear_caches), void (DFlash2::*)()>);
 
 std::unique_ptr<draft::Drafter> make_dflash2(const draft::Settings& settings,
                                              const gpu::Facts& facts, bool use_cuda_graphs,

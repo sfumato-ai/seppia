@@ -64,6 +64,7 @@ class TimedMockRuntime final : public models::ModelRuntime {
     std::string_view default_model_id() const noexcept override { return "timed-mock"; }
     int vocab_size() const noexcept override { return cfg_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return spec_.max_kv_pages * spec_.page_tokens; }
+    void clamp_max_ctx_tokens(int) override {}
     kv::Format kv_format() const noexcept override { return kv::Format::fp8; }
     bool has_vision() const noexcept override { return false; }
     bool has_drafter() const noexcept override { return false; }

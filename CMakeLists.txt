@@ -736,7 +736,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/common/vision/host.cpp
     src/models/common/vision/vit_merger.cpp
     src/models/common/vision/kernels/vit_merger.cu
-    src/models/common/vision_vram.cpp
+    src/models/common/vram_reclaim.cpp
   )
   target_compile_definitions(seppia_models_common PUBLIC SEPPIA_HAS_CUDA=1)
   target_link_libraries(seppia_models_common PUBLIC
@@ -1481,6 +1481,10 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 vmm_ram_park tests/l0/vmm_ram_park.cpp seppia_core_cuda)
     seppia_add_test(l0 vmm_elastic_kv tests/l0/vmm_elastic_kv.cpp seppia_tier_cuda seppia_gpu_cuda)
     seppia_add_test(l0 vmm_elastic_roundtrip tests/l0/vmm_elastic_roundtrip.cpp seppia_models_common seppia_model_inkling2 seppia_kernels_attn seppia_kernels_rope seppia_gpu_cuda)
+    seppia_add_test(l0 vmm_elastic_poison_kv tests/l0/vmm_elastic_poison_kv.cpp seppia_models_common seppia_gpu_cuda)
+    seppia_add_test(l0 vmm_reclaim_before_refusal tests/l0/vmm_reclaim_before_refusal.cpp seppia_models_common seppia_gpu_cuda)
+    seppia_add_test(l0 dspark_clear_caches tests/l0/dspark_clear_caches.cpp seppia_model_inkling2 seppia_models_common seppia_gpu_cuda)
+    seppia_add_test(l0 deepseek_clear_caches tests/l0/deepseek_clear_caches.cpp seppia_model_deepseek seppia_models_registry_host seppia_gpu_cuda nlohmann_json::nlohmann_json)
     seppia_add_test(l0 batch_invariance tests/l0/batch_invariance.cpp seppia_nn seppia_lora seppia_kernels_dense seppia_kernels_attn seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 qwen35_state_and_mtp_batch tests/l0/qwen35_state_and_mtp_batch.cpp seppia_model_qwen35 seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 draft_suffix_and_ckpt tests/l0/draft_suffix_and_ckpt.cpp seppia_models_common seppia_gpu_cuda)
@@ -1572,6 +1576,10 @@ if(SEPPIA_BUILD_TESTS)
       tier_restore_stream_race
       vmm_elastic_kv
       vmm_elastic_roundtrip
+      vmm_elastic_poison_kv
+      vmm_reclaim_before_refusal
+      dspark_clear_caches
+      deepseek_clear_caches
       batch_invariance
       qwen35_state_and_mtp_batch
       draft_suffix_and_ckpt

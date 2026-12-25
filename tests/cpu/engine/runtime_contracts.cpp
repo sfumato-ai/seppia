@@ -306,6 +306,9 @@ class ContractMockRuntime final : public models::ModelRuntime {
     std::string_view default_model_id() const noexcept override { return "contract-mock"; }
     int vocab_size() const noexcept override { return cfg_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return max_ctx_; }
+    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override {
+        if (new_max_ctx_tokens > 0 && new_max_ctx_tokens < max_ctx_) max_ctx_ = new_max_ctx_tokens;
+    }
     kv::Format kv_format() const noexcept override { return kv::Format::fp8; }
     bool has_vision() const noexcept override { return true; }
     image::GridSpec vision_grid() const noexcept override { return vision_grid_; }
@@ -369,7 +372,7 @@ class ContractMockRuntime final : public models::ModelRuntime {
         max_ctx_ = b.reserved_ctx_tokens;
     }
 
-    int grow_kv_pages(int target_pages) override {
+    int grow_kv_pages(int target_pages, int = 0) override {
         std::lock_guard lk(mu_);
         const int clamped = std::clamp(target_pages, spec_.mapped_kv_pages, spec_.max_kv_pages);
         if (clamped > spec_.mapped_kv_pages) ++grow_calls_;
@@ -377,7 +380,7 @@ class ContractMockRuntime final : public models::ModelRuntime {
         return spec_.mapped_kv_pages;
     }
 
-    int shrink_kv_pages(int target_pages) override {
+    int shrink_kv_pages(int target_pages, bool = false) override {
         std::lock_guard lk(mu_);
         const int clamped = std::clamp(target_pages, init_pages_, spec_.mapped_kv_pages);
         spec_.mapped_kv_pages = clamped;

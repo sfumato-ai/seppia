@@ -86,7 +86,16 @@ MtpDrafter::~MtpDrafter() noexcept {
         cuda::drain_teardown(tok_stage_done_);
         tok_stage_in_flight_ = false;
     }
-    draft_graphs_.clear();
+    draft_graphs_.clear(rt_.stream());
+}
+
+void MtpDrafter::clear_caches() {
+    batch_staging_.drain_in_flight();
+    if (tok_stage_in_flight_) {
+        cuda::sync_stage(tok_stage_done_);
+        tok_stage_in_flight_ = false;
+    }
+    draft_graphs_.clear(rt_.stream());
 }
 
 MtpSlotPoolSpec MtpDrafter::make_pool_spec(int slot0_ctx, std::size_t usable_vram_bytes,
@@ -166,7 +175,7 @@ void MtpDrafter::allocate_fixed_buffers() {
     const std::size_t o_sparse_probs = model::bump_offset(b, sparse_elems * sizeof(float));
     const std::size_t o_stage = model::bump_offset(b, k_stage_conf_off + 128);
 
-    fixed_arena_.resize(b.used_bytes(k_align_bytes));
+    fixed_arena_.resize(b.used_bytes(k_align_bytes), rt_.stream());
     dev_hc_cur_ = reinterpret_cast<__nv_bfloat16*>(fixed_arena_.at(o_hc_cur));
     dev_ckpt_hc_ = reinterpret_cast<__nv_bfloat16*>(fixed_arena_.at(o_ckpt));
     dev_embed_stage_ = reinterpret_cast<__nv_bfloat16*>(fixed_arena_.at(o_emb));
@@ -240,7 +249,7 @@ void MtpDrafter::allocate_scratch() {
         emit_kv_only_slot(m_kv, 0, kv_m, nullptr, {}, {nullptr, kv_m, hc_dim}, 0, 0, nullptr);
         bytes = std::max(bytes, m_kv.total_bytes());
     }
-    scratch_arena_.resize(bytes);
+    scratch_arena_.resize(bytes, rt_.stream());
 }
 
 void MtpDrafter::allocate_kv_pool(int slot0_ctx, int slot_count, Stream stream) {

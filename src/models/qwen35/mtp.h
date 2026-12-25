@@ -130,6 +130,7 @@ class MtpDrafter final : public draft::Drafter {
                        std::span<int32_t> out_tokens, std::span<float> out_confs,
                        std::span<int32_t> out_counts, int slot_stride_tokens,
                        Stream stream) override;
+    void clear_caches() override;
 
   private:
     int32_t image_token_id() const noexcept;
@@ -260,6 +261,8 @@ class MtpDrafter final : public draft::Drafter {
     bool has_checkpoint_ = false;
     std::vector<int32_t> ckpt_ctx_meta_;
 };
+
+static_assert(std::is_same_v<decltype(&MtpDrafter::clear_caches), void (MtpDrafter::*)()>);
 
 class HybridMtpDrafter final : public models::SuffixHybridMixin<MtpDrafter> {
   public:

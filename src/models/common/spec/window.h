@@ -146,6 +146,57 @@ constexpr MtpRingSizing plan_mtp_ring_ctx(int fitted_ctx_tokens, int min_ctx_tok
     };
 }
 
+struct MtpFootprintSpec {
+    int fitted_ctx_tokens = 0;
+    int min_ctx_tokens = 16;
+    int page_tokens = 16;
+    std::size_t bytes_per_page = 0;
+    std::size_t fixed_extra_slot_bytes = 0;
+    std::size_t page_table_entry_bytes = 0;
+    int requested_slots = k_mtp_max_neural_slots;
+    std::size_t usable_vram_bytes = 0;
+    std::size_t total_vram_bytes = 0;
+};
+static_assert(std::is_trivially_copyable_v<MtpFootprintSpec> &&
+              !std::is_polymorphic_v<MtpFootprintSpec>);
+
+struct MtpFootprintPlan {
+    MtpRingSizing ring{};
+    std::size_t extra_slot_bytes = 0;
+    int max_neural_slots = 1;
+};
+static_assert(std::is_trivially_copyable_v<MtpFootprintPlan> &&
+              !std::is_polymorphic_v<MtpFootprintPlan>);
+
+constexpr MtpFootprintPlan plan_mtp_footprint(const MtpFootprintSpec& in) noexcept {
+    const int eff_req = std::clamp(in.requested_slots, 1, k_mtp_max_neural_slots);
+    const int extra_slots = std::max(1, eff_req - 1);
+    const MtpRingSizing ring = plan_mtp_ring_ctx(
+        in.fitted_ctx_tokens, in.min_ctx_tokens, in.page_tokens, in.bytes_per_page,
+        in.usable_vram_bytes, in.total_vram_bytes, extra_slots, in.fixed_extra_slot_bytes,
+        in.page_table_entry_bytes);
+    const int eff_page = in.page_tokens > 0 ? in.page_tokens : 16;
+    const int slot0_pages = std::max(1, ring.slot0_ctx_tokens / eff_page);
+    const int extra_pages = std::max(1, ring.extra_slot_ctx_tokens / eff_page);
+    const std::size_t fixed_aligned =
+        in.fixed_extra_slot_bytes > 0
+            ? math::align_up(in.fixed_extra_slot_bytes, k_mtp_pool_align_bytes)
+            : std::size_t{0};
+    const std::size_t bt_bytes =
+        in.page_table_entry_bytes > 0
+            ? math::align_up(static_cast<std::size_t>(slot0_pages) * in.page_table_entry_bytes,
+                             k_mtp_pool_align_bytes)
+            : std::size_t{0};
+    const std::size_t per_extra =
+        static_cast<std::size_t>(extra_pages) * in.bytes_per_page + fixed_aligned + bt_bytes +
+        4u * k_mtp_pool_align_bytes;
+    return MtpFootprintPlan{
+        .ring = ring,
+        .extra_slot_bytes = per_extra,
+        .max_neural_slots = eff_req,
+    };
+}
+
 struct MtpSlotPoolSpec {
     int max_slots = k_mtp_max_neural_slots;
     int min_slots = 2;

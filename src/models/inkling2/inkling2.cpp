@@ -5,7 +5,8 @@
 #include "core/check.h"
 #include "core/perf.h"
 #include "models/common/registry.h"
-#include "models/common/vision_vram.h"
+#include "models/common/vision/layout.h"
+#include "models/common/vram_reclaim.h"
 #include "models/inkling2/dspark.h"
 #include "models/inkling2/internal.h"
 #include "models/inkling2/kernels/draft/draft.h"
@@ -134,6 +135,10 @@ draft::SharedWeights Inkling2Runtime::shared_drafter_weights() const noexcept {
         sw.valid_vocab_size = k_vocab_unpadded;
         sw.image_placeholder_token_id = k_image_placeholder_token_id;
     }
+    if (state_ != nullptr) {
+        sw.q8_workspace_dev = state_->q8_workspace.data();
+        sw.q8_workspace_bytes = state_->q8_workspace.bytes();
+    }
     return sw;
 }
 
@@ -142,7 +147,8 @@ std::unique_ptr<draft::Drafter> Inkling2Runtime::make_native_drafter(
     const draft::SharedWeights sw = shared_drafter_weights();
     if (sw.embed.data == nullptr) return nullptr;
     return draft::make_inkling2_drafter(kind, settings, cfg_.facts, cfg_.use_cuda_graphs,
-                                        cfg_.model_path, sw, max_ctx_tokens, stream_.get());
+                                        cfg_.model_path, sw, max_ctx_tokens, stream_.get(),
+                                        cfg_.vram_floor_bytes);
 }
 
 kernels::head::pruned::Handle Inkling2Runtime::pruned_unembed() const noexcept {
@@ -164,13 +170,39 @@ bool Inkling2Runtime::can_use_pruned_unembed() const noexcept {
 void Inkling2Runtime::invalidate_kv_graphs() {
     verify_switch_graph_.reset();
     has_verify_switch_ = false;
-    step_graphs_.clear(stream_.get());
-    dflash_tree_.warmed = false;
     if (scratch_ != nullptr) {
         scratch_->greedy_accept_graph.reset();
         scratch_->has_greedy_accept_graph = false;
     }
     tree_spec_.reset_graphs();
+    dflash_tree_.warmed = false;
+    step_graphs_.clear(stream_.get());
+}
+
+void Inkling2Runtime::clear_caches() {
+    verify_switch_graph_.reset();
+    has_verify_switch_ = false;
+    if (scratch_ != nullptr) {
+        scratch_->greedy_accept_graph.reset();
+        scratch_->has_greedy_accept_graph = false;
+    }
+    tree_spec_.reset_graphs();
+    wide_.dev_buf.reset();
+    wide_.initialized = false;
+    dflash_tree_.warmed = false;
+    step_graphs_.clear(stream_.get());
+    if (drafter_) drafter_->clear_caches();
+}
+
+void Inkling2Runtime::clamp_max_ctx_tokens(int new_max_ctx_tokens) {
+    if (!state_ || new_max_ctx_tokens <= 0 || new_max_ctx_tokens >= cfg_.max_ctx_tokens) return;
+    cfg_.max_ctx_tokens = new_max_ctx_tokens;
+    state_->cap_ctx_tokens = std::min(state_->cap_ctx_tokens, new_max_ctx_tokens);
+    state_->max_kv_pages = std::min(state_->max_kv_pages, math::ceil_div(new_max_ctx_tokens, k_page_tokens));
+    state_->max_pages_per_slot = std::min(state_->max_pages_per_slot, state_->max_kv_pages);
+    state_->mapped_kv_pages = std::min(state_->mapped_kv_pages, state_->max_kv_pages);
+    state_->max_ctx_tokens = std::min(state_->max_ctx_tokens, new_max_ctx_tokens);
+    state_->init_mapped_kv_pages = std::min(state_->init_mapped_kv_pages, state_->max_kv_pages);
 }
 
 void Inkling2Runtime::bind_single_stream(int reserved_ctx_tokens, int initial_mapped_ctx_tokens) {

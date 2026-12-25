@@ -1008,9 +1008,8 @@ std::unique_ptr<Weights> Runtime::load_weights_impl() {
         const std::size_t total_swz_bytes =
             static_cast<std::size_t>(w->arch.num_layers) * (gu_swz + dn_swz);
         constexpr std::size_t k_swz_vram_headroom_bytes = std::size_t{3} << 30;
-        if (const auto vram_info = cuda::try_device_vram_info();
-            vram_info &&
-            vram_info->free_bytes >= non_embed_est + total_swz_bytes + k_swz_vram_headroom_bytes) {
+        if (const auto avail = cuda::try_available_vram_above_floor(-1, cfg_.vram_floor_bytes);
+            avail && *avail >= non_embed_est + total_swz_bytes + k_swz_vram_headroom_bytes) {
             ld.set_preswizzle_nvfp4_scales(true);
         }
     }

@@ -10,7 +10,6 @@
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
-#include "models/common/vision_vram.h"
 #include "models/common/weight_layout.h"
 #include "models/qwen4/kernels.h"
 
@@ -194,7 +193,7 @@ void Qwen4Runtime::allocate_gdn_stash(int max_rows) {
         sb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotTreeCommit),
         k_align);
 
-    state_->gdn_stash_arena.resize(sb.used_bytes(k_align));
+    state_->gdn_stash_arena.resize(sb.used_bytes(k_align), stream_.get());
     state_->gdn_stash_max_rows = max_rows;
     for (int bank = 0; bank < 2; ++bank) {
         const auto bu = static_cast<std::size_t>(bank);
@@ -456,7 +455,7 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
                           : 0;
         const std::size_t o_taps = taps_b > 0 ? model::bump_offset(b, taps_b, k_align) : 0;
 
-        state_->slot_meta_arena.resize(b.used_bytes(k_align));
+        state_->slot_meta_arena.resize(b.used_bytes(k_align), stream_.get());
         state_->dev_block_tables = reinterpret_cast<int32_t*>(state_->slot_meta_arena.at(o_bt));
         state_->dev_slot_ple_prev =
             reinterpret_cast<int32_t*>(state_->slot_meta_arena.at(o_ple_prev));
@@ -592,6 +591,10 @@ void Qwen4Runtime::init_batch_pool(const PoolConfig& cfg) {
     SEPPIA_CHECK(cfg.reserved_kv_pages >= 1, "qwen4::init_batch_pool: reserved_kv_pages < 1");
     flush_pending_gdn_if_needed(stream_.get());
     clear_all_graphs();
+    if (cfg.prefill_chunk_tokens > 0) {
+        cfg_.profile.prefill_chunk_tokens =
+            std::clamp(cfg.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
+    }
     const ElasticCtxBounds bounds =
         resolve_elastic_ctx_bounds(cfg, kernels::attn::k_kv_page_tokens);
     state_->max_slots = cfg.max_slots;
@@ -609,28 +612,40 @@ void Qwen4Runtime::init_batch_pool(const PoolConfig& cfg) {
     ensure_mega_rollback_arena();
     allocate_scratch();
     resize_mtp_drafter_ctx(drafter_, total_ctx);
+    if (!state_->q8_workspace.data()) {
+        state_->q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
+        kernels::dense::init_q8_workspace(state_->q8_workspace.data(),
+                                          state_->q8_workspace.bytes(), stream_.get());
+    }
+    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                              state_->q8_workspace.bytes());
     kernels::dense::q8_1_prewarm_scratch(stream_.get());
     state_->mapped_kv_pages = math::ceil_div(state_->mapped_ctx, kernels::attn::k_kv_page_tokens);
     state_->batch_pool_initialized = true;
 }
 
-int Qwen4Runtime::grow_kv_pages(int target_pages) {
+int Qwen4Runtime::grow_kv_pages(int target_pages, int min_target_pages) {
     const int clamped = std::clamp(target_pages, 1, std::max(1, state_->max_kv_pages));
     const int target_tokens = clamped * kernels::attn::k_kv_page_tokens;
+    const int min_tokens =
+        min_target_pages > 0
+            ? std::clamp(min_target_pages, 1, clamped) * kernels::attn::k_kv_page_tokens
+            : 0;
     if (target_tokens > state_->mapped_ctx) {
-        grow_kv_mapped(target_tokens);
+        grow_kv_mapped(target_tokens, min_tokens);
     }
     state_->mapped_kv_pages = math::ceil_div(state_->mapped_ctx, kernels::attn::k_kv_page_tokens);
     return state_->mapped_kv_pages;
 }
 
-int Qwen4Runtime::shrink_kv_pages(int target_pages) {
+int Qwen4Runtime::shrink_kv_pages(int target_pages, bool release_to_driver) {
     const int min_pages = math::ceil_div(state_->init_mapped_ctx, kernels::attn::k_kv_page_tokens);
     const int clamped = std::clamp(target_pages, min_pages, std::max(1, state_->max_kv_pages));
     const int target_tokens = clamped * kernels::attn::k_kv_page_tokens;
     if (target_tokens < state_->mapped_ctx ||
-        (target_tokens == state_->mapped_ctx && elastic_cache_state().is_degraded())) {
-        shrink_kv_mapped(target_tokens);
+        (target_tokens == state_->mapped_ctx &&
+         (elastic_cache_state().is_degraded() || release_to_driver))) {
+        shrink_kv_mapped(target_tokens, release_to_driver);
     }
     state_->mapped_kv_pages = math::ceil_div(state_->mapped_ctx, kernels::attn::k_kv_page_tokens);
     return state_->mapped_kv_pages;
@@ -821,15 +836,19 @@ void Qwen4Runtime::copy_kv_pages(std::span<const int32_t> dst_pages,
         single_layer_kv_bytes(state_->kv_fmt, kernels::attn::k_kv_page_tokens, model_);
     Stream s = stream_.get();
     const bool kv_res = state_->kv_resident.is_active();
-    if (kv_res) {
-        state_->kv_resident.copy_pages(dst_pages, src_pages, s);
-    }
     for (std::size_t i = 0; i < dst_pages.size(); ++i) {
         const int32_t dst_pid = dst_pages[i];
         const int32_t src_pid = src_pages[i];
         SEPPIA_CHECK(dst_pid >= 0 && dst_pid < state_->mapped_kv_pages && src_pid >= 0 &&
                          src_pid < state_->mapped_kv_pages,
                      "qwen4::copy_kv_pages: page_id out of range");
+    }
+    if (kv_res) {
+        state_->kv_resident.copy_pages(dst_pages, src_pages, s);
+    }
+    for (std::size_t i = 0; i < dst_pages.size(); ++i) {
+        const int32_t dst_pid = dst_pages[i];
+        const int32_t src_pid = src_pages[i];
         if (dst_pid == src_pid) continue;
         const auto du = static_cast<std::size_t>(dst_pid);
         const auto su = static_cast<std::size_t>(src_pid);

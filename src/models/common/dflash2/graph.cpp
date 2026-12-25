@@ -1245,6 +1245,10 @@ void DFlash2::run_commit_proj(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, in
         rows > ctx_kv_proj_max_rows_) {
         return;
     }
+    std::optional<seppia::kernels::dense::Q8WorkspaceScope> q8_scope;
+    if (!c.is_measuring() && shared_.q8_workspace_dev != nullptr) {
+        q8_scope.emplace(shared_.q8_workspace_dev, shared_.q8_workspace_bytes);
+    }
     const int hidden = cfg_.hidden_size;
     const int kv_dim = cfg_.kv_dim();
     const int tap_cols = cfg_.num_taps() * hidden;
@@ -1314,6 +1318,10 @@ bool DFlash2::emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream)
 
 void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode, int num_slots,
                              int block_size, int tree_target_nodes) const {
+    std::optional<seppia::kernels::dense::Q8WorkspaceScope> q8_scope;
+    if (!c.is_measuring() && shared_.q8_workspace_dev != nullptr) {
+        q8_scope.emplace(shared_.q8_workspace_dev, shared_.q8_workspace_bytes);
+    }
     const ShortlistTier& st = tiers_[static_cast<std::size_t>(tier_idx)];
     const bool batched = (num_slots > 0);
     DraftView dv{};
@@ -1360,6 +1368,10 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode, int num_s
 
 void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                          const int64_t* start_pos_dev, int64_t start_pos) const {
+    std::optional<seppia::kernels::dense::Q8WorkspaceScope> q8_scope;
+    if (!c.is_measuring() && shared_.q8_workspace_dev != nullptr) {
+        q8_scope.emplace(shared_.q8_workspace_dev, shared_.q8_workspace_bytes);
+    }
     const CommitView cv{&cfg_,   ring_slots_, layer_ring_slots_, fc_, hidden_norm_,
                         layers_, nullptr};
     run_commit_graph(cv, c, taps_bf16_dev, rows, start_pos_dev, start_pos, nullptr, 0,
@@ -1368,6 +1380,10 @@ void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int row
 
 void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int total_rows,
                          const BatchCommitSegment* segments, int segment_count) const {
+    std::optional<seppia::kernels::dense::Q8WorkspaceScope> q8_scope;
+    if (!c.is_measuring() && shared_.q8_workspace_dev != nullptr) {
+        q8_scope.emplace(shared_.q8_workspace_dev, shared_.q8_workspace_bytes);
+    }
     const CommitView cv{&cfg_,
                         ring_slots_,
                         layer_ring_slots_,
@@ -1399,7 +1415,11 @@ void DFlash2::ensure_graph(Stream stream) {
         nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
         run_commit(warm, commit_taps_stage_dev_, r, &params_dev_->commit_start_pos, 0);
     }
+    auto warm_tier = [this](int t) noexcept {
+        return num_tiers_ <= 2 || t == 0 || t == num_tiers_ - 1;
+    };
     for (int t = 0; t < num_tiers_; ++t) {
+        if (!warm_tier(t)) continue;
         nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
         run_draft_pass(warm, t);
     }
@@ -1415,6 +1435,7 @@ void DFlash2::ensure_graph(Stream stream) {
         graph.launch(stream);
     }
     for (int t = 0; t < num_tiers_; ++t) {
+        if (!warm_tier(t)) continue;
         auto& graph = draft_graphs_[static_cast<std::size_t>(t)];
         graph.capture(stream, [this, stream, t]() {
             nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
@@ -1434,6 +1455,7 @@ void DFlash2::ensure_graph(Stream stream) {
                                 cfg_.vocab_size, nodes, resolved_tree_evict_nodes(nodes));
             ensure_tree_graph(stream, tier);
             for (int t = 0; t < num_tiers_; ++t) {
+                if (!warm_tier(t)) continue;
                 draft_tree_graphs_[static_cast<std::size_t>(t)][static_cast<std::size_t>(tier)]
                     .launch(stream);
             }
@@ -1447,6 +1469,7 @@ void DFlash2::ensure_tree_graph(Stream stream, int max_nodes_tier) {
     if (tree_graph_ready_[static_cast<std::size_t>(tier_idx)] || !supports_tree_mode()) return;
     const int tier_nodes = (tier_idx == 0) ? 16 : seppia::kernels::k_max_tree_nodes;
     for (int t = 0; t < num_tiers_; ++t) {
+        if (num_tiers_ > 2 && t != 0 && t != num_tiers_ - 1) continue;
         draft_tree_graphs_[static_cast<std::size_t>(t)][static_cast<std::size_t>(tier_idx)].capture(
             stream, [this, stream, t, tier_nodes]() {
                 nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);

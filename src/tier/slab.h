@@ -43,6 +43,8 @@ class Slab {
     void mark_restorable(uint64_t id) noexcept;
     std::optional<SlabEvicted> free(uint64_t id);
     std::optional<SlabEvicted> evict_lru(uint64_t protected_id = 0);
+    std::optional<SlabAllocation> pick_lru_victim(uint64_t protected_id = 0) const;
+    bool has_gap_without_eviction(std::size_t payload_bytes) const;
     std::vector<SlabEvicted> clear();
 
     bool pin(uint64_t id) noexcept;
@@ -61,6 +63,7 @@ class Slab {
     Usage usage() const noexcept;
     std::size_t highest_live_end_bytes() const noexcept;
     bool shrink_budget(std::size_t new_budget_bytes) noexcept;
+    void restore_budget(std::size_t new_budget_bytes) noexcept;
     std::optional<std::size_t> plan_alloc_end_bytes(const Entry& entry, std::size_t payload_bytes,
                                                     uint64_t protected_id = 0,
                                                     bool restorable = true) const;

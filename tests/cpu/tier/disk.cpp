@@ -10,6 +10,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <latch>
+#include <semaphore>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -1383,6 +1385,56 @@ void test_issue544_stale_namespace_startup_sweep_and_user_file_safety() {
     }
 }
 
+void test_m2_disk_slot_id_concurrent_read_realloc_and_evicted_ids_tsan() {
+    test::TempDir tmp("disk_m2_slot_id_tsan");
+    const Fingerprint fp = make_fp(0x778899AABBCCDDEEULL);
+    auto store = disk::open(tmp.path(), std::size_t{4} << 20, fp);
+
+    const auto payload_a = make_blob(64 * 1024, 17);
+    const auto id_a = store->park_bytes(make_entry({1, 2, 3, 4}), payload_a);
+    SEPPIA_TEST_CHECK(id_a.has_value());
+
+    std::binary_semaphore read_started{0};
+    std::binary_semaphore allow_finish{0};
+    std::atomic<bool> restore_ok{false};
+
+    std::thread reader([&] {
+        std::vector<std::byte> out(payload_a.size());
+        bool first_chunk = true;
+        const bool ok = store->restore_chunked(
+            *id_a, payload_a.size(),
+            [&](std::size_t off, std::size_t len, const std::byte* src, bool, Stream) {
+                std::memcpy(out.data() + off, src, len);
+                if (first_chunk) {
+                    first_chunk = false;
+                    read_started.release();
+                    allow_finish.acquire();
+                }
+                return true;
+            },
+            nullptr);
+        restore_ok.store(ok && out == payload_a, std::memory_order_release);
+    });
+
+    read_started.acquire();
+    for (int i = 0; i < 48; ++i) {
+        const auto blob = make_blob(4096, static_cast<uint8_t>(i + 1));
+        SEPPIA_TEST_CHECK(
+            store->park_bytes(make_entry({100 + i, 200 + i, 300 + i}), blob).has_value());
+    }
+    store->remove(*id_a);
+    SEPPIA_TEST_CHECK(store->meta(*id_a) == nullptr);
+    std::vector<uint64_t> evicted;
+    store->drain_evicted_ids(evicted);
+    SEPPIA_TEST_CHECK(std::find(evicted.begin(), evicted.end(), *id_a) != evicted.end());
+    const std::size_t used_while_reading = store->stats().disk->used_bytes;
+
+    allow_finish.release();
+    reader.join();
+    SEPPIA_TEST_CHECK(restore_ok.load(std::memory_order_acquire));
+    SEPPIA_TEST_EQ(store->stats().disk->used_bytes, used_while_reading);
+}
+
 }
 
 int main() {
@@ -1410,5 +1462,6 @@ int main() {
         test_chunked_restore_replaced_source();
         test_wave_r4_chunked_restore_cancel_and_eof_checksum_rollback();
         test_issue544_stale_namespace_startup_sweep_and_user_file_safety();
+        test_m2_disk_slot_id_concurrent_read_realloc_and_evicted_ids_tsan();
     });
 }

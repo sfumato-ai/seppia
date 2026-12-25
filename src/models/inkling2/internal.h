@@ -7,6 +7,7 @@
 #include "core/heap.h"
 #include "core/memory.h"
 #include "core/stream.h"
+#include "core/vmm.h"
 #include "kernels/attn/attn.h"
 #include "kernels/blas/blas.h"
 #include "kernels/control/control.h"
@@ -201,6 +202,8 @@ struct State {
     uint16_t* v_win_full = nullptr;
 
     cuda::Heap fixed_heap;
+    cuda::VmmReservoir kv_reservoir;
+    cuda::DeviceBuffer q8_workspace;
     std::array<cuda::Heap, k_full_visits> k_heaps{};
     std::array<cuda::Heap, k_full_visits> v_heaps{};
     std::array<cuda::Heap, k_full_visits> aux_heaps{};
@@ -644,6 +647,7 @@ class Inkling2Runtime final : public ModelRuntime {
     int vocab_size() const noexcept override { return k_vocab_unpadded; }
     int logits_row_stride() const noexcept override { return k_logits_stride; }
     int max_ctx_tokens() const noexcept override { return cfg_.max_ctx_tokens; }
+    int cap_ctx_tokens() const noexcept { return state_ ? state_->cap_ctx_tokens : cfg_.cap_ctx_tokens; }
     kv::Format kv_format() const noexcept override { return state_->kv_format; }
     bool has_vision() const noexcept override { return vision_ != nullptr; }
     bool pruned_unembed_active() const noexcept override { return pruned_unembed_.ready; }
@@ -666,8 +670,9 @@ class Inkling2Runtime final : public ModelRuntime {
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
                            std::size_t vram_floor_bytes = 0) override;
-    int grow_kv_pages(int target_pages) override;
-    int shrink_kv_pages(int target_pages) override;
+    int grow_kv_pages(int target_pages, int min_target_pages = 0) override;
+    int shrink_kv_pages(int target_pages, bool release_to_driver = false) override;
+    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override;
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;
     void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) override;
@@ -706,7 +711,7 @@ class Inkling2Runtime final : public ModelRuntime {
                               const SpecRoundHook* hook = nullptr) override;
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
-    void clear_caches() override { invalidate_kv_graphs(); }
+    void clear_caches() override;
     std::size_t step_graph_cache_size() const noexcept { return step_graphs_.entries.size(); }  // dead-wiring-ok: test-hook
     KvMemoryStats kv_memory_stats() const noexcept override {
         KvMemoryStats out{};
@@ -744,9 +749,10 @@ class Inkling2Runtime final : public ModelRuntime {
     void run_dense_prefill(nn::Ctx& c, const weights::Dense& w, const uint16_t* x_bf16, int x_slots,
                            uint16_t* y_bf16, int ldy, int m, const DensePart* parts, int nparts,
                            bool multi_wproj_scale, void* blas_ws, std::size_t blas_ws_bytes);
-    void prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualBlocks& rb,
+    bool prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualBlocks& rb,
                              const std::vector<ChunkImageSpan>& chunk_imgs,
-                             std::span<const int32_t> chunk_tokens, const gpu::Paths& no_pdl_paths);
+                             std::span<const int32_t> chunk_tokens, const gpu::Paths& no_pdl_paths,
+                             CancelToken cancel = {});
     void prefill_visit_attn(nn::Ctx& c, int v, int l, int p, int t_len, int pos0, int kpos_rows,
                             const Layer& layer, const ResidualBlocks& rb, const BlockTables* bt,
                             const float* part, const float* y2, float* hid, const float* base,
@@ -759,16 +765,18 @@ class Inkling2Runtime final : public ModelRuntime {
                            const float* hid, bool boundary, bool msgs, const float* msgs_buf,
                            const float* y, float* part, float* y2, const nn::Workspace& blas_ws,
                            const gpu::Paths& paths, const WideVerifyRuntime* wide, int slot_id = 0);
-    void run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int pos0, bool record_taps,
+    bool run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int pos0, bool record_taps,
                         const std::vector<ChunkImageSpan>& chunk_imgs,
                         std::span<const int32_t> chunk_tokens, const BlockTables* bt,
                         const WideVerifyRuntime* wide, uint16_t*& taps_io, uint16_t*& xf_io,
-                        int slot_id = 0, const int32_t* block_table = nullptr);
-    void prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int pos0, bool record_taps,
+                        int slot_id = 0, const int32_t* block_table = nullptr,
+                        CancelToken cancel = {});
+    bool prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int pos0, bool record_taps,
                        const std::vector<ChunkImageSpan>& chunk_imgs,
                        std::span<const int32_t> chunk_tokens, draft::Drafter* drafter,
                        bool emit_last_logits, int slot_id = 0,
-                       const int32_t* block_table = nullptr, float* logits_dst = nullptr);
+                       const int32_t* block_table = nullptr, float* logits_dst = nullptr,
+                       CancelToken cancel = {});
     std::size_t measure_prefill_scratch(int max_chunk);
     void bind_single_stream(int reserved_ctx_tokens, int initial_mapped_ctx_tokens);
     void prepare_single_stream_graphs();

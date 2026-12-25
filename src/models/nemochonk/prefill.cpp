@@ -10,7 +10,7 @@
 #include "core/l2_window.h"
 #include "core/math.h"
 #include "kernels/dense/dense.h"
-#include "models/common/vision_vram.h"
+#include "models/common/vram_reclaim.h"
 #include "models/common/weight_layout.h"
 #include "models/nemochonk/kernels.h"
 
@@ -110,9 +110,11 @@ void NemochonkRuntime::ensure_prefill_scratch(int chunk_tokens) {
     const int target = std::max(chunk_tokens, 64);
     const std::size_t need = measure_prefill_scratch_bytes(target);
     const PrefillIoLayout io = layout_prefill_io(target, model_.hidden);
-    if (state_->prefill_scratch.capacity_bytes() < need) state_->prefill_scratch.resize(need);
+    if (state_->prefill_scratch.capacity_bytes() < need) {
+        state_->prefill_scratch.resize(need, stream_.get());
+    }
     if (state_->prefill_io_arena.capacity_bytes() < io.total_bytes) {
-        state_->prefill_io_arena.resize(io.total_bytes);
+        state_->prefill_io_arena.resize(io.total_bytes, stream_.get());
     }
     auto* base = static_cast<std::byte*>(state_->prefill_io_arena.data());
     state_->prefill_tok_dev = reinterpret_cast<int32_t*>(base + io.tok_off);
@@ -136,23 +138,37 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                  "nemochonk::prefill: prompt exceeds max_ctx_tokens");
 
     Stream s = stream_.get();
+    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                              state_->q8_workspace.bytes());
     cuda::L2PersistSuspendGuard l2_suspend(s);
     flush_pending_gdp_if_needed(s);
+    VramLoan vis_loan;
     std::vector<EncodedVisionImage> enc_imgs;
     if (!req.images.empty()) {
         SEPPIA_CHECK(vision_ != nullptr,
                      "nemochonk::prefill: image supplied but vision encoder is not loaded");
         const std::size_t vis_need = vision_encode_scratch_bytes(req.images);
-        VisionVramReclaimContext vis_ctx{};
-        vis_ctx.required_floor = cfg_.required_vram_floor();
-        vis_ctx.stream = s;
-        vis_ctx.reservoir = &state_->kv_reservoir;
-        vis_ctx.spill_moe = weights_->spill_moe.get();
-        vis_ctx.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
-        vis_ctx.release_prefill_scratch = [&]() { release_prefill_scratch(*state_); };
-        VisionVramGuard vis_guard = VisionVramGuard::acquire(vis_ctx, vis_need);
+        ReclaimTargets targets{};
+        targets.stream = s;
+        targets.vram_floor_bytes = cfg_.vram_floor_bytes;
+        targets.required_floor = cfg_.required_vram_floor();
+        targets.reservoir = &state_->kv_reservoir;
+        targets.moe_bank = &weights_->moe_cache;
+        targets.spill_moe = weights_->spill_moe.get();
+        targets.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
+        targets.clear_caches = [this] {
+            invalidate_step_graphs();
+            if (drafter_) drafter_->clear_caches();
+        };
+        targets.release_scratch = [this] { release_prefill_scratch(*state_); };
+        vis_loan = reclaim_vram(targets, vis_need);
+        VisionScratchGuard vis_guard(vision_.get(), s);
         enc_imgs.reserve(req.images.size());
         for (const PromptImage& img : req.images) {
+            if (req.cancel.is_requested()) {
+                out.cancelled = true;
+                return out;
+            }
             SEPPIA_CHECK(img.rgb != nullptr && !img.rgb->empty(),
                          "nemochonk::prefill: empty image payload");
             enc_imgs.push_back(vision_->encode(img.rgb->data(), img.height_px, img.width_px));
@@ -367,11 +383,10 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                 : 0u;
 
         std::size_t avail_span_bytes = 0;
-        if (const auto vram_info = cuda::try_device_vram_info()) {
+        if (const auto avail = cuda::try_available_vram_above_floor(-1, cfg_.vram_floor_bytes)) {
             constexpr std::size_t k_span_headroom = std::size_t{128} << 20;
-            const std::size_t free_above = vram_info->free_bytes > k_span_headroom
-                                               ? (vram_info->free_bytes - k_span_headroom)
-                                               : 0u;
+            const std::size_t free_above =
+                *avail > k_span_headroom ? (*avail - k_span_headroom) : 0u;
             if (weights_->spill_moe != nullptr && spill_guard.is_staged()) {
                 avail_span_bytes = std::min(spill_guard.span_plan().state_bytes, free_above);
             } else {
@@ -387,8 +402,8 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
             cuda::Arena pass_taps_arena;
             __nv_bfloat16* pass_taps = nullptr;
             if (capture_dflash_taps) {
-                pass_taps_arena = cuda::Arena(
-                    static_cast<std::size_t>(span_plan.span_tokens) * taps_bytes_per_tok);
+                pass_taps_arena.resize(
+                    static_cast<std::size_t>(span_plan.span_tokens) * taps_bytes_per_tok, s);
                 pass_taps = static_cast<__nv_bfloat16*>(pass_taps_arena.data());
             }
             struct DrainBeforeArenaRelease {

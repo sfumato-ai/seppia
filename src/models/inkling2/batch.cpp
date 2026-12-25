@@ -1,4 +1,7 @@
 #include "models/inkling2/internal.h"
+#include "models/common/elastic_vmm.h"
+
+#include "seppia/vram.h"
 
 #include "core/bump.h"
 #include "core/capacity.h"
@@ -154,7 +157,7 @@ void Inkling2Runtime::allocate_batch_state() {
 
     const std::size_t batch_scratch_b = std::max(measure_batch_scratch_bytes(max_rows),
                                                  std::size_t{4096});
-    state_->batch_scratch_arena.resize(batch_scratch_b);
+    state_->batch_scratch_arena.resize(batch_scratch_b, stream_.get());
 
     {
         Bump b = Bump::measure();
@@ -179,7 +182,7 @@ void Inkling2Runtime::allocate_batch_state() {
         const std::size_t o_ptrs = model::bump_offset(b, ptr_set_bytes, k_align);
         const std::size_t o_solo_ptrs = model::bump_offset(b, ptr_set_bytes, k_align);
 
-        state_->slot_meta_arena.resize(b.used_bytes(k_align));
+        state_->slot_meta_arena.resize(b.used_bytes(k_align), stream_.get());
         state_->dev_block_tables = reinterpret_cast<int32_t*>(state_->slot_meta_arena.at(o_bt));
         state_->dev_batch_tokens = reinterpret_cast<int64_t*>(state_->slot_meta_arena.at(o_toks));
         state_->dev_batch_pos = reinterpret_cast<int64_t*>(state_->slot_meta_arena.at(o_pos));
@@ -258,7 +261,7 @@ void Inkling2Runtime::allocate_batch_state() {
             ca_off[vu] = model::bump_offset(sb, conv_b, k_align);
             cm_off[vu] = model::bump_offset(sb, conv_b, k_align);
         }
-        state_->batch_spec_arena.resize(sb.used_bytes(k_align));
+        state_->batch_spec_arena.resize(sb.used_bytes(k_align), stream_.get());
         state_->batch_stash_max_rows = max_rows;
         state_->batch_full_kv_stash = state_->batch_spec_arena.at(o_full_kv);
         state_->batch_sliding_kv_stash = state_->batch_spec_arena.at(o_sliding_kv);
@@ -315,48 +318,80 @@ void Inkling2Runtime::init_batch_pool(const PoolConfig& cfg) {
     state_->batch_pool_initialized = true;
 }
 
-int Inkling2Runtime::grow_kv_pages(int target_pages) {
-    const int cur_pages = std::max(1, math::ceil_div(state_->max_ctx_tokens, k_page_tokens));
-    const int clamped = std::clamp(target_pages, cur_pages, std::max(cur_pages, state_->max_kv_pages));
-    if (clamped <= cur_pages) {
-        state_->mapped_kv_pages = cur_pages;
-        return cur_pages;
-    }
+namespace {
 
-    const std::size_t avail_above_floor = cuda::available_vram_above_floor(-1, cfg_.vram_floor_bytes);
-    const auto& layout = cfg_.memory_plan.kv_layout;
-    const auto budget = vram::sat_add(layout.mapped_bytes(cur_pages), avail_above_floor);
-    const int fit_pages = std::max(cur_pages, layout.fitting_pages(budget, clamped));
-    if (fit_pages < clamped) {
-        perf::state().note("kv_grow_vram_floor_clamped",
-                           "inkling2: VMM KV grow clamped to VRAM floor headroom");
+model::ElasticVmmResult run_inkling2_elastic_kv(State& st, const RuntimeConfig& cfg, Stream stream,
+                                                draft::Drafter* drafter, int target_pages,
+                                                int min_target_pages, bool is_grow,
+                                                bool release_to_driver,
+                                                std::function<void()> before_remap) {
+    const int cur_pages = std::max(1, math::ceil_div(st.max_ctx_tokens, k_page_tokens));
+    if (st.k_heaps[0].is_fallback()) {
+        return model::ElasticVmmResult{.mapped_pages = cur_pages};
     }
-
-    const int target_tokens = std::min(cfg_.max_ctx_tokens, fit_pages * k_page_tokens);
-    if (target_tokens > state_->max_ctx_tokens) {
-        invalidate_kv_graphs();
-        try {
-            state_->map_ctx(target_tokens, stream_.get());
-        } catch (const admission::Exhausted&) {
-            (void)cudaGetLastError();
-            perf::state().note("kv_grow_oom_clamped",
-                               "inkling2: VMM KV grow hit VRAM ceiling; kept prior mapping");
+    const std::size_t k_page_b = kv::k_bytes(st.kv_format, k_page_tokens);
+    const std::size_t v_page_b = kv::v_bytes(st.kv_format, k_page_tokens);
+    const std::size_t aux_page_b = kv::aux_bytes(st.kv_format, k_page_tokens);
+    std::vector<model::KvVmmPlane> planes;
+    planes.reserve(static_cast<std::size_t>(k_full_visits) * 3u);
+    for (int i = 0; i < k_full_visits; ++i) {
+        const auto idx = static_cast<std::size_t>(i);
+        planes.push_back({&st.k_heaps[idx], st.k_full[idx], k_page_b});
+        planes.push_back({&st.v_heaps[idx], st.v_full[idx], v_page_b});
+        if (aux_page_b > 0) {
+            planes.push_back({&st.aux_heaps[idx], st.aux_full[idx], aux_page_b});
         }
     }
-    state_->mapped_kv_pages = math::ceil_div(state_->max_ctx_tokens, k_page_tokens);
-    return state_->mapped_kv_pages;
+    const std::array<Stream, 1> aux_streams{stream};
+    const bool is_wddm = cfg.facts.is_wddm;
+    const std::optional<std::size_t> retry_floor =
+        cfg.has_user_vram_limit
+            ? std::nullopt
+            : std::optional<std::size_t>{vram::steady_floor_bytes(is_wddm, cfg.facts.vram_bytes)};
+    const model::ElasticVmmContext ctx{
+        .kv_planes = planes,
+        .reservoir = &st.kv_reservoir,
+        .moe_bank = nullptr,
+        .spill_moe = nullptr,
+        .drafter = drafter,
+        .stream = stream,
+        .aux_sync_streams = aux_streams,
+        .vram_floor_bytes = cfg.vram_floor_bytes,
+        .retry_vram_floor_bytes = retry_floor,
+        .init_mapped_pages = std::max(1, st.init_mapped_kv_pages),
+        .max_pages = std::max(1, st.max_kv_pages),
+        .current_mapped_pages = cur_pages,
+        .min_target_pages = min_target_pages,
+        .is_initial_map = false,
+        .is_wddm = is_wddm,
+        .release_to_driver = release_to_driver,
+        .log_prefix = "inkling2",
+        .before_remap = std::move(before_remap),
+    };
+    return is_grow ? model::ElasticVmmController::grow(ctx, target_pages)
+                   : model::ElasticVmmController::shrink(ctx, target_pages);
 }
 
-int Inkling2Runtime::shrink_kv_pages(int target_pages) {
-    const int min_pages = std::max(1, state_->init_mapped_kv_pages);
-    const int clamped = std::clamp(target_pages, min_pages, std::max(min_pages, state_->max_kv_pages));
-    const int target_tokens = std::min(cfg_.max_ctx_tokens, clamped * k_page_tokens);
-    if (target_tokens < state_->max_ctx_tokens) {
-        invalidate_kv_graphs();
-        state_->shrink_ctx(target_tokens, stream_.get());
-    }
-    state_->mapped_kv_pages = math::ceil_div(state_->max_ctx_tokens, k_page_tokens);
-    return state_->mapped_kv_pages;
+}  // namespace
+
+int Inkling2Runtime::grow_kv_pages(int target_pages, int min_target_pages) {
+    State& st = *state_;
+    const model::ElasticVmmResult res = run_inkling2_elastic_kv(
+        st, cfg_, stream_.get(), drafter_, target_pages, min_target_pages, true, false,
+        [this] { invalidate_kv_graphs(); });
+    st.mapped_kv_pages = res.mapped_pages;
+    st.max_ctx_tokens = std::min(cfg_.max_ctx_tokens, res.mapped_pages * k_page_tokens);
+    return st.mapped_kv_pages;
+}
+
+int Inkling2Runtime::shrink_kv_pages(int target_pages, bool release_to_driver) {
+    State& st = *state_;
+    const model::ElasticVmmResult res = run_inkling2_elastic_kv(
+        st, cfg_, stream_.get(), drafter_, target_pages, 0, false, release_to_driver,
+        [this] { invalidate_kv_graphs(); });
+    st.mapped_kv_pages = res.mapped_pages;
+    st.max_ctx_tokens = std::min(cfg_.max_ctx_tokens, res.mapped_pages * k_page_tokens);
+    return st.mapped_kv_pages;
 }
 
 void Inkling2Runtime::reset_slot(int32_t slot_id) {
@@ -694,7 +729,7 @@ void Inkling2Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
             if (slots < 1 || slots > state_->max_slots) continue;
             const bool fast = pruned_unembed_.ready ||
                               dense::supports_s8tc_q6k_topk(weights_->unembed, slots, 1);
-            const int bindings = slots == 1 ? state_->max_slots : 1;
+            const int bindings = slots == 1 ? std::min(state_->max_slots, 2) : 1;
             for (int first = 0; first < bindings; ++first) {
                 prepare_decode(*this, slots, fast, taps, first);
             }
@@ -704,7 +739,7 @@ void Inkling2Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                     continue;
                 }
                 prepare_batch(*this, {slots, rows, WarmHead::greedy, taps});
-                prepare_batch(*this, {slots, rows, WarmHead::dense, taps});
+                if (!fast) prepare_batch(*this, {slots, rows, WarmHead::dense, taps});
             }
         }
         state_->reset(stream_.get());

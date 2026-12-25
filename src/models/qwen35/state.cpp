@@ -6,11 +6,14 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "seppia/vram.h"
 #include "kernels/attn/gqa_qsa.h"
+#include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/moe/nvfp4_decode.h"
 #include "models/common/footprint.h"
-#include "models/common/vision_vram.h"
+#include "models/common/vision/layout.h"
+#include "models/common/vram_reclaim.h"
 #include "models/common/weight_layout.h"
 #include "nn/moe.h"
 #include "seppia/vram.h"
@@ -51,14 +54,52 @@ const void* byte_off_const(const void* base, int slot, int64_t stride) noexcept 
            static_cast<std::size_t>(slot) * static_cast<std::size_t>(stride);
 }
 
-void grow_and_zero_heap(cuda::Heap& heap, void* base, std::size_t target_bytes,
-                        std::size_t chunk_bytes, Stream stream, cuda::VmmReservoir* reservoir) {
-    const std::size_t prev = heap.mapped_bytes();
-    cuda::vmm_grow_elastic(heap, target_bytes, reservoir, chunk_bytes);
-    if (heap.mapped_bytes() > prev) {
-        CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(base) + prev, 0,
-                                   heap.mapped_bytes() - prev, stream));
+model::ElasticVmmResult run_qwen35_elastic_kv(State& state, Weights& weights,
+                                              const ModelConfig& model, const RuntimeConfig& cfg,
+                                              Stream stream, draft::Drafter* drafter,
+                                              int target_pages, int min_target_pages, bool is_grow,
+                                              bool release_to_driver, bool is_initial_map,
+                                              std::function<void()> before_remap) {
+    const KvPlaneBytes page_b =
+        layer_kv_bytes(state.kv_fmt, kernels::attn::k_kv_page_tokens, model);
+    const auto nf = static_cast<std::size_t>(state.num_full);
+    std::vector<model::KvVmmPlane> planes;
+    planes.reserve(nf * 3u);
+    for (std::size_t f = 0; f < nf; ++f) {
+        planes.push_back({&state.k_heaps[f], state.k_cache[f], page_b.k});
+        planes.push_back({&state.v_heaps[f], state.v_cache[f], page_b.v});
+        if (!state.aux_heaps.empty()) {
+            planes.push_back({&state.aux_heaps[f], state.aux_cache[f], page_b.aux});
+        }
     }
+    const std::array<Stream, 1> aux_streams{state.aux_stream.get()};
+    const bool is_wddm = cfg.facts.is_wddm;
+    const std::optional<std::size_t> retry_floor =
+        cfg.has_user_vram_limit
+            ? std::nullopt
+            : std::optional<std::size_t>{vram::steady_floor_bytes(is_wddm, cfg.facts.vram_bytes)};
+    const model::ElasticVmmContext ctx{
+        .kv_planes = planes,
+        .reservoir = &state.vmm_reservoir,
+        .moe_bank = &weights.moe_cache,
+        .spill_moe = weights.spill_moe.get(),
+        .drafter = drafter,
+        .stream = stream,
+        .aux_sync_streams = aux_streams,
+        .vram_floor_bytes = cfg.vram_floor_bytes,
+        .retry_vram_floor_bytes = retry_floor,
+        .init_mapped_pages = state.init_mapped_kv_pages,
+        .max_pages = state.max_kv_pages,
+        .current_mapped_pages = is_initial_map ? 0 : state.mapped_kv_pages,
+        .min_target_pages = min_target_pages,
+        .is_initial_map = is_initial_map,
+        .is_wddm = is_wddm,
+        .release_to_driver = release_to_driver,
+        .log_prefix = "qwen35",
+        .before_remap = std::move(before_remap),
+    };
+    return is_grow ? model::ElasticVmmController::grow(ctx, target_pages)
+                   : model::ElasticVmmController::shrink(ctx, target_pages);
 }
 
 void drain_prefill_tok_ring(State& st) {
@@ -197,7 +238,7 @@ void Qwen35Runtime::allocate_gdn_stash(int max_rows) {
     const std::size_t desc_off0 = model::bump_offset(sb, desc_b, k_align);
     const std::size_t desc_off1 = model::bump_offset(sb, desc_b, k_align);
 
-    state_->gdn_stash_arena = cuda::Arena(sb.used_bytes(k_align));
+    state_->gdn_stash_arena.resize(sb.used_bytes(k_align), stream_.get());
     auto* base = static_cast<std::byte*>(state_->gdn_stash_arena.data());
     for (int bank = 0; bank < 2; ++bank) {
         const auto bu = static_cast<std::size_t>(bank);
@@ -227,8 +268,8 @@ void Qwen35Runtime::allocate_gdn_stash(int max_rows) {
             2u * static_cast<std::size_t>(model_.kv_heads) *
             static_cast<std::size_t>(model_.head_dim) * sizeof(uint16_t);
         const std::size_t layer_b = math::align_up(static_cast<std::size_t>(max_rows) * row_b, k_align);
-        state_->seal_stash_arena =
-            cuda::Arena(static_cast<std::size_t>(state_->num_full) * layer_b);
+        state_->seal_stash_arena.resize(static_cast<std::size_t>(state_->num_full) * layer_b,
+                                        stream_.get());
         auto* sbase = static_cast<std::byte*>(state_->seal_stash_arena.data());
         for (int f = 0; f < state_->num_full; ++f) {
             state_->seal_kv_stash[static_cast<std::size_t>(f)] =
@@ -413,7 +454,7 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
     state_->checkpoint_slots = std::clamp(cfg.checkpoint_slots, 0, k_max_checkpoint_slots);
     state_->total_slots = state_->max_slots + state_->checkpoint_slots;
     state_->max_kv_pages = reserved_pages;
-    state_->mapped_kv_pages = initial_pages;
+    state_->mapped_kv_pages = 0;
     state_->init_mapped_kv_pages = std::max(1, initial_pages);
     state_->max_pages_per_slot = reserved_pages;
     state_->max_ctx = max_ctx;
@@ -427,9 +468,6 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
     const std::size_t res_k = static_cast<std::size_t>(reserved_pages) * page_b.k;
     const std::size_t res_v = static_cast<std::size_t>(reserved_pages) * page_b.v;
     const std::size_t res_a = static_cast<std::size_t>(reserved_pages) * page_b.aux;
-    const std::size_t init_k = static_cast<std::size_t>(initial_pages) * page_b.k;
-    const std::size_t init_v = static_cast<std::size_t>(initial_pages) * page_b.v;
-    const std::size_t init_a = static_cast<std::size_t>(initial_pages) * page_b.aux;
 
     const auto nf = static_cast<std::size_t>(state_->num_full);
     state_->k_cache.assign(nf, nullptr);
@@ -438,33 +476,27 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
     state_->k_heaps.clear();
     state_->v_heaps.clear();
     state_->aux_heaps.clear();
-    state_->kv_arena = cuda::Arena{};
+    state_->kv_arena.resize(0, stream);
 
     if (state_->kv_vmm && nf > 0) {
         state_->k_heaps.resize(nf);
         state_->v_heaps.resize(nf);
         if (res_a > 0) state_->aux_heaps.resize(nf);
-        const std::size_t k_chunk = std::max(page_b.k * 64u, std::size_t{2} << 20);
-        const std::size_t v_chunk = std::max(page_b.v * 64u, std::size_t{2} << 20);
-        const std::size_t a_chunk = std::max(page_b.aux * 64u, std::size_t{2} << 20);
         for (std::size_t f = 0; f < nf; ++f) {
             state_->k_heaps[f].reserve(res_k);
             state_->k_cache[f] = state_->k_heaps[f].base();
-            grow_and_zero_heap(state_->k_heaps[f], state_->k_cache[f], init_k, k_chunk, stream,
-                               &state_->vmm_reservoir);
             state_->v_heaps[f].reserve(res_v);
             state_->v_cache[f] = state_->v_heaps[f].base();
-            grow_and_zero_heap(state_->v_heaps[f], state_->v_cache[f], init_v, v_chunk, stream,
-                               &state_->vmm_reservoir);
             if (res_a > 0) {
                 state_->aux_heaps[f].reserve(res_a);
                 state_->aux_cache[f] = state_->aux_heaps[f].base();
-                grow_and_zero_heap(state_->aux_heaps[f], state_->aux_cache[f], init_a, a_chunk,
-                                   stream, &state_->vmm_reservoir);
             }
         }
+        const model::ElasticVmmResult init_res = run_qwen35_elastic_kv(
+            *state_, *weights_, model_, cfg_, stream, drafter_, initial_pages, 0, true, false,
+            true, {});
+        state_->mapped_kv_pages = init_res.mapped_pages;
     } else if (nf > 0) {
-        state_->mapped_kv_pages = reserved_pages;
         Bump kb = Bump::measure();
         std::vector<std::size_t> k_off(nf), v_off(nf), a_off(nf, 0);
         for (std::size_t f = 0; f < nf; ++f) {
@@ -472,7 +504,7 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
             v_off[f] = model::bump_offset(kb, res_v, k_align);
             if (res_a > 0) a_off[f] = model::bump_offset(kb, res_a, k_align);
         }
-        state_->kv_arena = cuda::Arena(kb.used_bytes(k_align));
+        state_->kv_arena.resize(kb.used_bytes(k_align), stream);
         CUDA_CHECK(cudaMemsetAsync(state_->kv_arena.data(), 0,
                                    state_->kv_arena.capacity_bytes(), stream));
         auto* base = static_cast<std::byte*>(state_->kv_arena.data());
@@ -481,6 +513,14 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
             state_->v_cache[f] = base + v_off[f];
             if (res_a > 0) state_->aux_cache[f] = base + a_off[f];
         }
+        state_->mapped_kv_pages = reserved_pages;
+    } else {
+        state_->mapped_kv_pages = initial_pages;
+    }
+    if (!state_->q8_workspace.data()) {
+        state_->q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
+        kernels::dense::init_q8_workspace(state_->q8_workspace.data(), state_->q8_workspace.bytes(),
+                                          stream);
     }
 
     const bool sealed = kv::is_sealed(state_->kv_fmt);
@@ -502,7 +542,7 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
             kw_off[f] = model::bump_offset(sb, slots_u * win_b, k_align);
             vw_off[f] = model::bump_offset(sb, slots_u * win_b, k_align);
         }
-        state_->seal_arena = cuda::Arena(sb.used_bytes(k_align));
+        state_->seal_arena.resize(sb.used_bytes(k_align), stream);
         CUDA_CHECK(cudaMemsetAsync(state_->seal_arena.data(), 0,
                                    state_->seal_arena.capacity_bytes(), stream));
         auto* base = static_cast<std::byte*>(state_->seal_arena.data());
@@ -546,7 +586,7 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
             slots_u * static_cast<std::size_t>(state_->gdn_rec_slot_stride_elems) * sizeof(float);
         const std::size_t rec_base_off =
             rec_total_b > 0 ? model::bump_offset(gb, rec_total_b, k_align) : 0;
-        state_->gdn_arena = cuda::Arena(gb.used_bytes(k_align));
+        state_->gdn_arena.resize(gb.used_bytes(k_align), stream);
         CUDA_CHECK(cudaMemsetAsync(state_->gdn_arena.data(), 0,
                                    state_->gdn_arena.capacity_bytes(), stream));
         auto* base = static_cast<std::byte*>(state_->gdn_arena.data());
@@ -624,7 +664,7 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
                          state_->batch_logits_rows, state_->max_slots, state_->max_pages_per_slot,
                          true, sizeof(StepInDev), sizeof(StepOutDev));
 
-    state_->fixed_arena = cuda::Arena(fl.total_bytes);
+    state_->fixed_arena.resize(fl.total_bytes, stream);
     CUDA_CHECK(cudaMemsetAsync(state_->fixed_arena.data(), 0,
                                state_->fixed_arena.capacity_bytes(), stream));
     auto* fbase = static_cast<std::byte*>(state_->fixed_arena.data());
@@ -744,54 +784,11 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
     cuda::sync_setup(stream);
 }
 
-namespace {
-
-model::ElasticVmmResult run_qwen35_elastic_kv(State& state, Weights& weights,
-                                              const ModelConfig& model, const RuntimeConfig& cfg,
-                                              Stream stream, int target_pages, bool is_grow,
-                                              std::function<void()> before_remap) {
-    const KvPlaneBytes page_b =
-        layer_kv_bytes(state.kv_fmt, kernels::attn::k_kv_page_tokens, model);
-    const std::size_t k_chunk = is_grow ? std::max(page_b.k * 64u, std::size_t{2} << 20) : 0;
-    const std::size_t v_chunk = is_grow ? std::max(page_b.v * 64u, std::size_t{2} << 20) : 0;
-    const std::size_t a_chunk = is_grow ? std::max(page_b.aux * 64u, std::size_t{2} << 20) : 0;
-    const auto nf = static_cast<std::size_t>(state.num_full);
-    std::vector<model::KvVmmPlane> planes;
-    planes.reserve(nf * 3u);
-    for (std::size_t f = 0; f < nf; ++f) {
-        planes.push_back({&state.k_heaps[f], state.k_cache[f], page_b.k, k_chunk});
-        planes.push_back({&state.v_heaps[f], state.v_cache[f], page_b.v, v_chunk});
-        if (!state.aux_heaps.empty()) {
-            planes.push_back({&state.aux_heaps[f], state.aux_cache[f], page_b.aux, a_chunk});
-        }
-    }
-    const model::ElasticVmmContext ctx{
-        .kv_planes = planes,
-        .reservoir = &state.vmm_reservoir,
-        .moe_bank = &weights.moe_cache,
-        .spill_moe = weights.spill_moe.get(),
-        .stream = stream,
-        .aux_sync_stream = nullptr,
-        .vram_floor_bytes = cfg.vram_floor_bytes,
-        .init_mapped_pages = state.init_mapped_kv_pages,
-        .max_pages = state.max_kv_pages,
-        .current_mapped_pages = state.mapped_kv_pages,
-        .is_initial_map = false,
-        .log_prefix = "qwen35",
-        .before_remap = std::move(before_remap),
-    };
-    return is_grow ? model::ElasticVmmController::grow(ctx, target_pages)
-                   : model::ElasticVmmController::shrink(ctx, target_pages);
-}
-
-}  // namespace
-
-int Qwen35Runtime::grow_kv_pages(int target_pages) {
+int Qwen35Runtime::grow_kv_pages(int target_pages, int min_target_pages) {
     if (!state_->batch_pool_initialized || !state_->kv_vmm) return state_->mapped_kv_pages;
-    const model::ElasticVmmResult res =
-        run_qwen35_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_pages, true,
-                              [this] { clear_all_graphs(); });
-    if (res.graphs_invalidated) clear_all_graphs();
+    const model::ElasticVmmResult res = run_qwen35_elastic_kv(
+        *state_, *weights_, model_, cfg_, stream_.get(), drafter_, target_pages, min_target_pages,
+        true, false, false, [this] { clear_all_graphs(); });
     state_->mapped_kv_pages = res.mapped_pages;
     return state_->mapped_kv_pages;
 }
@@ -810,14 +807,23 @@ void Qwen35Runtime::recover() {
     }
 }
 
-int Qwen35Runtime::shrink_kv_pages(int target_pages) {
+int Qwen35Runtime::shrink_kv_pages(int target_pages, bool release_to_driver) {
     if (!state_->batch_pool_initialized || !state_->kv_vmm) return state_->mapped_kv_pages;
-    const model::ElasticVmmResult res =
-        run_qwen35_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_pages, false,
-                              [this] { clear_all_graphs(); });
-    if (res.graphs_invalidated) clear_all_graphs();
+    const model::ElasticVmmResult res = run_qwen35_elastic_kv(
+        *state_, *weights_, model_, cfg_, stream_.get(), drafter_, target_pages, 0, false,
+        release_to_driver, false, [this] { clear_all_graphs(); });
     state_->mapped_kv_pages = res.mapped_pages;
     return state_->mapped_kv_pages;
+}
+
+void Qwen35Runtime::clamp_max_ctx_tokens(int new_max_ctx_tokens) {
+    if (!state_ || new_max_ctx_tokens <= 0 || new_max_ctx_tokens >= state_->max_ctx) return;
+    const int pt = kernels::attn::k_kv_page_tokens;
+    state_->max_ctx = new_max_ctx_tokens;
+    state_->max_kv_pages = std::min(state_->max_kv_pages, math::ceil_div(state_->max_ctx, pt));
+    state_->max_pages_per_slot = std::min(state_->max_pages_per_slot, state_->max_kv_pages);
+    state_->mapped_kv_pages = std::min(state_->mapped_kv_pages, state_->max_kv_pages);
+    state_->init_mapped_kv_pages = std::min(state_->init_mapped_kv_pages, state_->max_kv_pages);
 }
 
 void Qwen35Runtime::reset_state() {

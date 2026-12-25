@@ -99,6 +99,11 @@ class PeakRuntime final : public ModelRuntime {
     std::string_view default_model_id() const noexcept override { return family_name(); }
     int vocab_size() const noexcept override { return k_rows; }
     int max_ctx_tokens() const noexcept override { return config_.max_ctx_tokens; }
+    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override {
+        if (new_max_ctx_tokens > 0 && new_max_ctx_tokens < config_.max_ctx_tokens) {
+            config_.max_ctx_tokens = new_max_ctx_tokens;
+        }
+    }
     kv::Format kv_format() const noexcept override { return config_.memory_plan.resolved_kv_format; }
     bool has_vision() const noexcept override { return false; }
     bool has_drafter() const noexcept override { return false; }

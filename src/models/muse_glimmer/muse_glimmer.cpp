@@ -66,12 +66,7 @@ Runtime::Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     const int init_tokens =
         (cfg_.kv_grow && cuda::vmm_supported()) ? std::min(max_ctx, k_kv_grow_init_tokens) : max_ctx;
     const int init_pages = std::clamp(math::ceil_div(init_tokens, pt), 1, res_pages);
-    const auto& pool = cfg_.memory_plan.pool;
-    if (pool.ctx_tokens > 0) {
-        init_batch_pool(pool);
-    } else {
-        allocate_state_core(max_ctx, 1, res_pages, init_pages, 0);
-    }
+    allocate_state_core(max_ctx, 1, res_pages, init_pages, 0);
 
     if (cfg_.vision_mode != gpu::VisionMode::off && cfg_.vision_path) {
         vision_ = std::make_unique<VisionEncoder>(
@@ -115,6 +110,8 @@ draft::SharedWeights Runtime::shared_drafter_weights() const noexcept {
         .valid_vocab_size = weights_->arch.vocab_size,
         .image_placeholder_token_id = k_image_token_id,
         .embed_on_host = weights_->embed_on_host,
+        .q8_workspace_dev = state_ ? state_->q8_workspace.data() : nullptr,
+        .q8_workspace_bytes = state_ ? state_->q8_workspace.bytes() : 0,
     };
 }
 

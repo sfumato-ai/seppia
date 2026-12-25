@@ -1757,15 +1757,12 @@ void test_qwen4_probe_mega_rollback_and_sampler_parity() {
         fp_seal4.bytes_per_verify_row,
         q4::estimate_spec_verify_row_bytes(cfg, kv::Format::seal4, has_ple, 0) +
             models::sampler_per_verify_row_bytes(cfg.vocab_size));
-    constexpr std::size_t k_slot_graph_bytes = std::size_t{48} << 20;
     SEPPIA_TEST_EQ(
         fp_int8.bytes_per_slot_state,
-        fp_int8.bytes_per_checkpoint + models::sampler_per_slot_state_bytes(cfg.vocab_size) +
-            k_slot_graph_bytes);
+        fp_int8.bytes_per_checkpoint + models::sampler_per_slot_state_bytes(cfg.vocab_size));
     SEPPIA_TEST_EQ(
         fp_seal4.bytes_per_slot_state,
-        fp_seal4.bytes_per_checkpoint + models::sampler_per_slot_state_bytes(cfg.vocab_size) +
-            k_slot_graph_bytes);
+        fp_seal4.bytes_per_checkpoint + models::sampler_per_slot_state_bytes(cfg.vocab_size));
 }
 
 }  // namespace

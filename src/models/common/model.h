@@ -227,6 +227,7 @@ class ModelRuntime {
     virtual int vocab_size() const noexcept = 0;
     virtual int logits_row_stride() const noexcept { return vocab_size(); }
     virtual int max_ctx_tokens() const noexcept = 0;
+    virtual void clamp_max_ctx_tokens(int new_max_ctx_tokens) = 0;
     virtual kv::Format kv_format() const noexcept = 0;
     virtual std::size_t kv_bytes_for(int ctx_tokens) const noexcept {
         return kv::total_bytes(kv_format(), ctx_tokens, config());
@@ -261,12 +262,14 @@ class ModelRuntime {
     virtual void warm_batch_graphs(std::span<const int> slot_buckets,
                                    std::span<const int> verify_row_buckets,
                                    std::size_t vram_floor_bytes = 0) = 0;
-    virtual int grow_kv_pages(int target_pages) {
+    virtual int grow_kv_pages(int target_pages, int min_target_pages = 0) {
         (void)target_pages;
+        (void)min_target_pages;
         return batch_spec().mapped_kv_pages;
     }
-    virtual int shrink_kv_pages(int target_pages) {
+    virtual int shrink_kv_pages(int target_pages, bool release_to_driver = false) {
         (void)target_pages;
+        (void)release_to_driver;
         return batch_spec().mapped_kv_pages;
     }
     virtual void reset_state() = 0;

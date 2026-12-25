@@ -363,6 +363,18 @@ void run_qwen35_runtime_pack_pages_and_mtp_batch(const GpuContext& ctx,
     CUDA_CHECK(cudaStreamSynchronize(rt.stream()));
     SEPPIA_TEST_EQ(after_ckpt_toks[0], d_toks[0]);
     SEPPIA_TEST_EQ(after_ckpt_toks[1], d_toks[1]);
+
+    rt.clear_caches();
+    mtp.clear_caches();
+    const draft::Proposal p_after_clear = mtp.propose(77, 16, 0.0f, 0ULL, rt.stream());
+    SEPPIA_TEST_CHECK(p_after_clear.tokens_dev != nullptr);
+    std::array<int32_t, 2> after_clear_toks{};
+    CUDA_CHECK(cudaMemcpyAsync(after_clear_toks.data(), p_after_clear.tokens_dev,
+                               after_clear_toks.size() * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, rt.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(rt.stream()));
+    SEPPIA_TEST_EQ(after_clear_toks[0], d_toks[0]);
+    SEPPIA_TEST_EQ(after_clear_toks[1], d_toks[1]);
     std::printf("PASS qwen35 MtpDrafter C=4 realloc, checkpoint & graph replay roundtrip\n");
 }
 

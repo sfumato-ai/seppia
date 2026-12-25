@@ -127,6 +127,8 @@ struct RuntimeState {
     HostTablePrefetchWorker engram_worker;
 
     cuda::Arena scratch;
+    cuda::Arena prefill_io_arena;
+    cuda::DeviceBuffer q8_workspace;
     cuda::DeviceBuffer pos_dev;
     cuda::DeviceBuffer pos_i64_dev;
     cuda::DeviceBuffer tok_dev;
@@ -173,7 +175,7 @@ struct RuntimeState {
                              Stream stream);
 
     void reset(Stream stream);
-    void clear_graphs() noexcept { graphs.clear(); }
+    void clear_graphs(Stream stream) noexcept { graphs.clear(stream); }
     ParkedState park(Stream stream);
     void restore(const ParkedState& snap, Stream stream);
 };

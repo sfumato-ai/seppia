@@ -186,6 +186,7 @@ class SnapFakeRuntime final : public models::ModelRuntime {
     std::string_view default_model_id() const noexcept override { return "snap-fake"; }
     int vocab_size() const noexcept override { return cfg_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return max_ctx_; }
+    void clamp_max_ctx_tokens(int) override {}
     kv::Format kv_format() const noexcept override { return kv::Format::fp8; }
     bool has_vision() const noexcept override { return true; }
     image::GridSpec vision_grid() const noexcept override { return grid_; }
@@ -206,11 +207,11 @@ class SnapFakeRuntime final : public models::ModelRuntime {
         spec_.checkpoint_slots = cfg.checkpoint_slots;
         slot_pos_.assign(static_cast<std::size_t>(cfg.max_slots + cfg.checkpoint_slots), 0);
     }
-    int grow_kv_pages(int target_pages) override {
+    int grow_kv_pages(int target_pages, int = 0) override {
         spec_.mapped_kv_pages = std::min(spec_.max_kv_pages, std::max(spec_.mapped_kv_pages, target_pages));
         return spec_.mapped_kv_pages;
     }
-    int shrink_kv_pages(int target_pages) override {
+    int shrink_kv_pages(int target_pages, bool = false) override {
         spec_.mapped_kv_pages = std::max(0, std::min(spec_.mapped_kv_pages, target_pages));
         return spec_.mapped_kv_pages;
     }

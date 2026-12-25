@@ -61,6 +61,14 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     std::string_view default_model_id() const noexcept override { return "fake-batch"; }
     int vocab_size() const noexcept override { return cfg_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return max_ctx_; }
+    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override {
+        if (new_max_ctx_tokens > 0 && new_max_ctx_tokens < max_ctx_) {
+            max_ctx_ = new_max_ctx_tokens;
+            const int pt = spec_.page_tokens > 0 ? spec_.page_tokens : 16;
+            spec_.max_kv_pages = std::min(spec_.max_kv_pages, math::ceil_div(max_ctx_, pt));
+            spec_.mapped_kv_pages = std::min(spec_.mapped_kv_pages, spec_.max_kv_pages);
+        }
+    }
     kv::Format kv_format() const noexcept override { return kv_format_override; }
     bool has_vision() const noexcept override { return has_vision_override; }
     image::GridSpec vision_grid() const noexcept override {
@@ -89,7 +97,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
         slot_state_.assign(static_cast<std::size_t>(cfg.max_slots + cfg.checkpoint_slots), {});
     }
 
-    int grow_kv_pages(int target_pages) override {
+    int grow_kv_pages(int target_pages, int = 0) override {
         grow_kv_pages_calls.fetch_add(1, std::memory_order_relaxed);
         if (on_grow_kv) on_grow_kv(target_pages);
         if (allow_kv_growth && !allow_kv_growth(target_pages)) return spec_.mapped_kv_pages;
@@ -98,7 +106,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
         spec_.mapped_kv_pages = std::min(cap, std::max(spec_.mapped_kv_pages, target_pages));
         return spec_.mapped_kv_pages;
     }
-    int shrink_kv_pages(int target_pages) override {
+    int shrink_kv_pages(int target_pages, bool = false) override {
         shrink_kv_pages_calls.fetch_add(1, std::memory_order_relaxed);
         if (on_shrink_kv) on_shrink_kv(target_pages);
         spec_.mapped_kv_pages = std::max(0, std::min(spec_.mapped_kv_pages, target_pages));
@@ -4659,7 +4667,7 @@ void test_loop_required_pages_after_denial() {
                 if (typed) SEPPIA_TEST_THROWS(run(144), admission::Exhausted);
                 else SEPPIA_TEST_THROWS(run(144), std::runtime_error);
                 SEPPIA_TEST_CHECK(pages.empty());
-                SEPPIA_TEST_CHECK(attempts == std::vector<int>({64, 9}));
+                SEPPIA_TEST_CHECK(attempts == std::vector<int>({64, 9, 9}));
                 SEPPIA_TEST_EQ(loop.kv_pool().stats().active_pages, 0);
                 SEPPIA_TEST_EQ(loop.kv_pool().stats().mapped_pages, 8);
                 SEPPIA_TEST_EQ(run(32).generated_tokens, 1);
@@ -9737,6 +9745,143 @@ void test_issue567_parked_gauge_all_6_exits_double_preempt_and_tsan() {
     }
 }
 
+void test_m2_reconcile_post_capture_and_max_prompt_tokens() {
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    gpu::KvFormatFootprint kv_fp = gpu::KvFormatFootprint::layered(16, 4, 65536, 65536, 0, 4096);
+    kv_fp.vmm_grow_chunk_bytes = 2 * k_mib;
+
+    {
+        plan::PostCaptureReconcileInput in{};
+        in.planned_reserved_pages = 512;
+        in.initial_mapped_pages = 64;
+        in.free_vram_bytes = 600 * k_mib;
+        in.steady_floor_bytes = 200 * k_mib;
+        in.vmm_granularity_bytes = 2 * k_mib;
+        in.kv_layout = kv_fp;
+        in.is_auto_ctx = true;
+        const int clamped = plan::reconcile_post_capture_pages(in);
+        SEPPIA_TEST_CHECK(clamped >= 64 && clamped <= 512);
+
+        in.cap_bytes = 500 * k_mib;
+        in.observed_used_bytes = 460 * k_mib;
+        const int cap_clamped = plan::reconcile_post_capture_pages(in);
+        SEPPIA_TEST_CHECK(cap_clamped >= 64 && cap_clamped < clamped);
+
+        in.is_wddm = true;
+        const int wddm_clamped = plan::reconcile_post_capture_pages(in);
+        SEPPIA_TEST_CHECK(wddm_clamped >= 64 && wddm_clamped <= cap_clamped);
+
+        in.is_auto_ctx = false;
+        SEPPIA_TEST_EQ(plan::reconcile_post_capture_pages(in), 512);
+    }
+
+    {
+        plan::PostCaptureReconcileInput in{};
+        in.planned_reserved_pages = 512;
+        in.initial_mapped_pages = 64;
+        in.free_vram_bytes = 2048 * k_mib;
+        in.steady_floor_bytes = 200 * k_mib;
+        in.vmm_granularity_bytes = 2 * k_mib;
+        in.kv_layout = kv_fp;
+        in.uses_kv_resident = true;
+        in.host_pin_headroom_bytes = 32 * k_mib;
+        in.is_auto_ctx = true;
+        const int res_clamped = plan::reconcile_post_capture_pages(in);
+        SEPPIA_TEST_CHECK(res_clamped >= 64 && res_clamped < 512);
+    }
+
+    SEPPIA_TEST_EQ(plan::max_prompt_tokens(4096, 256, 16, kv::Format::fp8, false), 4095);
+    SEPPIA_TEST_EQ(plan::max_prompt_tokens(4096, 256, 16, kv::Format::seal4, true),
+                   (256 - 15) * 16 - 1);
+    SEPPIA_TEST_EQ(plan::max_prompt_tokens(2048, 256, 16, kv::Format::seal4, true), 2047);
+
+    auto make_m2_spec = [](int max_slots, int pages) {
+        return models::BatchSpec{
+            .branch_mode = models::BranchMode::any_page,
+            .page_tokens = 16,
+            .min_prefix_align_tokens = 16,
+            .max_slots = max_slots,
+            .recommended_max_slots = max_slots,
+            .max_kv_pages = pages,
+            .mapped_kv_pages = pages,
+        };
+    };
+
+    {
+        FakeBatchRuntime rt(make_m2_spec(2, 64), 1024);
+        rt.init_batch_pool({2, 64, 16, 0, 0});
+        engine::LoopHostOps ops{};
+        ops.on_worker_start = [&](engine::WorkerRole role) {
+            if (role == engine::WorkerRole::serving) rt.clamp_max_ctx_tokens(512);
+        };
+        engine::Loop loop(rt, nullptr, nullptr, {.prefill_chunk_tokens = 128}, std::move(ops));
+        SEPPIA_TEST_EQ(loop.kv_pool().config().reserved_max_pages, 32);
+        SEPPIA_TEST_EQ(rt.max_ctx_tokens(), 512);
+        const std::vector<int32_t> max_p(511, 7);
+        const GenerateStats gs = loop.generate(Prompt{.ids = max_p}, 1, Sampling{}, {}, {});
+        SEPPIA_TEST_EQ(gs.generated_tokens, 1);
+        const std::vector<int32_t> too_long(512, 7);
+        SEPPIA_TEST_THROWS((void)loop.generate(Prompt{.ids = too_long}, 1, Sampling{}, {}, {}),
+                           std::invalid_argument);
+        loop.kv_pool().verify_invariants();
+    }
+}
+
+void test_m2_single_slot_exception_isolation_and_control_fairness() {
+    auto make_m2_spec = [](int max_slots, int pages) {
+        return models::BatchSpec{
+            .branch_mode = models::BranchMode::any_page,
+            .page_tokens = 16,
+            .min_prefix_align_tokens = 16,
+            .max_slots = max_slots,
+            .recommended_max_slots = max_slots,
+            .max_kv_pages = pages,
+            .mapped_kv_pages = pages,
+        };
+    };
+    {
+        FakeBatchRuntime rt(make_m2_spec(2, 64), 1024);
+        rt.init_batch_pool({2, 64, 64, 0, 0});
+        std::atomic<bool> threw_once{false};
+        rt.on_prefill = [&](const models::PrefillRequest& req) {
+            if (!req.tokens.empty() && req.tokens[0] == 9999 &&
+                !threw_once.exchange(true, std::memory_order_acq_rel)) {
+                throw std::runtime_error("injected non-fatal single-slot prefill error");
+            }
+        };
+        engine::Loop loop(rt, nullptr, nullptr, {.prefill_chunk_tokens = 32});
+        const std::vector<int32_t> bad_p(32, 9999);
+        const std::vector<int32_t> good_p(32, 123);
+        auto f_bad = std::async(std::launch::async, [&] {
+            return loop.generate(Prompt{.ids = bad_p}, 4, Sampling{}, {}, {});
+        });
+        auto f_good = std::async(std::launch::async, [&] {
+            return loop.generate(Prompt{.ids = good_p}, 4, Sampling{}, {}, {});
+        });
+        SEPPIA_TEST_THROWS((void)f_bad.get(), std::runtime_error);
+        const GenerateStats good_res = f_good.get();
+        SEPPIA_TEST_EQ(good_res.generated_tokens, 4);
+        SEPPIA_TEST_CHECK(loop.is_healthy());
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        FakeBatchRuntime rt(make_m2_spec(1, 32), 512);
+        rt.init_batch_pool({1, 32, 32, 0, 0});
+        engine::Loop loop(rt, nullptr, nullptr, {.prefill_chunk_tokens = 32});
+        const std::vector<int32_t> p(32, 42);
+        auto f1 = std::async(std::launch::async, [&] {
+            return loop.generate(Prompt{.ids = p}, 4, Sampling{}, {}, {});
+        });
+        auto f2 = std::async(std::launch::async, [&] {
+            loop.clear_caches(tier::TierMask::l1_vram);
+        });
+        SEPPIA_TEST_EQ(f1.get().generated_tokens, 4);
+        f2.get();
+        loop.kv_pool().verify_invariants();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -9808,5 +9953,7 @@ int main() {
         test_tight_vram_checkpoint_slots_bind_pool_never_throws();
         test_issue568_idle_and_vision_reclaim_strict_proof();
         test_issue567_parked_gauge_all_6_exits_double_preempt_and_tsan();
+        test_m2_reconcile_post_capture_and_max_prompt_tokens();
+        test_m2_single_slot_exception_isolation_and_control_fairness();
     });
 }

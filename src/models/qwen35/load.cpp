@@ -1434,7 +1434,11 @@ void init_moe_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& mo
         if (lp.primary_vram_slots <= 0 && lp.fetch_scratch_slots <= 0) continue;
         const int layer_floor_slots =
             lp.fetch_scratch_slots > 0 ? 0 : std::min(lp.primary_vram_slots, min_live_floor);
-        const auto b = w.moe_cache.add_layer(lw.idx, experts, lp.primary_vram_slots,
+        const int va_slots =
+            (cfg.kv_grow && cuda::vmm_supported() && lp.fetch_scratch_slots == 0)
+                ? experts
+                : lp.primary_vram_slots;
+        const auto b = w.moe_cache.add_layer(lw.idx, experts, va_slots,
                                            lp.fetch_scratch_slots, layer_floor_slots, cfg.kv_grow,
                                            lw.moe.experts, lw.moe.cache, w.moe_pinned, w.heap, stream);
         if (b == 0) {

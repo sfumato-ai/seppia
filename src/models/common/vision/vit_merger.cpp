@@ -416,4 +416,11 @@ cuda::DeviceBuffer VitMergerEncoder::encode(const uint8_t* rgb, int height_px, i
     return out;
 }
 
+void VitMergerEncoder::release_scratch() noexcept {
+    if (!work_ && !rgb_stage_) return;
+    if (stream_ != nullptr) cuda::drain_teardown(stream_);
+    work_.reset();
+    rgb_stage_.reset();
+}
+
 }  // namespace seppia::models::vision

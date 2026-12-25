@@ -30,24 +30,77 @@ models::PoolConfig target_pool(const models::BatchSpec& limits, const draft::Slo
     if (options.max_batch_slots < 0) {
         throw std::invalid_argument("invalid target pool dimensions");
     }
-    const int target_checkpoints =
-        options.cache_isolation == tier::CacheIsolation::off
-            ? 0
-            : std::min(limits.checkpoint_slots, options.checkpoint_slots.value_or(1));
-    const gpu::PoolLimits pool_limits{
+    const gpu::PoolLimits pool_limits = gpu::build_pool_limits(gpu::PoolLimitsInput{
         .max_slots = limits.max_slots,
         .recommended_max_slots = limits.recommended_max_slots,
-        .target_active_slots = options.max_batch_slots ? options.max_batch_slots : 2,
         .checkpoint_slots = limits.checkpoint_slots,
-        .target_checkpoint_slots = target_checkpoints,
         .max_spec_verify_rows =
             std::min(limits.max_spec_verify_rows, draft::k_batch_max_verify_rows),
+        .requested_max_batch_slots = options.max_batch_slots,
+        .requested_checkpoint_slots = options.checkpoint_slots,
+        .cache_isolation_enabled = options.cache_isolation != tier::CacheIsolation::off,
+        .use_multi_slot_spec = options.use_multi_slot_spec,
         .max_neural_slots = caps.max_neural_slots,
         .max_suffix_slots = caps.max_suffix_slots,
         .auto_expand_slots = static_cast<bool>(accepts) && options.max_batch_slots == 0,
-        .use_multi_slot_spec = options.use_multi_slot_spec,
-    };
+    });
     return gpu::select_pool(pool_limits, layout, prefill_chunk_tokens, accepts, prepare_only);
+}
+
+int reconcile_post_capture_pages(const PostCaptureReconcileInput& in) noexcept {
+    const int floor_pages = std::max(1, in.initial_mapped_pages);
+    if (!in.is_auto_ctx || in.planned_reserved_pages <= floor_pages) {
+        return in.planned_reserved_pages;
+    }
+    std::size_t raw_free = vram::sat_sub(in.free_vram_bytes, in.steady_floor_bytes);
+    if (in.cap_bytes.has_value()) {
+        const std::size_t cap_headroom = vram::sat_sub(*in.cap_bytes, in.observed_used_bytes);
+        raw_free = std::min(raw_free, cap_headroom);
+    }
+    if (in.is_wddm) {
+        constexpr std::size_t k_wddm_cushion_bytes = std::size_t{64} << 20;
+        raw_free = vram::sat_sub(raw_free, k_wddm_cushion_bytes);
+    }
+    const std::size_t avail_vram = vram::sat_add(raw_free, in.elastic_reclaimable_bytes);
+    const std::size_t eff_gran =
+        std::max(in.vmm_granularity_bytes, in.kv_layout.vmm_grow_chunk_bytes);
+
+    auto extent_vram = [&](int pages) noexcept -> std::optional<std::size_t> {
+        return in.uses_kv_resident ? in.kv_layout.index_plane_extent(pages, eff_gran)
+                                   : in.kv_layout.extent(pages, eff_gran);
+    };
+    const auto base_vram = extent_vram(floor_pages);
+    if (!base_vram.has_value()) return floor_pages;
+
+    std::optional<std::size_t> base_host = std::nullopt;
+    if (in.uses_kv_resident) {
+        base_host = in.kv_layout.kv_planes_extent(floor_pages, 0);
+        if (!base_host.has_value()) return floor_pages;
+    }
+
+    auto fits = [&](int pages) noexcept -> bool {
+        const auto next_vram = extent_vram(pages);
+        if (!next_vram.has_value()) return false;
+        const std::size_t delta_vram = vram::sat_sub(*next_vram, *base_vram);
+        if (delta_vram > avail_vram) return false;
+        if (in.uses_kv_resident) {
+            const auto next_host = in.kv_layout.kv_planes_extent(pages, 0);
+            if (!next_host.has_value()) return false;
+            const std::size_t delta_host = vram::sat_sub(*next_host, *base_host);
+            if (delta_host > in.host_pin_headroom_bytes) return false;
+        }
+        return true;
+    };
+
+    if (fits(in.planned_reserved_pages)) return in.planned_reserved_pages;
+    int lo = floor_pages;
+    int hi = in.planned_reserved_pages;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (fits(mid)) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
 }
 
 void validate_bound_pool(const models::ModelRuntime& runtime, const draft::Drafter* drafter,

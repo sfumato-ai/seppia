@@ -4,6 +4,7 @@
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
+#include "models/common/spec/window.h"
 #include "models/qwen35/adapters.h"
 #include "models/qwen35/arch.h"
 #include "models/qwen35/prompt.h"
@@ -185,6 +186,8 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     fp.prefer_default_kv_format = true;
     fp.kv_backing = gpu::KvBacking::vmm_when_growing;
     const std::size_t full_layers = static_cast<std::size_t>(full_layer_count(cfg));
+    const std::size_t sampler_slot_bytes = sampler_per_slot_state_bytes(cfg.vocab_size);
+    const std::size_t sampler_verify_row = sampler_per_verify_row_bytes(cfg.vocab_size);
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
         fp.kv_fallback[i] = default_kv;
@@ -194,21 +197,46 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
         }
         const int page_tokens = kernels::attn::k_kv_page_tokens;
         const KvPlaneBytes page_pb = layer_kv_bytes(fmt, page_tokens, cfg);
-        fp.kv_by_format[i] = gpu::KvFormatFootprint::layered(
+        auto& kv_fp = fp.kv_by_format[i];
+        kv_fp = gpu::KvFormatFootprint::layered(
             page_tokens, full_layers, page_pb.k, page_pb.v, page_pb.aux);
+        const std::size_t fmt_ckpt_bytes = estimate_checkpoint_state_bytes(cfg, fmt);
+        const bool fmt_has_ckpt = gdn_layer_count(cfg) > 0 || kv::is_sealed(fmt);
+        kv_fp.has_slot_checkpoints = fmt_has_ckpt;
+        kv_fp.bytes_per_checkpoint = fmt_has_ckpt ? fmt_ckpt_bytes : std::size_t{0};
+        kv_fp.bytes_per_slot_state =
+            std::max(fp.bytes_per_slot_state, fmt_ckpt_bytes) + sampler_slot_bytes;
+        kv_fp.bytes_per_verify_row =
+            estimate_spec_verify_row_bytes(cfg, fmt, 0) + sampler_verify_row;
+        kv_fp.vmm_grow_chunk_bytes = std::size_t{2} << 20;
     }
     const kv::Format probe_kv_fmt =
         supports_kv_format(in.profile.precision.kv) ? in.profile.precision.kv : fp.default_kv_format;
-    const std::size_t ckpt_bytes = estimate_checkpoint_state_bytes(cfg, probe_kv_fmt);
-    constexpr std::size_t k_slot_graph_bytes = std::size_t{48} << 20;
-    fp.has_slot_checkpoints = gdn_layer_count(cfg) > 0 || kv::is_sealed(probe_kv_fmt);
-    fp.bytes_per_checkpoint = fp.has_slot_checkpoints ? ckpt_bytes : std::size_t{0};
-    fp.bytes_per_slot_state =
-        std::max(fp.bytes_per_slot_state, ckpt_bytes) +
-        sampler_per_slot_state_bytes(cfg.vocab_size) + k_slot_graph_bytes;
-    fp.bytes_per_verify_row =
-        estimate_spec_verify_row_bytes(cfg, probe_kv_fmt, 0) +
-        sampler_per_verify_row_bytes(cfg.vocab_size);
+    const auto& probe_kv = fp.kv_by_format[static_cast<std::size_t>(probe_kv_fmt)];
+    fp.has_slot_checkpoints = probe_kv.has_slot_checkpoints.value_or(false);
+    fp.bytes_per_checkpoint = probe_kv.bytes_per_checkpoint;
+    fp.bytes_per_slot_state = probe_kv.bytes_per_slot_state;
+    fp.bytes_per_verify_row = probe_kv.bytes_per_verify_row;
+    if (cfg.has_mtp && in.has_drafter && fp.drafter.native == draft::Kind::mtp) {
+        const int page_toks = kernels::attn::k_kv_page_tokens;
+        const KvPlaneBytes mtp_pb = layer_kv_bytes(probe_kv_fmt, page_toks, cfg);
+        const std::size_t mtp_page_bytes = mtp_pb.k + mtp_pb.v + mtp_pb.aux;
+        const std::size_t pending_h_bytes =
+            static_cast<std::size_t>(std::max(1, cfg.hidden)) * sizeof(uint16_t);
+        const MtpFootprintPlan mtp_plan = plan_mtp_footprint(MtpFootprintSpec{
+            .fitted_ctx_tokens = std::max(16, cfg.max_position_embeddings),
+            .min_ctx_tokens = 16,
+            .page_tokens = page_toks,
+            .bytes_per_page = mtp_page_bytes,
+            .fixed_extra_slot_bytes = pending_h_bytes,
+            .page_table_entry_bytes = sizeof(int32_t),
+            .requested_slots = k_mtp_max_neural_slots,
+            .usable_vram_bytes = in.facts.vram_bytes / 4u,
+            .total_vram_bytes = in.facts.vram_bytes,
+        });
+        fp.drafter.max_neural_slots = mtp_plan.max_neural_slots;
+        fp.drafter.neural_slot_bytes = mtp_plan.extra_slot_bytes;
+    }
     const bool embed_on_host = eff.weight_policy && eff.weight_policy->is_embed_host;
     const FixedArenaLayout fixed =
         plan_fixed_arena(cfg, in.facts, in.profile.precision.paths, embed_on_host, k_max_step_rows,

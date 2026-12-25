@@ -120,6 +120,7 @@ NemochonkRuntime::NemochonkRuntime(const RuntimeConfig& cfg, edit::Plan edit_pla
         (cfg_.kv_grow && cuda::vmm_supported()) ? std::min(max_ctx, k_kv_grow_init_tokens) : max_ctx;
     const int init_pages = std::clamp(math::ceil_div(init_tokens, pt), 1, res_pages);
     allocate_state_core(max_ctx, 1, res_pages, init_pages, 0);
+    weights_->moe_cache.bind_dispatch_change([this](bool direct) { bind_expert_dispatch(direct); });
     if (weights_->spill_moe != nullptr) {
         weights_->spill_moe->set_reservoir(&state_->kv_reservoir);
     }
@@ -179,6 +180,8 @@ draft::SharedWeights NemochonkRuntime::shared_drafter_weights() const noexcept {
         .valid_vocab_size = model_.vocab_size,
         .image_placeholder_token_id = weights_->arch.vision.image_token_id,
         .embed_on_host = weights_->embed_on_host,
+        .q8_workspace_dev = state_ ? state_->q8_workspace.data() : nullptr,
+        .q8_workspace_bytes = state_ ? state_->q8_workspace.bytes() : 0,
     };
 }
 

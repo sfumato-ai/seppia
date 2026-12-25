@@ -317,6 +317,7 @@ struct SpillMoe::Impl {
     int max_top_k = 0;
     int max_experts = 0;
     int crossover_tokens = 256;
+    CrossoverInput crossover_input{};
     double measured_pcie_gbps = k_default_pcie_gbps;
     std::size_t total_tab_elems = 0;
     std::size_t total_log_elems = 0;
@@ -1604,6 +1605,7 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
 
     cin.hit_rate = static_cast<double>(impl.layers[0].live_slots) /
                    static_cast<double>(impl.layers[0].desc.shape.experts);
+    impl.crossover_input = cin;
     impl.crossover_tokens = compute_crossover_tokens(cin);
 
     impl.prefill.pe128_offsets.resize(impl.layers.size());
@@ -2095,6 +2097,21 @@ void SpillMoe::recover(Stream compute_stream) {
         return;
     }
 
+    if (impl.prefill.active) {
+        impl.prefill.restore_slots.clear();
+        impl.prefill.pe128_tokens.assign(impl.layers.size(), 0);
+        impl.prefill.pe128_cursor.assign(impl.layers.size(), 0);
+        impl.prefill.off_experts.clear();
+        impl.prefill.bank_layer.fill(-1);
+        impl.prefill.bank_wave.fill(-1);
+        impl.prefill.bank_done_recorded.fill(false);
+        impl.prefill.io_stage_in_flight.fill(false);
+        impl.prefill.io_stage_pin = {};
+        impl.prefill.active_layer = -1;
+        impl.prefill.active = false;
+        impl.prefill.stream = nullptr;
+    }
+
     CUDA_CHECK(cudaMemsetAsync(impl.d_seq.data(), 0, sizeof(uint32_t), compute_stream));
     CUDA_CHECK(cudaMemsetAsync(impl.d_merge_state.data(), 0, sizeof(uint32_t), compute_stream));
     CUDA_CHECK(cudaMemsetAsync(impl.d_log_all.data(), 0xFF,
@@ -2102,6 +2119,14 @@ void SpillMoe::recover(Stream compute_stream) {
 
     impl.upload_slot_tables_async(compute_stream);
     cuda::sync_setup(compute_stream);
+
+    if (lent_bytes() > 0 && !is_fallback_vmm()) {
+        std::vector<int> max_counts;
+        max_counts.reserve(impl.layers.size());
+        for (const Impl::LayerRuntime& lr : impl.layers) max_counts.push_back(lr.max_slots);
+        restore_slots(max_counts, compute_stream, impl.reservoir);
+        cuda::sync_setup(compute_stream);
+    }
 }
 
 model::MoeCacheView SpillMoe::cache_view(bool startup) {
@@ -2148,15 +2173,37 @@ void SpillMoe::commit_slots(std::span<const int> counts, Stream stream) {
     auto& impl = *impl_;
     for (std::size_t i = 0; i < counts.size(); ++i) {
         auto& lr = impl.layers.at(i);
-        if (counts[i] == lr.live_slots) continue;
+        const int old_live = lr.live_slots;
+        if (counts[i] == old_live) continue;
         Impl::clear_layer_claims(lr);
         lr.lru.resize_live_slots(counts[i]);
         lr.live_slots = counts[i];
+        if (counts[i] > old_live) {
+            const auto table = lr.lru.expert_to_slot();
+            std::vector<std::pair<int32_t, int>> seed_list;
+            seed_list.reserve(static_cast<std::size_t>(counts[i] - old_live));
+            int next_expert = 0;
+            for (int s = old_live; s < counts[i]; ++s) {
+                if (lr.lru.slot_state(s) != SlotState::empty) continue;
+                while (next_expert < lr.desc.shape.experts &&
+                       table[static_cast<std::size_t>(next_expert)] >= 0) {
+                    ++next_expert;
+                }
+                if (next_expert >= lr.desc.shape.experts) break;
+                seed_list.emplace_back(next_expert, s);
+                ++next_expert;
+            }
+            if (!seed_list.empty()) {
+                impl.warm_experts_batch_async(lr, seed_list, stream);
+                for (const auto& [eid, slot] : seed_list) {
+                    lr.lru.warm_slot(slot, eid);
+                }
+            }
+        }
     }
     impl.upload_slot_tables_async(stream);
     const auto mapped = impl.current_mapped_bytes();
-    if (mapped > impl.initial_vmm_bytes) throw std::logic_error("overfilled spill cache");
-    impl.lent_bytes = impl.initial_vmm_bytes - mapped;
+    impl.lent_bytes = impl.initial_vmm_bytes > mapped ? (impl.initial_vmm_bytes - mapped) : 0;
 }
 
 void SpillMoe::fill(Stream stream) {
@@ -2166,71 +2213,62 @@ void SpillMoe::fill(Stream stream) {
     cuda::sync_setup(impl.copy_stream.get());
     cuda::sync_setup(stream);
     const auto view = cache_view(true);
-    auto& ledger = cuda::memory_ledger();
-    const auto verify = [&] {
-        ledger.refresh(cuda::observe_memory);
-        ledger.verify();
-    };
-    verify();
-    const auto snapshot = ledger.snapshot();
-    const auto counts = model::fit_cache_prefix({snapshot.limits, snapshot.epoch},
-                                                impl.cfg.device_id, view.layers, view.planes);
-    if (counts == view.live) return;
-    try {
-        for (std::size_t i = 0; i < view.planes.size(); ++i) {
-            const auto& plane = view.planes[i];
-            const auto target = model::moe_plane_target_bytes(plane, counts.at(plane.layer_index));
-            if (target > plane.mapped_bytes) view.heaps[i]->grow(target, plane.granularity_bytes);
-        }
-        verify();
-    } catch (const admission::Exhausted&) {
-        for (std::size_t i = 0; i < view.planes.size(); ++i) {
-            auto& heap = *view.heaps[i];
-            const auto previous = view.planes[i].mapped_bytes;
-            if (heap.mapped_bytes() > previous) heap.shrink(previous);
-            if (heap.mapped_bytes() != previous) {
-                throw std::logic_error("failed to restore the protected spill cache");
-            }
-        }
-        verify();
-        perf::state().note_engine("expert_fill_pressure", "retained the prepared spill cache");
-        return;
+    const model::FillElasticResult filled = model::fill_elastic_prefix(
+        impl.cfg.device_id, stream, view.layers, view.planes, view.heaps, view.live);
+    if (filled.hit_pressure) {
+        perf::state().note_engine("expert_fill_pressure",
+                                  "backed off spill cache fill to fit VRAM budget");
     }
-    for (std::size_t i = 0; i < counts.size(); ++i) {
-        auto& lr = impl.layers[i];
-        if (counts[i] == lr.live_slots) continue;
-        Impl::clear_layer_claims(lr);
-        const auto table = lr.lru.expert_to_slot();
-        std::vector<std::pair<int32_t, int>> seed_list;
-        seed_list.reserve(static_cast<std::size_t>(counts[i]));
-        for (int s = 0; s < counts[i]; ++s) {
-            if (table[static_cast<std::size_t>(s)] != s) {
-                seed_list.emplace_back(s, s);
+    const auto& counts = filled.counts;
+    if (counts.size() == impl.layers.size() && counts != view.live) {
+        for (std::size_t i = 0; i < counts.size(); ++i) {
+            auto& lr = impl.layers[i];
+            if (counts[i] == lr.live_slots) continue;
+            Impl::clear_layer_claims(lr);
+            const auto table = lr.lru.expert_to_slot();
+            std::vector<std::pair<int32_t, int>> seed_list;
+            seed_list.reserve(static_cast<std::size_t>(counts[i]));
+            for (int s = 0; s < counts[i]; ++s) {
+                if (table[static_cast<std::size_t>(s)] != s) {
+                    seed_list.emplace_back(s, s);
+                }
+            }
+            impl.warm_experts_batch_async(lr, seed_list, stream);
+            lr.lru.seed_initial(counts[i]);
+            lr.max_slots = lr.live_slots = counts[i];
+        }
+        impl.upload_slot_tables_async(stream);
+        cuda::sync_setup(stream);
+        for (const Impl::LayerRuntime& lr : impl.layers) {
+            if (!lr.desc.is_host_unpinned) continue;
+            const auto drop_resident = [&](const os::MappedFile* file, const void* base_ptr,
+                                           std::size_t stride) {
+                if (file == nullptr || base_ptr == nullptr || lr.live_slots <= 0) return;
+                file->advise_dontneed_range(
+                    static_cast<const std::byte*>(base_ptr),
+                    static_cast<std::size_t>(lr.live_slots) * stride);
+            };
+            for (std::size_t p = 0; p < k_spill_planes; ++p) {
+                if (lr.desc.plane_strides[p] > 0u) {
+                    drop_resident(lr.desc.plane_files[p],
+                                  expert_plane_ptr(lr.desc.host_experts, p),
+                                  lr.desc.plane_strides[p]);
+                }
             }
         }
-        impl.warm_experts_batch_async(lr, seed_list, stream);
-        lr.lru.seed_initial(counts[i]);
-        lr.max_slots = lr.live_slots = counts[i];
+    } else if (counts.size() == impl.layers.size()) {
+        for (std::size_t i = 0; i < counts.size(); ++i) {
+            impl.layers[i].max_slots = counts[i];
+        }
     }
-    impl.upload_slot_tables_async(stream);
-    cuda::sync_setup(stream);
-    for (const Impl::LayerRuntime& lr : impl.layers) {
-        if (!lr.desc.is_host_unpinned) continue;
-        const auto drop_resident = [&](const os::MappedFile* file, const void* base_ptr,
-                                       std::size_t stride) {
-            if (file == nullptr || base_ptr == nullptr || lr.live_slots <= 0) return;
-            file->advise_dontneed_range(
-                static_cast<const std::byte*>(base_ptr),
-                static_cast<std::size_t>(lr.live_slots) * stride);
-        };
-        for (std::size_t p = 0; p < k_spill_planes; ++p) {
-            if (lr.desc.plane_strides[p] > 0u) {
-                drop_resident(lr.desc.plane_files[p], expert_plane_ptr(lr.desc.host_experts, p),
-                              lr.desc.plane_strides[p]);
-            }
-        }
+    if (!impl.layers.empty() && impl.layers[0].desc.shape.experts > 0) {
+        impl.crossover_input.hit_rate =
+            static_cast<double>(impl.layers[0].live_slots) /
+            static_cast<double>(impl.layers[0].desc.shape.experts);
+        impl.crossover_tokens = compute_crossover_tokens(impl.crossover_input);
     }
     impl.initial_vmm_bytes = impl.current_mapped_bytes();
+    impl.lent_bytes = 0;
 }
 
 void SpillMoe::lend_slots(const model::MoeCacheView& view, std::span<const int> counts,
@@ -2248,7 +2286,7 @@ void SpillMoe::lend_slots(const model::MoeCacheView& view, std::span<const int> 
 }
 
 void SpillMoe::restore_slots(std::span<const int> counts, Stream stream,
-                            cuda::VmmReservoir* reservoir) {
+                             cuda::VmmReservoir* reservoir) {
     auto view = cache_view();
     for (std::size_t i = 0; i < counts.size(); ++i) {
         if (counts[i] > view.layers.at(i).max_slots) {
@@ -2256,10 +2294,19 @@ void SpillMoe::restore_slots(std::span<const int> counts, Stream stream,
         }
         view.layers[i].max_slots = counts[i];
     }
+    for (auto& mp : view.planes) {
+        mp.max_slots = view.layers[mp.layer_index].max_slots;
+    }
     const model::ElasticStepInput input{.shrink = true, .device = impl_->cfg.device_id};
-    const auto plan = view.apply(input, {}, view.heaps, reservoir);
-    if (!plan.is_noop && plan.fit) commit_slots(plan.counts, stream);
-    if (!std::ranges::equal(plan.fit ? plan.counts : view.live, counts)) {
+    const auto applied = view.apply(
+        input, {}, view.heaps, reservoir, stream, {}, {}, {}, {},
+        [&]() {
+            auto cur = cache_view();
+            for (auto& mp : cur.planes) mp.max_slots = view.layers[mp.layer_index].max_slots;
+            return cur.planes;
+        });
+    if (applied.applied && !applied.plan.counts.empty()) commit_slots(applied.plan.counts, stream);
+    if (!std::ranges::equal(applied.applied ? applied.plan.counts : view.live, counts)) {
         perf::state().note("expert_restore_pressure", "retained a partial spill cache");
     }
 }
@@ -2421,7 +2468,7 @@ std::unique_ptr<SpillMoe> try_create_pinned_hybrid_spill(
     scfg.max_decode_rows = k_spill_max_decode_rows;
     scfg.use_l2_prefetch = true;
     scfg.use_vmm = use_vmm;
-    scfg.require_profitable = !plan.spill_mode_explicit;
+    scfg.require_profitable = !plan.spill_mode_explicit && plan.gpu_floor_fits_reserved_kv;
     const bool use_initial_vmm_slots = scfg.use_vmm && cuda::vmm_supported(scfg.device_id);
 
     std::vector<PinnedSpillLayerBinding> bound_layers;

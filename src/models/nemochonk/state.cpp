@@ -1,15 +1,19 @@
 #include "models/nemochonk/state.h"
 
+#include "core/admission.h"
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "seppia/vram.h"
+#include "gpu/layout.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "kernels/moe/moe.h"
-#include "models/common/vision_vram.h"
+#include "models/common/vision/layout.h"
+#include "models/common/vram_reclaim.h"
 #include "models/common/weight_layout.h"
 
 #include <cuda_runtime.h>
@@ -134,10 +138,10 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
     const int res_pages = std::max(1, reserved_kv_pages);
     const int init_pages = std::clamp(initial_kv_pages > 0 ? initial_kv_pages : res_pages, 1, res_pages);
     st.max_kv_pages = res_pages;
-    st.mapped_kv_pages = init_pages;
+    st.mapped_kv_pages = 0;
     st.max_ctx = max_ctx_tokens;
-    st.mapped_ctx = init_pages * pt;
-    st.init_mapped_ctx = st.mapped_ctx;
+    st.mapped_ctx = 0;
+    st.init_mapped_ctx = std::min(st.max_ctx, init_pages * pt);
     st.max_pages_per_slot = math::ceil_div(st.max_ctx, pt);
     st.kv_grow_active = cfg_.kv_grow && cuda::vmm_supported() && (init_pages < res_pages);
 
@@ -206,12 +210,20 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
                 .max_active_slots = st.max_slots,
                 .sparse_block_tokens = ratio,
                 .max_selected_blocks_per_row = top_blocks,
-                .max_step_rows = std::max(k_max_step_rows, std::max(1, max_verify_rows)),
+                .max_step_rows = gpu::kv_resident_max_step_rows(max_verify_rows, k_max_step_rows,
+                                                                st.max_slots),
                 .prefill_stage_pages = stage_pages,
                 .planes = planes,
-                .headroom_bytes = 0,
+                .headroom_bytes = vram::k_min_host_headroom_bytes,
             },
             stream_.get());
+    }
+    st.mapped_kv_pages = init_pages;
+    st.mapped_ctx = std::min(st.max_ctx, init_pages * pt);
+    if (!st.q8_workspace.data()) {
+        st.q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
+        kernels::dense::init_q8_workspace(st.q8_workspace.data(), st.q8_workspace.bytes(),
+                                          stream_.get());
     }
 
     if (kv::is_sealed(fmt) && st.num_dsa > 0) {
@@ -223,7 +235,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
             static_cast<std::size_t>(st.num_dsa) * 2u *
             (static_cast<std::size_t>(total_slots) * static_cast<std::size_t>(st.sink_slot_stride) +
              static_cast<std::size_t>(total_slots) * static_cast<std::size_t>(st.win_slot_stride));
-        st.kv_fixed_arena = cuda::Arena(total_fixed);
+        st.kv_fixed_arena.resize(total_fixed, stream_.get());
         CUDA_CHECK(cudaMemsetAsync(st.kv_fixed_arena.data(), 0, total_fixed, stream_.get()));
         auto* p = static_cast<std::byte*>(st.kv_fixed_arena.data());
         for (int f = 0; f < st.num_dsa; ++f) {
@@ -264,7 +276,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         const std::size_t gdp_total =
             static_cast<std::size_t>(total_slots) * rec_slot_bytes +
             static_cast<std::size_t>(st.num_gdp) * conv_layer_bytes;
-        st.gdp_arena = cuda::Arena(gdp_total);
+        st.gdp_arena.resize(gdp_total, stream_.get());
         CUDA_CHECK(cudaMemsetAsync(st.gdp_arena.data(), 0, gdp_total, stream_.get()));
 
         st.gdp_rec.resize(static_cast<std::size_t>(st.num_gdp));
@@ -341,7 +353,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
             math::align_up(k_max_active_slots * sizeof(kernels::SlotInput), k_align) +
             math::align_up(k_max_active_slots * sizeof(int32_t), k_align) +
             math::align_up(k_max_active_slots * sizeof(kernels::SlotTreeCommit), k_align);
-        st.gdp_stash_arena = cuda::Arena(stash_total);
+        st.gdp_stash_arena.resize(stash_total, stream_.get());
         CUDA_CHECK(cudaMemsetAsync(st.gdp_stash_arena.data(), 0, stash_total, stream_.get()));
 
         auto* sp = static_cast<std::byte*>(st.gdp_stash_arena.data());
@@ -407,7 +419,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         const std::size_t blog_off = model::bump_offset(
             mb, static_cast<std::size_t>(bl_rows) * static_cast<std::size_t>(model_.vocab_size) *
                     sizeof(float));
-        st.slot_meta_arena = cuda::Arena(mb.offset);
+        st.slot_meta_arena.resize(mb.offset, stream_.get());
         CUDA_CHECK(cudaMemsetAsync(st.slot_meta_arena.data(), 0, mb.offset, stream_.get()));
         auto* base = static_cast<std::byte*>(st.slot_meta_arena.data());
         st.dev_block_tables = reinterpret_cast<int32_t*>(base + bt_off);
@@ -485,7 +497,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         const std::size_t temit_off =
             model::bump_offset(fb, k_nemochonk_max_tree_nodes * sizeof(int32_t));
 
-        st.fixed_io_arena = cuda::Arena(fb.offset);
+        st.fixed_io_arena.resize(fb.offset, stream_.get());
         CUDA_CHECK(cudaMemsetAsync(st.fixed_io_arena.data(), 0, fb.offset, stream_.get()));
         auto* base = static_cast<std::byte*>(st.fixed_io_arena.data());
         st.step_in_dev = reinterpret_cast<StepInDev*>(base + in_off);
@@ -661,7 +673,7 @@ void NemochonkRuntime::ensure_taps_buffers() {
     const std::size_t taps_b = math::align_up(static_cast<std::size_t>(need_rows) * row_bytes, k_align);
     const std::size_t comp_b =
         math::align_up(static_cast<std::size_t>(k_max_wide_verify_m) * row_bytes, k_align);
-    state_->taps_arena = cuda::Arena(taps_b + comp_b);
+    state_->taps_arena.resize(taps_b + comp_b, stream_.get());
     CUDA_CHECK(cudaMemsetAsync(state_->taps_arena.data(), 0, taps_b + comp_b, stream_.get()));
     auto* base = static_cast<std::byte*>(state_->taps_arena.data());
     state_->dev_taps = reinterpret_cast<__nv_bfloat16*>(base);
@@ -676,7 +688,7 @@ void NemochonkRuntime::ensure_prefill_taps_cap(int rows) {
     const std::size_t bytes = static_cast<std::size_t>(rows) *
                               static_cast<std::size_t>(num_taps_) *
                               static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
-    state_->prefill_taps_arena = cuda::Arena(bytes);
+    state_->prefill_taps_arena.resize(bytes, stream_.get());
     state_->dev_prefill_taps = static_cast<__nv_bfloat16*>(state_->prefill_taps_arena.data());
     state_->dev_prefill_taps_cap_rows = rows;
 }
@@ -685,75 +697,108 @@ namespace {
 
 model::ElasticVmmResult run_nemochonk_elastic_kv(State& st, Weights& weights,
                                                  const ModelConfig& model, const RuntimeConfig& cfg,
-                                                 Stream stream, int target_pages, bool is_grow,
+                                                 Stream stream, draft::Drafter* drafter,
+                                                 int target_pages, int min_target_pages,
+                                                 bool is_grow, bool release_to_driver,
                                                  std::function<void()> before_remap) {
     const int pt = kernels::attn::k_kv_page_tokens;
     const KvLayerBytes page_b = single_layer_kv_bytes(st.kv_fmt, pt, model);
     const bool kv_res = st.kv_resident.is_active();
-    if (kv_res && is_grow) {
-        st.kv_resident.ensure_pages(target_pages, stream);
-    }
     std::vector<model::KvVmmPlane> planes;
     planes.reserve(static_cast<std::size_t>(st.num_dsa) * (kv_res ? 1u : 4u));
     for (int f = 0; f < st.num_dsa; ++f) {
         const auto fi = static_cast<std::size_t>(f);
-        const std::size_t chunk =
-            is_grow ? std::max<std::size_t>(st.idx_pool_heaps[fi].granularity_bytes(),
-                                            std::size_t{2} << 20)
-                    : 0;
         if (!kv_res) {
-            planes.push_back({&st.kv_k_heaps[fi], st.kv_k[fi], page_b.k, chunk});
-            planes.push_back({&st.kv_v_heaps[fi], st.kv_v[fi], page_b.v, chunk});
+            planes.push_back({&st.kv_k_heaps[fi], st.kv_k[fi], page_b.k});
+            planes.push_back({&st.kv_v_heaps[fi], st.kv_v[fi], page_b.v});
             if (page_b.aux > 0) {
-                planes.push_back({&st.kv_aux_heaps[fi], st.kv_aux[fi], page_b.aux, chunk});
+                planes.push_back({&st.kv_aux_heaps[fi], st.kv_aux[fi], page_b.aux});
             }
         }
         if (page_b.pool > 0) {
-            planes.push_back({&st.idx_pool_heaps[fi], st.idx_k_pool[fi], page_b.pool, chunk});
+            planes.push_back({&st.idx_pool_heaps[fi], st.idx_k_pool[fi], page_b.pool});
         }
     }
+    const std::array<Stream, 2> aux_streams{st.prefetch_stream_.get(), st.shared_stream_.get()};
+    const bool is_wddm = cfg.facts.is_wddm;
+    const std::optional<std::size_t> retry_floor =
+        cfg.has_user_vram_limit
+            ? std::nullopt
+            : std::optional<std::size_t>{vram::steady_floor_bytes(is_wddm, cfg.facts.vram_bytes)};
+    const int prev_pages = st.mapped_kv_pages;
     const model::ElasticVmmContext ctx{
         .kv_planes = planes,
         .reservoir = &st.kv_reservoir,
         .moe_bank = kv_res ? nullptr : &weights.moe_cache,
         .spill_moe = kv_res ? nullptr : weights.spill_moe.get(),
+        .drafter = drafter,
         .stream = stream,
-        .aux_sync_stream = st.prefetch_stream_.get(),
+        .aux_sync_streams = aux_streams,
         .vram_floor_bytes = cfg.vram_floor_bytes,
+        .retry_vram_floor_bytes = retry_floor,
         .init_mapped_pages = std::max(1, st.init_mapped_ctx / pt),
         .max_pages = st.max_kv_pages,
-        .current_mapped_pages = st.mapped_kv_pages,
+        .current_mapped_pages = prev_pages,
+        .min_target_pages = min_target_pages,
         .is_initial_map = false,
+        .is_wddm = is_wddm,
+        .release_to_driver = release_to_driver,
         .log_prefix = "nemochonk",
         .before_remap = std::move(before_remap),
     };
-    return is_grow ? model::ElasticVmmController::grow(ctx, target_pages)
-                   : model::ElasticVmmController::shrink(ctx, target_pages);
+    const model::ElasticVmmResult res =
+        is_grow ? model::ElasticVmmController::grow(ctx, target_pages)
+                : model::ElasticVmmController::shrink(ctx, target_pages);
+    if (kv_res && is_grow && res.mapped_pages > prev_pages) {
+        try {
+            st.kv_resident.ensure_pages(res.mapped_pages, stream);
+        } catch (const admission::Exhausted&) {
+            model::ElasticVmmContext rb = ctx;
+            rb.current_mapped_pages = res.mapped_pages;
+            rb.init_mapped_pages = prev_pages;
+            rb.before_remap = {};
+            (void)model::ElasticVmmController::shrink(rb, prev_pages);
+            return model::ElasticVmmResult{.mapped_pages = prev_pages,
+                                           .graphs_invalidated = res.graphs_invalidated,
+                                           .oom_clamped = true};
+        }
+    }
+    return res;
 }
 
 }  // namespace
 
-int NemochonkRuntime::grow_kv_pages(int target_pages) {
+int NemochonkRuntime::grow_kv_pages(int target_pages, int min_target_pages) {
     State& st = *state_;
-    const model::ElasticVmmResult res =
-        run_nemochonk_elastic_kv(st, *weights_, model_, cfg_, stream_.get(), target_pages, true,
-                                 [this] { invalidate_step_graphs(); });
-    if (res.graphs_invalidated) invalidate_step_graphs();
+    const model::ElasticVmmResult res = run_nemochonk_elastic_kv(
+        st, *weights_, model_, cfg_, stream_.get(), drafter_, target_pages, min_target_pages, true,
+        false, [this] { invalidate_step_graphs(); });
     st.mapped_kv_pages = res.mapped_pages;
-    st.mapped_ctx = res.mapped_pages * kernels::attn::k_kv_page_tokens;
+    st.mapped_ctx = std::min(st.max_ctx, res.mapped_pages * kernels::attn::k_kv_page_tokens);
     return st.mapped_kv_pages;
 }
 
-int NemochonkRuntime::shrink_kv_pages(int target_pages) {
+int NemochonkRuntime::shrink_kv_pages(int target_pages, bool release_to_driver) {
     State& st = *state_;
     flush_pending_gdp_if_needed(stream_.get());
-    const model::ElasticVmmResult res =
-        run_nemochonk_elastic_kv(st, *weights_, model_, cfg_, stream_.get(), target_pages, false,
-                                 [this] { invalidate_step_graphs(); });
-    if (res.graphs_invalidated) invalidate_step_graphs();
+    const model::ElasticVmmResult res = run_nemochonk_elastic_kv(
+        st, *weights_, model_, cfg_, stream_.get(), drafter_, target_pages, 0, false,
+        release_to_driver, [this] { invalidate_step_graphs(); });
     st.mapped_kv_pages = res.mapped_pages;
-    st.mapped_ctx = res.mapped_pages * kernels::attn::k_kv_page_tokens;
+    st.mapped_ctx = std::min(st.max_ctx, res.mapped_pages * kernels::attn::k_kv_page_tokens);
     return st.mapped_kv_pages;
+}
+
+void NemochonkRuntime::clamp_max_ctx_tokens(int new_max_ctx_tokens) {
+    if (!state_ || new_max_ctx_tokens <= 0 || new_max_ctx_tokens >= state_->max_ctx) return;
+    const int pt = kernels::attn::k_kv_page_tokens;
+    State& st = *state_;
+    st.max_ctx = new_max_ctx_tokens;
+    st.max_kv_pages = std::min(st.max_kv_pages, math::ceil_div(st.max_ctx, pt));
+    st.max_pages_per_slot = std::min(st.max_pages_per_slot, st.max_kv_pages);
+    st.mapped_kv_pages = std::min(st.mapped_kv_pages, st.max_kv_pages);
+    st.mapped_ctx = std::min(st.max_ctx, st.mapped_kv_pages * pt);
+    st.init_mapped_ctx = std::min(st.max_ctx, st.init_mapped_ctx);
 }
 
 void NemochonkRuntime::reset_state() {
@@ -1082,6 +1127,12 @@ bool NemochonkRuntime::wake_from_ram() {
 
 void NemochonkRuntime::clear_caches() {
     invalidate_step_graphs();
+    if (state_) {
+        cuda::sync_setup(stream_.get());
+        state_->prefill_scratch.resize(0, stream_.get());
+        state_->prefill_scratch_hwm = 0;
+    }
+    if (drafter_) drafter_->clear_caches();
 }
 
 KvMemoryStats NemochonkRuntime::kv_memory_stats() const noexcept {

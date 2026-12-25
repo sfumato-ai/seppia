@@ -95,7 +95,12 @@ Loop::Loop(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* 
             try {
                 if (ops_.on_worker_start) ops_.on_worker_start(role);
                 if (role == WorkerRole::serving) {
-                    batch_spec_.has_offloaded_experts = runtime_.batch_spec().has_offloaded_experts;
+                    const models::BatchSpec refreshed = runtime_.batch_spec();
+                    if (refreshed.max_kv_pages > 0 &&
+                        refreshed.max_kv_pages < kv_pool_.config().reserved_max_pages) {
+                        kv_pool_.clamp_reserved_max_pages(refreshed.max_kv_pages);
+                    }
+                    batch_spec_ = refreshed;
                     refresh_elastic_cache_gauges();
                 }
             } catch (...) {
@@ -146,7 +151,10 @@ GenerateStats Loop::generate(
     const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs,
     const std::function<void(int done, int total)>& on_prefill_progress) {
     const image::GridSpec vision_grid = runtime_.vision_grid();
-    plan::validate(prompt, max_new_tokens, sampling, runtime_.max_ctx_tokens(),
+    const int max_prompt = plan::max_prompt_tokens(
+        runtime_.max_ctx_tokens(), kv_pool_.config().reserved_max_pages,
+        kv_pool_.config().page_tokens, runtime_.kv_format(), batch_spec_.checkpoint_slots > 0);
+    plan::validate(prompt, max_new_tokens, sampling, max_prompt + 1,
                    effective_prefill_chunk_tokens(), runtime_.has_vision(), vision_grid,
                    runtime_.supports_logprobs(), runtime_.supports_sliced_vision());
 
@@ -367,7 +375,7 @@ void Loop::flush_invalidated_kv_pages() {
 }
 
 int Loop::sync_shrink_kv_pages(int desired_pages, bool park_before_evict, uint64_t protected_id,
-                               bool force_evict_unparked) {
+                               bool force_evict_unparked, bool release_to_driver) {
     const int floor_pages = std::max(desired_pages, init_mapped_pages_);
     if (park_before_evict && !force_evict_unparked) {
         const auto unparked = kv_pool_.recent_unparked_branches(
@@ -385,7 +393,7 @@ int Loop::sync_shrink_kv_pages(int desired_pages, bool park_before_evict, uint64
     const int pool_after = kv_pool_.shrink_mapped(floor_pages);
     flush_invalidated_kv_pages();
     fence_park_reads();
-    const int rt_after = runtime_.shrink_kv_pages(pool_after);
+    const int rt_after = runtime_.shrink_kv_pages(pool_after, release_to_driver);
     SEPPIA_CHECK(rt_after >= pool_after,
                  "engine::Loop: runtime shrank below KvPool live page floor");
     if (rt_after > pool_after) kv_pool_.grow_mapped(rt_after);
@@ -405,22 +413,41 @@ void Loop::reclaim_kv_for_vision_scratch(std::span<const PromptImage> chunk_imgs
     if (free_vram >= need_free) return;
 
     const std::size_t deficit = need_free - free_vram;
-    const int elastic_pages = ks.mapped_pages - init_mapped_pages_;
-    int reclaim_pages = elastic_pages;
-    if (batch_spec_.kv_page_bytes > 0) {
-        const std::size_t pages_needed =
-            1 + (deficit - 1) / batch_spec_.kv_page_bytes;
-        reclaim_pages = static_cast<int>(
+    int target_pages = init_mapped_pages_;
+    const bool has_layout = cfg_.kv_layout.bytes_per_page() > 0;
+    if (has_layout) {
+        const std::size_t gran =
+            std::max(cfg_.kv_layout.granularity_bytes, cfg_.kv_layout.vmm_grow_chunk_bytes);
+        auto vram_extent = [&](int pages) noexcept -> std::size_t {
+            const auto ext = cfg_.uses_kv_resident ? cfg_.kv_layout.index_plane_extent(pages, gran)
+                                                   : cfg_.kv_layout.extent(pages, gran);
+            return ext.value_or(0);
+        };
+        const std::size_t cur_bytes = vram_extent(ks.mapped_pages);
+        int lo = init_mapped_pages_;
+        int hi = ks.mapped_pages;
+        while (lo < hi) {
+            const int mid = lo + (hi - lo + 1) / 2;
+            const std::size_t freed = vram::sat_sub(cur_bytes, vram_extent(mid));
+            if (freed >= deficit) lo = mid;
+            else hi = mid - 1;
+        }
+        target_pages = lo;
+    } else if (batch_spec_.kv_page_bytes > 0) {
+        const int elastic_pages = ks.mapped_pages - init_mapped_pages_;
+        const std::size_t pages_needed = 1 + (deficit - 1) / batch_spec_.kv_page_bytes;
+        const int reclaim_pages = static_cast<int>(
             std::min<std::size_t>(static_cast<std::size_t>(elastic_pages), pages_needed));
+        target_pages = std::max(init_mapped_pages_, ks.mapped_pages - reclaim_pages);
     }
-    const int target_pages = std::max(init_mapped_pages_, ks.mapped_pages - reclaim_pages);
     if (target_pages >= ks.mapped_pages) return;
     uint64_t idle_store_id = 0;
     if (idle_slot0_.active) {
         (void)park_idle_slot0_to_tier(0, false, &idle_store_id, true);
         release_idle_slot0();
     }
-    const int after = sync_shrink_kv_pages(target_pages, store_ != nullptr, idle_store_id, true);
+    const int after =
+        sync_shrink_kv_pages(target_pages, store_ != nullptr, idle_store_id, true, true);
     if (after < ks.mapped_pages) {
         perf::state().note("kv_shrink_for_vision_scratch",
                            "reclaimed idle elastic KV pages before vision encode");
@@ -432,10 +459,10 @@ bool Loop::try_grow_kv_pages(int min_needed_pages, int preferred_pages) {
     const int min_target =
         std::min(ks.reserved_max_pages, std::max(ks.mapped_pages, min_needed_pages));
     const int want = std::min(ks.reserved_max_pages, std::max(min_target, preferred_pages));
-    auto grow = [&](int target) {
+    auto grow = [&](int target, int min_req) {
         int grown;
         try {
-            grown = runtime_.grow_kv_pages(target);
+            grown = runtime_.grow_kv_pages(target, min_req);
         } catch (const admission::Exhausted&) {
             if (runtime_.batch_spec().mapped_kv_pages != ks.mapped_pages) {
                 throw std::logic_error("KV pressure changed the committed mapping");
@@ -452,8 +479,8 @@ bool Loop::try_grow_kv_pages(int min_needed_pages, int preferred_pages) {
         refresh_elastic_cache_gauges();
         ks = kv_pool_.stats();
     };
-    if (want > ks.mapped_pages) grow(want);
-    if (ks.mapped_pages < min_target && want > min_target) grow(min_target);
+    if (want > ks.mapped_pages) grow(want, min_target);
+    if (ks.mapped_pages < min_target && want > min_target) grow(min_target, min_target);
     return ks.mapped_pages >= min_target;
 }
 
@@ -494,7 +521,13 @@ void Loop::maybe_reclaim_idle_vmm(bool force_now) {
         if (elapsed_ms < cfg_.idle_vmm_reclaim_ms) return;
     }
     if (store_ == nullptr) {
-        idle_reclaim_blocked_ = true;
+        (void)kv_pool_.evict_cached_above(init_mapped_pages_);
+        const int live_pages = kv_pool_.highest_live_page_id() + 1;
+        const int target_pages = std::max(init_mapped_pages_, live_pages);
+        const int after = sync_shrink_kv_pages(target_pages, false, 0, true);
+        if (after >= ks.mapped_pages && runtime_.elastic_cache_state().is_degraded()) {
+            idle_reclaim_blocked_ = true;
+        }
         has_idle_since_ = false;
         return;
     }
@@ -584,13 +617,17 @@ void Loop::seal_and_sync(ActiveReq& ar, bool force_seal_tail) {
     if (sr.deduplicated_pages > 0) sync_slot_pages(ar.slot_id);
 }
 
-void Loop::ensure_sealkv_private_page(ActiveReq& ar) {
-    if (!kv::is_sealed(runtime_.kv_format())) return;
-    if (ar.seq_tokens < kv::k_seal_distance_tokens) return;
+bool Loop::ensure_sealkv_private_page(ActiveReq& ar, int next_pos_tokens) {
+    if (!kv::is_sealed(runtime_.kv_format())) return true;
+    const int start_pos = ar.is_prefilling ? ar.prefill_pos : std::max(0, ar.seq_tokens - 1);
+    const int next_pos = next_pos_tokens > 0 ? next_pos_tokens : (start_pos + 1);
+    if (next_pos <= kv::k_seal_sink_tokens + kv::k_seal_eff_tail_tokens) return true;
     const int page_tokens = kv_pool_.config().page_tokens;
-    const int logical_page = (ar.seq_tokens - kv::k_seal_distance_tokens) / page_tokens;
+    const int first_sealed_pos =
+        std::max(kv::k_seal_sink_tokens, start_pos - kv::k_seal_eff_tail_tokens);
+    const int logical_page = first_sealed_pos / page_tokens;
     const std::vector<int32_t> pages = kv_pool_.slot_pages(ar.slot_id);
-    if (logical_page < 0 || logical_page >= static_cast<int>(pages.size())) return;
+    if (logical_page < 0 || logical_page >= static_cast<int>(pages.size())) return true;
     const uint64_t evictions_before = kv_pool_.stats().evictions;
     KvCowResult cow = kv_pool_.cow_page(ar.slot_id, logical_page, KvEvictPolicy::none);
     if (!cow.is_ok) {
@@ -602,7 +639,8 @@ void Loop::ensure_sealkv_private_page(ActiveReq& ar) {
         }
     }
     if (kv_pool_.stats().evictions != evictions_before) fence_park_reads();
-    if (cow.is_ok && cow.is_copied) {
+    if (!cow.is_ok) return false;
+    if (cow.is_copied) {
         if (!cow.copies.empty()) {
             std::vector<int32_t> dst_pids;
             std::vector<int32_t> src_pids;
@@ -616,6 +654,7 @@ void Loop::ensure_sealkv_private_page(ActiveReq& ar) {
         }
         sync_slot_pages(ar.slot_id);
     }
+    return true;
 }
 
 models::SlotSampling Loop::build_slot_sampling(const ActiveReq& ar, bool has_gumbel) const noexcept {
@@ -763,8 +802,8 @@ void Loop::worker_main() noexcept {
     for (;;) {
         bool should_reclaim_now = false;
         std::optional<std::chrono::milliseconds> reclaim_wait;
-        if (cfg_.idle_vmm_reclaim_ms > 0 && !idle_reclaim_blocked_ && store_ != nullptr &&
-            active_.empty() && kv_pool_.stats().mapped_pages > init_mapped_pages_ &&
+        if (cfg_.idle_vmm_reclaim_ms > 0 && !idle_reclaim_blocked_ && active_.empty() &&
+            kv_pool_.stats().mapped_pages > init_mapped_pages_ &&
             runtime_.elastic_cache_state().is_degraded()) {
             const auto cur = now();
             if (!has_idle_since_) {
@@ -914,7 +953,7 @@ void Loop::try_admit_waiting() {
         std::shared_ptr<Request> cand;
         {
             std::lock_guard lock(mu_);
-            if (waiting_.empty() || stopping_) return;
+            if (waiting_.empty() || stopping_ || !control_cmds_.empty()) return;
             cand = waiting_.front();
         }
         if (cand->cancel.is_requested()) {
@@ -1061,42 +1100,72 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     ReuseMode reuse = l1_reused > 0
                           ? (match.checkpoint_slot >= 0 ? ReuseMode::checkpoint : ReuseMode::extend)
                           : ReuseMode::none;
-    const int target_reused = source ? checked::narrow<int>(source->entry.tokens.size()) : l1_reused;
-    const int initial_extra_pages = source ? math::ceil_div(target_reused, page_tokens) : 1;
-    const auto copy_pages = source ? static_cast<std::size_t>(initial_extra_pages)
-                                     : match.checkpoint_tail_pages.size();
-    const int unmatched = checked::narrow<int>(full_tokens.size()) - target_reused;
-    const int admit_need_tokens =
+    int target_reused = source ? checked::narrow<int>(source->entry.tokens.size()) : l1_reused;
+    int initial_extra_pages = source ? math::ceil_div(target_reused, page_tokens) : 1;
+    std::size_t copy_pages = source ? static_cast<std::size_t>(initial_extra_pages)
+                                    : match.checkpoint_tail_pages.size();
+    int unmatched = checked::narrow<int>(full_tokens.size()) - target_reused;
+    int admit_need_tokens =
         checked::narrow<int>(checked::add(unmatched, checked::mul(copy_pages, page_tokens)));
+    int newly_pinned_match_pages =
+        (!source && !match.page_ids.empty()) ? kv_pool_.count_unpinned_pages(match.page_ids) : 0;
 
+    auto drop_reuse_match = [&] {
+        source.reset();
+        match = {};
+        l1_reused = 0;
+        reuse = ReuseMode::none;
+        target_reused = 0;
+        initial_extra_pages = 1;
+        copy_pages = 0;
+        unmatched = checked::narrow<int>(full_tokens.size());
+        admit_need_tokens = unmatched;
+        newly_pinned_match_pages = 0;
+    };
+
+    const bool resumed_with_active = req->is_resumed && !active_.empty();
+    const double max_kv_ratio = resumed_with_active ? 0.75 : 0.92;
+    const int base_headroom_tokens = resumed_with_active ? 512 : 256;
     const int admit_headroom_tokens =
-        256 + ((kv::is_sealed(runtime_.kv_format()) && batch_spec_.checkpoint_slots > 0)
-                   ? kv::k_seal_eff_tail_tokens
-                   : 0);
+        base_headroom_tokens +
+        ((kv::is_sealed(runtime_.kv_format()) && batch_spec_.checkpoint_slots > 0)
+             ? kv::k_seal_eff_tail_tokens
+             : 0);
 
     const int mapped_on_entry = kv_pool_.stats().mapped_pages;
     bool tried_restore = false;
-    if (l1_reused == 0 && active_.empty() && mapped_on_entry > init_mapped_pages_ &&
+    if (active_.empty() && mapped_on_entry > init_mapped_pages_ &&
         runtime_.elastic_cache_state().is_degraded()) {
+        int max_match_page = 0;
+        if (!source) {
+            for (int32_t pid : match.page_ids) {
+                max_match_page = std::max(max_match_page, static_cast<int>(pid) + 1);
+            }
+            for (int32_t pid : match.checkpoint_tail_pages) {
+                max_match_page = std::max(max_match_page, static_cast<int>(pid) + 1);
+            }
+        }
+        const int matched_pages =
+            (!source && l1_reused > 0) ? static_cast<int>(match.page_ids.size()) : 0;
         const int req_need_pages = checked::narrow<int>(
             checked::ceil_div(checked::add(admit_need_tokens, admit_headroom_tokens), page_tokens));
-        if (req_need_pages <= init_mapped_pages_) {
-            (void)sync_shrink_kv_pages(init_mapped_pages_, store_ != nullptr,
-                                       source ? source->id : 0, true);
+        const int desired =
+            std::max({init_mapped_pages_, max_match_page, matched_pages + req_need_pages});
+        if (desired < mapped_on_entry) {
+            (void)sync_shrink_kv_pages(desired, store_ != nullptr, source ? source->id : 0, true);
             tried_restore = true;
             const KvPoolStats post_shrink = kv_pool_.stats();
-            if (post_shrink.mapped_pages <= init_mapped_pages_ &&
+            if (l1_reused == 0 && post_shrink.mapped_pages <= desired &&
                 post_shrink.free_pages < req_need_pages) {
                 if (store_ != nullptr) {
                     (void)park_cached_branches_above(0, source ? source->id : 0);
                 }
                 (void)kv_pool_.evict_cached_above(0);
+                flush_invalidated_kv_pages();
             }
         }
     }
 
-    const int newly_pinned_match_pages =
-        (!source && !match.page_ids.empty()) ? kv_pool_.count_unpinned_pages(match.page_ids) : 0;
     int active_pending_prefill_pages = 0;
     const bool has_prefilling_active =
         std::any_of(active_.begin(), active_.end(),
@@ -1125,27 +1194,90 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
         auto after = ks;
         after.free_pages += pages - after.mapped_pages;
         after.mapped_pages = pages;
-        return plan::can_admit(after, page_tokens, admit_need_tokens, lookahead, 0.92,
+        return plan::can_admit(after, page_tokens, admit_need_tokens, lookahead, max_kv_ratio,
                                active_pending_prefill_pages, newly_pinned_match_pages);
     };
+    auto make_capacity_error = [&](const char* suffix) {
+        return std::runtime_error(
+            std::string("engine::Loop::admit_one: prompt exceeds KV pool capacity") + suffix +
+            " (prompt_tokens=" + std::to_string(full_tokens.size()) +
+            " need_tokens=" + std::to_string(admit_need_tokens) +
+            " mapped_pages=" + std::to_string(ks.mapped_pages) +
+            " reserved_pages=" + std::to_string(ks.reserved_max_pages) +
+            " free_pages=" + std::to_string(ks.free_pages) +
+            " active_pages=" + std::to_string(ks.active_pages) + ")");
+    };
     if (!fits(ks.mapped_pages, admit_headroom_tokens)) {
+        if (idle_slot0_.active) {
+            if (store_ != nullptr) (void)park_idle_slot0_to_tier(source ? source->id : 0, true);
+            release_idle_slot0();
+            flush_invalidated_kv_pages();
+            ks = kv_pool_.stats();
+        }
+        if (!fits(ks.reserved_max_pages, 0) && ks.active_slots == 0 &&
+            (source || l1_reused > 0)) {
+            drop_reuse_match();
+        }
         if (!fits(ks.reserved_max_pages, 0)) {
             if (ks.active_slots) return false;
-            throw std::runtime_error("engine::Loop::admit_one: prompt exceeds KV pool capacity");
+            throw make_capacity_error("");
         }
-        int lo = ks.mapped_pages;
-        int hi = ks.reserved_max_pages;
-        while (lo < hi) {
-            const int mid = lo + (hi - lo) / 2;
-            if (fits(mid, 0)) hi = mid;
-            else lo = mid + 1;
+        if (!fits(ks.mapped_pages, admit_headroom_tokens)) {
+            if (!source && !match.page_ids.empty()) {
+                (void)kv_pool_.evict_unpinned_excluding(match.page_ids);
+                flush_invalidated_kv_pages();
+                ks = kv_pool_.stats();
+            }
+            if (!fits(ks.mapped_pages, admit_headroom_tokens) && ks.cached_unpinned_pages > 0) {
+                if (store_ != nullptr) {
+                    (void)park_cached_branches_above(0, source ? source->id : 0);
+                }
+                (void)kv_pool_.evict_cached_above(0);
+                flush_invalidated_kv_pages();
+                if (!source && (!match.page_ids.empty() || l1_reused > 0)) {
+                    drop_reuse_match();
+                }
+                ks = kv_pool_.stats();
+            }
         }
-        (void)try_grow_kv_pages(lo, preferred_pages(ks, kv_pool_.config().grow_step_pages));
-        ks = kv_pool_.stats();
-        if (!fits(ks.mapped_pages, 0)) {
-            if (ks.active_slots) return false;
-            throw std::runtime_error("engine::Loop::admit_one: prompt exceeds KV pool capacity "
-                                     "after growth refusal");
+        if (!fits(ks.mapped_pages, admit_headroom_tokens)) {
+            if (!fits(ks.reserved_max_pages, 0)) {
+                if (ks.active_slots) return false;
+                throw make_capacity_error("");
+            }
+            int lo = ks.mapped_pages;
+            int hi = ks.reserved_max_pages;
+            while (lo < hi) {
+                const int mid = lo + (hi - lo) / 2;
+                if (fits(mid, 0)) hi = mid;
+                else lo = mid + 1;
+            }
+            std::exception_ptr grow_err;
+            runtime_.sync_pending_draft_prompt();
+            discard_pending_batch_draft();
+            try {
+                (void)try_grow_kv_pages(
+                    lo, preferred_pages(ks, kv_pool_.config().grow_step_pages));
+            } catch (const admission::Exhausted&) {
+                grow_err = std::current_exception();
+            }
+            ks = kv_pool_.stats();
+            if (!fits(ks.mapped_pages, 0) && lo > ks.mapped_pages) {
+                runtime_.clear_caches();
+                if (drafter_ != nullptr) drafter_->clear_caches();
+                grow_err = nullptr;
+                try {
+                    (void)try_grow_kv_pages(lo, lo);
+                } catch (const admission::Exhausted&) {
+                    grow_err = std::current_exception();
+                }
+                ks = kv_pool_.stats();
+            }
+            if (!fits(ks.mapped_pages, 0)) {
+                if (ks.active_slots) return false;
+                if (grow_err) std::rethrow_exception(grow_err);
+                throw make_capacity_error(" after growth refusal");
+            }
         }
     }
 
@@ -1710,7 +1842,14 @@ void Loop::step_prefill(ActiveReq& ar) {
         sync_slot_pages(ar.slot_id);
     }
     ar.next_checkpoint_split_idx = split.next_split_idx;
-    if (ar.prefill_pos > 0) ensure_sealkv_private_page(ar);
+    if (ar.prefill_pos > 0 && !ensure_sealkv_private_page(ar, split.next_pos)) {
+        if (active_.size() == 1) {
+            finish_active(0, FinishReason::ctx_limit, false);
+            return;
+        }
+        preempt_one_victim();
+        return;
+    }
 
     const std::vector<int32_t> pages = kv_pool_.slot_pages(ar.slot_id);
     const std::span<const int32_t> tok_span(ar.all_tokens.data() + ar.prefill_pos,
@@ -1728,19 +1867,60 @@ void Loop::step_prefill(ActiveReq& ar) {
     if (!chunk_imgs.empty()) reclaim_kv_for_vision_scratch(chunk_imgs);
 
     const auto t0 = now();
-    const models::PrefillResult pre = runtime_.prefill(
-        models::PrefillRequest{
-            .tokens = tok_span,
-            .images = chunk_imgs,
-            .start_pos = ar.prefill_pos,
-            .record_taps = (drafter_ != nullptr && drafter_->has_taps()),
-            .cancel = ar.req->cancel,
-            .slot_id = ar.slot_id,
-            .page_ids = pages,
-            .total_seq_tokens = split.next_pos,
-            .wants_logits = split.is_final,
-        },
-        drafter_);
+    models::PrefillResult pre{};
+    try {
+        pre = runtime_.prefill(
+            models::PrefillRequest{
+                .tokens = tok_span,
+                .images = chunk_imgs,
+                .start_pos = ar.prefill_pos,
+                .record_taps = (drafter_ != nullptr && drafter_->has_taps()),
+                .cancel = ar.req->cancel,
+                .slot_id = ar.slot_id,
+                .page_ids = pages,
+                .total_seq_tokens = split.next_pos,
+                .wants_logits = split.is_final,
+            },
+            drafter_);
+    } catch (const DeviceError& e) {
+        if (e.is_fatal() || check_device_fatal_noexcept()) throw;
+        try {
+            runtime_.recover();
+        } catch (...) {
+        }
+        if (ops_.drain_stream) {
+            try {
+                ops_.drain_stream();
+            } catch (...) {
+            }
+        }
+        for (std::size_t i = 0; i < active_.size(); ++i) {
+            if (active_[i].get() == &ar) {
+                fail_active(i, std::current_exception());
+                return;
+            }
+        }
+        return;
+    } catch (...) {
+        if (check_device_fatal_noexcept()) throw;
+        try {
+            runtime_.recover();
+        } catch (...) {
+        }
+        if (ops_.drain_stream) {
+            try {
+                ops_.drain_stream();
+            } catch (...) {
+            }
+        }
+        for (std::size_t i = 0; i < active_.size(); ++i) {
+            if (active_[i].get() == &ar) {
+                fail_active(i, std::current_exception());
+                return;
+            }
+        }
+        return;
+    }
     const auto t1 = now();
     const double dt_s = std::chrono::duration<double>(t1 - t0).count();
     if (dt_s > 0.0 && pre.processed_tokens > 0) {
@@ -1855,7 +2035,11 @@ void Loop::step_prefill_batch(std::size_t leader_idx, int decode_count) {
     for (PackedItem& item : packed) {
         item.active_req->next_checkpoint_split_idx = item.split.next_split_idx;
         if (item.extra_pages > 0) sync_slot_pages(item.active_req->slot_id);
-        if (item.active_req->prefill_pos > 0) ensure_sealkv_private_page(*item.active_req);
+        if (item.active_req->prefill_pos > 0 &&
+            !ensure_sealkv_private_page(*item.active_req, item.split.next_pos)) {
+            step_prefill(*candidates[0]);
+            return;
+        }
         item.pages = kv_pool_.slot_pages(item.active_req->slot_id);
     }
 
@@ -1879,7 +2063,38 @@ void Loop::step_prefill_batch(std::size_t leader_idx, int decode_count) {
     }
 
     const auto t0 = now();
-    const std::vector<models::PrefillResult> results = runtime_.prefill_batch(reqs, drafter_);
+    std::vector<models::PrefillResult> results;
+    auto isolate_packed_failure = [&](std::exception_ptr ep) {
+        try {
+            runtime_.recover();
+        } catch (...) {
+        }
+        if (ops_.drain_stream) {
+            try {
+                ops_.drain_stream();
+            } catch (...) {
+            }
+        }
+        for (const PackedItem& item : packed) {
+            for (std::size_t i = 0; i < active_.size(); ++i) {
+                if (active_[i].get() == item.active_req) {
+                    fail_active(i, ep);
+                    break;
+                }
+            }
+        }
+    };
+    try {
+        results = runtime_.prefill_batch(reqs, drafter_);
+    } catch (const DeviceError& e) {
+        if (e.is_fatal() || check_device_fatal_noexcept()) throw;
+        isolate_packed_failure(std::current_exception());
+        return;
+    } catch (...) {
+        if (check_device_fatal_noexcept()) throw;
+        isolate_packed_failure(std::current_exception());
+        return;
+    }
     const auto t1 = now();
     const double dt_s = std::chrono::duration<double>(t1 - t0).count();
     SEPPIA_CHECK(results.size() == packed.size(),

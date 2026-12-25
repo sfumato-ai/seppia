@@ -626,23 +626,34 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
         vram::sat_add(score_scratch, vram::sat_add(mask_bytes, state_misc_bytes)))};
     fp.aliases_prefill_decode_scratch = true;
     fp.default_kv_format = kv::Format::fp8;
+    const std::size_t ckpt_logits_bytes =
+        static_cast<std::size_t>(std::max(1, cfg.vocab_size)) * sizeof(float);
+    const std::size_t base_verify_row =
+        sampler_per_verify_row_bytes(cfg.vocab_size) + ckpt_logits_bytes;
+    const std::size_t sampler_slot = sampler_per_slot_state_bytes(cfg.vocab_size);
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
         const bool is_16 = (fmt == kv::Format::bf16);
         const bool supported = is_16 || fmt == kv::Format::fp8;
         fp.kv_fallback[i] = is_16 ? kv::Format::bf16 : kv::Format::fp8;
-        fp.kv_by_format[i] = supported
-                                 ? gpu::KvFormatFootprint{16, (is_16 ? bpt_fp16 : bpt_fp8) * 16u,
-                                                          is_16 ? ring_fp16 : ring_fp8}
-                                 : gpu::KvFormatFootprint{};
+        if (!supported) {
+            fp.kv_by_format[i] = gpu::KvFormatFootprint{};
+            continue;
+        }
+        const std::size_t ring_b = is_16 ? ring_fp16 : ring_fp8;
+        auto& kv_fp = fp.kv_by_format[i];
+        kv_fp = gpu::KvFormatFootprint{16, (is_16 ? bpt_fp16 : bpt_fp8) * 16u, ring_b};
+        kv_fp.has_slot_checkpoints = true;
+        kv_fp.bytes_per_checkpoint = ring_b + ckpt_logits_bytes;
+        kv_fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, ring_b) + sampler_slot;
+        kv_fp.bytes_per_verify_row = base_verify_row;
     }
     const bool is_bf16_kv = (eff.profile.precision.kv == kv::Format::bf16);
     const std::size_t ring_bytes = is_bf16_kv ? ring_fp16 : ring_fp8;
-    const std::size_t ckpt_logits_bytes =
-        static_cast<std::size_t>(std::max(1, cfg.vocab_size)) * sizeof(float);
     fp.has_slot_checkpoints = true;
     fp.bytes_per_checkpoint = ring_bytes + ckpt_logits_bytes;
-    fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, ring_bytes);
+    fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, ring_bytes) + sampler_slot;
+    fp.bytes_per_verify_row = base_verify_row;
     return fp;
 }
 

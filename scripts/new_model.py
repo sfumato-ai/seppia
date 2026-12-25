@@ -396,6 +396,11 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         "    std::string_view default_model_id() const noexcept override { return k_family_name; }\n"
         "    int vocab_size() const noexcept override { return cfg_.model.vocab_size; }\n"
         "    int max_ctx_tokens() const noexcept override { return state_.max_ctx_tokens; }\n"
+        "    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override {\n"
+        "        if (new_max_ctx_tokens > 0 && new_max_ctx_tokens < state_.max_ctx_tokens) {\n"
+        "            state_.max_ctx_tokens = new_max_ctx_tokens;\n"
+        "        }\n"
+        "    }\n"
         "    kv::Format kv_format() const noexcept override { return cfg_.memory_plan.resolved_kv_format; }\n"
         f"    bool has_vision() const noexcept override {{ return {'state_.vision != nullptr' if spec.vision else 'false'}; }}\n"
         "    bool has_drafter() const noexcept override { return bound_drafter_ != nullptr; }\n"
@@ -427,7 +432,10 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         "        return {};\n"
         "    }\n"
         "    void copy_logits_to_host(const float*, std::span<float>) const override {}\n"
-        "    void clear_caches() override { state_.step_graphs.clear(stream_.get()); }\n"
+        "    void clear_caches() override {\n"
+        "        state_.step_graphs.clear(stream_.get());\n"
+        "        if (bound_drafter_) bound_drafter_->clear_caches();\n"
+        "    }\n"
         "    KvMemoryStats kv_memory_stats() const noexcept override { return {}; }\n\n"
         "    void load_weights();\n"
         "    void init_state();\n"
@@ -510,7 +518,7 @@ def _state_cpp(spec: ScaffoldSpec) -> str:
             state_.max_ctx_tokens = cfg_.max_ctx_tokens;
             nn::Ctx mc = nn::Ctx::measure();
             forward_step(mc, 1);
-            state_.scratch.resize(mc.total_bytes());
+            state_.scratch.resize(mc.total_bytes(), stream_.get());
         }}
 
         void Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
@@ -623,7 +631,8 @@ def _drafter_h(spec: ScaffoldSpec, kind: str) -> str:
         f"class {cls} {{\n"
         "  public:\n"
         f"    void load_weights(const std::filesystem::path& {arg});\n"
-        f"    void forward_step(nn::Ctx& c, int rows);{slot_decl}\n"
+        f"    void forward_step(nn::Ctx& c, int rows);\n"
+        f"    void clear_caches();{slot_decl}\n"
         "};"
     )
     return _unit(incs, std_incs, spec.family, body, header=True)
@@ -636,6 +645,8 @@ def _drafter_load_cpp(spec: ScaffoldSpec, kind: str) -> str:
     body = (
         f"void {cls}::load_weights(const std::filesystem::path& {arg}) {{\n"
         f'    SEPPIA_CHECK(!{arg}.empty(), "{f}: empty {kind} {arg}");\n'
+        "}\n\n"
+        f"void {cls}::clear_caches() {{\n"
         "}"
     )
     return _unit([f"models/{f}/{kind}.h", "core/check.h"], [], f, body)

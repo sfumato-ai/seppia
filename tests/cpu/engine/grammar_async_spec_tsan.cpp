@@ -249,6 +249,7 @@ class ConstrainedBatchRuntime final : public models::ModelRuntime {
     std::string_view default_model_id() const noexcept override { return "constrained-batch-fake"; }
     int vocab_size() const noexcept override { return cfg_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return 4096; }
+    void clamp_max_ctx_tokens(int) override {}
     kv::Format kv_format() const noexcept override { return kv::Format::fp8; }
     bool has_vision() const noexcept override { return false; }
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
@@ -271,12 +272,12 @@ class ConstrainedBatchRuntime final : public models::ModelRuntime {
         slot_state_.assign(static_cast<std::size_t>(cfg.max_slots + cfg.checkpoint_slots), {});
     }
 
-    int grow_kv_pages(int target_pages) override {
+    int grow_kv_pages(int target_pages, int = 0) override {
         spec_.mapped_kv_pages =
             std::min(spec_.max_kv_pages, std::max(spec_.mapped_kv_pages, target_pages));
         return spec_.mapped_kv_pages;
     }
-    int shrink_kv_pages(int target_pages) override {
+    int shrink_kv_pages(int target_pages, bool = false) override {
         spec_.mapped_kv_pages = std::max(0, std::min(spec_.mapped_kv_pages, target_pages));
         return spec_.mapped_kv_pages;
     }

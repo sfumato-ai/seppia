@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <vector>
@@ -290,9 +291,11 @@ class SuffixIndex {
 class SuffixSlotPool {
   public:
     explicit SuffixSlotPool(int32_t placeholder_id = k_suffix_placeholder_sentinel,
-                            int solo_cap_tokens = k_suffix_hist_cap);
+                            int solo_cap_tokens = k_suffix_hist_cap,
+                            std::optional<std::size_t> avail_ram_bytes = std::nullopt);
 
-    int init(int requested_slots, const SuffixIndex* corpus_owner = nullptr);
+    int init(int requested_slots, const SuffixIndex* corpus_owner = nullptr,
+             std::optional<std::size_t> avail_ram_bytes = std::nullopt);
     int slot_count() const noexcept { return static_cast<int>(slots_.size()); }
     int solo_cap_tokens() const noexcept { return solo_cap_tokens_; }
     int slot_cap_tokens() const noexcept { return slot_cap_tokens_; }

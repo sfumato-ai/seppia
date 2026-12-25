@@ -144,6 +144,19 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
                                         static_cast<int>(entry.tokens.size()), true)) {
             return true;
         }
+        const std::size_t est_bytes =
+            page_ids.size() * batch_spec_.kv_page_bytes +
+            (state_slot.has_value() ? batch_spec_.checkpoint_bytes : std::size_t{0});
+        const std::size_t max_bg_park_bytes = tier::detail::choose_bg_park_budget_bytes(
+            os::host_mem_info().effective_available_bytes());
+        {
+            std::lock_guard lock(bg_park_mu_);
+            if (est_bytes > 0 && bg_park_inflight_bytes_ + est_bytes > max_bg_park_bytes) {
+                perf::state().note("tier_bg_park_inflight_cap",
+                                   "skipped background KV disk park under in-flight RAM cap");
+                return false;
+            }
+        }
         std::vector<std::byte> blob;
         if (!transfer([&] { return ops_.snapshot_pages_to_bytes(page_ids, state_slot, blob); })) {
             return false;
@@ -453,11 +466,16 @@ void Loop::enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob, uint6
     const std::size_t max_bg_park_bytes =
         tier::detail::choose_bg_park_budget_bytes(os::host_mem_info().effective_available_bytes());
     while (!bg_park_queue_.empty() &&
-           bg_park_queued_bytes_ + blob.size() > max_bg_park_bytes) {
+           bg_park_queued_bytes_ + bg_park_inflight_bytes_ + blob.size() > max_bg_park_bytes) {
         bg_park_queued_bytes_ -= bg_park_queue_.front().blob.size();
         bg_park_queue_.pop_front();
         perf::state().note("tier_bg_park_coalesce",
                            "background KV disk park queue dropped stale entry under budget cap");
+    }
+    if (bg_park_inflight_bytes_ + blob.size() > max_bg_park_bytes) {
+        perf::state().note("tier_bg_park_inflight_cap",
+                           "dropped background KV disk park entry under in-flight RAM cap");
+        return;
     }
     bg_park_queued_bytes_ += blob.size();
     bg_park_queue_.push_back(BgParkJob{std::move(entry), std::move(blob), key, protected_id});
@@ -531,10 +549,13 @@ void Loop::bg_park_main() noexcept {
             }
             job = std::move(bg_park_queue_.front());
             bg_park_queue_.pop_front();
-            bg_park_queued_bytes_ -= job.blob.size();
+            const std::size_t job_bytes = job.blob.size();
+            bg_park_queued_bytes_ -= job_bytes;
+            bg_park_inflight_bytes_ += job_bytes;
             bg_park_active_entry_ = job.entry;
             bg_park_busy_ = true;
         }
+        const std::size_t inflight_bytes = job.blob.size();
         try {
             if (store_ != nullptr) {
                 const auto id = store_->park_bytes(job.entry, job.blob, job.protected_id);
@@ -550,8 +571,10 @@ void Loop::bg_park_main() noexcept {
             perf::state().note("tier_bg_park_failed",
                                "background KV tier park threw an unknown exception");
         }
+        job.blob = {};
         {
             std::lock_guard lock(bg_park_mu_);
+            bg_park_inflight_bytes_ -= inflight_bytes;
             bg_park_busy_ = false;
             bg_park_active_entry_ = {};
             if (bg_park_stopping_) {

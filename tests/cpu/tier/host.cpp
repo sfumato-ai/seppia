@@ -10,13 +10,16 @@
 #include <algorithm>
 #include <atomic>
 #include <barrier>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <latch>
 #include <limits>
 #include <mutex>
+#include <semaphore>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -789,6 +792,80 @@ int main() {
         for (auto& w : workers) w.join();
         SEPPIA_TEST_EQ(violations.load(std::memory_order_acquire), 0);
         SEPPIA_TEST_CHECK(!pin_slab.has_pinned_slots());
+    }
+
+    {
+        seppia::test::TempDir spill_tmp("chunked_host_m2_spill_tsan");
+        auto disk = seppia::tier::disk::open(spill_tmp.path(), std::size_t{4} << 20,
+                                             seppia::tier::Fingerprint{});
+        std::atomic<bool> fail_next_alloc{false};
+        auto alloc_fn = [&](std::size_t bytes, std::string*) -> std::optional<ChunkBuffer> {
+            if (fail_next_alloc.exchange(false, std::memory_order_acq_rel)) return std::nullopt;
+            auto mem = std::make_shared<std::vector<std::byte>>(bytes, std::byte{0});
+            std::byte* ptr = mem->data();
+            return ChunkBuffer{
+                .data = ptr,
+                .bytes = bytes,
+                .owner = std::move(mem),
+            };
+        };
+
+        ChunkedHostStore store(/*budget_bytes=*/4096, /*chunk_bytes=*/1024, alloc_fn,
+                               std::move(disk), 256, std::chrono::milliseconds{0});
+        const std::vector<std::byte> b1(1536, std::byte{0x11});
+        const std::vector<std::byte> b2(1536, std::byte{0x22});
+        const std::vector<std::byte> b3(1536, std::byte{0x33});
+        const auto id1 = store.park_bytes(make_entry({1, 2, 3}), b1);
+        const auto id2 = store.park_bytes(make_entry({4, 5, 6}), b2);
+        SEPPIA_TEST_CHECK(id1.has_value() && id2.has_value());
+
+        const auto id3 = store.park_bytes(make_entry({7, 8, 9}), b3);
+        SEPPIA_TEST_CHECK(id3.has_value());
+        SEPPIA_TEST_CHECK(store.stats().disk.has_value());
+        SEPPIA_TEST_CHECK(store.stats().disk->slots_used >= 1);
+
+        const auto m1 = store.find_prefix(std::array<int32_t, 3>{1, 2, 3}, 1);
+        SEPPIA_TEST_CHECK(m1.has_value());
+        std::vector<std::byte> out1(b1.size());
+        SEPPIA_TEST_CHECK(store.restore_bytes(m1->id, out1));
+        SEPPIA_TEST_CHECK(out1 == b1);
+
+        fail_next_alloc.store(true, std::memory_order_release);
+        store.clear(TierMask::l2_ram);
+        SEPPIA_TEST_EQ(store.allocated_bytes(), std::size_t{0});
+        SEPPIA_TEST_CHECK(store.park_bytes(make_entry({10, 11, 12}), b1).has_value() ||
+                          store.is_pin_clamped());
+        const auto after_cooldown = store.park_bytes(make_entry({13, 14, 15}), b1);
+        SEPPIA_TEST_CHECK(after_cooldown.has_value());
+        SEPPIA_TEST_CHECK(!store.is_pin_clamped());
+
+        std::binary_semaphore restore_in_flight{0};
+        std::binary_semaphore release_restore{0};
+        std::atomic<bool> restore_ok{false};
+        std::thread reader([&] {
+            std::vector<std::byte> buf(b1.size());
+            bool signaled = false;
+            const bool ok = store.restore_chunked(
+                *after_cooldown, b1.size(),
+                [&](std::size_t off, std::size_t len, const std::byte* src, bool, seppia::Stream) {
+                    std::memcpy(buf.data() + off, src, len);
+                    if (!signaled) {
+                        signaled = true;
+                        restore_in_flight.release();
+                        release_restore.acquire();
+                    }
+                    return true;
+                },
+                nullptr);
+            restore_ok.store(ok && buf == b1, std::memory_order_release);
+        });
+        restore_in_flight.acquire();
+        std::thread clearer([&] { store.clear(TierMask::l2_ram); });
+        release_restore.release();
+        reader.join();
+        clearer.join();
+        SEPPIA_TEST_CHECK(restore_ok.load(std::memory_order_acquire));
+        SEPPIA_TEST_EQ(store.allocated_bytes(), std::size_t{0});
     }
 
     });

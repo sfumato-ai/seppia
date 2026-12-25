@@ -1,20 +1,37 @@
-#include "core/memory.h"
 #include "kernels/dense/gemv_common.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-#include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
 #include <type_traits>
 
 namespace seppia::kernels::dense {
 namespace {
 
 using namespace detail;
+
+inline constexpr std::size_t k_qs_bytes =
+    static_cast<std::size_t>(k_q8_max_inputs) * k_q8_max_m * k_q8_max_blocks * 8 * sizeof(int32_t);
+inline constexpr std::size_t k_ds_bytes =
+    static_cast<std::size_t>(k_q8_max_inputs) * k_q8_max_m * k_q8_max_blocks * sizeof(float2);
+inline constexpr std::size_t k_base_partial_bytes =
+    static_cast<std::size_t>(k_q8_splitk_max_tiles) * k_q8_splitk * 16 * k_max_decode_m *
+    sizeof(float);
+inline constexpr std::size_t k_silu_partial_bytes =
+    static_cast<std::size_t>(k_q8_splitk_max_tiles) * k_silu_splitk_max * 32 * k_max_decode_m *
+    sizeof(float);
+inline constexpr std::size_t k_partial_bytes = k_q8_partial_floats * sizeof(float);
+static_assert(k_base_partial_bytes <= k_partial_bytes);
+static_assert(k_silu_partial_bytes <= k_partial_bytes);
+inline constexpr std::size_t k_done_bytes =
+    static_cast<std::size_t>(k_q8_done_max_tiles) * sizeof(uint32_t);
+inline constexpr std::size_t k_total_q8_ws_bytes =
+    k_qs_bytes + k_ds_bytes + k_partial_bytes + k_done_bytes;
+static_assert(q8_workspace_bytes() == k_total_q8_ws_bytes);
+
+thread_local Q8WorkspaceView t_q8_workspace{};
 
 template <bool NeedsSum>
 __global__ void __launch_bounds__(128)
@@ -38,64 +55,10 @@ quantize_x_q8_1_flat_kernel(const __nv_bfloat16* __restrict__ x, int m_rows, int
 
 namespace detail {
 
-Q8ScratchDev q8_scratch_for_current_device(cudaStream_t init_stream) {
-    constexpr std::size_t k_qs_bytes = static_cast<std::size_t>(k_q8_max_inputs) * k_q8_max_m *
-                                       k_q8_max_blocks * 8 * sizeof(int32_t);
-    constexpr std::size_t k_ds_bytes =
-        static_cast<std::size_t>(k_q8_max_inputs) * k_q8_max_m * k_q8_max_blocks * sizeof(float2);
-    constexpr std::size_t k_base_partial_bytes =
-        static_cast<std::size_t>(k_q8_splitk_max_tiles) * k_q8_splitk * 16 * k_max_decode_m *
-        sizeof(float);
-    constexpr std::size_t k_silu_partial_bytes =
-        static_cast<std::size_t>(k_q8_splitk_max_tiles) * k_silu_splitk_max * 32 *
-        k_max_decode_m * sizeof(float);
-    constexpr std::size_t k_partial_bytes = k_q8_partial_floats * sizeof(float);
-    static_assert(k_base_partial_bytes <= k_partial_bytes);
-    static_assert(k_silu_partial_bytes <= k_partial_bytes);
-    constexpr std::size_t k_done_bytes =
-        static_cast<std::size_t>(k_q8_done_max_tiles) * sizeof(uint32_t);
-    static std::mutex mu;
-    static std::array<cuda::DeviceBuffer, 16> bufs;
-    static std::array<std::atomic<std::byte*>, 16> ptrs{};
-    int dev = 0;
-    CUDA_CHECK(cudaGetDevice(&dev));
-    SEPPIA_CHECK(dev >= 0 && dev < static_cast<int>(bufs.size()), "dense: invalid CUDA device");
-    const auto d = static_cast<std::size_t>(dev);
-    std::byte* base = ptrs[d].load(std::memory_order_acquire);
-    if (base == nullptr) {
-        std::lock_guard<std::mutex> lock(mu);
-        base = ptrs[d].load(std::memory_order_relaxed);
-        if (base == nullptr) {
-            cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
-            const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-            struct RestoreCaptureMode {
-                cudaStreamCaptureMode mode;
-                bool active;
-                ~RestoreCaptureMode() noexcept {
-                    if (active) (void)cudaThreadExchangeStreamCaptureMode(&mode);
-                }
-            } restore{prev_mode, swapped};
-            bufs[d] = cuda::DeviceBuffer(k_qs_bytes + k_ds_bytes + k_partial_bytes + k_done_bytes);
-            base = static_cast<std::byte*>(bufs[d].data());
-            cudaStream_t zstream = init_stream;
-            if (zstream != nullptr) {
-                cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-                if (cudaStreamIsCapturing(zstream, &cap_st) == cudaSuccess &&
-                    cap_st != cudaStreamCaptureStatusNone) {
-                    zstream = nullptr;
-                }
-            }
-            if (zstream != nullptr) {
-                CUDA_CHECK(cudaMemsetAsync(base + k_qs_bytes + k_ds_bytes + k_partial_bytes, 0,
-                                           k_done_bytes, zstream));
-            } else {
-                CUDA_CHECK(cudaMemsetAsync(base + k_qs_bytes + k_ds_bytes + k_partial_bytes, 0,
-                                           k_done_bytes, nullptr));
-                cuda::sync_setup(nullptr);
-            }
-            ptrs[d].store(base, std::memory_order_release);
-        }
-    }
+Q8ScratchDev q8_scratch_for_current_device(cudaStream_t) {
+    SEPPIA_CHECK(t_q8_workspace.data != nullptr && t_q8_workspace.bytes >= k_total_q8_ws_bytes,
+                 "dense: caller-owned Q8 workspace not bound on current thread");
+    auto* base = static_cast<std::byte*>(t_q8_workspace.data);
     return Q8ScratchDev{
         reinterpret_cast<int32_t*>(base),
         reinterpret_cast<float2*>(base + k_qs_bytes),
@@ -105,13 +68,28 @@ Q8ScratchDev q8_scratch_for_current_device(cudaStream_t init_stream) {
 
 }  // namespace detail
 
+void init_q8_workspace(void* base, std::size_t bytes, Stream stream) {
+    SEPPIA_CHECK(base != nullptr && bytes >= k_total_q8_ws_bytes,
+                 "dense::init_q8_workspace: insufficient workspace");
+    auto* done_ptr = static_cast<std::byte*>(base) + k_qs_bytes + k_ds_bytes + k_partial_bytes;
+    CUDA_CHECK(cudaMemsetAsync(done_ptr, 0, k_done_bytes, stream));
+}
+
+Q8WorkspaceView bind_q8_workspace(Q8WorkspaceView ws) noexcept {
+    Q8WorkspaceView prev = t_q8_workspace;
+    t_q8_workspace = ws;
+    return prev;
+}
+
 Q8Scratch q8_1_scratch(int slot) {
     const Q8ScratchDev q8 = slot_of(q8_scratch_for_current_device(), slot);
     return Q8Scratch{q8.qs, reinterpret_cast<float*>(q8.ds)};
 }
 
 void q8_1_prewarm_scratch(Stream stream) {
-    (void)q8_scratch_for_current_device(stream);
+    if (t_q8_workspace.data != nullptr && t_q8_workspace.bytes >= k_total_q8_ws_bytes) {
+        init_q8_workspace(t_q8_workspace.data, t_q8_workspace.bytes, stream);
+    }
 }
 
 bool can_prepare_q8_1(const weights::Dense& w, int m) noexcept {

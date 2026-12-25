@@ -2178,7 +2178,11 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
             w.exl3_lru_disabled = true;
             continue;
         }
-        const auto b = w.moe_cache.add_layer(static_cast<int>(il), experts, lp.primary_vram_slots,
+        const int va_slots =
+            (cfg.kv_grow && cuda::vmm_supported() && lp.fetch_scratch_slots == 0)
+                ? experts
+                : lp.primary_vram_slots;
+        const auto b = w.moe_cache.add_layer(static_cast<int>(il), experts, va_slots,
                                            lp.fetch_scratch_slots, layer_floor_slots, cfg.kv_grow,
                                            moe.experts, moe.cache, w.moe_pinned, w.heap, stream);
         if (b == 0) {

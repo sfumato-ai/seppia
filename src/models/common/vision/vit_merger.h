@@ -56,6 +56,7 @@ class VitMergerEncoder {
 
     cuda::DeviceBuffer encode(const uint8_t* rgb, int height_px, int width_px);
     vision_host::ImageMemory measure_image(int height_px, int width_px) const;
+    void release_scratch() noexcept;
 
     gpu::VisionFormat format() const noexcept { return weights_.layout.format; }
     const VitMergerConfig& config() const noexcept { return weights_.config; }

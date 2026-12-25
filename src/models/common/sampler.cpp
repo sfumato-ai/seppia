@@ -118,11 +118,15 @@ void prepare_decode(ModelRuntime& runtime, int slots, bool fast_head, bool recor
                     int first_slot) {
     WarmBatch batch{.slots = slots, .rows = slots, .first_slot = first_slot};
     prepare_batch(runtime, batch);
-    batch.head = WarmHead::masked;
-    prepare_batch(runtime, batch);
-    if (fast_head) {
-        batch.head = WarmHead::dense;
+    if (slots == 1 && first_slot == 0) {
+        batch.head = WarmHead::masked;
         prepare_batch(runtime, batch);
+    }
+    if (fast_head) {
+        if (slots == 1 && first_slot == 0) {
+            batch.head = WarmHead::dense;
+            prepare_batch(runtime, batch);
+        }
         batch.head = WarmHead::topk;
         prepare_batch(runtime, batch);
     }
@@ -138,7 +142,6 @@ void prepare_verify(ModelRuntime& runtime, int slots, int rows, bool fast_head, 
     prepare_batch(runtime, {slots, rows, WarmHead::greedy, record_taps});
     if (fast_head) {
         prepare_batch(runtime, {slots, rows, WarmHead::topk, record_taps});
-        prepare_batch(runtime, {slots, rows, WarmHead::dense, record_taps});
     }
     if (use_tree) {
         prepare_batch(runtime, {slots, rows, WarmHead::greedy, record_taps, true});
@@ -394,7 +397,7 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
     const std::size_t off_hws = dev.add(head_wb.scratch_bytes);
     const std::size_t off_hzero = dev.add(head_wb.counter_bytes);
 
-    dev_arena_ = cuda::Arena(dev.bytes);
+    dev_arena_.resize(dev.bytes, stream);
     auto* dbase = static_cast<std::byte*>(dev_arena_.data());
     dev_slot_inputs_ = reinterpret_cast<SlotInput*>(dbase + off_in);
     dev_slot_sampling_ = reinterpret_cast<SlotSampling*>(dbase + off_samp);

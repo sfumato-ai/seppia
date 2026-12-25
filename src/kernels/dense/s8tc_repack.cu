@@ -816,6 +816,12 @@ void pack_dense_to_q4_0_s8tc_chunked(const weights::Dense& src, void* dst_s8tc, 
     SEPPIA_CHECK(scratch_bytes > 0,
                  "dense::pack_dense_to_q4_0_s8tc_chunked: invalid scratch size");
     cuda::DeviceBuffer scratch(scratch_bytes);
+    struct StreamDrainGuard {
+        Stream s = nullptr;
+        ~StreamDrainGuard() noexcept {
+            if (s != nullptr) cuda::drain_teardown(s);
+        }
+    } drain_guard{stream};
     auto* dst_base = static_cast<uint8_t*>(dst_s8tc);
 
     for (int r0 = 0; r0 < src.rows; r0 += chunk_rows) {
@@ -830,6 +836,7 @@ void pack_dense_to_q4_0_s8tc_chunked(const weights::Dense& src, void* dst_s8tc, 
                        dst_base + dst_off, stream);
     }
     cuda::sync_setup(stream);
+    drain_guard.s = nullptr;
 }
 
 namespace detail {

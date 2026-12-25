@@ -1506,6 +1506,8 @@ void Qwen35Runtime::run_prefill_chunk(std::span<const int32_t> tokens,
     ensure_prefill_scratch(n_tok, max_kv_len);
 
     Stream stream = stream_.get();
+    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                              state_->q8_workspace.bytes());
     const int hidden = model_.hidden;
     const int full_iv = effective_full_interval(model_);
 
@@ -1782,7 +1784,7 @@ void Qwen35Runtime::ensure_decode_scratch() {
     const int max_rows = std::max(k_max_decode_m, state_->batch_logits_rows);
     const std::size_t need = measure_decode_scratch_bytes(max_rows);
     if (state_->decode_scratch.capacity_bytes() < need) {
-        state_->decode_scratch = cuda::Arena(need);
+        state_->decode_scratch.resize(need, stream_.get());
     }
 }
 
@@ -1831,12 +1833,11 @@ void Qwen35Runtime::allocate_scratch() {
     };
     std::size_t peak_prefill = measure_peak(cap);
     if (cap > k_min_vram_clamped_chunk) {
-        const std::size_t free_bytes = cuda::device_vram_info().free_bytes;
+        const std::size_t free_bytes =
+            cuda::try_available_vram_above_floor(-1, cfg_.vram_floor_bytes).value_or(0);
         const std::size_t avail_bytes = free_bytes + state_->prefill_scratch.capacity_bytes();
         constexpr std::size_t k_prefill_headroom_bytes = std::size_t{256} << 20;
-        const std::size_t reserve_bytes =
-            pruned_unembed_reserve_bytes() +
-            std::max(k_prefill_headroom_bytes, cfg_.vram_floor_bytes);
+        const std::size_t reserve_bytes = pruned_unembed_reserve_bytes() + k_prefill_headroom_bytes;
         const std::size_t budget_bytes =
             avail_bytes > reserve_bytes ? (avail_bytes - reserve_bytes) : std::size_t{0};
         const int req_cap = cap;
@@ -1854,7 +1855,7 @@ void Qwen35Runtime::allocate_scratch() {
     }
     state_->prefill_chunk_cap = cap;
     if (state_->prefill_scratch.capacity_bytes() < peak_prefill) {
-        state_->prefill_scratch = cuda::Arena(peak_prefill);
+        state_->prefill_scratch.resize(peak_prefill, stream_.get());
         state_->prefill_scratch_cap_bytes = peak_prefill;
     }
     state_->prefill_scratch_hwm = cap;
@@ -1874,7 +1875,7 @@ void Qwen35Runtime::ensure_prefill_scratch(int chunk_tokens, int max_kv_len) {
         need = std::max(need, measure_prefill_scratch_bytes(g, eff_kv));
     }
     if (state_->prefill_scratch.capacity_bytes() < need) {
-        state_->prefill_scratch = cuda::Arena(need);
+        state_->prefill_scratch.resize(need, stream_.get());
         state_->prefill_scratch_cap_bytes = need;
     }
     state_->prefill_scratch_hwm = eff_cap;

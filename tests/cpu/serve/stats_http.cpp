@@ -1450,6 +1450,7 @@ void test_serve_stats_live_elastic_vmm_tsan() {
         uint64_t model_hash() const noexcept override { return 0x1234ULL; }
         int vocab_size() const noexcept override { return 256; }
         int max_ctx_tokens() const noexcept override { return 2048; }
+        void clamp_max_ctx_tokens(int) override {}
         std::size_t kv_bytes_for(int) const noexcept override { return 65536; }
         kv::Format kv_format() const noexcept override { return kv::Format::fp8; }
         bool has_vision() const noexcept override { return false; }
@@ -1469,7 +1470,7 @@ void test_serve_stats_live_elastic_vmm_tsan() {
         void warm_batch_graphs(std::span<const int>, std::span<const int>, std::size_t) override {}
         void reset_state() override {}
         void set_slot_modifiers(int32_t, const Sampling&, std::span<const int32_t>) override {}
-        int grow_kv_pages(int target) override {
+        int grow_kv_pages(int target, int = 0) override {
             spec_.mapped_kv_pages = std::min(spec_.max_kv_pages, std::max(spec_.mapped_kv_pages, target));
             const uint32_t step = phase_.fetch_add(1, std::memory_order_acq_rel);
             const uint16_t live = static_cast<uint16_t>(128 + (step % 115));
@@ -1480,7 +1481,7 @@ void test_serve_stats_live_elastic_vmm_tsan() {
             cur_state_.layer_residency = {{0, live, 256}, {1, live, 256}};
             return spec_.mapped_kv_pages;
         }
-        int shrink_kv_pages(int target) override {
+        int shrink_kv_pages(int target, bool = false) override {
             spec_.mapped_kv_pages = std::max(16, std::min(spec_.mapped_kv_pages, target));
             cur_state_.live_slots = 256;
             cur_state_.max_slots = 256;

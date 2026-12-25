@@ -2,8 +2,10 @@
 #include "models/common/spec/suffix_drafter.h"
 #include "models/inkling2/dspark.h"
 
+#include "core/admission.h"
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "core/graph.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/dense/dense.h"
@@ -22,6 +24,36 @@ namespace {
 
 namespace kd = kernels::draft;
 namespace kdense = kernels::dense;
+
+template <class EmitFn>
+void launch_or_recapture_dspark(cuda::Graph& g, bool use_graphs, Stream stream,
+                                const char* reason, EmitFn&& emit) {
+    if (!use_graphs) {
+        emit();
+        return;
+    }
+    if (!g.is_ready()) {
+        try {
+            g.capture(stream, emit);
+            g.instantiate(stream);
+        } catch (const admission::Exhausted&) {
+            g.reset();
+            cuda::trim_device_mem_pools(stream);
+            perf::state().note("dspark_graph_recapture_eager", reason);
+            emit();
+            return;
+        }
+    }
+    try {
+        g.launch(stream);
+    } catch (const admission::Exhausted&) {
+        const bool already_launched = g.has_replayed();
+        g.reset();
+        cuda::trim_device_mem_pools(stream);
+        perf::state().note("dspark_graph_recapture_eager", reason);
+        if (!already_launched) emit();
+    }
+}
 
 constexpr std::size_t k_checkpoint_head_bytes =
     4 * std::size_t(kd::k_window) * kd::k_kv_dim * 2 +
@@ -205,11 +237,9 @@ void Dspark::commit_taps(const uint16_t* taps_bf16_dev, int rows, int start_pos,
                  "draft::dspark: invalid taps pointer or start_pos");
     if (rows <= k_block) {
         kd::set_commit(params_, taps_bf16_dev, rows, start_pos, stream);
-        if (commit_graph_.is_ready()) {
-            commit_graph_.launch(stream);
-        } else {
-            run_small_commit(stream);
-        }
+        launch_or_recapture_dspark(commit_graph_, use_cuda_graphs_, stream,
+                                   "vram pressure during dspark commit",
+                                   [&] { run_small_commit(stream); });
     } else {
         kd::set_commit_start(params_, start_pos, stream);
         for (int l = 0; l < kd::k_layers; ++l) {
@@ -257,13 +287,33 @@ void Dspark::run_draft(int bucket, bool tree_mode, Stream stream) {
     run_layers(bucket, tree_mode, stream);
 }
 
+void Dspark::clear_caches() {
+    if (note_inflight_) {
+        cuda::sync_stage(note_done_);
+        note_inflight_ = false;
+    }
+    if (last_stream_ != nullptr) cuda::sync_setup(last_stream_);
+    cuda::release_graphs_and_trim(last_stream_, [&] {
+        commit_graph_.destroy_handles();
+        for (auto& bg : bucket_graphs_) {
+            bg.draft.destroy_handles();
+            bg.draft_tree.destroy_handles();
+            bg.advance.destroy_handles();
+        }
+    });
+}
+
 void Dspark::launch_draft(int pos, float temperature, Stream stream) {
     mark_global_written(pos, pos + k_block);
     const bool tree_mode = (temperature <= 0.0f) && native_tree_enabled_at(pos);
     const int idx = bucket_index_for(pos);
     if (idx >= 0) {
-        const auto& bg = bucket_graphs_[static_cast<std::size_t>(idx)];
-        (tree_mode ? bg.draft_tree : bg.draft).launch(stream);
+        auto& bg = bucket_graphs_[static_cast<std::size_t>(idx)];
+        auto& g = tree_mode ? bg.draft_tree : bg.draft;
+        const int b = bg.bucket;
+        launch_or_recapture_dspark(g, use_cuda_graphs_, stream,
+                                   "vram pressure during dspark draft",
+                                   [&] { run_draft(b, tree_mode, stream); });
     } else {
         run_draft(ctx_, tree_mode, stream);
     }
@@ -323,11 +373,14 @@ Proposal Dspark::advance_device(int round_start_pos, Stream stream) {
     SEPPIA_CHECK(round_bound_, "draft::dspark::advance_device: round not bound");
     mark_global_written(round_start_pos, round_start_pos + 2 * k_block);
     const int idx = bucket_index_for(round_start_pos + k_block);
-    if (idx >= 0 && bucket_graphs_[static_cast<std::size_t>(idx)].advance.is_ready()) {
-        bucket_graphs_[static_cast<std::size_t>(idx)].advance.launch(stream);
+    if (idx >= 0) {
+        auto& bg = bucket_graphs_[static_cast<std::size_t>(idx)];
+        const int b = bg.bucket;
+        launch_or_recapture_dspark(bg.advance, use_cuda_graphs_, stream,
+                                   "vram pressure during dspark advance",
+                                   [&] { run_advance(b, stream); });
     } else {
-        const int bucket = (idx >= 0) ? bucket_graphs_[static_cast<std::size_t>(idx)].bucket : ctx_;
-        run_advance(bucket, stream);
+        run_advance(ctx_, stream);
     }
     return make_proposal();
 }
@@ -553,10 +606,11 @@ class HybridDrafter final : public models::SuffixHybridMixin<Dspark, DeviceDraft
   public:
     HybridDrafter(const Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
                   const std::filesystem::path& model_path, const SharedWeights& shared_weights,
-                  int max_ctx_tokens, Stream stream)
+                  int max_ctx_tokens, Stream stream, std::size_t vram_floor_bytes = 0)
         : SuffixHybridMixin("seppia.draft.hybrid.v1", settings, max_ctx_tokens,
-                            models::inkling2::k_image_placeholder_token_id, settings, facts, use_cuda_graphs,
-                            model_path, shared_weights, max_ctx_tokens, stream) {}
+                            models::inkling2::k_image_placeholder_token_id, settings, facts,
+                            use_cuda_graphs, model_path, shared_weights, max_ctx_tokens, stream,
+                            false, vram_floor_bytes) {}
 
     void reset(Stream stream) override {
         SuffixHybridMixin::reset(stream);
@@ -650,20 +704,25 @@ class HybridDrafter final : public models::SuffixHybridMixin<Dspark, DeviceDraft
     bool last_grafted_ = false;
 };
 
+static_assert(!std::is_same_v<decltype(&HybridDrafter::clear_caches), void (Drafter::*)()>);
+
 }  // namespace
 
 std::unique_ptr<Drafter> make_inkling2_drafter(Kind kind, const Settings& settings,
                                                const gpu::Facts& facts, bool use_cuda_graphs,
                                                const std::filesystem::path& model_path,
                                                const SharedWeights& shared_weights,
-                                               int max_ctx_tokens, Stream stream) {
+                                               int max_ctx_tokens, Stream stream,
+                                               std::size_t vram_floor_bytes) {
     if (kind == Kind::dspark) {
         return std::make_unique<Dspark>(settings, facts, use_cuda_graphs, model_path,
-                                        shared_weights, max_ctx_tokens, stream);
+                                        shared_weights, max_ctx_tokens, stream, false,
+                                        vram_floor_bytes);
     }
     if (kind == Kind::hybrid) {
         return std::make_unique<HybridDrafter>(settings, facts, use_cuda_graphs, model_path,
-                                               shared_weights, max_ctx_tokens, stream);
+                                               shared_weights, max_ctx_tokens, stream,
+                                               vram_floor_bytes);
     }
     return nullptr;
 }

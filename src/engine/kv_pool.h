@@ -242,9 +242,11 @@ class KvPool {
     int count_unpinned_pages(std::span<const int32_t> page_ids) const;
 
     int grow_mapped(int new_mapped_pages);
+    void clamp_reserved_max_pages(int new_reserved_max_pages);
     int highest_live_page_id() const;
     bool needs_eviction_park(int extra_pages, bool allow_active_pinned = false) const;
     int evict_cached_above(int page_limit);
+    int evict_unpinned_excluding(std::span<const int32_t> protected_pages);
     int shrink_mapped(int desired_mapped_pages);
 
     KvPoolStats stats() const;
