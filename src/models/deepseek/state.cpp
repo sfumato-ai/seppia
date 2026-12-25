@@ -45,6 +45,9 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
     engram_copy_stream = cuda::OwnedStream::create();
     engram_ready_ev[0] = cuda::Event::create();
     engram_ready_ev[1] = cuda::Event::create();
+    engram_consumed_ev[0] = cuda::Event::create();
+    engram_consumed_ev[1] = cuda::Event::create();
+    engram_consumed_armed.fill(false);
 
     const std::size_t win_row_b = kernels::attn::mla::window_row_bytes(kv_fmt);
     const std::size_t win_bytes = static_cast<std::size_t>(ring_slots) * win_row_b;
@@ -300,6 +303,7 @@ void RuntimeState::stage_nvme_wave_h2d(void* dev_dst, const void* host_src, std:
 void RuntimeState::reset(Stream stream) {
     pos = 0;
     recent_tokens.clear();
+    engram_consumed_armed.fill(false);
     for (auto& src : kv_sources) {
         src.compress_len = 0;
         CUDA_CHECK(cudaMemsetAsync(src.state_valid.data(), 0, sizeof(int32_t), stream));

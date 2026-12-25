@@ -417,6 +417,8 @@ struct State {
     kernels::SlotInput* dev_flush_slots = nullptr;
     int32_t* dev_flush_accepted = nullptr;
     kernels::SlotTreeCommit* dev_flush_commits = nullptr;
+    cuda::Event ev_flush_h2d_done;
+    bool flush_h2d_in_flight = false;
     PendingGdpState pending_gdp{};
 
     cuda::OwnedStream prefetch_stream_;
@@ -500,6 +502,10 @@ struct State {
     kernels::head::AcceptResult* host_accept_pinned = nullptr;
     kernels::TreeCommit* host_tree_commit_pinned = nullptr;
     int32_t* host_tree_emitted_pinned = nullptr;
+    kernels::TreeCommit* host_flush_tree_commit_pinned = nullptr;
+    kernels::SlotInput* host_flush_slots_pinned = nullptr;
+    int32_t* host_flush_accepted_pinned = nullptr;
+    kernels::SlotTreeCommit* host_flush_commits_pinned = nullptr;
     uint32_t* host_bitmask_pinned = nullptr;
 
     cuda::Arena taps_arena;

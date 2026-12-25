@@ -29,7 +29,7 @@ Facts read(int device_index) {
         throw std::invalid_argument("gpu::read: device index " + std::to_string(device_index) +
                                     " out of range [0, " + std::to_string(count) + ")");
     }
-    CUDA_CHECK(cudaSetDevice(device_index));
+    cuda::DeviceGuard guard(device_index);
 
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, device_index));

@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -144,12 +145,14 @@ class KvResident {
     void flush_slab_slice_d2h(int layer, int buf_idx, int stage_start, int count, int first_hpid);
 
     bool active_ = false;
+    int device_ = -1;
     int max_pages_ = 0;
     int resident_pages_ = 0;
     int sparse_block_tokens_ = 4;
     int prefill_stage_pages_ = 0;
     std::size_t headroom_bytes_ = 0;
     Stream bound_compute_stream_ = nullptr;
+    std::mutex ensure_mu_;
 
     std::vector<std::variant<cuda::MappedHost, cuda::PinnedHost>> slabs_;
     KvResidentMirrorCore mirror_{};
@@ -174,10 +177,12 @@ class KvResident {
     cuda::OwnedStream copy_stream_;
     cuda::Event stage_ready_ev_[2]{};
     cuda::Event d2h_done_ev_[2]{};
+    cuda::Event chunks_h2d_ev_{};
     cuda::Event stats_ev_{};
     cuda::Event plan_ev_{};
     bool d2h_pending_compute_[2]{false, false};
     bool d2h_pending_host_[2]{false, false};
+    bool chunks_h2d_pending_ = false;
     bool stats_copy_pending_ = false;
     int stage_buf_idx_ = 0;
     int solo_slot_ring_idx_ = 0;

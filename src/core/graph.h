@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/admission.h"
+#include "core/stream.h"
 #include "seppia/types.h"
 
 #include <cuda_runtime.h>
@@ -43,7 +44,9 @@ class Graph {
     cudaGraph_t graph_ = nullptr;
     cudaGraphExec_t exec_ = nullptr;
     int device_ = -1;
+    mutable Event done_event_;
     mutable Stream last_stream_ = nullptr;
+    mutable bool event_armed_ = false;
     mutable bool has_replayed_ = false;
     std::shared_ptr<admission::Ledger::State> ledger_;
 };

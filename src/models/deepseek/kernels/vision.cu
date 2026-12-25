@@ -55,12 +55,12 @@ vit_attention_bf16_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat
     const int h = static_cast<int>(blockIdx.y);
     if (tok >= tokens || h >= heads) return;
     const int d = static_cast<int>(threadIdx.x);
-    if (d >= head_dim) return;
+    const bool active = d < head_dim;
 
     __shared__ float s_dot[2];
     const __nv_bfloat16* qh = q + static_cast<std::size_t>(tok) * qkv_stride +
                               static_cast<std::size_t>(h) * head_dim;
-    const float qv = __bfloat162float(qh[d]);
+    const float qv = active ? __bfloat162float(qh[d]) : 0.0f;
 
     float m_run = -1e30f;
     float l_run = 0.0f;
@@ -73,7 +73,7 @@ vit_attention_bf16_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat
                                   static_cast<std::size_t>(h) * head_dim;
         const __nv_bfloat16* vh = v + static_cast<std::size_t>(j) * qkv_stride +
                                   static_cast<std::size_t>(h) * head_dim;
-        float partial = qv * __bfloat162float(kh[d]);
+        float partial = active ? (qv * __bfloat162float(kh[d])) : 0.0f;
         partial = kernels::warp_reduce_sum(partial);
         if (lane == 0) s_dot[warp] = partial;
         __syncthreads();
@@ -81,16 +81,18 @@ vit_attention_bf16_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat
         const float m_new = fmaxf(m_run, s);
         const float alpha = expf(m_run - m_new);
         const float p = expf(s - m_new);
-        o_run = o_run * alpha + p * __bfloat162float(vh[d]);
+        o_run = o_run * alpha + (active ? (p * __bfloat162float(vh[d])) : 0.0f);
         l_run = l_run * alpha + p;
         m_run = m_new;
         __syncthreads();
     }
 
-    const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
-    __nv_bfloat16* dst = out + static_cast<std::size_t>(tok) * (heads * head_dim) +
-                         static_cast<std::size_t>(h) * head_dim;
-    dst[d] = __float2bfloat16_rn(o_run * inv_l);
+    if (active) {
+        const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+        __nv_bfloat16* dst = out + static_cast<std::size_t>(tok) * (heads * head_dim) +
+                             static_cast<std::size_t>(h) * head_dim;
+        dst[d] = __float2bfloat16_rn(o_run * inv_l);
+    }
 }
 
 __global__ void __launch_bounds__(256)

@@ -180,7 +180,11 @@ Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_
                  "draft::dspark: invalid valid_vocab_size");
     compact_vram_ = shared_.unembed.format != weights::DenseFormat::bf16 &&
                     shared_.unembed.format != weights::DenseFormat::fp8;
-    markov_grid_ctas_ = facts_.sms >= 128 ? 128 : (facts_.sms >= 64 ? 64 : 32);
+    SEPPIA_CHECK(facts_.has_coop_launch,
+                 "draft::dspark: cooperative launch required for markov_decode");
+    markov_grid_ctas_ = kd::markov_decode_grid_ctas(facts_.sms);
+    SEPPIA_CHECK(markov_grid_ctas_ >= 32,
+                 "draft::dspark: insufficient SM occupancy for markov_decode");
     paths_.l2_hints =
         facts_.has_l2_evict_first ? gpu::L2HintMode::evict_first : gpu::L2HintMode::off;
     paths_.pdl = facts_.has_pdl ? gpu::PdlMode::on : gpu::PdlMode::off;

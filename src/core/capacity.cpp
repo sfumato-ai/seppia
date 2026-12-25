@@ -49,8 +49,18 @@ os::NvmlDevice lookup_nvml_device(const os::NvmlClient& nvml, int device) {
     } else {
         (void)cudaGetLastError();
     }
+    bool allow_index_fallback = !os::has_env("CUDA_VISIBLE_DEVICES");
+    if (allow_index_fallback && nvml.has_device_count()) {
+        unsigned int count = 0;
+        const os::NvmlReturn crc = nvml.device_count(&count);
+        const bool pci_order = env::str("CUDA_DEVICE_ORDER") == "PCI_BUS_ID";
+        allow_index_fallback =
+            nvml_available_status(crc) &&
+            os::nvml_index_fallback_safe(false, pci_order, count,
+                                         static_cast<unsigned int>(device));
+    }
     return nvml.lookup_device(has_pci ? pci : nullptr, has_uuid ? uuid : nullptr,
-                              static_cast<unsigned int>(device));
+                              static_cast<unsigned int>(device), allow_index_fallback);
 }
 
 std::size_t query_graph_pool_reserved_bytes(int device) noexcept {

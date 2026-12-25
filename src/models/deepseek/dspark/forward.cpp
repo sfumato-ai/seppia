@@ -20,6 +20,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -45,8 +46,18 @@ kernels::attn::mla::RopeSpec dspark_rope_spec() noexcept {
 
 void DeepSeekDSpark::upload_step_meta(const DSparkStepMeta& meta, Stream stream) {
     if (mapped_meta_) {
+        if (meta_inflight_) {
+            cuda::sync_setup(stream);
+            meta_inflight_ = false;
+        }
         std::memcpy(mapped_meta_.data(), &meta, sizeof(meta));
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        meta_inflight_ = true;
         return;
+    }
+    if (meta_inflight_ && meta_h2d_ev_) {
+        cuda::sync_stage(meta_h2d_ev_);
+        meta_inflight_ = false;
     }
     if (pinned_meta_) {
         std::memcpy(pinned_meta_.data(), &meta, sizeof(meta));
@@ -56,6 +67,16 @@ void DeepSeekDSpark::upload_step_meta(const DSparkStepMeta& meta, Stream stream)
         pageable_meta_ = meta;
         CUDA_CHECK(cudaMemcpyAsync(meta_dev_.data(), &pageable_meta_, sizeof(meta),
                                    cudaMemcpyHostToDevice, stream));
+    }
+    if (meta_h2d_ev_) {
+        try {
+            meta_h2d_ev_.record(stream);
+            meta_inflight_ = true;
+        } catch (...) {
+            cuda::drain_teardown(stream);
+            meta_inflight_ = false;
+            throw;
+        }
     }
 }
 
@@ -83,6 +104,14 @@ void DeepSeekDSpark::reset(Stream stream) {
     staged_rows_ = 0;
     committed_pos_ = 0;
     commit_ev_recorded_ = false;
+    if (meta_inflight_) {
+        if (!mapped_meta_ && meta_h2d_ev_) {
+            cuda::sync_stage(meta_h2d_ev_);
+        } else {
+            cuda::sync_setup(stream);
+        }
+        meta_inflight_ = false;
+    }
     for (auto& r : window_rings_) {
         CUDA_CHECK(cudaMemsetAsync(r.data(), 0, r.bytes(), stream));
     }

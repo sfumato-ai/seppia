@@ -17,7 +17,7 @@ namespace seppia::models {
 class LogprobCapture {
   public:
     LogprobCapture() = default;
-    ~LogprobCapture() = default;
+    ~LogprobCapture() noexcept;
 
     LogprobCapture(const LogprobCapture&) = delete;
     LogprobCapture& operator=(const LogprobCapture&) = delete;

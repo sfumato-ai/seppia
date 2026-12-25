@@ -358,6 +358,9 @@ class DFlash2 final : public draft::Drafter {
     int shortlist_pin_phase_ = 0;
     int32_t* shortlist_map_dev_ = nullptr;
     cuda::PinnedHost shortlist_hot_pinned_{};
+    static constexpr std::size_t k_shortlist_pin_events = 2u * (k_max_shortlist_tiers - 1u);
+    std::array<cuda::Event, k_shortlist_pin_events> shortlist_h2d_ev_{};
+    std::array<bool, k_shortlist_pin_events> shortlist_h2d_inflight_{};
     std::vector<uint8_t> hot_mask_;
     std::array<std::array<int32_t, k_shortlist_hot_slots>, k_max_shortlist_tiers - 1> hot_ring_{};
     std::array<int, k_max_shortlist_tiers - 1> hot_cursor_{};

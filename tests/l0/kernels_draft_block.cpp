@@ -306,7 +306,9 @@ bool test_markov_decode(const GpuContext& ctx, Rng& rng) {
     DeviceArray<float> d_fs(fs);
 
     const int anchor = 123;
-    const int grid_ctas = 32;
+    const int resident_ctas = kd::markov_decode_grid_ctas(ctx.facts.sms);
+    SEPPIA_TEST_CHECK(resident_ctas >= 32 && resident_ctas <= 128 && (resident_ctas % 32) == 0);
+    const int grid_ctas = std::min(32, resident_ctas);
     bool ok = true;
     for (const bool use_int8 : {false, true}) {
         for (const float temp : {0.0f, 0.7f}) {

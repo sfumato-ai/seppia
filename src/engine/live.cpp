@@ -26,6 +26,7 @@
 #include "models/common/registry.h"
 #include "models/common/sampler.h"
 #include "models/common/spec/policy.h"
+#include "nn/embedding.h"
 #include "seppia/engine.h"
 #include "gpu/layout.h"
 #include "seppia/vram.h"
@@ -139,16 +140,48 @@ class LiveEngine final : public Engine {
         engine_perf_.strict_fastpath.store(options.strict_fastpath, std::memory_order_release);
         perf::RequestScope init_scope(&engine_perf_);
         Engine::device_index_ = options.device_index;
+        live_engine_count().fetch_add(1, std::memory_order_acq_rel);
         const auto t_start = std::chrono::steady_clock::now();
 
-        const models::RuntimeConfig cfg = admit_base(options, selection);
-        engine::LoopConfig loop_cfg{};
-        engine::LoopHostOps host_ops{};
-        bind_pool_and_tiers(selection, cfg, phase, loop_cfg, host_ops);
-        prepare_and_publish(selection, loop_cfg, std::move(host_ops), t_start);
+        try {
+            const models::RuntimeConfig cfg = admit_base(options, selection);
+            engine::LoopConfig loop_cfg{};
+            engine::LoopHostOps host_ops{};
+            bind_pool_and_tiers(selection, cfg, phase, loop_cfg, host_ops);
+            prepare_and_publish(selection, loop_cfg, std::move(host_ops), t_start);
+        } catch (...) {
+            cleanup();
+            throw;
+        }
     }
 
   private:
+    static std::atomic<int>& live_engine_count() noexcept {
+        static std::atomic<int> count{0};
+        return count;
+    }
+
+    void cleanup() noexcept {
+        if (loop_) {
+            loop_->stop();
+            loop_.reset();
+        }
+        {
+            cuda::NothrowDeviceGuard dev_guard(device_index_);
+            if (aux_park_stream_.get() != nullptr) cuda::drain_teardown(aux_park_stream_.get());
+            if (runtime_) {
+                cuda::drain_teardown(runtime_->stream());
+                try {
+                    runtime_->bind_drafter(nullptr);
+                } catch (...) {
+                }
+            }
+            drafter_.reset();
+        }
+        if (live_engine_count().fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            nn::release_host_embed_staging();
+        }
+    }
     models::RuntimeConfig admit_base(const Options& options, const MemoryPlanResult& selection) {
         const auto& resolved = selection.resolved;
         if (selection.plan.kv_resident_disable_reason == "kv_resident_sealed_unsupported") {
@@ -784,22 +817,7 @@ class LiveEngine final : public Engine {
 
   public:
 
-    ~LiveEngine() noexcept override {
-        if (loop_) {
-            loop_->stop();
-            loop_.reset();
-        }
-        (void)cudaSetDevice(device_index_);
-        if (aux_park_stream_.get() != nullptr) cuda::drain_teardown(aux_park_stream_.get());
-        if (runtime_) {
-            cuda::drain_teardown(runtime_->stream());
-            try {
-                runtime_->bind_drafter(nullptr);
-            } catch (...) {
-            }
-        }
-        drafter_.reset();
-    }
+    ~LiveEngine() noexcept override { cleanup(); }
 
     std::string_view model_id() const noexcept override { return model_id_; }
     int max_ctx_tokens() const noexcept override { return runtime_->max_ctx_tokens(); }

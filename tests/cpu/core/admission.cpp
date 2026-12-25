@@ -665,6 +665,9 @@ void test_observe_device_reading_wddm_wsl2_uma_and_linux() {
 void test_launch_timeout_pin_status_and_vmm_classifiers() {
     SEPPIA_TEST_CHECK(cuda::is_fatal_cuda_error_code(702));
     SEPPIA_TEST_CHECK(cuda::is_fatal_cuda_error_code(700));
+    for (int fatal : {3, 4, 35, 127, 803, 805, 806, 807, 808, 809, 810}) {
+        SEPPIA_TEST_CHECK(cuda::is_fatal_cuda_error_code(fatal));
+    }
     SEPPIA_TEST_CHECK(!cuda::is_fatal_cuda_error_code(2));
     SEPPIA_TEST_CHECK(!cuda::is_fatal_cuda_error_code(0));
 

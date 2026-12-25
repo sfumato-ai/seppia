@@ -678,10 +678,12 @@ __device__ __forceinline__ int build_sparse_u8_union_list(
                 const uint32_t bit = 1u << warp;
                 for (int b_ord = lane; b_ord < chunk_blocks; b_ord += 32) {
                     const int blk = row[b_ord];
-                    if (blk < 0 || blk >= n_valid_blks) continue;
+                    if (blk < 0 || blk >= n_valid_blks || static_cast<uint32_t>(blk) >= 0x00FFFFFFu) {
+                        continue;
+                    }
                     const uint32_t tag = static_cast<uint32_t>(blk) << 8;
                     uint32_t slot = (static_cast<uint32_t>(blk) * 2654435761u) >> k_hash_shift;
-                    while (true) {
+                    for (int probe = 0; probe < k_slots; ++probe) {
                         const uint32_t cur = atomicCAS(&scratch[slot], 0xFFFFFFFFu, tag | bit);
                         if (cur == 0xFFFFFFFFu) break;
                         if ((cur & ~0xFFu) == tag) {

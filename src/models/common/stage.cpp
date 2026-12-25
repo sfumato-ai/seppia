@@ -373,7 +373,7 @@ void dequant_gguf_nvfp4_rows_to_bf16(const checkpoint::Bundle& bundle,
             dst_bytes + static_cast<std::size_t>(r) * static_cast<std::size_t>(cols) *
                             sizeof(uint16_t),
             stream);
-        if (r + cur < rows) cuda::sync_setup(stream);
+        cuda::sync_setup(stream);
     }
 }
 

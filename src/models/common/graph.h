@@ -44,7 +44,15 @@ namespace detail {
 
 inline bool is_capture_exception(const std::exception& error) noexcept {
     const auto* device_error = dynamic_cast<const cuda::Error*>(&error);
-    return device_error && device_error->code() == cudaErrorStreamCaptureUnsupported;
+    if (!device_error) return false;
+    const int code = device_error->code();
+    return code == cudaErrorStreamCaptureUnsupported ||
+           code == cudaErrorStreamCaptureInvalidated ||
+           code == cudaErrorStreamCaptureMerge ||
+           code == cudaErrorStreamCaptureUnmatched ||
+           code == cudaErrorStreamCaptureUnjoined ||
+           code == cudaErrorStreamCaptureIsolation ||
+           code == cudaErrorStreamCaptureImplicit;
 }
 
 }  // namespace detail
@@ -84,7 +92,7 @@ struct GraphCache {
         const admission::Resource target{admission::ResourceKind::device, device};
         const admission::Ledger::Budget budget(ledger, {{target, floor_bytes, {}}});
         ledger.refresh(cuda::observe_memory, false, {&target, 1});
-        ledger.verify();
+        ledger.verify({&target, 1});
         struct Restore {
             bool& active;
             ~Restore() { active = false; }
@@ -102,17 +110,25 @@ struct GraphCache {
     void bind_experts(bool direct, Stream stream = nullptr) {
         if (direct_experts == direct) return;
         direct_experts = direct;
-        bool released = false;
-        for (auto& entry : entries) {
-            if (entry.direct_experts != direct) {
-                entry.graph.release();
-                released = true;
-            }
-        }
-        std::erase_if(entries, [direct](const Entry& entry) {
+        std::vector<Entry> doomed;
+        auto it = std::remove_if(entries.begin(), entries.end(), [direct](const Entry& entry) {
             return entry.direct_experts != direct;
         });
-        if (released) cuda::trim_graph_mem_pool(stream);
+        for (auto cur = it; cur != entries.end(); ++cur) {
+            doomed.push_back(std::move(*cur));
+        }
+        entries.erase(it, entries.end());
+        if (doomed.empty()) return;
+        std::exception_ptr first_err;
+        for (auto& entry : doomed) {
+            try {
+                entry.graph.release();
+            } catch (...) {
+                if (!first_err) first_err = std::current_exception();
+            }
+        }
+        cuda::trim_graph_mem_pool(stream);
+        if (first_err) std::rethrow_exception(first_err);
     }
 
     void clear(Stream stream = nullptr) noexcept {

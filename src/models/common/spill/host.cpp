@@ -313,6 +313,7 @@ void LayerLruState::seed_experts(std::span<const int32_t> experts) {
     std::fill(slot_stamp_.begin(), slot_stamp_.end(), 0);
     std::fill(slot_looks_.begin(), slot_looks_.end(), 0);
     promo_in_flight_ = false;
+    has_spec_snapshot_ = false;
     int slot = 0;
     for (int32_t e : experts) {
         if (slot >= live_slots_) break;
@@ -353,10 +354,12 @@ void LayerLruState::warm_slot(int slot, int32_t expert) {
     slot_state_[su] = SlotState::resident;
     slot_stamp_[su] = ++stamp_clock_;
     slot_looks_[su] = std::max(1, std::min(cfg_.look_cap, use_count_[eu]));
+    has_spec_snapshot_ = false;
     is_dirty_ = true;
 }
 
 void LayerLruState::resize_live_slots(int new_live_slots) {
+    has_spec_snapshot_ = false;
     const int clamped = std::clamp(new_live_slots, 0, capacity_slots_);
     if (clamped < live_slots_) {
         for (int s = clamped; s < live_slots_; ++s) {
@@ -1653,20 +1656,25 @@ struct alignas(64) ExpertPool::Impl {
         }
 
         workers.reserve(static_cast<std::size_t>(worker_count));
-        for (int w = 0; w < worker_count; ++w) {
-            std::vector<int> cpu_set;
-            if (static_cast<std::size_t>(w) < plan.worker_cpu_sets.size()) {
-                cpu_set = plan.worker_cpu_sets[static_cast<std::size_t>(w)];
+        try {
+            for (int w = 0; w < worker_count; ++w) {
+                std::vector<int> cpu_set;
+                if (static_cast<std::size_t>(w) < plan.worker_cpu_sets.size()) {
+                    cpu_set = plan.worker_cpu_sets[static_cast<std::size_t>(w)];
+                }
+                workers.emplace_back([this, w, cpus = std::move(cpu_set)]() {
+                    if (!cpus.empty()) (void)os::pin_current_thread(cpus);
+                    worker_loop(w);
+                });
             }
-            workers.emplace_back([this, w, cpus = std::move(cpu_set)]() {
-                if (!cpus.empty()) (void)os::pin_current_thread(cpus);
-                worker_loop(w);
-            });
+        } catch (...) {
+            stop_and_join();
+            throw;
         }
         os::trim_heap();
     }
 
-    ~Impl() noexcept {
+    void stop_and_join() noexcept {
         {
             std::lock_guard lk(sleep_sync.mu);
             wake_line.stop.store(true, std::memory_order_seq_cst);
@@ -1676,6 +1684,8 @@ struct alignas(64) ExpertPool::Impl {
             if (th.joinable()) th.join();
         }
     }
+
+    ~Impl() noexcept { stop_and_join(); }
 
     CpuMoeIsa resolve_isa() const noexcept {
         return forced_isa.value_or(select_cpu_moe_isa(features));

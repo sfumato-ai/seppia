@@ -709,9 +709,35 @@ void test_cgroup_mem_parsers_and_clamp() {
     {
         const auto cap = run_v2("root_crlf", "0::/\r\n", [&](const fs::path& cg) {
             test::write_text_file(cg / "memory.max", std::to_string(6 * k_gib) + "\r\n");
+            test::write_text_file(cg / "memory.current", "0\r\n");
         });
         SEPPIA_TEST_EQ(cap.limit_bytes, 6 * k_gib);
         SEPPIA_TEST_EQ(cap.available_bytes, 6 * k_gib);
+    }
+    {
+        const auto cap = run_v2("missing_current_fail_closed", "0::/nocurrent\n",
+                                [&](const fs::path& cg) {
+                                    test::write_text_file(cg / "nocurrent" / "memory.max",
+                                                          std::to_string(6 * k_gib) + "\n");
+                                });
+        SEPPIA_TEST_EQ(cap.limit_bytes, 6 * k_gib);
+        SEPPIA_TEST_EQ(cap.available_bytes, std::size_t{0});
+    }
+    {
+        const auto cap = run_v2("v2_active_file_not_reclaimable", "0::/mmap_weights\n",
+                                [&](const fs::path& cg) {
+                                    test::write_text_file(cg / "mmap_weights" / "memory.max",
+                                                          std::to_string(8 * k_gib) + "\n");
+                                    test::write_text_file(cg / "mmap_weights" / "memory.current",
+                                                          std::to_string(6 * k_gib) + "\n");
+                                    test::write_text_file(
+                                        cg / "mmap_weights" / "memory.stat",
+                                        "active_file " + std::to_string(4 * k_gib) +
+                                            "\ninactive_file " + std::to_string(1 * k_gib) +
+                                            "\nfile_dirty 0\nfile_writeback 0\n");
+                                });
+        SEPPIA_TEST_EQ(cap.limit_bytes, 8 * k_gib);
+        SEPPIA_TEST_EQ(cap.available_bytes, 3 * k_gib);
     }
 #ifndef _WIN32
     {
@@ -719,6 +745,7 @@ void test_cgroup_mem_parsers_and_clamp() {
             run_v2("colons", "0::/user.slice/session:1\r\n", [&](const fs::path& cg) {
                 test::write_text_file(cg / "user.slice" / "session:1" / "memory.max",
                                       std::to_string(5 * k_gib) + "\n");
+                test::write_text_file(cg / "user.slice" / "session:1" / "memory.current", "0\n");
             });
         SEPPIA_TEST_EQ(cap.limit_bytes, 5 * k_gib);
         SEPPIA_TEST_EQ(cap.available_bytes, 5 * k_gib);
@@ -1393,6 +1420,10 @@ void test_cgroup_cma_pin_limit_scenarios() {
             host64, CgroupMemCap{}, k_cma16, 16 * k_gib, std::nullopt, std::nullopt, false, wddm);
         SEPPIA_TEST_EQ(ram_cap_plan.pin_limit_bytes,
                        default_host_pin_limit_bytes(16 * k_gib, wddm));
+
+        const auto ram_cap_over_plan = finalize_host_capacity(
+            host64, CgroupMemCap{}, k_cma16, 128 * k_gib, std::nullopt, std::nullopt, false, wddm);
+        SEPPIA_TEST_EQ(ram_cap_over_plan.memory.total_bytes, 64 * k_gib);
 
         const auto ram_cap_live = finalize_host_capacity(
             host64, CgroupMemCap{}, k_cma16, 60 * k_gib, std::nullopt, std::nullopt, true, wddm);

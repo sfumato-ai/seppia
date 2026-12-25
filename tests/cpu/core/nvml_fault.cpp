@@ -527,6 +527,18 @@ void test_soft_errors_and_uuid_index_fallback() {
         NvmlDevice idx_dev = client.lookup_device("0000:01:00.0", "GPU-1234", 0);
         SEPPIA_TEST_EQ(idx_dev, reinterpret_cast<NvmlDevice>(static_cast<std::uintptr_t>(0x1002)));
         SEPPIA_TEST_EQ(st.index_calls.load(), 1);
+
+        NvmlDevice blocked = client.lookup_device("0000:01:00.0", "GPU-1234", 0, false);
+        SEPPIA_TEST_EQ(blocked, nullptr);
+        SEPPIA_TEST_EQ(st.index_calls.load(), 1);
+
+        SEPPIA_TEST_CHECK(!nvml_index_fallback_safe(true, false, 1, 0));
+        SEPPIA_TEST_CHECK(!nvml_index_fallback_safe(true, true, 1, 0));
+        SEPPIA_TEST_CHECK(nvml_index_fallback_safe(false, false, 1, 0));
+        SEPPIA_TEST_CHECK(!nvml_index_fallback_safe(false, false, 1, 1));
+        SEPPIA_TEST_CHECK(!nvml_index_fallback_safe(false, false, 2, 0));
+        SEPPIA_TEST_CHECK(nvml_index_fallback_safe(false, true, 2, 1));
+        SEPPIA_TEST_CHECK(!nvml_index_fallback_safe(false, true, 2, 2));
     }
 }
 

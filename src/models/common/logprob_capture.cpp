@@ -11,7 +11,18 @@
 
 namespace seppia::models {
 
+LogprobCapture::~LogprobCapture() noexcept {
+    if (pending_ > 0 && event_) {
+        cuda::drain_teardown(event_);
+        pending_ = 0;
+    }
+}
+
 bool LogprobCapture::init(int vocab, int k, int rows, int stride, std::string* error_out) {
+    if (pending_ > 0 && event_) {
+        cuda::drain_teardown(event_);
+        pending_ = 0;
+    }
     vocab_ = vocab;
     k_ = k > 0 ? k : 0;
     rows_ = rows > 0 ? rows : 0;
@@ -54,9 +65,14 @@ void LogprobCapture::capture(const float* logits_dev, cudaStream_t stream) {
     CUDA_CHECK(cudaMemcpyAsync(dst, logits_dev,
                                static_cast<std::size_t>(vocab_) * sizeof(float),
                                cudaMemcpyDeviceToHost, stream));
-    head_ = (head_ + 1) % rows_;
-    event_.record(stream);
-    ++pending_;
+    try {
+        event_.record(stream);
+        head_ = (head_ + 1) % rows_;
+        ++pending_;
+    } catch (...) {
+        cuda::drain_teardown(stream);
+        throw;
+    }
 }
 
 void LogprobCapture::drain(std::span<const int32_t> tokens,

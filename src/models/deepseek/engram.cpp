@@ -14,8 +14,26 @@
 
 namespace seppia::models::deepseek {
 
-void EngramStageBuffer::reserve(std::size_t bytes) {
+EngramStageBuffer::~EngramStageBuffer() noexcept {
+    if (h2d_inflight_ && h2d_done_ev_) {
+        cuda::drain_teardown(h2d_done_ev_);
+        h2d_inflight_ = false;
+    }
+}
+
+void EngramStageBuffer::wait_host_ready() {
+    if (h2d_inflight_ && h2d_done_ev_) {
+        cuda::sync_stage(h2d_done_ev_);
+        h2d_inflight_ = false;
+    }
+}
+
+void EngramStageBuffer::reserve(std::size_t bytes, Stream active_stream) {
     if (bytes <= cap_bytes_) return;
+    wait_host_ready();
+    if (active_stream != nullptr && cap_bytes_ > 0) {
+        cuda::sync_setup(active_stream);
+    }
     pinned_.reset();
     pageable_.clear();
     if (auto p = cuda::try_pin(bytes); p.has_value()) {
@@ -27,6 +45,7 @@ void EngramStageBuffer::reserve(std::size_t bytes) {
             noted_unpinned_ = true;
         }
     }
+    if (!h2d_done_ev_) h2d_done_ev_ = cuda::Event::create(cudaEventDisableTiming);
     dev_ = cuda::DeviceBuffer(bytes);
     cap_bytes_ = bytes;
 }
@@ -43,6 +62,15 @@ void EngramStageBuffer::upload_async(std::size_t bytes, Stream stream) {
     if (bytes == 0) return;
     SEPPIA_CHECK(bytes <= cap_bytes_, "deepseek::EngramStageBuffer: upload exceeds capacity");
     CUDA_CHECK(cudaMemcpyAsync(dev_.data(), host_data(), bytes, cudaMemcpyHostToDevice, stream));
+    if (!h2d_done_ev_) h2d_done_ev_ = cuda::Event::create(cudaEventDisableTiming);
+    try {
+        h2d_done_ev_.record(stream);
+        h2d_inflight_ = true;
+    } catch (...) {
+        cuda::drain_teardown(stream);
+        h2d_inflight_ = false;
+        throw;
+    }
 }
 
 namespace {
@@ -91,7 +119,8 @@ void execute_engram_layer(const EngramHostTable& host_table, const EngramGpuWeig
     hash_engram_tokens(p, tokens, prev_tokens, row_ids);
 
     const std::size_t raw_bytes = n_rows * host_table.row_bytes();
-    stage.reserve(raw_bytes);
+    stage.reserve(raw_bytes, stream);
+    stage.wait_host_ready();
     host_table.gather_rows(row_ids, stage.host_data());
     stage.upload_async(raw_bytes, stream);
 
@@ -135,7 +164,8 @@ void execute_engram_layer_bf16(const EngramHostTable& host_table, const EngramGp
     hash_engram_tokens(p, tokens, prev_tokens, row_ids);
 
     const std::size_t raw_bytes = n_rows * host_table.row_bytes();
-    stage.reserve(raw_bytes);
+    stage.reserve(raw_bytes, stream);
+    stage.wait_host_ready();
     host_table.gather_rows(row_ids, stage.host_data());
     stage.upload_async(raw_bytes, stream);
 

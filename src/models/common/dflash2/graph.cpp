@@ -1011,6 +1011,12 @@ void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps
             if (segments != nullptr && segment_count > 0) {
                 SEPPIA_CHECK(v.commit_rings_dev != nullptr,
                              "dflash2::run_commit_graph: missing commit_rings_dev");
+                cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+                CUDA_CHECK(cudaStreamIsCapturing(c.stream, &cap_status));
+                SEPPIA_CHECK(cap_status == cudaStreamCaptureStatusNone,
+                             "dflash2::run_commit_graph: cannot capture stack BatchCommitRings H2D");
+                perf::state().note("pageable_h2d",
+                                   "dflash2::run_commit_graph: pageable BatchCommitRings upload");
                 BatchCommitRings rings{};
                 rings.segment_count = segment_count;
                 for (int i = 0; i < segment_count; ++i) rings.segments[i] = segments[i];
@@ -1018,6 +1024,7 @@ void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps
                 BatchCommitRings* rings_dev = &v.commit_rings_dev[l % k_max_batch_layers];
                 CUDA_CHECK(cudaMemcpyAsync(rings_dev, &rings, sizeof(BatchCommitRings),
                                            cudaMemcpyHostToDevice, c.stream));
+                cuda::sync_setup(c.stream);
                 kernels::fused_kv_norm_rope_store_dev(
                     kv.data, ly.k_norm.weight, rings_dev, rows, cfg.num_kv_heads, cfg.head_dim,
                     cfg.rms_norm_eps, cfg.rope_theta, layer_ring, c.stream, layer_rope);

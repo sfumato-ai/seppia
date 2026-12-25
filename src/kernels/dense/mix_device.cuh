@@ -515,10 +515,12 @@ __device__ __forceinline__ bool barrier_arrive_mono(uint32_t* cnt, uint32_t& tar
 __device__ __forceinline__ void barrier_wait(uint32_t* cnt, uint32_t target) {
     if (threadIdx.x == 0) {
         uint32_t cur;
-        do {
+        for (;;) {
             // Acquire scope orders subsequent cross-CTA reads after all arrivals.
             asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(cur) : "l"(cnt) : "memory");
-        } while (static_cast<int32_t>(cur - target) < 0);
+            if (static_cast<int32_t>(cur - target) >= 0) break;
+            asm volatile("nanosleep.u32 32;");
+        }
     }
     __syncthreads();
 }
@@ -545,10 +547,12 @@ __device__ __forceinline__ void round_bf16x8(float4 a, float4 b, float s, float 
 __device__ __forceinline__ void wait_producers(uint32_t* cnt_prod, uint32_t expected) {
     if (threadIdx.x == 0) {
         uint32_t cur;
-        do {
+        for (;;) {
             // Acquire scope makes all producer stores visible in L2 before consumer loads.
             asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(cur) : "l"(cnt_prod) : "memory");
-        } while (cur < expected);
+            if (cur >= expected) break;
+            asm volatile("nanosleep.u32 32;");
+        }
     }
     __syncthreads();
 }
@@ -644,7 +648,9 @@ __device__ __forceinline__ void router_dot_finish(const RouterL2Args& rt, int ra
     }
 
     if (!arrive_last_cta_mono<Cl>(cnt_rt, s_last)) return;
-    if (cnt_prod_to_reset && t == 0) *cnt_prod_to_reset = 0u;
+    if (cnt_prod_to_reset && t == 0) {
+        asm volatile("st.release.gpu.global.u32 [%0], 0;" :: "l"(cnt_prod_to_reset) : "memory");
+    }
     pdl_launch_dependents();
 
     if (warp < M) {

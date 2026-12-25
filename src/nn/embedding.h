@@ -51,4 +51,6 @@ struct Embedding {
 static_assert(std::is_trivially_copyable_v<Embedding>);
 static_assert(!std::is_polymorphic_v<Embedding>);
 
+void release_host_embed_staging() noexcept;
+
 }

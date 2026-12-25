@@ -58,7 +58,11 @@ void WeightStorage::promote_resident(Stream stream) {
 
 LayerStreamer::Lease::Lease(LayerStreamer* owner, const std::byte* ptr, Kind kind,
                             Stream stream) noexcept
-    : owner_(owner), ptr_(ptr), compute_stream_(stream), kind_(kind) {}
+    : owner_(owner),
+      ptr_(ptr),
+      compute_stream_(stream),
+      kind_(kind),
+      uncaught_on_create_(std::uncaught_exceptions()) {}
 
 LayerStreamer::Lease::~Lease() noexcept { release(); }
 
@@ -66,7 +70,8 @@ LayerStreamer::Lease::Lease(Lease&& other) noexcept
     : owner_(std::exchange(other.owner_, nullptr)),
       ptr_(std::exchange(other.ptr_, nullptr)),
       compute_stream_(std::exchange(other.compute_stream_, nullptr)),
-      kind_(std::exchange(other.kind_, Kind::none)) {}
+      kind_(std::exchange(other.kind_, Kind::none)),
+      uncaught_on_create_(std::exchange(other.uncaught_on_create_, 0)) {}
 
 LayerStreamer::Lease& LayerStreamer::Lease::operator=(Lease&& other) noexcept {
     if (this != &other) {
@@ -75,6 +80,7 @@ LayerStreamer::Lease& LayerStreamer::Lease::operator=(Lease&& other) noexcept {
         ptr_ = std::exchange(other.ptr_, nullptr);
         compute_stream_ = std::exchange(other.compute_stream_, nullptr);
         kind_ = std::exchange(other.kind_, Kind::none);
+        uncaught_on_create_ = std::exchange(other.uncaught_on_create_, 0);
     }
     return *this;
 }
@@ -84,8 +90,12 @@ void LayerStreamer::Lease::release() noexcept {
         LayerStreamer* owner = std::exchange(owner_, nullptr);
         const Kind kind = std::exchange(kind_, Kind::none);
         Stream stream = std::exchange(compute_stream_, nullptr);
+        const int uncaught = std::exchange(uncaught_on_create_, 0);
         ptr_ = nullptr;
         owner->release_lease(kind, stream);
+        if (std::uncaught_exceptions() > uncaught) {
+            owner->drain();
+        }
     }
 }
 
@@ -94,6 +104,16 @@ LayerStreamer::LayerStreamer()
       h2d_done_{cuda::Event::create(), cuda::Event::create()},
       compute_done_{cuda::Event::create(), cuda::Event::create()},
       epilogue_done_(cuda::Event::create()) {}
+
+LayerStreamer::~LayerStreamer() noexcept { drain(); }
+
+void LayerStreamer::drain() noexcept {
+    if (copy_stream_.get() != nullptr) cuda::drain_teardown(copy_stream_.get());
+    if (epilogue_recorded_ && epilogue_done_) {
+        cuda::drain_teardown(epilogue_done_);
+        epilogue_recorded_ = false;
+    }
+}
 
 void LayerStreamer::release_lease(Lease::Kind kind, Stream compute_stream) noexcept {
     cudaError_t err = cudaSuccess;

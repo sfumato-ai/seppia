@@ -73,6 +73,7 @@ void MtpDrafter::reset_slot(int32_t slot_id, Stream stream) {
         return;
     }
     slot_pool_.reset_slot(slot_id, stream);
+    slot_pool_.zero_slot_kv(slot_id, stream);
 }
 
 void MtpDrafter::retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) {
@@ -82,7 +83,10 @@ void MtpDrafter::retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream s
         reset(stream);
         return;
     }
-    slot_pool_.retain_slot_prefix(slot_id, prefix_tokens, nullptr, stream);
+    const auto& sl = slot_pool_.slot(slot_id);
+    const uint16_t* prev_h =
+        (prefix_tokens > 0 && sl.pending_h_pos == prefix_tokens - 1) ? sl.pending_h_bf16 : nullptr;
+    slot_pool_.retain_slot_prefix(slot_id, prefix_tokens, prev_h, stream);
 }
 
 void MtpDrafter::observe_slot(int32_t slot_id, int start_token_pos,
@@ -273,9 +277,10 @@ void MtpDrafter::propose_slots(draft::Source source, std::span<const draft::Prop
                                std::span<int32_t> out_tokens, std::span<float> out_confs,
                                std::span<int32_t> out_counts, int slot_stride_tokens,
                                Stream stream) {
+    static_assert(k_mtp_max_batch_slots == 64);
     MtpBatchStaging::dispatch_propose_slots(
         source, slots, out_tokens, out_confs, out_counts, slot_stride_tokens,
-        "qwen35::mtp: batch slots exceeded 16; chunking",
+        "qwen35::mtp: batch slots exceeded 64; chunking",
         [&](std::span<const draft::ProposeSlot> chunk) {
             return propose_slots_begin(source, chunk, 0, stream);
         },

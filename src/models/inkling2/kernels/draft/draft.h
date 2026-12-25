@@ -351,6 +351,8 @@ void topk_candidates(const float* base_f32, int rows, int cols, const int32_t* r
 void markov_pre(const uint16_t* rnn_w_bf16, const uint16_t* h_bf16, const uint16_t* f_rnn_bf16,
                 float* part_f32, Stream stream, bool enable_pdl = false);
 
+int markov_decode_grid_ctas(int sms);
+
 void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
                    const uint16_t* w1_rows_bf16, const uint16_t* w1_anchor_bf16,
                    const int32_t* tok_to_row, const float* part_f32, const void* fold_w,

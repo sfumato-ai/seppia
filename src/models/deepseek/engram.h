@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/memory.h"
+#include "core/stream.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/engram_host.h"
 #include "seppia/gpu_facts.h"
@@ -51,13 +52,14 @@ void write_tap_slice_bf16(const void* src_bf16, void* dst_taps_bf16, int tokens,
 class EngramStageBuffer {
   public:
     EngramStageBuffer() noexcept = default;
-    ~EngramStageBuffer() noexcept = default;
+    ~EngramStageBuffer() noexcept;
     EngramStageBuffer(const EngramStageBuffer&) = delete;
     EngramStageBuffer& operator=(const EngramStageBuffer&) = delete;
     EngramStageBuffer(EngramStageBuffer&&) noexcept = default;
     EngramStageBuffer& operator=(EngramStageBuffer&&) noexcept = default;
 
-    void reserve(std::size_t bytes);
+    void reserve(std::size_t bytes, Stream active_stream = nullptr);
+    void wait_host_ready();
     std::byte* host_data() noexcept;
     const std::byte* host_data() const noexcept;
     void* device_data() noexcept { return dev_.data(); }
@@ -70,6 +72,8 @@ class EngramStageBuffer {
     cuda::PinnedHost pinned_;
     std::vector<std::byte> pageable_;
     cuda::DeviceBuffer dev_;
+    cuda::Event h2d_done_ev_{};
+    bool h2d_inflight_ = false;
     std::size_t cap_bytes_ = 0;
     bool noted_unpinned_ = false;
 };

@@ -789,7 +789,7 @@ HostCapacity read_host_capacity(bool live) noexcept {
     info.commit_available_bytes = avail_adj;
     info.reclaimable_ws_bytes = 0;
 #ifdef __linux__
-    if (live && read_limit("/proc/sys/vm/overcommit_memory") == 2) {
+    if (read_limit("/proc/sys/vm/overcommit_memory") == 2) {
         if (!lm.commit_limit || !lm.committed) return {};
         info.commit_available_bytes = *lm.commit_limit > *lm.committed
             ? *lm.commit_limit - *lm.committed : 0;
@@ -825,7 +825,8 @@ HostCapacity finalize_host_capacity(HostMemInfo info, const CgroupMemCap& cg,
     const std::size_t host_raw_total = info.total_bytes;
     if (!live) info = clamp_cgroup_mem(info, cg);
     if (ram_cap_bytes > 0) {
-        info.total_bytes = live ? std::min(info.total_bytes, ram_cap_bytes) : ram_cap_bytes;
+        info.total_bytes = info.total_bytes > 0 ? std::min(info.total_bytes, ram_cap_bytes)
+                                                : ram_cap_bytes;
         info.available_bytes = std::min(info.available_bytes, ram_cap_bytes);
         info.commit_available_bytes = std::min(info.commit_available_bytes, ram_cap_bytes);
         info.reclaimable_ws_bytes = std::min(info.reclaimable_ws_bytes, info.available_bytes);
@@ -931,14 +932,18 @@ CgroupMemCap read_cgroup_mem(const fs::path& proc_cgroup_path,
             }
             if (lim.has_value()) {
                 cap.limit_bytes = std::min(cap.limit_bytes, *lim);
-                const std::size_t cur = read_limit(dir / "memory.current").value_or(0);
+                const auto cur_opt = read_limit(dir / "memory.current");
+                if (!cur_opt.has_value()) {
+                    cap.available_bytes = 0;
+                    continue;
+                }
+                const std::size_t cur = *cur_opt;
                 const fs::path stat_path = dir / "memory.stat";
                 const std::size_t inactive_file = read_cgroup_stat_field(stat_path, "inactive_file");
-                const std::size_t active_file = read_cgroup_stat_field(stat_path, "active_file");
                 const std::size_t file_dirty = read_cgroup_stat_field(stat_path, "file_dirty");
                 const std::size_t file_wb = read_cgroup_stat_field(stat_path, "file_writeback");
                 const std::size_t reclaim_file =
-                    reclaimable_file_bytes(inactive_file, active_file, file_dirty, file_wb);
+                    reclaimable_file_bytes(inactive_file, 0, file_dirty, file_wb);
                 const std::size_t used =
                     cur > reclaim_file ? cur - reclaim_file : std::size_t{0};
                 const std::size_t avail = *lim > used ? *lim - used : std::size_t{0};

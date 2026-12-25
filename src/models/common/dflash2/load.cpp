@@ -1102,6 +1102,20 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
 }
 
 DFlash2::~DFlash2() noexcept {
+    for (std::size_t i = 0; i < k_shortlist_pin_events; ++i) {
+        if (shortlist_h2d_inflight_[i] && shortlist_h2d_ev_[i]) {
+            cuda::drain_teardown(shortlist_h2d_ev_[i]);
+            shortlist_h2d_inflight_[i] = false;
+        }
+    }
+    if (batch_draft_h2d_inflight_ && batch_draft_h2d_done_) {
+        cuda::drain_teardown(batch_draft_h2d_done_);
+        batch_draft_h2d_inflight_ = false;
+    }
+    if (batch_commit_h2d_inflight_ && batch_commit_h2d_done_) {
+        cuda::drain_teardown(batch_commit_h2d_done_);
+        batch_commit_h2d_inflight_ = false;
+    }
     batch_draft_graphs_.clear(last_stream_);
     batch_commit_graphs_.clear(last_stream_);
     cuda::drain_teardown(last_stream_);
