@@ -76,11 +76,15 @@ class LayerStreamer {
         const std::byte* ptr_ = nullptr;
         Stream compute_stream_ = nullptr;
         Kind kind_ = Kind::none;
+        int uncaught_on_create_ = 0;
     };
 
     LayerStreamer();
+    ~LayerStreamer() noexcept;
     LayerStreamer(const LayerStreamer&) = delete;
     LayerStreamer& operator=(const LayerStreamer&) = delete;
+
+    void drain() noexcept;
 
     [[nodiscard]] Lease begin_prologue_and_layer0(const WeightStorage& st, const StageBuffer& stage,
                                                   std::size_t pro_off, std::size_t pro_bytes,

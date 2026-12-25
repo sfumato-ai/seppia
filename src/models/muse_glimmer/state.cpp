@@ -174,11 +174,30 @@ void Runtime::flush_pending_swa_if_needed(Stream s) {
     State& st = *state_;
     if (!st.pending_swa.solo_active && !st.pending_swa.batch_active) return;
     const ArchParams& arch = weights_->arch;
+    auto wait_flush_h2d = [&]() {
+        if (st.flush_h2d_in_flight && st.ev_flush_h2d_done) {
+            cuda::sync_stage(st.ev_flush_h2d_done);
+            st.flush_h2d_in_flight = false;
+        }
+    };
+    auto record_flush_h2d = [&]() {
+        if (!st.ev_flush_h2d_done) return;
+        try {
+            st.ev_flush_h2d_done.record(s);
+            st.flush_h2d_in_flight = true;
+        } catch (...) {
+            cuda::drain_teardown(s);
+            st.flush_h2d_in_flight = false;
+            throw;
+        }
+    };
     if (st.pending_swa.solo_active) {
         if (st.pending_swa.solo_commit.count > 0) {
+            wait_flush_h2d();
             *st.host_swa_flush_commit_pinned = st.pending_swa.solo_commit;
             CUDA_CHECK(cudaMemcpyAsync(st.dev_swa_flush_commit, st.host_swa_flush_commit_pinned,
                                        sizeof(kernels::TreeCommit), cudaMemcpyHostToDevice, s));
+            record_flush_h2d();
             kernels_mg::swa_ring_commit_layers(
                 st.dev_swa_descs, st.num_swa, st.pending_swa.solo_pos0, nullptr,
                 st.pending_swa.solo_count, st.dev_swa_flush_commit, arch.sliding_window_tokens,
@@ -192,6 +211,7 @@ void Runtime::flush_pending_swa_if_needed(Stream s) {
         st.pending_swa.solo_active = false;
     }
     if (st.pending_swa.batch_active) {
+        wait_flush_h2d();
         const int bs = st.pending_swa.batch_bucket_slots;
         std::copy_n(st.pending_swa.batch_slots.data(), static_cast<std::size_t>(bs),
                     st.host_swa_flush_slots_pinned);
@@ -208,6 +228,7 @@ void Runtime::flush_pending_swa_if_needed(Stream s) {
         CUDA_CHECK(cudaMemcpyAsync(st.dev_swa_flush_commits, st.host_swa_flush_commits_pinned,
                                    static_cast<std::size_t>(bs) * sizeof(kernels::SlotTreeCommit),
                                    cudaMemcpyHostToDevice, s));
+        record_flush_h2d();
         kernels_mg::swa_ring_commit_slots_layers(
             st.dev_swa_descs, st.num_swa, st.swa_ring_slot_stride_bytes, st.dev_swa_flush_slots,
             st.dev_swa_flush_accepted, st.dev_swa_flush_commits, bs, st.pending_swa.batch_max_rows,
@@ -554,10 +575,16 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
                                        static_cast<std::size_t>(st.bitmask_stride_words) *
                                        sizeof(uint32_t));
         const std::size_t h_pen_off = model::bump_offset(pb, models::penalty_host_bytes());
+        if (st.flush_h2d_in_flight && st.ev_flush_h2d_done) {
+            cuda::drain_teardown(st.ev_flush_h2d_done);
+            st.flush_h2d_in_flight = false;
+        }
         auto pinned_opt = cuda::try_pin(pb.offset);
         SEPPIA_CHECK(pinned_opt.has_value(),
                      "muse_glimmer::allocate_state_core: failed to pin host IO buffer");
         st.io_pinned = std::move(*pinned_opt);
+        if (!st.ev_flush_h2d_done) st.ev_flush_h2d_done = cuda::Event::create();
+        st.flush_h2d_in_flight = false;
         auto* hp = static_cast<std::byte*>(st.io_pinned.data());
         st.host_out_token_pinned = reinterpret_cast<int32_t*>(hp + out_tok_off);
         st.host_batch_tokens_pinned = reinterpret_cast<int32_t*>(hp + batch_tok_off);

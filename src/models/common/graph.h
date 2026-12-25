@@ -22,7 +22,7 @@ struct CudaGraphOps {
         const admission::Resource target{admission::ResourceKind::device, device};
         const admission::Ledger::Budget budget(ledger, {{target, floor_bytes, {}}});
         ledger.refresh(cuda::observe_memory, false, {&target, 1});
-        ledger.verify();
+        ledger.verify({&target, 1});
         body();
     }
 
@@ -33,11 +33,19 @@ struct CudaGraphOps {
 
     static const char* capture_unsupported_reason(const std::exception& error) noexcept {
         const auto* device_error = dynamic_cast<const cuda::Error*>(&error);
-        if (!device_error || device_error->code() != cudaErrorStreamCaptureUnsupported) {
-            return nullptr;
-        }
+        if (!device_error) return nullptr;
+        const int code = device_error->code();
+        const bool is_capture =
+            code == cudaErrorStreamCaptureUnsupported ||
+            code == cudaErrorStreamCaptureInvalidated ||
+            code == cudaErrorStreamCaptureMerge ||
+            code == cudaErrorStreamCaptureUnmatched ||
+            code == cudaErrorStreamCaptureUnjoined ||
+            code == cudaErrorStreamCaptureIsolation ||
+            code == cudaErrorStreamCaptureImplicit;
+        if (!is_capture) return nullptr;
         (void)cudaGetLastError();
-        return cudaGetErrorName(cudaErrorStreamCaptureUnsupported);
+        return cudaGetErrorName(static_cast<cudaError_t>(code));
     }
 };
 

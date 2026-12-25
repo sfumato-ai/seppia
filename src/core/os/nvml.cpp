@@ -162,7 +162,8 @@ NvmlReturn NvmlClient::device_by_pci(const char* pci_bus_id, NvmlDevice* out) co
 }
 
 NvmlDevice NvmlClient::lookup_device(const char* pci_bus_id, const char* uuid,
-                                     unsigned int index) const noexcept {
+                                     unsigned int index,
+                                     bool allow_index_fallback) const noexcept {
     if (!is_ready()) return nullptr;
     NvmlReturn last_rc = k_nvml_err_not_supported;
     if (pci_bus_id != nullptr && *pci_bus_id != '\0' && has_device_by_pci()) {
@@ -177,7 +178,7 @@ NvmlDevice NvmlClient::lookup_device(const char* pci_bus_id, const char* uuid,
         if (cuda::nvml_available_status(last_rc) && dev != nullptr) return dev;
         if (is_faulted()) return nullptr;
     }
-    if (has_device_by_index()) {
+    if (allow_index_fallback && has_device_by_index()) {
         NvmlDevice dev = nullptr;
         last_rc = device_by_index(index, &dev);
         if (cuda::nvml_available_status(last_rc) && dev != nullptr) return dev;

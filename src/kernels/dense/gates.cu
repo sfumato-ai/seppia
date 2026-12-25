@@ -508,8 +508,8 @@ gates_apply_norm_non_coop_kernel(gate::Args a) {
 }
 
 template <int M, weights::DenseFormat Fmt>
-void launch_gates_m_fmt(int num_gates, const gate::Args& a, gpu::GatesRouterPath mode, int sms,
-                        bool use_pdl, bool use_l2, Stream stream) {
+void launch_gates_m_fmt(int num_gates, const gate::Args& a, gpu::GatesRouterPath mode,
+                        bool has_coop_launch, int sms, bool use_pdl, bool use_l2, Stream stream) {
     using C = GateCfg<k_cl, Fmt>;
     const int grid_n = num_gates * k_cl;
     const dim3 grid(static_cast<unsigned>(grid_n));
@@ -521,7 +521,7 @@ void launch_gates_m_fmt(int num_gates, const gate::Args& a, gpu::GatesRouterPath
             return;
         }
         auto coop_fn = gates_fused_kernel<k_cl, M, false, k_ev, Fmt>;
-        if (fits_resident_grid(coop_fn, grid_n, C::k_nt, C::k_smem, sms)) {
+        if (has_coop_launch && fits_resident_grid(coop_fn, grid_n, C::k_nt, C::k_smem, sms)) {
             launch_dense(coop_fn, grid, C::k_nt, C::k_smem, 1, true, use_pdl, stream, a);
             return;
         }
@@ -567,14 +567,15 @@ void gates(const Gates& args, const gpu::Facts& facts, const gpu::Paths& paths, 
     const gate::Args a = gate::make_args(args);
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
-    if (mode == gpu::GatesRouterPath::non_coop &&
+    if (mode == gpu::GatesRouterPath::non_coop && facts.has_coop_launch &&
         detail::try_launch_gates_l2_fused(args, facts.sms, use_pdl, use_l2, stream)) {
         return;
     }
     dispatch_m(args.m, "dense::gates: m must be in 1..8", [&](auto mc) {
         gate::dispatch_fmt(args.weight_format, [&](auto fmt_c) {
             launch_gates_m_fmt<decltype(mc)::value, decltype(fmt_c)::value>(
-                args.num_gates, a, mode, facts.sms, use_pdl, use_l2, stream);
+                args.num_gates, a, mode, facts.has_coop_launch, facts.sms, use_pdl, use_l2,
+                stream);
         });
     });
 }

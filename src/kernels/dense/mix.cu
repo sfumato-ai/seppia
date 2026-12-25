@@ -309,14 +309,14 @@ bool launch_mix_router_cl(int sms, const MixKernelArgs& ma, const RouterL2Args& 
         if constexpr (M <= 2 && !HasCopies) {
             auto k = mix_router_local_kernel<Ns, k_cl, M, Evict>;
             if (!fits_resident_grid(k, k_cl, k_l2_nt, 0, sms)) return false;
-            launch_dense(k, dim3(static_cast<unsigned>(k_cl)), k_l2_nt, 0, 1, false, use_pdl,
+            launch_dense(k, dim3(static_cast<unsigned>(k_cl)), k_l2_nt, 0, 1, true, use_pdl,
                          stream, ma, rt, counters);
             return true;
         } else {
             const int need = M + k_cl;
             auto k = mix_router_kernel<Ns, k_cl, M, HasCopies, Evict>;
             if (!fits_resident_grid(k, need, k_l2_nt, 0, sms)) return false;
-            launch_dense(k, dim3(static_cast<unsigned>(need)), k_l2_nt, 0, 1, false, use_pdl,
+            launch_dense(k, dim3(static_cast<unsigned>(need)), k_l2_nt, 0, 1, true, use_pdl,
                          stream, ma, rt, counters);
             return true;
         }
@@ -455,7 +455,8 @@ void mix_router(const Mix& mix_args, const Router& router_args, const gpu::Facts
     const gpu::GatesRouterPath mode = resolve_gates_router_mode(facts, paths);
     const bool has_edit = mix_args.visit.has_ablation() || mix_args.visit.has_steer();
     const bool can_fuse =
-        mode == gpu::GatesRouterPath::non_coop && is_fast_m(mix_args.m) && !has_edit &&
+        mode == gpu::GatesRouterPath::non_coop && facts.has_coop_launch &&
+        is_fast_m(mix_args.m) && !has_edit &&
         mix_args.m == router_args.m && mix_args.queries_count == 1 &&
         mix_args.out_bf16 != nullptr && mix_args.out_bf16 == router_args.x_bf16 &&
         facts.sms > 0 &&

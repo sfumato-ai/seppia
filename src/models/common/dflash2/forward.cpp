@@ -332,12 +332,32 @@ void DFlash2::sync_active_shortlist(Stream stream) {
     if (t >= num_tiers_ - 1) return;
     ShortlistTier& st = tiers_[static_cast<std::size_t>(t)];
     if (st.synced_gen == hot_gen_[static_cast<std::size_t>(t)]) return;
+    auto wait_slot = [&](std::size_t slot_idx) {
+        if (shortlist_h2d_inflight_[slot_idx] && shortlist_h2d_ev_[slot_idx]) {
+            cuda::sync_stage(shortlist_h2d_ev_[slot_idx]);
+            shortlist_h2d_inflight_[slot_idx] = false;
+        }
+    };
+    auto record_slot = [&](std::size_t slot_idx) {
+        if (!shortlist_h2d_ev_[slot_idx]) {
+            shortlist_h2d_ev_[slot_idx] = cuda::Event::create(cudaEventDisableTiming);
+        }
+        try {
+            shortlist_h2d_ev_[slot_idx].record(stream);
+            shortlist_h2d_inflight_[slot_idx] = true;
+        } catch (...) {
+            cuda::drain_teardown(stream);
+            shortlist_h2d_inflight_[slot_idx] = false;
+            throw;
+        }
+    };
     if (exl3_strip_mode_) {
         if (st.strip_map_dev == nullptr) return;
         const int pruned_tiers = num_tiers_ - 1;
         const std::size_t slot_idx =
             static_cast<std::size_t>(shortlist_pin_phase_ * pruned_tiers + t);
         shortlist_pin_phase_ ^= 1;
+        wait_slot(slot_idx);
         auto* pin = reinterpret_cast<int32_t*>(shortlist_hot_pinned_.data()) +
                     slot_idx * k_exl3_shortlist_hot_strips;
         std::memcpy(pin, hot_ring_[static_cast<std::size_t>(t)].data(),
@@ -346,17 +366,21 @@ void DFlash2::sync_active_shortlist(Stream stream) {
             st.strip_map_dev + st.hot_offset, pin,
             static_cast<std::size_t>(k_exl3_shortlist_hot_strips) * sizeof(int32_t),
             cudaMemcpyHostToDevice, stream));
+        record_slot(slot_idx);
         st.synced_gen = hot_gen_[static_cast<std::size_t>(t)];
         return;
     }
     if (st.row_map_dev == nullptr) return;
+    const std::size_t slot_idx = static_cast<std::size_t>(t);
+    wait_slot(slot_idx);
     auto* pin = reinterpret_cast<int32_t*>(shortlist_hot_pinned_.data()) +
-                static_cast<std::size_t>(t) * k_shortlist_hot_slots;
+                slot_idx * k_shortlist_hot_slots;
     std::memcpy(pin, hot_ring_[static_cast<std::size_t>(t)].data(),
                 static_cast<std::size_t>(k_shortlist_hot_slots) * sizeof(int32_t));
     CUDA_CHECK(cudaMemcpyAsync(st.row_map_dev + st.hot_offset, pin,
                                static_cast<std::size_t>(k_shortlist_hot_slots) * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream));
+    record_slot(slot_idx);
     st.synced_gen = hot_gen_[static_cast<std::size_t>(t)];
 }
 

@@ -1476,7 +1476,7 @@ void NemochonkRuntime::emit_step_body(nn::Ctx& c, const StepGraphKey& key, int r
     }
 
     if (!c.is_measuring() && kv::is_sealed(state_->kv_fmt) && !is_prefill && state_->num_dsa > 0 &&
-        (key.flags & k_step_tree_verify) == 0) {
+        (key.flags & (k_step_tree_verify | k_step_defer_gdp)) == 0) {
         if (slots_dev == nullptr) {
             kernels::attn::GqaSealStep st_seal{
                 .format = state_->kv_fmt,

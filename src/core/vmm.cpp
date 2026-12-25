@@ -131,8 +131,16 @@ void transfer_vmm(std::span<Heap* const> heaps, std::span<const VmmTarget> targe
         }
     }
     pool.reserve(capacity);
-    if (std::ranges::any_of(targets, [](const auto& t) { return t.cold > 0; })) {
-        memory_ledger().verify();
+    std::vector<admission::Resource> cold_resources;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (targets[i].cold == 0 || !heaps[i]) continue;
+        const admission::Resource res{admission::ResourceKind::device, heaps[i]->device()};
+        if (std::ranges::find(cold_resources, res) == cold_resources.end()) {
+            cold_resources.push_back(res);
+        }
+    }
+    if (!cold_resources.empty()) {
+        memory_ledger().verify(cold_resources);
     }
     const auto cached = pool.size();
     std::size_t bound = 0;
@@ -171,19 +179,24 @@ void transfer_vmm(std::span<Heap* const> heaps, std::span<const VmmTarget> targe
             }
         }
     } catch (...) {
+        std::exception_ptr rollback_err;
         try {
             synced_devices.clear();
             for (std::size_t i = 0; i < n; ++i) {
                 auto& stage = chunks[i];
                 if (i < bound && heaps[i] && !heaps[i]->is_fallback() &&
                     heaps[i]->mapped_bytes() > before[i]) {
-                    stage = heaps[i]->detach_tail_chunks(before[i],
-                                                         heaps[i]->mapped_bytes() - before[i]);
+                    try {
+                        stage = heaps[i]->detach_tail_chunks(before[i],
+                                                             heaps[i]->mapped_bytes() - before[i]);
+                    } catch (...) {
+                        if (!rollback_err) rollback_err = std::current_exception();
+                    }
                 }
                 if (stage.empty()) continue;
                 const auto& borrowed = targets[i].borrowed;
-                for (std::size_t j = 0; j < borrowed.size(); ++j) {
-                    if (stage.at(j)) pool.at(borrowed[j]) = std::move(stage[j]);
+                for (std::size_t j = 0; j < borrowed.size() && j < stage.size(); ++j) {
+                    if (stage[j]) pool.at(borrowed[j]) = std::move(stage[j]);
                 }
                 stage.clear();
             }
@@ -191,20 +204,42 @@ void transfer_vmm(std::span<Heap* const> heaps, std::span<const VmmTarget> targe
             for (std::size_t i = 0; i < n; ++i) {
                 if (!heaps[i] || heaps[i]->is_fallback()) continue;
                 if (heaps[i]->mapped_bytes() < before[i]) {
-                    for (std::size_t j = 0; j < targets[i].donated; ++j) {
-                        chunks[i].push_back(std::move(pool.at(cursor++)));
+                    for (std::size_t j = 0; j < targets[i].donated && cursor < pool.size(); ++j) {
+                        if (pool[cursor]) chunks[i].push_back(std::move(pool[cursor]));
+                        ++cursor;
                     }
-                    heaps[i]->attach_tail_chunks(std::move(chunks[i]), false);
-                    record_wddm_device(heaps[i]->device());
+                    try {
+                        heaps[i]->attach_tail_chunks(std::move(chunks[i]), false);
+                        record_wddm_device(heaps[i]->device());
+                    } catch (...) {
+                        if (!rollback_err) rollback_err = std::current_exception();
+                    }
                 }
-                if (heaps[i]->mapped_bytes() != before[i]) {
-                    throw std::logic_error("VMM transfer rollback failed");
+                if (!rollback_err && heaps[i]->mapped_bytes() != before[i]) {
+                    rollback_err = std::make_exception_ptr(
+                        std::logic_error("VMM transfer rollback failed"));
                 }
             }
-            for (int dev : synced_devices) detail::sync_wddm_device(dev);
-            pool.resize(cached);
+            for (int dev : synced_devices) {
+                try {
+                    detail::sync_wddm_device(dev);
+                } catch (...) {
+                    if (!rollback_err) rollback_err = std::current_exception();
+                }
+            }
+            pool.resize(std::min(pool.size(), cached));
+            std::erase_if(pool, [](const VmmChunk& c) { return !c; });
         } catch (const admission::Exhausted&) {
+            pool.resize(std::min(pool.size(), cached));
+            std::erase_if(pool, [](const VmmChunk& c) { return !c; });
             throw std::logic_error("could not restore VMM donor backing");
+        }
+        if (rollback_err) {
+            try {
+                std::rethrow_exception(rollback_err);
+            } catch (const admission::Exhausted&) {
+                throw std::logic_error("could not restore VMM donor backing");
+            }
         }
         throw;
     }
@@ -242,11 +277,18 @@ void vmm_grow_elastic(Heap& heap, std::size_t target_bytes, VmmReservoir* reserv
             }
         } catch (...) {
             if (!heap.is_fallback() && heap.mapped_bytes() > prev_mapped) {
-                if (reservoir) {
-                    reservoir->deposit(heap.detach_tail_chunks(prev_mapped,
-                                                               heap.mapped_bytes() - prev_mapped));
-                } else {
-                    heap.shrink(prev_mapped);
+                try {
+                    if (reservoir) {
+                        reservoir->deposit(heap.detach_tail_chunks(
+                            prev_mapped, heap.mapped_bytes() - prev_mapped));
+                    } else {
+                        heap.shrink(prev_mapped);
+                    }
+                } catch (...) {
+                    try {
+                        if (heap.mapped_bytes() > prev_mapped) heap.shrink(prev_mapped);
+                    } catch (...) {
+                    }
                 }
             }
             throw;

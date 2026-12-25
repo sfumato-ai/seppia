@@ -3064,27 +3064,6 @@ void test_m2_apply_elastic_step_matrix() {
     }
 }
 
-void test_m2_run_backoff_fill_host() {
-    constexpr std::size_t k_slot_bytes = std::size_t{4} << 20;
-    const int k_max_fit = 42;
-    std::vector<int> probes;
-    const auto res = model::run_backoff_fill_host(
-        4, 64, /*layer_count=*/2, k_slot_bytes,
-        [&](int probe) -> std::optional<std::optional<std::size_t>> {
-            probes.push_back(probe);
-            if (probe <= k_max_fit) return std::nullopt;
-            const std::size_t shortfall = static_cast<std::size_t>(probe - k_max_fit) * k_slot_bytes;
-            return std::optional<std::size_t>{shortfall};
-        });
-    SEPPIA_TEST_CHECK(res.hit_pressure);
-    SEPPIA_TEST_CHECK(res.committed_prefix >= k_max_fit - 2);
-    SEPPIA_TEST_CHECK(res.committed_prefix <= k_max_fit);
-    SEPPIA_TEST_CHECK(res.committed_prefix > 4);
-    SEPPIA_TEST_CHECK(probes.size() >= 2u);
-    SEPPIA_TEST_EQ(probes[0], 64);
-    SEPPIA_TEST_CHECK(probes[1] < 64 && probes[1] > 4);
-}
-
 struct FakeGraphHandle {
     bool replayed = false;
     bool destroyed = false;
@@ -3536,7 +3515,6 @@ int main(int argc, char** argv) {
             test_shrink_zero_cold_converges_below_floor();
             test_grow_zero_cold_and_unborrowed_return_below_floor();
             test_m2_apply_elastic_step_matrix();
-            test_m2_run_backoff_fill_host();
             test_m2_basic_graph_cache_post_launch_exhausted();
             test_m2_reclaim_vram_host_mt12_tsan();
             test_issue590_progressive_fill_backoff();

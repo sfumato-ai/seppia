@@ -199,6 +199,8 @@ class DeepSeekDSpark final : public draft::Drafter {
     cuda::PinnedHost pinned_meta_;
     DSparkStepMeta pageable_meta_{};
     cuda::DeviceBuffer meta_dev_;
+    cuda::Event meta_h2d_ev_{};
+    bool meta_inflight_ = false;
     bool noted_unmapped_meta_ = false;
 
     cuda::Arena scratch_;

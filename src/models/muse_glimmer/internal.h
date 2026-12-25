@@ -333,6 +333,8 @@ struct State {
     kernels::SlotInput* host_swa_flush_slots_pinned = nullptr;
     int32_t* host_swa_flush_accepted_pinned = nullptr;
     kernels::SlotTreeCommit* host_swa_flush_commits_pinned = nullptr;
+    cuda::Event ev_flush_h2d_done;
+    bool flush_h2d_in_flight = false;
     int32_t* host_h2d_i32_ring_pinned = nullptr;
     int host_h2d_i32_ring_pos = 0;
     uint32_t* host_bitmask_pinned = nullptr;

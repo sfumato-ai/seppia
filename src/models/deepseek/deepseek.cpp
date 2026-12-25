@@ -966,6 +966,7 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
             auto& stage = state_->engram_stages[static_cast<std::size_t>(eng.stage_idx)];
             SEPPIA_CHECK(stage.capacity_bytes() >= stage_bytes,
                          "deepseek::run_step: unbound Engram staging");
+            stage.wait_host_ready();
             HostTablePrefetchJob job{};
             job.slot = static_cast<int>(i);
             job.table = &lw.engram_host.host_table();
@@ -1024,6 +1025,9 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
                                              static_cast<std::size_t>(k_engram_total_heads) *
                                              lw.engram_host.row_bytes();
             state_->engram_worker.wait_slot(static_cast<int>(i));
+            if (state_->engram_consumed_armed[i]) {
+                state_->engram_consumed_ev[i].wait(state_->engram_copy_stream.get());
+            }
             state_->engram_stages[static_cast<std::size_t>(eng.stage_idx)].upload_async(
                 upload_bytes, state_->engram_copy_stream.get());
             state_->engram_ready_ev[i].record(state_->engram_copy_stream.get());
@@ -1032,6 +1036,8 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
                                                                : weights_->cfg.num_layers;
             const bool is_last = (i + 1u == active_engrams.size());
             run_island(static_cast<int>(i + 1u), eng.layer_id, l_end, false, is_last, true);
+            state_->engram_consumed_ev[i].record(stream_.get());
+            state_->engram_consumed_armed[i] = true;
         }
 
         advance_state_after_graph();

@@ -179,6 +179,8 @@ struct RuntimeState {
     cuda::Event shared_fork_ev;
     cuda::OwnedStream engram_copy_stream;
     std::array<cuda::Event, k_default_engram_layers.size()> engram_ready_ev;
+    std::array<cuda::Event, k_default_engram_layers.size()> engram_consumed_ev;
+    std::array<bool, k_default_engram_layers.size()> engram_consumed_armed{};
     HostTablePrefetchWorker engram_worker;
 
     cuda::Arena scratch;

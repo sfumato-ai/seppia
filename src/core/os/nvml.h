@@ -120,7 +120,8 @@ class NvmlClient {
     NvmlReturn device_by_uuid(const char* uuid, NvmlDevice* out) const noexcept;
     NvmlReturn device_by_pci(const char* pci_bus_id, NvmlDevice* out) const noexcept;
     NvmlDevice lookup_device(const char* pci_bus_id, const char* uuid,
-                             unsigned int index) const noexcept;
+                             unsigned int index,
+                             bool allow_index_fallback = true) const noexcept;
     NvmlReturn memory_info(NvmlDevice dev, NvmlMemory* out) const noexcept;
     NvmlReturn compute_running_processes(NvmlDevice dev, unsigned int* count,
                                          NvmlProcessInfo* out) const noexcept;
@@ -150,6 +151,14 @@ class NvmlClient {
     mutable std::atomic<NvmlReturn> fault_status_{k_nvml_success};
     mutable std::atomic<bool> unavailable_noted_{false};
 };
+
+constexpr bool nvml_index_fallback_safe(bool has_cuda_visible_devices, bool pci_bus_id_order,
+                                        unsigned int nvml_device_count,
+                                        unsigned int index) noexcept {
+    if (has_cuda_visible_devices) return false;
+    if (nvml_device_count <= 1u) return index == 0u;
+    return pci_bus_id_order && index < nvml_device_count;
+}
 
 const NvmlClient& nvml_client() noexcept;
 

@@ -72,8 +72,12 @@ constexpr VmmErrorKind classify_vmm_error(int cu_result_code) noexcept {
 
 constexpr bool is_fatal_cuda_error_code(int cuda_error_code) noexcept {
     switch (cuda_error_code) {
+        case 3:
+        case 4:
+        case 35:
         case 46:
         case 100:
+        case 127:
         case 201:
         case 214:
         case 700:
@@ -87,6 +91,13 @@ constexpr bool is_fatal_cuda_error_code(int cuda_error_code) noexcept {
         case 718:
         case 719:
         case 802:
+        case 803:
+        case 805:
+        case 806:
+        case 807:
+        case 808:
+        case 809:
+        case 810:
         case 999:
             return true;
         default:

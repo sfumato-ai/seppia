@@ -34,11 +34,13 @@ struct ExecSlotSync {
     std::unordered_map<int, std::size_t> dev_to_idx;
     std::vector<std::array<Event, Uploader::k_bounce_count>> events;
     std::array<std::vector<bool>, Uploader::k_bounce_count> in_flight;
+    std::vector<bool> stream_dirty;
     int slot = 0;
 
     explicit ExecSlotSync(std::span<const DeviceStream> ds) : devices(ds.begin(), ds.end()) {
         dev_to_idx.reserve(devices.size());
         events.resize(devices.size());
+        stream_dirty.assign(devices.size(), false);
         for (int s = 0; s < Uploader::k_bounce_count; ++s) {
             in_flight[static_cast<std::size_t>(s)].assign(devices.size(), false);
         }
@@ -54,16 +56,29 @@ struct ExecSlotSync {
     }
 
     ~ExecSlotSync() noexcept {
+        for (std::size_t d = 0; d < devices.size(); ++d) {
+            if (stream_dirty[d]) {
+                NothrowDeviceGuard guard(devices[d].device_id);
+                drain_teardown(devices[d].stream);
+                stream_dirty[d] = false;
+                for (int s = 0; s < Uploader::k_bounce_count; ++s) {
+                    in_flight[static_cast<std::size_t>(s)][d] = false;
+                }
+            }
+        }
         for (int s = 0; s < Uploader::k_bounce_count; ++s) {
             const auto su = static_cast<std::size_t>(s);
             for (std::size_t d = 0; d < devices.size(); ++d) {
                 if (in_flight[su][d] && events[d][su]) {
+                    NothrowDeviceGuard guard(devices[d].device_id);
                     drain_teardown(events[d][su]);
                     in_flight[su][d] = false;
                 }
             }
         }
     }
+
+    void mark_dirty(std::size_t didx) noexcept { stream_dirty[didx] = true; }
 
     ExecSlotSync(const ExecSlotSync&) = delete;
     ExecSlotSync& operator=(const ExecSlotSync&) = delete;
@@ -97,6 +112,7 @@ struct ExecSlotSync {
                 events[d][su].record(devices[d].stream);
                 in_flight[su][d] = true;
             } catch (...) {
+                NothrowDeviceGuard guard(devices[d].device_id);
                 drain_teardown(devices[d].stream);
                 in_flight[su][d] = false;
                 throw;
@@ -106,9 +122,10 @@ struct ExecSlotSync {
     }
 
     void drain_all_streams() {
-        for (const DeviceStream& ds : devices) {
-            DeviceGuard guard(ds.device_id);
-            sync_setup(ds.stream);
+        for (std::size_t d = 0; d < devices.size(); ++d) {
+            DeviceGuard guard(devices[d].device_id);
+            sync_setup(devices[d].stream);
+            stream_dirty[d] = false;
         }
         for (int s = 0; s < Uploader::k_bounce_count; ++s) {
             std::fill(in_flight[static_cast<std::size_t>(s)].begin(),
@@ -327,6 +344,7 @@ LoadPlanResult Uploader::execute(const load::CompiledLoadPlan& compiled,
             if (!touched[d]) continue;
             DeviceGuard guard(sync.devices[d].device_id);
             sync_setup(sync.devices[d].stream);
+            sync.stream_dirty[d] = false;
         }
     };
 
@@ -334,6 +352,7 @@ LoadPlanResult Uploader::execute(const load::CompiledLoadPlan& compiled,
                          std::vector<bool>& touched) {
         const std::size_t didx = sync.index_of(dev_id);
         DeviceGuard guard(sync.devices[didx].device_id);
+        sync.mark_dirty(didx);
         CUDA_CHECK(cudaMemcpyAsync(dst_dev, src_host, bytes, cudaMemcpyHostToDevice,
                                    sync.devices[didx].stream));
         touched[didx] = true;
@@ -526,12 +545,14 @@ LoadPlanResult Uploader::execute(const load::CompiledLoadPlan& compiled,
             } else {
                 const std::size_t didx = sync.index_of(rc.dst_device_id);
                 DeviceGuard guard(sync.devices[didx].device_id);
+                sync.mark_dirty(didx);
                 CUDA_CHECK(cudaMemcpyAsync(rc.dst, rc.src, rc.bytes, cudaMemcpyHostToDevice,
                                            sync.devices[didx].stream));
             }
         } else {
             const std::size_t dst_idx = sync.index_of(rc.dst_device_id);
             DeviceGuard guard(sync.devices[dst_idx].device_id);
+            sync.mark_dirty(dst_idx);
             if (rc.src_device_id == rc.dst_device_id) {
                 CUDA_CHECK(cudaMemcpyAsync(rc.dst, rc.src, rc.bytes, cudaMemcpyDeviceToDevice,
                                            sync.devices[dst_idx].stream));

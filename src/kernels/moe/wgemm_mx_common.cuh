@@ -105,9 +105,16 @@ __device__ __forceinline__ void discard_down_tile_a_codes(unsigned char* smem, T
     __syncthreads();
     auto* s_last = reinterpret_cast<uint32_t*>(smem);
     if (tid == 0) {
-        const int prev = atomicAdd(&tiles[tile_idx].pad, 1);
-        const bool last = (prev + 1 == ntiles_n);
-        if (last) tiles[tile_idx].pad = 0;
+        static_assert(sizeof(tiles[tile_idx].pad) == sizeof(uint32_t));
+        auto* pad_ptr = reinterpret_cast<uint32_t*>(&tiles[tile_idx].pad);
+        uint32_t prev = 0u;
+        // Acquire-release orders peer CTA L2 reads of a_codes before last CTA issues discard.global.L2.
+        asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
+                     : "=r"(prev)
+                     : "l"(pad_ptr)
+                     : "memory");
+        const bool last = (prev + 1u == static_cast<uint32_t>(ntiles_n));
+        if (last) __stcg(pad_ptr, 0u);
         s_last[0] = last ? 1u : 0u;
     }
     __syncthreads();

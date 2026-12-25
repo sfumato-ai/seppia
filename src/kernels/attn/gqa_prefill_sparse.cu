@@ -150,10 +150,10 @@ gqa_prefill_sparse_grouped_tc_kernel(
             const uint32_t bit = 1u << warp;
             for (int b_ord = lane; b_ord < b_count; b_ord += 32) {
                 const int blk = sel_row[b_ord];
-                if (blk < 0) continue;
+                if (blk < 0 || static_cast<uint32_t>(blk) >= 0x0FFFFFFFu) continue;
                 const uint32_t tag = static_cast<uint32_t>(blk) << 4;
                 uint32_t slot = (static_cast<uint32_t>(blk) * 2654435761u) >> 20;
-                while (true) {
+                for (int probe = 0; probe < 4096; ++probe) {
                     const uint32_t cur = atomicCAS(&htbl[slot], 0xFFFFFFFFu, tag | bit);
                     if (cur == 0xFFFFFFFFu) break;
                     if ((cur & ~0xFu) == tag) {
@@ -169,10 +169,15 @@ gqa_prefill_sparse_grouped_tc_kernel(
         // Ranks follow the rows, each holding a block once: the hash slot a block wins is a race.
         auto union_entry = [&](int b_ord) -> uint32_t {
             const int blk = (warp < n_q && b_ord < b_count) ? sel_row[b_ord] : -1;
-            if (blk < 0) return 0u;
+            if (blk < 0 || static_cast<uint32_t>(blk) >= 0x0FFFFFFFu) return 0u;
             uint32_t slot = (static_cast<uint32_t>(blk) * 2654435761u) >> 20;
-            while ((htbl[slot] >> 4) != static_cast<uint32_t>(blk)) slot = (slot + 1u) & 4095u;
-            return htbl[slot];
+            for (int probe = 0; probe < 4096; ++probe) {
+                const uint32_t entry = htbl[slot];
+                if (entry == 0xFFFFFFFFu) return 0u;
+                if ((entry >> 4) == static_cast<uint32_t>(blk)) return entry;
+                slot = (slot + 1u) & 4095u;
+            }
+            return 0u;
         };
         auto is_lowest_sharer = [&](uint32_t qm) { return __popc(qm) >= 2 && __ffs(qm) - 1 == warp; };
         const uint32_t only_this_query = 1u << warp;

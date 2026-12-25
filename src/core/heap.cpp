@@ -133,8 +133,10 @@ void check_driver(CUresult result, const char* what) {
     if (result == CUDA_SUCCESS) return;
     const char* name = "unknown";
     driver().get_error_name(result, &name);
-    throw std::runtime_error(std::string("cuda::Heap: ") + what + " failed: " +
-                             (name ? name : "unknown"));
+    const int code = static_cast<int>(result);
+    throw seppia::DeviceError(code, is_fatal_cuda_error_code(code),
+                              std::string("cuda::Heap: ") + what + " failed: " +
+                                  (name ? name : "unknown"));
 }
 
 CUmemAllocationProp make_prop(int device) noexcept {
@@ -244,6 +246,15 @@ VmmChunk::VmmChunk(std::size_t size, int id) : bytes(size), device(id) {
     grant_.back([&] {
         const auto result = cu.mem_create(&allocation, bytes, &prop, 0);
         if (classify_vmm_error(static_cast<int>(result)) == VmmErrorKind::exhausted) {
+            if (static_cast<int>(result) == static_cast<int>(cudaErrorOperatingSystem)) {
+                const cudaError_t probe = cudaStreamQuery(nullptr);
+                if (probe != cudaSuccess && probe != cudaErrorNotReady) {
+                    (void)cudaGetLastError();
+                    if (is_fatal_error(probe)) {
+                        check(probe, "cuMemCreate", __FILE__, __LINE__);
+                    }
+                }
+            }
             throw admission::Exhausted(resource, "cuMemCreate");
         }
         check_driver(result, "cuMemCreate");
@@ -589,7 +600,12 @@ void Heap::attach_tail_chunks(std::vector<VmmChunk>& chunks, bool sync_wddm) {
         set_access_range(device_, checked::add(base_, start_offset), cursor - start_offset);
         if (sync_wddm && detail::is_wddm_device(device_)) detail::sync_wddm_device(device_);
     } catch (...) {
-        while (mapped_count) chunks[--mapped_count].unmap();
+        while (mapped_count) {
+            try {
+                chunks[--mapped_count].unmap();
+            } catch (...) {
+            }
+        }
         throw;
     }
     for (auto& chunk : chunks) {
@@ -614,12 +630,35 @@ void Heap::release() noexcept {
         is_fallback_ = force_fallback_;
         fallback_noted_ = false;
     } else if (base_ != 0) {
+        std::exception_ptr first_error;
+        const bool skip_sync = is_fatal_error(cudaPeekAtLastError());
         try {
-            unmap_from(0);
+            unmap_from(0, !skip_sync);
+        } catch (...) {
+            first_error = std::current_exception();
+            if (!handles_.empty()) {
+                try {
+                    unmap_from(0, false);
+                } catch (...) {
+                    handles_.clear();
+                    chunk_bytes_.clear();
+                }
+            }
+        }
+        try {
             check_driver(driver().mem_address_free(CUdeviceptr(base_), reserved_bytes_),
                          "cuMemAddressFree");
-        } catch (const std::exception& error) {
-            admission::Ledger::fail_cleanup(ledger_, error.what());
+        } catch (...) {
+            if (!first_error) first_error = std::current_exception();
+        }
+        if (first_error) {
+            try {
+                std::rethrow_exception(first_error);
+            } catch (const std::exception& error) {
+                admission::Ledger::fail_cleanup(ledger_, error.what());
+            } catch (...) {
+                admission::Ledger::fail_cleanup(ledger_, "cuda::Heap::release failed");
+            }
             handles_.clear();
             chunk_bytes_.clear();
         }
@@ -646,6 +685,7 @@ void* Heap::fallback_slab_alloc(std::size_t bytes, std::size_t align_bytes) {
         }
     }
     const auto slab_bytes = std::max(fallback_padded_bytes(bytes, align_bytes), k_fallback_slab_bytes);
+    DeviceGuard guard(device_);
     DeviceBuffer storage(slab_bytes);
     const auto base_addr = reinterpret_cast<std::uintptr_t>(storage.data());
     const auto aligned_addr = checked::align_up(base_addr, align_bytes);
@@ -721,13 +761,23 @@ bool Heap::park_to_host(Stream stream, std::size_t ram_floor_bytes) {
     } catch (const admission::Exhausted&) {
         return false;
     }
+    DeviceGuard guard(device_);
     auto sizes = chunk_bytes_;
-    CUDA_CHECK(cudaMemcpyAsync(host.data(), base(), mapped_bytes_, cudaMemcpyDeviceToHost, stream));
-    cuda::sync_setup(stream);
+    const std::size_t saved_bytes = mapped_bytes_;
+    bool dma_started = false;
+    try {
+        dma_started = true;
+        CUDA_CHECK(cudaMemcpyAsync(host.data(), base(), saved_bytes, cudaMemcpyDeviceToHost, stream));
+        cuda::sync_setup(stream);
+        dma_started = false;
+        unmap_from(0);
+    } catch (...) {
+        if (dma_started) cuda::drain_teardown(stream);
+        throw;
+    }
     parked_host_ = std::move(host);
-    parked_bytes_ = mapped_bytes_;
+    parked_bytes_ = saved_bytes;
     parked_chunk_bytes_ = std::move(sizes);
-    unmap_from(0);
     is_parked_ = true;
     return true;
 }
@@ -741,16 +791,27 @@ bool Heap::restore_from_host(Stream stream) {
     if (!parked_host_ || !base_ || is_fallback_ || mapped_bytes_) {
         throw std::logic_error("invalid parked VMM heap");
     }
+    DeviceGuard guard(device_);
+    bool dma_started = false;
+    auto rollback_mapped = [&]() noexcept {
+        if (dma_started) cuda::drain_teardown(stream);
+        try {
+            unmap_from(0, !is_fatal_error(cudaPeekAtLastError()));
+        } catch (...) {
+        }
+    };
     try {
         for (const auto delta : parked_chunk_bytes_) grow(checked::add(mapped_bytes_, delta), delta);
+        dma_started = true;
         CUDA_CHECK(cudaMemcpyAsync(base(), parked_host_.data(), parked_bytes_, cudaMemcpyHostToDevice,
                                    stream));
         cuda::sync_setup(stream);
+        dma_started = false;
     } catch (const admission::Exhausted&) {
-        unmap_from(0);
+        rollback_mapped();
         return false;
     } catch (...) {
-        unmap_from(0);
+        rollback_mapped();
         throw;
     }
     parked_host_.reset();

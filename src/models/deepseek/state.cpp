@@ -79,6 +79,9 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
     engram_copy_stream = cuda::OwnedStream::create();
     engram_ready_ev[0] = cuda::Event::create();
     engram_ready_ev[1] = cuda::Event::create();
+    engram_consumed_ev[0] = cuda::Event::create();
+    engram_consumed_ev[1] = cuda::Event::create();
+    engram_consumed_armed.fill(false);
 
     const int tot_slots = total_slots();
     const std::size_t win_row_b = kernels::attn::mla::window_row_bytes(kv_fmt);
@@ -823,6 +826,7 @@ void RuntimeState::reset_slot(int32_t slot_id, Stream stream) {
 }
 
 void RuntimeState::reset(Stream stream) {
+    engram_consumed_armed.fill(false);
     for (int s = 0; s < max_slots; ++s) {
         reset_slot(s, stream);
     }

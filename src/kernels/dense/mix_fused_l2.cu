@@ -79,7 +79,7 @@ __device__ __forceinline__ void gates_l2_ss_arrive(float my_sq, float* red, floa
     (void)barrier_arrive_mono<B>(cnt_ss, target);
 }
 
-template <int B, int M, bool LaunchDep>
+template <int B, int M>
 __device__ __forceinline__ float gates_l2_ss_rinv(const float* ws_ss_g, float (&s_rinv)[M],
                                                   int warp, int lane, int sub, uint32_t* cnt_ss,
                                                   uint32_t target) {
@@ -92,7 +92,6 @@ __device__ __forceinline__ float gates_l2_ss_rinv(const float* ws_ss_g, float (&
         if (lane == 0) s_rinv[warp] = rsqrtf(s / k_h + k_eps);
     }
     __syncthreads();
-    if constexpr (LaunchDep) pdl_launch_dependents();
     return (sub < M) ? s_rinv[sub] : 0.0f;
 }
 
@@ -222,7 +221,6 @@ __device__ __forceinline__ void gates_l2_body(const gate::Args& a, int g, int ra
         }
     } else {
         pdl_wait_fenced(a.zero_opaque);
-        pdl_launch_dependents();
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             if (m > 0) __syncthreads();
@@ -270,11 +268,11 @@ __device__ __forceinline__ void gates_l2_body(const gate::Args& a, int g, int ra
                              : "l"(cnt_gate_done)
                              : "memory");
                 if (gt == 2u) {
-                    *cnt_prod = 0u;
-                    *cnt_gate_done = 0u;
+                    asm volatile("st.release.gpu.global.u32 [%0], 0;" :: "l"(cnt_prod) : "memory");
+                    asm volatile("st.release.gpu.global.u32 [%0], 0;" :: "l"(cnt_gate_done) : "memory");
                 }
             } else {
-                *cnt_prod = 0u;
+                asm volatile("st.release.gpu.global.u32 [%0], 0;" :: "l"(cnt_prod) : "memory");
             }
         }
     } else {
@@ -374,9 +372,7 @@ __device__ __forceinline__ void gates_l2_body(const gate::Args& a, int g, int ra
         }
     }
 
-    const float rinv =
-        gates_l2_ss_rinv<B, M, !FuseRouter && PreNormBf16>(ws_ss_g, s_rinv, warp, lane, sub,
-                                                           cnt_ss, target);
+    const float rinv = gates_l2_ss_rinv<B, M>(ws_ss_g, s_rinv, warp, lane, sub, cnt_ss, target);
 
 #pragma unroll
     for (int it = 0; it < k_c_iters; ++it) {
@@ -406,6 +402,8 @@ __device__ __forceinline__ void gates_l2_body(const gate::Args& a, int g, int ra
         (void)barrier_arrive_mono<B>(cnt_xm, target);
         barrier_wait(cnt_xm, target);
         router_dot_finish<B, M, true>(*rt, rank, rt->x, wrv, red, cnt_rt, s_last, nullptr);
+    } else {
+        pdl_launch_dependents();
     }
 }
 
@@ -535,7 +533,7 @@ bool launch_mix_pair_gates_impl(int sms, const MixKernelArgs& ma, const MixKerne
         const int need = 2 * M + 3 * k_b;
         auto k = mix_pair_gates_kernel<Ns, Q, k_b, M, Evict, Fmt>;
         if (!fits_resident_grid(k, need, k_l2_nt, 0, sms)) return false;
-        launch_dense(k, dim3(static_cast<unsigned>(need)), k_l2_nt, 0, 1, false, use_pdl, stream,
+        launch_dense(k, dim3(static_cast<unsigned>(need)), k_l2_nt, 0, 1, true, use_pdl, stream,
                      ma, mb, ga, ws_norm, counters);
         return true;
     };
@@ -577,7 +575,7 @@ bool launch_mix_gate_router_impl(int sms, const MixKernelArgs& ma, const gate::A
         const int need = 2 * M + 32;
         auto k = mix_gate_router_kernel<Ns, M, HasCopies, Evict, Fmt>;
         if (!fits_resident_grid(k, need, k_l2_nt, 0, sms)) return false;
-        launch_dense(k, dim3(static_cast<unsigned>(need)), k_l2_nt, 0, 1, false, use_pdl, stream,
+        launch_dense(k, dim3(static_cast<unsigned>(need)), k_l2_nt, 0, 1, true, use_pdl, stream,
                      ma, ga, rt, ws_norm, counters);
         return true;
     } else {
@@ -617,7 +615,7 @@ bool try_launch_gates_l2_fused_impl(const gate::Args& a, int num_gates, std::siz
         const int need = num_gates * k_b;
         auto k = gates_l2_fused_kernel<k_b, M, Evict, Fmt>;
         if (!fits_resident_grid(k, need, k_l2_nt, 0, sms)) return false;
-        launch_dense(k, dim3(static_cast<unsigned>(need)), k_l2_nt, 0, 1, false, use_pdl, stream, a,
+        launch_dense(k, dim3(static_cast<unsigned>(need)), k_l2_nt, 0, 1, true, use_pdl, stream, a,
                      counters);
         return true;
     };
@@ -663,8 +661,8 @@ void mix_pair_gates(const Mix& primary, const Mix& msg, const Gates& gate_args,
         (primary.queries_count == 1 && primary.nblocks >= 1 && primary.nblocks <= 3) ||
         (primary.queries_count == 3 && (primary.nblocks == 2 || primary.nblocks == 3));
     const bool can_fuse =
-        mode == gpu::GatesRouterPath::non_coop && is_fast_m(m) && !has_edit &&
-        msg.m == m && gate_args.m == m && gate_args.num_gates == 3 && valid_ns_q &&
+        mode == gpu::GatesRouterPath::non_coop && facts.has_coop_launch && is_fast_m(m) &&
+        !has_edit && msg.m == m && gate_args.m == m && gate_args.num_gates == 3 && valid_ns_q &&
         gate_args.h_shared == (primary.queries_count == 1) &&
         msg.nblocks == 1 && msg.queries_count == 4 &&
         primary.out_bf16 == nullptr && msg.out_bf16 == nullptr &&
@@ -713,8 +711,8 @@ void mix_gate_router(const Mix& mix_args, const Gates& gate_args, const Router& 
     const bool has_copies =
         mix_args.copies[0].dst != nullptr || mix_args.copies[1].dst != nullptr;
     const bool can_fuse =
-        mode == gpu::GatesRouterPath::non_coop && is_fast_m(m) && !has_edit &&
-        !(m == 1 && has_copies) &&
+        mode == gpu::GatesRouterPath::non_coop && facts.has_coop_launch && is_fast_m(m) &&
+        !has_edit && !(m == 1 && has_copies) &&
         gate_args.m == m && router_args.m == m && gate_args.num_gates == 1 &&
         mix_args.queries_count == 1 && (mix_args.nblocks == 2 || mix_args.nblocks == 3) &&
         mix_args.out_bf16 == nullptr && mix_args.out_f32 == gate_args.h &&

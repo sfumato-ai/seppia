@@ -244,9 +244,12 @@ void MtpDrafter::ensure_allocated(int ctx_tokens) {
     allocate_kv_pool(ctx_tokens, std::max(1, slot_pool_.slot_count()), rt_.stream());
 }
 
-void MtpDrafter::reset(Stream) {
+void MtpDrafter::reset(Stream stream) {
     slot0_window().reset();
     slot0_pending_h_pos() = -1;
+    if (slot_pool_.initialized() && stream != nullptr) {
+        slot_pool_.zero_slot_kv(0, stream);
+    }
     obs_total_ = 0;
     obs_gt_t0_ = 0;
     obs_gt_t1_ = 0;

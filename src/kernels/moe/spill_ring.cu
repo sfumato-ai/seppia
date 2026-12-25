@@ -120,10 +120,10 @@ moe_ring_kernel(SpillRingArgs args, uint32_t zero_opaque) {
     }
 
     if (tid == 0) {
-        // Monotonic 30-bit seq_dev prevents stale merge_state_dev race on abort and wraparound.
-        uint32_t next_seq = (*args.seq_dev + 1u) & 0x3FFFFFFFu;
+        // Monotonic 30-bit seq_dev with GPU acquire/release orders PDL-overlapped ring -> merge reads.
+        uint32_t next_seq = (gpu_load_acquire_u32(args.seq_dev) + 1u) & 0x3FFFFFFFu;
         if (next_seq == 0u) next_seq = 1u;
-        *args.seq_dev = next_seq;
+        gpu_store_release_u32(args.seq_dev, next_seq);
         sh_ticket = next_seq;
         sh_abort = (bell_load_acquire_sys(&args.bell_dev->abort) != 0u) ? 1u : 0u;
     }
@@ -230,7 +230,7 @@ moe_merge_kernel(SpillMergeArgs args, int warm_ctas, int ch_tiles, std::size_t s
     }
 
     if (tid == 0) {
-        const uint32_t expected = pdl_load_gpu_relaxed_u32(args.seq_dev);
+        const uint32_t expected = gpu_load_acquire_u32(args.seq_dev);
         uint32_t aborted = 0u;
         if (expected == 0u) {
             aborted = 1u;

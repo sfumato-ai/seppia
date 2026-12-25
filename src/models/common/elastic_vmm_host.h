@@ -245,60 +245,6 @@ bool execute_elastic_remap(const ElasticStepPlan& plan, BeforeRemapFn&& before_r
     return true;
 }
 
-struct BackoffFillResult {
-    int committed_prefix = 0;
-    bool hit_pressure = false;
-    int attempts = 0;
-};
-static_assert(std::is_trivially_copyable_v<BackoffFillResult>);
-static_assert(!std::is_polymorphic_v<BackoffFillResult>);
-
-template <class TryGrowFn>
-BackoffFillResult run_backoff_fill_host(int lo_prefix, int target_prefix, std::size_t layer_count,
-                                        std::size_t avg_bytes_per_slot, TryGrowFn&& try_grow_to) {
-    BackoffFillResult res{.committed_prefix = lo_prefix};
-    if (target_prefix <= lo_prefix) return res;
-    int lo = lo_prefix;
-    int hi = target_prefix;
-    int probe = target_prefix;
-    bool first_miss = true;
-    const int stop_gap = static_cast<int>(std::max<std::size_t>(1, layer_count));
-    constexpr std::size_t k_jump_cushion_bytes = std::size_t{32} << 20;
-
-    while (probe > lo) {
-        ++res.attempts;
-        const std::optional<std::optional<std::size_t>> fail = try_grow_to(probe);
-        if (!fail.has_value()) {
-            lo = probe;
-            if (lo >= hi || (hi - lo) <= stop_gap) break;
-            probe = lo + (hi - lo) / 2;
-            if (probe <= lo) break;
-            continue;
-        }
-        res.hit_pressure = true;
-        hi = probe - 1;
-        if (hi <= lo) break;
-        if (first_miss) {
-            first_miss = false;
-            const std::size_t shortfall = fail->value_or(0);
-            if (shortfall > 0 && avg_bytes_per_slot > 0) {
-                const std::size_t drop_sz =
-                    checked::ceil_div(checked::add(shortfall, k_jump_cushion_bytes),
-                                      avg_bytes_per_slot);
-                const int drop = static_cast<int>(
-                    std::min<std::size_t>(drop_sz, static_cast<std::size_t>(probe - lo)));
-                probe = std::max(lo, probe - std::max(1, drop));
-                if (probe > lo) continue;
-            }
-        }
-        if ((hi - lo) <= stop_gap) break;
-        probe = lo + (hi - lo + 1) / 2;
-        if (probe > hi) probe = hi;
-    }
-    res.committed_prefix = lo;
-    return res;
-}
-
 struct MoeCacheBankSnapshot {
     bool has_planes = false;
     bool is_degraded = false;

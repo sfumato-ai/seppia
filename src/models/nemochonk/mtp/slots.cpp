@@ -545,9 +545,10 @@ void MtpDrafter::propose_slots(draft::Source source, std::span<const draft::Prop
                                std::span<int32_t> out_tokens, std::span<float> out_confs,
                                std::span<int32_t> out_counts, int slot_stride_tokens,
                                Stream stream) {
+    static_assert(k_mtp_max_batch_slots == 64);
     MtpBatchStaging::dispatch_propose_slots(
         source, slots, out_tokens, out_confs, out_counts, slot_stride_tokens,
-        "nemochonk::mtp: batch slots exceeded 16; chunking",
+        "nemochonk::mtp: batch slots exceeded 64; chunking",
         [&](std::span<const draft::ProposeSlot> chunk) {
             return propose_slots_begin(source, chunk, 0, stream);
         },

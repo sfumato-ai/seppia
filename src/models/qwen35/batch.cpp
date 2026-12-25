@@ -1077,6 +1077,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
         int raw_acc = 1;
         int round_draft_tokens = 0;
         bool used_solo_deferred = false;
+        bool used_mega_topk_rng = false;
         bool tree_ctx_preproj = false;
         int ctx_preproj_rows = tree_m;
         kernels::TreeCommit round_gdn_commit{};
@@ -1124,7 +1125,9 @@ SpecStats Qwen35Runtime::run_spec_decode(
                 supports_fast_greedy ? StepHeadKind::pruned_argmax
                                      : (supports_fast_topk ? StepHeadKind::pruned_topk
                                                            : StepHeadKind::dense_logits);
-            const bool run_mega_graph = (tree_head != StepHeadKind::dense_logits);
+            const bool run_mega_graph = (tree_head != StepHeadKind::dense_logits) &&
+                                        remaining_gen_tokens >= tree_m &&
+                                        remaining_ctx_tokens >= tree_m;
             tree_ctx_preproj = need_dflash_taps && can_overlap_draft_ctx_proj(tree_m);
             ctx_preproj_rows = tree_m;
             const uint8_t tree_flags = static_cast<uint8_t>(
@@ -1207,6 +1210,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
             }
             if (tree_head == StepHeadKind::pruned_topk) {
                 rng_counter += static_cast<uint64_t>(raw_acc);
+                used_mega_topk_rng = true;
             }
             for (int i = 0; i < accepted; ++i) {
                 committed[static_cast<std::size_t>(i)] = out.solo_out.emitted[i];
@@ -1477,11 +1481,6 @@ SpecStats Qwen35Runtime::run_spec_decode(
         const int emit_n = rc.emit_tokens;
         const bool hit_stop = rc.hit_stop;
         const int round_len = rc.round_tokens;
-        if (rc.constraint_truncated && round_len < raw_acc && sp.temperature > 0.0f) {
-            if (!used_solo_deferred || supports_fast_topk) {
-                rng_counter -= static_cast<uint64_t>(raw_acc - round_len);
-            }
-        }
         const int keep_round_acc = std::max(0, round_len - 1);
         stats.rounds += 1;
         stats.draft_tokens += round_draft_tokens;
@@ -1494,7 +1493,15 @@ SpecStats Qwen35Runtime::run_spec_decode(
         const bool hit_ctx = (round_pos + emit_n) >= state_->max_ctx;
         const bool pre_terminal = pre_cancel || hit_stop || hit_len || hit_ctx;
         const int keep_acc = pre_terminal ? std::max(0, emit_n - 1) : keep_round_acc;
+        const int kept_tokens = pre_terminal ? (keep_acc + 1) : round_len;
+        if (kept_tokens < raw_acc && sp.temperature > 0.0f) {
+            if (used_mega_topk_rng ||
+                (rc.constraint_truncated && (!used_solo_deferred || supports_fast_topk))) {
+                rng_counter -= static_cast<uint64_t>(raw_acc - kept_tokens);
+            }
+        }
         pos = round_pos + keep_acc + 1;
+        round_gdn_commit.count = keep_acc + 1;
         if (used_solo_deferred && state_->pending_gdn.solo_active) {
             state_->pending_gdn.solo_commit.count = keep_acc + 1;
         } else if (!used_solo_deferred && state_->pending_gdn.batch_active) {

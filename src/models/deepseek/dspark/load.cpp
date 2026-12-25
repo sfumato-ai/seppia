@@ -387,11 +387,17 @@ DeepSeekDSpark::DeepSeekDSpark(std::unique_ptr<DSparkWeights> weights,
 }
 
 DeepSeekDSpark::~DeepSeekDSpark() noexcept {
+    if (meta_inflight_ && meta_h2d_ev_) {
+        cuda::drain_teardown(meta_h2d_ev_);
+        meta_inflight_ = false;
+    }
     if (main_stream_ != nullptr) cuda::drain_teardown(main_stream_);
     if (side_stream_.get() != nullptr) cuda::drain_teardown(side_stream_.get());
 }
 
 void DeepSeekDSpark::init_meta_storage() {
+    meta_h2d_ev_ = cuda::Event::create(cudaEventDisableTiming);
+    meta_inflight_ = false;
     if (auto m = cuda::try_map(sizeof(DSparkStepMeta)); m.has_value()) {
         mapped_meta_ = std::move(*m);
         return;

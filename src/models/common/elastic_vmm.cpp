@@ -54,15 +54,6 @@ std::vector<MoePlaneSpec> snapshot_moe_specs(const MoeCacheBank& bank) {
     return specs;
 }
 
-std::size_t sum_plane_bytes_for_counts(std::span<const MoePlaneSpec> planes,
-                                       std::span<const int> counts) {
-    std::size_t total = 0;
-    for (const auto& plane : planes) {
-        total = checked::add(total, moe_plane_target_bytes(plane, counts[plane.layer_index]));
-    }
-    return total;
-}
-
 }  // namespace
 
 std::size_t MoeCacheBank::add_layer(int id, int experts, int slots, int fetch, int floor,
@@ -104,12 +95,14 @@ std::size_t MoeCacheBank::add_layer(int id, int experts, int slots, int fetch, i
     const int live = std::ranges::any_of(stride, can_lend) ? floor : slots;
     table = cache::bind(storage.alloc(metadata, 256), experts, slots, fetch, live);
     auto backed = metadata;
+    std::vector<MoeCachePlane> added_planes;
+    added_planes.reserve(pointers.size());
     for (std::size_t i = 0; i < pointers.size(); ++i) {
         if (!pointers[i]) continue;
         const auto total = checked::mul(count, stride[i]);
         void* dst;
         if (can_lend(stride[i])) {
-            auto& plane = planes.emplace_back();
+            auto& plane = added_planes.emplace_back();
             plane.layer_index = layers.size();
             plane.max_slots = slots;
             plane.fetch_scratch_slots = fetch;
@@ -128,6 +121,12 @@ std::size_t MoeCacheBank::add_layer(int id, int experts, int slots, int fetch, i
             static_cast<const std::byte*>(pointers[i]), static_cast<std::byte*>(dst), stride[i]};
         pointers[i] = dst;
     }
+    planes.reserve(planes.size() + added_planes.size());
+    layers.reserve(layers.size() + 1);
+    tables.reserve(tables.size() + 1);
+    layer_live_slots.reserve(layer_live_slots.size() + 1);
+    layer_max_slots.reserve(layer_max_slots.size() + 1);
+    cache::seed(table, stream);
     ex.w13 = pointers[0];
     if (!exl3_shared_w13_suh) ex.w13_scale = pointers[1];
     ex.w2 = pointers[3];
@@ -139,7 +138,7 @@ std::size_t MoeCacheBank::add_layer(int id, int experts, int slots, int fetch, i
         ex.w13_factor = static_cast<const float*>(pointers[2]);
         ex.w2_factor = static_cast<const float*>(pointers[5]);
     }
-    cache::seed(table, stream);
+    for (auto& plane : added_planes) planes.push_back(std::move(plane));
     layers.push_back({id, live, slots, 1});
     tables.push_back(&table);
     layer_live_slots.push_back(live);
@@ -197,6 +196,7 @@ void MoeCacheBank::report(std::span<gpu::LayerExpertPlan> placement) const {
 
 void MoeCacheBank::fill(int device, Stream stream,
                         const std::function<void(bool)>& bind_dispatch) {
+    cuda::DeviceGuard guard(device);
     if (spill) return spill->fill(stream);
     if (planes.empty() || layers.empty()) return;
     namespace cache = kernels::moe::cache;
@@ -543,7 +543,14 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
     heaps.insert(heaps.end(), cache.heaps.begin(), cache.heaps.end());
 
     int device = -1;
-    CUDA_CHECK(cudaGetDevice(&device));
+    for (cuda::Heap* h : heaps) {
+        if (h != nullptr && h->device() >= 0) {
+            device = h->device();
+            break;
+        }
+    }
+    if (device < 0) CUDA_CHECK(cudaGetDevice(&device));
+    cuda::DeviceGuard guard(device);
     auto& ledger = cuda::memory_ledger();
     const admission::Resource resource{gpu::ResourceKind::device, device};
     std::size_t floor_bytes = ctx.vram_floor_bytes;

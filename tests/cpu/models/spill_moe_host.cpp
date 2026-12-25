@@ -227,6 +227,21 @@ void test_lru_in_flight_evict_before_land_and_accepted_only() {
     SEPPIA_TEST_EQ(warm_lru.expert_to_slot()[0], -1);
     SEPPIA_TEST_EQ(warm_lru.expert_to_slot()[12], 0);
     SEPPIA_TEST_EQ(warm_lru.slot_looks(0), 1);
+
+    warm_lru.begin_spec_window();
+    warm_lru.warm_slot(3, 14);
+    const uint64_t stamp_after_warm = warm_lru.slot_stamp(3);
+    SEPPIA_TEST_CHECK(stamp_after_warm > 0);
+    warm_lru.settle_accepted(0, 1, {}, 0, nullptr);
+    SEPPIA_TEST_EQ(warm_lru.slot_stamp(3), stamp_after_warm);
+    SEPPIA_TEST_EQ(warm_lru.slot_to_expert(3), 14);
+
+    warm_lru.begin_spec_window();
+    warm_lru.resize_live_slots(2);
+    warm_lru.settle_accepted(0, 1, {}, 0, nullptr);
+    SEPPIA_TEST_EQ(warm_lru.slot_to_expert(2), -1);
+    SEPPIA_TEST_EQ(warm_lru.slot_to_expert(3), -1);
+    warm_lru.resize_live_slots(4);
     warm_lru.warm_slot(3, 10);
     SEPPIA_TEST_EQ(warm_lru.slot_to_expert(3), -1);
     SEPPIA_TEST_EQ(warm_lru.expert_to_slot()[10], 1);

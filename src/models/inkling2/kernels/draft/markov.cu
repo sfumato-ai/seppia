@@ -707,7 +707,6 @@ __global__ void __launch_bounds__(256, 2)
     __shared__ uint32_t sh_gen;
     __shared__ TreeProposal sh_tp;
 
-    pdl_trigger();
     pdl_wait();
 
     float* sum_buf = reinterpret_cast<float*>(bar + 4);
@@ -1014,6 +1013,7 @@ __global__ void __launch_bounds__(256, 2)
             }
         }
     }
+    pdl_trigger();
 }
 
 __global__ void __launch_bounds__(32)
@@ -1022,14 +1022,16 @@ __global__ void __launch_bounds__(32)
     __shared__ SuffixGraft sh_sg;
     __shared__ int32_t sh_dchain[k_gamma];
 
-    pdl_trigger();
     pdl_wait();
-    if (threadIdx.x != 0) return;
-    sh_tp = *prop;
-    sh_sg = graft;
-    if (graft_suffix_plan(sh_tp, sh_sg, sh_dchain)) {
-        *prop = sh_tp;
+    if (threadIdx.x == 0) {
+        sh_tp = *prop;
+        sh_sg = graft;
+        if (graft_suffix_plan(sh_tp, sh_sg, sh_dchain)) {
+            *prop = sh_tp;
+        }
     }
+    __syncthreads();
+    pdl_trigger();
 }
 
 __global__ void __launch_bounds__(32)
@@ -1180,6 +1182,28 @@ void markov_pre(const uint16_t* rnn_w_bf16, const uint16_t* h_bf16, const uint16
                enable_pdl, rnn_w_bf16, h_bf16, f_rnn_bf16, part_f32);
 }
 
+int markov_decode_grid_ctas(int sms) {
+    if (sms <= 0) return 0;
+    const void* const variants[4] = {
+        reinterpret_cast<const void*>(markov_decode_kernel<false, false>),
+        reinterpret_cast<const void*>(markov_decode_kernel<false, true>),
+        reinterpret_cast<const void*>(markov_decode_kernel<true, false>),
+        reinterpret_cast<const void*>(markov_decode_kernel<true, true>),
+    };
+    int min_active = 0;
+    for (const void* fn : variants) {
+        int active = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, fn, 256, 0) != cudaSuccess ||
+            active <= 0) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+        min_active = (min_active == 0) ? active : std::min(min_active, active);
+    }
+    const int max_resident = std::min(128, min_active * sms);
+    return (max_resident / 32) * 32;
+}
+
 void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
                    const uint16_t* w1_rows_bf16, const uint16_t* w1_anchor_bf16,
                    const int32_t* tok_to_row, const float* part_f32, const void* fold_w,
@@ -1207,17 +1231,50 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
                      tokens != nullptr && confidences != nullptr && qstats != nullptr &&
                      p != nullptr && barrier_ws != nullptr,
                  "draft::markov_decode: null pointer");
-    const dim3 grid(static_cast<unsigned>(grid_ctas));
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    int coop_support = 0;
+    int sms = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&coop_support, cudaDevAttrCooperativeLaunch, dev));
+    CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    SEPPIA_CHECK(coop_support != 0,
+                 "draft::markov_decode: cooperative launch required for grid_barrier");
     const dim3 block(256);
     const bool use_tree = (tree_out != nullptr && tree_ws != nullptr);
     dispatch_bool(fold_scales != nullptr, [&](auto i8_c) {
         dispatch_bool(use_tree, [&](auto tree_c) {
-            launch_pdl(markov_decode_kernel<decltype(i8_c)::value, decltype(tree_c)::value>, grid,
-                       block, stream, enable_pdl, rnn_w_bf16, rnn_b_bf16, w1_rows_bf16,
-                       w1_anchor_bf16, tok_to_row, part_f32, fold_w, fold_scales, fold_b_bf16,
-                       cand_val, cand_idx, cand_row, state_bf16, latent_bf16, cand_logits, picks,
-                       prev_cand, draft_logits, logits_stride_elems, tokens, confidences, qstats, p,
-                       barrier_ws, min_confidence, tree_out, static_cast<TreeWs*>(tree_ws));
+            auto kernel = markov_decode_kernel<decltype(i8_c)::value, decltype(tree_c)::value>;
+            int active = 0;
+            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &active, reinterpret_cast<const void*>(kernel), 256, 0));
+            const int max_resident = (std::min(128, active * sms) / 32) * 32;
+            const int launch_ctas = std::min(grid_ctas, max_resident);
+            SEPPIA_CHECK(launch_ctas >= 32,
+                         "draft::markov_decode: insufficient cooperative residency for 32 CTAs");
+            cudaLaunchConfig_t cfg{};
+            cfg.gridDim = dim3(static_cast<unsigned>(launch_ctas));
+            cfg.blockDim = block;
+            cfg.dynamicSmemBytes = 0;
+            cfg.stream = stream;
+            cudaLaunchAttribute attrs[2]{};
+            int n = 0;
+            attrs[n].id = cudaLaunchAttributeCooperative;
+            attrs[n].val.cooperative = 1;
+            ++n;
+            if (enable_pdl && pdl_device_enabled()) {
+                attrs[n].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                attrs[n].val.programmaticStreamSerializationAllowed = 1;
+                ++n;
+            }
+            cfg.attrs = attrs;
+            cfg.numAttrs = n;
+            CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, rnn_w_bf16, rnn_b_bf16, w1_rows_bf16,
+                                          w1_anchor_bf16, tok_to_row, part_f32, fold_w,
+                                          fold_scales, fold_b_bf16, cand_val, cand_idx, cand_row,
+                                          state_bf16, latent_bf16, cand_logits, picks, prev_cand,
+                                          draft_logits, logits_stride_elems, tokens, confidences,
+                                          qstats, p, barrier_ws, min_confidence, tree_out,
+                                          static_cast<TreeWs*>(tree_ws)));
         });
     });
 }

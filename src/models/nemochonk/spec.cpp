@@ -702,7 +702,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
             st.pending_gdp.solo_commit = round_gdp_commit;
             flush_pending_gdp_if_needed(s);
         }
-        if (is_tree && kv::is_sealed(st.kv_fmt) && st.num_dsa > 0) {
+        if ((defer_gdp || is_tree) && kv::is_sealed(st.kv_fmt) && st.num_dsa > 0) {
             kernels::attn::GqaSealStep st_seal{
                 .format = st.kv_fmt,
                 .pos = st.step_in_dev->pos,

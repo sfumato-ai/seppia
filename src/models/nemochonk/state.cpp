@@ -89,24 +89,52 @@ void NemochonkRuntime::flush_pending_gdp_if_needed(Stream s) {
         .rms_eps = model_.rms_norm_eps,
         .decay_min = arch.gdp_decay_min,
     };
+    auto wait_flush_h2d = [&]() {
+        if (st.flush_h2d_in_flight && st.ev_flush_h2d_done) {
+            cuda::sync_stage(st.ev_flush_h2d_done);
+            st.flush_h2d_in_flight = false;
+        }
+    };
+    auto record_flush_h2d = [&]() {
+        if (!st.ev_flush_h2d_done) return;
+        try {
+            st.ev_flush_h2d_done.record(s);
+            st.flush_h2d_in_flight = true;
+        } catch (...) {
+            cuda::drain_teardown(s);
+            st.flush_h2d_in_flight = false;
+            throw;
+        }
+    };
     if (st.pending_gdp.solo_active) {
-        CUDA_CHECK(cudaMemcpyAsync(st.dev_flush_tree_commit, &st.pending_gdp.solo_commit,
+        wait_flush_h2d();
+        *st.host_flush_tree_commit_pinned = st.pending_gdp.solo_commit;
+        CUDA_CHECK(cudaMemcpyAsync(st.dev_flush_tree_commit, st.host_flush_tree_commit_pinned,
                                    sizeof(kernels::TreeCommit), cudaMemcpyHostToDevice, s));
+        record_flush_h2d();
         kernels_nc::gdp_commit_all_layers(st.dev_gdp_commit_descs, st.num_gdp,
                                           st.dev_flush_tree_commit, gshape, s);
         st.pending_gdp.solo_active = false;
     }
     if (st.pending_gdp.batch_active) {
+        wait_flush_h2d();
         const int bs = st.pending_gdp.batch_bucket_slots;
-        CUDA_CHECK(cudaMemcpyAsync(st.dev_flush_slots, st.pending_gdp.batch_slots.data(),
+        std::copy_n(st.pending_gdp.batch_slots.data(), static_cast<std::size_t>(bs),
+                    st.host_flush_slots_pinned);
+        std::copy_n(st.pending_gdp.batch_accepted.data(), static_cast<std::size_t>(bs),
+                    st.host_flush_accepted_pinned);
+        std::copy_n(st.pending_gdp.batch_commits.data(), static_cast<std::size_t>(bs),
+                    st.host_flush_commits_pinned);
+        CUDA_CHECK(cudaMemcpyAsync(st.dev_flush_slots, st.host_flush_slots_pinned,
                                    static_cast<std::size_t>(bs) * sizeof(kernels::SlotInput),
                                    cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(st.dev_flush_accepted, st.pending_gdp.batch_accepted.data(),
+        CUDA_CHECK(cudaMemcpyAsync(st.dev_flush_accepted, st.host_flush_accepted_pinned,
                                    static_cast<std::size_t>(bs) * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(st.dev_flush_commits, st.pending_gdp.batch_commits.data(),
+        CUDA_CHECK(cudaMemcpyAsync(st.dev_flush_commits, st.host_flush_commits_pinned,
                                    static_cast<std::size_t>(bs) * sizeof(kernels::SlotTreeCommit),
                                    cudaMemcpyHostToDevice, s));
+        record_flush_h2d();
         kernels_nc::gdp_commit_slots_all_layers(st.dev_gdp_commit_descs, st.num_gdp,
                                                 st.dev_flush_slots, st.dev_flush_accepted,
                                                 st.dev_flush_commits, bs, gshape, s);
@@ -533,10 +561,18 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
             math::align_up(sizeof(kernels::head::AcceptResult), k_align) +
             math::align_up(sizeof(kernels::TreeCommit), k_align) +
             math::align_up(sizeof(int32_t) * k_nemochonk_max_tree_nodes, k_align) +
+            math::align_up(sizeof(kernels::TreeCommit), k_align) +
+            math::align_up(sizeof(kernels::SlotInput) * k_max_active_slots, k_align) +
+            math::align_up(sizeof(int32_t) * k_max_active_slots, k_align) +
+            math::align_up(sizeof(kernels::SlotTreeCommit) * k_max_active_slots, k_align) +
             math::align_up(static_cast<std::size_t>(k_max_decode_m) * st.bitmask_stride_words *
                                sizeof(uint32_t),
                            k_align) +
             penalty_host_bytes();
+        if (st.flush_h2d_in_flight && st.ev_flush_h2d_done) {
+            cuda::drain_teardown(st.ev_flush_h2d_done);
+            st.flush_h2d_in_flight = false;
+        }
         auto pinned_opt = cuda::try_pin(pinned_bytes);
         SEPPIA_CHECK(pinned_opt.has_value(),
                      "nemochonk::allocate_state_core: failed to pin host IO buffer");
@@ -554,11 +590,21 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         hp += math::align_up(sizeof(kernels::TreeCommit), k_align);
         st.host_tree_emitted_pinned = reinterpret_cast<int32_t*>(hp);
         hp += math::align_up(sizeof(int32_t) * k_nemochonk_max_tree_nodes, k_align);
+        st.host_flush_tree_commit_pinned = reinterpret_cast<kernels::TreeCommit*>(hp);
+        hp += math::align_up(sizeof(kernels::TreeCommit), k_align);
+        st.host_flush_slots_pinned = reinterpret_cast<kernels::SlotInput*>(hp);
+        hp += math::align_up(sizeof(kernels::SlotInput) * k_max_active_slots, k_align);
+        st.host_flush_accepted_pinned = reinterpret_cast<int32_t*>(hp);
+        hp += math::align_up(sizeof(int32_t) * k_max_active_slots, k_align);
+        st.host_flush_commits_pinned = reinterpret_cast<kernels::SlotTreeCommit*>(hp);
+        hp += math::align_up(sizeof(kernels::SlotTreeCommit) * k_max_active_slots, k_align);
         st.host_bitmask_pinned = reinterpret_cast<uint32_t*>(hp);
         hp += math::align_up(static_cast<std::size_t>(k_max_decode_m) * st.bitmask_stride_words *
                                  sizeof(uint32_t),
                              k_align);
         bind_penalty_host(hp, st.penalty_buf);
+        if (!st.ev_flush_h2d_done) st.ev_flush_h2d_done = cuda::Event::create();
+        st.flush_h2d_in_flight = false;
     }
 
     st.batch_sampler.init(model_.vocab_size, st.max_slots, st.batch_logits_rows, stream_.get(),

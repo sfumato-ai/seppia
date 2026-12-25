@@ -5,6 +5,7 @@
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/memory.h"
+#include "core/stream.h"
 #include "kernels/head/head.h"
 #include "models/common/batch.h"
 #include "models/common/head_policy.h"
@@ -161,7 +162,7 @@ struct SamplerGraphKey {
 class Sampler {
   public:
     Sampler() = default;
-    ~Sampler() = default;
+    ~Sampler() noexcept;
 
     Sampler(const Sampler&) = delete;
     Sampler& operator=(const Sampler&) = delete;
@@ -291,6 +292,10 @@ class Sampler {
     std::vector<TokenLogprob> host_logprobs_;
     cuda::PinnedHost logprob_row_pinned_;
     std::vector<float> host_logprob_row_;
+    cuda::Event stage_h2d_ev_{};
+    cuda::Event bias_h2d_ev_{};
+    bool stage_h2d_inflight_ = false;
+    bool bias_h2d_inflight_ = false;
 };
 
 }  // namespace seppia::models

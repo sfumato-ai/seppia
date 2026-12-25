@@ -102,6 +102,10 @@ void build_stage_runs(const KvResidentLayerLayout& lay, const void* vram_k, cons
 KvResident::~KvResident() noexcept { release(); }
 
 void KvResident::release() noexcept {
+    cuda::NothrowDeviceGuard guard(device_);
+    if (chunks_h2d_pending_ && chunks_h2d_ev_) {
+        cuda::drain_teardown(chunks_h2d_ev_);
+    }
     if (bound_compute_stream_ != nullptr) {
         cuda::drain_teardown(bound_compute_stream_);
     }
@@ -112,7 +116,9 @@ void KvResident::release() noexcept {
     d2h_pending_compute_[1] = false;
     d2h_pending_host_[0] = false;
     d2h_pending_host_[1] = false;
+    chunks_h2d_pending_ = false;
     stats_copy_pending_ = false;
+    device_ = -1;
     stage_buf_idx_ = 0;
     solo_slot_ring_idx_ = 0;
     cached_hits_.store(0, std::memory_order_relaxed);
@@ -301,10 +307,12 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
         pin_required(static_cast<std::size_t>(cfg.num_layers) * 3u * sizeof(uint64_t));
     plan_stage_ = pin_required(plan_words * sizeof(int32_t));
     copy_stream_ = cuda::OwnedStream::create();
+    CUDA_CHECK(cudaGetDevice(&device_));
     stage_ready_ev_[0] = cuda::Event::create();
     stage_ready_ev_[1] = cuda::Event::create();
     d2h_done_ev_[0] = cuda::Event::create();
     d2h_done_ev_[1] = cuda::Event::create();
+    chunks_h2d_ev_ = cuda::Event::create();
     stats_ev_ = cuda::Event::create();
     plan_ev_ = cuda::Event::create();
 
@@ -337,6 +345,11 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
     };
     ops.free_slab = [this](KvResidentSlab& slab) {
         if (slab.host_ptr == nullptr) return;
+        {
+            cuda::NothrowDeviceGuard guard(device_);
+            if (bound_compute_stream_ != nullptr) cuda::drain_teardown(bound_compute_stream_);
+            if (copy_stream_.get() != nullptr) cuda::drain_teardown(copy_stream_.get());
+        }
         for (std::size_t i = slabs_.size(); i > 0; --i) {
             const void* ptr = std::visit(
                 [](const auto& h) noexcept -> const void* { return h.data(); }, slabs_[i - 1]);
@@ -351,11 +364,24 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
     };
     ops.publish_device_addrs = [this](int start_slab, std::span<const std::uint64_t> addrs) {
         if (addrs.empty()) return;
+        cuda::DeviceGuard guard(device_);
+        if (chunks_h2d_pending_ && chunks_h2d_ev_) {
+            cuda::sync_stage(chunks_h2d_ev_);
+            chunks_h2d_pending_ = false;
+        }
         auto* dst_host = reinterpret_cast<uint64_t*>(d_chunks_stage_.data()) + start_slab;
         std::memcpy(dst_host, addrs.data(), addrs.size() * sizeof(uint64_t));
         CUDA_CHECK(cudaMemcpyAsync(d_chunks_dev_ + start_slab, dst_host,
                                    addrs.size() * sizeof(uint64_t), cudaMemcpyHostToDevice,
                                    bound_compute_stream_));
+        try {
+            chunks_h2d_ev_.record(bound_compute_stream_);
+            chunks_h2d_pending_ = true;
+        } catch (...) {
+            cuda::drain_teardown(bound_compute_stream_);
+            chunks_h2d_pending_ = false;
+            throw;
+        }
     };
 
     mirror_ = KvResidentMirrorCore(mcfg, cfg.planes, std::move(ops));
@@ -387,6 +413,7 @@ const kernels::attn::KvResidentMap& KvResident::map(int layer) const {
 
 int KvResident::ensure_pages(int target_pages, Stream compute_stream) {
     if (!active_) return 0;
+    std::lock_guard<std::mutex> lk(ensure_mu_);
     bound_compute_stream_ = compute_stream;
     return mirror_.ensure_pages(std::clamp(target_pages, 1, max_pages_));
 }
@@ -612,22 +639,38 @@ void KvResident::prefill_stage_and_d2h(
     stage_ready_ev_[b].wait(copy_stream_.get());
 
     const int sp = mirror_.slab_pages();
-    int i = 0;
-    while (i < num_pages) {
-        const int first_hpid = host_slot_pages[static_cast<std::size_t>(first_page + i)];
-        const int slab_id = first_hpid / sp;
-        int run = 1;
-        while (i + run < num_pages) {
-            const int next_hpid = host_slot_pages[static_cast<std::size_t>(first_page + i + run)];
-            if (next_hpid != first_hpid + run || (next_hpid / sp) != slab_id) break;
-            ++run;
+    bool d2h_queued = false;
+    try {
+        int i = 0;
+        while (i < num_pages) {
+            const int first_hpid = host_slot_pages[static_cast<std::size_t>(first_page + i)];
+            const int slab_id = first_hpid / sp;
+            int run = 1;
+            while (i + run < num_pages) {
+                const int next_hpid = host_slot_pages[static_cast<std::size_t>(first_page + i + run)];
+                if (next_hpid != first_hpid + run || (next_hpid / sp) != slab_id) break;
+                ++run;
+            }
+            d2h_queued = true;
+            flush_slab_slice_d2h(layer, b, i, run, first_hpid);
+            i += run;
         }
-        flush_slab_slice_d2h(layer, b, i, run, first_hpid);
-        i += run;
+        d2h_done_ev_[b].record(copy_stream_.get());
+        d2h_pending_compute_[b] = true;
+        d2h_pending_host_[b] = true;
+    } catch (...) {
+        if (d2h_queued) {
+            if (d2h_done_ev_[b] &&
+                cudaEventRecord(d2h_done_ev_[b].get(), copy_stream_.get()) == cudaSuccess) {
+                d2h_pending_compute_[b] = true;
+                d2h_pending_host_[b] = true;
+            } else {
+                (void)cudaGetLastError();
+                cuda::drain_teardown(copy_stream_.get());
+            }
+        }
+        throw;
     }
-    d2h_done_ev_[b].record(copy_stream_.get());
-    d2h_pending_compute_[b] = true;
-    d2h_pending_host_[b] = true;
 }
 
 void KvResident::prefill_pack_and_d2h(int layer, kv::Format fmt,
@@ -1125,17 +1168,28 @@ void KvResident::poll_stats(Stream compute_stream) noexcept {
         }
         stats_copy_pending_ = false;
     }
+    bool any_stats_queued = false;
     for (int f = 0; f < nl; ++f) {
         const auto& m = maps_[static_cast<std::size_t>(f)];
         if (cudaMemcpyAsync(host_buf + static_cast<std::size_t>(f) * 3u, m.hit_count,
                             3u * sizeof(uint64_t), cudaMemcpyDeviceToHost,
                             compute_stream) != cudaSuccess) {
             (void)cudaGetLastError();
+            if (any_stats_queued) {
+                if (cudaEventRecord(stats_ev_.get(), compute_stream) == cudaSuccess) {
+                    stats_copy_pending_ = true;
+                } else {
+                    (void)cudaGetLastError();
+                    cuda::drain_teardown(compute_stream);
+                }
+            }
             return;
         }
+        any_stats_queued = true;
     }
     if (cudaEventRecord(stats_ev_.get(), compute_stream) != cudaSuccess) {
         (void)cudaGetLastError();
+        if (any_stats_queued) cuda::drain_teardown(compute_stream);
         return;
     }
     stats_copy_pending_ = true;

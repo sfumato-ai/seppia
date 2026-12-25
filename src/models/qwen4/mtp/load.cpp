@@ -304,9 +304,12 @@ draft::Proposal MtpDrafter::proposal_buffers() const noexcept {
     return make_greedy_proposal(dev_draft_tokens_, max_steps_);
 }
 
-void MtpDrafter::reset(Stream) {
+void MtpDrafter::reset(Stream stream) {
     slot0_window().reset();
     slot0_pending_hc_pos() = -1;
+    if (slot_pool_.initialized() && stream != nullptr) {
+        slot_pool_.zero_slot_kv(0, stream);
+    }
     obs_total_ = 0;
     obs_gt_t0_ = 0;
     obs_gt_t1_ = 0;
