@@ -519,6 +519,12 @@ PoolConfig select_pool(const PoolLimits& limits, const MemoryPlan& plan, int pre
                        const std::function<bool(const PoolConfig&)>& accepts,
                        bool prepare_only = false);
 
+std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
+                                const PoolConfig& pool, int expected_warm_graph_count = 0);
+std::size_t compute_elastic_fill_headroom_bytes(std::size_t planned_graph_bytes,
+                                                std::size_t graph_pool_reserved_bytes,
+                                                bool use_cuda_graphs) noexcept;
+
 MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapshot& host,
                        const ModelFootprint& footprint, const PlanRequest& req);
 

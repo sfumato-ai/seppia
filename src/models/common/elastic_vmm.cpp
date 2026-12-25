@@ -65,90 +65,6 @@ std::size_t sum_plane_bytes_for_counts(std::span<const MoePlaneSpec> planes,
 
 }  // namespace
 
-FillElasticResult fill_elastic_prefix(int device, Stream stream,
-                                      std::span<const gpu::CacheLayer> layers,
-                                      std::span<const MoePlaneSpec> base_planes,
-                                      std::span<cuda::Heap* const> heaps,
-                                      std::span<const int> current_live) {
-    FillElasticResult result{};
-    if (layers.empty() || base_planes.empty()) return result;
-    SEPPIA_CHECK(base_planes.size() == heaps.size(), "fill_elastic_prefix: plane/heap mismatch");
-
-    auto& ledger = cuda::memory_ledger();
-    const admission::Resource dev_res{admission::ResourceKind::device, device};
-    const auto verify = [&] {
-        if (stream != nullptr) cuda::sync_setup(stream);
-        ledger.refresh(cuda::observe_memory, false, std::span(&dev_res, 1));
-        ledger.verify(std::span(&dev_res, 1));
-    };
-    verify();
-
-    const auto snapshot = ledger.snapshot();
-    const std::vector<int> target_counts =
-        fit_cache_prefix({snapshot.limits, snapshot.epoch}, device, layers, base_planes);
-    const gpu::CacheSchedule schedule(layers);
-
-    std::size_t lo_prefix_sz = 0;
-    std::size_t target_prefix_sz = 0;
-    for (std::size_t i = 0; i < layers.size(); ++i) {
-        const int live = i < current_live.size() ? current_live[i] : layers[i].floor_slots;
-        lo_prefix_sz = checked::add(lo_prefix_sz, static_cast<std::size_t>(live - layers[i].floor_slots));
-        target_prefix_sz =
-            checked::add(target_prefix_sz, static_cast<std::size_t>(target_counts[i] - layers[i].floor_slots));
-    }
-    const int lo_prefix = checked::narrow<int>(lo_prefix_sz);
-    const int target_prefix = checked::narrow<int>(target_prefix_sz);
-    if (target_prefix <= lo_prefix) {
-        result.counts = schedule.prefix(lo_prefix_sz);
-        return result;
-    }
-
-    std::vector<std::size_t> committed_bytes(base_planes.size(), 0);
-    std::size_t total_delta_bytes = 0;
-    for (std::size_t i = 0; i < base_planes.size(); ++i) {
-        committed_bytes[i] = heaps[i]->mapped_bytes();
-        const std::size_t tgt = moe_plane_target_bytes(base_planes[i], target_counts[base_planes[i].layer_index]);
-        if (tgt > committed_bytes[i]) total_delta_bytes = checked::add(total_delta_bytes, tgt - committed_bytes[i]);
-    }
-    const std::size_t avg_bytes_per_slot =
-        std::max<std::size_t>(1, total_delta_bytes / static_cast<std::size_t>(target_prefix - lo_prefix));
-
-    const BackoffFillResult bf = run_backoff_fill_host(
-        lo_prefix, target_prefix, layers.size(), avg_bytes_per_slot,
-        [&](int probe_prefix) -> std::optional<std::optional<std::size_t>> {
-            const auto probe_counts = schedule.prefix(static_cast<std::size_t>(probe_prefix));
-            try {
-                for (std::size_t i = 0; i < base_planes.size(); ++i) {
-                    const auto& plane = base_planes[i];
-                    const auto target = moe_plane_target_bytes(plane, probe_counts[plane.layer_index]);
-                    if (target > heaps[i]->mapped_bytes()) {
-                        heaps[i]->grow(target, plane.granularity_bytes);
-                    }
-                }
-                verify();
-                for (std::size_t i = 0; i < heaps.size(); ++i) {
-                    committed_bytes[i] = heaps[i]->mapped_bytes();
-                }
-                return std::nullopt;
-            } catch (const admission::Exhausted& e) {
-                for (std::size_t i = 0; i < heaps.size(); ++i) {
-                    if (heaps[i]->mapped_bytes() > committed_bytes[i]) {
-                        heaps[i]->shrink(committed_bytes[i]);
-                    }
-                    if (heaps[i]->mapped_bytes() != committed_bytes[i]) {
-                        throw std::logic_error("failed to restore elastic cache backoff baseline");
-                    }
-                }
-                verify();
-                return std::optional<std::optional<std::size_t>>{e.shortfall_bytes};
-            }
-        });
-
-    result.counts = schedule.prefix(static_cast<std::size_t>(bf.committed_prefix));
-    result.hit_pressure = bf.hit_pressure;
-    return result;
-}
-
 std::size_t MoeCacheBank::add_layer(int id, int experts, int slots, int fetch, int floor,
                                     bool elastic, kernels::Expert& ex,
                                     kernels::moe::cache::Table& table,
@@ -291,78 +207,105 @@ void MoeCacheBank::fill(int device, Stream stream,
         ledger.refresh(cuda::observe_memory, false, std::span(&dev_res, 1));
         ledger.verify(std::span(&dev_res, 1));
     };
-
-    std::vector<cuda::Heap*> heaps;
-    heaps.reserve(planes.size());
-    for (auto& plane : planes) heaps.push_back(&plane.heap);
-
-    const auto base = snapshot_moe_specs(*this);
-    std::vector<int> cur_live;
-    cur_live.reserve(tables.size());
-    for (const auto* t : tables) cur_live.push_back(t->live_slots);
-
-    FillElasticResult filled = fill_elastic_prefix(device, stream, layers, base, heaps, cur_live);
-    std::vector<int> counts = std::move(filled.counts);
-    if (filled.hit_pressure) {
-        perf::state().note_engine("expert_fill_pressure",
-                                  "backed off expert cache fill to fit VRAM budget");
-    }
-
-    auto apply_seed = [&](std::span<const int> target_counts) {
-        for (std::size_t i = 0; i < tables.size(); ++i) {
-            auto& table = *tables[i];
-            if (table.live_slots == target_counts[i]) continue;
-            cache::resize(table, target_counts[i], stream);
-            cache::seed(table, stream);
-        }
-    };
-    apply_seed(counts);
-    verify();
-
-    const bool direct = std::ranges::all_of(tables, [](const auto* table) {
-        return table->live_slots == table->experts && !table->fetch_scratch_slots;
-    });
-    if (direct && bind_dispatch) {
-        for (auto* table : tables) {
-            table->has_remapped = false;
-            table->min_occupied_slots = table->experts;
-        }
-        try {
-            bind_dispatch(true);
+    std::vector<int> counts;
+    bool remap_only = false;
+    for (;;) {
+        verify();
+        const auto base = snapshot_moe_specs(*this);
+        const auto observe = [&]() -> gpu::Snapshot {
             verify();
-        } catch (const admission::Exhausted&) {
-            cuda::sync_setup(stream);
-            apply_seed(cur_live);
+            const auto snapshot = ledger.snapshot();
+            return {snapshot.limits, snapshot.epoch};
+        };
+        const auto grow_to = [&](std::span<const int> target_counts) {
+            for (std::size_t i = 0; i < planes.size(); ++i) {
+                auto& plane = planes[i];
+                const auto target =
+                    moe_plane_target_bytes(base[i], target_counts[plane.layer_index]);
+                if (target > plane.heap.mapped_bytes()) {
+                    plane.heap.grow(target, plane.chunk_bytes);
+                }
+            }
+            verify();
+        };
+        const auto shrink_to = [&](std::span<const int> target_counts) {
             cuda::sync_setup(stream);
             for (std::size_t i = 0; i < planes.size(); ++i) {
                 auto& heap = planes[i].heap;
-                if (heap.mapped_bytes() > base[i].mapped_bytes) {
-                    heap.shrink(base[i].mapped_bytes);
-                }
-                if (heap.mapped_bytes() != base[i].mapped_bytes) {
-                    throw std::logic_error("failed to restore expert cache after direct pressure");
+                const auto target = std::max(
+                    base[i].mapped_bytes,
+                    moe_plane_target_bytes(base[i], target_counts[planes[i].layer_index]));
+                if (heap.mapped_bytes() > target) heap.shrink(target);
+                if (heap.mapped_bytes() != target) {
+                    throw std::logic_error("failed to restore the protected cache");
                 }
             }
+            verify();
+        };
+        const auto seed = [&](std::span<const int> target_counts) {
             for (std::size_t i = 0; i < tables.size(); ++i) {
                 auto& table = *tables[i];
-                table.min_occupied_slots = cur_live[i];
-                table.has_remapped = true;
+                if (table.live_slots == target_counts[i]) continue;
+                cache::resize(table, target_counts[i], stream);
+                cache::seed(table, stream);
             }
-            bind_dispatch(false);
-            verify();
-            FillElasticResult refilled =
-                fill_elastic_prefix(device, stream, layers, base, heaps, cur_live);
-            counts = std::move(refilled.counts);
-            apply_seed(counts);
+        };
+
+        const CacheFillResult fill_res =
+            execute_cache_fill(device, layers, base, observe, grow_to, shrink_to);
+        counts = fill_res.committed_counts;
+        seed(counts);
+        if (remap_only) {
             for (std::size_t i = 0; i < tables.size(); ++i) {
                 auto& table = *tables[i];
                 table.min_occupied_slots = counts[i];
                 table.has_remapped = true;
             }
-            verify();
-            perf::state().note_engine("expert_dispatch_pressure",
-                                      "retained remapped expert dispatch for prepared graphs");
         }
+        verify();
+
+        const bool direct = std::ranges::all_of(tables, [](const auto* table) {
+            return table->live_slots == table->experts && !table->fetch_scratch_slots;
+        });
+        if (direct && bind_dispatch && !remap_only) {
+            for (auto* table : tables) {
+                table->has_remapped = false;
+                table->min_occupied_slots = table->experts;
+            }
+            try {
+                bind_dispatch(true);
+                verify();
+            } catch (const admission::Exhausted&) {
+                cuda::sync_setup(stream);
+                remap_only = true;
+                std::vector<int> floor_counts(layers.size());
+                for (std::size_t i = 0; i < layers.size(); ++i) {
+                    floor_counts[i] = layers[i].floor_slots;
+                }
+                seed(floor_counts);
+                shrink_to(floor_counts);
+                for (std::size_t i = 0; i < tables.size(); ++i) {
+                    auto& table = *tables[i];
+                    table.min_occupied_slots = layers[i].floor_slots;
+                    table.has_remapped = true;
+                }
+                bind_dispatch(false);
+                verify();
+                perf::state().note_engine("expert_dispatch_pressure",
+                                          "recalculated expert storage for the prepared graphs");
+                continue;
+            }
+        }
+        if (fill_res.partial) {
+            const int kept_min = counts.empty() ? 0 : *std::ranges::min_element(counts);
+            const int req_min = fill_res.requested_counts.empty()
+                                    ? 0
+                                    : *std::ranges::min_element(fill_res.requested_counts);
+            const std::string msg = "retained partial expert cache (" + std::to_string(kept_min) +
+                                    "/" + std::to_string(req_min) + " slots)";
+            perf::state().note_engine("expert_fill_pressure", msg.c_str());
+        }
+        break;
     }
 
     for (std::size_t i = 0; i < layers.size(); ++i) layers[i].max_slots = counts[i];
@@ -448,21 +391,14 @@ std::size_t MoeCacheBank::lend_vram(std::size_t target_lent_bytes, Stream stream
     const auto view = cache_view();
     if (desired_live_slots_.empty()) desired_live_slots_ = view.live;
 
-    const gpu::CacheSchedule schedule(view.layers);
-    const gpu::Interval range{0, checked::narrow<int>(schedule.extra_slots()), true};
-    const std::size_t max_bytes =
-        initial_vmm_bytes_ > target_lent_bytes ? (initial_vmm_bytes_ - target_lent_bytes) : 0;
-    const auto best = gpu::largest_fitting(std::span(&range, 1), [&](int n) {
-        return sum_plane_bytes_for_counts(view.planes, schedule.prefix(static_cast<std::size_t>(n))) <=
-               max_bytes;
-    });
-    const auto counts = schedule.prefix(static_cast<std::size_t>(best.value_or(0)));
-    if (counts == view.live) return lent_bytes_;
+    const MoeBorrowPlan plan =
+        plan_moe_borrow_counts(view.layers, view.live, view.planes, target_lent_bytes - cur_lent);
+    if (plan.freed_bytes == 0 || plan.counts == view.live) return lent_bytes_;
 
     std::vector<cuda::VmmTarget> targets;
     targets.reserve(view.planes.size());
     for (const auto& plane : view.planes) {
-        const std::size_t bytes = moe_plane_target_bytes(plane, counts[plane.layer_index]);
+        const std::size_t bytes = moe_plane_target_bytes(plane, plan.counts[plane.layer_index]);
         if (bytes > plane.mapped_bytes) throw std::logic_error("invalid moe cache loan");
         targets.push_back(cuda::VmmTarget::for_plane(plane, bytes));
     }
@@ -470,7 +406,8 @@ std::size_t MoeCacheBank::lend_vram(std::size_t target_lent_bytes, Stream stream
     cuda::transfer_vmm(view.heaps, targets, donated);
     donated.clear();
     if (reservoir != nullptr) reservoir->clear();
-    commit_slots(counts, stream);
+    commit_slots(plan.counts, stream);
+    cuda::memory_ledger().refresh(cuda::observe_memory);
     return lent_bytes_;
 }
 
@@ -627,7 +564,13 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
         if (aux != nullptr && aux != ctx.stream) cuda::sync_setup(aux);
     }
     if (spill) spill->fence_lending();
-
+    const std::size_t elastic_headroom_bytes =
+        (!ctx.is_initial_map && !cache.layers.empty())
+            ? (ctx.elastic_headroom_bytes > 0
+                   ? ctx.elastic_headroom_bytes
+                   : (bank && bank->runtime_headroom_bytes > 0 ? bank->runtime_headroom_bytes
+                                                               : vram::k_min_safety_bytes))
+            : std::size_t{0};
     const ElasticStepInput input{
         .current_mapped_pages = cur,
         .init_mapped_pages = ctx.init_mapped_pages,
@@ -640,6 +583,7 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
         .release_to_driver = ctx.release_to_driver,
         .device = device,
         .retry_vram_floor_bytes = ctx.retry_vram_floor_bytes,
+        .elastic_headroom_bytes = elastic_headroom_bytes,
     };
 
     auto reclaim_caches = [&]() {

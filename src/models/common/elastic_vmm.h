@@ -33,17 +33,6 @@ class SpillMoe;
 
 namespace seppia::model {
 
-struct FillElasticResult {
-    std::vector<int> counts;
-    bool hit_pressure = false;
-};
-
-FillElasticResult fill_elastic_prefix(int device, Stream stream,
-                                      std::span<const gpu::CacheLayer> layers,
-                                      std::span<const MoePlaneSpec> base_planes,
-                                      std::span<cuda::Heap* const> heaps,
-                                      std::span<const int> current_live = {});
-
 struct MoeCacheView {
     std::vector<gpu::CacheLayer> layers;
     std::vector<int> live;
@@ -93,6 +82,7 @@ struct MoeCacheBank {
     int max_slots = 0;
     int live_slots = 0;
     int floor_slots = 0;
+    std::size_t runtime_headroom_bytes = 0;
     models::SpillMoe* spill = nullptr;
     bool partial = false;
 
@@ -154,6 +144,7 @@ struct ElasticVmmContext {
     std::span<const Stream> aux_sync_streams{};
     std::size_t vram_floor_bytes = 0;
     std::optional<std::size_t> retry_vram_floor_bytes = std::nullopt;
+    std::size_t elastic_headroom_bytes = 0;
     int init_mapped_pages = 1;
     int max_pages = 1;
     int current_mapped_pages = 0;

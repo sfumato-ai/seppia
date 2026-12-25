@@ -405,17 +405,30 @@ int Loop::sync_shrink_kv_pages(int desired_pages, bool park_before_evict, uint64
 }
 
 void Loop::reclaim_kv_for_vision_scratch(std::span<const PromptImage> chunk_imgs) {
-    if (chunk_imgs.empty() || !ops_.query_vram_bytes) return;
+    if (chunk_imgs.empty() || (!ops_.query_vram_headroom_bytes && !ops_.query_vram_bytes)) return;
     const KvPoolStats ks = kv_pool_.stats();
     if (ks.mapped_pages <= init_mapped_pages_) return;
     const std::size_t vis_need = runtime_.vision_encode_scratch_bytes(chunk_imgs);
     if (vis_need == 0) return;
-    const auto [free_vram, total_vram] = ops_.query_vram_bytes();
-    if (total_vram == 0 || free_vram > total_vram) return;
-    const std::size_t need_free = models::vision_host::sum(cfg_.vram_floor_bytes, vis_need);
-    if (free_vram >= need_free) return;
 
-    const std::size_t deficit = need_free - free_vram;
+    std::size_t deficit = 0;
+    bool resolved = false;
+    if (ops_.query_vram_headroom_bytes) {
+        if (const auto headroom = ops_.query_vram_headroom_bytes()) {
+            resolved = true;
+            if (*headroom >= vis_need) return;
+            deficit = vis_need - *headroom;
+        }
+    }
+    if (!resolved) {
+        if (!ops_.query_vram_bytes) return;
+        const auto [free_vram, total_vram] = ops_.query_vram_bytes();
+        if (total_vram == 0 || free_vram > total_vram) return;
+        const std::size_t need_free = models::vision_host::sum(cfg_.vram_floor_bytes, vis_need);
+        if (free_vram >= need_free) return;
+        deficit = need_free - free_vram;
+    }
+
     int target_pages = init_mapped_pages_;
     const bool has_layout = cfg_.kv_layout.bytes_per_page() > 0;
     if (has_layout) {

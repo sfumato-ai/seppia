@@ -403,13 +403,30 @@ class LiveEngine final : public Engine {
                 charges.refresh(cuda::observe_memory);
                 const auto dev_now =
                     charges.inspect({admission::ResourceKind::device, device_index_});
+                const std::size_t cur_free = dev_now ? dev_now->account.free_bytes : 0;
                 const std::size_t cur_owned =
                     dev_now ? std::max(dev_now->account.owned_bytes,
                                        dev_now->account.observed_used_bytes)
                             : 0;
+                const std::size_t planned_graph_bytes = gpu::prepare_graph_bytes(
+                    runtime_->config().num_layers, use_graphs, drafter_ != nullptr,
+                    committed_plan_.pool);
+                const std::size_t fill_headroom_bytes = gpu::compute_elastic_fill_headroom_bytes(
+                    planned_graph_bytes, cuda::graph_pool_reserved_bytes(device_index_),
+                    use_graphs);
+                cache->runtime_headroom_bytes =
+                    std::max(vram::k_min_safety_bytes, planned_graph_bytes);
                 const bool skip_fill =
                     cap.has_value() && cur_owned >= vram::sat_sub(*cap, steady_primary_floor);
                 if (!skip_fill) {
+                    const model::ElasticFillCeilings fill_ceilings =
+                        model::compute_elastic_fill_ceilings(steady_primary_floor, budget_cap,
+                                                             cur_free, cur_owned,
+                                                             fill_headroom_bytes);
+                    admission::Ledger::Budget fill_budget(
+                        charges, std::vector<admission::Ledger::Ceiling>{
+                                     {{admission::ResourceKind::device, device_index_},
+                                      fill_ceilings.floor_bytes, fill_ceilings.cap_bytes}});
                     cache->fill(device_index_, runtime_->stream(), [&](bool direct) {
                         runtime_->bind_expert_dispatch(direct);
                         prepare_worker(committed_plan_.pool, steady_primary_floor, use_graphs);
@@ -492,6 +509,14 @@ class LiveEngine final : public Engine {
             const auto info = cuda::telemetry_vram_info(dev);
             return (free_avail && info) ? std::pair{*free_avail, info->total_bytes}
                                         : std::pair<std::size_t, std::size_t>{0, 0};
+        };
+        host_ops.query_vram_headroom_bytes = [dev = device_index_,
+                                              vram_floor]() -> std::optional<std::size_t> {
+            try {
+                return cuda::available_vram_above_floor(dev, vram_floor);
+            } catch (...) {
+                return std::nullopt;
+            }
         };
         aux_park_stream_ = cuda::OwnedStream::create(true);
         park_src_ready_ev_ = cuda::Event::create(cudaEventDisableTiming);

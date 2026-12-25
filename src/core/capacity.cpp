@@ -226,6 +226,16 @@ std::size_t available_ram_above_floor(std::size_t floor_bytes) noexcept {
     }
 }
 
+std::size_t graph_pool_reserved_bytes(int device) noexcept {
+    if (device == -1) {
+        if (cudaGetDevice(&device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+    }
+    return query_graph_pool_reserved_bytes(device);
+}
+
 std::optional<std::size_t> nvml_free_bytes(int device) {
     const os::NvmlClient& nvml = os::nvml_client();
     if (!nvml.has_memory_info()) return {};

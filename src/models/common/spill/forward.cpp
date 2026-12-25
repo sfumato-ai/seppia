@@ -2213,13 +2213,53 @@ void SpillMoe::fill(Stream stream) {
     cuda::sync_setup(impl.copy_stream.get());
     cuda::sync_setup(stream);
     const auto view = cache_view(true);
-    const model::FillElasticResult filled = model::fill_elastic_prefix(
-        impl.cfg.device_id, stream, view.layers, view.planes, view.heaps, view.live);
-    if (filled.hit_pressure) {
-        perf::state().note_engine("expert_fill_pressure",
-                                  "backed off spill cache fill to fit VRAM budget");
+    auto& ledger = cuda::memory_ledger();
+    const auto verify = [&] {
+        ledger.refresh(cuda::observe_memory);
+        ledger.verify();
+    };
+    const auto observe = [&]() -> gpu::Snapshot {
+        verify();
+        const auto snapshot = ledger.snapshot();
+        return {snapshot.limits, snapshot.epoch};
+    };
+    const auto grow_to = [&](std::span<const int> target_counts) {
+        for (std::size_t i = 0; i < view.planes.size(); ++i) {
+            const auto& plane = view.planes[i];
+            const auto target =
+                model::moe_plane_target_bytes(plane, target_counts[plane.layer_index]);
+            if (target > view.heaps[i]->mapped_bytes()) {
+                view.heaps[i]->grow(target, plane.granularity_bytes);
+            }
+        }
+        verify();
+    };
+    const auto shrink_to = [&](std::span<const int> target_counts) {
+        for (std::size_t i = 0; i < view.planes.size(); ++i) {
+            auto& heap = *view.heaps[i];
+            const auto target = std::max(
+                view.planes[i].mapped_bytes,
+                model::moe_plane_target_bytes(view.planes[i],
+                                              target_counts[view.planes[i].layer_index]));
+            if (heap.mapped_bytes() > target) heap.shrink(target);
+            if (heap.mapped_bytes() != target) {
+                throw std::logic_error("failed to restore the protected spill cache");
+            }
+        }
+        verify();
+    };
+    const model::CacheFillResult fill_res = model::execute_cache_fill(
+        impl.cfg.device_id, view.layers, view.planes, observe, grow_to, shrink_to);
+    const auto& counts = fill_res.committed_counts;
+    if (fill_res.partial) {
+        const int kept_min = counts.empty() ? 0 : *std::ranges::min_element(counts);
+        const int req_min = fill_res.requested_counts.empty()
+                                ? 0
+                                : *std::ranges::min_element(fill_res.requested_counts);
+        const std::string msg = "retained partial spill cache (" + std::to_string(kept_min) + "/" +
+                                std::to_string(req_min) + " slots)";
+        perf::state().note_engine("expert_fill_pressure", msg.c_str());
     }
-    const auto& counts = filled.counts;
     if (counts.size() == impl.layers.size() && counts != view.live) {
         for (std::size_t i = 0; i < counts.size(); ++i) {
             auto& lr = impl.layers[i];
