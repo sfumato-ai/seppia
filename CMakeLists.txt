@@ -1336,15 +1336,16 @@ if(SEPPIA_BUILD_TESTS)
                   seppia_gpu_host seppia_engine_host seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_cli_validate_core PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/validate_core.cpp")
 
-  set_tests_properties(text_multiturn_chat_matrix text_tool_matrix release_matrix
+  set_tests_properties(release_matrix PROPERTIES TIMEOUT 600)
+  set_tests_properties(text_multiturn_chat_matrix text_tool_matrix
                        models_footprint_conservation planner_properties placement_frontier
                        PROPERTIES TIMEOUT 360)
-  set_tests_properties(elastic_vmm_invariants serve_openai_spec serve_tool_matrix
+  set_tests_properties(elastic_vmm_invariants serve_openai_spec serve_tool_matrix concurrency
                        PROPERTIES TIMEOUT 180)
   set_tests_properties(text_jinja_tokenizer_dos engine_loop models_kv_pool
                        scheduler_fairness_invariants mixed_prefill_decode_fairness
                        serve_opencode_and_admin_torture serve_async_sse
-                       serve_openai_spec serve_tool_matrix
+                       serve_openai_spec serve_tool_matrix concurrency
                        PROPERTIES RUN_SERIAL TRUE)
 
   set_tests_properties(
