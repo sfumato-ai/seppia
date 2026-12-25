@@ -66,12 +66,14 @@ inline constexpr std::string_view k_nemochonk_default_template =
             {%- set ns.first_user = false -%}
             {%- if tools -%}
                 {{- '[AVAILABLE_TOOLS][' -}}
+                {%- set tns = namespace(first=true) -%}
                 {%- for tool in tools -%}
                     {%- if tool is mapping and tool.function is mapping -%}
+                        {%- if not tns.first %}{{ ', ' }}{% endif -%}
+                        {%- set tns.first = false -%}
                         {%- set fn = tool.function -%}
                         {%- set spec = {'name': fn.name, 'description': fn.description or '', 'parameters': fn.parameters or {}} -%}
                         {{- {'type': 'function', 'function': spec} | tojson -}}
-                        {%- if not loop.last %}{{ ', ' }}{% endif -%}
                     {%- endif -%}
                 {%- endfor -%}
                 {{- '][/AVAILABLE_TOOLS]' -}}

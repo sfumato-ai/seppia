@@ -108,7 +108,8 @@ class ChatService {
                          std::vector<std::pair<std::string, std::string>> base_headers,
                          std::string_view presented_api_key);
     void handle_count_tokens(HttpRequest req, AsyncResponseHandle handle,
-                             std::vector<std::pair<std::string, std::string>> base_headers);
+                             std::vector<std::pair<std::string, std::string>> base_headers,
+                             std::string_view presented_api_key = {});
 
     void wait_drained(double timeout_s) noexcept;
     int active_requests() const noexcept { return active_requests_.load(std::memory_order_acquire); }
@@ -132,7 +133,7 @@ class ChatService {
                                  AsyncResponseHandle& handle,
                                  std::vector<std::pair<std::string, std::string>>& base_headers);
     bool parse_protocol_request(const ModelLease& lease, ApiProtocol protocol, const Json& body,
-                                CancelToken cancel, AsyncResponseHandle& handle,
+                                CancelToken cancel, uint64_t tenant_ns, AsyncResponseHandle& handle,
                                 std::vector<std::pair<std::string, std::string>>& base_headers,
                                 ChatRequest& out);
     void execute_protocol(HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,

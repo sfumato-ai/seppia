@@ -191,7 +191,13 @@ void validate_content(const Json* content, std::string_view role) {
                             throw ChatError(
                                 "refusal content part must have a string 'refusal' field");
                         }
-                    } else if (is_output_text_part || *type == "text" || *type == "input_text") {
+                    } else if (is_output_text_part) {
+                        const Json* text = detail::get_field(part, "text");
+                        if (text == nullptr || !text->is_string()) {
+                            throw ChatError(
+                                "output_text content part must have a string 'text' field");
+                        }
+                    } else if (*type == "text" || *type == "input_text") {
                         const Json* text = detail::get_field(part, "text");
                         if (text != nullptr && !text->is_null() && !text->is_string()) {
                             throw ChatError(
@@ -1207,6 +1213,7 @@ ChatFormat::GrammarSpec ChatFormat::grammar_spec() const {
     spec.tool_close = data_->tool_close_tag();
     spec.tag_tools = data_->dialect.tag_tools;
     spec.tool_framing = data_->effective_tool_framing();
+    spec.call_id_style = data_->dialect.call_id_style;
     if (data_->tool_args_id >= 0) spec.tool_args_sep_token = data_->tool_args_id;
     if (data_->tool_call_id_id >= 0) spec.tool_call_id_sep_token = data_->tool_call_id_id;
     switch (data_->framing()) {
@@ -1244,10 +1251,8 @@ ChatFormat::GrammarSpec ChatFormat::grammar_spec() const {
             spec.thinking_channel_alt = data_->dialect.thinking_channel_alt;
             spec.text_channel = data_->dialect.text_channel;
             spec.allow_bare_recipient_switch = data_->dialect.allow_bare_recipient_switch;
-            spec.call_id_style = data_->dialect.call_id_style;
             return spec;
     }
-    spec.call_id_style = data_->dialect.call_id_style;
     return spec;
 }
 

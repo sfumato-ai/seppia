@@ -195,7 +195,6 @@ ChatRequest parse_completions_request(const Json& body, const text::ChatFormat& 
 Json legacy_completion_json(std::string_view id, int64_t created, std::string_view model_id,
                             std::string_view text, const std::optional<std::string>& finish_reason,
                             int prompt_tokens, int completion_tokens, int cached_tokens,
-                            const std::optional<GenerateStats>& /*timings*/,
                             const std::vector<TokenLogprob>* logprobs,
                             const text::Tokenizer* tok, std::size_t text_offset_base) {
     return Json{
@@ -216,7 +215,7 @@ Json legacy_completion_json(std::string_view id, int64_t created, std::string_vi
 
 Json legacy_chunk_json(std::string_view id, int64_t created, std::string_view model_id,
                        std::string_view text, const std::optional<std::string>& finish_reason,
-                       bool include_usage, const std::optional<GenerateStats>& /*timings*/,
+                       bool include_usage,
                        const std::vector<TokenLogprob>* logprobs, const text::Tokenizer* tok,
                        std::size_t text_offset_base) {
     Json out{
@@ -237,8 +236,7 @@ Json legacy_chunk_json(std::string_view id, int64_t created, std::string_view mo
 }
 
 Json legacy_usage_chunk_json(std::string_view id, int64_t created, std::string_view model_id,
-                             int prompt_tokens, int completion_tokens, int cached_tokens,
-                             const std::optional<GenerateStats>& /*timings*/) {
+                             int prompt_tokens, int completion_tokens, int cached_tokens) {
     return Json{
         {"id", id},
         {"object", "text_completion"},

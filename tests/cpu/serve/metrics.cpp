@@ -924,7 +924,7 @@ void test_f4e_prometheus_contiguity_escaping_and_auth() {
     serve::Metrics m;
     m.register_model("alpha");
     m.register_model("beta");
-    m.record_tokens("alpha", 100, 40, 20, ReuseMode::extend, tier::Location::gpu_vram);
+    m.record_tokens("alpha", 100, 40, 20, ReuseMode::extend, tier::Location::host_ram);
     m.record_tokens("beta", 200, 50, 30, ReuseMode::checkpoint, tier::Location::host_ram);
     m.record_spec("alpha", 16, 12, 3.25);
     m.record_spec("beta", 8, 6, std::numeric_limits<double>::quiet_NaN());

@@ -30,6 +30,7 @@
 #include "text/jinja.h"
 #include "text/pyjson.h"
 #include "text/tokenizer.h"
+#include "text/unicode.h"
 
 #include <nlohmann/json.hpp>
 
@@ -861,49 +862,86 @@ void test_f4e_json_checked_jinja_pyjson_tokenizer_and_zdr_cache() {
 
     {
         test::TempDir tmp("seppia_tok_sparse");
+        const nlohmann::json pre_tok = {
+            {"type", "Sequence"},
+            {"pretokenizers",
+             nlohmann::json::array({
+                 {{"type", "Split"},
+                  {"pattern",
+                   {{"Regex",
+                     "(?i:'s|'t|'re|'ve|'m|'ll|'d)"
+                     "|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*"
+                     "|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}}},
+                  {"behavior", "Isolated"},
+                  {"invert", false}},
+                 {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}},
+             })},
+        };
+        auto make_byte_vocab = []() {
+            nlohmann::json v = nlohmann::json::object();
+            std::int32_t next = 256;
+            for (int b = 0; b < 256; ++b) {
+                const bool vis =
+                    (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+                v[text::unicode::codepoint_to_utf8(vis ? b : next++)] = b;
+            }
+            return v;
+        };
+        nlohmann::json sparse_vocab = make_byte_vocab();
+        sparse_vocab["sparse_huge"] = 3000000;
         const nlohmann::json sparse = {
             {"version", "1.0"},
+            {"pre_tokenizer", pre_tok},
+            {"decoder", {{"type", "ByteLevel"}}},
             {"model",
              {{"type", "BPE"},
-              {"vocab", {{"a", 0}, {"sparse_huge", 3000000}}},
+              {"vocab", std::move(sparse_vocab)},
               {"merges", nlohmann::json::array()}}},
             {"added_tokens", nlohmann::json::array()},
         };
         {
-            std::ofstream f(tmp.path / "tokenizer.json", std::ios::binary | std::ios::trunc);
+            std::ofstream f(tmp.path() / "tokenizer.json", std::ios::binary | std::ios::trunc);
             f << sparse.dump();
         }
-        SEPPIA_TEST_THROWS((void)text::Tokenizer::from_dir(tmp.path), std::exception);
+        SEPPIA_TEST_THROWS((void)text::Tokenizer::load(tmp.path()), std::exception);
 
+        nlohmann::json empty_vocab = make_byte_vocab();
+        empty_vocab[""] = 256;
         const nlohmann::json empty_tok = {
             {"version", "1.0"},
+            {"pre_tokenizer", pre_tok},
+            {"decoder", {{"type", "ByteLevel"}}},
             {"model",
              {{"type", "BPE"},
-              {"vocab", {{"", 0}, {"a", 1}}},
+              {"vocab", std::move(empty_vocab)},
               {"merges", nlohmann::json::array()}}},
             {"added_tokens", nlohmann::json::array()},
         };
         {
-            std::ofstream f(tmp.path / "tokenizer.json", std::ios::binary | std::ios::trunc);
+            std::ofstream f(tmp.path() / "tokenizer.json", std::ios::binary | std::ios::trunc);
             f << empty_tok.dump();
         }
-        SEPPIA_TEST_THROWS((void)text::Tokenizer::from_dir(tmp.path), std::exception);
+        SEPPIA_TEST_THROWS((void)text::Tokenizer::load(tmp.path()), std::exception);
 
+        nlohmann::json overlap_vocab = make_byte_vocab();
+        overlap_vocab["<eos>"] = 256;
         const nlohmann::json overlap_ok = {
             {"version", "1.0"},
+            {"pre_tokenizer", pre_tok},
+            {"decoder", {{"type", "ByteLevel"}}},
             {"model",
              {{"type", "BPE"},
-              {"vocab", {{"a", 0}, {"<eos>", 1}}},
+              {"vocab", std::move(overlap_vocab)},
               {"merges", nlohmann::json::array()}}},
             {"added_tokens",
-             nlohmann::json::array({{{"id", 1}, {"content", "<eos>"}, {"special", true}}})},
+             nlohmann::json::array({{{"id", 256}, {"content", "<eos>"}, {"special", true}}})},
         };
         {
-            std::ofstream f(tmp.path / "tokenizer.json", std::ios::binary | std::ios::trunc);
+            std::ofstream f(tmp.path() / "tokenizer.json", std::ios::binary | std::ios::trunc);
             f << overlap_ok.dump();
         }
-        const text::Tokenizer tok = text::Tokenizer::from_dir(tmp.path);
-        SEPPIA_TEST_EQ(tok.vocab_size(), std::size_t{2});
+        const text::Tokenizer tok = text::Tokenizer::load(tmp.path());
+        SEPPIA_TEST_EQ(tok.vocab_size(), std::size_t{257});
     }
 
     {
@@ -918,7 +956,7 @@ void test_f4e_json_checked_jinja_pyjson_tokenizer_and_zdr_cache() {
             {{"role", "user"}, {"content", "next"}},
         });
         text::ChatOptions co{};
-        co.preserve_thinking = true;
+        co.template_kwargs = OrderedJson{{"preserve_thinking", true}};
         co.tenant_ns = 101;
         const auto r_arr = qfmt.render(arr_reason_msgs, OrderedJson::array(), co);
         SEPPIA_TEST_CHECK(r_arr.text.find("step one") != std::string::npos);

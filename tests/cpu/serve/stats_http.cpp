@@ -242,16 +242,15 @@ void test_http_endpoints_and_completions() {
         bool saw_done = false;
         bool saw_usage = false;
         int usage_ct = 0;
-        int last_xt = 0;
-        int x_chunks = 0;
+        int delta_chunks = 0;
         std::string reasoning;
         std::string content;
         std::string finish;
         for (const Json& chunk : parse_openai_sse_chunks(res.body, saw_done)) {
+            SEPPIA_TEST_CHECK(!chunk.contains("x_completion_tokens"));
             if (chunk.contains("usage") && !chunk["usage"].is_null()) {
                 saw_usage = true;
                 usage_ct = chunk["usage"].at("completion_tokens").get<int>();
-                SEPPIA_TEST_CHECK(!chunk.contains("x_completion_tokens"));
             }
             if (chunk.at("choices").empty()) continue;
             const Json& c0 = chunk.at("choices")[0];
@@ -263,20 +262,12 @@ void test_http_endpoints_and_completions() {
                                !d["content"].get_ref<const std::string&>().empty();
             if (has_r) reasoning += d["reasoning_content"].get<std::string>();
             if (has_c) content += d["content"].get<std::string>();
-            if (chunk.contains("x_completion_tokens")) {
-                SEPPIA_TEST_CHECK(chunk.contains("usage") && chunk["usage"].is_null());
-                const int xt = chunk.at("x_completion_tokens").get<int>();
-                SEPPIA_TEST_CHECK(xt > 0 && xt >= last_xt);
-                last_xt = xt;
-            }
             if (has_r || has_c) {
-                SEPPIA_TEST_CHECK(chunk.contains("usage") && chunk["usage"].is_null() &&
-                                  chunk.contains("x_completion_tokens"));
-                ++x_chunks;
+                SEPPIA_TEST_CHECK(chunk.contains("usage") && chunk["usage"].is_null());
+                ++delta_chunks;
             }
         }
-        SEPPIA_TEST_CHECK(saw_done && saw_usage && x_chunks > 0 && last_xt > x_chunks);
-        SEPPIA_TEST_EQ(last_xt, usage_ct);
+        SEPPIA_TEST_CHECK(saw_done && saw_usage && delta_chunks > 0 && usage_ct > 0);
         SEPPIA_TEST_EQ(reasoning, "step 1");
         SEPPIA_TEST_EQ(content, "Hello from seppia!");
         SEPPIA_TEST_EQ(finish, "stop");
@@ -1659,7 +1650,7 @@ void test_serve_stats_live_elastic_vmm_tsan() {
                 httplib::Client cli("127.0.0.1", server.port());
                 cli.set_read_timeout(5, 0);
                 gate.arrive_and_wait();
-                while (!stop_readers.load(std::memory_order_acquire)) {
+                do {
                     if (t % 2 == 0) {
                         const auto res = cli.Get("/v1/stats");
                         if (!res || res->status != 200) {
@@ -1682,7 +1673,7 @@ void test_serve_stats_live_elastic_vmm_tsan() {
                             good_reads.fetch_add(1, std::memory_order_relaxed);
                         }
                     }
-                }
+                } while (!stop_readers.load(std::memory_order_acquire));
             } catch (...) {
                 reader_errors[static_cast<std::size_t>(t)] = std::current_exception();
             }

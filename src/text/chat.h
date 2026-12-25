@@ -48,7 +48,6 @@ enum class ToolFraming : uint8_t {
 enum class CallIdStyle : uint8_t {
     call_hex24 = 0,
     alnum9 = 1,
-    toolu_hex24 = 2,
 };
 
 struct TagToolSpec {
@@ -154,7 +153,6 @@ struct StreamOptions {
     bool parse_tool_calls = true;
     bool raw_passthrough = false;
     nlohmann::ordered_json tools;
-    std::optional<CallIdStyle> call_id_style;
 };
 
 struct RenderedPrompt {

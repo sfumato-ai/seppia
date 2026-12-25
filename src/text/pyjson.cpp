@@ -19,7 +19,47 @@ namespace uni = unicode;
 
 constexpr char k_hex[] = "0123456789abcdef";
 constexpr int k_max_json_depth = 900;
+constexpr int k_max_dump_depth = 64;
 constexpr std::size_t k_max_dump_bytes = 16u * 1024u * 1024u;
+
+double out_of_range_decimal(std::string_view num, bool negative) noexcept {
+    std::size_t i = 0;
+    if (i < num.size() && (num[i] == '+' || num[i] == '-')) ++i;
+    std::size_t dot = std::string_view::npos;
+    std::size_t first_nz = std::string_view::npos;
+    std::size_t exp_pos = std::string_view::npos;
+    for (; i < num.size(); ++i) {
+        const char c = num[i];
+        if (c == 'e' || c == 'E') {
+            exp_pos = i;
+            break;
+        }
+        if (c == '.') {
+            dot = i;
+        } else if (c >= '1' && c <= '9' && first_nz == std::string_view::npos) {
+            first_nz = i;
+        }
+    }
+    if (first_nz == std::string_view::npos) return negative ? -0.0 : 0.0;
+    const std::size_t mant_end = exp_pos == std::string_view::npos ? num.size() : exp_pos;
+    const std::size_t ref_dot = dot == std::string_view::npos ? mant_end : dot;
+    const std::int64_t mant_exp = first_nz < ref_dot
+                                      ? static_cast<std::int64_t>(ref_dot - first_nz) - 1
+                                      : -static_cast<std::int64_t>(first_nz - ref_dot);
+    std::int64_t exp_val = 0;
+    if (exp_pos != std::string_view::npos) {
+        std::size_t j = exp_pos + 1;
+        bool exp_neg = false;
+        if (j < num.size() && (num[j] == '+' || num[j] == '-')) exp_neg = num[j++] == '-';
+        for (; j < num.size() && num[j] >= '0' && num[j] <= '9'; ++j) {
+            if (exp_val < 1'000'000) exp_val = exp_val * 10 + (num[j] - '0');
+        }
+        if (exp_neg) exp_val = -exp_val;
+    }
+    if (mant_exp + exp_val < 0) return negative ? -0.0 : 0.0;
+    return negative ? -std::numeric_limits<double>::infinity()
+                    : std::numeric_limits<double>::infinity();
+}
 
 class Scanner {
   public:
@@ -280,8 +320,7 @@ class Scanner {
         double dv = 0.0;
         const auto [p, ec] = std::from_chars(num.data(), num.data() + num.size(), dv);
         if (ec == std::errc::result_out_of_range) {
-            dv = (!num.empty() && num[0] == '-') ? -std::numeric_limits<double>::infinity()
-                                                 : std::numeric_limits<double>::infinity();
+            dv = out_of_range_decimal(num, !num.empty() && num[0] == '-');
         } else if (ec != std::errc{} || p != num.data() + num.size()) {
             fail("Invalid number", start);
         }
@@ -303,7 +342,7 @@ void dump_string(std::string& out, std::string_view s) {
 }
 
 void dump_value(std::string& out, const Json& v, bool strict_json, int depth) {
-    if (depth > k_max_json_depth) {
+    if (depth > k_max_dump_depth) {
         throw JsonDecodeError("maximum recursion depth exceeded while encoding JSON");
     }
     if (out.size() > k_max_dump_bytes) {
@@ -626,8 +665,7 @@ std::optional<double> parse_float(std::string_view text) {
     double parsed = 0.0;
     const auto [ptr, ec] = std::from_chars(num_start, t.data() + t.size(), parsed);
     if (ec == std::errc::result_out_of_range) {
-        return negative ? -std::numeric_limits<double>::infinity()
-                        : std::numeric_limits<double>::infinity();
+        return out_of_range_decimal(t, negative);
     }
     if (ec != std::errc{} || ptr != t.data() + t.size()) return std::nullopt;
     return parsed;

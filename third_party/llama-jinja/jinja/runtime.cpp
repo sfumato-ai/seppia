@@ -167,14 +167,24 @@ value binary_expression::execute_impl(context& ctx) {
                 }
                 return mk_val<value_int>(ai - bi);
             } else if (op.value == "*") {
-                const double prod = static_cast<double>(ai) * static_cast<double>(bi);
-                if (prod < k_int64_min_double || prod >= k_int64_max_excl_double) {
-                    return mk_val<value_float>(prod);
+                constexpr int64_t k_max = std::numeric_limits<int64_t>::max();
+                constexpr int64_t k_min = std::numeric_limits<int64_t>::min();
+                bool overflows = false;
+                if (ai > 0) {
+                    if (bi > 0) {
+                        overflows = ai > k_max / bi;
+                    } else if (bi < 0) {
+                        overflows = bi < k_min / ai;
+                    }
+                } else if (ai < 0) {
+                    if (bi > 0) {
+                        overflows = ai < k_min / bi;
+                    } else if (bi < 0) {
+                        overflows = ai < k_max / bi;
+                    }
                 }
-                if (ai != 0 && bi != 0 &&
-                    ((ai == std::numeric_limits<int64_t>::min() && bi == -1) ||
-                     (bi == std::numeric_limits<int64_t>::min() && ai == -1))) {
-                    return mk_val<value_float>(prod);
+                if (overflows) {
+                    return mk_val<value_float>(static_cast<double>(ai) * static_cast<double>(bi));
                 }
                 return mk_val<value_int>(ai * bi);
             } else if (op.value == "/") {

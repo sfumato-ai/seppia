@@ -2196,6 +2196,7 @@ void test_issue547_recipient_header_constrained_tool_choice() {
 }
 
 void test_f4e_grammar_eos_backtick_ws_single_call_and_muse_guard() {
+    using Json = nlohmann::ordered_json;
     const Json tools = Json::parse(R"([
         {"type":"function","function":{
             "name":"get_weather",
@@ -2259,11 +2260,18 @@ void test_f4e_grammar_eos_backtick_ws_single_call_and_muse_guard() {
         const Tokenizer& tok = mfmt.tokenizer();
         GrammarEngine engine(mfmt);
         const int32_t eom_id = *tok.token_id("<|eom|>");
+        const int32_t msg_id = *tok.token_id("<|message|>");
         auto c = engine.wrap_thinking_guard(
             ThinkingGuardOptions{.budget_tokens = 3, .loop_ngram_tokens = 0, .max_new_tokens = 64},
             {}, nullptr);
         SEPPIA_TEST_CHECK(c != nullptr);
-        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, " to=self<|message|>"));
+        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, " to=self"));
+        const int before_sep = c->checkpoint();
+        SEPPIA_TEST_CHECK(c->try_accept(msg_id));
+        SEPPIA_TEST_EQ(c->remaining_before_forced_close(), 3);
+        c->rollback_to(before_sep);
+        SEPPIA_TEST_EQ(c->remaining_before_forced_close(), -1);
+        SEPPIA_TEST_CHECK(c->try_accept(msg_id));
         const int mark = c->checkpoint();
         SEPPIA_TEST_EQ(c->remaining_before_forced_close(), 3);
         const std::vector<int32_t> step_toks = tok.encode("alpha beta gamma", false);
@@ -2273,9 +2281,27 @@ void test_f4e_grammar_eos_backtick_ws_single_call_and_muse_guard() {
         SEPPIA_TEST_CHECK(c->try_accept(step_toks[2]));
         SEPPIA_TEST_CHECK(c->is_active());
         const auto forced = c->pending_forced_tokens();
-        SEPPIA_TEST_CHECK(!forced.empty() && forced.back() == eom_id);
+        SEPPIA_TEST_CHECK(!forced.empty() && forced.front() == eom_id);
         c->rollback_to(mark);
         SEPPIA_TEST_EQ(c->remaining_before_forced_close(), 3);
+
+        auto tight = engine.wrap_thinking_guard(
+            ThinkingGuardOptions{
+                .budget_tokens = 2,
+                .loop_ngram_tokens = 0,
+                .max_new_tokens = 8,
+                .close_note = "budget reached, please wrap up now and answer",
+            },
+            {}, nullptr);
+        SEPPIA_TEST_CHECK(tight != nullptr);
+        SEPPIA_TEST_CHECK(accept_sequence(*tight, tok, " to=self<|message|>"));
+        SEPPIA_TEST_CHECK(tight->try_accept(step_toks[0]));
+        SEPPIA_TEST_CHECK(tight->try_accept(step_toks[1]));
+        const auto tight_forced = tight->pending_forced_tokens();
+        SEPPIA_TEST_CHECK(!tight_forced.empty() && tight_forced.front() == eom_id);
+
+        const ChatFormat nfmt = seppia::test::make_nemochonk_chat_format();
+        SEPPIA_TEST_CHECK(nfmt.grammar_spec().call_id_style == CallIdStyle::alnum9);
     }
 
     {

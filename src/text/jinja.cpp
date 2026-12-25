@@ -61,12 +61,18 @@ struct JinjaTemplate::Impl {
 };
 
 JinjaTemplate::JinjaTemplate(const std::string& source) {
-    auto impl = std::make_shared<Impl>();
-    auto tokens = jinja::lexer().tokenize(source);
-    impl->source = std::move(tokens.source);
-    tokens.source = impl->source;
-    impl->program = jinja::parse_from_tokens(tokens);
-    impl_ = std::move(impl);
+    try {
+        auto impl = std::make_shared<Impl>();
+        auto tokens = jinja::lexer().tokenize(source);
+        impl->source = std::move(tokens.source);
+        tokens.source = impl->source;
+        impl->program = jinja::parse_from_tokens(tokens);
+        impl_ = std::move(impl);
+    } catch (const TemplateError&) {
+        throw;
+    } catch (const std::exception& error) {
+        throw TemplateError(error.what());
+    }
 }
 
 RenderedParts JinjaTemplate::render_parts(const nlohmann::ordered_json& input) const {

@@ -98,8 +98,10 @@ struct GridSpec {
             }
             if (int64_t{rows} * cols > cap) {
                 if (cols >= rows) {
+                    rows = std::min(rows, static_cast<int>(cap));
                     cols = std::max(1, static_cast<int>(cap / rows));
                 } else {
+                    cols = std::min(cols, static_cast<int>(cap));
                     rows = std::max(1, static_cast<int>(cap / cols));
                 }
             }

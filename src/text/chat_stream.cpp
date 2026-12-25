@@ -101,7 +101,7 @@ std::string random_call_id(CallIdStyle style) {
         return id;
     }
     static constexpr char k_hex[] = "0123456789abcdef";
-    std::string id = (style == CallIdStyle::toolu_hex24) ? "toolu_" : "call_";
+    std::string id = "call_";
     id.reserve(id.size() + 24u);
     for (int i = 0; i < 24; ++i) id.push_back(k_hex[rng() & 15u]);
     return id;
@@ -421,8 +421,7 @@ struct StreamDriver {
         : fmt(std::move(format_data)),
           new_id(options.id_factory
                      ? std::move(options.id_factory)
-                     : std::function<std::string()>([style = options.call_id_style.value_or(
-                                                         fmt->dialect.call_id_style)] {
+                     : std::function<std::string()>([style = fmt->dialect.call_id_style] {
                            return random_call_id(style);
                        })),
           tools(std::move(options.tools)),

@@ -37,8 +37,8 @@ void test_smart_resize() {
 
     auto narrow = k_spec;
     narrow.max_tokens = 32;
-    expect_grid(narrow, 28, 1024, {1, 34, 34});
-    SEPPIA_TEST_CHECK(fit(28, 1024, narrow) == std::pair{25, 910});
+    expect_grid(narrow, 28, 1024, {1, 32, 32});
+    SEPPIA_TEST_CHECK(fit(28, 1024, narrow) == std::pair{28, 1024});
     narrow.max_tokens = 4;
     narrow.min_pixels = 4 * 784;
     expect_grid(narrow, 42, 70, {2, 2, 4});

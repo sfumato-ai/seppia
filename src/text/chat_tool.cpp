@@ -530,8 +530,16 @@ StringSchemaKind param_string_kind(const Json& tools, std::string_view function,
     return classify_string_schema(*view.schema, view.root);
 }
 
-bool can_still_be_nullable_literal(std::string_view raw, bool unwrap_leading_nl) noexcept {
-    if (unwrap_leading_nl && raw.starts_with('\n')) raw.remove_prefix(1);
+bool starts_with_or_is_prefix_of_tag(std::string_view tail, const TagToolSpec& spec) noexcept {
+    for (const std::string_view tag : {spec.param_close, spec.invoke_close, spec.param_open}) {
+        if (tag.empty()) continue;
+        if (tail.starts_with(tag) || tag.starts_with(tail)) return true;
+    }
+    return false;
+}
+
+bool can_still_be_nullable_literal(std::string_view raw, const TagToolSpec& spec) noexcept {
+    if (spec.unwrap_param_newlines && raw.starts_with('\n')) raw.remove_prefix(1);
     while (!raw.empty() &&
            (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '\r' || raw.front() == '\n')) {
         raw.remove_prefix(1);
@@ -543,7 +551,13 @@ bool can_still_be_nullable_literal(std::string_view raw, bool unwrap_leading_nl)
         return k_null.starts_with(raw) || k_none.starts_with(raw);
     }
     if (raw.starts_with(k_null) || raw.starts_with(k_none)) {
-        return parse::trim_ascii(raw.substr(4)).empty();
+        std::string_view tail = raw.substr(4);
+        while (!tail.empty() &&
+               (tail.front() == ' ' || tail.front() == '\t' || tail.front() == '\r' ||
+                tail.front() == '\n')) {
+            tail.remove_prefix(1);
+        }
+        return tail.empty() || starts_with_or_is_prefix_of_tag(tail, spec);
     }
     return false;
 }
@@ -1271,7 +1285,7 @@ TagToolParser::CloseVerdict TagToolParser::classify_value_close(std::size_t pos,
 
 TagToolParser::StepOutcome TagToolParser::step_value(const ToolSink& sink, bool is_eof) {
     if (is_probing_nullable_string_ && !buf_.empty() &&
-        !can_still_be_nullable_literal(buf_, tag_spec_.unwrap_param_newlines)) {
+        !can_still_be_nullable_literal(buf_, tag_spec_)) {
         is_probing_nullable_string_ = false;
         if (active_call_index_.has_value()) begin_streaming_string(sink);
     }
@@ -1535,8 +1549,8 @@ bool TagToolParser::flush(const ToolSink& sink, bool is_truncated) {
     } else if (phase_ == Phase::invoke) {
         if (!is_truncated) {
             hit_limit = close_invoke(sink);
-        } else if (active_call_index_.has_value()) {
-            sink.append_args(*active_call_index_, has_any_param_ ? "}" : "{}");
+        } else if (active_call_index_.has_value() && !has_any_param_ && uni::py_strip(buf_).empty()) {
+            sink.append_args(*active_call_index_, "{}");
             active_call_index_.reset();
         }
     } else if (phase_ == Phase::raw) {

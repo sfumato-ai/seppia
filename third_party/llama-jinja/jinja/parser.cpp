@@ -580,29 +580,30 @@ private:
         size_t start_pos = current;
         auto t           = next();
         switch (t.t) {
-        case token::numeric_literal:
+        case token::numeric_literal: {
+            const char* first = t.value.data();
+            const char* last = first + t.value.size();
+            if (first < last && *first == '+') ++first;
             if (t.value.find('.') != std::string::npos ||
                 t.value.find('e') != std::string::npos ||
                 t.value.find('E') != std::string::npos) {
                 double val = 0.0;
-                const auto [ptr, ec] =
-                    std::from_chars(t.value.data(), t.value.data() + t.value.size(), val);
-                if (ec != std::errc{} || ptr != t.value.data() + t.value.size() ||
-                    !std::isfinite(val)) {
+                const auto [ptr, ec] = std::from_chars(first, last, val);
+                if (ec != std::errc{} || ptr != last || !std::isfinite(val)) {
                     throw parser_exception("Parser Error: invalid float literal: " + t.value,
                                            source, t.pos);
                 }
                 return mk_stmt<float_literal>(start_pos, val);
             } else {
                 int64_t val = 0;
-                const auto [ptr, ec] =
-                    std::from_chars(t.value.data(), t.value.data() + t.value.size(), val, 10);
-                if (ec != std::errc{} || ptr != t.value.data() + t.value.size()) {
+                const auto [ptr, ec] = std::from_chars(first, last, val, 10);
+                if (ec != std::errc{} || ptr != last) {
                     throw parser_exception("Parser Error: integer literal out of range: " + t.value,
                                            source, t.pos);
                 }
                 return mk_stmt<integer_literal>(start_pos, val);
             }
+        }
         case token::string_literal: {
             std::string val = t.value;
             while (is(token::string_literal)) { val += next().value; }

@@ -545,7 +545,8 @@ Json ChatService::live_stats_json() const {
 
 void ChatService::handle_count_tokens(
     HttpRequest req, AsyncResponseHandle handle,
-    std::vector<std::pair<std::string, std::string>> base_headers) {
+    std::vector<std::pair<std::string, std::string>> base_headers,
+    std::string_view presented_api_key) {
     Json body;
     std::string parse_err;
     if (!parse_json_object(req.body, false, zdr_, body, parse_err)) {
@@ -599,10 +600,12 @@ void ChatService::handle_count_tokens(
 
     if (handle.is_closed()) return;
 
+    const tier::TenantKey tenant = derive_tenant_key(req.header("X-Seppia-Cache-Namespace"),
+                                                     presented_api_key, cache_isolation_);
     auto active_guard = std::make_shared<ActiveGuard>(this);
     auto run = [this, chat_body = std::move(chat_body), target_model = std::move(target_model),
                 handle = std::move(handle), base_headers = std::move(base_headers),
-                active_guard = std::move(active_guard)]() mutable {
+                tenant_ns = tenant.ns, active_guard = std::move(active_guard)]() mutable {
         if (handle.is_closed()) return;
         auto cancel_reason = attach_disconnect_cancel(handle);
         auto acq = router_.acquire(target_model, CancelToken{cancel_reason.get()});
@@ -625,6 +628,7 @@ void ChatService::handle_count_tokens(
                 .default_effort = default_effort_,
                 .cancel = CancelToken{cancel_reason.get()},
                 .image_cache = zdr_ ? nullptr : &image_cache_,
+                .tenant_ns = tenant_ns,
             };
             const ChatRequest parsed = parse_request(
                 chat_body, acq.lease->fmt, acq.lease->max_model_len, acq.lease->sampling_defaults,
@@ -759,8 +763,8 @@ void ChatService::handle_protocol(HttpRequest req, AsyncResponseHandle handle, A
 
 bool ChatService::parse_protocol_request(
     const ModelLease& lease, ApiProtocol protocol, const Json& body, CancelToken cancel,
-    AsyncResponseHandle& handle, std::vector<std::pair<std::string, std::string>>& base_headers,
-    ChatRequest& parsed) {
+    uint64_t tenant_ns, AsyncResponseHandle& handle,
+    std::vector<std::pair<std::string, std::string>>& base_headers, ChatRequest& parsed) {
     try {
         if (protocol == ApiProtocol::legacy_completions) {
             parsed = parse_completions_request(body, lease->fmt, lease->max_model_len,
@@ -782,10 +786,12 @@ bool ChatService::parse_protocol_request(
         const ParseOptions opts{
             .structured_outputs = structured_outputs_,
             .check_room = true,
-            .cache_plan = cache_plan.count > 0 ? &cache_plan : nullptr,
+            .cache_plan =
+                (cache_plan.count > 0 || cache_plan.has_tools_breakpoint) ? &cache_plan : nullptr,
             .default_effort = default_effort_,
             .cancel = cancel,
             .image_cache = zdr_ ? nullptr : &image_cache_,
+            .tenant_ns = tenant_ns,
         };
         parsed = parse_request(chat_body, lease->fmt, lease->max_model_len, lease->sampling_defaults,
                                img_opts, opts);
@@ -880,7 +886,8 @@ void ChatService::execute_protocol(HttpRequest req, AsyncResponseHandle handle,
     const tier::TenantKey tenant = derive_tenant_key(req.header("X-Seppia-Cache-Namespace"),
                                                      presented_api_key, cache_isolation_);
     ChatRequest parsed;
-    if (!parse_protocol_request(acq.lease, protocol, body, cancel, handle, base_headers, parsed)) {
+    if (!parse_protocol_request(acq.lease, protocol, body, cancel, tenant.ns, handle, base_headers,
+                                parsed)) {
         return;
     }
     if (handle.is_closed()) return;
@@ -1043,7 +1050,7 @@ struct ChatService::JobSession {
             }
             const int created = has_explicit_cache_control ? stats.cache_created_tokens : 0;
             writer->finish(parser.finish_reason(), parser.stop_sequence(), out_tok,
-                           stats.reused_tokens, parser.reasoning_tokens(), stats, created);
+                           stats.reused_tokens, parser.reasoning_tokens(), created);
         }
         sink.target = nullptr;
         return false;
@@ -1157,7 +1164,7 @@ struct ChatService::JobSession {
                             const Json body_json = protocol_completion_json(
                                 protocol, job->id, static_cast<int64_t>(std::time(nullptr)),
                                 model_id, result, input_tokens, out_tok, stats->reused_tokens,
-                                *stats, want_logprobs ? &lp_rows : nullptr,
+                                want_logprobs ? &lp_rows : nullptr,
                                 &keepalive->lease->fmt.tokenizer(), created_tok, echo_prefix,
                                 suffix);
                             response_to_send =

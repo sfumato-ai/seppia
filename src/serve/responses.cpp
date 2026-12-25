@@ -205,7 +205,7 @@ class ResponsesSseWriter final : public SseWriter {
 
     void finish(const std::optional<std::string>& finish_reason,
                 const std::optional<std::string>&, int output_tokens, int cached_tokens,
-                int reasoning_tokens, const std::optional<GenerateStats>&, int) override {
+                int reasoning_tokens, int) override {
         const bool is_incomplete = finish_reason.has_value() && *finish_reason == "length";
         if (item_ == Item::none && completed_output_.empty()) {
             ++output_index_;
@@ -396,7 +396,10 @@ Json responses_to_chat_body(const Json& body) {
         if (!meta->is_object()) throw BadRequest("'metadata' must be an object", "metadata");
     }
     if (const auto tier = body.find("service_tier"); tier != body.end() && !tier->is_null()) {
-        if (!tier->is_string()) throw BadRequest("'service_tier' must be a string", "service_tier");
+        validate_service_tier(*tier);
+    }
+    if (const auto pck = body.find("prompt_cache_key"); pck != body.end() && !pck->is_null()) {
+        validate_prompt_cache_key(*pck);
     }
     if (const auto user = body.find("user"); user != body.end() && !user->is_null()) {
         if (!user->is_string()) throw BadRequest("'user' must be a string", "user");

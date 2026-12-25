@@ -416,14 +416,10 @@ void reject_unsupported_fields(const Json& body) {
         if (!m->is_string()) throw BadRequest("'model' must be a string", "model");
     }
     if (const Json* pck = find_non_null(body, "prompt_cache_key")) {
-        if (!pck->is_string()) {
-            throw BadRequest("'prompt_cache_key' must be a string", "prompt_cache_key");
-        }
+        validate_prompt_cache_key(*pck);
     }
     if (const Json* st = find_non_null(body, "service_tier")) {
-        if (!st->is_string()) {
-            throw BadRequest("'service_tier' must be a string", "service_tier");
-        }
+        validate_service_tier(*st);
     }
     for (const char* k : {"audio", "prediction", "web_search_options"}) {
         if (find_non_null(body, k) != nullptr) {
@@ -574,6 +570,25 @@ text::ToolChoice parse_tool_choice(const Json& body, const Json* tools_ptr,
 }
 
 }  // namespace
+
+void validate_service_tier(const Json& value) {
+    if (!value.is_string()) {
+        throw BadRequest("'service_tier' must be a string", "service_tier");
+    }
+    const std::string& sv = value.get_ref<const std::string&>();
+    if (sv != "auto" && sv != "default" && sv != "flex" && sv != "scale" && sv != "priority") {
+        throw BadRequest("unsupported 'service_tier': " + sv, "service_tier");
+    }
+}
+
+void validate_prompt_cache_key(const Json& value) {
+    if (!value.is_string()) {
+        throw BadRequest("'prompt_cache_key' must be a string", "prompt_cache_key");
+    }
+    if (value.get_ref<const std::string&>().size() > 256u) {
+        throw BadRequest("'prompt_cache_key' must be at most 256 characters", "prompt_cache_key");
+    }
+}
 
 const Json* find_non_null(const Json& body, const char* key) {
     const auto it = body.find(key);
@@ -928,12 +943,6 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     text::RenderedPrompt rendered = fmt.render(*render_messages, tools_ref, chat_opts);
     ChatRequest req;
     req.cache_prompt = cache_prompt_req;
-    if (const Json* pck = find_non_null(body, "prompt_cache_key")) {
-        req.prompt_cache_key = pck->get<std::string>();
-    }
-    if (const Json* st = find_non_null(body, "service_tier")) {
-        req.service_tier = st->get<std::string>();
-    }
     std::vector<ExpandedImageSpan> image_spans;
     const int32_t placeholder_id = fmt.image_placeholder_id();
     if (!image_parts.empty()) {
@@ -1225,8 +1234,6 @@ Json logprobs_json(const std::vector<TokenLogprob>* rows, const text::Tokenizer*
 
 Json chunk_json(std::string_view id, int64_t created, std::string_view model_id, Json delta,
                 const std::optional<std::string>& finish_reason, bool include_usage,
-                std::optional<int> /*completion_tokens*/,
-                const std::optional<GenerateStats>& /*timings*/,
                 const std::vector<TokenLogprob>* logprobs, const text::Tokenizer* tok) {
     Json c{{"id", id},
            {"object", "chat.completion.chunk"},
@@ -1244,7 +1251,7 @@ Json chunk_json(std::string_view id, int64_t created, std::string_view model_id,
 
 Json usage_chunk_json(std::string_view id, int64_t created, std::string_view model_id,
                       int prompt_tokens, int completion_tokens, int cached_tokens,
-                      int reasoning_tokens, const std::optional<GenerateStats>& /*timings*/) {
+                      int reasoning_tokens) {
     return Json{{"id", id},
                 {"object", "chat.completion.chunk"},
                 {"created", created},
@@ -1257,8 +1264,8 @@ Json usage_chunk_json(std::string_view id, int64_t created, std::string_view mod
 
 Json completion_json(std::string_view id, int64_t created, std::string_view model_id,
                      const text::Completion& result, int prompt_tokens, int completion_tokens,
-                     int cached_tokens, const std::optional<GenerateStats>& /*timings*/,
-                     const std::vector<TokenLogprob>* logprobs, const text::Tokenizer* tok) {
+                     int cached_tokens, const std::vector<TokenLogprob>* logprobs,
+                     const text::Tokenizer* tok) {
     Json message{{"role", "assistant"},
                  {"content", !result.content.empty() || result.tool_calls.empty() ? Json(result.content) : Json()},
                  {"refusal", nullptr}};

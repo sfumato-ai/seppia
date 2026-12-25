@@ -3789,7 +3789,7 @@ void test_f4e_agentic_protocols_prefix_splits_tenant_and_image_cache() {
 
     {
         const Json chunk = serve::chunk_json(
-            "cmpl_c", 1, "qwen4", Json{{"content", "hi"}}, std::nullopt, true, 5);
+            "cmpl_c", 1, "qwen4", Json{{"content", "hi"}}, std::nullopt, true);
         SEPPIA_TEST_CHECK(!chunk.contains("x_completion_tokens"));
         SEPPIA_TEST_CHECK(!chunk.contains("timings"));
 
@@ -3836,8 +3836,6 @@ void test_f4e_agentic_protocols_prefix_splits_tenant_and_image_cache() {
             {"messages", Json::array({{{"role", "user"}, {"content", "ping"}}})},
         };
         const serve::ChatRequest r = serve::parse_request(pck_req, qfmt, 4096);
-        SEPPIA_TEST_EQ(r.prompt_cache_key, std::string("tenant-session-42"));
-        SEPPIA_TEST_EQ(r.service_tier, std::string("priority"));
         SEPPIA_TEST_CHECK(r.tool_choice.enforce_single_call);
 
         Json bad_tier = pck_req;
@@ -3847,14 +3845,37 @@ void test_f4e_agentic_protocols_prefix_splits_tenant_and_image_cache() {
         Json long_pck = pck_req;
         long_pck["prompt_cache_key"] = std::string(300, 'a');
         SEPPIA_TEST_THROWS((void)serve::parse_request(long_pck, qfmt, 4096), serve::BadRequest);
+
+        const Json bad_anth_tier = {
+            {"model", "qwen4"},
+            {"max_tokens", 16},
+            {"service_tier", "bogus_tier"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+        };
+        SEPPIA_TEST_THROWS((void)serve::anthropic_to_chat_body(bad_anth_tier), serve::BadRequest);
+
+        const Json bad_resp_tier = {{"model", "qwen4"}, {"input", "hi"}, {"service_tier", "bogus"}};
+        SEPPIA_TEST_THROWS((void)serve::responses_to_chat_body(bad_resp_tier), serve::BadRequest);
+        const Json bad_resp_pck = {
+            {"model", "qwen4"}, {"input", "hi"}, {"prompt_cache_key", std::string(257, 'k')}};
+        SEPPIA_TEST_THROWS((void)serve::responses_to_chat_body(bad_resp_pck), serve::BadRequest);
+
+        text::Completion tool_with_stop{};
+        tool_with_stop.finish_reason = "tool_calls";
+        tool_with_stop.stop_sequence = "STOP";
+        tool_with_stop.tool_calls.push_back(
+            text::ToolCall{.id = "call_1", .name = "ping", .arguments = "{}"});
+        const Json amsg = serve::anthropic_message_json("a_sr", "qwen4", tool_with_stop, 10, 4);
+        SEPPIA_TEST_EQ(amsg.at("stop_reason").get<std::string>(), std::string("tool_use"));
+        SEPPIA_TEST_CHECK(amsg.at("stop_sequence").is_null());
     }
 
     {
         const std::string prefix(128, 'x');
-        const auto k1 = serve::derive_tenant_key(prefix + "-tenant-a", "", tier::CacheIsolation::header);
-        const auto k2 = serve::derive_tenant_key(prefix + "-tenant-b", "", tier::CacheIsolation::header);
-        SEPPIA_TEST_CHECK(k1.active && k2.active);
-        SEPPIA_TEST_CHECK(k1.id != k2.id);
+        const auto k1 = serve::derive_tenant_key(prefix + "-tenant-a", "", tier::CacheIsolation::tenant);
+        const auto k2 = serve::derive_tenant_key(prefix + "-tenant-b", "", tier::CacheIsolation::tenant);
+        SEPPIA_TEST_CHECK(k1.parkable && k2.parkable && k1.ns != 0 && k2.ns != 0);
+        SEPPIA_TEST_CHECK(k1.ns != k2.ns);
 
         serve::ImageCache cache(serve::ImageCacheConfig{.enabled = true, .max_entries = 16});
         const std::string uri = "data:image/png;base64," + std::string(k_tiny_png_b64);

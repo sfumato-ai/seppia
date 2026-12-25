@@ -302,8 +302,7 @@ class AnthropicSseWriter final : public SseWriter {
 
     void finish(const std::optional<std::string>& finish_reason,
                 const std::optional<std::string>& stop_sequence, int output_tokens,
-                int cached_tokens, int, const std::optional<GenerateStats>&,
-                int cache_created_tokens) override {
+                int cached_tokens, int, int cache_created_tokens) override {
         ensure_started(cached_tokens, cache_created_tokens);
         if (!emitted_any_block_) {
             ++block_index_;
@@ -318,13 +317,15 @@ class AnthropicSseWriter final : public SseWriter {
         close_block();
         const AnthropicInputUsage u =
             split_anthropic_input(prompt_tokens_, cached_tokens, cache_created_tokens);
+        const std::string sr = anthropic_stop_reason(finish_reason, stop_sequence.has_value());
         sink_.write(sse_event_frame(
             "message_delta",
             Json{{"type", "message_delta"},
                  {"delta",
-                  {{"stop_reason",
-                    anthropic_stop_reason(finish_reason, stop_sequence.has_value())},
-                   {"stop_sequence", stop_sequence ? Json(*stop_sequence) : Json(nullptr)}}},
+                  {{"stop_reason", sr},
+                   {"stop_sequence",
+                    (sr == "stop_sequence" && stop_sequence) ? Json(*stop_sequence)
+                                                             : Json(nullptr)}}},
                  {"usage",
                   {{"input_tokens", u.input_tokens},
                    {"output_tokens", output_tokens},
@@ -406,7 +407,7 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens,
         if (!meta->is_object()) throw BadRequest("'metadata' must be an object", "metadata");
     }
     if (const auto tier = body.find("service_tier"); tier != body.end() && !tier->is_null()) {
-        if (!tier->is_string()) throw BadRequest("'service_tier' must be a string", "service_tier");
+        validate_service_tier(*tier);
     }
 
     Json messages = Json::array();
@@ -641,15 +642,17 @@ Json anthropic_message_json(std::string_view id, std::string_view model_id,
 
     const AnthropicInputUsage u =
         split_anthropic_input(input_tokens, cached_tokens, cache_created_tokens);
+    const std::string sr =
+        anthropic_stop_reason(result.finish_reason, result.stop_sequence.has_value());
     return Json{{"id", std::string("msg_") + std::string(id)},
                 {"type", "message"},
                 {"role", "assistant"},
                 {"model", model_id},
                 {"content", std::move(content)},
-                {"stop_reason",
-                 anthropic_stop_reason(result.finish_reason, result.stop_sequence.has_value())},
+                {"stop_reason", sr},
                 {"stop_sequence",
-                 result.stop_sequence ? Json(*result.stop_sequence) : Json(nullptr)},
+                 (sr == "stop_sequence" && result.stop_sequence) ? Json(*result.stop_sequence)
+                                                                 : Json(nullptr)},
                 {"usage",
                  {{"input_tokens", u.input_tokens},
                   {"output_tokens", output_tokens},
