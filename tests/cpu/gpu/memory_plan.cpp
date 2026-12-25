@@ -4213,8 +4213,8 @@ void test_prepare_only_auto_expand_caps_verify_rows_for_moe_residency() {
 }
 
 void test_m2_per_format_kv_footprint_and_pruned_graphs() {
-    const std::array<gpu::DeviceSnapshot, 1> dev24{make_dev(0, 24 * k_gib, 22 * k_gib, 8, 9)};
-    const gpu::HostSnapshot host = make_host(64 * k_gib, 48 * k_gib, false);
+    const std::array<gpu::DeviceSnapshot, 1> dev24{make_dev(0, 24, 22, false, false, true)};
+    const gpu::HostSnapshot host = make_host(64, 48, false);
     gpu::ModelFootprint fp{};
     fp.static_dense_bytes = 6 * k_gib;
     fp.prefill = {256 * k_mib, 512 * k_mib};

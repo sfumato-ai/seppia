@@ -267,7 +267,7 @@ void DeepSeekRuntime::warm_batch_graphs(std::span<const int> slot_buckets,
     const bool decode = std::ranges::find(slot_buckets, 1) != slot_buckets.end();
     if (!decode && verify_row_buckets.empty()) return;
     ensure_state();
-    kernels::blas::prewarm(cfg_.device_id, stream_.get());
+    kernels::blas::prewarm(device_index_, stream_.get());
     if (!weights_->supports_in_graph_experts) {
         if (decode) prepare_batch(*this, {.slots = 1, .rows = 1, .allow_graph = false});
         return;
