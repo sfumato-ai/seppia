@@ -44,6 +44,7 @@ const text::ChatDialect& chat_dialect() noexcept {
                 .param_string_true_attr = {},
                 .param_string_false_attr = {},
                 .unwrap_param_newlines = false,
+                .collapse_repeated_invoke_name = true,
             },
         .tool_framing = text::ToolFraming::inline_xml,
         .tool_args_sep = {},

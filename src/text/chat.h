@@ -55,6 +55,7 @@ struct TagToolSpec {
     std::string_view param_string_true_attr;
     std::string_view param_string_false_attr;
     bool unwrap_param_newlines = true;
+    bool collapse_repeated_invoke_name = false;
 
     constexpr bool active() const noexcept {
         return !invoke_open.empty() && !invoke_name_close.empty() && !invoke_close.empty() &&

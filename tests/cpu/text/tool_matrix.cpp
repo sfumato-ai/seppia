@@ -1,5 +1,6 @@
 #include "inkling2_chat_fixture.h"
 #include "models/deepseek/prompt.h"
+#include "models/muse_glimmer/prompt.h"
 #include "models/nemochonk/prompt.h"
 #include "models/qwen35/prompt.h"
 #include "models/qwen4/prompt.h"
@@ -2922,6 +2923,174 @@ void test_wave_r5_coercion_and_parsers() {
     }
 }
 
+constexpr std::array<std::string_view, 5> k_muse_glimmer_wire_specials = {
+    "<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>",
+};
+
+OJson repeated_name_tools() {
+    return OJson::parse(R"([
+        {"type":"function","function":{"name":"Bash","parameters":{
+            "type":"object","properties":{"command":{"type":"string"}}}}},
+        {"type":"function","function":{"name":"Read","parameters":{
+            "type":"object","properties":{"file_path":{"type":"string"},"limit":{"type":"integer"}}}}}
+    ])");
+}
+
+std::vector<TokenPart> muse_glimmer_tool_turn(std::string_view recipient, std::string_view body) {
+    return {
+        {false, " to=self"},
+        {true, "<|message|>"},
+        {false, "Run Bash.Bash?"},
+        {true, "<|eom|>"},
+        {true, "<|start|>"},
+        {false, "assistant to=" + std::string(recipient)},
+        {true, "<|message|>"},
+        {false, std::string(body)},
+    };
+}
+
+ParsedPair parse_muse_glimmer(const std::vector<TokenPart>& parts, ChunkRegime regime,
+                              StreamOptions opts) {
+    const auto enc = make_chunked_encoding(k_muse_glimmer_wire_specials,
+                                           "{{ messages[0].content }}",
+                                           models::muse_glimmer::chat_dialect(),
+                                           split_parts(parts, regime, 911u));
+    return parse_both_modes(enc.fmt, enc.ids, {}, std::move(opts));
+}
+
+void test_repeated_invoke_names_across_chunking_and_call_shapes() {
+    constexpr std::array k_regimes = {
+        ChunkRegime::whole,   ChunkRegime::fixed_1, ChunkRegime::fixed_2,
+        ChunkRegime::fixed_3, ChunkRegime::fixed_5, ChunkRegime::fixed_7,
+        ChunkRegime::fixed_13, ChunkRegime::seeded_random,
+    };
+    constexpr std::string_view k_literal =
+        "echo '<atem:invoke name=\"Bash.Bash\"></atem:invoke>' Bash.Bash";
+    std::vector<TokenPart> parallel_turn = muse_glimmer_tool_turn(
+        "Bash", "<atem:function_calls>\n<atem:invoke name=\"Bash.Bash\">\n"
+                "<atem:parameter name=\"command\">" + std::string(k_literal) +
+                    "</atem:parameter>\n</atem:invoke>\n"
+                    "<atem:invoke name=\"Read.Read.Read\">\n"
+                    "<atem:parameter name=\"file_path\">42</atem:parameter>\n"
+                    "<atem:parameter name=\"limit\">42</atem:parameter>\n</atem:invoke>\n"
+                    "<atem:invoke name=\"Bash\">\n</atem:invoke>\n</atem:function_calls>");
+    parallel_turn.push_back({true, "<|eot|>"});
+    const std::vector<TokenPart> truncated_turn = muse_glimmer_tool_turn(
+        "Bash", "<atem:function_calls>\n<atem:invoke name=\"Bash.Bash\">\n"
+                "<atem:parameter name=\"command\">ls -la");
+    const std::vector<TokenPart> truncated_name = muse_glimmer_tool_turn(
+        "Bash", "<atem:function_calls>\n<atem:invoke name=\"Bash.Ba");
+
+    for (const ChunkRegime regime : k_regimes) {
+        StreamOptions opts;
+        opts.tools = repeated_name_tools();
+        const Completion all = parse_muse_glimmer(parallel_turn, regime, opts).accumulated;
+        SEPPIA_TEST_EQ(all.reasoning_content, std::string("Run Bash.Bash?"));
+        SEPPIA_TEST_EQ(all.content, std::string(""));
+        SEPPIA_TEST_EQ(all.tool_calls.size(), std::size_t{3});
+        SEPPIA_TEST_EQ(all.tool_calls[0].name, std::string("Bash"));
+        SEPPIA_TEST_EQ(OJson::parse(all.tool_calls[0].arguments).at("command").get<std::string>(),
+                       std::string(k_literal));
+        SEPPIA_TEST_EQ(all.tool_calls[1].name, std::string("Read"));
+        SEPPIA_TEST_EQ(all.tool_calls[1].arguments, std::string(R"({"file_path":"42","limit":42})"));
+        SEPPIA_TEST_EQ(all.tool_calls[2].name, std::string("Bash"));
+        SEPPIA_TEST_EQ(all.tool_calls[2].arguments, std::string("{}"));
+        SEPPIA_TEST_EQ(*all.finish_reason, std::string("tool_calls"));
+
+        const Completion cut = parse_muse_glimmer(truncated_turn, regime, opts).accumulated;
+        SEPPIA_TEST_EQ(cut.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(cut.tool_calls[0].name, std::string("Bash"));
+        SEPPIA_TEST_CHECK(cut.tool_calls[0].arguments.starts_with(R"({"command":"ls -la)"));
+        SEPPIA_TEST_EQ(*cut.finish_reason, std::string("length"));
+
+        SEPPIA_TEST_CHECK(
+            parse_muse_glimmer(truncated_name, regime, opts).accumulated.tool_calls.empty());
+
+        opts.parallel_tool_calls = false;
+        const Completion single = parse_muse_glimmer(parallel_turn, regime, opts).accumulated;
+        SEPPIA_TEST_EQ(single.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(single.tool_calls[0].name, std::string("Bash"));
+    }
+}
+
+void test_repeated_invoke_names_with_irregular_tool_lists() {
+    const auto parsed_name = [](const OJson& tools, std::string_view emitted) {
+        std::vector<TokenPart> turn = muse_glimmer_tool_turn(
+            emitted, "<atem:function_calls>\n<atem:invoke name=\"" + std::string(emitted) +
+                         "\">\n</atem:invoke>\n</atem:function_calls>");
+        turn.push_back({true, "<|eot|>"});
+        StreamOptions opts;
+        opts.tools = tools;
+        const Completion got =
+            parse_muse_glimmer(turn, ChunkRegime::fixed_3, std::move(opts)).accumulated;
+        SEPPIA_TEST_EQ(got.tool_calls.size(), std::size_t{1});
+        return got.tool_calls[0].name;
+    };
+
+    for (const std::string_view tools : {
+             R"([{"type":"function","name":"Bash","parameters":{"type":"object"}}])",
+             R"([{"name":"Bash","input_schema":{"type":"object"}}])",
+             R"([{"type":null,"name":"Bash"}])",
+             R"([{"type":7,"name":"Bash"}])",
+             R"([null,3,"Bash.Bash",[],{},{"name":9},{"function":{"name":null}},{"name":""},{"name":"Bash"}])",
+             R"([{"type":"namespace"},{"type":"namespace","name":"fs","tools":{}},{"name":"Bash"}])",
+             R"([{"type":"namespace","name":"fs","tools":[null,1,{},{"name":""}]},{"name":"Bash"}])",
+         }) {
+        SEPPIA_TEST_EQ(parsed_name(OJson::parse(tools), "Bash.Bash"), std::string("Bash"));
+    }
+    for (const std::string_view tools : {
+             "null",
+             "{}",
+             "[]",
+             R"([{"name":"bash"}])",
+             R"([{"name":"Bash.Bash"},{"name":"Bash"}])",
+             R"([{"type":"namespace","name":"Bash","tools":[{"name":"Bash"}]}])",
+         }) {
+        SEPPIA_TEST_EQ(parsed_name(OJson::parse(tools), "Bash.Bash"), std::string("Bash.Bash"));
+    }
+}
+
+void test_repeated_invoke_names_stay_verbatim_in_other_tag_dialects() {
+    struct TagDialectCase {
+        const ChatDialect& dialect;
+        std::span<const std::string_view> specials;
+        std::string_view tool_open;
+        std::string_view tool_close;
+        std::string_view eos;
+    };
+    const std::array<TagDialectCase, 3> cases = {
+        TagDialectCase{models::qwen4::chat_dialect(), test::k_qwen4_specials,
+                       models::qwen4::k_tool_open, models::qwen4::k_tool_close,
+                       models::qwen4::k_im_end},
+        TagDialectCase{models::qwen35::chat_dialect(), k_qwen35_specials,
+                       models::qwen35::k_tool_open, models::qwen35::k_tool_close,
+                       models::qwen35::k_im_end},
+        TagDialectCase{models::deepseek::chat_dialect(), k_deepseek_specials,
+                       models::deepseek::k_dsml_calls_open, models::deepseek::k_dsml_calls_close,
+                       models::deepseek::k_eos_token},
+    };
+    for (const TagDialectCase& c : cases) {
+        const TagToolSpec& spec = c.dialect.tag_tools;
+        for (const std::string_view name : {"Bash", "Bash.Bash"}) {
+            const std::vector<TokenPart> parts = {
+                {true, std::string(c.tool_open)},
+                {false, "\n" + std::string(spec.invoke_open) + std::string(name) +
+                            std::string(spec.invoke_name_close) + "\n" +
+                            std::string(spec.invoke_close) + "\n"},
+                {true, std::string(c.tool_close)},
+                {true, std::string(c.eos)},
+            };
+            const auto enc = make_chunked_encoding(c.specials, c.dialect.fallback_template,
+                                                   c.dialect, parts);
+            StreamOptions opts;
+            opts.tools = repeated_name_tools();
+            const Completion got = parse_both_modes(enc.fmt, enc.ids, {}, opts).accumulated;
+            SEPPIA_TEST_EQ(got.tool_calls.size(), std::size_t{1});
+            SEPPIA_TEST_EQ(got.tool_calls[0].name, std::string(name));
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2939,5 +3108,8 @@ int main() {
         test_xml_literal_inner_tags_matrix();
         test_exhaustive_combinatorial_delimiter_fuzzer();
         test_wave_r5_coercion_and_parsers();
+        test_repeated_invoke_names_across_chunking_and_call_shapes();
+        test_repeated_invoke_names_with_irregular_tool_lists();
+        test_repeated_invoke_names_stay_verbatim_in_other_tag_dialects();
     });
 }

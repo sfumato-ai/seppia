@@ -164,18 +164,67 @@ void erase_to_next_tag(std::string& buf) {
     buf.erase(0, lt == std::string::npos ? buf.size() : lt);
 }
 
+const Json& function_object(const Json& tool) {
+    const Json* func = get_field(tool, "function");
+    return func != nullptr && func->is_object() ? *func : tool;
+}
+
+std::string_view declared_name(const Json& func) {
+    const Json* name = get_field(func, "name");
+    return name != nullptr && name->is_string()
+               ? std::string_view(name->get_ref<const std::string&>())
+               : std::string_view{};
+}
+
+bool is_dotted_repeat(std::string_view name, std::string_view unit) noexcept {
+    if (unit.empty() || !name.starts_with(unit)) return false;
+    name.remove_prefix(unit.size());
+    while (name.starts_with('.') && name.substr(1).starts_with(unit)) {
+        name.remove_prefix(unit.size() + 1u);
+    }
+    return name.empty();
+}
+
+bool is_namespace(const Json& tool) {
+    const Json* type = get_field(tool, "type");
+    return type != nullptr && *type == "namespace";
+}
+
+std::string collapse_repeated_name(const Json& tools, std::string_view name) {
+    if (!tools.is_array()) return std::string(name);
+    std::string collapsed;
+    const auto consider = [&](std::string_view declared) {
+        if (declared.size() > collapsed.size() && is_dotted_repeat(name, declared)) {
+            collapsed.assign(declared);
+        }
+    };
+    for (const Json& tool : tools) {
+        if (!is_namespace(tool)) {
+            consider(declared_name(function_object(tool)));
+            continue;
+        }
+        const Json* members = get_field(tool, "tools");
+        if (members == nullptr || !members->is_array()) continue;
+        const std::string prefix = std::string(declared_name(tool)) + ".";
+        for (const Json& member : *members) {
+            const std::string_view fn = declared_name(function_object(member));
+            if (!fn.empty()) consider(prefix + std::string(fn));
+        }
+    }
+    const bool is_ambiguous = std::any_of(tools.begin(), tools.end(), [&](const Json& tool) {
+        return is_namespace(tool) && declared_name(tool) == collapsed;
+    });
+    return collapsed.empty() || is_ambiguous ? std::string(name) : collapsed;
+}
+
 const Json* function_properties(const Json& tools, std::string_view function) {
     if (!tools.is_array()) return nullptr;
     for (const Json& tool : tools) {
-        const Json* func = get_field(tool, "function");
-        if (func == nullptr || !func->is_object()) func = &tool;
-        const Json* name = get_field(*func, "name");
-        if (name == nullptr || !name->is_string() ||
-            name->get_ref<const std::string&>() != function) {
-            continue;
-        }
-        const Json* params = get_field(*func, "parameters");
-        if (params == nullptr) params = get_field(*func, "input_schema");
+        if (is_namespace(tool)) continue;
+        const Json& func = function_object(tool);
+        if (declared_name(func) != function) continue;
+        const Json* params = get_field(func, "parameters");
+        if (params == nullptr) params = get_field(func, "input_schema");
         const Json* props = params != nullptr ? get_field(*params, "properties") : nullptr;
         return props != nullptr && props->is_object() ? props : nullptr;
     }
@@ -1322,7 +1371,9 @@ void TagToolParser::open_invoke(std::string_view name, const ToolSink& sink) {
     active_call_index_.reset();
     active_fn_name_.clear();
     if (name.empty()) return;
-    active_fn_name_.assign(name);
+    active_fn_name_ = tag_spec_.collapse_repeated_invoke_name
+                          ? collapse_repeated_name(sink.tools(), name)
+                          : std::string(name);
     active_call_index_ = sink.open_call(active_fn_name_);
 }
 

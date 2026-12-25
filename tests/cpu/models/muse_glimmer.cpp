@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -897,6 +898,117 @@ StreamedOutput run_stream_tokens(const text::ChatFormat& fmt,
     return out;
 }
 
+void test_repeated_invoke_names_resolve_to_declared_tool() {
+    using Json = nlohmann::ordered_json;
+
+    const auto declare = [](std::string_view name) {
+        return Json{{"type", "function"},
+                    {"function",
+                     {{"name", name},
+                      {"parameters",
+                       {{"type", "object"},
+                        {"properties", {{"command", {{"type", "string"}}}}}}}}}};
+    };
+    const Json search_namespace = {
+        {"type", "namespace"},
+        {"name", "search"},
+        {"tools", Json::array({declare("search"), Json{{"name", "open"}}})},
+    };
+    const Json declared = Json::array({declare("Bash"), declare("ToolSearch"), declare("fs.read"),
+                                       declare("ns"), declare("ns.ns"), search_namespace});
+    Json reversed = declared;
+    std::reverse(reversed.begin(), reversed.end());
+
+    struct Case {
+        std::string_view emitted;
+        std::string_view expected;
+        bool has_schema;
+    };
+    constexpr std::array k_cases = {
+        Case{"Bash", "Bash", true},
+        Case{"Bash.Bash", "Bash", true},
+        Case{"Bash.Bash.Bash", "Bash", true},
+        Case{"ToolSearch.ToolSearch", "ToolSearch", true},
+        Case{"fs.read", "fs.read", true},
+        Case{"fs.read.fs.read", "fs.read", true},
+        Case{"ns.ns", "ns.ns", true},
+        Case{"ns.ns.ns", "ns", true},
+        Case{"ns.ns.ns.ns", "ns.ns", true},
+        Case{"search.search", "search.search", false},
+        Case{"search.search.search.search", "search.search", false},
+        Case{"search.open.search.open", "search.open", false},
+        Case{"Bash.ToolSearch", "Bash.ToolSearch", false},
+        Case{"Bash.", "Bash.", false},
+        Case{"Bash.Bas", "Bash.Bas", false},
+        Case{"BashBash", "BashBash", false},
+        Case{"Bash.Bashful", "Bash.Bashful", false},
+        Case{"Other.Other", "Other.Other", false},
+    };
+
+    const auto check = [](const text::ChatFormat& fmt, const Json& tools, std::string_view emitted,
+                          std::string_view expected, std::string_view expected_args) {
+        const std::string raw =
+            " to=self<|message|>Plan.<|eom|><|start|>assistant to=Bash<|message|>"
+            "<atem:function_calls>\n<atem:invoke name=\"" + std::string(emitted) +
+            "\">\n<atem:parameter name=\"command\">123</atem:parameter>\n"
+            "</atem:invoke>\n</atem:function_calls><|eot|>";
+        text::StreamOptions opts;
+        opts.tools = tools;
+        text::StreamParser parser = fmt.parser({}, opts);
+        std::vector<text::Delta> deltas;
+        for (const int32_t id : fmt.tokenizer().encode(raw, true)) parser.feed(id, deltas);
+        parser.finish(deltas);
+
+        std::vector<std::string> streamed_names;
+        for (const text::Delta& d : deltas) {
+            if (d.tool_call.has_value() && d.tool_call->name.has_value()) {
+                streamed_names.push_back(*d.tool_call->name);
+            }
+        }
+        SEPPIA_TEST_EQ(streamed_names.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(streamed_names[0], std::string(expected));
+
+        const text::Completion result = parser.result();
+        SEPPIA_TEST_EQ(result.reasoning_content, std::string("Plan."));
+        SEPPIA_TEST_EQ(result.content, std::string(""));
+        SEPPIA_TEST_EQ(result.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(result.tool_calls[0].name, std::string(expected));
+        SEPPIA_TEST_EQ(result.tool_calls[0].arguments, std::string(expected_args));
+    };
+
+    constexpr std::string_view k_string_args = R"({"command":"123"})";
+    constexpr std::string_view k_untyped_args = R"({"command":123})";
+    const text::ChatFormat byte_fmt = test::make_muse_glimmer_chat_format();
+    const text::ChatFormat bpe_fmt =
+        make_bpe_recipient_format(mg::chat_dialect(), test::muse_glimmer_chat_template());
+    for (const text::ChatFormat* fmt : {&byte_fmt, &bpe_fmt}) {
+        for (const Json& tools : {std::cref(declared), std::cref(reversed)}) {
+            for (const Case& c : k_cases) {
+                check(*fmt, tools, c.emitted, c.expected,
+                      c.has_schema ? k_string_args : k_untyped_args);
+            }
+        }
+    }
+
+    const Json memberless = {{"type", "namespace"}, {"name", "search"}};
+    Json empty_members = memberless;
+    empty_members["tools"] = Json::array();
+    for (const Json& opaque : {std::cref(memberless), std::cref(empty_members)}) {
+        for (const Json& tools : {Json::array({declare("search"), declare("Bash"), opaque}),
+                                  Json::array({opaque, declare("Bash"), declare("search")})}) {
+            check(bpe_fmt, tools, "search", "search", k_string_args);
+            check(bpe_fmt, tools, "search.search", "search.search", k_untyped_args);
+            check(bpe_fmt, tools, "Bash.Bash", "Bash", k_string_args);
+        }
+    }
+
+    text::ChatDialect verbatim_dialect = mg::chat_dialect();
+    verbatim_dialect.tag_tools.collapse_repeated_invoke_name = false;
+    const text::ChatFormat verbatim_fmt =
+        make_bpe_recipient_format(verbatim_dialect, test::muse_glimmer_chat_template());
+    check(verbatim_fmt, declared, "Bash.Bash", "Bash.Bash", k_untyped_args);
+}
+
 void test_recipient_turn_open_and_no_thinking_prefill() {
     using Json = nlohmann::ordered_json;
 
@@ -1260,6 +1372,7 @@ int main() {
         test_jinja_sameas_and_unique();
         test_verbatim_chat_template_and_prompt_metadata();
         test_recipient_turn_open_and_no_thinking_prefill();
+        test_repeated_invoke_names_resolve_to_declared_tool();
         test_issue598_commentary_backtick_and_grammar();
         test_concurrent_probe_and_chat_tsan();
         test_can_fuse_parts_nvfp4_ggml_scale_guard();

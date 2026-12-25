@@ -631,6 +631,7 @@ void test_all_registered_families_multiturn_roundtrip_and_muse_glimmer() {
         if (fam.chat_dialect == nullptr) continue;
         seen_families.insert(std::string(fam.name));
         const text::ChatDialect& d = fam.chat_dialect();
+        SEPPIA_TEST_EQ(d.tag_tools.collapse_repeated_invoke_name, fam.name == "muse_glimmer");
         const text::ChatFormat fmt = make_format_for_dialect(d);
 
         std::mutex mu;
@@ -732,6 +733,166 @@ void test_all_registered_families_multiturn_roundtrip_and_muse_glimmer() {
     SEPPIA_TEST_CHECK(seen_families.contains("inkling2"));
 }
 
+void test_muse_glimmer_repeated_tool_names_over_http() {
+    const text::ChatFormat fmt = make_muse_glimmer_chat_format();
+    const std::string model = "muse-repeat-http";
+    TestServer srv(
+        make_reply_cfg(model, fmt,
+                       " to=self<|message|>Plan.<|eom|><|start|>assistant to=Bash<|message|>"
+                       "<atem:function_calls>\n<atem:invoke name=\"Bash.Bash\">\n"
+                       "<atem:parameter name=\"command\">123</atem:parameter>\n</atem:invoke>\n"
+                       "<atem:invoke name=\"ToolSearch.ToolSearch.ToolSearch\">\n"
+                       "<atem:parameter name=\"query\">select:Bash</atem:parameter>\n"
+                       "</atem:invoke>\n</atem:function_calls><|eot|>",
+                       32768),
+        fmt);
+
+    using Calls = std::vector<std::pair<std::string, Json>>;
+    const Calls expected = {
+        {"Bash", Json{{"command", "123"}}},
+        {"ToolSearch", Json{{"query", "select:Bash"}}},
+    };
+    const Json bash_schema = {{"type", "object"},
+                              {"properties", {{"command", {{"type", "string"}}}}}};
+    const Json search_schema = {{"type", "object"},
+                                {"properties", {{"query", {{"type", "string"}}}}}};
+    const std::string tool_error = "Error: No such tool available: Bash.Bash";
+
+    {
+        const auto function_tool = [](std::string_view name, const Json& schema) {
+            return Json{{"type", "function"},
+                        {"function", {{"name", name}, {"parameters", schema}}}};
+        };
+        Json req = {
+            {"model", model},
+            {"tools", Json::array({function_tool("Bash", bash_schema),
+                                   function_tool("ToolSearch", search_schema)})},
+            {"messages",
+             Json::array({
+                 {{"role", "user"}, {"content", "List files"}},
+                 {{"role", "assistant"},
+                  {"content", nullptr},
+                  {"tool_calls",
+                   Json::array({{{"id", "call_0"},
+                                 {"type", "function"},
+                                 {"function",
+                                  {{"name", "Bash.Bash"}, {"arguments", R"({"command":"ls"})"}}}}})}},
+                 {{"role", "tool"}, {"tool_call_id", "call_0"}, {"content", tool_error}},
+             })},
+        };
+        const auto to_calls = [](const std::vector<Json>& raw) {
+            Calls out;
+            for (const Json& tc : raw) {
+                out.emplace_back(tc.at("name").get<std::string>(),
+                                 Json::parse(tc.at("arguments").get<std::string>()));
+            }
+            return out;
+        };
+        const SyncResponse sync = parse_sync_chat(post_json(srv.cli, "/v1/chat/completions", req));
+        SEPPIA_TEST_EQ(sync.finish_reason, std::string("tool_calls"));
+        SEPPIA_TEST_CHECK(to_calls(sync.tool_calls) == expected);
+        req["stream"] = true;
+        const CollectedSse sse =
+            collect_openai_sse(post_raw(srv.cli, "/v1/chat/completions", req.dump(), 200).body);
+        SEPPIA_TEST_EQ(sse.finish_reason, std::string("tool_calls"));
+        SEPPIA_TEST_CHECK(to_calls(sse.tool_calls) == expected);
+    }
+
+    {
+        Json req = {
+            {"model", model},
+            {"max_tokens", 1024},
+            {"tools", Json::array({{{"name", "Bash"}, {"input_schema", bash_schema}},
+                                   {{"name", "ToolSearch"}, {"input_schema", search_schema}}})},
+            {"messages",
+             Json::array({
+                 {{"role", "user"}, {"content", "List files"}},
+                 {{"role", "assistant"},
+                  {"content", Json::array({{{"type", "tool_use"},
+                                            {"id", "call_0"},
+                                            {"name", "Bash.Bash"},
+                                            {"input", {{"command", "ls"}}}}})}},
+                 {{"role", "user"},
+                  {"content", Json::array({{{"type", "tool_result"},
+                                            {"tool_use_id", "call_0"},
+                                            {"is_error", true},
+                                            {"content", tool_error}}})}},
+             })},
+        };
+        const Json sync = post_json(srv.cli, "/v1/messages", req);
+        SEPPIA_TEST_EQ(sync.at("stop_reason").get<std::string>(), std::string("tool_use"));
+        Calls sync_calls;
+        for (const Json& block : sync.at("content")) {
+            if (block.at("type") != "tool_use") continue;
+            sync_calls.emplace_back(block.at("name").get<std::string>(), block.at("input"));
+        }
+        SEPPIA_TEST_CHECK(sync_calls == expected);
+
+        req["stream"] = true;
+        std::vector<std::pair<std::string, std::string>> streamed;
+        for (const NamedSseEvent& ev :
+             parse_named_sse(post_raw(srv.cli, "/v1/messages", req.dump(), 200).body)) {
+            if (ev.event == "content_block_start" &&
+                ev.data.at("content_block").at("type") == "tool_use") {
+                streamed.emplace_back(ev.data.at("content_block").at("name").get<std::string>(), "");
+            } else if (ev.event == "content_block_delta" &&
+                       ev.data.at("delta").at("type") == "input_json_delta") {
+                SEPPIA_TEST_CHECK(!streamed.empty());
+                streamed.back().second +=
+                    ev.data.at("delta").at("partial_json").get<std::string>();
+            }
+        }
+        Calls sse_calls;
+        for (const auto& [name, args] : streamed) sse_calls.emplace_back(name, Json::parse(args));
+        SEPPIA_TEST_CHECK(sse_calls == expected);
+    }
+
+    {
+        const auto collect_items = [](const Json& output) {
+            Calls out;
+            for (const Json& item : output) {
+                if (item.at("type") != "function_call") continue;
+                out.emplace_back(item.at("name").get<std::string>(),
+                                 Json::parse(item.at("arguments").get<std::string>()));
+            }
+            return out;
+        };
+        Json req = {
+            {"model", model},
+            {"tools",
+             Json::array({
+                 {{"type", "function"}, {"name", "Bash"}, {"parameters", bash_schema}},
+                 {{"type", "function"}, {"name", "ToolSearch"}, {"parameters", search_schema}},
+             })},
+            {"input",
+             Json::array({
+                 {{"role", "user"}, {"content", "List files"}},
+                 {{"type", "function_call"},
+                  {"call_id", "call_0"},
+                  {"name", "Bash.Bash"},
+                  {"arguments", R"({"command":"ls"})"}},
+                 {{"type", "function_call_output"}, {"call_id", "call_0"}, {"output", tool_error}},
+             })},
+        };
+        SEPPIA_TEST_CHECK(collect_items(post_json(srv.cli, "/v1/responses", req).at("output")) ==
+                          expected);
+        req["stream"] = true;
+        std::vector<std::string> added_names;
+        Json done_items = Json::array();
+        for (const NamedSseEvent& ev :
+             parse_named_sse(post_raw(srv.cli, "/v1/responses", req.dump(), 200).body)) {
+            if (ev.event == "response.output_item.added" &&
+                ev.data.at("item").at("type") == "function_call") {
+                added_names.push_back(ev.data.at("item").at("name").get<std::string>());
+            } else if (ev.event == "response.output_item.done") {
+                done_items.push_back(ev.data.at("item"));
+            }
+        }
+        SEPPIA_TEST_CHECK(added_names == (std::vector<std::string>{"Bash", "ToolSearch"}));
+        SEPPIA_TEST_CHECK(collect_items(done_items) == expected);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -739,5 +900,6 @@ int main() {
         test_openai_http_sse_multiturn_loop_and_logprobs();
         test_anthropic_and_responses_multiturn_isolation();
         test_all_registered_families_multiturn_roundtrip_and_muse_glimmer();
+        test_muse_glimmer_repeated_tool_names_over_http();
     });
 }
