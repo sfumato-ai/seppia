@@ -44,8 +44,28 @@ struct Schedule {
     bool is_index_source(int layer) const noexcept;
     bool is_engram_layer(int layer) const noexcept;
     int kv_source_slot(int layer) const noexcept;
+    int num_kv_sources() const noexcept;
+    int page_tokens() const noexcept;
     int kv_bytes_per_token(bool fp16) const noexcept;
 };
+
+struct RollbackCompressResult {
+    int compress_len = 0;
+    int state_valid = 0;
+};
+
+constexpr RollbackCompressResult compute_rollback_compress_state(int start_pos,
+                                                                 int saved_compress_len,
+                                                                 int n_accepted,
+                                                                 int ratio) noexcept {
+    const int r = ratio > 1 ? ratio : 1;
+    if (r == 1) {
+        return RollbackCompressResult{saved_compress_len + n_accepted, 0};
+    }
+    const int prev_valid = ((start_pos % r) + r) % r;
+    const int total = prev_valid + n_accepted;
+    return RollbackCompressResult{saved_compress_len + total / r, total % r};
+}
 
 struct DecoderSuffixBounds {
     int full_start = 0;

@@ -17,6 +17,8 @@ namespace seppia::models::deepseek {
 struct ForwardArgs {
     int tokens = 0;
     int pos_base = 0;
+    int slot_id = 0;
+    int batch_bucket_slots = 1;
     int start_layer = 0;
     int end_layer = -1;
     bool do_embed = true;
@@ -24,9 +26,13 @@ struct ForwardArgs {
     bool use_preuploaded_engram = false;
     bool record_verify_history = false;
     bool skip_ffn = false;
+    bool is_prefill = false;
+    bool use_paged_block_table = false;
     const int32_t* pos_dev = nullptr;
     const int64_t* pos_i64_dev = nullptr;
     const int32_t* tok_dev = nullptr;
+    const int32_t* batch_slot_ids_dev = nullptr;
+    const kernels::SlotInput* step_slots_dev = nullptr;
     const __nv_bfloat16* embed_override_dev = nullptr;
     const uint8_t* image_mask_dev = nullptr;
     __nv_bfloat16* carry_x_dev = nullptr;
@@ -53,7 +59,8 @@ struct ForwardArgs {
 
 std::size_t measure_scratch_bytes(const LoadedWeights& weights, const gpu::Facts& facts,
                                   const gpu::Paths& paths, int max_chunk_tokens,
-                                  int max_ctx_tokens = 0);
+                                  int max_ctx_tokens = 0, int max_step_rows = k_step_batch_tokens,
+                                  bool kv_resident_active = false);
 
 void run_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState& state,
                  const edit::Plan& edit_plan, const gpu::Facts& facts, const gpu::Paths& paths,
@@ -62,6 +69,6 @@ void run_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState& state,
 void run_layer_kv_warm(nn::Ctx& c, const LoadedWeights& weights, RuntimeState& state, int layer,
                        int tokens, int pos_base, const __nv_bfloat16* carry_x_dev,
                        const float* carry_pre_dev, const gpu::Facts& facts,
-                       const gpu::Paths& paths);
+                       const gpu::Paths& paths, int slot_id = 0);
 
 }  // namespace seppia::models::deepseek

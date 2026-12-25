@@ -379,6 +379,112 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
     return down_ready != nullptr;
 }
 
+struct KvResidentHookContext {
+    RuntimeState* state = nullptr;
+    int kv_src_idx = -1;
+    int slot_id = 0;
+    int batch_bucket_slots = 1;
+    int idx_topk = k_indexer_topk;
+    const kernels::SlotInput* step_slots_dev = nullptr;
+    bool is_multi_slot = false;
+    bool read_only_verify = false;
+};
+
+void on_mla_compressed_ready_prefill(void* user, const void* comp_bf16, int count,
+                                     int prev_comp_row, Stream stream) {
+    auto* ctx = static_cast<KvResidentHookContext*>(user);
+    RuntimeState& st = *ctx->state;
+    KvSourceCache& kv_src = st.kv_sources[static_cast<std::size_t>(ctx->kv_src_idx)];
+    const int rpp = kv_src.rows_per_page;
+    const int p_first = prev_comp_row / rpp;
+    const int p_last = (prev_comp_row + count - 1) / rpp;
+    const int n_pages = p_last - p_first + 1;
+    const auto& host_pages = st.host_slot_pages[static_cast<std::size_t>(ctx->slot_id)];
+    const int32_t* bt_dev = st.slot_block_table_dev(ctx->slot_id);
+    st.kv_resident->prefill_stage_and_d2h(
+        ctx->kv_src_idx, p_first, n_pages, (prev_comp_row % rpp) != 0, bt_dev, host_pages,
+        kv_src.compressed_kv_data(), nullptr, nullptr, stream,
+        [&](const model::KvResidentStageTarget& target) {
+            if (st.kv_fmt == kernels::attn::mla::LatentKvFormat::fp16) {
+                kernels::attn::mla::pack_compressed_fp16(
+                    comp_bf16, count, prev_comp_row % rpp, target.k, target.identity_block_table,
+                    rpp, stream);
+            } else {
+                kernels::attn::mla::pack_compressed_fp4(
+                    comp_bf16, count, prev_comp_row % rpp, target.k, target.identity_block_table,
+                    rpp, stream);
+            }
+        });
+}
+
+void on_mla_before_attn_decode(void* user, const std::int32_t* selected_indices, int tokens,
+                               int top_k, nn::DualLatentCacheView& view, Stream stream) {
+    auto* ctx = static_cast<KvResidentHookContext*>(user);
+    RuntimeState& st = *ctx->state;
+    KvSourceCache& kv_src = st.kv_sources[static_cast<std::size_t>(ctx->kv_src_idx)];
+    if (ctx->step_slots_dev != nullptr) {
+        st.kv_resident->resolve_and_copy(
+            ctx->kv_src_idx, ctx->step_slots_dev, ctx->batch_bucket_slots,
+            static_cast<const int32_t*>(st.block_tables_dev.data()), st.max_pages_per_slot,
+            selected_indices, selected_indices != nullptr ? top_k : 0, ctx->read_only_verify,
+            kv_src.compressed_kv_data(), nullptr, nullptr, stream);
+    } else {
+        st.kv_resident->resolve_and_copy_solo(
+            ctx->kv_src_idx, st.slot_pos[static_cast<std::size_t>(ctx->slot_id)], tokens,
+            st.slot_block_table_dev(ctx->slot_id), st.max_pages_per_slot, selected_indices,
+            selected_indices != nullptr ? top_k : 0, ctx->read_only_verify,
+            kv_src.compressed_kv_data(), nullptr, nullptr, stream);
+    }
+    view.res_table = st.kv_resident->res_table(ctx->kv_src_idx);
+    view.res_table_pages = st.kv_resident->max_pages();
+}
+
+void on_mla_run_prefill_resident(void* user, const kernels::attn::mla::DualBranchArgs& args,
+                                 nn::Ctx& c) {
+    auto* ctx = static_cast<KvResidentHookContext*>(user);
+    RuntimeState& st = *ctx->state;
+    KvSourceCache& kv_src = st.kv_sources[static_cast<std::size_t>(ctx->kv_src_idx)];
+    const int q_dim = args.q_heads * args.head_dim;
+    const int kv_len = args.pos_base + args.batch;
+    const int top_blocks = args.selected_indices != nullptr ? args.max_selected : 0;
+    const int budget_tokens = top_blocks * std::max(1, args.compress_ratio);
+    st.kv_resident->run_prefill_staged(
+        ctx->kv_src_idx, args.pos_base, args.batch, kv_len, args.block_table, st.max_pages_per_slot,
+        args.selected_indices, top_blocks, budget_tokens, kv_src.compressed_kv_data(), nullptr,
+        nullptr, c, [&](const model::KvResidentPrefillSlice& slice) {
+            kernels::attn::mla::DualBranchArgs dargs = args;
+            dargs.q_bf16 = static_cast<const __nv_bfloat16*>(args.q_bf16) +
+                           static_cast<std::size_t>(slice.row_offset) *
+                               static_cast<std::size_t>(q_dim);
+            dargs.out_bf16 = static_cast<__nv_bfloat16*>(args.out_bf16) +
+                             static_cast<std::size_t>(slice.row_offset) *
+                                 static_cast<std::size_t>(q_dim);
+            dargs.batch = slice.num_rows;
+            dargs.pos_base = args.pos_base + slice.row_offset;
+            dargs.compressed_cache = slice.k_cache;
+            if (slice.is_linear_staged) {
+                dargs.block_table = nullptr;
+                dargs.res_table = nullptr;
+                dargs.res_table_pages = 0;
+            } else {
+                dargs.res_table = slice.res_table;
+                dargs.res_table_pages = slice.res_table_pages;
+            }
+            if (slice.is_dense_prefix) {
+                dargs.selected_indices = nullptr;
+            } else if (args.selected_indices != nullptr) {
+                dargs.selected_indices = args.selected_indices +
+                                         static_cast<std::size_t>(slice.row_offset) *
+                                             static_cast<std::size_t>(args.max_selected);
+            }
+            if (dargs.batch == 1) {
+                kernels::attn::mla::dual_branch_decode(dargs, c.stream);
+            } else {
+                kernels::attn::mla::dual_branch_prefill(dargs, c.stream);
+            }
+        });
+}
+
 void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                   const edit::Plan& edit_plan, const gpu::Facts& facts, const gpu::Paths& paths,
                   const ForwardArgs& args) {
@@ -565,14 +671,26 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
         attn.is_kv_source = is_kv_src;
         attn.is_index_source = is_idx_src;
 
+        const bool is_multi_slot = (args.batch_slot_ids_dev != nullptr);
+        const int active_slot = is_multi_slot ? 0 : args.slot_id;
+        const bool kv_res = (!c.is_measuring() && state != nullptr && state->kv_resident_active());
+
         nn::DualLatentCacheView cache_view{};
-        cache_view.window_ring = (c.is_measuring() || state == nullptr)
-                                     ? nullptr
-                                     : state->window_rings[static_cast<std::size_t>(l)].data();
+        cache_view.window_ring =
+            (c.is_measuring() || state == nullptr)
+                ? nullptr
+                : (is_multi_slot ? state->window_rings[static_cast<std::size_t>(l)].data()
+                                 : state->window_ring_ptr(l, active_slot));
         cache_view.ring_slots = state != nullptr ? state->ring_slots : k_window_ring_slots;
         cache_view.kv_format =
             state != nullptr ? state->kv_fmt : kernels::attn::mla::LatentKvFormat::fp8_fp4;
+        cache_view.batch_slot_ids = args.batch_slot_ids_dev;
+        cache_view.window_slot_stride_bytes =
+            (is_multi_slot && state != nullptr) ? state->window_slot_stride_bytes : 0;
+        cache_view.block_table_stride =
+            (is_multi_slot && state != nullptr) ? state->max_pages_per_slot : 0;
 
+        KvResidentHookContext kv_res_ctx{};
         const int32_t* ext_sel = nullptr;
         int32_t* out_sel = nullptr;
         const uint8_t* cand_mask_in = nullptr;
@@ -582,19 +700,79 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
         if (kv_src_idx >= 0) {
             if (!c.is_measuring() && state != nullptr) {
                 KvSourceCache& kv_src = state->kv_sources[static_cast<std::size_t>(kv_src_idx)];
-                cache_view.compressed_kv = kv_src.compressed_kv.data();
-                cache_view.indexer_k = kv_src.indexer_k.data();
-                cache_view.compress_state =
-                    kv_src.compress_state(cfg.head_dim, args.record_verify_history);
-                cache_view.compress_len = kv_src.compress_len;
-                cache_view.max_compress_len = kv_src.max_comp_rows;
-                cache_view.compress_len_dev =
-                    static_cast<const int32_t*>(kv_src.compress_len_dev.data());
-                cache_view.post_compress_len_dev =
-                    static_cast<const int32_t*>(kv_src.post_compress_len_dev.data());
-                cache_view.comp_pos_i64_dev =
-                    static_cast<const int64_t*>(kv_src.comp_pos_i64_dev.data());
+                cache_view.compressed_kv = kv_src.compressed_kv_data();
+                cache_view.indexer_k = kv_src.indexer_k_data();
+                cache_view.page_tokens = kv_src.rows_per_page;
+                const bool use_bt = args.use_paged_block_table || is_multi_slot || kv_res ||
+                                    state->slot_has_pages(active_slot);
+                cache_view.block_table =
+                    use_bt ? (is_multi_slot
+                                  ? static_cast<const int32_t*>(state->block_tables_dev.data())
+                                  : state->slot_block_table_dev(active_slot))
+                           : nullptr;
                 cache_view.compress_ratio = kv_src.ratio;
+                cache_view.max_compress_len = kv_src.max_comp_rows;
+
+                if (is_multi_slot) {
+                    cache_view.compress_state = kv_src.compress_state_base(cfg.head_dim);
+                    cache_view.state_kv_slot_stride_elems = static_cast<std::size_t>(cfg.head_dim);
+                    cache_view.state_score_slot_stride_elems =
+                        static_cast<std::size_t>(cfg.head_dim);
+                    cache_view.compress_len = kv_src.max_comp_rows;
+                    cache_view.compress_len_dev =
+                        static_cast<const int32_t*>(kv_src.compress_len_dev.data());
+                    cache_view.post_compress_len_dev =
+                        static_cast<const int32_t*>(kv_src.post_compress_len_dev.data());
+                    cache_view.post_compress_len_mut_dev =
+                        static_cast<int32_t*>(kv_src.post_compress_len_dev.data());
+                } else {
+                    const auto su = static_cast<std::size_t>(active_slot);
+                    cache_view.compress_state = kv_src.compress_state_for_slot(
+                        active_slot, cfg.head_dim, args.record_verify_history);
+                    cache_view.compress_len = kv_src.compress_lens[su];
+                    cache_view.compress_len_dev =
+                        static_cast<const int32_t*>(kv_src.compress_len_dev.data()) + su;
+                    cache_view.post_compress_len_dev =
+                        static_cast<const int32_t*>(kv_src.post_compress_len_dev.data()) + su;
+                    cache_view.comp_pos_i64_dev =
+                        static_cast<const int64_t*>(kv_src.comp_pos_i64_dev.data());
+                }
+
+                if (kv_res) {
+                    const model::KvResidentPackView pv = state->kv_resident->pack_view(kv_src_idx);
+                    cache_view.res_table = pv.res_table;
+                    cache_view.res_table_pages = pv.res_table_pages;
+                    kv_res_ctx = KvResidentHookContext{
+                        .state = state,
+                        .kv_src_idx = kv_src_idx,
+                        .slot_id = active_slot,
+                        .batch_bucket_slots = args.batch_bucket_slots,
+                        .idx_topk = idx_topk,
+                        .step_slots_dev = args.step_slots_dev,
+                        .is_multi_slot = is_multi_slot,
+                        .read_only_verify = args.record_verify_history,
+                    };
+                    if (args.is_prefill && !is_multi_slot) {
+                        cache_view.on_compressed_ready = &on_mla_compressed_ready_prefill;
+                        cache_view.on_compressed_user = &kv_res_ctx;
+                        cache_view.on_run_prefill = &on_mla_run_prefill_resident;
+                        cache_view.on_run_prefill_user = &kv_res_ctx;
+                    } else {
+                        cache_view.resident_write = kernels::attn::mla::KvResidentWrite{
+                            .res_table = pv.res_table,
+                            .res_table_pages = pv.res_table_pages,
+                            .host_chunks = pv.host_chunks,
+                            .host_slab_pages = pv.host_slab_pages,
+                            .host_slab_offset_bytes = pv.host_k_slab_offset_bytes,
+                            .host_page_stride_bytes = pv.host_k_page_stride_bytes,
+                        };
+                        if (is_idx_src || l == kv_src_layer) {
+                            cache_view.on_before_attn = &on_mla_before_attn_decode;
+                            cache_view.on_before_attn_user = &kv_res_ctx;
+                        }
+                    }
+                }
+
                 uint8_t* mask_ptr = args.ext_l20_block_mask_dev != nullptr
                                         ? args.ext_l20_block_mask_dev
                                         : static_cast<uint8_t*>(state->l20_block_mask_dev.data());
@@ -636,10 +814,10 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                      args.update_cache, cand_mask_in, cand_mask_out, cand_mask_stride,
                      args.pos_i64_dev);
 
-        if (!c.is_measuring() && state != nullptr && is_kv_src && kv_src_idx >= 0 &&
-            args.update_cache) {
-            state->kv_sources[static_cast<std::size_t>(kv_src_idx)].compress_len =
-                cache_view.compress_len;
+        if (!c.is_measuring() && state != nullptr && !is_multi_slot && is_kv_src &&
+            kv_src_idx >= 0 && args.update_cache) {
+            state->kv_sources[static_cast<std::size_t>(kv_src_idx)]
+                .compress_lens[static_cast<std::size_t>(active_slot)] = cache_view.compress_len;
         }
 
         if (!c.is_measuring()) {
@@ -733,7 +911,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
 void run_layer_kv_warm(nn::Ctx& c, const LoadedWeights& weights, RuntimeState& state, int layer,
                        int tokens, int pos_base, const __nv_bfloat16* carry_x_dev,
                        const float* carry_pre_dev, const gpu::Facts& facts,
-                       const gpu::Paths& paths) {
+                       const gpu::Paths& paths, int slot_id) {
     if (tokens <= 0) return;
     const ModelConfig& cfg = weights.cfg;
     const LayerWeights& lw = weights.layers[static_cast<std::size_t>(layer)];
@@ -757,7 +935,7 @@ void run_layer_kv_warm(nn::Ctx& c, const LoadedWeights& weights, RuntimeState& s
     if (!c.is_measuring()) {
         kernels::norm::rms_norm(kv_raw.data, lw.kv_norm, tokens, cfg.head_dim, cfg.rms_norm_eps,
                                 kv_normed.data, c.stream);
-        void* ring = state.window_rings[static_cast<std::size_t>(layer)].data();
+        void* ring = state.window_ring_ptr(layer, slot_id);
         if (state.kv_fmt == kernels::attn::mla::LatentKvFormat::fp16) {
             kernels::attn::mla::pack_window_fp16(kv_normed.data, tokens, pos_base, state.ring_slots,
                                                  ring, c.stream, nullptr);
@@ -770,23 +948,28 @@ void run_layer_kv_warm(nn::Ctx& c, const LoadedWeights& weights, RuntimeState& s
 
 std::size_t measure_scratch_bytes(const LoadedWeights& weights, const gpu::Facts& facts,
                                   const gpu::Paths& paths, int max_chunk_tokens,
-                                  int max_ctx_tokens) {
+                                  int max_ctx_tokens, int max_step_rows, bool kv_resident_active) {
     SEPPIA_CHECK(max_chunk_tokens > 0, "deepseek::measure_scratch_bytes: max_chunk_tokens <= 0");
     edit::Plan empty_edit{};
-    auto probe = [&](int t) -> std::size_t {
+    auto probe = [&](int t, bool last_row_only) -> std::size_t {
         nn::Ctx c = nn::Ctx::measure();
         ForwardArgs args{};
         args.tokens = t;
         args.max_ctx_tokens = max_ctx_tokens;
         args.compute_logits = true;
-        args.logits_last_row_only = t > kernels::dense::k_max_decode_m;
+        args.logits_last_row_only = last_row_only;
         args.record_taps = true;
         emit_forward(c, weights, nullptr, empty_edit, facts, paths, args);
+        if (kv_resident_active) {
+            auto stg_sc = c.scope();
+            (void)c.alloc_ws(model::KvResident::k_transient_prefill_stage_budget_bytes);
+        }
         return c.total_bytes();
     };
-    std::size_t peak = probe(kernels::dense::k_max_decode_m);
+    const int step_rows = std::max(kernels::dense::k_max_decode_m, std::max(1, max_step_rows));
+    std::size_t peak = probe(step_rows, false);
     for (int g : nn::prefill_measure_grid(max_chunk_tokens)) {
-        peak = std::max(peak, probe(g));
+        peak = std::max(peak, probe(g, g > step_rows));
     }
     return peak;
 }

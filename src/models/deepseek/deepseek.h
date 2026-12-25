@@ -11,9 +11,11 @@
 #include "models/deepseek/vision.h"
 #include "seppia/edit.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -56,6 +58,13 @@ class DeepSeekRuntime final : public ModelRuntime {
     }
     bool has_width(int m) const noexcept override;
     std::span<const int> verify_widths() const noexcept override { return verify_widths_; }
+    bool supports_paged_solo_spec() const noexcept override {
+        return !(state_ && state_->kv_resident_active());
+    }
+    int effective_prefill_chunk_tokens() const noexcept override {
+        return state_ ? state_->prefill_chunk_tokens
+                      : resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
+    }
 
     draft::SharedWeights shared_drafter_weights() const noexcept override;
     std::unique_ptr<draft::Drafter> make_native_drafter(draft::Kind kind,
@@ -64,17 +73,29 @@ class DeepSeekRuntime final : public ModelRuntime {
     void bind_drafter(draft::Drafter* drafter) override { bound_drafter_ = drafter; }
     BatchSpec batch_spec() const noexcept override;
     std::vector<gpu::Backing> working_arenas() const override {
-        return arena_backings(state_->scratch);
+        return state_ ? arena_backings(state_->scratch) : std::vector<gpu::Backing>{};
     }
     void init_batch_pool(const PoolConfig& cfg) override;
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
                            std::size_t vram_floor_bytes = 0) override;
+    int grow_kv_pages(int target_pages, int min_target_pages = 0) override;
+    int shrink_kv_pages(int target_pages, bool release_to_driver = false) override;
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;
+    void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) override;
     void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                             std::span<const int32_t> history_tokens) override;
     void copy_slot(SlotRef dst, SlotRef src) override;
+    void copy_kv_pages(std::span<const int32_t> dst_pages,
+                       std::span<const int32_t> src_pages) override;
+    void invalidate_kv_pages(std::span<const int32_t> page_ids) override;
+    std::size_t host_kv_pages_bytes(std::span<const int32_t> page_ids) const override;
+    void pack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
+                            std::size_t len_bytes, std::byte* dst) const override;
+    void unpack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
+                              std::size_t len_bytes, const std::byte* src) override;
+    KvResidentRuntimeStats kv_resident_stats() const noexcept override;
     SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;
@@ -84,6 +105,13 @@ class DeepSeekRuntime final : public ModelRuntime {
                                        const uint32_t* bitmask_host = nullptr,
                                        int bitmask_stride_words = 0) override;
     BatchResult step_batch(const BatchRequest& req) override;
+    void prepare_page_transfer(Stream stream, std::optional<SlotRef> state_slot) override;
+    bool describe_page_segments(std::span<const int32_t> page_ids,
+                                std::optional<SlotRef> state_slot,
+                                cuda::PackPlan& plan) const override;
+    void finalize_page_unpack(Stream stream, std::optional<SlotRef> state_slot) override;
+    std::vector<int32_t> pack_slot_metadata(SlotRef state_slot) const override;
+    void unpack_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) override;
 
     void set_inputs(std::span<const int32_t> tokens, int position) override;
     const float* run_step(int m) override;
@@ -121,11 +149,13 @@ class DeepSeekRuntime final : public ModelRuntime {
     const float* run_step_impl(int m, bool allow_graph, bool record_verify_history = false);
     PrefillResult prefill_layer_major(const PrefillRequest& req,
                                       const std::vector<EncodedImageSlice>& img_embs);
-    GraphKey make_graph_key(int m, bool record_taps, bool record_verify_history,
-                            int island = -1) const noexcept;
+    GraphKey make_graph_key(int m, bool record_taps, bool record_verify_history, int island = -1,
+                            int batch_bucket_slots = 1, bool is_paged = true) const noexcept;
+    int max_compress_ratio() const noexcept;
+    std::size_t estimate_slot_state_bytes(bool bf16_kv) const noexcept;
+    std::size_t estimate_checkpoint_slot_bytes(bool bf16_kv) const noexcept;
     void reserve_state_engram_stages();
     void ensure_state();
-    std::size_t estimate_state_non_kv_bytes(int ctx_tokens) const noexcept;
     void ensure_spec_buffers();
 
     RuntimeConfig cfg_{};
@@ -142,8 +172,17 @@ class DeepSeekRuntime final : public ModelRuntime {
     std::vector<int> verify_widths_{1, 2, 3, 4, 5};
     std::vector<int32_t> pending_tokens_;
     int pending_pos_ = 0;
-    ParkedState device_ckpt_{};
-    cuda::DeviceBuffer ckpt_logits_dev_;
+    std::vector<int32_t> h_step_tokens_;
+    std::vector<uint8_t> h_step_image_mask_;
+    std::vector<int32_t> h_step_pos_;
+    std::vector<int64_t> h_step_pos64_;
+    std::vector<int32_t> h_step_batch_slot_ids_;
+    std::vector<kernels::SlotInput> h_step_slots_;
+    std::vector<int32_t> h_comp_len_stage_;
+    std::vector<int32_t> h_post_comp_len_stage_;
+    std::array<int64_t, 8> h_comp_pos64_stage_{};
+    std::vector<int32_t> h_prefill_safe_toks_;
+    std::vector<uint8_t> h_prefill_mask_;
     cuda::DeviceBuffer sample_out_dev_;
     cuda::DeviceBuffer sampler_ws_dev_;
     cuda::DeviceBuffer sampler_cnt_dev_;
@@ -162,8 +201,11 @@ class DeepSeekRuntime final : public ModelRuntime {
     int32_t* spec_draft_tokens_host_ = nullptr;
     int32_t* spec_draft_count_host_ = nullptr;
     int32_t* spec_out_token_host_ = nullptr;
-    int mapped_kv_pages_ = 0;
+    int max_slots_ = 1;
     int checkpoint_slots_ = 1;
+    int reserved_kv_pages_ = 0;
+    int init_kv_pages_ = 0;
+    int mapped_kv_pages_ = 0;
     int device_index_ = 0;
     bool batch_pool_initialized_ = false;
 };
