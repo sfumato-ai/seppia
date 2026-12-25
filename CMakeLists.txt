@@ -1217,6 +1217,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu text_stream tests/cpu/text/stream.cpp seppia_text seppia_models_registry_host ${seppia_family_hosts})
   seppia_add_test(cpu text_stream_parser tests/cpu/text/stream_parser.cpp seppia_serve seppia_text nlohmann_json::nlohmann_json)
   seppia_add_test(cpu text_tool_matrix tests/cpu/text/tool_matrix.cpp seppia_text ${seppia_family_hosts} nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu text_repeated_invoke_100x tests/cpu/text/repeated_invoke_100x.cpp seppia_text seppia_models_registry_host ${seppia_family_hosts} nlohmann_json::nlohmann_json)
   seppia_add_test(cpu text_multiturn_chat_matrix tests/cpu/text/multiturn_chat_matrix.cpp seppia_text ${seppia_family_hosts} nlohmann_json::nlohmann_json)
   seppia_add_test(cpu text_grammar tests/cpu/text/grammar.cpp seppia_text seppia_models_registry_host ${seppia_family_hosts} nlohmann_json::nlohmann_json)
   seppia_add_test(cpu image_decode tests/cpu/image/decode.cpp seppia_image)
@@ -1339,7 +1340,7 @@ if(SEPPIA_BUILD_TESTS)
   target_sources(test_cli_validate_core PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/validate_core.cpp")
 
   set_tests_properties(release_matrix PROPERTIES TIMEOUT 600)
-  set_tests_properties(text_multiturn_chat_matrix text_tool_matrix
+  set_tests_properties(text_multiturn_chat_matrix text_tool_matrix text_repeated_invoke_100x
                        models_footprint_conservation planner_properties placement_frontier
                        PROPERTIES TIMEOUT 360)
   set_tests_properties(planner_properties planner_exhaustive PROPERTIES PROCESSORS 4)
@@ -1422,6 +1423,7 @@ if(SEPPIA_BUILD_TESTS)
     text_tokenizer
     text_tekken
     text_tool_matrix
+    text_repeated_invoke_100x
     vision_matrix_and_edges
     stack_headroom
     fuzz_corpus_replay
