@@ -370,12 +370,12 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
     cfg.yarn_beta_fast = gguf_float(file, pfx, "rope.scaling.yarn_beta_fast", cfg.yarn_beta_fast);
     cfg.yarn_beta_slow = gguf_float(file, pfx, "rope.scaling.yarn_beta_slow", cfg.yarn_beta_slow);
     cfg.orig_max_pos = gguf_int(file, pfx, "rope.scaling.original_context_length", cfg.orig_max_pos);
-    if (const auto af = file.kv_f32(std::string(pfx) + "rope.scaling.attn_factor");
-        af.has_value() && *af > 0.0f) {
-        cfg.yarn_mscale = *af;
-    } else if (const auto lm = file.kv_f32(std::string(pfx) + "rope.scaling.yarn_log_multiplier");
-               lm.has_value() && *lm > 0.0f && cfg.yarn_factor > 1.0f) {
-        cfg.yarn_mscale = 1.0f + (*lm) * std::log(cfg.yarn_factor);
+    if (const auto af = file.kv_f64(std::string(pfx) + "rope.scaling.attn_factor");
+        af.has_value() && *af > 0.0) {
+        cfg.yarn_mscale = static_cast<float>(*af);
+    } else if (const auto lm = file.kv_f64(std::string(pfx) + "rope.scaling.yarn_log_multiplier");
+               lm.has_value() && *lm > 0.0 && cfg.yarn_factor > 1.0f) {
+        cfg.yarn_mscale = static_cast<float>(1.0 + (*lm) * std::log(static_cast<double>(cfg.yarn_factor)));
     }
     cfg.ple_ngram_size = gguf_int(file, pfx, "ple.ngram_size", cfg.ple_ngram_size);
     cfg.ple_heads_per_ngram = gguf_int(file, pfx, "ple.heads_per_ngram", cfg.ple_heads_per_ngram);
