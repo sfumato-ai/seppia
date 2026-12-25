@@ -1167,6 +1167,51 @@ def test_static_gpu_buffer_rule() -> None:
         assert not core_hits, f"src/core/ must not hit static-gpu-buffer, got {core_hits}"
 
 
+def test_pp_branch_header_and_launch_dense_pdl() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_pdl_dense_") as td:
+        root = Path(td)
+        write_case(
+            root,
+            "src/kernels/dense/swallow_case.cu",
+            "\n".join(
+                [
+                    "#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13",
+                    "__global__ void __launch_bounds__(256, 4) k_first(const int* x) {",
+                    "#else",
+                    "__global__ void __launch_bounds__(256) k_first(const int* x) {",
+                    "#endif",
+                    "  pdl_wait();",
+                    "  (void)x;",
+                    "}",
+                    "__global__ void k_second_bad(const int* x, int* out) {",
+                    "  pdl_wait();",
+                    "  out[0] = __ldg(x);",
+                    "}",
+                    "__global__ void k_cluster_bad(const int* x, int* out) {",
+                    "  out[0] = __ldg(x);",
+                    "}",
+                    "void run(cudaStream_t s, bool use_pdl, const int* x, int* out) {",
+                    "  launch_dense(k_first, dim3(1), 256, 0, 1, false, use_pdl, s, x);",
+                    "  launch_dense(k_second_bad, dim3(1), 256, 0, 1, false, use_pdl, s, x, out);",
+                    "  pdl_cluster_launch(k_cluster_bad, dim3(2), dim3(256), 2u, 0, s, use_pdl, x, out);",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        findings, _ = perf_lint.scan_tree(root)
+        by_rule: dict[str, list[tuple[str, int]]] = {}
+        for f in findings:
+            by_rule.setdefault(f.rule, []).append((f.file, f.line))
+        assert by_rule.get("pdl-noncoherent-ldg") == [
+            ("src/kernels/dense/swallow_case.cu", 11),
+            ("src/kernels/dense/swallow_case.cu", 14),
+        ], f"expected pdl-noncoherent-ldg on lines 11 and 14, got {by_rule}"
+        assert by_rule.get("pdl-missing-wait") == [
+            ("src/kernels/dense/swallow_case.cu", 19),
+        ], f"expected pdl-missing-wait on line 19, got {by_rule}"
+
+
 def test_empty_tree_fails_closed() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_empty_") as td:
         findings, counts = perf_lint.scan_tree(Path(td))
@@ -1201,9 +1246,10 @@ def main() -> int:
     test_wave_r3_graph_fallback_and_family_perf_gates()
     test_raw_mem_get_info_guardrail()
     test_static_gpu_buffer_rule()
+    test_pp_branch_header_and_launch_dense_pdl()
     test_empty_tree_fails_closed()
     test_live_repo_clean()
-    print("PASS test_perf_lint (22/22)")
+    print("PASS test_perf_lint (23/23)")
     return 0
 
 

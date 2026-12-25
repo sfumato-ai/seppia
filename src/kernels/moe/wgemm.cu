@@ -425,6 +425,11 @@ __global__ void __launch_bounds__(k_nt, 1) wgemm_generic_nongated_kernel(const W
     wgemm_generic_body<0, 0, k_fmt, WgemmMode::up, false, 0, k_tm, false, false, false, true>(g);
 }
 
+template <ExpertFormat k_fmt, int k_tm>
+__global__ void __launch_bounds__(k_nt, 1) wgemm_generic_s8tc_nongated_kernel(const WgemmArgs g) {
+    wgemm_generic_body<0, 0, k_fmt, WgemmMode::up, false, 0, k_tm, false, false, true, true>(g);
+}
+
 template <ExpertFormat k_fmt, bool k_split, int k_tm, bool k_softcap>
 __global__ void __launch_bounds__(k_nt, 1)
 wgemm_generic_lora_kernel(const WgemmArgs g, const float2* __restrict__ delta_gu) {
@@ -746,7 +751,10 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
     if constexpr (k_is_up) {
         SEPPIA_CHECK(is_supported_moe_act_layout(layout, work.shape.act), tag);
         if (layout == GateUpLayout::nongated) {
-            SEPPIA_CHECK(delta_gu == nullptr && exp_layout == ExpertLayout::row_major, tag);
+            SEPPIA_CHECK(delta_gu == nullptr &&
+                             (exp_layout == ExpertLayout::row_major ||
+                              exp_layout == ExpertLayout::s8tc_16x256),
+                         tag);
         }
     }
     if (exp_layout == ExpertLayout::s8tc_16x256) {
@@ -763,13 +771,13 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
         SEPPIA_CHECK(scales != nullptr, tag);
         SEPPIA_CHECK((work.shape.hidden % 32) == 0 && (work.shape.inter % 32) == 0, tag);
         if constexpr (k_is_up) {
-            SEPPIA_CHECK(layout == GateUpLayout::split, tag);
+            SEPPIA_CHECK(layout != GateUpLayout::interleaved, tag);
         }
     } else if (fmt == ExpertFormat::fp8_block) {
         SEPPIA_CHECK(scales != nullptr, tag);
         SEPPIA_CHECK((work.shape.hidden % 128) == 0 && (work.shape.inter % 128) == 0, tag);
         if constexpr (k_is_up) {
-            SEPPIA_CHECK(layout == GateUpLayout::split, tag);
+            SEPPIA_CHECK(layout != GateUpLayout::interleaved, tag);
         }
     }
     SEPPIA_CHECK(k_val > 0 && (k_val % k_bk) == 0 && (k_val % expert_block_qk(fmt)) == 0, tag);
@@ -790,6 +798,18 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
 
     if constexpr (k_is_up) {
         if (nongated) {
+            if (exp_layout == ExpertLayout::s8tc_16x256) {
+                dispatch_moe_s8tc_fmt(fmt, [&](auto fmt_tag) {
+                    dispatch_bool(tr == 32, [&](auto tr32_c) {
+                        constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
+                        wgemm_generic_s8tc_nongated_kernel<std::decay_t<decltype(fmt_tag)>::value,
+                                                           k_tm>
+                            <<<static_cast<unsigned>(grid), k_nt, 0, stream>>>(g);
+                        CUDA_CHECK(cudaGetLastError());
+                    });
+                });
+                return;
+            }
             dispatch_expert_format(fmt, [&](auto fmt_tag) {
                 dispatch_bool(tr == 32, [&](auto tr32_c) {
                     constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;

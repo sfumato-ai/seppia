@@ -153,6 +153,33 @@ class CheckCudaSanitizersTest(unittest.TestCase):
                 rc_empty = mod.main(["--build", str(root), "--filter", "does_not_exist"])
                 self.assertEqual(rc_empty, 2)
 
+    def test_wrapper_commands_enable_target_processes_all(self) -> None:
+        direct = mod.DiscoveredTest(
+            name="kernels_gdn",
+            command=("/tmp/build/test_kernels_gdn",),
+            supports_fast=False,
+        )
+        py_wrapper = mod.DiscoveredTest(
+            name="allocation_parity",
+            command=("python3", "scripts/check_allocation_trace.py", "/tmp/build/test_allocation_trace"),
+            supports_fast=False,
+        )
+        sh_wrapper = mod.DiscoveredTest(
+            name="shell_wrap",
+            command=("/usr/bin/env", "bash", "run.sh"),
+            supports_fast=False,
+        )
+        direct_cmd = mod.build_sanitizer_cmd("/fake/cs", direct, "memcheck", True, False)
+        self.assertNotIn("--target-processes", direct_cmd)
+
+        py_cmd = mod.build_sanitizer_cmd("/fake/cs", py_wrapper, "memcheck", True, False)
+        self.assertIn("--target-processes", py_cmd)
+        self.assertEqual(py_cmd[py_cmd.index("--target-processes") + 1], "all")
+
+        sh_cmd = mod.build_sanitizer_cmd("/fake/cs", sh_wrapper, "racecheck", True, False)
+        self.assertIn("--target-processes", sh_cmd)
+        self.assertEqual(sh_cmd[sh_cmd.index("--target-processes") + 1], "all")
+
 
 if __name__ == "__main__":
     unittest.main()

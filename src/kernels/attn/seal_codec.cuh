@@ -957,21 +957,20 @@ __device__ __forceinline__ void write_bms_aux(char* aux_blk, int kv, uint16_t u_
 __device__ __forceinline__ void prepare_residual(const float (&x)[4], const float (&mu_hat)[4],
                                                  float (&z_fp16)[4], uint16_t& a_bf16) {
     float r[4];
-#pragma unroll
-    for (int e = 0; e < 4; ++e) r[e] = x[e] - mu_hat[e];
-    const float e_bar = warp_reduce_sum(r[0] + r[1] + r[2] + r[3]) * (1.0f / 128.0f);
     float ss = 0.0f;
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
-        const float df = r[e] - e_bar;
-        ss = fmaf(df, df, ss);
+        r[e] = x[e] - mu_hat[e];
+        ss = fmaf(r[e], r[e], ss);
     }
     const float rho = fmaxf(sqrtf(warp_reduce_sum(ss) * (1.0f / 128.0f)), 1e-12f);
     a_bf16 = f32_to_bf16_bits(rho * (1.0f / k_seal_sigma_c));
-    const float inv_scale = k_seal_sigma_c / rho;
+    const float a_val = bf16_bits_to_f32(a_bf16);
+    const float inv_scale = (a_val > 0.0f) ? (1.0f / a_val) : 0.0f;
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
-        z_fp16[e] = __half2float(__float2half_rn(r[e] * inv_scale));
+        const float z = fminf(fmaxf(r[e] * inv_scale, -65504.0f), 65504.0f);
+        z_fp16[e] = __half2float(__float2half_rn(z));
     }
 }
 

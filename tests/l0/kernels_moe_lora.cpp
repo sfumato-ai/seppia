@@ -607,6 +607,104 @@ void test_moe_lora_over_65535_pairs(const GpuContext& ctx) {
     std::printf("  moe_lora_over_65535_pairs (pairs=%d): PASS\n", kPairs);
 }
 
+void test_moe_lora_inactive_slots_and_wide_m(const GpuContext& ctx) {
+    constexpr int kH = 128;
+    constexpr int kI = 64;
+    constexpr int kE = 4;
+    constexpr int kK = 2;
+    constexpr int kR = 8;
+    constexpr int kM = 12;
+
+    moe::Shape shape{};
+    shape.hidden = kH;
+    shape.inter = kI;
+    shape.experts = kE;
+    shape.top_k = kK;
+
+    std::vector<uint16_t> x_h(static_cast<std::size_t>(kM) * kH, f32_to_bf16(0.5f));
+    std::vector<uint16_t> a1_h(static_cast<std::size_t>(kR) * kH, f32_to_bf16(0.25f));
+    std::vector<uint16_t> a3_h(static_cast<std::size_t>(kR) * kH, f32_to_bf16(0.5f));
+    std::vector<uint16_t> b1_h(static_cast<std::size_t>(kE) * kI * kR);
+    std::vector<uint16_t> b3_h(static_cast<std::size_t>(kE) * kI * kR);
+    for (int e = 0; e < kE; ++e) {
+        const uint16_t v1 = f32_to_bf16(0.25f * static_cast<float>(e + 1));
+        const uint16_t v3 = f32_to_bf16(0.125f * static_cast<float>(e + 1));
+        for (int i = 0; i < kI * kR; ++i) {
+            b1_h[static_cast<std::size_t>(e) * kI * kR + i] = v1;
+            b3_h[static_cast<std::size_t>(e) * kI * kR + i] = v3;
+        }
+    }
+
+    std::vector<int32_t> idx_h(static_cast<std::size_t>(kM) * kK, -1);
+    std::vector<float> wts_h(static_cast<std::size_t>(kM) * kK, 0.0f);
+    for (int m = 0; m < kM; ++m) {
+        if (m % 3 == 2) continue;
+        idx_h[static_cast<std::size_t>(m) * kK + 0] = m % kE;
+        idx_h[static_cast<std::size_t>(m) * kK + 1] = (m + 1) % kE;
+        wts_h[static_cast<std::size_t>(m) * kK + 0] = 0.6f;
+        wts_h[static_cast<std::size_t>(m) * kK + 1] = 0.4f;
+    }
+
+    DeviceArray<uint16_t> d_x(x_h), d_a1(a1_h), d_a3(a3_h), d_b1(b1_h), d_b3(b3_h);
+    DeviceArray<int32_t> d_idx(idx_h);
+    DeviceArray<float> d_wts(wts_h);
+    DeviceArray<float2> d_delta(static_cast<std::size_t>(kM) * kK * kI);
+    DeviceArray<float> d_z_up(static_cast<std::size_t>(kM) * kK * kR);
+
+    moe::ExpertLora lora{};
+    lora.n_w1 = 1;
+    lora.w1[0] = {d_a1.get(), d_b1.get(), 1, kE, kR, 1.0f};
+    lora.n_w3 = 1;
+    lora.w3[0] = {d_a3.get(), d_b3.get(), 1, kE, kR, 1.0f};
+    moe::lora_gate_up_decode(d_x.get(), kM, d_idx.get(), lora, d_delta.get(), d_z_up.get(), shape,
+                             ctx.stream.get());
+    ctx.sync();
+
+    const auto delta_h = d_delta.download();
+    for (int p = 0; p < kM * kK; ++p) {
+        const int e = idx_h[static_cast<std::size_t>(p)];
+        const float2 d0 = delta_h[static_cast<std::size_t>(p) * kI];
+        if (e < 0) {
+            SEPPIA_TEST_EQ(d0.x, 0.0f);
+            SEPPIA_TEST_EQ(d0.y, 0.0f);
+        } else {
+            const float exp1 = (0.5f * 0.25f * kH) * (0.25f * static_cast<float>(e + 1)) * kR;
+            const float exp3 = (0.5f * 0.5f * kH) * (0.125f * static_cast<float>(e + 1)) * kR;
+            SEPPIA_TEST_CHECK(std::abs(d0.x - exp1) < 1e-2f);
+            SEPPIA_TEST_CHECK(std::abs(d0.y - exp3) < 1e-2f);
+        }
+    }
+
+    std::vector<uint16_t> act_h(static_cast<std::size_t>(kM) * kK * kI, f32_to_bf16(0.5f));
+    std::vector<uint16_t> a2_h(static_cast<std::size_t>(kE) * kR * kI, f32_to_bf16(0.25f));
+    std::vector<uint16_t> b2_h(static_cast<std::size_t>(kH) * kR, f32_to_bf16(0.5f));
+    DeviceArray<uint16_t> d_act(act_h), d_a2(a2_h), d_b2(b2_h);
+    DeviceArray<float> d_out(static_cast<std::size_t>(kM) * kH);
+    d_out.zero(ctx.stream.get());
+    DeviceArray<float> d_z_down(static_cast<std::size_t>(kM) * kK * kR);
+    DeviceArray<float> d_z_sum(static_cast<std::size_t>(kM) * kR);
+
+    moe::ExpertLora lora_d{};
+    lora_d.n_w2 = 1;
+    lora_d.w2[0] = {d_a2.get(), d_b2.get(), kE, 1, kR, 1.0f};
+    moe::lora_down_decode(d_act.get(), kM, d_idx.get(), d_wts.get(), lora_d, nullptr, nullptr,
+                          d_out.get(), nullptr, nullptr, d_z_down.get(), d_z_sum.get(), shape,
+                          ctx.stream.get());
+    ctx.sync();
+
+    const auto out_h = d_out.download();
+    for (int m = 0; m < kM; ++m) {
+        const float got = out_h[static_cast<std::size_t>(m) * kH];
+        if (m % 3 == 2) {
+            SEPPIA_TEST_EQ(got, 0.0f);
+        } else {
+            const float exp = (0.5f * 0.25f * kI) * (0.5f * kR);
+            SEPPIA_TEST_CHECK(std::abs(got - exp) < 1e-2f);
+        }
+    }
+    std::printf("  moe_lora_inactive_slots_and_wide_m (G19, m=%d): PASS\n", kM);
+}
+
 }  // namespace
 
 int main() {
@@ -621,5 +719,6 @@ int main() {
         run_moe_lora_s8tc_case(ctx, weights::ExpertFormat::q4_k, weights::GateUpLayout::interleaved,
                                true, 4, 19);
         test_moe_lora_over_65535_pairs(ctx);
+        test_moe_lora_inactive_slots_and_wide_m(ctx);
     });
 }

@@ -59,7 +59,6 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
     }
     const int ctx_len =
         is_tree ? (static_cast<int>(p0) + sm.s_anc_len) : static_cast<int>(p0 + mi + 1);
-    const int cache_len = static_cast<int>(p0 + m);
     const int n_pool_blocks =
         (is_tree ? static_cast<int>(p0) : ctx_len) / compress_ratio;
     const bool is_sparse =
@@ -76,8 +75,15 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
     const bool ring_mode = (Tag::k_kind == GqaKvKind::bf16) && (window > 0) &&
                            (block_table == nullptr) && !is_sparse && ((m == 1) || ring_overlay);
 
+    constexpr int k_fixed_chunk_tiles = 16;
     const int n_tiles = (total_slots + k_tc_tile - 1) / k_tc_tile;
-    const int eff_splits = (splits <= 1 || n_tiles <= 1) ? 1 : min(splits, n_tiles);
+    const int chunk_tiles = (splits <= 1 || n_tiles <= splits * k_fixed_chunk_tiles)
+                                ? k_fixed_chunk_tiles
+                                : ((n_tiles + splits - 1) / splits);
+    const int eff_splits =
+        (splits <= 1 || n_tiles <= chunk_tiles)
+            ? 1
+            : min(splits, (n_tiles + chunk_tiles - 1) / chunk_tiles);
     if (sp >= eff_splits) {
         if (splits > 1 && tid < 8) {
             const int q_local = q_group * 8 + tid;
@@ -92,7 +98,7 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
         return;
     }
 
-    const int boundary = Tag::k_is_seal ? kv::seal_boundary(cache_len) : 0;
+    const int boundary = Tag::k_is_seal ? kv::seal_boundary(static_cast<int>(p0)) : 0;
 
     for (int step = 0; step < 2; ++step) {
         const int r = step * k_tc_nw + warp;
@@ -104,8 +110,9 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
     }
     __syncthreads();
 
-    const int tile_lo = (sp * n_tiles) / eff_splits;
-    const int tile_hi = ((sp + 1) * n_tiles) / eff_splits;
+    const int tile_lo = sp * chunk_tiles;
+    const int tile_hi =
+        (sp + 1 == eff_splits) ? n_tiles : min(tile_lo + chunk_tiles, n_tiles);
     const int32_t* const sel_row =
         is_sparse ? (selected_blocks + static_cast<std::size_t>(mi) * top_blocks) : nullptr;
 
@@ -249,13 +256,15 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
                     const float av0 = bf16_bits_to_f32(__ldg(
                         reinterpret_cast<const uint16_t*>(vc_base + hb0_b * k_vb + Tag::k_bv * 256) +
                         k_sm));
-                    sm.s_p[0][qh][k_sm] = __half_as_ushort(__float2half_rn(p * av0));
+                    sm.s_p[0][qh][k_sm] = __half_as_ushort(
+                        __float2half_rn(fminf(fmaxf(p * av0, -65504.0f), 65504.0f)));
                     if constexpr (HeadDim == 256) {
                         const float av1 = bf16_bits_to_f32(__ldg(
                             reinterpret_cast<const uint16_t*>(
                                 vc_base + (hb0_b + 1) * k_vb + Tag::k_bv * 256) +
                             k_sm));
-                        sm.s_p[1][qh][k_sm] = __half_as_ushort(__float2half_rn(p * av1));
+                        sm.s_p[1][qh][k_sm] = __half_as_ushort(
+                            __float2half_rn(fminf(fmaxf(p * av1, -65504.0f), 65504.0f)));
                     }
                     if (k_sm == 0) {
                         sm.s_alpha[qh] = alpha;
@@ -491,17 +500,32 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
     const int q_group = static_cast<int>(blockIdx.z) % q_groups;
     const int mi = m_group * k_dm_nw + warp;
 
+    __shared__ int s_bounds[3];
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int max_ctx = static_cast<int>(p0 + m);
-    const int boundary = Tag::k_is_seal ? kv::seal_boundary(max_ctx) : 0;
-    const int k_base = (window > 0 && static_cast<int>(p0 + 1) > window)
-                           ? ((static_cast<int>(p0 + 1) - window) & ~15)
-                           : 0;
-    const int span = max_ctx - k_base;
+    const int boundary = Tag::k_is_seal ? kv::seal_boundary(static_cast<int>(p0)) : 0;
     const bool ring_mode = (Tag::k_kind == GqaKvKind::bf16) && (window > 0) &&
                            (block_table == nullptr) && (k_win != nullptr) && (v_win != nullptr);
 
-    const int eff_splits = (splits == 1 || span <= 16) ? 1 : min(splits, (span + 15) / 16);
+    if (tid == 0) {
+        constexpr int k_fixed_chunk_tokens = 256;
+        const int max_ctx = static_cast<int>(p0 + m);
+        const int k_base = (!Tag::k_is_seal && window > 0 && static_cast<int>(p0 + 1) > window)
+                               ? ((static_cast<int>(p0 + 1) - window) & ~15)
+                               : 0;
+        const int base_span = static_cast<int>(p0 + 1) - k_base;
+        const int full_span = max_ctx - k_base;
+        const int chunk = (splits <= 1 || base_span <= splits * k_fixed_chunk_tokens)
+                              ? k_fixed_chunk_tokens
+                              : ((((base_span + splits - 1) / splits) + 15) & ~15);
+        const int es =
+            (splits <= 1 || full_span <= chunk) ? 1 : min(splits, (full_span + chunk - 1) / chunk);
+        const int lo = k_base + sp * chunk;
+        s_bounds[0] = es;
+        s_bounds[1] = lo;
+        s_bounds[2] = (sp + 1 == es) ? max_ctx : min(lo + chunk, max_ctx);
+    }
+    __syncthreads();
+    const int eff_splits = s_bounds[0];
     if (splits > 1 && sp >= eff_splits) {
         if (mi < m && lane < 8) {
             const int q_local = q_group * 8 + lane;
@@ -515,6 +539,10 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
         }
         return;
     }
+
+    const int s_lo = s_bounds[1];
+    const int s_hi = s_bounds[2];
+    const int max_ctx = static_cast<int>(p0 + m);
 
     auto* const s_q = reinterpret_cast<uint16_t*>(smc + S::k_q_off);
     auto* const s_k = reinterpret_cast<uint16_t*>(smc + S::k_k_off);
@@ -533,9 +561,6 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
     }
     __syncthreads();
 
-    const int chunk = (((span + eff_splits - 1) / eff_splits) + 15) & ~15;
-    const int s_lo = k_base + sp * chunk;
-    const int s_hi = (s_lo + chunk < max_ctx) ? (s_lo + chunk) : max_ctx;
     const bool is_tree = (tree_attn_mask != nullptr);
     const uint64_t my_tree_mask =
         (is_tree && mi < m) ? (tree_attn_mask[mi] & prefix_bitmask_u64(m)) : 0ULL;

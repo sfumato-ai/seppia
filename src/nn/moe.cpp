@@ -597,7 +597,7 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
         }
     }
 
-    if (combine_out.data == nullptr) return;
+    if (combine_out.empty()) return;
     auto* out_u16 = reinterpret_cast<std::uint16_t*>(combine_out.data);
     if (!c.is_measuring()) {
         kernels::moe::combine(down_u16, wts_out.data, tokens, out_u16, c.stream, self.shape);

@@ -230,7 +230,7 @@ moe_merge_kernel(SpillMergeArgs args, int warm_ctas, int ch_tiles, std::size_t s
     }
 
     if (tid == 0) {
-        const uint32_t expected = *args.seq_dev;
+        const uint32_t expected = pdl_load_gpu_relaxed_u32(args.seq_dev);
         uint32_t aborted = 0u;
         if (expected == 0u) {
             aborted = 1u;

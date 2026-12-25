@@ -171,7 +171,7 @@ gates_fused_kernel(gate::Args a) {
             return make_float4(round_bf16(p0.x + p1.x), round_bf16(p0.y + p1.y),
                                round_bf16(p0.z + p1.z), round_bf16(p0.w + p1.w));
         } else {
-            const float4 sc = __ldg(reinterpret_cast<const float4*>(
+            const float4 sc = ld_ro_weight_f32x4(reinterpret_cast<const float4*>(
                 a.w_down_scales + static_cast<std::size_t>(g) * k_gate_rank + rank * C::k_rpc));
             constexpr float k_u = Traits::scale_unit();
             return make_float4(round_bf16((p0.x + p1.x) * (sc.x * k_u)),
@@ -417,7 +417,7 @@ gates_down_non_coop_kernel(gate::Args a) {
             v = make_float4(round_bf16(p0.x + p1.x), round_bf16(p0.y + p1.y),
                             round_bf16(p0.z + p1.z), round_bf16(p0.w + p1.w));
         } else {
-            const float4 sc = __ldg(reinterpret_cast<const float4*>(
+            const float4 sc = ld_ro_weight_f32x4(reinterpret_cast<const float4*>(
                 a.w_down_scales + static_cast<std::size_t>(g) * k_gate_rank + rank * C::k_rpc));
             constexpr float k_u = Traits::scale_unit();
             v = make_float4(round_bf16((p0.x + p1.x) * (sc.x * k_u)),

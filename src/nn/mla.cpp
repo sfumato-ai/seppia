@@ -143,7 +143,7 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
         }
     }
 
-    if (update_cache && is_kv_source && kv_lat.data != nullptr &&
+    if (update_cache && is_kv_source && !kv_lat.empty() &&
         (c.is_measuring() || cache.compressed_kv != nullptr)) {
         const int prev_comp = cache.compress_len;
         const int new_comp = (pos_base + tokens) / ratio - pos_base / ratio;

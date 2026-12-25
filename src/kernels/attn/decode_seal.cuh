@@ -501,9 +501,10 @@ inline void launch_seal_decode_impl(SealDecodeParams p, const gpu::Facts& facts,
                                     Stream stream) {
     constexpr std::size_t k_smem = SealDecodeSmem<M>::k_bytes;
     auto fn = seal_decode_kernel<M, B_K, B_V, Evict, Tree>;
-    static const int occ = cached_occupancy_blocks(fn, k_smem, k_nt);
+    set_dynamic_smem_once(fn, k_smem);
+    constexpr int k_fixed_occ = 2;
     const int sms = facts.sms > 0 ? facts.sms : 1;
-    const int max_grid = (sms * occ) / k_hkv;
+    const int max_grid = (sms * k_fixed_occ) / k_hkv;
     const int cs = std::clamp(max_grid, 1, k_max_splits);
     p.cs = cs;
     const dim3 grid(static_cast<unsigned>(cs), static_cast<unsigned>(k_hkv));
