@@ -1,6 +1,6 @@
 #include "core/math.h"
 #include "gpu/layout.h"
-#include "gpu/profile.h"
+#include "seppia/gpu.h"
 #include "models/common/kv_resident_host.h"
 #include "models/common/registry.h"
 #include "models/deepseek/probe.h"
@@ -34,7 +34,7 @@ gpu::DeviceSnapshot make_dev(int id, std::size_t total_gib, std::size_t free_gib
     d.facts.vram_bytes = total_gib * k_gib;
     d.facts.l2_bytes = 72 * k_mib;
     d.facts.has_fp8 = true;
-    d.facts.has_vmm = true;
+    d.facts.can_map_host_memory = true;
     d.total_vram_bytes = total_gib * k_gib;
     d.cuda_free_bytes = free_gib * k_gib;
     d.vmm_granularity_bytes = k_vmm_gran;
@@ -45,8 +45,10 @@ gpu::HostSnapshot make_host(std::size_t ram_gib, std::size_t avail_gib, std::siz
     gpu::HostSnapshot h{};
     h.mem.total_bytes = ram_gib * k_gib;
     h.mem.available_bytes = avail_gib * k_gib;
+    h.mem.commit_available_bytes = avail_gib * k_gib;
     h.pin_limit_bytes = pin_gib * k_gib;
     h.pin_headroom_bytes = 2 * k_gib;
+    h.page_bytes = 4096;
     h.usable_physical_cores = 16;
     return h;
 }
@@ -106,8 +108,6 @@ void test_vmm_option_a_footprint_and_m2_fields() {
 
     SEPPIA_TEST_EQ(fp8.page_tokens, 16);
     SEPPIA_TEST_EQ(bf16.page_tokens, 16);
-    SEPPIA_TEST_EQ(fp8.granularity_bytes, k_vmm_gran);
-    SEPPIA_TEST_EQ(bf16.granularity_bytes, k_vmm_gran);
     SEPPIA_TEST_EQ(fp8.vmm_grow_chunk_bytes, k_vmm_gran);
     SEPPIA_TEST_EQ(bf16.vmm_grow_chunk_bytes, k_vmm_gran);
 
@@ -117,8 +117,8 @@ void test_vmm_option_a_footprint_and_m2_fields() {
     SEPPIA_TEST_CHECK(bf16.bytes_per_slot_state > fp8.bytes_per_slot_state);
     SEPPIA_TEST_CHECK(fp8.bytes_per_checkpoint > 0);
     SEPPIA_TEST_CHECK(bf16.bytes_per_checkpoint > fp8.bytes_per_checkpoint);
-    SEPPIA_TEST_EQ(fp8.bytes_per_verify_row, std::size_t{0});
-    SEPPIA_TEST_EQ(bf16.bytes_per_verify_row, std::size_t{0});
+    SEPPIA_TEST_CHECK(fp8.bytes_per_verify_row > 0);
+    SEPPIA_TEST_CHECK(bf16.bytes_per_verify_row > 0);
 
     for (int pages : {1, 64, 512, 4096, 65536}) {
         const std::size_t exact_fp8_kv =
@@ -141,6 +141,10 @@ void test_bounded_score_scratch_and_1m_elastic_and_kv_resident_plan() {
     test::TempDir tmp("seppia_mla_paged_plan_1m");
     write_minimal_checkpoint(tmp.path());
 
+    ModelConfig cfg64k = default_config();
+    cfg64k.max_position_embeddings = 65536;
+    const gpu::ModelFootprint fp64k = probe_deepseek(tmp.path(), cfg64k);
+
     ModelConfig cfg = default_config();
     cfg.max_position_embeddings = 1048576;
     const gpu::ModelFootprint fp = probe_deepseek(tmp.path(), cfg);
@@ -148,7 +152,9 @@ void test_bounded_score_scratch_and_1m_elastic_and_kv_resident_plan() {
     const std::size_t unbounded_1m =
         static_cast<std::size_t>(k_prefill_chunk_tokens) * std::size_t{1048576} * sizeof(float);
     SEPPIA_TEST_CHECK(fp.prefill.minimum_bytes < unbounded_1m);
-    SEPPIA_TEST_CHECK(fp.prefill.minimum_bytes < std::size_t{512} * k_mib);
+    SEPPIA_TEST_CHECK(fp.prefill.minimum_bytes >= fp64k.prefill.minimum_bytes);
+    SEPPIA_TEST_CHECK(fp.prefill.minimum_bytes - fp64k.prefill.minimum_bytes <=
+                      std::size_t{128} * k_mib);
 
     gpu::ModelFootprint plan_fp = fp;
     plan_fp.static_dense_bytes = 4 * k_gib;
@@ -167,6 +173,12 @@ void test_bounded_score_scratch_and_1m_elastic_and_kv_resident_plan() {
         req.max_batch_slots = 8;
         req.max_decode_m = 8;
         req.kv_grow = true;
+        req.pool_limits = gpu::build_pool_limits(gpu::PoolLimitsInput{
+            .max_slots = 8,
+            .recommended_max_slots = 8,
+            .checkpoint_slots = 4,
+            .requested_max_batch_slots = 8,
+        });
         const gpu::MemoryPlan mp = gpu::plan_memory(devs_96g, host_big, plan_fp, req);
         SEPPIA_TEST_CHECK(mp.is_feasible);
         SEPPIA_TEST_EQ(mp.fitted_ctx_tokens, 1048576);
@@ -202,7 +214,7 @@ void test_bounded_score_scratch_and_1m_elastic_and_kv_resident_plan() {
         req.max_decode_m = 8;
         req.kv_grow = true;
         req.kv_resident_mode = gpu::KvResidentMode::auto_pick;
-        req.kv_host_mode = tier::HostMode::off;
+        req.kv_host_mode = tier::HostMode::disabled;
         req.kv_host_budget_bytes = 0;
         const gpu::MemoryPlan mp = gpu::plan_memory(devs_24g, host_tiny, tight_fp, req);
         SEPPIA_TEST_CHECK(!mp.uses_kv_resident());
@@ -251,7 +263,8 @@ void test_single_plane_kv_resident_mirror_core() {
     ops.free_slab = [](model::KvResidentSlab& s) { s.host_ptr = nullptr; };
 
     model::KvResidentMirrorCore core(cfg, planes, std::move(ops));
-    SEPPIA_TEST_EQ(core.ensure_pages(100), 128);
+    SEPPIA_TEST_EQ(core.ensure_pages(100), 2);
+    SEPPIA_TEST_EQ(core.mapped_pages(), 128);
     SEPPIA_TEST_CHECK(core.host_k_ptr(0, 0) != nullptr);
     SEPPIA_TEST_CHECK(core.host_k_ptr(3, 99) != nullptr);
     SEPPIA_TEST_CHECK(core.host_v_ptr(0, 0) == nullptr);
@@ -265,7 +278,7 @@ void test_single_plane_kv_resident_mirror_core() {
 }
 
 void test_schedule_page_tokens_and_generalized_rollback_math() {
-    Schedule s_default = Schedule::default_v41(40);
+    Schedule s_default = Schedule::default_schedule(40);
     SEPPIA_TEST_EQ(s_default.num_kv_sources(), 4);
     SEPPIA_TEST_EQ(s_default.page_tokens(), 16);
 
@@ -278,19 +291,10 @@ void test_schedule_page_tokens_and_generalized_rollback_math() {
             for (int n_acc = 1; n_acc <= 5; ++n_acc) {
                 const int prev_comp = start_pos / ratio;
                 const RollbackCompressResult r =
-                    compute_rollback_compress_state(start_pos, n_acc, ratio, prev_comp);
+                    compute_rollback_compress_state(start_pos, prev_comp, n_acc, ratio);
                 const int end_pos = start_pos + n_acc;
-                SEPPIA_TEST_EQ(r.kept_comp_len, end_pos / ratio);
-                SEPPIA_TEST_EQ(r.tail_valid, end_pos % ratio);
-                if (r.tail_valid == 0) {
-                    SEPPIA_TEST_CHECK(!r.needs_tail_restore);
-                } else if (end_pos - r.tail_valid < start_pos) {
-                    SEPPIA_TEST_CHECK(r.needs_tail_restore);
-                    SEPPIA_TEST_EQ(r.history_index, -1);
-                } else {
-                    SEPPIA_TEST_CHECK(r.needs_tail_restore);
-                    SEPPIA_TEST_EQ(r.history_index, (end_pos - 1) - start_pos);
-                }
+                SEPPIA_TEST_EQ(r.compress_len, end_pos / ratio);
+                SEPPIA_TEST_EQ(r.state_valid, end_pos % ratio);
             }
         }
     }

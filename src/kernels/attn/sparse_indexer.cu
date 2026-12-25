@@ -111,7 +111,7 @@ __device__ __forceinline__ uint32_t safe_score_key(float s) {
 }
 
 template <bool Masked, mla::LatentKvFormat KvFmt>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 2)
 score_rows_tiled_kernel(const __nv_bfloat16* __restrict__ iq, const float* __restrict__ iw,
                         const uint8_t* __restrict__ ik_cache, const int32_t* __restrict__ block_table,
                         const int32_t* __restrict__ batch_slot_ids, int block_table_stride,

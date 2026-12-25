@@ -57,7 +57,7 @@ static_assert(std::is_trivially_copyable_v<UvaSlicePlan>);
 static_assert(!std::is_polymorphic_v<UvaSlicePlan>);
 
 struct HostTableUvaView {
-    std::array<const void*, k_max_uva_slices> slice_ptrs{};
+    const void* slice_ptrs[k_max_uva_slices]{};
     uint32_t slice_count = 0;
     uint32_t row_shift = 0;
     uint64_t row_mask = 0;

@@ -3007,11 +3007,15 @@ void test_dflash2_clear_caches_and_recapture(GpuContext& ctx) {
             df.propose(77, static_cast<int>(prompt_toks.size()), 0.0f, 19ULL, ctx.stream.get());
         ctx.sync();
         RoundOut out{};
-        out.propose_toks.resize(static_cast<std::size_t>(p.max_tokens));
-        CUDA_CHECK(cudaMemcpy(out.propose_toks.data(), p.tokens_dev,
-                              out.propose_toks.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(&out.propose_cnt, p.count_dev, sizeof(int32_t),
                               cudaMemcpyDeviceToHost));
+        SEPPIA_TEST_CHECK(out.propose_cnt >= 0 && out.propose_cnt <= p.max_tokens);
+        out.propose_toks.resize(static_cast<std::size_t>(out.propose_cnt));
+        if (!out.propose_toks.empty()) {
+            CUDA_CHECK(cudaMemcpy(out.propose_toks.data(), p.tokens_dev,
+                                  out.propose_toks.size() * sizeof(int32_t),
+                                  cudaMemcpyDeviceToHost));
+        }
         if (tree_mode) {
             SEPPIA_TEST_CHECK(p.tree_spec_dev != nullptr);
             CUDA_CHECK(cudaMemcpy(&out.tree, p.tree_spec_dev, sizeof(out.tree),
@@ -3021,11 +3025,15 @@ void test_dflash2_clear_caches_and_recapture(GpuContext& ctx) {
                                                static_cast<int>(prompt_toks.size()) + 1, 0.0f,
                                                23ULL, ctx.stream.get());
         ctx.sync();
-        out.advance_toks.resize(static_cast<std::size_t>(adv.max_tokens));
-        CUDA_CHECK(cudaMemcpy(out.advance_toks.data(), adv.tokens_dev,
-                              out.advance_toks.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(&out.advance_cnt, adv.count_dev, sizeof(int32_t),
                               cudaMemcpyDeviceToHost));
+        SEPPIA_TEST_CHECK(out.advance_cnt >= 0 && out.advance_cnt <= adv.max_tokens);
+        out.advance_toks.resize(static_cast<std::size_t>(out.advance_cnt));
+        if (!out.advance_toks.empty()) {
+            CUDA_CHECK(cudaMemcpy(out.advance_toks.data(), adv.tokens_dev,
+                                  out.advance_toks.size() * sizeof(int32_t),
+                                  cudaMemcpyDeviceToHost));
+        }
         return out;
     };
 

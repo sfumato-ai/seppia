@@ -222,6 +222,13 @@ class FixedStubDrafter final : public draft::Drafter {
     }
     void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
                       Stream) override {}
+    void save_checkpoint(Stream) override {}
+    void restore_checkpoint(Stream) override {}
+    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+    std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
+    void clear_caches() override {}
 
   private:
     std::array<int32_t, 2> toks_{};
@@ -259,7 +266,7 @@ void test_paged_vs_linear_bit_identity(GpuContext& ctx) {
          {attn::mla::LatentKvFormat::fp8_fp4, attn::mla::LatentKvFormat::fp16}) {
         const std::size_t win_row_b = attn::mla::window_row_bytes(fmt);
         const std::size_t comp_row_b = attn::mla::compressed_row_bytes(fmt);
-        const std::size_t idx_row_b = attn::sparse_indexer::k_row_bytes(fmt);
+        const std::size_t idx_row_b = attn::sparse_indexer::row_bytes(fmt);
 
         DeviceArray<uint8_t> win_cache(static_cast<std::size_t>(k_ring) * win_row_b);
         if (fmt == attn::mla::LatentKvFormat::fp16) {
@@ -719,7 +726,7 @@ void test_padded_c8_bucket_and_l20_mask_isolation(GpuContext& ctx) {
     const std::size_t win_slot_b = static_cast<std::size_t>(k_ring) * win_row_b;
     const std::size_t comp_row_b =
         attn::mla::compressed_row_bytes(attn::mla::LatentKvFormat::fp8_fp4);
-    const std::size_t idx_row_b = attn::sparse_indexer::k_row_bytes(attn::mla::LatentKvFormat::fp8_fp4);
+    const std::size_t idx_row_b = attn::sparse_indexer::row_bytes(attn::mla::LatentKvFormat::fp8_fp4);
 
     const std::vector<int32_t> slot_ids_h = {0, 2, 5, 7, -1, -1, -1, -1};
     const std::vector<int32_t> pos_h = {0, 3, 17, 25, 0, 0, 0, 0};

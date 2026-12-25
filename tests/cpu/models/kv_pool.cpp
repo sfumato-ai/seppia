@@ -1584,13 +1584,13 @@ void test_checkpointed_multiturn_cow_shrink_tier_and_12thread_tsan() {
         for (int i = 0; i < 32; ++i) turn2b.push_back(7000 + i);
 
         const KvMatchResult m2a = pool.match_prefix(turn2a);
-        SEPPIA_TEST_EQ(m2a.matched_tokens, 64);
+        SEPPIA_TEST_EQ(m2a.reused_tokens, 64);
         SEPPIA_TEST_EQ(m2a.checkpoint_slot, ck1.checkpoint_slot);
         const int32_t s2a = pool.admit_slot(2, m2a, 2, 0);
         SEPPIA_TEST_CHECK(s2a >= 0);
 
         const KvMatchResult m2b = pool.match_prefix(turn2b);
-        SEPPIA_TEST_EQ(m2b.matched_tokens, 64);
+        SEPPIA_TEST_EQ(m2b.reused_tokens, 64);
         const int32_t s2b = pool.admit_slot(3, m2b, 2, 0);
         SEPPIA_TEST_CHECK(s2b >= 0);
 

@@ -763,7 +763,7 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
         }
         kv_fp.has_slot_checkpoints = true;
         kv_fp.bytes_per_checkpoint = slot_rec_b + ckpt_logits_bytes;
-        kv_fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, slot_rec_b) + sampler_slot;
+        kv_fp.bytes_per_slot_state = slot_rec_b + ckpt_logits_bytes + sampler_slot;
         kv_fp.bytes_per_verify_row = base_verify_row;
         kv_fp.vmm_grow_chunk_bytes = std::size_t{2} << 20;
     }

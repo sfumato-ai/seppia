@@ -247,7 +247,7 @@ q4k::PleDeviceParams make_device_params(const q4::PleParams& pp, float fp8_scale
 }
 
 void test_ple_uva_storage_matrix(Stream stream) {
-    VramScope vram_guard("ple_uva_storage_matrix");
+    VramScope vram_guard;
     constexpr std::array<weights::Storage, 10> k_storages = {
         weights::Storage::f32,      weights::Storage::f16,  weights::Storage::bf16,
         weights::Storage::fp8_e4m3, weights::Storage::q4_0, weights::Storage::q4_1,
@@ -437,7 +437,7 @@ void test_ple_uva_storage_matrix(Stream stream) {
 }
 
 void test_host_table_uva_slices_and_direct_parity(Stream stream) {
-    VramScope vram_guard("host_table_uva_slices_and_direct_parity");
+    VramScope vram_guard;
     test::TempDir tmp("seppia_l0_ple_uva_direct");
     constexpr int k_head_dim = 128;
     const q4::PleParams pp = make_test_ple_params(k_head_dim);
@@ -528,7 +528,7 @@ void test_host_table_uva_slices_and_direct_parity(Stream stream) {
 }
 
 void test_upfront_uva_ring_policy_and_large_prefill(Stream stream) {
-    VramScope vram_guard("upfront_uva_ring_policy_and_large_prefill");
+    VramScope vram_guard;
     SEPPIA_TEST_CHECK(!q4::needs_ple_staging_ring(true, true, 128));
     SEPPIA_TEST_CHECK(q4::needs_ple_staging_ring(true, true, 320));
 
@@ -586,7 +586,7 @@ void test_upfront_uva_ring_policy_and_large_prefill(Stream stream) {
 }
 
 void test_ple_ping_pong_events_and_cancel_drain(Stream compute_stream) {
-    VramScope vram_guard("ple_ping_pong_events_and_cancel_drain");
+    VramScope vram_guard;
     constexpr int k_head_dim = 128;
     constexpr int k_tree_m = 8;
     const q4::PleParams pp = make_test_ple_params(k_head_dim);
@@ -701,7 +701,7 @@ void test_ple_ping_pong_events_and_cancel_drain(Stream compute_stream) {
 }
 
 void test_try_pin_sliced_atomic_partial_rollback() {
-    VramScope vram_guard("try_pin_sliced_atomic_partial_rollback");
+    VramScope vram_guard;
     {
         auto prime = cuda::try_pin(4096u);
         SEPPIA_TEST_CHECK(prime.has_value());
@@ -709,7 +709,8 @@ void test_try_pin_sliced_atomic_partial_rollback() {
     const std::size_t pinned_before = cuda::PinnedHost::total_pinned_bytes();
     constexpr std::size_t k_slice_bytes = std::size_t{256} << 10;
 
-    const auto pin_lim = cuda::memory_ledger().inspect(Resource{ResourceKind::pin});
+    const auto pin_lim =
+        cuda::memory_ledger().inspect(admission::Resource{admission::ResourceKind::pin});
     SEPPIA_TEST_CHECK(pin_lim.has_value());
     const std::size_t base_owned =
         std::max(pin_lim->account.owned_bytes, pin_lim->account.observed_used_bytes);
@@ -717,7 +718,7 @@ void test_try_pin_sliced_atomic_partial_rollback() {
     {
         admission::Ledger::Budget tight_pin(
             cuda::memory_ledger(),
-            {admission::Ledger::Ceiling{Resource{ResourceKind::pin}, 0u,
+            {admission::Ledger::Ceiling{admission::Resource{admission::ResourceKind::pin}, 0u,
                                         base_owned + 2u * k_slice_bytes}});
         std::string err;
         auto failed = cuda::try_pin_sliced(3u * k_slice_bytes, k_slice_bytes, 0u, &err);

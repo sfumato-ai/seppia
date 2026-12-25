@@ -574,7 +574,7 @@ ElasticApplyResult apply_elastic_step(ElasticStepInput input,
                     out.plan.targets = kv_only_targets;
                 }
                 bisect_moe_restore(mapped_now);
-                return_pool_once(input.release_to_driver);
+                return_pool_once(true);
                 return out;
             }
             out.oom_clamped = true;
@@ -616,7 +616,7 @@ ElasticApplyResult apply_elastic_step(ElasticStepInput input,
                     out.plan.targets = kv_only_targets;
                 }
                 bisect_moe_restore(mapped_now);
-                return_pool_once(input.release_to_driver);
+                return_pool_once(true);
                 return out;
             }
             out.oom_clamped = !input.is_initial_map;
@@ -624,7 +624,7 @@ ElasticApplyResult apply_elastic_step(ElasticStepInput input,
             return out;
         }
 
-        return_pool_once(input.release_to_driver);
+        return_pool_once(input.shrink || input.release_to_driver);
         return out;
     } catch (...) {
         return_pool_once(false);

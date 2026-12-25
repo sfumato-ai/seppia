@@ -541,8 +541,8 @@ struct PageCost {
 constexpr PageCost expected_kv(ArchFamily family, kv::Format format) {
     using enum kv::Format;
     if (family == ArchFamily::deepseek) {
-        if (format == bf16) return {16, 16u * (1280u + 640u), 2u * 136u * 1024u};
-        if (format == fp8) return {16, 16u * (368u + 184u), 2u * 136u * 528u};
+        if (format == bf16) return {16, 16u * (1024u + 512u + 512u), 0u};
+        if (format == fp8) return {16, 16u * (288u + 144u + 160u), 0u};
         return {};
     }
     const bool is_inkling = family == ArchFamily::inkling2;

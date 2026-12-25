@@ -480,7 +480,9 @@ struct PoolLimitsInput {
     bool auto_expand_slots = false;
     bool use_drafter_placement_neural_cap = false;
 };
+#ifndef __CUDACC__
 static_assert(std::is_trivially_copyable_v<PoolLimitsInput>);
+#endif
 static_assert(!std::is_polymorphic_v<PoolLimitsInput>);
 
 constexpr PoolLimits build_pool_limits(const PoolLimitsInput& in) noexcept {

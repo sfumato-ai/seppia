@@ -575,8 +575,9 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
         (!ctx.is_initial_map && !cache.layers.empty())
             ? (ctx.elastic_headroom_bytes > 0
                    ? ctx.elastic_headroom_bytes
-                   : (bank && bank->runtime_headroom_bytes > 0 ? bank->runtime_headroom_bytes
-                                                               : vram::k_min_safety_bytes))
+                   : (bank && bank->runtime_headroom_bytes > 0
+                          ? bank->runtime_headroom_bytes
+                          : (!shrink ? vram::k_min_safety_bytes : std::size_t{0})))
             : std::size_t{0};
     const ElasticStepInput input{
         .current_mapped_pages = cur,
