@@ -148,7 +148,7 @@ __device__ __forceinline__ void decode_mxfp4_col_g32_chunk32_lane4(const uint8_t
         codes + (static_cast<std::size_t>(e) * static_cast<std::size_t>(n_groups) +
                  static_cast<std::size_t>(chunk32)) *
                     group_bytes;
-    const float sc = seppia::ue8m0_to_f32(__ldg(g_ptr + row));
+    const float sc = ue8m0_scale_f32(__ldg(g_ptr + row));
     const uint8_t* const col_base = g_ptr + rows + j;
     auto nib = [&](int k) -> uint32_t {
         const uint8_t p = __ldg(col_base + static_cast<std::size_t>(k) * half_d);

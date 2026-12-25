@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/common/convert.cuh"
+#include "kernels/common/numerics.cuh"
 
 #include <cuda_runtime.h>
 
@@ -15,10 +16,10 @@ template <bool NeedsSum>
 __device__ __forceinline__ void quantize_f32_warp32(float xf, int32_t* dst_qs, float& dst_d,
                                                     float* dst_s, int lane) {
     const float amax = warp_reduce_max(fabsf(xf));
-    const bool nonzero = amax >= k_min_amax;
+    const bool nonzero = valid_quant_amax(amax);
     const float d = nonzero ? (amax * (1.0f / 127.0f)) : 0.0f;
     const float inv_d = nonzero ? (127.0f / amax) : 0.0f;
-    const int32_t q = max(-127, min(127, __float2int_rn(xf * inv_d)));
+    const int32_t q = nonzero ? max(-127, min(127, __float2int_rn(xf * inv_d))) : 0;
     const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
     const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
     const uint32_t b2 = __shfl_xor_sync(0xFFFFFFFFu, b0, 2);

@@ -465,9 +465,11 @@ void quantize_row_q8_0_avx2(const float* src, int cols, BlockQ8_0* dst) noexcept
         }
         const __m256 m01 = _mm256_max_ps(_mm256_and_ps(v0, abs_mask), _mm256_and_ps(v1, abs_mask));
         const __m256 m23 = _mm256_max_ps(_mm256_and_ps(v2, abs_mask), _mm256_and_ps(v3, abs_mask));
+        constexpr float k_min_amax = 1e-30f;
         const float amax = hmax_ps(_mm256_max_ps(m01, m23));
-        const float d = amax / 127.0f;
-        const float inv_d = (amax > 0.0f && d > 0.0f) ? (127.0f / amax) : 0.0f;
+        const bool valid = std::isfinite(amax) && amax >= k_min_amax;
+        const float d = valid ? (amax / 127.0f) : 0.0f;
+        const float inv_d = valid ? (127.0f / amax) : 0.0f;
         if (inv_d == 0.0f || !std::isfinite(inv_d)) {
             out.d = 0.0f;
             out.bsum = 0;
@@ -507,9 +509,11 @@ void quantize_row_q8_k_avx2(const float* src, int cols, BlockQ8_K* dst) noexcept
             }
             vmax = _mm256_max_ps(vmax, _mm256_and_ps(v, abs_mask));
         }
+        constexpr float k_min_amax = 1e-30f;
         const float amax = nonfinite ? 0.0f : hmax_ps(vmax);
-        const float d = amax / 127.0f;
-        const float inv_d = (!nonfinite && amax > 0.0f && d > 0.0f) ? (127.0f / amax) : 0.0f;
+        const bool valid = !nonfinite && std::isfinite(amax) && amax >= k_min_amax;
+        const float d = valid ? (amax / 127.0f) : 0.0f;
+        const float inv_d = valid ? (127.0f / amax) : 0.0f;
         if (nonfinite || inv_d == 0.0f || !std::isfinite(inv_d)) {
             out.d = 0.0f;
             std::memset(out.qs, 0, sizeof(out.qs));

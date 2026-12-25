@@ -1599,7 +1599,7 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
             }
             if (lane == 0) {
                 s_eff_splits = es;
-                s_inv_l = (l_tot > 0.0f) ? __fdividef(1.0f, l_tot) : 0.0f;
+                s_inv_l = (l_tot > 0.0f && isfinite(l_tot)) ? __fdividef(1.0f, l_tot) : 0.0f;
             }
         }
         __syncthreads();
@@ -1661,7 +1661,7 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
         __syncthreads();
 
         const float l_tot = (s_wl[0] + s_wl[1]) + (s_wl[2] + s_wl[3]);
-        if (l_tot <= 0.0f) {
+        if (!(l_tot > 0.0f && isfinite(l_tot))) {
             pdl_launch_dependents();
             return;
         }

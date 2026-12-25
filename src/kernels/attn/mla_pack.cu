@@ -49,7 +49,7 @@ __device__ __forceinline__ void pack_one_row_fp16_cta256(const float* __restrict
                                                          uint8_t* __restrict__ dst_row) {
     const int tid = static_cast<int>(threadIdx.x);
     auto* dst = reinterpret_cast<__half2*>(dst_row);
-    dst[tid] = __floats2half2_rn(row_f32[tid * 2], row_f32[tid * 2 + 1]);
+    dst[tid] = f32x2_to_f16x2_clamped(row_f32[tid * 2], row_f32[tid * 2 + 1]);
 }
 
 __global__ void __launch_bounds__(256)
@@ -100,8 +100,8 @@ pack_window_fp16_kernel(const __nv_bfloat16* __restrict__ src, int count, int st
     const __nv_bfloat16* xrow = src + static_cast<std::size_t>(row) * k_latent_dim;
     auto* dst = reinterpret_cast<__half2*>(
         ring_out + static_cast<std::size_t>(slot) * k_latent_row_fp16_bytes);
-    dst[tid] = __floats2half2_rn(__bfloat162float(xrow[tid * 2]),
-                                 __bfloat162float(xrow[tid * 2 + 1]));
+    dst[tid] = f32x2_to_f16x2_clamped(__bfloat162float(xrow[tid * 2]),
+                                      __bfloat162float(xrow[tid * 2 + 1]));
 }
 
 __global__ void __launch_bounds__(256)
@@ -137,8 +137,8 @@ pack_compressed_fp16_kernel(const __nv_bfloat16* __restrict__ src, int count, in
     const std::size_t off =
         paged_row_offset(base + row, k_latent_row_fp16_bytes, block_table, page_tokens);
     auto* dst = reinterpret_cast<__half2*>(cache_out + off);
-    dst[tid] = __floats2half2_rn(__bfloat162float(xrow[tid * 2]),
-                                 __bfloat162float(xrow[tid * 2 + 1]));
+    dst[tid] = f32x2_to_f16x2_clamped(__bfloat162float(xrow[tid * 2]),
+                                      __bfloat162float(xrow[tid * 2 + 1]));
 }
 
 __device__ __forceinline__ void apply_rms_norm_256(float* row_f32, const float* norm_w,

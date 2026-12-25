@@ -4,6 +4,7 @@
 #include "kernels/attn/mla.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
+#include "kernels/common/numerics.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -22,22 +23,24 @@ inline constexpr float k_fp4_amax_floor = 6.0f * (1.0f / 512.0f);
 inline constexpr float k_mxfp4_amax_floor = 6.0f * 1.1754943508222875e-38f;
 
 struct YarnCoeff {
-    float neg_2_log_theta_over_d = 0.0f;
-    float inv_scale = 1.0f;
-    float yarn_low = 0.0f;
-    float yarn_inv_span = 0.0f;
+    double neg_2_log2_theta_over_d = 0.0;
+    double inv_scale = 1.0;
+    double yarn_low = 0.0;
+    double yarn_inv_span = 0.0;
     float attn_scale = 1.0f;
+    float inv_attn_scale = 1.0f;
 };
 
 inline YarnCoeff make_yarn_coeff(const RopeSpec& p) noexcept {
     const int rotary_dim = p.rotary_dim > 0 ? p.rotary_dim : 64;
     const int half_dim = rotary_dim / 2;
     const double log_theta = std::log(static_cast<double>(p.theta));
+    const double log2_theta = std::log2(static_cast<double>(p.theta));
     YarnCoeff out{};
-    out.neg_2_log_theta_over_d =
-        static_cast<float>(-2.0 * log_theta / static_cast<double>(rotary_dim));
-    out.inv_scale = p.scale > 0.0f ? (1.0f / p.scale) : 1.0f;
+    out.neg_2_log2_theta_over_d = -2.0 * log2_theta / static_cast<double>(rotary_dim);
+    out.inv_scale = p.scale > 0.0f ? (1.0 / static_cast<double>(p.scale)) : 1.0;
     out.attn_scale = p.yarn_attn_scale;
+    out.inv_attn_scale = (p.yarn_attn_scale > 0.0f) ? (1.0f / p.yarn_attn_scale) : 1.0f;
     if (p.orig_max_pos > 0 && p.scale > 1.0f) {
         constexpr double k_two_pi = 6.283185307179586476925286766559;
         auto corr_dim = [&](double n_rot) {
@@ -49,19 +52,18 @@ inline YarnCoeff make_yarn_coeff(const RopeSpec& p) noexcept {
         const double hi = std::min(static_cast<double>(half_dim - 1),
                                    std::ceil(corr_dim(static_cast<double>(p.yarn_beta_slow))));
         const double span = (hi > lo) ? (hi - lo) : 1e-3;
-        out.yarn_low = static_cast<float>(lo);
-        out.yarn_inv_span = static_cast<float>(1.0 / span);
+        out.yarn_low = lo;
+        out.yarn_inv_span = 1.0 / span;
     }
     return out;
 }
 
-__device__ __forceinline__ float pair_inv_freq(int pair, const YarnCoeff& yc) {
-    const float base = expf(static_cast<float>(pair) * yc.neg_2_log_theta_over_d);
-    if (yc.yarn_inv_span > 0.0f) {
-        const float ramp =
-            1.0f - fminf(fmaxf((static_cast<float>(pair) - yc.yarn_low) * yc.yarn_inv_span, 0.0f),
-                         1.0f);
-        return base * fmaf(ramp, 1.0f - yc.inv_scale, yc.inv_scale);
+__device__ __forceinline__ double pair_inv_freq(int pair, const YarnCoeff& yc) {
+    const double base = rope_base_inv_freq_f64(pair, yc.neg_2_log2_theta_over_d);
+    if (yc.yarn_inv_span > 0.0) {
+        const double ramp =
+            1.0 - fmin(fmax((static_cast<double>(pair) - yc.yarn_low) * yc.yarn_inv_span, 0.0), 1.0);
+        return base * fma(ramp, 1.0 - yc.inv_scale, yc.inv_scale);
     }
     return base * yc.inv_scale;
 }

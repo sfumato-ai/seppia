@@ -69,8 +69,8 @@ __device__ __forceinline__ void convert_v_smem_f16(uint16_t* vs, int tid) {
         const int c = id & 15;
         auto* p = reinterpret_cast<uint4*>(vs + swizzle_chunk<k_dch>(row, c));
         const uint4 raw = *p;
-        *p = make_uint4(bf16x2_to_f16x2(raw.x), bf16x2_to_f16x2(raw.y),
-                        bf16x2_to_f16x2(raw.z), bf16x2_to_f16x2(raw.w));
+        *p = make_uint4(bf16x2_to_f16x2_clamped(raw.x), bf16x2_to_f16x2_clamped(raw.y),
+                        bf16x2_to_f16x2_clamped(raw.z), bf16x2_to_f16x2_clamped(raw.w));
     }
 }
 
@@ -512,9 +512,13 @@ __global__ void __launch_bounds__(k_pf_nt, 2) prefill_attn_kernel(const Prefill 
         const int t = row_idx / k_gqa;
         const int h = g * k_gqa + (row_idx % k_gqa);
         const uint16_t* prow = proj + static_cast<std::size_t>(t) * p.proj_ld;
-        const float lse = (m[r] + log2f(lr) - k_p_log2_bias) * k_ln2;
-        const float factor = 1.0f / (1.0f + expf(-(lse - bf16_bits_to_f32(prow[k_off_sink + h]))));
-        const float inv_lr_f = factor / lr;
+        float inv_lr_f = 0.0f;
+        if (lr > 0.0f && isfinite(lr) && isfinite(m[r])) {
+            const float lse = (m[r] + log2f(lr) - k_p_log2_bias) * k_ln2;
+            const float factor =
+                1.0f / (1.0f + expf(-(lse - bf16_bits_to_f32(prow[k_off_sink + h]))));
+            inv_lr_f = factor / lr;
+        }
         auto* out = static_cast<uint16_t*>(p.out) + (static_cast<std::size_t>(t) * k_hq + h) * k_d;
 #pragma unroll
         for (int dt = 0; dt < k_d / 8; ++dt) {

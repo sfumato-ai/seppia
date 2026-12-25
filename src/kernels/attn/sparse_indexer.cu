@@ -47,10 +47,10 @@ pack_k_mxfp4_kernel(const __nv_bfloat16* __restrict__ k_unrot, int count, int ds
 
     if (tid >= (k_indexer_head_dim - k_indexer_rope_dim) / 2) {
         const int pair = tid - (k_indexer_head_dim - k_indexer_rope_dim) / 2;
-        const float inv_freq = pair_inv_freq(pair, yc);
+        const double inv_freq = pair_inv_freq(pair, yc);
         float s = 0.0f;
         float c = 0.0f;
-        sincos_cody_waite(static_cast<float>(pos) * inv_freq, s, c);
+        sincos_cody_waite_f64(static_cast<double>(pos) * inv_freq, s, c);
         const float ce = c * yc.attn_scale;
         const float se = s * yc.attn_scale;
         const float r0 = fmaf(v0, ce, -v1 * se);
@@ -65,7 +65,7 @@ pack_k_mxfp4_kernel(const __nv_bfloat16* __restrict__ k_unrot, int count, int ds
     uint8_t* dst = cache_out + paged_row_offset(dst_row_idx, rbytes, block_table, page_tokens);
     if (kv_format == mla::LatentKvFormat::fp16) {
         auto* dst_h2 = reinterpret_cast<__half2*>(dst);
-        dst_h2[tid] = __floats2half2_rn(v0, v1);
+        dst_h2[tid] = f32x2_to_f16x2_clamped(v0, v1);
         return;
     }
 

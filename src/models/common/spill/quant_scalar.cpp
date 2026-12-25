@@ -708,8 +708,10 @@ void quantize_row_q8_0_scalar(const float* src, int cols, BlockQ8_0* dst) noexce
             const float av = std::fabs(v);
             if (av > amax) amax = av;
         }
-        const float d = amax / 127.0f;
-        const float inv_d = (!nonfinite && amax > 0.0f && d > 0.0f) ? (127.0f / amax) : 0.0f;
+        constexpr float k_min_amax = 1e-30f;
+        const bool valid = !nonfinite && std::isfinite(amax) && amax >= k_min_amax;
+        const float d = valid ? (amax / 127.0f) : 0.0f;
+        const float inv_d = valid ? (127.0f / amax) : 0.0f;
         if (nonfinite || inv_d == 0.0f || !std::isfinite(inv_d)) {
             out.d = 0.0f;
             out.bsum = 0;
@@ -747,8 +749,10 @@ void quantize_row_q8_k_scalar(const float* src, int cols, BlockQ8_K* dst) noexce
             const float av = std::fabs(v);
             if (av > amax) amax = av;
         }
-        const float d = amax / 127.0f;
-        const float inv_d = (!nonfinite && amax > 0.0f && d > 0.0f) ? (127.0f / amax) : 0.0f;
+        constexpr float k_min_amax = 1e-30f;
+        const bool valid = !nonfinite && std::isfinite(amax) && amax >= k_min_amax;
+        const float d = valid ? (amax / 127.0f) : 0.0f;
+        const float inv_d = valid ? (127.0f / amax) : 0.0f;
         if (nonfinite || inv_d == 0.0f || !std::isfinite(inv_d)) {
             out.d = 0.0f;
             std::memset(out.qs, 0, sizeof(out.qs));

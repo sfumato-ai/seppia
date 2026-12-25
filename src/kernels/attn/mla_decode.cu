@@ -93,12 +93,14 @@ __device__ __forceinline__ void load_kv_tile_256(const uint8_t* __restrict__ cac
                     dequant_compressed_fp4_elem2(src, d2, v0, v1);
                 }
             }
-            const __half h0 = __float2half_rn(v0);
-            const __half h1 = __float2half_rn(v1);
+            const float c0 = clamp_f16_f32(v0);
+            const float c1 = clamp_f16_f32(v1);
+            const __half h0 = __float2half_rn(c0);
+            const __half h1 = __float2half_rn(c1);
             reinterpret_cast<__half2*>(dst_hi)[d2] = __halves2half2(h0, h1);
             if constexpr (Split) {
-                const __half l0 = __float2half_rn((v0 - __half2float(h0)) * 2048.0f);
-                const __half l1 = __float2half_rn((v1 - __half2float(h1)) * 2048.0f);
+                const __half l0 = f32_to_f16_clamped((c0 - __half2float(h0)) * 2048.0f);
+                const __half l1 = f32_to_f16_clamped((c1 - __half2float(h1)) * 2048.0f);
                 reinterpret_cast<__half2*>(dst_lo)[d2] = __halves2half2(l0, l1);
             }
         }
@@ -181,8 +183,8 @@ __device__ __forceinline__ void run_tile_mma(int n_valid, float softmax_scale,
         float m_old = (j == 0) ? m_row[h] : 0.0f;
         m_old = __shfl_sync(hmask, m_old, (tid & 31) & ~15);
         const float m_new = fmaxf(m_old, tile_m);
-        const float alpha = expf(m_old - m_new);
-        const float p = (j < n_valid) ? expf(s - m_new) : 0.0f;
+        const float alpha = online_softmax_alpha(m_old, m_new);
+        const float p = (j < n_valid && isfinite(m_new)) ? expf(s - m_new) : 0.0f;
         float tile_l = p;
         tile_l += __shfl_xor_sync(hmask, tile_l, 8);
         tile_l += __shfl_xor_sync(hmask, tile_l, 4);
@@ -301,14 +303,14 @@ dual_branch_decode_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale,
         if (hg < args.q_heads) {
             const __nv_bfloat16* qr = q_base + static_cast<std::size_t>(hg) * k_latent_dim;
             for (int d2 = lane; d2 < k_latent_dim / 2; d2 += 32) {
-                const float v0 = __bfloat162float(qr[d2 * 2]);
-                const float v1 = __bfloat162float(qr[d2 * 2 + 1]);
+                const float v0 = clamp_f16_f32(__bfloat162float(qr[d2 * 2]));
+                const float v1 = clamp_f16_f32(__bfloat162float(qr[d2 * 2 + 1]));
                 const __half h0v = __float2half_rn(v0);
                 const __half h1v = __float2half_rn(v1);
                 reinterpret_cast<__half2*>(qh_dst)[d2] = __halves2half2(h0v, h1v);
                 if constexpr (Split) {
-                    const __half l0v = __float2half_rn((v0 - __half2float(h0v)) * 2048.0f);
-                    const __half l1v = __float2half_rn((v1 - __half2float(h1v)) * 2048.0f);
+                    const __half l0v = f32_to_f16_clamped((v0 - __half2float(h0v)) * 2048.0f);
+                    const __half l1v = f32_to_f16_clamped((v1 - __half2float(h1v)) * 2048.0f);
                     reinterpret_cast<__half2*>(ql_dst)[d2] = __halves2half2(l0v, l1v);
                 }
             }
@@ -520,12 +522,12 @@ dual_branch_decode_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale,
         float b1 = o_acc[nt][3] * sc_b;
         if (args.apply_inverse_rope && d >= rope_start) {
             const int pair = (d - rope_start) >> 1;
-            const float inv_freq = pair_inv_freq(pair, yc);
+            const double inv_freq = pair_inv_freq(pair, yc);
             float s = 0.0f;
             float c = 0.0f;
-            sincos_cody_waite(static_cast<float>(pos) * inv_freq, s, c);
-            const float ce = c * yc.attn_scale;
-            const float se = s * yc.attn_scale;
+            sincos_cody_waite_f64(static_cast<double>(pos) * inv_freq, s, c);
+            const float ce = c * yc.inv_attn_scale;
+            const float se = s * yc.inv_attn_scale;
             const float ra0 = fmaf(a0, ce, a1 * se);
             const float ra1 = fmaf(-a0, se, a1 * ce);
             const float rb0 = fmaf(b0, ce, b1 * se);
@@ -601,12 +603,12 @@ dual_branch_decode_reduce_kernel(DualBranchArgs args, YarnCoeff yc, int splits,
         const int pos =
             (args.pos_dev != nullptr) ? __ldg(args.pos_dev + tok) : (args.pos_base + tok);
         const int pair = (d - rope_start) >> 1;
-        const float inv_freq = pair_inv_freq(pair, yc);
+        const double inv_freq = pair_inv_freq(pair, yc);
         float s = 0.0f;
         float c = 0.0f;
-        sincos_cody_waite(static_cast<float>(pos) * inv_freq, s, c);
-        const float ce = c * yc.attn_scale;
-        const float se = s * yc.attn_scale;
+        sincos_cody_waite_f64(static_cast<double>(pos) * inv_freq, s, c);
+        const float ce = c * yc.inv_attn_scale;
+        const float se = s * yc.inv_attn_scale;
         const float ra0 = fmaf(a0, ce, a1 * se);
         const float ra1 = fmaf(-a0, se, a1 * ce);
         a0 = ra0;

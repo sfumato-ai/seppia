@@ -1,5 +1,6 @@
 #include "core/cuda_check.h"
 #include "core/check.h"
+#include "kernels/common/numerics.cuh"
 #include "kernels/moe/wgemm_common.cuh"
 
 #include <algorithm>
@@ -58,13 +59,19 @@ quantize_8bit_row_kernel(const uint16_t* __restrict__ x, int rows, uint8_t* __re
     for (int off = k_lanes / 2; off > 0; off >>= 1) {
         amax = fmaxf(amax, __shfl_xor_sync(mask, amax, off));
     }
-    const float scale = amax * (1.0f / k_qmax);
-    const float inv_s = amax > 0.0f ? (k_qmax / amax) : 0.0f;
+    float scale = 0.0f;
+    float inv_s = 0.0f;
+    const bool valid = valid_quant_amax(amax);
+    quant_scale_pair(amax, k_qmax, scale, inv_s);
     if (lane == 0) scales[row] = scale;
 
     auto* qr = reinterpret_cast<uint2*>(out + static_cast<std::size_t>(row) * k_cols);
 #pragma unroll
     for (int i = 0; i < k_u4; ++i) {
+        if (!valid) {
+            qr[i * k_lanes + lane] = make_uint2(0u, 0u);
+            continue;
+        }
         float f[8];
         unpack_bf16x8(buf[i], f);
         qr[i * k_lanes + lane] = pack_8bit_x8<k_is_fp8>(f, inv_s);
@@ -90,12 +97,18 @@ quantize_8bit_generic_kernel(const uint16_t* __restrict__ x, int rows, int cols,
         for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(f[j]));
     }
     amax = warp_reduce_max(amax);
-    const float scale = amax * (1.0f / k_qmax);
-    const float inv_s = amax > 0.0f ? (k_qmax / amax) : 0.0f;
+    float scale = 0.0f;
+    float inv_s = 0.0f;
+    const bool valid = valid_quant_amax(amax);
+    quant_scale_pair(amax, k_qmax, scale, inv_s);
     if (lane == 0) scales[row] = scale;
 
     auto* qr = reinterpret_cast<uint2*>(out + static_cast<std::size_t>(row) * cols);
     for (int i = lane; i < cols8; i += 32) {
+        if (!valid) {
+            qr[i] = make_uint2(0u, 0u);
+            continue;
+        }
         float f[8];
         unpack_bf16x8(pdl_load_gpu_relaxed_u4(xr + i), f);
         qr[i] = pack_8bit_x8<k_is_fp8>(f, inv_s);

@@ -9,6 +9,7 @@
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
+#include "kernels/common/numerics.cuh"
 #include "kernels/common/pdl.cuh"
 
 #include <cuda_bf16.h>
@@ -382,7 +383,8 @@ __device__ __forceinline__ void merge_split_weights(const float* src, int row_st
     const float sum_l =
         (MaxSplits == 32) ? warp_reduce_sum(ql.y * f) : group_reduce_sum<16>(ql.y * f);
     const float l = ex2_approx_ftz(sink - mx) + sum_l;
-    if (q < cs) dst_row[q] = f * __fdividef(1.0f, l);
+    const float inv_l = (l > 0.0f && isfinite(l)) ? __fdividef(1.0f, l) : 0.0f;
+    if (q < cs) dst_row[q] = f * inv_l;
 }
 
 inline cudaLaunchConfig_t make_attn_launch_config(std::size_t smem, cudaStream_t stream,

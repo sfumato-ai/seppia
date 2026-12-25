@@ -9,6 +9,7 @@
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
+#include "kernels/common/numerics.cuh"
 #include "kernels/common/nvfp4_quant.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/dense/dense.h"
@@ -53,7 +54,7 @@ __device__ __forceinline__ float load_block_scale(const void* scales, int row, i
     if constexpr (k_fmt == DenseFormat::mxfp8 || k_fmt == DenseFormat::mxfp8_block32) {
         const int sc_row = (k_fmt == DenseFormat::mxfp8) ? row : (row >> 5);
         const auto* sc = static_cast<const uint8_t*>(scales);
-        return seppia::ue8m0_to_f32(ld_ro_weight_u8(
+        return ue8m0_scale_f32(ld_ro_weight_u8(
             sc + static_cast<std::size_t>(sc_row) * static_cast<std::size_t>(n_blks) + blk));
     } else if constexpr (k_fmt == DenseFormat::fp8_block) {
         const auto* sc = static_cast<const float*>(scales);
@@ -63,7 +64,7 @@ __device__ __forceinline__ float load_block_scale(const void* scales, int row, i
         const auto* sc = static_cast<const uint8_t*>(scales);
         const uint8_t sb = ld_ro_weight_u8(
             sc + static_cast<std::size_t>(row) * static_cast<std::size_t>(n_blks) + blk);
-        return fp8x::e4m3_pos_to_f32(static_cast<uint32_t>(sb & 0x7Fu));
+        return e4m3_scale_f32(sb);
     } else {
         (void)scales;
         (void)n_blks;
@@ -87,8 +88,8 @@ __device__ __forceinline__ void load_block_scale_pair(const void* scales, int ro
         const auto* sc = static_cast<const uint8_t*>(scales) +
                          static_cast<std::size_t>(sc_row) * static_cast<std::size_t>(n_blks) + blk0;
         const uint16_t packed = ld_ro_weight_u16(reinterpret_cast<const uint16_t*>(sc));
-        s0 = seppia::ue8m0_to_f32(static_cast<uint8_t>(packed & 0xFFu));
-        s1 = seppia::ue8m0_to_f32(static_cast<uint8_t>(packed >> 8));
+        s0 = ue8m0_scale_f32(static_cast<uint8_t>(packed & 0xFFu));
+        s1 = ue8m0_scale_f32(static_cast<uint8_t>(packed >> 8));
     } else if constexpr (k_fmt == DenseFormat::fp8_block) {
         const auto* sc = static_cast<const float*>(scales);
         const float sv = ld_ro_weight_f32(
@@ -828,9 +829,9 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
                     nvfp4::bf16x2_from_e2m1x4(packed, bf2);
                     const uint32_t a[4] = {bf2[0], bf2[2], bf2[1], bf2[3]};
                     const float sa =
-                        fp8x::e4m3_pos_to_f32((sc0_pack[mw_i] >> (k_step * 8)) & 0x7Fu);
+                        e4m3_scale_f32(static_cast<uint8_t>(sc0_pack[mw_i] >> (k_step * 8)));
                     const float sb =
-                        fp8x::e4m3_pos_to_f32((sc1_pack[mw_i] >> (k_step * 8)) & 0x7Fu);
+                        e4m3_scale_f32(static_cast<uint8_t>(sc1_pack[mw_i] >> (k_step * 8)));
 #pragma unroll
                     for (int mt = 0; mt < k_m_tiles; ++mt) {
                         if (mt * 8 < active_m) {

@@ -363,7 +363,8 @@ void test_tail_safe_and_edge_cases(Rng& rng, const gpu::Facts& facts, const gpu:
         cuda::sync_download(stream);
         const auto got = from_bf16(download_vec<uint16_t>(dq_dev.get(), 64));
         SEPPIA_TEST_CHECK(std::isfinite(got[0]));
-        SEPPIA_TEST_CHECK(std::isnan(got[32]));
+        SEPPIA_TEST_CHECK(std::isfinite(got[32]));
+        SEPPIA_TEST_EQ(got[32], 0.0f);
     }
 }
 

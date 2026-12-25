@@ -583,7 +583,7 @@ qsa_idx_prep_bf16_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
                          const float* __restrict__ q_norm_w, __nv_bfloat16* q_out,
                          __nv_bfloat16* __restrict__ k_out, int idx_q_heads, int idx_kv_heads,
                          int q_slots, int total_slots, int head_dim, int rotary_dim, float eps,
-                         float neg_2_log_theta_over_d, int64_t pos0,
+                         double neg_2_log2_theta_over_d, int64_t pos0,
                          const int64_t* __restrict__ pos_dev,
                          const int8_t* __restrict__ tree_depth_dev) {
     __shared__ float smem[k_idx_threads >> 5];
@@ -617,7 +617,7 @@ qsa_idx_prep_bf16_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
                                   : static_cast<int64_t>(token);
     const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + delta) : (pos0 + delta);
     rmsnorm_neox_rope_head<k_idx_threads>(src, q_norm_w, dst, head_dim, rotary_dim, eps,
-                                          neg_2_log_theta_over_d, pos, true, smem, s_rot);
+                                          neg_2_log2_theta_over_d, pos, true, smem, s_rot);
     seppia::kernels::pdl_trigger();
 }
 
@@ -1073,17 +1073,17 @@ void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const fl
                  "qwen4::qsa_idx_prep_bf16: invalid head_dim or rotary_dim");
     SEPPIA_CHECK(!prepare_q || rotary_dim == 0 || rope_theta > 1.0f,
                  "qwen4::qsa_idx_prep_bf16: invalid rope_theta");
-    const float neg_2_log_theta_over_d =
+    const double neg_2_log2_theta_over_d =
         (prepare_q && rotary_dim > 0)
-            ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
-                                 static_cast<double>(rotary_dim))
-            : 0.0f;
+            ? (-2.0 * std::log2(static_cast<double>(rope_theta)) /
+               static_cast<double>(rotary_dim))
+            : 0.0;
     const unsigned grid = static_cast<unsigned>(tokens * total_slots);
     const bool use_pdl = (tokens <= 16) && pdl_device_enabled();
     CUDA_CHECK(seppia::kernels::pdl_launch(
         qsa_idx_prep_bf16_kernel, dim3(grid), dim3(k_idx_threads), 0, stream, use_pdl, qk_src,
         src_row_stride, q_norm_w, q_out, k_out, idx_q_heads, idx_kv_heads, q_slots, total_slots,
-        head_dim, rotary_dim, eps, neg_2_log_theta_over_d, pos0, pos_dev, tree_depth_dev));
+        head_dim, rotary_dim, eps, neg_2_log2_theta_over_d, pos0, pos_dev, tree_depth_dev));
 }
 
 }  // namespace seppia::models::qwen4::kernels_q4

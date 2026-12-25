@@ -326,7 +326,7 @@ qsa_idx_prep_slots_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
                           const kernels::SlotInput* __restrict__ slots_dev,
                           const kernels::TreeSpec* __restrict__ slot_trees_dev, int bucket_slots,
                           int idx_q_heads, int idx_kv_heads, int q_slots, int total_slots,
-                          int head_dim, int rotary_dim, float eps, float neg_2_log_theta_over_d,
+                          int head_dim, int rotary_dim, float eps, double neg_2_log2_theta_over_d,
                           uint32_t zero_opaque) {
     __shared__ float smem[k_idx_threads >> 5];
     __shared__ float s_rot[k_idx_threads];
@@ -375,7 +375,7 @@ qsa_idx_prep_slots_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
                                static_cast<int64_t>(slot) * head_dim;
     __nv_bfloat16* dst = q_out + (static_cast<int64_t>(row_idx) * idx_q_heads + slot) * head_dim;
     slot_rmsnorm_neox_rope<k_idx_threads>(src, q_norm_w, dst, head_dim, rotary_dim, eps,
-                                          neg_2_log_theta_over_d, s_pos, true, smem, s_rot);
+                                          neg_2_log2_theta_over_d, s_pos, true, smem, s_rot);
     kernels::pdl_launch_dependents();
 }
 
@@ -492,16 +492,16 @@ void qsa_idx_prep_slots_bf16(const __nv_bfloat16* qk_src, int src_row_stride,
     if (bucket_slots <= 0 || max_rows <= 0 || (!prepare_q && !copy_k)) return;
     const int q_slots = prepare_q ? idx_q_heads : 0;
     const int total_slots = q_slots + (copy_k ? idx_kv_heads : 0);
-    const float neg_2_log_theta_over_d =
-        rotary_dim > 0 ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
-                                            static_cast<double>(rotary_dim))
-                       : 0.0f;
+    const double neg_2_log2_theta_over_d =
+        rotary_dim > 0 ? (-2.0 * std::log2(static_cast<double>(rope_theta)) /
+                          static_cast<double>(rotary_dim))
+                       : 0.0;
     const dim3 grid(static_cast<unsigned>(max_rows * total_slots));
     CUDA_CHECK(kernels::pdl_launch(qsa_idx_prep_slots_kernel, grid, dim3(k_idx_threads), 0, stream,
                                    kernels::pdl_device_enabled(), qk_src, src_row_stride, q_norm_w,
                                    q_out, k_out, slots_dev, slot_trees_dev, bucket_slots,
                                    idx_q_heads, idx_kv_heads, q_slots, total_slots, head_dim,
-                                   rotary_dim, eps, neg_2_log_theta_over_d, 0u));
+                                   rotary_dim, eps, neg_2_log2_theta_over_d, 0u));
 }
 
 }  // namespace seppia::models::qwen4::kernels_q4

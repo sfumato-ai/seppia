@@ -56,7 +56,7 @@ __device__ __forceinline__ uint32_t mxfp4_pack_hi(uint32_t a, uint32_t b) {
 
 __device__ __forceinline__ void load_mxfp4_block_words(const uint8_t* blk, const uint8_t* row_end,
                                                        uint32_t (&w4)[4], float& scale) {
-    scale = seppia::ue8m0_to_f32(ld_ro_weight_u8(blk));
+    scale = ue8m0_scale_f32(ld_ro_weight_u8(blk), 0xFCu);
     const uint4 q = mxfp4_load_qs_u4_safe(blk + 1, row_end);
     w4[0] = mxfp4_pack_lo(q.x, q.y);
     w4[1] = mxfp4_pack_lo(q.z, q.w);
@@ -74,7 +74,7 @@ __device__ __forceinline__ void st_gpu_relaxed_u32(uint32_t* ptr, uint32_t val) 
 
 __device__ __forceinline__ void load_mxfp4_block_smem(const uint8_t* blk, uint32_t (&w4)[4],
                                                       float& scale) {
-    scale = seppia::ue8m0_to_f32(blk[0]);
+    scale = ue8m0_scale_f32(blk[0], 0xFCu);
     const std::uintptr_t ua = reinterpret_cast<std::uintptr_t>(blk + 1);
     const unsigned rem = static_cast<unsigned>(ua & 3u);
     const auto* const a = reinterpret_cast<const uint32_t*>(ua & ~std::uintptr_t{3});
@@ -940,8 +940,8 @@ mxfp4_down_sparse_col_m1_kernel(const uint16_t* __restrict__ act, const int32_t*
                 g0 = fmaf(ak, static_cast<float>(static_cast<int8_t>(s8)), g0);
                 g1 = fmaf(ak, static_cast<float>(static_cast<int8_t>(s8 >> 8)), g1);
             }
-            t0 = fmaf(g0, seppia::ue8m0_to_f32_half(static_cast<uint8_t>(sc2 & 0xFFu)), t0);
-            t1 = fmaf(g1, seppia::ue8m0_to_f32_half(static_cast<uint8_t>(sc2 >> 8)), t1);
+            t0 = fmaf(g0, ue8m0_scale_half_f32(static_cast<uint8_t>(sc2 & 0xFFu)), t0);
+            t1 = fmaf(g1, ue8m0_scale_half_f32(static_cast<uint8_t>(sc2 >> 8)), t1);
         }
     }
 
@@ -1104,8 +1104,8 @@ mxfp4_down_sparse_col_multi_kernel(const uint16_t* __restrict__ act, const int32
                         }
                     }
                 }
-                const float sc0 = seppia::ue8m0_to_f32_half(static_cast<uint8_t>(sc2 & 0xFFu));
-                const float sc1 = seppia::ue8m0_to_f32_half(static_cast<uint8_t>(sc2 >> 8));
+                const float sc0 = ue8m0_scale_half_f32(static_cast<uint8_t>(sc2 & 0xFFu));
+                const float sc1 = ue8m0_scale_half_f32(static_cast<uint8_t>(sc2 >> 8));
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     if (i < cnt) {

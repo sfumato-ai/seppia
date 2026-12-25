@@ -585,7 +585,7 @@ vit_rope_2d_axial_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __re
     const float angle = pos * inv_freq;
     float sv = 0.0f;
     float cv = 0.0f;
-    __sincosf(angle, &sv, &cv);
+    kernels::sincos_cody_waite(angle, sv, cv);
 
     const int i0 = interleaved_rope ? (2 * idx) : idx;
     const int i1 = interleaved_rope ? (2 * idx + 1) : (idx + half);

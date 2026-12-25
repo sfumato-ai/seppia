@@ -63,14 +63,33 @@ rms_norm_gated_sigmoid_generic_kernel(const ActT* __restrict__ x,
     }
 
     float ss = 0.0f;
+    float local_max = 0.0f;
     for (int d = lane; d < head_dim; d += 32) {
         const float v = to_f32(x[x_base + d]);
         ss = fmaf(v, v, ss);
+        local_max = fmaxf(local_max, fabsf(v));
     }
-    const float inv = rsqrtf(warp_reduce_sum(ss) / static_cast<float>(head_dim) + eps);
+    const float total_ss = warp_reduce_sum(ss);
+    float inv_m = 1.0f;
+    float inv = 0.0f;
+    if (isfinite(total_ss)) {
+        inv = safe_inv_rms(total_ss / static_cast<float>(head_dim), eps);
+    } else {
+        const float amax = warp_reduce_max(local_max);
+        if (amax > 0.0f && isfinite(amax)) {
+            inv_m = 1.0f / amax;
+            float sss = 0.0f;
+            for (int d = lane; d < head_dim; d += 32) {
+                const float vs = to_f32(x[x_base + d]) * inv_m;
+                sss = fmaf(vs, vs, sss);
+            }
+            inv = safe_inv_rms(warp_reduce_sum(sss) / static_cast<float>(head_dim),
+                               (eps * inv_m) * inv_m);
+        }
+    }
 
     for (int d = lane; d < head_dim; d += 32) {
-        const float v = to_f32(x[x_base + d]) * inv * to_f32(weight[d]) *
+        const float v = (to_f32(x[x_base + d]) * inv_m) * inv * to_f32(weight[d]) *
                         detail::apply_gate_f32(__bfloat162float(z[z_base + d]), gate_silu);
         out[x_base + d] = __float2bfloat16_rn(v);
     }

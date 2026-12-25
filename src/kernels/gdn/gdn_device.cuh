@@ -4,6 +4,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/dispatch.cuh"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/numerics.cuh"
 #include "kernels/gdn/gdn.h"
 
 #include <cuda_bf16.h>
@@ -97,7 +98,22 @@ __device__ __forceinline__ void rms_norm_gated_128_warp(
         xv = load4_f32(x_row + col);
     }
     const float ss = warp_reduce_sum(dot4(xv, xv));
-    const float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
+    float inv = 0.0f;
+    if (isfinite(ss)) {
+        inv = safe_inv_rms(ss * (1.0f / 128.0f), eps);
+    } else {
+        const float amax = warp_reduce_max(
+            fmaxf(fmaxf(fabsf(xv.x), fabsf(xv.y)), fmaxf(fabsf(xv.z), fabsf(xv.w))));
+        if (amax > 0.0f && isfinite(amax)) {
+            const float inv_m = 1.0f / amax;
+            xv.x *= inv_m;
+            xv.y *= inv_m;
+            xv.z *= inv_m;
+            xv.w *= inv_m;
+            const float sss = warp_reduce_sum(dot4(xv, xv));
+            inv = safe_inv_rms(sss * (1.0f / 128.0f), (eps * inv_m) * inv_m);
+        }
+    }
 
     const float4 zv = load_bf16x4(z_row + col);
     const float4 wv = load4_f32(weight + col);
@@ -125,12 +141,14 @@ __device__ __forceinline__ void rms_norm_gated_128_warp(
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
-        const float d = amax * (1.0f / 127.0f);
-        const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-        const int32_t q0 = max(-127, min(127, __float2int_rn(f0 * inv_d)));
-        const int32_t q1 = max(-127, min(127, __float2int_rn(f1 * inv_d)));
-        const int32_t q2 = max(-127, min(127, __float2int_rn(f2 * inv_d)));
-        const int32_t q3 = max(-127, min(127, __float2int_rn(f3 * inv_d)));
+        float d = 0.0f;
+        float inv_d = 0.0f;
+        const bool valid = valid_quant_amax(amax);
+        quant_scale_pair(amax, 127.0f, d, inv_d);
+        const int32_t q0 = valid ? max(-127, min(127, __float2int_rn(f0 * inv_d))) : 0;
+        const int32_t q1 = valid ? max(-127, min(127, __float2int_rn(f1 * inv_d))) : 0;
+        const int32_t q2 = valid ? max(-127, min(127, __float2int_rn(f2 * inv_d))) : 0;
+        const int32_t q3 = valid ? max(-127, min(127, __float2int_rn(f3 * inv_d))) : 0;
         const int32_t packed = static_cast<int32_t>(
             (static_cast<uint32_t>(q0) & 0xFFu) | ((static_cast<uint32_t>(q1) & 0xFFu) << 8) |
             ((static_cast<uint32_t>(q2) & 0xFFu) << 16) |

@@ -61,9 +61,7 @@ struct TcSmem {
 };
 
 __device__ __forceinline__ uint32_t clamped_half2(float a, float b) {
-    a = fabsf(a) <= 65504.0f ? a : 0.0f;
-    b = fabsf(b) <= 65504.0f ? b : 0.0f;
-    return pack_f16x2(a, b);
+    return clamped_f16x2(a, b);
 }
 
 __device__ __forceinline__ uint32_t bf16x2_to_clamped_half2(uint32_t w) {

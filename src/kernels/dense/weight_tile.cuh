@@ -5,6 +5,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/numerics.cuh"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/common/quant_decode.cuh"
 #include "seppia/weights.h"
@@ -699,7 +700,7 @@ struct Mxfp8WeightTile : BlockTileBase<Mxfp8WeightTile<k_block32>, 8> {
             k_block32 ? static_cast<std::size_t>(phys_row >> 5) : static_cast<std::size_t>(phys_row);
         const uint8_t sc_byte =
             __ldg(static_cast<const uint8_t*>(w.scales) + sc_row * sc_cols + (col >> 5));
-        return BlockState{raw, seppia::ue8m0_to_f32(sc_byte)};
+        return BlockState{raw, ue8m0_scale_f32(sc_byte)};
     }
 
     __device__ __forceinline__ static void decode8_f32(const BlockState& st, int,
@@ -765,7 +766,7 @@ struct WeightTile<weights::DenseFormat::nvfp4>
             static_cast<const uint8_t*>(w.scales) +
             static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(w.cols >> 4) +
             static_cast<std::size_t>(block_idx));
-        return BlockState{raw, fp8x::e4m3_pos_to_f32(sc_byte & 0x7Fu) * w.global_scale * 0.5f};
+        return BlockState{raw, e4m3_scale_f32(sc_byte) * w.global_scale * 0.5f};
     }
 
     __device__ __forceinline__ static void decode8_f32(const BlockState& st, int sub_k,

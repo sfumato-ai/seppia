@@ -404,12 +404,12 @@ __device__ __forceinline__ void attend_bf16_block(const uint16_t* k_blk, const u
         const int off_b = off_a + 8;
         uint32_t a[4] = {0u, 0u, 0u, 0u};
         if (v0) {
-            a[0] = bf16x2_to_f16x2(*reinterpret_cast<const uint32_t*>(k_blk + gid * k_d + off_a));
-            a[2] = bf16x2_to_f16x2(*reinterpret_cast<const uint32_t*>(k_blk + gid * k_d + off_b));
+            a[0] = bf16x2_to_f16x2_clamped(*reinterpret_cast<const uint32_t*>(k_blk + gid * k_d + off_a));
+            a[2] = bf16x2_to_f16x2_clamped(*reinterpret_cast<const uint32_t*>(k_blk + gid * k_d + off_b));
         }
         if (v1) {
-            a[1] = bf16x2_to_f16x2(*reinterpret_cast<const uint32_t*>(k_blk + (gid + 8) * k_d + off_a));
-            a[3] = bf16x2_to_f16x2(*reinterpret_cast<const uint32_t*>(k_blk + (gid + 8) * k_d + off_b));
+            a[1] = bf16x2_to_f16x2_clamped(*reinterpret_cast<const uint32_t*>(k_blk + (gid + 8) * k_d + off_a));
+            a[3] = bf16x2_to_f16x2_clamped(*reinterpret_cast<const uint32_t*>(k_blk + (gid + 8) * k_d + off_b));
         }
 #pragma unroll
         for (int nn = 0; nn < Ntn; ++nn) {
@@ -448,12 +448,12 @@ __device__ __forceinline__ void attend_bf16_block(const uint16_t* k_blk, const u
         const int off_b = off_a + 8;
         uint32_t raw[4] = {0u, 0u, 0u, 0u};
         if (v0) {
-            raw[0] = bf16x2_to_f16x2(*reinterpret_cast<const uint32_t*>(v_blk + gid * k_d + off_a));
-            raw[2] = bf16x2_to_f16x2(*reinterpret_cast<const uint32_t*>(v_blk + gid * k_d + off_b));
+            raw[0] = bf16x2_to_f16x2_clamped(*reinterpret_cast<const uint32_t*>(v_blk + gid * k_d + off_a));
+            raw[2] = bf16x2_to_f16x2_clamped(*reinterpret_cast<const uint32_t*>(v_blk + gid * k_d + off_b));
         }
         if (v1) {
-            raw[1] = bf16x2_to_f16x2(*reinterpret_cast<const uint32_t*>(v_blk + (gid + 8) * k_d + off_a));
-            raw[3] = bf16x2_to_f16x2(*reinterpret_cast<const uint32_t*>(v_blk + (gid + 8) * k_d + off_b));
+            raw[1] = bf16x2_to_f16x2_clamped(*reinterpret_cast<const uint32_t*>(v_blk + (gid + 8) * k_d + off_a));
+            raw[3] = bf16x2_to_f16x2_clamped(*reinterpret_cast<const uint32_t*>(v_blk + (gid + 8) * k_d + off_b));
         }
         uint32_t av[4];
         av[0] = movmatrix_x1(raw[0]);
