@@ -286,6 +286,32 @@ void test_sealkv_boundary_invariants() {
                 }
             }
         }
+        constexpr int k_sink_blocks = k_sink / k_blk;
+        const int b_begin = kv::seal_pack_block_begin(p0);
+        SEPPIA_TEST_CHECK(b_begin >= k_sink_blocks);
+        for (int acc : {1, 4, 8, 16, 20, 32, 64, 128}) {
+            const int p_next = p0 + acc;
+            const int b_end = kv::seal_pack_block_end(p_next);
+            SEPPIA_TEST_CHECK(b_end >= k_sink_blocks);
+            SEPPIA_TEST_CHECK(b_end * k_blk >= kv::seal_boundary(p_next));
+            if (p_next - k_dist >= k_sink) {
+                const int solo_t = p_next - k_dist;
+                const int solo_b = solo_t / k_blk;
+                const int solo_slot = solo_t % k_blk;
+                if (solo_slot > 0) {
+                    SEPPIA_TEST_CHECK(b_end > solo_b);
+                } else {
+                    SEPPIA_TEST_CHECK(b_end >= solo_b);
+                }
+            }
+            if (b_end > b_begin) {
+                const int min_tok = b_begin * k_blk;
+                const int max_tok = b_end * k_blk - 1;
+                SEPPIA_TEST_CHECK(min_tok >= k_sink);
+                SEPPIA_TEST_CHECK(min_tok >= p0 - k_ring);
+                SEPPIA_TEST_CHECK(max_tok < p0);
+            }
+        }
     }
 }
 

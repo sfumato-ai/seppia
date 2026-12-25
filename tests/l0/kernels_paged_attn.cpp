@@ -3554,6 +3554,356 @@ bool test_gqa_row_shared_q8_split_kv_parity(GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_gqa_seal_wide_to_solo_handoff(GpuContext& ctx, Rng& rng) {
+    constexpr int k_prefill = 500;
+    constexpr int k_wide_acc = 32;
+    constexpr int k_solo_m = 8;
+    constexpr int k_solo_steps = 8;
+    constexpr int k_total = k_prefill + k_wide_acc + k_solo_m * k_solo_steps;
+    constexpr int k_pages = (k_total + attn::k_kv_page_tokens - 1) / attn::k_kv_page_tokens + 4;
+    constexpr int k_sink_pages = kv::k_seal_sink_tokens / attn::k_kv_page_tokens;
+
+    bool ok = true;
+    {
+        std::vector<int64_t> h_solo_pos(k_solo_steps);
+        for (int step = 0; step < k_solo_steps; ++step) {
+            h_solo_pos[static_cast<std::size_t>(step)] = k_prefill + k_wide_acc + step * k_solo_m;
+        }
+        DeviceArray<int64_t> d_solo_pos(h_solo_pos);
+        for (int hd : {128, 256}) {
+            const attn::GqaShape shape{16, 2, hd};
+            const std::size_t tok_elems = static_cast<std::size_t>(shape.kv_heads) * hd;
+            const std::vector<uint16_t> h_k = to_bf16(randn_bf16(rng, k_total * tok_elems, 0.35));
+            const std::vector<uint16_t> h_v = to_bf16(randn_bf16(rng, k_total * tok_elems, 0.35));
+            DeviceArray<uint16_t> d_k(h_k), d_v(h_v);
+            std::vector<int32_t> pages(k_pages);
+            for (int p = 0; p < k_pages; ++p) pages[static_cast<std::size_t>(p)] = k_pages - 1 - p;
+            DeviceArray<int32_t> d_bt(pages);
+
+        for (kv::Format fmt :
+             {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
+            const std::size_t k_bytes =
+                static_cast<std::size_t>(shape.kv_heads) *
+                static_cast<std::size_t>(attn::gqa_seal_k_block_bytes(fmt, hd));
+            const std::size_t v_bytes =
+                static_cast<std::size_t>(shape.kv_heads) *
+                static_cast<std::size_t>(attn::gqa_seal_v_block_bytes(fmt, hd));
+            const std::size_t aux_bytes =
+                static_cast<std::size_t>(shape.kv_heads) *
+                static_cast<std::size_t>(attn::gqa_seal_aux_block_bytes(hd));
+            const std::size_t sink_bytes = attn::gqa_seal_sink_bytes(shape.kv_heads, hd);
+            const std::size_t win_bytes = attn::gqa_seal_win_bytes(shape.kv_heads, hd);
+
+            DeviceArray<uint8_t> ck(k_pages * k_bytes), cv(k_pages * v_bytes),
+                ca(k_pages * aux_bytes);
+            DeviceArray<uint8_t> sk(sink_bytes), sv(sink_bytes), wk(win_bytes), wv(win_bytes);
+            DeviceArray<uint16_t> stash(static_cast<std::size_t>(k_wide_acc) * 2u * tok_elems);
+
+            ck.poison(0xa5, ctx.stream.get());
+            cv.poison(0xa5, ctx.stream.get());
+            ca.poison(0xa5, ctx.stream.get());
+            attn::gqa_pack_kv({.format = fmt, .k = d_k.get(), .v = d_v.get(), .tokens = k_total,
+                               .k_cache = ck.get(), .v_cache = cv.get(), .aux_cache = ca.get(),
+                               .k_sink = sk.get(), .v_sink = sv.get(), .k_win = wk.get(),
+                               .v_win = wv.get(), .block_table = d_bt.get(), .max_pages = k_pages,
+                               .shape = shape},
+                              ctx.stream.get());
+            ctx.sync();
+            const auto ref_k = ck.download();
+            const auto ref_v = cv.download();
+            const auto ref_a = ca.download();
+
+            ck.poison(0xff, ctx.stream.get());
+            cv.poison(0xff, ctx.stream.get());
+            ca.poison(0xff, ctx.stream.get());
+            sk.poison(0xee, ctx.stream.get());
+            sv.poison(0xee, ctx.stream.get());
+            wk.poison(0xee, ctx.stream.get());
+            wv.poison(0xee, ctx.stream.get());
+
+            attn::gqa_pack_kv_paged({.format = fmt, .k = d_k.get(), .v = d_v.get(),
+                                     .tokens = k_prefill, .pos0 = 0, .block_table = d_bt.get(),
+                                     .max_pages = k_pages, .k_cache = ck.get(), .v_cache = cv.get(),
+                                     .aux_cache = ca.get(), .k_sink = sk.get(), .v_sink = sv.get(),
+                                     .k_win = wk.get(), .v_win = wv.get(), .shape = shape},
+                                    ctx.stream.get());
+
+            DeviceArray<SlotInput> d_slot(std::vector<SlotInput>{
+                {.slot_id = 0, .seq_tokens = k_prefill, .draft_tokens = k_wide_acc - 1}});
+            DeviceArray<int32_t> d_acc(std::vector<int32_t>{k_wide_acc});
+            attn::gqa_pack_kv_slots(
+                {.format = fmt, .k = d_k.get() + static_cast<std::size_t>(k_prefill) * tok_elems,
+                 .v = d_v.get() + static_cast<std::size_t>(k_prefill) * tok_elems,
+                 .slots_dev = d_slot.get(), .bucket_slots = 1, .max_rows = k_wide_acc,
+                 .block_tables = d_bt.get(), .max_pages_per_slot = k_pages, .k_cache = ck.get(),
+                 .v_cache = cv.get(), .aux_cache = ca.get(),
+                 .k_page_stride_bytes = static_cast<int64_t>(k_bytes),
+                 .v_page_stride_bytes = static_cast<int64_t>(v_bytes),
+                 .aux_page_stride_bytes = static_cast<int64_t>(aux_bytes), .k_sink_base = sk.get(),
+                 .v_sink_base = sv.get(), .sink_slot_stride_bytes = static_cast<int64_t>(sink_bytes),
+                 .k_win_base = wk.get(), .v_win_base = wv.get(),
+                 .win_slot_stride_bytes = static_cast<int64_t>(win_bytes),
+                 .seal_kv_stash = stash.get(), .shape = shape},
+                ctx.stream.get());
+
+            attn::GqaSealStepSlots ss{};
+            ss.format = fmt;
+            ss.layers = 1;
+            ss.slots_dev = d_slot.get();
+            ss.slot_accepted_dev = d_acc.get();
+            ss.bucket_slots = 1;
+            ss.block_tables = d_bt.get();
+            ss.max_pages_per_slot = k_pages;
+            ss.k_cache[0] = ck.get();
+            ss.v_cache[0] = cv.get();
+            ss.aux_cache[0] = ca.get();
+            ss.k_page_stride_bytes = static_cast<int64_t>(k_bytes);
+            ss.v_page_stride_bytes = static_cast<int64_t>(v_bytes);
+            ss.aux_page_stride_bytes = static_cast<int64_t>(aux_bytes);
+            ss.k_win_base[0] = wk.get();
+            ss.v_win_base[0] = wv.get();
+            ss.win_slot_stride_bytes = static_cast<int64_t>(win_bytes);
+            ss.shape = shape;
+            attn::gqa_seal_step_slots(ss, ctx.stream.get());
+
+            attn::GqaSealCommitSlots sc{};
+            sc.layers = 1;
+            sc.slots_dev = d_slot.get();
+            sc.slot_accepted_dev = d_acc.get();
+            sc.bucket_slots = 1;
+            sc.sink_slot_stride_bytes = static_cast<int64_t>(sink_bytes);
+            sc.win_slot_stride_bytes = static_cast<int64_t>(win_bytes);
+            sc.seal_kv_stash[0] = stash.get();
+            sc.k_sink_base[0] = sk.get();
+            sc.v_sink_base[0] = sv.get();
+            sc.k_win_base[0] = wk.get();
+            sc.v_win_base[0] = wv.get();
+            sc.shape = shape;
+            attn::gqa_seal_commit_slots(sc, ctx.stream.get());
+
+            int pos = k_prefill + k_wide_acc;
+            for (int step = 0; step < k_solo_steps; ++step) {
+                const int64_t* pos_ptr = d_solo_pos.get() + step;
+                attn::gqa_pack_kv(
+                    {.format = fmt, .k = d_k.get() + static_cast<std::size_t>(pos) * tok_elems,
+                     .v = d_v.get() + static_cast<std::size_t>(pos) * tok_elems,
+                     .tokens = k_solo_m, .pos_dev = pos_ptr, .k_cache = ck.get(),
+                     .v_cache = cv.get(), .aux_cache = ca.get(), .k_sink = sk.get(),
+                     .v_sink = sv.get(), .k_win = wk.get(), .v_win = wv.get(),
+                     .block_table = d_bt.get(), .max_pages = k_pages, .shape = shape},
+                    ctx.stream.get());
+                attn::GqaSealStep solo_step{};
+                solo_step.format = fmt;
+                solo_step.pos = pos_ptr;
+                solo_step.m = k_solo_m;
+                solo_step.layers = 1;
+                solo_step.block_table = d_bt.get();
+                solo_step.max_pages = k_pages;
+                solo_step.k_cache[0] = ck.get();
+                solo_step.v_cache[0] = cv.get();
+                solo_step.aux_cache[0] = ca.get();
+                solo_step.k_win[0] = wk.get();
+                solo_step.v_win[0] = wv.get();
+                solo_step.shape = shape;
+                attn::gqa_seal_step(solo_step, ctx.stream.get());
+                pos += k_solo_m;
+            }
+            ctx.sync();
+
+            const auto got_k = ck.download();
+            const auto got_v = cv.download();
+            const auto got_a = ca.download();
+            const int check_end = kv::seal_boundary(k_total) / attn::k_kv_page_tokens;
+            int bad_pages = 0;
+            for (int p = k_sink_pages; p < check_end; ++p) {
+                const auto phys = static_cast<std::size_t>(pages[static_cast<std::size_t>(p)]);
+                auto eq = [phys](const auto& a, const auto& b, std::size_t bytes) {
+                    const auto off = static_cast<std::ptrdiff_t>(phys * bytes);
+                    return std::equal(a.begin() + off,
+                                      a.begin() + off + static_cast<std::ptrdiff_t>(bytes),
+                                      b.begin() + off);
+                };
+                if (!eq(ref_k, got_k, k_bytes) || !eq(ref_v, got_v, v_bytes) ||
+                    !eq(ref_a, got_a, aux_bytes)) {
+                    ++bad_pages;
+                }
+            }
+            const bool pass = (bad_pages == 0);
+            ok &= pass;
+            std::printf("%s gqa_seal_wide_to_solo_handoff[hd=%d %s] pages=%d..%d bad=%d\n",
+                        pass ? "PASS" : "FAIL", hd, kv::name_of(fmt).data(), k_sink_pages,
+                        check_end, bad_pages);
+        }
+    }
+    }
+    return ok;
+}
+
+bool test_inkling2_seal_paged_to_solo_handoff(GpuContext& ctx, Rng& rng) {
+    constexpr int k_prefill = 500;
+    constexpr int k_batch_acc = 16;
+    constexpr int k_solo_m = 4;
+    constexpr int k_solo_steps = 12;
+    constexpr int k_total = k_prefill + k_batch_acc + k_solo_m * k_solo_steps;
+    constexpr int k_pages = (k_total + attn::k_kv_page_tokens - 1) / attn::k_kv_page_tokens + 4;
+    constexpr int k_sink_pages = kv::k_seal_sink_tokens / attn::k_kv_page_tokens;
+    const ModelConfig cfg = ModelConfig::inkling2_mini();
+    const attn::Shape shape{cfg.q_heads, cfg.kv_heads, cfg.head_dim};
+    const std::size_t tok_elems = static_cast<std::size_t>(cfg.kv_heads) * cfg.head_dim;
+
+    std::vector<int32_t> pages(k_pages);
+    for (int p = 0; p < k_pages; ++p) pages[static_cast<std::size_t>(p)] = p;
+    DeviceArray<int32_t> d_bt(pages);
+    DeviceArray<uint16_t> d_k(to_bf16(randn_bf16(rng, k_total * tok_elems, 0.35)));
+    DeviceArray<uint16_t> d_v(to_bf16(randn_bf16(rng, k_total * tok_elems, 0.35)));
+    std::vector<int64_t> h_pos1(k_solo_steps), h_pos2(k_solo_steps);
+    for (int step = 0; step < k_solo_steps; ++step) {
+        h_pos1[static_cast<std::size_t>(step)] = k_prefill + k_batch_acc + step * k_solo_m;
+        h_pos2[static_cast<std::size_t>(step)] = k_prefill + step * k_solo_m;
+    }
+    DeviceArray<int64_t> d_pos1(h_pos1), d_pos2(h_pos2);
+
+    bool ok = true;
+    for (kv::Format fmt :
+         {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
+        const kv::Spec sp = kv::spec(fmt, cfg.head_dim);
+        const std::size_t k_bytes = static_cast<std::size_t>(cfg.kv_heads) * sp.k_block_bytes;
+        const std::size_t v_bytes = static_cast<std::size_t>(cfg.kv_heads) * sp.v_block_bytes;
+        const std::size_t aux_bytes = static_cast<std::size_t>(cfg.kv_heads) * sp.aux_block_bytes;
+        const std::size_t sink_bytes = kv::seal_sink_visit_bytes(cfg);
+        const std::size_t win_bytes = kv::seal_win_visit_bytes(cfg);
+
+        DeviceArray<uint8_t> ck(k_pages * k_bytes), cv(k_pages * v_bytes), ca(k_pages * aux_bytes);
+        DeviceArray<uint8_t> sk(sink_bytes), sv(sink_bytes), wk(win_bytes), wv(win_bytes);
+
+        ck.poison(0xa5, ctx.stream.get());
+        cv.poison(0xa5, ctx.stream.get());
+        ca.poison(0xa5, ctx.stream.get());
+        attn::pack_kv({.format = fmt, .k = d_k.get(), .v = d_v.get(), .tokens = k_total, .pos0 = 0,
+                       .k_cache = ck.get(), .v_cache = cv.get(), .aux_cache = ca.get(),
+                       .k_sink = sk.get(), .v_sink = sv.get(), .k_win = wk.get(), .v_win = wv.get(),
+                       .shape = shape},
+                      ctx.stream.get());
+        ctx.sync();
+        const auto ref_k = ck.download();
+        const auto ref_v = cv.download();
+        const auto ref_a = ca.download();
+
+        ck.poison(0xff, ctx.stream.get());
+        cv.poison(0xff, ctx.stream.get());
+        ca.poison(0xff, ctx.stream.get());
+        attn::pack_kv_paged({.format = fmt, .k = d_k.get(), .v = d_v.get(), .tokens = k_prefill,
+                             .pos0 = 0, .block_table = d_bt.get(), .max_pages = k_pages,
+                             .k_cache = ck.get(), .v_cache = cv.get(), .aux_cache = ca.get(),
+                             .k_sink = sk.get(), .v_sink = sv.get(), .k_win = wk.get(),
+                             .v_win = wv.get()},
+                            ctx.stream.get());
+
+        DeviceArray<SlotInput> d_slot(std::vector<SlotInput>{
+            {.slot_id = 0, .seq_tokens = k_prefill, .draft_tokens = k_batch_acc - 1}});
+        DeviceArray<int32_t> d_acc(std::vector<int32_t>{k_batch_acc});
+        attn::SealStepSlots ss{};
+        ss.format = fmt;
+        ss.full_visits = 1;
+        ss.slots_dev = d_slot.get();
+        ss.slot_accepted_dev = d_acc.get();
+        ss.bucket_slots = 1;
+        ss.block_tables = d_bt.get();
+        ss.max_pages_per_slot = k_pages;
+        ss.k_cache[0] = ck.get();
+        ss.v_cache[0] = cv.get();
+        ss.aux_cache[0] = ca.get();
+        ss.k_page_stride_bytes = static_cast<int64_t>(k_bytes);
+        ss.v_page_stride_bytes = static_cast<int64_t>(v_bytes);
+        ss.aux_page_stride_bytes = static_cast<int64_t>(aux_bytes);
+        ss.k_win_base[0] = wk.get();
+        ss.v_win_base[0] = wv.get();
+        ss.win_slot_stride_bytes = static_cast<int64_t>(win_bytes);
+        attn::seal_step_slots(ss, ctx.stream.get());
+
+        for (int step = 0; step < k_solo_steps; ++step) {
+            attn::SealStep solo_step{};
+            solo_step.format = fmt;
+            solo_step.pos = d_pos1.get() + step;
+            solo_step.m = k_solo_m;
+            solo_step.full_visits = 1;
+            solo_step.k_cache[0] = ck.get();
+            solo_step.v_cache[0] = cv.get();
+            solo_step.aux_cache[0] = ca.get();
+            solo_step.k_win[0] = wk.get();
+            solo_step.v_win[0] = wv.get();
+            solo_step.shape = shape;
+            attn::seal_step(solo_step, ctx.stream.get());
+        }
+        ctx.sync();
+
+        const auto got_k = ck.download();
+        const auto got_v = cv.download();
+        const auto got_a = ca.download();
+        const int check_end = kv::seal_boundary(k_total) / attn::k_kv_page_tokens;
+        int bad_pages = 0;
+        for (int p = k_sink_pages; p < check_end; ++p) {
+            auto eq = [p](const auto& a, const auto& b, std::size_t bytes) {
+                const auto off = static_cast<std::ptrdiff_t>(static_cast<std::size_t>(p) * bytes);
+                return std::equal(a.begin() + off,
+                                  a.begin() + off + static_cast<std::ptrdiff_t>(bytes),
+                                  b.begin() + off);
+            };
+            if (!eq(ref_k, got_k, k_bytes) || !eq(ref_v, got_v, v_bytes) ||
+                !eq(ref_a, got_a, aux_bytes)) {
+                ++bad_pages;
+            }
+        }
+        ck.poison(0xff, ctx.stream.get());
+        cv.poison(0xff, ctx.stream.get());
+        ca.poison(0xff, ctx.stream.get());
+        attn::pack_kv_paged({.format = fmt, .k = d_k.get(), .v = d_v.get(), .tokens = k_prefill,
+                             .pos0 = 0, .block_table = d_bt.get(), .max_pages = k_pages,
+                             .k_cache = ck.get(), .v_cache = cv.get(), .aux_cache = ca.get(),
+                             .k_sink = sk.get(), .v_sink = sv.get(), .k_win = wk.get(),
+                             .v_win = wv.get()},
+                            ctx.stream.get());
+        for (int step = 0; step < k_solo_steps; ++step) {
+            attn::SealStep solo_step{};
+            solo_step.format = fmt;
+            solo_step.pos = d_pos2.get() + step;
+            solo_step.m = k_solo_m;
+            solo_step.full_visits = 1;
+            solo_step.k_cache[0] = ck.get();
+            solo_step.v_cache[0] = cv.get();
+            solo_step.aux_cache[0] = ca.get();
+            solo_step.k_win[0] = wk.get();
+            solo_step.v_win[0] = wv.get();
+            solo_step.shape = shape;
+            attn::seal_step(solo_step, ctx.stream.get());
+        }
+        ctx.sync();
+        const auto got2_k = ck.download();
+        const auto got2_v = cv.download();
+        const auto got2_a = ca.download();
+        const int check2_end =
+            kv::seal_boundary(k_prefill + k_solo_m * k_solo_steps) / attn::k_kv_page_tokens;
+        int bad_pages2 = 0;
+        for (int p = k_sink_pages; p < check2_end; ++p) {
+            auto eq = [p](const auto& a, const auto& b, std::size_t bytes) {
+                const auto off = static_cast<std::ptrdiff_t>(static_cast<std::size_t>(p) * bytes);
+                return std::equal(a.begin() + off,
+                                  a.begin() + off + static_cast<std::ptrdiff_t>(bytes),
+                                  b.begin() + off);
+            };
+            if (!eq(ref_k, got2_k, k_bytes) || !eq(ref_v, got2_v, v_bytes) ||
+                !eq(ref_a, got2_a, aux_bytes)) {
+                ++bad_pages2;
+            }
+        }
+        const bool pass = (bad_pages == 0 && bad_pages2 == 0);
+        ok &= pass;
+        std::printf("%s inkling2_seal_paged_to_solo_handoff[%s] bad_batch=%d bad_prefill=%d\n",
+                    pass ? "PASS" : "FAIL", kv::name_of(fmt).data(), bad_pages, bad_pages2);
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3606,6 +3956,8 @@ int main(int argc, char** argv) {
         ok &= test_gqa_paged_tree_64_and_compact(ctx, rng);
         ok &= test_gqa_paged_wave_r6a_dense_m_and_hetero(ctx, rng);
         ok &= test_gqa_row_shared_q8_split_kv_parity(ctx, rng);
+        ok &= test_gqa_seal_wide_to_solo_handoff(ctx, rng);
+        ok &= test_inkling2_seal_paged_to_solo_handoff(ctx, rng);
         ok &= test_gqa_paged_fail_closed_unsupported(ctx);
         SEPPIA_TEST_CHECK(ok);
     });
