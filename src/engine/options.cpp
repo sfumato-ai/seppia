@@ -1318,8 +1318,11 @@ uint64_t PlanHardware::snapshot_id() const noexcept {
     mix(host.page_bytes);
     mix(host.has_pin_limit_override);
     mix(host.is_windows);
+    mix(host.is_wddm_host);
     mix(host.supports_avx2);
     mix(host.usable_physical_cores);
+    mix(host.platform_pin_budget_bytes.has_value());
+    if (host.platform_pin_budget_bytes.has_value()) mix(*host.platform_pin_budget_bytes);
     return id;
 }
 

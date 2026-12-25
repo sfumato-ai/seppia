@@ -1,4 +1,5 @@
 #include "core/admission.h"
+#include "core/capacity_host.h"
 #include "core/heap.h"
 #include "core/bump.h"
 #include "core/checked.h"
@@ -464,6 +465,242 @@ void test_vmm_grow_step_wddm_cap() {
     SEPPIA_TEST_EQ(cuda::choose_vmm_grow_step_bytes(huge, huge, k_2m, false), huge);
 }
 
+void test_scoped_verify_and_opaque_isolation() {
+    constexpr Resource k_gpu0{ResourceKind::device, 0};
+    constexpr Resource k_ram_res{ResourceKind::ram};
+    Ledger ledger({
+        {k_gpu0, Account{.free_bytes = 1024, .floor_bytes = 64}},
+        {k_ram_res, Account{.free_bytes = 16, .floor_bytes = 64}},
+    });
+    SEPPIA_TEST_THROWS(ledger.verify(), Exhausted);
+    ledger.verify(std::array{k_gpu0});
+
+    std::size_t gpu_free = 1024;
+    const auto probe = [&](const Limit& limit) -> std::optional<Reading> {
+        if (limit.resource == k_gpu0) return Reading{.free_bytes = gpu_free};
+        return Reading{.free_bytes = 16};
+    };
+    ledger.opaque([] {}, probe, [&] { gpu_free = 512; }, k_gpu0);
+    SEPPIA_TEST_EQ(ledger.inspect(k_gpu0)->account.free_bytes, 512u);
+
+    try {
+        ledger.opaque([] {}, probe, [&] {
+            gpu_free = 32;
+            throw Exhausted(k_gpu0, "gpu0 oom", 32, 100);
+        }, k_gpu0);
+        SEPPIA_TEST_CHECK(false);
+    } catch (const Exhausted& e) {
+        SEPPIA_TEST_EQ(e.resource, k_gpu0);
+    }
+}
+
+void test_sample_preserves_budget_cap() {
+    constexpr Resource k_gpu0{ResourceKind::device, 0};
+    Ledger ledger({{k_gpu0, Account{.free_bytes = 256, .cap_bytes = 256}}});
+    const Ledger::Budget budget(ledger, {{k_gpu0, 0, 64}});
+    std::optional<std::size_t> seen_cap;
+    ledger.refresh([&](const Limit& copy) {
+        seen_cap = copy.account.cap_bytes;
+        return Reading{.free_bytes = 200};
+    });
+    SEPPIA_TEST_CHECK(seen_cap.has_value());
+    SEPPIA_TEST_EQ(*seen_cap, 64u);
+    SEPPIA_TEST_EQ(ledger.inspect(k_gpu0)->account.cap_bytes.value(), 64u);
+}
+
+void test_per_op_floor_no_cross_thread_contamination() {
+    constexpr Resource k_ram_res{ResourceKind::ram};
+    Ledger ledger({{k_ram_res, Account{.free_bytes = 1024, .floor_bytes = 64}}});
+
+    {
+        const Ledger::Budget budget(ledger, {{k_ram_res, 256, {}}});
+        SEPPIA_TEST_THROWS((void)ledger.reserve(std::array{Amount{k_ram_res, 800, 128}}),
+                           Exhausted);
+        auto ok = ledger.reserve(std::array{Amount{k_ram_res, 700, 128}});
+        ok.back([] {});
+        ok.release([] {});
+    }
+
+    constexpr int k_threads = 8;
+    std::barrier gate(k_threads);
+    std::atomic<int> low_floor_failures{0};
+    std::atomic<int> high_floor_passes{0};
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        threads.emplace_back([&, t] {
+            try {
+                gate.arrive_and_wait();
+                for (int i = 0; i < 64; ++i) {
+                    if (t % 2 == 0) {
+                        try {
+                            auto g = ledger.reserve(std::array{Amount{k_ram_res, 16, 1024}});
+                            high_floor_passes.fetch_add(1, std::memory_order_relaxed);
+                            g.back([] {});
+                            g.release([] {});
+                        } catch (const Exhausted&) {
+                        }
+                    } else {
+                        try {
+                            auto g = ledger.reserve(std::array{Amount{k_ram_res, 16, 0}});
+                            g.back([] {});
+                            g.release([] {});
+                        } catch (...) {
+                            low_floor_failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            } catch (...) {
+                low_floor_failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    SEPPIA_TEST_EQ(high_floor_passes.load(std::memory_order_acquire), 0);
+    SEPPIA_TEST_EQ(low_floor_failures.load(std::memory_order_acquire), 0);
+    ledger.verify();
+}
+
+void test_gate_rejects_shared_to_exclusive_upgrade() {
+    constexpr Resource k_gpu0{ResourceKind::device, 0};
+    Ledger ledger({{k_gpu0, Account{.free_bytes = 1024}}});
+    auto grant = ledger.reserve(std::array{Amount{k_gpu0, 64}});
+    bool rejected = false;
+    SEPPIA_TEST_THROWS(grant.back([&] {
+        try {
+            ledger.refresh([](const Limit&) { return Reading{.free_bytes = 1024}; }, false,
+                           std::array{k_gpu0});
+        } catch (const std::logic_error& e) {
+            rejected = std::string_view(e.what()).find("cannot upgrade shared ledger gate") !=
+                       std::string_view::npos;
+            throw;
+        }
+    }), std::logic_error);
+    SEPPIA_TEST_CHECK(rejected);
+    ledger.verify();
+}
+
+void test_exhausted_normalizes_zero_shortfall_and_is_ownership() {
+    constexpr Resource k_gpu0{ResourceKind::device, 0};
+    const Exhausted zero_sf(k_gpu0, "op", std::size_t{0}, 100, true);
+    SEPPIA_TEST_CHECK(!zero_sf.shortfall_bytes.has_value());
+    SEPPIA_TEST_CHECK(zero_sf.is_ownership);
+
+    const Exhausted nonzero_sf(k_gpu0, "op", std::size_t{12}, 100, false);
+    SEPPIA_TEST_EQ(nonzero_sf.shortfall_bytes.value(), 12u);
+    SEPPIA_TEST_CHECK(!nonzero_sf.is_ownership);
+
+    Ledger cap_ledger({{k_gpu0, Account{.free_bytes = 1024, .cap_bytes = 64}}});
+    try {
+        (void)cap_ledger.reserve(std::array{Amount{k_gpu0, 128}});
+        SEPPIA_TEST_CHECK(false);
+    } catch (const Exhausted& e) {
+        SEPPIA_TEST_CHECK(e.is_ownership);
+        SEPPIA_TEST_EQ(e.shortfall_bytes.value(), 64u);
+    }
+
+    Ledger phys_ledger({{k_gpu0, Account{.free_bytes = 64, .cap_bytes = 1024}}});
+    try {
+        (void)phys_ledger.reserve(std::array{Amount{k_gpu0, 128}});
+        SEPPIA_TEST_CHECK(false);
+    } catch (const Exhausted& e) {
+        SEPPIA_TEST_CHECK(!e.is_ownership);
+        SEPPIA_TEST_EQ(e.shortfall_bytes.value(), 64u);
+    }
+}
+
+void test_observe_device_reading_wddm_wsl2_uma_and_linux() {
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+
+    const auto wddm_spill = cuda::observe_device_reading(cuda::DeviceObservationInput{
+        .reported_free_bytes = 6 * k_gib,
+        .total_bytes = 24 * k_gib,
+        .owned_bytes = 20 * k_gib,
+        .nvml_process_usage_bytes = 25 * k_gib + 30 * k_mib,
+    });
+    SEPPIA_TEST_EQ(wddm_spill.free_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(wddm_spill.cap_bytes.value(), 24 * k_gib);
+    SEPPIA_TEST_EQ(wddm_spill.used_bytes, 25 * k_gib + 30 * k_mib);
+
+    const auto peer_isolated = cuda::observe_device_reading(cuda::DeviceObservationInput{
+        .reported_free_bytes = 12 * k_gib,
+        .total_bytes = 24 * k_gib,
+        .owned_bytes = 2 * k_gib,
+        .nvml_process_usage_bytes = 2 * k_gib + 200 * k_mib,
+    });
+    SEPPIA_TEST_EQ(peer_isolated.free_bytes, 12 * k_gib);
+    SEPPIA_TEST_EQ(peer_isolated.used_bytes, 2 * k_gib + 200 * k_mib);
+
+    const auto pool_accounted = cuda::observe_device_reading(cuda::DeviceObservationInput{
+        .reported_free_bytes = 22 * k_gib,
+        .total_bytes = 24 * k_gib,
+        .owned_bytes = 2 * k_gib,
+        .nvml_process_usage_bytes = std::nullopt,
+        .graph_pool_reserved_bytes = 1 * k_gib,
+        .default_mempool_reserved_bytes = 512 * k_mib,
+    });
+    SEPPIA_TEST_EQ(pool_accounted.used_bytes, 3 * k_gib + 512 * k_mib);
+    SEPPIA_TEST_EQ(pool_accounted.free_bytes, 20 * k_gib + 512 * k_mib);
+
+    const auto uma = cuda::observe_device_reading(cuda::DeviceObservationInput{
+        .reported_free_bytes = 80 * k_gib,
+        .total_bytes = 128 * k_gib,
+        .owned_bytes = 16 * k_gib,
+        .is_unified_memory = true,
+        .host_total_ram_bytes = 64 * k_gib,
+    });
+    SEPPIA_TEST_EQ(uma.cap_bytes.value(), 64 * k_gib);
+    SEPPIA_TEST_EQ(uma.free_bytes, 48 * k_gib);
+
+    const os::HostMemInfo mem{64 * k_gib, 32 * k_gib, 28 * k_gib, 0};
+    SEPPIA_TEST_EQ(available_ram_above_floor(nullptr, mem, 4 * k_gib), 24 * k_gib);
+    Ledger host_ledger({
+        {Resource{ResourceKind::ram}, Account{.free_bytes = 20 * k_gib, .floor_bytes = 2 * k_gib}},
+        {Resource{ResourceKind::commit}, Account{.free_bytes = 18 * k_gib}},
+    });
+    SEPPIA_TEST_EQ(available_ram_above_floor(&host_ledger, mem, 4 * k_gib), 14 * k_gib);
+}
+
+void test_launch_timeout_pin_status_and_vmm_classifiers() {
+    SEPPIA_TEST_CHECK(cuda::is_fatal_cuda_error_code(702));
+    SEPPIA_TEST_CHECK(cuda::is_fatal_cuda_error_code(700));
+    SEPPIA_TEST_CHECK(!cuda::is_fatal_cuda_error_code(2));
+    SEPPIA_TEST_CHECK(!cuda::is_fatal_cuda_error_code(0));
+
+    SEPPIA_TEST_EQ(cuda::classify_pin_status(0), cuda::PinStatus::ok);
+    SEPPIA_TEST_EQ(cuda::classify_pin_status(2), cuda::PinStatus::exhausted);
+    SEPPIA_TEST_EQ(cuda::classify_pin_status(304), cuda::PinStatus::exhausted);
+    SEPPIA_TEST_EQ(cuda::classify_pin_status(801), cuda::PinStatus::unavailable);
+    SEPPIA_TEST_EQ(cuda::classify_pin_status(100), cuda::PinStatus::unavailable);
+    SEPPIA_TEST_EQ(cuda::classify_pin_status(35), cuda::PinStatus::unavailable);
+    SEPPIA_TEST_EQ(cuda::classify_pin_status(700), cuda::PinStatus::error);
+
+    SEPPIA_TEST_EQ(cuda::classify_vmm_error(0), cuda::VmmErrorKind::ok);
+    SEPPIA_TEST_EQ(cuda::classify_vmm_error(2), cuda::VmmErrorKind::exhausted);
+    SEPPIA_TEST_EQ(cuda::classify_vmm_error(304), cuda::VmmErrorKind::exhausted);
+    SEPPIA_TEST_EQ(cuda::classify_vmm_error(801), cuda::VmmErrorKind::unsupported);
+    SEPPIA_TEST_EQ(cuda::classify_vmm_error(700), cuda::VmmErrorKind::error);
+
+    SEPPIA_TEST_CHECK(cuda::nvml_available_status(0));
+    for (int soft : {1, 2, 3, 4, 6, 9, 15, 16, 999}) {
+        SEPPIA_TEST_CHECK(!cuda::nvml_available_status(soft));
+    }
+}
+
+void test_vmm_wddm_step_alignment() {
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    const std::size_t k_2m = 2 * k_mib;
+    const std::size_t k_3m = 3 * k_mib;
+    const std::size_t k_64m = 64 * k_mib;
+
+    SEPPIA_TEST_EQ(cuda::choose_vmm_grow_step_bytes(k_64m, k_64m, k_2m, true, true), 2 * k_mib);
+    SEPPIA_TEST_EQ(cuda::choose_vmm_grow_step_bytes(k_64m, k_64m, k_2m, true, false), 32 * k_mib);
+    SEPPIA_TEST_EQ(cuda::choose_vmm_grow_step_bytes(k_64m, k_64m, k_3m, true, false), 30 * k_mib);
+    SEPPIA_TEST_EQ(cuda::choose_vmm_grow_step_bytes(k_64m, k_64m, k_3m, true, true), k_3m);
+    SEPPIA_TEST_EQ(cuda::choose_vmm_grow_step_bytes(k_64m, k_64m, k_3m, true, false) % k_3m, 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -481,5 +718,13 @@ int main() {
         test_opaque_recovery();
         test_ledger_multidevice_and_reentrancy();
         test_vmm_grow_step_wddm_cap();
+        test_scoped_verify_and_opaque_isolation();
+        test_sample_preserves_budget_cap();
+        test_per_op_floor_no_cross_thread_contamination();
+        test_gate_rejects_shared_to_exclusive_upgrade();
+        test_exhausted_normalizes_zero_shortfall_and_is_ownership();
+        test_observe_device_reading_wddm_wsl2_uma_and_linux();
+        test_launch_timeout_pin_status_and_vmm_classifiers();
+        test_vmm_wddm_step_alignment();
     });
 }

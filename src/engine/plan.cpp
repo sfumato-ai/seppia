@@ -316,3 +316,12 @@ std::vector<int32_t> resume_penalties(std::span<const int32_t> prompt_ids,
 }
 
 }  // namespace seppia::plan
+
+namespace seppia::engine {
+
+std::size_t compute_steady_vram_floor(bool is_wddm, std::size_t vram_bytes,
+                                      std::optional<std::size_t> explicit_reserve_bytes) noexcept {
+    return vram::steady_floor_bytes(is_wddm, vram_bytes, explicit_reserve_bytes);
+}
+
+}  // namespace seppia::engine

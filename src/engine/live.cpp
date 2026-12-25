@@ -98,8 +98,13 @@ PlanHardware probe_live_hardware(const Options& opt) {
         .page_bytes = os::page_size_bytes(),
         .has_pin_limit_override = os::has_host_pin_limit_override(),
         .is_windows = os::k_is_windows,
+        .is_wddm_host = os::is_wddm_host(),
         .supports_avx2 = cpu_feat.has_avx2 && cpu_feat.has_fma && cpu_feat.has_f16c,
         .usable_physical_cores = cpu_topo.usable_physical_cores,
+        .platform_pin_budget_bytes =
+            primary.has_luid
+                ? os::windows_dxgi_non_local_budget_bytes(primary.luid, primary.luid_node_mask)
+                : std::nullopt,
     };
     hw.measure_drafter = &dflash2::measure_placements;
     return hw;
@@ -289,6 +294,19 @@ class LiveEngine final : public Engine {
             checked::mul(checked::narrow<std::size_t>(bspec.max_kv_pages), bspec.kv_page_bytes),
             bspec.checkpoint_bytes);
         tier::Settings tier_settings = resolved.options.tier;
+        if (os::k_is_windows && !tier_settings.platform_pin_budget_bytes.has_value()) {
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, device_index_) == cudaSuccess &&
+                prop.luidDeviceNodeMask != 0) {
+                std::array<char, 8> luid{};
+                static_assert(sizeof(prop.luid) == sizeof(luid));
+                std::memcpy(luid.data(), prop.luid, sizeof(luid));
+                tier_settings.platform_pin_budget_bytes = os::windows_dxgi_non_local_budget_bytes(
+                    luid, static_cast<uint32_t>(prop.luidDeviceNodeMask));
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
         if (tier_settings.host_mode == tier::HostMode::auto_size) {
             if (plan.uses_kv_resident()) {
                 tier_settings.host_mode = tier::HostMode::disabled;
@@ -656,9 +674,18 @@ class LiveEngine final : public Engine {
             std::vector<admission::Ledger::Ceiling> steady_ceilings;
             steady_ceilings.reserve(plan.cards.size());
             for (const auto& card : plan.cards) {
+                const bool card_is_wddm = (card.device_id == device_index_)
+                                              ? facts.is_wddm
+                                              : gpu::read(card.device_id).is_wddm;
+                const std::size_t card_vram_bytes =
+                    (card.device_id == device_index_)
+                        ? vram_info.total_bytes
+                        : cuda::device_vram_info(card.device_id).total_bytes;
+                const std::size_t steady_floor = engine::compute_steady_vram_floor(
+                    card_is_wddm, card_vram_bytes, resolved.options.vram_reserve_bytes);
                 steady_ceilings.push_back(
                     {{admission::ResourceKind::device, card.device_id},
-                     std::min(card.vram_floor_bytes, vram::k_min_safety_bytes), cap});
+                     std::min(card.vram_floor_bytes, steady_floor), cap});
             }
             auto steady = std::make_unique<admission::Ledger::Budget>(
                 ledger, std::move(steady_ceilings));
@@ -1275,7 +1302,9 @@ std::unique_ptr<Engine> open_engine(const Options& options) {
         [&] {
             auto& ledger = cuda::memory_ledger();
             ledger.refresh(cuda::observe_memory);
-            ledger.verify();
+            if (!ledger.snapshot().healthy) {
+                throw std::runtime_error("memory backing lost during cleanup");
+            }
             if (sources) sources->revalidate();
         });
 }

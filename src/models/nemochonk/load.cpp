@@ -2509,7 +2509,6 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         SpillMoeConfig scfg{};
         scfg.device_id = cfg.memory_plan.cards.empty() ? 0 : cfg.memory_plan.cards[0].device_id;
         scfg.max_decode_rows = k_spill_max_decode_rows;
-        scfg.is_wddm = os::k_is_windows;
         scfg.use_l2_prefetch = true;
         scfg.use_vmm = cfg.kv_grow && cuda::vmm_supported();
         if (scfg.use_vmm) {

@@ -58,24 +58,38 @@ struct Ledger::State {
 
 namespace {
 
-void require(const Limit& limit, std::size_t extra) {
+void require(const Limit& limit, std::size_t extra, std::size_t floor_override = 0) {
     if (!limit.is_resolved) throw std::runtime_error("required memory observation unavailable");
-    const auto gap = limit.account.check(extra, extra);
+    Account effective = limit.account;
+    effective.floor_bytes = std::max(effective.floor_bytes, floor_override);
+    const auto gap = effective.check(extra, extra);
     const auto shortfall = std::max(gap.physical_shortfall_bytes, gap.ownership_shortfall_bytes);
     if (shortfall) {
+        const bool is_ownership = gap.ownership_shortfall_bytes > gap.physical_shortfall_bytes;
         const auto base_owned =
-            std::max(limit.account.owned_bytes, limit.account.observed_used_bytes);
-        const auto demand = checked::add(base_owned, limit.account.pending_owned_bytes);
+            std::max(effective.owned_bytes, effective.observed_used_bytes);
+        const auto demand = checked::add(base_owned, effective.pending_owned_bytes);
         const std::string detail =
             "memory admission denied (kind=" +
             std::to_string(static_cast<int>(limit.resource.kind)) +
             " id=" + std::to_string(limit.resource.id) +
-            " free=" + std::to_string(limit.account.free_bytes) +
-            " floor=" + std::to_string(limit.account.floor_bytes) +
+            " free=" + std::to_string(effective.free_bytes) +
+            " floor=" + std::to_string(effective.floor_bytes) +
             " owned=" + std::to_string(base_owned) +
             " shortfall=" + std::to_string(shortfall) + ")";
-        throw Exhausted(limit.resource, detail.c_str(), shortfall, checked::add(demand, extra));
+        throw Exhausted(limit.resource, detail.c_str(), shortfall, checked::add(demand, extra),
+                        is_ownership);
     }
+}
+
+void verify_indices_locked(const Ledger::State& state, std::span<const std::size_t> indices,
+                           bool all_scopes) {
+    state.check_healthy();
+    if (all_scopes) {
+        for (const auto& limit : state.state_.limits) require(limit, 0);
+        return;
+    }
+    for (const auto idx : indices) require(state.state_.limits[idx], 0);
 }
 
 void cancel(Account& account, std::size_t bytes) noexcept {
@@ -147,6 +161,17 @@ class GateGuard {
         const auto self = std::this_thread::get_id();
         std::unique_lock lock(owner_->stats_);
         if (exclusive_) {
+            const auto holds_shared = [&](const Ledger::State::ResourceGate& gate) noexcept {
+                return std::ranges::find(gate.shared_owners, self) != gate.shared_owners.end();
+            };
+            const bool upgrading =
+                all_scopes_ ? std::ranges::any_of(owner_->gates_, holds_shared)
+                            : std::ranges::any_of(indices_, [&](std::size_t idx) noexcept {
+                                  return holds_shared(owner_->gates_[idx]);
+                              });
+            if (upgrading) {
+                throw std::logic_error("cannot upgrade shared ledger gate");
+            }
             owner_->gate_cv_.wait(lock, [&] {
                 return owner_->can_acquire_exclusive(indices_, all_scopes_, self);
             });
@@ -204,7 +229,7 @@ void sample_unlocked(Ledger::State& state, const Ledger::Probe& observe, bool in
             for (std::size_t i = 0; i < limits.size(); ++i) {
                 Limit copy = limits[i];
                 copy.account.floor_bytes = state.defaults_[i].floor_bytes;
-                copy.account.cap_bytes = state.defaults_[i].cap_bytes;
+                copy.account.cap_bytes = limits[i].account.cap_bytes;
                 targets.emplace_back(i, copy);
             }
         } else {
@@ -212,7 +237,7 @@ void sample_unlocked(Ledger::State& state, const Ledger::Probe& observe, bool in
             for (const auto idx : target_indices) {
                 Limit copy = limits[idx];
                 copy.account.floor_bytes = state.defaults_[idx].floor_bytes;
-                copy.account.cap_bytes = state.defaults_[idx].cap_bytes;
+                copy.account.cap_bytes = limits[idx].account.cap_bytes;
                 targets.emplace_back(idx, copy);
             }
         }
@@ -430,10 +455,24 @@ void Ledger::fail_cleanup(const char* operation) noexcept {
     fail_cleanup(shared_, operation);
 }
 
-void Ledger::verify() const {
+void Ledger::verify(std::span<const Resource> resources) const {
     std::lock_guard lock(shared_->stats_);
-    shared_->check_healthy();
-    for (const auto& limit : shared_->state_.limits) require(limit, 0);
+    if (resources.empty()) {
+        verify_indices_locked(*shared_, {}, true);
+        return;
+    }
+    const auto& limits = shared_->state_.limits;
+    std::vector<std::size_t> indices;
+    indices.reserve(resources.size());
+    for (const auto resource : resources) {
+        const auto found = std::ranges::find(limits, resource, &Limit::resource);
+        if (found == limits.end()) {
+            throw std::invalid_argument("unknown memory observation resource");
+        }
+        const auto idx = static_cast<std::size_t>(found - limits.begin());
+        if (std::ranges::find(indices, idx) == indices.end()) indices.push_back(idx);
+    }
+    verify_indices_locked(*shared_, indices, false);
 }
 
 void Ledger::refresh(const Probe& observe, bool invalidate_pending,
@@ -476,19 +515,23 @@ void Ledger::opaque(const Action& fence, const Probe& observe, const Action& ope
             throw;
         }
     };
+    const auto verify_scope = [&] {
+        std::lock_guard lock(shared_->stats_);
+        verify_indices_locked(*shared_, indices, all_scopes);
+    };
     boundary();
-    verify();
+    verify_scope();
     const auto error = run_opaque(operation);
     boundary();
     if (error) {
         try {
             std::rethrow_exception(error);
         } catch (const Exhausted&) {
-            verify();
+            verify_scope();
             throw;
         }
     }
-    verify();
+    verify_scope();
 }
 
 void Ledger::release_opaque(const std::shared_ptr<State>& state, const Action& fence,
@@ -528,7 +571,7 @@ Ledger::Grant Ledger::reserve(std::span<const Amount> requests) {
     if (requests.empty()) throw std::invalid_argument("empty memory reservation");
     for (const auto& request : requests) include(request.resource);
 
-    std::vector<std::pair<std::size_t, std::size_t>> debits;
+    std::vector<Grant::Debit> debits;
     std::vector<std::size_t> indices;
     {
         std::lock_guard lock(shared_->stats_);
@@ -538,13 +581,14 @@ Ledger::Grant Ledger::reserve(std::span<const Amount> requests) {
             for (std::size_t i = 0; i < limits.size(); ++i) {
                 if (!applies(*source, limits[i].resource)) continue;
                 const auto debit = std::ranges::find_if(debits, [i](const auto& entry) {
-                    return entry.first == i;
+                    return entry.index == i;
                 });
                 if (debit == debits.end()) {
-                    debits.emplace_back(i, request.bytes);
+                    debits.push_back({i, request.bytes, request.floor_bytes});
                     indices.push_back(i);
                 } else {
-                    debit->second = checked::add(debit->second, request.bytes);
+                    debit->bytes = checked::add(debit->bytes, request.bytes);
+                    debit->floor_bytes = std::max(debit->floor_bytes, request.floor_bytes);
                 }
             }
         }
@@ -553,11 +597,13 @@ Ledger::Grant Ledger::reserve(std::span<const Amount> requests) {
     const auto guard = GateGuard::shared(shared_, indices);
     std::lock_guard lock(shared_->stats_);
     shared_->check_healthy();
-    for (const auto& [i, bytes] : debits) require(shared_->state_.limits[i], bytes);
-    for (const auto& [i, bytes] : debits) {
-        auto& account = shared_->state_.limits[i].account;
-        account.pending_bytes += bytes;
-        account.pending_owned_bytes += bytes;
+    for (const auto& debit : debits) {
+        require(shared_->state_.limits[debit.index], debit.bytes, debit.floor_bytes);
+    }
+    for (const auto& debit : debits) {
+        auto& account = shared_->state_.limits[debit.index].account;
+        account.pending_bytes += debit.bytes;
+        account.pending_owned_bytes += debit.bytes;
     }
     Grant grant;
     grant.debits_ = std::move(debits);
@@ -590,7 +636,7 @@ void Ledger::Grant::withdraw() noexcept {
     if (backed_) {
         owner->state_.healthy = false;
     } else {
-        for (const auto& [i, bytes] : debits_) cancel(owner->state_.limits[i].account, bytes);
+        for (const auto& debit : debits_) cancel(owner->state_.limits[debit.index].account, debit.bytes);
     }
     owner_ = nullptr;
 }
@@ -600,7 +646,7 @@ void Ledger::Grant::back(const Action& acquire, const Action& undo) {
     auto owner = owner_;
     std::vector<std::size_t> indices;
     indices.reserve(debits_.size());
-    for (const auto& [i, _] : debits_) indices.push_back(i);
+    for (const auto& debit : debits_) indices.push_back(debit.index);
     const auto guard = GateGuard::shared(owner, std::move(indices));
     auto& state = owner->state_;
     bool started = false;
@@ -609,12 +655,12 @@ void Ledger::Grant::back(const Action& acquire, const Action& undo) {
             std::lock_guard lock(owner->stats_);
             owner->check_healthy();
             if (state.epoch != epoch_) throw std::logic_error("stale memory grant");
-            for (const auto& [i, bytes] : debits_) {
-                require(state.limits[i], 0);
-                const auto& account = state.limits[i].account;
-                checked::add(account.charged_bytes, bytes);
-                checked::add(account.owned_bytes, bytes);
-                if (account.observed_used_bytes) checked::add(account.observed_used_bytes, bytes);
+            for (const auto& debit : debits_) {
+                require(state.limits[debit.index], 0, debit.floor_bytes);
+                const auto& account = state.limits[debit.index].account;
+                checked::add(account.charged_bytes, debit.bytes);
+                checked::add(account.owned_bytes, debit.bytes);
+                if (account.observed_used_bytes) checked::add(account.observed_used_bytes, debit.bytes);
             }
         }
         started = true;
@@ -630,17 +676,17 @@ void Ledger::Grant::back(const Action& acquire, const Action& undo) {
             }
         }
         std::lock_guard lock(owner->stats_);
-        for (const auto& [i, bytes] : debits_) cancel(state.limits[i].account, bytes);
+        for (const auto& debit : debits_) cancel(state.limits[debit.index].account, debit.bytes);
         owner_ = nullptr;
         throw;
     }
     std::lock_guard lock(owner->stats_);
-    for (const auto& [i, bytes] : debits_) {
-        auto& account = state.limits[i].account;
-        cancel(account, bytes);
-        account.charged_bytes += bytes;
-        account.owned_bytes += bytes;
-        if (account.observed_used_bytes) account.observed_used_bytes += bytes;
+    for (const auto& debit : debits_) {
+        auto& account = state.limits[debit.index].account;
+        cancel(account, debit.bytes);
+        account.charged_bytes += debit.bytes;
+        account.owned_bytes += debit.bytes;
+        if (account.observed_used_bytes) account.observed_used_bytes += debit.bytes;
     }
     backed_ = true;
 }
@@ -650,16 +696,16 @@ void Ledger::Grant::release(const Action& fence_and_return) {
     auto owner = owner_;
     std::vector<std::size_t> indices;
     indices.reserve(debits_.size());
-    for (const auto& [i, _] : debits_) indices.push_back(i);
+    for (const auto& debit : debits_) indices.push_back(debit.index);
     const auto guard = GateGuard::shared(owner, std::move(indices));
     auto& limits = owner->state_.limits;
     try {
         {
             std::lock_guard lock(owner->stats_);
-            for (const auto& [i, bytes] : debits_) {
-                const auto& account = limits[i].account;
-                if (account.owned_bytes < bytes) throw std::logic_error("memory ownership lost");
-                checked::add(account.returned_bytes, bytes);
+            for (const auto& debit : debits_) {
+                const auto& account = limits[debit.index].account;
+                if (account.owned_bytes < debit.bytes) throw std::logic_error("memory ownership lost");
+                checked::add(account.returned_bytes, debit.bytes);
             }
         }
         fence_and_return();
@@ -669,13 +715,13 @@ void Ledger::Grant::release(const Action& fence_and_return) {
         throw;
     }
     std::lock_guard lock(owner->stats_);
-    for (const auto& [i, bytes] : debits_) {
-        auto& account = limits[i].account;
-        account.owned_bytes -= bytes;
-        account.returned_bytes += bytes;
+    for (const auto& debit : debits_) {
+        auto& account = limits[debit.index].account;
+        account.owned_bytes -= debit.bytes;
+        account.returned_bytes += debit.bytes;
         if (account.observed_used_bytes) {
             account.observed_used_bytes =
-                account.observed_used_bytes > bytes ? account.observed_used_bytes - bytes : 0;
+                account.observed_used_bytes > debit.bytes ? account.observed_used_bytes - debit.bytes : 0;
         }
     }
     owner_ = nullptr;

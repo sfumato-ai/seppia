@@ -38,12 +38,14 @@ struct StagedRing {
     std::size_t slot_bytes() const noexcept { return count > 0 ? slots[0].bytes() : 0; }
 };
 
-StagedRing try_pin_stage_ring(std::size_t total_bytes) {
+StagedRing try_pin_stage_ring(std::size_t total_bytes,
+                              std::optional<std::size_t> platform_pin_budget_bytes) {
     StagedRing ring{};
     if (total_bytes == 0) return ring;
     const std::size_t avail_pin_bytes = vram::probe_host_budget(
         os::host_mem_info(), cuda::PinnedHost::total_pinned_bytes(), os::host_pin_limit_bytes(),
-        os::host_pin_headroom_bytes(), os::has_host_pin_limit_override(), os::k_is_windows, false);
+        os::host_pin_headroom_bytes(), os::has_host_pin_limit_override(), os::k_is_windows,
+        os::is_wddm_host(), false, platform_pin_budget_bytes);
     const std::size_t floor_bytes = std::min(total_bytes, k_disk_stage_min_bytes);
     std::size_t want = detail::choose_host_stage_bytes(total_bytes, avail_pin_bytes);
     if (want == 0) want = floor_bytes;
@@ -192,7 +194,8 @@ void copy_spans_staged(HostPtr host, std::span<const SpanT> spans, StagedRing& r
 
 class CudaDisk final : public Store {
   public:
-    explicit CudaDisk(std::unique_ptr<Store> inner) : inner_(std::move(inner)) {}
+    CudaDisk(std::unique_ptr<Store> inner, std::optional<std::size_t> platform_pin_budget_bytes)
+        : inner_(std::move(inner)), platform_pin_budget_bytes_(platform_pin_budget_bytes) {}
 
     Kind kind() const noexcept override { return inner_->kind(); }
 
@@ -218,7 +221,7 @@ class CudaDisk final : public Store {
                                       protected_id);
         }
         std::vector<std::byte> host(total_bytes);
-        if (auto stage = try_pin_stage_ring(total_bytes)) {
+        if (auto stage = try_pin_stage_ring(total_bytes, platform_pin_budget_bytes_)) {
             copy_spans_staged<true>(host.data(), src, stage, stream);
         } else {
             perf::state().note("tier_disk_pageable_d2h", "disk KV park copies via pageable host buffer");
@@ -247,7 +250,7 @@ class CudaDisk final : public Store {
         }
         std::vector<std::byte> host(dst_bytes);
         if (!inner_->restore_bytes(id, host)) return false;
-        if (auto stage = try_pin_stage_ring(dst_bytes)) {
+        if (auto stage = try_pin_stage_ring(dst_bytes, platform_pin_budget_bytes_)) {
             copy_spans_staged<false>(host.data(), dst, stage, stream);
         } else {
             perf::state().note("tier_disk_pageable_h2d", "disk KV restore copies via pageable host buffer");
@@ -288,6 +291,7 @@ class CudaDisk final : public Store {
 
   private:
     std::unique_ptr<Store> inner_;
+    std::optional<std::size_t> platform_pin_budget_bytes_;
 };
 
 }  // namespace
@@ -300,7 +304,9 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
 
     auto make_disk_tier = [&]() -> std::unique_ptr<Store> {
         if (!has_disk) return nullptr;
-        return std::make_unique<CudaDisk>(disk::open(*settings.disk_dir, disk_budget_bytes, fingerprint));
+        return std::make_unique<CudaDisk>(
+            disk::open(*settings.disk_dir, disk_budget_bytes, fingerprint),
+            settings.platform_pin_budget_bytes);
     };
 
     if (settings.host_mode == HostMode::fixed_bytes) {
@@ -316,6 +322,8 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
             .planned_budget_bytes = settings.host_budget_bytes,
             .has_pin_limit_override = os::has_host_pin_limit_override(),
             .is_windows = os::k_is_windows,
+            .is_wddm_host = os::is_wddm_host(),
+            .platform_pin_budget_bytes = settings.platform_pin_budget_bytes,
         });
         if (safe_cap == 0) {
             throw std::runtime_error(
@@ -348,6 +356,8 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
             .planned_budget_bytes = settings.planned_host_budget_bytes,
             .has_pin_limit_override = os::has_host_pin_limit_override(),
             .is_windows = os::k_is_windows,
+            .is_wddm_host = os::is_wddm_host(),
+            .platform_pin_budget_bytes = settings.platform_pin_budget_bytes,
         });
     if (initial_budget_bytes == 0) {
         const char* msg = settings.planned_host_budget_bytes.has_value() &&

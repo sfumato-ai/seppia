@@ -54,6 +54,9 @@ struct DeviceSnapshot {
     bool is_blas_prewarmed = false;
     bool supports_nvfp4_gemm = false;
     std::size_t vmm_granularity_bytes = 0;
+    std::array<char, 8> luid{};
+    uint32_t luid_node_mask = 0;
+    bool has_luid = false;
 };
 
 struct HostSnapshot {
@@ -64,8 +67,10 @@ struct HostSnapshot {
     std::size_t page_bytes = 4096;
     bool has_pin_limit_override = false;
     bool is_windows = false;
+    bool is_wddm_host = false;
     bool supports_avx2 = false;
     int usable_physical_cores = 1;
+    std::optional<std::size_t> platform_pin_budget_bytes;
 };
 
 struct KvFormatFootprint {

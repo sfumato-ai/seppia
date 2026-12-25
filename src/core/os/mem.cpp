@@ -2,6 +2,7 @@
 
 #include "core/math.h"
 #include "core/parse.h"
+#include "seppia/vram.h"
 
 #include <algorithm>
 #include <array>
@@ -36,6 +37,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <dxgi1_4.h>
 #include <malloc.h>
 #include <windows.h>
 #else
@@ -274,6 +276,9 @@ std::size_t ram_override_bytes() noexcept {
 struct ProcMemInfo {
     std::size_t total = 0;
     std::size_t available = 0;
+    std::size_t cma_total = 0;
+    std::size_t cma_free = 0;
+    bool has_cma_total = false;
     std::optional<std::size_t> commit_limit;
     std::optional<std::size_t> committed;
     uint64_t swap_total = 0;
@@ -294,6 +299,14 @@ ProcMemInfo read_proc_meminfo() noexcept {
                 has_avail = true;
             } else if (line.rfind("MemFree:", 0) == 0) {
                 mem_free = std::strtoull(line.c_str() + 8, nullptr, 10) * 1024ULL;
+            } else if (line.rfind("CmaTotal:", 0) == 0) {
+                const detail::CmaMemInfo cma = detail::parse_proc_meminfo_cma_bytes(line);
+                if (cma.has_total) {
+                    info.cma_total = cma.total_bytes;
+                    info.has_cma_total = true;
+                }
+            } else if (line.rfind("CmaFree:", 0) == 0) {
+                info.cma_free = detail::parse_proc_meminfo_cma_bytes(line).free_bytes;
             } else if (line.rfind("CommitLimit:", 0) == 0) {
                 info.commit_limit = std::strtoull(line.c_str() + 12, nullptr, 10) * 1024ULL;
             } else if (line.rfind("Committed_AS:", 0) == 0) {
@@ -719,35 +732,26 @@ namespace {
 std::size_t pin_limit_bytes(std::size_t total) noexcept {
     if (const auto bytes = parse_env_mib("SEPPIA_HOST_PIN_LIMIT_MB")) return *bytes;
     if (total == 0) return std::numeric_limits<std::size_t>::max();
-    return seppia::default_host_pin_limit_bytes(total, k_is_windows);
+    return seppia::default_host_pin_limit_bytes(total, is_wddm_host());
 }
 
 std::size_t pin_headroom_bytes(std::size_t total) noexcept {
     if (const auto bytes = parse_env_mib("SEPPIA_HOST_PIN_HEADROOM_MB")) return *bytes;
-    if (total == 0) return 0;
-    constexpr std::size_t k_small_host_bytes = std::size_t{4} << 30;
-    if (total < k_small_host_bytes) return total / 4;
-#ifdef _WIN32
-    return std::clamp(total / 8, std::size_t{2} << 30, std::size_t{4} << 30);
-#else
-    return std::clamp(total / 16, std::size_t{1} << 30, std::size_t{2} << 30);
-#endif
+    return vram::host_pin_headroom_bytes(total, 0, is_wddm_host());
 }
 
 HostCapacity read_host_capacity(bool live) noexcept {
     HostCapacity host{};
     auto& info = host.memory;
     detail::CgroupMemCap cg;
+    std::size_t cma_total_bytes = 0;
 #ifdef _WIN32
     MEMORYSTATUSEX st{};
     st.dwLength = sizeof(st);
     if (GlobalMemoryStatusEx(&st)) {
         info.total_bytes = static_cast<std::size_t>(st.ullTotalPhys);
-        info.commit_available_bytes = static_cast<std::size_t>(st.ullAvailPageFile);
-        if (!live) {
-            info.commit_available_bytes =
-                saturating_add_bytes(info.commit_available_bytes, query_pagefile_growth_bytes());
-        }
+        info.commit_available_bytes = detail::windows_commit_available_bytes(
+            static_cast<std::size_t>(st.ullAvailPageFile), query_pagefile_growth_bytes(), live);
         const std::size_t raw_avail = static_cast<std::size_t>(st.ullAvailPhys);
         const std::size_t reclaim = live ? 0 : query_reclaimable_ws_bytes();
         const std::size_t capped_reclaim =
@@ -776,9 +780,12 @@ HostCapacity read_host_capacity(bool live) noexcept {
     }
 #else
     const ProcMemInfo lm = read_proc_meminfo();
+    cma_total_bytes = lm.cma_total;
+    const std::size_t avail_adj = detail::apply_linux_cma_free_adjustment(
+        lm.available, detail::CmaMemInfo{lm.cma_total, lm.cma_free, lm.has_cma_total});
     info.total_bytes = lm.total;
-    info.available_bytes = lm.available;
-    info.commit_available_bytes = lm.available;
+    info.available_bytes = avail_adj;
+    info.commit_available_bytes = avail_adj;
     info.reclaimable_ws_bytes = 0;
 #ifdef __linux__
     if (live && read_limit("/proc/sys/vm/overcommit_memory") == 2) {
@@ -795,20 +802,24 @@ HostCapacity read_host_capacity(bool live) noexcept {
 #endif
 #endif
     if (!live) info = detail::clamp_cgroup_mem(info, cg);
-    if (const std::size_t over = ram_override_bytes(); over > 0) {
+    const std::size_t raw_total = info.total_bytes;
+    const std::size_t over = ram_override_bytes();
+    if (over > 0) {
         info.total_bytes = live ? std::min(info.total_bytes, over) : over;
         info.available_bytes = std::min(info.available_bytes, over);
         info.commit_available_bytes = std::min(info.commit_available_bytes, over);
         info.reclaimable_ws_bytes = std::min(info.reclaimable_ws_bytes, info.available_bytes);
     }
-    if (live) {
-        const auto total = std::min(info.total_bytes, cg.limit_bytes);
-        if (cg.limit_bytes != std::numeric_limits<std::size_t>::max()) {
-            host.cgroup_available_bytes = cg.available_bytes;
-        }
-        host.pin_limit_bytes = pin_limit_bytes(total);
-        host.pin_headroom_bytes = pin_headroom_bytes(total);
+    const auto total = live ? std::min(info.total_bytes, cg.limit_bytes) : info.total_bytes;
+    if (live && cg.limit_bytes != std::numeric_limits<std::size_t>::max()) {
+        host.cgroup_available_bytes = cg.available_bytes;
     }
+    const std::size_t pin_base =
+        over > 0 ? (live ? std::min(detail::pin_limit_base_bytes(raw_total, cma_total_bytes), total)
+                         : total)
+                 : detail::pin_limit_base_bytes(total, cma_total_bytes);
+    host.pin_limit_bytes = pin_limit_bytes(pin_base);
+    host.pin_headroom_bytes = pin_headroom_bytes(total);
     return host;
 }
 
@@ -819,6 +830,45 @@ HostMemInfo host_mem_info() noexcept { return read_host_capacity(false).memory; 
 HostCapacity host_capacity() noexcept { return read_host_capacity(true); }
 
 namespace detail {
+
+CmaMemInfo parse_proc_meminfo_cma_bytes(std::string_view meminfo) noexcept {
+    constexpr std::string_view k_total_prefix = "CmaTotal:";
+    constexpr std::string_view k_free_prefix = "CmaFree:";
+    constexpr std::size_t k_max_kib = std::numeric_limits<std::size_t>::max() / 1024u;
+    auto parse_kib_field = [&](std::string_view rest) noexcept -> std::optional<std::size_t> {
+        const std::string_view trimmed = parse::trim_ascii(rest);
+        const std::size_t sp = trimmed.find_first_of(" \t");
+        const std::string_view num =
+            (sp == std::string_view::npos) ? trimmed : trimmed.substr(0, sp);
+        if (const auto kib = parse_u64(num)) {
+            return *kib > k_max_kib ? std::numeric_limits<std::size_t>::max() : (*kib * 1024u);
+        }
+        return std::nullopt;
+    };
+    CmaMemInfo out{};
+    std::size_t pos = 0;
+    while (pos < meminfo.size()) {
+        const std::size_t nl = meminfo.find('\n', pos);
+        const std::size_t end = (nl == std::string_view::npos) ? meminfo.size() : nl;
+        std::string_view line = meminfo.substr(pos, end - pos);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.size() >= k_total_prefix.size() &&
+            line.substr(0, k_total_prefix.size()) == k_total_prefix) {
+            if (const auto bytes = parse_kib_field(line.substr(k_total_prefix.size()))) {
+                out.total_bytes = *bytes;
+                out.has_total = true;
+            }
+        } else if (line.size() >= k_free_prefix.size() &&
+                   line.substr(0, k_free_prefix.size()) == k_free_prefix) {
+            if (const auto bytes = parse_kib_field(line.substr(k_free_prefix.size()))) {
+                out.free_bytes = *bytes;
+            }
+        }
+        if (nl == std::string_view::npos) break;
+        pos = nl + 1;
+    }
+    return out;
+}
 
 CgroupMemCap read_cgroup_mem(const fs::path& proc_cgroup_path,
                              const fs::path& cgroup_root) noexcept {
@@ -996,9 +1046,72 @@ bool has_host_pin_limit_override() noexcept {
     return parse_env_mib("SEPPIA_HOST_PIN_LIMIT_MB").has_value();
 }
 
-std::size_t host_pin_limit_bytes() noexcept { return pin_limit_bytes(ram_total_bytes()); }
+std::size_t host_pin_limit_bytes() noexcept { return read_host_capacity(false).pin_limit_bytes; }
 
-std::size_t host_pin_headroom_bytes() noexcept { return pin_headroom_bytes(ram_total_bytes()); }
+std::size_t host_pin_headroom_bytes() noexcept {
+    return read_host_capacity(false).pin_headroom_bytes;
+}
+
+std::optional<std::size_t> windows_dxgi_non_local_budget_bytes(
+    const std::array<char, 8>& luid, uint32_t node_mask) noexcept {
+#ifdef _WIN32
+    if (node_mask == 0) return std::nullopt;
+    using CreateDxgiFactory1Fn = HRESULT(WINAPI*)(REFIID, void**);
+    static const CreateDxgiFactory1Fn create_factory = []() noexcept -> CreateDxgiFactory1Fn {
+        void* lib = open_library({"dxgi.dll"});
+        return lib ? reinterpret_cast<CreateDxgiFactory1Fn>(
+                         library_symbol(lib, "CreateDXGIFactory1"))
+                   : nullptr;
+    }();
+    if (!create_factory) return std::nullopt;
+
+    LUID target_luid{};
+    static_assert(sizeof(target_luid) == sizeof(luid));
+    std::memcpy(&target_luid, luid.data(), sizeof(target_luid));
+
+    UINT node_index = 0;
+    uint32_t mask = node_mask;
+    while ((mask & 1u) == 0u) {
+        mask >>= 1u;
+        ++node_index;
+    }
+
+    IDXGIFactory4* factory = nullptr;
+    if (FAILED(create_factory(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))) ||
+        !factory) {
+        return std::nullopt;
+    }
+    struct ComRelease {
+        IUnknown* ptr = nullptr;
+        ~ComRelease() noexcept {
+            if (ptr) ptr->Release();
+        }
+    };
+    const ComRelease factory_guard{factory};
+
+    IDXGIAdapter3* adapter = nullptr;
+    if (FAILED(factory->EnumAdapterByLuid(target_luid, __uuidof(IDXGIAdapter3),
+                                          reinterpret_cast<void**>(&adapter))) ||
+        !adapter) {
+        return std::nullopt;
+    }
+    const ComRelease adapter_guard{adapter};
+
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (FAILED(adapter->QueryVideoMemoryInfo(node_index, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+                                             &info))) {
+        return std::nullopt;
+    }
+    const uint64_t remaining =
+        info.Budget > info.CurrentUsage ? (info.Budget - info.CurrentUsage) : 0ULL;
+    constexpr uint64_t k_max_size = static_cast<uint64_t>(std::numeric_limits<std::size_t>::max());
+    return static_cast<std::size_t>(remaining > k_max_size ? k_max_size : remaining);
+#else
+    (void)luid;
+    (void)node_mask;
+    return std::nullopt;
+#endif
+}
 
 void trim_working_set(std::size_t min_reclaimable_bytes) noexcept {
 #ifdef _WIN32
@@ -1040,11 +1153,7 @@ SwapInfo swap_info() noexcept {
 }
 
 bool supports_vmm_ram_parking() noexcept {
-#if defined(__linux__)
-    return true;
-#else
-    return false;
-#endif
+    return detail::supports_vmm_ram_parking(k_is_linux, is_wsl());
 }
 
 }  // namespace seppia::os

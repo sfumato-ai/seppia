@@ -1,6 +1,7 @@
 #include "core/memory.h"
 
 #include "core/capacity.h"
+#include "core/capacity_host.h"
 #include "core/check.h"
 #include "core/checked.h"
 #include "core/cuda_check.h"
@@ -43,25 +44,18 @@ std::size_t align_page_checked(std::size_t bytes) {
     return checked::align_up(bytes, os::page_size_bytes());
 }
 
-Ledger::Budget pin_budget(std::size_t headroom_bytes) {
-    const auto floor = std::max(headroom_bytes, refresh_host_memory());
+Ledger::Grant reserve_host(std::size_t bytes, std::optional<std::size_t> pin_bytes = {},
+                           std::size_t floor_bytes = 0) {
     auto& ledger = memory_ledger();
-    std::vector<Ledger::Ceiling> limits{{k_ram, floor, {}}, {k_commit, floor, {}}};
-    if (ledger.inspect(k_cgroup)) limits.push_back({k_cgroup, floor, {}});
-    return Ledger::Budget(ledger, std::move(limits));
-}
-
-Ledger::Grant reserve_host(std::size_t bytes, std::optional<std::size_t> pin_bytes = {}) {
-    auto& ledger = memory_ledger();
-    std::array<Amount, 4> requests{{{k_ram, bytes}, {k_commit, bytes}}};
+    std::array<Amount, 4> requests{{{k_ram, bytes, floor_bytes}, {k_commit, bytes, floor_bytes}}};
     std::size_t count = 2;
-    if (ledger.inspect(k_cgroup)) requests[count++] = {k_cgroup, bytes};
-    if (pin_bytes) requests[count++] = {k_pin, *pin_bytes};
+    if (ledger.inspect(k_cgroup)) requests[count++] = {k_cgroup, bytes, floor_bytes};
+    if (pin_bytes) requests[count++] = {k_pin, *pin_bytes, 0};
     const auto demand = std::span(requests).first(count);
     try {
         return ledger.reserve(demand);
     } catch (const Exhausted& error) {
-        if (!os::k_is_windows || error.resource != k_ram) throw;
+        if (!os::k_is_windows || (error.resource != k_ram && error.resource != k_commit)) throw;
         const auto pin = ledger.inspect(k_pin)->account;
         if (pin_bytes && *pin_bytes && pin.cap_bytes &&
             !detail::fits_pin_quota(*pin_bytes, pin.owned_bytes + pin.pending_owned_bytes,
@@ -69,6 +63,13 @@ Ledger::Grant reserve_host(std::size_t bytes, std::optional<std::size_t> pin_byt
         os::trim_working_set();
         refresh_host_memory();
         return ledger.reserve(demand);
+    }
+}
+
+void fault_host_pages(std::byte* data, std::size_t mapped_bytes) noexcept {
+    const auto page = os::page_size_bytes();
+    for (std::size_t offset = 0; offset < mapped_bytes; offset += page) {
+        data[offset] = std::byte{};
     }
 }
 
@@ -112,16 +113,18 @@ int pin_device(const char* operation) {
 }
 
 void check_pin_status(cudaError_t status, const char* operation) {
-    if (status == cudaSuccess) return;
-    if (status == cudaErrorMemoryAllocation) {
-        (void)cudaGetLastError();
-        throw Exhausted(k_pin, operation);
+    switch (classify_pin_status(static_cast<int>(status))) {
+        case PinStatus::ok:
+            return;
+        case PinStatus::exhausted:
+            (void)cudaGetLastError();
+            throw Exhausted(k_pin, operation);
+        case PinStatus::unavailable:
+            (void)cudaGetLastError();
+            throw PinUnavailable(std::string(operation) + " failed: " + cudaGetErrorString(status));
+        case PinStatus::error:
+            check(status, operation, __FILE__, __LINE__);
     }
-    if (status == cudaErrorNotSupported) {
-        (void)cudaGetLastError();
-        throw PinUnavailable(std::string(operation) + " failed: " + cudaGetErrorString(status));
-    }
-    check(status, operation, __FILE__, __LINE__);
 }
 
 }  // namespace
@@ -210,17 +213,15 @@ PinnedHost::PinnedHost(std::size_t bytes, std::size_t mapped_bytes, Ledger::Gran
         } catch (const std::bad_alloc&) {
             throw Exhausted(k_ram, "host allocation");
         }
-        const auto page = os::page_size_bytes();
-        for (std::size_t offset = 0; offset < mapped_bytes_; offset += page) {
-            data_[offset] = std::byte{};
-        }
     });
 }
 
 PinnedHost PinnedHost::unpinned(std::size_t bytes) {
     const auto mapped = align_page_checked(bytes);
     refresh_host_memory();
-    return PinnedHost(bytes, mapped, reserve_host(mapped));
+    PinnedHost buffer(bytes, mapped, reserve_host(mapped));
+    fault_host_pages(buffer.data_, buffer.mapped_bytes_);
+    return buffer;
 }
 
 std::size_t PinnedHost::total_pinned_bytes() noexcept {
@@ -229,8 +230,12 @@ std::size_t PinnedHost::total_pinned_bytes() noexcept {
 }
 
 PinnedHost::PinnedHost(std::size_t bytes, std::size_t headroom_bytes)
-    : PinnedHost(unpinned(bytes)) {
-    (void)pin(0, bytes_, headroom_bytes);
+    : PinnedHost(bytes, align_page_checked(bytes),
+                 reserve_host(align_page_checked(bytes), std::nullopt,
+                              std::max(headroom_bytes, refresh_host_memory()))) {
+    if (!pin(0, bytes_, headroom_bytes)) {
+        fault_host_pages(data_, mapped_bytes_);
+    }
 }
 
 void PinnedHost::register_pages(std::byte* base, std::size_t span_bytes, Ledger::Grant pin) {
@@ -269,15 +274,27 @@ bool PinnedHost::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t he
     const auto first = offset_bytes - offset_bytes % page;
     const auto span = align_page_checked(offset_bytes + bytes) - first;
     try {
-        const auto budget = pin_budget(headroom_bytes);
-        if (pinned_base_) {
-            const auto delta = span > pinned_bytes_ ? span - pinned_bytes_ : 0;
-            (void)reserve_host(0, delta);
-            if (pinned_base_ == data_ + first && pinned_bytes_ == span) return true;
+        const auto floor = std::max(headroom_bytes, refresh_host_memory());
+        std::byte* prev_base = pinned_base_;
+        std::size_t prev_bytes = pinned_bytes_;
+        if (prev_base) {
+            const auto delta = span > prev_bytes ? span - prev_bytes : 0;
+            (void)reserve_host(0, delta, floor);
+            if (prev_base == data_ + first && prev_bytes == span) return true;
             unpin();
         }
-        register_pages(data_ + first, span, reserve_host(0, span));
-        return true;
+        try {
+            register_pages(data_ + first, span, reserve_host(0, span, floor));
+            return true;
+        } catch (...) {
+            if (prev_base) {
+                try {
+                    register_pages(prev_base, prev_bytes, reserve_host(0, prev_bytes));
+                } catch (...) {
+                }
+            }
+            throw;
+        }
     } catch (const Exhausted& error) {
         report_pressure(error, span, headroom_bytes, perf_key, error_out);
     } catch (const PinUnavailable& error) {
@@ -340,11 +357,27 @@ PinnedHost& PinnedHost::operator=(PinnedHost&& other) noexcept {
 }
 
 void PinnedHost::reset() noexcept {
-    if (pinned_base_) pin_.teardown([this] { unregister_pages(); });
-    if (data_ && !pinned_base_) {
-        backing_.teardown([this] {
-            if (!os::free_host(data_, mapped_bytes_)) throw std::runtime_error("host release failed");
+    bool unregister_ok = true;
+    if (pinned_base_) {
+        pin_.teardown([this, &unregister_ok] {
+            try {
+                unregister_pages();
+            } catch (...) {
+                unregister_ok = false;
+                throw;
+            }
         });
+    }
+    if (unregister_ok) {
+        if (data_ && !pinned_base_) {
+            backing_.teardown([this] {
+                if (!os::free_host(data_, mapped_bytes_)) {
+                    throw std::runtime_error("host release failed");
+                }
+            });
+        }
+    } else {
+        backing_.teardown([] {});
     }
     clear_views();
 }
@@ -361,8 +394,8 @@ void PinnedHost::clear_views() noexcept {
 
 MappedHost::MappedHost(std::size_t bytes, std::size_t headroom_bytes) {
     const auto span = align_page_checked(bytes);
-    const auto budget = pin_budget(headroom_bytes);
-    grant_ = reserve_host(span, span);
+    const auto floor = std::max(headroom_bytes, refresh_host_memory());
+    grant_ = reserve_host(span, span, floor);
     void* ptr = nullptr;
     void* dev = nullptr;
     grant_.back([&] {
@@ -416,9 +449,9 @@ std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes,
         return {};
     }
     try {
-        const auto budget = pin_budget(headroom_bytes);
-        auto backing = reserve_host(*span);
-        auto pin = reserve_host(0, *span);
+        const auto floor = std::max(headroom_bytes, refresh_host_memory());
+        auto backing = reserve_host(*span, std::nullopt, floor);
+        auto pin = reserve_host(0, *span, floor);
         PinnedHost buffer(bytes, *span, std::move(backing));
         buffer.register_pages(buffer.data_, *span, std::move(pin));
         return buffer;

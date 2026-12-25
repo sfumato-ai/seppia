@@ -336,6 +336,75 @@ void test_calibrated_pressure_skips_micro_steps() {
     SEPPIA_TEST_EQ(plan_calls, 2);
 }
 
+void test_observed_used_and_fallback_pressure_symmetry() {
+    constexpr Resource k_ram{ResourceKind::ram};
+    constexpr Resource k_pin{ResourceKind::pin};
+    constexpr Resource k_cgroup{ResourceKind::cgroup};
+    constexpr Resource k_graph_keys{ResourceKind::graph_keys, k_device.id};
+
+    const Snapshot snapshot{{
+        {k_device, Account{.free_bytes = 200, .owned_bytes = 10, .observed_used_bytes = 50}},
+        {k_ram, Account{.free_bytes = 200, .owned_bytes = 20}},
+        {k_pin, Account{.free_bytes = 200, .owned_bytes = 0}},
+    }};
+
+    Choice c = prepare(1, 1, 20, 30);
+    c.prepare.push_back({Phase::prepare, 8, k_ram, 40});
+    c.protected_path = {{Phase::grow, 9, k_pin, 64}};
+
+    const auto obs_p = record_pressure(snapshot, c, Phase::prepare, 0, k_device, 10, true);
+    SEPPIA_TEST_CHECK(obs_p.has_value());
+    SEPPIA_TEST_EQ(obs_p->demand_bytes, 100u);
+    SEPPIA_TEST_CHECK(obs_p->is_ownership);
+
+    const auto cg_p = record_pressure(snapshot, c, Phase::prepare, 0, k_cgroup, 8);
+    SEPPIA_TEST_CHECK(cg_p.has_value());
+    SEPPIA_TEST_EQ(cg_p->resource, k_ram);
+    SEPPIA_TEST_EQ(cg_p->demand_bytes, 60u);
+
+    const auto gk_p = record_pressure(snapshot, c, Phase::prepare, 0, k_graph_keys, 5);
+    SEPPIA_TEST_CHECK(gk_p.has_value());
+    SEPPIA_TEST_EQ(gk_p->resource, k_device);
+    SEPPIA_TEST_EQ(gk_p->demand_bytes, 100u);
+
+    const auto pin_p = record_pressure(snapshot, c, Phase::prepare, 0, k_pin, 12);
+    SEPPIA_TEST_CHECK(pin_p.has_value());
+    SEPPIA_TEST_EQ(pin_p->resource, k_pin);
+    SEPPIA_TEST_EQ(pin_p->demand_bytes, 64u);
+
+    struct Candidate {
+        bool is_feasible = false;
+        std::string reject_reason;
+        Snapshot observed{};
+        Choice selected{};
+    };
+    bool saw_ownership = false;
+    Choice small = prepare(1, 2, 10, 10);
+    const int res = retry_on_pressure(
+        [&](std::span<const Pressure> history) {
+            if (!history.empty()) saw_ownership = history.back().is_ownership;
+            Frontier f(snapshot, history);
+            (void)f.consider(c);
+            (void)f.consider(small);
+            Candidate out{.observed = snapshot};
+            if (f.winner()) {
+                out.is_feasible = true;
+                out.selected = *f.winner();
+            }
+            return out;
+        },
+        [&](Candidate& cand, const std::string&, Phase& phase) -> int {
+            phase = Phase::prepare;
+            if (cand.selected.id.preparation.ctx_tokens == 1) {
+                throw seppia::admission::Exhausted(k_device, "vram cap", 10, 100, true);
+            }
+            return cand.selected.id.preparation.ctx_tokens;
+        },
+        [] {});
+    SEPPIA_TEST_EQ(res, 2);
+    SEPPIA_TEST_CHECK(saw_ownership);
+}
+
 }  // namespace
 
 int main() {
@@ -348,5 +417,6 @@ int main() {
         test_rank();
         test_pressure_retry_loop();
         test_calibrated_pressure_skips_micro_steps();
+        test_observed_used_and_fallback_pressure_symmetry();
     });
 }

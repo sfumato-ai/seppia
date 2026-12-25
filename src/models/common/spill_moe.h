@@ -238,7 +238,6 @@ std::unique_ptr<SpillMoe> try_create_pinned_hybrid_spill(
 struct SpillMoeConfig {
     int device_id = 0;
     int max_decode_rows = 32;
-    bool is_wddm = false;
     bool use_l2_prefetch = true;
     bool use_vmm = true;
     bool require_profitable = false;

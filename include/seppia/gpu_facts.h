@@ -34,6 +34,8 @@ struct Facts {
     bool has_graph_conditionals = false;
     bool has_block_scaled_mma = false;
     bool can_map_host_memory = false;
+    bool is_unified_memory = false;
+    bool is_wddm = false;
     int max_cluster_size = 1;
 
     constexpr int cc() const noexcept { return cc_major * 10 + cc_minor; }
@@ -59,6 +61,12 @@ static_assert(std::is_trivially_copyable_v<FactsFlagInput>);
 static_assert(!std::is_polymorphic_v<FactsFlagInput>);
 
 void compute_facts_flags(Facts& facts, const FactsFlagInput& in) noexcept;
+
+constexpr bool resolve_is_wddm(bool is_windows, bool is_wsl, bool is_integrated,
+                               int tcc_driver) noexcept {
+    if (is_integrated) return false;
+    return is_wsl || (is_windows && tcc_driver == 0);
+}
 
 constexpr bool has_sm120a_image(int cc) noexcept {
 #if defined(SEPPIA_HAS_SM120F)

@@ -108,19 +108,38 @@ std::optional<Pressure> record_pressure(const Snapshot& snapshot, const Choice& 
                                          std::optional<std::size_t> shortfall_bytes,
                                          bool is_ownership, std::size_t observed_demand_bytes) {
     if (shortfall_bytes == 0) throw std::invalid_argument("zero shortfall");
-    const auto scope = std::ranges::find(snapshot.limits, resource, &Limit::resource);
-    if (scope == snapshot.limits.end()) return {};
-    std::size_t live = scope->account.owned_bytes;
-    std::optional<std::size_t> peak;
-    for (const auto& cost : choice.prepare) {
-        const auto owner = std::ranges::find(snapshot.limits, cost.resource, &Limit::resource);
-        if (owner == snapshot.limits.end()) throw std::invalid_argument("unknown resource");
-        if (!admission::applies(*owner, resource)) continue;
-        if (live < cost.return_bytes) throw std::invalid_argument("unowned return in preparation");
-        live = checked::add(live - cost.return_bytes, cost.acquire_bytes);
-        if (cost.phase == phase && (!step || step == cost.step)) {
-            peak = std::max(peak.value_or(0), live);
+    Resource effective_resource = resource;
+    auto scope = std::ranges::find(snapshot.limits, effective_resource, &Limit::resource);
+    if (scope == snapshot.limits.end()) {
+        if (resource.kind == ResourceKind::cgroup) {
+            effective_resource = Resource{ResourceKind::ram};
+        } else if (resource.kind == ResourceKind::graph_keys) {
+            effective_resource = Resource{ResourceKind::device, resource.id};
         }
+        scope = std::ranges::find(snapshot.limits, effective_resource, &Limit::resource);
+        if (scope == snapshot.limits.end()) return {};
+    }
+    std::size_t live = std::max(scope->account.owned_bytes, scope->account.observed_used_bytes);
+    std::optional<std::size_t> peak;
+    auto scan = [&](std::span<const PhaseCost> costs, bool match_pin_grow) {
+        for (const auto& cost : costs) {
+            const auto owner = std::ranges::find(snapshot.limits, cost.resource, &Limit::resource);
+            if (owner == snapshot.limits.end()) throw std::invalid_argument("unknown resource");
+            if (!admission::applies(*owner, effective_resource)) continue;
+            if (live < cost.return_bytes) throw std::invalid_argument("unowned return in preparation");
+            live = checked::add(live - cost.return_bytes, cost.acquire_bytes);
+            const bool phase_ok =
+                cost.phase == phase ||
+                (match_pin_grow && !step && phase == Phase::prepare &&
+                 effective_resource.kind == ResourceKind::pin && cost.phase == Phase::grow);
+            if (phase_ok && (!step || step == cost.step)) {
+                peak = std::max(peak.value_or(0), live);
+            }
+        }
+    };
+    scan(choice.prepare, false);
+    if (!peak && !choice.protected_path.empty()) {
+        scan(choice.protected_path, true);
     }
     if (!peak) return {};
     if (shortfall_bytes) {
@@ -129,7 +148,7 @@ std::optional<Pressure> record_pressure(const Snapshot& snapshot, const Choice& 
             shortfall_bytes = vram::sat_add(*shortfall_bytes, underestimate);
         }
     }
-    return Pressure{choice.id, phase, step, resource, *peak, shortfall_bytes, is_ownership};
+    return Pressure{choice.id, phase, step, effective_resource, *peak, shortfall_bytes, is_ownership};
 }
 
 namespace {

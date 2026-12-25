@@ -2,6 +2,7 @@
 
 #include "core/cuda_check.h"
 #include "core/memory.h"
+#include "core/os.h"
 #include "kernels/common/l2.h"
 
 #include <cuda_runtime.h>
@@ -111,6 +112,16 @@ Facts read(int device_index) {
         cudaSuccess) {
         f.can_map_host_memory = (can_map_host != 0);
     }
+
+    int integrated = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device_index));
+    f.is_unified_memory = (integrated != 0);
+
+    int tcc_driver = 0;
+    if (os::k_is_windows) {
+        CUDA_CHECK(cudaDeviceGetAttribute(&tcc_driver, cudaDevAttrTccDriver, device_index));
+    }
+    f.is_wddm = resolve_is_wddm(os::k_is_windows, os::is_wsl(), f.is_unified_memory, tcc_driver);
 
     int coop = 0;
     CUDA_CHECK(cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, device_index));

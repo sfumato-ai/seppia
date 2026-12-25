@@ -96,6 +96,66 @@ std::wstring win_env_wide(const wchar_t* name) {
 
 }  // namespace
 
+namespace detail {
+
+bool is_wsl_osrelease(std::string_view osrelease) noexcept {
+    auto ascii_lower = [](char ch) noexcept -> char {
+        return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+    };
+    auto contains_icase = [&](std::string_view needle) noexcept -> bool {
+        if (needle.empty() || osrelease.size() < needle.size()) return false;
+        const std::size_t last = osrelease.size() - needle.size();
+        for (std::size_t i = 0; i <= last; ++i) {
+            bool match = true;
+            for (std::size_t j = 0; j < needle.size(); ++j) {
+                if (ascii_lower(osrelease[i + j]) != needle[j]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return true;
+        }
+        return false;
+    };
+    return contains_icase("microsoft") || contains_icase("wsl");
+}
+
+}  // namespace detail
+
+bool is_wsl() noexcept {
+    static const bool cached = []() noexcept -> bool {
+#ifdef _WIN32
+        char sim_buf[8]{};
+        const DWORD sim_len =
+            GetEnvironmentVariableA("SEPPIA_SIMULATE_WSL2", sim_buf, sizeof(sim_buf));
+        return sim_len == 1 && sim_buf[0] == '1';
+#else
+        if (const char* sim = std::getenv("SEPPIA_SIMULATE_WSL2");
+            sim != nullptr && sim[0] == '1' && sim[1] == '\0') {
+            return true;
+        }
+#if defined(__linux__)
+        if (::access("/dev/dxg", F_OK) == 0) return true;
+        const int fd = ::open("/proc/sys/kernel/osrelease", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char buf[256]{};
+            ssize_t n = 0;
+            do {
+                n = ::read(fd, buf, sizeof(buf));
+            } while (n < 0 && errno == EINTR);
+            ::close(fd);
+            if (n > 0) {
+                return detail::is_wsl_osrelease(
+                    std::string_view(buf, static_cast<std::size_t>(n)));
+            }
+        }
+#endif
+        return false;
+#endif
+    }();
+    return cached;
+}
+
 void* open_library(std::initializer_list<const char*> names) noexcept {
     for (const char* name : names) {
         if (!name || !*name) continue;

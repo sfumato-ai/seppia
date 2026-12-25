@@ -1,6 +1,9 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <type_traits>
 
 namespace seppia::os {
@@ -9,11 +12,16 @@ using NvmlDevice = void*;
 using NvmlReturn = int;
 
 inline constexpr NvmlReturn k_nvml_success = 0;
+inline constexpr NvmlReturn k_nvml_err_uninitialized = 1;
+inline constexpr NvmlReturn k_nvml_err_invalid_argument = 2;
 inline constexpr NvmlReturn k_nvml_err_not_supported = 3;
 inline constexpr NvmlReturn k_nvml_err_no_permission = 4;
+inline constexpr NvmlReturn k_nvml_err_not_found = 6;
 inline constexpr NvmlReturn k_nvml_err_insufficient_size = 7;
+inline constexpr NvmlReturn k_nvml_err_driver_not_loaded = 9;
 inline constexpr NvmlReturn k_nvml_err_gpu_is_lost = 15;
 inline constexpr NvmlReturn k_nvml_err_reset_required = 16;
+inline constexpr NvmlReturn k_nvml_err_unknown = 999;
 
 inline constexpr unsigned int k_nvml_temperature_gpu = 0;
 inline constexpr unsigned int k_nvml_ecc_corrected = 0;
@@ -53,6 +61,7 @@ struct NvmlOps {
     NvmlReturn (*device_by_pci)(const char*, NvmlDevice*) = nullptr;
     NvmlReturn (*memory_info)(NvmlDevice, NvmlMemory*) = nullptr;
     NvmlReturn (*compute_running_processes)(NvmlDevice, unsigned int*, NvmlProcessInfo*) = nullptr;
+    NvmlReturn (*graphics_running_processes)(NvmlDevice, unsigned int*, NvmlProcessInfo*) = nullptr;
     NvmlReturn (*utilization_rates)(NvmlDevice, NvmlUtilization*) = nullptr;
     NvmlReturn (*power_usage)(NvmlDevice, unsigned int*) = nullptr;
     NvmlReturn (*power_limit)(NvmlDevice, unsigned int*) = nullptr;
@@ -90,6 +99,9 @@ class NvmlClient {
     bool has_compute_running_processes() const noexcept {
         return is_ready() && ops_.compute_running_processes != nullptr;
     }
+    bool has_graphics_running_processes() const noexcept {
+        return is_ready() && ops_.graphics_running_processes != nullptr;
+    }
     bool has_utilization_rates() const noexcept {
         return is_ready() && ops_.utilization_rates != nullptr;
     }
@@ -107,9 +119,15 @@ class NvmlClient {
     NvmlReturn device_by_index(unsigned int index, NvmlDevice* out) const noexcept;
     NvmlReturn device_by_uuid(const char* uuid, NvmlDevice* out) const noexcept;
     NvmlReturn device_by_pci(const char* pci_bus_id, NvmlDevice* out) const noexcept;
+    NvmlDevice lookup_device(const char* pci_bus_id, const char* uuid,
+                             unsigned int index) const noexcept;
     NvmlReturn memory_info(NvmlDevice dev, NvmlMemory* out) const noexcept;
     NvmlReturn compute_running_processes(NvmlDevice dev, unsigned int* count,
                                          NvmlProcessInfo* out) const noexcept;
+    NvmlReturn graphics_running_processes(NvmlDevice dev, unsigned int* count,
+                                          NvmlProcessInfo* out) const noexcept;
+    std::optional<std::size_t> process_usage_bytes(NvmlDevice dev, uint64_t pid) const;
+    void note_unavailable(NvmlReturn status) const noexcept;
     NvmlReturn utilization_rates(NvmlDevice dev, NvmlUtilization* out) const noexcept;
     NvmlReturn power_usage(NvmlDevice dev, unsigned int* mw_out) const noexcept;
     NvmlReturn power_limit(NvmlDevice dev, unsigned int* mw_out) const noexcept;
@@ -130,6 +148,7 @@ class NvmlClient {
     bool notify_telemetry_ = false;
     mutable std::atomic<bool> faulted_{false};
     mutable std::atomic<NvmlReturn> fault_status_{k_nvml_success};
+    mutable std::atomic<bool> unavailable_noted_{false};
 };
 
 const NvmlClient& nvml_client() noexcept;

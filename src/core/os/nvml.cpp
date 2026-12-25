@@ -1,10 +1,16 @@
 #include "core/os/nvml.h"
 
+#include "core/capacity_host.h"
+#include "core/checked.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "core/perf.h"
 
+#include <algorithm>
+#include <limits>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 #if defined(_MSC_VER)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -70,7 +76,14 @@ NvmlOps NvmlClient::load_system_ops() noexcept {
         (void)load_sym(lib, ops.device_by_pci, "nvmlDeviceGetHandleByPciBusId");
     }
     (void)load_sym(lib, ops.memory_info, "nvmlDeviceGetMemoryInfo");
-    (void)load_sym(lib, ops.compute_running_processes, "nvmlDeviceGetComputeRunningProcesses_v3");
+    if (!load_sym(lib, ops.compute_running_processes, "nvmlDeviceGetComputeRunningProcesses_v3")) {
+        (void)load_sym(lib, ops.compute_running_processes,
+                       "nvmlDeviceGetComputeRunningProcesses_v2");
+    }
+    if (!load_sym(lib, ops.graphics_running_processes, "nvmlDeviceGetGraphicsRunningProcesses_v3")) {
+        (void)load_sym(lib, ops.graphics_running_processes,
+                       "nvmlDeviceGetGraphicsRunningProcesses_v2");
+    }
     (void)load_sym(lib, ops.utilization_rates, "nvmlDeviceGetUtilizationRates");
     (void)load_sym(lib, ops.power_usage, "nvmlDeviceGetPowerUsage");
     if (!load_sym(lib, ops.power_limit, "nvmlDeviceGetEnforcedPowerLimit")) {
@@ -134,8 +147,45 @@ NvmlReturn NvmlClient::device_by_uuid(const char* uuid, NvmlDevice* out) const n
     return guard_call(ops_.device_by_uuid, uuid, out);
 }
 
+void NvmlClient::note_unavailable(NvmlReturn status) const noexcept {
+    if (!notify_telemetry_ || is_nvml_tdr_fault(status)) return;
+    if (unavailable_noted_.exchange(true, std::memory_order_acq_rel)) return;
+    try {
+        const std::string detail =
+            "NVML query unavailable (status " + std::to_string(int(status)) + ")";
+        perf::state().note("nvml_unavailable", detail.c_str());
+    } catch (...) {
+    }
+}
+
 NvmlReturn NvmlClient::device_by_pci(const char* pci_bus_id, NvmlDevice* out) const noexcept {
     return guard_call(ops_.device_by_pci, pci_bus_id, out);
+}
+
+NvmlDevice NvmlClient::lookup_device(const char* pci_bus_id, const char* uuid,
+                                     unsigned int index) const noexcept {
+    if (!is_ready()) return nullptr;
+    NvmlReturn last_rc = k_nvml_err_not_supported;
+    if (pci_bus_id != nullptr && *pci_bus_id != '\0' && has_device_by_pci()) {
+        NvmlDevice dev = nullptr;
+        last_rc = device_by_pci(pci_bus_id, &dev);
+        if (cuda::nvml_available_status(last_rc) && dev != nullptr) return dev;
+        if (is_faulted()) return nullptr;
+    }
+    if (uuid != nullptr && *uuid != '\0' && has_device_by_uuid()) {
+        NvmlDevice dev = nullptr;
+        last_rc = device_by_uuid(uuid, &dev);
+        if (cuda::nvml_available_status(last_rc) && dev != nullptr) return dev;
+        if (is_faulted()) return nullptr;
+    }
+    if (has_device_by_index()) {
+        NvmlDevice dev = nullptr;
+        last_rc = device_by_index(index, &dev);
+        if (cuda::nvml_available_status(last_rc) && dev != nullptr) return dev;
+        if (is_faulted()) return nullptr;
+    }
+    if (!cuda::nvml_available_status(last_rc)) note_unavailable(last_rc);
+    return nullptr;
 }
 
 NvmlReturn NvmlClient::memory_info(NvmlDevice dev, NvmlMemory* out) const noexcept {
@@ -145,6 +195,62 @@ NvmlReturn NvmlClient::memory_info(NvmlDevice dev, NvmlMemory* out) const noexce
 NvmlReturn NvmlClient::compute_running_processes(NvmlDevice dev, unsigned int* count,
                                                  NvmlProcessInfo* out) const noexcept {
     return guard_call(ops_.compute_running_processes, dev, count, out);
+}
+
+NvmlReturn NvmlClient::graphics_running_processes(NvmlDevice dev, unsigned int* count,
+                                                  NvmlProcessInfo* out) const noexcept {
+    return guard_call(ops_.graphics_running_processes, dev, count, out);
+}
+
+std::optional<std::size_t> NvmlClient::process_usage_bytes(NvmlDevice dev, uint64_t pid) const {
+    if (!has_compute_running_processes() && !has_graphics_running_processes()) return std::nullopt;
+    constexpr unsigned long long k_used_memory_na =
+        std::numeric_limits<unsigned long long>::max();
+    std::optional<std::size_t> max_usage;
+    auto scan_list = [&](auto query_fn) {
+        std::vector<NvmlProcessInfo> entries;
+        for (;;) {
+            unsigned int count = checked::narrow<unsigned int>(entries.size());
+            const NvmlReturn status =
+                query_fn(&count, entries.empty() ? nullptr : entries.data());
+            if (status == k_nvml_err_insufficient_size) {
+                if (count <= entries.size()) {
+                    note_unavailable(status);
+                    return;
+                }
+                entries.resize(count);
+                continue;
+            }
+            if (!cuda::nvml_available_status(status)) {
+                note_unavailable(status);
+                return;
+            }
+            if (count > entries.size()) {
+                note_unavailable(k_nvml_err_unknown);
+                return;
+            }
+            entries.resize(count);
+            break;
+        }
+        for (const NvmlProcessInfo& entry : entries) {
+            if (static_cast<uint64_t>(entry.pid) != pid) continue;
+            if (entry.used_gpu_memory == k_used_memory_na) continue;
+            const auto bytes = checked::narrow<std::size_t>(entry.used_gpu_memory);
+            max_usage = max_usage ? std::max(*max_usage, bytes) : bytes;
+        }
+    };
+    if (has_compute_running_processes()) {
+        scan_list([&](unsigned int* count, NvmlProcessInfo* out) noexcept {
+            return compute_running_processes(dev, count, out);
+        });
+    }
+    if (has_graphics_running_processes()) {
+        scan_list([&](unsigned int* count, NvmlProcessInfo* out) noexcept {
+            return graphics_running_processes(dev, count, out);
+        });
+    }
+    if (is_faulted()) return std::nullopt;
+    return max_usage;
 }
 
 NvmlReturn NvmlClient::utilization_rates(NvmlDevice dev, NvmlUtilization* out) const noexcept {

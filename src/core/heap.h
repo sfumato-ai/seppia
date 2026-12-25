@@ -47,10 +47,11 @@ struct VmmChunk {
 };
 
 inline constexpr std::size_t k_wddm_max_grow_chunk_bytes = std::size_t{2} << 20;
+inline constexpr std::size_t k_wddm_static_grow_chunk_bytes = std::size_t{32} << 20;
 
 constexpr std::size_t choose_vmm_grow_step_bytes(std::size_t remain_bytes, std::size_t chunk_bytes,
-                                                 std::size_t granularity_bytes,
-                                                 bool is_windows) noexcept {
+                                                 std::size_t granularity_bytes, bool is_wddm,
+                                                 bool is_elastic = true) noexcept {
     if (granularity_bytes == 0 || remain_bytes == 0) return 0;
     std::size_t step = granularity_bytes;
     if (chunk_bytes > 0) {
@@ -64,14 +65,24 @@ constexpr std::size_t choose_vmm_grow_step_bytes(std::size_t remain_bytes, std::
             step = capped + (granularity_bytes - rem);
         }
     }
-    if (is_windows) {
-        const std::size_t wddm_cap = granularity_bytes > k_wddm_max_grow_chunk_bytes
-                                         ? granularity_bytes
-                                         : k_wddm_max_grow_chunk_bytes;
+    if (is_wddm) {
+        const std::size_t raw_cap =
+            is_elastic ? k_wddm_max_grow_chunk_bytes : k_wddm_static_grow_chunk_bytes;
+        const std::size_t wddm_cap =
+            raw_cap >= granularity_bytes ? (raw_cap / granularity_bytes) * granularity_bytes
+                                         : granularity_bytes;
         if (step > wddm_cap) step = wddm_cap;
     }
     return step;
 }
+
+namespace detail {
+
+bool is_wddm_device(int device) noexcept;
+void sync_wddm_device(int device);
+uint64_t wddm_sync_count() noexcept;
+
+}  // namespace detail
 
 std::size_t choose_default_reserve_bytes(std::size_t total_vram_bytes,
                                          std::size_t min_bytes = 0) noexcept;
@@ -96,15 +107,15 @@ class Heap {
     Heap& operator=(Heap&& other) noexcept;
 
     void reserve(std::size_t bytes);
-    void grow(std::size_t target_bytes, std::size_t chunk_bytes = 0);
+    void grow(std::size_t target_bytes, std::size_t chunk_bytes = 0, bool is_elastic = true);
     void shrink(std::size_t target_bytes);
     void trim();
     void release() noexcept;
 
     std::vector<VmmChunk> detach_tail_chunks(std::size_t min_keep_bytes,
                                              std::size_t max_detach_bytes);
-    void attach_tail_chunks(std::vector<VmmChunk>& chunks);
-    void attach_tail_chunks(std::vector<VmmChunk>&& chunks);
+    void attach_tail_chunks(std::vector<VmmChunk>& chunks, bool sync_wddm = true);
+    void attach_tail_chunks(std::vector<VmmChunk>&& chunks, bool sync_wddm = true);
 
     void* alloc(std::size_t bytes, std::size_t align_bytes = 256);
     void* reserve_slice(std::size_t bytes, std::size_t align_bytes = 256);
@@ -137,7 +148,7 @@ class Heap {
     void ensure_reserved(std::size_t min_bytes);
     void* fallback_slab_alloc(std::size_t bytes, std::size_t align_bytes);
     void* bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, const char* op);
-    void unmap_from(std::size_t keep_chunks);
+    void unmap_from(std::size_t keep_chunks, bool sync_device = true);
 
     std::uintptr_t base_ = 0;
     std::size_t reserved_bytes_ = 0;

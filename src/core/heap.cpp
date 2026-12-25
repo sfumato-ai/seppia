@@ -1,6 +1,7 @@
 #include "core/heap.h"
 
 #include "core/capacity.h"
+#include "core/capacity_host.h"
 #include "core/checked.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <exception>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -22,7 +24,33 @@
 #include <utility>
 
 namespace seppia::cuda {
+
+static_assert(static_cast<int>(CUDA_SUCCESS) == 0);
+static_assert(static_cast<int>(CUDA_ERROR_OUT_OF_MEMORY) == 2);
+static_assert(static_cast<int>(CUDA_ERROR_OPERATING_SYSTEM) == 304);
+static_assert(static_cast<int>(CUDA_ERROR_NOT_SUPPORTED) == 801);
+
 namespace {
+
+std::atomic<uint64_t> g_wddm_sync_count{0};
+
+bool probe_wddm_device(int device) noexcept {
+    if (device < 0) return os::is_wddm_host();
+    int integrated = 0;
+    if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return os::is_wddm_host();
+    }
+    if (integrated != 0) return false;
+    if (os::is_wsl()) return true;
+    if (!os::k_is_windows) return false;
+    int tcc = 0;
+    if (cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return true;
+    }
+    return tcc == 0;
+}
 
 constexpr std::size_t k_fallback_granularity_bytes = 256;
 constexpr std::size_t k_fallback_slab_bytes = std::size_t{16} << 20;
@@ -155,6 +183,31 @@ std::size_t probe_vmm(int device) {
 
 }  // namespace
 
+namespace detail {
+
+bool is_wddm_device(int device) noexcept {
+    if (device < 0 || device >= k_max_cached_devices) return probe_wddm_device(device);
+    static std::array<std::atomic<int8_t>, k_max_cached_devices> cache{};
+    auto& slot = cache[static_cast<std::size_t>(device)];
+    const int8_t cached = slot.load(std::memory_order_acquire);
+    if (cached != 0) return cached > 0;
+    const bool wddm = probe_wddm_device(device);
+    slot.store(wddm ? int8_t{1} : int8_t{-1}, std::memory_order_release);
+    return wddm;
+}
+
+void sync_wddm_device(int device) {
+    DeviceGuard guard(device);
+    cuda::sync_setup(nullptr);
+    g_wddm_sync_count.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t wddm_sync_count() noexcept {  // dead-wiring-ok: test-hook
+    return g_wddm_sync_count.load(std::memory_order_acquire);
+}
+
+}  // namespace detail
+
 std::size_t choose_default_reserve_bytes(std::size_t total_vram_bytes,
                                          std::size_t min_bytes) noexcept {
     return std::max(total_vram_bytes, min_bytes);
@@ -190,7 +243,9 @@ VmmChunk::VmmChunk(std::size_t size, int id) : bytes(size), device(id) {
     CUmemGenericAllocationHandle allocation = 0;
     grant_.back([&] {
         const auto result = cu.mem_create(&allocation, bytes, &prop, 0);
-        if (result == CUDA_ERROR_OUT_OF_MEMORY) throw admission::Exhausted(resource, "cuMemCreate");
+        if (classify_vmm_error(static_cast<int>(result)) == VmmErrorKind::exhausted) {
+            throw admission::Exhausted(resource, "cuMemCreate");
+        }
         check_driver(result, "cuMemCreate");
     }, [&] {
         if (allocation) check_driver(cu.mem_release(allocation), "cuMemRelease");
@@ -212,8 +267,18 @@ void VmmChunk::unmap() {
 
 void VmmChunk::drop() {
     DeviceGuard guard(device);
-    if (address_) unmap();
-    check_driver(driver().mem_release(std::exchange(handle, 0)), "cuMemRelease");
+    std::exception_ptr unmap_error;
+    if (address_) {
+        try {
+            unmap();
+        } catch (...) {
+            unmap_error = std::current_exception();
+            address_ = 0;
+        }
+    }
+    const auto released = std::exchange(handle, 0);
+    if (released) check_driver(driver().mem_release(released), "cuMemRelease");
+    if (unmap_error) std::rethrow_exception(unmap_error);
 }
 
 void VmmChunk::release() {
@@ -367,7 +432,7 @@ void Heap::ensure_reserved(std::size_t min_bytes) {
     }
 }
 
-void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
+void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes, bool is_elastic) {
     if (target_bytes == 0) return;
     ensure_reserved(target_bytes);
     if (is_fallback_) {
@@ -383,8 +448,9 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
     const std::size_t aligned_target = math::align_up(target_bytes, granularity_bytes_);
     if (aligned_target <= mapped_bytes_) return;
     const std::size_t remain = aligned_target - mapped_bytes_;
+    const bool wddm = detail::is_wddm_device(device_);
     const std::size_t step =
-        choose_vmm_grow_step_bytes(remain, chunk_bytes, granularity_bytes_, os::k_is_windows);
+        choose_vmm_grow_step_bytes(remain, chunk_bytes, granularity_bytes_, wddm, is_elastic);
     const std::size_t prev_chunks = handles_.size();
     const std::size_t start_offset = mapped_bytes_;
     const std::size_t extra_chunks = math::ceil_div(remain, step);
@@ -392,6 +458,7 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
     handles_.reserve(target_chunks);
     chunk_bytes_.reserve(target_chunks);
     DeviceGuard guard(device_);
+    bool access_granted = false;
     try {
         while (mapped_bytes_ < aligned_target) {
             const std::size_t delta = std::min(step, aligned_target - mapped_bytes_);
@@ -402,9 +469,10 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
             mapped_bytes_ += delta;
         }
         set_access_range(device_, checked::add(base_, start_offset), mapped_bytes_ - start_offset);
-        if constexpr (os::k_is_windows) cuda::sync_setup(nullptr);
+        access_granted = true;
+        if (wddm) detail::sync_wddm_device(device_);
     } catch (...) {
-        unmap_from(prev_chunks);
+        unmap_from(prev_chunks, access_granted);
         throw;
     }
 }
@@ -420,11 +488,13 @@ void Heap::shrink(std::size_t target_bytes) {
     unmap_from(keep_chunks);
 }
 
-void Heap::unmap_from(std::size_t keep_chunks) {
+void Heap::unmap_from(std::size_t keep_chunks, bool sync_device) {
     if (keep_chunks >= handles_.size()) return;
     DeviceGuard guard(device_);
-    const cudaError_t sync_err = cudaDeviceSynchronize();  // perf-lint-ok: cold VMM teardown before cuMemUnmap
-    CUDA_CHECK(sync_err);
+    if (sync_device) {
+        const cudaError_t sync_err = cudaDeviceSynchronize();  // perf-lint-ok: cold VMM teardown before cuMemUnmap
+        CUDA_CHECK(sync_err);
+    }
     while (handles_.size() > keep_chunks) {
         handles_.back().release();
         mapped_bytes_ -= chunk_bytes_.back();
@@ -470,11 +540,11 @@ std::vector<VmmChunk> Heap::detach_tail_chunks(std::size_t min_keep_bytes,
     return detached;
 }
 
-void Heap::attach_tail_chunks(std::vector<VmmChunk>&& chunks) {
-    attach_tail_chunks(chunks);
+void Heap::attach_tail_chunks(std::vector<VmmChunk>&& chunks, bool sync_wddm) {
+    attach_tail_chunks(chunks, sync_wddm);
 }
 
-void Heap::attach_tail_chunks(std::vector<VmmChunk>& chunks) {
+void Heap::attach_tail_chunks(std::vector<VmmChunk>& chunks, bool sync_wddm) {
     if (chunks.empty()) return;
     if (is_fallback_) {
         throw std::logic_error("cuda::Heap::attach_tail_chunks: unsupported on fallback heap");
@@ -517,7 +587,7 @@ void Heap::attach_tail_chunks(std::vector<VmmChunk>& chunks) {
             cursor = checked::add(cursor, chunk.bytes);
         }
         set_access_range(device_, checked::add(base_, start_offset), cursor - start_offset);
-        if constexpr (os::k_is_windows) cuda::sync_setup(nullptr);
+        if (sync_wddm && detail::is_wddm_device(device_)) detail::sync_wddm_device(device_);
     } catch (...) {
         while (mapped_count) chunks[--mapped_count].unmap();
         throw;
@@ -613,7 +683,7 @@ void* Heap::bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, 
     const std::size_t offset = aligned - base_;
     if (bytes > reserved_bytes_ || offset > reserved_bytes_ - bytes) throw std::bad_alloc();
     const std::size_t end = offset + bytes;
-    if (commit && end > mapped_bytes_) grow(end, end - mapped_bytes_);
+    if (commit && end > mapped_bytes_) grow(end, end - mapped_bytes_, false);
     used_bytes_ = end;
     return reinterpret_cast<void*>(base_ + offset);
 }
@@ -639,7 +709,11 @@ bool Heap::park_to_host(Stream stream, std::size_t ram_floor_bytes) {
         is_parked_ = true;
         return true;
     }
-    if (!os::has_ram_headroom(mapped_bytes_, ram_floor_bytes)) return false;
+    refresh_host_memory();
+    if (admission::available_ram_above_floor(&memory_ledger(), os::host_mem_info(),
+                                             ram_floor_bytes) < mapped_bytes_) {
+        return false;
+    }
 
     PinnedHost host;
     try {

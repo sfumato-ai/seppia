@@ -188,6 +188,7 @@ endmacro()
 
 seppia_static_library(seppia_core_host
   src/core/admission.cpp
+  src/core/capacity_host.cpp
   src/core/checkpoint.cpp
   src/core/dma_batch_host.cpp
   src/core/gguf.cpp
@@ -1125,6 +1126,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu gpu_profile tests/cpu/gpu/profile.cpp seppia_gpu_host)
   seppia_add_test(cpu gpu_kv_mapping tests/cpu/gpu/kv_mapping.cpp seppia_gpu_host seppia_engine_host)
   seppia_add_test(cpu gpu_host_kv_budget_matrix tests/cpu/gpu/host_kv_budget_matrix.cpp seppia_gpu_host nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu gpu_wsl2_wddm_matrix tests/cpu/gpu/wsl2_wddm_matrix.cpp seppia_engine_host seppia_gpu_host)
   seppia_add_test(cpu gpu_memory_plan tests/cpu/gpu/memory_plan.cpp seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_models_registry_host ${seppia_family_hosts} seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_gpu_memory_plan PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp" "${PROJECT_SOURCE_DIR}/src/cli/plan_core.cpp")
   seppia_add_test(cpu gpu_admission_regressions tests/cpu/gpu/admission_regressions.cpp
@@ -1414,6 +1416,7 @@ if(SEPPIA_BUILD_TESTS)
     models_kv_resident_mirror
     fastpath_contracts
     gpu_host_kv_budget_matrix
+    gpu_wsl2_wddm_matrix
     cli_subcommands_contract
     text_tokenizer
     text_tekken
@@ -1514,6 +1517,8 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 kernels_gqa_qsa tests/l0/kernels_gqa_qsa.cpp seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_paged_attn tests/l0/kernels_paged_attn.cpp seppia_kernels_attn seppia_kernels_gdn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_kv_resident tests/l0/kernels_kv_resident.cpp seppia_kernels_attn seppia_gpu_cuda)
+    seppia_add_test(l0 models_kv_resident_wsl2 tests/l0/models_kv_resident_wsl2.cpp seppia_models_common seppia_gpu_cuda)
+    set_tests_properties(models_kv_resident_wsl2 PROPERTIES ENVIRONMENT "SEPPIA_SIMULATE_WSL2=1")
     seppia_add_test(l0 kernels_head_sample tests/l0/kernels_head_sample.cpp seppia_models_common seppia_kernels_head seppia_gpu_cuda)
     seppia_add_test(l0 kernels_pruned_unembed tests/l0/kernels_pruned_unembed.cpp seppia_kernels_head seppia_kernels_dense seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 kernels_pdl_graph tests/l0/kernels_pdl_graph.cpp seppia_kernels_norm seppia_kernels_dense seppia_kernels_moe seppia_kernels_gdn seppia_kernels_head seppia_gpu_cuda)

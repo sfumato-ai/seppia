@@ -300,8 +300,9 @@ Snapshot observe_snapshot(std::span<const DeviceSnapshot> devices, const HostSna
             commit_bytes = add(commit_bytes, reclaim_bytes);
         }
         const std::size_t usable_free_bytes = add(free_bytes, reclaim_bytes);
-        const std::size_t floor_bytes =
-            request.vram_reserve_bytes.value_or(vram::safety_bytes(usable_free_bytes));
+        const std::size_t floor_bytes = vram::startup_floor_bytes(
+            device.is_wddm, usable_free_bytes, device.total_vram_bytes,
+            request.vram_reserve_bytes);
         if (device.is_unified_memory) {
             available_bytes = std::min(available_bytes, usable_free_bytes);
             shared_floor_bytes = std::max(shared_floor_bytes, floor_bytes);
@@ -313,7 +314,8 @@ Snapshot observe_snapshot(std::span<const DeviceSnapshot> devices, const HostSna
     }
     const std::size_t pin_budget_bytes = vram::probe_host_budget(
         mem, host.pinned_bytes, host.pin_limit_bytes, host.pin_headroom_bytes,
-        host.has_pin_limit_override, host.is_windows, false);
+        host.has_pin_limit_override, host.is_windows, host.is_wddm_host || host.is_windows, false,
+        host.platform_pin_budget_bytes);
     observed.limits.push_back({k_ram, {available_bytes, shared_floor_bytes}});
     observed.limits.push_back({k_commit, {commit_bytes}});
     observed.limits.push_back({k_pin, {pin_budget_bytes}});

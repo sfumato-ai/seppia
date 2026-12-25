@@ -1772,7 +1772,7 @@ void SpillMoe::after_graph_launch(Stream compute_stream) {
     cuda::DeviceGuard dev_guard(impl.cfg.device_id);
 
     // Flush WDDM command batching immediately so GPU doorbell rings without TDR stall.
-    if (impl.cfg.is_wddm) {
+    if (impl.facts.is_wddm) {
         const cudaError_t q = cudaStreamQuery(compute_stream);
         if (q != cudaSuccess && q != cudaErrorNotReady) CUDA_CHECK(q);
     }
@@ -2419,7 +2419,6 @@ std::unique_ptr<SpillMoe> try_create_pinned_hybrid_spill(
     SpillMoeConfig scfg{};
     scfg.device_id = plan.cards.empty() ? 0 : plan.cards[0].device_id;
     scfg.max_decode_rows = k_spill_max_decode_rows;
-    scfg.is_wddm = os::k_is_windows;
     scfg.use_l2_prefetch = true;
     scfg.use_vmm = use_vmm;
     scfg.require_profitable = !plan.spill_mode_explicit;

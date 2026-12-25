@@ -526,10 +526,10 @@ void MappedFile::read_direct_batch(std::span<const DirectReadOp> ops) const {
 }
 
 bool MappedFile::prefers_file_backed_tail(std::size_t need_bytes) noexcept {
-#ifdef _WIN32
-    (void)need_bytes;
-    return true;
-#else
+    if (is_wddm_host()) {
+        (void)need_bytes;
+        return true;
+    }
     const HostMemInfo mem = host_mem_info();
     if (mem.total_bytes == 0) return false;
     const std::size_t reserve = std::min(
@@ -537,7 +537,6 @@ bool MappedFile::prefers_file_backed_tail(std::size_t need_bytes) noexcept {
         std::clamp(mem.total_bytes / 8, std::size_t{512} << 20, std::size_t{4} << 30));
     const std::size_t avail = mem.effective_available_bytes();
     return avail <= reserve || need_bytes > avail - reserve;
-#endif
 }
 
 bool MappedFile::prefers_cached_read() const noexcept {
@@ -550,6 +549,7 @@ bool MappedFile::prefers_cached_read() const noexcept {
 
 bool MappedFile::prefers_cached_read_cold() const noexcept {
 #ifdef __linux__
+    if (is_wddm_host()) return false;
     if (!direct_ || size_ == 0 || path_.empty()) return false;
     std::call_once(direct_->cache_fit_once, [&] {
         const HostMemInfo mem = host_mem_info();

@@ -2,6 +2,7 @@
 
 #include "core/admission.h"
 #include "core/checked.h"
+#include "seppia/vram.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -20,6 +21,9 @@ bool project(Limit& limit, const PhaseCost& cost, Fit& fit) {
     auto& account = limit.account;
     if (cost.return_bytes > account.owned_bytes) return false;
     account.owned_bytes -= cost.return_bytes;
+    if (account.observed_used_bytes > 0) {
+        account.observed_used_bytes = vram::sat_sub(account.observed_used_bytes, cost.return_bytes);
+    }
     account.returned_bytes = checked::add(account.returned_bytes, cost.return_bytes);
     const auto gap = account.check(cost.acquire_bytes, cost.acquire_bytes);
     if (cost.return_bytes && !cost.acquire_bytes) return true;
@@ -30,6 +34,9 @@ bool project(Limit& limit, const PhaseCost& cost, Fit& fit) {
         return false;
     }
     account.owned_bytes = checked::add(account.owned_bytes, cost.acquire_bytes);
+    if (account.observed_used_bytes > 0) {
+        account.observed_used_bytes = checked::add(account.observed_used_bytes, cost.acquire_bytes);
+    }
     account.charged_bytes = checked::add(account.charged_bytes, cost.acquire_bytes);
     return true;
 }

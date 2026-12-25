@@ -73,6 +73,29 @@ constexpr std::size_t safety_bytes(std::size_t raw_bytes) noexcept {
     return std::clamp(raw_bytes / 16, k_min_safety_bytes, k_max_safety_bytes);
 }
 
+constexpr std::size_t wddm_steady_floor_bytes(std::size_t vram_bytes) noexcept {
+    if (vram_bytes < (std::size_t{6} << 30)) return std::size_t{448} << 20;
+    if (vram_bytes < (std::size_t{10} << 30)) return std::size_t{640} << 20;
+    if (vram_bytes < (std::size_t{15} << 30)) return std::size_t{960} << 20;
+    return std::size_t{1280} << 20;
+}
+
+constexpr std::size_t steady_floor_bytes(
+    bool is_wddm, std::size_t vram_bytes,
+    std::optional<std::size_t> explicit_reserve_bytes = std::nullopt) noexcept {
+    if (explicit_reserve_bytes.has_value()) return *explicit_reserve_bytes;
+    return is_wddm ? wddm_steady_floor_bytes(vram_bytes) : k_min_safety_bytes;
+}
+
+constexpr std::size_t startup_floor_bytes(
+    bool is_wddm, std::size_t usable_free_bytes, std::size_t vram_bytes,
+    std::optional<std::size_t> explicit_reserve_bytes = std::nullopt) noexcept {
+    if (explicit_reserve_bytes.has_value()) return *explicit_reserve_bytes;
+    const std::size_t startup = safety_bytes(usable_free_bytes);
+    const std::size_t steady = steady_floor_bytes(is_wddm, vram_bytes);
+    return startup > steady ? startup : steady;
+}
+
 constexpr std::size_t budget_from_raw(std::size_t raw_bytes) noexcept {
     return sat_sub(raw_bytes, safety_bytes(raw_bytes));
 }
@@ -122,30 +145,35 @@ inline constexpr int fit_resident(std::size_t avail_bytes, std::span<const std::
 
 constexpr std::size_t host_pin_headroom_bytes(std::size_t total_ram_bytes,
                                               std::size_t pin_headroom_bytes,
-                                              bool is_windows) noexcept {
+                                              bool is_wddm_host) noexcept {
     if (total_ram_bytes == 0) return 0;
-    if (is_windows) {
-        constexpr std::size_t k_win_min_headroom_bytes = std::size_t{2} << 30;
-        constexpr std::size_t k_win_max_headroom_bytes = std::size_t{8} << 30;
+    constexpr std::size_t k_small_host_bytes = std::size_t{4} << 30;
+    if (total_ram_bytes < k_small_host_bytes) {
+        return std::max(pin_headroom_bytes, total_ram_bytes / 4);
+    }
+    if (is_wddm_host) {
+        constexpr std::size_t k_wddm_min_headroom_bytes = std::size_t{2} << 30;
+        constexpr std::size_t k_wddm_max_headroom_bytes = std::size_t{4} << 30;
         return std::max(pin_headroom_bytes,
-                        std::clamp(total_ram_bytes / 4, k_win_min_headroom_bytes,
-                                   k_win_max_headroom_bytes));
+                        std::clamp(total_ram_bytes / 8, k_wddm_min_headroom_bytes,
+                                   k_wddm_max_headroom_bytes));
     }
     constexpr std::size_t k_linux_min_headroom_bytes = std::size_t{1} << 30;
-    constexpr std::size_t k_linux_max_headroom_bytes = std::size_t{4352} << 20;
+    constexpr std::size_t k_linux_max_headroom_bytes = std::size_t{2} << 30;
     return std::max(pin_headroom_bytes,
-                    std::clamp(total_ram_bytes / 8, k_linux_min_headroom_bytes,
+                    std::clamp(total_ram_bytes / 16, k_linux_min_headroom_bytes,
                                k_linux_max_headroom_bytes));
 }
 
-constexpr std::size_t probe_host_budget(const HostMemInfo& mem, std::size_t pinned_bytes,
-                                        std::size_t pin_limit_bytes, std::size_t pin_headroom_bytes,
-                                        bool /*has_pin_limit_override*/, bool is_windows,
-                                        bool is_unified_memory) noexcept {
+constexpr std::size_t probe_host_budget(
+    const HostMemInfo& mem, std::size_t pinned_bytes, std::size_t pin_limit_bytes,
+    std::size_t pin_headroom_bytes, bool has_pin_limit_override, bool is_windows,
+    bool is_wddm_host, bool is_unified_memory,
+    std::optional<std::size_t> platform_pin_budget_bytes = std::nullopt) noexcept {
     if (is_unified_memory) return 0;
     const std::size_t pin_rem_bytes = sat_sub(pin_limit_bytes, pinned_bytes);
     const std::size_t avail_headroom_bytes =
-        host_pin_headroom_bytes(mem.total_bytes, pin_headroom_bytes, is_windows);
+        host_pin_headroom_bytes(mem.total_bytes, pin_headroom_bytes, is_wddm_host);
     if (is_windows) {
         constexpr std::size_t k_win_commit_cap_bytes = std::size_t{4352} << 20;
         const std::size_t commit_headroom_bytes =
@@ -153,9 +181,28 @@ constexpr std::size_t probe_host_budget(const HostMemInfo& mem, std::size_t pinn
         const std::size_t avail_cap_bytes =
             std::min(sat_sub(mem.available_bytes, avail_headroom_bytes),
                      sat_sub(mem.commit_available_bytes, commit_headroom_bytes));
-        return std::min(avail_cap_bytes, pin_rem_bytes);
+        std::size_t cap_bytes = std::min(avail_cap_bytes, pin_rem_bytes);
+        if (!has_pin_limit_override && platform_pin_budget_bytes.has_value()) {
+            cap_bytes = std::min(cap_bytes, *platform_pin_budget_bytes);
+        }
+        return cap_bytes;
     }
-    return std::min(pin_rem_bytes, sat_sub(mem.effective_available_bytes(), avail_headroom_bytes));
+    std::size_t cap_bytes =
+        std::min(pin_rem_bytes, sat_sub(mem.effective_available_bytes(), avail_headroom_bytes));
+    if (!has_pin_limit_override && platform_pin_budget_bytes.has_value()) {
+        cap_bytes = std::min(cap_bytes, *platform_pin_budget_bytes);
+    }
+    return cap_bytes;
+}
+
+constexpr std::size_t probe_host_budget(const HostMemInfo& mem, std::size_t pinned_bytes,
+                                        std::size_t pin_limit_bytes,
+                                        std::size_t pin_headroom_bytes,
+                                        bool has_pin_limit_override, bool is_windows,
+                                        bool is_unified_memory) noexcept {
+    return probe_host_budget(mem, pinned_bytes, pin_limit_bytes, pin_headroom_bytes,
+                             has_pin_limit_override, is_windows, is_windows, is_unified_memory,
+                             std::nullopt);
 }
 
 inline constexpr std::size_t k_host_kv_runtime_pin_reserve_bytes = std::size_t{256} << 20;

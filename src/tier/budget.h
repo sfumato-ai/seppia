@@ -42,13 +42,16 @@ struct AutoHostBudgetInput {
     std::optional<std::size_t> planned_budget_bytes;
     bool has_pin_limit_override = false;
     bool is_windows = false;
+    bool is_wddm_host = false;
+    std::optional<std::size_t> platform_pin_budget_bytes = std::nullopt;
 };
 
 constexpr std::size_t resolve_auto_host_budget(const AutoHostBudgetInput& in) noexcept {
     if (in.planned_budget_bytes.has_value() && *in.planned_budget_bytes == 0) return 0;
     const std::size_t pin_cap = vram::probe_host_budget(
         in.mem, in.currently_pinned_bytes, in.pin_limit_bytes, in.pin_headroom_bytes,
-        in.has_pin_limit_override, in.is_windows, false);
+        in.has_pin_limit_override, in.is_windows, in.is_wddm_host || in.is_windows, false,
+        in.platform_pin_budget_bytes);
     if (in.planned_budget_bytes.has_value()) {
         return align_down_pages(std::min(*in.planned_budget_bytes, pin_cap), in.page_bytes);
     }

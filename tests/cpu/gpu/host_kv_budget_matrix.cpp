@@ -145,9 +145,9 @@ constexpr std::array<MatrixRow, 10> k_matrix_rows{{
      tier::HostMode::disabled, false, "user_disabled", 0},
     {"windows_user_disabled", false, true, false, 24, 64, 56, 0, 8192,
      tier::HostMode::disabled, false, "user_disabled", 0},
-    {"linux_low_free_ram_disabled", false, false, false, 24, 32, 4, 0, 8192,
+    {"linux_low_free_ram_disabled", false, false, false, 24, 32, 2, 0, 8192,
      tier::HostMode::auto_size, false, "insufficient_free_ram", 0},
-    {"windows_low_free_ram_disabled", false, true, false, 24, 32, 8, 0, 8192,
+    {"windows_low_free_ram_disabled", false, true, false, 24, 32, 4, 0, 8192,
      tier::HostMode::auto_size, false, "insufficient_free_ram", 0},
 }};
 
@@ -415,7 +415,7 @@ void test_windows_live_pin_budget_no_cliff_and_commit_bound() {
     SEPPIA_TEST_EQ(vram::probe_host_budget(win48, 0, 24 * k_gib, 2 * k_gib, false, true, false),
                    24 * k_gib);
     SEPPIA_TEST_EQ(vram::probe_host_budget(win48, 0, 48 * k_gib, 2 * k_gib, true, true, false),
-                   32 * k_gib);
+                   36 * k_gib);
 
     const HostMemInfo win64_commit_tight{64 * k_gib, 56 * k_gib, 10 * k_gib, 0};
     SEPPIA_TEST_EQ(
@@ -429,7 +429,7 @@ void test_windows_live_pin_budget_no_cliff_and_commit_bound() {
     const HostMemInfo commit_zero{64 * k_gib, 56 * k_gib, 4352 * k_mib, 0};
     SEPPIA_TEST_EQ(vram::probe_host_budget(commit_zero, 0, 32 * k_gib, 2 * k_gib, false, true, false),
                    std::size_t{0});
-    const HostMemInfo avail_zero{64 * k_gib, 8 * k_gib, 56 * k_gib, 0};
+    const HostMemInfo avail_zero{64 * k_gib, 4 * k_gib, 56 * k_gib, 0};
     SEPPIA_TEST_EQ(vram::probe_host_budget(avail_zero, 0, 32 * k_gib, 2 * k_gib, false, true, false),
                    std::size_t{0});
     SEPPIA_TEST_EQ(vram::probe_host_budget(win48, 24 * k_gib, 24 * k_gib, 2 * k_gib, false, true, false),
@@ -437,9 +437,9 @@ void test_windows_live_pin_budget_no_cliff_and_commit_bound() {
     SEPPIA_TEST_EQ(vram::probe_host_budget(win48, 0, 24 * k_gib, 2 * k_gib, false, true, true),
                    std::size_t{0});
     SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(0, 2 * k_gib, true), std::size_t{0});
-    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(2 * k_gib, 0, true), 2 * k_gib);
-    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(8 * k_mib, 2 * k_mib, false), 1 * k_gib);
-    const HostMemInfo tiny_linux{8 * k_mib, 8 * k_mib, 8 * k_mib, 0};
+    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(2 * k_gib, 0, true), 512 * k_mib);
+    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(8 * k_mib, 2 * k_mib, false), 2 * k_mib);
+    const HostMemInfo tiny_linux{8 * k_mib, 2 * k_mib, 2 * k_mib, 0};
     SEPPIA_TEST_EQ(vram::probe_host_budget(tiny_linux, 0, 4 * k_mib, 2 * k_mib, false, false, false),
                    std::size_t{0});
 
@@ -449,15 +449,15 @@ void test_windows_live_pin_budget_no_cliff_and_commit_bound() {
 }
 
 void test_host_pin_headroom_ssot() {
-    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(64 * k_gib, 2 * k_gib, false), 4352 * k_mib);
-    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(16 * k_gib, 1 * k_gib, false), 2 * k_gib);
-    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(64 * k_gib, 2 * k_gib, true), 8 * k_gib);
+    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(64 * k_gib, 2 * k_gib, false), 2 * k_gib);
+    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(16 * k_gib, 1 * k_gib, false), 1 * k_gib);
+    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(64 * k_gib, 2 * k_gib, true), 4 * k_gib);
     HostMemInfo mem{};
     mem.total_bytes = 64 * k_gib;
     mem.available_bytes = 10 * k_gib;
     mem.commit_available_bytes = 10 * k_gib;
     SEPPIA_TEST_EQ(vram::probe_host_budget(mem, 0, 32 * k_gib, 2 * k_gib, false, false, false),
-                   10 * k_gib - 4352 * k_mib);
+                   8 * k_gib);
 }
 
 }  // namespace

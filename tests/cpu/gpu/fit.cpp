@@ -242,6 +242,31 @@ void test_invalid() {
     SEPPIA_TEST_EQ(plan_memory({}, costs).status, FitStatus::invalid);
 }
 
+void test_observed_used_bytes_projection() {
+    Snapshot snapshot{{{k_device, Account{.free_bytes = 200,
+                                          .owned_bytes = 40,
+                                          .cap_bytes = 100,
+                                          .observed_used_bytes = 70}}}};
+    const std::array costs{
+        PhaseCost{Phase::release, 1, k_device, 0, 20},
+        PhaseCost{Phase::prepare, 2, k_device, 50},
+    };
+    const auto fit = plan_memory(snapshot, costs);
+    SEPPIA_TEST_CHECK(fit);
+    const auto& acct = fit.projection.limits.front().account;
+    SEPPIA_TEST_EQ(acct.owned_bytes, 70u);
+    SEPPIA_TEST_EQ(acct.observed_used_bytes, 100u);
+
+    const std::array over_cap{
+        PhaseCost{Phase::release, 1, k_device, 0, 20},
+        PhaseCost{Phase::prepare, 2, k_device, 51},
+    };
+    const auto denied = plan_memory(snapshot, over_cap);
+    SEPPIA_TEST_EQ(denied.status, FitStatus::exhausted);
+    SEPPIA_TEST_CHECK(denied.is_ownership);
+    SEPPIA_TEST_EQ(denied.shortfall_bytes, 1u);
+}
+
 }  // namespace
 
 int main() {
@@ -253,5 +278,6 @@ int main() {
         test_shared_returns();
         test_capacity();
         test_invalid();
+        test_observed_used_bytes_projection();
     });
 }

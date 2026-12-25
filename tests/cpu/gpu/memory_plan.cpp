@@ -245,7 +245,7 @@ void test_layer1_vram_and_host_budget() {
     SEPPIA_TEST_EQ(vram::fit_resident(3 * k_gib, blocks, extra), 1);
     SEPPIA_TEST_EQ(vram::fit_resident(20 * k_gib, blocks), 4);
 
-    SEPPIA_TEST_EQ(default_host_pin_limit_bytes(64 * k_gib, true), 32 * k_gib);
+    SEPPIA_TEST_EQ(default_host_pin_limit_bytes(64 * k_gib, true), 30 * k_gib);
     SEPPIA_TEST_EQ(default_host_pin_limit_bytes(64 * k_gib, false), 48 * k_gib);
     SEPPIA_TEST_EQ(default_host_pin_limit_bytes(4 * k_gib, true), 2 * k_gib);
     SEPPIA_TEST_EQ(default_host_pin_limit_bytes(4 * k_gib, false), 2 * k_gib);
@@ -257,7 +257,7 @@ void test_layer1_vram_and_host_budget() {
     SEPPIA_TEST_EQ(vram::probe_host_budget(m64, 0, 28 * k_gib, 1 * k_gib, false, false, true),
                    std::size_t{0});
     SEPPIA_TEST_EQ(vram::probe_host_budget(m64, 10 * k_gib, 28 * k_gib, 1 * k_gib, false, false, false),
-                   20 * k_gib - 4352 * k_mib);
+                   18 * k_gib);
     SEPPIA_TEST_EQ(vram::probe_host_budget(m64, 10 * k_gib, 28 * k_gib, 6 * k_gib, false, false, false),
                    14 * k_gib);
 
@@ -1672,7 +1672,8 @@ void test_hybrid_spill_mode_and_weighted_slots() {
                     const auto p = gpu::plan_memory(card, os_host, big_fp, r);
                     assert_plan_conservation(p, card, big_fp);
                     SEPPIA_TEST_CHECK(p.has_spilled_experts);
-                    const std::size_t min_floor = vram::safety_bytes(card[0].cuda_free_bytes);
+                    const std::size_t min_floor = vram::startup_floor_bytes(
+                        card[0].is_wddm, card[0].cuda_free_bytes, card[0].total_vram_bytes);
                     SEPPIA_TEST_EQ(p.cards[0].vram_floor_bytes, min_floor);
                     SEPPIA_TEST_CHECK(p.cards[0].estimated_free_vram_bytes >= min_floor);
 

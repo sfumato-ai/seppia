@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -127,12 +128,13 @@ void test_copy_stream() {
 }
 
 void test_pin_limit_policy() {
+    const bool pin_win_or_wsl = os::is_wddm_host();
     {
         test::ScopedEnv env("SEPPIA_HOST_PIN_LIMIT_MB", nullptr);
         test::ScopedEnv ram("SEPPIA_HOST_RAM_MB", nullptr);
         const std::size_t lim = os::host_pin_limit_bytes();
         SEPPIA_TEST_CHECK(lim > 0);
-        SEPPIA_TEST_EQ(lim, default_host_pin_limit_bytes(os::ram_total_bytes(), os::k_is_windows));
+        SEPPIA_TEST_EQ(lim, default_host_pin_limit_bytes(os::ram_total_bytes(), pin_win_or_wsl));
         SEPPIA_TEST_CHECK(!os::has_host_pin_limit_override());
         SEPPIA_TEST_CHECK(os::within_pin_limit(lim));
         if (lim < std::numeric_limits<std::size_t>::max()) {
@@ -143,7 +145,7 @@ void test_pin_limit_policy() {
         test::ScopedEnv env("SEPPIA_HOST_PIN_LIMIT_MB", nullptr);
         test::ScopedEnv ram("SEPPIA_HOST_RAM_MB", ram_mb);
         SEPPIA_TEST_EQ(os::host_pin_limit_bytes(),
-                       default_host_pin_limit_bytes(os::ram_total_bytes(), os::k_is_windows));
+                       default_host_pin_limit_bytes(os::ram_total_bytes(), pin_win_or_wsl));
     }
     {
         test::ScopedEnv env("SEPPIA_HOST_PIN_LIMIT_MB", "0");
@@ -1213,6 +1215,126 @@ void test_wave_r2_durability_inode_cgroups_win_numa_env_and_signals() {
     }
 }
 
+void test_wsl_and_cma_free_policy() {
+    using os::detail::apply_linux_cma_free_adjustment;
+    using os::detail::is_wsl_osrelease;
+    using os::detail::parse_proc_meminfo_cma_bytes;
+    using os::detail::supports_vmm_ram_parking;
+
+    SEPPIA_TEST_CHECK(is_wsl_osrelease("5.15.153.1-microsoft-standard-WSL2\n"));
+    SEPPIA_TEST_CHECK(is_wsl_osrelease("6.6.36.3-MICROSOFT-standard-WSL2\r\n"));
+    SEPPIA_TEST_CHECK(is_wsl_osrelease("6.6.0-custom-wsl\n"));
+    SEPPIA_TEST_CHECK(is_wsl_osrelease("6.6.0-custom-WSL\n"));
+    {
+        const char with_nul_ms[] = "6.6.0\0microsoft-standard";
+        SEPPIA_TEST_CHECK(is_wsl_osrelease(std::string_view(with_nul_ms, sizeof(with_nul_ms) - 1)));
+        const char with_nul_wsl[] = "6.6.0\0WSL2";
+        SEPPIA_TEST_CHECK(
+            is_wsl_osrelease(std::string_view(with_nul_wsl, sizeof(with_nul_wsl) - 1)));
+    }
+    SEPPIA_TEST_CHECK(!is_wsl_osrelease("6.8.0-45-generic\n"));
+    SEPPIA_TEST_CHECK(!is_wsl_osrelease(""));
+    SEPPIA_TEST_CHECK(!is_wsl_osrelease("micro"));
+
+    SEPPIA_TEST_CHECK(supports_vmm_ram_parking(true, false));
+    SEPPIA_TEST_CHECK(!supports_vmm_ram_parking(true, true));
+    SEPPIA_TEST_CHECK(!supports_vmm_ram_parking(false, false));
+    SEPPIA_TEST_CHECK(!supports_vmm_ram_parking(false, true));
+    SEPPIA_TEST_EQ(os::supports_vmm_ram_parking(),
+                   supports_vmm_ram_parking(os::k_is_linux, os::is_wsl()));
+
+    constexpr int k_threads = 16;
+    const bool expected_wsl = os::is_wsl();
+    std::barrier gate(k_threads);
+    std::atomic<int> mismatch{0};
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        threads.emplace_back([&] {
+            try {
+                gate.arrive_and_wait();
+                for (int i = 0; i < 256; ++i) {
+                    if (os::is_wsl() != expected_wsl) {
+                        mismatch.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            } catch (...) {
+                mismatch.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (std::thread& th : threads) th.join();
+    SEPPIA_TEST_EQ(mismatch.load(std::memory_order_acquire), 0);
+
+    constexpr std::size_t k_kib = std::size_t{1} << 10;
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+
+    SEPPIA_TEST_EQ(parse_proc_meminfo_cma_bytes(
+                       "MemTotal: 67108864 kB\nCmaTotal: 8388608 kB\nCmaFree: 0 kB\n")
+                       .free_bytes,
+                   std::size_t{0});
+    SEPPIA_TEST_EQ(apply_linux_cma_free_adjustment(16 * k_gib, 0), 16 * k_gib);
+
+    const std::size_t below_thresh =
+        parse_proc_meminfo_cma_bytes("CmaFree: 262143 kB\n").free_bytes;
+    SEPPIA_TEST_EQ(below_thresh, 256 * k_mib - k_kib);
+    SEPPIA_TEST_EQ(apply_linux_cma_free_adjustment(16 * k_gib, below_thresh), 16 * k_gib);
+
+    const std::size_t at_thresh = parse_proc_meminfo_cma_bytes("CmaFree: 262144 kB\r\n").free_bytes;
+    SEPPIA_TEST_EQ(at_thresh, 256 * k_mib);
+    SEPPIA_TEST_EQ(apply_linux_cma_free_adjustment(16 * k_gib, at_thresh),
+                   16 * k_gib - 256 * k_mib);
+
+    const std::size_t large_cma = parse_proc_meminfo_cma_bytes("CmaFree: 2097152 kB\n").free_bytes;
+    SEPPIA_TEST_EQ(large_cma, 2 * k_gib);
+    SEPPIA_TEST_EQ(apply_linux_cma_free_adjustment(1 * k_gib, large_cma), std::size_t{0});
+
+    SEPPIA_TEST_EQ(parse_proc_meminfo_cma_bytes("MemTotal: 67108864 kB\n").free_bytes,
+                   std::size_t{0});
+    SEPPIA_TEST_EQ(parse_proc_meminfo_cma_bytes("CmaFree: -10 kB\n").free_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(parse_proc_meminfo_cma_bytes("CmaFreeExtra: 524288 kB\n").free_bytes,
+                   std::size_t{0});
+
+    SEPPIA_TEST_EQ(os::is_wddm_host(), os::k_is_windows || os::is_wsl());
+}
+
+void test_cma_total_clamps_bogus_cma_free() {
+    using os::detail::apply_linux_cma_free_adjustment;
+    using os::detail::effective_linux_cma_free_bytes;
+    using os::detail::parse_proc_meminfo_cma_bytes;
+    using os::detail::pin_limit_base_bytes;
+
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    const auto bogus = parse_proc_meminfo_cma_bytes(
+        "MemTotal: 67108864 kB\nCmaTotal: 0 kB\nCmaFree: 943572 kB\n");
+    SEPPIA_TEST_CHECK(bogus.has_total);
+    SEPPIA_TEST_EQ(bogus.total_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(effective_linux_cma_free_bytes(bogus), std::size_t{0});
+    SEPPIA_TEST_EQ(apply_linux_cma_free_adjustment(32 * k_gib, bogus), 32 * k_gib);
+
+    const auto real_cma = parse_proc_meminfo_cma_bytes(
+        "MemTotal: 67108864 kB\nCmaTotal: 8388608 kB\nCmaFree: 2097152 kB\n");
+    SEPPIA_TEST_CHECK(real_cma.has_total);
+    SEPPIA_TEST_EQ(real_cma.total_bytes, 8 * k_gib);
+    SEPPIA_TEST_EQ(effective_linux_cma_free_bytes(real_cma), 2 * k_gib);
+    SEPPIA_TEST_EQ(apply_linux_cma_free_adjustment(32 * k_gib, real_cma), 30 * k_gib);
+    SEPPIA_TEST_EQ(pin_limit_base_bytes(64 * k_gib, real_cma.total_bytes), 56 * k_gib);
+    SEPPIA_TEST_EQ(pin_limit_base_bytes(4 * k_gib, real_cma.total_bytes), std::size_t{0});
+}
+
+void test_windows_live_and_plan_commit_parity() {
+    using os::detail::windows_commit_available_bytes;
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    const std::size_t plan_commit = windows_commit_available_bytes(12 * k_gib, 8 * k_gib, false);
+    const std::size_t live_commit = windows_commit_available_bytes(12 * k_gib, 8 * k_gib, true);
+    SEPPIA_TEST_EQ(plan_commit, 20 * k_gib);
+    SEPPIA_TEST_EQ(live_commit, plan_commit);
+    SEPPIA_TEST_EQ(windows_commit_available_bytes(std::numeric_limits<std::size_t>::max() - 10, 100,
+                                                  true),
+                   std::numeric_limits<std::size_t>::max());
+}
+
 }  // namespace
 
 int main() {
@@ -1237,5 +1359,8 @@ int main() {
         test_readonly_file_and_library();
         test_async_prefaulter_lifecycle();
         test_wave_r2_durability_inode_cgroups_win_numa_env_and_signals();
+        test_wsl_and_cma_free_policy();
+        test_cma_total_clamps_bogus_cma_free();
+        test_windows_live_and_plan_commit_parity();
     });
 }

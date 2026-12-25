@@ -31,6 +31,16 @@ inline constexpr bool k_is_windows = true;
 inline constexpr bool k_is_windows = false;
 #endif
 
+#if defined(__linux__)
+inline constexpr bool k_is_linux = true;
+#else
+inline constexpr bool k_is_linux = false;
+#endif
+
+bool is_wsl() noexcept;
+
+inline bool is_wddm_host() noexcept { return k_is_windows || is_wsl(); }
+
 using FileHandle = std::intptr_t;
 inline constexpr FileHandle k_invalid_file = -1;
 
@@ -367,10 +377,56 @@ HostMemInfo host_mem_info() noexcept;
 std::size_t host_pin_limit_bytes() noexcept;
 bool has_host_pin_limit_override() noexcept;
 std::size_t host_pin_headroom_bytes() noexcept;
+std::optional<std::size_t> windows_dxgi_non_local_budget_bytes(
+    const std::array<char, 8>& luid, uint32_t node_mask) noexcept;
 void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
 void trim_heap() noexcept;
 
 namespace detail {
+
+bool is_wsl_osrelease(std::string_view osrelease) noexcept;
+
+constexpr bool supports_vmm_ram_parking(bool is_linux, bool is_wsl) noexcept {
+    return is_linux && !is_wsl;
+}
+
+inline constexpr std::size_t k_cma_free_adjust_threshold_bytes = std::size_t{256} << 20;
+
+struct CmaMemInfo {
+    std::size_t total_bytes = 0;
+    std::size_t free_bytes = 0;
+    bool has_total = false;
+};
+
+CmaMemInfo parse_proc_meminfo_cma_bytes(std::string_view meminfo) noexcept;
+
+constexpr std::size_t effective_linux_cma_free_bytes(const CmaMemInfo& cma) noexcept {
+    return cma.has_total ? std::min(cma.free_bytes, cma.total_bytes) : cma.free_bytes;
+}
+
+constexpr std::size_t apply_linux_cma_free_adjustment(std::size_t avail_bytes,
+                                                      std::size_t cma_free_bytes) noexcept {
+    if (cma_free_bytes < k_cma_free_adjust_threshold_bytes) return avail_bytes;
+    return avail_bytes > cma_free_bytes ? avail_bytes - cma_free_bytes : std::size_t{0};
+}
+
+constexpr std::size_t apply_linux_cma_free_adjustment(std::size_t avail_bytes,
+                                                      const CmaMemInfo& cma) noexcept {
+    return apply_linux_cma_free_adjustment(avail_bytes, effective_linux_cma_free_bytes(cma));
+}
+
+constexpr std::size_t pin_limit_base_bytes(std::size_t total_bytes,
+                                           std::size_t cma_total_bytes) noexcept {
+    return total_bytes > cma_total_bytes ? total_bytes - cma_total_bytes : std::size_t{0};
+}
+
+constexpr std::size_t windows_commit_available_bytes(std::size_t avail_pagefile_bytes,
+                                                     std::size_t growth_bytes,
+                                                     bool /*live*/) noexcept {
+    return growth_bytes > std::numeric_limits<std::size_t>::max() - avail_pagefile_bytes
+               ? std::numeric_limits<std::size_t>::max()
+               : avail_pagefile_bytes + growth_bytes;
+}
 
 struct CgroupMemCap {
     std::size_t limit_bytes = std::numeric_limits<std::size_t>::max();

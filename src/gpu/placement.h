@@ -138,8 +138,8 @@ auto retry_on_pressure(PlanFn&& plan_fn, OpenFn&& open_fn, OnExhaustedFn&& on_ex
             failure = std::current_exception();
             on_exhausted();
             const auto constraint = record_pressure(candidate.observed, candidate.selected, phase,
-                                                    0, e.resource, e.shortfall_bytes, false,
-                                                    e.demand_bytes);
+                                                    0, e.resource, e.shortfall_bytes,
+                                                    e.is_ownership, e.demand_bytes);
             if (!constraint) throw;
             const auto& id = constraint->attempted;
             if (std::ranges::any_of(history, [&](const auto& previous) {

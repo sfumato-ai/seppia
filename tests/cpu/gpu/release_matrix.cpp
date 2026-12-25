@@ -836,8 +836,16 @@ void test_invariant2_feasibility_contract(CheckLog& log,
         if (p_mx.is_feasible) {
             log.check(p_mx.resolved_spill_mode == SpillMode::hybrid, "inv2_mistral5_mxfp4",
                       "nc_mxfp4 did not resolve SpillMode::hybrid on " + std::string(gpu_name));
-            log.check(p_mx.expert_backing == gpu::ExpertBacking::file_mmap, "inv2_mistral5_mxfp4",
-                      "nc_mxfp4 on 32G RAM did not resolve file_mmap");
+            if (gpu_name != "32g_5090_sm120") {
+                log.check(p_mx.expert_backing == gpu::ExpertBacking::file_mmap,
+                          "inv2_mistral5_mxfp4",
+                          "nc_mxfp4 on 32G RAM did not resolve file_mmap");
+            } else {
+                log.check(p_mx.expert_backing == gpu::ExpertBacking::pinned_ram ||
+                              p_mx.expert_backing == gpu::ExpertBacking::file_mmap,
+                          "inv2_mistral5_mxfp4",
+                          "nc_mxfp4 on 32G 5090 + 32G RAM unexpected backing");
+            }
         }
 
         const auto p_q4 =
@@ -1092,8 +1100,8 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
             h128_win.is_windows = true;
             const auto p_hyb_wddm = gpu::plan_memory(d24_wddm, h128_win, nc.footprint, r_hyb);
             const auto p_gpu_wddm = gpu::plan_memory(d24_wddm, h128_win, nc.footprint, r_gpu);
-            const std::size_t expected_wddm_floor =
-                vram::safety_bytes(d24_wddm[0].cuda_free_bytes);
+            const std::size_t expected_wddm_floor = vram::startup_floor_bytes(
+                true, d24_wddm[0].cuda_free_bytes, d24_wddm[0].total_vram_bytes);
             log.check(p_hyb_wddm.is_feasible && p_gpu_wddm.is_feasible &&
                           p_hyb_wddm.cards[0].vram_floor_bytes == expected_wddm_floor &&
                           p_hyb_wddm.cards[0].vram_floor_bytes >=

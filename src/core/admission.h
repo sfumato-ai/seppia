@@ -14,11 +14,15 @@ struct Exhausted : std::runtime_error {
     Resource resource;
     std::optional<std::size_t> shortfall_bytes;
     std::size_t demand_bytes;
+    bool is_ownership = false;
 
     Exhausted(Resource target, const char* operation, std::optional<std::size_t> shortfall = {},
-              std::size_t demand = 0)
-        : std::runtime_error(operation), resource(target), shortfall_bytes(shortfall),
-          demand_bytes(demand) {}
+              std::size_t demand = 0, bool ownership = false)
+        : std::runtime_error(operation),
+          resource(target),
+          shortfall_bytes(shortfall && *shortfall > 0 ? shortfall : std::nullopt),
+          demand_bytes(demand),
+          is_ownership(ownership) {}
 };
 
 bool valid(Resource resource) noexcept;
@@ -28,6 +32,7 @@ std::optional<Resource> invalid_limit(std::span<const Limit> limits) noexcept;
 struct Amount {
     Resource resource;
     std::size_t bytes;
+    std::size_t floor_bytes = 0;
 };
 
 struct Reading {
@@ -66,8 +71,14 @@ class Ledger {
         friend class Ledger;
         void withdraw() noexcept;
 
+        struct Debit {
+            std::size_t index = 0;
+            std::size_t bytes = 0;
+            std::size_t floor_bytes = 0;
+        };
+
         std::shared_ptr<State> owner_;
-        std::vector<std::pair<std::size_t, std::size_t>> debits_;
+        std::vector<Debit> debits_;
         uint64_t epoch_ = 0;
         bool backed_ = false;
     };
@@ -105,7 +116,7 @@ class Ledger {
                 std::optional<Resource> target = {});
     void release_opaque(const Action& fence, const Probe& observe, const Action& release,
                         std::optional<Resource> target = {});
-    void verify() const;
+    void verify(std::span<const Resource> resources = {}) const;
     void fail_cleanup(const char* operation) noexcept;
 
     std::shared_ptr<State> state() const noexcept { return shared_; }

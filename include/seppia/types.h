@@ -34,14 +34,26 @@ struct HostMemInfo {
 static_assert(std::is_trivially_copyable_v<HostMemInfo>);
 
 constexpr std::size_t default_host_pin_limit_bytes(std::size_t total_bytes,
-                                                   bool is_windows) noexcept {
+                                                   bool is_wddm_host) noexcept {
     if (total_bytes == 0) return 0;
     constexpr std::size_t k_os_reserve_bytes = std::size_t{4} << 30;
+    if (is_wddm_host) {
+        constexpr std::size_t k_wddm_pool_min_total_bytes = std::size_t{8} << 30;
+        if (total_bytes >= k_wddm_pool_min_total_bytes) {
+            const std::size_t pool_reserve =
+                std::clamp(total_bytes / 16, std::size_t{1} << 30, std::size_t{2} << 30);
+            const std::size_t half = total_bytes / 2;
+            return half > pool_reserve ? half - pool_reserve : std::size_t{0};
+        }
+        const std::size_t frac_bytes = total_bytes / 2;
+        return total_bytes > k_os_reserve_bytes
+                   ? std::min(frac_bytes, total_bytes - k_os_reserve_bytes)
+                   : frac_bytes;
+    }
     const std::size_t frac_bytes =
-        is_windows ? (total_bytes / 2)
-                   : (total_bytes > k_os_reserve_bytes
-                          ? ((total_bytes / 4) * 3 + ((total_bytes % 4) * 3) / 4)
-                          : (total_bytes / 2));
+        total_bytes > k_os_reserve_bytes
+            ? ((total_bytes / 4) * 3 + ((total_bytes % 4) * 3) / 4)
+            : (total_bytes / 2);
     return total_bytes > k_os_reserve_bytes ? std::min(frac_bytes, total_bytes - k_os_reserve_bytes)
                                             : frac_bytes;
 }

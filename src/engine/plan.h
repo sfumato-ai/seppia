@@ -70,3 +70,11 @@ std::vector<int32_t> resume_penalties(std::span<const int32_t> prompt_ids,
                                       int repeat_last_n);
 
 }  // namespace seppia::plan
+
+namespace seppia::engine {
+
+std::size_t compute_steady_vram_floor(
+    bool is_wddm, std::size_t vram_bytes,
+    std::optional<std::size_t> explicit_reserve_bytes = std::nullopt) noexcept;
+
+}  // namespace seppia::engine

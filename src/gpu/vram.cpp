@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -43,13 +44,17 @@ DeviceSnapshot snapshot_device(int device_id, int primary_device_id, bool is_bla
         snap.has_nvml_free = true;
         snap.nvml_free_bytes = std::min(*free, snap.total_vram_bytes);
     }
-    int integrated = 0;
-    CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device_id));
-    snap.is_unified_memory = integrated != 0;
+    snap.is_unified_memory = snap.facts.is_unified_memory;
+    snap.is_wddm = snap.facts.is_wddm;
     if (os::k_is_windows) {
-        int tcc = 0;
-        CUDA_CHECK(cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, device_id));
-        snap.is_wddm = tcc == 0;
+        cudaDeviceProp prop{};
+        CUDA_CHECK(cudaGetDeviceProperties(&prop, device_id));
+        if (os::k_is_windows && prop.luidDeviceNodeMask != 0) {
+            static_assert(sizeof(prop.luid) == sizeof(snap.luid));
+            std::memcpy(snap.luid.data(), prop.luid, sizeof(snap.luid));
+            snap.luid_node_mask = static_cast<uint32_t>(prop.luidDeviceNodeMask);
+            snap.has_luid = true;
+        }
     }
     if (device_id != primary_device_id && primary_device_id >= 0 && primary_device_id < count) {
         int can_access = 0;

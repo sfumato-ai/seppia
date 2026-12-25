@@ -136,6 +136,13 @@ void transfer_vmm(std::span<Heap* const> heaps, std::span<const VmmTarget> targe
     }
     const auto cached = pool.size();
     std::size_t bound = 0;
+    std::vector<int> synced_devices;
+    auto record_wddm_device = [&](int dev) {
+        if (!detail::is_wddm_device(dev)) return;
+        if (std::ranges::find(synced_devices, dev) == synced_devices.end()) {
+            synced_devices.push_back(dev);
+        }
+    };
     try {
         for (std::size_t i = 0; i < n; ++i) {
             if (!targets[i].donated) continue;
@@ -154,8 +161,10 @@ void transfer_vmm(std::span<Heap* const> heaps, std::span<const VmmTarget> targe
             for (std::size_t j = 0; j < t.borrowed.size(); ++j) {
                 stage[j] = std::move(pool.at(t.borrowed[j]));
             }
-            heaps[bound]->attach_tail_chunks(stage);
+            heaps[bound]->attach_tail_chunks(stage, false);
+            record_wddm_device(heaps[bound]->device());
         }
+        for (int dev : synced_devices) detail::sync_wddm_device(dev);
         for (std::size_t i = 0; i < n; ++i) {
             if (heaps[i] && !heaps[i]->is_fallback() && heaps[i]->mapped_bytes() != targets[i].bytes) {
                 throw std::logic_error("VMM transfer extent mismatch");
@@ -163,6 +172,7 @@ void transfer_vmm(std::span<Heap* const> heaps, std::span<const VmmTarget> targe
         }
     } catch (...) {
         try {
+            synced_devices.clear();
             for (std::size_t i = 0; i < n; ++i) {
                 auto& stage = chunks[i];
                 if (i < bound && heaps[i] && !heaps[i]->is_fallback() &&
@@ -184,12 +194,14 @@ void transfer_vmm(std::span<Heap* const> heaps, std::span<const VmmTarget> targe
                     for (std::size_t j = 0; j < targets[i].donated; ++j) {
                         chunks[i].push_back(std::move(pool.at(cursor++)));
                     }
-                    heaps[i]->attach_tail_chunks(std::move(chunks[i]));
+                    heaps[i]->attach_tail_chunks(std::move(chunks[i]), false);
+                    record_wddm_device(heaps[i]->device());
                 }
                 if (heaps[i]->mapped_bytes() != before[i]) {
                     throw std::logic_error("VMM transfer rollback failed");
                 }
             }
+            for (int dev : synced_devices) detail::sync_wddm_device(dev);
             pool.resize(cached);
         } catch (const admission::Exhausted&) {
             throw std::logic_error("could not restore VMM donor backing");
@@ -271,7 +283,7 @@ std::size_t grow_vmm_plane(Heap& heap, std::size_t total_bytes, std::size_t floo
     const std::size_t gran = heap.granularity_bytes();
     const std::size_t aligned_total = math::align_up(total_bytes, gran);
     if (!is_elastic || floor_bytes >= aligned_total) {
-        heap.grow(aligned_total, aligned_total);
+        heap.grow(aligned_total, aligned_total, false);
         return gran;
     }
     const std::size_t want_tail =
@@ -283,10 +295,10 @@ std::size_t grow_vmm_plane(Heap& heap, std::size_t total_bytes, std::size_t floo
     const std::size_t prev_mapped = heap.mapped_bytes();
     try {
         if (floor_handle_bytes > 0) {
-            heap.grow(floor_handle_bytes, floor_handle_bytes);
+            heap.grow(floor_handle_bytes, floor_handle_bytes, false);
         }
         if (aligned_total > heap.mapped_bytes()) {
-            heap.grow(aligned_total, tail_chunk);
+            heap.grow(aligned_total, tail_chunk, true);
         }
     } catch (...) {
         if (heap.mapped_bytes() > prev_mapped) {

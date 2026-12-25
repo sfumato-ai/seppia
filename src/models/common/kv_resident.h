@@ -13,7 +13,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <span>
+#include <string>
+#include <variant>
 #include <vector>
 
 namespace seppia::model {
@@ -56,6 +60,7 @@ class KvResident {
     void release() noexcept;
 
     bool is_active() const noexcept { return active_; }
+    bool uses_pinned_slabs() const noexcept;
     int max_pages() const noexcept { return max_pages_; }
     const int32_t* res_table(int layer) const;
 
@@ -146,7 +151,7 @@ class KvResident {
     std::size_t headroom_bytes_ = 0;
     Stream bound_compute_stream_ = nullptr;
 
-    std::vector<cuda::MappedHost> slabs_;
+    std::vector<std::variant<cuda::MappedHost, cuda::PinnedHost>> slabs_;
     KvResidentMirrorCore mirror_{};
 
     cuda::PinnedHost d_chunks_stage_;
@@ -182,3 +187,19 @@ class KvResident {
 };
 
 }  // namespace seppia::model
+
+namespace seppia::models::detail {
+
+using KvSlabStorage = std::variant<cuda::MappedHost, cuda::PinnedHost>;
+using WslPinSlabFn =
+    std::function<std::optional<cuda::PinnedHost>(std::size_t, std::size_t, std::string*)>;
+
+std::optional<cuda::PinnedHost> default_try_pin_silent(std::size_t bytes,
+                                                       std::size_t headroom_bytes,
+                                                       std::string* error_out);
+
+model::KvResidentSlab alloc_wsl_kv_slab(std::size_t bytes, std::size_t headroom_bytes,
+                                        std::vector<KvSlabStorage>& slabs,
+                                        WslPinSlabFn pin_fn = default_try_pin_silent);
+
+}  // namespace seppia::models::detail
