@@ -116,34 +116,12 @@ jobs:
             sleep 15
           done
           command -v g++-13 >/dev/null
-          curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-linux-x86_64.tar.xz -o /tmp/ccache.tar.xz
-          tar -xf /tmp/ccache.tar.xz -C /tmp
-          sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
-          rm -rf /tmp/ccache.tar.xz /tmp/ccache-4.10.2-linux-x86_64
-          ccache --version
           "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" --version
           echo "/usr/local/cuda-${{ matrix.cuda_ver }}/bin" >> "$GITHUB_PATH"
           echo "CC=gcc-13" >> "$GITHUB_ENV"
           echo "CXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDACXX=/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" >> "$GITHUB_ENV"
-          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
-          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
-          echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
-          echo "CCACHE_COMPRESSION=true" >> "$GITHUB_ENV"
-          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime,locale" >> "$GITHUB_ENV"
-
-      - name: Restore ccache (Linux)
-        if: runner.os == 'Linux'
-        id: ccache-restore
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/ccache
-          key: release-v2-linux-${{ matrix.cuda_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
-          restore-keys: |
-            release-v2-linux-${{ matrix.cuda_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-
-            release-v2-linux-${{ matrix.cuda_tag }}-
-            cuda-compile-v2-linux-${{ matrix.cuda_tag }}-sm120-
 
       - name: Install Windows CUDA ${{ matrix.cuda_ver }} Toolkit
         if: runner.os == 'Windows'
@@ -169,23 +147,42 @@ jobs:
             "$dllDir" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           }
 
-      - name: Setup sccache (Windows)
-        if: runner.os == 'Windows'
+      - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
         with:
           version: "v0.22.0"
           disable_annotations: "true"
 
-      - name: Configure sccache environment (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
+      - name: Configure sccache (Cloudflare R2 with local fallback)
+        shell: bash
+        env:
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
-          $ErrorActionPreference = "Stop"
+          set -euo pipefail
           sccache --version
-          "SCCACHE_DIR=$env:RUNNER_TEMP\sccache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "SCCACHE_CACHE_SIZE=6G" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "SCCACHE_IDLE_TIMEOUT=0" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "SCCACHE_GHA_ENABLED=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            PREFIX="cuda-linux-${{ matrix.cuda_tag }}"
+          else
+            PREFIX="cuda-win-${{ matrix.cuda_tag }}"
+          fi
+          if [[ -n "${R2_BUCKET}" && -n "${R2_ENDPOINT}" && -n "${R2_ACCESS_KEY_ID}" && -n "${R2_SECRET_ACCESS_KEY}" ]]; then
+            echo "SCCACHE_BUCKET=${R2_BUCKET}" >> "$GITHUB_ENV"
+            echo "SCCACHE_ENDPOINT=${R2_ENDPOINT}" >> "$GITHUB_ENV"
+            echo "SCCACHE_REGION=auto" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_KEY_PREFIX=${PREFIX}" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_USE_SSL=true" >> "$GITHUB_ENV"
+            echo "AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}" >> "$GITHUB_ENV"
+            echo "AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}" >> "$GITHUB_ENV"
+            echo "sccache remote storage: Cloudflare R2 (${R2_BUCKET}/${PREFIX})"
+          else
+            echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache" >> "$GITHUB_ENV"
+            echo "SCCACHE_CACHE_SIZE=6G" >> "$GITHUB_ENV"
+          fi
 
       - name: Setup MSVC 2022 environment
         if: runner.os == 'Windows'
@@ -193,67 +190,21 @@ jobs:
         with:
           arch: x64
 
-      - name: Restore sccache (Windows)
-        if: runner.os == 'Windows'
-        id: sccache-restore
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}\sccache
-          key: release-v2-win-${{ matrix.cuda_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
-          restore-keys: |
-            release-v2-win-${{ matrix.cuda_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-
-            release-v2-win-${{ matrix.cuda_tag }}-
-
-      - name: Seed Windows sccache from main sm120 cache on cold tag
-        if: ${{ runner.os == 'Windows' && steps.sccache-restore.outputs.cache-matched-key == '' }}
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}\sccache
-          key: release-v2-seed-sm120-${{ matrix.cuda_tag }}-${{ github.sha }}
-          restore-keys: |
-            cuda-compile-v3-win-cu128-sm120-
-
-      - name: Seed Windows cu128 sccache from main sm89 cache on cold tag
-        if: ${{ runner.os == 'Windows' && matrix.cuda_tag == 'cu128' && steps.sccache-restore.outputs.cache-matched-key == '' }}
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}\sccache-seed-sm89
-          key: release-v2-seed-sm89-${{ matrix.cuda_tag }}-${{ github.sha }}
-          restore-keys: |
-            cuda-compile-v3-win-cu128-sm89-
-
-      - name: Merge Windows sm89 seed into sccache
-        if: ${{ runner.os == 'Windows' && matrix.cuda_tag == 'cu128' && steps.sccache-restore.outputs.cache-matched-key == '' }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $src = "$env:RUNNER_TEMP\sccache-seed-sm89"
-          $dst = "$env:RUNNER_TEMP\sccache"
-          if (Test-Path $src) {
-            New-Item -ItemType Directory -Force -Path $dst | Out-Null
-            robocopy $src $dst /E /XC /XN /XO /NFL /NDL /NJH /NJS /NP | Out-Null
-            if ($LASTEXITCODE -gt 7) { throw "robocopy failed with exit code $LASTEXITCODE" }
-            $global:LASTEXITCODE = 0
-            Remove-Item -Recurse -Force $src
-          }
-
       - name: Configure CMake (fatbin sm_86;sm_89;sm_120)
         shell: bash
         run: |
           set -euo pipefail
+          sccache --zero-stats || true
           EXTRA_FLAGS=()
           if [[ "${RUNNER_OS}" == "Linux" ]]; then
-            ccache -z
-            ccache --max-size=6G
             EXTRA_FLAGS+=(
-              -DCMAKE_C_COMPILER_LAUNCHER=ccache
-              -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-              -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+              -DCMAKE_C_COMPILER_LAUNCHER=sccache
+              -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+              -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache
               -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
               -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
             )
           else
-            sccache --zero-stats || true
             EXTRA_FLAGS+=(
               -DCMAKE_C_COMPILER=cl
               -DCMAKE_CXX_COMPILER=cl
@@ -278,33 +229,12 @@ jobs:
           set -euo pipefail
           cmake --build build --target seppia test_dispatch_matrix --parallel 3
 
-      - name: Show ccache stats (Linux)
-        if: ${{ runner.os == 'Linux' && !cancelled() }}
-        shell: bash
-        run: ccache -s || true
-
-      - name: Show sccache stats & stop server (Windows)
-        if: ${{ runner.os == 'Windows' && !cancelled() }}
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           sccache --show-stats || true
           sccache --stop-server || true
-
-      - name: Save ccache (Linux)
-        if: ${{ runner.os == 'Linux' && !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) }}
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/ccache
-          key: release-v2-linux-${{ matrix.cuda_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
-
-      - name: Save sccache (Windows)
-        if: ${{ runner.os == 'Windows' && !cancelled() && steps.sccache-restore.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) }}
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}\sccache
-          key: release-v2-win-${{ matrix.cuda_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
 
       - name: Static SASS register spill audit (${{ matrix.cuda_tag }})
         if: runner.os == 'Linux'

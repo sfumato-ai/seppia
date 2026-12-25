@@ -29,8 +29,10 @@ jobs:
         include:
           - runner: ubuntu-24.04
             os_label: linux-x86_64
+            cache_prefix: ci-cpu-linux-ubuntu24-gcc13
           - runner: windows-2022
             os_label: windows-x86_64
+            cache_prefix: ci-cpu-win-msvc2022
 
     steps:
       - name: Configure Windows Defender exclusions and D-drive temp
@@ -60,7 +62,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Linux C++20 toolchain (g++-13, Ninja, ccache, libsqlite3)
+      - name: Install Linux C++20 toolchain (g++-13, Ninja, libsqlite3)
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -68,7 +70,7 @@ jobs:
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && \
               sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-                g++-13 gcc-13 ninja-build ccache libsqlite3-0 && break
+                g++-13 gcc-13 ninja-build libsqlite3-0 && break
             if [[ "${attempt}" -eq 5 ]]; then
               echo "apt failed after 5 attempts" >&2
               exit 1
@@ -80,51 +82,39 @@ jobs:
           echo "CC=gcc-13" >> "$GITHUB_ENV"
           echo "CXX=g++-13" >> "$GITHUB_ENV"
           echo "CMAKE_GENERATOR=Ninja" >> "$GITHUB_ENV"
-          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
-          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
-          echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
-          echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
-          echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
-          echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
-          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime,locale" >> "$GITHUB_ENV"
 
-      - name: Restore Linux CPU ccache
-        id: ccache-restore
-        if: runner.os == 'Linux'
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/ccache
-          key: ccache-v2-cpu-linux-ubuntu24-gcc13-${{ github.sha }}
-          restore-keys: |
-            ccache-v2-cpu-linux-ubuntu24-gcc13-
-
-      - name: Setup Windows sccache
-        if: runner.os == 'Windows'
+      - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
         with:
           version: "v0.22.0"
           disable_annotations: "true"
 
-      - name: Configure Windows sccache environment
-        if: runner.os == 'Windows'
-        shell: pwsh
+      - name: Configure sccache (Cloudflare R2 with local fallback)
+        shell: bash
+        env:
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
-          $ErrorActionPreference = "Stop"
+          set -euo pipefail
           sccache --version
-          "SCCACHE_DIR=$env:RUNNER_TEMP\sccache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "SCCACHE_CACHE_SIZE=1G" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "SCCACHE_IDLE_TIMEOUT=0" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "SCCACHE_GHA_ENABLED=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Restore Windows CPU sccache
-        id: sccache-restore
-        if: runner.os == 'Windows'
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}\sccache
-          key: sccache-v2-cpu-win-msvc2022-${{ github.sha }}
-          restore-keys: |
-            sccache-v2-cpu-win-msvc2022-
+          echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+          if [[ -n "${R2_BUCKET}" && -n "${R2_ENDPOINT}" && -n "${R2_ACCESS_KEY_ID}" && -n "${R2_SECRET_ACCESS_KEY}" ]]; then
+            echo "SCCACHE_BUCKET=${R2_BUCKET}" >> "$GITHUB_ENV"
+            echo "SCCACHE_ENDPOINT=${R2_ENDPOINT}" >> "$GITHUB_ENV"
+            echo "SCCACHE_REGION=auto" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_KEY_PREFIX=${{ matrix.cache_prefix }}" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_USE_SSL=true" >> "$GITHUB_ENV"
+            echo "AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}" >> "$GITHUB_ENV"
+            echo "AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}" >> "$GITHUB_ENV"
+            echo "sccache remote storage: Cloudflare R2 (${R2_BUCKET}/${{ matrix.cache_prefix }})"
+          else
+            echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache" >> "$GITHUB_ENV"
+            echo "SCCACHE_CACHE_SIZE=2G" >> "$GITHUB_ENV"
+            echo "sccache remote storage: disabled (fork PR or missing secrets), using local cache"
+          fi
 
       - name: Setup MSVC 2022 environment
         if: runner.os == 'Windows'
@@ -144,46 +134,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          sccache --zero-stats || true
           if [[ "${RUNNER_OS}" == "Linux" ]]; then
             cmake --preset cpu-tests \
               -DSEPPIA_WARNINGS_AS_ERRORS=ON \
-              -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-              -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-            ccache -z
-            cmake --build --preset cpu-tests --parallel
-            ccache -s
+              -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+              -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           else
-            sccache --zero-stats || true
             cmake --preset cpu-tests \
               -DSEPPIA_WARNINGS_AS_ERRORS=ON \
               -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded \
               -DCMAKE_C_COMPILER_LAUNCHER=sccache \
               -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
-            cmake --build --preset cpu-tests --parallel
           fi
+          cmake --build --preset cpu-tests --parallel
 
-      - name: Save Linux CPU ccache
-        if: ${{ runner.os == 'Linux' && !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) }}
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/ccache
-          key: ccache-v2-cpu-linux-ubuntu24-gcc13-${{ github.sha }}
-
-      - name: Show Windows sccache stats & stop server
-        if: ${{ runner.os == 'Windows' && !cancelled() }}
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           sccache --show-stats || true
           sccache --stop-server || true
-
-      - name: Save Windows CPU sccache
-        if: ${{ runner.os == 'Windows' && !cancelled() && steps.sccache-restore.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) }}
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}\sccache
-          key: sccache-v2-cpu-win-msvc2022-${{ github.sha }}
 
       - name: Run CPU tests (zero skips allowed)
         shell: bash
@@ -207,14 +178,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Linux C++20 toolchain (clang-18, Ninja, ccache, libsqlite3)
+      - name: Install Linux C++20 toolchain (clang-18, Ninja, libsqlite3)
         shell: bash
         run: |
           set -euo pipefail
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && \
               sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-                clang-18 libstdc++-14-dev ninja-build ccache libsqlite3-0 && break
+                clang-18 libstdc++-14-dev ninja-build libsqlite3-0 && break
             if [[ "${attempt}" -eq 5 ]]; then
               echo "apt failed after 5 attempts" >&2
               exit 1
@@ -225,42 +196,56 @@ jobs:
           clang++-18 --version
           echo "CC=clang-18" >> "$GITHUB_ENV"
           echo "CXX=clang++-18" >> "$GITHUB_ENV"
-          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
-          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
-          echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
-          echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
-          echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
-          echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
-          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime,locale" >> "$GITHUB_ENV"
 
-      - name: Restore Linux ASan ccache
-        id: ccache-restore
-        uses: actions/cache/restore@v4
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
         with:
-          path: ${{ runner.temp }}/ccache
-          key: ccache-v2-asan-linux-ubuntu24-clang18-${{ github.sha }}
-          restore-keys: |
-            ccache-v2-asan-linux-ubuntu24-clang18-
+          version: "v0.22.0"
+          disable_annotations: "true"
+
+      - name: Configure sccache (Cloudflare R2 with local fallback)
+        shell: bash
+        env:
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          sccache --version
+          echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+          if [[ -n "${R2_BUCKET}" && -n "${R2_ENDPOINT}" && -n "${R2_ACCESS_KEY_ID}" && -n "${R2_SECRET_ACCESS_KEY}" ]]; then
+            echo "SCCACHE_BUCKET=${R2_BUCKET}" >> "$GITHUB_ENV"
+            echo "SCCACHE_ENDPOINT=${R2_ENDPOINT}" >> "$GITHUB_ENV"
+            echo "SCCACHE_REGION=auto" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_KEY_PREFIX=ci-asan-linux-ubuntu24-clang18" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_USE_SSL=true" >> "$GITHUB_ENV"
+            echo "AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}" >> "$GITHUB_ENV"
+            echo "AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}" >> "$GITHUB_ENV"
+            echo "sccache remote storage: Cloudflare R2 (${R2_BUCKET}/ci-asan-linux-ubuntu24-clang18)"
+          else
+            echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache" >> "$GITHUB_ENV"
+            echo "SCCACHE_CACHE_SIZE=2G" >> "$GITHUB_ENV"
+          fi
 
       - name: Configure and build CPU ASan + UBSan + LSan (-DSEPPIA_WARNINGS_AS_ERRORS=ON)
         shell: bash
         run: |
           set -euo pipefail
+          sccache --zero-stats || true
           cmake --preset cpu-asan \
             -DSEPPIA_WARNINGS_AS_ERRORS=ON \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          ccache -z
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           cmake --build --preset cpu-asan --parallel
-          ccache -s
 
-      - name: Save Linux ASan ccache
-        if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) }}
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/ccache
-          key: ccache-v2-asan-linux-ubuntu24-clang18-${{ github.sha }}
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
 
       - name: Run ALL CPU tests under ASan + LSan + UBSan (zero skips allowed)
         shell: bash
@@ -280,14 +265,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Linux C++20 toolchain (g++-13, Ninja, ccache, libsqlite3)
+      - name: Install Linux C++20 toolchain (g++-13, Ninja, libsqlite3)
         shell: bash
         run: |
           set -euo pipefail
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && \
               sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-                g++-13 gcc-13 ninja-build ccache libsqlite3-0 && break
+                g++-13 gcc-13 ninja-build libsqlite3-0 && break
             if [[ "${attempt}" -eq 5 ]]; then
               echo "apt failed after 5 attempts" >&2
               exit 1
@@ -298,42 +283,56 @@ jobs:
           command -v g++-13 >/dev/null
           echo "CC=gcc-13" >> "$GITHUB_ENV"
           echo "CXX=g++-13" >> "$GITHUB_ENV"
-          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
-          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
-          echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
-          echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
-          echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
-          echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
-          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime,locale" >> "$GITHUB_ENV"
 
-      - name: Restore Linux TSan ccache
-        id: ccache-restore
-        uses: actions/cache/restore@v4
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
         with:
-          path: ${{ runner.temp }}/ccache
-          key: ccache-v2-tsan-linux-ubuntu24-gcc13-${{ github.sha }}
-          restore-keys: |
-            ccache-v2-tsan-linux-ubuntu24-gcc13-
+          version: "v0.22.0"
+          disable_annotations: "true"
+
+      - name: Configure sccache (Cloudflare R2 with local fallback)
+        shell: bash
+        env:
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          sccache --version
+          echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+          if [[ -n "${R2_BUCKET}" && -n "${R2_ENDPOINT}" && -n "${R2_ACCESS_KEY_ID}" && -n "${R2_SECRET_ACCESS_KEY}" ]]; then
+            echo "SCCACHE_BUCKET=${R2_BUCKET}" >> "$GITHUB_ENV"
+            echo "SCCACHE_ENDPOINT=${R2_ENDPOINT}" >> "$GITHUB_ENV"
+            echo "SCCACHE_REGION=auto" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_KEY_PREFIX=ci-tsan-linux-ubuntu24-gcc13" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_USE_SSL=true" >> "$GITHUB_ENV"
+            echo "AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}" >> "$GITHUB_ENV"
+            echo "AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}" >> "$GITHUB_ENV"
+            echo "sccache remote storage: Cloudflare R2 (${R2_BUCKET}/ci-tsan-linux-ubuntu24-gcc13)"
+          else
+            echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache" >> "$GITHUB_ENV"
+            echo "SCCACHE_CACHE_SIZE=2G" >> "$GITHUB_ENV"
+          fi
 
       - name: Configure and build CPU TSan (-DSEPPIA_WARNINGS_AS_ERRORS=ON)
         shell: bash
         run: |
           set -euo pipefail
+          sccache --zero-stats || true
           cmake --preset cpu-tsan \
             -DSEPPIA_WARNINGS_AS_ERRORS=ON \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          ccache -z
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           cmake --build --preset cpu-tsan --parallel
-          ccache -s
 
-      - name: Save Linux TSan ccache
-        if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) }}
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/ccache
-          key: ccache-v2-tsan-linux-ubuntu24-gcc13-${{ github.sha }}
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
 
       - name: Run CPU tests under TSan (zero skips + 5x all-MT stress)
         shell: bash
