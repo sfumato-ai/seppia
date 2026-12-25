@@ -65,6 +65,8 @@ CASES = (
     Case("ctest-missing-sfast-bad", "ctest_missing_sfast_bad", ("--strict",), 1, ("ctest_missing_sanitizer_fast",)),
     Case("l0-fast-skips-budget-bad", "l0_fast_skips_budget_bad", ("--strict",), 1, ("l0_fast_skips_budget_oom",)),
     Case("l0-fast-budget-ok", "l0_fast_budget_ok", ("--strict",), 0, ("4_tests_build_docs",)),
+    Case("java-slop-name-bad", "java_slop_name_bad", ("--strict",), 1, ("java_slop_name",)),
+    Case("java-slop-name-ok", "java_slop_name_ok", ("--include-tests", "--strict"), 0, ("3_core_engine_cli", "0 /   3 dirty files")),
 )
 
 
@@ -359,6 +361,112 @@ def make_repo(root: Path, layout: str) -> Path:
         (root / "CMakeLists.txt").write_text(
             "seppia_add_test(l0 t_ok tests/l0/t_ok.cpp)\n"
             'set_tests_properties(t_ok PROPERTIES LABELS "l0;sanitizer_fast")\n',
+            encoding="utf-8",
+        )
+        return root
+    if layout == "java_slop_name_bad":
+        (root / "src" / "core").mkdir(parents=True, exist_ok=True)
+        (root / "include" / "seppia").mkdir(parents=True, exist_ok=True)
+        (root / "include" / "seppia" / "bad_api.h").write_text(
+            "#pragma once\n"
+            "namespace seppia {\n"
+            "struct PublicManager { int x = 0; };\n"
+            "}  // namespace seppia\n",
+            encoding="utf-8",
+        )
+        (root / "src" / "core" / "slop.cpp").write_text(
+            "namespace seppia {\n"
+            "class CacheManager { int a = 0; };\n"
+            "struct VmmController { int a = 0; };\n"
+            "struct ArgCoercer { int a = 0; };\n"
+            "enum class EvictPolicy { lru, fifo };\n"
+            "struct SpecPolicyConfig { int a = 0; };\n"
+            "struct TileBase { int a = 0; };\n"
+            "struct alignas(16) LayerDesc { int a = 0; };\n"
+            "struct StateMachine { int a = 0; };\n"
+            "using ModelFactory = int (*)();\n"
+            "class ChatService { int a = 0; };\n"
+            "struct WeightProvider { int a = 0; };\n"
+            "class Outer {\n"
+            "  public:\n"
+            "    class [[nodiscard]] Lease { int a = 0; };\n"
+            "};\n"
+            "struct PersistRegistry { int a = 0; };\n"
+            "struct StreamHandler { int a = 0; };\n"
+            "enum NormStrategy { a, b };\n"
+            "struct HudTracker { int a = 0; };\n"
+            "struct SseSubscriber { int a = 0; };\n"
+            "struct CacheBank { int a = 0; };\n"
+            "struct CacheBankSnapshot { int a = 0; };\n"
+            "struct ConvBanks { int a = 0; };\n"
+            "struct DiskTx { int a = 0; };\n"
+            "class GrammarEngine { int a = 0; };\n"
+            "template <typename T>\n"
+            "using CallbackHandler = void (*)(T);\n"
+            "}  // namespace seppia\n",
+            encoding="utf-8",
+        )
+        (root / "CMakeLists.txt").write_text("add_library(core STATIC src/core/slop.cpp)\n", encoding="utf-8")
+        return root
+    if layout == "java_slop_name_ok":
+        (root / "src" / "core").mkdir(parents=True, exist_ok=True)
+        (root / "include" / "seppia").mkdir(parents=True, exist_ok=True)
+        (root / "tests" / "cpu").mkdir(parents=True, exist_ok=True)
+        (root / "include" / "seppia" / "api.h").write_text(
+            "#pragma once\n"
+            "namespace seppia {\n"
+            "class Engine { int a = 0; };\n"
+            "class LiveEngine { int a = 0; };\n"
+            "class FakeEngine { int a = 0; };\n"
+            "struct Policy { int a = 0; };\n"
+            "enum class ResizePolicy { grow, shrink };\n"
+            "}  // namespace seppia\n",
+            encoding="utf-8",
+        )
+        (root / "src" / "core" / "clean.h").write_text(
+            "#pragma once\n"
+            "struct ExternalManager;\n"
+            "class ThirdPartyEngine;\n"
+            "namespace seppia {\n"
+            "enum class EffortMode { low, high };\n"
+            "struct LaunchConfig { int a = 0; };\n"
+            "struct alignas(16) CommitLayerArgs { int a = 0; };\n"
+            "struct ExpertPlaneSpec { int a = 0; };\n"
+            "struct VisionLayerOffsets { int a = 0; };\n"
+            "struct SseStreamOps { void (*fn)() = nullptr; };\n"
+            "using ModelLoaderFn = int (*)();\n"
+            "class [[nodiscard]] ModelPin {\n"
+            "    friend class ExternalController;\n"
+            "    int a = 0;\n"
+            "};\n"
+            "struct MoeCache { int a = 0; };\n"
+            "struct SpecGate { int a = 0; };\n"
+            "struct GrammarCache { int a = 0; };\n"
+            "struct ChatDispatcher {\n"
+            "    struct Impl;\n"
+            "};\n"
+            "}  // namespace seppia\n",
+            encoding="utf-8",
+        )
+        (root / "src" / "core" / "clean.cpp").write_text(
+            '#include "core/clean.h"\n'
+            "namespace seppia {\n"
+            "struct ChatDispatcher::Impl { int x = 0; };\n"
+            "int use_names() {\n"
+            '    const char* s = "class FakeManager {}; struct BadPolicy {};";\n'
+            "    return s[0] != 0 ? 1 : 0;\n"
+            "}\n"
+            "}  // namespace seppia\n",
+            encoding="utf-8",
+        )
+        (root / "tests" / "cpu" / "t_ok.cpp").write_text(
+            "struct TestHandler { int a = 0; };\n"
+            "class MockManager { int a = 0; };\n",
+            encoding="utf-8",
+        )
+        (root / "CMakeLists.txt").write_text(
+            "add_library(core STATIC src/core/clean.cpp)\n"
+            "seppia_add_test(cpu t_ok tests/cpu/t_ok.cpp)\n",
             encoding="utf-8",
         )
         return root
@@ -930,6 +1038,114 @@ def _run_dead_wiring_tests(base: Path) -> tuple[int, int]:
         set(),
     )
 
+    checks += 1
+    ren_repo = base / "dw-renamed-file-and-class"
+    ren_base_files = _base_cpp_repo()
+    ren_base_files["CMakeLists.txt"] = "add_library(core STATIC src/core/calc.cpp src/core/main.cpp src/core/old_tier.cpp)\n"
+    ren_base_files["src/core/old_tier.h"] = (
+        "#pragma once\n\n"
+        "namespace seppia {\n\n"
+        "class OldTier {\n"
+        "  public:\n"
+        "    int pre_dead(int x) const;\n"
+        "    int live_fn(int x) const;\n"
+        "    int scale_a = 1;\n"
+        "    int scale_b = 2;\n"
+        "    int scale_c = 3;\n"
+        "};\n\n"
+        "}  // namespace seppia\n"
+    )
+    ren_base_files["src/core/old_tier.cpp"] = (
+        '#include "core/old_tier.h"\n\n'
+        "namespace seppia {\n\n"
+        "int OldTier::pre_dead(int x) const {\n"
+        "    int v = x + scale_a;\n"
+        "    v += scale_b;\n"
+        "    v += scale_c;\n"
+        "    return v;\n"
+        "}\n\n"
+        "int OldTier::live_fn(int x) const {\n"
+        "    int v = x * scale_a;\n"
+        "    v += scale_b;\n"
+        "    v += scale_c;\n"
+        "    return v;\n"
+        "}\n\n"
+        "}  // namespace seppia\n"
+    )
+    ren_base_files["src/core/main.cpp"] = (
+        '#include "core/calc.h"\n'
+        '#include "core/old_tier.h"\n\n'
+        "int main() {\n"
+        "    seppia::Calc c;\n"
+        "    seppia::OldTier t;\n"
+        "    return c.eval(seppia::add_one(t.live_fn(1)));\n"
+        "}\n"
+    )
+    ren_base_sha = _init_git_repo(ren_repo, ren_base_files)
+    _git(ren_repo, "mv", "src/core/old_tier.h", "src/core/new_tier.h")
+    _git(ren_repo, "mv", "src/core/old_tier.cpp", "src/core/new_tier.cpp")
+    _commit_files(
+        ren_repo,
+        {
+            "CMakeLists.txt": "add_library(core STATIC src/core/calc.cpp src/core/main.cpp src/core/new_tier.cpp)\n",
+            "src/core/new_tier.h": (
+                "#pragma once\n\n"
+                "namespace seppia {\n\n"
+                "class NewTier {\n"
+                "  public:\n"
+                "    int pre_dead(int x) const;\n"
+                "    int brand_new_dead(int x) const;\n"
+                "    int live_fn(int x) const;\n"
+                "    int scale_a = 1;\n"
+                "    int scale_b = 2;\n"
+                "    int scale_c = 3;\n"
+                "};\n\n"
+                "}  // namespace seppia\n"
+            ),
+            "src/core/new_tier.cpp": (
+                '#include "core/new_tier.h"\n\n'
+                "namespace seppia {\n\n"
+                "int NewTier::pre_dead(int x) const {\n"
+                "    int v = x + scale_a;\n"
+                "    v += scale_b;\n"
+                "    v += scale_c;\n"
+                "    return v;\n"
+                "}\n\n"
+                "int NewTier::brand_new_dead(int x) const { return x + 9; }\n\n"
+                "int NewTier::live_fn(int x) const {\n"
+                "    int v = x * scale_a;\n"
+                "    v += scale_b;\n"
+                "    v += scale_c;\n"
+                "    return v;\n"
+                "}\n\n"
+                "}  // namespace seppia\n"
+            ),
+            "src/core/main.cpp": (
+                '#include "core/calc.h"\n'
+                '#include "core/new_tier.h"\n\n'
+                "int main() {\n"
+                "    seppia::Calc c;\n"
+                "    seppia::NewTier t;\n"
+                "    return c.eval(seppia::add_one(t.live_fn(1)));\n"
+                "}\n"
+            ),
+        },
+        "rename-tier",
+    )
+    ren_json = base / "dw-renamed-file-and-class.json"
+    rc_ren, out_ren = run_gate(
+        ren_repo,
+        ("--include-tests", "--strict", "--check-dead-wiring", ren_base_sha, "--json", "{json}"),
+        ren_json,
+    )
+    ren_rep = json.loads(ren_json.read_text(encoding="utf-8")) if ren_json.is_file() else {}
+    ren_names = {item["qualified_name"] for item in ren_rep.get("dead_wiring", [])}
+    ok_ren = rc_ren == 1 and ren_names == {"NewTier::brand_new_dead"}
+    print(f"{'PASS' if ok_ren else 'FAIL'} dw-renamed-file-and-class: rc={rc_ren} dead={sorted(ren_names)}")
+    if not ok_ren:
+        failures += 1
+        print(f"  out={out_ren[:400]}")
+
     run_dw("clean-no-diff", _base_cpp_repo(), {}, 0, set())
 
     checks += 1
@@ -1041,6 +1257,7 @@ def main() -> int:
             ("ctest-missing-mt-count", "ctest_missing_mt_bad", "ctest_missing_mt", 6),
             ("ctest-missing-sfast-count", "ctest_missing_sfast_bad", "ctest_missing_sanitizer_fast", 1),
             ("l0-fast-skips-budget-count", "l0_fast_skips_budget_bad", "l0_fast_skips_budget_oom", 3),
+            ("java-slop-name-bad-count", "java_slop_name_bad", "java_slop_name", 24),
         ):
             checks += 1
             repo = make_repo(base / cid, layout)

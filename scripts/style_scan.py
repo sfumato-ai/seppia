@@ -130,6 +130,24 @@ SLOP_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
 SHARED_FAMILY_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
 CANONICAL_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
 
+JAVA_SLOP_NAME_RE = re.compile(
+    r"(?:Manager|Controller|Coercer|Policy|PolicyConfig|Base|Desc|Machine|"
+    r"Factory|Service|Provider|Lease|Registry|Handler|Strategy|Tracker|"
+    r"Subscriber|Bank|BankSnapshot|Banks)$|[a-z0-9]Tx$|[A-Za-z0-9]+Engine$"
+)
+JAVA_SLOP_NAME_PRECHECK_RE = re.compile(
+    r"\b[A-Za-z_]\w*(?:Manager|Controller|Coercer|Policy|PolicyConfig|Base|Desc|Machine|"
+    r"Factory|Service|Provider|Lease|Registry|Handler|Strategy|Tracker|"
+    r"Subscriber|Bank|BankSnapshot|Banks|[a-z0-9]Tx|[A-Za-z0-9]Engine)\b"
+)
+JAVA_SLOP_NAME_ALLOWLIST: frozenset[str] = frozenset({
+    "Engine",
+    "LiveEngine",
+    "FakeEngine",
+    "Policy",
+    "ResizePolicy",
+})
+
 
 def _norm_rel(rel: str, pfx: str = "") -> str:
     norm = rel.replace("\\", "/")
@@ -1099,7 +1117,7 @@ def _strip_stmt_attributes(stmt: list[tuple[str, int, int]]) -> tuple[list[tuple
                 flags.add("constructor_attr")
             i = end
             continue
-        if t in ("__launch_bounds__", "__attribute__", "__declspec", "alignas"):
+        if t in ("__launch_bounds__", "__attribute__", "__declspec", "alignas", "__align__"):
             if i + 1 < n and stmt[i + 1][0] == "(":
                 end = _skip_balanced(stmt, i + 1, "(", ")")
                 attr_toks = [x[0] for x in stmt[i:end]]
@@ -1800,12 +1818,112 @@ def _resolve_git_base(root: Path, base_ref: str) -> str:
     raise RuntimeError(f"unable to resolve git base ref '{base_ref}' in '{root}'")
 
 
+def check_java_slop_names(rel: str, text: str, pfx: str = "") -> list[dict]:
+    trimmed = _norm_rel(rel, pfx)
+    if not trimmed.startswith(("src/", "include/")):
+        return []
+    if not JAVA_SLOP_NAME_PRECHECK_RE.search(text):
+        return []
+
+    stripped = _strip_comments_and_strings(text)
+    decl_text = _mask_preprocessor_directives(stripped)
+    starts = _line_starts(text)
+    tokens: list[tuple[str, int, int]] = [(m.group(0), m.start(), m.end()) for m in _TOK_RE.finditer(decl_text)]
+
+    hits: list[dict] = []
+    std_stack: list[bool] = []
+    stmt: list[tuple[str, int, int]] = []
+    pdepth = 0
+    bdepth = 0
+
+    def record_if_slop(kind_label: str, name: str, off: int) -> None:
+        if not name or name in JAVA_SLOP_NAME_ALLOWLIST:
+            return
+        if JAVA_SLOP_NAME_RE.search(name):
+            hits.append({
+                "line": _offset_to_line(starts, off),
+                "rule": "java_slop_name",
+                "detail": (
+                    f"banned Java-enterprise type name '{name}' ({kind_label}); "
+                    f"use C++20 category postfix (Mode/Config/Args/Spec/Offsets/Ops/Fn/Pin) or bare noun"
+                ),
+            })
+
+    for tok in tokens:
+        tk = tok[0]
+        if tk == "(":
+            pdepth += 1
+            stmt.append(tok)
+            continue
+        if tk == ")":
+            pdepth = max(0, pdepth - 1)
+            stmt.append(tok)
+            continue
+        if tk == "[":
+            bdepth += 1
+            stmt.append(tok)
+            continue
+        if tk == "]":
+            bdepth = max(0, bdepth - 1)
+            stmt.append(tok)
+            continue
+
+        if pdepth == 0 and bdepth == 0:
+            if tk == ":" and len(stmt) == 1 and stmt[0][0] in ("public", "protected", "private"):
+                stmt.clear()
+                continue
+
+            in_std = std_stack[-1] if std_stack else False
+
+            if tk == ";":
+                if stmt and not in_std:
+                    clean, _ = _strip_stmt_attributes(stmt)
+                    no_tpl = _strip_leading_templates(clean)
+                    if (
+                        len(no_tpl) >= 3
+                        and no_tpl[0][0] == "using"
+                        and _is_ident(no_tpl[1][0])
+                        and no_tpl[2][0] == "="
+                    ):
+                        record_if_slop("using", no_tpl[1][0], no_tpl[1][1])
+                stmt.clear()
+                continue
+
+            if tk == "}":
+                stmt.clear()
+                if std_stack:
+                    std_stack.pop()
+                continue
+
+            if tk == "{":
+                brace_kind, brace_name = _classify_open_brace(stmt)
+                if brace_kind == "namespace":
+                    is_std = in_std or brace_name == "std" or brace_name.startswith("std::")
+                    std_stack.append(is_std)
+                else:
+                    std_stack.append(in_std)
+                    if not in_std and brace_kind in ("type", "enum") and brace_name:
+                        name_off = stmt[0][1]
+                        for st_tk, st_off, _ in stmt:
+                            if st_tk == ":":
+                                break
+                            if st_tk == brace_name:
+                                name_off = st_off
+                        record_if_slop(brace_kind, brace_name, name_off)
+                stmt.clear()
+                continue
+
+        stmt.append(tok)
+
+    return hits
+
+
 def _git_added_src_lines(
     root: Path,
     resolved_base: str,
     pfx: str,
     head_ref: str | None = None,
-) -> tuple[dict[str, set[int]], set[str]]:
+) -> tuple[dict[str, set[int]], set[str], dict[str, str]]:
     src_prefix = f"{pfx}src"
     diff_cmd = ["git", "-C", str(root), "diff", "-M", "-U0", "--no-color", "--diff-filter=AMCR", resolved_base]
     if head_ref is not None:
@@ -1817,17 +1935,22 @@ def _git_added_src_lines(
 
     added: dict[str, set[int]] = collections.defaultdict(set)
     new_files: set[str] = set()
+    old_paths: dict[str, str] = {}
     cur_file: str | None = None
     saw_dev_null = False
+    prev_old_file: str | None = None
     for line in proc.stdout.splitlines():
         if line.startswith("--- "):
             saw_dev_null = line == "--- /dev/null"
+            prev_old_file = line[6:].strip() if line.startswith("--- a/") else None
         elif line.startswith("+++ b/"):
             rel = line[6:].strip()
             if Path(rel).suffix in CPP_EXTS and "/third_party/" not in f"/{rel}":
                 cur_file = rel
                 if saw_dev_null:
                     new_files.add(rel)
+                elif prev_old_file is not None and prev_old_file != rel:
+                    old_paths[rel] = prev_old_file
             else:
                 cur_file = None
         elif cur_file is not None and line.startswith("@@ "):
@@ -1858,7 +1981,7 @@ def _git_added_src_lines(
                         added[rel].update(range(1, nlines + 1))
                         new_files.add(rel)
 
-    return dict(added), new_files
+    return dict(added), new_files, old_paths
 
 
 def _git_file_at_ref(root: Path, ref: str, rel: str) -> str | None:
@@ -1882,7 +2005,7 @@ def find_dead_wiring(
     head_ref: str | None = None,
 ) -> list[dict]:
     resolved_base = _resolve_git_base(root, base_ref)
-    added_by_file, new_files = _git_added_src_lines(root, resolved_base, pfx, head_ref=head_ref)
+    added_by_file, new_files, old_paths = _git_added_src_lines(root, resolved_base, pfx, head_ref=head_ref)
     if not added_by_file:
         return []
 
@@ -1906,17 +2029,27 @@ def find_dead_wiring(
         if not cur_decls:
             continue
         base_keys: set[tuple[str, str]] = set()
+        renamed_owner_members: set[tuple[str, str]] = set()
         if rel not in new_files:
-            base_text = _git_file_at_ref(root, resolved_base, rel)
+            base_rel = old_paths.get(rel, rel)
+            base_text = _git_file_at_ref(root, resolved_base, base_rel)
             if base_text is not None:
-                base_decls, _ = _extract_cpp_declarations(rel, base_text)
+                base_decls, _ = _extract_cpp_declarations(base_rel, base_text)
                 base_keys = {(d.kind, d.qualified_name) for d in base_decls}
+                cur_owners = {d.owner_type for d in cur_decls if d.owner_type}
+                renamed_owner_members = {
+                    (d.kind, d.name)
+                    for d in base_decls
+                    if d.owner_type and d.owner_type not in cur_owners
+                }
         for d in cur_decls:
             if d.exempt_reason is not None:
                 continue
             if d.line not in added_lines:
                 continue
             if (d.kind, d.qualified_name) in base_keys:
+                continue
+            if d.owner_type and (d.kind, d.name) in renamed_owner_members:
                 continue
             candidates.append(d)
 
@@ -2109,6 +2242,7 @@ def scan_repo(
                 four_space_files += 1
             hits = scan_cpp_file(rel, text, lines, sl, helper_defs, block_hashes, lut_hashes, body_hashes)
             hits.extend(check_src_guardrails(rel, len(lines), pfx, check_stale_allowlists=check_stale))
+            hits.extend(check_java_slop_names(rel, text, pfx))
         else:
             for idx, line in enumerate(lines, 1):
                 if Path(rel).name != "style_scan.py" and MARKER_RE.search(line):
