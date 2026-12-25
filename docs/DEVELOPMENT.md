@@ -94,7 +94,7 @@ run_block(ctx, live_blk, h);
 
 ## Build and Verification Commands (`CMakePresets.json`)
 
-Always build inside a nested `<wt>/build/<preset>` directory matching [CMakePresets.json](../CMakePresets.json) (`cpu-tests`, `cpu-asan`, `cpu-tsan`, `sm86`, `sm89`, `sm120`, `sm121`, `native`, `dev`, `release`) so cross-worktree `ccache` stays hot:
+Always build inside a nested `<wt>/build/<preset>` directory matching [CMakePresets.json](../CMakePresets.json) (`cpu-tests`, `cpu-asan`, `cpu-tsan`, `sm86`, `sm89`, `sm120`, `sm121`, `native`, `native-win`, `custom-win`, `dev`, `release`) so cross-worktree `ccache` stays hot:
 
 ```bash
 # 1. Static lint & style gates (must exit 0 with 0 violations)
@@ -115,6 +115,17 @@ cmake --build --preset dev --parallel 4
 cmake --preset native
 cmake --build --preset native --parallel 4
 cmake --install build/native --prefix ~/.local
+
+# 3c. Custom single-GPU build: same auto-detection, but an explicit CPU target
+#     instead of -march=native (SEPPIA_CPU_ARCH -> -march, SEPPIA_CPU_TUNE ->
+#     -mtune, SEPPIA_LTO_MODE=auto|off|thin|full for link-time optimization)
+cmake -B build/custom -DSEPPIA_ENABLE_LEGACY_ARCH=OFF -DSEPPIA_CPU_ARCH=x86-64-v3
+cmake --build build/custom --parallel 4
+
+# 3d. Native Windows build (MSVC/clang-cl): /arch:AVX2 host tuning, /GL + /LTCG
+#     LTO, nvidia-smi auto-detection; custom-win takes an explicit /arch value
+cmake --preset native-win
+cmake --build --preset native-win --parallel 4
 
 # 4. Test tiers: CPU-only, L0 GPU kernels/primitives, L1 full-model checks
 CUDA_VISIBLE_DEVICES="" ctest --test-dir build/dev --output-on-failure -L cpu
