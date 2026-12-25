@@ -5812,10 +5812,10 @@ void test_loop_seal_elastic_vmm_no_prompt_end_ckpt_self_evict_or_park() {
         const int need_pages = math::ceil_div(slot1_tokens + admit_headroom, 16);
         SEPPIA_TEST_CHECK(ks_mid.free_pages < need_pages);
         SEPPIA_TEST_CHECK(ks_mid.free_pages + ks_mid.active_pinned_checkpoint_pages >= need_pages);
-        SEPPIA_TEST_CHECK(!plan::can_admit(ks_mid, 16, slot1_tokens, admit_headroom));
+        SEPPIA_TEST_CHECK(!plan::can_admit(ks_mid, 16, slot1_tokens, admit_headroom, 1.0));
         KvPoolStats old_behavior_stats = ks_mid;
         old_behavior_stats.active_pinned_checkpoint_pages = 0;
-        SEPPIA_TEST_CHECK(plan::can_admit(old_behavior_stats, 16, slot1_tokens, admit_headroom));
+        SEPPIA_TEST_CHECK(plan::can_admit(old_behavior_stats, 16, slot1_tokens, admit_headroom, 1.0));
 
         std::future<GenerateStats> f2 = std::async(std::launch::async, [&] {
             req2_submitted.store(true, std::memory_order_release);
@@ -5864,8 +5864,8 @@ void test_loop_two_conversations_exceed_kv_pool_no_livelock() {
         ks.free_pages = 15;
         SEPPIA_TEST_CHECK(!plan::can_admit(ks, 16, 304, 256, 0.92, 0, 129));
         SEPPIA_TEST_CHECK(!plan::can_admit(ks, 16, 304, 256, 0.92, 75, 129));
-        SEPPIA_TEST_CHECK(plan::can_admit(ks, 16, 16, 16, 0.92, 0, 142));
-        SEPPIA_TEST_CHECK(!plan::can_admit(ks, 16, 16, 16, 0.92, 0, 143));
+        SEPPIA_TEST_CHECK(plan::can_admit(ks, 16, 16, 16, 1.0, 0, 142));
+        SEPPIA_TEST_CHECK(!plan::can_admit(ks, 16, 16, 16, 1.0, 0, 143));
 
         KvPoolStats ks_ratio{};
         ks_ratio.reserved_max_pages = 512;
@@ -9534,8 +9534,8 @@ void test_issue567_parked_gauge_all_6_exits_double_preempt_and_tsan() {
     for (const ParkedExit mode : {ParkedExit::repromote, ParkedExit::cancel_while_parked,
                                   ParkedExit::fail_admit_front, ParkedExit::fatal_device_error,
                                   ParkedExit::loop_stop}) {
-        FakeBatchRuntime runtime(make_spec(2, 8), 512);
-        runtime.init_batch_pool({2, 8, 8, 0, 0});
+        FakeBatchRuntime runtime(make_spec(2, 10), 512);
+        runtime.init_batch_pool({2, 10, 10, 0, 0});
 
         std::mutex stall_mu;
         std::condition_variable stall_cv;
@@ -9574,14 +9574,14 @@ void test_issue567_parked_gauge_all_6_exits_double_preempt_and_tsan() {
 
         std::atomic<uint8_t> cancel_a{0};
         std::atomic<uint8_t> cancel_b{0};
-        const std::vector<int32_t> pa(64, 11);
-        const std::vector<int32_t> pb(64, 22);
+        const std::vector<int32_t> pa(48, 11);
+        const std::vector<int32_t> pb(48, 22);
 
         auto fut_a = std::async(std::launch::async, [&] {
-            return loop.generate(Prompt{.ids = pa}, 24, Sampling{}, {}, sink, CancelToken{&cancel_a});
+            return loop.generate(Prompt{.ids = pa}, 48, Sampling{}, {}, sink, CancelToken{&cancel_a});
         });
         auto fut_b = std::async(std::launch::async, [&] {
-            return loop.generate(Prompt{.ids = pb}, 24, Sampling{}, {}, sink, CancelToken{&cancel_b});
+            return loop.generate(Prompt{.ids = pb}, 48, Sampling{}, {}, sink, CancelToken{&cancel_b});
         });
 
         gate.resume(2);
@@ -9650,8 +9650,8 @@ void test_issue567_parked_gauge_all_6_exits_double_preempt_and_tsan() {
     }
 
     {
-        FakeBatchRuntime runtime(make_spec(3, 8), 512);
-        runtime.init_batch_pool({3, 8, 8, 0, 0});
+        FakeBatchRuntime runtime(make_spec(3, 12), 512);
+        runtime.init_batch_pool({3, 12, 12, 0, 0});
 
         engine::Loop* loop_ptr = nullptr;
         std::atomic<int> max_parked_seen{0};
@@ -9674,13 +9674,13 @@ void test_issue567_parked_gauge_all_6_exits_double_preempt_and_tsan() {
         for (int i = 0; i < 3; ++i) {
             futs[static_cast<std::size_t>(i)] = std::async(std::launch::async, [&, i] {
                 const std::vector<int32_t> p(48, 30 + i);
-                return loop.generate(Prompt{.ids = p}, 32, Sampling{}, {}, sink);
+                return loop.generate(Prompt{.ids = p}, 64, Sampling{}, {}, sink);
             });
         }
         gate.resume(3);
         for (auto& f : futs) {
             const GenerateStats gs = f.get();
-            SEPPIA_TEST_EQ(gs.generated_tokens, 32);
+            SEPPIA_TEST_EQ(gs.generated_tokens, 64);
         }
         SEPPIA_TEST_CHECK(!saw_negative.load(std::memory_order_acquire));
         SEPPIA_TEST_CHECK(max_parked_seen.load(std::memory_order_acquire) >= 1);
@@ -9735,6 +9735,515 @@ void test_issue567_parked_gauge_all_6_exits_double_preempt_and_tsan() {
         SEPPIA_TEST_EQ(loop.stats().parked_requests, 0);
         loop.kv_pool().verify_invariants();
     }
+}
+
+void test_issue604_can_admit_incoming_ratio() {
+    KvPoolStats ks{};
+    ks.reserved_max_pages = 1000;
+    ks.mapped_pages = 1000;
+    ks.active_slots = 1;
+    ks.max_slots = 4;
+    ks.active_pages = 880;
+    ks.free_pages = 120;
+    SEPPIA_TEST_CHECK(!plan::can_admit(ks, 16, 110 * 16, 256, 0.92, 0, 0));
+    SEPPIA_TEST_CHECK(!plan::can_admit(ks, 16, 40 * 16, 256, 0.92, 0, 0));
+    SEPPIA_TEST_CHECK(plan::can_admit(ks, 16, 39 * 16, 256, 0.92, 0, 0));
+
+    KvPoolStats ks_pin{};
+    ks_pin.reserved_max_pages = 1000;
+    ks_pin.mapped_pages = 1000;
+    ks_pin.active_slots = 1;
+    ks_pin.max_slots = 4;
+    ks_pin.active_pages = 880;
+    ks_pin.cached_unpinned_pages = 80;
+    ks_pin.free_pages = 40;
+    SEPPIA_TEST_CHECK(!plan::can_admit(ks_pin, 16, 10 * 16, 256, 0.92, 0, 50));
+
+    KvPoolStats ks_ok{};
+    ks_ok.reserved_max_pages = 1000;
+    ks_ok.mapped_pages = 1000;
+    ks_ok.active_slots = 1;
+    ks_ok.max_slots = 4;
+    ks_ok.active_pages = 500;
+    ks_ok.free_pages = 500;
+    SEPPIA_TEST_CHECK(plan::can_admit(ks_ok, 16, 200 * 16, 256, 0.92, 0, 0));
+}
+
+void test_issue604_no_lookahead_zero_thrash_under_exhausted() {
+    models::BatchSpec spec{};
+    spec.branch_mode = models::BranchMode::checkpointed;
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 2;
+    spec.recommended_max_slots = 2;
+    spec.max_kv_pages = 600;
+    spec.mapped_kv_pages = 300;
+    spec.checkpoint_slots = 2;
+
+    FakeBatchRuntime runtime(spec, 8192);
+    runtime.kv_format_override = kv::Format::k8v4;
+    runtime.init_batch_pool({2, 600, 300, 2, 0});
+
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool req1_in_decode = false;
+    bool req2_queued = false;
+    std::atomic<bool> block_grow{false};
+    engine::Loop* loop_ptr = nullptr;
+
+    runtime.on_grow_kv = [&](int) {
+        if (block_grow.load(std::memory_order_acquire)) {
+            throw admission::Exhausted({}, "injected VRAM exhaustion");
+        }
+    };
+    runtime.on_step_batch = [&](const models::BatchRequest&) {
+        std::unique_lock<std::mutex> lk(gate_mu);
+        if (!req1_in_decode) {
+            req1_in_decode = true;
+            gate_cv.notify_all();
+            gate_cv.wait_for(lk, std::chrono::seconds(2), [&] { return req2_queued; });
+        }
+    };
+
+    engine::Loop loop(runtime, nullptr, nullptr,
+                      {.prefill_chunk_tokens = 512, .min_park_tokens = 256});
+    loop_ptr = &loop;
+    const auto sink = [](std::span<const int32_t>) { return true; };
+
+    std::vector<int32_t> p1(3968);
+    for (std::size_t i = 0; i < p1.size(); ++i) p1[i] = 1000 + static_cast<int32_t>(i % 700);
+    std::vector<int32_t> p2(576);
+    for (std::size_t i = 0; i < p2.size(); ++i) p2[i] = 9000 + static_cast<int32_t>(i % 700);
+
+    std::future<GenerateStats> f1 = std::async(std::launch::async, [&] {
+        return loop.generate(Prompt{.ids = p1}, 64, Sampling{.temperature = 0.0f}, {}, sink);
+    });
+    {
+        std::unique_lock<std::mutex> lk(gate_mu);
+        SEPPIA_TEST_CHECK(gate_cv.wait_for(lk, std::chrono::seconds(5),
+                                           [&] { return req1_in_decode; }));
+    }
+    block_grow.store(true, std::memory_order_release);
+
+    std::future<GenerateStats> f2 = std::async(std::launch::async, [&] {
+        return loop.generate(Prompt{.ids = p2}, 64, Sampling{.temperature = 0.0f}, {}, sink);
+    });
+    const auto q_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (loop_ptr->waiting_requests() < 1 && std::chrono::steady_clock::now() < q_deadline) {
+        std::this_thread::yield();
+    }
+    {
+        std::lock_guard<std::mutex> lk(gate_mu);
+        req2_queued = true;
+    }
+    gate_cv.notify_all();
+
+    SEPPIA_TEST_CHECK(f1.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    SEPPIA_TEST_CHECK(f2.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    const GenerateStats s1 = f1.get();
+    const GenerateStats s2 = f2.get();
+    SEPPIA_TEST_EQ(s1.finish, FinishReason::length);
+    SEPPIA_TEST_EQ(s2.finish, FinishReason::length);
+    SEPPIA_TEST_EQ(s1.generated_tokens, 64);
+    SEPPIA_TEST_EQ(s2.generated_tokens, 64);
+    SEPPIA_TEST_CHECK(loop.kv_pool().stats().preemptions <= 2u);
+    loop.kv_pool().verify_invariants();
+}
+
+void test_issue604_idle_slot0_followup_exhausted_no_silent_zero_token_ctx_limit() {
+    models::BatchSpec spec{};
+    spec.branch_mode = models::BranchMode::any_page;
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 2;
+    spec.recommended_max_slots = 2;
+    spec.max_kv_pages = 512;
+    spec.mapped_kv_pages = 256;
+    spec.checkpoint_slots = 0;
+
+    FakeBatchRuntime runtime(spec, 8192);
+    runtime.kv_format_override = kv::Format::fp8;
+    runtime.init_batch_pool({2, 512, 256, 0, 0});
+
+    std::atomic<bool> block_grow{false};
+    runtime.on_grow_kv = [&](int) {
+        if (block_grow.load(std::memory_order_acquire)) {
+            throw admission::Exhausted({}, "injected VRAM exhaustion on follow-up");
+        }
+    };
+
+    engine::Loop loop(runtime, nullptr, nullptr,
+                      {.prefill_chunk_tokens = 512, .min_park_tokens = 256});
+
+    std::vector<int32_t> p1(3840);
+    for (std::size_t i = 0; i < p1.size(); ++i) p1[i] = 2000 + static_cast<int32_t>(i % 800);
+    std::vector<int32_t> turn1_gen;
+    const GenerateStats s1 = loop.generate(
+        Prompt{.ids = p1}, 16, Sampling{.temperature = 0.0f}, {},
+        [&](std::span<const int32_t> toks) {
+            turn1_gen.insert(turn1_gen.end(), toks.begin(), toks.end());
+            return true;
+        });
+    SEPPIA_TEST_EQ(s1.finish, FinishReason::length);
+    SEPPIA_TEST_EQ(s1.generated_tokens, 16);
+    SEPPIA_TEST_EQ(loop.kv_pool().stats().mapped_pages, 256);
+
+    block_grow.store(true, std::memory_order_release);
+
+    std::vector<int32_t> p2 = p1;
+    p2.insert(p2.end(), turn1_gen.begin(), turn1_gen.end());
+    for (int i = 0; i < 512; ++i) p2.push_back(7000 + i);
+
+    bool threw = false;
+    try {
+        const GenerateStats s2 = loop.generate(
+            Prompt{.ids = p2}, 16, Sampling{.temperature = 0.0f}, {},
+            [](std::span<const int32_t>) { return true; });
+        (void)s2;
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    SEPPIA_TEST_CHECK(threw);
+    SEPPIA_TEST_CHECK(runtime.grow_kv_pages_calls.load(std::memory_order_acquire) >= 1);
+    loop.kv_pool().verify_invariants();
+
+    const std::vector<int32_t> p3(64, 42);
+    const GenerateStats s3 = loop.generate(
+        Prompt{.ids = p3}, 8, Sampling{.temperature = 0.0f}, {},
+        [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_EQ(s3.finish, FinishReason::length);
+    SEPPIA_TEST_EQ(s3.generated_tokens, 8);
+    loop.kv_pool().verify_invariants();
+}
+
+void test_issue604_hol_cancel_compaction() {
+    models::BatchSpec spec{};
+    spec.branch_mode = models::BranchMode::any_page;
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 2;
+    spec.recommended_max_slots = 2;
+    spec.max_kv_pages = 64;
+    spec.mapped_kv_pages = 64;
+    spec.checkpoint_slots = 0;
+
+    FakeBatchRuntime runtime(spec, 2048);
+    runtime.init_batch_pool({2, 64, 64, 0, 0});
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool req0_decoding = false;
+    engine::Loop loop(runtime, nullptr, nullptr,
+                      {.prefill_chunk_tokens = 256, .min_park_tokens = 256});
+
+    std::atomic<uint8_t> cancel0{0};
+    std::atomic<uint8_t> cancel1{0};
+    std::atomic<uint8_t> cancel2{0};
+
+    const std::vector<int32_t> p0(800, 11);
+    const std::vector<int32_t> p1(400, 22);
+    const std::vector<int32_t> p2(64, 33);
+
+    std::future<GenerateStats> f0 = std::async(std::launch::async, [&] {
+        return loop.generate(
+            Prompt{.ids = p0}, 10000, Sampling{.temperature = 0.0f}, {},
+            [&](std::span<const int32_t>) {
+                std::lock_guard<std::mutex> lk(mu);
+                if (!req0_decoding) {
+                    req0_decoding = true;
+                    cv.notify_all();
+                }
+                return true;
+            },
+            CancelToken{&cancel0});
+    });
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        SEPPIA_TEST_CHECK(cv.wait_for(lk, std::chrono::seconds(5), [&] { return req0_decoding; }));
+    }
+
+    std::future<GenerateStats> f1 = std::async(std::launch::async, [&] {
+        return loop.generate(
+            Prompt{.ids = p1}, 8, Sampling{.temperature = 0.0f}, {},
+            [](std::span<const int32_t>) { return true; }, CancelToken{&cancel1});
+    });
+    const auto q1_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (loop.waiting_requests() < 1 && std::chrono::steady_clock::now() < q1_deadline) {
+        std::this_thread::yield();
+    }
+    SEPPIA_TEST_CHECK(loop.waiting_requests() >= 1);
+
+    std::future<GenerateStats> f2 = std::async(std::launch::async, [&] {
+        return loop.generate(
+            Prompt{.ids = p2}, 8, Sampling{.temperature = 0.0f}, {},
+            [](std::span<const int32_t>) { return true; }, CancelToken{&cancel2});
+    });
+    const auto q2_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (loop.waiting_requests() < 2 && std::chrono::steady_clock::now() < q2_deadline) {
+        std::this_thread::yield();
+    }
+    SEPPIA_TEST_CHECK(loop.waiting_requests() >= 2);
+
+    cancel2.store(static_cast<uint8_t>(CancelReason::client_disconnect), std::memory_order_release);
+    const bool f2_finished_while_blocked =
+        (f2.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready);
+
+    cancel0.store(static_cast<uint8_t>(CancelReason::client_disconnect), std::memory_order_release);
+    cancel1.store(static_cast<uint8_t>(CancelReason::client_disconnect), std::memory_order_release);
+    (void)f0.get();
+    (void)f1.get();
+    const GenerateStats s2 = f2.get();
+
+    SEPPIA_TEST_CHECK(f2_finished_while_blocked);
+    SEPPIA_TEST_EQ(s2.finish, FinishReason::cancelled);
+    loop.kv_pool().verify_invariants();
+}
+
+void test_issue604_loop_stop_cancels_active() {
+    models::BatchSpec spec{};
+    spec.branch_mode = models::BranchMode::any_page;
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 2;
+    spec.recommended_max_slots = 2;
+    spec.max_kv_pages = 128;
+    spec.mapped_kv_pages = 128;
+
+    FakeBatchRuntime runtime(spec, 131072);
+    runtime.init_batch_pool({2, 128, 128, 0, 0});
+    engine::Loop loop(runtime, nullptr, nullptr, {.prefill_chunk_tokens = 64});
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool started = false;
+    const std::vector<int32_t> prompt(64, 7);
+    std::future<GenerateStats> f0 = std::async(std::launch::async, [&] {
+        return loop.generate(
+            Prompt{.ids = prompt}, 100000, Sampling{.temperature = 0.0f}, {},
+            [&](std::span<const int32_t>) {
+                std::lock_guard<std::mutex> lk(mu);
+                if (!started) {
+                    started = true;
+                    cv.notify_all();
+                }
+                return true;
+            });
+    });
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        SEPPIA_TEST_CHECK(cv.wait_for(lk, std::chrono::seconds(5), [&] { return started; }));
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto f_stop = std::async(std::launch::async, [&] { loop.stop(); });
+    const bool stopped_fast =
+        (f_stop.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready);
+    SEPPIA_TEST_CHECK(stopped_fast);
+    f_stop.get();
+    const double stop_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const GenerateStats s0 = f0.get();
+    SEPPIA_TEST_CHECK(stop_ms < 500.0);
+    SEPPIA_TEST_EQ(s0.finish, FinishReason::cancelled);
+    SEPPIA_TEST_CHECK(s0.generated_tokens < 100000);
+}
+
+void test_issue604_loop_stop_concurrent_no_uaf() {
+    models::BatchSpec spec{};
+    spec.branch_mode = models::BranchMode::any_page;
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 1;
+    spec.recommended_max_slots = 1;
+    spec.max_kv_pages = 32;
+    spec.mapped_kv_pages = 32;
+
+    FakeBatchRuntime runtime(spec, 512);
+    runtime.init_batch_pool({1, 32, 32, 0, 0});
+
+    std::mutex stop_mu;
+    std::condition_variable stop_cv;
+    bool entered_on_stop = false;
+    bool allow_exit = false;
+    std::atomic<bool> worker_stopped{false};
+
+    engine::LoopHostOps ops{};
+    ops.on_worker_stop = [&] {
+        std::unique_lock<std::mutex> lk(stop_mu);
+        entered_on_stop = true;
+        stop_cv.notify_all();
+        stop_cv.wait(lk, [&] { return allow_exit; });
+        worker_stopped.store(true, std::memory_order_release);
+    };
+    engine::Loop loop(runtime, nullptr, nullptr, {.prefill_chunk_tokens = 64}, std::move(ops));
+
+    std::thread t1([&] { loop.stop(); });
+    {
+        std::unique_lock<std::mutex> lk(stop_mu);
+        SEPPIA_TEST_CHECK(
+            stop_cv.wait_for(lk, std::chrono::seconds(5), [&] { return entered_on_stop; }));
+    }
+
+    std::atomic<bool> t2_early_return{false};
+    std::atomic<bool> t2_done{false};
+    std::thread t2([&] {
+        loop.stop();
+        if (!worker_stopped.load(std::memory_order_acquire)) {
+            t2_early_return.store(true, std::memory_order_release);
+        }
+        t2_done.store(true, std::memory_order_release);
+    });
+    const auto wait_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(40);
+    while (!t2_done.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < wait_end) {
+        std::this_thread::yield();
+    }
+    {
+        std::lock_guard<std::mutex> lk(stop_mu);
+        allow_exit = true;
+    }
+    stop_cv.notify_all();
+    t1.join();
+    t2.join();
+    SEPPIA_TEST_CHECK(!t2_early_return.load(std::memory_order_acquire));
+}
+
+void test_issue604_loop_stop_unblocks_bg_park() {
+    const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                 .page_tokens = 16,
+                                 .min_prefix_align_tokens = 16,
+                                 .max_slots = 2,
+                                 .recommended_max_slots = 2,
+                                 .max_kv_pages = 128,
+                                 .mapped_kv_pages = 128,
+                                 .checkpoint_slots = 1};
+    FakeBatchRuntime runtime(spec, 2048);
+    runtime.init_batch_pool({2, 128, 128, 1, 0});
+    BlockingHostAndDiskStore store(tier::Kind::disk);
+
+    engine::LoopHostOps ops{};
+    ops.snapshot_pages_to_bytes = [](std::span<const int32_t> pids,
+                                     std::optional<models::SlotRef>,
+                                     std::vector<std::byte>& out_blob) {
+        out_blob.assign(pids.size() * 64u, std::byte{0x55});
+        return !out_blob.empty();
+    };
+    ops.restore_pages = [](uint64_t, std::span<const int32_t>, std::optional<models::SlotRef>,
+                           CancelToken) { return false; };
+    ops.on_worker_stop = [&] { store.unblock_first_park(); };
+
+    engine::Loop loop(runtime, nullptr, &store,
+                      {.prefill_chunk_tokens = 128, .min_park_tokens = 64}, std::move(ops));
+    const auto sink = [](std::span<const int32_t>) { return true; };
+    std::vector<int32_t> p1(64);
+    std::vector<int32_t> p2(64);
+    for (int i = 0; i < 64; ++i) {
+        p1[static_cast<std::size_t>(i)] = 100 + i;
+        p2[static_cast<std::size_t>(i)] = 500 + i;
+    }
+    (void)loop.generate(Prompt{.ids = p1}, 2, Sampling{}, {}, sink);
+    (void)loop.generate(Prompt{.ids = p2}, 2, Sampling{}, {}, sink);
+    store.wait_first_park_entered();
+
+    auto f_clear = std::async(std::launch::async, [&] {
+        loop.clear_caches(tier::TierMask::l3_disk);
+    });
+    const auto clear_wait_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(30);
+    while (std::chrono::steady_clock::now() < clear_wait_end) {
+        std::this_thread::yield();
+    }
+
+    auto f_stop = std::async(std::launch::async, [&] { loop.stop(); });
+    const bool unblocked =
+        (f_stop.wait_for(std::chrono::milliseconds(800)) == std::future_status::ready);
+    if (!unblocked) store.unblock_first_park();
+    f_stop.get();
+    f_clear.get();
+    SEPPIA_TEST_CHECK(unblocked);
+}
+
+void test_g17_forced_close_vs_grammar_async_tsan() {
+    class ForcedCloseRaceConstraint final : public TokenConstraint {
+      public:
+        bool is_active() const noexcept override { return accepted_ < 6; }
+        std::span<const int32_t> pending_forced_tokens() const noexcept override {
+            if (accepted_ == 2) return std::span<const int32_t>(forced_.data(), forced_.size());
+            return {};
+        }
+        bool fill_bitmask(uint32_t* dst_words, int word_count) override {
+            ++non_atomic_state_;
+            for (int w = 0; w < word_count; ++w) dst_words[w] = 0xFFFFFFFFu;
+            return true;
+        }
+        bool try_accept(int32_t) override {
+            ++non_atomic_state_;
+            ++accepted_;
+            return true;
+        }
+        void accept(int32_t tok) override { (void)try_accept(tok); }
+        int checkpoint() const override { return accepted_; }
+        void rollback_to(int mark) override { accepted_ = mark; }
+        void commit() override { ++non_atomic_state_; }
+
+        uint64_t touch_after_finish() noexcept { return ++non_atomic_state_; }
+
+      private:
+        int accepted_ = 0;
+        uint64_t non_atomic_state_ = 0;
+        std::array<int32_t, 2> forced_{77, 78};
+    };
+
+    models::BatchSpec spec{};
+    spec.branch_mode = models::BranchMode::any_page;
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 2;
+    spec.recommended_max_slots = 2;
+    spec.max_kv_pages = 128;
+    spec.mapped_kv_pages = 128;
+
+    FakeBatchRuntime runtime(spec, 2048);
+    runtime.init_batch_pool({2, 128, 128, 0, 0});
+    engine::Loop loop(runtime, nullptr, nullptr,
+                      {.prefill_chunk_tokens = 64, .use_multi_slot_spec = false});
+
+    for (int iter = 0; iter < 8; ++iter) {
+        auto c0 = std::make_shared<ForcedCloseRaceConstraint>();
+        auto c1 = std::make_shared<ForcedCloseRaceConstraint>();
+        Sampling s0{};
+        s0.temperature = 0.0f;
+        s0.constraint = c0;
+        Sampling s1{};
+        s1.temperature = 0.0f;
+        s1.constraint = c1;
+
+        const std::vector<int32_t> p0(32, 10 + iter);
+        const std::vector<int32_t> p1(32, 50 + iter);
+        auto f0 = std::async(std::launch::async, [&] {
+            return loop.generate(Prompt{.ids = p0}, 8, s0, {},
+                                 [](std::span<const int32_t>) { return true; });
+        });
+        auto f1 = std::async(std::launch::async, [&] {
+            return loop.generate(Prompt{.ids = p1}, 8, s1, {},
+                                 [](std::span<const int32_t>) { return true; });
+        });
+        const GenerateStats g0 = f0.get();
+        const GenerateStats g1 = f1.get();
+        SEPPIA_TEST_EQ(g0.generated_tokens, 8);
+        SEPPIA_TEST_EQ(g1.generated_tokens, 8);
+        SEPPIA_TEST_CHECK(c0->touch_after_finish() > 0);
+        SEPPIA_TEST_CHECK(c1->touch_after_finish() > 0);
+    }
+
+    auto solo_c = std::make_shared<ForcedCloseRaceConstraint>();
+    Sampling solo_s{};
+    solo_s.temperature = 0.0f;
+    solo_s.constraint = solo_c;
+    const GenerateStats gs = loop.generate(
+        Prompt{.ids = std::vector<int32_t>(32, 99)}, 4, solo_s, {},
+        [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_EQ(gs.generated_tokens, 4);
+    SEPPIA_TEST_CHECK(solo_c->touch_after_finish() > 0);
 }
 
 }  // namespace
@@ -9808,5 +10317,13 @@ int main() {
         test_tight_vram_checkpoint_slots_bind_pool_never_throws();
         test_issue568_idle_and_vision_reclaim_strict_proof();
         test_issue567_parked_gauge_all_6_exits_double_preempt_and_tsan();
+        test_issue604_can_admit_incoming_ratio();
+        test_issue604_no_lookahead_zero_thrash_under_exhausted();
+        test_issue604_idle_slot0_followup_exhausted_no_silent_zero_token_ctx_limit();
+        test_issue604_hol_cancel_compaction();
+        test_issue604_loop_stop_cancels_active();
+        test_issue604_loop_stop_concurrent_no_uaf();
+        test_issue604_loop_stop_unblocks_bg_park();
+        test_g17_forced_close_vs_grammar_async_tsan();
     });
 }

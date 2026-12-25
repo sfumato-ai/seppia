@@ -110,6 +110,9 @@ class Loop {
     int max_active_slots() const noexcept {  // dead-wiring-ok: test-hook
         return max_active_slots_.load(std::memory_order_acquire);
     }
+    uint64_t max_zero_progress_streak() const noexcept {  // dead-wiring-ok: test-hook
+        return max_zero_progress_streak_.load(std::memory_order_acquire);
+    }
     bool is_healthy() const noexcept {
         return !fatal_device_error_.load(std::memory_order_acquire);
     }
@@ -351,6 +354,17 @@ class Loop {
     void worker_tick();
     void handle_control_cmds();
     void sync_waiting_gauges_locked() noexcept;
+    bool is_stopping_requested() const noexcept {
+        return stop_cancel_flag_.load(std::memory_order_acquire) != 0;
+    }
+    bool is_request_cancelled(const Request& req) const noexcept {
+        return req.cancel.is_requested() || is_stopping_requested();
+    }
+    CancelToken effective_cancel_token(const Request& req) const noexcept {
+        return req.cancel.reason != nullptr ? req.cancel : CancelToken{&stop_cancel_flag_};
+    }
+    void compact_cancelled_waiting();
+    void force_release_orphan_slots_and_evict_l1() noexcept;
     void try_admit_waiting();
     bool admit_one(std::shared_ptr<Request> req);
     SplitPlan plan_prefill_split(const ActiveReq& active_req, int max_chunk_tokens) const noexcept;
@@ -454,9 +468,11 @@ class Loop {
     std::unique_ptr<GrammarAsyncWorker> grammar_worker_;
     std::vector<uint32_t> packed_grammar_bitmasks_;
 
+    std::mutex stop_mu_;
     mutable std::mutex mu_;
     std::condition_variable cv_;
     bool stopping_ = false;
+    std::atomic<uint8_t> stop_cancel_flag_{0};
     uint64_t next_req_id_ = 1;
     std::deque<std::shared_ptr<Request>> waiting_;
     std::deque<std::shared_ptr<ControlCmd>> control_cmds_;
@@ -471,6 +487,8 @@ class Loop {
     bool has_idle_since_ = false;
     bool idle_reclaim_blocked_ = false;
     bool defer_admit_after_preempt_ = false;
+    uint64_t tick_progress_events_ = 0;
+    uint64_t zero_progress_streak_ = 0;
     double measured_prefill_tok_s_ = 0.0;
     double decode_credit_ms_ = 0.0;
     bool burst_idle_ = true;
@@ -488,6 +506,7 @@ class Loop {
     models::KvMemoryStats kv_memory_{};
     std::atomic<uint64_t> live_prefill_tok_s_bits_{0};
     std::atomic<uint64_t> live_decode_tok_s_bits_{0};
+    std::atomic<uint64_t> max_zero_progress_streak_{0};
     std::thread worker_;
 
     mutable std::mutex bg_park_mu_;

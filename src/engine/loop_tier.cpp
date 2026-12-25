@@ -89,6 +89,7 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
 
     if (sync_disk && store_->kind() == tier::Kind::disk) {
         drain_bg_park();
+        if (is_stopping_requested()) return false;
     }
 
     if (!entry.warmed_prefix) {
@@ -239,8 +240,10 @@ int Loop::park_prefix_for_slot(int32_t slot_id, std::span<const int32_t> tokens,
                                               id_out != nullptr ? &sid : nullptr);
         if (ok && warmed_prefix) {
             drain_bg_park();
-            (void)store_->flush_to_disk();
-            drain_store_evictions();
+            if (!is_stopping_requested()) {
+                (void)store_->flush_to_disk();
+                drain_store_evictions();
+            }
         }
         if (ok && id_out != nullptr) *id_out = sid;
         return ok ? prefix_tokens : 0;
@@ -415,10 +418,12 @@ bool Loop::park_cached_branches_above(int page_limit, uint64_t protected_id) {
 std::size_t Loop::run_force_park_on_worker() {
     if (store_ == nullptr || cfg_.cache_isolation == tier::CacheIsolation::off) return 0;
     drain_bg_park();
+    if (is_stopping_requested()) return 0;
     std::size_t parked = 0;
     const auto branches =
         kv_pool_.recent_unparked_branches(cfg_.min_park_tokens, k_force_park_max_branches);
     for (const KvCachedBranch& br : branches) {
+        if (is_stopping_requested()) return parked;
         tier::Entry entry{};
         entry.tokens = br.tokens;
         entry.tenant_ns = tier::effective_tenant_ns(cfg_.cache_isolation, br.tenant_ns);
@@ -433,6 +438,7 @@ std::size_t Loop::run_force_park_on_worker() {
         }
     }
     drain_bg_park();
+    if (is_stopping_requested()) return parked;
     const std::size_t flushed = store_->flush_to_disk();
     drain_store_evictions();
     return std::max(parked, flushed);
@@ -505,7 +511,7 @@ void Loop::drain_bg_park() noexcept {
     if (!bg_park_worker_.joinable()) return;
     std::unique_lock lock(bg_park_mu_);
     bg_park_idle_cv_.wait(
-        lock, [&] { return (bg_park_stopping_ || bg_park_queue_.empty()) && !bg_park_busy_; });
+        lock, [&] { return bg_park_stopping_ || (bg_park_queue_.empty() && !bg_park_busy_); });
 }
 
 void Loop::stop_bg_park() noexcept {

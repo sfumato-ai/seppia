@@ -179,17 +179,21 @@ bool can_admit(const KvPoolStats& stats, int page_tokens, int unmatched_tokens, 
     if (stats.active_slots >= stats.max_slots || page_tokens <= 0) return false;
     const int64_t pending_pages = std::max<int64_t>(0, active_pending_prefill_pages);
     const int64_t pin_pages = std::max<int64_t>(0, newly_pinned_pages);
-    const int64_t need_tokens = static_cast<int64_t>(std::max(0, unmatched_tokens)) +
-                                static_cast<int64_t>(std::max(0, headroom_tokens));
+    const int64_t unmatched_clamped = static_cast<int64_t>(std::max(0, unmatched_tokens));
+    const int64_t headroom_clamped = static_cast<int64_t>(std::max(0, headroom_tokens));
+    const int64_t incoming_pages =
+        math::ceil_div(unmatched_clamped, static_cast<int64_t>(page_tokens));
     const int64_t need_pages =
-        pending_pages + pin_pages + math::ceil_div(need_tokens, static_cast<int64_t>(page_tokens));
+        pending_pages + pin_pages +
+        math::ceil_div(unmatched_clamped + headroom_clamped, static_cast<int64_t>(page_tokens));
     const int64_t avail_pages =
         static_cast<int64_t>(stats.free_pages) + static_cast<int64_t>(stats.evictable_unpinned_pages());
     if (avail_pages < need_pages) return false;
     if (stats.active_slots > 0 && stats.mapped_pages > 0) {
+        const int64_t projected_active_pages =
+            static_cast<int64_t>(stats.active_pages) + pending_pages + pin_pages + incoming_pages;
         const double ratio =
-            static_cast<double>(static_cast<int64_t>(stats.active_pages) + pending_pages) /
-            static_cast<double>(stats.mapped_pages);
+            static_cast<double>(projected_active_pages) / static_cast<double>(stats.mapped_pages);
         if (ratio >= max_active_kv_ratio) return false;
     }
     return true;

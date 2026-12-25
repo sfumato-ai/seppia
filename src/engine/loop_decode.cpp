@@ -55,11 +55,15 @@ bool is_strong_suffix_cover(int suffix_count, int max_allowed_drafts,
     return suffix_count >= strong_min_tokens && suffix_confs[0] >= 0.85f;
 }
 
-bool bitmask_allows_single_token(const GrammarBitmaskView& view, int word_count) noexcept {
-    if (!view.has_mask || view.words == nullptr || word_count <= 0) return false;
+bool bitmask_allows_single_token(const GrammarBitmaskView& view, int word_count,
+                                 int vocab_size) noexcept {
+    if (!view.has_mask || view.words == nullptr || word_count <= 0 || vocab_size <= 0) return false;
+    const int rem_bits = vocab_size % 32;
+    const uint32_t tail_mask = (rem_bits == 0) ? 0xFFFFFFFFu : ((uint32_t{1} << rem_bits) - 1u);
     int bits = 0;
     for (int w = 0; w < word_count; ++w) {
-        bits += std::popcount(view.words[w]);
+        const uint32_t word = (w + 1 == word_count) ? (view.words[w] & tail_mask) : view.words[w];
+        bits += std::popcount(word);
         if (bits > 1) return false;
     }
     return bits == 1;
@@ -118,6 +122,7 @@ void Loop::release_idle_slot0() noexcept {
     spec_gate_.release_slot(0);
     try {
         kv_pool_.release_slot(0);
+        flush_invalidated_kv_pages();
     } catch (...) {
     }
     reset_slot_and_drafter(0);
@@ -176,6 +181,63 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
         return false;
     }
 
+    const int page_tokens = kv_pool_.config().page_tokens;
+    const int slot0_pages = static_cast<int>(kv_pool_.slot_pages(0).size());
+    const int rem_gen_tokens =
+        std::max(0, req->max_new_tokens - static_cast<int>(req->committed_gen.size()));
+    const int min_gen_tokens = (rem_gen_tokens > 1) ? 1 : 0;
+    const int pref_gen_tokens =
+        (rem_gen_tokens > 0) ? std::min(256, std::max(page_tokens, rem_gen_tokens)) : 0;
+    const int spec_tokens =
+        (rem_gen_tokens > 1 && drafter_ != nullptr && cfg_.use_multi_slot_spec)
+            ? std::min(drafter_->max_tokens(), rem_gen_tokens - 1)
+            : 0;
+    const int seal_tail_tokens =
+        (kv::is_sealed(runtime_.kv_format()) && batch_spec_.checkpoint_slots > 0 &&
+         req->cache_prompt && req->cache_parkable)
+            ? kv::k_seal_eff_tail_tokens
+            : 0;
+    const int min_total_pages = checked::narrow<int>(
+        checked::ceil_div(checked::add(full_tokens.size(), min_gen_tokens), page_tokens));
+    const int pref_total_pages = checked::narrow<int>(checked::ceil_div(
+        checked::add(full_tokens.size(), pref_gen_tokens + spec_tokens + seal_tail_tokens),
+        page_tokens));
+    const int min_delta_pages = std::max(0, min_total_pages - slot0_pages);
+    const int pref_delta_pages = std::max(0, pref_total_pages - slot0_pages);
+
+    KvPoolStats ks = kv_pool_.stats();
+    const int avail_pages = ks.free_pages + ks.evictable_unpinned_pages();
+    if (avail_pages < pref_delta_pages) {
+        const int max_possible_avail = avail_pages + (ks.reserved_max_pages - ks.mapped_pages);
+        if (max_possible_avail < min_delta_pages) {
+            if (store_ != nullptr) (void)park_idle_slot0_to_tier(0, true);
+            release_idle_slot0();
+            if (avail_pages + ks.active_pinned_checkpoint_pages >= min_delta_pages) return false;
+            throw std::runtime_error(
+                "engine::Loop::try_admit_idle_slot0: prompt exceeds KV pool capacity");
+        }
+        const int min_needed_mapped =
+            ks.mapped_pages + std::max(0, min_delta_pages - avail_pages);
+        const int pref_needed_mapped =
+            std::min(ks.reserved_max_pages,
+                     ks.mapped_pages + std::max(0, pref_delta_pages - avail_pages));
+        const int grow_step =
+            ks.mapped_pages +
+            std::min(ks.reserved_max_pages - ks.mapped_pages,
+                     std::max(1, kv_pool_.config().grow_step_pages));
+        (void)try_grow_kv_pages(min_needed_mapped, std::max(pref_needed_mapped, grow_step));
+        ks = kv_pool_.stats();
+        const int post_avail = ks.free_pages + ks.evictable_unpinned_pages();
+        if (post_avail < min_delta_pages) {
+            if (store_ != nullptr) (void)park_idle_slot0_to_tier(0, true);
+            release_idle_slot0();
+            if (post_avail + ks.active_pinned_checkpoint_pages >= min_delta_pages) return false;
+            throw std::runtime_error(
+                "engine::Loop::try_admit_idle_slot0: prompt exceeds KV pool capacity after growth "
+                "refusal");
+        }
+    }
+
     const int start_pos_tokens = static_cast<int>(cached_tokens);
     const int saved_split = idle_slot0_.saved_split;
     const bool drafter_synced = idle_slot0_.drafter_synced;
@@ -184,9 +246,8 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
     if (grammar_worker_ != nullptr) grammar_worker_->cancel_slot(0);
 
     kv_pool_.rebind_slot_request(0, req->id);
-    const auto mapped = kv_pool_.stats().mapped_pages;
-    if (!req->cancel.is_requested() &&
-        full_tokens.size() <= checked::mul(mapped, kv_pool_.config().page_tokens)) {
+    const int mapped = kv_pool_.stats().mapped_pages;
+    if (!is_request_cancelled(*req) && pref_total_pages <= mapped) {
         restore_expert_cache(mapped);
     }
     sync_slot_pages(0);
@@ -229,7 +290,7 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
     }
     active_.push_back(std::move(active_req));
     slot_guard.release();
-    active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_relaxed);
+    active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_release);
     return true;
 }
 
@@ -266,6 +327,7 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
     hook.spec_policy = &solo_gate;
     hook.clock = [this]() { return now(); };
     hook.before_round = [&](int pos_tokens, int max_verify_tokens) -> bool {
+        if (is_stopping_requested()) return false;
         if (pos_tokens < 0 || pos_tokens >= limit || max_verify_tokens < 1) {
             throw std::logic_error("invalid solo verification range");
         }
@@ -319,7 +381,9 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
                 seal_and_sync(active_req);
                 last_sealed_pages = full_pages;
             }
+            ++tick_progress_events_;
         }
+        if (is_stopping_requested()) return false;
         if (waiting_requests() > 0) {
             handoff_to_batch = true;
             return false;
@@ -341,15 +405,17 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
         active_req.all_tokens.insert(active_req.all_tokens.end(), chunk.begin(), chunk.end());
         active_req.seq_tokens = static_cast<int>(active_req.all_tokens.size());
         active_req.req->rng_counter += chunk.size();
-        const bool keep = active_req.req->on_tokens ? active_req.req->on_tokens(chunk) : true;
+        const bool keep =
+            !is_stopping_requested() &&
+            (active_req.req->on_tokens ? active_req.req->on_tokens(chunk) : true);
         if (!keep) callback_cancelled = true;
         return keep;
     };
 
     const models::SpecStats spec_stats = runtime_.run_spec_decode(
         active_req.first_logits_dev, active_req.seq_tokens, budget_tokens, active_req.req->sampling,
-        active_req.req->stop_ids, *drafter_, on_tokens_chunk, active_req.req->cancel,
-        active_req.req->prompt_ids, &hook);
+        active_req.req->stop_ids, *drafter_, on_tokens_chunk,
+        effective_cancel_token(*active_req.req), active_req.req->prompt_ids, &hook);
 
     active_req.req->stats.spec_rounds += spec_stats.rounds;
     active_req.req->stats.spec_draft_tokens += spec_stats.draft_tokens;
@@ -373,7 +439,7 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
         is_stop_id(active_req.req->committed_gen.back(), active_req.req->stop_ids);
     const CancelReason cancel = active_req.req->cancel.cancel_reason();
     FinishReason reason = spec_stats.finish;
-    if (is_abort(cancel)) {
+    if (is_stopping_requested() || is_abort(cancel)) {
         reason = FinishReason::cancelled;
     } else if (hit_oom_ctx || active_req.seq_tokens >= runtime_.max_ctx_tokens()) {
         reason = FinishReason::ctx_limit;
@@ -412,7 +478,7 @@ bool Loop::commit_tokens_state_only(ActiveReq& active_req, std::span<const int32
     out_reason = FinishReason::length;
 
     for (std::size_t i = 0; i < tokens.size(); ++i) {
-        if (active_req.req->cancel.is_requested()) {
+        if (is_request_cancelled(*active_req.req)) {
             out_reason = FinishReason::cancelled;
             keep_going = false;
             break;
@@ -463,13 +529,16 @@ bool Loop::commit_tokens_state_only(ActiveReq& active_req, std::span<const int32
         }
     }
 
-    if (!out_tokens.empty() && !active_req.req->saw_first_token) {
-        const auto first_token_at = now();
-        active_req.req->stats.ttft_s =
-            std::chrono::duration<double>(first_token_at - active_req.req->submitted_at).count();
-        active_req.req->stats.prefill_s = active_req.req->stats.ttft_s;
-        active_req.req->decode_t0 = first_token_at;
-        active_req.req->saw_first_token = true;
+    if (!out_tokens.empty()) {
+        ++tick_progress_events_;
+        if (!active_req.req->saw_first_token) {
+            const auto first_token_at = now();
+            active_req.req->stats.ttft_s =
+                std::chrono::duration<double>(first_token_at - active_req.req->submitted_at).count();
+            active_req.req->stats.prefill_s = active_req.req->stats.ttft_s;
+            active_req.req->decode_t0 = first_token_at;
+            active_req.req->saw_first_token = true;
+        }
     }
     return keep_going;
 }
@@ -518,6 +587,7 @@ bool Loop::try_inject_forced_close(ActiveReq& active_req, FinishReason& out_reas
     const std::span<const int32_t> forced_view = constraint->pending_forced_tokens();
     if (forced_view.empty()) return false;
 
+    invalidate_pending_batch_draft_slot(active_req.slot_id);
     const int old_seq = active_req.seq_tokens;
     const std::vector<int32_t> forced_tokens(forced_view.begin(), forced_view.end());
     out_keep_going = commit_tokens(active_req, forced_tokens, {}, out_reason);
@@ -1272,7 +1342,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
                 if (active_[idx].get() == target) {
                     active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(idx));
                     active_request_count_.store(static_cast<int>(active_.size()),
-                                                std::memory_order_relaxed);
+                                                std::memory_order_release);
                     break;
                 }
             }
@@ -1441,6 +1511,11 @@ void Loop::launch_next_batch_draft(std::span<const std::size_t> surviving_active
 
 void Loop::step_batched_decode() {
     runtime_.sync_pending_draft_prompt();
+    for (std::size_t i = active_.size(); i-- > 0;) {
+        if (!active_[i]->is_prefilling && is_request_cancelled(*active_[i]->req)) {
+            finish_active(i, FinishReason::cancelled, false);
+        }
+    }
     std::vector<std::size_t> decode_indices;
     decode_indices.reserve(active_.size());
     for (std::size_t i = 0; i < active_.size(); ++i) {
@@ -1614,7 +1689,8 @@ void Loop::step_batched_decode() {
     any_suffix_eligible = false;
     for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
         const auto didx = static_cast<std::size_t>(decode_index);
-        if (bitmask_allows_single_token(acquired_bitmasks[didx], bitmask_words)) {
+        if (bitmask_allows_single_token(acquired_bitmasks[didx], bitmask_words,
+                                        runtime_.vocab_size())) {
             max_allowed_drafts[didx] = 0;
             neural_eligible[didx] = false;
             suffix_eligible[didx] = false;

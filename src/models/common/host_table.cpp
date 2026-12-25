@@ -875,6 +875,7 @@ void HostTablePrefetchWorker::cancel_noexcept() noexcept {
 
 void HostTablePrefetchWorker::shutdown() noexcept {
     std::deque<QueueItem> dropped;
+    std::thread worker;
     {
         std::lock_guard<std::mutex> lk(mu_);
         stop_ = true;
@@ -882,12 +883,16 @@ void HostTablePrefetchWorker::shutdown() noexcept {
             completed_seq_[static_cast<std::size_t>(item.job.slot)] = item.seq;
         }
         dropped.swap(queue_);
+        worker = std::move(thread_);
     }
     work_cv_.notify_all();
     done_cv_.notify_all();
     dropped.clear();
-    if (thread_.joinable()) thread_.join();
-    err_ = nullptr;
+    if (worker.joinable()) worker.join();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        err_ = nullptr;
+    }
 }
 
 }  // namespace seppia::models

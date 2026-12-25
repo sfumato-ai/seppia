@@ -1,5 +1,7 @@
+#include "core/admission.h"
 #include "engine/loop.h"
 #include "engine/plan.h"
+#include "engine/scheduler.h"
 #include "seppia/model_config.h"
 #include "test_support.h"
 
@@ -9,8 +11,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <future>
 #include <iostream>
 #include <mutex>
+#include <random>
 #include <thread>
 #include <vector>
 
@@ -64,7 +68,29 @@ class TimedMockRuntime final : public models::ModelRuntime {
     std::string_view default_model_id() const noexcept override { return "timed-mock"; }
     int vocab_size() const noexcept override { return cfg_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return spec_.max_kv_pages * spec_.page_tokens; }
-    kv::Format kv_format() const noexcept override { return kv::Format::fp8; }
+    kv::Format kv_format() const noexcept override { return kv_format_override_; }
+    void set_kv_format(kv::Format fmt) noexcept { kv_format_override_ = fmt; }
+    void set_branch_mode(models::BranchMode mode, int ckpt_slots) noexcept {
+        spec_.branch_mode = mode;
+        spec_.checkpoint_slots = ckpt_slots;
+    }
+    void set_vmm_grow(int initial_pages, int reserved_pages, bool exhaust_on_grow) noexcept {
+        spec_.mapped_kv_pages = initial_pages;
+        spec_.max_kv_pages = reserved_pages;
+        exhaust_on_grow_.store(exhaust_on_grow, std::memory_order_release);
+    }
+    int grow_kv_pages(int target_pages) override {
+        if (exhaust_on_grow_.load(std::memory_order_acquire)) {
+            throw admission::Exhausted({}, "synthetic VMM exhaustion");
+        }
+        spec_.mapped_kv_pages =
+            std::min(spec_.max_kv_pages, std::max(spec_.mapped_kv_pages, target_pages));
+        return spec_.mapped_kv_pages;
+    }
+    int shrink_kv_pages(int target_pages) override {
+        spec_.mapped_kv_pages = std::max(0, std::min(spec_.mapped_kv_pages, target_pages));
+        return spec_.mapped_kv_pages;
+    }
     bool has_vision() const noexcept override { return false; }
     bool has_drafter() const noexcept override { return false; }
     bool has_width(int m) const noexcept override { return m == 1; }
@@ -161,6 +187,8 @@ class TimedMockRuntime final : public models::ModelRuntime {
     int effective_chunk_override_ = 0;
     double prefill_us_per_tok_ = 250.0;
     int64_t decode_step_us_ = 10'000;
+    kv::Format kv_format_override_ = kv::Format::fp8;
+    std::atomic<bool> exhaust_on_grow_{false};
     ModelConfig cfg_{};
     gpu::Facts facts_{};
     gpu::Paths paths_{};
@@ -359,6 +387,180 @@ void test_effective_prefill_chunk_cap_propagation() {
     for (int c : chunks) SEPPIA_TEST_EQ(c, 2048);
 }
 
+class LoopBackedEngine final : public Engine {
+  public:
+    LoopBackedEngine(engine::Loop& loop, int max_ctx, int max_slots)
+        : loop_(loop), max_ctx_(max_ctx), max_slots_(max_slots) {}
+
+    std::string_view model_id() const noexcept override { return "loop-backed-mock"; }
+    int max_ctx_tokens() const noexcept override { return max_ctx_; }
+    bool has_vision() const noexcept override { return false; }
+    int max_batch_slots() const noexcept override { return max_slots_; }
+    LiveStats live_stats() const override { return {}; }
+
+    GenerateStats generate(
+        const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
+        std::span<const int32_t> stop_ids,
+        const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
+        const std::function<void(int, int)>& on_prefill,
+        const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs,
+        const std::function<void(int, int)>& on_prefill_progress) override {
+        return loop_.generate(prompt, max_new_tokens, sampling, stop_ids, on_tokens, cancel,
+                              on_prefill, on_token_logprobs, on_prefill_progress);
+    }
+
+  private:
+    engine::Loop& loop_;
+    int max_ctx_ = 0;
+    int max_slots_ = 1;
+};
+
+void test_issue604_scheduler_close_with_real_loop() {
+    VirtualClock clk;
+    TimedMockRuntime rt(clk, /*max_slots=*/2, /*max_pages=*/64, 50.0, 2'000);
+    engine::LoopConfig lcfg{};
+    lcfg.prefill_chunk_tokens = 256;
+    lcfg.idle_vmm_reclaim_ms = 0;
+    engine::Loop loop(rt, nullptr, nullptr, lcfg, {}, [&] { return clk.now(); });
+    LoopBackedEngine engine(loop, rt.max_ctx_tokens(), 2);
+    Scheduler sched(engine, {}, 4);
+
+    std::vector<std::shared_ptr<Job>> jobs;
+    for (int i = 0; i < 4; ++i) {
+        std::vector<int32_t> prompt(i == 0 ? 640u : 256u, 20 + i);
+        auto job = std::make_shared<Job>(std::move(prompt), 100000, Sampling{.temperature = 0.0f});
+        SEPPIA_TEST_CHECK(sched.submit(job));
+        jobs.push_back(std::move(job));
+    }
+
+    int got_tokens = 0;
+    const auto wait_start = std::chrono::steady_clock::now();
+    while (got_tokens == 0 &&
+           std::chrono::steady_clock::now() - wait_start < std::chrono::seconds(5)) {
+        const JobBatch b = jobs[0]->take(std::chrono::milliseconds(50));
+        got_tokens += static_cast<int>(b.tokens.size());
+    }
+    SEPPIA_TEST_CHECK(got_tokens >= 1);
+
+    const auto close_t0 = std::chrono::steady_clock::now();
+    auto close_fut = std::async(std::launch::async, [&] { sched.close(); });
+    const bool closed_fast =
+        (close_fut.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready);
+    if (!closed_fast) loop.stop();
+    close_fut.get();
+    const double close_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - close_t0)
+            .count();
+
+    SEPPIA_TEST_CHECK(closed_fast);
+    SEPPIA_TEST_CHECK(close_ms < 500.0);
+    for (const auto& job : jobs) {
+        bool saw_end = false;
+        const auto d_start = std::chrono::steady_clock::now();
+        while (!saw_end && std::chrono::steady_clock::now() - d_start < std::chrono::seconds(1)) {
+            const JobBatch b = job->take(std::chrono::milliseconds(20));
+            if (b.end) saw_end = true;
+        }
+        SEPPIA_TEST_CHECK(saw_end);
+    }
+    loop.kv_pool().verify_invariants();
+}
+
+void test_issue604_generative_64_seed_bounded_progress() {
+    for (uint32_t seed = 0; seed < 64; ++seed) {
+        std::mt19937 rng(0x60400000u + seed);
+        const kv::Format fmt = ((seed & 1u) == 0u) ? kv::Format::fp8 : kv::Format::k8v4;
+        const bool checkpointed = ((seed & 2u) != 0u);
+        const bool vmm_exhaust = ((seed & 4u) != 0u);
+        const int scenario = static_cast<int>((seed >> 3u) % 3u);
+
+        const int max_slots = (scenario == 2) ? 4 : 2;
+        const int mapped_pages = 256;
+        const int reserved_pages = vmm_exhaust ? 512 : 256;
+
+        VirtualClock clk;
+        TimedMockRuntime rt(clk, max_slots, reserved_pages, 20.0, 500);
+        rt.set_kv_format(fmt);
+        rt.set_branch_mode(
+            checkpointed ? models::BranchMode::checkpointed : models::BranchMode::any_page,
+            checkpointed ? 2 : 0);
+        rt.set_vmm_grow(mapped_pages, reserved_pages, /*exhaust_on_grow=*/false);
+
+        engine::LoopConfig lcfg{};
+        lcfg.prefill_chunk_tokens = 256;
+        lcfg.min_park_tokens = 128;
+        lcfg.idle_vmm_reclaim_ms = 0;
+        engine::Loop loop(rt, nullptr, nullptr, lcfg, {}, [&] { return clk.now(); });
+
+        if (scenario == 0) {
+            const int base_len = 3600 + static_cast<int>(rng() % 384u);
+            std::vector<int32_t> p1(static_cast<std::size_t>(base_len));
+            for (int i = 0; i < base_len; ++i) {
+                p1[static_cast<std::size_t>(i)] = static_cast<int32_t>(100 + (i % 700));
+            }
+            std::vector<int32_t> gen1;
+            const GenerateStats s1 = loop.generate(
+                Prompt{.ids = p1}, 16, Sampling{.temperature = 0.0f}, {},
+                [&](std::span<const int32_t> t) {
+                    gen1.insert(gen1.end(), t.begin(), t.end());
+                    return true;
+                });
+            SEPPIA_TEST_CHECK(s1.generated_tokens >= 1);
+
+            if (vmm_exhaust) rt.set_vmm_grow(mapped_pages, reserved_pages, true);
+            std::vector<int32_t> p2 = p1;
+            p2.insert(p2.end(), gen1.begin(), gen1.end());
+            const int delta = 64 + static_cast<int>(rng() % 384u);
+            for (int i = 0; i < delta; ++i) p2.push_back(4000 + i);
+            bool threw = false;
+            GenerateStats s2{};
+            try {
+                s2 = loop.generate(Prompt{.ids = p2}, 16, Sampling{.temperature = 0.0f}, {},
+                                   [](std::span<const int32_t>) { return true; });
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            SEPPIA_TEST_CHECK(threw || s2.generated_tokens >= 1);
+            SEPPIA_TEST_CHECK(loop.kv_pool().stats().preemptions <= 4u);
+        } else {
+            const int n_reqs = (scenario == 1) ? 2 : 4;
+            if (vmm_exhaust) rt.set_vmm_grow(mapped_pages, reserved_pages, true);
+            std::vector<std::future<std::pair<bool, GenerateStats>>> futs;
+            futs.reserve(static_cast<std::size_t>(n_reqs));
+            for (int r = 0; r < n_reqs; ++r) {
+                const int plen = (scenario == 1 && r == 0)
+                                     ? (3200 + static_cast<int>(rng() % 320u))
+                                     : (256 + static_cast<int>(rng() % 512u));
+                const int glen = 16 + static_cast<int>(rng() % 48u);
+                std::vector<int32_t> p(static_cast<std::size_t>(plen));
+                for (int i = 0; i < plen; ++i) {
+                    p[static_cast<std::size_t>(i)] = static_cast<int32_t>(r * 1000 + (i % 700));
+                }
+                futs.push_back(std::async(std::launch::async, [&, p = std::move(p), glen] {
+                    try {
+                        const GenerateStats st = loop.generate(
+                            Prompt{.ids = p}, glen, Sampling{.temperature = 0.0f}, {},
+                            [](std::span<const int32_t>) { return true; });
+                        return std::make_pair(false, st);
+                    } catch (const std::exception&) {
+                        return std::make_pair(true, GenerateStats{});
+                    }
+                }));
+            }
+            for (auto& f : futs) {
+                SEPPIA_TEST_CHECK(f.wait_for(std::chrono::seconds(5)) ==
+                                  std::future_status::ready);
+                const auto [threw, st] = f.get();
+                SEPPIA_TEST_CHECK(threw || st.generated_tokens >= 1);
+            }
+            SEPPIA_TEST_CHECK(loop.kv_pool().stats().preemptions <=
+                              static_cast<uint64_t>(2 * n_reqs));
+        }
+        SEPPIA_TEST_CHECK(loop.max_zero_progress_streak() <= 2u);
+        loop.kv_pool().verify_invariants();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -368,5 +570,7 @@ int main() {
         run_c3_fairness_case(/*itl_target_ms=*/50, /*max_p95_ms=*/120.0);
         test_concurrency_matrix_and_cancel();
         test_effective_prefill_chunk_cap_propagation();
+        test_issue604_scheduler_close_with_real_loop();
+        test_issue604_generative_64_seed_bounded_progress();
     });
 }

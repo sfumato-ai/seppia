@@ -284,6 +284,7 @@ struct ChatService::SwapPool {
     }
 
     void stop() noexcept {
+        std::lock_guard stop_lk(stop_mu);
         {
             std::lock_guard lk(mu);
             if (stopping) return;
@@ -317,6 +318,7 @@ struct ChatService::SwapPool {
         }
     }
 
+    std::mutex stop_mu;
     std::mutex mu;
     std::condition_variable cv;
     std::deque<std::function<void()>> tasks;
