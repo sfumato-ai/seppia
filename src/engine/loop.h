@@ -38,6 +38,7 @@ struct LoopHostOps {
     std::function<void()> fence_park_reads;
     std::function<bool()> is_device_fatal;
     std::function<std::pair<std::size_t, std::size_t>()> query_vram_bytes;
+    std::function<std::optional<std::size_t>()> query_vram_headroom_bytes;
     std::function<bool(const tier::Entry& entry, std::span<const int32_t> page_ids,
                        std::optional<models::SlotRef> state_slot, uint64_t protected_id,
                        uint64_t& out_store_id)>

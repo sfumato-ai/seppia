@@ -148,7 +148,9 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         vis_ctx.stream = s;
         vis_ctx.reservoir = &state_->kv_reservoir;
         vis_ctx.spill_moe = weights_->spill_moe.get();
+        vis_ctx.moe_bank = &weights_->moe_cache;
         vis_ctx.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
+        vis_ctx.before_moe_remap = [this]() { invalidate_step_graphs(); };
         vis_ctx.release_prefill_scratch = [&]() { release_prefill_scratch(*state_); };
         VisionVramGuard vis_guard = VisionVramGuard::acquire(vis_ctx, vis_need);
         enc_imgs.reserve(req.images.size());

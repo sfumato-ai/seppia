@@ -506,7 +506,9 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
             vis_ctx.stream = stream;
             vis_ctx.reservoir = &state_->vmm_reservoir;
             vis_ctx.spill_moe = weights_->spill_moe.get();
+            vis_ctx.moe_bank = &weights_->moe_cache;
             vis_ctx.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
+            vis_ctx.before_moe_remap = [this]() { clear_all_graphs(); };
             vis_ctx.release_prefill_scratch = [&]() {
                 state_->prefill_scratch = cuda::Arena{};
                 state_->prefill_scratch_cap_bytes = 0;

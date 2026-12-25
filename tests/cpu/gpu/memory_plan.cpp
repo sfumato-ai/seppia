@@ -3362,7 +3362,13 @@ void test_wave_r2_pin_budget_conservation_uma_and_seal2_probe() {
         SEPPIA_TEST_CHECK(plan12.is_feasible);
         SEPPIA_TEST_EQ(plan12.vision_mode, gpu::VisionMode::off);
         SEPPIA_TEST_EQ(plan12.expert_backing, gpu::ExpertBacking::pinned_ram);
-        SEPPIA_TEST_EQ(plan12.resolved_ple_io, PleIoPreference::mmap);
+        SEPPIA_TEST_EQ(plan12.resolved_ple_io, PleIoPreference::ram);
+
+        const gpu::HostSnapshot tight_host = make_host(64, 14);
+        const gpu::MemoryPlan plan12_tight = gpu::plan_memory(dev12, tight_host, fp, req);
+        SEPPIA_TEST_CHECK(plan12_tight.is_feasible);
+        SEPPIA_TEST_EQ(plan12_tight.expert_backing, gpu::ExpertBacking::pinned_ram);
+        SEPPIA_TEST_EQ(plan12_tight.resolved_ple_io, PleIoPreference::mmap);
 
         fp.vision_bytes = 900 * k_mib;
         fp.supports_nvme_experts = false;
@@ -3378,8 +3384,8 @@ void test_wave_r2_pin_budget_conservation_uma_and_seal2_probe() {
         for (const auto& lp : plan_long.expert_layers) {
             if (lp.is_elastic) ++elastic_count;
         }
-        SEPPIA_TEST_EQ(elastic_count, 40);
-        SEPPIA_TEST_EQ(plan_long.resolved_ple_io, PleIoPreference::mmap);
+        SEPPIA_TEST_CHECK(elastic_count > 0 && elastic_count < 40);
+        SEPPIA_TEST_EQ(plan_long.resolved_ple_io, PleIoPreference::ram);
     }
 
     {
@@ -4182,6 +4188,57 @@ void test_prepare_only_auto_expand_caps_verify_rows_for_moe_residency() {
                       fixed_plan.selected.capacity.resident_experts);
 }
 
+void test_issue557_24g_qwen4_minimal_elastic_and_ple_ram() {
+    gpu::ModelFootprint fp =
+        make_moe_footprint(40, 256, 8, 1760 * k_kib, 2600 * k_mib, 500 * k_mib);
+    fp.aux_mmap_bytes = static_cast<std::size_t>(10.73 * static_cast<double>(k_gib));
+    fp.supports_ple_ram = true;
+    fp.supports_nvme_experts = false;
+    fp.supports_tier_parking = true;
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 164 * k_kib, 0};
+
+    const std::array<gpu::DeviceSnapshot, 1> dev24{make_dev(0, 24, 23, false, false, true)};
+    gpu::HostSnapshot host_tight_pin = make_host(64, 48, false);
+    host_tight_pin.pin_limit_bytes = 22 * k_gib;
+    host_tight_pin.pin_headroom_bytes = 22 * k_gib;
+    host_tight_pin.has_pin_limit_override = true;
+    gpu::PlanRequest req{};
+    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
+    req.kv_format = kv::Format::fp8;
+    req.is_kv_format_explicit = true;
+    req.kv_grow = true;
+    req.is_embed_host = true;
+    req.ple_io = PleIoPreference::auto_pick;
+    req.max_decode_m = 8;
+
+    const gpu::MemoryPlan plan = gpu::plan_memory(dev24, host_tight_pin, fp, req);
+    assert_plan_conservation(plan, dev24, fp);
+    SEPPIA_TEST_CHECK(plan.is_feasible);
+    SEPPIA_TEST_EQ(plan.resolved_ple_io, PleIoPreference::ram);
+    int elastic_layers = 0;
+    int direct_resident_layers = 0;
+    for (const auto& lp : plan.expert_layers) {
+        if (lp.is_elastic) ++elastic_layers;
+        else if (lp.primary_vram_slots == 256) ++direct_resident_layers;
+        SEPPIA_TEST_EQ(lp.primary_vram_slots, 256);
+    }
+    SEPPIA_TEST_CHECK(elastic_layers > 0 && elastic_layers < 40);
+    SEPPIA_TEST_CHECK(direct_resident_layers > 0);
+    SEPPIA_TEST_CHECK(plan.ple_host_ram_bytes + plan.expert_ram_bytes <=
+                      host_tight_pin.pin_limit_bytes);
+
+    const gpu::HostSnapshot host64 = make_host(64, 48, false);
+    const std::array<gpu::DeviceSnapshot, 1> dev20{make_dev(0, 20, 19, false, false, true)};
+    gpu::PlanRequest req20 = req;
+    req20.kv_format = kv::Format::int8;
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)] = {16, 164 * k_kib, 0};
+    req20.vram_reserve_bytes = 600 * k_mib;
+    const gpu::MemoryPlan plan20 = gpu::plan_memory(dev20, host64, fp, req20);
+    assert_plan_conservation(plan20, dev20, fp);
+    SEPPIA_TEST_CHECK(plan20.is_feasible);
+    SEPPIA_TEST_CHECK(plan20.selected.capacity.min_cached_slots >= 180);
+}
+
 }  // namespace
 
 int main() {
@@ -4220,5 +4277,6 @@ int main() {
         test_kv_resident_planner_matrix();
         test_auto_fit_uncapped_1m_and_vram_bound();
         test_prepare_only_auto_expand_caps_verify_rows_for_moe_residency();
+        test_issue557_24g_qwen4_minimal_elastic_and_ple_ram();
     });
 }

@@ -55,34 +55,6 @@ std::size_t sum_bytes(std::initializer_list<std::size_t> terms) {
     return total_bytes;
 }
 
-std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
-                                const PoolConfig& pool) {
-    if (num_layers <= 0 || !use_cuda_graphs) return 0;
-    const std::size_t layers = static_cast<std::size_t>(num_layers);
-    const std::size_t extra_buckets =
-        static_cast<std::size_t>(std::max(0, warm_slot_bucket_count(pool.max_slots) - 1));
-    const std::size_t extra_verify_buckets =
-        pool.max_spec_verify_rows > k_prepare_verify_base_rows
-            ? static_cast<std::size_t>(
-                  (pool.max_spec_verify_rows - k_prepare_verify_base_rows +
-                   k_prepare_verify_bucket_step_rows - 1) /
-                  k_prepare_verify_bucket_step_rows)
-            : std::size_t{0};
-    const std::size_t base_bytes = mul(layers, k_prepare_graph_per_layer_bytes);
-    const std::size_t bucket_bytes =
-        mul(mul(layers, extra_buckets), k_prepare_graph_per_layer_per_bucket_bytes);
-    const std::size_t verify_slot_buckets = std::max<std::size_t>(1, extra_buckets);
-    const std::size_t verify_bucket_bytes =
-        mul(mul(layers, mul(extra_verify_buckets, verify_slot_buckets)),
-            k_prepare_graph_per_layer_per_verify_bucket_bytes);
-    const std::size_t drafter_bytes =
-        has_drafter
-            ? add(k_prepare_drafter_graph_bytes,
-                  pool.neural_slots >= 8 ? k_prepare_drafter_batch8_graph_bytes : std::size_t{0})
-            : std::size_t{0};
-    return sum_bytes({base_bytes, bucket_bytes, verify_bucket_bytes, drafter_bytes});
-}
-
 std::size_t find_reclaim_bytes(const PlanRequest& request, int device_id) noexcept {
     for (const auto& [dev_id, bytes] : request.reclaim_bytes) {
         if (dev_id == device_id) return bytes;
@@ -1798,6 +1770,52 @@ struct PlannerState {
             if (spill.mode == SpillMode::hybrid && request.spill_mode == SpillMode::auto_pick) {
                 spill_modes.push_back(SpillMode::gpu);
             }
+            const auto choose_pin_headroom_promoted =
+                [&](const ExpertPlacement& base, SpillMode mode) -> std::size_t {
+                if (!base.is_valid || !base.is_elastic || base.uses_tier ||
+                    base.cache_layers.size() <= 1 || footprint.aux_mmap_bytes == 0 ||
+                    !footprint.supports_ple_ram || primary.is_unified_memory ||
+                    request.ple_io == PleIoPreference::mmap ||
+                    request.ple_io == PleIoPreference::direct) {
+                    return 0;
+                }
+                const std::size_t ple_pin_bytes = align_pin_bytes(footprint.aux_mmap_bytes);
+                const std::size_t aux_pin_bytes = align_pin_bytes(footprint.aux_pinned_ram_bytes);
+                const std::size_t embed_pin_bytes =
+                    (!embed_modes.empty() && embed_modes.front())
+                        ? footprint.embed_host_bytes(host.page_bytes)
+                        : std::size_t{0};
+                const std::size_t draft_pin_bytes =
+                    (!drafter_choices.empty() && drafter_choices.front() != nullptr)
+                        ? align_pin_bytes(drafter_choices.front()->pinned_host_bytes)
+                        : std::size_t{0};
+                const std::size_t reserved_pin_bytes =
+                    sum_bytes({ple_pin_bytes, aux_pin_bytes, embed_pin_bytes, draft_pin_bytes});
+                const std::size_t base_expert_pin_bytes =
+                    add(base.fixed.host_bytes, base.fixed.pinned_stage_bytes);
+                if (reserved_pin_bytes == 0 || reserved_pin_bytes >= pin_free_bytes ||
+                    base_expert_pin_bytes <= pin_free_bytes - reserved_pin_bytes) {
+                    return 0;
+                }
+                const std::size_t n_layers = footprint.moe_layers.size();
+                std::size_t lo = 1;
+                std::size_t hi = n_layers - 1;
+                std::size_t best_promoted = 0;
+                while (lo <= hi) {
+                    const std::size_t mid = lo + (hi - lo) / 2;
+                    const ExpertPlacement cand = place_experts(
+                        observed, devices, host, footprint, request, mode,
+                        ExpertBacking::pinned_ram, use_peers, mid, reserved_pin_bytes);
+                    if (cand.is_valid) {
+                        best_promoted = mid;
+                        if (mid == lo) break;
+                        hi = mid - 1;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                return best_promoted;
+            };
             for (const SpillMode mode : spill_modes) {
                 const std::size_t tier_order = mode == spill.mode ? 1u : 2u;
                 for (std::size_t promoted = 0; promoted < footprint.moe_layers.size(); ++promoted) {
@@ -1814,6 +1832,18 @@ struct PlannerState {
                                                layout.host_pin_deficit_bytes);
                         }
                         continue;
+                    }
+                    if (promoted == 0) {
+                        const std::size_t min_promoted =
+                            choose_pin_headroom_promoted(layout, mode);
+                        if (min_promoted > 0 && min_promoted < footprint.moe_layers.size()) {
+                            const ExpertPlacement compact = place_experts(
+                                observed, devices, host, footprint, request, mode,
+                                ExpertBacking::pinned_ram, use_peers, min_promoted);
+                            if (compact.is_valid) {
+                                explore_placement(compact, tier_order, use_peers, min_promoted);
+                            }
+                        }
                     }
                     explore_placement(layout, tier_order, use_peers, promoted);
                     if (promoted == 0 || layout.cache_layers.empty()) break;
@@ -1924,6 +1954,43 @@ nlohmann::ordered_json layout_record(const MemoryPlan& plan, std::string_view st
 }
 
 }  // namespace
+
+std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
+                                const PoolConfig& pool) {
+    if (num_layers <= 0 || !use_cuda_graphs) return 0;
+    const std::size_t layers = static_cast<std::size_t>(num_layers);
+    const std::size_t extra_buckets =
+        static_cast<std::size_t>(std::max(0, warm_slot_bucket_count(pool.max_slots) - 1));
+    const std::size_t extra_verify_buckets =
+        pool.max_spec_verify_rows > k_prepare_verify_base_rows
+            ? static_cast<std::size_t>(
+                  (pool.max_spec_verify_rows - k_prepare_verify_base_rows +
+                   k_prepare_verify_bucket_step_rows - 1) /
+                  k_prepare_verify_bucket_step_rows)
+            : std::size_t{0};
+    const std::size_t base_bytes = mul(layers, k_prepare_graph_per_layer_bytes);
+    const std::size_t bucket_bytes =
+        mul(mul(layers, extra_buckets), k_prepare_graph_per_layer_per_bucket_bytes);
+    const std::size_t verify_slot_buckets = std::max<std::size_t>(1, extra_buckets);
+    const std::size_t verify_bucket_bytes =
+        mul(mul(layers, mul(extra_verify_buckets, verify_slot_buckets)),
+            k_prepare_graph_per_layer_per_verify_bucket_bytes);
+    const std::size_t drafter_bytes =
+        has_drafter
+            ? add(k_prepare_drafter_graph_bytes,
+                  pool.neural_slots >= 8 ? k_prepare_drafter_batch8_graph_bytes : std::size_t{0})
+            : std::size_t{0};
+    return sum_bytes({base_bytes, bucket_bytes, verify_bucket_bytes, drafter_bytes});
+}
+
+std::size_t compute_elastic_fill_headroom_bytes(std::size_t planned_graph_bytes,
+                                                std::size_t graph_pool_reserved_bytes,
+                                                bool use_cuda_graphs) noexcept {
+    const std::size_t unspent_graph_bytes =
+        use_cuda_graphs ? vram::sat_sub(planned_graph_bytes, graph_pool_reserved_bytes)
+                        : std::size_t{0};
+    return std::max(vram::k_min_safety_bytes, unspent_graph_bytes);
+}
 
 PoolConfig select_pool(const PoolLimits& limits, const MemoryPlan& plan, int prefill_chunk_tokens,
                        const std::function<bool(const PoolConfig&)>& accepts, bool prepare_only) {

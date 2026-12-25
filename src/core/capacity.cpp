@@ -202,6 +202,16 @@ std::size_t available_vram_above_floor(int device, std::size_t floor_bytes) {
     return free_bytes > floor_bytes ? free_bytes - floor_bytes : 0;
 }
 
+std::size_t graph_pool_reserved_bytes(int device) noexcept {
+    if (device == -1) {
+        if (cudaGetDevice(&device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+    }
+    return query_graph_pool_reserved_bytes(device);
+}
+
 std::optional<std::size_t> nvml_free_bytes(int device) {
     const os::NvmlClient& nvml = os::nvml_client();
     if (!nvml.has_memory_info()) return {};

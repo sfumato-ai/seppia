@@ -71,6 +71,7 @@ struct MoeCacheBank {
     int max_slots = 0;
     int live_slots = 0;
     int floor_slots = 0;
+    std::size_t runtime_headroom_bytes = 0;
     models::SpillMoe* spill = nullptr;
     bool partial = false;
 
@@ -94,6 +95,10 @@ struct MoeCacheBank {
     void bind_spill(models::SpillMoe& owner);
     void report(std::span<gpu::LayerExpertPlan> placement) const;
     void fill(int device, Stream stream, const std::function<void(bool)>& bind_dispatch);
+    std::size_t borrow_for_headroom(std::size_t need_bytes, Stream stream,
+                                    std::vector<int>& prev_counts_out,
+                                    const std::function<void()>& before_remap = {});
+    void restore_borrowed(std::span<const int> prev_counts, Stream stream);
     MoeCacheView cache_view();
     void commit_slots(std::span<const int> counts, Stream stream);
 
@@ -117,6 +122,7 @@ struct ElasticVmmContext {
     Stream stream = nullptr;
     Stream aux_sync_stream = nullptr;
     std::size_t vram_floor_bytes = 0;
+    std::size_t elastic_headroom_bytes = 0;
     int init_mapped_pages = 1;
     int max_pages = 1;
     int current_mapped_pages = 0;
