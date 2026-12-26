@@ -319,6 +319,27 @@ void RuntimeState::set_slot_pages(int32_t slot_id, std::span<const int32_t> page
     }
 }
 
+void RuntimeState::set_slot_page(int32_t slot_id, int32_t logical_page, int32_t physical_page,
+                                 Stream stream) {
+    SEPPIA_CHECK(slot_id >= 0 && slot_id < max_slots,
+                 "deepseek::set_slot_page: slot_id out of range");
+    SEPPIA_CHECK(logical_page >= 0 && logical_page < max_pages_per_slot,
+                 "deepseek::set_slot_page: logical_page out of range");
+    SEPPIA_CHECK(physical_page >= 0 && physical_page < mapped_kv_pages,
+                 "deepseek::set_slot_page: physical_page out of range");
+    auto& host_bt = host_slot_pages[static_cast<std::size_t>(slot_id)];
+    if (static_cast<int>(host_bt.size()) <= logical_page) {
+        host_bt.resize(static_cast<std::size_t>(logical_page + 1), 0);
+    }
+    host_bt[static_cast<std::size_t>(logical_page)] = physical_page;
+    int32_t* const dst = static_cast<int32_t*>(block_tables_dev.data()) +
+                         static_cast<std::size_t>(slot_id) *
+                             static_cast<std::size_t>(max_pages_per_slot) +
+                         static_cast<std::size_t>(logical_page);
+    CUDA_CHECK(cudaMemcpyAsync(dst, &host_bt[static_cast<std::size_t>(logical_page)],
+                               sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+}
+
 void RuntimeState::ensure_default_pages(int32_t slot_id, int needed_tokens, Stream stream) {
     SEPPIA_CHECK(slot_id >= 0 && slot_id < max_slots,
                  "deepseek::ensure_default_pages: slot_id out of range");

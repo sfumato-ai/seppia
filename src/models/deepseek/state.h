@@ -234,6 +234,7 @@ struct RuntimeState {
 
     void reserve_engram_stages(std::span<const std::size_t> row_bytes_per_table);
     void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids, Stream stream);
+    void set_slot_page(int32_t slot_id, int32_t logical_page, int32_t physical_page, Stream stream);
     void ensure_default_pages(int32_t slot_id, int needed_tokens, Stream stream);
     void copy_slot(SlotRef dst, SlotRef src, Stream stream);
     void copy_kv_pages(std::span<const int32_t> dst_pages, std::span<const int32_t> src_pages,

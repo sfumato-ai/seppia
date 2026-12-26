@@ -3,6 +3,7 @@
 #include "seppia/engine.h"
 #include "seppia/model_config.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string_view>
@@ -47,9 +48,12 @@ inline constexpr int k_kv_bytes_fp16 = 3200;
 inline constexpr int k_max_context_tokens = 1048576;
 inline constexpr int k_orig_max_pos = 65536;
 inline constexpr int k_prefill_chunk_tokens = 256;
+inline constexpr int k_max_prefill_chunk_tokens = 512;
 
 constexpr int resolve_prefill_chunk_tokens(int profile_chunk_tokens) noexcept {
-    return profile_chunk_tokens > 0 ? profile_chunk_tokens : k_prefill_chunk_tokens;
+    return profile_chunk_tokens > 0
+               ? std::min(profile_chunk_tokens, k_max_prefill_chunk_tokens)
+               : k_prefill_chunk_tokens;
 }
 
 inline constexpr float k_rms_norm_eps = 1e-6f;

@@ -504,17 +504,19 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
 
     auto frame = c.scope();
 
-    auto embed_buf = c.alloc<__nv_bfloat16>(tokens, hidden);
     auto x_a = c.alloc<__nv_bfloat16>(tokens * hc_count, hidden);
     auto x_b = c.alloc<__nv_bfloat16>(tokens * hc_count, hidden);
     auto pre_a = c.alloc<float>(tokens, hc_count);
     auto pre_b = c.alloc<float>(tokens, hc_count);
     auto post_mix = c.alloc<float>(tokens, hc_count);
     auto comb_mix = c.alloc<float>(tokens, hc_count * hc_count);
-    auto sub_in = c.alloc<__nv_bfloat16>(tokens, hidden);
     auto norm_in = c.alloc<__nv_bfloat16>(tokens, hidden);
     auto sub_out = c.alloc<__nv_bfloat16>(tokens, hidden);
-    auto tap_tmp = c.alloc<__nv_bfloat16>(tokens, hidden);
+    auto sub_in = sub_out;
+    nn::Tensor<__nv_bfloat16> tap_tmp{};
+    if (args.record_taps) {
+        tap_tmp = c.alloc<__nv_bfloat16>(tokens, hidden);
+    }
 
     const int n_kv_src = count_kv_sources(sched, num_layers);
     std::vector<nn::Tensor<int32_t>> shared_sel(static_cast<std::size_t>(n_kv_src));
@@ -528,6 +530,8 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
         static_cast<std::size_t>(tokens) * hc_count * sizeof(float);
 
     if (args.do_embed) {
+        auto emb_scope = c.scope();
+        auto embed_buf = c.alloc<__nv_bfloat16>(tokens, hidden);
         if (!c.is_measuring()) {
             if (args.embed_override_dev != nullptr) {
                 CUDA_CHECK(cudaMemcpyAsync(

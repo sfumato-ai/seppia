@@ -6,6 +6,8 @@
 #include "core/gguf.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "kernels/blas/blas.h"
+#include "kernels/dense/dense.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
@@ -609,6 +611,110 @@ draft::Kind drafter_for_path(const std::filesystem::path& path) {
 
 }  // namespace
 
+WorkingSetEstimate estimate_working_set_bytes(const ModelConfig& cfg, const Schedule& sched,
+                                              int chunk_tokens, int probe_ctx_tokens,
+                                              bool has_fp8, std::size_t offloaded_vmm_planes,
+                                              std::size_t vmm_granularity_bytes) noexcept {
+    WorkingSetEstimate out{};
+    const std::size_t t = static_cast<std::size_t>(std::max(1, chunk_tokens));
+    const std::size_t hc = static_cast<std::size_t>(cfg.hc_count > 0 ? cfg.hc_count : k_hc_count);
+    const std::size_t hidden = static_cast<std::size_t>(std::max(1, cfg.hidden));
+    const std::size_t q_heads = static_cast<std::size_t>(std::max(1, cfg.q_heads));
+    const std::size_t head_dim = static_cast<std::size_t>(std::max(1, cfg.head_dim));
+    const std::size_t q_lora =
+        static_cast<std::size_t>(cfg.q_lora_rank > 0 ? cfg.q_lora_rank : k_q_lora_rank);
+    const std::size_t o_lora =
+        static_cast<std::size_t>(cfg.o_lora_rank > 0 ? cfg.o_lora_rank : k_o_lora_rank);
+    const std::size_t o_groups =
+        static_cast<std::size_t>(cfg.o_groups > 0 ? cfg.o_groups : k_o_groups);
+    const std::size_t idx_heads =
+        static_cast<std::size_t>(cfg.indexer_q_heads > 0 ? cfg.indexer_q_heads : k_indexer_heads);
+    const std::size_t idx_hd = static_cast<std::size_t>(
+        cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_indexer_head_dim);
+    const std::size_t idx_topk =
+        static_cast<std::size_t>(cfg.indexer_budget > 0 ? cfg.indexer_budget : k_indexer_topk);
+    const std::size_t inter =
+        static_cast<std::size_t>(cfg.inter_size > 0 ? cfg.inter_size : k_moe_inter_dim);
+    const std::size_t shared_inter = static_cast<std::size_t>(
+        cfg.shared_inter_size > 0 ? cfg.shared_inter_size : k_shared_inter_dim);
+    const std::size_t top_k = static_cast<std::size_t>(std::max(1, cfg.top_k));
+    const std::size_t experts = static_cast<std::size_t>(std::max(1, cfg.experts));
+
+    int min_ratio = 0;
+    std::size_t num_kv_src = 0;
+    for (int l = 0; l < cfg.num_layers; ++l) {
+        if (!sched.is_kv_source(l)) continue;
+        const int r = std::max(1, sched.compress_ratio_of(l));
+        ++num_kv_src;
+        min_ratio = (min_ratio == 0) ? r : std::min(min_ratio, r);
+    }
+    if (min_ratio <= 0) min_ratio = 2;
+
+    const int eff_ctx = probe_ctx_tokens > 0 ? probe_ctx_tokens : k_orig_max_pos;
+    const int max_comp = std::max(1, (eff_ctx + min_ratio - 1) / min_ratio);
+    const int block_sz =
+        cfg.candidate_block_size > 0 ? cfg.candidate_block_size : k_candidate_block_size;
+
+    const std::size_t frame_bytes =
+        vram::sat_add(
+            vram::sat_add(2u * t * hc * hidden * sizeof(uint16_t),
+                          t * (3u * hc + hc * hc) * sizeof(float)),
+            vram::sat_add(3u * t * hidden * sizeof(uint16_t),
+                          num_kv_src * t * idx_topk * sizeof(int32_t)));
+
+    constexpr std::size_t k_max_score_scratch_bytes = std::size_t{64} << 20;
+    const std::size_t raw_score_scratch =
+        t * static_cast<std::size_t>(max_comp) * sizeof(float);
+    const std::size_t score_scratch = std::min(raw_score_scratch, k_max_score_scratch_bytes);
+    const std::size_t w_deq_elem_bytes = has_fp8 ? std::size_t{1} : sizeof(uint16_t);
+    const std::size_t attn_tensors =
+        t * (q_lora + 2u * q_heads * head_dim + o_groups * o_lora + 4u * head_dim + idx_hd +
+             idx_heads * idx_hd) *
+            sizeof(uint16_t) +
+        t * (idx_heads * sizeof(float) + sizeof(int32_t) + sizeof(int64_t));
+    const std::size_t lin_qb_peak =
+        q_heads * head_dim * q_lora * w_deq_elem_bytes + q_heads * head_dim * sizeof(float) +
+        t * q_lora * sizeof(uint16_t) + kernels::blas::k_default_workspace_bytes;
+    const std::size_t group_in = (q_heads * head_dim) / std::max<std::size_t>(1u, o_groups);
+    const std::size_t wo_a_peak =
+        t * (group_in + o_lora) * sizeof(uint16_t) + o_lora * group_in * w_deq_elem_bytes +
+        o_lora * sizeof(float) + kernels::blas::k_default_workspace_bytes;
+    const std::size_t attn_branch =
+        vram::sat_add(attn_tensors, vram::sat_add(score_scratch, std::max(lin_qb_peak, wo_a_peak)));
+
+    const std::size_t side_mlp_peak =
+        t * (hidden + 2u * shared_inter) * sizeof(uint16_t) +
+        shared_inter * hidden * w_deq_elem_bytes + kernels::blas::k_default_workspace_bytes;
+    const std::size_t moe_peak =
+        t * experts * sizeof(float) + t * top_k * (inter + hidden) * sizeof(uint16_t) +
+        t * top_k * 24u + experts * 32u + kernels::blas::k_default_workspace_bytes;
+    const std::size_t moe_branch = vram::sat_add(side_mlp_peak, moe_peak);
+
+    out.scratch_bytes = vram::sat_add(frame_bytes, std::max(attn_branch, moe_branch));
+    out.mask_bytes =
+        t * static_cast<std::size_t>(std::max(1, (max_comp + block_sz - 1) / block_sz));
+    const std::size_t engram_row_bytes =
+        static_cast<std::size_t>(k_engram_head_dim) * sizeof(uint16_t);
+    out.engram_stage_bytes =
+        sched.engram_layer_ids.size() * t * static_cast<std::size_t>(k_engram_total_heads) *
+        engram_row_bytes;
+    out.prefill_io_bytes =
+        t * (sizeof(int32_t) + std::size_t{1} + 4u * hidden * sizeof(uint16_t));
+    out.q8_workspace_bytes = kernels::dense::q8_workspace_bytes();
+    out.state_misc_bytes =
+        static_cast<std::size_t>(std::max(1, cfg.num_layers)) * 8192u +
+        std::size_t{8} * static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float) +
+        std::size_t{8} * (hc + 3u) * hidden * sizeof(uint16_t);
+    out.expert_vmm_slack_bytes = offloaded_vmm_planes * vmm_granularity_bytes;
+    out.total_vram_bytes = vram::sat_add(
+        vram::sat_add(out.scratch_bytes, out.mask_bytes),
+        vram::sat_add(
+            vram::sat_add(out.engram_stage_bytes, out.prefill_io_bytes),
+            vram::sat_add(out.q8_workspace_bytes,
+                          vram::sat_add(out.state_misc_bytes, out.expert_vmm_slack_bytes))));
+    return out;
+}
+
 gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
     eff.use_pruned_unembed = false;
@@ -646,11 +752,21 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     if (cfg.max_position_embeddings > 0) {
         fp.max_position_embeddings = cfg.max_position_embeddings;
     }
+    const int eff_prefill_chunk = resolve_prefill_chunk_tokens(eff.profile.prefill_chunk_tokens);
+    fp.max_prefill_chunk_tokens = eff_prefill_chunk;
     const int page_toks = sched.page_tokens();
+    const std::size_t win_slot_fp8 = math::align_up(
+        static_cast<std::size_t>(k_window_ring_slots) * 528u, std::size_t{256});
+    const std::size_t win_slot_fp16 = math::align_up(
+        static_cast<std::size_t>(k_window_ring_slots) * 1024u, std::size_t{256});
     const std::size_t ring_fp8 =
-        static_cast<std::size_t>(cfg.num_layers) * k_window_ring_slots * 528u;
+        static_cast<std::size_t>(cfg.num_layers) * win_slot_fp8;
     const std::size_t ring_fp16 =
-        static_cast<std::size_t>(cfg.num_layers) * k_window_ring_slots * 1024u;
+        static_cast<std::size_t>(cfg.num_layers) * win_slot_fp16;
+    const std::size_t draft_bak_fp8 =
+        static_cast<std::size_t>(cfg.num_layers) * std::size_t{8} * 528u;
+    const std::size_t draft_bak_fp16 =
+        static_cast<std::size_t>(cfg.num_layers) * std::size_t{8} * 1024u;
 
     struct RatioGroup {
         int ratio = 0;
@@ -694,24 +810,25 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     const int probe_ctx = cfg.max_position_embeddings > 0
                               ? std::min(cfg.max_position_embeddings, k_max_context_tokens)
                               : k_orig_max_pos;
-    const int max_comp = std::max(1, (probe_ctx + min_ratio - 1) / min_ratio);
-    const int block_sz =
-        cfg.candidate_block_size > 0 ? cfg.candidate_block_size : k_candidate_block_size;
-    constexpr std::size_t k_max_score_scratch_bytes = std::size_t{64} << 20;
-    const std::size_t raw_score_scratch = static_cast<std::size_t>(k_prefill_chunk_tokens) *
-                                          static_cast<std::size_t>(max_comp) * sizeof(float);
-    const std::size_t score_scratch = std::min(raw_score_scratch, k_max_score_scratch_bytes);
-    const std::size_t mask_bytes =
-        static_cast<std::size_t>(k_prefill_chunk_tokens) *
-        static_cast<std::size_t>(std::max(1, (max_comp + block_sz - 1) / block_sz));
-    const std::size_t state_misc_bytes =
-        static_cast<std::size_t>(cfg.num_layers) * 8u * 1024u +
-        static_cast<std::size_t>(8) * static_cast<std::size_t>(std::max(0, cfg.vocab_size)) *
-            sizeof(float);
-    fp.prefill = gpu::WorkingSet{vram::sat_add(
-        fp.prefill.minimum_bytes,
-        vram::sat_add(score_scratch, vram::sat_add(mask_bytes, state_misc_bytes)))};
+
+    std::size_t offloaded_vmm_planes = 0;
+    for (const auto& layer : fp.moe_layers) {
+        if (layer.resident_only) continue;
+        for (std::size_t stride : layer.plane_strides) {
+            if (stride > 0) ++offloaded_vmm_planes;
+        }
+    }
+    const bool has_fp8 = eff.facts.cc_major > 0 ? eff.facts.has_fp8 : false;
+    const WorkingSetEstimate ws = estimate_working_set_bytes(
+        cfg, sched, eff_prefill_chunk, probe_ctx, has_fp8, offloaded_vmm_planes);
+    fp.prefill = gpu::WorkingSet{ws.total_vram_bytes};
     fp.aliases_prefill_decode_scratch = true;
+    const std::size_t nvme_idx_pinned =
+        2u * static_cast<std::size_t>(eff_prefill_chunk) *
+        static_cast<std::size_t>(std::max(1, cfg.top_k)) * sizeof(int32_t);
+    fp.aux_pinned_ram_bytes = std::max(
+        fp.aux_pinned_ram_bytes,
+        vram::sat_add(std::size_t{64} << 20, vram::sat_add(ws.engram_stage_bytes, nvme_idx_pinned)));
     fp.default_kv_format = kv::Format::fp8;
     const std::size_t ckpt_logits_bytes =
         static_cast<std::size_t>(std::max(1, cfg.vocab_size)) * sizeof(float);
@@ -722,6 +839,14 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
         static_cast<std::size_t>(num_kv_sources) *
         (2u * static_cast<std::size_t>(std::max(1, cfg.head_dim)) * sizeof(float) +
          3u * sizeof(int32_t));
+    const std::size_t active_comp_extra_bytes =
+        static_cast<std::size_t>(num_kv_sources) *
+        ((2u + 2u * std::size_t{8}) * static_cast<std::size_t>(std::max(1, cfg.head_dim)) *
+             sizeof(float) +
+         sizeof(int32_t));
+    const std::size_t block_table_slot_bytes =
+        static_cast<std::size_t>(math::ceil_div(std::max(1, probe_ctx), page_toks)) *
+        sizeof(int32_t);
     constexpr std::size_t k_engram_recent_bytes = 8u * sizeof(int32_t);
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
@@ -735,6 +860,7 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
         const std::size_t comp_row_b = is_16 ? 1024u : 288u;
         const std::size_t idx_row_b = is_16 ? 256u : 80u;
         const std::size_t ring_b = is_16 ? ring_fp16 : ring_fp8;
+        const std::size_t draft_bak_b = is_16 ? draft_bak_fp16 : draft_bak_fp8;
         const std::size_t slot_rec_b = ring_b + comp_state_bytes + k_engram_recent_bytes;
         auto& kv_fp = fp.kv_by_format[i];
         kv_fp = gpu::KvFormatFootprint{};
@@ -763,7 +889,8 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
         }
         kv_fp.has_slot_checkpoints = true;
         kv_fp.bytes_per_checkpoint = slot_rec_b + ckpt_logits_bytes;
-        kv_fp.bytes_per_slot_state = slot_rec_b + ckpt_logits_bytes + sampler_slot;
+        kv_fp.bytes_per_slot_state = slot_rec_b + draft_bak_b + active_comp_extra_bytes +
+                                     block_table_slot_bytes + ckpt_logits_bytes + sampler_slot;
         kv_fp.bytes_per_verify_row = base_verify_row;
         kv_fp.vmm_grow_chunk_bytes = std::size_t{2} << 20;
     }
