@@ -288,9 +288,11 @@ _CPP_COMMENT_OR_STR_RE = re.compile(
 )
 _UNPAREN_MINMAX_RE = re.compile(r"\b(?:min|max)\s*\(")
 _CUDA_HEADER_INC_RE = re.compile(r'^\s*#\s*include\s*[<"]cuda', re.IGNORECASE)
-_CUDA_ODR_MACRO_RE = re.compile(r"\b(?:SEPPIA_HAS_SM120\w*|CUDART_VERSION)\b")
+_CUDA_ODR_MACRO_RE = re.compile(
+    r"\b(?:SEPPIA_HAS_SM\d+\w*|CUDART_VERSION|CUDA_VERSION|SEPPIA_ENABLE_CUDA|SEPPIA_STATIC_CRT)\b"
+)
 _CUDA_PP_GUARD_RE = re.compile(r"^\s*#\s*(?:if|ifdef|ifndef|elif)\b.*\bSEPPIA_HAS_CUDA(?:_RUNTIME)?\b")
-_TYPE_DECL_RE = re.compile(r"\b(?:struct|class|union)\b")
+_SCOPE_TOKEN_RE = re.compile(r"\b(?:namespace|struct|class|union)\b|[{};]")
 
 
 def _strip_comments_and_strings(text: str) -> str:
@@ -316,17 +318,19 @@ def scan_public_headers(include_dir: Path) -> list[str]:
     errors: list[str] = []
     for hdr in headers:
         raw = hdr.read_text(encoding="utf-8", errors="replace")
+        raw_lines = raw.splitlines()
         clean = _strip_comments_and_strings(raw)
         brace_stack: list[str] = []
         pending_scope: str | None = None
 
         for ln, line in enumerate(clean.splitlines(), 1):
-            raw_line = raw.splitlines()[ln - 1]
+            raw_line = raw_lines[ln - 1]
             if _CUDA_HEADER_INC_RE.search(raw_line):
                 errors.append(f"{hdr.name}:{ln}: public SDK header must not include CUDA headers")
-            if _CUDA_ODR_MACRO_RE.search(line):
+            m = _CUDA_ODR_MACRO_RE.search(line)
+            if m:
                 errors.append(
-                    f"{hdr.name}:{ln}: CUDA build-macro ({_CUDA_ODR_MACRO_RE.search(line).group(0)}) "
+                    f"{hdr.name}:{ln}: CUDA build-macro ({m.group(0)}) "
                     "in public SDK header causes ODR skew"
                 )
             if _UNPAREN_MINMAX_RE.search(line):
@@ -346,20 +350,19 @@ def scan_public_headers(include_dir: Path) -> list[str]:
 
             scrubbed = re.sub(r"\benum\s+(?:class|struct)\b", "enum", line)
             scrubbed = re.sub(r"\btemplate\s*<[^>]*>", "", scrubbed)
-            if re.search(r"\bnamespace\b", scrubbed):
-                pending_scope = "namespace"
-            elif _TYPE_DECL_RE.search(scrubbed):
-                pending_scope = "type"
-
-            for ch in scrubbed:
-                if ch == "{":
+            for tok in _SCOPE_TOKEN_RE.findall(scrubbed):
+                if tok == "namespace":
+                    pending_scope = "namespace"
+                elif tok in ("struct", "class", "union"):
+                    pending_scope = "type"
+                elif tok == "{":
                     brace_stack.append(pending_scope or "other")
                     pending_scope = None
-                elif ch == "}":
+                elif tok == "}":
                     if brace_stack:
                         brace_stack.pop()
                     pending_scope = None
-                elif ch == ";":
+                elif tok == ";":
                     pending_scope = None
 
     return errors
@@ -371,11 +374,21 @@ def verify_sdk_config_crt_guard(config_path: Path) -> list[str]:
     text = config_path.read_text(encoding="utf-8", errors="replace")
     errors: list[str] = []
     if 'SEPPIA_SDK_MSVC_CRT "MD"' not in text:
-        errors.append(f"{config_path.name}: missing SEPPIA_SDK_MSVC_CRT \"MD\" declaration")
+        errors.append(f'{config_path.name}: missing SEPPIA_SDK_MSVC_CRT "MD" declaration')
     if "CMAKE_MSVC_RUNTIME_LIBRARY" not in text:
         errors.append(f"{config_path.name}: missing CMAKE_MSVC_RUNTIME_LIBRARY CRT guard")
+    if "CMAKE_CXX_FLAGS" not in text:
+        errors.append(f"{config_path.name}: missing CMAKE_CXX_FLAGS /MT CRT guard")
+    if "FATAL_ERROR" not in text:
+        errors.append(f"{config_path.name}: missing FATAL_ERROR on CRT mismatch")
     if "LNK2038" not in text:
         errors.append(f"{config_path.name}: missing LNK2038 CRT mismatch diagnostic")
     if re.search(r'set\s*\(\s*SEPPIA_STATIC_CRT\s+"?(?:ON|1|TRUE)"?\s*\)', text, re.IGNORECASE):
         errors.append(f"{config_path.name}: SDK packaged with SEPPIA_STATIC_CRT=ON (/MT)")
+    elif not config_path.name.endswith(".in") and not re.search(
+        r'set\s*\(\s*SEPPIA_STATIC_CRT\s+"OFF"\s*\)', text
+    ):
+        errors.append(
+            f'{config_path.name}: installed SDK config must declare set(SEPPIA_STATIC_CRT "OFF")'
+        )
     return errors

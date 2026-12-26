@@ -27,7 +27,9 @@ def _make_minimal_valid_repo(root: Path) -> None:
         'set(SEPPIA_SDK_MSVC_CRT "MD")\n'
         "if(MSVC AND DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)\n"
         '  message(FATAL_ERROR "LNK2038")\n'
-        "endif()\n",
+        "endif()\n"
+        "foreach(_v IN ITEMS CMAKE_CXX_FLAGS)\n"
+        "endforeach()\n",
         encoding="utf-8",
     )
     (root / "CMakeLists.txt").write_text(
@@ -40,7 +42,7 @@ def _make_minimal_valid_repo(root: Path) -> None:
         "set(_cxx_flags -Wall -Werror=switch)\n"
         "\"-Xcompiler=/utf-8,/we4062\"\n"
         "seppia_static_library(seppia_cli_args_host src/cli/args.cpp)\n"
-        "seppia_add_test(cpu sdk_headers_abi tests/cpu/core/sdk_headers_abi.cpp seppia_gpu_host MT)\n"
+        "seppia_add_test(cpu sdk_headers_abi tests/cpu/core/sdk_headers_abi.cpp seppia::sdk)\n"
         "seppia_add_test(cpu nn_ctx tests/cpu/nn/ctx.cpp seppia_core_host MT)\n"
         "seppia_add_test(cpu nn_ctx_exactness_invariants tests/cpu/nn/ctx_exactness_invariants.cpp seppia_core_host MT)\n"
         "seppia_add_test(cpu serve_route_contract tests/cpu/serve/route_contract.cpp seppia_serve MT)\n"
@@ -63,7 +65,10 @@ def _make_minimal_valid_repo(root: Path) -> None:
     )
     (root / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
     (root / ".github" / "workflows" / "cuda-compile.yml").write_text(
-        "jobs:\n  windows-cu134:\n    runs-on: windows-2022\n",
+        "jobs:\n"
+        "  windows-cuda:\n"
+        "    runs-on: windows-2022\n"
+        "    # cu134 SEPPIA_STATIC_CRT dumpbin\n",
         encoding="utf-8",
     )
     (root / "src" / "serve").mkdir(parents=True, exist_ok=True)
@@ -169,7 +174,6 @@ class CheckTestMatrixTest(unittest.TestCase):
             self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M8"]), 0)
             (root / "tests" / "l0" / "l0_common.h").unlink()
 
-            # Wave C6.2 negative checks: unparenthesized std::min, SM120 ODR macro, struct CUDA field
             hdr = root / "include" / "seppia" / "types.h"
             hdr_orig = hdr.read_text(encoding="utf-8")
             hdr.write_text("int f(int a, int b) { return std::min(a, b); }\n", encoding="utf-8")

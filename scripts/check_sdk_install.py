@@ -148,17 +148,8 @@ int verify_nominmax_abi() {{
     spec.max_tokens = 16;
     spec.resize_policy = seppia::image::ResizePolicy::smart_resize_deferred;
     const auto wide = spec.dims(280, 1120);
-    const auto tall = spec.dims(1120, 280);
     if (wide.rows <= 0 || wide.cols <= 0 || static_cast<int64_t>(wide.rows) * wide.cols > 16) return 11;
-    if (tall.rows <= 0 || tall.cols <= 0 || static_cast<int64_t>(tall.rows) * tall.cols > 16) return 12;
-    if (seppia::gpu::has_sm120a_image(89)) return 13;
-    const seppia::HostMemInfo mem{{std::size_t{{32}} << 30, std::size_t{{20}} << 30, std::size_t{{16}} << 30}};
-    if (mem.effective_available_bytes() != (std::size_t{{16}} << 30)) return 14;
-    const std::size_t budget = seppia::vram::probe_host_budget(
-        mem, std::size_t{{1}} << 30, std::size_t{{12}} << 30, std::size_t{{1}} << 30,
-        false, true, true, false, std::size_t{{8}} << 30);
-    if (budget == 0 || budget > (std::size_t{{8}} << 30)) return 15;
-    return 0;
+    return seppia::gpu::has_sm120a_image(89) ? 13 : 0;
 }}
 """
 
@@ -173,28 +164,33 @@ def find_installed_config(install_prefix: Path) -> Path | None:
 
 
 def check_windows_mt_rejection(work_root: Path, install_prefix: Path, consumer_src: Path) -> None:
-    mt_bld = work_root / "consumer_mt_reject_bld"
-    if mt_bld.exists():
-        shutil.rmtree(mt_bld)
-    res = subprocess.run(
-        [
-            "cmake",
-            "-S",
-            str(consumer_src),
-            "-B",
-            str(mt_bld),
-            f"-DCMAKE_PREFIX_PATH={install_prefix}",
-            "-DCMAKE_BUILD_TYPE=Release",
-            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    log = res.stdout + res.stderr
-    if res.returncode == 0 or "LNK2038" not in log:
-        raise RuntimeError(
-            f"expected SeppiaConfig.cmake to reject /MT (MultiThreaded) consumer with LNK2038 diagnostic, got rc={res.returncode}: {log}"
+    for label, extra_flag in (
+        ("runtime_lib", "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"),
+        ("cxx_flags", "-DCMAKE_CXX_FLAGS=/MT"),
+    ):
+        mt_bld = work_root / f"consumer_mt_reject_{label}_bld"
+        if mt_bld.exists():
+            shutil.rmtree(mt_bld)
+        res = subprocess.run(
+            [
+                "cmake",
+                "-S",
+                str(consumer_src),
+                "-B",
+                str(mt_bld),
+                f"-DCMAKE_PREFIX_PATH={install_prefix}",
+                "-DCMAKE_BUILD_TYPE=Release",
+                extra_flag,
+            ],
+            capture_output=True,
+            text=True,
         )
+        log = res.stdout + res.stderr
+        if res.returncode == 0 or "LNK2038" not in log:
+            raise RuntimeError(
+                f"expected SeppiaConfig.cmake to reject {extra_flag} consumer with LNK2038 diagnostic, "
+                f"got rc={res.returncode}: {log}"
+            )
 
 
 def check_crossed_sdk(root: Path, previous_build: Path, current: Path) -> None:

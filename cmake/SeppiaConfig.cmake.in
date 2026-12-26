@@ -18,15 +18,20 @@ if(MSVC)
         "Use MultiThreadedDLL / MultiThreadedDebugDLL to avoid LNK2038 RuntimeLibrary mismatch.")
     endif()
   endif()
-  if(CMAKE_CXX_FLAGS MATCHES "(^|[ \t])[-/]MTd?([ \t]|$)" OR
-     CMAKE_CXX_FLAGS_RELEASE MATCHES "(^|[ \t])[-/]MT([ \t]|$)" OR
-     CMAKE_CXX_FLAGS_DEBUG MATCHES "(^|[ \t])[-/]MTd([ \t]|$)" OR
-     CMAKE_CXX_FLAGS_RELWITHDEBINFO MATCHES "(^|[ \t])[-/]MT([ \t]|$)")
-    message(FATAL_ERROR
-      "Seppia SDK (seppia::sdk) is built with the dynamic MSVC CRT (/MD), "
-      "but CMAKE_CXX_FLAGS selects static CRT (/MT). "
-      "Switch the consumer to /MD (MultiThreadedDLL) to avoid LNK2038 RuntimeLibrary mismatch.")
-  endif()
+  foreach(_v IN ITEMS
+      CMAKE_CXX_FLAGS
+      CMAKE_CXX_FLAGS_RELEASE
+      CMAKE_CXX_FLAGS_DEBUG
+      CMAKE_CXX_FLAGS_RELWITHDEBINFO
+      CMAKE_CXX_FLAGS_MINSIZEREL)
+    if(DEFINED ${_v} AND "${${_v}}" MATCHES "(^|[ \t])[-/]MTd?([ \t]|$)")
+      message(FATAL_ERROR
+        "Seppia SDK (seppia::sdk) is built with the dynamic MSVC CRT (/MD), "
+        "but ${_v} selects static CRT (/MT). "
+        "Switch the consumer to /MD (MultiThreadedDLL) to avoid LNK2038 RuntimeLibrary mismatch.")
+    endif()
+  endforeach()
+  unset(_v)
 endif()
 
 include(CMakeFindDependencyMacro)

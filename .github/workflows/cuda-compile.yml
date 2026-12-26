@@ -12,7 +12,9 @@ on:
       - "tests/**"
       - "CMakeLists.txt"
       - "cmake/**"
+      - "scripts/check_sdk_install.py"
       - "scripts/check_spills.py"
+      - "scripts/gate_contract.py"
       - ".github/actions/**"
       - ".github/workflows/cuda-compile.yml"
   push:
@@ -27,7 +29,9 @@ on:
       - "tests/**"
       - "CMakeLists.txt"
       - "cmake/**"
+      - "scripts/check_sdk_install.py"
       - "scripts/check_spills.py"
+      - "scripts/gate_contract.py"
       - ".github/actions/**"
       - ".github/workflows/cuda-compile.yml"
   workflow_dispatch:
@@ -175,115 +179,41 @@ jobs:
           python3 scripts/premerge_gate.py --step ctest-cpu --build build
           python3 scripts/check_dead_kernels.py --build build
 
-  windows-cu128:
-    name: Windows MSVC 2022 + CUDA 12.8 (${{ matrix.label }})
+  windows-cuda:
+    name: Windows MSVC 2022 + CUDA ${{ matrix.cuda_ver }} (${{ matrix.label }})
     runs-on: windows-2022
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          - label: "sm_89 CLI + all tests"
-            archs: "89"
-            build_tests: "ON"
-            build_targets: ""
-          - label: "sm_120 seppia + 120a probe"
-            archs: "120"
-            build_tests: "ON"
-            build_targets: "seppia test_nvfp4_mma_probe_120a"
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Windows fast build environment
-        uses: ./.github/actions/setup-windows-fast
-        with:
-          include-cuda: "true"
-
-      - name: Install Windows CUDA 12.8 Toolkit
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $installer = "$env:RUNNER_TEMP\cuda_cu128_windows_network.exe"
-          curl.exe -fsSL "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe" -o $installer
-          $p = Start-Process -FilePath $installer -ArgumentList "-s nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8" -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "CUDA 12.8 installer failed with exit code $($p.ExitCode)" }
-          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
-          if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) { throw "nvcc.exe not found at $cudaPath\bin\nvcc.exe" }
-          & "$cudaPath\bin\nvcc.exe" --version
-          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "CUDA_PATH_V12_8=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "CUDACXX=$cudaPath\bin\nvcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-
-      - name: Setup sccache (Cloudflare R2)
-        uses: ./.github/actions/setup-sccache-r2
-        with:
-          prefix: cuda-win-cu128
-          fallback-size: "4G"
-          bucket: ${{ secrets.R2_BUCKET }}
-          endpoint: ${{ secrets.R2_ENDPOINT }}
-          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-
-      - name: Setup MSVC 2022 environment
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
-      - name: Configure and build (MSVC + ${{ matrix.archs }})
-        shell: bash
-        run: |
-          set -euo pipefail
-          sccache --zero-stats || true
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=cl \
-            -DCMAKE_CXX_COMPILER=cl \
-            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded \
-            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
-            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
-            -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}" \
-            -DSEPPIA_WARNINGS_AS_ERRORS=ON \
-            -DSEPPIA_BUILD_TESTS=${{ matrix.build_tests }} \
-            -DSEPPIA_BUILD_CLI=ON
-          if [[ -n "${{ matrix.build_targets }}" ]]; then
-            cmake --build build --target ${{ matrix.build_targets }} --parallel
-          else
-            cmake --build build --parallel
-          fi
-
-      - name: Show sccache stats & stop server
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          sccache --show-stats || true
-          sccache --stop-server || true
-
-      - name: Run CUDA-built CPU tests (Windows sm_89)
-        if: ${{ matrix.build_tests == 'ON' && matrix.archs == '89' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          python scripts/premerge_gate.py --step ctest-cpu --build build
-
-  windows-cu134:
-    name: Windows MSVC 2022 + CUDA 13.4 (${{ matrix.label }})
-    runs-on: windows-2022
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: "sm_89 SDK (/MD) + tests"
+          - cuda_tag: "cu128"
+            cuda_ver: "12.8"
+            cuda_major: "12"
+            label: "sm_89 CLI + all tests"
             archs: "89"
             static_crt: "OFF"
-            build_tests: "ON"
             build_targets: ""
-          - label: "sm_120 CLI (/MT) + 120a probe"
+          - cuda_tag: "cu128"
+            cuda_ver: "12.8"
+            cuda_major: "12"
+            label: "sm_120 seppia + 120a probe"
+            archs: "120"
+            static_crt: "OFF"
+            build_targets: "seppia test_nvfp4_mma_probe_120a"
+          - cuda_tag: "cu134"
+            cuda_ver: "13.4"
+            cuda_major: "13"
+            label: "sm_89 SDK (/MD) + tests"
+            archs: "89"
+            static_crt: "OFF"
+            build_targets: ""
+          - cuda_tag: "cu134"
+            cuda_ver: "13.4"
+            cuda_major: "13"
+            label: "sm_120 CLI (/MT) + 120a probe"
             archs: "120"
             static_crt: "ON"
-            build_tests: "ON"
             build_targets: "seppia test_nvfp4_mma_probe_120a"
     steps:
       - uses: actions/checkout@v4
@@ -293,27 +223,40 @@ jobs:
         with:
           include-cuda: "true"
 
-      - name: Install Windows CUDA 13.4 Toolkit
+      - name: Install Windows CUDA ${{ matrix.cuda_ver }} Toolkit
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $installer = "$env:RUNNER_TEMP\cuda_cu134_windows_network.exe"
-          curl.exe -fsSL "https://developer.download.nvidia.com/compute/cuda/13.4.3/network_installers/cuda_13.4.3_windows_x86_64_network.exe" -o $installer
-          $p = Start-Process -FilePath $installer -ArgumentList "-s nvcc_13.4 crt_13.4 nvvm_13.4 cudart_13.4 cublas_13.4 cublas_dev_13.4" -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "CUDA 13.4 installer failed with exit code $($p.ExitCode)" }
-          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
+          if ("${{ matrix.cuda_tag }}" -eq "cu134") {
+            $url = "https://developer.download.nvidia.com/compute/cuda/13.4.3/network_installers/cuda_13.4.3_windows_x86_64_network.exe"
+            $installerArgs = "-s nvcc_13.4 crt_13.4 nvvm_13.4 cudart_13.4 cublas_13.4 cublas_dev_13.4"
+            $envSuffix = "V13_4"
+            $dllSubdir = 'bin\x64'
+          } else {
+            $url = "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe"
+            $installerArgs = "-s nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8"
+            $envSuffix = "V12_8"
+            $dllSubdir = "bin"
+          }
+          $installer = "$env:RUNNER_TEMP\cuda_${{ matrix.cuda_tag }}_windows_network.exe"
+          curl.exe -fsSL $url -o $installer
+          $p = Start-Process -FilePath $installer -ArgumentList $installerArgs -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA ${{ matrix.cuda_ver }} installer failed with exit code $($p.ExitCode)" }
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v${{ matrix.cuda_ver }}"
           if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) { throw "nvcc.exe not found at $cudaPath\bin\nvcc.exe" }
           & "$cudaPath\bin\nvcc.exe" --version
           "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "CUDA_PATH_V13_4=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_PATH_$envSuffix=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "CUDACXX=$cudaPath\bin\nvcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-          "$cudaPath\bin\x64" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          if ($dllSubdir -ne "bin") {
+            "$cudaPath\$dllSubdir" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
 
       - name: Setup sccache (Cloudflare R2)
         uses: ./.github/actions/setup-sccache-r2
         with:
-          prefix: cuda-win-cu134
+          prefix: cuda-win-${{ matrix.cuda_tag }}
           fallback-size: "4G"
           bucket: ${{ secrets.R2_BUCKET }}
           endpoint: ${{ secrets.R2_ENDPOINT }}
@@ -325,7 +268,7 @@ jobs:
         with:
           arch: x64
 
-      - name: Configure and build (MSVC + CUDA 13.4 + ${{ matrix.archs }})
+      - name: Configure and build (MSVC + CUDA ${{ matrix.cuda_ver }} + ${{ matrix.archs }})
         shell: bash
         run: |
           set -euo pipefail
@@ -341,7 +284,7 @@ jobs:
             -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}" \
             -DSEPPIA_STATIC_CRT=${{ matrix.static_crt }} \
             -DSEPPIA_WARNINGS_AS_ERRORS=ON \
-            -DSEPPIA_BUILD_TESTS=${{ matrix.build_tests }} \
+            -DSEPPIA_BUILD_TESTS=ON \
             -DSEPPIA_BUILD_CLI=ON
           if [[ -n "${{ matrix.build_targets }}" ]]; then
             cmake --build build --target ${{ matrix.build_targets }} --parallel
@@ -356,20 +299,34 @@ jobs:
           sccache --show-stats || true
           sccache --stop-server || true
 
-      - name: Run CUDA-built CPU tests & SDK install check (Windows cu134 sm_89 /MD)
-        if: ${{ matrix.static_crt == 'OFF' && matrix.build_tests == 'ON' }}
+      - name: Run CUDA-built CPU tests (Windows ${{ matrix.cuda_tag }} sm_89)
+        if: ${{ matrix.archs == '89' }}
         shell: bash
         run: |
           set -euo pipefail
           python scripts/premerge_gate.py --step ctest-cpu --build build
-          python scripts/check_sdk_install.py --build build
-
-      - name: Verify /MT CLI build blocks COMPONENT sdk install
-        if: ${{ matrix.static_crt == 'ON' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if cmake --install build --component sdk --prefix stage_sdk_reject; then
-            echo "ERROR: COMPONENT sdk install unexpectedly succeeded on SEPPIA_STATIC_CRT=ON build" >&2
-            exit 1
+          if [[ "${{ matrix.cuda_tag }}" == "cu134" ]]; then
+            python scripts/check_sdk_install.py --build build
           fi
+
+      - name: Verify /MT CLI DLL isolation & SDK install rejection
+        if: ${{ matrix.static_crt == 'ON' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $deps = (& dumpbin /dependents build\seppia.exe 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0) {
+            throw "dumpbin /dependents failed (exit $LASTEXITCODE): $deps"
+          }
+          Write-Host $deps
+          if ($deps -notmatch "(?i)cublasLt64_${{ matrix.cuda_major }}\.dll") {
+            throw "seppia.exe missing expected cublasLt64_${{ matrix.cuda_major }}.dll dependency"
+          }
+          if ($deps -match '(?i)(cudart(?:64|32)_\d+|vcruntime140[^.\s]*|msvcp140[^.\s]*|concrt140[^.\s]*)\.dll') {
+            throw "seppia.exe unexpectedly depends on dynamic CRT or cudart DLL: $($Matches[0])"
+          }
+          $sdkOut = (& cmake --install build --component sdk --prefix stage_sdk_reject 2>&1 | Out-String)
+          if ($LASTEXITCODE -eq 0) {
+            throw "COMPONENT sdk install unexpectedly succeeded on SEPPIA_STATIC_CRT=ON build: $sdkOut"
+          }
+          $global:LASTEXITCODE = 0

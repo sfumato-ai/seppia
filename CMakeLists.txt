@@ -18,8 +18,17 @@ if(SEPPIA_STATIC_CRT)
   if(SEPPIA_ENABLE_CUDA)
     set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
   endif()
-elseif(MSVC AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
-  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+else()
+  if(MSVC)
+    if(DEFINED CMAKE_MSVC_RUNTIME_LIBRARY AND NOT CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "DLL")
+      message(FATAL_ERROR "SEPPIA_STATIC_CRT=OFF requires dynamic MSVC CRT (MultiThreaded*DLL), got CMAKE_MSVC_RUNTIME_LIBRARY='${CMAKE_MSVC_RUNTIME_LIBRARY}'")
+    elseif(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+      set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    endif()
+  endif()
+  if(SEPPIA_ENABLE_CUDA)
+    set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
+  endif()
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -115,15 +124,9 @@ function(seppia_apply_warnings target)
       "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:--ptxas-options=--warn-on-local-memory-usage>"
     )
     if(MSVC)
-      if(SEPPIA_STATIC_CRT)
-        target_compile_options(${target} PRIVATE
-          "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=$<$<CONFIG:Debug>:/MTd>$<$<NOT:$<CONFIG:Debug>>:/MT>,/D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR,/utf-8,/Zc:preprocessor,/Zc:__cplusplus,/bigobj,/W4,/wd4100,/wd4244,/wd4267,/wd4324,/we4062>"
-        )
-      else()
-        target_compile_options(${target} PRIVATE
-          "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=$<$<CONFIG:Debug>:/MDd>$<$<NOT:$<CONFIG:Debug>>:/MD>,/D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR,/utf-8,/Zc:preprocessor,/Zc:__cplusplus,/bigobj,/we4062>"
-        )
-      endif()
+      target_compile_options(${target} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:preprocessor,/Zc:__cplusplus,/bigobj,/we4062>"
+      )
     else()
       target_compile_options(${target} PRIVATE
         "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Werror=return-type,-Werror=switch,-Werror=unused-function>"
@@ -1125,7 +1128,7 @@ if(SEPPIA_BUILD_TESTS)
   include("${CMAKE_CURRENT_LIST_DIR}/cmake/SeppiaTargets.cmake")
 
   seppia_add_test(cpu core_admission tests/cpu/core/admission.cpp seppia_core_host MT)
-  seppia_add_test(cpu sdk_headers_abi tests/cpu/core/sdk_headers_abi.cpp seppia_gpu_host seppia_weights seppia_edit_host seppia_tier_host MT)
+  seppia_add_test(cpu sdk_headers_abi tests/cpu/core/sdk_headers_abi.cpp seppia::sdk)
   seppia_add_test(cpu core_dma_batch_alias tests/cpu/core/dma_batch_alias.cpp seppia_core_host MT)
   seppia_add_test(cpu core_nvml_fault tests/cpu/core/nvml_fault.cpp seppia_core_host MT)
   seppia_add_test(cpu core_parse_math tests/cpu/core/parse_math.cpp seppia_core_host)

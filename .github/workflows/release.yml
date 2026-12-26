@@ -239,17 +239,32 @@ jobs:
           $dllDir = "$env:CUDA_PATH\${{ matrix.win_dll_subdir }}"
           Copy-Item "$dllDir\cublasLt64_${{ matrix.cuda_major }}.dll" stage\bin\
           $deps = (& dumpbin /dependents stage\bin\seppia.exe 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0) {
+            throw "dumpbin /dependents failed (exit $LASTEXITCODE): $deps"
+          }
           Write-Host $deps
-          if ($deps -match '(?i)(cudart64_\d+|vcruntime140|msvcp140)\.dll') {
+          if ($deps -notmatch "(?i)cublasLt64_${{ matrix.cuda_major }}\.dll") {
+            throw "seppia.exe missing expected cublasLt64_${{ matrix.cuda_major }}.dll dependency"
+          }
+          if ($deps -match '(?i)(cudart(?:64|32)_\d+|vcruntime140[^.\s]*|msvcp140[^.\s]*|concrt140[^.\s]*)\.dll') {
             throw "seppia.exe unexpectedly depends on dynamic CRT or cudart DLL: $($Matches[0])"
           }
-          $helpOut = (& .\stage\bin\seppia.exe --help 2>&1 | Out-String)
-          if ($LASTEXITCODE -ne 0 -or $helpOut -notmatch "usage:") {
-            throw "seppia.exe --help failed (exit $LASTEXITCODE): $helpOut"
+          $origPath = $env:PATH
+          $cudaNorm = $env:CUDA_PATH.TrimEnd('\')
+          $env:PATH = (($origPath -split ';') | Where-Object {
+            $_ -and -not $_.TrimEnd('\').StartsWith($cudaNorm, [System.StringComparison]::OrdinalIgnoreCase)
+          }) -join ';'
+          try {
+            $helpOut = (& .\stage\bin\seppia.exe --help 2>&1 | Out-String)
+            if ($LASTEXITCODE -ne 0 -or $helpOut -notmatch "usage:") {
+              throw "seppia.exe --help failed (exit $LASTEXITCODE): $helpOut"
+            }
+            $doctorJson = (& .\stage\bin\seppia.exe doctor --json 2>&1 | Out-String)
+            $doctorRc = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+          } finally {
+            $env:PATH = $origPath
           }
-          $doctorJson = (& .\stage\bin\seppia.exe doctor --json 2>&1 | Out-String)
-          $doctorRc = $LASTEXITCODE
-          $global:LASTEXITCODE = 0
           Write-Host $doctorJson
           if ($doctorRc -ne 0 -and $doctorRc -ne 1) {
             throw "seppia.exe doctor --json failed (exit $doctorRc): $doctorJson"

@@ -603,7 +603,6 @@ def check_m8_static(repo_root: Path) -> list[str]:
         if not cp.is_file() or "gate_contract" not in cp.read_text(encoding="utf-8", errors="replace"):
             errors.append(f"M8: {consumer} must import shared scripts/gate_contract.py")
 
-    # Wave C6.2: Windows ABI & SDK clean split ratchets
     for hdr_err in gc.scan_public_headers(repo_root / "include" / "seppia"):
         errors.append(f"M8: {hdr_err}")
     for cfg_err in gc.verify_sdk_config_crt_guard(repo_root / "cmake" / "SeppiaConfig.cmake.in"):
@@ -615,13 +614,20 @@ def check_m8_static(repo_root: Path) -> list[str]:
         "CUDA::cudart_static",
     ):
         if token not in cmake_clean:
-            errors.append(f"M8: CMakeLists.txt missing C6.2 Windows/SDK ABI token '{token}'")
+            errors.append(f"M8: CMakeLists.txt missing Windows/SDK ABI token '{token}'")
     sdk_abi_info = tests.get("sdk_headers_abi")
     if not sdk_abi_info or "cpu" not in sdk_abi_info["labels"]:
         errors.append("M8: test 'sdk_headers_abi' must be registered via seppia_add_test(cpu ...)")
     cuda_wf = repo_root / ".github" / "workflows" / "cuda-compile.yml"
-    if not cuda_wf.is_file() or "windows-cu134:" not in cuda_wf.read_text(encoding="utf-8", errors="replace"):
-        errors.append("M8: .github/workflows/cuda-compile.yml missing 'windows-cu134:' CI job")
+    if not cuda_wf.is_file():
+        errors.append("M8: .github/workflows/cuda-compile.yml missing")
+    else:
+        wf_text = cuda_wf.read_text(encoding="utf-8", errors="replace")
+        for token in ("windows-cuda:", "cu134", "SEPPIA_STATIC_CRT", "dumpbin"):
+            if token not in wf_text:
+                errors.append(
+                    f"M8: .github/workflows/cuda-compile.yml missing Windows CUDA CI coverage token '{token}'"
+                )
 
     return errors
 
