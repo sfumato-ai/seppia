@@ -1786,6 +1786,14 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
         static_cast<std::size_t>(128 - 48) * 2u * 30u * (2u * gdn_qkv + 2u * 32u) * sizeof(uint16_t);
     SEPPIA_TEST_CHECK(q4_fp.decode_scratch_bytes >= q4_base + q8_ws + gdn_extra);
 
+    SEPPIA_TEST_EQ(q4::default_gdn_stash_rows(std::size_t{12} << 30), 48);
+    SEPPIA_TEST_EQ(q4::default_gdn_stash_rows(std::size_t{16} << 30), 128);
+    SEPPIA_TEST_EQ(q4::default_gdn_stash_rows(std::size_t{24} << 30), 128);
+    models::FootprintProbeInput q4_12g = pin;
+    q4_12g.facts.vram_bytes = std::size_t{12} << 30;
+    const gpu::ModelFootprint q4_fp_12g = q4_fam->probe_footprint(q4_12g);
+    SEPPIA_TEST_CHECK(q4_fp_12g.decode_scratch_bytes + gdn_extra <= q4_fp.decode_scratch_bytes);
+
     const models::Family* q35_fam = models::find_family(models::ArchFamily::qwen35);
     SEPPIA_TEST_CHECK(q35_fam != nullptr);
     models::FootprintProbeInput q35_in{};

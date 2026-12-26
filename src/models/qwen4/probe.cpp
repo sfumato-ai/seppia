@@ -342,13 +342,13 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     std::size_t ple_host_ring_bytes = 0;
     const bool ple_uva_expected =
         has_ple && fp.supports_ple_ram && fp.aux_mmap_bytes > 0 && !in.facts.is_unified_memory;
+    const std::size_t eff_vram_bytes =
+        in.vram_budget_bytes ? std::min(in.facts.vram_bytes, *in.vram_budget_bytes)
+                             : in.facts.vram_bytes;
     if (needs_ple_staging_ring(has_ple, ple_uva_expected, eff_prefill_chunk)) {
         const std::size_t ple_dim =
             static_cast<std::size_t>(cfg.ple_embed_dim > 0 ? cfg.ple_embed_dim : k_ple_embed_dim);
         const std::size_t per_tok_bytes = ple_dim * sizeof(uint16_t);
-        const std::size_t eff_vram_bytes =
-            in.vram_budget_bytes ? std::min(in.facts.vram_bytes, *in.vram_budget_bytes)
-                                 : in.facts.vram_bytes;
         const std::size_t ram_avail_bytes =
             in.host ? in.host->mem.effective_available_bytes() : std::size_t{0};
         const std::size_t ram_headroom_bytes =
@@ -380,8 +380,11 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     const std::size_t gdn_row_bytes =
         2u * gdn_layers_u * static_cast<std::size_t>(2 * gdn_qkv_dim + 2 * gdn_vh) *
         sizeof(uint16_t);
+    const int stash_floor_rows = default_gdn_stash_rows(eff_vram_bytes);
     const std::size_t uncharged_gdn_stash_rows =
-        k_max_step_rows > 48 ? static_cast<std::size_t>(k_max_step_rows - 48) : std::size_t{0};
+        stash_floor_rows > k_tight_gdn_stash_rows
+            ? static_cast<std::size_t>(stash_floor_rows - k_tight_gdn_stash_rows)
+            : std::size_t{0};
     const std::size_t gdn_stash_floor_bytes = uncharged_gdn_stash_rows * gdn_row_bytes;
     const std::size_t non_prefill_extra = vram::sat_add(
         vram::sat_add(vram::sat_add(decode_bytes, ple_dev_bytes), mega_rollback_bytes),

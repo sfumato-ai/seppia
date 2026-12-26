@@ -522,8 +522,8 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         state_->ple_conv = reinterpret_cast<float*>(state_->ple_state_arena.data());
     }
 
-    const int max_bucket_rows =
-        static_cast<int>(pick_step_row_bucket(k_max_step_rows, effective_vram_bytes()));
+    const int max_bucket_rows = static_cast<int>(pick_step_row_bucket(
+        default_gdn_stash_rows(effective_vram_bytes()), effective_vram_bytes()));
     const int stash_rows =
         std::max({max_bucket_rows, state_->max_slots, state_->fitted_spec_verify_rows});
     allocate_gdn_stash(stash_rows);
@@ -775,7 +775,8 @@ std::size_t Qwen4Runtime::measure_decode_scratch_bytes(int max_batch_rows) const
     std::size_t decode_bytes = 4096;
     const int cap_rows = std::clamp(
         std::max(max_batch_rows,
-                 static_cast<int>(pick_step_row_bucket(k_max_step_rows, effective_vram_bytes()))),
+                 static_cast<int>(pick_step_row_bucket(
+                     default_gdn_stash_rows(effective_vram_bytes()), effective_vram_bytes()))),
         1, k_max_step_rows);
     const uint8_t base_probe_flags = static_cast<uint8_t>(
         (edit_plan_.is_active() ? k_step_flag_cvec_steer : uint8_t{0}) | k_step_flag_sparse_qsa |
