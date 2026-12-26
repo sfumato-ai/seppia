@@ -3091,6 +3091,22 @@ while True:
             self.assertTrue(m3_res["serve_identity_pass"])
             self.assertEqual(gate.evaluate_case_floors("M3_deepseek_paged_mla", m3_res), [])
 
+            nvme_ok = dict(
+                m3_res,
+                backing_tier="nvme_mmap",
+                decode_graph="OFF(tier3_nvme_experts)",
+                perf_warns=["decode_graph_off_offload_tier(x1)"],
+            )
+            self.assertEqual(gate.evaluate_case_floors("M3_deepseek_paged_mla", nvme_ok), [])
+            ram_bad = dict(nvme_ok, backing_tier="ram")
+            self.assertTrue(
+                any("decode_graph" in f for f in gate.evaluate_case_floors("M3_deepseek_paged_mla", ram_bad))
+            )
+            other_off_bad = dict(nvme_ok, decode_graph="OFF(oom)")
+            self.assertTrue(
+                any("decode_graph" in f for f in gate.evaluate_case_floors("M3_deepseek_paged_mla", other_off_bad))
+            )
+
     def test_v086_m5_m6_m7_m8_m9_specs_floors_and_red_failures(self) -> None:
         by_id = {s["id"]: s for s in gate.CASE_SPECS}
         all_m = (

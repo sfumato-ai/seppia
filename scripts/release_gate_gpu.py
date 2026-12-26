@@ -267,6 +267,7 @@ def _require_m8_field(
 TIGHT_VRAM_ALLOWED_WARN_TAGS: frozenset[str] = frozenset({"auto_embed_host"})
 CASE_ALLOWED_WARN_TAGS: dict[str, frozenset[str]] = {
     "A6_deepseek_golden": frozenset({"decode_graph_off_offload_tier"}),
+    "M3_deepseek_paged_mla": frozenset({"decode_graph_off_offload_tier"}),
     "B1_tight_20g_qwen4": TIGHT_VRAM_ALLOWED_WARN_TAGS,
     "B2_tight_12g_qwen4": TIGHT_VRAM_ALLOWED_WARN_TAGS,
     "B3_tight_12g_mistral5": TIGHT_VRAM_ALLOWED_WARN_TAGS,
@@ -1645,7 +1646,7 @@ def evaluate_case_floors(
 
     if "decode_graph" in metrics:
         allow_nvme_offload_off = (
-            case_id == "A6_deepseek_golden"
+            case_id in ("A6_deepseek_golden", "M3_deepseek_paged_mla")
             and metrics.get("backing_tier") == "nvme_mmap"
             and str(metrics["decode_graph"]) == "OFF(tier3_nvme_experts)"
         )
@@ -4231,6 +4232,8 @@ def _run_case(
         ]
         prompt = make_reuse_prompt(2048)
         followup = prompt + "\nConfirm again concisely."
+        ds_tier = detect_backing_tier(manifest["deepseek_checkpoint"]).get("tier")
+        id_allow_args = _allow_fallback_note_args(cid) if ds_tier == "nvme_mmap" else []
         with managed_server(seppia_bin, manifest["deepseek_checkpoint"], extra_args, port) as (url, log_path):
             id_rc = subprocess.run(
                 [
@@ -4240,7 +4243,7 @@ def _run_case(
                     "--concurrency", "4",
                     "--long-prompt",
                     "--strict-perf",
-                    *_allow_fallback_note_args(cid),
+                    *id_allow_args,
                 ],
                 cwd=ROOT,
                 capture_output=True,

@@ -4717,6 +4717,52 @@ void test_expected_warm_graph_count_scales_with_slot_buckets() {
     SEPPIA_TEST_CHECK(b2_exp < b20_exp);
 }
 
+void test_format_plan_json_emits_wddm_parking_and_pin_limit() {
+    auto dev_linux = make_dev(0, 24, 22);
+    dev_linux.is_wddm = false;
+    auto host_linux = make_host(64, 48, false);
+    host_linux.is_windows = false;
+    host_linux.is_wddm_host = false;
+    host_linux.pin_limit_bytes = std::size_t{40} << 30;
+    gpu::ModelFootprint fp =
+        make_moe_footprint(4, 16, 2, 1024 * k_kib, 512 * k_mib, 64 * k_mib);
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 64 * k_kib, 0};
+    fp.default_kv_format = kv::Format::fp8;
+    gpu::PlanRequest req{};
+    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 8192};
+
+    const auto p_linux = gpu::plan_memory(std::span{&dev_linux, 1}, host_linux, fp, req);
+    SEPPIA_TEST_CHECK(p_linux.is_feasible);
+    SEPPIA_TEST_CHECK(!p_linux.is_wddm);
+    SEPPIA_TEST_CHECK(p_linux.vmm_ram_parking);
+    SEPPIA_TEST_EQ(p_linux.host_pin_limit_bytes, host_linux.pin_limit_bytes);
+    const auto j_linux = nlohmann::json::parse(gpu::format_plan(p_linux, true));
+    const bool linux_wddm = j_linux.at("is_wddm").get<bool>();
+    const bool linux_park = j_linux.at("vmm_ram_parking").get<bool>();
+    const std::size_t linux_pin = j_linux.at("host_pin_limit_bytes").get<std::size_t>();
+    SEPPIA_TEST_EQ(linux_wddm, false);
+    SEPPIA_TEST_EQ(linux_park, true);
+    SEPPIA_TEST_EQ(linux_pin, host_linux.pin_limit_bytes);
+
+    auto dev_wddm = dev_linux;
+    dev_wddm.is_wddm = true;
+    auto host_wddm = host_linux;
+    host_wddm.is_wddm_host = true;
+    host_wddm.pin_limit_bytes = std::size_t{28} << 30;
+    const auto p_wddm = gpu::plan_memory(std::span{&dev_wddm, 1}, host_wddm, fp, req);
+    SEPPIA_TEST_CHECK(p_wddm.is_feasible);
+    SEPPIA_TEST_CHECK(p_wddm.is_wddm);
+    SEPPIA_TEST_CHECK(!p_wddm.vmm_ram_parking);
+    SEPPIA_TEST_EQ(p_wddm.host_pin_limit_bytes, host_wddm.pin_limit_bytes);
+    const auto j_wddm = nlohmann::json::parse(gpu::format_plan(p_wddm, true));
+    const bool wddm_wddm = j_wddm.at("is_wddm").get<bool>();
+    const bool wddm_park = j_wddm.at("vmm_ram_parking").get<bool>();
+    const std::size_t wddm_pin = j_wddm.at("host_pin_limit_bytes").get<std::size_t>();
+    SEPPIA_TEST_EQ(wddm_wddm, true);
+    SEPPIA_TEST_EQ(wddm_park, false);
+    SEPPIA_TEST_EQ(wddm_pin, host_wddm.pin_limit_bytes);
+}
+
 }  // namespace
 
 int main() {
@@ -4762,5 +4808,6 @@ int main() {
         test_auto_expand_pairs_neural_slots_with_max_slots();
         test_vram_budget_ladder_monotonic_moe_and_batch_slots();
         test_expected_warm_graph_count_scales_with_slot_buckets();
+        test_format_plan_json_emits_wddm_parking_and_pin_limit();
     });
 }

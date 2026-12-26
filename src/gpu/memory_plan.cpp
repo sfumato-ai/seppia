@@ -1977,6 +1977,9 @@ struct PlannerState {
                 best.kv_resident_disable_reason = "kv_resident_sealed_unsupported";
             }
         }
+        best.is_wddm = primary.is_wddm;
+        best.vmm_ram_parking = !host.is_windows && !host.is_wddm_host && !primary.is_wddm;
+        best.host_pin_limit_bytes = host.pin_limit_bytes;
         best.max_startable_ctx_by_fmt = max_ctx_by_fmt;
         best.refusal = refusal;
         if (!best.is_feasible) {
@@ -2257,6 +2260,9 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
         json["recommended_max_slots"] = plan.recommended_max_slots;
         json["host_kv_budget_bytes"] = plan.host_kv_budget_bytes;
         json["host_kv_disable_reason"] = plan.host_kv_disable_reason;
+        json["is_wddm"] = plan.is_wddm;
+        json["vmm_ram_parking"] = plan.vmm_ram_parking;
+        json["host_pin_limit_bytes"] = plan.host_pin_limit_bytes;
         json["runtime_pin_overhead_bytes"] = plan.runtime_pin_overhead_bytes;
         json["resolved_spill_mode"] = name_of(plan.resolved_spill_mode);
         json["has_spilled_experts"] = plan.has_spilled_experts;

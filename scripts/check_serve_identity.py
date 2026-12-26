@@ -229,8 +229,12 @@ def _check_strict_perf(
             )
             ok = False
     elif not dec.startswith("ON"):
-        failures.append(f"strict_perf: decode_graph={dec!r} (expected ON)")
-        ok = False
+        allow_nvme_offload = (
+            dec == "OFF(tier3_nvme_experts)" and "decode_graph_off_offload_tier" in allowed
+        )
+        if not allow_nvme_offload:
+            failures.append(f"strict_perf: decode_graph={dec!r} (expected ON)")
+            ok = False
     if spec and spec != "N/A" and not spec.startswith("ON"):
         failures.append(f"strict_perf: spec_graph={spec!r} (expected ON or N/A)")
         ok = False

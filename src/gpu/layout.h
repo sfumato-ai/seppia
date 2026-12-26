@@ -450,6 +450,9 @@ struct MemoryPlan {
     int recommended_max_slots = 1;
     std::size_t host_kv_budget_bytes = 0;
     std::string host_kv_disable_reason;
+    bool is_wddm = false;
+    bool vmm_ram_parking = false;
+    std::size_t host_pin_limit_bytes = 0;
     std::size_t runtime_pin_overhead_bytes = 0;
     SpillMode resolved_spill_mode = SpillMode::gpu;
     bool spill_mode_explicit = false;
