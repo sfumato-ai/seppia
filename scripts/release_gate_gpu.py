@@ -5599,6 +5599,8 @@ def main(argv: list[str] | None = None) -> int:
         case_fails = evaluate_case_floors(cid, res)
         failures.extend(case_fails)
         print(f"    -> {'PASS' if not case_fails else 'FAIL'} ({len(case_fails)} floor issues)", flush=True)
+        for cf in case_fails:
+            print(f"       - {cf}", flush=True)
 
     if executed_count == 0 and not l0_plan:
         if case_filter is not None:
