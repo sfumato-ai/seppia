@@ -279,9 +279,11 @@ class DFlash2 final : public draft::Drafter {
                         int block_size = 0, int tree_target_nodes = 0) const;
     void run_commit_proj(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows) const;
     void run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
-                    const int64_t* start_pos_dev, int64_t start_pos) const;
+                    const int64_t* start_pos_dev, int64_t start_pos);
     void run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int total_rows,
-                    const BatchCommitSegment* segments, int segment_count) const;
+                    const BatchCommitSegment* segments, int segment_count);
+    void upload_commit_rings(std::span<const BatchCommitSegment> segments, int layer_begin,
+                             int layer_count, Stream stream);
     void reset_staged_embed_anchors(Stream stream);
     std::byte* slot_ring_base(int32_t slot_id) const noexcept;
     __nv_bfloat16* slot_layer_k_ring(int32_t slot_id, int layer) const noexcept;

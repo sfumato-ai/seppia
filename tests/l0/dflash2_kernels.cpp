@@ -3233,6 +3233,115 @@ void test_dflash2_owned_q8_workspace_fallback(GpuContext& ctx) {
     }
 }
 
+void test_dflash2_batched_commit_zero_pageable_h2d(GpuContext& ctx) {
+    constexpr int k_h = 256, k_i = 256, k_nh = 4, k_nkvh = 2, k_hd = 64, k_v = 512, k_r = 64;
+    constexpr int k_taps = 2, k_cgrp = 16, k_cproj = 2 * k_taps * (k_h / k_cgrp);
+    test::TempDir tmp("dflash2_zero_pageable_h2d");
+    test::write_text_file(tmp.child("config.json"), R"({
+      "architectures":["DFlash2DraftModel"],"hidden_size":256,"intermediate_size":256,
+      "num_hidden_layers":3,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,
+      "vocab_size":512,"rms_norm_eps":1e-6,"rope_theta":10000.0,"sliding_window":64,
+      "use_sliding_window":true,"is_causal":true,
+      "dflash_config":{"block_size":8,"target_layer_ids":[0],"mask_token_id":500,
+        "conv_kernel_size":2,"conv_group_size":16,"selector_rank":64,"selector_top_k":8}
+    })");
+
+    Rng rng(1063);
+    std::deque<std::vector<uint16_t>> bf16_bufs;
+    std::vector<safetensors::WriteTensor> tensors;
+    auto push = [&](const std::string& name, std::initializer_list<int64_t> shape, double scale,
+                    double off) {
+        std::size_t n = 1;
+        for (int64_t d : shape) n *= static_cast<std::size_t>(d);
+        const auto& v = bf16_bufs.emplace_back(to_bf16(randn(rng, n, scale, off)));
+        tensors.push_back({name, weights::Storage::bf16, std::vector<int64_t>(shape),
+                           std::as_bytes(std::span<const uint16_t>(v))});
+    };
+    push("fc.weight", {k_h, k_h}, 0.1, 0.0);
+    push("hidden_norm.weight", {k_h}, 0.05, 1.0);
+    push("norm.weight", {k_h}, 0.05, 1.0);
+    push("candidate_selector.hidden_projection.weight", {k_r, k_h}, 0.1, 0.0);
+    push("candidate_selector.predecessor_codebook", {k_v, k_r}, 0.2, 0.0);
+    push("candidate_selector.successor_codebook", {k_v, k_r}, 0.2, 0.0);
+    for (int l = 0; l < 3; ++l) {
+        const std::string pfx = "layers." + std::to_string(l) + ".";
+        push(pfx + "input_layernorm.weight", {k_h}, 0.05, 1.0);
+        push(pfx + "post_attention_layernorm.weight", {k_h}, 0.05, 1.0);
+        push(pfx + "self_attn.q_norm.weight", {k_hd}, 0.05, 1.0);
+        push(pfx + "self_attn.k_norm.weight", {k_hd}, 0.05, 1.0);
+        push(pfx + "self_attn.q_proj.weight", {k_nh * k_hd, k_h}, 0.1, 0.0);
+        push(pfx + "self_attn.k_proj.weight", {k_nkvh * k_hd, k_h}, 0.1, 0.0);
+        push(pfx + "self_attn.v_proj.weight", {k_nkvh * k_hd, k_h}, 0.1, 0.0);
+        push(pfx + "self_attn.o_proj.weight", {k_h, k_nh * k_hd}, 0.1, 0.0);
+        push(pfx + "mlp.gate_proj.weight", {k_i, k_h}, 0.1, 0.0);
+        push(pfx + "mlp.up_proj.weight", {k_i, k_h}, 0.1, 0.0);
+        push(pfx + "mlp.down_proj.weight", {k_h, k_i}, 0.1, 0.0);
+        push(pfx + "attention_conv.base_kernel", {2, k_taps, k_h}, 0.1, 0.0);
+        push(pfx + "attention_conv.kernel_projection.weight", {k_cproj, k_h}, 0.1, 0.0);
+        push(pfx + "mlp_conv.base_kernel", {2, k_taps, k_h}, 0.1, 0.0);
+        push(pfx + "mlp_conv.kernel_projection.weight", {k_cproj, k_h}, 0.1, 0.0);
+    }
+    safetensors::write_file(tmp.child("model.safetensors"), tensors);
+
+    DeviceArray<uint16_t> emb_d(to_bf16(randn(rng, k_v * k_h, 0.2)));
+    DeviceArray<uint16_t> unemb_d(to_bf16(randn(rng, k_v * k_h, 0.2)));
+    DeviceArray<uint16_t> taps_d(to_bf16(randn(rng, 8 * k_h, 0.2)));
+    draft::SharedWeights shared{};
+    shared.embed = {emb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0, weights::DenseFormat::bf16};
+    shared.unembed = {unemb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0,
+                      weights::DenseFormat::bf16};
+    shared.valid_vocab_size = k_v;
+
+    draft::Settings settings{};
+    settings.weights_path = tmp.path();
+    settings.weight_format = weights::DenseFormat::bf16;
+    settings.host_codebooks = false;
+
+    const std::array<int32_t, 4> prompt_toks = {11, 22, 33, 44};
+    const std::array<int32_t, 6> batch_toks = {12, 23, 34, 45, 56, 67};
+    const std::array<int16_t, 3> non_contig_rows = {0, 2, 5};
+
+    for (bool use_graphs : {false, true}) {
+        DFlash2 df(settings, ctx.facts, use_graphs, tmp.path(), shared, 64, ctx.stream.get());
+        perf::RequestScope perf_scope;
+
+        // Preprojected non-contiguous solo commit BEFORE init_slots exercises eager batch_io_pinned_.
+        if (df.supports_bg_context_proj(6)) {
+            df.emit_graph_context_proj(taps_d.get(), 6, ctx.stream.get());
+            df.note_context_preprojected(taps_d.get(), 6, non_contig_rows);
+            df.commit_taps_only(taps_d.get(), 3, 0, ctx.stream.get());
+        }
+
+        df.init_slots(4, 0, ctx.stream.get());
+        for (int s = 0; s < 4; ++s) {
+            df.reset_slot(s, ctx.stream.get());
+            df.observe_slot(s, 0, prompt_toks, taps_d.get(), ctx.stream.get());
+        }
+
+        const std::array<draft::ObserveSlot, 2> obs = {
+            draft::ObserveSlot{.slot_id = 1,
+                               .start_pos = 4,
+                               .offset_rows = 0,
+                               .accepted_tokens = 2},
+            draft::ObserveSlot{.slot_id = 2,
+                               .start_pos = 4,
+                               .offset_rows = 3,
+                               .accepted_tokens = 2},
+        };
+        if (df.supports_bg_context_proj(6)) {
+            df.emit_graph_context_proj(taps_d.get(), 6, ctx.stream.get());
+            df.note_context_preprojected(taps_d.get(), 6);
+            df.observe_slots(obs, batch_toks, taps_d.get(), k_h, ctx.stream.get());
+        }
+        df.observe_slots(obs, batch_toks, taps_d.get(), k_h, ctx.stream.get());
+        ctx.sync();
+
+        for (int i = 0; i < perf_scope.note_count; ++i) {
+            SEPPIA_TEST_CHECK(perf_scope.notes[static_cast<std::size_t>(i)].tag != "pageable_h2d");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3276,5 +3385,6 @@ int main() {
         test_selector_tree_flexible_64_and_guards(ctx);
         test_dflash2_clear_caches_and_recapture(ctx);
         test_dflash2_owned_q8_workspace_fallback(ctx);
+        test_dflash2_batched_commit_zero_pageable_h2d(ctx);
     });
 }

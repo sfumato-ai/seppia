@@ -977,11 +977,11 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
     }
 }
 
-template <class FillRingsFn>
+template <class UploadRingsFn>
 void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                       const int64_t* start_pos_dev, int64_t start_pos,
                       const BatchCommitSegment* segments, int segment_count,
-                      FillRingsFn&& fill_rings) {
+                      UploadRingsFn&& upload_rings) {
     if (rows <= 0) return;
     auto commit_scope = c.scope();
     const Config& cfg = *v.cfg;
@@ -1011,20 +1011,10 @@ void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps
             if (segments != nullptr && segment_count > 0) {
                 SEPPIA_CHECK(v.commit_rings_dev != nullptr,
                              "dflash2::run_commit_graph: missing commit_rings_dev");
-                cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-                CUDA_CHECK(cudaStreamIsCapturing(c.stream, &cap_status));
-                SEPPIA_CHECK(cap_status == cudaStreamCaptureStatusNone,
-                             "dflash2::run_commit_graph: cannot capture stack BatchCommitRings H2D");
-                perf::state().note("pageable_h2d",
-                                   "dflash2::run_commit_graph: pageable BatchCommitRings upload");
-                BatchCommitRings rings{};
-                rings.segment_count = segment_count;
-                for (int i = 0; i < segment_count; ++i) rings.segments[i] = segments[i];
-                fill_rings(l, rings);
+                if ((l % k_max_batch_layers) == 0) {
+                    upload_rings(l, std::min(k_max_batch_layers, cfg.num_layers - l));
+                }
                 BatchCommitRings* rings_dev = &v.commit_rings_dev[l % k_max_batch_layers];
-                CUDA_CHECK(cudaMemcpyAsync(rings_dev, &rings, sizeof(BatchCommitRings),
-                                           cudaMemcpyHostToDevice, c.stream));
-                cuda::sync_setup(c.stream);
                 kernels::fused_kv_norm_rope_store_dev(
                     kv.data, ly.k_norm.weight, rings_dev, rows, cfg.num_kv_heads, cfg.head_dim,
                     cfg.rms_norm_eps, cfg.rope_theta, layer_ring, c.stream, layer_rope);
@@ -1046,7 +1036,7 @@ Scratch measure_scratch(const Config& cfg, const WeightSet& core, const Placemen
     const CommitView cv{&cfg, 0, {}, core.fc, core.hidden_norm, core.layers, nullptr};
     for (int rows = 1; rows <= k_ctx_chunk_rows; ++rows) {
         auto c = nn::Ctx::measure();
-        run_commit_graph(cv, c, nullptr, rows, nullptr, 0, nullptr, 0, [](int, BatchCommitRings&) {});
+        run_commit_graph(cv, c, nullptr, rows, nullptr, 0, nullptr, 0, [](int, int) {});
         out.commit = std::max(out.commit, c.total_bytes());
     }
 
@@ -1206,8 +1196,7 @@ std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat
     cv.layers = layers;
 
     nn::Ctx c = nn::Ctx::measure();
-    run_commit_graph(cv, c, nullptr, max_chunk_rows, nullptr, 0, nullptr, 0,
-                     [](int, BatchCommitRings&) {});
+    run_commit_graph(cv, c, nullptr, max_chunk_rows, nullptr, 0, nullptr, 0, [](int, int) {});
     return c.total_bytes();
 }
 
@@ -1374,7 +1363,7 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode, int num_s
 }
 
 void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
-                         const int64_t* start_pos_dev, int64_t start_pos) const {
+                         const int64_t* start_pos_dev, int64_t start_pos) {
     std::optional<seppia::kernels::dense::Q8WorkspaceScope> q8_scope;
     if (!c.is_measuring() && shared_.q8_workspace_dev != nullptr) {
         q8_scope.emplace(shared_.q8_workspace_dev, shared_.q8_workspace_bytes);
@@ -1382,11 +1371,11 @@ void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int row
     const CommitView cv{&cfg_,   ring_slots_, layer_ring_slots_, fc_, hidden_norm_,
                         layers_, nullptr};
     run_commit_graph(cv, c, taps_bf16_dev, rows, start_pos_dev, start_pos, nullptr, 0,
-                     [](int, BatchCommitRings&) {});
+                     [](int, int) {});
 }
 
 void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int total_rows,
-                         const BatchCommitSegment* segments, int segment_count) const {
+                         const BatchCommitSegment* segments, int segment_count) {
     std::optional<seppia::kernels::dense::Q8WorkspaceScope> q8_scope;
     if (!c.is_measuring() && shared_.q8_workspace_dev != nullptr) {
         q8_scope.emplace(shared_.q8_workspace_dev, shared_.q8_workspace_bytes);
@@ -1398,12 +1387,11 @@ void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int tot
                         hidden_norm_,
                         layers_,
                         batch_params_dev_ ? batch_params_dev_->commit_rings : nullptr};
+    const std::span<const BatchCommitSegment> seg_span(
+        segments, static_cast<std::size_t>(std::max(0, segment_count)));
     run_commit_graph(cv, c, taps_bf16_dev, total_rows, nullptr, 0, segments, segment_count,
-                     [this, segments, segment_count](int layer, BatchCommitRings& rings) {
-                         for (int i = 0; i < segment_count; ++i) {
-                             rings.k_rings[i] = slot_layer_k_ring(segments[i].slot_id, layer);
-                             rings.v_rings[i] = slot_layer_v_ring(segments[i].slot_id, layer);
-                         }
+                     [this, seg_span, stream = c.stream](int layer_begin, int layer_count) {
+                         upload_commit_rings(seg_span, layer_begin, layer_count, stream);
                      });
 }
 

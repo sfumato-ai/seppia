@@ -1050,6 +1050,15 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         perf::state().note("unpinned_host", "dflash2: cascade IO staging fell back to pageable");
     }
     cascade_io_pinned_ = pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(k_cascade_io_bytes);
+    auto batch_pinned = cuda::try_pin(sizeof(BatchDeviceParams));
+    if (!batch_pinned) {
+        perf::state().note("unpinned_host", "dflash2: batch params buffer fell back to pageable");
+    }
+    batch_io_pinned_ = batch_pinned ? std::move(*batch_pinned)
+                                    : cuda::PinnedHost::unpinned(sizeof(BatchDeviceParams));
+    batch_draft_done_ = cuda::Event::create();
+    batch_commit_h2d_done_ = cuda::Event::create();
+    batch_draft_h2d_done_ = cuda::Event::create();
     init_shortlist(plan, selected->compact, stream);
     cuda::sync_setup(stream);
     SEPPIA_CHECK(workspace_bytes() == choice.device_bytes, "dflash2: retained placement mismatch");

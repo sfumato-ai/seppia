@@ -421,7 +421,8 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
 
     if (use_preproj) {
         if (preproj_idx_count == rows) {
-            BatchCommitRings base_rings{};
+            std::array<BatchCommitSegment, k_max_block_size> segs{};
+            int seg_count = 0;
             int max_row_end = 0;
             for (int i = 0; i < rows; ) {
                 const int row_start = static_cast<int>(preproj_indices[static_cast<std::size_t>(i)]);
@@ -431,26 +432,25 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
                            row_start + run_len) {
                     ++run_len;
                 }
-                base_rings.segments[base_rings.segment_count++] =
+                segs[static_cast<std::size_t>(seg_count++)] =
                     BatchCommitSegment{0, row_start, run_len, static_cast<int64_t>(start_pos + i)};
                 max_row_end = std::max(max_row_end, row_start + run_len);
                 i += run_len;
             }
+            const std::span<const BatchCommitSegment> seg_span(
+                segs.data(), static_cast<std::size_t>(seg_count));
             for (int l = 0; l < cfg_.num_layers; ++l) {
-                const LayerWeights& ly = layers_[static_cast<std::size_t>(l)];
-                BatchCommitRings rings = base_rings;
-                for (int s = 0; s < rings.segment_count; ++s) {
-                    rings.k_rings[s] = ly.k_ring;
-                    rings.v_rings[s] = ly.v_ring;
+                if ((l % k_max_batch_layers) == 0) {
+                    upload_commit_rings(
+                        seg_span, l, std::min(k_max_batch_layers, cfg_.num_layers - l), stream);
                 }
+                const LayerWeights& ly = layers_[static_cast<std::size_t>(l)];
                 const __nv_bfloat16* kv =
                     ctx_kv_proj_dev_ +
                     static_cast<std::size_t>(l) *
                         static_cast<std::size_t>(ctx_kv_proj_layer_stride_elems_);
                 BatchCommitRings* rings_dev =
                     &batch_params_dev_->commit_rings[l % k_max_batch_layers];
-                CUDA_CHECK(cudaMemcpyAsync(rings_dev, &rings, sizeof(BatchCommitRings),
-                                           cudaMemcpyHostToDevice, stream));
                 kernels::fused_kv_norm_rope_store_dev(
                     kv, ly.k_norm.weight, rings_dev, max_row_end, cfg_.num_kv_heads, cfg_.head_dim,
                     cfg_.rms_norm_eps, cfg_.rope_theta,
