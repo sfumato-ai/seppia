@@ -2156,6 +2156,51 @@ void test_linux_24g_qwen4_vram_budget_non_double_sub() {
                    24 * k_gib - 256 * k_mib);
 }
 
+void test_kv_pool_tokens_and_floor_override() {
+    const std::size_t slab_bytes = 1760 * k_kib;
+    const std::size_t static_bytes = 2800 * k_mib;
+    gpu::ModelFootprint fp =
+        make_moe_footprint(40, 256, 8, slab_bytes, static_bytes, 500 * k_mib);
+    fp.supports_nvme_experts = false;
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 164 * k_kib, 0};
+
+    const std::array<gpu::DeviceSnapshot, 1> dev{make_dev(0, 24, 23, false, false, true)};
+    const gpu::HostSnapshot host = make_host(64, 48, false);
+
+    {
+        gpu::PlanRequest req{};
+        req.kv_format = kv::Format::fp8;
+        req.is_kv_format_explicit = true;
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
+        req.kv_grow = true;
+        req.has_drafter = true;
+        req.max_decode_m = 8;
+        req.kv_pool_tokens = 4096;
+        const gpu::MemoryPlan p = gpu::plan_memory(dev, host, fp, req);
+        assert_plan_conservation(p, dev, fp);
+        SEPPIA_TEST_CHECK(p.is_feasible);
+        SEPPIA_TEST_EQ(p.fitted_ctx_tokens, 4096);
+        SEPPIA_TEST_EQ(p.kv_reserved_pages, 256);
+        SEPPIA_TEST_EQ(p.kv_initial_mapped_pages, 256);
+    }
+
+    {
+        gpu::PlanRequest req{};
+        req.kv_format = kv::Format::fp8;
+        req.is_kv_format_explicit = true;
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
+        req.kv_grow = true;
+        req.has_drafter = true;
+        req.max_decode_m = 8;
+        req.kv_pool_floor_tokens = 32768;
+        const gpu::MemoryPlan p = gpu::plan_memory(dev, host, fp, req);
+        assert_plan_conservation(p, dev, fp);
+        SEPPIA_TEST_CHECK(p.is_feasible);
+        SEPPIA_TEST_EQ(p.kv_floor_pages, 2048);
+        SEPPIA_TEST_CHECK(p.kv_initial_mapped_pages >= 2048);
+    }
+}
+
 void test_probe_vs_finalize_reserve_vs_pool_ssot() {
     const gpu::DeviceSnapshot dev24 = make_dev(0, 24, 23, false, false, true);
     const gpu::HostSnapshot host64 = make_host(64, 48, false);
@@ -4567,5 +4612,6 @@ int main() {
         test_issue589_vision_dynamic_preserves_checkpoint_slot();
         test_m2_per_format_kv_footprint_and_pruned_graphs();
         test_issue557_24g_qwen4_minimal_elastic_and_ple_ram();
+        test_kv_pool_tokens_and_floor_override();
     });
 }

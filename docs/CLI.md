@@ -77,6 +77,8 @@ Shared by `serve`, `bench`, `ppl`, `validate`, `warmup`, and `plan`. Flags marke
 | `--layer-policy SPEC` *(advanced)* | `SEPPIA_LAYER_POLICY` | — | Per-layer dense weight precision override (syntax below) |
 | `--quant-override-dir DIR` *(advanced)* | `SEPPIA_QUANT_OVERRIDE_DIR` | — | Directory containing GPTQ INT4 Safetensors per-layer overrides |
 | `--kv-grow [on\|off]`, `--no-kv-grow` | `SEPPIA_KV_GROW` | `on` | Elastic CUDA VMM KV cache growth on demand (`on/off/1/0/true/false`; bare `--kv-grow` sets `on`; `--no-kv-grow` aliases `off`) |
+| `--kv-pool-tokens N\|off` *(advanced)* | `SEPPIA_KV_POOL_TOKENS` | `off` | Cap KV pool context extent to `N` tokens (`>= 16`); `off` plans against `--ctx` |
+| `--kv-pool-floor-tokens N` *(advanced)* | `SEPPIA_KV_POOL_FLOOR_TOKENS` | `0` | Minimum KV tokens mapped at boot (`>= 0`; default: prefill chunk + grow steady floor) |
 | `--prompt-skip [on\|off]`, `--no-prompt-skip` *(advanced)* | `SEPPIA_PROMPT_SKIP` | `on` | Prefill tail-only prompt skip optimization |
 | `--multi-slot-spec [on\|off]`, `--no-multi-slot-spec` *(advanced)* | `SEPPIA_MULTI_SLOT_SPEC` | `on` | Multi-slot speculative decoding |
 | `--qcache-dir DIR` *(advanced)* | `SEPPIA_QCACHE_DIR` | `~/.cache/seppia/qcache` | Directory for the on-disk quantized dense weight cache (`.qcache`) |
@@ -509,6 +511,8 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_CUDA_GRAPHS` | `--cuda-graphs` | `1` (on) | Boolean; enable (`1`) or disable (`0`) CUDA Graph capture/replay |
 | `SEPPIA_STRICT_FASTPATH` | `--strict-fastpath` | `0` (off) | Boolean; fail requests on any `[seppia:perf:warn]` fast-path drop or runtime fallback |
 | `SEPPIA_KV_GROW` | `--kv-grow` | `1` (on) | Boolean; enable (`1`) or disable (`0`) elastic CUDA VMM KV cache growth |
+| `SEPPIA_KV_POOL_TOKENS` | `--kv-pool-tokens` | `off` | Cap KV pool context extent (`>= 16` or `off`) |
+| `SEPPIA_KV_POOL_FLOOR_TOKENS` | `--kv-pool-floor-tokens` | `0` | Minimum KV tokens mapped at boot (`>= 0`) |
 | `SEPPIA_KV_IDLE_RECLAIM_MS` | `--kv-idle-reclaim-ms` | `60000` | Idle delay in ms before elastic VMM KV shrink (`0` disables automatic idle shrink) |
 | `SEPPIA_PROMPT_SKIP` | `--prompt-skip` | `1` (on) | Boolean; enable (`1`) or disable (`0`) prefill tail-only prompt skip |
 | `SEPPIA_MULTI_SLOT_SPEC` | `--multi-slot-spec` | `1` (on) | Boolean; enable (`1`) or disable (`0`) multi-slot speculative decoding |

@@ -342,6 +342,26 @@ void test_off_tokens_budgets_xdg_vision_scales_and_idle_reclaim() {
         std::invalid_argument);
 
     {
+        const Options opt = build_opts(
+            {"seppia", "/tmp/m", "--kv-pool-tokens", "65536", "--kv-pool-floor-tokens", "4096"});
+        SEPPIA_TEST_CHECK(opt.kv_pool_tokens.has_value());
+        SEPPIA_TEST_EQ(*opt.kv_pool_tokens, 65536);
+        SEPPIA_TEST_EQ(opt.kv_pool_floor_tokens, 4096);
+        const Options opt_off = build_opts({"seppia", "/tmp/m", "--kv-pool-tokens", "off"});
+        SEPPIA_TEST_CHECK(!opt_off.kv_pool_tokens.has_value());
+        SEPPIA_TEST_THROWS(
+            (void)build_opts({"seppia", "/tmp/m", "--kv-pool-floor-tokens", "-1"}),
+            std::invalid_argument);
+        SEPPIA_TEST_THROWS(
+            (void)build_opts({"seppia", "/tmp/m", "--kv-pool-tokens", "8"}),
+            std::invalid_argument);
+        SEPPIA_TEST_THROWS(
+            (void)build_opts(
+                {"seppia", "/tmp/m", "--kv-pool-tokens", "1024", "--kv-pool-floor-tokens", "2048"}),
+            std::invalid_argument);
+    }
+
+    {
         test::TempDir tmp("wave_r3_xdg");
         const auto xdg = tmp.child("xdg_cache");
         test::ScopedEnv clear_dir("SEPPIA_KV_DISK_DIR", nullptr);

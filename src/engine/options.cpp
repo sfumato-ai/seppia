@@ -663,6 +663,18 @@ Options options_from_env(Options base) {
     if (!env::str("SEPPIA_KV_GROW").empty()) {
         base.kv_grow = parse_env_bool("SEPPIA_KV_GROW");
     }
+    if (const std::string v = env::str("SEPPIA_KV_POOL_TOKENS"); !v.empty()) {
+        const std::string_view trimmed = parse::trim_ascii(v);
+        if (is_off_token(trimmed)) {
+            base.kv_pool_tokens.reset();
+        } else {
+            base.kv_pool_tokens = parse::number<int>("SEPPIA_KV_POOL_TOKENS", v, trimmed);
+        }
+    }
+    if (const std::string v = env::str("SEPPIA_KV_POOL_FLOOR_TOKENS"); !v.empty()) {
+        base.kv_pool_floor_tokens =
+            parse::number<int>("SEPPIA_KV_POOL_FLOOR_TOKENS", v, parse::trim_ascii(v));
+    }
     if (const std::string v = env::str("SEPPIA_KV_RESIDENT"); !v.empty()) {
         parse_kv_resident("SEPPIA_KV_RESIDENT", v, base.kv_resident_mode,
                           base.kv_resident_tokens);

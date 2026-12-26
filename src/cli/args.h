@@ -173,6 +173,8 @@ struct EngineFlags {
     std::vector<std::string> control_vector;
     std::string control_layer_range;
     std::string kv_host_budget;
+    std::string kv_pool_tokens;
+    std::string kv_pool_floor_tokens;
     std::string vram_budget;
     std::string vram_reserve;
     std::string vram_reserve_mib;

@@ -698,6 +698,13 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.alias("--kv-disk-dir", "--kv-disk");
     ap.option("--kv-disk-budget", "SIZE", "NVMe KV parking budget (default: 16gb with --kv-disk)",
               &f.kv_disk_budget);
+    ap.advanced_option("--kv-pool-tokens", "N|off",
+                       "cap KV pool context extent to N tokens (>= 16); "
+                       "off = plan against --ctx (default)",
+                       &f.kv_pool_tokens);
+    ap.advanced_option("--kv-pool-floor-tokens", "N",
+                       "minimum KV tokens mapped at boot (default: prefill chunk + grow steady)",
+                       &f.kv_pool_floor_tokens);
     ap.option("--device", "N", "CUDA device index (default: 0)", &f.device);
 
     ap.section("advanced engine options");
@@ -1017,6 +1024,19 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         } else {
             opt.tier.disk_dir = v == "auto" ? default_kv_disk_dir() : os::path_from_utf8(trimmed);
         }
+    }
+    if (ap.given("--kv-pool-tokens")) {
+        const std::string_view trimmed = parse::trim_ascii(f.kv_pool_tokens);
+        if (is_off_token(trimmed)) {
+            opt.kv_pool_tokens.reset();
+        } else {
+            opt.kv_pool_tokens = parse::number<int>("--kv-pool-tokens", f.kv_pool_tokens, trimmed);
+        }
+    }
+    if (ap.given("--kv-pool-floor-tokens")) {
+        opt.kv_pool_floor_tokens =
+            parse::number<int>("--kv-pool-floor-tokens", f.kv_pool_floor_tokens,
+                               parse::trim_ascii(f.kv_pool_floor_tokens));
     }
     if (default_kv_disk && !kv_disk_disabled && !opt.tier.disk_dir.has_value()) {
         opt.tier.disk_dir = default_kv_disk_dir();

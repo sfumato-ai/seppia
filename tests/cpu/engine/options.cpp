@@ -140,9 +140,14 @@ void test_env_parsing() {
     test::ScopedEnv e_graphs("SEPPIA_CUDA_GRAPHS", "0");
     test::ScopedEnv e_cb("SEPPIA_DFLASH2_HOST_CODEBOOKS", nullptr);
     test::ScopedEnv e_suf("SEPPIA_DFLASH2_SUFFIX", nullptr);
+    test::ScopedEnv e_pool("SEPPIA_KV_POOL_TOKENS", "65536");
+    test::ScopedEnv e_pool_floor("SEPPIA_KV_POOL_FLOOR_TOKENS", "4096");
 
     const Options opt = options_from_env();
     SEPPIA_TEST_EQ(opt.checkpoint_slots.value_or(-1), 3);
+    SEPPIA_TEST_CHECK(opt.kv_pool_tokens.has_value());
+    SEPPIA_TEST_EQ(*opt.kv_pool_tokens, 65536);
+    SEPPIA_TEST_EQ(opt.kv_pool_floor_tokens, 4096);
     SEPPIA_TEST_EQ(opt.model_path.string(), std::string("/tmp/inkling-test"));
     SEPPIA_TEST_CHECK(opt.vision_path == std::filesystem::path("/tmp/mmproj.gguf"));
     SEPPIA_TEST_EQ(opt.device_index, 1);
