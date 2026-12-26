@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -1402,6 +1403,174 @@ void NemochonkRuntime::emit_transformer_block(
     if (!c.is_measuring()) {
         maybe_dump(block_idx, "streams", streams.data, streams.numel() * sizeof(float), true,
                    c.stream);
+    }
+}
+
+void NemochonkRuntime::emit_moe_block_pre_waves(
+    nn::Ctx& c, int block_idx, nn::Tensor<float> streams, nn::Tensor<__nv_bfloat16> x_mixer,
+    nn::Tensor<__nv_bfloat16> mixer_out, nn::Tensor<__nv_bfloat16> x_ffn,
+    nn::Tensor<__nv_bfloat16> x_moe_pre, int rows, int pos0, bool sparse_dsa,
+    const int32_t* block_table, int max_pages, int slot_id,
+    const kernels::PrefillMissStage& spill_stage, nn::Tensor<__nv_bfloat16> x_lat_out,
+    int32_t* idx_out, float* wts_out, float* lat_out_f32) {
+    auto bsc = c.scope();
+    const ArchConfig& arch = weights_->arch;
+    const int dim = model_.hidden;
+    const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(block_idx)];
+    const bool pre_moe_shortcut = arch.shortcut_moe_pos1;
+
+    kernels_nc::WideResOutSpec o0{
+        .read_w3 = lw.hc_attn.read,
+        .norm_w = lw.attn_norm,
+        .out_bf16 = x_mixer.data,
+    };
+    if (pre_moe_shortcut) {
+        kernels_nc::WideResOutSpec o1{
+            .read_w3 = lw.hc_moe_read,
+            .norm_w = lw.ffn_pre_exp_norm,
+            .out_bf16 = x_moe_pre.data,
+        };
+        kernels_nc::wide_res_read_norm_dual(streams.data, o0, o1, rows, dim, model_.rms_norm_eps,
+                                            c.stream, false, false);
+    } else {
+        kernels_nc::wide_res_read_norm(streams.data, o0.read_w3, o0.norm_w, o0.out_bf16, rows, dim,
+                                       model_.rms_norm_eps, c.stream, nullptr, nullptr, false,
+                                       false, false);
+    }
+
+    {
+        auto mixer_sc = c.scope();
+        if (lw.mixer == MixerKind::gdp) {
+            run_gdp_block(c, lw, x_mixer, mixer_out, rows, true, false, nullptr, 1, slot_id,
+                          nullptr, nullptr);
+        } else {
+            run_dsa_block(c, lw, x_mixer, mixer_out, rows, pos0, nullptr, true, sparse_dsa,
+                          block_table, max_pages, nullptr, 1, slot_id, nullptr, nullptr);
+        }
+    }
+
+    const kernels_nc::WideResOutSpec ffn_o0{
+        .read_w3 = lw.hc_ffn.read,
+        .norm_w = lw.ffn_norm,
+        .out_bf16 = x_ffn.data,
+    };
+    kernels_nc::wide_res_write_mix_read_norm(streams.data, lw.hc_attn.mix, lw.hc_attn.write,
+                                             mixer_out.data, nullptr, nullptr, ffn_o0, nullptr,
+                                             rows, dim, model_.rms_norm_eps, c.stream, false,
+                                             false);
+
+    nn::Tensor<const __nv_bfloat16> x_routed = pre_moe_shortcut ? x_moe_pre : x_ffn;
+    nn::Linear{lw.moe.latent_down, nullptr, &facts(), &paths()}.forward(c, x_routed, x_lat_out);
+
+    const kernels::moe::Shape mshape = make_latent_moe_shape(arch, model_);
+    {
+        auto rsc = c.scope();
+        auto router_logits = c.alloc<float>(rows, model_.experts);
+        {
+            auto bsc_gemm = c.scope();
+            auto blas_ws = c.alloc_ws(kernels::blas::k_default_workspace_bytes);
+            kernels::blas::bf16_gemm(x_routed.data, model_.hidden, lw.moe.router_w, model_.hidden,
+                                     router_logits.data, model_.experts, true, rows, model_.experts,
+                                     model_.hidden, blas_ws.data, blas_ws.bytes, c.stream,
+                                     paths().prefill_gemm, facts().sms);
+        }
+        kernels::moe::topk(router_logits.data, lw.moe.router_bias, rows, idx_out, wts_out, nullptr,
+                           c.stream, mshape, model_.router_score, model_.routed_scaling_factor,
+                           nullptr, nullptr);
+    }
+
+    if (state_->active_spill_prefill != nullptr) {
+        state_->active_spill_prefill->record_pe128(lw.moe.spill_index, rows, idx_out, c.stream);
+    }
+
+    const kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
+                                      state_->moe_counters, state_->moe_counter_bytes};
+    nn::MoE moe{
+        .experts = lw.moe.experts,
+        .router_w = nullptr,
+        .router_bias = lw.moe.router_bias,
+        .facts = &facts(),
+        .paths = &paths(),
+        .shape = mshape,
+        .blas_workspace_bytes = kernels::blas::k_default_workspace_bytes,
+        .lora = nullptr,
+        .router_score = model_.router_score,
+        .routed_scaling_factor = model_.routed_scaling_factor,
+        .router_bias_alt = nullptr,
+    };
+    moe.prefill_staged_wave_chunk(
+        c, nn::Tensor<const __nv_bfloat16>{x_lat_out.data, rows, arch.moe_latent_dim}, idx_out,
+        wts_out, lw.moe.experts, spill_stage.slot_table_dev, 0, std::numeric_limits<int>::max(),
+        true, lat_out_f32, mws, spill_stage);
+}
+
+void NemochonkRuntime::emit_moe_block_wave_chunk(
+    nn::Ctx& c, int block_idx, nn::Tensor<const __nv_bfloat16> x_lat, const int32_t* idx_dev,
+    const float* wts_dev, const weights::Expert& wave_experts, int slot_begin, int slot_end,
+    float* lat_out_f32, const kernels::PrefillMissStage& spill_stage) {
+    const ArchConfig& arch = weights_->arch;
+    const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(block_idx)];
+    const kernels::moe::Shape mshape = make_latent_moe_shape(arch, model_);
+    const kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
+                                      state_->moe_counters, state_->moe_counter_bytes};
+    nn::MoE moe{
+        .experts = lw.moe.experts,
+        .router_w = nullptr,
+        .router_bias = lw.moe.router_bias,
+        .facts = &facts(),
+        .paths = &paths(),
+        .shape = mshape,
+        .blas_workspace_bytes = kernels::blas::k_default_workspace_bytes,
+        .lora = nullptr,
+        .router_score = model_.router_score,
+        .routed_scaling_factor = model_.routed_scaling_factor,
+        .router_bias_alt = nullptr,
+    };
+    moe.prefill_staged_wave_chunk(c, x_lat, idx_dev, wts_dev, wave_experts,
+                                  spill_stage.miss_slot_map_dev, slot_begin, slot_end, false,
+                                  lat_out_f32, mws, spill_stage);
+}
+
+void NemochonkRuntime::emit_moe_block_post_waves(
+    nn::Ctx& c, int block_idx, nn::Tensor<float> streams, nn::Tensor<__nv_bfloat16> x_ffn,
+    nn::Tensor<__nv_bfloat16> ffn_out, nn::Tensor<__nv_bfloat16> moe_routed_out,
+    const float* lat_out_f32, int rows, __nv_bfloat16* taps_out) {
+    auto bsc = c.scope();
+    const ArchConfig& arch = weights_->arch;
+    const int dim = model_.hidden;
+    const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(block_idx)];
+
+    auto lat_norm = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
+    kernels::norm::rms_norm(lat_out_f32, lw.moe.routed_norm, rows, arch.moe_latent_dim,
+                            model_.rms_norm_eps, lat_norm.data,
+                            static_cast<cudaStream_t>(c.stream));
+    nn::Linear{lw.moe.latent_up, nullptr, &facts(), &paths()}.forward(c, lat_norm, moe_routed_out);
+
+    kernels_nc::wide_res_read_norm(streams.data, lw.hc_ffn.read, lw.ffn_norm, x_ffn.data, rows, dim,
+                                   model_.rms_norm_eps, c.stream, nullptr, nullptr, false, false,
+                                   false);
+    run_sqrelu_mlp(c, lw.moe.shared_w1, lw.moe.shared_w2, arch.act_clamp, x_ffn, nullptr, ffn_out,
+                   facts(), paths());
+
+    const edit::Visit mlp_edit = edit_plan_.mlp_at(block_idx);
+    const float* steer_f32 = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
+    kernels_nc::wide_res_write_mix(streams.data, lw.hc_ffn.mix, lw.hc_ffn.write, ffn_out.data,
+                                   moe_routed_out.data, rows, dim, c.stream, steer_f32, false);
+
+    const int tslot =
+        (taps_out != nullptr && num_taps_ > 0 && block_idx < static_cast<int>(tap_slot_.size()))
+            ? tap_slot_[static_cast<std::size_t>(block_idx)]
+            : -1;
+    if (tslot >= 0) {
+        void* const tap_ptr = static_cast<void*>(
+            taps_out + static_cast<std::size_t>(tslot) * static_cast<std::size_t>(dim));
+        const int tap_stride = num_taps_ * dim;
+        const float* const read_w3 =
+            (block_idx + 1 < static_cast<int>(weights_->layers.size()))
+                ? weights_->layers[static_cast<std::size_t>(block_idx + 1)].hc_attn.read
+                : weights_->hc_head_read;
+        kernels_nc::wide_res_read_bf16(streams.data, read_w3, tap_ptr, tap_stride, rows, dim,
+                                       c.stream, false);
     }
 }
 

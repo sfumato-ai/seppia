@@ -121,6 +121,14 @@ struct MoE {
                  const PrefillMissStage* prefill_miss_stage = nullptr,
                  std::int32_t* top_idx_out = nullptr) const;
 
+    void prefill_staged_wave_chunk(Ctx& c, Tensor<const __nv_bfloat16> x,
+                                   const std::int32_t* idx_dev, const float* wts_dev,
+                                   const weights::Expert& wave_experts,
+                                   const std::int32_t* slot_map_dev, int slot_begin, int slot_end,
+                                   bool is_hit_pass, float* out_f32,
+                                   const kernels::moe::Workspace& ws,
+                                   const PrefillMissStage& stage) const;
+
     Tensor<__nv_bfloat16> prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                                   const kernels::moe::Workspace& ws = {},
                                   const kernels::moe::cache::Table* cache = nullptr,

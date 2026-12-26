@@ -917,4 +917,116 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
                             alt_bias_mask, prefill_miss_stage, top_idx_out);
 }
 
+void MoE::prefill_staged_wave_chunk(Ctx& c, Tensor<const __nv_bfloat16> x,
+                                    const std::int32_t* idx_dev, const float* wts_dev,
+                                    const weights::Expert& wave_experts,
+                                    const std::int32_t* slot_map_dev, int slot_begin, int slot_end,
+                                    bool is_hit_pass, float* out_f32,
+                                    const kernels::moe::Workspace& ws,
+                                    const PrefillMissStage& stage) const {
+    const int tokens = x.rows;
+    if (tokens <= 0) return;
+    SEPPIA_CHECK(idx_dev != nullptr && wts_dev != nullptr && out_f32 != nullptr &&
+                     slot_map_dev != nullptr && stage.slot_table_dev != nullptr &&
+                     stage.miss_slot_map_dev != nullptr,
+                 "MoE::prefill_staged_wave_chunk: null pointer");
+    const gpu::Facts& f = detail::resolve_facts(facts);
+    const gpu::Paths& p = detail::resolve_paths(paths);
+    const kernels::moe::LaunchConfig pol = moe_policy(f, p);
+    const bool has_lora_up = (lora != nullptr && lora->has_up());
+    const bool has_lora_down = (lora != nullptr && lora->has_down());
+    const bool use_mxfp4_w4a8 =
+        !has_lora_up && !has_lora_down && experts.w13_factor == nullptr &&
+        experts.w2_factor == nullptr && experts.w13_format == weights::ExpertFormat::mxfp4 &&
+        experts.w2_format == weights::ExpertFormat::mxfp4 &&
+        kernels::moe::wgemm_mxfp4_w4a8_supported(experts.w13_format, experts.gate_up, true, pol,
+                                                 shape) &&
+        kernels::moe::wgemm_mxfp4_w4a8_supported(experts.w2_format,
+                                                 weights::GateUpLayout::nongated, false, pol,
+                                                 shape);
+
+    auto tmp = c.scope();
+    kernels::moe::Workspace route_ws = ws;
+    if (route_ws.scratch == nullptr) {
+        auto rw = c.alloc_ws(kernels::moe::route_scratch_bytes(tokens, shape));
+        route_ws.scratch = rw.data;
+        route_ws.scratch_bytes = rw.bytes;
+    }
+
+    auto down_buf = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.hidden);
+    auto* down_u16 = reinterpret_cast<std::uint16_t*>(down_buf.data);
+    const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x.data);
+
+    const int max_tiles = kernels::moe::tiles_capacity(tokens, shape);
+    const std::size_t one_bytes =
+        math::align_up(static_cast<std::size_t>(max_tiles) * sizeof(kernels::moe::TileArgs) +
+                           sizeof(std::int32_t),
+                       std::size_t{256});
+    auto hit_ws = c.alloc_ws(one_bytes);
+    auto miss_ws = c.alloc_ws(one_bytes);
+    auto wave_ws = c.alloc_ws(one_bytes);
+
+    kernels::moe::RouteWork active_work{};
+    if (!c.is_measuring()) {
+        kernels::moe::RouteWork work = kernels::moe::bind_route_work(route_ws, tokens, shape);
+        if (use_mxfp4_w4a8 && tokens > 512) work.tile_rows = 96;
+        kernels::moe::route(idx_dev, tokens, work, c.stream);
+
+        kernels::moe::RouteWork hit_work = work;
+        kernels::moe::RouteWork miss_work = work;
+        hit_work.tiles = static_cast<kernels::moe::TileArgs*>(hit_ws.data);
+        hit_work.tiles_n = reinterpret_cast<std::int32_t*>(hit_work.tiles + max_tiles);
+        miss_work.tiles = static_cast<kernels::moe::TileArgs*>(miss_ws.data);
+        miss_work.tiles_n = reinterpret_cast<std::int32_t*>(miss_work.tiles + max_tiles);
+        kernels::moe::cache::split_tiles_by_slot_map(
+            stage.slot_table_dev, stage.miss_slot_map_dev, shape.experts, work, hit_work.tiles,
+            hit_work.tiles_n, miss_work.tiles, miss_work.tiles_n, c.stream);
+        if (is_hit_pass) {
+            active_work = hit_work;
+        } else {
+            kernels::moe::RouteWork wave_work = work;
+            wave_work.tiles = static_cast<kernels::moe::TileArgs*>(wave_ws.data);
+            wave_work.tiles_n = reinterpret_cast<std::int32_t*>(wave_work.tiles + max_tiles);
+            kernels::moe::cache::filter_miss_tiles_wave(miss_work, slot_begin,
+                                                        slot_end - slot_begin, wave_work.tiles,
+                                                        wave_work.tiles_n, c.stream);
+            active_work = wave_work;
+        }
+    }
+
+    if (use_mxfp4_w4a8) {
+        auto w4a8_sc = c.scope();
+        auto x_codes = c.alloc<std::uint8_t>(tokens, shape.hidden);
+        auto x_scales = c.alloc<std::uint8_t>(tokens, shape.hidden / 32);
+        const int act_rows = tokens * shape.top_k;
+        auto act_codes = c.alloc<std::uint8_t>(act_rows, shape.inter);
+        auto act_scales = c.alloc<std::uint8_t>(act_rows, shape.inter / 32);
+        if (!c.is_measuring()) {
+            perf::state().moe_mma.hit(true);
+            kernels::moe::quantize_mxfp8(x_u16, tokens, shape.hidden, x_codes.data, x_scales.data,
+                                         c.stream);
+            kernels::moe::wgemm_gate_up_mxfp4_w4a8_quant(wave_experts, x_codes.data, x_scales.data,
+                                                         tokens, active_work, act_codes.data,
+                                                         act_scales.data, pol, c.stream);
+            kernels::moe::wgemm_down_mxfp4_w4a8(wave_experts, act_codes.data, act_scales.data,
+                                                tokens, active_work, down_u16, pol, c.stream);
+        }
+    } else {
+        auto act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
+        auto* act_u16 = reinterpret_cast<std::uint16_t*>(act.data);
+        run_prefill_stage(c, wave_experts, wave_experts.w13_format, wave_experts.gate_up, true,
+                          x_u16, tokens, shape.hidden, tokens, active_work, nullptr, act_u16, pol,
+                          shape);
+        run_prefill_stage(c, wave_experts, wave_experts.w2_format,
+                          weights::GateUpLayout::interleaved, false, act_u16, tokens * shape.top_k,
+                          shape.inter, tokens, active_work, nullptr, down_u16, pol, shape);
+    }
+
+    if (!c.is_measuring()) {
+        kernels::moe::combine_masked_add_f32(down_u16, wts_dev, idx_dev, slot_map_dev, slot_begin,
+                                             slot_end, tokens, out_f32, is_hit_pass, c.stream,
+                                             shape);
+    }
+}
+
 }  // namespace seppia::nn

@@ -740,6 +740,25 @@ class NemochonkRuntime final : public ModelRuntime {
                                 nn::Tensor<__nv_bfloat16> final_y_out = {},
                                 __nv_bfloat16* taps_out = nullptr,
                                 const kernels::TreeSpec* tree_spec_dev = nullptr);
+    void emit_moe_block_pre_waves(nn::Ctx& c, int block_idx, nn::Tensor<float> streams,
+                                  nn::Tensor<__nv_bfloat16> x_mixer,
+                                  nn::Tensor<__nv_bfloat16> mixer_out,
+                                  nn::Tensor<__nv_bfloat16> x_ffn,
+                                  nn::Tensor<__nv_bfloat16> x_moe_pre, int rows, int pos0,
+                                  bool sparse_dsa, const int32_t* block_table, int max_pages,
+                                  int slot_id, const kernels::PrefillMissStage& spill_stage,
+                                  nn::Tensor<__nv_bfloat16> x_lat_out, int32_t* idx_out,
+                                  float* wts_out, float* lat_out_f32);
+    void emit_moe_block_wave_chunk(nn::Ctx& c, int block_idx,
+                                   nn::Tensor<const __nv_bfloat16> x_lat, const int32_t* idx_dev,
+                                   const float* wts_dev, const weights::Expert& wave_experts,
+                                   int slot_begin, int slot_end, float* lat_out_f32,
+                                   const kernels::PrefillMissStage& spill_stage);
+    void emit_moe_block_post_waves(nn::Ctx& c, int block_idx, nn::Tensor<float> streams,
+                                   nn::Tensor<__nv_bfloat16> x_ffn,
+                                   nn::Tensor<__nv_bfloat16> ffn_out,
+                                   nn::Tensor<__nv_bfloat16> moe_routed_out,
+                                   const float* lat_out_f32, int rows, __nv_bfloat16* taps_out);
     void run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                        nn::Tensor<__nv_bfloat16> out, int rows, bool is_prefill, bool defer_gdp,
                        const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id,

@@ -188,6 +188,11 @@ void wgemm_down_q8(const Expert& expert, const int8_t* act_i8, const float* act_
 void combine(const uint16_t* down_bf16, const float* wts, int tokens, uint16_t* out_bf16,
              cudaStream_t stream, const Shape& shape = {});
 
+void combine_masked_add_f32(const uint16_t* down_bf16, const float* wts, const int32_t* idx,
+                            const int32_t* slot_map, int slot_begin, int slot_end, int tokens,
+                            float* out_f32, bool zero_init, cudaStream_t stream,
+                            const Shape& shape = {});
+
 void lora_gate_up_decode(const uint16_t* x_bf16, int m, const int32_t* idx, const ExpertLora& lora,
                          float2* delta_gu, float* z_buf, const Shape& shape, cudaStream_t stream);
 

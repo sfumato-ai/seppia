@@ -563,6 +563,107 @@ combine_generic_kernel(const uint16_t* __restrict__ down, const float* __restric
     }
 }
 
+__global__ void __launch_bounds__(256)
+combine_masked_add_vec_kernel(const uint4* __restrict__ down, const float* __restrict__ wts,
+                              const int32_t* __restrict__ idx,
+                              const int32_t* __restrict__ slot_map, int experts, int slot_begin,
+                              int slot_end, int row_u4, int top_k, bool zero_init,
+                              float4* __restrict__ out) {
+    constexpr int k_max_shared_k = 64;
+    __shared__ int sh_k[k_max_shared_k];
+    __shared__ float sh_w[k_max_shared_k];
+    __shared__ int sh_count;
+
+    const int t = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) {
+        int n = 0;
+        const std::size_t base_k = static_cast<std::size_t>(t) * top_k;
+        for (int k = 0; k < top_k; ++k) {
+            const int32_t e = __ldg(idx + base_k + k);
+            if (e < 0 || e >= experts) continue;
+            const int32_t slot = __ldg(slot_map + e);
+            if (slot >= slot_begin && slot < slot_end) {
+                sh_k[n] = k;
+                sh_w[n] = __ldg(wts + base_k + k);
+                ++n;
+            }
+        }
+        sh_count = n;
+    }
+    __syncthreads();
+
+    const int active_n = sh_count;
+    if (active_n == 0 && !zero_init) return;
+
+    const uint64_t pol_first = l2::policy<l2::Evict::first>();
+    const std::size_t stride = static_cast<std::size_t>(row_u4);
+    const uint4* t_base = down + static_cast<std::size_t>(t) * top_k * stride;
+    float4* dst_row = out + static_cast<std::size_t>(t) * (stride * 2u);
+
+    for (int c = tid; c < row_u4; c += 256) {
+        float acc[8];
+        if (zero_init) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+        } else {
+            const float4 o0 = dst_row[static_cast<std::size_t>(c) * 2u];
+            const float4 o1 = dst_row[static_cast<std::size_t>(c) * 2u + 1u];
+            acc[0] = o0.x;
+            acc[1] = o0.y;
+            acc[2] = o0.z;
+            acc[3] = o0.w;
+            acc[4] = o1.x;
+            acc[5] = o1.y;
+            acc[6] = o1.z;
+            acc[7] = o1.w;
+        }
+        const uint4* base = t_base + c;
+        for (int a = 0; a < active_n; ++a) {
+            const int k = sh_k[a];
+            const float wk = sh_w[a];
+            const uint4 d = l2::ld_stream_256b<l2::Evict::first>(base + k * stride, pol_first);
+            const float p[8] = {
+                __fmul_rn(bf16_lo_to_f32(d.x), wk), __fmul_rn(bf16_hi_to_f32(d.x), wk),
+                __fmul_rn(bf16_lo_to_f32(d.y), wk), __fmul_rn(bf16_hi_to_f32(d.y), wk),
+                __fmul_rn(bf16_lo_to_f32(d.z), wk), __fmul_rn(bf16_hi_to_f32(d.z), wk),
+                __fmul_rn(bf16_lo_to_f32(d.w), wk), __fmul_rn(bf16_hi_to_f32(d.w), wk),
+            };
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] = __fadd_rn(acc[i], p[i]);
+        }
+        dst_row[static_cast<std::size_t>(c) * 2u] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+        dst_row[static_cast<std::size_t>(c) * 2u + 1u] =
+            make_float4(acc[4], acc[5], acc[6], acc[7]);
+    }
+}
+
+__global__ void __launch_bounds__(256)
+combine_masked_add_generic_kernel(const uint16_t* __restrict__ down, const float* __restrict__ wts,
+                                  const int32_t* __restrict__ idx,
+                                  const int32_t* __restrict__ slot_map, int experts, int slot_begin,
+                                  int slot_end, int hidden, int top_k, bool zero_init,
+                                  float* __restrict__ out) {
+    const int t = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const std::size_t base_k = static_cast<std::size_t>(t) * top_k;
+    const uint16_t* base = down + base_k * hidden;
+    float* dst = out + static_cast<std::size_t>(t) * hidden;
+    for (int c = tid; c < hidden; c += 256) {
+        float acc = zero_init ? 0.0f : dst[c];
+        for (int k = 0; k < top_k; ++k) {
+            const int32_t e = idx[base_k + k];
+            if (e < 0 || e >= experts) continue;
+            const int32_t slot = slot_map[e];
+            if (slot < slot_begin || slot >= slot_end) continue;
+            acc = __fadd_rn(
+                acc, __fmul_rn(bf16_lo_to_f32(base[static_cast<std::size_t>(k) * hidden + c]),
+                               wts[base_k + k]));
+        }
+        dst[c] = acc;
+    }
+}
+
 }  // namespace
 
 void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* idx, float* wts,
@@ -683,6 +784,34 @@ void combine(const uint16_t* down_bf16, const float* wts, int tokens, uint16_t* 
     } else {
         combine_generic_kernel<<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
             down_bf16, wts, shape.hidden, shape.top_k, out_bf16);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void combine_masked_add_f32(const uint16_t* down_bf16, const float* wts, const int32_t* idx,
+                            const int32_t* slot_map, int slot_begin, int slot_end, int tokens,
+                            float* out_f32, bool zero_init, cudaStream_t stream,
+                            const Shape& shape) {
+    SEPPIA_CHECK(tokens >= 0, "moe::combine_masked_add_f32: negative tokens");
+    if (tokens == 0) return;
+    SEPPIA_CHECK(shape.hidden > 0 && shape.top_k > 0 && shape.experts > 0,
+                 "moe::combine_masked_add_f32: invalid shape");
+    SEPPIA_CHECK(down_bf16 != nullptr && wts != nullptr && idx != nullptr && slot_map != nullptr &&
+                     out_f32 != nullptr,
+                 "moe::combine_masked_add_f32: null pointer");
+    const bool vec_ok = (shape.top_k <= 64) && ((shape.hidden & 7) == 0) &&
+                        ((reinterpret_cast<std::uintptr_t>(down_bf16) & 15u) == 0u) &&
+                        ((reinterpret_cast<std::uintptr_t>(out_f32) & 15u) == 0u);
+    if (vec_ok) {
+        const int row_u4 = shape.hidden >> 3;
+        combine_masked_add_vec_kernel<<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
+            reinterpret_cast<const uint4*>(down_bf16), wts, idx, slot_map, shape.experts,
+            slot_begin, slot_end, row_u4, shape.top_k, zero_init,
+            reinterpret_cast<float4*>(out_f32));
+    } else {
+        combine_masked_add_generic_kernel<<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
+            down_bf16, wts, idx, slot_map, shape.experts, slot_begin, slot_end, shape.hidden,
+            shape.top_k, zero_init, out_f32);
     }
     CUDA_CHECK(cudaGetLastError());
 }

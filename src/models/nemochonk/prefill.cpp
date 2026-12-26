@@ -54,6 +54,33 @@ PrefillIoLayout layout_prefill_io(int target, int hidden) {
     return l;
 }
 
+struct PassMoeLayout {
+    std::size_t x_lat_off = 0;
+    std::size_t lat_out_off = 0;
+    std::size_t idx_off = 0;
+    std::size_t wts_off = 0;
+    std::size_t total_bytes = 0;
+};
+
+PassMoeLayout layout_pass_moe(int span_tokens, int moe_latent_dim, int top_k) {
+    Bump pb;
+    PassMoeLayout l{};
+    const auto tok = checked::narrow<std::size_t>(span_tokens);
+    const auto lat = checked::narrow<std::size_t>(moe_latent_dim);
+    const auto tk = checked::narrow<std::size_t>(top_k);
+    l.x_lat_off = model::bump_offset(pb, checked::mul(checked::mul(tok, lat), sizeof(uint16_t)));
+    l.lat_out_off = model::bump_offset(pb, checked::mul(checked::mul(tok, lat), sizeof(float)));
+    l.idx_off = model::bump_offset(pb, checked::mul(checked::mul(tok, tk), sizeof(int32_t)));
+    l.wts_off = model::bump_offset(pb, checked::mul(checked::mul(tok, tk), sizeof(float)));
+    l.total_bytes = pb.offset;
+    return l;
+}
+
+std::size_t moe_span_bytes_per_token(const ArchConfig& arch, const ModelConfig& model) noexcept {
+    return static_cast<std::size_t>(arch.moe_latent_dim) * (sizeof(uint16_t) + sizeof(float)) +
+           static_cast<std::size_t>(model.top_k) * (sizeof(int32_t) + sizeof(float));
+}
+
 void release_prefill_scratch(State& st) noexcept {
     st.prefill_scratch = cuda::Arena{};
     st.prefill_io_arena = cuda::Arena{};
@@ -179,6 +206,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
 
     const bool capture_dflash_taps = (num_taps_ > 0 && (drafter != nullptr || req.record_taps));
     int staged_chunk_cap = std::max(64, cfg_.profile.prefill_chunk_tokens);
+    VramLoan scratch_loan;
     SpillMoe::PrefillGuard spill_guard;
     struct ClearSpillPrefill {
         State* st = nullptr;
@@ -203,6 +231,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         }
         const std::size_t cur_scratch = state_->prefill_scratch.capacity_bytes();
         const std::size_t cur_io = state_->prefill_io_arena.capacity_bytes();
+        const std::size_t cur_taps = state_->prefill_taps_arena.capacity_bytes();
         const std::size_t stream_bytes_per_tok =
             static_cast<std::size_t>(model_.hc_count) * static_cast<std::size_t>(model_.hidden) *
             sizeof(float);
@@ -211,15 +240,22 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                 ? (static_cast<std::size_t>(num_taps_) * static_cast<std::size_t>(model_.hidden) *
                    sizeof(uint16_t))
                 : 0u;
-        const std::size_t state_bytes_per_tok = stream_bytes_per_tok + taps_bytes_per_tok;
+        const std::size_t moe_span_bytes_per_tok = moe_span_bytes_per_token(weights_->arch, model_);
+        const std::size_t state_bytes_per_tok =
+            stream_bytes_per_tok + taps_bytes_per_tok + moe_span_bytes_per_tok;
 
         int est_chunk = std::min(n_tok, staged_chunk_cap);
         while (true) {
             const std::size_t est_scratch = measure_prefill_scratch_bytes(est_chunk);
             const std::size_t est_io = layout_prefill_io(est_chunk, model_.hidden).total_bytes;
+            const std::size_t est_taps =
+                capture_dflash_taps
+                    ? (static_cast<std::size_t>(est_chunk) * taps_bytes_per_tok)
+                    : std::size_t{0};
             const std::size_t need_extra =
                 (est_scratch > cur_scratch ? (est_scratch - cur_scratch) : 0u) +
-                (est_io > cur_io ? (est_io - cur_io) : 0u);
+                (est_io > cur_io ? (est_io - cur_io) : 0u) +
+                (est_taps > cur_taps ? (est_taps - cur_taps) : 0u);
             spill_guard = weights_->spill_moe->begin_prefill(n_tok, need_extra, s, est_chunk,
                                                              state_bytes_per_tok);
             if (spill_guard.is_staged() || est_chunk <= 512 ||
@@ -256,6 +292,52 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         state_->prefill_chunk_ceiling.store(chunk_dec.updated_ceiling, std::memory_order_release);
     }
     const int chunk_cap = chunk_dec.exec_chunk_cap;
+    {
+        const int scratch_rows = std::min(n_tok, chunk_cap);
+        const bool need_core_scratch = !(scratch_rows <= state_->prefill_scratch_hwm &&
+                                         state_->prefill_scratch.data() != nullptr &&
+                                         state_->prefill_io_arena.data() != nullptr);
+        const int scratch_target = std::max(scratch_rows, 64);
+        const std::size_t need_scratch =
+            need_core_scratch ? measure_prefill_scratch_bytes(scratch_target) : std::size_t{0};
+        const std::size_t need_io =
+            need_core_scratch ? layout_prefill_io(scratch_target, model_.hidden).total_bytes
+                              : std::size_t{0};
+        const std::size_t need_taps =
+            (capture_dflash_taps && (state_->dev_prefill_taps == nullptr ||
+                                     state_->dev_prefill_taps_cap_rows < scratch_rows))
+                ? (static_cast<std::size_t>(scratch_rows) * static_cast<std::size_t>(num_taps_) *
+                   static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t))
+                : std::size_t{0};
+        const std::size_t scratch_delta =
+            (need_scratch > state_->prefill_scratch.capacity_bytes()
+                 ? (need_scratch - state_->prefill_scratch.capacity_bytes())
+                 : std::size_t{0}) +
+            (need_io > state_->prefill_io_arena.capacity_bytes()
+                 ? (need_io - state_->prefill_io_arena.capacity_bytes())
+                 : std::size_t{0}) +
+            (need_taps > state_->prefill_taps_arena.capacity_bytes()
+                 ? (need_taps - state_->prefill_taps_arena.capacity_bytes())
+                 : std::size_t{0});
+        if (scratch_delta > 0) {
+            ReclaimTargets targets{};
+            targets.stream = s;
+            targets.vram_floor_bytes = cfg_.vram_floor_bytes;
+            targets.required_floor = cfg_.required_vram_floor();
+            targets.reservoir = &state_->kv_reservoir;
+            if (!spill_guard.is_staged()) {
+                targets.moe_bank = &weights_->moe_cache;
+                targets.spill_moe = weights_->spill_moe.get();
+                targets.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
+            }
+            targets.clear_caches = [this] {
+                invalidate_step_graphs();
+                if (drafter_) drafter_->clear_caches();
+            };
+            scratch_loan = reclaim_vram(targets, scratch_delta);
+            if (scratch_loan.is_armed()) clear_spill_prefill.release_scratch = true;
+        }
+    }
     ensure_prefill_scratch(std::min(n_tok, chunk_cap));
     if (capture_dflash_taps) {
         ensure_prefill_taps_cap(std::min(n_tok, chunk_cap));
@@ -381,6 +463,11 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                 ? (static_cast<std::size_t>(num_taps_) * static_cast<std::size_t>(dim) *
                    sizeof(uint16_t))
                 : 0u;
+        const bool use_wave_outer_moe_bufs =
+            (weights_->spill_moe != nullptr && spill_guard.is_staged());
+        const std::size_t moe_span_bytes_per_tok =
+            use_wave_outer_moe_bufs ? moe_span_bytes_per_token(weights_->arch, model_)
+                                    : std::size_t{0};
 
         std::size_t avail_span_bytes = 0;
         if (const auto avail = cuda::try_available_vram_above_floor(-1, cfg_.vram_floor_bytes)) {
@@ -394,7 +481,8 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
             }
         }
         const PrefillSpanPlan span_plan = plan_prefill_span(
-            n_tok, chunk_cap, stream_bytes_per_tok + taps_bytes_per_tok, avail_span_bytes);
+            n_tok, chunk_cap, stream_bytes_per_tok + taps_bytes_per_tok + moe_span_bytes_per_tok,
+            avail_span_bytes);
 
         if (span_plan.chunks_per_span >= 2) {
             cuda::Arena pass_streams_arena(
@@ -405,6 +493,21 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                 pass_taps_arena.resize(
                     static_cast<std::size_t>(span_plan.span_tokens) * taps_bytes_per_tok, s);
                 pass_taps = static_cast<__nv_bfloat16*>(pass_taps_arena.data());
+            }
+            cuda::Arena pass_moe_arena;
+            __nv_bfloat16* pass_x_lat = nullptr;
+            float* pass_lat_out_f32 = nullptr;
+            int32_t* pass_idx = nullptr;
+            float* pass_wts = nullptr;
+            if (use_wave_outer_moe_bufs) {
+                const PassMoeLayout ml = layout_pass_moe(
+                    span_plan.span_tokens, weights_->arch.moe_latent_dim, model_.top_k);
+                pass_moe_arena.resize(ml.total_bytes, s);
+                auto* mbase = static_cast<std::byte*>(pass_moe_arena.data());
+                pass_x_lat = reinterpret_cast<__nv_bfloat16*>(mbase + ml.x_lat_off);
+                pass_lat_out_f32 = reinterpret_cast<float*>(mbase + ml.lat_out_off);
+                pass_idx = reinterpret_cast<int32_t*>(mbase + ml.idx_off);
+                pass_wts = reinterpret_cast<float*>(mbase + ml.wts_off);
             }
             struct DrainBeforeArenaRelease {
                 Stream stream = nullptr;
@@ -449,6 +552,114 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                         out.cancelled = true;
                         out.processed_tokens = done;
                         return out;
+                    }
+                    const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(b)];
+                    if (use_wave_outer_moe_bufs && num_chunks >= 2 && lw.ffn == FfnKind::moe &&
+                        lw.moe.spill_index >= 0) {
+                        const kernels::PrefillMissStage spill_stage =
+                            spill_guard.stage_layer(lw.moe.spill_index, s);
+                        if (spill_stage.wave_count > 1 && spill_stage.prepare_wave != nullptr) {
+                            const auto lat_dim = static_cast<std::size_t>(arch.moe_latent_dim);
+                            const auto top_k = static_cast<std::size_t>(model_.top_k);
+                            for (int ci = 0; ci < num_chunks; ++ci) {
+                                const int chunk_offset = ci * chunk_cap;
+                                const int cur = std::min(chunk_cap, pass_toks - chunk_offset);
+                                const int pos0 = req.start_pos + done + chunk_offset;
+                                const bool sparse = wants_sparse_dsa(pos0 + cur, model_);
+                                float* st_ptr =
+                                    pass_streams + static_cast<std::size_t>(chunk_offset) *
+                                                       static_cast<std::size_t>(model_.hc_count) *
+                                                       static_cast<std::size_t>(dim);
+                                nn::Ctx pc = nn::Ctx::over(state_->prefill_scratch.data(),
+                                                           state_->prefill_scratch.capacity_bytes(),
+                                                           s);
+                                nn::Tensor<float> streams_t{st_ptr, cur * model_.hc_count, dim};
+                                auto x_mixer = pc.alloc<__nv_bfloat16>(cur, dim);
+                                auto mixer_out = pc.alloc<__nv_bfloat16>(cur, dim);
+                                auto x_ffn = pc.alloc<__nv_bfloat16>(cur, dim);
+                                auto x_moe_pre = pc.alloc<__nv_bfloat16>(cur, dim);
+                                nn::Tensor<__nv_bfloat16> x_lat_t{
+                                    pass_x_lat + static_cast<std::size_t>(chunk_offset) * lat_dim,
+                                    cur, arch.moe_latent_dim};
+                                int32_t* const c_idx =
+                                    pass_idx + static_cast<std::size_t>(chunk_offset) * top_k;
+                                float* const c_wts =
+                                    pass_wts + static_cast<std::size_t>(chunk_offset) * top_k;
+                                float* const c_lat_out =
+                                    pass_lat_out_f32 +
+                                    static_cast<std::size_t>(chunk_offset) * lat_dim;
+                                emit_moe_block_pre_waves(pc, b, streams_t, x_mixer, mixer_out,
+                                                         x_ffn, x_moe_pre, cur, pos0, sparse,
+                                                         block_table, max_pages, slot_id,
+                                                         spill_stage, x_lat_t, c_idx, c_wts,
+                                                         c_lat_out);
+                            }
+
+                            for (int w = 0; w < spill_stage.wave_count; ++w) {
+                                if (req.cancel.is_requested()) {
+                                    out.cancelled = true;
+                                    out.processed_tokens = done;
+                                    return out;
+                                }
+                                const weights::Expert wave_ex =
+                                    spill_stage.prepare_wave(spill_stage.wave_ctx, w, s);
+                                const int slot_begin = w * spill_stage.wave_slots;
+                                const int slot_end = slot_begin + spill_stage.wave_slots;
+                                for (int ci = 0; ci < num_chunks; ++ci) {
+                                    const int chunk_offset = ci * chunk_cap;
+                                    const int cur = std::min(chunk_cap, pass_toks - chunk_offset);
+                                    nn::Ctx pc = nn::Ctx::over(
+                                        state_->prefill_scratch.data(),
+                                        state_->prefill_scratch.capacity_bytes(), s);
+                                    nn::Tensor<const __nv_bfloat16> x_lat_t{
+                                        pass_x_lat +
+                                            static_cast<std::size_t>(chunk_offset) * lat_dim,
+                                        cur, arch.moe_latent_dim};
+                                    const int32_t* const c_idx =
+                                        pass_idx + static_cast<std::size_t>(chunk_offset) * top_k;
+                                    const float* const c_wts =
+                                        pass_wts + static_cast<std::size_t>(chunk_offset) * top_k;
+                                    float* const c_lat_out =
+                                        pass_lat_out_f32 +
+                                        static_cast<std::size_t>(chunk_offset) * lat_dim;
+                                    emit_moe_block_wave_chunk(pc, b, x_lat_t, c_idx, c_wts,
+                                                              wave_ex, slot_begin, slot_end,
+                                                              c_lat_out, spill_stage);
+                                }
+                                if (spill_stage.finish_wave != nullptr) {
+                                    spill_stage.finish_wave(spill_stage.wave_ctx, w, s);
+                                }
+                            }
+
+                            for (int ci = 0; ci < num_chunks; ++ci) {
+                                const int chunk_offset = ci * chunk_cap;
+                                const int cur = std::min(chunk_cap, pass_toks - chunk_offset);
+                                float* st_ptr =
+                                    pass_streams + static_cast<std::size_t>(chunk_offset) *
+                                                       static_cast<std::size_t>(model_.hc_count) *
+                                                       static_cast<std::size_t>(dim);
+                                nn::Ctx pc = nn::Ctx::over(state_->prefill_scratch.data(),
+                                                           state_->prefill_scratch.capacity_bytes(),
+                                                           s);
+                                nn::Tensor<float> streams_t{st_ptr, cur * model_.hc_count, dim};
+                                auto x_ffn = pc.alloc<__nv_bfloat16>(cur, dim);
+                                auto ffn_out = pc.alloc<__nv_bfloat16>(cur, dim);
+                                auto moe_routed_out = pc.alloc<__nv_bfloat16>(cur, dim);
+                                const float* const c_lat_out =
+                                    pass_lat_out_f32 +
+                                    static_cast<std::size_t>(chunk_offset) * lat_dim;
+                                __nv_bfloat16* const chunk_taps =
+                                    pass_taps != nullptr
+                                        ? (pass_taps + static_cast<std::size_t>(chunk_offset) *
+                                                           static_cast<std::size_t>(num_taps_) *
+                                                           static_cast<std::size_t>(dim))
+                                        : nullptr;
+                                emit_moe_block_post_waves(pc, b, streams_t, x_ffn, ffn_out,
+                                                          moe_routed_out, c_lat_out, cur,
+                                                          chunk_taps);
+                            }
+                            continue;
+                        }
                     }
                     for (int ci = 0; ci < num_chunks; ++ci) {
                         const int chunk_offset = ci * chunk_cap;
