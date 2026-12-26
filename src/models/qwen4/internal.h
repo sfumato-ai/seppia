@@ -483,6 +483,11 @@ struct State {
     std::array<cuda::Event, 2> prefill_tok_done;
     std::array<bool, 2> prefill_tok_in_flight = {false, false};
     int prefill_tok_ring_slot = 0;
+    int block_table_ring_cap = 0;
+    std::array<int32_t*, 2> host_block_table_pinned = {nullptr, nullptr};
+    std::array<cuda::Event, 2> block_table_h2d_done;
+    std::array<bool, 2> block_table_h2d_in_flight = {false, false};
+    int block_table_ring_slot = 0;
     int32_t* dev_block_tables = nullptr;
     int32_t* dev_slot_ple_prev = nullptr;
     int32_t* dev_batch_tokens = nullptr;

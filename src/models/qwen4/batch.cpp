@@ -78,11 +78,15 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
         }
         if (state_->kv_resident.is_active()) return;
         const bool warm_sparse_qsa = wants_sparse_qsa(state_->max_ctx);
+        const int ple_stage_cap =
+            (state_->has_ple && !weights_->ple_uva.active() && state_->ple_max_stage_tokens > 0)
+                ? state_->ple_max_stage_tokens
+                : k_max_step_rows;
         const int solo_cap =
             verify_row_buckets.empty()
-                ? std::min({state_->batch_logits_rows, state_->max_ctx, 1})
-                : std::min({state_->batch_logits_rows, state_->gdn_stash_max_rows, state_->max_ctx,
-                            *std::ranges::max_element(verify_row_buckets)});
+                ? std::min({state_->batch_logits_rows, state_->max_ctx, ple_stage_cap, 1})
+                : std::min({state_->gdn_stash_max_rows, state_->max_ctx, ple_stage_cap,
+                            k_max_step_rows});
         const auto solo = [&](int rows, StepKind mode, StepHeadKind head, bool sparse_qsa) {
             if (rows > solo_cap) return;
             const bool overlap_ctx =
