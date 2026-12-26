@@ -571,6 +571,7 @@ def run_soak(
     vmm_grow_shrink_cycles = 0
     tier_park_restore_cycles = 0
     admin_control_cycles = 0
+    model_sleep_supported = True
     vision_requests_total = 0
     kv_grow_active = bool(require_vmm_shrink) if require_vmm_shrink is not None else False
     tiering_enabled = bool(require_tier_park) if require_tier_park is not None else False
@@ -826,8 +827,16 @@ def run_soak(
                 assert clean_admin_url is not None
                 _call_admin("/admin/cache/park", {"model": model})
                 _call_admin("/admin/cache/flush", {"model": model, "tier": "all"})
-                _call_admin("/admin/models/sleep", {"model": model})
-                _call_admin("/admin/models/wake", {"model": model})
+                if model_sleep_supported:
+                    try:
+                        _call_admin("/admin/models/sleep", {"model": model})
+                    except RuntimeError as exc:
+                        if "HTTP 400:" in str(exc) and "does not support RAM parking" in str(exc):
+                            model_sleep_supported = False
+                        else:
+                            raise
+                    else:
+                        _call_admin("/admin/models/wake", {"model": model})
                 admin_control_cycles += 1
 
             if vision_uri is not None:
@@ -966,6 +975,7 @@ def run_soak(
         "tiering_enabled": tiering_enabled,
         "tier_park_restore_cycles": tier_park_restore_cycles,
         "admin_control_cycles": admin_control_cycles,
+        "model_sleep_supported": model_sleep_supported,
         "vision_requests_total": vision_requests_total,
         "disk_quota_mib": disk_quota_mib,
         "disk_tmp_files_remaining": disk_tmp_files_remaining,

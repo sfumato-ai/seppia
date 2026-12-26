@@ -87,6 +87,7 @@ class _FakeSoakServer:
         restore_via_metrics_only: bool = False,
         enable_admin_listener: bool = False,
         admin_api_key: str = "",
+        sleep_unsupported: bool = False,
         log_path: Path | None = None,
     ) -> None:
         self.max_ctx = max_ctx
@@ -102,6 +103,7 @@ class _FakeSoakServer:
         self.restore_via_metrics_only = restore_via_metrics_only
         self.enable_admin_listener = enable_admin_listener
         self.admin_api_key = admin_api_key
+        self.sleep_unsupported = sleep_unsupported
         self._lock = threading.Lock()
         self.chat_calls = 0
         self.stream_aborts = 0
@@ -366,6 +368,9 @@ class _FakeSoakServer:
                         self._send_json(200, {"status": "ok", "model": req.get("model", "all"), "tier": tier})
                         return
                     if self.path == "/admin/models/sleep":
+                        if parent.sleep_unsupported:
+                            self._send_json(400, {"error": {"message": "model runtime does not support RAM parking"}})
+                            return
                         self._send_json(200, {"status": "ok", "model": req.get("model", "mock-qwen4"), "state": "sleeping"})
                         return
                     if self.path == "/admin/models/wake":
@@ -1091,6 +1096,34 @@ class SoakTestSuite(unittest.TestCase):
                 self.assertFalse(rep_tmp["passed"])
                 self.assertEqual(rep_tmp["disk_tmp_files_remaining"], 1)
                 self.assertTrue(any("disk_tmp_files_remaining" in f for f in rep_tmp["failures"]))
+
+            with _FakeSoakServer(
+                enable_kv_grow=True,
+                enable_tiering=True,
+                enable_admin_listener=True,
+                sleep_unsupported=True,
+            ) as srv_nosleep:
+                rep_ns = soak_test.run_soak(
+                    srv_nosleep.url,
+                    server_pid=1,
+                    log_path=None,
+                    max_cycles=2,
+                    concurrency=2,
+                    cancel_burst_size=1,
+                    admin_url=srv_nosleep.admin_url,
+                    exercise_admin_controls=True,
+                    sampler=steady,
+                    clock=_FakeClock(step_s=60.0),
+                    sleep_fn=lambda _s: None,
+                )
+                self.assertTrue(rep_ns["passed"], rep_ns["failures"])
+                self.assertFalse(rep_ns["model_sleep_supported"])
+                self.assertEqual(rep_ns["admin_control_cycles"], 2)
+                ns_paths = [p for p, _, _ in srv_nosleep.admin_calls]
+                self.assertEqual(ns_paths.count("/admin/models/sleep"), 1)
+                self.assertEqual(ns_paths.count("/admin/models/wake"), 0)
+                self.assertIn("/admin/cache/park", ns_paths)
+                self.assertIn("/admin/cache/flush", ns_paths)
 
     def test_windows_process_sampler_and_profile_mem_nvml_dll_graphics_v2_fallback(self) -> None:
         import ctypes
