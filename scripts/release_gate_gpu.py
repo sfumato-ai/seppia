@@ -4292,6 +4292,7 @@ def _run_case(
                 server_pid=pid_box[0] if pid_box else None,
                 log_path=log_path,
                 max_cycles=25,
+                intermediate_probe_tokens=32768,
                 allowed_warn_tags=CASE_ALLOWED_WARN_TAGS["M4_soak_smoke"],
                 forbidden_warn_tags=FORBIDDEN_ALWAYS_WARN_TAGS,
             )
@@ -4547,6 +4548,7 @@ def _run_case(
                     log_path=log_path,
                     max_cycles=10,
                     concurrency=4,
+                    intermediate_probe_tokens=32768,
                     admin_url=f"http://127.0.0.1:{admin_port}",
                     exercise_admin_controls=True,
                     vision_fixture=fixture_path,

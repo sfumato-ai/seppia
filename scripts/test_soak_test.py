@@ -1350,6 +1350,31 @@ class SoakTestSuite(unittest.TestCase):
                 self.assertEqual(kw.get("allowed_warn_tags"), frozenset({"auto_embed_host"}))
                 self.assertEqual(kw.get("forbidden_warn_tags"), soak_test.DEFAULT_FORBIDDEN_WARN_TAGS)
 
+        # intermediate_probe_tokens caps middle cycles while keeping full max_ctx on cycle 0 and final cycle
+        with _FakeSoakServer(max_ctx=2048, enable_kv_grow=True) as srv:
+            seen_max_probes: list[int | None] = []
+            orig_probe = soak_test.memory_growth.exercise_auto_max_ctx
+
+            def record_probe(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                seen_max_probes.append(kwargs.get("max_probe_tokens"))
+                return orig_probe(*args, **kwargs)
+
+            with mock.patch.object(soak_test.memory_growth, "exercise_auto_max_ctx", side_effect=record_probe):
+                rep_mid = soak_test.run_soak(
+                    srv.url,
+                    server_pid=1,
+                    log_path=None,
+                    max_cycles=4,
+                    concurrency=2,
+                    cancel_burst_size=1,
+                    intermediate_probe_tokens=512,
+                    sampler=steady,
+                    clock=_FakeClock(step_s=60.0),
+                    sleep_fn=lambda _s: None,
+                )
+            self.assertTrue(rep_mid["passed"], rep_mid["failures"])
+            self.assertEqual(seen_max_probes, [None, None, 512, 512, None])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

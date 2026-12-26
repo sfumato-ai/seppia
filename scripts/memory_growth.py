@@ -312,6 +312,7 @@ def exercise_auto_max_ctx(
     sleep_fn: Callable[[float], None] = time.sleep,
     allowed_warn_tags: frozenset[str] | None = None,
     forbidden_warn_tags: frozenset[str] | None = None,
+    max_probe_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Probe live --ctx auto advertised kv.max_tokens at near-max, exact max_tokens-1, and max_tokens."""
     eff_forbid = FORBIDDEN_ALWAYS_WARN_TAGS if forbidden_warn_tags is None else forbidden_warn_tags
@@ -348,9 +349,13 @@ def exercise_auto_max_ctx(
     near_len = max(1, min(max_tokens - 16, (max_tokens * 95) // 100))
     exact_len = max_tokens - 1
     probes: list[tuple[str, int, int]] = []
-    if near_len < exact_len:
-        probes.append(("near_max_ctx", near_len, 201))
-    probes.append(("exact_max_minus_1", exact_len, 202))
+    if max_probe_tokens is not None and max_probe_tokens > 0 and max_probe_tokens < exact_len:
+        probe_len = max(min(exact_len, warm_turn2 + 16), min(exact_len, max_probe_tokens))
+        probes.append(("grow_probe", probe_len, 201))
+    else:
+        if near_len < exact_len:
+            probes.append(("near_max_ctx", near_len, 201))
+        probes.append(("exact_max_minus_1", exact_len, 202))
 
     for label, expected_len, salt in probes:
         try:

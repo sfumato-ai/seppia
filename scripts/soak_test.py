@@ -511,6 +511,7 @@ def run_soak(
     min_throughput_retention: float = 0.95,
     idle_poll_timeout_s: float = 15.0,
     timeout_s: float = 120.0,
+    intermediate_probe_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Run continuous mixed soak cycles and return a fail-closed structured JSON receipt."""
     if (duration_s is None) == (max_cycles is None):
@@ -754,14 +755,22 @@ def run_soak(
                 requests_total += 1
 
             stats_pre = http_fn(f"{base_url}/v1/stats", None, timeout_s=10.0)
+            is_boundary_cycle = (cycles == 0) or (
+                max_cycles is not None and cycles + 1 >= max_cycles
+            )
+            probe_kwargs: dict[str, Any] = {
+                "log_path": None,
+                "sleep_fn": wait_fn,
+                "allowed_warn_tags": eff_allowed,
+                "forbidden_warn_tags": forbid_tags,
+            }
+            if intermediate_probe_tokens is not None and not is_boundary_cycle:
+                probe_kwargs["max_probe_tokens"] = intermediate_probe_tokens
             probe = memory_growth.exercise_auto_max_ctx(
                 base_url,
                 stats_pre,
                 http_fn,
-                log_path=None,
-                sleep_fn=wait_fn,
-                allowed_warn_tags=eff_allowed,
-                forbidden_warn_tags=forbid_tags,
+                **probe_kwargs,
             )
             requests_total += 6
 
