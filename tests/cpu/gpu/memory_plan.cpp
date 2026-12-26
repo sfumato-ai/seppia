@@ -5052,6 +5052,43 @@ void test_dual_dispatch_graph_bytes_for_full_resident_elastic_only() {
     SEPPIA_TEST_EQ(plan_full.cards[0].scratch_and_graph_bytes -
                        plan_spilled.cards[0].scratch_and_graph_bytes,
                    expected_dual - expected_single);
+
+    const std::size_t measured_first_set = 900 * k_mib;
+    const std::size_t dual_headroom = gpu::compute_elastic_fill_headroom_bytes(
+        dual_b, measured_first_set, true, false, measured_first_set);
+    SEPPIA_TEST_CHECK(dual_headroom >= measured_first_set);
+    SEPPIA_TEST_EQ(gpu::compute_elastic_fill_headroom_bytes(single_b, measured_first_set, true,
+                                                            true, 0),
+                   vram::k_min_safety_bytes);
+
+    gpu::PoolConfig s2_v48{};
+    s2_v48.max_slots = 2;
+    s2_v48.max_spec_verify_rows = 48;
+    gpu::PoolConfig s2_v128 = s2_v48;
+    s2_v128.max_spec_verify_rows = 128;
+    SEPPIA_TEST_EQ(gpu::prepare_graph_bytes(40, true, true, s2_v128, 114, true),
+                   gpu::prepare_graph_bytes(40, true, true, s2_v48, 114, true));
+
+    gpu::PoolConfig s4_v48{};
+    s4_v48.max_slots = 4;
+    s4_v48.max_spec_verify_rows = 48;
+    gpu::PoolConfig s4_v64 = s4_v48;
+    s4_v64.max_spec_verify_rows = 64;
+    gpu::PoolConfig s4_v128 = s4_v48;
+    s4_v128.max_spec_verify_rows = 128;
+    const std::size_t b4_48 = gpu::prepare_graph_bytes(40, true, true, s4_v48, 114, true);
+    const std::size_t b4_64 = gpu::prepare_graph_bytes(40, true, true, s4_v64, 114, true);
+    const std::size_t b4_128 = gpu::prepare_graph_bytes(40, true, true, s4_v128, 114, true);
+    SEPPIA_TEST_CHECK(b4_64 > b4_48);
+    SEPPIA_TEST_EQ(b4_128, b4_64);
+
+    gpu::PoolConfig s8_v64{};
+    s8_v64.max_slots = 8;
+    s8_v64.max_spec_verify_rows = 64;
+    gpu::PoolConfig s8_v128 = s8_v64;
+    s8_v128.max_spec_verify_rows = 128;
+    SEPPIA_TEST_CHECK(gpu::prepare_graph_bytes(40, true, true, s8_v128, 114, true) >
+                      gpu::prepare_graph_bytes(40, true, true, s8_v64, 114, true));
 }
 
 }  // namespace

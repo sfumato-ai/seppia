@@ -3975,6 +3975,156 @@ while True:
             else:
                 self.assertNotIn("--max-overlap-ratio", seen_cmds[0])
 
+    def test_cloud_gpu_32g_96g_vram_budget_and_startup_timeout_floor(self) -> None:
+        by_id = {s["id"]: s for s in gate.CASE_SPECS}
+        perf_line = SAMPLE_STDERR.replace("kv_format=int8", "kv_format=fp8")
+        three_recs = perf_line + "\n" + perf_line + "\n" + perf_line + "\n"
+
+        # L1 & M6 append --vram-budget 24gb on >28 GiB GPUs (5090/PRO 6000) and omit it on 24 GiB
+        for vram_gib, expect_budget in ((24.0, False), (32.0, True), (96.0, True)):
+            seen_l1_args: list[str] = []
+
+            @contextlib.contextmanager
+            def fake_l1(_bin: Path, _model: Path, extra: list[str], _port: int, **_kw):
+                seen_l1_args.extend(extra)
+                with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as tf:
+                    tf.write(three_recs)
+                    p = Path(tf.name)
+                try:
+                    yield "http://127.0.0.1:19968", p
+                finally:
+                    p.unlink(missing_ok=True)
+
+            last_req = {"generated_tokens": 64, "decode_s": 0.375, "spec_rounds": 16}
+            stats_base = {
+                "kv": {"format": "fp8", "mapped_pages": 1024, "max_tokens": 1048576},
+                "drafter": {"kind": "dflash2"},
+                "last_request": last_req,
+                "moe_cache": {"max_slots": 256},
+                "spill": {"min_layer_live_slots": 256, "elastic_layers": 40, "hit_pct": 99.0},
+                "perf_gates": {"decode_graph": "ON(replays=16)", "fallback_notes": []},
+            }
+            with (
+                mock.patch.object(gate, "collect_hardware_metadata", return_value={"vram_gib": vram_gib}),
+                mock.patch.object(gate, "managed_server", fake_l1),
+                mock.patch.object(gate, "make_reuse_prompt", return_value="short"),
+                mock.patch.object(gate, "_chat_completion", return_value="ok"),
+                mock.patch.object(gate, "_http_json", return_value=stats_base),
+            ):
+                gate._run_case(
+                    by_id["L1_long_ctx_kv_grow"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": Path("q4.gguf")},
+                    port=19968,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+            if expect_budget:
+                idx = seen_l1_args.index("--vram-budget")
+                self.assertEqual(seen_l1_args[idx + 1], "24gb")
+            else:
+                self.assertNotIn("--vram-budget", seen_l1_args)
+
+            # A3 disables moe_slot_floor on >28 GiB GPUs (static resident) and keeps 200 on <=28 GiB
+            seen_a3_floors: list[int | None] = []
+
+            def fake_run_reuse(*_a, moe_slot_floor=None, **_kw):
+                seen_a3_floors.append(moe_slot_floor)
+                return {"kv_format": "seal2"}
+
+            with (
+                mock.patch.object(gate, "collect_hardware_metadata", return_value={"vram_gib": vram_gib}),
+                mock.patch.object(gate, "_run_reuse", side_effect=fake_run_reuse),
+            ):
+                gate._run_case(
+                    by_id["A3_kv_seal2_1m"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                    port=19967,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+            self.assertEqual(seen_a3_floors, [None if expect_budget else 200])
+
+            # M6 appends --vram-budget 24gb on >28 GiB GPUs
+            seen_m6_args: list[str] = []
+
+            @contextlib.contextmanager
+            def fake_m6(_bin: Path, _model: Path, extra: list[str], _port: int, **_kw):
+                seen_m6_args.extend(extra)
+                with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as tf:
+                    tf.write(perf_line + "\n")
+                    p = Path(tf.name)
+                try:
+                    yield "http://127.0.0.1:19966", p
+                finally:
+                    p.unlink(missing_ok=True)
+
+            class FakeMon:
+                def __init__(self, *_a, **_kw):
+                    pass
+
+                def sample(self):
+                    return 0.0, {-1: 18000.0}
+
+                def close(self):
+                    pass
+
+            m6_stats = {
+                "moe_cache": {"live_slots": 256, "direct_experts": 10240},
+                "spill": {"min_layer_live_slots": 256},
+                "perf_gates": {"decode_graph": "ON(replays=16)", "live_graph_inst_count": 0, "fallback_notes": []},
+            }
+            with (
+                mock.patch.object(gate, "collect_hardware_metadata", return_value={"vram_gib": vram_gib}),
+                mock.patch.object(gate.profile_mem, "GpuMonitor", FakeMon),
+                mock.patch.object(gate, "managed_server", fake_m6),
+                mock.patch.object(gate, "make_reuse_prompt", return_value="short"),
+                mock.patch.object(gate, "_chat_completion", return_value="ok"),
+                mock.patch.object(gate, "_http_json", return_value=m6_stats),
+                mock.patch.object(
+                    gate.memory_growth,
+                    "exercise_auto_max_ctx",
+                    return_value={"fitted_ctx_tokens": 1048576, "rejected_exact_max_tokens": True},
+                ),
+            ):
+                gate._run_case(
+                    by_id["M6_1m_grow_shrink_direct_recovery"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                    port=19966,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+            if expect_budget:
+                idx = seen_m6_args.index("--vram-budget")
+                self.assertEqual(seen_m6_args[idx + 1], "24gb")
+            else:
+                self.assertNotIn("--vram-budget", seen_m6_args)
+
+        # managed_server honors SEPPIA_GATE_STARTUP_TIMEOUT_S as a floor
+        class FakeProc:
+            pid = 424242
+
+            def poll(self):
+                return None
+
+        @contextlib.contextmanager
+        def fake_logged_process(*_a, **_kw):
+            yield FakeProc()
+
+        t_calls = iter([100.0, 101.0, 420.0])
+        with (
+            mock.patch.dict(os.environ, {"SEPPIA_GATE_STARTUP_TIMEOUT_S": "300"}),
+            mock.patch.object(gate, "logged_process", fake_logged_process),
+            mock.patch.object(gate.time, "monotonic", side_effect=lambda: next(t_calls)),
+            mock.patch.object(gate.time, "sleep"),
+            mock.patch.object(gate, "_http_json", side_effect=OSError("not ready")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, r"timed out after 300\.0s"):
+                with gate.managed_server(Path("seppia"), Path("m.gguf"), [], 19965, startup_timeout_s=180.0):
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

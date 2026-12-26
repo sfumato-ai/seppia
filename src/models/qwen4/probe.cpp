@@ -413,7 +413,7 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         vram::sat_add(vram::sat_add(kernels::dense::q8_workspace_bytes(), gdn_stash_floor_bytes),
                       fixed_sampler_and_spec_io_bytes));
     fp.decode_scratch_bytes = std::max(fp.decode_scratch_bytes, non_prefill_extra);
-    fp.expected_warm_graph_count = 54;
+    fp.expected_warm_graph_count = 114;
     return fp;
 }
 

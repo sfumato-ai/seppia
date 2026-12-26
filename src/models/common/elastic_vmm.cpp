@@ -176,6 +176,20 @@ void MoeCache::bind_spill(models::SpillMoe& owner) {
     spill = &owner;
 }
 
+bool MoeCache::can_become_direct() const noexcept {
+    if (spill != nullptr || planes.empty() || layers.empty() || tables.size() != layers.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        const auto* table = tables[i];
+        if (table == nullptr || table->fetch_scratch_slots != 0 ||
+            layers[i].max_slots < table->experts) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int MoeCache::direct_experts() const noexcept {
     if (spill != nullptr) return 0;
     int total = 0;

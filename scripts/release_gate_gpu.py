@@ -3131,6 +3131,8 @@ def managed_server(
     env: dict[str, str] | None = None,
     pid_out: list[int] | None = None,
 ) -> Any:
+    env_floor = float(os.environ.get("SEPPIA_GATE_STARTUP_TIMEOUT_S", "0") or 0)
+    startup_timeout_s = max(startup_timeout_s, env_floor)
     temporary = log_path is None
     if log_path is None:
         with tempfile.NamedTemporaryFile(prefix="seppia_gate_srv_", suffix=".log", delete=False) as log_file:
@@ -3558,6 +3560,7 @@ def _run_case(
         )
 
     if cid == "A3_kv_seal2_1m":
+        vram_gib = float(collect_hardware_metadata().get("vram_gib") or 0.0)
         return _run_reuse(
             seppia_bin,
             manifest["qwen4_iq4xs"],
@@ -3565,7 +3568,7 @@ def _run_case(
             port,
             "seal2",
             "qwen4_iq4xs",
-            moe_slot_floor=200,
+            moe_slot_floor=200 if vram_gib <= 28.0 else None,
         )
 
     if cid == "A4_kv_seal4_seal42":
@@ -4041,6 +4044,8 @@ def _run_case(
     if cid == "L1_long_ctx_kv_grow":
         model_path = manifest["qwen4_iq4xs"]
         extra_args = build_l1_args(manifest, kv_format="fp8", ctx_tokens=1048576)
+        if float(collect_hardware_metadata().get("vram_gib") or 0.0) > 28.0:
+            extra_args = [*extra_args, "--vram-budget", "24gb"]
         short_prompt = "State 19 * 29 as a single integer."
         long_prompt = make_reuse_prompt(524288)
         with managed_server(seppia_bin, model_path, extra_args, port, startup_timeout_s=240.0) as (url, log_path):
@@ -4091,7 +4096,7 @@ def _run_case(
         model_path = manifest["qwen4_iq4xs"]
         extra_args = ["--vision", "dynamic", "--ctx", "8192", "--kv-grow"]
         if manifest.get("qwen4_mmproj"):
-            extra_args.extend(["--vision-path", manifest["qwen4_mmproj"]])
+            extra_args.extend(["--vision-path", str(manifest["qwen4_mmproj"])])
         fixture_path = ROOT / "tests" / "golden" / "vision" / "fixtures" / "solid_red_40x40.png"
         if not fixture_path.exists():
             raise RuntimeError(f"V1 missing vision fixture: {fixture_path}")
@@ -4413,6 +4418,8 @@ def _run_case(
             "--kv-grow", "on",
             "--quant", "kv=seal2",
         ]
+        if float(collect_hardware_metadata().get("vram_gib") or 0.0) > 28.0:
+            extra_args.extend(["--vram-budget", "24gb"])
         short_prompt = "State 23 * 29 as a single integer."
         mid_prompt = make_reuse_prompt(16384)
         pid_box: list[int] = []

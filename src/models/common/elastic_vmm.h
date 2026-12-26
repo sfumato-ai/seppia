@@ -87,6 +87,7 @@ struct MoeCache {
     bool partial = false;
 
     bool has_planes() const noexcept { return !planes.empty(); }
+    bool can_become_direct() const noexcept;
     bool is_degraded() const noexcept {
         if (!has_planes()) return false;
         if (partial) return true;

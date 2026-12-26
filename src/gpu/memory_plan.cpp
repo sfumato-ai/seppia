@@ -2130,10 +2130,15 @@ std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_d
     const std::size_t layers = static_cast<std::size_t>(num_layers);
     const std::size_t extra_buckets =
         static_cast<std::size_t>(std::max(0, warm_slot_bucket_count(pool.max_slots) - 1));
+    constexpr int k_prepare_verify_max_rows_per_slot = 16;
+    const int capped_verify_rows =
+        std::min(pool.max_spec_verify_rows,
+                 std::max(k_initial_auto_expand_verify_rows,
+                          std::max(1, pool.max_slots) * k_prepare_verify_max_rows_per_slot));
     const std::size_t extra_verify_buckets =
-        pool.max_spec_verify_rows > k_prepare_verify_base_rows
+        capped_verify_rows > k_prepare_verify_base_rows
             ? static_cast<std::size_t>(
-                  (pool.max_spec_verify_rows - k_prepare_verify_base_rows +
+                  (capped_verify_rows - k_prepare_verify_base_rows +
                    k_prepare_verify_bucket_step_rows - 1) /
                   k_prepare_verify_bucket_step_rows)
             : std::size_t{0};
@@ -2168,14 +2173,17 @@ std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_d
     return sum_bytes({k_prepare_graph_context_baseline_bytes, graph_bytes, drafter_bytes});
 }
 
-std::size_t compute_elastic_fill_headroom_bytes(std::size_t planned_graph_bytes,
-                                                std::size_t graph_pool_reserved_bytes,
-                                                bool use_cuda_graphs,
-                                                bool graphs_captured) noexcept {
-    if (!use_cuda_graphs || graphs_captured) return vram::k_min_safety_bytes;
+std::size_t compute_elastic_fill_headroom_bytes(
+    std::size_t planned_graph_bytes, std::size_t graph_pool_reserved_bytes, bool use_cuda_graphs,
+    bool graphs_captured, std::size_t pending_second_graph_set_bytes) noexcept {
+    if (!use_cuda_graphs) return vram::k_min_safety_bytes;
+    if (graphs_captured) {
+        return std::max(vram::k_min_safety_bytes, pending_second_graph_set_bytes);
+    }
     const std::size_t unspent_graph_bytes =
         vram::sat_sub(planned_graph_bytes, graph_pool_reserved_bytes);
-    return std::max(vram::k_min_safety_bytes, unspent_graph_bytes);
+    return std::max({vram::k_min_safety_bytes, unspent_graph_bytes,
+                     pending_second_graph_set_bytes});
 }
 
 PoolConfig select_pool(const PoolLimits& limits, const MemoryPlan& plan, int prefill_chunk_tokens,

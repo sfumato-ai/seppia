@@ -391,7 +391,10 @@ class LiveEngine final : public Engine {
                                     budget_cap = resolved.options.vram_budget_bytes,
                                     explicit_reserve_bytes = resolved.options.vram_reserve_bytes,
                                     is_wddm = selection.facts.is_wddm,
-                                    primary_vram_bytes = selection.facts.vram_bytes, is_auto_ctx,
+                                    primary_vram_bytes = selection.facts.vram_bytes,
+                                    expected_warm_graph_count =
+                                        selection.footprint.expected_warm_graph_count,
+                                    is_auto_ctx,
                                     vmm_granularity_bytes](engine::WorkerRole role) mutable {
             CUDA_CHECK(cudaSetDevice(device_index_));
             if (role == engine::WorkerRole::parking) return;
@@ -463,15 +466,29 @@ class LiveEngine final : public Engine {
                     dev_now ? std::max(dev_now->account.owned_bytes,
                                        dev_now->account.observed_used_bytes)
                             : 0;
-                const std::size_t planned_graph_bytes = gpu::prepare_graph_bytes(
+                const bool expects_dual_dispatch = use_graphs && cache->can_become_direct();
+                const std::size_t single_graph_bytes = gpu::prepare_graph_bytes(
                     runtime_->config().num_layers, use_graphs, drafter_ != nullptr,
-                    committed_plan_.pool);
+                    committed_plan_.pool, expected_warm_graph_count, false);
+                const std::size_t planned_graph_bytes =
+                    expects_dual_dispatch
+                        ? gpu::prepare_graph_bytes(runtime_->config().num_layers, use_graphs,
+                                                   drafter_ != nullptr, committed_plan_.pool,
+                                                   expected_warm_graph_count, true)
+                        : single_graph_bytes;
+                const std::size_t graph_pool_bytes = cuda::graph_pool_reserved_bytes(device_index_);
                 const std::size_t spent_graph_bytes = std::max(
-                    cuda::graph_pool_reserved_bytes(device_index_),
+                    graph_pool_bytes,
                     vram::sat_sub(protected_used_bytes, bound_used_bytes));
+                const std::size_t second_graph_reserve =
+                    expects_dual_dispatch
+                        ? std::max(graph_pool_bytes,
+                                   vram::sat_sub(planned_graph_bytes, single_graph_bytes))
+                        : std::size_t{0};
                 const std::size_t fill_headroom_bytes = gpu::compute_elastic_fill_headroom_bytes(
-                    planned_graph_bytes, spent_graph_bytes, use_graphs, true);
-                cache->runtime_headroom_bytes = fill_headroom_bytes;
+                    planned_graph_bytes, spent_graph_bytes, use_graphs, !expects_dual_dispatch,
+                    second_graph_reserve);
+                cache->runtime_headroom_bytes = vram::k_min_safety_bytes;
                 const bool skip_fill =
                     cap.has_value() && cur_owned >= vram::sat_sub(*cap, steady_primary_floor);
                 if (!skip_fill) {
@@ -479,16 +496,38 @@ class LiveEngine final : public Engine {
                         model::compute_elastic_fill_ceilings(steady_primary_floor, budget_cap,
                                                              cur_free, cur_owned,
                                                              fill_headroom_bytes);
-                    admission::Ledger::Budget fill_budget(
+                    auto fill_budget = std::make_unique<admission::Ledger::Budget>(
                         charges, std::vector<admission::Ledger::Ceiling>{
                                      {{admission::ResourceKind::device, device_index_},
                                       fill_ceilings.floor_bytes, fill_ceilings.cap_bytes}});
-                    cache->fill(device_index_, runtime_->stream(),
-                                [&](bool direct, bool trim_inactive) {
-                                    runtime_->bind_expert_dispatch(direct, trim_inactive);
-                                    prepare_worker(committed_plan_.pool, steady_primary_floor,
-                                                   use_graphs);
-                                });
+                    cache->fill(
+                        device_index_, runtime_->stream(),
+                        [&](bool direct, bool trim_inactive) {
+                            if (direct) fill_budget.reset();
+                            runtime_->bind_expert_dispatch(direct, trim_inactive);
+                            prepare_worker(committed_plan_.pool, steady_primary_floor, use_graphs);
+                            if (!direct && !fill_budget) {
+                                charges.refresh(cuda::observe_memory);
+                                const auto dev_retry = charges.inspect(
+                                    {admission::ResourceKind::device, device_index_});
+                                const std::size_t retry_free =
+                                    dev_retry ? dev_retry->account.free_bytes : 0;
+                                const std::size_t retry_owned =
+                                    dev_retry
+                                        ? std::max(dev_retry->account.owned_bytes,
+                                                   dev_retry->account.observed_used_bytes)
+                                        : 0;
+                                const model::ElasticFillCeilings retry_ceilings =
+                                    model::compute_elastic_fill_ceilings(
+                                        steady_primary_floor, budget_cap, retry_free, retry_owned,
+                                        vram::k_min_safety_bytes);
+                                fill_budget = std::make_unique<admission::Ledger::Budget>(
+                                    charges,
+                                    std::vector<admission::Ledger::Ceiling>{
+                                        {{admission::ResourceKind::device, device_index_},
+                                         retry_ceilings.floor_bytes, retry_ceilings.cap_bytes}});
+                            }
+                        });
                 }
             }
             cuda::trim_device_mem_pools(runtime_->stream());
