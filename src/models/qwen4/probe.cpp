@@ -1,6 +1,7 @@
 #include "models/qwen4/probe.h"
 #include "models/common/vision/probe.h"
 
+#include "kernels/dense/dense.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
@@ -371,9 +372,22 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         fp.aux_pinned_ram_bytes,
         vram::sat_add(k_qwen4_base_pinned_ram_bytes, ple_host_ring_bytes));
     const std::size_t mega_rollback_bytes = mega_rollback_arena_bytes(cfg, probe_kv_fmt, has_ple);
-    const std::size_t non_prefill_extra =
-        vram::sat_add(vram::sat_add(decode_bytes, ple_dev_bytes), mega_rollback_bytes);
+    const int gdn_kh = cfg.gdn_k_heads > 0 ? cfg.gdn_k_heads : k_gdn_k_heads;
+    const int gdn_vh = cfg.gdn_v_heads > 0 ? cfg.gdn_v_heads : k_gdn_v_heads;
+    const int gdn_hd = cfg.gdn_head_dim > 0 ? cfg.gdn_head_dim : k_gdn_head_dim;
+    const int gdn_qkv_dim = (2 * gdn_kh + gdn_vh) * gdn_hd;
+    const std::size_t gdn_layers_u = static_cast<std::size_t>(std::max(0, num_gdn_layers(cfg)));
+    const std::size_t gdn_row_bytes =
+        2u * gdn_layers_u * static_cast<std::size_t>(2 * gdn_qkv_dim + 2 * gdn_vh) *
+        sizeof(uint16_t);
+    const std::size_t uncharged_gdn_stash_rows =
+        k_max_step_rows > 48 ? static_cast<std::size_t>(k_max_step_rows - 48) : std::size_t{0};
+    const std::size_t gdn_stash_floor_bytes = uncharged_gdn_stash_rows * gdn_row_bytes;
+    const std::size_t non_prefill_extra = vram::sat_add(
+        vram::sat_add(vram::sat_add(decode_bytes, ple_dev_bytes), mega_rollback_bytes),
+        vram::sat_add(kernels::dense::q8_workspace_bytes(), gdn_stash_floor_bytes));
     fp.decode_scratch_bytes = std::max(fp.decode_scratch_bytes, non_prefill_extra);
+    fp.expected_warm_graph_count = 24;
     return fp;
 }
 

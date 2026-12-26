@@ -4621,6 +4621,102 @@ void test_auto_expand_pairs_neural_slots_with_max_slots() {
     SEPPIA_TEST_EQ(tight_unpaired.max_slots, 3);
 }
 
+void test_vram_budget_ladder_monotonic_moe_and_batch_slots() {
+    gpu::ModelFootprint fp =
+        make_moe_footprint(40, 256, 8, 1664 * k_kib, 2800 * k_mib, 500 * k_mib);
+    fp.supports_nvme_experts = false;
+    fp.decode_scratch_bytes = 235 * k_mib;
+    fp.has_slot_checkpoints = true;
+    fp.bytes_per_slot_state = 24 * k_mib;
+    fp.bytes_per_checkpoint = 24 * k_mib;
+    fp.bytes_per_verify_row = 2 * k_mib;
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 164 * k_kib, 0};
+    fp.default_kv_format = kv::Format::fp8;
+
+    const std::array<gpu::DeviceSnapshot, 1> dev24{make_dev(0, 24, 23, false, false, true)};
+    const gpu::HostSnapshot host = make_host(64, 48, false);
+
+    gpu::PoolLimits lim{};
+    lim.max_slots = 32;
+    lim.recommended_max_slots = 32;
+    lim.target_active_slots = 2;
+    lim.checkpoint_slots = 4;
+    lim.target_checkpoint_slots = 1;
+    lim.max_spec_verify_rows = 128;
+    lim.max_neural_slots = 32;
+    lim.max_suffix_slots = 32;
+    lim.auto_expand_slots = true;
+    lim.use_multi_slot_spec = true;
+
+    int prev_min_slots = 0;
+    std::size_t prev_resident_experts = 0;
+    int prev_batch_slots = 0;
+    bool saw_spilled = false;
+    bool saw_full_resident_expanded = false;
+
+    for (const std::size_t budget_mib :
+         {16u * 1024u, 18u * 1024u, 20u * 1024u, 21u * 1024u,
+          21u * 1024u + 512u, 22u * 1024u, 22u * 1024u + 512u, 23u * 1024u}) {
+        gpu::PlanRequest req{};
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+        req.kv_format = kv::Format::fp8;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = true;
+        req.use_cuda_graphs = true;
+        req.has_drafter = true;
+        req.is_embed_host = true;
+        req.vram_budget_bytes = budget_mib * k_mib;
+        req.pool_limits = lim;
+
+        const gpu::MemoryPlan plan = gpu::plan_memory(dev24, host, fp, req);
+        SEPPIA_TEST_CHECK(plan.is_feasible);
+        assert_plan_conservation(plan, dev24, fp);
+        int min_slots = 256;
+        for (const auto& lp : plan.expert_layers) {
+            min_slots = std::min(min_slots, lp.primary_vram_slots);
+        }
+        SEPPIA_TEST_CHECK(min_slots >= prev_min_slots);
+        SEPPIA_TEST_CHECK(plan.selected.capacity.resident_experts >= prev_resident_experts);
+        SEPPIA_TEST_CHECK(plan.pool.max_slots >= prev_batch_slots);
+        if (!plan.selected.capacity.is_fully_resident) {
+            saw_spilled = true;
+            SEPPIA_TEST_CHECK(plan.pool.max_slots <= lim.target_active_slots);
+        } else if (plan.pool.max_slots > lim.target_active_slots) {
+            saw_full_resident_expanded = true;
+        }
+        prev_min_slots = min_slots;
+        prev_resident_experts = plan.selected.capacity.resident_experts;
+        prev_batch_slots = plan.pool.max_slots;
+    }
+    SEPPIA_TEST_CHECK(saw_spilled);
+    SEPPIA_TEST_CHECK(saw_full_resident_expanded);
+}
+
+void test_expected_warm_graph_count_scales_with_slot_buckets() {
+    gpu::PoolConfig pool1{};
+    pool1.max_slots = 1;
+    pool1.max_spec_verify_rows = 48;
+    gpu::PoolConfig pool2 = pool1;
+    pool2.max_slots = 2;
+    gpu::PoolConfig pool20 = pool1;
+    pool20.max_slots = 20;
+
+    const std::size_t b1_def = gpu::prepare_graph_bytes(40, true, false, pool1, 0);
+    const std::size_t b1_exp = gpu::prepare_graph_bytes(40, true, false, pool1, 24);
+    const std::size_t b2_def = gpu::prepare_graph_bytes(40, true, false, pool2, 0);
+    const std::size_t b2_exp = gpu::prepare_graph_bytes(40, true, false, pool2, 24);
+    const std::size_t b20_def = gpu::prepare_graph_bytes(40, true, false, pool20, 0);
+    const std::size_t b20_exp = gpu::prepare_graph_bytes(40, true, false, pool20, 24);
+
+    SEPPIA_TEST_EQ(b1_exp, b1_def);
+    SEPPIA_TEST_CHECK(b2_exp >= b2_def);
+    SEPPIA_TEST_EQ(b2_exp - b2_def, (7 - 4) * 40 * (std::size_t{512} << 10));
+    SEPPIA_TEST_CHECK(b20_exp > b20_def);
+    SEPPIA_TEST_EQ(b20_exp - b20_def, (24 - 12) * 40 * (std::size_t{512} << 10));
+    SEPPIA_TEST_CHECK(b1_exp < b2_exp);
+    SEPPIA_TEST_CHECK(b2_exp < b20_exp);
+}
+
 }  // namespace
 
 int main() {
@@ -4664,5 +4760,7 @@ int main() {
         test_issue557_24g_qwen4_minimal_elastic_and_ple_ram();
         test_kv_pool_tokens_and_floor_override();
         test_auto_expand_pairs_neural_slots_with_max_slots();
+        test_vram_budget_ladder_monotonic_moe_and_batch_slots();
+        test_expected_warm_graph_count_scales_with_slot_buckets();
     });
 }

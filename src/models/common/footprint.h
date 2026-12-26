@@ -7,6 +7,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
 #include "lora/lora.h"
@@ -864,7 +865,9 @@ inline gpu::ModelFootprint probe_standard_footprint(
     const std::size_t vocab = static_cast<std::size_t>(std::max(1, cfg.vocab_size));
     const std::size_t prefill_chunk =
         static_cast<std::size_t>(std::max(1, profile.prefill_chunk_tokens));
-    fp.decode_scratch_bytes = std::max<std::size_t>(std::size_t{64} << 20, hidden * 16384u);
+    fp.decode_scratch_bytes =
+        vram::sat_add(std::max<std::size_t>(std::size_t{64} << 20, hidden * 16384u),
+                      kernels::dense::q8_workspace_bytes());
     fp.prefill = gpu::WorkingSet{
         std::max<std::size_t>(std::size_t{128} << 20, prefill_chunk * hidden * 32u)};
     fp.max_prefill_chunk_tokens = std::max(1, profile.prefill_chunk_tokens);

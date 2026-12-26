@@ -1765,6 +1765,46 @@ void test_qwen4_probe_mega_rollback_and_sampler_parity() {
         fp_seal4.bytes_per_checkpoint + models::sampler_per_slot_state_bytes(cfg.vocab_size));
 }
 
+void test_q8_workspace_and_gdn_stash_footprint_accounting() {
+    const std::size_t q8_ws = kernels::dense::q8_workspace_bytes();
+    SEPPIA_TEST_CHECK(q8_ws > (std::size_t{4} << 20));
+
+    models::FootprintProbeInput pin{};
+    pin.config = ModelConfig::qwen4_35b_a3b();
+    pin.profile.prefill_chunk_tokens = 4096;
+    pin.profile.precision.kv = kv::Format::fp8;
+    const gpu::ModelFootprint std_fp = models::probe_standard_footprint(pin);
+    SEPPIA_TEST_CHECK(std_fp.decode_scratch_bytes >= (std::size_t{64} << 20) + q8_ws);
+
+    const models::Family* q4_fam = models::find_family(models::ArchFamily::qwen4);
+    SEPPIA_TEST_CHECK(q4_fam != nullptr);
+    const gpu::ModelFootprint q4_fp = q4_fam->probe_footprint(pin);
+    const std::size_t q4_base = std::max<std::size_t>(
+        std::size_t{144} << 20, static_cast<std::size_t>(pin.config.hidden) * 16384u);
+    const std::size_t gdn_qkv = static_cast<std::size_t>(2 * 16 + 32) * 128u;
+    const std::size_t gdn_extra =
+        static_cast<std::size_t>(128 - 48) * 2u * 30u * (2u * gdn_qkv + 2u * 32u) * sizeof(uint16_t);
+    SEPPIA_TEST_CHECK(q4_fp.decode_scratch_bytes >= q4_base + q8_ws + gdn_extra);
+
+    const models::Family* q35_fam = models::find_family(models::ArchFamily::qwen35);
+    SEPPIA_TEST_CHECK(q35_fam != nullptr);
+    models::FootprintProbeInput q35_in{};
+    q35_in.config = ModelConfig::qwen35_35b_a3b();
+    q35_in.profile.prefill_chunk_tokens = 2048;
+    q35_in.profile.precision.kv = kv::Format::fp8;
+    const gpu::ModelFootprint q35_fp = q35_fam->probe_footprint(q35_in);
+    SEPPIA_TEST_CHECK(q35_fp.decode_scratch_bytes >= (std::size_t{128} << 20) + q8_ws);
+
+    const models::Family* mg_fam = models::find_family(models::ArchFamily::muse_glimmer);
+    SEPPIA_TEST_CHECK(mg_fam != nullptr);
+    models::FootprintProbeInput mg_in{};
+    mg_in.config = mg_fam->default_config();
+    mg_in.profile.prefill_chunk_tokens = 1;
+    const gpu::ModelFootprint mg_fp = mg_fam->probe_footprint(mg_in);
+    SEPPIA_TEST_CHECK(mg_fp.aliases_prefill_decode_scratch);
+    SEPPIA_TEST_CHECK(mg_fp.prefill.minimum_bytes >= (std::size_t{128} << 20) + q8_ws);
+}
+
 }  // namespace
 
 int main() {
@@ -1790,5 +1830,6 @@ int main() {
         test_modelopt_nvfp4_radixark_qwen4_bundle();
         test_fp8_decode_a16_chunk_policy();
         test_qwen4_probe_mega_rollback_and_sampler_parity();
+        test_q8_workspace_and_gdn_stash_footprint_accounting();
     });
 }

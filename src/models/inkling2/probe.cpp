@@ -1,6 +1,7 @@
 #include "models/inkling2/probe.h"
 #include "models/inkling2/vision_layout.h"
 
+#include "kernels/dense/dense.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
@@ -312,9 +313,10 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
 
     const auto& probe_kv = fp.kv_by_format[static_cast<std::size_t>(in.profile.precision.kv)];
     fp.prefill = gpu::WorkingSet{min_prefill_bytes, prefill_bytes};
-    fp.decode_scratch_bytes =
-        std::max<std::size_t>(fp.decode_scratch_bytes,
-                              static_cast<std::size_t>(k_visits) * (std::size_t{26} << 20));
+    fp.decode_scratch_bytes = std::max<std::size_t>(
+        fp.decode_scratch_bytes,
+        vram::sat_add(static_cast<std::size_t>(k_visits) * (std::size_t{26} << 20),
+                      kernels::dense::q8_workspace_bytes()));
     fp.bytes_per_verify_row = verify_row_bytes;
     fp.has_slot_checkpoints = true;
     fp.bytes_per_slot_state = probe_kv.bytes_per_slot_state;

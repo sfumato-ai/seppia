@@ -6,6 +6,7 @@
 #include "core/math.h"
 #include "core/parse.h"
 #include "kernels/attn/gqa_qsa.h"
+#include "kernels/dense/dense.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
@@ -229,6 +230,9 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     fp.bytes_per_checkpoint = probe_kv.bytes_per_checkpoint;
     fp.bytes_per_verify_row = verify_row_bytes;
     fp.aliases_prefill_decode_scratch = true;
+    const std::size_t q8_ws_bytes = kernels::dense::q8_workspace_bytes();
+    fp.prefill.minimum_bytes = vram::sat_add(fp.prefill.minimum_bytes, q8_ws_bytes);
+    fp.prefill.preferred_bytes = vram::sat_add(fp.prefill.preferred_bytes, q8_ws_bytes);
 
     return fp;
 }

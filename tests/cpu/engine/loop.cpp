@@ -10487,6 +10487,10 @@ void test_m2_reconcile_post_capture_and_max_prompt_tokens() {
     SEPPIA_TEST_EQ(plan::max_prompt_tokens(4096, 256, 16, kv::Format::seal4, true),
                    (256 - 15) * 16 - 1);
     SEPPIA_TEST_EQ(plan::max_prompt_tokens(2048, 256, 16, kv::Format::seal4, true), 2047);
+    SEPPIA_TEST_EQ(plan::max_prompt_tokens(1048576, 65536, 16, kv::Format::seal3, true) + 1,
+                   1048336);
+    SEPPIA_TEST_EQ(plan::max_prompt_tokens(1048576, 65536, 16, kv::Format::fp8, true) + 1,
+                   1048576);
 
     auto make_m2_spec = [](int max_slots, int pages) {
         return models::BatchSpec{
@@ -10515,6 +10519,29 @@ void test_m2_reconcile_post_capture_and_max_prompt_tokens() {
         SEPPIA_TEST_EQ(gs.generated_tokens, 1);
         const std::vector<int32_t> too_long(512, 7);
         SEPPIA_TEST_THROWS((void)loop.generate(Prompt{.ids = too_long}, 1, Sampling{}, {}, {}),
+                           std::invalid_argument);
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        auto seal_spec = make_m2_spec(2, 64);
+        seal_spec.branch_mode = models::BranchMode::checkpointed;
+        seal_spec.checkpoint_slots = 1;
+        FakeBatchRuntime rt(seal_spec, 1024);
+        rt.kv_format_override = kv::Format::seal3;
+        rt.init_batch_pool({2, 64, 64, 1, 0});
+        engine::Loop loop(rt, nullptr, nullptr, {.prefill_chunk_tokens = 128});
+        const int max_prompt = plan::max_prompt_tokens(
+            rt.max_ctx_tokens(), loop.kv_pool().config().reserved_max_pages,
+            loop.kv_pool().config().page_tokens, rt.kv_format(), seal_spec.checkpoint_slots > 0);
+        const int usable_ctx = max_prompt + 1;
+        SEPPIA_TEST_EQ(usable_ctx, (64 - 15) * 16);
+        const std::vector<int32_t> exact_max_minus_1(static_cast<std::size_t>(usable_ctx - 1), 9);
+        const GenerateStats ok =
+            loop.generate(Prompt{.ids = exact_max_minus_1}, 1, Sampling{}, {}, {});
+        SEPPIA_TEST_EQ(ok.generated_tokens, 1);
+        const std::vector<int32_t> exact_max(static_cast<std::size_t>(usable_ctx), 9);
+        SEPPIA_TEST_THROWS((void)loop.generate(Prompt{.ids = exact_max}, 1, Sampling{}, {}, {}),
                            std::invalid_argument);
         loop.kv_pool().verify_invariants();
     }

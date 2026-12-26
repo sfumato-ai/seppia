@@ -119,7 +119,23 @@ MemoryPlanResult plan_engine_memory(const Options& options, bool enable_spec,
     register_builtin_models();
     auto hardware = probe_live_hardware(options);
     hardware.pressures = pressures;
-    return plan_model_memory(options, models::detect_model(options.model_path), hardware, enable_spec);
+    Options plan_options = options;
+    if (plan_options.vram_budget_bytes > 0) {
+        const std::size_t proc_used =
+            cuda::process_usage_bytes(options.device_index).value_or(0);
+        const std::size_t reserved_cap_overhead =
+            vram::sat_add(proc_used, vram::k_min_safety_bytes);
+        if (reserved_cap_overhead < plan_options.vram_budget_bytes) {
+            plan_options.vram_budget_bytes -= reserved_cap_overhead;
+        }
+    }
+    auto result = plan_model_memory(plan_options, models::detect_model(options.model_path),
+                                    hardware, enable_spec);
+    if (options.vram_budget_bytes > 0) {
+        result.resolved.options.vram_budget_bytes = options.vram_budget_bytes;
+        result.plan.vram_budget_bytes = options.vram_budget_bytes;
+    }
+    return result;
 }
 
 namespace {
@@ -383,7 +399,9 @@ class LiveEngine final : public Engine {
             static std::atomic<uint64_t> next_generation{1};
             const auto generation = next_generation.fetch_add(1, std::memory_order_relaxed);
             auto* cache = runtime_->expert_cache();
-            const auto observe = [&](std::string_view stage) {
+            std::size_t bound_used_bytes = 0;
+            std::size_t protected_used_bytes = 0;
+            const auto observe = [&](std::string_view stage, std::size_t* used_out = nullptr) {
                 cuda::sync_setup(runtime_->stream());
                 plan::validate_bound_pool(*runtime_, drafter_.get(), committed_plan_.pool);
                 auto& charges = cuda::memory_ledger();
@@ -394,6 +412,10 @@ class LiveEngine final : public Engine {
                 if (!device || !device->is_resolved) {
                     throw std::runtime_error("missing device budget");
                 }
+                if (used_out != nullptr) {
+                    *used_out = std::max(device->account.owned_bytes,
+                                         device->account.observed_used_bytes);
+                }
                 if (cache) cache->report(committed_plan_.expert_layers);
                 auto arenas = runtime_->working_arenas();
                 if (park_bounce_) arenas.push_back({park_bounce_.data(), park_bounce_.bytes()});
@@ -402,9 +424,9 @@ class LiveEngine final : public Engine {
                                              device->account));
                 return arenas;
             };
-            observe("bound");
+            observe("bound", &bound_used_bytes);
             prepare_worker(committed_plan_.pool, vram_floor, use_graphs);
-            const auto base = observe("protected");
+            const auto base = observe("protected", &protected_used_bytes);
             const std::optional<std::size_t> cap =
                 budget_cap > 0 ? std::optional<std::size_t>{budget_cap} : std::nullopt;
             std::size_t steady_primary_floor = vram_floor;
@@ -444,9 +466,11 @@ class LiveEngine final : public Engine {
                 const std::size_t planned_graph_bytes = gpu::prepare_graph_bytes(
                     runtime_->config().num_layers, use_graphs, drafter_ != nullptr,
                     committed_plan_.pool);
+                const std::size_t spent_graph_bytes = std::max(
+                    cuda::graph_pool_reserved_bytes(device_index_),
+                    vram::sat_sub(protected_used_bytes, bound_used_bytes));
                 const std::size_t fill_headroom_bytes = gpu::compute_elastic_fill_headroom_bytes(
-                    planned_graph_bytes, cuda::graph_pool_reserved_bytes(device_index_),
-                    use_graphs);
+                    planned_graph_bytes, spent_graph_bytes, use_graphs);
                 cache->runtime_headroom_bytes =
                     std::max(vram::k_min_safety_bytes, planned_graph_bytes);
                 const bool skip_fill =
@@ -887,7 +911,7 @@ class LiveEngine final : public Engine {
                           ? static_cast<std::size_t>(std::max(0, bspec.mapped_kv_pages)) *
                                 bspec.kv_page_bytes
                           : runtime_->kv_bytes_for(runtime_->max_ctx_tokens());
-        st.max_ctx_tokens = runtime_->max_ctx_tokens();
+        st.max_ctx_tokens = usable_max_ctx_tokens();
         st.used_ctx_tokens = 0;
         st.prefill_chunk_tokens = effective_prefill_chunk_tokens_;
         st.active_slots = 0;
@@ -931,7 +955,7 @@ class LiveEngine final : public Engine {
     ~LiveEngine() noexcept override { cleanup(); }
 
     std::string_view model_id() const noexcept override { return model_id_; }
-    int max_ctx_tokens() const noexcept override { return runtime_->max_ctx_tokens(); }
+    int max_ctx_tokens() const noexcept override { return usable_max_ctx_tokens(); }
     bool has_vision() const noexcept override { return runtime_->has_vision(); }
     bool supports_logprobs() const noexcept override { return runtime_->supports_logprobs(); }
     int max_batch_slots() const noexcept override {
@@ -1195,6 +1219,19 @@ class LiveEngine final : public Engine {
     }
 
   private:
+    int usable_max_ctx_tokens() const noexcept {
+        if (!runtime_) return 0;
+        const models::BatchSpec bspec = runtime_->batch_spec();
+        const int reserved_pages =
+            loop_ ? loop_->kv_pool().config().reserved_max_pages : std::max(1, bspec.max_kv_pages);
+        const int page_tokens = loop_ ? loop_->kv_pool().config().page_tokens
+                                      : (bspec.page_tokens > 0 ? bspec.page_tokens : 16);
+        const int max_prompt = plan::max_prompt_tokens(
+            runtime_->max_ctx_tokens(), reserved_pages, page_tokens, runtime_->kv_format(),
+            bspec.checkpoint_slots > 0);
+        return max_prompt > 0 ? (max_prompt + 1) : runtime_->max_ctx_tokens();
+    }
+
     void prepare_worker(const models::PoolConfig& pool, std::size_t vram_floor,
                         bool use_graphs) {
         kernels::blas::prewarm(device_index_, runtime_->stream());

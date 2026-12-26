@@ -3493,6 +3493,72 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         const int min_after = *std::ranges::min_element(borrow_plan.counts);
         SEPPIA_TEST_CHECK(min_after >= 218 && min_after < 229);
     }
+
+    {
+        constexpr std::size_t k_kv_stride = std::size_t{512} << 10;
+        constexpr std::size_t k_moe_stride = 2 * k_mib;
+        constexpr int k_moe_floor = 64;
+        constexpr int k_moe_max = 106;
+        constexpr int k_moe_degraded = 74;
+        const std::vector<std::size_t> kv_chunks(64, k_gran);
+        const std::vector<std::size_t> moe_chunks(static_cast<std::size_t>(k_moe_degraded), k_gran);
+        const std::array<model::KvPlaneSpec, 1> kv{model::KvPlaneSpec{
+            .mapped_bytes = 128 * k_mib,
+            .page_stride_bytes = k_kv_stride,
+            .granularity_bytes = k_gran,
+            .is_fallback = false,
+            .chunks = kv_chunks,
+            .reserved_bytes = 256 * k_mib,
+        }};
+        const std::array<gpu::CacheLayer, 1> layers{gpu::CacheLayer{0, k_moe_floor, k_moe_max, 1}};
+        const std::array<int, 1> live{k_moe_degraded};
+        const std::array<model::MoePlaneSpec, 1> moe{model::MoePlaneSpec{
+            .mapped_bytes = static_cast<std::size_t>(k_moe_degraded) * k_moe_stride,
+            .stride_bytes = k_moe_stride,
+            .granularity_bytes = k_gran,
+            .max_slots = k_moe_max,
+            .is_fallback = false,
+            .chunks = moe_chunks,
+            .layer_index = 0,
+        }};
+
+        gpu::Snapshot tight_12g{};
+        tight_12g.limits.push_back({
+            {gpu::ResourceKind::device, 0},
+            admission::Account{
+                .free_bytes = 1280 * k_mib,
+                .floor_bytes = 128 * k_mib,
+                .owned_bytes = 12 * k_gib - 160 * k_mib,
+                .cap_bytes = 12 * k_gib,
+            },
+            true,
+        });
+
+        const model::ElasticStepInput shrink_no_double_headroom{
+            .current_mapped_pages = 256,
+            .init_mapped_pages = 64,
+            .max_pages = 512,
+            .target_pages = 64,
+            .shrink = true,
+            .device = 0,
+            .elastic_headroom_bytes = 0,
+            .budget = tight_12g,
+            .layers = layers,
+            .live = live,
+        };
+        const auto full_restore = model::plan_elastic_step(shrink_no_double_headroom, kv, moe);
+        SEPPIA_TEST_CHECK(!full_restore.is_noop);
+        SEPPIA_TEST_CHECK(full_restore.fit);
+        SEPPIA_TEST_EQ(full_restore.cold_bytes, std::size_t{0});
+        SEPPIA_TEST_EQ(full_restore.clamped_target_pages, 64);
+        SEPPIA_TEST_EQ(full_restore.counts.at(0), k_moe_max);
+
+        model::ElasticStepInput shrink_with_stale_headroom = shrink_no_double_headroom;
+        shrink_with_stale_headroom.elastic_headroom_bytes = 228 * k_mib;
+        const auto degraded = model::plan_elastic_step(shrink_with_stale_headroom, kv, moe);
+        SEPPIA_TEST_CHECK(degraded.fit);
+        SEPPIA_TEST_CHECK(degraded.counts.at(0) < k_moe_max);
+    }
 }
 
 }  // namespace

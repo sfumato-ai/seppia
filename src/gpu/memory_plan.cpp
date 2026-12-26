@@ -1339,6 +1339,8 @@ struct PlannerState {
             }
             const int chunk_tokens =
                 request.preferred_prefill_tokens > 0 ? request.preferred_prefill_tokens : prefill_chunk;
+            const bool suppress_auto_expand =
+                eff_limits.auto_expand_slots && !inventory.capacity.is_fully_resident;
             pool = fit_pool_config(
                 eff_limits, plan, chunk_tokens,
                 [&](const PoolConfig& candidate) {
@@ -1350,7 +1352,7 @@ struct PlannerState {
                     }
                     return score_pool(candidate, false);
                 },
-                prepare_only);
+                prepare_only || suppress_auto_expand);
             if (!pool.max_slots) return false;
         }
         const bool accepted = score_pool(pool, publish_winner);
@@ -2075,10 +2077,23 @@ std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_d
                    k_prepare_verify_bucket_step_rows - 1) /
                   k_prepare_verify_bucket_step_rows)
             : std::size_t{0};
-    const std::size_t decode_graphs =
-        expected_warm_graph_count > 0
-            ? static_cast<std::size_t>(expected_warm_graph_count)
-            : add(std::size_t{2}, mul(extra_buckets, std::size_t{2}));
+    constexpr std::size_t k_base_decode_graphs = 2;
+    const std::size_t default_decode_graphs =
+        add(k_base_decode_graphs, mul(extra_buckets, std::size_t{2}));
+    std::size_t decode_graphs = default_decode_graphs;
+    if (expected_warm_graph_count > 0) {
+        const std::size_t target_graphs = static_cast<std::size_t>(expected_warm_graph_count);
+        if (extra_buckets == 0 || target_graphs <= k_base_decode_graphs) {
+            decode_graphs = std::min(target_graphs, default_decode_graphs);
+        } else {
+            constexpr std::size_t k_ref_extra_buckets = 5;
+            const std::size_t extra_target = target_graphs - k_base_decode_graphs;
+            const std::size_t scaled_extra =
+                (mul(extra_target, extra_buckets) + k_ref_extra_buckets - 1) / k_ref_extra_buckets;
+            decode_graphs =
+                std::max(default_decode_graphs, add(k_base_decode_graphs, scaled_extra));
+        }
+    }
     const std::size_t verify_slot_buckets = std::max<std::size_t>(1, extra_buckets);
     const std::size_t verify_graphs = mul(extra_verify_buckets, verify_slot_buckets);
     const std::size_t graph_bytes =
