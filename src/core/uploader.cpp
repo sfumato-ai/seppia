@@ -604,13 +604,13 @@ UploadStats Uploader::upload(std::span<const UploadSlice> slices, Stream stream)
 }
 
 void Uploader::read_host(void* dst_host, const os::MappedFile* file, uint64_t file_offset_bytes,
-                         std::size_t size_bytes, const std::byte* host_src) {
+                         std::size_t size_bytes, const std::byte* host_src, bool release_pages) {
     if (size_bytes == 0) return;
     const HostReadSlice item{file, file_offset_bytes, size_bytes, dst_host, host_src};
-    read_host_batch(std::span<const HostReadSlice>(&item, 1));
+    read_host_batch(std::span<const HostReadSlice>(&item, 1), release_pages);
 }
 
-void Uploader::read_host_batch(std::span<const HostReadSlice> copies) {
+void Uploader::read_host_batch(std::span<const HostReadSlice> copies, bool release_pages) {
     load::LoadPlan plan;
     for (const HostReadSlice& c : copies) {
         if (c.size_bytes == 0) continue;
@@ -619,7 +619,7 @@ void Uploader::read_host_batch(std::span<const HostReadSlice> copies) {
     if (plan.empty()) return;
     const load::CompiledLoadPlan compiled =
         plan.compile(k_coalesce_gap_bytes, k_host_bounce_bytes, k_direct_align_bytes);
-    (void)load::execute_host(compiled, threads_, false);
+    (void)load::execute_host(compiled, threads_, release_pages);
 }
 
 void Uploader::drain() noexcept {}

@@ -165,12 +165,18 @@ ReadOutcome read_window_into_buffer(const os::MappedFile* file, uint64_t start_o
     if (cached) {
         read_buffered_parallel(file, start_off, aligned_buf, span_bytes,
                                file->prefers_cached_read(), threads);
+        if (release_pages) {
+            file->advise_dontneed(static_cast<std::size_t>(start_off), span_bytes);
+        }
         out.base_offset = start_off;
         return out;
     }
 
     if (prefer_cached_cold) {
         read_buffered_parallel(file, start_off, aligned_buf, span_bytes, true, threads);
+        if (release_pages) {
+            file->advise_dontneed(static_cast<std::size_t>(start_off), span_bytes);
+        }
         out.base_offset = start_off;
         return out;
     }
@@ -203,6 +209,98 @@ ReadOutcome read_window_into_buffer(const os::MappedFile* file, uint64_t start_o
         file->advise_dontneed(static_cast<std::size_t>(start_off), span_bytes);
     }
     return out;
+}
+
+void read_large_host_item_parallel(const os::MappedFile* file, uint64_t file_off, std::byte* dst,
+                                   std::size_t bytes, int threads, bool release_pages,
+                                   HostExecResult& res) {
+    if (bytes == 0) return;
+    constexpr std::size_t k_worker_chunk_bytes = std::size_t{4} << 20;
+    constexpr std::size_t k_stripe_align = 4096;
+    const std::size_t units = (bytes + k_stripe_align - 1) / k_stripe_align;
+    const bool prefer_cached_cold = file->prefers_cached_read_cold();
+    const bool prefer_cached = file->prefers_cached_read();
+    std::atomic<bool> used_direct{false};
+    std::atomic<bool> fell_back_buffered{false};
+
+    run_parallel_slices(threads, units, [&](int tid, int nt) {
+        const std::size_t t = static_cast<std::size_t>(tid);
+        const std::size_t n = static_cast<std::size_t>(nt);
+        const std::size_t begin = std::min(bytes, ((units * t) / n) * k_stripe_align);
+        const std::size_t end =
+            (tid + 1 == nt) ? bytes : std::min(bytes, ((units * (t + 1)) / n) * k_stripe_align);
+        if (end <= begin) return;
+
+        std::unique_ptr<AlignedScratch> local_buf;
+        for (std::size_t off = begin; off < end;) {
+            const std::size_t chunk = std::min(k_worker_chunk_bytes, end - off);
+            const uint64_t cur_off = file_off + off;
+            const bool cached = file->is_cached(static_cast<std::size_t>(cur_off), chunk);
+            if (cached) {
+                if (prefer_cached) {
+                    file->read_cached(static_cast<std::size_t>(cur_off), dst + off, chunk);
+                } else {
+                    os::copy_stream(dst + off, file->data() + cur_off, chunk);
+                }
+                if (release_pages) {
+                    file->advise_dontneed(static_cast<std::size_t>(cur_off), chunk);
+                }
+                off += chunk;
+                continue;
+            }
+            if (prefer_cached_cold) {
+                file->read_cached(static_cast<std::size_t>(cur_off), dst + off, chunk);
+                if (release_pages) {
+                    file->advise_dontneed(static_cast<std::size_t>(cur_off), chunk);
+                }
+                off += chunk;
+                continue;
+            }
+            const std::size_t align = file->direct_align_bytes();
+            if (align > 0 && align <= k_direct_align_cap_bytes && math::is_pow2(align)) {
+                if (is_direct_dst_aligned(dst + off, cur_off, chunk, align)) {
+                    file->read_direct(static_cast<std::size_t>(cur_off), dst + off, chunk);
+                } else {
+                    const DirectWindow win =
+                        align_direct_window(cur_off, chunk, file->size(), align);
+                    const std::size_t need = static_cast<std::size_t>(win.aligned_bytes);
+                    if (!local_buf || local_buf->bytes < need) {
+                        local_buf = std::make_unique<AlignedScratch>(
+                            std::max(need, k_worker_chunk_bytes + 2 * align), align);
+                    }
+                    file->read_direct(static_cast<std::size_t>(win.aligned_offset), local_buf->ptr,
+                                      need);
+                    os::copy_stream(dst + off, local_buf->ptr + win.head_pad, chunk);
+                }
+                if (file->direct_align_bytes() == 0) {
+                    fell_back_buffered.store(true, std::memory_order_relaxed);
+                    if (release_pages) {
+                        file->advise_dontneed(static_cast<std::size_t>(cur_off), chunk);
+                    }
+                } else {
+                    used_direct.store(true, std::memory_order_relaxed);
+                }
+                off += chunk;
+                continue;
+            }
+            if (prefer_cached) {
+                file->read_cached(static_cast<std::size_t>(cur_off), dst + off, chunk);
+            } else {
+                os::copy_stream(dst + off, file->data() + cur_off, chunk);
+            }
+            fell_back_buffered.store(true, std::memory_order_relaxed);
+            if (release_pages) {
+                file->advise_dontneed(static_cast<std::size_t>(cur_off), chunk);
+            }
+            off += chunk;
+        }
+    });
+
+    if (used_direct.load(std::memory_order_relaxed)) res.used_direct_io = true;
+    if (fell_back_buffered.load(std::memory_order_relaxed)) {
+        res.fell_back_to_buffered = true;
+        perf::state().note_engine("loader_buffered_io", "direct_io_unavailable");
+    }
 }
 
 }  // namespace
@@ -521,18 +619,9 @@ HostExecResult execute_host(const CompiledLoadPlan& compiled, int threads, bool 
         if (sp.direct.aligned_bytes > k_host_chunk_bytes && sp.item_indices.size() == 1) {
             const LoadItem& item = compiled.primary_items[sp.item_indices[0]];
             if (!item.conv_fn) {
-                std::byte* bounce = get_bounce(k_host_chunk_bytes + 2 * k_direct_align_cap_bytes);
-                auto* dst = static_cast<std::byte*>(item.dst);
-                for (std::size_t off = 0; off < item.bytes;) {
-                    const std::size_t chunk = std::min(k_host_chunk_bytes, item.bytes - off);
-                    const uint64_t cur_off = item.file_offset + off;
-                    const ReadOutcome ro =
-                        read_window_into_buffer(file, cur_off, chunk, bounce, threads, release_pages);
-                    if (ro.used_direct) res.used_direct_io = true;
-                    if (ro.fell_back_buffered) res.fell_back_to_buffered = true;
-                    os::copy_stream(dst + off, bounce + (cur_off - ro.base_offset), chunk);
-                    off += chunk;
-                }
+                read_large_host_item_parallel(file, item.file_offset,
+                                              static_cast<std::byte*>(item.dst), item.bytes,
+                                              threads, release_pages, res);
                 res.bytes += static_cast<uint64_t>(item.bytes);
                 continue;
             }

@@ -79,8 +79,9 @@ class Uploader {
 
     UploadStats upload(std::span<const UploadSlice> slices, Stream stream);
     void read_host(void* dst_host, const os::MappedFile* file, uint64_t file_offset_bytes,
-                   std::size_t size_bytes, const std::byte* host_src = nullptr);
-    void read_host_batch(std::span<const HostReadSlice> copies);
+                   std::size_t size_bytes, const std::byte* host_src = nullptr,
+                   bool release_pages = false);
+    void read_host_batch(std::span<const HostReadSlice> copies, bool release_pages = false);
     void drain() noexcept;
     void release_gpu() noexcept;
 

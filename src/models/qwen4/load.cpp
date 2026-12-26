@@ -190,7 +190,7 @@ class Loader {
             pending_nvfp4_swizzle_.clear();
         }
         if (!pending_host_reads_.empty()) {
-            uploader_.read_host_batch(pending_host_reads_);
+            uploader_.read_host_batch(pending_host_reads_, true);
             pending_host_reads_.clear();
         }
         if (!pending_q8_.empty() || !pending_s8tc_.empty()) {

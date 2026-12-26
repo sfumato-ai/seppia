@@ -2137,7 +2137,12 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     auto fill_plane = [&](const checkpoint::TensorInfo& ti, bool is_nvfp4, int rows,
                                           int cols, std::byte* dst_w, std::byte* dst_sc) {
                         if (!is_nvfp4) {
-                            bundle.read_bytes(ti.name, dst_w, ti.bytes);
+                            if (ti.mapped != nullptr) {
+                                ctx.uploader.read_host(dst_w, ti.mapped, ti.file_offset, ti.bytes,
+                                                       ti.data, true);
+                            } else {
+                                bundle.read_bytes(ti.name, dst_w, ti.bytes);
+                            }
                             return;
                         }
                         const void* raw_p = model::read_cold_tensor(ti, raw_tmp, ctx.uploader);
