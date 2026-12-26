@@ -1047,7 +1047,6 @@ void Qwen4Runtime::clamp_max_ctx_tokens(int new_max_ctx_tokens) {
         model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
     state_->max_qsa_blocks = math::ceil_div(state_->max_ctx, ratio);
     state_->max_kv_pages = std::min(state_->max_kv_pages, math::ceil_div(state_->max_ctx, pt));
-    state_->max_pages_per_slot = std::min(state_->max_pages_per_slot, state_->max_kv_pages);
     state_->mapped_kv_pages = std::min(state_->mapped_kv_pages, state_->max_kv_pages);
     state_->mapped_ctx = std::min(state_->mapped_ctx, state_->max_ctx);
     state_->init_mapped_ctx = std::min(state_->init_mapped_ctx, state_->max_ctx);

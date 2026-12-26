@@ -648,6 +648,7 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
             auto& stage = state_->engram_stages[static_cast<std::size_t>(eng.stage_idx)];
             SEPPIA_CHECK(stage.capacity_bytes() >= stage_bytes,
                          "deepseek::step_batch: unbound Engram staging");
+            stage.wait_host_ready();
             auto* hdst = static_cast<std::byte*>(stage.host_data());
             std::memset(hdst, 0, stage_bytes);
             for (std::size_t iu = 0; iu < req.slots.size(); ++iu) {
@@ -2008,6 +2009,7 @@ void DeepSeekRuntime::clamp_max_ctx_tokens(int new_max_ctx_tokens) {
     if (state_) {
         state_->max_ctx = std::min(state_->max_ctx, new_max_ctx_tokens);
         state_->max_kv_pages = std::min(state_->max_kv_pages, new_max_pages);
+        state_->init_mapped_pages = std::min(state_->init_mapped_pages, state_->max_kv_pages);
         if (state_->mapped_kv_pages > new_max_pages) {
             (void)shrink_kv_pages(new_max_pages, false);
         }

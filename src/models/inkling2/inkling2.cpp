@@ -203,7 +203,6 @@ void Inkling2Runtime::clamp_max_ctx_tokens(int new_max_ctx_tokens) {
     cfg_.max_ctx_tokens = new_max_ctx_tokens;
     state_->cap_ctx_tokens = std::min(state_->cap_ctx_tokens, new_max_ctx_tokens);
     state_->max_kv_pages = std::min(state_->max_kv_pages, math::ceil_div(new_max_ctx_tokens, k_page_tokens));
-    state_->max_pages_per_slot = std::min(state_->max_pages_per_slot, state_->max_kv_pages);
     state_->mapped_kv_pages = std::min(state_->mapped_kv_pages, state_->max_kv_pages);
     state_->max_ctx_tokens = std::min(state_->max_ctx_tokens, new_max_ctx_tokens);
     state_->init_mapped_kv_pages = std::min(state_->init_mapped_kv_pages, state_->max_kv_pages);

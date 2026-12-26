@@ -1,7 +1,6 @@
 #pragma once
 
-#include "core/perf.h"
-#include "models/common/vision/layout.h"
+#include "core/checked.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -50,7 +49,7 @@ constexpr ReclaimStep next_reclaim_step(const ReclaimState& state) {
         return {};
     }
     const std::size_t required =
-        vision_host::sum(state.need_bytes, state.required_floor.value_or(0));
+        checked::add(state.need_bytes, state.required_floor.value_or(0));
     if (*state.free_vram_bytes >= required) return {};
     const std::size_t deficit = required - *state.free_vram_bytes;
     if (state.reservoir_bytes > 0) return {ReclaimAction::clear_reservoir, deficit, 0};
@@ -58,7 +57,7 @@ constexpr ReclaimStep next_reclaim_step(const ReclaimState& state) {
     if (state.can_clear_caches) return {ReclaimAction::clear_caches, deficit, 0};
     if (state.can_lend_moe) {
         return {ReclaimAction::lend_moe, deficit,
-                vision_host::sum(state.prev_lent_bytes, deficit)};
+                checked::add(state.prev_lent_bytes, deficit)};
     }
     if (state.required_floor) {
         throw std::runtime_error("vram_reclaim: request exceeds configured VRAM limit");

@@ -10395,13 +10395,13 @@ void test_issue604_idle_slot0_elastic_vmm_pinned_ckpt_fallback_to_admit_one() {
     spec.min_prefix_align_tokens = 16;
     spec.max_slots = 1;
     spec.recommended_max_slots = 1;
-    spec.max_kv_pages = 112;
+    spec.max_kv_pages = 128;
     spec.mapped_kv_pages = 96;
     spec.checkpoint_slots = 1;
 
     FakeBatchRuntime runtime(spec, 4096);
     runtime.kv_format_override = kv::Format::seal2;
-    runtime.init_batch_pool({1, 112, 96, 1, 0});
+    runtime.init_batch_pool({1, 128, 96, 1, 0});
 
     engine::Loop loop(runtime, nullptr, nullptr,
                       {.prefill_chunk_tokens = 2048, .min_park_tokens = 256});
@@ -10420,7 +10420,7 @@ void test_issue604_idle_slot0_elastic_vmm_pinned_ckpt_fallback_to_admit_one() {
 
     const KvPoolStats ks = loop.kv_pool().stats();
     SEPPIA_TEST_EQ(ks.mapped_pages, 96);
-    SEPPIA_TEST_EQ(ks.reserved_max_pages, 112);
+    SEPPIA_TEST_EQ(ks.reserved_max_pages, 128);
     SEPPIA_TEST_EQ(ks.free_pages, 0);
     SEPPIA_TEST_EQ(ks.evictable_unpinned_pages(), 0);
     SEPPIA_TEST_EQ(ks.active_pinned_checkpoint_pages, 15);
@@ -10646,6 +10646,15 @@ int main() {
         test_tight_vram_checkpoint_slots_bind_pool_never_throws();
         test_issue568_idle_and_vision_reclaim_strict_proof();
         test_issue567_parked_gauge_all_6_exits_double_preempt_and_tsan();
+        test_issue604_can_admit_incoming_ratio();
+        test_issue604_no_lookahead_zero_thrash_under_exhausted();
+        test_issue604_idle_slot0_followup_exhausted_no_silent_zero_token_ctx_limit();
+        test_issue604_hol_cancel_compaction();
+        test_issue604_loop_stop_cancels_active();
+        test_issue604_loop_stop_concurrent_no_uaf();
+        test_issue604_loop_stop_unblocks_bg_park();
+        test_issue604_loop_stop_invalidate_kv_pages_throw_no_terminate();
+        test_issue604_idle_slot0_elastic_vmm_pinned_ckpt_fallback_to_admit_one();
         test_g17_forced_close_vs_grammar_async_tsan();
         test_m2_reconcile_post_capture_and_max_prompt_tokens();
         test_m2_single_slot_exception_isolation_and_control_fairness();

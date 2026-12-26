@@ -755,7 +755,6 @@ void Runtime::clamp_max_ctx_tokens(int new_max_ctx_tokens) {
     State& st = *state_;
     st.max_ctx = new_max_ctx_tokens;
     st.max_kv_pages = std::min(st.max_kv_pages, math::ceil_div(st.max_ctx, pt));
-    st.max_pages_per_slot = std::min(st.max_pages_per_slot, st.max_kv_pages);
     st.mapped_kv_pages = std::min(st.mapped_kv_pages, st.max_kv_pages);
     st.mapped_ctx = std::min(st.max_ctx, st.mapped_kv_pages * pt);
     st.init_mapped_pages = std::min(st.init_mapped_pages, st.max_kv_pages);
