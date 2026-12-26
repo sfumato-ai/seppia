@@ -1,5 +1,5 @@
 #include "core/perf.h"
-#include "engine/fake.h"
+#include "contract_runtime.h"
 #include "inkling2_chat_fixture.h"
 #include "models/common/registry.h"
 #include "models/common/spec/round.h"
@@ -515,7 +515,7 @@ void test_cors_preflight_with_api_key() {
         SEPPIA_TEST_CHECK(off_pre != nullptr && off_pre->status == 405);
     }
     {
-        FakeEngine eng(FakeConfig{});
+        ContractEngine eng(ContractConfig{});
         auto router = make_single_model_router(eng, fmt);
         for (const std::string& bad : {std::string("*\r\nX-Injected: 1"), std::string("https://a\nb"),
                                        std::string("https://a") + '\0' + "b"}) {
@@ -682,7 +682,7 @@ void test_chat_completions_timings() {
     }
 
     const text::ChatFormat fmt = make_qwen4_chat_format();
-    FakeConfig cfg = make_reply_cfg("qwen4-timings", fmt, "</think>one two three four<|im_end|>");
+    ContractConfig cfg = make_reply_cfg("qwen4-timings", fmt, "</think>one two three four<|im_end|>");
     cfg.token_delay_s = 0.002;
     TestServer ts(std::move(cfg), fmt);
 
@@ -913,7 +913,7 @@ void test_logprobs_suite() {
         }
         SEPPIA_TEST_CHECK(bad_token >= 0);
         const std::string raw_bytes(fmt.tokenizer().token_bytes_view(bad_token));
-        FakeConfig cfg = make_reply_cfg("qwen4-lpbytes", fmt, "");
+        ContractConfig cfg = make_reply_cfg("qwen4-lpbytes", fmt, "");
         cfg.responder = [&](const Prompt&) {
             auto ids = fmt.tokenizer().encode("hello", true);
             ids.push_back(bad_token);
@@ -934,7 +934,7 @@ void test_logprobs_suite() {
     }
 
     {
-        FakeConfig cfg = make_reply_cfg("qwen4-lperr", fmt, "");
+        ContractConfig cfg = make_reply_cfg("qwen4-lperr", fmt, "");
         cfg.responder = [](const Prompt&) -> std::vector<int32_t> {
             throw std::runtime_error("capture init failed");
         };
@@ -947,7 +947,7 @@ void test_logprobs_suite() {
     {
         const auto stop_ids = fmt.stop_ids();
         SEPPIA_TEST_CHECK(!stop_ids.empty());
-        FakeConfig cfg = make_reply_cfg("qwen4-lpstop", fmt, "");
+        ContractConfig cfg = make_reply_cfg("qwen4-lpstop", fmt, "");
         cfg.responder = [&](const Prompt&) {
             auto ids = fmt.tokenizer().encode("hello world", true);
             ids.push_back(stop_ids.front());
@@ -970,7 +970,7 @@ void test_logprobs_suite() {
         const auto alpha = fmt.tokenizer().encode("alpha", true);
         SEPPIA_TEST_CHECK(!alpha.empty());
         std::vector<int32_t> sampled;
-        FakeConfig cfg = make_reply_cfg("qwen4-lp-sampled", fmt, "");
+        ContractConfig cfg = make_reply_cfg("qwen4-lp-sampled", fmt, "");
         cfg.responder = [&](const Prompt&) {
             sampled = fmt.tokenizer().encode("hello world", true);
             return sampled;
@@ -1199,7 +1199,7 @@ void test_thinking_answer_reserve_and_loop_guard() {
 
     const text::ChatFormat fmt = make_qwen4_chat_format();
     {
-        FakeEngine eng(FakeConfig{});
+        ContractEngine eng(ContractConfig{});
         auto router = make_single_model_router(eng, fmt);
         for (int bad_res : {-1, -100}) {
             serve::ServerOptions bad;
@@ -1516,7 +1516,7 @@ void test_thinking_answer_reserve_and_loop_guard() {
 void test_legacy_completions_and_openrouter_compliance() {
     const text::ChatFormat fmt = make_qwen4_chat_format();
     {
-        FakeConfig cfg = make_reply_cfg("comp-model", fmt, "world!<|im_end|>");
+        ContractConfig cfg = make_reply_cfg("comp-model", fmt, "world!<|im_end|>");
         cfg.logprob_fn = [](int32_t tok, int top_k) {
             TokenLogprob row;
             row.token_id = tok;
@@ -1956,7 +1956,7 @@ void test_vision_multi_size_http_matrix() {
     std::mutex capture_mu;
     std::vector<CapturedVisionCall> captures;
 
-    FakeConfig cfg = make_reply_cfg("vision-matrix", fmt, "</think>ok<|im_end|>", 16384);
+    ContractConfig cfg = make_reply_cfg("vision-matrix", fmt, "</think>ok<|im_end|>", 16384);
     cfg.has_vision = true;
     cfg.vision_grid = k_grid;
     cfg.max_batch = 4;
@@ -2221,7 +2221,7 @@ void test_vision_multi_size_http_matrix() {
     }
 
     {
-        FakeConfig cap_cfg = make_reply_cfg("vision-px-cap", fmt, "</think>ok<|im_end|>", 8192);
+        ContractConfig cap_cfg = make_reply_cfg("vision-px-cap", fmt, "</think>ok<|im_end|>", 8192);
         cap_cfg.has_vision = true;
         cap_cfg.vision_grid = k_grid;
         serve::ServerOptions cap_opts;
@@ -2244,7 +2244,7 @@ void test_vision_multi_size_http_matrix() {
 void test_vision_chunk_clamp_and_invalid_arg_http400() {
     const text::ChatFormat fmt = make_qwen4_chat_format();
     {
-        FakeConfig cfg = make_reply_cfg("vision-clamp", fmt, "</think>ok<|im_end|>", 4096);
+        ContractConfig cfg = make_reply_cfg("vision-clamp", fmt, "</think>ok<|im_end|>", 4096);
         cfg.has_vision = true;
         cfg.vision_grid = image::GridSpec{.tile_px = 32};
         cfg.initial_stats.prefill_chunk_tokens = 16;
@@ -2274,7 +2274,7 @@ void test_vision_chunk_clamp_and_invalid_arg_http400() {
         SEPPIA_TEST_CHECK(img_toks > 0 && img_toks <= 16);
     }
     {
-        FakeConfig cfg = make_reply_cfg("plan-invalid-arg", fmt, "");
+        ContractConfig cfg = make_reply_cfg("plan-invalid-arg", fmt, "");
         cfg.responder = [](const Prompt&) -> std::vector<int32_t> {
             throw std::invalid_argument("plan::validate: single prompt image exceeds prefill_chunk_tokens");
         };
@@ -2337,7 +2337,7 @@ void test_vision_deferred_f32_and_sliced_small_chunk() {
             image::ResizePolicy policy;
             image::GridSpec grid;
             int eff_cap;
-            std::unique_ptr<FakeEngine> engine;
+            std::unique_ptr<ContractEngine> engine;
         };
         std::vector<ModelCell> cells;
         std::vector<serve::ModelSpec> specs;
@@ -2351,12 +2351,12 @@ void test_vision_deferred_f32_and_sliced_small_chunk() {
                            : std::min({grid.max_tokens, pc.image_max_tokens, pc.chunk_cap_tokens});
                 const std::string id = std::string("vision-") + (sliced ? "s1-" : "s0-") +
                                        (policy == image::ResizePolicy::max_side_deferred_f32 ? "df32" : "u8");
-                FakeConfig cfg = make_reply_cfg(id, fmt, "</think>ok<|im_end|>", 16384);
+                ContractConfig cfg = make_reply_cfg(id, fmt, "</think>ok<|im_end|>", 16384);
                 cfg.has_vision = true;
                 cfg.vision_grid = grid;
                 cfg.supports_sliced_vision = sliced;
                 cfg.initial_stats.prefill_chunk_tokens = pc.chunk_cap_tokens;
-                auto eng = std::make_unique<FakeEngine>(std::move(cfg));
+                auto eng = std::make_unique<ContractEngine>(std::move(cfg));
                 serve::ModelSpec sp;
                 sp.id = id;
                 sp.max_model_len = 16384;
@@ -2395,7 +2395,7 @@ void test_vision_deferred_f32_and_sliced_small_chunk() {
                 SEPPIA_TEST_EQ(
                     resp.at("choices").at(0).at("message").at("content").get<std::string>(),
                     "ok");
-                const FakeEngine::Call call = cell.engine->calls().back();
+                const ContractEngine::Call call = cell.engine->calls().back();
                 SEPPIA_TEST_EQ(call.image_count, 1);
                 SEPPIA_TEST_CHECK(call.image_tokens > 0 && call.image_tokens <= cell.eff_cap);
                 if (cell.grid.tokens(sz.h, sz.w) <= cell.eff_cap) {
@@ -2441,7 +2441,7 @@ void test_vision_deferred_f32_and_sliced_small_chunk() {
             SEPPIA_TEST_EQ(
                 multi_resp.at("choices").at(0).at("message").at("content").get<std::string>(),
                 "ok");
-            const FakeEngine::Call multi_call = cell.engine->calls().back();
+            const ContractEngine::Call multi_call = cell.engine->calls().back();
             SEPPIA_TEST_EQ(multi_call.image_count, 2);
             SEPPIA_TEST_CHECK(multi_call.image_tokens > 0 &&
                               multi_call.image_tokens <= 2 * cell.eff_cap);
@@ -2907,7 +2907,7 @@ void test_wave_r5_cross_protocol_parity() {
     }
 
     {
-        FakeConfig cfg = make_reply_cfg("r5-vision-split", fmt, "</think>ok<|im_end|>", 16384);
+        ContractConfig cfg = make_reply_cfg("r5-vision-split", fmt, "</think>ok<|im_end|>", 16384);
         cfg.has_vision = true;
         cfg.vision_grid = image::GridSpec{.tile_px = 28, .max_tokens = 256, .max_side_px = 448};
         serve::ServerOptions sopts;
@@ -3056,7 +3056,7 @@ void test_wave_r5_cross_protocol_parity() {
         std::mutex mu;
         std::condition_variable cv;
         bool entered = false;
-        FakeConfig cfg = make_reply_cfg("r5-cancel", fmt, "ok<|im_end|>");
+        ContractConfig cfg = make_reply_cfg("r5-cancel", fmt, "ok<|im_end|>");
         cfg.responder = [&](const Prompt&) -> std::vector<int32_t> {
             {
                 std::lock_guard<std::mutex> lk(mu);
@@ -3120,7 +3120,7 @@ void test_wave_r5_cross_protocol_parity() {
     }
 
     {
-        FakeConfig cfg = make_reply_cfg("r5-sse-err", fmt, "");
+        ContractConfig cfg = make_reply_cfg("r5-sse-err", fmt, "");
         cfg.responder = [](const Prompt&) -> std::vector<int32_t> {
             throw std::runtime_error("boom_engine");
         };
@@ -3508,13 +3508,13 @@ void test_p0_serve_tsan_shutdown_and_concurrent_close() {
             spec.max_model_len = 2048;
 
             serve::ModelRouter router({spec}, ropts, [&](const serve::ModelSpec& s) {
-                FakeConfig cfg;
+                ContractConfig cfg;
                 cfg.model_id = s.id;
                 cfg.max_ctx_tokens = 2048;
 #ifndef _WIN32
                 cfg.supports_ram_park = true;
 #endif
-                return serve::LoadedModel{std::make_unique<FakeEngine>(std::move(cfg)), fmt};
+                return serve::LoadedModel{std::make_unique<ContractEngine>(std::move(cfg)), fmt};
             });
             SEPPIA_TEST_CHECK(router.load("close-race-model").ok());
 
@@ -3598,8 +3598,8 @@ void test_p0_serve_tsan_shutdown_and_concurrent_close() {
                 factory_cv.notify_all();
                 factory_cv.wait(lk, [&] { return release_factory; });
             }
-            FakeConfig cfg = make_reply_cfg(s.id, fmt, "</think>ok<|im_end|>");
-            return serve::LoadedModel{std::make_unique<FakeEngine>(std::move(cfg)), fmt};
+            ContractConfig cfg = make_reply_cfg(s.id, fmt, "</think>ok<|im_end|>");
+            return serve::LoadedModel{std::make_unique<ContractEngine>(std::move(cfg)), fmt};
         });
 
         serve::ServerOptions sopts;

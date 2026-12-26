@@ -1,4 +1,4 @@
-#include "engine/fake.h"
+#include "contract_runtime.h"
 #include "inkling2_chat_fixture.h"
 #include "models/common/registry.h"
 #include "../models/muse_glimmer_chat_fixture.h"
@@ -195,7 +195,7 @@ void run_10turn_loop(std::string_view model_id, const text::ChatFormat& fmt,
         return encode_literal_plus_specials(fmt.tokenizer(), seq);
     };
 
-    FakeConfig cfg;
+    ContractConfig cfg;
     cfg.model_id = std::string(model_id);
     cfg.max_ctx_tokens = 32768;
     cfg.responder = [&](const Prompt& prompt) -> std::vector<int32_t> {
@@ -369,7 +369,7 @@ void test_anthropic_and_responses_multiturn_isolation() {
             SEPPIA_TEST_EQ(hostile_added[i], clean_added[i]);
         }
 
-        FakeConfig cfg;
+        ContractConfig cfg;
         cfg.model_id = model_id;
         cfg.max_ctx_tokens = 16384;
         cfg.responder = [&](const Prompt& prompt) {
@@ -640,7 +640,7 @@ void test_all_registered_families_multiturn_roundtrip_and_muse_glimmer() {
 
         std::mutex mu;
         int phase = 0;
-        FakeConfig cfg;
+        ContractConfig cfg;
         cfg.model_id = std::string(fam.name) + "-matrix";
         cfg.max_ctx_tokens = 16384;
         cfg.responder = [&](const Prompt& prompt) -> std::vector<int32_t> {
@@ -994,7 +994,7 @@ void test_muse_glimmer_repeated_tool_names_100x_http_multiturn() {
         "Recovered from Bash.Bash successfully.<|eot|>";
 
     std::atomic<int> phase{0};
-    FakeConfig multi_cfg;
+    test::ContractConfig multi_cfg;
     multi_cfg.model_id = model;
     multi_cfg.max_ctx_tokens = 32768;
     multi_cfg.responder = [&](const Prompt&) {

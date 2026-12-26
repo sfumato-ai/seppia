@@ -1,5 +1,5 @@
 #include "core/os.h"
-#include "engine/fake.h"
+#include "contract_runtime.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/admin.h"
 #include "serve/chat.h"
@@ -765,7 +765,7 @@ void test_http11_chunked_smuggling_pipelining_and_disconnects() {
     }();
     const std::vector<int32_t> fast_toks = fmt.tokenizer().encode("</think>\n\nok_wire<|im_end|>", true);
 
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.model_id = "wire-m1";
     cfg.max_ctx_tokens = 8192;
     cfg.chunk_tokens = 2;
@@ -1088,7 +1088,7 @@ void test_graceful_drain_under_active_sse() {
 
 void test_protocols_metrics_zdr_and_slow_sse_backpressure(int& contract_failures) {
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.model_id = "proto-m1";
     cfg.max_ctx_tokens = 8192;
     cfg.chunk_tokens = 2;
@@ -1296,7 +1296,7 @@ void test_protocols_metrics_zdr_and_slow_sse_backpressure(int& contract_failures
 
 void test_http11_sse_keepalive_and_expect_100_contract(int& contract_failures) {
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
-    FakeConfig cfg = test::make_reply_cfg("wire-ka", fmt, "</think>\n\nok<|im_end|>");
+    test::ContractConfig cfg = test::make_reply_cfg("wire-ka", fmt, "</think>\n\nok<|im_end|>");
     serve::ServerOptions opts;
     opts.model_id = "wire-ka";
     opts.max_queue = 8;
@@ -1418,7 +1418,7 @@ void test_v26_openai_anthropic_zdr_admin_fsm_and_wire_bomb(int& contract_failure
     const std::string canary = "ZDR_CANARY_SECRET_999";
 
     {
-        FakeConfig cfg = test::make_reply_cfg("zdr-m1", fmt, "</think>\n\nok_reply<|im_end|>");
+        test::ContractConfig cfg = test::make_reply_cfg("zdr-m1", fmt, "</think>\n\nok_reply<|im_end|>");
         cfg.max_ctx_tokens = 8192;
         serve::ServerOptions opts;
         opts.model_id = "zdr-m1";
@@ -1653,13 +1653,13 @@ void test_v26_openai_anthropic_zdr_admin_fsm_and_wire_bomb(int& contract_failure
 
         serve::ModelRouter router(
             {s0, s1}, ropts, [&](const serve::ModelSpec& spec) -> serve::LoadedModel {
-                FakeConfig fc = test::make_reply_cfg(spec.id, fmt, "</think>\n\nvis_ok<|im_end|>");
+                test::ContractConfig fc = test::make_reply_cfg(spec.id, fmt, "</think>\n\nvis_ok<|im_end|>");
                 if (spec.id == "vision-1") {
                     fc.has_vision = true;
                     fc.vision_grid.tile_px = 28;
                     fc.vision_grid.max_tokens = 256;
                 }
-                return serve::LoadedModel{std::make_unique<FakeEngine>(std::move(fc)), fmt};
+                return serve::LoadedModel{std::make_unique<test::ContractEngine>(std::move(fc)), fmt};
             });
         SEPPIA_TEST_CHECK(router.load("text-only-0").ok());
         SEPPIA_TEST_CHECK(router.load("vision-1").ok());
@@ -1700,7 +1700,7 @@ void test_v26_openai_anthropic_zdr_admin_fsm_and_wire_bomb(int& contract_failure
     }
 
     {
-        FakeConfig cfg = test::make_reply_cfg("rl-m1", fmt, "</think>\n\nok<|im_end|>");
+        test::ContractConfig cfg = test::make_reply_cfg("rl-m1", fmt, "</think>\n\nok<|im_end|>");
         serve::ServerOptions opts;
         opts.model_id = "rl-m1";
         opts.rpm_limit = 1;

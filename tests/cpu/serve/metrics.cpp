@@ -1,5 +1,5 @@
 #include "core/perf.h"
-#include "engine/fake.h"
+#include "contract_runtime.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/auth.h"
 #include "serve/http.h"
@@ -127,7 +127,7 @@ void test_probes_auth_admin_split_and_drain() {
     bool entered_hold = false;
     bool release_hold = false;
 
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.model_id = "metrics-model";
     cfg.max_ctx_tokens = 8192;
     cfg.supports_ram_park = true;
@@ -151,7 +151,7 @@ void test_probes_auth_admin_split_and_drain() {
     opts.admin_host = "127.0.0.1";
     opts.admin_port = 0;
 
-    FakeEngine eng(std::move(cfg));
+    test::ContractEngine eng(std::move(cfg));
     auto router = test::make_single_model_router(eng, fmt, opts);
     serve::Server server(*router, opts);
     SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
@@ -498,7 +498,7 @@ void test_live_inflight_gauges_mid_stream() {
     bool in_decode = false;
     bool release_decode = false;
 
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.model_id = "live-gauge-model";
     cfg.max_ctx_tokens = 8192;
     cfg.chunk_tokens = 1;
@@ -518,7 +518,7 @@ void test_live_inflight_gauges_mid_stream() {
         cv.wait_for(lk, std::chrono::seconds(5), [&] { return release_decode; });
     };
 
-    FakeEngine eng(std::move(cfg));
+    test::ContractEngine eng(std::move(cfg));
     serve::ServerOptions opts;
     opts.model_id = "live-gauge-model";
     auto router = test::make_single_model_router(eng, fmt, opts);

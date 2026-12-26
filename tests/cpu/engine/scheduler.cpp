@@ -1,5 +1,5 @@
+#include "contract_runtime.h"
 #include "core/log.h"
-#include "engine/fake.h"
 #include "engine/scheduler.h"
 #include "test_support.h"
 
@@ -44,7 +44,7 @@ void test_fifo_and_bounded_queue() {
     std::mutex order_mu;
     std::vector<int32_t> order;
 
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.responder = [&](const Prompt& p) {
         const int32_t tag = p.ids.empty() ? -1 : p.ids[0];
         if (tag == 1) {
@@ -60,7 +60,7 @@ void test_fifo_and_bounded_queue() {
         return std::vector<int32_t>{tag * 10, 999};
     };
 
-    FakeEngine engine(std::move(cfg));
+    test::ContractEngine engine(std::move(cfg));
     Scheduler sched(engine, {999}, 2);
 
     auto j1 = std::make_shared<Job>(std::vector<int32_t>{1}, 8, Sampling{});
@@ -106,10 +106,10 @@ void test_fifo_and_bounded_queue() {
 }
 
 void test_mid_run_cancel_token() {
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.token_delay_s = 0.015;
     cfg.default_tokens.assign(50, 77);
-    FakeEngine engine(std::move(cfg));
+    test::ContractEngine engine(std::move(cfg));
     Scheduler sched(engine, {}, 1);
 
     auto job = std::make_shared<Job>(std::vector<int32_t>{1, 2, 3}, 50, Sampling{});
@@ -137,7 +137,7 @@ void test_close_fails_waiting_jobs() {
     std::condition_variable cv;
     bool running = false;
 
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.token_delay_s = 0.02;
     cfg.default_tokens.assign(100, 5);
     cfg.on_start = [&] {
@@ -145,7 +145,7 @@ void test_close_fails_waiting_jobs() {
         running = true;
         cv.notify_all();
     };
-    FakeEngine engine(std::move(cfg));
+    test::ContractEngine engine(std::move(cfg));
     Scheduler sched(engine, {}, 2);
 
     auto j1 = std::make_shared<Job>(std::vector<int32_t>{1}, 100, Sampling{});
@@ -165,10 +165,10 @@ void test_close_fails_waiting_jobs() {
 }
 
 void test_logprob_batch_atomicity_and_stop_filter() {
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.chunk_tokens = 2;
     cfg.default_tokens = {11, 12, 999, 14, 15};
-    FakeEngine engine(std::move(cfg));
+    test::ContractEngine engine(std::move(cfg));
     Scheduler sched(engine, {999}, 1);
 
     Sampling sampling;
@@ -201,7 +201,7 @@ void test_logprob_stop_token_never_pops_prior_row() {
     // Engine skips the logprob row for the stop token (Qwen4 parity): the
     // scheduler must NOT pop the previous token's row from the batch.
     {
-        FakeConfig cfg;
+        test::ContractConfig cfg;
         cfg.chunk_tokens = 1;
         cfg.default_tokens = {11, 12, 999, 14, 15};
         cfg.logprob_fn = [](int32_t tok, int top_k) {
@@ -211,7 +211,7 @@ void test_logprob_stop_token_never_pops_prior_row() {
             if (top_k > 0) row.top.push_back(TokenLogprob::Alt{tok, -0.25f});
             return row;
         };
-        FakeEngine engine(std::move(cfg));
+        test::ContractEngine engine(std::move(cfg));
         Scheduler sched(engine, {999}, 1);
 
         Sampling sampling;
@@ -238,7 +238,7 @@ void test_logprob_stop_token_never_pops_prior_row() {
     // Stop token mid-chunk: rows for prior tokens in earlier chunks must
     // survive and the stop token must never append a row of its own.
     {
-        FakeConfig cfg;
+        test::ContractConfig cfg;
         cfg.chunk_tokens = 2;
         cfg.default_tokens = {11, 12, 999, 14, 15};
         cfg.logprob_fn = [](int32_t tok, int top_k) {
@@ -248,7 +248,7 @@ void test_logprob_stop_token_never_pops_prior_row() {
             if (top_k > 0) row.top.push_back(TokenLogprob::Alt{tok, -0.25f});
             return row;
         };
-        FakeEngine engine(std::move(cfg));
+        test::ContractEngine engine(std::move(cfg));
         Scheduler sched(engine, {999}, 1);
 
         Sampling sampling;
@@ -274,13 +274,13 @@ void test_logprob_stop_token_never_pops_prior_row() {
 }
 
 void test_multi_batch_emit_and_buffer_reuse() {
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.chunk_tokens = 24;
     cfg.default_tokens.clear();
     for (int32_t i = 1; i <= 70; ++i) cfg.default_tokens.push_back(i);
     cfg.default_tokens.push_back(999);
     cfg.default_tokens.push_back(71);
-    FakeEngine engine(std::move(cfg));
+    test::ContractEngine engine(std::move(cfg));
     Scheduler sched(engine, {999}, 1);
 
     auto job = std::make_shared<Job>(std::vector<int32_t>{1, 2}, 100, Sampling{});
@@ -295,10 +295,10 @@ void test_multi_batch_emit_and_buffer_reuse() {
 }
 
 void test_wake_callback_reentrancy_and_late_bind() {
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.chunk_tokens = 2;
     cfg.default_tokens = {10, 20, 30, 999};
-    FakeEngine engine(std::move(cfg));
+    test::ContractEngine engine(std::move(cfg));
     Scheduler sched(engine, {999}, 2);
 
     auto job = std::make_shared<Job>(std::vector<int32_t>{1, 2}, 16, Sampling{});
@@ -341,7 +341,7 @@ void test_throwing_wake_callback_does_not_hang_or_leak_sentinel() {
     bool started_first = false;
     bool release_first = false;
 
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.responder = [&](const Prompt& p) {
         if (!p.ids.empty() && p.ids[0] == 1) {
             std::unique_lock lk(gate_mu);
@@ -352,7 +352,7 @@ void test_throwing_wake_callback_does_not_hang_or_leak_sentinel() {
         return std::vector<int32_t>{42, 999};
     };
 
-    FakeEngine engine(std::move(cfg));
+    test::ContractEngine engine(std::move(cfg));
     Scheduler sched(engine, {999}, 4);
 
     std::atomic<int> live_sentinels{0};
@@ -410,9 +410,9 @@ void test_throwing_wake_callback_does_not_hang_or_leak_sentinel() {
 }
 
 void test_submit_immediately_after_finish_no_spurious_503() {
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.default_tokens = {7, 999};
-    FakeEngine engine(std::move(cfg));
+    test::ContractEngine engine(std::move(cfg));
     Scheduler sched(engine, {999}, 0);
 
     for (int i = 0; i < 64; ++i) {
@@ -424,9 +424,9 @@ void test_submit_immediately_after_finish_no_spurious_503() {
 }
 
 void test_try_stats_held_until_finish() {
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.default_tokens = {7, 8};
-    FakeEngine engine(std::move(cfg));
+    test::ContractEngine engine(std::move(cfg));
     Scheduler sched(engine, {999}, 1);
 
     auto job = std::make_shared<Job>(std::vector<int32_t>{1, 2}, 4, Sampling{});

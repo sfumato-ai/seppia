@@ -1,4 +1,4 @@
-#include "engine/fake.h"
+#include "contract_runtime.h"
 #include "models/common/model.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/http.h"

@@ -430,7 +430,7 @@ void test_loopback_http_fetch_and_ssrf_redirects() {
 
 void test_openai_image_url_integration() {
     const text::ChatFormat fmt = test::make_inkling2_test_format();
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.model_id = "inkling-vision-url";
     cfg.has_vision = true;
     cfg.responder = [&](const Prompt&) {

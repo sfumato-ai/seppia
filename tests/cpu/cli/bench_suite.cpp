@@ -1,6 +1,6 @@
 #include "cli/bench_suite.h"
 #include "core/os.h"
-#include "engine/fake.h"
+#include "contract_runtime.h"
 #include "inkling2_chat_fixture.h"
 #include "test_support.h"
 
@@ -156,7 +156,7 @@ void test_runner_with_fake_engine() {
     const bench::SuiteData data = bench::load_suite(tmp.path(), mask);
     const text::ChatFormat fmt = test::make_inkling2_test_format();
 
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.model_id = "fake-bench-model";
     cfg.max_ctx_tokens = 8192;
     cfg.has_vision = false;
@@ -169,7 +169,7 @@ void test_runner_with_fake_engine() {
         reply.append("The correct answer is (B).").append(models::inkling2::k_end_message);
         return fmt.tokenizer().encode(reply, true);
     };
-    FakeEngine engine(std::move(cfg));
+    test::ContractEngine engine(std::move(cfg));
 
     bench::RunConfig rc;
     rc.limit = 1;
@@ -217,7 +217,7 @@ void test_runner_with_fake_engine() {
     SEPPIA_TEST_EQ(j.at("long").at("32K").get<std::string>(), std::string("does not fit"));
     SEPPIA_TEST_CHECK(j.at("long").at("4K").at("correct").get<bool>());
 
-    FakeConfig big_cfg;
+    test::ContractConfig big_cfg;
     big_cfg.model_id = "fake-bench-big";
     big_cfg.max_ctx_tokens = 131072;
     big_cfg.has_vision = false;
@@ -225,7 +225,7 @@ void test_runner_with_fake_engine() {
     big_cfg.responder = [&](const Prompt&) {
         return fmt.tokenizer().encode("The correct answer is (B).", true);
     };
-    FakeEngine big_engine(std::move(big_cfg));
+    test::ContractEngine big_engine(std::move(big_cfg));
     bench::RunConfig cap_rc;
     cap_rc.runs = 1;
     cap_rc.repeat_long = 1;

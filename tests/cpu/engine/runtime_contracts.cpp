@@ -1,6 +1,5 @@
 #include "cli/banner.h"
 #include "cli/plan_core.h"
-#include "engine/fake.h"
 #include "engine/loop.h"
 #include "engine/options.h"
 #include "engine/plan.h"

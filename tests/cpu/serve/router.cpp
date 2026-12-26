@@ -1,4 +1,4 @@
-#include "engine/fake.h"
+#include "contract_runtime.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/router.h"
 #include "test_support.h"
@@ -30,13 +30,13 @@ serve::ModelSpec make_spec(std::string id, std::vector<int> devices = {0}, int m
 
 serve::LoadedModel make_fake_loaded(const serve::ModelSpec& spec, const text::ChatFormat& fmt,
                                     std::size_t vram_bytes = std::size_t{1} << 28) {
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.model_id = spec.id;
     cfg.max_ctx_tokens = spec.max_model_len > 0 ? spec.max_model_len : 4096;
     cfg.device_index = spec.device_indices.empty() ? 0 : spec.device_indices.front();
     cfg.resident_vram_bytes = vram_bytes;
     cfg.supports_ram_park = true;
-    return serve::LoadedModel{std::make_unique<FakeEngine>(std::move(cfg)), fmt};
+    return serve::LoadedModel{std::make_unique<test::ContractEngine>(std::move(cfg)), fmt};
 }
 
 void test_card_exclusivity_and_lru_eviction() {
@@ -1034,12 +1034,12 @@ void test_f4d_router_c02_c05_invariants() {
         serve::ModelRouter router(
             {make_spec("no-park", {0})}, opts,
             [&](const serve::ModelSpec& spec) -> serve::LoadedModel {
-                FakeConfig cfg;
+                test::ContractConfig cfg;
                 cfg.model_id = spec.id;
                 cfg.device_index = 0;
                 cfg.resident_vram_bytes = std::size_t{20} << 30;
                 cfg.supports_ram_park = false;
-                return serve::LoadedModel{std::make_unique<FakeEngine>(std::move(cfg)), fmt};
+                return serve::LoadedModel{std::make_unique<test::ContractEngine>(std::move(cfg)), fmt};
             });
         SEPPIA_TEST_CHECK(router.load("no-park").ok());
         const auto sr = router.sleep("no-park");

@@ -1,7 +1,7 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/url.h"
-#include "engine/fake.h"
+#include "contract_runtime.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/reactor.h"
 #include "serve/http.h"
@@ -405,7 +405,7 @@ void test_read_timeout_and_non_starving_parse_pool() {
                 swap_cv.wait_for(lk, std::chrono::seconds(5), [&] { return release_swap; });
             }
             return serve::LoadedModel{
-                std::make_unique<FakeEngine>(test::make_reply_cfg(spec.id, fmt, "</think>ok<|im_end|>")),
+                std::make_unique<test::ContractEngine>(test::make_reply_cfg(spec.id, fmt, "</think>ok<|im_end|>")),
                 fmt};
         });
         SEPPIA_TEST_CHECK(router.load("fast-a").ok());
@@ -681,7 +681,7 @@ void test_multi_shard_accept_flood_shutdown_zero_fd_leak() {
     opts.http.reactor_shards = 2;
     opts.http.parse_threads = 2;
     opts.http.max_connections = 256;
-    FakeEngine eng(test::make_reply_cfg("shard-leak", fmt, "</think>ok<|im_end|>"));
+    test::ContractEngine eng(test::make_reply_cfg("shard-leak", fmt, "</think>ok<|im_end|>"));
     auto router = test::make_single_model_router(eng, fmt, opts);
     serve::Server server(*router, opts);
     SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
@@ -810,7 +810,7 @@ void test_sse_rst_holds_lease_until_worker_exits_and_swap_pool_drain() {
             }
             (void)release_factory_f.wait_for(std::chrono::seconds(5));
             return serve::LoadedModel{
-                std::make_unique<FakeEngine>(
+                std::make_unique<test::ContractEngine>(
                     test::make_reply_cfg(s.id, fmt, "</think>ok<|im_end|>")),
                 fmt};
         });
@@ -1263,7 +1263,7 @@ void test_f4d_abort_backpressure_keepalive_sync_drain_and_metrics() {
             if (!promised.exchange(true, std::memory_order_acq_rel)) in_factory_p.set_value();
             (void)release_factory_f.wait_for(std::chrono::seconds(5));
             return serve::LoadedModel{
-                std::make_unique<FakeEngine>(test::make_reply_cfg(s.id, fmt, "</think>ok<|im_end|>")),
+                std::make_unique<test::ContractEngine>(test::make_reply_cfg(s.id, fmt, "</think>ok<|im_end|>")),
                 fmt};
         });
 
@@ -1446,7 +1446,7 @@ void test_f4d_abort_backpressure_keepalive_sync_drain_and_metrics() {
 
 void test_sse_no_lost_terminal_wake_between_record_stats_and_finish() {
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.model_id = "wake-race-model";
     cfg.default_tokens = fmt.tokenizer().encode("ack", true);
 
@@ -1695,7 +1695,7 @@ void test_rfc7230_lingering_close_mid_upload_rejection() {
         opts.http.max_body_bytes = 4096;
         opts.http.keep_alive_timeout_ms = 2000;
         opts.http.reactor_shards = 1;
-        FakeEngine eng(test::make_reply_cfg("linger-fast-stop", fmt, "</think>ok<|im_end|>"));
+        test::ContractEngine eng(test::make_reply_cfg("linger-fast-stop", fmt, "</think>ok<|im_end|>"));
         auto router = test::make_single_model_router(eng, fmt, opts);
         serve::Server server(*router, opts);
         SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
@@ -1726,7 +1726,7 @@ void test_rfc7230_lingering_close_mid_upload_rejection() {
 
 int run_bench_server(int port, double token_delay_ms, int max_queue, int max_conns) {
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.model_id = "seppia-bench";
     cfg.max_ctx_tokens = 8192;
     cfg.token_delay_s = token_delay_ms / 1000.0;
@@ -1746,7 +1746,7 @@ int run_bench_server(int port, double token_delay_ms, int max_queue, int max_con
     opts.http.reactor_shards = 2;
     opts.http.parse_threads = 4;
 
-    FakeEngine eng(std::move(cfg));
+    test::ContractEngine eng(std::move(cfg));
     auto router = test::make_single_model_router(eng, fmt, opts);
     serve::Server server(*router, opts);
     if (!server.bind("127.0.0.1", port)) {

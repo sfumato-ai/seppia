@@ -1,6 +1,6 @@
 #include "core/log.h"
 #include "core/os.h"
-#include "engine/fake.h"
+#include "contract_runtime.h"
 #include "serve/http.h"
 #include "inkling2_chat_fixture.h"
 #include "serve_fixture.h"
@@ -122,7 +122,7 @@ std::vector<int32_t> make_reply_tokens(const text::ChatFormat& fmt, std::string_
 
 void test_torture_malformed_http_and_smuggling() {
     const text::ChatFormat fmt = test::make_inkling2_test_format();
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.model_id = "torture-malformed";
     cfg.responder = [&](const Prompt&) { return make_reply_tokens(fmt, "healthy"); };
 
@@ -564,7 +564,7 @@ void test_configure_socket_sets_tcp_nodelay() {
 
 void test_wave_r4_depth_dos_dup_host_head_cors_zdr_rpm_and_readyz() {
     const text::ChatFormat fmt = test::make_inkling2_test_format();
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.model_id = "r4-http";
     cfg.has_vision = true;
     cfg.responder = [&](const Prompt&) { return make_reply_tokens(fmt, "ok"); };

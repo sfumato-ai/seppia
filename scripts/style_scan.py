@@ -89,7 +89,6 @@ SKIP_GPU_RET_ZERO_RE = re.compile(
     r"\bskip_without_gpu\s*\(|\brequire_gpu\s*\(\s*\)\s*\)\s*return\s+0\b"
 )
 FAKE_MODEL_IN_SRC_RE = re.compile(r"\b(?:FakeEngine|FakeModel|MockModel)\b")
-_FAKE_MODEL_ALLOWED_FILES: frozenset[str] = frozenset({"src/engine/fake.h", "src/engine/fake.cpp"})
 
 CANONICAL_MODEL_FILENAME_DENYLIST: dict[str, str] = {
     "weights.h": "load.h",
@@ -481,9 +480,8 @@ def scan_cpp_file(
         if is_test_or_tool and SKIP_GPU_RET_ZERO_RE.search(code_part):
             hits.append({"line": idx, "rule": "skip_gpu_return_zero", "detail": stripped[:90]})
 
-        if not is_test_or_tool and norm_rel.startswith("/src/") and rel not in _FAKE_MODEL_ALLOWED_FILES:
-            if FAKE_MODEL_IN_SRC_RE.search(code_part):
-                hits.append({"line": idx, "rule": "fake_model_in_src", "detail": stripped[:90]})
+        if (norm_rel.startswith("/src/") or norm_rel.startswith("/tests/")) and FAKE_MODEL_IN_SRC_RE.search(code_part):
+            hits.append({"line": idx, "rule": "fake_model_in_src", "detail": stripped[:90]})
 
         if not is_test_or_tool and WIN32_RE.search(code_part) and not is_allowed_win32_file(rel):
             hits.append({"line": idx, "rule": "win32_leak", "detail": stripped[:90]})

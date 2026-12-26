@@ -345,9 +345,9 @@ void test_pixel_decodes_alpha_exif_and_unhappy_paths(AuditReport& rep) {
     }
 }
 
-class Issue462VisionFakeEngine final : public Engine {
+class Issue462VisionContractEngine final : public Engine {
   public:
-    explicit Issue462VisionFakeEngine(const text::ChatFormat& fmt)
+    explicit Issue462VisionContractEngine(const text::ChatFormat& fmt)
         : vocab_(fmt.tokenizer().vocab_size()),
           eos_(fmt.stop_ids().empty() ? 2 : fmt.stop_ids()[0]),
           reply_(fmt.tokenizer().encode("vision ok", false)) {
@@ -406,7 +406,7 @@ void test_issue462_short_text_then_large_image_regression(AuditReport& rep) {
     ropts.max_loaded_models = 1;
     serve::ModelRouter router({spec}, ropts, [](const serve::ModelSpec&) -> serve::LoadedModel {
         text::ChatFormat fmt = test::make_nemochonk_chat_format();
-        auto eng = std::make_unique<Issue462VisionFakeEngine>(fmt);
+        auto eng = std::make_unique<Issue462VisionContractEngine>(fmt);
         return serve::LoadedModel{std::move(eng), std::move(fmt)};
     });
     SEPPIA_TEST_CHECK(router.load("nemochonk-vision").ok());

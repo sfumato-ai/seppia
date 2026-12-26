@@ -209,7 +209,7 @@ void test_mode_a_and_mode_b_matrix(const text::ChatFormat& fmt, MatrixLedger& le
         {spec}, ropts,
         [&fmt](const serve::ModelSpec& ms) -> serve::LoadedModel {
             return serve::LoadedModel{
-                std::make_unique<FakeEngine>(make_reply_cfg(ms.id, fmt, "hello")),
+                std::make_unique<ContractEngine>(make_reply_cfg(ms.id, fmt, "hello")),
                 fmt,
             };
         });

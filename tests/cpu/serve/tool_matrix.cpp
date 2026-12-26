@@ -1,4 +1,4 @@
-#include "engine/fake.h"
+#include "contract_runtime.h"
 #include "nemochonk_chat_fixture.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/http.h"
@@ -255,7 +255,7 @@ void verify_dialect_http_matrix(const std::string& model_id, const text::ChatFor
     std::mutex mu;
     std::string last_rendered_prompt;
 
-    FakeConfig cfg;
+    ContractConfig cfg;
     cfg.model_id = model_id;
     cfg.max_ctx_tokens = 16384;
     cfg.chunk_tokens = 2;
@@ -530,7 +530,7 @@ void test_concurrent_tool_server_stress() {
     const text::ChatFormat mistral_fmt = make_nemochonk_chat_format();
     const text::ChatFormat qwen_fmt = make_qwen4_chat_format();
 
-    FakeConfig mcfg;
+    ContractConfig mcfg;
     mcfg.model_id = "mistral-stress";
     mcfg.max_ctx_tokens = 16384;
     mcfg.chunk_tokens = 2;
@@ -540,7 +540,7 @@ void test_concurrent_tool_server_stress() {
                                       prompt_key_from_text(mistral_fmt.tokenizer().decode(p.ids)));
     };
 
-    FakeConfig qcfg;
+    ContractConfig qcfg;
     qcfg.model_id = "qwen-stress";
     qcfg.max_ctx_tokens = 16384;
     qcfg.chunk_tokens = 2;
@@ -550,8 +550,8 @@ void test_concurrent_tool_server_stress() {
                                    prompt_key_from_text(qwen_fmt.tokenizer().decode(p.ids)));
     };
 
-    FakeEngine m_eng(std::move(mcfg));
-    FakeEngine q_eng(std::move(qcfg));
+    ContractEngine m_eng(std::move(mcfg));
+    ContractEngine q_eng(std::move(qcfg));
 
     serve::ModelSpec ms;
     ms.id = "mistral-stress";

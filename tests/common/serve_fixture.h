@@ -1,6 +1,6 @@
 #pragma once
 
-#include "engine/fake.h"
+#include "contract_runtime.h"
 #include "serve/http.h"
 #include "serve/router.h"
 #include "test_support.h"
@@ -150,9 +150,9 @@ inline void check_openai_error(const nlohmann::json& err, std::string_view expec
     }
 }
 
-inline FakeConfig make_reply_cfg(std::string model_id, const text::ChatFormat& fmt,
-                                 std::string reply_text, int max_ctx = 8192) {
-    FakeConfig cfg;
+inline ContractConfig make_reply_cfg(std::string model_id, const text::ChatFormat& fmt,
+                                     std::string reply_text, int max_ctx = 8192) {
+    ContractConfig cfg;
     cfg.model_id = std::move(model_id);
     cfg.max_ctx_tokens = max_ctx;
     cfg.responder = [&fmt, reply = std::move(reply_text)](const Prompt&) {
@@ -232,12 +232,12 @@ inline std::unique_ptr<serve::ModelRouter> make_single_model_router(
 }
 
 struct TestServer {
-    FakeEngine engine;
+    ContractEngine engine;
     std::unique_ptr<serve::ModelRouter> router;
     serve::Server server;
     httplib::Client cli;
 
-    TestServer(FakeConfig cfg, const text::ChatFormat& fmt, serve::ServerOptions opts = {})
+    TestServer(ContractConfig cfg, const text::ChatFormat& fmt, serve::ServerOptions opts = {})
         : engine(std::move(cfg)),
           router(make_single_model_router(engine, fmt, opts)),
           server(*router, std::move(opts)),

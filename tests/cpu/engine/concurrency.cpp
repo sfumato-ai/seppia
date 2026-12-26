@@ -4,7 +4,7 @@
 #include "core/pack_v3.h"
 #include "core/perf.h"
 #include "pack_v3_writer.h"
-#include "engine/fake.h"
+#include "contract_runtime.h"
 #include "engine/kv_pool.h"
 #include "engine/options.h"
 #include "engine/scheduler.h"
@@ -391,7 +391,7 @@ std::string collect_sse_text(const std::string& body) {
 
 void test_serve_http_sse_concurrent_stress() {
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.model_id = "qwen4-concurrency";
     cfg.max_ctx_tokens = 65536;
     cfg.token_delay_s = 0.0;
@@ -421,7 +421,7 @@ void test_serve_http_sse_concurrent_stress() {
         return fmt.tokenizer().encode("thought</think>\n\nreply:" + tag + "<|im_end|>", true);
     };
 
-    FakeEngine engine(std::move(cfg));
+    test::ContractEngine engine(std::move(cfg));
     serve::ServerOptions opts;
     opts.max_queue = 32;
     opts.model_id = "qwen4-concurrency";
@@ -595,7 +595,7 @@ void test_serve_backpressure_and_shutdown() {
         bool started_first = false;
         bool release_first = false;
 
-        FakeConfig cfg;
+        test::ContractConfig cfg;
         cfg.model_id = "qwen4-queue";
         cfg.token_delay_s = 0.0;
         cfg.responder = [&](const Prompt&) {
@@ -608,7 +608,7 @@ void test_serve_backpressure_and_shutdown() {
             return fmt.tokenizer().encode("</think>\n\nok<|im_end|>", true);
         };
 
-        FakeEngine engine(std::move(cfg));
+        test::ContractEngine engine(std::move(cfg));
         serve::ServerOptions opts;
         opts.max_queue = 2;
         opts.model_id = "qwen4-queue";
@@ -696,7 +696,7 @@ void test_serve_backpressure_and_shutdown() {
         std::condition_variable start_cv;
         int started_jobs = 0;
 
-        FakeConfig cfg;
+        test::ContractConfig cfg;
         cfg.model_id = "qwen4-stop";
         cfg.token_delay_s = 0.005;
         cfg.chunk_tokens = 1;
@@ -712,7 +712,7 @@ void test_serve_backpressure_and_shutdown() {
             return fmt.tokenizer().encode(long_text, true);
         };
 
-        FakeEngine engine(std::move(cfg));
+        test::ContractEngine engine(std::move(cfg));
         serve::ServerOptions opts;
         opts.max_queue = 8;
         opts.model_id = "qwen4-stop";
@@ -776,10 +776,10 @@ void test_serve_backpressure_and_shutdown() {
     }
 
     {
-        FakeConfig cfg;
+        test::ContractConfig cfg;
         cfg.token_delay_s = 0.0;
         cfg.default_tokens.assign(20, 77);
-        FakeEngine engine(std::move(cfg));
+        test::ContractEngine engine(std::move(cfg));
         Scheduler sched(engine, {}, 8);
 
         constexpr int k_threads = 8;
@@ -1922,9 +1922,9 @@ void test_stats_history_metrics_and_router_concurrent_stress() {
     spec.max_model_len = 4096;
 
     auto factory = [&](const serve::ModelSpec& s) -> serve::LoadedModel {
-        FakeConfig cfg = test::make_reply_cfg(s.id, fmt, "</think>\n\nok<|im_end|>");
+        test::ContractConfig cfg = test::make_reply_cfg(s.id, fmt, "</think>\n\nok<|im_end|>");
         cfg.supports_ram_park = true;
-        return serve::LoadedModel{std::make_unique<FakeEngine>(std::move(cfg)), fmt};
+        return serve::LoadedModel{std::make_unique<test::ContractEngine>(std::move(cfg)), fmt};
     };
 
     serve::RouterOptions ropts;
@@ -2037,11 +2037,11 @@ void test_stats_history_metrics_and_router_concurrent_stress() {
 }
 
 void test_scheduler_and_tier_abort_contention_stress() {
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.token_delay_s = 0.0;
     cfg.chunk_tokens = 2;
     cfg.default_tokens.assign(24, 42);
-    FakeEngine engine(std::move(cfg));
+    test::ContractEngine engine(std::move(cfg));
     Scheduler sched(engine, {}, 16);
 
     constexpr int k_threads = 8;

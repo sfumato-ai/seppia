@@ -1,5 +1,5 @@
 #include "core/log.h"
-#include "engine/fake.h"
+#include "contract_runtime.h"
 #include "engine/loop.h"
 #include "engine/memory_map.h"
 #include "inkling2_chat_fixture.h"
@@ -85,7 +85,7 @@ std::string inkling_reply(std::string_view thinking, std::string_view text) {
 
 void test_http_endpoints_and_completions() {
     const text::ChatFormat fmt = make_inkling2_test_format();
-    FakeConfig cfg = make_reply_cfg("inkling-2-mini-test", fmt, inkling_reply("step 1", "Hello from seppia!"), 32768);
+    ContractConfig cfg = make_reply_cfg("inkling-2-mini-test", fmt, inkling_reply("step 1", "Hello from seppia!"), 32768);
     cfg.initial_stats.model_id = "inkling-2-mini";
     cfg.has_vision = false;
     cfg.initial_stats.gpu_name = "NVIDIA GeForce RTX 4090";
@@ -296,7 +296,7 @@ void test_queue_full_503() {
     bool started = false;
     bool release = false;
 
-    FakeConfig cfg;
+    ContractConfig cfg;
     cfg.model_id = "inkling-2-mini-busy";
     cfg.responder = [&](const Prompt&) {
         {
@@ -371,8 +371,8 @@ void test_lazy_start_is_ready() {
 
 void test_per_model_sampling_defaults() {
     const text::ChatFormat fmt = make_inkling2_test_format();
-    FakeEngine cold(make_reply_cfg("cold", fmt, inkling_reply("", "a")));
-    FakeEngine hot(make_reply_cfg("hot", fmt, inkling_reply("", "b")));
+    ContractEngine cold(make_reply_cfg("cold", fmt, inkling_reply("", "a")));
+    ContractEngine hot(make_reply_cfg("hot", fmt, inkling_reply("", "b")));
     serve::ModelSpec cold_spec;
     cold_spec.id = "cold";
     cold_spec.sampling_defaults.temperature = 0.2f;
@@ -448,7 +448,7 @@ void test_adversarial_http_and_sse_boundaries() {
     const text::ChatFormat fmt = make_inkling2_test_format();
     bool throw_on_generate = false;
     bool emit_deep_tool = false;
-    FakeConfig cfg;
+    ContractConfig cfg;
     cfg.model_id = "inkling-2-mini-adv";
     cfg.max_ctx_tokens = 64;
     cfg.responder = [&](const Prompt&) -> std::vector<int32_t> {
@@ -584,7 +584,7 @@ void check_tool_reply(httplib::Client& cli, const Json& request, const std::stri
 void test_qwen_tool_calls_http() {
     const text::ChatFormat fmt = make_qwen4_chat_format();
     std::string rendered;
-    FakeConfig cfg;
+    ContractConfig cfg;
     cfg.model_id = "qwen4-tools";
     cfg.max_ctx_tokens = 65536;
     cfg.responder = [&](const Prompt& prompt) {
@@ -704,7 +704,7 @@ void test_response_format_parsing_and_toggle() {
 
 void test_anthropic_messages_and_openai_responses() {
     const text::ChatFormat fmt = make_qwen4_chat_format();
-    FakeConfig cfg;
+    ContractConfig cfg;
     cfg.model_id = "qwen4-test";
     cfg.max_ctx_tokens = 65536;
     cfg.responder = [&](const Prompt& p) {
@@ -1036,7 +1036,7 @@ void test_cached_tokens_usage() {
     }
 
     const text::ChatFormat fmt = make_inkling2_test_format();
-    FakeConfig cfg;
+    ContractConfig cfg;
     cfg.model_id = "inkling-cache";
     cfg.default_tokens = fmt.tokenizer().encode("ack<|end_message|>", true);
     serve::ServerOptions opts;
@@ -1143,7 +1143,7 @@ void test_api_key_auth() {
 
 void test_admin_sse_sample_and_ui_copy() {
     const text::ChatFormat fmt = make_inkling2_test_format();
-    FakeConfig cfg = make_reply_cfg("sse-test-model", fmt, inkling_reply("", "ok"), 8192);
+    ContractConfig cfg = make_reply_cfg("sse-test-model", fmt, inkling_reply("", "ok"), 8192);
     cfg.initial_stats.perf_gates.decode_graph = "ON(replays=16)";
     cfg.initial_stats.perf_gates.l2_hints = "ON";
     cfg.initial_stats.perf_gates.moe_mma = "OFF(bf16 dequant MMA)";
@@ -1314,8 +1314,8 @@ void test_responses_reasoning_round_trip_and_prompt_render() {
 
 void test_server_default_effort_and_thinking_cap_http() {
     const text::ChatFormat fmt = make_qwen4_chat_format();
-    FakeEngine eng_a(make_reply_cfg("model-a", fmt, "brief</think>hello<|im_end|>", 16384));
-    FakeEngine eng_b(make_reply_cfg("model-b", fmt, "brief</think>world<|im_end|>", 16384));
+    ContractEngine eng_a(make_reply_cfg("model-a", fmt, "brief</think>hello<|im_end|>", 16384));
+    ContractEngine eng_b(make_reply_cfg("model-b", fmt, "brief</think>world<|im_end|>", 16384));
 
     serve::ModelSpec spec_a;
     spec_a.id = "model-a";

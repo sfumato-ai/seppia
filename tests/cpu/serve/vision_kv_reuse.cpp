@@ -924,7 +924,7 @@ void test_image_cache_matrix_and_zdr_invariants() {
 
     {
         const text::ChatFormat fmt = test::make_qwen4_chat_format();
-        FakeConfig cfg = test::make_reply_cfg("vis-m", fmt, "</think>ok<|im_end|>");
+        test::ContractConfig cfg = test::make_reply_cfg("vis-m", fmt, "</think>ok<|im_end|>");
         cfg.has_vision = true;
         cfg.vision_grid = image::GridSpec{.tile_px = 40};
 

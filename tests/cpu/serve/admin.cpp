@@ -1,7 +1,7 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "engine/fake.h"
+#include "contract_runtime.h"
 #include "lora/lora.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/admin.h"
@@ -114,9 +114,9 @@ void test_admin_auth_cors_csrf_body_cap_and_controls() {
 
     auto make_loaded = [&](const serve::ModelSpec& s) -> serve::LoadedModel {
         ++reload_count;
-        FakeConfig cfg = test::make_reply_cfg(s.id, fmt, "</think>hello stop_here world<|im_end|>");
+        test::ContractConfig cfg = test::make_reply_cfg(s.id, fmt, "</think>hello stop_here world<|im_end|>");
         cfg.supports_ram_park = true;
-        return serve::LoadedModel{std::make_unique<FakeEngine>(std::move(cfg)), fmt};
+        return serve::LoadedModel{std::make_unique<test::ContractEngine>(std::move(cfg)), fmt};
     };
 
     serve::RouterOptions ropts;
@@ -244,7 +244,7 @@ void test_admin_cancel_inflight_sync_and_sse() {
     std::condition_variable cv;
     bool in_gen = false;
 
-    FakeConfig cfg;
+    test::ContractConfig cfg;
     cfg.model_id = "cancel-m1";
     cfg.max_ctx_tokens = 4096;
     cfg.token_delay_s = 0.002;
@@ -267,7 +267,7 @@ void test_admin_cancel_inflight_sync_and_sse() {
     opts.admin_host = "127.0.0.1";
     opts.admin_port = 0;
 
-    FakeEngine eng(std::move(cfg));
+    test::ContractEngine eng(std::move(cfg));
     auto router = test::make_single_model_router(eng, fmt, opts);
     serve::Server server(*router, opts);
     SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
@@ -399,7 +399,7 @@ void test_admin_host_zdr_count_tokens_and_tenant_isolation() {
     const std::string canary = "ZDR_CANARY_987654";
 
     {
-        FakeConfig cfg = test::make_reply_cfg("zdr-m1", fmt, "</think>ok<|im_end|>");
+        test::ContractConfig cfg = test::make_reply_cfg("zdr-m1", fmt, "</think>ok<|im_end|>");
         serve::ServerOptions opts;
         opts.model_id = "zdr-m1";
         opts.api_key = "pub-secret";
@@ -456,7 +456,7 @@ void test_admin_host_zdr_count_tokens_and_tenant_isolation() {
     }
 
     {
-        FakeConfig cfg = test::make_reply_cfg("ct-rl", fmt, "</think>ok<|im_end|>");
+        test::ContractConfig cfg = test::make_reply_cfg("ct-rl", fmt, "</think>ok<|im_end|>");
         serve::ServerOptions opts;
         opts.model_id = "ct-rl";
         opts.rpm_limit = 1;
@@ -562,9 +562,9 @@ void test_wave_r4_two_phase_rl_gguf_lora_concurrency_cache_409_and_max_batch() {
     ropts.max_loaded_models = 1;
     ropts.queue_timeout_s = 5.0;
     serve::ModelRouter router({spec_a, spec_b}, ropts, [&](const serve::ModelSpec& s) {
-        FakeConfig cfg = test::make_reply_cfg(s.id, fmt, "</think>ok<|im_end|>");
+        test::ContractConfig cfg = test::make_reply_cfg(s.id, fmt, "</think>ok<|im_end|>");
         cfg.supports_ram_park = true;
-        return serve::LoadedModel{std::make_unique<FakeEngine>(std::move(cfg)), fmt};
+        return serve::LoadedModel{std::make_unique<test::ContractEngine>(std::move(cfg)), fmt};
     });
     SEPPIA_TEST_CHECK(router.load("r4-a").ok());
 
@@ -718,8 +718,8 @@ void test_f4d_admin_lora_jail_sigterm_fast_cancel_zdr_and_bias_verify() {
             if (n > 0 && fail_next_load.load(std::memory_order_acquire)) {
                 throw std::runtime_error("/secret/host/path/adapter.safetensors: boom");
             }
-            FakeConfig cfg = test::make_reply_cfg(s.id, fmt, "</think>ok<|im_end|>");
-            return {std::make_unique<FakeEngine>(std::move(cfg)), fmt};
+            test::ContractConfig cfg = test::make_reply_cfg(s.id, fmt, "</think>ok<|im_end|>");
+            return {std::make_unique<test::ContractEngine>(std::move(cfg)), fmt};
         });
         SEPPIA_TEST_CHECK(router.load("f4d-lora-m").ok());
 

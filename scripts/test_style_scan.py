@@ -1344,14 +1344,8 @@ def main() -> int:
             encoding="utf-8",
         )
         (t0_repo / "src" / "nn" / "zebra_layer.cpp").write_text("namespace seppia {}\n", encoding="utf-8")
-        (t0_repo / "src" / "engine" / "bad.cpp").write_text(
-            "struct FakeModel {};\nstruct FakeEngine {};\n",
-            encoding="utf-8",
-        )
-        (t0_repo / "src" / "engine" / "fake.cpp").write_text(
-            "struct FakeModel {};\nstruct FakeEngine {};\n",
-            encoding="utf-8",
-        )
+        (t0_repo / "src" / "engine" / "bad.cpp").write_text("struct FakeModel {};\n", encoding="utf-8")
+        (t0_repo / "tests" / "cpu" / "bad_fake.cpp").write_text("struct FakeEngine {};\n", encoding="utf-8")
         (t0_repo / "tests" / "cpu" / "thr.cpp").write_text("std::thread t([]{});\n", encoding="utf-8")
         (t0_repo / "tests" / "l0" / "gpu_t.cpp").write_text(
             'bool f = (arg == "--fast");\n'

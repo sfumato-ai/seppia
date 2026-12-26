@@ -652,7 +652,7 @@ void test_concurrent_multi_adapter_and_steering_isolation_tsan(AuditReport& rep)
         ref_hashes[i] = edit::parse(s, cfg).hash;
     }
 
-    FakeConfig fcfg;
+    test::ContractConfig fcfg;
     fcfg.model_id = "lora-iso-m1";
     fcfg.max_ctx_tokens = 4096;
     const text::ChatFormat fmt = test::make_qwen4_chat_format();

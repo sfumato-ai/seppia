@@ -1,6 +1,6 @@
 #include "cli/args.h"
 #include "core/perf.h"
-#include "engine/fake.h"
+#include "contract_runtime.h"
 #include "engine/options.h"
 #include "engine/plan.h"
 #include "pool_case.h"
@@ -384,7 +384,7 @@ void test_l2_persist_telemetry_strict_flag_and_http_exposure() {
 
     {
         const text::ChatFormat fmt = test::make_inkling2_test_format();
-        FakeConfig cfg = test::make_reply_cfg("contract-test", fmt, "ok", 4096);
+        test::ContractConfig cfg = test::make_reply_cfg("contract-test", fmt, "ok", 4096);
         cfg.initial_stats.perf_gates.decode_graph = "ON(replays=12)";
         cfg.initial_stats.perf_gates.spec_graph = "ON(replays=6)";
         cfg.initial_stats.perf_gates.mega_graph = "ON(replays=6)";
