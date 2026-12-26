@@ -22,6 +22,7 @@ inline constexpr int k_mxfp8_lt_min_m = 33;
 inline constexpr int k_mxfp8_lt_mid_min_m = 48;
 inline constexpr int k_mxfp8_lt_wide_min_m = 96;
 inline constexpr int k_max_batch_decode_m = 32;
+inline constexpr int k_native_wide_bf16_max_m = 128;
 inline constexpr int k_q8_tc_min_m = 49;
 inline constexpr int k_small_gemm_max_m = 256;
 inline constexpr int k_max_mix_blocks = 5;

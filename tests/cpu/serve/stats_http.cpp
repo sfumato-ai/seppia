@@ -96,6 +96,10 @@ void test_http_endpoints_and_completions() {
     cfg.initial_stats.kv_format = kv::Format::k8v4;
     cfg.initial_stats.drafter = draft::Kind::dspark;
     cfg.initial_stats.drafter_min_confidence = 0.8f;
+    cfg.initial_stats.moe_cache_live_slots = 192;
+    cfg.initial_stats.moe_cache_max_slots = 256;
+    cfg.initial_stats.moe_cache_direct_experts = 10240;
+    cfg.initial_stats.perf_gates.live_graph_inst_count = 3;
     cfg.initial_stats.spill.is_active = true;
     cfg.initial_stats.spill.mode = SpillMode::hybrid;
     cfg.initial_stats.spill.hit_pct = 94.5;
@@ -106,6 +110,7 @@ void test_http_endpoints_and_completions() {
     cfg.initial_stats.spill.spilled_layers = 16;
     cfg.initial_stats.spill.min_layer_live_slots = 192;
     cfg.initial_stats.spill.max_layer_slots = 256;
+    cfg.initial_stats.spill.direct_experts = 10240;
     cfg.initial_stats.spill.measured_pcie_gbps = 24.5;
     cfg.initial_stats.spill.off_gpu_expert_bytes = std::size_t{4} << 30;
     cfg.initial_stats.memory_map.tiers.push_back(MemoryTierBudget{
@@ -168,6 +173,11 @@ void test_http_endpoints_and_completions() {
         SEPPIA_TEST_EQ(j.at("drafter").at("kind").get<std::string>(), "dspark");
         SEPPIA_TEST_EQ(j.at("queue").at("max_queue").get<int>(), 2);
         SEPPIA_TEST_CHECK(!j.at("has_vision").get<bool>());
+        const Json& moe_cache = j.at("moe_cache");
+        SEPPIA_TEST_EQ(moe_cache.at("live_slots").get<int>(), 192);
+        SEPPIA_TEST_EQ(moe_cache.at("max_slots").get<int>(), 256);
+        SEPPIA_TEST_EQ(moe_cache.at("direct_experts").get<int>(), 10240);
+        SEPPIA_TEST_EQ(j.at("perf_gates").at("live_graph_inst_count").get<uint64_t>(), uint64_t{3});
         const Json& spill = j.at("spill");
         SEPPIA_TEST_CHECK(spill.at("active").get<bool>());
         SEPPIA_TEST_EQ(spill.at("mode").get<std::string>(), "hybrid");
@@ -179,6 +189,7 @@ void test_http_endpoints_and_completions() {
         SEPPIA_TEST_EQ(spill.at("spilled_layers").get<int>(), 16);
         SEPPIA_TEST_EQ(spill.at("min_layer_live_slots").get<int>(), 192);
         SEPPIA_TEST_EQ(spill.at("max_layer_slots").get<int>(), 256);
+        SEPPIA_TEST_EQ(spill.at("direct_experts").get<int>(), 10240);
         SEPPIA_TEST_CHECK(std::abs(spill.at("measured_pcie_gbps").get<double>() - 24.5) < 1e-6);
         SEPPIA_TEST_EQ(spill.at("off_gpu_expert_bytes").get<uint64_t>(), uint64_t{4} << 30);
         const Json& mmap = j.at("memory_map");
@@ -1604,6 +1615,8 @@ void test_serve_stats_live_elastic_vmm_tsan() {
             out.kv_bytes = static_cast<std::size_t>(std::max(0, ls.kv.mapped_pages)) * 4096u;
             out.moe_cache_live_slots = ls.moe_cache_live_slots;
             out.moe_cache_max_slots = ls.moe_cache_max_slots;
+            out.moe_cache_direct_experts = ls.moe_cache_direct_experts;
+            out.spill.direct_experts = ls.moe_cache_direct_experts;
             out.active_slots = ls.active_slots;
             out.max_slots = ls.max_slots;
             return out;

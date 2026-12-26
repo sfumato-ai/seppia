@@ -484,10 +484,12 @@ class LiveEngine final : public Engine {
                         charges, std::vector<admission::Ledger::Ceiling>{
                                      {{admission::ResourceKind::device, device_index_},
                                       fill_ceilings.floor_bytes, fill_ceilings.cap_bytes}});
-                    cache->fill(device_index_, runtime_->stream(), [&](bool direct) {
-                        runtime_->bind_expert_dispatch(direct);
-                        prepare_worker(committed_plan_.pool, steady_primary_floor, use_graphs);
-                    });
+                    cache->fill(device_index_, runtime_->stream(),
+                                [&](bool direct, bool trim_inactive) {
+                                    runtime_->bind_expert_dispatch(direct, trim_inactive);
+                                    prepare_worker(committed_plan_.pool, steady_primary_floor,
+                                                   use_graphs);
+                                });
                 }
             }
             cuda::trim_device_mem_pools(runtime_->stream());
@@ -1091,6 +1093,8 @@ class LiveEngine final : public Engine {
             out.live_decode_tok_s = ls.live_decode_tok_s;
             out.moe_cache_live_slots = ls.moe_cache_live_slots;
             out.moe_cache_max_slots = ls.moe_cache_max_slots;
+            out.moe_cache_direct_experts = ls.moe_cache_direct_experts;
+            out.spill.direct_experts = ls.moe_cache_direct_experts;
             out.kv_mapped_pages = ls.kv.mapped_pages;
             out.kv_reserved_pages = ls.kv.reserved_max_pages;
             if (kv_page_bytes_ > 0) {
@@ -1319,6 +1323,8 @@ class LiveEngine final : public Engine {
         g.prefill_gemm_pin = engine_perf_.prefill_gemm_pin.format();
         g.sliding_l2_split = engine_perf_.sliding_l2_split.format();
         g.moe_mma = engine_perf_.moe_mma.format();
+        g.live_graph_inst_count =
+            engine_perf_.live_graph_instantiations.load(std::memory_order_relaxed);
         g.fallback_notes = engine_perf_.snapshot_fallbacks();
         return g;
     }
@@ -1344,6 +1350,9 @@ class LiveEngine final : public Engine {
             cached_stats_.batch_size_max = std::max(1, ls.max_slots);
             cached_stats_.preemptions = ls.preemptions;
             cached_stats_.parked_requests = ls.parked_requests;
+            cached_stats_.moe_cache_live_slots = ls.moe_cache_live_slots;
+            cached_stats_.moe_cache_max_slots = ls.moe_cache_max_slots;
+            cached_stats_.moe_cache_direct_experts = ls.moe_cache_direct_experts;
         }
         if (store_) cached_stats_.parking = store_->stats();
         if (runtime_) {

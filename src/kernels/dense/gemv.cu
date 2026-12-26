@@ -813,7 +813,9 @@ bool supports_gemv(const weights::Dense& w, int rows) noexcept {
 }
 
 bool supports_native_wide_gemv(const weights::Dense& w, int rows) noexcept {
-    return rows > k_max_decode_m && rows <= k_max_batch_decode_m &&
+    const int max_m = (w.format == weights::DenseFormat::bf16) ? k_native_wide_bf16_max_m
+                                                               : k_max_batch_decode_m;
+    return rows > k_max_decode_m && rows <= max_m &&
            (w.format == weights::DenseFormat::bf16 || w.format == weights::DenseFormat::int8) &&
            w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
            w.zeros == nullptr && w.group_elems == 0 && w.rows > 0 && w.cols > 0 &&
@@ -835,16 +837,27 @@ void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* 
 
 void gemv_bf16_wide(const void* x_bf16, int m, int cols, const weights::Dense& w, void* out_bf16,
                     const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
+    const int max_m = (w.format == weights::DenseFormat::bf16) ? k_native_wide_bf16_max_m
+                                                               : k_max_batch_decode_m;
     SEPPIA_CHECK(x_bf16 != nullptr && out_bf16 != nullptr && w.cols == cols && m >= 1 &&
-                     m <= k_max_batch_decode_m &&
+                     m <= max_m &&
                      supports_native_wide_gemv(w, std::max(m, k_max_decode_m + 1)),
                  "dense::gemv_bf16_wide: invalid arguments");
     validate_weight(w, cols, false);
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
-    dispatch_native_mma_wide<NativeMmaOp::gemv>(w, x_bf16, m, static_cast<uint16_t*>(out_bf16),
-                                                nullptr, SiluQ8Spec{}, facts.sms, use_pdl, use_l2,
-                                                stream);
+    const auto* x_base = static_cast<const uint16_t*>(x_bf16);
+    auto* out_base = static_cast<uint16_t*>(out_bf16);
+    for (int off = 0; off < m; off += k_max_batch_decode_m) {
+        const int cur_m = std::min(k_max_batch_decode_m, m - off);
+        const uint16_t* sub_x =
+            x_base + static_cast<std::size_t>(off) * static_cast<std::size_t>(cols);
+        uint16_t* sub_out =
+            out_base + static_cast<std::size_t>(off) * static_cast<std::size_t>(w.rows);
+        dispatch_native_mma_wide<NativeMmaOp::gemv>(w, sub_x, cur_m, sub_out, nullptr,
+                                                    SiluQ8Spec{}, facts.sms, use_pdl, use_l2,
+                                                    stream);
+    }
 }
 
 void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,

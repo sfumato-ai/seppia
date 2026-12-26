@@ -283,6 +283,7 @@ LoopStats Loop::stats() const {
         ks,
         cache_state_.live_slots,
         cache_state_.max_slots,
+        cache_state_.direct_experts,
         live_pf,
         live_dec,
         kv_memory_.committed_bytes,

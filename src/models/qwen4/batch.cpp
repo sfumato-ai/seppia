@@ -149,7 +149,7 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
             }
             for (int rows : k_step_row_buckets) {
                 if (rows > k_max_decode_m) {
-                    solo(rows, StepKind::solo_verify_only, head, wants_sparse_qsa(rows));
+                    warm_solo(rows, StepKind::solo_verify_only, head);
                 }
             }
         }

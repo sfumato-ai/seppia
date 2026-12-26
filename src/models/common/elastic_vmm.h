@@ -104,11 +104,12 @@ struct MoeCache {
                           std::span<const cuda::PinnedHost> pinned, cuda::Heap& storage,
                           Stream stream);
     void bind_spill(models::SpillMoe& owner);
-    void bind_dispatch_change(std::function<void(bool)> fn) noexcept {
+    void bind_dispatch_change(std::function<void(bool, bool)> fn) noexcept {
         on_dispatch_change_ = std::move(fn);
     }
+    int direct_experts() const noexcept;
     void report(std::span<gpu::LayerExpertPlan> placement) const;
-    void fill(int device, Stream stream, const std::function<void(bool)>& bind_dispatch);
+    void fill(int device, Stream stream, const std::function<void(bool, bool)>& bind_dispatch);
     MoeCacheView cache_view();
     void commit_slots(std::span<const int> counts, Stream stream);
 
@@ -121,7 +122,7 @@ struct MoeCache {
     std::size_t current_mapped_bytes() const noexcept;
     void sync_slot_summary() noexcept;
 
-    std::function<void(bool)> on_dispatch_change_{};
+    std::function<void(bool, bool)> on_dispatch_change_{};
     std::vector<int> desired_live_slots_{};
     std::size_t initial_vmm_bytes_ = 0;
     std::size_t lent_bytes_ = 0;
@@ -154,6 +155,7 @@ struct ElasticVmmContext {
     bool release_to_driver = false;
     const char* log_prefix = "vmm";
     std::function<void()> before_remap{};
+    std::function<void()> reclaim_graphs{};
 };
 
 struct ElasticVmmResult {

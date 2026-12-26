@@ -2699,6 +2699,35 @@ void test_summarize_spill_stats_parity() {
         SEPPIA_TEST_EQ(s.spilled_layers, 40);
         SEPPIA_TEST_EQ(s.min_layer_live_slots, 0);
         SEPPIA_TEST_EQ(s.max_layer_slots, 0);
+        SEPPIA_TEST_EQ(s.direct_experts, 0);
+    }
+
+    {
+        const gpu::MemoryPlan plan = make_layers(40, 0, 256, 40);
+        const model::MoeCacheSnapshot direct_snap{
+            .has_planes = true,
+            .is_degraded = false,
+            .table_count = 40,
+            .live_slots = 256,
+            .max_slots = 256,
+            .direct_experts = 40 * 256,
+        };
+        const SpillStats s_direct = model::summarize_spill_stats_host(direct_snap, nullptr, plan);
+        SEPPIA_TEST_CHECK(!s_direct.is_active);
+        SEPPIA_TEST_EQ(s_direct.direct_experts, 40 * 256);
+
+        const model::MoeCacheSnapshot remapped_snap{
+            .has_planes = true,
+            .is_degraded = false,
+            .table_count = 40,
+            .live_slots = 256,
+            .max_slots = 256,
+            .direct_experts = 0,
+        };
+        const SpillStats s_remapped =
+            model::summarize_spill_stats_host(remapped_snap, nullptr, plan);
+        SEPPIA_TEST_EQ(s_remapped.min_layer_live_slots, 256);
+        SEPPIA_TEST_EQ(s_remapped.direct_experts, 0);
     }
 
     {

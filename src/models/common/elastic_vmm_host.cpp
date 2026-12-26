@@ -662,6 +662,7 @@ SpillStats summarize_spill_stats_host(const MoeCacheSnapshot& bank,
     if (bank.has_planes || bank.table_count > 0) {
         s.min_layer_live_slots = bank.live_slots;
         s.max_layer_slots = bank.max_slots;
+        s.direct_experts = bank.direct_experts;
     }
     if (s.is_active) {
         s.off_gpu_expert_bytes = bank.off_gpu_expert_bytes > 0 ? bank.off_gpu_expert_bytes

@@ -144,12 +144,16 @@ struct EnginePerf {
     Gate prefill_gemm_pin;
     Gate sliding_l2_split;
     Gate moe_mma;
+    std::atomic<uint64_t> live_graph_instantiations{0};
     mutable std::mutex fallback_mu;
     std::unordered_map<std::string, uint64_t> fallback_counts;
     std::unordered_map<std::string, NoteEntry> engine_notes;
     std::vector<NoteEntry> pending_worker_notes;
     int dropped_worker_notes = 0;
 
+    void record_live_graph_inst(uint64_t delta = 1) noexcept {
+        live_graph_instantiations.fetch_add(delta, std::memory_order_relaxed);
+    }
     void record_fallback(std::string_view tag, uint64_t delta = 1);
     void note_engine(const char* tag, const char* reason,
                      NoteSeverity severity = NoteSeverity::warn);
@@ -259,11 +263,13 @@ struct State {
     Gate prefill_gemm_pin;
     Gate sliding_l2_split;
     Gate moe_mma;
+    std::atomic<uint64_t> live_graph_instantiations{0};
     mutable std::mutex notes_mu;
     std::unordered_map<std::string, NoteEntry> notes;
 
     void reset();
     void reset_request();
+    void record_live_graph_inst(uint64_t delta = 1) noexcept;
     void record_mega_graph(bool active, std::string_view off_reason = {}, bool is_warn = false);
     void record_mega_graph(bool active, const char* off_reason, bool is_warn = false) {
         record_mega_graph(active, off_reason ? std::string_view(off_reason) : std::string_view{},

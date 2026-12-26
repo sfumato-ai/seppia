@@ -105,7 +105,8 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
 
     weights_ = load_weights(cfg_, model_, stream_.get());
-    weights_->moe_cache.bind_dispatch_change([this](bool direct) { bind_expert_dispatch(direct); });
+    weights_->moe_cache.bind_dispatch_change(
+        [this](bool direct, bool trim_inactive) { bind_expert_dispatch(direct, trim_inactive); });
     if (weights_->spill_moe != nullptr) {
         weights_->spill_moe->set_reservoir(&state_->kv_reservoir);
     }
@@ -969,6 +970,8 @@ model::ElasticVmmResult run_qwen4_elastic_kv(State& state, Weights& weights,
         cfg.has_user_vram_limit
             ? std::nullopt
             : std::optional<std::size_t>{vram::steady_floor_bytes(is_wddm, cfg.facts.vram_bytes)};
+    const bool any_fallback = std::ranges::any_of(
+        planes, [](const model::KvVmmPlane& p) { return p.heap && p.heap->is_fallback(); });
     const int prev_pages = math::ceil_div(state.mapped_ctx, pt);
     const model::ElasticVmmContext ctx{
         .kv_planes = planes,
@@ -988,7 +991,8 @@ model::ElasticVmmResult run_qwen4_elastic_kv(State& state, Weights& weights,
         .is_wddm = is_wddm,
         .release_to_driver = release_to_driver,
         .log_prefix = "qwen4",
-        .before_remap = std::move(before_remap),
+        .before_remap = any_fallback ? before_remap : std::function<void()>{},
+        .reclaim_graphs = any_fallback ? std::function<void()>{} : std::move(before_remap),
     };
     const model::ElasticVmmResult res =
         is_grow ? model::elastic_vmm_grow(ctx, target_pages)
@@ -1001,6 +1005,7 @@ model::ElasticVmmResult run_qwen4_elastic_kv(State& state, Weights& weights,
             rb.current_mapped_pages = res.mapped_pages;
             rb.init_mapped_pages = std::max(1, prev_pages);
             rb.before_remap = {};
+            rb.reclaim_graphs = {};
             (void)model::elastic_vmm_shrink(rb, std::max(1, prev_pages));
             return model::ElasticVmmResult{.mapped_pages = prev_pages,
                                            .graphs_invalidated = res.graphs_invalidated,

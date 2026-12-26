@@ -337,6 +337,7 @@ struct PerfGates {
     std::string prefill_gemm_pin;
     std::string sliding_l2_split;
     std::string moe_mma;
+    uint64_t live_graph_inst_count = 0;
     std::vector<std::pair<std::string, uint64_t>> fallback_notes;
 };
 
@@ -354,6 +355,7 @@ struct SpillStats {
     int spilled_layers = 0;
     int min_layer_live_slots = 0;
     int max_layer_slots = 0;
+    int direct_experts = 0;
 };
 
 static_assert(!std::is_polymorphic_v<LoraAdapterSpec>);
@@ -439,6 +441,7 @@ struct LiveStats {
     double kv_resident_hit_pct = 0.0;
     int moe_cache_live_slots = 0;
     int moe_cache_max_slots = 0;
+    int moe_cache_direct_experts = 0;
     double live_prefill_tok_s = 0.0;
     double live_decode_tok_s = 0.0;
     int max_ctx_tokens = 0;

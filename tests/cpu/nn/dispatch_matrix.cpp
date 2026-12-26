@@ -1157,6 +1157,17 @@ int audit_linear_reachability_2d() {
     for (int m : {9, 16, 32}) {
         SEPPIA_TEST_CHECK(!kernels::dense::supports_native_wide_gemv(fp8_w, m));
     }
+    const auto bf16_w = make_dense_weight(buf, F::bf16, weights::DenseLayout::row_major, 2048, 2048);
+    const auto int8_w = make_dense_weight(buf, F::int8, weights::DenseLayout::row_major, 2048, 2048);
+    for (int m : {33, 48, 64, 96, 128}) {
+        SEPPIA_TEST_CHECK(kernels::dense::supports_native_wide_gemv(bf16_w, m));
+        SEPPIA_TEST_CHECK(!kernels::dense::supports_native_wide_gemv(int8_w, m));
+        for (const auto& gp : profiles) {
+            SEPPIA_TEST_EQ(nn::pick_linear_path(bf16_w, m, gp.facts, gp.paths, true, nullptr, true),
+                           P::native_wide);
+        }
+    }
+    SEPPIA_TEST_CHECK(!kernels::dense::supports_native_wide_gemv(bf16_w, 129));
     return verify_reachability_2d("nn::linear", hits, expected, linear_path_name,
                                   [](F f) { return weights::name_of(f); });
 }

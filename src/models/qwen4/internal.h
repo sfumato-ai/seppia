@@ -748,8 +748,8 @@ class Qwen4Runtime final : public ModelRuntime {
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
     void clear_caches() override;
     SpillStats spill_stats() const noexcept override;
-    void bind_expert_dispatch(bool direct) override {
-        step_graphs_.bind_experts(direct, stream_.get());
+    void bind_expert_dispatch(bool direct, bool trim_inactive = false) override {
+        step_graphs_.bind_experts(direct, stream_.get(), trim_inactive);
     }
     model::MoeCache* expert_cache() noexcept override {
         return weights_ ? &weights_->moe_cache : nullptr;

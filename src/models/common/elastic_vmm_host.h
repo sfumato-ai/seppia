@@ -251,6 +251,7 @@ struct MoeCacheSnapshot {
     int table_count = 0;
     int live_slots = 0;
     int max_slots = 0;
+    int direct_experts = 0;
     std::size_t off_gpu_expert_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<MoeCacheSnapshot>);
