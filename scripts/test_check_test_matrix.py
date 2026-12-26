@@ -46,10 +46,15 @@ def _make_minimal_valid_repo(root: Path) -> None:
         "\"-Xcompiler=/utf-8,/we4062\"\n"
         "seppia_static_library(seppia_cli_args_host src/cli/args.cpp)\n"
         "seppia_add_test(cpu sdk_headers_abi tests/cpu/core/sdk_headers_abi.cpp seppia::sdk)\n"
+        "target_compile_definitions(seppia_core_host PUBLIC SEPPIA_ENABLE_FAULT_INJECTION=1)\n"
         "seppia_add_test(cpu nn_ctx tests/cpu/nn/ctx.cpp seppia_core_host MT)\n"
         "seppia_add_test(cpu nn_ctx_exactness_invariants tests/cpu/nn/ctx_exactness_invariants.cpp seppia_core_host MT)\n"
         "seppia_add_test(cpu serve_route_contract tests/cpu/serve/route_contract.cpp seppia_serve MT)\n"
         "seppia_add_test(cpu cli_flag_contract tests/cpu/cli/flag_contract.cpp seppia_cli_args_host MT)\n"
+        "seppia_add_test(cpu seppia_vopr tests/cpu/engine/seppia_vopr.cpp seppia_core_host)\n"
+        "seppia_add_test(cpu seppia_vopr_mt tests/cpu/engine/seppia_vopr_mt.cpp seppia_core_host MT)\n"
+        "seppia_add_test(cpu soak_7day_virtual_clock tests/cpu/engine/soak_7day_virtual_clock.cpp seppia_core_host MT)\n"
+        "seppia_add_test(cpu fuzz_corpus_replay tests/fuzz/fuzz_corpus_replay.cpp seppia_core_host MT)\n"
         "seppia_add_test(l0 core_cuda_memory tests/cpu/core/cuda_memory.cpp seppia_core_cuda SANITIZER_LIFECYCLE)\n"
         "seppia_add_test(l0 tier_auto_pin_note tests/cpu/tier/auto_pin_note.cpp seppia_tier_cuda SANITIZER_LIFECYCLE)\n",
         encoding="utf-8",
@@ -109,6 +114,30 @@ def _make_minimal_valid_repo(root: Path) -> None:
         'const char* f = "device_index"; const char* ci = "cache_isolation";\n',
         encoding="utf-8",
     )
+    (root / "src" / "core").mkdir(parents=True, exist_ok=True)
+    (root / "src" / "core" / "fault.h").write_text(
+        "#ifndef __CUDA_ARCH__\n"
+        "enum class Kind { Recoverable, Fatal };\n"
+        "void f() { if constexpr (true) {} }\n"
+        "vram_oom host_pin_oom disk_enospc disk_eio disk_torn_write disk_eacces_unlink "
+        "dma_stream_throw http_midstream_rst lora_load_oom clock_jump cuda_device_lost cuda_watchdog_timeout\n"
+        "#endif\n",
+        encoding="utf-8",
+    )
+    (root / "src" / "core" / "fault.cpp").write_text("// fault\n", encoding="utf-8")
+    (root / "src" / "tier").mkdir(parents=True, exist_ok=True)
+    (root / "src" / "tier" / "disk.h").write_text("namespace seppia::tier::disk {}\n", encoding="utf-8")
+    (root / "tests" / "fuzz").mkdir(parents=True, exist_ok=True)
+    reg_lines = []
+    for idx in range(13):
+        tname = f"t{idx}"
+        reg_lines.append(f'SEPPIA_FUZZ_TARGET({tname}, "{tname}", fn_{tname})\n')
+        cdir = root / "tests" / "fuzz" / "corpus" / tname
+        cdir.mkdir(parents=True, exist_ok=True)
+        (cdir / "valid_0.bin").write_text("ok", encoding="utf-8")
+        for j in range(3):
+            (cdir / f"corrupt_{j}.bin").write_text("bad", encoding="utf-8")
+    (root / "tests" / "fuzz" / "fuzz_registry.inc").write_text("".join(reg_lines), encoding="utf-8")
     (root / "src" / "models" / "common").mkdir(parents=True, exist_ok=True)
     (root / "src" / "models" / "common" / "model.h").write_text(
         "enum class ArchFamily : uint8_t { unknown = 0, alpha };\n",
@@ -135,6 +164,7 @@ def _make_minimal_valid_repo(root: Path) -> None:
     (root / "scripts" / "premerge_gate.py").write_text("import gate_contract\n", encoding="utf-8")
     (root / "scripts" / "check_cuda_sanitizers.py").write_text("import gate_contract\n", encoding="utf-8")
     (root / "scripts" / "check_sdk_install.py").write_text("import gate_contract\n", encoding="utf-8")
+    (root / "scripts" / "prove_memory_layout.py").write_text("EXPECTED_CLAIMS = 11\n", encoding="utf-8")
 
 
 class CheckTestMatrixTest(unittest.TestCase):
@@ -240,6 +270,25 @@ class CheckTestMatrixTest(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M7"]), 0)
+
+    def test_static_m9_m10_fail_on_missing_seeds_or_legacy_fake(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_minimal_valid_repo(root)
+            self.assertEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M9,M10"]), 0)
+
+            # Removing valid seed fails M9
+            (root / "tests" / "fuzz" / "corpus" / "t0" / "valid_0.bin").unlink()
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M9"]), 0)
+            (root / "tests" / "fuzz" / "corpus" / "t0" / "valid_0.bin").write_text("ok", encoding="utf-8")
+
+            # Re-introducing disk::OpenOptions or src/engine/fake.cpp fails M10
+            (root / "src" / "tier" / "disk.h").write_text("struct OpenOptions {};\n", encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M10"]), 0)
+            (root / "src" / "tier" / "disk.h").write_text("namespace seppia::tier::disk {}\n", encoding="utf-8")
+            (root / "src" / "engine").mkdir(parents=True, exist_ok=True)
+            (root / "src" / "engine" / "fake.cpp").write_text("// legacy\n", encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M10"]), 0)
 
     def test_verify_ledger_catches_missing_cell_missing_binary_untyped_and_zero_assertions(self) -> None:
         with tempfile.TemporaryDirectory() as td:

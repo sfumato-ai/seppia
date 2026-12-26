@@ -18,9 +18,9 @@ import gate_contract as gc  # noqa: E402
 ROOT = gc.ROOT
 
 # Monotonic Phase A axis activation (Wave T0 -> T1 -> T2 -> T3 -> deleted in T4 when M1..M10 lock).
-PHASE_A_AXES: frozenset[str] = frozenset({"M3", "M4_static", "M7", "M8"})
+PHASE_A_AXES: frozenset[str] = frozenset({"M3", "M4_static", "M5", "M6_mt", "M7", "M8", "M9", "M10"})
 ALL_KNOWN_AXES: frozenset[str] = frozenset(
-    {"M1", "M2", "M3", "M4", "M4_static", "M5", "M6", "M7", "M8", "M9", "M10"}
+    {"M1", "M2", "M3", "M4", "M4_static", "M5", "M6", "M6_mt", "M7", "M8", "M9", "M10"}
 )
 
 CPP_EXTS = frozenset({".h", ".hpp", ".cuh", ".cpp", ".cc", ".cu", ".c"})
@@ -95,6 +95,23 @@ _LEGACY_L0_HEADERS: tuple[str, ...] = (
     "tests/l0/l0_common.h",
     "tests/l0/test_gpu_utils.h",
     "tests/l0/l0_quant_helpers.h",
+)
+_FUZZ_TARGET_RE = re.compile(
+    r'SEPPIA_FUZZ_TARGET\s*\(\s*([A-Za-z_]\w*)\s*,\s*"([^"]+)"\s*,\s*([A-Za-z_]\w*)\s*\)'
+)
+_FAULT_POINTS: tuple[str, ...] = (
+    "vram_oom",
+    "host_pin_oom",
+    "disk_enospc",
+    "disk_eio",
+    "disk_torn_write",
+    "disk_eacces_unlink",
+    "dma_stream_throw",
+    "http_midstream_rst",
+    "lora_load_oom",
+    "clock_jump",
+    "cuda_device_lost",
+    "cuda_watchdog_timeout",
 )
 
 
@@ -640,6 +657,97 @@ def check_m8_static(repo_root: Path) -> list[str]:
     return errors
 
 
+def check_m5_static(repo_root: Path) -> list[str]:
+    errors: list[str] = []
+    cmake_path = repo_root / "CMakeLists.txt"
+    if not cmake_path.is_file():
+        return ["M5: CMakeLists.txt missing"]
+    tests = extract_cmake_tests(cmake_path.read_text(encoding="utf-8", errors="replace"))
+    for req_test in ("seppia_vopr", "soak_7day_virtual_clock"):
+        info = tests.get(req_test)
+        if not info or "cpu" not in info["labels"]:
+            errors.append(f"M5: test '{req_test}' must be registered via seppia_add_test(cpu ...)")
+    cbmc_py = repo_root / "scripts" / "prove_memory_layout.py"
+    if not cbmc_py.is_file() or "EXPECTED_CLAIMS" not in cbmc_py.read_text(encoding="utf-8", errors="replace"):
+        errors.append("M5: scripts/prove_memory_layout.py missing dynamic EXPECTED_CLAIMS")
+    return errors
+
+
+def check_m6_mt_static(repo_root: Path) -> list[str]:
+    errors: list[str] = []
+    cmake_path = repo_root / "CMakeLists.txt"
+    if not cmake_path.is_file():
+        return ["M6_mt: CMakeLists.txt missing"]
+    tests = extract_cmake_tests(cmake_path.read_text(encoding="utf-8", errors="replace"))
+    info = tests.get("seppia_vopr_mt")
+    if not info or "cpu" not in info["labels"] or "mt" not in info["labels"]:
+        errors.append("M6_mt: test 'seppia_vopr_mt' must be registered with 'cpu' and 'mt' labels")
+    return errors
+
+
+def check_m9_static(repo_root: Path) -> list[str]:
+    errors: list[str] = []
+    reg = repo_root / "tests" / "fuzz" / "fuzz_registry.inc"
+    if not reg.is_file():
+        return ["M9: tests/fuzz/fuzz_registry.inc missing"]
+    entries = _FUZZ_TARGET_RE.findall(reg.read_text(encoding="utf-8", errors="replace"))
+    if len(entries) < 13:
+        errors.append(f"M9: tests/fuzz/fuzz_registry.inc has {len(entries)} targets (expected >= 13)")
+    seen: set[str] = set()
+    for tid, cdir, _ in entries:
+        if tid in seen:
+            errors.append(f"M9: duplicate fuzz target '{tid}' in fuzz_registry.inc")
+        seen.add(tid)
+        seed_dir = repo_root / "tests" / "fuzz" / "corpus" / cdir
+        if not seed_dir.is_dir():
+            errors.append(f"M9: missing corpus directory tests/fuzz/corpus/{cdir} for target '{tid}'")
+            continue
+        files = [p for p in seed_dir.iterdir() if p.is_file()]
+        valid = [p for p in files if p.name.startswith("valid_")]
+        adv = [p for p in files if not p.name.startswith("valid_")]
+        if len(valid) < 1:
+            errors.append(f"M9: fuzz target '{tid}' ({cdir}) needs >= 1 valid_* seed, found {len(valid)}")
+        if len(adv) < 3:
+            errors.append(f"M9: fuzz target '{tid}' ({cdir}) needs >= 3 adversarial seeds, found {len(adv)}")
+    cmake_path = repo_root / "CMakeLists.txt"
+    if cmake_path.is_file():
+        tests = extract_cmake_tests(cmake_path.read_text(encoding="utf-8", errors="replace"))
+        if "fuzz_corpus_replay" not in tests:
+            errors.append("M9: test 'fuzz_corpus_replay' not registered via seppia_add_test")
+    return errors
+
+
+def check_m10_static(repo_root: Path) -> list[str]:
+    errors: list[str] = []
+    fault_h = repo_root / "src" / "core" / "fault.h"
+    fault_cpp = repo_root / "src" / "core" / "fault.cpp"
+    if not fault_h.is_file() or not fault_cpp.is_file():
+        errors.append("M10: src/core/fault.{h,cpp} missing")
+    else:
+        fh = fault_h.read_text(encoding="utf-8", errors="replace")
+        if "__CUDA_ARCH__" not in fh:
+            errors.append("M10: src/core/fault.h missing host-only __CUDA_ARCH__ guard")
+        if "if constexpr" not in fh:
+            errors.append("M10: src/core/fault.h missing if constexpr zero-overhead gate")
+        if "enum class Kind" not in fh:
+            errors.append("M10: src/core/fault.h missing typed enum class Kind")
+        for pt in _FAULT_POINTS:
+            if pt not in fh:
+                errors.append(f"M10: src/core/fault.h missing fault point '{pt}'")
+    disk_h = repo_root / "src" / "tier" / "disk.h"
+    if disk_h.is_file() and "OpenOptions" in disk_h.read_text(encoding="utf-8", errors="replace"):
+        errors.append("M10: ad-hoc disk::OpenOptions still present in src/tier/disk.h")
+    for legacy_fake in ("src/engine/fake.h", "src/engine/fake.cpp"):
+        if (repo_root / legacy_fake).exists():
+            errors.append(f"M10: legacy simulator '{legacy_fake}' still exists")
+    cmake_path = repo_root / "CMakeLists.txt"
+    if cmake_path.is_file():
+        cm = cmake_path.read_text(encoding="utf-8", errors="replace")
+        if "SEPPIA_ENABLE_FAULT_INJECTION" not in cm:
+            errors.append("M10: CMakeLists.txt missing PUBLIC SEPPIA_ENABLE_FAULT_INJECTION definition")
+    return errors
+
+
 def run_static_check(repo_root: Path, axes: set[str]) -> tuple[bool, dict, list[str]]:
     errors: list[str] = []
     tags: set[str] = set()
@@ -648,10 +756,18 @@ def run_static_check(repo_root: Path, axes: set[str]) -> tuple[bool, dict, list[
     if "M4_static" in axes or "M4" in axes:
         tags, m4_errs = extract_perf_notes(repo_root)
         errors.extend(f"M4_static: {e}" for e in m4_errs)
+    if "M5" in axes:
+        errors.extend(check_m5_static(repo_root))
+    if "M6_mt" in axes or "M6" in axes:
+        errors.extend(check_m6_mt_static(repo_root))
     if "M7" in axes:
         errors.extend(check_m7_static(repo_root))
     if "M8" in axes:
         errors.extend(check_m8_static(repo_root))
+    if "M9" in axes:
+        errors.extend(check_m9_static(repo_root))
+    if "M10" in axes:
+        errors.extend(check_m10_static(repo_root))
     _, routes = extract_http_routes(repo_root)
     cmds = extract_cli_commands(repo_root)
     summary = {

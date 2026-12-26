@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import json
 import os
 import platform
 import shutil
@@ -309,14 +310,28 @@ def main(argv: list[str] | None = None) -> int:
     if not args.filter:
         _maybe_check_isa_isolation(build_dir)
     ledger_dir: Path | None = None
-    cpu_env: dict[str, str] | None = None
+    ledger_env: dict[str, str] | None = None
     if not args.filter:
         ledger_dir = gate_contract.reset_matrix_ledger_dir(build_dir / ".matrix_ledger")
-        cpu_env = {gate_contract.LEDGER_ENV_VAR: str(ledger_dir)}
-    _ctest_zero_skip(
-        build_dir, "cpu", args.filter, repeat=1, hide_gpu=True, jobs=args.jobs, env_extra=cpu_env
-    )
-    if ledger_dir is not None:
+        ledger_env = {gate_contract.LEDGER_ENV_VAR: str(ledger_dir)}
+    _ctest_zero_skip(build_dir, "cpu", args.filter, repeat=1, hide_gpu=True, jobs=args.jobs, env_extra=ledger_env)
+    _ctest_zero_skip(build_dir, "mt", args.filter, repeat=args.repeat, hide_gpu=True, jobs=args.jobs, env_extra=ledger_env)
+    if ledger_dir is not None and ledger_env is not None:
+        cbmc_env = os.environ.copy()
+        cbmc_env.update(ledger_env)
+        _run([sys.executable, "scripts/prove_memory_layout.py", "--allow-missing-cbmc"], env=cbmc_env)
+        expected_bins = [
+            "serve_route_contract",
+            "cli_flag_contract",
+            "seppia_vopr",
+            "seppia_vopr_mt",
+            "soak_7day_virtual_clock",
+            "fuzz_corpus_replay",
+        ]
+        if shutil.which("cbmc"):
+            expected_bins.append("prove_memory_layout")
+        bins_json = build_dir / ".matrix_expected_bins.json"
+        bins_json.write_text(json.dumps(expected_bins) + "\n", encoding="utf-8")
         _run(
             [
                 sys.executable,
@@ -325,13 +340,12 @@ def main(argv: list[str] | None = None) -> int:
                 "--strict",
                 "--ledger-dir",
                 str(ledger_dir),
+                "--expected-binaries",
+                str(bins_json),
                 "--receipt-out",
                 str(build_dir / ".matrix_receipt.json"),
             ]
         )
-    _ctest_zero_skip(build_dir, "mt", args.filter, repeat=args.repeat, hide_gpu=True, jobs=args.jobs)
-    if not args.filter:
-        _run([sys.executable, "scripts/prove_memory_layout.py", "--allow-missing-cbmc"])
     if args.mode == "cpu":
         print("\nPREMERGE GATE OK (mode=cpu)")
         return 0
