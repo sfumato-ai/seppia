@@ -1,5 +1,7 @@
 #include "core/os.h"
 #include "tier/disk.h"
+
+#include "core/fault.h"
 #include "test_support.h"
 
 #include <atomic>
@@ -362,11 +364,13 @@ void test_failed_warm_replacement_keeps_snapshot() {
         SEPPIA_TEST_CHECK(first.has_value());
     }
 
-    auto failing =
-        disk::open(tmp.path(), original.size(), fp, disk::OpenOptions{.fail_open_temp = true});
+    auto failing = disk::open(tmp.path(), original.size(), fp);
     const auto loaded = failing->find_prefix(entry.tokens, 1);
     SEPPIA_TEST_CHECK(loaded.has_value());
-    SEPPIA_TEST_CHECK(!disk::put(*failing, entry, replacement));
+    {
+        fault::Scope inject(fault::Point::disk_eio);
+        SEPPIA_TEST_CHECK(!disk::put(*failing, entry, replacement));
+    }
     SEPPIA_TEST_EQ(failing->stats().disk->used_bytes, original.size());
     expect_blob(*failing, loaded->id, original);
 
@@ -923,10 +927,13 @@ void test_seam4_enospc_atomic_direct_and_buffered_and_tsan() {
             SEPPIA_TEST_EQ(seed->stats().disk->slots_used, 2);
         }
 
-        const disk::OpenOptions fault_opts{.fail_write_after_bytes = blob_bytes / 2};
-        auto faulty = disk::open(tmp.path(), budget, fp, fault_opts);
+        auto faulty = disk::open(tmp.path(), budget, fp);
         SEPPIA_TEST_EQ(faulty->stats().disk->slots_used, 2);
-        SEPPIA_TEST_CHECK(!disk::put(*faulty, make_entry({7, 8, 9}), b3).has_value());
+        {
+            fault::Scope inject(
+                fault::Rule{.point = fault::Point::disk_enospc, .byte_limit = blob_bytes / 2});
+            SEPPIA_TEST_CHECK(!disk::put(*faulty, make_entry({7, 8, 9}), b3).has_value());
+        }
         SEPPIA_TEST_EQ(count_tmp(tmp.path()), std::size_t{0});
         SEPPIA_TEST_EQ(faulty->stats().disk->slots_used, 2);
         SEPPIA_TEST_EQ(faulty->stats().disk->used_bytes, budget);
@@ -943,10 +950,10 @@ void test_seam4_enospc_atomic_direct_and_buffered_and_tsan() {
         const Fingerprint fp = make_fp(0x8899AABBULL);
         const auto seed_blob = make_blob(2048, 5);
         const auto big_blob = make_blob(8192, 9);
-        auto store = disk::open(tmp.path(), std::size_t{64} << 10, fp,
-                                disk::OpenOptions{.fail_write_after_bytes = 4096});
+        auto store = disk::open(tmp.path(), std::size_t{64} << 10, fp);
         const auto id0 = disk::put(*store, make_entry({100, 101, 102}), seed_blob);
         SEPPIA_TEST_CHECK(id0.has_value());
+        fault::Scope inject(fault::Rule{.point = fault::Point::disk_enospc, .byte_limit = 4096});
 
         constexpr int k_threads = 8;
         std::barrier gate(k_threads);

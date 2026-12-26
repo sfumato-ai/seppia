@@ -3,6 +3,7 @@
 #include "core/admission.h"
 #include "core/check.h"
 #include "core/checked.h"
+#include "core/fault.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
@@ -115,7 +116,7 @@ Loop::Loop(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* 
         ready.get();
     };
     try {
-        if (store_ != nullptr && ops_.snapshot_pages_to_bytes != nullptr) {
+        if (!cfg_.sync_bg_park && store_ != nullptr && ops_.snapshot_pages_to_bytes != nullptr) {
             start(bg_park_worker_, WorkerRole::parking);
         }
         start(worker_, WorkerRole::serving);
@@ -144,7 +145,12 @@ void Loop::stop() noexcept {
 }
 
 std::chrono::steady_clock::time_point Loop::now() const {
-    return clock_ ? clock_() : std::chrono::steady_clock::now();
+    auto t = clock_ ? clock_() : std::chrono::steady_clock::now();
+    int64_t jump_s = 0;
+    if (fault::should_fail(fault::Point::clock_jump, 0, &jump_s)) {
+        t += std::chrono::seconds(jump_s != 0 ? jump_s : 3600);
+    }
+    return t;
 }
 
 GenerateStats Loop::generate(
@@ -480,6 +486,10 @@ bool Loop::try_grow_kv_pages(int min_needed_pages, int preferred_pages) {
     auto grow = [&](int target, int min_req) {
         int grown;
         try {
+            if (fault::should_fail(fault::Point::vram_oom)) {
+                throw admission::Exhausted(admission::Resource{admission::ResourceKind::device, 0},
+                                           "fault: vram_oom");
+            }
             grown = runtime_.grow_kv_pages(target, min_req);
         } catch (const admission::Exhausted&) {
             if (runtime_.batch_spec().mapped_kv_pages != ks.mapped_pages) {
@@ -757,6 +767,10 @@ bool Loop::ensure_pages_for_step(std::span<const KvStepReserveRequest> reqs,
 }
 
 bool Loop::check_device_fatal_noexcept() const noexcept {
+    if (fault::should_fail(fault::Point::cuda_device_lost) ||
+        fault::should_fail(fault::Point::cuda_watchdog_timeout)) {
+        return true;
+    }
     if (!ops_.is_device_fatal) return false;
     try {
         return ops_.is_device_fatal();
@@ -2418,33 +2432,54 @@ void Loop::fail_active(std::size_t idx, std::exception_ptr ep) {
 }
 
 void Loop::worker_tick() {
+    const uint64_t tick_id = ++tick_counter_;
     const uint64_t progress_before = tick_progress_events_;
     struct ProgressScope {
         Loop& loop;
         uint64_t before;
+        uint64_t tick;
         ~ProgressScope() noexcept {
             const bool has_work = !loop.active_.empty() || loop.waiting_requests() > 0;
             if (!has_work || loop.tick_progress_events_ != before) {
                 loop.zero_progress_streak_ = 0;
-                return;
+            } else {
+                ++loop.zero_progress_streak_;
+                if (loop.zero_progress_streak_ == 3) {
+                    try {
+                        perf::state().note_engine(
+                            "loop_zero_progress_spin",
+                            "worker_tick observed consecutive zero-progress ticks");
+                    } catch (...) {
+                    }
+                }
+                uint64_t cur = loop.max_zero_progress_streak_.load(std::memory_order_relaxed);
+                while (loop.zero_progress_streak_ > cur &&
+                       !loop.max_zero_progress_streak_.compare_exchange_weak(
+                           cur, loop.zero_progress_streak_, std::memory_order_release,
+                           std::memory_order_relaxed)) {
+                }
             }
-            ++loop.zero_progress_streak_;
-            if (loop.zero_progress_streak_ == 3) {
+            if (loop.ops_.on_tick_end) {
                 try {
-                    perf::state().note_engine(
-                        "loop_zero_progress_spin",
-                        "worker_tick observed consecutive zero-progress ticks");
+                    loop.ops_.on_tick_end(tick);
                 } catch (...) {
                 }
             }
-            uint64_t cur = loop.max_zero_progress_streak_.load(std::memory_order_relaxed);
-            while (loop.zero_progress_streak_ > cur &&
-                   !loop.max_zero_progress_streak_.compare_exchange_weak(
-                       cur, loop.zero_progress_streak_, std::memory_order_release,
-                       std::memory_order_relaxed)) {
-            }
         }
-    } progress_scope{*this, progress_before};
+    } progress_scope{*this, progress_before, tick_id};
+
+    int64_t fatal_code = 0;
+    if (fault::should_fail(fault::Point::cuda_device_lost, 0, &fatal_code)) {
+        const int code = fatal_code != 0 ? static_cast<int>(fatal_code) : 719;
+        throw DeviceError(code, fault::kind_of(fault::Point::cuda_device_lost) == fault::Kind::Fatal,
+                          "fault: cuda_device_lost");
+    }
+    if (fault::should_fail(fault::Point::cuda_watchdog_timeout, 0, &fatal_code)) {
+        const int code = fatal_code != 0 ? static_cast<int>(fatal_code) : 702;
+        throw DeviceError(
+            code, fault::kind_of(fault::Point::cuda_watchdog_timeout) == fault::Kind::Fatal,
+            "fault: cuda_watchdog_timeout");
+    }
 
     handle_control_cmds();
     if (!defer_admit_after_preempt_ || active_.empty()) {

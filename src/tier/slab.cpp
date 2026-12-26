@@ -1,5 +1,6 @@
 #include "tier/slab.h"
 
+#include "core/fault.h"
 #include "core/math.h"
 #include "tier/prefix.h"
 
@@ -89,6 +90,7 @@ SlabEvicted Slab::erase_at(std::size_t index, bool superseded) {
 std::optional<SlabAllocation> Slab::alloc(Entry& entry, std::size_t payload_bytes,
                                           std::vector<SlabEvicted>* evicted_out,
                                           uint64_t protected_id, bool restorable) {
+    if (fault::should_fail(fault::Point::host_pin_oom, payload_bytes)) return std::nullopt;
     const std::size_t need_bytes = align_size(payload_bytes);
     if (!can_fit_around_immobile(need_bytes, protected_id)) return std::nullopt;
 

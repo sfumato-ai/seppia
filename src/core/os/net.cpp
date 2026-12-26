@@ -1,5 +1,7 @@
 #include "core/os.h"
 
+#include "core/fault.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -265,6 +267,7 @@ int64_t send_nonblock(SocketHandle fd, std::span<const std::byte> src, bool& wou
     would_block = false;
     if (fd == k_invalid_socket) return -1;
     if (src.empty()) return 0;
+    if (fault::should_fail(fault::Point::http_midstream_rst, src.size())) return -1;
 #ifdef _WIN32
     const int chunk = static_cast<int>(
         std::min<std::size_t>(src.size(), static_cast<std::size_t>(std::numeric_limits<int>::max())));

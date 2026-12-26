@@ -50,6 +50,7 @@ struct LoopHostOps {
     std::function<bool(uint64_t store_id, std::span<const int32_t> page_ids,
                        std::optional<models::SlotRef> state_slot, CancelToken cancel)>
         restore_pages;
+    std::function<void(uint64_t tick_id)> on_tick_end;
 };
 
 inline constexpr int k_idle_vmm_reclaim_disabled = -1;
@@ -65,6 +66,7 @@ struct LoopConfig {
     int idle_vmm_reclaim_ms = 60000;
     std::size_t vram_floor_bytes = 0;
     bool use_multi_slot_spec = true;
+    bool sync_bg_park = false;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
     draft::SpecGateConfig spec_policy{};
     gpu::KvFormatFootprint kv_layout{};
@@ -501,6 +503,7 @@ class Loop {
     bool idle_reclaim_blocked_ = false;
     bool defer_admit_after_preempt_ = false;
     uint64_t tick_progress_events_ = 0;
+    uint64_t tick_counter_ = 0;
     uint64_t zero_progress_streak_ = 0;
     double measured_prefill_tok_s_ = 0.0;
     double decode_credit_ms_ = 0.0;

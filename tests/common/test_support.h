@@ -193,6 +193,49 @@ inline std::string perf_engine_note_reason(const char* key) {
     return (it == st.notes.end() || !it->second.persist) ? std::string{} : it->second.reason;
 }
 
+inline std::string escape_json_str(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (const char ch : s) {
+        if (ch == '\\' || ch == '"') {
+            out.push_back('\\');
+            out.push_back(ch);
+        } else if (ch == '\n') {
+            out += "\\n";
+        } else if (ch == '\r') {
+            out += "\\r";
+        } else if (ch == '\t') {
+            out += "\\t";
+        } else {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+inline void emit_matrix_ledger(std::string_view test_name, std::string_view axis,
+                               std::string_view item, std::string_view cell,
+                               bool is_positive, std::string_view proof_kind,
+                               int assertions_passed = 1) {
+    const std::string dir = os::env_var("SEPPIA_MATRIX_LEDGER_DIR");
+    if (dir.empty()) return;
+    static std::mutex ledger_mu;
+    std::lock_guard lock(ledger_mu);
+    std::error_code ec;
+    const std::filesystem::path root = os::path_from_utf8(dir);
+    std::filesystem::create_directories(root, ec);
+    const std::string fname =
+        std::string(test_name) + "." + std::to_string(os::process_id()) + ".jsonl";
+    std::ofstream out(root / fname, std::ios::binary | std::ios::app);
+    if (!out.good()) return;
+    out << "{\"assertions_passed\":" << (assertions_passed < 1 ? 1 : assertions_passed)
+        << ",\"axis\":\"" << escape_json_str(axis) << "\",\"cell\":\"" << escape_json_str(cell)
+        << "\",\"item\":\"" << escape_json_str(item) << "\",\"mode\":\""
+        << (is_positive ? "positive" : "negative") << "\",\""
+        << (is_positive ? "oracle_kind" : "rejection_kind") << "\":\""
+        << escape_json_str(proof_kind) << "\"}\n";
+}
+
 template <class Fn>
 int run(const char* suite_name, Fn&& fn) {
     try {

@@ -1,6 +1,7 @@
 #include "engine/loop.h"
 
 #include "core/admission.h"
+#include "core/fault.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
@@ -124,6 +125,9 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
     auto transfer = [&](auto&& submit) {
         bool ok = false;
         try {
+            if (fault::should_fail(fault::Point::dma_stream_throw)) {
+                throw std::runtime_error("fault: dma_stream_throw");
+            }
             ok = submit();
         } catch (const admission::Exhausted& e) {
             perf::state().note("tier_park_pressure", e.what());

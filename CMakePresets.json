@@ -81,7 +81,8 @@
       "displayName": "Release build (sm_86, sm_89, sm_120, CLI only)",
       "binaryDir": "${sourceDir}/build/release",
       "cacheVariables": {
-        "SEPPIA_BUILD_TESTS": "OFF"
+        "SEPPIA_BUILD_TESTS": "OFF",
+        "SEPPIA_ENABLE_FAULT_INJECTION": "OFF"
       }
     },
     {

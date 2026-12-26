@@ -6,6 +6,7 @@ option(SEPPIA_ENABLE_CUDA "Build CUDA backend, kernels, and GPU tests" ON)
 option(SEPPIA_BUILD_TESTS "Build Seppia test targets" ON)
 option(SEPPIA_BUILD_CLI "Build Seppia CLI binary" ON)
 option(SEPPIA_STATIC_CRT "Link Windows standalone CLI with static MSVC CRT (/MT) and static cudart (disables COMPONENT sdk)" OFF)
+option(SEPPIA_ENABLE_FAULT_INJECTION "Enable internal test/chaos fault injection hooks" ${SEPPIA_BUILD_TESTS})
 option(SEPPIA_WARNINGS_AS_ERRORS "Treat compiler warnings as errors on Seppia targets" OFF)
 
 if(SEPPIA_STATIC_CRT)
@@ -226,6 +227,7 @@ seppia_static_library(seppia_core_host
   src/core/capacity_host.cpp
   src/core/checkpoint.cpp
   src/core/dma_batch_host.cpp
+  src/core/fault.cpp
   src/core/gguf.cpp
   src/core/layout.cpp
   src/core/load_plan.cpp
@@ -248,6 +250,9 @@ seppia_static_library(seppia_core_host
   src/core/url.cpp
 )
 seppia_link(seppia_core_host PUBLIC Threads::Threads)
+target_compile_definitions(seppia_core_host PUBLIC
+  SEPPIA_ENABLE_FAULT_INJECTION=$<BOOL:${SEPPIA_ENABLE_FAULT_INJECTION}>
+)
 seppia_link(seppia_core_host PRIVATE spdlog::spdlog $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>)
 if(UNIX AND NOT APPLE)
   seppia_link(seppia_core_host PRIVATE ${CMAKE_DL_LIBS})

@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/checkpoint.h"
+#include "core/fault.h"
 #include "core/os.h"
 #include "lora/lora_internal.cuh"
 
@@ -895,6 +896,9 @@ std::unordered_map<std::string, const Linear*> build_linear_index(std::span<cons
 ParsedAdapter parse_adapter_file(std::size_t file_idx, const File& file,
                                  const std::unordered_map<std::string, const Linear*>& by_key,
                                  const KeyOps& policy) {
+    if (fault::should_fail(fault::Point::lora_load_oom)) {
+        throw std::bad_alloc();
+    }
     const std::filesystem::path resolved = resolve_adapter_path(file.path);
     if (checkpoint::is_gguf_file(resolved)) {
         return parse_gguf_file(file_idx, file, resolved, by_key, policy);
