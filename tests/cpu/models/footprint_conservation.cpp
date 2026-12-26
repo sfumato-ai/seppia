@@ -6,6 +6,7 @@
 #include "models/common/nvfp4_reorder.h"
 #include "models/common/registry.h"
 #include "models/inkling2/arch.h"
+#include "models/nemotronh/arch.h"
 #include "models/qwen4/ple.h"
 #include "plan_fixtures.h"
 #include "test_support.h"
@@ -550,14 +551,18 @@ constexpr PageCost expected_kv(ArchFamily family, kv::Format format) {
     const std::size_t heads = is_inkling ? 8u * 8u : is_dsa ? 1u : 2u;
     const std::size_t width = is_dsa ? 256u : 128u;
     const std::size_t pool = family == ArchFamily::qwen4 ? 4u * 128u : is_dsa ? 16u * 128u : 0u;
+    const std::size_t layers =
+        family == ArchFamily::nemotronh ? models::nemotronh::k_attention_layers : 1u;
     constexpr int tokens = 16;
     const std::size_t positions = static_cast<std::size_t>(tokens) * heads;
     switch (format) {
-        case bf16: return {tokens, positions * width * 4u + pool};
-        case fp8: return {tokens, positions * (2u * width + (is_inkling ? 0u : 8u)) + pool};
+        case bf16: return {tokens, layers * (positions * width * 4u + pool)};
+        case fp8:
+            return {tokens,
+                    layers * (positions * (2u * width + (is_inkling ? 0u : 8u)) + pool)};
         case int8: {
             const std::size_t group = is_inkling ? 128u : 32u;
-            return {16, positions * (2u * width + 4u * (width / group)) + pool};
+            return {16, layers * (positions * (2u * width + 4u * (width / group)) + pool)};
         }
         case k8v4:
         case int4:
@@ -765,6 +770,7 @@ void test_encoded_checkpoint_matrix() {
     for (const Family& fam : families()) {
         if (!fam.caps.has_runtime) continue;
         const FamilyFixtureSpec spec = fixture_for(fam.id);
+        if (spec.id == ArchFamily::unknown) continue;
         for (const auto& row : k_gguf_rows) {
             write_family_gguf(path, spec, row);
             const auto detected = detect_model(path);
@@ -1003,7 +1009,7 @@ void test_registry_caps_ssot() {
             SEPPIA_TEST_CHECK(has_runtime(fam.id));
         }
     }
-    SEPPIA_TEST_EQ(runtime_count, 6);
+    SEPPIA_TEST_EQ(runtime_count, 7);
     SEPPIA_TEST_CHECK(!has_runtime(ArchFamily::unknown));
     SEPPIA_TEST_CHECK(!has_runtime(ArchFamily::llama));
     SEPPIA_TEST_CHECK(!has_runtime(ArchFamily::qwen3));
@@ -1110,6 +1116,7 @@ void test_all_families_safetensors_and_gguf_conservation() {
     for (const Family& fam : families()) {
         if (!fam.caps.has_runtime) continue;
         const FamilyFixtureSpec spec = fixture_for(fam.id);
+        if (spec.id == ArchFamily::unknown) continue;
         SEPPIA_TEST_EQ(spec.id, fam.id);
 
         const fs::path st_dir = tmp.child(std::string(fam.name) + "_st");
@@ -2198,6 +2205,47 @@ void test_safetensors_cpu_miss_footprint_matrix() {
     SEPPIA_TEST_CHECK(!fp_exl3_bad.supports_cpu_miss_compute);
 }
 
+void test_nemotronh_synthetic_conservation() {
+    const Family* owner = find_family(ArchFamily::nemotronh);
+    SEPPIA_TEST_CHECK(owner != nullptr && owner->probe_footprint != nullptr);
+    const DetectedModel detected{
+        .family = ArchFamily::nemotronh,
+        .arch_name = "nemotronh",
+        .config = owner->default_config(),
+    };
+    constexpr std::array<kv::Format, 3> formats{kv::Format::bf16, kv::Format::int8,
+                                                kv::Format::fp8};
+    std::size_t cases = 0;
+    for (const auto& dev : matrix_devices()) {
+        for (const bool has_drafter : {false, true}) {
+            FootprintProbeInput in{};
+            in.config = detected.config;
+            in.facts = dev.facts;
+            in.profile = gpu::pick(dev.facts, gpu::Preset::auto_pick, {}, detected.config);
+            in.profile.drafter = has_drafter ? draft::Kind::dflash2 : draft::Kind::none;
+            in.has_drafter = has_drafter;
+            in.use_pruned_unembed = false;
+            for (const kv::Format fmt : formats) {
+                in.profile.precision.kv = fmt;
+                const gpu::ModelFootprint fp = probe_footprint(detected, in);
+                Coverage counts{};
+                check_budgets(fp, dev, fixed_request(fmt),
+                              expected_kv(ArchFamily::nemotronh, fmt), counts);
+                SEPPIA_TEST_EQ(counts.resident, k_host_gib.size());
+                ++cases;
+            }
+            const auto host = test_fixtures::make_host(32, 30, dev.is_wddm, 29);
+            const auto fp = probe_footprint(detected, in);
+            const auto unsupported = gpu::plan_memory(
+                std::span{&dev, 1u}, host, fp, fixed_request(kv::Format::seal2));
+            SEPPIA_TEST_CHECK(!unsupported.is_feasible);
+            SEPPIA_TEST_CHECK(unsupported.reject_reason.find("unsupported by model") !=
+                              std::string::npos);
+        }
+    }
+    SEPPIA_TEST_EQ(cases, matrix_devices().size() * 2u * formats.size());
+}
+
 }  // namespace
 
 int main() {
@@ -2222,5 +2270,6 @@ int main() {
         test_overlaid_weight_stream();
         test_tensor_conservation_zero_silent_drops();
         test_safetensors_cpu_miss_footprint_matrix();
+        test_nemotronh_synthetic_conservation();
     });
 }

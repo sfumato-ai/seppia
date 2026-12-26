@@ -363,6 +363,14 @@ seppia_static_library(seppia_model_deepseek_host
 target_link_libraries(seppia_model_deepseek_host PUBLIC seppia_core_host seppia_text)
 target_link_libraries(seppia_model_deepseek_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)
 
+seppia_static_library(seppia_model_nemotronh_host
+  src/models/nemotronh/load_host.cpp
+  src/models/nemotronh/probe.cpp
+  src/models/nemotronh/prompt.cpp
+)
+target_link_libraries(seppia_model_nemotronh_host PUBLIC seppia_core_host seppia_gpu_host seppia_weights seppia_text)
+target_link_libraries(seppia_model_nemotronh_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)
+
 seppia_static_library(seppia_model_nemochonk_host
   src/models/nemochonk/load_host.cpp
   src/models/nemochonk/names.cpp
@@ -381,7 +389,7 @@ seppia_static_library(seppia_model_muse_glimmer_host
 target_link_libraries(seppia_model_muse_glimmer_host PUBLIC seppia_core_host seppia_gpu_host seppia_weights seppia_text)
 target_link_libraries(seppia_model_muse_glimmer_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)
 
-set(SEPPIA_RUNTIME_FAMILIES inkling2 qwen4 qwen35 deepseek nemochonk muse_glimmer)
+set(SEPPIA_RUNTIME_FAMILIES inkling2 qwen4 qwen35 deepseek nemochonk muse_glimmer nemotronh)
 foreach(family IN LISTS SEPPIA_RUNTIME_FAMILIES)
   list(APPEND seppia_family_hosts seppia_model_${family}_host)
   list(APPEND seppia_family_runtimes seppia_model_${family})
@@ -543,6 +551,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/dense/dequant.cu
     src/kernels/dense/embed.cu
     src/kernels/dense/exl3_dense.cu
+    src/kernels/dense/mul1.cu
     src/kernels/dense/fp8_a16.cu
     src/kernels/dense/gates.cu
     src/kernels/dense/gemv.cu
@@ -861,6 +870,24 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_image
   )
   target_link_libraries(seppia_model_deepseek PRIVATE nlohmann_json::nlohmann_json)
+
+  seppia_static_library(seppia_model_nemotronh
+    src/models/nemotronh/nemotronh.cpp
+    src/models/nemotronh/load.cpp
+    src/models/nemotronh/window.cpp
+    src/models/nemotronh/state.cpp
+    src/models/nemotronh/park.cpp
+    src/models/nemotronh/spec.cpp
+    src/models/nemotronh/forward.cpp
+    src/models/nemotronh/kernels/mamba.cu
+  )
+  target_link_libraries(seppia_model_nemotronh PUBLIC
+    seppia_model_nemotronh_host
+    seppia_models_common
+    seppia_models_registry_host
+    seppia_lora
+    seppia_nn
+  )
 
   seppia_static_library(seppia_model_nemochonk
     src/models/nemochonk/batch.cpp
@@ -1198,6 +1225,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu models_muse_glimmer tests/cpu/models/muse_glimmer.cpp seppia_model_muse_glimmer_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host seppia_text nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_deepseek_probe tests/cpu/models/deepseek_probe.cpp seppia_model_deepseek_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host seppia_text seppia_image nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_deepseek_engram tests/cpu/models/deepseek_engram.cpp seppia_model_deepseek_host seppia_models_common_host seppia_text)
+  seppia_add_test(cpu models_nemotronh tests/cpu/models/nemotronh.cpp seppia_model_nemotronh_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_logprob_capture tests/cpu/models/logprob_capture.cpp seppia_models_common_host)
   if(SEPPIA_ENABLE_CUDA)
     seppia_add_test(l0 models_logprob_capture_gpu tests/l0/models_logprob_capture_gpu.cpp seppia_models_common seppia_gpu_cuda)
@@ -1488,6 +1516,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 core_dma_batch tests/l0/core_dma_batch.cpp seppia_core_cuda seppia_kernels_blas seppia_gpu_cuda)
     seppia_add_test(l0 core_stream_graph_lifecycle tests/l0/core_stream_graph_lifecycle.cpp seppia_models_common seppia_gpu_cuda)
     seppia_add_test(l0 models_expert_tier tests/l0/models_expert_tier.cpp seppia_models_common seppia_gpu_cuda)
+    seppia_add_test(l0 models_nemotronh_window tests/l0/models_nemotronh_window.cpp seppia_model_nemotronh seppia_gpu_cuda)
     seppia_add_test(l0 models_hybrid_qkv_prep tests/l0/models_hybrid_qkv_prep.cpp seppia_models_common seppia_gpu_cuda)
     seppia_add_test(l0 models_vision_streamer tests/l0/models_vision_streamer.cpp seppia_models_common seppia_kernels_blas seppia_gpu_cuda)
     seppia_add_test(l0 models_spill_moe tests/l0/models_spill_moe.cpp seppia_models_common seppia_nn seppia_gpu_cuda)
@@ -1576,6 +1605,8 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 kernels_deepseek_engram_vision tests/l0/kernels_deepseek_engram_vision.cpp seppia_model_deepseek seppia_kernels_moe seppia_gpu_cuda)
     seppia_add_test(l0 kernels_deepseek_dspark tests/l0/kernels_deepseek_dspark.cpp seppia_model_deepseek seppia_kernels_head seppia_gpu_cuda)
     seppia_add_test(l0 kernels_nemochonk_gdp tests/l0/kernels_nemochonk_gdp.cpp seppia_model_nemochonk seppia_kernels_attn seppia_kernels_head seppia_gpu_cuda)
+    seppia_add_test(l0 kernels_nemotronh_mamba tests/l0/kernels_nemotronh_mamba.cpp seppia_model_nemotronh)
+    seppia_add_test(l0 kernels_mul1 tests/l0/kernels_mul1.cpp seppia_kernels_dense seppia_kernels_moe seppia_gpu_cuda)
     seppia_add_test(l0 kernels_nemochonk_vision tests/l0/kernels_nemochonk_vision.cpp seppia_model_nemochonk seppia_gpu_cuda)
     seppia_add_test(l0 kernels_nemochonk_vit_fa tests/l0/kernels_nemochonk_vit_fa.cpp seppia_model_nemochonk seppia_gpu_cuda)
     seppia_add_test(l0 nemochonk_step_graph_and_mtp_rollback tests/l0/nemochonk_step_graph_and_mtp_rollback.cpp seppia_model_nemochonk seppia_gpu_cuda)
@@ -1671,6 +1702,8 @@ if(SEPPIA_BUILD_TESTS)
       qwen4_wide_seal
       kernels_gdn
       kernels_exl3
+      kernels_mul1
+      kernels_nemotronh_mamba
       PROPERTIES LABELS "l0;sanitizer_fast"
     )
 
@@ -1678,6 +1711,8 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l1 model_contract_deepseek tests/l1/model_contract_deepseek.cpp seppia_engine_cuda nlohmann_json::nlohmann_json)
     seppia_add_test(l1 model_contract_nemochonk tests/l1/model_contract_nemochonk.cpp seppia_engine_cuda nlohmann_json::nlohmann_json)
     seppia_add_test(l1 model_contract_muse_glimmer tests/l1/model_contract_muse_glimmer.cpp seppia_engine_cuda nlohmann_json::nlohmann_json)
+    seppia_add_test(l1 model_contract_nemotronh tests/l1/model_contract_nemotronh.cpp seppia_engine_cuda)
+    seppia_add_test(l1 model_spec_nemotronh tests/l1/model_spec_nemotronh.cpp seppia_engine_cuda)
     seppia_add_test(l1 model_layer tests/l1/model_layer.cpp seppia_engine_cuda)
     seppia_add_test(l1 model_reuse tests/l1/model_reuse.cpp seppia_engine_cuda)
     seppia_add_test(l1 model_decode_graph tests/l1/model_decode_graph.cpp seppia_engine_cuda)

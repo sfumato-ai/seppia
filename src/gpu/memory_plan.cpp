@@ -448,6 +448,7 @@ struct Inventory {
     std::size_t reserve_bytes = 0;
     std::size_t host_bytes = 0;
     std::size_t mapped_bytes = 0;
+    std::size_t window_bytes = 0;
     std::size_t disjoint_bytes = 0;
     std::size_t stage_bytes = 0;
     std::size_t pinned_stage_bytes = 0;
@@ -500,6 +501,15 @@ ExpertPlacement place_experts(const Snapshot& snapshot, std::span<const DeviceSn
     std::size_t available_pin_bytes = std::min(
         request.moe_host_bytes.value_or(std::numeric_limits<std::size_t>::max()),
         pin_headroom_bytes);
+    const std::size_t window_bytes =
+        backing == ExpertBacking::file_mmap ? footprint.expert_window_bytes : 0;
+    if (window_bytes > available_pin_bytes) {
+        placement.moe_host_budget_exceeded =
+            request.moe_host_bytes && window_bytes > *request.moe_host_bytes;
+        placement.host_pin_deficit_bytes = window_bytes - available_pin_bytes;
+        placement.is_valid = false;
+        return placement;
+    }
 
     if (backing == ExpertBacking::pinned_ram && placement.uses_tier) {
         std::size_t full_ram_need_bytes = 0;
@@ -632,6 +642,9 @@ ExpertPlacement place_experts(const Snapshot& snapshot, std::span<const DeviceSn
         placement.cache_indices.push_back(idx);
         placement.cache_layers.push_back(
             {layer.layer, floor_slots, max_slots, integer_slot_weight(layer.slot_weight)});
+    }
+    if (window_bytes > 0 && !placement.cache_layers.empty()) {
+        fixed.window_bytes = window_bytes;
     }
     return placement;
 }
@@ -1023,6 +1036,7 @@ struct PlannerState {
         plan.has_spilled_experts = !placement.cache_layers.empty();
         plan.expert_backing = placement.backing;
         plan.expert_ram_bytes = inventory.host_bytes;
+        plan.expert_window_bytes = inventory.window_bytes;
         plan.runtime_pin_overhead_bytes = inventory.pinned_stage_bytes;
         plan.expert_mmap_bytes = inventory.mapped_bytes;
         plan.expert_disjoint_host_bytes = inventory.disjoint_bytes;
@@ -1046,7 +1060,7 @@ struct PlannerState {
             {effective_aux_pin_bytes(),
              policy.is_embed_host ? footprint.embed_host_bytes(host.page_bytes) : 0,
              draft ? align_pin_bytes(draft->pinned_host_bytes) : 0, inventory.host_bytes,
-             inventory.pinned_stage_bytes});
+             inventory.pinned_stage_bytes, inventory.window_bytes});
         const std::size_t ple_host_aligned_bytes = align_pin_bytes(plan.ple_host_ram_bytes);
         const bool is_ple_pinned = policy.ple_io == PleIoPreference::ram;
         const std::size_t load_pin_bytes = add(pinned_aux_bytes, is_ple_pinned ? ple_host_aligned_bytes : 0);
@@ -1952,6 +1966,31 @@ struct PlannerState {
                     explore_placement(layout, tier_order, use_peers, promoted);
                     if (promoted == 0 || layout.cache_layers.empty()) break;
                 }
+                if (mode == SpillMode::gpu && footprint.expert_window_bytes > 0) {
+                    for (std::size_t promoted = 0; promoted < footprint.moe_layers.size();
+                         ++promoted) {
+                        const ExpertPlacement layout =
+                            place_experts(observed, devices, host, footprint, request, mode,
+                                          ExpertBacking::file_mmap, use_peers, promoted);
+                        if (!layout.is_valid) {
+                            if (layout.moe_host_budget_exceeded) moe_host_budget_exceeded = true;
+                            if (layout.host_pin_deficit_bytes > 0) {
+                                host_pin_deficit_bytes =
+                                    host_pin_deficit_bytes == 0
+                                        ? layout.host_pin_deficit_bytes
+                                        : std::min(host_pin_deficit_bytes,
+                                                   layout.host_pin_deficit_bytes);
+                            }
+                            if (layout.moe_host_budget_exceeded ||
+                                layout.host_pin_deficit_bytes > 0) {
+                                break;
+                            }
+                            continue;
+                        }
+                        explore_placement(layout, tier_order + 1, use_peers, promoted);
+                        if (promoted == 0 || layout.cache_layers.empty()) break;
+                    }
+                }
                 if (mode == SpillMode::hybrid && footprint.supports_mmap_experts) {
                     explore_placement(
                         place_experts(observed, devices, host, footprint, request, mode,
@@ -2227,6 +2266,7 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
         json["elastic_layers"] = elastic_layers;
         json["expert_ram_bytes"] = plan.expert_ram_bytes;
         json["expert_mmap_bytes"] = plan.expert_mmap_bytes;
+        if (plan.expert_window_bytes) json["expert_window_bytes"] = plan.expert_window_bytes;
         json["expert_disjoint_host_bytes"] = plan.expert_disjoint_host_bytes;
         json["expert_backing"] = name_of(plan.expert_backing);
         json["lm_head_q6"] = plan.lm_head_q6;
@@ -2339,6 +2379,9 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
         out += "\n";
     }
     out += "  host_ram: expert_pinned=" + format_gib(plan.expert_ram_bytes) + " GiB";
+    if (plan.expert_window_bytes) {
+        out += ", expert_window=" + format_gib(plan.expert_window_bytes) + " GiB";
+    }
     if (plan.expert_mmap_bytes > 0) {
         out += ", expert_mmap=" + format_gib(plan.expert_mmap_bytes) +
                " GiB (disjoint_off_gpu=" + format_gib(plan.expert_disjoint_host_bytes) + " GiB)";

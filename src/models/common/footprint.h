@@ -775,7 +775,7 @@ inline gpu::DrafterLayout probe_external_drafter_footprint(
     const std::filesystem::path& drafter_path, const gpu::Profile& profile,
     int target_vocab = 0,
     dflash2::ShortlistMode mode = dflash2::ShortlistMode::compact_q4, int vocab_override = 0,
-    SidecarDrafter sidecar_drafter = nullptr) {
+    SidecarDrafter sidecar_drafter = nullptr, bool host_codebooks = false) {
     SEPPIA_CHECK(!drafter_path.empty(), "missing external drafter path");
     const auto format = profile.precision.draft.value_or(
         profile.precision.dense == weights::DenseFormat::bf16 ? weights::DenseFormat::bf16
@@ -784,7 +784,8 @@ inline gpu::DrafterLayout probe_external_drafter_footprint(
     if (dflash2::is_dflash2_checkpoint(drafter_path)) {
         const auto cfg = dflash2::load_config(drafter_path);
         const auto sizes = dflash2::estimate_dflash2_runtime_footprint(
-            cfg, format, mode, vocab_override, target_vocab, profile.ctx.tokens);
+            cfg, format, mode, vocab_override, target_vocab, profile.ctx.tokens,
+            dflash2::k_min_full_ring_tokens, host_codebooks);
         layout.storage = {sizes.bytes, vram::sat_add(sizes.bytes, sizes.headroom_bytes)};
         layout.neural_slot_bytes = sizes.neural_slot_bytes;
         layout.max_neural_slots = sizes.max_neural_slots;
@@ -893,7 +894,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
         if (in.has_drafter && in.drafter_path.has_value() && !in.drafter_path->empty()) {
             fp.drafter = probe_external_drafter_footprint(
                 *in.drafter_path, profile, cfg.vocab_size, dflash2::ShortlistMode::compact_q4,
-                in.drafter_vocab_override, schema.sidecar_drafter);
+                in.drafter_vocab_override, schema.sidecar_drafter, in.host_draft_codebooks);
         }
         fp.drafter.unembed.rows = cfg.vocab_size;
         fp.drafter.unembed.cols = cfg.hidden;
@@ -1044,7 +1045,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
         if (in.drafter_path && !in.drafter_path->empty()) {
             fp.drafter = probe_external_drafter_footprint(
                 *in.drafter_path, profile, cfg.vocab_size, mode, in.drafter_vocab_override,
-                schema.sidecar_drafter);
+                schema.sidecar_drafter, in.host_draft_codebooks);
         } else if (profile.drafter != draft::Kind::none && profile.drafter != draft::Kind::suffix &&
                    profile.drafter != draft::Kind::dflash2) {
             fp.drafter.storage = gpu::WorkingSet{drafter.used_bytes()};

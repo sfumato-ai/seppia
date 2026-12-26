@@ -34,7 +34,7 @@ struct TextPart {
 
 class Tokenizer {
   public:
-    enum class SplitRule : uint8_t { gpt4_o200k, qwen2, cjk_numeric_v1, tekken_v15 };
+    enum class SplitRule : uint8_t { gpt4_o200k, qwen2, cjk_numeric_v1, tekken_v15, case_single_digit };
     static Tokenizer load(const std::filesystem::path& model_path);
     static Tokenizer from_json(std::string_view tokenizer_json);
     static Tokenizer from_tekken(std::string_view tekken_json);

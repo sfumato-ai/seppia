@@ -107,6 +107,10 @@ class SuffixHybridMixin : public Base {
         return inner_.context_tokens();
     }
 
+    std::vector<int32_t> checkpoint_metadata() const override {
+        return inner_.checkpoint_metadata();
+    }
+
     bool can_adopt_checkpoint(std::span<const int32_t> ctx_tokens) const noexcept override {
         return inner_.can_adopt_checkpoint(ctx_tokens);
     }

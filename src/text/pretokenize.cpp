@@ -395,7 +395,7 @@ std::size_t emit_rtl_digits(const char* data, std::size_t len, std::size_t pos,
     return cur;
 }
 
-template <bool k_contractions, bool k_rtl_digits>
+template <bool k_contractions, bool k_rtl_digits, int k_digits = 3>
 void scan_case_aware_rule(std::string_view text, PieceBatch& out) {
     const char* data = text.data();
     const std::size_t len = text.size();
@@ -444,7 +444,7 @@ void scan_case_aware_rule(std::string_view text, PieceBatch& out) {
                 pos = emit_rtl_digits(data, len, pos, cp0.len, out);
             } else {
                 std::size_t end = after0;
-                for (int k = 1; k < 3 && end < len; ++k) {
+                for (int k = 1; k < k_digits && end < len; ++k) {
                     const DecodedCp cp = next_cp(data, len, end);
                     if ((cp.cls & k_cls_n) == 0u) break;
                     end += cp.len;
@@ -669,6 +669,9 @@ void scan_pieces(std::string_view text, Tokenizer::SplitRule rule, PieceCallback
         case Tokenizer::SplitRule::tekken_v15:
             scan_case_aware_rule<false, true>(text, batch);
             break;
+        case Tokenizer::SplitRule::case_single_digit:
+            scan_case_aware_rule<false, false, 1>(text, batch);
+            break;
         case Tokenizer::SplitRule::cjk_numeric_v1:
             scan_cjk_numeric_rule(text, batch);
             break;
@@ -729,6 +732,7 @@ void split_ordinary_chunks(std::string_view seg, std::size_t base_offset, std::s
         case Tokenizer::SplitRule::qwen2:
         case Tokenizer::SplitRule::cjk_numeric_v1:
         case Tokenizer::SplitRule::tekken_v15:
+        case Tokenizer::SplitRule::case_single_digit:
             break;
         default:
             out.push_back(WorkChunk{base_offset, base_offset + seg.size(), seg_index});

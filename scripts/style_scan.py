@@ -112,7 +112,7 @@ ALLOWED_MODEL_SUBDIRS: frozenset[str] = frozenset({"kernels", "mtp", "dspark"})
 SLOP_FILENAME_RE = re.compile(r"_(?:helpers?|utils?|misc)\.(?:h|hpp|cuh|cpp|cc|cu|c)$", re.IGNORECASE)
 COMMON_STUTTER_RE = re.compile(r"_common\.[^.]+$", re.IGNORECASE)
 SHARED_FAMILY_STEM_RE = re.compile(
-    r"^(?:qwen|nemochonk|deepseek|inkling|llama|mistral|minimax|dspark|(?:muse|gemma)(?:[^a-z]|$))",
+    r"^(?:qwen|nemochonk|nemotronh|deepseek|inkling|llama|mistral|minimax|dspark|(?:muse|gemma)(?:[^a-z]|$))",
     re.IGNORECASE,
 )
 SHARED_FAMILY_DIRS: tuple[str, ...] = (

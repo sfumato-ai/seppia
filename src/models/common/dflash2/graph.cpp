@@ -4,6 +4,7 @@
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "kernels/dense/dense.h"
+#include "kernels/dense/mul1.h"
 #include "kernels/norm/norm.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -149,6 +150,18 @@ bool can_linear_forward_bg(const nn::Linear& lin, int rows) noexcept {
     return kernels::supports_int4_gemv(lin.w, rows) || can_fp8_a16_forward(lin, rows);
 }
 
+bool large_bf16_projection(const nn::Linear& lin) noexcept {
+    const std::size_t bf16_bytes = static_cast<std::size_t>(lin.out_features()) *
+                                   static_cast<std::size_t>(lin.in_features()) *
+                                   sizeof(uint16_t);
+    return bf16_bytes > (std::size_t{16} << 20);
+}
+
+bool needs_stripped_int8_linear(const nn::Linear& lin) noexcept {
+    return !lin.has_bias() && lin.w.format == weights::DenseFormat::int8 &&
+           large_bf16_projection(lin);
+}
+
 void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
                     nn::Tensor<__nv_bfloat16> y) {
     if (!lin.has_bias() &&
@@ -263,15 +276,11 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
         stripped_dequant_linear_forward(lin, c, x, y);
         return;
     }
-    if (!lin.has_bias() &&
-        (lin.w.format == weights::DenseFormat::int8 || lin.w.format == weights::DenseFormat::fp8)) {
-        const std::size_t bf16_bytes = static_cast<std::size_t>(lin.out_features()) *
-                                       static_cast<std::size_t>(lin.in_features()) *
-                                       sizeof(uint16_t);
-        if (bf16_bytes > (std::size_t{16} << 20)) {
-            stripped_dequant_linear_forward(lin, c, x, y);
-            return;
-        }
+    if (needs_stripped_int8_linear(lin) ||
+        (!lin.has_bias() && lin.w.format == weights::DenseFormat::fp8 &&
+         large_bf16_projection(lin))) {
+        stripped_dequant_linear_forward(lin, c, x, y);
+        return;
     }
     lin.forward(c, x, y);
 }
@@ -431,7 +440,8 @@ void mlp_run(const nn::Mlp& mlp, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
         }
     }
     const bool fast_fc1 = !mlp.is_split_gate() && mlp.act == nn::Activation::swiglu &&
-                          (kernels::supports_int4_gemv(mlp.fc1.w, x.rows) ||
+                          (needs_stripped_int8_linear(mlp.fc1) ||
+                           kernels::supports_int4_gemv(mlp.fc1.w, x.rows) ||
                            seppia::kernels::dense::supports_gemv(mlp.fc1.w, x.rows) ||
                            is_compact_quant_linear(mlp.fc1));
     if (fast_fc1) {
@@ -687,16 +697,32 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                 auto logits = c.alloc<float>(strip_max, pruned_hw.rows);
                 auto stage_vals = c.alloc<float>(strip_max, k_topk_chunks * top_k);
                 auto stage_ids = c.alloc<int32_t>(strip_max, k_topk_chunks * top_k);
-                if (seppia::kernels::dense::exl3_supports_gemv(pruned_hw, strip_max)) {
-                    auto exl3_ws = c.alloc_ws(
-                        seppia::kernels::dense::exl3_gemv_scratch_bytes(strip_max, pruned_hw, sms));
+                const bool is_mul1 =
+                    hw.exl3_codebook == static_cast<uint8_t>(weights::Exl3Codebook::mul1);
+                if (is_mul1 || seppia::kernels::dense::exl3_supports_gemv(pruned_hw, strip_max)) {
+                    const auto ws_bytes = is_mul1
+                        ? strip_max * hidden_u * sizeof(uint16_t)
+                        : seppia::kernels::dense::exl3_gemv_scratch_bytes(strip_max, pruned_hw, sms);
+                    const auto ws = c.alloc_ws(ws_bytes);
                     if (!c.is_measuring()) {
                         for (int m_off = 0; m_off < num_pred; m_off += strip_max) {
                             const int chunk = std::min(strip_max, num_pred - m_off);
-                            seppia::kernels::dense::exl3_gemv(
-                                pred_hidden.data + static_cast<std::size_t>(m_off) * hidden_u,
-                                chunk, pruned_hw, logits.data, nullptr, exl3_ws.data, exl3_ws.bytes,
-                                v.lm_head.facts->sms, c.stream);
+                            const auto* x = pred_hidden.data + static_cast<std::size_t>(m_off) * hidden_u;
+                            if (is_mul1) {
+                                SEPPIA_CHECK(hw.exl3_bits == 8 && hw.exl3_flags == 0 && !hw.strip_map,
+                                             "dflash2: expected an unstripped 8-bit mul1 head");
+                                const seppia::kernels::mul1::Matrix head{
+                                    static_cast<const uint32_t*>(hw.data),
+                                    static_cast<const uint16_t*>(hw.scales),
+                                    static_cast<const uint16_t*>(hw.zeros), hw.cols, hw.rows, 64};
+                                seppia::kernels::mul1::project(
+                                    head, x, chunk, {}, static_cast<uint16_t*>(ws.data),
+                                    logits.data, nullptr, 0, c.stream);
+                            } else {
+                                seppia::kernels::dense::exl3_gemv(
+                                    x, chunk, pruned_hw, logits.data, nullptr, ws.data,
+                                    ws.bytes, sms, c.stream);
+                            }
                             kernels::topk_candidates(
                                 logits.data, chunk, v.valid_vocab, logits.cols, top_k,
                                 cfg.output_multiplier, pre_cap, stage_vals.data, stage_ids.data,

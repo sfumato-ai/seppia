@@ -39,6 +39,9 @@ constexpr std::string_view k_o200k_split_pattern =
     "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     "|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
+constexpr std::string_view k_case_single_digit_pattern =
+    R"re([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)re";
+
 constexpr std::string_view k_contraction_split_pattern =
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)"
     "|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*"
@@ -837,6 +840,8 @@ PipelineSpec validate_pipeline(const Json& root, const Json& model) {
         const std::string regex = split["pattern"].value("Regex", std::string{});
         if (regex == k_contraction_split_pattern) {
             rule = Tokenizer::SplitRule::qwen2;
+        } else if (regex == k_case_single_digit_pattern) {
+            rule = Tokenizer::SplitRule::case_single_digit;
         } else {
             require(regex == k_o200k_split_pattern, "pre_tokenizer.Split");
         }
@@ -2068,7 +2073,7 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
         }
         const auto index = static_cast<std::size_t>(t.id);
         if (present[index]) {
-            if (raw_tokens[index] != t.content) {
+            if (impl->added[index] || raw_tokens[index] != t.content) {
                 throw std::invalid_argument("tokenizer.json: added token overlaps the vocabulary");
             }
             in_vocab[index] = false;

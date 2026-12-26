@@ -43,6 +43,7 @@ One of the fastest LLM inference engines in the world — bare-metal C++20 &amp;
 - [NemoChonk-Nano-95B-A7B](#nemochonk-nano-95b-a7b)
 - [Muse-Glimmer-1.5-30B](#muse-glimmer-15-30b)
 - [Inkling-2-Mini](#inkling-2-mini)
+- [Nemotron-Labs Cascade 3 30B-A3B](docs/NEMOTRONH.md) (experimental single-GPU EXL3 with expert spill and DFlash2)
 
 ## Benchmarks
 All tables use SHA-256-sealed [`truetok`](https://github.com/chenwainuo/truetok) `eval --tier core` receipts against `seppia serve`. `Quality` is the 5-suite mean pass rate, `Solo tok/s` is the 4-suite streaming decode mean, `Prefill tok/s` and `Cache TTFT` are RULER long-context metrics, and `C=4` / `C=8` are multi-thread aggregate throughput. `seppia bench` is our separate built-in offline throughput harness without HTTP; use `truetok` for end-to-end serving comparisons.

@@ -51,6 +51,7 @@ enum class ArchFamily : uint8_t {
     deepseek,
     nemochonk,
     muse_glimmer,
+    nemotronh,
 };
 
 inline constexpr auto k_arch_family_names = std::to_array<std::pair<std::string_view, ArchFamily>>({
@@ -64,6 +65,7 @@ inline constexpr auto k_arch_family_names = std::to_array<std::pair<std::string_
     {"deepseek", ArchFamily::deepseek},
     {"nemochonk", ArchFamily::nemochonk},
     {"muse_glimmer", ArchFamily::muse_glimmer},
+    {"nemotronh", ArchFamily::nemotronh},
 });
 
 constexpr std::string_view name_of(ArchFamily family) noexcept {
@@ -335,6 +337,7 @@ class ModelRuntime {
     }
     virtual bool supports_logprobs() const noexcept { return false; }
     virtual bool supports_paged_solo_spec() const noexcept { return false; }
+    virtual bool supports_solo_sampling(const Sampling&) const noexcept { return true; }
 
     virtual SpecStats run_spec_decode(const float* first_logits_dev, int start_pos,
                                       int max_new_tokens, const Sampling& sampling,

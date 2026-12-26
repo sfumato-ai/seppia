@@ -1379,6 +1379,23 @@ void test_external_ring_cap() {
         SEPPIA_TEST_EQ(rf.neural_slot_bytes, (4u * 4096u + rows) * 4096u);
         SEPPIA_TEST_EQ(rf.max_neural_slots, k_max_batch_draft_slots);
     }
+    std::string mul1_json{k_mixed_ring_dflash2_json};
+    mul1_json.insert(mul1_json.rfind('}'),
+                     R"(,"quantization_config":{"quant_method":"exl3","codebook":"mul1"})");
+    const std::filesystem::path mul1_dir = tmp.child("mul1");
+    test::write_text_file(mul1_dir / "config.json", mul1_json);
+    profile.ctx.tokens = 0;
+    const auto mul1_vram =
+        models::probe_external_drafter_footprint(mul1_dir, profile, 0, ShortlistMode::compact_q4);
+    const auto mul1_host = models::probe_external_drafter_footprint(
+        mul1_dir, profile, 0, ShortlistMode::compact_q4, 0, nullptr, true);
+    const auto mul1_cfg = parse_config_json(mul1_json);
+    const std::size_t codebook = plan_codebook_layout(mul1_cfg.vocab_size, mul1_cfg.selector_rank,
+                                                      weights::DenseFormat::int8)
+                                     .total_bytes;
+    SEPPIA_TEST_EQ(mul1_vram.storage.minimum_bytes - mul1_host.storage.minimum_bytes, codebook);
+    SEPPIA_TEST_EQ(mul1_vram.storage.preferred_bytes - mul1_host.storage.preferred_bytes,
+                   codebook);
     SEPPIA_TEST_THROWS(models::probe_external_drafter_footprint({}, profile), std::runtime_error);
     SEPPIA_TEST_THROWS(models::probe_external_drafter_footprint(tmp.child("missing"), profile),
                        std::exception);
@@ -1476,6 +1493,32 @@ void test_mixed_rings_nope_and_vram_ssot() {
     const auto forced = draft::dflash2_formats(weights::DenseFormat::int8, true);
     SEPPIA_TEST_EQ(forced.size(), 1u);
     SEPPIA_TEST_EQ(estimate_dflash2_vram_bytes(cfg, forced.front(), 0, false), i8_b);
+
+    std::string mul1_json{k_mixed_ring_dflash2_json};
+    mul1_json.insert(mul1_json.rfind('}'),
+                     R"(,"quantization_config":{"quant_method":"exl3","codebook":"mul1"})");
+    const Config mul1_cfg = parse_config_json(mul1_json);
+    SEPPIA_TEST_CHECK(mul1_cfg.exl3_mul1_weights);
+    const auto mul1_int8_dev =
+        estimate_dflash2_vram_bytes(mul1_cfg, weights::DenseFormat::int8, 0, false);
+    const auto mul1_int8_host =
+        estimate_dflash2_vram_bytes(mul1_cfg, weights::DenseFormat::int8, 0, true);
+    SEPPIA_TEST_EQ(mul1_int8_dev - mul1_int8_host,
+                   plan_codebook_layout(mul1_cfg.vocab_size, mul1_cfg.selector_rank,
+                                        weights::DenseFormat::int8)
+                       .total_bytes);
+    SEPPIA_TEST_EQ(estimate_dflash2_vram_bytes(mul1_cfg, weights::DenseFormat::int4, 0, false),
+                   0u);
+    const auto mul1_runtime_dev = estimate_dflash2_runtime_footprint(
+        mul1_cfg, weights::DenseFormat::int8, ShortlistMode::full, 0, 0, 0,
+        k_min_full_ring_tokens, false);
+    const auto mul1_runtime_host = estimate_dflash2_runtime_footprint(
+        mul1_cfg, weights::DenseFormat::int8, ShortlistMode::full, 0, 0, 0,
+        k_min_full_ring_tokens, true);
+    SEPPIA_TEST_EQ(mul1_runtime_dev.bytes - mul1_runtime_host.bytes,
+                   plan_codebook_layout(mul1_cfg.vocab_size, mul1_cfg.selector_rank,
+                                        weights::DenseFormat::int8)
+                       .total_bytes);
 
     SEPPIA_TEST_THROWS(
         parse_config_json(R"({

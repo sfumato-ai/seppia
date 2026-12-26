@@ -52,6 +52,7 @@ struct FootprintProbeInput {
     std::optional<weights::Policy> weight_policy;
     std::optional<gpu::HostSnapshot> host;
     std::optional<std::size_t> vram_budget_bytes;
+    bool host_draft_codebooks = false;
 };
 
 struct VisionSource {
@@ -76,6 +77,7 @@ struct FamilyCaps {
     int max_verify_nodes = 16;
     int max_dflash2_cascade_passes = 1;
     BatchSpec batch{};
+    int expert_verify_chunk = 0;
 };
 
 static_assert(std::is_trivially_copyable_v<FamilyCaps>);
@@ -95,6 +97,7 @@ struct Family {
     FamilyCaps caps{};
     draft::Kind (*drafter_for_path)(const std::filesystem::path&) = nullptr;
     vision_host::Layout (*probe_vision)(const checkpoint::Bundle&, const FootprintProbeInput&) = nullptr;
+    void (*configure)(Options&) = nullptr;
 };
 
 static_assert(std::is_trivially_copyable_v<Family>);

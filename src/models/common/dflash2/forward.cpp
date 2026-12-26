@@ -996,28 +996,32 @@ void DFlash2::save_checkpoint(Stream stream) {
         cudaMemcpyAsync(checkpoint_buf_, kv_ring_base_, kv_ring_bytes_, cudaMemcpyDeviceToDevice, stream));
     checkpoint_length_ = length_;
     ckpt_shortlist_ = {active_tier_, obs_count_, win_pos_, miss_mask_, hot_cursor_, hot_ring_};
+    ckpt_ctx_meta_ = checkpoint_metadata();
+    has_checkpoint_ = true;
+}
 
+std::vector<int32_t> DFlash2::checkpoint_metadata() const {
     constexpr int32_t k_df2_meta_magic = 0x44463231;
     constexpr int32_t k_df2_meta_ver = 1;
     const int pruned_tiers = num_tiers_ > 1 ? (num_tiers_ - 1) : 0;
     const int hot_slots = exl3_strip_mode_ ? k_exl3_shortlist_hot_strips : k_shortlist_hot_slots;
-    ckpt_ctx_meta_.clear();
-    ckpt_ctx_meta_.reserve(static_cast<std::size_t>(7 + pruned_tiers * (2 + hot_slots)));
-    ckpt_ctx_meta_.push_back(k_df2_meta_magic);
-    ckpt_ctx_meta_.push_back(k_df2_meta_ver);
-    ckpt_ctx_meta_.push_back(checkpoint_length_);
-    ckpt_ctx_meta_.push_back(pruned_tiers);
-    ckpt_ctx_meta_.push_back(ckpt_shortlist_.active_tier);
-    ckpt_ctx_meta_.push_back(ckpt_shortlist_.obs_count);
-    ckpt_ctx_meta_.push_back(ckpt_shortlist_.win_pos);
+    std::vector<int32_t> out;
+    out.reserve(static_cast<std::size_t>(7 + pruned_tiers * (2 + hot_slots)));
+    out.push_back(k_df2_meta_magic);
+    out.push_back(k_df2_meta_ver);
+    out.push_back(length_);
+    out.push_back(pruned_tiers);
+    out.push_back(active_tier_);
+    out.push_back(obs_count_);
+    out.push_back(win_pos_);
     for (int t = 0; t < pruned_tiers; ++t) {
         const auto tu = static_cast<std::size_t>(t);
-        ckpt_ctx_meta_.push_back(static_cast<int32_t>(ckpt_shortlist_.miss_mask[tu]));
-        ckpt_ctx_meta_.push_back(ckpt_shortlist_.hot_cursor[tu]);
-        const auto& ring = ckpt_shortlist_.hot_ring[tu];
-        ckpt_ctx_meta_.insert(ckpt_ctx_meta_.end(), ring.begin(), ring.begin() + hot_slots);
+        out.push_back(static_cast<int32_t>(miss_mask_[tu]));
+        out.push_back(hot_cursor_[tu]);
+        const auto& ring = hot_ring_[tu];
+        out.insert(out.end(), ring.begin(), ring.begin() + hot_slots);
     }
-    has_checkpoint_ = true;
+    return out;
 }
 
 void DFlash2::restore_checkpoint(Stream stream) {
@@ -1060,7 +1064,7 @@ bool DFlash2::parse_checkpoint_meta(std::span<const int32_t> ctx_tokens, int& ou
         static_cast<std::size_t>(7 + expected_pruned * (2 + hot_slots));
     if (ctx_tokens.size() != expected_size) return false;
     if (ctx_tokens[0] != k_df2_meta_magic || ctx_tokens[1] != k_df2_meta_ver) return false;
-    const int ckpt_len = ctx_tokens[2];
+    const int ckpt_len = ctx_tokens[k_checkpoint_position];
     const int pruned = ctx_tokens[3];
     const int tier = ctx_tokens[4];
     const int obs = ctx_tokens[5];

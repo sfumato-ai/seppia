@@ -48,6 +48,7 @@ struct Table {
     Plane planes[k_max_planes]{};
     int plane_count = 0;
 
+    uint32_t* job_count() const noexcept { return ctl ? ctl + 2 : nullptr; }
     bool is_backed() const noexcept { return slots > 0 || fetch_scratch_slots > 0; }
     bool active() const noexcept {
         return is_backed() && (live_slots < experts || has_remapped || fetch_scratch_slots > 0);

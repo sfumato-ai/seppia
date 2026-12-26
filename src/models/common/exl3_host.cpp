@@ -3,6 +3,8 @@
 #include "core/check.h"
 
 #include <cstdint>
+#include <cstring>
+#include <stdexcept>
 #include <string>
 
 namespace seppia::model {
@@ -73,6 +75,28 @@ weights::Dense exl3_dense_layout(const checkpoint::Bundle& bundle, std::string_v
     out.exl3_codebook = static_cast<uint8_t>(cb);
     out.exl3_flags = weights::k_exl3_flag_strips;
     return out;
+}
+
+void check_mul1_multiplier(const checkpoint::TensorInfo& t) {
+    if (t.storage != weights::Storage::i32 || !t.shape.empty() || t.bytes != 4 || !t.data) {
+        throw std::invalid_argument("exl3: expected scalar I32 multiplier for " + t.name);
+    }
+    uint32_t mult = 0;
+    std::memcpy(&mult, t.data, sizeof(mult));
+    if (mult != 0x83dcd12du) {
+        throw std::invalid_argument("exl3: wrong mul1 multiplier for " + t.name);
+    }
+}
+
+int mul1_tile_words(const checkpoint::TensorInfo& t, int inputs, int outputs) {
+    if (inputs <= 0 || outputs <= 0 || inputs % 128 || outputs % 128 ||
+        t.storage != weights::Storage::i16 || t.shape.size() != 3 ||
+        t.shape[0] != inputs / 16 || t.shape[1] != outputs / 16 ||
+        (t.shape[2] != 56 && t.shape[2] != 64 && t.shape[2] != 80 && t.shape[2] != 128) ||
+        t.bytes != static_cast<std::size_t>(inputs / 16) * (outputs / 16) * t.shape[2] * 2) {
+        throw std::invalid_argument("exl3: invalid mul1 trellis " + t.name);
+    }
+    return static_cast<int>(t.shape[2] / 2);
 }
 
 }  // namespace seppia::model

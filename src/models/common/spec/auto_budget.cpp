@@ -41,7 +41,7 @@ std::string format_auto_spec_summary(const AutoSpecInput& in, const AutoSpecPlan
         in.drafter_kind == Kind::dflash2 ||
         (in.drafter_kind == Kind::hybrid && in.has_dflash2_checkpoint);
     if (is_dflash2) {
-        const bool tree = (in.checkpoint_block_size >= 8 && plan.max_verify_nodes >= 8);
+        const bool tree = in.allow_tree && in.checkpoint_block_size >= 8 && plan.max_verify_nodes >= 8;
         std::string out = tree ? "Tree-DFlash2 (" : "DFlash2 (";
         out.append(short_format_name(plan.drafter_format, false));
         out.append(" · T<=");

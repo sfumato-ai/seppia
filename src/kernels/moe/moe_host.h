@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/format_predicates.h"
+#include "kernels/common/route_work.h"
 #include "seppia/expert_types.h"
 #include "seppia/model_config.h"
 #include "seppia/weights.h"
@@ -48,27 +49,10 @@ struct Workspace {
     std::size_t counter_bytes = 0;
 };
 
-struct alignas(16) TileArgs {
-    int32_t expert = 0;
-    int32_t pair_begin = 0;
-    int32_t pairs = 0;
-    int32_t pad = 0;
-};
-static_assert(sizeof(TileArgs) == 16 && alignof(TileArgs) == 16);
+using routing::RouteWork;
+using routing::TileArgs;
 static_assert(std::is_trivially_copyable_v<LaunchConfig>);
 static_assert(std::is_trivially_copyable_v<Shape>);
-static_assert(std::is_trivially_copyable_v<TileArgs>);
-
-struct RouteWork {
-    int32_t* counts = nullptr;
-    int32_t* tiles_n = nullptr;
-    TileArgs* tiles = nullptr;
-    int32_t* pair_token = nullptr;
-    int32_t* pair_dst = nullptr;
-    int max_tiles = 0;
-    int tile_rows = 0;
-    Shape shape{};
-};
 
 struct LoraProj {
     const uint16_t* a = nullptr;

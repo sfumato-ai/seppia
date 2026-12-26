@@ -313,7 +313,29 @@ int main() {
         SEPPIA_TEST_THROWS(Tokenizer::from_gguf(bad_file), std::invalid_argument);
         SEPPIA_TEST_THROWS(ChatFormat::from_gguf(bad_file, chat_dialect()), std::invalid_argument);
 
+        constexpr std::string_view case_single_digit =
+            R"re([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)re";
+        const auto single = Tokenizer::from_json(build_synthetic_vocab(case_single_digit).hf_json);
+        SEPPIA_TEST_CHECK(single.split_rule() == Tokenizer::SplitRule::case_single_digit);
+        SEPPIA_TEST_EQ(single.encode("123", false).size(), std::size_t{3});
         const SyntheticVocab q4_sv = build_synthetic_vocab(k_qwen4_split_pattern);
+        auto overlap = Json::parse(q4_sv.hf_json);
+        auto& control = overlap["added_tokens"][0];
+        const auto symbol = control["content"].get<std::string>();
+        overlap["model"]["vocab"][symbol] = control["id"];
+        const auto shared = Tokenizer::from_json(overlap.dump());
+        SEPPIA_TEST_EQ(shared.encode(symbol, true).at(0), q4_sv.bos_id);
+        control["content"] = "<other>";
+        SEPPIA_TEST_THROWS(Tokenizer::from_json(overlap.dump()), std::invalid_argument);
+        control["content"] = symbol;
+        const auto original_id = control["id"];
+        control["id"] = -1;
+        SEPPIA_TEST_THROWS(Tokenizer::from_json(overlap.dump()), std::invalid_argument);
+        control["id"] = original_id;
+        auto duplicate = control;
+        overlap["added_tokens"].push_back(duplicate);
+        SEPPIA_TEST_THROWS(Tokenizer::from_json(overlap.dump()), std::invalid_argument);
+
         const Tokenizer q4_json_tok = Tokenizer::from_json(q4_sv.hf_json);
         const auto q4_gguf_path = tmp.child("qwen4_tok.gguf");
         {

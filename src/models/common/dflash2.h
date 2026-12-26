@@ -209,6 +209,7 @@ class DFlash2 final : public draft::Drafter {
     std::vector<ConstDeviceSpan> checkpoint_read_spans() const override;
     std::vector<DeviceSpan> checkpoint_write_spans() override;
     std::span<const int32_t> context_tokens() const noexcept override;
+    std::vector<int32_t> checkpoint_metadata() const override;
     bool can_adopt_checkpoint(std::span<const int32_t> ctx_tokens) const noexcept override;
     bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 

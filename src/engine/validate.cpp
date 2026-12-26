@@ -31,8 +31,15 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape)
 
     Options plan_opts = options;
     plan_opts.use_pruned_unembed = false;
-    if (enable_multi_shape && plan_opts.max_batch_slots < k_validate_batch_slots) {
-        plan_opts.max_batch_slots = k_validate_batch_slots;
+    if (enable_multi_shape) {
+        const auto detected = models::detect_model(options.model_path);
+        const auto* family = models::find_family(detected.family);
+        if (family && (family->caps.max_verify_nodes == 1 || family->caps.batch.max_slots == 1)) {
+            enable_multi_shape = false;
+        } else if (plan_opts.max_batch_slots < k_validate_batch_slots &&
+                   (!family || family->caps.batch.max_slots >= k_validate_batch_slots)) {
+            plan_opts.max_batch_slots = k_validate_batch_slots;
+        }
     }
     MemoryPlanResult selection = plan_engine_memory(plan_opts, false);
     if (!selection.plan.is_feasible && enable_multi_shape &&

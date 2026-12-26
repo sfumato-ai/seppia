@@ -1433,6 +1433,19 @@ void test_build_memory_map_host_unit() {
     SEPPIA_TEST_EQ(bare_mm.tiers[0].label, std::string("GPU 1"));
     SEPPIA_TEST_CHECK(bare_mm.segments.empty());
     SEPPIA_TEST_CHECK(bare_mm.layers.empty());
+
+    gpu::MemoryPlan window_plan{};
+    window_plan.expert_window_bytes = std::size_t{1} << 30;
+    LiveStats window_stats = bare;
+    const MemoryMap window_mm = engine::build_memory_map(engine::MemoryMapInput{
+        .stats = &window_stats,
+        .plan = &window_plan,
+        .device_index = 0,
+    });
+    const auto spill = std::ranges::find(window_mm.segments, std::string("moe_spill"),
+                                         &MemorySegment::kind);
+    SEPPIA_TEST_CHECK(spill != window_mm.segments.end());
+    SEPPIA_TEST_EQ(spill->used_bytes, window_plan.expert_window_bytes);
 }
 
 void test_serve_stats_live_elastic_vmm_tsan() {

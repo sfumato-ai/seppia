@@ -25,7 +25,7 @@ jobs:
   cpu-tests:
     name: CPU Tests (${{ matrix.os_label }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: ${{ matrix.os_label == 'windows-x86_64' && github.event.pull_request.head.repo.fork && 35 || 25 }}
     strategy:
       fail-fast: false
       matrix:

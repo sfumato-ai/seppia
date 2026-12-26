@@ -81,8 +81,16 @@ void test_registered_model_family_contracts() {
             SEPPIA_TEST_CHECK(cfg.head_dim > 0);
             SEPPIA_TEST_CHECK(cfg.kv_heads <= cfg.q_heads);
             SEPPIA_TEST_EQ(cfg.q_heads % cfg.kv_heads, 0);
-            SEPPIA_TEST_CHECK(fam.caps.max_verify_nodes >= 2 && fam.caps.max_verify_nodes <= 16);
-            SEPPIA_TEST_CHECK(fam.caps.supports_vision_resident);
+            if (fam.id == models::ArchFamily::nemotronh) {
+                SEPPIA_TEST_EQ(fam.caps.max_verify_nodes, 8);
+                SEPPIA_TEST_EQ(fam.caps.expert_verify_chunk, 4);
+                SEPPIA_TEST_EQ(fam.caps.batch.max_slots, 1);
+                SEPPIA_TEST_CHECK(!fam.caps.supports_vision_resident);
+                SEPPIA_TEST_CHECK(!cfg.has_vision && !cfg.has_mtp);
+            } else {
+                SEPPIA_TEST_CHECK(fam.caps.max_verify_nodes >= 2 && fam.caps.max_verify_nodes <= 16);
+                SEPPIA_TEST_CHECK(fam.caps.supports_vision_resident);
+            }
             if (cfg.has_mtp) SEPPIA_TEST_CHECK(cfg.max_mtp_depth >= 3);
             if (fam.id == models::ArchFamily::nemochonk) {
                 SEPPIA_TEST_EQ(cfg.max_mtp_depth, 6);

@@ -253,6 +253,7 @@ struct Config {
     int sliding_window = 0;
     bool use_sliding_window = false;
     bool is_causal = false;
+    bool exl3_mul1_weights = false;
     float rms_norm_eps = 1e-6f;
     float rope_theta = 10000.0f;
 
@@ -314,6 +315,14 @@ struct Config {
                                     std::span<RingOffsets> offsets = {}) const;
     void validate() const;
 };
+
+inline constexpr std::size_t k_checkpoint_position = 2;
+
+inline bool can_adopt_at(const draft::Drafter& drafter, std::span<const int32_t> meta,
+                         int position) noexcept {
+    return position >= 0 && meta.size() > k_checkpoint_position &&
+           meta[k_checkpoint_position] == position && drafter.can_adopt_checkpoint(meta);
+}
 
 inline void validate_shared_weights(const Config& cfg, const draft::SharedWeights& shared) {
     SEPPIA_CHECK(shared.embed.data != nullptr && shared.unembed.data != nullptr,
@@ -398,7 +407,8 @@ std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat 
 RuntimeFootprint estimate_dflash2_runtime_footprint(
     const Config& cfg, weights::DenseFormat weight_fmt,
     ShortlistMode mode = ShortlistMode::compact_q4, int vocab_override = 0, int target_vocab = 0,
-    int max_ctx_tokens = 0, int full_ring_cap = k_min_full_ring_tokens);
+    int max_ctx_tokens = 0, int full_ring_cap = k_min_full_ring_tokens,
+    bool host_codebooks = false);
 
 struct PlacementInput {
     std::filesystem::path drafter_path;

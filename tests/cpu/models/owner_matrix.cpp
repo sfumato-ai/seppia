@@ -49,6 +49,7 @@ constexpr auto k_runtimes = std::to_array<Runtime>({
     {Family::deepseek, "deepseek", Draft::dspark, false, false, true},
     {Family::nemochonk, "nemochonk", Draft::mtp, false, false, true},
     {Family::muse_glimmer, "muse_glimmer", Draft::none, true, false, true},
+    {Family::nemotronh, "nemotronh", Draft::none, false, false, true},
 });
 
 struct Encoding {
@@ -122,7 +123,8 @@ void check_registry() {
     for (const auto& row : k_runtimes) {
         const auto* family = models::find_family(row.family);
         SEPPIA_TEST_CHECK(family && family->name == row.name && family->caps.has_runtime);
-        SEPPIA_TEST_CHECK(family->default_config && family->probe_footprint && family->probe_vision);
+        SEPPIA_TEST_CHECK(family->default_config && family->probe_footprint);
+        if (row.family != Family::nemotronh) SEPPIA_TEST_CHECK(family->probe_vision);
         SEPPIA_TEST_EQ(family->caps.default_drafter, row.preferred);
         SEPPIA_TEST_EQ(family->caps.supports_ablation, row.ablation);
         SEPPIA_TEST_EQ(family->caps.supports_tier_parking, row.parking);
@@ -319,8 +321,10 @@ void check_profiles() {
             }
         }
     }
-    SEPPIA_TEST_EQ(hits + unsupported, 6u * 4u * 30u * 12u * 6u * 15u * 5u * 2u);
-    SEPPIA_TEST_EQ(unsupported, 6u * (15u + 29u * 2u) * 12u * 6u * 5u * 2u);
+    SEPPIA_TEST_EQ(hits + unsupported,
+                   static_cast<std::size_t>(k_runtimes.size()) * 4u * 30u * 12u * 6u * 15u * 5u * 2u);
+    SEPPIA_TEST_EQ(unsupported,
+                   static_cast<std::size_t>(k_runtimes.size()) * (15u + 29u * 2u) * 12u * 6u * 5u * 2u);
     std::printf("owner_matrix profile_hits=%zu profile_rejections=%zu\n", hits, unsupported);
 }
 

@@ -984,6 +984,15 @@ ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
     return ResolvedOptions{options, profile, policy};
 }
 
+ResolvedOptions resolve_model_options(const Options& options, const gpu::Facts& facts,
+                                      const models::DetectedModel& detected) {
+    const auto* family = models::find_family(detected.family);
+    if (!family || !family->configure) return resolve_options(options, facts, detected.config);
+    Options configured = options;
+    family->configure(configured);
+    return resolve_options(configured, facts, detected.config);
+}
+
 std::optional<std::filesystem::path> discover_drafter_path(const ResolvedOptions& resolved,
                                                            const models::DetectedModel& detected,
                                                            bool has_drafter, bool has_native_mtp) {
@@ -1046,6 +1055,7 @@ models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& r
         .drafter_vocab_override = options.drafter.vocab_override,
         .dense_repack = options.overrides.dense_repack,
         .weight_policy = resolved.weight_policy,
+        .host_draft_codebooks = options.drafter.host_codebooks.value_or(false),
     };
 }
 
@@ -1349,7 +1359,7 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     out.vmm_supported = hardware.vmm_supported;
     const ModelConfig& model = out.detected.config;
     ResolvedOptions& resolved = out.resolved;
-    resolved = resolve_options(options, out.facts, model);
+    resolved = resolve_model_options(options, out.facts, out.detected);
     draft::Settings& settings = resolved.options.drafter;
     settings.max_tokens_explicit =
         settings.max_tokens_explicit || settings.max_tokens != draft::Settings{}.max_tokens;
@@ -1399,7 +1409,7 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     };
     const bool declared = model.has_mtp || model.num_nextn_predict_layers > 0;
     const bool may_have_weights = declared || settings.weights_path || !probe.model_path.empty() ||
-                                  !probe.extra_weights.empty() || options.overrides.drafter;
+                                  !probe.extra_weights.empty() || resolved.options.overrides.drafter;
     out.footprint = measure(wants_drafter && may_have_weights);
     const bool known_source = !probe.model_path.empty() || settings.weights_path.has_value();
     const auto native = out.footprint.drafter.native;
@@ -1409,7 +1419,7 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
         choice = resolve_drafter(resolved, out.detected, settings, out.has_dflash2_path, available);
         if (known_source && !out.has_dflash2_path && choice.uses_native_loader(false)) {
             const auto* family = models::find_family(out.detected.family);
-            const auto requested = options.overrides.drafter.value_or(choice.kind);
+            const auto requested = resolved.options.overrides.drafter.value_or(choice.kind);
             if (native == draft::Kind::none ||
                 (requested != draft::Kind::hybrid && requested != native) ||
                 (choice.kind == draft::Kind::hybrid && !family->caps.supports_native_hybrid)) {
@@ -1440,8 +1450,8 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     const auto preferred = mtp ? DenseFormat::int4
                                : resolved.profile.precision.dense == DenseFormat::bf16
                                      ? DenseFormat::bf16 : DenseFormat::int8;
-    if (options.overrides.draft) {
-        settings.weight_format = *options.overrides.draft;
+    if (resolved.options.overrides.draft) {
+        settings.weight_format = *resolved.options.overrides.draft;
         settings.weight_format_explicit = true;
     } else if (!settings.weight_format_explicit) {
         settings.weight_format = preferred;
@@ -1453,6 +1463,9 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
         req.preferred_prefill_tokens = resolved.profile.prefill_chunk_tokens;
         const auto* family = models::find_family(out.detected.family);
         if (!family) throw std::invalid_argument("missing runtime geometry");
+        if (family->caps.expert_verify_chunk > 0) {
+            req.max_decode_m = std::min(req.max_decode_m, family->caps.expert_verify_chunk);
+        }
         const auto& batch = family->caps.batch;
         gpu::PoolLimitsInput lim_in{
             .max_slots = batch.max_slots,
@@ -1588,6 +1601,7 @@ draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved,
     in.max_tokens_explicit = settings.max_tokens_explicit;
     in.explicit_max_tokens = settings.max_tokens;
     in.off_reason = choice.off_reason;
+    in.allow_tree = settings.tree_mode != draft::TreeMode::off;
     return draft::solve_auto_spec_budget(in);
 }
 

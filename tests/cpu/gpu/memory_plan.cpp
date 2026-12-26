@@ -1079,6 +1079,35 @@ void test_moe_host_budget_matrix() {
     base_req.max_decode_m = 4;
     base_req.max_batch_slots = 4;
 
+    {
+        auto mapped = fp;
+        mapped.expert_window_bytes = 256 * 1600 * k_kib + 4096;
+        auto r = base_req;
+        r.spill_mode = SpillMode::gpu;
+        r.vram_budget_bytes = 12 * k_gib;
+        r.moe_host_bytes = mapped.expert_window_bytes;
+        const auto plan = gpu::plan_memory(devs, host, mapped, r);
+        assert_plan_conservation(plan, devs, mapped);
+        SEPPIA_TEST_EQ(plan.expert_backing, gpu::ExpertBacking::file_mmap);
+        SEPPIA_TEST_EQ(plan.expert_ram_bytes, 0u);
+        SEPPIA_TEST_EQ(plan.expert_window_bytes, mapped.expert_window_bytes);
+        SEPPIA_TEST_EQ(plan.resolved_spill_mode, SpillMode::gpu);
+        SEPPIA_TEST_CHECK(plan.expert_mmap_bytes > plan.expert_window_bytes);
+        SEPPIA_TEST_CHECK(plan.expert_disjoint_host_bytes > 0u);
+        const auto j = nlohmann::json::parse(gpu::format_plan(plan, true));
+        SEPPIA_TEST_EQ(j.at("expert_window_bytes").get<std::size_t>(), plan.expert_window_bytes);
+        SEPPIA_TEST_CHECK(!gpu::plan_memory(devs, host, fp, r).is_feasible);
+        r.moe_host_bytes = mapped.expert_window_bytes - 1;
+        SEPPIA_TEST_CHECK(!gpu::plan_memory(devs, host, mapped, r).is_feasible);
+        r.moe_host_bytes = 0;
+        SEPPIA_TEST_CHECK(!gpu::plan_memory(devs, host, mapped, r).is_feasible);
+        r.moe_host_bytes.reset();
+        const auto full = gpu::plan_memory(devs, host, mapped, r);
+        assert_plan_conservation(full, devs, mapped);
+        SEPPIA_TEST_EQ(full.expert_backing, gpu::ExpertBacking::pinned_ram);
+        SEPPIA_TEST_EQ(full.expert_window_bytes, 0u);
+    }
+
     for (std::size_t vram_gib : {std::size_t{10}, std::size_t{12}, std::size_t{16}, std::size_t{24}}) {
         gpu::PlanRequest auto_req = base_req;
         auto_req.vram_budget_bytes = vram_gib * k_gib;
@@ -2639,7 +2668,9 @@ void test_concurrent_planner_and_probe_tsan() {
                     det.family = families[fi];
                     det.config = cfgs[fi];
                     models::FootprintProbeInput pin{};
-                    pin.model_path = tmp.path();
+                    pin.model_path = families[fi] == models::ArchFamily::nemotronh
+                                         ? std::filesystem::path{}
+                                         : tmp.path();
                     pin.config = cfgs[fi];
                     pin.facts = dev.facts;
                     pin.profile = gpu::pick(dev.facts, gpu::Preset::auto_pick, {}, cfgs[fi]);

@@ -2669,6 +2669,7 @@ void test_planned_drafter_runtime_contract() {
     for (const auto& family : models::families()) {
         if (!family.caps.has_runtime) continue;
         SEPPIA_TEST_CHECK(family.default_config != nullptr);
+        const bool nc3 = family.id == models::ArchFamily::nemotronh;
         models::DetectedModel detected{};
         detected.family = family.id;
         detected.config = family.default_config();
@@ -2728,6 +2729,11 @@ void test_planned_drafter_runtime_contract() {
             SEPPIA_TEST_EQ(!missing.off_reason.empty(), kind != draft::Kind::none);
             for (const auto fixed : {draft::Kind::none, draft::Kind::suffix, draft::Kind::mtp}) {
                 opts.overrides.drafter = fixed;
+                if (nc3 && fixed == draft::Kind::mtp) {
+                    SEPPIA_TEST_THROWS((void)plan_model_memory(opts, detected, hw),
+                                       std::invalid_argument);
+                    continue;
+                }
                 const auto chosen = plan_model_memory(opts, detected, hw);
                 SEPPIA_TEST_EQ(chosen.plan.spec_plan.value().kind, fixed);
                 if (fixed == draft::Kind::mtp) {
@@ -2741,11 +2747,16 @@ void test_planned_drafter_runtime_contract() {
             opts.drafter.weights_path = dir;
             for (const auto fmt : {weights::DenseFormat::bf16, weights::DenseFormat::int8,
                                    weights::DenseFormat::int4}) {
+                if (nc3 && fmt == weights::DenseFormat::int4) continue;
                 opts.overrides.draft = fmt;
-                for (int tokens = 1; tokens <= 16; ++tokens) {
+                for (int tokens = 1; tokens <= (nc3 ? 7 : 16); ++tokens) {
                     opts.drafter.max_tokens = tokens;
                     opts.drafter.max_tokens_explicit = true;
                     opts.drafter.has_dflash2_suffix = tokens % 2 == 0;
+                    if (nc3) {
+                        opts.overrides.drafter = tokens % 2 == 0 ? draft::Kind::hybrid
+                                                                 : draft::Kind::dflash2;
+                    }
                     const auto selected = plan_model_memory(opts, detected, hw);
                     SEPPIA_TEST_CHECK(selected.plan.is_feasible && selected.has_dflash2_path);
                     SEPPIA_TEST_CHECK(!selected.drafter_measurement_deferred);
