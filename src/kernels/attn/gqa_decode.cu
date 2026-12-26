@@ -68,12 +68,9 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
     const bool ring_mode = (Tag::k_kind == GqaKvKind::bf16) && (window > 0) &&
                            (block_table == nullptr) && !is_sparse && ((m == 1) || ring_overlay);
 
-    constexpr int k_fixed_chunk_tokens = 256;
-    const int chunk = (splits <= 1 || total_slots <= splits * k_fixed_chunk_tokens)
-                          ? k_fixed_chunk_tokens
-                          : ((((total_slots + splits - 1) / splits) + 15) & ~15);
-    const int eff_splits =
-        (splits <= 1 || total_slots <= chunk) ? 1 : min(splits, (total_slots + chunk - 1) / chunk);
+    const GqaSplitPlan split_plan = plan_gqa_token_splits(splits, total_slots, total_slots);
+    const int chunk = split_plan.chunk;
+    const int eff_splits = split_plan.eff_splits;
     if (splits > 1 && sp >= eff_splits) {
         if (active_q && lane == 0) {
             const std::size_t slot = static_cast<std::size_t>(mi * q_heads + hq) * splits + sp;
@@ -217,20 +214,13 @@ gqa_reduce_splits_kernel(const float* __restrict__ partials, const uint16_t* __r
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    constexpr int k_fixed_chunk_tokens = 256;
-    constexpr int k_fixed_chunk_tiles = k_fixed_chunk_tokens / k_tc_tile;
     const int max_ctx = static_cast<int>(p0 + m);
     const int k_base = (!IsSeal && window > 0 && static_cast<int>(p0 + 1) > window)
                            ? ((static_cast<int>(p0 + 1) - window) & ~15)
                            : 0;
     const int dm_base_span = static_cast<int>(p0 + 1) - k_base;
     const int dm_full_span = max_ctx - k_base;
-    const int dm_chunk = (splits <= 1 || dm_base_span <= splits * k_fixed_chunk_tokens)
-                             ? k_fixed_chunk_tokens
-                             : ((((dm_base_span + splits - 1) / splits) + 15) & ~15);
-    const int dm_es = (splits <= 1 || dm_full_span <= dm_chunk)
-                          ? 1
-                          : min(splits, (dm_full_span + dm_chunk - 1) / dm_chunk);
+    const int dm_es = plan_gqa_token_splits(splits, dm_base_span, dm_full_span).eff_splits;
     const int coop_ctx = gqa_tree_ctx_len(p0, mi, m, tree_attn_mask);
     const int coop_pool_blocks =
         (tree_attn_mask != nullptr ? static_cast<int>(p0) : coop_ctx) / compress_ratio;
@@ -239,12 +229,7 @@ gqa_reduce_splits_kernel(const float* __restrict__ partials, const uint16_t* __r
     const int coop_dense = (window > 0 && coop_ctx > window) ? window : coop_ctx;
     const int coop_slots = coop_sparse ? (top_blocks * compress_ratio + coop_tail) : coop_dense;
     const int coop_tiles = (coop_slots + k_tc_tile - 1) / k_tc_tile;
-    const int coop_chunk_tiles = (splits <= 1 || coop_tiles <= splits * k_fixed_chunk_tiles)
-                                     ? k_fixed_chunk_tiles
-                                     : ((coop_tiles + splits - 1) / splits);
-    const int coop_es = (splits <= 1 || coop_tiles <= coop_chunk_tiles)
-                            ? 1
-                            : min(splits, (coop_tiles + coop_chunk_tiles - 1) / coop_chunk_tiles);
+    const int coop_es = plan_gqa_tile_splits(splits, coop_tiles).eff_splits;
     const int eff_splits = (split_mode == 1) ? coop_es : ((split_mode == 2) ? dm_es : splits);
 
     const float* const base = partials + static_cast<std::size_t>(item) * splits * HeadDim;
@@ -447,11 +432,7 @@ void launch_gqa_reduce_splits(const GqaDecode& args, int splits, bool use_tc_den
 }  // namespace
 
 std::size_t gqa_decode_scratch_bytes(int max_m, const GqaShape& shape) noexcept {
-    if (max_m <= 0 || shape.q_heads <= 0) return 0;
-    const int hd = shape.head_dim > 0 ? shape.head_dim : k_gqa_head_dim;
-    const std::size_t part_stride = static_cast<std::size_t>(hd) + 4u;
-    return static_cast<std::size_t>(max_m) * static_cast<std::size_t>(shape.q_heads) *
-           k_gqa_max_splits * part_stride * sizeof(float);
+    return gqa_decode_partials_bytes(max_m, shape, k_gqa_det_splits);
 }
 
 bool gqa_decode(const GqaDecode& args, Stream stream) {
@@ -538,9 +519,8 @@ bool gqa_decode(const GqaDecode& args, Stream stream) {
         (!use_tc_dense_m && (is_tree || args.pos_dev != nullptr || base_keys > scalar_cutoff));
 
     const bool host_direct_short =
-        (args.pos_dev == nullptr && base_keys <= k_direct_short_cutoff &&
-         (guaranteed_dense || static_cast<int>(args.pos0 + 1) <= args.budget_tokens));
-    constexpr int k_gqa_det_splits = 16;
+        (args.pos_dev == nullptr && eff_keys <= k_direct_short_cutoff &&
+         (guaranteed_dense || static_cast<int>(args.pos0 + args.m) <= args.budget_tokens));
     const int splits = (has_scratch && eff_keys > 16 && !host_direct_short) ? k_gqa_det_splits : 1;
 
     auto s = static_cast<cudaStream_t>(stream);

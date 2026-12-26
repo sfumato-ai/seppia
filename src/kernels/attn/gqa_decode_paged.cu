@@ -538,15 +538,10 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
     const int dense_slots = ctx_len - k_lo;
     const int total_slots = is_sparse ? (sel_tokens + tail_len) : dense_slots;
 
-    constexpr int k_fixed_chunk_tiles = 16;
     const int n_tiles = (total_slots + k_tc_tile - 1) / k_tc_tile;
-    const int chunk_tiles = (splits <= 1 || n_tiles <= splits * k_fixed_chunk_tiles)
-                                ? k_fixed_chunk_tiles
-                                : ((n_tiles + splits - 1) / splits);
-    const int eff_splits =
-        (splits <= 1 || n_tiles <= chunk_tiles)
-            ? 1
-            : min(splits, (n_tiles + chunk_tiles - 1) / chunk_tiles);
+    const GqaSplitPlan split_plan = plan_gqa_tile_splits(splits, n_tiles);
+    const int chunk_tiles = split_plan.chunk;
+    const int eff_splits = split_plan.eff_splits;
     if (splits > 1 && sp >= eff_splits) {
         emit_empty_split();
         return;
@@ -1251,20 +1246,15 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, int m_groups, f
         s_desc.q_group = z % q_groups;
         s_desc.gqa = gqa;
         if (slot_id >= 0 && m_base0 < slot_m) {
-            constexpr int k_fixed_chunk_tokens = 256;
             const int max_ctx = pos0 + slot_m;
             const int k_base = (!Tag::k_is_seal && args.window > 0 && pos0 + 1 > args.window)
                                    ? ((pos0 + 1 - args.window) & ~15)
                                    : 0;
             const int base_span = (pos0 + 1) - k_base;
             const int full_span = max_ctx - k_base;
-            const int chunk = (splits <= 1 || base_span <= splits * k_fixed_chunk_tokens)
-                                  ? k_fixed_chunk_tokens
-                                  : ((((base_span + splits - 1) / splits) + 15) & ~15);
-            const int eff_splits =
-                (splits <= 1 || full_span <= chunk)
-                    ? 1
-                    : min(splits, (full_span + chunk - 1) / chunk);
+            const GqaSplitPlan split_plan = plan_gqa_token_splits(splits, base_span, full_span);
+            const int chunk = split_plan.chunk;
+            const int eff_splits = split_plan.eff_splits;
             const int init_lo = k_base + sp * chunk;
             s_desc.eff_splits = eff_splits;
             s_desc.boundary = Tag::k_is_seal ? kv::seal_boundary(pos0) : 0;
@@ -1581,18 +1571,13 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
     __shared__ float s_wl[4];
 
     auto calc_dense_es = [&](const SlotInput& s) -> int {
-        if (splits <= 1) return 1;
-        constexpr int k_fixed_chunk_tokens = 256;
         const int max_ctx = s.seq_tokens + 1 + s.draft_tokens;
         const int k_base = (!IsSeal && window > 0 && s.seq_tokens + 1 > window)
                                ? ((s.seq_tokens + 1 - window) & ~15)
                                : 0;
         const int base_span = (s.seq_tokens + 1) - k_base;
         const int full_span = max_ctx - k_base;
-        const int chunk = (base_span <= splits * k_fixed_chunk_tokens)
-                              ? k_fixed_chunk_tokens
-                              : ((((base_span + splits - 1) / splits) + 15) & ~15);
-        return (full_span <= chunk) ? 1 : min(splits, (full_span + chunk - 1) / chunk);
+        return plan_gqa_token_splits(splits, base_span, full_span).eff_splits;
     };
 
     int eff_splits = 0;
@@ -1778,10 +1763,8 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
     pdl_launch_dependents();
 }
 
-constexpr int k_gqa_paged_det_splits = 16;
-
 constexpr int gqa_paged_max_splits(int max_rows) noexcept {
-    return max_rows > 0 ? k_gqa_paged_det_splits : 1;
+    return max_rows > 0 ? k_gqa_det_splits : 1;
 }
 
 template <int HeadDim>
@@ -1856,16 +1839,7 @@ void run_gqa_decode_paged_hd(const GqaDecodePaged& a, bool use_dense_slot, int m
 
 
 std::size_t gqa_decode_paged_scratch_bytes(int max_rows, const GqaShape& shape) noexcept {
-    if (max_rows <= 0 || shape.q_heads <= 0) return 0;
-    const int splits = gqa_paged_max_splits(max_rows);
-    if (splits <= 1) return 256;
-    const int hd = shape.head_dim > 0 ? shape.head_dim : k_gqa_head_dim;
-    const std::size_t items =
-        static_cast<std::size_t>(max_rows) * static_cast<std::size_t>(shape.q_heads) *
-        static_cast<std::size_t>(splits);
-    const std::size_t acc_bytes = items * static_cast<std::size_t>(hd) * sizeof(float);
-    const std::size_t ml_bytes = items * sizeof(float2);
-    return math::align_up(acc_bytes + ml_bytes, std::size_t{256});
+    return gqa_decode_partials_bytes(max_rows, shape, gqa_paged_max_splits(max_rows));
 }
 
 bool gqa_decode_paged(const GqaDecodePaged& args, Stream stream) {

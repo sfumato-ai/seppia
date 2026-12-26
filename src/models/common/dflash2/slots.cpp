@@ -2,6 +2,8 @@
 #include "models/common/spec/round.h"
 #include "models/common/spec/policy.h"
 
+#include "core/admission.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/perf.h"
@@ -116,9 +118,9 @@ void DFlash2::warm_slots(std::span<const int> slot_counts, int verify_row_cap, S
             cuda::sync_setup(stream);
         };
         try {
-            ensure_graph(stream);
+            ensure_graph(stream, vram_floor_bytes);
             if (cfg_.num_layers <= k_max_batch_layers) {
-                prepare_draft_buckets(slot_counts, verify_row_cap, stream);
+                prepare_draft_buckets(slot_counts, verify_row_cap, stream, vram_floor_bytes);
                 if (ctx_kv_proj_dev_ && commit_taps_stage_dev_) {
                     batch_commit_graphs_.prepare(vram_floor_bytes, [&] {
                         prepare_commit_buckets(verify_row_cap, stream);
@@ -134,9 +136,22 @@ void DFlash2::warm_slots(std::span<const int> slot_counts, int verify_row_cap, S
 }
 
 void DFlash2::prepare_draft_buckets(std::span<const int> slot_counts, int verify_row_cap,
-                                    Stream stream) {
+                                    Stream stream, std::size_t vram_floor_bytes) {
+    struct DraftWarmItem {
+        int active_slot_count = 0;
+        int target_nodes = 0;
+        int block_tokens = 0;
+        int tree_tier = 0;
+        bool is_tree = false;
+    };
+
     auto* host_params = reinterpret_cast<BatchDeviceParams*>(batch_io_pinned_.data());
     const int tier_count = std::max(1, num_tiers_);
+    std::vector<DraftWarmItem> items;
+    items.reserve(slot_counts.size() * 5u);
+    int boundary_needed = 0;
+    int middle_needed = 0;
+
     for (int count : slot_counts) {
         if (count < 1 || count > slot_count_) continue;
         const int active_slot_count = bucket_batch_slots(count, slot_count_);
@@ -177,69 +192,116 @@ void DFlash2::prepare_draft_buckets(std::span<const int> slot_counts, int verify
             if (block_tokens < 2 || active_slot_count * block_tokens > k_max_batch_draft_rows) {
                 continue;
             }
-            auto warm_tier = [&](int tier) noexcept {
-                return tier_count <= 2 || tier == 0 || tier == tier_count - 1;
-            };
-            bool need_any_tier = false;
+            const bool duplicate = std::ranges::any_of(items, [&](const DraftWarmItem& prev) {
+                return prev.active_slot_count == active_slot_count &&
+                       prev.block_tokens == block_tokens && prev.is_tree == is_tree &&
+                       prev.tree_tier == tree_tier;
+            });
+            if (duplicate) continue;
+            items.push_back({active_slot_count, target_nodes, block_tokens, tree_tier, is_tree});
             for (int tier = 0; tier < tier_count; ++tier) {
-                if (!warm_tier(tier)) continue;
-                if (!batch_draft_graphs_.prepared(
+                if (batch_draft_graphs_.prepared(
                         BatchGraphKey{active_slot_count, block_tokens, tier, is_tree, tree_tier})) {
-                    need_any_tier = true;
+                    continue;
+                }
+                if (is_boundary_shortlist_tier(tier, tier_count)) ++boundary_needed;
+                else ++middle_needed;
+            }
+        }
+    }
+
+    const int remaining_slots = std::max(
+        0, k_max_batch_draft_graphs - static_cast<int>(batch_draft_graphs_.entries.size()));
+    const int slots_for_middle = std::max(0, remaining_slots - boundary_needed);
+    const std::size_t avail_above_floor_bytes =
+        cuda::try_available_vram_above_floor(-1, vram_floor_bytes).value_or(0);
+    bool warm_middle = should_warm_middle_shortlist_tiers(
+        tier_count, avail_above_floor_bytes, middle_needed, slots_for_middle);
+    if (middle_needed > 0 && !warm_middle) {
+        perf::state().note("dflash2_middle_tier_warmup_skipped",
+                           "tight VRAM headroom; warming boundary shortlist tiers only");
+    }
+
+    for (const DraftWarmItem& item : items) {
+        bool need_any_tier = false;
+        for (int tier = 0; tier < tier_count; ++tier) {
+            if (!is_boundary_shortlist_tier(tier, tier_count) && !warm_middle) continue;
+            if (!batch_draft_graphs_.prepared(BatchGraphKey{
+                    item.active_slot_count, item.block_tokens, tier, item.is_tree,
+                    item.tree_tier})) {
+                need_any_tier = true;
+                break;
+            }
+        }
+        if (!need_any_tier) continue;
+
+        if (batch_draft_h2d_inflight_ && batch_draft_h2d_done_) {
+            cuda::sync_stage(batch_draft_h2d_done_);
+            batch_draft_h2d_inflight_ = false;
+        }
+        BatchDeviceInputs& host_in = host_params->in;
+        host_in = {};
+        host_in.num_slots = item.active_slot_count;
+        host_in.block_size = item.block_tokens;
+        host_in.tree_target_nodes = item.is_tree ? item.target_nodes : 0;
+        for (int batch_idx = 0; batch_idx < item.active_slot_count; ++batch_idx) {
+            host_in.anchor_tokens[batch_idx] = cfg_.mask_token_id;
+            host_in.prefix_lens[batch_idx] = 0;
+            host_in.temperatures[batch_idx] = 0.0f;
+            host_in.rng_seeds[batch_idx] = 0;
+            host_in.rng_counters[batch_idx] = 0;
+            host_in.has_gumbel[batch_idx] = 0;
+            for (int pos = 0; pos < item.block_tokens; ++pos) {
+                host_in.block_ids[batch_idx * item.block_tokens + pos] = cfg_.mask_token_id;
+            }
+            for (int layer = 0; layer < cfg_.num_layers; ++layer) {
+                host_in.k_rings[layer][batch_idx] = slot_layer_k_ring(batch_idx, layer);
+                host_in.v_rings[layer][batch_idx] = slot_layer_v_ring(batch_idx, layer);
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(&batch_params_dev_->in, &host_in, sizeof(BatchDeviceInputs),
+                                   cudaMemcpyHostToDevice, stream));
+        if (batch_draft_h2d_done_) {
+            try {
+                batch_draft_h2d_done_.record(stream);
+                batch_draft_h2d_inflight_ = true;
+            } catch (...) {
+                cuda::drain_teardown(stream);
+                batch_draft_h2d_inflight_ = false;
+                throw;
+            }
+        }
+
+        auto prepare_tier = [&](int tier) {
+            const BatchGraphKey key{item.active_slot_count, item.block_tokens, tier, item.is_tree,
+                                    item.tree_tier};
+            if (batch_draft_graphs_.prepared(key)) return;
+            auto run_pass = [&]() {
+                nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+                run_draft_pass(ctx, tier, item.is_tree, item.active_slot_count, item.block_tokens,
+                               item.tree_tier);
+            };
+            run_pass();
+            cuda::sync_setup(stream);
+            batch_draft_h2d_inflight_ = false;
+            (void)model::prepare_graph(batch_draft_graphs_, key, stream, run_pass);
+        };
+
+        for (int tier = 0; tier < tier_count; ++tier) {
+            if (!is_boundary_shortlist_tier(tier, tier_count)) continue;
+            prepare_tier(tier);
+        }
+        if (warm_middle) {
+            for (int tier = 0; tier < tier_count; ++tier) {
+                if (is_boundary_shortlist_tier(tier, tier_count)) continue;
+                try {
+                    prepare_tier(tier);
+                } catch (const admission::Exhausted&) {
+                    cuda::trim_device_mem_pools(stream);
+                    perf::state().note("dflash2_middle_tier_warmup_skipped", "vram_pressure");
+                    warm_middle = false;
                     break;
                 }
-            }
-            if (!need_any_tier) continue;
-
-            if (batch_draft_h2d_inflight_ && batch_draft_h2d_done_) {
-                cuda::sync_stage(batch_draft_h2d_done_);
-                batch_draft_h2d_inflight_ = false;
-            }
-            BatchDeviceInputs& host_in = host_params->in;
-            host_in = {};
-            host_in.num_slots = active_slot_count;
-            host_in.block_size = block_tokens;
-            host_in.tree_target_nodes = is_tree ? target_nodes : 0;
-            for (int batch_idx = 0; batch_idx < active_slot_count; ++batch_idx) {
-                host_in.anchor_tokens[batch_idx] = cfg_.mask_token_id;
-                host_in.prefix_lens[batch_idx] = 0;
-                host_in.temperatures[batch_idx] = 0.0f;
-                host_in.rng_seeds[batch_idx] = 0;
-                host_in.rng_counters[batch_idx] = 0;
-                host_in.has_gumbel[batch_idx] = 0;
-                for (int pos = 0; pos < block_tokens; ++pos) {
-                    host_in.block_ids[batch_idx * block_tokens + pos] = cfg_.mask_token_id;
-                }
-                for (int layer = 0; layer < cfg_.num_layers; ++layer) {
-                    host_in.k_rings[layer][batch_idx] = slot_layer_k_ring(batch_idx, layer);
-                    host_in.v_rings[layer][batch_idx] = slot_layer_v_ring(batch_idx, layer);
-                }
-            }
-            CUDA_CHECK(cudaMemcpyAsync(&batch_params_dev_->in, &host_in, sizeof(BatchDeviceInputs),
-                                       cudaMemcpyHostToDevice, stream));
-            if (batch_draft_h2d_done_) {
-                try {
-                    batch_draft_h2d_done_.record(stream);
-                    batch_draft_h2d_inflight_ = true;
-                } catch (...) {
-                    cuda::drain_teardown(stream);
-                    batch_draft_h2d_inflight_ = false;
-                    throw;
-                }
-            }
-
-            for (int tier = 0; tier < tier_count; ++tier) {
-                if (!warm_tier(tier)) continue;
-                const BatchGraphKey key{active_slot_count, block_tokens, tier, is_tree, tree_tier};
-                if (batch_draft_graphs_.prepared(key)) continue;
-                auto run_pass = [&]() {
-                    nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-                    run_draft_pass(ctx, tier, is_tree, active_slot_count, block_tokens, tree_tier);
-                };
-                run_pass();
-                cuda::sync_setup(stream);
-                batch_draft_h2d_inflight_ = false;
-                (void)model::prepare_graph(batch_draft_graphs_, key, stream, run_pass);
             }
         }
     }

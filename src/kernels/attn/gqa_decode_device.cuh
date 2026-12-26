@@ -1,14 +1,12 @@
 #pragma once
 
+#include "core/math.h"
 #include "kernels/attn/gqa_common.cuh"
 
 #include <cstddef>
 #include <cstdint>
 
 namespace seppia::kernels::attn::detail {
-
-inline constexpr int k_part_stride = k_gqa_d + 4;
-static_assert(k_part_stride >= k_gqa_d + 2 && (k_gqa_d % 4) == 0);
 
 inline constexpr int k_tc_nw = 4;
 inline constexpr int k_tc_nt = k_tc_nw * 32;
@@ -17,7 +15,80 @@ inline constexpr int k_tc_tile = 16;
 inline constexpr int k_dm_nw = 8;
 inline constexpr int k_dm_nt = k_dm_nw * 32;
 inline constexpr int k_dm_tile = 16;
-inline constexpr int k_direct_short_cutoff = 256;
+
+inline constexpr int k_gqa_det_splits = 32;
+inline constexpr int k_gqa_fixed_chunk_tokens = 64;
+inline constexpr int k_gqa_fixed_chunk_tiles = k_gqa_fixed_chunk_tokens / k_tc_tile;
+inline constexpr int k_direct_short_cutoff = k_gqa_fixed_chunk_tokens;
+
+static_assert(k_gqa_det_splits >= 1 && k_gqa_det_splits <= k_gqa_max_splits);
+static_assert(k_tc_tile == k_dm_tile && (k_gqa_fixed_chunk_tokens % k_tc_tile) == 0 &&
+              k_gqa_fixed_chunk_tiles > 0);
+
+struct GqaSplitPlan {
+    int chunk;
+    int eff_splits;
+};
+
+__host__ __device__ constexpr GqaSplitPlan plan_gqa_token_splits(int splits, int base_span,
+                                                                 int full_span) noexcept {
+    if (splits <= 1) return {k_gqa_fixed_chunk_tokens, 1};
+    const int chunk = (base_span <= splits * k_gqa_fixed_chunk_tokens)
+                          ? k_gqa_fixed_chunk_tokens
+                          : ((((base_span + splits - 1) / splits) + (k_tc_tile - 1)) &
+                             ~(k_tc_tile - 1));
+    const int raw_splits = (full_span + chunk - 1) / chunk;
+    const int eff_splits =
+        (full_span <= chunk) ? 1 : (raw_splits < splits ? raw_splits : splits);
+    return {chunk, eff_splits};
+}
+
+__host__ __device__ constexpr GqaSplitPlan plan_gqa_tile_splits(int splits, int n_tiles) noexcept {
+    if (splits <= 1) return {k_gqa_fixed_chunk_tiles, 1};
+    const int chunk_tiles = (n_tiles <= splits * k_gqa_fixed_chunk_tiles)
+                                ? k_gqa_fixed_chunk_tiles
+                                : ((n_tiles + splits - 1) / splits);
+    const int raw_splits = (n_tiles + chunk_tiles - 1) / chunk_tiles;
+    const int eff_splits =
+        (n_tiles <= chunk_tiles) ? 1 : (raw_splits < splits ? raw_splits : splits);
+    return {chunk_tiles, eff_splits};
+}
+
+constexpr bool gqa_split_token_tile_parity(int splits, int span) noexcept {
+    const GqaSplitPlan tok = plan_gqa_token_splits(splits, span, span);
+    const GqaSplitPlan tile = plan_gqa_tile_splits(splits, (span + k_tc_tile - 1) / k_tc_tile);
+    return tok.chunk == tile.chunk * k_tc_tile && tok.eff_splits == tile.eff_splits;
+}
+
+static_assert(plan_gqa_token_splits(k_gqa_det_splits, 2048, 2048).chunk == 64);
+static_assert(plan_gqa_token_splits(k_gqa_det_splits, 2048, 2048).eff_splits == 32);
+static_assert(plan_gqa_token_splits(k_gqa_det_splits, 2048, 2048 + 31).chunk == 64);
+static_assert(plan_gqa_token_splits(k_gqa_det_splits, 2553, 2553).chunk == 80);
+static_assert(plan_gqa_token_splits(k_gqa_det_splits, 2553, 2560).chunk == 80);
+static_assert(gqa_split_token_tile_parity(k_gqa_det_splits, 1));
+static_assert(gqa_split_token_tile_parity(k_gqa_det_splits, 47));
+static_assert(gqa_split_token_tile_parity(k_gqa_det_splits, 64));
+static_assert(gqa_split_token_tile_parity(k_gqa_det_splits, 65));
+static_assert(gqa_split_token_tile_parity(k_gqa_det_splits, 96));
+static_assert(gqa_split_token_tile_parity(k_gqa_det_splits, 366));
+static_assert(gqa_split_token_tile_parity(k_gqa_det_splits, 1006));
+static_assert(gqa_split_token_tile_parity(k_gqa_det_splits, 2048));
+static_assert(gqa_split_token_tile_parity(k_gqa_det_splits, 2049));
+static_assert(gqa_split_token_tile_parity(k_gqa_det_splits, 2553));
+static_assert(gqa_split_token_tile_parity(k_gqa_det_splits, 16384));
+
+constexpr std::size_t gqa_decode_partials_bytes(int max_rows, const GqaShape& shape,
+                                                int splits) noexcept {
+    if (max_rows <= 0 || shape.q_heads <= 0) return 0;
+    if (splits <= 1) return 256;
+    const int hd = shape.head_dim > 0 ? shape.head_dim : k_gqa_head_dim;
+    const std::size_t items = static_cast<std::size_t>(max_rows) *
+                              static_cast<std::size_t>(shape.q_heads) *
+                              static_cast<std::size_t>(splits);
+    const std::size_t acc_bytes = items * static_cast<std::size_t>(hd) * sizeof(float);
+    const std::size_t ml_bytes = items * sizeof(float2);
+    return math::align_up(acc_bytes + ml_bytes, std::size_t{256});
+}
 
 template <int HeadDim = k_gqa_head_dim>
 __device__ __forceinline__ float2* gqa_partial_ml_ptr(float* partials, int m, int q_heads,

@@ -75,15 +75,10 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
     const bool ring_mode = (Tag::k_kind == GqaKvKind::bf16) && (window > 0) &&
                            (block_table == nullptr) && !is_sparse && ((m == 1) || ring_overlay);
 
-    constexpr int k_fixed_chunk_tiles = 16;
     const int n_tiles = (total_slots + k_tc_tile - 1) / k_tc_tile;
-    const int chunk_tiles = (splits <= 1 || n_tiles <= splits * k_fixed_chunk_tiles)
-                                ? k_fixed_chunk_tiles
-                                : ((n_tiles + splits - 1) / splits);
-    const int eff_splits =
-        (splits <= 1 || n_tiles <= chunk_tiles)
-            ? 1
-            : min(splits, (n_tiles + chunk_tiles - 1) / chunk_tiles);
+    const GqaSplitPlan split_plan = plan_gqa_tile_splits(splits, n_tiles);
+    const int chunk_tiles = split_plan.chunk;
+    const int eff_splits = split_plan.eff_splits;
     if (sp >= eff_splits) {
         if (splits > 1 && tid < 8) {
             const int q_local = q_group * 8 + tid;
@@ -507,18 +502,15 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
                            (block_table == nullptr) && (k_win != nullptr) && (v_win != nullptr);
 
     if (tid == 0) {
-        constexpr int k_fixed_chunk_tokens = 256;
         const int max_ctx = p0 + m;
         const int k_base = (!Tag::k_is_seal && window > 0 && (p0 + 1) > window)
                                ? (((p0 + 1) - window) & ~15)
                                : 0;
         const int base_span = (p0 + 1) - k_base;
         const int full_span = max_ctx - k_base;
-        const int chunk = (splits <= 1 || base_span <= splits * k_fixed_chunk_tokens)
-                              ? k_fixed_chunk_tokens
-                              : ((((base_span + splits - 1) / splits) + 15) & ~15);
-        const int es =
-            (splits <= 1 || full_span <= chunk) ? 1 : min(splits, (full_span + chunk - 1) / chunk);
+        const GqaSplitPlan split_plan = plan_gqa_token_splits(splits, base_span, full_span);
+        const int chunk = split_plan.chunk;
+        const int es = split_plan.eff_splits;
         const int lo = k_base + sp * chunk;
         s_bounds[0] = es;
         s_bounds[1] = lo;
