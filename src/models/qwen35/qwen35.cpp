@@ -91,6 +91,9 @@ Qwen35Runtime::Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     state_->ev_flush_gdn_h2d_done = cuda::Event::create();
     state_->ev_prefill_tok_done[0] = cuda::Event::create();
     state_->ev_prefill_tok_done[1] = cuda::Event::create();
+    state_->q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
+    kernels::dense::init_q8_workspace(state_->q8_workspace.data(), state_->q8_workspace.bytes(),
+                                      stream_.get());
     state_->num_full = full_layer_count(model_);
     state_->num_gdn = gdn_layer_count(model_);
     verify_widths_ = {1, 2, 3, 4, 5, 6, 7, 8};

@@ -3108,6 +3108,131 @@ void test_dflash2_clear_caches_and_recapture(GpuContext& ctx) {
     SEPPIA_TEST_CHECK(hybrid_after.advance_toks == hybrid_before.advance_toks);
 }
 
+void test_dflash2_owned_q8_workspace_fallback(GpuContext& ctx) {
+    constexpr int k_h = 256, k_i = 256, k_nh = 4, k_nkvh = 2, k_hd = 64, k_v = 512, k_r = 64;
+    constexpr int k_taps = 2, k_cgrp = 16, k_cproj = 2 * k_taps * (k_h / k_cgrp);
+    test::TempDir tmp("dflash2_owned_q8_ws");
+    test::write_text_file(tmp.child("config.json"), R"({
+      "architectures":["DFlash2DraftModel"],"hidden_size":256,"intermediate_size":256,
+      "num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,
+      "vocab_size":512,"rms_norm_eps":1e-6,"rope_theta":10000.0,"sliding_window":64,
+      "use_sliding_window":true,"is_causal":true,
+      "dflash_config":{"block_size":8,"target_layer_ids":[0],"mask_token_id":500,
+        "conv_kernel_size":2,"conv_group_size":16,"selector_rank":64,"selector_top_k":8}
+    })");
+
+    Rng rng(941);
+    std::deque<std::vector<uint16_t>> bf16_bufs;
+    std::vector<safetensors::WriteTensor> tensors;
+    auto push = [&](const char* name, std::initializer_list<int64_t> shape, double scale,
+                    double off) {
+        std::size_t n = 1;
+        for (int64_t d : shape) n *= static_cast<std::size_t>(d);
+        const auto& v = bf16_bufs.emplace_back(to_bf16(randn(rng, n, scale, off)));
+        tensors.push_back({name, weights::Storage::bf16, std::vector<int64_t>(shape),
+                           std::as_bytes(std::span<const uint16_t>(v))});
+    };
+    push("fc.weight", {k_h, k_h}, 0.1, 0.0);
+    push("hidden_norm.weight", {k_h}, 0.05, 1.0);
+    push("norm.weight", {k_h}, 0.05, 1.0);
+    push("candidate_selector.hidden_projection.weight", {k_r, k_h}, 0.1, 0.0);
+    push("candidate_selector.predecessor_codebook", {k_v, k_r}, 0.2, 0.0);
+    push("candidate_selector.successor_codebook", {k_v, k_r}, 0.2, 0.0);
+    for (int l = 0; l < 2; ++l) {
+        const std::string pfx = "layers." + std::to_string(l) + ".";
+        const auto add_l = [&](const char* sfx, std::initializer_list<int64_t> sh, double sc,
+                               double off) {
+            std::size_t n = 1;
+            for (int64_t d : sh) n *= static_cast<std::size_t>(d);
+            const auto& v = bf16_bufs.emplace_back(to_bf16(randn(rng, n, sc, off)));
+            tensors.push_back({pfx + sfx, weights::Storage::bf16, std::vector<int64_t>(sh),
+                               std::as_bytes(std::span<const uint16_t>(v))});
+        };
+        add_l("input_layernorm.weight", {k_h}, 0.05, 1.0);
+        add_l("post_attention_layernorm.weight", {k_h}, 0.05, 1.0);
+        add_l("self_attn.q_norm.weight", {k_hd}, 0.05, 1.0);
+        add_l("self_attn.k_norm.weight", {k_hd}, 0.05, 1.0);
+        add_l("self_attn.q_proj.weight", {k_nh * k_hd, k_h}, 0.1, 0.0);
+        add_l("self_attn.k_proj.weight", {k_nkvh * k_hd, k_h}, 0.1, 0.0);
+        add_l("self_attn.v_proj.weight", {k_nkvh * k_hd, k_h}, 0.1, 0.0);
+        add_l("self_attn.o_proj.weight", {k_h, k_nh * k_hd}, 0.1, 0.0);
+        add_l("mlp.gate_proj.weight", {k_i, k_h}, 0.1, 0.0);
+        add_l("mlp.up_proj.weight", {k_i, k_h}, 0.1, 0.0);
+        add_l("mlp.down_proj.weight", {k_h, k_i}, 0.1, 0.0);
+        add_l("attention_conv.base_kernel", {2, k_taps, k_h}, 0.1, 0.0);
+        add_l("attention_conv.kernel_projection.weight", {k_cproj, k_h}, 0.1, 0.0);
+        add_l("mlp_conv.base_kernel", {2, k_taps, k_h}, 0.1, 0.0);
+        add_l("mlp_conv.kernel_projection.weight", {k_cproj, k_h}, 0.1, 0.0);
+    }
+    safetensors::write_file(tmp.child("model.safetensors"), tensors);
+
+    DeviceArray<uint16_t> emb_d(to_bf16(randn(rng, k_v * k_h, 0.2)));
+    DeviceArray<uint16_t> unemb_d(to_bf16(randn(rng, k_v * k_h, 0.2)));
+    DeviceArray<uint16_t> taps_d(to_bf16(randn(rng, 4 * k_h, 0.2)));
+    DeviceArray<uint16_t> adv_taps_d(to_bf16(randn(rng, 2 * k_h, 0.2)));
+    draft::SharedWeights shared{};
+    shared.embed = {emb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0, weights::DenseFormat::bf16};
+    shared.unembed = {unemb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0,
+                      weights::DenseFormat::bf16};
+    shared.valid_vocab_size = k_v;
+    shared.q8_workspace_dev = nullptr;
+    shared.q8_workspace_bytes = 0;
+
+    seppia::kernels::dense::Q8WorkspaceScope unbound_q8(nullptr, 0);
+    const std::array<int32_t, 4> prompt_toks = {11, 22, 33, 44};
+    const std::array<int32_t, 2> verified_toks = {55, 66};
+    for (weights::DenseFormat fmt : {weights::DenseFormat::int8, weights::DenseFormat::int4}) {
+        draft::Settings settings{};
+        settings.weights_path = tmp.path();
+        settings.weight_format = fmt;
+        settings.host_codebooks = false;
+
+        DFlash2 df(settings, ctx.facts, true, tmp.path(), shared, 64, ctx.stream.get());
+        df.reset(ctx.stream.get());
+        df.note_prompt(prompt_toks, taps_d.get(), 0, ctx.stream.get());
+        const draft::Proposal p =
+            df.propose(77, static_cast<int>(prompt_toks.size()), 0.0f, 19ULL, ctx.stream.get());
+        ctx.sync();
+        int32_t cnt = -1;
+        CUDA_CHECK(cudaMemcpy(&cnt, p.count_dev, sizeof(cnt), cudaMemcpyDeviceToHost));
+        SEPPIA_TEST_CHECK(cnt >= 0 && cnt <= p.max_tokens);
+
+        const draft::Proposal adv =
+            df.advance(verified_toks, nullptr, adv_taps_d.get(),
+                       static_cast<int>(prompt_toks.size()) + 1, 0.0f, 23ULL, ctx.stream.get());
+        ctx.sync();
+        CUDA_CHECK(cudaMemcpy(&cnt, adv.count_dev, sizeof(cnt), cudaMemcpyDeviceToHost));
+        SEPPIA_TEST_CHECK(cnt >= 0 && cnt <= adv.max_tokens);
+
+        df.init_slots(2, 0, ctx.stream.get());
+        df.observe_slot(0, 0, prompt_toks, taps_d.get(), ctx.stream.get());
+        df.observe_slot(1, 0, prompt_toks, taps_d.get(), ctx.stream.get());
+        const std::array<draft::ProposeSlot, 2> reqs = {
+            draft::ProposeSlot{.slot_id = 0,
+                               .anchor_token_id = 77,
+                               .token_pos = 4,
+                               .max_draft_tokens = df.max_tokens(),
+                               .temperature = 0.0f,
+                               .rng_seed = 101ULL},
+            draft::ProposeSlot{.slot_id = 1,
+                               .anchor_token_id = 88,
+                               .token_pos = 4,
+                               .max_draft_tokens = df.max_tokens(),
+                               .temperature = 0.0f,
+                               .rng_seed = 202ULL},
+        };
+        const auto handle =
+            df.propose_slots_begin(draft::Source::neural, reqs, 8, ctx.stream.get());
+        std::vector<int32_t> out_toks(static_cast<std::size_t>(2 * df.max_tokens()), -1);
+        std::vector<float> out_confs(static_cast<std::size_t>(2 * df.max_tokens()), 0.0f);
+        std::vector<int32_t> out_cnts(2, -1);
+        df.propose_slots_end(handle, out_toks, out_confs, out_cnts, df.max_tokens(),
+                             ctx.stream.get());
+        SEPPIA_TEST_CHECK(out_cnts[0] >= 0 && out_cnts[0] <= df.max_tokens());
+        SEPPIA_TEST_CHECK(out_cnts[1] >= 0 && out_cnts[1] <= df.max_tokens());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3150,5 +3275,6 @@ int main() {
         test_l2_hints_gating_and_large_ring_offsets(ctx);
         test_selector_tree_flexible_64_and_guards(ctx);
         test_dflash2_clear_caches_and_recapture(ctx);
+        test_dflash2_owned_q8_workspace_fallback(ctx);
     });
 }

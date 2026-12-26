@@ -185,7 +185,6 @@ struct RuntimeState {
 
     cuda::Arena scratch;
     cuda::Arena prefill_io_arena;
-    cuda::DeviceBuffer q8_workspace;
     cuda::DeviceBuffer block_tables_dev;
     cuda::DeviceBuffer batch_slot_ids_dev;
     cuda::DeviceBuffer step_slots_dev;

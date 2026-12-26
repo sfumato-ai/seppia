@@ -78,6 +78,8 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     sampler_ws_dev_ = cuda::DeviceBuffer(std::max<std::size_t>(swb.scratch_bytes, 4096u));
     sampler_cnt_dev_ = cuda::DeviceBuffer(std::max<std::size_t>(swb.counter_bytes, 256u));
     CUDA_CHECK(cudaMemsetAsync(sampler_cnt_dev_.data(), 0, sampler_cnt_dev_.bytes(), stream_.get()));
+    q8_workspace_ = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
+    kernels::dense::init_q8_workspace(q8_workspace_.data(), q8_workspace_.bytes(), stream_.get());
     mapped_kv_pages_ = 0;
     batch_sampler_.init(weights_->cfg.vocab_size, 1, k_step_batch_tokens, stream_.get());
 
@@ -175,8 +177,8 @@ draft::SharedWeights DeepSeekRuntime::shared_drafter_weights() const noexcept {
         .valid_vocab_size = weights_->cfg.vocab_size,
         .image_placeholder_token_id = k_image_token_id,
         .embed_on_host = false,
-        .q8_workspace_dev = state_ ? state_->q8_workspace.data() : nullptr,
-        .q8_workspace_bytes = state_ ? state_->q8_workspace.bytes() : 0,
+        .q8_workspace_dev = q8_workspace_.data(),
+        .q8_workspace_bytes = q8_workspace_.bytes(),
     };
 }
 
@@ -548,8 +550,7 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
                                                   weights_->cfg.vocab_size);
     }
 
-    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
-                                              state_->q8_workspace.bytes());
+    kernels::dense::Q8WorkspaceScope q8_scope(q8_workspace_.data(), q8_workspace_.bytes());
     batch_sampler_.stage_request(req, stream_.get());
 
     const auto bu = static_cast<std::size_t>(bucket);
@@ -860,8 +861,7 @@ GraphKey DeepSeekRuntime::make_graph_key(int m, bool record_taps, bool record_ve
 
 const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record_verify_history) {
     ensure_state();
-    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
-                                              state_->q8_workspace.bytes());
+    kernels::dense::Q8WorkspaceScope q8_scope(q8_workspace_.data(), q8_workspace_.bytes());
     SEPPIA_CHECK(m > 0 && m <= state_->max_batch,
                  "deepseek::DeepSeekRuntime::run_step: m out of range");
     const bool record_taps = bound_drafter_ != nullptr && bound_drafter_->has_taps();
@@ -1117,8 +1117,7 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
     float* const slot_logits_dev =
         static_cast<float*>(state_->logits_dev.data()) + su * static_cast<std::size_t>(cfg.vocab_size);
 
-    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
-                                              state_->q8_workspace.bytes());
+    kernels::dense::Q8WorkspaceScope q8_scope(q8_workspace_.data(), q8_workspace_.bytes());
     const std::size_t free_vram =
         cuda::try_available_vram_above_floor(-1, cfg_.vram_floor_bytes).value_or(0);
     const std::size_t per_tok_bytes =
@@ -1411,8 +1410,7 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
     }
 
     const int hidden = weights_->cfg.hidden;
-    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
-                                              state_->q8_workspace.bytes());
+    kernels::dense::Q8WorkspaceScope q8_scope(q8_workspace_.data(), q8_workspace_.bytes());
     VramLoan vis_loan;
     std::vector<EncodedImageSlice> img_embs;
     if (!req.images.empty()) {

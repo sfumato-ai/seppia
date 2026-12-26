@@ -186,6 +186,7 @@ class DeepSeekRuntime final : public ModelRuntime {
     cuda::DeviceBuffer sample_out_dev_;
     cuda::DeviceBuffer sampler_ws_dev_;
     cuda::DeviceBuffer sampler_cnt_dev_;
+    cuda::DeviceBuffer q8_workspace_;
     models::Sampler batch_sampler_;
     cuda::Arena spec_buf_dev_;
     cuda::PinnedHost spec_buf_host_;

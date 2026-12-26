@@ -245,8 +245,6 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
     ckpt_logits_dev = cuda::DeviceBuffer(static_cast<std::size_t>(std::max(1, checkpoint_slots)) *
                                          static_cast<std::size_t>(cfg.vocab_size) * sizeof(float));
     argmax_dev = cuda::DeviceBuffer(static_cast<std::size_t>(step_rows_cap) * sizeof(int32_t));
-    q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
-    kernels::dense::init_q8_workspace(q8_workspace.data(), q8_workspace.bytes(), main_stream);
 
     host_slot_pages.resize(static_cast<std::size_t>(max_slots));
     slot_pos.assign(static_cast<std::size_t>(tot_slots), 0);

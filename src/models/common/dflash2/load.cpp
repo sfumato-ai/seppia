@@ -1034,6 +1034,14 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
     CUDA_CHECK(cudaMemsetAsync(params_dev_, 0, sizeof(DeviceParams), stream));
     CUDA_CHECK(cudaMemsetAsync(batch_params_dev_, 0, sizeof(BatchDeviceParams), stream));
+    if (shared_.q8_workspace_dev == nullptr ||
+        shared_.q8_workspace_bytes < seppia::kernels::dense::q8_workspace_bytes()) {
+        q8_workspace_owned_ = cuda::DeviceBuffer(seppia::kernels::dense::q8_workspace_bytes());
+        seppia::kernels::dense::init_q8_workspace(q8_workspace_owned_.data(),
+                                                  q8_workspace_owned_.bytes(), stream);
+        shared_.q8_workspace_dev = q8_workspace_owned_.data();
+        shared_.q8_workspace_bytes = q8_workspace_owned_.bytes();
+    }
     cuda::sync_setup(stream);
     uploader.release_gpu();
     stage.reset();

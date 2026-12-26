@@ -324,6 +324,7 @@ class DFlash2 final : public draft::Drafter {
     Stream last_stream_ = nullptr;
 
     cuda::DeviceBuffer arena_;
+    cuda::DeviceBuffer q8_workspace_owned_;
     cuda::PinnedHost codebooks_host_{};
     bool codebooks_on_host_ = false;
     std::size_t codebook_bytes_ = 0;
