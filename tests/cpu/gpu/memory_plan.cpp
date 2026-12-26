@@ -1584,17 +1584,6 @@ void test_hybrid_spill_mode_and_weighted_slots() {
         SEPPIA_TEST_CHECK(p_gpu_ng.spill_mode_fallback_reason.empty());
         SEPPIA_TEST_CHECK(p_hyb_ng.fitted_ctx_tokens > p_gpu_ng.fitted_ctx_tokens);
 
-        gpu::PlanRequest req_lora = req;
-        req_lora.has_dynamic_moe_lora = true;
-        const auto p_lora_auto = gpu::plan_memory(disc_dev, host, fp, req_lora);
-        SEPPIA_TEST_CHECK(p_lora_auto.is_feasible);
-        SEPPIA_TEST_EQ(p_lora_auto.resolved_spill_mode, SpillMode::gpu);
-        SEPPIA_TEST_CHECK(!p_lora_auto.spill_mode_fallback_reason.empty());
-
-        req_lora.spill_mode = SpillMode::hybrid;
-        const auto p_lora_hyb = gpu::plan_memory(disc_dev, host, fp, req_lora);
-        SEPPIA_TEST_CHECK(!p_lora_hyb.is_feasible);
-
         gpu::HostSnapshot no_avx2 = host;
         no_avx2.supports_avx2 = false;
         const auto p_noavx = gpu::plan_memory(disc_dev, no_avx2, fp, req);

@@ -117,6 +117,7 @@ class Loader {
         return lora_ != nullptr && lora::has_entries(*lora_, lora::Apply::fold, name);
     }
     int lora_tensors() const noexcept { return lora_tensors_; }
+    int max_lora_rank() const noexcept { return max_lora_rank_; }
     std::size_t lora_bytes() const noexcept { return lora_bytes_; }
     const std::unordered_set<std::string>& lora_applied_targets() const noexcept {
         return lora_applied_;
@@ -909,6 +910,17 @@ class Loader {
                                      out.n_w2, alloc_dev, stream_, &uploader_, on_applied,
                                      "qwen4 load");
         return out;
+    }
+
+    LowRankWeights low_rank(std::size_t adapter, const std::string& name, int rows, int cols) {
+        const lora::HostLowRank host = lora::read_low_rank(*lora_, adapter, name, rows);
+        if (host.rank == 0) return {};
+        max_lora_rank_ = std::max(max_lora_rank_, host.rank);
+        lora_applied_.insert(std::string(lora::strip_prefixes(name)));
+        ++lora_tensors_;
+        lora_bytes_ += (host.down.size() + host.up.size()) * sizeof(uint16_t);
+        return {.down = {.data = upload_bf16_from_f32(host.down), .rows = host.rank, .cols = cols},
+                .up = {.data = upload_bf16_from_f32(host.up), .rows = rows, .cols = host.rank}};
     }
 
     weights::Dense upload_s8tc(
@@ -1993,6 +2005,7 @@ class Loader {
     cuda::DeviceBuffer exl3_bad_cnt_;
     const lora::Stack* lora_ = nullptr;
     int lora_tensors_ = 0;
+    int max_lora_rank_ = 0;
     std::size_t lora_bytes_ = 0;
     std::unordered_set<std::string> lora_applied_;
     lora::FoldArena fold_arena_;
@@ -2281,10 +2294,11 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
         ld.is_gguf(), ld.hf_prefix(), embed_name,
         [&](std::string_view name) { return has_hf_linear(bundle, name); });
 
+    const auto lora_apply = cfg.use_dynamic_lora ? lora::Apply::dynamic : lora::Apply::fold;
     std::unique_ptr<lora::Stack> lora_stack;
     if (!cfg.loras.empty()) {
         lora_stack = std::make_unique<lora::Stack>(
-            open_adapters(bundle, model, cfg.loras, cfg.policy.is_embed_host));
+            open_adapters(bundle, model, cfg.loras, cfg.policy.is_embed_host, lora_apply));
         ld.set_lora(lora_stack.get());
     }
 
@@ -2539,6 +2553,19 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                 lw.gdn.qkv_z.data ? lw.gdn.qkv_z.format : lw.gdn.qkv.format;
             w->resolved_policy.wo[static_cast<std::size_t>(il)] = lw.gdn.out.format;
         }
+        if (lora_stack && cfg.use_dynamic_lora) {
+            const weights::Dense& in = lw.full_attn ? lw.qsa.qkv : lw.gdn.qkv_z;
+            const weights::Dense& out = lw.full_attn ? lw.qsa.o : lw.gdn.out;
+            SEPPIA_CHECK(ld.is_gguf() && in.data != nullptr,
+                         "qwen4 load: dynamic LoRA needs a GGUF whose attention projections load as "
+                         "one matrix (same quant type); layer " + std::to_string(il) + " does not");
+            const auto in_key = gp + (lw.full_attn ? "attn_qkv.weight" : "attn_qkv_gate.weight");
+            const auto out_key = gp + (lw.full_attn ? "attn_output.weight" : "ssm_out.weight");
+            for (std::size_t i = 0; i < cfg.loras.size(); ++i) {
+                lw.loras.push_back({.in = ld.low_rank(i, in_key, in.rows, in.cols),
+                                    .out = ld.low_rank(i, out_key, out.rows, out.cols)});
+            }
+        }
 
         if (lw.has_ple) {
             if (ld.is_gguf()) {
@@ -2614,17 +2641,23 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                                   std::to_string(model.num_layers) + " label=weights");
     }
 
+    if (cfg.use_dynamic_lora && ld.max_lora_rank() > 0) {
+        w->lora_count = cfg.loras.size();
+        w->lora_unit_scales = ld.upload_f32(
+            std::vector<float>(static_cast<std::size_t>(ld.max_lora_rank()), 1.0f));
+    }
     ld.flush();
     uploader.drain();
     cuda::sync_setup(stream);
     if (lora_stack) {
-        lora::verify_all_applied(*lora_stack, lora::Apply::fold, ld.lora_applied_targets(),
+        lora::verify_all_applied(*lora_stack, lora_apply, ld.lora_applied_targets(),
                                  "qwen4 load");
         SEPPIA_CHECK(ld.read_exl3_bad_count() == 0u,
                      "qwen4 load: nonfinite or FP16-overflow weight after LoRA fold");
         char msg[256];
-        std::snprintf(msg, sizeof(msg), "qwen4: folded LoRA into %d dense tensor(s) (%.3f GiB)",
-                      ld.lora_tensors(), static_cast<double>(ld.lora_bytes()) / k_gib_bytes);
+        std::snprintf(msg, sizeof(msg), "qwen4: %s LoRA on %d dense tensor(s) (%.3f GiB)",
+                      cfg.use_dynamic_lora ? "dynamic" : "folded", ld.lora_tensors(),
+                      static_cast<double>(ld.lora_bytes()) / k_gib_bytes);
         log::info(msg);
     }
     const bool has_exl3 = ld.exl3_dense_count() > 0 || ld.exl3_transcoded_count() > 0 ||
@@ -2822,6 +2855,9 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     h = math::hash_combine(h, qcache::fingerprint(cfg.model_path, cfg.extra_weights));
     h = hash_extra_files(h, cfg.extra_weights, loaded.pack_ids);
     h = lora::hash_files(h, cfg.loras);
+    if (cfg.use_dynamic_lora) {
+        for (const auto& [path, scale] : cfg.loras) h = math::fnv1a64(&scale, sizeof(scale), h);
+    }
     h = math::hash_combine(h, static_cast<uint64_t>(w->resolved_policy.dense_fp8_repack ? 1 : 0));
     if (loaded.has_exl3) {
         h = math::hash_combine(h, static_cast<uint64_t>(cfg.profile.precision.exl3_dense));

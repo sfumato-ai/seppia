@@ -739,6 +739,7 @@ int validate(int argc, char** argv) {
 
     try {
         Options base = build_engine_options(ap, f.engine);
+        require_folded_loras(base);
         if (base.model_path.empty()) {
             std::cerr << ap.usage() << "seppia validate: error: MODEL path is required\n";
             return 2;

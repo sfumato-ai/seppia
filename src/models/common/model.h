@@ -70,6 +70,8 @@ constexpr std::string_view name_of(ArchFamily family) noexcept {
     return lookup_name(k_arch_family_names, family);
 }
 
+inline constexpr int k_max_dynamic_loras = 4;
+
 struct DetectedModel {
     ArchFamily family = ArchFamily::unknown;
     std::string arch_name;
@@ -84,6 +86,7 @@ struct RuntimeConfig {
     PleIoPreference ple_io = PleIoPreference::auto_pick;
     std::optional<std::size_t> ple_cache_bytes;
     std::vector<std::pair<std::filesystem::path, float>> loras;
+    bool use_dynamic_lora = false;
     gpu::VisionMode vision_mode = gpu::VisionMode::resident;
     bool is_vision_explicit = false;
     std::optional<vision_host::Layout> vision_layout;
@@ -282,6 +285,7 @@ class ModelRuntime {
     virtual void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                                     std::span<const int32_t> history_tokens) = 0;
     virtual void copy_slot(SlotRef dst, SlotRef src) = 0;
+    virtual void set_slot_lora(int32_t /*slot_id*/, int32_t /*lora*/) {}
     virtual void copy_kv_pages(std::span<const int32_t> /*dst_pages*/,
                                std::span<const int32_t> /*src_pages*/) {}
     virtual void invalidate_kv_pages(std::span<const int32_t> /*page_ids*/) {}

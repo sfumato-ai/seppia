@@ -773,7 +773,8 @@ std::size_t Qwen4Runtime::measure_decode_scratch_bytes(int max_batch_rows) const
         (edit_plan_.is_active() ? k_step_flag_cvec_steer : uint8_t{0}) | k_step_flag_sparse_qsa |
         (state_->kv_resident.is_active() ? k_step_flag_kv_resident : uint8_t{0}));
 
-    auto probe = [&](const StepGraphKey& key) {
+    auto probe = [&](StepGraphKey key) {
+        key.lora_mask = static_cast<uint8_t>((1u << weights_->lora_count) - 1u);
         nn::Ctx m = nn::Ctx::measure();
         forward_step(m, key, nullptr);
         decode_bytes = std::max(decode_bytes, m.total_bytes());
@@ -859,13 +860,17 @@ std::size_t Qwen4Runtime::measure_prefill_scratch_bytes(int m_chunk) const {
         if (!weights_->embed_on_host) (void)mp.alloc<int32_t>(m_chunk, 1);
         (void)mp.alloc<__nv_bfloat16>(m_chunk, model_.hidden);
     }
+    std::vector<LoraRows> lora_rows;
+    for (std::size_t i = 0; i < weights_->lora_count; ++i) {
+        lora_rows.push_back({static_cast<int32_t>(i), 0, m_chunk});
+    }
     bool hc_norm_valid = false;
     bool hc_q8_valid = false;
     for (int il = 0; il < model_.num_layers; ++il) {
         run_layer(mp, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
                   next_layer_norm_w(il, model_.num_layers, false), false, 0, nullptr, nullptr, true,
                   false, nullptr, nullptr, nullptr, 0, nullptr, {}, nullptr, hc_cache_ptr,
-                  next_layer_hc(il, model_.num_layers));
+                  next_layer_hc(il, model_.num_layers), lora_rows);
     }
     {
         bool dummy_q8 = false;

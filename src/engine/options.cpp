@@ -940,6 +940,11 @@ void validate_options(const Options& options) {
             throw std::invalid_argument("--lora scale must be finite");
         }
     }
+    if (options.lora_mode == LoraMode::dynamic &&
+        options.loras.size() > static_cast<std::size_t>(models::k_max_dynamic_loras)) {
+        throw std::invalid_argument("--lora-mode dynamic serves at most " +
+                                    std::to_string(models::k_max_dynamic_loras) + " adapters");
+    }
     for (const std::filesystem::path& extra : options.extra_weights) {
         if (extra.empty()) {
             throw std::invalid_argument("--extra-weights path must be non-empty");
@@ -1039,6 +1044,7 @@ models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& r
         .drafter_path = std::move(drafter_path),
         .extra_weights = options.extra_weights,
         .loras = std::move(probe_loras),
+        .use_dynamic_lora = options.lora_mode == LoraMode::dynamic,
         .config = detected.config,
         .profile = resolved.profile,
         .has_drafter = has_drafter,
@@ -1136,9 +1142,6 @@ gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_dr
     req.lm_head_q6 = resolved.weight_policy.head == weights::DenseFormat::q6_k &&
                      (resolved.options.lm_head_q6 ||
                       resolved.profile.precision.dense != weights::DenseFormat::q6_k);
-    req.has_dynamic_moe_lora = std::any_of(
-        resolved.options.loras.begin(), resolved.options.loras.end(),
-        [](const LoraAdapterSpec& l) noexcept { return l.mode == LoraMode::dynamic; });
     req.is_embed_host = resolved.options.overrides.is_embed_host;
     req.vision_mode = resolved.profile.vision_mode;
     req.is_vision_explicit = resolved.options.overrides.vision_mode.has_value() ||
@@ -1176,6 +1179,7 @@ models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
     for (const LoraAdapterSpec& lora : resolved.options.loras) {
         cfg.loras.emplace_back(lora.path, lora.strength);
     }
+    cfg.use_dynamic_lora = resolved.options.lora_mode == LoraMode::dynamic;
     cfg.vision_mode = memory_plan.vision_mode;
     if (cfg.vision_mode != gpu::VisionMode::off && selection.footprint.vision_bytes) {
         cfg.vision_layout = models::vision_host::Layout{selection.footprint.vision_bytes,
@@ -1356,6 +1360,11 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     out.drafter_required = enable_spec && requires_drafter(resolved.options);
     const bool wants_drafter = enable_spec && resolved.profile.drafter != draft::Kind::none;
     auto probe = build_footprint_probe_input(resolved, out.detected, wants_drafter);
+    const auto* target_family = models::find_family(out.detected.family);
+    if (probe.use_dynamic_lora &&
+        (target_family == nullptr || !target_family->caps.supports_dynamic_lora)) {
+        throw std::invalid_argument("--lora-mode dynamic is not supported for this model family");
+    }
     probe.facts = out.facts;
     probe.supports_nvfp4_gemm = primary.supports_nvfp4_gemm;
     probe.host = hardware.host;

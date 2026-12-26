@@ -1011,7 +1011,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
 
     fp.embed_bytes = embed.used_bytes();
     fp.lm_head_bytes = head.used_bytes();
-    const auto factors = stack ? lora::factor_layout(*stack) : lora::FactorLayout{};
+    const auto apply = in.use_dynamic_lora ? lora::Apply::dynamic : lora::Apply::fold;
+    const auto factors = stack ? lora::factor_layout(*stack, apply) : lora::FactorLayout{};
     fp.static_dense_bytes = checked::add(dense.used_bytes(), factors.resident_bytes);
     fp.lora_stage_bytes = std::max(fp.lora_stage_bytes, factors.stage_bytes);
     if (tables.host_table) tables.host_table(bundle, cfg, fp);

@@ -136,6 +136,7 @@ class Loop {
         std::array<int, 4> checkpoint_splits{0, 0, 0, 0};
         int checkpoint_split_count = 0;
         uint64_t tenant_ns = 0;
+        int32_t lora = k_no_lora;
         bool cache_parkable = true;
         int max_new_tokens = 0;
         Sampling sampling{};

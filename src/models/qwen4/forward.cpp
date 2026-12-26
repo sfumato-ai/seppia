@@ -1909,11 +1909,53 @@ void Qwen4Runtime::run_ple_layer(nn::Ctx& c, const LayerWeights& lw,
     }
 }
 
+void Qwen4Runtime::add_lora(nn::Ctx& c, const LayerWeights& lw, LowRankWeights AttnLora::* part,
+                            nn::Tensor<const __nv_bfloat16> x, nn::Tensor<__nv_bfloat16> y,
+                            std::span<const LoraRows> lora_rows) const {
+    for (const LoraRows& r : lora_rows) {
+        const LowRankWeights& w = lw.loras[static_cast<std::size_t>(r.lora)].*part;
+        if (w.down.data == nullptr) continue;
+        auto scope = c.scope();
+        const int chunk_rows = r.rows <= k_max_step_rows ? kernels::dense::k_max_batch_decode_m : 0;
+        auto z = make_linear(w.down, chunk_rows)(c, x.slice(r.row_begin, r.rows));
+        if (r.row_scales != nullptr && !c.is_measuring()) {
+            kernels::dense::scale_bf16_rows_cols(z.data, z.cols, r.row_scales,
+                                                 weights_->lora_unit_scales, z.rows, z.cols,
+                                                 c.stream);
+        }
+        make_linear(w.up).add_to(c, z, y.slice(r.row_begin, r.rows));
+    }
+}
+
+uint8_t Qwen4Runtime::bind_step_loras(StepInDev& in, const BatchRequest* batch_req,
+                                      int solo_slot) const {
+    uint8_t mask = 0;
+    const auto bind = [&](int slot_id, int row_begin, int rows) {
+        const int32_t lora = state_->slot_loras.at(static_cast<std::size_t>(slot_id));
+        if (lora == k_no_lora) return;
+        SEPPIA_CHECK(row_begin >= 0 && rows <= k_max_step_rows - row_begin,
+                     "qwen4: step rows exceed the LoRA table");
+        std::fill_n(in.lora_scales[lora] + row_begin, rows, 1.0f);
+        mask |= static_cast<uint8_t>(1u << lora);
+    };
+    if (batch_req == nullptr) {
+        bind(solo_slot, 0, k_max_step_rows);
+        return mask;
+    }
+    for (const SlotInput& slot :
+         batch_req->slots.first(static_cast<std::size_t>(batch_req->active_slots))) {
+        if (slot.slot_id >= 0) {
+            bind(slot.slot_id, slot.offset_rows, 1 + std::max(0, slot.draft_tokens));
+        }
+    }
+    return mask;
+}
+
 nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
     nn::Ctx& c, const LayerWeights& lw, int gdn_idx, nn::Tensor<const __nv_bfloat16> x,
     bool x_q8_ready, bool is_prefill, const DeferredStash* deferred, int slot_id,
     std::span<const PrefillSlotSlice> prefill_slices, const BatchStepSlots* batch_slots,
-    const kernels_q4::HcWriteSpec* hc_write) const {
+    const kernels_q4::HcWriteSpec* hc_write, std::span<const LoraRows> lora_rows) const {
     const int tokens = x.rows;
     const int hidden = model_.hidden;
     const PrefillSlotSlice single_slice{slot_id, 0, tokens, 0, nullptr};
@@ -2056,6 +2098,9 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
             a = run_linear_bf16_prepared(c, lw.gdn.a, x, q8_x, &qx_gdn, 0, is_prefill);
         }
     }
+    const bool reuses_aux_scratch = !lora_rows.empty();
+    if (par_ba && reuses_aux_scratch) state_->join_event.wait(gdn_main_stream);
+    add_lora(c, lw, &AttnLora::in, x, qkvz, lora_rows);
     const bool has_merged_ba = merged_ba || merged_qkvz_ba;
     if (has_merged_ba && tokens == 1) {
         b = {ba.data, 1, shape.v_heads};
@@ -2093,6 +2138,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                           deferred->tree_spec, banks, c.stream, ba_stride);
         }
         emit_attn_out(c, lw.gdn.out, core_out, out, out_q8, hc_write, nullptr, is_prefill);
+        add_lora(c, lw, &AttnLora::out, core_out, out, lora_rows);
         return out;
     }
 
@@ -2219,7 +2265,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
     nn::QuantAct qx_out{};
     const bool use_strided_z = merged_qkvz && tokens > 1;
     const bool can_fused_out_quant =
-        is_prefill && hc_write == nullptr && !norm_done && shape.head_dim == 128 &&
+        is_prefill && hc_write == nullptr && lora_rows.empty() && !norm_done &&
+        shape.head_dim == 128 &&
         (shape.v_heads == 8 || shape.v_heads == 16 || shape.v_heads == 32 || shape.v_heads == 64) &&
         tokens > kernels::dense::k_max_decode_m &&
         !uses_direct_dense_path(lw.gdn.out, tokens, cfg_.facts, cfg_.profile.precision.paths);
@@ -2276,6 +2323,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
     }
     emit_attn_out(c, lw.gdn.out, core_out, out, out_q8, hc_write, qx_out.valid() ? &qx_out : nullptr,
                   is_prefill);
+    add_lora(c, lw, &AttnLora::out, core_out, out, lora_rows);
     return out;
 }
 
@@ -2284,7 +2332,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
     bool x_q8_ready, int pos0, const int64_t* pos_dev, const int32_t* mrope_thw, bool is_prefill,
     bool sparse_qsa, const DeferredStash* deferred, int slot_id, const int32_t* block_table,
     std::span<const PrefillSlotSlice> prefill_slices, const BatchStepSlots* batch_slots,
-    const kernels_q4::HcWriteSpec* hc_write) const {
+    const kernels_q4::HcWriteSpec* hc_write, std::span<const LoraRows> lora_rows) const {
     const int tokens = x.rows;
     const QsaDims d = qsa_dims_of(model_);
     const kernels::attn::GqaShape shape = gqa_shape_of(model_);
@@ -2399,9 +2447,9 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
         }
     }
 
-    nn::Tensor<__nv_bfloat16> k{}, v{};
+    nn::Tensor<__nv_bfloat16> qkv{}, k{}, v{};
     if (merged_qkv) {
-        auto qkv = run_linear_bf16_prepared(c, lw.qsa.qkv, x, q8_x, &qx_qsa, 0, is_prefill);
+        qkv = run_linear_bf16_prepared(c, lw.qsa.qkv, x, q8_x, &qx_qsa, 0, is_prefill);
         const int qkv_stride = qg_dim + 2 * kv_dim;
         proj.qg = qkv.data;
         proj.k_src = qkv.data ? (qkv.data + qg_dim) : nullptr;
@@ -2432,6 +2480,9 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
         state_->join_event.record(state_->aux_stream.get());
         c.stream = main_stream;
     }
+    const bool reuses_aux_scratch = !lora_rows.empty();
+    if (fork_idx && reuses_aux_scratch) state_->join_event.wait(main_stream);
+    add_lora(c, lw, &AttnLora::in, x, qkv, lora_rows);
 
     const int q_dim = d.q_heads * d.head_dim;
     auto q = c.alloc<__nv_bfloat16>(tokens, q_dim);
@@ -2561,6 +2612,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
     }
 
     emit_attn_out(c, lw.qsa.o, attn_out, out, attn_q8_ready, hc_write, nullptr, is_prefill);
+    add_lora(c, lw, &AttnLora::out, attn_out, out, lora_rows);
     return out;
 }
 
@@ -3054,7 +3106,8 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                              const int32_t* block_table,
                              std::span<const PrefillSlotSlice> prefill_slices,
                              const BatchStepSlots* batch_slots, HcPrefillCache* hc_cache,
-                             const HcWeights* next_hc) const {
+                             const HcWeights* next_hc,
+                             std::span<const LoraRows> lora_rows) const {
     const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(layer_idx)];
     const int tokens = hc_state.rows;
     const int hidden = model_.hidden;
@@ -3099,7 +3152,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                             x_q8_ready, hc_cache, is_prefill);
         const weights::Dense& attn_out_w = lw.full_attn ? lw.qsa.o : lw.gdn.out;
         const bool use_hc_write =
-            hc_cache == nullptr && !is_prefill && hc_count == k_hc_count &&
+            hc_cache == nullptr && !is_prefill && hc_count == k_hc_count && lora_rows.empty() &&
             kernels::dense::supports_fp8_a16(attn_out_w, tokens) &&
             hc_uses_norm_down_fp8(lw.hc_mlp, tokens, hidden, eff_hc_lowrank(model_), true);
         const kernels_q4::HcWriteSpec hc_write_spec{hc_state.data, inj_ptr};
@@ -3108,9 +3161,10 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
             lw.full_attn
                 ? run_qsa_layer(c, lw, full_attn_index(layer_idx, full_iv), x, x_q8_ready, pos0,
                                 pos_dev, mrope_thw, is_prefill, sparse_qsa, deferred, slot_id,
-                                block_table, prefill_slices, batch_slots, hc_write_ptr)
+                                block_table, prefill_slices, batch_slots, hc_write_ptr, lora_rows)
                 : run_gdn_layer(c, lw, gdn_index(layer_idx, full_iv), x, x_q8_ready, is_prefill,
-                                deferred, slot_id, prefill_slices, batch_slots, hc_write_ptr);
+                                deferred, slot_id, prefill_slices, batch_slots, hc_write_ptr,
+                                lora_rows);
         hc_q8_valid = false;
         if (hc_cache != nullptr) {
             kernels_q4::HcReadPrefillArgs ra{};
@@ -3356,6 +3410,13 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
             ? (drafter_->last_tap_layer() + 1)
             : -1;
     bool bg_proj_launched = false;
+    std::vector<LoraRows> lora_rows;
+    for (int32_t i = 0; i < k_max_dynamic_loras; ++i) {
+        if ((key.lora_mask >> i & 1) == 0) continue;
+        SEPPIA_CHECK(c.is_measuring() || state_->step_in_dev, "qwen4: LoRA rows need step inputs");
+        lora_rows.push_back(
+            {i, 0, rows, c.is_measuring() ? nullptr : state_->step_in_dev->lora_scales[i]});
+    }
 
     for (int il = 0; il < model_.num_layers; ++il) {
         run_layer(c, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
@@ -3363,7 +3424,7 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
                   hc_cache.enabled ? false : next_layer_wants_hc_q8(il, model_.num_layers, true, rows),
                   0, pos_dev, nullptr, false, sparse_qsa, def_ptr, taps_out, tok_dev, 0, bt0, {},
                   batch_slots_ptr, hc_cache_ptr,
-                  hc_cache.enabled ? next_layer_hc(il, model_.num_layers) : nullptr);
+                  hc_cache.enabled ? next_layer_hc(il, model_.num_layers) : nullptr, lora_rows);
         if (il == bg_proj_after_layer) {
             state_->draft_fork_event.record(c.stream);
             state_->draft_fork_event.wait(state_->draft_bg_stream.get());
@@ -3581,9 +3642,15 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
     }
 }
 
-model::GraphCaptureResult Qwen4Runtime::run_step_graph(const StepGraphKey& key, bool allow_graph,
-                                                       const BatchRequest* batch_req) {
+model::GraphCaptureResult Qwen4Runtime::run_step_graph(const StepGraphKey& step_key,
+                                                       bool allow_graph,
+                                                       const BatchRequest* batch_req,
+                                                       int solo_slot) {
     Stream s = stream_.get();
+    StepGraphKey key = step_key;
+    if (weights_->lora_count > 0) {
+        key.lora_mask = bind_step_loras(*state_->step_io.in_host(), batch_req, solo_slot);
+    }
     kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
                                               state_->q8_workspace.bytes());
     if (state_->kv_resident.is_active()) {
@@ -3983,6 +4050,11 @@ void Qwen4Runtime::run_prefill_chunk(std::span<PrefillSlice> slices, bool packed
         kv_slices.reserve(slices.size());
         for (const PrefillSlice& s : slices) kv_slices.push_back(s.kv);
     }
+    std::vector<LoraRows> lora_rows;
+    for (const PrefillSlice& s : slices) {
+        const int32_t lora = state_->slot_loras.at(static_cast<std::size_t>(s.kv.slot_id));
+        if (lora != k_no_lora) lora_rows.push_back({lora, s.kv.offset, s.kv.tokens});
+    }
     bool hc_norm_valid = false;
     bool hc_q8_valid = false;
     for (int il = 0; il < model_.num_layers; ++il) {
@@ -3999,7 +4071,7 @@ void Qwen4Runtime::run_prefill_chunk(std::span<PrefillSlice> slices, bool packed
                   record_taps ? taps.data : nullptr, ple_uva ? ple_tok_dev.data : nullptr,
                   packed_slices ? 0 : slices[0].kv.slot_id,
                   packed_slices ? nullptr : slices[0].kv.block_table, kv_slices, nullptr,
-                  hc_cache_ptr, next_layer_hc(il, model_.num_layers));
+                  hc_cache_ptr, next_layer_hc(il, model_.num_layers), lora_rows);
         if (il == ple_layer && use_ple_async) {
             const auto slot_idx = static_cast<std::size_t>(chunk_ple_slot);
             state_->ple_consumed_event[slot_idx].record(stream_.get());
@@ -4171,7 +4243,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         const StepGraphKey key{static_cast<uint8_t>(short_bucket_rows), StepHeadKind::prefill_last,
                                StepKind::batch_verify,
                                current_step_flags(true, sparse_qsa, overlap_ctx_proj), 1};
-        (void)run_step_graph(key, graphs_enabled_, nullptr);
+        (void)run_step_graph(key, graphs_enabled_, nullptr, slot_id);
 
         if (state_->num_gdn > 0) {
             PendingGdnState next_pending{};

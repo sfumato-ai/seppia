@@ -773,10 +773,14 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.advanced_option("--ple-cache", "auto|off|SIZE",
                        "bounded host-RAM cache for direct-streamed PLE table (e.g. 512mb, 1gb)",
                        &f.ple_cache);
-    ap.advanced_option("--lora", "PATH[:SCALE]",
-                       "GGUF or Safetensors/PEFT LoRA adapter folded into dense weights at load "
+    ap.advanced_option("--lora", "[NAME=]PATH[:SCALE]",
+                       "GGUF or Safetensors/PEFT LoRA adapter applied as --lora-mode says "
                        "(repeatable, default scale 1.0)",
                        &f.lora);
+    ap.advanced_option("--lora-mode", "{" + join_names(k_lora_mode_names) + "}",
+                       "folded: merge --lora into the weights; dynamic: serve each adapter as a "
+                       "model NAME (default: file name) over the unchanged base (default: folded)",
+                       &f.lora_mode, enum_choices(k_lora_mode_names));
     ap.advanced_option("--extra-weights", "PATH",
                        "additional weight overlay file/directory (GGUF, Safetensors, or Pack v3; repeatable)",
                        &f.extra_weights);
@@ -824,6 +828,12 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
                        "fail on any [seppia:perf:warn] fast-path drop or fallback (default: off)",
                        &f.strict_fastpath, "on", is_toggle_token);
     ap.alias("--no-strict-fastpath", "--strict-fastpath", "off");
+}
+
+void require_folded_loras(const Options& options) {
+    if (options.lora_mode == LoraMode::dynamic) {
+        throw ArgError("--lora-mode dynamic selects adapters per request, which needs 'seppia serve'");
+    }
 }
 
 Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool default_kv_disk) {
@@ -948,11 +958,17 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         opt.extra_weights.push_back(os::path_from_utf8(raw));
     }
     if (f.verify_pack) opt.verify_pack = true;
+    if (ap.given("--lora-mode")) {
+        opt.lora_mode = parse::named("--lora-mode", f.lora_mode, k_lora_mode_names);
+    }
     for (const std::string& raw : f.lora) {
-        const PathWithScale parsed = parse_scale_suffix("--lora", raw);
-        std::string id = os::path_utf8(parsed.path.stem());
+        const std::size_t name_end = raw.find('=');
+        const bool has_name = name_end != std::string::npos && raw.find_first_of("/\\") > name_end;
+        const PathWithScale parsed =
+            parse_scale_suffix("--lora", has_name ? raw.substr(name_end + 1) : raw);
+        std::string id = has_name ? raw.substr(0, name_end) : os::path_utf8(parsed.path.stem());
         if (id.empty()) id = os::path_utf8(parsed.path);
-        opt.loras.push_back(LoraAdapterSpec{std::move(id), parsed.path, parsed.scale, LoraMode::folded});
+        opt.loras.push_back(LoraAdapterSpec{std::move(id), parsed.path, parsed.scale});
     }
     if (ap.given("--layer-policy")) {
         weights::validate_overrides_syntax(f.layer_policy);

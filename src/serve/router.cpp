@@ -38,6 +38,13 @@ struct ModelSlot {
 
 namespace {
 
+std::vector<std::string> dynamic_lora_names(const ModelSpec& spec) {
+    std::vector<std::string> names;
+    if (spec.engine_options.lora_mode != LoraMode::dynamic) return names;
+    for (const LoraAdapterSpec& lora : spec.engine_options.loras) names.push_back(lora.id);
+    return names;
+}
+
 uint64_t hash_bytes(uint64_t h, std::string_view s) noexcept {
     h = math::hash_combine(h, static_cast<uint64_t>(s.size()));
     for (unsigned char c : s) {
@@ -56,7 +63,7 @@ void compute_model_spec_hashes(const ModelSpec& spec, const Engine& engine,
             mh = hash_bytes(mh, l.id);
             mh = hash_bytes(mh, os::path_utf8(l.path));
             mh = math::hash_combine(mh, static_cast<uint64_t>(std::bit_cast<uint32_t>(l.strength)));
-            mh = math::hash_combine(mh, static_cast<uint64_t>(l.mode));
+            mh = math::hash_combine(mh, static_cast<uint64_t>(spec.engine_options.lora_mode));
         }
     } catch (...) {
     }
@@ -238,6 +245,14 @@ ModelPin& ModelPin::operator=(ModelPin&& other) noexcept {
     return *this;
 }
 
+std::optional<int32_t> ModelPin::lora_of(std::string_view served_name) const {
+    if (served_name == slot_->id) return k_no_lora;
+    const auto names = dynamic_lora_names(slot_->spec);
+    const auto it = std::ranges::find(names, served_name);
+    if (it == names.end()) return std::nullopt;
+    return static_cast<int32_t>(it - names.begin());
+}
+
 void ModelPin::release() noexcept {
     if (!slot_) return;
     handle_.reset();
@@ -290,6 +305,13 @@ void validate_router_options(std::vector<ModelSpec>& specs, const RouterOptions&
             throw std::invalid_argument("model '" + spec.id + "' has negative device index");
         }
         spec.engine_options.device_index = spec.device_indices[0];
+    }
+    for (const ModelSpec& spec : specs) {
+        for (const std::string& name : dynamic_lora_names(spec)) {
+            if (!seen_ids.insert(name).second) {
+                throw std::invalid_argument("--lora name is already served: " + name);
+            }
+        }
     }
 }
 
@@ -423,6 +445,15 @@ std::shared_ptr<ModelSlot> ModelRouter::find_slot_locked(std::string_view id) co
     if (id.empty() && catalog_.size() == 1) return catalog_[0];
     const auto it = by_id_.find(id);
     return it == by_id_.end() ? nullptr : it->second;
+}
+
+std::shared_ptr<ModelSlot> ModelRouter::find_served_locked(std::string_view name) const {
+    if (auto slot = find_slot_locked(name)) return slot;
+    for (const auto& slot : catalog_) {
+        const auto names = dynamic_lora_names(slot->spec);
+        if (std::ranges::find(names, name) != names.end()) return slot;
+    }
+    return nullptr;
 }
 
 bool ModelRouter::has_conflicting_pending_swap_locked(const ModelSlot& slot) const {
@@ -695,7 +726,7 @@ AcquireResult ModelRouter::try_acquire_ready(std::string_view id) {
     if (draining_ || closing_ || closed_) {
         return {{}, {RouterError::server_draining, "server is draining"}};
     }
-    auto target = find_slot_locked(id);
+    auto target = find_served_locked(id);
     if (!target) {
         return {{}, {RouterError::unknown_model, "unknown model '" + std::string(id) + "'"}};
     }
@@ -722,7 +753,7 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
         if (draining_ || closing_ || closed_) {
             return {{}, {RouterError::server_draining, "server is draining"}};
         }
-        target = find_slot_locked(id);
+        target = find_served_locked(id);
         if (!target) {
             return {{}, {RouterError::unknown_model, "unknown model '" + std::string(id) + "'"}};
         }
@@ -998,6 +1029,16 @@ bool ModelRouter::has_model(std::string_view id) const noexcept {
     return find_slot_locked(id) != nullptr;
 }
 
+bool ModelRouter::serves(std::string_view name) const {
+    std::lock_guard lk(router_mu_);
+    return find_served_locked(name) != nullptr;
+}
+
+bool ModelRouter::has_single_name() const {
+    std::lock_guard lk(router_mu_);
+    return catalog_.size() == 1 && catalog_[0]->spec.engine_options.lora_mode != LoraMode::dynamic;
+}
+
 std::size_t ModelRouter::catalog_size() const noexcept {
     std::lock_guard lk(router_mu_);
     return catalog_.size();
@@ -1014,6 +1055,7 @@ std::vector<ModelSnapshot> ModelRouter::list() const {
         ModelState state;
         std::size_t parked_bytes;
         SlotPin read_lease;
+        std::vector<std::string> loras;
     };
     std::vector<RawSlot> raw;
     {
@@ -1021,7 +1063,8 @@ std::vector<ModelSnapshot> ModelRouter::list() const {
         raw.reserve(catalog_.size());
         for (const auto& s : catalog_) {
             raw.push_back(RawSlot{s, s->state, s->parked_bytes,
-                                  SlotPin::acquire_locked(s, true, closing_ || closed_)});
+                                  SlotPin::acquire_locked(s, true, closing_ || closed_),
+                                  dynamic_lora_names(s->spec)});
         }
     }
     std::vector<ModelSnapshot> out;
@@ -1031,6 +1074,7 @@ std::vector<ModelSnapshot> ModelRouter::list() const {
         const auto& sc = r.read_lease.scheduler();
         ModelSnapshot snap{};
         snap.id = r.slot->id;
+        snap.loras = r.loras;
         snap.state = r.state;
         snap.device_indices = r.slot->spec.device_indices;
         snap.max_model_len = h ? h->max_model_len : r.slot->spec.max_model_len;
@@ -1055,7 +1099,9 @@ std::vector<ModelSnapshot> ModelRouter::list() const {
 
 std::optional<ModelSnapshot> ModelRouter::find(std::string_view id) const {
     for (ModelSnapshot& snap : list()) {
-        if (snap.id == id) return std::move(snap);
+        if (snap.id == id || std::ranges::find(snap.loras, id) != snap.loras.end()) {
+            return std::move(snap);
+        }
     }
     return std::nullopt;
 }
@@ -1473,6 +1519,13 @@ RouterResult ModelRouter::reload_with_loras_serialized(const std::shared_ptr<Mod
         }
         if (slot->state == ModelState::loading || slot->state == ModelState::draining) {
             return {RouterError::busy, "model is currently transitioning"};
+        }
+        for (const LoraAdapterSpec& lora : loras) {
+            if (slot->spec.engine_options.lora_mode != LoraMode::dynamic) break;
+            const auto owner = find_served_locked(lora.id);
+            if (owner && (owner != slot || lora.id == slot->id)) {
+                return {RouterError::unsupported, "name is already served: '" + lora.id + "'"};
+            }
         }
         if (slot->state != ModelState::ready) {
             if (slot->state == ModelState::parked) {

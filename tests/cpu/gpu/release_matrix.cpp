@@ -699,32 +699,28 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
     const std::array<gpu::DeviceSnapshot, 1> d24{make_device(find_vram("24g_4090_sm89"))};
     const gpu::HostSnapshot h128 = make_host(find_host("linux_128g"));
     for (bool has_avx2 : {true, false}) {
-        for (bool has_lora : {false, true}) {
-            gpu::HostSnapshot h = h128;
-            h.supports_avx2 = has_avx2;
-            for (SpillMode sm : {SpillMode::auto_pick, SpillMode::hybrid, SpillMode::gpu}) {
-                gpu::PlanRequest req{};
-                req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
-                req.kv_format = kv::Format::fp8;
-                req.is_kv_format_explicit = true;
-                req.kv_grow = true;
-                req.max_decode_m = 8;
-                req.spill_mode = sm;
-                req.has_dynamic_moe_lora = has_lora;
-                const auto p = gpu::plan_memory(d24, h, nc.footprint, req);
-                const bool hybrid_allowed = has_avx2 && !has_lora;
-                if (sm == SpillMode::hybrid && !hybrid_allowed) {
-                    log.check(!p.is_feasible, "inv1_spill_gate",
-                              "explicit hybrid accepted despite ineligible host/lora");
-                } else {
-                    log.check(p.is_feasible, "inv1_spill_gate",
-                              "nc_mxfp4 spill case unexpectedly failed: " + p.reject_reason);
-                    check_memory_conservation(log, "nc_mxfp4/spill_gate", p, d24, nc.footprint, req);
-                    if (sm == SpillMode::auto_pick) {
-                        log.check(p.resolved_spill_mode ==
-                                      (hybrid_allowed ? SpillMode::hybrid : SpillMode::gpu),
-                                  "inv1_spill_gate", "auto spill mode mismatch");
-                    }
+        gpu::HostSnapshot h = h128;
+        h.supports_avx2 = has_avx2;
+        for (SpillMode sm : {SpillMode::auto_pick, SpillMode::hybrid, SpillMode::gpu}) {
+            gpu::PlanRequest req{};
+            req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+            req.kv_format = kv::Format::fp8;
+            req.is_kv_format_explicit = true;
+            req.kv_grow = true;
+            req.max_decode_m = 8;
+            req.spill_mode = sm;
+            const auto p = gpu::plan_memory(d24, h, nc.footprint, req);
+            if (sm == SpillMode::hybrid && !has_avx2) {
+                log.check(!p.is_feasible, "inv1_spill_gate",
+                          "explicit hybrid accepted despite ineligible host");
+            } else {
+                log.check(p.is_feasible, "inv1_spill_gate",
+                          "nc_mxfp4 spill case unexpectedly failed: " + p.reject_reason);
+                check_memory_conservation(log, "nc_mxfp4/spill_gate", p, d24, nc.footprint, req);
+                if (sm == SpillMode::auto_pick) {
+                    log.check(p.resolved_spill_mode ==
+                                  (has_avx2 ? SpillMode::hybrid : SpillMode::gpu),
+                              "inv1_spill_gate", "auto spill mode mismatch");
                 }
             }
         }

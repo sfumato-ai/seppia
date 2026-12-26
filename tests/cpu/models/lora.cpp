@@ -276,6 +276,34 @@ void test_gguf_rank1_1d_and_stacking() {
     lora::KeyOps bad_arch = policy;
     bad_arch.expected_arch = "other_arch";
     SEPPIA_TEST_THROWS((void)lora::open(files, linears, bad_arch), std::runtime_error);
+
+    const lora::File dynamic_files[] = {
+        {g1, 0.5f, lora::Apply::dynamic},
+        {g2, 0.75f, lora::Apply::dynamic},
+    };
+    const lora::Stack dynamic = lora::open(dynamic_files, linears, policy);
+    SEPPIA_TEST_CHECK(!lora::has_entries(dynamic, lora::Apply::fold, "blk.0.attn_qkv_gate.weight"));
+    std::size_t factor_values = 0;
+    for (const std::size_t file : {std::size_t{0}, std::size_t{1}}) {
+        const auto low = lora::read_low_rank(dynamic, file, "blk.0.attn_qkv_gate.weight", 9);
+        SEPPIA_TEST_EQ(low.down.size(), static_cast<std::size_t>(low.rank * 8));
+        SEPPIA_TEST_EQ(low.up.size(), static_cast<std::size_t>(9 * low.rank));
+        factor_values += static_cast<std::size_t>(low.rank) * (8 + 8);
+        for (int row = 0; row < 9; ++row) {
+            float delta = 0.0f;
+            for (int r = 0; r < low.rank; ++r) {
+                delta += low.up[static_cast<std::size_t>(row * low.rank + r)] *
+                         low.down[static_cast<std::size_t>(r * 8)];
+            }
+            const float want = file == 0 ? (row < 4 ? 1.0f : 0.0f)
+                                         : (row >= 4 && row < 8 ? -0.1875f : 0.0f);
+            SEPPIA_TEST_NEAR(delta, want, 1e-6f);
+        }
+    }
+    SEPPIA_TEST_EQ(lora::factor_layout(dynamic, lora::Apply::dynamic).resident_bytes,
+                   factor_values * sizeof(uint16_t));
+    SEPPIA_TEST_THROWS((void)lora::read_low_rank(dynamic, 1, "blk.0.attn_qkv_gate.weight", 7),
+                       std::runtime_error);
 }
 
 void test_invalid_inputs_rejected() {

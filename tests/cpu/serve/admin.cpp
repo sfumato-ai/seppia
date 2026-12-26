@@ -969,6 +969,50 @@ void test_f4d_admin_lora_jail_sigterm_fast_cancel_zdr_and_bias_verify() {
     std::filesystem::remove(outside_cfg);
 }
 
+void test_dynamic_lora_over_http() {
+    const auto fmt = test::make_qwen4_chat_format();
+    serve::ModelSpec spec;
+    spec.id = "base";
+    spec.max_model_len = 4096;
+    spec.engine_options.lora_mode = LoraMode::dynamic;
+    spec.engine_options.loras = {{"poet", "/tmp/p.gguf"}};
+    FakeEngine* engine = nullptr;
+    serve::ModelRouter router({spec}, {}, [&](const serve::ModelSpec& s) -> serve::LoadedModel {
+        auto fake = std::make_unique<FakeEngine>(test::make_reply_cfg(s.id, fmt, "</think>hi<|im_end|>"));
+        engine = fake.get();
+        return {std::move(fake), fmt};
+    });
+    SEPPIA_TEST_CHECK(router.load("base").ok());
+    serve::ServerOptions opts;
+    opts.model_id = "base";
+    serve::Server server(router, opts);
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+    httplib::Client client("127.0.0.1", server.port());
+    client.set_read_timeout(5, 0);
+
+    const auto models = test::get_json(client, "/v1/models", 200).at("data");
+    SEPPIA_TEST_EQ(models.size(), std::size_t{2});
+    SEPPIA_TEST_CHECK(!models[0].contains("parent"));
+    SEPPIA_TEST_EQ(models[1].at("id").get<std::string>(), std::string("poet"));
+    SEPPIA_TEST_EQ(models[1].at("parent").get<std::string>(), std::string("base"));
+    SEPPIA_TEST_EQ(test::get_json(client, "/v1/models/poet", 200), models[1]);
+
+    for (const std::string name : {"poet", "base"}) {
+        const auto reply = test::post_json(client, "/v1/chat/completions", test::chat_req(name, "hi"), 200);
+        SEPPIA_TEST_EQ(reply.at("model").get<std::string>(), name);
+        SEPPIA_TEST_EQ(engine->calls().back().lora, name == "poet" ? 0 : -1);
+        auto streamed = test::chat_req(name, "hi");
+        streamed["stream"] = true;
+        const auto sse = test::post_raw(client, "/v1/chat/completions", streamed.dump(), 200);
+        SEPPIA_TEST_CHECK(sse.body.find("\"model\":\"" + name + "\"") != std::string::npos);
+    }
+    const auto calls = engine->calls().size();
+    (void)test::post_json(client, "/v1/chat/completions", test::chat_req("peot", "hi"), 404);
+    SEPPIA_TEST_EQ(engine->calls().size(), calls);
+    server.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -980,5 +1024,6 @@ int main() {
         test_admin_host_zdr_count_tokens_and_tenant_isolation();
         test_wave_r4_two_phase_rl_gguf_lora_concurrency_cache_409_and_max_batch();
         test_f4d_admin_lora_jail_sigterm_fast_cancel_zdr_and_bias_verify();
+        test_dynamic_lora_over_http();
     });
 }

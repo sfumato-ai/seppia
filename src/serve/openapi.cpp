@@ -208,6 +208,7 @@ void add_core_schemas(Json& schemas) {
                                               {"top_k", nullable("integer")}});
     schemas["ModelCard"] =
         obj_schema({{"id", prim("string")},
+                    {"parent", prim("string")},
                     {"object", str_const("model")},
                     {"created", prim("integer")},
                     {"owned_by", prim("string")},
@@ -696,9 +697,9 @@ void add_admin_paths(Json& paths) {
          "AdminModelOpRequest", false, "AdminModelOpResponse"},
         {"/admin/models/wake", "adminModelWake", "Restore parked model weights to VRAM",
          "AdminModelOpRequest", false, "AdminModelOpResponse"},
-        {"/admin/lora/load", "adminLoraLoad", "Load and fold a LoRA adapter from --lora-dir",
+        {"/admin/lora/load", "adminLoraLoad", "Load a LoRA adapter from --lora-dir",
          "AdminLoraLoadRequest", true, "AdminLoraOpResponse"},
-        {"/admin/lora/unload", "adminLoraUnload", "Unload a folded LoRA adapter",
+        {"/admin/lora/unload", "adminLoraUnload", "Unload a LoRA adapter",
          "AdminLoraUnloadRequest", true, "AdminLoraOpResponse"},
     };
     for (const AdminPostRoute& r : k_admin_posts) {

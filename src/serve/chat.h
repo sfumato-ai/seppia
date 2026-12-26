@@ -97,6 +97,7 @@ class ChatDispatcher {
     bool is_zdr() const noexcept { return zdr_; }
 
     Json model_card(const ModelSnapshot& snap) const;
+    Json lora_card(const ModelSnapshot& base, std::string_view lora) const;
     Json models_list_json() const;
     std::optional<Json> model_card_by_id(std::string_view id) const;
     Json health_json(bool is_ready, bool is_draining) const;

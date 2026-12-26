@@ -54,6 +54,7 @@ class FakeEngine final : public Engine {
         bool cancelled = false;
         bool done = false;
         bool cache_prompt = true;
+        int32_t lora = k_no_lora;
     };
 
     explicit FakeEngine(FakeConfig config = {});
