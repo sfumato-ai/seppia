@@ -95,9 +95,10 @@ void test_promotion_requires_same_generation_and_all_bytes() {
             return host->restore_chunked(
                 hit.id, bytes,
                 [&](std::size_t off, std::size_t len, const std::byte* ptr, bool pinned, Stream s) {
-                    SEPPIA_TEST_EQ(pinned, promote);
+                    SEPPIA_TEST_EQ(pinned, false);
                     CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(dev.data()) + off, ptr, len,
                                                cudaMemcpyHostToDevice, s));
+                    cuda::sync_setup(s);
                     return true;
                 },
                 stream.get());

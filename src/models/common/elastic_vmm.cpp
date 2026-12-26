@@ -190,6 +190,11 @@ bool MoeCache::can_become_direct() const noexcept {
     return true;
 }
 
+std::size_t MoeCache::bytes_to_full_direct() const {
+    if (!can_become_direct()) return std::numeric_limits<std::size_t>::max();
+    return moe_bytes_to_full_direct(snapshot_moe_specs(*this));
+}
+
 int MoeCache::direct_experts() const noexcept {
     if (spill != nullptr) return 0;
     int total = 0;
@@ -220,7 +225,7 @@ void MoeCache::report(std::span<gpu::LayerExpertPlan> placement) const {
 }
 
 void MoeCache::fill(int device, Stream stream,
-                    const std::function<void(bool, bool)>& bind_dispatch) {
+                    const std::function<void(bool, bool)>& bind_dispatch, bool allow_direct) {
     cuda::DeviceGuard guard(device);
     if (spill) return spill->fill(stream);
     if (planes.empty() || layers.empty()) return;
@@ -233,7 +238,7 @@ void MoeCache::fill(int device, Stream stream,
         ledger.verify(std::span(&dev_res, 1));
     };
     std::vector<int> counts;
-    bool remap_only = false;
+    bool remap_only = !allow_direct;
     for (;;) {
         verify();
         const auto base = snapshot_moe_specs(*this);

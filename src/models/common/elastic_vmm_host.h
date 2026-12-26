@@ -129,6 +129,7 @@ ElasticFillCeilings compute_elastic_fill_ceilings(std::size_t vram_floor_bytes,
                                                   std::size_t headroom_bytes) noexcept;
 std::size_t kv_plane_target_bytes(const KvPlaneSpec& plane, int pages);
 std::size_t moe_plane_target_bytes(const MoePlaneSpec& plane, int slots);
+std::size_t moe_bytes_to_full_direct(std::span<const MoePlaneSpec> planes);
 std::vector<int> fit_cache_prefix(const gpu::Snapshot& snapshot, int device,
                                   std::span<const gpu::CacheLayer> layers,
                                   std::span<const MoePlaneSpec> planes);

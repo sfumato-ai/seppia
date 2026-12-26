@@ -261,11 +261,20 @@ __device__ __forceinline__ void run_par_select_emit_512(
     __syncthreads();
 }
 
+__device__ __forceinline__ int qsa_eff_top_blocks(int top_blocks, int64_t p0, int64_t depth,
+                                                  int compress_ratio) noexcept {
+    if (depth < 0 || top_blocks <= 1) return top_blocks;
+    const int64_t extra = ((p0 + depth + 1) / compress_ratio) - (p0 / compress_ratio);
+    if (extra <= 0) return top_blocks;
+    return static_cast<int>(extra) < top_blocks ? (top_blocks - static_cast<int>(extra)) : 1;
+}
+
 __global__ void __launch_bounds__(k_fused_topk_nt, 2)
 qsa_select_hist_kernel(const float* __restrict__ scores, int compress_ratio, int top_blocks,
                        int64_t pos0_val, const int64_t* __restrict__ pos_dev, int max_blocks,
                        char* __restrict__ aux_base, int32_t* __restrict__ selected_blocks,
-                       int32_t* __restrict__ selected_counts, bool tree_mode, bool sort_output,
+                       int32_t* __restrict__ selected_counts, bool tree_mode,
+                       const TreeSpec* __restrict__ tree_spec, bool sort_output,
                        int row_offset = 0) {
     __shared__ alignas(16) uint32_t hist[k_topk_par_hist_bins];
     __shared__ uint64_t top_items[k_qsa_max_top_blocks];
@@ -282,9 +291,15 @@ qsa_select_hist_kernel(const float* __restrict__ scores, int compress_ratio, int
     const int lane = tid & 31;
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int64_t n_vis = (tree_mode ? p0 : (p0 + mi_global + 1)) / compress_ratio;
+    const bool eff_tree = tree_mode && !is_linear_tree_spec(tree_spec);
+    const int64_t n_vis = (eff_tree ? p0 : (p0 + mi_global + 1)) / compress_ratio;
     const int n_blocks = n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks;
-    const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
+    const int eff_top =
+        (eff_tree && tree_spec != nullptr && mi_global < k_max_tree_nodes)
+            ? qsa_eff_top_blocks(top_blocks, p0,
+                                 static_cast<int64_t>(tree_spec->depth[mi_global]), compress_ratio)
+            : top_blocks;
+    const int k = n_blocks < eff_top ? n_blocks : eff_top;
 
     const int eff_parts = par_eff_parts(n_blocks, parts);
     if (p >= eff_parts) return;
@@ -303,7 +318,8 @@ __global__ void __launch_bounds__(k_fused_topk_nt, 2)
 qsa_select_emit_kernel(const float* __restrict__ scores, int compress_ratio, int top_blocks,
                        int64_t pos0_val, const int64_t* __restrict__ pos_dev, int max_blocks,
                        char* __restrict__ aux_base, int32_t* __restrict__ selected_blocks,
-                       int32_t* __restrict__ selected_counts, bool tree_mode, bool sort_output,
+                       int32_t* __restrict__ selected_counts, bool tree_mode,
+                       const TreeSpec* __restrict__ tree_spec, bool sort_output,
                        int row_offset = 0) {
     __shared__ uint32_t hist[k_topk_hist_bins];
     __shared__ uint64_t top_items[k_qsa_max_top_blocks];
@@ -324,9 +340,15 @@ qsa_select_emit_kernel(const float* __restrict__ scores, int compress_ratio, int
     if (row->single_cta_done != 0u) return;
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int64_t n_vis = (tree_mode ? p0 : (p0 + mi_global + 1)) / compress_ratio;
+    const bool eff_tree = tree_mode && !is_linear_tree_spec(tree_spec);
+    const int64_t n_vis = (eff_tree ? p0 : (p0 + mi_global + 1)) / compress_ratio;
     const int n_blocks = n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks;
-    const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
+    const int eff_top =
+        (eff_tree && tree_spec != nullptr && mi_global < k_max_tree_nodes)
+            ? qsa_eff_top_blocks(top_blocks, p0,
+                                 static_cast<int64_t>(tree_spec->depth[mi_global]), compress_ratio)
+            : top_blocks;
+    const int k = n_blocks < eff_top ? n_blocks : eff_top;
     const int eff_parts = par_eff_parts(n_blocks, parts);
     if (p >= eff_parts) return;
 
@@ -342,7 +364,8 @@ __global__ void __launch_bounds__(k_fused_topk_nt, 2)
 qsa_select_single_kernel(const float* __restrict__ scores, int compress_ratio, int top_blocks,
                          int64_t pos0_val, const int64_t* __restrict__ pos_dev, int max_blocks,
                          int32_t* __restrict__ selected_blocks,
-                         int32_t* __restrict__ selected_counts, bool tree_mode, bool sort_output) {
+                         int32_t* __restrict__ selected_counts, bool tree_mode,
+                         const TreeSpec* __restrict__ tree_spec, bool sort_output) {
     __shared__ SingleCtaSmem smem;
 
     const int mi = static_cast<int>(blockIdx.y);
@@ -351,9 +374,15 @@ qsa_select_single_kernel(const float* __restrict__ scores, int compress_ratio, i
     const int lane = tid & 31;
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int64_t n_vis = (tree_mode ? p0 : (p0 + mi + 1)) / compress_ratio;
+    const bool eff_tree = tree_mode && !is_linear_tree_spec(tree_spec);
+    const int64_t n_vis = (eff_tree ? p0 : (p0 + mi + 1)) / compress_ratio;
     const int n_blocks = n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks;
-    const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
+    const int eff_top =
+        (eff_tree && tree_spec != nullptr && mi < k_max_tree_nodes)
+            ? qsa_eff_top_blocks(top_blocks, p0, static_cast<int64_t>(tree_spec->depth[mi]),
+                                 compress_ratio)
+            : top_blocks;
+    const int k = n_blocks < eff_top ? n_blocks : eff_top;
 
     if (tid == 0 && selected_counts != nullptr) selected_counts[mi] = k;
     select_single_cta_512_sampled(scores + static_cast<std::size_t>(mi) * max_blocks, n_blocks, k,
@@ -374,7 +403,6 @@ __device__ __forceinline__ int qsa_find_slot_for_row(const SlotInput* __restrict
     return -1;
 }
 
-constexpr int k_slot_score_mqs = 8;
 constexpr int k_slot_tc_nw = 4;
 constexpr int k_slot_tc_nt = k_slot_tc_nw * 32;
 constexpr int k_slot_tc_bm = 16;
@@ -398,128 +426,6 @@ __device__ __forceinline__ void stage_slot_q_head(uint16_t* dst, const uint16_t*
         cp_async16(dst + swizzle_chunk<k_slot_tc_dch>(r, c), src, bytes);
     }
     cp_async_commit();
-}
-
-__global__ void __launch_bounds__(256, 2)
-qsa_score_slots_paged_kernel(const uint16_t* __restrict__ q_idx,
-                             const uint8_t* __restrict__ k_pool_fp8,
-                             const uint16_t* __restrict__ q_weights_bf16, float eff_scale,
-                             const int32_t* __restrict__ block_tables, int max_pages_per_slot,
-                             const SlotInput* __restrict__ slots_dev, int bucket_slots,
-                             int q_heads, int compress_ratio, int max_blocks,
-                             bool read_only_verify, float* __restrict__ scores,
-                             char* __restrict__ aux_base, uint32_t zero_opaque) {
-    __shared__ uint16_t s_q[k_slot_score_mqs][k_max_qsa_heads][k_qsa_head_dim];
-    __shared__ float s_w[k_slot_score_mqs][k_max_qsa_heads];
-    static_assert(sizeof(s_q) + sizeof(s_w) <= 40960u, "qsa_score_slots_paged SMEM > 40 KiB");
-
-    const int b_slot = static_cast<int>(blockIdx.y);
-    if (b_slot >= bucket_slots) return;
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-
-    pdl_wait_fenced(zero_opaque);
-    const SlotInput slot = slots_dev[b_slot];
-    if (slot.slot_id < 0) {
-        pdl_launch_dependents();
-        return;
-    }
-
-    const int n_rows = 1 + slot.draft_tokens;
-    if (blockIdx.x == 0 && aux_base != nullptr) {
-        for (int rq = 0; rq < n_rows; ++rq) {
-            zero_par_row_aux(aux_base, slot.offset_rows + rq, tid, 256);
-        }
-    }
-    const int max_n_vis =
-        (read_only_verify ? slot.seq_tokens : (slot.seq_tokens + n_rows)) / compress_ratio;
-    const int max_slot_blocks = max_n_vis < max_blocks ? max_n_vis : max_blocks;
-    const int blocks_per_cta = 8 * 4;
-    const int b_first = static_cast<int>(blockIdx.x) * blocks_per_cta;
-    if (b_first >= max_slot_blocks) {
-        pdl_launch_dependents();
-        return;
-    }
-
-    const bool has_weights = (q_weights_bf16 != nullptr);
-    const int32_t* const bt =
-        block_tables + static_cast<int64_t>(slot.slot_id) * max_pages_per_slot;
-    const int blocks_per_page = k_kv_page_tokens / compress_ratio;
-    const int grid_stride = static_cast<int>(gridDim.x) * blocks_per_cta;
-
-    for (int q0 = 0; q0 < n_rows; q0 += k_slot_score_mqs) {
-        const int n_sub = (n_rows - q0 < k_slot_score_mqs) ? (n_rows - q0) : k_slot_score_mqs;
-        for (int idx = tid; idx < n_sub * q_heads; idx += 256) {
-            const int rq = idx / q_heads;
-            const int h = idx - rq * q_heads;
-            const int row_idx = slot.offset_rows + q0 + rq;
-            s_w[rq][h] = has_weights
-                             ? __bfloat162float(__ushort_as_bfloat16(pdl_load_gpu_relaxed_u16(
-                                   q_weights_bf16 + static_cast<int64_t>(row_idx) * q_heads + h)))
-                             : 1.0f;
-        }
-        const int total_q_vecs = n_sub * q_heads * 32;
-        for (int idx = tid; idx < total_q_vecs; idx += 256) {
-            const int l = idx & 31;
-            const int rh = idx >> 5;
-            const int rq = rh / q_heads;
-            const int h = rh - rq * q_heads;
-            const int row_idx = slot.offset_rows + q0 + rq;
-            const uint2 v = pdl_load_gpu_relaxed_u2(
-                q_idx + (static_cast<int64_t>(row_idx) * q_heads + h) * k_qsa_head_dim + 4 * l);
-            *reinterpret_cast<uint2*>(&s_q[rq][h][4 * l]) = v;
-        }
-        __syncthreads();
-
-        const int sub_max_vis =
-            (read_only_verify ? slot.seq_tokens : (slot.seq_tokens + q0 + n_sub)) / compress_ratio;
-        const int sub_blocks = sub_max_vis < max_blocks ? sub_max_vis : max_blocks;
-
-        for (int b_base = b_first; b_base < sub_blocks; b_base += grid_stride) {
-#pragma unroll
-            for (int step = 0; step < 4; ++step) {
-                const int b = b_base + step * 8 + warp;
-                if (b >= sub_blocks) break;
-                const int lp = b / blocks_per_page;
-                const int phys_page = (lp >= 0 && lp < max_pages_per_slot) ? bt[lp] : 0;
-                const int64_t phys_b =
-                    static_cast<int64_t>(phys_page) * blocks_per_page + (b % blocks_per_page);
-                const uint32_t pk = pdl_load_gpu_relaxed_u32(
-                    reinterpret_cast<const uint32_t*>(k_pool_fp8 + phys_b * k_qsa_head_dim +
-                                                      4 * lane));
-                float k4[4];
-                fp8x::unpack_e4m3x4(pk, k4);
-
-                for (int rq = 0; rq < n_sub; ++rq) {
-                    const int n_vis_r =
-                        (read_only_verify ? slot.seq_tokens
-                                          : (slot.seq_tokens + q0 + rq + 1)) /
-                        compress_ratio;
-                    if (b >= n_vis_r) continue;
-                    float total = 0.0f;
-                    for (int h = 0; h < q_heads; ++h) {
-                        const uint2 raw = *reinterpret_cast<const uint2*>(&s_q[rq][h][4 * lane]);
-                        const float2 lo = __bfloat1622float2(
-                            *reinterpret_cast<const __nv_bfloat162*>(&raw.x));
-                        const float2 hi = __bfloat1622float2(
-                            *reinterpret_cast<const __nv_bfloat162*>(&raw.y));
-                        const float d = warp_reduce_sum(
-                            fmaf(lo.x, k4[0], fmaf(lo.y, k4[1], fmaf(hi.x, k4[2], hi.y * k4[3]))));
-                        total = fmaf(s_w[rq][h], fmaxf(d, 0.0f), total);
-                    }
-                    if (lane == 0) {
-                        const float sc = total * eff_scale;
-                        const int row_idx = slot.offset_rows + q0 + rq;
-                        scores[static_cast<int64_t>(row_idx) * max_blocks + b] =
-                            has_weights ? (sc + 0.0f) : (fmaxf(sc, 0.0f) + 0.0f);
-                    }
-                }
-            }
-        }
-        __syncthreads();
-    }
-    pdl_launch_dependents();
 }
 
 __global__ void __launch_bounds__(k_slot_tc_nt, 3)
@@ -704,19 +610,28 @@ qsa_score_slots_paged_tc_kernel(const uint16_t* __restrict__ q_idx,
 }
 
 __device__ __forceinline__ void load_slot_row_meta(const SlotInput* __restrict__ slots_dev,
+                                                   const TreeSpec* __restrict__ slot_trees,
                                                    int bucket_slots, int row_idx, int tid,
                                                    int (&s_meta)[4]) {
     if (tid == 0) {
         const int b = qsa_find_slot_for_row(slots_dev, bucket_slots, row_idx);
         if (b >= 0) {
             const SlotInput s = slots_dev[b];
+            const int dt = row_idx - s.offset_rows;
+            int depth = dt;
+            if (slot_trees != nullptr && dt >= 0 && dt < k_max_tree_nodes &&
+                dt < slot_trees[b].num_nodes) {
+                depth = static_cast<int>(slot_trees[b].depth[dt]);
+            }
             s_meta[0] = s.slot_id;
             s_meta[1] = s.seq_tokens;
-            s_meta[2] = row_idx - s.offset_rows;
+            s_meta[2] = dt;
+            s_meta[3] = depth;
         } else {
             s_meta[0] = -1;
             s_meta[1] = 0;
             s_meta[2] = 0;
+            s_meta[3] = 0;
         }
     }
     __syncthreads();
@@ -724,7 +639,8 @@ __device__ __forceinline__ void load_slot_row_meta(const SlotInput* __restrict__
 
 __global__ void __launch_bounds__(k_fused_topk_nt, 2)
 qsa_select_slots_hist_kernel(const float* __restrict__ scores,
-                             const SlotInput* __restrict__ slots_dev, int bucket_slots,
+                             const SlotInput* __restrict__ slots_dev,
+                             const TreeSpec* __restrict__ slot_trees, int bucket_slots,
                              int compress_ratio, int top_blocks, int max_blocks,
                              bool read_only_verify, char* __restrict__ aux_base,
                              int32_t* __restrict__ selected_blocks,
@@ -745,7 +661,7 @@ qsa_select_slots_hist_kernel(const float* __restrict__ scores,
     const int lane = tid & 31;
 
     pdl_wait_fenced(zero_opaque);
-    load_slot_row_meta(slots_dev, bucket_slots, row_idx, tid, s_meta);
+    load_slot_row_meta(slots_dev, slot_trees, bucket_slots, row_idx, tid, s_meta);
 
     if (s_meta[0] < 0) {
         if (p == 0 && tid == 0 && selected_counts != nullptr) selected_counts[row_idx] = 0;
@@ -755,7 +671,10 @@ qsa_select_slots_hist_kernel(const float* __restrict__ scores,
 
     const int n_vis = (read_only_verify ? s_meta[1] : (s_meta[1] + s_meta[2] + 1)) / compress_ratio;
     const int n_blocks = n_vis < max_blocks ? n_vis : max_blocks;
-    const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
+    const int eff_top = read_only_verify
+                            ? qsa_eff_top_blocks(top_blocks, s_meta[1], s_meta[3], compress_ratio)
+                            : top_blocks;
+    const int k = n_blocks < eff_top ? n_blocks : eff_top;
     const int eff_parts = par_eff_parts(n_blocks, parts);
     if (p < eff_parts) {
         auto* const row = reinterpret_cast<ParRowAux*>(
@@ -772,7 +691,8 @@ qsa_select_slots_hist_kernel(const float* __restrict__ scores,
 
 __global__ void __launch_bounds__(k_fused_topk_nt, 2)
 qsa_select_slots_emit_kernel(const float* __restrict__ scores,
-                             const SlotInput* __restrict__ slots_dev, int bucket_slots,
+                             const SlotInput* __restrict__ slots_dev,
+                             const TreeSpec* __restrict__ slot_trees, int bucket_slots,
                              int compress_ratio, int top_blocks, int max_blocks,
                              bool read_only_verify, char* __restrict__ aux_base,
                              int32_t* __restrict__ selected_blocks,
@@ -793,7 +713,7 @@ qsa_select_slots_emit_kernel(const float* __restrict__ scores,
     const int lane = tid & 31;
 
     pdl_wait_fenced(zero_opaque);
-    load_slot_row_meta(slots_dev, bucket_slots, row_idx, tid, s_meta);
+    load_slot_row_meta(slots_dev, slot_trees, bucket_slots, row_idx, tid, s_meta);
 
     if (s_meta[0] < 0) {
         pdl_launch_dependents();
@@ -806,7 +726,11 @@ qsa_select_slots_emit_kernel(const float* __restrict__ scores,
         const int n_vis =
             (read_only_verify ? s_meta[1] : (s_meta[1] + s_meta[2] + 1)) / compress_ratio;
         const int n_blocks = n_vis < max_blocks ? n_vis : max_blocks;
-        const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
+        const int eff_top = read_only_verify
+                                ? qsa_eff_top_blocks(top_blocks, s_meta[1], s_meta[3],
+                                                     compress_ratio)
+                                : top_blocks;
+        const int k = n_blocks < eff_top ? n_blocks : eff_top;
         const int eff_parts = par_eff_parts(n_blocks, parts);
         if (p < eff_parts) {
             run_par_select_emit_512(
@@ -822,8 +746,9 @@ qsa_select_slots_emit_kernel(const float* __restrict__ scores,
 
 __global__ void __launch_bounds__(k_fused_topk_nt, 2)
 qsa_select_slots_kernel(const float* __restrict__ scores, const SlotInput* __restrict__ slots_dev,
-                        int bucket_slots, int compress_ratio, int top_blocks, int max_blocks,
-                        bool read_only_verify, int32_t* __restrict__ selected_blocks,
+                        const TreeSpec* __restrict__ slot_trees, int bucket_slots,
+                        int compress_ratio, int top_blocks, int max_blocks, bool read_only_verify,
+                        int32_t* __restrict__ selected_blocks,
                         int32_t* __restrict__ selected_counts, bool sort_output,
                         uint32_t zero_opaque) {
     __shared__ SingleCtaSmem smem;
@@ -835,7 +760,7 @@ qsa_select_slots_kernel(const float* __restrict__ scores, const SlotInput* __res
     const int lane = tid & 31;
 
     pdl_wait_fenced(zero_opaque);
-    load_slot_row_meta(slots_dev, bucket_slots, row_idx, tid, s_meta);
+    load_slot_row_meta(slots_dev, slot_trees, bucket_slots, row_idx, tid, s_meta);
 
     if (s_meta[0] < 0) {
         if (tid == 0 && selected_counts != nullptr) selected_counts[row_idx] = 0;
@@ -845,7 +770,10 @@ qsa_select_slots_kernel(const float* __restrict__ scores, const SlotInput* __res
 
     const int n_vis = (read_only_verify ? s_meta[1] : (s_meta[1] + s_meta[2] + 1)) / compress_ratio;
     const int n_blocks = n_vis < max_blocks ? n_vis : max_blocks;
-    const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
+    const int eff_top = read_only_verify
+                            ? qsa_eff_top_blocks(top_blocks, s_meta[1], s_meta[3], compress_ratio)
+                            : top_blocks;
+    const int k = n_blocks < eff_top ? n_blocks : eff_top;
 
     if (tid == 0 && selected_counts != nullptr) selected_counts[row_idx] = k;
     select_single_cta_512_sampled(scores + static_cast<int64_t>(row_idx) * max_blocks, n_blocks, k,
@@ -970,12 +898,12 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
             qsa_select_hist_kernel<<<pgrid, k_fused_topk_nt, 0, s>>>(
                 scores, args.compress_ratio, top_blocks, args.pos0, args.pos_dev, max_blocks,
                 fused_aux_base, args.selected_blocks, args.selected_counts, args.tree_mode,
-                args.sort_output, row0);
+                args.tree_spec, args.sort_output, row0);
             CUDA_CHECK(cudaGetLastError());
             qsa_select_emit_kernel<<<pgrid, k_fused_topk_nt, 0, s>>>(
                 scores, args.compress_ratio, top_blocks, args.pos0, args.pos_dev, max_blocks,
                 fused_aux_base, args.selected_blocks, args.selected_counts, args.tree_mode,
-                args.sort_output, row0);
+                args.tree_spec, args.sort_output, row0);
             CUDA_CHECK(cudaGetLastError());
         }
         return;
@@ -984,7 +912,8 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
     const dim3 fgrid(1u, static_cast<unsigned>(args.m));
     qsa_select_single_kernel<<<fgrid, k_fused_topk_nt, 0, s>>>(
         scores, args.compress_ratio, top_blocks, args.pos0, args.pos_dev, max_blocks,
-        args.selected_blocks, args.selected_counts, args.tree_mode, args.sort_output);
+        args.selected_blocks, args.selected_counts, args.tree_mode, args.tree_spec,
+        args.sort_output);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1029,50 +958,37 @@ void qsa_index_select_slots(const QsaIndexSelectSlots& args, Stream stream) {
         has_fused_aux ? (static_cast<char*>(args.scratch) + score_bytes) : nullptr;
     const float eff_scale = (args.score_scale > 0.0f) ? args.score_scale : k_rsqrt_d;
 
-    const bool use_tc_score = (args.max_rows > args.bucket_slots);
-    if (use_tc_score) {
-        const int raw_x = math::ceil_div(args.max_blocks, k_slot_tc_bn);
-        const int max_x = std::max(256, sms * 2);
-        const int x_ctas = std::clamp(raw_x, 1, max_x);
-        const dim3 sgrid(static_cast<unsigned>(x_ctas), static_cast<unsigned>(args.bucket_slots));
-        CUDA_CHECK(pdl_launch(qsa_score_slots_paged_tc_kernel, sgrid, dim3(k_slot_tc_nt), 0, s,
-                              use_pdl, static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8,
-                              args.q_weights_bf16, eff_scale, args.block_tables,
-                              args.max_pages_per_slot, args.slots_dev, args.bucket_slots,
-                              args.q_heads, args.compress_ratio, args.max_blocks,
-                              args.read_only_verify, static_cast<float*>(args.scratch),
-                              fused_aux_base, 0u));
-    } else {
-        const int x_ctas = std::clamp(math::ceil_div(args.max_blocks, 32), 1, std::max(128, sms * 2));
-        const dim3 sgrid(static_cast<unsigned>(x_ctas), static_cast<unsigned>(args.bucket_slots));
-        CUDA_CHECK(pdl_launch(qsa_score_slots_paged_kernel, sgrid, dim3(256), 0, s, use_pdl,
-                              static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8,
-                              args.q_weights_bf16, eff_scale, args.block_tables,
-                              args.max_pages_per_slot, args.slots_dev, args.bucket_slots,
-                              args.q_heads, args.compress_ratio, args.max_blocks,
-                              args.read_only_verify, static_cast<float*>(args.scratch),
-                              fused_aux_base, 0u));
-    }
+    const int raw_x = math::ceil_div(args.max_blocks, k_slot_tc_bn);
+    const int max_x = std::max(256, sms * 2);
+    const int x_ctas = std::clamp(raw_x, 1, max_x);
+    const dim3 sgrid(static_cast<unsigned>(x_ctas), static_cast<unsigned>(args.bucket_slots));
+    CUDA_CHECK(pdl_launch(qsa_score_slots_paged_tc_kernel, sgrid, dim3(k_slot_tc_nt), 0, s,
+                          use_pdl, static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8,
+                          args.q_weights_bf16, eff_scale, args.block_tables,
+                          args.max_pages_per_slot, args.slots_dev, args.bucket_slots,
+                          args.q_heads, args.compress_ratio, args.max_blocks,
+                          args.read_only_verify, static_cast<float*>(args.scratch),
+                          fused_aux_base, 0u));
 
     if (has_fused_aux) {
         const int parts = pick_par_select_parts(sms, args.max_blocks, args.max_rows);
         const dim3 pgrid(static_cast<unsigned>(parts), static_cast<unsigned>(args.max_rows));
         CUDA_CHECK(pdl_launch(qsa_select_slots_hist_kernel, pgrid, dim3(k_fused_topk_nt), 0, s,
                               use_pdl, static_cast<const float*>(args.scratch), args.slots_dev,
-                              args.bucket_slots, args.compress_ratio, top_blocks, args.max_blocks,
-                              args.read_only_verify, fused_aux_base, args.selected_blocks,
-                              args.selected_counts, args.sort_output, 0u));
+                              args.slot_trees, args.bucket_slots, args.compress_ratio, top_blocks,
+                              args.max_blocks, args.read_only_verify, fused_aux_base,
+                              args.selected_blocks, args.selected_counts, args.sort_output, 0u));
         CUDA_CHECK(pdl_launch(qsa_select_slots_emit_kernel, pgrid, dim3(k_fused_topk_nt), 0, s,
                               use_pdl, static_cast<const float*>(args.scratch), args.slots_dev,
-                              args.bucket_slots, args.compress_ratio, top_blocks, args.max_blocks,
-                              args.read_only_verify, fused_aux_base, args.selected_blocks,
-                              args.selected_counts, args.sort_output, 0u));
+                              args.slot_trees, args.bucket_slots, args.compress_ratio, top_blocks,
+                              args.max_blocks, args.read_only_verify, fused_aux_base,
+                              args.selected_blocks, args.selected_counts, args.sort_output, 0u));
         return;
     }
 
     const dim3 fgrid(1u, static_cast<unsigned>(args.max_rows));
     CUDA_CHECK(pdl_launch(qsa_select_slots_kernel, fgrid, dim3(k_fused_topk_nt), 0, s, use_pdl,
-                          static_cast<const float*>(args.scratch), args.slots_dev,
+                          static_cast<const float*>(args.scratch), args.slots_dev, args.slot_trees,
                           args.bucket_slots, args.compress_ratio, top_blocks, args.max_blocks,
                           args.read_only_verify, args.selected_blocks, args.selected_counts,
                           args.sort_output, 0u));

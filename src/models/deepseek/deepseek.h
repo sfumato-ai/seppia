@@ -62,8 +62,7 @@ class DeepSeekRuntime final : public ModelRuntime {
         return !(state_ && state_->kv_resident_active());
     }
     int effective_prefill_chunk_tokens() const noexcept override {
-        return cfg_.profile.prefill_chunk_tokens > 0 ? cfg_.profile.prefill_chunk_tokens
-                                                     : k_prefill_chunk_tokens;
+        return resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
     }
 
     draft::SharedWeights shared_drafter_weights() const noexcept override;

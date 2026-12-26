@@ -1287,6 +1287,8 @@ void test_router_bf16_and_lm_head_invariance(const GpuContext& gpu, Rng& rng) {
 void test_fp8_and_bf16_prefill_cross_m_invariance(const GpuContext& gpu, Rng& rng) {
     constexpr int k_rows = 2048;
     constexpr int k_cols = 4096;
+    constexpr std::array<int, 10> k_bf16_prefill_all_ms = {
+        9, 16, 24, 35, 39, 44, 48, 64, 128, 159};
     constexpr std::array<int, 6> k_bf16_wide_ms = {35, 39, 44, 48, 64, 128};
     constexpr std::array<int, 5> k_bf16_prefill_ms = {129, 132, 144, 159, 192};
     constexpr std::array<int, 6> k_fp8_prefill_ms = {35, 39, 44, 48, 64, 159};
@@ -1294,44 +1296,56 @@ void test_fp8_and_bf16_prefill_cross_m_invariance(const GpuContext& gpu, Rng& rn
     const auto noise_pool = rand_bf16(rng, static_cast<std::size_t>(192) * k_cols, 0.5);
     cuda::Arena scratch(std::size_t{48} << 20);
 
-    auto check_fixture = [&](const DenseFixture& fx, std::span<const int> ms) {
+    auto check_fixture = [&](const DenseFixture& fx, std::span<const int> ms,
+                             bool allow_native_wide = true) {
         nn::Linear lin{fx.w, nullptr, &gpu.facts, &gpu.paths};
-        const nn::LinearPath ref_path = nn::pick_linear_path(fx.w, ms[0], gpu.facts, gpu.paths);
+        lin.allow_native_wide = allow_native_wide;
+        const nn::LinearPath ref_path =
+            nn::pick_linear_path(fx.w, ms[0], gpu.facts, gpu.paths, true, nullptr, true,
+                                 allow_native_wide);
         std::vector<__nv_bfloat16> ref_row;
-        const std::size_t row_bytes = static_cast<std::size_t>(k_rows) * sizeof(__nv_bfloat16);
+        const std::size_t row_bytes = static_cast<std::size_t>(fx.w.rows) * sizeof(__nv_bfloat16);
         for (int m : ms) {
-            const nn::LinearPath path = nn::pick_linear_path(fx.w, m, gpu.facts, gpu.paths);
+            const nn::LinearPath path =
+                nn::pick_linear_path(fx.w, m, gpu.facts, gpu.paths, true, nullptr, true,
+                                     allow_native_wide);
             SEPPIA_TEST_EQ(path, ref_path);
-            std::vector<__nv_bfloat16> xh(static_cast<std::size_t>(m) * k_cols);
+            std::vector<__nv_bfloat16> xh(static_cast<std::size_t>(m) * fx.w.cols);
             for (int r = 0; r < m; ++r) {
-                const bool is_probe = (r == 0 || r == 15 || r == m - 1);
-                const auto* src = is_probe
-                                      ? probe_row.data()
-                                      : (noise_pool.data() + static_cast<std::size_t>(r) * k_cols);
-                std::memcpy(xh.data() + static_cast<std::size_t>(r) * k_cols, src,
-                            static_cast<std::size_t>(k_cols) * sizeof(__nv_bfloat16));
+                const bool is_probe = (r == 0 || (m > 15 && r == 15) || r == m - 1);
+                const auto* src =
+                    is_probe ? probe_row.data()
+                             : (noise_pool.data() + static_cast<std::size_t>(r) * fx.w.cols);
+                std::memcpy(xh.data() + static_cast<std::size_t>(r) * fx.w.cols, src,
+                            static_cast<std::size_t>(fx.w.cols) * sizeof(__nv_bfloat16));
             }
-            DeviceArray<__nv_bfloat16> dx(xh), dy(static_cast<std::size_t>(m) * k_rows);
+            DeviceArray<__nv_bfloat16> dx(xh), dy(static_cast<std::size_t>(m) * fx.w.rows);
             nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
-            lin.forward(c, {dx.get(), m, k_cols}, {dy.get(), m, k_rows});
+            lin.forward(c, {dx.get(), m, fx.w.cols}, {dy.get(), m, fx.w.rows});
             gpu.sync();
             const auto hy = dy.download();
             if (ref_row.empty()) {
-                ref_row.assign(hy.begin(), hy.begin() + k_rows);
+                ref_row.assign(hy.begin(), hy.begin() + fx.w.rows);
             }
             SEPPIA_TEST_EQ(std::memcmp(ref_row.data(), hy.data(), row_bytes), 0);
-            SEPPIA_TEST_EQ(std::memcmp(ref_row.data(), hy.data() + 15 * k_rows, row_bytes), 0);
-            SEPPIA_TEST_EQ(std::memcmp(ref_row.data(), hy.data() + (m - 1) * k_rows, row_bytes), 0);
+            if (m > 15) {
+                SEPPIA_TEST_EQ(std::memcmp(ref_row.data(), hy.data() + 15 * fx.w.rows, row_bytes),
+                               0);
+            }
+            SEPPIA_TEST_EQ(std::memcmp(ref_row.data(), hy.data() + (m - 1) * fx.w.rows, row_bytes),
+                           0);
         }
     };
 
     const auto bf16_fx = make_bf16_fixture(rng, k_rows, k_cols);
-    check_fixture(bf16_fx, k_bf16_wide_ms);
-    check_fixture(bf16_fx, k_bf16_prefill_ms);
+    check_fixture(bf16_fx, k_bf16_prefill_all_ms, false);
+    check_fixture(make_bf16_fixture(rng, 260, k_cols), k_bf16_prefill_all_ms, false);
+    check_fixture(bf16_fx, k_bf16_wide_ms, true);
+    check_fixture(bf16_fx, k_bf16_prefill_ms, true);
     if (gpu.facts.has_fp8) {
-        check_fixture(make_fp8_fixture(rng, k_rows, k_cols), k_fp8_prefill_ms);
+        check_fixture(make_fp8_fixture(rng, k_rows, k_cols), k_fp8_prefill_ms, true);
     }
-    std::printf("PASS fp8_and_bf16_prefill_cross_m_invariance (2048x4096 M=35..192 0-bit)\n");
+    std::printf("PASS fp8_and_bf16_prefill_cross_m_invariance (2048x4096 & 260x4096 M=9..192 0-bit)\n");
 }
 
 void test_long_ctx_and_seal42_spec_batch_invariance(const GpuContext& gpu, Rng& rng) {
@@ -1732,6 +1746,168 @@ void test_row_major_q5k_q6k_q8_0_bit_batch_invariance(const GpuContext& gpu, Rng
     }
 }
 
+void test_qsa_score_and_select_batch_invariance(const GpuContext& gpu, Rng& rng) {
+    constexpr int k_q_heads = 4;
+    constexpr int k_head_dim = attn::k_qsa_head_dim;
+    constexpr int k_ratio = 16;
+    constexpr int k_budget = 2048;
+    constexpr int k_top_blocks = k_budget / k_ratio;
+    constexpr int k_max_pages = 256;
+    constexpr int k_bpp = attn::k_kv_page_tokens / k_ratio;
+    constexpr int k_max_blocks = k_max_pages * k_bpp;
+    constexpr int k_pos0 = 3915;
+
+    std::vector<int32_t> h_bt(k_max_pages);
+    for (int p = 0; p < k_max_pages; ++p) h_bt[static_cast<std::size_t>(p)] = k_max_pages - 1 - p;
+    DeviceArray<int32_t> d_bt(h_bt);
+
+    std::vector<uint8_t> h_pool(static_cast<std::size_t>(k_max_blocks) * k_head_dim);
+    for (int b = 0; b < k_max_blocks; ++b) {
+        for (int c = 0; c < k_head_dim; ++c) {
+            h_pool[static_cast<std::size_t>(b) * k_head_dim + c] =
+                f32_to_e4m3(static_cast<float>(0.5 * rng.normal()));
+        }
+    }
+    DeviceArray<uint8_t> d_pool(h_pool);
+
+    const std::size_t q_row_elems = static_cast<std::size_t>(k_q_heads) * k_head_dim;
+    const auto probe_q = rand_bf16(rng, q_row_elems, 0.5);
+    const auto noise_q = rand_bf16(rng, 64u * q_row_elems, 0.5);
+    std::vector<uint16_t> probe_u16(q_row_elems);
+    std::vector<uint16_t> noise_u16(64u * q_row_elems);
+    std::memcpy(probe_u16.data(), probe_q.data(), q_row_elems * sizeof(uint16_t));
+    std::memcpy(noise_u16.data(), noise_q.data(), 64u * q_row_elems * sizeof(uint16_t));
+
+    std::vector<int32_t> ref_blocks;
+    int32_t ref_count = 0;
+    for (int m : {1, 4, 5, 6, 7, 8, 16, 64}) {
+        std::vector<uint16_t> hq(static_cast<std::size_t>(m) * q_row_elems);
+        for (int r = 0; r < m; ++r) {
+            const uint16_t* src =
+                (r == 0) ? probe_u16.data()
+                         : (noise_u16.data() + static_cast<std::size_t>(r % 64) * q_row_elems);
+            std::memcpy(hq.data() + static_cast<std::size_t>(r) * q_row_elems, src,
+                        q_row_elems * sizeof(uint16_t));
+        }
+        DeviceArray<uint16_t> dq(hq);
+        DeviceArray<int32_t> d_sel(static_cast<std::size_t>(m) * k_top_blocks);
+        DeviceArray<int32_t> d_cnt(static_cast<std::size_t>(m));
+        const std::size_t ws_bytes = attn::qsa_index_select_scratch_bytes(m, k_max_blocks);
+        DeviceArray<uint8_t> d_ws(ws_bytes);
+
+        kernels::TreeSpec tree{};
+        tree.num_nodes = std::min(m, kernels::k_max_tree_nodes);
+        for (int i = 0; i < tree.num_nodes; ++i) {
+            tree.parent[i] = static_cast<int8_t>(i == 0 ? -1 : ((m == 5 && i == 2) ? 0 : (i - 1)));
+            tree.depth[i] =
+                static_cast<uint8_t>(i == 0 ? 0 : (tree.depth[tree.parent[i]] + 1));
+        }
+        DeviceArray<kernels::TreeSpec> d_tree(std::vector<kernels::TreeSpec>{tree});
+
+        attn::QsaIndexSelect args{};
+        args.q_idx = dq.get();
+        args.k_pool_fp8 = d_pool.get();
+        args.m = m;
+        args.q_heads = k_q_heads;
+        args.head_dim = k_head_dim;
+        args.compress_ratio = k_ratio;
+        args.budget_tokens = k_budget;
+        args.pos0 = k_pos0;
+        args.max_blocks = k_max_blocks;
+        args.scratch = d_ws.get();
+        args.scratch_bytes = ws_bytes;
+        args.selected_blocks = d_sel.get();
+        args.selected_counts = d_cnt.get();
+        args.tree_mode = (m <= 8);
+        args.sort_output = true;
+        args.block_table = d_bt.get();
+        args.max_pages = k_max_pages;
+        args.tree_spec = (m <= 8) ? d_tree.get() : nullptr;
+
+        attn::qsa_index_select(args, gpu.stream.get());
+        gpu.sync();
+        const auto h_sel = d_sel.download();
+        const auto h_cnt = d_cnt.download();
+        if (m == 1) {
+            ref_count = h_cnt[0];
+            SEPPIA_TEST_EQ(ref_count, k_top_blocks);
+            ref_blocks.assign(h_sel.begin(), h_sel.begin() + k_top_blocks);
+        } else {
+            SEPPIA_TEST_EQ(h_cnt[0], ref_count);
+            SEPPIA_TEST_EQ(
+                std::memcmp(ref_blocks.data(), h_sel.data(),
+                            static_cast<std::size_t>(k_top_blocks) * sizeof(int32_t)),
+                0);
+        }
+    }
+
+    std::vector<int32_t> h_bts(static_cast<std::size_t>(2 * k_max_pages));
+    std::memcpy(h_bts.data(), h_bt.data(), static_cast<std::size_t>(k_max_pages) * sizeof(int32_t));
+    std::memcpy(h_bts.data() + k_max_pages, h_bt.data(),
+                static_cast<std::size_t>(k_max_pages) * sizeof(int32_t));
+    DeviceArray<int32_t> d_bts(h_bts);
+
+    for (int draft : {0, 4}) {
+        const int max_rows = 2 * (1 + draft);
+        std::vector<kernels::SlotInput> h_slots(2);
+        h_slots[0].slot_id = 0;
+        h_slots[0].seq_tokens = k_pos0;
+        h_slots[0].offset_rows = 0;
+        h_slots[0].draft_tokens = draft;
+        h_slots[1].slot_id = 1;
+        h_slots[1].seq_tokens = k_pos0;
+        h_slots[1].offset_rows = 1 + draft;
+        h_slots[1].draft_tokens = draft;
+        DeviceArray<kernels::SlotInput> d_slots(h_slots);
+
+        std::vector<uint16_t> hq(static_cast<std::size_t>(max_rows) * q_row_elems);
+        for (int r = 0; r < max_rows; ++r) {
+            const uint16_t* src =
+                (r == 0) ? probe_u16.data()
+                         : (noise_u16.data() + static_cast<std::size_t>(r % 64) * q_row_elems);
+            std::memcpy(hq.data() + static_cast<std::size_t>(r) * q_row_elems, src,
+                        q_row_elems * sizeof(uint16_t));
+        }
+        DeviceArray<uint16_t> dq(hq);
+        DeviceArray<int32_t> d_sel(static_cast<std::size_t>(max_rows) * k_top_blocks);
+        DeviceArray<int32_t> d_cnt(static_cast<std::size_t>(max_rows));
+        const std::size_t ws_bytes =
+            attn::qsa_index_select_slots_scratch_bytes(max_rows, k_max_blocks);
+        DeviceArray<uint8_t> d_ws(ws_bytes);
+
+        attn::QsaIndexSelectSlots sargs{};
+        sargs.q_idx = dq.get();
+        sargs.k_pool_fp8 = d_pool.get();
+        sargs.block_tables = d_bts.get();
+        sargs.max_pages_per_slot = k_max_pages;
+        sargs.slots_dev = d_slots.get();
+        sargs.bucket_slots = 2;
+        sargs.max_rows = max_rows;
+        sargs.q_heads = k_q_heads;
+        sargs.head_dim = k_head_dim;
+        sargs.compress_ratio = k_ratio;
+        sargs.budget_tokens = k_budget;
+        sargs.max_blocks = k_max_blocks;
+        sargs.read_only_verify = true;
+        sargs.scratch = d_ws.get();
+        sargs.scratch_bytes = ws_bytes;
+        sargs.selected_blocks = d_sel.get();
+        sargs.selected_counts = d_cnt.get();
+        sargs.sort_output = true;
+
+        attn::qsa_index_select_slots(sargs, gpu.stream.get());
+        gpu.sync();
+        const auto h_sel = d_sel.download();
+        const auto h_cnt = d_cnt.download();
+        SEPPIA_TEST_EQ(h_cnt[0], ref_count);
+        SEPPIA_TEST_EQ(std::memcmp(ref_blocks.data(), h_sel.data(),
+                                   static_cast<std::size_t>(k_top_blocks) * sizeof(int32_t)),
+                       0);
+    }
+    std::printf(
+        "PASS qsa_score_and_select_batch_invariance (m=1,4,5,6,7,8,16,64 + slots draft=0,4 0-bit)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1767,6 +1943,7 @@ int main() {
         test_fp8_and_bf16_prefill_cross_m_invariance(gpu, rng);
         test_long_ctx_and_seal42_spec_batch_invariance(gpu, rng);
         test_row_major_q5k_q6k_q8_0_bit_batch_invariance(gpu, rng);
+        test_qsa_score_and_select_batch_invariance(gpu, rng);
         gpu.sync();
     });
 }

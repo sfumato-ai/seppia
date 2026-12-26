@@ -107,6 +107,17 @@ int32_t argmax_token(std::span<const float> logits) {
     return static_cast<int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
 }
 
+double argmax_logit_gap(std::span<const float> logits, int32_t token_id) {
+    const int32_t best = argmax_token(logits);
+    if (token_id < 0 || static_cast<std::size_t>(token_id) >= logits.size()) {
+        throw std::out_of_range("emitted token id " + std::to_string(token_id) +
+                                " out of logits range [0, " + std::to_string(logits.size()) + ")");
+    }
+    if (best == token_id) return 0.0;
+    return static_cast<double>(logits[static_cast<std::size_t>(best)]) -
+           static_cast<double>(logits[static_cast<std::size_t>(token_id)]);
+}
+
 StageMetrics compare_logits(const nlohmann::json& golden, std::span<const float> logits) {
     if (logits.empty()) throw std::invalid_argument("empty logits vector");
     if (!golden.is_object() || !golden.contains("logsumexp") || !golden.contains("top_ids") ||
@@ -493,6 +504,10 @@ gpu::CtxLimit compute_path_ctx(const Options& opt, std::size_t longest_prompt, i
 
 int32_t argmax_token(std::span<const float> logits) {
     return validate_core::argmax_token(logits);
+}
+
+double argmax_logit_gap(std::span<const float> logits, int32_t token_id) {
+    return validate_core::argmax_logit_gap(logits, token_id);
 }
 
 StageMetrics compare_golden_logits(const nlohmann::json& golden, std::span<const float> logits) {

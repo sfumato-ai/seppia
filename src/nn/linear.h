@@ -61,7 +61,8 @@ static_assert(!std::is_polymorphic_v<QuantAct>);
 LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts& facts,
                             const gpu::Paths& paths, bool x_aligned16 = true,
                             const QuantAct* prefill_act = nullptr,
-                            bool allow_block_scaled_lt = true) noexcept;
+                            bool allow_block_scaled_lt = true,
+                            bool allow_native_wide = true) noexcept;
 
 QuantActKind preferred_quant_act_kind(const weights::Dense& w, int rows, const gpu::Facts& facts,
                                       const gpu::Paths& paths) noexcept;
@@ -87,6 +88,7 @@ struct Linear {
     const gpu::Paths* paths = nullptr;
     int chunk_rows = 4096;
     std::size_t blas_workspace_bytes = kernels::blas::k_default_workspace_bytes;
+    bool allow_native_wide = true;
 
     constexpr int out_features() const noexcept { return w.rows; }
     constexpr int in_features() const noexcept { return w.cols; }

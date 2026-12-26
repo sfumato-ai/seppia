@@ -3209,6 +3209,9 @@ def _tight_working_set(
         if type(startup.get(field)) is not int or startup[field] < minimum:
             raise ValueError(f"{field} below the protected minimum {minimum}")
     initial = snapshots[0]["moe_cache"]["live_slots"]
+    initial_chunk = snapshots[0]["prefill_chunk_tokens"]
+    if type(initial_chunk) is not int or initial_chunk < 4096:
+        raise ValueError(f"prefill_chunk_tokens {initial_chunk!r} below protected minimum 4096")
     for i, sample in enumerate(snapshots):
         kv = sample["kv"]
         if kv["format"] != "int8" or kv["max_tokens"] != 65536 or kv["reserved_pages"] != 4096:
@@ -3216,7 +3219,7 @@ def _tight_working_set(
         mapped = kv["mapped_pages"]
         if type(mapped) is not int or not 512 <= mapped <= 4096 or (i == 0 and mapped != 512):
             raise ValueError(f"turn {i} has {mapped} mapped pages")
-        if sample["prefill_chunk_tokens"] != 4096 or sample["batch"]["max"] != startup["pool_slots"]:
+        if sample["prefill_chunk_tokens"] != initial_chunk or sample["batch"]["max"] != startup["pool_slots"]:
             raise ValueError(f"turn {i} changed the protected chunk or batch capacity")
         cache = sample["moe_cache"]
         live = cache["live_slots"]
@@ -4324,7 +4327,8 @@ def _run_case(
         budgets = M5_QUICK_BUDGETS_GB if tier == "quick" else M5_RELEASE_BUDGETS_GB
         model_path = manifest["qwen4_iq4xs"]
         prompt = make_reuse_prompt(2048)
-        followup = prompt + "\nConfirm again concisely."
+        followup_warm = prompt + "\nBriefly summarize the key points above."
+        followup = prompt + "\nExplain in detail, step by step, why each constraint and metric above matters."
         rungs: list[dict[str, Any]] = []
         all_warns: list[str] = []
         ladder_decode_graph: str | None = None
@@ -4345,7 +4349,11 @@ def _run_case(
                     seppia_bin, model_path, extra_args, port, pid_out=pid_box
                 ) as (url, log_path):
                     _chat_completion(url, prompt, max_tokens=64)
-                    _chat_completion(url, followup, max_tokens=64)
+                    _chat_completion(url, followup_warm, max_tokens=64)
+                    _chat_completion(url, followup, max_tokens=128)
+                    _chat_completion(url, followup, max_tokens=128)
+                    _chat_completion(url, followup, max_tokens=128)
+                    _chat_completion(url, followup, max_tokens=128)
                     stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
                     _tot, procs = gpu_mon.sample()
                     pid = pid_box[0] if pid_box else -1
@@ -4367,7 +4375,9 @@ def _run_case(
                     or (stats_raw.get("moe_cache") or {}).get("live_slots")
                     or 0
                 )
-                decode_tok_s = float(last_rec["decode_tok_s"])
+                timed_recs = recs[-3:] if len(recs) >= 3 else recs
+                timed_speeds = sorted(float(r["decode_tok_s"]) for r in timed_recs)
+                decode_tok_s = timed_speeds[len(timed_speeds) // 2]
                 batch_slots = int(sstats["actual_slots"] or 0)
                 warns = sorted(set(perf["perf_warns"] + sstats["perf_warns"]))
                 all_warns.extend(warns)
@@ -4448,6 +4458,9 @@ def _run_case(
                     seppia_bin, manifest["qwen4_iq4xs"], extra_args, port, **srv_kwargs
                 ) as (url, log_path):
                     pid = pid_box[0] if pid_box else -1
+                    warm_sparse = make_reuse_prompt(2560)
+                    _chat_completion(url, warm_sparse, max_tokens=1)
+                    _chat_completion(url, warm_sparse + "\nConfirm.", max_tokens=1)
                     _chat_completion(url, short_prompt, max_tokens=64)
                     base_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
                     base_vram_mib = float(gpu_mon.sample()[1].get(pid, 0.0))
@@ -4546,9 +4559,14 @@ def _run_case(
                 "--max-batch", "4",
                 "--vision", "dynamic",
                 "--admin-port", str(admin_port),
+                "--model-cache", "32gb",
                 "--kv-disk", str(disk_dir),
                 "--kv-disk-budget", "256mb",
             ]
+            if manifest.get("qwen4_mmproj") is not None:
+                extra_args.extend(["--mmproj", str(manifest["qwen4_mmproj"])])
+            if float(collect_hardware_metadata().get("vram_gib") or 0.0) > 28.0:
+                extra_args.extend(["--vram-budget", "24gb"])
             pid_box: list[int] = []
             known_start: dict[int, int] = {}
             with managed_server(

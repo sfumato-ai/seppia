@@ -469,7 +469,19 @@ SpecStats Qwen4Runtime::run_spec_decode(
         });
         tree_mode_enabled = want;
     };
-    sync_tree_mode(supports_tree_verify && !(constraint != nullptr && constraint->is_active()));
+    const int qsa_ratio =
+        model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
+    auto allow_branching_tree_at = [&](int next_pos) noexcept {
+        if (!supports_tree_verify || (constraint != nullptr && constraint->is_active())) {
+            return false;
+        }
+        if (qsa_ratio > 1 && wants_sparse_qsa(next_pos + k_max_decode_m)) {
+            const int rem_qsa = qsa_ratio - (next_pos % qsa_ratio);
+            if (rem_qsa <= k_max_decode_m) return false;
+        }
+        return true;
+    };
+    sync_tree_mode(allow_branching_tree_at(pos));
 
     drafter.set_sampling(sampler.params.top_k, sampler.params.top_p);
     bool tree_meta_queued = false;
@@ -719,7 +731,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 break;
             }
             anchor = post_tok;
-            sync_tree_mode(supports_tree_verify && !constraint->is_active());
+            sync_tree_mode(allow_branching_tree_at(pos));
             fence_pending_tree_spec_shadow();
             prop = drafter.propose(anchor, pos, sampler.params.temperature, next_draft_seed(),
                                    stream_.get());
@@ -1106,8 +1118,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     break;
                 }
                 anchor = single_tok;
-                sync_tree_mode(supports_tree_verify &&
-                               !(constraint != nullptr && constraint->is_active()));
+                sync_tree_mode(allow_branching_tree_at(round_pos + 1));
                 fence_pending_tree_spec_shadow();
                 prop = drafter.advance(verified, nullptr, taps_dev, round_pos + 1,
                                        sampler.params.temperature, next_draft_seed(),
@@ -1126,7 +1137,12 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
 
             const int m = k_draft + 1;
-            const uint8_t bucket_rows = pick_solo_verify_rows(m, effective_vram_bytes());
+            const int tree_linear_bucket = (m <= k_evict_tree_m) ? k_evict_tree_m : k_max_decode_m;
+            const uint8_t bucket_rows =
+                (drafter.supports_tree_mode() && !is_wide && !is_cascade && m <= k_max_decode_m &&
+                 tree_linear_bucket <= rem_ctx)
+                    ? static_cast<uint8_t>(tree_linear_bucket)
+                    : pick_solo_verify_rows(m, effective_vram_bytes());
             const int exec_rows = static_cast<int>(bucket_rows);
             ensure_kv_capacity(round_pos + exec_rows);
 
@@ -1426,8 +1442,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
             stream_.get());
         anchor = committed[static_cast<std::size_t>(round_len - 1)];
-        sync_tree_mode(supports_tree_verify &&
-                       !(constraint != nullptr && constraint->is_active()));
+        sync_tree_mode(allow_branching_tree_at(pos));
         if (tree_ctx_preproj && taps_dev != nullptr) {
             drafter.note_context_preprojected(
                 taps_dev, tree_m,

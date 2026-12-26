@@ -181,7 +181,7 @@ void ChunkedSlab::slices_locked(std::size_t offset_bytes, std::size_t len_bytes,
                      "tier::ChunkedSlab: unallocated chunk access");
         const std::size_t avail = chunk_size_for(idx) - in_chunk;
         const std::size_t take = std::min(remaining, avail);
-        out.push_back(ByteSlice{chunks_[idx].data + in_chunk, take});
+        out.push_back(ByteSlice{chunks_[idx].data + in_chunk, take, chunks_[idx].is_pinned});
         cursor += take;
         remaining -= take;
     }
@@ -360,7 +360,9 @@ std::optional<uint64_t> ChunkedHostStore::park_chunked(Entry entry, std::size_t 
     std::size_t offset_bytes = 0;
     for (const ByteSlice& slice : slices) {
         guard.dma_started = true;
-        if (!write_chunk(offset_bytes, slice.bytes, slice.ptr, true, stream)) return std::nullopt;
+        if (!write_chunk(offset_bytes, slice.bytes, slice.ptr, slice.is_pinned, stream)) {
+            return std::nullopt;
+        }
         offset_bytes += slice.bytes;
     }
     record_slot_locked(alloc->id, stream);
@@ -438,7 +440,9 @@ bool ChunkedHostStore::restore_chunked(uint64_t id, std::size_t total_bytes,
                         const std::size_t take = std::min(rem, dst.bytes - slice_off);
                         std::memcpy(dst.ptr + slice_off, host_src + src_off, take);
                         promote_guard.dma_started = true;
-                        if (!read_chunk(copied, take, dst.ptr + slice_off, true, s)) return false;
+                        if (!read_chunk(copied, take, dst.ptr + slice_off, dst.is_pinned, s)) {
+                            return false;
+                        }
                         copied += take;
                         src_off += take;
                         slice_off += take;
@@ -514,7 +518,9 @@ bool ChunkedHostStore::restore_chunked(uint64_t id, std::size_t total_bytes,
             if (cancel.is_requested()) return false;
             const std::size_t take = std::min(k_restore_subchunk_bytes, slice.bytes - in_slice);
             unpin_guard.dma_started = true;
-            if (!read_chunk(global_off, take, slice.ptr + in_slice, true, stream)) return false;
+            if (!read_chunk(global_off, take, slice.ptr + in_slice, slice.is_pinned, stream)) {
+                return false;
+            }
             in_slice += take;
             global_off += take;
         }

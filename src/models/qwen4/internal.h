@@ -179,6 +179,7 @@ struct HcPrefillCache {
     __nv_bfloat16* xn_bf16 = nullptr;
     int inj_slot = 0;
     int m_pad = 0;
+    int mode_tokens = 0;
     bool enabled = false;
     bool valid = false;
 };
@@ -235,7 +236,7 @@ struct HcPrefillPlan {
 
 HcPrefillPlan plan_hc_prefill(const HcWeights& hc, bool need_inject, int tokens, int hidden,
                               int hc_count, int hc_lowrank, const gpu::Facts& facts,
-                              const gpu::Paths& paths) noexcept;
+                              const gpu::Paths& paths, int mode_tokens = -1) noexcept;
 
 inline bool hc_down_is_dp4a(const HcWeights& hc, int tokens) noexcept {
     if (tokens <= 0 || tokens > kernels::dense::k_max_batch_decode_m) return false;
@@ -762,7 +763,7 @@ class Qwen4Runtime final : public ModelRuntime {
     int effective_prefill_chunk_tokens() const noexcept override {
         return state_ ? state_->prefill_chunk_cap : 0;
     }
-    std::size_t measure_prefill_scratch_bytes(int m_chunk) const;
+    std::size_t measure_prefill_scratch_bytes(int m_chunk, int hc_mode_tokens = -1) const;
     std::size_t measure_step_scratch_bytes(const StepGraphKey& key) const;
     KvMemoryStats kv_memory_stats() const noexcept override {
         KvMemoryStats out{};
@@ -784,7 +785,8 @@ class Qwen4Runtime final : public ModelRuntime {
   private:
     friend class MtpDrafter;
 
-    nn::Linear make_linear(const weights::Dense& w, int chunk_rows = 0) const noexcept;
+    nn::Linear make_linear(const weights::Dense& w, int chunk_rows = 0,
+                           bool allow_native_wide = true) const noexcept;
     nn::LmHead make_lm_head() const noexcept;
     int prefill_chunk_cap() const noexcept;
     void run_linear_bf16_prepared(nn::Ctx& c, const weights::Dense& w,
@@ -857,7 +859,7 @@ class Qwen4Runtime final : public ModelRuntime {
     void stage_embed_if_host(std::span<const int32_t> tokens);
     void wait_step_in_consumed() noexcept;
 
-    HcPrefillCache init_hc_prefill_cache(nn::Ctx& c, int tokens) const;
+    HcPrefillCache init_hc_prefill_cache(nn::Ctx& c, int tokens, int mode_tokens = -1) const;
     void emit_hc_read_prefill(nn::Ctx& c, kernels_q4::HcReadPrefillArgs ra,
                               HcPrefillCache& hc_cache, const HcWeights* next_hc,
                               bool need_next_inject, bool flip_inj_slot,

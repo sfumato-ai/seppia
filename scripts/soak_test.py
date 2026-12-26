@@ -334,9 +334,14 @@ def _admin_http_json(
         headers=headers,
         method="GET" if payload is None else "POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-        return json.loads(raw) if raw.strip() else {}
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as err:
+        with err:
+            body = err.read().decode("utf-8", errors="replace")[:300]
+        raise RuntimeError(f"admin {path} HTTP {err.code}: {body}") from err
 
 
 def _fetch_metrics_text(url: str, *, api_key: str = "", timeout_s: float = 10.0) -> str | None:

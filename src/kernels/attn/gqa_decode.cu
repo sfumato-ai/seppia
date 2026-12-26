@@ -202,7 +202,8 @@ gqa_reduce_splits_kernel(const float* __restrict__ partials, const uint16_t* __r
                          int gate_head_stride, int gate_row_stride, int q_heads, int splits,
                          int m, int64_t pos0_val, const int64_t* __restrict__ pos_dev,
                          int top_blocks, int compress_ratio, bool has_sparse,
-                         const uint64_t* __restrict__ tree_attn_mask, int split_mode, int window,
+                         const uint64_t* __restrict__ tree_attn_mask,
+                         const TreeSpec* __restrict__ tree_spec, int split_mode, int window,
                          uint16_t* __restrict__ out, int32_t* __restrict__ q8_qs,
                          float2* __restrict__ q8_ds) {
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
@@ -222,8 +223,10 @@ gqa_reduce_splits_kernel(const float* __restrict__ partials, const uint16_t* __r
     const int dm_full_span = max_ctx - k_base;
     const int dm_es = plan_gqa_token_splits(splits, dm_base_span, dm_full_span).eff_splits;
     const int coop_ctx = gqa_tree_ctx_len(p0, mi, m, tree_attn_mask);
+    const bool coop_branching_tree =
+        (tree_attn_mask != nullptr) && !is_linear_tree_spec(tree_spec);
     const int coop_pool_blocks =
-        (tree_attn_mask != nullptr ? static_cast<int>(p0) : coop_ctx) / compress_ratio;
+        (coop_branching_tree ? static_cast<int>(p0) : coop_ctx) / compress_ratio;
     const bool coop_sparse = (has_sparse && top_blocks > 0 && coop_pool_blocks > top_blocks);
     const int coop_tail = coop_ctx - coop_pool_blocks * compress_ratio;
     const int coop_dense = (window > 0 && coop_ctx > window) ? window : coop_ctx;
@@ -423,8 +426,8 @@ void launch_gqa_reduce_splits(const GqaDecode& args, int splits, bool use_tc_den
     gqa_reduce_splits_kernel<IsSeal, HeadDim><<<rgrid, 256, 0, stream>>>(
         static_cast<const float*>(args.scratch), static_cast<const uint16_t*>(args.gate), gate_hs,
         gate_rs, args.shape.q_heads, splits, args.m, args.pos0, args.pos_dev, args.top_blocks,
-        args.compress_ratio, has_sparse, args.tree_attn_mask, split_mode, args.window,
-        static_cast<uint16_t*>(args.out), emit_q8 ? args.q8_qs : nullptr,
+        args.compress_ratio, has_sparse, args.tree_attn_mask, args.tree_spec, split_mode,
+        args.window, static_cast<uint16_t*>(args.out), emit_q8 ? args.q8_qs : nullptr,
         emit_q8 ? reinterpret_cast<float2*>(args.q8_ds) : nullptr);
     CUDA_CHECK(cudaGetLastError());
 }

@@ -160,17 +160,10 @@ PathGapResult check_token_gaps(validate::LogitsSession& session, std::span<const
         if (k > 0) {
             logits = session.decode_logits(out[k - 1], static_cast<int>(prompt.size() + k - 1));
         }
-        const int32_t best = argmax_token(logits);
-        if (best == out[k]) continue;
-        if (out[k] < 0 || static_cast<std::size_t>(out[k]) >= logits.size()) {
-            throw std::out_of_range("emitted token id " + std::to_string(out[k]) +
-                                    " out of logits range [0, " + std::to_string(logits.size()) +
-                                    ")");
-        }
+        const double gap = argmax_logit_gap(logits, out[k]);
+        if (gap == 0.0) continue;
         ++r.non_argmax;
         if (r.first_diff < 0) r.first_diff = static_cast<int>(k);
-        const double gap = static_cast<double>(logits[static_cast<std::size_t>(best)]) -
-                           static_cast<double>(logits[static_cast<std::size_t>(out[k])]);
         r.max_gap = std::max(r.max_gap, gap);
         for (int e = 0; e < 5; ++e) {
             if (gap > k_gap_edges[e]) ++gaps.over[e];

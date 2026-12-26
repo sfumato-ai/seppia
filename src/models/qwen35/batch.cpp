@@ -64,7 +64,8 @@ void Qwen35Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
     const bool fast = state_->pruned_unembed.ready ||
                       kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
     const bool taps = drafter_ && drafter_->has_taps();
-    const bool trees = fast && batch_spec().supports_batch_trees;
+    const bool trees =
+        fast && batch_spec().supports_batch_trees && drafter_ && drafter_->supports_tree_mode();
     const Stream stream = stream_.get();
     step_graphs_.prepare(vram_floor_bytes, [&] {
         for (int slots : slot_buckets) {

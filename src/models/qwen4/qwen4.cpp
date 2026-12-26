@@ -850,12 +850,12 @@ std::size_t Qwen4Runtime::measure_step_scratch_bytes(const StepGraphKey& key) co
     return m.total_bytes();
 }
 
-std::size_t Qwen4Runtime::measure_prefill_scratch_bytes(int m_chunk) const {
+std::size_t Qwen4Runtime::measure_prefill_scratch_bytes(int m_chunk, int hc_mode_tokens) const {
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * model_.hidden;
     nn::Ctx mp = nn::Ctx::measure();
     auto hc_state = mp.alloc<__nv_bfloat16>(m_chunk, hc_dim);
-    HcPrefillCache hc_cache = init_hc_prefill_cache(mp, m_chunk);
+    HcPrefillCache hc_cache = init_hc_prefill_cache(mp, m_chunk, hc_mode_tokens);
     HcPrefillCache* const hc_cache_ptr = hc_cache.enabled ? &hc_cache : nullptr;
     auto hc_norm = hc_cache.enabled ? nn::Tensor<__nv_bfloat16>{}
                                     : mp.alloc<__nv_bfloat16>(m_chunk, hc_dim);

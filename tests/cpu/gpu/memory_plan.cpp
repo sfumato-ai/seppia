@@ -5089,6 +5089,35 @@ void test_dual_dispatch_graph_bytes_for_full_resident_elastic_only() {
     s8_v128.max_spec_verify_rows = 128;
     SEPPIA_TEST_CHECK(gpu::prepare_graph_bytes(40, true, true, s8_v128, 114, true) >
                       gpu::prepare_graph_bytes(40, true, true, s8_v64, 114, true));
+
+    const std::array<gpu::DeviceSnapshot, 1> dev96{make_dev(0, 96, 94, false, false, true)};
+    gpu::ModelFootprint capped_fp{};
+    capped_fp.static_dense_bytes = 6 * k_gib;
+    capped_fp.prefill = {256 * k_mib, 512 * k_mib};
+    capped_fp.decode_scratch_bytes = 128 * k_mib;
+    capped_fp.default_kv_format = kv::Format::k8v4;
+    capped_fp.max_position_embeddings = 65536;
+    capped_fp.num_layers = 24;
+    capped_fp.max_prefill_chunk_tokens = 3072;
+    capped_fp.kv_by_format[static_cast<std::size_t>(kv::Format::k8v4)] = {16, 64 * k_kib, 0};
+
+    gpu::PlanRequest cap_req{};
+    cap_req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 16384};
+    cap_req.kv_format = kv::Format::k8v4;
+    cap_req.is_kv_format_explicit = true;
+    const gpu::MemoryPlan cap_plan = gpu::plan_memory(dev96, host, capped_fp, cap_req);
+    SEPPIA_TEST_CHECK(cap_plan.is_feasible);
+    SEPPIA_TEST_CHECK(cap_plan.pool.prefill_chunk_tokens > 0);
+    SEPPIA_TEST_CHECK(cap_plan.pool.prefill_chunk_tokens <= 3072);
+
+    const std::size_t est_no_extra =
+        gpu::estimate_second_graph_set_bytes(40, true, true, s2_v48, 54, 456 * k_mib, 0);
+    const std::size_t est_with_extra =
+        gpu::estimate_second_graph_set_bytes(40, true, true, s2_v48, 54, 456 * k_mib, 3);
+    SEPPIA_TEST_CHECK(est_no_extra >= 456 * k_mib);
+    SEPPIA_TEST_CHECK(est_with_extra > est_no_extra);
+    SEPPIA_TEST_EQ(gpu::estimate_second_graph_set_bytes(40, false, true, s2_v48, 54, 456 * k_mib, 3),
+                   std::size_t{0});
 }
 
 }  // namespace

@@ -72,7 +72,7 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                                       stream_.get());
 
     init_segments();
-    const int max_chunk = std::max(1, cfg_.profile.prefill_chunk_tokens);
+    const int max_chunk = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
     const int max_m = cfg_.enable_spec ? 8 : 1;
     const std::size_t prefill_scratch_bytes = measure_prefill_scratch(max_chunk);
     const std::size_t decode_scratch_bytes = measure_decode_scratch(max_m);

@@ -961,7 +961,12 @@ struct PlannerState {
             return checked::narrow<int>(checked::ceil_div(tokens, plan.kv_layout.page_tokens));
         };
         plan.kv_reserved_pages = to_pages(ctx_tokens);
-        const int prefill_chunk = std::min(ctx_tokens, std::max(1, request.preferred_prefill_tokens));
+        const int max_prefill_chunk =
+            footprint.max_prefill_chunk_tokens > 0
+                ? std::min(std::max(1, request.preferred_prefill_tokens),
+                           footprint.max_prefill_chunk_tokens)
+                : std::max(1, request.preferred_prefill_tokens);
+        const int prefill_chunk = std::min(ctx_tokens, max_prefill_chunk);
         const int floor_tokens = std::max(prefill_chunk, request.kv_pool_floor_tokens);
         plan.kv_floor_pages =
             is_growing ? to_pages(std::min(ctx_tokens, floor_tokens)) : plan.kv_reserved_pages;
@@ -1355,8 +1360,12 @@ struct PlannerState {
                 eff_limits.checkpoint_slots = 0;
                 eff_limits.target_checkpoint_slots = 0;
             }
-            const int chunk_tokens =
+            const int raw_chunk_tokens =
                 request.preferred_prefill_tokens > 0 ? request.preferred_prefill_tokens : prefill_chunk;
+            const int chunk_tokens =
+                footprint.max_prefill_chunk_tokens > 0
+                    ? std::min(raw_chunk_tokens, footprint.max_prefill_chunk_tokens)
+                    : raw_chunk_tokens;
             const bool suppress_auto_expand =
                 eff_limits.auto_expand_slots && !inventory.capacity.is_fully_resident;
             pool = fit_pool_config(
@@ -2171,6 +2180,31 @@ std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_d
                   pool.neural_slots >= 8 ? k_prepare_drafter_batch8_graph_bytes : std::size_t{0})
             : std::size_t{0};
     return sum_bytes({k_prepare_graph_context_baseline_bytes, graph_bytes, drafter_bytes});
+}
+
+std::size_t estimate_second_graph_set_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
+                                            const PoolConfig& pool, int expected_warm_graph_count,
+                                            std::size_t measured_first_set_bytes,
+                                            int extra_resident_verify_pairs) {
+    if (num_layers <= 0 || !use_cuda_graphs) return 0;
+    const std::size_t single = prepare_graph_bytes(num_layers, true, has_drafter, pool,
+                                                   expected_warm_graph_count, false);
+    const std::size_t dual = prepare_graph_bytes(num_layers, true, has_drafter, pool,
+                                                 expected_warm_graph_count, true);
+    const std::size_t planned_second = vram::sat_sub(dual, single);
+    const std::size_t extra_pairs =
+        static_cast<std::size_t>(std::max(0, extra_resident_verify_pairs));
+    const std::size_t extra_verify_graphs =
+        extra_pairs > 0 ? std::max<std::size_t>(mul(extra_pairs, std::size_t{2}), std::size_t{6})
+                        : std::size_t{0};
+    const std::size_t extra_verify_bytes =
+        mul(mul(static_cast<std::size_t>(num_layers), extra_verify_graphs),
+            k_prepare_graph_per_layer_per_graph_bytes);
+    const std::size_t extra_drafter_bytes =
+        (has_drafter && extra_pairs > 0) ? mul(k_prepare_drafter_graph_bytes, std::size_t{2})
+                                         : std::size_t{0};
+    return vram::sat_add(std::max(measured_first_set_bytes, planned_second),
+                         vram::sat_add(extra_verify_bytes, extra_drafter_bytes));
 }
 
 std::size_t compute_elastic_fill_headroom_bytes(

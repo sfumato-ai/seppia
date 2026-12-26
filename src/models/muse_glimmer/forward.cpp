@@ -1289,7 +1289,8 @@ void Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
     if (!graphs_enabled_ || !state_->batch_pool_initialized) return;
     const bool fast = state_->pruned_unembed.ready;
     const bool taps = drafter_ && num_taps_ > 0 && state_->dev_taps;
-    const bool trees = drafter_ && batch_spec().supports_batch_trees;
+    const bool trees =
+        drafter_ && drafter_->supports_tree_mode() && batch_spec().supports_batch_trees;
     const Stream stream = stream_.get();
     step_graphs_.prepare(vram_floor_bytes, [&] {
         for (int slots : slot_buckets) {

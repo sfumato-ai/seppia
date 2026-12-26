@@ -1,7 +1,9 @@
 #pragma once
 
 #include "core/math.h"
+#include "kernels/attn/attn.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +25,14 @@ inline constexpr int k_kv_dim = k_kv_heads * k_head_dim;
 inline constexpr int k_d_rel = 16;
 inline constexpr int k_rel_extent = 1024;
 inline constexpr int k_window = 1024;
+inline constexpr int k_max_prefill_chunk_tokens =
+    kernels::attn::k_prefill_max_tiles * kernels::attn::k_prefill_key_tile - k_window;
+inline constexpr int k_default_prefill_chunk_tokens = 2048;
+
+constexpr int resolve_prefill_chunk_tokens(int profile_chunk_tokens) noexcept {
+    const int req = profile_chunk_tokens > 0 ? profile_chunk_tokens : k_default_prefill_chunk_tokens;
+    return std::clamp(req, 1, k_max_prefill_chunk_tokens);
+}
 inline constexpr int k_conv_k = 4;
 inline constexpr int k_inter = 1152;
 inline constexpr int k_experts = 128;

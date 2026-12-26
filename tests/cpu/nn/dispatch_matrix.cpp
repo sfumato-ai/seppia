@@ -1165,6 +1165,16 @@ int audit_linear_reachability_2d() {
         for (const auto& gp : profiles) {
             SEPPIA_TEST_EQ(nn::pick_linear_path(bf16_w, m, gp.facts, gp.paths, true, nullptr, true),
                            P::native_wide);
+            SEPPIA_TEST_EQ(
+                nn::pick_linear_path(bf16_w, m, gp.facts, gp.paths, true, nullptr, true, false),
+                P::bf16_dequant);
+        }
+    }
+    for (int m : {9, 16, 24, 32}) {
+        for (const auto& gp : profiles) {
+            SEPPIA_TEST_EQ(
+                nn::pick_linear_path(bf16_w, m, gp.facts, gp.paths, true, nullptr, true, false),
+                P::bf16_dequant);
         }
     }
     SEPPIA_TEST_CHECK(!kernels::dense::supports_native_wide_gemv(bf16_w, 129));

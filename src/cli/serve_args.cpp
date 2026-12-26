@@ -230,7 +230,7 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
               "tokens reserved for final answer when thinking is enabled (default: 512, 0 = off)",
               &f.thinking_answer_reserve_tokens);
     ap.toggle("--thinking-loop-guard", "off|on|N",
-              "force-close thinking on repeated N-gram [8, 128] (default: on = 32, off/0 disables)",
+              "force-close thinking on repeated N-gram [8, 128] (default: off, on = 32)",
               &f.thinking_loop_guard_opt, "on", [](std::string_view v) {
                   return one_of(v, {"off", "on", "true", "false"}) || is_signed_int_token(v);
               });

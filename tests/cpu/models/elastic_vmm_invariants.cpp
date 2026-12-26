@@ -3753,6 +3753,32 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         SEPPIA_TEST_EQ(drv_pre, std::size_t{0});
         SEPPIA_TEST_CHECK(drv_rel);
     }
+
+    {
+        const std::array<model::MoePlaneSpec, 2> planes{
+            model::MoePlaneSpec{
+                .mapped_bytes = 128 * k_mib,
+                .stride_bytes = 2 * k_mib,
+                .granularity_bytes = 2 * k_mib,
+                .fetch_scratch_slots = 0,
+                .max_slots = 256,
+                .is_fallback = false,
+                .used_bytes = 0,
+                .layer_index = 0,
+            },
+            model::MoePlaneSpec{
+                .mapped_bytes = 512 * k_mib,
+                .stride_bytes = 2 * k_mib,
+                .granularity_bytes = 2 * k_mib,
+                .fetch_scratch_slots = 0,
+                .max_slots = 256,
+                .is_fallback = false,
+                .used_bytes = 0,
+                .layer_index = 1,
+            },
+        };
+        SEPPIA_TEST_EQ(model::moe_bytes_to_full_direct(planes), std::size_t{384} * k_mib);
+    }
 }
 
 }  // namespace

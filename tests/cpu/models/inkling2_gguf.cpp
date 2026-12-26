@@ -414,6 +414,13 @@ void test_dspark_dynamic_ctx_sizing() {
     SEPPIA_TEST_EQ(floor_tiny, 16);
 
     SEPPIA_TEST_EQ(plan_dspark_ctx_tokens(131072, 0, k_bpt, 8), 131072);
+
+    SEPPIA_TEST_EQ(k_max_prefill_chunk_tokens,
+                   kernels::attn::k_prefill_max_tiles * kernels::attn::k_prefill_key_tile -
+                       k_window);
+    SEPPIA_TEST_EQ(resolve_prefill_chunk_tokens(0), k_default_prefill_chunk_tokens);
+    SEPPIA_TEST_EQ(resolve_prefill_chunk_tokens(1024), 1024);
+    SEPPIA_TEST_EQ(resolve_prefill_chunk_tokens(8192), k_max_prefill_chunk_tokens);
 }
 
 }  // namespace

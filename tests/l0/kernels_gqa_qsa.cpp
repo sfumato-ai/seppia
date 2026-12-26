@@ -3909,6 +3909,130 @@ void test_qsa_wave_r6a_dispatch_and_slots(const GpuContext& gpu, bool fast) {
         }
         std::printf("  qsa_index_select_slots_tc_and_multi_cta (C=2..8, blocks=20000): PASS\n");
     }
+
+    {
+        Rng rng(0xB17E5A12ULL);
+        constexpr int k_r = 16;
+        constexpr int k_top = 128;
+        constexpr int k_budget = k_top * k_r;
+        constexpr int k_pos0 = 3917;
+        constexpr int k_max_blocks = 260;
+        constexpr int k_m = 6;
+        const std::vector<int8_t> h_depth{0, 1, 2, 3, 4, 19};
+        const std::vector<int> expected_k{128, 128, 127, 127, 127, 126};
+        kernels::TreeSpec branch_ts = kernels::make_linear_tree_spec(k_m);
+        for (int r = 0; r < k_m; ++r) branch_ts.depth[r] = h_depth[static_cast<std::size_t>(r)];
+        branch_ts.max_depth = 19;
+        std::vector<uint8_t> pool(static_cast<std::size_t>(k_max_blocks) * k_qsa_d);
+        uint64_t hst = 0xB17E5A12D192ED03ULL;
+        for (uint8_t& byte : pool) {
+            hst ^= hst >> 12;
+            hst ^= hst << 25;
+            hst ^= hst >> 27;
+            byte = static_cast<uint8_t>((hst * 0x2545F4914F6CDD1DULL) >> 57) & 0x7Eu;
+        }
+        const auto q_h =
+            to_bf16(randn_bf16(rng, static_cast<std::size_t>(k_m) * k_qsa_hq * k_qsa_d, 0.5));
+
+        DeviceArray<uint8_t> d_pool(pool);
+        DeviceArray<uint16_t> d_q(q_h);
+        DeviceArray<kernels::TreeSpec> d_branch_ts(std::vector<kernels::TreeSpec>{branch_ts});
+        const std::size_t ws_b = attn::qsa_index_select_scratch_bytes(k_m, k_max_blocks);
+        DeviceArray<uint8_t> d_ws(ws_b);
+        DeviceArray<int32_t> d_sel(static_cast<std::size_t>(k_m) * k_top), d_cnt(k_m);
+
+        attn::QsaIndexSelect sel = make_qsa_select(
+            d_q.get(), d_pool.get(), k_m, k_r, k_budget, k_pos0, nullptr, k_max_blocks, d_ws.get(),
+            ws_b, d_sel.get(), d_cnt.get(), false);
+        sel.tree_mode = true;
+        sel.tree_spec = d_branch_ts.get();
+        attn::qsa_index_select(sel, gpu.stream.get());
+        gpu.sync();
+
+        const auto got = d_sel.download();
+        const auto cnt = d_cnt.download();
+        for (int r = 0; r < k_m; ++r) {
+            SEPPIA_TEST_EQ(cnt[static_cast<std::size_t>(r)], expected_k[static_cast<std::size_t>(r)]);
+            for (int i = 0; i < k_top; ++i) {
+                const int32_t blk = got[static_cast<std::size_t>(r) * k_top + i];
+                if (i < expected_k[static_cast<std::size_t>(r)]) {
+                    SEPPIA_TEST_CHECK(blk >= 0 && blk < (k_pos0 / k_r));
+                } else {
+                    SEPPIA_TEST_EQ(blk, -1);
+                }
+            }
+        }
+
+        const kernels::TreeSpec lin_ts = kernels::make_linear_tree_spec(k_m);
+        DeviceArray<kernels::TreeSpec> d_lin_ts(std::vector<kernels::TreeSpec>{lin_ts});
+        DeviceArray<int32_t> d_lin_sel(static_cast<std::size_t>(k_m) * k_top), d_lin_cnt(k_m);
+        DeviceArray<int32_t> d_ref_sel(static_cast<std::size_t>(k_m) * k_top), d_ref_cnt(k_m);
+        attn::QsaIndexSelect lin_sel = sel;
+        lin_sel.selected_blocks = d_lin_sel.get();
+        lin_sel.selected_counts = d_lin_cnt.get();
+        lin_sel.tree_spec = d_lin_ts.get();
+        attn::qsa_index_select(lin_sel, gpu.stream.get());
+        attn::QsaIndexSelect ref_sel = sel;
+        ref_sel.selected_blocks = d_ref_sel.get();
+        ref_sel.selected_counts = d_ref_cnt.get();
+        ref_sel.tree_mode = false;
+        ref_sel.tree_spec = nullptr;
+        attn::qsa_index_select(ref_sel, gpu.stream.get());
+        gpu.sync();
+        SEPPIA_TEST_EQ(d_lin_cnt.download(), d_ref_cnt.download());
+        SEPPIA_TEST_EQ(d_lin_sel.download(), d_ref_sel.download());
+
+        std::vector<int32_t> bt(k_max_blocks);
+        for (int p = 0; p < k_max_blocks; ++p) bt[static_cast<std::size_t>(p)] = p;
+        kernels::SlotInput slot{};
+        slot.slot_id = 0;
+        slot.seq_tokens = k_pos0;
+        slot.offset_rows = 0;
+        slot.draft_tokens = k_m - 1;
+        kernels::TreeSpec ts = kernels::make_linear_tree_spec(k_m);
+        for (int r = 0; r < k_m; ++r) ts.depth[r] = h_depth[static_cast<std::size_t>(r)];
+        DeviceArray<int32_t> d_bt(bt);
+        DeviceArray<kernels::SlotInput> d_slots(std::vector<kernels::SlotInput>{slot});
+        DeviceArray<kernels::TreeSpec> d_trees(std::vector<kernels::TreeSpec>{ts});
+        const std::size_t sl_ws_b = attn::qsa_index_select_slots_scratch_bytes(k_m, k_max_blocks);
+        DeviceArray<uint8_t> d_sl_ws(sl_ws_b);
+        DeviceArray<int32_t> d_sl_sel(static_cast<std::size_t>(k_m) * k_top), d_sl_cnt(k_m);
+
+        attn::QsaIndexSelectSlots sl{};
+        sl.q_idx = d_q.get();
+        sl.k_pool_fp8 = d_pool.get();
+        sl.block_tables = d_bt.get();
+        sl.max_pages_per_slot = k_max_blocks;
+        sl.slots_dev = d_slots.get();
+        sl.bucket_slots = 1;
+        sl.max_rows = k_m;
+        sl.q_heads = k_qsa_hq;
+        sl.head_dim = k_qsa_d;
+        sl.compress_ratio = k_r;
+        sl.budget_tokens = k_budget;
+        sl.max_blocks = k_max_blocks;
+        sl.read_only_verify = true;
+        sl.scratch = d_sl_ws.get();
+        sl.scratch_bytes = sl_ws_b;
+        sl.selected_blocks = d_sl_sel.get();
+        sl.selected_counts = d_sl_cnt.get();
+        sl.sort_output = false;
+        sl.slot_trees = d_trees.get();
+        attn::qsa_index_select_slots(sl, gpu.stream.get());
+        gpu.sync();
+
+        const auto sl_got = d_sl_sel.download();
+        const auto sl_cnt = d_sl_cnt.download();
+        for (int r = 0; r < k_m; ++r) {
+            SEPPIA_TEST_EQ(sl_cnt[static_cast<std::size_t>(r)],
+                           expected_k[static_cast<std::size_t>(r)]);
+            for (int i = 0; i < k_top; ++i) {
+                SEPPIA_TEST_EQ(sl_got[static_cast<std::size_t>(r) * k_top + i],
+                               got[static_cast<std::size_t>(r) * k_top + i]);
+            }
+        }
+        std::printf("  qsa_tree_boundary_eff_top_blocks (solo+slots): PASS\n");
+    }
 }
 
 void test_qsa_select_dynamic_aux(const GpuContext& gpu) {

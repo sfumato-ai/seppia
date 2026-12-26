@@ -1075,7 +1075,7 @@ void test_cli_flag_fixes_and_subcommands() {
         std::string expect_loop_note;
     };
     for (const ServeGuardCase& tc : {
-             ServeGuardCase{{"seppia", "model"}, 512, 32, def_note, def_loop_note},
+             ServeGuardCase{{"seppia", "model"}, 512, 0, def_note, def_loop_note},
              {{"seppia", "--thinking-loop-guard", "model"}, 512, 32, def_note, def_loop_note},
              {{"seppia", "model", "--thinking-answer-reserve", "512", "--thinking-loop-guard", "on"},
               512, 32, def_note, def_loop_note},
@@ -1086,13 +1086,13 @@ void test_cli_flag_fixes_and_subcommands() {
              {{"seppia", "model", "--thinking-loop-guard=64"}, 512, 64, def_note, def_loop_note},
              {{"seppia", "model", "--thinking-loop-guard", "128"}, 512, 128, def_note, def_loop_note},
              {{"seppia", "model", "--thinking-close-note", "Stop now."},
-              512, 32, "Stop now.", def_loop_note},
-             {{"seppia", "model", "--thinking-close-note="}, 512, 32, "", def_loop_note},
-             {{"seppia", "model", "--thinking-close-note", ""}, 512, 32, "", def_loop_note},
+              512, 0, "Stop now.", def_loop_note},
+             {{"seppia", "model", "--thinking-close-note="}, 512, 0, "", def_loop_note},
+             {{"seppia", "model", "--thinking-close-note", ""}, 512, 0, "", def_loop_note},
              {{"seppia", "model", "--thinking-loop-note", "Loop stop."},
-              512, 32, def_note, "Loop stop."},
-             {{"seppia", "model", "--thinking-loop-note="}, 512, 32, def_note, ""},
-             {{"seppia", "model", "--thinking-loop-note", ""}, 512, 32, def_note, ""},
+              512, 0, def_note, "Loop stop."},
+             {{"seppia", "model", "--thinking-loop-note="}, 512, 0, def_note, ""},
+             {{"seppia", "model", "--thinking-loop-note", ""}, 512, 0, def_note, ""},
          }) {
         const cli::ServeFlags f = parse_serve(tc.args);
         SEPPIA_TEST_EQ(f.engine.model, std::string("model"));

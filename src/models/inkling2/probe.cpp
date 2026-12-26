@@ -258,8 +258,8 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
     const std::size_t sampler_per_slot_bytes =
         math::align_up(static_cast<std::size_t>(k_vocab_unpadded) * sizeof(uint32_t), k_align);
 
-    const std::size_t eff_chunk =
-        static_cast<std::size_t>(std::max(1, in.profile.prefill_chunk_tokens));
+    const int eff_chunk_tokens = resolve_prefill_chunk_tokens(in.profile.prefill_chunk_tokens);
+    const std::size_t eff_chunk = static_cast<std::size_t>(eff_chunk_tokens);
     const std::size_t decode_out_bytes =
         static_cast<std::size_t>(16u) * k_logits_stride * sizeof(float) +
         static_cast<std::size_t>(16u) * k_num_taps * k_hidden * sizeof(uint16_t);
@@ -313,6 +313,7 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
 
     const auto& probe_kv = fp.kv_by_format[static_cast<std::size_t>(in.profile.precision.kv)];
     fp.prefill = gpu::WorkingSet{min_prefill_bytes, prefill_bytes};
+    fp.max_prefill_chunk_tokens = eff_chunk_tokens;
     fp.decode_scratch_bytes = std::max<std::size_t>(
         fp.decode_scratch_bytes,
         vram::sat_add(static_cast<std::size_t>(k_visits) * (std::size_t{26} << 20),

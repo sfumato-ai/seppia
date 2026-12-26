@@ -23,6 +23,7 @@
 #include "kernels/blas/blas.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/elastic_vmm.h"
+#include "models/common/hybrid.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
 #include "models/common/sampler.h"
@@ -466,36 +467,83 @@ class LiveEngine final : public Engine {
                     dev_now ? std::max(dev_now->account.owned_bytes,
                                        dev_now->account.observed_used_bytes)
                             : 0;
-                const bool expects_dual_dispatch = use_graphs && cache->can_become_direct();
-                const std::size_t single_graph_bytes = gpu::prepare_graph_bytes(
-                    runtime_->config().num_layers, use_graphs, drafter_ != nullptr,
-                    committed_plan_.pool, expected_warm_graph_count, false);
-                const std::size_t planned_graph_bytes =
-                    expects_dual_dispatch
-                        ? gpu::prepare_graph_bytes(runtime_->config().num_layers, use_graphs,
-                                                   drafter_ != nullptr, committed_plan_.pool,
-                                                   expected_warm_graph_count, true)
-                        : single_graph_bytes;
                 const std::size_t graph_pool_bytes = cuda::graph_pool_reserved_bytes(device_index_);
                 const std::size_t spent_graph_bytes = std::max(
                     graph_pool_bytes,
                     vram::sat_sub(protected_used_bytes, bound_used_bytes));
-                const std::size_t second_graph_reserve =
-                    expects_dual_dispatch
-                        ? std::max(graph_pool_bytes,
-                                   vram::sat_sub(planned_graph_bytes, single_graph_bytes))
+                int extra_resident_verify_pairs = 0;
+                if (use_graphs && drafter_ != nullptr && committed_plan_.pool.max_slots > 1) {
+                    const int max_verify_rows =
+                        models::floor_verify_bucket_rows(committed_plan_.pool.max_spec_verify_rows);
+                    const draft::WarmVerifyCaps off_caps = draft::compute_warm_verify_caps(
+                        committed_plan_.pool.max_slots, max_verify_rows, true);
+                    const draft::WarmVerifyCaps res_caps = draft::compute_warm_verify_caps(
+                        committed_plan_.pool.max_slots, max_verify_rows, false);
+                    for (int bucket : models::k_slot_buckets) {
+                        const int slots = std::min(bucket, committed_plan_.pool.max_slots);
+                        if (slots > 1) {
+                            for (int rows : models::k_verify_bucket_rows) {
+                                if (rows > off_caps.batch_rows && rows <= res_caps.batch_rows &&
+                                    rows <= slots * models::hybrid_ops::k_max_decode_m) {
+                                    ++extra_resident_verify_pairs;
+                                }
+                            }
+                        }
+                        if (slots == committed_plan_.pool.max_slots) break;
+                    }
+                }
+                const std::size_t second_graph_est =
+                    (use_graphs && cache->can_become_direct())
+                        ? gpu::estimate_second_graph_set_bytes(
+                              runtime_->config().num_layers, true, drafter_ != nullptr,
+                              committed_plan_.pool, expected_warm_graph_count, graph_pool_bytes,
+                              extra_resident_verify_pairs)
                         : std::size_t{0};
+                const std::size_t second_fill_headroom =
+                    std::max(vram::k_min_safety_bytes, second_graph_est);
+                const std::size_t second_cap_headroom =
+                    cap.has_value()
+                        ? vram::sat_add(second_fill_headroom, vram::k_min_safety_bytes / 2u)
+                        : second_fill_headroom;
+                std::size_t direct_fill_avail = vram::sat_sub(
+                    cur_free, vram::sat_add(steady_primary_floor, second_fill_headroom));
+                if (cap.has_value()) {
+                    direct_fill_avail = std::min(
+                        direct_fill_avail,
+                        vram::sat_sub(*cap, vram::sat_add(cur_owned, second_cap_headroom)));
+                }
+                const bool allow_direct =
+                    !use_graphs || !cache->can_become_direct() ||
+                    cache->bytes_to_full_direct() <= direct_fill_avail;
+                const bool expects_dual_dispatch =
+                    use_graphs && cache->can_become_direct() && allow_direct;
+                const std::size_t planned_graph_bytes = gpu::prepare_graph_bytes(
+                    runtime_->config().num_layers, use_graphs, drafter_ != nullptr,
+                    committed_plan_.pool, expected_warm_graph_count, expects_dual_dispatch);
+                const std::size_t second_graph_reserve =
+                    expects_dual_dispatch ? second_graph_est : std::size_t{0};
                 const std::size_t fill_headroom_bytes = gpu::compute_elastic_fill_headroom_bytes(
-                    planned_graph_bytes, spent_graph_bytes, use_graphs, !expects_dual_dispatch,
+                    planned_graph_bytes, spent_graph_bytes, use_graphs, true,
                     second_graph_reserve);
+                const std::size_t cap_headroom_bytes =
+                    expects_dual_dispatch
+                        ? vram::sat_add(fill_headroom_bytes, vram::k_min_safety_bytes / 2u)
+                        : fill_headroom_bytes;
                 cache->runtime_headroom_bytes = vram::k_min_safety_bytes;
                 const bool skip_fill =
                     cap.has_value() && cur_owned >= vram::sat_sub(*cap, steady_primary_floor);
                 if (!skip_fill) {
-                    const model::ElasticFillCeilings fill_ceilings =
+                    model::ElasticFillCeilings fill_ceilings =
                         model::compute_elastic_fill_ceilings(steady_primary_floor, budget_cap,
                                                              cur_free, cur_owned,
                                                              fill_headroom_bytes);
+                    if (cap.has_value() && cap_headroom_bytes > fill_headroom_bytes) {
+                        fill_ceilings.cap_bytes =
+                            model::compute_elastic_fill_ceilings(steady_primary_floor, budget_cap,
+                                                                 cur_free, cur_owned,
+                                                                 cap_headroom_bytes)
+                                .cap_bytes;
+                    }
                     auto fill_budget = std::make_unique<admission::Ledger::Budget>(
                         charges, std::vector<admission::Ledger::Ceiling>{
                                      {{admission::ResourceKind::device, device_index_},
@@ -527,7 +575,8 @@ class LiveEngine final : public Engine {
                                         {{admission::ResourceKind::device, device_index_},
                                          retry_ceilings.floor_bytes, retry_ceilings.cap_bytes}});
                             }
-                        });
+                        },
+                        allow_direct);
                 }
             }
             cuda::trim_device_mem_pools(runtime_->stream());
@@ -630,13 +679,11 @@ class LiveEngine final : public Engine {
                 : std::size_t{0};
         if (park_chunk_bytes > 0 && tier_settings.host_mode != tier::HostMode::disabled) {
             park_bounce_ = cuda::DeviceBuffer(park_chunk_bytes);
-            if (store_->kind() != tier::Kind::host_ram) {
-                if (auto stage = cuda::try_pin(park_chunk_bytes)) {
-                    park_pinned_stage_ = std::move(*stage);
-                } else {
-                    perf::state().note("kv_park_pageable_stage",
-                                       "KV park chunk staging fell back to pageable host RAM");
-                }
+            if (auto stage = cuda::try_pin(park_chunk_bytes)) {
+                park_pinned_stage_ = std::move(*stage);
+            } else {
+                perf::state().note("kv_park_pageable_stage",
+                                   "KV park chunk staging fell back to pageable host RAM");
             }
         }
         auto park_capacity = [this, park_chunk_bytes](std::size_t need) {
@@ -645,7 +692,7 @@ class LiveEngine final : public Engine {
                     const std::size_t lazy_chunk =
                         std::min(park_chunk_bytes, std::size_t{16} << 20);
                     park_bounce_ = cuda::DeviceBuffer(lazy_chunk);
-                    if (store_->kind() != tier::Kind::host_ram && !park_pinned_stage_) {
+                    if (!park_pinned_stage_) {
                         if (auto stage = cuda::try_pin(lazy_chunk)) {
                             park_pinned_stage_ = std::move(*stage);
                         } else {

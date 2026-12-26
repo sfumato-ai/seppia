@@ -227,7 +227,8 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         (c.is_measuring() && !has_prefill_act) ? true : can_block_scaled_lt(lin.w, step, facts);
     const LinearPath path =
         pick_linear_path(lin.w, step, facts, paths, x_aligned16,
-                         has_prefill_act ? prefill_act : nullptr, allow_block_scaled_lt);
+                         has_prefill_act ? prefill_act : nullptr, allow_block_scaled_lt,
+                         lin.allow_native_wide);
 
     const bool use_bf16_row1 = (path == LinearPath::bf16_row1);
     const bool use_mxfp8_lt = (path == LinearPath::mxfp8_lt);
@@ -268,8 +269,8 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
     const bool need_dequant =
         use_bf16 && (lin.w.format != weights::DenseFormat::bf16 || lin.w.row_map != nullptr);
     const bool pad_bf16_n =
-        use_bf16 && (out_cols % 8) != 0 && step >= 16 && out_cols <= 1024 && in_cols >= 256 &&
-        (in_cols % 16) == 0 &&
+        use_bf16 && (out_cols % 8) != 0 && step > kernels::dense::k_max_decode_m &&
+        out_cols <= 1024 && in_cols >= 256 && (in_cols % 16) == 0 &&
         (need_dequant ||
          (lin.w.format == weights::DenseFormat::bf16 &&
           lin.w.layout == weights::DenseLayout::row_major && lin.w.row_map == nullptr));
@@ -711,7 +712,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
 
 LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts& facts,
                             const gpu::Paths& paths, bool x_aligned16, const QuantAct* prefill_act,
-                            bool allow_block_scaled_lt) noexcept {
+                            bool allow_block_scaled_lt, bool allow_native_wide) noexcept {
     alignas(16) static constexpr std::byte k_measure_ptr[16]{};
     weights::Dense measure_probe{};
     const weights::Dense* mw = &w;
@@ -746,7 +747,8 @@ LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts&
     if (kernels::dense::supports_fp8_a16(*mw, step)) return LinearPath::fp8_a16;
     if (kernels::dense::supports_gemv(*mw, step)) return LinearPath::gemv;
     if (can_native_fp8(*mw, step, facts)) return LinearPath::native_fp8;
-    if (facts.cc_major >= 8 && kernels::dense::supports_native_wide_gemv(*mw, step)) {
+    if (allow_native_wide && facts.cc_major >= 8 &&
+        kernels::dense::supports_native_wide_gemv(*mw, step)) {
         return LinearPath::native_wide;
     }
     if (facts.cc_major >= 8 && kernels::dense::supports_small_gemm_q8(*mw, step)) {

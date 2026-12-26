@@ -18,6 +18,7 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
                           const int32_t* __restrict__ selected_blocks, int top_blocks,
                           int compress_ratio, float scale_log2e,
                           const uint64_t* __restrict__ tree_attn_mask,
+                          const TreeSpec* __restrict__ tree_spec,
                           const int32_t* __restrict__ block_table, int max_pages, int window,
                           const int32_t* __restrict__ res_table, int res_table_pages,
                           float* __restrict__ partials, uint16_t* __restrict__ out) {
@@ -59,8 +60,9 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
     }
     const int ctx_len =
         is_tree ? (static_cast<int>(p0) + sm.s_anc_len) : static_cast<int>(p0 + mi + 1);
+    const bool is_branching_tree = is_tree && !is_linear_tree_spec(tree_spec);
     const int n_pool_blocks =
-        (is_tree ? static_cast<int>(p0) : ctx_len) / compress_ratio;
+        (is_branching_tree ? static_cast<int>(p0) : ctx_len) / compress_ratio;
     const bool is_sparse =
         (selected_blocks != nullptr && top_blocks > 0 && n_pool_blocks > top_blocks);
     const int tail_start = n_pool_blocks * compress_ratio;
@@ -785,9 +787,10 @@ void run_gqa_decode_tc_coop_hd(const GqaDecode& args, int splits, int gate_hs, i
                     gate_hs, gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink,
                     args.v_sink, args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads,
                     args.m, splits, args.pos0, args.pos_dev, args.selected_blocks, args.top_blocks,
-                    args.compress_ratio, scale_log2e, args.tree_attn_mask, args.block_table,
-                    args.max_pages, args.window, args.res_table, args.res_table_pages,
-                    static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out));
+                    args.compress_ratio, scale_log2e, args.tree_attn_mask, args.tree_spec,
+                    args.block_table, args.max_pages, args.window, args.res_table,
+                    args.res_table_pages, static_cast<float*>(args.scratch),
+                    static_cast<uint16_t*>(args.out));
                 CUDA_CHECK(cudaGetLastError());
                 return;
             }
@@ -798,8 +801,9 @@ void run_gqa_decode_tc_coop_hd(const GqaDecode& args, int splits, int gate_hs, i
             gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
             args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, args.m, splits,
             args.pos0, args.pos_dev, args.selected_blocks, args.top_blocks, args.compress_ratio,
-            scale_log2e, args.tree_attn_mask, args.block_table, args.max_pages, args.window,
-            nullptr, 0, static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out));
+            scale_log2e, args.tree_attn_mask, args.tree_spec, args.block_table, args.max_pages,
+            args.window, nullptr, 0, static_cast<float*>(args.scratch),
+            static_cast<uint16_t*>(args.out));
         CUDA_CHECK(cudaGetLastError());
     });
 }

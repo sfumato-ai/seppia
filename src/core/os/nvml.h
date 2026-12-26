@@ -127,7 +127,8 @@ class NvmlClient {
                                          NvmlProcessInfo* out) const noexcept;
     NvmlReturn graphics_running_processes(NvmlDevice dev, unsigned int* count,
                                           NvmlProcessInfo* out) const noexcept;
-    std::optional<std::size_t> process_usage_bytes(NvmlDevice dev, uint64_t pid) const;
+    std::optional<std::size_t> process_usage_bytes(NvmlDevice dev, uint64_t pid,
+                                                   std::size_t min_owned_bytes = 0) const;
     void note_unavailable(NvmlReturn status) const noexcept;
     NvmlReturn utilization_rates(NvmlDevice dev, NvmlUtilization* out) const noexcept;
     NvmlReturn power_usage(NvmlDevice dev, unsigned int* mw_out) const noexcept;

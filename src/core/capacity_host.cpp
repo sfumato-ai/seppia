@@ -35,8 +35,15 @@ admission::Reading observe_device_reading(const DeviceObservationInput& in) noex
     const std::size_t pool_reserved =
         vram::sat_add(in.graph_pool_reserved_bytes, in.default_mempool_reserved_bytes);
     const std::size_t owned_plus_pools = vram::sat_add(in.owned_bytes, pool_reserved);
+    const std::size_t device_used = vram::sat_sub(in.total_bytes, in.reported_free_bytes);
+    const std::size_t fallback_used =
+        (!in.is_unified_memory && in.external_baseline_used_bytes.has_value())
+            ? vram::sat_sub(device_used, *in.external_baseline_used_bytes)
+            : owned_plus_pools;
     const std::size_t observed_used =
-        std::max(in.nvml_process_usage_bytes.value_or(0), owned_plus_pools);
+        in.nvml_process_usage_bytes.has_value()
+            ? std::max(*in.nvml_process_usage_bytes, owned_plus_pools)
+            : std::max(fallback_used, owned_plus_pools);
     const std::size_t cap = (in.is_unified_memory && in.host_total_ram_bytes > 0)
                                 ? std::min(in.total_bytes, in.host_total_ram_bytes)
                                 : in.total_bytes;

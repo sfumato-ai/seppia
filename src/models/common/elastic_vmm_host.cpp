@@ -96,6 +96,17 @@ std::size_t moe_plane_target_bytes(const MoePlaneSpec& plane, int slots) {
     return mapped_target_bytes(plane, count, plane.stride_bytes);
 }
 
+std::size_t moe_bytes_to_full_direct(std::span<const MoePlaneSpec> planes) {
+    std::size_t total = 0;
+    for (const auto& plane : planes) {
+        const std::size_t target = moe_plane_target_bytes(plane, plane.max_slots);
+        if (target > plane.mapped_bytes) {
+            total = vram::sat_add(total, target - plane.mapped_bytes);
+        }
+    }
+    return total;
+}
+
 std::vector<int> fit_cache_prefix(const gpu::Snapshot& snapshot, int device,
                                   std::span<const gpu::CacheLayer> layers,
                                   std::span<const MoePlaneSpec> planes) {
@@ -408,6 +419,7 @@ ElasticApplyResult apply_elastic_step(ElasticStepInput input,
         ops.take_pool ? ops.take_pool() : std::vector<cuda::VmmExtent>{};
     std::size_t pre_pool_size = pool_extents.size();
     bool pool_returned = false;
+    bool pools_trimmed = false;
 
     auto return_pool_once = [&](bool release_donated) {
         if (pool_returned) return;
@@ -419,6 +431,10 @@ ElasticApplyResult apply_elastic_step(ElasticStepInput input,
               out.plan.clamped_target_pages <= std::max(1, input.init_mapped_pages)));
         if (ops.return_pool) {
             ops.return_pool(release_all ? std::size_t{0} : pre_pool_size, release_donated);
+        }
+        if (release_all && !pools_trimmed && ops.trim_pools) {
+            ops.trim_pools();
+            pools_trimmed = true;
         }
     };
 
@@ -457,6 +473,7 @@ ElasticApplyResult apply_elastic_step(ElasticStepInput input,
             bool retried = false;
             if (ops.trim_pools) {
                 ops.trim_pools();
+                pools_trimmed = true;
                 retried = true;
             }
             if (!pool_extents.empty() && ops.drop_pool_indices) {

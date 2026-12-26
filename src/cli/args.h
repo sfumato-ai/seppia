@@ -214,7 +214,7 @@ struct ServeFlags {
     std::string model_cache;
     std::string log_level = "INFO";
     std::string structured_outputs_opt = "on";
-    std::string thinking_loop_guard_opt = "on";
+    std::string thinking_loop_guard_opt = "off";
     std::string default_effort;
     std::string thinking_close_note{text::k_default_thinking_close_note};
     std::string thinking_loop_note{text::k_default_thinking_loop_note};

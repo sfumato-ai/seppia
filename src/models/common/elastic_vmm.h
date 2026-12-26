@@ -88,6 +88,7 @@ struct MoeCache {
 
     bool has_planes() const noexcept { return !planes.empty(); }
     bool can_become_direct() const noexcept;
+    std::size_t bytes_to_full_direct() const;
     bool is_degraded() const noexcept {
         if (!has_planes()) return false;
         if (partial) return true;
@@ -110,7 +111,8 @@ struct MoeCache {
     }
     int direct_experts() const noexcept;
     void report(std::span<gpu::LayerExpertPlan> placement) const;
-    void fill(int device, Stream stream, const std::function<void(bool, bool)>& bind_dispatch);
+    void fill(int device, Stream stream, const std::function<void(bool, bool)>& bind_dispatch,
+              bool allow_direct = true);
     MoeCacheView cache_view();
     void commit_slots(std::span<const int> counts, Stream stream);
 
