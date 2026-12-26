@@ -1,7 +1,9 @@
 #pragma once
 
 #include "core/checkpoint.h"
+#include "core/math.h"
 #include "core/os.h"
+#include "seppia/vram.h"
 #include "lora/lora.h"
 #include "models/common/weight_layout.h"
 #include "seppia/expert_types.h"
@@ -147,6 +149,29 @@ void pack_q8_0_to_q6_k_host(const void* src_q8_0, void* dst_blocks, int rows, in
 
 void dequant_f8_e4m3_to_bf16(const uint8_t* w_fp8, const float* qscale_f32, uint16_t* dst_bf16,
                              int rows, int cols);
+
+struct PrefillArenaDemand {
+    std::size_t need_scratch_bytes = 0;
+    std::size_t cur_scratch_bytes = 0;
+    std::size_t need_io_bytes = 0;
+    std::size_t cur_io_bytes = 0;
+    std::size_t need_taps_bytes = 0;
+    std::size_t cur_taps_bytes = 0;
+};
+
+constexpr std::size_t prefill_arena_reclaim_bytes(const PrefillArenaDemand& d,
+                                                  std::size_t alloc_gran_bytes = std::size_t{2}
+                                                                                 << 20) noexcept {
+    const auto aligned_delta = [alloc_gran_bytes](std::size_t need, std::size_t cur) noexcept {
+        if (need <= cur) return std::size_t{0};
+        const std::size_t delta = need - cur;
+        return alloc_gran_bytes > 1u ? math::align_up(delta, alloc_gran_bytes) : delta;
+    };
+    return vram::sat_add(
+        vram::sat_add(aligned_delta(d.need_scratch_bytes, d.cur_scratch_bytes),
+                      aligned_delta(d.need_io_bytes, d.cur_io_bytes)),
+        aligned_delta(d.need_taps_bytes, d.cur_taps_bytes));
+}
 
 void swizzle_mxfp8_scales_host(const uint8_t* linear_e8m0, uint8_t* swizzled_e8m0, int rows,
                                int cols);

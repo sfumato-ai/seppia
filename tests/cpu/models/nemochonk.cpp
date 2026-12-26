@@ -2,6 +2,7 @@
 #include "core/safetensors.h"
 #include "gguf_writer.h"
 #include "image/image.h"
+#include "kernels/dense/dense.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/common/registry.h"
@@ -1675,6 +1676,45 @@ void test_mtp_ring_ctx_and_slot_caps_pro6000_geometry() {
     }
 }
 
+void test_prefill_arena_reclaim_and_q8_footprint() {
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    const nc::PrefillArenaDemand empty_arenas{
+        .need_scratch_bytes = 73u * k_mib + 512u * 1024u,
+        .cur_scratch_bytes = 0u,
+        .need_io_bytes = 1u * k_mib,
+        .cur_io_bytes = 0u,
+        .need_taps_bytes = 0u,
+        .cur_taps_bytes = 0u,
+    };
+    SEPPIA_TEST_EQ(nc::prefill_arena_reclaim_bytes(empty_arenas), 76u * k_mib);
+
+    const nc::PrefillArenaDemand already_allocated{
+        .need_scratch_bytes = 74u * k_mib,
+        .cur_scratch_bytes = 74u * k_mib,
+        .need_io_bytes = 1u * k_mib,
+        .cur_io_bytes = 2u * k_mib,
+        .need_taps_bytes = 3u * k_mib,
+        .cur_taps_bytes = 3u * k_mib,
+    };
+    SEPPIA_TEST_EQ(nc::prefill_arena_reclaim_bytes(already_allocated), std::size_t{0});
+
+    const nc::PrefillArenaDemand taps_only{
+        .need_scratch_bytes = 74u * k_mib,
+        .cur_scratch_bytes = 80u * k_mib,
+        .need_io_bytes = 1u * k_mib,
+        .cur_io_bytes = 1u * k_mib,
+        .need_taps_bytes = 3u * k_mib,
+        .cur_taps_bytes = 0u,
+    };
+    SEPPIA_TEST_EQ(nc::prefill_arena_reclaim_bytes(taps_only), 4u * k_mib);
+
+    models::FootprintProbeInput in{};
+    in.config = nc::default_nano_model_config();
+    const gpu::ModelFootprint fp = nc::family().probe_footprint(in);
+    SEPPIA_TEST_CHECK(fp.decode_scratch_bytes >=
+                      (std::size_t{64} << 20) + kernels::dense::q8_workspace_bytes());
+}
+
 }  // namespace
 
 int main() {
@@ -1697,5 +1737,6 @@ int main() {
     test_repack_cache_dir_skips_readonly_and_honors_qcache_off();
     test_sidecar_gguf_mtp_expert_tiering_ssot();
     test_mtp_ring_ctx_and_slot_caps_pro6000_geometry();
+    test_prefill_arena_reclaim_and_q8_footprint();
     return 0;
 }
