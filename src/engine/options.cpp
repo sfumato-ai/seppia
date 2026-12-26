@@ -1232,6 +1232,22 @@ bool requires_drafter(const Options& options) {
            s.min_confidence_explicit || s.tree_mode != draft::TreeMode::auto_pick || s.tree_nodes > 0;
 }
 
+std::optional<std::string> safetensors_drafter_off_reason(const std::filesystem::path& path) {
+    if (path.empty() || parse::ascii_lower(os::path_utf8(path.extension())) != ".safetensors") {
+        return std::nullopt;
+    }
+    std::error_code ec;
+    const std::filesystem::path dir = path.parent_path();
+    const std::filesystem::path config =
+        dir.empty() ? std::filesystem::path("config.json") : (dir / "config.json");
+    if (std::filesystem::is_regular_file(config, ec)) {
+        return "directory config.json is not a DFlash2 config (place DFlash2 model.safetensors + "
+               "config.json in their own folder, or use a DFlash2 .gguf)";
+    }
+    return "safetensors drafter requires sibling config.json in the same directory "
+           "(or use a self-contained DFlash2 .gguf)";
+}
+
 gpu::MemoryPlan place_dflash2(const PlanHardware& hw, gpu::ModelFootprint& fp,
                              const gpu::PlanRequest& req, const draft::Settings& settings,
                              int target_vocab, const dflash2::Config& config) {
@@ -1407,14 +1423,23 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     if (enable_spec) {
         const bool available = known_source ? native != draft::Kind::none : declared;
         choice = resolve_drafter(resolved, out.detected, settings, out.has_dflash2_path, available);
+        const auto safetensors_reason =
+            (options.drafter.weights_path && settings.weights_path && !out.has_dflash2_path &&
+             native == draft::Kind::none)
+                ? safetensors_drafter_off_reason(*settings.weights_path)
+                : std::nullopt;
         if (known_source && !out.has_dflash2_path && choice.uses_native_loader(false)) {
             const auto* family = models::find_family(out.detected.family);
             const auto requested = options.overrides.drafter.value_or(choice.kind);
             if (native == draft::Kind::none ||
                 (requested != draft::Kind::hybrid && requested != native) ||
                 (choice.kind == draft::Kind::hybrid && !family->caps.supports_native_hybrid)) {
-                choice = {draft::Kind::none, "incompatible native weights"};
+                choice = {draft::Kind::none,
+                          safetensors_reason.value_or("incompatible native weights")};
             }
+        } else if (safetensors_reason &&
+                   (choice.kind == draft::Kind::none || choice.kind == draft::Kind::dflash2)) {
+            choice = {draft::Kind::none, *safetensors_reason};
         }
     }
     resolved.profile.drafter = choice.kind;
