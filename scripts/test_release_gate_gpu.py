@@ -255,6 +255,110 @@ signal.pause()
                                 self.assertEqual(proc.wait(timeout=5), 0)
                         self.assertTrue(select.select([handle], [], [], 5)[0], "orphaned child")
 
+        def test_logged_process_reaps_setsid_and_sigterm_ignoring_children(self) -> None:
+            import select
+
+            supervisor = """
+import subprocess, sys
+child = subprocess.Popen(sys.argv[2:])
+if sys.argv[1] == 'wait':
+    sys.exit(child.wait())
+"""
+            setsid_child = """
+import os, signal, sys
+if os.getsid(0) != os.getpid():
+    os.setsid()
+if sys.argv[2] == 'ignore_term':
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.alarm(20)
+with open(sys.argv[1], 'w') as pipe:
+    print(os.getpid(), file=pipe)
+while True:
+    signal.pause()
+"""
+            for prefix_mode, sig_mode in (
+                (None, "handle_term"),
+                ("wait", "handle_term"),
+                ("exit", "handle_term"),
+                ("wait", "ignore_term"),
+            ):
+                with self.subTest(prefix_mode=prefix_mode, sig_mode=sig_mode), tempfile.TemporaryDirectory() as raw:
+                    root = Path(raw)
+                    pipe = root / "ready"
+                    os.mkfifo(pipe)
+                    prefix = (
+                        (sys.executable, "-c", supervisor, prefix_mode)
+                        if prefix_mode is not None
+                        else ()
+                    )
+                    with open(pipe, "r+b", buffering=0) as ready, contextlib.ExitStack() as stack:
+                        cmd = [sys.executable, "-c", setsid_child, str(pipe), sig_mode]
+                        with gate.logged_process(
+                            cmd, root / "setsid.log", prefix=prefix, grace_timeout_s=0.3
+                        ) as proc:
+                            self.assertTrue(select.select([ready], [], [], 5)[0])
+                            pid = int(ready.readline())
+                            if prefix_mode is not None:
+                                self.assertNotEqual(os.getsid(pid), proc.pid)
+                            else:
+                                self.assertEqual(os.getsid(proc.pid), proc.pid)
+                            handle = os.pidfd_open(pid)
+                            stack.callback(os.close, handle)
+                            if prefix_mode == "exit":
+                                self.assertEqual(proc.wait(timeout=5), 0)
+                        self.assertTrue(
+                            select.select([handle], [], [], 5)[0],
+                            f"setsid child pid={pid} survived logged_process teardown",
+                        )
+
+    def test_e1_nsys_budget_error_includes_stdout_violations(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            manifest = {
+                "qwen4_iq4xs": root / "q4.gguf",
+                "qwen4_dflash2": root / "dflash2",
+            }
+            for p in manifest.values():
+                p.write_text("x", encoding="utf-8")
+
+            def fake_run(cmd, **_kwargs):
+                cmd_s = " ".join(str(x) for x in cmd)
+                if "profile_mem.py" in cmd_s:
+                    out_idx = cmd.index("--json") + 1
+                    Path(cmd[out_idx]).write_text(
+                        json.dumps({"runs": [{"vram_leak_mb": 0.0, "orphan_count": 0, "peak_fds": 10}]}),
+                        encoding="utf-8",
+                    )
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                if "profile_nsys.sh" in cmd_s:
+                    out_idx = cmd.index("-o") + 1
+                    Path(f"{cmd[out_idx]}.sqlite").write_bytes(b"sqlite")
+                    self.assertIn("--concurrency", cmd)
+                    self.assertIn("--requests", cmd)
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                if "check_nsys_budget.py" in cmd_s:
+                    return mock.Mock(
+                        returncode=1,
+                        stdout="VIOLATIONS:\n  FAIL [pageable_h2d] pageable H2D memcpy=3 > max 0\n",
+                        stderr="",
+                    )
+                raise AssertionError(f"unexpected subprocess command: {cmd}")
+
+            e1_spec = next(c for c in gate.CASE_SPECS if c["id"] == "E1_mem_leak_and_quality")
+            with (
+                mock.patch.object(gate, "resolve_family_golden_path", return_value=None),
+                mock.patch.object(gate.subprocess, "run", side_effect=fake_run),
+            ):
+                with self.assertRaisesRegex(RuntimeError, r"FAIL \[pageable_h2d\]"):
+                    gate._run_case(
+                        e1_spec,
+                        seppia_bin=Path("/bin/true"),
+                        manifest=manifest,
+                        port=18999,
+                        with_nsys=True,
+                        with_truetok=False,
+                    )
+
     def test_perf_and_telemetry_parsers(self) -> None:
         line = ("[seppia:perf] decode_graph=OFF(disabled by config) spec_graph=N/A "
                 "moe_mma=OFF(bf16 dequant MMA) kv_format=fp8 reuse=none reused=0 prefilled=33 generated=21")
@@ -1778,8 +1882,10 @@ signal.pause()
                 )
             self.assertTrue(res["nsys_checked"])
             nsys_cmd = next(c for c in seen_cmds if any("profile_nsys.sh" in a for a in c))
-            self.assertIn("--suite", nsys_cmd)
-            self.assertEqual(nsys_cmd[nsys_cmd.index("--suite") + 1], "smoke")
+            self.assertIn("--concurrency", nsys_cmd)
+            self.assertEqual(nsys_cmd[nsys_cmd.index("--concurrency") + 1], "1")
+            self.assertIn("--requests", nsys_cmd)
+            self.assertEqual(nsys_cmd[nsys_cmd.index("--requests") + 1], "1")
 
     def test_c1_c2_forward_allow_fallback_notes_to_serve_identity(self) -> None:
         with tempfile.TemporaryDirectory(prefix="seppia_test_fwd_notes_") as tmp_s:

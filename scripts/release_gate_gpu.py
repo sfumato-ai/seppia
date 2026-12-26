@@ -35,6 +35,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -2924,20 +2925,119 @@ def _server_command(binary: Path, model: Path, flags: list[str], port: int) -> l
     return [str(binary), "serve", str(model), "--host", "127.0.0.1", "--port", str(port), *flags]
 
 
-def _signal_children(leader: int, sig: int) -> bool:
-    found = False
+def _read_proc_stat(pid: int) -> tuple[str, int] | None:
+    """Return (state, ppid) from /proc/<pid>/stat, or None if unavailable."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    fields = raw[rparen + 2 :].split()
+    if len(fields) < 2:
+        return None
+    try:
+        return fields[0], int(fields[1])
+    except ValueError:
+        return None
+
+
+def _proc_has_env_tag(pid: int, tag_bytes: bytes) -> bool:
+    try:
+        data = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return False
+    return tag_bytes in data.split(b"\x00")
+
+
+def _proc_matches_cmd(pid: int, cmd0: str) -> bool:
+    if not cmd0:
+        return False
+    try:
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\x00")
+    except OSError:
+        return False
+    if not argv or not argv[0]:
+        return False
+    exe = os.fsdecode(argv[0])
+    return exe == cmd0 or Path(exe).name == Path(cmd0).name
+
+
+def _find_managed_pids(leader: int, tag: str) -> tuple[set[int], dict[int, int]]:
+    """Find all non-leader processes in leader's session, PPID tree, or env-tag cohort."""
+    tag_bytes = f"_SEPPIA_GATE_PROC_TAG={tag}".encode("utf-8") if tag else b""
+    ppid_map: dict[int, int] = {}
+    matched: set[int] = set()
     for entry in Path("/proc").glob("[0-9]*"):
-        pid = int(entry.name)
-        with contextlib.suppress(ProcessLookupError):
-            if pid != leader and os.getsid(pid) == leader:
+        try:
+            pid = int(entry.name)
+        except ValueError:
+            continue
+        stat = _read_proc_stat(pid)
+        if stat is None:
+            continue
+        state, ppid = stat
+        if state == "Z":
+            continue
+        ppid_map[pid] = ppid
+        if pid == leader:
+            continue
+        same_sid = False
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            same_sid = os.getsid(pid) == leader
+        if same_sid or (tag_bytes and _proc_has_env_tag(pid, tag_bytes)):
+            matched.add(pid)
+    roots = matched | {leader}
+    changed = True
+    while changed:
+        changed = False
+        for pid, ppid in ppid_map.items():
+            if pid != leader and pid not in matched and ppid in roots:
+                matched.add(pid)
+                roots.add(pid)
+                changed = True
+    return matched, ppid_map
+
+
+def _signal_pid_set(pids: set[int], sig: int) -> bool:
+    found = False
+    use_pidfd = hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
+    for pid in sorted(pids):
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            if use_pidfd:
                 handle = os.pidfd_open(pid)
                 try:
-                    if os.getsid(pid) == leader:
-                        signal.pidfd_send_signal(handle, sig)
-                        found = True
+                    signal.pidfd_send_signal(handle, sig)
+                    found = True
                 finally:
                     os.close(handle)
+            else:
+                os.kill(pid, sig)
+                found = True
     return found
+
+
+def _wait_pids_exit(pids: set[int], timeout_s: float) -> set[int]:
+    """Wait up to timeout_s for all PIDs to terminate; return still-live PIDs."""
+    remaining = set(pids)
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while remaining:
+        alive: set[int] = set()
+        for pid in remaining:
+            stat = _read_proc_stat(pid)
+            if stat is not None and stat[0] != "Z":
+                alive.add(pid)
+        remaining = alive
+        if not remaining or time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    return remaining
+
+
+def _signal_children(leader: int, sig: int, tag: str = "") -> bool:
+    pids, _ = _find_managed_pids(leader, tag)
+    return _signal_pid_set(pids, sig)
 
 
 @contextlib.contextmanager
@@ -2947,31 +3047,74 @@ def logged_process(
     *,
     prefix: tuple[str, ...] = (),
     env: dict[str, str] | None = None,
+    grace_timeout_s: float | None = None,
 ) -> Any:
     if prefix and not hasattr(os, "pidfd_open"):
         raise ValueError("instrumented launch requires Linux pidfds and /proc")
+    is_linux = sys.platform.startswith("linux")
+    tag = f"seppia-gate-{os.getpid()}-{uuid.uuid4().hex}"
+    child_env = dict(os.environ if env is None else env)
+    child_env["_SEPPIA_GATE_PROC_TAG"] = tag
     with log_path.open("wb") as sink:
         proc = subprocess.Popen(
             [*prefix, *cmd],
             stdout=sink,
             stderr=subprocess.STDOUT,
-            start_new_session=bool(prefix),
-            env=env,
+            start_new_session=hasattr(os, "setsid"),
+            env=child_env,
         )
         try:
             yield proc
         finally:
-            stopping = prefix and _signal_children(proc.pid, signal.SIGTERM)
-            if not stopping and proc.poll() is None:
-                proc.terminate()
+            children, ppid_map = _find_managed_pids(proc.pid, tag) if is_linux else (set(), {})
+            if prefix and children:
+                parents = {ppid_map.get(p, -1) for p in children}
+                leaves = {p for p in children if p not in parents} or children
+                cmd_leaves = {p for p in leaves if _proc_matches_cmd(p, cmd[0])} if cmd else set()
+                _signal_pid_set(cmd_leaves or leaves, signal.SIGTERM)
+            else:
+                if proc.poll() is None:
+                    proc.terminate()
+                if children:
+                    _signal_pid_set(children, signal.SIGTERM)
+
+            grace_s = (
+                float(grace_timeout_s)
+                if grace_timeout_s is not None
+                else (60.0 if prefix else 20.0)
+            )
             try:
-                proc.wait(timeout=15.0)
+                proc.wait(timeout=grace_s)
             except subprocess.TimeoutExpired:
-                proc.kill()
-            finally:
-                if prefix:
-                    _signal_children(proc.pid, signal.SIGKILL)
-                proc.wait(timeout=5.0)
+                pass
+
+            survivors: set[int] = set()
+            if is_linux:
+                cur_children, _ = _find_managed_pids(proc.pid, tag)
+                survivors = _wait_pids_exit(
+                    cur_children, timeout_s=2.0 if proc.poll() is not None else 0.0
+                )
+            if proc.poll() is None or survivors:
+                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                    if hasattr(os, "killpg"):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                if proc.poll() is None:
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        proc.kill()
+                if survivors:
+                    _signal_pid_set(survivors, signal.SIGKILL)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=20.0)
+                if is_linux:
+                    still_alive, _ = _find_managed_pids(proc.pid, tag)
+                    survivors = _wait_pids_exit(survivors | still_alive, timeout_s=20.0)
+                    if survivors:
+                        _signal_pid_set(survivors, signal.SIGKILL)
+                        survivors = _wait_pids_exit(survivors, timeout_s=5.0)
+                if proc.poll() is None or survivors:
+                    raise RuntimeError(
+                        f"logged_process failed to reap pid={proc.pid} survivors={sorted(survivors)}"
+                    )
 
 
 @contextlib.contextmanager
@@ -3818,9 +3961,9 @@ def _run_case(
                         str(manifest["qwen4_iq4xs"]),
                         "--drafter", "dflash2",
                         "--drafter-path", str(manifest["qwen4_dflash2"]),
-                        "--suite", "smoke",
-                        "--limit", "1",
-                        "--runs", "1",
+                        "--concurrency", "1",
+                        "--requests", "1",
+                        "--tokens", "256",
                     ],
                     cwd=ROOT,
                     env=nsys_env,
@@ -3842,7 +3985,10 @@ def _run_case(
                     text=True,
                 )
                 if bud_p.returncode != 0:
-                    raise RuntimeError(f"check_nsys_budget.py failed (rc={bud_p.returncode}): {bud_p.stderr[-400:]}")
+                    diag = "\n".join(p for p in (bud_p.stdout.strip(), bud_p.stderr.strip()) if p)
+                    raise RuntimeError(
+                        f"check_nsys_budget.py failed (rc={bud_p.returncode}): {diag[-1200:]}"
+                    )
                 out["nsys_checked"] = True
             return out
 
