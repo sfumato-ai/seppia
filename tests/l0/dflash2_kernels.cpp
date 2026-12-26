@@ -3108,23 +3108,24 @@ void test_dflash2_clear_caches_and_recapture(GpuContext& ctx) {
     SEPPIA_TEST_CHECK(hybrid_after.advance_toks == hybrid_before.advance_toks);
 }
 
-void test_dflash2_owned_q8_workspace_fallback(GpuContext& ctx) {
+void write_mini_dflash2_checkpoint(const test::TempDir& tmp, int num_layers, Rng& rng) {
     constexpr int k_h = 256, k_i = 256, k_nh = 4, k_nkvh = 2, k_hd = 64, k_v = 512, k_r = 64;
     constexpr int k_taps = 2, k_cgrp = 16, k_cproj = 2 * k_taps * (k_h / k_cgrp);
-    test::TempDir tmp("dflash2_owned_q8_ws");
-    test::write_text_file(tmp.child("config.json"), R"({
-      "architectures":["DFlash2DraftModel"],"hidden_size":256,"intermediate_size":256,
-      "num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,
-      "vocab_size":512,"rms_norm_eps":1e-6,"rope_theta":10000.0,"sliding_window":64,
-      "use_sliding_window":true,"is_causal":true,
-      "dflash_config":{"block_size":8,"target_layer_ids":[0],"mask_token_id":500,
-        "conv_kernel_size":2,"conv_group_size":16,"selector_rank":64,"selector_top_k":8}
-    })");
+    test::write_text_file(
+        tmp.child("config.json"),
+        "{\"architectures\":[\"DFlash2DraftModel\"],\"hidden_size\":256,\"intermediate_size\":256,"
+        "\"num_hidden_layers\":" +
+            std::to_string(num_layers) +
+            ",\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":64,"
+            "\"vocab_size\":512,\"rms_norm_eps\":1e-6,\"rope_theta\":10000.0,"
+            "\"sliding_window\":64,\"use_sliding_window\":true,\"is_causal\":true,"
+            "\"dflash_config\":{\"block_size\":8,\"target_layer_ids\":[0],\"mask_token_id\":500,"
+            "\"conv_kernel_size\":2,\"conv_group_size\":16,\"selector_rank\":64,"
+            "\"selector_top_k\":8}}");
 
-    Rng rng(941);
     std::deque<std::vector<uint16_t>> bf16_bufs;
     std::vector<safetensors::WriteTensor> tensors;
-    auto push = [&](const char* name, std::initializer_list<int64_t> shape, double scale,
+    auto push = [&](const std::string& name, std::initializer_list<int64_t> shape, double scale,
                     double off) {
         std::size_t n = 1;
         for (int64_t d : shape) n *= static_cast<std::size_t>(d);
@@ -3138,33 +3139,32 @@ void test_dflash2_owned_q8_workspace_fallback(GpuContext& ctx) {
     push("candidate_selector.hidden_projection.weight", {k_r, k_h}, 0.1, 0.0);
     push("candidate_selector.predecessor_codebook", {k_v, k_r}, 0.2, 0.0);
     push("candidate_selector.successor_codebook", {k_v, k_r}, 0.2, 0.0);
-    for (int l = 0; l < 2; ++l) {
+    for (int l = 0; l < num_layers; ++l) {
         const std::string pfx = "layers." + std::to_string(l) + ".";
-        const auto add_l = [&](const char* sfx, std::initializer_list<int64_t> sh, double sc,
-                               double off) {
-            std::size_t n = 1;
-            for (int64_t d : sh) n *= static_cast<std::size_t>(d);
-            const auto& v = bf16_bufs.emplace_back(to_bf16(randn(rng, n, sc, off)));
-            tensors.push_back({pfx + sfx, weights::Storage::bf16, std::vector<int64_t>(sh),
-                               std::as_bytes(std::span<const uint16_t>(v))});
-        };
-        add_l("input_layernorm.weight", {k_h}, 0.05, 1.0);
-        add_l("post_attention_layernorm.weight", {k_h}, 0.05, 1.0);
-        add_l("self_attn.q_norm.weight", {k_hd}, 0.05, 1.0);
-        add_l("self_attn.k_norm.weight", {k_hd}, 0.05, 1.0);
-        add_l("self_attn.q_proj.weight", {k_nh * k_hd, k_h}, 0.1, 0.0);
-        add_l("self_attn.k_proj.weight", {k_nkvh * k_hd, k_h}, 0.1, 0.0);
-        add_l("self_attn.v_proj.weight", {k_nkvh * k_hd, k_h}, 0.1, 0.0);
-        add_l("self_attn.o_proj.weight", {k_h, k_nh * k_hd}, 0.1, 0.0);
-        add_l("mlp.gate_proj.weight", {k_i, k_h}, 0.1, 0.0);
-        add_l("mlp.up_proj.weight", {k_i, k_h}, 0.1, 0.0);
-        add_l("mlp.down_proj.weight", {k_h, k_i}, 0.1, 0.0);
-        add_l("attention_conv.base_kernel", {2, k_taps, k_h}, 0.1, 0.0);
-        add_l("attention_conv.kernel_projection.weight", {k_cproj, k_h}, 0.1, 0.0);
-        add_l("mlp_conv.base_kernel", {2, k_taps, k_h}, 0.1, 0.0);
-        add_l("mlp_conv.kernel_projection.weight", {k_cproj, k_h}, 0.1, 0.0);
+        push(pfx + "input_layernorm.weight", {k_h}, 0.05, 1.0);
+        push(pfx + "post_attention_layernorm.weight", {k_h}, 0.05, 1.0);
+        push(pfx + "self_attn.q_norm.weight", {k_hd}, 0.05, 1.0);
+        push(pfx + "self_attn.k_norm.weight", {k_hd}, 0.05, 1.0);
+        push(pfx + "self_attn.q_proj.weight", {k_nh * k_hd, k_h}, 0.1, 0.0);
+        push(pfx + "self_attn.k_proj.weight", {k_nkvh * k_hd, k_h}, 0.1, 0.0);
+        push(pfx + "self_attn.v_proj.weight", {k_nkvh * k_hd, k_h}, 0.1, 0.0);
+        push(pfx + "self_attn.o_proj.weight", {k_h, k_nh * k_hd}, 0.1, 0.0);
+        push(pfx + "mlp.gate_proj.weight", {k_i, k_h}, 0.1, 0.0);
+        push(pfx + "mlp.up_proj.weight", {k_i, k_h}, 0.1, 0.0);
+        push(pfx + "mlp.down_proj.weight", {k_h, k_i}, 0.1, 0.0);
+        push(pfx + "attention_conv.base_kernel", {2, k_taps, k_h}, 0.1, 0.0);
+        push(pfx + "attention_conv.kernel_projection.weight", {k_cproj, k_h}, 0.1, 0.0);
+        push(pfx + "mlp_conv.base_kernel", {2, k_taps, k_h}, 0.1, 0.0);
+        push(pfx + "mlp_conv.kernel_projection.weight", {k_cproj, k_h}, 0.1, 0.0);
     }
     safetensors::write_file(tmp.child("model.safetensors"), tensors);
+}
+
+void test_dflash2_owned_q8_workspace_fallback(GpuContext& ctx) {
+    constexpr int k_h = 256, k_v = 512;
+    test::TempDir tmp("dflash2_owned_q8_ws");
+    Rng rng(941);
+    write_mini_dflash2_checkpoint(tmp, 2, rng);
 
     DeviceArray<uint16_t> emb_d(to_bf16(randn(rng, k_v * k_h, 0.2)));
     DeviceArray<uint16_t> unemb_d(to_bf16(randn(rng, k_v * k_h, 0.2)));
@@ -3193,16 +3193,18 @@ void test_dflash2_owned_q8_workspace_fallback(GpuContext& ctx) {
         const draft::Proposal p =
             df.propose(77, static_cast<int>(prompt_toks.size()), 0.0f, 19ULL, ctx.stream.get());
         ctx.sync();
-        int32_t cnt = -1;
-        CUDA_CHECK(cudaMemcpy(&cnt, p.count_dev, sizeof(cnt), cudaMemcpyDeviceToHost));
-        SEPPIA_TEST_CHECK(cnt >= 0 && cnt <= p.max_tokens);
+        int32_t draft_count = -1;
+        CUDA_CHECK(cudaMemcpy(&draft_count, p.count_dev, sizeof(draft_count),
+                              cudaMemcpyDeviceToHost));
+        SEPPIA_TEST_CHECK(draft_count >= 0 && draft_count <= p.max_tokens);
 
         const draft::Proposal adv =
             df.advance(verified_toks, nullptr, adv_taps_d.get(),
                        static_cast<int>(prompt_toks.size()) + 1, 0.0f, 23ULL, ctx.stream.get());
         ctx.sync();
-        CUDA_CHECK(cudaMemcpy(&cnt, adv.count_dev, sizeof(cnt), cudaMemcpyDeviceToHost));
-        SEPPIA_TEST_CHECK(cnt >= 0 && cnt <= adv.max_tokens);
+        CUDA_CHECK(cudaMemcpy(&draft_count, adv.count_dev, sizeof(draft_count),
+                              cudaMemcpyDeviceToHost));
+        SEPPIA_TEST_CHECK(draft_count >= 0 && draft_count <= adv.max_tokens);
 
         df.init_slots(2, 0, ctx.stream.get());
         df.observe_slot(0, 0, prompt_toks, taps_d.get(), ctx.stream.get());
@@ -3225,65 +3227,22 @@ void test_dflash2_owned_q8_workspace_fallback(GpuContext& ctx) {
             df.propose_slots_begin(draft::Source::neural, reqs, 8, ctx.stream.get());
         std::vector<int32_t> out_toks(static_cast<std::size_t>(2 * df.max_tokens()), -1);
         std::vector<float> out_confs(static_cast<std::size_t>(2 * df.max_tokens()), 0.0f);
-        std::vector<int32_t> out_cnts(2, -1);
-        df.propose_slots_end(handle, out_toks, out_confs, out_cnts, df.max_tokens(),
+        std::vector<int32_t> out_counts(2, -1);
+        df.propose_slots_end(handle, out_toks, out_confs, out_counts, df.max_tokens(),
                              ctx.stream.get());
-        SEPPIA_TEST_CHECK(out_cnts[0] >= 0 && out_cnts[0] <= df.max_tokens());
-        SEPPIA_TEST_CHECK(out_cnts[1] >= 0 && out_cnts[1] <= df.max_tokens());
+        SEPPIA_TEST_CHECK(out_counts[0] >= 0 && out_counts[0] <= df.max_tokens());
+        SEPPIA_TEST_CHECK(out_counts[1] >= 0 && out_counts[1] <= df.max_tokens());
     }
 }
 
 void test_dflash2_batched_commit_zero_pageable_h2d(GpuContext& ctx) {
-    constexpr int k_h = 256, k_i = 256, k_nh = 4, k_nkvh = 2, k_hd = 64, k_v = 512, k_r = 64;
-    constexpr int k_taps = 2, k_cgrp = 16, k_cproj = 2 * k_taps * (k_h / k_cgrp);
+    constexpr int k_h = 256, k_v = 512;
     test::TempDir tmp("dflash2_zero_pageable_h2d");
-    test::write_text_file(tmp.child("config.json"), R"({
-      "architectures":["DFlash2DraftModel"],"hidden_size":256,"intermediate_size":256,
-      "num_hidden_layers":3,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,
-      "vocab_size":512,"rms_norm_eps":1e-6,"rope_theta":10000.0,"sliding_window":64,
-      "use_sliding_window":true,"is_causal":true,
-      "dflash_config":{"block_size":8,"target_layer_ids":[0],"mask_token_id":500,
-        "conv_kernel_size":2,"conv_group_size":16,"selector_rank":64,"selector_top_k":8}
-    })");
-
     Rng rng(1063);
-    std::deque<std::vector<uint16_t>> bf16_bufs;
-    std::vector<safetensors::WriteTensor> tensors;
-    auto push = [&](const std::string& name, std::initializer_list<int64_t> shape, double scale,
-                    double off) {
-        std::size_t n = 1;
-        for (int64_t d : shape) n *= static_cast<std::size_t>(d);
-        const auto& v = bf16_bufs.emplace_back(to_bf16(randn(rng, n, scale, off)));
-        tensors.push_back({name, weights::Storage::bf16, std::vector<int64_t>(shape),
-                           std::as_bytes(std::span<const uint16_t>(v))});
-    };
-    push("fc.weight", {k_h, k_h}, 0.1, 0.0);
-    push("hidden_norm.weight", {k_h}, 0.05, 1.0);
-    push("norm.weight", {k_h}, 0.05, 1.0);
-    push("candidate_selector.hidden_projection.weight", {k_r, k_h}, 0.1, 0.0);
-    push("candidate_selector.predecessor_codebook", {k_v, k_r}, 0.2, 0.0);
-    push("candidate_selector.successor_codebook", {k_v, k_r}, 0.2, 0.0);
-    for (int l = 0; l < 3; ++l) {
-        const std::string pfx = "layers." + std::to_string(l) + ".";
-        push(pfx + "input_layernorm.weight", {k_h}, 0.05, 1.0);
-        push(pfx + "post_attention_layernorm.weight", {k_h}, 0.05, 1.0);
-        push(pfx + "self_attn.q_norm.weight", {k_hd}, 0.05, 1.0);
-        push(pfx + "self_attn.k_norm.weight", {k_hd}, 0.05, 1.0);
-        push(pfx + "self_attn.q_proj.weight", {k_nh * k_hd, k_h}, 0.1, 0.0);
-        push(pfx + "self_attn.k_proj.weight", {k_nkvh * k_hd, k_h}, 0.1, 0.0);
-        push(pfx + "self_attn.v_proj.weight", {k_nkvh * k_hd, k_h}, 0.1, 0.0);
-        push(pfx + "self_attn.o_proj.weight", {k_h, k_nh * k_hd}, 0.1, 0.0);
-        push(pfx + "mlp.gate_proj.weight", {k_i, k_h}, 0.1, 0.0);
-        push(pfx + "mlp.up_proj.weight", {k_i, k_h}, 0.1, 0.0);
-        push(pfx + "mlp.down_proj.weight", {k_h, k_i}, 0.1, 0.0);
-        push(pfx + "attention_conv.base_kernel", {2, k_taps, k_h}, 0.1, 0.0);
-        push(pfx + "attention_conv.kernel_projection.weight", {k_cproj, k_h}, 0.1, 0.0);
-        push(pfx + "mlp_conv.base_kernel", {2, k_taps, k_h}, 0.1, 0.0);
-        push(pfx + "mlp_conv.kernel_projection.weight", {k_cproj, k_h}, 0.1, 0.0);
-    }
-    safetensors::write_file(tmp.child("model.safetensors"), tensors);
+    write_mini_dflash2_checkpoint(tmp, 3, rng);
 
-    DeviceArray<uint16_t> emb_d(to_bf16(randn(rng, k_v * k_h, 0.2)));
+    const std::vector<uint16_t> emb_host = to_bf16(randn(rng, k_v * k_h, 0.2));
+    DeviceArray<uint16_t> emb_d(emb_host);
     DeviceArray<uint16_t> unemb_d(to_bf16(randn(rng, k_v * k_h, 0.2)));
     DeviceArray<uint16_t> taps_d(to_bf16(randn(rng, 8 * k_h, 0.2)));
     draft::SharedWeights shared{};
@@ -3305,7 +3264,6 @@ void test_dflash2_batched_commit_zero_pageable_h2d(GpuContext& ctx) {
         DFlash2 df(settings, ctx.facts, use_graphs, tmp.path(), shared, 64, ctx.stream.get());
         perf::RequestScope perf_scope;
 
-        // Preprojected non-contiguous solo commit BEFORE init_slots exercises eager batch_io_pinned_.
         if (df.supports_bg_context_proj(6)) {
             df.emit_graph_context_proj(taps_d.get(), 6, ctx.stream.get());
             df.note_context_preprojected(taps_d.get(), 6, non_contig_rows);
@@ -3340,6 +3298,29 @@ void test_dflash2_batched_commit_zero_pageable_h2d(GpuContext& ctx) {
             SEPPIA_TEST_CHECK(perf_scope.notes[static_cast<std::size_t>(i)].tag != "pageable_h2d");
         }
     }
+
+    draft::SharedWeights host_embed_shared = shared;
+    host_embed_shared.embed.data = emb_host.data();
+    host_embed_shared.embed_on_host = true;
+    DFlash2 host_emb_df(settings, ctx.facts, false, tmp.path(), host_embed_shared, 64,
+                        ctx.stream.get());
+    host_emb_df.note_prompt(prompt_toks, taps_d.get(), 0, ctx.stream.get());
+    const std::array<draft::ProposeSlot, 1> lazy_req = {
+        draft::ProposeSlot{.slot_id = 0,
+                           .anchor_token_id = 77,
+                           .token_pos = 4,
+                           .max_draft_tokens = host_emb_df.max_tokens(),
+                           .temperature = 0.0f,
+                           .rng_seed = 303ULL},
+    };
+    const auto lazy_handle =
+        host_emb_df.propose_slots_begin(draft::Source::neural, lazy_req, 8, ctx.stream.get());
+    std::vector<int32_t> lazy_toks(static_cast<std::size_t>(host_emb_df.max_tokens()), -1);
+    std::vector<float> lazy_confs(static_cast<std::size_t>(host_emb_df.max_tokens()), 0.0f);
+    std::vector<int32_t> lazy_counts(1, -1);
+    host_emb_df.propose_slots_end(lazy_handle, lazy_toks, lazy_confs, lazy_counts,
+                                  host_emb_df.max_tokens(), ctx.stream.get());
+    SEPPIA_TEST_CHECK(lazy_counts[0] >= 0 && lazy_counts[0] <= host_emb_df.max_tokens());
 }
 
 }  // namespace

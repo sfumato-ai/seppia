@@ -517,11 +517,6 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
     } else {
         state_->mapped_kv_pages = initial_pages;
     }
-    if (!state_->q8_workspace.data()) {
-        state_->q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
-        kernels::dense::init_q8_workspace(state_->q8_workspace.data(), state_->q8_workspace.bytes(),
-                                          stream);
-    }
 
     const bool sealed = kv::is_sealed(state_->kv_fmt);
     state_->k_sink.assign(nf, nullptr);

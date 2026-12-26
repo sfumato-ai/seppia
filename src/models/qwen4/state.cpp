@@ -612,11 +612,6 @@ void Qwen4Runtime::init_batch_pool(const PoolConfig& cfg) {
     ensure_mega_rollback_arena();
     allocate_scratch();
     resize_mtp_drafter_ctx(drafter_, total_ctx);
-    if (!state_->q8_workspace.data()) {
-        state_->q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
-        kernels::dense::init_q8_workspace(state_->q8_workspace.data(),
-                                          state_->q8_workspace.bytes(), stream_.get());
-    }
     kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
                                               state_->q8_workspace.bytes());
     kernels::dense::q8_1_prewarm_scratch(stream_.get());

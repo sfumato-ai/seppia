@@ -75,15 +75,6 @@ void DFlash2::init_slots(int neural_slots, int suffix_slots, Stream stream) {
         }
     }
 
-    if (batch_io_pinned_.data() == nullptr) {
-        auto pinned = cuda::try_pin(sizeof(BatchDeviceParams));
-        if (!pinned) {
-            perf::state().note("unpinned_host", "dflash2: batch params buffer fell back to pageable");
-        }
-        batch_io_pinned_ =
-            pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(sizeof(BatchDeviceParams));
-    }
-
     if (embed_on_host_) {
         const std::size_t row_bytes =
             static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
@@ -105,10 +96,6 @@ void DFlash2::init_slots(int neural_slots, int suffix_slots, Stream stream) {
     } else {
         batch_embed_host_stage_.reset();
     }
-
-    if (!batch_draft_done_) batch_draft_done_ = cuda::Event::create();
-    if (!batch_commit_h2d_done_) batch_commit_h2d_done_ = cuda::Event::create();
-    if (!batch_draft_h2d_done_) batch_draft_h2d_done_ = cuda::Event::create();
 }
 
 void DFlash2::warm_slots(std::span<const int> slot_counts, int verify_row_cap, Stream stream,
@@ -116,7 +103,7 @@ void DFlash2::warm_slots(std::span<const int> slot_counts, int verify_row_cap, S
     last_stream_ = stream;
     if (!use_cuda_graphs_ || slot_counts.empty()) return;
     batch_draft_graphs_.prepare(vram_floor_bytes, [&] {
-        if (batch_io_pinned_.data() == nullptr || !batch_draft_done_) {
+        if (!slots_initialized_) {
             init_slots(slot_count_, 0, stream);
         }
         kernels::prewarm_topk_attributes();
@@ -398,6 +385,26 @@ void DFlash2::upload_commit_rings(std::span<const BatchCommitSegment> segments, 
     }
 }
 
+void DFlash2::store_preprojected_commit_rings(std::span<const BatchCommitSegment> segments,
+                                              int max_row_end, Stream stream) {
+    for (int l = 0; l < cfg_.num_layers; ++l) {
+        if ((l % k_max_batch_layers) == 0) {
+            upload_commit_rings(segments, l, std::min(k_max_batch_layers, cfg_.num_layers - l),
+                                stream);
+        }
+        const LayerWeights& ly = layers_[static_cast<std::size_t>(l)];
+        const __nv_bfloat16* kv =
+            ctx_kv_proj_dev_ +
+            static_cast<std::size_t>(l) *
+                static_cast<std::size_t>(ctx_kv_proj_layer_stride_elems_);
+        BatchCommitRings* rings_dev = &batch_params_dev_->commit_rings[l % k_max_batch_layers];
+        kernels::fused_kv_norm_rope_store_dev(
+            kv, ly.k_norm.weight, rings_dev, max_row_end, cfg_.num_kv_heads, cfg_.head_dim,
+            cfg_.rms_norm_eps, cfg_.rope_theta, layer_ring_slots_[static_cast<std::size_t>(l)],
+            stream, cfg_.uses_rope(l));
+    }
+}
+
 void DFlash2::observe_slots(std::span<const draft::ObserveSlot> slots,
                             std::span<const int32_t> accepted_token_ids,
                             const uint16_t* taps_bf16_dev, int tap_row_stride_elems,
@@ -516,25 +523,10 @@ void DFlash2::observe_slots(std::span<const draft::ObserveSlot> slots,
             }
         }
         if (run_graphed_commit_store(sparse_segments, max_row_end, false)) return;
-        const std::span<const BatchCommitSegment> seg_span(
-            sparse_segments.data(), static_cast<std::size_t>(segment_count));
-        for (int l = 0; l < cfg_.num_layers; ++l) {
-            if ((l % k_max_batch_layers) == 0) {
-                upload_commit_rings(seg_span, l, std::min(k_max_batch_layers, cfg_.num_layers - l),
-                                    stream);
-            }
-            const LayerWeights& ly = layers_[static_cast<std::size_t>(l)];
-            const __nv_bfloat16* kv =
-                ctx_kv_proj_dev_ +
-                static_cast<std::size_t>(l) *
-                    static_cast<std::size_t>(ctx_kv_proj_layer_stride_elems_);
-            BatchCommitRings* rings_dev =
-                &batch_params_dev_->commit_rings[l % k_max_batch_layers];
-            kernels::fused_kv_norm_rope_store_dev(
-                kv, ly.k_norm.weight, rings_dev, max_row_end, cfg_.num_kv_heads, cfg_.head_dim,
-                cfg_.rms_norm_eps, cfg_.rope_theta, layer_ring_slots_[static_cast<std::size_t>(l)],
-                stream, cfg_.uses_rope(l));
-        }
+        store_preprojected_commit_rings(
+            std::span<const BatchCommitSegment>(sparse_segments.data(),
+                                                static_cast<std::size_t>(segment_count)),
+            max_row_end, stream);
         return;
     }
 
@@ -661,7 +653,7 @@ draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
     if (source != draft::Source::neural || slots.empty() || cfg_.num_layers > k_max_batch_layers) {
         return {};
     }
-    if (batch_io_pinned_.data() == nullptr || !batch_draft_done_) {
+    if (!slots_initialized_) {
         init_slots(slot_count_, 0, stream);
     }
 

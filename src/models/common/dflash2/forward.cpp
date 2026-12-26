@@ -437,25 +437,10 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
                 max_row_end = std::max(max_row_end, row_start + run_len);
                 i += run_len;
             }
-            const std::span<const BatchCommitSegment> seg_span(
-                segs.data(), static_cast<std::size_t>(seg_count));
-            for (int l = 0; l < cfg_.num_layers; ++l) {
-                if ((l % k_max_batch_layers) == 0) {
-                    upload_commit_rings(
-                        seg_span, l, std::min(k_max_batch_layers, cfg_.num_layers - l), stream);
-                }
-                const LayerWeights& ly = layers_[static_cast<std::size_t>(l)];
-                const __nv_bfloat16* kv =
-                    ctx_kv_proj_dev_ +
-                    static_cast<std::size_t>(l) *
-                        static_cast<std::size_t>(ctx_kv_proj_layer_stride_elems_);
-                BatchCommitRings* rings_dev =
-                    &batch_params_dev_->commit_rings[l % k_max_batch_layers];
-                kernels::fused_kv_norm_rope_store_dev(
-                    kv, ly.k_norm.weight, rings_dev, max_row_end, cfg_.num_kv_heads, cfg_.head_dim,
-                    cfg_.rms_norm_eps, cfg_.rope_theta,
-                    layer_ring_slots_[static_cast<std::size_t>(l)], stream, cfg_.uses_rope(l));
-            }
+            store_preprojected_commit_rings(
+                std::span<const BatchCommitSegment>(segs.data(),
+                                                    static_cast<std::size_t>(seg_count)),
+                max_row_end, stream);
         } else {
             for (int l = 0; l < cfg_.num_layers; ++l) {
                 const LayerWeights& ly = layers_[static_cast<std::size_t>(l)];

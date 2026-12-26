@@ -823,7 +823,6 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
                 return accepts(build_paired(count));
             });
             if (best) pool = build_paired(*best);
-            fit_draft_slots();
         }
         maximize(&PoolConfig::max_slots, target_slots);
         fit_draft_slots();
