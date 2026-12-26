@@ -106,6 +106,7 @@ class DraftCostModel {
     double best_chained_rate() const noexcept;
     bool is_unmeasured(int rows) const noexcept;
     bool is_configured() const noexcept { return is_configured_; }
+    bool has_offloaded_experts() const noexcept { return has_offloaded_experts_; }
 
     int choose_solo_tree_rows(float exp_tokens_5, float exp_tokens_8,
                               bool deterministic = false) const noexcept;

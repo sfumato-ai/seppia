@@ -4309,19 +4309,17 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         const std::size_t cur_scratch = state_->prefill_scratch.capacity_bytes();
         const std::size_t need_extra =
             est_scratch > cur_scratch ? (est_scratch - cur_scratch) : std::size_t{0};
-        const std::size_t stream_bytes_per_tok =
-            static_cast<std::size_t>(std::max(1, model_.hc_count)) *
-            static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
         spill_guard = weights_->spill_moe->begin_prefill(total, need_extra, stream_.get(),
-                                                         est_chunk, stream_bytes_per_tok);
+                                                         est_chunk, 0);
         if (spill_guard.is_staged()) {
             state_->active_spill_prefill = &spill_guard;
             spill_bind.st = state_.get();
             if (const auto free_avail =
                     cuda::try_available_vram_above_floor(-1, cfg_.vram_floor_bytes)) {
-                const std::size_t avail = *free_avail + state_->prefill_scratch.capacity_bytes();
+                const std::size_t avail = *free_avail + cur_scratch;
                 constexpr std::size_t k_headroom = std::size_t{64} << 20;
-                const std::size_t budget = avail > k_headroom ? (avail - k_headroom) : 0;
+                const std::size_t budget =
+                    std::max(cur_scratch, avail > k_headroom ? (avail - k_headroom) : std::size_t{0});
                 while (eff_chunk_cap > 128 &&
                        measure_prefill_scratch_bytes(std::min(total, eff_chunk_cap)) > budget) {
                     eff_chunk_cap = std::max(128, eff_chunk_cap / 2);
@@ -4360,6 +4358,9 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         const int n = std::min(eff_chunk_cap, total - done);
         const int pos0 = req.start_pos + done;
         if (!paged) ensure_kv_capacity(pos0 + n);
+        if (done > 0 && spill_guard.is_staged()) {
+            spill_guard.prefetch_pass_start(stream_.get());
+        }
         const std::span<const int32_t> chunk_toks =
             req.tokens.subspan(static_cast<std::size_t>(done), static_cast<std::size_t>(n));
         const std::span<const int32_t> safe_toks =

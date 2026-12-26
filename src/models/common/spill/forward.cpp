@@ -1907,7 +1907,7 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
     SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::begin_prefill: null instance");
     Impl& impl = *impl_;
     impl.check_server_error();
-    if (prompt_tokens <= impl.crossover_tokens || impl.prefill.active) {
+    if (!should_stage_spill_prefill(prompt_tokens, impl.crossover_tokens) || impl.prefill.active) {
         return PrefillGuard(this, compute_stream, false);
     }
 

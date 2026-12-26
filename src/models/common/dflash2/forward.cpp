@@ -968,12 +968,21 @@ void DFlash2::set_max_verify_nodes(int max_nodes) noexcept {
     if (new_max == max_tokens_) return;
     max_tokens_ = new_max;
     if (tree_mode_ && !supports_tree_mode()) tree_mode_ = false;
-    for (auto& g : draft_graphs_) g.reset();
-    for (auto& tier : draft_tree_graphs_) {
-        for (auto& g : tier) g.reset();
+    bool has_live_graphs = false;
+    for (const auto& g : draft_graphs_) has_live_graphs |= g.is_ready();
+    for (const auto& tier : draft_tree_graphs_) {
+        for (const auto& g : tier) has_live_graphs |= g.is_ready();
+    }
+    if (has_live_graphs) {
+        cuda::release_graphs_and_trim(last_stream_, [&] {
+            for (auto& g : draft_graphs_) g.destroy_handles();
+            for (auto& tier : draft_tree_graphs_) {
+                for (auto& g : tier) g.destroy_handles();
+            }
+        });
     }
     tree_graph_ready_.fill(false);
-    batch_draft_graphs_.clear(last_stream_);
+    if (!batch_draft_graphs_.entries.empty()) batch_draft_graphs_.clear(last_stream_);
 }
 
 void DFlash2::set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept {

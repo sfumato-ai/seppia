@@ -27,6 +27,20 @@ BitmaskBuf bitmask_buf(const State& st) noexcept {
     return {st.host_bitmask_pinned, st.dev_bitmask, st.bitmask_words, st.bitmask_stride_words};
 }
 
+bool has_live_offloaded_experts(const Weights& weights) noexcept {
+    if (weights.spill_moe != nullptr) {
+        const SpillStats st = weights.spill_moe->stats();
+        return weights.spill_moe->lent_bytes() > 0 || st.off_gpu_expert_bytes > 0;
+    }
+    if (weights.moe_cache.is_degraded()) return true;
+    for (const kernels::moe::cache::Table* table : weights.moe_cache.tables) {
+        if (table != nullptr && table->experts > 0 && table->live_slots < table->experts) {
+            return true;
+        }
+    }
+    return weights.moe_host_layers > static_cast<int>(weights.moe_cache.tables.size());
+}
+
 int32_t sample_token_host(State& st, int vocab_size, Stream stream, const nn::Sampler& sampler,
                           kernels::head::SamplerRng& rng, const kernels::head::Workspace& hws,
                           const float* logits_dev, const LogitModifier& modifier,
@@ -346,10 +360,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
     sync_pending_draft_prompt();
     flush_pending_gdn_if_needed(stream_.get());
     set_l2_window_suspended(false);
-    if (!solo_draft_policy_.is_configured()) {
-        const bool has_offloaded =
-            cfg_.memory_plan.has_spilled_experts || weights_->moe_cache.is_degraded() ||
-            (weights_->spill_moe != nullptr && weights_->spill_moe->lent_bytes() > 0);
+    const bool has_offloaded = has_live_offloaded_experts(*weights_);
+    if (!solo_draft_policy_.is_configured() ||
+        solo_draft_policy_.has_offloaded_experts() != has_offloaded) {
         solo_draft_policy_.configure(has_offloaded);
     }
     state_->cur_pos = start_pos;

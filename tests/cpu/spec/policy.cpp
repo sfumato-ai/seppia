@@ -1149,6 +1149,25 @@ void test_dynamic_suffix_history_and_checkpoint_slots() {
     SEPPIA_TEST_EQ(models::k_max_checkpoint_slots, 64);
 }
 
+void test_draft_cost_model_live_offloaded_reconfigure() {
+    draft::DraftCostModel resident(false);
+    draft::DraftCostModel offloaded(true);
+    SEPPIA_TEST_CHECK(!resident.has_offloaded_experts());
+    SEPPIA_TEST_CHECK(offloaded.has_offloaded_experts());
+
+    const double resident_ratio_8 = resident.cost_ms(8) / resident.cost_ms(1);
+    const double offloaded_ratio_8 = offloaded.cost_ms(8) / offloaded.cost_ms(1);
+    SEPPIA_TEST_CHECK(offloaded_ratio_8 > resident_ratio_8 * 1.4);
+
+    resident.configure(true);
+    SEPPIA_TEST_CHECK(resident.has_offloaded_experts());
+    SEPPIA_TEST_NEAR(resident.cost_ms(8) / resident.cost_ms(1), offloaded_ratio_8, 1e-12);
+
+    resident.configure(false);
+    SEPPIA_TEST_CHECK(!resident.has_offloaded_experts());
+    SEPPIA_TEST_NEAR(resident.cost_ms(8) / resident.cost_ms(1), resident_ratio_8, 1e-12);
+}
+
 }  // namespace
 
 int main() {
@@ -1173,5 +1192,6 @@ int main() {
         test_choose_solo_verify_width_long_ctx();
         test_batch_scale_caps_32_64_slots();
         test_dynamic_suffix_history_and_checkpoint_slots();
+        test_draft_cost_model_live_offloaded_reconfigure();
     });
 }
