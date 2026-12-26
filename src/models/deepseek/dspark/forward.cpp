@@ -6,6 +6,7 @@
 #include "core/perf.h"
 #include "kernels/attn/mla.h"
 #include "kernels/blas/blas.h"
+#include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
 #include "kernels/norm/mhc.h"
 #include "kernels/norm/norm.h"
@@ -194,6 +195,8 @@ void DeepSeekDSpark::note_prompt(std::span<const int32_t> tokens, const uint16_t
 
 void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16* anchor_tap_bf16,
                                     Stream stream) {
+    kernels::dense::Q8WorkspaceScope q8_scope(shared_.q8_workspace_dev,
+                                              shared_.q8_workspace_bytes);
     nn::Ctx c = nn::Ctx::over(scratch_.data(), scratch_.capacity_bytes(), stream);
     auto frame = c.scope();
 
@@ -376,6 +379,8 @@ void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16
 
 void DeepSeekDSpark::run_block_head(int pos_base, int n_out, float temperature, uint64_t seed,
                                     Stream stream) {
+    kernels::dense::Q8WorkspaceScope q8_scope(shared_.q8_workspace_dev,
+                                              shared_.q8_workspace_bytes);
     nn::Ctx c = nn::Ctx::over(scratch_.data(), scratch_.capacity_bytes(), stream);
     auto frame = c.scope();
 

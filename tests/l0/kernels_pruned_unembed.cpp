@@ -1,3 +1,4 @@
+#include "l0_q8.h"
 #include "l0_quant_helpers.h"
 
 #include "core/graph.h"
@@ -2038,6 +2039,7 @@ int main(int argc, char** argv) {
     }
     return seppia::test::run("kernels_pruned_unembed", [bench_only, fast] {
         GpuContext ctx;
+        TestQ8Workspace q8_ws(ctx.stream.get());
         if (bench_only) {
             run_all_formats_bench(ctx);
             return;

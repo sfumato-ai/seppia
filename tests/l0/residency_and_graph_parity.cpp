@@ -1,4 +1,5 @@
 #include "l0_common.h"
+#include "l0_q8.h"
 
 #include "core/arena.h"
 #include "core/capacity.h"
@@ -492,6 +493,7 @@ int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("residency_and_graph_parity", [] {
         GpuContext ctx;
+        TestQ8Workspace q8_ws(ctx.stream.get());
         // Warm CUDA context + cuBLASLt singleton handles before capturing steady-state VramScope baseline.
         verify_graph_and_park_restore_parity(ctx);
         ctx.sync();

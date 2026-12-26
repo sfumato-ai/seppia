@@ -144,7 +144,7 @@ void MtpDrafter::allocate_fixed_buffers() {
     const std::size_t o_sparse_probs = model::bump_offset(b, sparse_elems * sizeof(float));
     const std::size_t o_stage = model::bump_offset(b, sizeof(MtpStepStage));
 
-    fixed_arena_.resize(b.used_bytes(k_align_bytes));
+    fixed_arena_.resize(b.used_bytes(k_align_bytes), rt_.stream());
     dev_h_cur_ = reinterpret_cast<__nv_bfloat16*>(fixed_arena_.at(o_h_cur));
     dev_ckpt_h_ = reinterpret_cast<__nv_bfloat16*>(fixed_arena_.at(o_ckpt));
     dev_embed_stage_ = reinterpret_cast<__nv_bfloat16*>(fixed_arena_.at(o_emb));

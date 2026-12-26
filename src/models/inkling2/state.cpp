@@ -281,10 +281,6 @@ void State::map_ctx(int fitted_ctx_tokens, Stream stream) {
         }
         grow_and_zero(heap, ptr, bytes, stream);
     };
-    if (!q8_workspace.data()) {
-        q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
-        kernels::dense::init_q8_workspace(q8_workspace.data(), q8_workspace.bytes(), stream);
-    }
     try {
         for (int i = 0; i < k_full_visits; ++i) {
             const auto idx = static_cast<std::size_t>(i);
@@ -585,7 +581,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
     slots[decode] = {dec_bytes, k_life_decode_start, k_life_decode_end, k_align_bytes};
 
     const layout::Placement placed = layout::pack_slots(slots, k_align_bytes);
-    sc->arena.resize(placed);
+    sc->arena.resize(placed, stream);
     CUDA_CHECK(cudaMemsetAsync(sc->arena.data(), 0, sc->arena.capacity_bytes(), stream));
 
     auto slot_ptr = [&](int id) -> void* { return sc->arena.at(placed.offsets[id]); };

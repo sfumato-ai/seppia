@@ -1,3 +1,4 @@
+#include "l0_q8.h"
 #include "l0_quant_helpers.h"
 
 #include "core/convert.h"
@@ -740,6 +741,7 @@ int main(int argc, char** argv) {
     }
     return seppia::test::run("kernels_qwen4_sh9_and_hc", [fast] {
         GpuContext ctx;
+        TestQ8Workspace q8_ws(ctx.stream.get());
         Rng rng(202612183ULL);
         bool ok = true;
         ok &= test_sh9_hc_post_combine_pdl_and_graph_parity(ctx, rng);

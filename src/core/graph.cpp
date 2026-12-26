@@ -14,6 +14,13 @@ namespace {
 using admission::Resource;
 using admission::ResourceKind;
 
+thread_local int t_capture_depth = 0;
+
+struct CaptureDepthScope {
+    CaptureDepthScope() noexcept { ++t_capture_depth; }
+    ~CaptureDepthScope() noexcept { --t_capture_depth; }
+};
+
 void require_uncaptured(Stream stream) {
     cudaStreamCaptureStatus status{};
     CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
@@ -41,6 +48,7 @@ void record(Stream stream, cudaGraph_t target, Fn&& body) {
                                              cudaStreamCaptureModeThreadLocal));
     cudaGraph_t captured = nullptr;
     try {
+        const CaptureDepthScope depth;
         body();
     } catch (...) {
         const auto status = cudaStreamEndCapture(stream, &captured);
@@ -235,6 +243,9 @@ void Graph::destroy_handles() {
 
 void Graph::release() {
     if (!exec_ && !graph_) return;
+    if (t_capture_depth > 0) {
+        throw std::logic_error("cannot release a graph during stream capture");
+    }
     DeviceGuard guard(device_);
     const Resource target{ResourceKind::device, device_};
     auto destroy_handles = [&] {

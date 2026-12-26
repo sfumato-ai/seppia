@@ -5,6 +5,7 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
+#include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
 #include "models/common/hybrid.h"
@@ -303,6 +304,11 @@ void MtpDrafter::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, cons
     const FullAttnWeights& aw = lw.attn;
 
     auto sc = c.scope();
+    std::optional<kernels::dense::Q8WorkspaceScope> q8_scope;
+    if (!c.is_measuring() && rt_.runtime_state().q8_workspace.data() != nullptr) {
+        q8_scope.emplace(rt_.runtime_state().q8_workspace.data(),
+                         rt_.runtime_state().q8_workspace.bytes());
+    }
     auto h = c.alloc<__nv_bfloat16>(tokens, hidden);
     auto x = c.alloc<__nv_bfloat16>(tokens, hidden);
     emit_input_proj(c, tokens, tok_dev, host_tokens, nullptr, h_in, h);
@@ -395,6 +401,11 @@ void MtpDrafter::emit_kv_only_slots(nn::Ctx& c, int total_rows, int bucket_slots
     const FullAttnWeights& aw = lw.attn;
 
     auto sc = c.scope();
+    std::optional<kernels::dense::Q8WorkspaceScope> q8_scope;
+    if (!c.is_measuring() && rt_.runtime_state().q8_workspace.data() != nullptr) {
+        q8_scope.emplace(rt_.runtime_state().q8_workspace.data(),
+                         rt_.runtime_state().q8_workspace.bytes());
+    }
     auto h = c.alloc<__nv_bfloat16>(total_rows, hidden);
     auto x = c.alloc<__nv_bfloat16>(total_rows, hidden);
     emit_input_proj(c, total_rows, tok_dev, {}, nullptr, h_in, h);

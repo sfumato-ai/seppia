@@ -843,6 +843,8 @@ SpecStats Inkling2Runtime::run_spec_decode(
     }
 
     const Stream s = stream_.get();
+    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                              state_->q8_workspace.bytes());
     auto* host_blk = static_cast<MappedControlBlock*>(chain_host_.data());
     auto* dev_blk = static_cast<MappedControlBlock*>(chain_host_.device_ptr());
     const head::SamplingParams sp = to_sampling_params(sampling);

@@ -179,6 +179,7 @@ GraphCaptureResult prepare_graph(
         }
     }
 
+    BasicGraphCacheEntry<Key, Payload, GraphHandle>* slot = nullptr;
     BasicGraphCacheEntry<Key, Payload, GraphHandle> next{
         .key = key,
         .graph = {},
@@ -186,16 +187,7 @@ GraphCaptureResult prepare_graph(
         .direct_experts = cache.direct_experts,
     };
     try {
-        if (auto* victim = cache.vacancy()) {
-            perf::state().note("step_graph_lru_evict",
-                               "step graph cache full; evicting least-recently-used graph");
-            Ops::release_and_trim(stream, [&] { victim->graph.destroy_handles(); });
-            const auto idx = static_cast<std::size_t>(victim - cache.entries.data());
-            if (idx + 1 < cache.entries.size()) {
-                cache.entries[idx] = std::move(cache.entries.back());
-            }
-            cache.entries.pop_back();
-        }
+        slot = cache.vacancy();
         next.graph.capture(stream, std::forward<RunFn>(run_capture));
         if constexpr (!std::is_same_v<MakePayload, std::nullptr_t>) next.payload = make_payload();
         next.graph.instantiate(stream);
@@ -229,8 +221,15 @@ GraphCaptureResult prepare_graph(
     }
 
     cache.touch(next);
-    auto* inserted = &cache.entries.emplace_back(std::move(next));
-    if (out_entry) *out_entry = inserted;
+    if (slot) {
+        perf::state().note("step_graph_lru_evict",
+                           "step graph cache full; evicting least-recently-used graph");
+        Ops::release_and_trim(stream, [&] { slot->graph.destroy_handles(); });
+        *slot = std::move(next);
+    } else {
+        slot = &cache.entries.emplace_back(std::move(next));
+    }
+    if (out_entry) *out_entry = slot;
     return {GraphReplay::captured, nullptr};
 }
 

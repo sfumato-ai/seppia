@@ -352,7 +352,7 @@ void fold_impl(WeightT* w, int rows, int cols, std::span<const Factors> factors,
     std::size_t work_bytes = work ? scratch_bytes : 0;
     if (work_bytes < workspace.minimum) {
         const auto alloc_bytes = workspace.bytes();
-        local_arena.resize(alloc_bytes);
+        local_arena.resize(alloc_bytes, stream);
         sync_guard.active = true;
         work = local_arena.at(0);
         work_bytes = local_arena.capacity_bytes();

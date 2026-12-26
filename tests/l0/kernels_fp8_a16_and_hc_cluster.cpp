@@ -1,3 +1,4 @@
+#include "l0_q8.h"
 #include "l0_quant_helpers.h"
 
 #include "core/convert.h"
@@ -1068,6 +1069,7 @@ int main(int argc, char** argv) {
     }
     return seppia::test::run("kernels_fp8_a16_and_hc_cluster", [&]() {
         GpuContext ctx;
+        TestQ8Workspace q8_ws(ctx.stream.get());
         if (do_bench) {
             run_cold_l2_bench(ctx);
             return;

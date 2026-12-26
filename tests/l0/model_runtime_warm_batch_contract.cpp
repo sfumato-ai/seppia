@@ -258,9 +258,11 @@ void test_deepseek_warm_batch_graphs(const GpuContext& gpu, bool with_engram) {
     models::deepseek::DeepSeekRuntime rt(rcfg, edit::Plan{});
     models::PoolConfig single_pool{};
     single_pool.max_slots = 1;
+    single_pool.checkpoint_slots = 1;
     single_pool.reserved_kv_pages = 16;
     single_pool.initial_kv_pages = 16;
     rt.init_batch_pool(single_pool);
+    SEPPIA_TEST_EQ(rt.batch_spec().checkpoint_slots, 1);
     SEPPIA_TEST_EQ(rt.graph_cache_size(), std::size_t{0});
 
     const std::array<int, 2> slot_buckets{1, 2};

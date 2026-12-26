@@ -8,6 +8,7 @@
 #include "core/perf.h"
 #include "kernels/attn/mla.h"
 #include "kernels/blas/blas.h"
+#include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
 #include "kernels/norm/mhc.h"
 #include "kernels/norm/norm.h"
@@ -372,6 +373,14 @@ DeepSeekDSpark::DeepSeekDSpark(std::unique_ptr<DSparkWeights> weights,
                                           weights_->markov_rank * sizeof(__nv_bfloat16));
 
     init_meta_storage();
+    if (shared_.q8_workspace_dev == nullptr ||
+        shared_.q8_workspace_bytes < kernels::dense::q8_workspace_bytes()) {
+        q8_workspace_owned_ = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
+        kernels::dense::init_q8_workspace(q8_workspace_owned_.data(),
+                                          q8_workspace_owned_.bytes(), stream);
+        shared_.q8_workspace_dev = q8_workspace_owned_.data();
+        shared_.q8_workspace_bytes = q8_workspace_owned_.bytes();
+    }
     if (stream != nullptr) {
         CUDA_CHECK(cudaMemsetAsync(tap_ring_dev_.data(), 0, tap_ring_dev_.bytes(), stream));
         CUDA_CHECK(cudaMemsetAsync(tap_committed_dev_.data(), 0, tap_committed_dev_.bytes(), stream));

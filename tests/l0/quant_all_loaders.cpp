@@ -8,6 +8,7 @@
 #include "gguf_writer.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
+#include "l0_q8.h"
 #include "l0_quant_helpers.h"
 #include "models/common/nvfp4_reorder.h"
 #include "models/common/stage.h"
@@ -793,6 +794,7 @@ int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("quant_all_loaders", [] {
         GpuContext gpu;
+        TestQ8Workspace q8_ws(gpu.stream.get());
         Rng rng(0x5155414E54313154ULL);
         perf::state().reset();
         test_all11_linear_and_slice_rows(gpu, rng);

@@ -1,4 +1,5 @@
 #include "l0_common.h"
+#include "l0_q8.h"
 
 #include "kernels/blas/blas.h"
 #include "kernels/common/quant_blocks.cuh"
@@ -333,6 +334,7 @@ int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_q8_fusion_and_pruned", [] {
         GpuContext ctx;
+        TestQ8Workspace q8_ws(ctx.stream.get());
         test_rms_norm_f32_to_bf16_and_sqrelu_tanh(ctx);
         test_strided_batched_f32_gemm(ctx);
         test_smallk_q8_and_caller_owned_prepared_graph(ctx);

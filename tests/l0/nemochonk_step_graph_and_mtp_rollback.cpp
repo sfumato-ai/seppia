@@ -5,6 +5,7 @@
 #include "core/heap.h"
 #include "gguf_writer.h"
 #include "l0_common.h"
+#include "l0_q8.h"
 #include "models/nemochonk/internal.h"
 #include "models/nemochonk/load.h"
 #include "models/nemochonk/probe.h"
@@ -184,6 +185,7 @@ void test_stacked_proj_group_q8_0_equivalence(const GpuContext& gpu) {
     const gpu::Facts& facts = gpu.facts;
     const gpu::Paths& paths = gpu.paths;
     const Stream stream = gpu.stream.get();
+    TestQ8Workspace q8_ws(stream);
     const int cols = 256;
     const int n_blks = cols / 32;
     const std::array<int, 3> slice_rows{32, 64, 16};
@@ -251,6 +253,7 @@ void test_mtp_q4_s8tc_draft_head_graph_parity(const GpuContext& gpu) {
     Rng rng(606);
     const gpu::Paths& paths = gpu.paths;
     const Stream stream = gpu.stream.get();
+    TestQ8Workspace q8_ws(stream);
     const int vocab = 512;
     const int cols = 256;
 

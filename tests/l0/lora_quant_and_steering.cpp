@@ -3,6 +3,7 @@
 #include "core/safetensors.h"
 #include "gguf_writer.h"
 #include "kernels/dense/dense.h"
+#include "l0_q8.h"
 #include "l0_quant_helpers.h"
 #include "lora/lora.h"
 #include "models/deepseek/engram.h"
@@ -475,6 +476,7 @@ int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("lora_quant_and_steering", [] {
         GpuContext gpu;
+        TestQ8Workspace q8_ws(gpu.stream.get());
         Rng rng(0x4C4F524153544552ULL);
         perf::state().reset();
         test_quantized_lora_folding_and_file_roundtrip(gpu, rng);

@@ -1,3 +1,4 @@
+#include "l0_q8.h"
 #include "l0_quant_helpers.h"
 
 #include "core/arena.h"
@@ -1543,6 +1544,7 @@ int main(int argc, char** argv) {
     }
     return seppia::test::run("kernels_quant_matrix", [fast] {
         GpuContext gpu;
+        TestQ8Workspace q8_ws(gpu.stream.get());
         const gpu::Facts& facts = gpu.facts;
         const gpu::Paths& paths = gpu.paths;
         Stream stream = gpu.stream.get();

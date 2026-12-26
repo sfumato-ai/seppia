@@ -82,7 +82,7 @@ void test_device_budget() {
         CUDA_CHECK(cudaMemset(pointer, 0x5a, arena.capacity_bytes()));
         SEPPIA_TEST_EQ(owned(), before + 4096);
         SEPPIA_TEST_THROWS((void)cuda::DeviceBuffer(1), Exhausted);
-        SEPPIA_TEST_THROWS(arena.resize(1), Exhausted);
+        SEPPIA_TEST_THROWS(arena.resize(1), std::runtime_error);
         SEPPIA_TEST_EQ(arena.data(), pointer);
         unsigned char sentinel = 0;
         CUDA_CHECK(cudaMemcpy(&sentinel, arena.at(4095), 1, cudaMemcpyDeviceToHost));
@@ -98,7 +98,9 @@ void test_device_budget() {
         });
         worker.join();
         SEPPIA_TEST_EQ(refused.load(), 1);
-        arena.release();
+        SEPPIA_TEST_THROWS(arena.resize(4097, nullptr), Exhausted);
+        SEPPIA_TEST_EQ(arena.capacity_bytes(), std::size_t{0});
+        SEPPIA_TEST_EQ(owned(), before);
         cuda::DeviceBuffer reuse(4096);
         SEPPIA_TEST_EQ(owned(), before + 4096);
     }

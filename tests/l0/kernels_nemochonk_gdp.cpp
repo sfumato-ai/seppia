@@ -8,6 +8,7 @@
 #include "kernels/head/head.h"
 #include "kernels/norm/norm.h"
 #include "l0_common.h"
+#include "l0_q8.h"
 #include "models/nemochonk/kernels.h"
 
 #include <cuda_bf16.h>
@@ -1792,6 +1793,7 @@ int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_nemochonk_gdp", [&] {
         GpuContext gpu;
+        TestQ8Workspace q8_ws(gpu.stream.get());
         if (bench_mode) {
             bench_gdp_prefill_and_decode(gpu.stream.get());
             return;

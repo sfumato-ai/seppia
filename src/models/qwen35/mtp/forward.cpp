@@ -454,6 +454,11 @@ void MtpDrafter::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* to
     const int hidden = rt_.config().hidden;
     const bool batched = (batch_slots_dev != nullptr);
     auto step_sc = c.scope();
+    std::optional<kernels::dense::Q8WorkspaceScope> q8_scope;
+    if (!c.is_measuring() && rt_.runtime_state().q8_workspace.data() != nullptr) {
+        q8_scope.emplace(rt_.runtime_state().q8_workspace.data(),
+                         rt_.runtime_state().q8_workspace.bytes());
+    }
     nn::Tensor<__nv_bfloat16> h_cur{dev_h_cur_, rows, hidden};
     emit_input_proj(c, rows, tok_dev, {}, host_emb_dev, h_in, h_cur);
     emit_layer(c, h_cur, 0, 0, solo_pos_dev, batch_slots_dev, batch_rope_off_dev);

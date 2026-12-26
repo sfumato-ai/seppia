@@ -221,6 +221,7 @@ void Dspark::project_wkv_all(Stream stream) {
     if (use_int4_) {
         kd::gemv_int4_g64(commit_xin_, wkv_all_i4_, commit_kv_, 3, stream, enable_pdl_);
     } else {
+        kdense::Q8WorkspaceScope q8_scope(shared_.q8_workspace_dev, shared_.q8_workspace_bytes);
         kdense::proj(commit_xin_, k_block, wkv_all_, seg_kv_, 3, commit_kv_, facts_, paths_, stream);
     }
 }
@@ -392,6 +393,7 @@ void Dspark::finish_overlapped(std::span<const int32_t> tokens, int committed_ro
 }
 
 void Dspark::run_layers(int bucket, bool tree_mode, Stream stream) {
+    kdense::Q8WorkspaceScope q8_scope(shared_.q8_workspace_dev, shared_.q8_workspace_bytes);
     for (int l = 0; l < kd::k_layers; ++l) {
         const Layer& L = layers_[static_cast<std::size_t>(l)];
         const bool local = is_local_layer(l);

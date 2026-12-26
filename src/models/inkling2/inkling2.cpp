@@ -4,6 +4,7 @@
 #include "core/memory.h"
 #include "core/check.h"
 #include "core/perf.h"
+#include "kernels/dense/dense.h"
 #include "models/common/registry.h"
 #include "models/common/vision/layout.h"
 #include "models/common/vram_reclaim.h"
@@ -66,6 +67,9 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     }
 
     state_ = State::create(cfg_.cap_ctx_tokens, cfg_.profile.precision.kv, stream_.get());
+    state_->q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
+    kernels::dense::init_q8_workspace(state_->q8_workspace.data(), state_->q8_workspace.bytes(),
+                                      stream_.get());
 
     init_segments();
     const int max_chunk = std::max(1, cfg_.profile.prefill_chunk_tokens);

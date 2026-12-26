@@ -1,3 +1,4 @@
+#include "l0_q8.h"
 #include "l0_quant_helpers.h"
 
 #include "core/arena.h"
@@ -3693,6 +3694,7 @@ int main(int argc, char** argv) {
     return seppia::test::run("kernels_dense_gemv", [fast_mode] {
         using F = weights::DenseFormat;
         GpuContext ctx;
+        TestQ8Workspace q8_ws(ctx.stream.get());
         if (env_enabled("SEPPIA_GEMV_BENCH")) { run_dense_bench(ctx, false); return; }
         if (env_enabled("SEPPIA_S8TC_BENCH")) { run_dense_bench(ctx, true); return; }
         if (env_enabled("SEPPIA_DENSE_ROOFLINE_MATRIX")) { run_bf16_roofline_matrix(ctx); return; }

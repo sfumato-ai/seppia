@@ -208,6 +208,13 @@ Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_
     const std::filesystem::path weights_file = resolve_weights_file(settings, model_path);
     load_weights(weights_file, stream);
     init_scratch_and_shortlist(settings.shortlist_path, stream);
+    if (shared_.q8_workspace_dev == nullptr ||
+        shared_.q8_workspace_bytes < kdense::q8_workspace_bytes()) {
+        q8_workspace_owned_ = cuda::DeviceBuffer(kdense::q8_workspace_bytes());
+        kdense::init_q8_workspace(q8_workspace_owned_.data(), q8_workspace_owned_.bytes(), stream);
+        shared_.q8_workspace_dev = q8_workspace_owned_.data();
+        shared_.q8_workspace_bytes = q8_workspace_owned_.bytes();
+    }
     if (use_cuda_graphs_) {
         capture_graphs(stream);
     } else {

@@ -6,6 +6,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
 #include "l0_common.h"
+#include "l0_q8.h"
 #include "models/common/graph.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -1676,6 +1677,7 @@ int main() {
     return seppia::test::run("nn_primitives", [] {
         Rng rng{20261204};
         GpuContext gpu;
+        TestQ8Workspace q8_ws(gpu.stream.get());
         test_rms_and_layer_norm(rng, gpu);
         test_add_inplace_and_activations(rng, gpu);
         test_linear(rng, gpu);

@@ -213,6 +213,7 @@ class DeepSeekDSpark final : public draft::Drafter {
     cuda::DeviceBuffer sparse_ids_dev_;
     cuda::DeviceBuffer sparse_probs_dev_;
     cuda::DeviceBuffer markov_feat_dev_;
+    cuda::DeviceBuffer q8_workspace_owned_;
 
     std::vector<int32_t> ctx_tokens_;
     std::vector<std::vector<std::byte>> ckpt_rings_;

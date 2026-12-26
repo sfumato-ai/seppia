@@ -1,4 +1,5 @@
 #include "l0_common.h"
+#include "l0_q8.h"
 
 #include "core/os.h"
 #include "core/perf.h"
@@ -430,6 +431,7 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(seed));
     return seppia::test::run("kernels_fuzz", [seed, fast] {
         GpuContext ctx;
+        TestQ8Workspace q8_ws(ctx.stream.get());
         Rng rng(seed);
         run_quant_fuzz(ctx, rng, fast);
         run_cublaslt_sweep(ctx, rng, fast);

@@ -1,4 +1,5 @@
 #include "l0_common.h"
+#include "l0_q8.h"
 
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/dense/dense.h"
@@ -717,6 +718,7 @@ int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_pdl_graph", [] {
         GpuContext ctx;
+        TestQ8Workspace q8_ws(ctx.stream.get());
         Rng rng(0x9D16AA9FULL);
         test_norm_dense_chain(ctx, rng);
         test_moe_chain(ctx, rng);

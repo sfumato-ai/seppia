@@ -276,6 +276,7 @@ class Dspark final : public DeviceDrafter {
     kernels::draft::TreeProposal* tree_prop_ = nullptr;
     void* tree_ws_ = nullptr;
     cuda::Graph commit_graph_;
+    cuda::DeviceBuffer q8_workspace_owned_;
 };
 
 static_assert(std::is_same_v<decltype(&Dspark::clear_caches), void (Dspark::*)()>);
