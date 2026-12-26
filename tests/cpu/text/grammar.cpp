@@ -2116,6 +2116,35 @@ void test_issue547_recipient_header_constrained_tool_choice() {
         SEPPIA_TEST_EQ(parsed_par.tool_calls.size(), std::size_t{2});
         SEPPIA_TEST_EQ(parsed_par.tool_calls[0].name, std::string("get_weather"));
         SEPPIA_TEST_EQ(parsed_par.tool_calls[1].name, std::string("get_time"));
+
+        c->rollback_to(start_mark);
+        SEPPIA_TEST_CHECK(
+            !accept_sequence(*c, tok, " to=get_weather<|message|>" + time_xml + "<|eot|>"));
+        c->rollback_to(start_mark);
+        SEPPIA_TEST_CHECK(
+            !accept_sequence(*c, tok, " to=functions.get_time<|message|>" + weather_xml + "<|eot|>"));
+        c->rollback_to(start_mark);
+        SEPPIA_TEST_CHECK(
+            accept_sequence(*c, tok, " to=functions.get_time<|message|>" + time_xml + "<|eot|>"));
+        SEPPIA_TEST_CHECK(!c->is_active());
+
+        c->rollback_to(start_mark);
+        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, " to=get_weather<|message|>"));
+        const int first_body_mark = c->checkpoint();
+        SEPPIA_TEST_CHECK(!accept_sequence(*c, tok, time_xml + "<|eot|>"));
+        c->rollback_to(first_body_mark);
+        SEPPIA_TEST_CHECK(accept_sequence(
+            *c, tok, weather_xml + "<|eom|><|start|>assistant to=get_time<|message|>"));
+        const int second_body_mark = c->checkpoint();
+        SEPPIA_TEST_CHECK(!accept_sequence(*c, tok, weather_xml + "<|eot|>"));
+        c->rollback_to(second_body_mark);
+        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, time_xml + "<|eot|>"));
+        SEPPIA_TEST_CHECK(!c->is_active());
+        c->rollback_to(first_body_mark);
+        SEPPIA_TEST_CHECK(!accept_sequence(*c, tok, time_xml + "<|eot|>"));
+        c->rollback_to(first_body_mark);
+        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, weather_xml + "<|eot|>"));
+        SEPPIA_TEST_CHECK(!c->is_active());
     }
 
     {
