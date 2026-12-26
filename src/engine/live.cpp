@@ -470,9 +470,8 @@ class LiveEngine final : public Engine {
                     cuda::graph_pool_reserved_bytes(device_index_),
                     vram::sat_sub(protected_used_bytes, bound_used_bytes));
                 const std::size_t fill_headroom_bytes = gpu::compute_elastic_fill_headroom_bytes(
-                    planned_graph_bytes, spent_graph_bytes, use_graphs);
-                cache->runtime_headroom_bytes =
-                    std::max(vram::k_min_safety_bytes, planned_graph_bytes);
+                    planned_graph_bytes, spent_graph_bytes, use_graphs, true);
+                cache->runtime_headroom_bytes = fill_headroom_bytes;
                 const bool skip_fill =
                     cap.has_value() && cur_owned >= vram::sat_sub(*cap, steady_primary_floor);
                 if (!skip_fill) {
@@ -581,17 +580,19 @@ class LiveEngine final : public Engine {
         park_src_ready_ev_ = cuda::Event::create(cudaEventDisableTiming);
         park_read_done_ev_ = cuda::Event::create(cudaEventDisableTiming);
 
-        if (store_ && full_snapshot_bytes) {
-            const std::size_t vram_headroom_bytes =
-                !plan.observed.limits.empty()
-                    ? vram::sat_sub(plan.observed.limits.front().account.free_bytes,
-                                    plan.observed.limits.front().account.floor_bytes)
-                    : std::size_t{0};
-            const auto chunk =
-                vram::choose_vram_park_bounce_bytes(full_snapshot_bytes, vram_headroom_bytes);
-            park_bounce_ = cuda::DeviceBuffer(chunk);
+        const std::size_t vram_headroom_bytes =
+            !plan.observed.limits.empty()
+                ? vram::sat_sub(plan.observed.limits.front().account.free_bytes,
+                                plan.observed.limits.front().account.floor_bytes)
+                : std::size_t{0};
+        const std::size_t park_chunk_bytes =
+            (store_ && full_snapshot_bytes)
+                ? vram::choose_vram_park_bounce_bytes(full_snapshot_bytes, vram_headroom_bytes)
+                : std::size_t{0};
+        if (park_chunk_bytes > 0 && tier_settings.host_mode != tier::HostMode::disabled) {
+            park_bounce_ = cuda::DeviceBuffer(park_chunk_bytes);
             if (store_->kind() != tier::Kind::host_ram) {
-                if (auto stage = cuda::try_pin(chunk)) {
+                if (auto stage = cuda::try_pin(park_chunk_bytes)) {
                     park_pinned_stage_ = std::move(*stage);
                 } else {
                     perf::state().note("kv_park_pageable_stage",
@@ -599,7 +600,25 @@ class LiveEngine final : public Engine {
                 }
             }
         }
-        auto park_capacity = [this](std::size_t need) {
+        auto park_capacity = [this, park_chunk_bytes](std::size_t need) {
+            if (!park_bounce_ && store_ && park_chunk_bytes > 0) {
+                try {
+                    const std::size_t lazy_chunk =
+                        std::min(park_chunk_bytes, std::size_t{16} << 20);
+                    park_bounce_ = cuda::DeviceBuffer(lazy_chunk);
+                    if (store_->kind() != tier::Kind::host_ram && !park_pinned_stage_) {
+                        if (auto stage = cuda::try_pin(lazy_chunk)) {
+                            park_pinned_stage_ = std::move(*stage);
+                        } else {
+                            perf::state().note(
+                                "kv_park_pageable_stage",
+                                "KV park chunk staging fell back to pageable host RAM");
+                        }
+                    }
+                } catch (const admission::Exhausted&) {
+                    return std::size_t{0};
+                }
+            }
             return std::min(park_bounce_.bytes(), need);
         };
         auto pinned_stage = [this](std::size_t need) {
@@ -1300,14 +1319,32 @@ class LiveEngine final : public Engine {
                     drafter_->warm_slots(one_slot, neural_cap, runtime_->stream(), vram_floor);
                 }
             }
-            const int warm_verify_cap = std::min(max_verify_rows, draft::effective_verify_row_cap(
-                std::min(4, std::max(1, pool.max_slots)), max_verify_rows,
-                bspec.has_offloaded_experts));
-            std::vector<int> warm_verify_buckets;
-            for (int rows : models::k_verify_bucket_rows) {
-                if (rows > 1 && rows <= warm_verify_cap) warm_verify_buckets.push_back(rows);
+            const draft::WarmVerifyCaps verify_caps = draft::compute_warm_verify_caps(
+                pool.max_slots, max_verify_rows, bspec.has_offloaded_experts);
+            auto build_verify_buckets = [](int cap) {
+                std::vector<int> out;
+                for (int rows : models::k_verify_bucket_rows) {
+                    if (rows > 1 && rows <= cap) out.push_back(rows);
+                }
+                return out;
+            };
+            const std::vector<int> solo_verify_buckets =
+                build_verify_buckets(verify_caps.solo_rows);
+            if (verify_caps.solo_rows != verify_caps.batch_rows &&
+                warm_slot_buckets.size() > 1) {
+                const std::array<int, 1> solo_slot{1};
+                runtime_->warm_batch_graphs(solo_slot, solo_verify_buckets, vram_floor);
+                std::vector<int> batch_slot_buckets;
+                batch_slot_buckets.reserve(warm_slot_buckets.size());
+                for (int slots : warm_slot_buckets) {
+                    if (slots > 1) batch_slot_buckets.push_back(slots);
+                }
+                const std::vector<int> batch_verify_buckets =
+                    build_verify_buckets(verify_caps.batch_rows);
+                runtime_->warm_batch_graphs(batch_slot_buckets, batch_verify_buckets, vram_floor);
+            } else {
+                runtime_->warm_batch_graphs(warm_slot_buckets, solo_verify_buckets, vram_floor);
             }
-            runtime_->warm_batch_graphs(warm_slot_buckets, warm_verify_buckets, vram_floor);
         }
     }
 

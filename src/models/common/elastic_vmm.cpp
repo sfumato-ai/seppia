@@ -506,6 +506,7 @@ ElasticApplyResult MoeCacheView::apply(
     };
     ops.pool_size = [&]() { return pool.size(); };
     ops.before_remap = before_remap;
+    ops.trim_pools = [stream]() { cuda::trim_device_mem_pools(stream); };
     ops.reclaim_caches = reclaim_caches;
     ops.lower_floor = lower_floor;
     if (input.is_wddm) {

@@ -73,6 +73,19 @@ void test_spec_policy_offloaded_moe_guard() {
     SEPPIA_TEST_EQ(effective_verify_row_cap(64, 128, false), 128);
     SEPPIA_TEST_EQ(effective_verify_row_cap(4, 128, true), 20);
 
+    const WarmVerifyCaps res_caps = compute_warm_verify_caps(4, 128, false);
+    SEPPIA_TEST_EQ(res_caps.solo_rows, 128);
+    SEPPIA_TEST_EQ(res_caps.batch_rows, 128);
+    const WarmVerifyCaps off_caps_4 = compute_warm_verify_caps(4, 128, true);
+    SEPPIA_TEST_EQ(off_caps_4.solo_rows, 128);
+    SEPPIA_TEST_EQ(off_caps_4.batch_rows, 20);
+    const WarmVerifyCaps off_caps_2 = compute_warm_verify_caps(2, 48, true);
+    SEPPIA_TEST_EQ(off_caps_2.solo_rows, 48);
+    SEPPIA_TEST_EQ(off_caps_2.batch_rows, 12);
+    const WarmVerifyCaps off_caps_1 = compute_warm_verify_caps(1, 128, true);
+    SEPPIA_TEST_EQ(off_caps_1.solo_rows, 128);
+    SEPPIA_TEST_EQ(off_caps_1.batch_rows, 128);
+
     const std::array<float, 7> high_probs = {0.95f, 0.92f, 0.90f, 0.88f, 0.85f, 0.82f, 0.80f};
     std::array<SlotDraftCandidate, 4> resident_slots = {
         SlotDraftCandidate{0, 7, 7, true, false, high_probs.data()},

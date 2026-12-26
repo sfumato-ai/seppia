@@ -428,6 +428,42 @@ ElasticApplyResult apply_elastic_step(ElasticStepInput input,
             return out;
         }
 
+        const auto is_partial_full_restore = [&]() noexcept {
+            if (!input.shrink || input.layers.empty() || !out.plan.fit) return false;
+            if (!kv_planes.empty() &&
+                out.plan.clamped_target_pages > std::max(1, input.init_mapped_pages)) {
+                return false;
+            }
+            for (std::size_t i = 0; i < input.layers.size(); ++i) {
+                const int planned =
+                    i < out.plan.counts.size() ? out.plan.counts[i] : input.live[i];
+                if (planned < input.layers[i].max_slots) return true;
+            }
+            return false;
+        };
+
+        if (!input.is_initial_map && is_partial_full_restore()) {
+            bool retried = false;
+            if (ops.trim_pools) {
+                ops.trim_pools();
+                retried = true;
+            }
+            if (!pool_extents.empty() && ops.drop_pool_indices) {
+                const auto unborrowed =
+                    collect_unborrowed_pool_indices(pool_extents.size(), out.plan.targets);
+                if (!unborrowed.empty()) {
+                    pool_extents = ops.drop_pool_indices(unborrowed);
+                    pre_pool_size = pool_extents.size();
+                    retried = true;
+                }
+            }
+            if (input.retry_vram_floor_bytes && ops.lower_floor) {
+                ops.lower_floor(*input.retry_vram_floor_bytes);
+                retried = true;
+            }
+            if (retried) refresh_and_plan();
+        }
+
         if (!out.plan.fit && !pool_extents.empty() && ops.drop_pool_indices) {
             const auto unborrowed =
                 collect_unborrowed_pool_indices(pool_extents.size(), out.plan.targets);

@@ -92,6 +92,7 @@ struct ElasticStepHostOps {
         drop_pool_indices;
     std::function<std::size_t()> pool_size;
     std::function<void()> before_remap;
+    std::function<void()> trim_pools;
     std::function<void()> reclaim_caches;
     std::function<void(std::size_t floor_bytes)> lower_floor;
     std::function<void()> settle_wddm_retry;

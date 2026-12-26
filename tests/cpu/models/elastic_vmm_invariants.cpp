@@ -3588,6 +3588,95 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         SEPPIA_TEST_CHECK(degraded.fit);
         SEPPIA_TEST_CHECK(degraded.counts.at(0) < k_moe_max);
     }
+
+    {
+        gpu::PoolConfig pool{};
+        pool.max_slots = 4;
+        pool.max_spec_verify_rows = 48;
+        pool.neural_slots = 4;
+        const std::size_t planned_graph = gpu::prepare_graph_bytes(40, true, true, pool);
+        SEPPIA_TEST_CHECK(planned_graph > vram::k_min_safety_bytes + 64 * k_mib);
+        SEPPIA_TEST_CHECK(
+            gpu::compute_elastic_fill_headroom_bytes(planned_graph, 16 * k_mib, true, false) >
+            vram::k_min_safety_bytes);
+        SEPPIA_TEST_EQ(
+            gpu::compute_elastic_fill_headroom_bytes(planned_graph, 16 * k_mib, true, true),
+            vram::k_min_safety_bytes);
+        SEPPIA_TEST_EQ(
+            gpu::compute_elastic_fill_headroom_bytes(planned_graph, 16 * k_mib, false, false),
+            vram::k_min_safety_bytes);
+
+        constexpr int k_init_pages = 512;
+        constexpr int k_peak_pages = 1024;
+        constexpr int k_max_slots = 251;
+        constexpr int k_peak_slots = 230;
+        constexpr std::size_t k_kv_stride = 64 * std::size_t{1024};
+        std::vector<std::size_t> kv_chunks(32, k_gran);
+        std::vector<std::size_t> moe_chunks(k_peak_slots, k_gran);
+        const std::array<model::KvPlaneSpec, 1> kv{model::KvPlaneSpec{
+            .mapped_bytes = 64 * k_mib,
+            .page_stride_bytes = k_kv_stride,
+            .granularity_bytes = k_gran,
+            .is_fallback = false,
+            .chunks = kv_chunks,
+            .reserved_bytes = 256 * k_mib,
+        }};
+        const std::array<gpu::CacheLayer, 1> layers{gpu::CacheLayer{0, 64, k_max_slots, 1}};
+        const std::array<int, 1> live{k_peak_slots};
+        const std::array<model::MoePlaneSpec, 1> moe{model::MoePlaneSpec{
+            .mapped_bytes = static_cast<std::size_t>(k_peak_slots) * k_gran,
+            .stride_bytes = k_gran,
+            .granularity_bytes = k_gran,
+            .max_slots = k_max_slots,
+            .is_fallback = false,
+            .chunks = moe_chunks,
+            .reserved_bytes = static_cast<std::size_t>(k_max_slots) * k_gran,
+            .layer_index = 0,
+        }};
+
+        std::size_t free_vram = 512 * k_mib;
+        int trim_calls = 0;
+        int reclaim_calls = 0;
+        model::ElasticStepHostOps ops{};
+        ops.refresh_budget = [&]() {
+            gpu::Snapshot snap{};
+            snap.limits.push_back({
+                {gpu::ResourceKind::device, 0},
+                admission::Account{
+                    .free_bytes = free_vram,
+                    .floor_bytes = 512 * k_mib,
+                    .owned_bytes = 20 * k_gib,
+                },
+                true,
+                false,
+            });
+            return snap;
+        };
+        ops.trim_pools = [&]() {
+            ++trim_calls;
+            free_vram += 64 * k_mib;
+        };
+        ops.reclaim_caches = [&]() { ++reclaim_calls; };
+        ops.transfer_vmm = [&](std::span<const cuda::VmmTarget>) {};
+        ops.is_ledger_healthy = []() { return true; };
+
+        const model::ElasticStepInput shrink_in{
+            .current_mapped_pages = k_peak_pages,
+            .init_mapped_pages = k_init_pages,
+            .max_pages = 2048,
+            .target_pages = k_init_pages,
+            .shrink = true,
+            .device = 0,
+            .layers = layers,
+            .live = live,
+        };
+        const model::ElasticApplyResult res = model::apply_elastic_step(shrink_in, kv, moe, ops);
+        SEPPIA_TEST_CHECK(res.applied);
+        SEPPIA_TEST_EQ(trim_calls, 1);
+        SEPPIA_TEST_EQ(reclaim_calls, 0);
+        SEPPIA_TEST_EQ(res.plan.clamped_target_pages, k_init_pages);
+        SEPPIA_TEST_EQ(res.plan.counts.at(0), k_max_slots);
+    }
 }
 
 }  // namespace

@@ -1746,8 +1746,13 @@ void test_qwen4_probe_mega_rollback_and_sampler_parity() {
     SEPPIA_TEST_EQ(layout_seal4.seal_offset % q4::MegaRollbackLayout::k_align_bytes,
                    std::size_t{0});
     SEPPIA_TEST_CHECK(layout_seal4.total_bytes > layout_int8.total_bytes);
+    const std::size_t uncharged_rows = static_cast<std::size_t>(
+        q4::default_gdn_stash_rows(facts.vram_bytes) - q4::k_tight_gdn_stash_rows);
+    const std::size_t seal_stash_delta =
+        uncharged_rows * static_cast<std::size_t>(q4::num_full_layers(cfg)) * 2u *
+        static_cast<std::size_t>(cfg.kv_heads * cfg.head_dim) * sizeof(uint16_t);
     SEPPIA_TEST_EQ(fp_seal4.decode_scratch_bytes - fp_int8.decode_scratch_bytes,
-                   layout_seal4.total_bytes - layout_int8.total_bytes);
+                   (layout_seal4.total_bytes - layout_int8.total_bytes) + seal_stash_delta);
 
     SEPPIA_TEST_EQ(
         fp_int8.bytes_per_verify_row,
@@ -1784,7 +1789,20 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
     const std::size_t gdn_qkv = static_cast<std::size_t>(2 * 16 + 32) * 128u;
     const std::size_t gdn_extra =
         static_cast<std::size_t>(128 - 48) * 2u * 30u * (2u * gdn_qkv + 2u * 32u) * sizeof(uint16_t);
-    SEPPIA_TEST_CHECK(q4_fp.decode_scratch_bytes >= q4_base + q8_ws + gdn_extra);
+    const std::size_t ple_qsa_extra =
+        static_cast<std::size_t>(128 - 48) *
+        (static_cast<std::size_t>(4 * pin.config.hidden) + 10u * 128u) * sizeof(uint16_t);
+    const std::size_t sampler_logits_extra =
+        static_cast<std::size_t>(pin.config.vocab_size) * sizeof(float);
+    SEPPIA_TEST_CHECK(q4_fp.decode_scratch_bytes >=
+                      q4_base + q8_ws + gdn_extra + ple_qsa_extra + sampler_logits_extra);
+    SEPPIA_TEST_CHECK(q4_fp.expected_warm_graph_count >= 26);
+
+    models::FootprintProbeInput pin_drafter = pin;
+    pin_drafter.has_drafter = true;
+    const gpu::ModelFootprint q4_fp_draft = q4_fam->probe_footprint(pin_drafter);
+    SEPPIA_TEST_EQ(q4_fp_draft.decode_scratch_bytes - q4_fp.decode_scratch_bytes,
+                   static_cast<std::size_t>(q4::k_max_decode_m + 1) * sampler_logits_extra);
 
     SEPPIA_TEST_EQ(q4::default_gdn_stash_rows(std::size_t{12} << 30), 48);
     SEPPIA_TEST_EQ(q4::default_gdn_stash_rows(std::size_t{16} << 30), 128);

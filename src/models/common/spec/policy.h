@@ -61,6 +61,23 @@ constexpr int effective_verify_row_cap(int active_slots, int max_verify_rows,
     return models::floor_verify_bucket_rows(capped_rows);
 }
 
+struct WarmVerifyCaps {
+    int solo_rows = 0;
+    int batch_rows = 0;
+};
+static_assert(std::is_trivially_copyable_v<WarmVerifyCaps>);
+static_assert(!std::is_polymorphic_v<WarmVerifyCaps>);
+
+constexpr WarmVerifyCaps compute_warm_verify_caps(int max_slots, int max_verify_rows,
+                                                  bool has_offloaded_experts) noexcept {
+    const int clamped = models::floor_verify_bucket_rows(max_verify_rows);
+    const int solo = std::min(clamped, effective_verify_row_cap(1, clamped, has_offloaded_experts));
+    const int batch_slots = std::min(4, std::max(1, max_slots));
+    const int batch =
+        std::min(clamped, effective_verify_row_cap(batch_slots, clamped, has_offloaded_experts));
+    return {solo, batch};
+}
+
 struct SlotDraftCandidate {
     int32_t slot_id = -1;
     int32_t max_allowed_drafts = 0;

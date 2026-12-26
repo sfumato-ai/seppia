@@ -487,9 +487,10 @@ ExpertPlacement place_experts(const Snapshot& snapshot, std::span<const DeviceSn
     ExpertPlacement placement;
     placement.mode = mode;
     placement.backing = backing;
-    placement.is_elastic =
-        request.kv_grow && footprint.supports_kv_grow() && devices.front().vmm_granularity_bytes;
     placement.uses_tier = footprint.supports_nvme_experts && mode == SpillMode::gpu;
+    placement.is_elastic =
+        request.kv_grow && footprint.supports_kv_grow() && !placement.uses_tier &&
+        devices.front().vmm_granularity_bytes;
     placement.granularity_bytes =
         placement.is_elastic || placement.uses_tier ? devices.front().vmm_granularity_bytes : 0;
     Inventory& fixed = placement.fixed;
@@ -1102,9 +1103,22 @@ struct PlannerState {
         const bool downgraded_host_table_mmap =
             footprint.aux_mmap_bytes > 0 && request.ple_io == PleIoPreference::auto_pick &&
             policy.ple_io == PleIoPreference::mmap;
+        constexpr std::size_t k_direct_elastic_gpu_prefer_pct = 85;
+        std::size_t total_moe_experts = 0;
+        for (const LayerExpertFootprint& layer : footprint.moe_layers) {
+            total_moe_experts = add(total_moe_experts, static_cast<std::size_t>(layer.experts));
+        }
+        std::size_t effective_tier_order = policy.tier_order;
+        if (request.spill_mode == SpillMode::auto_pick && placement.mode == SpillMode::gpu &&
+            placement.is_elastic && !placement.uses_tier &&
+            placement.backing == ExpertBacking::pinned_ram && total_moe_experts > 0 &&
+            inventory.capacity.resident_experts * 100u >=
+                total_moe_experts * k_direct_elastic_gpu_prefer_pct) {
+            effective_tier_order = 1u;
+        }
         choice.preference = {ctx_tokens,
                              add(mul(format_rank, kv::k_format_count), policy.profile_order), 0,
-                             policy.tier_order, policy.upgrade_order, {}, uses_kv_resident,
+                             effective_tier_order, policy.upgrade_order, {}, uses_kv_resident,
                              has_pinned_host_table, downgraded_host_table_mmap};
 
         auto& prepare_costs = choice.prepare;
@@ -1150,7 +1164,8 @@ struct PlannerState {
             vram::sat_sub(primary_acc.free_bytes, primary_acc.floor_bytes);
         const std::size_t park_bounce_bytes =
             (footprint.num_layers > 0 && footprint.supports_tier_parking &&
-             request.charge_park_bounce)
+             request.charge_park_bounce && !uses_kv_resident &&
+             request.kv_host_mode != tier::HostMode::disabled)
                 ? vram::choose_vram_park_bounce_bytes(
                       add(reserved_kv_base_bytes, fmt_checkpoint_bytes),
                       primary_vram_headroom_bytes)
@@ -1923,7 +1938,10 @@ struct PlannerState {
                 return best_promoted;
             };
             for (const SpillMode mode : spill_modes) {
-                const std::size_t tier_order = mode == spill.mode ? 1u : 2u;
+                const std::size_t tier_order =
+                    (request.spill_mode == SpillMode::auto_pick && spill.mode == SpillMode::hybrid)
+                        ? (mode == SpillMode::hybrid ? 2u : 3u)
+                        : (mode == spill.mode ? 1u : 2u);
                 for (std::size_t promoted = 0; promoted < footprint.moe_layers.size(); ++promoted) {
                     const ExpertPlacement layout = place_experts(
                         observed, devices, host, footprint, request, mode,
@@ -1958,7 +1976,7 @@ struct PlannerState {
                     explore_placement(
                         place_experts(observed, devices, host, footprint, request, mode,
                                       ExpertBacking::file_mmap, use_peers, 0),
-                        3u, use_peers, 0);
+                        4u, use_peers, 0);
                 }
             }
         };
@@ -2112,10 +2130,11 @@ std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_d
 
 std::size_t compute_elastic_fill_headroom_bytes(std::size_t planned_graph_bytes,
                                                 std::size_t graph_pool_reserved_bytes,
-                                                bool use_cuda_graphs) noexcept {
+                                                bool use_cuda_graphs,
+                                                bool graphs_captured) noexcept {
+    if (!use_cuda_graphs || graphs_captured) return vram::k_min_safety_bytes;
     const std::size_t unspent_graph_bytes =
-        use_cuda_graphs ? vram::sat_sub(planned_graph_bytes, graph_pool_reserved_bytes)
-                        : std::size_t{0};
+        vram::sat_sub(planned_graph_bytes, graph_pool_reserved_bytes);
     return std::max(vram::k_min_safety_bytes, unspent_graph_bytes);
 }
 

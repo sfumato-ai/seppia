@@ -819,8 +819,9 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
         }
     }
     const bool has_fp8 = eff.facts.cc_major > 0 ? eff.facts.has_fp8 : false;
+    const bool use_fp8_deq = has_fp8 && !fp.has_gguf_quant_dense;
     const WorkingSetEstimate ws = estimate_working_set_bytes(
-        cfg, sched, eff_prefill_chunk, probe_ctx, has_fp8, offloaded_vmm_planes);
+        cfg, sched, eff_prefill_chunk, probe_ctx, use_fp8_deq, offloaded_vmm_planes);
     fp.prefill = gpu::WorkingSet{ws.total_vram_bytes};
     fp.aliases_prefill_decode_scratch = true;
     const std::size_t nvme_idx_pinned =
