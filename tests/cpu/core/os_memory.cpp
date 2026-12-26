@@ -408,7 +408,9 @@ void test_readonly_file_and_library() {
 void test_direct_batch_without_io_uring() {
     constexpr std::size_t k_page = 4096;
     constexpr std::size_t k_pages = 96;
-    const test::TempDir tmp("os_direct_batch", "/var/tmp");
+    // Sandboxed builders can supply a writable, direct-I/O-capable filesystem.
+    const std::string direct_io_dir = os::env_var("SEPPIA_TEST_DIRECT_IO_DIR");
+    const test::TempDir tmp("os_direct_batch", direct_io_dir.empty() ? "/var/tmp" : direct_io_dir);
     const auto p = tmp.child("pages.bin");
     std::vector<uint8_t> payload(k_pages * k_page - 317);
     for (std::size_t i = 0; i < payload.size(); ++i) {

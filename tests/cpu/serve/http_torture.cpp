@@ -332,15 +332,19 @@ void test_torture_stop_with_active_sse_and_queued_jobs() {
         {"stream", true},
     }.dump();
 
-    const socket_t sse_fd =
-        open_sse_post_and_read_first_chunk(server.port(), "/v1/chat/completions", stream_body);
+    test::SocketGuard sse_socket(
+        open_sse_post_and_read_first_chunk(server.port(), "/v1/chat/completions", stream_body));
+    // The initial SSE role frame can arrive before the scheduler enters generate().
+    {
+        std::unique_lock lk(mu);
+        SEPPIA_TEST_CHECK(cv.wait_for(lk, std::chrono::seconds(5), [&] { return started_jobs == 1; }));
+    }
 
     std::promise<bool> sse_closed;
     auto sse_fut = sse_closed.get_future();
     std::thread sse_reader([&] {
         char buf[512];
-        while (::recv(sse_fd, buf, static_cast<int>(sizeof(buf)), 0) > 0) {}
-        httplib::detail::close_socket(sse_fd);
+        while (::recv(sse_socket.fd, buf, static_cast<int>(sizeof(buf)), 0) > 0) {}
         sse_closed.set_value(true);
     });
 

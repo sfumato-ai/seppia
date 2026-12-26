@@ -198,6 +198,8 @@ seppia serve <model-path-or-hf-repo> --ctx auto
 ```
 
 ## Build
+
+**Nix / NixOS:** See [Nix installation, source builds, and the declarative systemd service](docs/NIX.md).
 Requires CMake 3.28+, Ninja, C++20, and CUDA 12.4+; `sm_120a` needs CUDA 12.8+ and L2 hints need 13.4+:
 ```bash
 git clone https://github.com/sfumato-ai/seppia.git && cd seppia

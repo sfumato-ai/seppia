@@ -213,6 +213,7 @@ def step_lint(base: str | None = None) -> None:
         "scripts/test_fetch_hf_fixtures.py",
         "scripts/test_gen_golden_logits.py",
         "scripts/test_install_scripts.py",
+        "scripts/test_update_nix_release.py",
         "scripts/test_memory_growth.py",
         "scripts/test_release_gate_gpu.py",
         "scripts/test_soak_test.py",
