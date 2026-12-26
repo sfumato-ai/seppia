@@ -1,9 +1,10 @@
 #pragma once
 
-#include "serve/reactor.h"
 #include "serve/metrics.h"
 #include "serve/openai.h"
+#include "serve/reactor.h"
 #include "serve/router.h"
+#include "serve/routes.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -17,7 +18,7 @@
 
 namespace seppia::serve {
 
-inline constexpr std::size_t k_admin_max_body_bytes = 65536;
+inline constexpr std::size_t k_admin_max_body_bytes = k_admin_route_max_body_bytes;
 
 enum class ServerPhase : uint8_t {
     loading,
@@ -133,7 +134,7 @@ class Admin {
     HttpResponse handle_cache_park(const HttpRequest& req,
                                    std::vector<std::pair<std::string, std::string>> hdrs,
                                    CancelToken cancel);
-    HttpResponse handle_model_op(const HttpRequest& req,
+    HttpResponse handle_model_op(RouteId route_id, const HttpRequest& req,
                                  std::vector<std::pair<std::string, std::string>> hdrs,
                                  CancelToken cancel);
     HttpResponse handle_lora_load(const HttpRequest& req,

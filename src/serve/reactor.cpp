@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "serve/routes.h"
 #include "text/pyjson.h"
 
 #include <algorithm>
@@ -904,7 +905,7 @@ struct AsyncServer::Impl {
         res.close_connection = true;
         res.set_header("X-Request-Id", random_request_id());
         if (status == 503) res.set_header("Retry-After", "1");
-        if (req_path == "/v1/messages" || req_path == "/v1/messages/count_tokens") {
+        if (route_protocol_for_path(req_path) == ApiProtocol::anthropic_messages) {
             const char* kind = status == 413   ? "request_too_large"
                                : status == 503 ? "overloaded_error"
                                                : "invalid_request_error";

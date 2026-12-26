@@ -249,23 +249,6 @@ int map_router_status(RouterError err) noexcept {
     return 500;
 }
 
-std::string_view allowed_admin_methods(std::string_view p) noexcept {
-    if (p == "/admin" || p == "/hud" || p == "/v1/stats" || p == "/v1/stats/history" ||
-        p == "/v1/logs" || p == "/v1/models" || p == "/models" || p == "/metrics" ||
-        p == "/admin/events" || p == "/admin/requests") {
-        return "GET";
-    }
-    if (p == "/admin/limits") return "GET, PATCH";
-    if (p == "/admin/drain" || p == "/admin/resume" || p == "/admin/cache/flush" ||
-        p == "/admin/cache/park" || p == "/admin/models/load" || p == "/admin/models/unload" ||
-        p == "/admin/models/sleep" || p == "/admin/models/wake" || p == "/admin/lora/load" ||
-        p == "/admin/lora/unload" ||
-        (p.starts_with("/admin/requests/") && p.ends_with("/cancel") && p.size() > 23)) {
-        return "POST";
-    }
-    return {};
-}
-
 }  // namespace
 
 RateLimiter::RateLimiter(int rpm_limit, int tpm_limit, ClockFn clock_fn)
@@ -516,41 +499,72 @@ HttpResponse Admin::handle(const HttpRequest& req,
                            CancelToken cancel) {
     const auto err_hdrs = hdrs;
     try {
-        if (req.body.size() > k_admin_max_body_bytes) {
+        const RouteMatch matched = match_route(req.path, true, true);
+        if (!matched.route) {
+            return fail(404, "no admin route for " + req.method + " " + req.path, std::move(hdrs),
+                        RejectReason::not_found);
+        }
+        const RouteSpec& route = *matched.route;
+        const std::size_t max_body =
+            route.max_body_bytes > 0 ? route.max_body_bytes : k_admin_max_body_bytes;
+        if (req.body.size() > max_body) {
             return fail(413, "admin request body exceeds 64 KiB limit", std::move(hdrs),
                         RejectReason::payload_too_large);
         }
-        const std::string_view p = req.path;
-        if (req.method == "GET") {
-            if (p == "/admin/requests") return handle_requests_list(std::move(hdrs));
-            if (p == "/admin/limits") return handle_get_limits(std::move(hdrs));
-        }
-        if (req.method == "PATCH") {
-            if (p == "/admin/limits") return handle_patch_limits(req, std::move(hdrs));
-        }
-        if (req.method == "POST") {
-            if (p == "/admin/drain") return handle_drain(req, std::move(hdrs));
-            if (p == "/admin/resume") return handle_resume(std::move(hdrs));
-            if (p == "/admin/cache/flush") return handle_cache_flush(req, std::move(hdrs), cancel);
-            if (p == "/admin/cache/park") return handle_cache_park(req, std::move(hdrs), cancel);
-            if (p == "/admin/models/load" || p == "/admin/models/unload" ||
-                p == "/admin/models/sleep" || p == "/admin/models/wake") {
-                return handle_model_op(req, std::move(hdrs), cancel);
-            }
-            if (p == "/admin/lora/load") return handle_lora_load(req, std::move(hdrs), cancel);
-            if (p == "/admin/lora/unload") return handle_lora_unload(req, std::move(hdrs), cancel);
-            static constexpr std::string_view k_req_pfx = "/admin/requests/";
-            static constexpr std::string_view k_cancel_sfx = "/cancel";
-            if (p.starts_with(k_req_pfx) && p.ends_with(k_cancel_sfx) &&
-                p.size() > k_req_pfx.size() + k_cancel_sfx.size()) {
-                const std::string_view id =
-                    p.substr(k_req_pfx.size(), p.size() - k_req_pfx.size() - k_cancel_sfx.size());
-                return handle_request_cancel(id, std::move(hdrs));
-            }
-        }
-        if (const std::string_view allow = allowed_admin_methods(p); !allow.empty()) {
-            hdrs.emplace_back("Allow", std::string(allow));
+        if (!route_allows_method(route, req.method, true)) {
+            hdrs.emplace_back("Allow", std::string(allow_header_for(route, true, false)));
             return fail(405, "method not allowed", std::move(hdrs), RejectReason::bad_request);
+        }
+        switch (route.id) {
+            case RouteId::admin_requests:
+                return handle_requests_list(std::move(hdrs));
+            case RouteId::admin_limits:
+                return req.method == "PATCH" ? handle_patch_limits(req, std::move(hdrs))
+                                             : handle_get_limits(std::move(hdrs));
+            case RouteId::admin_drain:
+                return handle_drain(req, std::move(hdrs));
+            case RouteId::admin_resume:
+                return handle_resume(std::move(hdrs));
+            case RouteId::admin_cache_flush:
+                return handle_cache_flush(req, std::move(hdrs), cancel);
+            case RouteId::admin_cache_park:
+                return handle_cache_park(req, std::move(hdrs), cancel);
+            case RouteId::admin_models_load:
+            case RouteId::admin_models_unload:
+            case RouteId::admin_models_sleep:
+            case RouteId::admin_models_wake:
+                return handle_model_op(route.id, req, std::move(hdrs), cancel);
+            case RouteId::admin_lora_load:
+                return handle_lora_load(req, std::move(hdrs), cancel);
+            case RouteId::admin_lora_unload:
+                return handle_lora_unload(req, std::move(hdrs), cancel);
+            case RouteId::admin_request_cancel:
+                return handle_request_cancel(matched.param, std::move(hdrs));
+            case RouteId::livez:
+            case RouteId::ready:
+            case RouteId::readyz:
+            case RouteId::health:
+            case RouteId::openapi:
+            case RouteId::web_ui_root:
+            case RouteId::web_ui_index:
+            case RouteId::hud:
+            case RouteId::admin_ui:
+            case RouteId::models_list_v1:
+            case RouteId::models_list_legacy:
+            case RouteId::model_card_v1:
+            case RouteId::model_card_legacy:
+            case RouteId::chat_completions:
+            case RouteId::completions:
+            case RouteId::responses:
+            case RouteId::messages:
+            case RouteId::messages_count_tokens:
+            case RouteId::stats:
+            case RouteId::stats_history:
+            case RouteId::logs:
+            case RouteId::metrics:
+            case RouteId::admin_events:
+                return fail(404, "no admin route for " + req.method + " " + req.path,
+                            std::move(hdrs), RejectReason::not_found);
         }
         return fail(404, "no admin route for " + req.method + " " + req.path, std::move(hdrs),
                     RejectReason::not_found);
@@ -684,7 +698,7 @@ HttpResponse Admin::handle_cache_park(const HttpRequest& req,
         std::move(hdrs));
 }
 
-HttpResponse Admin::handle_model_op(const HttpRequest& req,
+HttpResponse Admin::handle_model_op(RouteId route_id, const HttpRequest& req,
                                     std::vector<std::pair<std::string, std::string>> hdrs,
                                     CancelToken cancel) {
     Json body;
@@ -702,10 +716,23 @@ HttpResponse Admin::handle_model_op(const HttpRequest& req,
     if (target.empty()) target = deps_.router->default_model_id();
 
     RouterResult r{};
-    if (req.path == "/admin/models/load") r = deps_.router->load(target, cancel);
-    else if (req.path == "/admin/models/unload") r = deps_.router->unload(target, cancel, timeout_s);
-    else if (req.path == "/admin/models/sleep") r = deps_.router->sleep(target, cancel, timeout_s);
-    else if (req.path == "/admin/models/wake") r = deps_.router->wake(target, cancel);
+    switch (route_id) {
+        case RouteId::admin_models_load:
+            r = deps_.router->load(target, cancel);
+            break;
+        case RouteId::admin_models_unload:
+            r = deps_.router->unload(target, cancel, timeout_s);
+            break;
+        case RouteId::admin_models_sleep:
+            r = deps_.router->sleep(target, cancel, timeout_s);
+            break;
+        case RouteId::admin_models_wake:
+            r = deps_.router->wake(target, cancel);
+            break;
+        default:
+            r = {RouterError::unsupported, "unsupported model operation"};
+            break;
+    }
     if (!r.ok()) {
         const int code = map_router_status(r.error);
         const RejectReason rr = code == 404   ? RejectReason::unknown_model

@@ -28,19 +28,6 @@
 namespace seppia::cli {
 namespace {
 
-struct PplArgs {
-    std::string corpus_path;
-    std::string out_path;
-    std::string domains_filter;
-    int window = 0;
-    int stride = 0;
-    int max_tokens = 0;
-    int prefill_eval_stride = 0;
-    int prefill_tail_tokens = 0;
-    bool add_bos = false;
-    bool allow_special = false;
-};
-
 struct DomainAgg {
     int docs = 0;
     std::size_t tokens = 0;
@@ -67,53 +54,6 @@ struct EvalResult {
     std::map<std::string, DomainAgg> by_domain;
     nlohmann::ordered_json doc_reports = nlohmann::ordered_json::array();
 };
-
-void bind_ppl_flags(ArgParser& ap, EngineFlags& ef, PplArgs& args) {
-    add_engine_flags(ap, ef);
-    ap.section("ppl options");
-    ap.option("--corpus", "FILE", "JSON corpus ([{domain, text|token_ids}]) or plain text file",
-              &args.corpus_path);
-    ap.alias("--file", "--corpus");
-    ap.option("--out", "PATH", "write per-domain and per-document JSON metrics to PATH",
-              &args.out_path);
-    ap.alias("--json", "--out");
-    ap.option("--window", "N", "sliding-window context length (default: model --ctx)",
-              &args.window);
-    ap.option("--stride", "N", "sliding-window stride for sequences > window (default: window/2)",
-              &args.stride);
-    ap.option("--max-tokens", "N", "cap total scored tokens across the corpus (0 = unlimited)",
-              &args.max_tokens);
-    ap.option("--prefill-eval", "S",
-              "prefill-path NLL mode: prefill prefixes ending at eval_start + i*S (0 = off)",
-              &args.prefill_eval_stride);
-    ap.option("--prefill-tail", "N",
-              "prefill-conditioned decode mode: prefill prefix then score last N tokens (0 = off)",
-              &args.prefill_tail_tokens);
-    ap.exclusive({"--prefill-eval", "--prefill-tail"});
-    ap.option("--domains", "SUBSTR", "comma-separated domain substring filter",
-              &args.domains_filter);
-    ap.flag("--add-bos", "prepend model BOS token to text documents when missing", &args.add_bos);
-    ap.flag("--special", "parse special/added tokens when encoding text documents",
-            &args.allow_special);
-}
-
-bool validate_ppl_args(const ArgParser& ap, const Options& opt, const PplArgs& args,
-                       bool gpu_plan) {
-    if (opt.model_path.empty() || (!gpu_plan && args.corpus_path.empty())) {
-        std::cerr << ap.usage() << "seppia ppl: error: MODEL and --corpus FILE are required\n";
-        return false;
-    }
-    if (args.window < 0 || args.stride < 0 || args.max_tokens < 0) {
-        std::cerr << "seppia ppl: error: --window, --stride, and --max-tokens must be >= 0\n";
-        return false;
-    }
-    if (args.prefill_eval_stride < 0 || args.prefill_tail_tokens < 0 ||
-        (args.prefill_eval_stride > 0 && args.prefill_tail_tokens > 0)) {
-        std::cerr << "seppia ppl: error: invalid --prefill-eval / --prefill-tail options\n";
-        return false;
-    }
-    return true;
-}
 
 std::vector<int32_t> resolve_doc_tokens(const ppl_eval::CorpusDoc& doc,
                                         const std::optional<text::Tokenizer>& tok,
@@ -169,7 +109,7 @@ std::optional<text::Tokenizer> load_tokenizer_if_needed(
     return std::nullopt;
 }
 
-EvalResult evaluate_corpus(const Options& opt, const PplArgs& args,
+EvalResult evaluate_corpus(const Options& opt, const PplFlags& args,
                            std::span<const ppl_eval::CorpusDoc> docs,
                            std::span<const std::string> filters) {
     const std::optional<text::Tokenizer> tok =
@@ -258,7 +198,7 @@ nlohmann::ordered_json print_domain_summary(const std::map<std::string, DomainAg
     return reports;
 }
 
-void emit_ppl_report(const Options& opt, const PplArgs& args, EvalResult& res) {
+void emit_ppl_report(const Options& opt, const PplFlags& args, EvalResult& res) {
     const double overall_mean = res.total_nll.sum / static_cast<double>(res.total_tokens);
     const double overall_ppl = std::exp(overall_mean);
     const double tok_per_s =
@@ -294,19 +234,23 @@ void emit_ppl_report(const Options& opt, const PplArgs& args, EvalResult& res) {
 }  // namespace
 
 int ppl(int argc, char** argv) {
-    EngineFlags ef;
-    PplArgs args;
+    PplFlags args;
     ArgParser ap("seppia ppl",
                  "Compute exact teacher-forced cross-entropy NLL and perplexity via LogitsSession.");
-    bind_ppl_flags(ap, ef, args);
+    add_flags(ap, args);
     ap.parse(argc, argv);
 
     try {
-        Options opt = build_engine_options(ap, ef);
-        if (!validate_ppl_args(ap, opt, args, ef.gpu_plan)) return 2;
+        Options opt = build_engine_options(ap, args.engine);
+        try {
+            check_flags(args, opt, args.engine.gpu_plan);
+        } catch (const std::invalid_argument& e) {
+            std::cerr << ap.usage() << "seppia ppl: error: " << e.what() << "\n";
+            return 2;
+        }
 
         opt = ppl_eval::make_ppl_options(opt, ap.given("--vision"), ap.given("--vision-path"));
-        if (ef.gpu_plan) {
+        if (args.engine.gpu_plan) {
             return run_gpu_plan_dry_run(
                 opt, !args.out_path.empty(),
                 args.out_path.empty() ? std::filesystem::path{} : os::path_from_utf8(args.out_path));

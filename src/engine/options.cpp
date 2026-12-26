@@ -606,6 +606,12 @@ Options options_from_env(Options base) {
     if (!env::str("SEPPIA_LM_HEAD_Q6").empty()) {
         base.lm_head_q6 = parse_env_bool("SEPPIA_LM_HEAD_Q6");
     }
+    if (const std::string v = env::str("SEPPIA_PEER_GPUS"); !v.empty()) {
+        base.peer_gpu_ids = parse_peer_gpus("SEPPIA_PEER_GPUS", v);
+    }
+    if (!env::str("SEPPIA_VERIFY_PACK").empty()) {
+        base.verify_pack = parse_env_bool("SEPPIA_VERIFY_PACK");
+    }
     if (const std::string v = env::str("SEPPIA_LAYER_POLICY"); !v.empty()) {
         weights::validate_overrides_syntax(v);
         base.layer_policy_spec = v;

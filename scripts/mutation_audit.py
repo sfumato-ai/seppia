@@ -255,6 +255,15 @@ def sabotage_check_test_matrix() -> list[str]:
             )
         if rc_zero == 0:
             failures.append("check_test_matrix --verify-ledger stayed green on assertions_passed=0")
+
+        (root / "src" / "serve").mkdir(parents=True, exist_ok=True)
+        (root / "src" / "serve" / "http.cpp").write_text(
+            'bool f(std::string_view p) { return p == "/health"; }\n', encoding="utf-8"
+        )
+        with redirect_stdout(buf), redirect_stderr(buf):
+            rc_m3 = check_test_matrix.main(["--repo", str(root), "--static", "--strict", "--axes", "M3"])
+        if rc_m3 == 0:
+            failures.append("check_test_matrix --static M3 stayed green on raw route check in http.cpp")
     return failures
 
 

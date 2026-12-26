@@ -18,7 +18,7 @@ import gate_contract as gc  # noqa: E402
 ROOT = gc.ROOT
 
 # Monotonic Phase A axis activation (Wave T0 -> T1 -> T2 -> T3 -> deleted in T4 when M1..M10 lock).
-PHASE_A_AXES: frozenset[str] = frozenset({"M4_static", "M8"})
+PHASE_A_AXES: frozenset[str] = frozenset({"M3", "M4_static", "M7", "M8"})
 ALL_KNOWN_AXES: frozenset[str] = frozenset(
     {"M1", "M2", "M3", "M4", "M4_static", "M5", "M6", "M7", "M8", "M9", "M10"}
 )
@@ -66,6 +66,30 @@ _FORWARDER_CALL_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
 _RAW_ADD_TEST_RE = re.compile(r"\badd_test\s*\(")
 _SEPPIA_ADD_TEST_RE = re.compile(r"\bseppia_add_test\s*\(([^)]*)\)", re.DOTALL)
 _ARCH_FAMILY_ENUM_RE = re.compile(r"enum\s+class\s+ArchFamily\b[^{]*\{([^}]*)\}", re.DOTALL)
+_ROUTE_ID_ENUM_RE = re.compile(r"enum\s+class\s+RouteId\b[^{]*\{([^}]*)\}", re.DOTALL)
+_ROUTE_ENTRY_RE = re.compile(
+    r"\{\s*RouteId::([A-Za-z_]\w*)\s*,\s*\"([^\"]+)\"\s*,\s*PathMatch::([A-Za-z_]\w*)\s*,"
+    r"\s*([^,]+),\s*([A-Za-z0-9_| \t\n]+),\s*AuthMode::([A-Za-z_]\w*)\s*,"
+    r"\s*ExecLane::([A-Za-z_]\w*)",
+    re.DOTALL,
+)
+_CLI_COMMANDS_RE = re.compile(r"k_commands\s*\{\s*\{([\s\S]*?)\}\s*\}\s*;")
+_CLI_CMD_ITEM_RE = re.compile(r'\{\s*"([A-Za-z0-9_-]+)"\s*,')
+_STRUCT_OPTIONS_RE = re.compile(r"\bstruct\s+Options\s*\{([\s\S]*?)\n\};")
+_OPTION_FIELD_RE = re.compile(r"\b([A-Za-z_]\w*)\s*(?:=[^;]*|\{[^;]*\})?\s*;")
+_LEGACY_ROUTE_HELPERS: tuple[str, ...] = (
+    "is_mode_a_public_path",
+    "is_mode_b_public_path",
+    "is_mode_b_admin_path",
+    "is_public_post_path",
+    "allowed_public_methods",
+    "allowed_admin_methods",
+    "public_route_needs_key",
+    "is_admin_route",
+    "admin_path_needs_key",
+    "protocol_for_path",
+)
+_RAW_ROUTE_CMP_RE = re.compile(r'\b(?:req\.path|req_path|path|p)\s*==\s*"/')
 _SEED_LINE_RE = re.compile(r"^[A-Za-z0-9_.-]+\s+0x[0-9a-fA-F]+\s+[A-Za-z0-9_.:=-]+\s+[A-Za-z0-9_#.:/-]+$")
 _LEGACY_L0_HEADERS: tuple[str, ...] = (
     "tests/l0/l0_common.h",
@@ -267,6 +291,211 @@ def extract_cmake_tests(cmake_text: str) -> dict[str, dict[str, object]]:
     return tests
 
 
+def extract_http_routes(repo_root: Path) -> tuple[list[str], list[dict[str, str]]]:
+    routes_h = repo_root / "src" / "serve" / "routes.h"
+    if not routes_h.is_file():
+        return [], []
+    clean = strip_cpp_comments_keep_strings(routes_h.read_text(encoding="utf-8", errors="replace"))
+    enum_ids: list[str] = []
+    m = _ROUTE_ID_ENUM_RE.search(clean)
+    if m:
+        for raw_item in m.group(1).split(","):
+            tok = raw_item.split("=", 1)[0].strip()
+            if tok:
+                enum_ids.append(tok)
+    entries: list[dict[str, str]] = []
+    for rm in _ROUTE_ENTRY_RE.finditer(clean):
+        entries.append(
+            {
+                "id": rm.group(1),
+                "pattern": rm.group(2),
+                "match": rm.group(3),
+                "methods": " ".join(rm.group(4).split()),
+                "listeners": " ".join(rm.group(5).split()),
+                "auth": rm.group(6),
+                "lane": rm.group(7),
+            }
+        )
+    return enum_ids, entries
+
+
+def extract_cli_commands(repo_root: Path) -> list[str]:
+    main_cpp = repo_root / "src" / "cli" / "main.cpp"
+    if not main_cpp.is_file():
+        return []
+    clean = strip_cpp_comments_keep_strings(main_cpp.read_text(encoding="utf-8", errors="replace"))
+    m = _CLI_COMMANDS_RE.search(clean)
+    if not m:
+        return []
+    return _CLI_CMD_ITEM_RE.findall(m.group(1))
+
+
+def extract_options_fields(repo_root: Path) -> list[str]:
+    engine_h = repo_root / "include" / "seppia" / "engine.h"
+    if not engine_h.is_file():
+        return []
+    clean = strip_cpp_comments_keep_strings(engine_h.read_text(encoding="utf-8", errors="replace"))
+    m = _STRUCT_OPTIONS_RE.search(clean)
+    if not m:
+        return []
+    fields: list[str] = []
+    for raw_line in m.group(1).splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "(" in line:
+            continue
+        fm = _OPTION_FIELD_RE.search(line)
+        if fm:
+            fields.append(fm.group(1))
+    return fields
+
+
+def check_m3_static(repo_root: Path) -> list[str]:
+    errors: list[str] = []
+    routes_h = repo_root / "src" / "serve" / "routes.h"
+    if not routes_h.is_file():
+        errors.append("M3: src/serve/routes.h missing")
+    else:
+        enum_ids, entries = extract_http_routes(repo_root)
+        if not enum_ids or not entries:
+            errors.append("M3: src/serve/routes.h has empty RouteId enum or k_http_routes table")
+        elif enum_ids != [e["id"] for e in entries]:
+            errors.append(
+                f"M3: src/serve/routes.h RouteId enum ({len(enum_ids)}) != k_http_routes entries ({len(entries)})"
+            )
+
+    for rel in (
+        "src/serve/http.cpp",
+        "src/serve/admin.cpp",
+        "src/serve/auth.h",
+        "src/serve/openapi.cpp",
+        "src/serve/reactor.cpp",
+    ):
+        fp = repo_root / rel
+        if not fp.is_file():
+            continue
+        clean = strip_cpp_comments_keep_strings(fp.read_text(encoding="utf-8", errors="replace"))
+        if rel in ("src/serve/http.cpp", "src/serve/openapi.cpp", "src/serve/reactor.cpp"):
+            if '#include "serve/routes.h"' not in clean:
+                errors.append(f"M3: {rel} must #include \"serve/routes.h\"")
+        for legacy in _LEGACY_ROUTE_HELPERS:
+            if re.search(rf"\b{re.escape(legacy)}\b", clean):
+                errors.append(f"M3: {rel} retains legacy route helper '{legacy}' (route via src/serve/routes.h)")
+        if rel in ("src/serve/http.cpp", "src/serve/admin.cpp", "src/serve/reactor.cpp"):
+            for rm in _RAW_ROUTE_CMP_RE.finditer(clean):
+                ln = clean.count("\n", 0, rm.start()) + 1
+                errors.append(f"M3: {rel}:{ln} compares route path string directly (switch on RouteId)")
+
+    cmake_path = repo_root / "CMakeLists.txt"
+    if cmake_path.is_file():
+        cmake_raw = cmake_path.read_text(encoding="utf-8", errors="replace")
+        cmake_clean = re.sub(r"#[^\n]*", "", cmake_raw)
+        if "seppia_static_library(seppia_cli_args_host" not in cmake_clean:
+            errors.append("M3: CMakeLists.txt missing pure-host seppia_cli_args_host library")
+        tests = extract_cmake_tests(cmake_raw)
+        for req_test in ("serve_route_contract", "cli_flag_contract"):
+            info = tests.get(req_test)
+            if not info or "cpu" not in info["labels"]:
+                errors.append(f"M3: CMakeLists.txt missing seppia_add_test(cpu {req_test} ...)")
+
+    cmds = extract_cli_commands(repo_root)
+    args_cpp = repo_root / "src" / "cli" / "args.cpp"
+    if not cmds:
+        errors.append("M3: src/cli/main.cpp missing k_commands table")
+    elif not args_cpp.is_file():
+        errors.append("M3: src/cli/args.cpp missing")
+    else:
+        args_clean = strip_cpp_comments_keep_strings(args_cpp.read_text(encoding="utf-8", errors="replace"))
+        if "all_command_schemas(" not in args_clean:
+            errors.append("M3: src/cli/args.cpp missing all_command_schemas()")
+        for cmd in cmds:
+            if f'"{cmd}"' not in args_clean:
+                errors.append(f"M3: subcommand '{cmd}' from main.cpp missing from all_command_schemas()")
+
+    opt_fields = extract_options_fields(repo_root)
+    flag_contract = repo_root / "tests" / "cpu" / "cli" / "flag_contract.cpp"
+    if not flag_contract.is_file():
+        errors.append("M3: tests/cpu/cli/flag_contract.cpp missing")
+    elif opt_fields:
+        fc_clean = strip_cpp_comments_keep_strings(flag_contract.read_text(encoding="utf-8", errors="replace"))
+        for fld in opt_fields:
+            if f'"{fld}"' not in fc_clean:
+                errors.append(
+                    f"M3: seppia::Options field '{fld}' is not bound or listed in tests/cpu/cli/flag_contract.cpp"
+                )
+
+    route_contract = repo_root / "tests" / "cpu" / "serve" / "route_contract.cpp"
+    if not route_contract.is_file():
+        errors.append("M3: tests/cpu/serve/route_contract.cpp missing")
+
+    return errors
+
+
+def check_m7_static(repo_root: Path) -> list[str]:
+    errors: list[str] = []
+    _, entries = extract_http_routes(repo_root)
+    if not entries:
+        errors.append("M7: cannot verify route AuthMode (src/serve/routes.h empty or missing)")
+    else:
+        for e in entries:
+            if e["auth"] not in ("none", "public_key", "admin_key"):
+                errors.append(f"M7: route '{e['pattern']}' has invalid AuthMode '{e['auth']}'")
+            if e["listeners"] == "k_admin_mode_b" and e["pattern"] != "/admin" and e["auth"] != "admin_key":
+                errors.append(
+                    f"M7: admin-only route '{e['pattern']}' must require AuthMode::admin_key (got {e['auth']})"
+                )
+
+    admin_cpp = repo_root / "src" / "serve" / "admin.cpp"
+    if admin_cpp.is_file():
+        adm_text = strip_cpp_comments_keep_strings(admin_cpp.read_text(encoding="utf-8", errors="replace"))
+        if "resolve_lora_path(" not in adm_text:
+            errors.append("M7: src/serve/admin.cpp missing resolve_lora_path() path-jail")
+
+    route_contract = repo_root / "tests" / "cpu" / "serve" / "route_contract.cpp"
+    if not route_contract.is_file():
+        errors.append("M7: tests/cpu/serve/route_contract.cpp missing")
+    else:
+        rc_text = strip_cpp_comments_keep_strings(route_contract.read_text(encoding="utf-8", errors="replace"))
+        if "lora_dir_path_jail" not in rc_text or "auth_and_listener" not in rc_text:
+            errors.append("M7: tests/cpu/serve/route_contract.cpp missing auth/listener or lora_dir_path_jail checks")
+
+    flag_contract = repo_root / "tests" / "cpu" / "cli" / "flag_contract.cpp"
+    if not flag_contract.is_file():
+        errors.append("M7: tests/cpu/cli/flag_contract.cpp missing")
+    else:
+        fc_text = strip_cpp_comments_keep_strings(flag_contract.read_text(encoding="utf-8", errors="replace"))
+        if "cache_isolation" not in fc_text:
+            errors.append("M7: tests/cpu/cli/flag_contract.cpp missing cache_isolation checks")
+
+    return errors
+
+
+def build_static_expected_ledger(
+    repo_root: Path, axes: set[str]
+) -> tuple[set[str] | None, set[tuple[str, str, str]] | None]:
+    expected_bins: set[str] = set()
+    expected_cells: set[tuple[str, str, str]] = set()
+    _, routes = extract_http_routes(repo_root)
+    cmds = extract_cli_commands(repo_root)
+    opt_fields = extract_options_fields(repo_root)
+
+    if "M3" in axes:
+        expected_bins.update({"serve_route_contract", "cli_flag_contract"})
+        for r in routes:
+            expected_cells.add(("M3", r["pattern"], "mode_a_b_contract"))
+        for cmd in cmds:
+            expected_cells.add(("M3", f"cmd:{cmd}", "schema_full_sweep"))
+        for fld in opt_fields:
+            expected_cells.add(("M3", f"option:{fld}", "options_ratchet"))
+    if "M7" in axes:
+        expected_bins.update({"serve_route_contract", "cli_flag_contract"})
+        for r in routes:
+            expected_cells.add(("M7", r["pattern"], "auth_and_listener"))
+        expected_cells.add(("M7", "/admin/lora/load", "lora_dir_path_jail"))
+        expected_cells.add(("M7", "cache_isolation", "off_conflicts_reject"))
+
+    return (expected_bins or None), (expected_cells or None)
+
+
 def check_m8_static(repo_root: Path) -> list[str]:
     errors: list[str] = []
     cmake_path = repo_root / "CMakeLists.txt"
@@ -380,17 +609,25 @@ def check_m8_static(repo_root: Path) -> list[str]:
 def run_static_check(repo_root: Path, axes: set[str]) -> tuple[bool, dict, list[str]]:
     errors: list[str] = []
     tags: set[str] = set()
+    if "M3" in axes:
+        errors.extend(check_m3_static(repo_root))
     if "M4_static" in axes or "M4" in axes:
         tags, m4_errs = extract_perf_notes(repo_root)
         errors.extend(f"M4_static: {e}" for e in m4_errs)
+    if "M7" in axes:
+        errors.extend(check_m7_static(repo_root))
     if "M8" in axes:
         errors.extend(check_m8_static(repo_root))
+    _, routes = extract_http_routes(repo_root)
+    cmds = extract_cli_commands(repo_root)
     summary = {
         "mode": "static",
         "axes": sorted(axes),
         "runtime_families": list(gc.parse_runtime_families(repo_root / "CMakeLists.txt"))
         if (repo_root / "CMakeLists.txt").is_file()
         else [],
+        "http_routes_count": len(routes),
+        "cli_commands_count": len(cmds),
         "perf_note_tags_count": len(tags),
         "sm_archs": sorted(extract_sm_archs(repo_root)),
         "error_count": len(errors),
@@ -652,6 +889,9 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
             print(f"check_test_matrix error: {exc}", file=sys.stderr)
             return 2
+
+        if exp_bins is None and exp_cells is None and (axes & {"M3", "M7"}):
+            exp_bins, exp_cells = build_static_expected_ledger(repo_root, axes)
 
         ok, ledger_receipt, errs = verify_ledger(
             Path(raw_dir),

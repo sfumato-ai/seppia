@@ -27,10 +27,55 @@ def _make_minimal_valid_repo(root: Path) -> None:
         "set(_msvc_flags /W4 /we4062)\n"
         "set(_cxx_flags -Wall -Werror=switch)\n"
         "\"-Xcompiler=/utf-8,/we4062\"\n"
+        "seppia_static_library(seppia_cli_args_host src/cli/args.cpp)\n"
         "seppia_add_test(cpu nn_ctx tests/cpu/nn/ctx.cpp seppia_core_host MT)\n"
         "seppia_add_test(cpu nn_ctx_exactness_invariants tests/cpu/nn/ctx_exactness_invariants.cpp seppia_core_host MT)\n"
+        "seppia_add_test(cpu serve_route_contract tests/cpu/serve/route_contract.cpp seppia_serve MT)\n"
+        "seppia_add_test(cpu cli_flag_contract tests/cpu/cli/flag_contract.cpp seppia_cli_args_host MT)\n"
         "seppia_add_test(l0 core_cuda_memory tests/cpu/core/cuda_memory.cpp seppia_core_cuda SANITIZER_LIFECYCLE)\n"
         "seppia_add_test(l0 tier_auto_pin_note tests/cpu/tier/auto_pin_note.cpp seppia_tier_cuda SANITIZER_LIFECYCLE)\n",
+        encoding="utf-8",
+    )
+    (root / "include" / "seppia").mkdir(parents=True, exist_ok=True)
+    (root / "include" / "seppia" / "engine.h").write_text(
+        "struct Options {\n"
+        "    int device_index = 0;\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    (root / "src" / "serve").mkdir(parents=True, exist_ok=True)
+    (root / "src" / "serve" / "routes.h").write_text(
+        "enum class RouteId : uint8_t { livez = 0, admin_drain };\n"
+        "inline constexpr std::array<RouteSpec, 2> k_http_routes{{\n"
+        "    {RouteId::livez, \"/livez\", PathMatch::exact, k_method_get, k_public_only, AuthMode::none, ExecLane::fast, ApiProtocol::chat_completions, 0, true, false, true},\n"
+        "    {RouteId::admin_drain, \"/admin/drain\", PathMatch::exact, k_method_post, k_admin_mode_b, AuthMode::admin_key, ExecLane::async_admin, ApiProtocol::chat_completions, 65536, true, true, true},\n"
+        "}};\n",
+        encoding="utf-8",
+    )
+    (root / "src" / "serve" / "http.cpp").write_text('#include "serve/routes.h"\n', encoding="utf-8")
+    (root / "src" / "serve" / "admin.cpp").write_text(
+        '#include "serve/admin.h"\nbool resolve_lora_path() { return true; }\n', encoding="utf-8"
+    )
+    (root / "src" / "serve" / "auth.h").write_text("inline bool keys_match() { return true; }\n", encoding="utf-8")
+    (root / "src" / "serve" / "openapi.cpp").write_text('#include "serve/routes.h"\n', encoding="utf-8")
+    (root / "src" / "serve" / "reactor.cpp").write_text('#include "serve/routes.h"\n', encoding="utf-8")
+    (root / "src" / "cli").mkdir(parents=True, exist_ok=True)
+    (root / "src" / "cli" / "main.cpp").write_text(
+        'constexpr std::array<std::pair<std::string_view, Command>, 1> k_commands{{{"serve", fn}}};\n',
+        encoding="utf-8",
+    )
+    (root / "src" / "cli" / "args.cpp").write_text(
+        'std::vector<CommandSchema> all_command_schemas() { return {"serve"}; }\n',
+        encoding="utf-8",
+    )
+    (root / "tests" / "cpu" / "serve").mkdir(parents=True, exist_ok=True)
+    (root / "tests" / "cpu" / "serve" / "route_contract.cpp").write_text(
+        'const char* a = "auth_and_listener"; const char* b = "lora_dir_path_jail";\n',
+        encoding="utf-8",
+    )
+    (root / "tests" / "cpu" / "cli").mkdir(parents=True, exist_ok=True)
+    (root / "tests" / "cpu" / "cli" / "flag_contract.cpp").write_text(
+        'const char* f = "device_index"; const char* ci = "cache_isolation";\n',
         encoding="utf-8",
     )
     (root / "src" / "models" / "common").mkdir(parents=True, exist_ok=True)
@@ -98,6 +143,50 @@ class CheckTestMatrixTest(unittest.TestCase):
             (root / "tests" / "l0").mkdir(parents=True, exist_ok=True)
             (root / "tests" / "l0" / "l0_common.h").write_text("// legacy\n", encoding="utf-8")
             self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M8"]), 0)
+
+    def test_static_m3_and_m7_fail_on_raw_route_missing_option_or_unauthed_admin_route(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_minimal_valid_repo(root)
+            self.assertEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M3,M7"]), 0)
+
+            http_cpp = root / "src" / "serve" / "http.cpp"
+            orig_http = http_cpp.read_text(encoding="utf-8")
+            http_cpp.write_text(orig_http + 'if (req.path == "/health") return {};\n', encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M3"]), 0)
+            http_cpp.write_text(orig_http, encoding="utf-8")
+
+            reactor_cpp = root / "src" / "serve" / "reactor.cpp"
+            orig_reactor = reactor_cpp.read_text(encoding="utf-8")
+            reactor_cpp.write_text(orig_reactor + 'if (req_path == "/v1/messages") return;\n', encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M3"]), 0)
+            reactor_cpp.write_text(orig_reactor, encoding="utf-8")
+
+            auth_h = root / "src" / "serve" / "auth.h"
+            orig_auth = auth_h.read_text(encoding="utf-8")
+            auth_h.write_text("inline bool is_admin_route(std::string_view) { return false; }\n", encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M3"]), 0)
+            auth_h.write_text(orig_auth, encoding="utf-8")
+
+            engine_h = root / "include" / "seppia" / "engine.h"
+            orig_eng = engine_h.read_text(encoding="utf-8")
+            engine_h.write_text(
+                "struct Options {\n    int device_index = 0;\n    int unmapped_knob = 1;\n};\n",
+                encoding="utf-8",
+            )
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M3"]), 0)
+            engine_h.write_text(orig_eng, encoding="utf-8")
+
+            routes_h = root / "src" / "serve" / "routes.h"
+            routes_h.write_text(
+                "enum class RouteId : uint8_t { livez = 0, admin_drain };\n"
+                "inline constexpr std::array<RouteSpec, 2> k_http_routes{{\n"
+                "    {RouteId::livez, \"/livez\", PathMatch::exact, k_method_get, k_public_only, AuthMode::none, ExecLane::fast, ApiProtocol::chat_completions, 0, true, false, true},\n"
+                "    {RouteId::admin_drain, \"/admin/drain\", PathMatch::exact, k_method_post, k_admin_mode_b, AuthMode::none, ExecLane::async_admin, ApiProtocol::chat_completions, 65536, true, true, true},\n"
+                "}};\n",
+                encoding="utf-8",
+            )
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M7"]), 0)
 
     def test_verify_ledger_catches_missing_cell_missing_binary_untyped_and_zero_assertions(self) -> None:
         with tempfile.TemporaryDirectory() as td:

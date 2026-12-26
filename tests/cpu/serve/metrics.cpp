@@ -945,11 +945,15 @@ void test_f4e_prometheus_contiguity_escaping_and_auth() {
     SEPPIA_TEST_CHECK(escaped.find("\\\\") != std::string::npos);
     SEPPIA_TEST_CHECK(escaped.find("\\n") != std::string::npos);
 
-    SEPPIA_TEST_CHECK(serve::public_route_needs_key("/models"));
-    SEPPIA_TEST_CHECK(serve::public_route_needs_key("/models/qwen"));
-    SEPPIA_TEST_CHECK(serve::public_route_needs_key("/v1/models"));
-    SEPPIA_TEST_CHECK(!serve::public_route_needs_key("/health"));
-    SEPPIA_TEST_CHECK(!serve::public_route_needs_key("/ready"));
+    auto pub_needs_key = [](std::string_view p) {
+        const serve::RouteMatch rm = serve::match_route(p, false, false);
+        return rm.route != nullptr && serve::route_needs_key(*rm.route);
+    };
+    SEPPIA_TEST_CHECK(pub_needs_key("/models"));
+    SEPPIA_TEST_CHECK(pub_needs_key("/models/qwen"));
+    SEPPIA_TEST_CHECK(pub_needs_key("/v1/models"));
+    SEPPIA_TEST_CHECK(!pub_needs_key("/health"));
+    SEPPIA_TEST_CHECK(!pub_needs_key("/ready"));
 
     SEPPIA_TEST_CHECK(serve::is_loopback_host("127.0.0.1"));
     SEPPIA_TEST_CHECK(serve::is_loopback_host("::1"));

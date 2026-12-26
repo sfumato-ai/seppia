@@ -1089,17 +1089,22 @@ void test_api_key_auth() {
          }) {
         SEPPIA_TEST_EQ(serve::presented_key(tc.xk, tc.auth), std::string(tc.expect));
     }
+    auto pub_needs_key = [](std::string_view p) {
+        const serve::RouteMatch m = serve::match_route(p, false, false);
+        return m.route != nullptr && serve::route_needs_key(*m.route);
+    };
     for (const char* p : {"/v1/models", "/v1/chat/completions", "/v1/stats", "/v1/logs", "/v1/models/qwen4-35b-a3b"}) {
-        SEPPIA_TEST_CHECK(serve::public_route_needs_key(p));
+        SEPPIA_TEST_CHECK(pub_needs_key(p));
     }
     for (const char* p : {"/", "/index.html", "/hud", "/health", "/ready", "/v1", "/v10/models", "/api/v1/models", ""}) {
-        SEPPIA_TEST_CHECK(!serve::public_route_needs_key(p));
+        SEPPIA_TEST_CHECK(!pub_needs_key(p));
     }
-    for (const char* p : {"/admin", "/admin/", "/admin/stats", "/admin/events", "/metrics", "/sleep", "/wake"}) {
-        SEPPIA_TEST_CHECK(serve::is_admin_route(p));
+    for (const char* p : {"/admin", "/admin/events", "/admin/drain", "/admin/limits", "/metrics"}) {
+        SEPPIA_TEST_CHECK(serve::match_route(p, true, true).route != nullptr);
     }
-    SEPPIA_TEST_CHECK(!serve::is_admin_route("/v1/chat/completions"));
-    SEPPIA_TEST_CHECK(!serve::is_admin_route("/hud"));
+    for (const char* p : {"/v1/chat/completions", "/sleep", "/wake", "/admin/stats"}) {
+        SEPPIA_TEST_CHECK(serve::match_route(p, true, true).route == nullptr);
+    }
 
     const text::ChatFormat fmt = make_inkling2_test_format();
     const std::string key = "s3cret-key";

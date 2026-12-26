@@ -37,6 +37,17 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (cmd == "help" && argc > 2) {
+        const std::string_view topic(argv[2]);
+        for (const seppia::cli::CommandSchema& sc : seppia::cli::all_command_schemas()) {
+            if (sc.name == topic) {
+                const std::string txt = sc.parser.help(false);
+                std::fwrite(txt.data(), 1, txt.size(), stdout);
+                return 0;
+            }
+        }
+    }
+
     const bool is_help = cmd.empty() || cmd == "-h" || cmd == "--help" || cmd == "help";
     if (!is_help) std::fprintf(stderr, "seppia: unknown command '%.*s'\n\n", static_cast<int>(cmd.size()), cmd.data());
     std::fprintf(is_help ? stdout : stderr,

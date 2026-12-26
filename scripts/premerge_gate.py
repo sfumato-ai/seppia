@@ -65,6 +65,7 @@ def _ctest_zero_skip(
     repeat: int = 1,
     hide_gpu: bool = False,
     jobs: int | None = None,
+    env_extra: dict[str, str] | None = None,
 ) -> None:
     gate_contract.ctest_zero_skip(
         build_dir,
@@ -73,6 +74,7 @@ def _ctest_zero_skip(
         repeat=repeat,
         hide_gpu=hide_gpu,
         jobs=jobs,
+        env_extra=env_extra,
         cwd=ROOT,
     )
 
@@ -305,7 +307,27 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.filter:
         _maybe_check_isa_isolation(build_dir)
-    _ctest_zero_skip(build_dir, "cpu", args.filter, repeat=1, hide_gpu=True, jobs=args.jobs)
+    ledger_dir: Path | None = None
+    cpu_env: dict[str, str] | None = None
+    if not args.filter:
+        ledger_dir = gate_contract.reset_matrix_ledger_dir(build_dir / ".matrix_ledger")
+        cpu_env = {gate_contract.LEDGER_ENV_VAR: str(ledger_dir)}
+    _ctest_zero_skip(
+        build_dir, "cpu", args.filter, repeat=1, hide_gpu=True, jobs=args.jobs, env_extra=cpu_env
+    )
+    if ledger_dir is not None:
+        _run(
+            [
+                sys.executable,
+                "scripts/check_test_matrix.py",
+                "--verify-ledger",
+                "--strict",
+                "--ledger-dir",
+                str(ledger_dir),
+                "--receipt-out",
+                str(build_dir / ".matrix_receipt.json"),
+            ]
+        )
     _ctest_zero_skip(build_dir, "mt", args.filter, repeat=args.repeat, hide_gpu=True, jobs=args.jobs)
     if not args.filter:
         _run([sys.executable, "scripts/prove_memory_layout.py", "--allow-missing-cbmc"])
