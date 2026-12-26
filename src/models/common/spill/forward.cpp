@@ -4,6 +4,7 @@
 #include "core/check.h"
 #include "core/checked.h"
 #include "core/cuda_check.h"
+#include "core/dma_batch.h"
 #include "core/heap.h"
 #include "core/log.h"
 #include "core/math.h"
@@ -300,11 +301,8 @@ struct SpillMoe::Impl {
         std::vector<int> pe128_tokens;
         std::vector<int> pe128_cursor;
         std::vector<int> restore_slots;
-        std::vector<void*> batch_dst;
-        std::vector<const void*> batch_src;
-        std::vector<std::size_t> batch_len;
-        bool batch_copy_ok = true;
-
+        cuda::DmaBatch dma_batch;
+        std::vector<cuda::DmaCopy> dma_ops;
     };
 
     SpillMoeConfig cfg{};
@@ -863,71 +861,22 @@ struct SpillMoe::Impl {
             }
         }
         if (has_remaining) {
-#if CUDART_VERSION >= 12080
-            bool used_batch = false;
-            if (prefill.batch_copy_ok) {
-                prefill.batch_dst.clear();
-                prefill.batch_src.clear();
-                prefill.batch_len.clear();
-                for (std::size_t p = 0; p < k_spill_planes; ++p) {
-                    if (plane_copied[p]) continue;
-                    const std::size_t stride = lr.desc.plane_strides[p];
-                    auto* dst_p = static_cast<std::byte*>(prefill.plane_bufs[bank][p].data());
-                    const auto* src_p =
-                        static_cast<const std::byte*>(expert_plane_ptr(lr.desc.host_experts, p));
-                    for_each_contiguous_run(slice, [&](const ContiguousRun& run) {
-                        prefill.batch_dst.push_back(dst_p + run.dst_offset * stride);
-                        prefill.batch_src.push_back(src_p + run.src_offset * stride);
-                        prefill.batch_len.push_back(run.count * stride);
+            prefill.dma_ops.clear();
+            for (std::size_t p = 0; p < k_spill_planes; ++p) {
+                if (plane_copied[p]) continue;
+                const std::size_t stride = lr.desc.plane_strides[p];
+                auto* dst_p = static_cast<std::byte*>(prefill.plane_bufs[bank][p].data());
+                const auto* src_p =
+                    static_cast<const std::byte*>(expert_plane_ptr(lr.desc.host_experts, p));
+                for_each_contiguous_run(slice, [&](const ContiguousRun& run) {
+                    prefill.dma_ops.push_back(cuda::DmaCopy{
+                        dst_p + run.dst_offset * stride,
+                        src_p + run.src_offset * stride,
+                        run.count * stride,
                     });
-                }
-                if (!prefill.batch_dst.empty()) {
-                    cudaMemcpyAttributes attr{};
-                    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-                    attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
-                    std::size_t attr_idx = 0;
-#if CUDART_VERSION >= 13000
-                    const cudaError_t berr = cudaMemcpyBatchAsync(
-                        prefill.batch_dst.data(), prefill.batch_src.data(),
-                        prefill.batch_len.data(), prefill.batch_dst.size(), &attr, &attr_idx, 1u,
-                        copy_stream.get());
-#else
-                    std::size_t fail_idx = 0;
-                    const cudaError_t berr = cudaMemcpyBatchAsync(
-                        prefill.batch_dst.data(), prefill.batch_src.data(),
-                        prefill.batch_len.data(), prefill.batch_dst.size(), &attr, &attr_idx, 1u,
-                        &fail_idx, copy_stream.get());
-#endif
-                    if (berr == cudaSuccess) {
-                        used_batch = true;
-                    } else {
-                        (void)cudaGetLastError();
-                        prefill.batch_copy_ok = false;
-                        perf::state().note(
-                            "spill_batch_copy_fallback",
-                            "cudaMemcpyBatchAsync rejected; falling back to per-run H2D");
-                    }
-                } else {
-                    used_batch = true;
-                }
+                });
             }
-            if (!used_batch)
-#endif
-            {
-                for (std::size_t p = 0; p < k_spill_planes; ++p) {
-                    if (plane_copied[p]) continue;
-                    const std::size_t stride = lr.desc.plane_strides[p];
-                    auto* dst_p = static_cast<std::byte*>(prefill.plane_bufs[bank][p].data());
-                    const auto* src_p =
-                        static_cast<const std::byte*>(expert_plane_ptr(lr.desc.host_experts, p));
-                    for_each_contiguous_run(slice, [&](const ContiguousRun& run) {
-                        CUDA_CHECK(cudaMemcpyAsync(dst_p + run.dst_offset * stride,
-                                                   src_p + run.src_offset * stride,
-                                                   run.count * stride, cudaMemcpyHostToDevice,
-                                                   copy_stream.get()));
-                    });
-                }
-            }
+            prefill.dma_batch.copy_async(prefill.dma_ops, copy_stream.get());
         }
         prefill.ready_ev[bank].record(copy_stream.get());
         prefill.bank_layer[bank] = layer_idx;

@@ -115,6 +115,10 @@ void DmaBatch::copy_async(std::span<const DmaCopy> ops, Stream stream) {
         const DmaResolvedWave wave = build_dma_wave(ops, offset, needs_alias, k_cuda_alias_ops);
         offset = wave.next_offset;
         if (wave.count == 0) break;
+        if (needs_alias && (wave.saw_pageable_src || wave.saw_pageable_dst)) {
+            copy_per_op_async(ops.subspan(wave_start, offset - wave_start), stream);
+            continue;
+        }
         cudaError_t err =
             force_fail_ ? cudaErrorNotSupported
                         : cudaMemcpyBatchAsync(wave.dsts.data(), wave.srcs.data(),

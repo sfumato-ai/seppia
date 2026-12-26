@@ -61,6 +61,7 @@ RAW_SM_DISPATCH_ALLOWED_FILES = {
     "src/kernels/blas/blas.cpp",
 }
 RAW_HOST_PIN_ALLOWED_FILES = {"src/core/memory.cpp"}
+RAW_MEMCPY_BATCH_ALLOWED_FILES = {"src/core/dma_batch.cpp"}
 RAW_MEM_GET_INFO_ALLOWED_FILES = {"src/gpu/device.cpp"}
 RAW_MEM_GET_INFO_ALLOWED_PREFIXES = ("src/core/",)
 RAW_DEVICE_VRAM_INFO_DIRS = ("src/models/", "src/nn/", "src/tier/", "src/engine/", "src/lora/", "src/edit/")
@@ -193,6 +194,7 @@ CUDA_SIG_SKIP = frozenset(
     }
 )
 RAW_HOST_PIN_RE = re.compile(r"\b(cudaHostAlloc|cudaMallocHost)\s*\(")
+RAW_MEMCPY_BATCH_RE = re.compile(r"\bcudaMemcpyBatchAsync\s*\(")
 RAW_MEM_GET_INFO_RE = re.compile(r"\b(cudaMemGetInfo|cuMemGetInfo)\s*\(")
 RAW_DEVICE_VRAM_INFO_RE = re.compile(r"\b((?:try_)?device_vram_info|cudaMemGetInfo|cuMemGetInfo)\s*\(")
 RAW_RAM_AVAIL_RE = re.compile(r"\bos::(ram_available_bytes|host_capacity)\s*\(")
@@ -2408,6 +2410,15 @@ def scan_file(
             out.append(Finding(rel, ln, "device-sync", "cudaDeviceSynchronize() stalls all GPU streams"))
         if rel not in RAW_HOST_PIN_ALLOWED_FILES and (m := RAW_HOST_PIN_RE.search(code)):
             out.append(Finding(rel, ln, "raw-host-pin", f"{m.group(1)}() bypasses cuda::PinnedHost/MappedHost budget/headroom"))
+        if rel not in RAW_MEMCPY_BATCH_ALLOWED_FILES and RAW_MEMCPY_BATCH_RE.search(code):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "raw-memcpy-batch",
+                    "cudaMemcpyBatchAsync() bypasses cuda::DmaBatch WDDM host-alias resolution",
+                )
+            )
         if (
             rel not in RAW_MEM_GET_INFO_ALLOWED_FILES
             and not rel.startswith(RAW_MEM_GET_INFO_ALLOWED_PREFIXES)

@@ -1735,6 +1735,41 @@ def test_s12_zero_floor_vram_query_and_nn_static_gpu_buffer() -> None:
         assert [h.line for h in nn_hits] == [2, 4], nn_hits
 
 
+def test_raw_memcpy_batch() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_memcpy_batch_") as td:
+        root = Path(td)
+        bad_spill = write_case(
+            root,
+            "src/models/common/spill/forward.cpp",
+            "\n".join(
+                [
+                    "cudaMemcpyBatchAsync(dsts, srcs, lens, n, &attr, &idx, 1u, stream);",
+                    "// cudaMemcpyBatchAsync(dsts, srcs, lens, n, &attr, &idx, 1u, stream);",
+                    'log::info("cudaMemcpyBatchAsync");',
+                ]
+            )
+            + "\n",
+        )
+        spill_hits = [f for f in perf_lint.scan_file(bad_spill, root=root) if f.rule == "raw-memcpy-batch"]
+        assert [h.line for h in spill_hits] == [1], spill_hits
+
+        bad_hdr = write_case(
+            root,
+            "include/seppia/raw_dma.h",
+            "inline void f() { cudaMemcpyBatchAsync(a, b, c, 1, &attr, &idx, 1u, s); }\n",
+        )
+        hdr_hits = [f for f in perf_lint.scan_file(bad_hdr, root=root) if f.rule == "raw-memcpy-batch"]
+        assert [h.line for h in hdr_hits] == [1], hdr_hits
+
+        ok_core = write_case(
+            root,
+            "src/core/dma_batch.cpp",
+            "cudaError_t err = cudaMemcpyBatchAsync(d, s, n, c, &a, &i, 1, st);\n",
+        )
+        core_hits = [f for f in perf_lint.scan_file(ok_core, root=root) if f.rule == "raw-memcpy-batch"]
+        assert not core_hits, core_hits
+
+
 def test_empty_tree_fails_closed() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_empty_") as td:
         findings, counts = perf_lint.scan_tree(Path(td))
@@ -1782,9 +1817,10 @@ def main() -> int:
     test_s10_verify_inside_exhausted_catch()
     test_s11_zero_shortfall_collapse()
     test_s12_zero_floor_vram_query_and_nn_static_gpu_buffer()
+    test_raw_memcpy_batch()
     test_empty_tree_fails_closed()
     test_live_repo_clean()
-    print("PASS test_perf_lint (35/35)")
+    print("PASS test_perf_lint (36/36)")
     return 0
 
 

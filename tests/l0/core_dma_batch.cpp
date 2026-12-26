@@ -353,6 +353,17 @@ void test_dma_batch_and_pinned_freshness() {
             SEPPIA_TEST_CHECK(std::memcmp(d2h_pinned->data() + k_interior_off,
                                           moved_assign.data() + k_interior_off,
                                           2 * k_chunk) == 0);
+
+            std::vector<uint8_t> pageable_src(k_chunk, 0x5Cu);
+            std::vector<uint8_t> pageable_dst(k_chunk, 0x00u);
+            d_dst.zero_async(ctx.stream.get());
+            const cuda::DmaCopy pageable_h2d{d_dst.data(), pageable_src.data(), k_chunk};
+            const cuda::DmaCopy pageable_d2h{pageable_dst.data(), d_dst.data(), k_chunk};
+            alias_batch.copy_async(std::span(&pageable_h2d, 1), ctx.stream.get());
+            alias_batch.copy_async(std::span(&pageable_d2h, 1), ctx.stream.get());
+            ctx.sync();
+            SEPPIA_TEST_CHECK(pageable_dst == pageable_src);
+            SEPPIA_TEST_CHECK(!alias_batch.is_batch_disabled());
         }
 
         {

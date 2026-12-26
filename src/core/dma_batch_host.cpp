@@ -70,10 +70,12 @@ DmaResolvedWave build_dma_wave(std::span<const DmaCopy> ops, std::size_t start_o
     while (offset < ops.size() && wave.count < DmaBatch::k_max_wave_ops) {
         const DmaCopy& op = ops[offset++];
         if (op.bytes == 0) continue;
+        bool dst_pageable = false;
         bool src_pageable = false;
-        wave.dsts[wave.count] = resolve_dma_operand(op.dst, needs_alias, alias_ops, nullptr);
+        wave.dsts[wave.count] = resolve_dma_operand(op.dst, needs_alias, alias_ops, &dst_pageable);
         wave.srcs[wave.count] = resolve_dma_operand(op.src, needs_alias, alias_ops, &src_pageable);
         wave.sizes[wave.count] = op.bytes;
+        wave.saw_pageable_dst = wave.saw_pageable_dst || dst_pageable;
         wave.saw_pageable_src = wave.saw_pageable_src || src_pageable;
         ++wave.count;
     }

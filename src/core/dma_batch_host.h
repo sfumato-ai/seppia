@@ -38,6 +38,7 @@ struct DmaResolvedWave {
     std::size_t count = 0;
     std::size_t next_offset = 0;
     bool saw_pageable_src = false;
+    bool saw_pageable_dst = false;
 };
 
 class DmaDeviceAliasCache {

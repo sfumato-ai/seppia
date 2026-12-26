@@ -110,7 +110,14 @@ void test_base_interior_pageable_and_mixed_batch() {
     SEPPIA_TEST_EQ(pageable_wave.dsts[0], static_cast<void*>(device_buf.data()));
     SEPPIA_TEST_EQ(pageable_wave.srcs[0], static_cast<const void*>(pageable_buf.data()));
     SEPPIA_TEST_CHECK(pageable_wave.saw_pageable_src);
+    SEPPIA_TEST_CHECK(!pageable_wave.saw_pageable_dst);
     SEPPIA_TEST_EQ(test::perf_note_count("pageable_h2d"), std::size_t{1});
+
+    const DmaCopy pageable_dst_op{pageable_buf.data(), device_buf.data(), 512};
+    const DmaResolvedWave pageable_dst_wave =
+        build_dma_wave(std::span<const DmaCopy>(&pageable_dst_op, 1), 0, needs_alias, ops);
+    SEPPIA_TEST_CHECK(!pageable_dst_wave.saw_pageable_src);
+    SEPPIA_TEST_CHECK(pageable_dst_wave.saw_pageable_dst);
 
     perf::state().reset();
     std::vector<DmaCopy> mixed(64);
