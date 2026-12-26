@@ -11,16 +11,22 @@ import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+import gate_contract  # noqa: E402
+
+ROOT = gate_contract.ROOT
 
 
-def read_project_version() -> str:
-    cmake_text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+def read_project_version(repo_root: Path | None = None) -> str:
+    root = repo_root or ROOT
+    cmake_text = (root / "CMakeLists.txt").read_text(encoding="utf-8")
     m_cmake = re.search(r"project\s*\(\s*seppia\b[^)]*\bVERSION\s+([0-9]+\.[0-9]+\.[0-9]+)", cmake_text)
     if not m_cmake:
         raise RuntimeError("CMakeLists.txt missing project(seppia VERSION X.Y.Z ...)")
     ver = m_cmake.group(1)
-    types_text = (ROOT / "include" / "seppia" / "types.h").read_text(encoding="utf-8")
+    types_text = (root / "include" / "seppia" / "types.h").read_text(encoding="utf-8")
     m_hdr = re.search(r'k_version\s*=\s*"([^"]+)"', types_text)
     if not m_hdr or m_hdr.group(1) != ver:
         raise RuntimeError(
@@ -29,7 +35,8 @@ def read_project_version() -> str:
     return ver
 
 
-def consumer_cmake(version: str) -> str:
+def consumer_cmake(version: str, *, include_nominmax_tu: bool = True) -> str:
+    sources = "main.cpp nominmax_abi.cpp" if include_nominmax_tu else "main.cpp"
     return f"""\
 cmake_minimum_required(VERSION 3.28)
 project(seppia_sdk_consumer LANGUAGES CXX)
@@ -39,25 +46,27 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Seppia {version} EXACT REQUIRED)
 
-add_executable(consumer main.cpp)
+add_executable(consumer {sources})
 target_link_libraries(consumer PRIVATE seppia::sdk)
 if(MSVC)
-  target_compile_options(consumer PRIVATE /W4 /WX /utf-8 /Zc:__cplusplus)
+  target_compile_options(consumer PRIVATE /W4 /WX /utf-8 /Zc:__cplusplus /we4062)
 else()
-  target_compile_options(consumer PRIVATE -Wall -Wextra -Werror)
+  target_compile_options(consumer PRIVATE -Wall -Wextra -Werror -Werror=switch)
 endif()
 """
 
 
-def build_consumer_cpp(headers: list[str]) -> str:
+def build_consumer_cpp(headers: list[str], *, call_nominmax_check: bool = True) -> str:
     includes = "\n".join(f'#include "seppia/{h}"' for h in headers)
+    nominmax_decl = "int verify_nominmax_abi();\n" if call_nominmax_check else ""
+    nominmax_call = "    if (const int rc = verify_nominmax_abi(); rc != 0) return rc;\n" if call_nominmax_check else ""
     return f"""\
 {includes}
 
 #include <cstdio>
 
-int main() {{
-    using namespace seppia::gpu;
+{nominmax_decl}int main() {{
+{nominmax_call}    using namespace seppia::gpu;
     Snapshot snapshot{{}};
     Limit card{{}};
     card.resource = {{ResourceKind::device, 3}};
@@ -91,6 +100,103 @@ int main() {{
 """
 
 
+def build_nominmax_cpp(headers: list[str]) -> str:
+    includes = "\n".join(f'#include "seppia/{h}"' for h in headers)
+    return f"""\
+#if defined(_WIN32)
+#ifdef NOMINMAX
+#undef NOMINMAX
+#endif
+#include <windows.h>
+#if !defined(min) || !defined(max)
+#error "Expected <windows.h> without NOMINMAX to define min/max macros"
+#endif
+#else
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
+#define min(a, b) (((a) < (b)) ? (a) : (b))
+#define max(a, b) (((a) > (b)) ? (a) : (b))
+#endif
+
+{includes}
+
+#undef min
+#undef max
+
+int verify_nominmax_abi() {{
+    seppia::image::GridSpec spec{{}};
+    spec.tile_px = 28;
+    spec.max_tokens = 16;
+    spec.resize_policy = seppia::image::ResizePolicy::smart_resize_deferred;
+    const auto wide = spec.dims(280, 1120);
+    const auto tall = spec.dims(1120, 280);
+    if (wide.rows <= 0 || wide.cols <= 0 || static_cast<int64_t>(wide.rows) * wide.cols > 16) return 11;
+    if (tall.rows <= 0 || tall.cols <= 0 || static_cast<int64_t>(tall.rows) * tall.cols > 16) return 12;
+    if (seppia::gpu::has_sm120a_image(89)) return 13;
+    const seppia::HostMemInfo mem{{std::size_t{{32}} << 30, std::size_t{{20}} << 30, std::size_t{{16}} << 30}};
+    if (mem.effective_available_bytes() != (std::size_t{{16}} << 30)) return 14;
+    const std::size_t budget = seppia::vram::probe_host_budget(
+        mem, std::size_t{{1}} << 30, std::size_t{{12}} << 30, std::size_t{{1}} << 30,
+        false, true, true, false, std::size_t{{8}} << 30);
+    if (budget == 0 || budget > (std::size_t{{8}} << 30)) return 15;
+    return 0;
+}}
+"""
+
+
+def find_installed_config(install_prefix: Path) -> Path | None:
+    for libdir in ("lib", "lib64"):
+        cand = install_prefix / libdir / "cmake" / "Seppia" / "SeppiaConfig.cmake"
+        if cand.is_file():
+            return cand
+    found = sorted(install_prefix.rglob("SeppiaConfig.cmake"))
+    return found[0] if found else None
+
+
+def check_windows_mt_rejection(work_root: Path, install_prefix: Path, consumer_src: Path) -> None:
+    mt_bld = work_root / "consumer_mt_reject_bld"
+    if mt_bld.exists():
+        shutil.rmtree(mt_bld)
+    res = subprocess.run(
+        [
+            "cmake",
+            "-S",
+            str(consumer_src),
+            "-B",
+            str(mt_bld),
+            f"-DCMAKE_PREFIX_PATH={install_prefix}",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    log = res.stdout + res.stderr
+    if res.returncode == 0 or "LNK2038" not in log:
+        raise RuntimeError(
+            f"expected SeppiaConfig.cmake to reject /MT (MultiThreaded) consumer with LNK2038 diagnostic, got rc={res.returncode}: {log}"
+        )
+
+
 def check_crossed_sdk(root: Path, previous_build: Path, current: Path) -> None:
     previous = root / "previous"
     subprocess.run(["cmake", "--install", str(previous_build), "--config", "Release",
@@ -104,7 +210,7 @@ def check_crossed_sdk(root: Path, previous_build: Path, current: Path) -> None:
             '#include "seppia/memory_plan.h"\nusing namespace seppia::gpu;\n'
             f"int main() {{ return {call}; }}\n", encoding="utf-8")
         (source / "CMakeLists.txt").write_text(
-            consumer_cmake(read_project_version()).replace(
+            consumer_cmake(read_project_version(), include_nominmax_tu=False).replace(
                 f"Seppia {read_project_version()} EXACT REQUIRED", "Seppia REQUIRED"
             ) +
             f'target_include_directories(consumer BEFORE PRIVATE "{headers.as_posix()}/include")\n',
@@ -181,9 +287,28 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
 
+        hdr_errors = gate_contract.scan_public_headers(inc_dir)
+        if hdr_errors:
+            print("error: installed public SDK header ABI violations:", file=sys.stderr)
+            for err in hdr_errors:
+                print(f"  - {err}", file=sys.stderr)
+            return 1
+
+        cfg_path = find_installed_config(install_prefix)
+        if cfg_path is None:
+            print(f"error: installed SeppiaConfig.cmake not found under {install_prefix}", file=sys.stderr)
+            return 1
+        cfg_errors = gate_contract.verify_sdk_config_crt_guard(cfg_path)
+        if cfg_errors:
+            print("error: installed SeppiaConfig.cmake CRT guard violations:", file=sys.stderr)
+            for err in cfg_errors:
+                print(f"  - {err}", file=sys.stderr)
+            return 1
+
         sdk_version = read_project_version()
         (consumer_src / "CMakeLists.txt").write_text(consumer_cmake(sdk_version), encoding="utf-8")
         (consumer_src / "main.cpp").write_text(build_consumer_cpp(installed_headers), encoding="utf-8")
+        (consumer_src / "nominmax_abi.cpp").write_text(build_nominmax_cpp(installed_headers), encoding="utf-8")
 
         subprocess.run(
             [
@@ -205,9 +330,13 @@ def main(argv: list[str] | None = None) -> int:
         if not exe.is_file():
             exe = consumer_bld / "Release" / ("consumer.exe" if sys.platform == "win32" else "consumer")
         proc = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+
+        if sys.platform == "win32":
+            check_windows_mt_rejection(work_root, install_prefix, consumer_src)
+
         if args.previous_build:
             check_crossed_sdk(work_root, args.previous_build.resolve(), install_prefix)
-        print(f"SDK INSTALL CHECK OK ({len(installed_headers)} headers): {proc.stdout.strip()}")
+        print(f"SDK INSTALL CHECK OK ({len(installed_headers)} headers, nominmax+crt_guard): {proc.stdout.strip()}")
         return 0
     finally:
         if tmp_ctx is not None and not args.keep:

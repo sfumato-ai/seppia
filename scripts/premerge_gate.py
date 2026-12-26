@@ -146,6 +146,7 @@ def step_lint(base: str | None = None) -> None:
         "scripts/test_check_isa_isolation.py",
         "scripts/test_check_dead_kernels.py",
         "scripts/test_check_cuda_sanitizers.py",
+        "scripts/test_check_sdk_install.py",
         "scripts/test_allocation_trace.py",
         "scripts/test_check_nsys_budget.py",
         "scripts/test_check_serve_identity.py",

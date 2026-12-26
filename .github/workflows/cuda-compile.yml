@@ -266,3 +266,110 @@ jobs:
         run: |
           set -euo pipefail
           python scripts/premerge_gate.py --step ctest-cpu --build build
+
+  windows-cu134:
+    name: Windows MSVC 2022 + CUDA 13.4 (${{ matrix.label }})
+    runs-on: windows-2022
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: "sm_89 SDK (/MD) + tests"
+            archs: "89"
+            static_crt: "OFF"
+            build_tests: "ON"
+            build_targets: ""
+          - label: "sm_120 CLI (/MT) + 120a probe"
+            archs: "120"
+            static_crt: "ON"
+            build_tests: "ON"
+            build_targets: "seppia test_nvfp4_mma_probe_120a"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Windows fast build environment
+        uses: ./.github/actions/setup-windows-fast
+        with:
+          include-cuda: "true"
+
+      - name: Install Windows CUDA 13.4 Toolkit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installer = "$env:RUNNER_TEMP\cuda_cu134_windows_network.exe"
+          curl.exe -fsSL "https://developer.download.nvidia.com/compute/cuda/13.4.3/network_installers/cuda_13.4.3_windows_x86_64_network.exe" -o $installer
+          $p = Start-Process -FilePath $installer -ArgumentList "-s nvcc_13.4 crt_13.4 nvvm_13.4 cudart_13.4 cublas_13.4 cublas_dev_13.4" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA 13.4 installer failed with exit code $($p.ExitCode)" }
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
+          if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) { throw "nvcc.exe not found at $cudaPath\bin\nvcc.exe" }
+          & "$cudaPath\bin\nvcc.exe" --version
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_PATH_V13_4=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDACXX=$cudaPath\bin\nvcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "$cudaPath\bin\x64" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Setup sccache (Cloudflare R2)
+        uses: ./.github/actions/setup-sccache-r2
+        with:
+          prefix: cuda-win-cu134
+          fallback-size: "4G"
+          bucket: ${{ secrets.R2_BUCKET }}
+          endpoint: ${{ secrets.R2_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+
+      - name: Setup MSVC 2022 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure and build (MSVC + CUDA 13.4 + ${{ matrix.archs }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          sccache --zero-stats || true
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=cl \
+            -DCMAKE_CXX_COMPILER=cl \
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}" \
+            -DSEPPIA_STATIC_CRT=${{ matrix.static_crt }} \
+            -DSEPPIA_WARNINGS_AS_ERRORS=ON \
+            -DSEPPIA_BUILD_TESTS=${{ matrix.build_tests }} \
+            -DSEPPIA_BUILD_CLI=ON
+          if [[ -n "${{ matrix.build_targets }}" ]]; then
+            cmake --build build --target ${{ matrix.build_targets }} --parallel
+          else
+            cmake --build build --parallel
+          fi
+
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
+
+      - name: Run CUDA-built CPU tests & SDK install check (Windows cu134 sm_89 /MD)
+        if: ${{ matrix.static_crt == 'OFF' && matrix.build_tests == 'ON' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/premerge_gate.py --step ctest-cpu --build build
+          python scripts/check_sdk_install.py --build build
+
+      - name: Verify /MT CLI build blocks COMPONENT sdk install
+        if: ${{ matrix.static_crt == 'ON' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if cmake --install build --component sdk --prefix stage_sdk_reject; then
+            echo "ERROR: COMPONENT sdk install unexpectedly succeeded on SEPPIA_STATIC_CRT=ON build" >&2
+            exit 1
+          fi

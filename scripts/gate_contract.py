@@ -281,3 +281,101 @@ def write_ledger_record(ledger_dir: Path, test_name: str, record: dict) -> Path:
     with out_path.open("a", encoding="utf-8") as fh:
         fh.write(line)
     return out_path
+
+
+_CPP_COMMENT_OR_STR_RE = re.compile(
+    r'("(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*[\s\S]*?\*/)'
+)
+_UNPAREN_MINMAX_RE = re.compile(r"\b(?:min|max)\s*\(")
+_CUDA_HEADER_INC_RE = re.compile(r'^\s*#\s*include\s*[<"]cuda', re.IGNORECASE)
+_CUDA_ODR_MACRO_RE = re.compile(r"\b(?:SEPPIA_HAS_SM120\w*|CUDART_VERSION)\b")
+_CUDA_PP_GUARD_RE = re.compile(r"^\s*#\s*(?:if|ifdef|ifndef|elif)\b.*\bSEPPIA_HAS_CUDA(?:_RUNTIME)?\b")
+_TYPE_DECL_RE = re.compile(r"\b(?:struct|class|union)\b")
+
+
+def _strip_comments_and_strings(text: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if tok.startswith("//"):
+            return ""
+        if tok.startswith("/*"):
+            return "\n" * tok.count("\n")
+        return '""' if tok.startswith('"') else "''"
+
+    return _CPP_COMMENT_OR_STR_RE.sub(_repl, text)
+
+
+def scan_public_headers(include_dir: Path) -> list[str]:
+    """Audit public SDK headers (include/seppia/*.h) for Windows/CUDA ABI & ODR traps."""
+    if not include_dir.is_dir():
+        return [f"public header directory missing: {include_dir}"]
+    headers = sorted(include_dir.glob("*.h"))
+    if not headers:
+        return [f"no public headers found in {include_dir}"]
+
+    errors: list[str] = []
+    for hdr in headers:
+        raw = hdr.read_text(encoding="utf-8", errors="replace")
+        clean = _strip_comments_and_strings(raw)
+        brace_stack: list[str] = []
+        pending_scope: str | None = None
+
+        for ln, line in enumerate(clean.splitlines(), 1):
+            raw_line = raw.splitlines()[ln - 1]
+            if _CUDA_HEADER_INC_RE.search(raw_line):
+                errors.append(f"{hdr.name}:{ln}: public SDK header must not include CUDA headers")
+            if _CUDA_ODR_MACRO_RE.search(line):
+                errors.append(
+                    f"{hdr.name}:{ln}: CUDA build-macro ({_CUDA_ODR_MACRO_RE.search(line).group(0)}) "
+                    "in public SDK header causes ODR skew"
+                )
+            if _UNPAREN_MINMAX_RE.search(line):
+                errors.append(
+                    f"{hdr.name}:{ln}: unparenthesized min/max call breaks <windows.h> without NOMINMAX; "
+                    "use (std::min)/(std::max)"
+                )
+            if _CUDA_PP_GUARD_RE.search(line):
+                if "type" in brace_stack:
+                    errors.append(
+                        f"{hdr.name}:{ln}: SEPPIA_HAS_CUDA guard inside struct/class body; "
+                        "allowed strictly on free functions"
+                    )
+                continue
+            if line.lstrip().startswith("#"):
+                continue
+
+            scrubbed = re.sub(r"\benum\s+(?:class|struct)\b", "enum", line)
+            scrubbed = re.sub(r"\btemplate\s*<[^>]*>", "", scrubbed)
+            if re.search(r"\bnamespace\b", scrubbed):
+                pending_scope = "namespace"
+            elif _TYPE_DECL_RE.search(scrubbed):
+                pending_scope = "type"
+
+            for ch in scrubbed:
+                if ch == "{":
+                    brace_stack.append(pending_scope or "other")
+                    pending_scope = None
+                elif ch == "}":
+                    if brace_stack:
+                        brace_stack.pop()
+                    pending_scope = None
+                elif ch == ";":
+                    pending_scope = None
+
+    return errors
+
+
+def verify_sdk_config_crt_guard(config_path: Path) -> list[str]:
+    if not config_path.is_file():
+        return [f"SeppiaConfig missing: {config_path}"]
+    text = config_path.read_text(encoding="utf-8", errors="replace")
+    errors: list[str] = []
+    if 'SEPPIA_SDK_MSVC_CRT "MD"' not in text:
+        errors.append(f"{config_path.name}: missing SEPPIA_SDK_MSVC_CRT \"MD\" declaration")
+    if "CMAKE_MSVC_RUNTIME_LIBRARY" not in text:
+        errors.append(f"{config_path.name}: missing CMAKE_MSVC_RUNTIME_LIBRARY CRT guard")
+    if "LNK2038" not in text:
+        errors.append(f"{config_path.name}: missing LNK2038 CRT mismatch diagnostic")
+    if re.search(r'set\s*\(\s*SEPPIA_STATIC_CRT\s+"?(?:ON|1|TRUE)"?\s*\)', text, re.IGNORECASE):
+        errors.append(f"{config_path.name}: SDK packaged with SEPPIA_STATIC_CRT=ON (/MT)")
+    return errors
