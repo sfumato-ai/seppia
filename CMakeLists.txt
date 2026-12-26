@@ -1277,7 +1277,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu engine_loop tests/cpu/engine/loop.cpp seppia_engine_host MT RUN_SERIAL)
   seppia_add_test(cpu seppia_vopr tests/cpu/engine/seppia_vopr.cpp
                   seppia_contract_runtime seppia_engine_host seppia_tier_host seppia_gpu_host
-                  seppia_lora_host seppia_models_common_host)
+                  seppia_lora_host seppia_models_common_host MT)
   target_compile_definitions(test_seppia_vopr PRIVATE SEPPIA_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
   seppia_add_test(cpu seppia_vopr_mt tests/cpu/engine/seppia_vopr_mt.cpp
                   seppia_contract_runtime seppia_serve seppia_engine_host seppia_tier_host
