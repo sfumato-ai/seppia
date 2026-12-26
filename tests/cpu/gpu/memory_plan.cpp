@@ -4571,6 +4571,56 @@ void test_issue557_24g_qwen4_minimal_elastic_and_ple_ram() {
     SEPPIA_TEST_CHECK(plan20.selected.capacity.min_cached_slots >= 180);
 }
 
+void test_auto_expand_pairs_neural_slots_with_max_slots() {
+    gpu::MemoryPlan dummy_plan{};
+    dummy_plan.fitted_ctx_tokens = 32768;
+    dummy_plan.kv_reserved_pages = 2048;
+    dummy_plan.kv_initial_mapped_pages = 64;
+
+    const auto make_limits = [](int max_neural) {
+        return gpu::PoolLimits{
+            .max_slots = 32,
+            .recommended_max_slots = 32,
+            .target_active_slots = 2,
+            .checkpoint_slots = 4,
+            .target_checkpoint_slots = 1,
+            .max_spec_verify_rows = 128,
+            .max_neural_slots = max_neural,
+            .max_suffix_slots = 32,
+            .auto_expand_slots = true,
+            .use_multi_slot_spec = true,
+        };
+    };
+
+    const auto budget_accepts = [](std::size_t budget_mib) {
+        return [budget_mib](const gpu::PoolConfig& pool) {
+            const std::size_t slot_mib = static_cast<std::size_t>(pool.max_slots) * 50;
+            const std::size_t neural_mib =
+                static_cast<std::size_t>(std::max(0, pool.neural_slots - 1)) * 50;
+            const std::size_t ckpt_mib = static_cast<std::size_t>(pool.checkpoint_slots) * 50;
+            return slot_mib + neural_mib + ckpt_mib <= budget_mib;
+        };
+    };
+
+    const gpu::PoolConfig paired =
+        gpu::select_pool(make_limits(64), dummy_plan, 2048, budget_accepts(1050), false);
+    SEPPIA_TEST_EQ(paired.neural_slots, 10);
+    SEPPIA_TEST_EQ(paired.max_slots, 11);
+    SEPPIA_TEST_EQ(paired.suffix_slots, 11);
+    SEPPIA_TEST_EQ(paired.checkpoint_slots, 1);
+
+    const gpu::PoolConfig capped_neural =
+        gpu::select_pool(make_limits(6), dummy_plan, 2048, budget_accepts(4096), false);
+    SEPPIA_TEST_EQ(capped_neural.neural_slots, 6);
+    SEPPIA_TEST_EQ(capped_neural.max_slots, 32);
+    SEPPIA_TEST_EQ(capped_neural.suffix_slots, 32);
+
+    const gpu::PoolConfig tight_unpaired =
+        gpu::select_pool(make_limits(64), dummy_plan, 2048, budget_accepts(250), false);
+    SEPPIA_TEST_EQ(tight_unpaired.neural_slots, 2);
+    SEPPIA_TEST_EQ(tight_unpaired.max_slots, 3);
+}
+
 }  // namespace
 
 int main() {
@@ -4613,5 +4663,6 @@ int main() {
         test_m2_per_format_kv_footprint_and_pruned_graphs();
         test_issue557_24g_qwen4_minimal_elastic_and_ple_ram();
         test_kv_pool_tokens_and_floor_override();
+        test_auto_expand_pairs_neural_slots_with_max_slots();
     });
 }

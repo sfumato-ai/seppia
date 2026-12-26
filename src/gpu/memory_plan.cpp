@@ -808,7 +808,21 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
                                            ? std::min(target_slots, max_neural_slots)
                                            : 0;
         if (draft_paired_slots > pool.max_slots) {
-            maximize(&PoolConfig::max_slots, draft_paired_slots);
+            const auto build_paired = [&](int count) {
+                PoolConfig next = pool;
+                next.max_slots = count;
+                next.neural_slots = std::max(next.neural_slots, count);
+                if (max_suffix_slots > 0) {
+                    next.suffix_slots =
+                        std::max(next.suffix_slots, std::min(max_suffix_slots, count));
+                }
+                return next;
+            };
+            const Interval span{pool.max_slots + 1, draft_paired_slots, true};
+            const auto best = largest_fitting({&span, 1}, [&](int count) {
+                return accepts(build_paired(count));
+            });
+            if (best) pool = build_paired(*best);
             fit_draft_slots();
         }
         maximize(&PoolConfig::max_slots, target_slots);
