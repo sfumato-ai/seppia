@@ -364,6 +364,11 @@ class Drafter {
     virtual std::vector<ConstDeviceSpan> checkpoint_read_spans() const = 0;
     virtual std::vector<DeviceSpan> checkpoint_write_spans() = 0;
     virtual std::span<const int32_t> context_tokens() const noexcept = 0;
+    // Host-visible metadata for the live active state; overrides must not enqueue device work.
+    virtual std::vector<int32_t> checkpoint_metadata() const {
+        const auto meta = context_tokens();
+        return {meta.begin(), meta.end()};
+    }
     virtual bool can_adopt_checkpoint(std::span<const int32_t> ctx_tokens) const noexcept {
         (void)ctx_tokens;
         return true;

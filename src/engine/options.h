@@ -68,6 +68,8 @@ ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
                                 const ModelConfig& model = {});
 weights::Policy resolve_weight_policy(const Options& options, weights::DenseFormat base_dense,
                                       bool is_embed_host, const ModelConfig& model = {});
+ResolvedOptions resolve_model_options(const Options& options, const gpu::Facts& facts,
+                                      const models::DetectedModel& detected);
 std::optional<std::filesystem::path> discover_drafter_path(const ResolvedOptions& resolved,
                                                            const models::DetectedModel& detected,
                                                            bool has_drafter,

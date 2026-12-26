@@ -66,6 +66,10 @@ T json_opt(const nlohmann::json& obj, const char* key, T fallback) {
     return it->get<T>();
 }
 
+constexpr WeightFormatSpec mul1_formats(weights::DenseFormat fmt) noexcept {
+    return {fmt, fmt, fmt, fmt, fmt, 0};
+}
+
 }
 
 int Config::effective_ring_slots_for(int layer, int max_ctx_tokens,
@@ -203,6 +207,12 @@ Config parse_config_json(std::string_view json_text) {
     cfg.sliding_window = json_opt<int>(j, "sliding_window", 0);
     cfg.use_sliding_window = json_opt<bool>(j, "use_sliding_window", cfg.sliding_window > 0);
     cfg.is_causal = json_opt<bool>(j, "is_causal", false);
+    if (j.contains("quantization_config") && j["quantization_config"].is_object()) {
+        const auto& qc = j["quantization_config"];
+        cfg.exl3_mul1_weights =
+            parse::ascii_lower(json_opt<std::string>(qc, "quant_method", std::string{})) == "exl3" &&
+            parse::ascii_lower(json_opt<std::string>(qc, "codebook", std::string{})) == "mul1";
+    }
     cfg.rms_norm_eps = json_opt<float>(j, "rms_norm_eps", 1e-6f);
 
     if (j.contains("rope_parameters") && j["rope_parameters"].is_object() &&
@@ -481,6 +491,15 @@ Config parse_config_gguf(const gguf::File& file) {
 std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat weight_fmt,
                                         int max_ctx_tokens, bool host_codebooks, int full_ring_cap,
                                         const WeightFormatSpec* format_spec) {
+    std::optional<WeightFormatSpec> inferred_spec;
+    if (!format_spec && cfg.exl3_mul1_weights) {
+        if (weight_fmt != weights::DenseFormat::bf16 &&
+            weight_fmt != weights::DenseFormat::int8) {
+            return 0;
+        }
+        inferred_spec = mul1_formats(weight_fmt);
+        format_spec = &*inferred_spec;
+    }
     auto mat_bytes = [](int rows, int cols, weights::DenseFormat fmt, int group_elems = 128) noexcept
         -> std::size_t {
         if (rows <= 0 || cols <= 0) return 0;
@@ -591,14 +610,14 @@ void ShortlistTierPlan::fill_map(std::span<int32_t> map) const {
 
 RuntimeFootprint estimate_dflash2_runtime_footprint(
     const Config& cfg, weights::DenseFormat weight_fmt, ShortlistMode mode, int vocab_override,
-    int target_vocab, int max_ctx_tokens, int full_ring_cap) {
+    int target_vocab, int max_ctx_tokens, int full_ring_cap, bool host_codebooks) {
     RuntimeFootprint out{};
     if (cfg.hidden_size <= 0 || cfg.intermediate_size <= 0 || cfg.num_layers <= 0) return out;
 
     const int ctx = max_ctx_tokens > 0 ? max_ctx_tokens : k_min_full_ring_tokens;
     out.neural_slot_bytes = cfg.total_kv_ring_bytes(ctx, full_ring_cap);
     out.max_neural_slots = k_max_batch_draft_slots;
-    std::size_t total = estimate_dflash2_vram_bytes(cfg, weight_fmt, 0, false);
+    std::size_t total = estimate_dflash2_vram_bytes(cfg, weight_fmt, 0, host_codebooks);
 
     const std::size_t hidden = static_cast<std::size_t>(cfg.hidden_size);
     const std::size_t inter = static_cast<std::size_t>(cfg.intermediate_size);
@@ -958,6 +977,11 @@ const checkpoint::TensorInfo* find_tensor(const checkpoint::Bundle& bundle, std:
     }
     if (const auto gname = gguf_name_for_logical(name); gname.has_value()) {
         if (const auto* t = bundle.find(*gname)) return t;
+    }
+    if (bundle.container() == weights::Container::safetensors && name.ends_with(".weight")) {
+        const auto tr = std::string(name.substr(0, name.rfind('.'))) + ".trellis";
+        if (const auto* t = bundle.find(tr)) return t;
+        return bundle.find("model." + tr);
     }
     return nullptr;
 }

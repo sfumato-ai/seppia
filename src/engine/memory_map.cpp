@@ -96,10 +96,12 @@ void append_segments(MemoryMap& map, const MemoryMapInput& in, const LiveStats& 
                 stats.drafter_workspace_bytes, stats.drafter_workspace_bytes, 0, 0);
     }
 
-    const uint64_t plan_ram_experts = in.plan ? in.plan->expert_ram_bytes : uint64_t{0};
+    const uint64_t plan_pinned_experts =
+        in.plan ? std::max<uint64_t>(in.plan->expert_ram_bytes, in.plan->expert_window_bytes)
+                : uint64_t{0};
     const uint64_t host_moe_bytes =
-        plan_ram_experts > 0
-            ? std::max<uint64_t>(plan_ram_experts, stats.spill.off_gpu_expert_bytes)
+        plan_pinned_experts > 0
+            ? std::max<uint64_t>(plan_pinned_experts, stats.spill.off_gpu_expert_bytes)
             : stats.spill.off_gpu_expert_bytes;
     if (host_moe_bytes > 0) {
         add_seg(MemoryTier::pinned_ram, "moe_spill", "moe.spill", "Spilled MoE Experts",

@@ -499,6 +499,13 @@ text::ChatFormat make_format_for_dialect(const text::ChatDialect& d) {
     for (const std::string_view s : d.required_stops) add_sp(s);
     for (const std::string_view s : d.optional_stops) add_sp(s);
     for (const std::string_view s : d.grammar_hard_stops) add_sp(s);
+    if (d.name == "nemotronh") {
+        constexpr std::string_view tmpl =
+            "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
+            "{% if add_generation_prompt %}<|im_start|>assistant\n<think>"
+            "{% if not enable_thinking %}</think>{% endif %}{% endif %}";
+        return make_chat_format(specials, tmpl, d);
+    }
     const std::string_view tmpl =
         d.fallback_template.empty() ? std::string_view("{{ messages[0].content }}")
                                     : d.fallback_template;
@@ -733,6 +740,7 @@ void test_all_registered_families_multiturn_roundtrip_and_muse_glimmer() {
     SEPPIA_TEST_CHECK(seen_families.contains("qwen4"));
     SEPPIA_TEST_CHECK(seen_families.contains("qwen35"));
     SEPPIA_TEST_CHECK(seen_families.contains("nemochonk"));
+    SEPPIA_TEST_CHECK(seen_families.contains("nemotronh"));
     SEPPIA_TEST_CHECK(seen_families.contains("deepseek"));
     SEPPIA_TEST_CHECK(seen_families.contains("inkling2"));
 }

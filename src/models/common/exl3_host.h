@@ -38,4 +38,7 @@ int parse_exl3_trellis_bits(const checkpoint::TensorInfo& tr, int rows, int cols
 
 void check_exl3_vec(const checkpoint::TensorInfo& t, int expect_len, std::string_view tag);
 
+void check_mul1_multiplier(const checkpoint::TensorInfo& t);
+int mul1_tile_words(const checkpoint::TensorInfo& t, int inputs, int outputs);
+
 }  // namespace seppia::model

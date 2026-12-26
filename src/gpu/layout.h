@@ -239,6 +239,7 @@ struct ModelFootprint {
     }
 
     std::vector<LayerExpertFootprint> moe_layers;
+    std::size_t expert_window_bytes = 0;
     std::array<KvFormatFootprint, kv::k_format_count> kv_by_format{};
     kv::Format default_kv_format = kv::Format::fp8;
     bool prefer_default_kv_format = false;
@@ -433,6 +434,7 @@ struct MemoryPlan {
     std::vector<LayerExpertPlan> expert_layers;
     std::size_t expert_ram_bytes = 0;
     std::size_t expert_mmap_bytes = 0;
+    std::size_t expert_window_bytes = 0;
     std::size_t expert_disjoint_host_bytes = 0;
     ExpertBacking expert_backing = ExpertBacking::none;
     bool lm_head_q6 = false;

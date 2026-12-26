@@ -1306,7 +1306,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
         p.det.family = fam.id;
         p.det.config = p.cfg;
         models::FootprintProbeInput pin{};
-        pin.model_path = tmp.path();
+        pin.model_path = fam.id == models::ArchFamily::nemotronh ? std::filesystem::path{} : tmp.path();
         pin.config = p.cfg;
         pin.facts = probe_dev.facts;
         pin.profile = gpu::pick(probe_dev.facts, gpu::Preset::auto_pick, {}, p.cfg);
@@ -1378,7 +1378,8 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
                                                  env.is_wddm, env.is_uma);
                     const auto host = make_host(128, 96, env.is_win);
                     models::FootprintProbeInput pin{};
-                    pin.model_path = tmp.path();
+                    pin.model_path =
+                        p.fam->id == models::ArchFamily::nemotronh ? std::filesystem::path{} : tmp.path();
                     pin.config = p.cfg;
                     pin.facts = dev.facts;
                     pin.profile = gpu::pick(dev.facts, gpu::Preset::auto_pick, {}, p.cfg);
@@ -1536,7 +1537,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
             req.kv_format = p.supported_fmts[0];
             req.is_kv_format_explicit = true;
             req.kv_grow = p.fp.supports_kv_grow();
-            req.is_embed_host = true;
+            req.is_embed_host = p.fp.supports_embed_host;
             req.vram_budget_bytes = cap_gib * k_gib;
             req.peer_gpu_ids = {1};
             const std::array<gpu::DeviceSnapshot, 2> devs2{dev24, idle_peer};
@@ -1566,7 +1567,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
                 b_json.record(schema_ok, p.fname);
             }
         }
-        if (std::string_view(p.fname) != "deepseek") {
+        if (std::string_view(p.fname) != "deepseek" && p.fp.supports_embed_host) {
             b_mono.record(saw_feasible, p.fname + ": zero feasible caps");
         }
     }
