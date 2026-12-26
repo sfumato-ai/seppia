@@ -443,6 +443,7 @@ struct StepGraphKey {
     uint8_t flags = 0;
     uint8_t bucket_slots = 1;
     uint8_t ple_active_slot = 0;
+    uint8_t lora_mask = 0;
 
     constexpr bool paged() const noexcept { return (flags & k_step_flag_paged) != 0u; }
     constexpr bool uses_solo_stash(kv::Format format, int full_layers) const noexcept {

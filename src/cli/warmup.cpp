@@ -71,6 +71,7 @@ int warmup(int argc, char** argv) {
     Options opt;
     try {
         opt = build_engine_options(ap, f.engine, true);
+        require_folded_loras(opt);
         check_flags(ap, f, opt);
     } catch (const std::invalid_argument& e) {
         std::fprintf(stderr, "%sseppia warmup: error: %s\n", ap.usage().c_str(), e.what());

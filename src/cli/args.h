@@ -165,6 +165,7 @@ struct EngineFlags {
     std::vector<std::string> extra_weights;
     bool verify_pack = false;
     std::vector<std::string> lora;
+    std::string lora_mode;
     std::string layer_policy;
     std::string quant_override_dir;
     std::string ablate;
@@ -320,6 +321,7 @@ void check_range(double v, double lo, double hi, const char* msg);
 std::filesystem::path default_kv_disk_dir();
 void add_engine_flags(ArgParser& ap, EngineFlags& flags);
 Options build_engine_options(const ArgParser& ap, const EngineFlags& flags, bool default_kv_disk = false);
+void require_folded_loras(const Options& options);
 
 struct ServeEnvConfig {
     std::string api_key;

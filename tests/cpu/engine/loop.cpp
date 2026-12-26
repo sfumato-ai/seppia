@@ -21,6 +21,7 @@
 #include <latch>
 #include <limits>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -122,6 +123,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     void reset_state() override {
         for (auto& s : slot_state_) s = {};
     }
+    void set_slot_lora(int32_t slot_id, int32_t lora) override { slot_loras[slot_id] = lora; }
     void reset_slot(int32_t slot_id) override {
         if (slot_id >= 0 && static_cast<std::size_t>(slot_id) < slot_state_.size()) {
             slot_state_[static_cast<std::size_t>(slot_id)] = {};
@@ -536,6 +538,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
         on_sample_logits_row;
     std::size_t finalize_reserve_override = 0;
     std::function<void(const models::PrefillRequest&)> on_prefill;
+    std::map<int32_t, int32_t> slot_loras;
     std::function<void(std::span<const models::PrefillRequest>, std::span<models::PrefillResult>)>
         on_prefill_batch;
     std::function<void(int32_t, const models::SlotSampling&)> on_sample_slot_logits;
@@ -10575,6 +10578,80 @@ void test_m2_single_slot_exception_isolation_and_control_fairness() {
     }
 }
 
+void test_loop_dynamic_lora() {
+    using tier::CacheIsolation;
+    const auto cache_key = [](CacheIsolation mode, uint64_t tenant, int32_t lora) {
+        return tier::effective_tenant_ns(mode, tier::lora_tenant_ns(mode, tenant, lora));
+    };
+    for (const auto mode : {CacheIsolation::global, CacheIsolation::tenant, CacheIsolation::off}) {
+        for (const uint64_t tenant : {uint64_t{0}, uint64_t{2}, ~uint64_t{0}}) {
+            const bool is_off = mode == CacheIsolation::off;
+            SEPPIA_TEST_EQ(cache_key(mode, tenant, k_no_lora), is_off ? uint64_t{0} : tenant);
+            SEPPIA_TEST_CHECK(cache_key(mode, tenant, k_no_lora) != cache_key(mode, tenant, 0));
+            SEPPIA_TEST_CHECK(cache_key(mode, tenant, 0) != cache_key(mode, tenant, 1));
+            SEPPIA_TEST_EQ(cache_key(mode, tenant, 0) == cache_key(mode, tenant + 3, 0), is_off);
+        }
+    }
+    for (const auto branch : {models::BranchMode::any_page, models::BranchMode::checkpointed}) {
+        const int checkpoints = branch == models::BranchMode::checkpointed ? 4 : 0;
+        FakeBatchRuntime runtime({.branch_mode = branch,
+                                  .page_tokens = 16,
+                                  .min_prefix_align_tokens = 16,
+                                  .max_slots = 3,
+                                  .recommended_max_slots = 3,
+                                  .max_kv_pages = 24,
+                                  .mapped_kv_pages = 24,
+                                  .checkpoint_slots = checkpoints});
+        runtime.init_batch_pool({3, 24, 24, checkpoints, 0});
+        engine::Loop loop(runtime, nullptr, nullptr, engine::LoopConfig{.prefill_chunk_tokens = 64});
+        const auto run = [&](const std::vector<int32_t>& ids, int32_t lora, int max_new) {
+            Sampling sampling{};
+            sampling.seed = static_cast<uint64_t>(lora + 1);
+            return loop.generate(Prompt{.ids = ids, .lora = lora}, max_new, sampling, {},
+                                 [](std::span<const int32_t>) { return true; });
+        };
+        std::vector<int32_t> shared(64, 7);
+        for (const int32_t lora : {0, -1, 1}) SEPPIA_TEST_EQ(run(shared, lora, 2).reused_tokens, 0);
+        shared.push_back(8);
+        for (const int32_t lora : {1, -1, 0}) {
+            SEPPIA_TEST_CHECK(run(shared, lora, 2).reused_tokens >= 48);
+        }
+
+        loop.clear_caches();
+        int wrong_binding = 0;
+        std::map<int32_t, int32_t> wanted;
+        runtime.on_set_slot_modifiers = [&](int32_t slot_id, const Sampling& sampling,
+                                            std::span<const int32_t>) {
+            wanted[slot_id] = static_cast<int32_t>(*sampling.seed) - 1;
+        };
+        const auto check = [&](int32_t slot_id) {
+            wrong_binding += runtime.slot_loras.at(slot_id) != wanted.at(slot_id);
+        };
+        runtime.on_step_batch = [&](const models::BatchRequest& req) {
+            for (const auto& slot : req.slots.first(static_cast<std::size_t>(req.active_slots))) {
+                check(slot.slot_id);
+            }
+        };
+        runtime.on_prefill = [&](const models::PrefillRequest& req) { check(req.slot_id); };
+        runtime.on_prefill_batch = [&](std::span<const models::PrefillRequest> reqs,
+                                       std::span<models::PrefillResult>) {
+            for (const auto& req : reqs) check(req.slot_id);
+        };
+        std::barrier start(3);
+        std::vector<std::thread> clients;
+        for (const int32_t lora : {-1, 0, 1}) {
+            clients.emplace_back([&, lora] {
+                start.arrive_and_wait();
+                const std::vector<int32_t> ids(40, 100 * (lora + 2));
+                SEPPIA_TEST_EQ(run(ids, lora, 200).generated_tokens, 200);
+            });
+        }
+        for (std::thread& client : clients) client.join();
+        SEPPIA_TEST_CHECK(loop.stats().preemptions > 0);
+        SEPPIA_TEST_EQ(wrong_binding, 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -10658,5 +10735,6 @@ int main() {
         test_g17_forced_close_vs_grammar_async_tsan();
         test_m2_reconcile_post_capture_and_max_prompt_tokens();
         test_m2_single_slot_exception_isolation_and_control_fairness();
+        test_loop_dynamic_lora();
     });
 }

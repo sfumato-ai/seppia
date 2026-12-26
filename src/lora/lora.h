@@ -25,7 +25,7 @@ class File;
 
 namespace seppia::lora {
 
-enum class Apply : uint8_t { fold };
+enum class Apply : uint8_t { fold, dynamic };
 
 enum class AdapterKind : uint8_t { lora, kron, loha, diff };
 
@@ -272,6 +272,7 @@ struct FactorLayout {
 
 using AdapterFiles = std::span<const std::pair<std::filesystem::path, float>>;
 
+Stack open(AdapterFiles adapters, Apply apply, std::span<const Linear> linears, KeyOps policy = {});
 Stack open_folded(AdapterFiles adapters, std::span<const Linear> linears, KeyOps policy = {});
 FactorLayout factor_layout(const Stack& stack, Apply apply = Apply::fold);
 Stack open(std::span<const File> files, std::span<const Linear> linears, KeyOps policy = {});
@@ -290,6 +291,14 @@ std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_v
 std::vector<Factors> read_factors_host(const Stack& stack, Apply apply, std::string_view key,
                                        std::byte* host_dst, std::uintptr_t va_base);
 HostFactors read_host(const Stack& stack, Apply apply, std::string_view key);
+
+struct HostLowRank {
+    std::vector<float> down;
+    std::vector<float> up;
+    int rank = 0;
+};
+
+HostLowRank read_low_rank(const Stack& stack, std::size_t file_idx, std::string_view key, int rows);
 std::size_t moe_factor_bytes(const Stack& stack, Apply apply, std::string_view key);
 std::vector<MoeFactors> read_moe_factors_host(const Stack& stack, Apply apply, std::string_view key,
                                               std::byte* host_dst, std::uintptr_t va_base);

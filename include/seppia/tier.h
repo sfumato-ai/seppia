@@ -68,8 +68,15 @@ struct TenantKey {
 static_assert(std::is_trivially_copyable_v<TenantKey>);
 static_assert(!std::is_polymorphic_v<TenantKey>);
 
+inline constexpr uint64_t k_lora_ns_bit = 1ULL << 63;
+
 constexpr uint64_t effective_tenant_ns(CacheIsolation mode, uint64_t tenant_ns) noexcept {
-    return mode == CacheIsolation::off ? 0ULL : tenant_ns;
+    return mode == CacheIsolation::off && (tenant_ns & k_lora_ns_bit) == 0 ? 0ULL : tenant_ns;
+}
+
+constexpr uint64_t lora_tenant_ns(CacheIsolation mode, uint64_t tenant_ns, int32_t lora) noexcept {
+    const uint64_t shared = mode == CacheIsolation::off ? 0ULL : tenant_ns;
+    return lora < 0 ? shared : k_lora_ns_bit | (shared << 3) | static_cast<uint64_t>(lora);
 }
 
 enum class RecurrentStateDtype : uint8_t {

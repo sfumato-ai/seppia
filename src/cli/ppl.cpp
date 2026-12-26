@@ -303,6 +303,7 @@ int ppl(int argc, char** argv) {
 
     try {
         Options opt = build_engine_options(ap, ef);
+        require_folded_loras(opt);
         if (!validate_ppl_args(ap, opt, args, ef.gpu_plan)) return 2;
 
         opt = ppl_eval::make_ppl_options(opt, ap.given("--vision"), ap.given("--vision-path"));

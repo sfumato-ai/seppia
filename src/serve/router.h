@@ -137,6 +137,7 @@ class ModelPin {
     ModelHandle* get() const noexcept { return handle_.get(); }
     ModelHandle& operator*() const noexcept { return *handle_; }
     ModelHandle* operator->() const noexcept { return handle_.get(); }
+    std::optional<int32_t> lora_of(std::string_view served_name) const;
 
     void release() noexcept;
 
@@ -152,6 +153,7 @@ struct AcquireResult {
 
 struct ModelSnapshot {
     std::string id;
+    std::vector<std::string> loras;
     ModelState state = ModelState::unloaded;
     std::vector<int> device_indices;
     int max_model_len = 0;
@@ -184,6 +186,8 @@ class ModelRouter {
     AcquireResult try_acquire_ready(std::string_view id);
     bool is_ready(std::string_view id) const noexcept;
     bool has_model(std::string_view id) const noexcept;
+    bool serves(std::string_view name) const;
+    bool has_single_name() const;
     std::size_t catalog_size() const noexcept;
     std::string default_model_id() const;
     std::vector<ModelSnapshot> list() const;
@@ -245,6 +249,7 @@ class ModelRouter {
     struct ScopedOpGuard;
 
     std::shared_ptr<ModelSlot> find_slot_locked(std::string_view id) const noexcept;
+    std::shared_ptr<ModelSlot> find_served_locked(std::string_view name) const;
     bool has_conflicting_pending_swap_locked(const ModelSlot& slot) const;
     int active_resident_count_locked() const noexcept;
     bool cards_busy_locked(const std::vector<int>& devices, std::string_view self_id) const;

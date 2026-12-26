@@ -256,6 +256,7 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
     const std::vector<int32_t> penalty_history =
         plan::resume_penalties(req->prompt_ids, req->committed_gen, req->sampling.repeat_last_n);
     runtime_.set_slot_modifiers(0, req->sampling, penalty_history);
+    runtime_.set_slot_lora(0, req->lora);
 
     auto active_req = std::make_unique<ActiveReq>();
     active_req->req = req;
@@ -1379,6 +1380,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         const std::vector<int32_t> penalty_history =
             plan::resume_penalties(req->prompt_ids, req->committed_gen, req->sampling.repeat_last_n);
         runtime_.set_slot_modifiers(new_slot_id, req->sampling, penalty_history);
+        runtime_.set_slot_lora(new_slot_id, req->lora);
 
         target->slot_id = new_slot_id;
         slot_guard.release();

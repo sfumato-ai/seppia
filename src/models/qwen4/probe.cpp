@@ -241,7 +241,8 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     };
     const auto adapters = [&](const checkpoint::Bundle& bundle) {
         return open_adapters(bundle, cfg, eff.loras,
-                             eff.weight_policy && eff.weight_policy->is_embed_host);
+                             eff.weight_policy && eff.weight_policy->is_embed_host,
+                             eff.use_dynamic_lora ? lora::Apply::dynamic : lora::Apply::fold);
     };
     gpu::ModelFootprint fp = probe_standard_footprint(
         eff, k_qwen4_schema, nullptr, select,
@@ -439,6 +440,7 @@ const Family& family() noexcept {
                 .supports_native_hybrid = true,
                 .supports_peer_vram_experts = false,
                 .supports_ablation = false,
+                .supports_dynamic_lora = true,
                 .supports_vision_resident = true,
                 .max_verify_nodes = 16,
                 .max_dflash2_cascade_passes = 2,

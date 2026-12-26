@@ -916,7 +916,7 @@ class LiveEngine final : public Engine {
                 .id = lora.id.empty() ? os::path_utf8(lora.path.stem()) : lora.id,
                 .path_utf8 = os::path_utf8(lora.path),
                 .strength = lora.strength,
-                .mode = lora.mode,
+                .mode = resolved.options.lora_mode,
             });
         }
         st.parking = store_ ? store_->stats() : tier::Stats{};

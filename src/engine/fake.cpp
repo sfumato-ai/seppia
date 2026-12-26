@@ -202,6 +202,7 @@ GenerateStats FakeEngine::generate(
             .tenant_ns = prompt.tenant_ns,
             .cache_parkable = prompt.cache_parkable,
             .cache_prompt = prompt.cache_prompt,
+            .lora = prompt.lora,
         });
         if (prompt.cache_parkable && prompt.cache_prompt) {
             if (!last_seq_.empty() && last_tenant_ns_ == prompt.tenant_ns &&

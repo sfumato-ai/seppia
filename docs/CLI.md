@@ -181,12 +181,26 @@ All adapter and activation editing flags are advanced engine options (`--help-al
 
 | Flag | Env Var | Default | Description |
 |---|---|---|---|
-| `--lora PATH[:SCALE]` *(advanced)* | — | — | GGUF or Safetensors/PEFT LoRA adapter folded into dense weights at load time (repeatable; default `SCALE` is `1.0`) |
+| `--lora [NAME=]PATH[:SCALE]` *(advanced)* | — | — | GGUF or Safetensors/PEFT LoRA adapter, applied as `--lora-mode` says (repeatable; default `SCALE` is `1.0`) |
+| `--lora-mode {folded,dynamic}` *(advanced)* | — | `folded` | `folded` merges `--lora` into the weights of the model; `dynamic` serves every adapter as a model of its own over the unchanged base (`serve` only, see below) |
 | `--ablate PATH` *(advanced)* | `SEPPIA_ABLATE` | — | Orthogonal ablation Safetensors file path |
 | `--steer PATH` *(advanced)* | `SEPPIA_STEER` | — | Activation steering vector path (`.safetensors` or `.gguf`) |
 | `--steer-scale F` *(advanced)* | `SEPPIA_STEER_SCALE` | `1.0` | Scalar multiplier applied to steering vector alphas |
 | `--control-vector PATH[:SCALE][,...]`, `--control-vector-scaled` *(advanced)* | `SEPPIA_CONTROL_VECTOR` | — | GGUF control vector(s) added per layer (repeatable and comma-separated; default `SCALE` is `1.0`; `--control-vector-scaled` is an alias). Passing `--control-vector` replaces any `SEPPIA_CONTROL_VECTOR` list |
 | `--control-vector-layer-range START:END` *(advanced)* | `SEPPIA_CONTROL_VECTOR_LAYER_RANGE` | `1:n_layer-1` | Inclusive layer index range (`START <= END`) for control vectors |
+
+With `dynamic` an adapter is a model of its own, called `NAME`, the file name without extension, or the `adapter_id` of `/admin/lora/load`. Requests for the base and for adapters share one batch:
+
+```bash
+seppia serve /models/qwen4.gguf --model-id base --lora /adapters/poet.gguf --lora coder=/adapters/adapter_model.safetensors:0.8 --lora-mode dynamic
+curl localhost:8003/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "poet", "messages": [{"role": "user", "content": "Hi"}]}'
+```
+
+- `GET /v1/models` lists adapters with `"parent": "base"`. An unknown `model` is always a 404 in this mode.
+- The base keeps its quantized weights, and every adapter has its own prefix cache. The first request with an adapter captures its step graphs.
+- An adapter list changed through `/admin/lora/*` reloads the model.
+- Up to 4 adapters, plain LoRA on the attention projections, Qwen4 GGUFs that store the projections of a layer in one quant type.
 
 ---
 
