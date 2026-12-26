@@ -1191,9 +1191,9 @@ void test_router_bf16_and_lm_head_invariance(const GpuContext& gpu, Rng& rng) {
                               weights::DenseFormat::bf16};
             const auto px = rand_bf16(rng, bs.cols, 0.5);
             const auto nx = rand_bf16(rng, 32 * bs.cols, 0.5);
-            std::vector<__nv_bfloat16> ref_m1, ref_m48;
+            std::vector<__nv_bfloat16> ref_m1, ref_prefill;
             const std::size_t row_bytes = static_cast<std::size_t>(bs.rows) * sizeof(__nv_bfloat16);
-            for (int m : {1, 4, 5, 8, 16, 24, 32, 48, 62, 64, 75, 132, 152}) {
+            for (int m : {1, 4, 5, 8, 16, 24, 32, 48, 62, 64, 75, 128, 132, 152}) {
                 std::vector<__nv_bfloat16> xh(static_cast<std::size_t>(m) * bs.cols);
                 for (int r = 0; r < m; ++r) {
                     const auto* s =
@@ -1209,18 +1209,20 @@ void test_router_bf16_and_lm_head_invariance(const GpuContext& gpu, Rng& rng) {
                 const auto hy = dy.download();
                 if (m == 1) {
                     ref_m1.assign(hy.begin(), hy.begin() + bs.rows);
-                } else if (m <= 32) {
+                } else if (m <= kernels::dense::k_native_wide_bf16_max_m) {
                     SEPPIA_TEST_EQ(std::memcmp(ref_m1.data(), hy.data(), row_bytes), 0);
                     SEPPIA_TEST_EQ(
                         std::memcmp(ref_m1.data(), hy.data() + (m - 1) * bs.rows, row_bytes), 0);
-                } else if (m == 48) {
-                    ref_m48.assign(hy.begin(), hy.begin() + bs.rows);
+                } else if (ref_prefill.empty()) {
+                    ref_prefill.assign(hy.begin(), hy.begin() + bs.rows);
                     SEPPIA_TEST_EQ(
-                        std::memcmp(ref_m48.data(), hy.data() + (m - 1) * bs.rows, row_bytes), 0);
+                        std::memcmp(ref_prefill.data(), hy.data() + (m - 1) * bs.rows, row_bytes),
+                        0);
                 } else {
-                    SEPPIA_TEST_EQ(std::memcmp(ref_m48.data(), hy.data(), row_bytes), 0);
+                    SEPPIA_TEST_EQ(std::memcmp(ref_prefill.data(), hy.data(), row_bytes), 0);
                     SEPPIA_TEST_EQ(
-                        std::memcmp(ref_m48.data(), hy.data() + (m - 1) * bs.rows, row_bytes), 0);
+                        std::memcmp(ref_prefill.data(), hy.data() + (m - 1) * bs.rows, row_bytes),
+                        0);
                 }
             }
         }
@@ -1285,17 +1287,19 @@ void test_router_bf16_and_lm_head_invariance(const GpuContext& gpu, Rng& rng) {
 void test_fp8_and_bf16_prefill_cross_m_invariance(const GpuContext& gpu, Rng& rng) {
     constexpr int k_rows = 2048;
     constexpr int k_cols = 4096;
-    constexpr std::array<int, 6> k_ms = {35, 39, 44, 48, 64, 159};
+    constexpr std::array<int, 6> k_bf16_wide_ms = {35, 39, 44, 48, 64, 128};
+    constexpr std::array<int, 5> k_bf16_prefill_ms = {129, 132, 144, 159, 192};
+    constexpr std::array<int, 6> k_fp8_prefill_ms = {35, 39, 44, 48, 64, 159};
     const auto probe_row = rand_bf16(rng, k_cols, 0.5);
-    const auto noise_pool = rand_bf16(rng, static_cast<std::size_t>(160) * k_cols, 0.5);
+    const auto noise_pool = rand_bf16(rng, static_cast<std::size_t>(192) * k_cols, 0.5);
     cuda::Arena scratch(std::size_t{48} << 20);
 
-    auto check_fixture = [&](const DenseFixture& fx) {
+    auto check_fixture = [&](const DenseFixture& fx, std::span<const int> ms) {
         nn::Linear lin{fx.w, nullptr, &gpu.facts, &gpu.paths};
-        const nn::LinearPath ref_path = nn::pick_linear_path(fx.w, k_ms[0], gpu.facts, gpu.paths);
+        const nn::LinearPath ref_path = nn::pick_linear_path(fx.w, ms[0], gpu.facts, gpu.paths);
         std::vector<__nv_bfloat16> ref_row;
         const std::size_t row_bytes = static_cast<std::size_t>(k_rows) * sizeof(__nv_bfloat16);
-        for (int m : k_ms) {
+        for (int m : ms) {
             const nn::LinearPath path = nn::pick_linear_path(fx.w, m, gpu.facts, gpu.paths);
             SEPPIA_TEST_EQ(path, ref_path);
             std::vector<__nv_bfloat16> xh(static_cast<std::size_t>(m) * k_cols);
@@ -1321,11 +1325,13 @@ void test_fp8_and_bf16_prefill_cross_m_invariance(const GpuContext& gpu, Rng& rn
         }
     };
 
-    check_fixture(make_bf16_fixture(rng, k_rows, k_cols));
+    const auto bf16_fx = make_bf16_fixture(rng, k_rows, k_cols);
+    check_fixture(bf16_fx, k_bf16_wide_ms);
+    check_fixture(bf16_fx, k_bf16_prefill_ms);
     if (gpu.facts.has_fp8) {
-        check_fixture(make_fp8_fixture(rng, k_rows, k_cols));
+        check_fixture(make_fp8_fixture(rng, k_rows, k_cols), k_fp8_prefill_ms);
     }
-    std::printf("PASS fp8_and_bf16_prefill_cross_m_invariance (2048x4096 M=35..159 0-bit)\n");
+    std::printf("PASS fp8_and_bf16_prefill_cross_m_invariance (2048x4096 M=35..192 0-bit)\n");
 }
 
 void test_long_ctx_and_seal42_spec_batch_invariance(const GpuContext& gpu, Rng& rng) {
