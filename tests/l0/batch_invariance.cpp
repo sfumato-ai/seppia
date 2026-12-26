@@ -1650,6 +1650,88 @@ void test_long_ctx_and_seal42_spec_batch_invariance(const GpuContext& gpu, Rng& 
     std::printf("PASS long_ctx_and_seal42_spec_batch_invariance (ctx=1024,2560 mb=1v4 M=1v4v8 0-bit)\n");
 }
 
+void test_row_major_q5k_q6k_q8_0_bit_batch_invariance(const GpuContext& gpu, Rng& rng) {
+    struct RowMajorCase {
+        const char* name;
+        weights::DenseFormat fmt;
+        int rows;
+        int cols;
+        bool split_q8;
+    };
+    const std::array<RowMajorCase, 7> cases{{
+        {"q5_k_512x2048", weights::DenseFormat::q5_k, 512, 2048, false},
+        {"q5_k_2048x2048", weights::DenseFormat::q5_k, 2048, 2048, false},
+        {"q6_k_512x2048", weights::DenseFormat::q6_k, 512, 2048, false},
+        {"q6_k_2048x2048", weights::DenseFormat::q6_k, 2048, 2048, false},
+        {"q8_0_split_smallk_512x1024", weights::DenseFormat::q8_0, 512, 1024, true},
+        {"q8_0_split_2048x2048", weights::DenseFormat::q8_0, 2048, 2048, true},
+        {"q8_0_raw_512x2048", weights::DenseFormat::q8_0, 512, 2048, false},
+    }};
+    cuda::Arena scratch(std::size_t{64} << 20);
+    for (const RowMajorCase& tc : cases) {
+        DenseFixture fx;
+        DeviceArray<uint16_t> d_q8_scales;
+        if (tc.split_q8) {
+            fx.name = tc.name;
+            const std::size_t n_elems = static_cast<std::size_t>(tc.rows) * tc.cols;
+            const std::size_t n_blocks = n_elems / 32u;
+            std::vector<uint8_t> qs(n_elems);
+            std::vector<uint16_t> ds(n_blocks);
+            for (std::size_t b = 0; b < n_blocks; ++b) {
+                const float sc = static_cast<float>(0.01 + 0.02 * std::fabs(rng.normal()));
+                const __half h = __float2half_rn(sc);
+                std::memcpy(&ds[b], &h, sizeof(uint16_t));
+                for (int j = 0; j < 32; ++j) {
+                    const int v = std::clamp(static_cast<int>(std::lround(40.0 * rng.normal())),
+                                             -127, 127);
+                    qs[b * 32u + static_cast<std::size_t>(j)] = static_cast<uint8_t>(v);
+                }
+            }
+            fx.d_data = DeviceArray<uint8_t>(qs);
+            d_q8_scales = DeviceArray<uint16_t>(ds);
+            fx.w.data = fx.d_data.get();
+            fx.w.scales = d_q8_scales.get();
+            fx.w.rows = tc.rows;
+            fx.w.cols = tc.cols;
+            fx.w.format = weights::DenseFormat::q8_0;
+            fx.w.layout = weights::DenseLayout::row_major;
+        } else {
+            fx = make_gguf_fixture(rng, tc.name, tc.fmt, tc.rows, tc.cols);
+        }
+
+        const auto px = rand_bf16(rng, static_cast<std::size_t>(tc.cols), 0.5);
+        const auto nx = rand_bf16(rng, static_cast<std::size_t>(8 * tc.cols), 0.5);
+        const std::size_t row_bytes = static_cast<std::size_t>(tc.rows) * sizeof(__nv_bfloat16);
+        std::vector<__nv_bfloat16> ref_m1;
+        for (int m : {1, 2, 4, 8}) {
+            std::vector<__nv_bfloat16> xh(static_cast<std::size_t>(m * tc.cols));
+            for (int r = 0; r < m; ++r) {
+                const auto* src = (r == 0 || r == m - 1)
+                                      ? px.data()
+                                      : (nx.data() + static_cast<std::size_t>(r * tc.cols));
+                std::memcpy(xh.data() + static_cast<std::size_t>(r * tc.cols), src,
+                            static_cast<std::size_t>(tc.cols) * sizeof(__nv_bfloat16));
+            }
+            DeviceArray<__nv_bfloat16> dx(xh), dy(static_cast<std::size_t>(m * tc.rows));
+            dy.poison_nan(gpu.stream.get());
+            nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
+            nn::Linear lin{fx.w, nullptr, &gpu.facts, &gpu.paths};
+            lin.forward(c, {dx.get(), m, tc.cols}, {dy.get(), m, tc.rows});
+            gpu.sync();
+            const auto hy = dy.download();
+            for (const auto& v : hy) SEPPIA_TEST_CHECK(std::isfinite(to_f64(v)));
+            if (m == 1) {
+                ref_m1.assign(hy.begin(), hy.begin() + tc.rows);
+            } else {
+                SEPPIA_TEST_EQ(std::memcmp(ref_m1.data(), hy.data(), row_bytes), 0);
+                SEPPIA_TEST_EQ(std::memcmp(ref_m1.data(), hy.data() + (m - 1) * tc.rows, row_bytes),
+                               0);
+            }
+        }
+        std::printf("PASS row_major_batch_invariance[%s] (M=1,2,4,8 0-bit)\n", tc.name);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1684,6 +1766,7 @@ int main() {
         test_router_bf16_and_lm_head_invariance(gpu, rng);
         test_fp8_and_bf16_prefill_cross_m_invariance(gpu, rng);
         test_long_ctx_and_seal42_spec_batch_invariance(gpu, rng);
+        test_row_major_q5k_q6k_q8_0_bit_batch_invariance(gpu, rng);
         gpu.sync();
     });
 }

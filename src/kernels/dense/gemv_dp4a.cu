@@ -802,7 +802,7 @@ void launch_dp4a_gemv_evict(const weights::Dense& w, const Q8ScratchDev& q8, int
                              use_pdl, stream, w, q8.qs, q8.ds, 0u, epi);
                 return;
             }
-            if (M == 1 || !try_launch_mma_q8_split<M, Epi, Gather, Evict>(w, q8, use_pdl, stream, epi)) {
+            if (!try_launch_mma_q8_split<M, Epi, Gather, Evict>(w, q8, use_pdl, stream, epi)) {
                 const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
                 launch_dense(gemv_dp4a_q8_smallk_kernel<M, 16, Epi, Evict>, grid, 256, 0, 1, false,
                              use_pdl, stream, w, q8.qs, q8.ds, 0u, epi);
@@ -811,7 +811,7 @@ void launch_dp4a_gemv_evict(const weights::Dense& w, const Q8ScratchDev& q8, int
             return;
         }
     }
-    if constexpr (M >= 2 && Epi::k_inputs == 1 && Epi::k_scatter) {
+    if constexpr (M >= 1 && Epi::k_inputs == 1 && Epi::k_scatter) {
         if (w.format == weights::DenseFormat::q5_k) {
             launch_mma_q5q6_fmt<weights::DenseFormat::q5_k, M, Epi, Gather, Evict>(
                 w, q8, sms, use_pdl, stream, epi);

@@ -525,7 +525,8 @@ PoolConfig select_pool(const PoolLimits& limits, const MemoryPlan& plan, int pre
                        bool prepare_only = false);
 
 std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
-                                const PoolConfig& pool, int expected_warm_graph_count = 0);
+                                const PoolConfig& pool, int expected_warm_graph_count = 0,
+                                bool dual_dispatch_graphs = false);
 std::size_t compute_elastic_fill_headroom_bytes(std::size_t planned_graph_bytes,
                                                 std::size_t graph_pool_reserved_bytes,
                                                 bool use_cuda_graphs,

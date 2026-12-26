@@ -412,7 +412,14 @@ ElasticApplyResult apply_elastic_step(ElasticStepInput input,
     auto return_pool_once = [&](bool release_donated) {
         if (pool_returned) return;
         pool_returned = true;
-        if (ops.return_pool) ops.return_pool(pre_pool_size, release_donated);
+        const bool release_all =
+            release_donated &&
+            (input.release_to_driver ||
+             (input.shrink &&
+              out.plan.clamped_target_pages <= std::max(1, input.init_mapped_pages)));
+        if (ops.return_pool) {
+            ops.return_pool(release_all ? std::size_t{0} : pre_pool_size, release_donated);
+        }
     };
 
     try {
@@ -424,7 +431,11 @@ ElasticApplyResult apply_elastic_step(ElasticStepInput input,
 
         refresh_and_plan();
         if (out.plan.is_noop) {
-            return_pool_once(false);
+            const bool full_shrink_release =
+                input.release_to_driver ||
+                (input.shrink &&
+                 out.plan.clamped_target_pages <= std::max(1, input.init_mapped_pages));
+            return_pool_once(full_shrink_release);
             return out;
         }
 

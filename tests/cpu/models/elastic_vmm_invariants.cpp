@@ -3677,6 +3677,82 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         SEPPIA_TEST_EQ(res.plan.clamped_target_pages, k_init_pages);
         SEPPIA_TEST_EQ(res.plan.counts.at(0), k_max_slots);
     }
+
+    {
+        constexpr std::size_t k_gran = 2 * k_mib;
+        constexpr int k_init_pages = 16;
+        constexpr int k_peak_pages = 128;
+        const std::vector<std::size_t> kv_chunks(8, k_gran);
+        const std::array<model::KvPlaneSpec, 1> kv{model::KvPlaneSpec{
+            .mapped_bytes = 8 * k_gran,
+            .page_stride_bytes = k_gran / 16,
+            .granularity_bytes = k_gran,
+            .is_fallback = false,
+            .chunks = kv_chunks,
+            .reserved_bytes = 256 * k_mib,
+        }};
+
+        auto run_shrink = [&](int target_pages, bool release_to_driver,
+                              std::size_t& out_pre_pool_size, bool& out_release_donated) {
+            std::vector<cuda::VmmExtent> pool(11, cuda::VmmExtent{k_gran, 0});
+            model::ElasticStepHostOps ops{};
+            ops.take_pool = [&]() { return pool; };
+            ops.current_pool_extents = [&]() { return pool; };
+            ops.pool_size = [&]() { return pool.size(); };
+            ops.refresh_budget = [&]() {
+                gpu::Snapshot snap{};
+                snap.limits.push_back({
+                    {gpu::ResourceKind::device, 0},
+                    admission::Account{
+                        .free_bytes = 4 * k_gib,
+                        .floor_bytes = 512 * k_mib,
+                        .owned_bytes = 16 * k_gib,
+                    },
+                    true,
+                    false,
+                });
+                return snap;
+            };
+            ops.transfer_vmm = [&](std::span<const cuda::VmmTarget>) {};
+            ops.return_pool = [&](std::size_t pre_pool_size, bool release_donated) {
+                out_pre_pool_size = pre_pool_size;
+                out_release_donated = release_donated;
+            };
+            ops.is_ledger_healthy = []() { return true; };
+
+            const model::ElasticStepInput shrink_in{
+                .current_mapped_pages = k_peak_pages,
+                .init_mapped_pages = k_init_pages,
+                .max_pages = 2048,
+                .target_pages = target_pages,
+                .shrink = true,
+                .release_to_driver = release_to_driver,
+                .device = 0,
+            };
+            return model::apply_elastic_step(shrink_in, kv, {}, ops);
+        };
+
+        std::size_t full_pre = 999;
+        bool full_rel = false;
+        const auto full_res = run_shrink(k_init_pages, false, full_pre, full_rel);
+        SEPPIA_TEST_CHECK(full_res.applied);
+        SEPPIA_TEST_EQ(full_pre, std::size_t{0});
+        SEPPIA_TEST_CHECK(full_rel);
+
+        std::size_t partial_pre = 999;
+        bool partial_rel = false;
+        const auto partial_res = run_shrink(64, false, partial_pre, partial_rel);
+        SEPPIA_TEST_CHECK(partial_res.applied);
+        SEPPIA_TEST_EQ(partial_pre, std::size_t{11});
+        SEPPIA_TEST_CHECK(partial_rel);
+
+        std::size_t drv_pre = 999;
+        bool drv_rel = false;
+        const auto drv_res = run_shrink(64, true, drv_pre, drv_rel);
+        SEPPIA_TEST_CHECK(drv_res.applied);
+        SEPPIA_TEST_EQ(drv_pre, std::size_t{0});
+        SEPPIA_TEST_CHECK(drv_rel);
+    }
 }
 
 }  // namespace

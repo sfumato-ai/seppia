@@ -1225,9 +1225,12 @@ struct PlannerState {
             const int verify_rows =
                 std::max({pool_candidate.max_spec_verify_rows, pool_candidate.max_slots,
                           solo_verify_rows});
+            const bool dual_dispatch_graphs =
+                placement.is_elastic && total_moe_experts > 0 &&
+                inventory.capacity.resident_experts == total_moe_experts;
             const std::size_t graph_prepare_bytes = prepare_graph_bytes(
                 footprint.num_layers, request.use_cuda_graphs, request.has_drafter, pool_candidate,
-                footprint.expected_warm_graph_count);
+                footprint.expected_warm_graph_count, dual_dispatch_graphs);
             const std::size_t kv_res_meta_bytes =
                 uses_kv_resident
                     ? kv_resident_metadata_vram_bytes(
@@ -2121,7 +2124,8 @@ nlohmann::ordered_json layout_record(const MemoryPlan& plan, std::string_view st
 }  // namespace
 
 std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
-                                const PoolConfig& pool, int expected_warm_graph_count) {
+                                const PoolConfig& pool, int expected_warm_graph_count,
+                                bool dual_dispatch_graphs) {
     if (num_layers <= 0 || !use_cuda_graphs) return 0;
     const std::size_t layers = static_cast<std::size_t>(num_layers);
     const std::size_t extra_buckets =
@@ -2152,8 +2156,9 @@ std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_d
     }
     const std::size_t verify_slot_buckets = std::max<std::size_t>(1, extra_buckets);
     const std::size_t verify_graphs = mul(extra_verify_buckets, verify_slot_buckets);
+    const std::size_t dispatch_sets = dual_dispatch_graphs ? std::size_t{2} : std::size_t{1};
     const std::size_t graph_bytes =
-        mul(mul(layers, add(decode_graphs, verify_graphs)),
+        mul(mul(mul(layers, add(decode_graphs, verify_graphs)), dispatch_sets),
             k_prepare_graph_per_layer_per_graph_bytes);
     const std::size_t drafter_bytes =
         has_drafter
