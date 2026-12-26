@@ -25,6 +25,14 @@ StepHeadKind head_kind_from_sampler(const SamplerGraphKey& sk) noexcept {
     return StepHeadKind::dense_logits;
 }
 
+struct SparseQsaWarmupScope {
+    bool& flag;
+    explicit SparseQsaWarmupScope(bool& target) noexcept : flag(target) { flag = true; }
+    ~SparseQsaWarmupScope() noexcept { flag = false; }
+    SparseQsaWarmupScope(const SparseQsaWarmupScope&) = delete;
+    SparseQsaWarmupScope& operator=(const SparseQsaWarmupScope&) = delete;
+};
+
 }  // namespace
 
 void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
@@ -38,6 +46,7 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
     const bool trees = fast && spec.supports_batch_trees;
     const Stream stream = stream_.get();
     step_graphs_.prepare(vram_floor_bytes, [&] {
+        const bool warm_sparse_qsa = wants_sparse_qsa(state_->max_ctx);
         for (int slots : slot_buckets) {
             if (slots < 1 || slots > state_->max_slots) continue;
             prepare_decode(*this, slots, fast, taps);
@@ -50,6 +59,18 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                 const bool tree = trees && slots >= 2 && slots <= kernels::k_max_batch_tree_slots &&
                                   rows >= slots * 4;
                 prepare_verify(*this, slots, rows, fast, taps, tree);
+            }
+            if (slots == 1 && warm_sparse_qsa && !state_->kv_resident.is_active()) {
+                SparseQsaWarmupScope sparse_scope(force_sparse_qsa_warmup_);
+                if (state_->max_slots > 1) prepare_decode(*this, 1, fast, taps, 1);
+                for (int rows : verify_row_buckets) {
+                    if (rows <= 1 || rows > k_max_decode_m ||
+                        pick_step_row_bucket(rows, effective_vram_bytes()) >
+                            state_->batch_logits_rows) {
+                        continue;
+                    }
+                    prepare_verify(*this, 1, rows, fast, taps, false);
+                }
             }
         }
         if (!state_->has_ple || weights_->ple_uva.active()) {
@@ -77,7 +98,6 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
             }
         }
         if (state_->kv_resident.is_active()) return;
-        const bool warm_sparse_qsa = wants_sparse_qsa(state_->max_ctx);
         const int ple_stage_cap =
             (state_->has_ple && !weights_->ple_uva.active() && state_->ple_max_stage_tokens > 0)
                 ? state_->ple_max_stage_tokens

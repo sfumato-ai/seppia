@@ -3853,6 +3853,128 @@ while True:
                 ])
                 self.assertEqual(rc_zero_exec, 1)
 
+    def test_l1_uneven_baseline_regrow_and_m3_nvme_overlap_ratio(self) -> None:
+        by_id = {s["id"]: s for s in gate.CASE_SPECS}
+        perf_line = SAMPLE_STDERR.replace("kv_format=int8", "kv_format=fp8")
+        three_recs = perf_line + "\n" + perf_line + "\n" + perf_line + "\n"
+
+        def run_l1(min_before: int, min_peak: int, min_after: int, max_slots: int) -> dict:
+            last_req = {"generated_tokens": 64, "decode_s": 0.375, "spec_rounds": 16}
+            drafter = {"kind": "dflash2"}
+            stats_seq = iter([
+                {
+                    "kv": {"format": "fp8", "mapped_pages": 1024, "max_tokens": 1048576},
+                    "drafter": drafter,
+                    "last_request": last_req,
+                    "moe_cache": {"max_slots": max_slots},
+                    "spill": {"min_layer_live_slots": min_before, "elastic_layers": 40, "hit_pct": 99.0},
+                    "perf_gates": {"decode_graph": "ON(replays=16)", "fallback_notes": []},
+                },
+                {
+                    "kv": {"format": "fp8", "mapped_pages": 32768, "max_tokens": 1048576},
+                    "drafter": drafter,
+                    "last_request": last_req,
+                    "moe_cache": {"max_slots": max_slots},
+                    "spill": {"min_layer_live_slots": min_peak, "elastic_layers": 40, "hit_pct": 92.0},
+                    "perf_gates": {"decode_graph": "ON(replays=16)", "fallback_notes": []},
+                },
+                {
+                    "kv": {"format": "fp8", "mapped_pages": 1024, "max_tokens": 1048576},
+                    "drafter": drafter,
+                    "last_request": last_req,
+                    "moe_cache": {"max_slots": max_slots},
+                    "spill": {"min_layer_live_slots": min_after, "elastic_layers": 40, "hit_pct": 99.0},
+                    "perf_gates": {"decode_graph": "ON(replays=16)", "fallback_notes": []},
+                },
+            ])
+
+            @contextlib.contextmanager
+            def fake_l1_server(_bin: Path, _model: Path, _extra: list[str], _port: int, **_kw):
+                with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as tf:
+                    tf.write(three_recs)
+                    p = Path(tf.name)
+                try:
+                    yield "http://127.0.0.1:19972", p
+                finally:
+                    p.unlink(missing_ok=True)
+
+            with (
+                mock.patch.object(gate, "managed_server", fake_l1_server),
+                mock.patch.object(gate, "make_reuse_prompt", return_value="short_mock_prompt"),
+                mock.patch.object(gate, "_chat_completion", return_value="ok"),
+                mock.patch.object(gate, "_http_json", side_effect=lambda *_a, **_kw: next(stats_seq)),
+            ):
+                return gate._run_case(
+                    by_id["L1_long_ctx_kv_grow"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": Path("q4.gguf")},
+                    port=19972,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+
+        # Uneven baseline 250/251 -> shrink 180 -> regrow 250/251 MUST pass
+        l1_even_recovery = run_l1(min_before=250, min_peak=180, min_after=250, max_slots=251)
+        self.assertEqual(l1_even_recovery["min_layer_live_slots_before"], 250)
+        self.assertEqual(l1_even_recovery["min_layer_live_slots_after"], 250)
+        self.assertEqual(l1_even_recovery["max_layer_slots"], 251)
+        self.assertTrue(l1_even_recovery["regrow_recovered"])
+
+        # Incomplete recovery 250/251 -> shrink 180 -> 249/251 MUST fail
+        l1_short_recovery = run_l1(min_before=250, min_peak=180, min_after=249, max_slots=251)
+        self.assertFalse(l1_short_recovery["regrow_recovered"])
+
+        # M3 nvme_mmap passes --max-overlap-ratio 1.15; non-nvme_mmap omits it
+        for tier, expect_flag in (("nvme_mmap", True), ("vram", False)):
+            seen_cmds: list[list[str]] = []
+
+            @contextlib.contextmanager
+            def fake_m3_server(_bin: Path, _model: Path, _extra: list[str], _port: int, **_kw):
+                with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as tf:
+                    tf.write(perf_line + "\n" + perf_line + "\n")
+                    p = Path(tf.name)
+                try:
+                    yield "http://127.0.0.1:19971", p
+                finally:
+                    p.unlink(missing_ok=True)
+
+            def fake_subproc_run(cmd, **_kw):
+                seen_cmds.append(list(cmd))
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(gate, "detect_backing_tier", return_value={"tier": tier}),
+                mock.patch.object(gate, "managed_server", fake_m3_server),
+                mock.patch.object(gate.subprocess, "run", side_effect=fake_subproc_run),
+                mock.patch.object(gate, "_chat_completion", return_value="ok"),
+                mock.patch.object(
+                    gate,
+                    "_http_json",
+                    return_value={
+                        "kv": {"format": "fp8", "max_tokens": 32768},
+                        "drafter": {"kind": "none"},
+                        "last_request": {"generated_tokens": 64, "decode_s": 0.375, "spec_rounds": 16},
+                        "slots": {"max": 4},
+                        "perf_gates": {"decode_graph": "ON(replays=16)", "fallback_notes": []},
+                    },
+                ),
+            ):
+                m3_res = gate._run_case(
+                    by_id["M3_deepseek_paged_mla"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"deepseek_checkpoint": Path("ds.gguf")},
+                    port=19971,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+            self.assertTrue(m3_res["serve_identity_pass"])
+            self.assertEqual(len(seen_cmds), 1)
+            if expect_flag:
+                idx = seen_cmds[0].index("--max-overlap-ratio")
+                self.assertEqual(seen_cmds[0][idx + 1], "1.15")
+            else:
+                self.assertNotIn("--max-overlap-ratio", seen_cmds[0])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

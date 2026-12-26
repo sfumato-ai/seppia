@@ -120,6 +120,30 @@ void accumulate_expert_freq(std::vector<int64_t>* freq_out, const int32_t* host_
     }
 }
 
+void run_router_proj(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x, const void* router_w_ptr,
+                     int experts, int hidden, float* logits_out, const gpu::Facts& facts,
+                     const gpu::Paths& paths) {
+    const int tokens = x.rows;
+    const weights::Dense router_w{.data = router_w_ptr,
+                                  .rows = experts,
+                                  .cols = hidden,
+                                  .format = weights::DenseFormat::bf16};
+    if (tokens >= 1 && kernels::dense::supports_gemv(router_w, tokens)) {
+        if (!c.is_measuring()) {
+            kernels::dense::gemv(x.data, tokens, hidden, router_w, logits_out, facts, paths,
+                                 c.stream);
+        }
+        return;
+    }
+    auto blas_scope = c.scope();
+    auto blas_ws = c.alloc_ws(kernels::blas::k_default_workspace_bytes);
+    if (!c.is_measuring()) {
+        kernels::blas::bf16_gemm(x.data, hidden, router_w_ptr, hidden, logits_out, experts, true,
+                                 tokens, experts, hidden, blas_ws.data, blas_ws.bytes, c.stream,
+                                 paths.prefill_gemm, facts.sms);
+    }
+}
+
 bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                    const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                    const uint8_t* image_mask_dev, nn::Tensor<__nv_bfloat16> out,
@@ -199,12 +223,9 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
         auto slot_idx = c.alloc<int32_t>(tokens, cfg.top_k);
         auto wts = c.alloc<float>(tokens, cfg.top_k);
         auto out_f32 = c.alloc<float>(tokens, hidden);
-        auto blas_ws = c.alloc_ws(kernels::blas::k_default_workspace_bytes);
+        run_router_proj(c, x, lw.router_w, cfg.experts, hidden, logits.data, facts, paths);
         const int32_t* active_idx = idx.data;
         if (!c.is_measuring()) {
-            kernels::blas::bf16_gemm(x.data, hidden, lw.router_w, hidden, logits.data, cfg.experts,
-                                     true, tokens, cfg.experts, hidden, blas_ws.data, blas_ws.bytes,
-                                     c.stream, paths.prefill_gemm, facts.sms);
             kernels::moe::topk(logits.data, lw.router_bias, tokens, idx.data, wts.data, nullptr,
                                c.stream, moe_layer.shape, cfg.router_score,
                                cfg.routed_scaling_factor, lw.router_bias_vl, image_mask_dev);
@@ -252,11 +273,8 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
         auto act = c.alloc<__nv_bfloat16>(tokens * cfg.top_k, cfg.inter_size);
         auto down_buf = c.alloc<__nv_bfloat16>(tokens * cfg.top_k, hidden);
         auto route_ws_raw = c.alloc_ws(kernels::moe::route_scratch_bytes(tokens, moe_layer.shape));
-        auto blas_ws = c.alloc_ws(kernels::blas::k_default_workspace_bytes);
+        run_router_proj(c, x, lw.router_w, cfg.experts, hidden, logits.data, facts, paths);
         if (!c.is_measuring()) {
-            kernels::blas::bf16_gemm(x.data, hidden, lw.router_w, hidden, logits.data, cfg.experts,
-                                     true, tokens, cfg.experts, hidden, blas_ws.data, blas_ws.bytes,
-                                     c.stream, paths.prefill_gemm, facts.sms);
             kernels::moe::topk(logits.data, lw.router_bias, tokens, idx.data, wts.data, nullptr,
                                c.stream, moe_layer.shape, cfg.router_score,
                                cfg.routed_scaling_factor, lw.router_bias_vl, image_mask_dev);

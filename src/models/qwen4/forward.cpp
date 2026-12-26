@@ -3191,7 +3191,7 @@ void Qwen4Runtime::seal_step_all_layers(int m, const int32_t* block_table,
 bool Qwen4Runtime::wants_sparse_qsa(int max_kv_tokens) const noexcept {
     const QsaDims d = qsa_dims_of(model_);
     return d.top_blocks > 0 && state_->max_qsa_blocks > d.top_blocks &&
-           max_kv_tokens > d.idx_budget;
+           (force_sparse_qsa_warmup_ || max_kv_tokens > d.idx_budget);
 }
 
 bool Qwen4Runtime::can_overlap_draft_ctx_proj(int rows) const noexcept {

@@ -958,6 +958,7 @@ class Qwen4Runtime final : public ModelRuntime {
     draft::DraftCostModel solo_draft_policy_{};
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;
+    bool force_sparse_qsa_warmup_ = false;
 };
 
 }  // namespace seppia::models::qwen4

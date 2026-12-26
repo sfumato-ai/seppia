@@ -1695,31 +1695,63 @@ struct PlannerState {
             }
         }
         const DeviceSnapshot& primary = devices.front();
+        const auto finalize_infeasible = [&]() {
+            best.resolved_kv_format = preferred_format;
+            best.mem_bw_gbps = primary.facts.mem_bw_gbps;
+            best.resident_layers = 0;
+            best.total_layers = 0;
+            best.resident_ratio = 0.0;
+            best.cards.clear();
+            const std::size_t static_bytes = sum_bytes({
+                footprint.static_dense_bytes,
+                request.is_embed_host.value_or(false) ? std::size_t{0} : footprint.embed_bytes,
+                (request.lm_head_q6 && footprint.lm_head_q6_bytes > 0)
+                    ? footprint.lm_head_q6_bytes
+                    : footprint.lm_head_bytes,
+                request.vision_mode == VisionMode::resident ? footprint.vision_bytes
+                                                            : std::size_t{0},
+                footprint.pruned_unembed_bytes,
+            });
+            for (std::size_t idx = 0; idx < devices.size(); ++idx) {
+                CardAllocation& card = best.cards.emplace_back();
+                card.device_id = devices[idx].device_id;
+                const auto& acc = observed.limits[idx].account;
+                card.vram_floor_bytes = acc.floor_bytes;
+                card.estimated_free_vram_bytes = acc.free_bytes;
+                if (idx == 0) card.static_weights_bytes = static_bytes;
+            }
+        };
         if (request.dense_repack == DenseRepackMode::fp8 && !primary.facts.has_fp8) {
             best.reject_reason = "dense FP8 repack requires an FP8-capable GPU (sm_89+)";
+            finalize_infeasible();
             return std::move(best);
         }
         if (request.kv_resident_mode == KvResidentMode::fixed) {
             if (request.kv_resident_tokens <= 0) {
                 best.reject_reason = "--kv-resident tokens must be positive";
+                finalize_infeasible();
                 return std::move(best);
             }
             if (!footprint.kv_resident.supported) {
                 best.reject_reason = "--kv-resident is not supported by this model family";
+                finalize_infeasible();
                 return std::move(best);
             }
             if (primary.is_unified_memory) {
                 best.reject_reason = "--kv-resident is not supported on unified-memory GPUs";
+                finalize_infeasible();
                 return std::move(best);
             }
             if (!primary.facts.can_map_host_memory) {
                 best.reject_reason =
                     "--kv-resident requires CUDA mapped host memory (can_map_host_memory)";
+                finalize_infeasible();
                 return std::move(best);
             }
             if (request.is_kv_format_explicit && kv::is_sealed(request.kv_format)) {
                 best.reject_reason = "--kv-resident does not support sealed KV format " +
                                      std::string(kv::name_of(request.kv_format));
+                finalize_infeasible();
                 return std::move(best);
             }
             const kv::Format check_fmt =
@@ -1733,6 +1765,7 @@ struct PlannerState {
                       }();
             if (kv::is_sealed(check_fmt)) {
                 best.reject_reason = "--kv-resident requires an unsealed KV format";
+                finalize_infeasible();
                 return std::move(best);
             }
             const KvFormatFootprint& check_layout =
@@ -1747,6 +1780,7 @@ struct PlannerState {
                     "--kv-resident tokens (" + std::to_string(request.kv_resident_tokens) +
                     ") is below minimum required (" +
                     std::to_string(min_pages * std::max(1, check_layout.page_tokens)) + " tokens)";
+                finalize_infeasible();
                 return std::move(best);
             }
         }
@@ -2031,6 +2065,7 @@ struct PlannerState {
                 best.reject_reason += format_kv_fit_hint(max_ctx_by_fmt, preferred_format,
                                                          target.tokens);
             }
+            finalize_infeasible();
             return std::move(best);
         }
         if (best.has_spilled_experts && best.resolved_spill_mode == SpillMode::gpu) {
@@ -2336,12 +2371,16 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
     std::string out;
     out += "GPU Memory Plan: ";
     out += plan.is_feasible ? "FEASIBLE\n" : ("INFEASIBLE (" + plan.reject_reason + ")\n");
-    out += "  kv_format=" + std::string(kv::name_of(plan.resolved_kv_format)) +
+    out += (plan.is_feasible ? "  kv_format=" : "  requested_kv_format=") +
+           std::string(kv::name_of(plan.resolved_kv_format)) +
            " ctx=" + std::to_string(plan.fitted_ctx_tokens) +
            " embed_host=" + (plan.is_embed_host ? "on" : "off") +
            " dense_fp8_repack=" + (plan.dense_fp8_repack ? "on" : "off") +
            " vision=" + std::string(name_of(plan.vision_mode)) +
            " rec_max_slots=" + std::to_string(plan.recommended_max_slots);
+    if (!plan.is_feasible && plan.refusal.shortfall_bytes > 0) {
+        out += " shortfall=" + format_mib(plan.refusal.shortfall_bytes) + " MiB";
+    }
     if (plan.lm_head_q6) out += " lm_head_q6=on";
     if (plan.uses_kv_resident()) out += " kv_resident=" + std::to_string(plan.resident_pages) + "p";
     if (plan.has_spilled_experts) {

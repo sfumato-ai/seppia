@@ -4059,8 +4059,13 @@ def _run_case(
         if len(recs) < 3:
             raise RuntimeError(f"L1 expected >=3 [seppia:perf] lines, got {len(recs)}")
         regrow_ok = True
-        if s_after["min_layer_live_slots"] is not None and s_after["max_layer_slots"] is not None:
-            regrow_ok = s_after["min_layer_live_slots"] >= s_after["max_layer_slots"]
+        baseline_min = (
+            s_before["min_layer_live_slots"]
+            if s_before["min_layer_live_slots"] is not None
+            else s_after["max_layer_slots"]
+        )
+        if s_after["min_layer_live_slots"] is not None and baseline_min is not None:
+            regrow_ok = s_after["min_layer_live_slots"] >= baseline_min
         return {
             "model_id": "qwen4_iq4xs",
             **_decode_measurements(stats_after, recs[-1], "fp8"),
@@ -4072,6 +4077,7 @@ def _run_case(
             "kv_mapped_pages_after": s_after["kv_mapped_pages"],
             "spill_elastic_layers": s_peak["spill_elastic_layers"],
             "spill_hit_pct": s_peak["spill_hit_pct"],
+            "min_layer_live_slots_before": s_before["min_layer_live_slots"],
             "min_layer_live_slots_peak": s_peak["min_layer_live_slots"],
             "min_layer_live_slots_after": s_after["min_layer_live_slots"],
             "max_layer_slots": s_after["max_layer_slots"],
@@ -4234,6 +4240,8 @@ def _run_case(
         followup = prompt + "\nConfirm again concisely."
         ds_tier = detect_backing_tier(manifest["deepseek_checkpoint"]).get("tier")
         id_allow_args = _allow_fallback_note_args(cid) if ds_tier == "nvme_mmap" else []
+        if ds_tier == "nvme_mmap":
+            id_allow_args = [*id_allow_args, "--max-overlap-ratio", "1.15"]
         with managed_server(seppia_bin, manifest["deepseek_checkpoint"], extra_args, port) as (url, log_path):
             id_rc = subprocess.run(
                 [

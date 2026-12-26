@@ -4921,6 +4921,66 @@ void test_m3_deepseek_nvme_tier_static_prefix_retry_and_fit() {
     SEPPIA_TEST_CHECK(retried_pressure->demand_bytes + shortfall <= pressure->demand_bytes);
 }
 
+void test_issue640_infeasible_plan_diagnostic_format_and_cards() {
+    gpu::ModelFootprint fp{};
+    fp.num_layers = 32;
+    fp.static_dense_bytes = 20 * k_gib;
+    fp.embed_bytes = 1 * k_gib;
+    fp.lm_head_bytes = 1 * k_gib;
+    fp.prefill = gpu::WorkingSet{512 * k_mib};
+    fp.decode_scratch_bytes = 256 * k_mib;
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 64 * k_kib, 0};
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::seal3)] = {16, 32 * k_kib, 0};
+    fp.default_kv_format = kv::Format::fp8;
+
+    gpu::DeviceSnapshot dev8 = make_dev(0, 8, 7, false, false, true);
+    dev8.facts.mem_bw_gbps = 448;
+    const std::array<gpu::DeviceSnapshot, 1> devs{dev8};
+    const gpu::HostSnapshot host = make_host(32, 24, false);
+
+    gpu::PlanRequest req{};
+    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 8192};
+    req.kv_format = kv::Format::seal3;
+    req.is_kv_format_explicit = true;
+    req.is_embed_host = false;
+
+    const gpu::MemoryPlan plan = gpu::plan_memory(devs, host, fp, req);
+    SEPPIA_TEST_CHECK(!plan.is_feasible);
+    SEPPIA_TEST_EQ(plan.resolved_kv_format, kv::Format::seal3);
+    SEPPIA_TEST_EQ(plan.resident_layers, 0);
+    SEPPIA_TEST_EQ(plan.total_layers, 0);
+    SEPPIA_TEST_EQ(plan.resident_ratio, 0.0);
+    SEPPIA_TEST_CHECK(!plan.spec_plan.has_value());
+    SEPPIA_TEST_EQ(plan.cards.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(plan.cards[0].device_id, 0);
+    SEPPIA_TEST_EQ(plan.cards[0].static_weights_bytes, 22 * k_gib);
+    SEPPIA_TEST_CHECK(plan.cards[0].vram_floor_bytes > 0);
+    SEPPIA_TEST_EQ(plan.cards[0].estimated_free_vram_bytes, 7 * k_gib);
+
+    const std::string text = gpu::format_plan(plan, false);
+    SEPPIA_TEST_CHECK(text.find("GPU Memory Plan: INFEASIBLE") != std::string::npos);
+    SEPPIA_TEST_CHECK(text.find("requested_kv_format=seal3") != std::string::npos);
+    SEPPIA_TEST_CHECK(text.find("  kv_format=") == std::string::npos);
+    SEPPIA_TEST_CHECK(text.find("shortfall=") != std::string::npos);
+    SEPPIA_TEST_CHECK(text.find("gpu[0]: static=22.00 GiB") != std::string::npos);
+    SEPPIA_TEST_CHECK(text.find("est_free=7.00 GiB") != std::string::npos);
+    SEPPIA_TEST_CHECK(text.find("bw=448 GB/s") != std::string::npos);
+    SEPPIA_TEST_CHECK(text.find("residency:") == std::string::npos);
+    SEPPIA_TEST_CHECK(text.find("spec:") == std::string::npos);
+
+    const auto j = nlohmann::json::parse(gpu::format_plan(plan, true));
+    SEPPIA_TEST_CHECK(!j.at("is_feasible").get<bool>());
+    SEPPIA_TEST_EQ(j.at("resolved_kv_format").get<std::string>(), std::string("seal3"));
+    SEPPIA_TEST_EQ(j.at("resident_layers").get<int>(), 0);
+    SEPPIA_TEST_EQ(j.at("total_layers").get<int>(), 0);
+    SEPPIA_TEST_EQ(j.at("resident_ratio").get<double>(), 0.0);
+    SEPPIA_TEST_CHECK(!j.contains("spec"));
+    SEPPIA_TEST_EQ(j.at("cards").size(), std::size_t{1});
+    SEPPIA_TEST_EQ(j.at("cards")[0].at("device_id").get<int>(), 0);
+    SEPPIA_TEST_EQ(j.at("cards")[0].at("static_weights_bytes").get<std::size_t>(), 22 * k_gib);
+    SEPPIA_TEST_EQ(j.at("cards")[0].at("estimated_free_vram_bytes").get<std::size_t>(), 7 * k_gib);
+}
+
 }  // namespace
 
 int main() {
@@ -4969,5 +5029,6 @@ int main() {
         test_format_plan_json_emits_wddm_parking_and_pin_limit();
         test_issue638_direct_elastic_gpu_and_zero_park_bounce_when_host_off();
         test_m3_deepseek_nvme_tier_static_prefix_retry_and_fit();
+        test_issue640_infeasible_plan_diagnostic_format_and_cards();
     });
 }

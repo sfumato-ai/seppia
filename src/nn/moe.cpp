@@ -31,6 +31,29 @@ const kernels::moe::cache::Plane* find_plane(const kernels::moe::cache::Table& t
     return nullptr;
 }
 
+void run_router_proj(Ctx& c, Tensor<const __nv_bfloat16> x, const __nv_bfloat16* router_w,
+                     int experts, int hidden, Tensor<float> logits, std::size_t blas_ws_bytes,
+                     const gpu::Facts& f, const gpu::Paths& p) {
+    const int tokens = x.rows;
+    const weights::Dense w{.data = router_w,
+                           .rows = experts,
+                           .cols = hidden,
+                           .format = weights::DenseFormat::bf16};
+    if (tokens >= 1 && kernels::dense::supports_gemv(w, tokens)) {
+        if (!c.is_measuring()) {
+            kernels::dense::gemv(x.data, tokens, hidden, w, logits.data, f, p, c.stream);
+        }
+        return;
+    }
+    auto blas_scope = c.scope();
+    auto blas_ws = c.alloc_ws(blas_ws_bytes);
+    if (!c.is_measuring()) {
+        kernels::blas::bf16_gemm(x.data, hidden, router_w, hidden, logits.data, experts, true,
+                                 tokens, experts, hidden, blas_ws.data, blas_ws.bytes, c.stream,
+                                 p.prefill_gemm, f.sms);
+    }
+}
+
 StageBinding bind_stage(Ctx& c, const weights::Expert& cached, const kernels::moe::cache::Table& t,
                         bool is_gate_up, int stage_slots) {
     StageBinding out{cached, {}};
@@ -322,14 +345,8 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
     Tensor<float> logits_buf{};
     if (logits == nullptr && self.router_w != nullptr) {
         logits_buf = c.alloc<float>(tokens, self.shape.experts);
-        auto blas_scope = c.scope();
-        auto blas_ws = c.alloc_ws(self.blas_workspace_bytes);
-        if (!c.is_measuring()) {
-            kernels::blas::bf16_gemm(x.data, self.shape.hidden, self.router_w, self.shape.hidden,
-                                     logits_buf.data, self.shape.experts, true, tokens,
-                                     self.shape.experts, self.shape.hidden, blas_ws.data,
-                                     blas_ws.bytes, c.stream, p.prefill_gemm, f.sms);
-        }
+        run_router_proj(c, x, self.router_w, self.shape.experts, self.shape.hidden, logits_buf,
+                        self.blas_workspace_bytes, f, p);
         logits = logits_buf.data;
     }
 
@@ -875,14 +892,8 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
         Tensor<float> logits_buf{};
         if (logits == nullptr && router_w != nullptr) {
             logits_buf = c.alloc<float>(tokens, shape.experts);
-            auto blas_scope = c.scope();
-            auto blas_ws = c.alloc_ws(blas_workspace_bytes);
-            if (!c.is_measuring()) {
-                kernels::blas::bf16_gemm(x.data, shape.hidden, router_w, shape.hidden,
-                                         logits_buf.data, shape.experts, true, tokens,
-                                         shape.experts, shape.hidden, blas_ws.data, blas_ws.bytes,
-                                         c.stream, p.prefill_gemm, f.sms);
-            }
+            run_router_proj(c, x, router_w, shape.experts, shape.hidden, logits_buf,
+                            blas_workspace_bytes, f, p);
             logits = logits_buf.data;
         }
 

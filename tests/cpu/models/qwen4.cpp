@@ -1796,7 +1796,7 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
         static_cast<std::size_t>(pin.config.vocab_size) * sizeof(float);
     SEPPIA_TEST_CHECK(q4_fp.decode_scratch_bytes >=
                       q4_base + q8_ws + gdn_extra + ple_qsa_extra + sampler_logits_extra);
-    SEPPIA_TEST_CHECK(q4_fp.expected_warm_graph_count >= 26);
+    SEPPIA_TEST_CHECK(q4_fp.expected_warm_graph_count >= 54);
 
     models::FootprintProbeInput pin_drafter = pin;
     pin_drafter.has_drafter = true;
