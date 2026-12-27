@@ -161,8 +161,7 @@ Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_
       emit_linear_tree_(emit_linear_tree),
       ctx_(max_ctx_tokens),
       max_tokens_(std::clamp(settings.max_tokens, 1, k_gamma)),
-      shared_(shared_weights),
-      activity_done_(cuda::Event::create(cudaEventDisableTiming)) {
+      shared_(shared_weights) {
     SEPPIA_CHECK(max_ctx_tokens >= 2 * k_block, "draft::dspark: max_ctx_tokens must be >= 16");
     SEPPIA_CHECK(shared_.embed.data != nullptr && shared_.embed_norm_dev != nullptr &&
                      shared_.unembed.data != nullptr,
@@ -205,6 +204,7 @@ Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_
     const std::size_t need_va =
         static_cast<std::size_t>(ctx_) * k_dspark_kv_bytes_per_token * 2u + (std::size_t{1} << 30);
     if (cuda::vmm_supported()) heap_.reserve(std::max(k_heap_va_reserve_bytes, need_va));
+    activity_done_ = cuda::Event::create(cudaEventDisableTiming);
     const std::filesystem::path weights_file = resolve_weights_file(settings, model_path);
     load_weights(weights_file, stream);
     init_scratch_and_shortlist(settings.shortlist_path, stream);

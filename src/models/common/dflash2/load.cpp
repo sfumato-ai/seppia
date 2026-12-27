@@ -890,9 +890,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
       step_cost_ratio_((settings.min_confidence_explicit && settings.min_confidence <= 0.0f)
                            ? 0.0f
                            : k_default_step_cost_ratio),
-      c0_ratio_(k_default_c0_ratio),
-      trim_stream_(cuda::OwnedStream::create()),
-      activity_done_(cuda::Event::create(cudaEventDisableTiming)) {
+      c0_ratio_(k_default_c0_ratio) {
     paths_ = draft_paths(facts_);
     const auto ckpt_path = resolve_dflash2_path(settings, model_path);
     cfg_ = load_config(ckpt_path);
@@ -980,6 +978,8 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     kv_ring_bytes_ = cfg_.total_kv_ring_bytes(max_ctx_tokens, full_ring_cap_, layer_ring_slots_,
                                               layer_ring_offsets_);
     SEPPIA_CHECK(kv_ring_bytes_ == choice.neural_slot_bytes, "dflash2: ring capacity changed");
+    trim_stream_ = cuda::OwnedStream::create();
+    activity_done_ = cuda::Event::create(cudaEventDisableTiming);
     arena_ = cuda::DeviceBuffer(selected->arena_bytes);
     cuda::Uploader uploader;
     cuda::DeviceBuffer stage(selected->stage_bytes);
