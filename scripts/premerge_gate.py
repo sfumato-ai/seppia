@@ -135,6 +135,7 @@ def step_lint(base: str | None = None) -> None:
     _run([py, "scripts/perf_lint.py", "--strict"])
     _run([py, "scripts/check_test_matrix.py", "--static", "--strict"])
     _run([py, "scripts/mutation_audit.py", "--lint"])
+    _run([py, "scripts/mutation_audit.py", "--mode", "lint-suppressions", "--strict"])
     self_tests = [
         "scripts/test_gate_contract.py",
         "scripts/test_check_test_matrix.py",
@@ -233,6 +234,7 @@ def main(argv: list[str] | None = None) -> int:
             "dead-kernels",
             "ctest-l0",
             "gpu",
+            "mutate",
             "release-gpu",
         ),
         default=None,
@@ -240,9 +242,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--build", default="build", help="CMake build directory (default: build)")
     ap.add_argument("--filter", default=None, help="Optional regex passed to ctest -R / cuda sanitizers")
     ap.add_argument("--baseline", default=None, help="Optional spills ratchet baseline JSON")
-    ap.add_argument("--base", default=None, help="Optional git base ref for diff-scoped dead-wiring lint check")
+    ap.add_argument("--base", default=None, help="Optional git base ref for diff-scoped dead-wiring / mutate check")
     ap.add_argument("--repeat", type=int, default=5, help="Repeat count for ctest-mt (default: 5)")
-    ap.add_argument("--jobs", type=int, default=None, help="Parallel CTest workers for CPU/MT steps (default: all CPU cores)")
+    ap.add_argument("--jobs", type=int, default=None, help="Parallel CTest/mutation workers (default: all CPU cores)")
+    ap.add_argument("--cpu-only", action="store_true", help="Restrict --step mutate to CPU tests")
+    ap.add_argument("--json-out", default=None, help="Optional JSON report path for --step mutate")
     ap.add_argument("--bin", dest="seppia_bin", default=None, help="seppia binary for --step release-gpu")
     ap.add_argument("--manifest", default=None, help="Checkpoint manifest JSON for --step release-gpu")
     ap.add_argument("--compare-baseline", default=None, help="Release baseline JSON for --step release-gpu")
@@ -300,6 +304,30 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.step == "gpu":
         step_gpu(build_dir, args.filter, args.baseline)
+        return 0
+    if args.step == "mutate":
+        diff_base = args.base or _detect_dead_wiring_base()
+        diff_range = f"{diff_base}..HEAD" if diff_base else "WORKTREE"
+        cmd = [
+            sys.executable,
+            "scripts/mutation_audit.py",
+            "--mode",
+            "diff",
+            "--diff",
+            diff_range,
+            "--build",
+            str(build_dir),
+            "--max-timeout",
+            "30",
+            "--strict",
+        ]
+        if args.jobs:
+            cmd += ["--jobs", str(args.jobs)]
+        if args.cpu_only or not has_nvidia_gpu():
+            cmd.append("--cpu-only")
+        if args.json_out:
+            cmd += ["--json-out", args.json_out]
+        _run(cmd)
         return 0
 
     step_lint(args.base)

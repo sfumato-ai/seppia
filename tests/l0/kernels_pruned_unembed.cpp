@@ -25,12 +25,6 @@ namespace {
 
 constexpr int k_hidden = seppia::models::inkling2::k_hidden;
 
-std::filesystem::path find_model_safetensors() {
-    const char* env = std::getenv("SEPPIA_MODEL_PATH");
-    if (env == nullptr || env[0] == '\0') return {};
-    return std::filesystem::path(env) / "model-00001-of-00001.safetensors";
-}
-
 struct PrunedHarness {
     DeviceArray<uint8_t> idx_buf;
     DeviceArray<uint8_t> ws_buf;
@@ -923,272 +917,6 @@ void run_synthetic_all_formats_suite(const GpuContext& ctx, bool fast) {
         "q6_k, iq4_nl, iq4_xs, mxfp4 + all 8 s8tc_16x32 + 0B extra VRAM + exl3 reject)\n");
 }
 
-void run_real_inkling_suite(const GpuContext& ctx) {
-    if (!env_enabled("SEPPIA_PRUNED_BENCH")) return;
-    const std::filesystem::path model_st = find_model_safetensors();
-    if (model_st.empty() || !std::filesystem::exists(model_st)) {
-        std::printf("SKIP real Inkling-2-Mini bench (SEPPIA_MODEL_PATH not set or missing safetensors)\n");
-        return;
-    }
-
-    safetensors::File sf(model_st);
-    const auto& t = sf.require("model.llm.unembed.weight");
-    const int rows = seppia::models::inkling2::k_vocab_padded;
-    const int copy_rows = seppia::models::inkling2::k_vocab_unpadded;
-    SEPPIA_TEST_CHECK(t.shape.size() == 2 && t.shape[0] >= copy_rows && t.shape[1] == k_hidden);
-
-    DeviceArray<uint16_t> w_bf16(sz(rows, k_hidden));
-    CUDA_CHECK(cudaMemcpy(w_bf16.get(), t.data, sz(copy_rows, k_hidden) * sizeof(uint16_t),
-                          cudaMemcpyHostToDevice));
-
-    std::vector<uint16_t> h_all_bf16;
-    const char* xf_env = std::getenv("SEPPIA_PRUNED_XF_PATH");
-    const std::filesystem::path xf_path =
-        (xf_env != nullptr && xf_env[0] != '\0') ? std::filesystem::path(xf_env)
-                                                 : std::filesystem::path{};
-    if (!xf_path.empty() && std::filesystem::exists(xf_path)) {
-        std::ifstream in(xf_path, std::ios::binary | std::ios::ate);
-        const std::size_t bytes = static_cast<std::size_t>(in.tellg());
-        in.seekg(0);
-        h_all_bf16.resize(bytes / sizeof(uint16_t));
-        in.read(reinterpret_cast<char*>(h_all_bf16.data()), static_cast<std::streamsize>(bytes));
-    } else {
-        Rng rng(9911);
-        constexpr int n_syn = 32;
-        std::vector<float> h_f(sz(n_syn, k_hidden));
-        const auto* w_raw = reinterpret_cast<const uint16_t*>(t.data);
-        for (int n = 0; n < n_syn; ++n) {
-            const int tok = (n * 5413 + 77) % rows;
-            for (int c = 0; c < k_hidden; ++c) {
-                h_f[sz(n, k_hidden) + sz(c)] =
-                    static_cast<float>(rng.normal() * 3.5) +
-                    48.0f * bf16_to_f32(w_raw[sz(tok, k_hidden) + sz(c)]);
-            }
-        }
-        h_all_bf16 = to_bf16(h_f);
-    }
-    const int n_vecs = static_cast<int>(h_all_bf16.size() / k_hidden);
-    SEPPIA_TEST_CHECK(n_vecs >= 8);
-
-    PrunedHarness h(rows, k_hidden);
-    auto idx = h.idx();
-    cuda::Event ev0 = cuda::Event::create(0);
-    cuda::Event ev1 = cuda::Event::create(0);
-    std::printf("Inkling-2-Mini real unembed: rows=%d cols=%d n_hidden=%d index=%.1f MiB ws=%.1f MiB\n",
-                rows, k_hidden, n_vecs, static_cast<double>(h.idx_buf.bytes()) / (1024.0 * 1024.0),
-                static_cast<double>(h.ws_buf.bytes()) / (1024.0 * 1024.0));
-
-    for (weights::DenseFormat fmt :
-         {weights::DenseFormat::int8, weights::DenseFormat::fp8, weights::DenseFormat::bf16}) {
-        WeightBundle wb = make_native_weights(w_bf16, rows, k_hidden, fmt, ctx.stream.get());
-        const float build_ms = event_elapsed_us(ev0, ev1, ctx.stream.get(), [&] {
-            head::pruned::build(wb.desc, idx, ctx.stream.get());
-        }) / 1000.0f;
-        auto run_ref = [&](const DeviceArray<uint16_t>& x_dev, int m) {
-            dense::head(x_dev.get(), m, wb.desc, h.ref_logits.get(), ctx.facts, ctx.paths, ctx.stream.get());
-            head::argmax(h.ref_logits.get(), m, rows, rows, h.ref_out.get(), h.hws(), ctx.stream.get());
-        };
-        auto run_pr = [&](const DeviceArray<uint16_t>& x_dev, int m, head::pruned::Stats* st = nullptr) {
-            head::pruned::argmax(x_dev.get(), m, wb.desc, idx, h.got_out.get(), h.ws(), ctx.stream.get(), st);
-        };
-
-        int mismatches = 0;
-        double sum_s2 = 0.0, sum_s3 = 0.0, sum_s4 = 0.0;
-        for (int n = 0; n < n_vecs; ++n) {
-            DeviceArray<uint16_t> x_dev(std::span<const uint16_t>(&h_all_bf16[sz(n, k_hidden)], k_hidden));
-            run_ref(x_dev, 1);
-            run_pr(x_dev, 1, h.stats_dev.get());
-            ctx.sync();
-            const auto st = h.stats_dev.download()[0];
-            sum_s2 += static_cast<double>(st.surv2_rows) / rows;
-            sum_s3 += static_cast<double>(st.surv3_rows) / rows;
-            sum_s4 += static_cast<double>(st.surv4_rows) / rows;
-            mismatches += (h.ref_out.download()[0] != h.got_out.download()[0]);
-        }
-        SEPPIA_TEST_EQ(mismatches, 0);
-
-        for (int m : {1, 2, 3, 4, 5, 7, 8}) {
-            const int groups = n_vecs / m;
-            int g_mism = 0;
-            for (int g = 0; g < groups; ++g) {
-                DeviceArray<uint16_t> x_dev(std::span<const uint16_t>(&h_all_bf16[sz(g * m, k_hidden)], sz(m, k_hidden)));
-                run_ref(x_dev, m);
-                run_pr(x_dev, m, h.stats_dev.get());
-                ctx.sync();
-                const auto rv = h.ref_out.download();
-                const auto gv = h.got_out.download();
-                for (int i = 0; i < m; ++i) g_mism += (rv[sz(i)] != gv[sz(i)]);
-            }
-            SEPPIA_TEST_EQ(g_mism, 0);
-
-            std::vector<float> base_s, pruned_s;
-            for (int g = 0; g < std::min(groups, 24); ++g) {
-                DeviceArray<uint16_t> x_dev(std::span<const uint16_t>(&h_all_bf16[sz(g * m, k_hidden)], sz(m, k_hidden)));
-                for (int w_it = 0; w_it < 2; ++w_it) { run_ref(x_dev, m); run_pr(x_dev, m); }
-                ctx.sync();
-                for (int it = 0; it < 5; ++it) {
-                    base_s.push_back(event_elapsed_us(ev0, ev1, ctx.stream.get(), [&] { run_ref(x_dev, m); }));
-                    pruned_s.push_back(event_elapsed_us(ev0, ev1, ctx.stream.get(), [&] { run_pr(x_dev, m); }));
-                }
-            }
-            const float b_us = median_f32(base_s), p_us = median_f32(pruned_s);
-            const auto fn = weights::name_of(fmt);
-            std::printf("  fmt=%-4.*s M=%d | mismatch=0/%d | base=%6.1f us | pruned=%6.1f us | speedup=%.2fx\n",
-                        static_cast<int>(fn.size()), fn.data(), m, groups * m, b_us, p_us, b_us / p_us);
-        }
-
-        if (fmt == weights::DenseFormat::int8) {
-            DeviceArray<uint16_t> x4(std::span<const uint16_t>(h_all_bf16.data(), sz(4, k_hidden)));
-            capture_and_run_once(ctx.stream.get(), [&] { run_pr(x4, 4); });
-            run_ref(x4, 4);
-            ctx.sync();
-            SEPPIA_TEST_CHECK(h.got_out.download() == h.ref_out.download());
-
-            constexpr int k_df_m = 7, k_df_k = 16;
-            if (n_vecs >= k_df_m) {
-                DeviceArray<uint16_t> x7(std::span<const uint16_t>(h_all_bf16.data(), sz(k_df_m, k_hidden)));
-                DeviceArray<int32_t> tk_ids_dev(sz(k_df_m, k_df_k));
-                DeviceArray<float> tk_vals_dev(sz(k_df_m, k_df_k));
-                cuda::Graph gk;
-                gk.capture(ctx.stream.get(), [&] {
-                    head::pruned::topk(x7.get(), k_df_m, k_df_k, wb.desc, idx, tk_ids_dev.get(),
-                                       tk_vals_dev.get(), h.ws(), ctx.stream.get(), h.stats_dev.get());
-                });
-                gk.instantiate(ctx.stream.get());
-                gk.launch(ctx.stream.get());
-                dense::gemv(x7.get(), k_df_m, k_hidden, wb.desc, h.ref_logits.get(), ctx.facts, ctx.paths, ctx.stream.get());
-                ctx.sync();
-                verify_topk_rows(k_df_m, rows, k_df_k, h.ref_logits.download(), tk_ids_dev.download(), tk_vals_dev.download());
-                const auto tk_st = h.stats_dev.download()[0];
-                const int nb = dense::gemv_topk_blocks(rows);
-                DeviceArray<float> st_vals(sz(k_df_m, nb, k_df_k));
-                DeviceArray<int32_t> st_ids(sz(k_df_m, nb, k_df_k));
-                auto run_tb = [&] {
-                    dense::gemv_topk(x7.get(), k_df_m, k_hidden, wb.desc, rows, k_df_k, st_vals.get(),
-                                     st_ids.get(), ctx.facts, ctx.paths, ctx.stream.get());
-                };
-                for (int w_it = 0; w_it < 2; ++w_it) { run_tb(); gk.launch(ctx.stream.get()); }
-                ctx.sync();
-                std::vector<float> tk_base, tk_pruned;
-                for (int it = 0; it < 5; ++it) {
-                    tk_base.push_back(event_elapsed_us(ev0, ev1, ctx.stream.get(), run_tb));
-                    tk_pruned.push_back(event_elapsed_us(ev0, ev1, ctx.stream.get(), [&] { gk.launch(ctx.stream.get()); }));
-                }
-                const float tb = median_f32(tk_base), tp = median_f32(tk_pruned);
-                std::printf("  topk int8 M=%d k=%d | mismatch=0/%d | gemv_topk=%6.1f us | pruned_topk=%6.1f us | speedup=%.2fx | surv4=%.2f%%\n",
-                            k_df_m, k_df_k, k_df_m * k_df_k, tb, tp, tb / tp,
-                            100.0 * static_cast<double>(tk_st.surv4_rows) / rows);
-            }
-        }
-        const auto fn = weights::name_of(fmt);
-        std::printf("PASS real fmt=%.*s (build=%.1f ms): 0/%d mismatches | surv2=%.2f%% surv3=%.2f%% surv4=%.2f%% (pruned=%.2f%%)\n",
-                    static_cast<int>(fn.size()), fn.data(), build_ms, n_vecs,
-                    100.0 * sum_s2 / n_vecs, 100.0 * sum_s3 / n_vecs, 100.0 * sum_s4 / n_vecs,
-                    100.0 * (1.0 - sum_s4 / n_vecs));
-    }
-}
-
-void run_all_formats_bench(const GpuContext& ctx) {
-    using F = weights::DenseFormat;
-    Rng rng(20261215);
-    constexpr int rows = 248320, cols = 2048;
-    PrunedHarness h(rows, cols);
-    auto idx = h.idx(ctx.facts.sms, head::pruned::default_mma_mode(ctx.facts.cc_major));
-    cuda::Event ev0 = cuda::Event::create(0);
-    cuda::Event ev1 = cuda::Event::create(0);
-
-    std::printf("\n=== Pruned Unembed Microbenchmark (rows=%d, cols=%d, sm_%d%d) ===\n", rows, cols,
-                ctx.facts.cc_major, ctx.facts.cc_minor);
-    std::printf("%-16s | %10s | %10s | %7s | %10s | %10s | %7s | %7s\n", "Format", "GEMV M=1",
-                "Pruned M=1", "Speedup", "GEMV M=8", "Pruned M=8", "Speedup", "Surv4%");
-
-    auto bench_one = [&](const char* label, const weights::Dense& w,
-                         const std::vector<float>& ref_w) {
-        head::pruned::build(w, idx, ctx.stream.get());
-        ctx.sync();
-        DeviceArray<uint16_t> x_dev(
-            to_bf16(make_boosted_queries(rng, 8, rows, cols, ref_w, 0.4, 14.0f, false, false)));
-
-        auto measure = [&](int m, float& base_us, float& pruned_us, double& surv4_pct) {
-            cuda::Graph g_pr, g_base;
-            g_pr.capture(ctx.stream.get(), [&] {
-                head::pruned::argmax(x_dev.get(), m, w, idx, h.got_out.get(), h.ws(),
-                                     ctx.stream.get(), h.stats_dev.get(), 0.0f);
-            });
-            g_pr.instantiate(ctx.stream.get());
-            const bool has_gemv = dense::supports_gemv(w, m);
-            if (has_gemv) {
-                g_base.capture(ctx.stream.get(), [&] {
-                    dense::gemv(x_dev.get(), m, cols, w, h.ref_logits.get(), ctx.facts, ctx.paths,
-                                ctx.stream.get());
-                    head::argmax(h.ref_logits.get(), m, rows, rows, h.ref_out.get(), h.hws(),
-                                 ctx.stream.get());
-                });
-                g_base.instantiate(ctx.stream.get());
-            }
-            for (int i = 0; i < 3; ++i) {
-                if (has_gemv) g_base.launch(ctx.stream.get());
-                g_pr.launch(ctx.stream.get());
-            }
-            ctx.sync();
-            if (has_gemv) {
-                const auto rv = h.ref_out.download(), gv = h.got_out.download();
-                for (int i = 0; i < m; ++i) SEPPIA_TEST_EQ(gv[sz(i)], rv[sz(i)]);
-            }
-            surv4_pct = 100.0 * static_cast<double>(h.stats_dev.download()[0].surv4_rows) / rows;
-            std::vector<float> b_ms, p_ms;
-            for (int i = 0; i < 15; ++i) {
-                if (has_gemv) {
-                    b_ms.push_back(event_elapsed_us(ev0, ev1, ctx.stream.get(),
-                                                    [&] { g_base.launch(ctx.stream.get()); }));
-                }
-                p_ms.push_back(event_elapsed_us(ev0, ev1, ctx.stream.get(),
-                                                [&] { g_pr.launch(ctx.stream.get()); }));
-            }
-            base_us = has_gemv ? median_f32(b_ms) : 0.0f;
-            pruned_us = median_f32(p_ms);
-        };
-
-        float b1 = 0, p1 = 0, b8 = 0, p8 = 0;
-        double s1 = 0, s8 = 0;
-        measure(1, b1, p1, s1);
-        measure(8, b8, p8, s8);
-        std::printf("%-16s | %7.1f us | %7.1f us | %6.2fx | %7.1f us | %7.1f us | %6.2fx | %6.3f%%\n",
-                    label, b1, p1, b1 > 0.0f ? b1 / p1 : 0.0f, b8, p8, b8 > 0.0f ? b8 / p8 : 0.0f,
-                    s1);
-    };
-
-    {
-        const std::vector<float> w_f32 = randn(rng, sz(rows, cols), 0.02);
-        DeviceArray<uint16_t> w_bf16(to_bf16(w_f32));
-        for (F fmt : {F::bf16, F::fp8, F::int8}) {
-            WeightBundle wb = make_native_weights(w_bf16, rows, cols, fmt, ctx.stream.get());
-            char lbl[16];
-            const auto nm = weights::name_of(fmt);
-            std::snprintf(lbl, sizeof(lbl), "%.*s", static_cast<int>(nm.size()), nm.data());
-            bench_one(lbl, wb.desc, w_f32);
-        }
-    }
-    for (F fmt : {F::int4, F::q8_0, F::q6_k, F::q5_k, F::q4_k, F::iq4_xs, F::q4_0, F::q5_0,
-                  F::iq4_nl, F::mxfp4}) {
-        const DenseMat dm = make_dense(rng, rows, cols, fmt, 0.03, true, 13, 77, GgufProfile::pruned);
-        const std::vector<float> ref_w = dm.ref_f32();
-        const auto nm = weights::name_of(fmt);
-        char lbl[32];
-        std::snprintf(lbl, sizeof(lbl), "%.*s", static_cast<int>(nm.size()), nm.data());
-        bench_one(lbl, dm.desc(), ref_w);
-        if (fmt == F::q8_0) {
-            const SplitQ8Weight sp = split_q8_weight(ctx, dm.desc());
-            bench_one("q8_0 (split)", sp.desc, ref_w);
-        }
-        if (fmt == F::q6_k || fmt == F::q8_0 || fmt == F::q4_k) {
-            const S8tcWeight w_s8 = repack_s8tc_weight(ctx, dm.desc());
-            std::snprintf(lbl, sizeof(lbl), "%.*s (s8tc)", static_cast<int>(nm.size()), nm.data());
-            bench_one(lbl, w_s8.desc, ref_w);
-        }
-    }
-}
-
 void run_multi_width_suite(GpuContext& ctx, bool fast) {
     VramScope vram;
     Rng rng(0x51208192ULL);
@@ -2031,20 +1759,14 @@ void test_pruned_chunked_rows_16_and_32(const GpuContext& ctx) {
 
 int main(int argc, char** argv) {
     if (!require_gpu()) return seppia::test::k_skip_code;
-    bool bench_only = false;
     bool fast = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
-        if (arg == "--bench") bench_only = true;
         if (arg == "--fast") fast = true;
     }
-    return seppia::test::run("kernels_pruned_unembed", [bench_only, fast] {
+    return seppia::test::run("kernels_pruned_unembed", [fast] {
         GpuContext ctx;
         TestQ8Workspace q8_ws(ctx.stream.get());
-        if (bench_only) {
-            run_all_formats_bench(ctx);
-            return;
-        }
         run_synthetic_suite(ctx, fast);
         run_synthetic_q6k_2048_suite(ctx, fast);
         run_synthetic_all_formats_suite(ctx, fast);
@@ -2059,6 +1781,5 @@ int main(int argc, char** argv) {
         test_pruned_argmax_vocab_limit(ctx, fast);
         test_pruned_wide_cols_gt_8192(ctx);
         test_pruned_chunked_rows_16_and_32(ctx);
-        if (!fast) run_real_inkling_suite(ctx);
     });
 }

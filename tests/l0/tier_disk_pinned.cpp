@@ -8,6 +8,8 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -24,6 +26,114 @@ std::vector<std::byte> make_pattern(std::size_t bytes, uint8_t seed) {
         out[i] = static_cast<std::byte>((i * 31u + seed) & 0xFFu);
     }
     return out;
+}
+
+void test_cross_stream_handoff_and_chunked_rollback() {
+    using namespace seppia;
+    test::l0::VramScope vram_guard;
+    constexpr std::size_t k_blob_bytes = 256u << 10;
+    constexpr std::size_t k_budget_bytes = std::size_t{4} << 20;
+
+    tier::Settings settings{};
+    settings.host_mode = tier::HostMode::fixed_bytes;
+    settings.host_budget_bytes = k_budget_bytes;
+    tier::Fingerprint fp{};
+    fp.model_hash = 0x517A0001ULL;
+    auto store = tier::make(settings, fp, k_blob_bytes);
+    SEPPIA_TEST_CHECK(store != nullptr);
+
+    cuda::OwnedStream compute_stream = cuda::OwnedStream::create();
+    cuda::OwnedStream aux_stream = cuda::OwnedStream::create();
+    cuda::Event handoff_ev = cuda::Event::create(cudaEventDisableTiming);
+    cuda::Event restore_ev = cuda::Event::create(cudaEventDisableTiming);
+
+    const auto pat_a = make_pattern(k_blob_bytes, 0x11);
+    const auto pat_b = make_pattern(k_blob_bytes, 0x77);
+    cuda::DeviceBuffer dev_src(k_blob_bytes);
+    cuda::DeviceBuffer dev_dst(k_blob_bytes);
+    CUDA_CHECK(cudaMemcpyAsync(dev_src.data(), pat_b.data(), k_blob_bytes, cudaMemcpyHostToDevice,
+                               compute_stream.get()));
+    cuda::sync_setup(compute_stream.get());
+
+    auto make_entry = [](int32_t seed) {
+        tier::Entry e{};
+        e.tokens = {seed, seed + 1, seed + 2, seed + 3};
+        return e;
+    };
+
+    const std::array<ConstDeviceSpan, 1> src_spans{
+        ConstDeviceSpan{dev_src.data(), k_blob_bytes, k_blob_bytes, 1}};
+    const auto id_b = store->park(make_entry(10), src_spans, compute_stream.get());
+    SEPPIA_TEST_CHECK(id_b.has_value());
+    cuda::sync_setup(compute_stream.get());
+
+    std::vector<std::byte> verify_buf(k_blob_bytes);
+    for (int iter = 0; iter < 8; ++iter) {
+        CUDA_CHECK(cudaMemcpyAsync(dev_dst.data(), pat_a.data(), k_blob_bytes,
+                                   cudaMemcpyHostToDevice, compute_stream.get()));
+        handoff_ev.record(compute_stream.get());
+        handoff_ev.wait(aux_stream.get());
+
+        const bool ok = store->restore_chunked(
+            *id_b, k_blob_bytes,
+            [&](std::size_t off, std::size_t len, const std::byte* src, bool, Stream s) {
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(dev_dst.data()) + off, src, len,
+                                           cudaMemcpyHostToDevice, s));
+                return true;
+            },
+            aux_stream.get());
+        SEPPIA_TEST_CHECK(ok);
+        restore_ev.record(aux_stream.get());
+        restore_ev.wait(compute_stream.get());
+
+        CUDA_CHECK(cudaMemcpyAsync(verify_buf.data(), dev_dst.data(), k_blob_bytes,
+                                   cudaMemcpyDeviceToHost, compute_stream.get()));
+        cuda::sync_download(compute_stream.get());
+        SEPPIA_TEST_CHECK(verify_buf == pat_b);
+    }
+
+    int park_chunks_seen = 0;
+    const auto failed_id = store->park_chunked(
+        make_entry(99), k_blob_bytes,
+        [&](std::size_t off, std::size_t len, std::byte* dst, bool, Stream s) {
+            ++park_chunks_seen;
+            CUDA_CHECK(cudaMemcpyAsync(dst, static_cast<const std::byte*>(dev_src.data()) + off,
+                                       len, cudaMemcpyDeviceToHost, s));
+            return false;
+        },
+        aux_stream.get());
+    SEPPIA_TEST_CHECK(!failed_id.has_value());
+    SEPPIA_TEST_EQ(park_chunks_seen, 1);
+    SEPPIA_TEST_EQ(store->stats().host->slots_used, 1);
+
+    std::atomic<uint8_t> cancel_flag{static_cast<uint8_t>(CancelReason::client_disconnect)};
+    SEPPIA_TEST_CHECK(!store->restore_chunked(
+        *id_b, k_blob_bytes,
+        [&](std::size_t off, std::size_t len, const std::byte* src, bool, Stream s) {
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(dev_dst.data()) + off, src, len,
+                                       cudaMemcpyHostToDevice, s));
+            return true;
+        },
+        aux_stream.get(), CancelToken{&cancel_flag}));
+
+    SEPPIA_TEST_CHECK(!store->restore_chunked(
+        *id_b, k_blob_bytes,
+        [&](std::size_t off, std::size_t len, const std::byte* src, bool, Stream s) {
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(dev_dst.data()) + off, src, len,
+                                       cudaMemcpyHostToDevice, s));
+            return false;
+        },
+        aux_stream.get()));
+
+    store->remove(*id_b);
+    SEPPIA_TEST_EQ(store->stats().host->slots_used, 0);
+
+    dev_src.reset();
+    dev_dst.reset();
+    store.reset();
+    cuda::sync_setup(compute_stream.get());
+    cuda::sync_setup(aux_stream.get());
+    vram_guard.check_clean("cross_stream_handoff");
 }
 
 }  // namespace
@@ -349,5 +459,7 @@ int main() {
             store->clear(tier::TierMask::l3_disk);
             SEPPIA_TEST_EQ(store->stats().disk->slots_used, 0);
         }
+
+        test_cross_stream_handoff_and_chunked_rollback();
     });
 }

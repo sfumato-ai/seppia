@@ -7,6 +7,7 @@
 #include "core/graph.h"
 #include "core/heap.h"
 #include "core/memory.h"
+#include "core/os.h"
 #include "core/perf.h"
 #include "core/vmm.h"
 #include "kernels/attn/gqa_qsa.h"
@@ -1551,7 +1552,7 @@ void test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(const GpuC
         plane.max_slots = experts;
         plane.stride_bytes = plane.chunk_bytes = unit;
         plane.heap.reserve(experts * unit);
-        plane.heap.grow(experts * unit, unit);
+        plane.heap.grow(2 * unit, unit);
         bank.floor_slots = 1;
         bank.live_slots = 2;
         bank.max_slots = experts;
@@ -1561,7 +1562,7 @@ void test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(const GpuC
         int dispatch_remapped_calls = 0;
         int dispatch_trim_calls = 0;
         bool fail_direct_bind = false;
-        bank.bind_dispatch_change([&](bool direct, bool trim_inactive) {
+        auto dispatch_cb = [&](bool direct, bool trim_inactive) {
             if (trim_inactive) ++dispatch_trim_calls;
             if (direct) {
                 ++dispatch_direct_calls;
@@ -1573,11 +1574,11 @@ void test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(const GpuC
             } else {
                 ++dispatch_remapped_calls;
             }
-        });
+        };
+        bank.bind_dispatch_change(dispatch_cb);
 
         SEPPIA_TEST_EQ(bank.direct_experts(), 0);
-        const std::array<int, 1> full_counts{experts};
-        bank.commit_slots(full_counts, ctx.stream.get());
+        bank.fill(0, ctx.stream.get(), dispatch_cb);
         ctx.sync();
         SEPPIA_TEST_EQ(prepare_worker_calls, 0);
         SEPPIA_TEST_EQ(dispatch_direct_calls, 1);
@@ -1595,13 +1596,23 @@ void test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(const GpuC
         SEPPIA_TEST_EQ(dispatch_trim_calls, 0);
         SEPPIA_TEST_EQ(bank.direct_experts(), 0);
 
+        const std::array<int, 1> full_counts{experts};
+        bank.commit_slots(full_counts, ctx.stream.get());
+        ctx.sync();
+        SEPPIA_TEST_EQ(dispatch_direct_calls, 2);
+        SEPPIA_TEST_EQ(table.live_slots, experts);
+        SEPPIA_TEST_CHECK(!table.has_remapped);
+        SEPPIA_TEST_EQ(bank.direct_experts(), experts);
+
+        bank.commit_slots(shrunk_counts, ctx.stream.get());
+        ctx.sync();
         perf::state().reset();
         fail_direct_bind = true;
         const int remapped_before = dispatch_remapped_calls;
         bank.commit_slots(full_counts, ctx.stream.get());
         ctx.sync();
         SEPPIA_TEST_EQ(prepare_worker_calls, 0);
-        SEPPIA_TEST_EQ(dispatch_direct_calls, 2);
+        SEPPIA_TEST_EQ(dispatch_direct_calls, 3);
         SEPPIA_TEST_EQ(dispatch_remapped_calls, remapped_before + 1);
         SEPPIA_TEST_EQ(dispatch_trim_calls, 1);
         SEPPIA_TEST_CHECK(table.has_remapped);
@@ -1609,6 +1620,47 @@ void test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(const GpuC
         SEPPIA_TEST_EQ(test::perf_note_count("expert_dispatch_pressure"), std::size_t{1});
     }
     vram.check_clean("m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback");
+}
+
+void test_vmm_ram_park_roundtrip(const GpuContext& ctx) {
+    if (!cuda::vmm_supported() || !os::supports_vmm_ram_parking()) return;
+    VramScope vram;
+    {
+        cuda::Heap heap;
+        constexpr std::size_t k_bytes = std::size_t{4} << 20;
+        heap.reserve(k_bytes * 2);
+        if (!heap.can_park_to_host()) return;
+
+        const std::size_t count = k_bytes / sizeof(uint32_t);
+        std::vector<uint32_t> pattern(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            pattern[i] = static_cast<uint32_t>(i * 2654435761u ^ 0xA5A55A5Au);
+        }
+
+        void* ptr = heap.alloc(k_bytes, 256);
+        SEPPIA_TEST_CHECK(ptr != nullptr);
+        CUDA_CHECK(
+            cudaMemcpyAsync(ptr, pattern.data(), k_bytes, cudaMemcpyHostToDevice, ctx.stream.get()));
+        cuda::sync_setup(ctx.stream.get());
+        SEPPIA_TEST_CHECK(heap.mapped_bytes() >= k_bytes);
+
+        SEPPIA_TEST_CHECK(heap.park_to_host(ctx.stream.get(), std::size_t{1} << 28));
+        SEPPIA_TEST_CHECK(heap.is_parked());
+        SEPPIA_TEST_CHECK(heap.parked_bytes() >= k_bytes);
+        SEPPIA_TEST_EQ(heap.mapped_bytes(), std::size_t{0});
+
+        SEPPIA_TEST_CHECK(heap.restore_from_host(ctx.stream.get()));
+        SEPPIA_TEST_CHECK(!heap.is_parked());
+        SEPPIA_TEST_EQ(heap.parked_bytes(), std::size_t{0});
+        SEPPIA_TEST_CHECK(heap.mapped_bytes() >= k_bytes);
+
+        std::vector<uint32_t> readback(count, 0);
+        CUDA_CHECK(cudaMemcpyAsync(readback.data(), ptr, k_bytes, cudaMemcpyDeviceToHost,
+                                   ctx.stream.get()));
+        cuda::sync_download(ctx.stream.get());
+        SEPPIA_TEST_CHECK(readback == pattern);
+    }
+    vram.check_clean("vmm_ram_park_roundtrip");
 }
 
 }  // namespace
@@ -1635,6 +1687,7 @@ int main(int argc, char** argv) {
         test_vision_vram_guard_reclaim_order(ctx);
         test_transition_faults_bind_experts_and_warm_reservoir(ctx);
         test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(ctx);
+        test_vmm_ram_park_roundtrip(ctx);
         ctx.sync();
     });
 }

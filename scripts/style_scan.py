@@ -16,7 +16,7 @@ TEXT_EXTS = {".md", ".txt", ".py", ".sh", ".cmake", ".yml", ".yaml", ".json"}
 
 INVARIANT_KEYWORDS = re.compile(
     r"\b(ptx|ptxas|spills?|spilling|swizzle|unswizzles?|mma\.sync|m16n8k\d+|cp\.async|cp_async|"
-    r"bar\.sync|__syncthreads|mbarrier|smem|banks?|lane|warp|__CUDA_ARCH__|sm_\d+|perf-lint-ok|"
+    r"bar\.sync|__syncthreads|mbarrier|smem|banks?|lane|warp|__CUDA_ARCH__|sm_\d+|perf-lint-ok|mutant-(?:equiv-)?ok|"
     r"dead-wiring-ok|NOLINT|clang-format|SPDX|Copyright|License|ABI|endian|aliasing|alignas|ub|race|fence|"
     r"barrier|ldmatrix|stmatrix|tma|cvt\.|xor|bits?\b|permutation|layout|register|occupancy|cta|"
     r"ieee|ulp|nan|inf|utf-?8|win32|posix|pdl(?:_\w+)?|griddepcontrol|thp|iommu|wddm|sfence|fma|"
@@ -25,7 +25,7 @@ INVARIANT_KEYWORDS = re.compile(
     re.I,
 )
 BANNER_RE = re.compile(r"^\s*//\s*[-=*#_~]{4,}")
-PRAGMA_RE = re.compile(r"//\s*(perf-lint-ok|NOLINT)")
+PRAGMA_RE = re.compile(r"//\s*(perf-lint-ok|mutant-(?:equiv-)?ok|NOLINT)")
 WIN32_RE = re.compile(r"\b_WIN32\b")
 NARROW_IO_RE = re.compile(
     r"\b(?:std::)?fopen\s*\("

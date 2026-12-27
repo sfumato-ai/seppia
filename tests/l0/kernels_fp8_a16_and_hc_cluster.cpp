@@ -568,107 +568,6 @@ bool test_qwen4_hc_cluster_and_adapters(const GpuContext& ctx, Rng& rng,
     return ok;
 }
 
-void run_cold_l2_bench(const GpuContext& ctx) {
-    Rng rng(20261216);
-    const std::size_t target_pool_bytes =
-        std::max<std::size_t>(std::size_t{96} << 20, ctx.facts.l2_bytes * 2u);
-    std::printf("\n=== Cold-L2 CUDA Graph Microbenchmark (%s, L2=%.1f MiB, pool>=%.1f MiB) ===\n",
-                ctx.facts.name.data(), static_cast<double>(ctx.facts.l2_bytes) / (1024.0 * 1024.0),
-                static_cast<double>(target_pool_bytes) / (1024.0 * 1024.0));
-    std::printf("%-14s %3s | %10s %9s | %10s %9s | %8s\n", "Shape [N,K]", "M", "cuBLASLt_us",
-                "LT_GB/s", "fp8a16_us", "A16_GB/s", "Speedup");
-    std::printf("--------------------------------------------------------------------------\n");
-
-    DeviceArray<uint8_t> blas_ws(kernels::blas::k_default_workspace_bytes);
-    DeviceArray<uint8_t> a16_ws_buf(std::size_t{4} << 20);
-    kernels::blas::prewarm(0, ctx.stream.get());
-
-    const std::vector<std::pair<int, int>> shapes = {
-        {6144, 2048},
-        {2048, 2048},
-        {256, 8192},
-        {8192, 256},
-    };
-    for (const auto& [rows, cols] : shapes) {
-        const std::size_t w_bytes = sz(rows, cols);
-        const int slots = std::max(4, static_cast<int>((target_pool_bytes + w_bytes - 1) / w_bytes));
-        std::vector<DenseMat> mats;
-        mats.reserve(sz(slots));
-        for (int s = 0; s < slots; ++s) {
-            mats.push_back(make_dense(rng, rows, cols, weights::DenseFormat::fp8, 0.03));
-        }
-
-        for (int m : {1, 8, 16, 20, 24, 32}) {
-            const auto x = randn_bf16(rng, sz(m, cols), 1.0);
-            DeviceArray<uint16_t> dx(to_bf16(x));
-            DeviceArray<uint8_t> dx_fp8(sz(m, cols));
-            DeviceArray<float> dx_sc(sz(m));
-            DeviceArray<uint16_t> dy_lt(sz(m, rows));
-            DeviceArray<uint16_t> dy_a16(sz(m, rows));
-            const auto ws = make_ws(a16_ws_buf, rows, cols, m, ctx.facts);
-
-            auto time_graph = [&](auto&& emit_slot) -> double {
-                cuda::Graph g;
-                g.capture(ctx.stream.get(), [&]() {
-                    for (int s = 0; s < slots; ++s) emit_slot(s);
-                });
-                g.instantiate(ctx.stream.get());
-                for (int w = 0; w < 5; ++w) g.launch(ctx.stream.get());
-                ctx.sync();
-                cuda::Event t0 = cuda::Event::create(0);
-                cuda::Event t1 = cuda::Event::create(0);
-                t0.record(ctx.stream.get());
-                constexpr int k_iters = 20;
-                for (int it = 0; it < k_iters; ++it) g.launch(ctx.stream.get());
-                t1.record(ctx.stream.get());
-                cuda::sync_diagnostic(t1);
-                float ms = 0.0f;
-                CUDA_CHECK(cudaEventElapsedTime(&ms, t0.get(), t1.get()));
-                return (static_cast<double>(ms) * 1000.0) / static_cast<double>(k_iters * slots);
-            };
-
-            const double a16_us = time_graph([&](int s) {
-                dense::fp8_a16_bf16(dx.get(), m, mats[sz(s)].desc(), dy_a16.get(), rows, ws,
-                                    ctx.facts, ctx.paths, ctx.stream.get());
-            });
-
-            double lt_us = 0.0;
-            const bool lt_ok =
-                ctx.facts.has_fp8 &&
-                kernels::blas::fp8_gemm(dx_fp8.get(), cols, mats[0].desc().data, cols, dy_lt.get(),
-                                        rows, false, m, rows, cols, true, blas_ws.get(),
-                                        blas_ws.bytes(), ctx.stream.get(),
-                                        ctx.paths.prefill_gemm, ctx.facts.sms);
-            ctx.sync();
-            if (lt_ok) {
-                lt_us = time_graph([&](int s) {
-                    const auto wd = mats[sz(s)].desc();
-                    dense::quantize_act_fp8(dx.get(), m, cols, dx_fp8.get(), dx_sc.get(),
-                                            ctx.stream.get());
-                    kernels::blas::fp8_gemm(dx_fp8.get(), cols, wd.data, cols, dy_lt.get(), rows,
-                                            false, m, rows, cols, true, blas_ws.get(),
-                                            blas_ws.bytes(), ctx.stream.get(),
-                                            ctx.paths.prefill_gemm, ctx.facts.sms);
-                    dense::scale_bf16_rows_cols(dy_lt.get(), rows, dx_sc.get(),
-                                                static_cast<const float*>(wd.scales), m, rows,
-                                                ctx.stream.get());
-                });
-            }
-
-            const double bytes_moved =
-                static_cast<double>(w_bytes + sz(rows) * sizeof(float) +
-                                    (sz(m, cols) + sz(m, rows)) * sizeof(uint16_t));
-            const double a16_gbps = bytes_moved / (a16_us * 1e3);
-            const double lt_gbps = (lt_us > 0.0) ? (bytes_moved / (lt_us * 1e3)) : 0.0;
-            const double speedup = (lt_us > 0.0) ? (lt_us / a16_us) : 0.0;
-            char sname[32];
-            std::snprintf(sname, sizeof(sname), "[%d,%d]", rows, cols);
-            std::printf("%-14s %3d | %10.2f %9.1f | %10.2f %9.1f | %7.2fx\n", sname, m, lt_us,
-                        lt_gbps, a16_us, a16_gbps, speedup);
-        }
-    }
-}
-
 bool test_hc_cluster_nan_smem_poison_stress(const GpuContext& ctx, Rng& rng,
                                           DeviceArray<uint8_t>& ws_buf) {
     constexpr int k_h = q4::k_hidden;
@@ -1061,19 +960,11 @@ bool test_hc_read_prefill(const GpuContext& ctx, Rng& rng) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int main() {
     if (!require_gpu()) return seppia::test::k_skip_code;
-    bool do_bench = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
-    }
-    return seppia::test::run("kernels_fp8_a16_and_hc_cluster", [&]() {
+    return seppia::test::run("kernels_fp8_a16_and_hc_cluster", []() {
         GpuContext ctx;
         TestQ8Workspace q8_ws(ctx.stream.get());
-        if (do_bench) {
-            run_cold_l2_bench(ctx);
-            return;
-        }
         Rng rng(20261216);
         DeviceArray<uint8_t> ws_buf(std::size_t{2} << 20);
         bool ok = true;

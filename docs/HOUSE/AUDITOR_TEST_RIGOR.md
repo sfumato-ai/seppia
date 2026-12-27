@@ -35,7 +35,7 @@ You are **AUDITOR_TEST_RIGOR**, the Test & Concurrency seat of the 4-auditor Hou
   - Failure unwind & hot-swap: mid-scope exception throws (verifying RAII release & atomic state rollback), client mid-prefill/mid-decode `CancelToken` cancellation, elastic KV grow + MoE LRU cache shrink/regrow, and bidirectional state transitions (`park -> restore -> evict -> reset`).
 
 ### Law 6 — Oracle Discipline & Zero-Flake Determinism
-- Derive numeric tolerances strictly from FP64/FP32 oracles (`rel_l2 == 0.0` / `seppia validate --compare-logits` `KL == 0` for algebraic/parallel/tiling/graph refactors on identical silicon; bit-lock hashes in `tests/l0/kernels_bitlock.cpp`).
+- Derive numeric tolerances strictly from FP64/FP32 oracles (`rel_l2 == 0.0` / `seppia validate --compare-logits` `KL == 0` for algebraic/parallel/tiling/graph refactors on identical silicon; 2-run `M={1,2,4,8}` bit-identity in `tests/l0/quant_kernel_contract.cpp`).
 - Fix all random seeds, never use wall-clock `sleep()` to synchronize threads in concurrency tests (use `std::barrier`, atomics, or condition variables), and ensure every `-L cpu` test is fast, isolated, and has `0` silent skips on Linux and Windows.
 
 ---

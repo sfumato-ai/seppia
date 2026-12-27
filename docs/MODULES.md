@@ -166,11 +166,11 @@ Every kernel header exposes a `Workspace` struct + CPU-callable `WorkspaceBytes 
 
 Tiny helper-only library `seppia_test_support` (assertion macros + timing + shared fixtures in `tests/common/`, no `main()` — every test TU defines `int main()`) links per test. All GPU tests (`l0` & `l1`) set `RESOURCE_LOCK gpu` and `SKIP_RETURN_CODE 77` (skip cleanly on GPU-less hosts or when `SEPPIA_MODEL_PATH` is unset); `-fno-fast-math -ffp-contract=off` is scoped strictly to L0 oracle TUs; `scripts/check_cuda_sanitizers.py` auto-discovers all `-L l0` tests via CTest for `memcheck`/`synccheck`/`racecheck`/`initcheck`.
 
-- **`tests/common/`**: shared test fixtures and helpers (`test_support.h`, `gpu_support.h`, `plan_fixtures.h`, `gguf_writer.h`, `pack_v3_writer.h`, `tq_tables.h`, `test_chat_format.h`, `serve_fixture.h`, `{inkling2,nemochonk,qwen4}_chat_fixture.h`).
-- **`tests/cpu/<domain>/` & `tests/fuzz/`** (`ctest -L cpu`): organized into 12 1-level domain subfolders matching `src/` (`core/`, `weights/`, `gpu/`, `nn/`, `models/`, `spec/`, `engine/`, `tier/`, `text/`, `image/`, `serve/`, `cli/`, plus `tests/fuzz/fuzz_corpus_replay.cpp`).
-- **`tests/l0/`** (`ctest -L l0`, GPU synthetic + FP64 oracles + bit-lock hashes + `check_cuda_sanitizers.py`).
-- **`tests/l1/`** (`ctest -L l1`, GPU + model weights):
-  `model_contract`, `model_layer`, `model_reuse`, `model_decode_graph` (eager vs graphed bit-identity via `Options::use_cuda_graphs`), `model_prefill`, `model_drafter`, `model_vision`.
+- **`tests/common/`**: shared test fixtures and harnesses (`test_support.h`, `gpu_support.h`, `l0_harness.h`, `gpu_profiles.h`, `matrix_ledger.h`, `contract_runtime.{h,cpp}`, `family_laws.{h,cpp}`, `family_laws_host.{h,cpp}`, `synthetic/*`, `plan_fixtures.h`, `gguf_writer.h`, `pack_v3_writer.h`, `tq_tables.h`, `test_chat_format.h`, `serve_fixture.h`, `{inkling2,nemochonk,qwen4}_chat_fixture.h`).
+- **`tests/cpu/<domain>/` & `tests/fuzz/`** (`ctest -L cpu`, 0-skip + `-L mt` true multi-threaded suites): organized into 12 1-level domain subfolders matching `src/` (`core/`, `weights/`, `gpu/`, `nn/`, `models/`, `spec/`, `engine/`, `tier/`, `text/`, `image/`, `serve/`, `cli/`, plus `tests/fuzz/fuzz_corpus_replay.cpp`), anchored by universal contract pillars (`family_host_contract`, `quant_host_contract`, `serve_route_contract`, `cli_flag_contract`, `seppia_vopr`, `seppia_vopr_mt`, `soak_7day_virtual_clock`, `fuzz_corpus_replay`).
+- **`tests/l0/`** (`ctest -L l0`, GPU synthetic + FP64 oracles + 2-run bit-identity in `quant_kernel_contract` + 6-family U1-U8 `family_contract` + `dma_stream_hazard_contract` + `check_cuda_sanitizers.py`).
+- **`tests/l1/`** (`ctest -L l1`, GPU + real model weights):
+  `real_weight_contract` (auto-discovered U1-U8 real-checkpoint parity, graph, reuse, drafter, and vision laws).
 
 ---
 

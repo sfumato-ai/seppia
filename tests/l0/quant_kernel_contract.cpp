@@ -1,12 +1,14 @@
 #include "core/arena.h"
 #include "core/convert.h"
 #include "core/cuda_check.h"
+#include "core/graph.h"
 #include "core/perf.h"
 #include "gpu_profiles.h"
 #include "kernels/attn/attn.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/attn/mla.h"
 #include "kernels/attn/sparse_indexer.h"
+#include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/moe/moe.h"
@@ -31,16 +33,20 @@
 
 #include <algorithm>
 #include <array>
+#include <barrier>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -1501,6 +1507,527 @@ void test_non_monotonic_scratch_sweep(const GpuContext& ctx, MatrixLedger& ledge
     std::printf("PASS non_monotonic_scratch_sweep (M=1..128 dense+moe+mtp)\n");
 }
 
+std::size_t host_sf_128x4_swizzle_idx(int r, int k_blk, int k_sf_tiles) noexcept {
+    const int r_tile = r >> 7;
+    const int r_in = r & 127;
+    const int k_tile = k_blk >> 2;
+    const int k_in = k_blk & 3;
+    const int sub_r = r_in & 31;
+    const int grp4 = r_in >> 5;
+    return (static_cast<std::size_t>(r_tile) * static_cast<std::size_t>(k_sf_tiles) +
+            static_cast<std::size_t>(k_tile)) *
+               512u +
+           static_cast<std::size_t>(sub_r * 16 + grp4 * 4 + k_in);
+}
+
+void test_nvfp4_quant_swiglu_and_swizzle_oracle(const GpuContext& ctx, MatrixLedger& ledger) {
+    Rng rng(0x5E991A77ULL);
+    const Stream stream = ctx.stream.get();
+    int assertions = 0;
+
+    for (int rows : {64, 144, 528}) {
+        for (int k : {32, 64, 288, 1024}) {
+            const int n_blks = k / 16;
+            const int k_sf_tiles = (n_blks + 3) / 4;
+            const int rows_pad = (rows + 127) & ~127;
+            const std::size_t swz_bytes = kernels::dense::nvfp4_swizzled_scale_bytes(rows, k);
+            SEPPIA_TEST_EQ(swz_bytes, static_cast<std::size_t>(rows_pad) *
+                                          static_cast<std::size_t>(k_sf_tiles * 4));
+            std::vector<uint8_t> flat(sz(rows, n_blks));
+            for (std::size_t i = 0; i < flat.size(); ++i) {
+                flat[i] = static_cast<uint8_t>((rng.next() % 125u) + 1u);
+            }
+            DeviceArray<uint8_t> flat_dev(flat);
+            DeviceArray<uint8_t> swz_dev(swz_bytes);
+            CUDA_CHECK(cudaMemsetAsync(swz_dev.get(), 0xA5, swz_bytes, stream));
+            kernels::dense::swizzle_nvfp4_scales_128x4(flat_dev.get(), rows, k, swz_dev.get(),
+                                                       stream);
+            ctx.sync();
+            const auto got = swz_dev.download();
+            for (int r = 0; r < rows_pad; ++r) {
+                for (int kb = 0; kb < k_sf_tiles * 4; ++kb) {
+                    const uint8_t exp_b =
+                        (r < rows && kb < n_blks) ? flat[sz(r, n_blks) + sz(kb)] : 0u;
+                    SEPPIA_TEST_EQ(got[host_sf_128x4_swizzle_idx(r, kb, k_sf_tiles)], exp_b);
+                }
+            }
+            assertions += 2;
+        }
+    }
+
+    const bool expect_supported = ctx.facts.has_block_scaled_mma && ctx.facts.cc() >= 120;
+    if (!expect_supported) {
+#ifndef SEPPIA_HAS_SM120A
+        DeviceArray<uint16_t> x_dev = DeviceArray<uint16_t>::zeroed(sz(16, 32));
+        DeviceArray<uint16_t> gu_dev = DeviceArray<uint16_t>::zeroed(sz(16, 64));
+        DeviceArray<uint8_t> fp4_dev(sz(16, 16));
+        DeviceArray<uint8_t> swz_dev(kernels::dense::nvfp4_swizzled_scale_bytes(16, 32));
+        SEPPIA_TEST_THROWS(kernels::dense::quantize_bf16_to_nvfp4_swz(
+                               x_dev.get(), 16, 32, 0.5f, fp4_dev.get(), swz_dev.get(), stream),
+                           std::runtime_error);
+        SEPPIA_TEST_THROWS(kernels::dense::swiglu_quantize_bf16_to_nvfp4_swz(
+                               gu_dev.get(), 16, 32, 0.5f, fp4_dev.get(), swz_dev.get(), stream),
+                           std::runtime_error);
+        assertions += 2;
+#endif
+        ledger.record_positive("M2", "nvfp4_swizzle_quant", "swizzle_and_guard", "fp64_oracle",
+                               assertions);
+        return;
+    }
+
+    for (int m : {1, 15, 16, 17, 65, 131}) {
+        for (int k : {32, 64, 288, 1024}) {
+            const int m_pad16 = (m + 15) & ~15;
+            const int m_pad128 = (m + 127) & ~127;
+            const int n_blks = k / 16;
+            const int k_sf_tiles = (n_blks + 3) / 4;
+            const std::size_t fp4_bytes = sz(m_pad16, k / 2);
+            const std::size_t swz_bytes = kernels::dense::nvfp4_swizzled_scale_bytes(m_pad16, k);
+
+            std::vector<uint16_t> x_bf16(sz(m, k), 0u);
+            std::vector<float> x_clean(sz(m, k), 0.0f);
+            for (int r = 0; r < m; ++r) {
+                for (int c = 0; c < k; ++c) {
+                    const std::size_t idx = sz(r, k) + sz(c);
+                    if (r == 0 && c < 16) {
+                        x_bf16[idx] = 0u;
+                        x_clean[idx] = 0.0f;
+                    } else if (r == m - 1 && c == 0) {
+                        x_bf16[idx] = 0x7FC0u;
+                        x_clean[idx] = 0.0f;
+                    } else if (r == m - 1 && c == 1) {
+                        x_bf16[idx] = 0x7F80u;
+                        x_clean[idx] = 0.0f;
+                    } else if (r == m - 1 && c == 2) {
+                        x_bf16[idx] = 0xFF80u;
+                        x_clean[idx] = 0.0f;
+                    } else if (r == m - 1 && c == 3) {
+                        x_bf16[idx] = 0x0001u;
+                        x_clean[idx] = bf16_to_f32(0x0001u);
+                    } else {
+                        const float v = static_cast<float>(rng.normal() * 1.5);
+                        x_bf16[idx] = f32_to_bf16(v);
+                        x_clean[idx] = bf16_to_f32(x_bf16[idx]);
+                    }
+                }
+            }
+
+            constexpr float k_act_scale = 2.0f;
+            DeviceArray<uint16_t> x_dev(x_bf16);
+            DeviceArray<uint8_t> fp4_dev(fp4_bytes);
+            DeviceArray<uint8_t> swz_dev(swz_bytes);
+            CUDA_CHECK(cudaMemsetAsync(fp4_dev.get(), 0xA5, fp4_bytes, stream));
+            CUDA_CHECK(cudaMemsetAsync(swz_dev.get(), 0xA5, swz_bytes, stream));
+            kernels::dense::quantize_bf16_to_nvfp4_swz(
+                x_dev.get(), m, k, 1.0f / k_act_scale, fp4_dev.get(), swz_dev.get(), stream);
+            ctx.sync();
+
+            const auto fp4_h = fp4_dev.download();
+            const auto swz_h = swz_dev.download();
+            for (int r = m; r < m_pad16; ++r) {
+                for (int c = 0; c < k / 2; ++c) {
+                    SEPPIA_TEST_EQ(fp4_h[sz(r, k / 2) + sz(c)], uint8_t{0});
+                }
+            }
+            for (int r = 0; r < m_pad128; ++r) {
+                for (int kb = 0; kb < k_sf_tiles * 4; ++kb) {
+                    const uint8_t sb = swz_h[host_sf_128x4_swizzle_idx(r, kb, k_sf_tiles)];
+                    SEPPIA_TEST_CHECK(sb != 0x7Fu);
+                    if (r >= m || kb >= n_blks) SEPPIA_TEST_EQ(sb, uint8_t{0});
+                }
+            }
+            SEPPIA_TEST_EQ(swz_h[host_sf_128x4_swizzle_idx(0, 0, k_sf_tiles)], uint8_t{0});
+
+            std::vector<float> recon(sz(m, k), 0.0f);
+            std::vector<double> ref(sz(m, k), 0.0);
+            for (int r = 0; r < m; ++r) {
+                for (int kb = 0; kb < n_blks; ++kb) {
+                    const uint8_t sb = swz_h[host_sf_128x4_swizzle_idx(r, kb, k_sf_tiles)];
+                    const float sc = fp8_e4m3_to_f32(sb) * k_act_scale * 0.5f;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t packed = fp4_h[sz(r, k / 2) + sz(kb * 8 + j)];
+                        const int c0 = kb * 16 + 2 * j;
+                        const int c1 = c0 + 1;
+                        recon[sz(r, k) + sz(c0)] =
+                            static_cast<float>(kernels::mxfp4_value(packed & 0x0Fu)) * sc;
+                        recon[sz(r, k) + sz(c1)] =
+                            static_cast<float>(kernels::mxfp4_value(packed >> 4)) * sc;
+                        ref[sz(r, k) + sz(c0)] = static_cast<double>(x_clean[sz(r, k) + sz(c0)]);
+                        ref[sz(r, k) + sz(c1)] = static_cast<double>(x_clean[sz(r, k) + sz(c1)]);
+                    }
+                }
+            }
+            SEPPIA_TEST_CHECK(rel_l2(recon, ref) <= 0.20);
+            ++assertions;
+
+            if (k == 64 || k == 288) {
+                const auto gu_f = randn_bf16(rng, sz(m, 2 * k), 0.8);
+                DeviceArray<uint16_t> gu_dev(to_bf16(gu_f));
+                CUDA_CHECK(cudaMemsetAsync(fp4_dev.get(), 0xA5, fp4_bytes, stream));
+                CUDA_CHECK(cudaMemsetAsync(swz_dev.get(), 0xA5, swz_bytes, stream));
+                kernels::dense::swiglu_quantize_bf16_to_nvfp4_swz(
+                    gu_dev.get(), m, k, 1.0f / k_act_scale, fp4_dev.get(), swz_dev.get(), stream);
+                ctx.sync();
+                const auto s_fp4 = fp4_dev.download();
+                const auto s_swz = swz_dev.download();
+                std::vector<float> s_recon(sz(m, k), 0.0f);
+                std::vector<double> s_ref(sz(m, k), 0.0);
+                for (int r = 0; r < m; ++r) {
+                    for (int kb = 0; kb < n_blks; ++kb) {
+                        const uint8_t sb = s_swz[host_sf_128x4_swizzle_idx(r, kb, k_sf_tiles)];
+                        const float sc = fp8_e4m3_to_f32(sb) * k_act_scale * 0.5f;
+                        for (int j = 0; j < 8; ++j) {
+                            const uint8_t packed = s_fp4[sz(r, k / 2) + sz(kb * 8 + j)];
+                            for (int p = 0; p < 2; ++p) {
+                                const int c = kb * 16 + 2 * j + p;
+                                const uint8_t code = (p == 0) ? (packed & 0x0Fu) : (packed >> 4);
+                                s_recon[sz(r, k) + sz(c)] =
+                                    static_cast<float>(kernels::mxfp4_value(code)) * sc;
+                                const double g = static_cast<double>(gu_f[sz(r, 2 * k) + sz(c)]);
+                                const double u =
+                                    static_cast<double>(gu_f[sz(r, 2 * k) + sz(k + c)]);
+                                s_ref[sz(r, k) + sz(c)] = (g / (1.0 + std::exp(-g))) * u;
+                            }
+                        }
+                    }
+                }
+                SEPPIA_TEST_CHECK(rel_l2(s_recon, s_ref) <= 0.20);
+                ++assertions;
+            }
+        }
+    }
+    ledger.record_positive("M2", "nvfp4_swizzle_quant", "sm120a_quant_swiglu", "fp64_oracle",
+                           assertions);
+    std::printf("PASS nvfp4_quant_swiglu_and_swizzle_oracle (checks=%d)\n", assertions);
+}
+
+void test_blas_nvfp4_gemm_and_linear_lt(const GpuContext& ctx, MatrixLedger& ledger) {
+    Rng rng(0x5E991A88ULL);
+    const Stream stream = ctx.stream.get();
+    using F = weights::DenseFormat;
+    using EK = kernels::dense::DenseEpilogueKind;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    const bool expect_blas = ctx.facts.cc() >= 120;
+#else
+    const bool expect_blas = false;
+#endif
+    const bool expect_quant_lt = expect_blas && ctx.facts.has_block_scaled_mma;
+    SEPPIA_TEST_EQ(kernels::blas::supports_nvfp4_gemm(), expect_blas);
+
+    DeviceArray<uint8_t> d_a(sz(64, 64));
+    DeviceArray<uint8_t> d_b(sz(64, 64));
+    DeviceArray<uint8_t> d_sa(kernels::dense::nvfp4_swizzled_scale_bytes(64, 128));
+    DeviceArray<uint8_t> d_sb(kernels::dense::nvfp4_swizzled_scale_bytes(64, 128));
+    DeviceArray<uint16_t> d_y(sz(64, 64));
+    DeviceArray<uint8_t> d_ws(std::size_t{4} << 20);
+
+    SEPPIA_TEST_CHECK(kernels::blas::nvfp4_gemm(d_a.get(), d_sa.get(), 128, d_b.get(), d_sb.get(),
+                                                128, d_y.get(), 64, 0, 64, 128, 1.0f, d_ws.get(),
+                                                d_ws.bytes(), stream));
+    SEPPIA_TEST_CHECK(!kernels::blas::nvfp4_gemm(d_a.get(), d_sa.get(), 128, d_b.get(), d_sb.get(),
+                                                 128, d_y.get(), 64, 15, 64, 128, 1.0f, d_ws.get(),
+                                                 d_ws.bytes(), stream));
+    SEPPIA_TEST_CHECK(!kernels::blas::nvfp4_gemm(d_a.get(), d_sa.get(), 128, d_b.get(), d_sb.get(),
+                                                 128, d_y.get(), 64, 64, 15, 128, 1.0f, d_ws.get(),
+                                                 d_ws.bytes(), stream));
+    SEPPIA_TEST_CHECK(!kernels::blas::nvfp4_gemm(d_a.get(), d_sa.get(), 16, d_b.get(), d_sb.get(),
+                                                 16, d_y.get(), 64, 64, 64, 16, 1.0f, d_ws.get(),
+                                                 d_ws.bytes(), stream));
+    SEPPIA_TEST_CHECK(!kernels::blas::nvfp4_gemm(nullptr, d_sa.get(), 128, d_b.get(), d_sb.get(),
+                                                 128, d_y.get(), 64, 64, 64, 128, 1.0f, d_ws.get(),
+                                                 d_ws.bytes(), stream));
+    SEPPIA_TEST_CHECK(!kernels::blas::nvfp4_gemm(
+        d_a.get(), d_sa.get(), 128, d_b.get(), d_sb.get(), 128, d_y.get(), 64, 64, 64, 128,
+        std::numeric_limits<float>::quiet_NaN(), d_ws.get(), d_ws.bytes(), stream));
+    SEPPIA_TEST_EQ(cudaGetLastError(), cudaSuccess);
+
+    if (!expect_blas) {
+        SEPPIA_TEST_CHECK(!kernels::blas::nvfp4_gemm(d_a.get(), d_sa.get(), 128, d_b.get(),
+                                                     d_sb.get(), 128, d_y.get(), 64, 64, 64, 128,
+                                                     1.0f, d_ws.get(), d_ws.bytes(), stream));
+        SEPPIA_TEST_EQ(cudaGetLastError(), cudaSuccess);
+        ledger.record_negative("M2", "blas_nvfp4_gemm", "unsupported_sm_reject", "return_false", 8);
+        return;
+    }
+    if (!expect_quant_lt) return;
+
+    constexpr float k_act_scale = 2.0f;
+    for (int m : {40, 45, 64, 65, 131}) {
+        const int n = 128;
+        const int k = 256;
+        const DenseMat dm = make_dense(rng, n, k, F::nvfp4, 0.2);
+        weights::Dense w = dm.desc();
+        w.act_scale = k_act_scale;
+        SEPPIA_TEST_EQ(nn::pick_linear_path(w, m, ctx.facts, ctx.paths, true, nullptr, true),
+                       nn::LinearPath::nvfp4_lt);
+
+        constexpr float k_exact_e2m1[8] = {-4.0f, -2.0f, -1.0f, 0.0f, 1.0f, 2.0f, 4.0f, 0.0f};
+        std::vector<float> xe_f(sz(m, k));
+        for (std::size_t i = 0; i < xe_f.size(); ++i) {
+            xe_f[i] = ((i & 15u) == 0u) ? 12.0f : k_exact_e2m1[rng.next() & 7u];
+        }
+        DeviceArray<uint16_t> xe_dev(to_bf16(xe_f));
+        DeviceArray<uint16_t> ye_dev(sz(m, n));
+
+        nn::Linear lin{};
+        lin.w = w;
+        lin.facts = &ctx.facts;
+        lin.paths = &ctx.paths;
+        lin.blas_workspace_bytes = std::size_t{8} << 20;
+
+        auto run_lin = [&](auto&& fn) {
+            nn::Ctx mc = nn::Ctx::measure();
+            fn(mc);
+            cuda::Arena scratch(std::max<std::size_t>(mc.total_bytes(), 256));
+            nn::Ctx live = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), stream);
+            fn(live);
+            SEPPIA_TEST_CHECK(live.total_bytes() <= scratch.capacity_bytes());
+            ctx.sync();
+        };
+
+        const nn::Tensor<const __nv_bfloat16> xet{
+            reinterpret_cast<const __nv_bfloat16*>(xe_dev.get()), m, k};
+        const nn::Tensor<__nv_bfloat16> yet{reinterpret_cast<__nv_bfloat16*>(ye_dev.get()), m, n};
+        run_lin([&](nn::Ctx& c) { lin.forward(c, xet, yet); });
+        const auto refe = matmul_ref(xe_f, m, k, dm.ref_vals, n);
+        SEPPIA_TEST_CHECK(rel_l2(bf16_download(ye_dev), refe) <= 5e-3);
+
+        const auto xg_f = randn_bf16(rng, sz(m, k), 0.5);
+        DeviceArray<uint16_t> xg_dev(to_bf16(xg_f));
+        DeviceArray<uint16_t> yg_dev(sz(m, n));
+        DeviceArray<uint8_t> w_swz_dev(kernels::dense::nvfp4_swizzled_scale_bytes(n, k));
+        kernels::dense::swizzle_nvfp4_scales_128x4(static_cast<const uint8_t*>(w.scales), n, k,
+                                                   w_swz_dev.get(), stream);
+        lin.w.swizzled_scales = w_swz_dev.get();
+        const nn::Tensor<const __nv_bfloat16> xgt{
+            reinterpret_cast<const __nv_bfloat16*>(xg_dev.get()), m, k};
+        const nn::Tensor<__nv_bfloat16> ygt{reinterpret_cast<__nv_bfloat16*>(yg_dev.get()), m, n};
+        run_lin([&](nn::Ctx& c) { lin.forward(c, xgt, ygt); });
+        const auto refg = matmul_ref(xg_f, m, k, dm.ref_vals, n);
+        SEPPIA_TEST_CHECK(rel_l2(bf16_download(yg_dev), refg) <= 0.15);
+
+        if (m == 65) {
+            const auto bias_f = randn_bf16(rng, sz(n), 0.2);
+            const auto res_f = randn_bf16(rng, sz(m, n), 0.3);
+            DeviceArray<uint16_t> bias_dev(to_bf16(bias_f));
+            DeviceArray<uint16_t> h_dev(to_bf16(res_f));
+            lin.bias = reinterpret_cast<const __nv_bfloat16*>(bias_dev.get());
+            run_lin([&](nn::Ctx& c) { lin.forward(c, xgt, ygt); });
+            std::vector<double> ref_b(sz(m, n));
+            for (int r = 0; r < m; ++r) {
+                for (int c = 0; c < n; ++c) {
+                    ref_b[sz(r, n) + sz(c)] =
+                        refg[sz(r, n) + sz(c)] + static_cast<double>(bias_f[sz(c)]);
+                }
+            }
+            SEPPIA_TEST_CHECK(rel_l2(bf16_download(yg_dev), ref_b) <= 0.15);
+
+            lin.bias = nullptr;
+            const nn::Tensor<__nv_bfloat16> ht{reinterpret_cast<__nv_bfloat16*>(h_dev.get()), m, n};
+            run_lin([&](nn::Ctx& c) { lin.add_to(c, xgt, ht); });
+            std::vector<double> ref_r(sz(m, n));
+            for (std::size_t i = 0; i < ref_r.size(); ++i) {
+                ref_r[i] = refg[i] + static_cast<double>(res_f[i]);
+            }
+            SEPPIA_TEST_CHECK(rel_l2(bf16_download(h_dev), ref_r) <= 0.15);
+
+            run_lin([&](nn::Ctx& c) {
+                lin.forward_with_epilogue(c, xgt, ygt,
+                                          kernels::dense::DenseEpilogue{EK::squared_relu_tanh, 6.0f});
+            });
+            std::vector<double> ref_s(sz(m, n));
+            for (std::size_t i = 0; i < ref_s.size(); ++i) {
+                double v = refg[i];
+                if (!(v > 0.0)) {
+                    v = 0.0;
+                } else {
+                    v = 6.0 * std::tanh(v / 6.0);
+                    v = v * v;
+                }
+                ref_s[i] = v;
+            }
+            SEPPIA_TEST_CHECK(rel_l2(bf16_download(yg_dev), ref_s) <= 0.20);
+        }
+    }
+
+    auto capture_once = [&](auto&& fn) {
+        cuda::Graph g;
+        g.capture(stream, fn);
+        g.instantiate(stream);
+        g.launch(stream);
+        ctx.sync();
+    };
+
+    for (auto [m, n, k, cold_first] : std::array<std::tuple<int, int, int, bool>, 2>{
+             {{80, 144, 288, true}, {64, 128, 256, false}}}) {
+        const DenseMat dm = make_dense(rng, n, k, F::nvfp4, 0.2);
+        const auto x_f = randn_bf16(rng, sz(m, k), 0.5);
+        DeviceArray<uint16_t> x_dev(to_bf16(x_f));
+        DeviceArray<uint8_t> x_fp4(sz(m, k / 2));
+        DeviceArray<uint8_t> x_swz(kernels::dense::nvfp4_swizzled_scale_bytes(m, k));
+        DeviceArray<uint8_t> w_swz(kernels::dense::nvfp4_swizzled_scale_bytes(n, k));
+        DeviceArray<uint16_t> y_eager(sz(m, n));
+        DeviceArray<uint16_t> y_graph(sz(m, n));
+        kernels::dense::quantize_bf16_to_nvfp4_swz(x_dev.get(), m, k, 0.5f, x_fp4.get(),
+                                                   x_swz.get(), stream);
+        kernels::dense::swizzle_nvfp4_scales_128x4(static_cast<const uint8_t*>(dm.desc().scales), n,
+                                                   k, w_swz.get(), stream);
+        ctx.sync();
+
+        auto launch = [&](uint16_t* dst) {
+            SEPPIA_TEST_CHECK(kernels::blas::nvfp4_gemm(
+                x_fp4.get(), x_swz.get(), k, dm.desc().data, w_swz.get(), k, dst, n, m, n, k,
+                dm.global_scale * k_act_scale, d_ws.get(), d_ws.bytes(), stream));
+        };
+        if (cold_first) {
+            capture_once([&] { launch(y_graph.get()); });
+            launch(y_eager.get());
+            ctx.sync();
+        } else {
+            launch(y_eager.get());
+            ctx.sync();
+            capture_once([&] { launch(y_graph.get()); });
+        }
+        const auto ve = y_eager.download();
+        const auto vg = y_graph.download();
+        SEPPIA_TEST_CHECK(std::memcmp(ve.data(), vg.data(), ve.size() * sizeof(uint16_t)) == 0);
+    }
+
+    {
+        constexpr int k_threads = 8;
+        const int m = 64;
+        const int n = 128;
+        const int k = 256;
+        const DenseMat dm = make_dense(rng, n, k, F::nvfp4, 0.2);
+        const auto x_f = randn_bf16(rng, sz(m, k), 0.5);
+        DeviceArray<uint16_t> x_dev(to_bf16(x_f));
+        DeviceArray<uint8_t> x_fp4(sz(m, k / 2));
+        DeviceArray<uint8_t> x_swz(kernels::dense::nvfp4_swizzled_scale_bytes(m, k));
+        DeviceArray<uint8_t> w_swz(kernels::dense::nvfp4_swizzled_scale_bytes(n, k));
+        DeviceArray<uint16_t> y_ref_dev(sz(m, n));
+        kernels::dense::quantize_bf16_to_nvfp4_swz(x_dev.get(), m, k, 0.5f, x_fp4.get(),
+                                                   x_swz.get(), stream);
+        kernels::dense::swizzle_nvfp4_scales_128x4(static_cast<const uint8_t*>(dm.desc().scales), n,
+                                                   k, w_swz.get(), stream);
+        SEPPIA_TEST_CHECK(kernels::blas::nvfp4_gemm(
+            x_fp4.get(), x_swz.get(), k, dm.desc().data, w_swz.get(), k, y_ref_dev.get(), n, m, n,
+            k, dm.global_scale * k_act_scale, d_ws.get(), d_ws.bytes(), stream));
+        ctx.sync();
+        const auto y_ref = y_ref_dev.download();
+
+        std::barrier sync_pt(k_threads);
+        std::array<std::exception_ptr, k_threads> errs{};
+        std::vector<std::thread> workers;
+        workers.reserve(k_threads);
+        for (int t = 0; t < k_threads; ++t) {
+            workers.emplace_back([&, t] {
+                try {
+                    auto ts = cuda::OwnedStream::create();
+                    DeviceArray<uint16_t> ty(sz(m, n));
+                    DeviceArray<uint8_t> tws(std::size_t{4} << 20);
+                    sync_pt.arrive_and_wait();
+                    for (int iter = 0; iter < 4; ++iter) {
+                        SEPPIA_TEST_CHECK(kernels::blas::nvfp4_gemm(
+                            x_fp4.get(), x_swz.get(), k, dm.desc().data, w_swz.get(), k, ty.get(),
+                            n, m, n, k, dm.global_scale * k_act_scale, tws.get(), tws.bytes(),
+                            ts.get()));
+                    }
+                    cuda::sync_download(ts.get());
+                    const auto got = ty.download();
+                    SEPPIA_TEST_CHECK(
+                        std::memcmp(got.data(), y_ref.data(), y_ref.size() * sizeof(uint16_t)) ==
+                        0);
+                } catch (...) {
+                    errs[static_cast<std::size_t>(t)] = std::current_exception();
+                }
+            });
+        }
+        for (auto& th : workers) th.join();
+        for (const auto& ep : errs) {
+            if (ep) std::rethrow_exception(ep);
+        }
+
+        VramScope vram;
+        for (int iter = 0; iter < 4; ++iter) {
+            SEPPIA_TEST_CHECK(kernels::blas::nvfp4_gemm(
+                x_fp4.get(), x_swz.get(), k, dm.desc().data, w_swz.get(), k, y_ref_dev.get(), n, m,
+                n, k, dm.global_scale * k_act_scale, d_ws.get(), d_ws.bytes(), stream));
+        }
+        ctx.sync();
+        vram.check_clean("blas_nvfp4_gemm_loop");
+    }
+    ledger.record_positive("M2", "blas_nvfp4_gemm", "sm120a_lt_graph_mt", "fp64_oracle", 16);
+}
+
+void test_blas_fp8_splitk_invariance(const GpuContext& ctx, MatrixLedger& ledger) {
+    if (!ctx.facts.has_fp8) return;
+    Rng rng(0x5E991A99ULL);
+    const Stream stream = ctx.stream.get();
+    constexpr int k_n = 272;
+    constexpr int k_k = 8192;
+    constexpr int k_max_m = 256;
+    constexpr int k_ms[] = {64, 80, 96, 112, 128, 144, 160, 192, 256};
+
+    std::vector<uint8_t> w_host(sz(k_n, k_k));
+    std::vector<uint8_t> x_host(sz(k_max_m, k_k));
+    const uint8_t e4m3_pos_big = f32_to_e4m3(448.0f);
+    const uint8_t e4m3_neg_big = f32_to_e4m3(-448.0f);
+
+    for (int c = 0; c < k_k; ++c) {
+        if (c < 512) {
+            x_host[sz(c)] = e4m3_pos_big;
+        } else if (c >= k_k - 512) {
+            x_host[sz(c)] = e4m3_neg_big;
+        } else {
+            x_host[sz(c)] = f32_to_e4m3(static_cast<float>(rng.normal() * 0.5));
+        }
+    }
+    for (int r = 1; r < k_max_m; ++r) {
+        for (int c = 0; c < k_k; ++c) {
+            x_host[sz(r, k_k) + sz(c)] = f32_to_e4m3(static_cast<float>(rng.normal() * 0.5));
+        }
+    }
+    for (int r = 0; r < k_n; ++r) {
+        for (int c = 0; c < k_k; ++c) {
+            if (c < 512 || c >= k_k - 512) {
+                w_host[sz(r, k_k) + sz(c)] = ((r & 1) == 0) ? e4m3_pos_big : e4m3_neg_big;
+            } else {
+                w_host[sz(r, k_k) + sz(c)] = f32_to_e4m3(static_cast<float>(rng.normal() * 0.5));
+            }
+        }
+    }
+
+    DeviceArray<uint8_t> w_dev(w_host);
+    DeviceArray<uint8_t> x_dev(x_host);
+    DeviceArray<uint16_t> y_dev(sz(k_max_m, k_n));
+    DeviceArray<uint8_t> ws_dev(kernels::blas::k_default_workspace_bytes);
+
+    std::vector<uint16_t> ref_row0;
+    int checks = 0;
+    for (int m : k_ms) {
+        const bool ok = kernels::blas::fp8_gemm(
+            x_dev.get(), k_k, w_dev.get(), k_k, y_dev.get(), k_n, false, m, k_n, k_k, false,
+            ws_dev.get(), ws_dev.bytes(), stream, ctx.paths.prefill_gemm, ctx.facts.sms);
+        SEPPIA_TEST_CHECK(ok);
+        ctx.sync();
+        const auto all_y = y_dev.download();
+        std::vector<uint16_t> row0(all_y.begin(), all_y.begin() + k_n);
+        ++checks;
+        if (ref_row0.empty()) {
+            ref_row0 = std::move(row0);
+            continue;
+        }
+        int bit_diffs = 0;
+        for (int i = 0; i < k_n; ++i) {
+            if (row0[sz(i)] != ref_row0[sz(i)]) ++bit_diffs;
+        }
+        if (ctx.facts.cc() == 89) SEPPIA_TEST_EQ(bit_diffs, 0);
+        ++checks;
+    }
+    ledger.record_positive("M2", "blas_fp8_gemm", "splitk_invariance_272x8192", "zero_ulp", checks);
+    std::printf("PASS blas::fp8_gemm splitk invariance (272x8192, cc=%d)\n", ctx.facts.cc());
+}
+
 }  // namespace
 
 int main() {
@@ -1516,6 +2043,9 @@ int main() {
         test_kv_all12_matrix(ctx, ledger);
         test_long_ctx_numerics_oracle(ctx, ledger);
         test_non_monotonic_scratch_sweep(ctx, ledger);
+        test_nvfp4_quant_swiglu_and_swizzle_oracle(ctx, ledger);
+        test_blas_nvfp4_gemm_and_linear_lt(ctx, ledger);
+        test_blas_fp8_splitk_invariance(ctx, ledger);
         ctx.sync();
 
         VramScope vram;

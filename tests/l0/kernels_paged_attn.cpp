@@ -1503,164 +1503,6 @@ bool test_gqa_solo_vs_batch_paged_parity(GpuContext& ctx, Rng& rng, kv::Format f
     return OracleCheck{label, 0.005, 0.004, 0.0}(got0, ref_d);
 }
 
-void bench_gqa_decode_paged_cold_l2(GpuContext& ctx, Rng& rng) {
-    constexpr int k_q_heads = 16;
-    constexpr int k_kv_heads = 2;
-    constexpr int k_d = 256;
-    constexpr int k_slots = 4;
-    constexpr int k_slot_rows = 5;
-    constexpr int k_max_rows = k_slots * k_slot_rows;
-    const attn::GqaShape shape{k_q_heads, k_kv_heads, k_d};
-    const float scale = 1.0f / std::sqrt(static_cast<float>(k_d));
-
-    struct Case {
-        kv::Format fmt;
-        int ctx_len;
-        bool sparse;
-    };
-    const Case cases[] = {
-        {kv::Format::bf16, 256, false},
-        {kv::Format::bf16, 1024, false},
-        {kv::Format::bf16, 2048, false},
-        {kv::Format::fp8, 2048, false},
-        {kv::Format::int8, 2048, false},
-        {kv::Format::seal2, 256, false},
-        {kv::Format::seal2, 1024, false},
-        {kv::Format::seal2, 2048, false},
-        {kv::Format::seal2, 4096, true},
-    };
-    const int n_flush_bytes = 96 * 1024 * 1024;
-    DeviceArray<uint8_t> d_flush(static_cast<std::size_t>(n_flush_bytes));
-    d_flush.zero();
-
-    for (const auto& c : cases) {
-        const bool is_seal = kv::is_sealed(c.fmt);
-        const int max_pages = math::ceil_div(c.ctx_len + k_slot_rows, attn::k_kv_page_tokens);
-        const auto [k_pb, v_pb, a_pb] = gqa_page_strides(c.fmt, k_kv_heads, k_d);
-        const std::size_t sink_b = attn::gqa_seal_sink_bytes(k_kv_heads, k_d);
-        const std::size_t win_b = attn::gqa_seal_win_bytes(k_kv_heads, k_d);
-
-        DeviceArray<uint8_t> d_kc(static_cast<std::size_t>(k_slots * max_pages) * k_pb);
-        DeviceArray<uint8_t> d_vc(static_cast<std::size_t>(k_slots * max_pages) * v_pb);
-        DeviceArray<uint8_t> d_ac(static_cast<std::size_t>(k_slots * max_pages) * a_pb);
-        DeviceArray<uint8_t> d_ks(k_slots * sink_b), d_vs(k_slots * sink_b);
-        DeviceArray<uint8_t> d_kw(k_slots * win_b), d_vw(k_slots * win_b);
-        d_kc.zero();
-        d_vc.zero();
-        d_ac.zero();
-        d_ks.zero();
-        d_vs.zero();
-        d_kw.zero();
-        d_vw.zero();
-
-        std::vector<int32_t> h_bt(static_cast<std::size_t>(k_slots * max_pages), 0);
-        for (int s = 0; s < k_slots; ++s) {
-            for (int p = 0; p < max_pages; ++p) {
-                h_bt[static_cast<std::size_t>(s * max_pages + p)] = s * max_pages + p;
-            }
-        }
-        DeviceArray<int32_t> d_bt(h_bt);
-
-        std::vector<SlotInput> h_slots(k_slots);
-        for (int s = 0; s < k_slots; ++s) {
-            h_slots[static_cast<std::size_t>(s)].slot_id = s;
-            h_slots[static_cast<std::size_t>(s)].seq_tokens = c.ctx_len;
-            h_slots[static_cast<std::size_t>(s)].offset_rows = s * k_slot_rows;
-            h_slots[static_cast<std::size_t>(s)].draft_tokens = k_slot_rows - 1;
-        }
-        DeviceArray<SlotInput> d_slots(h_slots);
-        DeviceArray<uint16_t> d_q(to_bf16(
-            randn_bf16(rng, static_cast<std::size_t>(k_max_rows * k_q_heads * k_d), 0.35)));
-        DeviceArray<uint16_t> d_gate(to_bf16(
-            randn_bf16(rng, static_cast<std::size_t>(k_max_rows * k_q_heads * k_d), 0.5)));
-        DeviceArray<uint16_t> d_stash(static_cast<std::size_t>(k_max_rows * 2 * k_kv_heads * k_d));
-        d_stash.zero();
-        DeviceArray<uint16_t> d_out(static_cast<std::size_t>(k_max_rows * k_q_heads * k_d));
-        DeviceArray<uint8_t> d_ws(
-            std::max<std::size_t>(attn::gqa_decode_paged_scratch_bytes(k_max_rows, shape), 256u));
-
-        constexpr int k_top_blocks = 128;
-        std::vector<int32_t> h_sel(static_cast<std::size_t>(k_max_rows * k_top_blocks), 0);
-        for (int r = 0; r < k_max_rows; ++r) {
-            for (int b = 0; b < k_top_blocks; ++b) {
-                h_sel[static_cast<std::size_t>(r * k_top_blocks + b)] = b * 2;
-            }
-        }
-        DeviceArray<int32_t> d_sel(h_sel);
-
-        attn::GqaDecodePaged dec{};
-        dec.q = d_q.get();
-        dec.gate = d_gate.get();
-        dec.gate_head_stride = k_d;
-        dec.gate_row_stride = k_q_heads * k_d;
-        dec.format = c.fmt;
-        dec.slots_dev = d_slots.get();
-        dec.bucket_slots = k_slots;
-        dec.max_rows = k_max_rows;
-        dec.block_tables = d_bt.get();
-        dec.max_pages_per_slot = max_pages;
-        dec.k_cache = d_kc.get();
-        dec.v_cache = d_vc.get();
-        dec.aux_cache = d_ac.get();
-        dec.k_page_stride_bytes = static_cast<int64_t>(k_pb);
-        dec.v_page_stride_bytes = static_cast<int64_t>(v_pb);
-        dec.aux_page_stride_bytes = static_cast<int64_t>(a_pb);
-        dec.k_sink_base = d_ks.get();
-        dec.v_sink_base = d_vs.get();
-        dec.sink_slot_stride_bytes = static_cast<int64_t>(sink_b);
-        dec.k_win_base = d_kw.get();
-        dec.v_win_base = d_vw.get();
-        dec.win_slot_stride_bytes = static_cast<int64_t>(win_b);
-        dec.seal_kv_stash = is_seal ? d_stash.get() : nullptr;
-        dec.read_only_verify = true;
-        dec.selected_blocks = c.sparse ? d_sel.get() : nullptr;
-        dec.top_blocks = c.sparse ? k_top_blocks : 0;
-        dec.compress_ratio = 16;
-        dec.scale = scale;
-        dec.scratch = d_ws.get();
-        dec.scratch_bytes = d_ws.bytes();
-        dec.out = d_out.get();
-        dec.shape = shape;
-        dec.sms = ctx.facts.sms;
-
-        cudaStream_t cu = static_cast<cudaStream_t>(ctx.stream.get());
-        cudaGraph_t graph = nullptr;
-        cudaGraphExec_t exec = nullptr;
-        CUDA_CHECK(cudaStreamBeginCapture(cu, cudaStreamCaptureModeThreadLocal));
-        attn::gqa_decode_paged(dec, ctx.stream.get());
-        CUDA_CHECK(cudaStreamEndCapture(cu, &graph));
-        CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
-        CUDA_CHECK(cudaGraphDestroy(graph));
-
-        for (int i = 0; i < 5; ++i) CUDA_CHECK(cudaGraphLaunch(exec, cu));
-        ctx.sync();
-
-        cudaEvent_t ev0 = nullptr;
-        cudaEvent_t ev1 = nullptr;
-        CUDA_CHECK(cudaEventCreate(&ev0));
-        CUDA_CHECK(cudaEventCreate(&ev1));
-        constexpr int k_iters = 40;
-        double sum_ms = 0.0;
-        for (int i = 0; i < k_iters; ++i) {
-            CUDA_CHECK(cudaMemsetAsync(d_flush.get(), i & 0xFF, d_flush.bytes(), cu));
-            CUDA_CHECK(cudaEventRecord(ev0, cu));
-            CUDA_CHECK(cudaGraphLaunch(exec, cu));
-            CUDA_CHECK(cudaEventRecord(ev1, cu));
-            CUDA_CHECK(cudaEventSynchronize(ev1));
-            float ms = 0.0f;
-            CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
-            sum_ms += static_cast<double>(ms);
-        }
-        CUDA_CHECK(cudaEventDestroy(ev0));
-        CUDA_CHECK(cudaEventDestroy(ev1));
-        CUDA_CHECK(cudaGraphExecDestroy(exec));
-
-        const double us = (sum_ms * 1000.0) / k_iters;
-        std::printf("BENCH gqa_decode_paged[%s%s] B=4 M=20 ctx=%4d: %.2f us/L\n",
-                    kv::name_of(c.fmt).data(), c.sparse ? " sparse" : "", c.ctx_len, us);
-    }
-}
-
 bool test_gqa_paged_tree_mask_and_compact(GpuContext& ctx, Rng& rng, kv::Format fmt) {
     constexpr int k_q_heads = 16;
     constexpr int k_kv_heads = 2;
@@ -3908,19 +3750,13 @@ bool test_inkling2_seal_paged_to_solo_handoff(GpuContext& ctx, Rng& rng) {
 
 int main(int argc, char** argv) {
     if (!require_gpu()) return seppia::test::k_skip_code;
-    bool run_bench = (std::getenv("SEPPIA_PAGED_ATTN_BENCH") != nullptr);
     bool fast = false;
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--bench") == 0) run_bench = true;
         if (std::strcmp(argv[i], "--fast") == 0) fast = true;
     }
-    return seppia::test::run("kernels_paged_attn", [run_bench, fast] {
+    return seppia::test::run("kernels_paged_attn", [fast] {
         GpuContext ctx;
         Rng rng(20261216ULL);
-        if (run_bench) {
-            bench_gqa_decode_paged_cold_l2(ctx, rng);
-            return;
-        }
         bool ok = true;
         ok &= test_patch_block_tables(ctx);
         const std::vector<kv::Format> qwen4_formats =

@@ -733,7 +733,18 @@ void test_wave_r5_jinja_dict_step_cap_and_nemochonk_linear() {
                             .count();
         SEPPIA_TEST_CHECK(rendered.find(body + "</s>") != std::string::npos);
         SEPPIA_TEST_CHECK(rendered.find(body + " ") == std::string::npos);
-        SEPPIA_TEST_CHECK(ms < 50);
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+        constexpr int64_t k_max_render_ms = 500;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+        constexpr int64_t k_max_render_ms = 500;
+#else
+        constexpr int64_t k_max_render_ms = 50;
+#endif
+#else
+        constexpr int64_t k_max_render_ms = 50;
+#endif
+        SEPPIA_TEST_CHECK(ms < k_max_render_ms);
 
         const text::RenderedPrompt r = nemo.render(msgs, OrderedJson::array(), text::ChatOptions{});
         SEPPIA_TEST_CHECK(r.text.find(body) != std::string::npos);

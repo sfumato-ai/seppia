@@ -1176,150 +1176,6 @@ void test_gdp_prefill_exact_fp32_parity(bool fast_mode, Stream stream) {
     }
 }
 
-void bench_gdp_prefill_and_decode(Stream stream) {
-    Rng rng(909);
-    const knc::GdpShape sh{
-        .heads = 24,
-        .qk_dim = 128,
-        .v_dim = 64,
-        .num_updates = 3,
-        .conv_k = 4,
-        .rms_eps = 1e-5f,
-        .decay_min = -4.0f,
-    };
-    const int ch = sh.channels();
-    const int out_dim = sh.out_dim();
-    const std::size_t state_elems =
-        static_cast<std::size_t>(sh.heads) * static_cast<std::size_t>(sh.v_dim) *
-        static_cast<std::size_t>(sh.qk_dim);
-
-    std::vector<float> neg_exp_a(static_cast<std::size_t>(sh.heads));
-    std::vector<float> dt_bias(static_cast<std::size_t>(sh.heads));
-    std::vector<float> init_state(state_elems);
-    for (float& v : neg_exp_a) v = -0.3f - std::fabs(static_cast<float>(0.2 * rng.normal()));
-    for (float& v : dt_bias) v = static_cast<float>(0.2 * rng.normal());
-    for (float& v : init_state) v = static_cast<float>(0.1 * rng.normal());
-    auto d_neg_a = upload(neg_exp_a);
-    auto d_dt = upload(dt_bias);
-
-    auto cs = static_cast<cudaStream_t>(stream);
-    cudaEvent_t ev0 = nullptr;
-    cudaEvent_t ev1 = nullptr;
-    CUDA_CHECK(cudaEventCreate(&ev0));
-    CUDA_CHECK(cudaEventCreate(&ev1));
-
-    const std::array<int, 4> lens{128, 512, 2048, 4096};
-    for (int tokens : lens) {
-        const std::size_t io_bytes_per_call =
-            static_cast<std::size_t>(tokens) *
-                (static_cast<std::size_t>(ch + sh.heads + sh.num_updates * sh.heads + out_dim) *
-                 sizeof(uint16_t)) +
-            2u * state_elems * sizeof(float);
-        const int slots = std::max(2, static_cast<int>((160ull << 20) / io_bytes_per_call) + 1);
-        const int capped_slots = std::min(slots, 32);
-
-        std::vector<uint16_t> qkv_h(static_cast<std::size_t>(tokens) * ch);
-        std::vector<uint16_t> a_h(static_cast<std::size_t>(tokens) * sh.heads);
-        std::vector<uint16_t> b_h(static_cast<std::size_t>(tokens) * sh.num_updates * sh.heads);
-        for (uint16_t& v : qkv_h) v = seppia::f32_to_bf16(static_cast<float>(0.3 * rng.normal()));
-        for (uint16_t& v : a_h) v = seppia::f32_to_bf16(static_cast<float>(0.5 * rng.normal()));
-        for (uint16_t& v : b_h) v = seppia::f32_to_bf16(static_cast<float>(0.5 * rng.normal()));
-
-        std::vector<cuda::DeviceBuffer> qkvs;
-        std::vector<cuda::DeviceBuffer> as;
-        std::vector<cuda::DeviceBuffer> bs;
-        std::vector<cuda::DeviceBuffer> outs;
-        std::vector<cuda::DeviceBuffer> states;
-        qkvs.reserve(static_cast<std::size_t>(capped_slots));
-        as.reserve(static_cast<std::size_t>(capped_slots));
-        bs.reserve(static_cast<std::size_t>(capped_slots));
-        outs.reserve(static_cast<std::size_t>(capped_slots));
-        states.reserve(static_cast<std::size_t>(capped_slots));
-        for (int s = 0; s < capped_slots; ++s) {
-            qkvs.push_back(upload(qkv_h));
-            as.push_back(upload(a_h));
-            bs.push_back(upload(b_h));
-            outs.emplace_back(static_cast<std::size_t>(tokens) * out_dim * sizeof(uint16_t));
-            states.push_back(upload(init_state));
-        }
-
-        const std::size_t ws_b =
-            knc::gdp_prefill_wy_scratch_bytes(std::min(tokens, knc::k_wy_strip_tokens), sh);
-        cuda::DeviceBuffer d_ws(std::max<std::size_t>(ws_b, 256u));
-
-        for (int w = 0; w < 5; ++w) {
-            const int si = w % capped_slots;
-            knc::gdp_prefill_wy(qkvs[si].data(), as[si].data(), bs[si].data(),
-                                static_cast<const float*>(d_neg_a.data()),
-                                static_cast<const float*>(d_dt.data()),
-                                static_cast<float*>(states[si].data()), outs[si].data(), tokens, sh,
-                                d_ws.data(), d_ws.bytes(), stream);
-        }
-        CUDA_CHECK(cudaStreamSynchronize(cs));
-
-        const int iters = (tokens >= 2048) ? 16 : 32;
-        CUDA_CHECK(cudaEventRecord(ev0, cs));
-        for (int it = 0; it < iters; ++it) {
-            const int si = it % capped_slots;
-            knc::gdp_prefill_wy(qkvs[si].data(), as[si].data(), bs[si].data(),
-                                static_cast<const float*>(d_neg_a.data()),
-                                static_cast<const float*>(d_dt.data()),
-                                static_cast<float*>(states[si].data()), outs[si].data(), tokens, sh,
-                                d_ws.data(), d_ws.bytes(), stream);
-        }
-        CUDA_CHECK(cudaEventRecord(ev1, cs));
-        CUDA_CHECK(cudaEventSynchronize(ev1));
-        float total_ms = 0.0f;
-        CUDA_CHECK(cudaEventElapsedTime(&total_ms, ev0, ev1));
-        const double us = (static_cast<double>(total_ms) * 1000.0) / static_cast<double>(iters);
-        const double gbps = (static_cast<double>(io_bytes_per_call) / 1e9) / (us * 1e-6);
-        std::printf(
-            "[bench] gdp_prefill_wy L=%4d H=%d ws=%zuB slots=%d: %8.2f us  (%6.1f GB/s eff)\n",
-            tokens, sh.heads, ws_b, capped_slots, us, gbps);
-    }
-
-    const std::array<int, 3> ms{1, 4, 8};
-    for (int m : ms) {
-        std::vector<uint16_t> qkv_h(static_cast<std::size_t>(m) * ch);
-        std::vector<uint16_t> a_h(static_cast<std::size_t>(m) * sh.heads);
-        std::vector<uint16_t> b_h(static_cast<std::size_t>(m) * sh.num_updates * sh.heads);
-        for (uint16_t& v : qkv_h) v = seppia::f32_to_bf16(static_cast<float>(0.3 * rng.normal()));
-        for (uint16_t& v : a_h) v = seppia::f32_to_bf16(static_cast<float>(0.5 * rng.normal()));
-        for (uint16_t& v : b_h) v = seppia::f32_to_bf16(static_cast<float>(0.5 * rng.normal()));
-        auto d_qkv = upload(qkv_h);
-        auto d_a = upload(a_h);
-        auto d_b = upload(b_h);
-        auto d_st = upload(init_state);
-        cuda::DeviceBuffer d_out(static_cast<std::size_t>(m) * out_dim * sizeof(uint16_t));
-        for (int w = 0; w < 20; ++w) {
-            knc::gdp_decode(d_qkv.data(), d_a.data(), d_b.data(),
-                            static_cast<const float*>(d_neg_a.data()),
-                            static_cast<const float*>(d_dt.data()),
-                            static_cast<float*>(d_st.data()), d_out.data(), m, sh, true, nullptr,
-                            stream);
-        }
-        CUDA_CHECK(cudaStreamSynchronize(cs));
-        constexpr int k_iters = 200;
-        CUDA_CHECK(cudaEventRecord(ev0, cs));
-        for (int it = 0; it < k_iters; ++it) {
-            knc::gdp_decode(d_qkv.data(), d_a.data(), d_b.data(),
-                            static_cast<const float*>(d_neg_a.data()),
-                            static_cast<const float*>(d_dt.data()),
-                            static_cast<float*>(d_st.data()), d_out.data(), m, sh, true, nullptr,
-                            stream);
-        }
-        CUDA_CHECK(cudaEventRecord(ev1, cs));
-        CUDA_CHECK(cudaEventSynchronize(ev1));
-        float total_ms = 0.0f;
-        CUDA_CHECK(cudaEventElapsedTime(&total_ms, ev0, ev1));
-        const double us = (static_cast<double>(total_ms) * 1000.0) / k_iters;
-        std::printf("[bench] gdp_decode M=%d H=%d: %7.2f us\n", m, sh.heads, us);
-    }
-
-    CUDA_CHECK(cudaEventDestroy(ev0));
-    CUDA_CHECK(cudaEventDestroy(ev1));
-}
-
 int bf16_ulp_dist(uint16_t a, uint16_t b) noexcept {
     if (a == b) return 0;
     const auto to_ord = [](uint16_t u) -> int32_t {
@@ -1785,19 +1641,13 @@ void test_gdp_commit_fused_all_704_channels(Stream stream) {
 
 int main(int argc, char** argv) {
     bool fast_mode = false;
-    bool bench_mode = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--fast") == 0) fast_mode = true;
-        if (std::strcmp(argv[i], "--bench") == 0) bench_mode = true;
     }
     if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_nemochonk_gdp", [&] {
         GpuContext gpu;
         TestQ8Workspace q8_ws(gpu.stream.get());
-        if (bench_mode) {
-            bench_gdp_prefill_and_decode(gpu.stream.get());
-            return;
-        }
         test_wide_residual_kernels(fast_mode, gpu.stream.get());
         test_wide_residual_c4_cluster_and_graph(gpu);
         test_gdp_decode_prefill_and_commit(fast_mode, gpu.stream.get());
