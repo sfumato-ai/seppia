@@ -586,225 +586,223 @@ void test_serve_http_sse_concurrent_stress() {
     SEPPIA_TEST_CHECK(with_bias > 0 && without_bias > 0);
 }
 
-void test_serve_backpressure_and_shutdown() {
+void test_serve_backpressure() {
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool started_first = false;
+    bool release_first = false;
 
+    test::ContractConfig cfg;
+    cfg.model_id = "qwen4-queue";
+    cfg.token_delay_s = 0.0;
+    cfg.responder = [&](const Prompt&) {
+        std::unique_lock lock(gate_mu);
+        if (!started_first) {
+            started_first = true;
+            gate_cv.notify_all();
+            gate_cv.wait_for(lock, k_sync_timeout, [&] { return release_first; });
+        }
+        return fmt.tokenizer().encode("</think>\n\nok<|im_end|>", true);
+    };
+
+    test::ContractEngine engine(std::move(cfg));
+    serve::ServerOptions opts;
+    opts.max_queue = 2;
+    opts.model_id = "qwen4-queue";
+    auto router = test::make_single_model_router(engine, fmt, opts);
+    serve::Server server(*router, std::move(opts));
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+    const int port = server.port();
+
+    constexpr int k_clients = 8;
+    std::atomic<int> ok_count{0};
+    std::atomic<int> busy_count{0};
+    std::atomic<int> bad_count{0};
+    std::mutex busy_mu;
+    std::condition_variable busy_cv;
+
+    const Json req_body = {
+        {"model", "qwen4-queue"}, {"stream", false},
+        {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+    };
+
+    std::thread first_client([&] {
+        httplib::Client cli = make_client(port);
+        const auto res = cli.Post("/v1/chat/completions", req_body.dump(), "application/json");
+        ((res && res->status == 200) ? ok_count : bad_count)
+            .fetch_add(1, std::memory_order_relaxed);
+    });
+
+    bool first_started = false;
     {
-        std::mutex gate_mu;
-        std::condition_variable gate_cv;
-        bool started_first = false;
-        bool release_first = false;
+        std::unique_lock lock(gate_mu);
+        first_started = gate_cv.wait_for(lock, k_sync_timeout, [&] { return started_first; });
+    }
 
-        test::ContractConfig cfg;
-        cfg.model_id = "qwen4-queue";
-        cfg.token_delay_s = 0.0;
-        cfg.responder = [&](const Prompt&) {
-            std::unique_lock lock(gate_mu);
-            if (!started_first) {
-                started_first = true;
-                gate_cv.notify_all();
-                gate_cv.wait_for(lock, k_sync_timeout, [&] { return release_first; });
-            }
-            return fmt.tokenizer().encode("</think>\n\nok<|im_end|>", true);
-        };
-
-        test::ContractEngine engine(std::move(cfg));
-        serve::ServerOptions opts;
-        opts.max_queue = 2;
-        opts.model_id = "qwen4-queue";
-        auto router = test::make_single_model_router(engine, fmt, opts);
-        serve::Server server(*router, std::move(opts));
-        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
-        server.start();
-        const int port = server.port();
-
-        constexpr int k_clients = 8;
-        std::atomic<int> ok_count{0};
-        std::atomic<int> busy_count{0};
-        std::atomic<int> bad_count{0};
-        std::mutex busy_mu;
-        std::condition_variable busy_cv;
-
-        const Json req_body = {
-            {"model", "qwen4-queue"}, {"stream", false},
-            {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
-        };
-
-        std::thread first_client([&] {
+    StartGate gate(k_clients - 1);
+    std::vector<std::thread> rest;
+    rest.reserve(k_clients - 1);
+    for (int i = 1; i < k_clients; ++i) {
+        rest.emplace_back([&] {
             httplib::Client cli = make_client(port);
-            const auto res = cli.Post("/v1/chat/completions", req_body.dump(), "application/json");
-            ((res && res->status == 200) ? ok_count : bad_count)
-                .fetch_add(1, std::memory_order_relaxed);
-        });
-
-        bool first_started = false;
-        {
-            std::unique_lock lock(gate_mu);
-            first_started = gate_cv.wait_for(lock, k_sync_timeout, [&] { return started_first; });
-        }
-
-        StartGate gate(k_clients - 1);
-        std::vector<std::thread> rest;
-        rest.reserve(k_clients - 1);
-        for (int i = 1; i < k_clients; ++i) {
-            rest.emplace_back([&] {
-                httplib::Client cli = make_client(port);
-                gate.arrive_and_wait();
-                const auto res =
-                    cli.Post("/v1/chat/completions", req_body.dump(), "application/json");
-                if (res && res->status == 200) {
-                    ok_count.fetch_add(1, std::memory_order_relaxed);
-                } else {
-                    {
-                        std::lock_guard lock(busy_mu);
-                        ((res && res->status == 503) ? busy_count : bad_count)
-                            .fetch_add(1, std::memory_order_relaxed);
-                    }
-                    busy_cv.notify_all();
+            gate.arrive_and_wait();
+            const auto res =
+                cli.Post("/v1/chat/completions", req_body.dump(), "application/json");
+            if (res && res->status == 200) {
+                ok_count.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                {
+                    std::lock_guard lock(busy_mu);
+                    ((res && res->status == 503) ? busy_count : bad_count)
+                        .fetch_add(1, std::memory_order_relaxed);
                 }
-            });
-        }
-
-        {
-            std::unique_lock lock(busy_mu);
-            busy_cv.wait_for(lock, k_sync_timeout, [&] {
-                return busy_count.load(std::memory_order_acquire) > 0 ||
-                       bad_count.load(std::memory_order_acquire) > 0;
-            });
-        }
-        {
-            std::lock_guard lock(gate_mu);
-            release_first = true;
-        }
-        gate_cv.notify_all();
-
-        first_client.join();
-        join_all(rest);
-        server.stop();
-
-        SEPPIA_TEST_CHECK(first_started);
-        SEPPIA_TEST_EQ(bad_count.load(std::memory_order_acquire), 0);
-        SEPPIA_TEST_CHECK(busy_count.load(std::memory_order_acquire) >= 1);
-        SEPPIA_TEST_CHECK(ok_count.load(std::memory_order_acquire) >= 1);
-        SEPPIA_TEST_EQ(ok_count.load(std::memory_order_acquire) +
-                           busy_count.load(std::memory_order_acquire),
-                       k_clients);
+                busy_cv.notify_all();
+            }
+        });
     }
 
     {
-        std::mutex start_mu;
-        std::condition_variable start_cv;
-        int started_jobs = 0;
+        std::unique_lock lock(busy_mu);
+        busy_cv.wait_for(lock, k_sync_timeout, [&] {
+            return busy_count.load(std::memory_order_acquire) > 0 ||
+                   bad_count.load(std::memory_order_acquire) > 0;
+        });
+    }
+    {
+        std::lock_guard lock(gate_mu);
+        release_first = true;
+    }
+    gate_cv.notify_all();
 
-        test::ContractConfig cfg;
-        cfg.model_id = "qwen4-stop";
-        cfg.token_delay_s = 0.005;
-        cfg.chunk_tokens = 1;
-        cfg.on_start = [&] {
-            std::lock_guard lock(start_mu);
-            ++started_jobs;
-            start_cv.notify_all();
-        };
-        cfg.responder = [&](const Prompt&) {
-            std::string long_text = "</think>\n\n";
-            for (int i = 0; i < 60; ++i) long_text += "word ";
-            long_text += "<|im_end|>";
-            return fmt.tokenizer().encode(long_text, true);
-        };
+    first_client.join();
+    join_all(rest);
+    server.stop();
 
-        test::ContractEngine engine(std::move(cfg));
-        serve::ServerOptions opts;
-        opts.max_queue = 8;
-        opts.model_id = "qwen4-stop";
-        auto router = test::make_single_model_router(engine, fmt, opts);
-        serve::Server server(*router, std::move(opts));
-        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
-        server.start();
-        const int port = server.port();
+    SEPPIA_TEST_CHECK(first_started);
+    SEPPIA_TEST_EQ(bad_count.load(std::memory_order_acquire), 0);
+    SEPPIA_TEST_CHECK(busy_count.load(std::memory_order_acquire) >= 1);
+    SEPPIA_TEST_CHECK(ok_count.load(std::memory_order_acquire) >= 1);
+    SEPPIA_TEST_EQ(ok_count.load(std::memory_order_acquire) +
+                       busy_count.load(std::memory_order_acquire),
+                   k_clients);
+}
 
-        const Json stream_req = {
-            {"model", "qwen4-stop"}, {"stream", true},
-            {"messages", Json::array({{{"role", "user"}, {"content", "stream"}}})},
-        };
+void test_serve_disconnect_and_stop() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    std::mutex start_mu;
+    std::condition_variable start_cv;
+    int started_jobs = 0;
 
-        std::atomic<bool> saw_disconnect_chunk{false};
-        std::thread disconnect_client([&] {
+    test::ContractConfig cfg;
+    cfg.model_id = "qwen4-stop";
+    cfg.token_delay_s = 0.005;
+    cfg.chunk_tokens = 1;
+    cfg.on_start = [&] {
+        std::lock_guard lock(start_mu);
+        ++started_jobs;
+        start_cv.notify_all();
+    };
+    cfg.responder = [&](const Prompt&) {
+        std::string long_text = "</think>\n\n";
+        for (int i = 0; i < 60; ++i) long_text += "word ";
+        long_text += "<|im_end|>";
+        return fmt.tokenizer().encode(long_text, true);
+    };
+
+    test::ContractEngine engine(std::move(cfg));
+    serve::ServerOptions opts;
+    opts.max_queue = 8;
+    opts.model_id = "qwen4-stop";
+    auto router = test::make_single_model_router(engine, fmt, opts);
+    serve::Server server(*router, std::move(opts));
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+    const int port = server.port();
+
+    const Json stream_req = {
+        {"model", "qwen4-stop"}, {"stream", true},
+        {"messages", Json::array({{{"role", "user"}, {"content", "stream"}}})},
+    };
+
+    std::atomic<bool> saw_disconnect_chunk{false};
+    std::thread disconnect_client([&] {
+        httplib::Client cli = make_client(port, 15);
+        int chunks = 0;
+        (void)cli.Post(
+            "/v1/chat/completions", httplib::Headers{}, stream_req.dump(), "application/json",
+            [&](const char*, std::size_t) -> bool {
+                if (++chunks >= 2) {
+                    saw_disconnect_chunk.store(true, std::memory_order_release);
+                    return false;
+                }
+                return true;
+            });
+    });
+
+    bool job1_started = false;
+    {
+        std::unique_lock lock(start_mu);
+        job1_started =
+            start_cv.wait_for(lock, k_sync_timeout, [&] { return started_jobs >= 1; });
+    }
+    disconnect_client.join();
+    SEPPIA_TEST_CHECK(job1_started);
+    SEPPIA_TEST_CHECK(saw_disconnect_chunk.load(std::memory_order_acquire));
+
+    std::vector<std::thread> active_clients;
+    active_clients.reserve(4);
+    for (int i = 0; i < 4; ++i) {
+        active_clients.emplace_back([&, i] {
             httplib::Client cli = make_client(port, 15);
-            int chunks = 0;
-            (void)cli.Post(
-                "/v1/chat/completions", httplib::Headers{}, stream_req.dump(), "application/json",
-                [&](const char*, std::size_t) -> bool {
-                    if (++chunks >= 2) {
-                        saw_disconnect_chunk.store(true, std::memory_order_release);
-                        return false;
-                    }
-                    return true;
-                });
+            Json body = stream_req;
+            body["stream"] = (i % 2) == 0;
+            (void)cli.Post("/v1/chat/completions", body.dump(), "application/json");
         });
-
-        bool job1_started = false;
-        {
-            std::unique_lock lock(start_mu);
-            job1_started =
-                start_cv.wait_for(lock, k_sync_timeout, [&] { return started_jobs >= 1; });
-        }
-        disconnect_client.join();
-        SEPPIA_TEST_CHECK(job1_started);
-        SEPPIA_TEST_CHECK(saw_disconnect_chunk.load(std::memory_order_acquire));
-
-        std::vector<std::thread> active_clients;
-        active_clients.reserve(4);
-        for (int i = 0; i < 4; ++i) {
-            active_clients.emplace_back([&, i] {
-                httplib::Client cli = make_client(port, 15);
-                Json body = stream_req;
-                body["stream"] = (i % 2) == 0;
-                (void)cli.Post("/v1/chat/completions", body.dump(), "application/json");
-            });
-        }
-
-        bool job2_started = false;
-        {
-            std::unique_lock lock(start_mu);
-            job2_started =
-                start_cv.wait_for(lock, k_sync_timeout, [&] { return started_jobs >= 2; });
-        }
-
-        run_concurrent_pair([&] { server.stop(); });
-        join_all(active_clients);
-        SEPPIA_TEST_CHECK(job2_started);
     }
 
+    bool job2_started = false;
     {
-        test::ContractConfig cfg;
-        cfg.token_delay_s = 0.0;
-        cfg.default_tokens.assign(20, 77);
-        test::ContractEngine engine(std::move(cfg));
-        Scheduler sched(engine, {}, 8);
-
-        constexpr int k_threads = 8;
-        StartGate gate(k_threads);
-        std::vector<std::thread> workers;
-        workers.reserve(k_threads);
-        for (int t = 0; t < k_threads; ++t) {
-            workers.emplace_back([&, t] {
-                gate.arrive_and_wait();
-                for (int i = 0; i < 8; ++i) {
-                    auto job = std::make_shared<Job>(std::vector<int32_t>{t + 1, i + 1}, 16,
-                                                     Sampling{});
-                    if (sched.submit(job)) {
-                        if ((t + i) % 3 == 0) sched.withdraw(job);
-                        for (;;) {
-                            if (job->take(std::chrono::milliseconds(50)).end) break;
-                        }
-                    }
-                    (void)sched.stats();
-                }
-            });
-        }
-        join_all(workers);
-        run_concurrent_pair([&] { sched.close(); });
+        std::unique_lock lock(start_mu);
+        job2_started =
+            start_cv.wait_for(lock, k_sync_timeout, [&] { return started_jobs >= 2; });
     }
+
+    run_concurrent_pair([&] { server.stop(); });
+    join_all(active_clients);
+    SEPPIA_TEST_CHECK(job2_started);
+}
+
+void test_scheduler_submit_withdraw_close() {
+    test::ContractConfig cfg;
+    cfg.token_delay_s = 0.0;
+    cfg.default_tokens.assign(20, 77);
+    test::ContractEngine engine(std::move(cfg));
+    Scheduler sched(engine, {}, 8);
+
+    constexpr int k_threads = 8;
+    StartGate gate(k_threads);
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            gate.arrive_and_wait();
+            for (int i = 0; i < 8; ++i) {
+                auto job = std::make_shared<Job>(std::vector<int32_t>{t + 1, i + 1}, 16,
+                                                 Sampling{});
+                if (sched.submit(job)) {
+                    if ((t + i) % 3 == 0) sched.withdraw(job);
+                    for (;;) {
+                        if (job->take(std::chrono::milliseconds(50)).end) break;
+                    }
+                }
+                (void)sched.stats();
+            }
+        });
+    }
+    join_all(workers);
+    run_concurrent_pair([&] { sched.close(); });
 }
 
 void test_log_and_telemetry_stress() {
@@ -2293,7 +2291,9 @@ int main() {
         test_grammar_engine_concurrent_stress();
         test_thinking_guard_concurrent_stress();
         test_serve_http_sse_concurrent_stress();
-        test_serve_backpressure_and_shutdown();
+        test_serve_backpressure();
+        test_serve_disconnect_and_stop();
+        test_scheduler_submit_withdraw_close();
         test_log_and_telemetry_stress();
         test_resolve_seed_stress();
         test_disk_tier_concurrent_stress();

@@ -182,13 +182,18 @@ models::BatchResult ContractRuntime::step_batch(const models::BatchRequest& req)
 }
 
 ContractEngine::ContractEngine(ContractConfig config, tier::Store* store, engine::LoopHostOps ops, engine::ClockFn clock)
-    : config_(std::move(config)), runtime_(config_),
-      loop_(runtime_, nullptr, store, make_loop_cfg(config_), std::move(ops), std::move(clock)),
+    : config_(std::move(config)),
+      runtime_(std::make_unique<ContractRuntime>(config_)),
+      loop_(std::make_unique<engine::Loop>(*runtime_, nullptr, store, make_loop_cfg(config_),
+                                           std::move(ops), std::move(clock))),
       stats_(init_contract_stats(config_)), max_batch_limit_(std::max(1, config_.max_batch)) {
     device_index_ = config_.device_index;
     if (config_.chunk_tokens <= 0) config_.chunk_tokens = 1;
 }
-ContractEngine::~ContractEngine() { runtime_.stop_waits(); loop_.stop(); }
+ContractEngine::~ContractEngine() {
+    if (runtime_) runtime_->stop_waits();
+    if (loop_) loop_->stop();
+}
 
 std::size_t ContractEngine::resident_vram_bytes() const noexcept {
     std::lock_guard lk(mu_);
@@ -212,7 +217,7 @@ bool ContractEngine::wake_from_ram() {
 bool ContractEngine::is_parked() const noexcept { std::lock_guard lk(mu_); return parked_; }
 
 void ContractEngine::clear_caches(tier::TierMask mask) {
-    loop_.clear_caches(mask);
+    loop_->clear_caches(mask);
     std::lock_guard lk(mu_);
     if (tier::has_tier(mask, tier::TierMask::l1_vram)) stats_.used_ctx_tokens = 0;
     if (tier::has_tier(mask, tier::TierMask::l2_ram) && stats_.parking.host.has_value()) {
@@ -228,17 +233,17 @@ bool ContractEngine::set_max_batch_limit(int max_batch) noexcept {
     std::lock_guard lk(mu_);
     if (max_batch < 1 || max_batch > std::max(1, config_.max_batch)) return false;
     max_batch_limit_ = max_batch; stats_.batch_size_max = max_batch;
-    (void)loop_.set_max_active_slots(max_batch);
+    (void)loop_->set_max_active_slots(max_batch);
     return true;
 }
 
 LiveStats ContractEngine::live_stats() const {
-    const engine::LoopStats ls = loop_.stats();
+    const engine::LoopStats ls = loop_->stats();
     std::lock_guard lk(mu_);
     LiveStats out = stats_;
     out.used_ctx_tokens = ls.used_ctx_tokens;
-    out.live_prefill_tok_s = ls.live_prefill_tok_s > 0.0 ? ls.live_prefill_tok_s : (runtime_.in_prefill() ? 100.0 : 0.0);
-    out.live_decode_tok_s = ls.live_decode_tok_s > 0.0 ? ls.live_decode_tok_s : (runtime_.in_decode() ? 100.0 : 0.0);
+    out.live_prefill_tok_s = ls.live_prefill_tok_s > 0.0 ? ls.live_prefill_tok_s : (runtime_->in_prefill() ? 100.0 : 0.0);
+    out.live_decode_tok_s = ls.live_decode_tok_s > 0.0 ? ls.live_decode_tok_s : (runtime_->in_decode() ? 100.0 : 0.0);
     return out;
 }
 
@@ -266,8 +271,8 @@ GenerateStats ContractEngine::generate(
     if (!config_.enforce_constraints) loop_sampling.constraint.reset();
     loop_sampling.forced = scripted;
     const int eff_max_new = scripted.empty() ? 0 : std::min(max_new_tokens, static_cast<int>(scripted.size()));
-    ContractRuntime::CancelScope cancel_scope(runtime_, cancel);
-    struct DecodeGuard { ContractRuntime& rt; ~DecodeGuard() noexcept { rt.set_in_decode(false); } } dg{runtime_};
+    ContractRuntime::CancelScope cancel_scope(*runtime_, cancel);
+    struct DecodeGuard { ContractRuntime& rt; ~DecodeGuard() noexcept { rt.set_in_decode(false); } } dg{*runtime_};
     std::vector<int32_t> chunk_buf;
     int yielded = 0;
     auto flush_chunk = [&]() -> bool {
@@ -286,12 +291,12 @@ GenerateStats ContractEngine::generate(
     auto wrapped_on_prefill = [&](int reused, int created) {
         if (on_prefill) on_prefill(reused, created);
         if (max_new_tokens > 0 && !cancel.is_requested()) {
-            runtime_.set_in_decode(true);
+            runtime_->set_in_decode(true);
             if (config_.on_start) config_.on_start();
         }
     };
-    GenerateStats st = loop_.generate(prompt, eff_max_new, loop_sampling, stop_ids, wrapped_on_tokens,
-                                      cancel, wrapped_on_prefill, on_token_logprobs, on_prefill_progress);
+    GenerateStats st = loop_->generate(prompt, eff_max_new, loop_sampling, stop_ids, wrapped_on_tokens,
+                                       cancel, wrapped_on_prefill, on_token_logprobs, on_prefill_progress);
     (void)flush_chunk();
     const int room = std::max(0, config_.max_ctx_tokens - static_cast<int>(prompt.ids.size()));
     if (st.finish == FinishReason::length && st.generated_tokens < max_new_tokens && st.generated_tokens < room) {

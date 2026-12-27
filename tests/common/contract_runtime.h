@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
@@ -154,9 +155,9 @@ class ContractEngine final : public Engine {
     bool has_vision() const noexcept override { return config_.has_vision; }
     image::GridSpec vision_grid() const noexcept override { return config_.vision_grid; }
     bool supports_sliced_vision() const noexcept override { return config_.supports_sliced_vision; }
-    bool supports_logprobs() const noexcept override { return runtime_.supports_logprobs(); }
+    bool supports_logprobs() const noexcept override { return runtime_->supports_logprobs(); }
     bool supports_prompt_logprobs() const noexcept override { return config_.supports_prompt_logprobs; }
-    bool is_healthy() const noexcept override { return loop_.is_healthy(); }
+    bool is_healthy() const noexcept override { return loop_->is_healthy(); }
     std::size_t resident_vram_bytes() const noexcept override;
     bool can_sleep_to_ram() const noexcept override;
     bool sleep_to_ram(std::size_t ram_floor_bytes) override;
@@ -175,17 +176,19 @@ class ContractEngine final : public Engine {
                            const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs = {},
                            const std::function<void(int, int)>& on_prefill_progress = {}) override;
 
-    void set_supports_logprobs(bool v) noexcept { runtime_.set_supports_logprobs(v); }
+    void set_supports_logprobs(bool v) noexcept { runtime_->set_supports_logprobs(v); }
     std::vector<Call> calls() const { std::lock_guard lk(mu_); return calls_; }
     int sleep_count() const noexcept { std::lock_guard lk(mu_); return sleep_count_; }
     int wake_count() const noexcept { std::lock_guard lk(mu_); return wake_count_; }
     int clear_cache_count() const noexcept { std::lock_guard lk(mu_); return clear_cache_count_; }
     tier::TierMask last_clear_mask() const noexcept { std::lock_guard lk(mu_); return last_clear_mask_; }
-    engine::Loop& loop() noexcept { return loop_; }
-    ContractRuntime& runtime() noexcept { return runtime_; }
+    engine::Loop& loop() noexcept { return *loop_; }
+    ContractRuntime& runtime() noexcept { return *runtime_; }
 
   private:
-    ContractConfig config_; ContractRuntime runtime_; engine::Loop loop_;
+    ContractConfig config_;
+    std::unique_ptr<ContractRuntime> runtime_;
+    std::unique_ptr<engine::Loop> loop_;
     mutable std::mutex mu_; LiveStats stats_;
     bool parked_ = false; int sleep_count_ = 0, wake_count_ = 0, clear_cache_count_ = 0;
     tier::TierMask last_clear_mask_ = tier::TierMask::none; int max_batch_limit_ = 1;
