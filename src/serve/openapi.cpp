@@ -2,6 +2,7 @@
 
 #include "serve/i18n.h"
 #include "serve/openai.h"
+#include "serve/routes.h"
 #include "seppia/types.h"
 
 #include <initializer_list>
@@ -517,206 +518,206 @@ void add_admin_schemas(Json& schemas) {
         {"status", "model", "adapter_id"});
 }
 
-void add_health_and_ui_paths(Json& paths) {
-    paths["/livez"] = {
-        {"get", make_get_op("getLivez", "Liveness probe", "Health", "Server is alive",
-                            json_content("LivezResponse"))},
-    };
-    Json ready_op = make_get_op("getReady", "Readiness probe", "Health", "Server is ready",
-                                json_content("ReadyResponse"));
-    ready_op["responses"]["503"] = {
-        {"description", "Server is loading or draining"},
-        {"content", json_content("ReadyResponse")},
-    };
-    paths["/ready"] = {{"get", ready_op}};
-    ready_op["operationId"] = "getReadyz";
-    paths["/readyz"] = {{"get", std::move(ready_op)}};
-
-    paths["/health"] = {
-        {"get", make_get_op("getHealth", "Server health and queue status", "Health",
-                            "Health snapshot", json_content("HealthResponse"))},
-    };
-    paths["/openapi.json"] = {
-        {"get", make_get_op("getOpenApiSpec", "OpenAPI 3.1.0 specification document",
-                            "UI & Discovery", "OpenAPI 3.1.0 JSON schema",
-                            Json{{"application/json", {{"schema", prim("object")}}}})},
-    };
-    const Json lang_params = Json::array({lang_query_param()});
-    Json web_ui_op = make_get_op("getWebUi", "Built-in offline chat web UI", "UI & Discovery",
-                                 "Localized HTML page", text_content("text/html; charset=utf-8"));
-    web_ui_op["parameters"] = lang_params;
-    paths["/"] = {{"get", web_ui_op}};
-    web_ui_op["operationId"] = "getWebUiIndex";
-    paths["/index.html"] = {{"get", std::move(web_ui_op)}};
-
-    Json hud_op = make_get_op("getHud", "Live telemetry HUD web UI", "UI & Discovery",
-                              "Localized HUD HTML page", text_content("text/html; charset=utf-8"));
-    hud_op["parameters"] = lang_params;
-    paths["/hud"] = {{"get", std::move(hud_op)}};
-}
-
-void add_openai_and_anthropic_paths(Json& paths) {
-    const Json auth = public_auth_security();
-    paths["/v1/models"] = {
-        {"get", make_authed_get_op("listModels", "List configured models", "OpenAI", "Model list",
-                                   json_content("ModelListResponse"), auth)},
-    };
-    Json get_model = make_authed_get_op("getModel", "Retrieve a single model card", "OpenAI",
-                                        "Model card", json_content("ModelCard"), auth);
-    get_model["parameters"] = Json::array({Json{{"name", "model_id"},
-                                                {"in", "path"},
-                                                {"required", true},
-                                                {"schema", prim("string")}}});
-    get_model["responses"]["404"] = error_response("Model not found");
-    paths["/v1/models/{model_id}"] = {{"get", std::move(get_model)}};
-
-    struct InferenceRoute {
-        const char* path;
-        const char* op_id;
-        const char* summary;
-        const char* tag;
-        const char* req_schema;
-        const char* resp_schema;
-        const char* ok_desc;
-        bool sse;
-        bool anthropic;
-    };
-    static constexpr InferenceRoute k_routes[] = {
-        {"/v1/chat/completions", "createChatCompletion",
-         "Create an OpenAI chat completion (JSON or SSE)", "OpenAI", "ChatCompletionRequest",
-         "ChatCompletionResponse", "Chat completion response or SSE stream", true, false},
-        {"/v1/completions", "createCompletion", "Create a legacy text completion (JSON or SSE)",
-         "OpenAI", "CompletionRequest", "CompletionResponse",
-         "Text completion response or SSE stream", true, false},
-        {"/v1/responses", "createResponse", "Create an OpenAI Responses API output (JSON or SSE)",
-         "OpenAI", "ResponsesRequest", "ResponsesObject", "Response object or SSE stream", true,
-         false},
-        {"/v1/messages", "createAnthropicMessage",
-         "Create an Anthropic Messages API completion (JSON or SSE)", "Anthropic",
-         "AnthropicMessageRequest", "AnthropicMessageResponse",
-         "Anthropic message response or SSE stream", true, true},
-        {"/v1/messages/count_tokens", "countAnthropicTokens",
-         "Count prompt tokens for an Anthropic Messages payload", "Anthropic",
-         "AnthropicCountTokensRequest", "AnthropicCountTokensResponse", "Prompt token count", false,
-         true},
-    };
-    for (const InferenceRoute& r : k_routes) {
-        paths[r.path] = {
-            {"post", make_inference_post_op(r.op_id, r.summary, r.tag, r.req_schema, r.resp_schema,
-                                            r.ok_desc, auth, r.sse, r.anthropic)},
-        };
-    }
-}
-
-void add_telemetry_paths(Json& paths) {
-    const Json auth = public_auth_security();
-    paths["/v1/stats"] = {
-        {"get", make_authed_get_op("getLiveStats", "Live engine, GPU, KV cache, and queue telemetry",
-                                   "Telemetry", "Live telemetry snapshot",
-                                   json_content("LiveStatsResponse"), auth)},
-    };
-    paths["/v1/stats/history"] = {
-        {"get", make_authed_get_op("getStatsHistory",
-                                   "Rolling telemetry history and latency percentiles", "Telemetry",
-                                   "Historical telemetry series",
-                                   json_content("StatsHistoryResponse"), auth)},
-    };
-    paths["/v1/logs"] = {
-        {"get", make_authed_get_op("getRecentLogs",
-                                   "Recent structured server log entries (empty under --zdr)",
-                                   "Telemetry", "Recent log ring buffer",
-                                   json_content("LogsResponse"), auth)},
-    };
-    paths["/metrics"] = {
-        {"get", make_authed_get_op("getPrometheusMetrics", "Prometheus text exposition metrics",
-                                   "Telemetry", "Prometheus metrics text",
-                                   text_content("text/plain; version=0.0.4; charset=utf-8"), auth)},
-    };
-}
-
-void add_admin_paths(Json& paths) {
-    const Json auth = admin_auth_security();
+Json build_openapi_path_item(const RouteSpec& route, const Json& pub_auth, const Json& admin_auth,
+                             const Json& lang_params) {
     static constexpr std::string_view k_admin_unauth = "Missing or invalid admin API key";
-
-    Json admin_ui = make_get_op("getAdminUi",
-                                "Admin control console web UI (isolated --admin-port listener)",
-                                "Admin", "Localized admin HTML page",
-                                text_content("text/html; charset=utf-8"));
-    admin_ui["parameters"] = Json::array({lang_query_param()});
-    paths["/admin"] = {{"get", std::move(admin_ui)}};
-
-    Json events_op = make_authed_get_op(
-        "streamAdminEvents", "Server-Sent Events stream of telemetry samples and logs", "Admin",
-        "Admin SSE stream", text_content("text/event-stream"), auth, k_admin_unauth);
-    events_op["parameters"] = Json::array({Json{{"name", "n"},
-                                                {"in", "query"},
-                                                {"required", false},
-                                                {"schema", int_range(1, 10000)}}});
-    events_op["responses"]["503"] = error_response("Max admin SSE subscribers reached");
-    paths["/admin/events"] = {{"get", std::move(events_op)}};
-
-    paths["/admin/requests"] = {
-        {"get", make_authed_get_op("listInFlightRequests", "List active in-flight inference requests",
-                                   "Admin", "In-flight requests",
-                                   json_content("InFlightRequestsResponse"), auth, k_admin_unauth)},
-    };
-
-    Json cancel_op = make_admin_post_op("cancelRequest", "Cancel an in-flight inference request",
-                                        {}, false, "AdminCancelResponse", auth);
-    cancel_op["parameters"] = Json::array({Json{{"name", "request_id"},
-                                                {"in", "path"},
-                                                {"required", true},
-                                                {"schema", prim("string")}}});
-    cancel_op["responses"]["200"]["description"] = "Request cancelled";
-    cancel_op["responses"]["404"] = error_response("Request not found");
-    paths["/admin/requests/{request_id}/cancel"] = {{"post", std::move(cancel_op)}};
-
-    struct AdminPostRoute {
-        const char* path;
-        const char* op_id;
-        const char* summary;
-        const char* req_schema;
-        bool req_required;
-        const char* resp_schema;
-    };
-    static constexpr AdminPostRoute k_admin_posts[] = {
-        {"/admin/drain", "adminDrain", "Enter graceful draining mode", "AdminDrainRequest", false,
-         "AdminDrainResponse"},
-        {"/admin/resume", "adminResume", "Resume serving from draining mode", "", false,
-         "AdminResumeResponse"},
-        {"/admin/cache/flush", "adminCacheFlush", "Flush KV caches by model and tier",
-         "AdminCacheFlushRequest", false, "AdminCacheFlushResponse"},
-        {"/admin/cache/park", "adminCachePark", "Force-park live KV caches to host/disk",
-         "AdminCacheParkRequest", false, "AdminCacheParkResponse"},
-        {"/admin/models/load", "adminModelLoad", "Load a configured model", "AdminModelOpRequest",
-         false, "AdminModelOpResponse"},
-        {"/admin/models/unload", "adminModelUnload", "Unload a model", "AdminModelOpRequest", false,
-         "AdminModelOpResponse"},
-        {"/admin/models/sleep", "adminModelSleep", "Park model weights from VRAM to RAM",
-         "AdminModelOpRequest", false, "AdminModelOpResponse"},
-        {"/admin/models/wake", "adminModelWake", "Restore parked model weights to VRAM",
-         "AdminModelOpRequest", false, "AdminModelOpResponse"},
-        {"/admin/lora/load", "adminLoraLoad", "Load and fold a LoRA adapter from --lora-dir",
-         "AdminLoraLoadRequest", true, "AdminLoraOpResponse"},
-        {"/admin/lora/unload", "adminLoraUnload", "Unload a folded LoRA adapter",
-         "AdminLoraUnloadRequest", true, "AdminLoraOpResponse"},
-    };
-    for (const AdminPostRoute& r : k_admin_posts) {
-        paths[r.path] = {
-            {"post", make_admin_post_op(r.op_id, r.summary, r.req_schema, r.req_required,
-                                        r.resp_schema, auth)},
+    auto make_ready = [&](std::string_view op_id) {
+        Json op = make_get_op(op_id, "Readiness probe", "Health", "Server is ready",
+                              json_content("ReadyResponse"));
+        op["responses"]["503"] = {
+            {"description", "Server is loading or draining"},
+            {"content", json_content("ReadyResponse")},
         };
-    }
-    paths["/admin/resume"]["post"]["responses"]["409"] =
-        error_response("Server is not in draining phase");
-
-    paths["/admin/limits"] = {
-        {"get", make_authed_get_op("getAdminLimits", "Get live runtime concurrency and rate limits",
-                                   "Admin", "Current runtime limits", json_content("RuntimeLimits"),
-                                   auth, k_admin_unauth)},
-        {"patch", make_admin_post_op("patchAdminLimits", "Update live runtime limits",
-                                     "RuntimeLimitsPatch", true, "RuntimeLimits", auth)},
+        return Json{{"get", std::move(op)}};
     };
+    auto make_html = [&](std::string_view op_id, std::string_view summary, std::string_view tag,
+                         std::string_view desc) {
+        Json op = make_get_op(op_id, summary, tag, desc, text_content("text/html; charset=utf-8"));
+        op["parameters"] = lang_params;
+        return Json{{"get", std::move(op)}};
+    };
+    auto make_admin_post = [&](std::string_view op_id, std::string_view summary,
+                               std::string_view req_schema, bool req_required,
+                               std::string_view resp_schema) {
+        return Json{{"post", make_admin_post_op(op_id, summary, req_schema, req_required,
+                                                resp_schema, admin_auth)}};
+    };
+
+    switch (route.id) {
+        case RouteId::livez:
+            return {{"get", make_get_op("getLivez", "Liveness probe", "Health", "Server is alive",
+                                        json_content("LivezResponse"))}};
+        case RouteId::ready:
+            return make_ready("getReady");
+        case RouteId::readyz:
+            return make_ready("getReadyz");
+        case RouteId::health:
+            return {{"get", make_get_op("getHealth", "Server health and queue status", "Health",
+                                        "Health snapshot", json_content("HealthResponse"))}};
+        case RouteId::openapi:
+            return {{"get", make_get_op("getOpenApiSpec", "OpenAPI 3.1.0 specification document",
+                                        "UI & Discovery", "OpenAPI 3.1.0 JSON schema",
+                                        Json{{"application/json", {{"schema", prim("object")}}}})}};
+        case RouteId::web_ui_root:
+            return make_html("getWebUi", "Built-in offline chat web UI", "UI & Discovery",
+                             "Localized HTML page");
+        case RouteId::web_ui_index:
+            return make_html("getWebUiIndex", "Built-in offline chat web UI", "UI & Discovery",
+                             "Localized HTML page");
+        case RouteId::hud:
+            return make_html("getHud", "Live telemetry HUD web UI", "UI & Discovery",
+                             "Localized HUD HTML page");
+        case RouteId::admin_ui:
+            return make_html("getAdminUi",
+                             "Admin control console web UI (isolated --admin-port listener)",
+                             "Admin", "Localized admin HTML page");
+        case RouteId::models_list_v1:
+            return {{"get", make_authed_get_op("listModels", "List configured models", "OpenAI",
+                                               "Model list", json_content("ModelListResponse"),
+                                               pub_auth)}};
+        case RouteId::model_card_v1: {
+            Json op = make_authed_get_op("getModel", "Retrieve a single model card", "OpenAI",
+                                         "Model card", json_content("ModelCard"), pub_auth);
+            op["parameters"] = Json::array({Json{{"name", "model_id"},
+                                                 {"in", "path"},
+                                                 {"required", true},
+                                                 {"schema", prim("string")}}});
+            op["responses"]["404"] = error_response("Model not found");
+            return {{"get", std::move(op)}};
+        }
+        case RouteId::chat_completions:
+            return {{"post", make_inference_post_op(
+                                 "createChatCompletion",
+                                 "Create an OpenAI chat completion (JSON or SSE)", "OpenAI",
+                                 "ChatCompletionRequest", "ChatCompletionResponse",
+                                 "Chat completion response or SSE stream", pub_auth, true, false)}};
+        case RouteId::completions:
+            return {{"post", make_inference_post_op(
+                                 "createCompletion",
+                                 "Create a legacy text completion (JSON or SSE)", "OpenAI",
+                                 "CompletionRequest", "CompletionResponse",
+                                 "Text completion response or SSE stream", pub_auth, true, false)}};
+        case RouteId::responses:
+            return {{"post", make_inference_post_op(
+                                 "createResponse",
+                                 "Create an OpenAI Responses API output (JSON or SSE)", "OpenAI",
+                                 "ResponsesRequest", "ResponsesObject",
+                                 "Response object or SSE stream", pub_auth, true, false)}};
+        case RouteId::messages:
+            return {{"post", make_inference_post_op(
+                                 "createAnthropicMessage",
+                                 "Create an Anthropic Messages API completion (JSON or SSE)",
+                                 "Anthropic", "AnthropicMessageRequest",
+                                 "AnthropicMessageResponse",
+                                 "Anthropic message response or SSE stream", pub_auth, true,
+                                 true)}};
+        case RouteId::messages_count_tokens:
+            return {{"post", make_inference_post_op(
+                                 "countAnthropicTokens",
+                                 "Count prompt tokens for an Anthropic Messages payload",
+                                 "Anthropic", "AnthropicCountTokensRequest",
+                                 "AnthropicCountTokensResponse", "Prompt token count", pub_auth,
+                                 false, true)}};
+        case RouteId::stats:
+            return {{"get", make_authed_get_op("getLiveStats",
+                                               "Live engine, GPU, KV cache, and queue telemetry",
+                                               "Telemetry", "Live telemetry snapshot",
+                                               json_content("LiveStatsResponse"), pub_auth)}};
+        case RouteId::stats_history:
+            return {{"get", make_authed_get_op("getStatsHistory",
+                                               "Rolling telemetry history and latency percentiles",
+                                               "Telemetry", "Historical telemetry series",
+                                               json_content("StatsHistoryResponse"), pub_auth)}};
+        case RouteId::logs:
+            return {{"get", make_authed_get_op(
+                                "getRecentLogs",
+                                "Recent structured server log entries (empty under --zdr)",
+                                "Telemetry", "Recent log ring buffer", json_content("LogsResponse"),
+                                pub_auth)}};
+        case RouteId::metrics:
+            return {{"get", make_authed_get_op(
+                                "getPrometheusMetrics", "Prometheus text exposition metrics",
+                                "Telemetry", "Prometheus metrics text",
+                                text_content("text/plain; version=0.0.4; charset=utf-8"),
+                                pub_auth)}};
+        case RouteId::admin_events: {
+            Json op = make_authed_get_op(
+                "streamAdminEvents", "Server-Sent Events stream of telemetry samples and logs",
+                "Admin", "Admin SSE stream", text_content("text/event-stream"), admin_auth,
+                k_admin_unauth);
+            op["parameters"] = Json::array({Json{{"name", "n"},
+                                                 {"in", "query"},
+                                                 {"required", false},
+                                                 {"schema", int_range(1, 10000)}}});
+            op["responses"]["503"] = error_response("Max admin SSE subscribers reached");
+            return {{"get", std::move(op)}};
+        }
+        case RouteId::admin_requests:
+            return {{"get", make_authed_get_op("listInFlightRequests",
+                                               "List active in-flight inference requests", "Admin",
+                                               "In-flight requests",
+                                               json_content("InFlightRequestsResponse"), admin_auth,
+                                               k_admin_unauth)}};
+        case RouteId::admin_request_cancel: {
+            Json op = make_admin_post_op("cancelRequest", "Cancel an in-flight inference request",
+                                         {}, false, "AdminCancelResponse", admin_auth);
+            op["parameters"] = Json::array({Json{{"name", "request_id"},
+                                                 {"in", "path"},
+                                                 {"required", true},
+                                                 {"schema", prim("string")}}});
+            op["responses"]["200"]["description"] = "Request cancelled";
+            op["responses"]["404"] = error_response("Request not found");
+            return {{"post", std::move(op)}};
+        }
+        case RouteId::admin_drain:
+            return make_admin_post("adminDrain", "Enter graceful draining mode",
+                                   "AdminDrainRequest", false, "AdminDrainResponse");
+        case RouteId::admin_resume: {
+            Json item = make_admin_post("adminResume", "Resume serving from draining mode", "",
+                                        false, "AdminResumeResponse");
+            item["post"]["responses"]["409"] =
+                error_response("Server is not in draining phase");
+            return item;
+        }
+        case RouteId::admin_cache_flush:
+            return make_admin_post("adminCacheFlush", "Flush KV caches by model and tier",
+                                   "AdminCacheFlushRequest", false, "AdminCacheFlushResponse");
+        case RouteId::admin_cache_park:
+            return make_admin_post("adminCachePark", "Force-park live KV caches to host/disk",
+                                   "AdminCacheParkRequest", false, "AdminCacheParkResponse");
+        case RouteId::admin_models_load:
+            return make_admin_post("adminModelLoad", "Load a configured model",
+                                   "AdminModelOpRequest", false, "AdminModelOpResponse");
+        case RouteId::admin_models_unload:
+            return make_admin_post("adminModelUnload", "Unload a model", "AdminModelOpRequest",
+                                   false, "AdminModelOpResponse");
+        case RouteId::admin_models_sleep:
+            return make_admin_post("adminModelSleep", "Park model weights from VRAM to RAM",
+                                   "AdminModelOpRequest", false, "AdminModelOpResponse");
+        case RouteId::admin_models_wake:
+            return make_admin_post("adminModelWake", "Restore parked model weights to VRAM",
+                                   "AdminModelOpRequest", false, "AdminModelOpResponse");
+        case RouteId::admin_lora_load:
+            return make_admin_post("adminLoraLoad",
+                                   "Load and fold a LoRA adapter from --lora-dir",
+                                   "AdminLoraLoadRequest", true, "AdminLoraOpResponse");
+        case RouteId::admin_lora_unload:
+            return make_admin_post("adminLoraUnload", "Unload a folded LoRA adapter",
+                                   "AdminLoraUnloadRequest", true, "AdminLoraOpResponse");
+        case RouteId::admin_limits:
+            return {{"get", make_authed_get_op("getAdminLimits",
+                                               "Get live runtime concurrency and rate limits",
+                                               "Admin", "Current runtime limits",
+                                               json_content("RuntimeLimits"), admin_auth,
+                                               k_admin_unauth)},
+                    {"patch", make_admin_post_op("patchAdminLimits", "Update live runtime limits",
+                                                 "RuntimeLimitsPatch", true, "RuntimeLimits",
+                                                 admin_auth)}};
+        case RouteId::models_list_legacy:
+        case RouteId::model_card_legacy:
+            return Json::object();
+    }
+    return Json::object();
 }
 
 Json build_openapi_spec() {
@@ -726,11 +727,15 @@ Json build_openapi_spec() {
     add_anthropic_and_telemetry_schemas(schemas);
     add_admin_schemas(schemas);
 
+    const Json pub_auth = public_auth_security();
+    const Json admin_auth = admin_auth_security();
+    const Json lang_params = Json::array({lang_query_param()});
     Json paths = Json::object();
-    add_health_and_ui_paths(paths);
-    add_openai_and_anthropic_paths(paths);
-    add_telemetry_paths(paths);
-    add_admin_paths(paths);
+    for (const RouteSpec& route : k_http_routes) {
+        if (!route.in_openapi) continue;
+        paths[std::string(route.pattern)] =
+            build_openapi_path_item(route, pub_auth, admin_auth, lang_params);
+    }
 
     return Json{
         {"openapi", "3.1.0"},

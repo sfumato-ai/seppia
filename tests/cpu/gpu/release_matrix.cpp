@@ -398,60 +398,66 @@ ModelConfig family_model_config(models::ArchFamily fam) {
     return ModelConfig::qwen4_35b_a3b();
 }
 
+BuiltFixture build_fixture_for_device(const CheckpointSpec& spec,
+                                      const gpu::DeviceSnapshot& dev,
+                                      const std::filesystem::path& dummy_dir) {
+    const ModelConfig cfg = family_model_config(spec.family);
+    models::DetectedModel det{};
+    det.family = spec.family;
+    det.config = cfg;
+
+    models::FootprintProbeInput in{};
+    if (spec.family == models::ArchFamily::deepseek) {
+        in.model_path = dummy_dir;
+    }
+    in.config = cfg;
+    in.facts = dev.facts;
+    in.profile = gpu::pick(dev.facts, gpu::Preset::auto_pick, {}, cfg);
+    in.use_pruned_unembed = false;
+
+    gpu::ModelFootprint fp = models::probe_footprint(det, in);
+    fp.static_dense_bytes = spec.static_dense_mib * k_mib;
+    fp.embed_bytes = spec.embed_mib * k_mib;
+    fp.lm_head_bytes = spec.lm_head_mib * k_mib;
+    fp.lm_head_q6_bytes = spec.lm_head_q6_mib * k_mib;
+    fp.pruned_unembed_bytes = 0;
+    if (spec.family == models::ArchFamily::muse_glimmer) {
+        fp.vision_bytes = 1638 * k_mib;
+        fp.vision_dynamic_peak_bytes = 294 * k_mib;
+    } else {
+        fp.vision_bytes = 900 * k_mib;
+        fp.vision_dynamic_peak_bytes = 1200 * k_mib;
+    }
+    fp.drafter.storage = gpu::WorkingSet{spec.drafter_mib * k_mib};
+    fp.aux_mmap_bytes = spec.aux_mmap_mib * k_mib;
+    fp.has_lowbit_gguf_dense = spec.has_lowbit_gguf_dense;
+    fp.has_gguf_quant_dense = spec.has_gguf_quant_dense;
+    fp.dense_fp8_repack_delta_bytes = spec.has_lowbit_gguf_dense ? (400 * k_mib) : 0;
+    fp.supports_cpu_miss_compute = spec.supports_cpu_miss;
+    fp.supports_mmap_experts = spec.supports_mmap;
+    fp.supports_nvme_experts = spec.supports_nvme;
+
+    fp.moe_layers.clear();
+    fp.moe_layers.reserve(static_cast<std::size_t>(spec.moe_layers));
+    for (int l = 0; l < spec.moe_layers; ++l) {
+        fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+            .layer = l,
+            .experts = spec.experts,
+            .top_k = spec.top_k,
+            .expert_slab_bytes = spec.expert_slab_kib * k_kib,
+            .size_class_id = 0,
+        });
+    }
+    return BuiltFixture{spec, std::move(fp)};
+}
+
 std::vector<BuiltFixture> build_all_fixtures(const std::filesystem::path& dummy_dir) {
     const gpu::DeviceSnapshot ref_dev = make_device(find_vram("96g_pro6000_sm120a"));
     std::vector<BuiltFixture> out;
     out.reserve(k_checkpoint_specs.size());
 
     for (const CheckpointSpec& spec : k_checkpoint_specs) {
-        const ModelConfig cfg = family_model_config(spec.family);
-        models::DetectedModel det{};
-        det.family = spec.family;
-        det.config = cfg;
-
-        models::FootprintProbeInput in{};
-        if (spec.family == models::ArchFamily::deepseek) {
-            in.model_path = dummy_dir;
-        }
-        in.config = cfg;
-        in.facts = ref_dev.facts;
-        in.profile = gpu::pick(ref_dev.facts, gpu::Preset::auto_pick, {}, cfg);
-        in.use_pruned_unembed = false;
-
-        gpu::ModelFootprint fp = models::probe_footprint(det, in);
-        fp.static_dense_bytes = spec.static_dense_mib * k_mib;
-        fp.embed_bytes = spec.embed_mib * k_mib;
-        fp.lm_head_bytes = spec.lm_head_mib * k_mib;
-        fp.lm_head_q6_bytes = spec.lm_head_q6_mib * k_mib;
-        fp.pruned_unembed_bytes = 0;
-        if (spec.family == models::ArchFamily::muse_glimmer) {
-            fp.vision_bytes = 1638 * k_mib;
-            fp.vision_dynamic_peak_bytes = 294 * k_mib;
-        } else {
-            fp.vision_bytes = 900 * k_mib;
-            fp.vision_dynamic_peak_bytes = 1200 * k_mib;
-        }
-        fp.drafter.storage = gpu::WorkingSet{spec.drafter_mib * k_mib};
-        fp.aux_mmap_bytes = spec.aux_mmap_mib * k_mib;
-        fp.has_lowbit_gguf_dense = spec.has_lowbit_gguf_dense;
-        fp.has_gguf_quant_dense = spec.has_gguf_quant_dense;
-        fp.dense_fp8_repack_delta_bytes = spec.has_lowbit_gguf_dense ? (400 * k_mib) : 0;
-        fp.supports_cpu_miss_compute = spec.supports_cpu_miss;
-        fp.supports_mmap_experts = spec.supports_mmap;
-        fp.supports_nvme_experts = spec.supports_nvme;
-
-        fp.moe_layers.clear();
-        fp.moe_layers.reserve(static_cast<std::size_t>(spec.moe_layers));
-        for (int l = 0; l < spec.moe_layers; ++l) {
-            fp.moe_layers.push_back(gpu::LayerExpertFootprint{
-                .layer = l,
-                .experts = spec.experts,
-                .top_k = spec.top_k,
-                .expert_slab_bytes = spec.expert_slab_kib * k_kib,
-                .size_class_id = 0,
-            });
-        }
-        out.push_back(BuiltFixture{spec, std::move(fp)});
+        out.push_back(build_fixture_for_device(spec, ref_dev, dummy_dir));
     }
     return out;
 }
@@ -989,6 +995,7 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
     auto check_floor = [&](std::string_view tag, std::string_view vram_name, kv::Format fmt,
                            int ctx, bool drafter, gpu::VisionMode vision, double min_avg) {
         const std::array<gpu::DeviceSnapshot, 1> devs{make_device(find_vram(vram_name))};
+        const BuiltFixture tier_q4 = build_fixture_for_device(q4.spec, devs[0], {});
         gpu::PlanRequest req{};
         req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, ctx};
         req.kv_format = fmt;
@@ -997,7 +1004,7 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
         req.has_drafter = drafter;
         req.vision_mode = vision;
         req.max_decode_m = 8;
-        const auto p = gpu::plan_memory(devs, h64, q4.footprint, req);
+        const auto p = gpu::plan_memory(devs, h64, tier_q4.footprint, req);
         if (!p.is_feasible) {
             log.check(false, "inv3_slot_floor",
                       std::string(tag) + ": infeasible (" + p.reject_reason + ")");

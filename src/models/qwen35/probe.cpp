@@ -1,6 +1,7 @@
 #include "models/qwen35/probe.h"
 #include "models/common/vision/probe.h"
 
+#include "kernels/dense/dense.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
@@ -246,7 +247,8 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
                        model::k_align_bytes);
     const std::size_t hidden_bytes = static_cast<std::size_t>(std::max(1, cfg.hidden));
     const std::size_t decode_base =
-        std::max<std::size_t>(std::size_t{128} << 20, hidden_bytes * 16384u);
+        vram::sat_add(std::max<std::size_t>(std::size_t{128} << 20, hidden_bytes * 16384u),
+                      kernels::dense::q8_workspace_bytes());
     fp.decode_scratch_bytes =
         std::max<std::size_t>(fp.decode_scratch_bytes,
                               vram::sat_add(decode_base,

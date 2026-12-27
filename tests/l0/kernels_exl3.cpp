@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "kernels/dense/dense.h"
 #include "kernels/moe/cache.h"
@@ -284,7 +284,7 @@ void test_dense_suite(const gpu::Facts& facts, cudaStream_t stream, bool fast) {
         DeviceArray<int8_t> d_qs(qs_b);
         DeviceArray<uint16_t> d_ds(ds_b);
         DeviceArray<float> d_f32_st(std::size_t{256} * cols);
-        DeviceArray<uint32_t> d_bad(1);
+        auto d_bad = DeviceArray<uint32_t>::zeroed(1);
         kdense::exl3_transcode_dense_chunked(w_nat, d_qs.get(), d_ds.get(), d_f32_st.get(),
                                              d_f32_st.bytes(), d_bad.get(), stream);
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1022,7 +1022,7 @@ void test_moe_v2_gt512_experts_wave_chunk_and_lru_cache(const gpu::Facts& facts,
 
         const auto wb = moe_res.workspace_bytes(4, tokens);
         DeviceArray<uint8_t> d_mws_sc(std::max<std::size_t>(wb.scratch_bytes, 4096));
-        DeviceArray<uint32_t> d_mws_cnt(
+        auto d_mws_cnt = DeviceArray<uint32_t>::zeroed(
             std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 128));
         kmoe::Workspace mws{d_mws_sc.get(), d_mws_sc.bytes(), d_mws_cnt.get(), d_mws_cnt.bytes()};
 
@@ -1270,7 +1270,7 @@ void test_moe_v2_per_expert_w13_suh(const gpu::Facts& facts, cudaStream_t stream
         nn::MoE moe_res{.experts = ex, .facts = &facts, .paths = &paths, .shape = shape};
         const auto wb = moe_res.workspace_bytes(4, tokens);
         DeviceArray<uint8_t> d_mws_sc(std::max<std::size_t>(wb.scratch_bytes, 4096));
-        DeviceArray<uint32_t> d_mws_cnt(
+        auto d_mws_cnt = DeviceArray<uint32_t>::zeroed(
             std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 128));
         kmoe::Workspace mws{d_mws_sc.get(), d_mws_sc.bytes(), d_mws_cnt.get(), d_mws_cnt.bytes()};
 
@@ -1432,7 +1432,7 @@ void test_moe_v2_per_expert_w13_suh(const gpu::Facts& facts, cudaStream_t stream
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     bool fast = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast = true;

@@ -1,0 +1,12 @@
+# Seppia Permanent Regression Seed Bank (Pillar 6)
+# Format: <runner> <seed_hex> <ticks_or_case> <issue_or_bug_id>
+# Auto-replayed on every PR by seppia_vopr, seppia_vopr_gpu, family_contract, and fuzz_corpus_replay.
+# Every VOPR, fuzzer, or GitHub regression appends 1 minimized ddmin seed line here forever.
+
+vopr 0x0000000000000604 256 issue-604-prefill-preempt-livelock
+vopr 0x0000000000000590 256 issue-590-vmm-halving-backoff
+vopr 0x0000000000000589 256 issue-589-vision-checkpoint-headroom
+vopr_gpu 0x0000000000000599 128 issue-599-moe-s8tc-down-shape
+family_contract 0x0000000000000598 64 issue-598-step-graph-parity
+family_contract 0x0000000000000591 64 issue-591-sealkv-wide-verify
+fuzz_corpus 0x0000000000000594 1 issue-594-http-json-depth-dos

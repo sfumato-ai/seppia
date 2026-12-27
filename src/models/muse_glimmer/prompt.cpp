@@ -49,7 +49,6 @@ const text::ChatDialect& chat_dialect() noexcept {
         .tool_framing = text::ToolFraming::inline_xml,
         .tool_args_sep = {},
         .tool_call_id_sep = {},
-        .thinking_channel_alt = {},
         .recipient_prefix = k_recipient_prefix,
         .message_sep = k_message_token,
         .header_modifier_prefix = " constrain=",

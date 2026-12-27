@@ -4,7 +4,7 @@
 #include "core/graph.h"
 #include "core/heap.h"
 #include "gguf_writer.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "l0_q8.h"
 #include "models/nemochonk/internal.h"
 #include "models/nemochonk/load.h"
@@ -1252,7 +1252,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--fast") == 0) fast_mode = true;
     }
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("nemochonk_step_graph_and_mtp_rollback", [&] {
         GpuContext gpu;
         test_step_graph_key_and_io_fallback();

@@ -1,5 +1,5 @@
 #include "gguf_writer.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/cuda_check.h"
 #include "core/perf.h"
@@ -1016,7 +1016,7 @@ void run_r6b_qwen4_parity_contracts(const GpuContext& ctx, const std::filesystem
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     const bool fast = (argc > 1 && std::strcmp(argv[1], "--fast") == 0);
     return seppia::test::run("qwen4_mtp_batch", [&] {
         GpuContext ctx;

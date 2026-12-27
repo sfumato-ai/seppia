@@ -1,4 +1,4 @@
-#include "l0_quant_helpers.h"
+#include "l0_harness.h"
 
 #include "kernels/moe/cache.h"
 
@@ -151,8 +151,8 @@ void test_split_fill_graph_replay(const GpuContext& ctx) {
     Replay paths[2];
     for (auto& p : paths) {
         const bool split = &p == &paths[1];
-        p.meta = DeviceArray<uint8_t>(cache::bytes(sh.experts, pairs, pairs));
-        p.pool = DeviceArray<uint8_t>(capacity * (up_stride + down_stride));
+        p.meta = DeviceArray<uint8_t>::zeroed(cache::bytes(sh.experts, pairs, pairs));
+        p.pool = DeviceArray<uint8_t>::zeroed(capacity * (up_stride + down_stride));
         p.scratch = DeviceArray<uint8_t>(moe::s8tc_decode_scratch_bytes(m, sh));
         p.routes = DeviceArray<int32_t>(pairs);
         p.table = cache::bind(p.meta.get(), sh.experts, pairs, pairs);
@@ -312,8 +312,8 @@ void test_split_fill_event_reuse(const GpuContext& ctx) {
     for (int pi = 0; pi < 2; ++pi) {
         for (int li = 0; li < layers; ++li) {
             auto& ls = paths[pi].layer[li];
-            ls.meta = DeviceArray<uint8_t>(cache::bytes(sh.experts, pairs, pairs));
-            ls.pool = DeviceArray<uint8_t>(capacity * (up_stride + down_stride));
+            ls.meta = DeviceArray<uint8_t>::zeroed(cache::bytes(sh.experts, pairs, pairs));
+            ls.pool = DeviceArray<uint8_t>::zeroed(capacity * (up_stride + down_stride));
             ls.scratch = DeviceArray<uint8_t>(moe::s8tc_decode_scratch_bytes(m, sh));
             ls.routes = DeviceArray<int32_t>(pairs);
             ls.reduced_out = DeviceArray<float>(sz(m, sh.hidden));
@@ -984,7 +984,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast = true;
     }
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_moe_cache", [fast] {
         Fixture fx;
         test_seed_and_hits(fx);

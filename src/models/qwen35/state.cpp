@@ -78,6 +78,8 @@ model::ElasticVmmResult run_qwen35_elastic_kv(State& state, Weights& weights,
         cfg.has_user_vram_limit
             ? std::nullopt
             : std::optional<std::size_t>{vram::steady_floor_bytes(is_wddm, cfg.facts.vram_bytes)};
+    const bool any_fallback = std::ranges::any_of(
+        planes, [](const model::KvVmmPlane& p) { return p.heap && p.heap->is_fallback(); });
     const model::ElasticVmmContext ctx{
         .kv_planes = planes,
         .reservoir = &state.vmm_reservoir,
@@ -96,7 +98,8 @@ model::ElasticVmmResult run_qwen35_elastic_kv(State& state, Weights& weights,
         .is_wddm = is_wddm,
         .release_to_driver = release_to_driver,
         .log_prefix = "qwen35",
-        .before_remap = std::move(before_remap),
+        .before_remap = any_fallback ? before_remap : std::function<void()>{},
+        .reclaim_graphs = any_fallback ? std::function<void()>{} : std::move(before_remap),
     };
     return is_grow ? model::elastic_vmm_grow(ctx, target_pages)
                    : model::elastic_vmm_shrink(ctx, target_pages);

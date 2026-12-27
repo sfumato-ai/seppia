@@ -159,6 +159,7 @@ struct ElasticCacheState {
     std::size_t spill_lent_bytes = 0;
     bool partial = false;
     std::vector<LayerResidency> layer_residency;
+    int direct_experts = 0;
 
     bool is_degraded() const noexcept {
         return partial || (max_slots > 0 && live_slots < max_slots) || spill_lent_bytes > 0;
@@ -352,7 +353,9 @@ class ModelRuntime {
     virtual KvMemoryStats kv_memory_stats() const noexcept = 0;
     virtual SpillStats spill_stats() const noexcept { return {}; }
     virtual model::MoeCache* expert_cache() noexcept { return nullptr; }
-    virtual void bind_expert_dispatch(bool) { throw std::logic_error("no expert cache"); }
+    virtual void bind_expert_dispatch(bool /*direct*/, bool /*trim_inactive*/ = false) {
+        throw std::logic_error("no expert cache");
+    }
     virtual ElasticCacheState elastic_cache_state() const noexcept { return {}; }
     virtual int effective_prefill_chunk_tokens() const noexcept { return 0; }
 };

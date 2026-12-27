@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "l0_q8.h"
 
 #include "core/arena.h"
@@ -187,17 +187,36 @@ void verify_graph_admission(const GpuContext& ctx) {
     result = model::prepare_graph(cache, 4, stream, unexpected);
     SEPPIA_TEST_EQ(result.status, GraphReplay::hit);
     check_marker(25);
+    perf::state().reset();
     cache.bind_experts(true, stream);
     SEPPIA_TEST_CHECK(!cache.contains(4));
-    SEPPIA_TEST_EQ(cache.entries.size(), 0u);
+    SEPPIA_TEST_EQ(cache.entries.size(), 1u);
     result = model::prepare_graph(cache, 4, stream, [&] { emit(26); });
     SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
+    SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
+                   uint64_t{0});
     check_marker(26);
-    SEPPIA_TEST_EQ(cache.entries.size(), 1u);
+    SEPPIA_TEST_EQ(cache.entries.size(), 2u);
     cache.bind_experts(false, stream);
+    SEPPIA_TEST_EQ(cache.entries.size(), 2u);
+    SEPPIA_TEST_CHECK(cache.contains(4));
+    result = model::capture_or_replay(cache, 4, stream, unexpected);
+    SEPPIA_TEST_EQ(result.status, GraphReplay::hit);
+    SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
+                   uint64_t{0});
+    check_marker(24);
+    cache.bind_experts(true, stream, true);
+    SEPPIA_TEST_EQ(cache.entries.size(), 1u);
+    SEPPIA_TEST_CHECK(cache.contains(4));
+    result = model::capture_or_replay(cache, 4, stream, unexpected);
+    SEPPIA_TEST_EQ(result.status, GraphReplay::hit);
+    check_marker(26);
+    cache.bind_experts(false, stream, true);
     SEPPIA_TEST_EQ(cache.entries.size(), 0u);
     result = model::capture_or_replay(cache, 4, stream, [&] { emit(24); });
     SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
+    SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
+                   uint64_t{1});
     check_marker(24);
     cache.clear(stream);
     (void)model::capture_or_replay(cache, 1, stream, [&] { emit(31); });
@@ -490,7 +509,7 @@ void verify_graph_and_park_restore_parity(const GpuContext& ctx) {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("residency_and_graph_parity", [] {
         GpuContext ctx;
         TestQ8Workspace q8_ws(ctx.stream.get());

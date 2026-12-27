@@ -55,13 +55,10 @@ int run_plan_options(const Options& options, bool as_json, const PlanHardwarePro
 
 int run_plan(int argc, char** argv, PlanHardwareProbe probe_hw, std::ostream& out,
              std::ostream& err) {
-    EngineFlags ef;
-    bool as_json = false;
+    PlanFlags flags;
     ArgParser ap("seppia plan",
                  "Dry-run GPU/RAM/NVMe memory planner (reads checkpoint headers only).");
-    add_engine_flags(ap, ef);
-    ap.section("plan options");
-    ap.flag("--json", "emit machine-readable JSON memory plan", &as_json);
+    add_flags(ap, flags);
     try {
         ap.parse_or_throw(argc, argv);
     } catch (const HelpRequested& h) {
@@ -72,8 +69,8 @@ int run_plan(int argc, char** argv, PlanHardwareProbe probe_hw, std::ostream& ou
         return 2;
     }
     try {
-        const Options opt = build_engine_options(ap, ef);
-        return run_plan_options(opt, as_json, probe_hw, out, err);
+        const Options opt = build_engine_options(ap, flags.engine);
+        return run_plan_options(opt, flags.as_json, probe_hw, out, err);
     } catch (const std::exception& e) {
         err << "seppia plan: error: " << e.what() << "\n";
         return 2;

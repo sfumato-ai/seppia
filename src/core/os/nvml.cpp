@@ -202,12 +202,15 @@ NvmlReturn NvmlClient::graphics_running_processes(NvmlDevice dev, unsigned int* 
     return guard_call(ops_.graphics_running_processes, dev, count, out);
 }
 
-std::optional<std::size_t> NvmlClient::process_usage_bytes(NvmlDevice dev, uint64_t pid) const {
+std::optional<std::size_t> NvmlClient::process_usage_bytes(NvmlDevice dev, uint64_t pid,
+                                                           std::size_t min_owned_bytes) const {
     if (!has_compute_running_processes() && !has_graphics_running_processes()) return std::nullopt;
     constexpr unsigned long long k_used_memory_na =
         std::numeric_limits<unsigned long long>::max();
     std::optional<std::size_t> max_usage;
-    auto scan_list = [&](auto query_fn) {
+    std::optional<std::size_t> single_compute_usage;
+    std::size_t compute_valid_count = 0;
+    auto scan_list = [&](auto query_fn, bool is_compute) {
         constexpr int k_max_attempts = 8;
         constexpr unsigned int k_max_process_entries = 65536u;
         std::vector<NvmlProcessInfo> entries;
@@ -236,23 +239,35 @@ std::optional<std::size_t> NvmlClient::process_usage_bytes(NvmlDevice dev, uint6
             break;
         }
         for (const NvmlProcessInfo& entry : entries) {
-            if (static_cast<uint64_t>(entry.pid) != pid) continue;
             if (entry.used_gpu_memory == k_used_memory_na) continue;
             const auto bytes = checked::narrow<std::size_t>(entry.used_gpu_memory);
+            if (is_compute) {
+                ++compute_valid_count;
+                single_compute_usage = bytes;
+            }
+            if (static_cast<uint64_t>(entry.pid) != pid) continue;
             max_usage = max_usage ? std::max(*max_usage, bytes) : bytes;
         }
     };
     if (has_compute_running_processes()) {
-        scan_list([&](unsigned int* count, NvmlProcessInfo* out) noexcept {
-            return compute_running_processes(dev, count, out);
-        });
+        scan_list(
+            [&](unsigned int* count, NvmlProcessInfo* out) noexcept {
+                return compute_running_processes(dev, count, out);
+            },
+            true);
     }
     if (has_graphics_running_processes()) {
-        scan_list([&](unsigned int* count, NvmlProcessInfo* out) noexcept {
-            return graphics_running_processes(dev, count, out);
-        });
+        scan_list(
+            [&](unsigned int* count, NvmlProcessInfo* out) noexcept {
+                return graphics_running_processes(dev, count, out);
+            },
+            false);
     }
     if (is_faulted()) return std::nullopt;
+    if (!max_usage && min_owned_bytes > 0 && compute_valid_count == 1 &&
+        single_compute_usage && *single_compute_usage >= min_owned_bytes) {
+        return single_compute_usage;
+    }
     return max_usage;
 }
 

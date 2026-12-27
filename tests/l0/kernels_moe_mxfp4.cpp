@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/dense/dense.h"
@@ -1955,7 +1955,7 @@ void test_wgemm_mxfp4_col_g32_prefill(const GpuContext& ctx) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     RunMode mode = RunMode::test;
     bool fast = false;
     int ncu_m = 1024;

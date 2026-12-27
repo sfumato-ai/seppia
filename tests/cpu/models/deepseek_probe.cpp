@@ -2,6 +2,7 @@
 #include "core/safetensors.h"
 #include "image/image.h"
 #include "kernels/common/format_predicates.h"
+#include "kernels/dense/dense.h"
 #include "models/common/expert_tier_host.h"
 #include "models/common/registry.h"
 #include "models/common/weight_layout.h"
@@ -694,6 +695,84 @@ void test_yarn_mscale_hf_and_gguf_parity() {
     }
 }
 
+void test_working_set_conservation_and_chunk_cap() {
+    SEPPIA_TEST_EQ(resolve_prefill_chunk_tokens(0), k_prefill_chunk_tokens);
+    SEPPIA_TEST_EQ(resolve_prefill_chunk_tokens(-1), k_prefill_chunk_tokens);
+    SEPPIA_TEST_EQ(resolve_prefill_chunk_tokens(128), 128);
+    SEPPIA_TEST_EQ(resolve_prefill_chunk_tokens(k_max_prefill_chunk_tokens),
+                   k_max_prefill_chunk_tokens);
+    SEPPIA_TEST_EQ(resolve_prefill_chunk_tokens(8192), k_max_prefill_chunk_tokens);
+    SEPPIA_TEST_EQ(resolve_prefill_chunk_tokens(16384), k_max_prefill_chunk_tokens);
+
+    TempDir td("ws_conservation");
+    nlohmann::json cfg_json = {
+        {"model_type", "deepseek_v41"},
+        {"architectures", {"DeepseekV41ForCausalLM"}},
+        {"hidden_size", 5120},
+        {"num_hidden_layers", 40},
+        {"num_attention_heads", 64},
+        {"kv_lora_rank", 512},
+        {"qk_rope_head_dim", 64},
+        {"q_lora_rank", 1280},
+        {"o_lora_rank", 1024},
+        {"o_groups", 8},
+        {"moe_intermediate_size", 2304},
+        {"shared_expert_intermediate_size", 2304},
+        {"n_routed_experts", 384},
+        {"num_experts_per_tok", 6},
+        {"vocab_size", 129280},
+        {"hc_count", 4},
+        {"max_position_embeddings", 1048576},
+    };
+    write_file(td.path / "config.json", cfg_json.dump(2));
+    {
+        std::ofstream sf(td.path / "model.safetensors", std::ios::binary | std::ios::trunc);
+        const uint64_t hlen = 2;
+        sf.write(reinterpret_cast<const char*>(&hlen), 8);
+        sf.write("{}", 2);
+    }
+
+    const auto det = models::detect_model(td.path);
+    const Schedule sched = Schedule::from_model_path(td.path, det.config);
+
+    models::FootprintProbeInput in_1m{};
+    in_1m.model_path = td.path;
+    in_1m.config = det.config;
+    in_1m.facts.cc_major = 8;
+    in_1m.facts.cc_minor = 9;
+    in_1m.facts.has_fp8 = true;
+    in_1m.profile.prefill_chunk_tokens = 8192;
+    const gpu::ModelFootprint fp_1m = models::probe_footprint(det, in_1m);
+
+    SEPPIA_TEST_EQ(fp_1m.max_prefill_chunk_tokens, k_max_prefill_chunk_tokens);
+    const WorkingSetEstimate ws_1m = estimate_working_set_bytes(
+        det.config, sched, k_max_prefill_chunk_tokens, 1048576, true, 0);
+    SEPPIA_TEST_EQ(fp_1m.prefill.minimum_bytes, ws_1m.total_vram_bytes);
+    SEPPIA_TEST_CHECK(ws_1m.q8_workspace_bytes == kernels::dense::q8_workspace_bytes());
+    SEPPIA_TEST_CHECK(ws_1m.engram_stage_bytes > 0);
+    SEPPIA_TEST_CHECK(ws_1m.prefill_io_bytes > 0);
+    SEPPIA_TEST_CHECK(fp_1m.aux_pinned_ram_bytes >= (std::size_t{64} << 20) + ws_1m.engram_stage_bytes);
+
+    models::FootprintProbeInput in_32k = in_1m;
+    in_32k.config.max_position_embeddings = 32768;
+    const gpu::ModelFootprint fp_32k = models::probe_footprint(det, in_32k);
+    const WorkingSetEstimate ws_32k = estimate_working_set_bytes(
+        in_32k.config, sched, k_max_prefill_chunk_tokens, 32768, true, 0);
+    SEPPIA_TEST_EQ(fp_32k.prefill.minimum_bytes, ws_32k.total_vram_bytes);
+    SEPPIA_TEST_CHECK(ws_32k.mask_bytes < ws_1m.mask_bytes);
+    SEPPIA_TEST_CHECK(fp_32k.prefill.minimum_bytes < fp_1m.prefill.minimum_bytes);
+
+    const WorkingSetEstimate ws_offload = estimate_working_set_bytes(
+        det.config, sched, k_max_prefill_chunk_tokens, 32768, true, 80u, std::size_t{2} << 20);
+    SEPPIA_TEST_EQ(ws_offload.expert_vmm_slack_bytes, std::size_t{160} << 20);
+    SEPPIA_TEST_EQ(ws_offload.total_vram_bytes - ws_32k.total_vram_bytes, std::size_t{160} << 20);
+
+    const auto& fp8_1m = fp_1m.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)];
+    const auto& fp8_32k = fp_32k.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)];
+    SEPPIA_TEST_CHECK(fp8_1m.bytes_per_slot_state > fp8_32k.bytes_per_slot_state);
+    SEPPIA_TEST_CHECK(fp8_1m.bytes_per_slot_state > fp8_1m.bytes_per_checkpoint);
+}
+
 }  // namespace
 
 int main() {
@@ -709,5 +788,6 @@ int main() {
     test_spilled_moe_split_fill_eligibility();
     test_gguf_nvfp4_scale_slot_routing();
     test_yarn_mscale_hf_and_gguf_parity();
+    test_working_set_conservation_and_chunk_cap();
     return 0;
 }

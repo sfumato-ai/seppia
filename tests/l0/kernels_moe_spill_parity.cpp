@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/convert.h"
 #include "core/memory.h"
@@ -874,7 +874,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast_mode = true;
     }
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_moe_spill_parity", [&] {
         GpuContext ctx{};
         test_all29_and_heterogeneous_gpu_vs_cpu(ctx, fast_mode);

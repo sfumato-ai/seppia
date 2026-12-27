@@ -255,6 +255,110 @@ signal.pause()
                                 self.assertEqual(proc.wait(timeout=5), 0)
                         self.assertTrue(select.select([handle], [], [], 5)[0], "orphaned child")
 
+        def test_logged_process_reaps_setsid_and_sigterm_ignoring_children(self) -> None:
+            import select
+
+            supervisor = """
+import subprocess, sys
+child = subprocess.Popen(sys.argv[2:])
+if sys.argv[1] == 'wait':
+    sys.exit(child.wait())
+"""
+            setsid_child = """
+import os, signal, sys
+if os.getsid(0) != os.getpid():
+    os.setsid()
+if sys.argv[2] == 'ignore_term':
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.alarm(20)
+with open(sys.argv[1], 'w') as pipe:
+    print(os.getpid(), file=pipe)
+while True:
+    signal.pause()
+"""
+            for prefix_mode, sig_mode in (
+                (None, "handle_term"),
+                ("wait", "handle_term"),
+                ("exit", "handle_term"),
+                ("wait", "ignore_term"),
+            ):
+                with self.subTest(prefix_mode=prefix_mode, sig_mode=sig_mode), tempfile.TemporaryDirectory() as raw:
+                    root = Path(raw)
+                    pipe = root / "ready"
+                    os.mkfifo(pipe)
+                    prefix = (
+                        (sys.executable, "-c", supervisor, prefix_mode)
+                        if prefix_mode is not None
+                        else ()
+                    )
+                    with open(pipe, "r+b", buffering=0) as ready, contextlib.ExitStack() as stack:
+                        cmd = [sys.executable, "-c", setsid_child, str(pipe), sig_mode]
+                        with gate.logged_process(
+                            cmd, root / "setsid.log", prefix=prefix, grace_timeout_s=0.3
+                        ) as proc:
+                            self.assertTrue(select.select([ready], [], [], 5)[0])
+                            pid = int(ready.readline())
+                            if prefix_mode is not None:
+                                self.assertNotEqual(os.getsid(pid), proc.pid)
+                            else:
+                                self.assertEqual(os.getsid(proc.pid), proc.pid)
+                            handle = os.pidfd_open(pid)
+                            stack.callback(os.close, handle)
+                            if prefix_mode == "exit":
+                                self.assertEqual(proc.wait(timeout=5), 0)
+                        self.assertTrue(
+                            select.select([handle], [], [], 5)[0],
+                            f"setsid child pid={pid} survived logged_process teardown",
+                        )
+
+    def test_e1_nsys_budget_error_includes_stdout_violations(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            manifest = {
+                "qwen4_iq4xs": root / "q4.gguf",
+                "qwen4_dflash2": root / "dflash2",
+            }
+            for p in manifest.values():
+                p.write_text("x", encoding="utf-8")
+
+            def fake_run(cmd, **_kwargs):
+                cmd_s = " ".join(str(x) for x in cmd)
+                if "profile_mem.py" in cmd_s:
+                    out_idx = cmd.index("--json") + 1
+                    Path(cmd[out_idx]).write_text(
+                        json.dumps({"runs": [{"vram_leak_mb": 0.0, "orphan_count": 0, "peak_fds": 10}]}),
+                        encoding="utf-8",
+                    )
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                if "profile_nsys.sh" in cmd_s:
+                    out_idx = cmd.index("-o") + 1
+                    Path(f"{cmd[out_idx]}.sqlite").write_bytes(b"sqlite")
+                    self.assertIn("--concurrency", cmd)
+                    self.assertIn("--requests", cmd)
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                if "check_nsys_budget.py" in cmd_s:
+                    return mock.Mock(
+                        returncode=1,
+                        stdout="VIOLATIONS:\n  FAIL [pageable_h2d] pageable H2D memcpy=3 > max 0\n",
+                        stderr="",
+                    )
+                raise AssertionError(f"unexpected subprocess command: {cmd}")
+
+            e1_spec = next(c for c in gate.CASE_SPECS if c["id"] == "E1_mem_leak_and_quality")
+            with (
+                mock.patch.object(gate, "resolve_family_golden_path", return_value=None),
+                mock.patch.object(gate.subprocess, "run", side_effect=fake_run),
+            ):
+                with self.assertRaisesRegex(RuntimeError, r"FAIL \[pageable_h2d\]"):
+                    gate._run_case(
+                        e1_spec,
+                        seppia_bin=Path("/bin/true"),
+                        manifest=manifest,
+                        port=18999,
+                        with_nsys=True,
+                        with_truetok=False,
+                    )
+
     def test_perf_and_telemetry_parsers(self) -> None:
         line = ("[seppia:perf] decode_graph=OFF(disabled by config) spec_graph=N/A "
                 "moe_mma=OFF(bf16 dequant MMA) kv_format=fp8 reuse=none reused=0 prefilled=33 generated=21")
@@ -1778,8 +1882,10 @@ signal.pause()
                 )
             self.assertTrue(res["nsys_checked"])
             nsys_cmd = next(c for c in seen_cmds if any("profile_nsys.sh" in a for a in c))
-            self.assertIn("--suite", nsys_cmd)
-            self.assertEqual(nsys_cmd[nsys_cmd.index("--suite") + 1], "smoke")
+            self.assertIn("--concurrency", nsys_cmd)
+            self.assertEqual(nsys_cmd[nsys_cmd.index("--concurrency") + 1], "1")
+            self.assertIn("--requests", nsys_cmd)
+            self.assertEqual(nsys_cmd[nsys_cmd.index("--requests") + 1], "1")
 
     def test_c1_c2_forward_allow_fallback_notes_to_serve_identity(self) -> None:
         with tempfile.TemporaryDirectory(prefix="seppia_test_fwd_notes_") as tmp_s:
@@ -2985,6 +3091,22 @@ signal.pause()
             self.assertTrue(m3_res["serve_identity_pass"])
             self.assertEqual(gate.evaluate_case_floors("M3_deepseek_paged_mla", m3_res), [])
 
+            nvme_ok = dict(
+                m3_res,
+                backing_tier="nvme_mmap",
+                decode_graph="OFF(tier3_nvme_experts)",
+                perf_warns=["decode_graph_off_offload_tier(x1)"],
+            )
+            self.assertEqual(gate.evaluate_case_floors("M3_deepseek_paged_mla", nvme_ok), [])
+            ram_bad = dict(nvme_ok, backing_tier="ram")
+            self.assertTrue(
+                any("decode_graph" in f for f in gate.evaluate_case_floors("M3_deepseek_paged_mla", ram_bad))
+            )
+            other_off_bad = dict(nvme_ok, decode_graph="OFF(oom)")
+            self.assertTrue(
+                any("decode_graph" in f for f in gate.evaluate_case_floors("M3_deepseek_paged_mla", other_off_bad))
+            )
+
     def test_v086_m5_m6_m7_m8_m9_specs_floors_and_red_failures(self) -> None:
         by_id = {s["id"]: s for s in gate.CASE_SPECS}
         all_m = (
@@ -3730,6 +3852,380 @@ signal.pause()
                     "--allow-no-baseline",
                 ])
                 self.assertEqual(rc_zero_exec, 1)
+
+    def test_l1_uneven_baseline_regrow_and_m3_nvme_overlap_ratio(self) -> None:
+        by_id = {s["id"]: s for s in gate.CASE_SPECS}
+        perf_line = SAMPLE_STDERR.replace("kv_format=int8", "kv_format=fp8")
+        three_recs = perf_line + "\n" + perf_line + "\n" + perf_line + "\n"
+
+        def run_l1(min_before: int, min_peak: int, min_after: int, max_slots: int) -> dict:
+            last_req = {"generated_tokens": 64, "decode_s": 0.375, "spec_rounds": 16}
+            drafter = {"kind": "dflash2"}
+            stats_seq = iter([
+                {
+                    "kv": {"format": "fp8", "mapped_pages": 1024, "max_tokens": 1048576},
+                    "drafter": drafter,
+                    "last_request": last_req,
+                    "moe_cache": {"max_slots": max_slots},
+                    "spill": {"min_layer_live_slots": min_before, "elastic_layers": 40, "hit_pct": 99.0},
+                    "perf_gates": {"decode_graph": "ON(replays=16)", "fallback_notes": []},
+                },
+                {
+                    "kv": {"format": "fp8", "mapped_pages": 32768, "max_tokens": 1048576},
+                    "drafter": drafter,
+                    "last_request": last_req,
+                    "moe_cache": {"max_slots": max_slots},
+                    "spill": {"min_layer_live_slots": min_peak, "elastic_layers": 40, "hit_pct": 92.0},
+                    "perf_gates": {"decode_graph": "ON(replays=16)", "fallback_notes": []},
+                },
+                {
+                    "kv": {"format": "fp8", "mapped_pages": 1024, "max_tokens": 1048576},
+                    "drafter": drafter,
+                    "last_request": last_req,
+                    "moe_cache": {"max_slots": max_slots},
+                    "spill": {"min_layer_live_slots": min_after, "elastic_layers": 40, "hit_pct": 99.0},
+                    "perf_gates": {"decode_graph": "ON(replays=16)", "fallback_notes": []},
+                },
+            ])
+
+            @contextlib.contextmanager
+            def fake_l1_server(_bin: Path, _model: Path, _extra: list[str], _port: int, **_kw):
+                with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as tf:
+                    tf.write(three_recs)
+                    p = Path(tf.name)
+                try:
+                    yield "http://127.0.0.1:19972", p
+                finally:
+                    p.unlink(missing_ok=True)
+
+            with (
+                mock.patch.object(gate, "managed_server", fake_l1_server),
+                mock.patch.object(gate, "make_reuse_prompt", return_value="short_mock_prompt"),
+                mock.patch.object(gate, "_chat_completion", return_value="ok"),
+                mock.patch.object(gate, "_http_json", side_effect=lambda *_a, **_kw: next(stats_seq)),
+            ):
+                return gate._run_case(
+                    by_id["L1_long_ctx_kv_grow"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": Path("q4.gguf")},
+                    port=19972,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+
+        # Uneven baseline 250/251 -> shrink 180 -> regrow 250/251 MUST pass
+        l1_even_recovery = run_l1(min_before=250, min_peak=180, min_after=250, max_slots=251)
+        self.assertEqual(l1_even_recovery["min_layer_live_slots_before"], 250)
+        self.assertEqual(l1_even_recovery["min_layer_live_slots_after"], 250)
+        self.assertEqual(l1_even_recovery["max_layer_slots"], 251)
+        self.assertTrue(l1_even_recovery["regrow_recovered"])
+
+        # Incomplete recovery 250/251 -> shrink 180 -> 249/251 MUST fail
+        l1_short_recovery = run_l1(min_before=250, min_peak=180, min_after=249, max_slots=251)
+        self.assertFalse(l1_short_recovery["regrow_recovered"])
+
+        # M3 nvme_mmap passes --max-overlap-ratio 1.15; non-nvme_mmap omits it
+        for tier, expect_flag in (("nvme_mmap", True), ("vram", False)):
+            seen_cmds: list[list[str]] = []
+
+            @contextlib.contextmanager
+            def fake_m3_server(_bin: Path, _model: Path, _extra: list[str], _port: int, **_kw):
+                with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as tf:
+                    tf.write(perf_line + "\n" + perf_line + "\n")
+                    p = Path(tf.name)
+                try:
+                    yield "http://127.0.0.1:19971", p
+                finally:
+                    p.unlink(missing_ok=True)
+
+            def fake_subproc_run(cmd, **_kw):
+                seen_cmds.append(list(cmd))
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(gate, "detect_backing_tier", return_value={"tier": tier}),
+                mock.patch.object(gate, "managed_server", fake_m3_server),
+                mock.patch.object(gate.subprocess, "run", side_effect=fake_subproc_run),
+                mock.patch.object(gate, "_chat_completion", return_value="ok"),
+                mock.patch.object(
+                    gate,
+                    "_http_json",
+                    return_value={
+                        "kv": {"format": "fp8", "max_tokens": 32768},
+                        "drafter": {"kind": "none"},
+                        "last_request": {"generated_tokens": 64, "decode_s": 0.375, "spec_rounds": 16},
+                        "slots": {"max": 4},
+                        "perf_gates": {"decode_graph": "ON(replays=16)", "fallback_notes": []},
+                    },
+                ),
+            ):
+                m3_res = gate._run_case(
+                    by_id["M3_deepseek_paged_mla"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"deepseek_checkpoint": Path("ds.gguf")},
+                    port=19971,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+            self.assertTrue(m3_res["serve_identity_pass"])
+            self.assertEqual(len(seen_cmds), 1)
+            if expect_flag:
+                idx = seen_cmds[0].index("--max-overlap-ratio")
+                self.assertEqual(seen_cmds[0][idx + 1], "1.15")
+            else:
+                self.assertNotIn("--max-overlap-ratio", seen_cmds[0])
+
+    def test_cloud_gpu_32g_96g_vram_budget_and_startup_timeout_floor(self) -> None:
+        by_id = {s["id"]: s for s in gate.CASE_SPECS}
+        perf_line = SAMPLE_STDERR.replace("kv_format=int8", "kv_format=fp8")
+        three_recs = perf_line + "\n" + perf_line + "\n" + perf_line + "\n"
+
+        # L1 & M6 append --vram-budget 24gb on >28 GiB GPUs (5090/PRO 6000) and omit it on 24 GiB
+        for vram_gib, expect_budget in ((24.0, False), (32.0, True), (96.0, True)):
+            seen_l1_args: list[str] = []
+
+            @contextlib.contextmanager
+            def fake_l1(_bin: Path, _model: Path, extra: list[str], _port: int, **_kw):
+                seen_l1_args.extend(extra)
+                with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as tf:
+                    tf.write(three_recs)
+                    p = Path(tf.name)
+                try:
+                    yield "http://127.0.0.1:19968", p
+                finally:
+                    p.unlink(missing_ok=True)
+
+            last_req = {"generated_tokens": 64, "decode_s": 0.375, "spec_rounds": 16}
+            stats_base = {
+                "kv": {"format": "fp8", "mapped_pages": 1024, "max_tokens": 1048576},
+                "drafter": {"kind": "dflash2"},
+                "last_request": last_req,
+                "moe_cache": {"max_slots": 256},
+                "spill": {"min_layer_live_slots": 256, "elastic_layers": 40, "hit_pct": 99.0},
+                "perf_gates": {"decode_graph": "ON(replays=16)", "fallback_notes": []},
+            }
+            with (
+                mock.patch.object(gate, "collect_hardware_metadata", return_value={"vram_gib": vram_gib}),
+                mock.patch.object(gate, "managed_server", fake_l1),
+                mock.patch.object(gate, "make_reuse_prompt", return_value="short"),
+                mock.patch.object(gate, "_chat_completion", return_value="ok"),
+                mock.patch.object(gate, "_http_json", return_value=stats_base),
+            ):
+                gate._run_case(
+                    by_id["L1_long_ctx_kv_grow"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": Path("q4.gguf")},
+                    port=19968,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+            if expect_budget:
+                idx = seen_l1_args.index("--vram-budget")
+                self.assertEqual(seen_l1_args[idx + 1], "24gb")
+            else:
+                self.assertNotIn("--vram-budget", seen_l1_args)
+
+            # A3 disables moe_slot_floor on >28 GiB GPUs (static resident) and keeps 200 on <=28 GiB
+            seen_a3_floors: list[int | None] = []
+
+            def fake_run_reuse(*_a, moe_slot_floor=None, **_kw):
+                seen_a3_floors.append(moe_slot_floor)
+                return {"kv_format": "seal2"}
+
+            with (
+                mock.patch.object(gate, "collect_hardware_metadata", return_value={"vram_gib": vram_gib}),
+                mock.patch.object(gate, "_run_reuse", side_effect=fake_run_reuse),
+            ):
+                gate._run_case(
+                    by_id["A3_kv_seal2_1m"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                    port=19967,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+            self.assertEqual(seen_a3_floors, [None if expect_budget else 200])
+
+            # M6 appends --vram-budget 24gb on >28 GiB GPUs
+            seen_m6_args: list[str] = []
+
+            @contextlib.contextmanager
+            def fake_m6(_bin: Path, _model: Path, extra: list[str], _port: int, **_kw):
+                seen_m6_args.extend(extra)
+                with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as tf:
+                    tf.write(perf_line + "\n")
+                    p = Path(tf.name)
+                try:
+                    yield "http://127.0.0.1:19966", p
+                finally:
+                    p.unlink(missing_ok=True)
+
+            class FakeMon:
+                def __init__(self, *_a, **_kw):
+                    pass
+
+                def sample(self):
+                    return 0.0, {-1: 18000.0}
+
+                def close(self):
+                    pass
+
+            m6_stats = {
+                "moe_cache": {"live_slots": 256, "direct_experts": 10240},
+                "spill": {"min_layer_live_slots": 256},
+                "perf_gates": {"decode_graph": "ON(replays=16)", "live_graph_inst_count": 0, "fallback_notes": []},
+            }
+            with (
+                mock.patch.object(gate, "collect_hardware_metadata", return_value={"vram_gib": vram_gib}),
+                mock.patch.object(gate.profile_mem, "GpuMonitor", FakeMon),
+                mock.patch.object(gate, "managed_server", fake_m6),
+                mock.patch.object(gate, "make_reuse_prompt", return_value="short"),
+                mock.patch.object(gate, "_chat_completion", return_value="ok"),
+                mock.patch.object(gate, "_http_json", return_value=m6_stats),
+                mock.patch.object(
+                    gate.memory_growth,
+                    "exercise_auto_max_ctx",
+                    return_value={"fitted_ctx_tokens": 1048576, "rejected_exact_max_tokens": True},
+                ),
+            ):
+                gate._run_case(
+                    by_id["M6_1m_grow_shrink_direct_recovery"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                    port=19966,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+            if expect_budget:
+                idx = seen_m6_args.index("--vram-budget")
+                self.assertEqual(seen_m6_args[idx + 1], "24gb")
+            else:
+                self.assertNotIn("--vram-budget", seen_m6_args)
+
+        # managed_server honors SEPPIA_GATE_STARTUP_TIMEOUT_S as a floor
+        class FakeProc:
+            pid = 424242
+
+            def poll(self):
+                return None
+
+        @contextlib.contextmanager
+        def fake_logged_process(*_a, **_kw):
+            yield FakeProc()
+
+        t_calls = iter([100.0, 101.0, 420.0])
+        with (
+            mock.patch.dict(os.environ, {"SEPPIA_GATE_STARTUP_TIMEOUT_S": "300"}),
+            mock.patch.object(gate, "logged_process", fake_logged_process),
+            mock.patch.object(gate.time, "monotonic", side_effect=lambda: next(t_calls)),
+            mock.patch.object(gate.time, "sleep"),
+            mock.patch.object(gate, "_http_json", side_effect=OSError("not ready")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, r"timed out after 300\.0s"):
+                with gate.managed_server(Path("seppia"), Path("m.gguf"), [], 19965, startup_timeout_s=180.0):
+                    pass
+
+    def test_m6_accounts_exact_vmm_committed_kv_delta(self) -> None:
+        by_id = {c["id"]: c for c in gate.CASE_SPECS}
+        perf_line = (
+            "[seppia:perf] decode_graph=ON(replays=16) spec_graph=ON(replays=4) "
+            "l2_hints=ON kv_format=seal2 reuse=none reused=0 prefilled=16 generated=64 "
+            "accept=3.00/rnd prefill=0.010s decode=0.080s ttft=0.010s total=0.090s "
+            "vram=22.90/24.00GiB"
+        )
+
+        @contextlib.contextmanager
+        def fake_m6(_bin: Path, _model: Path, _extra: list[str], _port: int, **_kw):
+            with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as tf:
+                tf.write(perf_line + "\n")
+                p = Path(tf.name)
+            try:
+                yield "http://127.0.0.1:19967", p
+            finally:
+                p.unlink(missing_ok=True)
+
+        mib = 1024 * 1024
+        for post_vram_mib, expected_leak in ((23575.688, 0.0), (23576.688, 1.0)):
+            samples = iter([23495.688, post_vram_mib])
+
+            class FakeMon:
+                def __init__(self, *_a, **_kw):
+                    pass
+
+                def sample(self):
+                    return 0.0, {-1: next(samples)}
+
+                def close(self):
+                    pass
+
+            stats_seq = iter([
+                {
+                    "moe_cache": {"live_slots": 256, "direct_experts": 10240},
+                    "spill": {"min_layer_live_slots": 256},
+                    "kv": {"mapped_pages": 512, "vmm_committed_bytes": 80 * mib},
+                    "perf_gates": {"decode_graph": "ON(replays=16)", "live_graph_inst_count": 0, "fallback_notes": []},
+                },
+                {
+                    "moe_cache": {"live_slots": 256, "direct_experts": 10240},
+                    "spill": {"min_layer_live_slots": 256},
+                    "kv": {"mapped_pages": 1948, "vmm_committed_bytes": 160 * mib},
+                    "perf_gates": {"decode_graph": "ON(replays=16)", "live_graph_inst_count": 0, "fallback_notes": []},
+                },
+            ])
+            with (
+                mock.patch.object(gate, "collect_hardware_metadata", return_value={"vram_gib": 95.6}),
+                mock.patch.object(gate.profile_mem, "GpuMonitor", FakeMon),
+                mock.patch.object(gate, "managed_server", fake_m6),
+                mock.patch.object(gate, "make_reuse_prompt", return_value="short"),
+                mock.patch.object(gate, "_chat_completion", return_value="ok"),
+                mock.patch.object(gate, "_http_json", side_effect=lambda *_a, **_kw: next(stats_seq)),
+                mock.patch.object(
+                    gate.memory_growth,
+                    "exercise_auto_max_ctx",
+                    return_value={"fitted_ctx_tokens": 1048576, "rejected_exact_max_tokens": True},
+                ),
+            ):
+                res = gate._run_case(
+                    by_id["M6_1m_grow_shrink_direct_recovery"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                    port=19967,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+            self.assertEqual(res["kv_vmm_committed_delta_mib"], 80.0)
+            self.assertEqual(res["vram_leak_mb"], expected_leak)
+
+    def test_serve_identity_failure_extraction_and_floor_reporting(self) -> None:
+        proc = gate.subprocess.CompletedProcess(
+            args=["python3", "scripts/check_serve_identity.py"],
+            returncode=1,
+            stdout=(
+                "[PASS] repeat\n"
+                "[FAIL] batch\n"
+                "  batch[prose]: token[38] logprob gap 0.2500 nats > 0.1500\n"
+                "[FAIL] concurrency: overlap 1.00 > 0.85\n"
+            ),
+            stderr="",
+        )
+        extracted = gate._extract_serve_identity_failures(proc)
+        self.assertEqual(len(extracted), 3)
+        self.assertTrue(any("token[38]" in ln for ln in extracted))
+        self.assertTrue(any("concurrency" in ln for ln in extracted))
+
+        floors = gate.evaluate_case_floors(
+            "C2_batch_matrix_nemochonk",
+            {
+                "serve_identity_pass": False,
+                "serve_identity_failures": extracted,
+                "decode_graph": "ON(replays=10)",
+                "perf_warns": [],
+            },
+        )
+        joined = "\n".join(floors)
+        self.assertIn("check_serve_identity.py failed", joined)
+        self.assertIn("token[38]", joined)
+        self.assertIn("concurrency", joined)
 
 
 if __name__ == "__main__":

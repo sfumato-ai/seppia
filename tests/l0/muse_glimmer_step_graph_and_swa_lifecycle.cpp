@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/cuda_check.h"
 #include "core/memory.h"
@@ -790,7 +790,7 @@ void test_sealed_kv_batch_tree_and_solo_wide_safety() {
 }  // namespace
 
 int main() {
-    if (seppia::test::skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!seppia::test::require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("muse_glimmer_step_graph_and_swa_lifecycle", [] {
         test_step_graph_key_and_io();
         test_swa_lifecycle_and_graph_replay();

@@ -2,7 +2,7 @@
 
 #include "core/checkpoint.h"
 #include "core/os.h"
-#include "core/parse.h"
+#include "core/json.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/registry.h"
 
@@ -24,7 +24,7 @@ bool has_shard_mtp(const fs::path& dir) {
     const fs::path index = dir / "model.safetensors.index.json";
     if (!fs::is_regular_file(index, ec)) return false;
     try {
-        const nlohmann::json j = nlohmann::json::parse(os::read_text(index));
+        const nlohmann::json j = parse::json_checked<nlohmann::json>(os::read_text(index));
         const auto it = j.find("weight_map");
         if (it == j.end() || !it->is_object()) return false;
         for (const auto& [name, shard] : it->items()) {
@@ -42,7 +42,7 @@ std::string detect_chat_template_meta(const fs::path& resolved) {
     }
     if (const auto tok_cfg = checkpoint::read_optional_meta_text(resolved, "tokenizer_config.json")) {
         try {
-            const auto j = nlohmann::json::parse(*tok_cfg);
+            const auto j = parse::json_checked<nlohmann::json>(*tok_cfg);
             if (j.is_object() && j.contains("chat_template") && j["chat_template"].is_string() &&
                 !j["chat_template"].get_ref<const std::string&>().empty()) {
                 return "tokenizer_config.json";

@@ -34,6 +34,16 @@ Do not accept messy code merely because it works. Always prioritize structural s
 7. **Atomic plan-then-commit updates & convergent mutators:** Never mutate live engine/session/tier state across a sequence of fallible calls patched with hand-rolled `catch (...)` rollback. Build a typed plan, stage newly allocated deltas locally, and commit inside a `noexcept` swap/move step. Memory and residency mutators must be **bidirectional and convergent** (e.g., elastic VMM KV grow shrinking and regrowing `moe-cache` slots cleanly) — never one-way `shrink_X()` mutators.
 8. **Physical hardware guards over hardcoded policy cliffs:** Distinguish hard silicon/ISA/ABI constraints (SM compute capability `cc >= 89` for FP8, `cc >= 90` for PDL, `cuda_runtime >= 12040` for L2 hints, physical VRAM/RAM headroom, `k_max_active_slots` fixed-array bounds) from brittle arbitrary policy caps (e.g., `vram >= 30 GiB`, `vram < 48 GiB -> 16K`, `experts > 256 ? 8 : 16`, `ctx >= 262144 -> 0`, stacked static safety margins, or hand-tuned 12-constant timing simulators). Derive sizing and format choices from measured physical headroom and family `FamilyCaps` / `ModelConfig` descriptors, and adapt runtime speculation width via online measured latency rather than static magic cliffs.
 
+   **Hardcoding Anti-Patterns (`DON'T` vs `DO`):**
+
+   | DON'T (Hardcoded Trap) | Why It Breaks | DO (Physical / SSOT Law) |
+   | :--- | :--- | :--- |
+   | Hardcode a stale dispatch cap (`M <= 32`) separate from max verify/suffix width | Silently dumps `M=48..128` (`wide_suffix`, batch verify) onto cuBLASLt | Derive from SSOT (`k_max_verify_rows`) or loop/chunk natively; assert `0` fallback in `check_nsys_budget.py` |
+   | Hardcode small-GPU split/tile counts (`k_gqa_det_splits = 16`, `chunk = 256`) | Starves 170–188 SM GPUs (`5090`, `PRO 6000`) to <10% occupancy at long ctx | Size splits from SM occupancy / deterministic SSOT scaled to high-SM GPUs; prove on `sm_120a` |
+   | Skip warmup or disable fast paths unconditionally to protect 24 GiB cards | Makes 32–96 GiB cards pay a 24 GiB latency penalty | Gate skips on measured VRAM headroom (`MemoryPlan`), never unconditionally |
+   | Silently destroy warmed state (`bind_experts()` wiping all CUDA graphs) | Triggers live graph capture stalls on every elastic VMM `direct ↔ remapped` flip | Retain dual-mode warmed graphs; only trim on explicit pressure/rollback; expose `live_graph_inst_count` |
+   | Fall back silently to unfused/cuBLASLt/pageable paths | Masks `-30%` regressions until release day | Latch `perf::state().note(...)` once per fallback and fail `check_nsys_budget.py --strict` |
+
 ---
 
 ## 2. Architecture & Layer Boundaries
@@ -123,6 +133,26 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> ser
 | RAII refcount / buffer pin | `*Pin` | `ModelPin`, `SlotPin`, `LayerStreamer::Pin` |
 | Stateful class / container | bare noun | `MoeCache`, `SlotBuf`, `SpecGate`, `GrammarCache`, `ChatDispatcher`, `L2PersistTable`, `HudStats`, `SseClient`, `JsonStringState` |
 | 0-byte static-method-only class | delete type, use free functions | `elastic_vmm_grow` / `elastic_vmm_shrink` |
+
+- **Symmetric Sibling Postfix Rule:** Sibling types representing the same role across formats or backends MUST share the same postfix (`GgufMeta` + `JsonMeta`, never `PrimaryGguf` + `JsonFile`). Prefer an illegal-state-free `std::variant<A, B>` over an optional-field bag:
+
+```cpp
+// BAD — Java-style optional bag; allows impossible half-empty states & swallows errors
+struct CheckpointProbe {
+    fs::path resolved;
+    ContainerKind kind;
+    std::string arch;
+    std::optional<nlohmann::json> meta;
+    std::string error;
+};
+
+// STILL BAD — right shape (variant), wrong sibling naming: PrimaryGguf vs JsonFile hide that both are metadata
+using Meta = std::variant<PrimaryGguf, JsonFile>;
+
+// GOOD — symmetric sibling postfixes + illegal states unrepresentable + JSON-free header (throws on corruption)
+using Meta = std::variant<GgufMeta, JsonMeta>;
+Meta checkpoint::read_meta(const fs::path& path, std::span<const std::string_view> json_names);
+```
 
 | Avoid (Java-Enterprise Filler) | Prefer (Blunt `seppia` C++20) |
 | :--- | :--- |

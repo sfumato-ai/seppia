@@ -477,6 +477,7 @@ class BatchCapEngine final : public Engine {
         if (applied_out_ != nullptr) applied_out_->store(eff, std::memory_order_release);
         return true;
     }
+    bool can_sleep_to_ram() const noexcept override { return true; }
     bool sleep_to_ram(std::size_t) override {
         if (fail_sleep_) {
             if (on_sleep_entered) on_sleep_entered();
@@ -652,6 +653,7 @@ class TrackingEngine final : public Engine {
     int max_ctx_tokens() const noexcept override { return 4096; }
     bool has_vision() const noexcept override { return false; }
     std::size_t resident_vram_bytes() const noexcept override { return vram_bytes_; }
+    bool can_sleep_to_ram() const noexcept override { return true; }
     bool sleep_to_ram(std::size_t) override {
         if (on_sleep) on_sleep();
         if (throw_on_sleep) throw std::runtime_error("injected sleep_to_ram failure");
@@ -1021,6 +1023,29 @@ void test_f4d_router_c02_c05_invariants() {
         t2.join();
         SEPPIA_TEST_CHECK(res_2.status.ok() && res_2.lease);
         res_2.lease.release();
+        router.close();
+    }
+
+    if (os::supports_vmm_ram_parking()) {
+        serve::RouterOptions opts;
+        opts.max_loaded_models = 1;
+        opts.ram_park_budget_bytes = 1;
+        opts.ram_floor_bytes = std::size_t{1} << 50;
+        serve::ModelRouter router(
+            {make_spec("no-park", {0})}, opts,
+            [&](const serve::ModelSpec& spec) -> serve::LoadedModel {
+                FakeConfig cfg;
+                cfg.model_id = spec.id;
+                cfg.device_index = 0;
+                cfg.resident_vram_bytes = std::size_t{20} << 30;
+                cfg.supports_ram_park = false;
+                return serve::LoadedModel{std::make_unique<FakeEngine>(std::move(cfg)), fmt};
+            });
+        SEPPIA_TEST_CHECK(router.load("no-park").ok());
+        const auto sr = router.sleep("no-park");
+        SEPPIA_TEST_EQ(sr.error, serve::RouterError::unsupported);
+        const auto snap = router.find("no-park");
+        SEPPIA_TEST_CHECK(snap.has_value() && snap->state == serve::ModelState::ready);
         router.close();
     }
 }

@@ -517,38 +517,11 @@ Json responses_to_chat_body(const Json& body) {
                     continue;
                 }
                 const auto out_it = item.find("output");
-                bool has_images = false;
-                if (out_it != item.end() && out_it->is_array()) {
-                    for (const Json& sub : *out_it) {
-                        if (sub.is_string()) continue;
-                        if (!sub.is_object()) {
-                            throw BadRequest("function_call_output part must be a string or an object",
-                                             "input");
-                        }
-                        const std::string* sub_type = str_at(sub, "type");
-                        if (sub_type && (*sub_type == "input_image" || *sub_type == "image_url" ||
-                                         *sub_type == "image")) {
-                            has_images = true;
-                        } else if (!sub_type || (*sub_type != "input_text" &&
-                                                *sub_type != "output_text" && *sub_type != "text")) {
-                            throw BadRequest(
-                                "unsupported function_call_output part type: " +
-                                    (sub_type ? *sub_type : std::string("<missing>")),
-                                "input");
-                        }
-                    }
-                }
-                if (has_images) {
-                    messages.push_back(Json{{"role", "tool"},
-                                            {"tool_call_id", *call_id},
-                                            {"content", convert_responses_content(*out_it)}});
-                } else {
-                    const std::string text = out_it == item.end() || out_it->is_null()
-                                                 ? std::string{}
-                                                 : flatten_text_blocks(*out_it, "input");
-                    messages.push_back(
-                        Json{{"role", "tool"}, {"tool_call_id", *call_id}, {"content", text}});
-                }
+                Json normalized = normalize_tool_content(
+                    out_it == item.end() ? Json(nullptr) : *out_it, "input", true);
+                messages.push_back(Json{{"role", "tool"},
+                                        {"tool_call_id", *call_id},
+                                        {"content", std::move(normalized)}});
             } else if (type && *type == "reasoning") {
                 std::string text = extract_responses_reasoning(item);
                 if (!text.empty()) pending_reasoning += text;

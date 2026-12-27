@@ -138,7 +138,7 @@ void ArgParser::section(std::string heading) {
 void ArgParser::add_option(std::string name, std::string metavar, std::string help, Target target,
                            std::vector<std::string> choices, bool required) {
     if (!std::holds_alternative<bool*>(target) && metavar.empty()) metavar = upper_metavar(name);
-    Arg arg;
+    Option arg;
     arg.name = std::move(name);
     arg.metavar = std::move(metavar);
     arg.help = std::move(help);
@@ -188,28 +188,30 @@ void ArgParser::alias(std::string alias, std::string name, std::optional<std::st
 }
 
 void ArgParser::exclusive(std::vector<std::string> names) {
-    groups_.push_back(Group{std::move(names)});
+    groups_.push_back(ExclusiveGroup{std::move(names)});
 }
 
 void ArgParser::positional_exclusive(std::vector<std::string> names) {
     for (std::string& n : names) positional_exclusive_.push_back(std::move(n));
 }
 
-const ArgParser::Arg* ArgParser::lookup(std::string_view name) const noexcept {
-    for (const Arg& a : args_) {
+const ArgParser::Option* ArgParser::lookup(std::string_view name) const noexcept {
+    for (const Option& a : args_) {
         if (a.name == name) return &a;
     }
     if (const Alias* al = find_alias(name)) {
-        for (const Arg& a : args_) {
+        for (const Option& a : args_) {
             if (a.name == al->canonical) return &a;
         }
     }
     return nullptr;
 }
 
-ArgParser::Arg* ArgParser::find(std::string_view name) noexcept { return find_named(args_, name); }
+ArgParser::Option* ArgParser::find(std::string_view name) noexcept { return find_named(args_, name); }
 
-const ArgParser::Arg* ArgParser::find(std::string_view name) const noexcept { return find_named(args_, name); }
+const ArgParser::Option* ArgParser::find(std::string_view name) const noexcept {
+    return find_named(args_, name);
+}
 
 const ArgParser::Alias* ArgParser::find_alias(std::string_view name) const noexcept {
     for (const Alias& a : aliases_) {
@@ -220,7 +222,7 @@ const ArgParser::Alias* ArgParser::find_alias(std::string_view name) const noexc
 
 ArgParser::ResolvedOption ArgParser::resolve_option(std::string_view token) noexcept {
     auto lookup_exact = [&](std::string_view name) noexcept -> ResolvedOption {
-        if (Arg* arg = find(name)) return {arg, std::nullopt, false};
+        if (Option* arg = find(name)) return {arg, std::nullopt, false};
         if (const Alias* al = find_alias(name)) {
             return {find(al->canonical), al->value, true};
         }
@@ -246,16 +248,16 @@ std::string ArgParser::suggest(std::string_view token) const {
             best = name;
         }
     };
-    for (const Arg& a : args_) {
+    for (const Option& a : args_) {
         if (a.name.starts_with(token) && token.size() > 2) return a.name;
     }
-    for (const Arg& a : args_) consider(a.name, true);
+    for (const Option& a : args_) consider(a.name, true);
     for (const Alias& a : aliases_) consider(a.name, a.name.starts_with("--"));
     for (const std::string_view builtin : {"--help", "--help-all"}) consider(std::string(builtin), true);
     return best;
 }
 
-void ArgParser::store(Arg& arg, const std::string& value) {
+void ArgParser::store(Option& arg, const std::string& value) {
     std::visit(
         [&](auto* ptr) {
             using Ptr = std::decay_t<decltype(ptr)>;
@@ -290,11 +292,11 @@ void ArgParser::store(Arg& arg, const std::string& value) {
         arg.target);
 }
 
-void ArgParser::check_groups(const Arg& arg) const {
-    for (const Group& g : groups_) {
+void ArgParser::check_groups(const Option& arg) const {
+    for (const ExclusiveGroup& g : exclusive_groups()) {
         if (std::find(g.names.begin(), g.names.end(), arg.name) == g.names.end()) continue;
         for (const std::string& other : g.names) {
-            const Arg* o = lookup(other);
+            const Option* o = lookup(other);
             if (other != arg.name && o && o->given) {
                 throw ArgError("argument " + arg.name + ": not allowed with argument " + other);
             }
@@ -336,7 +338,7 @@ void ArgParser::parse_or_throw(int argc, char** argv) {
             token.resize(eq);
         }
         ResolvedOption resolved = resolve_option(token);
-        Arg* arg = resolved.arg;
+        Option* arg = resolved.arg;
         std::optional<std::string> forced = std::move(resolved.forced);
         const bool aliased = resolved.aliased;
         if (!arg) {
@@ -355,7 +357,7 @@ void ArgParser::parse_or_throw(int argc, char** argv) {
             if (bool* p = std::get<bool*>(arg->target)) *p = true;
         } else if (inline_value.has_value()) {
             store(*arg, *inline_value);
-        } else if (arg->bare.has_value() && !aliased) {
+        } else if (arg->is_toggle() && !aliased) {
             auto count_remaining_positionals = [&](int start_idx) -> std::size_t {
                 std::size_t rem = 0;
                 bool tail_pos = false;
@@ -378,7 +380,7 @@ void ArgParser::parse_or_throw(int argc, char** argv) {
                     if (!next.arg || next.forced.has_value() || has_inline || is_flag(*next.arg)) {
                         continue;
                     }
-                    if (next.arg->bare.has_value() && !next.aliased) {
+                    if (next.arg->is_toggle() && !next.aliased) {
                         if (j + 1 < argc && next.arg->accepts && next.arg->accepts(argv[j + 1])) {
                             ++j;
                         }
@@ -389,8 +391,9 @@ void ArgParser::parse_or_throw(int argc, char** argv) {
                 return rem;
             };
             auto has_positional_exclusive = [&]() -> bool {
-                if (positional_exclusive_.empty()) return false;
-                for (const std::string& name : positional_exclusive_) {
+                const auto pos_excl = positional_exclusives();
+                if (pos_excl.empty()) return false;
+                for (const std::string& name : pos_excl) {
                     if (given(name)) return true;
                 }
                 for (int j = i + 1; j < argc; ++j) {
@@ -403,8 +406,8 @@ void ArgParser::parse_or_throw(int argc, char** argv) {
                     }
                     const ResolvedOption next = resolve_option(t);
                     if (!next.arg) continue;
-                    if (std::find(positional_exclusive_.begin(), positional_exclusive_.end(),
-                                  next.arg->name) != positional_exclusive_.end()) {
+                    if (std::find(pos_excl.begin(), pos_excl.end(), next.arg->name) !=
+                        pos_excl.end()) {
                         return true;
                     }
                 }
@@ -445,7 +448,7 @@ void ArgParser::finish(const std::vector<std::string>& unrecognized) const {
         }
     }
     std::string missing;
-    for (const Arg& a : args_) {
+    for (const Option& a : args_) {
         if (a.required && !a.given) {
             if (!missing.empty()) missing += ", ";
             missing += a.name;
@@ -481,7 +484,7 @@ void ArgParser::parse(int argc, char** argv) {
 }
 
 bool ArgParser::given(std::string_view name) const noexcept {
-    const Arg* a = lookup(name);
+    const Option* a = lookup(name);
     return a != nullptr && a->given;
 }
 
@@ -493,18 +496,18 @@ std::string ArgParser::canonical_name(std::string_view name) const {
 }
 
 bool ArgParser::is_flag_option(std::string_view name) const noexcept {
-    const Arg* a = find(name);
+    const Option* a = find(name);
     return a != nullptr && is_flag(*a);
 }
 
 bool ArgParser::is_repeatable_option(std::string_view name) const noexcept {
-    const Arg* a = find(name);
-    return a != nullptr && std::holds_alternative<std::vector<std::string>*>(a->target);
+    const Option* a = find(name);
+    return a != nullptr && a->value_kind() == ValueKind::string_list;
 }
 
 std::vector<std::string> ArgParser::conflicts_with(std::string_view name) const {
     std::vector<std::string> out;
-    for (const Group& g : groups_) {
+    for (const ExclusiveGroup& g : exclusive_groups()) {
         if (std::find(g.names.begin(), g.names.end(), name) == g.names.end()) continue;
         for (const std::string& other : g.names) {
             if (other != name && std::find(out.begin(), out.end(), other) == out.end()) {
@@ -517,19 +520,19 @@ std::vector<std::string> ArgParser::conflicts_with(std::string_view name) const 
 
 std::string ArgParser::usage() const {
     std::string out = "usage: " + prog_;
-    for (const Positional& p : positionals_) {
+    for (const Positional& p : positionals()) {
         out += p.required ? (" " + p.metavar) : (" [" + p.metavar + "]");
     }
-    if (!args_.empty()) out += " [options]";
+    if (!options().empty()) out += " [options]";
     out += '\n';
     return out;
 }
 
 std::string ArgParser::help(bool all) const {
     std::string out = usage() + "\n" + description_ + "\n";
-    if (!positionals_.empty()) {
+    if (!positionals().empty()) {
         out += "\npositional arguments:\n";
-        for (const Positional& p : positionals_) {
+        for (const Positional& p : positionals()) {
             out += format_help_row(p.metavar, p.help);
         }
     }
@@ -545,7 +548,7 @@ std::string ArgParser::help(bool all) const {
             pending_heading = sections_[next_sec].second;
             ++next_sec;
         }
-        const Arg& a = args_[i];
+        const Option& a = args_[i];
         if (a.advanced && !all) {
             ++hidden;
             continue;
@@ -563,8 +566,8 @@ std::string ArgParser::help(bool all) const {
         }
         if (!left.empty()) left += ", ";
         left += is_flag(a) ? a.name
-                           : a.bare.has_value() ? a.name + " [" + a.metavar + "]"
-                                                : a.name + " " + a.metavar;
+                           : a.is_toggle() ? a.name + " [" + a.metavar + "]"
+                                           : a.name + " " + a.metavar;
         for (const Alias& al : aliases_) {
             if (al.canonical == a.name && al.value.has_value()) {
                 left += ", ";
@@ -575,7 +578,7 @@ std::string ArgParser::help(bool all) const {
         const std::vector<std::string> conflicts = conflicts_with(a.name);
         std::vector<std::string> missing_conflicts;
         for (const std::string& c : conflicts) {
-            const Arg* other = lookup(c);
+            const Option* other = lookup(c);
             if (!all && other != nullptr && other->advanced) continue;
             if (help_text.find("mutually exclusive with " + c) == std::string::npos) {
                 missing_conflicts.push_back(c);
@@ -1223,6 +1226,121 @@ void add_flags(ArgParser& ap, DoctorFlags& f) {
 
 void check_flags(const DoctorFlags& f) {
     if (f.device < 0) throw std::invalid_argument("--device must be >= 0");
+}
+
+void add_flags(ArgParser& ap, PplFlags& f) {
+    add_engine_flags(ap, f.engine);
+    ap.section("ppl options");
+    ap.option("--corpus", "FILE", "JSON corpus ([{domain, text|token_ids}]) or plain text file",
+              &f.corpus_path);
+    ap.alias("--file", "--corpus");
+    ap.option("--out", "PATH", "write per-domain and per-document JSON metrics to PATH",
+              &f.out_path);
+    ap.alias("--json", "--out");
+    ap.option("--window", "N", "sliding-window context length (default: model --ctx)", &f.window);
+    ap.option("--stride", "N", "sliding-window stride for sequences > window (default: window/2)",
+              &f.stride);
+    ap.option("--max-tokens", "N", "cap total scored tokens across the corpus (0 = unlimited)",
+              &f.max_tokens);
+    ap.option("--prefill-eval", "S",
+              "prefill-path NLL mode: prefill prefixes ending at eval_start + i*S (0 = off)",
+              &f.prefill_eval_stride);
+    ap.option("--prefill-tail", "N",
+              "prefill-conditioned decode mode: prefill prefix then score last N tokens (0 = off)",
+              &f.prefill_tail_tokens);
+    ap.exclusive({"--prefill-eval", "--prefill-tail"});
+    ap.option("--domains", "SUBSTR", "comma-separated domain substring filter", &f.domains_filter);
+    ap.flag("--add-bos", "prepend model BOS token to text documents when missing", &f.add_bos);
+    ap.flag("--special", "parse special/added tokens when encoding text documents",
+            &f.allow_special);
+}
+
+void check_flags(const PplFlags& f, const Options& opt, bool gpu_plan) {
+    if (opt.model_path.empty() || (!gpu_plan && f.corpus_path.empty())) {
+        throw std::invalid_argument("MODEL and --corpus FILE are required");
+    }
+    if (f.window < 0 || f.stride < 0 || f.max_tokens < 0) {
+        throw std::invalid_argument("--window, --stride, and --max-tokens must be >= 0");
+    }
+    if (f.prefill_eval_stride < 0 || f.prefill_tail_tokens < 0 ||
+        (f.prefill_eval_stride > 0 && f.prefill_tail_tokens > 0)) {
+        throw std::invalid_argument("invalid --prefill-eval / --prefill-tail options");
+    }
+}
+
+void add_flags(ArgParser& ap, SuffixBuildFlags& f) {
+    ap.positional("MODEL", "model directory or GGUF path (for tokenizer)", &f.model, true);
+    ap.option("--out", "PATH", "output suffix corpus binary path", &f.out_path, {}, true);
+    ap.alias("-o", "--out");
+    ap.option("--from", "SOURCE", "agent history: opencode, claude or auto (repeatable)",
+              &f.sources);
+    ap.option("--since", "DURATION", "only history newer than this, e.g. 90d, 12h, 2w (default 90d)",
+              &f.since);
+    ap.option("--input", "PATH", "source file or directory to index (repeatable)", &f.inputs);
+    ap.flag("--include-tools", "include tool calls and their inputs (default)", nullptr);
+    ap.flag("--no-tools", "drop tool calls", &f.no_tools);
+    ap.exclusive({"--include-tools", "--no-tools"});
+    ap.flag("--include-thinking", "include reasoning / thinking blocks", &f.thinking);
+    ap.option("--max-tokens", "N", "corpus token budget, e.g. 16M, 500k (default 16M)",
+              &f.max_tokens);
+    ap.flag("--stats", "print per-source counts, redactions and top tools", &f.stats);
+}
+
+void check_flags(const SuffixBuildFlags& f) {
+    for (const std::string& s : f.sources) {
+        if (s != "opencode" && s != "claude" && s != "auto") {
+            throw std::invalid_argument("--from: unknown source '" + s +
+                                        "' (opencode, claude, auto)");
+        }
+    }
+}
+
+void add_flags(ArgParser& ap, PlanFlags& f) {
+    add_engine_flags(ap, f.engine);
+    ap.section("plan options");
+    ap.flag("--json", "emit machine-readable JSON memory plan", &f.as_json);
+}
+
+namespace {
+
+template <class FlagsT>
+CommandSchema make_command_schema(CommandId id, std::string_view name, std::string_view desc) {
+    auto storage = std::make_unique<CommandSchema::FlagsStorage>(std::in_place_type<FlagsT>);
+    ArgParser ap("seppia " + std::string(name), std::string(desc));
+    add_flags(ap, std::get<FlagsT>(*storage));
+    return CommandSchema{id, name, desc, std::move(storage), std::move(ap)};
+}
+
+}  // namespace
+
+std::vector<CommandSchema> all_command_schemas() {
+    std::vector<CommandSchema> out;
+    out.reserve(k_command_count);
+    out.push_back(make_command_schema<ServeFlags>(
+        CommandId::serve, "serve",
+        "OpenAI-compatible HTTP/SSE server and offline seppia chat UI."));
+    out.push_back(make_command_schema<BenchFlags>(
+        CommandId::bench, "bench",
+        "End-to-end llm-serving-bench v3.3 and throughput benchmark."));
+    out.push_back(make_command_schema<PplFlags>(
+        CommandId::ppl, "ppl",
+        "Compute exact teacher-forced cross-entropy NLL and perplexity via LogitsSession."));
+    out.push_back(make_command_schema<ValidateFlags>(
+        CommandId::validate, "validate",
+        "Verify logits, greedy generation, and speculative invariance."));
+    out.push_back(make_command_schema<WarmupFlags>(
+        CommandId::warmup, "warmup",
+        "Park an agent prompt prefix in the NVMe KV cache for instant TTFT."));
+    out.push_back(make_command_schema<SuffixBuildFlags>(
+        CommandId::suffix_build, "suffix-build",
+        "Build read-only mmap Tier-2 suffix corpus cache (.bin)"));
+    out.push_back(make_command_schema<DoctorFlags>(
+        CommandId::doctor, "doctor",
+        "Check build metadata, GPU, model sidecars, KV disk cache, and suffix corpora."));
+    out.push_back(make_command_schema<PlanFlags>(
+        CommandId::plan, "plan",
+        "Dry-run GPU/RAM/NVMe memory planner (reads checkpoint headers only)."));
+    return out;
 }
 
 }

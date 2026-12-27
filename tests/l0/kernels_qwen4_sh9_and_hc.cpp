@@ -1,5 +1,5 @@
 #include "l0_q8.h"
-#include "l0_quant_helpers.h"
+#include "l0_harness.h"
 
 #include "core/convert.h"
 #include "core/os.h"
@@ -298,6 +298,17 @@ bool test_wide_hc_t9_to_63_and_multilayer_cache(const GpuContext& ctx, Rng& rng)
             SEPPIA_TEST_EQ(plan.supported, t >= 9);
             if (t >= 9) SEPPIA_TEST_EQ(plan.quant_mode, q4k::HcPrefillQuant::none);
         }
+
+        hc.down.format = weights::DenseFormat::q5_k;
+        hc.up.format = weights::DenseFormat::q5_k;
+        SEPPIA_TEST_CHECK(
+            !q4::plan_hc_prefill(hc, true, 197, k_hidden, k_hc, k_lr, f89, p89, 45).supported);
+        SEPPIA_TEST_CHECK(
+            !q4::plan_hc_prefill(hc, true, 197, k_hidden, k_hc, k_lr, f89, p89, 128).supported);
+        SEPPIA_TEST_CHECK(
+            q4::plan_hc_prefill(hc, true, 197, k_hidden, k_hc, k_lr, f89, p89, 197).supported);
+        SEPPIA_TEST_CHECK(
+            q4::plan_hc_prefill(hc, true, 512, k_hidden, k_hc, k_lr, f89, p89, 256).supported);
     }
 
     const std::vector<float> nw = rand_uniform_vec(rng, sz(k_hc_dim), 0.8, 1.2);
@@ -734,7 +745,7 @@ bool test_exl3_drafter_none_prefill_and_hc_head_parity(const GpuContext& ctx, bo
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     bool fast = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--fast") == 0) fast = true;

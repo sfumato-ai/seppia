@@ -4,7 +4,7 @@
 #include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/gguf.h"
-#include "core/parse.h"
+#include "core/json.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "text/chat.h"

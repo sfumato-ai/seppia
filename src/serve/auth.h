@@ -168,16 +168,6 @@ inline bool is_same_origin_or_absent(std::string_view origin_hdr,
     return origin_host == req_host && origin_port == req_port;
 }
 
-inline bool public_route_needs_key(std::string_view path) noexcept {
-    return path.starts_with("/v1/") || path == "/models" || path.starts_with("/models/") ||
-           path == "/metrics";
-}
-
-inline bool is_admin_route(std::string_view path) noexcept {
-    return path == "/admin" || path.starts_with("/admin/") || path == "/metrics" ||
-           path == "/sleep" || path == "/wake";
-}
-
 inline bool has_forbidden_query_key(std::string_view query) noexcept {
     std::size_t pos = 0;
     while (pos < query.size()) {

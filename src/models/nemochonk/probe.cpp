@@ -4,7 +4,8 @@
 #include "core/checked.h"
 #include "core/checkpoint.h"
 #include "core/os.h"
-#include "core/parse.h"
+#include "core/json.h"
+#include "kernels/dense/dense.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/exl3_host.h"
 #include "models/common/footprint.h"
@@ -405,6 +406,8 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         fp.drafter.max_neural_slots = mtp_plan.max_neural_slots;
         fp.drafter.neural_slot_bytes = mtp_plan.extra_slot_bytes;
     }
+    fp.decode_scratch_bytes =
+        vram::sat_add(fp.decode_scratch_bytes, kernels::dense::q8_workspace_bytes());
     const std::size_t prefill_taps_bytes =
         (has_mtp && cfg.hidden > 0)
             ? static_cast<std::size_t>(std::clamp(in.profile.prefill_chunk_tokens, 64, 512)) *

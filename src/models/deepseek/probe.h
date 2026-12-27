@@ -99,6 +99,23 @@ constexpr DecoderSuffixBounds compute_decoder_suffix_bounds(int total_tokens, in
     return b;
 }
 
+struct WorkingSetEstimate {
+    std::size_t scratch_bytes = 0;
+    std::size_t mask_bytes = 0;
+    std::size_t engram_stage_bytes = 0;
+    std::size_t prefill_io_bytes = 0;
+    std::size_t q8_workspace_bytes = 0;
+    std::size_t state_misc_bytes = 0;
+    std::size_t expert_vmm_slack_bytes = 0;
+    std::size_t total_vram_bytes = 0;
+};
+
+WorkingSetEstimate estimate_working_set_bytes(const ModelConfig& cfg, const Schedule& sched,
+                                              int chunk_tokens, int probe_ctx_tokens,
+                                              bool has_fp8, std::size_t offloaded_vmm_planes = 0,
+                                              std::size_t vmm_granularity_bytes = std::size_t{2}
+                                                                                  << 20) noexcept;
+
 kv::Format validate_runtime_contract(kv::Format kv_fmt, const edit::Plan& edit_plan);
 
 const Family& family() noexcept;

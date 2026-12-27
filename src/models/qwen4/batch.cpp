@@ -25,6 +25,14 @@ StepHeadKind head_kind_from_sampler(const SamplerGraphKey& sk) noexcept {
     return StepHeadKind::dense_logits;
 }
 
+struct SparseQsaWarmupScope {
+    bool& flag;
+    explicit SparseQsaWarmupScope(bool& target) noexcept : flag(target) { flag = true; }
+    ~SparseQsaWarmupScope() noexcept { flag = false; }
+    SparseQsaWarmupScope(const SparseQsaWarmupScope&) = delete;
+    SparseQsaWarmupScope& operator=(const SparseQsaWarmupScope&) = delete;
+};
+
 }  // namespace
 
 void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
@@ -35,13 +43,15 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                       kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
     const bool taps = drafter_ && drafter_->has_taps();
     const auto spec = batch_spec();
-    const bool trees = fast && spec.supports_batch_trees;
+    const bool trees =
+        fast && spec.supports_batch_trees && drafter_ && drafter_->supports_tree_mode();
     const Stream stream = stream_.get();
     step_graphs_.prepare(vram_floor_bytes, [&] {
+        const bool warm_sparse_qsa = wants_sparse_qsa(state_->max_ctx);
         for (int slots : slot_buckets) {
             if (slots < 1 || slots > state_->max_slots) continue;
-            prepare_decode(*this, slots, fast, taps);
-            if (slots == 1 && state_->max_slots > 1) prepare_decode(*this, 1, fast, taps, 1);
+            prepare_decode(*this, slots, fast, taps, 0, true);
+            if (slots == 1 && state_->max_slots > 1) prepare_decode(*this, 1, fast, taps, 1, true);
             for (int rows : verify_row_buckets) {
                 if (rows <= slots || rows > slots * k_max_decode_m ||
                     pick_step_row_bucket(rows, effective_vram_bytes()) > state_->batch_logits_rows) {
@@ -49,15 +59,25 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                 }
                 const bool tree = trees && slots >= 2 && slots <= kernels::k_max_batch_tree_slots &&
                                   rows >= slots * 4;
-                prepare_verify(*this, slots, rows, fast, taps, tree);
+                prepare_verify(*this, slots, rows, fast, taps, tree, true);
+            }
+            if (slots == 1 && warm_sparse_qsa && !state_->kv_resident.is_active()) {
+                SparseQsaWarmupScope sparse_scope(force_sparse_qsa_warmup_);
+                if (state_->max_slots > 1) prepare_decode(*this, 1, fast, taps, 1, true);
+                for (int rows : verify_row_buckets) {
+                    if (rows <= 1 || rows > k_max_decode_m ||
+                        pick_step_row_bucket(rows, effective_vram_bytes()) >
+                            state_->batch_logits_rows) {
+                        continue;
+                    }
+                    prepare_verify(*this, 1, rows, fast, taps, false, true);
+                }
             }
         }
         if (!state_->has_ple || weights_->ple_uva.active()) {
-            for (int rows : k_step_row_buckets) {
-                if (rows > k_short_prefill_tokens || rows > state_->batch_logits_rows ||
-                    rows >= state_->max_ctx) break;
+            const auto warm_short_prefill = [&](int rows) {
                 const int pages = math::ceil_div(rows + 1, spec.page_tokens);
-                if (pages > spec.mapped_kv_pages) break;
+                if (pages > spec.mapped_kv_pages) return;
                 prepare_solo(*this, rows + 1, [&](std::span<const int32_t> tokens) {
                     std::vector<int32_t> ids(pages);
                     std::iota(ids.begin(), ids.end(), 0);
@@ -69,26 +89,44 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                                        .slot_id = 0,
                                        .page_ids = ids,
                                        .total_seq_tokens = rows + 1,
-                                       .wants_logits = true}, drafter_);
+                                       .wants_logits = true},
+                                      drafter_);
                         sync_pending_draft_prompt();
                     }
                     if (drafter_) drafter_->reset_slot(0, stream);
                 });
+            };
+            for (int rows : k_step_row_buckets) {
+                if (rows > k_short_prefill_tokens || rows > state_->batch_logits_rows ||
+                    rows >= state_->max_ctx) {
+                    break;
+                }
+                warm_short_prefill(rows);
+            }
+            if (warm_sparse_qsa && !state_->kv_resident.is_active() &&
+                state_->batch_logits_rows >= 1 && state_->max_ctx > 1) {
+                SparseQsaWarmupScope sparse_scope(force_sparse_qsa_warmup_);
+                warm_short_prefill(1);
             }
         }
         if (state_->kv_resident.is_active()) return;
-        const bool warm_sparse_qsa = wants_sparse_qsa(state_->max_ctx);
+        const int ple_stage_cap =
+            (state_->has_ple && !weights_->ple_uva.active() && state_->ple_max_stage_tokens > 0)
+                ? state_->ple_max_stage_tokens
+                : k_max_step_rows;
         const int solo_cap =
             verify_row_buckets.empty()
-                ? std::min({state_->batch_logits_rows, state_->max_ctx, 1})
-                : std::min({state_->batch_logits_rows, state_->gdn_stash_max_rows, state_->max_ctx,
-                            *std::ranges::max_element(verify_row_buckets)});
-        const auto solo = [&](int rows, StepKind mode, StepHeadKind head, bool sparse_qsa) {
+                ? std::min({state_->batch_logits_rows, state_->max_ctx, ple_stage_cap, 1})
+                : std::min({state_->gdn_stash_max_rows, state_->max_ctx, ple_stage_cap,
+                            k_max_step_rows});
+        const auto solo = [&](int rows, StepKind mode, StepHeadKind head, bool sparse_qsa,
+                              int ple_slot = 0) {
             if (rows > solo_cap) return;
             const bool overlap_ctx =
                 mode != StepKind::linear_decode && can_overlap_draft_ctx_proj(rows);
             const StepGraphKey key{static_cast<uint8_t>(rows), head, mode,
-                                   current_step_flags(true, sparse_qsa, overlap_ctx), 1};
+                                   current_step_flags(true, sparse_qsa, overlap_ctx), 1,
+                                   static_cast<uint8_t>(ple_slot)};
             const bool stash = key.uses_solo_stash(state_->kv_fmt, state_->num_full);
             if (stash && !state_->has_solo_stash(rows)) return;
             prepare_solo(*this, rows, [&](std::span<const int32_t> tokens) {
@@ -115,38 +153,63 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                                                stream));
                 }
                 stage_embed_if_host(tokens);
-                stage_ple_slot0_for_step(tokens);
+                if (state_->has_ple && !weights_->ple_uva.active()) {
+                    state_->ple_prefetch.drain();
+                    stage_ple_from_slot(ple_slot, 0, tokens);
+                    state_->ple_ready_event[static_cast<std::size_t>(ple_slot)].wait(stream);
+                }
                 (void)run_step_graph(key, allow_staged_ple_graph());
             });
         };
-        if (fast && warm_sparse_qsa) {
-            for (StepHeadKind head : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
-                solo(1, StepKind::linear_decode, head, true);
+        if (warm_sparse_qsa) {
+            if (fast) {
+                for (StepHeadKind head : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
+                    solo(1, StepKind::linear_decode, head, true);
+                }
             }
+            solo(1, StepKind::linear_decode, StepHeadKind::dense_logits, true);
         }
-        if (!fast || !drafter_ || verify_row_buckets.empty()) return;
-        const auto warm_solo = [&](int rows, StepKind mode, StepHeadKind head) {
-            solo(rows, mode, head, wants_sparse_qsa(rows));
+        if (!drafter_ || verify_row_buckets.empty()) return;
+        const bool warm_ple_slot1 =
+            state_->has_ple && !weights_->ple_uva.active() && allow_staged_ple_graph();
+        const auto warm_solo = [&](int rows, StepKind mode, StepHeadKind head,
+                                   bool with_ple_slot1 = false) {
+            solo(rows, mode, head, wants_sparse_qsa(rows), 0);
+            if (with_ple_slot1) solo(rows, mode, head, wants_sparse_qsa(rows), 1);
             if (warm_sparse_qsa && !wants_sparse_qsa(rows)) {
-                solo(rows, mode, head, true);
+                solo(rows, mode, head, true, 0);
+                if (with_ple_slot1) solo(rows, mode, head, true, 1);
             }
         };
-        for (StepHeadKind head : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
-            if (drafter_->supports_tree_mode()) {
-                for (int rows : {k_evict_tree_m, k_max_decode_m}) {
-                    warm_solo(rows, StepKind::solo_drafter_mega, head);
-                    warm_solo(rows, StepKind::solo_verify_only, head);
+        if (fast) {
+            for (StepHeadKind head : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
+                if (drafter_->supports_tree_mode()) {
+                    for (int rows : {k_evict_tree_m, k_max_decode_m}) {
+                        warm_solo(rows, StepKind::solo_drafter_mega, head, warm_ple_slot1);
+                        warm_solo(rows, StepKind::solo_verify_only, head, warm_ple_slot1);
+                    }
+                } else {
+                    const int limit = std::min(drafter_->max_tokens() + 1, k_max_decode_m);
+                    for (int rows = 2; rows <= limit; ++rows) {
+                        warm_solo(rows, StepKind::solo_verify_only, head);
+                    }
                 }
-            } else {
-                const int limit = std::min(drafter_->max_tokens() + 1, k_max_decode_m);
-                for (int rows = 2; rows <= limit; ++rows) {
-                    warm_solo(rows, StepKind::solo_verify_only, head);
+                for (int rows : k_step_row_buckets) {
+                    if (rows > k_max_decode_m) {
+                        warm_solo(rows, StepKind::solo_verify_only, head);
+                    }
                 }
             }
-            for (int rows : k_step_row_buckets) {
-                if (rows > k_max_decode_m) {
-                    solo(rows, StepKind::solo_verify_only, head, wants_sparse_qsa(rows));
-                }
+        }
+        if (drafter_->supports_tree_mode()) {
+            for (int rows : {k_evict_tree_m, k_max_decode_m}) {
+                warm_solo(rows, StepKind::solo_verify_only, StepHeadKind::dense_logits,
+                          warm_ple_slot1);
+            }
+        } else {
+            const int limit = std::min(drafter_->max_tokens() + 1, k_max_decode_m);
+            for (int rows = 2; rows <= limit; ++rows) {
+                warm_solo(rows, StepKind::solo_verify_only, StepHeadKind::dense_logits);
             }
         }
     });
@@ -563,13 +626,6 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         req.record_taps && can_overlap_draft_ctx_proj(exec_rows);
     uint8_t step_flags = current_step_flags(true, sparse_qsa, overlap_ctx_proj);
     if (use_batch_tree) step_flags |= k_step_flag_batch_tree;
-    if (head_kind == StepHeadKind::dense_logits) {
-        if (sk.has_modifiers) step_flags |= k_step_flag_has_modifiers;
-        if (sk.has_bitmask && effective_req.bitmasks_host != nullptr &&
-            effective_req.bitmask_stride_words > 0) {
-            step_flags |= k_step_flag_has_bitmask;
-        }
-    }
     const StepGraphKey key{bucket_rows, head_kind, StepKind::batch_verify, step_flags,
                            static_cast<uint8_t>(capture_slots)};
     const bool allow_graph = effective_req.allow_graph && allow_staged_ple_graph();

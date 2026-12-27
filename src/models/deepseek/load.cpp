@@ -7,7 +7,7 @@
 #include "core/log.h"
 #include "core/math.h"
 #include "core/memory.h"
-#include "core/parse.h"
+#include "core/json.h"
 #include "core/perf.h"
 #include "core/uploader.h"
 #include "kernels/blas/blas.h"

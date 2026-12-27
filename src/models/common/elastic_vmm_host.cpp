@@ -96,6 +96,17 @@ std::size_t moe_plane_target_bytes(const MoePlaneSpec& plane, int slots) {
     return mapped_target_bytes(plane, count, plane.stride_bytes);
 }
 
+std::size_t moe_bytes_to_full_direct(std::span<const MoePlaneSpec> planes) {
+    std::size_t total = 0;
+    for (const auto& plane : planes) {
+        const std::size_t target = moe_plane_target_bytes(plane, plane.max_slots);
+        if (target > plane.mapped_bytes) {
+            total = vram::sat_add(total, target - plane.mapped_bytes);
+        }
+    }
+    return total;
+}
+
 std::vector<int> fit_cache_prefix(const gpu::Snapshot& snapshot, int device,
                                   std::span<const gpu::CacheLayer> layers,
                                   std::span<const MoePlaneSpec> planes) {
@@ -408,11 +419,23 @@ ElasticApplyResult apply_elastic_step(ElasticStepInput input,
         ops.take_pool ? ops.take_pool() : std::vector<cuda::VmmExtent>{};
     std::size_t pre_pool_size = pool_extents.size();
     bool pool_returned = false;
+    bool pools_trimmed = false;
 
     auto return_pool_once = [&](bool release_donated) {
         if (pool_returned) return;
         pool_returned = true;
-        if (ops.return_pool) ops.return_pool(pre_pool_size, release_donated);
+        const bool release_all =
+            release_donated &&
+            (input.release_to_driver ||
+             (input.shrink &&
+              out.plan.clamped_target_pages <= std::max(1, input.init_mapped_pages)));
+        if (ops.return_pool) {
+            ops.return_pool(release_all ? std::size_t{0} : pre_pool_size, release_donated);
+        }
+        if (release_all && !pools_trimmed && ops.trim_pools) {
+            ops.trim_pools();
+            pools_trimmed = true;
+        }
     };
 
     try {
@@ -424,8 +447,49 @@ ElasticApplyResult apply_elastic_step(ElasticStepInput input,
 
         refresh_and_plan();
         if (out.plan.is_noop) {
-            return_pool_once(false);
+            const bool full_shrink_release =
+                input.release_to_driver ||
+                (input.shrink &&
+                 out.plan.clamped_target_pages <= std::max(1, input.init_mapped_pages));
+            return_pool_once(full_shrink_release);
             return out;
+        }
+
+        const auto is_partial_full_restore = [&]() noexcept {
+            if (!input.shrink || input.layers.empty() || !out.plan.fit) return false;
+            if (!kv_planes.empty() &&
+                out.plan.clamped_target_pages > std::max(1, input.init_mapped_pages)) {
+                return false;
+            }
+            for (std::size_t i = 0; i < input.layers.size(); ++i) {
+                const int planned =
+                    i < out.plan.counts.size() ? out.plan.counts[i] : input.live[i];
+                if (planned < input.layers[i].max_slots) return true;
+            }
+            return false;
+        };
+
+        if (!input.is_initial_map && is_partial_full_restore()) {
+            bool retried = false;
+            if (ops.trim_pools) {
+                ops.trim_pools();
+                pools_trimmed = true;
+                retried = true;
+            }
+            if (!pool_extents.empty() && ops.drop_pool_indices) {
+                const auto unborrowed =
+                    collect_unborrowed_pool_indices(pool_extents.size(), out.plan.targets);
+                if (!unborrowed.empty()) {
+                    pool_extents = ops.drop_pool_indices(unborrowed);
+                    pre_pool_size = pool_extents.size();
+                    retried = true;
+                }
+            }
+            if (input.retry_vram_floor_bytes && ops.lower_floor) {
+                ops.lower_floor(*input.retry_vram_floor_bytes);
+                retried = true;
+            }
+            if (retried) refresh_and_plan();
         }
 
         if (!out.plan.fit && !pool_extents.empty() && ops.drop_pool_indices) {
@@ -453,20 +517,29 @@ ElasticApplyResult apply_elastic_step(ElasticStepInput input,
                 refresh_and_plan();
             }
             if (!out.plan.fit && !input.shrink) {
-                if (ops.reclaim_caches) {
-                    ops.reclaim_caches();
-                    out.caches_reclaimed = true;
+                bool retried_soft = false;
+                if (ops.trim_pools && !pools_trimmed) {
+                    ops.trim_pools();
+                    pools_trimmed = true;
+                    retried_soft = true;
                 }
                 if (!pool_extents.empty() && ops.drop_pool_indices) {
                     std::vector<std::size_t> all_idx(pool_extents.size());
                     std::iota(all_idx.begin(), all_idx.end(), std::size_t{0});
                     pool_extents = ops.drop_pool_indices(all_idx);
                     pre_pool_size = pool_extents.size();
+                    retried_soft = true;
                 }
                 if (input.retry_vram_floor_bytes && ops.lower_floor) {
                     ops.lower_floor(*input.retry_vram_floor_bytes);
+                    retried_soft = true;
                 }
-                refresh_and_plan();
+                if (retried_soft) refresh_and_plan();
+                if (!out.plan.fit && ops.reclaim_caches) {
+                    ops.reclaim_caches();
+                    out.caches_reclaimed = true;
+                    refresh_and_plan();
+                }
             }
             if (!out.plan.fit && input.is_wddm && ops.settle_wddm_retry) {
                 ops.settle_wddm_retry();
@@ -662,6 +735,7 @@ SpillStats summarize_spill_stats_host(const MoeCacheSnapshot& bank,
     if (bank.has_planes || bank.table_count > 0) {
         s.min_layer_live_slots = bank.live_slots;
         s.max_layer_slots = bank.max_slots;
+        s.direct_experts = bank.direct_experts;
     }
     if (s.is_active) {
         s.off_gpu_expert_bytes = bank.off_gpu_expert_bytes > 0 ? bank.off_gpu_expert_bytes

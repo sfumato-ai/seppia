@@ -1075,7 +1075,7 @@ void test_cli_flag_fixes_and_subcommands() {
         std::string expect_loop_note;
     };
     for (const ServeGuardCase& tc : {
-             ServeGuardCase{{"seppia", "model"}, 512, 32, def_note, def_loop_note},
+             ServeGuardCase{{"seppia", "model"}, 512, 0, def_note, def_loop_note},
              {{"seppia", "--thinking-loop-guard", "model"}, 512, 32, def_note, def_loop_note},
              {{"seppia", "model", "--thinking-answer-reserve", "512", "--thinking-loop-guard", "on"},
               512, 32, def_note, def_loop_note},
@@ -1086,13 +1086,13 @@ void test_cli_flag_fixes_and_subcommands() {
              {{"seppia", "model", "--thinking-loop-guard=64"}, 512, 64, def_note, def_loop_note},
              {{"seppia", "model", "--thinking-loop-guard", "128"}, 512, 128, def_note, def_loop_note},
              {{"seppia", "model", "--thinking-close-note", "Stop now."},
-              512, 32, "Stop now.", def_loop_note},
-             {{"seppia", "model", "--thinking-close-note="}, 512, 32, "", def_loop_note},
-             {{"seppia", "model", "--thinking-close-note", ""}, 512, 32, "", def_loop_note},
+              512, 0, "Stop now.", def_loop_note},
+             {{"seppia", "model", "--thinking-close-note="}, 512, 0, "", def_loop_note},
+             {{"seppia", "model", "--thinking-close-note", ""}, 512, 0, "", def_loop_note},
              {{"seppia", "model", "--thinking-loop-note", "Loop stop."},
-              512, 32, def_note, "Loop stop."},
-             {{"seppia", "model", "--thinking-loop-note="}, 512, 32, def_note, ""},
-             {{"seppia", "model", "--thinking-loop-note", ""}, 512, 32, def_note, ""},
+              512, 0, def_note, "Loop stop."},
+             {{"seppia", "model", "--thinking-loop-note="}, 512, 0, def_note, ""},
+             {{"seppia", "model", "--thinking-loop-note", ""}, 512, 0, def_note, ""},
          }) {
         const cli::ServeFlags f = parse_serve(tc.args);
         SEPPIA_TEST_EQ(f.engine.model, std::string("model"));
@@ -3171,6 +3171,124 @@ void test_kv_resident_cli_and_options() {
     }
 }
 
+void test_safetensors_drafter_diagnostics() {
+    test::TempDir tmp("seppia_issue637_safetensors_drafter");
+    const auto* family = models::find_family(models::ArchFamily::qwen4);
+    SEPPIA_TEST_CHECK(family && family->default_config);
+    const models::DetectedModel detected{.family = family->id, .config = family->default_config()};
+    const PlanHardware hw{{test_fixtures::make_gpu_by_vram(24)}, test_fixtures::make_host(), true,
+                          measure_fixture_drafter};
+
+    const auto write_dummy_safetensors = [](const std::filesystem::path& path) {
+        const std::array<float, 4> vals{1.0f, 2.0f, 3.0f, 4.0f};
+        const safetensors::WriteTensor tensor{
+            .name = "fc.weight",
+            .storage = weights::Storage::f32,
+            .shape = {2, 2},
+            .data = std::as_bytes(std::span<const float>(vals)),
+        };
+        const StringMap<std::string> meta{{"format", "pt"}};
+        safetensors::write_file(path, std::span<const safetensors::WriteTensor>(&tensor, 1), meta);
+    };
+
+    const auto model = tmp.child("Qwen4-35B-A3B.gguf");
+    {
+        test::GgufWriter w;
+        w.header(1, 1);
+        w.kv_str("general.architecture", "qwen4");
+        w.add_f32_tensor("output_norm.weight", {4}, std::vector<float>(4, 1.0f));
+        w.emit_tensors(32);
+        w.write_to(model);
+    }
+
+    auto make_base_opts = [&](const std::filesystem::path& drafter_path) {
+        Options opts{};
+        opts.model_path = model;
+        opts.max_batch_slots = 1;
+        opts.kv_grow = false;
+        opts.overrides.ctx = parse_ctx_limit("1024");
+        opts.drafter.weights_path = drafter_path;
+        return opts;
+    };
+
+    const auto expect_error_contains = [&](const Options& opts,
+                                           std::initializer_list<std::string_view> needles) {
+        bool threw = false;
+        try {
+            (void)plan_model_memory(opts, detected, hw);
+        } catch (const std::invalid_argument& e) {
+            threw = true;
+            const std::string_view msg = e.what();
+            for (const std::string_view needle : needles) {
+                if (msg.find(needle) == std::string_view::npos) {
+                    throw std::runtime_error("unexpected error '" + std::string(msg) +
+                                             "': missing '" + std::string(needle) + "'");
+                }
+            }
+        }
+        SEPPIA_TEST_CHECK(threw);
+    };
+
+    {
+        const auto valid_dir = tmp.child("valid_renamed");
+        std::filesystem::create_directories(valid_dir);
+        write_drafter_config(valid_dir, detected.config);
+        const auto renamed = valid_dir / "Qwen4-35B-A3B-Dflash2.safetensors";
+        write_dummy_safetensors(renamed);
+        SEPPIA_TEST_CHECK(dflash2::is_dflash2_checkpoint(renamed));
+        const auto resolved = dflash2::resolve_checkpoint_path(renamed);
+        SEPPIA_TEST_CHECK(resolved.has_value() && *resolved == valid_dir);
+        const checkpoint::Bundle bundle(*resolved);
+        SEPPIA_TEST_CHECK(bundle.find("fc.weight") != nullptr);
+        for (const auto mode : {draft::Kind::hybrid, draft::Kind::dflash2}) {
+            Options opts = make_base_opts(renamed);
+            opts.overrides.drafter = mode;
+            const auto planned = plan_model_memory(opts, detected, hw);
+            SEPPIA_TEST_CHECK(planned.plan.is_feasible && planned.has_dflash2_path &&
+                              planned.has_drafter());
+        }
+    }
+
+    {
+        const auto missing_dir = tmp.child("missing_config");
+        std::filesystem::create_directories(missing_dir);
+        const auto standalone = missing_dir / "Qwen4-35B-A3B-Dflash2.safetensors";
+        const auto upper = missing_dir / "Qwen4-35B-A3B-Dflash2.SAFETENSORS";
+        write_dummy_safetensors(standalone);
+        write_dummy_safetensors(upper);
+        SEPPIA_TEST_CHECK(!dflash2::is_dflash2_checkpoint(standalone));
+        SEPPIA_TEST_CHECK(!dflash2::resolve_checkpoint_path(standalone).has_value());
+        for (const std::optional<draft::Kind> mode :
+             {std::optional<draft::Kind>{draft::Kind::hybrid},
+              std::optional<draft::Kind>{draft::Kind::dflash2}, std::optional<draft::Kind>{}}) {
+            Options opts = make_base_opts(standalone);
+            opts.overrides.drafter = mode;
+            expect_error_contains(opts, {"sibling config.json", ".gguf"});
+        }
+        Options upper_opts = make_base_opts(upper);
+        upper_opts.overrides.drafter = draft::Kind::hybrid;
+        expect_error_contains(upper_opts, {"sibling config.json", ".gguf"});
+    }
+
+    {
+        const auto non_dflash_dir = tmp.child("non_dflash_config");
+        std::filesystem::create_directories(non_dflash_dir);
+        test::write_text_file(
+            non_dflash_dir / "config.json",
+            R"({"architectures":["Qwen4MoeForCausalLM"],"hidden_size":2048})");
+        const auto st = non_dflash_dir / "Qwen4-35B-A3B-Dflash2.safetensors";
+        write_dummy_safetensors(st);
+        SEPPIA_TEST_CHECK(!dflash2::is_dflash2_checkpoint(st));
+        for (const std::optional<draft::Kind> mode :
+             {std::optional<draft::Kind>{draft::Kind::hybrid},
+              std::optional<draft::Kind>{draft::Kind::dflash2}, std::optional<draft::Kind>{}}) {
+            Options opts = make_base_opts(st);
+            opts.overrides.drafter = mode;
+            expect_error_contains(opts, {"not a DFlash2 config", "config.json", ".gguf"});
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3206,5 +3324,6 @@ int main() {
         test_runtime_vram_floor();
         test_build_runtime_config_ple_io_propagation();
         test_kv_resident_cli_and_options();
+        test_safetensors_drafter_diagnostics();
     });
 }

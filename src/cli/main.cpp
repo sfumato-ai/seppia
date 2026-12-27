@@ -26,6 +26,7 @@ constexpr std::array<std::pair<std::string_view, Command>, 8> k_commands{{
 }
 
 int main(int argc, char** argv) {
+    seppia::os::configure_allocator();
     (void)seppia::os::enable_utf8_output();
     const std::string_view cmd = argc > 1 ? std::string_view(argv[1]) : std::string_view{};
     for (const auto& [name, run] : k_commands) {
@@ -34,6 +35,17 @@ int main(int argc, char** argv) {
     if (cmd == "--version" || cmd == "-V" || cmd == "version") {
         std::printf("seppia v%s\n", std::string(seppia::cli::k_version).c_str());
         return 0;
+    }
+
+    if (cmd == "help" && argc > 2) {
+        const std::string_view topic(argv[2]);
+        for (const seppia::cli::CommandSchema& sc : seppia::cli::all_command_schemas()) {
+            if (sc.name == topic) {
+                const std::string txt = sc.parser.help(false);
+                std::fwrite(txt.data(), 1, txt.size(), stdout);
+                return 0;
+            }
+        }
     }
 
     const bool is_help = cmd.empty() || cmd == "-h" || cmd == "--help" || cmd == "help";

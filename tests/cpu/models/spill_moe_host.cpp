@@ -1165,6 +1165,40 @@ void test_spill_decode_verify_wave_chunking() {
     }
 }
 
+void test_spill_prefill_crossover_boundary() {
+    using seppia::models::compute_crossover_tokens;
+    using seppia::models::CrossoverInput;
+    using seppia::models::should_stage_spill_prefill;
+
+    const std::size_t slab_2048_512 = static_cast<std::size_t>(3) * 2048u * 512u * 17u / 32u;
+    CrossoverInput saturated{};
+    saturated.dram_gbps = 120.0;
+    saturated.pcie_h2d_gbps = 24.0;
+    saturated.hbm_gbps = 1008.0;
+    saturated.cpu_gflops = 4000.0;
+    saturated.experts = 512;
+    saturated.top_k = 8;
+    saturated.hidden = 2048;
+    saturated.expert_slab_bytes = slab_2048_512;
+    const int max_crossover = compute_crossover_tokens(saturated);
+    SEPPIA_TEST_EQ(max_crossover, 2048);
+
+    SEPPIA_TEST_CHECK(should_stage_spill_prefill(2048, max_crossover));
+    SEPPIA_TEST_CHECK(should_stage_spill_prefill(2049, max_crossover));
+    SEPPIA_TEST_CHECK(!should_stage_spill_prefill(2047, max_crossover));
+    SEPPIA_TEST_CHECK(!should_stage_spill_prefill(16, max_crossover));
+
+    for (const int crossover : {32, 64, 256, 512, 2048}) {
+        SEPPIA_TEST_CHECK(!should_stage_spill_prefill(0, crossover));
+        SEPPIA_TEST_CHECK(!should_stage_spill_prefill(-1, crossover));
+        SEPPIA_TEST_CHECK(!should_stage_spill_prefill(crossover - 1, crossover));
+        SEPPIA_TEST_CHECK(should_stage_spill_prefill(crossover, crossover));
+        SEPPIA_TEST_CHECK(should_stage_spill_prefill(crossover + 1, crossover));
+    }
+    SEPPIA_TEST_CHECK(!should_stage_spill_prefill(0, 0));
+    SEPPIA_TEST_CHECK(should_stage_spill_prefill(1, 0));
+}
+
 }  // namespace
 
 int main() {
@@ -1179,5 +1213,6 @@ int main() {
         test_prefill_span_plan_and_contiguous_runs();
         test_spilled_prefill_pcie_ladder_and_span_borrow_table();
         test_spill_decode_verify_wave_chunking();
+        test_spill_prefill_crossover_boundary();
     });
 }

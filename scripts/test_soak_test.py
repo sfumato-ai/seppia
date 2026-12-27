@@ -87,6 +87,8 @@ class _FakeSoakServer:
         restore_via_metrics_only: bool = False,
         enable_admin_listener: bool = False,
         admin_api_key: str = "",
+        sleep_unsupported: bool = False,
+        vram_used_bytes: int | None = None,
         log_path: Path | None = None,
     ) -> None:
         self.max_ctx = max_ctx
@@ -102,6 +104,8 @@ class _FakeSoakServer:
         self.restore_via_metrics_only = restore_via_metrics_only
         self.enable_admin_listener = enable_admin_listener
         self.admin_api_key = admin_api_key
+        self.sleep_unsupported = sleep_unsupported
+        self.vram_used_bytes = vram_used_bytes
         self._lock = threading.Lock()
         self.chat_calls = 0
         self.stream_aborts = 0
@@ -187,6 +191,8 @@ class _FakeSoakServer:
                             "fallback_notes": [],
                         },
                     }
+                    if parent.vram_used_bytes is not None:
+                        payload["gpu"] = {"vram_used_bytes": parent.vram_used_bytes}
                     if parent.enable_tiering:
                         payload["parking"] = {
                             "host": {
@@ -366,6 +372,9 @@ class _FakeSoakServer:
                         self._send_json(200, {"status": "ok", "model": req.get("model", "all"), "tier": tier})
                         return
                     if self.path == "/admin/models/sleep":
+                        if parent.sleep_unsupported:
+                            self._send_json(400, {"error": {"message": "model runtime does not support RAM parking"}})
+                            return
                         self._send_json(200, {"status": "ok", "model": req.get("model", "mock-qwen4"), "state": "sleeping"})
                         return
                     if self.path == "/admin/models/wake":
@@ -1092,6 +1101,34 @@ class SoakTestSuite(unittest.TestCase):
                 self.assertEqual(rep_tmp["disk_tmp_files_remaining"], 1)
                 self.assertTrue(any("disk_tmp_files_remaining" in f for f in rep_tmp["failures"]))
 
+            with _FakeSoakServer(
+                enable_kv_grow=True,
+                enable_tiering=True,
+                enable_admin_listener=True,
+                sleep_unsupported=True,
+            ) as srv_nosleep:
+                rep_ns = soak_test.run_soak(
+                    srv_nosleep.url,
+                    server_pid=1,
+                    log_path=None,
+                    max_cycles=2,
+                    concurrency=2,
+                    cancel_burst_size=1,
+                    admin_url=srv_nosleep.admin_url,
+                    exercise_admin_controls=True,
+                    sampler=steady,
+                    clock=_FakeClock(step_s=60.0),
+                    sleep_fn=lambda _s: None,
+                )
+                self.assertTrue(rep_ns["passed"], rep_ns["failures"])
+                self.assertFalse(rep_ns["model_sleep_supported"])
+                self.assertEqual(rep_ns["admin_control_cycles"], 2)
+                ns_paths = [p for p, _, _ in srv_nosleep.admin_calls]
+                self.assertEqual(ns_paths.count("/admin/models/sleep"), 1)
+                self.assertEqual(ns_paths.count("/admin/models/wake"), 0)
+                self.assertIn("/admin/cache/park", ns_paths)
+                self.assertIn("/admin/cache/flush", ns_paths)
+
     def test_windows_process_sampler_and_profile_mem_nvml_dll_graphics_v2_fallback(self) -> None:
         import ctypes
 
@@ -1349,6 +1386,134 @@ class SoakTestSuite(unittest.TestCase):
             for kw in seen_kwargs:
                 self.assertEqual(kw.get("allowed_warn_tags"), frozenset({"auto_embed_host"}))
                 self.assertEqual(kw.get("forbidden_warn_tags"), soak_test.DEFAULT_FORBIDDEN_WARN_TAGS)
+
+        # intermediate_probe_tokens caps middle cycles while keeping full max_ctx on cycle 0 and final cycle
+        with _FakeSoakServer(max_ctx=2048, enable_kv_grow=True) as srv:
+            seen_max_probes: list[int | None] = []
+            orig_probe = soak_test.memory_growth.exercise_auto_max_ctx
+
+            def record_probe(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                seen_max_probes.append(kwargs.get("max_probe_tokens"))
+                return orig_probe(*args, **kwargs)
+
+            with mock.patch.object(soak_test.memory_growth, "exercise_auto_max_ctx", side_effect=record_probe):
+                rep_mid = soak_test.run_soak(
+                    srv.url,
+                    server_pid=1,
+                    log_path=None,
+                    max_cycles=4,
+                    concurrency=2,
+                    cancel_burst_size=1,
+                    intermediate_probe_tokens=512,
+                    sampler=steady,
+                    clock=_FakeClock(step_s=60.0),
+                    sleep_fn=lambda _s: None,
+                )
+            self.assertTrue(rep_mid["passed"], rep_mid["failures"])
+            self.assertEqual(seen_max_probes, [None, 512, 512, None, 512, 512, None])
+
+    def test_pid_namespace_vram_stats_fallback(self) -> None:
+        zero_vram = _SequenceSampler([soak_test.ProcessSample(0.0, 2048.0, 32)] * 8)
+        with _FakeSoakServer(vram_used_bytes=20 * 1024 * 1024 * 1024) as srv:
+            rep = soak_test.run_soak(
+                srv.url,
+                server_pid=1,
+                log_path=None,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=zero_vram,
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+        self.assertTrue(rep["passed"], rep["failures"])
+        self.assertEqual(rep["vram_start_mib"], 20480.0)
+        self.assertEqual(rep["vram_delta_mib"], 0.0)
+
+    def test_bounded_host_park_allocated_bytes_accounting(self) -> None:
+        # Bounded L2 chunk commits inside budget_bytes must not trip rss_slope,
+        # while exceeding budget_bytes or leaking outside allocated_bytes MUST fail closed.
+        mib = 1024 * 1024
+        alloc_seq = iter([64 * mib, 128 * mib, 192 * mib])
+        cur_alloc = [64 * mib]
+        budget = 256 * mib
+
+        def make_http(orig_http: Any, seq: Any, budget_bytes: int) -> Any:
+            def wrapped(url: str, payload: Any = None, timeout_s: float = 10.0) -> dict[str, Any]:
+                res = orig_http(url, payload, timeout_s=timeout_s)
+                if url.endswith("/v1/stats") and isinstance(res, dict):
+                    res["parking"] = {
+                        "host": {
+                            "slots_used": 2,
+                            "used_bytes": cur_alloc[0],
+                            "budget_bytes": budget_bytes,
+                            "allocated_bytes": cur_alloc[0],
+                        },
+                        "disk": None,
+                    }
+                return res
+
+            return wrapped
+
+        class _StepSampler:
+            def __init__(self, samples: list[tuple[float, int]]) -> None:
+                self._samples = samples
+                self._idx = 0
+
+            def sample(self, _pid: int) -> soak_test.ProcessSample:
+                rss_mib, next_alloc = self._samples[min(self._idx, len(self._samples) - 1)]
+                self._idx += 1
+                cur_alloc[0] = next_alloc
+                return soak_test.ProcessSample(18000.0, rss_mib, 32)
+
+        with _FakeSoakServer(enable_tiering=True) as srv:
+            # 1) Exact match: raw RSS grows +64 MiB/cycle solely due to bounded ChunkedSlab chunks
+            rep_ok = soak_test.run_soak(
+                srv.url,
+                server_pid=1,
+                log_path=None,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=_StepSampler([(2064.0, 64 * mib), (2128.0, 128 * mib), (2192.0, 192 * mib)]),
+                http=make_http(soak_test.memory_growth.http_json, alloc_seq, budget),
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertTrue(rep_ok["passed"], rep_ok["failures"])
+            self.assertEqual(rep_ok["rss_slope_kib_per_cycle"], 0.0)
+
+            # 2) Real leak outside allocated_bytes MUST still fail closed
+            rep_leak = soak_test.run_soak(
+                srv.url,
+                server_pid=1,
+                log_path=None,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=_StepSampler([(2064.0, 64 * mib), (2138.0, 128 * mib), (2212.0, 192 * mib)]),
+                http=make_http(soak_test.memory_growth.http_json, alloc_seq, budget),
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(rep_leak["passed"])
+            self.assertTrue(any("rss_slope_kib_per_cycle" in f for f in rep_leak["failures"]), rep_leak["failures"])
+
+            # 3) allocated_bytes > budget_bytes MUST fail closed
+            rep_over = soak_test.run_soak(
+                srv.url,
+                server_pid=1,
+                log_path=None,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=_StepSampler([(2064.0, 64 * mib), (2320.0, 320 * mib), (2320.0, 320 * mib)]),
+                http=make_http(soak_test.memory_growth.http_json, alloc_seq, budget),
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(rep_over["passed"])
+            self.assertTrue(any("allocated_bytes" in f for f in rep_over["failures"]), rep_over["failures"])
 
 
 if __name__ == "__main__":

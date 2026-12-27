@@ -42,9 +42,9 @@ struct WarmBatch {
 
 void prepare_batch(ModelRuntime& runtime, WarmBatch batch);
 void prepare_decode(ModelRuntime& runtime, int slots, bool fast_head, bool record_taps,
-                    int first_slot = 0);
+                    int first_slot = 0, bool warm_dense = false);
 void prepare_verify(ModelRuntime& runtime, int slots, int rows, bool fast_head, bool record_taps,
-                    bool use_tree);
+                    bool use_tree, bool warm_dense = false);
 void prepare_solo(ModelRuntime& runtime, int rows,
                   const std::function<void(std::span<const int32_t>)>& dispatch);
 
@@ -296,6 +296,7 @@ class Sampler {
     cuda::Event bias_h2d_ev_{};
     bool stage_h2d_inflight_ = false;
     bool bias_h2d_inflight_ = false;
+    int dev_modifiers_dirty_slots_ = 0;
 };
 
 }  // namespace seppia::models

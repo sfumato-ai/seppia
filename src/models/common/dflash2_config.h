@@ -38,7 +38,7 @@ inline constexpr int k_max_block_size = 16;
 inline constexpr int k_max_batch_draft_slots = 64;
 inline constexpr int k_min_full_ring_tokens = 4096;
 inline constexpr int k_max_batch_draft_rows = 128;
-inline constexpr int k_max_batch_draft_graphs = 64;
+inline constexpr int k_max_batch_draft_graphs = 96;
 inline constexpr int k_max_batch_layers = 16;
 inline constexpr float k_draft_temp_scale = 0.80f;
 inline constexpr float k_slot_tau_slope = 0.02f;
@@ -91,6 +91,23 @@ struct CompactQ4 {
     int rows = 0;
     std::size_t bytes = 0;
 };
+
+inline constexpr std::size_t k_shortlist_graph_headroom_bytes = std::size_t{8} << 20;
+
+constexpr bool is_boundary_shortlist_tier(int tier, int tier_count) noexcept {
+    return tier_count <= 2 || tier == 0 || tier == tier_count - 1;
+}
+
+constexpr bool should_warm_middle_shortlist_tiers(int tier_count,
+                                                  std::size_t avail_vram_above_floor_bytes,
+                                                  int extra_graphs,
+                                                  int remaining_graph_slots = 1) noexcept {
+    if (tier_count <= 2 || extra_graphs <= 0) return false;
+    if (remaining_graph_slots < extra_graphs) return false;
+    const std::size_t needed_bytes =
+        static_cast<std::size_t>(extra_graphs) * k_shortlist_graph_headroom_bytes;
+    return avail_vram_above_floor_bytes >= needed_bytes;
+}
 
 constexpr bool should_build_compact_q4(std::size_t avail_vram_bytes,
                                        std::size_t vram_reserve_bytes,

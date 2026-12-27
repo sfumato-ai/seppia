@@ -390,16 +390,18 @@ void test_throwing_wake_callback_does_not_hang_or_leak_sentinel() {
     (void)drain_job(*j3, &cancel_err);
     SEPPIA_TEST_CHECK(cancel_err.has_value());
 
+    std::thread closer([&] { sched.close(); });
+    std::optional<std::string> close_err;
+    (void)drain_job(*j4, &close_err);
+    SEPPIA_TEST_CHECK(close_err.has_value());
+
     {
         std::lock_guard lk(gate_mu);
         release_first = true;
     }
     gate_cv.notify_all();
 
-    sched.close();
-    std::optional<std::string> close_err;
-    (void)drain_job(*j4, &close_err);
-    SEPPIA_TEST_CHECK(close_err.has_value());
+    closer.join();
     (void)drain_job(*j1);
     SEPPIA_TEST_EQ(live_sentinels.load(std::memory_order_acquire), 0);
 

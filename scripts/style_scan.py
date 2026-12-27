@@ -80,6 +80,16 @@ CPP_KEYWORDS = {
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+import gate_contract as _gate_contract  # noqa: E402
+
+SKIP_GPU_RET_ZERO_RE = re.compile(
+    r"\bskip_without_gpu\s*\(|\brequire_gpu\s*\(\s*\)\s*\)\s*return\s+0\b"
+)
+FAKE_MODEL_IN_SRC_RE = re.compile(r"\b(?:FakeEngine|FakeModel|MockModel)\b")
+_FAKE_MODEL_ALLOWED_FILES: frozenset[str] = frozenset({"src/engine/fake.h", "src/engine/fake.cpp"})
 
 CANONICAL_MODEL_FILENAME_DENYLIST: dict[str, str] = {
     "weights.h": "load.h",
@@ -111,10 +121,27 @@ CANONICAL_SERVE_FILENAME_DENYLIST: dict[str, str] = {
 ALLOWED_MODEL_SUBDIRS: frozenset[str] = frozenset({"kernels", "mtp", "dspark"})
 SLOP_FILENAME_RE = re.compile(r"_(?:helpers?|utils?|misc)\.(?:h|hpp|cuh|cpp|cc|cu|c)$", re.IGNORECASE)
 COMMON_STUTTER_RE = re.compile(r"_common\.[^.]+$", re.IGNORECASE)
-SHARED_FAMILY_STEM_RE = re.compile(
-    r"^(?:qwen|nemochonk|deepseek|inkling|llama|mistral|minimax|dspark|(?:muse|gemma)(?:[^a-z]|$))",
-    re.IGNORECASE,
+_BASE_SHARED_FAMILY_STEMS: tuple[str, ...] = (
+    "qwen", "nemochonk", "deepseek", "inkling", "llama", "mistral", "minimax", "dspark",
 )
+
+
+def build_shared_family_stem_re(root: Path | None = None) -> re.Pattern[str]:
+    stems: list[str] = list(_BASE_SHARED_FAMILY_STEMS)
+    if root is not None:
+        cm = root / "CMakeLists.txt"
+        if cm.is_file():
+            try:
+                for fam in _gate_contract.parse_runtime_families(cm):
+                    if fam not in stems and fam not in ("muse", "gemma"):
+                        stems.append(fam)
+            except RuntimeError:
+                pass
+    pat = "|".join(re.escape(s) for s in stems)
+    return re.compile(rf"^(?:{pat}|(?:muse|gemma)(?:[^a-z]|$))", re.IGNORECASE)
+
+
+SHARED_FAMILY_STEM_RE = build_shared_family_stem_re(REPO_ROOT)
 SHARED_FAMILY_DIRS: tuple[str, ...] = (
     "src/models/common/",
     "src/nn/",
@@ -184,6 +211,7 @@ def check_src_guardrails(
     loc: int = 0,
     pfx: str = "",
     check_stale_allowlists: bool = False,
+    shared_family_re: re.Pattern[str] | None = None,
 ) -> list[dict]:
     _ = (loc, check_stale_allowlists)
     trimmed = _norm_rel(rel, pfx)
@@ -232,7 +260,8 @@ def check_src_guardrails(
         })
 
     if trimmed.startswith(SHARED_FAMILY_DIRS):
-        if SHARED_FAMILY_STEM_RE.search(path.stem) and trimmed not in SHARED_FAMILY_FILENAME_ALLOWLIST:
+        fam_re = shared_family_re or SHARED_FAMILY_STEM_RE
+        if fam_re.search(path.stem) and trimmed not in SHARED_FAMILY_FILENAME_ALLOWLIST:
             hits.append({
                 "line": 1,
                 "rule": "shared_family_filename",
@@ -448,6 +477,13 @@ def scan_cpp_file(
             if "/src/models/common/" in norm_rel and not norm_rel.endswith("/src/models/common/registry.cpp"):
                 if (inc.startswith("models/") and not inc.startswith("models/common/")) or inc.startswith(("engine/", "serve/", "cli/")):
                     hits.append({"line": idx, "rule": "layer_violation", "detail": f"models/common includes {inc}"})
+
+        if is_test_or_tool and SKIP_GPU_RET_ZERO_RE.search(code_part):
+            hits.append({"line": idx, "rule": "skip_gpu_return_zero", "detail": stripped[:90]})
+
+        if not is_test_or_tool and norm_rel.startswith("/src/") and rel not in _FAKE_MODEL_ALLOWED_FILES:
+            if FAKE_MODEL_IN_SRC_RE.search(code_part):
+                hits.append({"line": idx, "rule": "fake_model_in_src", "detail": stripped[:90]})
 
         if not is_test_or_tool and WIN32_RE.search(code_part) and not is_allowed_win32_file(rel):
             hits.append({"line": idx, "rule": "win32_leak", "detail": stripped[:90]})
@@ -925,8 +961,11 @@ def check_ctest_labels(root: Path, pfx: str, changed: set[str] | None) -> list[t
                 labels_by_test[nm].update(labs)
 
     out: list[tuple[str, dict]] = []
-    for m in re.finditer(r"\bseppia_add_test\s*\(\s*(\w+)\s+(\w+)\s+([^\s)]+)", cmake_text):
-        label, name, rel_src = m.group(1), m.group(2), m.group(3).strip('"')
+    for m in re.finditer(r"\bseppia_add_test\s*\(([^)]*)\)", cmake_text, re.S):
+        toks = m.group(1).split()
+        if len(toks) < 3 or toks[2] == "COMMAND":
+            continue
+        label, name, rel_src = toks[0], toks[1], toks[2].strip('"')
         src_path = base_dir / rel_src
         if not src_path.is_file():
             continue
@@ -938,7 +977,14 @@ def check_ctest_labels(root: Path, pfx: str, changed: set[str] | None) -> list[t
         except OSError:
             continue
         line_no = cmake_text.count("\n", 0, m.start()) + 1
-        labs = labels_by_test.get(name, {label})
+        labs = set(labels_by_test.get(name, {label}))
+        extra_toks = set(toks[3:])
+        if "MT" in extra_toks:
+            labs.add("mt")
+        if "SANITIZER_KERNEL" in extra_toks:
+            labs.add("sanitizer_kernel")
+        if "SANITIZER_LIFECYCLE" in extra_toks:
+            labs.add("sanitizer_lifecycle")
         code_only = "\n".join(re.sub(r"//.*", "", ln) for ln in src_text.splitlines())
         if label == "cpu":
             mt_m = MT_TEST_RE.search(code_only)
@@ -952,13 +998,14 @@ def check_ctest_labels(root: Path, pfx: str, changed: set[str] | None) -> list[t
                     },
                 ))
         elif label == "l0":
-            if '"--fast"' in code_only and "sanitizer_fast" not in labs:
+            has_san_tier = bool(labs & {"sanitizer_kernel", "sanitizer_lifecycle", "sanitizer_fast"})
+            if '"--fast"' in code_only and not has_san_tier:
                 out.append((
                     cmake_rel,
                     {
                         "line": line_no,
                         "rule": "ctest_missing_sanitizer_fast",
-                        "detail": f"L0 test '{name}' ({rel_src}) accepts '--fast' without 'sanitizer_fast' CTest label",
+                        "detail": f"L0 test '{name}' ({rel_src}) accepts '--fast' without sanitizer CTest label",
                     },
                 ))
             for hit in _find_l0_fast_budget_skips(src_text):
@@ -2180,6 +2227,7 @@ def scan_repo(
 ) -> dict:
     slices = build_slices(root)
     pfx = "native/" if (root / "native" / "src").is_dir() else ""
+    shared_family_re = build_shared_family_stem_re(root / pfx if pfx else root)
     check_stale = check_stale_allowlists if check_stale_allowlists is not None else (root.resolve() == REPO_ROOT)
     changed = git_changed_files(root, diff_base) if diff_base else None
     slice_files: dict[str, list[dict]] = collections.defaultdict(list)
@@ -2241,7 +2289,15 @@ def scan_repo(
             elif style == 4:
                 four_space_files += 1
             hits = scan_cpp_file(rel, text, lines, sl, helper_defs, block_hashes, lut_hashes, body_hashes)
-            hits.extend(check_src_guardrails(rel, len(lines), pfx, check_stale_allowlists=check_stale))
+            hits.extend(
+                check_src_guardrails(
+                    rel,
+                    len(lines),
+                    pfx,
+                    check_stale_allowlists=check_stale,
+                    shared_family_re=shared_family_re,
+                )
+            )
             hits.extend(check_java_slop_names(rel, text, pfx))
         else:
             for idx, line in enumerate(lines, 1):

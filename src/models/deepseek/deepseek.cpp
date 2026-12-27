@@ -260,9 +260,12 @@ void DeepSeekRuntime::init_batch_pool(const PoolConfig& cfg) {
     const int req_slots = std::clamp(cfg.max_slots > 0 ? cfg.max_slots : 1, 1, k_max_active_slots);
     const int req_ckpts = std::clamp(cfg.checkpoint_slots, 0, k_max_checkpoint_slots);
     const int target_ctx = bounds.reserved_ctx_tokens > 0 ? bounds.reserved_ctx_tokens : max_ctx_;
-    const bool chunk_changed = cfg.prefill_chunk_tokens > 0 &&
-                               cfg.prefill_chunk_tokens != cfg_.profile.prefill_chunk_tokens;
-    if (chunk_changed) cfg_.profile.prefill_chunk_tokens = cfg.prefill_chunk_tokens;
+    const int prev_chunk = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
+    const int next_chunk = resolve_prefill_chunk_tokens(
+        cfg.prefill_chunk_tokens > 0 ? cfg.prefill_chunk_tokens
+                                     : cfg_.profile.prefill_chunk_tokens);
+    const bool chunk_changed = next_chunk != prev_chunk;
+    if (cfg.prefill_chunk_tokens > 0) cfg_.profile.prefill_chunk_tokens = cfg.prefill_chunk_tokens;
 
     const bool geom_changed = !state_ || target_ctx != max_ctx_ || req_slots != max_slots_ ||
                               req_ckpts != checkpoint_slots_ ||
@@ -525,6 +528,7 @@ SlotSampleResult DeepSeekRuntime::sample_logits_row(int32_t slot_id, const float
 
 BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
     ensure_state();
+    if (req.active_slots <= 0) return BatchResult{};
     SEPPIA_CHECK(batch_sampler_.is_initialized() && !req.slots.empty(),
                  "deepseek::step_batch: invalid request");
     SEPPIA_CHECK(!req.is_spec_verify(),
@@ -532,10 +536,19 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
     const int bucket = std::max(1, req.bucket_slots);
     SEPPIA_CHECK(bucket <= state_->max_slots && bucket <= state_->max_batch,
                  "deepseek::step_batch: bucket_slots exceeds pool capacity");
-    SEPPIA_CHECK(static_cast<int>(req.slots.size()) <= bucket,
+    SEPPIA_CHECK(req.active_slots <= bucket && static_cast<int>(req.slots.size()) <= bucket,
                  "deepseek::step_batch: active slots exceed bucket_slots");
 
-    if (bucket == 1 && req.slots.size() == 1u && req.slots[0].slot_id == 0 &&
+    for (const SlotInput& si : req.slots) {
+        if (si.slot_id >= 0 && si.new_page_id >= 0 && si.new_logical_page >= 0) {
+            if (si.new_page_id + 1 > state_->mapped_kv_pages) {
+                (void)grow_kv_pages(si.new_page_id + 1, si.new_page_id + 1);
+            }
+            state_->set_slot_page(si.slot_id, si.new_logical_page, si.new_page_id, stream_.get());
+        }
+    }
+
+    if (bucket == 1 && req.active_slots == 1 && !req.slots.empty() && req.slots[0].slot_id == 0 &&
         req.slots[0].draft_tokens == 0) {
         batch_sampler_.stage_request(req, stream_.get());
         const SlotInput& s0 = req.slots[0];
@@ -563,15 +576,17 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
 
     for (int i = 0; i < bucket; ++i) {
         const auto iu = static_cast<std::size_t>(i);
-        if (iu < req.slots.size()) {
+        if (iu < req.slots.size() && req.slots[iu].slot_id >= 0) {
             const SlotInput& si = req.slots[iu];
-            SEPPIA_CHECK(si.slot_id >= 0 && si.slot_id < state_->max_slots,
+            SEPPIA_CHECK(si.slot_id < state_->max_slots,
                          "deepseek::step_batch: slot_id out of range");
             SEPPIA_CHECK(si.draft_tokens == 0,
                          "deepseek::step_batch: draft_tokens not supported in multi-slot decode");
             const int needed = si.seq_tokens + 1;
             const int needed_pages = math::ceil_div(needed, state_->page_tokens);
-            if (!state_->slot_has_pages(si.slot_id)) {
+            if (static_cast<int>(
+                    state_->host_slot_pages[static_cast<std::size_t>(si.slot_id)].size()) <
+                needed_pages) {
                 if (needed_pages > state_->mapped_kv_pages) {
                     (void)grow_kv_pages(needed_pages, needed_pages);
                 }
@@ -614,12 +629,14 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
                                bu * sizeof(kernels::SlotInput), cudaMemcpyHostToDevice, s));
 
     const auto slot_count = static_cast<std::size_t>(state_->max_slots);
-    h_comp_len_stage_.resize(slot_count);
-    for (auto& src : state_->kv_sources) {
+    h_comp_len_stage_.resize(state_->kv_sources.size() * slot_count);
+    for (std::size_t k = 0; k < state_->kv_sources.size(); ++k) {
+        auto& src = state_->kv_sources[k];
+        int32_t* const stage_ptr = h_comp_len_stage_.data() + k * slot_count;
         for (std::size_t si = 0; si < slot_count; ++si) {
-            h_comp_len_stage_[si] = static_cast<int32_t>(src.compress_lens[si]);
+            stage_ptr[si] = static_cast<int32_t>(src.compress_lens[si]);
         }
-        CUDA_CHECK(cudaMemcpyAsync(src.compress_len_dev.data(), h_comp_len_stage_.data(),
+        CUDA_CHECK(cudaMemcpyAsync(src.compress_len_dev.data(), stage_ptr,
                                    slot_count * sizeof(int32_t), cudaMemcpyHostToDevice, s));
     }
 
@@ -652,8 +669,9 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
             stage.wait_host_ready();
             auto* hdst = static_cast<std::byte*>(stage.host_data());
             std::memset(hdst, 0, stage_bytes);
-            for (std::size_t iu = 0; iu < req.slots.size(); ++iu) {
+            for (std::size_t iu = 0; iu < req.slots.size() && iu < bu; ++iu) {
                 const SlotInput& si = req.slots[iu];
+                if (si.slot_id < 0) continue;
                 const std::array<int32_t, 1> tok_one{si.token_id};
                 hash_engram_tokens(lw.engram_host.params(), tok_one,
                                    state_->slot_recent_tokens[static_cast<std::size_t>(si.slot_id)],
@@ -702,6 +720,7 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
     }
 
     for (const SlotInput& si : req.slots) {
+        if (si.slot_id < 0) continue;
         const auto su = static_cast<std::size_t>(si.slot_id);
         for (auto& src : state_->kv_sources) {
             const int r = std::max(1, src.ratio);
@@ -728,7 +747,7 @@ void DeepSeekRuntime::set_inputs(std::span<const int32_t> tokens, int position) 
     const int n_tok = static_cast<int>(tokens.size());
     const int needed = position + std::max(1, n_tok);
     const int needed_pages = math::ceil_div(needed, state_->page_tokens);
-    if (!state_->slot_has_pages(0)) {
+    if (static_cast<int>(state_->host_slot_pages[0].size()) < needed_pages) {
         if (needed_pages > state_->mapped_kv_pages) {
             (void)grow_kv_pages(needed_pages, needed_pages);
         }
@@ -1118,6 +1137,7 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
         static_cast<float*>(state_->logits_dev.data()) + su * static_cast<std::size_t>(cfg.vocab_size);
 
     kernels::dense::Q8WorkspaceScope q8_scope(q8_workspace_.data(), q8_workspace_.bytes());
+    const int chunk_tokens = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
     const std::size_t free_vram =
         cuda::try_available_vram_above_floor(-1, cfg_.vram_floor_bytes).value_or(0);
     const std::size_t per_tok_bytes =
@@ -1125,7 +1145,12 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
         static_cast<std::size_t>(hc_count) * sizeof(float) +
         static_cast<std::size_t>(idx_topk) * sizeof(int32_t) +
         static_cast<std::size_t>(mask_stride) + sizeof(int32_t) + 1u;
-    const std::size_t budget_vram = free_vram > (256u << 20) ? (free_vram - (256u << 20)) / 2u : 0u;
+    const std::size_t chunk_io_bytes =
+        static_cast<std::size_t>(chunk_tokens) * (sizeof(int32_t) + hidden * sizeof(__nv_bfloat16));
+    const std::size_t raw_budget =
+        free_vram > (128u << 20) ? (free_vram - (128u << 20)) / 2u : 0u;
+    const std::size_t budget_vram =
+        raw_budget > chunk_io_bytes ? (raw_budget - chunk_io_bytes) : 0u;
     const int max_sb = std::clamp(
         per_tok_bytes > 0 ? static_cast<int>(budget_vram / per_tok_bytes) : 1024, 64, 4096);
 
@@ -1141,7 +1166,6 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
         const bool is_last_sb = (sb_off + sb_n == total);
         const int rem_after_sb = total - (sb_off + sb_n);
 
-        const int chunk_tokens = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
         cuda::DeviceBuffer carry_x(static_cast<std::size_t>(sb_n) * hc_count * hidden *
                                    sizeof(__nv_bfloat16));
         cuda::DeviceBuffer carry_pre(static_cast<std::size_t>(sb_n) * hc_count * sizeof(float));
@@ -1440,11 +1464,27 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
         }
     }
 
-    if (weights_->has_offloaded_experts && total >= 512 && !req.record_taps) {
-        return prefill_layer_major(req, img_embs);
-    }
-
     const int chunk_tokens = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
+    if (weights_->has_offloaded_experts && total >= 512 && !req.record_taps) {
+        const ModelConfig& mc = weights_->cfg;
+        const int hc_count = mc.hc_count > 0 ? mc.hc_count : k_hc_count;
+        const int idx_topk = mc.indexer_budget > 0 ? mc.indexer_budget : k_indexer_topk;
+        const std::size_t per_tok_bytes =
+            static_cast<std::size_t>(hc_count) * hidden * sizeof(__nv_bfloat16) +
+            static_cast<std::size_t>(hc_count) * sizeof(float) +
+            static_cast<std::size_t>(idx_topk) * sizeof(int32_t) +
+            static_cast<std::size_t>(state_->l20_block_mask_stride) + sizeof(int32_t) + 1u;
+        const std::size_t min_sb_bytes =
+            std::size_t{64} * per_tok_bytes +
+            static_cast<std::size_t>(chunk_tokens) *
+                (sizeof(int32_t) + static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16)) +
+            (std::size_t{64} << 20);
+        const std::size_t free_vram =
+            cuda::try_available_vram_above_floor(-1, cfg_.vram_floor_bytes).value_or(0);
+        if (free_vram >= min_sb_bytes) {
+            return prefill_layer_major(req, img_embs);
+        }
+    }
     const int tail_start = std::max(0, total - k_prompt_skip_tail_tokens);
     constexpr std::size_t k_io_align = 256;
     std::size_t io_off = 0;

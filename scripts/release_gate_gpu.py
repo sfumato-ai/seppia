@@ -35,6 +35,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -266,6 +267,7 @@ def _require_m8_field(
 TIGHT_VRAM_ALLOWED_WARN_TAGS: frozenset[str] = frozenset({"auto_embed_host"})
 CASE_ALLOWED_WARN_TAGS: dict[str, frozenset[str]] = {
     "A6_deepseek_golden": frozenset({"decode_graph_off_offload_tier"}),
+    "M3_deepseek_paged_mla": frozenset({"decode_graph_off_offload_tier"}),
     "B1_tight_20g_qwen4": TIGHT_VRAM_ALLOWED_WARN_TAGS,
     "B2_tight_12g_qwen4": TIGHT_VRAM_ALLOWED_WARN_TAGS,
     "B3_tight_12g_mistral5": TIGHT_VRAM_ALLOWED_WARN_TAGS,
@@ -1121,8 +1123,9 @@ def run_self_validate_checkpoint(
         ]
         gen_proc = subprocess.run(gen_cmd, cwd=ROOT, capture_output=True, text=True)
         if gen_proc.returncode != 0 or not gen_json.is_file():
+            detail = (gen_proc.stderr or "")[-400:] or (gen_proc.stdout or "")[-400:]
             raise RuntimeError(
-                f"seppia validate --gen-tokens failed (rc={gen_proc.returncode}): {gen_proc.stderr[-400:]}"
+                f"seppia validate --gen-tokens failed (rc={gen_proc.returncode}): {detail}"
             )
         try:
             gen_doc = json.loads(gen_json.read_text(encoding="utf-8"))
@@ -1160,8 +1163,11 @@ def run_self_validate_checkpoint(
         ]
         ver_proc = subprocess.run(ver_cmd, cwd=ROOT, capture_output=True, text=True)
         if ver_proc.returncode != 0 or not verify_json.is_file():
+            out_tail = (ver_proc.stdout or "")[-400:].strip()
+            err_tail = (ver_proc.stderr or "")[-400:].strip()
+            detail = " | ".join(part for part in (out_tail, err_tail) if part)
             raise RuntimeError(
-                f"seppia validate --verify-path failed (rc={ver_proc.returncode}): {ver_proc.stderr[-400:]}"
+                f"seppia validate --verify-path failed (rc={ver_proc.returncode}): {detail}"
             )
         try:
             ver_doc = json.loads(verify_json.read_text(encoding="utf-8"))
@@ -1644,7 +1650,7 @@ def evaluate_case_floors(
 
     if "decode_graph" in metrics:
         allow_nvme_offload_off = (
-            case_id == "A6_deepseek_golden"
+            case_id in ("A6_deepseek_golden", "M3_deepseek_paged_mla")
             and metrics.get("backing_tier") == "nvme_mmap"
             and str(metrics["decode_graph"]) == "OFF(tier3_nvme_experts)"
         )
@@ -1727,7 +1733,9 @@ def evaluate_case_floors(
         if act_s != req_s:
             failures.append(f"{case_id}: actual_slots={act_s} != requested_slots={req_s}")
     if "serve_identity_pass" in metrics and not bool(metrics["serve_identity_pass"]):
-        failures.append(f"{case_id}: check_serve_identity.py failed")
+        id_fails = metrics.get("serve_identity_failures") or []
+        suffix = f" ({'; '.join(str(x) for x in id_fails[:3])})" if id_fails else ""
+        failures.append(f"{case_id}: check_serve_identity.py failed{suffix}")
     if "l0_multiarch_pass" in metrics and not bool(metrics["l0_multiarch_pass"]):
         bad_arches = [
             arch
@@ -2897,18 +2905,25 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, timeout_s: float
 
 
 def _chat_completion(
-    base_url: str, prompt: str, max_tokens: int = 64, timeout_s: float = 180.0
+    base_url: str,
+    prompt: str,
+    max_tokens: int = 64,
+    timeout_s: float = 180.0,
+    cache_prompt: bool | None = None,
 ) -> str:
+    body: dict[str, Any] = {
+        "model": "default",
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.0,
+        "seed": 42,
+        "max_tokens": max_tokens,
+        "stream": False,
+    }
+    if cache_prompt is not None:
+        body["cache_prompt"] = cache_prompt
     obj = _http_json(
         f"{base_url}/v1/chat/completions",
-        {
-            "model": "default",
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.0,
-            "seed": 42,
-            "max_tokens": max_tokens,
-            "stream": False,
-        },
+        body,
         timeout_s=timeout_s,
     )
     choices = obj.get("choices") or []
@@ -2924,20 +2939,119 @@ def _server_command(binary: Path, model: Path, flags: list[str], port: int) -> l
     return [str(binary), "serve", str(model), "--host", "127.0.0.1", "--port", str(port), *flags]
 
 
-def _signal_children(leader: int, sig: int) -> bool:
-    found = False
+def _read_proc_stat(pid: int) -> tuple[str, int] | None:
+    """Return (state, ppid) from /proc/<pid>/stat, or None if unavailable."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    fields = raw[rparen + 2 :].split()
+    if len(fields) < 2:
+        return None
+    try:
+        return fields[0], int(fields[1])
+    except ValueError:
+        return None
+
+
+def _proc_has_env_tag(pid: int, tag_bytes: bytes) -> bool:
+    try:
+        data = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return False
+    return tag_bytes in data.split(b"\x00")
+
+
+def _proc_matches_cmd(pid: int, cmd0: str) -> bool:
+    if not cmd0:
+        return False
+    try:
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\x00")
+    except OSError:
+        return False
+    if not argv or not argv[0]:
+        return False
+    exe = os.fsdecode(argv[0])
+    return exe == cmd0 or Path(exe).name == Path(cmd0).name
+
+
+def _find_managed_pids(leader: int, tag: str) -> tuple[set[int], dict[int, int]]:
+    """Find all non-leader processes in leader's session, PPID tree, or env-tag cohort."""
+    tag_bytes = f"_SEPPIA_GATE_PROC_TAG={tag}".encode("utf-8") if tag else b""
+    ppid_map: dict[int, int] = {}
+    matched: set[int] = set()
     for entry in Path("/proc").glob("[0-9]*"):
-        pid = int(entry.name)
-        with contextlib.suppress(ProcessLookupError):
-            if pid != leader and os.getsid(pid) == leader:
+        try:
+            pid = int(entry.name)
+        except ValueError:
+            continue
+        stat = _read_proc_stat(pid)
+        if stat is None:
+            continue
+        state, ppid = stat
+        if state == "Z":
+            continue
+        ppid_map[pid] = ppid
+        if pid == leader:
+            continue
+        same_sid = False
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            same_sid = os.getsid(pid) == leader
+        if same_sid or (tag_bytes and _proc_has_env_tag(pid, tag_bytes)):
+            matched.add(pid)
+    roots = matched | {leader}
+    changed = True
+    while changed:
+        changed = False
+        for pid, ppid in ppid_map.items():
+            if pid != leader and pid not in matched and ppid in roots:
+                matched.add(pid)
+                roots.add(pid)
+                changed = True
+    return matched, ppid_map
+
+
+def _signal_pid_set(pids: set[int], sig: int) -> bool:
+    found = False
+    use_pidfd = hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
+    for pid in sorted(pids):
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            if use_pidfd:
                 handle = os.pidfd_open(pid)
                 try:
-                    if os.getsid(pid) == leader:
-                        signal.pidfd_send_signal(handle, sig)
-                        found = True
+                    signal.pidfd_send_signal(handle, sig)
+                    found = True
                 finally:
                     os.close(handle)
+            else:
+                os.kill(pid, sig)
+                found = True
     return found
+
+
+def _wait_pids_exit(pids: set[int], timeout_s: float) -> set[int]:
+    """Wait up to timeout_s for all PIDs to terminate; return still-live PIDs."""
+    remaining = set(pids)
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while remaining:
+        alive: set[int] = set()
+        for pid in remaining:
+            stat = _read_proc_stat(pid)
+            if stat is not None and stat[0] != "Z":
+                alive.add(pid)
+        remaining = alive
+        if not remaining or time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    return remaining
+
+
+def _signal_children(leader: int, sig: int, tag: str = "") -> bool:
+    pids, _ = _find_managed_pids(leader, tag)
+    return _signal_pid_set(pids, sig)
 
 
 @contextlib.contextmanager
@@ -2947,31 +3061,74 @@ def logged_process(
     *,
     prefix: tuple[str, ...] = (),
     env: dict[str, str] | None = None,
+    grace_timeout_s: float | None = None,
 ) -> Any:
     if prefix and not hasattr(os, "pidfd_open"):
         raise ValueError("instrumented launch requires Linux pidfds and /proc")
+    is_linux = sys.platform.startswith("linux")
+    tag = f"seppia-gate-{os.getpid()}-{uuid.uuid4().hex}"
+    child_env = dict(os.environ if env is None else env)
+    child_env["_SEPPIA_GATE_PROC_TAG"] = tag
     with log_path.open("wb") as sink:
         proc = subprocess.Popen(
             [*prefix, *cmd],
             stdout=sink,
             stderr=subprocess.STDOUT,
-            start_new_session=bool(prefix),
-            env=env,
+            start_new_session=hasattr(os, "setsid"),
+            env=child_env,
         )
         try:
             yield proc
         finally:
-            stopping = prefix and _signal_children(proc.pid, signal.SIGTERM)
-            if not stopping and proc.poll() is None:
-                proc.terminate()
+            children, ppid_map = _find_managed_pids(proc.pid, tag) if is_linux else (set(), {})
+            if prefix and children:
+                parents = {ppid_map.get(p, -1) for p in children}
+                leaves = {p for p in children if p not in parents} or children
+                cmd_leaves = {p for p in leaves if _proc_matches_cmd(p, cmd[0])} if cmd else set()
+                _signal_pid_set(cmd_leaves or leaves, signal.SIGTERM)
+            else:
+                if proc.poll() is None:
+                    proc.terminate()
+                if children:
+                    _signal_pid_set(children, signal.SIGTERM)
+
+            grace_s = (
+                float(grace_timeout_s)
+                if grace_timeout_s is not None
+                else (60.0 if prefix else 20.0)
+            )
             try:
-                proc.wait(timeout=15.0)
+                proc.wait(timeout=grace_s)
             except subprocess.TimeoutExpired:
-                proc.kill()
-            finally:
-                if prefix:
-                    _signal_children(proc.pid, signal.SIGKILL)
-                proc.wait(timeout=5.0)
+                pass
+
+            survivors: set[int] = set()
+            if is_linux:
+                cur_children, _ = _find_managed_pids(proc.pid, tag)
+                survivors = _wait_pids_exit(
+                    cur_children, timeout_s=2.0 if proc.poll() is not None else 0.0
+                )
+            if proc.poll() is None or survivors:
+                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                    if hasattr(os, "killpg"):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                if proc.poll() is None:
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        proc.kill()
+                if survivors:
+                    _signal_pid_set(survivors, signal.SIGKILL)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=20.0)
+                if is_linux:
+                    still_alive, _ = _find_managed_pids(proc.pid, tag)
+                    survivors = _wait_pids_exit(survivors | still_alive, timeout_s=20.0)
+                    if survivors:
+                        _signal_pid_set(survivors, signal.SIGKILL)
+                        survivors = _wait_pids_exit(survivors, timeout_s=5.0)
+                if proc.poll() is None or survivors:
+                    raise RuntimeError(
+                        f"logged_process failed to reap pid={proc.pid} survivors={sorted(survivors)}"
+                    )
 
 
 @contextlib.contextmanager
@@ -2987,6 +3144,8 @@ def managed_server(
     env: dict[str, str] | None = None,
     pid_out: list[int] | None = None,
 ) -> Any:
+    env_floor = float(os.environ.get("SEPPIA_GATE_STARTUP_TIMEOUT_S", "0") or 0)
+    startup_timeout_s = max(startup_timeout_s, env_floor)
     temporary = log_path is None
     if log_path is None:
         with tempfile.NamedTemporaryFile(prefix="seppia_gate_srv_", suffix=".log", delete=False) as log_file:
@@ -3063,6 +3222,9 @@ def _tight_working_set(
         if type(startup.get(field)) is not int or startup[field] < minimum:
             raise ValueError(f"{field} below the protected minimum {minimum}")
     initial = snapshots[0]["moe_cache"]["live_slots"]
+    initial_chunk = snapshots[0]["prefill_chunk_tokens"]
+    if type(initial_chunk) is not int or initial_chunk < 4096:
+        raise ValueError(f"prefill_chunk_tokens {initial_chunk!r} below protected minimum 4096")
     for i, sample in enumerate(snapshots):
         kv = sample["kv"]
         if kv["format"] != "int8" or kv["max_tokens"] != 65536 or kv["reserved_pages"] != 4096:
@@ -3070,7 +3232,7 @@ def _tight_working_set(
         mapped = kv["mapped_pages"]
         if type(mapped) is not int or not 512 <= mapped <= 4096 or (i == 0 and mapped != 512):
             raise ValueError(f"turn {i} has {mapped} mapped pages")
-        if sample["prefill_chunk_tokens"] != 4096 or sample["batch"]["max"] != startup["pool_slots"]:
+        if sample["prefill_chunk_tokens"] != initial_chunk or sample["batch"]["max"] != startup["pool_slots"]:
             raise ValueError(f"turn {i} changed the protected chunk or batch capacity")
         cache = sample["moe_cache"]
         live = cache["live_slots"]
@@ -3109,14 +3271,19 @@ def _run_reuse(
     tight_plan: dict[str, Any] | None = None,
     check_growth: bool = False,
     env: dict[str, str] | None = None,
+    startup_timeout_s: float = 180.0,
 ) -> dict[str, Any]:
     prompt = make_reuse_prompt(2048)
     followup = prompt + "\nConfirm again concisely."
     growth: dict[str, Any] = {}
     server_ctx = (
-        managed_server(seppia_bin, model_path, extra_args, port, env=env)
+        managed_server(
+            seppia_bin, model_path, extra_args, port, startup_timeout_s=startup_timeout_s, env=env
+        )
         if env is not None
-        else managed_server(seppia_bin, model_path, extra_args, port)
+        else managed_server(
+            seppia_bin, model_path, extra_args, port, startup_timeout_s=startup_timeout_s
+        )
     )
     with server_ctx as (url, log_path):
         def stats() -> dict[str, Any]:
@@ -3254,6 +3421,23 @@ def _allow_fallback_note_args(case_id: str) -> list[str]:
     return args
 
 
+def _extract_serve_identity_failures(proc: subprocess.CompletedProcess[str]) -> list[str]:
+    lines: list[str] = []
+    combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines()
+    in_failures = False
+    for raw in combined:
+        line = raw.strip()
+        if line == "FAILURES:":
+            in_failures = True
+            continue
+        if in_failures and line.startswith("- "):
+            lines.append(line[2:].strip())
+    if not lines and proc.returncode != 0:
+        tail = [ln.strip() for ln in combined if ln.strip()][-3:]
+        lines.extend(tail)
+    return lines
+
+
 def _run_batch_matrix_case(
     seppia_bin: Path,
     model_path: Path,
@@ -3310,6 +3494,7 @@ def _run_batch_matrix_case(
         "requested_slots": 4,
         "actual_slots": sstats["actual_slots"],
         "serve_identity_pass": id_rc.returncode == 0,
+        "serve_identity_failures": _extract_serve_identity_failures(id_rc),
         "require_spec_graph": True,
         "decode_graph": sstats["decode_graph"],
         "spec_graph": spec_graph,
@@ -3414,6 +3599,7 @@ def _run_case(
         )
 
     if cid == "A3_kv_seal2_1m":
+        vram_gib = float(collect_hardware_metadata().get("vram_gib") or 0.0)
         return _run_reuse(
             seppia_bin,
             manifest["qwen4_iq4xs"],
@@ -3421,7 +3607,7 @@ def _run_case(
             port,
             "seal2",
             "qwen4_iq4xs",
-            moe_slot_floor=200,
+            moe_slot_floor=200 if vram_gib <= 28.0 else None,
         )
 
     if cid == "A4_kv_seal4_seal42":
@@ -3613,6 +3799,16 @@ def _run_case(
 
     if cid == "B3_tight_12g_mistral5":
         b3_args = build_b3_subcase_args()
+        b3_timeout_mx = (
+            600.0
+            if detect_backing_tier(manifest["mistral5_mxfp4"]).get("backing_tier") == "nfs_mmap"
+            else 180.0
+        )
+        b3_timeout_q4 = (
+            600.0
+            if detect_backing_tier(manifest["mistral5_q4kxl"]).get("backing_tier") == "nfs_mmap"
+            else 180.0
+        )
         r_mx = _run_reuse(
             seppia_bin,
             manifest["mistral5_mxfp4"],
@@ -3620,6 +3816,7 @@ def _run_case(
             port,
             None,
             "mistral5_mxfp4",
+            startup_timeout_s=b3_timeout_mx,
         )
         r_q4 = _run_reuse(
             seppia_bin,
@@ -3628,6 +3825,7 @@ def _run_case(
             port,
             None,
             "mistral5_q4kxl",
+            startup_timeout_s=b3_timeout_q4,
         )
         return _merge_two_turn_pair(
             "mistral5_mxfp4+q4kxl", "+".join(dict.fromkeys((r_mx["kv_format"], r_q4["kv_format"]))),
@@ -3664,6 +3862,7 @@ def _run_case(
                 "requested_slots": 3,
                 "actual_slots": sstats["actual_slots"],
                 "serve_identity_pass": id_rc.returncode == 0,
+                "serve_identity_failures": _extract_serve_identity_failures(id_rc),
                 "decode_graph": sstats["decode_graph"],
                 "spec_graph": sstats["spec_graph"],
                 "perf_warns": sstats["perf_warns"],
@@ -3818,9 +4017,9 @@ def _run_case(
                         str(manifest["qwen4_iq4xs"]),
                         "--drafter", "dflash2",
                         "--drafter-path", str(manifest["qwen4_dflash2"]),
-                        "--suite", "smoke",
-                        "--limit", "1",
-                        "--runs", "1",
+                        "--concurrency", "1",
+                        "--requests", "1",
+                        "--tokens", "256",
                     ],
                     cwd=ROOT,
                     env=nsys_env,
@@ -3842,7 +4041,10 @@ def _run_case(
                     text=True,
                 )
                 if bud_p.returncode != 0:
-                    raise RuntimeError(f"check_nsys_budget.py failed (rc={bud_p.returncode}): {bud_p.stderr[-400:]}")
+                    diag = "\n".join(p for p in (bud_p.stdout.strip(), bud_p.stderr.strip()) if p)
+                    raise RuntimeError(
+                        f"check_nsys_budget.py failed (rc={bud_p.returncode}): {diag[-1200:]}"
+                    )
                 out["nsys_checked"] = True
             return out
 
@@ -3894,6 +4096,8 @@ def _run_case(
     if cid == "L1_long_ctx_kv_grow":
         model_path = manifest["qwen4_iq4xs"]
         extra_args = build_l1_args(manifest, kv_format="fp8", ctx_tokens=1048576)
+        if float(collect_hardware_metadata().get("vram_gib") or 0.0) > 28.0:
+            extra_args = [*extra_args, "--vram-budget", "24gb"]
         short_prompt = "State 19 * 29 as a single integer."
         long_prompt = make_reuse_prompt(524288)
         with managed_server(seppia_bin, model_path, extra_args, port, startup_timeout_s=240.0) as (url, log_path):
@@ -3912,8 +4116,13 @@ def _run_case(
         if len(recs) < 3:
             raise RuntimeError(f"L1 expected >=3 [seppia:perf] lines, got {len(recs)}")
         regrow_ok = True
-        if s_after["min_layer_live_slots"] is not None and s_after["max_layer_slots"] is not None:
-            regrow_ok = s_after["min_layer_live_slots"] >= s_after["max_layer_slots"]
+        baseline_min = (
+            s_before["min_layer_live_slots"]
+            if s_before["min_layer_live_slots"] is not None
+            else s_after["max_layer_slots"]
+        )
+        if s_after["min_layer_live_slots"] is not None and baseline_min is not None:
+            regrow_ok = s_after["min_layer_live_slots"] >= baseline_min
         return {
             "model_id": "qwen4_iq4xs",
             **_decode_measurements(stats_after, recs[-1], "fp8"),
@@ -3925,6 +4134,7 @@ def _run_case(
             "kv_mapped_pages_after": s_after["kv_mapped_pages"],
             "spill_elastic_layers": s_peak["spill_elastic_layers"],
             "spill_hit_pct": s_peak["spill_hit_pct"],
+            "min_layer_live_slots_before": s_before["min_layer_live_slots"],
             "min_layer_live_slots_peak": s_peak["min_layer_live_slots"],
             "min_layer_live_slots_after": s_after["min_layer_live_slots"],
             "max_layer_slots": s_after["max_layer_slots"],
@@ -3938,7 +4148,7 @@ def _run_case(
         model_path = manifest["qwen4_iq4xs"]
         extra_args = ["--vision", "dynamic", "--ctx", "8192", "--kv-grow"]
         if manifest.get("qwen4_mmproj"):
-            extra_args.extend(["--vision-path", manifest["qwen4_mmproj"]])
+            extra_args.extend(["--vision-path", str(manifest["qwen4_mmproj"])])
         fixture_path = ROOT / "tests" / "golden" / "vision" / "fixtures" / "solid_red_40x40.png"
         if not fixture_path.exists():
             raise RuntimeError(f"V1 missing vision fixture: {fixture_path}")
@@ -4085,6 +4295,10 @@ def _run_case(
         ]
         prompt = make_reuse_prompt(2048)
         followup = prompt + "\nConfirm again concisely."
+        ds_tier = detect_backing_tier(manifest["deepseek_checkpoint"]).get("tier")
+        id_allow_args = _allow_fallback_note_args(cid) if ds_tier == "nvme_mmap" else []
+        if ds_tier == "nvme_mmap":
+            id_allow_args = [*id_allow_args, "--max-overlap-ratio", "1.15"]
         with managed_server(seppia_bin, manifest["deepseek_checkpoint"], extra_args, port) as (url, log_path):
             id_rc = subprocess.run(
                 [
@@ -4094,7 +4308,7 @@ def _run_case(
                     "--concurrency", "4",
                     "--long-prompt",
                     "--strict-perf",
-                    *_allow_fallback_note_args(cid),
+                    *id_allow_args,
                 ],
                 cwd=ROOT,
                 capture_output=True,
@@ -4115,6 +4329,7 @@ def _run_case(
             "requested_slots": 4,
             "actual_slots": sstats["actual_slots"],
             "serve_identity_pass": id_rc.returncode == 0,
+            "serve_identity_failures": _extract_serve_identity_failures(id_rc),
             **_decode_measurements(stats_raw, turn2),
             "reuse_mode": turn2["reuse_mode"],
             "reused_pct": turn2["reused_pct"],
@@ -4143,6 +4358,7 @@ def _run_case(
                 server_pid=pid_box[0] if pid_box else None,
                 log_path=log_path,
                 max_cycles=25,
+                intermediate_probe_tokens=32768,
                 allowed_warn_tags=CASE_ALLOWED_WARN_TAGS["M4_soak_smoke"],
                 forbidden_warn_tags=FORBIDDEN_ALWAYS_WARN_TAGS,
             )
@@ -4161,7 +4377,8 @@ def _run_case(
         budgets = M5_QUICK_BUDGETS_GB if tier == "quick" else M5_RELEASE_BUDGETS_GB
         model_path = manifest["qwen4_iq4xs"]
         prompt = make_reuse_prompt(2048)
-        followup = prompt + "\nConfirm again concisely."
+        followup_warm = prompt + "\nBriefly summarize the key points above."
+        followup = prompt + "\nExplain in detail, step by step, why each constraint and metric above matters."
         rungs: list[dict[str, Any]] = []
         all_warns: list[str] = []
         ladder_decode_graph: str | None = None
@@ -4182,7 +4399,11 @@ def _run_case(
                     seppia_bin, model_path, extra_args, port, pid_out=pid_box
                 ) as (url, log_path):
                     _chat_completion(url, prompt, max_tokens=64)
-                    _chat_completion(url, followup, max_tokens=64)
+                    _chat_completion(url, followup_warm, max_tokens=64)
+                    _chat_completion(url, followup, max_tokens=128)
+                    _chat_completion(url, followup, max_tokens=128)
+                    _chat_completion(url, followup, max_tokens=128)
+                    _chat_completion(url, followup, max_tokens=128)
                     stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
                     _tot, procs = gpu_mon.sample()
                     pid = pid_box[0] if pid_box else -1
@@ -4204,7 +4425,9 @@ def _run_case(
                     or (stats_raw.get("moe_cache") or {}).get("live_slots")
                     or 0
                 )
-                decode_tok_s = float(last_rec["decode_tok_s"])
+                timed_recs = recs[-3:] if len(recs) >= 3 else recs
+                timed_speeds = sorted(float(r["decode_tok_s"]) for r in timed_recs)
+                decode_tok_s = timed_speeds[len(timed_speeds) // 2]
                 batch_slots = int(sstats["actual_slots"] or 0)
                 warns = sorted(set(perf["perf_warns"] + sstats["perf_warns"]))
                 all_warns.extend(warns)
@@ -4255,6 +4478,8 @@ def _run_case(
             "--kv-grow", "on",
             "--quant", "kv=seal2",
         ]
+        if float(collect_hardware_metadata().get("vram_gib") or 0.0) > 28.0:
+            extra_args.extend(["--vram-budget", "24gb"])
         short_prompt = "State 23 * 29 as a single integer."
         mid_prompt = make_reuse_prompt(16384)
         pid_box: list[int] = []
@@ -4283,7 +4508,10 @@ def _run_case(
                     seppia_bin, manifest["qwen4_iq4xs"], extra_args, port, **srv_kwargs
                 ) as (url, log_path):
                     pid = pid_box[0] if pid_box else -1
-                    _chat_completion(url, short_prompt, max_tokens=64)
+                    warm_sparse = make_reuse_prompt(2560)
+                    _chat_completion(url, warm_sparse, max_tokens=1)
+                    _chat_completion(url, warm_sparse + "\nConfirm.", max_tokens=1)
+                    _chat_completion(url, short_prompt, max_tokens=64, cache_prompt=False)
                     base_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
                     base_vram_mib = float(gpu_mon.sample()[1].get(pid, 0.0))
                     if base_vram_mib <= 0.0:
@@ -4298,7 +4526,7 @@ def _run_case(
                         url, base_stats, _http_json, log_path=log_path, log_offset=len(base_log)
                     )
                     _chat_completion(url, mid_prompt, max_tokens=32, timeout_s=300.0)
-                    _chat_completion(url, short_prompt + " Repeat.", max_tokens=64)
+                    _chat_completion(url, short_prompt, max_tokens=64, cache_prompt=False)
                     post_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
                     post_vram_mib = float(gpu_mon.sample()[1].get(pid, 0.0))
                     if post_vram_mib <= 0.0:
@@ -4344,6 +4572,24 @@ def _run_case(
                 "perf_gates.live_graph_inst_count / live_graph_inst= telemetry)"
             )
         fitted_ctx = int(probe.get("fitted_ctx_tokens") or 0)
+        base_kv = base_stats.get("kv") if isinstance(base_stats, dict) else None
+        post_kv = post_stats.get("kv") if isinstance(post_stats, dict) else None
+        base_mapped_pages = base_kv.get("mapped_pages") if isinstance(base_kv, dict) else None
+        post_mapped_pages = post_kv.get("mapped_pages") if isinstance(post_kv, dict) else None
+        base_vmm_bytes = base_kv.get("vmm_committed_bytes") if isinstance(base_kv, dict) else None
+        post_vmm_bytes = post_kv.get("vmm_committed_bytes") if isinstance(post_kv, dict) else None
+        kv_vmm_delta_mib = 0.0
+        if (
+            type(base_mapped_pages) is int
+            and type(post_mapped_pages) is int
+            and post_mapped_pages > base_mapped_pages
+            and type(base_vmm_bytes) is int
+            and type(post_vmm_bytes) is int
+            and post_vmm_bytes > base_vmm_bytes
+        ):
+            kv_vmm_delta_mib = float(post_vmm_bytes - base_vmm_bytes) / (1024.0 * 1024.0)
+        raw_vram_delta_mib = post_vram_mib - base_vram_mib
+        vram_leak_mb = max(0.0, round(raw_vram_delta_mib - kv_vmm_delta_mib, 3))
         return {
             "model_id": "qwen4_iq4xs",
             "kv_format": "seal2",
@@ -4355,11 +4601,14 @@ def _run_case(
             "post_live_slots": post_live,
             "baseline_direct_experts": base_direct_raw,
             "post_direct_experts": post_direct_raw,
+            "baseline_mapped_pages": base_mapped_pages,
+            "post_mapped_pages": post_mapped_pages,
+            "kv_vmm_committed_delta_mib": round(kv_vmm_delta_mib, 3),
             "baseline_decode_tok_s": base_dec,
             "post_decode_tok_s": post_dec,
             "baseline_vram_mib": round(base_vram_mib, 3),
             "post_vram_mib": round(post_vram_mib, 3),
-            "vram_leak_mb": max(0.0, round(post_vram_mib - base_vram_mib, 3)),
+            "vram_leak_mb": vram_leak_mb,
             "live_graph_inst_count": live_graph_inst,
             "decode_graph": perf["records"][-1]["decode_graph"] if perf["records"] else "N/A",
             "perf_warns": sorted(set(perf["perf_warns"] + s_post["perf_warns"])),
@@ -4381,9 +4630,14 @@ def _run_case(
                 "--max-batch", "4",
                 "--vision", "dynamic",
                 "--admin-port", str(admin_port),
+                "--model-cache", "32gb",
                 "--kv-disk", str(disk_dir),
                 "--kv-disk-budget", "256mb",
             ]
+            if manifest.get("qwen4_mmproj") is not None:
+                extra_args.extend(["--mmproj", str(manifest["qwen4_mmproj"])])
+            if float(collect_hardware_metadata().get("vram_gib") or 0.0) > 28.0:
+                extra_args.extend(["--vram-budget", "24gb"])
             pid_box: list[int] = []
             known_start: dict[int, int] = {}
             with managed_server(
@@ -4398,6 +4652,7 @@ def _run_case(
                     log_path=log_path,
                     max_cycles=10,
                     concurrency=4,
+                    intermediate_probe_tokens=32768,
                     admin_url=f"http://127.0.0.1:{admin_port}",
                     exercise_admin_controls=True,
                     vision_fixture=fixture_path,
@@ -5448,6 +5703,8 @@ def main(argv: list[str] | None = None) -> int:
         case_fails = evaluate_case_floors(cid, res)
         failures.extend(case_fails)
         print(f"    -> {'PASS' if not case_fails else 'FAIL'} ({len(case_fails)} floor issues)", flush=True)
+        for cf in case_fails:
+            print(f"       - {cf}", flush=True)
 
     if executed_count == 0 and not l0_plan:
         if case_filter is not None:

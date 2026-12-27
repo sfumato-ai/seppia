@@ -1,11 +1,14 @@
 #include "nn/ctx.h"
+#include "test_support.h"
+
+#ifdef SEPPIA_HAS_CUDA
 #include "nn/head.h"
 #include "nn/linear.h"
 #include "nn/mlp.h"
 #include "nn/moe.h"
-#include "test_support.h"
 
 #include <cuda_bf16.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -18,6 +21,37 @@ namespace {
 
 using namespace seppia;
 
+void test_prefill_measure_grid_host_invariants() {
+    SEPPIA_TEST_EQ(nn::prefill_measure_grid(0).count, 0);
+    SEPPIA_TEST_EQ(nn::prefill_measure_grid(-16).count, 0);
+
+    for (int cap : {1, 8, 64, 256, 512, 1024, 2048, 4096}) {
+        const auto grid = nn::prefill_measure_grid(cap);
+        SEPPIA_TEST_CHECK(grid.count > 0 && grid.count <= nn::PrefillMeasureGrid::k_max_points);
+        bool has_cap = false;
+        bool has_cap_m1 = false;
+        bool has_one = false;
+        for (int i = 0; i < grid.count; ++i) {
+            const int v = grid.values[static_cast<std::size_t>(i)];
+            SEPPIA_TEST_CHECK(v >= 1 && v <= cap);
+            if (v == cap) has_cap = true;
+            if (v == cap - 1) has_cap_m1 = true;
+            if (v == 1) has_one = true;
+            for (int j = i + 1; j < grid.count; ++j) {
+                SEPPIA_TEST_CHECK(v != grid.values[static_cast<std::size_t>(j)]);
+            }
+        }
+        SEPPIA_TEST_CHECK(has_cap);
+        SEPPIA_TEST_CHECK(has_one);
+        if (cap > 1) SEPPIA_TEST_CHECK(has_cap_m1);
+    }
+
+    const auto g2048 = nn::prefill_measure_grid(2048);
+    SEPPIA_TEST_CHECK(std::find(g2048.begin(), g2048.end(), 2047) != g2048.end());
+    SEPPIA_TEST_CHECK(std::find(g2048.begin(), g2048.end(), 2033) != g2048.end());
+}
+
+#ifdef SEPPIA_HAS_CUDA
 gpu::Facts make_facts(int cc_major, int cc_minor, bool block_scaled) {
     gpu::Facts f{};
     f.cc_major = cc_major;
@@ -416,14 +450,18 @@ void test_packed_swiglu_mlp_measure_parity() {
     }
 #endif
 }
+#endif
 
 }  // namespace
 
 int main() {
     return seppia::test::run("nn_ctx_exactness_invariants", [] {
+        test_prefill_measure_grid_host_invariants();
+#ifdef SEPPIA_HAS_CUDA
         test_issue433_2047_spike_covered_by_grid();
         test_exhaustive_m_sweep_linear_moe_head();
         test_nvfp4_measure_null_data_parity_and_modes();
         test_packed_swiglu_mlp_measure_parity();
+#endif
     });
 }

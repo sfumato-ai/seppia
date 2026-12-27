@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/convert.h"
 #include "kernels/common/fp8x.cuh"
@@ -398,7 +398,7 @@ void test_fp8x_120a_blackwell_cvt(const GpuContext& ctx) {
 }  // namespace
 
 int main() {
-    if (seppia::test::skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!seppia::test::require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_fp8x", [] {
         GpuContext ctx;
         test_fp8x_exhaustive_hw_and_sw(ctx);

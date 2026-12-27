@@ -91,6 +91,8 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     state_->prefill_draft_event = cuda::Event::create();
     state_->prefill_tok_done[0] = cuda::Event::create();
     state_->prefill_tok_done[1] = cuda::Event::create();
+    state_->block_table_h2d_done[0] = cuda::Event::create();
+    state_->block_table_h2d_done[1] = cuda::Event::create();
     state_->q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
     kernels::dense::init_q8_workspace(state_->q8_workspace.data(), state_->q8_workspace.bytes(),
                                       stream_.get());
@@ -103,7 +105,8 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
 
     weights_ = load_weights(cfg_, model_, stream_.get());
-    weights_->moe_cache.bind_dispatch_change([this](bool direct) { bind_expert_dispatch(direct); });
+    weights_->moe_cache.bind_dispatch_change(
+        [this](bool direct, bool trim_inactive) { bind_expert_dispatch(direct, trim_inactive); });
     if (weights_->spill_moe != nullptr) {
         weights_->spill_moe->set_reservoir(&state_->kv_reservoir);
     }
@@ -180,6 +183,12 @@ Qwen4Runtime::~Qwen4Runtime() noexcept {
             if (state_->prefill_tok_in_flight[i]) {
                 cuda::drain_teardown(state_->prefill_tok_done[i]);
                 state_->prefill_tok_in_flight[i] = false;
+            }
+        }
+        for (std::size_t i = 0; i < state_->block_table_h2d_done.size(); ++i) {
+            if (state_->block_table_h2d_in_flight[i]) {
+                cuda::drain_teardown(state_->block_table_h2d_done[i]);
+                state_->block_table_h2d_in_flight[i] = false;
             }
         }
     }
@@ -514,8 +523,8 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         state_->ple_conv = reinterpret_cast<float*>(state_->ple_state_arena.data());
     }
 
-    const int max_bucket_rows =
-        static_cast<int>(pick_step_row_bucket(k_max_step_rows, effective_vram_bytes()));
+    const int max_bucket_rows = static_cast<int>(pick_step_row_bucket(
+        default_gdn_stash_rows(effective_vram_bytes()), effective_vram_bytes()));
     const int stash_rows =
         std::max({max_bucket_rows, state_->max_slots, state_->fitted_spec_verify_rows});
     allocate_gdn_stash(stash_rows);
@@ -767,7 +776,8 @@ std::size_t Qwen4Runtime::measure_decode_scratch_bytes(int max_batch_rows) const
     std::size_t decode_bytes = 4096;
     const int cap_rows = std::clamp(
         std::max(max_batch_rows,
-                 static_cast<int>(pick_step_row_bucket(k_max_step_rows, effective_vram_bytes()))),
+                 static_cast<int>(pick_step_row_bucket(
+                     default_gdn_stash_rows(effective_vram_bytes()), effective_vram_bytes()))),
         1, k_max_step_rows);
     const uint8_t base_probe_flags = static_cast<uint8_t>(
         (edit_plan_.is_active() ? k_step_flag_cvec_steer : uint8_t{0}) | k_step_flag_sparse_qsa |
@@ -840,12 +850,12 @@ std::size_t Qwen4Runtime::measure_step_scratch_bytes(const StepGraphKey& key) co
     return m.total_bytes();
 }
 
-std::size_t Qwen4Runtime::measure_prefill_scratch_bytes(int m_chunk) const {
+std::size_t Qwen4Runtime::measure_prefill_scratch_bytes(int m_chunk, int hc_mode_tokens) const {
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * model_.hidden;
     nn::Ctx mp = nn::Ctx::measure();
     auto hc_state = mp.alloc<__nv_bfloat16>(m_chunk, hc_dim);
-    HcPrefillCache hc_cache = init_hc_prefill_cache(mp, m_chunk);
+    HcPrefillCache hc_cache = init_hc_prefill_cache(mp, m_chunk, hc_mode_tokens);
     HcPrefillCache* const hc_cache_ptr = hc_cache.enabled ? &hc_cache : nullptr;
     auto hc_norm = hc_cache.enabled ? nn::Tensor<__nv_bfloat16>{}
                                     : mp.alloc<__nv_bfloat16>(m_chunk, hc_dim);
@@ -960,6 +970,8 @@ model::ElasticVmmResult run_qwen4_elastic_kv(State& state, Weights& weights,
         cfg.has_user_vram_limit
             ? std::nullopt
             : std::optional<std::size_t>{vram::steady_floor_bytes(is_wddm, cfg.facts.vram_bytes)};
+    const bool any_fallback = std::ranges::any_of(
+        planes, [](const model::KvVmmPlane& p) { return p.heap && p.heap->is_fallback(); });
     const int prev_pages = math::ceil_div(state.mapped_ctx, pt);
     const model::ElasticVmmContext ctx{
         .kv_planes = planes,
@@ -979,7 +991,8 @@ model::ElasticVmmResult run_qwen4_elastic_kv(State& state, Weights& weights,
         .is_wddm = is_wddm,
         .release_to_driver = release_to_driver,
         .log_prefix = "qwen4",
-        .before_remap = std::move(before_remap),
+        .before_remap = any_fallback ? before_remap : std::function<void()>{},
+        .reclaim_graphs = any_fallback ? std::function<void()>{} : std::move(before_remap),
     };
     const model::ElasticVmmResult res =
         is_grow ? model::elastic_vmm_grow(ctx, target_pages)
@@ -992,6 +1005,7 @@ model::ElasticVmmResult run_qwen4_elastic_kv(State& state, Weights& weights,
             rb.current_mapped_pages = res.mapped_pages;
             rb.init_mapped_pages = std::max(1, prev_pages);
             rb.before_remap = {};
+            rb.reclaim_graphs = {};
             (void)model::elastic_vmm_shrink(rb, std::max(1, prev_pages));
             return model::ElasticVmmResult{.mapped_pages = prev_pages,
                                            .graphs_invalidated = res.graphs_invalidated,

@@ -153,6 +153,7 @@ jobs:
               -DCMAKE_C_COMPILER=cl
               -DCMAKE_CXX_COMPILER=cl
               -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
+              -DSEPPIA_STATIC_CRT=ON
             )
           fi
           cmake -S . -B build -G Ninja \
@@ -236,21 +237,34 @@ jobs:
           $ErrorActionPreference = "Stop"
           cmake --install build --component cli --prefix stage
           $dllDir = "$env:CUDA_PATH\${{ matrix.win_dll_subdir }}"
-          Copy-Item "$dllDir\cudart64_${{ matrix.cuda_major }}.dll" stage\bin\
           Copy-Item "$dllDir\cublasLt64_${{ matrix.cuda_major }}.dll" stage\bin\
-          $crtDir = Join-Path $env:VCToolsRedistDir "x64\Microsoft.VC143.CRT"
-          foreach ($crtDll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
-            $crtSrc = Join-Path $crtDir $crtDll
-            if (-not (Test-Path $crtSrc)) { throw "Missing VC++ redist DLL: $crtSrc" }
-            Copy-Item $crtSrc stage\bin\
+          $deps = (& dumpbin /dependents stage\bin\seppia.exe 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0) {
+            throw "dumpbin /dependents failed (exit $LASTEXITCODE): $deps"
           }
-          $helpOut = (& .\stage\bin\seppia.exe --help 2>&1 | Out-String)
-          if ($LASTEXITCODE -ne 0 -or $helpOut -notmatch "usage:") {
-            throw "seppia.exe --help failed (exit $LASTEXITCODE): $helpOut"
+          Write-Host $deps
+          if ($deps -notmatch "(?i)cublasLt64_${{ matrix.cuda_major }}\.dll") {
+            throw "seppia.exe missing expected cublasLt64_${{ matrix.cuda_major }}.dll dependency"
           }
-          $doctorJson = (& .\stage\bin\seppia.exe doctor --json 2>&1 | Out-String)
-          $doctorRc = $LASTEXITCODE
-          $global:LASTEXITCODE = 0
+          if ($deps -match '(?i)(cudart(?:64|32)_\d+|vcruntime140[^.\s]*|msvcp140[^.\s]*|concrt140[^.\s]*)\.dll') {
+            throw "seppia.exe unexpectedly depends on dynamic CRT or cudart DLL: $($Matches[0])"
+          }
+          $origPath = $env:PATH
+          $cudaNorm = $env:CUDA_PATH.TrimEnd('\')
+          $env:PATH = (($origPath -split ';') | Where-Object {
+            $_ -and -not $_.TrimEnd('\').StartsWith($cudaNorm, [System.StringComparison]::OrdinalIgnoreCase)
+          }) -join ';'
+          try {
+            $helpOut = (& .\stage\bin\seppia.exe --help 2>&1 | Out-String)
+            if ($LASTEXITCODE -ne 0 -or $helpOut -notmatch "usage:") {
+              throw "seppia.exe --help failed (exit $LASTEXITCODE): $helpOut"
+            }
+            $doctorJson = (& .\stage\bin\seppia.exe doctor --json 2>&1 | Out-String)
+            $doctorRc = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+          } finally {
+            $env:PATH = $origPath
+          }
           Write-Host $doctorJson
           if ($doctorRc -ne 0 -and $doctorRc -ne 1) {
             throw "seppia.exe doctor --json failed (exit $doctorRc): $doctorJson"

@@ -736,7 +736,7 @@ void verify_fp8_safetensors_contract(const std::filesystem::path& model_dir) {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
 
     return seppia::test::run("model_contract", [] {
         test::TempDir tmp("seppia_tiny_qwen4_contract");

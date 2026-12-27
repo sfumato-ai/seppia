@@ -36,9 +36,12 @@ void test_refused_parking_pins_leave_no_pageable_note() {
     const auto store = tier::make(settings, tier::Fingerprint{}, k_full_snapshot_bytes);
     SEPPIA_TEST_CHECK(store != nullptr);
     SEPPIA_TEST_EQ(store->stats().host->used_bytes, std::size_t{0});
-    const std::vector<std::byte> payload(4096, std::byte{0x5A});
-    const auto id = store->park_bytes(tier::Entry{{1, 2, 3}, {}}, payload);
-    SEPPIA_TEST_CHECK(!id.has_value());
+    {
+        test::ScopedEnv low_ram_env("SEPPIA_HOST_RAM_MB", "32");
+        const std::vector<std::byte> payload(4096, std::byte{0x5A});
+        const auto id = store->park_bytes(tier::Entry{{1, 2, 3}, {}}, payload);
+        SEPPIA_TEST_CHECK(!id.has_value());
+    }
     SEPPIA_TEST_EQ(test::perf_engine_note_count("tier_host_pin_clamped"), std::size_t{1});
     SEPPIA_TEST_EQ(test::perf_note_count("host_pin_pageable"), std::size_t{0});
 

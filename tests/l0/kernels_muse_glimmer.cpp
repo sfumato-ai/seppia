@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/convert.h"
 #include "core/cuda_check.h"
@@ -641,7 +641,7 @@ void test_mixed_modelopt_fp8_pb_wo_and_nvfp4() {
 }  // namespace
 
 int main() {
-    if (seppia::test::skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!seppia::test::require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_muse_glimmer", [] {
         test_swa_ring_write_stage_and_commit();
         test_post_norm_eps_mutation_proof();

@@ -176,6 +176,36 @@ void MoeCache::bind_spill(models::SpillMoe& owner) {
     spill = &owner;
 }
 
+bool MoeCache::can_become_direct() const noexcept {
+    if (spill != nullptr || planes.empty() || layers.empty() || tables.size() != layers.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        const auto* table = tables[i];
+        if (table == nullptr || table->fetch_scratch_slots != 0 ||
+            layers[i].max_slots < table->experts) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::size_t MoeCache::bytes_to_full_direct() const {
+    if (!can_become_direct()) return std::numeric_limits<std::size_t>::max();
+    return moe_bytes_to_full_direct(snapshot_moe_specs(*this));
+}
+
+int MoeCache::direct_experts() const noexcept {
+    if (spill != nullptr) return 0;
+    int total = 0;
+    for (const kernels::moe::cache::Table* table : tables) {
+        if (table != nullptr && table->is_backed() && !table->active()) {
+            total += table->experts;
+        }
+    }
+    return total;
+}
+
 void MoeCache::report(std::span<gpu::LayerExpertPlan> placement) const {
     const auto report_layer = [&](int id, int live, int fetch) {
         auto layer = std::ranges::find(placement, id, &gpu::LayerExpertPlan::layer);
@@ -195,7 +225,7 @@ void MoeCache::report(std::span<gpu::LayerExpertPlan> placement) const {
 }
 
 void MoeCache::fill(int device, Stream stream,
-                        const std::function<void(bool)>& bind_dispatch) {
+                    const std::function<void(bool, bool)>& bind_dispatch, bool allow_direct) {
     cuda::DeviceGuard guard(device);
     if (spill) return spill->fill(stream);
     if (planes.empty() || layers.empty()) return;
@@ -208,7 +238,8 @@ void MoeCache::fill(int device, Stream stream,
         ledger.verify(std::span(&dev_res, 1));
     };
     std::vector<int> counts;
-    bool remap_only = false;
+    bool remap_only = !allow_direct;
+    direct_dispatch_ready_ = false;
     for (;;) {
         verify();
         const auto base = snapshot_moe_specs(*this);
@@ -273,11 +304,13 @@ void MoeCache::fill(int device, Stream stream,
                 table->min_occupied_slots = table->experts;
             }
             try {
-                bind_dispatch(true);
+                bind_dispatch(true, false);
                 verify();
+                direct_dispatch_ready_ = true;
             } catch (const admission::Exhausted&) {
                 cuda::sync_setup(stream);
                 remap_only = true;
+                direct_dispatch_ready_ = false;
                 std::vector<int> floor_counts(layers.size());
                 for (std::size_t i = 0; i < layers.size(); ++i) {
                     floor_counts[i] = layers[i].floor_slots;
@@ -289,7 +322,7 @@ void MoeCache::fill(int device, Stream stream,
                     table.min_occupied_slots = layers[i].floor_slots;
                     table.has_remapped = true;
                 }
-                bind_dispatch(false);
+                bind_dispatch(false, true);
                 verify();
                 perf::state().note_engine("expert_dispatch_pressure",
                                           "recalculated expert storage for the prepared graphs");
@@ -352,22 +385,26 @@ void MoeCache::commit_slots(std::span<const int> counts, Stream stream) {
             }
         }
         table.min_occupied_slots = counts[i];
-        table.has_remapped = !(counts[i] == table.experts && table.fetch_scratch_slots == 0);
+        table.has_remapped = !allow_direct_expert_dispatch(
+            direct_dispatch_ready_, counts[i] == table.experts && table.fetch_scratch_slots == 0);
     }
     layer_live_slots.assign(counts.begin(), counts.end());
 
     if (any_shrunk) {
-        if (on_dispatch_change_) on_dispatch_change_(false);
+        if (on_dispatch_change_) on_dispatch_change_(false, false);
     } else if (any_grew) {
-        const bool all_direct = std::ranges::all_of(tables, [](const auto* table) {
+        const bool all_slots_direct = std::ranges::all_of(tables, [](const auto* table) {
             return table->live_slots == table->experts && table->fetch_scratch_slots == 0;
         });
+        const bool all_direct =
+            allow_direct_expert_dispatch(direct_dispatch_ready_, all_slots_direct);
         if (all_direct && on_dispatch_change_) {
             try {
-                on_dispatch_change_(true);
+                on_dispatch_change_(true, false);
             } catch (const admission::Exhausted&) {
+                direct_dispatch_ready_ = false;
                 for (auto* table : tables) table->has_remapped = true;
-                on_dispatch_change_(false);
+                on_dispatch_change_(false, true);
                 perf::state().note("expert_dispatch_pressure",
                                    "retained remapped expert dispatch under VRAM pressure");
             }
@@ -495,6 +532,7 @@ ElasticApplyResult MoeCacheView::apply(
     };
     ops.pool_size = [&]() { return pool.size(); };
     ops.before_remap = before_remap;
+    ops.trim_pools = [stream]() { cuda::trim_device_mem_pools(stream); };
     ops.reclaim_caches = reclaim_caches;
     ops.lower_floor = lower_floor;
     if (input.is_wddm) {
@@ -575,9 +613,11 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
         (!ctx.is_initial_map && !cache.layers.empty())
             ? (ctx.elastic_headroom_bytes > 0
                    ? ctx.elastic_headroom_bytes
-                   : (bank && bank->runtime_headroom_bytes > 0
-                          ? bank->runtime_headroom_bytes
-                          : (!shrink ? vram::k_min_safety_bytes : std::size_t{0})))
+                   : (!shrink
+                          ? (bank && bank->runtime_headroom_bytes > 0
+                                 ? bank->runtime_headroom_bytes
+                                 : vram::k_min_safety_bytes)
+                          : std::size_t{0}))
             : std::size_t{0};
     const ElasticStepInput input{
         .current_mapped_pages = cur,
@@ -595,6 +635,7 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
     };
 
     auto reclaim_caches = [&]() {
+        if (ctx.reclaim_graphs) ctx.reclaim_graphs();
         if (ctx.drafter != nullptr) ctx.drafter->clear_caches();
         cuda::trim_device_mem_pools(ctx.stream);
     };
@@ -616,7 +657,8 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
     const ElasticApplyResult applied =
         cache.apply(input, kv, heaps, ctx.reservoir, ctx.stream, ctx.before_remap, reclaim_caches,
                     lower_floor, snapshot_kv, snapshot_moe);
-    result.graphs_invalidated = applied.graphs_invalidated;
+    result.graphs_invalidated =
+        applied.graphs_invalidated || (applied.caches_reclaimed && static_cast<bool>(ctx.reclaim_graphs));
     result.oom_clamped = applied.oom_clamped;
     if (applied.plan.is_noop && !applied.applied) return result;
 
@@ -678,10 +720,12 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
         throw;
     }
 
-    if (shrink && !cache.layers.empty()) {
+    if (shrink && !cache.layers.empty() &&
+        applied.plan.clamped_target_pages <= std::max(1, ctx.init_mapped_pages)) {
         bool still_degraded = false;
         for (std::size_t i = 0; i < cache.layers.size(); ++i) {
-            const int cur_slots = i < applied.plan.counts.size() ? applied.plan.counts[i] : cache.live[i];
+            const int cur_slots =
+                i < applied.plan.counts.size() ? applied.plan.counts[i] : cache.live[i];
             still_degraded |= cur_slots < cache.layers[i].max_slots;
         }
         if (still_degraded) {
@@ -725,6 +769,7 @@ models::ElasticCacheState summarize_elastic_cache_state(const MoeCache& bank,
         }
         return out;
     }
+    out.direct_experts = bank.direct_experts();
     if (bank.has_planes()) {
         out.live_slots = bank.live_slots;
         out.max_slots = bank.max_slots;
@@ -773,6 +818,7 @@ SpillStats summarize_spill_stats(const MoeCache& bank, const models::SpillMoe* s
         .table_count = static_cast<int>(bank.tables.size()),
         .live_slots = bank.live_slots,
         .max_slots = bank.max_slots,
+        .direct_experts = bank.direct_experts(),
         .off_gpu_expert_bytes = off_gpu_bytes,
     };
     const SpillStats spill_stats = spill != nullptr ? spill->stats() : SpillStats{};

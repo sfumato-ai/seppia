@@ -2627,7 +2627,8 @@ void test_openapi_spec_endpoint() {
         SEPPIA_TEST_EQ(opt_res->get_header_value("Allow"), std::string("GET, HEAD"));
     }
     {
-        SEPPIA_TEST_CHECK(!serve::public_route_needs_key("/openapi.json"));
+        const serve::RouteMatch spec_route = serve::match_route("/openapi.json", false, false);
+        SEPPIA_TEST_CHECK(spec_route.route != nullptr && !serve::route_needs_key(*spec_route.route));
         serve::ServerOptions auth_opts;
         auth_opts.api_key = "api-secret";
         auth_opts.admin_api_key = "admin-secret";

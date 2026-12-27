@@ -395,6 +395,14 @@ constexpr bool should_use_prefill_moe(bool is_prefill, int tokens, int decode_li
 }
 
 inline constexpr int k_max_step_rows = 128;
+inline constexpr int k_tight_gdn_stash_rows = 48;
+inline constexpr std::size_t k_wide_gdn_stash_vram_floor = std::size_t{16} << 30;
+
+constexpr int default_gdn_stash_rows(std::size_t vram_bytes) noexcept {
+    return (vram_bytes > 0 && vram_bytes < k_wide_gdn_stash_vram_floor)
+               ? k_tight_gdn_stash_rows
+               : k_max_step_rows;
+}
 
 inline constexpr std::array<uint8_t, 13> k_step_row_buckets = {
     1, 4, 8, 16, 20, 24, 32, 48, 64, 80, 96, 112, 128};

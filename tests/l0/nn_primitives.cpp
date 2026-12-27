@@ -5,7 +5,7 @@
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "l0_q8.h"
 #include "models/common/graph.h"
 #include "nn/ctx.h"
@@ -755,7 +755,7 @@ void test_nemochonk_squared_relu_tanh_and_nongated_moe(Rng& rng, const GpuContex
         const std::size_t ws_bytes = std::max<std::size_t>(wb.scratch_bytes, 256);
         const std::size_t cnt_elems = std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 1u);
         DeviceArray<uint8_t> d_ws(ws_bytes);
-        DeviceArray<uint32_t> d_cnt(cnt_elems);
+        auto d_cnt = DeviceArray<uint32_t>::zeroed(cnt_elems);
         const kernels::moe::Workspace mws{d_ws.get(), ws_bytes, d_cnt.get(),
                                           cnt_elems * sizeof(uint32_t)};
         DeviceArray<__nv_bfloat16> d_out(std::size_t(k_m) * k_h);
@@ -1508,7 +1508,8 @@ void test_moe_nvfp4_fp16tc_outlier_and_batch_r32(Rng& rng, const GpuContext& gpu
     const auto wb = moe.workspace_bytes(32, 32);
     SEPPIA_TEST_CHECK(wb.scratch_bytes >= kernels::moe::nvfp4_bf16tc_scratch_bytes(32, shape));
     DeviceArray<uint8_t> d_ws(wb.scratch_bytes);
-    DeviceArray<uint32_t> d_cnt(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 1u));
+    auto d_cnt = DeviceArray<uint32_t>::zeroed(
+        std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 1u));
     const kernels::moe::Workspace mws{d_ws.get(), wb.scratch_bytes, d_cnt.get(), wb.counter_bytes};
 
     for (int r : {1, 8, 16, 24, 32}) {
@@ -1673,7 +1674,7 @@ void test_linear_mid_m_no_bf16_dequant_dead_zone(Rng& rng, GpuContext& gpu) {
 }
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("nn_primitives", [] {
         Rng rng{20261204};
         GpuContext gpu;

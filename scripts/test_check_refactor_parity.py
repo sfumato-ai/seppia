@@ -301,7 +301,7 @@ def test_end_to_end_snapshot_and_compare_cases() -> None:
                 "tests": [
                     {"name": "core_math", "properties": [{"name": "LABELS", "value": ["cpu", "mt"]}]},
                     {"name": "models_qwen4", "properties": [{"name": "LABELS", "value": ["cpu"]}]},
-                    {"name": "l0_batch", "properties": [{"name": "LABELS", "value": ["l0", "sanitizer_fast"]}]},
+                    {"name": "l0_batch", "properties": [{"name": "LABELS", "value": ["l0", "sanitizer_kernel"]}]},
                 ]
             },
         )
@@ -325,7 +325,7 @@ def test_end_to_end_snapshot_and_compare_cases() -> None:
         assert before["ctest_tests"] == ["core_math", "l0_batch", "models_qwen4"], before["ctest_tests"]
         assert before["ctest_labels"] == {
             "core_math": ["cpu", "mt"],
-            "l0_batch": ["l0", "sanitizer_fast"],
+            "l0_batch": ["l0", "sanitizer_kernel"],
             "models_qwen4": ["cpu"],
         }, before["ctest_labels"]
         assert before["exported_symbols"]["seppia_T"] == ["seppia::models::register_all()"]
@@ -392,7 +392,7 @@ def test_end_to_end_snapshot_and_compare_cases() -> None:
         bad_drop_san = copy.deepcopy(before)
         bad_drop_san["ctest_labels"]["l0_batch"] = ["l0"]
         ok, rep = rp.compare_snapshots(before, bad_drop_san, {})
-        assert not ok and any("l0_batch" in ln and "sanitizer_fast" in ln for ln in rep), rep
+        assert not ok and any("l0_batch" in ln and "sanitizer_kernel" in ln for ln in rep), rep
 
         ok_extra_lbl = copy.deepcopy(before)
         ok_extra_lbl["ctest_labels"]["models_qwen4"] = ["cpu", "mt"]
@@ -436,12 +436,148 @@ def test_end_to_end_snapshot_and_compare_cases() -> None:
         assert not ok_empty and any("no checkable" in ln for ln in rep_empty), rep_empty
 
 
+def test_test_and_prod_consolidation_modes() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td)
+        good_matrix = work / "matrix_ok.json"
+        good_matrix.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "status": "PASS",
+                    "missing_cells": 0,
+                    "missing_binaries": [],
+                    "invalid_entries": 0,
+                    "total_entries": 12,
+                }
+            ),
+            encoding="utf-8",
+        )
+        good_purge = work / "purge_ok.json"
+        good_purge.write_text(
+            json.dumps(
+                {
+                    "status": "PASS",
+                    "killed_by_old": 25,
+                    "killed_by_new": 27,
+                    "uncovered_by_new": [],
+                    "covered_branches_old": 400,
+                    "covered_branches_new": 420,
+                    "equiv_ok_before": 1,
+                    "equiv_ok_after": 1,
+                }
+            ),
+            encoding="utf-8",
+        )
+        bad_purge = work / "purge_bad.json"
+        bad_purge.write_text(json.dumps({"status": "PASS", "killed_by_old": 0}), encoding="utf-8")
+
+        before = {
+            "compile_flags": {
+                "src/models/qwen4/mtp/slots.cpp": ["-O3"],
+                "src/models/qwen35/mtp/slots.cpp": ["-O3"],
+                "src/engine/fake.cpp": ["-O3"],
+                "tests/l0/old_clone.cpp": ["-O3", "-fno-fast-math", "-ffp-contract=off"],
+                "tests/l0/surviving.cpp": ["-O3", "-fno-fast-math", "-ffp-contract=off"],
+            },
+            "ctest_tests": ["cpu_a", "cpu_b", "l0_old", "l0_surviving", "l0_life"],
+            "ctest_labels": {
+                "cpu_a": ["cpu", "mt"],
+                "cpu_b": ["cpu"],
+                "l0_old": ["l0", "sanitizer_kernel"],
+                "l0_surviving": ["l0", "sanitizer_kernel"],
+                "l0_life": ["l0", "sanitizer_lifecycle"],
+            },
+            "source_markers": {
+                "perf_note": 4,
+                "nvtx": 2,
+                "register_model": 6,
+                "files_scanned": 10,
+                "perf_note_tags": ["mtp_batch_embed_host", "unpinned_host"],
+            },
+        }
+
+        # 1. --allow-test-consolidation fails without receipts
+        after_tc = copy.deepcopy(before)
+        after_tc["compile_flags"].pop("tests/l0/old_clone.cpp")
+        after_tc["ctest_tests"] = ["cpu_a", "l0_surviving", "l0_life"]
+        after_tc["ctest_labels"] = {
+            "cpu_a": ["cpu", "mt"],
+            "l0_surviving": ["l0", "sanitizer_kernel"],
+            "l0_life": ["l0", "sanitizer_lifecycle"],
+        }
+        ok, rep = rp.compare_snapshots(before, after_tc, {}, allow_test_consolidation=True)
+        assert not ok and any("--matrix-receipt" in ln for ln in rep), rep
+
+        # Fails with vacuous purge receipt
+        ok, rep = rp.compare_snapshots(
+            before, after_tc, {}, allow_test_consolidation=True, matrix_receipt=good_matrix, purge_receipt=bad_purge
+        )
+        assert not ok and any("invalid purge receipt" in ln for ln in rep), rep
+
+        # Passes with both valid receipts
+        ok, rep = rp.compare_snapshots(
+            before, after_tc, {}, allow_test_consolidation=True, matrix_receipt=good_matrix, purge_receipt=good_purge
+        )
+        assert ok, rep
+
+        # Fails if conserved label class (sanitizer_lifecycle) is emptied
+        emptied_lbl = copy.deepcopy(after_tc)
+        emptied_lbl["ctest_labels"].pop("l0_life")
+        ok, rep = rp.compare_snapshots(
+            before, emptied_lbl, {}, allow_test_consolidation=True, matrix_receipt=good_matrix, purge_receipt=good_purge
+        )
+        assert not ok and any("sanitizer_lifecycle" in ln for ln in rep), rep
+
+        # Fails if surviving L0 test drops -fno-fast-math / -ffp-contract=off
+        bad_fp = copy.deepcopy(after_tc)
+        bad_fp["compile_flags"]["tests/l0/surviving.cpp"] = ["-O3"]
+        ok, rep = rp.compare_snapshots(
+            before, bad_fp, {}, allow_test_consolidation=True, matrix_receipt=good_matrix, purge_receipt=good_purge
+        )
+        assert not ok and any("-fno-fast-math" in ln for ln in rep), rep
+
+        # 2. --allow-prod-consolidation with --deleted-tu, N:1 --rename-map, and unique perf_note_tags
+        after_pc = copy.deepcopy(before)
+        after_pc["compile_flags"].pop("src/engine/fake.cpp")
+        after_pc["compile_flags"].pop("src/models/qwen4/mtp/slots.cpp")
+        after_pc["compile_flags"].pop("src/models/qwen35/mtp/slots.cpp")
+        after_pc["compile_flags"]["src/models/common/spec/mtp.cpp"] = ["-O3"]
+        after_pc["source_markers"]["perf_note"] = 2
+        after_pc["source_markers"]["perf_note_tags"] = ["mtp_batch_embed_host", "unpinned_host"]
+        rmap = {
+            "src/models/qwen4/mtp/slots.cpp": ["src/models/common/spec/mtp.cpp"],
+            "src/models/qwen35/mtp/slots.cpp": ["src/models/common/spec/mtp.cpp"],
+        }
+        ok, rep = rp.compare_snapshots(
+            before, after_pc, rmap, allow_prod_consolidation=True, deleted_tus={"src/engine/fake.cpp"}
+        )
+        assert ok, rep
+
+        # Fails if a unique perf_note tag disappears
+        drop_tag = copy.deepcopy(after_pc)
+        drop_tag["source_markers"]["perf_note_tags"] = ["unpinned_host"]
+        ok, rep = rp.compare_snapshots(
+            before, drop_tag, rmap, allow_prod_consolidation=True, deleted_tus={"src/engine/fake.cpp"}
+        )
+        assert not ok and any("mtp_batch_embed_host" in ln for ln in rep), rep
+
+        # Fails if register_model drops
+        drop_reg = copy.deepcopy(after_pc)
+        drop_reg["source_markers"]["register_model"] = 5
+        ok, rep = rp.compare_snapshots(
+            before, drop_reg, rmap, allow_prod_consolidation=True, deleted_tus={"src/engine/fake.cpp"}
+        )
+        assert not ok and any("register_model" in ln for ln in rep), rep
+
+
 def main() -> int:
     test_windows_paths_and_flag_extraction()
     test_source_markers_ignore_comments_strings_and_include_guards()
     test_cuda_kernels_overloads_and_anon_ns_normalization()
     test_end_to_end_snapshot_and_compare_cases()
-    print("PASS test_check_refactor_parity (4/4 suites)")
+    test_test_and_prod_consolidation_modes()
+    print("PASS test_check_refactor_parity (5/5 suites)")
     return 0
 
 

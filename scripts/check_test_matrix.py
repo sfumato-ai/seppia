@@ -1,0 +1,957 @@
+#!/usr/bin/env python3
+"""Two-stage portable matrix completeness gate (Stage-1 --static, Stage-2 --verify-ledger)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+import gate_contract as gc  # noqa: E402
+
+ROOT = gc.ROOT
+
+# Monotonic Phase A axis activation (Wave T0 -> T1 -> T2 -> T3 -> deleted in T4 when M1..M10 lock).
+PHASE_A_AXES: frozenset[str] = frozenset({"M3", "M4_static", "M7", "M8"})
+ALL_KNOWN_AXES: frozenset[str] = frozenset(
+    {"M1", "M2", "M3", "M4", "M4_static", "M5", "M6", "M7", "M8", "M9", "M10"}
+)
+
+CPP_EXTS = frozenset({".h", ".hpp", ".cuh", ".cpp", ".cc", ".cu", ".c"})
+_COMMENT_OR_STR_RE = re.compile(
+    r'("(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*[\s\S]*?\*/)'
+)
+_STRING_LIT_RE = re.compile(r'^(?:"(?:\\.|[^"\\\n])*"\s*)+$')
+
+# Matches all 5 perf-note APIs:
+#   1. perf::state().note(...)
+#   2. perf::state().note_engine(...)
+#   3. EnginePerf::note_engine(...) / *.note_engine(...)
+#   4. record_worker_note(...)
+#   5. record_note(...)
+_PERF_NOTE_CALL_RE = re.compile(
+    r"\b(?:"
+    r"(?:perf::state\s*\(\s*\)|[A-Za-z_]\w*)\s*(?:\.|->)\s*(?:note_engine|note|record_worker_note|record_note)"
+    r"|EnginePerf::note_engine"
+    r"|RequestScope::record_note"
+    r"|(?<![.:>])record_worker_note"
+    r"|(?<![.:>])record_note"
+    r")\s*\("
+)
+
+# Exact internal forwarding helpers that accept a const char* tag forwarded from literal call sites.
+_PERF_NOTE_FORWARDERS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("src/core/memory.cpp", "perf_key"),
+        ("src/models/common/graph_host.h", "fallback_note_tag"),
+        ("src/models/common/host_table.cpp", "clamp_note_key"),
+        ("src/models/common/host_table.cpp", "alloc_fail_note"),
+        ("src/models/inkling2/forward.cpp", "fallback_note"),
+    }
+)
+
+# Forwarding helper call patterns to also extract their callers' literal perf-note tags.
+_FORWARDER_CALL_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
+    (re.compile(r"\breplay_or_emit\s*\("), 4),
+    (re.compile(r"\bselect_host_table_cache_bytes\s*\("), 3),
+    (re.compile(r"\benable_direct_io\s*\("), 1),
+)
+
+_RAW_ADD_TEST_RE = re.compile(r"\badd_test\s*\(")
+_SEPPIA_ADD_TEST_RE = re.compile(r"\bseppia_add_test\s*\(([^)]*)\)", re.DOTALL)
+_ARCH_FAMILY_ENUM_RE = re.compile(r"enum\s+class\s+ArchFamily\b[^{]*\{([^}]*)\}", re.DOTALL)
+_ROUTE_ID_ENUM_RE = re.compile(r"enum\s+class\s+RouteId\b[^{]*\{([^}]*)\}", re.DOTALL)
+_ROUTE_ENTRY_RE = re.compile(
+    r"\{\s*RouteId::([A-Za-z_]\w*)\s*,\s*\"([^\"]+)\"\s*,\s*PathMatch::([A-Za-z_]\w*)\s*,"
+    r"\s*([^,]+),\s*([A-Za-z0-9_| \t\n]+),\s*AuthMode::([A-Za-z_]\w*)\s*,"
+    r"\s*ExecLane::([A-Za-z_]\w*)",
+    re.DOTALL,
+)
+_CLI_COMMANDS_RE = re.compile(r"k_commands\s*\{\s*\{([\s\S]*?)\}\s*\}\s*;")
+_CLI_CMD_ITEM_RE = re.compile(r'\{\s*"([A-Za-z0-9_-]+)"\s*,')
+_STRUCT_OPTIONS_RE = re.compile(r"\bstruct\s+Options\s*\{([\s\S]*?)\n\};")
+_OPTION_FIELD_RE = re.compile(r"\b([A-Za-z_]\w*)\s*(?:=[^;]*|\{[^;]*\})?\s*;")
+_LEGACY_ROUTE_HELPERS: tuple[str, ...] = (
+    "is_mode_a_public_path",
+    "is_mode_b_public_path",
+    "is_mode_b_admin_path",
+    "is_public_post_path",
+    "allowed_public_methods",
+    "allowed_admin_methods",
+    "public_route_needs_key",
+    "is_admin_route",
+    "admin_path_needs_key",
+    "protocol_for_path",
+)
+_RAW_ROUTE_CMP_RE = re.compile(r'\b(?:req\.path|req_path|path|p)\s*==\s*"/')
+_SEED_LINE_RE = re.compile(r"^[A-Za-z0-9_.-]+\s+0x[0-9a-fA-F]+\s+[A-Za-z0-9_.:=-]+\s+[A-Za-z0-9_#.:/-]+$")
+_LEGACY_L0_HEADERS: tuple[str, ...] = (
+    "tests/l0/l0_common.h",
+    "tests/l0/test_gpu_utils.h",
+    "tests/l0/l0_quant_helpers.h",
+)
+
+
+def strip_cpp_comments_keep_strings(text: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if tok.startswith("//"):
+            return ""
+        if tok.startswith("/*"):
+            return "\n" * tok.count("\n")
+        return tok
+
+    return _COMMENT_OR_STR_RE.sub(_repl, text)
+
+
+def _split_call_args(text: str, open_paren_end: int) -> tuple[list[str], int]:
+    """Parse balanced C++ call arguments starting right after '('."""
+    args: list[str] = []
+    depth_p = 1
+    depth_b = 0
+    depth_k = 0
+    in_str: str | None = None
+    start = open_paren_end
+    i = open_paren_end
+    n = len(text)
+    while i < n and depth_p > 0:
+        ch = text[i]
+        if in_str is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            i += 1
+            continue
+        if ch == "(":
+            depth_p += 1
+        elif ch == ")":
+            depth_p -= 1
+            if depth_p == 0:
+                args.append(text[start:i].strip())
+                return args, i + 1
+        elif ch == "{":
+            depth_b += 1
+        elif ch == "}" and depth_b > 0:
+            depth_b -= 1
+        elif ch == "[":
+            depth_k += 1
+        elif ch == "]" and depth_k > 0:
+            depth_k -= 1
+        elif ch == "," and depth_p == 1 and depth_b == 0 and depth_k == 0:
+            args.append(text[start:i].strip())
+            start = i + 1
+        i += 1
+    return args, i
+
+
+def _extract_string_literal(expr: str) -> str | None:
+    s = expr.strip()
+    if not _STRING_LIT_RE.match(s):
+        return None
+    parts = re.findall(r'"((?:\\.|[^"\\\n])*)"', s)
+    return "".join(parts) if parts else None
+
+
+def _is_declaration_prefix(text: str, start: int) -> bool:
+    prefix = text[max(0, start - 64) : start].rstrip()
+    return bool(re.search(r"\b(?:void|bool|auto|virtual|static|inline|override)\s*$", prefix))
+
+
+def extract_perf_note_tags_from_text(raw_text: str, rel: str = "") -> tuple[set[str], list[str]]:
+    """Extract literal perf-note tags and non-literal violations from one C++ source string."""
+    tags: set[str] = set()
+    violations: list[str] = []
+    clean = strip_cpp_comments_keep_strings(raw_text)
+
+    for m in _PERF_NOTE_CALL_RE.finditer(clean):
+        if _is_declaration_prefix(clean, m.start()):
+            continue
+        args, _ = _split_call_args(clean, m.end())
+        if len(args) < 2:
+            continue
+        tag_arg = args[0].strip()
+        lit = _extract_string_literal(tag_arg)
+        if lit is not None:
+            if not lit:
+                ln = clean.count("\n", 0, m.start()) + 1
+                violations.append(f"{rel}:{ln}: empty perf-note tag literal in {m.group(0).strip()}")
+            else:
+                tags.add(lit)
+        elif (rel, tag_arg) in _PERF_NOTE_FORWARDERS:
+            continue
+        else:
+            ln = clean.count("\n", 0, m.start()) + 1
+            violations.append(
+                f"{rel}:{ln}: non-literal perf-note tag '{tag_arg}' in {m.group(0).strip()}"
+            )
+
+    for pat, arg_idx in _FORWARDER_CALL_PATTERNS:
+        for m in pat.finditer(clean):
+            if _is_declaration_prefix(clean, m.start()):
+                continue
+            args, _ = _split_call_args(clean, m.end())
+            if len(args) > arg_idx:
+                lit = _extract_string_literal(args[arg_idx])
+                if lit:
+                    tags.add(lit)
+            elif pat.pattern.startswith(r"\bselect_host_table_cache_bytes") and len(args) == 4:
+                lit = _extract_string_literal(args[2])
+                if lit:
+                    tags.add(lit)
+
+    return tags, violations
+
+
+def extract_perf_notes(repo_root: Path) -> tuple[set[str], list[str]]:
+    """Extract all literal perf-note tags and report any non-literal tag violations."""
+    tags: set[str] = set()
+    violations: list[str] = []
+
+    for sub in ("src", "include"):
+        base = repo_root / sub
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in CPP_EXTS:
+                continue
+            rel = path.relative_to(repo_root).as_posix()
+            if rel in ("src/core/perf.h", "src/core/perf.cpp"):
+                continue
+            raw = path.read_text(encoding="utf-8", errors="replace")
+            file_tags, file_violations = extract_perf_note_tags_from_text(raw, rel)
+            tags.update(file_tags)
+            violations.extend(file_violations)
+
+    return tags, violations
+
+
+def extract_arch_families(repo_root: Path) -> set[str]:
+    model_h = repo_root / "src" / "models" / "common" / "model.h"
+    if not model_h.is_file():
+        return set()
+    clean = strip_cpp_comments_keep_strings(model_h.read_text(encoding="utf-8", errors="replace"))
+    m = _ARCH_FAMILY_ENUM_RE.search(clean)
+    if not m:
+        return set()
+    out: set[str] = set()
+    for raw_item in m.group(1).split(","):
+        tok = raw_item.split("=", 1)[0].strip()
+        if tok and tok != "unknown":
+            out.add(tok)
+    return out
+
+
+def extract_sm_archs(repo_root: Path) -> set[str]:
+    presets = repo_root / "CMakePresets.json"
+    if not presets.is_file():
+        return set()
+    doc = json.loads(presets.read_text(encoding="utf-8"))
+    archs: set[str] = set()
+    for cfg in doc.get("configurePresets", []):
+        cv = cfg.get("cacheVariables") or {}
+        raw = str(cv.get("CMAKE_CUDA_ARCHITECTURES", ""))
+        for tok in raw.split(";"):
+            t = tok.strip()
+            if t:
+                archs.add(f"sm_{t}")
+    return archs
+
+
+def extract_cmake_tests(cmake_text: str) -> dict[str, dict[str, object]]:
+    no_comments = re.sub(r"#[^\n]*", "", cmake_text)
+    tests: dict[str, dict[str, object]] = {}
+    for m in _SEPPIA_ADD_TEST_RE.finditer(no_comments):
+        toks = m.group(1).split()
+        if len(toks) < 2:
+            continue
+        label, name = toks[0], toks[1]
+        rest = set(toks[2:])
+        labels = {label}
+        if "MT" in rest:
+            labels.add("mt")
+        if "SANITIZER_KERNEL" in rest:
+            labels.add("sanitizer_kernel")
+        if "SANITIZER_LIFECYCLE" in rest:
+            labels.add("sanitizer_lifecycle")
+        entry = tests.setdefault(name, {"labels": set(), "tokens": []})
+        entry["labels"] = set(entry["labels"]) | labels
+        entry["tokens"] = [*entry["tokens"], toks]
+    return tests
+
+
+def extract_http_routes(repo_root: Path) -> tuple[list[str], list[dict[str, str]]]:
+    routes_h = repo_root / "src" / "serve" / "routes.h"
+    if not routes_h.is_file():
+        return [], []
+    clean = strip_cpp_comments_keep_strings(routes_h.read_text(encoding="utf-8", errors="replace"))
+    enum_ids: list[str] = []
+    m = _ROUTE_ID_ENUM_RE.search(clean)
+    if m:
+        for raw_item in m.group(1).split(","):
+            tok = raw_item.split("=", 1)[0].strip()
+            if tok:
+                enum_ids.append(tok)
+    entries: list[dict[str, str]] = []
+    for rm in _ROUTE_ENTRY_RE.finditer(clean):
+        entries.append(
+            {
+                "id": rm.group(1),
+                "pattern": rm.group(2),
+                "match": rm.group(3),
+                "methods": " ".join(rm.group(4).split()),
+                "listeners": " ".join(rm.group(5).split()),
+                "auth": rm.group(6),
+                "lane": rm.group(7),
+            }
+        )
+    return enum_ids, entries
+
+
+def extract_cli_commands(repo_root: Path) -> list[str]:
+    main_cpp = repo_root / "src" / "cli" / "main.cpp"
+    if not main_cpp.is_file():
+        return []
+    clean = strip_cpp_comments_keep_strings(main_cpp.read_text(encoding="utf-8", errors="replace"))
+    m = _CLI_COMMANDS_RE.search(clean)
+    if not m:
+        return []
+    return _CLI_CMD_ITEM_RE.findall(m.group(1))
+
+
+def extract_options_fields(repo_root: Path) -> list[str]:
+    engine_h = repo_root / "include" / "seppia" / "engine.h"
+    if not engine_h.is_file():
+        return []
+    clean = strip_cpp_comments_keep_strings(engine_h.read_text(encoding="utf-8", errors="replace"))
+    m = _STRUCT_OPTIONS_RE.search(clean)
+    if not m:
+        return []
+    fields: list[str] = []
+    for raw_line in m.group(1).splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "(" in line:
+            continue
+        fm = _OPTION_FIELD_RE.search(line)
+        if fm:
+            fields.append(fm.group(1))
+    return fields
+
+
+def check_m3_static(repo_root: Path) -> list[str]:
+    errors: list[str] = []
+    routes_h = repo_root / "src" / "serve" / "routes.h"
+    if not routes_h.is_file():
+        errors.append("M3: src/serve/routes.h missing")
+    else:
+        enum_ids, entries = extract_http_routes(repo_root)
+        if not enum_ids or not entries:
+            errors.append("M3: src/serve/routes.h has empty RouteId enum or k_http_routes table")
+        elif enum_ids != [e["id"] for e in entries]:
+            errors.append(
+                f"M3: src/serve/routes.h RouteId enum ({len(enum_ids)}) != k_http_routes entries ({len(entries)})"
+            )
+
+    for rel in (
+        "src/serve/http.cpp",
+        "src/serve/admin.cpp",
+        "src/serve/auth.h",
+        "src/serve/openapi.cpp",
+        "src/serve/reactor.cpp",
+    ):
+        fp = repo_root / rel
+        if not fp.is_file():
+            continue
+        clean = strip_cpp_comments_keep_strings(fp.read_text(encoding="utf-8", errors="replace"))
+        if rel in ("src/serve/http.cpp", "src/serve/openapi.cpp", "src/serve/reactor.cpp"):
+            if '#include "serve/routes.h"' not in clean:
+                errors.append(f"M3: {rel} must #include \"serve/routes.h\"")
+        for legacy in _LEGACY_ROUTE_HELPERS:
+            if re.search(rf"\b{re.escape(legacy)}\b", clean):
+                errors.append(f"M3: {rel} retains legacy route helper '{legacy}' (route via src/serve/routes.h)")
+        if rel in ("src/serve/http.cpp", "src/serve/admin.cpp", "src/serve/reactor.cpp"):
+            for rm in _RAW_ROUTE_CMP_RE.finditer(clean):
+                ln = clean.count("\n", 0, rm.start()) + 1
+                errors.append(f"M3: {rel}:{ln} compares route path string directly (switch on RouteId)")
+
+    cmake_path = repo_root / "CMakeLists.txt"
+    if cmake_path.is_file():
+        cmake_raw = cmake_path.read_text(encoding="utf-8", errors="replace")
+        cmake_clean = re.sub(r"#[^\n]*", "", cmake_raw)
+        if "seppia_static_library(seppia_cli_args_host" not in cmake_clean:
+            errors.append("M3: CMakeLists.txt missing pure-host seppia_cli_args_host library")
+        tests = extract_cmake_tests(cmake_raw)
+        for req_test in ("serve_route_contract", "cli_flag_contract"):
+            info = tests.get(req_test)
+            if not info or "cpu" not in info["labels"]:
+                errors.append(f"M3: CMakeLists.txt missing seppia_add_test(cpu {req_test} ...)")
+
+    cmds = extract_cli_commands(repo_root)
+    args_cpp = repo_root / "src" / "cli" / "args.cpp"
+    if not cmds:
+        errors.append("M3: src/cli/main.cpp missing k_commands table")
+    elif not args_cpp.is_file():
+        errors.append("M3: src/cli/args.cpp missing")
+    else:
+        args_clean = strip_cpp_comments_keep_strings(args_cpp.read_text(encoding="utf-8", errors="replace"))
+        if "all_command_schemas(" not in args_clean:
+            errors.append("M3: src/cli/args.cpp missing all_command_schemas()")
+        for cmd in cmds:
+            if f'"{cmd}"' not in args_clean:
+                errors.append(f"M3: subcommand '{cmd}' from main.cpp missing from all_command_schemas()")
+
+    opt_fields = extract_options_fields(repo_root)
+    flag_contract = repo_root / "tests" / "cpu" / "cli" / "flag_contract.cpp"
+    if not flag_contract.is_file():
+        errors.append("M3: tests/cpu/cli/flag_contract.cpp missing")
+    elif opt_fields:
+        fc_clean = strip_cpp_comments_keep_strings(flag_contract.read_text(encoding="utf-8", errors="replace"))
+        for fld in opt_fields:
+            if f'"{fld}"' not in fc_clean:
+                errors.append(
+                    f"M3: seppia::Options field '{fld}' is not bound or listed in tests/cpu/cli/flag_contract.cpp"
+                )
+
+    route_contract = repo_root / "tests" / "cpu" / "serve" / "route_contract.cpp"
+    if not route_contract.is_file():
+        errors.append("M3: tests/cpu/serve/route_contract.cpp missing")
+
+    return errors
+
+
+def check_m7_static(repo_root: Path) -> list[str]:
+    errors: list[str] = []
+    _, entries = extract_http_routes(repo_root)
+    if not entries:
+        errors.append("M7: cannot verify route AuthMode (src/serve/routes.h empty or missing)")
+    else:
+        for e in entries:
+            if e["auth"] not in ("none", "public_key", "admin_key"):
+                errors.append(f"M7: route '{e['pattern']}' has invalid AuthMode '{e['auth']}'")
+            if e["listeners"] == "k_admin_mode_b" and e["pattern"] != "/admin" and e["auth"] != "admin_key":
+                errors.append(
+                    f"M7: admin-only route '{e['pattern']}' must require AuthMode::admin_key (got {e['auth']})"
+                )
+
+    admin_cpp = repo_root / "src" / "serve" / "admin.cpp"
+    if admin_cpp.is_file():
+        adm_text = strip_cpp_comments_keep_strings(admin_cpp.read_text(encoding="utf-8", errors="replace"))
+        if "resolve_lora_path(" not in adm_text:
+            errors.append("M7: src/serve/admin.cpp missing resolve_lora_path() path-jail")
+
+    route_contract = repo_root / "tests" / "cpu" / "serve" / "route_contract.cpp"
+    if not route_contract.is_file():
+        errors.append("M7: tests/cpu/serve/route_contract.cpp missing")
+    else:
+        rc_text = strip_cpp_comments_keep_strings(route_contract.read_text(encoding="utf-8", errors="replace"))
+        if "lora_dir_path_jail" not in rc_text or "auth_and_listener" not in rc_text:
+            errors.append("M7: tests/cpu/serve/route_contract.cpp missing auth/listener or lora_dir_path_jail checks")
+
+    flag_contract = repo_root / "tests" / "cpu" / "cli" / "flag_contract.cpp"
+    if not flag_contract.is_file():
+        errors.append("M7: tests/cpu/cli/flag_contract.cpp missing")
+    else:
+        fc_text = strip_cpp_comments_keep_strings(flag_contract.read_text(encoding="utf-8", errors="replace"))
+        if "cache_isolation" not in fc_text:
+            errors.append("M7: tests/cpu/cli/flag_contract.cpp missing cache_isolation checks")
+
+    return errors
+
+
+def build_static_expected_ledger(
+    repo_root: Path, axes: set[str]
+) -> tuple[set[str] | None, set[tuple[str, str, str]] | None]:
+    expected_bins: set[str] = set()
+    expected_cells: set[tuple[str, str, str]] = set()
+    _, routes = extract_http_routes(repo_root)
+    cmds = extract_cli_commands(repo_root)
+    opt_fields = extract_options_fields(repo_root)
+
+    if "M3" in axes:
+        expected_bins.update({"serve_route_contract", "cli_flag_contract"})
+        for r in routes:
+            expected_cells.add(("M3", r["pattern"], "mode_a_b_contract"))
+        for cmd in cmds:
+            expected_cells.add(("M3", f"cmd:{cmd}", "schema_full_sweep"))
+        for fld in opt_fields:
+            expected_cells.add(("M3", f"option:{fld}", "options_ratchet"))
+    if "M7" in axes:
+        expected_bins.update({"serve_route_contract", "cli_flag_contract"})
+        for r in routes:
+            expected_cells.add(("M7", r["pattern"], "auth_and_listener"))
+        expected_cells.add(("M7", "/admin/lora/load", "lora_dir_path_jail"))
+        expected_cells.add(("M7", "cache_isolation", "off_conflicts_reject"))
+
+    return (expected_bins or None), (expected_cells or None)
+
+
+def check_m8_static(repo_root: Path) -> list[str]:
+    errors: list[str] = []
+    cmake_path = repo_root / "CMakeLists.txt"
+    targets_cmake = repo_root / "cmake" / "SeppiaTargets.cmake"
+    if not cmake_path.is_file():
+        return ["M8: CMakeLists.txt missing"]
+    if not targets_cmake.is_file():
+        errors.append("M8: cmake/SeppiaTargets.cmake missing")
+        targets_text = ""
+    else:
+        targets_text = targets_cmake.read_text(encoding="utf-8", errors="replace")
+        for kw in ("MT", "SANITIZER_KERNEL", "SANITIZER_LIFECYCLE", "TIMEOUT", "RUN_SERIAL"):
+            if kw not in targets_text:
+                errors.append(f"M8: cmake/SeppiaTargets.cmake seppia_add_test missing keyword '{kw}'")
+
+    cmake_raw = cmake_path.read_text(encoding="utf-8", errors="replace")
+    cmake_clean = re.sub(r"#[^\n]*", "", cmake_raw)
+
+    # Zero raw add_test() in CMakeLists.txt
+    for m in _RAW_ADD_TEST_RE.finditer(cmake_clean):
+        ln = cmake_clean.count("\n", 0, m.start()) + 1
+        errors.append(f"M8: CMakeLists.txt:{ln} uses raw add_test(); route through seppia_add_test")
+
+    # MSVC /we4062 (CXX + CUDA -Xcompiler) and GCC/Clang -Werror=switch
+    if "/we4062" not in cmake_clean:
+        errors.append("M8: CMakeLists.txt seppia_apply_warnings missing MSVC /we4062")
+    if not re.search(r"-Xcompiler=[^\n\"]*/we4062", cmake_clean):
+        errors.append("M8: CMakeLists.txt seppia_apply_warnings missing CUDA -Xcompiler=.../we4062")
+    if "-Werror=switch" not in cmake_clean:
+        errors.append("M8: CMakeLists.txt seppia_apply_warnings missing -Werror=switch")
+
+    # Runtime families dynamic extraction & 1:1 probe.cpp + ArchFamily check
+    try:
+        rt_families = gc.parse_runtime_families(cmake_path)
+    except RuntimeError as exc:
+        errors.append(f"M8: {exc}")
+        rt_families = ()
+    arch_families = extract_arch_families(repo_root)
+    for fam in rt_families:
+        probe = repo_root / "src" / "models" / fam / "probe.cpp"
+        if not probe.is_file():
+            errors.append(f"M8: runtime family '{fam}' missing src/models/{fam}/probe.cpp")
+        if arch_families and fam not in arch_families:
+            errors.append(f"M8: runtime family '{fam}' missing from ArchFamily enum in model.h")
+
+    # Test relabeling checks (nn_ctx / nn_ctx_exactness_invariants pure-host; core_cuda_memory / tier_auto_pin_note l0)
+    tests = extract_cmake_tests(cmake_raw)
+    for pure_host_test in ("nn_ctx", "nn_ctx_exactness_invariants"):
+        info = tests.get(pure_host_test)
+        if not info:
+            errors.append(f"M8: test '{pure_host_test}' not registered via seppia_add_test")
+        else:
+            has_core_host = any("seppia_core_host" in toks for toks in info["tokens"])
+            if not has_core_host or "cpu" not in info["labels"]:
+                errors.append(
+                    f"M8: test '{pure_host_test}' must have pure-host seppia_core_host -L cpu registration"
+                )
+    for l0_relabel in ("core_cuda_memory", "tier_auto_pin_note"):
+        info = tests.get(l0_relabel)
+        if not info:
+            errors.append(f"M8: test '{l0_relabel}' not registered via seppia_add_test")
+        elif "l0" not in info["labels"] or "cpu" in info["labels"]:
+            errors.append(
+                f"M8: test '{l0_relabel}' must be labeled 'l0' (not 'cpu'), got {sorted(info['labels'])}"
+            )
+
+    # Single NVCC-free L0 harness + legacy headers deleted
+    harness = repo_root / "tests" / "common" / "l0_harness.h"
+    if not harness.is_file():
+        errors.append("M8: tests/common/l0_harness.h missing")
+    else:
+        h_text = harness.read_text(encoding="utf-8", errors="replace")
+        gpu_sup = repo_root / "tests" / "common" / "gpu_support.h"
+        combined_text = h_text + ("\n" + gpu_sup.read_text(encoding="utf-8", errors="replace") if gpu_sup.is_file() else "")
+        for sym in ("uninit(", "zeroed(", "guarded(", "require_gpu(", "run_gpu("):
+            if sym not in combined_text:
+                errors.append(f"M8: tests/common/l0_harness.h (or included gpu_support.h) missing required API '{sym}'")
+    for legacy in _LEGACY_L0_HEADERS:
+        if (repo_root / legacy).exists():
+            errors.append(f"M8: legacy L0 header '{legacy}' still exists (must be folded into l0_harness.h)")
+
+    # Regression seed bank
+    seeds = repo_root / "tests" / "regressions" / "seeds.txt"
+    if not seeds.is_file():
+        errors.append("M8: tests/regressions/seeds.txt missing")
+    else:
+        valid_seeds = 0
+        for idx, line in enumerate(seeds.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            if not _SEED_LINE_RE.match(s):
+                errors.append(f"M8: tests/regressions/seeds.txt:{idx} malformed seed entry: {s!r}")
+            else:
+                valid_seeds += 1
+        if valid_seeds == 0:
+            errors.append("M8: tests/regressions/seeds.txt contains 0 regression seed entries")
+
+    # Shared gate_contract.py wiring
+    gate_contract_py = repo_root / "scripts" / "gate_contract.py"
+    if not gate_contract_py.is_file():
+        errors.append("M8: scripts/gate_contract.py missing")
+    for consumer in ("scripts/premerge_gate.py", "scripts/check_cuda_sanitizers.py", "scripts/check_sdk_install.py"):
+        cp = repo_root / consumer
+        if not cp.is_file() or "gate_contract" not in cp.read_text(encoding="utf-8", errors="replace"):
+            errors.append(f"M8: {consumer} must import shared scripts/gate_contract.py")
+
+    for hdr_err in gc.scan_public_headers(repo_root / "include" / "seppia"):
+        errors.append(f"M8: {hdr_err}")
+    for cfg_err in gc.verify_sdk_config_crt_guard(repo_root / "cmake" / "SeppiaConfig.cmake.in"):
+        errors.append(f"M8: {cfg_err}")
+    for token in (
+        "SEPPIA_STATIC_CRT",
+        "CMAKE_MSVC_RUNTIME_LIBRARY",
+        "CMAKE_CUDA_RUNTIME_LIBRARY",
+        "CUDA::cudart_static",
+        "_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR",
+    ):
+        if token not in cmake_clean:
+            errors.append(f"M8: CMakeLists.txt missing Windows/SDK ABI token '{token}'")
+    if not re.search(
+        r"if\s*\(\s*SEPPIA_STATIC_CRT\s*\)\s*add_compile_definitions\s*\(\s*_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR\s*\)",
+        cmake_clean,
+    ):
+        errors.append(
+            "M8: CMakeLists.txt must gate _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR strictly under if(SEPPIA_STATIC_CRT)"
+        )
+    sdk_abi_info = tests.get("sdk_headers_abi")
+    if not sdk_abi_info or "cpu" not in sdk_abi_info["labels"]:
+        errors.append("M8: test 'sdk_headers_abi' must be registered via seppia_add_test(cpu ...)")
+    cuda_wf = repo_root / ".github" / "workflows" / "cuda-compile.yml"
+    if not cuda_wf.is_file():
+        errors.append("M8: .github/workflows/cuda-compile.yml missing")
+    else:
+        wf_text = cuda_wf.read_text(encoding="utf-8", errors="replace")
+        for token in ("windows-cuda:", "cu134", "SEPPIA_STATIC_CRT", "dumpbin"):
+            if token not in wf_text:
+                errors.append(
+                    f"M8: .github/workflows/cuda-compile.yml missing Windows CUDA CI coverage token '{token}'"
+                )
+
+    return errors
+
+
+def run_static_check(repo_root: Path, axes: set[str]) -> tuple[bool, dict, list[str]]:
+    errors: list[str] = []
+    tags: set[str] = set()
+    if "M3" in axes:
+        errors.extend(check_m3_static(repo_root))
+    if "M4_static" in axes or "M4" in axes:
+        tags, m4_errs = extract_perf_notes(repo_root)
+        errors.extend(f"M4_static: {e}" for e in m4_errs)
+    if "M7" in axes:
+        errors.extend(check_m7_static(repo_root))
+    if "M8" in axes:
+        errors.extend(check_m8_static(repo_root))
+    _, routes = extract_http_routes(repo_root)
+    cmds = extract_cli_commands(repo_root)
+    summary = {
+        "mode": "static",
+        "axes": sorted(axes),
+        "runtime_families": list(gc.parse_runtime_families(repo_root / "CMakeLists.txt"))
+        if (repo_root / "CMakeLists.txt").is_file()
+        else [],
+        "http_routes_count": len(routes),
+        "cli_commands_count": len(cmds),
+        "perf_note_tags_count": len(tags),
+        "sm_archs": sorted(extract_sm_archs(repo_root)),
+        "error_count": len(errors),
+        "status": "PASS" if not errors else "FAIL",
+    }
+    return not errors, summary, errors
+
+
+def validate_ledger_entry(entry: object, source_desc: str) -> tuple[bool, str]:
+    if not isinstance(entry, dict):
+        return False, f"{source_desc}: JSONL entry must be an object"
+    for key in ("axis", "item", "cell", "mode", "assertions_passed"):
+        if key not in entry:
+            return False, f"{source_desc}: missing required field '{key}'"
+    axis = entry["axis"]
+    if not isinstance(axis, str) or axis not in ALL_KNOWN_AXES:
+        return False, f"{source_desc}: invalid axis {axis!r}"
+    if not isinstance(entry["item"], str) or not entry["item"].strip():
+        return False, f"{source_desc}: empty/non-string item"
+    if not isinstance(entry["cell"], str) or not entry["cell"].strip():
+        return False, f"{source_desc}: empty/non-string cell"
+    ap = entry["assertions_passed"]
+    if isinstance(ap, bool) or not isinstance(ap, int) or ap < 1:
+        return False, f"{source_desc}: assertions_passed must be int >= 1 (got {ap!r})"
+    mode = entry["mode"]
+    if mode == "positive":
+        okind = entry.get("oracle_kind")
+        if okind not in gc.VALID_POSITIVE_ORACLES:
+            return (
+                False,
+                f"{source_desc}: mode=positive requires oracle_kind in {sorted(gc.VALID_POSITIVE_ORACLES)} (got {okind!r})",
+            )
+    elif mode == "negative":
+        rkind = entry.get("rejection_kind")
+        if rkind not in gc.VALID_NEGATIVE_REJECTIONS:
+            return (
+                False,
+                f"{source_desc}: mode=negative requires rejection_kind in {sorted(gc.VALID_NEGATIVE_REJECTIONS)} (got {rkind!r})",
+            )
+    else:
+        return False, f"{source_desc}: invalid mode {mode!r} (expected 'positive' or 'negative')"
+    return True, ""
+
+
+def verify_ledger(
+    ledger_dir: Path,
+    *,
+    expected_binaries: set[str] | None = None,
+    expected_cells: set[tuple[str, str, str]] | None = None,
+    axes: set[str] | None = None,
+) -> tuple[bool, dict, list[str]]:
+    errors: list[str] = []
+    if not ledger_dir.is_dir():
+        err = f"ledger directory does not exist: {ledger_dir}"
+        return (
+            False,
+            {
+                "schema_version": 1,
+                "mode": "verify-ledger",
+                "status": "FAIL",
+                "axes": sorted(axes or ()),
+                "binaries_checked": 0,
+                "missing_binaries": sorted(expected_binaries or ()),
+                "cells_checked": 0,
+                "missing_cells": len(expected_cells or ()),
+                "invalid_entries": 1,
+            },
+            [err],
+        )
+
+    files = sorted(p for p in ledger_dir.iterdir() if p.is_file())
+    seen_binaries: set[str] = set()
+    executed_cells: set[tuple[str, str, str]] = set()
+    invalid_entries = 0
+    total_entries = 0
+
+    for fp in files:
+        m = gc.LEDGER_FILENAME_RE.match(fp.name)
+        if not m:
+            invalid_entries += 1
+            errors.append(f"unexpected ledger filename '{fp.name}' (expected <test_name>.<pid>.jsonl)")
+            continue
+        test_name = m.group("test")
+        seen_binaries.add(test_name)
+        lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+        non_empty = [ln for ln in lines if ln.strip()]
+        if not non_empty:
+            invalid_entries += 1
+            errors.append(f"{fp.name}: empty ledger file")
+            continue
+        for idx, raw_ln in enumerate(lines, 1):
+            if not raw_ln.strip():
+                continue
+            total_entries += 1
+            try:
+                obj = json.loads(raw_ln)
+            except json.JSONDecodeError as exc:
+                invalid_entries += 1
+                errors.append(f"{fp.name}:{idx}: invalid JSON ({exc})")
+                continue
+            ok, msg = validate_ledger_entry(obj, f"{fp.name}:{idx}")
+            if not ok:
+                invalid_entries += 1
+                errors.append(msg)
+                continue
+            executed_cells.add((obj["axis"], obj["item"], obj["cell"]))
+
+    if total_entries == 0:
+        errors.append(f"ledger directory '{ledger_dir}' contains 0 verified records")
+
+    missing_bins: list[str] = []
+    if expected_binaries is not None:
+        missing_bins = sorted(expected_binaries - seen_binaries)
+        for b in missing_bins:
+            errors.append(f"missing ledger file for expected test binary '{b}'")
+
+    missing_cells_list: list[tuple[str, str, str]] = []
+    if expected_cells is not None:
+        req = {c for c in expected_cells if not axes or c[0] in axes}
+        missing_cells_list = sorted(req - executed_cells)
+        for ax, it, cl in missing_cells_list:
+            errors.append(f"missing required matrix cell ({ax}, {it}, {cl})")
+
+    receipt = {
+        "schema_version": 1,
+        "mode": "verify-ledger",
+        "status": "PASS" if not errors else "FAIL",
+        "axes": sorted(axes or ()),
+        "binaries_checked": len(seen_binaries),
+        "missing_binaries": missing_bins,
+        "cells_checked": len(executed_cells),
+        "missing_cells": len(missing_cells_list),
+        "invalid_entries": invalid_entries,
+        "total_entries": total_entries,
+    }
+    return not errors, receipt, errors
+
+
+def validate_matrix_receipt(path: Path) -> tuple[bool, list[str]]:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return False, [f"cannot read matrix receipt '{path}': {exc}"]
+    if not isinstance(doc, dict):
+        return False, [f"matrix receipt '{path}' is not a JSON object"]
+    errs: list[str] = []
+    if doc.get("status") != "PASS":
+        errs.append(f"matrix receipt status is {doc.get('status')!r} (expected 'PASS')")
+    if doc.get("missing_cells", 1) != 0:
+        errs.append(f"matrix receipt has missing_cells={doc.get('missing_cells')}")
+    if doc.get("missing_binaries"):
+        errs.append(f"matrix receipt has missing_binaries={doc.get('missing_binaries')}")
+    if doc.get("invalid_entries", 1) != 0:
+        errs.append(f"matrix receipt has invalid_entries={doc.get('invalid_entries')}")
+    if int(doc.get("total_entries", 0)) <= 0:
+        errs.append("matrix receipt has 0 total_entries")
+    return not errs, errs
+
+
+def _load_expected_binaries(
+    build_dir: Path | None,
+    label: str | None,
+    expected_bins_path: Path | None,
+) -> set[str] | None:
+    if expected_bins_path is not None:
+        raw = json.loads(expected_bins_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            raise ValueError("--expected-binaries JSON must be a list of test names")
+        return {str(x) for x in raw}
+    if build_dir is not None:
+        tests = gc.discover_ctest_json(build_dir, label=label)
+        return {str(t["name"]) for t in tests if isinstance(t, dict) and t.get("name")}
+    return None
+
+
+def _load_surface_cells(surface_path: Path | None) -> set[tuple[str, str, str]] | None:
+    if surface_path is None:
+        return None
+    raw = json.loads(surface_path.read_text(encoding="utf-8"))
+    cells_raw = raw.get("cells") if isinstance(raw, dict) else raw
+    if not isinstance(cells_raw, list):
+        raise ValueError("--surface JSON must contain a 'cells' list")
+    out: set[tuple[str, str, str]] = set()
+    for item in cells_raw:
+        if isinstance(item, dict):
+            out.add((str(item["axis"]), str(item["item"]), str(item["cell"])))
+        elif isinstance(item, list) and len(item) == 3:
+            out.add((str(item[0]), str(item[1]), str(item[2])))
+        else:
+            raise ValueError(f"invalid surface cell entry: {item!r}")
+    return out
+
+
+def _parse_axes(raw: str | None) -> set[str]:
+    if not raw:
+        return set(PHASE_A_AXES)
+    axes = {tok.strip() for tok in raw.split(",") if tok.strip()}
+    bad = sorted(axes - ALL_KNOWN_AXES)
+    if bad:
+        raise ValueError(f"unknown matrix axis(es): {bad}; valid: {sorted(ALL_KNOWN_AXES)}")
+    return axes
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Two-stage portable test matrix completeness gate")
+    ap.add_argument("--repo", default=str(ROOT), help="Repository root directory")
+    ap.add_argument("--static", action="store_true", help="Run Stage-1 build-free static checks")
+    ap.add_argument("--verify-ledger", action="store_true", help="Run Stage-2 per-run ledger verification")
+    ap.add_argument("--strict", action="store_true", help="Fail closed (exit 1) on any violation")
+    ap.add_argument("--axes", default=None, help="Comma-separated axes (default: active PHASE_A_AXES)")
+    ap.add_argument("--ledger-dir", default=None, help=f"Ledger directory (default: ${gc.LEDGER_ENV_VAR})")
+    ap.add_argument("--build", default=None, help="CMake build dir to cross-check expected CTest binaries")
+    ap.add_argument("--label", default=None, help="Optional CTest label filter when using --build")
+    ap.add_argument("--expected-binaries", default=None, help="JSON list of expected test names")
+    ap.add_argument("--surface", default=None, help="JSON surface cells file to enforce 100%% execution")
+    ap.add_argument("--receipt-out", default=None, help="Optional JSON receipt output path")
+    args = ap.parse_args(argv)
+
+    if not args.static and not args.verify_ledger:
+        args.static = True
+
+    try:
+        axes = _parse_axes(args.axes)
+    except ValueError as exc:
+        print(f"check_test_matrix error: {exc}", file=sys.stderr)
+        return 2
+
+    repo_root = Path(args.repo).resolve()
+    all_ok = True
+    receipt: dict = {}
+
+    if args.static:
+        ok, summary, errs = run_static_check(repo_root, axes)
+        receipt = summary
+        if ok:
+            print(
+                f"check_test_matrix --static OK (axes={','.join(summary['axes'])}, "
+                f"families={len(summary['runtime_families'])}, "
+                f"perf_tags={summary['perf_note_tags_count']})"
+            )
+        else:
+            all_ok = False
+            print(f"check_test_matrix --static FAILED ({len(errs)} violation(s)):", file=sys.stderr)
+            for e in errs:
+                print(f"  - {e}", file=sys.stderr)
+
+    if args.verify_ledger:
+        raw_dir = args.ledger_dir or os.environ.get(gc.LEDGER_ENV_VAR, "").strip()
+        if not raw_dir:
+            print(f"check_test_matrix error: --verify-ledger requires --ledger-dir or ${gc.LEDGER_ENV_VAR}", file=sys.stderr)
+            return 2
+        try:
+            exp_bins = _load_expected_binaries(
+                Path(args.build) if args.build else None,
+                args.label,
+                Path(args.expected_binaries) if args.expected_binaries else None,
+            )
+            exp_cells = _load_surface_cells(Path(args.surface) if args.surface else None)
+        except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
+            print(f"check_test_matrix error: {exc}", file=sys.stderr)
+            return 2
+
+        if exp_bins is None and exp_cells is None and (axes & {"M3", "M7"}):
+            exp_bins, exp_cells = build_static_expected_ledger(repo_root, axes)
+
+        ok, ledger_receipt, errs = verify_ledger(
+            Path(raw_dir),
+            expected_binaries=exp_bins,
+            expected_cells=exp_cells,
+            axes=axes,
+        )
+        receipt = ledger_receipt
+        if ok:
+            print(
+                f"check_test_matrix --verify-ledger OK (binaries={ledger_receipt['binaries_checked']}, "
+                f"cells={ledger_receipt['cells_checked']}, entries={ledger_receipt['total_entries']})"
+            )
+        else:
+            all_ok = False
+            print(f"check_test_matrix --verify-ledger FAILED ({len(errs)} violation(s)):", file=sys.stderr)
+            for e in errs:
+                print(f"  - {e}", file=sys.stderr)
+
+    if args.receipt_out:
+        out_p = Path(args.receipt_out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    return 0 if (all_ok or not args.strict) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

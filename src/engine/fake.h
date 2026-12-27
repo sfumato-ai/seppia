@@ -73,6 +73,7 @@ class FakeEngine final : public Engine {
         return config_.supports_prompt_logprobs;
     }
     std::size_t resident_vram_bytes() const noexcept override;
+    bool can_sleep_to_ram() const noexcept override;
     bool sleep_to_ram(std::size_t ram_floor_bytes) override;
     bool wake_from_ram() override;
     bool is_parked() const noexcept override;

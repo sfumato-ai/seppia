@@ -1,5 +1,5 @@
 #include "l0_q8.h"
-#include "l0_quant_helpers.h"
+#include "l0_harness.h"
 
 #include "core/convert.h"
 #include "core/graph.h"
@@ -1062,7 +1062,7 @@ bool test_hc_read_prefill(const GpuContext& ctx, Rng& rng) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     bool do_bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;

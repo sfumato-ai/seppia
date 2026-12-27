@@ -1,5 +1,7 @@
 #include "cli/validate_core.h"
 
+#include "core/json.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -105,6 +107,17 @@ int32_t argmax_token(std::span<const float> logits) {
     if (logits.empty()) throw std::invalid_argument("empty logits vector");
     if (!all_finite(logits)) throw std::invalid_argument("non-finite value in logits vector");
     return static_cast<int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+}
+
+double argmax_logit_gap(std::span<const float> logits, int32_t token_id) {
+    const int32_t best = argmax_token(logits);
+    if (token_id < 0 || static_cast<std::size_t>(token_id) >= logits.size()) {
+        throw std::out_of_range("emitted token id " + std::to_string(token_id) +
+                                " out of logits range [0, " + std::to_string(logits.size()) + ")");
+    }
+    if (best == token_id) return 0.0;
+    return static_cast<double>(logits[static_cast<std::size_t>(best)]) -
+           static_cast<double>(logits[static_cast<std::size_t>(token_id)]);
 }
 
 StageMetrics compare_logits(const nlohmann::json& golden, std::span<const float> logits) {
@@ -377,7 +390,7 @@ GoldenDocument parse_golden_document(const nlohmann::json& root) {
             if (!item.at("messages").is_array()) {
                 throw std::invalid_argument("golden case '" + gc.name + "' messages must be an array");
             }
-            gc.messages = nlohmann::ordered_json::parse(item.at("messages").dump());
+            gc.messages = parse::json_checked<nlohmann::ordered_json>(item.at("messages").dump());
         }
         gc.prefill = item.at("prefill");
         if (item.contains("decode")) {
@@ -495,6 +508,10 @@ int32_t argmax_token(std::span<const float> logits) {
     return validate_core::argmax_token(logits);
 }
 
+double argmax_logit_gap(std::span<const float> logits, int32_t token_id) {
+    return validate_core::argmax_logit_gap(logits, token_id);
+}
+
 StageMetrics compare_golden_logits(const nlohmann::json& golden, std::span<const float> logits) {
     return validate_core::compare_logits(golden, logits);
 }
@@ -514,7 +531,7 @@ LogitsBinaryHeader read_logits_binary_header(std::istream& in) {
     in.read(header_str.data(), static_cast<std::streamsize>(header_bytes));
     if (!in) throw std::runtime_error("truncated logits file header");
 
-    nlohmann::json doc = nlohmann::json::parse(header_str);
+    nlohmann::json doc = parse::json_checked<nlohmann::json>(header_str);
     if (!doc.is_object() || !doc.contains("vocab_size") || !doc.contains("cases") ||
         !doc.at("cases").is_array()) {
         throw std::runtime_error("invalid logits file header schema");

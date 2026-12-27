@@ -4,7 +4,7 @@
 #include "core/gguf.h"
 #include "core/log.h"
 
-#include <nlohmann/json.hpp>
+#include "core/json.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -52,7 +52,7 @@ bool read_gguf_kv(const gguf::File& file, Sampling& s) {
 
 bool read_generation_config(std::string_view raw_json, Sampling& s) {
     try {
-        const auto cfg = nlohmann::json::parse(raw_json);
+        const auto cfg = parse::json_checked<nlohmann::json>(raw_json);
         const auto read_f = [&](const char* key, double lo, double hi, float& dst, bool open_lo = false) {
             const auto it = cfg.find(key);
             if (it == cfg.end() || !it->is_number()) return;
@@ -70,7 +70,7 @@ bool read_generation_config(std::string_view raw_json, Sampling& s) {
         read_f("frequency_penalty", -2.0, 2.0, s.frequency_penalty);
         read_f("repetition_penalty", 0.0, k_max_repeat_penalty, s.repeat_penalty, true);
         read_f("repeat_penalty", 0.0, k_max_repeat_penalty, s.repeat_penalty, true);
-    } catch (const nlohmann::json::exception&) {
+    } catch (const std::exception&) {
         return false;
     }
     return true;

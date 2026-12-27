@@ -43,6 +43,40 @@ constexpr int batch_tree_nodes(int active_slots, int verify_row_cap, int max_dra
     return nodes >= 4 ? nodes : 0;
 }
 
+struct CanonicalBatchTreeWidths {
+    std::array<int, 4> widths{};
+    std::array<int, 4> buckets{};
+    int count = 0;
+
+    constexpr int floor_width(int cap) const noexcept {
+        int best = 0;
+        for (int i = 0; i < count; ++i) {
+            const int w = widths[static_cast<std::size_t>(i)];
+            if (w <= cap) best = w;
+        }
+        return best;
+    }
+};
+static_assert(std::is_trivially_copyable_v<CanonicalBatchTreeWidths>);
+
+constexpr CanonicalBatchTreeWidths canonical_batch_tree_widths(int active_slots, int verify_row_cap,
+                                                               int max_nodes = 8) noexcept {
+    CanonicalBatchTreeWidths out{};
+    if (active_slots < 2 || verify_row_cap <= 0 || max_nodes < 4) return out;
+    for (const int k : {4, 5, 6, 8}) {
+        if (k > max_nodes || active_slots * k > verify_row_cap) continue;
+        const int b = models::pick_verify_bucket_rows(active_slots * k);
+        if (out.count > 0 && out.buckets[static_cast<std::size_t>(out.count - 1)] == b) {
+            out.widths[static_cast<std::size_t>(out.count - 1)] = k;
+        } else if (out.count == 0 || out.widths[static_cast<std::size_t>(out.count - 1)] != k) {
+            out.widths[static_cast<std::size_t>(out.count)] = k;
+            out.buckets[static_cast<std::size_t>(out.count)] = b;
+            ++out.count;
+        }
+    }
+    return out;
+}
+
 constexpr int effective_verify_row_cap(int active_slots, int max_verify_rows,
                                        bool has_offloaded_experts) noexcept {
     if (active_slots <= 0 || max_verify_rows <= active_slots) {
@@ -59,6 +93,23 @@ constexpr int effective_verify_row_cap(int active_slots, int max_verify_rows,
         capped_rows = std::min(capped_rows, offloaded_cap);
     }
     return models::floor_verify_bucket_rows(capped_rows);
+}
+
+struct WarmVerifyCaps {
+    int solo_rows = 0;
+    int batch_rows = 0;
+};
+static_assert(std::is_trivially_copyable_v<WarmVerifyCaps>);
+static_assert(!std::is_polymorphic_v<WarmVerifyCaps>);
+
+constexpr WarmVerifyCaps compute_warm_verify_caps(int max_slots, int max_verify_rows,
+                                                  bool has_offloaded_experts) noexcept {
+    const int clamped = models::floor_verify_bucket_rows(max_verify_rows);
+    const int solo = std::min(clamped, effective_verify_row_cap(1, clamped, has_offloaded_experts));
+    const int batch_slots = std::min(4, std::max(1, max_slots));
+    const int batch =
+        std::min(clamped, effective_verify_row_cap(batch_slots, clamped, has_offloaded_experts));
+    return {solo, batch};
 }
 
 struct SlotDraftCandidate {
@@ -106,6 +157,7 @@ class DraftCostModel {
     double best_chained_rate() const noexcept;
     bool is_unmeasured(int rows) const noexcept;
     bool is_configured() const noexcept { return is_configured_; }
+    bool has_offloaded_experts() const noexcept { return has_offloaded_experts_; }
 
     int choose_solo_tree_rows(float exp_tokens_5, float exp_tokens_8,
                               bool deterministic = false) const noexcept;

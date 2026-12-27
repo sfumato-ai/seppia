@@ -1,5 +1,39 @@
 @PACKAGE_INIT@
 
+set(SEPPIA_VERSION "@PROJECT_VERSION@")
+set(SEPPIA_STATIC_CRT "@SEPPIA_STATIC_CRT@")
+set(SEPPIA_SDK_MSVC_CRT "MD")
+
+if(MSVC)
+  if(SEPPIA_STATIC_CRT)
+    message(FATAL_ERROR
+      "Seppia SDK was packaged with SEPPIA_STATIC_CRT=ON (/MT). "
+      "Rebuild and install COMPONENT sdk with -DSEPPIA_STATIC_CRT=OFF (/MD).")
+  endif()
+  if(DEFINED CMAKE_MSVC_RUNTIME_LIBRARY AND NOT CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL "")
+    if(NOT CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "DLL")
+      message(FATAL_ERROR
+        "Seppia SDK (seppia::sdk) is built with the dynamic MSVC CRT (/MD, MultiThreaded*DLL), "
+        "but CMAKE_MSVC_RUNTIME_LIBRARY is '${CMAKE_MSVC_RUNTIME_LIBRARY}'. "
+        "Use MultiThreadedDLL / MultiThreadedDebugDLL to avoid LNK2038 RuntimeLibrary mismatch.")
+    endif()
+  endif()
+  foreach(_v IN ITEMS
+      CMAKE_CXX_FLAGS
+      CMAKE_CXX_FLAGS_RELEASE
+      CMAKE_CXX_FLAGS_DEBUG
+      CMAKE_CXX_FLAGS_RELWITHDEBINFO
+      CMAKE_CXX_FLAGS_MINSIZEREL)
+    if(DEFINED ${_v} AND "${${_v}}" MATCHES "(^|[ \t])[-/]MTd?([ \t]|$)")
+      message(FATAL_ERROR
+        "Seppia SDK (seppia::sdk) is built with the dynamic MSVC CRT (/MD), "
+        "but ${_v} selects static CRT (/MT). "
+        "Switch the consumer to /MD (MultiThreadedDLL) to avoid LNK2038 RuntimeLibrary mismatch.")
+    endif()
+  endforeach()
+  unset(_v)
+endif()
+
 include(CMakeFindDependencyMacro)
 find_dependency(Threads)
 

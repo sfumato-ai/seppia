@@ -1,6 +1,7 @@
 #include "models/qwen4/probe.h"
 #include "models/common/vision/probe.h"
 
+#include "kernels/dense/dense.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
@@ -341,13 +342,13 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     std::size_t ple_host_ring_bytes = 0;
     const bool ple_uva_expected =
         has_ple && fp.supports_ple_ram && fp.aux_mmap_bytes > 0 && !in.facts.is_unified_memory;
+    const std::size_t eff_vram_bytes =
+        in.vram_budget_bytes ? std::min(in.facts.vram_bytes, *in.vram_budget_bytes)
+                             : in.facts.vram_bytes;
     if (needs_ple_staging_ring(has_ple, ple_uva_expected, eff_prefill_chunk)) {
         const std::size_t ple_dim =
             static_cast<std::size_t>(cfg.ple_embed_dim > 0 ? cfg.ple_embed_dim : k_ple_embed_dim);
         const std::size_t per_tok_bytes = ple_dim * sizeof(uint16_t);
-        const std::size_t eff_vram_bytes =
-            in.vram_budget_bytes ? std::min(in.facts.vram_bytes, *in.vram_budget_bytes)
-                                 : in.facts.vram_bytes;
         const std::size_t ram_avail_bytes =
             in.host ? in.host->mem.effective_available_bytes() : std::size_t{0};
         const std::size_t ram_headroom_bytes =
@@ -371,9 +372,48 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         fp.aux_pinned_ram_bytes,
         vram::sat_add(k_qwen4_base_pinned_ram_bytes, ple_host_ring_bytes));
     const std::size_t mega_rollback_bytes = mega_rollback_arena_bytes(cfg, probe_kv_fmt, has_ple);
-    const std::size_t non_prefill_extra =
-        vram::sat_add(vram::sat_add(decode_bytes, ple_dev_bytes), mega_rollback_bytes);
+    const int gdn_kh = cfg.gdn_k_heads > 0 ? cfg.gdn_k_heads : k_gdn_k_heads;
+    const int gdn_vh = cfg.gdn_v_heads > 0 ? cfg.gdn_v_heads : k_gdn_v_heads;
+    const int gdn_hd = cfg.gdn_head_dim > 0 ? cfg.gdn_head_dim : k_gdn_head_dim;
+    const int gdn_qkv_dim = (2 * gdn_kh + gdn_vh) * gdn_hd;
+    const int hc_count = cfg.hc_count > 0 ? cfg.hc_count : k_hc_count;
+    const int idx_kv_heads =
+        cfg.indexer_kv_heads > 0 ? cfg.indexer_kv_heads : k_idx_kv_heads;
+    const int idx_hd = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_idx_head_dim;
+    const std::size_t gdn_layers_u = static_cast<std::size_t>(std::max(0, num_gdn_layers(cfg)));
+    const std::size_t gdn_row_bytes =
+        2u * gdn_layers_u * static_cast<std::size_t>(2 * gdn_qkv_dim + 2 * gdn_vh) *
+        sizeof(uint16_t);
+    const std::size_t ple_stash_row_bytes =
+        has_ple ? static_cast<std::size_t>(hc_count) * hidden_bytes * sizeof(uint16_t)
+                : std::size_t{0};
+    const std::size_t qsa_stash_row_bytes =
+        full_layers * static_cast<std::size_t>(idx_kv_heads * idx_hd) * sizeof(uint16_t);
+    const std::size_t seal_stash_row_bytes =
+        kv::is_sealed(probe_kv_fmt)
+            ? full_layers * 2u * static_cast<std::size_t>(cfg.kv_heads * cfg.head_dim) *
+                  sizeof(uint16_t)
+            : std::size_t{0};
+    const std::size_t stash_row_bytes =
+        gdn_row_bytes + ple_stash_row_bytes + qsa_stash_row_bytes + seal_stash_row_bytes;
+    const int stash_floor_rows = default_gdn_stash_rows(eff_vram_bytes);
+    const std::size_t uncharged_gdn_stash_rows =
+        stash_floor_rows > k_tight_gdn_stash_rows
+            ? static_cast<std::size_t>(stash_floor_rows - k_tight_gdn_stash_rows)
+            : std::size_t{0};
+    const std::size_t gdn_stash_floor_bytes = uncharged_gdn_stash_rows * stash_row_bytes;
+    const std::size_t vocab_f32_bytes =
+        static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float);
+    const std::size_t fixed_sampler_and_spec_io_bytes =
+        vocab_f32_bytes +
+        (in.has_drafter ? static_cast<std::size_t>(k_max_decode_m + 1) * vocab_f32_bytes
+                        : std::size_t{0});
+    const std::size_t non_prefill_extra = vram::sat_add(
+        vram::sat_add(vram::sat_add(decode_bytes, ple_dev_bytes), mega_rollback_bytes),
+        vram::sat_add(vram::sat_add(kernels::dense::q8_workspace_bytes(), gdn_stash_floor_bytes),
+                      fixed_sampler_and_spec_io_bytes));
     fp.decode_scratch_bytes = std::max(fp.decode_scratch_bytes, non_prefill_extra);
+    fp.expected_warm_graph_count = 114;
     return fp;
 }
 

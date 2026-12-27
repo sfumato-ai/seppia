@@ -98,11 +98,11 @@ struct GridSpec {
             }
             if (int64_t{rows} * cols > cap) {
                 if (cols >= rows) {
-                    rows = std::min(rows, static_cast<int>(cap));
-                    cols = std::max(1, static_cast<int>(cap / rows));
+                    rows = (std::min)(rows, static_cast<int>(cap));
+                    cols = (std::max)(1, static_cast<int>(cap / rows));
                 } else {
-                    cols = std::min(cols, static_cast<int>(cap));
-                    rows = std::max(1, static_cast<int>(cap / cols));
+                    cols = (std::min)(cols, static_cast<int>(cap));
+                    rows = (std::max)(1, static_cast<int>(cap / cols));
                 }
             }
         } else {
@@ -337,6 +337,7 @@ struct PerfGates {
     std::string prefill_gemm_pin;
     std::string sliding_l2_split;
     std::string moe_mma;
+    uint64_t live_graph_inst_count = 0;
     std::vector<std::pair<std::string, uint64_t>> fallback_notes;
 };
 
@@ -354,6 +355,7 @@ struct SpillStats {
     int spilled_layers = 0;
     int min_layer_live_slots = 0;
     int max_layer_slots = 0;
+    int direct_experts = 0;
 };
 
 static_assert(!std::is_polymorphic_v<LoraAdapterSpec>);
@@ -439,6 +441,7 @@ struct LiveStats {
     double kv_resident_hit_pct = 0.0;
     int moe_cache_live_slots = 0;
     int moe_cache_max_slots = 0;
+    int moe_cache_direct_experts = 0;
     double live_prefill_tok_s = 0.0;
     double live_decode_tok_s = 0.0;
     int max_ctx_tokens = 0;
@@ -526,6 +529,7 @@ class Engine {
         return std::span<const int>(&device_index_, 1);
     }
     virtual std::size_t resident_vram_bytes() const noexcept { return 0; }
+    virtual bool can_sleep_to_ram() const noexcept { return false; }
     virtual bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) { return false; }
     virtual bool wake_from_ram() { return false; }
     virtual bool is_parked() const noexcept { return false; }

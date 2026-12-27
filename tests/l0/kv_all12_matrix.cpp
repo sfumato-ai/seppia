@@ -2,7 +2,7 @@
 #include "kernels/attn/attn.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/attn/mla.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "models/inkling2/arch.h"
 #include "seppia/kv.h"
 
@@ -321,7 +321,8 @@ void test_inkling2_all12_kv(const GpuContext& ctx, Rng& rng) {
         DeviceArray<uint16_t> dout_dec(static_cast<std::size_t>(m) * k_ink_hq * k_ink_d);
         const attn::WorkspaceBytes wb = attn::workspace_bytes(ctx.facts, ctx.paths, m, cap, fmt);
         DeviceArray<uint8_t> dsc(std::max<std::size_t>(wb.scratch_bytes, 256u));
-        DeviceArray<uint32_t> dcnt(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64u));
+        auto dcnt = DeviceArray<uint32_t>::zeroed(
+            std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64u));
 
         attn::Decode dec{};
         dec.proj = dproj_dec.get();
@@ -1065,7 +1066,7 @@ void test_deepseek_mla_dual_branch(const GpuContext& ctx, Rng& rng) {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kv_all12_matrix", [] {
         GpuContext ctx;
         Rng rng(0x4B56313254455354ULL);

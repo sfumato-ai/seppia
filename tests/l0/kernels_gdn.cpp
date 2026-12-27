@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/l2_window.h"
 #include "kernels/gdn/gdn.h"
@@ -1854,15 +1854,15 @@ void run_bench(GpuContext& ctx) {
         return static_cast<double>(ms) / k_iters;
     };
 
-    DeviceArray<uint16_t> d_qkv(std::size_t{2048} * s.qkv_dim());
-    DeviceArray<uint16_t> d_ba(std::size_t{8} * 2 * s.v_heads);
-    DeviceArray<float> d_a_log(s.v_heads);
-    DeviceArray<float> d_dt(s.v_heads);
-    DeviceArray<float> d_g(std::size_t{2048} * s.v_heads);
-    DeviceArray<float> d_beta(std::size_t{2048} * s.v_heads);
+    auto d_qkv = DeviceArray<uint16_t>::zeroed(std::size_t{2048} * s.qkv_dim());
+    auto d_ba = DeviceArray<uint16_t>::zeroed(std::size_t{8} * 2 * s.v_heads);
+    auto d_a_log = DeviceArray<float>::zeroed(s.v_heads);
+    auto d_dt = DeviceArray<float>::zeroed(s.v_heads);
+    auto d_g = DeviceArray<float>::zeroed(std::size_t{2048} * s.v_heads);
+    auto d_beta = DeviceArray<float>::zeroed(std::size_t{2048} * s.v_heads);
     DeviceArray<uint16_t> d_out(std::size_t{2048} * s.value_dim());
-    DeviceArray<float> d_s_f32(std::size_t{k_layers} * st_elems);
-    DeviceArray<uint16_t> d_s_f16(std::size_t{k_layers} * st_elems);
+    auto d_s_f32 = DeviceArray<float>::zeroed(std::size_t{k_layers} * st_elems);
+    auto d_s_f16 = DeviceArray<uint16_t>::zeroed(std::size_t{k_layers} * st_elems);
     DeviceArray<uint16_t> d_snaps(std::size_t{k_layers} * 7 * st_elems);
 
     const auto* q_ptr = reinterpret_cast<const __nv_bfloat16*>(d_qkv.get());
@@ -1916,11 +1916,11 @@ void run_bench(GpuContext& ctx) {
                 "M=8+snap7 f32=%.3f ms f16=%.3f ms\n",
                 m1_f32, 125.829 / m1_f32, m1_f16, 62.915 / m1_f16, m8_f32, m8_f16);
 
-    DeviceArray<float> d_conv_w(std::size_t{k_layers} * s.qkv_dim() * s.conv_k);
-    DeviceArray<float> d_conv_s(std::size_t{k_layers} * s.conv_state_elems());
+    auto d_conv_w = DeviceArray<float>::zeroed(std::size_t{k_layers} * s.qkv_dim() * s.conv_k);
+    auto d_conv_s = DeviceArray<float>::zeroed(std::size_t{k_layers} * s.conv_state_elems());
     DeviceArray<uint16_t> d_qkv_out(std::size_t{8} * s.qkv_dim());
-    DeviceArray<uint16_t> d_z(std::size_t{8} * s.value_dim());
-    DeviceArray<float> d_nw(s.head_dim);
+    auto d_z = DeviceArray<uint16_t>::zeroed(std::size_t{8} * s.value_dim());
+    auto d_nw = DeviceArray<float>::zeroed(s.head_dim);
     DeviceArray<int32_t> d_qs(std::size_t{8} * s.v_heads * 4 * 8);
     DeviceArray<float> d_ds(std::size_t{8} * s.v_heads * 4 * 2);
     DeviceArray<int32_t> d_cnt(std::vector<int32_t>(std::size_t{8} * s.v_heads, 0));
@@ -2183,8 +2183,8 @@ void run_bench(GpuContext& ctx) {
 
     {
         constexpr int k_max_b = 8;
-        DeviceArray<float> d_rec_slots(std::size_t{k_layers} * k_max_b * st_elems);
-        DeviceArray<float> d_conv_slots(std::size_t{k_layers} * k_max_b * s.conv_state_elems());
+        auto d_rec_slots = DeviceArray<float>::zeroed(std::size_t{k_layers} * k_max_b * st_elems);
+        auto d_conv_slots = DeviceArray<float>::zeroed(std::size_t{k_layers} * k_max_b * s.conv_state_elems());
         const std::pair<int, int> cases[] = {{4, 5}, {8, 4}};
         for (auto [bs, ms] : cases) {
             const int total_rows = bs * ms;
@@ -3193,7 +3193,7 @@ bool test_gdn_tree_bounds_throw(GpuContext& ctx) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     bool bench = false;
     bool fast = false;
     for (int i = 1; i < argc; ++i) {

@@ -9,23 +9,30 @@
 #include <cstddef>
 #include <cstdio>
 #include <string>
+#include <utility>
 
 namespace seppia::test {
 
-inline bool skip_without_gpu() noexcept {
+inline bool require_gpu() noexcept {
     int count = 0;
     const cudaError_t err = cudaGetDeviceCount(&count);
     if (err != cudaSuccess || count <= 0) {
         (void)cudaGetLastError();
         std::printf("SKIP: no CUDA GPU available (%s)\n", cudaGetErrorString(err));
-        return true;
+        return false;
     }
     if (cudaSetDevice(0) != cudaSuccess) {
         (void)cudaGetLastError();
         std::printf("SKIP: cudaSetDevice(0) failed\n");
-        return true;
+        return false;
     }
-    return false;
+    return true;
+}
+
+template <class Fn>
+inline int run_gpu(const char* name, Fn&& fn) {
+    if (!require_gpu()) return k_skip_code;
+    return run(name, std::forward<Fn>(fn));
 }
 
 struct VramScope {

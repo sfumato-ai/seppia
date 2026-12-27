@@ -487,8 +487,17 @@ void State::reset() {
     prefill_gemm_pin.reset();
     sliding_l2_split.reset();
     moe_mma.reset();
+    live_graph_instantiations.store(0, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(notes_mu);
     notes.clear();
+}
+
+void State::record_live_graph_inst(uint64_t delta) noexcept {
+    if (RequestScope* sc = t_current_scope; sc != nullptr && sc->engine_perf != nullptr) {
+        sc->engine_perf->record_live_graph_inst(delta);
+        return;
+    }
+    live_graph_instantiations.fetch_add(delta, std::memory_order_relaxed);
 }
 
 void State::reset_request() {

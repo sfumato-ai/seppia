@@ -26,6 +26,15 @@ inline constexpr int k_qsa_compress_ratio = 4;
 inline constexpr int k_qsa_max_top_blocks = 2048;
 inline constexpr int k_qsa_grouped_max_top_blocks = 512;
 
+#ifdef __CUDACC__
+__host__ __device__ __forceinline__
+#else
+inline
+#endif
+constexpr bool is_linear_tree_spec(const TreeSpec* ts) noexcept {
+    return ts != nullptr && ts->num_nodes > 0 && ts->num_nodes == ts->max_depth + 1;
+}
+
 struct GqaShape {
     int q_heads = 16;
     int kv_heads = 2;
@@ -258,6 +267,7 @@ struct QsaIndexAppend {
     const int32_t* block_table = nullptr;
     int max_pages = 0;
     const float* k_norm_bias = nullptr;
+    const TreeSpec* tree_spec = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexAppend>);
 static_assert(!std::is_polymorphic_v<QsaIndexAppend>);
@@ -309,6 +319,7 @@ struct QsaIndexSelect {
     int max_pages = 0;
     const uint16_t* q_weights_bf16 = nullptr;
     float score_scale = 0.0f;
+    const TreeSpec* tree_spec = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexSelect>);
 static_assert(!std::is_polymorphic_v<QsaIndexSelect>);
@@ -360,6 +371,7 @@ struct GqaDecode {
     int window = 0;
     const int32_t* res_table = nullptr;
     int res_table_pages = 0;
+    const TreeSpec* tree_spec = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<GqaDecode>);
 static_assert(!std::is_polymorphic_v<GqaDecode>);
@@ -442,6 +454,7 @@ struct GqaPrefill {
     int window = 0;
     const int32_t* res_table = nullptr;
     int res_table_pages = 0;
+    const TreeSpec* tree_spec = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<GqaPrefill>);
 static_assert(!std::is_polymorphic_v<GqaPrefill>);
@@ -648,6 +661,7 @@ struct GqaDecodePaged {
     int64_t ring_slot_stride_bytes = 0;
     const int32_t* res_table = nullptr;
     int res_table_pages = 0;
+    const TreeSpec* tree_spec = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<GqaDecodePaged>);
 static_assert(!std::is_polymorphic_v<GqaDecodePaged>);
@@ -744,6 +758,7 @@ struct QsaIndexSelectSlots {
     bool sort_output = true;
     const uint16_t* q_weights_bf16 = nullptr;
     float score_scale = 0.0f;
+    const TreeSpec* slot_trees = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexSelectSlots>);
 static_assert(!std::is_polymorphic_v<QsaIndexSelectSlots>);

@@ -57,6 +57,14 @@ void test_compare_and_fingerprint_happy_path() {
     SEPPIA_TEST_NEAR(full_exact.kl, 0.0, 1e-12);
     SEPPIA_TEST_NEAR(full_exact.rmse, 0.0, 1e-12);
     SEPPIA_TEST_NEAR(full_exact.cosine, 1.0, 1e-12);
+
+    const std::vector<float> saturated_tie = {-1.0f, 20.0f, 5.0f, 20.0f, 19.5f};
+    SEPPIA_TEST_EQ(argmax_token(saturated_tie), 1);
+    SEPPIA_TEST_NEAR(argmax_logit_gap(saturated_tie, 1), 0.0, 1e-12);
+    SEPPIA_TEST_NEAR(argmax_logit_gap(saturated_tie, 3), 0.0, 1e-12);
+    SEPPIA_TEST_NEAR(argmax_logit_gap(saturated_tie, 4), 0.5, 1e-12);
+    SEPPIA_TEST_THROWS(argmax_logit_gap(saturated_tie, -1), std::out_of_range);
+    SEPPIA_TEST_THROWS(argmax_logit_gap(saturated_tie, 5), std::out_of_range);
 }
 
 void test_symmetric_non_finite_rejection() {

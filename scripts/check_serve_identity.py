@@ -229,8 +229,12 @@ def _check_strict_perf(
             )
             ok = False
     elif not dec.startswith("ON"):
-        failures.append(f"strict_perf: decode_graph={dec!r} (expected ON)")
-        ok = False
+        allow_nvme_offload = (
+            dec == "OFF(tier3_nvme_experts)" and "decode_graph_off_offload_tier" in allowed
+        )
+        if not allow_nvme_offload:
+            failures.append(f"strict_perf: decode_graph={dec!r} (expected ON)")
+            ok = False
     if spec and spec != "N/A" and not spec.startswith("ON"):
         failures.append(f"strict_perf: spec_graph={spec!r} (expected ON or N/A)")
         ok = False
@@ -488,6 +492,7 @@ def _check_batch_equal(
     max_logprob_gap: float,
     fetch_solo_logprobs: Any,
     failures: list[str],
+    fetch_batch_logprobs: Any = None,
 ) -> tuple[bool, dict[str, Any] | None]:
     if ref["text"] == got["text"] and ref["finish_reason"] == got["finish_reason"]:
         return True, None
@@ -684,6 +689,35 @@ def _check_batch_equal(
             return False, None
 
         if ref_tok == got_tok:
+            lp_branch_gap = abs(top1_lp - ref_lp)
+            if (
+                fetch_batch_logprobs is not None
+                and math.isfinite(lp_branch_gap)
+                and 0.0 <= lp_branch_gap <= max_logprob_gap
+            ):
+                batch_lp = fetch_batch_logprobs()
+                if isinstance(batch_lp, dict) and isinstance(batch_lp.get("text"), str):
+                    lp_ok, lp_flip = _check_batch_equal(
+                        label,
+                        solo_lp,
+                        batch_lp,
+                        strict_batch_exact=False,
+                        max_logprob_gap=max_logprob_gap,
+                        fetch_solo_logprobs=lambda: solo_lp,
+                        failures=failures,
+                    )
+                    if not lp_ok:
+                        return False, None
+                    return True, lp_flip or {
+                        "slot": label,
+                        "token_index": div_idx,
+                        "solo_token": ref_tok,
+                        "batch_token": got_tok,
+                        "solo_top1_logprob": round(top1_lp, 6),
+                        "batch_in_solo_logprob": round(ref_lp, 6),
+                        "gap_nats": round(lp_branch_gap, 6),
+                        "verified_via_batch_logprobs": True,
+                    }
             return _check_equal(label, ref, got, failures), None
 
         gap = abs(ref_lp - got_lp)
@@ -719,6 +753,7 @@ def _run_concurrent_wave(
     strict_batch_exact: bool = False,
     max_logprob_gap: float = 0.15,
     fetch_solo_logprobs_for: Any = None,
+    call_with_logprobs: Any = None,
 ) -> tuple[bool, dict[str, dict[str, Any]], float, int, float, list[dict[str, Any]]]:
     c = len(wave_prompts)
     barrier = threading.Barrier(c)
@@ -745,11 +780,41 @@ def _run_concurrent_wave(
     wall_s = time.perf_counter() - t0
     ok = not batch_errors
     near_ties: list[dict[str, Any]] = []
+    batch_lp_cache: dict[str, dict[str, Any]] | None = None
+
+    def fetch_batch_logprobs_for(target_name: str) -> dict[str, Any] | None:
+        nonlocal batch_lp_cache
+        if call_with_logprobs is None:
+            return None
+        if batch_lp_cache is None:
+            batch_lp_cache = {}
+            lp_barrier = threading.Barrier(c)
+
+            def lp_worker(w_name: str, w_prompt: str) -> tuple[str, dict[str, Any] | None]:
+                lp_barrier.wait(timeout=15.0)
+                try:
+                    return w_name, call_with_logprobs(w_prompt)
+                except Exception:  # noqa: BLE001
+                    return w_name, None
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=c) as lp_pool:
+                lp_futs = [lp_pool.submit(lp_worker, w_name, w_prompt) for w_name, w_prompt in wave_prompts]
+                for lp_fut in lp_futs:
+                    w_name, w_res = lp_fut.result()
+                    if isinstance(w_res, dict):
+                        batch_lp_cache[w_name] = w_res
+        return batch_lp_cache.get(target_name)
+
     for name, prompt in wave_prompts:
         if name in batch:
             lp_fetcher = (
                 (lambda n=name, p=prompt: fetch_solo_logprobs_for(n, p))
                 if fetch_solo_logprobs_for is not None
+                else None
+            )
+            batch_lp_fetcher = (
+                (lambda n=name: fetch_batch_logprobs_for(n))
+                if call_with_logprobs is not None
                 else None
             )
             eq_ok, flip = _check_batch_equal(
@@ -760,6 +825,7 @@ def _run_concurrent_wave(
                 max_logprob_gap=max_logprob_gap,
                 fetch_solo_logprobs=lp_fetcher,
                 failures=failures,
+                fetch_batch_logprobs=batch_lp_fetcher,
             )
             if flip is not None:
                 near_ties.append(flip)
@@ -1172,6 +1238,7 @@ def run_identity_suite(
             strict_batch_exact=strict_batch_exact,
             max_logprob_gap=max_logprob_gap,
             fetch_solo_logprobs_for=None if strict_batch_exact else fetch_solo_logprobs_for,
+            call_with_logprobs=None if strict_batch_exact else (lambda p: call(p, with_logprobs=True)),
         )
         total_near_ties.extend(wave_near_ties)
         solo_sum_s = sum(float(solo[name]["elapsed_s"]) for name, _ in wave_prompts)

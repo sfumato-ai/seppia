@@ -2,7 +2,7 @@
 #include "lora/lora_internal.cuh"
 
 #include "core/os.h"
-#include "core/parse.h"
+#include "core/json.h"
 #include "core/safetensors.h"
 
 #include <nlohmann/json.hpp>
@@ -93,14 +93,9 @@ AdapterConfig read_adapter_config(const std::filesystem::path& weights_path) {
         throw std::runtime_error(os::path_utf8(cfg_path) +
                                  ": adapter_config.json exceeds 1 MiB limit");
     }
-    if (!parse::check_json_depth(raw, 32)) {
-        throw std::runtime_error(os::path_utf8(cfg_path) +
-                                 ": adapter_config.json nesting depth exceeded");
-    }
-
     nlohmann::json j;
     try {
-        j = nlohmann::json::parse(raw);
+        j = parse::json_checked<nlohmann::json>(raw, 32, k_max_adapter_config_bytes);
     } catch (const std::exception& e) {
         throw std::runtime_error(os::path_utf8(cfg_path) + ": invalid adapter_config.json: " + e.what());
     }

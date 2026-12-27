@@ -494,7 +494,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
                                                    Stream stream) {
     auto sc = std::make_unique<ScratchArena>();
     sc->enable_spec = enable_spec;
-    sc->max_prefill_chunk = std::max(1, profile.prefill_chunk_tokens);
+    sc->max_prefill_chunk = resolve_prefill_chunk_tokens(profile.prefill_chunk_tokens);
     const int max_m = enable_spec ? 8 : 1;
     sc->width_enabled = {true, enable_spec, enable_spec, enable_spec, enable_spec};
 

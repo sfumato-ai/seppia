@@ -1,8 +1,11 @@
 #include "models/common/dflash2/internal.h"
 
+#include "core/admission.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
+#include "core/perf.h"
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
 #include "nn/ctx.h"
@@ -1396,7 +1399,7 @@ void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int tot
 }
 
 
-void DFlash2::ensure_graph(Stream stream) {
+void DFlash2::ensure_graph(Stream stream, std::size_t vram_floor_bytes) {
     if (graph_ready_) return;
     const int stage_rows = std::max(cfg_.block_size, k_max_batch_draft_rows);
     const std::size_t stage_bytes = static_cast<std::size_t>(stage_rows) *
@@ -1410,11 +1413,22 @@ void DFlash2::ensure_graph(Stream stream) {
         nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
         run_commit(warm, commit_taps_stage_dev_, r, &params_dev_->commit_start_pos, 0);
     }
-    auto warm_tier = [this](int t) noexcept {
-        return num_tiers_ <= 2 || t == 0 || t == num_tiers_ - 1;
-    };
+
+    const int tree_tiers =
+        supports_tree_mode() ? (resolved_tree_target_nodes() > 16 ? 2 : 1) : 0;
+    const int middle_tiers = num_tiers_ > 2 ? (num_tiers_ - 2) : 0;
+    const int extra_middle_graphs = middle_tiers * (1 + tree_tiers);
+    const std::size_t avail_above_floor_bytes =
+        cuda::try_available_vram_above_floor(-1, vram_floor_bytes).value_or(0);
+    bool warm_middle = should_warm_middle_shortlist_tiers(
+        num_tiers_, avail_above_floor_bytes, extra_middle_graphs, extra_middle_graphs);
+    if (extra_middle_graphs > 0 && !warm_middle) {
+        perf::state().note("dflash2_middle_tier_warmup_skipped",
+                           "tight VRAM headroom; warming boundary shortlist tiers only");
+    }
+
     for (int t = 0; t < num_tiers_; ++t) {
-        if (!warm_tier(t)) continue;
+        if (!is_boundary_shortlist_tier(t, num_tiers_) && !warm_middle) continue;
         nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
         run_draft_pass(warm, t);
     }
@@ -1429,8 +1443,8 @@ void DFlash2::ensure_graph(Stream stream) {
         graph.instantiate(stream);
         graph.launch(stream);
     }
-    for (int t = 0; t < num_tiers_; ++t) {
-        if (!warm_tier(t)) continue;
+
+    auto capture_draft_tier = [&](int t) {
         auto& graph = draft_graphs_[static_cast<std::size_t>(t)];
         graph.capture(stream, [this, stream, t]() {
             nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
@@ -1438,40 +1452,90 @@ void DFlash2::ensure_graph(Stream stream) {
         });
         graph.instantiate(stream);
         graph.launch(stream);
+    };
+    for (int t = 0; t < num_tiers_; ++t) {
+        if (!is_boundary_shortlist_tier(t, num_tiers_)) continue;
+        capture_draft_tier(t);
     }
+    if (warm_middle) {
+        for (int t = 0; t < num_tiers_; ++t) {
+            if (is_boundary_shortlist_tier(t, num_tiers_)) continue;
+            try {
+                capture_draft_tier(t);
+            } catch (const admission::Exhausted&) {
+                draft_graphs_[static_cast<std::size_t>(t)].reset();
+                cuda::trim_device_mem_pools(stream);
+                perf::state().note("dflash2_middle_tier_warmup_skipped", "vram_pressure");
+                warm_middle = false;
+                break;
+            }
+        }
+    }
+
     if (supports_tree_mode()) {
         const int max_nodes = resolved_tree_target_nodes();
-        const int tier_count = (max_nodes > 16) ? 2 : 1;
-        for (int tier = 0; tier < tier_count; ++tier) {
+        for (int tier = 0; tier < tree_tiers; ++tier) {
             const int nodes = tier ? max_nodes : std::min(max_nodes, 16);
             kernels::set_params(params_dev_, cfg_.mask_token_id, nullptr, cfg_.mask_token_id,
                                 cfg_.block_size, 0, 0.0f, stream, sampling_top_k_, sampling_top_p_,
                                 0, tree_temp_, tree_depth_decay_, tree_max_width_, {}, 0,
                                 cfg_.vocab_size, nodes, resolved_tree_evict_nodes(nodes));
-            ensure_tree_graph(stream, tier);
+            ensure_tree_graph(stream, tier, warm_middle);
             for (int t = 0; t < num_tiers_; ++t) {
-                if (!warm_tier(t)) continue;
-                draft_tree_graphs_[static_cast<std::size_t>(t)][static_cast<std::size_t>(tier)]
-                    .launch(stream);
+                auto& graph =
+                    draft_tree_graphs_[static_cast<std::size_t>(t)][static_cast<std::size_t>(tier)];
+                if (!graph.is_ready()) continue;
+                if (is_boundary_shortlist_tier(t, num_tiers_)) {
+                    graph.launch(stream);
+                } else if (warm_middle) {
+                    try {
+                        graph.launch(stream);
+                    } catch (const admission::Exhausted&) {
+                        graph.reset();
+                        cuda::trim_device_mem_pools(stream);
+                        perf::state().note("dflash2_middle_tier_warmup_skipped", "vram_pressure");
+                        warm_middle = false;
+                    }
+                } else {
+                    graph.reset();
+                }
             }
         }
     }
     graph_ready_ = true;
 }
 
-void DFlash2::ensure_tree_graph(Stream stream, int max_nodes_tier) {
+void DFlash2::ensure_tree_graph(Stream stream, int max_nodes_tier, bool& warm_middle_tiers) {
     const int tier_idx = (max_nodes_tier > 0) ? 1 : 0;
     if (tree_graph_ready_[static_cast<std::size_t>(tier_idx)] || !supports_tree_mode()) return;
     const int tier_nodes = (tier_idx == 0) ? 16 : seppia::kernels::k_max_tree_nodes;
+    auto capture_tree_tier = [&](int t) {
+        auto& graph =
+            draft_tree_graphs_[static_cast<std::size_t>(t)][static_cast<std::size_t>(tier_idx)];
+        graph.capture(stream, [this, stream, t, tier_nodes]() {
+            nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+            run_draft_pass(c, t, true, 0, 0, tier_nodes);
+        });
+        graph.instantiate(stream);
+    };
     for (int t = 0; t < num_tiers_; ++t) {
-        if (num_tiers_ > 2 && t != 0 && t != num_tiers_ - 1) continue;
-        draft_tree_graphs_[static_cast<std::size_t>(t)][static_cast<std::size_t>(tier_idx)].capture(
-            stream, [this, stream, t, tier_nodes]() {
-                nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-                run_draft_pass(c, t, true, 0, 0, tier_nodes);
-            });
-        draft_tree_graphs_[static_cast<std::size_t>(t)][static_cast<std::size_t>(tier_idx)]
-            .instantiate(stream);
+        if (!is_boundary_shortlist_tier(t, num_tiers_)) continue;
+        capture_tree_tier(t);
+    }
+    if (warm_middle_tiers) {
+        for (int t = 0; t < num_tiers_; ++t) {
+            if (is_boundary_shortlist_tier(t, num_tiers_)) continue;
+            try {
+                capture_tree_tier(t);
+            } catch (const admission::Exhausted&) {
+                draft_tree_graphs_[static_cast<std::size_t>(t)][static_cast<std::size_t>(tier_idx)]
+                    .reset();
+                cuda::trim_device_mem_pools(stream);
+                perf::state().note("dflash2_middle_tier_warmup_skipped", "vram_pressure");
+                warm_middle_tiers = false;
+                break;
+            }
+        }
     }
     tree_graph_ready_[static_cast<std::size_t>(tier_idx)] = true;
 }

@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "tq_tables.h"
 
 #include "kernels/attn/attn.h"
@@ -532,7 +532,7 @@ bool run_decode_lb(const GpuContext& ctx, Rng& rng, const LbFmt& f, int m, int p
     DeviceArray<uint16_t> dout(static_cast<std::size_t>(m) * k_hq * k_d);
     const attn::WorkspaceBytes wb = attn::workspace_bytes(ctx.facts, ctx.paths, 8, k_cap, f.kv);
     DeviceArray<uint8_t> scratch(wb.scratch_bytes);
-    DeviceArray<uint32_t> counters(wb.counter_bytes / sizeof(uint32_t));
+    auto counters = DeviceArray<uint32_t>::zeroed(wb.counter_bytes / sizeof(uint32_t));
 
     attn::Decode a{};
     a.proj = dproj.get();
@@ -687,7 +687,7 @@ bool run_prefill_lb(const GpuContext& ctx, Rng& rng, const LbFmt& f, int pos0, i
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     bool fast = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast = true;

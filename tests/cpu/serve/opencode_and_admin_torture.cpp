@@ -133,6 +133,7 @@ class SleepableControlledEngine final : public Engine {
     bool has_vision() const noexcept override { return false; }
     std::size_t resident_vram_bytes() const noexcept override { return std::size_t{256} << 20; }
 
+    bool can_sleep_to_ram() const noexcept override { return true; }
     bool sleep_to_ram(std::size_t) override {
         sleep_calls_.fetch_add(1, std::memory_order_acq_rel);
         parked_.store(true, std::memory_order_release);

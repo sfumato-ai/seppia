@@ -376,6 +376,25 @@ void test_shortlist_tier_plan_and_compact_q4_policy() {
     SEPPIA_TEST_CHECK(should_build_compact_q4(exact, k_reserve, q4_2304));
     SEPPIA_TEST_CHECK(!should_build_compact_q4(exact - 1, k_reserve, q4_2304));
     SEPPIA_TEST_CHECK(!should_build_compact_q4(k_reserve / 2, k_reserve, q4_2304));
+
+    static_assert(k_max_batch_draft_graphs >= 96);
+    static_assert(is_boundary_shortlist_tier(0, 1));
+    static_assert(is_boundary_shortlist_tier(0, 2));
+    static_assert(is_boundary_shortlist_tier(1, 2));
+    static_assert(is_boundary_shortlist_tier(0, 4));
+    static_assert(!is_boundary_shortlist_tier(1, 4));
+    static_assert(!is_boundary_shortlist_tier(2, 4));
+    static_assert(is_boundary_shortlist_tier(3, 4));
+
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    SEPPIA_TEST_CHECK(should_warm_middle_shortlist_tiers(4, 67u * k_gib, 30, 66));
+    SEPPIA_TEST_CHECK(should_warm_middle_shortlist_tiers(4, 4u * k_gib, 10, 40));
+    const std::size_t exact_mid = 10u * k_shortlist_graph_headroom_bytes;
+    SEPPIA_TEST_CHECK(should_warm_middle_shortlist_tiers(4, exact_mid, 10, 10));
+    SEPPIA_TEST_CHECK(!should_warm_middle_shortlist_tiers(4, exact_mid - 1u, 10, 10));
+    SEPPIA_TEST_CHECK(!should_warm_middle_shortlist_tiers(4, exact_mid, 10, 9));
+    SEPPIA_TEST_CHECK(!should_warm_middle_shortlist_tiers(2, 67u * k_gib, 10, 66));
+    SEPPIA_TEST_CHECK(!should_warm_middle_shortlist_tiers(4, 67u * k_gib, 0, 66));
 }
 
 void check_shortlist_budget(int vocab, int top_k, int cols, int override_rows, bool mapped) {

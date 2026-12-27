@@ -945,6 +945,9 @@ int main() {
         const auto id1 = store.park_bytes(make_entry({1, 2, 3}), b1);
         const auto id2 = store.park_bytes(make_entry({4, 5, 6}), b2);
         SEPPIA_TEST_CHECK(id1.has_value() && id2.has_value());
+        SEPPIA_TEST_CHECK(store.stats().host.has_value());
+        SEPPIA_TEST_EQ(store.stats().host->allocated_bytes, store.allocated_bytes());
+        SEPPIA_TEST_CHECK(store.stats().host->allocated_bytes <= store.stats().host->budget_bytes);
 
         const auto id3 = store.park_bytes(make_entry({7, 8, 9}), b3);
         SEPPIA_TEST_CHECK(id3.has_value());
@@ -960,6 +963,7 @@ int main() {
         fail_next_alloc.store(true, std::memory_order_release);
         store.clear(TierMask::l2_ram);
         SEPPIA_TEST_EQ(store.allocated_bytes(), std::size_t{0});
+        SEPPIA_TEST_EQ(store.stats().host->allocated_bytes, std::size_t{0});
         SEPPIA_TEST_CHECK(store.park_bytes(make_entry({10, 11, 12}), b1).has_value() ||
                           store.is_pin_clamped());
         const auto after_cooldown = store.park_bytes(make_entry({13, 14, 15}), b1);
@@ -993,6 +997,48 @@ int main() {
         clearer.join();
         SEPPIA_TEST_CHECK(restore_ok.load(std::memory_order_acquire));
         SEPPIA_TEST_EQ(store.allocated_bytes(), std::size_t{0});
+    }
+
+    {
+        auto unpinned_alloc = [](std::size_t bytes, std::string*) -> std::optional<ChunkBuffer> {
+            auto mem = std::make_shared<std::vector<std::byte>>(bytes, std::byte{0});
+            std::byte* ptr = mem->data();
+            return ChunkBuffer{
+                .data = ptr,
+                .bytes = bytes,
+                .owner = std::move(mem),
+                .is_pinned = false,
+            };
+        };
+        ChunkedHostStore store(/*budget_bytes=*/4096, /*chunk_bytes=*/1024, unpinned_alloc,
+                               nullptr, 256, std::chrono::milliseconds{0});
+        const std::vector<std::byte> payload(1536, std::byte{0x5A});
+        int write_calls = 0;
+        const auto id = store.park_chunked(
+            make_entry({21, 22, 23}), payload.size(),
+            [&](std::size_t off, std::size_t len, std::byte* dst, bool is_pinned, seppia::Stream) {
+                SEPPIA_TEST_EQ(is_pinned, false);
+                ++write_calls;
+                std::memcpy(dst, payload.data() + off, len);
+                return true;
+            },
+            nullptr);
+        SEPPIA_TEST_CHECK(id.has_value());
+        SEPPIA_TEST_CHECK(write_calls >= 2);
+        std::vector<std::byte> out(payload.size());
+        int read_calls = 0;
+        SEPPIA_TEST_CHECK(store.restore_chunked(
+            *id, payload.size(),
+            [&](std::size_t off, std::size_t len, const std::byte* src, bool is_pinned,
+                seppia::Stream) {
+                SEPPIA_TEST_EQ(is_pinned, false);
+                ++read_calls;
+                std::memcpy(out.data() + off, src, len);
+                return true;
+            },
+            nullptr));
+        SEPPIA_TEST_CHECK(read_calls >= 2);
+        SEPPIA_TEST_EQ(out, payload);
     }
 
     });

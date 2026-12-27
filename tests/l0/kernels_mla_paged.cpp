@@ -6,7 +6,7 @@
 #include "kernels/attn/mla.h"
 #include "kernels/attn/sparse_indexer.h"
 #include "kernels/rope/rope.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "models/common/kv_resident.h"
 #include "models/common/registry.h"
 #include "models/deepseek/arch.h"
@@ -1100,7 +1100,7 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_mla_paged", [] {
         GpuContext ctx;
         const std::size_t pinned_before = cuda::PinnedHost::total_pinned_bytes();

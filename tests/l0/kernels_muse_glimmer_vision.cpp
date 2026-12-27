@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/cuda_check.h"
 #include "core/memory.h"
@@ -573,7 +573,7 @@ void test_attn_tc_hd96_nonsquare_and_fused_qkv(Stream stream) {
 }  // namespace
 
 int main() {
-    if (seppia::test::skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!seppia::test::require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_muse_glimmer_vision", [] {
         cuda::OwnedStream stream = cuda::OwnedStream::create(true);
         test_pos_emb_ij_nonsquare(stream.get());

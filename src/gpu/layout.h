@@ -450,6 +450,9 @@ struct MemoryPlan {
     int recommended_max_slots = 1;
     std::size_t host_kv_budget_bytes = 0;
     std::string host_kv_disable_reason;
+    bool is_wddm = false;
+    bool vmm_ram_parking = false;
+    std::size_t host_pin_limit_bytes = 0;
     std::size_t runtime_pin_overhead_bytes = 0;
     SpillMode resolved_spill_mode = SpillMode::gpu;
     bool spill_mode_explicit = false;
@@ -522,10 +525,15 @@ PoolConfig select_pool(const PoolLimits& limits, const MemoryPlan& plan, int pre
                        bool prepare_only = false);
 
 std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
-                                const PoolConfig& pool, int expected_warm_graph_count = 0);
-std::size_t compute_elastic_fill_headroom_bytes(std::size_t planned_graph_bytes,
-                                                std::size_t graph_pool_reserved_bytes,
-                                                bool use_cuda_graphs) noexcept;
+                                const PoolConfig& pool, int expected_warm_graph_count = 0,
+                                bool dual_dispatch_graphs = false);
+std::size_t estimate_second_graph_set_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
+                                            const PoolConfig& pool, int expected_warm_graph_count,
+                                            std::size_t measured_first_set_bytes,
+                                            int extra_resident_verify_pairs = 0);
+std::size_t compute_elastic_fill_headroom_bytes(
+    std::size_t planned_graph_bytes, std::size_t graph_pool_reserved_bytes, bool use_cuda_graphs,
+    bool graphs_captured = false, std::size_t pending_second_graph_set_bytes = 0) noexcept;
 
 MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapshot& host,
                        const ModelFootprint& footprint, const PlanRequest& req);

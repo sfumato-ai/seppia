@@ -2699,6 +2699,35 @@ void test_summarize_spill_stats_parity() {
         SEPPIA_TEST_EQ(s.spilled_layers, 40);
         SEPPIA_TEST_EQ(s.min_layer_live_slots, 0);
         SEPPIA_TEST_EQ(s.max_layer_slots, 0);
+        SEPPIA_TEST_EQ(s.direct_experts, 0);
+    }
+
+    {
+        const gpu::MemoryPlan plan = make_layers(40, 0, 256, 40);
+        const model::MoeCacheSnapshot direct_snap{
+            .has_planes = true,
+            .is_degraded = false,
+            .table_count = 40,
+            .live_slots = 256,
+            .max_slots = 256,
+            .direct_experts = 40 * 256,
+        };
+        const SpillStats s_direct = model::summarize_spill_stats_host(direct_snap, nullptr, plan);
+        SEPPIA_TEST_CHECK(!s_direct.is_active);
+        SEPPIA_TEST_EQ(s_direct.direct_experts, 40 * 256);
+
+        const model::MoeCacheSnapshot remapped_snap{
+            .has_planes = true,
+            .is_degraded = false,
+            .table_count = 40,
+            .live_slots = 256,
+            .max_slots = 256,
+            .direct_experts = 0,
+        };
+        const SpillStats s_remapped =
+            model::summarize_spill_stats_host(remapped_snap, nullptr, plan);
+        SEPPIA_TEST_EQ(s_remapped.min_layer_live_slots, 256);
+        SEPPIA_TEST_EQ(s_remapped.direct_experts, 0);
     }
 
     {
@@ -3492,6 +3521,325 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         SEPPIA_TEST_CHECK(borrow_plan.freed_bytes >= 300 * k_mib);
         const int min_after = *std::ranges::min_element(borrow_plan.counts);
         SEPPIA_TEST_CHECK(min_after >= 218 && min_after < 229);
+    }
+
+    {
+        constexpr std::size_t k_kv_stride = std::size_t{512} << 10;
+        constexpr std::size_t k_moe_stride = 2 * k_mib;
+        constexpr int k_moe_floor = 64;
+        constexpr int k_moe_max = 106;
+        constexpr int k_moe_degraded = 74;
+        const std::vector<std::size_t> kv_chunks(64, k_gran);
+        const std::vector<std::size_t> moe_chunks(static_cast<std::size_t>(k_moe_degraded), k_gran);
+        const std::array<model::KvPlaneSpec, 1> kv{model::KvPlaneSpec{
+            .mapped_bytes = 128 * k_mib,
+            .page_stride_bytes = k_kv_stride,
+            .granularity_bytes = k_gran,
+            .is_fallback = false,
+            .chunks = kv_chunks,
+            .reserved_bytes = 256 * k_mib,
+        }};
+        const std::array<gpu::CacheLayer, 1> layers{gpu::CacheLayer{0, k_moe_floor, k_moe_max, 1}};
+        const std::array<int, 1> live{k_moe_degraded};
+        const std::array<model::MoePlaneSpec, 1> moe{model::MoePlaneSpec{
+            .mapped_bytes = static_cast<std::size_t>(k_moe_degraded) * k_moe_stride,
+            .stride_bytes = k_moe_stride,
+            .granularity_bytes = k_gran,
+            .max_slots = k_moe_max,
+            .is_fallback = false,
+            .chunks = moe_chunks,
+            .layer_index = 0,
+        }};
+
+        gpu::Snapshot tight_12g{};
+        tight_12g.limits.push_back({
+            {gpu::ResourceKind::device, 0},
+            admission::Account{
+                .free_bytes = 1280 * k_mib,
+                .floor_bytes = 128 * k_mib,
+                .owned_bytes = 12 * k_gib - 160 * k_mib,
+                .cap_bytes = 12 * k_gib,
+            },
+            true,
+        });
+
+        const model::ElasticStepInput shrink_no_double_headroom{
+            .current_mapped_pages = 256,
+            .init_mapped_pages = 64,
+            .max_pages = 512,
+            .target_pages = 64,
+            .shrink = true,
+            .device = 0,
+            .elastic_headroom_bytes = 0,
+            .budget = tight_12g,
+            .layers = layers,
+            .live = live,
+        };
+        const auto full_restore = model::plan_elastic_step(shrink_no_double_headroom, kv, moe);
+        SEPPIA_TEST_CHECK(!full_restore.is_noop);
+        SEPPIA_TEST_CHECK(full_restore.fit);
+        SEPPIA_TEST_EQ(full_restore.cold_bytes, std::size_t{0});
+        SEPPIA_TEST_EQ(full_restore.clamped_target_pages, 64);
+        SEPPIA_TEST_EQ(full_restore.counts.at(0), k_moe_max);
+
+        model::ElasticStepInput shrink_with_stale_headroom = shrink_no_double_headroom;
+        shrink_with_stale_headroom.elastic_headroom_bytes = 228 * k_mib;
+        const auto degraded = model::plan_elastic_step(shrink_with_stale_headroom, kv, moe);
+        SEPPIA_TEST_CHECK(degraded.fit);
+        SEPPIA_TEST_CHECK(degraded.counts.at(0) < k_moe_max);
+    }
+
+    {
+        gpu::PoolConfig pool{};
+        pool.max_slots = 4;
+        pool.max_spec_verify_rows = 48;
+        pool.neural_slots = 4;
+        const std::size_t planned_graph = gpu::prepare_graph_bytes(40, true, true, pool);
+        SEPPIA_TEST_CHECK(planned_graph > vram::k_min_safety_bytes + 64 * k_mib);
+        SEPPIA_TEST_CHECK(
+            gpu::compute_elastic_fill_headroom_bytes(planned_graph, 16 * k_mib, true, false) >
+            vram::k_min_safety_bytes);
+        SEPPIA_TEST_EQ(
+            gpu::compute_elastic_fill_headroom_bytes(planned_graph, 16 * k_mib, true, true),
+            vram::k_min_safety_bytes);
+        SEPPIA_TEST_EQ(
+            gpu::compute_elastic_fill_headroom_bytes(planned_graph, 16 * k_mib, false, false),
+            vram::k_min_safety_bytes);
+
+        constexpr int k_init_pages = 512;
+        constexpr int k_peak_pages = 1024;
+        constexpr int k_max_slots = 251;
+        constexpr int k_peak_slots = 230;
+        constexpr std::size_t k_kv_stride = 64 * std::size_t{1024};
+        std::vector<std::size_t> kv_chunks(32, k_gran);
+        std::vector<std::size_t> moe_chunks(k_peak_slots, k_gran);
+        const std::array<model::KvPlaneSpec, 1> kv{model::KvPlaneSpec{
+            .mapped_bytes = 64 * k_mib,
+            .page_stride_bytes = k_kv_stride,
+            .granularity_bytes = k_gran,
+            .is_fallback = false,
+            .chunks = kv_chunks,
+            .reserved_bytes = 256 * k_mib,
+        }};
+        const std::array<gpu::CacheLayer, 1> layers{gpu::CacheLayer{0, 64, k_max_slots, 1}};
+        const std::array<int, 1> live{k_peak_slots};
+        const std::array<model::MoePlaneSpec, 1> moe{model::MoePlaneSpec{
+            .mapped_bytes = static_cast<std::size_t>(k_peak_slots) * k_gran,
+            .stride_bytes = k_gran,
+            .granularity_bytes = k_gran,
+            .max_slots = k_max_slots,
+            .is_fallback = false,
+            .chunks = moe_chunks,
+            .reserved_bytes = static_cast<std::size_t>(k_max_slots) * k_gran,
+            .layer_index = 0,
+        }};
+
+        std::size_t free_vram = 512 * k_mib;
+        int trim_calls = 0;
+        int reclaim_calls = 0;
+        model::ElasticStepHostOps ops{};
+        ops.refresh_budget = [&]() {
+            gpu::Snapshot snap{};
+            snap.limits.push_back({
+                {gpu::ResourceKind::device, 0},
+                admission::Account{
+                    .free_bytes = free_vram,
+                    .floor_bytes = 512 * k_mib,
+                    .owned_bytes = 20 * k_gib,
+                },
+                true,
+                false,
+            });
+            return snap;
+        };
+        ops.trim_pools = [&]() {
+            ++trim_calls;
+            free_vram += 64 * k_mib;
+        };
+        ops.reclaim_caches = [&]() { ++reclaim_calls; };
+        ops.transfer_vmm = [&](std::span<const cuda::VmmTarget>) {};
+        ops.is_ledger_healthy = []() { return true; };
+
+        const model::ElasticStepInput shrink_in{
+            .current_mapped_pages = k_peak_pages,
+            .init_mapped_pages = k_init_pages,
+            .max_pages = 2048,
+            .target_pages = k_init_pages,
+            .shrink = true,
+            .device = 0,
+            .layers = layers,
+            .live = live,
+        };
+        const model::ElasticApplyResult res = model::apply_elastic_step(shrink_in, kv, moe, ops);
+        SEPPIA_TEST_CHECK(res.applied);
+        SEPPIA_TEST_EQ(trim_calls, 1);
+        SEPPIA_TEST_EQ(reclaim_calls, 0);
+        SEPPIA_TEST_EQ(res.plan.clamped_target_pages, k_init_pages);
+        SEPPIA_TEST_EQ(res.plan.counts.at(0), k_max_slots);
+    }
+
+    {
+        constexpr int k_init_pages = 16;
+        constexpr int k_peak_pages = 128;
+        const std::vector<std::size_t> kv_chunks(8, k_gran);
+        const std::array<model::KvPlaneSpec, 1> kv{model::KvPlaneSpec{
+            .mapped_bytes = 8 * k_gran,
+            .page_stride_bytes = k_gran / 16,
+            .granularity_bytes = k_gran,
+            .is_fallback = false,
+            .chunks = kv_chunks,
+            .reserved_bytes = 256 * k_mib,
+        }};
+
+        auto run_shrink = [&](int target_pages, bool release_to_driver,
+                              std::size_t& out_pre_pool_size, bool& out_release_donated) {
+            std::vector<cuda::VmmExtent> pool(11, cuda::VmmExtent{k_gran, 0});
+            model::ElasticStepHostOps ops{};
+            ops.take_pool = [&]() { return pool; };
+            ops.current_pool_extents = [&]() { return pool; };
+            ops.pool_size = [&]() { return pool.size(); };
+            ops.refresh_budget = [&]() {
+                gpu::Snapshot snap{};
+                snap.limits.push_back({
+                    {gpu::ResourceKind::device, 0},
+                    admission::Account{
+                        .free_bytes = 4 * k_gib,
+                        .floor_bytes = 512 * k_mib,
+                        .owned_bytes = 16 * k_gib,
+                    },
+                    true,
+                    false,
+                });
+                return snap;
+            };
+            ops.transfer_vmm = [&](std::span<const cuda::VmmTarget>) {};
+            ops.return_pool = [&](std::size_t pre_pool_size, bool release_donated) {
+                out_pre_pool_size = pre_pool_size;
+                out_release_donated = release_donated;
+            };
+            ops.is_ledger_healthy = []() { return true; };
+
+            const model::ElasticStepInput shrink_in{
+                .current_mapped_pages = k_peak_pages,
+                .init_mapped_pages = k_init_pages,
+                .max_pages = 2048,
+                .target_pages = target_pages,
+                .shrink = true,
+                .release_to_driver = release_to_driver,
+                .device = 0,
+            };
+            return model::apply_elastic_step(shrink_in, kv, {}, ops);
+        };
+
+        std::size_t full_pre = 999;
+        bool full_rel = false;
+        const auto full_res = run_shrink(k_init_pages, false, full_pre, full_rel);
+        SEPPIA_TEST_CHECK(full_res.applied);
+        SEPPIA_TEST_EQ(full_pre, std::size_t{0});
+        SEPPIA_TEST_CHECK(full_rel);
+
+        std::size_t partial_pre = 999;
+        bool partial_rel = false;
+        const auto partial_res = run_shrink(64, false, partial_pre, partial_rel);
+        SEPPIA_TEST_CHECK(partial_res.applied);
+        SEPPIA_TEST_EQ(partial_pre, std::size_t{11});
+        SEPPIA_TEST_CHECK(partial_rel);
+
+        std::size_t drv_pre = 999;
+        bool drv_rel = false;
+        const auto drv_res = run_shrink(64, true, drv_pre, drv_rel);
+        SEPPIA_TEST_CHECK(drv_res.applied);
+        SEPPIA_TEST_EQ(drv_pre, std::size_t{0});
+        SEPPIA_TEST_CHECK(drv_rel);
+    }
+
+    {
+        const std::array<model::MoePlaneSpec, 2> planes{
+            model::MoePlaneSpec{
+                .mapped_bytes = 128 * k_mib,
+                .stride_bytes = 2 * k_mib,
+                .granularity_bytes = 2 * k_mib,
+                .fetch_scratch_slots = 0,
+                .max_slots = 256,
+                .is_fallback = false,
+                .used_bytes = 0,
+                .layer_index = 0,
+            },
+            model::MoePlaneSpec{
+                .mapped_bytes = 512 * k_mib,
+                .stride_bytes = 2 * k_mib,
+                .granularity_bytes = 2 * k_mib,
+                .fetch_scratch_slots = 0,
+                .max_slots = 256,
+                .is_fallback = false,
+                .used_bytes = 0,
+                .layer_index = 1,
+            },
+        };
+        SEPPIA_TEST_EQ(model::moe_bytes_to_full_direct(planes), std::size_t{384} * k_mib);
+    }
+
+    {
+        const std::vector<std::size_t> kv_chunks(4, 2 * k_mib);
+        const std::array<model::KvPlaneSpec, 1> kv{model::KvPlaneSpec{
+            .mapped_bytes = 8 * k_mib,
+            .page_stride_bytes = 2 * k_mib,
+            .granularity_bytes = 2 * k_mib,
+            .is_fallback = false,
+            .chunks = kv_chunks,
+            .reserved_bytes = 32 * k_mib,
+        }};
+        std::size_t floor_now = 1024 * k_mib;
+        int reclaim_calls = 0;
+        int trim_calls = 0;
+        int lower_calls = 0;
+
+        model::ElasticStepHostOps ops{};
+        ops.take_pool = []() { return std::vector<cuda::VmmExtent>{}; };
+        ops.current_pool_extents = []() { return std::vector<cuda::VmmExtent>{}; };
+        ops.pool_size = []() { return std::size_t{0}; };
+        ops.trim_pools = [&]() { ++trim_calls; };
+        ops.lower_floor = [&](std::size_t lowered) {
+            ++lower_calls;
+            floor_now = std::min(floor_now, lowered);
+        };
+        ops.reclaim_caches = [&]() { ++reclaim_calls; };
+        ops.refresh_budget = [&]() {
+            gpu::Snapshot snap{};
+            snap.limits.push_back({
+                {gpu::ResourceKind::device, 0},
+                admission::Account{
+                    .free_bytes = 600 * k_mib,
+                    .floor_bytes = floor_now,
+                    .owned_bytes = 16 * k_gib,
+                },
+                true,
+                false,
+            });
+            return snap;
+        };
+        ops.transfer_vmm = [](std::span<const cuda::VmmTarget>) {};
+        ops.return_pool = [](std::size_t, bool) {};
+        ops.is_ledger_healthy = []() { return true; };
+
+        const model::ElasticStepInput grow_in{
+            .current_mapped_pages = 4,
+            .init_mapped_pages = 4,
+            .max_pages = 16,
+            .target_pages = 8,
+            .shrink = false,
+            .device = 0,
+            .retry_vram_floor_bytes = 512 * k_mib,
+        };
+        const auto res = model::apply_elastic_step(grow_in, kv, {}, ops);
+        SEPPIA_TEST_CHECK(res.applied);
+        SEPPIA_TEST_CHECK(!res.caches_reclaimed);
+        SEPPIA_TEST_EQ(reclaim_calls, 0);
+        SEPPIA_TEST_EQ(trim_calls, 1);
+        SEPPIA_TEST_EQ(lower_calls, 1);
+        SEPPIA_TEST_CHECK(!model::allow_direct_expert_dispatch(false, true));
+        SEPPIA_TEST_CHECK(!model::allow_direct_expert_dispatch(true, false));
+        SEPPIA_TEST_CHECK(model::allow_direct_expert_dispatch(true, true));
     }
 }
 

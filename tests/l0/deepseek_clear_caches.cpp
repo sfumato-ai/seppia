@@ -1,7 +1,7 @@
 #include "core/capacity.h"
 #include "core/convert.h"
 #include "core/memory.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "models/common/registry.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/deepseek.h"
@@ -251,12 +251,163 @@ void test_deepseek_clear_caches_preserves_state_and_prefill_n32_no_uaf(const Gpu
     cuda::memory_ledger().verify();
 }
 
+void test_deepseek_paged_decode_across_page_boundaries_and_batch_identity(const GpuContext& gpu) {
+    VramScope vram_guard;
+    seppia::test::TempDir tmp("seppia_l0_deepseek_paged_growth");
+    build_synthetic_deepseek_dir(tmp.path());
+    const auto detected = models::detect_model(tmp.path());
+    SEPPIA_TEST_CHECK(detected.family == models::ArchFamily::deepseek);
+
+    models::RuntimeConfig rcfg{};
+    rcfg.model_path = tmp.path();
+    rcfg.model = detected.config;
+    rcfg.facts = gpu.facts;
+    rcfg.profile = gpu::pick(gpu.facts, gpu::Preset::auto_pick);
+    rcfg.profile.precision.kv = kv::Format::fp8;
+    rcfg.max_ctx_tokens = 256;
+    rcfg.cap_ctx_tokens = 256;
+    rcfg.use_cuda_graphs = true;
+
+    models::deepseek::DeepSeekRuntime rt(rcfg, edit::Plan{});
+    models::PoolConfig pool{};
+    pool.max_slots = 4;
+    pool.checkpoint_slots = 1;
+    pool.reserved_kv_pages = 16;
+    pool.initial_kv_pages = 16;
+    rt.init_batch_pool(pool);
+
+    std::vector<int32_t> prompt_a(14);
+    std::vector<int32_t> prompt_b(14);
+    for (int i = 0; i < 14; ++i) {
+        prompt_a[static_cast<std::size_t>(i)] = (i * 13 + 7) % 512;
+        prompt_b[static_cast<std::size_t>(i)] = (i * 19 + 23) % 512;
+    }
+
+    auto run_standalone = [&](std::span<const int32_t> prompt) {
+        rt.reset_state();
+        const models::PrefillResult pre = rt.prefill(models::PrefillRequest{
+            .tokens = prompt,
+            .start_pos = 0,
+            .slot_id = 0,
+            .total_seq_tokens = static_cast<int>(prompt.size()),
+            .wants_logits = true,
+        });
+        std::vector<float> logits(static_cast<std::size_t>(rt.vocab_size()), 0.0f);
+        rt.copy_logits_to_host(pre.last_logits_dev, logits);
+        std::vector<int32_t> toks;
+        for (int step = 0; step < 24; ++step) {
+            const int32_t next_tok = static_cast<int32_t>(
+                std::max_element(logits.begin(), logits.end()) - logits.begin());
+            toks.push_back(next_tok);
+            const float* d = rt.decode_logits(next_tok, static_cast<int>(prompt.size()) + step);
+            rt.copy_logits_to_host(d, logits);
+        }
+        return std::pair{toks, logits};
+    };
+
+    const auto [ref_toks_a, ref_logits_a] = run_standalone(prompt_a);
+    const auto [ref_toks_b, ref_logits_b] = run_standalone(prompt_b);
+
+    rt.reset_state();
+    const std::array<int32_t, 1> init_pages_a{5};
+    const std::array<int32_t, 1> init_pages_b{9};
+    const std::array<int32_t, 3> phys_pages_a{5, 11, 2};
+    const std::array<int32_t, 3> phys_pages_b{9, 14, 4};
+
+    const models::PrefillResult pre_a = rt.prefill(models::PrefillRequest{
+        .tokens = prompt_a,
+        .start_pos = 0,
+        .slot_id = 0,
+        .page_ids = init_pages_a,
+        .total_seq_tokens = static_cast<int>(prompt_a.size()),
+        .wants_logits = true,
+    });
+    const models::PrefillResult pre_b = rt.prefill(models::PrefillRequest{
+        .tokens = prompt_b,
+        .start_pos = 0,
+        .slot_id = 1,
+        .page_ids = init_pages_b,
+        .total_seq_tokens = static_cast<int>(prompt_b.size()),
+        .wants_logits = true,
+    });
+    std::vector<float> la(static_cast<std::size_t>(rt.vocab_size()), 0.0f);
+    std::vector<float> lb(static_cast<std::size_t>(rt.vocab_size()), 0.0f);
+    rt.copy_logits_to_host(pre_a.last_logits_dev, la);
+    rt.copy_logits_to_host(pre_b.last_logits_dev, lb);
+
+    int32_t tok_a =
+        static_cast<int32_t>(std::max_element(la.begin(), la.end()) - la.begin());
+    int32_t tok_b =
+        static_cast<int32_t>(std::max_element(lb.begin(), lb.end()) - lb.begin());
+    SEPPIA_TEST_EQ(tok_a, ref_toks_a[0]);
+    SEPPIA_TEST_EQ(tok_b, ref_toks_b[0]);
+
+    models::SlotSampling greedy{};
+    greedy.params.temperature = 0.0f;
+    std::array<models::SlotSampling, 4> samplings{greedy, greedy, greedy, greedy};
+    for (int step = 0; step < 24; ++step) {
+        const int pos = static_cast<int>(prompt_a.size()) + step;
+        const bool crosses = (pos > 0) && ((pos % 16) == 0);
+        const int lp = pos / 16;
+        const bool padded_bucket = (step >= 12);
+        const std::array<models::SlotInput, 4> slots{
+            models::SlotInput{
+                .slot_id = 0,
+                .token_id = tok_a,
+                .seq_tokens = pos,
+                .new_page_id = crosses ? phys_pages_a[static_cast<std::size_t>(lp)] : -1,
+                .new_logical_page = crosses ? lp : -1,
+                .draft_tokens = 0,
+                .offset_rows = 0,
+            },
+            models::SlotInput{
+                .slot_id = 1,
+                .token_id = tok_b,
+                .seq_tokens = pos,
+                .new_page_id = crosses ? phys_pages_b[static_cast<std::size_t>(lp)] : -1,
+                .new_logical_page = crosses ? lp : -1,
+                .draft_tokens = 0,
+                .offset_rows = 1,
+            },
+            models::SlotInput{.slot_id = -1, .token_id = 0, .seq_tokens = 0, .offset_rows = 2},
+            models::SlotInput{.slot_id = -1, .token_id = 0, .seq_tokens = 0, .offset_rows = 3},
+        };
+        const int bslots = padded_bucket ? 4 : 2;
+        const models::BatchResult br = rt.step_batch(models::BatchRequest{
+            .bucket_slots = bslots,
+            .active_slots = 2,
+            .total_rows = 2,
+            .slots = std::span<const models::SlotInput>(slots.data(),
+                                                        static_cast<std::size_t>(bslots)),
+            .sampling = std::span<const models::SlotSampling>(samplings.data(),
+                                                              static_cast<std::size_t>(bslots)),
+            .allow_graph = true,
+        });
+        SEPPIA_TEST_EQ(br.sampled_tokens.size(), std::size_t{2});
+        tok_a = br.sampled_tokens[0];
+        tok_b = br.sampled_tokens[1];
+        if (step + 1 < 24) {
+            SEPPIA_TEST_EQ(tok_a, ref_toks_a[static_cast<std::size_t>(step + 1)]);
+            SEPPIA_TEST_EQ(tok_b, ref_toks_b[static_cast<std::size_t>(step + 1)]);
+        } else {
+            rt.copy_logits_to_host(br.logits_dev, la);
+            rt.copy_logits_to_host(br.logits_dev + rt.vocab_size(), lb);
+            for (std::size_t i = 0; i < la.size(); ++i) {
+                SEPPIA_TEST_CHECK(std::fabs(la[i] - ref_logits_a[i]) <= 1e-2f);
+                SEPPIA_TEST_CHECK(std::fabs(lb[i] - ref_logits_b[i]) <= 1e-2f);
+            }
+        }
+    }
+    gpu.sync();
+}
+
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("deepseek_clear_caches", [] {
         GpuContext gpu;
         test_deepseek_clear_caches_preserves_state_and_prefill_n32_no_uaf(gpu);
+        test_deepseek_paged_decode_across_page_boundaries_and_batch_identity(gpu);
     });
 }

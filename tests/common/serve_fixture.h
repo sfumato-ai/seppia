@@ -187,6 +187,7 @@ class BorrowedEngine final : public Engine {
     std::size_t resident_vram_bytes() const noexcept override {
         return inner_.resident_vram_bytes();
     }
+    bool can_sleep_to_ram() const noexcept override { return inner_.can_sleep_to_ram(); }
     bool sleep_to_ram(std::size_t ram_floor_bytes) override {
         return inner_.sleep_to_ram(ram_floor_bytes);
     }

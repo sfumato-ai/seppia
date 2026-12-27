@@ -1,6 +1,11 @@
-#include "kernels/dense/dense.h"
-#include "nn/attn.h"
 #include "nn/ctx.h"
+#include "nn/tensor.h"
+#include "test_support.h"
+
+#ifdef SEPPIA_HAS_CUDA
+#include "kernels/dense/dense.h"
+#include "models/inkling2/arch.h"
+#include "nn/attn.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
 #include "nn/linear.h"
@@ -8,12 +13,10 @@
 #include "nn/mlp.h"
 #include "nn/moe.h"
 #include "nn/norm.h"
-#include "nn/tensor.h"
-#include "models/inkling2/arch.h"
-#include "test_support.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#endif
 
 #include <climits>
 #include <cmath>
@@ -27,12 +30,12 @@
 namespace {
 
 using namespace seppia;
+using Scalar16 = nn::TapScalar;
 
-static_assert(std::is_trivially_copyable_v<nn::Tensor<__nv_bfloat16>>);
-static_assert(std::is_trivially_copyable_v<nn::Tensor<const __nv_bfloat16>>);
-static_assert(std::is_trivially_copyable_v<nn::Tensor<__half>>);
+static_assert(std::is_trivially_copyable_v<nn::Tensor<Scalar16>>);
+static_assert(std::is_trivially_copyable_v<nn::Tensor<const Scalar16>>);
 static_assert(std::is_trivially_copyable_v<nn::Tensor<float>>);
-static_assert(!std::is_polymorphic_v<nn::Tensor<__nv_bfloat16>>);
+static_assert(!std::is_polymorphic_v<nn::Tensor<Scalar16>>);
 static_assert(!std::is_polymorphic_v<nn::Tensor<float>>);
 
 static_assert(std::is_trivially_copyable_v<nn::CodedTensor>);
@@ -45,6 +48,8 @@ static_assert(!std::is_polymorphic_v<nn::Workspace>);
 static_assert(!std::is_polymorphic_v<nn::Ctx>);
 static_assert(!std::is_polymorphic_v<nn::Ctx::Scope>);
 
+#ifdef SEPPIA_HAS_CUDA
+static_assert(std::is_trivially_copyable_v<nn::Tensor<__half>>);
 static_assert(std::is_trivially_copyable_v<nn::RmsNorm<__nv_bfloat16, __nv_bfloat16>>);
 static_assert(std::is_trivially_copyable_v<nn::RmsNorm<__nv_bfloat16, float>>);
 static_assert(std::is_trivially_copyable_v<nn::RmsNorm<__half, __half>>);
@@ -79,9 +84,10 @@ static_assert(std::is_trivially_copyable_v<nn::LmHead>);
 static_assert(!std::is_polymorphic_v<nn::LmHead>);
 static_assert(std::is_trivially_copyable_v<nn::Sampler>);
 static_assert(!std::is_polymorphic_v<nn::Sampler>);
+#endif
 
 void test_tensor_views_and_slices() {
-    nn::Tensor<__nv_bfloat16> null_t{nullptr, 16, 64};
+    nn::Tensor<Scalar16> null_t{nullptr, 16, 64};
     SEPPIA_TEST_CHECK(!null_t.empty());
     SEPPIA_TEST_CHECK(!null_t.has_data());
     SEPPIA_TEST_EQ(null_t.numel(), std::size_t{1024});
@@ -102,8 +108,8 @@ void test_tensor_views_and_slices() {
     SEPPIA_TEST_THROWS((void)null_t.slice(17, 0), std::out_of_range);
     SEPPIA_TEST_THROWS((void)null_t.slice(1, INT_MAX), std::out_of_range);
 
-    std::vector<__nv_bfloat16> storage(16 * 64);
-    nn::Tensor<__nv_bfloat16> live{storage.data(), 16, 64};
+    std::vector<Scalar16> storage(16 * 64);
+    nn::Tensor<Scalar16> live{storage.data(), 16, 64};
     SEPPIA_TEST_CHECK(live.has_data());
     SEPPIA_TEST_CHECK(live.row(3) == storage.data() + 3 * 64);
 
@@ -126,7 +132,7 @@ void test_tensor_views_and_slices() {
     SEPPIA_TEST_THROWS((void)live.view_as<float>(-1, 32), std::invalid_argument);
     SEPPIA_TEST_THROWS((void)live.view_as<float>(16, -1), std::invalid_argument);
 
-    const nn::Tensor<const __nv_bfloat16> const_view = live;
+    const nn::Tensor<const Scalar16> const_view = live;
     SEPPIA_TEST_CHECK(const_view.data == live.data);
     SEPPIA_TEST_EQ(const_view.rows, live.rows);
     SEPPIA_TEST_EQ(const_view.cols, live.cols);
@@ -244,7 +250,7 @@ void test_ctx_measure_and_scope_peak() {
 
     {
         auto outer = mc.scope();
-        const auto a = mc.alloc<__nv_bfloat16>(16, 64);
+        const auto a = mc.alloc<Scalar16>(16, 64);
         SEPPIA_TEST_CHECK(a.data == nullptr && a.rows == 16 && a.cols == 64);
         SEPPIA_TEST_EQ(mc.scratch.offset, std::size_t{2048});
 
@@ -303,9 +309,9 @@ void test_ctx_over_pointers_and_lifo() {
 
     {
         auto s1 = c.scope();
-        (void)c.alloc<__nv_bfloat16>(8, 64);
+        (void)c.alloc<Scalar16>(8, 64);
         auto s2 = c.scope();
-        (void)c.alloc<__nv_bfloat16>(8, 64);
+        (void)c.alloc<Scalar16>(8, 64);
         s1.rewind();
         SEPPIA_TEST_THROWS(s2.rewind(), std::logic_error);
     }
@@ -322,7 +328,7 @@ void test_tap_and_measuring_ops() {
     };
     Record rec{};
     const nn::Tap tap{
-          [](void* p, int slot, const __nv_bfloat16*, int rows, int row_begin, cudaStream_t) {
+          [](void* p, int slot, const Scalar16*, int rows, int row_begin, Stream) {
               auto* r = static_cast<Record*>(p);
               r->slot = slot;
               r->rows = rows;
@@ -334,7 +340,7 @@ void test_tap_and_measuring_ops() {
     };
     SEPPIA_TEST_CHECK(tap.active());
     const nn::Tap shifted = tap.shift(5);
-    shifted.emit(2, nn::Tensor<const __nv_bfloat16>{nullptr, 7, 16}, 3, nullptr);
+    shifted.emit(2, nn::Tensor<const Scalar16>{nullptr, 7, 16}, 3, nullptr);
     SEPPIA_TEST_EQ(rec.calls, 1);
     SEPPIA_TEST_EQ(rec.slot, 17);
     SEPPIA_TEST_EQ(rec.rows, 7);
@@ -342,8 +348,9 @@ void test_tap_and_measuring_ops() {
 
     const nn::Tap inactive{};
     SEPPIA_TEST_CHECK(!inactive.active());
-    inactive.emit(0, nn::Tensor<const __nv_bfloat16>{nullptr, 4, 4}, 0, nullptr);
+    inactive.emit(0, nn::Tensor<const Scalar16>{nullptr, 4, 4}, 0, nullptr);
 
+#ifdef SEPPIA_HAS_CUDA
     nn::Ctx mc = nn::Ctx::measure();
     const nn::Tensor<__nv_bfloat16> x{nullptr, 8, 64};
     const auto y1 = nn::RmsNorm<__nv_bfloat16>{nullptr, 1e-6f}(mc, x);
@@ -359,8 +366,10 @@ void test_tap_and_measuring_ops() {
     SEPPIA_TEST_THROWS((nn::RmsNorm<__nv_bfloat16>{}.forward(mc, x, bad)), std::invalid_argument);
     SEPPIA_TEST_THROWS((nn::LayerNorm<__nv_bfloat16>{}.forward(mc, x, bad)), std::invalid_argument);
     SEPPIA_TEST_THROWS(nn::add_inplace(mc, bad, x), std::invalid_argument);
+#endif
 }
 
+#ifdef SEPPIA_HAS_CUDA
 void test_measure_linear_and_mlp() {
     {
         nn::Ctx mc = nn::Ctx::measure();
@@ -899,6 +908,7 @@ void test_nn_quant_act_fused_invariant_sweep() {
         }
     }
 }
+#endif
 
 }
 
@@ -909,10 +919,12 @@ int main() {
         test_ctx_measure_and_scope_peak();
         test_ctx_over_pointers_and_lifo();
         test_tap_and_measuring_ops();
+#ifdef SEPPIA_HAS_CUDA
         test_measure_linear_and_mlp();
         test_measure_embedding_attn_moe_head();
         test_pruned_unembed_eligibility();
         test_nn_quant_act_selection_measure_and_chunking();
         test_nn_quant_act_fused_invariant_sweep();
+#endif
     });
 }

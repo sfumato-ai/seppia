@@ -36,12 +36,14 @@ constexpr std::size_t choose_host_chunk_bytes(std::size_t budget_bytes,
 struct ByteSlice {
     std::byte* ptr = nullptr;
     std::size_t bytes = 0;
+    bool is_pinned = true;
 };
 
 struct ChunkBuffer {
     std::byte* data = nullptr;
     std::size_t bytes = 0;
     std::shared_ptr<void> owner;
+    bool is_pinned = true;
 
     explicit operator bool() const noexcept { return data != nullptr && bytes > 0; }
 };

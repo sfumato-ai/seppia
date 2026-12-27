@@ -92,6 +92,7 @@ struct ElasticStepHostOps {
         drop_pool_indices;
     std::function<std::size_t()> pool_size;
     std::function<void()> before_remap;
+    std::function<void()> trim_pools;
     std::function<void()> reclaim_caches;
     std::function<void(std::size_t floor_bytes)> lower_floor;
     std::function<void()> settle_wddm_retry;
@@ -128,6 +129,12 @@ ElasticFillCeilings compute_elastic_fill_ceilings(std::size_t vram_floor_bytes,
                                                   std::size_t headroom_bytes) noexcept;
 std::size_t kv_plane_target_bytes(const KvPlaneSpec& plane, int pages);
 std::size_t moe_plane_target_bytes(const MoePlaneSpec& plane, int slots);
+constexpr bool allow_direct_expert_dispatch(bool direct_graphs_prepared,
+                                            bool all_slots_direct) noexcept {
+    return direct_graphs_prepared && all_slots_direct;
+}
+
+std::size_t moe_bytes_to_full_direct(std::span<const MoePlaneSpec> planes);
 std::vector<int> fit_cache_prefix(const gpu::Snapshot& snapshot, int device,
                                   std::span<const gpu::CacheLayer> layers,
                                   std::span<const MoePlaneSpec> planes);
@@ -251,6 +258,7 @@ struct MoeCacheSnapshot {
     int table_count = 0;
     int live_slots = 0;
     int max_slots = 0;
+    int direct_experts = 0;
     std::size_t off_gpu_expert_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<MoeCacheSnapshot>);

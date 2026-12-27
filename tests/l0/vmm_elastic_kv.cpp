@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/cuda_check.h"
 #include "core/dma_batch.h"
@@ -348,7 +348,7 @@ void verify_3tier_gpu_l1_l2_l3_flush_and_reopen(const GpuContext& ctx) {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("vmm_elastic_kv", [] {
         GpuContext ctx;
         verify_device_probe();

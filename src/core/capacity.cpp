@@ -12,8 +12,10 @@
 #include <array>
 #include <cstdio>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace seppia::cuda {
@@ -108,17 +110,47 @@ std::size_t free_device_bytes(int device) {
     return std::min(info.free_bytes, nvml_free_bytes(device).value_or(info.free_bytes));
 }
 
+std::size_t record_or_get_external_baseline(int device, std::size_t initial_external_bytes,
+                                            bool record) noexcept {
+    static std::mutex mu;
+    static std::unordered_map<int, std::size_t> baselines;
+    std::lock_guard lock(mu);
+    const auto it = baselines.find(device);
+    if (it != baselines.end()) return it->second;
+    if (record) {
+        baselines.emplace(device, initial_external_bytes);
+        return initial_external_bytes;
+    }
+    return 0;
+}
+
+std::optional<std::size_t> process_usage_bytes_for(int device, std::size_t min_owned_bytes) {
+    const os::NvmlClient& nvml = os::nvml_client();
+    if (!nvml.has_compute_running_processes() && !nvml.has_graphics_running_processes()) {
+        return {};
+    }
+    const os::NvmlDevice handle = lookup_nvml_device(nvml, device);
+    if (!handle) return {};
+    return nvml.process_usage_bytes(handle, os::process_id(), min_owned_bytes);
+}
+
 Reading sample_device(int device, std::size_t owned_bytes, bool is_unified_memory) {
     const auto info = query_vram_locked(device);
     const auto nvml_free = nvml_free_bytes(device);
     const std::size_t reported_free =
         nvml_free ? std::min(info.free_bytes, *nvml_free) : info.free_bytes;
+    const auto nvml_proc = process_usage_bytes_for(device, owned_bytes);
+    const std::size_t device_used =
+        info.total_bytes > reported_free ? (info.total_bytes - reported_free) : std::size_t{0};
+    const std::size_t baseline =
+        record_or_get_external_baseline(device, device_used, owned_bytes == 0);
     const std::size_t host_total = is_unified_memory ? os::ram_total_bytes() : 0;
     return observe_device_reading(DeviceObservationInput{
         .reported_free_bytes = reported_free,
         .total_bytes = info.total_bytes,
         .owned_bytes = owned_bytes,
-        .nvml_process_usage_bytes = process_usage_bytes(device),
+        .nvml_process_usage_bytes = nvml_proc,
+        .external_baseline_used_bytes = baseline,
         .graph_pool_reserved_bytes = query_graph_pool_reserved_bytes(device),
         .default_mempool_reserved_bytes = query_default_mempool_reserved_bytes(device),
         .is_unified_memory = is_unified_memory,
@@ -262,13 +294,7 @@ std::optional<std::size_t> nvml_free_bytes(int device) {
 }
 
 std::optional<std::size_t> process_usage_bytes(int device) {
-    const os::NvmlClient& nvml = os::nvml_client();
-    if (!nvml.has_compute_running_processes() && !nvml.has_graphics_running_processes()) {
-        return {};
-    }
-    const os::NvmlDevice handle = lookup_nvml_device(nvml, device);
-    if (!handle) return {};
-    return nvml.process_usage_bytes(handle, os::process_id());
+    return process_usage_bytes_for(device, 0);
 }
 
 std::optional<Reading> observe_memory(const Limit& limit) {

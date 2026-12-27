@@ -1,5 +1,7 @@
 #include "cli/opencode.h"
 
+#include "core/json.h"
+
 #include <array>
 #include <string_view>
 
@@ -604,7 +606,7 @@ Json tools(Agent agent) {
         out.push_back(Json{{"type", "function"},
                            {"function", Json{{"name", t.name},
                                              {"description", t.description},
-                                             {"parameters", Json::parse(t.parameters)}}}});
+                                             {"parameters", parse::json_checked<Json>(t.parameters)}}}});
     }
     return out;
 }

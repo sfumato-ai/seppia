@@ -9,6 +9,7 @@
 #include "serve/openapi.h"
 #include "serve/protocol.h"
 #include "serve/reactor.h"
+#include "serve/routes.h"
 #include "serve/telemetry.h"
 #include "serve/trace.h"
 #include "serve/web_ui.h"
@@ -32,66 +33,6 @@
 
 namespace seppia::serve {
 namespace {
-
-bool is_models_list_path(std::string_view path) noexcept {
-    return path == "/v1/models" || path == "/models";
-}
-
-std::optional<std::string_view> extract_model_card_id(std::string_view path) noexcept {
-    if (path.starts_with("/v1/models/")) {
-        const std::string_view id = path.substr(11);
-        if (!id.empty() && id != "load" && id != "unload") return id;
-    } else if (path.starts_with("/models/")) {
-        const std::string_view id = path.substr(8);
-        if (!id.empty() && id != "load" && id != "unload") return id;
-    }
-    return std::nullopt;
-}
-
-bool is_admin_cancel_route(const HttpRequest& req) noexcept {
-    static constexpr std::string_view k_pfx = "/admin/requests/";
-    static constexpr std::string_view k_sfx = "/cancel";
-    return req.method == "POST" && req.path.starts_with(k_pfx) && req.path.ends_with(k_sfx) &&
-           req.path.size() > k_pfx.size() + k_sfx.size();
-}
-
-bool is_mode_b_admin_path(std::string_view path) noexcept {
-    return path == "/admin" || path == "/hud" || path == "/v1/stats" ||
-           path == "/v1/stats/history" || path == "/v1/logs" || is_models_list_path(path) ||
-           path == "/metrics" || path == "/admin/events" || path == "/admin/requests" ||
-           (path.starts_with("/admin/requests/") && path.ends_with("/cancel")) ||
-           path == "/admin/drain" || path == "/admin/resume" || path == "/admin/cache/flush" ||
-           path == "/admin/cache/park" ||
-           path == "/admin/models/load" || path == "/admin/models/unload" ||
-           path == "/admin/models/sleep" || path == "/admin/models/wake" ||
-           path == "/admin/lora/load" || path == "/admin/lora/unload" || path == "/admin/limits";
-}
-
-bool is_mode_b_public_path(std::string_view path) noexcept {
-    return path == "/livez" || path == "/readyz" || path == "/ready" || path == "/health" ||
-           path == "/openapi.json" || path == "/" || path == "/index.html" ||
-           path == "/v1/stats" || is_models_list_path(path) ||
-           extract_model_card_id(path).has_value() ||
-           path == "/v1/chat/completions" || path == "/v1/completions" ||
-           path == "/v1/messages" || path == "/v1/messages/count_tokens" ||
-           path == "/v1/responses";
-}
-
-bool is_mode_a_public_path(std::string_view path) noexcept {
-    return is_mode_b_public_path(path) || path == "/hud" || path == "/v1/stats/history" ||
-           path == "/v1/logs" || path == "/metrics";
-}
-
-bool is_public_post_path(std::string_view path) noexcept {
-    return path == "/v1/chat/completions" || path == "/v1/completions" ||
-           path == "/v1/messages" || path == "/v1/messages/count_tokens" ||
-           path == "/v1/responses";
-}
-
-std::string_view allowed_public_methods(std::string_view path, bool cors_enabled) noexcept {
-    if (is_public_post_path(path)) return cors_enabled ? "POST, OPTIONS" : "POST";
-    return cors_enabled ? "GET, HEAD, OPTIONS" : "GET, HEAD";
-}
 
 RejectReason reject_reason_for_reactor_status(int status) noexcept {
     switch (status) {
@@ -140,19 +81,6 @@ std::string build_cors_allow_headers(std::string_view requested_headers) {
         ++added;
     }
     return out;
-}
-
-bool admin_path_needs_key(std::string_view path) noexcept {
-    return path != "/admin" && path != "/hud";
-}
-
-ApiProtocol protocol_for_path(std::string_view path) noexcept {
-    if (path == "/v1/messages" || path == "/v1/messages/count_tokens") {
-        return ApiProtocol::anthropic_messages;
-    }
-    if (path == "/v1/responses") return ApiProtocol::openai_responses;
-    if (path == "/v1/completions") return ApiProtocol::legacy_completions;
-    return ApiProtocol::chat_completions;
 }
 
 bool hosts_collide(std::string_view a, std::string_view b) noexcept {
@@ -409,28 +337,13 @@ struct Server::Impl {
                phase.load(std::memory_order_acquire) == ServerPhase::draining;
     }
 
-    bool route_allowed(std::string_view path, bool is_admin_listener) const noexcept {
-        if (!has_admin_listener) return is_mode_a_public_path(path);
-        return is_admin_listener ? is_mode_b_admin_path(path) : is_mode_b_public_path(path);
-    }
-
     bool is_fast_route(const HttpRequest& req, bool is_admin_listener) const noexcept {
         if (req.method == "OPTIONS") return true;
-        if (is_admin_listener && is_admin_cancel_route(req)) return true;
-        const bool is_get = (req.method == "GET");
-        const bool is_public_head = (!is_admin_listener && req.method == "HEAD");
-        if (!is_get && !is_public_head) return false;
-        if (req.path == "/admin/events") return false;
-        if (!route_allowed(req.path, is_admin_listener)) return true;
-        if (is_public_head && is_public_post_path(req.path)) return false;
-        return req.path == "/livez" || req.path == "/readyz" || req.path == "/ready" ||
-               req.path == "/health" || req.path == "/openapi.json" || req.path == "/metrics" ||
-               is_models_list_path(req.path) || extract_model_card_id(req.path).has_value() ||
-               req.path == "/" ||
-               req.path == "/index.html" || req.path == "/hud" || req.path == "/admin" ||
-               req.path == "/v1/stats" || req.path == "/v1/stats/history" ||
-               req.path == "/v1/logs" || req.path == "/admin/requests" ||
-               req.path == "/admin/limits";
+        const RouteMatch matched = match_route(req.path, has_admin_listener, is_admin_listener);
+        if (!matched.route) {
+            return req.method == "GET" || (!is_admin_listener && req.method == "HEAD");
+        }
+        return route_is_fast(*matched.route, req.method, is_admin_listener);
     }
 
     std::vector<std::pair<std::string, std::string>> base_headers(
@@ -447,10 +360,12 @@ struct Server::Impl {
         return hdrs;
     }
 
-    bool prepare_request(const HttpRequest& req, bool is_admin_listener, std::string& req_id,
-                         TraceContext& trace,
+    bool prepare_request(const HttpRequest& req, const RouteSpec* matched_route,
+                         bool is_admin_listener, std::string& req_id, TraceContext& trace,
                          std::vector<std::pair<std::string, std::string>>& hdrs,
                          HttpResponse& reject_out, std::string& presented_key_out) {
+        const ApiProtocol proto =
+            matched_route ? matched_route->protocol : route_protocol_for_path(req.path);
         trace = parse_or_create_traceparent(req.header("traceparent"));
         bool invalid_crlf = false;
         req_id = resolve_request_id(req.header("X-Request-Id"), invalid_crlf);
@@ -464,8 +379,7 @@ struct Server::Impl {
                 hdrs.emplace_back("Access-Control-Allow-Origin", cors_origin);
             }
             reject_out = make_json_response(
-                400, protocol_error_body(protocol_for_path(req.path), 400,
-                                         "invalid X-Request-Id header", "X-Request-Id"),
+                400, protocol_error_body(proto, 400, "invalid X-Request-Id header", "X-Request-Id"),
                 hdrs);
             return false;
         }
@@ -498,7 +412,8 @@ struct Server::Impl {
             }
             presented_key_out = std::string(presented_admin_key(
                 req.header("X-Admin-Key"), req.header("X-API-Key"), req.header("Authorization")));
-            if (!admin_api_key.empty() && admin_path_needs_key(req.path) &&
+            const bool needs_key = matched_route != nullptr && route_needs_key(*matched_route);
+            if (!admin_api_key.empty() && needs_key &&
                 !keys_match(presented_key_out, admin_api_key)) {
                 metrics.record_rejection(401, RejectReason::unauthorized);
                 hdrs.emplace_back("WWW-Authenticate", "Bearer");
@@ -513,40 +428,37 @@ struct Server::Impl {
         presented_key_out =
             std::string(presented_key(req.header("x-api-key"), req.header("Authorization")));
         if (req.method == "OPTIONS") return true;
-        if (public_route_needs_key(req.path) && has_forbidden_query_key(req.query)) {
+        const bool needs_key = matched_route != nullptr && route_needs_key(*matched_route);
+        if (needs_key && has_forbidden_query_key(req.query)) {
             metrics.record_rejection(401, RejectReason::unauthorized);
             hdrs.emplace_back("WWW-Authenticate", "Bearer");
             reject_out = make_json_response(
-                401,
-                protocol_error_body(protocol_for_path(req.path), 401,
-                                    "API keys in query string are forbidden"),
+                401, protocol_error_body(proto, 401, "API keys in query string are forbidden"),
                 hdrs);
             return false;
         }
-        if (!api_key.empty() && public_route_needs_key(req.path) &&
-            !keys_match(presented_key_out, api_key)) {
+        if (!api_key.empty() && needs_key && !keys_match(presented_key_out, api_key)) {
             metrics.record_rejection(401, RejectReason::unauthorized);
             hdrs.emplace_back("WWW-Authenticate", "Bearer");
             reject_out = make_json_response(
-                401,
-                protocol_error_body(protocol_for_path(req.path), 401, "missing or invalid API key"),
-                hdrs);
+                401, protocol_error_body(proto, 401, "missing or invalid API key"), hdrs);
             return false;
         }
         return true;
     }
 
-    HttpResponse handle_options(const HttpRequest& req,
+    HttpResponse handle_options(const HttpRequest& req, const RouteSpec* matched_route,
                                 std::vector<std::pair<std::string, std::string>> hdrs) const {
         HttpResponse res;
         res.headers = std::move(hdrs);
         if (cors_origin.empty()) {
             res.status = 405;
-            if (route_allowed(req.path, false)) {
-                res.set_header("Allow", std::string(allowed_public_methods(req.path, false)));
+            if (matched_route != nullptr) {
+                res.set_header("Allow", std::string(allow_header_for(*matched_route, false, false)));
             }
-            res.body = dump(
-                protocol_error_body(protocol_for_path(req.path), 405, "CORS preflight disabled"));
+            const ApiProtocol proto =
+                matched_route ? matched_route->protocol : route_protocol_for_path(req.path);
+            res.body = dump(protocol_error_body(proto, 405, "CORS preflight disabled"));
             return res;
         }
         res.status = 204;
@@ -586,8 +498,8 @@ struct Server::Impl {
             }
             return res;
         };
-        const std::string_view p = req.path;
-        if (req.method != "OPTIONS" && !route_allowed(p, is_admin_listener)) {
+        const RouteMatch matched = match_route(req.path, has_admin_listener, is_admin_listener);
+        if (req.method != "OPTIONS" && !matched.route) {
             metrics.record_rejection(404, RejectReason::not_found);
             std::vector<std::pair<std::string, std::string>> h;
             if (is_admin_listener) {
@@ -602,10 +514,11 @@ struct Server::Impl {
         TraceContext trace{};
         std::vector<std::pair<std::string, std::string>> hdrs;
         HttpResponse reject;
-        if (!prepare_request(req, is_admin_listener, req_id, trace, hdrs, reject, presented)) {
+        if (!prepare_request(req, matched.route, is_admin_listener, req_id, trace, hdrs, reject,
+                             presented)) {
             return finalize_fast(std::move(reject));
         }
-        if (req.method == "OPTIONS") return handle_options(req, std::move(hdrs));
+        if (req.method == "OPTIONS") return handle_options(req, matched.route, std::move(hdrs));
 
         const ServerPhase cur_phase = phase.load(std::memory_order_acquire);
         const bool is_draining =
@@ -616,94 +529,111 @@ struct Server::Impl {
         const bool is_ready = cur_phase == ServerPhase::ready && !any_unhealthy &&
                               (ready_models > 0 || (lazy_models && !all_failed));
 
-        if (p == "/livez") {
-            return finalize_fast(
-                make_json_response(200, Json{{"status", "ok"}, {"alive", true}}, std::move(hdrs)));
-        }
-        if (p == "/ready" || p == "/readyz") {
-            if (!is_ready) hdrs.emplace_back("Retry-After", "2");
-            const char* st = is_ready        ? "ok"
-                             : is_draining   ? "draining"
-                             : any_unhealthy ? "unhealthy"
-                             : all_failed    ? "load_failed"
-                                             : "loading";
-            return finalize_fast(make_json_response(
-                is_ready ? 200 : 503,
-                Json{{"status", st}, {"ready", is_ready}, {"models_ready", ready_models}},
-                std::move(hdrs)));
-        }
-        if (p == "/health") {
-            return finalize_fast(
-                make_json_response(200, chat.health_json(is_ready, is_draining), std::move(hdrs)));
-        }
-        if (p == "/openapi.json") {
-            HttpResponse res;
-            res.status = 200;
-            res.content_type = "application/json; charset=utf-8";
-            res.headers = std::move(hdrs);
-            res.body = openapi_spec_json();
-            return finalize_fast(std::move(res));
-        }
-        if (p == "/metrics") {
-            HttpResponse res;
-            res.status = 200;
-            res.content_type = "text/plain; version=0.0.4; charset=utf-8";
-            res.headers = std::move(hdrs);
-            res.body = metrics.render_prometheus(&router);
-            return finalize_fast(std::move(res));
-        }
-        if (p == "/" || p == "/index.html") {
-            return finalize_fast(serve_html(req, k_web_ui_html, false, std::move(hdrs)));
-        }
-        if (p == "/hud") {
-            return finalize_fast(
-                serve_html(req, k_admin_ui_html, !is_admin_listener, std::move(hdrs)));
-        }
-        if (p == "/admin") {
-            return finalize_fast(serve_html(req, k_admin_ui_html, false, std::move(hdrs)));
-        }
-        if (is_models_list_path(p)) {
-            return finalize_fast(make_json_response(200, chat.models_list_json(), std::move(hdrs)));
-        }
-        if (const auto mid = extract_model_card_id(p)) {
-            if (auto card = chat.model_card_by_id(*mid)) {
-                return finalize_fast(make_json_response(200, *card, std::move(hdrs)));
+        switch (matched.route->id) {
+            case RouteId::livez:
+                return finalize_fast(make_json_response(
+                    200, Json{{"status", "ok"}, {"alive", true}}, std::move(hdrs)));
+            case RouteId::ready:
+            case RouteId::readyz: {
+                if (!is_ready) hdrs.emplace_back("Retry-After", "2");
+                const char* st = is_ready        ? "ok"
+                                 : is_draining   ? "draining"
+                                 : any_unhealthy ? "unhealthy"
+                                 : all_failed    ? "load_failed"
+                                                 : "loading";
+                return finalize_fast(make_json_response(
+                    is_ready ? 200 : 503,
+                    Json{{"status", st}, {"ready", is_ready}, {"models_ready", ready_models}},
+                    std::move(hdrs)));
             }
-            metrics.record_rejection(404, RejectReason::unknown_model);
-            return finalize_fast(make_json_response(
-                404, error_body(404, "model not found: " + std::string(*mid), "model"),
-                std::move(hdrs)));
-        }
-        if (p == "/v1/stats") {
-            return finalize_fast(make_json_response(200, chat.live_stats_json(), std::move(hdrs)));
-        }
-        if (p == "/v1/stats/history") {
-            return finalize_fast(
-                make_json_response(200, stats_history->history_json(&metrics), std::move(hdrs)));
-        }
-        if (p == "/v1/logs") {
-            Json arr = Json::array();
-            if (!zdr) {
-                for (const log::Entry& e : log::recent(200)) {
-                    arr.push_back(Json{
-                        {"seq", e.seq},
-                        {"time", e.time},
-                        {"ts_utc", e.ts_utc},
-                        {"level", e.level},
-                        {"msg", e.message},
-                        {"request_id", e.request_id},
-                        {"trace_id", e.trace_id},
-                        {"span_id", e.span_id},
-                        {"model", e.model},
-                    });
+            case RouteId::health:
+                return finalize_fast(make_json_response(
+                    200, chat.health_json(is_ready, is_draining), std::move(hdrs)));
+            case RouteId::openapi: {
+                HttpResponse res;
+                res.status = 200;
+                res.content_type = "application/json; charset=utf-8";
+                res.headers = std::move(hdrs);
+                res.body = openapi_spec_json();
+                return finalize_fast(std::move(res));
+            }
+            case RouteId::metrics: {
+                HttpResponse res;
+                res.status = 200;
+                res.content_type = "text/plain; version=0.0.4; charset=utf-8";
+                res.headers = std::move(hdrs);
+                res.body = metrics.render_prometheus(&router);
+                return finalize_fast(std::move(res));
+            }
+            case RouteId::web_ui_root:
+            case RouteId::web_ui_index:
+                return finalize_fast(serve_html(req, k_web_ui_html, false, std::move(hdrs)));
+            case RouteId::hud:
+                return finalize_fast(
+                    serve_html(req, k_admin_ui_html, !is_admin_listener, std::move(hdrs)));
+            case RouteId::admin_ui:
+                return finalize_fast(serve_html(req, k_admin_ui_html, false, std::move(hdrs)));
+            case RouteId::models_list_v1:
+            case RouteId::models_list_legacy:
+                return finalize_fast(
+                    make_json_response(200, chat.models_list_json(), std::move(hdrs)));
+            case RouteId::model_card_v1:
+            case RouteId::model_card_legacy: {
+                if (auto card = chat.model_card_by_id(matched.param)) {
+                    return finalize_fast(make_json_response(200, *card, std::move(hdrs)));
                 }
+                metrics.record_rejection(404, RejectReason::unknown_model);
+                return finalize_fast(make_json_response(
+                    404, error_body(404, "model not found: " + std::string(matched.param), "model"),
+                    std::move(hdrs)));
             }
-            return finalize_fast(
-                make_json_response(200, Json{{"logs", std::move(arr)}}, std::move(hdrs)));
-        }
-        if (is_admin_listener &&
-            (p == "/admin/requests" || p == "/admin/limits" || is_admin_cancel_route(req))) {
-            return admin->handle(req, std::move(hdrs));
+            case RouteId::stats:
+                return finalize_fast(
+                    make_json_response(200, chat.live_stats_json(), std::move(hdrs)));
+            case RouteId::stats_history:
+                return finalize_fast(make_json_response(
+                    200, stats_history->history_json(&metrics), std::move(hdrs)));
+            case RouteId::logs: {
+                Json arr = Json::array();
+                if (!(zdr && matched.route->zdr_redacts_body)) {
+                    for (const log::Entry& e : log::recent(200)) {
+                        arr.push_back(Json{
+                            {"seq", e.seq},
+                            {"time", e.time},
+                            {"ts_utc", e.ts_utc},
+                            {"level", e.level},
+                            {"msg", e.message},
+                            {"request_id", e.request_id},
+                            {"trace_id", e.trace_id},
+                            {"span_id", e.span_id},
+                            {"model", e.model},
+                        });
+                    }
+                }
+                return finalize_fast(
+                    make_json_response(200, Json{{"logs", std::move(arr)}}, std::move(hdrs)));
+            }
+            case RouteId::admin_requests:
+            case RouteId::admin_limits:
+            case RouteId::admin_request_cancel:
+                return admin->handle(req, std::move(hdrs));
+            case RouteId::chat_completions:
+            case RouteId::completions:
+            case RouteId::responses:
+            case RouteId::messages:
+            case RouteId::messages_count_tokens:
+            case RouteId::admin_events:
+            case RouteId::admin_drain:
+            case RouteId::admin_resume:
+            case RouteId::admin_cache_flush:
+            case RouteId::admin_cache_park:
+            case RouteId::admin_models_load:
+            case RouteId::admin_models_unload:
+            case RouteId::admin_models_sleep:
+            case RouteId::admin_models_wake:
+            case RouteId::admin_lora_load:
+            case RouteId::admin_lora_unload:
+                break;
         }
         metrics.record_rejection(404, RejectReason::not_found);
         return finalize_fast(make_json_response(
@@ -711,8 +641,8 @@ struct Server::Impl {
     }
 
     void handle_async(HttpRequest req, AsyncResponseHandle handle, bool is_admin_listener) {
-        const std::string_view p = req.path;
-        if (!route_allowed(p, is_admin_listener)) {
+        const RouteMatch matched = match_route(req.path, has_admin_listener, is_admin_listener);
+        if (!matched.route) {
             metrics.record_rejection(404, RejectReason::not_found);
             std::vector<std::pair<std::string, std::string>> h;
             if (is_admin_listener) {
@@ -723,18 +653,20 @@ struct Server::Impl {
                 404, error_body(404, "no route for " + req.method + " " + req.path), std::move(h)));
             return;
         }
+        const RouteSpec& route = *matched.route;
         std::string req_id;
         std::string presented;
         TraceContext trace{};
         std::vector<std::pair<std::string, std::string>> hdrs;
         HttpResponse reject;
-        if (!prepare_request(req, is_admin_listener, req_id, trace, hdrs, reject, presented)) {
+        if (!prepare_request(req, &route, is_admin_listener, req_id, trace, hdrs, reject,
+                             presented)) {
             handle.send(std::move(reject));
             return;
         }
 
         if (is_admin_listener) {
-            if (req.method == "GET" && p == "/admin/events") {
+            if (route.id == RouteId::admin_events && req.method == "GET") {
                 const int max_ev = parse_sse_limit(req.query);
                 if (!stats_history->attach_sse(handle, std::move(hdrs), max_ev)) {
                     metrics.record_rejection(503, RejectReason::server_busy);
@@ -754,53 +686,85 @@ struct Server::Impl {
             return;
         }
 
-        if (req.method != "POST" || !is_public_post_path(p)) {
+        if (!route_allows_method(route, req.method, false)) {
             metrics.record_rejection(405, RejectReason::bad_request);
-            hdrs.emplace_back("Allow", std::string(allowed_public_methods(p, !cors_origin.empty())));
+            hdrs.emplace_back("Allow",
+                              std::string(allow_header_for(route, false, !cors_origin.empty())));
             handle.send(make_json_response(
                 405,
-                protocol_error_body(protocol_for_path(p), 405, "method not allowed for " + req.path),
+                protocol_error_body(route.protocol, 405, "method not allowed for " + req.path),
                 std::move(hdrs)));
             return;
         }
 
-        const ServerPhase cur_phase = phase.load(std::memory_order_acquire);
-        if (cur_phase == ServerPhase::draining || cur_phase == ServerPhase::stopped) {
-            metrics.record_rejection(503, RejectReason::draining);
-            hdrs.emplace_back("Retry-After", "2");
-            handle.send(make_json_response(
-                503, protocol_error_body(protocol_for_path(p), 503, "server is draining"),
-                std::move(hdrs)));
-            return;
-        }
-        if (cur_phase == ServerPhase::loading) {
-            metrics.record_rejection(503, RejectReason::server_busy);
-            hdrs.emplace_back("Retry-After", "2");
-            handle.send(make_json_response(
-                503, protocol_error_body(protocol_for_path(p), 503, "server is loading models"),
-                std::move(hdrs)));
-            return;
+        if (!route.allow_during_drain) {
+            const ServerPhase cur_phase = phase.load(std::memory_order_acquire);
+            if (cur_phase == ServerPhase::draining || cur_phase == ServerPhase::stopped) {
+                metrics.record_rejection(503, RejectReason::draining);
+                hdrs.emplace_back("Retry-After", "2");
+                handle.send(make_json_response(
+                    503, protocol_error_body(route.protocol, 503, "server is draining"),
+                    std::move(hdrs)));
+                return;
+            }
+            if (cur_phase == ServerPhase::loading) {
+                metrics.record_rejection(503, RejectReason::server_busy);
+                hdrs.emplace_back("Retry-After", "2");
+                handle.send(make_json_response(
+                    503, protocol_error_body(route.protocol, 503, "server is loading models"),
+                    std::move(hdrs)));
+                return;
+            }
         }
 
-        if (p == "/v1/chat/completions") {
-            chat.handle_protocol(std::move(req), std::move(handle), ApiProtocol::chat_completions,
-                                 std::move(req_id), trace, std::move(hdrs), presented);
-        } else if (p == "/v1/completions") {
-            chat.handle_protocol(std::move(req), std::move(handle), ApiProtocol::legacy_completions,
-                                 std::move(req_id), trace, std::move(hdrs), presented);
-        } else if (p == "/v1/messages") {
-            chat.handle_protocol(std::move(req), std::move(handle), ApiProtocol::anthropic_messages,
-                                 std::move(req_id), trace, std::move(hdrs), presented);
-        } else if (p == "/v1/messages/count_tokens") {
-            chat.handle_count_tokens(std::move(req), std::move(handle), std::move(hdrs), presented);
-        } else if (p == "/v1/responses") {
-            chat.handle_protocol(std::move(req), std::move(handle), ApiProtocol::openai_responses,
-                                 std::move(req_id), trace, std::move(hdrs), presented);
-        } else {
-            metrics.record_rejection(404, RejectReason::not_found);
-            handle.send(make_json_response(404, error_body(404, "no route for POST " + req.path),
-                                           std::move(hdrs)));
+        switch (route.id) {
+            case RouteId::chat_completions:
+            case RouteId::completions:
+            case RouteId::responses:
+            case RouteId::messages:
+                chat.handle_protocol(std::move(req), std::move(handle), route.protocol,
+                                     std::move(req_id), trace, std::move(hdrs), presented);
+                return;
+            case RouteId::messages_count_tokens:
+                chat.handle_count_tokens(std::move(req), std::move(handle), std::move(hdrs),
+                                         presented);
+                return;
+            case RouteId::livez:
+            case RouteId::ready:
+            case RouteId::readyz:
+            case RouteId::health:
+            case RouteId::openapi:
+            case RouteId::web_ui_root:
+            case RouteId::web_ui_index:
+            case RouteId::hud:
+            case RouteId::admin_ui:
+            case RouteId::models_list_v1:
+            case RouteId::models_list_legacy:
+            case RouteId::model_card_v1:
+            case RouteId::model_card_legacy:
+            case RouteId::stats:
+            case RouteId::stats_history:
+            case RouteId::logs:
+            case RouteId::metrics:
+            case RouteId::admin_events:
+            case RouteId::admin_requests:
+            case RouteId::admin_request_cancel:
+            case RouteId::admin_drain:
+            case RouteId::admin_resume:
+            case RouteId::admin_cache_flush:
+            case RouteId::admin_cache_park:
+            case RouteId::admin_models_load:
+            case RouteId::admin_models_unload:
+            case RouteId::admin_models_sleep:
+            case RouteId::admin_models_wake:
+            case RouteId::admin_lora_load:
+            case RouteId::admin_lora_unload:
+            case RouteId::admin_limits:
+                break;
         }
+        metrics.record_rejection(404, RejectReason::not_found);
+        handle.send(make_json_response(404, error_body(404, "no route for " + req.method + " " + req.path),
+                                       std::move(hdrs)));
     }
 
     void start_background_telemetry_locked() {

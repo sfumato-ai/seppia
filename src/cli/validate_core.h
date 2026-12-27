@@ -94,6 +94,7 @@ struct GoldenDocument {
 };
 
 int32_t argmax_token(std::span<const float> logits);
+double argmax_logit_gap(std::span<const float> logits, int32_t token_id);
 StageMetrics compare_logits(const nlohmann::json& golden, std::span<const float> logits);
 StageMetrics compare_full_logits(std::span<const float> ref, std::span<const float> cand);
 nlohmann::ordered_json make_stage_fingerprint(std::span<const float> logits,
@@ -132,6 +133,7 @@ struct LogitsBinaryHeader {
 Options make_phase2_logits_options(const Options& base);
 gpu::CtxLimit compute_path_ctx(const Options& opt, std::size_t longest_prompt, int path_tokens);
 int32_t argmax_token(std::span<const float> logits);
+double argmax_logit_gap(std::span<const float> logits, int32_t token_id);
 StageMetrics compare_golden_logits(const nlohmann::json& golden, std::span<const float> logits);
 LogitsBinaryHeader read_logits_binary_header(std::istream& in);
 

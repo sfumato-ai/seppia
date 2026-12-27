@@ -489,11 +489,19 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
                 state_->prefill_tok_in_flight[i] = false;
             }
         }
+        for (std::size_t i = 0; i < state_->block_table_h2d_done.size(); ++i) {
+            if (state_->block_table_h2d_in_flight[i]) {
+                cuda::sync_stage(state_->block_table_h2d_done[i]);
+                state_->block_table_h2d_in_flight[i] = false;
+            }
+        }
         if (state_->flush_gdn_h2d_in_flight && state_->ev_flush_gdn_h2d_done) {
             cuda::sync_stage(state_->ev_flush_gdn_h2d_done);
             state_->flush_gdn_h2d_in_flight = false;
         }
         state_->prefill_tok_ring_slot = 0;
+        state_->block_table_ring_slot = 0;
+        state_->block_table_ring_cap = pages_per_slot;
 
         Bump hb = Bump::measure();
         const std::size_t ho_toks =
@@ -530,6 +538,10 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
         const std::size_t ho_prefill_tok1 = model::bump_offset(hb, prefill_tok_bytes, k_align);
         const std::size_t ho_prefill_ple0 = model::bump_offset(hb, prefill_ple_bytes, k_align);
         const std::size_t ho_prefill_ple1 = model::bump_offset(hb, prefill_ple_bytes, k_align);
+        const std::size_t block_table_bytes =
+            static_cast<std::size_t>(pages_per_slot) * sizeof(int32_t);
+        const std::size_t ho_bt0 = model::bump_offset(hb, block_table_bytes, k_align);
+        const std::size_t ho_bt1 = model::bump_offset(hb, block_table_bytes, k_align);
         const std::size_t hbytes = hb.used_bytes(k_align);
         auto pinned = cuda::try_pin(hbytes);
         if (!pinned) {
@@ -558,6 +570,8 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
             reinterpret_cast<int32_t*>(hbase + ho_prefill_ple0);
         state_->host_prefill_ple_prev_pinned[1] =
             reinterpret_cast<int32_t*>(hbase + ho_prefill_ple1);
+        state_->host_block_table_pinned[0] = reinterpret_cast<int32_t*>(hbase + ho_bt0);
+        state_->host_block_table_pinned[1] = reinterpret_cast<int32_t*>(hbase + ho_bt1);
     }
 
     if (max_rows > state_->gdn_stash_max_rows) {
@@ -724,8 +738,27 @@ void Qwen4Runtime::set_slot_pages(int32_t slot_id, std::span<const int32_t> page
         int32_t* const dst = state_->dev_block_tables +
                              static_cast<std::size_t>(slot_id) *
                                  static_cast<std::size_t>(state_->max_pages_per_slot);
-        CUDA_CHECK(cudaMemcpyAsync(dst, page_ids.data(), page_ids.size() * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, stream_.get()));
+        const std::size_t bytes = page_ids.size() * sizeof(int32_t);
+        const Stream stream = stream_.get();
+        if (static_cast<int>(page_ids.size()) <= state_->block_table_ring_cap &&
+            state_->host_block_table_pinned[0] != nullptr &&
+            state_->host_block_table_pinned[1] != nullptr) {
+            const auto idx = static_cast<std::size_t>(state_->block_table_ring_slot);
+            state_->block_table_ring_slot ^= 1;
+            if (state_->block_table_h2d_in_flight[idx]) {
+                cuda::sync_stage(state_->block_table_h2d_done[idx]);
+                state_->block_table_h2d_in_flight[idx] = false;
+            }
+            int32_t* const staged = state_->host_block_table_pinned[idx];
+            std::memcpy(staged, page_ids.data(), bytes);
+            CUDA_CHECK(cudaMemcpyAsync(dst, staged, bytes, cudaMemcpyHostToDevice, stream));
+            state_->block_table_h2d_done[idx].record(stream);
+            state_->block_table_h2d_in_flight[idx] = true;
+        } else {
+            perf::state().note("pageable_h2d",
+                               "qwen4::set_slot_pages: block table upload fell back to pageable H2D");
+            CUDA_CHECK(cudaMemcpyAsync(dst, page_ids.data(), bytes, cudaMemcpyHostToDevice, stream));
+        }
     }
 }
 

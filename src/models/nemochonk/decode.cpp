@@ -83,7 +83,9 @@ constexpr kernels::moe::Shape make_latent_moe_shape(const ArchConfig& arch,
 bool can_use_cached_decode(const LatentMoeWeights& moe_w, int rows,
                            const kernels::moe::Shape& mshape) noexcept {
     if (!moe_w.cache.active()) return false;
-    return rows <= kernels::moe::decode_chunk_limit(moe_w.experts, mshape) &&
+    const int max_decode_rows = std::max(kernels::moe::decode_chunk_limit(moe_w.experts, mshape),
+                                         kernels::dense::k_max_batch_decode_m);
+    return rows <= max_decode_rows &&
            rows * mshape.top_k <= moe_w.cache.min_occupied_slots + moe_w.cache.fetch_scratch_slots;
 }
 
@@ -861,7 +863,8 @@ void NemochonkRuntime::fork_latent_moe(nn::Ctx& c, const LatentMoeWeights& moe_w
     const bool enable_pdl = (paths().pdl == gpu::PdlMode::on);
     const bool use_spill_moe = (weights_->spill_moe != nullptr && moe_w.spill_index >= 0);
     const kernels::moe::Shape mshape = make_latent_moe_shape(arch, model_);
-    const int max_resident = kernels::moe::decode_chunk_limit(moe_w.experts, mshape);
+    const int max_resident = std::max(kernels::moe::decode_chunk_limit(moe_w.experts, mshape),
+                                      kernels::dense::k_max_batch_decode_m);
     const bool overlap_spill = use_spill_moe && rows <= k_spill_max_decode_rows;
     const bool overlap_resident =
         !use_spill_moe && !moe_w.cache.active() && rows <= max_resident &&
@@ -1020,14 +1023,24 @@ void NemochonkRuntime::run_latent_moe_exec(
 
     const kernels::moe::Shape mshape = make_latent_moe_shape(arch, model_);
 
-    const int max_resident_rows = kernels::moe::decode_chunk_limit(moe_w.experts, mshape);
+    const int max_resident_rows = std::max(kernels::moe::decode_chunk_limit(moe_w.experts, mshape),
+                                           kernels::dense::k_max_batch_decode_m);
     const bool cached_dec =
         !is_prefill && !use_spill_moe && can_use_cached_decode(moe_w, rows, mshape);
+    const int cache_wave_rows =
+        (!is_prefill && !use_spill_moe && moe_w.cache.active() && mshape.top_k > 0)
+            ? std::min(max_resident_rows,
+                       (moe_w.cache.min_occupied_slots + moe_w.cache.fetch_scratch_slots) /
+                           mshape.top_k)
+            : 0;
+    const bool cached_wave_decode =
+        !is_prefill && !use_spill_moe && !cached_dec && pre_idx_remapped == nullptr &&
+        cache_wave_rows >= 1 && rows <= max_resident_rows;
     const bool resident_dec =
         !is_prefill && !use_spill_moe && !moe_w.cache.active() && rows <= max_resident_rows;
     const bool use_decode_path =
         spill_decode_path || (pre_idx_remapped != nullptr && pre_wts != nullptr) ||
-        resident_dec || cached_dec;
+        resident_dec || cached_dec || cached_wave_decode;
     const bool overlap_shared =
         !is_prefill && use_decode_path && !use_spill_moe && pre_lat_out_f32 == nullptr &&
         state_->shared_stream_.get() != nullptr &&
@@ -1096,12 +1109,14 @@ void NemochonkRuntime::run_latent_moe_exec(
                 join_guard->join();
             }
         } else {
+            int32_t* cached_wave_remap = nullptr;
             if (idx_for_decode == nullptr || wts_for_decode == nullptr) {
                 auto idx = c.alloc<int32_t>(rows, model_.top_k);
                 auto wts = c.alloc<float>(rows, model_.top_k);
                 nn::Tensor<int32_t> idx_remap{};
-                if (cached_dec) {
+                if (cached_dec || cached_wave_decode) {
                     idx_remap = c.alloc<int32_t>(rows, model_.top_k);
+                    cached_wave_remap = idx_remap.data;
                 }
                 if (!c.is_measuring()) {
                     launch_latent_router_chunked(x_routed.data, rows, moe_w.router_w,
@@ -1115,7 +1130,7 @@ void NemochonkRuntime::run_latent_moe_exec(
                                                   static_cast<cudaStream_t>(c.stream), false);
                     }
                 }
-                idx_for_decode = cached_dec ? idx_remap.data : idx.data;
+                idx_for_decode = (cached_dec || cached_wave_decode) ? idx_remap.data : idx.data;
                 raw_idx_for_merge = idx.data;
                 wts_for_decode = wts.data;
             }
@@ -1151,6 +1166,29 @@ void NemochonkRuntime::run_latent_moe_exec(
                             is_last_wave ? next_dense_weight : nullptr,
                             is_last_wave ? next_dense_bytes : 0, c.stream, enable_pdl,
                             is_last_wave);
+                    }
+                }
+            } else if (cached_wave_decode) {
+                if (c.is_measuring()) {
+                    const nn::Tensor<const __nv_bfloat16> x_lat_wave{
+                        nullptr, std::min(rows, cache_wave_rows), arch.moe_latent_dim};
+                    moe.decode_chunked(c, x_lat_wave, nullptr, nullptr, nullptr, mws);
+                } else {
+                    for (int row0 = 0; row0 < rows; row0 += cache_wave_rows) {
+                        const int wave = std::min(cache_wave_rows, rows - row0);
+                        const std::size_t lat_off = static_cast<std::size_t>(row0) *
+                                                    static_cast<std::size_t>(arch.moe_latent_dim);
+                        const std::size_t k_off =
+                            static_cast<std::size_t>(row0) * static_cast<std::size_t>(model_.top_k);
+                        kernels::moe::cache::remap(moe_w.cache, raw_idx_for_merge + k_off,
+                                                   wave * model_.top_k, cached_wave_remap + k_off,
+                                                   static_cast<cudaStream_t>(c.stream));
+                        kernels::moe::cache::fill(moe_w.cache, facts().sms,
+                                                  static_cast<cudaStream_t>(c.stream), false);
+                        const nn::Tensor<const __nv_bfloat16> x_lat_wave{
+                            x_lat_view.data + lat_off, wave, arch.moe_latent_dim};
+                        moe.decode_chunked(c, x_lat_wave, cached_wave_remap + k_off,
+                                           wts_for_decode + k_off, lat_out_f32_ptr + lat_off, mws);
                     }
                 }
             } else {

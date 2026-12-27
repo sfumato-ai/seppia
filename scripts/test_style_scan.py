@@ -1330,6 +1330,48 @@ def main() -> int:
         checks += dw_checks
         failures += dw_failures
 
+        # T0 rules: dynamic SEPPIA_RUNTIME_FAMILIES, skip_gpu_return_zero, fake_model_in_src, inline seppia_add_test keywords
+        checks += 1
+        t0_repo = base / "t0-rules"
+        (t0_repo / "src" / "nn").mkdir(parents=True, exist_ok=True)
+        (t0_repo / "src" / "engine").mkdir(parents=True, exist_ok=True)
+        (t0_repo / "tests" / "l0").mkdir(parents=True, exist_ok=True)
+        (t0_repo / "tests" / "cpu").mkdir(parents=True, exist_ok=True)
+        (t0_repo / "CMakeLists.txt").write_text(
+            "set(SEPPIA_RUNTIME_FAMILIES zebra)\n"
+            "seppia_add_test(cpu thr tests/cpu/thr.cpp MT)\n"
+            "seppia_add_test(l0 gpu_t tests/l0/gpu_t.cpp SANITIZER_KERNEL)\n",
+            encoding="utf-8",
+        )
+        (t0_repo / "src" / "nn" / "zebra_layer.cpp").write_text("namespace seppia {}\n", encoding="utf-8")
+        (t0_repo / "src" / "engine" / "bad.cpp").write_text(
+            "struct FakeModel {};\nstruct FakeEngine {};\n",
+            encoding="utf-8",
+        )
+        (t0_repo / "src" / "engine" / "fake.cpp").write_text(
+            "struct FakeModel {};\nstruct FakeEngine {};\n",
+            encoding="utf-8",
+        )
+        (t0_repo / "tests" / "cpu" / "thr.cpp").write_text("std::thread t([]{});\n", encoding="utf-8")
+        (t0_repo / "tests" / "l0" / "gpu_t.cpp").write_text(
+            'bool f = (arg == "--fast");\n'
+            "int a() { if (skip_without_gpu()) return 77; return 0; }\n"
+            "int b() { if (!require_gpu()) return 0; return 0; }\n",
+            encoding="utf-8",
+        )
+        t0_rep = ss.scan_repo(t0_repo, include_tests=True)
+        rc_map = t0_rep.get("rule_counts", {})
+        ok = (
+            rc_map.get("shared_family_filename", 0) == 1
+            and rc_map.get("skip_gpu_return_zero", 0) == 2
+            and rc_map.get("fake_model_in_src", 0) == 2
+            and rc_map.get("ctest_missing_mt", 0) == 0
+            and rc_map.get("ctest_missing_sanitizer_fast", 0) == 0
+        )
+        print(f"{'PASS' if ok else 'FAIL'} t0-dynamic-families-and-rules: rules={rc_map}")
+        if not ok:
+            failures += 1
+
     print(f"\n{checks - failures}/{checks} checks passed")
     return 1 if failures else 0
 

@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "models/inkling2/internal.h"
 #include "models/inkling2/kernels/draft/draft.h"
@@ -268,7 +268,7 @@ bool test_markov_decode(const GpuContext& ctx, Rng& rng) {
         d_row(static_cast<std::size_t>(kd::k_gamma) * kd::k_candidates),
         d_prev(static_cast<std::size_t>(kd::k_gamma) * kd::k_candidates), d_tokens(kd::k_gamma);
     DeviceArray<uint64_t> d_picks(kd::k_gamma);
-    DeviceArray<uint32_t> d_bar(kd::k_markov_barrier_u32s);
+    auto d_bar = DeviceArray<uint32_t>::zeroed(kd::k_markov_barrier_u32s);
     DeviceArray<kd::Params> p(1);
     DeviceArray<uint8_t> topk_ws(kd::topk_workspace_bytes(kd::k_gamma));
 
@@ -401,13 +401,13 @@ bool test_compact_tree_full_identity_updates_conv(const GpuContext& ctx) {
     constexpr int k_m = 8;
     auto st = m2::State::create(64, kv::Format::bf16, ctx.stream.get());
     st->map_ctx(64, ctx.stream.get());
-    auto bk_buf_k = DeviceArray<float>(static_cast<std::size_t>(m2::k_visits) * 3 * m2::k_kv_dim);
-    auto bk_buf_v = DeviceArray<float>(static_cast<std::size_t>(m2::k_visits) * 3 * m2::k_kv_dim);
-    auto bk_buf_a = DeviceArray<float>(static_cast<std::size_t>(m2::k_visits) * 3 * m2::k_hidden);
-    auto bk_buf_m = DeviceArray<float>(static_cast<std::size_t>(m2::k_visits) * 3 * m2::k_hidden);
-    auto bk_ring_k = DeviceArray<uint16_t>(static_cast<std::size_t>(m2::k_sliding_visits) * 8 * m2::k_kv_dim);
-    auto bk_ring_v = DeviceArray<uint16_t>(static_cast<std::size_t>(m2::k_sliding_visits) * 8 * m2::k_kv_dim);
-    auto bk_ring_pos = DeviceArray<int64_t>(static_cast<std::size_t>(m2::k_sliding_visits) * 8);
+    auto bk_buf_k = DeviceArray<float>::zeroed(static_cast<std::size_t>(m2::k_visits) * 3 * m2::k_kv_dim);
+    auto bk_buf_v = DeviceArray<float>::zeroed(static_cast<std::size_t>(m2::k_visits) * 3 * m2::k_kv_dim);
+    auto bk_buf_a = DeviceArray<float>::zeroed(static_cast<std::size_t>(m2::k_visits) * 3 * m2::k_hidden);
+    auto bk_buf_m = DeviceArray<float>::zeroed(static_cast<std::size_t>(m2::k_visits) * 3 * m2::k_hidden);
+    auto bk_ring_k = DeviceArray<uint16_t>::zeroed(static_cast<std::size_t>(m2::k_sliding_visits) * 8 * m2::k_kv_dim);
+    auto bk_ring_v = DeviceArray<uint16_t>::zeroed(static_cast<std::size_t>(m2::k_sliding_visits) * 8 * m2::k_kv_dim);
+    auto bk_ring_pos = DeviceArray<int64_t>::zeroed(static_cast<std::size_t>(m2::k_sliding_visits) * 8);
 
     std::vector<float> hk(static_cast<std::size_t>(m2::k_visits) * k_m * m2::k_kv_dim);
     std::vector<float> hv(static_cast<std::size_t>(m2::k_visits) * k_m * m2::k_kv_dim);
@@ -463,7 +463,7 @@ bool test_compact_tree_full_identity_updates_conv(const GpuContext& ctx) {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_draft_block", [] {
         GpuContext ctx;
         Rng rng(999);

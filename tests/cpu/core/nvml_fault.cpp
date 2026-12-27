@@ -575,6 +575,22 @@ void test_process_usage_retry_cap_and_entry_cap() {
         SEPPIA_TEST_CHECK(!client.is_faulted());
         SEPPIA_TEST_EQ(test::perf_note_count("nvml_unavailable"), std::size_t{1});
     }
+
+    {
+        MockNvmlState st{};
+        g_mock = &st;
+        st.use_proc_lists.store(true, std::memory_order_release);
+        st.compute_procs = {NvmlProcessInfo{99999U, 18ULL << 30}};
+        NvmlClient client(make_mock_ops(), true);
+        SEPPIA_TEST_CHECK(!client.process_usage_bytes(dev, k_pid, 0).has_value());
+        const auto single = client.process_usage_bytes(dev, k_pid, 16ULL << 30);
+        SEPPIA_TEST_CHECK(single.has_value());
+        SEPPIA_TEST_EQ(*single, std::size_t{18} << 30);
+        SEPPIA_TEST_CHECK(!client.process_usage_bytes(dev, k_pid, 20ULL << 30).has_value());
+
+        st.compute_procs.push_back(NvmlProcessInfo{88888U, 19ULL << 30});
+        SEPPIA_TEST_CHECK(!client.process_usage_bytes(dev, k_pid, 16ULL << 30).has_value());
+    }
 }
 
 }  // namespace

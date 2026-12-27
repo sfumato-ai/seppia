@@ -4,6 +4,7 @@
 #include "core/check.h"
 #include "core/checked.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "core/perf.h"
 #include "models/common/spill_moe.h"
 #include "seppia/vram.h"
@@ -283,6 +284,7 @@ LoopStats Loop::stats() const {
         ks,
         cache_state_.live_slots,
         cache_state_.max_slots,
+        cache_state_.direct_experts,
         live_pf,
         live_dec,
         kv_memory_.committed_bytes,
@@ -521,7 +523,7 @@ void Loop::maybe_reclaim_idle_vmm(bool force_now) {
         return;
     }
     const KvPoolStats ks = kv_pool_.stats();
-    if (ks.mapped_pages <= init_mapped_pages_ || !runtime_.elastic_cache_state().is_degraded()) {
+    if (ks.mapped_pages <= init_mapped_pages_) {
         has_idle_since_ = false;
         return;
     }
@@ -537,10 +539,11 @@ void Loop::maybe_reclaim_idle_vmm(bool force_now) {
         if (elapsed_ms < cfg_.idle_vmm_reclaim_ms) return;
     }
     if (store_ == nullptr) {
+        if (idle_slot0_.active) release_idle_slot0();
         (void)kv_pool_.evict_cached_above(init_mapped_pages_);
         const int live_pages = kv_pool_.highest_live_page_id() + 1;
         const int target_pages = std::max(init_mapped_pages_, live_pages);
-        const int after = sync_shrink_kv_pages(target_pages, false, 0, true);
+        const int after = sync_shrink_kv_pages(target_pages, false, 0, true, true);
         if (after >= ks.mapped_pages && runtime_.elastic_cache_state().is_degraded()) {
             idle_reclaim_blocked_ = true;
         }
@@ -579,7 +582,7 @@ void Loop::maybe_reclaim_idle_vmm(bool force_now) {
         }
         release_idle_slot0();
     }
-    (void)sync_shrink_kv_pages(init_mapped_pages_, true, idle_store_id, false);
+    (void)sync_shrink_kv_pages(init_mapped_pages_, true, idle_store_id, false, true);
     has_idle_since_ = false;
 }
 
@@ -818,8 +821,7 @@ void Loop::worker_main() noexcept {
         bool should_reclaim_now = false;
         std::optional<std::chrono::milliseconds> reclaim_wait;
         if (cfg_.idle_vmm_reclaim_ms > 0 && !idle_reclaim_blocked_ && active_.empty() &&
-            kv_pool_.stats().mapped_pages > init_mapped_pages_ &&
-            runtime_.elastic_cache_state().is_degraded()) {
+            kv_pool_.stats().mapped_pages > init_mapped_pages_) {
             const auto cur = now();
             if (!has_idle_since_) {
                 idle_since_ = cur;
@@ -951,14 +953,12 @@ void Loop::handle_control_cmds() {
                 release_idle_slot0();
                 spec_gate_.reset_all();
                 kv_pool_.evict_cached_above(0);
-                (void)sync_shrink_kv_pages(init_mapped_pages_);
+                (void)sync_shrink_kv_pages(init_mapped_pages_, false, 0, true, true);
                 fence_park_reads();
                 (void)kv_pool_.take_freed_pages();
                 runtime_.reset_state();
-                runtime_.clear_caches();
                 if (drafter_ != nullptr) {
                     drafter_->reset(runtime_.stream());
-                    drafter_->clear_caches();
                 }
                 refresh_elastic_cache_gauges();
                 has_idle_since_ = false;
@@ -974,6 +974,7 @@ void Loop::handle_control_cmds() {
                           tier::has_tier(cmd->mask, tier::TierMask::l3_disk))) {
                         reload_tier_index();
                     }
+                    os::trim_heap();
                 }
             }
         }
@@ -1275,7 +1276,8 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             std::max({init_mapped_pages_, max_match_page, matched_pages + req_need_pages,
                       ratio_fit_pages});
         if (desired < mapped_on_entry) {
-            (void)sync_shrink_kv_pages(desired, store_ != nullptr, source ? source->id : 0, true);
+            (void)sync_shrink_kv_pages(desired, store_ != nullptr, source ? source->id : 0, true,
+                                       desired <= init_mapped_pages_);
             tried_restore = true;
             const KvPoolStats post_shrink = kv_pool_.stats();
             if (l1_reused == 0 && post_shrink.mapped_pages <= desired &&

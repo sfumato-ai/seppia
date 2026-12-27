@@ -120,7 +120,8 @@ NemochonkRuntime::NemochonkRuntime(const RuntimeConfig& cfg, edit::Plan edit_pla
         (cfg_.kv_grow && cuda::vmm_supported()) ? std::min(max_ctx, k_kv_grow_init_tokens) : max_ctx;
     const int init_pages = std::clamp(math::ceil_div(init_tokens, pt), 1, res_pages);
     allocate_state_core(max_ctx, 1, res_pages, init_pages, 0);
-    weights_->moe_cache.bind_dispatch_change([this](bool direct) { bind_expert_dispatch(direct); });
+    weights_->moe_cache.bind_dispatch_change(
+        [this](bool direct, bool trim_inactive) { bind_expert_dispatch(direct, trim_inactive); });
     if (weights_->spill_moe != nullptr) {
         weights_->spill_moe->set_reservoir(&state_->kv_reservoir);
     }

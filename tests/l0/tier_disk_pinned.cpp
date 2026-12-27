@@ -2,7 +2,7 @@
 #include "core/memory.h"
 #include "core/perf.h"
 #include "core/stream.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "seppia/tier.h"
 #include "tier/disk.h"
 
@@ -29,7 +29,7 @@ std::vector<std::byte> make_pattern(std::size_t bytes, uint8_t seed) {
 }  // namespace
 
 int main() {
-    if (seppia::test::l0::skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!seppia::test::l0::require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("tier_disk_pinned", [] {
         namespace fs = std::filesystem;
         using namespace seppia;

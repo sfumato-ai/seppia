@@ -643,6 +643,18 @@ void test_observe_device_reading_wddm_wsl2_uma_and_linux() {
     SEPPIA_TEST_EQ(pool_accounted.used_bytes, 3 * k_gib + 512 * k_mib);
     SEPPIA_TEST_EQ(pool_accounted.free_bytes, 20 * k_gib + 512 * k_mib);
 
+    const auto pidns_delta = cuda::observe_device_reading(cuda::DeviceObservationInput{
+        .reported_free_bytes = 78 * k_gib,
+        .total_bytes = 96 * k_gib,
+        .owned_bytes = 15 * k_gib,
+        .nvml_process_usage_bytes = std::nullopt,
+        .external_baseline_used_bytes = 1 * k_gib,
+        .graph_pool_reserved_bytes = 0,
+        .default_mempool_reserved_bytes = 0,
+    });
+    SEPPIA_TEST_EQ(pidns_delta.used_bytes, 17 * k_gib);
+    SEPPIA_TEST_EQ(pidns_delta.free_bytes, 78 * k_gib);
+
     const auto uma = cuda::observe_device_reading(cuda::DeviceObservationInput{
         .reported_free_bytes = 80 * k_gib,
         .total_bytes = 128 * k_gib,

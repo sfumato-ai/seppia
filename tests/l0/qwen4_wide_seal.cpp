@@ -1,5 +1,5 @@
 #include "gguf_writer.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/dma_batch.h"
 #include "core/perf.h"
@@ -400,7 +400,7 @@ void runtime(const GpuContext& gpu, const std::filesystem::path& path,
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return test::k_skip_code;
+    if (!require_gpu()) return test::k_skip_code;
     return test::run("qwen4_wide_seal", [] {
         GpuContext gpu;
         test::TempDir tmp("seppia_wide_seal");

@@ -1,4 +1,5 @@
 #include "models/nemochonk/internal.h"
+#include "models/nemochonk/load_host.h"
 #include "models/nemochonk/mtp.h"
 #include "models/nemochonk/state.h"
 
@@ -178,7 +179,26 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
     if (req.page_ids.empty()) ensure_mapped_ctx(req.start_pos + n_tok, s);
 
     const bool capture_dflash_taps = (num_taps_ > 0 && (drafter != nullptr || req.record_taps));
+    const auto prefill_demand = [&](int chunk) -> PrefillArenaDemand {
+        const int target = std::max(chunk, 64);
+        const std::size_t est_taps =
+            capture_dflash_taps
+                ? (static_cast<std::size_t>(std::max(chunk, 1)) *
+                   static_cast<std::size_t>(num_taps_) * static_cast<std::size_t>(model_.hidden) *
+                   sizeof(uint16_t))
+                : std::size_t{0};
+        return PrefillArenaDemand{
+            .need_scratch_bytes = measure_prefill_scratch_bytes(target),
+            .cur_scratch_bytes = state_->prefill_scratch.capacity_bytes(),
+            .need_io_bytes = layout_prefill_io(target, model_.hidden).total_bytes,
+            .cur_io_bytes = state_->prefill_io_arena.capacity_bytes(),
+            .need_taps_bytes = est_taps,
+            .cur_taps_bytes = state_->prefill_taps_arena.capacity_bytes(),
+        };
+    };
+
     int staged_chunk_cap = std::max(64, cfg_.profile.prefill_chunk_tokens);
+    VramLoan scratch_loan;
     SpillMoe::PrefillGuard spill_guard;
     struct ClearSpillPrefill {
         State* st = nullptr;
@@ -201,8 +221,6 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
             weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
             state_->pending_spill_settle_rows = 0;
         }
-        const std::size_t cur_scratch = state_->prefill_scratch.capacity_bytes();
-        const std::size_t cur_io = state_->prefill_io_arena.capacity_bytes();
         const std::size_t stream_bytes_per_tok =
             static_cast<std::size_t>(model_.hc_count) * static_cast<std::size_t>(model_.hidden) *
             sizeof(float);
@@ -215,11 +233,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
 
         int est_chunk = std::min(n_tok, staged_chunk_cap);
         while (true) {
-            const std::size_t est_scratch = measure_prefill_scratch_bytes(est_chunk);
-            const std::size_t est_io = layout_prefill_io(est_chunk, model_.hidden).total_bytes;
-            const std::size_t need_extra =
-                (est_scratch > cur_scratch ? (est_scratch - cur_scratch) : 0u) +
-                (est_io > cur_io ? (est_io - cur_io) : 0u);
+            const std::size_t need_extra = prefill_arena_reclaim_bytes(prefill_demand(est_chunk));
             spill_guard = weights_->spill_moe->begin_prefill(n_tok, need_extra, s, est_chunk,
                                                              state_bytes_per_tok);
             if (spill_guard.is_staged() || est_chunk <= 512 ||
@@ -256,9 +270,41 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         state_->prefill_chunk_ceiling.store(chunk_dec.updated_ceiling, std::memory_order_release);
     }
     const int chunk_cap = chunk_dec.exec_chunk_cap;
-    ensure_prefill_scratch(std::min(n_tok, chunk_cap));
+    const int exec_chunk = std::min(n_tok, chunk_cap);
+    const std::size_t scratch_reclaim = prefill_arena_reclaim_bytes(prefill_demand(exec_chunk));
+    if (scratch_reclaim > 0 && !spill_guard.is_staged()) {
+        ReclaimTargets scratch_targets{};
+        scratch_targets.stream = s;
+        scratch_targets.vram_floor_bytes = cfg_.vram_floor_bytes;
+        scratch_targets.reservoir = &state_->kv_reservoir;
+        scratch_targets.moe_bank = &weights_->moe_cache;
+        scratch_targets.spill_moe = weights_->spill_moe.get();
+        scratch_targets.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
+        const bool can_vmm_lend =
+            weights_->spill_moe != nullptr && !weights_->spill_moe->is_fallback_vmm();
+        if (!can_vmm_lend) {
+            scratch_targets.required_floor = cfg_.required_vram_floor();
+            scratch_targets.clear_caches = [this] {
+                invalidate_step_graphs();
+                if (drafter_) drafter_->clear_caches();
+            };
+        }
+        scratch_loan = reclaim_vram(scratch_targets, scratch_reclaim);
+        if (can_vmm_lend) {
+            const std::size_t effective_floor =
+                cfg_.required_vram_floor().value_or(cfg_.vram_floor_bytes);
+            const auto avail = cuda::try_available_vram_above_floor(-1, effective_floor);
+            if (!avail.has_value() || *avail < scratch_reclaim) {
+                cuda::sync_setup(s);
+                invalidate_step_graphs();
+                if (drafter_) drafter_->clear_caches();
+                cuda::trim_device_mem_pools(s);
+            }
+        }
+    }
+    ensure_prefill_scratch(exec_chunk);
     if (capture_dflash_taps) {
-        ensure_prefill_taps_cap(std::min(n_tok, chunk_cap));
+        ensure_prefill_taps_cap(exec_chunk);
     }
 
     if (!req.images.empty()) {

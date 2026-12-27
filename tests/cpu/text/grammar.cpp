@@ -1359,7 +1359,6 @@ ChatFormat make_recipient_grammar_format(std::string_view text_channel,
     d.turn_close = "<|eom|>";
     d.text_channel = text_channel;
     d.thinking_channel = "self";
-    d.thinking_channel_alt = "commentary";
     d.recipient_prefix = " to=";
     d.message_sep = message_sep;
     d.header_modifier_prefix = " constrain=";

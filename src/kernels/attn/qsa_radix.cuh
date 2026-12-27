@@ -843,7 +843,7 @@ __device__ __forceinline__ void select_single_cta_512(
         for (int i = tid; i < top_blocks; i += k_fused_topk_nt) out_row[i] = -1;
         return;
     }
-    if (n_blocks <= top_blocks) {
+    if (n_blocks <= k) {
         if (!sort_output) {
             for (int i = tid; i < top_blocks; i += k_fused_topk_nt) {
                 out_row[i] = (i < k) ? i : -1;

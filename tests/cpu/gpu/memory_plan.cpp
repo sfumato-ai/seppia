@@ -6,6 +6,7 @@
 #include "pool_case.h"
 #include "gguf_writer.h"
 #include "models/common/dflash2_config.h"
+#include "models/common/expert_tier_host.h"
 #include "models/common/footprint.h"
 #include "models/common/pruned_head.h"
 #include "models/common/registry.h"
@@ -4621,6 +4622,504 @@ void test_auto_expand_pairs_neural_slots_with_max_slots() {
     SEPPIA_TEST_EQ(tight_unpaired.max_slots, 3);
 }
 
+void test_vram_budget_ladder_monotonic_moe_and_batch_slots() {
+    gpu::ModelFootprint fp =
+        make_moe_footprint(40, 256, 8, 1664 * k_kib, 2800 * k_mib, 500 * k_mib);
+    fp.supports_nvme_experts = false;
+    fp.decode_scratch_bytes = 235 * k_mib;
+    fp.has_slot_checkpoints = true;
+    fp.bytes_per_slot_state = 24 * k_mib;
+    fp.bytes_per_checkpoint = 24 * k_mib;
+    fp.bytes_per_verify_row = 2 * k_mib;
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 164 * k_kib, 0};
+    fp.default_kv_format = kv::Format::fp8;
+
+    const std::array<gpu::DeviceSnapshot, 1> dev24{make_dev(0, 24, 23, false, false, true)};
+    const gpu::HostSnapshot host = make_host(64, 48, false);
+
+    gpu::PoolLimits lim{};
+    lim.max_slots = 32;
+    lim.recommended_max_slots = 32;
+    lim.target_active_slots = 2;
+    lim.checkpoint_slots = 4;
+    lim.target_checkpoint_slots = 1;
+    lim.max_spec_verify_rows = 128;
+    lim.max_neural_slots = 32;
+    lim.max_suffix_slots = 32;
+    lim.auto_expand_slots = true;
+    lim.use_multi_slot_spec = true;
+
+    int prev_min_slots = 0;
+    std::size_t prev_resident_experts = 0;
+    int prev_batch_slots = 0;
+    bool saw_spilled = false;
+    bool saw_full_resident_expanded = false;
+
+    for (const std::size_t budget_mib :
+         {16u * 1024u, 18u * 1024u, 20u * 1024u, 21u * 1024u,
+          21u * 1024u + 512u, 22u * 1024u, 22u * 1024u + 512u, 23u * 1024u}) {
+        gpu::PlanRequest req{};
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+        req.kv_format = kv::Format::fp8;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = true;
+        req.use_cuda_graphs = true;
+        req.has_drafter = true;
+        req.is_embed_host = true;
+        req.vram_budget_bytes = budget_mib * k_mib;
+        req.pool_limits = lim;
+
+        const gpu::MemoryPlan plan = gpu::plan_memory(dev24, host, fp, req);
+        SEPPIA_TEST_CHECK(plan.is_feasible);
+        assert_plan_conservation(plan, dev24, fp);
+        int min_slots = 256;
+        for (const auto& lp : plan.expert_layers) {
+            min_slots = std::min(min_slots, lp.primary_vram_slots);
+        }
+        SEPPIA_TEST_CHECK(min_slots >= prev_min_slots);
+        SEPPIA_TEST_CHECK(plan.selected.capacity.resident_experts >= prev_resident_experts);
+        SEPPIA_TEST_CHECK(plan.pool.max_slots >= prev_batch_slots);
+        if (!plan.selected.capacity.is_fully_resident) {
+            saw_spilled = true;
+            SEPPIA_TEST_CHECK(plan.pool.max_slots <= lim.target_active_slots);
+        } else if (plan.pool.max_slots > lim.target_active_slots) {
+            saw_full_resident_expanded = true;
+        }
+        prev_min_slots = min_slots;
+        prev_resident_experts = plan.selected.capacity.resident_experts;
+        prev_batch_slots = plan.pool.max_slots;
+    }
+    SEPPIA_TEST_CHECK(saw_spilled);
+    SEPPIA_TEST_CHECK(saw_full_resident_expanded);
+}
+
+void test_expected_warm_graph_count_scales_with_slot_buckets() {
+    gpu::PoolConfig pool1{};
+    pool1.max_slots = 1;
+    pool1.max_spec_verify_rows = 48;
+    gpu::PoolConfig pool2 = pool1;
+    pool2.max_slots = 2;
+    gpu::PoolConfig pool20 = pool1;
+    pool20.max_slots = 20;
+
+    const std::size_t b1_def = gpu::prepare_graph_bytes(40, true, false, pool1, 0);
+    const std::size_t b1_exp = gpu::prepare_graph_bytes(40, true, false, pool1, 24);
+    const std::size_t b2_def = gpu::prepare_graph_bytes(40, true, false, pool2, 0);
+    const std::size_t b2_exp = gpu::prepare_graph_bytes(40, true, false, pool2, 24);
+    const std::size_t b20_def = gpu::prepare_graph_bytes(40, true, false, pool20, 0);
+    const std::size_t b20_exp = gpu::prepare_graph_bytes(40, true, false, pool20, 24);
+
+    SEPPIA_TEST_EQ(b1_exp, b1_def);
+    SEPPIA_TEST_CHECK(b2_exp >= b2_def);
+    SEPPIA_TEST_EQ(b2_exp - b2_def, (7 - 4) * 40 * (std::size_t{512} << 10));
+    SEPPIA_TEST_CHECK(b20_exp > b20_def);
+    SEPPIA_TEST_EQ(b20_exp - b20_def, (24 - 12) * 40 * (std::size_t{512} << 10));
+    SEPPIA_TEST_CHECK(b1_exp < b2_exp);
+    SEPPIA_TEST_CHECK(b2_exp < b20_exp);
+}
+
+void test_format_plan_json_emits_wddm_parking_and_pin_limit() {
+    auto dev_linux = make_dev(0, 24, 22);
+    dev_linux.is_wddm = false;
+    auto host_linux = make_host(64, 48, false);
+    host_linux.is_windows = false;
+    host_linux.is_wddm_host = false;
+    host_linux.pin_limit_bytes = std::size_t{40} << 30;
+    gpu::ModelFootprint fp =
+        make_moe_footprint(4, 16, 2, 1024 * k_kib, 512 * k_mib, 64 * k_mib);
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 64 * k_kib, 0};
+    fp.default_kv_format = kv::Format::fp8;
+    gpu::PlanRequest req{};
+    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 8192};
+
+    const auto p_linux = gpu::plan_memory(std::span{&dev_linux, 1}, host_linux, fp, req);
+    SEPPIA_TEST_CHECK(p_linux.is_feasible);
+    SEPPIA_TEST_CHECK(!p_linux.is_wddm);
+    SEPPIA_TEST_CHECK(p_linux.vmm_ram_parking);
+    SEPPIA_TEST_EQ(p_linux.host_pin_limit_bytes, host_linux.pin_limit_bytes);
+    const auto j_linux = nlohmann::json::parse(gpu::format_plan(p_linux, true));
+    const bool linux_wddm = j_linux.at("is_wddm").get<bool>();
+    const bool linux_park = j_linux.at("vmm_ram_parking").get<bool>();
+    const std::size_t linux_pin = j_linux.at("host_pin_limit_bytes").get<std::size_t>();
+    SEPPIA_TEST_EQ(linux_wddm, false);
+    SEPPIA_TEST_EQ(linux_park, true);
+    SEPPIA_TEST_EQ(linux_pin, host_linux.pin_limit_bytes);
+
+    auto dev_wddm = dev_linux;
+    dev_wddm.is_wddm = true;
+    auto host_wddm = host_linux;
+    host_wddm.is_wddm_host = true;
+    host_wddm.pin_limit_bytes = std::size_t{28} << 30;
+    const auto p_wddm = gpu::plan_memory(std::span{&dev_wddm, 1}, host_wddm, fp, req);
+    SEPPIA_TEST_CHECK(p_wddm.is_feasible);
+    SEPPIA_TEST_CHECK(p_wddm.is_wddm);
+    SEPPIA_TEST_CHECK(!p_wddm.vmm_ram_parking);
+    SEPPIA_TEST_EQ(p_wddm.host_pin_limit_bytes, host_wddm.pin_limit_bytes);
+    const auto j_wddm = nlohmann::json::parse(gpu::format_plan(p_wddm, true));
+    const bool wddm_wddm = j_wddm.at("is_wddm").get<bool>();
+    const bool wddm_park = j_wddm.at("vmm_ram_parking").get<bool>();
+    const std::size_t wddm_pin = j_wddm.at("host_pin_limit_bytes").get<std::size_t>();
+    SEPPIA_TEST_EQ(wddm_wddm, true);
+    SEPPIA_TEST_EQ(wddm_park, false);
+    SEPPIA_TEST_EQ(wddm_pin, host_wddm.pin_limit_bytes);
+}
+
+void test_issue638_direct_elastic_gpu_and_zero_park_bounce_when_host_off() {
+    gpu::ModelFootprint fp =
+        make_moe_footprint(40, 256, 8, 1760 * k_kib, 2600 * k_mib, 480 * k_mib);
+    fp.embed_bytes = 512 * k_mib;
+    fp.supports_embed_host = true;
+    fp.vision_bytes = 900 * k_mib;
+    fp.vision_dynamic_peak_bytes = 900 * k_mib;
+    fp.supports_cpu_miss_compute = true;
+    fp.supports_nvme_experts = false;
+    fp.supports_tier_parking = true;
+    fp.num_layers = 40;
+    fp.decode_scratch_bytes = 256 * k_mib;
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 164 * k_kib, 0};
+    fp.default_kv_format = kv::Format::fp8;
+
+    gpu::DeviceSnapshot dev24 = make_dev(0, 24, 23, false, false, true);
+    dev24.vmm_granularity_bytes = 2 * k_mib;
+    const std::array<gpu::DeviceSnapshot, 1> devs24{dev24};
+    gpu::HostSnapshot host = make_host(64, 48, false);
+    host.supports_avx2 = true;
+    host.usable_physical_cores = 16;
+
+    gpu::PlanRequest req{};
+    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
+    req.kv_format = kv::Format::fp8;
+    req.is_kv_format_explicit = true;
+    req.kv_grow = true;
+    req.is_embed_host = true;
+    req.vision_mode = gpu::VisionMode::resident;
+    req.is_vision_explicit = true;
+    req.kv_host_mode = tier::HostMode::disabled;
+    req.spill_mode = SpillMode::auto_pick;
+    req.charge_park_bounce = true;
+    req.charge_blas_workspace = true;
+    req.use_cuda_graphs = true;
+    req.max_decode_m = 8;
+
+    const gpu::MemoryPlan plan = gpu::plan_memory(devs24, host, fp, req);
+    SEPPIA_TEST_CHECK(plan.is_feasible);
+    assert_plan_conservation(plan, devs24, fp);
+    SEPPIA_TEST_EQ(plan.resolved_spill_mode, SpillMode::gpu);
+    SEPPIA_TEST_CHECK(plan.resident_ratio >= 0.85);
+    int elastic_count = 0;
+    for (const auto& lp : plan.expert_layers) {
+        if (lp.is_elastic) ++elastic_count;
+    }
+    SEPPIA_TEST_EQ(elastic_count, 40);
+
+    gpu::PlanRequest req_no_bounce = req;
+    req_no_bounce.charge_park_bounce = false;
+    const gpu::MemoryPlan plan_no_bounce = gpu::plan_memory(devs24, host, fp, req_no_bounce);
+    SEPPIA_TEST_CHECK(plan_no_bounce.is_feasible);
+    SEPPIA_TEST_EQ(plan.cards.front().scratch_and_graph_bytes,
+                   plan_no_bounce.cards.front().scratch_and_graph_bytes);
+
+    gpu::PlanRequest req_auto_host = req;
+    req_auto_host.kv_host_mode = tier::HostMode::auto_size;
+    const gpu::MemoryPlan plan_auto_host = gpu::plan_memory(devs24, host, fp, req_auto_host);
+    SEPPIA_TEST_CHECK(plan_auto_host.is_feasible);
+    SEPPIA_TEST_CHECK(plan_auto_host.cards.front().scratch_and_graph_bytes >
+                      plan.cards.front().scratch_and_graph_bytes);
+
+    gpu::DeviceSnapshot dev16 = make_dev(0, 16, 15, false, false, true);
+    dev16.vmm_granularity_bytes = 2 * k_mib;
+    const std::array<gpu::DeviceSnapshot, 1> devs16{dev16};
+    const gpu::MemoryPlan plan_low_res = gpu::plan_memory(devs16, host, fp, req);
+    SEPPIA_TEST_CHECK(plan_low_res.is_feasible);
+    SEPPIA_TEST_CHECK(plan_low_res.resident_ratio < 0.85);
+    SEPPIA_TEST_EQ(plan_low_res.resolved_spill_mode, SpillMode::hybrid);
+}
+
+void test_m3_deepseek_nvme_tier_static_prefix_retry_and_fit() {
+    gpu::ModelFootprint fp{};
+    fp.static_dense_bytes = 2400 * k_mib;
+    fp.embed_bytes = 1260 * k_mib;
+    fp.lm_head_bytes = 1260 * k_mib;
+    fp.num_layers = 40;
+    fp.max_position_embeddings = 1048576;
+    fp.supports_nvme_experts = true;
+    fp.supports_cpu_miss_compute = false;
+    fp.supports_embed_host = false;
+    fp.supports_tier_parking = true;
+    fp.kv_backing = gpu::KvBacking::vmm;
+    fp.prefill = gpu::WorkingSet{1200 * k_mib};
+    fp.aliases_prefill_decode_scratch = true;
+    fp.has_slot_checkpoints = true;
+    fp.bytes_per_checkpoint = 4 * k_mib;
+    fp.bytes_per_slot_state = 6 * k_mib;
+    fp.bytes_per_verify_row = 2 * k_mib;
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 16 * k_kib, 0};
+    fp.default_kv_format = kv::Format::fp8;
+    for (int l = 0; l < 40; ++l) {
+        gpu::LayerExpertFootprint layer{};
+        layer.layer = l;
+        layer.experts = 384;
+        layer.top_k = 6;
+        layer.plane_strides = {4 * k_mib, 0, 0, 2 * k_mib, 0, 0};
+        layer.expert_slab_bytes = 6 * k_mib;
+        layer.fetch_slots = 48;
+        layer.supports_peer_vram = false;
+        layer.measure_tier = models::measure_expert_tier;
+        fp.moe_layers.push_back(layer);
+    }
+
+    gpu::DeviceSnapshot dev24 = make_dev(0, 24, 23, false, false, true);
+    dev24.vmm_granularity_bytes = 2 * k_mib;
+    const std::array<gpu::DeviceSnapshot, 1> devs{dev24};
+    const gpu::HostSnapshot host = make_host(128, 96, false);
+
+    gpu::PlanRequest req{};
+    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 32768};
+    req.max_batch_slots = 4;
+    req.is_max_batch_explicit = true;
+    req.kv_format = kv::Format::fp8;
+    req.kv_grow = true;
+    req.use_cuda_graphs = true;
+    req.charge_blas_workspace = true;
+    req.pool_limits = gpu::build_pool_limits(gpu::PoolLimitsInput{
+        .max_slots = 8,
+        .recommended_max_slots = 8,
+        .checkpoint_slots = 4,
+        .requested_max_batch_slots = 4,
+    });
+
+    const gpu::MemoryPlan initial = gpu::plan_memory(devs, host, fp, req);
+    SEPPIA_TEST_CHECK(initial.is_feasible);
+    assert_plan_conservation(initial, devs, fp);
+    SEPPIA_TEST_EQ(initial.resolved_spill_mode, SpillMode::gpu);
+    SEPPIA_TEST_EQ(initial.pool.max_slots, 4);
+    for (const auto& lp : initial.expert_layers) {
+        SEPPIA_TEST_CHECK(!lp.is_elastic);
+        SEPPIA_TEST_EQ(lp.fetch_scratch_slots, 48);
+    }
+    SEPPIA_TEST_CHECK(initial.selected.id.path.static_prefix_slots > 0);
+
+    const std::size_t shortfall = 1280 * k_mib;
+    const auto pressure = gpu::record_pressure(
+        initial.observed, initial.selected, gpu::Phase::prepare, 0,
+        gpu::Resource{gpu::ResourceKind::device, 0}, shortfall, false);
+    SEPPIA_TEST_CHECK(pressure.has_value());
+
+    const std::array<gpu::Pressure, 1> history{*pressure};
+    gpu::PlanRequest retry_req = req;
+    retry_req.pressures = history;
+    const gpu::MemoryPlan retried = gpu::plan_memory(devs, host, fp, retry_req);
+    SEPPIA_TEST_CHECK(retried.is_feasible);
+    assert_plan_conservation(retried, devs, fp);
+    SEPPIA_TEST_EQ(retried.pool.max_slots, 4);
+    SEPPIA_TEST_CHECK(retried.selected.id.path.static_prefix_slots <
+                      initial.selected.id.path.static_prefix_slots);
+    const auto retried_pressure = gpu::record_pressure(
+        retried.observed, retried.selected, gpu::Phase::prepare, 0,
+        gpu::Resource{gpu::ResourceKind::device, 0}, shortfall, false);
+    SEPPIA_TEST_CHECK(retried_pressure.has_value());
+    SEPPIA_TEST_CHECK(retried_pressure->demand_bytes + shortfall <= pressure->demand_bytes);
+}
+
+void test_issue640_infeasible_plan_diagnostic_format_and_cards() {
+    gpu::ModelFootprint fp{};
+    fp.num_layers = 32;
+    fp.static_dense_bytes = 20 * k_gib;
+    fp.embed_bytes = 1 * k_gib;
+    fp.lm_head_bytes = 1 * k_gib;
+    fp.prefill = gpu::WorkingSet{512 * k_mib};
+    fp.decode_scratch_bytes = 256 * k_mib;
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 64 * k_kib, 0};
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::seal3)] = {16, 32 * k_kib, 0};
+    fp.default_kv_format = kv::Format::fp8;
+
+    gpu::DeviceSnapshot dev8 = make_dev(0, 8, 7, false, false, true);
+    dev8.facts.mem_bw_gbps = 448;
+    const std::array<gpu::DeviceSnapshot, 1> devs{dev8};
+    const gpu::HostSnapshot host = make_host(32, 24, false);
+
+    gpu::PlanRequest req{};
+    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 8192};
+    req.kv_format = kv::Format::seal3;
+    req.is_kv_format_explicit = true;
+    req.is_embed_host = false;
+
+    const gpu::MemoryPlan plan = gpu::plan_memory(devs, host, fp, req);
+    SEPPIA_TEST_CHECK(!plan.is_feasible);
+    SEPPIA_TEST_EQ(plan.resolved_kv_format, kv::Format::seal3);
+    SEPPIA_TEST_EQ(plan.resident_layers, 0);
+    SEPPIA_TEST_EQ(plan.total_layers, 0);
+    SEPPIA_TEST_EQ(plan.resident_ratio, 0.0);
+    SEPPIA_TEST_CHECK(!plan.spec_plan.has_value());
+    SEPPIA_TEST_EQ(plan.cards.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(plan.cards[0].device_id, 0);
+    SEPPIA_TEST_EQ(plan.cards[0].static_weights_bytes, 22 * k_gib);
+    SEPPIA_TEST_CHECK(plan.cards[0].vram_floor_bytes > 0);
+    SEPPIA_TEST_EQ(plan.cards[0].estimated_free_vram_bytes, 7 * k_gib);
+
+    const std::string text = gpu::format_plan(plan, false);
+    SEPPIA_TEST_CHECK(text.find("GPU Memory Plan: INFEASIBLE") != std::string::npos);
+    SEPPIA_TEST_CHECK(text.find("requested_kv_format=seal3") != std::string::npos);
+    SEPPIA_TEST_CHECK(text.find("  kv_format=") == std::string::npos);
+    SEPPIA_TEST_CHECK(text.find("shortfall=") != std::string::npos);
+    SEPPIA_TEST_CHECK(text.find("gpu[0]: static=22.00 GiB") != std::string::npos);
+    SEPPIA_TEST_CHECK(text.find("est_free=7.00 GiB") != std::string::npos);
+    SEPPIA_TEST_CHECK(text.find("bw=448 GB/s") != std::string::npos);
+    SEPPIA_TEST_CHECK(text.find("residency:") == std::string::npos);
+    SEPPIA_TEST_CHECK(text.find("spec:") == std::string::npos);
+
+    const auto j = nlohmann::json::parse(gpu::format_plan(plan, true));
+    SEPPIA_TEST_CHECK(!j.at("is_feasible").get<bool>());
+    SEPPIA_TEST_EQ(j.at("resolved_kv_format").get<std::string>(), std::string("seal3"));
+    SEPPIA_TEST_EQ(j.at("resident_layers").get<int>(), 0);
+    SEPPIA_TEST_EQ(j.at("total_layers").get<int>(), 0);
+    SEPPIA_TEST_EQ(j.at("resident_ratio").get<double>(), 0.0);
+    SEPPIA_TEST_CHECK(!j.contains("spec"));
+    SEPPIA_TEST_EQ(j.at("cards").size(), std::size_t{1});
+    SEPPIA_TEST_EQ(j.at("cards")[0].at("device_id").get<int>(), 0);
+    SEPPIA_TEST_EQ(j.at("cards")[0].at("static_weights_bytes").get<std::size_t>(), 22 * k_gib);
+    SEPPIA_TEST_EQ(j.at("cards")[0].at("estimated_free_vram_bytes").get<std::size_t>(), 7 * k_gib);
+}
+
+void test_dual_dispatch_graph_bytes_for_full_resident_elastic_only() {
+    gpu::PoolConfig pool{};
+    pool.max_slots = 8;
+    pool.max_spec_verify_rows = 32;
+    pool.neural_slots = 4;
+    const std::size_t single_b = gpu::prepare_graph_bytes(40, true, true, pool, 54, false);
+    const std::size_t dual_b = gpu::prepare_graph_bytes(40, true, true, pool, 54, true);
+    SEPPIA_TEST_CHECK(dual_b > single_b);
+
+    auto make_elastic_fp = [](int experts_per_layer) {
+        gpu::ModelFootprint fp =
+            make_moe_footprint(40, experts_per_layer, 8, 1760 * k_kib, 2600 * k_mib, 480 * k_mib);
+        fp.embed_bytes = 512 * k_mib;
+        fp.supports_embed_host = true;
+        fp.supports_cpu_miss_compute = true;
+        fp.supports_nvme_experts = false;
+        fp.supports_tier_parking = true;
+        fp.num_layers = 40;
+        fp.decode_scratch_bytes = 256 * k_mib;
+        fp.expected_warm_graph_count = 54;
+        fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 164 * k_kib, 0};
+        fp.default_kv_format = kv::Format::fp8;
+        return fp;
+    };
+
+    gpu::DeviceSnapshot dev24 = make_dev(0, 24, 23, false, false, true);
+    dev24.vmm_granularity_bytes = 2 * k_mib;
+    const std::array<gpu::DeviceSnapshot, 1> devs{dev24};
+    gpu::HostSnapshot host = make_host(128, 96, false);
+    host.supports_avx2 = true;
+    host.usable_physical_cores = 16;
+
+    gpu::PlanRequest req{};
+    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 524288};
+    req.max_batch_slots = 4;
+    req.is_max_batch_explicit = true;
+    req.kv_format = kv::Format::fp8;
+    req.is_kv_format_explicit = true;
+    req.kv_grow = true;
+    req.use_cuda_graphs = true;
+    req.has_drafter = false;
+    req.is_embed_host = true;
+    req.kv_host_mode = tier::HostMode::disabled;
+    req.spill_mode = SpillMode::gpu;
+    req.pool_limits = gpu::build_pool_limits(gpu::PoolLimitsInput{
+        .max_slots = 4,
+        .recommended_max_slots = 4,
+        .checkpoint_slots = 1,
+        .requested_max_batch_slots = 4,
+    });
+
+    const gpu::ModelFootprint fp_full = make_elastic_fp(200);
+    const gpu::MemoryPlan plan_full = gpu::plan_memory(devs, host, fp_full, req);
+    SEPPIA_TEST_CHECK(plan_full.is_feasible);
+    SEPPIA_TEST_CHECK(plan_full.expert_layers[0].is_elastic);
+    SEPPIA_TEST_EQ(plan_full.cards[0].expert_slots_total, 40 * 200);
+
+    const gpu::ModelFootprint fp_spilled = make_elastic_fp(280);
+    const gpu::MemoryPlan plan_spilled = gpu::plan_memory(devs, host, fp_spilled, req);
+    SEPPIA_TEST_CHECK(plan_spilled.is_feasible);
+    SEPPIA_TEST_CHECK(plan_spilled.expert_layers[0].is_elastic);
+    SEPPIA_TEST_CHECK(plan_spilled.cards[0].expert_slots_total < 40 * 280);
+
+    const std::size_t expected_single =
+        gpu::prepare_graph_bytes(40, true, false, plan_spilled.pool, 54, false);
+    const std::size_t expected_dual =
+        gpu::prepare_graph_bytes(40, true, false, plan_full.pool, 54, true);
+    SEPPIA_TEST_EQ(plan_full.pool.max_slots, plan_spilled.pool.max_slots);
+    SEPPIA_TEST_EQ(plan_full.cards[0].scratch_and_graph_bytes -
+                       plan_spilled.cards[0].scratch_and_graph_bytes,
+                   expected_dual - expected_single);
+
+    const std::size_t measured_first_set = 900 * k_mib;
+    const std::size_t dual_headroom = gpu::compute_elastic_fill_headroom_bytes(
+        dual_b, measured_first_set, true, false, measured_first_set);
+    SEPPIA_TEST_CHECK(dual_headroom >= measured_first_set);
+    SEPPIA_TEST_EQ(gpu::compute_elastic_fill_headroom_bytes(single_b, measured_first_set, true,
+                                                            true, 0),
+                   vram::k_min_safety_bytes);
+
+    gpu::PoolConfig s2_v48{};
+    s2_v48.max_slots = 2;
+    s2_v48.max_spec_verify_rows = 48;
+    gpu::PoolConfig s2_v128 = s2_v48;
+    s2_v128.max_spec_verify_rows = 128;
+    SEPPIA_TEST_EQ(gpu::prepare_graph_bytes(40, true, true, s2_v128, 114, true),
+                   gpu::prepare_graph_bytes(40, true, true, s2_v48, 114, true));
+
+    gpu::PoolConfig s4_v48{};
+    s4_v48.max_slots = 4;
+    s4_v48.max_spec_verify_rows = 48;
+    gpu::PoolConfig s4_v64 = s4_v48;
+    s4_v64.max_spec_verify_rows = 64;
+    gpu::PoolConfig s4_v128 = s4_v48;
+    s4_v128.max_spec_verify_rows = 128;
+    const std::size_t b4_48 = gpu::prepare_graph_bytes(40, true, true, s4_v48, 114, true);
+    const std::size_t b4_64 = gpu::prepare_graph_bytes(40, true, true, s4_v64, 114, true);
+    const std::size_t b4_128 = gpu::prepare_graph_bytes(40, true, true, s4_v128, 114, true);
+    SEPPIA_TEST_CHECK(b4_64 > b4_48);
+    SEPPIA_TEST_EQ(b4_128, b4_64);
+
+    gpu::PoolConfig s8_v64{};
+    s8_v64.max_slots = 8;
+    s8_v64.max_spec_verify_rows = 64;
+    gpu::PoolConfig s8_v128 = s8_v64;
+    s8_v128.max_spec_verify_rows = 128;
+    SEPPIA_TEST_CHECK(gpu::prepare_graph_bytes(40, true, true, s8_v128, 114, true) >
+                      gpu::prepare_graph_bytes(40, true, true, s8_v64, 114, true));
+
+    const std::array<gpu::DeviceSnapshot, 1> dev96{make_dev(0, 96, 94, false, false, true)};
+    gpu::ModelFootprint capped_fp{};
+    capped_fp.static_dense_bytes = 6 * k_gib;
+    capped_fp.prefill = {256 * k_mib, 512 * k_mib};
+    capped_fp.decode_scratch_bytes = 128 * k_mib;
+    capped_fp.default_kv_format = kv::Format::k8v4;
+    capped_fp.max_position_embeddings = 65536;
+    capped_fp.num_layers = 24;
+    capped_fp.max_prefill_chunk_tokens = 3072;
+    capped_fp.kv_by_format[static_cast<std::size_t>(kv::Format::k8v4)] = {16, 64 * k_kib, 0};
+
+    gpu::PlanRequest cap_req{};
+    cap_req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 16384};
+    cap_req.kv_format = kv::Format::k8v4;
+    cap_req.is_kv_format_explicit = true;
+    const gpu::MemoryPlan cap_plan = gpu::plan_memory(dev96, host, capped_fp, cap_req);
+    SEPPIA_TEST_CHECK(cap_plan.is_feasible);
+    SEPPIA_TEST_CHECK(cap_plan.pool.prefill_chunk_tokens > 0);
+    SEPPIA_TEST_CHECK(cap_plan.pool.prefill_chunk_tokens <= 3072);
+
+    const std::size_t est_no_extra =
+        gpu::estimate_second_graph_set_bytes(40, true, true, s2_v48, 54, 456 * k_mib, 0);
+    const std::size_t est_with_extra =
+        gpu::estimate_second_graph_set_bytes(40, true, true, s2_v48, 54, 456 * k_mib, 3);
+    SEPPIA_TEST_CHECK(est_no_extra >= 456 * k_mib);
+    SEPPIA_TEST_CHECK(est_with_extra > est_no_extra);
+    SEPPIA_TEST_EQ(gpu::estimate_second_graph_set_bytes(40, false, true, s2_v48, 54, 456 * k_mib, 3),
+                   std::size_t{0});
+}
+
 }  // namespace
 
 int main() {
@@ -4664,5 +5163,12 @@ int main() {
         test_issue557_24g_qwen4_minimal_elastic_and_ple_ram();
         test_kv_pool_tokens_and_floor_override();
         test_auto_expand_pairs_neural_slots_with_max_slots();
+        test_vram_budget_ladder_monotonic_moe_and_batch_slots();
+        test_expected_warm_graph_count_scales_with_slot_buckets();
+        test_format_plan_json_emits_wddm_parking_and_pin_limit();
+        test_issue638_direct_elastic_gpu_and_zero_park_bounce_when_host_off();
+        test_m3_deepseek_nvme_tier_static_prefix_retry_and_fit();
+        test_issue640_infeasible_plan_diagnostic_format_and_cards();
+        test_dual_dispatch_graph_bytes_for_full_resident_elastic_only();
     });
 }

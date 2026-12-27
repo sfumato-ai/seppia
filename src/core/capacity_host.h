@@ -14,6 +14,7 @@ struct DeviceObservationInput {
     std::size_t total_bytes = 0;
     std::size_t owned_bytes = 0;
     std::optional<std::size_t> nvml_process_usage_bytes{};
+    std::optional<std::size_t> external_baseline_used_bytes{};
     std::size_t graph_pool_reserved_bytes = 0;
     std::size_t default_mempool_reserved_bytes = 0;
     bool is_unified_memory = false;

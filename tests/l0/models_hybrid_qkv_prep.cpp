@@ -1,7 +1,7 @@
 #include "core/convert.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "models/common/hybrid.h"
-#include "test_gpu_utils.h"
+#include "l0_harness.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -444,10 +444,12 @@ void test_inplace_graph_and_vram_leak(const GpuContext& ctx, Rng& rng) {
     std::vector<int32_t> h_bt{3, 1, 2, 0};
     DeviceArray<int32_t> d_bt(h_bt);
     DeviceArray<int64_t> d_pos(std::vector<int64_t>{5});
-    DeviceArray<uint8_t> kc_e(sz(max_pages) * k_pb), vc_e(sz(max_pages) * v_pb),
-        ac_e(sz(max_pages) * a_pb);
-    DeviceArray<uint8_t> kc_g(sz(max_pages) * k_pb), vc_g(sz(max_pages) * v_pb),
-        ac_g(sz(max_pages) * a_pb);
+    auto kc_e = DeviceArray<uint8_t>::zeroed(sz(max_pages) * k_pb);
+    auto vc_e = DeviceArray<uint8_t>::zeroed(sz(max_pages) * v_pb);
+    auto ac_e = DeviceArray<uint8_t>::zeroed(sz(max_pages) * a_pb);
+    auto kc_g = DeviceArray<uint8_t>::zeroed(sz(max_pages) * k_pb);
+    auto vc_g = DeviceArray<uint8_t>::zeroed(sz(max_pages) * v_pb);
+    auto ac_g = DeviceArray<uint8_t>::zeroed(sz(max_pages) * a_pb);
     DeviceArray<uint16_t> d_q_e(sz(k_tokens, k_q_heads, k_head_dim));
     DeviceArray<uint16_t> d_q_g(sz(k_tokens, k_q_heads, k_head_dim));
 
@@ -806,7 +808,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--fast") == 0) fast_mode = true;
     }
-    if (skip_without_gpu()) return 77;
+    if (!require_gpu()) return 77;
     return seppia::test::run("models_hybrid_qkv_prep", [&] {
         const GpuContext ctx;
         Rng rng(20261220ULL);

@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""Unit self-tests for scripts/check_test_matrix.py."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS_DIR))
+import check_test_matrix as mod  # noqa: E402
+
+
+def _make_minimal_valid_repo(root: Path) -> None:
+    (root / "cmake").mkdir(parents=True, exist_ok=True)
+    (root / "cmake" / "SeppiaTargets.cmake").write_text(
+        "function(seppia_add_test label name)\n"
+        "  cmake_parse_arguments(ARG \"MT;SANITIZER_KERNEL;SANITIZER_LIFECYCLE;RUN_SERIAL\" \"TIMEOUT;PROCESSORS\" \"COMMAND;ENVIRONMENT;DEPENDS\" ${ARGN})\n"
+        "endfunction()\n",
+        encoding="utf-8",
+    )
+    (root / "cmake" / "SeppiaConfig.cmake.in").write_text(
+        'set(SEPPIA_STATIC_CRT "@SEPPIA_STATIC_CRT@")\n'
+        'set(SEPPIA_SDK_MSVC_CRT "MD")\n'
+        "if(MSVC AND DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)\n"
+        '  message(FATAL_ERROR "LNK2038")\n'
+        "endif()\n"
+        "foreach(_v IN ITEMS CMAKE_CXX_FLAGS)\n"
+        "endforeach()\n",
+        encoding="utf-8",
+    )
+    (root / "CMakeLists.txt").write_text(
+        "option(SEPPIA_STATIC_CRT \"\" OFF)\n"
+        "set(CMAKE_MSVC_RUNTIME_LIBRARY \"MultiThreadedDLL\")\n"
+        "set(CMAKE_CUDA_RUNTIME_LIBRARY Static)\n"
+        "set(_cudart CUDA::cudart_static)\n"
+        "if(SEPPIA_STATIC_CRT)\n"
+        "  add_compile_definitions(_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)\n"
+        "endif()\n"
+        "set(SEPPIA_RUNTIME_FAMILIES alpha)\n"
+        "set(_msvc_flags /W4 /we4062)\n"
+        "set(_cxx_flags -Wall -Werror=switch)\n"
+        "\"-Xcompiler=/utf-8,/we4062\"\n"
+        "seppia_static_library(seppia_cli_args_host src/cli/args.cpp)\n"
+        "seppia_add_test(cpu sdk_headers_abi tests/cpu/core/sdk_headers_abi.cpp seppia::sdk)\n"
+        "seppia_add_test(cpu nn_ctx tests/cpu/nn/ctx.cpp seppia_core_host MT)\n"
+        "seppia_add_test(cpu nn_ctx_exactness_invariants tests/cpu/nn/ctx_exactness_invariants.cpp seppia_core_host MT)\n"
+        "seppia_add_test(cpu serve_route_contract tests/cpu/serve/route_contract.cpp seppia_serve MT)\n"
+        "seppia_add_test(cpu cli_flag_contract tests/cpu/cli/flag_contract.cpp seppia_cli_args_host MT)\n"
+        "seppia_add_test(l0 core_cuda_memory tests/cpu/core/cuda_memory.cpp seppia_core_cuda SANITIZER_LIFECYCLE)\n"
+        "seppia_add_test(l0 tier_auto_pin_note tests/cpu/tier/auto_pin_note.cpp seppia_tier_cuda SANITIZER_LIFECYCLE)\n",
+        encoding="utf-8",
+    )
+    (root / "include" / "seppia").mkdir(parents=True, exist_ok=True)
+    (root / "include" / "seppia" / "engine.h").write_text(
+        "struct Options {\n"
+        "    int device_index = 0;\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    (root / "include" / "seppia" / "types.h").write_text(
+        "#pragma once\n"
+        "namespace seppia { constexpr int clamp_lo(int a, int b) { return (std::min)(a, b); } }\n",
+        encoding="utf-8",
+    )
+    (root / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+    (root / ".github" / "workflows" / "cuda-compile.yml").write_text(
+        "jobs:\n"
+        "  windows-cuda:\n"
+        "    runs-on: windows-2022\n"
+        "    # cu134 SEPPIA_STATIC_CRT dumpbin\n",
+        encoding="utf-8",
+    )
+    (root / "src" / "serve").mkdir(parents=True, exist_ok=True)
+    (root / "src" / "serve" / "routes.h").write_text(
+        "enum class RouteId : uint8_t { livez = 0, admin_drain };\n"
+        "inline constexpr std::array<RouteSpec, 2> k_http_routes{{\n"
+        "    {RouteId::livez, \"/livez\", PathMatch::exact, k_method_get, k_public_only, AuthMode::none, ExecLane::fast, ApiProtocol::chat_completions, 0, true, false, true},\n"
+        "    {RouteId::admin_drain, \"/admin/drain\", PathMatch::exact, k_method_post, k_admin_mode_b, AuthMode::admin_key, ExecLane::async_admin, ApiProtocol::chat_completions, 65536, true, true, true},\n"
+        "}};\n",
+        encoding="utf-8",
+    )
+    (root / "src" / "serve" / "http.cpp").write_text('#include "serve/routes.h"\n', encoding="utf-8")
+    (root / "src" / "serve" / "admin.cpp").write_text(
+        '#include "serve/admin.h"\nbool resolve_lora_path() { return true; }\n', encoding="utf-8"
+    )
+    (root / "src" / "serve" / "auth.h").write_text("inline bool keys_match() { return true; }\n", encoding="utf-8")
+    (root / "src" / "serve" / "openapi.cpp").write_text('#include "serve/routes.h"\n', encoding="utf-8")
+    (root / "src" / "serve" / "reactor.cpp").write_text('#include "serve/routes.h"\n', encoding="utf-8")
+    (root / "src" / "cli").mkdir(parents=True, exist_ok=True)
+    (root / "src" / "cli" / "main.cpp").write_text(
+        'constexpr std::array<std::pair<std::string_view, Command>, 1> k_commands{{{"serve", fn}}};\n',
+        encoding="utf-8",
+    )
+    (root / "src" / "cli" / "args.cpp").write_text(
+        'std::vector<CommandSchema> all_command_schemas() { return {"serve"}; }\n',
+        encoding="utf-8",
+    )
+    (root / "tests" / "cpu" / "serve").mkdir(parents=True, exist_ok=True)
+    (root / "tests" / "cpu" / "serve" / "route_contract.cpp").write_text(
+        'const char* a = "auth_and_listener"; const char* b = "lora_dir_path_jail";\n',
+        encoding="utf-8",
+    )
+    (root / "tests" / "cpu" / "cli").mkdir(parents=True, exist_ok=True)
+    (root / "tests" / "cpu" / "cli" / "flag_contract.cpp").write_text(
+        'const char* f = "device_index"; const char* ci = "cache_isolation";\n',
+        encoding="utf-8",
+    )
+    (root / "src" / "models" / "common").mkdir(parents=True, exist_ok=True)
+    (root / "src" / "models" / "common" / "model.h").write_text(
+        "enum class ArchFamily : uint8_t { unknown = 0, alpha };\n",
+        encoding="utf-8",
+    )
+    (root / "src" / "models" / "alpha").mkdir(parents=True, exist_ok=True)
+    (root / "src" / "models" / "alpha" / "probe.cpp").write_text(
+        'void f() { perf::state().note("alpha_fallback", "reason"); }\n',
+        encoding="utf-8",
+    )
+    (root / "tests" / "common").mkdir(parents=True, exist_ok=True)
+    (root / "tests" / "common" / "l0_harness.h").write_text(
+        "uninit( zeroed( guarded( require_gpu( run_gpu(\n",
+        encoding="utf-8",
+    )
+    (root / "tests" / "regressions").mkdir(parents=True, exist_ok=True)
+    (root / "tests" / "regressions" / "seeds.txt").write_text(
+        "# format: <runner> <seed_hex> <ticks_or_case> <issue_or_bug_id>\n"
+        "vopr 0xdeadbeef 256 issue-604\n",
+        encoding="utf-8",
+    )
+    (root / "scripts").mkdir(parents=True, exist_ok=True)
+    (root / "scripts" / "gate_contract.py").write_text("# contract\n", encoding="utf-8")
+    (root / "scripts" / "premerge_gate.py").write_text("import gate_contract\n", encoding="utf-8")
+    (root / "scripts" / "check_cuda_sanitizers.py").write_text("import gate_contract\n", encoding="utf-8")
+    (root / "scripts" / "check_sdk_install.py").write_text("import gate_contract\n", encoding="utf-8")
+
+
+class CheckTestMatrixTest(unittest.TestCase):
+    def test_static_passes_on_valid_fixture_and_fails_on_non_literal_perf_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_minimal_valid_repo(root)
+            self.assertEqual(mod.main(["--repo", str(root), "--static", "--strict"]), 0)
+
+            bad_calls = [
+                'perf::state().note(dyn_tag, "reason");',
+                'perf::state().note_engine(dyn_tag, "reason");',
+                'EnginePerf::note_engine(dyn_tag, "reason");',
+                'record_worker_note(dyn_tag, "reason");',
+                'sc.record_note(dyn_tag, "reason");',
+                'perf::state().note(cond ? "a" : "b", "reason");',
+            ]
+            for idx, snippet in enumerate(bad_calls):
+                probe = root / "src" / "models" / "alpha" / "probe.cpp"
+                probe.write_text(f"void f(const char* dyn_tag, bool cond) {{ {snippet} }}\n", encoding="utf-8")
+                rc = mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M4_static"])
+                self.assertNotEqual(rc, 0, f"expected non-zero exit for non-literal API case {idx}: {snippet}")
+
+    def test_static_m8_fails_on_raw_add_test_missing_we4062_or_legacy_header(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_minimal_valid_repo(root)
+            cm = root / "CMakeLists.txt"
+            orig = cm.read_text(encoding="utf-8")
+
+            cm.write_text(orig + "\nadd_test(NAME rogue COMMAND rogue)\n", encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M8"]), 0)
+
+            cm.write_text(orig.replace("/we4062", ""), encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M8"]), 0)
+
+            cm.write_text(
+                orig.replace(
+                    "if(SEPPIA_STATIC_CRT)\n  add_compile_definitions(_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)\nendif()\n",
+                    "add_compile_definitions(_CRT_SECURE_NO_WARNINGS _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)\n",
+                ),
+                encoding="utf-8",
+            )
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M8"]), 0)
+
+            cm.write_text(orig, encoding="utf-8")
+            (root / "tests" / "l0").mkdir(parents=True, exist_ok=True)
+            (root / "tests" / "l0" / "l0_common.h").write_text("// legacy\n", encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M8"]), 0)
+            (root / "tests" / "l0" / "l0_common.h").unlink()
+
+            hdr = root / "include" / "seppia" / "types.h"
+            hdr_orig = hdr.read_text(encoding="utf-8")
+            hdr.write_text("int f(int a, int b) { return std::min(a, b); }\n", encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M8"]), 0)
+            hdr.write_text("#ifdef SEPPIA_HAS_SM120A\ninline bool f() { return true; }\n#endif\n", encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M8"]), 0)
+            hdr.write_text("struct S {\n#if defined(SEPPIA_HAS_CUDA)\n  void* p;\n#endif\n};\n", encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M8"]), 0)
+            hdr.write_text(hdr_orig, encoding="utf-8")
+            self.assertEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M8"]), 0)
+
+    def test_static_m3_and_m7_fail_on_raw_route_missing_option_or_unauthed_admin_route(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_minimal_valid_repo(root)
+            self.assertEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M3,M7"]), 0)
+
+            http_cpp = root / "src" / "serve" / "http.cpp"
+            orig_http = http_cpp.read_text(encoding="utf-8")
+            http_cpp.write_text(orig_http + 'if (req.path == "/health") return {};\n', encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M3"]), 0)
+            http_cpp.write_text(orig_http, encoding="utf-8")
+
+            reactor_cpp = root / "src" / "serve" / "reactor.cpp"
+            orig_reactor = reactor_cpp.read_text(encoding="utf-8")
+            reactor_cpp.write_text(orig_reactor + 'if (req_path == "/v1/messages") return;\n', encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M3"]), 0)
+            reactor_cpp.write_text(orig_reactor, encoding="utf-8")
+
+            auth_h = root / "src" / "serve" / "auth.h"
+            orig_auth = auth_h.read_text(encoding="utf-8")
+            auth_h.write_text("inline bool is_admin_route(std::string_view) { return false; }\n", encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M3"]), 0)
+            auth_h.write_text(orig_auth, encoding="utf-8")
+
+            engine_h = root / "include" / "seppia" / "engine.h"
+            orig_eng = engine_h.read_text(encoding="utf-8")
+            engine_h.write_text(
+                "struct Options {\n    int device_index = 0;\n    int unmapped_knob = 1;\n};\n",
+                encoding="utf-8",
+            )
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M3"]), 0)
+            engine_h.write_text(orig_eng, encoding="utf-8")
+
+            routes_h = root / "src" / "serve" / "routes.h"
+            routes_h.write_text(
+                "enum class RouteId : uint8_t { livez = 0, admin_drain };\n"
+                "inline constexpr std::array<RouteSpec, 2> k_http_routes{{\n"
+                "    {RouteId::livez, \"/livez\", PathMatch::exact, k_method_get, k_public_only, AuthMode::none, ExecLane::fast, ApiProtocol::chat_completions, 0, true, false, true},\n"
+                "    {RouteId::admin_drain, \"/admin/drain\", PathMatch::exact, k_method_post, k_admin_mode_b, AuthMode::none, ExecLane::async_admin, ApiProtocol::chat_completions, 65536, true, true, true},\n"
+                "}};\n",
+                encoding="utf-8",
+            )
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M7"]), 0)
+
+    def test_verify_ledger_catches_missing_cell_missing_binary_untyped_and_zero_assertions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ledger = root / "ledger"
+            ledger.mkdir()
+            bins_file = root / "bins.json"
+            bins_file.write_text(json.dumps(["test_a", "test_b"]), encoding="utf-8")
+            surface_file = root / "surface.json"
+            surface_file.write_text(
+                json.dumps(
+                    {
+                        "cells": [
+                            {"axis": "M5", "item": "kv_pool", "cell": "conservation"},
+                            {"axis": "M5", "item": "kv_pool", "cell": "oom_reject"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            receipt_file = root / "receipt.json"
+
+            # Valid full ledger
+            (ledger / "test_a.101.jsonl").write_text(
+                json.dumps(
+                    {
+                        "axis": "M5",
+                        "item": "kv_pool",
+                        "cell": "conservation",
+                        "mode": "positive",
+                        "oracle_kind": "state_conservation",
+                        "assertions_passed": 3,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (ledger / "test_b.102.jsonl").write_text(
+                json.dumps(
+                    {
+                        "axis": "M5",
+                        "item": "kv_pool",
+                        "cell": "oom_reject",
+                        "mode": "negative",
+                        "rejection_kind": "exception",
+                        "assertions_passed": 1,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rc_ok = mod.main(
+                [
+                    "--verify-ledger",
+                    "--strict",
+                    "--axes",
+                    "M5",
+                    "--ledger-dir",
+                    str(ledger),
+                    "--expected-binaries",
+                    str(bins_file),
+                    "--surface",
+                    str(surface_file),
+                    "--receipt-out",
+                    str(receipt_file),
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            ok_r, errs_r = mod.validate_matrix_receipt(receipt_file)
+            self.assertTrue(ok_r, errs_r)
+
+            # 1. Missing binary file -> FAIL
+            (ledger / "test_b.102.jsonl").unlink()
+            self.assertNotEqual(
+                mod.main(
+                    [
+                        "--verify-ledger",
+                        "--strict",
+                        "--axes",
+                        "M5",
+                        "--ledger-dir",
+                        str(ledger),
+                        "--expected-binaries",
+                        str(bins_file),
+                    ]
+                ),
+                0,
+            )
+
+            # 2. Missing cell (test_b exists but covers wrong cell) -> FAIL
+            (ledger / "test_b.102.jsonl").write_text(
+                json.dumps(
+                    {
+                        "axis": "M5",
+                        "item": "kv_pool",
+                        "cell": "other_cell",
+                        "mode": "negative",
+                        "rejection_kind": "exception",
+                        "assertions_passed": 1,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertNotEqual(
+                mod.main(
+                    [
+                        "--verify-ledger",
+                        "--strict",
+                        "--axes",
+                        "M5",
+                        "--ledger-dir",
+                        str(ledger),
+                        "--expected-binaries",
+                        str(bins_file),
+                        "--surface",
+                        str(surface_file),
+                    ]
+                ),
+                0,
+            )
+
+            # 3. 0-assertion ledger entry -> FAIL
+            (ledger / "test_b.102.jsonl").write_text(
+                json.dumps(
+                    {
+                        "axis": "M5",
+                        "item": "kv_pool",
+                        "cell": "oom_reject",
+                        "mode": "negative",
+                        "rejection_kind": "exception",
+                        "assertions_passed": 0,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertNotEqual(
+                mod.main(["--verify-ledger", "--strict", "--axes", "M5", "--ledger-dir", str(ledger)]),
+                0,
+            )
+
+            # 4. Untyped negative entry (missing rejection_kind) -> FAIL
+            (ledger / "test_b.102.jsonl").write_text(
+                json.dumps(
+                    {
+                        "axis": "M5",
+                        "item": "kv_pool",
+                        "cell": "oom_reject",
+                        "mode": "negative",
+                        "assertions_passed": 2,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertNotEqual(
+                mod.main(["--verify-ledger", "--strict", "--axes", "M5", "--ledger-dir", str(ledger)]),
+                0,
+            )
+
+            # 5. Untyped positive entry (missing oracle_kind) -> FAIL
+            (ledger / "test_b.102.jsonl").write_text(
+                json.dumps(
+                    {
+                        "axis": "M5",
+                        "item": "kv_pool",
+                        "cell": "oom_reject",
+                        "mode": "positive",
+                        "assertions_passed": 2,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertNotEqual(
+                mod.main(["--verify-ledger", "--strict", "--axes", "M5", "--ledger-dir", str(ledger)]),
+                0,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

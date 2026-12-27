@@ -178,7 +178,11 @@ SuffixIndex::SuffixIndex(int cap_tokens, int32_t placeholder_id)
       prev2_(static_cast<std::size_t>(short_win_), -1),
       head1_(static_cast<std::size_t>(short_buckets1_), -1),
       head1_gen_(static_cast<std::size_t>(short_buckets1_), 0),
-      prev1_(static_cast<std::size_t>(short_win_), -1) {}
+      prev1_(static_cast<std::size_t>(short_win_), -1) {
+    const std::size_t pre = static_cast<std::size_t>(std::min(cap_tokens_, k_slot_suffix_hist_tokens));
+    hist_.reserve(pre);
+    prev_.reserve(pre);
+}
 
 void SuffixIndex::load_corpus(const std::filesystem::path& path, int vocab_size) {
     os::MappedFile mf(path);

@@ -22,6 +22,7 @@ Json tier_usage_json(const std::optional<tier::Usage>& u) {
         {"slots_used", u->slots_used},
         {"used_bytes", u->used_bytes},
         {"budget_bytes", u->budget_bytes},
+        {"allocated_bytes", u->allocated_bytes},
     };
 }
 
@@ -142,6 +143,7 @@ Json perf_gates_json(const PerfGates& g) {
         {"prefill_gemm_pin", g.prefill_gemm_pin},
         {"sliding_l2_split", g.sliding_l2_split},
         {"moe_mma", g.moe_mma},
+        {"live_graph_inst_count", g.live_graph_inst_count},
         {"fallback_notes", std::move(notes)},
     };
 }
@@ -282,7 +284,8 @@ Json stats_json(const LiveStats& s, const SchedulerStats& q,
           {"decode_tok_s", s.live_decode_tok_s}}},
         {"moe_cache",
          {{"live_slots", s.moe_cache_live_slots},
-          {"max_slots", s.moe_cache_max_slots}}},
+          {"max_slots", s.moe_cache_max_slots},
+          {"direct_experts", s.moe_cache_direct_experts}}},
         {"prefill_chunk_tokens", s.prefill_chunk_tokens},
         {"drafter",
          {{"kind", std::string(draft::name_of(s.drafter))},
@@ -311,7 +314,8 @@ Json stats_json(const LiveStats& s, const SchedulerStats& q,
           {"elastic_layers", s.spill.elastic_layers},
           {"spilled_layers", s.spill.spilled_layers},
           {"min_layer_live_slots", s.spill.min_layer_live_slots},
-          {"max_layer_slots", s.spill.max_layer_slots}}},
+          {"max_layer_slots", s.spill.max_layer_slots},
+          {"direct_experts", s.spill.direct_experts}}},
         {"memory_map", memory_map_json(s.memory_map)},
         {"active_loras", std::move(loras)},
         {"parking",

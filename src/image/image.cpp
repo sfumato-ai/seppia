@@ -116,15 +116,9 @@ int parse_jpeg_exif_orientation(std::span<const std::uint8_t> bytes) noexcept {
     return 1;
 }
 
-struct PngPreScan {
-    bool valid_ihdr = false;
+bool prescan_png_is_16bit(std::span<const std::uint8_t> bytes, const Limits& limits) {
     bool is_16bit = false;
-    int exif_orientation = 1;
-};
-
-PngPreScan prescan_png(std::span<const std::uint8_t> bytes, const Limits& limits) {
-    PngPreScan info{};
-    if (!is_png(bytes)) return info;
+    if (!is_png(bytes)) return false;
     std::size_t pos = 8;
     std::size_t total_idat_bytes = 0;
     const std::size_t max_idat_bytes =
@@ -138,21 +132,18 @@ PngPreScan prescan_png(std::span<const std::uint8_t> bytes, const Limits& limits
         const std::uint8_t* type = bytes.data() + pos + 4;
         const std::span<const std::uint8_t> payload = bytes.subspan(pos + 8, len);
         if (std::memcmp(type, "IHDR", 4) == 0 && len >= 13) {
-            info.valid_ihdr = true;
-            info.is_16bit = (payload[8] == 16u);
+            is_16bit = (payload[8] == 16u);
         } else if (std::memcmp(type, "IDAT", 4) == 0) {
             if (len > max_idat_bytes || total_idat_bytes > max_idat_bytes - len) {
                 throw Error("PNG image compressed data exceeds decoded memory limit");
             }
             total_idat_bytes += len;
-        } else if (std::memcmp(type, "eXIf", 4) == 0 && info.exif_orientation == 1) {
-            info.exif_orientation = parse_tiff_exif_orientation(payload);
         } else if (std::memcmp(type, "IEND", 4) == 0) {
             break;
         }
         pos += 12u + std::size_t(len);
     }
-    return info;
+    return is_16bit;
 }
 
 int parse_webp_exif_orientation(std::span<const std::uint8_t> bytes) noexcept {
@@ -176,10 +167,20 @@ int parse_webp_exif_orientation(std::span<const std::uint8_t> bytes) noexcept {
     return 1;
 }
 
-int parse_exif_orientation(std::span<const std::uint8_t> bytes, int png_orient) noexcept {
-    if (png_orient > 1 && png_orient <= 8) return png_orient;
-    if (is_webp(bytes)) return parse_webp_exif_orientation(bytes);
-    return parse_jpeg_exif_orientation(bytes);
+int parse_png_exif_orientation(std::span<const std::uint8_t> bytes) noexcept {
+    if (!is_png(bytes)) return 1;
+    std::size_t pos = 8;
+    while (pos + 12 <= bytes.size()) {
+        const std::uint32_t len = read_be32(bytes.data() + pos);
+        if (len > 0x7FFFFFFFu || std::size_t(len) > bytes.size() - pos - 12u) return 1;
+        const std::uint8_t* type = bytes.data() + pos + 4;
+        if (std::memcmp(type, "eXIf", 4) == 0) {
+            return parse_tiff_exif_orientation(bytes.subspan(pos + 8, len));
+        }
+        if (std::memcmp(type, "IEND", 4) == 0) break;
+        pos += 12u + std::size_t(len);
+    }
+    return 1;
 }
 
 void apply_exif_orientation(std::vector<std::uint8_t>& rgb, int& width_px, int& height_px, int orient) {
@@ -334,9 +335,9 @@ void decode_stb_to_rgb(std::span<const std::uint8_t> bytes, const Limits& limits
         base_budget > std::numeric_limits<std::size_t>::max() - (std::size_t{512} << 10)
             ? base_budget
             : (base_budget + (std::size_t{512} << 10));
-    detail::StbiBudgetGuard budget_guard(stbi_budget);
+    DecodeScope decode_scope(stbi_budget);
     if (!stbi_info_from_memory(bytes.data(), length, &width_px, &height_px, &channels)) {
-        if (budget_guard.exceeded()) {
+        if (decode_scope.exceeded()) {
             throw Error("image exceeds decoded memory limit of " + std::to_string(base_budget) +
                         " bytes");
         }
@@ -346,7 +347,7 @@ void decode_stb_to_rgb(std::span<const std::uint8_t> bytes, const Limits& limits
     stbi_uc* pixels =
         stbi_load_from_memory(bytes.data(), length, &width_px, &height_px, &channels, 0);
     if (!pixels) {
-        if (budget_guard.exceeded()) {
+        if (decode_scope.exceeded()) {
             throw Error("image exceeds decoded memory limit of " + std::to_string(base_budget) +
                         " bytes");
         }
@@ -466,23 +467,27 @@ std::int32_t token_id(std::uint64_t hash, int index) noexcept {
     return std::int32_t(-1 - std::int64_t(v));
 }
 
+int exif_orientation(std::span<const std::uint8_t> bytes) noexcept {
+    if (is_png(bytes)) return parse_png_exif_orientation(bytes);
+    if (is_webp(bytes)) return parse_webp_exif_orientation(bytes);
+    return parse_jpeg_exif_orientation(bytes);
+}
+
 Image decode(std::span<const std::uint8_t> bytes, const Limits& limits) {
     if (bytes.empty()) throw Error("image is empty");
     if (bytes.size() > std::size_t(0x7FFFFFFF)) throw Error("image is too large");
     int width_px = 0;
     int height_px = 0;
     std::vector<std::uint8_t> rgb;
-    int png_orient = 1;
     if (is_webp(bytes)) {
         decode_webp_to_rgb(bytes, limits, width_px, height_px, rgb);
     } else {
-        const PngPreScan png = prescan_png(bytes, limits);
-        png_orient = png.exif_orientation;
-        decode_stb_to_rgb(bytes, limits, png.is_16bit, width_px, height_px, rgb);
+        const bool is_16bit = prescan_png_is_16bit(bytes, limits);
+        decode_stb_to_rgb(bytes, limits, is_16bit, width_px, height_px, rgb);
     }
 
     Image image;
-    apply_exif_orientation(rgb, width_px, height_px, parse_exif_orientation(bytes, png_orient));
+    apply_exif_orientation(rgb, width_px, height_px, exif_orientation(bytes));
     image.source_width_px = width_px;
     image.source_height_px = height_px;
 

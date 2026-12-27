@@ -851,7 +851,7 @@ void verify_multimodal_slot0_plus_text_mtp(const std::filesystem::path& gguf_pat
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
 
     return seppia::test::run("model_prefill_batch", [] {
         models::qwen4::register_family();

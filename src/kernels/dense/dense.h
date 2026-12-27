@@ -22,6 +22,7 @@ inline constexpr int k_mxfp8_lt_min_m = 33;
 inline constexpr int k_mxfp8_lt_mid_min_m = 48;
 inline constexpr int k_mxfp8_lt_wide_min_m = 96;
 inline constexpr int k_max_batch_decode_m = 32;
+inline constexpr int k_native_wide_bf16_max_m = 128;
 inline constexpr int k_q8_tc_min_m = 49;
 inline constexpr int k_small_gemm_max_m = 256;
 inline constexpr int k_max_mix_blocks = 5;
@@ -185,16 +186,18 @@ enum class BlockGemm120aPath : uint8_t {
 };
 
 BlockGemm120aPath pick_block_gemm_120a_path(const weights::Dense& w, int m, const gpu::Facts& facts,
-                                            const gpu::Paths& paths) noexcept;
+                                            const gpu::Paths& paths,
+                                            bool allow_small_nvfp4 = false) noexcept;
 
 bool supports_block_gemm_120a(const weights::Dense& w, int m, const gpu::Facts& facts,
-                              const gpu::Paths& paths) noexcept;
+                              const gpu::Paths& paths,
+                              bool allow_small_nvfp4 = false) noexcept;
 
 std::size_t block_gemm_120a_scratch_bytes(const weights::Dense& w, int m) noexcept;
 
 void block_gemm_120a(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16, void* ws,
                      std::size_t ws_bytes, const gpu::Facts& facts, const gpu::Paths& paths,
-                     Stream stream, DenseEpilogue epi = {});
+                     Stream stream, DenseEpilogue epi = {}, bool allow_small_nvfp4 = false);
 
 struct Q8Scratch {
     int32_t* qs = nullptr;

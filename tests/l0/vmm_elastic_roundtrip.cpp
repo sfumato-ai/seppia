@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/arena.h"
 #include "core/capacity.h"
@@ -80,13 +80,15 @@ void test_remapped_recovery(const GpuContext& ctx) {
         std::optional<Ledger::Budget> budget;
         int attempts = 0;
         int rollbacks = 0;
-        bank.fill(device, ctx.stream.get(), [&](bool direct) {
+        bank.fill(device, ctx.stream.get(), [&](bool direct, bool trim_inactive) {
             if (direct) {
                 ++attempts;
+                SEPPIA_TEST_CHECK(!trim_inactive);
                 SEPPIA_TEST_EQ(table.live_slots, experts);
                 budget.emplace(ledger, std::vector<Ledger::Ceiling>{{resource, 0, after_cap}});
                 throw admission::Exhausted(resource, "injected direct capture pressure", 1);
             }
+            SEPPIA_TEST_CHECK(trim_inactive);
             ++rollbacks;
         });
         SEPPIA_TEST_EQ(attempts, 1);
@@ -1469,26 +1471,57 @@ void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
             SEPPIA_TEST_EQ(kv_heap.mapped_bytes(), gran);
         }
 
+        perf::state().reset();
         model::GraphCache<int> cache;
         cache.bind_experts(false, ctx.stream.get());
-        (void)model::capture_or_replay(cache, 2, ctx.stream.get(), [&] {
-            CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0, 64, ctx.stream.get()));
+        cache.prepare(0, [&] {
+            (void)model::capture_or_replay(cache, 2, ctx.stream.get(), [&] {
+                CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0x2A, 64, ctx.stream.get()));
+            });
         });
         cache.bind_experts(true, ctx.stream.get());
-        SEPPIA_TEST_EQ(cache.entries.size(), 0u);
-        (void)model::capture_or_replay(cache, 1, ctx.stream.get(), [&] {
-            CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0, 64, ctx.stream.get()));
-        });
         SEPPIA_TEST_EQ(cache.entries.size(), 1u);
+        SEPPIA_TEST_CHECK(!cache.contains(2));
+        cache.prepare(0, [&] {
+            (void)model::capture_or_replay(cache, 1, ctx.stream.get(), [&] {
+                CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0x3B, 64, ctx.stream.get()));
+            });
+        });
+        SEPPIA_TEST_EQ(cache.entries.size(), 2u);
         SEPPIA_TEST_CHECK(cache.contains(1));
         SEPPIA_TEST_CHECK(!cache.contains(2));
+        SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
+                       uint64_t{0});
+
+        kv_heap.grow(2 * gran, gran);
+        kv_heap.shrink(gran);
         cache.bind_experts(false, ctx.stream.get());
-        SEPPIA_TEST_EQ(cache.entries.size(), 0u);
+        SEPPIA_TEST_EQ(cache.entries.size(), 2u);
         SEPPIA_TEST_CHECK(!cache.contains(1));
-        const auto replay = model::capture_or_replay(cache, 2, ctx.stream.get(), [&] {
-            CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0, 64, ctx.stream.get()));
+        SEPPIA_TEST_CHECK(cache.contains(2));
+        const auto replay_remapped = model::capture_or_replay(cache, 2, ctx.stream.get(), [] {
+            throw std::logic_error("unexpected remapped recapture");
         });
-        SEPPIA_TEST_EQ(replay.status, model::GraphReplay::captured);
+        SEPPIA_TEST_EQ(replay_remapped.status, model::GraphReplay::hit);
+        cache.bind_experts(true, ctx.stream.get());
+        const auto replay_direct = model::capture_or_replay(cache, 1, ctx.stream.get(), [] {
+            throw std::logic_error("unexpected direct recapture");
+        });
+        SEPPIA_TEST_EQ(replay_direct.status, model::GraphReplay::hit);
+        SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
+                       uint64_t{0});
+
+        cache.bind_experts(false, ctx.stream.get(), true);
+        SEPPIA_TEST_EQ(cache.entries.size(), 1u);
+        SEPPIA_TEST_CHECK(cache.contains(2));
+        cache.bind_experts(true, ctx.stream.get(), true);
+        SEPPIA_TEST_EQ(cache.entries.size(), 0u);
+        const auto replay_after_trim = model::capture_or_replay(cache, 1, ctx.stream.get(), [&] {
+            CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0x4C, 64, ctx.stream.get()));
+        });
+        SEPPIA_TEST_EQ(replay_after_trim.status, model::GraphReplay::captured);
+        SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
+                       uint64_t{1});
         cache.clear(ctx.stream.get());
         ctx.sync();
         kv_heap.release();
@@ -1526,10 +1559,13 @@ void test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(const GpuC
         int prepare_worker_calls = 0;
         int dispatch_direct_calls = 0;
         int dispatch_remapped_calls = 0;
+        int dispatch_trim_calls = 0;
         bool fail_direct_bind = false;
-        bank.bind_dispatch_change([&](bool direct) {
+        bank.bind_dispatch_change([&](bool direct, bool trim_inactive) {
+            if (trim_inactive) ++dispatch_trim_calls;
             if (direct) {
                 ++dispatch_direct_calls;
+                SEPPIA_TEST_CHECK(!trim_inactive);
                 if (fail_direct_bind) {
                     throw admission::Exhausted({admission::ResourceKind::device, 0},
                                                "injected bind_dispatch pressure");
@@ -1539,13 +1575,16 @@ void test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(const GpuC
             }
         });
 
+        SEPPIA_TEST_EQ(bank.direct_experts(), 0);
         const std::array<int, 1> full_counts{experts};
         bank.commit_slots(full_counts, ctx.stream.get());
         ctx.sync();
         SEPPIA_TEST_EQ(prepare_worker_calls, 0);
         SEPPIA_TEST_EQ(dispatch_direct_calls, 1);
+        SEPPIA_TEST_EQ(dispatch_trim_calls, 0);
         SEPPIA_TEST_EQ(table.live_slots, experts);
         SEPPIA_TEST_CHECK(!table.has_remapped);
+        SEPPIA_TEST_EQ(bank.direct_experts(), experts);
 
         const std::array<int, 1> shrunk_counts{2};
         bank.commit_slots(shrunk_counts, ctx.stream.get());
@@ -1553,6 +1592,8 @@ void test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(const GpuC
         SEPPIA_TEST_EQ(table.live_slots, 2);
         SEPPIA_TEST_CHECK(table.has_remapped);
         SEPPIA_TEST_CHECK(dispatch_remapped_calls >= 1);
+        SEPPIA_TEST_EQ(dispatch_trim_calls, 0);
+        SEPPIA_TEST_EQ(bank.direct_experts(), 0);
 
         perf::state().reset();
         fail_direct_bind = true;
@@ -1562,7 +1603,9 @@ void test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(const GpuC
         SEPPIA_TEST_EQ(prepare_worker_calls, 0);
         SEPPIA_TEST_EQ(dispatch_direct_calls, 2);
         SEPPIA_TEST_EQ(dispatch_remapped_calls, remapped_before + 1);
+        SEPPIA_TEST_EQ(dispatch_trim_calls, 1);
         SEPPIA_TEST_CHECK(table.has_remapped);
+        SEPPIA_TEST_EQ(bank.direct_experts(), 0);
         SEPPIA_TEST_EQ(test::perf_note_count("expert_dispatch_pressure"), std::size_t{1});
     }
     vram.check_clean("m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback");
@@ -1575,7 +1618,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--fast") == 0) fast_mode = true;
     }
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("vmm_elastic_roundtrip", [fast_mode] {
         GpuContext ctx;
         test_remapped_recovery(ctx);

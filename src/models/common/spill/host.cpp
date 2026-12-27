@@ -749,6 +749,11 @@ int compute_crossover_tokens(const CrossoverInput& in) noexcept {
     return std::clamp(static_cast<int>(std::floor(raw)), k_min_cross, k_max_cross);
 }
 
+bool should_stage_spill_prefill(int prompt_tokens, int crossover_tokens) noexcept {
+    if (prompt_tokens <= 0) return false;
+    return prompt_tokens >= std::max(1, crossover_tokens);
+}
+
 bool is_pinned_hybrid_spill_profitable(const CrossoverInput& in) noexcept {
     constexpr double k_hybrid_fixed_us = 60.0;
     constexpr double k_min_hybrid_speedup = 1.35;

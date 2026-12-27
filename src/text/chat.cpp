@@ -4,7 +4,8 @@
 #include "core/gguf.h"
 #include "core/log.h"
 #include "core/os.h"
-#include "core/parse.h"
+#include "core/json.h"
+#include "text/limits.h"
 #include "text/pyjson.h"
 #include "text/unicode.h"
 
@@ -34,7 +35,7 @@ struct RenderCache {
         }
     };
     static constexpr std::size_t k_entries = 4;
-    static constexpr std::size_t k_max_bytes = std::size_t{8} << 20;
+    static constexpr std::size_t k_max_bytes = limits::k_render_cache_max_bytes;
     std::mutex mu;
     std::deque<std::shared_ptr<const Entry>> entries;
     std::size_t total_bytes = 0;
@@ -1248,7 +1249,6 @@ ChatFormat::GrammarSpec ChatFormat::grammar_spec() const {
             if (data_->tool_close_id >= 0) spec.tool_close_token = data_->tool_close_id;
             spec.recipient_prefix = data_->dialect.recipient_prefix;
             spec.thinking_channel = data_->dialect.thinking_channel;
-            spec.thinking_channel_alt = data_->dialect.thinking_channel_alt;
             spec.text_channel = data_->dialect.text_channel;
             spec.allow_bare_recipient_switch = data_->dialect.allow_bare_recipient_switch;
             return spec;

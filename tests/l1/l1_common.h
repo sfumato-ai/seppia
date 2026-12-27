@@ -19,10 +19,10 @@
 namespace seppia::test::l1 {
 
 using seppia::test::VramScope;
-using seppia::test::skip_without_gpu;
+using seppia::test::require_gpu;
 
 inline std::optional<std::filesystem::path> skip_unless_gpu_and_model() {
-    if (skip_without_gpu()) return std::nullopt;
+    if (!require_gpu()) return std::nullopt;
     const std::string env = os::env_var("SEPPIA_MODEL_PATH");
     if (env.empty()) {
         std::printf("SKIP: SEPPIA_MODEL_PATH is not set\n");

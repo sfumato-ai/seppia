@@ -85,7 +85,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     }
     models::BatchSpec batch_spec() const noexcept override { return spec_; }
     void warm_batch_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
-    void clear_caches() override {}
+    void clear_caches() override { clear_caches_calls.fetch_add(1, std::memory_order_relaxed); }
     models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }
     void init_batch_pool(const models::PoolConfig& cfg) override {
         ++init_batch_pool_calls;
@@ -106,8 +106,11 @@ class FakeBatchRuntime final : public models::ModelRuntime {
         spec_.mapped_kv_pages = std::min(cap, std::max(spec_.mapped_kv_pages, target_pages));
         return spec_.mapped_kv_pages;
     }
-    int shrink_kv_pages(int target_pages, bool = false) override {
+    int shrink_kv_pages(int target_pages, bool release_to_driver = false) override {
         shrink_kv_pages_calls.fetch_add(1, std::memory_order_relaxed);
+        if (release_to_driver) {
+            shrink_release_to_driver_calls.fetch_add(1, std::memory_order_relaxed);
+        }
         if (on_shrink_kv) on_shrink_kv(target_pages);
         spec_.mapped_kv_pages = std::max(0, std::min(spec_.mapped_kv_pages, target_pages));
         return spec_.mapped_kv_pages;
@@ -546,6 +549,8 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     std::function<bool(int)> allow_kv_growth;
     std::atomic<int> grow_kv_pages_calls{0};
     std::atomic<int> shrink_kv_pages_calls{0};
+    std::atomic<int> shrink_release_to_driver_calls{0};
+    std::atomic<int> clear_caches_calls{0};
     models::ElasticCacheState elastic_state_override{};
     std::size_t vision_scratch_override_bytes = 0;
     std::function<std::vector<int32_t>(models::SlotRef)> on_pack_slot_metadata;
@@ -10487,6 +10492,10 @@ void test_m2_reconcile_post_capture_and_max_prompt_tokens() {
     SEPPIA_TEST_EQ(plan::max_prompt_tokens(4096, 256, 16, kv::Format::seal4, true),
                    (256 - 15) * 16 - 1);
     SEPPIA_TEST_EQ(plan::max_prompt_tokens(2048, 256, 16, kv::Format::seal4, true), 2047);
+    SEPPIA_TEST_EQ(plan::max_prompt_tokens(1048576, 65536, 16, kv::Format::seal3, true) + 1,
+                   1048336);
+    SEPPIA_TEST_EQ(plan::max_prompt_tokens(1048576, 65536, 16, kv::Format::fp8, true) + 1,
+                   1048576);
 
     auto make_m2_spec = [](int max_slots, int pages) {
         return models::BatchSpec{
@@ -10515,6 +10524,29 @@ void test_m2_reconcile_post_capture_and_max_prompt_tokens() {
         SEPPIA_TEST_EQ(gs.generated_tokens, 1);
         const std::vector<int32_t> too_long(512, 7);
         SEPPIA_TEST_THROWS((void)loop.generate(Prompt{.ids = too_long}, 1, Sampling{}, {}, {}),
+                           std::invalid_argument);
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        auto seal_spec = make_m2_spec(2, 64);
+        seal_spec.branch_mode = models::BranchMode::checkpointed;
+        seal_spec.checkpoint_slots = 1;
+        FakeBatchRuntime rt(seal_spec, 1024);
+        rt.kv_format_override = kv::Format::seal3;
+        rt.init_batch_pool({2, 64, 64, 1, 0});
+        engine::Loop loop(rt, nullptr, nullptr, {.prefill_chunk_tokens = 128});
+        const int max_prompt = plan::max_prompt_tokens(
+            rt.max_ctx_tokens(), loop.kv_pool().config().reserved_max_pages,
+            loop.kv_pool().config().page_tokens, rt.kv_format(), seal_spec.checkpoint_slots > 0);
+        const int usable_ctx = max_prompt + 1;
+        SEPPIA_TEST_EQ(usable_ctx, (64 - 15) * 16);
+        const std::vector<int32_t> exact_max_minus_1(static_cast<std::size_t>(usable_ctx - 1), 9);
+        const GenerateStats ok =
+            loop.generate(Prompt{.ids = exact_max_minus_1}, 1, Sampling{}, {}, {});
+        SEPPIA_TEST_EQ(ok.generated_tokens, 1);
+        const std::vector<int32_t> exact_max(static_cast<std::size_t>(usable_ctx), 9);
+        SEPPIA_TEST_THROWS((void)loop.generate(Prompt{.ids = exact_max}, 1, Sampling{}, {}, {}),
                            std::invalid_argument);
         loop.kv_pool().verify_invariants();
     }
@@ -10573,6 +10605,87 @@ void test_m2_single_slot_exception_isolation_and_control_fairness() {
         f2.get();
         loop.kv_pool().verify_invariants();
     }
+}
+
+void test_elastic_vmm_shrinks_without_degraded_cache_and_preserves_prefix() {
+    auto make_seq = [](int32_t base, int len) {
+        std::vector<int32_t> out(static_cast<std::size_t>(len));
+        for (int i = 0; i < len; ++i) out[static_cast<std::size_t>(i)] = base + i;
+        return out;
+    };
+    const auto sink = [](std::span<const int32_t>) { return true; };
+
+    models::BatchSpec spec{};
+    spec.branch_mode = models::BranchMode::any_page;
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 2;
+    spec.recommended_max_slots = 2;
+    spec.max_kv_pages = 256;
+    spec.mapped_kv_pages = 16;
+    spec.checkpoint_slots = 0;
+
+    FakeBatchRuntime runtime(spec, 4096);
+    runtime.kv_format_override = kv::Format::fp8;
+    runtime.init_batch_pool({2, 256, 16, 0, 0});
+    runtime.elastic_state_override = models::ElasticCacheState{256, 256, 0};
+
+    std::mutex ev_mu;
+    std::condition_variable ev_cv;
+    int shrink_events = 0;
+    runtime.on_shrink_kv = [&](int) {
+        {
+            std::lock_guard<std::mutex> lk(ev_mu);
+            ++shrink_events;
+        }
+        ev_cv.notify_all();
+    };
+
+    const auto base_tp = std::chrono::steady_clock::now();
+    std::atomic<int64_t> fake_ms{0};
+    engine::ClockFn clock = [&] {
+        return base_tp + std::chrono::milliseconds(fake_ms.load(std::memory_order_acquire));
+    };
+
+    engine::LoopConfig cfg{.prefill_chunk_tokens = 256,
+                           .min_park_tokens = 64,
+                           .idle_vmm_reclaim_ms = 20};
+    engine::Loop loop(runtime, nullptr, nullptr, cfg, {}, clock);
+
+    const std::vector<int32_t> big = make_seq(1000, 1024);
+    (void)loop.generate(Prompt{.ids = big}, 4, Sampling{}, {}, sink);
+    const int grown_pages = runtime.batch_spec().mapped_kv_pages;
+    SEPPIA_TEST_CHECK(grown_pages > 16);
+
+    std::vector<int32_t> big_followup = big;
+    big_followup.push_back(99999);
+    const GenerateStats g_reuse = loop.generate(Prompt{.ids = big_followup}, 2, Sampling{}, {}, sink);
+    SEPPIA_TEST_EQ(g_reuse.reuse, ReuseMode::extend);
+    SEPPIA_TEST_CHECK(g_reuse.reused_tokens >= 1024);
+
+    loop.clear_caches(tier::TierMask::none);
+    fake_ms.store(100, std::memory_order_release);
+    loop.clear_caches(tier::TierMask::none);
+    {
+        std::unique_lock<std::mutex> lk(ev_mu);
+        SEPPIA_TEST_CHECK(
+            ev_cv.wait_for(lk, std::chrono::seconds(2), [&] { return shrink_events >= 1; }));
+    }
+    loop.clear_caches(tier::TierMask::none);
+    SEPPIA_TEST_EQ(runtime.batch_spec().mapped_kv_pages, 16);
+    SEPPIA_TEST_CHECK(runtime.shrink_kv_pages_calls.load(std::memory_order_acquire) >= 1);
+    SEPPIA_TEST_CHECK(runtime.shrink_release_to_driver_calls.load(std::memory_order_acquire) >= 1);
+
+    (void)loop.generate(Prompt{.ids = big}, 4, Sampling{}, {}, sink);
+    SEPPIA_TEST_CHECK(runtime.batch_spec().mapped_kv_pages > 16);
+    const int release_before = runtime.shrink_release_to_driver_calls.load(std::memory_order_acquire);
+    const int clear_before = runtime.clear_caches_calls.load(std::memory_order_acquire);
+    loop.clear_caches(tier::TierMask::l1_vram);
+    SEPPIA_TEST_EQ(runtime.batch_spec().mapped_kv_pages, 16);
+    SEPPIA_TEST_CHECK(runtime.shrink_release_to_driver_calls.load(std::memory_order_acquire) >
+                      release_before);
+    SEPPIA_TEST_EQ(runtime.clear_caches_calls.load(std::memory_order_acquire), clear_before);
+    loop.kv_pool().verify_invariants();
 }
 
 }  // namespace
@@ -10658,5 +10771,6 @@ int main() {
         test_g17_forced_close_vs_grammar_async_tsan();
         test_m2_reconcile_post_capture_and_max_prompt_tokens();
         test_m2_single_slot_exception_isolation_and_control_fairness();
+        test_elastic_vmm_shrinks_without_degraded_cache_and_preserves_prefix();
     });
 }

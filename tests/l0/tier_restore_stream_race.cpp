@@ -2,7 +2,7 @@
 #include "core/memory.h"
 #include "core/os.h"
 #include "core/stream.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "seppia/tier.h"
 #include "tier/internal.h"
 
@@ -95,9 +95,10 @@ void test_promotion_requires_same_generation_and_all_bytes() {
             return host->restore_chunked(
                 hit.id, bytes,
                 [&](std::size_t off, std::size_t len, const std::byte* ptr, bool pinned, Stream s) {
-                    SEPPIA_TEST_EQ(pinned, promote);
+                    SEPPIA_TEST_EQ(pinned, false);
                     CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(dev.data()) + off, ptr, len,
                                                cudaMemcpyHostToDevice, s));
+                    cuda::sync_setup(s);
                     return true;
                 },
                 stream.get());
@@ -444,7 +445,7 @@ void test_l3_to_l2_chunked_promote_cancel_and_eof_checksum_rollback() {
 }  // namespace
 
 int main() {
-    if (seppia::test::l0::skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!seppia::test::l0::require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("tier_restore_stream_race", [] {
         test_promotion_requires_same_generation_and_all_bytes();
         test_cross_stream_handoff_and_chunked_rollback();

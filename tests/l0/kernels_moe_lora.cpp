@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "core/arena.h"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/moe/moe.h"
@@ -196,7 +196,8 @@ void run_moe_lora_case(const GpuContext& ctx, bool broadcast, bool softcap, bool
         DeviceArray<float> d_out(std::size_t(m_dec) * kH);
 
         const auto wb = mod.workspace_bytes(m_dec, 0);
-        DeviceArray<uint32_t> d_cnt(std::max<std::size_t>(wb.counter_bytes, 256u) / sizeof(uint32_t));
+        auto d_cnt = DeviceArray<uint32_t>::zeroed(
+            std::max<std::size_t>(wb.counter_bytes, 256u) / sizeof(uint32_t));
         moe::Workspace mws{};
         mws.counters = d_cnt.get();
         mws.counter_bytes = d_cnt.bytes();
@@ -708,7 +709,7 @@ void test_moe_lora_inactive_slots_and_wide_m(const GpuContext& ctx) {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_moe_lora", [] {
         GpuContext ctx;
         run_moe_lora_case(ctx, true, true, true, false, 1, 19);

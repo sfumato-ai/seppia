@@ -360,11 +360,19 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
         Linear lin_iq{.w = indexer_wq, .facts = &f, .paths = &p, .blas_workspace_bytes = blas_workspace_bytes};
         lin_iq.forward(c, q_low, iq_buf);
         if (indexer_w_proj.format == weights::DenseFormat::bf16) {
-            auto iw_ws = c.alloc_ws(blas_workspace_bytes);
-            if (!c.is_measuring()) {
-                kernels::blas::bf16_gemm(x.data, hidden, indexer_w_proj.data, hidden, iw_buf.data,
-                                         indexer_heads, true, tokens, indexer_heads, hidden,
-                                         iw_ws.data, iw_ws.bytes, c.stream, p.prefill_gemm, f.sms);
+            if (tokens >= 1 && kernels::dense::supports_gemv(indexer_w_proj, tokens)) {
+                if (!c.is_measuring()) {
+                    kernels::dense::gemv(x.data, tokens, hidden, indexer_w_proj, iw_buf.data, f, p,
+                                         c.stream);
+                }
+            } else {
+                auto iw_ws = c.alloc_ws(blas_workspace_bytes);
+                if (!c.is_measuring()) {
+                    kernels::blas::bf16_gemm(x.data, hidden, indexer_w_proj.data, hidden,
+                                             iw_buf.data, indexer_heads, true, tokens,
+                                             indexer_heads, hidden, iw_ws.data, iw_ws.bytes,
+                                             c.stream, p.prefill_gemm, f.sms);
+                }
             }
         } else {
             auto iw_scope = c.scope();

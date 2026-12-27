@@ -1,6 +1,6 @@
 #include "core/capacity.h"
 #include "core/memory.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "models/common/spec/suffix_hybrid.h"
 #include "models/inkling2/dspark.h"
 #include "test_support.h"
@@ -54,7 +54,7 @@ void test_dspark_clear_caches_contract_and_graph_pool_trim(const GpuContext& ctx
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("dspark_clear_caches", [] {
         GpuContext ctx;
         test_dspark_clear_caches_contract_and_graph_pool_trim(ctx);

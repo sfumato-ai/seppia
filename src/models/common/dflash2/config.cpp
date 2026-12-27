@@ -6,7 +6,7 @@
 #include "core/gguf.h"
 #include "core/math.h"
 #include "core/os.h"
-#include "core/parse.h"
+#include "core/json.h"
 #include "models/common/nvfp4_reorder.h"
 #include "models/common/weight_layout.h"
 

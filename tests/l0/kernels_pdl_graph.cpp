@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "l0_q8.h"
 
 #include "kernels/common/quant_blocks.cuh"
@@ -161,7 +161,7 @@ void test_moe_chain(const GpuContext& ctx, Rng& rng) {
 
     const moe::WorkspaceBytes wb = moe::workspace_bytes(pol_graph, 4, 0, shape);
     DeviceArray<uint8_t> ws_scratch(std::max<std::size_t>(wb.scratch_bytes, 256));
-    DeviceArray<uint32_t> ws_cnt(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 16));
+    auto ws_cnt = DeviceArray<uint32_t>::zeroed(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 16));
     moe::Workspace ws{ws_scratch.get(), ws_scratch.bytes(), ws_cnt.get(), ws_cnt.bytes()};
 
     for (int m : {1, 4}) {
@@ -273,7 +273,7 @@ void test_gdn_head_chain(const GpuContext& ctx, Rng& rng) {
 
     const head::WorkspaceBytes hwb = head::workspace_bytes(k_m);
     DeviceArray<uint8_t> hws_scratch(hwb.scratch_bytes);
-    DeviceArray<uint32_t> hws_cnt(hwb.counter_bytes / sizeof(uint32_t));
+    auto hws_cnt = DeviceArray<uint32_t>::zeroed(hwb.counter_bytes / sizeof(uint32_t));
     const head::Workspace hws{hws_scratch.get(), hws_scratch.bytes(), hws_cnt.get(), hws_cnt.bytes()};
 
     std::vector<DeviceArray<uint16_t>> qkv_waves;
@@ -423,7 +423,7 @@ void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
         const dense::WorkspaceBytes rwb = dense::workspace_bytes(f188, paths_on, m, 256);
         DeviceArray<uint8_t> rscr(
             std::max(rwb.scratch_bytes, static_cast<std::size_t>(m) * 256 * sizeof(float)));
-        DeviceArray<uint32_t> rcnt(std::max<std::size_t>(rwb.counter_bytes / sizeof(uint32_t), 16));
+        auto rcnt = DeviceArray<uint32_t>::zeroed(std::max<std::size_t>(rwb.counter_bytes / sizeof(uint32_t), 16));
 
         dense::SiluQ8Spec sspec{256, 4, 0.25f, 2.0f, 0, 1};
         dense::GatedMixSpec mspec{4, 2048, 1, 0, true, nullptr, 0, 0};
@@ -529,7 +529,7 @@ void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
     const moe::LaunchConfig& pol_graph = ctx.facts.has_pdl ? pol_on : pol_off;
     const moe::WorkspaceBytes mwb = moe::workspace_bytes(pol_graph, k_q4_max_m, 0, q4_sh);
     DeviceArray<uint8_t> mscr(std::max<std::size_t>(mwb.scratch_bytes, 256));
-    DeviceArray<uint32_t> mcnt(std::max<std::size_t>(mwb.counter_bytes / sizeof(uint32_t), 128));
+    auto mcnt = DeviceArray<uint32_t>::zeroed(std::max<std::size_t>(mwb.counter_bytes / sizeof(uint32_t), 128));
     moe::Workspace mws{mscr.get(), mscr.bytes(), mcnt.get(), mcnt.bytes()};
     DeviceArray<uint16_t> act_buf(to_bf16(
         randn_bf16(rng, static_cast<std::size_t>(k_q4_max_m) * q4_sh.top_k * q4_sh.inter, 0.3)));
@@ -715,7 +715,7 @@ void test_wave2a_s8tc_m64_and_sh9_pdl(const GpuContext& ctx, Rng& rng) {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_pdl_graph", [] {
         GpuContext ctx;
         TestQ8Workspace q8_ws(ctx.stream.get());

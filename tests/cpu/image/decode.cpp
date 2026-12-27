@@ -667,8 +667,17 @@ void test_f4e_png_zlib_bomb_exif_strict_base64_and_ssrf() {
         append_chunk(with_exif, "IEND", {});
 
         const image::Image rotated = image::decode(with_exif);
+        SEPPIA_TEST_EQ(image::exif_orientation(with_exif), 6);
         SEPPIA_TEST_EQ(rotated.source_width_px, 2);
         SEPPIA_TEST_EQ(rotated.source_height_px, 4);
+
+        image::DecodeScope outer(std::size_t{4} << 20);
+        SEPPIA_TEST_CHECK(!outer.exceeded());
+        {
+            image::DecodeScope inner(std::size_t{1} << 20);
+            SEPPIA_TEST_CHECK(!inner.exceeded());
+        }
+        SEPPIA_TEST_CHECK(!outer.exceeded());
     }
 
     {

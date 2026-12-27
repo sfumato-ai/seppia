@@ -1,6 +1,7 @@
 #include "cli/warm.h"
 
 #include "cli/opencode.h"
+#include "core/json.h"
 #include "core/math.h"
 #include "core/os.h"
 
@@ -55,7 +56,7 @@ Plan preset(std::string_view name) {
 }
 
 Plan load(const std::filesystem::path& file) {
-    const Json body = Json::parse(os::read_text(file));
+    const Json body = parse::json_checked<Json>(os::read_text(file));
     if (!body.is_object()) throw std::invalid_argument("warmup: " + file.string() + " must hold a JSON object");
     Plan plan;
     if (const auto it = body.find("tools"); it != body.end() && !it->is_null()) {

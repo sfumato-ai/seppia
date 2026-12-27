@@ -1,7 +1,7 @@
 #include "serve/protocol.h"
 
 #include "core/os.h"
-#include "core/parse.h"
+#include "core/json.h"
 #include "serve/chat.h"
 
 #include <atomic>
@@ -211,6 +211,64 @@ std::string flatten_text_blocks(const Json& content, const char* param) {
         }
     }
     return out;
+}
+
+Json normalize_tool_content(const Json& content, const char* param, bool allow_responses_types,
+                            std::string_view error_prefix) {
+    bool has_images = false;
+    if (content.is_array()) {
+        for (const Json& sub : content) {
+            if (sub.is_string()) continue;
+            if (!sub.is_object()) {
+                throw BadRequest("tool content block must be a string or an object", param);
+            }
+            const std::string* sub_type = str_at(sub, "type");
+            const bool is_img =
+                sub_type && (*sub_type == "image" ||
+                             (allow_responses_types &&
+                              (*sub_type == "input_image" || *sub_type == "image_url")));
+            const bool is_txt =
+                sub_type && (*sub_type == "text" ||
+                             (allow_responses_types &&
+                              (*sub_type == "input_text" || *sub_type == "output_text")));
+            if (is_img) {
+                has_images = true;
+            } else if (!is_txt) {
+                throw BadRequest("unsupported tool content block type: " +
+                                     (sub_type ? *sub_type : std::string("<missing>")),
+                                 param);
+            }
+        }
+    }
+    if (!has_images) {
+        std::string text = content.is_null() ? std::string{} : flatten_text_blocks(content, param);
+        if (!error_prefix.empty()) text.insert(0, error_prefix);
+        return Json(std::move(text));
+    }
+    Json parts = Json::array();
+    if (!error_prefix.empty()) {
+        parts.push_back(Json{{"type", "text"}, {"text", std::string(error_prefix)}});
+    }
+    for (const Json& sub : content) {
+        if (sub.is_string()) {
+            parts.push_back(Json{{"type", "text"}, {"text", sub}});
+            continue;
+        }
+        const std::string* sub_type = str_at(sub, "type");
+        if (sub_type && (*sub_type == "text" || *sub_type == "input_text" ||
+                         *sub_type == "output_text")) {
+            const std::string* t = str_at(sub, "text");
+            if (!t) throw BadRequest("text block requires string 'text'", param);
+            parts.push_back(Json{{"type", "text"}, {"text", *t}});
+        } else if (sub_type && *sub_type == "input_image") {
+            Json normalized = sub;
+            normalized["type"] = "image";
+            parts.push_back(std::move(normalized));
+        } else {
+            parts.push_back(sub);
+        }
+    }
+    return parts;
 }
 
 Json make_function_tool(const Json& t, const char* schema_key, const char* param) {

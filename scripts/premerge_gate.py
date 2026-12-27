@@ -7,40 +7,26 @@ import argparse
 import concurrent.futures
 import os
 import platform
-import re
-import shlex
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+import gate_contract  # noqa: E402
 
-
-def _fmt_cmd(cmd: list[str]) -> str:
-    return " ".join(shlex.quote(c) for c in cmd)
+ROOT = gate_contract.ROOT
 
 
 def _run(cmd: list[str], env: dict[str, str] | None = None) -> None:
-    print(f"\n==> {_fmt_cmd(cmd)}", flush=True)
+    print(f"\n==> {gate_contract.fmt_cmd(cmd)}", flush=True)
     rc = subprocess.run(cmd, cwd=ROOT, env=env).returncode
     if rc != 0:
-        print(f"\nPREMERGE GATE FAILED (exit {rc}): {_fmt_cmd(cmd)}", file=sys.stderr, flush=True)
+        print(f"\nPREMERGE GATE FAILED (exit {rc}): {gate_contract.fmt_cmd(cmd)}", file=sys.stderr, flush=True)
         raise SystemExit(rc)
-
-
-def _ctest_cfg_flags(build_dir: Path) -> list[str]:
-    cache = build_dir / "CMakeCache.txt"
-    if cache.is_file() and re.search(r"^CMAKE_CONFIGURATION_TYPES:[^=]*=\S+", cache.read_text(errors="replace"), re.M):
-        return ["-C", "Release"]
-    if os.name == "nt" and (build_dir / "Release").is_dir():
-        return ["-C", "Release"]
-    return []
-
-
-def _default_ctest_jobs() -> int:
-    return max(1, os.cpu_count() or 1)
 
 
 def _run_parallel(cmds: list[list[str]], max_workers: int) -> None:
@@ -60,7 +46,7 @@ def _run_parallel(cmds: list[list[str]], max_workers: int) -> None:
     failures: list[tuple[list[str], int, str]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         for cmd, rc, dt, out in pool.map(_exec, cmds):
-            label = cmd[-1] if len(cmd) >= 2 else _fmt_cmd(cmd)
+            label = cmd[-1] if len(cmd) >= 2 else gate_contract.fmt_cmd(cmd)
             if rc == 0:
                 print(f"PASS  {label} ({dt:.2f}s)", flush=True)
             else:
@@ -68,7 +54,7 @@ def _run_parallel(cmds: list[list[str]], max_workers: int) -> None:
                 failures.append((cmd, rc, out))
     if failures:
         for cmd, rc, out in failures:
-            print(f"\n==> FAILED (exit {rc}): {_fmt_cmd(cmd)}\n{out}", file=sys.stderr, flush=True)
+            print(f"\n==> FAILED (exit {rc}): {gate_contract.fmt_cmd(cmd)}\n{out}", file=sys.stderr, flush=True)
         raise SystemExit(failures[0][1])
 
 
@@ -79,67 +65,18 @@ def _ctest_zero_skip(
     repeat: int = 1,
     hide_gpu: bool = False,
     jobs: int | None = None,
+    env_extra: dict[str, str] | None = None,
 ) -> None:
-    cfg = _ctest_cfg_flags(build_dir)
-    list_cmd = ["ctest", "--test-dir", str(build_dir), *cfg, "-L", label, "-N"]
-    if filt:
-        list_cmd += ["-R", filt]
-    list_out = subprocess.check_output(list_cmd, cwd=ROOT, text=True)
-    m = re.search(r"Total Tests:\s*(\d+)", list_out)
-    expected = int(m.group(1)) if m else 0
-    if expected <= 0:
-        print(f"\nPREMERGE GATE FAILED: 0 tests matched label '{label}' (cmd: {_fmt_cmd(list_cmd)})", file=sys.stderr)
-        raise SystemExit(1)
-
-    n_jobs = _default_ctest_jobs() if jobs is None else max(1, jobs)
-    cmd = ["ctest", "--test-dir", str(build_dir), *cfg, "-L", label, "--no-tests=error", "--output-on-failure"]
-    if n_jobs > 1:
-        cmd += ["-j", str(n_jobs)]
-    if filt:
-        cmd += ["-R", filt]
-    if repeat > 1:
-        cmd += ["--repeat", f"until-fail:{repeat}"]
-    env = os.environ.copy()
-    if "LSAN_OPTIONS" in env:
-        parts = []
-        for token in env["LSAN_OPTIONS"].split(":"):
-            if token.startswith("suppressions="):
-                raw_path = token[len("suppressions="):]
-                p = Path(raw_path)
-                if not p.is_absolute() and (ROOT / p).is_file():
-                    token = f"suppressions={(ROOT / p).resolve()}"
-            parts.append(token)
-        env["LSAN_OPTIONS"] = ":".join(parts)
-    if hide_gpu:
-        env["CUDA_VISIBLE_DEVICES"] = ""
-        print(f"\n==> CUDA_VISIBLE_DEVICES=\"\" {_fmt_cmd(cmd)}", flush=True)
-    else:
-        print(f"\n==> {_fmt_cmd(cmd)}", flush=True)
-
-    proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    lines: list[str] = []
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-        lines.append(line)
-    rc = proc.wait()
-    log = "".join(lines)
-    if rc != 0:
-        print(f"\nPREMERGE GATE FAILED (exit {rc}): {_fmt_cmd(cmd)}", file=sys.stderr, flush=True)
-        raise SystemExit(rc)
-
-    passed = sum(1 for ln in lines if re.search(r"   Passed\s+\d", ln))
-    expected_runs = expected * repeat
-    skipped = re.search(r"\*\*\*Skipped|Not Run|did not run", log)
-    summary_ok = re.search(rf"100% tests passed(, 0 tests failed)? out of {expected}\b", log)
-    if skipped or not summary_ok or passed != expected_runs:
-        print(
-            f"\nPREMERGE GATE FAILED: expected {expected}/{expected} '{label}' tests passed ({expected_runs} runs) "
-            f"with 0 skipped (counted passed={passed}, skipped={bool(skipped)})",
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
+    gate_contract.ctest_zero_skip(
+        build_dir,
+        label,
+        filt=filt,
+        repeat=repeat,
+        hide_gpu=hide_gpu,
+        jobs=jobs,
+        env_extra=env_extra,
+        cwd=ROOT,
+    )
 
 
 def _detect_dead_wiring_base() -> str | None:
@@ -195,7 +132,12 @@ def step_lint(base: str | None = None) -> None:
         style_cmd += ["--check-dead-wiring", dw_base]
     _run(style_cmd)
     _run([py, "scripts/perf_lint.py", "--strict"])
+    _run([py, "scripts/check_test_matrix.py", "--static", "--strict"])
+    _run([py, "scripts/mutation_audit.py", "--lint"])
     self_tests = [
+        "scripts/test_gate_contract.py",
+        "scripts/test_check_test_matrix.py",
+        "scripts/test_mutation_audit.py",
         "scripts/test_perf_lint.py",
         "scripts/test_style_scan.py",
         "scripts/test_new_model.py",
@@ -204,6 +146,7 @@ def step_lint(base: str | None = None) -> None:
         "scripts/test_check_isa_isolation.py",
         "scripts/test_check_dead_kernels.py",
         "scripts/test_check_cuda_sanitizers.py",
+        "scripts/test_check_sdk_install.py",
         "scripts/test_allocation_trace.py",
         "scripts/test_check_nsys_budget.py",
         "scripts/test_check_serve_identity.py",
@@ -365,8 +308,30 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.filter:
         _maybe_check_isa_isolation(build_dir)
-    _ctest_zero_skip(build_dir, "cpu", args.filter, repeat=1, hide_gpu=True, jobs=args.jobs)
+    ledger_dir: Path | None = None
+    cpu_env: dict[str, str] | None = None
+    if not args.filter:
+        ledger_dir = gate_contract.reset_matrix_ledger_dir(build_dir / ".matrix_ledger")
+        cpu_env = {gate_contract.LEDGER_ENV_VAR: str(ledger_dir)}
+    _ctest_zero_skip(
+        build_dir, "cpu", args.filter, repeat=1, hide_gpu=True, jobs=args.jobs, env_extra=cpu_env
+    )
+    if ledger_dir is not None:
+        _run(
+            [
+                sys.executable,
+                "scripts/check_test_matrix.py",
+                "--verify-ledger",
+                "--strict",
+                "--ledger-dir",
+                str(ledger_dir),
+                "--receipt-out",
+                str(build_dir / ".matrix_receipt.json"),
+            ]
+        )
     _ctest_zero_skip(build_dir, "mt", args.filter, repeat=args.repeat, hide_gpu=True, jobs=args.jobs)
+    if not args.filter:
+        _run([sys.executable, "scripts/prove_memory_layout.py", "--allow-missing-cbmc"])
     if args.mode == "cpu":
         print("\nPREMERGE GATE OK (mode=cpu)")
         return 0

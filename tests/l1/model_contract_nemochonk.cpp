@@ -338,7 +338,7 @@ int32_t argmax_of(const std::vector<float>& v) {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     models::nemochonk::register_family();
 
     TempDir tmp_base("seppia_test_nemochonk_contract");

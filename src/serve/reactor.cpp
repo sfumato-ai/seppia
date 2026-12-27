@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "serve/routes.h"
 #include "text/pyjson.h"
 
 #include <algorithm>
@@ -904,7 +905,7 @@ struct AsyncServer::Impl {
         res.close_connection = true;
         res.set_header("X-Request-Id", random_request_id());
         if (status == 503) res.set_header("Retry-After", "1");
-        if (req_path == "/v1/messages" || req_path == "/v1/messages/count_tokens") {
+        if (route_protocol_for_path(req_path) == ApiProtocol::anthropic_messages) {
             const char* kind = status == 413   ? "request_too_large"
                                : status == 503 ? "overloaded_error"
                                                : "invalid_request_error";
@@ -1090,11 +1091,18 @@ struct AsyncServer::Impl {
         std::string req_path = req.path;
         std::weak_ptr<AsyncResponseHandle::Inbox> weak_inbox = shard.inbox;
         AsyncResponseHandle handle(shard.inbox, cid, c.closed_flag);
+        const std::size_t req_body_bytes = req.body.size();
         const bool submitted =
             parse_pool &&
             parse_pool->submit([this, req = std::move(req), handle = std::move(handle),
                                 weak_inbox = std::move(weak_inbox), cid,
-                                req_path = std::move(req_path)]() mutable {
+                                req_path = std::move(req_path), req_body_bytes]() mutable {
+                struct LargeReqTrimGuard {
+                    bool should_trim = false;
+                    ~LargeReqTrimGuard() noexcept {
+                        if (should_trim) os::trim_heap();
+                    }
+                } trim_guard{req_body_bytes >= (std::size_t{64} << 10)};
                 if (handle.is_closed()) return;
                 auto send_fallback = [&](std::string msg) noexcept {
                     if (handle.is_closed()) return;
@@ -1112,7 +1120,8 @@ struct AsyncServer::Impl {
                     }
                 };
                 try {
-                    async_handler(std::move(req), handle);
+                    HttpRequest local_req = std::move(req);
+                    async_handler(std::move(local_req), handle);
                 } catch (const std::exception& e) {
                     log::error(std::string("async_server handler error: ") + e.what());
                     send_fallback(log::is_zdr() ? std::string("internal error")

@@ -446,6 +446,6 @@ int main(int argc, char** argv) {
             return EXIT_FAILURE;
         }
     }
-    if (seppia::test::skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!seppia::test::require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("core_load_plan_gpu", [&] { run_gpu_suite(fast_mode); });
 }

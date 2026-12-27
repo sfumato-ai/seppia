@@ -4,7 +4,7 @@
 #include "core/checkpoint.h"
 #include "core/convert.h"
 #include "core/cuda_check.h"
-#include "core/parse.h"
+#include "core/json.h"
 #include "core/perf.h"
 #include "kernels/attn/mla.h"
 #include "kernels/blas/blas.h"

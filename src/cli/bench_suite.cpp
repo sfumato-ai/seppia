@@ -1,7 +1,7 @@
 #include "cli/bench_suite.h"
 
 #include "core/os.h"
-#include "core/parse.h"
+#include "core/json.h"
 
 #include <algorithm>
 #include <cctype>
@@ -219,7 +219,7 @@ void read_jsonl(const std::filesystem::path& path, Fn&& on_row) {
     if (!in) throw std::runtime_error("cannot open benchmark file: " + path.string());
     for (std::string line; std::getline(in, line);) {
         if (parse::trim_ascii(line).empty()) continue;
-        on_row(JsonT::parse(line));
+        on_row(parse::json_checked<JsonT>(line));
     }
 }
 

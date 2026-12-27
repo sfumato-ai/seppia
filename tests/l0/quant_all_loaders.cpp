@@ -9,7 +9,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
 #include "l0_q8.h"
-#include "l0_quant_helpers.h"
+#include "l0_harness.h"
 #include "models/common/nvfp4_reorder.h"
 #include "models/common/stage.h"
 #include "nn/linear.h"
@@ -368,7 +368,8 @@ void test_moe_all_quant_formats(const GpuContext& gpu, Rng& rng) {
 
         const kmoe::WorkspaceBytes wb = moe.workspace_bytes(k_m, k_m);
         DeviceArray<uint8_t> d_ws(std::max<std::size_t>(wb.scratch_bytes, 256u));
-        DeviceArray<uint32_t> d_cnt(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64u));
+        auto d_cnt = DeviceArray<uint32_t>::zeroed(
+            std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64u));
         DeviceArray<float> d_out(sz(k_m, k_h));
 
         kmoe::Workspace ws{d_ws.get(), d_ws.bytes(), d_cnt.get(), d_cnt.bytes()};
@@ -726,7 +727,8 @@ void test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(const GpuContext& gpu
 
     const kmoe::WorkspaceBytes wb = moe.workspace_bytes(k_m, k_m);
     DeviceArray<uint8_t> d_ws(std::max<std::size_t>(wb.scratch_bytes, 256u));
-    DeviceArray<uint32_t> d_cnt(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64u));
+    auto d_cnt = DeviceArray<uint32_t>::zeroed(
+        std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64u));
     DeviceArray<float> d_out(sz(k_m, k_h));
     kmoe::Workspace ws{d_ws.get(), d_ws.bytes(), d_cnt.get(), d_cnt.bytes()};
 
@@ -791,7 +793,7 @@ void test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(const GpuContext& gpu
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("quant_all_loaders", [] {
         GpuContext gpu;
         TestQ8Workspace q8_ws(gpu.stream.get());

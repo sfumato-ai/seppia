@@ -2,7 +2,7 @@
 #include "core/perf.h"
 #include "kernels/attn/attn.h"
 #include "kernels/attn/gqa_qsa.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "models/inkling2/arch.h"
 #include "seppia/kv.h"
 
@@ -431,7 +431,7 @@ bool run_decode_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int p0, in
 
     const attn::WorkspaceBytes wb = attn::workspace_bytes(ctx.facts, ctx.paths, m, cap, fmt);
     DeviceArray<uint8_t> d_ws(wb.scratch_bytes);
-    DeviceArray<uint32_t> d_cnt(wb.counter_bytes / sizeof(uint32_t));
+    auto d_cnt = DeviceArray<uint32_t>::zeroed(wb.counter_bytes / sizeof(uint32_t));
 
     attn::Decode dec{};
     dec.proj = d_proj.get();
@@ -2295,7 +2295,7 @@ bool test_seal_dc_channel_rank2_outlier_and_fp16_clamp(GpuContext& ctx, Rng& rng
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     bool fast = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast = true;

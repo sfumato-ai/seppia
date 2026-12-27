@@ -4,8 +4,11 @@
 #include "seppia/types.h"
 #include "text/grammar.h"
 
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -30,6 +33,57 @@ class ArgParser {
   public:
     using Target = std::variant<bool*, std::string*, std::vector<std::string>*, int*, double*>;
     using Accepts = std::function<bool(std::string_view)>;
+
+    enum class ValueKind : uint8_t {
+        flag = 0,
+        string,
+        string_list,
+        integer,
+        floating,
+    };
+
+    struct Option {
+        std::string name;
+        std::string metavar;
+        std::string help;
+        Target target;
+        std::vector<std::string> choices;
+        bool required = false;
+        bool given = false;
+        bool advanced = false;
+        std::optional<std::string> bare;
+        Accepts accepts;
+        Accepts positional_accepts;
+
+        ValueKind value_kind() const noexcept {
+            if (std::holds_alternative<bool*>(target)) return ValueKind::flag;
+            if (std::holds_alternative<std::string*>(target)) return ValueKind::string;
+            if (std::holds_alternative<std::vector<std::string>*>(target)) {
+                return ValueKind::string_list;
+            }
+            if (std::holds_alternative<int*>(target)) return ValueKind::integer;
+            return ValueKind::floating;
+        }
+        bool is_toggle() const noexcept { return bare.has_value(); }
+    };
+
+    struct Alias {
+        std::string name;
+        std::string canonical;
+        std::optional<std::string> value;
+    };
+
+    struct Positional {
+        std::string metavar;
+        std::string help;
+        std::string* out = nullptr;
+        bool required = false;
+        bool given = false;
+    };
+
+    struct ExclusiveGroup {
+        std::vector<std::string> names;
+    };
 
     ArgParser(std::string prog, std::string description);
 
@@ -77,64 +131,42 @@ class ArgParser {
     std::string help(bool all = false) const;
     std::string suggest(std::string_view token) const;
 
+    std::string_view prog() const noexcept { return prog_; }
+    std::string_view description() const noexcept { return description_; }
+    std::span<const Option> options() const noexcept { return args_; }
+    std::span<const Alias> aliases() const noexcept { return aliases_; }
+    std::span<const Positional> positionals() const noexcept { return positionals_; }
+    std::span<const ExclusiveGroup> exclusive_groups() const noexcept { return groups_; }
+    std::span<const std::string> positional_exclusives() const noexcept {
+        return positional_exclusive_;
+    }
+
   private:
-    struct Arg {
-        std::string name;
-        std::string metavar;
-        std::string help;
-        Target target;
-        std::vector<std::string> choices;
-        bool required = false;
-        bool given = false;
-        bool advanced = false;
-        std::optional<std::string> bare;
-        Accepts accepts;
-        Accepts positional_accepts;
-    };
-
-    struct Alias {
-        std::string name;
-        std::string canonical;
-        std::optional<std::string> value;
-    };
-
-    struct Positional {
-        std::string metavar;
-        std::string help;
-        std::string* out = nullptr;
-        bool required = false;
-        bool given = false;
-    };
-
-    struct Group {
-        std::vector<std::string> names;
-    };
-
     struct ResolvedOption {
-        Arg* arg = nullptr;
+        Option* arg = nullptr;
         std::optional<std::string> forced;
         bool aliased = false;
     };
 
-    static bool is_flag(const Arg& arg) noexcept { return std::holds_alternative<bool*>(arg.target); }
+    static bool is_flag(const Option& arg) noexcept { return arg.value_kind() == ValueKind::flag; }
     void add_option(std::string name, std::string metavar, std::string help, Target target,
                     std::vector<std::string> choices, bool required);
-    const Arg* lookup(std::string_view name) const noexcept;
-    Arg* find(std::string_view name) noexcept;
-    const Arg* find(std::string_view name) const noexcept;
+    const Option* lookup(std::string_view name) const noexcept;
+    Option* find(std::string_view name) noexcept;
+    const Option* find(std::string_view name) const noexcept;
     const Alias* find_alias(std::string_view name) const noexcept;
     ResolvedOption resolve_option(std::string_view token) noexcept;
-    void store(Arg& arg, const std::string& value);
-    void check_groups(const Arg& arg) const;
+    void store(Option& arg, const std::string& value);
+    void check_groups(const Option& arg) const;
     void finish(const std::vector<std::string>& unrecognized) const;
 
     std::string prog_;
     std::string description_;
     std::vector<Positional> positionals_;
-    std::vector<Arg> args_;
+    std::vector<Option> args_;
     std::vector<Alias> aliases_;
     std::vector<std::pair<std::size_t, std::string>> sections_;
-    std::vector<Group> groups_;
+    std::vector<ExclusiveGroup> groups_;
     std::vector<std::string> positional_exclusive_;
 };
 
@@ -214,7 +246,7 @@ struct ServeFlags {
     std::string model_cache;
     std::string log_level = "INFO";
     std::string structured_outputs_opt = "on";
-    std::string thinking_loop_guard_opt = "on";
+    std::string thinking_loop_guard_opt = "off";
     std::string default_effort;
     std::string thinking_close_note{text::k_default_thinking_close_note};
     std::string thinking_loop_note{text::k_default_thinking_loop_note};
@@ -310,6 +342,60 @@ struct DoctorFlags {
     bool json_out = false;
 };
 
+struct PplFlags {
+    EngineFlags engine;
+    std::string corpus_path;
+    std::string out_path;
+    std::string domains_filter;
+    int window = 0;
+    int stride = 0;
+    int max_tokens = 0;
+    int prefill_eval_stride = 0;
+    int prefill_tail_tokens = 0;
+    bool add_bos = false;
+    bool allow_special = false;
+};
+
+struct SuffixBuildFlags {
+    std::string model;
+    std::string out_path;
+    std::vector<std::string> inputs;
+    std::vector<std::string> sources;
+    std::string since = "90d";
+    std::string max_tokens = "16M";
+    bool no_tools = false;
+    bool thinking = false;
+    bool stats = false;
+};
+
+struct PlanFlags {
+    EngineFlags engine;
+    bool as_json = false;
+};
+
+enum class CommandId : uint8_t {
+    serve = 0,
+    bench,
+    ppl,
+    validate,
+    warmup,
+    suffix_build,
+    doctor,
+    plan,
+};
+
+inline constexpr std::size_t k_command_count = static_cast<std::size_t>(CommandId::plan) + 1;
+
+struct CommandSchema {
+    using FlagsStorage = std::variant<ServeFlags, BenchFlags, PplFlags, ValidateFlags,
+                                      WarmupFlags, SuffixBuildFlags, DoctorFlags, PlanFlags>;
+    CommandId id = CommandId::serve;
+    std::string_view name;
+    std::string_view description;
+    std::unique_ptr<FlagsStorage> storage;
+    ArgParser parser;
+};
+
 bool is_toggle_token(std::string_view value);
 bool parse_toggle_bool(std::string_view key, std::string_view value);
 std::size_t parse_model_cache_bytes(std::string_view spec);
@@ -344,5 +430,15 @@ void check_flags(const ArgParser& ap, const WarmupFlags& flags, const Options& o
 
 void add_flags(ArgParser& ap, DoctorFlags& flags);
 void check_flags(const DoctorFlags& flags);
+
+void add_flags(ArgParser& ap, PplFlags& flags);
+void check_flags(const PplFlags& flags, const Options& opt, bool gpu_plan);
+
+void add_flags(ArgParser& ap, SuffixBuildFlags& flags);
+void check_flags(const SuffixBuildFlags& flags);
+
+void add_flags(ArgParser& ap, PlanFlags& flags);
+
+std::vector<CommandSchema> all_command_schemas();
 
 }

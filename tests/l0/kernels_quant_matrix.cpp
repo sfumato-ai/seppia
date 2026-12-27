@@ -1,5 +1,5 @@
 #include "l0_q8.h"
-#include "l0_quant_helpers.h"
+#include "l0_harness.h"
 
 #include "core/arena.h"
 #include "core/perf.h"
@@ -427,11 +427,10 @@ void test_block_gemm_120a_nvfp4(const gpu::Facts& facts, const gpu::Paths& paths
         facts.has_block_scaled_mma && paths.dense_mma == gpu::DenseMmaPath::block_scaled_120a;
     const Case k_cases[] = {
         {4, 16, 128, false},
-        {9, 16, 128, has_120a_mma},
-        {15, 20, 256, has_120a_mma},
-        {16, 128, 384, has_120a_mma},
-        {17, 256, 256, has_120a_mma},
-        {32, 128, 512, has_120a_mma},
+        {9, 16, 128, false},
+        {16, 128, 384, false},
+        {32, 128, 512, false},
+        {33, 64, 256, has_120a_mma},
         {48, 64, 256, has_120a_mma},
         {56, 48, 256, has_120a_mma},
         {57, 48, 256, has_120a_mma},
@@ -460,7 +459,7 @@ void test_block_gemm_120a_nvfp4(const gpu::Facts& facts, const gpu::Paths& paths
         SEPPIA_TEST_CHECK(
             check_rel_l2(("nvfp4_bg120a_m" + std::to_string(tc.m)).c_str(), got, ref, 0.15));
 
-        if (tc.m == 16 || tc.m == 56 || tc.m == 64 || tc.m == 15) {
+        if (tc.m == 33 || tc.m == 56 || tc.m == 64 || tc.m == 128) {
             constexpr float k_exact_e2m1[8] = {-2.0f, -1.0f, -0.5f, 0.0f, 0.5f, 1.0f, 2.0f, 0.0f};
             std::vector<float> xe_f(sz(tc.m, tc.k));
             for (std::size_t i = 0; i < xe_f.size(); ++i) {
@@ -513,18 +512,43 @@ void test_block_gemm_120a_nvfp4(const gpu::Facts& facts, const gpu::Paths& paths
 
     const MxDenseHolder mh = make_mx_dense(rng, 32, 256, F::nvfp4);
     const weights::Dense w = mh.desc();
-    const bool zero_supported = kernels::dense::supports_block_gemm_120a(w, 16, facts, paths);
+    const bool zero_supported = kernels::dense::supports_block_gemm_120a(w, 48, facts, paths);
     SEPPIA_TEST_EQ(zero_supported, has_120a_mma);
     if (has_120a_mma) {
-        DeviceArray<uint16_t> x_zero(std::vector<uint16_t>(sz(16, 256), 0u));
-        DeviceArray<uint16_t> y_dev(sz(16, 32));
-        const std::size_t ws_bytes = kernels::dense::block_gemm_120a_scratch_bytes(w, 16);
+        DeviceArray<uint16_t> x_zero(std::vector<uint16_t>(sz(48, 256), 0u));
+        DeviceArray<uint16_t> y_dev(sz(48, 32));
+        const std::size_t ws_bytes = kernels::dense::block_gemm_120a_scratch_bytes(w, 48);
         cuda::Arena ws(ws_bytes);
-        kernels::dense::block_gemm_120a(x_zero.get(), 16, w, y_dev.get(), ws.at(0), ws_bytes,
+        kernels::dense::block_gemm_120a(x_zero.get(), 48, w, y_dev.get(), ws.at(0), ws_bytes,
                                         facts, paths, stream);
         cuda::sync_download(stream);
-        for (float v : from_bf16(download_vec<uint16_t>(y_dev.get(), sz(16, 32)))) {
+        for (float v : from_bf16(download_vec<uint16_t>(y_dev.get(), sz(48, 32)))) {
             SEPPIA_TEST_EQ(v, 0.0f);
+        }
+
+        const MxDenseHolder inv_mh = make_mx_dense(rng, 256, 256, F::nvfp4);
+        const weights::Dense inv_w = inv_mh.desc();
+        constexpr int k_big_m = 197;
+        const auto x_big_f = randn_bf16(rng, sz(k_big_m, 256), 0.5);
+        DeviceArray<uint16_t> x_big_dev(to_bf16(x_big_f));
+        DeviceArray<uint16_t> y_big_dev(sz(k_big_m, 256));
+        const std::size_t big_ws_b = kernels::dense::block_gemm_120a_scratch_bytes(inv_w, k_big_m);
+        cuda::Arena big_ws(big_ws_b);
+        kernels::dense::block_gemm_120a(x_big_dev.get(), k_big_m, inv_w, y_big_dev.get(),
+                                        big_ws.at(0), big_ws_b, facts, paths, stream);
+        cuda::sync_download(stream);
+        const auto y_big_bits = download_vec<uint16_t>(y_big_dev.get(), sz(k_big_m, 256));
+        for (int sm : {40, 45, 64}) {
+            DeviceArray<uint16_t> y_sm_dev(sz(sm, 256));
+            const std::size_t sm_ws_b = kernels::dense::block_gemm_120a_scratch_bytes(inv_w, sm);
+            cuda::Arena sm_ws(sm_ws_b);
+            kernels::dense::block_gemm_120a(x_big_dev.get(), sm, inv_w, y_sm_dev.get(),
+                                            sm_ws.at(0), sm_ws_b, facts, paths, stream);
+            cuda::sync_download(stream);
+            const auto y_sm_bits = download_vec<uint16_t>(y_sm_dev.get(), sz(sm, 256));
+            for (std::size_t idx = 0; idx < y_sm_bits.size(); ++idx) {
+                SEPPIA_TEST_EQ(y_sm_bits[idx], y_big_bits[idx]);
+            }
         }
     }
 }
@@ -1215,7 +1239,7 @@ void test_blas_nvfp4_gemm_and_linear_lt(Rng& rng, const gpu::Facts& facts, const
     if (!expect_quant_lt) return;
 
     constexpr float k_act_scale = 2.0f;
-    for (int m : {64, 65, 131}) {
+    for (int m : {40, 45, 64, 65, 131}) {
         const int n = 128;
         const int k = 256;
         const MxDenseHolder mh = make_mx_dense(rng, n, k, F::nvfp4);
@@ -1537,7 +1561,7 @@ void test_v26_flashinfer_8corner_adversarial_activations(const gpu::Facts& facts
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     bool fast = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--fast") == 0) fast = true;

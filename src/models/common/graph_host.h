@@ -105,10 +105,12 @@ struct BasicGraphCache {
         std::erase_if(entries, pred);
     }
 
-    void bind_experts(bool direct, Stream stream) {
-        if (direct_experts == direct) return;
-        direct_experts = direct;
-        trim_where([direct](const Entry& entry) { return entry.direct_experts != direct; }, stream);
+    void bind_experts(bool direct, Stream stream, bool trim_inactive = false) {
+        if (direct_experts != direct) direct_experts = direct;
+        if (trim_inactive) {
+            trim_where([direct](const Entry& entry) { return entry.direct_experts != direct; },
+                       stream);
+        }
     }
 
     void clear(Stream stream) noexcept {
@@ -191,6 +193,9 @@ GraphCaptureResult prepare_graph(
         next.graph.capture(stream, std::forward<RunFn>(run_capture));
         if constexpr (!std::is_same_v<MakePayload, std::nullptr_t>) next.payload = make_payload();
         next.graph.instantiate(stream);
+        if constexpr (mode == GraphUse::replay) {
+            if (!cache.preparing) perf::state().record_live_graph_inst();
+        }
         next.graph.launch(stream);
     } catch (const admission::Exhausted& error) {
         if constexpr (mode != GraphUse::replay) {

@@ -1,5 +1,5 @@
 #include "l0_q8.h"
-#include "l0_quant_helpers.h"
+#include "l0_harness.h"
 
 #include "core/graph.h"
 #include "core/safetensors.h"
@@ -49,7 +49,8 @@ struct PrunedHarness {
         : idx_buf(head::pruned::index_bytes(rows_, cols_).total_bytes),
           ws_buf(head::pruned::workspace_bytes(max_m, rows_, cols_)),
           hws_scratch(with_head ? head::workspace_bytes(max_m).scratch_bytes : 0),
-          hws_cnt(with_head ? head::workspace_bytes(max_m).counter_bytes / sizeof(uint32_t) : 0),
+          hws_cnt(DeviceArray<uint32_t>::zeroed(
+              with_head ? head::workspace_bytes(max_m).counter_bytes / sizeof(uint32_t) : 0)),
           ref_logits(with_head ? sz(max_m, rows_) : 0),
           ref_out(with_head ? max_m : 0),
           got_out(max_m),
@@ -2029,7 +2030,7 @@ void test_pruned_chunked_rows_16_and_32(const GpuContext& ctx) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     bool bench_only = false;
     bool fast = false;
     for (int i = 1; i < argc; ++i) {

@@ -157,14 +157,18 @@ qsa_append_blocks_kernel(const uint16_t* __restrict__ k_raw,
                          double neg_2_log2_theta_over_d, int compress_ratio, int tokens,
                          int64_t pos0_val, const int64_t* __restrict__ pos_dev,
                          const int32_t* __restrict__ block_table, int max_pages,
-                         float* __restrict__ k_raw_tail, uint8_t* __restrict__ k_pool_fp8) {
+                         float* __restrict__ k_raw_tail, uint8_t* __restrict__ k_pool_fp8,
+                         const TreeSpec* __restrict__ tree_spec) {
     __shared__ float s_vec[k_append_nw][k_qsa_head_dim];
 
+    if (tree_spec != nullptr && !is_linear_tree_spec(tree_spec)) return;
+    const int eff_tokens =
+        (tree_spec != nullptr && tree_spec->num_nodes < tokens) ? tree_spec->num_nodes : tokens;
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
     const int64_t b_start = p0 / compress_ratio;
-    const int64_t b_end = (p0 + tokens) / compress_ratio;
+    const int64_t b_end = (p0 + eff_tokens) / compress_ratio;
     const int64_t b = b_start + static_cast<int64_t>(blockIdx.x) * k_append_nw + warp;
     if (b < b_end) {
         qsa_append_one_block(k_raw, k_norm_weight, k_norm_bias, norm_eps, rotary_dim,
@@ -173,7 +177,7 @@ qsa_append_blocks_kernel(const uint16_t* __restrict__ k_raw,
     }
     if constexpr (SaveTail) {
         __syncthreads();
-        if (warp == 0) qsa_save_tail_warp(k_raw, compress_ratio, tokens, p0, k_raw_tail, lane);
+        if (warp == 0) qsa_save_tail_warp(k_raw, compress_ratio, eff_tokens, p0, k_raw_tail, lane);
     }
 }
 
@@ -521,7 +525,7 @@ void qsa_index_append(const QsaIndexAppend& args, Stream stream) {
             static_cast<const uint16_t*>(args.k_raw), args.k_norm_weight, args.k_norm_bias,
             args.norm_eps, args.rotary_dim, neg_2_log2_theta_over_d, args.compress_ratio,
             args.tokens, args.pos0, args.pos_dev, args.block_table, args.max_pages, args.k_raw_tail,
-            args.k_pool_fp8);
+            args.k_pool_fp8, args.tree_spec);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -532,7 +536,7 @@ void qsa_index_append(const QsaIndexAppend& args, Stream stream) {
             static_cast<const uint16_t*>(args.k_raw), args.k_norm_weight, args.k_norm_bias,
             args.norm_eps, args.rotary_dim, neg_2_log2_theta_over_d, args.compress_ratio,
             args.tokens, args.pos0, args.pos_dev, args.block_table, args.max_pages, args.k_raw_tail,
-            args.k_pool_fp8);
+            args.k_pool_fp8, args.tree_spec);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -640,7 +644,7 @@ void gqa_pack_and_index_append(const GqaPackKv& pack, const QsaIndexAppend& appe
         append.rotary_dim >= 0 && append.rotary_dim <= append.head_dim &&
         (append.rotary_dim % 2) == 0 && (append.rotary_dim == 0 || append.rope_theta > 1.0f) &&
         pack.k != nullptr && pack.v != nullptr && append.k_raw != nullptr &&
-        append.k_pool_fp8 != nullptr && tail_ok && pack.tokens <= 16;
+        append.k_pool_fp8 != nullptr && append.tree_spec == nullptr && tail_ok && pack.tokens <= 16;
     if (!can_fuse) {
         gqa_pack_kv(pack, stream);
         qsa_index_append(append, stream);

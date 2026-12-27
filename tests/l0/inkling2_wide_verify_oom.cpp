@@ -2,7 +2,7 @@
 #include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/perf.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "models/inkling2/internal.h"
 #include "test_support.h"
 

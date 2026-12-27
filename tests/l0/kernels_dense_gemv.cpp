@@ -1,5 +1,5 @@
 #include "l0_q8.h"
-#include "l0_quant_helpers.h"
+#include "l0_harness.h"
 
 #include "core/arena.h"
 #include "core/convert.h"
@@ -2275,18 +2275,21 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
         nvfp4_w.format = F::nvfp4;
         nvfp4_w.rows = 512;
         nvfp4_w.cols = 2048;
-        for (int m : {1, 2, 4, 8}) {
+        for (int m : {1, 2, 4, 8, 9, 16, 32}) {
             SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(nvfp4_w, m, sm120_facts, sm120_paths));
             SEPPIA_TEST_CHECK(dense::supports_mx_mma(nvfp4_w, m, sm120_facts, sm120_paths));
         }
-        for (int m : {9, 16, 32}) {
+        for (int m : {33, 48, 64, 128}) {
             SEPPIA_TEST_CHECK(dense::supports_block_gemm_120a(nvfp4_w, m, sm120_facts, sm120_paths));
         }
         weights::Dense nvfp4_head = nvfp4_w;
         nvfp4_head.rows = 248320;
-        SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(nvfp4_head, 1, sm120_facts, sm120_paths));
-        SEPPIA_TEST_CHECK(dense::supports_mx_mma(nvfp4_head, 1, sm120_facts, sm120_paths));
-        for (int m : {2, 4, 8, 16, 32}) {
+        for (int m : {1, 2, 4, 8, 16, 32}) {
+            SEPPIA_TEST_CHECK(
+                !dense::supports_block_gemm_120a(nvfp4_head, m, sm120_facts, sm120_paths));
+            SEPPIA_TEST_CHECK(dense::supports_mx_mma(nvfp4_head, m, sm120_facts, sm120_paths));
+        }
+        for (int m : {33, 64, 128}) {
             SEPPIA_TEST_CHECK(
                 dense::supports_block_gemm_120a(nvfp4_head, m, sm120_facts, sm120_paths));
         }
@@ -2294,10 +2297,13 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
         gb10_facts.sms = 48;
         weights::Dense nvfp4_med = nvfp4_w;
         nvfp4_med.rows = 8192;
-        SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(nvfp4_med, 1, gb10_facts, sm120_paths));
-        for (int m : {2, 4, 8}) {
-            SEPPIA_TEST_CHECK(dense::supports_block_gemm_120a(nvfp4_med, m, gb10_facts, sm120_paths));
+        for (int m : {1, 2, 4, 8, 32}) {
+            SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(nvfp4_med, m, gb10_facts, sm120_paths));
             SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(nvfp4_med, m, sm120_facts, sm120_paths));
+        }
+        for (int m : {33, 64}) {
+            SEPPIA_TEST_CHECK(dense::supports_block_gemm_120a(nvfp4_med, m, gb10_facts, sm120_paths));
+            SEPPIA_TEST_CHECK(dense::supports_block_gemm_120a(nvfp4_med, m, sm120_facts, sm120_paths));
         }
 #endif
     }
@@ -3599,6 +3605,40 @@ bool test_s8tc_tiled_and_runtime_k_gemv(const GpuContext& ctx, Rng& rng) {
         }
     }
 
+    {
+        constexpr int k_rows = 256;
+        constexpr int k_cols = 2048;
+        const DenseMat w_bf16 = make_dense(rng, k_rows, k_cols, F::bf16, 0.04);
+        const DenseMat w_int8 = make_dense(rng, k_rows, k_cols, F::int8, 0.04);
+        const std::vector<float> x_128 = randn_bf16(rng, sz(128, k_cols), 0.7);
+        DeviceArray<uint16_t> dx(to_bf16(x_128));
+        for (int m : {33, 48, 64, 96, 128}) {
+            SEPPIA_TEST_CHECK(dense::supports_native_wide_gemv(w_bf16.desc(), m));
+            SEPPIA_TEST_CHECK(!dense::supports_native_wide_gemv(w_int8.desc(), m));
+            SEPPIA_TEST_EQ(
+                nn::pick_linear_path(w_bf16.desc(), m, ctx.facts, ctx.paths, true, nullptr, true),
+                nn::LinearPath::native_wide);
+            std::vector<double> rnd;
+            const std::vector<double> ref = matvec_ref(w_bf16, x_128, m, &rnd);
+            DeviceArray<uint16_t> ob(sz(m, k_rows));
+            ob.poison_nan(s);
+            dense::gemv_bf16_wide(dx.get(), m, k_cols, w_bf16.desc(), ob.get(), ctx.facts,
+                                  ctx.paths, s);
+            ctx.sync();
+            const std::vector<float> got = bf16_download(ob);
+            const double l2_rnd = rel_l2(got, rnd);
+            const double l2_ref = rel_l2(got, ref);
+            if (!std::isfinite(l2_rnd) || l2_rnd > 1e-3 || !std::isfinite(l2_ref) ||
+                l2_ref > 5e-3) {
+                std::fprintf(stderr, "FAIL bf16_wide_chunked M=%d: l2_rnd=%.6f l2_ref=%.6f\n", m,
+                             l2_rnd, l2_ref);
+                ok = false;
+            }
+        }
+        SEPPIA_TEST_CHECK(!dense::supports_native_wide_gemv(w_bf16.desc(), 129));
+        std::printf("PASS bf16_wide_chunked M={33,48,64,96,128}\n");
+    }
+
     std::printf("%s test_s8tc_tiled_and_runtime_k_gemv\n", ok ? "PASS" : "FAIL");
     return ok;
 }
@@ -3690,7 +3730,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--fast") == 0) fast_mode = true;
     }
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_dense_gemv", [fast_mode] {
         using F = weights::DenseFormat;
         GpuContext ctx;

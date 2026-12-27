@@ -3,7 +3,7 @@
 #include "core/memory.h"
 #include "core/os.h"
 #include "core/vmm.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "models/common/elastic_vmm.h"
 #include "test_support.h"
 
@@ -91,7 +91,7 @@ void test_poison_kv_fills_newly_mapped_pages_with_0xff(const GpuContext& ctx) {
 
 int main() {
     seppia::os::set_env("SEPPIA_DEBUG_POISON_KV", "1");
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("vmm_elastic_poison_kv", [] {
         GpuContext ctx;
         test_poison_kv_fills_newly_mapped_pages_with_0xff(ctx);

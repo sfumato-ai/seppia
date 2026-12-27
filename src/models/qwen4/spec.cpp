@@ -27,6 +27,20 @@ BitmaskBuf bitmask_buf(const State& st) noexcept {
     return {st.host_bitmask_pinned, st.dev_bitmask, st.bitmask_words, st.bitmask_stride_words};
 }
 
+bool has_live_offloaded_experts(const Weights& weights) noexcept {
+    if (weights.spill_moe != nullptr) {
+        const SpillStats st = weights.spill_moe->stats();
+        return weights.spill_moe->lent_bytes() > 0 || st.off_gpu_expert_bytes > 0;
+    }
+    if (weights.moe_cache.is_degraded()) return true;
+    for (const kernels::moe::cache::Table* table : weights.moe_cache.tables) {
+        if (table != nullptr && table->experts > 0 && table->live_slots < table->experts) {
+            return true;
+        }
+    }
+    return weights.moe_host_layers > static_cast<int>(weights.moe_cache.tables.size());
+}
+
 int32_t sample_token_host(State& st, int vocab_size, Stream stream, const nn::Sampler& sampler,
                           kernels::head::SamplerRng& rng, const kernels::head::Workspace& hws,
                           const float* logits_dev, const LogitModifier& modifier,
@@ -346,10 +360,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
     sync_pending_draft_prompt();
     flush_pending_gdn_if_needed(stream_.get());
     set_l2_window_suspended(false);
-    if (!solo_draft_policy_.is_configured()) {
-        const bool has_offloaded =
-            cfg_.memory_plan.has_spilled_experts || weights_->moe_cache.is_degraded() ||
-            (weights_->spill_moe != nullptr && weights_->spill_moe->lent_bytes() > 0);
+    const bool has_offloaded = has_live_offloaded_experts(*weights_);
+    if (!solo_draft_policy_.is_configured() ||
+        solo_draft_policy_.has_offloaded_experts() != has_offloaded) {
         solo_draft_policy_.configure(has_offloaded);
     }
     state_->cur_pos = start_pos;
@@ -456,7 +469,19 @@ SpecStats Qwen4Runtime::run_spec_decode(
         });
         tree_mode_enabled = want;
     };
-    sync_tree_mode(supports_tree_verify && !(constraint != nullptr && constraint->is_active()));
+    const int qsa_ratio =
+        model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
+    auto allow_branching_tree_at = [&](int next_pos) noexcept {
+        if (!supports_tree_verify || (constraint != nullptr && constraint->is_active())) {
+            return false;
+        }
+        if (qsa_ratio > 1 && wants_sparse_qsa(next_pos + k_max_decode_m)) {
+            const int rem_qsa = qsa_ratio - (next_pos % qsa_ratio);
+            if (rem_qsa <= k_max_decode_m) return false;
+        }
+        return true;
+    };
+    sync_tree_mode(allow_branching_tree_at(pos));
 
     drafter.set_sampling(sampler.params.top_k, sampler.params.top_p);
     bool tree_meta_queued = false;
@@ -706,7 +731,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 break;
             }
             anchor = post_tok;
-            sync_tree_mode(supports_tree_verify && !constraint->is_active());
+            sync_tree_mode(allow_branching_tree_at(pos));
             fence_pending_tree_spec_shadow();
             prop = drafter.propose(anchor, pos, sampler.params.temperature, next_draft_seed(),
                                    stream_.get());
@@ -1093,8 +1118,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     break;
                 }
                 anchor = single_tok;
-                sync_tree_mode(supports_tree_verify &&
-                               !(constraint != nullptr && constraint->is_active()));
+                sync_tree_mode(allow_branching_tree_at(round_pos + 1));
                 fence_pending_tree_spec_shadow();
                 prop = drafter.advance(verified, nullptr, taps_dev, round_pos + 1,
                                        sampler.params.temperature, next_draft_seed(),
@@ -1113,7 +1137,12 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
 
             const int m = k_draft + 1;
-            const uint8_t bucket_rows = pick_solo_verify_rows(m, effective_vram_bytes());
+            const int tree_linear_bucket = (m <= k_evict_tree_m) ? k_evict_tree_m : k_max_decode_m;
+            const uint8_t bucket_rows =
+                (drafter.supports_tree_mode() && !is_wide && !is_cascade && m <= k_max_decode_m &&
+                 tree_linear_bucket <= rem_ctx)
+                    ? static_cast<uint8_t>(tree_linear_bucket)
+                    : pick_solo_verify_rows(m, effective_vram_bytes());
             const int exec_rows = static_cast<int>(bucket_rows);
             ensure_kv_capacity(round_pos + exec_rows);
 
@@ -1413,8 +1442,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
             stream_.get());
         anchor = committed[static_cast<std::size_t>(round_len - 1)];
-        sync_tree_mode(supports_tree_verify &&
-                       !(constraint != nullptr && constraint->is_active()));
+        sync_tree_mode(allow_branching_tree_at(pos));
         if (tree_ctx_preproj && taps_dev != nullptr) {
             drafter.note_context_preprojected(
                 taps_dev, tree_m,
