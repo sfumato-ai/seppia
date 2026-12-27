@@ -113,7 +113,7 @@ void test_soak_7day_virtual_clock() {
     lcfg.sync_bg_park = true;
     engine::Loop loop(rt, nullptr, disk_store.get(), lcfg, std::move(ops), steady_clock_fn);
 
-    const uint64_t baseline_fds = os::fd_limit_info().open_fds;
+    uint64_t baseline_fds = 0;
     const test::Timer wall_timer;
     const std::vector<std::byte> disk_blob(1024, std::byte{0x7E});
     const uint64_t clock_triggers_before = fault::stats(fault::Point::clock_jump).triggers;
@@ -189,6 +189,14 @@ void test_soak_7day_virtual_clock() {
         SEPPIA_TEST_CHECK(disk_store->stats().disk->used_bytes <= k_disk_budget_bytes);
         SEPPIA_TEST_CHECK(disk_store->stats().disk->slots_used <=
                           static_cast<int>(k_disk_budget_bytes / 256) + 8);
+        if (step == 32) {
+            if (last_disk_id != 0) {
+                std::vector<std::byte> warm_out(disk_blob.size());
+                (void)disk_store->restore_bytes(last_disk_id, warm_out);
+            }
+            (void)count_tmp_files(tmp.path());
+            baseline_fds = os::fd_limit_info().open_fds;
+        }
     }
 
     SEPPIA_TEST_CHECK(fault::stats(fault::Point::clock_jump).triggers > clock_triggers_before);

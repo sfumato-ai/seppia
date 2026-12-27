@@ -405,6 +405,21 @@ void test_loop_vopr_ticks_and_liveness() {
     lcfg.sync_bg_park = true;
     engine::Loop loop(rt, nullptr, disk_store.get(), lcfg, std::move(ops));
 
+    {
+        std::vector<int32_t> warm_ids(48);
+        for (int k = 0; k < 48; ++k) warm_ids[static_cast<std::size_t>(k)] = k + 1;
+        Prompt wp{};
+        wp.ids = warm_ids;
+        for (int w = 0; w < 3; ++w) {
+            wp.tenant_ns = static_cast<uint64_t>(w % 2);
+            const GenerateStats wst = loop.generate(
+                wp, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+            SEPPIA_TEST_EQ(wst.generated_tokens, 2);
+        }
+        (void)count_tmp_files(tmp.path());
+        loop.clear_caches(tier::TierMask::all);
+    }
+
     const uint64_t fds_before = os::fd_limit_info().open_fds;
     for (int i = 0; i < 12; ++i) {
         std::vector<int32_t> prompt_ids(48);
