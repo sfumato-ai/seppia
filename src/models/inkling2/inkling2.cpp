@@ -32,10 +32,11 @@ namespace {
 namespace ctrl = kernels::control;
 namespace head = kernels::head;
 
-void append_proj_layout(std::vector<int>& out, bool full, bool single_input) {
+void append_proj_layout(std::vector<int>& out, bool full, bool single_input,
+                        const ArchParams& arch) {
     for (int s = 0; s < num_segs(full); ++s) {
-        out.push_back(k_seg_begin[static_cast<std::size_t>(s)]);
-        out.push_back(k_seg_begin[static_cast<std::size_t>(s + 1)]);
+        out.push_back(arch.seg_begin[static_cast<std::size_t>(s)]);
+        out.push_back(arch.seg_begin[static_cast<std::size_t>(s + 1)]);
         out.push_back(single_input ? 0 : k_seg_input[static_cast<std::size_t>(s)]);
     }
 }
@@ -56,23 +57,27 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     capture_stream_ = cuda::OwnedStream::create();
 
     weights_ = load_weights(cfg_.model_path, cfg_.policy, stream_.get(), cfg_.loras,
-                            cfg_.extra_weights, cfg_.verify_pack);
+                            cfg_.extra_weights, cfg_.verify_pack, cfg_.model);
+    arch_ = weights_->arch;
+    cfg_.model = arch_.to_model_config();
     resolved_policy_ = weights_->resolved_policy;
     model_hash_ = weights_->model_hash;
 
     if (cfg_.vision_mode != gpu::VisionMode::off && cfg_.vision_path) {
         vision_ = std::make_unique<VisionEncoder>(
             *cfg_.vision_path, cfg_.facts, cfg_.profile.precision.paths, cfg_.profile.precision.vision,
-            stream_.get(), cfg_.vision_mode == gpu::VisionMode::resident, cfg_.vision_layout);
+            stream_.get(), cfg_.vision_mode == gpu::VisionMode::resident, cfg_.vision_layout,
+            arch_.hidden);
     }
 
-    state_ = State::create(cfg_.cap_ctx_tokens, cfg_.profile.precision.kv, stream_.get());
+    state_ = State::create(cfg_.cap_ctx_tokens, cfg_.profile.precision.kv, stream_.get(), arch_);
     state_->q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
     kernels::dense::init_q8_workspace(state_->q8_workspace.data(), state_->q8_workspace.bytes(),
                                       stream_.get());
 
     init_segments();
-    const int max_chunk = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
+    const int max_chunk =
+        resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens, arch_.window);
     const int max_m = cfg_.enable_spec ? 8 : 1;
     const std::size_t prefill_scratch_bytes = measure_prefill_scratch(max_chunk);
     const std::size_t decode_scratch_bytes = measure_decode_scratch(max_m);
@@ -114,10 +119,14 @@ Inkling2Runtime::~Inkling2Runtime() {
     tree_spec_.reset_graphs();
     if (scratch_ != nullptr) scratch_->greedy_accept_graph.reset();
     pruned_unembed_.reset();
+    wide_.dev_buf.reset();
+    dflash_tree_.dev_buf.reset();
+    segments_buf_.reset();
     scratch_.reset();
     state_.reset();
     vision_.reset();
     weights_.reset();
+    cuda::trim_device_mem_pools(stream_.get());
 }
 
 bool Inkling2Runtime::has_width(int m) const noexcept {
@@ -136,8 +145,8 @@ draft::SharedWeights Inkling2Runtime::shared_drafter_weights() const noexcept {
         sw.embed = weights_->embed;
         sw.embed_norm_dev = weights_->embed_norm;
         sw.unembed = weights_->unembed;
-        sw.valid_vocab_size = k_vocab_unpadded;
-        sw.image_placeholder_token_id = k_image_placeholder_token_id;
+        sw.valid_vocab_size = arch_.vocab_unpadded;
+        sw.image_placeholder_token_id = arch_.image_placeholder_token_id;
     }
     if (state_ != nullptr) {
         sw.q8_workspace_dev = state_->q8_workspace.data();
@@ -152,7 +161,7 @@ std::unique_ptr<draft::Drafter> Inkling2Runtime::make_native_drafter(
     if (sw.embed.data == nullptr) return nullptr;
     return draft::make_inkling2_drafter(kind, settings, cfg_.facts, cfg_.use_cuda_graphs,
                                         cfg_.model_path, sw, max_ctx_tokens, stream_.get(),
-                                        cfg_.vram_floor_bytes);
+                                        cfg_.vram_floor_bytes, arch_);
 }
 
 kernels::head::pruned::Handle Inkling2Runtime::pruned_unembed() const noexcept {
@@ -224,7 +233,7 @@ void Inkling2Runtime::bind_single_stream(int reserved_ctx_tokens, int initial_ma
 
     if (can_use_pruned_unembed()) {
         constexpr std::size_t k_pruned_headroom_bytes = std::size_t{128} << 20;
-        pruned_unembed_.init(weights_->unembed, k_vocab_unpadded, cfg_.facts, stream_.get(),
+        pruned_unembed_.init(weights_->unembed, arch_.vocab_unpadded, cfg_.facts, stream_.get(),
                              k_pruned_headroom_bytes,
                              "inkling2: insufficient free VRAM for pruned unembed index",
                              cfg_.vram_floor_bytes);
@@ -338,8 +347,13 @@ void Inkling2Runtime::prepare_single_stream_graphs() {
                     },
                     [&](Stream s, int branch_idx) {
                         const int m = verify_widths_[static_cast<std::size_t>(branch_idx)];
-                        ctrl::verify_save(state_->control_ptrs(), scratch_->backup,
-                                          scratch_->pos_dev, 0, m, s);
+                        if (arch_.is_prod()) {
+                            ctrl::verify_save(state_->control_ptrs(), scratch_->backup,
+                                              scratch_->pos_dev, 0, m, s);
+                        } else {
+                            dyn::verify_save(state_->control_ptrs(), scratch_->backup,
+                                             scratch_->pos_dev, 0, m, arch_, s);
+                        }
                         run_decode(m, scratch_->pos_dev, true, record_taps, s, nullptr, nullptr,
                                    false);
                     });
@@ -372,8 +386,13 @@ void Inkling2Runtime::prepare_single_stream_graphs() {
                             [&](Stream s, int br) {
                                 const int bm = (br == 0) ? 2 : ((br == 1 || br == 3) ? 4 : 8);
                                 const bool tree = (br >= 3);
-                                ctrl::verify_save(state_->control_ptrs(), scratch_->backup,
-                                                  scratch_->pos_dev, 0, bm, s);
+                                if (arch_.is_prod()) {
+                                    ctrl::verify_save(state_->control_ptrs(), scratch_->backup,
+                                                      scratch_->pos_dev, 0, bm, s);
+                                } else {
+                                    dyn::verify_save(state_->control_ptrs(), scratch_->backup,
+                                                     scratch_->pos_dev, 0, bm, arch_, s);
+                                }
                                 run_decode(bm, scratch_->pos_dev, true, record_taps, s,
                                            tree ? tprop->mask : nullptr,
                                            tree ? tprop->pos_delta : nullptr, false);
@@ -418,10 +437,10 @@ void Inkling2Runtime::set_inputs(std::span<const int32_t> tokens, int position) 
 void Inkling2Runtime::copy_logits_to_host(const float* logits_dev,
                                           std::span<float> out_host) const {
     SEPPIA_CHECK(logits_dev != nullptr, "inkling2::copy_logits_to_host: null logits_dev");
-    SEPPIA_CHECK(out_host.size() >= static_cast<std::size_t>(k_vocab_unpadded),
+    SEPPIA_CHECK(out_host.size() >= static_cast<std::size_t>(arch_.vocab_unpadded),
                  "inkling2::copy_logits_to_host: output buffer too small");
     CUDA_CHECK(cudaMemcpyAsync(out_host.data(), logits_dev,
-                               static_cast<std::size_t>(k_vocab_unpadded) * sizeof(float),
+                               static_cast<std::size_t>(arch_.vocab_unpadded) * sizeof(float),
                                cudaMemcpyDeviceToHost, stream_.get()));
     cuda::sync_download(stream_.get());
 }
@@ -429,11 +448,11 @@ void Inkling2Runtime::copy_logits_to_host(const float* logits_dev,
 void Inkling2Runtime::init_segments() {
     std::vector<int> segs;
     const std::size_t off0 = segs.size();
-    append_proj_layout(segs, false, true);
+    append_proj_layout(segs, false, true, arch_);
     const std::size_t off1 = segs.size();
-    append_proj_layout(segs, false, false);
+    append_proj_layout(segs, false, false, arch_);
     const std::size_t off2 = segs.size();
-    append_proj_layout(segs, true, false);
+    append_proj_layout(segs, true, false, arch_);
 
     segments_buf_ = cuda::DeviceBuffer(segs.size() * sizeof(int));
     segments_buf_.copy_from_host_async(segs.data(), segs.size() * sizeof(int), stream_.get());
@@ -459,9 +478,10 @@ void Inkling2Runtime::sample_one_row(const float* logits_dev, const head::Sampli
     hws.counters = scratch_->head_counters;
     hws.counter_bytes = scratch_->head_counter_bytes;
     if (params.temperature <= 0.0f) {
-        sampler.argmax(c, {logits_dev, 1, k_vocab_unpadded}, out_dev, k_logits_stride, hws);
+        sampler.argmax(c, {logits_dev, 1, arch_.vocab_unpadded}, out_dev, arch_.logits_stride, hws);
     } else {
-        sampler.sample(c, {logits_dev, 1, k_vocab_unpadded}, rng, out_dev, k_logits_stride, hws);
+        sampler.sample(c, {logits_dev, 1, arch_.vocab_unpadded}, rng, out_dev, arch_.logits_stride,
+                       hws);
     }
 }
 
@@ -471,7 +491,7 @@ void Inkling2Runtime::argmax_logits(const float* logits_dev, int rows, int32_t* 
     head::Workspace hws{};
     hws.counters = scratch_->head_counters;
     hws.counter_bytes = scratch_->head_counter_bytes;
-    sampler.argmax(c, {logits_dev, rows, k_vocab_unpadded}, out_dev, k_logits_stride, hws);
+    sampler.argmax(c, {logits_dev, rows, arch_.vocab_unpadded}, out_dev, arch_.logits_stride, hws);
 }
 
 int32_t Inkling2Runtime::sample_host_token(const float* logits_dev, const head::SamplingParams& sp,
@@ -495,8 +515,8 @@ void Inkling2Runtime::verify_logits(const float* logits_dev, int m, const draft:
     hws.counter_bytes = scratch_->head_counter_bytes;
     head::VerifyScratch vsc{};
     vsc.forced_target_dev = forced_target_dev;
-    sampler.verify(c, {logits_dev, m, k_vocab_unpadded}, prop, rng, out_dev, k_logits_stride, vsc,
-                   hws);
+    sampler.verify(c, {logits_dev, m, arch_.vocab_unpadded}, prop, rng, out_dev,
+                   arch_.logits_stride, vsc, hws);
 }
 
 std::unique_ptr<ModelRuntime> open(const RuntimeConfig& cfg, edit::Plan edit_plan) {

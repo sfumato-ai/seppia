@@ -985,3 +985,6 @@ void gemv_int4_g64_m7(const uint16_t* x_bf16, const Int4Matrix& w, const int32_t
 }
 
 }  // namespace seppia::kernels::draft
+
+#include "models/inkling2/kernels/ops.cuh"
+#include "models/inkling2/kernels/draft/ops_dyn.cuh"

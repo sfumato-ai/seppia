@@ -423,8 +423,15 @@ foreach(family IN LISTS SEPPIA_RUNTIME_FAMILIES)
   string(APPEND runtime_headers "#include \"models/${family}/${family}.h\"\n")
   string(APPEND probe_entries "${family}::family(),\n")
   string(APPEND runtime_entries "models::${family}::register_family();\n")
+  set(_synthetic_cpp "${PROJECT_SOURCE_DIR}/tests/common/synthetic/${family}.cpp")
+  if(SEPPIA_BUILD_TESTS AND NOT EXISTS "${_synthetic_cpp}")
+    message(FATAL_ERROR "Missing synthetic builder '${_synthetic_cpp}' for runtime family '${family}'")
+  endif()
+  list(APPEND seppia_synthetic_sources "${_synthetic_cpp}")
+  string(APPEND synthetic_headers "#include \"synthetic/${family}.h\"\n")
+  string(APPEND synthetic_entries "seppia::test::synthetic::${family}_synthetic(),\n")
 endforeach()
-foreach(part IN ITEMS probe_headers runtime_headers probe_entries runtime_entries)
+foreach(part IN ITEMS probe_headers runtime_headers probe_entries runtime_entries synthetic_headers synthetic_entries)
   file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/generated/${part}.inc" CONTENT "${${part}}")
 endforeach()
 
@@ -1209,7 +1216,45 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu model_gguf_shared_loader tests/cpu/models/gguf_shared_loader.cpp seppia_model_inkling2_host seppia_models_common_host seppia_lora_host seppia_edit_host seppia_core_host)
   seppia_add_test(cpu model_nvfp4_reorder tests/cpu/models/nvfp4_reorder.cpp seppia_models_common_host)
   seppia_add_test(cpu qcache tests/cpu/models/qcache.cpp seppia_model_inkling2_host seppia_models_common_host)
+  seppia_static_library(seppia_test_synthetic
+    tests/common/synthetic/registry.cpp
+    ${seppia_synthetic_sources}
+  )
+  target_include_directories(seppia_test_synthetic PRIVATE
+    "${CMAKE_BINARY_DIR}/generated"
+    "${PROJECT_SOURCE_DIR}/tests/common"
+  )
+  target_link_libraries(seppia_test_synthetic PUBLIC
+    seppia_test_support
+    seppia_models_registry_host
+    seppia_text
+  )
+  target_link_libraries(seppia_test_synthetic PRIVATE
+    ${seppia_family_hosts}
+    nlohmann_json::nlohmann_json
+  )
+
+  seppia_static_library(seppia_test_family_laws_host
+    tests/common/family_laws_host.cpp
+  )
+  target_include_directories(seppia_test_family_laws_host PRIVATE
+    "${PROJECT_SOURCE_DIR}/tests/common"
+  )
+  target_link_libraries(seppia_test_family_laws_host PUBLIC
+    seppia_test_synthetic
+    seppia_contract_runtime
+    seppia_serve
+    seppia_models_registry_host
+    seppia_text
+    httplib::httplib
+    nlohmann_json::nlohmann_json
+  )
+
   seppia_add_test(cpu models_registry tests/cpu/models/registry.cpp seppia_models_registry_host seppia_models_common_host seppia_model_deepseek_host)
+  seppia_add_test(cpu family_host_contract tests/cpu/models/family_host_contract.cpp
+                  seppia_test_family_laws_host seppia_test_synthetic seppia_serve
+                  seppia_models_registry_host ${seppia_family_hosts}
+                  httplib::httplib nlohmann_json::nlohmann_json RUN_SERIAL)
   seppia_add_test(cpu models_owner_matrix tests/cpu/models/owner_matrix.cpp
                   seppia_engine_host seppia_models_registry_host seppia_models_common_host
                   seppia_gpu_host nlohmann_json::nlohmann_json MT)
@@ -1567,6 +1612,27 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 quant_kernel_contract tests/l0/quant_kernel_contract.cpp seppia_nn seppia_kernels_dense seppia_kernels_moe seppia_kernels_attn seppia_kernels_rope seppia_kernels_gdn seppia_kernels_norm seppia_gpu_cuda seppia_models_common_host SANITIZER_KERNEL)
     seppia_add_test(l0 lora_quant_and_steering tests/l0/lora_quant_and_steering.cpp seppia_lora seppia_edit seppia_nn seppia_kernels_dense seppia_model_deepseek seppia_gpu_cuda seppia_models_common_host SANITIZER_KERNEL)
 
+    seppia_static_library(seppia_test_family_laws
+      tests/common/family_laws.cpp
+    )
+    target_include_directories(seppia_test_family_laws PRIVATE
+      "${PROJECT_SOURCE_DIR}/tests/common"
+    )
+    target_link_libraries(seppia_test_family_laws PUBLIC
+      seppia_test_family_laws_host
+      seppia_test_synthetic
+      seppia_engine_cuda
+      seppia_gpu_cuda
+      seppia_text
+      nlohmann_json::nlohmann_json
+    )
+
+    seppia_add_test(l0 family_contract tests/l0/family_contract.cpp
+                    seppia_test_family_laws seppia_test_synthetic seppia_engine_cuda
+                    SANITIZER_LIFECYCLE)
+
+    seppia_add_test(l1 real_weight_contract tests/l1/real_weight_contract.cpp
+                    seppia_test_family_laws seppia_test_synthetic seppia_engine_cuda)
     seppia_add_test(l1 model_contract tests/l1/model_contract.cpp seppia_engine_cuda)
     seppia_add_test(l1 model_contract_deepseek tests/l1/model_contract_deepseek.cpp seppia_engine_cuda nlohmann_json::nlohmann_json)
     seppia_add_test(l1 model_contract_nemochonk tests/l1/model_contract_nemochonk.cpp seppia_engine_cuda nlohmann_json::nlohmann_json)

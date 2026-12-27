@@ -981,8 +981,14 @@ const Family& family() noexcept {
         .caps =
             FamilyCaps{
                 .has_runtime = true,
+                .supports_lora = true,
+                .supports_logprobs = true,
                 .default_drafter = draft::Kind::mtp,
                 .default_drafter_requires_mtp = true,
+                .supported_kv_mask = k_gqa_kv_mask,
+                .supported_drafter_mask =
+                    drafter_mask(draft::Kind::none, draft::Kind::mtp, draft::Kind::dflash2,
+                                 draft::Kind::suffix, draft::Kind::hybrid),
                 .supports_native_hybrid = true,
                 .supports_peer_vram_experts = false,
                 .supports_ablation = false,

@@ -165,6 +165,7 @@ struct ArchParams {
     RopeKind rope_kind = RopeKind::neox;
     bool has_centered_layer_norms = true;
     bool has_vision = false;
+    int32_t image_token_id = k_image_token_id;
     std::vector<uint8_t> is_sliding;
     std::vector<float> layer_rope_theta;
 

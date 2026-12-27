@@ -494,7 +494,11 @@ class FakeBatchRuntime final : public models::ModelRuntime {
         std::fill(out.begin(), out.end(), 0.0f);
     }
 
-    bool supports_logprobs() const noexcept override { return supports_logprobs_override; }
+    models::FamilyCaps family_caps() const noexcept override {
+        models::FamilyCaps caps{};
+        caps.supports_logprobs = supports_logprobs_override;
+        return caps;
+    }
     bool supports_sliced_vision() const noexcept override {
         return supports_sliced_vision_override;
     }

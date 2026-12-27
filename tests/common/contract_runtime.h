@@ -107,7 +107,12 @@ class ContractRuntime final : public models::ModelRuntime {
     void run_greedy_step1() override {}
     const float* decode_logits(int32_t, int) override { return &dummy_logit_; }
     models::PrefillResult prefill(const models::PrefillRequest& req, draft::Drafter* = nullptr) override;
-    bool supports_logprobs() const noexcept override { return supports_logprobs_.load(std::memory_order_acquire); }
+    models::FamilyCaps family_caps() const noexcept override {
+        models::FamilyCaps caps{};
+        caps.has_runtime = true;
+        caps.supports_logprobs = supports_logprobs_.load(std::memory_order_acquire);
+        return caps;
+    }
     models::SpecStats run_spec_decode(const float*, int, int, const Sampling&, std::span<const int32_t>, draft::Drafter&, const std::function<bool(std::span<const int32_t>)>&, CancelToken, std::span<const int32_t>, const models::SpecRoundHook*) override { return {}; }
     void copy_logits_to_host(const float*, std::span<float> out) const override { std::fill(out.begin(), out.end(), 0.0f); }
     void clear_caches() override {}

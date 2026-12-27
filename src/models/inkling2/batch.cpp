@@ -41,9 +41,10 @@ int resolve_phys_slot(const State& st, SlotRef ref) {
     return st.max_slots + ref.id;
 }
 
-std::size_t single_layer_page_bytes(kv::Format fmt) noexcept {
-    return kv::k_bytes(fmt, k_page_tokens) + kv::v_bytes(fmt, k_page_tokens) +
-           kv::aux_bytes(fmt, k_page_tokens);
+std::size_t single_layer_page_bytes(kv::Format fmt, const ArchParams& arch) noexcept {
+    const ModelConfig mc = arch.to_model_config();
+    return kv::k_bytes(fmt, k_page_tokens, mc) + kv::v_bytes(fmt, k_page_tokens, mc) +
+           kv::aux_bytes(fmt, k_page_tokens, mc);
 }
 
 StepHeadKind head_kind_from_sampler(const models::SamplerGraphKey& sk) noexcept {
@@ -62,8 +63,8 @@ void describe_inkling2_segments(const State& st, std::span<const int32_t> page_i
     const std::size_t vp = static_cast<std::size_t>(st.v_page_stride_bytes);
     const std::size_t ap = static_cast<std::size_t>(st.aux_page_stride_bytes);
     plan.clear();
-    plan.segments.reserve(static_cast<std::size_t>(k_full_visits) * 3u + 16u);
-    for (int f = 0; f < k_full_visits; ++f) {
+    plan.segments.reserve(static_cast<std::size_t>(st.arch.full_visits) * 3u + 16u);
+    for (int f = 0; f < st.arch.full_visits; ++f) {
         const auto fi = static_cast<std::size_t>(f);
         cuda::append_coalesced_plane_segments(plan, st.k_full[fi], kp, page_ids,
                                               st.mapped_kv_pages);
@@ -119,33 +120,34 @@ BatchSpec Inkling2Runtime::batch_spec() const noexcept {
     s.mapped_kv_pages = state_->mapped_kv_pages;
     s.checkpoint_slots =
         state_->batch_pool_initialized ? state_->checkpoint_slots : k_max_checkpoint_slots;
-    s.kv_page_bytes = static_cast<std::size_t>(k_full_visits) *
-                      single_layer_page_bytes(state_->kv_format);
+    s.kv_page_bytes = static_cast<std::size_t>(arch_.full_visits) *
+                      single_layer_page_bytes(state_->kv_format, arch_);
     const std::size_t rec_b = state_->per_slot_recurrent_bytes();
     const std::size_t bt_b =
         static_cast<std::size_t>(std::max(1, state_->max_pages_per_slot)) * sizeof(int32_t);
     s.checkpoint_bytes = rec_b;
-    s.slot_state_bytes = rec_b + bt_b + models::Sampler::per_slot_state_bytes(k_vocab_unpadded);
+    s.slot_state_bytes =
+        rec_b + bt_b + models::Sampler::per_slot_state_bytes(arch_.vocab_unpadded);
     s.max_neural_spec_slots =
         (drafter_ != nullptr) ? std::min(s.max_slots, drafter_->slot_caps().max_neural_slots) : 0;
     s.max_suffix_spec_slots = k_max_active_slots;
     s.max_spec_verify_rows =
         state_->batch_pool_initialized ? state_->fitted_spec_verify_rows : k_max_spec_verify_rows;
     const std::size_t kv_stash_row =
-        static_cast<std::size_t>(k_visits) * 2u * static_cast<std::size_t>(k_kv_dim) *
+        static_cast<std::size_t>(arch_.visits) * 2u * static_cast<std::size_t>(arch_.kv_dim()) *
         sizeof(uint16_t);
     const std::size_t conv_kv_row =
-        static_cast<std::size_t>(k_visits) * 2u * static_cast<std::size_t>(k_kv_dim) *
+        static_cast<std::size_t>(arch_.visits) * 2u * static_cast<std::size_t>(arch_.kv_dim()) *
         sizeof(float);
     const std::size_t conv_h_row =
-        static_cast<std::size_t>(k_visits) * 2u * static_cast<std::size_t>(k_hidden) *
+        static_cast<std::size_t>(arch_.visits) * 2u * static_cast<std::size_t>(arch_.hidden) *
         sizeof(uint16_t);
     s.spec_verify_row_bytes =
-        static_cast<std::size_t>(k_logits_stride) * sizeof(float) +
-        static_cast<std::size_t>(k_num_taps) * static_cast<std::size_t>(k_hidden) *
+        static_cast<std::size_t>(arch_.logits_stride) * sizeof(float) +
+        static_cast<std::size_t>(k_num_taps) * static_cast<std::size_t>(arch_.hidden) *
             sizeof(uint16_t) +
         kv_stash_row + conv_kv_row + conv_h_row +
-        models::Sampler::per_verify_row_bytes(k_vocab_unpadded);
+        models::Sampler::per_verify_row_bytes(arch_.vocab_unpadded);
     return s;
 }
 
@@ -168,17 +170,17 @@ void Inkling2Runtime::allocate_batch_state() {
         const std::size_t o_toks =
             model::bump_offset(b, static_cast<std::size_t>(max_rows) * sizeof(int64_t), k_align);
         const std::size_t o_pos = model::bump_offset(b, sizeof(int64_t), k_align);
-        const std::size_t o_solo_xf =
-            model::bump_offset(b, static_cast<std::size_t>(k_hidden) * sizeof(uint16_t), k_align);
+        const std::size_t o_solo_xf = model::bump_offset(
+            b, static_cast<std::size_t>(arch_.hidden) * sizeof(uint16_t), k_align);
         const std::size_t o_logits = model::bump_offset(
-            b, static_cast<std::size_t>(max_rows) * static_cast<std::size_t>(k_logits_stride) *
+            b, static_cast<std::size_t>(max_rows) * static_cast<std::size_t>(arch_.logits_stride) *
                    sizeof(float),
             k_align);
         const std::size_t o_taps = model::bump_offset(
             b, static_cast<std::size_t>(max_rows) * static_cast<std::size_t>(k_num_taps) *
-                   static_cast<std::size_t>(k_hidden) * sizeof(uint16_t),
+                   static_cast<std::size_t>(arch_.hidden) * sizeof(uint16_t),
             k_align);
-        const std::size_t ptr_set_bytes = count_block_ptrs_per_set() * sizeof(const float*);
+        const std::size_t ptr_set_bytes = count_block_ptrs_per_set(arch_) * sizeof(const float*);
         const std::size_t o_ptrs = model::bump_offset(b, ptr_set_bytes, k_align);
         const std::size_t o_solo_ptrs = model::bump_offset(b, ptr_set_bytes, k_align);
 
@@ -202,11 +204,12 @@ void Inkling2Runtime::allocate_batch_state() {
 
     {
         std::vector<const float*> host_ptrs;
-        host_ptrs.reserve(count_block_ptrs_per_set());
+        host_ptrs.reserve(count_block_ptrs_per_set(arch_));
         nn::Ctx c = nn::Ctx::over(state_->batch_scratch_arena.data(),
                                   state_->batch_scratch_arena.capacity_bytes(), nullptr);
-        const ResidualBlocks rb = alloc_residual_blocks(c, max_rows);
-        fill_block_tables(host_ptrs, state_->batch_block_ptr_pool_dev, rb, state_->batch_tables);
+        const ResidualBlocks rb = alloc_residual_blocks(c, max_rows, arch_);
+        fill_block_tables(host_ptrs, state_->batch_block_ptr_pool_dev, rb, state_->batch_tables,
+                          arch_);
         CUDA_CHECK(cudaMemcpyAsync(state_->batch_block_ptr_pool_dev, host_ptrs.data(),
                                    host_ptrs.size() * sizeof(const float*), cudaMemcpyHostToDevice,
                                    stream_.get()));
@@ -214,9 +217,9 @@ void Inkling2Runtime::allocate_batch_state() {
         host_ptrs.clear();
         nn::Ctx cs = nn::Ctx::over(state_->batch_scratch_arena.data(),
                                    state_->batch_scratch_arena.capacity_bytes(), nullptr);
-        const ResidualBlocks rb_solo = alloc_residual_blocks(cs, 1);
+        const ResidualBlocks rb_solo = alloc_residual_blocks(cs, 1, arch_);
         fill_block_tables(host_ptrs, state_->batch_solo_block_ptr_pool_dev, rb_solo,
-                          state_->batch_solo_tables);
+                          state_->batch_solo_tables, arch_);
         CUDA_CHECK(cudaMemcpyAsync(state_->batch_solo_block_ptr_pool_dev, host_ptrs.data(),
                                    host_ptrs.size() * sizeof(const float*), cudaMemcpyHostToDevice,
                                    stream_.get()));
@@ -239,24 +242,24 @@ void Inkling2Runtime::allocate_batch_state() {
     if (state_->fitted_spec_verify_rows > 0) {
         Bump sb = Bump::measure();
         const std::size_t full_kv_b =
-            static_cast<std::size_t>(k_full_visits) * static_cast<std::size_t>(max_rows) * 2u *
-            static_cast<std::size_t>(k_kv_dim) * sizeof(uint16_t);
+            static_cast<std::size_t>(arch_.full_visits) * static_cast<std::size_t>(max_rows) * 2u *
+            static_cast<std::size_t>(arch_.kv_dim()) * sizeof(uint16_t);
         const std::size_t sliding_kv_b =
-            static_cast<std::size_t>(k_sliding_visits) * static_cast<std::size_t>(max_rows) * 2u *
-            static_cast<std::size_t>(k_kv_dim) * sizeof(uint16_t);
+            static_cast<std::size_t>(arch_.sliding_visits) * static_cast<std::size_t>(max_rows) *
+            2u * static_cast<std::size_t>(arch_.kv_dim()) * sizeof(uint16_t);
         const std::size_t conv_kv_b =
-            static_cast<std::size_t>(k_visits) * static_cast<std::size_t>(max_rows) *
-            static_cast<std::size_t>(k_kv_dim) * sizeof(float);
+            static_cast<std::size_t>(arch_.visits) * static_cast<std::size_t>(max_rows) *
+            static_cast<std::size_t>(arch_.kv_dim()) * sizeof(float);
         const std::size_t o_full_kv = model::bump_offset(sb, full_kv_b, k_align);
         const std::size_t o_sliding_kv = model::bump_offset(sb, sliding_kv_b, k_align);
         const std::size_t o_conv_k = model::bump_offset(sb, conv_kv_b, k_align);
         const std::size_t o_conv_v = model::bump_offset(sb, conv_kv_b, k_align);
-        std::vector<std::size_t> ca_off(k_visits);
-        std::vector<std::size_t> cm_off(k_visits);
+        std::vector<std::size_t> ca_off(static_cast<std::size_t>(arch_.visits));
+        std::vector<std::size_t> cm_off(static_cast<std::size_t>(arch_.visits));
         const std::size_t conv_b =
-            static_cast<std::size_t>(max_rows) * static_cast<std::size_t>(k_hidden) *
+            static_cast<std::size_t>(max_rows) * static_cast<std::size_t>(arch_.hidden) *
             sizeof(uint16_t);
-        for (int v = 0; v < k_visits; ++v) {
+        for (int v = 0; v < arch_.visits; ++v) {
             const auto vu = static_cast<std::size_t>(v);
             ca_off[vu] = model::bump_offset(sb, conv_b, k_align);
             cm_off[vu] = model::bump_offset(sb, conv_b, k_align);
@@ -269,9 +272,9 @@ void Inkling2Runtime::allocate_batch_state() {
             reinterpret_cast<float*>(state_->batch_spec_arena.at(o_conv_k));
         state_->batch_conv_v_stash =
             reinterpret_cast<float*>(state_->batch_spec_arena.at(o_conv_v));
-        state_->batch_conv_attn_stash.resize(k_visits);
-        state_->batch_conv_mlp_stash.resize(k_visits);
-        for (int v = 0; v < k_visits; ++v) {
+        state_->batch_conv_attn_stash.resize(static_cast<std::size_t>(arch_.visits));
+        state_->batch_conv_mlp_stash.resize(static_cast<std::size_t>(arch_.visits));
+        for (int v = 0; v < arch_.visits; ++v) {
             const auto vu = static_cast<std::size_t>(v);
             state_->batch_conv_attn_stash[vu] =
                 reinterpret_cast<uint16_t*>(state_->batch_spec_arena.at(ca_off[vu]));
@@ -289,7 +292,7 @@ void Inkling2Runtime::allocate_batch_state() {
     }
 
     state_->host_slot_pages.assign(static_cast<std::size_t>(slots), {});
-    state_->batch_sampler.init(k_vocab_unpadded, slots, max_rows, stream_.get(), 0.0f,
+    state_->batch_sampler.init(arch_.vocab_unpadded, slots, max_rows, stream_.get(), 0.0f,
                                std::min(max_rows, 32), kernels::head::pruned::k_max_top_k);
 }
 
@@ -326,15 +329,16 @@ model::ElasticVmmResult run_inkling2_elastic_kv(State& st, const RuntimeConfig& 
                                                 bool release_to_driver,
                                                 std::function<void()> before_remap) {
     const int cur_pages = std::max(1, math::ceil_div(st.max_ctx_tokens, k_page_tokens));
-    if (st.k_heaps[0].is_fallback()) {
+    if (st.k_heaps.empty() || st.k_heaps[0].is_fallback()) {
         return model::ElasticVmmResult{.mapped_pages = cur_pages};
     }
-    const std::size_t k_page_b = kv::k_bytes(st.kv_format, k_page_tokens);
-    const std::size_t v_page_b = kv::v_bytes(st.kv_format, k_page_tokens);
-    const std::size_t aux_page_b = kv::aux_bytes(st.kv_format, k_page_tokens);
+    const ModelConfig mc = st.arch.to_model_config();
+    const std::size_t k_page_b = kv::k_bytes(st.kv_format, k_page_tokens, mc);
+    const std::size_t v_page_b = kv::v_bytes(st.kv_format, k_page_tokens, mc);
+    const std::size_t aux_page_b = kv::aux_bytes(st.kv_format, k_page_tokens, mc);
     std::vector<model::KvVmmPlane> planes;
-    planes.reserve(static_cast<std::size_t>(k_full_visits) * 3u);
-    for (int i = 0; i < k_full_visits; ++i) {
+    planes.reserve(static_cast<std::size_t>(st.arch.full_visits) * 3u);
+    for (int i = 0; i < st.arch.full_visits; ++i) {
         const auto idx = static_cast<std::size_t>(i);
         planes.push_back({&st.k_heaps[idx], st.k_full[idx], k_page_b});
         planes.push_back({&st.v_heaps[idx], st.v_full[idx], v_page_b});
@@ -491,7 +495,7 @@ void Inkling2Runtime::copy_kv_pages(std::span<const int32_t> dst_pages,
         if (dst_pid == src_pid) continue;
         const auto du = static_cast<std::size_t>(dst_pid);
         const auto su = static_cast<std::size_t>(src_pid);
-        for (int f = 0; f < k_full_visits; ++f) {
+        for (int f = 0; f < arch_.full_visits; ++f) {
             const auto fi = static_cast<std::size_t>(f);
             if (kp > 0) {
                 CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(state_->k_full[fi]) + du * kp,
@@ -521,9 +525,9 @@ SlotSampleResult Inkling2Runtime::sample_slot_logits(int32_t slot_id, const Slot
     const float* logits_ptr =
         (state_->dev_batch_logits != nullptr && slot_id < state_->batch_logits_rows)
             ? (state_->dev_batch_logits +
-               static_cast<std::size_t>(slot_id) * static_cast<std::size_t>(k_logits_stride))
+               static_cast<std::size_t>(slot_id) * static_cast<std::size_t>(arch_.logits_stride))
             : scratch_->last_logits_dev;
-    return state_->batch_sampler.sample_single_logits(slot_id, logits_ptr, k_logits_stride,
+    return state_->batch_sampler.sample_single_logits(slot_id, logits_ptr, arch_.logits_stride,
                                                       sampling, bitmask_host, bitmask_stride_words,
                                                       stream_.get());
 }
@@ -536,8 +540,9 @@ SlotSampleResult Inkling2Runtime::sample_logits_row(int32_t slot_id, const float
     SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots,
                  "inkling2::sample_logits_row: slot_id out of range");
     const float* base = logits_dev != nullptr ? logits_dev : state_->dev_batch_logits;
-    const int64_t stride =
-        logits_stride_elems > 0 ? logits_stride_elems : static_cast<int64_t>(k_logits_stride);
+    const int64_t stride = logits_stride_elems > 0
+                               ? logits_stride_elems
+                               : static_cast<int64_t>(arch_.logits_stride);
     SEPPIA_CHECK(base != nullptr && row_idx >= 0, "inkling2::sample_logits_row: invalid logits");
     const float* logits_ptr =
         base + static_cast<std::size_t>(row_idx) * static_cast<std::size_t>(stride);
@@ -708,11 +713,11 @@ BatchResult Inkling2Runtime::step_batch(const BatchRequest& req) {
     const float* const logits_for_logprobs =
         (sk.head_path == models::HeadPath::dense_logits) ? state_->dev_batch_logits : nullptr;
     BatchResult res = state_->batch_sampler.download_and_commit(
-        effective_req, s, logits_for_logprobs, k_logits_stride);
+        effective_req, s, logits_for_logprobs, arch_.logits_stride);
     res.was_graph_capture = (replay.status == model::GraphReplay::captured);
     if (key.record_taps && state_->dev_batch_taps != nullptr) {
         res.verified_taps_bf16_dev = state_->dev_batch_taps;
-        res.tap_row_stride_elems = k_num_taps * k_hidden;
+        res.tap_row_stride_elems = k_num_taps * arch_.hidden;
     }
     return res;
 }

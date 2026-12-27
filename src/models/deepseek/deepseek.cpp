@@ -152,9 +152,13 @@ std::size_t DeepSeekRuntime::estimate_checkpoint_slot_bytes(bool bf16_kv) const 
     const auto mla_fmt = bf16_kv ? kernels::attn::mla::LatentKvFormat::fp16
                                  : kernels::attn::mla::LatentKvFormat::fp8_fp4;
     const std::size_t win_row_b = kernels::attn::mla::window_row_bytes(mla_fmt);
+    const int eff_ring =
+        state_ ? state_->ring_slots
+               : resolve_window_ring_slots(
+                     resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens));
     const std::size_t win_slot_b =
         static_cast<std::size_t>(mc.num_layers) *
-        static_cast<std::size_t>(k_window_ring_slots + k_step_batch_tokens) * win_row_b;
+        static_cast<std::size_t>(eff_ring + k_step_batch_tokens) * win_row_b;
     const std::size_t comp_state_b =
         static_cast<std::size_t>(schedule_.num_kv_sources()) *
         (static_cast<std::size_t>(mc.head_dim) * 2u * sizeof(float) + sizeof(int32_t));
@@ -183,10 +187,14 @@ draft::SharedWeights DeepSeekRuntime::shared_drafter_weights() const noexcept {
 }
 
 std::unique_ptr<draft::Drafter> DeepSeekRuntime::make_native_drafter(
-    draft::Kind kind, const draft::Settings& settings, int /*max_ctx_tokens*/) {
-    if (kind != draft::Kind::dspark) return nullptr;
+    draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) {
+    if (kind != draft::Kind::dspark && kind != draft::Kind::hybrid) return nullptr;
     const auto path = settings.weights_path.value_or(cfg_.model_path);
     auto dw = load_dspark_weights(path, weights_->cfg, settings, cfg_.facts, stream_.get());
+    if (kind == draft::Kind::hybrid) {
+        return make_hybrid_dspark(std::move(dw), shared_drafter_weights(), settings, cfg_.facts,
+                                  cfg_.profile.precision.paths, max_ctx_tokens, stream_.get());
+    }
     return std::make_unique<DeepSeekDSpark>(std::move(dw), shared_drafter_weights(), settings,
                                             cfg_.facts, cfg_.profile.precision.paths, stream_.get());
 }
@@ -711,7 +719,7 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
     };
 
     if (can_graph) {
-        const GraphKey key = make_graph_key(bucket, false, false, -1, bucket, true);
+        const GraphKey key = make_graph_key(bucket, false, false, -1, bucket, true, true);
         model::replay_or_emit(state_->graphs, key, s, perf::state().decode_graph,
                               "decode_graph_fallback",
                               "deepseek: batch step graph capture failed", launch);
@@ -832,8 +840,8 @@ void DeepSeekRuntime::reserve_state_engram_stages() {
 }
 
 GraphKey DeepSeekRuntime::make_graph_key(int m, bool record_taps, bool record_verify_history,
-                                         int island, int batch_bucket_slots,
-                                         bool is_paged) const noexcept {
+                                         int island, int batch_bucket_slots, bool is_paged,
+                                         bool is_multi_slot) const noexcept {
     const int idx_topk =
         weights_->cfg.indexer_budget > 0 ? weights_->cfg.indexer_budget : k_indexer_topk;
     const int l2_thresh =
@@ -843,7 +851,7 @@ GraphKey DeepSeekRuntime::make_graph_key(int m, bool record_taps, bool record_ve
                                                 : k_candidate_block_size);
     uint32_t source_mode_mask = 0u;
     int pos_mode = 0;
-    if (batch_bucket_slots <= 1) {
+    if (!is_multi_slot && batch_bucket_slots <= 1) {
         const int max_r = max_compress_ratio();
         pos_mode = pending_pos_ % max_r;
         for (std::size_t si = 0; si < state_->kv_sources.size() && si < 16u; ++si) {
@@ -865,13 +873,14 @@ GraphKey DeepSeekRuntime::make_graph_key(int m, bool record_taps, bool record_ve
         .source_mode_mask = source_mode_mask,
         .record_taps = record_taps,
         .record_verify_history = record_verify_history,
-        .spec_mode = (batch_bucket_slots <= 1 && m > 1) ? 1 : 0,
+        .spec_mode = (!is_multi_slot && batch_bucket_slots <= 1 && m > 1) ? 1 : 0,
         .active_lora_hash = weights_->active_lora_hash,
         .edit_plan_hash = edit_plan_.hash,
         .max_active_experts = 0,
         .has_images = false,
         .is_paged = is_paged,
         .kv_resident_active = state_ != nullptr && state_->kv_resident_active(),
+        .is_multi_slot = is_multi_slot,
         .batch_bucket_slots = batch_bucket_slots,
         .device_index = device_index_,
         .island = island,

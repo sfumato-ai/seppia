@@ -123,8 +123,16 @@ constexpr bool is_layer_role(TensorRole role) noexcept {
 std::string canonical_name(TensorRole role, int layer = -1);
 std::string safetensors_name(TensorRole role, int layer = -1);
 std::string gguf_name(TensorRole role, int layer = -1);
+std::string canonical_name(TensorRole role, int layer,
+                           const seppia::models::inkling2::ArchParams& arch);
+std::string safetensors_name(TensorRole role, int layer,
+                             const seppia::models::inkling2::ArchParams& arch);
+std::string gguf_name(TensorRole role, int layer,
+                      const seppia::models::inkling2::ArchParams& arch);
 std::string gguf_scale_name(std::string_view tensor_name);
 GptqNames gptq_names(TensorRole role, int layer = -1);
+GptqNames gptq_names(TensorRole role, int layer,
+                     const seppia::models::inkling2::ArchParams& arch);
 
 std::optional<TensorKey> parse_canonical(std::string_view name);
 std::optional<TensorKey> parse_safetensors(std::string_view name);
@@ -141,7 +149,8 @@ std::optional<std::string> canonical_to_gguf(std::string_view name);
 namespace seppia::models::inkling2 {
 
 std::string lora_expert_key(int layer, std::string_view proj);
-std::vector<lora::Linear> lora_linears(int emb_rows);
-lora::KeyOps lora_policy(std::string expected_arch = {});
+std::vector<lora::Linear> lora_linears(int emb_rows,
+                                       const ArchParams& arch = ArchParams::production());
+lora::KeyOps lora_policy(std::string expected_arch = {}, const ArchParams* arch = nullptr);
 
 }  // namespace seppia::models::inkling2

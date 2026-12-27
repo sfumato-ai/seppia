@@ -56,6 +56,10 @@ constexpr int resolve_prefill_chunk_tokens(int profile_chunk_tokens) noexcept {
                : k_prefill_chunk_tokens;
 }
 
+constexpr int resolve_window_ring_slots(int prefill_chunk_tokens) noexcept {
+    return std::max(k_window_ring_slots, k_window_tokens + std::max(prefill_chunk_tokens, 0));
+}
+
 inline constexpr float k_rms_norm_eps = 1e-6f;
 inline constexpr float k_mhc_rms_eps = 1e-20f;
 inline constexpr float k_hc_eps = 1e-6f;

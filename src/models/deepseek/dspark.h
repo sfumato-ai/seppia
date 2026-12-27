@@ -30,14 +30,19 @@ namespace seppia::models::deepseek {
 inline constexpr int k_dspark_block_size = 5;
 inline constexpr int k_dspark_max_draft = 4;
 inline constexpr int k_dspark_markov_rank = 256;
-inline constexpr int k_dspark_conf_in_dim = k_hidden_dim + k_dspark_markov_rank;
 inline constexpr int k_dspark_sparse_k = 64;
 inline constexpr int k_dspark_tap_ring_rows = 8;
 
+constexpr int dspark_conf_in_dim(int hidden, int markov_rank) noexcept {
+    return hidden + markov_rank;
+}
+
 struct DSparkWeights {
     int num_layers = k_mtp_layers;
+    int target_num_layers = k_num_layers;
     int hidden = k_hidden_dim;
     int vocab = k_vocab_size;
+    int moe_inter = k_moe_inter_dim;
     int experts = k_mtp_experts;
     int active_experts = k_mtp_experts;
     int top_k = k_mtp_top_k;
@@ -47,7 +52,9 @@ struct DSparkWeights {
     int o_lora_rank = k_o_lora_rank;
     int o_groups = k_o_groups;
     int markov_rank = k_dspark_markov_rank;
+    int conf_in_dim = dspark_conf_in_dim(k_hidden_dim, k_dspark_markov_rank);
     int hc_count = k_hc_count;
+    int32_t noise_token_id = k_dspark_noise_token_id;
     float rms_eps = k_rms_norm_eps;
     float swiglu_limit = k_swiglu_limit;
     float routed_scaling_factor = k_routed_scaling_factor;
@@ -73,6 +80,7 @@ struct DSparkStepMeta {
     int32_t ring_slots = k_window_ring_slots;
     float temperature = 0.0f;
     uint64_t seed = 0;
+    std::array<int32_t, k_dspark_max_draft> override_tokens{};
 };
 static_assert(std::is_trivially_copyable_v<DSparkStepMeta>);
 
@@ -149,6 +157,7 @@ class DeepSeekDSpark final : public draft::Drafter {
     void stage_taps(const __nv_bfloat16* taps_bf16_dev, int n_rows, int base_pos, Stream stream);
     void commit_taps(int pos0, int n_acc, Stream stream);
     void forget_from(int pos) noexcept;
+    draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
 
     bool uses_mapped_meta() const noexcept { return static_cast<bool>(mapped_meta_); }
     const DSparkWeights& weights() const noexcept { return *weights_; }
@@ -223,5 +232,12 @@ class DeepSeekDSpark final : public draft::Drafter {
 };
 
 static_assert(std::is_same_v<decltype(&DeepSeekDSpark::clear_caches), void (DeepSeekDSpark::*)()>);
+
+std::unique_ptr<draft::Drafter> make_hybrid_dspark(std::unique_ptr<DSparkWeights> weights,
+                                                   const draft::SharedWeights& shared,
+                                                   const draft::Settings& settings,
+                                                   const gpu::Facts& facts,
+                                                   const gpu::Paths& paths, int max_ctx_tokens,
+                                                   Stream stream);
 
 }  // namespace seppia::models::deepseek

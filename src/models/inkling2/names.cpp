@@ -164,18 +164,24 @@ bool is_sliding_only_role(TensorRole role) noexcept {
     }
 }
 
-bool is_valid_key(TensorRole role, int layer) noexcept {
+bool is_valid_key(TensorRole role, int layer,
+                  const seppia::models::inkling2::ArchParams& arch) noexcept {
     if (!is_layer_role(role)) return layer == -1;
-    if (layer < 0 || layer >= seppia::models::inkling2::k_layers) return false;
+    if (layer < 0 || layer >= arch.layers) return false;
     if (role == TensorRole::attn_res_query && layer == 0) return false;
-    if (is_loop_only_role(role) && !is_loop_layer(layer)) return false;
-    if (is_full_only_role(role) && !is_full_layer(layer)) return false;
-    if (is_sliding_only_role(role) && is_full_layer(layer)) return false;
+    if (is_loop_only_role(role) && !arch.is_loop_layer(layer)) return false;
+    if (is_full_only_role(role) && !arch.is_full_layer(layer)) return false;
+    if (is_sliding_only_role(role) && arch.is_full_layer(layer)) return false;
     return true;
 }
 
-void require_valid_key(TensorRole role, int layer) {
-    if (!is_valid_key(role, layer)) {
+bool is_valid_key(TensorRole role, int layer) noexcept {
+    return is_valid_key(role, layer, seppia::models::inkling2::ArchParams::production());
+}
+
+void require_valid_key(TensorRole role, int layer,
+                       const seppia::models::inkling2::ArchParams& arch) {
+    if (!is_valid_key(role, layer, arch)) {
         throw std::invalid_argument("name_map: invalid layer " + std::to_string(layer) + " for role");
     }
 }
@@ -234,14 +240,20 @@ void validate_gguf_arch(std::string_view arch) {
                              "'; expected 'inkling2_loop'");
 }
 
-std::string canonical_name(TensorRole role, int layer) {
-    require_valid_key(role, layer);
+std::string canonical_name(TensorRole role, int layer,
+                           const seppia::models::inkling2::ArchParams& arch) {
+    require_valid_key(role, layer, arch);
     if (!is_layer_role(role)) return std::string(find_global(role).canonical);
     return "layers." + std::to_string(layer) + "." + std::string(find_layer(role).canonical_suffix);
 }
 
-std::string safetensors_name(TensorRole role, int layer) {
-    require_valid_key(role, layer);
+std::string canonical_name(TensorRole role, int layer) {
+    return canonical_name(role, layer, seppia::models::inkling2::ArchParams::production());
+}
+
+std::string safetensors_name(TensorRole role, int layer,
+                             const seppia::models::inkling2::ArchParams& arch) {
+    require_valid_key(role, layer, arch);
     if (!is_layer_role(role)) return std::string(find_global(role).safetensors);
     if (role == TensorRole::attn_res_query) {
         return "model.llm.attn_res.attn_queries." + std::to_string(layer - 1);
@@ -256,8 +268,13 @@ std::string safetensors_name(TensorRole role, int layer) {
     return "model.llm.layers." + std::to_string(layer) + "." + std::string(suffix);
 }
 
-std::string gguf_name(TensorRole role, int layer) {
-    require_valid_key(role, layer);
+std::string safetensors_name(TensorRole role, int layer) {
+    return safetensors_name(role, layer, seppia::models::inkling2::ArchParams::production());
+}
+
+std::string gguf_name(TensorRole role, int layer,
+                      const seppia::models::inkling2::ArchParams& arch) {
+    require_valid_key(role, layer, arch);
     if (!is_layer_role(role)) {
         const std::string_view name = find_global(role).gguf;
         if (name.empty()) {
@@ -272,6 +289,10 @@ std::string gguf_name(TensorRole role, int layer) {
     return "blk." + std::to_string(layer) + "." + std::string(suffix);
 }
 
+std::string gguf_name(TensorRole role, int layer) {
+    return gguf_name(role, layer, seppia::models::inkling2::ArchParams::production());
+}
+
 std::string gguf_scale_name(std::string_view tensor_name) {
     if (tensor_name.empty()) {
         throw std::invalid_argument("name_map: empty GGUF tensor name for scale");
@@ -283,19 +304,24 @@ std::string gguf_scale_name(std::string_view tensor_name) {
     return std::string(tensor_name) + ".scale";
 }
 
-GptqNames gptq_names(TensorRole role, int layer) {
+GptqNames gptq_names(TensorRole role, int layer,
+                     const seppia::models::inkling2::ArchParams& arch) {
     std::string base;
     if (role == TensorRole::unembed) {
         if (layer != -1) throw std::invalid_argument("name_map: unembed GPTQ role takes layer = -1");
         base = "unembed";
     } else if (role == TensorRole::attn_wproj || role == TensorRole::attn_wo) {
-        require_valid_key(role, layer);
+        require_valid_key(role, layer, arch);
         base = "layers." + std::to_string(layer) +
                (role == TensorRole::attn_wproj ? ".attn.wproj" : ".attn.wo");
     } else {
         throw std::invalid_argument("name_map: role does not support GPTQ override");
     }
     return GptqNames{base + ".qweight", base + ".scales", base + ".qzeros"};
+}
+
+GptqNames gptq_names(TensorRole role, int layer) {
+    return gptq_names(role, layer, seppia::models::inkling2::ArchParams::production());
 }
 
 std::optional<TensorKey> parse_canonical(std::string_view name) {
@@ -420,18 +446,21 @@ std::optional<std::string> canonical_to_gguf(std::string_view name) {
 namespace seppia::models::inkling2 {
 namespace {
 
-std::optional<lora::Alias> map_lora_alias(const void*, std::string_view raw_key) {
+std::optional<lora::Alias> map_lora_alias(const void* ctx, std::string_view raw_key) {
     using seppia::model::TensorRole;
     using seppia::model::canonical_name;
+
+    static const ArchParams k_prod = ArchParams::production();
+    const ArchParams& arch = ctx != nullptr ? *static_cast<const ArchParams*>(ctx) : k_prod;
 
     std::string_view key = lora::strip_weight_suffix(raw_key);
     if (key.starts_with("llm.")) key.remove_prefix(4);
 
     if (key == "unembed" || key == "lm_head" || key == "output") {
-        return lora::Alias{canonical_name(TensorRole::unembed), 0, false};
+        return lora::Alias{canonical_name(TensorRole::unembed, -1, arch), 0, false};
     }
     if (key == "embed" || key == "embed_tokens" || key == "token_embd") {
-        return lora::Alias{canonical_name(TensorRole::embed), 0, false};
+        return lora::Alias{canonical_name(TensorRole::embed, -1, arch), 0, false};
     }
 
     std::string_view rest;
@@ -450,45 +479,45 @@ std::optional<lora::Alias> map_lora_alias(const void*, std::string_view raw_key)
         const char ch = rest[i];
         if (ch < '0' || ch > '9') return std::nullopt;
         layer = layer * 10 + (ch - '0');
-        if (layer >= k_layers) return std::nullopt;
+        if (layer >= arch.layers) return std::nullopt;
     }
     const std::string_view part = rest.substr(dot + 1);
-    const std::string wproj_key = canonical_name(TensorRole::attn_wproj, layer);
+    const std::string wproj_key = canonical_name(TensorRole::attn_wproj, layer, arch);
 
     if (part == "attn.wproj" || part == "attn_qkv") return lora::Alias{wproj_key, 0, false};
     if (part == "attn.wq_du" || part == "attn.wq" || part == "attn_q") {
-        return lora::Alias{wproj_key, k_seg_begin[seg_index(Seg::q)], false};
+        return lora::Alias{wproj_key, arch.seg_begin_of(Seg::q), false};
     }
     if (part == "attn.gate_attn" || part == "attn.wgate" || part == "attn_gate") {
-        return lora::Alias{wproj_key, k_seg_begin[seg_index(Seg::gate)], false};
+        return lora::Alias{wproj_key, arch.seg_begin_of(Seg::gate), false};
     }
     if (part == "attn.wr_du" || part == "attn.wr" || part == "attn_rel") {
-        return lora::Alias{wproj_key, k_seg_begin[seg_index(Seg::rel)], false};
+        return lora::Alias{wproj_key, arch.seg_begin_of(Seg::rel), false};
     }
     if (part == "attn.attn_sink_proj" || part == "attn.wsink" || part == "attn_sink_proj") {
-        return lora::Alias{wproj_key, k_seg_begin[seg_index(Seg::sink)], false};
+        return lora::Alias{wproj_key, arch.seg_begin_of(Seg::sink), false};
     }
     if (part == "attn.wk_dv" || part == "attn.wk" || part == "attn_k") {
-        return lora::Alias{wproj_key, k_seg_begin[seg_index(Seg::k)], false};
+        return lora::Alias{wproj_key, arch.seg_begin_of(Seg::k), false};
     }
     if (part == "attn.wv_dv" || part == "attn.wv" || part == "attn_v") {
-        return lora::Alias{wproj_key, k_seg_begin[seg_index(Seg::v)], false};
+        return lora::Alias{wproj_key, arch.seg_begin_of(Seg::v), false};
     }
-    if (is_full_layer(layer)) {
+    if (arch.is_full_layer(layer)) {
         if (part == "attn.k_sconv.weight_proj" || part == "attn.wk_dyn" ||
             part == "attn_k_conv_proj") {
-            return lora::Alias{wproj_key, k_seg_begin[seg_index(Seg::k_dyn)], false};
+            return lora::Alias{wproj_key, arch.seg_begin_of(Seg::k_dyn), false};
         }
         if (part == "attn.v_sconv.weight_proj" || part == "attn.wv_dyn" ||
             part == "attn_v_conv_proj") {
-            return lora::Alias{wproj_key, k_seg_begin[seg_index(Seg::v_dyn)], false};
+            return lora::Alias{wproj_key, arch.seg_begin_of(Seg::v_dyn), false};
         }
     }
     if (part == "attn.wo_ud" || part == "attn.wo" || part == "attn_output") {
-        return lora::Alias{canonical_name(TensorRole::attn_wo, layer), 0, false};
+        return lora::Alias{canonical_name(TensorRole::attn_wo, layer, arch), 0, false};
     }
     if (part == "mlp.gate" || part == "mlp.router" || part == "ffn_gate_inp") {
-        return lora::Alias{canonical_name(TensorRole::router_weight, layer), 0, false};
+        return lora::Alias{canonical_name(TensorRole::router_weight, layer, arch), 0, false};
     }
     if (part == "mlp.experts.w1" || part == "mlp.experts.gate_proj" || part == "ffn_gate_exps") {
         return lora::Alias{lora_expert_key(layer, "w1"), 0, false};
@@ -500,7 +529,7 @@ std::optional<lora::Alias> map_lora_alias(const void*, std::string_view raw_key)
         return lora::Alias{lora_expert_key(layer, "w2"), 0, false};
     }
 
-    if (is_loop_layer(layer)) {
+    if (arch.is_loop_layer(layer)) {
         struct CtrlMap {
             std::string_view hf;
             std::string_view canonical;
@@ -535,7 +564,7 @@ std::optional<lora::Alias> map_lora_alias(const void*, std::string_view raw_key)
         }};
         for (const CtrlMap& cm : k_ctrl_maps) {
             if (part == cm.hf || part == cm.canonical || part == cm.gguf) {
-                return lora::Alias{canonical_name(cm.role, layer), 0, false};
+                return lora::Alias{canonical_name(cm.role, layer, arch), 0, false};
             }
         }
     }
@@ -548,27 +577,29 @@ std::string lora_expert_key(int layer, std::string_view proj) {
     return "layers." + std::to_string(layer) + ".mlp.experts." + std::string(proj);
 }
 
-std::vector<lora::Linear> lora_linears(int emb_rows) {
+std::vector<lora::Linear> lora_linears(int emb_rows, const ArchParams& arch) {
     using seppia::model::TensorRole;
     using seppia::model::canonical_name;
 
     std::vector<lora::Linear> out;
-    out.reserve(static_cast<std::size_t>(k_layers) * 12 + 2);
-    const int eff_emb_rows = emb_rows > 0 ? emb_rows : k_vocab_padded;
-    out.push_back({canonical_name(TensorRole::embed), eff_emb_rows, k_hidden,
-                   eff_emb_rows > k_vocab_unpadded ? k_vocab_unpadded : 0});
-    out.push_back({canonical_name(TensorRole::unembed), std::max(k_vocab_padded, k_logits_stride),
-                   k_hidden, k_vocab_unpadded});
+    out.reserve(static_cast<std::size_t>(arch.layers) * 12 + 2);
+    const int eff_emb_rows = emb_rows > 0 ? emb_rows : arch.vocab_padded;
+    out.push_back({canonical_name(TensorRole::embed, -1, arch), eff_emb_rows, arch.hidden,
+                   eff_emb_rows > arch.vocab_unpadded ? arch.vocab_unpadded : 0});
+    out.push_back({canonical_name(TensorRole::unembed, -1, arch),
+                   std::max(arch.vocab_padded, arch.logits_stride), arch.hidden,
+                   arch.vocab_unpadded});
 
-    for (int l = 0; l < k_layers; ++l) {
-        out.push_back({canonical_name(TensorRole::attn_wproj, l), proj_rows(is_full_layer(l)),
-                       k_hidden});
-        out.push_back({canonical_name(TensorRole::attn_wo, l), k_hidden, k_q_heads * k_head_dim});
-        out.push_back({canonical_name(TensorRole::router_weight, l), k_experts, k_hidden});
-        out.push_back({lora_expert_key(l, "w1"), k_inter, k_hidden, 0, false, k_experts});
-        out.push_back({lora_expert_key(l, "w3"), k_inter, k_hidden, 0, false, k_experts});
-        out.push_back({lora_expert_key(l, "w2"), k_hidden, k_inter, 0, false, k_experts});
-        if (is_loop_layer(l)) {
+    for (int l = 0; l < arch.layers; ++l) {
+        out.push_back({canonical_name(TensorRole::attn_wproj, l, arch),
+                       arch.proj_rows(arch.is_full_layer(l)), arch.hidden});
+        out.push_back({canonical_name(TensorRole::attn_wo, l, arch), arch.hidden, arch.q_dim()});
+        out.push_back(
+            {canonical_name(TensorRole::router_weight, l, arch), arch.experts, arch.hidden});
+        out.push_back({lora_expert_key(l, "w1"), arch.inter, arch.hidden, 0, false, arch.experts});
+        out.push_back({lora_expert_key(l, "w3"), arch.inter, arch.hidden, 0, false, arch.experts});
+        out.push_back({lora_expert_key(l, "w2"), arch.hidden, arch.inter, 0, false, arch.experts});
+        if (arch.is_loop_layer(l)) {
             constexpr std::array<TensorRole, 4> k_down = {
                 TensorRole::loop_attn_down,
                 TensorRole::loop_k_down,
@@ -582,18 +613,20 @@ std::vector<lora::Linear> lora_linears(int emb_rows) {
                 TensorRole::loop_mlp_forget,  TensorRole::loop_mlp_gain,
             };
             for (TensorRole r : k_down) {
-                out.push_back({canonical_name(r, l), k_gate_rank, 2 * k_hidden});
+                out.push_back(
+                    {canonical_name(r, l, arch), arch.gate_rank, 2 * arch.hidden});
             }
             for (TensorRole r : k_up) {
-                out.push_back({canonical_name(r, l), k_hidden, k_gate_rank});
+                out.push_back({canonical_name(r, l, arch), arch.hidden, arch.gate_rank});
             }
         }
     }
     return out;
 }
 
-lora::KeyOps lora_policy(std::string expected_arch) {
+lora::KeyOps lora_policy(std::string expected_arch, const ArchParams* arch) {
     lora::KeyOps p{};
+    p.ctx = arch;
     p.alias = &map_lora_alias;
     p.expected_arch = std::move(expected_arch);
     return p;

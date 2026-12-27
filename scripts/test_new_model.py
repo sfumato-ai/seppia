@@ -47,9 +47,10 @@ def collect_model_and_test_files(root: Path, family: str) -> set[str]:
         for p in fam_dir.rglob("*"):
             if p.is_file():
                 found.add(p.relative_to(root).as_posix())
-    cpu_test = root / "tests" / "cpu" / "models" / f"{family}.cpp"
-    if cpu_test.is_file():
-        found.add(cpu_test.relative_to(root).as_posix())
+    for ext in (".h", ".cpp"):
+        syn = root / "tests" / "common" / "synthetic" / f"{family}{ext}"
+        if syn.is_file():
+            found.add(syn.relative_to(root).as_posix())
     return found
 
 
@@ -88,6 +89,7 @@ def test_validation_and_dry_run() -> None:
             "CMakeLists.txt",
             "seppia_models_common_host",
             "seppia_models_registry_host",
+            "tests/common/synthetic/solaris.cpp",
             "tests/golden/logits/solaris/",
         ):
             assert marker in dry.stdout, f"missing registration snippet for {marker}"
@@ -108,6 +110,8 @@ def assert_template_invariants(
     assert "FamilyCaps{" in probe_cpp and ".has_runtime = true" in probe_cpp, (
         f"{family}: probe.cpp must emit FamilyCaps with has_runtime = true"
     )
+    for field in (".supports_lora =", ".supports_logprobs =", ".supported_kv_mask =", ".supported_drafter_mask ="):
+        assert field in probe_cpp, f"{family}: probe.cpp must emit {field}"
     assert ".batch =" in probe_cpp and "BatchSpec{" in probe_cpp, (
         f"{family}: probe.cpp must emit FamilyCaps::batch"
     )
@@ -117,6 +121,8 @@ def assert_template_invariants(
     internal_h = (fam_dir / "internal.h").read_text(encoding="utf-8")
     assert "nn::RmsNorm<__nv_bfloat16>" in internal_h, f"{family}: RmsNorm must specify template arg"
     assert '#include "models/common/batch.h"' in internal_h, f"{family}: must use shared models/common/batch.h"
+    assert f'#include "models/{family}/probe.h"' in internal_h, f"{family}: internal.h must include probe.h"
+    assert "FamilyCaps family_caps() const noexcept override { return family().caps; }" in internal_h
     assert "pick_step_row_bucket" not in internal_h, f"{family}: must not define per-family pick_step_row_bucket"
     assert "BatchSpec batch_spec() const noexcept override;" in internal_h
     assert "void warm_batch_graphs(" in internal_h
@@ -136,12 +142,14 @@ def assert_template_invariants(
     assert "model::prepare_graph(" in state_cpp, f"{family}: warm_batch_graphs must use model::prepare_graph"
     prompt_cpp = (fam_dir / "prompt.cpp").read_text(encoding="utf-8")
     assert "text::ChatDialect d{};" in prompt_cpp, f"{family}: avoid -Wmissing-field-initializers on ChatDialect"
-    cpu_test = (root / "tests" / "cpu" / "models" / f"{family}.cpp").read_text(encoding="utf-8")
-    assert f'seppia::test::run("models_{family}"' in cpu_test
+    syn_h = (root / "tests" / "common" / "synthetic" / f"{family}.h").read_text(encoding="utf-8")
+    syn_cpp = (root / "tests" / "common" / "synthetic" / f"{family}.cpp").read_text(encoding="utf-8")
+    assert f"const SyntheticFamily& {family}_synthetic() noexcept;" in syn_h
+    assert f".id = models::ArchFamily::{family}" in syn_cpp
+    assert not (root / "tests" / "cpu" / "models" / f"{family}.cpp").exists()
     if is_moe:
         load_host = (fam_dir / "load_host.cpp").read_text(encoding="utf-8")
         assert "plan.has_spilled_experts" in load_host and "plan.spill_experts" not in load_host
-        assert "plan.has_spilled_experts" in cpu_test and "plan.spill_experts" not in cpu_test
         fwd_file = fam_dir / ("decode.cpp" if multi_phase else "forward.cpp")
         fwd_src = fwd_file.read_text(encoding="utf-8")
         assert "kernels::moe::decode_chunk_limit(" in fwd_src, f"{family}: MoE scaffold must use SSOT decode_chunk_limit"
@@ -173,7 +181,8 @@ def test_scaffold_combinations_and_linters() -> None:
                 "src/models/acme/load.cpp",
                 "src/models/acme/state.cpp",
                 "src/models/acme/forward.cpp",
-                "tests/cpu/models/acme.cpp",
+                "tests/common/synthetic/acme.h",
+                "tests/common/synthetic/acme.cpp",
             },
         ),
         (
@@ -204,7 +213,8 @@ def test_scaffold_combinations_and_linters() -> None:
                 "src/models/helios/spec.cpp",
                 "src/models/helios/vision.h",
                 "src/models/helios/vision.cpp",
-                "tests/cpu/models/helios.cpp",
+                "tests/common/synthetic/helios.h",
+                "tests/common/synthetic/helios.cpp",
             },
         ),
         (
@@ -231,7 +241,8 @@ def test_scaffold_combinations_and_linters() -> None:
                 "src/models/orion/dspark/load.cpp",
                 "src/models/orion/dspark/forward.cpp",
                 "src/models/orion/spec.cpp",
-                "tests/cpu/models/orion.cpp",
+                "tests/common/synthetic/orion.h",
+                "tests/common/synthetic/orion.cpp",
             },
         ),
         (
@@ -255,7 +266,8 @@ def test_scaffold_combinations_and_linters() -> None:
                 "src/models/vega/spec.cpp",
                 "src/models/vega/vision.h",
                 "src/models/vega/vision.cpp",
-                "tests/cpu/models/vega.cpp",
+                "tests/common/synthetic/vega.h",
+                "tests/common/synthetic/vega.cpp",
             },
         ),
     ]

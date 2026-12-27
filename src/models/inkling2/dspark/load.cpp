@@ -155,8 +155,20 @@ void copy_small_host_pinned(void* dst_dev, const void* src_host, std::size_t byt
 Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
                const std::filesystem::path& model_path, const SharedWeights& shared_weights,
                int max_ctx_tokens, Stream stream, bool emit_linear_tree,
-               std::size_t vram_floor_bytes)
-    : facts_(facts),
+               std::size_t vram_floor_bytes, const models::inkling2::ArchParams& arch)
+    : arch_(arch),
+      hidden_(arch.hidden),
+      q_heads_(arch.q_heads),
+      kv_heads_(arch.kv_heads),
+      head_dim_(arch.head_dim),
+      q_dim_(arch.q_dim()),
+      kv_dim_(arch.kv_dim()),
+      qkv_rows_(arch.q_dim() + 2 * arch.kv_dim()),
+      window_(arch.window),
+      local_slots_(arch.window + k_block),
+      logits_stride_(arch.logits_stride),
+      image_placeholder_id_(arch.image_placeholder_token_id),
+      facts_(facts),
       use_cuda_graphs_(use_cuda_graphs),
       emit_linear_tree_(emit_linear_tree),
       ctx_(max_ctx_tokens),
@@ -167,24 +179,27 @@ Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_
                      shared_.unembed.data != nullptr,
                  "draft::dspark: missing shared target weights");
     SEPPIA_CHECK(shared_.embed.format == weights::DenseFormat::bf16 &&
-                     shared_.embed.cols == k_hidden,
-                 "draft::dspark: shared embed must be BF16 [vocab, 2304]");
-    SEPPIA_CHECK(shared_.unembed.cols == k_hidden &&
+                     shared_.embed.cols == hidden_,
+                 "draft::dspark: shared embed must be BF16 [vocab, hidden]");
+    SEPPIA_CHECK(shared_.unembed.cols == hidden_ &&
                      shared_.unembed.rows >= kd::k_candidates &&
-                     shared_.unembed.rows <= k_logits_stride_elems,
+                     shared_.unembed.rows <= logits_stride_,
                  "draft::dspark: shared unembed has invalid dimensions");
 
     vocab_ = (shared_.valid_vocab_size > 0) ? shared_.valid_vocab_size : shared_.unembed.rows;
     SEPPIA_CHECK(vocab_ >= kd::k_candidates && vocab_ <= shared_.unembed.rows &&
-                     vocab_ <= k_logits_stride_elems,
+                     vocab_ <= logits_stride_,
                  "draft::dspark: invalid valid_vocab_size");
+    context_rows_ = arch_.is_prod() ? k_context_rows : std::min(k_context_rows, 16);
     compact_vram_ = shared_.unembed.format != weights::DenseFormat::bf16 &&
                     shared_.unembed.format != weights::DenseFormat::fp8;
-    SEPPIA_CHECK(facts_.has_coop_launch,
-                 "draft::dspark: cooperative launch required for markov_decode");
-    markov_grid_ctas_ = kd::markov_decode_grid_ctas(facts_.sms);
-    SEPPIA_CHECK(markov_grid_ctas_ >= 32,
-                 "draft::dspark: insufficient SM occupancy for markov_decode");
+    if (arch_.is_prod()) {
+        SEPPIA_CHECK(facts_.has_coop_launch,
+                     "draft::dspark: cooperative launch required for markov_decode");
+        markov_grid_ctas_ = kd::markov_decode_grid_ctas(facts_.sms);
+        SEPPIA_CHECK(markov_grid_ctas_ >= 32,
+                     "draft::dspark: insufficient SM occupancy for markov_decode");
+    }
     paths_.l2_hints =
         facts_.has_l2_evict_first ? gpu::L2HintMode::evict_first : gpu::L2HintMode::off;
     paths_.pdl = facts_.has_pdl ? gpu::PdlMode::on : gpu::PdlMode::off;
@@ -193,17 +208,19 @@ Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_
     min_confidence_explicit_ = settings.min_confidence_explicit;
     tree_opt_in_ = env::flag("SEPPIA_TREE_SPEC").value_or(false);
 
-    constexpr std::size_t k_dspark_kv_bytes_per_token = 4u * k_global_slot_bytes;
+    const std::size_t kv_bytes_per_token = 4u * global_slot_bytes();
     const std::size_t usable_vram = cuda::available_vram_above_floor(-1, vram_floor_bytes);
     ctx_ = models::inkling2::plan_dspark_ctx_tokens(max_ctx_tokens, usable_vram,
-                                                    k_dspark_kv_bytes_per_token, k_block);
+                                                    kv_bytes_per_token, k_block);
     if (ctx_ < max_ctx_tokens) {
         perf::state().note("dspark_ctx_vram_clamped",
                            "inkling2::dspark: clamped DSpark KV ring to available VRAM headroom");
     }
+    const std::size_t base_va = arch_.is_prod() ? k_heap_va_reserve_bytes : (std::size_t{64} << 20);
     const std::size_t need_va =
-        static_cast<std::size_t>(ctx_) * k_dspark_kv_bytes_per_token * 2u + (std::size_t{1} << 30);
-    if (cuda::vmm_supported()) heap_.reserve(std::max(k_heap_va_reserve_bytes, need_va));
+        static_cast<std::size_t>(ctx_) * kv_bytes_per_token * 2u +
+        (arch_.is_prod() ? (std::size_t{1} << 30) : (std::size_t{32} << 20));
+    if (cuda::vmm_supported()) heap_.reserve(std::max(base_va, need_va));
     activity_done_ = cuda::Event::create(cudaEventDisableTiming);
     const std::filesystem::path weights_file = resolve_weights_file(settings, model_path);
     load_weights(weights_file, stream);
@@ -250,9 +267,15 @@ void Dspark::load_weights(const std::filesystem::path& weights_file, Stream stre
 
     const checkpoint::TensorInfo& gate0 = bundle.require("layers.0.mlp.gate_proj.weight");
     inter_ = static_cast<int>(tensor_rows(bundle, gate0));
-    SEPPIA_CHECK(inter_ > 0 && tensor_cols(bundle, gate0) == k_hidden,
+    SEPPIA_CHECK(inter_ > 0 && tensor_cols(bundle, gate0) == hidden_,
                  "draft::dspark: invalid layers.0.mlp.gate_proj.weight shape");
-    use_int4_ = (inter_ == 9216);
+    use_int4_ = arch_.is_prod() && (inter_ == 9216);
+
+    const checkpoint::TensorInfo& w1_probe = bundle.require("markov_head.markov_w1.weight");
+    rank_ = static_cast<int>(tensor_cols(bundle, w1_probe));
+    SEPPIA_CHECK(rank_ > 0 && rank_ <= kd::k_rank, "draft::dspark: invalid markov rank");
+    rnn_in_ = 2 * rank_ + 2 * hidden_;
+    rnn_out_ = 3 * rank_;
 
     const auto require_checked = [&](const std::string& name,
                                      const std::vector<int64_t>& shape) -> const checkpoint::TensorInfo& {
@@ -308,9 +331,12 @@ void Dspark::load_weights(const std::filesystem::path& weights_file, Stream stre
         alpha_ = d_alpha;
     }
 
-    const std::size_t cat_rows_bytes = std::size_t(2) * inter_ * k_hidden * sizeof(uint16_t);
+    const std::size_t cat_rows_bytes =
+        std::size_t(2) * static_cast<std::size_t>(inter_) * static_cast<std::size_t>(hidden_) *
+        sizeof(uint16_t);
     const std::size_t qkv_stage_bytes =
-        std::size_t(3) * 2 * kd::k_kv_dim * k_hidden * sizeof(uint16_t);
+        std::size_t(3) * 2 * static_cast<std::size_t>(kv_dim_) * static_cast<std::size_t>(hidden_) *
+        sizeof(uint16_t);
     cuda::DeviceBuffer cat(std::max(cat_rows_bytes, qkv_stage_bytes));
 
     const auto upload_cat =
@@ -330,9 +356,20 @@ void Dspark::load_weights(const std::filesystem::path& weights_file, Stream stre
         };
 
     const auto quantize_fp8_cat =
-        [&](std::initializer_list<std::pair<std::string, int64_t>> parts, int64_t cols = k_hidden) {
+        [&](std::initializer_list<std::pair<std::string, int64_t>> parts, int64_t cols) {
             const int64_t rows = upload_cat(parts, cols);
             auto* base = static_cast<uint16_t*>(cat.data());
+            if (!arch_.is_prod()) {
+                const std::size_t bytes =
+                    static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) *
+                    sizeof(uint16_t);
+                void* d = heap_.alloc(bytes);
+                CUDA_CHECK(cudaMemcpyAsync(d, base, bytes, cudaMemcpyDeviceToDevice, stream));
+                return weights::Dense{
+                    d, nullptr, nullptr, nullptr, static_cast<int>(rows), static_cast<int>(cols), 0,
+                    weights::DenseFormat::bf16,
+                };
+            }
             void* q = heap_.alloc(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols));
             auto* scales = static_cast<float*>(heap_.alloc(static_cast<std::size_t>(rows) * sizeof(float)));
             kdense::quantize_fp8_rows(base, static_cast<int>(rows), static_cast<int>(cols), q, scales,
@@ -344,7 +381,7 @@ void Dspark::load_weights(const std::filesystem::path& weights_file, Stream stre
         };
 
     const auto quantize_i4_cat =
-        [&](std::initializer_list<std::pair<std::string, int64_t>> parts, int64_t cols = k_hidden) {
+        [&](std::initializer_list<std::pair<std::string, int64_t>> parts, int64_t cols) {
             const int64_t rows = upload_cat(parts, cols);
             auto* base = static_cast<uint16_t*>(cat.data());
             const std::size_t nib_bytes =
@@ -363,7 +400,7 @@ void Dspark::load_weights(const std::filesystem::path& weights_file, Stream stre
         auto kv_name = [](int l, const char* x) {
             return "layers." + std::to_string(l) + ".self_attn." + x + "_proj_ctx.weight";
         };
-        const std::vector<int64_t> kv_shape{kd::k_kv_dim, k_hidden};
+        const std::vector<int64_t> kv_shape{kv_dim_, hidden_};
         if (!compact_vram_ && !use_int4_) {
             const uint16_t* all = persist_bf16({
                 {kv_name(0, "k"), kv_shape},
@@ -375,21 +412,22 @@ void Dspark::load_weights(const std::filesystem::path& weights_file, Stream stre
             });
             for (int l = 0; l < kd::k_layers; ++l) {
                 layers_[static_cast<std::size_t>(l)].wkv_ctx =
-                    all + std::size_t(l) * 2 * kd::k_kv_dim * k_hidden;
+                    all + std::size_t(l) * 2 * static_cast<std::size_t>(kv_dim_) *
+                              static_cast<std::size_t>(hidden_);
             }
         }
         const std::initializer_list<std::pair<std::string, int64_t>> kv_parts = {
-            {kv_name(0, "k"), kd::k_kv_dim},
-            {kv_name(0, "v"), kd::k_kv_dim},
-            {kv_name(1, "k"), kd::k_kv_dim},
-            {kv_name(1, "v"), kd::k_kv_dim},
-            {kv_name(2, "k"), kd::k_kv_dim},
-            {kv_name(2, "v"), kd::k_kv_dim},
+            {kv_name(0, "k"), kv_dim_},
+            {kv_name(0, "v"), kv_dim_},
+            {kv_name(1, "k"), kv_dim_},
+            {kv_name(1, "v"), kv_dim_},
+            {kv_name(2, "k"), kv_dim_},
+            {kv_name(2, "v"), kv_dim_},
         };
         if (use_int4_) {
-            wkv_all_i4_ = quantize_i4_cat(kv_parts);
+            wkv_all_i4_ = quantize_i4_cat(kv_parts, hidden_);
         } else {
-            wkv_all_ = quantize_fp8_cat(kv_parts);
+            wkv_all_ = quantize_fp8_cat(kv_parts, hidden_);
         }
     }
 
@@ -397,45 +435,45 @@ void Dspark::load_weights(const std::filesystem::path& weights_file, Stream stre
         const std::string p = "layers." + std::to_string(l) + ".";
         const std::string a = p + "self_attn.";
         Layer& L = layers_[static_cast<std::size_t>(l)];
-        L.in_norm = persist_bf16({{p + "input_layernorm.weight", {k_hidden}}});
-        L.post_norm = persist_bf16({{p + "post_attention_layernorm.weight", {k_hidden}}});
-        L.ctx_norm = persist_bf16({{p + "dflare_norm.weight", {k_hidden}}});
-        L.q_norm = persist_bf16({{a + "q_norm.weight", {kd::k_head_dim}}});
-        L.k_norm = persist_bf16({{a + "k_norm.weight", {kd::k_head_dim}}});
-        L.k_norm_ctx = persist_bf16({{a + "k_norm_ctx.weight", {kd::k_head_dim}}});
+        L.in_norm = persist_bf16({{p + "input_layernorm.weight", {hidden_}}});
+        L.post_norm = persist_bf16({{p + "post_attention_layernorm.weight", {hidden_}}});
+        L.ctx_norm = persist_bf16({{p + "dflare_norm.weight", {hidden_}}});
+        L.q_norm = persist_bf16({{a + "q_norm.weight", {head_dim_}}});
+        L.k_norm = persist_bf16({{a + "k_norm.weight", {head_dim_}}});
+        L.k_norm_ctx = persist_bf16({{a + "k_norm_ctx.weight", {head_dim_}}});
         const std::initializer_list<std::pair<std::string, int64_t>> qkv_parts = {
-            {a + "q_proj.weight", kd::k_q_dim},
-            {a + "k_proj.weight", kd::k_kv_dim},
-            {a + "v_proj.weight", kd::k_kv_dim},
+            {a + "q_proj.weight", q_dim_},
+            {a + "k_proj.weight", kv_dim_},
+            {a + "v_proj.weight", kv_dim_},
         };
         const std::initializer_list<std::pair<std::string, int64_t>> gu_parts = {
             {p + "mlp.gate_proj.weight", inter_},
             {p + "mlp.up_proj.weight", inter_},
         };
         if (use_int4_) {
-            L.qkv_i4 = quantize_i4_cat(qkv_parts);
-            L.gate_up_i4 = quantize_i4_cat(gu_parts);
-            L.wo_i4 = quantize_i4_cat({{a + "o_proj.weight", k_hidden}}, kd::k_q_dim);
-            L.w_down_i4 = quantize_i4_cat({{p + "mlp.down_proj.weight", k_hidden}}, inter_);
+            L.qkv_i4 = quantize_i4_cat(qkv_parts, hidden_);
+            L.gate_up_i4 = quantize_i4_cat(gu_parts, hidden_);
+            L.wo_i4 = quantize_i4_cat({{a + "o_proj.weight", hidden_}}, q_dim_);
+            L.w_down_i4 = quantize_i4_cat({{p + "mlp.down_proj.weight", hidden_}}, inter_);
         } else {
-            L.qkv = quantize_fp8_cat(qkv_parts);
-            L.gate_up = quantize_fp8_cat(gu_parts);
-            L.wo = quantize_fp8_cat({{a + "o_proj.weight", k_hidden}}, kd::k_q_dim);
-            L.w_down = quantize_fp8_cat({{p + "mlp.down_proj.weight", k_hidden}}, inter_);
+            L.qkv = quantize_fp8_cat(qkv_parts, hidden_);
+            L.gate_up = quantize_fp8_cat(gu_parts, hidden_);
+            L.wo = quantize_fp8_cat({{a + "o_proj.weight", hidden_}}, q_dim_);
+            L.w_down = quantize_fp8_cat({{p + "mlp.down_proj.weight", hidden_}}, inter_);
         }
     }
 
-    final_norm_ = persist_bf16({{"norm.weight", {k_hidden}}});
-    mask_embed_ = persist_bf16({{"mask_embed", {k_hidden}}});
+    final_norm_ = persist_bf16({{"norm.weight", {hidden_}}});
+    mask_embed_ = persist_bf16({{"mask_embed", {hidden_}}});
 
     const std::string mh = "markov_head.";
     {
         const checkpoint::TensorInfo& w1 = bundle.require(mh + "markov_w1.weight");
         SEPPIA_CHECK(model::effective_tensor_shape(w1, 2).size() == 2 &&
-                         tensor_cols(bundle, w1) == kd::k_rank &&
-                         tensor_rows(bundle, w1) >= vocab_,
+                         tensor_cols(bundle, w1) == rank_ && tensor_rows(bundle, w1) >= vocab_,
                      "draft::dspark: invalid markov_w1.weight shape");
-        const std::size_t w1_bytes = std::size_t(vocab_) * kd::k_rank * sizeof(uint16_t);
+        const std::size_t w1_bytes =
+            std::size_t(vocab_) * static_cast<std::size_t>(rank_) * sizeof(uint16_t);
         std::optional<cuda::MappedHost> mapped = cuda::try_map(w1_bytes);
         if (!mapped.has_value()) {
             throw std::runtime_error("draft::dspark: unable to map markov_w1 within host RAM budget");
@@ -450,16 +488,16 @@ void Dspark::load_weights(const std::filesystem::path& weights_file, Stream stre
         } else {
             const std::vector<float> vals = model::read_tensor_f32(bundle, w1);
             auto* dst = static_cast<uint16_t*>(w1_host_.data());
-            const std::size_t n_elems = std::size_t(vocab_) * kd::k_rank;
+            const std::size_t n_elems = std::size_t(vocab_) * static_cast<std::size_t>(rank_);
             for (std::size_t i = 0; i < n_elems; ++i) dst[i] = f32_to_bf16(vals[i]);
         }
     }
 
-    rnn_w_ = persist_bf16({{mh + "rnn_proj.weight", {kd::k_rnn_out, kd::k_rnn_in}}});
-    rnn_b_ = persist_bf16({{mh + "rnn_proj.bias", {kd::k_rnn_out}}});
-    f_norm_ = persist_bf16({{mh + "dflare_norm.weight", {k_hidden}}});
-    hw_ = persist_bf16({{mh + "hidden_out.weight", {k_hidden, kd::k_rank}}});
-    hb_ = persist_bf16({{mh + "hidden_out.bias", {k_hidden}}});
+    rnn_w_ = persist_bf16({{mh + "rnn_proj.weight", {rnn_out_, rnn_in_}}});
+    rnn_b_ = persist_bf16({{mh + "rnn_proj.bias", {rnn_out_}}});
+    f_norm_ = persist_bf16({{mh + "dflare_norm.weight", {hidden_}}});
+    hw_ = persist_bf16({{mh + "hidden_out.weight", {hidden_, rank_}}});
+    hb_ = persist_bf16({{mh + "hidden_out.bias", {hidden_}}});
 
     cuda::sync_setup(stream);
 
@@ -497,23 +535,23 @@ void Dspark::init_scratch_and_shortlist(const std::optional<std::filesystem::pat
         perf::state().note("dspark_pageable_stage",
                            "host RAM tight; DSpark note_prompt staging fell back to pageable RAM");
     }
-    add_scratch_.reserve(static_cast<std::size_t>(k_context_rows));
-    short_extra_.reserve(static_cast<std::size_t>(k_context_rows));
-    checkpoint_extra_.reserve(static_cast<std::size_t>(k_context_rows));
+    add_scratch_.reserve(static_cast<std::size_t>(context_rows_));
+    short_extra_.reserve(static_cast<std::size_t>(context_rows_));
+    checkpoint_extra_.reserve(static_cast<std::size_t>(context_rows_));
 
     params_ = static_cast<kd::Params*>(alloc_zero(sizeof(kd::Params)));
 
-    res_ = alloc_bf16(std::size_t(k_block) * k_hidden);
-    xn_ = alloc_bf16(std::size_t(k_block) * k_hidden);
-    q_ = alloc_bf16(std::size_t(k_block) * kd::k_q_dim);
-    attn_o_ = alloc_bf16(std::size_t(k_block) * kd::k_q_dim);
-    delta_ = alloc_f32(std::size_t(k_block) * k_hidden);
-    act_ = alloc_bf16(std::size_t(k_block) * inter_);
-    f_rnn_ = alloc_bf16(k_hidden);
-    state_ = alloc_bf16(std::size_t(k_gamma + 1) * kd::k_rank);
-    latent_ = alloc_bf16(kd::k_rank);
-    qkv_out_ = alloc_f32(std::size_t(k_block) * kd::k_qkv_rows);
-    if (!use_int4_) gu_out_ = alloc_f32(std::size_t(k_block) * 2 * inter_);
+    res_ = alloc_bf16(std::size_t(k_block) * static_cast<std::size_t>(hidden_));
+    xn_ = alloc_bf16(std::size_t(k_block) * static_cast<std::size_t>(hidden_));
+    q_ = alloc_bf16(std::size_t(k_block) * static_cast<std::size_t>(q_dim_));
+    attn_o_ = alloc_bf16(std::size_t(k_block) * static_cast<std::size_t>(q_dim_));
+    delta_ = alloc_f32(std::size_t(k_block) * static_cast<std::size_t>(hidden_));
+    act_ = alloc_bf16(std::size_t(k_block) * static_cast<std::size_t>(inter_));
+    f_rnn_ = alloc_bf16(static_cast<std::size_t>(hidden_));
+    state_ = alloc_bf16(std::size_t(k_gamma + 1) * static_cast<std::size_t>(rank_));
+    latent_ = alloc_bf16(static_cast<std::size_t>(rank_));
+    qkv_out_ = alloc_f32(std::size_t(k_block) * static_cast<std::size_t>(qkv_rows_));
+    if (!use_int4_) gu_out_ = alloc_f32(std::size_t(k_block) * 2 * static_cast<std::size_t>(inter_));
 
     topk_ws_ = alloc_zero(kd::topk_workspace_bytes(k_gamma));
 
@@ -534,31 +572,39 @@ void Dspark::init_scratch_and_shortlist(const std::optional<std::filesystem::pat
 
     cand_val_ = alloc_f32(std::size_t(k_gamma) * kd::k_candidates);
     cand_logits_ = alloc_f32(std::size_t(k_gamma) * kd::k_candidates);
-    part_ = alloc_f32(std::size_t(k_gamma) * kd::k_rnn_out);
+    part_ = alloc_f32(std::size_t(k_gamma) * static_cast<std::size_t>(rnn_out_));
     cand_idx_ = alloc_i32(std::size_t(k_gamma) * kd::k_candidates);
     cand_row_ = alloc_i32(std::size_t(k_gamma) * kd::k_candidates);
     prev_cand_ = alloc_i32(std::size_t(k_gamma) * kd::k_candidates);
     picks_ = static_cast<uint64_t*>(heap_.alloc(std::size_t(k_gamma) * sizeof(uint64_t)));
 
-    draft_logits_ = alloc_f32(std::size_t(k_gamma) * k_logits_stride_elems);
+    draft_logits_ = alloc_f32(std::size_t(k_gamma) * static_cast<std::size_t>(logits_stride_));
     conf_ = alloc_f32(k_gamma);
     qstats_ = alloc_f32(2 * k_gamma);
     tokens_ = alloc_i32(k_gamma);
 
-    warm_taps_ = alloc_bf16(std::size_t(k_block) * 4 * k_hidden);
-    commit_xin_ = alloc_bf16(std::size_t(kd::k_layers) * k_block * k_hidden);
-    commit_kv_ = alloc_f32(std::size_t(k_block) * kd::k_layers * 2 * kd::k_kv_dim);
+    warm_taps_ = alloc_bf16(std::size_t(k_block) * 4 * static_cast<std::size_t>(hidden_));
+    commit_xin_ = alloc_bf16(std::size_t(kd::k_layers) * k_block * static_cast<std::size_t>(hidden_));
+    commit_kv_ = alloc_f32(std::size_t(k_block) * kd::k_layers * 2 * static_cast<std::size_t>(kv_dim_));
 
     const std::size_t attn_ws_bytes =
-        std::max(kd::attention_workspace_bytes(k_local_slots), kd::attention_workspace_bytes(ctx_));
+        arch_.is_prod() ? std::max(kd::attention_workspace_bytes(local_slots_),
+                                   kd::attention_workspace_bytes(ctx_))
+                        : std::size_t{256};
     const std::size_t ctx_c_bytes =
-        math::align_up(std::size_t(k_commit_piece) * k_hidden * sizeof(uint16_t), 256);
+        math::align_up(std::size_t(k_commit_piece) * static_cast<std::size_t>(hidden_) *
+                           sizeof(uint16_t),
+                       256);
     const std::size_t ctx_kv_bytes =
-        math::align_up(std::size_t(k_commit_piece) * 2 * kd::k_kv_dim * sizeof(uint16_t), 256);
+        math::align_up(std::size_t(k_commit_piece) * 2 * static_cast<std::size_t>(kv_dim_) *
+                           sizeof(uint16_t),
+                       256);
     const std::size_t blas_bytes = math::align_up(k_blas_ws_bytes, 256);
     const bool need_wkv_tmp = compact_vram_ || use_int4_;
     const std::size_t wkv_tmp_bytes =
-        need_wkv_tmp ? math::align_up(std::size_t(2) * kd::k_kv_dim * k_hidden * sizeof(uint16_t), 256)
+        need_wkv_tmp ? math::align_up(std::size_t(2) * static_cast<std::size_t>(kv_dim_) *
+                                          static_cast<std::size_t>(hidden_) * sizeof(uint16_t),
+                                      256)
                      : 0;
     const std::size_t commit_union_bytes = ctx_c_bytes + ctx_kv_bytes + blas_bytes + wkv_tmp_bytes;
     auto* shared_scratch =
@@ -571,11 +617,15 @@ void Dspark::init_scratch_and_shortlist(const std::optional<std::filesystem::pat
         wkv_tmp_ = reinterpret_cast<uint16_t*>(shared_scratch + ctx_c_bytes + ctx_kv_bytes + blas_bytes);
     }
 
-    CUDA_CHECK(cudaMemsetAsync(warm_taps_, 0, std::size_t(k_block) * 4 * k_hidden * sizeof(uint16_t), stream));
-    CUDA_CHECK(cudaMemsetAsync(state_, 0, std::size_t(k_gamma + 1) * kd::k_rank * sizeof(uint16_t), stream));
+    CUDA_CHECK(cudaMemsetAsync(
+        warm_taps_, 0, std::size_t(k_block) * 4 * static_cast<std::size_t>(hidden_) * sizeof(uint16_t),
+        stream));
+    CUDA_CHECK(cudaMemsetAsync(
+        state_, 0, std::size_t(k_gamma + 1) * static_cast<std::size_t>(rank_) * sizeof(uint16_t),
+        stream));
     CUDA_CHECK(cudaMemsetAsync(prev_cand_, 0, std::size_t(k_gamma) * kd::k_candidates * sizeof(int32_t), stream));
-    CUDA_CHECK(cudaMemsetAsync(f_rnn_, 0, std::size_t(k_hidden) * sizeof(uint16_t), stream));
-    kd::fill_f32(draft_logits_, std::size_t(k_gamma) * k_logits_stride_elems,
+    CUDA_CHECK(cudaMemsetAsync(f_rnn_, 0, static_cast<std::size_t>(hidden_) * sizeof(uint16_t), stream));
+    kd::fill_f32(draft_logits_, std::size_t(k_gamma) * static_cast<std::size_t>(logits_stride_),
                  -std::numeric_limits<float>::infinity(), stream);
 
     const auto make_segments = [&](std::initializer_list<int> rows_list) {
@@ -594,9 +644,9 @@ void Dspark::init_scratch_and_shortlist(const std::optional<std::filesystem::pat
     };
 
     if (!use_int4_) {
-        seg_qkv_ = make_segments({kd::k_qkv_rows});
+        seg_qkv_ = make_segments({qkv_rows_});
         seg_gate_up_ = make_segments({2 * inter_});
-        seg_kv_ = make_segments({2 * kd::k_kv_dim, 2 * kd::k_kv_dim, 2 * kd::k_kv_dim});
+        seg_kv_ = make_segments({2 * kv_dim_, 2 * kv_dim_, 2 * kv_dim_});
     }
 
     short_in_.assign(static_cast<std::size_t>(vocab_), 0);
@@ -641,7 +691,8 @@ void Dspark::init_scratch_and_shortlist(const std::optional<std::filesystem::pat
         if (short_in_[static_cast<std::size_t>(tok)]) initial_ids.push_back(tok);
     }
     short_k_ = static_cast<int>(initial_ids.size());
-    const int short_rows = static_cast<int>(math::align_up(static_cast<std::size_t>(short_k_ + k_context_rows), 16));
+    const int short_rows = static_cast<int>(
+        math::align_up(static_cast<std::size_t>(short_k_ + context_rows_), 16));
     fingerprint_hash_ = math::hash_combine(fingerprint_hash_, static_cast<uint64_t>(short_k_));
     fingerprint_hash_ = math::hash_combine(
         fingerprint_hash_,
@@ -650,25 +701,34 @@ void Dspark::init_scratch_and_shortlist(const std::optional<std::filesystem::pat
     base_ = alloc_f32(std::size_t(k_gamma) * short_rows);
     short_map_ = alloc_i32(static_cast<std::size_t>(short_rows));
     tok_to_row_ = alloc_i32(static_cast<std::size_t>(vocab_));
-    w1_rows_ = alloc_bf16(std::size_t(short_rows) * kd::k_rank);
+    w1_rows_ = alloc_bf16(std::size_t(short_rows) * static_cast<std::size_t>(rank_));
     fold_b_ = alloc_bf16(static_cast<std::size_t>(short_rows));
-    const bool fold_bf16 = shared_.unembed.format == weights::DenseFormat::bf16 ||
+    if (!arch_.is_prod()) {
+        short_w_bf16_ = alloc_bf16(std::size_t(short_rows) * static_cast<std::size_t>(hidden_));
+        CUDA_CHECK(cudaMemsetAsync(
+            short_w_bf16_, 0,
+            std::size_t(short_rows) * static_cast<std::size_t>(hidden_) * sizeof(uint16_t),
+            stream));
+    }
+    const bool fold_bf16 = !arch_.is_prod() ||
+                           shared_.unembed.format == weights::DenseFormat::bf16 ||
                            shared_.unembed.format == weights::DenseFormat::fp8;
     if (fold_bf16) {
-        fold_w_ = heap_.alloc(std::size_t(short_rows) * kd::k_rank * sizeof(uint16_t));
+        fold_w_ = heap_.alloc(std::size_t(short_rows) * static_cast<std::size_t>(rank_) *
+                              sizeof(uint16_t));
     } else {
-        fold_w_ = heap_.alloc(std::size_t(short_rows) * kd::k_rank);
+        fold_w_ = heap_.alloc(std::size_t(short_rows) * static_cast<std::size_t>(rank_));
         fold_s_ = alloc_f32(static_cast<std::size_t>(short_rows));
     }
 
     if (use_int4_) {
-        const std::size_t nib_bytes = std::size_t(short_rows) * (k_hidden / 2);
+        const std::size_t nib_bytes = std::size_t(short_rows) * (hidden_ / 2);
         const std::size_t sc_bytes =
-            std::size_t(short_rows) * (k_hidden / kd::k_int4_group) * sizeof(uint16_t);
+            std::size_t(short_rows) * (hidden_ / kd::k_int4_group) * sizeof(uint16_t);
         short_i4_.nibbles = heap_.alloc(nib_bytes);
         short_i4_.scales_f16 = static_cast<uint16_t*>(heap_.alloc(sc_bytes));
         short_i4_.rows = short_rows;
-        short_i4_.cols = k_hidden;
+        short_i4_.cols = hidden_;
         CUDA_CHECK(cudaMemsetAsync(short_i4_.nibbles, 0, nib_bytes, stream));
         CUDA_CHECK(cudaMemsetAsync(short_i4_.scales_f16, 0, sc_bytes, stream));
     }
@@ -687,20 +747,25 @@ void Dspark::init_scratch_and_shortlist(const std::optional<std::filesystem::pat
         Layer& L = layers_[static_cast<std::size_t>(l)];
         const bool local = is_local_layer(l);
         const std::size_t kv_bytes =
-            local ? std::size_t(k_local_slots) * kd::k_kv_dim * sizeof(uint16_t)
-                  : std::size_t(ctx_) * k_global_slot_bytes;
+            local ? std::size_t(local_slots_) * static_cast<std::size_t>(kv_dim_) * sizeof(uint16_t)
+                  : std::size_t(ctx_) * global_slot_bytes();
         L.k_ctx = heap_.alloc(kv_bytes);
         L.v_ctx = heap_.alloc(kv_bytes);
         CUDA_CHECK(cudaMemsetAsync(L.k_ctx, 0, kv_bytes, stream));
         CUDA_CHECK(cudaMemsetAsync(L.v_ctx, 0, kv_bytes, stream));
-        L.ctx_pos = local ? alloc_i32(kd::k_window) : nullptr;
+        L.ctx_pos = local ? alloc_i32(window_) : nullptr;
+        if (L.ctx_pos != nullptr) {
+            CUDA_CHECK(cudaMemsetAsync(L.ctx_pos, 0xff,
+                                       static_cast<std::size_t>(window_) * sizeof(int32_t),
+                                       stream));
+        }
         ctx_layers_.ctx_norm_bf16[l] = L.ctx_norm;
         ctx_layers_.k_norm_ctx_bf16[l] = L.k_norm_ctx;
         ctx_layers_.k_cache[l] = L.k_ctx;
         ctx_layers_.v_cache[l] = L.v_ctx;
         ctx_layers_.is_fp8[l] = !local && k_global_fp8;
         ctx_layers_.ctx_pos[l] = L.ctx_pos;
-        ctx_layers_.ring_slots[l] = local ? kd::k_window : ctx_;
+        ctx_layers_.ring_slots[l] = local ? window_ : ctx_;
     }
 
     const std::size_t ckpt_bytes = checkpoint_total_bytes();
@@ -757,7 +822,7 @@ Proposal Dspark::make_proposal() const noexcept {
         .logits_dev = draft_logits_,
         .confidences_dev = conf_,
         .count_dev = nullptr,
-        .logits_stride_elems = k_logits_stride_elems,
+        .logits_stride_elems = logits_stride_,
         .max_tokens = max_tokens_,
         .host_count = -1,
     };

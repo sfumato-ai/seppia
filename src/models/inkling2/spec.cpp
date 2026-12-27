@@ -81,19 +81,22 @@ void layout_dflash_tree(Bump& b, DFlashTreeRuntime& dt) {
 
 void layout_wide_buffers(Bump& b, int max_t, std::size_t scratch_bytes, bool is_sealed,
                          WideVerifyRuntime& w) {
+    const ArchParams& arch = w.arch;
     const auto mt = static_cast<std::size_t>(max_t);
-    w.hist_k_base = b.alloc<uint16_t>(static_cast<std::size_t>(k_visits) * mt * k_kv_dim);
-    w.hist_v_base = b.alloc<uint16_t>(static_cast<std::size_t>(k_visits) * mt * k_kv_dim);
-    w.hist_attn_base = b.alloc<uint16_t>(static_cast<std::size_t>(k_visits) * mt * k_hidden);
-    w.hist_mlp_base = b.alloc<uint16_t>(static_cast<std::size_t>(k_visits) * mt * k_hidden);
-    w.ring_k_base = b.alloc<uint16_t>(static_cast<std::size_t>(k_sliding_visits) * mt * k_kv_dim);
-    w.ring_v_base = b.alloc<uint16_t>(static_cast<std::size_t>(k_sliding_visits) * mt * k_kv_dim);
+    const auto kv_dim = static_cast<std::size_t>(arch.kv_dim());
+    const auto hid = static_cast<std::size_t>(arch.hidden);
+    w.hist_k_base = b.alloc<uint16_t>(static_cast<std::size_t>(arch.visits) * mt * kv_dim);
+    w.hist_v_base = b.alloc<uint16_t>(static_cast<std::size_t>(arch.visits) * mt * kv_dim);
+    w.hist_attn_base = b.alloc<uint16_t>(static_cast<std::size_t>(arch.visits) * mt * hid);
+    w.hist_mlp_base = b.alloc<uint16_t>(static_cast<std::size_t>(arch.visits) * mt * hid);
+    w.ring_k_base = b.alloc<uint16_t>(static_cast<std::size_t>(arch.sliding_visits) * mt * kv_dim);
+    w.ring_v_base = b.alloc<uint16_t>(static_cast<std::size_t>(arch.sliding_visits) * mt * kv_dim);
     if (is_sealed) {
-        w.full_k_base = b.alloc<uint16_t>(static_cast<std::size_t>(k_full_visits) * mt * k_kv_dim);
-        w.full_v_base = b.alloc<uint16_t>(static_cast<std::size_t>(k_full_visits) * mt * k_kv_dim);
+        w.full_k_base = b.alloc<uint16_t>(static_cast<std::size_t>(arch.full_visits) * mt * kv_dim);
+        w.full_v_base = b.alloc<uint16_t>(static_cast<std::size_t>(arch.full_visits) * mt * kv_dim);
         const std::size_t win_elems =
-            static_cast<std::size_t>(k_full_visits) * k_kv_heads * kv::k_seal_ring_tokens *
-            k_head_dim;
+            static_cast<std::size_t>(arch.full_visits) * static_cast<std::size_t>(arch.kv_heads) *
+            kv::k_seal_ring_tokens * static_cast<std::size_t>(arch.head_dim);
         w.seal_win_k_base = b.alloc<uint16_t>(win_elems);
         w.seal_win_v_base = b.alloc<uint16_t>(win_elems);
     } else {
@@ -102,19 +105,21 @@ void layout_wide_buffers(Bump& b, int max_t, std::size_t scratch_bytes, bool is_
         w.seal_win_k_base = nullptr;
         w.seal_win_v_base = nullptr;
     }
-    w.xf_dev = b.alloc<uint16_t>(mt * k_hidden);
-    w.taps_dev = b.alloc<uint16_t>(mt * k_num_taps * k_hidden);
+    w.xf_dev = b.alloc<uint16_t>(mt * hid);
+    w.taps_dev = b.alloc<uint16_t>(mt * k_num_taps * hid);
     w.argmax_dev = b.alloc<int32_t>(mt);
     w.topk_ids_dev = b.alloc<int32_t>(static_cast<std::size_t>(8) * head::pruned::k_max_top_k);
     w.topk_vals_dev = b.alloc<float>(static_cast<std::size_t>(8) * head::pruned::k_max_top_k);
-    w.block_ptr_pool_dev = b.alloc<const float*>(count_block_ptrs_per_set());
+    w.block_ptr_pool_dev = b.alloc<const float*>(count_block_ptrs_per_set(arch));
     w.scratch_base = b.alloc<std::byte>(scratch_bytes);
     w.scratch_bytes = scratch_bytes;
 }
 
-void compact_tree_taps(uint16_t* taps_dev, std::span<const uint8_t> path, int path_len, Stream s) {
+void compact_tree_taps(uint16_t* taps_dev, std::span<const uint8_t> path, int path_len, int hidden,
+                       Stream s) {
     if (taps_dev == nullptr || path_len <= 1) return;
-    const std::size_t row_elems = static_cast<std::size_t>(k_num_taps) * k_hidden;
+    const std::size_t row_elems =
+        static_cast<std::size_t>(k_num_taps) * static_cast<std::size_t>(hidden);
     const std::size_t row_bytes = row_elems * sizeof(uint16_t);
     for (int k = 1; k < path_len; ++k) {
         const int src = static_cast<int>(path[static_cast<std::size_t>(k)]);
@@ -139,8 +144,13 @@ void Inkling2Runtime::emit_greedy_verify_branch(Stream cs, int m,
         head::verify_accept_greedy(argmax_dst, m, branch_prop, scratch_->accept_result_dev, cs);
     } else {
         if (!is_forced) {
-            dense::head(out.xf, m, weights_->unembed, out.logits, cfg_.facts,
-                        cfg_.profile.precision.paths, cs);
+            if (arch_.is_prod()) {
+                dense::head(out.xf, m, weights_->unembed, out.logits, cfg_.facts,
+                            cfg_.profile.precision.paths, cs);
+            } else {
+                nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, cs);
+                emit_dyn_head(hc, out.xf, m, out.logits);
+            }
         }
         const head::SamplingParams greedy_sp{0.0f, 0, 1.0f, 0.0f};
         head::SamplerRng dummy_rng{};
@@ -150,8 +160,13 @@ void Inkling2Runtime::emit_greedy_verify_branch(Stream cs, int m,
     }
     const float* hist[4]{};
     hist_ptrs_for(out, hist);
-    ctrl::verify_rollback(state_->control_ptrs(), scratch_->backup, hist, scratch_->pos_dev, 0,
-                          &scratch_->accept_result_dev->accepted, 0, m, cs);
+    if (arch_.is_prod()) {
+        ctrl::verify_rollback(state_->control_ptrs(), scratch_->backup, hist, scratch_->pos_dev, 0,
+                              &scratch_->accept_result_dev->accepted, 0, m, cs);
+    } else {
+        dyn::verify_rollback(state_->control_ptrs(), scratch_->backup, hist, scratch_->pos_dev, 0,
+                             &scratch_->accept_result_dev->accepted, 0, m, arch_, cs);
+    }
 }
 
 void Inkling2Runtime::prepare_spec_graphs(bool use_greedy_switch, bool use_tree_spec,
@@ -211,8 +226,14 @@ void Inkling2Runtime::prepare_spec_graphs(bool use_greedy_switch, bool use_tree_
                                              pruned_unembed_.index, tree_spec_.argmax_dev(),
                                              pruned_unembed_.ws, cs);
                     } else {
-                        dense::head(out.xf, bm, weights_->unembed, out.logits, cfg_.facts,
-                                    cfg_.profile.precision.paths, cs);
+                        if (arch_.is_prod()) {
+                            dense::head(out.xf, bm, weights_->unembed, out.logits, cfg_.facts,
+                                        cfg_.profile.precision.paths, cs);
+                        } else {
+                            nn::Ctx hc =
+                                nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, cs);
+                            emit_dyn_head(hc, out.xf, bm, out.logits);
+                        }
                         argmax_logits(out.logits, bm, tree_spec_.argmax_dev(), cs);
                     }
                     kernels::draft::tree_greedy_accept(
@@ -359,6 +380,7 @@ bool init_wide_verify_runtime(
     for (int cand : {128, 64, 32, 16}) {
         if (cand > chunk_cap) continue;
         WideVerifyRuntime next{};
+        next.arch = wide.arch;
         next.is_sealed = is_sealed;
         const std::size_t sc_bytes = measure_scratch(cand, next);
         Bump b = Bump::measure();
@@ -376,11 +398,13 @@ bool init_wide_verify_runtime(
 
         Bump bd = Bump::over(next.dev_buf.data(), need);
         layout_wide_buffers(bd, cand, sc_bytes, is_sealed, next);
-        SEPPIA_CHECK(
-            static_cast<std::size_t>(reinterpret_cast<const std::byte*>(next.ring_k_base) -
-                                     static_cast<const std::byte*>(next.dev_buf.data())) >=
-                static_cast<std::size_t>(k_window) * k_kv_dim * sizeof(uint16_t),
-            "inkling2::ensure_wide_verify: ring_k prefix too small for ring_update");
+        if (next.arch.is_prod()) {
+            SEPPIA_CHECK(
+                static_cast<std::size_t>(reinterpret_cast<const std::byte*>(next.ring_k_base) -
+                                         static_cast<const std::byte*>(next.dev_buf.data())) >=
+                    static_cast<std::size_t>(k_window) * k_kv_dim * sizeof(uint16_t),
+                "inkling2::ensure_wide_verify: ring_k prefix too small for ring_update");
+        }
 
         bind_block_tables(next, s);
 
@@ -400,13 +424,16 @@ bool init_wide_verify_runtime(
 
     perf::state().note("wide_verify_oom",
                        "inkling2: insufficient free VRAM for wide suffix verify buffers");
+    const ArchParams keep_arch = wide.arch;
     wide = {};
+    wide.arch = keep_arch;
     wide.initialized = true;
     wide.is_sealed = is_sealed;
     return false;
 }
 
 bool Inkling2Runtime::ensure_wide_verify(Stream s) {
+    wide_.arch = arch_;
     const int chunk_cap =
         std::min(draft::k_suffix_wide_max_tokens + 1, scratch_->max_prefill_chunk);
     const bool is_sealed = kv::is_sealed(state_->kv_format);
@@ -416,13 +443,13 @@ bool Inkling2Runtime::ensure_wide_verify(Stream s) {
             return measure_wide_scratch(cand, probe);
         },
         [this](WideVerifyRuntime& next, Stream st) {
-            const std::size_t max_ptrs = count_block_ptrs_per_set();
+            const std::size_t max_ptrs = count_block_ptrs_per_set(arch_);
             std::vector<const float*> host_ptrs;
             host_ptrs.reserve(max_ptrs);
             {
                 nn::Ctx c = nn::Ctx::over(next.scratch_base, next.scratch_bytes, nullptr);
-                const ResidualBlocks rb = alloc_residual_blocks(c, next.max_tokens);
-                fill_block_tables(host_ptrs, next.block_ptr_pool_dev, rb, next.tables);
+                const ResidualBlocks rb = alloc_residual_blocks(c, next.max_tokens, arch_);
+                fill_block_tables(host_ptrs, next.block_ptr_pool_dev, rb, next.tables, arch_);
             }
             SEPPIA_CHECK(host_ptrs.size() <= max_ptrs,
                          "inkling2::ensure_wide_verify: block pointer pool overflow");
@@ -466,7 +493,8 @@ void Inkling2Runtime::verify_wide_round(std::span<const int32_t> batch_tokens, i
         sp_topk.softcap = k_logit_softcap;
         for (int off = 0; off < m; off += 8) {
             const int slice_m = std::min(8, m - off);
-            const uint16_t* const xf_slice = wide_.xf_dev + static_cast<std::size_t>(off) * k_hidden;
+            const uint16_t* const xf_slice =
+                wide_.xf_dev + static_cast<std::size_t>(off) * static_cast<std::size_t>(arch_.hidden);
             if (fast_greedy) {
                 head::pruned::argmax(xf_slice, slice_m, pruned_unembed_.weights,
                                      pruned_unembed_.index, wide_.argmax_dev + off,
@@ -498,18 +526,24 @@ void Inkling2Runtime::verify_wide_round(std::span<const int32_t> batch_tokens, i
         bool mismatch = false;
         for (int off = 0; off < m && !mismatch; off += 8) {
             const int slice_m = std::min(8, m - off);
-            const uint16_t* const xf_slice = wide_.xf_dev + static_cast<std::size_t>(off) * k_hidden;
-            dense::head(xf_slice, slice_m, weights_->unembed, out8.logits, cfg_.facts,
-                        cfg_.profile.precision.paths, s);
+            const uint16_t* const xf_slice =
+                wide_.xf_dev + static_cast<std::size_t>(off) * static_cast<std::size_t>(arch_.hidden);
+            if (arch_.is_prod()) {
+                dense::head(xf_slice, slice_m, weights_->unembed, out8.logits, cfg_.facts,
+                            cfg_.profile.precision.paths, s);
+            } else {
+                nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
+                emit_dyn_head(hc, xf_slice, slice_m, out8.logits);
+            }
             const float* slice_logits =
-                modifier.apply(out8.logits, out8.logits, nullptr, slice_m, k_logits_stride, s);
+                modifier.apply(out8.logits, out8.logits, nullptr, slice_m, arch_.logits_stride, s);
             if (constrain_active) {
                 const std::span<const int32_t> slice_draft =
                     slice_m > 1 ? batch_tokens.subspan(static_cast<std::size_t>(off + 1),
                                                        static_cast<std::size_t>(slice_m - 1))
                                 : std::span<const int32_t>{};
-                apply_batch_bitmask(bm, out8.logits, k_vocab_unpadded, k_logits_stride, slice_draft,
-                                    constraint, s);
+                apply_batch_bitmask(bm, out8.logits, arch_.vocab_unpadded, arch_.logits_stride,
+                                    slice_draft, constraint, s);
                 slice_logits = out8.logits;
             }
             if (is_greedy) {
@@ -520,9 +554,9 @@ void Inkling2Runtime::verify_wide_round(std::span<const int32_t> batch_tokens, i
                 for (int j = 0; j < slice_m; ++j) {
                     sampler.sample(
                         hc,
-                        {slice_logits + static_cast<std::size_t>(j) * k_logits_stride, 1,
-                         k_vocab_unpadded},
-                        slice_rng, wide_.argmax_dev + j, k_logits_stride, hws);
+                        {slice_logits + static_cast<std::size_t>(j) * arch_.logits_stride, 1,
+                         arch_.vocab_unpadded},
+                        slice_rng, wide_.argmax_dev + j, arch_.logits_stride, hws);
                 }
             }
             CUDA_CHECK(cudaMemcpyAsync(wide_.results_host, wide_.argmax_dev,
@@ -549,34 +583,51 @@ void Inkling2Runtime::verify_wide_round(std::span<const int32_t> batch_tokens, i
 void Inkling2Runtime::commit_wide_state(int pos0, int t_len, int commit_len, Stream s) {
     SEPPIA_CHECK(commit_len >= 1 && commit_len <= t_len,
                  "inkling2::commit_wide_state: commit_len out of range");
-    for (int v = 0; v < k_visits; ++v) {
-        dense::conv_state_update(state_->conv_k_at(v), wide_.hist_k(v), k_kv_dim, commit_len,
-                                 k_kv_dim, s);
-        dense::conv_state_update(state_->conv_v_at(v), wide_.hist_v(v), k_kv_dim, commit_len,
-                                 k_kv_dim, s);
-        dense::conv_state_update(state_->conv_attn_at(v), wide_.hist_attn(v), k_hidden, commit_len,
-                                 k_hidden, s);
-        dense::conv_state_update(state_->conv_mlp_at(v), wide_.hist_mlp(v), k_hidden, commit_len,
-                                 k_hidden, s);
+    const int kv_dim = arch_.kv_dim();
+    const int hid = arch_.hidden;
+    for (int v = 0; v < arch_.visits; ++v) {
+        dense::conv_state_update(state_->conv_k_at(v), wide_.hist_k(v), kv_dim, commit_len, kv_dim,
+                                 s);
+        dense::conv_state_update(state_->conv_v_at(v), wide_.hist_v(v), kv_dim, commit_len, kv_dim,
+                                 s);
+        dense::conv_state_update(state_->conv_attn_at(v), wide_.hist_attn(v), hid, commit_len, hid,
+                                 s);
+        dense::conv_state_update(state_->conv_mlp_at(v), wide_.hist_mlp(v), hid, commit_len, hid,
+                                 s);
     }
 
-    const std::size_t ring_bias = static_cast<std::size_t>(k_window) * k_kv_dim;
-    for (int ri = 0; ri < k_sliding_visits; ++ri) {
-        attn::ring_update(wide_.ring_k(ri) - ring_bias, wide_.ring_v(ri) - ring_bias, pos0,
-                          commit_len, state_->k_ring_at(ri), state_->v_ring_at(ri),
-                          state_->ring_pos_at(ri), s);
+    if (arch_.is_prod()) {
+        const std::size_t ring_bias = static_cast<std::size_t>(k_window) * k_kv_dim;
+        for (int ri = 0; ri < k_sliding_visits; ++ri) {
+            attn::ring_update(wide_.ring_k(ri) - ring_bias, wide_.ring_v(ri) - ring_bias, pos0,
+                              commit_len, state_->k_ring_at(ri), state_->v_ring_at(ri),
+                              state_->ring_pos_at(ri), s);
+        }
+    } else {
+        for (int ri = 0; ri < arch_.sliding_visits; ++ri) {
+            dyn::attn_ring_update(wide_.ring_k(ri), wide_.ring_v(ri), pos0, nullptr, commit_len,
+                                  state_->k_ring_at(ri), state_->v_ring_at(ri),
+                                  state_->ring_pos_at(ri), arch_, s);
+        }
     }
 
     if (wide_.is_sealed && commit_len < t_len) {
-        const std::size_t win_bytes =
-            static_cast<std::size_t>(k_full_visits) * kv::seal_win_visit_bytes();
+        const std::size_t win_bytes = state_->seal_win_bytes();
         CUDA_CHECK(cudaMemcpyAsync(state_->k_win_full, wide_.seal_win_k_base, win_bytes,
                                    cudaMemcpyDeviceToDevice, s));
         CUDA_CHECK(cudaMemcpyAsync(state_->v_win_full, wide_.seal_win_v_base, win_bytes,
                                    cudaMemcpyDeviceToDevice, s));
         const kv::CacheView kv_view = state_->kv_cache_view();
-        for (int fi = 0; fi < k_full_visits; ++fi) {
-            attn::pack_kv(kv_view, fi, wide_.full_k(fi), wide_.full_v(fi), commit_len, pos0, s);
+        for (int fi = 0; fi < arch_.full_visits; ++fi) {
+            if (arch_.is_prod()) {
+                attn::pack_kv(kv_view, fi, wide_.full_k(fi), wide_.full_v(fi), commit_len, pos0, s);
+            } else {
+                const auto fiu = static_cast<std::size_t>(fi);
+                dyn::attn_pack_kv(state_->kv_format, wide_.full_k(fi), wide_.full_v(fi), commit_len,
+                                  pos0, nullptr, state_->k_full[fiu], state_->v_full[fiu],
+                                  state_->k_sink_at(fi), state_->v_sink_at(fi),
+                                  state_->k_win_at(fi), state_->v_win_at(fi), arch_, s);
+            }
         }
     }
 }
@@ -586,8 +637,13 @@ int Inkling2Runtime::finish_linear_verify(int m, MappedControlBlock* host_blk,
                                           std::span<int32_t> round_tokens, Stream s) {
     const float* hist[4]{};
     hist_ptrs_for(scratch_->out(m), hist);
-    ctrl::verify_rollback(state_->control_ptrs(), scratch_->backup, hist, scratch_->pos_dev, 0,
-                          &scratch_->accept_result_dev->accepted, 0, m, s);
+    if (arch_.is_prod()) {
+        ctrl::verify_rollback(state_->control_ptrs(), scratch_->backup, hist, scratch_->pos_dev, 0,
+                              &scratch_->accept_result_dev->accepted, 0, m, s);
+    } else {
+        dyn::verify_rollback(state_->control_ptrs(), scratch_->backup, hist, scratch_->pos_dev, 0,
+                             &scratch_->accept_result_dev->accepted, 0, m, arch_, s);
+    }
     ctrl::verify_publish(&dev_blk->selected_width, &scratch_->accept_result_dev->accepted,
                          &scratch_->accept_result_dev->next, scratch_->token_dev,
                          &dev_blk->verify_record, s);
@@ -622,16 +678,21 @@ void Inkling2Runtime::verify_constrained_round(
     ctrl::set_step_inputs(batch_tokens.data(), m, pos, scratch_->token_dev, scratch_->pos_dev, s);
     host_blk->selected_width = m;
     if (m > 1) {
-        ctrl::verify_save(state_->control_ptrs(), scratch_->backup, scratch_->pos_dev, 0, m, s);
+        if (arch_.is_prod()) {
+            ctrl::verify_save(state_->control_ptrs(), scratch_->backup, scratch_->pos_dev, 0, m, s);
+        } else {
+            dyn::verify_save(state_->control_ptrs(), scratch_->backup, scratch_->pos_dev, 0, m,
+                             arch_, s);
+        }
     }
     (void)run_step(m);
 
     const DecodeOut& out_m = scratch_->out(m);
     (void)modifier.apply(out_m.logits, out_m.logits, m > 1 ? prop.tokens_dev : nullptr, m,
-                         k_logits_stride, s);
+                         arch_.logits_stride, s);
     const BitmaskBuf bm{scratch_->bitmask_rows_host, scratch_->bitmask_dev, scratch_->bitmask_words,
                         scratch_->bitmask_stride_words};
-    apply_batch_bitmask(bm, out_m.logits, k_vocab_unpadded, k_logits_stride,
+    apply_batch_bitmask(bm, out_m.logits, arch_.vocab_unpadded, arch_.logits_stride,
                         std::span<const int32_t>(scratch_->bitmask_draft_tokens_host,
                                                  static_cast<std::size_t>(k_valid)),
                         constraint, s);
@@ -686,8 +747,13 @@ void Inkling2Runtime::verify_linear_round(
             run_pruned_topk_head(m);
         } else {
             const DecodeOut& out_m = scratch_->out(m);
-            dense::head(out_m.xf, m, weights_->unembed, out_m.logits, cfg_.facts,
-                        cfg_.profile.precision.paths, s);
+            if (arch_.is_prod()) {
+                dense::head(out_m.xf, m, weights_->unembed, out_m.logits, cfg_.facts,
+                            cfg_.profile.precision.paths, s);
+            } else {
+                nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
+                emit_dyn_head(hc, out_m.xf, m, out_m.logits);
+            }
         }
     } else {
         if (prop.host_count >= 0) {
@@ -717,7 +783,13 @@ void Inkling2Runtime::verify_linear_round(
 
         host_blk->selected_width = m;
         if (m > 1) {
-            ctrl::verify_save(state_->control_ptrs(), scratch_->backup, scratch_->pos_dev, 0, m, s);
+            if (arch_.is_prod()) {
+                ctrl::verify_save(state_->control_ptrs(), scratch_->backup, scratch_->pos_dev, 0, m,
+                                  s);
+            } else {
+                dyn::verify_save(state_->control_ptrs(), scratch_->backup, scratch_->pos_dev, 0, m,
+                                 arch_, s);
+            }
         }
 
         const bool want_pruned_greedy =
@@ -753,7 +825,7 @@ void Inkling2Runtime::verify_linear_round(
     const DecodeOut& out_m = scratch_->out(m);
     if (!used_pruned && !used_pruned_topk) {
         (void)modifier.apply(out_m.logits, out_m.logits, m > 1 ? prop.tokens_dev : nullptr, m,
-                             k_logits_stride, s);
+                             arch_.logits_stride, s);
     }
 
     if (m == 1) {
@@ -800,7 +872,7 @@ void Inkling2Runtime::commit_round_state(int pos, int m, int acc, int commit_len
         const float* hist[4]{};
         hist_ptrs_for(scratch_->out(m), hist);
         if (round_is_dflash_tree) {
-            compact_tree_taps(taps_m, round_path, commit_len, s);
+            compact_tree_taps(taps_m, round_path, commit_len, arch_.hidden, s);
         }
         if (allow_async_tree && round_is_dflash_tree && capture_stream_.get() != nullptr) {
             dflash_tree_.fork_event.record(s);
@@ -817,8 +889,13 @@ void Inkling2Runtime::commit_round_state(int pos, int m, int acc, int commit_len
     if (m > 1 && commit_len - 1 < acc) {
         const float* hist[4]{};
         hist_ptrs_for(scratch_->out(m), hist);
-        ctrl::verify_rollback(state_->control_ptrs(), scratch_->backup, hist, nullptr, pos, nullptr,
-                              commit_len, m, s);
+        if (arch_.is_prod()) {
+            ctrl::verify_rollback(state_->control_ptrs(), scratch_->backup, hist, nullptr, pos,
+                                  nullptr, commit_len, m, s);
+        } else {
+            dyn::verify_rollback(state_->control_ptrs(), scratch_->backup, hist, nullptr, pos,
+                                 nullptr, commit_len, m, arch_, s);
+        }
     }
 }
 
@@ -876,12 +953,13 @@ SpecStats Inkling2Runtime::run_spec_decode(
         anchor = sampling.forced[0];
     } else {
         const float* modified_first = modifier.apply(first_logits_dev, scratch_->out(1).logits,
-                                                     nullptr, 1, k_logits_stride, s);
+                                                     nullptr, 1, arch_.logits_stride, s);
         const BitmaskBuf bm{scratch_->bitmask_rows_host, scratch_->bitmask_dev,
                             scratch_->bitmask_words, scratch_->bitmask_stride_words};
         const float* masked_first = apply_single_bitmask(bm, modified_first,
-                                                         scratch_->out(1).logits, k_vocab_unpadded,
-                                                         k_logits_stride, constraint, s);
+                                                         scratch_->out(1).logits,
+                                                         arch_.vocab_unpadded, arch_.logits_stride,
+                                                         constraint, s);
         anchor = sample_host_token(masked_first, sp, rng, host_blk, dev_blk, chain_done_[0], s);
     }
     if (constraint != nullptr) {

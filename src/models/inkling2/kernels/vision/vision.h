@@ -99,43 +99,60 @@ static_assert(std::is_trivially_copyable_v<MergeScratch>);
 void patchify(const uint8_t* rgb, int height, int width, int rows, int cols, uint16_t* out_bf16,
               int out_rows, Stream stream);
 
-void embed_assemble(const float* patches_f32, const float* pos_table_f32, const float* cls_f32,
-                    int rows, int cols, float* h_f32, int out_rows, Stream stream);
+void embed_assemble(
+    const float* patches_f32, const float* pos_table_f32, const float* cls_f32, int rows, int cols,
+    float* h_f32, int out_rows, Stream stream,
+    const models::inkling2::VisionArch& arch = models::inkling2::VisionArch::production());
 
-void layernorm(const float* x_f32, const float* w_f32, const float* b_f32, int rows, void* out,
-               bool out_fp32, Stream stream);
+void layernorm(
+    const float* x_f32, const float* w_f32, const float* b_f32, int rows, void* out, bool out_fp32,
+    Stream stream,
+    const models::inkling2::VisionArch& arch = models::inkling2::VisionArch::production());
 
 void dequant_weights(const void* w_q, const float* scales, int rows, int cols,
                      gpu::VisionFormat fmt, uint16_t* out_bf16, Stream stream);
 
-void qkv_post(const float* qkv_f32, const float* bias_f32, const float* inv_freq_f32, int rows,
-              int cols, int token_base, int token_count, int seq_padded, uint16_t* q_bf16,
-              uint16_t* k_bf16, uint16_t* v_bf16, Stream stream);
+void qkv_post(
+    const float* qkv_f32, const float* bias_f32, const float* inv_freq_f32, int rows, int cols,
+    int token_base, int token_count, int seq_padded, uint16_t* q_bf16, uint16_t* k_bf16,
+    uint16_t* v_bf16, Stream stream,
+    const models::inkling2::VisionArch& arch = models::inkling2::VisionArch::production());
 
-void flash_attention(const uint16_t* q_bf16, const uint16_t* k_bf16, const uint16_t* v_bf16,
-                     int seq_valid, int seq_padded, uint16_t* out_bf16, Stream stream);
+void flash_attention(
+    const uint16_t* q_bf16, const uint16_t* k_bf16, const uint16_t* v_bf16, int seq_valid,
+    int seq_padded, uint16_t* out_bf16, Stream stream,
+    const models::inkling2::VisionArch& arch = models::inkling2::VisionArch::production());
 
 void bias_act(const float* x_f32, const float* bias_f32, int rows, int cols, bool gelu,
               uint16_t* out_bf16, Stream stream);
 
-void bias_scale_residual(const float* y_f32, const float* bias_f32, const float* gamma_f32,
-                         int rows, float* h_f32, Stream stream);
+void bias_scale_residual(
+    const float* y_f32, const float* bias_f32, const float* gamma_f32, int rows, float* h_f32,
+    Stream stream,
+    const models::inkling2::VisionArch& arch = models::inkling2::VisionArch::production());
 
-void merge_rows(const float* h_f32, int tiles, int tile_base, int count, uint16_t* out_bf16,
-                Stream stream);
+void merge_rows(
+    const float* h_f32, int tiles, int tile_base, int count, uint16_t* out_bf16, Stream stream,
+    const models::inkling2::VisionArch& arch = models::inkling2::VisionArch::production());
 
 void gemm_bf16(const uint16_t* x_bf16, int ldx, const uint16_t* w_bf16, int ldw, void* y, int ldy,
                bool y_f32, int m, int n, int k, const BlasScratch& blas, Stream stream);
 
-void attention_block(float* h_f32, int rows, int cols, int seq_padded, gpu::VisionFormat fmt,
-                     const AttentionWeights& weights, const AttentionScratch& scratch,
-                     const BlasScratch& blas, Stream stream);
+void attention_block(
+    float* h_f32, int rows, int cols, int seq_padded, gpu::VisionFormat fmt,
+    const AttentionWeights& weights, const AttentionScratch& scratch, const BlasScratch& blas,
+    Stream stream,
+    const models::inkling2::VisionArch& arch = models::inkling2::VisionArch::production());
 
-void mlp_block(float* h_f32, int seq_padded, gpu::VisionFormat fmt, const MlpWeights& weights,
-               const MlpScratch& scratch, const BlasScratch& blas, Stream stream);
+void mlp_block(
+    float* h_f32, int seq_padded, gpu::VisionFormat fmt, const MlpWeights& weights,
+    const MlpScratch& scratch, const BlasScratch& blas, Stream stream,
+    const models::inkling2::VisionArch& arch = models::inkling2::VisionArch::production());
 
-void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionFormat fmt,
-                   const MergeWeights& weights, const MergeScratch& scratch, uint16_t* out_bf16,
-                   const BlasScratch& blas, Stream stream);
+void merge_project(
+    const float* h_f32, int tiles, int tiles_padded, gpu::VisionFormat fmt,
+    const MergeWeights& weights, const MergeScratch& scratch, uint16_t* out_bf16,
+    const BlasScratch& blas, Stream stream,
+    const models::inkling2::VisionArch& arch = models::inkling2::VisionArch::production());
 
 }  // namespace seppia::kernels::vision

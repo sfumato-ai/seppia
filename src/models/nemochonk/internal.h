@@ -26,6 +26,7 @@
 #include "models/common/spill_moe.h"
 #include "models/nemochonk/arch.h"
 #include "models/nemochonk/kernels.h"
+#include "models/nemochonk/probe.h"
 #include "models/nemochonk/vision.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -553,9 +554,7 @@ class NemochonkRuntime final : public ModelRuntime {
     std::string_view default_model_id() const noexcept override {
         return model_.hidden >= 5000 ? "nemochonk-flash-422b-a24b" : "nemochonk-nano-95b-a7b";
     }
-    draft::Kind default_drafter_kind() const noexcept override {
-        return has_native_mtp() ? draft::Kind::mtp : draft::Kind::none;
-    }
+    FamilyCaps family_caps() const noexcept override { return family().caps; }
     int vocab_size() const noexcept override { return model_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
     kv::Format kv_format() const noexcept override { return state_->kv_fmt; }
@@ -632,7 +631,6 @@ class NemochonkRuntime final : public ModelRuntime {
     const float* decode_logits(int32_t token, int position) override;
 
     PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;
-    bool supports_logprobs() const noexcept override { return true; }
     bool supports_paged_solo_spec() const noexcept override {
         return !(state_ && state_->kv_resident.is_active());
     }

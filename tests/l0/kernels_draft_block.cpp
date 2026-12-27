@@ -99,8 +99,8 @@ bool test_qkv_rope(const GpuContext& ctx, Rng& rng) {
     for (const Case cs : {Case{true, false, "local bf16"}, Case{false, false, "global bf16"},
                           Case{false, true, "global fp8"}}) {
         const int slots = cs.local ? (kd::k_window + kd::k_block_tokens) : ctx_slots;
-        DeviceArray<uint8_t> dk(static_cast<std::size_t>(slots) * kd::k_kv_dim * (cs.fp8 ? 1 : 2));
-        DeviceArray<uint8_t> dv(static_cast<std::size_t>(slots) * kd::k_kv_dim * (cs.fp8 ? 1 : 2));
+        auto dk = DeviceArray<uint8_t>::zeroed(static_cast<std::size_t>(slots) * kd::k_kv_dim * (cs.fp8 ? 1 : 2));
+        auto dv = DeviceArray<uint8_t>::zeroed(static_cast<std::size_t>(slots) * kd::k_kv_dim * (cs.fp8 ? 1 : 2));
         kd::qkv_rope(d_qkv.get(), d_qn.get(), d_kn.get(), p.get(), d_q.get(), dk.get(), dv.get(),
                      cs.fp8, cs.local, ctx_slots, ctx.stream.get());
         ctx.sync();

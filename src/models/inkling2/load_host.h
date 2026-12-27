@@ -15,23 +15,35 @@ struct EmbeddingShape {
     int rows;
 };
 
-EmbeddingShape embedding_shape(const checkpoint::TensorInfo& src);
-lora::Stack open_adapters(const checkpoint::Bundle& bundle, int embed_rows, lora::AdapterFiles files);
+ArchParams resolve_arch(const checkpoint::Bundle& bundle, const ModelConfig& cfg);
+
+EmbeddingShape embedding_shape(const checkpoint::TensorInfo& src,
+                               const ArchParams& arch = ArchParams::production());
+lora::Stack open_adapters(const checkpoint::Bundle& bundle, int embed_rows,
+                          lora::AdapterFiles files,
+                          const ArchParams& arch = ArchParams::production());
 
 const checkpoint::TensorInfo* find_tensor(const checkpoint::Bundle& bundle,
-                                          seppia::model::TensorRole role, int layer = -1);
+                                          seppia::model::TensorRole role, int layer = -1,
+                                          const ArchParams& arch = ArchParams::production());
 const checkpoint::TensorInfo& require_tensor(const checkpoint::Bundle& bundle,
-                                             seppia::model::TensorRole role, int layer = -1);
+                                             seppia::model::TensorRole role, int layer = -1,
+                                             const ArchParams& arch = ArchParams::production());
 
 std::vector<float> read_role_f32(const checkpoint::Bundle& bundle,
-                                 seppia::model::TensorRole role, int layer = -1);
-std::vector<float> read_rel_proj_f32(const checkpoint::Bundle& bundle, int layer);
+                                 seppia::model::TensorRole role, int layer = -1,
+                                 const ArchParams& arch = ArchParams::production());
+std::vector<float> read_rel_proj_f32(const checkpoint::Bundle& bundle, int layer,
+                                     const ArchParams& arch = ArchParams::production());
 std::vector<float> read_sconv_static_f32(const checkpoint::Bundle& bundle,
-                                         seppia::model::TensorRole role, int layer);
+                                         seppia::model::TensorRole role, int layer,
+                                         const ArchParams& arch = ArchParams::production());
 std::vector<float> read_sconv_weight_f32(const checkpoint::Bundle& bundle,
                                          seppia::model::TensorRole role, int layer,
-                                         int expected_channels);
-std::vector<float> read_message_queries_f32(const checkpoint::Bundle& bundle);
+                                         int expected_channels,
+                                         const ArchParams& arch = ArchParams::production());
+std::vector<float> read_message_queries_f32(const checkpoint::Bundle& bundle,
+                                            const ArchParams& arch = ArchParams::production());
 bool can_fuse_wproj_segments(const checkpoint::Bundle& bundle,
                              std::span<const checkpoint::TensorInfo* const> segs);
 

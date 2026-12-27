@@ -24,6 +24,8 @@
 #include "models/common/spec/round.h"
 #include "models/inkling2/arch.h"
 #include "models/inkling2/dspark.h"
+#include "models/inkling2/kernels.h"
+#include "models/inkling2/probe.h"
 #include "models/inkling2/vision.h"
 #include "nn/ctx.h"
 #include "seppia/gpu.h"
@@ -85,7 +87,8 @@ struct Layer {
 };
 
 struct Weights {
-    std::array<Layer, k_layers> layers{};
+    ArchParams arch = ArchParams::production();
+    std::vector<Layer> layers;
     weights::Dense embed{};
     const float* embed_norm = nullptr;
     const float* final_query = nullptr;
@@ -102,7 +105,8 @@ struct Weights {
 std::unique_ptr<Weights> load_weights(
     const std::filesystem::path& model_path, const weights::Policy& policy, Stream stream,
     std::span<const std::pair<std::filesystem::path, float>> loras = {},
-    std::span<const std::filesystem::path> extra_weights = {}, bool verify_pack = false);
+    std::span<const std::filesystem::path> extra_weights = {}, bool verify_pack = false,
+    const ModelConfig& model_cfg = ModelConfig::inkling2_mini());
 
 struct MappedControlBlock {
     int32_t chain_tokens[2]{};
@@ -113,19 +117,19 @@ struct MappedControlBlock {
 };
 
 struct BlockTables {
-    std::array<const float* const*, k_visits> attn_blocks_dev{};
-    std::array<int, k_visits> attn_nblocks{};
-    std::array<const float* const*, k_visits> mlp_blocks_dev{};
-    std::array<int, k_visits> mlp_nblocks{};
-    std::array<const float* const*, k_loop_passes> msg_blocks_dev{};
+    std::array<const float* const*, k_max_visits> attn_blocks_dev{};
+    std::array<int, k_max_visits> attn_nblocks{};
+    std::array<const float* const*, k_max_visits> mlp_blocks_dev{};
+    std::array<int, k_max_visits> mlp_nblocks{};
+    std::array<const float* const*, k_max_loop_passes> msg_blocks_dev{};
     const float* const* final_blocks_dev = nullptr;
 };
 
 struct ResidualBlocks {
     float* b0 = nullptr;
     float* b1 = nullptr;
-    std::array<float*, k_loop_passes> b2{};
-    std::array<float*, k_loop_passes> e{};
+    std::array<float*, k_max_loop_passes> b2{};
+    std::array<float*, k_max_loop_passes> e{};
     float* hid = nullptr;
 };
 
@@ -135,26 +139,29 @@ struct VisitInputs {
     const float* write = nullptr;
 };
 
-inline ResidualBlocks alloc_residual_blocks(nn::Ctx& c, int rows) {
+inline ResidualBlocks alloc_residual_blocks(nn::Ctx& c, int rows,
+                                            const ArchParams& arch = ArchParams::production()) {
     ResidualBlocks rb{};
-    rb.b0 = c.alloc<float>(rows, k_hidden).data;
-    rb.b1 = c.alloc<float>(rows, k_hidden).data;
-    for (int p = 0; p < k_loop_passes; ++p) {
-        rb.b2[static_cast<std::size_t>(p)] = c.alloc<float>(rows, k_hidden).data;
-        rb.e[static_cast<std::size_t>(p)] = c.alloc<float>(rows, k_hidden).data;
+    rb.b0 = c.alloc<float>(rows, arch.hidden).data;
+    rb.b1 = c.alloc<float>(rows, arch.hidden).data;
+    for (int p = 0; p < arch.loop_passes; ++p) {
+        rb.b2[static_cast<std::size_t>(p)] = c.alloc<float>(rows, arch.hidden).data;
+        rb.e[static_cast<std::size_t>(p)] = c.alloc<float>(rows, arch.hidden).data;
     }
-    rb.hid = c.alloc<float>(rows, k_hidden).data;
+    rb.hid = c.alloc<float>(rows, arch.hidden).data;
     return rb;
 }
 
-inline VisitInputs visit_inputs(const ResidualBlocks& rb, float* part, float* y2, int v, int l,
-                                int p) noexcept {
+inline VisitInputs visit_inputs(const ArchParams& arch, const ResidualBlocks& rb, float* part,
+                                float* y2, int v, int l, int p) noexcept {
     if (v == 0) return {rb.b0, rb.b0, nullptr};
-    if (l == k_loop_start && p > 0) return {rb.b1, rb.b1, nullptr};
-    float* hid = l == 6    ? rb.b1
-                 : l == 12 ? rb.b2[static_cast<std::size_t>(p)]
-                 : l == 18 ? rb.e[2]
-                           : rb.hid;
+    if (l == arch.loop_start && p > 0) return {rb.b1, rb.b1, nullptr};
+    const int b2_layer = arch.loop_start + arch.block_layers;
+    const int last_p = std::max(0, arch.loop_passes - 1);
+    float* hid = l == arch.loop_start ? rb.b1
+                 : l == b2_layer      ? rb.b2[static_cast<std::size_t>(p)]
+                 : l == arch.loop_end ? rb.e[static_cast<std::size_t>(last_p)]
+                                      : rb.hid;
     return {hid, part, y2};
 }
 
@@ -180,6 +187,7 @@ struct DecodeOut {
 };
 
 struct State {
+    ArchParams arch = ArchParams::production();
     int max_ctx_tokens = 0;
     int cap_ctx_tokens = 0;
     kv::Format kv_format = kv::Format::int8;
@@ -193,9 +201,9 @@ struct State {
     float* conv_attn = nullptr;
     float* conv_mlp = nullptr;
 
-    std::array<void*, k_full_visits> k_full{};
-    std::array<void*, k_full_visits> v_full{};
-    std::array<void*, k_full_visits> aux_full{};
+    std::vector<void*> k_full;
+    std::vector<void*> v_full;
+    std::vector<void*> aux_full;
     uint16_t* k_sink_full = nullptr;
     uint16_t* v_sink_full = nullptr;
     uint16_t* k_win_full = nullptr;
@@ -204,9 +212,9 @@ struct State {
     cuda::Heap fixed_heap;
     cuda::VmmReservoir kv_reservoir;
     cuda::DeviceBuffer q8_workspace;
-    std::array<cuda::Heap, k_full_visits> k_heaps{};
-    std::array<cuda::Heap, k_full_visits> v_heaps{};
-    std::array<cuda::Heap, k_full_visits> aux_heaps{};
+    std::vector<cuda::Heap> k_heaps;
+    std::vector<cuda::Heap> v_heaps;
+    std::vector<cuda::Heap> aux_heaps;
 
     int max_slots = 1;
     int checkpoint_slots = 0;
@@ -220,18 +228,31 @@ struct State {
     int64_t k_page_stride_bytes = 0;
     int64_t v_page_stride_bytes = 0;
     int64_t aux_page_stride_bytes = 0;
-    int64_t ring_slot_stride_elems =
-        static_cast<int64_t>(k_sliding_visits) * k_window * k_kv_dim;
-    int64_t ring_pos_slot_stride_elems =
-        static_cast<int64_t>(k_sliding_visits) * k_window;
-    int64_t conv_kv_slot_stride_elems =
-        static_cast<int64_t>(k_visits) * (k_conv_k - 1) * k_kv_dim;
-    int64_t conv_h_slot_stride_elems =
-        static_cast<int64_t>(k_visits) * (k_conv_k - 1) * k_hidden;
-    int64_t seal_sink_slot_stride_elems =
-        static_cast<int64_t>(k_full_visits) * k_kv_heads * kv::k_seal_sink_tokens * k_head_dim;
-    int64_t seal_win_slot_stride_elems =
-        static_cast<int64_t>(k_full_visits) * k_kv_heads * kv::k_seal_ring_tokens * k_head_dim;
+    int64_t ring_slot_stride_elems = 0;
+    int64_t ring_pos_slot_stride_elems = 0;
+    int64_t conv_kv_slot_stride_elems = 0;
+    int64_t conv_h_slot_stride_elems = 0;
+    int64_t seal_sink_slot_stride_elems = 0;
+    int64_t seal_win_slot_stride_elems = 0;
+
+    std::size_t ring_bytes() const noexcept {
+        return static_cast<std::size_t>(ring_slot_stride_elems) * sizeof(uint16_t);
+    }
+    std::size_t pos_bytes() const noexcept {
+        return static_cast<std::size_t>(ring_pos_slot_stride_elems) * sizeof(int64_t);
+    }
+    std::size_t conv_kv_bytes() const noexcept {
+        return static_cast<std::size_t>(conv_kv_slot_stride_elems) * sizeof(float);
+    }
+    std::size_t conv_h_bytes() const noexcept {
+        return static_cast<std::size_t>(conv_h_slot_stride_elems) * sizeof(float);
+    }
+    std::size_t seal_sink_bytes() const noexcept {
+        return static_cast<std::size_t>(seal_sink_slot_stride_elems) * sizeof(uint16_t);
+    }
+    std::size_t seal_win_bytes() const noexcept {
+        return static_cast<std::size_t>(seal_win_slot_stride_elems) * sizeof(uint16_t);
+    }
 
     cuda::Arena slot_meta_arena;
     cuda::PinnedHost batch_io_pinned;
@@ -263,29 +284,32 @@ struct State {
         if (batch_full_kv_stash == nullptr || batch_stash_max_rows <= 0) return nullptr;
         return static_cast<uint16_t*>(batch_full_kv_stash) +
                static_cast<std::size_t>(fi) * static_cast<std::size_t>(batch_stash_max_rows) * 2u *
-                   k_kv_dim;
+                   static_cast<std::size_t>(arch.kv_dim());
     }
     void* sliding_kv_stash_at(int ri) const noexcept {
         if (batch_sliding_kv_stash == nullptr || batch_stash_max_rows <= 0) return nullptr;
         return static_cast<uint16_t*>(batch_sliding_kv_stash) +
                static_cast<std::size_t>(ri) * static_cast<std::size_t>(batch_stash_max_rows) * 2u *
-                   k_kv_dim;
+                   static_cast<std::size_t>(arch.kv_dim());
     }
     float* conv_k_stash_at(int v) const noexcept {
         if (batch_conv_k_stash == nullptr || batch_stash_max_rows <= 0) return nullptr;
         return batch_conv_k_stash +
                static_cast<std::size_t>(v) * static_cast<std::size_t>(batch_stash_max_rows) *
-                   k_kv_dim;
+                   static_cast<std::size_t>(arch.kv_dim());
     }
     float* conv_v_stash_at(int v) const noexcept {
         if (batch_conv_v_stash == nullptr || batch_stash_max_rows <= 0) return nullptr;
         return batch_conv_v_stash +
                static_cast<std::size_t>(v) * static_cast<std::size_t>(batch_stash_max_rows) *
-                   k_kv_dim;
+                   static_cast<std::size_t>(arch.kv_dim());
     }
 
-    static uint16_t* seal_at(uint16_t* base, int fi, int tokens) noexcept {
-        return base ? base + static_cast<std::size_t>(fi) * k_kv_heads * tokens * k_head_dim
+    uint16_t* seal_at(uint16_t* base, int fi, int tokens) const noexcept {
+        return base ? base + static_cast<std::size_t>(fi) *
+                                 static_cast<std::size_t>(arch.kv_heads) *
+                                 static_cast<std::size_t>(tokens) *
+                                 static_cast<std::size_t>(arch.head_dim)
                     : nullptr;
     }
     uint16_t* k_sink_at(int fi, int slot = 0) const noexcept {
@@ -319,37 +343,43 @@ struct State {
     uint16_t* k_ring_at(int ring, int slot = 0) const noexcept {
         return k_ring + static_cast<std::size_t>(slot) *
                             static_cast<std::size_t>(ring_slot_stride_elems) +
-               static_cast<std::size_t>(ring) * k_window * k_kv_dim;
+               static_cast<std::size_t>(ring) * static_cast<std::size_t>(arch.window) *
+                   static_cast<std::size_t>(arch.kv_dim());
     }
     uint16_t* v_ring_at(int ring, int slot = 0) const noexcept {
         return v_ring + static_cast<std::size_t>(slot) *
                             static_cast<std::size_t>(ring_slot_stride_elems) +
-               static_cast<std::size_t>(ring) * k_window * k_kv_dim;
+               static_cast<std::size_t>(ring) * static_cast<std::size_t>(arch.window) *
+                   static_cast<std::size_t>(arch.kv_dim());
     }
     int64_t* ring_pos_at(int ring, int slot = 0) const noexcept {
         return ring_pos + static_cast<std::size_t>(slot) *
                               static_cast<std::size_t>(ring_pos_slot_stride_elems) +
-               static_cast<std::size_t>(ring) * k_window;
+               static_cast<std::size_t>(ring) * static_cast<std::size_t>(arch.window);
     }
     float* conv_k_at(int visit, int slot = 0) const noexcept {
         return conv_k + static_cast<std::size_t>(slot) *
                             static_cast<std::size_t>(conv_kv_slot_stride_elems) +
-               static_cast<std::size_t>(visit) * (k_conv_k - 1) * k_kv_dim;
+               static_cast<std::size_t>(visit) * static_cast<std::size_t>(arch.conv_k - 1) *
+                   static_cast<std::size_t>(arch.kv_dim());
     }
     float* conv_v_at(int visit, int slot = 0) const noexcept {
         return conv_v + static_cast<std::size_t>(slot) *
                             static_cast<std::size_t>(conv_kv_slot_stride_elems) +
-               static_cast<std::size_t>(visit) * (k_conv_k - 1) * k_kv_dim;
+               static_cast<std::size_t>(visit) * static_cast<std::size_t>(arch.conv_k - 1) *
+                   static_cast<std::size_t>(arch.kv_dim());
     }
     float* conv_attn_at(int visit, int slot = 0) const noexcept {
         return conv_attn + static_cast<std::size_t>(slot) *
                                static_cast<std::size_t>(conv_h_slot_stride_elems) +
-               static_cast<std::size_t>(visit) * (k_conv_k - 1) * k_hidden;
+               static_cast<std::size_t>(visit) * static_cast<std::size_t>(arch.conv_k - 1) *
+                   static_cast<std::size_t>(arch.hidden);
     }
     float* conv_mlp_at(int visit, int slot = 0) const noexcept {
         return conv_mlp + static_cast<std::size_t>(slot) *
                               static_cast<std::size_t>(conv_h_slot_stride_elems) +
-               static_cast<std::size_t>(visit) * (k_conv_k - 1) * k_hidden;
+               static_cast<std::size_t>(visit) * static_cast<std::size_t>(arch.conv_k - 1) *
+                   static_cast<std::size_t>(arch.hidden);
     }
 
     kernels::control::StatePtrs control_ptrs() const noexcept;
@@ -361,7 +391,8 @@ struct State {
     void compact_tree(int pos0, int m, const uint8_t* path, int path_len,
                       const kernels::control::VerifyBackup& backup,
                       const float* const hist[4], Stream stream);
-    static std::unique_ptr<State> create(int cap_ctx_tokens, kv::Format kv_format, Stream stream);
+    static std::unique_ptr<State> create(int cap_ctx_tokens, kv::Format kv_format, Stream stream,
+                                         const ArchParams& arch = ArchParams::production());
     void reset(Stream stream);
     void reset_slot_state(int slot, Stream stream);
 };
@@ -369,6 +400,7 @@ struct State {
 struct ScratchArena {
     static constexpr std::size_t k_align_bytes = 256;
 
+    ArchParams arch = ArchParams::production();
     cuda::Arena arena;
     cuda::PinnedHost token_stage_host;
     cuda::Event token_stage_done;
@@ -435,9 +467,10 @@ struct ScratchArena {
     const BlockTables& tables(int m) const;
 };
 
-std::size_t count_block_ptrs_per_set() noexcept;
+std::size_t count_block_ptrs_per_set(const ArchParams& arch = ArchParams::production()) noexcept;
 void fill_block_tables(std::vector<const float*>& host_pool, const float** dev_pool_base,
-                       const ResidualBlocks& rb, BlockTables& out);
+                       const ResidualBlocks& rb, BlockTables& out,
+                       const ArchParams& arch = ArchParams::production());
 
 struct ChunkImageSpan {
     const PromptImage* img = nullptr;
@@ -544,6 +577,7 @@ struct DFlashTreeRuntime {
 };
 
 struct WideVerifyRuntime {
+    ArchParams arch = ArchParams::production();
     cuda::DeviceBuffer dev_buf;
     cuda::PinnedHost host_buf;
     int max_tokens = 0;
@@ -571,28 +605,36 @@ struct WideVerifyRuntime {
     int32_t* results_host = nullptr;
 
     uint16_t* hist_k(int v) const noexcept {
-        return hist_k_base + static_cast<std::size_t>(v) * max_tokens * k_kv_dim;
+        return hist_k_base + static_cast<std::size_t>(v) * max_tokens *
+                                 static_cast<std::size_t>(arch.kv_dim());
     }
     uint16_t* hist_v(int v) const noexcept {
-        return hist_v_base + static_cast<std::size_t>(v) * max_tokens * k_kv_dim;
+        return hist_v_base + static_cast<std::size_t>(v) * max_tokens *
+                                 static_cast<std::size_t>(arch.kv_dim());
     }
     uint16_t* hist_attn(int v) const noexcept {
-        return hist_attn_base + static_cast<std::size_t>(v) * max_tokens * k_hidden;
+        return hist_attn_base + static_cast<std::size_t>(v) * max_tokens *
+                                    static_cast<std::size_t>(arch.hidden);
     }
     uint16_t* hist_mlp(int v) const noexcept {
-        return hist_mlp_base + static_cast<std::size_t>(v) * max_tokens * k_hidden;
+        return hist_mlp_base + static_cast<std::size_t>(v) * max_tokens *
+                                   static_cast<std::size_t>(arch.hidden);
     }
     uint16_t* ring_k(int ri) const noexcept {
-        return ring_k_base + static_cast<std::size_t>(ri) * max_tokens * k_kv_dim;
+        return ring_k_base + static_cast<std::size_t>(ri) * max_tokens *
+                                 static_cast<std::size_t>(arch.kv_dim());
     }
     uint16_t* ring_v(int ri) const noexcept {
-        return ring_v_base + static_cast<std::size_t>(ri) * max_tokens * k_kv_dim;
+        return ring_v_base + static_cast<std::size_t>(ri) * max_tokens *
+                                 static_cast<std::size_t>(arch.kv_dim());
     }
     uint16_t* full_k(int fi) const noexcept {
-        return full_k_base + static_cast<std::size_t>(fi) * max_tokens * k_kv_dim;
+        return full_k_base + static_cast<std::size_t>(fi) * max_tokens *
+                                 static_cast<std::size_t>(arch.kv_dim());
     }
     uint16_t* full_v(int fi) const noexcept {
-        return full_v_base + static_cast<std::size_t>(fi) * max_tokens * k_kv_dim;
+        return full_v_base + static_cast<std::size_t>(fi) * max_tokens *
+                                 static_cast<std::size_t>(arch.kv_dim());
     }
 };
 
@@ -643,9 +685,9 @@ class Inkling2Runtime final : public ModelRuntime {
     uint64_t model_hash() const noexcept override { return model_hash_; }
     std::string_view family_name() const noexcept override { return "inkling2"; }
     std::string_view default_model_id() const noexcept override { return "inkling-2-mini"; }
-    draft::Kind default_drafter_kind() const noexcept override { return draft::Kind::dspark; }
-    int vocab_size() const noexcept override { return k_vocab_unpadded; }
-    int logits_row_stride() const noexcept override { return k_logits_stride; }
+    FamilyCaps family_caps() const noexcept override { return family().caps; }
+    int vocab_size() const noexcept override { return arch_.vocab_unpadded; }
+    int logits_row_stride() const noexcept override { return arch_.logits_stride; }
     int max_ctx_tokens() const noexcept override { return cfg_.max_ctx_tokens; }
     int cap_ctx_tokens() const noexcept { return state_ ? state_->cap_ctx_tokens : cfg_.cap_ctx_tokens; }
     kv::Format kv_format() const noexcept override { return state_->kv_format; }
@@ -714,13 +756,14 @@ class Inkling2Runtime final : public ModelRuntime {
     void clear_caches() override;
     int effective_prefill_chunk_tokens() const noexcept override {
         return scratch_ ? scratch_->max_prefill_chunk
-                        : resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
+                        : resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens,
+                                                       arch_.window);
     }
     std::size_t step_graph_cache_size() const noexcept { return step_graphs_.entries.size(); }  // dead-wiring-ok: test-hook
     KvMemoryStats kv_memory_stats() const noexcept override {
         KvMemoryStats out{};
         if (!state_) return out;
-        for (int i = 0; i < k_full_visits; ++i) {
+        for (int i = 0; i < arch_.full_visits; ++i) {
             const auto idx = static_cast<std::size_t>(i);
             out.committed_bytes += state_->k_heaps[idx].mapped_bytes() +
                                    state_->v_heaps[idx].mapped_bytes() +
@@ -865,7 +908,10 @@ class Inkling2Runtime final : public ModelRuntime {
                             uint16_t* taps_m, const std::array<uint8_t, 8>& round_path,
                             bool& tree_commit_pending, Stream s);
 
+    void emit_dyn_head(nn::Ctx& c, const uint16_t* xf_bf16, int rows, float* logits_dst);
+
     RuntimeConfig cfg_;
+    ArchParams arch_ = ArchParams::production();
     weights::Policy resolved_policy_;
     uint64_t model_hash_ = 0;
     cuda::OwnedStream stream_;

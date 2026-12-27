@@ -385,4 +385,62 @@ void fold_head(const void* unembed, const float* unembed_scales, int rows,
                const uint16_t* hw_bf16, const uint16_t* hb_bf16, uint16_t* fold_w_bf16,
                uint16_t* fold_b_bf16, Stream stream);
 
+namespace dyn {
+
+void mix_rmsnorm(const uint16_t* taps_bf16, int rows, const uint16_t* alpha_bf16,
+                 const uint16_t* weight_bf16, int hidden, uint16_t* out_bf16, Stream stream);
+
+void ctx_kv_store(const uint16_t* kv_bf16, int rows, const Params* p, int row0, int keep_from,
+                  const uint16_t* k_norm_bf16, void* k_cache, void* v_cache, bool is_fp8,
+                  int ring_slots, int32_t* ctx_pos, int kv_heads, int head_dim, Stream stream);
+
+void commit_mix(const Params* p, const uint16_t* alpha_bf16, const CtxLayers& layers,
+                const uint16_t* f_norm_bf16, int hidden, uint16_t* xin_bf16, uint16_t* f_rnn_bf16,
+                Stream stream);
+
+void commit_store(const float* kv_f32, const Params* p, const CtxLayers& layers, int kv_heads,
+                  int head_dim, Stream stream);
+
+void embed_block(const uint16_t* embed_bf16, const float* embed_norm_f32,
+                 const uint16_t* mask_embed_bf16, const uint16_t* in_norm_bf16, const Params* p,
+                 int hidden, uint16_t* res_bf16, uint16_t* xn_bf16, uint64_t* picks,
+                 Stream stream);
+
+void round_begin(Params* p, const RoundInputs& in, const uint16_t* alpha_bf16,
+                 const CtxLayers& layers, const uint16_t* f_norm_bf16, const uint16_t* embed_bf16,
+                 const float* embed_norm_f32, const uint16_t* mask_embed_bf16,
+                 const uint16_t* in_norm_bf16, int hidden, uint16_t* xin_bf16,
+                 uint16_t* f_rnn_bf16, uint16_t* res_bf16, uint16_t* xn_bf16, uint64_t* picks,
+                 Stream stream);
+
+void qkv_rope(const float* qkv_f32, const uint16_t* q_norm_bf16, const uint16_t* k_norm_bf16,
+              const Params* p, uint16_t* q_out_bf16, void* k_cache, void* v_cache, bool is_fp8,
+              bool is_local, int ctx_slots, int q_heads, int kv_heads, int head_dim, int window,
+              Stream stream);
+
+void block_attention(const uint16_t* q_bf16, const void* k_cache, const void* v_cache, int num_keys,
+                     const int32_t* ctx_pos, bool is_fp8, const Params* p, uint16_t* out_bf16,
+                     int q_heads, int kv_heads, int head_dim, int window, Stream stream);
+
+void add_rmsnorm(uint16_t* res_bf16, const float* delta_f32, const uint16_t* weight_bf16,
+                 uint16_t* xn_bf16, int rows, int hidden, Stream stream);
+
+void fold_head(const uint16_t* unembed_bf16, int rows, const uint16_t* hw_bf16,
+               const uint16_t* hb_bf16, uint16_t* fold_w_bf16, uint16_t* fold_b_bf16, int hidden,
+               int rank, Stream stream);
+
+void markov_pre(const uint16_t* rnn_w_bf16, const uint16_t* h_bf16, const uint16_t* f_rnn_bf16,
+                float* part_f32, int hidden, int rank, Stream stream);
+
+void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
+                   const uint16_t* w1_rows_bf16, const uint16_t* w1_anchor_bf16,
+                   const int32_t* tok_to_row, const float* part_f32, const uint16_t* fold_w_bf16,
+                   const uint16_t* fold_b_bf16, const float* cand_val, const int32_t* cand_idx,
+                   const int32_t* cand_row, uint16_t* state_bf16, float* cand_logits,
+                   const uint64_t* picks, int32_t* prev_cand, float* draft_logits,
+                   int logits_stride_elems, int32_t* tokens, float* confidences, Params* p,
+                   TreeProposal* tree_out, int hidden, int rank, Stream stream);
+
+}  // namespace dyn
+
 }  // namespace seppia::kernels::draft

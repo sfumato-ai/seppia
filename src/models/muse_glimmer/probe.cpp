@@ -270,6 +270,8 @@ ArchParams parse_arch_json(const JsonProbeView& view) {
     arch.rope_kind = RopeKind::neox;
     arch.has_centered_layer_norms = true;
     arch.has_vision = root.contains("vision_config") && root["vision_config"].is_object();
+    arch.image_token_id =
+        json_int(root, "image_token_id", json_int(text, "image_token_id", arch.image_token_id));
 
     const auto lt_it = text.find("layer_types");
     const bool has_layer_types = lt_it != text.end();
@@ -405,18 +407,112 @@ ArchParams load_arch_params(const std::filesystem::path& model_path) {
 
 namespace {
 
+void apply_vision_json(const nlohmann::json& vcfg, VisionConfig& cfg) {
+    if (!vcfg.is_object()) return;
+    cfg.num_layers = json_int(vcfg, "num_hidden_layers", json_int(vcfg, "depth", cfg.num_layers));
+    cfg.hidden = json_int(vcfg, "hidden_size", cfg.hidden);
+    cfg.heads = json_int(vcfg, "num_attention_heads", cfg.heads);
+    const int derived_hd =
+        (cfg.heads > 0 && cfg.hidden > 0 && (cfg.hidden % cfg.heads) == 0)
+            ? (cfg.hidden / cfg.heads)
+            : cfg.head_dim;
+    cfg.head_dim = json_int(vcfg, "head_dim", derived_hd);
+    cfg.inter_size = json_int(vcfg, "intermediate_size", cfg.inter_size);
+    cfg.patch_size = json_int(vcfg, "patch_size", cfg.patch_size);
+    cfg.merge_size =
+        json_int(vcfg, "spatial_merge_size", json_int(vcfg, "merge_size", cfg.merge_size));
+    const int prev_pos = cfg.pos_emb_size;
+    cfg.pos_emb_size = json_int(vcfg, "pos_emb_size", cfg.pos_emb_size);
+    if (cfg.pos_emb_size != prev_pos) cfg.window_patches = cfg.pos_emb_size;
+    cfg.window_patches =
+        json_int(vcfg, "window_patches", json_int(vcfg, "window_size", cfg.window_patches));
+    cfg.max_tokens =
+        json_int(vcfg, "max_tokens", json_int(vcfg, "max_image_tokens", cfg.max_tokens));
+    cfg.adapter_dim = json_int(
+        vcfg, "adapter_dim",
+        json_int(vcfg, "projector_hidden_size",
+                 json_int(vcfg, "vision_adapter_dim", cfg.adapter_dim)));
+    cfg.rope_theta = json_float(vcfg, "rope_theta", cfg.rope_theta);
+    cfg.norm_eps = json_float(vcfg, "layer_norm_eps", json_float(vcfg, "norm_eps", cfg.norm_eps));
+}
+
+void apply_vision_gguf(const gguf::File& file, VisionConfig& cfg) {
+    constexpr std::string_view k_pfx = "clip.vision.";
+    cfg.num_layers = gguf_int(file, k_pfx, "block_count", cfg.num_layers);
+    cfg.hidden = gguf_int(file, k_pfx, "embedding_length", cfg.hidden);
+    cfg.heads = gguf_int(file, k_pfx, "attention.head_count", cfg.heads);
+    const int derived_hd =
+        (cfg.heads > 0 && cfg.hidden > 0 && (cfg.hidden % cfg.heads) == 0)
+            ? (cfg.hidden / cfg.heads)
+            : cfg.head_dim;
+    cfg.head_dim = gguf_int(file, k_pfx, "attention.key_length", derived_hd);
+    cfg.inter_size = gguf_int(file, k_pfx, "feed_forward_length", cfg.inter_size);
+    cfg.patch_size = gguf_int(file, k_pfx, "patch_size", cfg.patch_size);
+    cfg.merge_size = gguf_int(file, k_pfx, "spatial_merge_size", cfg.merge_size);
+    const int prev_pos = cfg.pos_emb_size;
+    cfg.pos_emb_size = gguf_int(file, k_pfx, "pos_emb_size", cfg.pos_emb_size);
+    if (cfg.pos_emb_size != prev_pos) cfg.window_patches = cfg.pos_emb_size;
+    cfg.window_patches = gguf_int(file, k_pfx, "window_size", cfg.window_patches);
+    cfg.max_tokens = gguf_int(file, k_pfx, "max_tokens", cfg.max_tokens);
+    cfg.adapter_dim = gguf_int(file, k_pfx, "adapter_dim", cfg.adapter_dim);
+    cfg.rope_theta = gguf_float(file, k_pfx, "rope.freq_base", cfg.rope_theta);
+    cfg.norm_eps = gguf_float(file, k_pfx, "attention.layer_norm_epsilon", cfg.norm_eps);
+}
+
+bool try_apply_vision_config_json(const std::filesystem::path& path, VisionConfig& cfg) {
+    if (path.empty()) return false;
+    const std::filesystem::path resolved = checkpoint::try_resolve_model_path(path);
+    const std::filesystem::path probe_path = resolved.empty() ? path : resolved;
+    const auto cfg_text = checkpoint::read_optional_meta_text(probe_path, "config.json");
+    if (!cfg_text.has_value()) return false;
+    const nlohmann::json root = parse::json_checked<nlohmann::json>(*cfg_text);
+    if (const auto it = root.find("vision_config"); it != root.end() && it->is_object()) {
+        apply_vision_json(*it, cfg);
+        return true;
+    }
+    return false;
+}
+
 draft::Kind drafter_for_path(const std::filesystem::path& path) {
     return dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
 }
 
 }  // namespace
 
+VisionConfig parse_vision_config(const checkpoint::Bundle& bundle,
+                                 const std::filesystem::path& model_path) {
+    VisionConfig cfg{};
+    if (!try_apply_vision_config_json(bundle.path(), cfg)) {
+        (void)try_apply_vision_config_json(model_path, cfg);
+    }
+    if (const gguf::File* gf = bundle.gguf(); gf != nullptr) {
+        apply_vision_gguf(*gf, cfg);
+    }
+    return cfg;
+}
+
+VisionConfig parse_vision_config(const std::filesystem::path& vision_path,
+                                 const std::filesystem::path& model_path) {
+    VisionConfig cfg{};
+    if (!try_apply_vision_config_json(vision_path, cfg)) {
+        (void)try_apply_vision_config_json(model_path, cfg);
+    }
+    if (!vision_path.empty()) {
+        const std::filesystem::path resolved = checkpoint::try_resolve_model_path(vision_path);
+        const std::filesystem::path probe_path = resolved.empty() ? vision_path : resolved;
+        if (auto pg = checkpoint::open_primary_gguf(probe_path)) {
+            apply_vision_gguf(*pg, cfg);
+        }
+    }
+    return cfg;
+}
+
 static vision_host::Layout probe_vision(const checkpoint::Bundle& bundle,
                                         const FootprintProbeInput& in) {
     if (!vision_host::find_first(bundle, {"model.vision_tower.patch_embedder.position_embedding_table.weight",
                                           "vision_tower.patch_embedder.position_embedding_table.weight",
                                           "v.position_embd.weight"})) return {};
-    const VisionConfig cfg{};
+    const VisionConfig cfg = parse_vision_config(bundle, in.model_path);
     for (const char* stem : {"model.vision_projection", "vision_projection", "mm.2"}) {
         const auto packed = model::detect_nvfp4_dense(bundle, stem);
         const auto name = packed ? packed->weight : std::string(stem) + ".weight";
@@ -443,8 +539,14 @@ const Family& family() noexcept {
         .caps =
             FamilyCaps{
                 .has_runtime = true,
+                .supports_lora = true,
+                .supports_logprobs = true,
                 .default_drafter = draft::Kind::none,
                 .default_drafter_requires_mtp = false,
+                .supported_kv_mask = k_gqa_kv_mask,
+                .supported_drafter_mask =
+                    drafter_mask(draft::Kind::none, draft::Kind::dflash2, draft::Kind::suffix,
+                                 draft::Kind::hybrid),
                 .supports_peer_vram_experts = false,
                 .supports_ablation = true,
                 .supports_vision_resident = true,

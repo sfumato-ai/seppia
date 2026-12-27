@@ -85,6 +85,8 @@ void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
         cfg.has_mtp = false;
         cfg.max_mtp_depth = 0;
     }
+    cfg.vocab_padded = cfg.vocab_size;
+    cfg.has_vision = root.contains("vision_config") && root["vision_config"].is_object();
     finalize_standard_transformer(&view, cfg);
 }
 
@@ -115,6 +117,9 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
     cfg.indexer_head_dim = 0;
     cfg.indexer_budget = 0;
     cfg.indexer_compress_ratio = 0;
+    cfg.vocab_padded = cfg.vocab_size;
+    cfg.has_vision = file.kv_bool("clip.has_vision_encoder").value_or(false) ||
+                     file.find("v.patch_embd.weight") != nullptr;
     finalize_standard_transformer(nullptr, cfg);
 }
 
@@ -304,8 +309,14 @@ const Family& family() noexcept {
         .caps =
             FamilyCaps{
                 .has_runtime = true,
+                .supports_lora = true,
+                .supports_logprobs = true,
                 .default_drafter = draft::Kind::hybrid,
                 .default_drafter_requires_mtp = true,
+                .supported_kv_mask = k_gqa_kv_mask,
+                .supported_drafter_mask =
+                    drafter_mask(draft::Kind::none, draft::Kind::mtp, draft::Kind::dflash2,
+                                 draft::Kind::suffix, draft::Kind::hybrid),
                 .supports_native_hybrid = true,
                 .supports_peer_vram_experts = false,
                 .supports_ablation = false,

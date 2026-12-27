@@ -10,6 +10,7 @@
 #include "kernels/moe/moe.h"
 #include "kernels/norm/mhc.h"
 #include "kernels/norm/norm.h"
+#include "models/common/spec/suffix_hybrid.h"
 #include "models/deepseek/engram.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -207,7 +208,7 @@ void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16
         mapped_meta_ ? mapped_meta_.device_ptr() : meta_dev_.data());
 
     auto block_toks = c.alloc<int32_t>(blk, 1);
-    dk::fill_block_tokens(&meta_ptr->anchor_token, k_dspark_noise_token_id, blk, block_toks.data,
+    dk::fill_block_tokens(&meta_ptr->anchor_token, weights_->noise_token_id, blk, block_toks.data,
                           stream);
 
     auto emb = c.alloc<__nv_bfloat16>(blk, hidden);
@@ -221,6 +222,7 @@ void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16
     }
 
     if (weights_->main_proj.data != nullptr && anchor_tap_bf16 != nullptr) {
+        auto mp_scope = c.scope();
         auto main_h = c.alloc<__nv_bfloat16>(1, hidden);
         nn::Linear mp{.w = weights_->main_proj, .facts = &facts_, .paths = &paths_};
         nn::Tensor<const __nv_bfloat16> tap_in{anchor_tap_bf16, 1, hidden * 3};
@@ -318,6 +320,7 @@ void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16
                                 live_norm.data, stream);
 
         if (lw.experts.w13 != nullptr && lw.router_w != nullptr) {
+            auto moe_scope = c.scope();
             nn::MoE moe{};
             moe.experts = lw.experts;
             moe.router_w = static_cast<const __nv_bfloat16*>(lw.router_w);
@@ -326,7 +329,7 @@ void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16
             moe.paths = &paths_;
             moe.shape = kernels::moe::Shape{
                 .hidden = hidden,
-                .inter = k_moe_inter_dim,
+                .inter = weights_->moe_inter,
                 .experts = weights_->active_experts,
                 .top_k = weights_->top_k,
                 .softcap_act = false,
@@ -339,11 +342,14 @@ void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16
             auto r_idx = c.alloc<int32_t>(live_rows, weights_->top_k);
             auto r_wts = c.alloc<float>(live_rows, weights_->top_k);
             auto r_out_f32 = c.alloc<float>(live_rows, hidden);
-            auto blas_ws = c.alloc_ws(kernels::blas::k_default_workspace_bytes);
-            kernels::blas::bf16_gemm(live_norm.data, hidden, lw.router_w, hidden, r_logits.data,
-                                     weights_->active_experts, true, live_rows,
-                                     weights_->active_experts, hidden, blas_ws.data, blas_ws.bytes,
-                                     stream, paths_.prefill_gemm, facts_.sms);
+            {
+                auto blas_scope = c.scope();
+                auto blas_ws = c.alloc_ws(kernels::blas::k_default_workspace_bytes);
+                kernels::blas::bf16_gemm(live_norm.data, hidden, lw.router_w, hidden,
+                                         r_logits.data, weights_->active_experts, true, live_rows,
+                                         weights_->active_experts, hidden, blas_ws.data,
+                                         blas_ws.bytes, stream, paths_.prefill_gemm, facts_.sms);
+            }
             kernels::moe::topk(r_logits.data, lw.router_bias, live_rows, r_idx.data, r_wts.data,
                                nullptr, stream, moe.shape, RouterScore::softplus_sqrt,
                                weights_->routed_scaling_factor);
@@ -550,6 +556,85 @@ bool DeepSeekDSpark::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Strea
     ctx_tokens_.assign(ctx_tokens.begin(), ctx_tokens.end());
     committed_pos_ = static_cast<int>(ctx_tokens.size());
     return true;
+}
+
+draft::Proposal DeepSeekDSpark::override_proposal(std::span<const int32_t> tokens, Stream stream) {
+    const int count = std::clamp(static_cast<int>(tokens.size()), 0, max_draft_tokens_);
+    DSparkStepMeta meta{};
+    meta.n_out = count;
+    meta.ring_slots = ring_slots_;
+    for (int i = 0; i < count; ++i) {
+        meta.override_tokens[static_cast<std::size_t>(i)] = tokens[static_cast<std::size_t>(i)];
+    }
+    upload_step_meta(meta, stream);
+    const auto* meta_dev_ptr = static_cast<const DSparkStepMeta*>(
+        mapped_meta_ ? mapped_meta_.device_ptr() : meta_dev_.data());
+    if (count > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(prop_tokens_dev_.data(), meta_dev_ptr->override_tokens.data(),
+                                   static_cast<std::size_t>(count) * sizeof(int32_t),
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(prop_count_dev_.data(), &meta_dev_ptr->n_out, sizeof(int32_t),
+                               cudaMemcpyDeviceToDevice, stream));
+    return draft::Proposal{
+        .mode = draft::Mode::greedy_only,
+        .tokens_dev = static_cast<const int32_t*>(prop_tokens_dev_.data()),
+        .logits_dev = nullptr,
+        .confidences_dev = nullptr,
+        .count_dev = static_cast<const int32_t*>(prop_count_dev_.data()),
+        .logits_stride_elems = 0,
+        .max_tokens = max_draft_tokens_,
+        .host_count = count,
+    };
+}
+
+namespace {
+
+class HybridDSpark final : public models::SuffixHybridMixin<DeepSeekDSpark> {
+  public:
+    HybridDSpark(std::unique_ptr<DSparkWeights> weights, const draft::SharedWeights& shared,
+                 const draft::Settings& settings, const gpu::Facts& facts,
+                 const gpu::Paths& paths, int max_ctx_tokens, Stream stream)
+        : SuffixHybridMixin("seppia.deepseek.hybrid_dspark.v1", settings, max_ctx_tokens,
+                            k_image_token_id, std::move(weights), shared, settings, facts, paths,
+                            stream) {}
+
+    std::string_view display_name() const noexcept override { return "deepseek-dspark-hybrid"; }
+
+    draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
+                            Stream stream) override {
+        if (token_pos > 0) {
+            solo_suffix().append(token_pos - 1, std::span<const int32_t>(&anchor_token, 1));
+        }
+        if (const auto sm = strong_suffix_match(temperature); sm.has_value() && sm->count > 0) {
+            return inner_.override_proposal(
+                std::span<const int32_t>(sm->tokens, static_cast<std::size_t>(sm->count)), stream);
+        }
+        return inner_.propose(anchor_token, token_pos, temperature, seed, stream);
+    }
+
+    draft::Proposal advance(std::span<const int32_t> verified_tokens,
+                            const int32_t* verified_tokens_dev,
+                            const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
+                            float temperature, uint64_t seed, Stream stream) override {
+        if (!verified_tokens.empty()) {
+            solo_suffix().append(first_verified_pos, verified_tokens);
+        }
+        return inner_.advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
+                              first_verified_pos, temperature, seed, stream);
+    }
+};
+
+}  // namespace
+
+std::unique_ptr<draft::Drafter> make_hybrid_dspark(std::unique_ptr<DSparkWeights> weights,
+                                                   const draft::SharedWeights& shared,
+                                                   const draft::Settings& settings,
+                                                   const gpu::Facts& facts,
+                                                   const gpu::Paths& paths, int max_ctx_tokens,
+                                                   Stream stream) {
+    return std::make_unique<HybridDSpark>(std::move(weights), shared, settings, facts, paths,
+                                          max_ctx_tokens, stream);
 }
 
 }  // namespace seppia::models::deepseek

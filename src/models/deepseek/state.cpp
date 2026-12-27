@@ -65,7 +65,8 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
       max_pages_per_slot(std::max(1, sc.max_kv_pages)),
       step_rows_cap(std::max(std::max(1, sc.max_batch), std::max(1, sc.max_slots))),
       prefill_chunk_tokens(resolve_prefill_chunk_tokens(sc.prefill_chunk_tokens)),
-      ring_slots(k_window_ring_slots),
+      ring_slots(resolve_window_ring_slots(
+          resolve_prefill_chunk_tokens(sc.prefill_chunk_tokens))),
       scratch(sc.scratch_bytes),
       main_stream(main_st) {
     kv_fmt = resolve_kv_fmt(req_fmt, kv_fallback_noted);

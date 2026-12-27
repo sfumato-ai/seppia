@@ -753,12 +753,13 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
         fp.max_position_embeddings = cfg.max_position_embeddings;
     }
     const int eff_prefill_chunk = resolve_prefill_chunk_tokens(eff.profile.prefill_chunk_tokens);
+    const int eff_ring_slots = resolve_window_ring_slots(eff_prefill_chunk);
     fp.max_prefill_chunk_tokens = eff_prefill_chunk;
     const int page_toks = sched.page_tokens();
     const std::size_t win_slot_fp8 = math::align_up(
-        static_cast<std::size_t>(k_window_ring_slots) * 528u, std::size_t{256});
+        static_cast<std::size_t>(eff_ring_slots) * 528u, std::size_t{256});
     const std::size_t win_slot_fp16 = math::align_up(
-        static_cast<std::size_t>(k_window_ring_slots) * 1024u, std::size_t{256});
+        static_cast<std::size_t>(eff_ring_slots) * 1024u, std::size_t{256});
     const std::size_t ring_fp8 =
         static_cast<std::size_t>(cfg.num_layers) * win_slot_fp8;
     const std::size_t ring_fp16 =
@@ -956,8 +957,14 @@ const Family& family() noexcept {
         .caps =
             FamilyCaps{
                 .has_runtime = true,
+                .supports_lora = true,
+                .supports_logprobs = false,
                 .default_drafter = draft::Kind::dspark,
                 .default_drafter_requires_mtp = true,
+                .supported_kv_mask = kv_mask(kv::Format::bf16, kv::Format::fp8),
+                .supported_drafter_mask =
+                    drafter_mask(draft::Kind::none, draft::Kind::dspark, draft::Kind::dflash2,
+                                 draft::Kind::suffix, draft::Kind::hybrid),
                 .supports_peer_vram_experts = false,
                 .supports_ablation = false,
                 .supports_vision_resident = true,

@@ -702,16 +702,33 @@ def find_dead_sources(root: Path, pfx: str, include_tests: bool, changed: set[st
         for tok in m.group(2).split():
             add_glob(tok, recursive)
 
-    # Expand `foreach(var a b c) ... seppia_library(... src/.../${var}) ... endforeach()`.
+    # Resolve `set(LIST_VAR ...)` lists so `foreach(var IN LISTS LIST_VAR)` expands cleanly.
+    cmake_lists: dict[str, list[str]] = {}
+    for sm in re.finditer(r"\bset\s*\(\s*(\w+)\s+([^)]+)\)", cmake_norm, re.S):
+        cmake_lists[sm.group(1)] = [t.strip('"') for t in sm.group(2).split() if t.strip('"')]
+
+    # Expand `foreach(var ...) ... seppia_library(.../${var}) / .../${var}.cpp ... endforeach()`.
     for fm in re.finditer(r"\bforeach\s*\(\s*(\w+)\s+([^)]+)\)(.*?)\bendforeach\s*\(", cmake_norm, re.S):
         var_name = fm.group(1)
-        items = [t for t in fm.group(2).split() if t not in ("IN", "LISTS", "ITEMS")]
+        header_toks = fm.group(2).split()
+        if len(header_toks) >= 3 and header_toks[0] == "IN" and header_toks[1] == "LISTS":
+            items: list[str] = []
+            for list_var in header_toks[2:]:
+                items.extend(cmake_lists.get(list_var, ()))
+        else:
+            items = [t for t in header_toks if t not in ("IN", "LISTS", "ITEMS")]
         body = fm.group(3)
+        placeholder = f"${{{var_name}}}"
         for lm in re.finditer(r"\bseppia_library\s*\(([^)]*)\)", body, re.S):
             toks = lm.group(1).split()
-            if len(toks) >= 2 and f"${{{var_name}}}" in toks[1]:
+            if len(toks) >= 2 and placeholder in toks[1]:
                 for item in items:
-                    add_dir_sources(toks[1].replace(f"${{{var_name}}}", item))
+                    add_dir_sources(toks[1].replace(placeholder, item))
+        for pm in re.finditer(r'([A-Za-z0-9_./${}-]+\.(?:cpp|cc|cu|c))\b', body):
+            pat = pm.group(1)
+            if placeholder in pat:
+                for item in items:
+                    mark(base_dir / pat.replace(placeholder, item))
 
     for m in re.finditer(r"\bseppia_library\s*\(([^)]*)\)", cmake_norm, re.S):
         toks = m.group(1).split()

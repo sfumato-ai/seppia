@@ -41,9 +41,7 @@ class DeepSeekRuntime final : public ModelRuntime {
     uint64_t model_hash() const noexcept override { return model_hash_; }
     std::string_view family_name() const noexcept override { return "deepseek"; }
     std::string_view default_model_id() const noexcept override { return k_default_model_id; }
-    draft::Kind default_drafter_kind() const noexcept override {
-        return has_native_mtp() ? draft::Kind::dspark : draft::Kind::none;
-    }
+    FamilyCaps family_caps() const noexcept override { return family().caps; }
     int vocab_size() const noexcept override { return cfg_.model.vocab_size; }
     int max_ctx_tokens() const noexcept override { return max_ctx_; }
     kv::Format kv_format() const noexcept override { return kv_format_; }
@@ -149,7 +147,8 @@ class DeepSeekRuntime final : public ModelRuntime {
     PrefillResult prefill_layer_major(const PrefillRequest& req,
                                       const std::vector<EncodedImageSlice>& img_embs);
     GraphKey make_graph_key(int m, bool record_taps, bool record_verify_history, int island = -1,
-                            int batch_bucket_slots = 1, bool is_paged = true) const noexcept;
+                            int batch_bucket_slots = 1, bool is_paged = true,
+                            bool is_multi_slot = false) const noexcept;
     int max_compress_ratio() const noexcept;
     std::size_t estimate_slot_state_bytes(bool bf16_kv) const noexcept;
     std::size_t estimate_checkpoint_slot_bytes(bool bf16_kv) const noexcept;

@@ -348,15 +348,36 @@ void register_factory(ArchFamily family, MakeRuntimeFn factory) {
 
 void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan) {
     const Family* fam = find_family(family);
-    if (fam == nullptr || fam->caps.supports_peer_vram_experts) return;
-    for (const gpu::LayerExpertPlan& lp : plan.expert_layers) {
-        if (lp.peer_vram_slots > 0) {
-            throw std::invalid_argument(
-                "models::validate_family_plan: family '" + std::string(fam->name) +
-                "' does not support peer GPU expert placement (layer " +
-                std::to_string(lp.layer) + " requested peer_vram_slots=" +
-                std::to_string(lp.peer_vram_slots) + ")");
+    if (fam == nullptr) return;
+    if (!fam->caps.supports_peer_vram_experts) {
+        for (const gpu::LayerExpertPlan& lp : plan.expert_layers) {
+            if (lp.peer_vram_slots > 0) {
+                throw std::invalid_argument(
+                    "models::validate_family_plan: family '" + std::string(fam->name) +
+                    "' does not support peer GPU expert placement (layer " +
+                    std::to_string(lp.layer) + " requested peer_vram_slots=" +
+                    std::to_string(lp.peer_vram_slots) + ")");
+            }
         }
+    }
+    if (fam->caps.supported_kv_mask != 0 &&
+        ((kv::is_sealed(plan.resolved_kv_format) && !fam->caps.supports_sealkv()) ||
+         !fam->caps.supports_kv(plan.resolved_kv_format))) {
+        throw std::invalid_argument(
+            "models::validate_family_plan: family '" + std::string(fam->name) +
+            "' does not support KV format '" + std::string(kv::name_of(plan.resolved_kv_format)) +
+            "'");
+    }
+    if (plan.vision_mode != gpu::VisionMode::off && fam->probe_vision == nullptr) {
+        throw std::invalid_argument("models::validate_family_plan: family '" +
+                                    std::string(fam->name) + "' does not support vision");
+    }
+    if (plan.spec_plan.has_value() && fam->caps.supported_drafter_mask != 0 &&
+        !fam->caps.supports_drafter(plan.spec_plan->kind)) {
+        throw std::invalid_argument(
+            "models::validate_family_plan: family '" + std::string(fam->name) +
+            "' does not support drafter '" +
+            std::string(draft::name_of(plan.spec_plan->kind)) + "'");
     }
 }
 
@@ -391,20 +412,31 @@ void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan,
 
 std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan) {
     const DetectedModel detected = detect_model(cfg.model_path);
-    MakeRuntimeFn fn = nullptr;
-    if (has_runtime(detected.family)) {
-        const auto idx = static_cast<std::size_t>(detected.family);
-        auto& st = registry_state();
-        std::lock_guard lock(st.mu);
-        if (idx < st.factories.size()) fn = st.factories[idx];
-    }
-    if (fn == nullptr) {
+    const Family* fam = find_family(detected.family);
+    if (fam == nullptr || !fam->caps.has_runtime) {
         const std::string label =
             detected.arch_name.empty() ? std::string(name_of(detected.family)) : detected.arch_name;
         throw std::runtime_error("models::open_model: unsupported model architecture '" + label + "'");
     }
     RuntimeConfig effective = cfg;
     if (effective.model.hidden == 0) effective.model = detected.config;
+    if (!effective.loras.empty() && !fam->caps.supports_lora) {
+        throw std::invalid_argument("models::open_model: family '" + std::string(fam->name) +
+                                    "' does not support LoRA adapters");
+    }
+    if (fam->caps.supported_kv_mask != 0 && !fam->caps.supports_kv(effective.profile.precision.kv)) {
+        throw std::invalid_argument(
+            "models::open_model: family '" + std::string(fam->name) +
+            "' does not support KV format '" +
+            std::string(kv::name_of(effective.profile.precision.kv)) + "'");
+    }
+    if (effective.profile.drafter != draft::Kind::none && fam->caps.supported_drafter_mask != 0 &&
+        !fam->caps.supports_drafter(effective.profile.drafter)) {
+        throw std::invalid_argument(
+            "models::open_model: family '" + std::string(fam->name) +
+            "' does not support drafter '" +
+            std::string(draft::name_of(effective.profile.drafter)) + "'");
+    }
     if (effective.vision_mode != gpu::VisionMode::off && !effective.vision_layout) {
         FootprintProbeInput in{};
         in.model_path = effective.model_path;
@@ -427,6 +459,18 @@ std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan ed
     }
     validate_family_plan(detected.family, effective.memory_plan, effective.policy,
                          effective.profile.precision.dense);
+    MakeRuntimeFn fn = nullptr;
+    {
+        const auto idx = static_cast<std::size_t>(detected.family);
+        auto& st = registry_state();
+        std::lock_guard lock(st.mu);
+        if (idx < st.factories.size()) fn = st.factories[idx];
+    }
+    if (fn == nullptr) {
+        const std::string label =
+            detected.arch_name.empty() ? std::string(name_of(detected.family)) : detected.arch_name;
+        throw std::runtime_error("models::open_model: unsupported model architecture '" + label + "'");
+    }
     return fn(effective, std::move(edit_plan));
 }
 

@@ -70,6 +70,74 @@ constexpr std::string_view name_of(ArchFamily family) noexcept {
     return lookup_name(k_arch_family_names, family);
 }
 
+static_assert(kv::k_format_count < 64u);
+static_assert(draft::k_kind_names.size() < 64u);
+
+constexpr uint64_t kv_mask_bit(kv::Format fmt) noexcept {
+    const auto idx = static_cast<unsigned>(fmt);
+    return idx < 64u ? (uint64_t{1} << idx) : uint64_t{0};
+}
+
+constexpr uint64_t drafter_mask_bit(draft::Kind kind) noexcept {
+    const auto idx = static_cast<unsigned>(kind);
+    return idx < 64u ? (uint64_t{1} << idx) : uint64_t{0};
+}
+
+template <class... Formats>
+constexpr uint64_t kv_mask(Formats... fmts) noexcept {
+    return (uint64_t{0} | ... | kv_mask_bit(fmts));
+}
+
+template <class... Kinds>
+constexpr uint64_t drafter_mask(Kinds... kinds) noexcept {
+    return (uint64_t{0} | ... | drafter_mask_bit(kinds));
+}
+
+inline constexpr uint64_t k_all_kv_mask = (uint64_t{1} << kv::k_format_count) - uint64_t{1};
+
+inline constexpr uint64_t k_gqa_kv_mask =
+    kv_mask(kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4,
+            kv::Format::seal42, kv::Format::seal3, kv::Format::seal2);
+
+inline constexpr uint64_t k_sealkv_mask =
+    kv_mask(kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2);
+
+struct FamilyCaps {
+    bool has_runtime = false;
+    bool supports_lora = false;
+    bool supports_logprobs = false;
+    draft::Kind default_drafter = draft::Kind::none;
+    bool default_drafter_requires_mtp = false;
+    uint64_t supported_kv_mask = 0;
+    uint64_t supported_drafter_mask = 0;
+    bool supports_native_hybrid = false;
+    bool supports_peer_vram_experts = false;
+    bool supports_ablation = false;
+    bool supports_vision_resident = false;
+    bool supports_tier_parking = true;
+    bool supports_per_layer_policy = false;
+    bool supports_embed_policy = false;
+    bool supports_quant_override_dir = false;
+    int max_verify_nodes = 16;
+    int max_dflash2_cascade_passes = 1;
+    BatchSpec batch{};
+
+    constexpr bool supports_kv(kv::Format fmt) const noexcept {
+        return (supported_kv_mask & kv_mask_bit(fmt)) != 0;
+    }
+
+    constexpr bool supports_drafter(draft::Kind kind) const noexcept {
+        return (supported_drafter_mask & drafter_mask_bit(kind)) != 0;
+    }
+
+    constexpr bool supports_sealkv() const noexcept {
+        return (supported_kv_mask & k_sealkv_mask) != 0;
+    }
+};
+
+static_assert(std::is_trivially_copyable_v<FamilyCaps>);
+static_assert(!std::is_polymorphic_v<FamilyCaps>);
+
 struct DetectedModel {
     ArchFamily family = ArchFamily::unknown;
     std::string arch_name;
@@ -228,7 +296,13 @@ class ModelRuntime {
     virtual uint64_t model_hash() const noexcept = 0;
     virtual std::string_view family_name() const noexcept = 0;
     virtual std::string_view default_model_id() const noexcept = 0;
-    virtual draft::Kind default_drafter_kind() const noexcept { return draft::Kind::none; }
+    virtual FamilyCaps family_caps() const noexcept { return {}; }
+    draft::Kind default_drafter_kind() const noexcept {
+        const FamilyCaps caps = family_caps();
+        if (caps.default_drafter == draft::Kind::none) return draft::Kind::none;
+        if (caps.default_drafter_requires_mtp && !has_native_mtp()) return draft::Kind::none;
+        return caps.default_drafter;
+    }
     virtual int vocab_size() const noexcept = 0;
     virtual int logits_row_stride() const noexcept { return vocab_size(); }
     virtual int max_ctx_tokens() const noexcept = 0;
@@ -334,7 +408,7 @@ class ModelRuntime {
         }
         return out;
     }
-    virtual bool supports_logprobs() const noexcept { return false; }
+    bool supports_logprobs() const noexcept { return family_caps().supports_logprobs; }
     virtual bool supports_paged_solo_spec() const noexcept { return false; }
 
     virtual SpecStats run_spec_decode(const float* first_logits_dev, int start_pos,

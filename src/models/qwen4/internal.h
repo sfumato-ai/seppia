@@ -28,6 +28,7 @@
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/kernels/ple_tree.h"
 #include "models/qwen4/ple.h"
+#include "models/qwen4/probe.h"
 #include "models/common/vision/vit_merger.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -647,9 +648,7 @@ class Qwen4Runtime final : public ModelRuntime {
     uint64_t model_hash() const noexcept override { return weights_->hash; }
     std::string_view family_name() const noexcept override { return "qwen4"; }
     std::string_view default_model_id() const noexcept override { return "qwen4-35b-a3b"; }
-    draft::Kind default_drafter_kind() const noexcept override {
-        return has_native_mtp() ? draft::Kind::mtp : draft::Kind::none;
-    }
+    FamilyCaps family_caps() const noexcept override { return family().caps; }
     int vocab_size() const noexcept override { return model_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
     void clamp_max_ctx_tokens(int new_max_ctx_tokens) override;
@@ -733,7 +732,6 @@ class Qwen4Runtime final : public ModelRuntime {
     PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;
     std::vector<PrefillResult> prefill_batch(std::span<const PrefillRequest> reqs,
                                              draft::Drafter* drafter = nullptr) override;
-    bool supports_logprobs() const noexcept override { return true; }
     bool supports_paged_solo_spec() const noexcept override {
         return !(state_ && state_->kv_resident.is_active());
     }

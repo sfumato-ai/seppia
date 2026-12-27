@@ -18,10 +18,6 @@ import gate_contract as gc  # noqa: E402
 
 ROOT = gc.ROOT
 
-# Monotonic Phase A axis activation (Wave T0 -> T1 -> T2 -> T3 -> deleted in T4 when M1..M10 lock).
-PHASE_A_AXES: frozenset[str] = frozenset(
-    {"M2", "M3", "M4_static", "M5", "M6_draft", "M6_mt", "M7", "M8", "M9", "M10"}
-)
 ALL_KNOWN_AXES: frozenset[str] = frozenset(
     {"M1", "M2", "M3", "M4", "M4_static", "M5", "M6", "M6_draft", "M6_mt", "M7", "M8", "M9", "M10"}
 )
@@ -955,9 +951,108 @@ def check_m10_static(repo_root: Path) -> list[str]:
     return errors
 
 
+def check_m1_static(repo_root: Path) -> list[str]:
+    errors: list[str] = []
+    cmake_path = repo_root / "CMakeLists.txt"
+    if not cmake_path.is_file():
+        return ["M1: CMakeLists.txt missing"]
+    cmake_raw = cmake_path.read_text(encoding="utf-8", errors="replace")
+    tests = extract_cmake_tests(cmake_raw)
+
+    model_h = repo_root / "src" / "models" / "common" / "model.h"
+    if not model_h.is_file():
+        errors.append("M1: src/models/common/model.h missing")
+    else:
+        mh_text = strip_cpp_comments_keep_strings(model_h.read_text(encoding="utf-8", errors="replace"))
+        if "struct FamilyCaps" not in mh_text:
+            errors.append("M1: struct FamilyCaps must live in src/models/common/model.h")
+        if "is_trivially_copyable_v<FamilyCaps>" not in mh_text:
+            errors.append("M1: src/models/common/model.h missing static_assert(std::is_trivially_copyable_v<FamilyCaps>)")
+
+    try:
+        rt_families = gc.parse_runtime_families(cmake_path)
+    except RuntimeError as exc:
+        errors.append(f"M1: {exc}")
+        rt_families = ()
+
+    for fam in rt_families:
+        syn_h = repo_root / "tests" / "common" / "synthetic" / f"{fam}.h"
+        syn_cpp = repo_root / "tests" / "common" / "synthetic" / f"{fam}.cpp"
+        if not syn_h.is_file():
+            errors.append(f"M1: runtime family '{fam}' missing tests/common/synthetic/{fam}.h")
+        if not syn_cpp.is_file():
+            errors.append(f"M1: runtime family '{fam}' missing tests/common/synthetic/{fam}.cpp")
+        else:
+            stext = strip_cpp_comments_keep_strings(syn_cpp.read_text(encoding="utf-8", errors="replace"))
+            if not re.search(r"\.ready\s*=\s*true\b", stext):
+                errors.append(f"M1: tests/common/synthetic/{fam}.cpp must set .ready = true")
+
+    for req_test, req_label in (
+        ("family_host_contract", "cpu"),
+        ("family_contract", "l0"),
+        ("real_weight_contract", "l1"),
+    ):
+        info = tests.get(req_test)
+        if not info or req_label not in info["labels"]:
+            errors.append(f"M1: test '{req_test}' must be registered via seppia_add_test with label '{req_label}'")
+
+    laws_host = repo_root / "tests" / "common" / "family_laws_host.cpp"
+    if not laws_host.is_file():
+        errors.append("M1: tests/common/family_laws_host.cpp missing")
+    else:
+        lh = laws_host.read_text(encoding="utf-8", errors="replace")
+        if "run_sdk_wire_replay_golden" not in lh:
+            errors.append("M1: tests/common/family_laws_host.cpp missing run_sdk_wire_replay_golden")
+
+    laws_gpu = repo_root / "tests" / "common" / "family_laws.cpp"
+    if not laws_gpu.is_file():
+        errors.append("M1: tests/common/family_laws.cpp missing")
+    else:
+        lg = laws_gpu.read_text(encoding="utf-8", errors="replace")
+        for sym in (
+            "run_u1_solo_batch_graph_parity",
+            "run_u2_chunk_reuse_park_parity",
+            "run_u3_spec_tree_suffix_scratch",
+            "run_u4_grammar_stream_contract",
+            "run_u5_lora_tenant_isolation",
+            "run_u6_sampling_logprobs_adversarial",
+            "run_u7_vision_multimodal",
+            "run_u8_lethal_intersection",
+        ):
+            if sym not in lg:
+                errors.append(f"M1: tests/common/family_laws.cpp missing {sym}")
+
+    return errors
+
+
+def check_m6_static(repo_root: Path) -> list[str]:
+    errors: list[str] = []
+    cmake_path = repo_root / "CMakeLists.txt"
+    if not cmake_path.is_file():
+        return ["M6: CMakeLists.txt missing"]
+    try:
+        rt_families = gc.parse_runtime_families(cmake_path)
+    except RuntimeError as exc:
+        return [f"M6: {exc}"]
+
+    for fam in rt_families:
+        probe = repo_root / "src" / "models" / fam / "probe.cpp"
+        if not probe.is_file():
+            continue
+        ptext = strip_cpp_comments_keep_strings(probe.read_text(encoding="utf-8", errors="replace"))
+        if ".supported_drafter_mask" not in ptext:
+            errors.append(f"M6: src/models/{fam}/probe.cpp missing FamilyCaps::supported_drafter_mask")
+        if ".supported_kv_mask" not in ptext:
+            errors.append(f"M6: src/models/{fam}/probe.cpp missing FamilyCaps::supported_kv_mask")
+
+    return errors
+
+
 def run_static_check(repo_root: Path, axes: set[str]) -> tuple[bool, dict, list[str]]:
     errors: list[str] = []
     tags: set[str] = set()
+    if "M1" in axes:
+        errors.extend(check_m1_static(repo_root))
     if "M2" in axes:
         errors.extend(check_m2_static(repo_root))
     if "M3" in axes:
@@ -967,6 +1062,8 @@ def run_static_check(repo_root: Path, axes: set[str]) -> tuple[bool, dict, list[
         errors.extend(f"M4_static: {e}" for e in m4_errs)
     if "M5" in axes:
         errors.extend(check_m5_static(repo_root))
+    if "M6" in axes:
+        errors.extend(check_m6_static(repo_root))
     if "M6_mt" in axes or "M6" in axes:
         errors.extend(check_m6_mt_static(repo_root))
     if "M6_draft" in axes or "M6" in axes:
@@ -1185,7 +1282,7 @@ def _load_surface_cells(surface_path: Path | None) -> set[tuple[str, str, str]] 
 
 def _parse_axes(raw: str | None) -> set[str]:
     if not raw:
-        return set(PHASE_A_AXES)
+        return set(ALL_KNOWN_AXES)
     axes = {tok.strip() for tok in raw.split(",") if tok.strip()}
     bad = sorted(axes - ALL_KNOWN_AXES)
     if bad:
@@ -1199,7 +1296,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--static", action="store_true", help="Run Stage-1 build-free static checks")
     ap.add_argument("--verify-ledger", action="store_true", help="Run Stage-2 per-run ledger verification")
     ap.add_argument("--strict", action="store_true", help="Fail closed (exit 1) on any violation")
-    ap.add_argument("--axes", default=None, help="Comma-separated axes (default: active PHASE_A_AXES)")
+    ap.add_argument("--axes", default=None, help="Comma-separated axes (default: all M1..M10 axes)")
     ap.add_argument("--ledger-dir", default=None, help=f"Ledger directory (default: ${gc.LEDGER_ENV_VAR})")
     ap.add_argument("--build", default=None, help="CMake build dir to cross-check expected CTest binaries")
     ap.add_argument("--label", default=None, help="Optional CTest label filter when using --build")

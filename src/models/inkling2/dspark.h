@@ -41,7 +41,9 @@ class Dspark final : public DeviceDrafter {
     Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
            const std::filesystem::path& model_path, const SharedWeights& shared_weights,
            int max_ctx_tokens, Stream stream, bool emit_linear_tree = false,
-           std::size_t vram_floor_bytes = 0);
+           std::size_t vram_floor_bytes = 0,
+           const models::inkling2::ArchParams& arch =
+               models::inkling2::ArchParams::production());
     ~Dspark() noexcept override;
 
     Dspark(const Dspark&) = delete;
@@ -160,6 +162,35 @@ class Dspark final : public DeviceDrafter {
     Proposal make_proposal() const noexcept;
     float effective_min_confidence() const noexcept;
 
+    std::size_t global_slot_bytes() const noexcept {
+        return static_cast<std::size_t>(kv_dim_) * (k_global_fp8 ? 1u : 2u);
+    }
+    std::size_t local_ring_bytes() const noexcept {
+        return static_cast<std::size_t>(window_) * static_cast<std::size_t>(kv_dim_) * 2u;
+    }
+    std::size_t checkpoint_head_bytes() const noexcept {
+        return 4u * local_ring_bytes() +
+               2u * static_cast<std::size_t>(window_) * sizeof(int32_t) +
+               static_cast<std::size_t>(hidden_) * sizeof(uint16_t);
+    }
+
+    models::inkling2::ArchParams arch_ = models::inkling2::ArchParams::production();
+    int hidden_ = k_hidden;
+    int q_heads_ = kernels::draft::k_q_heads;
+    int kv_heads_ = kernels::draft::k_kv_heads;
+    int head_dim_ = kernels::draft::k_head_dim;
+    int q_dim_ = kernels::draft::k_q_dim;
+    int kv_dim_ = kernels::draft::k_kv_dim;
+    int qkv_rows_ = kernels::draft::k_qkv_rows;
+    int window_ = kernels::draft::k_window;
+    int local_slots_ = k_local_slots;
+    int rank_ = kernels::draft::k_rank;
+    int rnn_in_ = kernels::draft::k_rnn_in;
+    int rnn_out_ = kernels::draft::k_rnn_out;
+    int logits_stride_ = k_logits_stride_elems;
+    int context_rows_ = k_context_rows;
+    int32_t image_placeholder_id_ = models::inkling2::k_image_placeholder_token_id;
+
     gpu::Facts facts_{};
     gpu::Paths paths_{};
     bool use_cuda_graphs_ = false;
@@ -197,6 +228,7 @@ class Dspark final : public DeviceDrafter {
     float* fold_s_ = nullptr;
     uint16_t* fold_b_ = nullptr;
     weights::Dense short_head_{};
+    uint16_t* short_w_bf16_ = nullptr;
     kernels::draft::Int4Matrix short_i4_{};
     weights::Dense wkv_all_{};
     kernels::draft::Int4Matrix wkv_all_i4_{};
@@ -282,11 +314,10 @@ class Dspark final : public DeviceDrafter {
 
 static_assert(std::is_same_v<decltype(&Dspark::clear_caches), void (Dspark::*)()>);
 
-std::unique_ptr<Drafter> make_inkling2_drafter(Kind kind, const Settings& settings,
-                                               const gpu::Facts& facts, bool use_cuda_graphs,
-                                               const std::filesystem::path& model_path,
-                                               const SharedWeights& shared_weights,
-                                               int max_ctx_tokens, Stream stream,
-                                               std::size_t vram_floor_bytes = 0);
+std::unique_ptr<Drafter> make_inkling2_drafter(
+    Kind kind, const Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
+    const std::filesystem::path& model_path, const SharedWeights& shared_weights,
+    int max_ctx_tokens, Stream stream, std::size_t vram_floor_bytes = 0,
+    const models::inkling2::ArchParams& arch = models::inkling2::ArchParams::production());
 
 }  // namespace seppia::draft

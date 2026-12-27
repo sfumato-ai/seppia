@@ -441,6 +441,7 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
                                static_cast<std::size_t>(k_max_active_slots) *
                                    sizeof(kernels::head::SlotModifierArgs),
                                stream));
+    CUDA_CHECK(cudaMemsetAsync(dbase + off_out, 0, off_bm - off_out, stream));
     dev_modifiers_dirty_slots_ = 0;
     if (head_wb.counter_bytes > 0) {
         CUDA_CHECK(cudaMemsetAsync(head_ws_.counters, 0, head_wb.counter_bytes, stream));

@@ -1473,8 +1473,10 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
         throw std::invalid_argument("DFlash2 checkpoint incompatible with requested drafter");
     }
     using weights::DenseFormat;
+    const auto* family = models::find_family(out.detected.family);
     const bool mtp = choice.kind == draft::Kind::mtp ||
-                     (choice.kind == draft::Kind::hybrid && !dflash);
+                     (choice.kind == draft::Kind::hybrid && !dflash && family != nullptr &&
+                      family->caps.supports_drafter(draft::Kind::mtp));
     const auto preferred = mtp ? DenseFormat::int4
                                : resolved.profile.precision.dense == DenseFormat::bf16
                                      ? DenseFormat::bf16 : DenseFormat::int8;
@@ -1489,7 +1491,6 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
         req.kv_grow = req.kv_grow && hardware.vmm_supported;
         req.pressures = hardware.pressures;
         req.preferred_prefill_tokens = resolved.profile.prefill_chunk_tokens;
-        const auto* family = models::find_family(out.detected.family);
         if (!family) throw std::invalid_argument("missing runtime geometry");
         const auto& batch = family->caps.batch;
         gpu::PoolLimitsInput lim_in{
@@ -1524,7 +1525,6 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     int block_size = 0;
     if (dflash) {
         const dflash2::Config config = dflash2::load_config(*settings.weights_path);
-        const auto* family = models::find_family(out.detected.family);
         if (!dflash2::is_compatible(config, model, family ? family->matches_arch : nullptr)) {
             throw std::invalid_argument("DFlash2 checkpoint incompatible with target model");
         }

@@ -17,6 +17,7 @@
 #include "models/common/sampler.h"
 #include "models/muse_glimmer/arch.h"
 #include "models/muse_glimmer/kernels.h"
+#include "models/muse_glimmer/probe.h"
 #include "nn/ctx.h"
 #include "nn/linear.h"
 #include "nn/mlp.h"
@@ -388,7 +389,7 @@ class Runtime final : public ModelRuntime {
     std::string_view default_model_id() const noexcept override {
         return "muse-glimmer-1.5-30b";
     }
-    draft::Kind default_drafter_kind() const noexcept override { return draft::Kind::none; }
+    FamilyCaps family_caps() const noexcept override { return family().caps; }
     int vocab_size() const noexcept override { return model_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
     kv::Format kv_format() const noexcept override { return state_->kv_fmt; }
@@ -447,7 +448,6 @@ class Runtime final : public ModelRuntime {
     void run_greedy_step1() override;
     const float* decode_logits(int32_t token, int position) override;
     PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;
-    bool supports_logprobs() const noexcept override { return true; }
     bool supports_paged_solo_spec() const noexcept override { return true; }
     bool supports_sliced_vision() const noexcept override { return true; }
 

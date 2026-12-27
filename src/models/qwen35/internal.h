@@ -25,6 +25,7 @@
 #include "models/common/spec/policy.h"
 #include "models/common/spill_moe.h"
 #include "models/qwen35/arch.h"
+#include "models/qwen35/probe.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
@@ -487,9 +488,7 @@ class Qwen35Runtime final : public ModelRuntime {
     uint64_t model_hash() const noexcept override { return weights_->hash; }
     std::string_view family_name() const noexcept override { return "qwen35"; }
     std::string_view default_model_id() const noexcept override { return "qwen3.6-35b-a3b"; }
-    draft::Kind default_drafter_kind() const noexcept override {
-        return has_native_mtp() ? draft::Kind::hybrid : draft::Kind::none;
-    }
+    FamilyCaps family_caps() const noexcept override { return family().caps; }
     int vocab_size() const noexcept override { return model_.vocab_size; }
     int logits_row_stride() const noexcept override { return model_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
@@ -562,7 +561,6 @@ class Qwen35Runtime final : public ModelRuntime {
     PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;
     std::vector<PrefillResult> prefill_batch(std::span<const PrefillRequest> reqs,
                                              draft::Drafter* drafter = nullptr) override;
-    bool supports_logprobs() const noexcept override { return true; }
     bool supports_paged_solo_spec() const noexcept override { return true; }
 
     SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,

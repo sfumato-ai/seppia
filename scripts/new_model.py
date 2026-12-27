@@ -154,6 +154,12 @@ def _probe_cpp(spec: ScaffoldSpec) -> str:
         "none": "draft::Kind::none",
     }[spec.drafter]
     requires_mtp = "true" if spec.drafter in ("mtp", "dspark") else "false"
+    drafter_mask_args = {
+        "mtp": "draft::Kind::none, draft::Kind::mtp, draft::Kind::suffix, draft::Kind::hybrid",
+        "dspark": "draft::Kind::none, draft::Kind::dspark, draft::Kind::suffix, draft::Kind::hybrid",
+        "dflash2": "draft::Kind::none, draft::Kind::dflash2, draft::Kind::suffix, draft::Kind::hybrid",
+        "none": "draft::Kind::none, draft::Kind::suffix",
+    }[spec.drafter]
     vision_resident = "true" if spec.vision else "false"
     vision_probe_fn = (
         "vision_host::Layout probe_vision_layout(const checkpoint::Bundle&,\n"
@@ -201,8 +207,12 @@ def _probe_cpp(spec: ScaffoldSpec) -> str:
         "        .caps =\n"
         "            FamilyCaps{\n"
         "                .has_runtime = true,\n"
+        "                .supports_lora = true,\n"
+        "                .supports_logprobs = true,\n"
         f"                .default_drafter = {default_drafter},\n"
         f"                .default_drafter_requires_mtp = {requires_mtp},\n"
+        "                .supported_kv_mask = k_gqa_kv_mask,\n"
+        f"                .supported_drafter_mask = drafter_mask({drafter_mask_args}),\n"
         "                .supports_peer_vram_experts = false,\n"
         "                .supports_ablation = false,\n"
         f"                .supports_vision_resident = {vision_resident},\n"
@@ -329,6 +339,7 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         "models/common/graph.h",
         "models/common/model.h",
         f"models/{f}/arch.h",
+        f"models/{f}/probe.h",
         "nn/ctx.h",
         "nn/norm.h",
     ]
@@ -394,6 +405,7 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         "    uint64_t model_hash() const noexcept override { return 0; }\n"
         "    std::string_view family_name() const noexcept override { return k_family_name; }\n"
         "    std::string_view default_model_id() const noexcept override { return k_family_name; }\n"
+        "    FamilyCaps family_caps() const noexcept override { return family().caps; }\n"
         "    int vocab_size() const noexcept override { return cfg_.model.vocab_size; }\n"
         "    int max_ctx_tokens() const noexcept override { return state_.max_ctx_tokens; }\n"
         "    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override {\n"
@@ -731,52 +743,60 @@ def _vision_cpp(spec: ScaffoldSpec) -> str:
     return _unit([f"models/{spec.family}/vision.h"], [], spec.family, body)
 
 
-def _cpu_test_cpp(spec: ScaffoldSpec) -> str:
+def _synthetic_h(spec: ScaffoldSpec) -> str:
     f = spec.family
-    incs = [
-        "models/common/registry.h",
-        f"models/{f}/arch.h",
-        f"models/{f}/names.h",
-        f"models/{f}/probe.h",
-        f"models/{f}/prompt.h",
-        "test_support.h",
-    ]
-    if spec.is_moe:
-        incs.insert(2, f"models/{f}/load_host.h")
-    moe_test = (
-        "\n\nvoid test_moe_spill_plan() {\n"
-        "    gpu::MemoryPlan plan{};\n"
-        "    plan.has_spilled_experts = true;\n"
-        f"    const models::{f}::ArchParams params{{}};\n"
-        f"    const auto spill = models::{f}::resolve_spill_plan(plan, params);\n"
-        "    SEPPIA_TEST_CHECK(spill.is_spilled);\n"
-        "    SEPPIA_TEST_EQ(static_cast<int>(spill.layer_vram_slots.size()), params.num_layers);\n"
-        "}"
-        if spec.is_moe
-        else ""
-    )
-    moe_call = "\n        test_moe_spill_plan();" if spec.is_moe else ""
-    inc_block = "\n".join(f'#include "{inc}"' for inc in incs)
     return (
-        f"{inc_block}\n\n"
+        "#pragma once\n\n"
+        '#include "synthetic/synthetic_api.h"\n\n'
+        "namespace seppia::test::synthetic {\n\n"
+        f"const SyntheticFamily& {f}_synthetic() noexcept;\n\n"
+        "}  // namespace seppia::test::synthetic\n"
+    )
+
+
+def _synthetic_cpp(spec: ScaffoldSpec) -> str:
+    f = spec.family
+    moe_lines = (
+        "    g.experts = 4;\n"
+        "    g.top_k = 2;\n"
+        if spec.is_moe
+        else "    g.experts = 0;\n"
+             "    g.top_k = 0;\n"
+    )
+    return (
+        f'#include "synthetic/{f}.h"\n\n'
+        "namespace seppia::test::synthetic {\n"
         "namespace {\n\n"
-        "using namespace seppia;\n\n"
-        "void test_family_probe_and_names() {\n"
-        f"    const models::Family& fam = models::{f}::family();\n"
-        f'    SEPPIA_TEST_CHECK(fam.name == "{f}");\n'
-        f'    SEPPIA_TEST_CHECK(fam.matches_arch("{f}"));\n'
-        "    const ModelConfig cfg = fam.default_config();\n"
-        f"    SEPPIA_TEST_EQ(cfg.hidden, models::{f}::k_default_hidden);\n"
-        f"    const models::{f}::ArchParams params{{}};\n"
-        f'    SEPPIA_TEST_CHECK(models::{f}::map_key("model.embed_tokens.weight", params).has_value());\n'
-        f'    SEPPIA_TEST_CHECK(models::{f}::chat_dialect().name == "{f}");\n'
-        f"}}{moe_test}\n\n"
+        f"Geometry {f}_geometry() noexcept {{\n"
+        "    Geometry g{};\n"
+        "    g.hidden = 256;\n"
+        "    g.vocab_size = 1024;\n"
+        "    g.shortlist_size = 256;\n"
+        "    g.num_layers = 2;\n"
+        "    g.num_visits = 2;\n"
+        "    g.q_heads = 4;\n"
+        "    g.kv_heads = 2;\n"
+        "    g.head_dim = 64;\n"
+        "    g.inter_size = 256;\n"
+        f"{moe_lines}"
+        "    g.min_long_prompt_tokens = 512;\n"
+        "    g.max_vram_bytes = 256ull * 1024ull * 1024ull;\n"
+        "    return g;\n"
+        "}\n\n"
         "}  // namespace\n\n"
-        "int main() {\n"
-        f'    return seppia::test::run("models_{f}", [] {{\n'
-        f"        test_family_probe_and_names();{moe_call}\n"
-        "    });\n"
-        "}\n"
+        f"const SyntheticFamily& {f}_synthetic() noexcept {{\n"
+        "    static constexpr SyntheticFamily k_family{\n"
+        f"        .id = models::ArchFamily::{f},\n"
+        f'        .name = "{f}",\n'
+        "        .ready = false,\n"
+        f"        .geometry = &{f}_geometry,\n"
+        "        .write_checkpoint = nullptr,\n"
+        "        .chat_samples = nullptr,\n"
+        "        .max_observe_rows = 32,\n"
+        "    };\n"
+        "    return k_family;\n"
+        "}\n\n"
+        "}  // namespace seppia::test::synthetic\n"
     )
 
 
@@ -821,7 +841,8 @@ def plan_files(spec: ScaffoldSpec) -> dict[str, str]:
     if spec.vision:
         files[f"{base}/vision.h"] = _vision_h(spec)
         files[f"{base}/vision.cpp"] = _vision_cpp(spec)
-    files[f"tests/cpu/models/{f}.cpp"] = _cpu_test_cpp(spec)
+    files[f"tests/common/synthetic/{f}.h"] = _synthetic_h(spec)
+    files[f"tests/common/synthetic/{f}.cpp"] = _synthetic_cpp(spec)
     return dict(sorted(files.items()))
 
 
@@ -883,7 +904,7 @@ def format_registration_snippets(spec: ScaffoldSpec) -> str:
         f'   // k_arch_family_names: {{"{f}", ArchFamily::{f}}},',
         "",
         "3) CMakeLists.txt:",
-        f"   # Add {f} to SEPPIA_RUNTIME_FAMILIES to wire both probes and factories.",
+        f"   # Add {f} to SEPPIA_RUNTIME_FAMILIES to auto-wire probes, factories, and tests/common/synthetic/{f}.cpp.",
         f"   seppia_static_library(seppia_model_{f}_host",
         *host_srcs,
         "   )",
@@ -897,7 +918,7 @@ def format_registration_snippets(spec: ScaffoldSpec) -> str:
         *cuda_libs,
         "   )",
         "",
-        f"   seppia_add_test(cpu models_{f} tests/cpu/models/{f}.cpp seppia_model_{f}_host seppia_models_common_host seppia_gpu_host)",
+        f"   # tests/common/synthetic/{f}.cpp is auto-discovered by family_host_contract & family_contract.",
         "",
         f"4) Golden logit fingerprints (tests/golden/logits/{f}/ & scripts/release_gate_gpu.py):",
         f"   # Generate independent oracle goldens into tests/golden/logits/{f}/<checkpoint_slug>.json",

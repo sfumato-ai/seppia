@@ -8,6 +8,7 @@
 #include "core/graph.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "models/common/spec/suffix.h"
 
@@ -55,10 +56,6 @@ void launch_or_recapture_dspark(cuda::Graph& g, bool use_graphs, Stream stream,
     }
 }
 
-constexpr std::size_t k_checkpoint_head_bytes =
-    4 * std::size_t(kd::k_window) * kd::k_kv_dim * 2 +
-    2 * std::size_t(kd::k_window) * sizeof(int32_t) +
-    std::size_t(kd::k_hidden) * sizeof(uint16_t);
 constexpr float k_default_min_confidence = 0.8f;
 
 }  // namespace
@@ -68,7 +65,7 @@ void Dspark::reset(Stream stream) {
     for (const Layer& L : layers_) {
         if (L.ctx_pos != nullptr) {
             CUDA_CHECK(cudaMemsetAsync(L.ctx_pos, 0xff,
-                                       std::size_t(kd::k_window) * sizeof(int32_t), stream));
+                                       static_cast<std::size_t>(window_) * sizeof(int32_t), stream));
         }
     }
     length_ = 0;
@@ -91,6 +88,17 @@ void Dspark::fold_shortlist_rows(int dst_row, int count, Stream stream) {
         slice.rows = n;
         slice.row_map = short_map_ + dst_row + r;
         kdense::dequant_rows(slice, ctx_c_, stream);
+        if (!arch_.is_prod()) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                short_w_bf16_ + static_cast<std::size_t>(dst_row + r) * hidden_, ctx_c_,
+                static_cast<std::size_t>(n) * static_cast<std::size_t>(hidden_) * sizeof(uint16_t),
+                cudaMemcpyDeviceToDevice, stream));
+            kd::dyn::fold_head(ctx_c_, n, hw_, hb_,
+                               static_cast<uint16_t*>(fold_w_) +
+                                   static_cast<std::size_t>(dst_row + r) * rank_,
+                               fold_b_ + dst_row + r, hidden_, rank_, stream);
+            continue;
+        }
         if (use_int4_ && short_i4_.nibbles != nullptr) {
             kd::quantize_int4_g64_at(ctx_c_, dst_row + r, n, k_hidden, short_i4_, stream);
         }
@@ -120,6 +128,7 @@ void Dspark::upload_w1_and_map(std::span<const int32_t> ids, int row, int new_to
                                Stream stream) {
     if (ids.empty()) return;
     const auto* w1_all = static_cast<const uint16_t*>(w1_host_.data());
+    const auto r_sz = static_cast<std::size_t>(rank_);
 
     std::size_t off = 0;
     while (off < ids.size()) {
@@ -131,15 +140,14 @@ void Dspark::upload_w1_and_map(std::span<const int32_t> ids, int row, int new_to
         for (std::size_t i = 0; i < take; ++i) {
             const int32_t tok = ids[off + i];
             stage_ids[i] = tok;
-            std::memcpy(stage_w1 + i * kd::k_rank, w1_all + std::size_t(tok) * kd::k_rank,
-                        kd::k_rank * sizeof(uint16_t));
+            std::memcpy(stage_w1 + i * r_sz, w1_all + std::size_t(tok) * r_sz,
+                        r_sz * sizeof(uint16_t));
         }
         const std::size_t dst_row = std::size_t(row) + off;
         CUDA_CHECK(cudaMemcpyAsync(short_map_ + dst_row, stage_ids, take * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(w1_rows_ + dst_row * kd::k_rank, stage_w1,
-                                   take * kd::k_rank * sizeof(uint16_t), cudaMemcpyHostToDevice,
-                                   stream));
+        CUDA_CHECK(cudaMemcpyAsync(w1_rows_ + dst_row * r_sz, stage_w1,
+                                   take * r_sz * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
         if (off + take == ids.size()) {
             stage_seg[0] = 0;
             stage_seg[1] = new_total_rows;
@@ -177,7 +185,7 @@ void Dspark::set_context_rows(int rows, Stream stream) {
 
     for (int i = 0; i < k_gamma; ++i) {
         kd::fill_f32(base_ + std::size_t(i) * short_head_.rows + short_k_ + rows,
-                     static_cast<std::size_t>(k_context_rows - rows),
+                     static_cast<std::size_t>(context_rows_ - rows),
                      -std::numeric_limits<float>::infinity(), stream);
     }
 }
@@ -185,9 +193,9 @@ void Dspark::set_context_rows(int rows, Stream stream) {
 void Dspark::note_tokens(std::span<const int32_t> tokens, Stream stream) {
     add_scratch_.clear();
     for (int32_t raw : tokens) {
-        const int32_t tok = sanitize_token_id(raw, models::inkling2::k_image_placeholder_token_id);
+        const int32_t tok = sanitize_token_id(raw, image_placeholder_id_);
         if (tok >= 0 && tok < vocab_ && !short_in_[static_cast<std::size_t>(tok)] &&
-            short_extra_count_ + static_cast<int>(add_scratch_.size()) < k_context_rows) {
+            short_extra_count_ + static_cast<int>(add_scratch_.size()) < context_rows_) {
             short_in_[static_cast<std::size_t>(tok)] = 1;
             add_scratch_.push_back(tok);
         }
@@ -214,10 +222,23 @@ int Dspark::bucket_index_for(int pos) const noexcept {
 }
 
 std::size_t Dspark::checkpoint_total_bytes() const noexcept {
-    return k_checkpoint_head_bytes + 2 * std::size_t(ctx_) * k_global_slot_bytes;
+    return checkpoint_head_bytes() + 2 * std::size_t(ctx_) * global_slot_bytes();
 }
 
 void Dspark::project_wkv_all(Stream stream) {
+    if (!arch_.is_prod()) {
+        const int kv2 = 2 * kv_dim_;
+        const int row_stride = kd::k_layers * kv2;
+        const auto* wbase = static_cast<const uint16_t*>(wkv_all_.data);
+        for (int l = 0; l < kd::k_layers; ++l) {
+            kernels::blas::bf16_gemm(
+                commit_xin_ + static_cast<std::size_t>(l) * k_block * hidden_, hidden_,
+                wbase + static_cast<std::size_t>(l) * kv2 * hidden_, hidden_,
+                commit_kv_ + static_cast<std::size_t>(l) * kv2, row_stride, true, k_block, kv2,
+                hidden_, blas_ws_, k_blas_ws_bytes, stream, paths_.prefill_gemm, facts_.sms);
+        }
+        return;
+    }
     if (use_int4_) {
         kd::gemv_int4_g64(commit_xin_, wkv_all_i4_, commit_kv_, 3, stream, enable_pdl_);
     } else {
@@ -227,6 +248,13 @@ void Dspark::project_wkv_all(Stream stream) {
 }
 
 void Dspark::run_small_commit(Stream stream) {
+    if (!arch_.is_prod()) {
+        kd::dyn::commit_mix(params_, alpha_, ctx_layers_, f_norm_, hidden_, commit_xin_, f_rnn_,
+                            stream);
+        project_wkv_all(stream);
+        kd::dyn::commit_store(commit_kv_, params_, ctx_layers_, kv_heads_, head_dim_, stream);
+        return;
+    }
     kd::commit_mix(params_, alpha_, ctx_layers_, f_norm_, commit_xin_, f_rnn_, stream, enable_pdl_);
     project_wkv_all(stream);
     kd::commit_store(commit_kv_, params_, ctx_layers_, stream, enable_pdl_);
@@ -247,41 +275,68 @@ void Dspark::commit_taps(const uint16_t* taps_bf16_dev, int rows, int start_pos,
             const Layer& L = layers_[static_cast<std::size_t>(l)];
             const uint16_t* wkv = L.wkv_ctx;
             if (wkv == nullptr) {
-                const int w0 = l * 2 * kd::k_kv_dim;
-                if (use_int4_) {
-                    kd::dequant_int4_g64_rows(wkv_all_i4_, w0, 2 * kd::k_kv_dim, wkv_tmp_, stream);
+                const int w0 = l * 2 * kv_dim_;
+                if (!arch_.is_prod()) {
+                    wkv = static_cast<const uint16_t*>(wkv_all_.data) +
+                          static_cast<std::size_t>(w0) * hidden_;
+                } else if (use_int4_) {
+                    kd::dequant_int4_g64_rows(wkv_all_i4_, w0, 2 * kv_dim_, wkv_tmp_, stream);
+                    wkv = wkv_tmp_;
                 } else {
                     weights::Dense slice = wkv_all_;
                     slice.data =
-                        static_cast<const uint8_t*>(wkv_all_.data) + std::size_t(w0) * k_hidden;
+                        static_cast<const uint8_t*>(wkv_all_.data) + std::size_t(w0) * hidden_;
                     slice.scales = static_cast<const float*>(wkv_all_.scales) + w0;
-                    slice.rows = 2 * kd::k_kv_dim;
+                    slice.rows = 2 * kv_dim_;
                     kdense::dequant_rows(slice, wkv_tmp_, stream);
+                    wkv = wkv_tmp_;
                 }
-                wkv = wkv_tmp_;
             }
-            const int ring_slots = is_local_layer(l) ? kd::k_window : ctx_;
+            const int ring_slots = is_local_layer(l) ? window_ : ctx_;
             const int first_keep = is_local_layer(l) ? std::max(0, rows - ring_slots) : 0;
             for (int r0 = first_keep; r0 < rows; r0 += k_commit_piece) {
                 const int take = std::min(k_commit_piece, rows - r0);
-                kd::mix_rmsnorm(taps_bf16_dev + std::size_t(r0) * 4 * k_hidden, take,
-                                alpha_ + 4 * l, L.ctx_norm, ctx_c_, stream, enable_pdl_);
-                kd::bf16_gemm(ctx_c_, take, wkv, 2 * kd::k_kv_dim, k_hidden, ctx_kv_, blas_ws_,
-                              k_blas_ws_bytes, stream);
-                kd::ctx_kv_store(ctx_kv_, take, params_, r0, take - std::min(take, ring_slots),
-                                 L.k_norm_ctx, L.k_ctx, L.v_ctx,
-                                 !is_local_layer(l) && k_global_fp8, ring_slots, L.ctx_pos, stream,
-                                 enable_pdl_);
+                if (!arch_.is_prod()) {
+                    kd::dyn::mix_rmsnorm(taps_bf16_dev + std::size_t(r0) * 4 * hidden_, take,
+                                         alpha_ + 4 * l, L.ctx_norm, hidden_, ctx_c_, stream);
+                    kd::bf16_gemm(ctx_c_, take, wkv, 2 * kv_dim_, hidden_, ctx_kv_, blas_ws_,
+                                  k_blas_ws_bytes, stream);
+                    kd::dyn::ctx_kv_store(ctx_kv_, take, params_, r0,
+                                          take - std::min(take, ring_slots), L.k_norm_ctx, L.k_ctx,
+                                          L.v_ctx, !is_local_layer(l) && k_global_fp8, ring_slots,
+                                          L.ctx_pos, kv_heads_, head_dim_, stream);
+                } else {
+                    kd::mix_rmsnorm(taps_bf16_dev + std::size_t(r0) * 4 * k_hidden, take,
+                                    alpha_ + 4 * l, L.ctx_norm, ctx_c_, stream, enable_pdl_);
+                    kd::bf16_gemm(ctx_c_, take, wkv, 2 * kd::k_kv_dim, k_hidden, ctx_kv_, blas_ws_,
+                                  k_blas_ws_bytes, stream);
+                    kd::ctx_kv_store(ctx_kv_, take, params_, r0, take - std::min(take, ring_slots),
+                                     L.k_norm_ctx, L.k_ctx, L.v_ctx,
+                                     !is_local_layer(l) && k_global_fp8, ring_slots, L.ctx_pos,
+                                     stream, enable_pdl_);
+                }
             }
         }
-        kd::mix_rmsnorm(taps_bf16_dev + std::size_t(rows - 1) * 4 * k_hidden, 1, alpha_ + 12,
-                        f_norm_, f_rnn_, stream, enable_pdl_);
+        if (!arch_.is_prod()) {
+            kd::dyn::mix_rmsnorm(taps_bf16_dev + std::size_t(rows - 1) * 4 * hidden_, 1,
+                                 alpha_ + 12, f_norm_, hidden_, f_rnn_, stream);
+        } else {
+            kd::mix_rmsnorm(taps_bf16_dev + std::size_t(rows - 1) * 4 * k_hidden, 1, alpha_ + 12,
+                            f_norm_, f_rnn_, stream, enable_pdl_);
+        }
     }
     mark_global_written(start_pos, start_pos + rows);
     length_ = start_pos + rows;
 }
 
 void Dspark::run_draft(int bucket, bool tree_mode, Stream stream) {
+    if (!arch_.is_prod()) {
+        kd::dyn::embed_block(static_cast<const uint16_t*>(shared_.embed.data),
+                             shared_.embed_norm_dev, mask_embed_, layers_[0].in_norm, params_,
+                             hidden_, res_, xn_, picks_, stream);
+        run_layers(bucket, tree_mode, stream);
+        return;
+    }
     kd::embed_block(static_cast<const uint16_t*>(shared_.embed.data), shared_.embed_norm_dev,
                     mask_embed_, layers_[0].in_norm, params_, res_, xn_, picks_, stream,
                     enable_pdl_);
@@ -324,6 +379,16 @@ void Dspark::launch_draft(int pos, float temperature, Stream stream) {
 }
 
 void Dspark::run_advance(int bucket, Stream stream) {
+    if (!arch_.is_prod()) {
+        kd::dyn::round_begin(params_, round_, alpha_, ctx_layers_, f_norm_,
+                             static_cast<const uint16_t*>(shared_.embed.data),
+                             shared_.embed_norm_dev, mask_embed_, layers_[0].in_norm, hidden_,
+                             commit_xin_, f_rnn_, res_, xn_, picks_, stream);
+        project_wkv_all(stream);
+        kd::dyn::commit_store(commit_kv_, params_, ctx_layers_, kv_heads_, head_dim_, stream);
+        run_layers(bucket, tree_opt_in_ || bucket > k_tree_min_pos, stream);
+        return;
+    }
     kd::round_begin(params_, round_, alpha_, ctx_layers_, f_norm_,
                     static_cast<const uint16_t*>(shared_.embed.data), shared_.embed_norm_dev,
                     mask_embed_, layers_[0].in_norm, commit_xin_, f_rnn_, res_, xn_, picks_, stream,
@@ -396,6 +461,50 @@ void Dspark::finish_overlapped(std::span<const int32_t> tokens, int committed_ro
 }
 
 void Dspark::run_layers(int bucket, bool tree_mode, Stream stream) {
+    if (!arch_.is_prod()) {
+        for (int l = 0; l < kd::k_layers; ++l) {
+            const Layer& L = layers_[static_cast<std::size_t>(l)];
+            const bool local = is_local_layer(l);
+            kernels::blas::bf16_gemm(xn_, hidden_, L.qkv.data, hidden_, qkv_out_, qkv_rows_, true,
+                                     k_block, qkv_rows_, hidden_, blas_ws_, k_blas_ws_bytes, stream,
+                                     paths_.prefill_gemm, facts_.sms);
+            kd::dyn::qkv_rope(qkv_out_, L.q_norm, L.k_norm, params_, q_, L.k_ctx, L.v_ctx,
+                              !local && k_global_fp8, local, ctx_, q_heads_, kv_heads_, head_dim_,
+                              window_, stream);
+            kd::dyn::block_attention(q_, L.k_ctx, L.v_ctx, local ? local_slots_ : bucket,
+                                     L.ctx_pos, !local && k_global_fp8, params_, attn_o_, q_heads_,
+                                     kv_heads_, head_dim_, window_, stream);
+            kernels::blas::bf16_gemm(attn_o_, q_dim_, L.wo.data, q_dim_, delta_, hidden_, true,
+                                     k_block, hidden_, q_dim_, blas_ws_, k_blas_ws_bytes, stream,
+                                     paths_.prefill_gemm, facts_.sms);
+            kd::dyn::add_rmsnorm(res_, delta_, L.post_norm, xn_, k_block, hidden_, stream);
+            kernels::blas::bf16_gemm(xn_, hidden_, L.gate_up.data, hidden_, gu_out_, 2 * inter_,
+                                     true, k_block, 2 * inter_, hidden_, blas_ws_, k_blas_ws_bytes,
+                                     stream, paths_.prefill_gemm, facts_.sms);
+            kd::silu_mul(gu_out_, k_block, inter_, act_, stream, false);
+            kernels::blas::bf16_gemm(act_, inter_, L.w_down.data, inter_, delta_, hidden_, true,
+                                     k_block, hidden_, inter_, blas_ws_, k_blas_ws_bytes, stream,
+                                     paths_.prefill_gemm, facts_.sms);
+            kd::dyn::add_rmsnorm(
+                res_, delta_, l < 2 ? layers_[static_cast<std::size_t>(l + 1)].in_norm : final_norm_,
+                xn_, k_block, hidden_, stream);
+        }
+        const uint16_t* h = xn_ + hidden_;
+        kernels::blas::bf16_gemm(h, hidden_, short_w_bf16_, hidden_, base_, short_head_.rows, true,
+                                 k_gamma, short_head_.rows, hidden_, blas_ws_,
+                                 k_blas_ws_bytes, stream, paths_.prefill_gemm, facts_.sms);
+        kd::topk_candidates(base_, k_gamma, short_head_.rows, short_map_, cand_val_, cand_idx_,
+                            cand_row_, topk_ws_, stream, false, seg_short_ + 1);
+        kd::dyn::markov_pre(rnn_w_, h, f_rnn_, part_, hidden_, rank_, stream);
+        const auto* w1_anchor = static_cast<const uint16_t*>(w1_host_.device_ptr());
+        kd::dyn::markov_decode(rnn_w_, rnn_b_, w1_rows_, w1_anchor, tok_to_row_, part_,
+                               static_cast<const uint16_t*>(fold_w_), fold_b_, cand_val_, cand_idx_,
+                               cand_row_, state_, cand_logits_, picks_, prev_cand_, draft_logits_,
+                               logits_stride_, tokens_, conf_, params_,
+                               (tree_mode || emit_linear_tree_) ? tree_prop_ : nullptr, hidden_,
+                               rank_, stream);
+        return;
+    }
     kdense::Q8WorkspaceScope q8_scope(shared_.q8_workspace_dev, shared_.q8_workspace_bytes);
     for (int l = 0; l < kd::k_layers; ++l) {
         const Layer& L = layers_[static_cast<std::size_t>(l)];
@@ -458,7 +567,7 @@ void Dspark::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_b
 Proposal Dspark::propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
                          Stream stream) {
     const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
-    const int32_t safe_anchor = sanitize_token_id(anchor_token, models::inkling2::k_image_placeholder_token_id);
+    const int32_t safe_anchor = sanitize_token_id(anchor_token, image_placeholder_id_);
     SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < vocab_,
                  "draft::dspark::propose: anchor out of range");
     SEPPIA_CHECK(token_pos >= 0, "draft::dspark::propose: negative token_pos");
@@ -490,7 +599,7 @@ Proposal Dspark::advance(std::span<const int32_t> verified_tokens,
         CUDA_CHECK(cudaMemcpyAsync(&params_->anchor, verified_tokens_dev + (commit_rows - 1),
                                    sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
     } else {
-        const int32_t safe_anchor = sanitize_token_id(verified_tokens.back(), models::inkling2::k_image_placeholder_token_id);
+        const int32_t safe_anchor = sanitize_token_id(verified_tokens.back(), image_placeholder_id_);
         SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < vocab_,
                      "draft::dspark::advance: anchor out of range");
         kd::set_inputs(params_, safe_anchor, next_pos, temperature, stream);
@@ -527,19 +636,19 @@ void Dspark::transfer_checkpoint(bool save, bool transfer_global, int token_len,
         off += bytes;
     };
     for (int l : {0, 2}) {
-        copy_ckpt(layers_[static_cast<std::size_t>(l)].k_ctx, k_local_ring_bytes);
-        copy_ckpt(layers_[static_cast<std::size_t>(l)].v_ctx, k_local_ring_bytes);
+        copy_ckpt(layers_[static_cast<std::size_t>(l)].k_ctx, local_ring_bytes());
+        copy_ckpt(layers_[static_cast<std::size_t>(l)].v_ctx, local_ring_bytes());
     }
     for (int l : {0, 2}) {
         copy_ckpt(layers_[static_cast<std::size_t>(l)].ctx_pos,
-                  std::size_t(kd::k_window) * sizeof(int32_t));
+                  static_cast<std::size_t>(window_) * sizeof(int32_t));
     }
-    copy_ckpt(f_rnn_, std::size_t(k_hidden) * sizeof(uint16_t));
+    copy_ckpt(f_rnn_, static_cast<std::size_t>(hidden_) * sizeof(uint16_t));
     if (transfer_global) {
-        const std::size_t live = std::size_t(std::min(token_len, ctx_)) * k_global_slot_bytes;
+        const std::size_t live = std::size_t(std::min(token_len, ctx_)) * global_slot_bytes();
         if (live > 0) {
             void* k_buf = checkpoint_buf_ + off;
-            void* v_buf = checkpoint_buf_ + off + std::size_t(ctx_) * k_global_slot_bytes;
+            void* v_buf = checkpoint_buf_ + off + std::size_t(ctx_) * global_slot_bytes();
             CUDA_CHECK(cudaMemcpyAsync(save ? k_buf : layers_[1].k_ctx,
                                        save ? layers_[1].k_ctx : k_buf, live, cudaMemcpyDefault,
                                        stream));
@@ -611,11 +720,13 @@ class HybridDrafter final : public models::SuffixHybridMixin<Dspark, DeviceDraft
   public:
     HybridDrafter(const Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
                   const std::filesystem::path& model_path, const SharedWeights& shared_weights,
-                  int max_ctx_tokens, Stream stream, std::size_t vram_floor_bytes = 0)
+                  int max_ctx_tokens, Stream stream, std::size_t vram_floor_bytes = 0,
+                  const models::inkling2::ArchParams& arch =
+                      models::inkling2::ArchParams::production())
         : SuffixHybridMixin("seppia.draft.hybrid.v1", settings, max_ctx_tokens,
-                            models::inkling2::k_image_placeholder_token_id, settings, facts,
-                            use_cuda_graphs, model_path, shared_weights, max_ctx_tokens, stream,
-                            false, vram_floor_bytes) {}
+                            arch.image_placeholder_token_id, settings, facts, use_cuda_graphs,
+                            model_path, shared_weights, max_ctx_tokens, stream, false,
+                            vram_floor_bytes, arch) {}
 
     void reset(Stream stream) override {
         SuffixHybridMixin::reset(stream);
@@ -718,16 +829,17 @@ std::unique_ptr<Drafter> make_inkling2_drafter(Kind kind, const Settings& settin
                                                const std::filesystem::path& model_path,
                                                const SharedWeights& shared_weights,
                                                int max_ctx_tokens, Stream stream,
-                                               std::size_t vram_floor_bytes) {
+                                               std::size_t vram_floor_bytes,
+                                               const models::inkling2::ArchParams& arch) {
     if (kind == Kind::dspark) {
         return std::make_unique<Dspark>(settings, facts, use_cuda_graphs, model_path,
                                         shared_weights, max_ctx_tokens, stream, false,
-                                        vram_floor_bytes);
+                                        vram_floor_bytes, arch);
     }
     if (kind == Kind::hybrid) {
         return std::make_unique<HybridDrafter>(settings, facts, use_cuda_graphs, model_path,
                                                shared_weights, max_ctx_tokens, stream,
-                                               vram_floor_bytes);
+                                               vram_floor_bytes, arch);
     }
     return nullptr;
 }

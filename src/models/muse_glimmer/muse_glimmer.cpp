@@ -69,8 +69,9 @@ Runtime::Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     allocate_state_core(max_ctx, 1, res_pages, init_pages, 0);
 
     if (cfg_.vision_mode != gpu::VisionMode::off && cfg_.vision_path) {
+        const VisionConfig vcfg = parse_vision_config(*cfg_.vision_path, cfg_.model_path);
         vision_ = std::make_unique<VisionEncoder>(
-            *cfg_.vision_path, VisionConfig{}, model_.hidden, cfg_.facts, paths(),
+            *cfg_.vision_path, vcfg, model_.hidden, cfg_.facts, paths(),
             stream_.get(), cfg_.vision_mode == gpu::VisionMode::resident, cfg_.vision_layout);
     }
 
@@ -103,12 +104,16 @@ std::size_t Runtime::kv_bytes_for(int ctx_tokens) const noexcept {
 }
 
 draft::SharedWeights Runtime::shared_drafter_weights() const noexcept {
+    const int32_t img_tok =
+        (weights_->arch.image_token_id >= 0 && weights_->arch.image_token_id < weights_->arch.vocab_size)
+            ? weights_->arch.image_token_id
+            : 0;
     return draft::SharedWeights{
         .embed = weights_->embed,
         .embed_norm_dev = nullptr,
         .unembed = weights_->lm_head,
         .valid_vocab_size = weights_->arch.vocab_size,
-        .image_placeholder_token_id = k_image_token_id,
+        .image_placeholder_token_id = img_tok,
         .embed_on_host = weights_->embed_on_host,
         .q8_workspace_dev = state_ ? state_->q8_workspace.data() : nullptr,
         .q8_workspace_bytes = state_ ? state_->q8_workspace.bytes() : 0,

@@ -57,6 +57,9 @@ def _make_minimal_valid_repo(root: Path) -> None:
         "seppia_add_test(cpu fuzz_corpus_replay tests/fuzz/fuzz_corpus_replay.cpp seppia_core_host MT)\n"
         "seppia_add_test(cpu quant_host_contract tests/cpu/weights/quant_host_contract.cpp seppia_gpu_host MT)\n"
         "seppia_add_test(l0 quant_kernel_contract tests/l0/quant_kernel_contract.cpp seppia_nn SANITIZER_KERNEL)\n"
+        "seppia_add_test(cpu family_host_contract tests/cpu/models/family_host_contract.cpp seppia_test_family_laws_host)\n"
+        "seppia_add_test(l0 family_contract tests/l0/family_contract.cpp seppia_test_family_laws SANITIZER_LIFECYCLE)\n"
+        "seppia_add_test(l1 real_weight_contract tests/l1/real_weight_contract.cpp seppia_test_family_laws)\n"
         "seppia_add_test(l0 core_cuda_memory tests/cpu/core/cuda_memory.cpp seppia_core_cuda SANITIZER_LIFECYCLE)\n"
         "seppia_add_test(l0 tier_auto_pin_note tests/cpu/tier/auto_pin_note.cpp seppia_tier_cuda SANITIZER_LIFECYCLE)\n",
         encoding="utf-8",
@@ -190,12 +193,34 @@ def _make_minimal_valid_repo(root: Path) -> None:
     (root / "tests" / "l0" / "quant_kernel_contract.cpp").write_text("// l0\n", encoding="utf-8")
     (root / "src" / "models" / "common").mkdir(parents=True, exist_ok=True)
     (root / "src" / "models" / "common" / "model.h").write_text(
-        "enum class ArchFamily : uint8_t { unknown = 0, alpha };\n",
+        "enum class ArchFamily : uint8_t { unknown = 0, alpha };\n"
+        "struct FamilyCaps { bool has_runtime = false; };\n"
+        "static_assert(std::is_trivially_copyable_v<FamilyCaps>);\n",
         encoding="utf-8",
     )
     (root / "src" / "models" / "alpha").mkdir(parents=True, exist_ok=True)
     (root / "src" / "models" / "alpha" / "probe.cpp").write_text(
+        'const FamilyCaps c{.supported_kv_mask = 1, .supported_drafter_mask = 1};\n'
         'void f() { perf::state().note("alpha_fallback", "reason"); }\n',
+        encoding="utf-8",
+    )
+    (root / "tests" / "common" / "synthetic").mkdir(parents=True, exist_ok=True)
+    (root / "tests" / "common" / "synthetic" / "alpha.h").write_text("#pragma once\n", encoding="utf-8")
+    (root / "tests" / "common" / "synthetic" / "alpha.cpp").write_text(
+        "const SyntheticFamily f{.ready = true};\n", encoding="utf-8"
+    )
+    (root / "tests" / "common" / "family_laws_host.cpp").write_text(
+        "void run_sdk_wire_replay_golden() {}\n", encoding="utf-8"
+    )
+    (root / "tests" / "common" / "family_laws.cpp").write_text(
+        "void run_u1_solo_batch_graph_parity(){}\n"
+        "void run_u2_chunk_reuse_park_parity(){}\n"
+        "void run_u3_spec_tree_suffix_scratch(){}\n"
+        "void run_u4_grammar_stream_contract(){}\n"
+        "void run_u5_lora_tenant_isolation(){}\n"
+        "void run_u6_sampling_logprobs_adversarial(){}\n"
+        "void run_u7_vision_multimodal(){}\n"
+        "void run_u8_lethal_intersection(){}\n",
         encoding="utf-8",
     )
     (root / "tests" / "common").mkdir(parents=True, exist_ok=True)
@@ -223,6 +248,8 @@ def _make_minimal_valid_repo(root: Path) -> None:
 
 class CheckTestMatrixTest(unittest.TestCase):
     def test_static_passes_on_valid_fixture_and_fails_on_non_literal_perf_notes(self) -> None:
+        self.assertFalse(hasattr(mod, "PHASE_A_AXES"))
+        self.assertEqual(mod._parse_axes(None), set(mod.ALL_KNOWN_AXES))
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _make_minimal_valid_repo(root)
@@ -593,6 +620,21 @@ class CheckTestMatrixTest(unittest.TestCase):
                 ),
                 0,
             )
+
+    def test_m1_m6_static_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_minimal_valid_repo(root)
+            self.assertEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M1,M6"]), 0)
+
+            syn_cpp = root / "tests" / "common" / "synthetic" / "alpha.cpp"
+            syn_cpp.write_text("const SyntheticFamily f{.ready = false};\n", encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M1"]), 0)
+            syn_cpp.write_text("const SyntheticFamily f{.ready = true};\n", encoding="utf-8")
+
+            probe_cpp = root / "src" / "models" / "alpha" / "probe.cpp"
+            probe_cpp.write_text("const FamilyCaps c{};\n", encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M6"]), 0)
 
 
 if __name__ == "__main__":

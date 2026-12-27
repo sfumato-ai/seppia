@@ -18,6 +18,7 @@ struct Ctx;
 namespace seppia::models::inkling2 {
 
 struct VisionWeights {
+    VisionArch arch = VisionArch::production();
     vision_host::WeightStorage storage;
     std::array<float, kernels::vision::k_rope_freqs> inv_freq{};
     VisionLayout layout{};
@@ -28,7 +29,8 @@ class VisionEncoder {
     VisionEncoder(const std::filesystem::path& path, const gpu::Facts& facts,
                   const gpu::Paths& paths, gpu::VisionFormat fmt, Stream stream,
                   bool allow_resident = false,
-                  std::optional<vision_host::Layout> grant = std::nullopt);
+                  std::optional<vision_host::Layout> grant = std::nullopt,
+                  int llm_hidden = k_hidden);
 
     cuda::DeviceBuffer encode(const uint8_t* rgb, int height_px, int width_px);
 

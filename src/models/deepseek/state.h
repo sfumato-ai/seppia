@@ -54,6 +54,7 @@ struct GraphKey {
     bool has_images = false;
     bool is_paged = false;
     bool kv_resident_active = false;
+    bool is_multi_slot = false;
     int batch_bucket_slots = 1;
     int device_index = 0;
     int island = -1;
