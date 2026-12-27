@@ -435,11 +435,13 @@ void test_issue604_scheduler_close_with_real_loop() {
     }
 
     int got_tokens = 0;
+    bool job0_saw_end = false;
     const auto wait_start = std::chrono::steady_clock::now();
-    while (got_tokens == 0 &&
+    while (got_tokens == 0 && !job0_saw_end &&
            std::chrono::steady_clock::now() - wait_start < std::chrono::seconds(5)) {
         const JobBatch b = jobs[0]->take(std::chrono::milliseconds(50));
         got_tokens += static_cast<int>(b.tokens.size());
+        if (b.end) job0_saw_end = true;
     }
     SEPPIA_TEST_CHECK(got_tokens >= 1);
 
@@ -455,11 +457,11 @@ void test_issue604_scheduler_close_with_real_loop() {
 
     SEPPIA_TEST_CHECK(closed_fast);
     SEPPIA_TEST_CHECK(close_ms < 2000.0);
-    for (const auto& job : jobs) {
-        bool saw_end = false;
+    for (std::size_t idx = 0; idx < jobs.size(); ++idx) {
+        bool saw_end = (idx == 0) && job0_saw_end;
         const auto d_start = std::chrono::steady_clock::now();
         while (!saw_end && std::chrono::steady_clock::now() - d_start < std::chrono::seconds(1)) {
-            const JobBatch b = job->take(std::chrono::milliseconds(20));
+            const JobBatch b = jobs[idx]->take(std::chrono::milliseconds(20));
             if (b.end) saw_end = true;
         }
         SEPPIA_TEST_CHECK(saw_end);
