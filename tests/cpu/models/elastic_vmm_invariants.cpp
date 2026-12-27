@@ -3779,6 +3779,69 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         };
         SEPPIA_TEST_EQ(model::moe_bytes_to_full_direct(planes), std::size_t{384} * k_mib);
     }
+
+    {
+        const std::vector<std::size_t> kv_chunks(4, 2 * k_mib);
+        const std::array<model::KvPlaneSpec, 1> kv{model::KvPlaneSpec{
+            .mapped_bytes = 8 * k_mib,
+            .page_stride_bytes = 2 * k_mib,
+            .granularity_bytes = 2 * k_mib,
+            .is_fallback = false,
+            .chunks = kv_chunks,
+            .reserved_bytes = 32 * k_mib,
+        }};
+        std::size_t floor_now = 1024 * k_mib;
+        int reclaim_calls = 0;
+        int trim_calls = 0;
+        int lower_calls = 0;
+
+        model::ElasticStepHostOps ops{};
+        ops.take_pool = []() { return std::vector<cuda::VmmExtent>{}; };
+        ops.current_pool_extents = []() { return std::vector<cuda::VmmExtent>{}; };
+        ops.pool_size = []() { return std::size_t{0}; };
+        ops.trim_pools = [&]() { ++trim_calls; };
+        ops.lower_floor = [&](std::size_t lowered) {
+            ++lower_calls;
+            floor_now = std::min(floor_now, lowered);
+        };
+        ops.reclaim_caches = [&]() { ++reclaim_calls; };
+        ops.refresh_budget = [&]() {
+            gpu::Snapshot snap{};
+            snap.limits.push_back({
+                {gpu::ResourceKind::device, 0},
+                admission::Account{
+                    .free_bytes = 600 * k_mib,
+                    .floor_bytes = floor_now,
+                    .owned_bytes = 16 * k_gib,
+                },
+                true,
+                false,
+            });
+            return snap;
+        };
+        ops.transfer_vmm = [](std::span<const cuda::VmmTarget>) {};
+        ops.return_pool = [](std::size_t, bool) {};
+        ops.is_ledger_healthy = []() { return true; };
+
+        const model::ElasticStepInput grow_in{
+            .current_mapped_pages = 4,
+            .init_mapped_pages = 4,
+            .max_pages = 16,
+            .target_pages = 8,
+            .shrink = false,
+            .device = 0,
+            .retry_vram_floor_bytes = 512 * k_mib,
+        };
+        const auto res = model::apply_elastic_step(grow_in, kv, {}, ops);
+        SEPPIA_TEST_CHECK(res.applied);
+        SEPPIA_TEST_CHECK(!res.caches_reclaimed);
+        SEPPIA_TEST_EQ(reclaim_calls, 0);
+        SEPPIA_TEST_EQ(trim_calls, 1);
+        SEPPIA_TEST_EQ(lower_calls, 1);
+        SEPPIA_TEST_CHECK(!model::allow_direct_expert_dispatch(false, true));
+        SEPPIA_TEST_CHECK(!model::allow_direct_expert_dispatch(true, false));
+        SEPPIA_TEST_CHECK(model::allow_direct_expert_dispatch(true, true));
+    }
 }
 
 }  // namespace

@@ -4125,6 +4125,77 @@ while True:
                 with gate.managed_server(Path("seppia"), Path("m.gguf"), [], 19965, startup_timeout_s=180.0):
                     pass
 
+    def test_m6_accounts_exact_vmm_committed_kv_delta(self) -> None:
+        by_id = {c["id"]: c for c in gate.CASE_SPECS}
+        perf_line = (
+            "[seppia:perf] decode_graph=ON(replays=16) spec_graph=ON(replays=4) "
+            "l2_hints=ON kv_format=seal2 reuse=none reused=0 prefilled=16 generated=64 "
+            "accept=3.00/rnd prefill=0.010s decode=0.080s ttft=0.010s total=0.090s "
+            "vram=22.90/24.00GiB"
+        )
+
+        @contextlib.contextmanager
+        def fake_m6(_bin: Path, _model: Path, _extra: list[str], _port: int, **_kw):
+            with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as tf:
+                tf.write(perf_line + "\n")
+                p = Path(tf.name)
+            try:
+                yield "http://127.0.0.1:19967", p
+            finally:
+                p.unlink(missing_ok=True)
+
+        mib = 1024 * 1024
+        for post_vram_mib, expected_leak in ((23575.688, 0.0), (23576.688, 1.0)):
+            samples = iter([23495.688, post_vram_mib])
+
+            class FakeMon:
+                def __init__(self, *_a, **_kw):
+                    pass
+
+                def sample(self):
+                    return 0.0, {-1: next(samples)}
+
+                def close(self):
+                    pass
+
+            stats_seq = iter([
+                {
+                    "moe_cache": {"live_slots": 256, "direct_experts": 10240},
+                    "spill": {"min_layer_live_slots": 256},
+                    "kv": {"mapped_pages": 512, "vmm_committed_bytes": 80 * mib},
+                    "perf_gates": {"decode_graph": "ON(replays=16)", "live_graph_inst_count": 0, "fallback_notes": []},
+                },
+                {
+                    "moe_cache": {"live_slots": 256, "direct_experts": 10240},
+                    "spill": {"min_layer_live_slots": 256},
+                    "kv": {"mapped_pages": 1948, "vmm_committed_bytes": 160 * mib},
+                    "perf_gates": {"decode_graph": "ON(replays=16)", "live_graph_inst_count": 0, "fallback_notes": []},
+                },
+            ])
+            with (
+                mock.patch.object(gate, "collect_hardware_metadata", return_value={"vram_gib": 95.6}),
+                mock.patch.object(gate.profile_mem, "GpuMonitor", FakeMon),
+                mock.patch.object(gate, "managed_server", fake_m6),
+                mock.patch.object(gate, "make_reuse_prompt", return_value="short"),
+                mock.patch.object(gate, "_chat_completion", return_value="ok"),
+                mock.patch.object(gate, "_http_json", side_effect=lambda *_a, **_kw: next(stats_seq)),
+                mock.patch.object(
+                    gate.memory_growth,
+                    "exercise_auto_max_ctx",
+                    return_value={"fitted_ctx_tokens": 1048576, "rejected_exact_max_tokens": True},
+                ),
+            ):
+                res = gate._run_case(
+                    by_id["M6_1m_grow_shrink_direct_recovery"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                    port=19967,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+            self.assertEqual(res["kv_vmm_committed_delta_mib"], 80.0)
+            self.assertEqual(res["vram_leak_mb"], expected_leak)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

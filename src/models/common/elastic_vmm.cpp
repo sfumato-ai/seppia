@@ -239,6 +239,7 @@ void MoeCache::fill(int device, Stream stream,
     };
     std::vector<int> counts;
     bool remap_only = !allow_direct;
+    direct_dispatch_ready_ = false;
     for (;;) {
         verify();
         const auto base = snapshot_moe_specs(*this);
@@ -305,9 +306,11 @@ void MoeCache::fill(int device, Stream stream,
             try {
                 bind_dispatch(true, false);
                 verify();
+                direct_dispatch_ready_ = true;
             } catch (const admission::Exhausted&) {
                 cuda::sync_setup(stream);
                 remap_only = true;
+                direct_dispatch_ready_ = false;
                 std::vector<int> floor_counts(layers.size());
                 for (std::size_t i = 0; i < layers.size(); ++i) {
                     floor_counts[i] = layers[i].floor_slots;
@@ -382,20 +385,24 @@ void MoeCache::commit_slots(std::span<const int> counts, Stream stream) {
             }
         }
         table.min_occupied_slots = counts[i];
-        table.has_remapped = !(counts[i] == table.experts && table.fetch_scratch_slots == 0);
+        table.has_remapped = !allow_direct_expert_dispatch(
+            direct_dispatch_ready_, counts[i] == table.experts && table.fetch_scratch_slots == 0);
     }
     layer_live_slots.assign(counts.begin(), counts.end());
 
     if (any_shrunk) {
         if (on_dispatch_change_) on_dispatch_change_(false, false);
     } else if (any_grew) {
-        const bool all_direct = std::ranges::all_of(tables, [](const auto* table) {
+        const bool all_slots_direct = std::ranges::all_of(tables, [](const auto* table) {
             return table->live_slots == table->experts && table->fetch_scratch_slots == 0;
         });
+        const bool all_direct =
+            allow_direct_expert_dispatch(direct_dispatch_ready_, all_slots_direct);
         if (all_direct && on_dispatch_change_) {
             try {
                 on_dispatch_change_(true, false);
             } catch (const admission::Exhausted&) {
+                direct_dispatch_ready_ = false;
                 for (auto* table : tables) table->has_remapped = true;
                 on_dispatch_change_(false, true);
                 perf::state().note("expert_dispatch_pressure",

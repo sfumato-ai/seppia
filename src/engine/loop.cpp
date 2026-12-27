@@ -956,10 +956,8 @@ void Loop::handle_control_cmds() {
                 fence_park_reads();
                 (void)kv_pool_.take_freed_pages();
                 runtime_.reset_state();
-                runtime_.clear_caches();
                 if (drafter_ != nullptr) {
                     drafter_->reset(runtime_.stream());
-                    drafter_->clear_caches();
                 }
                 refresh_elastic_cache_gauges();
                 has_idle_since_ = false;

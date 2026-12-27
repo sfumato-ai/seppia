@@ -129,6 +129,7 @@ struct MoeCache {
     std::vector<int> desired_live_slots_{};
     std::size_t initial_vmm_bytes_ = 0;
     std::size_t lent_bytes_ = 0;
+    bool direct_dispatch_ready_ = false;
 };
 
 struct KvVmmPlane {

@@ -1908,6 +1908,94 @@ void test_qsa_score_and_select_batch_invariance(const GpuContext& gpu, Rng& rng)
         "PASS qsa_score_and_select_batch_invariance (m=1,4,5,6,7,8,16,64 + slots draft=0,4 0-bit)\n");
 }
 
+void test_nvfp4_mx_mma_sms_and_m_invariance(const GpuContext& gpu, Rng& rng) {
+    struct Shape {
+        const char* name;
+        int rows;
+        int cols;
+    };
+    const std::array<Shape, 3> shapes{{
+        {"qkvg_1024x1024", 1024, 1024},
+        {"o_proj_2048x1024", 2048, 1024},
+        {"mlp_4096x1024", 4096, 1024},
+    }};
+    cuda::Arena scratch(std::size_t{32} << 20);
+    for (const Shape& sh : shapes) {
+        const int sc_cols = sh.cols / 16;
+        std::vector<uint8_t> codes(static_cast<std::size_t>(sh.rows) * (sh.cols / 2));
+        std::vector<uint8_t> sc(static_cast<std::size_t>(sh.rows) * sc_cols);
+        for (int r = 0; r < sh.rows; ++r) {
+            for (int sb = 0; sb < sc_cols; ++sb) {
+                sc[static_cast<std::size_t>(r) * sc_cols + sb] =
+                    f32_to_e4m3(static_cast<float>(rng.uniform(0.25, 2.0))) & 0x7Fu;
+                for (int j = 0; j < 8; ++j) {
+                    const uint8_t lo = static_cast<uint8_t>(rng.next() & 0xFu);
+                    const uint8_t hi = static_cast<uint8_t>(rng.next() & 0xFu);
+                    codes[static_cast<std::size_t>(r) * (sh.cols / 2) + sb * 8 + j] =
+                        static_cast<uint8_t>(lo | (hi << 4));
+                }
+            }
+        }
+        DeviceArray<uint8_t> d_codes(codes);
+        DeviceArray<uint8_t> d_sc(sc);
+        weights::Dense w{};
+        w.data = d_codes.get();
+        w.scales = d_sc.get();
+        w.rows = sh.rows;
+        w.cols = sh.cols;
+        w.format = weights::DenseFormat::nvfp4;
+        w.layout = weights::DenseLayout::row_major;
+        w.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+        w.global_scale = 0.25f;
+
+        const auto px = rand_bf16(rng, static_cast<std::size_t>(sh.cols), 0.5);
+        const auto nx = rand_bf16(rng, static_cast<std::size_t>(32 * sh.cols), 0.5);
+        std::vector<__nv_bfloat16> ref_m1;
+        for (int sim_sms : {128, 170, 188}) {
+            gpu::Facts f = gpu.facts;
+            f.sms = sim_sms;
+            for (int m : {1, 2, 3, 4, 8, 12, 16, 24, 32}) {
+                std::vector<__nv_bfloat16> xh(static_cast<std::size_t>(m) * sh.cols);
+                for (int r = 0; r < m; ++r) {
+                    const auto* src = (r == 0 || r == m - 1)
+                                          ? px.data()
+                                          : (nx.data() + static_cast<std::size_t>(r % 32) * sh.cols);
+                    std::memcpy(xh.data() + static_cast<std::size_t>(r) * sh.cols, src,
+                                static_cast<std::size_t>(sh.cols) * sizeof(__nv_bfloat16));
+                }
+                DeviceArray<__nv_bfloat16> dx(xh), dy(static_cast<std::size_t>(m) * sh.rows);
+                dy.poison_nan(gpu.stream.get());
+                nn::Ctx c =
+                    nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
+                nn::Linear lin{w, nullptr, &f, &gpu.paths};
+                lin.forward(c, {dx.get(), m, sh.cols}, {dy.get(), m, sh.rows});
+                gpu.sync();
+                const auto hy = dy.download();
+                for (const auto& v : hy) SEPPIA_TEST_CHECK(std::isfinite(to_f64(v)));
+                if (sim_sms == 128 && m == 1) {
+                    ref_m1.assign(hy.begin(), hy.begin() + sh.rows);
+                } else {
+                    const std::size_t row_bytes =
+                        static_cast<std::size_t>(sh.rows) * sizeof(__nv_bfloat16);
+                    SEPPIA_TEST_EQ(
+                        std::memcmp(hy.data(), hy.data() + static_cast<std::size_t>(m - 1) * sh.rows,
+                                    row_bytes),
+                        0);
+                    double worst = 0.0;
+                    for (int i = 0; i < sh.rows; ++i) {
+                        worst = std::max(worst,
+                                         std::fabs(to_f64(hy[static_cast<std::size_t>(i)]) -
+                                                   to_f64(ref_m1[static_cast<std::size_t>(i)])));
+                    }
+                    SEPPIA_TEST_CHECK(worst <= 0.125);
+                }
+            }
+        }
+        std::printf("PASS nvfp4_mx_mma_sms_and_m_invariance[%s] (sms=128,170,188 M=1..32)\n",
+                    sh.name);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1944,6 +2032,7 @@ int main() {
         test_long_ctx_and_seal42_spec_batch_invariance(gpu, rng);
         test_row_major_q5k_q6k_q8_0_bit_batch_invariance(gpu, rng);
         test_qsa_score_and_select_batch_invariance(gpu, rng);
+        test_nvfp4_mx_mma_sms_and_m_invariance(gpu, rng);
         gpu.sync();
     });
 }

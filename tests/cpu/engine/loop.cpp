@@ -85,7 +85,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     }
     models::BatchSpec batch_spec() const noexcept override { return spec_; }
     void warm_batch_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
-    void clear_caches() override {}
+    void clear_caches() override { clear_caches_calls.fetch_add(1, std::memory_order_relaxed); }
     models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }
     void init_batch_pool(const models::PoolConfig& cfg) override {
         ++init_batch_pool_calls;
@@ -550,6 +550,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     std::atomic<int> grow_kv_pages_calls{0};
     std::atomic<int> shrink_kv_pages_calls{0};
     std::atomic<int> shrink_release_to_driver_calls{0};
+    std::atomic<int> clear_caches_calls{0};
     models::ElasticCacheState elastic_state_override{};
     std::size_t vision_scratch_override_bytes = 0;
     std::function<std::vector<int32_t>(models::SlotRef)> on_pack_slot_metadata;
@@ -10678,10 +10679,12 @@ void test_elastic_vmm_shrinks_without_degraded_cache_and_preserves_prefix() {
     (void)loop.generate(Prompt{.ids = big}, 4, Sampling{}, {}, sink);
     SEPPIA_TEST_CHECK(runtime.batch_spec().mapped_kv_pages > 16);
     const int release_before = runtime.shrink_release_to_driver_calls.load(std::memory_order_acquire);
+    const int clear_before = runtime.clear_caches_calls.load(std::memory_order_acquire);
     loop.clear_caches(tier::TierMask::l1_vram);
     SEPPIA_TEST_EQ(runtime.batch_spec().mapped_kv_pages, 16);
     SEPPIA_TEST_CHECK(runtime.shrink_release_to_driver_calls.load(std::memory_order_acquire) >
                       release_before);
+    SEPPIA_TEST_EQ(runtime.clear_caches_calls.load(std::memory_order_acquire), clear_before);
     loop.kv_pool().verify_invariants();
 }
 

@@ -60,8 +60,9 @@ bool can_nvfp4_lt(const weights::Dense& w, int step, const gpu::Facts& facts,
            w.format == weights::DenseFormat::nvfp4 &&
            w.layout == weights::DenseLayout::row_major &&
            w.nvfp4_act_mode == weights::Nvfp4ActMode::auto_pick && w.act_scale > 0.0f &&
-           step >= 64 && w.row_map == nullptr && w.rows > 0 && (w.rows % 16) == 0 && w.cols > 0 &&
-           (w.cols % 32) == 0 && (w.data == nullptr || w.scales != nullptr) &&
+           step > kernels::dense::k_max_batch_decode_m && w.row_map == nullptr && w.rows > 0 &&
+           (w.rows % 16) == 0 && w.cols > 0 && (w.cols % 32) == 0 &&
+           (w.data == nullptr || w.scales != nullptr) &&
            (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u) &&
            (w.swizzled_scales == nullptr ||
             (reinterpret_cast<std::uintptr_t>(w.swizzled_scales) & 15u) == 0u);

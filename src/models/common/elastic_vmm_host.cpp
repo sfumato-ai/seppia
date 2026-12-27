@@ -517,20 +517,29 @@ ElasticApplyResult apply_elastic_step(ElasticStepInput input,
                 refresh_and_plan();
             }
             if (!out.plan.fit && !input.shrink) {
-                if (ops.reclaim_caches) {
-                    ops.reclaim_caches();
-                    out.caches_reclaimed = true;
+                bool retried_soft = false;
+                if (ops.trim_pools && !pools_trimmed) {
+                    ops.trim_pools();
+                    pools_trimmed = true;
+                    retried_soft = true;
                 }
                 if (!pool_extents.empty() && ops.drop_pool_indices) {
                     std::vector<std::size_t> all_idx(pool_extents.size());
                     std::iota(all_idx.begin(), all_idx.end(), std::size_t{0});
                     pool_extents = ops.drop_pool_indices(all_idx);
                     pre_pool_size = pool_extents.size();
+                    retried_soft = true;
                 }
                 if (input.retry_vram_floor_bytes && ops.lower_floor) {
                     ops.lower_floor(*input.retry_vram_floor_bytes);
+                    retried_soft = true;
                 }
-                refresh_and_plan();
+                if (retried_soft) refresh_and_plan();
+                if (!out.plan.fit && ops.reclaim_caches) {
+                    ops.reclaim_caches();
+                    out.caches_reclaimed = true;
+                    refresh_and_plan();
+                }
             }
             if (!out.plan.fit && input.is_wddm && ops.settle_wddm_retry) {
                 ops.settle_wddm_retry();

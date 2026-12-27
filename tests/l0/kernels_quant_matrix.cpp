@@ -525,6 +525,31 @@ void test_block_gemm_120a_nvfp4(const gpu::Facts& facts, const gpu::Paths& paths
         for (float v : from_bf16(download_vec<uint16_t>(y_dev.get(), sz(48, 32)))) {
             SEPPIA_TEST_EQ(v, 0.0f);
         }
+
+        const MxDenseHolder inv_mh = make_mx_dense(rng, 256, 256, F::nvfp4);
+        const weights::Dense inv_w = inv_mh.desc();
+        constexpr int k_big_m = 197;
+        const auto x_big_f = randn_bf16(rng, sz(k_big_m, 256), 0.5);
+        DeviceArray<uint16_t> x_big_dev(to_bf16(x_big_f));
+        DeviceArray<uint16_t> y_big_dev(sz(k_big_m, 256));
+        const std::size_t big_ws_b = kernels::dense::block_gemm_120a_scratch_bytes(inv_w, k_big_m);
+        cuda::Arena big_ws(big_ws_b);
+        kernels::dense::block_gemm_120a(x_big_dev.get(), k_big_m, inv_w, y_big_dev.get(),
+                                        big_ws.at(0), big_ws_b, facts, paths, stream);
+        cuda::sync_download(stream);
+        const auto y_big_bits = download_vec<uint16_t>(y_big_dev.get(), sz(k_big_m, 256));
+        for (int sm : {40, 45, 64}) {
+            DeviceArray<uint16_t> y_sm_dev(sz(sm, 256));
+            const std::size_t sm_ws_b = kernels::dense::block_gemm_120a_scratch_bytes(inv_w, sm);
+            cuda::Arena sm_ws(sm_ws_b);
+            kernels::dense::block_gemm_120a(x_big_dev.get(), sm, inv_w, y_sm_dev.get(),
+                                            sm_ws.at(0), sm_ws_b, facts, paths, stream);
+            cuda::sync_download(stream);
+            const auto y_sm_bits = download_vec<uint16_t>(y_sm_dev.get(), sz(sm, 256));
+            for (std::size_t idx = 0; idx < y_sm_bits.size(); ++idx) {
+                SEPPIA_TEST_EQ(y_sm_bits[idx], y_big_bits[idx]);
+            }
+        }
     }
 }
 
@@ -1214,7 +1239,7 @@ void test_blas_nvfp4_gemm_and_linear_lt(Rng& rng, const gpu::Facts& facts, const
     if (!expect_quant_lt) return;
 
     constexpr float k_act_scale = 2.0f;
-    for (int m : {64, 65, 131}) {
+    for (int m : {40, 45, 64, 65, 131}) {
         const int n = 128;
         const int k = 256;
         const MxDenseHolder mh = make_mx_dense(rng, n, k, F::nvfp4);

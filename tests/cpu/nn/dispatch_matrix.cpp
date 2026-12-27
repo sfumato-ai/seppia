@@ -1449,13 +1449,15 @@ void test_nvfp4_act_scale_routing_sm120a_vs_sm89() {
         w.act_scale = tc.act_scale;
         w.swizzled_scales = swz_buf.data();
 
-        for (int m : {64, 128, 512}) {
+        for (int m : {40, 45, 48, 64, 128, 512}) {
             SEPPIA_TEST_EQ(
                 nn::pick_linear_path(w, m, sm120a.facts, sm120a.paths, true, nullptr, true),
                 nn::LinearPath::nvfp4_lt);
-            SEPPIA_TEST_EQ(
-                nn::pick_linear_path(w, m, sm89.facts, sm89.paths, true, nullptr, true),
-                nn::LinearPath::fp8_dequant);
+            if (m >= 64) {
+                SEPPIA_TEST_EQ(
+                    nn::pick_linear_path(w, m, sm89.facts, sm89.paths, true, nullptr, true),
+                    nn::LinearPath::fp8_dequant);
+            }
             SEPPIA_TEST_CHECK(
                 nn::pick_linear_path(w, m, sm80.facts, sm80.paths, true, nullptr, true) !=
                 nn::LinearPath::nvfp4_lt);

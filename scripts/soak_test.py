@@ -770,6 +770,9 @@ def run_soak(
                     base_url, model, prompt0_text, max_tokens=1, seed=42, api_key="", timeout_s=timeout_s
                 )
                 requests_total += 1
+        if exercise_admin_controls and clean_admin_url is not None:
+            _call_admin("/admin/cache/park", {"model": model})
+            _call_admin("/admin/cache/flush", {"model": model, "tier": "all"})
         _drain_log()
 
         def _fetch_stats_for_vram() -> dict[str, Any] | None:

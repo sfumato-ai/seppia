@@ -1123,8 +1123,9 @@ def run_self_validate_checkpoint(
         ]
         gen_proc = subprocess.run(gen_cmd, cwd=ROOT, capture_output=True, text=True)
         if gen_proc.returncode != 0 or not gen_json.is_file():
+            detail = (gen_proc.stderr or "")[-400:] or (gen_proc.stdout or "")[-400:]
             raise RuntimeError(
-                f"seppia validate --gen-tokens failed (rc={gen_proc.returncode}): {gen_proc.stderr[-400:]}"
+                f"seppia validate --gen-tokens failed (rc={gen_proc.returncode}): {detail}"
             )
         try:
             gen_doc = json.loads(gen_json.read_text(encoding="utf-8"))
@@ -1162,8 +1163,11 @@ def run_self_validate_checkpoint(
         ]
         ver_proc = subprocess.run(ver_cmd, cwd=ROOT, capture_output=True, text=True)
         if ver_proc.returncode != 0 or not verify_json.is_file():
+            out_tail = (ver_proc.stdout or "")[-400:].strip()
+            err_tail = (ver_proc.stderr or "")[-400:].strip()
+            detail = " | ".join(part for part in (out_tail, err_tail) if part)
             raise RuntimeError(
-                f"seppia validate --verify-path failed (rc={ver_proc.returncode}): {ver_proc.stderr[-400:]}"
+                f"seppia validate --verify-path failed (rc={ver_proc.returncode}): {detail}"
             )
         try:
             ver_doc = json.loads(verify_json.read_text(encoding="utf-8"))
@@ -4546,6 +4550,24 @@ def _run_case(
                 "perf_gates.live_graph_inst_count / live_graph_inst= telemetry)"
             )
         fitted_ctx = int(probe.get("fitted_ctx_tokens") or 0)
+        base_kv = base_stats.get("kv") if isinstance(base_stats, dict) else None
+        post_kv = post_stats.get("kv") if isinstance(post_stats, dict) else None
+        base_mapped_pages = base_kv.get("mapped_pages") if isinstance(base_kv, dict) else None
+        post_mapped_pages = post_kv.get("mapped_pages") if isinstance(post_kv, dict) else None
+        base_vmm_bytes = base_kv.get("vmm_committed_bytes") if isinstance(base_kv, dict) else None
+        post_vmm_bytes = post_kv.get("vmm_committed_bytes") if isinstance(post_kv, dict) else None
+        kv_vmm_delta_mib = 0.0
+        if (
+            type(base_mapped_pages) is int
+            and type(post_mapped_pages) is int
+            and post_mapped_pages > base_mapped_pages
+            and type(base_vmm_bytes) is int
+            and type(post_vmm_bytes) is int
+            and post_vmm_bytes > base_vmm_bytes
+        ):
+            kv_vmm_delta_mib = float(post_vmm_bytes - base_vmm_bytes) / (1024.0 * 1024.0)
+        raw_vram_delta_mib = post_vram_mib - base_vram_mib
+        vram_leak_mb = max(0.0, round(raw_vram_delta_mib - kv_vmm_delta_mib, 3))
         return {
             "model_id": "qwen4_iq4xs",
             "kv_format": "seal2",
@@ -4557,11 +4579,14 @@ def _run_case(
             "post_live_slots": post_live,
             "baseline_direct_experts": base_direct_raw,
             "post_direct_experts": post_direct_raw,
+            "baseline_mapped_pages": base_mapped_pages,
+            "post_mapped_pages": post_mapped_pages,
+            "kv_vmm_committed_delta_mib": round(kv_vmm_delta_mib, 3),
             "baseline_decode_tok_s": base_dec,
             "post_decode_tok_s": post_dec,
             "baseline_vram_mib": round(base_vram_mib, 3),
             "post_vram_mib": round(post_vram_mib, 3),
-            "vram_leak_mb": max(0.0, round(post_vram_mib - base_vram_mib, 3)),
+            "vram_leak_mb": vram_leak_mb,
             "live_graph_inst_count": live_graph_inst,
             "decode_graph": perf["records"][-1]["decode_graph"] if perf["records"] else "N/A",
             "perf_warns": sorted(set(perf["perf_warns"] + s_post["perf_warns"])),
