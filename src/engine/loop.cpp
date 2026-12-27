@@ -241,7 +241,9 @@ GenerateStats Loop::generate(
 
     std::unique_lock done_lock(req->done_mu);
     req->done_cv.wait(done_lock, [&] { return req->done; });
-    if (req->error) std::rethrow_exception(req->error);
+    std::exception_ptr err = std::move(req->error);
+    done_lock.unlock();
+    if (err) std::rethrow_exception(std::move(err));
     return req->stats;
 }
 
@@ -271,7 +273,9 @@ WarmStats Loop::warm_prefix(std::span<const int32_t> prefix, uint64_t tenant_ns)
     cv_.notify_one();
     std::unique_lock done_lock(req->done_mu);
     req->done_cv.wait(done_lock, [&] { return req->done; });
-    if (req->error) std::rethrow_exception(req->error);
+    std::exception_ptr err = std::move(req->error);
+    done_lock.unlock();
+    if (err) std::rethrow_exception(std::move(err));
     WarmStats out = req->warm_stats;
     out.prefix_tokens = req->stats.prompt_tokens;
     out.reused_tokens = req->stats.reused_tokens;
@@ -296,7 +300,9 @@ void Loop::clear_caches(tier::TierMask mask) {
     cv_.notify_one();
     std::unique_lock lk(cmd->mu);
     cmd->cv.wait(lk, [&] { return cmd->done; });
-    if (cmd->error) std::rethrow_exception(cmd->error);
+    std::exception_ptr err = std::move(cmd->error);
+    lk.unlock();
+    if (err) std::rethrow_exception(std::move(err));
 }
 
 bool Loop::set_max_active_slots(int max_slots) noexcept {

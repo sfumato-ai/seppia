@@ -81,7 +81,9 @@ std::size_t Loop::force_park_to_disk() {
     cv_.notify_one();
     std::unique_lock lk(cmd->mu);
     cmd->cv.wait(lk, [&] { return cmd->done; });
-    if (cmd->error) std::rethrow_exception(cmd->error);
+    std::exception_ptr err = std::move(cmd->error);
+    lk.unlock();
+    if (err) std::rethrow_exception(std::move(err));
     return cmd->parked_count;
 }
 
