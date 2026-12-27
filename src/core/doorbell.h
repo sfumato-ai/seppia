@@ -210,7 +210,7 @@ class Doorbell {
         return reinterpret_cast<Bell*>(bell_mapped_.device_ptr());
     }
     int device() const noexcept { return device_id_; }
-    bool is_window_active() const noexcept {
+    bool is_window_active() const noexcept {  // dead-wiring-ok: test-hook
         return window_active_.load(std::memory_order_acquire);
     }
 

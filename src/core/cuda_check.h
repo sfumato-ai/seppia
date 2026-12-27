@@ -184,7 +184,6 @@ class [[nodiscard]] StreamDrain {
 
     void disarm() noexcept { armed_ = false; }
     void commit() noexcept { armed_ = false; }
-    bool is_armed() const noexcept { return armed_; }
 
     void drain_now() noexcept {
         if (!armed_) return;

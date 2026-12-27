@@ -204,16 +204,6 @@ class [[nodiscard]] DmaSlot {
         commit(stream);
     }
 
-    void wait_download() {
-        SEPPIA_CHECK(ring_ != nullptr, "cuda::DmaSlot::wait_download: empty slot");
-        if (state_ == State::queued) {
-            DeviceGuard guard(ring_->device());
-            sync_download(stream_);
-            state_ = State::acquired;
-            stream_ = nullptr;
-        }
-    }
-
     void release() noexcept {
         if (ring_ == nullptr) return;
         PinnedRing<T>* const owner = std::exchange(ring_, nullptr);
@@ -329,19 +319,6 @@ class PinnedRing {
         return ring;
     }
 
-    void ensure_capacity(std::size_t slot_count, std::size_t slot_elems, int device_id = -1,
-                         PinMode mode = PinMode::allow_unpinned, std::size_t headroom_bytes = 0,
-                         const char* perf_key = "host_pin_pageable",
-                         std::string* error_out = nullptr) {
-        if (slots_.size() == slot_count && slot_elems_ >= slot_elems &&
-            (device_id < 0 || device_ == device_id)) {
-            return;
-        }
-        drain_all();
-        *this = create(slot_count, slot_elems, device_id >= 0 ? device_id : device_, mode,
-                       headroom_bytes, perf_key, error_out);
-    }
-
     [[nodiscard]] DmaSlot<T> acquire() {
         SEPPIA_CHECK(!slots_.empty(), "cuda::PinnedRing::acquire: empty ring");
         const std::size_t idx = cursor_ % slots_.size();
@@ -355,17 +332,6 @@ class PinnedRing {
         s.leased = true;
         cursor_ = (idx + 1) % slots_.size();
         return DmaSlot<T>(this, idx);
-    }
-
-    [[nodiscard]] std::vector<DmaSlot<T>> acquire_batch(std::size_t count) {
-        SEPPIA_CHECK(!slots_.empty(), "cuda::PinnedRing::acquire_batch: empty ring");
-        const std::size_t take = std::min(count, slots_.size());
-        std::vector<DmaSlot<T>> out;
-        out.reserve(take);
-        for (std::size_t i = 0; i < take; ++i) {
-            out.push_back(acquire());
-        }
-        return out;
     }
 
     std::span<const T> wait_slot_read(std::size_t idx) {
