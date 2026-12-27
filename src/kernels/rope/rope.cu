@@ -47,18 +47,6 @@ YarnCoeff compute_yarn_coeff(const Params& p, int rotary_dim) {
     return out;
 }
 
-__device__ __forceinline__ double pair_inv_freq(int pair, double neg_2_log2_theta_over_d,
-                                                double inv_scale, double yarn_low,
-                                                double yarn_inv_span) {
-    const double base_inv_freq = rope_base_inv_freq_f64(pair, neg_2_log2_theta_over_d);
-    if (yarn_inv_span > 0.0) {
-        const double ramp =
-            1.0 - fmin(fmax((static_cast<double>(pair) - yarn_low) * yarn_inv_span, 0.0), 1.0);
-        return base_inv_freq * fma(ramp, 1.0 - inv_scale, inv_scale);
-    }
-    return base_inv_freq * inv_scale;
-}
-
 __device__ __forceinline__ std::int64_t token_pos(int token, std::int64_t pos_offset,
                                                   const std::int64_t* positions, int pos_stride) {
     if (positions != nullptr) {
@@ -88,7 +76,7 @@ neox_rope_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__
     const std::int64_t pos = token_pos(token, pos_offset, positions, pos_stride);
 
     const double inv_freq =
-        pair_inv_freq(pair, neg_2_log2_theta_over_d, inv_scale, yarn_low, yarn_inv_span);
+        yarn_inv_freq_f64(pair, neg_2_log2_theta_over_d, inv_scale, yarn_low, yarn_inv_span);
     float s = 0.0f;
     float c = 0.0f;
     sincos_cody_waite_f64(static_cast<double>(pos) * inv_freq, s, c);
@@ -102,10 +90,12 @@ neox_rope_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__
              : (k + static_cast<std::size_t>(token) * static_cast<std::size_t>(k_row_stride) +
                 static_cast<std::size_t>(head - q_heads) * static_cast<std::size_t>(head_dim))) +
         rope_offset;
-    const float x0 = __bfloat162float(vec[pair]);
-    const float x1 = __bfloat162float(vec[pair + half_dim]);
-    vec[pair] = __float2bfloat16_rn(fmaf(x0, ce, -x1 * se));
-    vec[pair + half_dim] = __float2bfloat16_rn(fmaf(x0, se, x1 * ce));
+    float y0 = 0.0f;
+    float y1 = 0.0f;
+    rope_rotate_pair(__bfloat162float(vec[pair]), __bfloat162float(vec[pair + half_dim]), ce, se,
+                     y0, y1);
+    vec[pair] = __float2bfloat16_rn(y0);
+    vec[pair + half_dim] = __float2bfloat16_rn(y1);
 }
 
 __global__ void __launch_bounds__(k_block_threads)
@@ -126,7 +116,7 @@ interleaved_rope_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __res
     const std::int64_t pos = token_pos(token, pos_offset, positions, pos_stride);
 
     const double inv_freq =
-        pair_inv_freq(pair, neg_2_log2_theta_over_d, inv_scale, yarn_low, yarn_inv_span);
+        yarn_inv_freq_f64(pair, neg_2_log2_theta_over_d, inv_scale, yarn_low, yarn_inv_span);
     float s = 0.0f;
     float c = 0.0f;
     sincos_cody_waite_f64(static_cast<double>(pos) * inv_freq, s, c);
@@ -141,10 +131,11 @@ interleaved_rope_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __res
                 static_cast<std::size_t>(head - q_heads) * static_cast<std::size_t>(head_dim))) +
         rope_offset;
     const int off = 2 * pair;
-    const float x0 = __bfloat162float(vec[off]);
-    const float x1 = __bfloat162float(vec[off + 1]);
-    vec[off] = __float2bfloat16_rn(fmaf(x0, ce, -x1 * se));
-    vec[off + 1] = __float2bfloat16_rn(fmaf(x0, se, x1 * ce));
+    float y0 = 0.0f;
+    float y1 = 0.0f;
+    rope_rotate_pair(__bfloat162float(vec[off]), __bfloat162float(vec[off + 1]), ce, se, y0, y1);
+    vec[off] = __float2bfloat16_rn(y0);
+    vec[off + 1] = __float2bfloat16_rn(y1);
 }
 
 __global__ void __launch_bounds__(k_block_threads)

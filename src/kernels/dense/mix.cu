@@ -229,7 +229,8 @@ mix_router_local_kernel(MixKernelArgs ma, RouterL2Args rt, uint32_t* __restrict_
 
 template <int Ns, int Cl, int M, bool HasCopies, l2::Evict Evict>
 __global__ void __launch_bounds__(k_l2_nt, (Cl == 32 && M == 8) ? 1 : 2)
-mix_router_kernel(MixKernelArgs ma, RouterL2Args rt, uint32_t* __restrict__ counters) {
+mix_router_kernel(sync::CoopGrid coop, MixKernelArgs ma, RouterL2Args rt,
+                  uint32_t* __restrict__ counters) {
     constexpr int k_rpc = k_experts / Cl;
     __shared__ union {
         MixSmem<block_sum_slots<Ns + Ns>(), block_sum_slots<1>()> mix;
@@ -256,7 +257,7 @@ mix_router_kernel(MixKernelArgs ma, RouterL2Args rt, uint32_t* __restrict__ coun
     uint4 wv[k_rpc];
     prefetch_router_weights<k_rpc, Evict>(rt.w, e0, col, wpol, wv);
 
-    wait_producers(cnt_prod, static_cast<uint32_t>(M));
+    (void)sync::coop_wait_producers(coop, cnt_prod, static_cast<uint32_t>(M));
     router_dot_finish<Cl, M, true>(rt, rank, rt.x, wv, smem.rt.red, cnt_rt, smem.rt.s_last, cnt_prod);
 }
 
@@ -315,10 +316,8 @@ bool launch_mix_router_cl(int sms, const MixKernelArgs& ma, const RouterL2Args& 
         } else {
             const int need = M + k_cl;
             auto k = mix_router_kernel<Ns, k_cl, M, HasCopies, Evict>;
-            if (!fits_resident_grid(k, need, k_l2_nt, 0, sms)) return false;
-            launch_dense(k, dim3(static_cast<unsigned>(need)), k_l2_nt, 0, 1, true, use_pdl,
-                         stream, ma, rt, counters);
-            return true;
+            return sync::try_launch_coop(k, dim3(static_cast<unsigned>(need)), dim3(k_l2_nt), 0,
+                                         stream, use_pdl, ma, rt, counters);
         }
     };
     if constexpr (M <= 2 && !HasCopies) {

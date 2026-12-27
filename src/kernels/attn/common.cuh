@@ -11,6 +11,7 @@
 #include "kernels/common/mma.cuh"
 #include "kernels/common/numerics.cuh"
 #include "kernels/common/pdl.cuh"
+#include "kernels/common/sync.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -51,8 +52,8 @@ inline constexpr float k_inv_3 = 1.0f / 3.0f;
 template <class Kernel>
 inline int cached_occupancy_blocks(Kernel fn, std::size_t smem_bytes, int threads) {
     set_dynamic_smem_once(fn, smem_bytes);
-    int per_sm = 1;
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, fn, threads, smem_bytes));
+    const int per_sm =
+        sync::max_active_blocks_per_sm(reinterpret_cast<const void*>(fn), threads, smem_bytes);
     return per_sm > 1 ? per_sm : 1;
 }
 
@@ -127,24 +128,7 @@ __device__ __forceinline__ float kv_norm_factor(float ss, bool is_value) {
 
 template <l2::Evict E>
 __device__ __forceinline__ uint2 ld_kv8(const void* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint2 v;
-    if constexpr (l2::k_hinted<E>) {
-        asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
-                     : "=r"(v.x), "=r"(v.y)
-                     : "l"(ptr), "l"(pol)
-                     : "memory");
-    } else {
-        asm volatile("ld.global.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
-                     : "=r"(v.x), "=r"(v.y)
-                     : "l"(ptr)
-                     : "memory");
-    }
-    return v;
-#else
-    (void)pol;
-    return *static_cast<const uint2*>(ptr);
-#endif
+    return l2::ld_kv_u2<E>(ptr, pol);
 }
 
 // Explicit __fadd_rn / __fmul_rn prevents FMA contraction so conv matches PyTorch bit-for-bit.
@@ -383,7 +367,7 @@ __device__ __forceinline__ void merge_split_weights(const float* src, int row_st
     const float sum_l =
         (MaxSplits == 32) ? warp_reduce_sum(ql.y * f) : group_reduce_sum<16>(ql.y * f);
     const float l = ex2_approx_ftz(sink - mx) + sum_l;
-    const float inv_l = (l > 0.0f && isfinite(l)) ? __fdividef(1.0f, l) : 0.0f;
+    const float inv_l = safe_inv_l(l);
     if (q < cs) dst_row[q] = f * inv_l;
 }
 

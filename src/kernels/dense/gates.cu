@@ -105,8 +105,7 @@ gates_fused_kernel(gate::Args a) {
         }
     }
 
-    pdl_wait_fenced(a.zero_opaque);
-    pdl_launch_dependents();
+    sync::pdl_wait_safe(a.zero_opaque);
 
 #pragma unroll
     for (int m0 = 0; m0 < M; m0 += k_xg) {
@@ -301,6 +300,7 @@ gates_fused_kernel(gate::Args a) {
         __syncthreads();
     }
 
+    sync::pdl_trigger_safe();
     if (own) {
 #pragma unroll
         for (int m = 0; m < M; ++m) {
@@ -348,8 +348,8 @@ gates_down_non_coop_kernel(gate::Args a) {
         }
     }
 
-    pdl_wait_fenced(a.zero_opaque);
-    pdl_launch_dependents();
+    sync::pdl_wait_safe(a.zero_opaque);
+    sync::pdl_trigger_safe();
 
 #pragma unroll
     for (int m0 = 0; m0 < M; m0 += k_xg) {
@@ -451,8 +451,8 @@ gates_apply_norm_non_coop_kernel(gate::Args a) {
     const float* mg = a.msg + static_cast<std::size_t>(g) * M * k_h;
     const uint64_t wpol = l2::policy<Evict>();
 
-    pdl_wait_fenced(a.zero_opaque);
-    pdl_launch_dependents();
+    sync::pdl_wait_safe(a.zero_opaque);
+    sync::pdl_trigger_safe();
 
     const float* down_src = a.ws_down + static_cast<std::size_t>(g) * M * k_gate_rank;
     for (int k = t; k < M * k_gate_rank; k += k_nt) {

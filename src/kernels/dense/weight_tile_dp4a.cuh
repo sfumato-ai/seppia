@@ -36,40 +36,12 @@ namespace detail {
 
 template <l2::Evict E>
 __device__ __forceinline__ uint32_t ld_u32_stream(const void* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint32_t r;
-    if constexpr (l2::k_hinted<E>) {
-        asm("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
-            : "=r"(r)
-            : "l"(ptr), "l"(pol));
-    } else {
-        asm("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(r) : "l"(ptr));
-    }
-    return r;
-#else
-    (void)pol;
-    return __ldg(static_cast<const uint32_t*>(ptr));
-#endif
+    return l2::ld_stream_u32<E>(ptr, pol);
 }
 
 template <l2::Evict E>
 __device__ __forceinline__ uint2 ld_u64_stream(const void* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint2 r;
-    if constexpr (l2::k_hinted<E>) {
-        asm("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
-            : "=r"(r.x), "=r"(r.y)
-            : "l"(ptr), "l"(pol));
-    } else {
-        asm("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
-            : "=r"(r.x), "=r"(r.y)
-            : "l"(ptr));
-    }
-    return r;
-#else
-    (void)pol;
-    return __ldg(static_cast<const uint2*>(ptr));
-#endif
+    return l2::ld_stream_u2<E>(ptr, pol);
 }
 
 __device__ __forceinline__ uint32_t lds_u32_u16(const uint8_t* p) {

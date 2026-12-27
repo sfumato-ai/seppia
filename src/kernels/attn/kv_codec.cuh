@@ -473,7 +473,8 @@ struct KvCodec<kv::Format::int4> {
         auto* kb = static_cast<char*>(k_blk);
         pack_k4_shfl(nibs4, lane, pos_in_blk, kb);
         if (lane == 16) {
-            *reinterpret_cast<__half*>(kb + kvf::i4::k_scale_off(pos_in_blk)) = __float2half_rn(num / den);
+            *reinterpret_cast<__half*>(kb + kvf::i4::k_scale_off(pos_in_blk)) =
+                f32_to_f16_sat(num / den);
         }
     }
 
@@ -575,7 +576,7 @@ __device__ __forceinline__ void pack_tq_k_warp(const float (&k_reg)[4], int lane
     }
     if (lane == 16) {
         const int off = Tq3 ? kvf::tq3::k_scale_off(pos_in_blk) : kvf::i4::k_scale_off(pos_in_blk);
-        *reinterpret_cast<__half*>(kb + off) = __float2half_rn(num / den);
+        *reinterpret_cast<__half*>(kb + off) = f32_to_f16_sat(num / den);
     }
 }
 
@@ -699,7 +700,7 @@ __device__ __forceinline__ float store_f16_row(const float (&x)[4], __half* row,
     float qs = 0.0f;
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
-        const __half h = __float2half_rn(x[e]);
+        const __half h = f32_to_f16_sat(x[e]);
         row[4 * lane + e] = h;
         qs += __half2float(h);
     }

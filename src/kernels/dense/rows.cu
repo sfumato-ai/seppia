@@ -29,16 +29,7 @@ __device__ __forceinline__ float4 ld_f4_stream_first(const void* ptr, uint64_t p
 }
 
 __device__ __forceinline__ uint4 ld_u4_l2_first(const void* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && SEPPIA_L2_HINTS
-    uint4 r;
-    asm("ld.global.nc.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-        : "l"(ptr), "l"(pol));
-    return r;
-#else
-    (void)pol;
-    return __ldg(static_cast<const uint4*>(ptr));
-#endif
+    return l2::ld_nc_u4<l2::Evict::first>(ptr, pol);
 }
 
 __device__ __forceinline__ uint4 pack_bf16x4_pair_to_u4(uint2 p0, uint2 p1, int lane) {

@@ -376,7 +376,7 @@ void compute_facts_flags(Facts& facts, const FactsFlagInput& in) noexcept {
     facts.has_fp8 = (cc >= 89);
     facts.has_pdl = (cc >= 90);
     facts.has_l2_hints_compiled = in.has_l2_hints_compiled;
-    facts.has_l2_evict_first = (cc >= 80) &&
+    facts.has_l2_evict_first = in.has_l2_hints_compiled && (cc >= 80) &&
                                (in.cuda_runtime_version >= k_l2_hints_min_runtime) &&
                                (in.cuda_driver_version >= k_l2_hints_min_runtime);
     const int max_cluster =

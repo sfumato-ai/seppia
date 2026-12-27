@@ -4,6 +4,7 @@
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/numerics.cuh"
+#include "kernels/common/quant_dispatch.cuh"
 #include "kernels/dense/dense.h"
 #include "kernels/dense/s8tc_tiles.cuh"
 #include "kernels/dense/weight_tile.cuh"
@@ -130,7 +131,7 @@ __global__ void __launch_bounds__(256) pack_bf16_to_q8_0_kernel(const __nv_bfloa
     const float raw = __bfloat162float(src[blk * 32 + lane]);
     const float x = isfinite(raw) ? raw : 0.0f;
     const float amax = warp_reduce_max(fabsf(x));
-    const __half dh = __float2half_rn(fminf(amax * (1.0f / 127.0f), 65504.0f));
+    const __half dh = f32_to_f16_sat(amax * (1.0f / 127.0f));
     const float d = __half2float(dh);
     const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
 
@@ -577,7 +578,7 @@ pack_dense_to_q4_0_kernel(const void* __restrict__ data, const void* __restrict_
         }
     } else if constexpr (k_fmt == weights::DenseFormat::mxfp8) {
         const auto* src = static_cast<const uint8_t*>(data) + bi * 32u;
-        const float sc = seppia::ue8m0_to_f32(__ldg(static_cast<const uint8_t*>(scales) + bi));
+        const float sc = safe_ue8m0_to_f32(__ldg(static_cast<const uint8_t*>(scales) + bi));
 #pragma unroll
         for (int i = 0; i < 32; ++i) {
             const float v = fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(__ldg(src + i))).x * sc;
@@ -596,7 +597,7 @@ pack_dense_to_q4_0_kernel(const void* __restrict__ data, const void* __restrict_
         }
     } else if constexpr (k_fmt == weights::DenseFormat::q8_0 && k_q8_split) {
         const auto* src = static_cast<const int8_t*>(data) + bi * 32u;
-        const float sc = __half2float(__ushort_as_half(__ldg(static_cast<const uint16_t*>(scales) + bi)));
+        const float sc = safe_f16_scale_to_f32(__ldg(static_cast<const uint16_t*>(scales) + bi));
 #pragma unroll
         for (int i = 0; i < 32; ++i) {
             const float v = static_cast<float>(__ldg(src + i)) * sc;
@@ -605,7 +606,7 @@ pack_dense_to_q4_0_kernel(const void* __restrict__ data, const void* __restrict_
         }
     } else {
         const auto* blk = static_cast<const BlockQ8_0*>(data) + bi;
-        const float sc = __half2float(__ushort_as_half(blk->d));
+        const float sc = safe_f16_scale_to_f32(blk->d);
 #pragma unroll
         for (int i = 0; i < 32; ++i) {
             const float v = static_cast<float>(blk->qs[i]) * sc;
@@ -617,7 +618,7 @@ pack_dense_to_q4_0_kernel(const void* __restrict__ data, const void* __restrict_
     const float d = (amax >= 1e-30f) ? __fdividef(amax, 7.0f) : 0.0f;
     const float inv = (d > 0.0f) ? __fdividef(1.0f, d) : 0.0f;
     BlockQ4_0 dst{};
-    dst.d = __half_as_ushort(__float2half_rn(d));
+    dst.d = __half_as_ushort(f32_to_f16_sat(d));
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
         const int q0 = min(15, max(0, __float2int_rn(vals[i] * inv) + 8));
@@ -639,33 +640,25 @@ void pack_dense_to_q4_0(const weights::Dense& src, void* out_q4_0, Stream stream
     const unsigned grid = static_cast<unsigned>((total_blks + 255u) / 256u);
     auto* dst = static_cast<BlockQ4_0*>(out_q4_0);
     auto s = static_cast<cudaStream_t>(stream);
-    switch (src.format) {
-        case weights::DenseFormat::bf16:
-            pack_dense_to_q4_0_kernel<weights::DenseFormat::bf16, false>
-                <<<grid, 256, 0, s>>>(src.data, nullptr, src.rows, src.cols, dst);
-            break;
-        case weights::DenseFormat::mxfp8:
-            SEPPIA_CHECK(src.scales != nullptr, "dense::pack_dense_to_q4_0: mxfp8 missing scales");
-            pack_dense_to_q4_0_kernel<weights::DenseFormat::mxfp8, false>
-                <<<grid, 256, 0, s>>>(src.data, src.scales, src.rows, src.cols, dst);
-            break;
-        case weights::DenseFormat::fp8:
-            SEPPIA_CHECK(src.scales != nullptr, "dense::pack_dense_to_q4_0: fp8 missing scales");
-            pack_dense_to_q4_0_kernel<weights::DenseFormat::fp8, false>
-                <<<grid, 256, 0, s>>>(src.data, src.scales, src.rows, src.cols, dst);
-            break;
-        case weights::DenseFormat::q8_0:
+    const weights::FormatSpec spec = quant::dense_spec_hd(src.format);
+    if (spec.needs_scales) {
+        SEPPIA_CHECK(src.scales != nullptr, "dense::pack_dense_to_q4_0: missing scales");
+    }
+    quant::dispatch_dense_cap<weights::QuantCap::draft_q4_pack>(src.format, [&](auto fmt_tag) {
+        constexpr weights::DenseFormat k_fmt = decltype(fmt_tag)::value;
+        if constexpr (k_fmt == weights::DenseFormat::q8_0) {
             if (src.scales != nullptr) {
-                pack_dense_to_q4_0_kernel<weights::DenseFormat::q8_0, true>
+                pack_dense_to_q4_0_kernel<k_fmt, true>
                     <<<grid, 256, 0, s>>>(src.data, src.scales, src.rows, src.cols, dst);
             } else {
-                pack_dense_to_q4_0_kernel<weights::DenseFormat::q8_0, false>
+                pack_dense_to_q4_0_kernel<k_fmt, false>
                     <<<grid, 256, 0, s>>>(src.data, nullptr, src.rows, src.cols, dst);
             }
-            break;
-        default:
-            SEPPIA_CHECK(false, "dense::pack_dense_to_q4_0: unsupported source format");
-    }
+        } else {
+            pack_dense_to_q4_0_kernel<k_fmt, false>
+                <<<grid, 256, 0, s>>>(src.data, src.scales, src.rows, src.cols, dst);
+        }
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 

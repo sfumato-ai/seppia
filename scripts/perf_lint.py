@@ -153,10 +153,13 @@ NULL_STREAM_ARG_RE = re.compile(
 HOT_EVENT_SYNC_RE = re.compile(r"\bcudaEventSynchronize\s*\(")
 HOT_DOT_SYNC_RE = re.compile(r"(?<!\.)\.\s*sync(?:_nothrow|_noexcept)?\s*\(")
 PDL_WAIT_RE = re.compile(r"\bpdl_wait(?:_fenced)?\s*\(|griddepcontrol\.wait\b")
-PDL_LAUNCH_RE = re.compile(r"\b(pdl_launch|launch_pdl|pdl_cluster_launch|launch_dense)\s*\(")
+PDL_LAUNCH_RE = re.compile(
+    r"\b(pdl_launch|pdl_launch_safe|launch_pdl|pdl_cluster_launch|launch_dense)\s*\("
+)
 PDL_LAUNCH_SPECS: dict[str, tuple[int, int]] = {
     "launch_pdl": (5, 4),
     "pdl_launch": (6, 5),
+    "pdl_launch_safe": (6, 5),
     "pdl_cluster_launch": (7, 6),
     "launch_dense": (8, 6),
 }
@@ -1075,6 +1078,355 @@ def _expr_is_host_mapped(expr: str, sys_bases: set[str], host_aliases: set[str])
     if parts[0] in host_aliases:
         return True
     return any(HOST_MAPPED_NAME_RE.search(p) for p in parts)
+
+
+RAW_L2_CACHE_HINT_PTX_RE = re.compile(r"\bL2::cache_hint\b")
+L2_DISCARD_RE = re.compile(r"\bdiscard\.global\.L2\b|\bdiscard_(?:range_)?128b\s*\(")
+ACQ_REL_ATOMIC_RE = re.compile(
+    r"\batom\.(?:add\.)?acq_rel\b|\batom_add_acq_rel_gpu_u32\s*\(|\bdiscard_after_last_cta\s*\("
+)
+PDL_TRIGGER_CALL_RE = re.compile(
+    r"\b(?:pdl_trigger(?:_safe)?|pdl_launch_dependents)\s*\(\s*\)"
+)
+CROSS_CTA_BARRIER_RE = re.compile(
+    r"\b(?:this_grid\s*\(\s*\)\s*\.\s*sync|cluster_wait|dsmem_mb_wait|"
+    r"coop_grid_barrier|coop_barrier_wait|coop_wait_producers|barrier_wait|wait_producers|grid_barrier)\s*\("
+)
+SPIN_LOOP_HEAD_RE = re.compile(r"\b(?:for\s*\(\s*;\s*;\s*\)|while\s*\([^)]*\))")
+ACQUIRE_POLL_RE = re.compile(
+    r"\bld\.acquire\.(?:gpu|sys)\b|\b(?:ld_acquire_|bell_load_acquire_sys|gpu_load_acquire_u32)\w*\s*\("
+)
+HASH_INFINITE_HEAD_RE = re.compile(r"\b(?:while\s*\(\s*true\s*\)|for\s*\(\s*;\s*;\s*\))")
+STATIC_CUDA_CACHE_RE = re.compile(
+    r"\bstatic\s+(?:const\s+)?(?:int|unsigned|size_t|std::size_t|auto|[A-Z]\w*)\s+[A-Za-z_]\w*\s*=\s*"
+    r"(?:cached_occupancy_blocks\s*\(|\[[^\]]*\]\s*(?:\(\s*\)\s*)?\{)"
+)
+CUDA_OCC_API_RE = re.compile(
+    r"\bcudaOccupancyMaxActive(?:BlocksPerMultiprocessor|Clusters)\s*\(|\bcached_occupancy_blocks\s*\("
+)
+UNCLAMPED_F16_CAST_RE = re.compile(
+    r"\b(bf16x2_to_f16x2|__float2half_rn|__floats2half2_rn)\s*\("
+)
+F16_LITERAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[fF]?$")
+QUANT_INV_DIV_RE = re.compile(
+    r"\b(?:127\.0f|448\.0f|7\.0f|k_qmax|k_fp8_max|k_int8_max|qmax)\s*/\s*(amax|tok_amax|h_max|max_abs)\b"
+)
+QUANT_INV_GUARD_RE = re.compile(
+    r"\b(?:valid_quant_amax|safe_quant_scale|quant_scale_pair|k_quant_min_amax|k_min_amax)\b|1e-30f|1e-12f"
+)
+BARE_ROPE_APPROX_RE = re.compile(r"\b(__expf|__sincosf)\s*\(")
+ROPE_FUNC_NAME_RE = re.compile(r"rope|qsa|inv_freq|yarn", re.IGNORECASE)
+UNGUARDED_SOFTMAX_INV_RE = re.compile(
+    r"\b(l|lr|lv|l_tot|l_sum|l_val|l_all|l_pair(?:\s*\[[^\]]+\])?|l\s*\[[^\]]+\])\s*>\s*0\.0f\s*\?\s*"
+    r"(?:__fdividef\s*\(\s*1\.0f\s*,|1\.0f\s*/)"
+)
+SCATTERED_FORMAT_SWITCH_ALLOWED = frozenset(
+    {
+        "include/seppia/weights.h",
+        "src/kernels/common/quant_dispatch.cuh",
+    }
+)
+FORMAT_CASE_RE = re.compile(r"\bcase\s+(?:weights::)?(?:DenseFormat|ExpertFormat)::")
+DEFAULT_CONST_RET_RE = re.compile(r"\bdefault\s*:\s*return\s+(?:false|0|1|0u|1u)\s*;")
+COOP_LAUNCH_ATTR_RE = re.compile(
+    r"\bcudaLaunchAttributeCooperative\b|\bcudaLaunchCooperativeKernel\b|\b(?:try_)?launch_coop\s*\("
+)
+TRIPLE_CHEVRON_LAUNCH_RE = re.compile(r"\b([A-Za-z_]\w*)\s*(?:<[^;{}()]*>)?\s*<<<")
+
+
+def _extract_balanced_body(s: str, pos: int) -> tuple[str, int]:
+    """Extract statement or `{ ... }` block starting at or after pos."""
+    n = len(s)
+    i = pos
+    while i < n and s[i].isspace():
+        i += 1
+    if i < n and s[i] == "{":
+        end = _skip_balanced(s, i, "{", "}")
+        return s[i:end], end
+    semi = s.find(";", i)
+    end = (semi + 1) if semi >= 0 else n
+    return s[i:end], end
+
+
+def find_c4_sync_and_numerics_hazards(
+    rel: str,
+    funcs: list[CudaFunc],
+    comment_free: str,
+    masked: str,
+    raw_lines: list[str],
+    all_funcs_by_file: dict[str, list[CudaFunc]] | None = None,
+) -> list[Finding]:
+    """Enforce C4-A (sync/PDL/L2/hash/occupancy) and C4-B (numerics/quant-switch) invariants."""
+    findings: list[Finding] = []
+    is_cuda = rel.endswith((".cu", ".cuh"))
+
+    if is_cuda and rel != "src/kernels/common/l2.cuh":
+        for m in RAW_L2_CACHE_HINT_PTX_RE.finditer(comment_free):
+            ln = comment_free.count("\n", 0, m.start()) + 1
+            if is_allowed(raw_lines, ln - 1):
+                continue
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "raw-l2-cache-hint-ptx",
+                    "raw L2::cache_hint PTX outside src/kernels/common/l2.cuh; use l2::ld_*/st16/cp_async16 helpers",
+                )
+            )
+
+    if rel != "src/kernels/common/sync.cuh":
+        for m in STATIC_CUDA_CACHE_RE.finditer(masked):
+            tail_end = _skip_balanced(masked, m.end() - 1, "{", "}") if masked[m.end() - 1] == "{" else masked.find(";", m.end())
+            if tail_end < 0:
+                tail_end = min(len(masked), m.end() + 400)
+            snippet = masked[m.start() : tail_end]
+            if not CUDA_OCC_API_RE.search(snippet):
+                continue
+            ln = masked.count("\n", 0, m.start()) + 1
+            if is_allowed(raw_lines, ln - 1):
+                continue
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "single-device-static-cuda-cache",
+                    "single-device static CUDA occupancy cache breaks heterogeneous multi-GPU; "
+                    "use sync::max_active_blocks_per_sm / max_coop_grid_blocks / max_active_clusters",
+                )
+            )
+
+    if rel not in SCATTERED_FORMAT_SWITCH_ALLOWED:
+        for sw_m in re.finditer(r"\bswitch\s*\(", masked):
+            p_end = _skip_balanced(masked, sw_m.end() - 1, "(", ")")
+            sw_body, _ = _extract_balanced_body(masked, p_end)
+            if not FORMAT_CASE_RE.search(sw_body):
+                continue
+            if DEFAULT_CONST_RET_RE.search(sw_body):
+                ln = masked.count("\n", 0, sw_m.start()) + 1
+                if is_allowed(raw_lines, ln - 1):
+                    continue
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "scattered-format-switch",
+                        "scattered DenseFormat/ExpertFormat switch with default constant fallback; "
+                        "use weights::dense_spec/expert_spec/QuantCap or exhaustive quant_dispatch.cuh",
+                    )
+                )
+
+    mk_lines = masked.splitlines()
+    if rel != "src/kernels/common/numerics.cuh":
+        for idx, line in enumerate(mk_lines):
+            if not QUANT_INV_DIV_RE.search(line):
+                continue
+            if is_allowed(raw_lines, idx):
+                continue
+            lo = max(0, idx - 14)
+            hi = min(len(mk_lines), idx + 2)
+            ctx_window = "\n".join(mk_lines[lo:hi])
+            if QUANT_INV_GUARD_RE.search(ctx_window) and (
+                "valid_quant_amax" in ctx_window
+                or "safe_quant_scale" in ctx_window
+                or "quant_scale_pair" in ctx_window
+                or "isfinite" in ctx_window
+            ):
+                continue
+            findings.append(
+                Finding(
+                    rel,
+                    idx + 1,
+                    "unguarded-quant-inv-scale",
+                    "quantizer inverse scale division without valid_quant_amax / safe_quant_scale "
+                    "(subnormal/Inf amax yields NaN)",
+                )
+            )
+
+    if not is_cuda:
+        return findings
+
+    if rel != "src/kernels/common/numerics.cuh":
+        for m in UNGUARDED_SOFTMAX_INV_RE.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if is_allowed(raw_lines, ln - 1):
+                continue
+            stmt_start = max(masked.rfind(";", 0, m.start()), masked.rfind("\n", 0, m.start())) + 1
+            if "isfinite" in masked[stmt_start : m.end()]:
+                continue
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "unguarded-softmax-inv",
+                    "softmax inverse denominator lacks isfinite guard; use safe_inv_l()",
+                )
+            )
+
+    if rel not in {"src/kernels/common/numerics.cuh", "src/kernels/common/convert.cuh"}:
+        for m in UNCLAMPED_F16_CAST_RE.finditer(masked):
+            callee = m.group(1)
+            ln = masked.count("\n", 0, m.start()) + 1
+            if is_allowed(raw_lines, ln - 1):
+                continue
+            args, _ = _split_call_args(masked, m.end() - 1)
+            if callee != "bf16x2_to_f16x2" and args and all(F16_LITERAL_RE.fullmatch(a.strip()) for a in args):
+                continue
+            if callee != "bf16x2_to_f16x2" and any(
+                "clamp_f16_f32" in a or "65504" in a for a in args
+            ):
+                continue
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "unclamped-f16-store",
+                    f"unclamped {callee}() can overflow |x|>65504 to +-Inf/NaN; "
+                    "use f32_to_f16_sat / f32x2_to_f16x2_clamped / bf16x2_to_f16x2_sat",
+                )
+            )
+
+    coop_globals: set[str] = set()
+    all_dev_funcs = [
+        fn for fns in (all_funcs_by_file or {rel: funcs}).values() for fn in fns if fn.kind == "__device__"
+    ]
+    barrier_helpers = {
+        fn.name
+        for fn in all_dev_funcs
+        if fn.name in {"barrier_wait", "wait_producers", "grid_barrier", "coop_grid_barrier", "coop_barrier_wait", "coop_wait_producers"}
+    }
+    for fn in funcs:
+        body_cf = comment_free[fn.body_start : fn.body_end]
+        body_mk = masked[fn.body_start : fn.body_end]
+
+        if rel != "src/kernels/common/l2.cuh":
+            disc_m = L2_DISCARD_RE.search(body_cf)
+            if disc_m is not None:
+                prefix_cf = body_cf[: disc_m.start()]
+                if re.search(r"\batomicAdd\s*\(", prefix_cf) and not ACQ_REL_ATOMIC_RE.search(prefix_cf):
+                    ln = masked.count("\n", 0, fn.body_start + disc_m.start()) + 1
+                    if not is_allowed(raw_lines, ln - 1):
+                        findings.append(
+                            Finding(
+                                rel,
+                                ln,
+                                "global-atomic-discard-order",
+                                f"relaxed atomicAdd before L2 discard in {fn.name}(); "
+                                "use l2::discard_after_last_cta() with atom.add.acq_rel.gpu",
+                            )
+                        )
+
+        if rel != "src/kernels/common/sync.cuh":
+            for lp in SPIN_LOOP_HEAD_RE.finditer(body_mk):
+                loop_body, _ = _extract_balanced_body(body_mk, lp.end())
+                loop_cf, _ = _extract_balanced_body(body_cf, lp.end())
+                head_cf = body_cf[lp.start() : lp.end()]
+                if ACQUIRE_POLL_RE.search(head_cf + loop_cf) and "clock64" not in loop_body and "bounded_spin_wait" not in loop_body:
+                    ln = masked.count("\n", 0, fn.body_start + lp.start()) + 1
+                    if not is_allowed(raw_lines, ln - 1):
+                        findings.append(
+                            Finding(
+                                rel,
+                                ln,
+                                "unbounded-spin-wait",
+                                f"unbounded acquire spin-wait loop in {fn.name}(); "
+                                "use sync::bounded_spin_wait() with nanosleep + clock64() timeout",
+                            )
+                        )
+
+            for hp in HASH_INFINITE_HEAD_RE.finditer(body_mk):
+                hbody, _ = _extract_balanced_body(body_mk, hp.end())
+                if "atomicCAS" in hbody and "0XFFFFFFFF" in hbody.upper():
+                    ln = masked.count("\n", 0, fn.body_start + hp.start()) + 1
+                    if not is_allowed(raw_lines, ln - 1):
+                        findings.append(
+                            Finding(
+                                rel,
+                                ln,
+                                "unbounded-hash-probe",
+                                f"unbounded open-addressing hash probe in {fn.name}(); "
+                                "use sync::bounded_hash_insert() / bounded_hash_lookup()",
+                            )
+                        )
+
+        if rel not in {"src/kernels/common/numerics.cuh", "src/kernels/common/convert.cuh"}:
+            if ROPE_FUNC_NAME_RE.search(fn.name):
+                for rm in BARE_ROPE_APPROX_RE.finditer(body_mk):
+                    ln = masked.count("\n", 0, fn.body_start + rm.start()) + 1
+                    if not is_allowed(raw_lines, ln - 1):
+                        findings.append(
+                            Finding(
+                                rel,
+                                ln,
+                                "bare-rope-approx",
+                                f"bare {rm.group(1)}() in RoPE/QSA function {fn.name}(); "
+                                "use rope_base_inv_freq_f64 / rope_sincos_exact",
+                            )
+                        )
+
+        if fn.kind != "__global__":
+            continue
+
+        bar_positions = [bm.start() for bm in CROSS_CTA_BARRIER_RE.finditer(body_mk)]
+        if bar_positions or (fn.callees & barrier_helpers):
+            coop_globals.add(fn.name)
+        if bar_positions:
+            last_bar = max(bar_positions)
+            for tm in PDL_TRIGGER_CALL_RE.finditer(body_mk, 0, last_bar):
+                after = body_mk[tm.end() : last_bar]
+                # Allow early-exit CTA path (`if (done) { pdl_trigger(); return; }`).
+                if re.match(r"^\s*;\s*return\b", after):
+                    continue
+                ln = masked.count("\n", 0, fn.body_start + tm.start()) + 1
+                if not is_allowed(raw_lines, ln - 1):
+                    findings.append(
+                        Finding(
+                            rel,
+                            ln,
+                            "pdl-trigger-before-barrier",
+                            f"{tm.group(0)} before cross-CTA barrier in {fn.name}(); "
+                            "trigger PDL only after final barrier and writes",
+                        )
+                    )
+
+    if coop_globals and rel != "src/kernels/common/sync.cuh":
+        masked_lines = masked.splitlines()
+        for callee, start_ln, end_ln, args in parse_pdl_launch_calls(masked):
+            if any(is_allowed(raw_lines, ln - 1) for ln in range(start_ln, end_ln + 1)):
+                continue
+            kname = resolve_local_kernel_alias(masked_lines, start_ln, extract_kernel_name(args[0]))
+            if kname not in coop_globals:
+                continue
+            if callee == "launch_dense" and len(args) >= 6:
+                coop_arg = args[5].strip()
+                cluster_arg = args[4].strip()
+                if coop_arg not in {"false", "0"} or cluster_arg not in {"1", "0"}:
+                    continue
+            findings.append(
+                Finding(
+                    rel,
+                    start_ln,
+                    "non-coop-cross-cta-wait",
+                    f"{callee}({kname}, ...) launches cross-CTA barrier kernel without cooperative launch; "
+                    "use sync::try_launch_coop / sync::launch_coop",
+                )
+            )
+        for cm in TRIPLE_CHEVRON_LAUNCH_RE.finditer(masked):
+            kname = cm.group(1)
+            if kname not in coop_globals:
+                continue
+            ln = masked.count("\n", 0, cm.start()) + 1
+            if not is_allowed(raw_lines, ln - 1):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "non-coop-cross-cta-wait",
+                        f"{kname}<<<...>>> launches cross-CTA barrier kernel non-cooperatively; "
+                        "use sync::try_launch_coop / sync::launch_coop",
+                    )
+                )
+
+    return findings
 
 
 def find_cuda_kernel_hazards(
@@ -3086,12 +3438,23 @@ def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> 
                     rel, masked_by_file[rel], raw_lines_by_file[rel], device_ranges=dev_spans
                 )
             )
+        findings.extend(
+            find_c4_sync_and_numerics_hazards(
+                rel,
+                funcs_by_file.get(rel, []),
+                cf_by_file[rel],
+                masked_by_file[rel],
+                raw_lines_by_file[rel],
+                all_funcs_by_file=funcs_by_file,
+            )
+        )
 
         if (
             path.suffix in {".cu", ".cuh"}
             and rel
             not in {
                 "src/kernels/common/pdl.cuh",
+                "src/kernels/common/sync.cuh",
                 "src/kernels/dense/reduce.cuh",
                 "src/models/inkling2/kernels/draft/device.cuh",
             }

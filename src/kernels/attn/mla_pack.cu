@@ -184,10 +184,9 @@ pack_compressed_fp16_kernel(const __nv_bfloat16* __restrict__ src, int count, in
 
     const int tid = static_cast<int>(threadIdx.x);
     const __nv_bfloat16* xrow = src + static_cast<std::size_t>(row) * k_latent_dim;
-    const __half2 h2 = f32x2_to_f16x2_clamped(__bfloat162float(xrow[tid * 2]),
-                                              __bfloat162float(xrow[tid * 2 + 1]));
-    if (dst.primary != nullptr) reinterpret_cast<__half2*>(dst.primary)[tid] = h2;
-    if (dst.secondary != nullptr) reinterpret_cast<__half2*>(dst.secondary)[tid] = h2;
+    const uint32_t h2 = bf16x2_to_f16x2_sat(reinterpret_cast<const uint32_t*>(xrow)[tid]);
+    if (dst.primary != nullptr) reinterpret_cast<uint32_t*>(dst.primary)[tid] = h2;
+    if (dst.secondary != nullptr) reinterpret_cast<uint32_t*>(dst.secondary)[tid] = h2;
 }
 
 __device__ __forceinline__ void apply_rms_norm_256(float* row_f32, const float* norm_w,

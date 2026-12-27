@@ -331,7 +331,7 @@ decode_paged_std_kernel(DecodePaged p, int cap_rows, uint32_t zero_opaque) {
                 reinterpret_cast<const float4*>(proj_row + k_off_gate + hq * k_d) + lane);
             auto* const out_ptr =
                 static_cast<__nv_bfloat16*>(p.out) + (static_cast<int64_t>(row) * k_hq + hq) * k_d;
-            store_gated_bf16x4(o, l > 0.0f ? __fdividef(1.0f, l) : 0.0f, gl, out_ptr + 4 * lane);
+            store_gated_bf16x4(o, safe_inv_l(l), gl, out_ptr + 4 * lane);
         }
         if (d + 1 < n_rows) __syncthreads();
     }
@@ -667,7 +667,7 @@ decode_paged_lb_kernel(DecodePaged p, int cap_rows, uint32_t zero_opaque) {
                 x[2] = fmaf(a.z, f, x[2]);
                 x[3] = fmaf(a.w, f, x[3]);
             }
-            const float inv_l = l > 0.0f ? __fdividef(1.0f, l) : 0.0f;
+            const float inv_l = safe_inv_l(l);
 #pragma unroll
             for (int e = 0; e < 4; ++e) x[e] *= inv_l;
             const int hq = g * k_gqa + i;
@@ -980,7 +980,7 @@ decode_paged_seal_kernel(DecodePaged p, int cap_rows, uint32_t zero_opaque) {
                 x[2] = fmaf(a.z, f, x[2]);
                 x[3] = fmaf(a.w, f, x[3]);
             }
-            const float inv_l = l > 0.0f ? __fdividef(1.0f, l) : 0.0f;
+            const float inv_l = safe_inv_l(l);
 #pragma unroll
             for (int e = 0; e < 4; ++e) x[e] *= inv_l;
             unrotate_seal(x, lane);

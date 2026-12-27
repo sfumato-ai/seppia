@@ -340,14 +340,14 @@ void quantize_row_mxfp8(const float* src, std::size_t cols, uint8_t* dst, uint8_
         for (std::size_t c = 0; c < k_g; ++c) amax = std::max(amax, std::fabs(x[c]));
         uint8_t exp_code = 127;
         float inv = 0.0f;
-        if (amax > 0.0f) {
+        if (std::isfinite(amax) && amax >= 1e-30f) {
             const float needed = amax / k_fp8_max;
             int exp_i = 0;
             const float frac = std::frexp(needed, &exp_i);
             const int biased = (frac > 0.5f ? exp_i : (exp_i - 1)) + 127;
-            exp_code = static_cast<uint8_t>(std::clamp(biased, 0, 254));
+            exp_code = static_cast<uint8_t>(std::clamp(biased, 0, 246));
             const float sc = ue8m0_to_f32(exp_code);
-            inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+            inv = (std::isfinite(sc) && sc >= 1e-30f) ? (1.0f / sc) : 0.0f;
             row_amax = std::max(row_amax, amax);
         }
         out_ue8m0[g] = exp_code;
@@ -389,10 +389,11 @@ void quantize_row_nvfp4(const float* src, std::size_t cols, uint8_t* dst, uint8_
         const float* x = src + g * k_g;
         float amax = 0.0f;
         for (std::size_t c = 0; c < k_g; ++c) amax = std::max(amax, std::fabs(x[c]));
-        const uint8_t s8 = amax > 0.0f ? f32_to_fp8_e4m3((amax / 6.0f) * out_inv_row_scale) : 0u;
+        const bool valid_g = std::isfinite(amax) && amax >= 1e-30f;
+        const uint8_t s8 = valid_g ? f32_to_fp8_e4m3((amax / 6.0f) * out_inv_row_scale) : 0u;
         out_e4m3_scales[g] = s8;
         const float s_eff = fp8_e4m3_to_f32(s8) * out_row_scale;
-        const float inv = s_eff > 0.0f ? (1.0f / s_eff) : 0.0f;
+        const float inv = (std::isfinite(s_eff) && s_eff >= 1e-30f) ? (1.0f / s_eff) : 0.0f;
         uint8_t* d = dst + g * (k_g / 2);
         for (std::size_t c = 0; c < k_g; c += 2) {
             const uint8_t q0 = encode_e2m1(x[c] * inv);
@@ -417,13 +418,15 @@ void quantize_row_int4(const float* src, std::size_t cols, uint8_t* dst, float* 
             hi = std::max(hi, x[c]);
         }
         const float span = hi - lo;
-        const float scale = span > 0.0f ? (span / k_int4_levels) : 0.0f;
-        const uint16_t s16 = f32_to_f16(scale);
-        const uint16_t m16 = f32_to_f16(lo);
+        const float scale = (std::isfinite(span) && span >= 1e-30f) ? (span / k_int4_levels) : 0.0f;
+        const float scale_sat = std::clamp(std::isfinite(scale) ? scale : 0.0f, -65504.0f, 65504.0f);
+        const float lo_sat = std::clamp(std::isfinite(lo) ? lo : 0.0f, -65504.0f, 65504.0f);
+        const uint16_t s16 = f32_to_f16(scale_sat);
+        const uint16_t m16 = f32_to_f16(lo_sat);
         sm_out[g] = static_cast<uint32_t>(s16) | (static_cast<uint32_t>(m16) << 16);
         const float sd = f16_to_f32(s16);
         const float md = f16_to_f32(m16);
-        const float inv = sd > 0.0f ? (1.0f / sd) : 0.0f;
+        const float inv = (std::isfinite(sd) && sd >= 1e-30f) ? (1.0f / sd) : 0.0f;
         row_amax = std::max(row_amax, std::max(std::fabs(md), std::fabs(md + k_int4_levels * sd)));
         uint8_t* d = dst + g * (k_g / 2);
         for (std::size_t c = 0; c < k_g; c += 2) {

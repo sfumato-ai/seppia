@@ -317,7 +317,7 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
     for (int r = 0; r < 2; ++r) {
         l[r] += __shfl_xor_sync(0xFFFFFFFFu, l[r], 1);
         l[r] += __shfl_xor_sync(0xFFFFFFFFu, l[r], 2);
-        inv_l[r] = l[r] > 0.0f ? __fdividef(1.0f, l[r]) : 0.0f;
+        inv_l[r] = safe_inv_l(l[r]);
     }
 
     auto* const s_out_w = reinterpret_cast<float*>(s_q) + warp * 8 * HeadDim;

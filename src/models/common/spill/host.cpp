@@ -899,24 +899,7 @@ std::size_t required_expert_plane_bytes(const kernels::Expert& ex, const kernels
                spec.block_bytes;
     }
     if (plane == 1u || plane == 4u) {
-        switch (fmt) {
-            case weights::ExpertFormat::int8:
-            case weights::ExpertFormat::fp8:
-                return static_cast<std::size_t>(rows) * sizeof(float);
-            case weights::ExpertFormat::fp8_block:
-                return static_cast<std::size_t>(rows / 128) * static_cast<std::size_t>(cols / 128) *
-                       sizeof(float);
-            case weights::ExpertFormat::mxfp8:
-                return static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 32);
-            case weights::ExpertFormat::mxfp8_block32:
-                return static_cast<std::size_t>(rows / 32) * static_cast<std::size_t>(cols / 32);
-            case weights::ExpertFormat::nvfp4:
-                return static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 16);
-            case weights::ExpertFormat::exl3:
-                return static_cast<std::size_t>(cols) * sizeof(uint16_t);
-            default:
-                return 0;
-        }
+        return weights::expert_scale_plane_bytes(fmt, rows, cols);
     }
     if (plane == 2u || plane == 5u) return sizeof(float);
     if (plane == 6u || plane == 7u) {

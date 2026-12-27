@@ -970,7 +970,7 @@ __device__ __forceinline__ void prepare_residual(const float (&x)[4], const floa
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
         const float z = fminf(fmaxf(r[e] * inv_scale, -65504.0f), 65504.0f);
-        z_fp16[e] = __half2float(__float2half_rn(z));
+        z_fp16[e] = __half2float(f32_to_f16_sat(z));
     }
 }
 

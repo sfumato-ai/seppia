@@ -1,14 +1,18 @@
 #include "l0_harness.h"
 
+#include "core/l2_window.h"
 #include "kernels/attn/attn.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/attn/mla.h"
 #include "kernels/attn/sparse_indexer.h"
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
+#include "kernels/moe/spill_ring.h"
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
+#include "models/nemochonk/kernels.h"
 #include "models/qwen4/kernels.h"
+#include "seppia/weights.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -38,7 +42,7 @@ void test_rope_yarn_and_pos_stride(const GpuContext& ctx) {
     std::vector<uint16_t> h_base(static_cast<std::size_t>(k_heads) * k_head_dim);
     for (uint16_t& v : h_base) v = f32_to_bf16(static_cast<float>(rng.normal() * 0.7));
 
-    const std::int64_t positions[] = {0, 32767, 32768, 65536, 131072, 262144, 524288};
+    const std::int64_t positions[] = {0, 32767, 32768, 65536, 131072, 262144, 524288, 1048576};
     const float thetas[] = {10000.0f, 1000000.0f, 10000000.0f};
     for (float theta : thetas) {
         for (std::int64_t pos : positions) {
@@ -623,24 +627,25 @@ void test_quant_q8_exl3_scale_and_norm_bombs(const GpuContext& ctx) {
         SEPPIA_TEST_EQ(nv_got[16], nv_got[64]);
     }
     {
-        std::vector<uint8_t> q8_raw(4 * 34, 0u);
-        const uint16_t ds[4] = {0x0000u, 0x0001u, 0x7BFFu, 0x7C00u};
-        for (int b = 0; b < 4; ++b) {
+        std::vector<uint8_t> q8_raw(5 * 34, 0u);
+        const uint16_t ds[5] = {0x0000u, 0x0001u, 0x7BFFu, 0x7C00u, 0x7E00u};
+        for (int b = 0; b < 5; ++b) {
             std::memcpy(q8_raw.data() + static_cast<std::size_t>(b) * 34u, &ds[b], 2);
             std::memset(q8_raw.data() + static_cast<std::size_t>(b) * 34u + 2u, 1, 32);
         }
         DeviceArray<uint8_t> d_q8(q8_raw);
-        DeviceArray<uint16_t> d_dq(128);
+        DeviceArray<uint16_t> d_dq(160);
         weights::Dense w{};
         w.data = d_q8.get();
         w.rows = 1;
-        w.cols = 128;
+        w.cols = 160;
         w.format = weights::DenseFormat::q8_0;
         dense::dequant_rows(w, d_dq.get(), ctx.stream.get());
         ctx.sync();
         const auto q8_got = d_dq.download();
         for (uint16_t b : q8_got) SEPPIA_TEST_CHECK(std::isfinite(bf16_to_f32(b)));
         SEPPIA_TEST_EQ(bf16_to_f32(q8_got[96]), 0.0f);
+        SEPPIA_TEST_EQ(bf16_to_f32(q8_got[128]), 0.0f);
     }
 
     {
@@ -687,6 +692,192 @@ void test_quant_q8_exl3_scale_and_norm_bombs(const GpuContext& ctx) {
     std::printf("PASS stress_quant_q8_exl3_scale_and_norm_bombs\n");
 }
 
+void test_gdp_wy_outlier(const GpuContext& ctx) {
+    namespace nc = models::nemochonk::kernels_nc;
+    nc::GdpShape shape{};
+    shape.heads = 4;
+    shape.qk_dim = 128;
+    shape.v_dim = 64;
+    shape.num_updates = 3;
+    constexpr int k_toks = 16;
+
+    std::vector<uint16_t> h_qkv(static_cast<std::size_t>(k_toks) * shape.channels(),
+                                f32_to_bf16(0.25f));
+    h_qkv[0] = f32_to_bf16(1e20f);
+    h_qkv[static_cast<std::size_t>(shape.q_dim())] = f32_to_bf16(1e20f);
+    DeviceArray<uint16_t> d_qkv(h_qkv);
+    DeviceArray<uint16_t> d_a(std::vector<uint16_t>(
+        static_cast<std::size_t>(k_toks) * shape.heads, f32_to_bf16(-1.0f)));
+    DeviceArray<uint16_t> d_b(std::vector<uint16_t>(
+        static_cast<std::size_t>(k_toks) * shape.heads * shape.num_updates, f32_to_bf16(0.0f)));
+    DeviceArray<float> d_neg_exp_a(std::vector<float>(shape.heads, -1.0f));
+    DeviceArray<float> d_dt_bias(std::vector<float>(shape.heads, 0.0f));
+    const std::size_t state_elems =
+        static_cast<std::size_t>(shape.heads) * shape.qk_dim * shape.v_dim;
+    DeviceArray<float> d_state(std::vector<float>(state_elems, 0.0f));
+    DeviceArray<uint16_t> d_out(static_cast<std::size_t>(k_toks) * shape.out_dim());
+    const std::size_t scratch_bytes = nc::gdp_prefill_wy_scratch_bytes(k_toks, shape);
+    DeviceArray<uint8_t> d_scratch(std::max<std::size_t>(scratch_bytes, 256));
+
+    nc::gdp_prefill_wy(d_qkv.get(), d_a.get(), d_b.get(), d_neg_exp_a.get(), d_dt_bias.get(),
+                       d_state.get(), d_out.get(), k_toks, shape, d_scratch.get(),
+                       d_scratch.bytes(), ctx.stream.get());
+    ctx.sync();
+    for (uint16_t b : d_out.download()) SEPPIA_TEST_CHECK(std::isfinite(bf16_to_f32(b)));
+    for (float f : d_state.download()) SEPPIA_TEST_CHECK(std::isfinite(f));
+    std::printf("PASS stress_gdp_wy_outlier\n");
+}
+
+void test_c4a_sync_hash_l2_and_quant_table(const GpuContext& ctx) {
+    {
+        constexpr int k_rows = 1;
+        constexpr int k_top_k = 2;
+        constexpr int k_hidden = 64;
+        constexpr int k_experts = 4;
+        DeviceArray<int32_t> d_slot_table(std::vector<int32_t>{-1, -1, 0, 1});
+        DeviceArray<int32_t> d_ids(std::vector<int32_t>{0, 1});
+        DeviceArray<int32_t> d_remapped(k_rows * k_top_k);
+        DeviceArray<float> d_wts(std::vector<float>{0.5f, 0.5f});
+        DeviceArray<uint16_t> d_x(std::vector<uint16_t>(k_rows * k_hidden, f32_to_bf16(0.5f)));
+        DeviceArray<uint32_t> d_seq(std::vector<uint32_t>{0u});
+        DeviceArray<uint32_t> d_merge_state(std::vector<uint32_t>{0u, 0u});
+        DeviceArray<float> d_out(std::vector<float>(k_rows * k_hidden, 0.0f));
+        DeviceArray<int32_t> d_ids_host(k_rows * k_top_k);
+        DeviceArray<float> d_x_host(k_rows * k_hidden);
+        DeviceArray<float> d_out_host(std::vector<float>(k_rows * k_hidden, 0.0f));
+        moe::MoeBell h_bell{};
+        h_bell.abort = 1u;
+        DeviceArray<moe::MoeBell> d_bell(std::vector<moe::MoeBell>{h_bell});
+
+        moe::SpillRingArgs ra{};
+        ra.layer = 0;
+        ra.rows = k_rows;
+        ra.top_k = k_top_k;
+        ra.hidden = k_hidden;
+        ra.experts = k_experts;
+        ra.slot_table_dev = d_slot_table.get();
+        ra.ids_dev = d_ids.get();
+        ra.remapped_ids_dev = d_remapped.get();
+        ra.x_bf16_dev = d_x.get();
+        ra.seq_dev = d_seq.get();
+        ra.bell_dev = d_bell.get();
+        ra.ids_host_dev = d_ids_host.get();
+        ra.x_host_dev = d_x_host.get();
+        moe::launch_spill_ring(ra, ctx.stream.get());
+
+        moe::SpillMergeArgs ma{};
+        ma.rows = k_rows;
+        ma.top_k = k_top_k;
+        ma.hidden = k_hidden;
+        ma.experts = k_experts;
+        ma.slot_table_dev = d_slot_table.get();
+        ma.ids_dev = d_ids.get();
+        ma.wts_dev = d_wts.get();
+        ma.seq_dev = d_seq.get();
+        ma.merge_state_dev = d_merge_state.get();
+        ma.bell_dev = d_bell.get();
+        ma.out_host_dev = d_out_host.get();
+        ma.out_f32_dev = d_out.get();
+        moe::launch_spill_merge(ma, ctx.stream.get());
+        ctx.sync();
+        for (float f : d_out.download()) SEPPIA_TEST_CHECK(std::isfinite(f));
+    }
+
+    {
+        attn::GqaShape shape{};
+        shape.q_heads = 16;
+        shape.kv_heads = 2;
+        shape.head_dim = 256;
+        constexpr int k_toks = 4;
+        constexpr int k_kv = 32;
+        constexpr int k_top_blocks = 16;
+        DeviceArray<uint16_t> d_q(std::vector<uint16_t>(
+            static_cast<std::size_t>(k_toks) * shape.q_heads * shape.head_dim, f32_to_bf16(0.25f)));
+        DeviceArray<uint16_t> d_k(std::vector<uint16_t>(
+            static_cast<std::size_t>(k_kv) * shape.kv_heads * shape.head_dim, f32_to_bf16(0.25f)));
+        DeviceArray<uint16_t> d_v(std::vector<uint16_t>(
+            static_cast<std::size_t>(k_kv) * shape.kv_heads * shape.head_dim, f32_to_bf16(0.5f)));
+        std::vector<int32_t> h_sel(static_cast<std::size_t>(k_toks) * k_top_blocks, 0);
+        for (int t = 0; t < k_toks; ++t) {
+            for (int b = 0; b < k_top_blocks; ++b) {
+                const int idx = t * k_top_blocks + b;
+                if (b == 0) h_sel[idx] = 0x0FFFFFFF;
+                else if (b == 1) h_sel[idx] = -1;
+                else if (b == 2) h_sel[idx] = 0x7FFFFFFF;
+                else h_sel[idx] = b % 4;
+            }
+        }
+        DeviceArray<int32_t> d_sel(h_sel);
+        DeviceArray<uint16_t> d_out(static_cast<std::size_t>(k_toks) * shape.q_heads *
+                                    shape.head_dim);
+        const std::size_t scratch_bytes =
+            attn::gqa_prefill_scratch_bytes(kv::Format::bf16, k_kv, shape);
+        DeviceArray<uint8_t> d_scratch(std::max<std::size_t>(scratch_bytes, 256));
+
+        attn::GqaPrefill gp{};
+        gp.q = d_q.get();
+        gp.format = kv::Format::bf16;
+        gp.k_cache = d_k.get();
+        gp.v_cache = d_v.get();
+        gp.tokens = k_toks;
+        gp.pos0 = k_kv - k_toks;
+        gp.kv_len = k_kv;
+        gp.selected_blocks = d_sel.get();
+        gp.top_blocks = k_top_blocks;
+        gp.compress_ratio = 4;
+        gp.scale = 1.0f / std::sqrt(static_cast<float>(shape.head_dim));
+        gp.out = d_out.get();
+        gp.shape = shape;
+        gp.scratch = d_scratch.get();
+        gp.scratch_bytes = d_scratch.bytes();
+        attn::gqa_prefill(gp, ctx.stream.get());
+        ctx.sync();
+        for (uint16_t b : d_out.download()) SEPPIA_TEST_CHECK(std::isfinite(bf16_to_f32(b)));
+    }
+
+    {
+        int dev = 0;
+        CUDA_CHECK(cudaGetDevice(&dev));
+        SEPPIA_TEST_EQ(l2::Persist::refcount(dev), 0);
+        DeviceArray<uint8_t> d_state(4096);
+        {
+            l2::Persist persist;
+            l2::PersistBudget budget{};
+            budget.enabled = true;
+            budget.l2_bytes = ctx.facts.l2_bytes;
+            budget.persisting_l2_max_bytes = ctx.facts.persisting_l2_max_bytes;
+            budget.access_policy_max_window_bytes = ctx.facts.access_policy_max_window_bytes;
+            persist.configure(budget, d_state.get(), d_state.bytes(), d_state.bytes(),
+                              ctx.stream.get());
+            if (ctx.facts.persisting_l2_max_bytes > 0) {
+                SEPPIA_TEST_CHECK(persist.active());
+                SEPPIA_TEST_EQ(l2::Persist::refcount(dev), 1);
+                persist.set_suspended(true, ctx.stream.get());
+                persist.set_suspended(false, ctx.stream.get());
+            }
+            persist.reset();
+            SEPPIA_TEST_CHECK(!persist.active());
+            SEPPIA_TEST_EQ(l2::Persist::refcount(dev), 0);
+        }
+        SEPPIA_TEST_EQ(l2::Persist::refcount(dev), 0);
+    }
+
+    {
+        SEPPIA_TEST_CHECK(weights::dense_has_cap(weights::DenseFormat::q8_0,
+                                                 weights::QuantCap::draft_q4_pack));
+        SEPPIA_TEST_CHECK(weights::expert_has_cap(weights::ExpertFormat::q8_0,
+                                                  weights::QuantCap::wgemm_q8));
+        SEPPIA_TEST_CHECK(weights::expert_has_cap(weights::ExpertFormat::mxfp4,
+                                                  weights::QuantCap::block_scaled));
+        SEPPIA_TEST_CHECK(weights::expert_has_cap(weights::ExpertFormat::iq4_xs,
+                                                  weights::QuantCap::moe_s8tc));
+        SEPPIA_TEST_CHECK(weights::expert_has_cap(weights::ExpertFormat::iq3_s,
+                                                  weights::QuantCap::iq_dp4a));
+        SEPPIA_TEST_EQ(weights::expert_spec(weights::ExpertFormat::q8_0).qk, 32);
+    }
+    std::printf("PASS stress_c4a_sync_hash_l2_and_quant_table\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -695,12 +886,18 @@ int main(int argc, char** argv) {
     }
     if (!require_gpu()) return seppia::test::k_skip_code;
     GpuContext ctx;
+    auto run_all = [&] {
+        test_rope_yarn_and_pos_stride(ctx);
+        test_mla_outlier_and_inverse_yarn(ctx);
+        test_attn_prefill_all_masked_and_outlier(ctx);
+        test_gdn_decay_underflow_and_fp16_snapshot(ctx);
+        test_quant_q8_exl3_scale_and_norm_bombs(ctx);
+        test_gdp_wy_outlier(ctx);
+        test_c4a_sync_hash_l2_and_quant_table(ctx);
+    };
+    run_all();
     VramScope vram;
-    test_rope_yarn_and_pos_stride(ctx);
-    test_mla_outlier_and_inverse_yarn(ctx);
-    test_attn_prefill_all_masked_and_outlier(ctx);
-    test_gdn_decay_underflow_and_fp16_snapshot(ctx);
-    test_quant_q8_exl3_scale_and_norm_bombs(ctx);
+    run_all();
     vram.check_clean("kernels_numerical_stress");
     std::printf("[PASS] kernels_numerical_stress\n");
     return 0;

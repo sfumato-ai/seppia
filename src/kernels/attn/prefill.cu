@@ -512,13 +512,8 @@ __global__ void __launch_bounds__(k_pf_nt, 2) prefill_attn_kernel(const Prefill 
         const int t = row_idx / k_gqa;
         const int h = g * k_gqa + (row_idx % k_gqa);
         const uint16_t* prow = proj + static_cast<std::size_t>(t) * p.proj_ld;
-        float inv_lr_f = 0.0f;
-        if (lr > 0.0f && isfinite(lr) && isfinite(m[r])) {
-            const float lse = (m[r] + log2f(lr) - k_p_log2_bias) * k_ln2;
-            const float factor =
-                1.0f / (1.0f + expf(-(lse - bf16_bits_to_f32(prow[k_off_sink + h]))));
-            inv_lr_f = factor / lr;
-        }
+        const float inv_lr_f =
+            safe_sink_inv_l(m[r], lr, bf16_bits_to_f32(prow[k_off_sink + h]), k_p_log2_bias);
         auto* out = static_cast<uint16_t*>(p.out) + (static_cast<std::size_t>(t) * k_hq + h) * k_d;
 #pragma unroll
         for (int dt = 0; dt < k_d / 8; ++dt) {

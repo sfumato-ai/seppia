@@ -2,6 +2,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/exl3_device.cuh"
+#include "kernels/common/numerics.cuh"
 #include "kernels/common/topk.cuh"
 #include "kernels/dense/dense.h"
 
@@ -500,7 +501,7 @@ exl3_quant_to_split_q8_0_kernel(const void* __restrict__ src, int64_t num_blocks
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, o));
     }
     const float d_raw = amax * (1.0f / 127.0f);
-    __half dh = __float2half_rn(d_raw);
+    __half dh = f32_to_f16_sat(d_raw);
     float d = __half2float(dh);
     if (!isfinite(d)) {
         if (lane == 0 && bad_cnt != nullptr) atomicAdd(bad_cnt, 1u);

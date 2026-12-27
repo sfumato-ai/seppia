@@ -1,5 +1,7 @@
 #pragma once
 
+#include "kernels/common/sync.cuh"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -277,6 +279,113 @@ __device__ __forceinline__ uint4 ld_kv(const void* ptr, uint64_t pol) {
 }
 
 template <Evict E>
+__device__ __forceinline__ uint2 ld_kv_u2(const void* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint2 r;
+    if constexpr (k_hinted<E>) {
+        asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+                     : "=r"(r.x), "=r"(r.y)
+                     : "l"(ptr), "l"(pol)
+                     : "memory");
+    } else {
+        asm volatile("ld.global.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
+                     : "=r"(r.x), "=r"(r.y)
+                     : "l"(ptr)
+                     : "memory");
+    }
+    return r;
+#else
+    (void)pol;
+    return *static_cast<const uint2*>(ptr);
+#endif
+}
+
+template <Evict E>
+__device__ __forceinline__ uint32_t ld_kv_u32(const void* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t v;
+    if constexpr (k_hinted<E>) {
+        asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                     : "=r"(v)
+                     : "l"(ptr), "l"(pol)
+                     : "memory");
+    } else {
+        asm volatile("ld.global.L1::no_allocate.u32 %0, [%1];"
+                     : "=r"(v)
+                     : "l"(ptr)
+                     : "memory");
+    }
+    return v;
+#else
+    (void)pol;
+    return *static_cast<const uint32_t*>(ptr);
+#endif
+}
+
+template <Evict E>
+__device__ __forceinline__ float4 ld_kv_f32x4_256b(const float* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float4 r;
+    if constexpr (k_hinted<E>) {
+        asm volatile(
+            "ld.global.L1::no_allocate.L2::cache_hint.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
+            : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
+            : "l"(ptr), "l"(pol)
+            : "memory");
+    } else {
+        asm volatile("ld.global.cg.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
+                     : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
+                     : "l"(ptr)
+                     : "memory");
+    }
+    return r;
+#else
+    (void)pol;
+    return *reinterpret_cast<const float4*>(ptr);
+#endif
+}
+
+template <Evict E>
+__device__ __forceinline__ uint4 ld_nc_u4(const void* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 r;
+    if constexpr (k_hinted<E>) {
+        asm volatile("ld.global.nc.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr), "l"(pol));
+    } else {
+        return __ldg(static_cast<const uint4*>(ptr));
+    }
+    return r;
+#else
+    (void)pol;
+    return __ldg(static_cast<const uint4*>(ptr));
+#endif
+}
+
+template <Evict E>
+__device__ __forceinline__ uint4 ld_ca_u4(const void* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 r;
+    if constexpr (k_hinted<E>) {
+        asm volatile("ld.global.ca.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr), "l"(pol)
+                     : "memory");
+    } else {
+        asm volatile("ld.global.ca.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr)
+                     : "memory");
+    }
+    return r;
+#else
+    (void)pol;
+    return *static_cast<const uint4*>(ptr);
+#endif
+}
+
+template <Evict E>
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, uint64_t pol) {
     const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -464,6 +573,15 @@ __device__ __forceinline__ void discard_range_128b(const void* base, std::size_t
     (void)tid;
     (void)stride_threads;
 #endif
+}
+
+__device__ __forceinline__ void discard_after_last_cta(uint32_t* counter, uint32_t total_ctas,
+                                                       uint32_t* s_last, const void* base,
+                                                       std::size_t bytes, int tid,
+                                                       int stride_threads) {
+    if (sync::arrive_last_cta_u32(counter, total_ctas, *s_last, true)) {
+        discard_range_128b(base, bytes, tid, stride_threads);
+    }
 }
 
 __device__ __forceinline__ int32_t ld_ro_weight_i32(const int32_t* ptr) { return __ldg(ptr); }

@@ -152,16 +152,9 @@ gqa_prefill_sparse_grouped_tc_kernel(
                 const int blk = sel_row[b_ord];
                 if (blk < 0 || static_cast<uint32_t>(blk) >= 0x0FFFFFFFu) continue;
                 const uint32_t tag = static_cast<uint32_t>(blk) << 4;
-                uint32_t slot = (static_cast<uint32_t>(blk) * 2654435761u) >> 20;
-                for (int probe = 0; probe < 4096; ++probe) {
-                    const uint32_t cur = atomicCAS(&htbl[slot], 0xFFFFFFFFu, tag | bit);
-                    if (cur == 0xFFFFFFFFu) break;
-                    if ((cur & ~0xFu) == tag) {
-                        atomicOr(&htbl[slot], bit);
-                        break;
-                    }
-                    slot = (slot + 1u) & 4095u;
-                }
+                const uint32_t start = (static_cast<uint32_t>(blk) * 2654435761u) >> 20;
+                (void)sync::bounded_hash_insert(htbl, 4095u, 0xFFFFFFFFu, ~0xFu, tag, bit, start,
+                                                4096);
             }
         }
         __syncthreads();
@@ -170,14 +163,9 @@ gqa_prefill_sparse_grouped_tc_kernel(
         auto union_entry = [&](int b_ord) -> uint32_t {
             const int blk = (warp < n_q && b_ord < b_count) ? sel_row[b_ord] : -1;
             if (blk < 0 || static_cast<uint32_t>(blk) >= 0x0FFFFFFFu) return 0u;
-            uint32_t slot = (static_cast<uint32_t>(blk) * 2654435761u) >> 20;
-            for (int probe = 0; probe < 4096; ++probe) {
-                const uint32_t entry = htbl[slot];
-                if (entry == 0xFFFFFFFFu) return 0u;
-                if ((entry >> 4) == static_cast<uint32_t>(blk)) return entry;
-                slot = (slot + 1u) & 4095u;
-            }
-            return 0u;
+            const uint32_t tag = static_cast<uint32_t>(blk) << 4;
+            const uint32_t start = (static_cast<uint32_t>(blk) * 2654435761u) >> 20;
+            return sync::bounded_hash_lookup(htbl, 4095u, 0xFFFFFFFFu, ~0xFu, tag, start, 4096);
         };
         auto is_lowest_sharer = [&](uint32_t qm) { return __popc(qm) >= 2 && __ffs(qm) - 1 == warp; };
         const uint32_t only_this_query = 1u << warp;
@@ -579,7 +567,7 @@ gqa_prefill_sparse_grouped_tc_kernel(
             const int r = pair * 2 + sub;
             const int q_local = qg * 8 + r;
             if (q_local >= gqa) continue;
-            const float inv_l = l_pair[sub] > 0.0f ? __fdividef(1.0f, l_pair[sub]) : 0.0f;
+            const float inv_l = safe_inv_l(l_pair[sub]);
             const float* const pw = s_out_w + sub * k_gqa_d;
             const float4 f0 = *reinterpret_cast<const float4*>(pw + 4 * lane);
             const float4 f1 = *reinterpret_cast<const float4*>(pw + 128 + 4 * lane);
@@ -867,7 +855,7 @@ gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
             o1[3] = fmaf(aw, f1.w, o1[3]);
         }
 
-        const float inv_l = l_all > 0.0f ? __fdividef(1.0f, l_all) : 0.0f;
+        const float inv_l = safe_inv_l(l_all);
         const int hq = g * gqa + q_local;
         const uint16_t* const gate_ptr =
             gate != nullptr
@@ -1460,7 +1448,7 @@ gqa_prefill_sparse_grouped_u8_tc_kernel(
             const int r = pair * 2 + sub;
             const int q_local = qg * 8 + r;
             if (q_local >= gqa) continue;
-            const float inv_l = l_pair[sub] > 0.0f ? __fdividef(1.0f, l_pair[sub]) : 0.0f;
+            const float inv_l = safe_inv_l(l_pair[sub]);
             const float* const pw = s_out_w + sub * k_gqa_d;
             const float4 f0 = *reinterpret_cast<const float4*>(pw + 4 * lane);
             const float4 f1 = *reinterpret_cast<const float4*>(pw + 128 + 4 * lane);

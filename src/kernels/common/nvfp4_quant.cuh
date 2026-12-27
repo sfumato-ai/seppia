@@ -5,6 +5,7 @@
 #include "kernels/common/arch.cuh"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
+#include "kernels/common/numerics.cuh"
 #include "kernels/common/pdl.cuh"
 
 #include <cuda_bf16.h>
@@ -75,13 +76,7 @@ __device__ __forceinline__ void bf16x2_from_e2m1x4(uint32_t w, uint32_t (&b)[4])
 
 __device__ __forceinline__ void e4m3x2_to_bf16x2_splat(uint16_t s, __nv_bfloat162& lo,
                                                        __nv_bfloat162& hi) {
-    const uint32_t m = static_cast<uint32_t>(s) & 0x7F7Fu;
-    const uint32_t b0 = ((m & 0x7Fu) == 0x7Fu) ? 0u : (m & 0x7Fu);
-    const uint32_t b1 = (((m >> 8) & 0x7Fu) == 0x7Fu) ? 0u : ((m >> 8) & 0x7Fu);
-    const uint32_t sb = fp8x::e4m3x2_to_bf16x2(b0 | (b1 << 8));
-    const __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162*>(&sb);
-    lo = __low2bfloat162(v);
-    hi = __high2bfloat162(v);
+    ue4m3x2_to_bf16x2_splat_safe(s, lo, hi);
 }
 
 #if SEPPIA_HAS_SM120_FAMILY

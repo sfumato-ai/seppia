@@ -253,15 +253,13 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
                     const float av0 = bf16_bits_to_f32(__ldg(
                         reinterpret_cast<const uint16_t*>(vc_base + hb0_b * k_vb + Tag::k_bv * 256) +
                         k_sm));
-                    sm.s_p[0][qh][k_sm] = __half_as_ushort(
-                        __float2half_rn(fminf(fmaxf(p * av0, -65504.0f), 65504.0f)));
+                    sm.s_p[0][qh][k_sm] = __half_as_ushort(f32_to_f16_sat(p * av0));
                     if constexpr (HeadDim == 256) {
                         const float av1 = bf16_bits_to_f32(__ldg(
                             reinterpret_cast<const uint16_t*>(
                                 vc_base + (hb0_b + 1) * k_vb + Tag::k_bv * 256) +
                             k_sm));
-                        sm.s_p[1][qh][k_sm] = __half_as_ushort(
-                            __float2half_rn(fminf(fmaxf(p * av1, -65504.0f), 65504.0f)));
+                        sm.s_p[1][qh][k_sm] = __half_as_ushort(f32_to_f16_sat(p * av1));
                     }
                     if (k_sm == 0) {
                         sm.s_alpha[qh] = alpha;
@@ -370,7 +368,7 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
             }
             my_m = m_new;
             my_l = fmaf(my_l, alpha, l_add);
-            sm.s_p[0][qh][k_sm] = __half_as_ushort(__float2half_rn(p));
+            sm.s_p[0][qh][k_sm] = __half_as_ushort(f32_to_f16_sat(p));
             if (k_sm == 0) sm.s_alpha[qh] = alpha;
         }
         __syncthreads();
@@ -432,7 +430,7 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
                 o1[3] = f1.w;
             }
             const float lv = sm.s_l[r];
-            const float inv_l = lv > 0.0f ? __fdividef(1.0f, lv) : 0.0f;
+            const float inv_l = safe_inv_l(lv);
             const uint16_t* const gate_ptr =
                 gate != nullptr ? (gate + static_cast<std::size_t>(mi) * gate_row_stride +
                                    static_cast<std::size_t>(hq) * gate_head_stride)

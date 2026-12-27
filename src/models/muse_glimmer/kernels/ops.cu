@@ -4,6 +4,7 @@
 #include "core/cuda_check.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/mma.cuh"
+#include "kernels/common/numerics.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -580,12 +581,14 @@ vit_rope_2d_axial_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __re
 
     const bool is_h = (idx >= quarter);
     const int pair = is_h ? (idx - quarter) : idx;
-    const float pos = static_cast<float>(is_h ? (r + 1) : (c + 1));
-    const float inv_freq = expf(-log_theta * (static_cast<float>(2 * pair) / static_cast<float>(half)));
-    const float angle = pos * inv_freq;
+    const double pos = static_cast<double>(is_h ? (r + 1) : (c + 1));
+    constexpr double k_inv_ln2 = 1.442695040888963407359924681001892137;
+    const double neg_2_log2_theta_over_d =
+        -2.0 * (static_cast<double>(log_theta) * k_inv_ln2) / static_cast<double>(half);
+    const double inv_freq = kernels::rope_base_inv_freq_f64(pair, neg_2_log2_theta_over_d);
     float sv = 0.0f;
     float cv = 0.0f;
-    kernels::sincos_cody_waite(angle, sv, cv);
+    kernels::rope_sincos_exact(pos * inv_freq, sv, cv);
 
     const int i0 = interleaved_rope ? (2 * idx) : idx;
     const int i1 = interleaved_rope ? (2 * idx + 1) : (idx + half);

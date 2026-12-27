@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "core/perf.h"
 
 #include <cuda_runtime.h>
 
@@ -214,3 +215,97 @@ class L2PersistSuspendGuard {
 };
 
 }  // namespace seppia::cuda
+
+namespace seppia::l2 {
+
+struct PersistBudget {
+    bool enabled = false;
+    std::size_t l2_bytes = 0;
+    std::size_t persisting_l2_max_bytes = 0;
+    std::size_t access_policy_max_window_bytes = 0;
+};
+
+class Persist {
+  public:
+    Persist() noexcept = default;
+    ~Persist() noexcept { reset(); }
+
+    Persist(const Persist&) = delete;
+    Persist& operator=(const Persist&) = delete;
+    Persist(Persist&&) noexcept = default;
+    Persist& operator=(Persist&&) noexcept = default;
+
+    void configure(const PersistBudget& budget, void* base_ptr, std::size_t rec_bytes,
+                   std::size_t total_state_bytes, Stream primary, Stream aux = nullptr) {
+        reset();
+        if (budget.enabled && base_ptr != nullptr && rec_bytes > 0 &&
+            budget.persisting_l2_max_bytes > 0 && total_state_bytes * 10u <= budget.l2_bytes * 9u) {
+            const std::size_t max_win = budget.access_policy_max_window_bytes > 0
+                                            ? budget.access_policy_max_window_bytes
+                                            : rec_bytes;
+            const std::size_t win_bytes = std::min(rec_bytes, max_win);
+            const std::size_t part_bytes = std::min(win_bytes, budget.persisting_l2_max_bytes);
+            if (part_bytes > 0 && win_bytes > 0) {
+                partition_ = cuda::L2PersistPartition(part_bytes);
+                const float hit_ratio =
+                    std::min(1.0f, static_cast<float>(part_bytes) / static_cast<float>(win_bytes));
+                const cuda::L2WindowSpec spec{
+                    .base_ptr = base_ptr,
+                    .num_bytes = win_bytes,
+                    .hit_ratio = hit_ratio,
+                    .hit_prop = cudaAccessPropertyPersisting,
+                    .miss_prop = cudaAccessPropertyStreaming,
+                };
+                if (cuda::apply_l2_access_window(primary, spec)) {
+                    if (aux != nullptr) (void)cuda::apply_l2_access_window(aux, spec);
+                    spec_ = spec;
+                    window_bytes_ = win_bytes;
+                    suspended_ = false;
+                    perf::state().l2_persist.hit(true);
+                } else {
+                    partition_.reset();
+                    perf::state().l2_persist.hit(false, "apply_failed", true);
+                }
+            }
+        } else if (!budget.enabled) {
+            perf::state().l2_persist.hit(false, "disabled by profile", false);
+        } else if (total_state_bytes * 10u > budget.l2_bytes * 9u) {
+            perf::state().l2_persist.hit(false, "state exceeds L2", false);
+        } else {
+            perf::state().l2_persist.hit(false, "unavailable", false);
+        }
+    }
+
+    void set_suspended(bool suspend, Stream primary, Stream aux = nullptr) noexcept {
+        if (window_bytes_ == 0 || suspended_ == suspend) return;
+        if (suspend) {
+            cuda::clear_l2_access_window(primary);
+            if (aux != nullptr) cuda::clear_l2_access_window(aux);
+        } else {
+            (void)cuda::apply_l2_access_window(primary, spec_);
+            if (aux != nullptr) (void)cuda::apply_l2_access_window(aux, spec_);
+        }
+        suspended_ = suspend;
+    }
+
+    void reset() noexcept {
+        partition_.reset();
+        spec_ = {};
+        window_bytes_ = 0;
+        suspended_ = false;
+    }
+
+    [[nodiscard]] bool active() const noexcept { return partition_.active(); }
+    [[nodiscard]] std::size_t window_bytes() const noexcept { return window_bytes_; }
+    [[nodiscard]] static int refcount(int device) noexcept {
+        return cuda::L2PersistPartition::refcount(device);
+    }
+
+  private:
+    cuda::L2PersistPartition partition_;
+    cuda::L2WindowSpec spec_{};
+    std::size_t window_bytes_ = 0;
+    bool suspended_ = false;
+};
+
+}  // namespace seppia::l2

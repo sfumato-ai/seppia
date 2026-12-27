@@ -675,15 +675,7 @@ kv::Format resolve_mtp_kv_format(kv::Format trunk_fmt, bool has_fp8) noexcept {
 bool can_pack_draft_q4_0(const weights::Dense& src) noexcept {
     if (src.data == nullptr || src.rows <= 0 || src.cols <= 0 || (src.cols % 32) != 0) return false;
     if (src.layout != weights::DenseLayout::row_major || src.row_map != nullptr) return false;
-    switch (src.format) {
-        case weights::DenseFormat::bf16:
-        case weights::DenseFormat::mxfp8:
-        case weights::DenseFormat::fp8:
-        case weights::DenseFormat::q8_0:
-            return true;
-        default:
-            return false;
-    }
+    return weights::dense_has_cap(src.format, weights::QuantCap::draft_q4_pack);
 }
 
 

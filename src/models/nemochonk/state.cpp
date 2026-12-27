@@ -325,41 +325,15 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         const std::size_t per_slot_gdp_bytes =
             rec_slot_bytes + static_cast<std::size_t>(st.num_gdp) *
                                  static_cast<std::size_t>(st.gdp_conv_slot_stride) * sizeof(float);
-        if (cfg_.profile.precision.paths.l2_persist == gpu::L2PersistMode::active_state &&
-            st.gdp_rec_slot0_base != nullptr && st.gdp_rec_slot0_bytes > 0 &&
-            cfg_.facts.persisting_l2_max_bytes > 0 &&
-            per_slot_gdp_bytes * 10u <= cfg_.facts.l2_bytes * 9u) {
-            const std::size_t max_win = cfg_.facts.access_policy_max_window_bytes > 0
-                                            ? cfg_.facts.access_policy_max_window_bytes
-                                            : st.gdp_rec_slot0_bytes;
-            const std::size_t win_bytes = std::min(st.gdp_rec_slot0_bytes, max_win);
-            const std::size_t part_bytes =
-                std::min(win_bytes, cfg_.facts.persisting_l2_max_bytes);
-            if (part_bytes > 0 && win_bytes > 0) {
-                st.l2_persist = cuda::L2PersistPartition(part_bytes);
-                const float hit_ratio =
-                    std::min(1.0f, static_cast<float>(part_bytes) / static_cast<float>(win_bytes));
-                const cuda::L2WindowSpec spec{
-                    .base_ptr = st.gdp_rec_slot0_base,
-                    .num_bytes = win_bytes,
-                    .hit_ratio = hit_ratio,
-                    .hit_prop = cudaAccessPropertyPersisting,
-                    .miss_prop = cudaAccessPropertyStreaming,
-                };
-                if (cuda::apply_l2_access_window(stream_.get(), spec)) {
-                    perf::state().l2_persist.hit(true);
-                } else {
-                    st.l2_persist.reset();
-                    perf::state().l2_persist.hit(false, "apply_failed", true);
-                }
-            }
-        } else if (cfg_.profile.precision.paths.l2_persist != gpu::L2PersistMode::active_state) {
-            perf::state().l2_persist.hit(false, "disabled by profile", false);
-        } else if (per_slot_gdp_bytes * 10u > cfg_.facts.l2_bytes * 9u) {
-            perf::state().l2_persist.hit(false, "state exceeds L2", false);
-        } else {
-            perf::state().l2_persist.hit(false, "unavailable", false);
-        }
+        st.l2_persist.configure(
+            l2::PersistBudget{
+                .enabled =
+                    cfg_.profile.precision.paths.l2_persist == gpu::L2PersistMode::active_state,
+                .l2_bytes = cfg_.facts.l2_bytes,
+                .persisting_l2_max_bytes = cfg_.facts.persisting_l2_max_bytes,
+                .access_policy_max_window_bytes = cfg_.facts.access_policy_max_window_bytes,
+            },
+            st.gdp_rec_slot0_base, st.gdp_rec_slot0_bytes, per_slot_gdp_bytes, stream_.get());
 
         st.gdp_stash_max_rows = k_max_step_rows;
         const int ch = gdp_channels(model_.gdn_k_heads, model_.gdn_head_dim, arch.gdp_v_head_dim,

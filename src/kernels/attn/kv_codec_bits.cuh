@@ -16,7 +16,7 @@ inline constexpr int k_lb_blk = 16;
 namespace kvf {
 
 __device__ __forceinline__ uint16_t f2h(float f) {
-    return __half_as_ushort(__float2half_rn(f));
+    return __half_as_ushort(f32_to_f16_sat(f));
 }
 
 __device__ __forceinline__ float h2f(uint16_t h) {
@@ -242,24 +242,7 @@ __device__ __forceinline__ uint4 ld_blk16(const char* p, uint64_t pol) {
 template <bool Global, l2::Evict E = l2::Evict::first>
 __device__ __forceinline__ uint2 ld_blk8(const char* p, uint64_t pol) {
     if constexpr (Global) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        uint2 v;
-        if constexpr (l2::k_hinted<E>) {
-            asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;"
-                         : "=r"(v.x), "=r"(v.y)
-                         : "l"(p), "l"(pol)
-                         : "memory");
-        } else {
-            asm volatile("ld.global.L1::no_allocate.v2.u32 {%0, %1}, [%2];"
-                         : "=r"(v.x), "=r"(v.y)
-                         : "l"(p)
-                         : "memory");
-        }
-        return v;
-#else
-        (void)pol;
-        return *reinterpret_cast<const uint2*>(p);
-#endif
+        return l2::ld_kv_u2<E>(p, pol);
     } else {
         (void)pol;
         return *reinterpret_cast<const uint2*>(p);
@@ -269,24 +252,7 @@ __device__ __forceinline__ uint2 ld_blk8(const char* p, uint64_t pol) {
 template <bool Global, l2::Evict E = l2::Evict::first>
 __device__ __forceinline__ uint32_t ld_blk4(const char* p, uint64_t pol) {
     if constexpr (Global) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        uint32_t v;
-        if constexpr (l2::k_hinted<E>) {
-            asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
-                         : "=r"(v)
-                         : "l"(p), "l"(pol)
-                         : "memory");
-        } else {
-            asm volatile("ld.global.L1::no_allocate.u32 %0, [%1];"
-                         : "=r"(v)
-                         : "l"(p)
-                         : "memory");
-        }
-        return v;
-#else
-        (void)pol;
-        return *reinterpret_cast<const uint32_t*>(p);
-#endif
+        return l2::ld_kv_u32<E>(p, pol);
     } else {
         (void)pol;
         return *reinterpret_cast<const uint32_t*>(p);

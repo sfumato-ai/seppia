@@ -1985,6 +1985,148 @@ def test_c2b_capacity_os_mem_rules() -> None:
         assert any(f.rule == "conservation-slack-ban" for f in findings), findings
 
 
+def test_c4a_sync_pdl_l2_rules() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_c4a_") as td:
+        root = Path(td)
+        write_case(
+            root,
+            "src/kernels/dense/bad_c4a.cu",
+            "\n".join(
+                [
+                    "__global__ void bad_coop_k(uint32_t* cnt) {",
+                    "  pdl_wait();",
+                    "  pdl_launch_dependents();",
+                    "  barrier_wait(cnt, 4u);",
+                    "}",
+                    "__global__ void bad_spin_k(const uint32_t* p, uint32_t* htbl, uint32_t* cnt, void* buf) {",
+                    "  while (ld_acquire_u32(p) == 0u) {}",
+                    "  while (true) {",
+                    "    uint32_t cur = atomicCAS(&htbl[0], 0xFFFFFFFFu, 1u);",
+                    "    if (cur == 0xFFFFFFFFu) break;",
+                    "  }",
+                    "  atomicAdd(cnt, 1u);",
+                    "  discard_range_128b(buf, 256, 0, 1);",
+                    '  asm volatile("ld.global.nc.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;");',
+                    "}",
+                    "void bad_launch(cudaStream_t s, uint32_t* cnt) {",
+                    "  static const int occ = cached_occupancy_blocks(bad_coop_k, 0, 256);",
+                    "  (void)occ;",
+                    "  launch_dense(bad_coop_k, dim3(4), 256, 0, 1, false, true, s, cnt);",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "src/kernels/dense/good_c4a.cu",
+            "\n".join(
+                [
+                    "__global__ void good_coop_k(sync::CoopGrid coop, uint32_t* cnt) {",
+                    "  pdl_wait();",
+                    "  sync::coop_barrier_wait(coop, cnt, 4u);",
+                    "  sync::pdl_trigger_safe();",
+                    "}",
+                    "__global__ void good_spin_k(const uint32_t* p, uint32_t* htbl, uint32_t* cnt, void* buf) {",
+                    "  sync::bounded_spin_wait([&] { return sync::ld_acquire_gpu_u32(p) != 0u; });",
+                    "  sync::bounded_hash_insert(htbl, 63u, 0xFFFFFFFFu, ~0xFu, 16u, 1u, 0u, 64);",
+                    "  uint32_t s_last = 0u;",
+                    "  l2::discard_after_last_cta(cnt, 4u, &s_last, buf, 256, 0, 1);",
+                    "}",
+                    "void good_launch(cudaStream_t s, uint32_t* cnt) {",
+                    "  const int occ = sync::max_active_blocks_per_sm(reinterpret_cast<const void*>(good_coop_k), 256, 0);",
+                    "  (void)occ;",
+                    "  sync::try_launch_coop(good_coop_k, dim3(4), dim3(256), 0, s, true, cnt);",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        findings, _ = perf_lint.scan_tree(root, check_stale_allowlists=False)
+        bad_rules = {f.rule for f in findings if f.file == "src/kernels/dense/bad_c4a.cu"}
+        good_rules = {f.rule for f in findings if f.file == "src/kernels/dense/good_c4a.cu"}
+        for expected in (
+            "pdl-trigger-before-barrier",
+            "non-coop-cross-cta-wait",
+            "unbounded-spin-wait",
+            "unbounded-hash-probe",
+            "global-atomic-discard-order",
+            "raw-l2-cache-hint-ptx",
+            "single-device-static-cuda-cache",
+        ):
+            assert expected in bad_rules, f"missing {expected} in {bad_rules}"
+        assert not good_rules, f"good_c4a.cu must pass cleanly, got {good_rules}"
+
+
+def test_c4b_numerics_quant_switch_rules() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_c4b_") as td:
+        root = Path(td)
+        write_case(
+            root,
+            "src/kernels/attn/bad_c4b.cu",
+            "\n".join(
+                [
+                    "__device__ void bad_rope_fn(int pair, float pos) {",
+                    "  const float freq = __expf(float(pair) * -0.1f);",
+                    "  float s, c; __sincosf(pos * freq, &s, &c);",
+                    "  (void)(s + c);",
+                    "}",
+                    "__device__ void bad_num_fn(float x, float amax, float l_tot, uint32_t w, __half* dst) {",
+                    "  *dst = __float2half_rn(x);",
+                    "  uint32_t h2 = bf16x2_to_f16x2(w);",
+                    "  const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;",
+                    "  const float inv_l = l_tot > 0.0f ? __fdividef(1.0f, l_tot) : 0.0f;",
+                    "  (void)(h2 + inv_d + inv_l);",
+                    "}",
+                    "int bad_fmt_switch(weights::DenseFormat f) {",
+                    "  switch (f) {",
+                    "    case weights::DenseFormat::q4_0: return 32;",
+                    "    default: return 0;",
+                    "  }",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "src/kernels/attn/good_c4b.cu",
+            "\n".join(
+                [
+                    "__device__ void good_rope_fn(int pair, double pos) {",
+                    "  const double freq = rope_base_inv_freq_f64(pair, -0.1);",
+                    "  float s, c; rope_sincos_exact(pos * freq, s, c);",
+                    "  (void)(s + c);",
+                    "}",
+                    "__device__ void good_num_fn(float x, float amax, float l_tot, uint32_t w, __half* dst) {",
+                    "  *dst = f32_to_f16_sat(x);",
+                    "  uint32_t h2 = bf16x2_to_f16x2_sat(w);",
+                    "  float d = 0.0f, inv_d = 0.0f;",
+                    "  (void)safe_quant_scale<127>(amax, d, inv_d);",
+                    "  const float inv_l = safe_inv_l(l_tot);",
+                    "  (void)(h2 + inv_d + inv_l);",
+                    "}",
+                    "int good_fmt_query(weights::DenseFormat f) {",
+                    "  return weights::dense_spec(f).qk;",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        findings, _ = perf_lint.scan_tree(root, check_stale_allowlists=False)
+        bad_rules = {f.rule for f in findings if f.file == "src/kernels/attn/bad_c4b.cu"}
+        good_rules = {f.rule for f in findings if f.file == "src/kernels/attn/good_c4b.cu"}
+        for expected in (
+            "bare-rope-approx",
+            "unclamped-f16-store",
+            "unguarded-quant-inv-scale",
+            "unguarded-softmax-inv",
+            "scattered-format-switch",
+        ):
+            assert expected in bad_rules, f"missing {expected} in {bad_rules}"
+        assert not good_rules, f"good_c4b.cu must pass cleanly, got {good_rules}"
+
+
 def test_live_repo_clean() -> None:
     findings, counts = perf_lint.scan_tree(perf_lint.ROOT)
     assert not findings, f"live repo has perf_lint findings: {findings}"
@@ -2032,8 +2174,10 @@ def main() -> int:
     test_serve_env_leak()
     test_c2a_device_dma_doorbell_rules()
     test_c2b_capacity_os_mem_rules()
+    test_c4a_sync_pdl_l2_rules()
+    test_c4b_numerics_quant_switch_rules()
     test_live_repo_clean()
-    print("PASS test_perf_lint (39/39)")
+    print("PASS test_perf_lint (41/41)")
     return 0
 
 

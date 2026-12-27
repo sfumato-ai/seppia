@@ -3229,20 +3229,9 @@ uint8_t Qwen4Runtime::current_step_flags(bool paged, bool sparse_qsa,
 }
 
 void Qwen4Runtime::set_l2_window_suspended(bool suspend) noexcept {
-    if (!state_ || state_->l2_persist_window_bytes == 0 ||
-        state_->l2_window_suspended == suspend) {
-        return;
-    }
-    if (suspend) {
-        cuda::clear_l2_access_window(stream_.get());
-        if (state_->aux_stream) cuda::clear_l2_access_window(state_->aux_stream.get());
-    } else {
-        (void)cuda::apply_l2_access_window(stream_.get(), state_->l2_persist_spec);
-        if (state_->aux_stream) {
-            (void)cuda::apply_l2_access_window(state_->aux_stream.get(), state_->l2_persist_spec);
-        }
-    }
-    state_->l2_window_suspended = suspend;
+    if (!state_) return;
+    state_->l2_persist.set_suspended(suspend, stream_.get(),
+                                     state_->aux_stream ? state_->aux_stream.get() : nullptr);
 }
 
 void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,

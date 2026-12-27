@@ -20,6 +20,7 @@ namespace detail {
 
 using seppia::kernels::bf16_bits_to_f32;
 using seppia::kernels::f32_to_bf16_bits;
+using seppia::kernels::f32_to_f16_sat;
 using seppia::kernels::round_bf16;
 using seppia::kernels::warp_reduce_max;
 using seppia::kernels::warp_reduce_sum;
@@ -223,7 +224,7 @@ __device__ __forceinline__ void kv_store_one_head_token(
     const int tok_bytes = bits == 4 ? (head_dim / 2 + 2) : (head_dim / 4 + 2);
     uint8_t* dst = blk + static_cast<std::size_t>(in_p) * tok_bytes;
     if (lane == 0) {
-        const __half h = __float2half_rn(scale);
+        const __half h = f32_to_f16_sat(scale);
         *reinterpret_cast<uint16_t*>(dst) = __half_as_ushort(h);
     }
     uint8_t* pay = dst + 2;

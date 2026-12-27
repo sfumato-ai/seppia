@@ -2,6 +2,7 @@
 
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/attn/seal_codec.cuh"
+#include "kernels/common/numerics.cuh"
 #include "kernels/common/pdl.cuh"
 
 #include <cuda_bf16.h>
@@ -249,7 +250,7 @@ __device__ __forceinline__ void gqa_tc_stage_bf16_q_row_as_f16(uint16_t* dst, in
 
 __device__ __forceinline__ uint16_t gqa_i8_scale_bits(float amax) {
     const float raw = (amax > 0.0f) ? fminf(amax * (1.0f / 127.0f), 65504.0f) : 0.0f;
-    return __half_as_ushort(__float2half_rn(raw));
+    return __half_as_ushort(f32_to_f16_sat(raw));
 }
 
 __device__ __forceinline__ float gqa_i8_inv_scale(uint16_t scale_bits) {

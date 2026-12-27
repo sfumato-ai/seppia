@@ -40,8 +40,9 @@ inline YarnCoeff make_yarn_coeff(const RopeSpec& p) noexcept {
     YarnCoeff out{};
     out.neg_2_log2_theta_over_d = -2.0 * log2_theta / static_cast<double>(rotary_dim);
     out.inv_scale = p.scale > 0.0f ? (1.0 / static_cast<double>(p.scale)) : 1.0;
-    out.attn_scale = p.yarn_attn_scale;
-    out.inv_attn_scale = (p.yarn_attn_scale > 0.0f) ? (1.0f / p.yarn_attn_scale) : 1.0f;
+    out.attn_scale =
+        (p.yarn_attn_scale > 0.0f) ? p.yarn_attn_scale : yarn_effective_mscale(1.0f, p.scale);
+    out.inv_attn_scale = (out.attn_scale > 0.0f) ? (1.0f / out.attn_scale) : 1.0f;
     if (p.orig_max_pos > 0 && p.scale > 1.0f) {
         constexpr double k_two_pi = 6.283185307179586476925286766559;
         auto corr_dim = [&](double n_rot) {
@@ -60,13 +61,8 @@ inline YarnCoeff make_yarn_coeff(const RopeSpec& p) noexcept {
 }
 
 __device__ __forceinline__ double pair_inv_freq(int pair, const YarnCoeff& yc) {
-    const double base = rope_base_inv_freq_f64(pair, yc.neg_2_log2_theta_over_d);
-    if (yc.yarn_inv_span > 0.0) {
-        const double ramp =
-            1.0 - fmin(fmax((static_cast<double>(pair) - yc.yarn_low) * yc.yarn_inv_span, 0.0), 1.0);
-        return base * fma(ramp, 1.0 - yc.inv_scale, yc.inv_scale);
-    }
-    return base * yc.inv_scale;
+    return yarn_inv_freq_f64(pair, yc.neg_2_log2_theta_over_d, yc.inv_scale, yc.yarn_low,
+                             yc.yarn_inv_span);
 }
 
 __device__ __forceinline__ uint8_t f32_to_fp8_e4m3_finite(float v) {

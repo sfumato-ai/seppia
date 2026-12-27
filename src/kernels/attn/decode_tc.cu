@@ -1,4 +1,5 @@
 #include "kernels/attn/common.cuh"
+#include "kernels/common/sync.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -465,9 +466,9 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
                 const int key = km * 16 + gid + (v >> 1) * 8;
                 const int row = r0 + (v & 1);
                 const float pf = ex2_approx_ftz(sv[v] - ((v & 1) ? mx1 : mx0));
-                const __half h = __float2half_rn(pf);
+                const __half h = f32_to_f16_sat(pf);
                 ps[row * k_pstride + key] = h;
-                ps[(k_nrp + row) * k_pstride + key] = __float2half_rn(pf - __half2float(h));
+                ps[(k_nrp + row) * k_pstride + key] = f32_to_f16_sat(pf - __half2float(h));
                 ((v & 1) ? s1 : s0) += pf;
             }
 #pragma unroll
@@ -688,8 +689,8 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
         asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
         if (!Full && owner && tid == k_nt - 1) commit_ring_kpos();
         cluster_reduce_decode<k_rows>(p.part, sm + L::k_sink, sm + L::k_gate, p.out, g, rank, cs, tid);
-        if (owner) owner_writes(true);
         pdl_launch_dependents();
+        if (owner) owner_writes(true);
         return;
     }
 #endif
@@ -716,6 +717,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
     };
     __shared__ uint32_t s_last;
     if (!split_barrier_last(p.counters + 1 + g, cs, tid, s_last)) {
+        pdl_launch_dependents();
         if (owner) finish_owner_direct();
         return;
     }
@@ -773,7 +775,8 @@ void launch_tc_impl(TcParams& p, const gpu::Facts& facts, bool use_cluster, bool
     auto fn = decode_tc_kernel<M, Full, F8, Scs, Evict, Tree>;
     constexpr std::size_t k_smem = TcSmem<M, F8>::k_bytes;
     set_dynamic_smem_once(fn, k_smem);
-    static const int per_sm_cached = cached_occupancy_blocks(fn, k_smem, k_nt);
+    const int per_sm_cached =
+        std::max(1, sync::max_active_blocks_per_sm(reinterpret_cast<const void*>(fn), k_nt, k_smem));
     if (use_cluster) set_non_portable_cluster_once(fn);
     if constexpr (Full) {
         p.cs = use_cluster ? k_cs

@@ -85,15 +85,14 @@ __device__ __forceinline__ void load_kv_tile_prefill_256(
             } else {
                 dequant_compressed_fp4_elem2(src, d2, v0, v1);
             }
-            const float c0 = clamp_f16_f32(v0);
-            const float c1 = clamp_f16_f32(v1);
-            const __half h0 = __float2half_rn(c0);
-            const __half h1 = __float2half_rn(c1);
-            reinterpret_cast<__half2*>(dst_hi)[d2] = __halves2half2(h0, h1);
             if constexpr (Split) {
-                const __half l0 = f32_to_f16_clamped((c0 - __half2float(h0)) * 2048.0f);
-                const __half l1 = f32_to_f16_clamped((c1 - __half2float(h1)) * 2048.0f);
+                __half h0, l0, h1, l1;
+                split_f16_sat(v0, h0, l0);
+                split_f16_sat(v1, h1, l1);
+                reinterpret_cast<__half2*>(dst_hi)[d2] = __halves2half2(h0, h1);
                 reinterpret_cast<__half2*>(dst_lo)[d2] = __halves2half2(l0, l1);
+            } else {
+                reinterpret_cast<__half2*>(dst_hi)[d2] = f32x2_to_f16x2_clamped(v0, v1);
             }
         }
     }
@@ -187,7 +186,7 @@ __device__ __forceinline__ void run_prefill_tile_mma(int n_valid, float softmax_
         tile_l += __shfl_xor_sync(hmask, tile_l, 2);
         tile_l += __shfl_xor_sync(hmask, tile_l, 1);
 
-        p_tile[q * k_tile_kv + j] = __float2half_rn(p);
+        p_tile[q * k_tile_kv + j] = f32_to_f16_sat(p);
         if (j == 0) {
             m_row[q] = m_new;
             l_row[q] = l_row[q] * alpha + tile_l;
@@ -307,15 +306,16 @@ dual_branch_prefill_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale) {
             const __nv_bfloat16* qr =
                 q_all + (static_cast<std::size_t>(t0 + lq) * args.q_heads + h) * k_latent_dim;
             for (int d2 = lane; d2 < k_latent_dim / 2; d2 += 32) {
-                const float v0 = clamp_f16_f32(__bfloat162float(qr[d2 * 2]));
-                const float v1 = clamp_f16_f32(__bfloat162float(qr[d2 * 2 + 1]));
-                const __half h0v = __float2half_rn(v0);
-                const __half h1v = __float2half_rn(v1);
-                reinterpret_cast<__half2*>(qh_dst)[d2] = __halves2half2(h0v, h1v);
+                const float v0 = __bfloat162float(qr[d2 * 2]);
+                const float v1 = __bfloat162float(qr[d2 * 2 + 1]);
                 if constexpr (Split) {
-                    const __half l0v = f32_to_f16_clamped((v0 - __half2float(h0v)) * 2048.0f);
-                    const __half l1v = f32_to_f16_clamped((v1 - __half2float(h1v)) * 2048.0f);
+                    __half h0v, l0v, h1v, l1v;
+                    split_f16_sat(v0, h0v, l0v);
+                    split_f16_sat(v1, h1v, l1v);
+                    reinterpret_cast<__half2*>(qh_dst)[d2] = __halves2half2(h0v, h1v);
                     reinterpret_cast<__half2*>(ql_dst)[d2] = __halves2half2(l0v, l1v);
+                } else {
+                    reinterpret_cast<__half2*>(qh_dst)[d2] = f32x2_to_f16x2_clamped(v0, v1);
                 }
             }
         } else {
@@ -491,10 +491,11 @@ dual_branch_prefill_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale) {
         const float l = l_row[lq];
         if (args.attn_sink != nullptr) {
             const float mf = fmaxf(m, sink_val);
-            const float lf = l * expf(m - mf) + expf(sink_val - mf);
-            return (lf > 0.0f) ? (expf(m - mf) / lf) : 0.0f;
+            const float em = safe_exp_sub(m, mf);
+            const float lf = fmaf(l, em, safe_exp_sub(sink_val, mf));
+            return em * safe_inv_l(lf);
         }
-        return (l > 0.0f) ? (1.0f / l) : 0.0f;
+        return safe_inv_l(l);
     };
 
     const float sc_a = calc_norm_scale(g);

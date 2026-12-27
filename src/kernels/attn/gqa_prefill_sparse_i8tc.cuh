@@ -619,7 +619,7 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
             const int r = pair * 2 + sub;
             const int q_local = qg * 8 + r;
             if (q_local >= gqa) continue;
-            const float inv_l = l_pair[sub] > 0.0f ? __fdividef(1.0f, l_pair[sub]) : 0.0f;
+            const float inv_l = safe_inv_l(l_pair[sub]);
             const float* const pw = s_out_w + sub * k_gqa_d;
             const float4 f0 = *reinterpret_cast<const float4*>(pw + 4 * lane);
             const float4 f1 = *reinterpret_cast<const float4*>(pw + 128 + 4 * lane);

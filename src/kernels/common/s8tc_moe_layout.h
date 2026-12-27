@@ -1,6 +1,7 @@
 #pragma once
 
 #include "seppia/expert_types.h"
+#include "seppia/weights.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -87,10 +88,9 @@ SEPPIA_S8TC_HD S8tcU32x2 moe_s8tc_ql_sub(const S8tcU32x4 (&ql)[4][32], int sub, 
 }
 
 SEPPIA_S8TC_HD constexpr bool supports_moe_s8tc(ExpertFormat fmt, int rows, int cols) noexcept {
-    return (fmt == ExpertFormat::iq4_xs || fmt == ExpertFormat::q4_k ||
-            fmt == ExpertFormat::q2_k || fmt == ExpertFormat::q3_k) &&
-           rows > 0 && cols > 0 && (rows % k_moe_s8tc_tile_rows) == 0 &&
-           (cols % k_moe_s8tc_tile_cols) == 0;
+    const weights::FormatSpec spec = weights::expert_spec(fmt);
+    return spec.s8tc_tile_bytes != 0 && rows > 0 && cols > 0 &&
+           (rows % k_moe_s8tc_tile_rows) == 0 && (cols % k_moe_s8tc_tile_cols) == 0;
 }
 
 SEPPIA_S8TC_HD constexpr bool supports_moe_s8tc_gate_up(ExpertFormat fmt, GateUpLayout gate_up,
@@ -102,19 +102,12 @@ SEPPIA_S8TC_HD constexpr bool supports_moe_s8tc_gate_up(ExpertFormat fmt, GateUp
 }
 
 SEPPIA_S8TC_HD constexpr std::size_t moe_s8tc_block_bytes(ExpertFormat fmt) noexcept {
-    if (fmt == ExpertFormat::iq4_xs) return k_moe_s8tc_block_iq4_xs_bytes;
-    if (fmt == ExpertFormat::q4_k) return k_moe_s8tc_block_q4_k_bytes;
-    if (fmt == ExpertFormat::q2_k) return k_moe_s8tc_block_q2_k_bytes;
-    if (fmt == ExpertFormat::q3_k) return k_moe_s8tc_block_q3_k_bytes;
-    return 0;
+    const weights::FormatSpec spec = weights::expert_spec(fmt);
+    return spec.s8tc_tile_bytes != 0 ? spec.block_bytes : 0;
 }
 
 SEPPIA_S8TC_HD constexpr std::size_t moe_s8tc_tile_bytes(ExpertFormat fmt) noexcept {
-    if (fmt == ExpertFormat::iq4_xs) return sizeof(MoeS8tcTileIQ4_XS);
-    if (fmt == ExpertFormat::q4_k) return sizeof(MoeS8tcTileQ4_K);
-    if (fmt == ExpertFormat::q2_k) return sizeof(MoeS8tcTileQ2_K);
-    if (fmt == ExpertFormat::q3_k) return sizeof(MoeS8tcTileQ3_K);
-    return 0;
+    return weights::expert_spec(fmt).s8tc_tile_bytes;
 }
 
 template <ExpertFormat k_fmt>

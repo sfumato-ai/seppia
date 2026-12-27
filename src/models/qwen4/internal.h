@@ -416,10 +416,7 @@ struct State {
     std::vector<float*> gdn_rec;
     float* gdn_rec_base = nullptr;
     int64_t gdn_rec_layer_stride = 0;
-    cuda::L2PersistPartition l2_persist_partition;
-    cuda::L2WindowSpec l2_persist_spec{};
-    std::size_t l2_persist_window_bytes = 0;
-    bool l2_window_suspended = false;
+    l2::Persist l2_persist;
 
     cuda::Arena ple_state_arena;
     float* ple_conv = nullptr;

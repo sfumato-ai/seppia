@@ -84,37 +84,8 @@ __device__ __forceinline__ void gdn_step_2rows_out(typename V::Vec& s0, typename
 template <bool k_evict>
 __device__ __forceinline__ float4 load_state_f32x4_256b(const float* p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    float4 r;
-    if constexpr (k_evict) {
-        if constexpr (l2::k_hinted<l2::Evict::first>) {
-            const uint64_t pol = l2::policy<l2::Evict::first>();
-            asm volatile(
-                "ld.global.L1::no_allocate.L2::cache_hint.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
-                : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
-                : "l"(p), "l"(pol)
-                : "memory");
-        } else {
-            asm volatile("ld.global.cg.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
-                         : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
-                         : "l"(p)
-                         : "memory");
-        }
-    } else {
-        if constexpr (l2::k_hinted<l2::Evict::last>) {
-            const uint64_t pol = l2::policy<l2::Evict::last>();
-            asm volatile(
-                "ld.global.L1::no_allocate.L2::cache_hint.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
-                : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
-                : "l"(p), "l"(pol)
-                : "memory");
-        } else {
-            asm volatile("ld.global.cg.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
-                         : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
-                         : "l"(p)
-                         : "memory");
-        }
-    }
-    return r;
+    constexpr l2::Evict k_ev = k_evict ? l2::Evict::first : l2::Evict::last;
+    return l2::ld_kv_f32x4_256b<k_ev>(p, l2::policy<k_ev>());
 #else
     return *reinterpret_cast<const float4*>(p);
 #endif
@@ -235,9 +206,13 @@ struct VecTraits<128> {
     template <class StateT, bool k_evict = true>
     __device__ __forceinline__ static void store_state(StateT* p, Vec v) {
         if constexpr (std::is_same_v<StateT, __half>) {
-            const uint2 u = make_uint2(clamped_f16x2(v.x, v.y), clamped_f16x2(v.z, v.w));
-            if constexpr (k_evict) l2::store_u32x2_cs(p, u);
-            else *reinterpret_cast<uint2*>(p) = u;
+            if constexpr (k_evict) {
+                const uint2 u = make_uint2(pack_f16x2_sat(v.x, v.y), pack_f16x2_sat(v.z, v.w));
+                l2::store_u32x2_cs(p, u);
+            } else {
+                const float vals[4] = {v.x, v.y, v.z, v.w};
+                store_f16x4_sat(p, vals);
+            }
         } else {
             if constexpr (k_evict) l2::store_f32x4_cs(p, v);
             else {
@@ -286,7 +261,7 @@ struct VecTraits<64> {
     template <class StateT, bool k_evict = true>
     __device__ __forceinline__ static void store_state(StateT* p, Vec v) {
         if constexpr (std::is_same_v<StateT, __half>) {
-            const uint32_t u = clamped_f16x2(v.x, v.y);
+            const uint32_t u = pack_f16x2_sat(v.x, v.y);
             if constexpr (k_evict) l2::store_u32_cs(p, u);
             else *reinterpret_cast<uint32_t*>(p) = u;
         } else {

@@ -3,6 +3,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/pdl.cuh"
+#include "kernels/common/sync.cuh"
 #include "kernels/common/topk.cuh"
 #include "kernels/moe/moe.h"
 
@@ -285,40 +286,10 @@ route_coop_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int 
 
 template <bool k_vec_topk8>
 int max_coop_route_ctas(int experts) {
-    struct Caps {
-        int ctas_256 = 0;
-        int ctas_1024 = 0;
-    };
-    static const Caps caps = []() {
-        Caps out{};
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return out;
-        }
-        int coop = 0;
-        int sms = 0;
-        if (cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev) != cudaSuccess ||
-            coop == 0 ||
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return out;
-        }
-        auto query = [&](int max_e) {
-            int bpsm = 0;
-            const std::size_t smem = static_cast<std::size_t>(max_e) * 3u * sizeof(int);
-            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                    &bpsm, route_coop_kernel<k_vec_topk8>, 256, smem) != cudaSuccess) {
-                (void)cudaGetLastError();
-                return 0;
-            }
-            return bpsm * sms;
-        };
-        out.ctas_256 = query(256);
-        out.ctas_1024 = query(k_max_smem_experts);
-        return out;
-    }();
-    return (experts <= 256) ? caps.ctas_256 : caps.ctas_1024;
+    const int bucket = (experts <= 256) ? 256 : k_max_smem_experts;
+    const std::size_t smem = static_cast<std::size_t>(bucket) * 3u * sizeof(int);
+    return sync::max_coop_grid_blocks(
+        reinterpret_cast<const void*>(route_coop_kernel<k_vec_topk8>), 256, smem);
 }
 
 template <bool kTopK8>

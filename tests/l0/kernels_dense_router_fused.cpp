@@ -521,7 +521,7 @@ void test_small_sm_gates_router_occupancy_guard(const GpuContext& ctx) {
     const auto wb = kdense::workspace_bytes(ctx.facts, ctx.paths, k_max_m, k_experts);
     DeviceArray<uint8_t> d_scratch(wb.scratch_bytes);
     DeviceArray<uint32_t> d_counters(wb.counter_bytes / sizeof(uint32_t));
-    d_counters.zero();
+    d_counters.zero(ctx.stream.get());
     DeviceArray<uint16_t> d_out_bf16(static_cast<std::size_t>(k_max_g) * k_max_m * k_h);
     DeviceArray<float> d_out_f32(static_cast<std::size_t>(k_max_g) * k_max_m * k_h);
 
@@ -595,8 +595,8 @@ void test_small_sm_gates_router_occupancy_guard(const GpuContext& ctx) {
                         f.has_clusters = false;
                         gpu::Paths p = ctx.paths;
                         p.gates_router = mode;
-                        d_out_bf16.zero();
-                        if (g.out_f32) d_out_f32.zero();
+                        d_out_bf16.zero(ctx.stream.get());
+                        if (g.out_f32) d_out_f32.zero(ctx.stream.get());
                         kdense::gates(g, f, p, ctx.stream.get());
                         ctx.sync();
                         const std::vector<float> got_bf16 = from_bf16_vec(d_out_bf16.download());
@@ -655,8 +655,8 @@ void test_small_sm_gates_router_occupancy_guard(const GpuContext& ctx) {
                     f.has_clusters = false;
                     gpu::Paths p = ctx.paths;
                     p.gates_router = mode;
-                    d_idx_got.zero();
-                    d_wts_got.zero();
+                    d_idx_got.zero(ctx.stream.get());
+                    d_wts_got.zero(ctx.stream.get());
                     kdense::router(rg, f, p, ctx.stream.get());
                     ctx.sync();
                     const auto got_idx = d_idx_got.download();
@@ -770,14 +770,14 @@ void test_small_sm_gates_router_occupancy_guard(const GpuContext& ctx) {
             f.sms = sim_sms;
             f.has_clusters = false;
 
-            d_out_bf16.zero();
+            d_out_bf16.zero(ctx.stream.get());
             kdense::mix_pair_gates(mp, mm, g3, f, rp, ctx.stream.get());
             ctx.sync();
             const auto got_pg = from_bf16_vec(d_out_bf16.download());
             SEPPIA_TEST_CHECK(prefix_rel_l2(got_pg, ref_pg, g3_elems) < 5e-3);
 
-            d_idx_got.zero();
-            d_wts_got.zero();
+            d_idx_got.zero(ctx.stream.get());
+            d_wts_got.zero(ctx.stream.get());
             kdense::mix_gate_router(mp, g1, rt, f, rp, ctx.stream.get());
             ctx.sync();
             const auto got_mgr_idx = d_idx_got.download();
@@ -789,8 +789,8 @@ void test_small_sm_gates_router_occupancy_guard(const GpuContext& ctx) {
                                  ref_mgr_wts[static_cast<std::size_t>(i)], 2e-3);
             }
 
-            d_idx_got.zero();
-            d_wts_got.zero();
+            d_idx_got.zero(ctx.stream.get());
+            d_wts_got.zero(ctx.stream.get());
             kdense::mix_router(mp_rt, rt, f, rp, ctx.stream.get());
             ctx.sync();
             const auto got_mr_idx = d_idx_got.download();

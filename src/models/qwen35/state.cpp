@@ -565,10 +565,7 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
     state_->gdn_rec_base = nullptr;
     cuda::clear_l2_access_window(stream);
     if (state_->aux_stream) cuda::clear_l2_access_window(state_->aux_stream.get());
-    state_->l2_persist_partition.reset();
-    state_->l2_persist_spec = {};
-    state_->l2_persist_window_bytes = 0;
-    state_->l2_window_suspended = false;
+    state_->l2_persist.reset();
     if (ng > 0) {
         const std::size_t slots_u = static_cast<std::size_t>(state_->total_slots);
         Bump gb = Bump::measure();
@@ -609,46 +606,16 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
         const std::size_t per_slot_gdn_bytes =
             per_slot_rec_bytes +
             ng * static_cast<std::size_t>(state_->gdn_conv_slot_stride_elems) * sizeof(float);
-        if (cfg_.profile.precision.paths.l2_persist == gpu::L2PersistMode::active_state &&
-            state_->gdn_rec_base != nullptr && per_slot_rec_bytes > 0 &&
-            cfg_.facts.persisting_l2_max_bytes > 0 &&
-            per_slot_gdn_bytes * 10u <= cfg_.facts.l2_bytes * 9u) {
-            const std::size_t max_win = cfg_.facts.access_policy_max_window_bytes > 0
-                                            ? cfg_.facts.access_policy_max_window_bytes
-                                            : per_slot_rec_bytes;
-            const std::size_t win_bytes = std::min(per_slot_rec_bytes, max_win);
-            const std::size_t part_bytes = std::min(win_bytes, cfg_.facts.persisting_l2_max_bytes);
-            if (part_bytes > 0 && win_bytes > 0) {
-                state_->l2_persist_partition = cuda::L2PersistPartition(part_bytes);
-                const float hit_ratio =
-                    std::min(1.0f, static_cast<float>(part_bytes) / static_cast<float>(win_bytes));
-                const cuda::L2WindowSpec spec{
-                    .base_ptr = state_->gdn_rec_base,
-                    .num_bytes = win_bytes,
-                    .hit_ratio = hit_ratio,
-                    .hit_prop = cudaAccessPropertyPersisting,
-                    .miss_prop = cudaAccessPropertyStreaming,
-                };
-                if (cuda::apply_l2_access_window(stream, spec)) {
-                    if (state_->aux_stream) {
-                        (void)cuda::apply_l2_access_window(state_->aux_stream.get(), spec);
-                    }
-                    state_->l2_persist_spec = spec;
-                    state_->l2_persist_window_bytes = win_bytes;
-                    state_->l2_window_suspended = false;
-                    perf::state().l2_persist.hit(true);
-                } else {
-                    state_->l2_persist_partition.reset();
-                    perf::state().l2_persist.hit(false, "apply_failed", true);
-                }
-            }
-        } else if (cfg_.profile.precision.paths.l2_persist != gpu::L2PersistMode::active_state) {
-            perf::state().l2_persist.hit(false, "disabled by profile", false);
-        } else if (per_slot_gdn_bytes * 10u > cfg_.facts.l2_bytes * 9u) {
-            perf::state().l2_persist.hit(false, "state exceeds L2", false);
-        } else {
-            perf::state().l2_persist.hit(false, "unavailable", false);
-        }
+        state_->l2_persist.configure(
+            l2::PersistBudget{
+                .enabled =
+                    cfg_.profile.precision.paths.l2_persist == gpu::L2PersistMode::active_state,
+                .l2_bytes = cfg_.facts.l2_bytes,
+                .persisting_l2_max_bytes = cfg_.facts.persisting_l2_max_bytes,
+                .access_policy_max_window_bytes = cfg_.facts.access_policy_max_window_bytes,
+            },
+            state_->gdn_rec_base, per_slot_rec_bytes, per_slot_gdn_bytes, stream,
+            state_->aux_stream ? state_->aux_stream.get() : nullptr);
     }
 
     const int max_verify_rows = std::clamp(

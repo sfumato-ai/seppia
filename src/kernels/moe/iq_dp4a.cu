@@ -22,19 +22,7 @@ namespace {
 constexpr int k_iq_max_slots = 128;
 
 constexpr bool is_iq_dp4a_format(ExpertFormat fmt) noexcept {
-    switch (fmt) {
-        case ExpertFormat::iq1_s:
-        case ExpertFormat::iq1_m:
-        case ExpertFormat::iq2_xxs:
-        case ExpertFormat::iq2_xs:
-        case ExpertFormat::iq2_s:
-        case ExpertFormat::iq3_xxs:
-        case ExpertFormat::iq3_s:
-        case ExpertFormat::q2_k:
-            return true;
-        default:
-            return false;
-    }
+    return weights::expert_has_cap(fmt, weights::QuantCap::iq_dp4a);
 }
 
 constexpr std::size_t iq_q8_qs_bytes(int rows, int cols) noexcept {

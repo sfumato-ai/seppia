@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/attn/gqa_common.cuh"
+#include "kernels/common/sync.cuh"
 
 #include <cstddef>
 #include <cstdint>
@@ -682,16 +683,10 @@ __device__ __forceinline__ int build_sparse_u8_union_list(
                         continue;
                     }
                     const uint32_t tag = static_cast<uint32_t>(blk) << 8;
-                    uint32_t slot = (static_cast<uint32_t>(blk) * 2654435761u) >> k_hash_shift;
-                    for (int probe = 0; probe < k_slots; ++probe) {
-                        const uint32_t cur = atomicCAS(&scratch[slot], 0xFFFFFFFFu, tag | bit);
-                        if (cur == 0xFFFFFFFFu) break;
-                        if ((cur & ~0xFFu) == tag) {
-                            atomicOr(&scratch[slot], bit);
-                            break;
-                        }
-                        slot = (slot + 1u) & k_slot_mask;
-                    }
+                    const uint32_t start =
+                        (static_cast<uint32_t>(blk) * 2654435761u) >> k_hash_shift;
+                    (void)sync::bounded_hash_insert(scratch, k_slot_mask, 0xFFFFFFFFu, ~0xFFu, tag,
+                                                    bit, start, k_slots);
                 }
             }
             __syncthreads();

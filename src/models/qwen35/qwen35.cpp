@@ -133,7 +133,7 @@ Qwen35Runtime::~Qwen35Runtime() noexcept {
     vision_.reset();
     cuda::clear_l2_access_window(stream_.get());
     if (state_ && state_->aux_stream) cuda::clear_l2_access_window(state_->aux_stream.get());
-    if (state_) state_->l2_persist_partition.reset();
+    if (state_) state_->l2_persist.reset();
     if (state_ && state_->step_in_in_flight && state_->ev_in_consumed) {
         cuda::drain_teardown(state_->ev_in_consumed);
         state_->step_in_in_flight = false;
@@ -247,20 +247,9 @@ uint8_t Qwen35Runtime::current_step_flags(bool paged, bool has_mods, bool has_ma
 void Qwen35Runtime::clear_all_graphs() noexcept { step_graphs_.clear(stream_.get()); }
 
 void Qwen35Runtime::set_l2_window_suspended(bool suspend) noexcept {
-    if (!state_ || state_->l2_persist_window_bytes == 0 ||
-        state_->l2_window_suspended == suspend) {
-        return;
-    }
-    if (suspend) {
-        cuda::clear_l2_access_window(stream_.get());
-        if (state_->aux_stream) cuda::clear_l2_access_window(state_->aux_stream.get());
-    } else {
-        (void)cuda::apply_l2_access_window(stream_.get(), state_->l2_persist_spec);
-        if (state_->aux_stream) {
-            (void)cuda::apply_l2_access_window(state_->aux_stream.get(), state_->l2_persist_spec);
-        }
-    }
-    state_->l2_window_suspended = suspend;
+    if (!state_) return;
+    state_->l2_persist.set_suspended(suspend, stream_.get(),
+                                     state_->aux_stream ? state_->aux_stream.get() : nullptr);
 }
 
 void Qwen35Runtime::ensure_pool_initialized() {
@@ -321,7 +310,7 @@ void Qwen35Runtime::stage_embed_if_host(std::span<const int32_t> tokens, Stream 
 model::GraphCaptureResult Qwen35Runtime::run_step_graph(const StepGraphKey& key, bool allow_graph,
                                                         const BatchStepSlots* bs,
                                                         const BatchRequest* sample_req) {
-    if (state_->l2_persist_window_bytes > 0) {
+    if (state_->l2_persist.window_bytes() > 0) {
         const int active_slots = (bs != nullptr && bs->bucket_slots > 1) ? bs->bucket_slots : 1;
         const std::size_t per_slot_gdn_bytes =
             (static_cast<std::size_t>(state_->gdn_rec_slot_stride_elems) +

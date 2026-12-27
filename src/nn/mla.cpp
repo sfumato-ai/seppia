@@ -19,17 +19,7 @@ namespace seppia::nn {
 namespace {
 
 bool supports_fused_grouped_proj(weights::DenseFormat fmt) noexcept {
-    switch (fmt) {
-        case weights::DenseFormat::bf16:
-        case weights::DenseFormat::mxfp8:
-        case weights::DenseFormat::mxfp8_block32:
-        case weights::DenseFormat::nvfp4:
-        case weights::DenseFormat::mxfp4:
-        case weights::DenseFormat::fp8:
-            return true;
-        default:
-            return false;
-    }
+    return weights::dense_has_cap(fmt, weights::QuantCap::grouped_proj);
 }
 
 kernels::rope::Params to_rope_params(const kernels::attn::mla::RopeSpec& r, int head_dim) noexcept {

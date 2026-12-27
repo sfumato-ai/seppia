@@ -5,6 +5,7 @@
 #include "core/perf.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/mma.cuh"
+#include "kernels/common/numerics.cuh"
 #include "models/common/vision/kernels/device.cuh"
 #include "models/nemochonk/arch.h"
 
@@ -88,11 +89,12 @@ pixtral_rope_2d_interleaved_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16*
 
     const bool is_h = pair < quarter;
     const int freq_idx = is_h ? (2 * pair) : (2 * (pair - quarter) + 1);
-    const float freq = expf(static_cast<float>(freq_idx) * log_theta_neg2_over_d);
-    const float angle = static_cast<float>(is_h ? row : col) * freq;
+    constexpr double k_inv_ln2 = 1.442695040888963407359924681001892137;
+    const double inv_freq = kernels::rope_base_inv_freq_f64(
+        freq_idx, static_cast<double>(log_theta_neg2_over_d) * k_inv_ln2);
     float s = 0.0f;
     float c = 0.0f;
-    kernels::sincos_cody_waite(angle, s, c);
+    kernels::rope_sincos_exact(static_cast<double>(is_h ? row : col) * inv_freq, s, c);
 
     const std::size_t off = th * static_cast<std::size_t>(head_dim) + static_cast<std::size_t>(2 * pair);
     {

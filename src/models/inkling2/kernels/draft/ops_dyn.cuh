@@ -4,6 +4,7 @@
 #include "core/cuda_check.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
+#include "kernels/common/numerics.cuh"
 #include "models/inkling2/kernels/draft/draft.h"
 
 #include <cuda_runtime.h>
@@ -55,15 +56,16 @@ __device__ __forceinline__ void apply_rope_head_warp(const float* src, const uin
     for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xFFFFFFFFu, ss, off);
     const float rs = rsqrtf(ss / static_cast<float>(head_dim) + k_eps);
     const int half = head_dim / 2;
-    const float inv_hd = -2.0f / static_cast<float>(head_dim);
-    const float log_theta = 9.210340371976184f;
+    constexpr double k_log2_10000 = 13.2877123795494493914813792882487178;
+    const double neg_2_log2_theta_over_d = -2.0 * k_log2_10000 / static_cast<double>(head_dim);
     for (int i = lane; i < half; i += 32) {
         const float y0 = round_bf16(src[i] * rs * bf16_bits_to_f32(norm_w[i]));
         const float y1 = round_bf16(src[i + half] * rs * bf16_bits_to_f32(norm_w[i + half]));
-        const float freq = __expf(static_cast<float>(i) * inv_hd * log_theta);
+        const double inv_freq =
+            seppia::kernels::rope_base_inv_freq_f64(i, neg_2_log2_theta_over_d);
         float sn = 0.0f;
         float cs = 0.0f;
-        __sincosf(static_cast<float>(pos) * freq, &sn, &cs);
+        seppia::kernels::rope_sincos_exact(static_cast<double>(pos) * inv_freq, sn, cs);
         dst[i] = round_bf16(y0 * cs - y1 * sn);
         dst[i + half] = round_bf16(y1 * cs + y0 * sn);
     }

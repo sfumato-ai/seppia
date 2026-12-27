@@ -30,41 +30,12 @@ enum class CpuActKind : uint8_t {
 namespace {
 
 constexpr CpuActKind act_kind_for(weights::ExpertFormat fmt, bool prefer_bf16 = false) noexcept {
-    switch (fmt) {
-        case weights::ExpertFormat::q4_0:
-        case weights::ExpertFormat::q4_1:
-        case weights::ExpertFormat::q5_0:
-        case weights::ExpertFormat::q5_1:
-        case weights::ExpertFormat::q8_0:
-        case weights::ExpertFormat::iq4_nl:
-        case weights::ExpertFormat::q2_0:
-        case weights::ExpertFormat::int8:
-            return CpuActKind::q8_0;
-        case weights::ExpertFormat::q2_k:
-        case weights::ExpertFormat::q3_k:
-        case weights::ExpertFormat::q4_k:
-        case weights::ExpertFormat::q5_k:
-        case weights::ExpertFormat::q6_k:
-        case weights::ExpertFormat::iq4_xs:
-        case weights::ExpertFormat::iq3_s:
-        case weights::ExpertFormat::iq3_xxs:
-        case weights::ExpertFormat::iq2_s:
-        case weights::ExpertFormat::iq2_xs:
-        case weights::ExpertFormat::iq2_xxs:
-        case weights::ExpertFormat::iq1_s:
-        case weights::ExpertFormat::iq1_m:
-            return CpuActKind::q8_k;
-        case weights::ExpertFormat::bf16:
-        case weights::ExpertFormat::mxfp4:
-            return prefer_bf16 ? CpuActKind::bf16 : CpuActKind::f32;
-        case weights::ExpertFormat::fp8:
-        case weights::ExpertFormat::fp8_block:
-        case weights::ExpertFormat::mxfp8:
-        case weights::ExpertFormat::mxfp8_block32:
-        case weights::ExpertFormat::nvfp4:
-            return CpuActKind::f32;
-        case weights::ExpertFormat::exl3:
-            return CpuActKind::exl3_had128;
+    const uint32_t caps = weights::expert_spec(fmt).caps;
+    if (weights::has_cap(caps, weights::QuantCap::cpu_vnni_q8_0)) return CpuActKind::q8_0;
+    if (weights::has_cap(caps, weights::QuantCap::cpu_vnni_q8_k)) return CpuActKind::q8_k;
+    if (fmt == weights::ExpertFormat::exl3) return CpuActKind::exl3_had128;
+    if (fmt == weights::ExpertFormat::bf16 || fmt == weights::ExpertFormat::mxfp4) {
+        return prefer_bf16 ? CpuActKind::bf16 : CpuActKind::f32;
     }
     return CpuActKind::f32;
 }

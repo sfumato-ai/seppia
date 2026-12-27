@@ -58,39 +58,8 @@ struct SlotVecTraits<128> {
     template <bool k_evict>
     __device__ __forceinline__ static Vec load_state_256b(const float* p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        float4 r;
-        if constexpr (k_evict) {
-            if constexpr (l2::k_hinted<l2::Evict::first>) {
-                const uint64_t pol = l2::policy<l2::Evict::first>();
-                asm volatile(
-                    "ld.global.L1::no_allocate.L2::cache_hint.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4], "
-                    "%5;"
-                    : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
-                    : "l"(p), "l"(pol)
-                    : "memory");
-            } else {
-                asm volatile("ld.global.cg.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
-                             : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
-                             : "l"(p)
-                             : "memory");
-            }
-        } else {
-            if constexpr (l2::k_hinted<l2::Evict::last>) {
-                const uint64_t pol = l2::policy<l2::Evict::last>();
-                asm volatile(
-                    "ld.global.L1::no_allocate.L2::cache_hint.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4], "
-                    "%5;"
-                    : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
-                    : "l"(p), "l"(pol)
-                    : "memory");
-            } else {
-                asm volatile("ld.global.cg.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
-                             : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
-                             : "l"(p)
-                             : "memory");
-            }
-        }
-        return r;
+        constexpr l2::Evict k_ev = k_evict ? l2::Evict::first : l2::Evict::last;
+        return l2::ld_kv_f32x4_256b<k_ev>(p, l2::policy<k_ev>());
 #else
         return load_state<k_evict>(p);
 #endif

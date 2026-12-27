@@ -158,24 +158,21 @@ __device__ __forceinline__ void mma_m16n8k8_tf32(float (&d)[4], uint32_t a0, uin
 }
 
 __device__ __forceinline__ int fp16_scale_exp(float amax) {
-    if (!(amax > 1e-30f) || !isfinite(amax)) return 0;
-    const int e = static_cast<int>((__float_as_uint(amax) >> 23) & 0xFFu) - 127;
-    return max(-109, min(109, 14 - e));
+    return fp16_scale_exp_safe<109>(amax);
 }
 
 __device__ __forceinline__ float pow2_f32(int e) {
-    const int clamped = max(-126, min(127, e));
-    return __uint_as_float(static_cast<uint32_t>(clamped + 127) << 23);
+    return pow2_f32_safe(e);
 }
 
 __device__ __forceinline__ void split_f16x2(float x0, float x1, uint32_t& hi, uint32_t& lo) {
-    const float c0 = clamp_f16_f32(x0);
-    const float c1 = clamp_f16_f32(x1);
-    const __half2 h = __floats2half2_rn(c0, c1);
-    hi = *reinterpret_cast<const uint32_t*>(&h);
-    const float2 r = __half22float2(h);
-    const __half2 l = f32x2_to_f16x2_clamped(c0 - r.x, c1 - r.y);
-    lo = *reinterpret_cast<const uint32_t*>(&l);
+    __half h0, l0, h1, l1;
+    split_f16_sat(x0, h0, l0, 1.0f);
+    split_f16_sat(x1, h1, l1, 1.0f);
+    const __half2 hh = __halves2half2(h0, h1);
+    const __half2 ll = __halves2half2(l0, l1);
+    hi = *reinterpret_cast<const uint32_t*>(&hh);
+    lo = *reinterpret_cast<const uint32_t*>(&ll);
 }
 
 // 3-pass split FP16 (lo*hi + hi*lo + hi*hi) gives 22-bit mantissa precision on FP16 Tensor Cores.
@@ -977,7 +974,7 @@ __device__ __forceinline__ float split_store_col32(const float (&v)[k_chunk],
 #pragma unroll
     for (int t = 0; t < k_chunk; ++t) {
         const float x = clamp_f16_f32(v[t] * sc);
-        const __half hi = __float2half_rn(x);
+        const __half hi = f32_to_f16_sat(x);
         hi_dst[t][lane] = __half_as_ushort(hi);
         lo_dst[t][lane] = __half_as_ushort(f32_to_f16_clamped(x - __half2float(hi)));
     }

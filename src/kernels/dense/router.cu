@@ -73,7 +73,6 @@ router_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restri
     }
 
     pdl_wait_fenced(zero_opaque);
-    pdl_launch_dependents();
 
     for (int k = t; k < M * k_h / 8; k += k_nt) {
         cp_async16(&xs[0][0] + k * 8, x + static_cast<std::size_t>(k) * 8);
@@ -113,9 +112,11 @@ router_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restri
                             *reinterpret_cast<const float4*>(&part[tok][grp * 4]),
                             dsmem_remote(mb, tok));
         }
-        if (rank >= M) return;
+        if (rank >= M) {
+            sync::pdl_trigger_safe();
+            return;
+        }
         dsmem_mb_wait(mb);
-        if (warp == 0) warp_select_top8<false>(rank, logits, bias, idx, wts);
 #endif
     } else {
         if (t < M * k_rpc) {
@@ -124,11 +125,15 @@ router_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restri
             ws_logits[tok * k_experts + rank * k_rpc + r] = part[tok][r];
         }
         cg::this_grid().sync();
-        if (rank >= M) return;
+        if (rank >= M) {
+            sync::pdl_trigger_safe();
+            return;
+        }
         for (int e = t; e < k_experts; e += k_nt) logits[e] = __ldcg(ws_logits + rank * k_experts + e);
         __syncthreads();
-        if (warp == 0) warp_select_top8<false>(rank, logits, bias, idx, wts);
     }
+    sync::pdl_trigger_safe();
+    if (warp == 0) warp_select_top8<false>(rank, logits, bias, idx, wts);
 }
 
 template <int Cl, int M, RouterSync Mode>
@@ -162,30 +167,14 @@ bool launch_router_sync(const Router& args, int sms, bool use_pdl, bool use_l2, 
 }
 
 int pick_cluster_size_16_or_8() {
-    static const int cl = [] {
-        auto k = router_kernel<16, 8, RouterSync::cluster_reduce, l2::Evict::none>;
-        if (cudaFuncSetAttribute(k, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return 8;
-        }
-        cudaLaunchConfig_t cfg{};
-        cfg.gridDim = dim3(16);
-        cfg.blockDim = dim3(32 * k_experts / 16);
-        cudaLaunchAttribute attr[1]{};
-        attr[0].id = cudaLaunchAttributeClusterDimension;
-        attr[0].val.clusterDim.x = 16;
-        attr[0].val.clusterDim.y = 1;
-        attr[0].val.clusterDim.z = 1;
-        cfg.attrs = attr;
-        cfg.numAttrs = 1;
-        int n = 0;
-        if (cudaOccupancyMaxActiveClusters(&n, k, &cfg) != cudaSuccess) {
-            (void)cudaGetLastError();
-            n = 0;
-        }
-        return n > 0 ? 16 : 8;
-    }();
-    return cl;
+#if CUDART_VERSION >= 11080
+    auto k = router_kernel<16, 8, RouterSync::cluster_reduce, l2::Evict::none>;
+    const int n = sync::max_active_clusters(reinterpret_cast<const void*>(k), dim3(16),
+                                            dim3(32 * k_experts / 16), 0, 16);
+    return n > 0 ? 16 : 8;
+#else
+    return 8;
+#endif
 }
 
 }  // namespace
@@ -413,24 +402,12 @@ router_softmax_256_mma_fused_kernel(const __nv_bfloat16* __restrict__ x,
         pdl_launch_dependents();
         return;
     }
-    __syncthreads();
-
-    if (tid == 0) {
-        uint32_t ticket;
-        // Acquire-release atomic orders prior ws_logits stores before last-CTA reads.
-        asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
-                     : "=r"(ticket)
-                     : "l"(cnt_rt)
-                     : "memory");
-        s_last = ((ticket & (k_grid - 1u)) == (k_grid - 1u)) ? 1u : 0u;
-    }
-    __syncthreads();
-    if (s_last == 0u) {
-        pdl_launch_dependents();
+    if (!sync::arrive_last_cta_mono<k_grid>(cnt_rt, s_last)) {
+        sync::pdl_trigger_safe();
         return;
     }
 
-    pdl_launch_dependents();
+    sync::pdl_trigger_safe();
     if (warp < active_m) {
         const int live_rows =
             active_rows_dev != nullptr ? pdl_load_gpu_relaxed_i32(active_rows_dev) : active_m;

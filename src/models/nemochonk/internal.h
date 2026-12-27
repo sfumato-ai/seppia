@@ -404,7 +404,7 @@ struct State {
     std::vector<float*> gdp_rec;
     int64_t gdp_conv_slot_stride = 0;
     int64_t gdp_rec_slot_stride = 0;
-    cuda::L2PersistPartition l2_persist;
+    l2::Persist l2_persist;
     void* gdp_rec_slot0_base = nullptr;
     std::size_t gdp_rec_slot0_bytes = 0;
 

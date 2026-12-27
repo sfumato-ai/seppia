@@ -126,24 +126,7 @@ __device__ __forceinline__ uint4 norm_pack_bf16_u4(const uint4& xv, float rs, co
 
 template <l2::Evict Evict>
 __device__ __forceinline__ uint4 ld_hc_state_u4(const void* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint4 r;
-    if constexpr (l2::k_hinted<Evict>) {
-        asm volatile("ld.global.ca.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-                     : "l"(ptr), "l"(pol)
-                     : "memory");
-    } else {
-        asm volatile("ld.global.ca.v4.u32 {%0,%1,%2,%3}, [%4];"
-                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-                     : "l"(ptr)
-                     : "memory");
-    }
-    return r;
-#else
-    (void)pol;
-    return *static_cast<const uint4*>(ptr);
-#endif
+    return l2::ld_ca_u4<Evict>(ptr, pol);
 }
 
 template <InjectMode Mode, int Chunk, int FuseRows, l2::Evict Evict>

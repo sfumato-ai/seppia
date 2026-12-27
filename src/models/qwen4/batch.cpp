@@ -466,7 +466,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
              static_cast<std::size_t>(state_->gdn_conv_slot_stride)) *
         sizeof(float);
     const bool suspend_l2 =
-        state_->l2_persist_window_bytes > 0 && capture_slots > 1 &&
+        state_->l2_persist.window_bytes() > 0 && capture_slots > 1 &&
         static_cast<std::size_t>(capture_slots) * per_slot_gdn_bytes * 10u >
             cfg_.facts.l2_bytes * 9u;
     set_l2_window_suspended(suspend_l2);

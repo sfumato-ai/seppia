@@ -494,37 +494,6 @@ __host__ __device__ constexpr int mix_router_counter_slot() noexcept {
     return 33;
 }
 
-template <int B>
-__device__ __forceinline__ bool barrier_arrive_mono(uint32_t* cnt, uint32_t& target) {
-    static_assert((B & (B - 1)) == 0);
-    __syncthreads();
-    bool is_last = false;
-    if (threadIdx.x == 0) {
-        uint32_t ticket;
-        // Release-acquire orders prior CTA writes and identifies the B-th arriver.
-        asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
-                     : "=r"(ticket)
-                     : "l"(cnt)
-                     : "memory");
-        target = (ticket & ~static_cast<uint32_t>(B - 1)) + static_cast<uint32_t>(B);
-        is_last = (ticket + 1u == target);
-    }
-    return is_last;
-}
-
-__device__ __forceinline__ void barrier_wait(uint32_t* cnt, uint32_t target) {
-    if (threadIdx.x == 0) {
-        uint32_t cur;
-        for (;;) {
-            // Acquire scope orders subsequent cross-CTA reads after all arrivals.
-            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(cur) : "l"(cnt) : "memory");
-            if (static_cast<int32_t>(cur - target) >= 0) break;
-            asm volatile("nanosleep.u32 32;");
-        }
-    }
-    __syncthreads();
-}
-
 __device__ __forceinline__ void release_prod_counter(uint32_t* cnt_prod) {
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -542,36 +511,6 @@ __device__ __forceinline__ void round_bf16x8(float4 a, float4 b, float s, float 
     out[5] = round_bf16(b.y * s);
     out[6] = round_bf16(b.z * s);
     out[7] = round_bf16(b.w * s);
-}
-
-__device__ __forceinline__ void wait_producers(uint32_t* cnt_prod, uint32_t expected) {
-    if (threadIdx.x == 0) {
-        uint32_t cur;
-        for (;;) {
-            // Acquire scope makes all producer stores visible in L2 before consumer loads.
-            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(cur) : "l"(cnt_prod) : "memory");
-            if (cur >= expected) break;
-            asm volatile("nanosleep.u32 32;");
-        }
-    }
-    __syncthreads();
-}
-
-template <int Cl>
-__device__ __forceinline__ bool arrive_last_cta_mono(uint32_t* cnt, uint32_t& s_last) {
-    static_assert((Cl & (Cl - 1)) == 0);
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        uint32_t ticket;
-        // Acquire-release atomic orders all prior ws_logits stores before last-CTA reads.
-        asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
-                     : "=r"(ticket)
-                     : "l"(cnt)
-                     : "memory");
-        s_last = ((ticket & static_cast<uint32_t>(Cl - 1)) == static_cast<uint32_t>(Cl - 1)) ? 1u : 0u;
-    }
-    __syncthreads();
-    return s_last != 0u;
 }
 
 __device__ __forceinline__ float dot_f32x8(const float (&a)[8], const float (&b)[8]) {
@@ -647,12 +586,11 @@ __device__ __forceinline__ void router_dot_finish(const RouterL2Args& rt, int ra
         __stcg(rt.ws_logits + m * k_experts + e0 + r, sum_l2_warps(red, t));
     }
 
-    if (!arrive_last_cta_mono<Cl>(cnt_rt, s_last)) return;
+    if (!sync::arrive_last_cta_mono<Cl>(cnt_rt, s_last)) return;
     if (cnt_prod_to_reset && t == 0) {
-        asm volatile("st.release.gpu.global.u32 [%0], 0;" :: "l"(cnt_prod_to_reset) : "memory");
+        sync::st_release_gpu_u32(cnt_prod_to_reset, 0u);
     }
-    pdl_launch_dependents();
-
+    sync::pdl_trigger_safe();
     if (warp < M) {
         warp_select_top8<true>(warp, rt.ws_logits + warp * k_experts, rt.bias, rt.idx, rt.wts);
     }

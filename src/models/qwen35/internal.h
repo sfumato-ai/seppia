@@ -460,10 +460,7 @@ struct State {
     cuda::VmmReservoir vmm_reservoir;
     SpillMoe::PrefillGuard* active_spill_prefill = nullptr;
     int pending_spill_settle_rows = 0;
-    cuda::L2PersistPartition l2_persist_partition;
-    cuda::L2WindowSpec l2_persist_spec{};
-    std::size_t l2_persist_window_bytes = 0;
-    bool l2_window_suspended = false;
+    l2::Persist l2_persist;
 };
 
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,

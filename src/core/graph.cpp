@@ -246,9 +246,23 @@ void Graph::launch(Stream stream) const {
 void Graph::destroy_handles() {
     if (!exec_ && !graph_) return;
     DeviceGuard guard(device_);
-    if (exec_) CUDA_CHECK(cudaGraphExecDestroy(std::exchange(exec_, nullptr)));
-    if (graph_) CUDA_CHECK(cudaGraphDestroy(std::exchange(graph_, nullptr)));
+    cudaError_t first_err = cudaSuccess;
+    if (exec_) {
+        const cudaError_t st = cudaGraphExecDestroy(std::exchange(exec_, nullptr));
+        if (st != cudaSuccess) {
+            (void)cudaGetLastError();
+            first_err = st;
+        }
+    }
+    if (graph_) {
+        const cudaError_t st = cudaGraphDestroy(std::exchange(graph_, nullptr));
+        if (st != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (first_err == cudaSuccess) first_err = st;
+        }
+    }
     has_replayed_ = false;
+    check(first_err, "cuda::Graph::destroy_handles", __FILE__, __LINE__);
 }
 
 void Graph::release() {

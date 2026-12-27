@@ -70,46 +70,26 @@ bool can_nvfp4_lt(const weights::Dense& w, int step, const gpu::Facts& facts,
 }
 
 bool supports_row_dequant_8bit_format(const weights::Dense& w) noexcept {
-    switch (w.format) {
-        case weights::DenseFormat::q4_0:
-        case weights::DenseFormat::q4_1:
-        case weights::DenseFormat::q5_0:
-        case weights::DenseFormat::q5_1:
-        case weights::DenseFormat::q8_0:
-        case weights::DenseFormat::iq4_nl:
-            return (w.cols % 32) == 0;
-        case weights::DenseFormat::q2_0:
-            return (w.cols % 64) == 0;
-        case weights::DenseFormat::mxfp4:
-            return w.layout == weights::DenseLayout::row_major && (w.cols % 32) == 0;
-        case weights::DenseFormat::q2_k:
-        case weights::DenseFormat::q3_k:
-        case weights::DenseFormat::q4_k:
-        case weights::DenseFormat::q5_k:
-        case weights::DenseFormat::q6_k:
-        case weights::DenseFormat::iq4_xs:
-        case weights::DenseFormat::iq1_s:
-        case weights::DenseFormat::iq1_m:
-        case weights::DenseFormat::iq2_xxs:
-        case weights::DenseFormat::iq2_xs:
-        case weights::DenseFormat::iq2_s:
-        case weights::DenseFormat::iq3_xxs:
-        case weights::DenseFormat::iq3_s:
-            return (w.cols % 256) == 0;
-        case weights::DenseFormat::int4:
-            return w.layout == weights::DenseLayout::row_major && w.group_elems == 128 &&
-                   w.scales != nullptr && (w.cols % 128) == 0;
-        case weights::DenseFormat::nvfp4:
-            return w.layout == weights::DenseLayout::row_major &&
-                   (w.data == nullptr || w.scales != nullptr) && (w.cols % 16) == 0;
-        case weights::DenseFormat::exl3:
-            return w.strip_map == nullptr && (w.rows % 128) == 0 && (w.cols % 128) == 0 &&
-                   (w.exl3_bits == 2 || w.exl3_bits == 3 || w.exl3_bits == 4 || w.exl3_bits == 6 ||
-                    w.exl3_bits == 8) &&
-                   w.exl3_codebook == static_cast<uint8_t>(weights::Exl3Codebook::mcg);
-        default:
-            return false;
+    const weights::FormatSpec spec = weights::dense_spec(w.format);
+    if (!weights::has_cap(spec.caps, weights::QuantCap::row_dequant_8bit)) return false;
+    if (w.format == weights::DenseFormat::mxfp4) {
+        return w.layout == weights::DenseLayout::row_major && (w.cols % spec.qk) == 0;
     }
+    if (w.format == weights::DenseFormat::int4) {
+        return w.layout == weights::DenseLayout::row_major && w.group_elems == 128 &&
+               w.scales != nullptr && (w.cols % 128) == 0;
+    }
+    if (w.format == weights::DenseFormat::nvfp4) {
+        return w.layout == weights::DenseLayout::row_major &&
+               (w.data == nullptr || w.scales != nullptr) && (w.cols % spec.qk) == 0;
+    }
+    if (w.format == weights::DenseFormat::exl3) {
+        return w.strip_map == nullptr && (w.rows % 128) == 0 && (w.cols % 128) == 0 &&
+               (w.exl3_bits == 2 || w.exl3_bits == 3 || w.exl3_bits == 4 || w.exl3_bits == 6 ||
+                w.exl3_bits == 8) &&
+               w.exl3_codebook == static_cast<uint8_t>(weights::Exl3Codebook::mcg);
+    }
+    return (w.cols % spec.qk) == 0;
 }
 
 bool can_prefill_fp8_dequant(const weights::Dense& w, int step, const gpu::Facts& facts,
@@ -136,10 +116,7 @@ bool is_unexpected_dequant_fallback(const weights::Dense& w, int step,
                                     const gpu::Facts& facts) noexcept {
     if (w.format == weights::DenseFormat::bf16) return false;
     const bool is_block_scaled_fmt =
-        w.format == weights::DenseFormat::nvfp4 || w.format == weights::DenseFormat::mxfp4 ||
-        w.format == weights::DenseFormat::mxfp8 ||
-        w.format == weights::DenseFormat::mxfp8_block32 ||
-        w.format == weights::DenseFormat::fp8_block;
+        weights::dense_has_cap(w.format, weights::QuantCap::block_scaled);
     const int w8a8_min_m = (w.format == weights::DenseFormat::int8) ? 33 : 64;
     const bool expect_prefill_fast =
         (facts.has_fp8 && step >= 64 && w.rows >= 64 && w.cols >= 256 && (w.cols % 16) == 0 &&

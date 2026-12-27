@@ -8,6 +8,7 @@
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
 #include "kernels/common/pdl.cuh"
+#include "kernels/common/sync.cuh"
 #include "kernels/dense/dense.h"
 
 #include <cuda_bf16.h>
@@ -21,21 +22,7 @@ namespace seppia::kernels::dense::detail {
 
 inline int max_active_blocks_per_sm(const void* kernel, int block_threads,
                                     std::size_t smem_bytes) {
-    if (kernel == nullptr || block_threads <= 0) return 0;
-    if (smem_bytes > 0) {
-        if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 static_cast<int>(smem_bytes)) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return 0;
-        }
-    }
-    int active = 0;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, block_threads, smem_bytes) !=
-        cudaSuccess) {
-        (void)cudaGetLastError();
-        return 0;
-    }
-    return active > 0 ? active : 0;
+    return sync::max_active_blocks_per_sm(kernel, block_threads, smem_bytes);
 }
 
 template <class Kernel>
@@ -298,6 +285,11 @@ void launch_dense(void (*kernel)(KArgs...), dim3 grid, int block, std::size_t sm
     if (smem_bytes > 0) {
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         static_cast<int>(smem_bytes)));
+    }
+    if (cluster_dim <= 1 && !coop) {
+        CUDA_CHECK(sync::pdl_launch_safe(kernel, grid, dim3(static_cast<unsigned>(block)),
+                                         smem_bytes, stream, use_pdl, std::forward<Args>(args)...));
+        return;
     }
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = grid;

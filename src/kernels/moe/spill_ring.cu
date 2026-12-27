@@ -5,6 +5,7 @@
 #include "core/math.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/pdl.cuh"
+#include "kernels/common/sync.cuh"
 #include "kernels/moe/cache.h"
 
 #include <cuda_runtime.h>
@@ -56,10 +57,6 @@ __device__ __forceinline__ uint32_t gpu_load_acquire_u32(const uint32_t* ptr) {
 
 __device__ __forceinline__ void gpu_store_release_u32(uint32_t* ptr, uint32_t val) {
     asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
-}
-
-__device__ __forceinline__ void gpu_spin_pause() {
-    asm volatile("nanosleep.u32 64;" ::: "memory");
 }
 
 __device__ __forceinline__ void prefetch_l2_line(const void* ptr) {
@@ -237,43 +234,49 @@ moe_merge_kernel(SpillMergeArgs args, int warm_ctas, int ch_tiles, std::size_t s
         } else {
             const uint32_t claim_val = (expected << 2) | 1u;
             bool is_poller = false;
-            for (;;) {
-                const uint32_t state = gpu_load_acquire_u32(args.merge_state_dev);
-                if ((state >> 2) == expected) {
-                    if ((state & 2u) != 0u) {
-                        aborted = state & 1u;
-                        break;
+            const bool claimed_or_done = sync::bounded_spin_wait(
+                [&] {
+                    const uint32_t state = gpu_load_acquire_u32(args.merge_state_dev);
+                    if ((state >> 2) == expected) {
+                        if ((state & 2u) != 0u) {
+                            aborted = state & 1u;
+                            return true;
+                        }
+                        return false;
                     }
-                    gpu_spin_pause();
-                    continue;
-                }
-                // First resident merge CTA wins election to poll PCIe (avoids fixed-CTA deadlock).
-                if (atomicCAS(args.merge_state_dev, state, claim_val) == state) {
-                    is_poller = true;
-                    break;
-                }
-            }
-            if (is_poller) {
-                if (bell_load_acquire_sys(&args.bell_dev->abort) != 0u) {
-                    aborted = 1u;
-                } else {
-                    while (bell_load_acquire_sys(&args.bell_dev->done_ticket) != expected) {
+                    // First resident merge CTA wins election to poll PCIe (avoids fixed-CTA deadlock).
+                    if (atomicCAS(args.merge_state_dev, state, claim_val) == state) {
+                        is_poller = true;
+                        return true;
+                    }
+                    return false;
+                },
+                64u);
+            if (!claimed_or_done) {
+                aborted = 1u;
+            } else if (is_poller) {
+                const bool done = sync::bounded_spin_wait(
+                    [&] {
                         if (bell_load_acquire_sys(&args.bell_dev->abort) != 0u) {
                             aborted = 1u;
-                            break;
+                            return true;
                         }
-                        gpu_spin_pause();
-                    }
-                }
+                        return bell_load_acquire_sys(&args.bell_dev->done_ticket) == expected;
+                    },
+                    64u);
+                if (!done) aborted = 1u;
                 gpu_store_release_u32(args.merge_state_dev, (expected << 2) | 2u | aborted);
             } else if (aborted == 0u) {
-                while (bell_load_acquire_sys(&args.bell_dev->done_ticket) != expected) {
-                    if (bell_load_acquire_sys(&args.bell_dev->abort) != 0u) {
-                        aborted = 1u;
-                        break;
-                    }
-                    gpu_spin_pause();
-                }
+                const bool done = sync::bounded_spin_wait(
+                    [&] {
+                        if (bell_load_acquire_sys(&args.bell_dev->abort) != 0u) {
+                            aborted = 1u;
+                            return true;
+                        }
+                        return bell_load_acquire_sys(&args.bell_dev->done_ticket) == expected;
+                    },
+                    64u);
+                if (!done) aborted = 1u;
             }
         }
         sh_abort = aborted;

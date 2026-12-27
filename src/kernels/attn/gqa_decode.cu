@@ -171,7 +171,7 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
     if (!active_q) return;
 
     if (splits == 1) {
-        const float inv_l = l_sum > 0.0f ? __fdividef(1.0f, l_sum) : 0.0f;
+        const float inv_l = safe_inv_l(l_sum);
         const uint16_t* const gate_ptr =
             gate != nullptr
                 ? (gate + static_cast<std::size_t>(mi) * gate_row_stride +
@@ -269,7 +269,7 @@ gqa_reduce_splits_kernel(const float* __restrict__ partials, const uint16_t* __r
             for (int off = 16; off > 0; off >>= 1) {
                 l_tot += __shfl_xor_sync(0xFFFFFFFFu, l_tot, off);
             }
-            if (lane == 0) s_inv_l = (l_tot > 0.0f) ? __fdividef(1.0f, l_tot) : 0.0f;
+            if (lane == 0) s_inv_l = safe_inv_l(l_tot);
         }
         __syncthreads();
         inv_l = s_inv_l;
@@ -309,7 +309,7 @@ gqa_reduce_splits_kernel(const float* __restrict__ partials, const uint16_t* __r
         __syncthreads();
 
         const float l_tot = (s_wl[0] + s_wl[1]) + (s_wl[2] + s_wl[3]);
-        inv_l = l_tot > 0.0f ? __fdividef(1.0f, l_tot) : 0.0f;
+        inv_l = safe_inv_l(l_tot);
     }
 
     if constexpr (!IsSeal) {

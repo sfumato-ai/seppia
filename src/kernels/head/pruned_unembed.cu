@@ -5,6 +5,7 @@
 #include "kernels/common/atomic.cuh"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/numerics.cuh"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/common/topk.cuh"
 #include "kernels/dense/s8tc_tiles.cuh"
@@ -947,8 +948,9 @@ prep_query_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, int col
     const float h_norm = scalar_out[0];
     const float h_max = scalar_out[1];
     constexpr int32_t k_qmax = k_use_s8 ? k_s8_qmax : k_b16_max;
-    const float delta = (h_max > 0.0f) ? (h_max * (1.0f / static_cast<float>(k_qmax))) : 0.0f;
-    const float inv_delta = (delta > 0.0f) ? (1.0f / delta) : 0.0f;
+    float delta = 0.0f;
+    float inv_delta = 0.0f;
+    (void)safe_quant_scale<k_qmax>(h_max, delta, inv_delta);
 
     float hat_sq = 0.0f;
     float err_sq = 0.0f;

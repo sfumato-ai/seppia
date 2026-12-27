@@ -101,9 +101,7 @@ struct MissContext {
 };
 
 bool is_block_scaled_moe_fmt(weights::ExpertFormat fmt) noexcept {
-    return fmt == weights::ExpertFormat::nvfp4 || fmt == weights::ExpertFormat::mxfp4 ||
-           fmt == weights::ExpertFormat::mxfp8 || fmt == weights::ExpertFormat::mxfp8_block32 ||
-           fmt == weights::ExpertFormat::fp8_block;
+    return weights::expert_has_cap(fmt, weights::QuantCap::block_scaled);
 }
 
 template <typename LaunchFn>

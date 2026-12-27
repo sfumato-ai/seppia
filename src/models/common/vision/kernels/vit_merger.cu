@@ -740,7 +740,7 @@ residual_layernorm_kernel(const float* __restrict__ y, const float* __restrict__
     const vc::FloatDD vsum =
         vc::block_sum_dd<k_row_warps>(vc::dd_sum4(d0 * d0, d1 * d1, d2 * d2, d3 * d3), smem_dd);
     const float var = __fadd_rn(__fmul_rn(vsum.hi, inv_n), __fmul_rn(vsum.lo, inv_n));
-    const float inv_std = rsqrtf(var + k_ln_eps);
+    const float inv_std = safe_rmsnorm_inv(var, k_ln_eps);
     const float4 lw = *reinterpret_cast<const float4*>(ln_w + c);
     const float4 lb = *reinterpret_cast<const float4*>(ln_b + c);
     const float4 ny = make_float4(fmaf(d0 * inv_std, lw.x, lb.x), fmaf(d1 * inv_std, lw.y, lb.y),

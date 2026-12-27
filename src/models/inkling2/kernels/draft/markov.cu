@@ -1,6 +1,7 @@
 #include "models/inkling2/kernels/draft/draft.h"
 
 #include "core/check.h"
+#include "kernels/common/sync.cuh"
 #include "models/inkling2/kernels/draft/device.cuh"
 
 #include <cmath>
@@ -488,40 +489,9 @@ __device__ __forceinline__ void markov_rnn_step_row(
     }
 }
 
-// Acquire/release PTX grid barrier publishes state/latent/picks across CTAs without __threadfence().
-__device__ __forceinline__ uint32_t atom_acq_rel_add_u32(uint32_t* ptr, uint32_t val) {
-    uint32_t old;
-    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
-                 : "=r"(old)
-                 : "l"(ptr), "r"(val)
-                 : "memory");
-    return old;
-}
-
-__device__ __forceinline__ uint32_t ld_acquire_u32(const uint32_t* ptr) {
-    uint32_t v;
-    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
-    return v;
-}
-
-__device__ __forceinline__ void st_release_u32(uint32_t* ptr, uint32_t v) {
-    asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(ptr), "r"(v) : "memory");
-}
-
-__device__ __forceinline__ void grid_barrier(uint32_t* bar, uint32_t expected, uint32_t& gen) {
-    __syncthreads();
-    ++gen;
-    if (threadIdx.x == 0) {
-        if (atom_acq_rel_add_u32(&bar[0], 1u) + 1u == expected) {
-            bar[0] = 0u;
-            st_release_u32(&bar[1], gen);
-        } else {
-            while (ld_acquire_u32(&bar[1]) != gen) {
-                asm volatile("nanosleep.u32 32;");
-            }
-        }
-    }
-    __syncthreads();
+__device__ __forceinline__ void grid_barrier(seppia::kernels::sync::CoopGrid coop, uint32_t* bar,
+                                             uint32_t expected, uint32_t& gen) {
+    (void)seppia::kernels::sync::coop_grid_barrier(coop, bar, expected, gen);
 }
 
 struct FrontierItem {
@@ -689,7 +659,8 @@ __device__ __forceinline__ void markov_accum_softmax_sum(
 
 template <bool k_is_int8, bool k_tree>
 __global__ void __launch_bounds__(256, 2)
-    markov_decode_kernel(const uint16_t* __restrict__ rnn_w, const uint16_t* __restrict__ rnn_b,
+    markov_decode_kernel(seppia::kernels::sync::CoopGrid coop, const uint16_t* __restrict__ rnn_w,
+                         const uint16_t* __restrict__ rnn_b,
                          const uint16_t* __restrict__ w1_rows,
                          const uint16_t* __restrict__ w1_anchor,
                          const int32_t* __restrict__ tok_to_row, const float* __restrict__ part,
@@ -710,7 +681,7 @@ __global__ void __launch_bounds__(256, 2)
     pdl_wait();
 
     float* sum_buf = reinterpret_cast<float*>(bar + 4);
-    if (threadIdx.x == 0) sh_gen = ld_acquire_u32(&bar[1]);
+    if (threadIdx.x == 0) sh_gen = seppia::kernels::sync::ld_acquire_gpu_u32(&bar[1]);
     if (blockIdx.x == 0 && threadIdx.x < k_gamma) {
         picks[threadIdx.x] = 0ull;
         sum_buf[threadIdx.x] = 0.0f;
@@ -758,7 +729,7 @@ __global__ void __launch_bounds__(256, 2)
             markov_rnn_step_row(in_state, step + 1, cur_depth, rnn_row, lane, wa_reg, wb_reg,
                                 rb_reg, w1, part, state, latent);
         }
-        grid_barrier(bar, gridDim.x, gen);
+        grid_barrier(coop, bar, gridDim.x, gen);
 
         float m_local = -INFINITY;
         float l_local = 0.0f;
@@ -795,12 +766,12 @@ __global__ void __launch_bounds__(256, 2)
                               static_cast<unsigned long long>(c0));
                 }
             }
-            grid_barrier(bar, gridDim.x, gen);
+            grid_barrier(coop, bar, gridDim.x, gen);
 
             markov_accum_softmax_sum<k_groups>(g_local, g_lane, m_local, l_local,
                                                unpack_argmax_score(picks[step]), scratch,
                                                &sum_buf[step]);
-            grid_barrier(bar, gridDim.x, gen);
+            grid_barrier(coop, bar, gridDim.x, gen);
 
             if (blockIdx.x == 0 && threadIdx.x == 0) {
                 uint64_t g0 = 0ull, g1 = 0ull, g2 = 0ull;
@@ -844,7 +815,7 @@ __global__ void __launch_bounds__(256, 2)
                 tw->node_reach[nxt] = pick.reach;
                 tw->node_raw_p[nxt] = pick.raw_p;
             }
-            if (step < k_gamma - 1) grid_barrier(bar, gridDim.x, gen);
+            if (step < k_gamma - 1) grid_barrier(coop, bar, gridDim.x, gen);
         } else {
             const bool store_logit = !is_greedy || (step == k_gamma - 1);
             uint64_t best = 0ull;
@@ -881,7 +852,7 @@ __global__ void __launch_bounds__(256, 2)
                               static_cast<unsigned long long>(cta_best));
                 }
             }
-            grid_barrier(bar, gridDim.x, gen);
+            grid_barrier(coop, bar, gridDim.x, gen);
 
             if (is_greedy && step < k_gamma - 1) {
                 markov_accum_softmax_sum<k_groups>(g_local, g_lane, m_local, l_local,
@@ -1190,17 +1161,13 @@ int markov_decode_grid_ctas(int sms) {
         reinterpret_cast<const void*>(markov_decode_kernel<true, false>),
         reinterpret_cast<const void*>(markov_decode_kernel<true, true>),
     };
-    int min_active = 0;
+    int min_blocks = 0;
     for (const void* fn : variants) {
-        int active = 0;
-        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, fn, 256, 0) != cudaSuccess ||
-            active <= 0) {
-            (void)cudaGetLastError();
-            return 0;
-        }
-        min_active = (min_active == 0) ? active : std::min(min_active, active);
+        const int cap = seppia::kernels::sync::max_coop_grid_blocks(fn, 256, 0);
+        if (cap <= 0) return 0;
+        min_blocks = (min_blocks == 0) ? cap : std::min(min_blocks, cap);
     }
-    const int max_resident = std::min(128, min_active * sms);
+    const int max_resident = std::min(128, min_blocks);
     return (max_resident / 32) * 32;
 }
 
@@ -1231,50 +1198,24 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
                      tokens != nullptr && confidences != nullptr && qstats != nullptr &&
                      p != nullptr && barrier_ws != nullptr,
                  "draft::markov_decode: null pointer");
-    int dev = 0;
-    CUDA_CHECK(cudaGetDevice(&dev));
-    int coop_support = 0;
-    int sms = 0;
-    CUDA_CHECK(cudaDeviceGetAttribute(&coop_support, cudaDevAttrCooperativeLaunch, dev));
-    CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    SEPPIA_CHECK(coop_support != 0,
-                 "draft::markov_decode: cooperative launch required for grid_barrier");
     const dim3 block(256);
     const bool use_tree = (tree_out != nullptr && tree_ws != nullptr);
     dispatch_bool(fold_scales != nullptr, [&](auto i8_c) {
         dispatch_bool(use_tree, [&](auto tree_c) {
             auto kernel = markov_decode_kernel<decltype(i8_c)::value, decltype(tree_c)::value>;
-            int active = 0;
-            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                &active, reinterpret_cast<const void*>(kernel), 256, 0));
-            const int max_resident = (std::min(128, active * sms) / 32) * 32;
+            const int cap = seppia::kernels::sync::max_coop_grid_blocks(
+                reinterpret_cast<const void*>(kernel), 256, 0);
+            const int max_resident = (std::min(128, cap) / 32) * 32;
             const int launch_ctas = std::min(grid_ctas, max_resident);
             SEPPIA_CHECK(launch_ctas >= 32,
                          "draft::markov_decode: insufficient cooperative residency for 32 CTAs");
-            cudaLaunchConfig_t cfg{};
-            cfg.gridDim = dim3(static_cast<unsigned>(launch_ctas));
-            cfg.blockDim = block;
-            cfg.dynamicSmemBytes = 0;
-            cfg.stream = stream;
-            cudaLaunchAttribute attrs[2]{};
-            int n = 0;
-            attrs[n].id = cudaLaunchAttributeCooperative;
-            attrs[n].val.cooperative = 1;
-            ++n;
-            if (enable_pdl && pdl_device_enabled()) {
-                attrs[n].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-                attrs[n].val.programmaticStreamSerializationAllowed = 1;
-                ++n;
-            }
-            cfg.attrs = attrs;
-            cfg.numAttrs = n;
-            CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, rnn_w_bf16, rnn_b_bf16, w1_rows_bf16,
-                                          w1_anchor_bf16, tok_to_row, part_f32, fold_w,
-                                          fold_scales, fold_b_bf16, cand_val, cand_idx, cand_row,
-                                          state_bf16, latent_bf16, cand_logits, picks, prev_cand,
-                                          draft_logits, logits_stride_elems, tokens, confidences,
-                                          qstats, p, barrier_ws, min_confidence, tree_out,
-                                          static_cast<TreeWs*>(tree_ws)));
+            seppia::kernels::sync::launch_coop(
+                kernel, dim3(static_cast<unsigned>(launch_ctas)), block, 0, stream, enable_pdl,
+                rnn_w_bf16, rnn_b_bf16, w1_rows_bf16, w1_anchor_bf16, tok_to_row, part_f32, fold_w,
+                fold_scales, fold_b_bf16, cand_val, cand_idx, cand_row, state_bf16, latent_bf16,
+                cand_logits, picks, prev_cand, draft_logits, logits_stride_elems, tokens,
+                confidences, qstats, p, barrier_ws, min_confidence, tree_out,
+                static_cast<TreeWs*>(tree_ws));
         });
     });
 }

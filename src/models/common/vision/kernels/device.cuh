@@ -3,6 +3,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/mma.cuh"
+#include "kernels/common/numerics.cuh"
 
 #include <cuda_runtime.h>
 
@@ -93,7 +94,7 @@ __device__ __forceinline__ float4 layernorm_row4(const float* x, const float* __
     const float d3 = __fsub_rn(__fsub_rn(v.w, mean_hi), mean_lo);
     const FloatDD vsum = block_sum_dd<k_warps>(dd_sum4(d0 * d0, d1 * d1, d2 * d2, d3 * d3), smem);
     const float var = __fadd_rn(__fmul_rn(vsum.hi, inv_n), __fmul_rn(vsum.lo, inv_n));
-    const float r = rsqrtf(var + eps);
+    const float r = safe_rmsnorm_inv(var, eps);
     const float4 w4 = *reinterpret_cast<const float4*>(w + c);
     const float4 b4 = *reinterpret_cast<const float4*>(b + c);
     return make_float4(fmaf(d0 * r, w4.x, b4.x), fmaf(d1 * r, w4.y, b4.y),

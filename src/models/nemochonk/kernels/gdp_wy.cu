@@ -5,6 +5,7 @@
 #include "core/math.h"
 #include "kernels/common/dispatch.cuh"
 #include "kernels/common/mma.cuh"
+#include "kernels/common/numerics.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -151,29 +152,13 @@ __device__ __forceinline__ float sigmoid_f32(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
-// 3-term BF16 split reproduces all 24 FP32 significand bits across the full FP32 exponent range.
 __device__ __forceinline__ void split_bf16_3(float x, uint16_t& b0, uint16_t& b1, uint16_t& b2) {
-    const __nv_bfloat16 h0 = __float2bfloat16_rn(x);
-    b0 = *reinterpret_cast<const uint16_t*>(&h0);
-    const float r1 = x - __bfloat162float(h0);
-    const __nv_bfloat16 h1 = __float2bfloat16_rn(r1);
-    b1 = *reinterpret_cast<const uint16_t*>(&h1);
-    const __nv_bfloat16 h2 = __float2bfloat16_rn(r1 - __bfloat162float(h1));
-    b2 = *reinterpret_cast<const uint16_t*>(&h2);
+    kernels::split_bf16_3_sat(x, b0, b1, b2);
 }
 
 __device__ __forceinline__ void split_bf16x2_3(float x0, float x1, uint32_t& p0, uint32_t& p1,
                                                uint32_t& p2) {
-    const __nv_bfloat162 b0 = __floats2bfloat162_rn(x0, x1);
-    p0 = *reinterpret_cast<const uint32_t*>(&b0);
-    const float2 f0 = __bfloat1622float2(b0);
-    const float r0 = x0 - f0.x;
-    const float r1 = x1 - f0.y;
-    const __nv_bfloat162 b1 = __floats2bfloat162_rn(r0, r1);
-    p1 = *reinterpret_cast<const uint32_t*>(&b1);
-    const float2 f1 = __bfloat1622float2(b1);
-    const __nv_bfloat162 b2 = __floats2bfloat162_rn(r0 - f1.x, r1 - f1.y);
-    p2 = *reinterpret_cast<const uint32_t*>(&b2);
+    kernels::split_bf16x2_3_sat(x0, x1, p0, p1, p2);
 }
 
 __device__ __forceinline__ void pack_reg16x8_bf16_3(const float (&y)[4], uint32_t (&b0)[2],
@@ -312,7 +297,7 @@ gdp_prefill_prepare_kernel(const __nv_bfloat16* __restrict__ qkv,
                 __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
             const float nsq = warp_sum(
                 fmaf(lo.x, lo.x, fmaf(lo.y, lo.y, fmaf(hi2.x, hi2.x, hi2.y * hi2.y))));
-            inv_q_val = rsqrtf(nsq + k_l2_eps) * k_q_scale;
+            inv_q_val = kernels::safe_rmsnorm_inv(nsq, k_l2_eps) * k_q_scale;
         }
         if (lane == 0) smem.inv_q[ct] = inv_q_val;
     }
@@ -347,7 +332,9 @@ gdp_prefill_prepare_kernel(const __nv_bfloat16* __restrict__ qkv,
                 if (col < row) {
                     smem.a_mat[row][col] = cs[nt][q_i];
                 } else if (col == row) {
-                    smem.inv_k[row] = (row < valid * k_r) ? rsqrtf(cs[nt][q_i] + k_l2_eps) : 0.0f;
+                    smem.inv_k[row] =
+                        (row < valid * k_r) ? kernels::safe_rmsnorm_inv(cs[nt][q_i], k_l2_eps)
+                                            : 0.0f;
                     smem.a_mat[row][col] = 0.0f;
                 } else {
                     smem.a_mat[row][col] = 0.0f;

@@ -163,7 +163,7 @@ __device__ __forceinline__ void gqa_emit_out_or_partial(
     uint16_t* __restrict__ out, float (&o0)[4], float (&o1)[4], float m_val, float l_val,
     int lane) {
     if (splits == 1) {
-        const float inv_l = l_val > 0.0f ? __fdividef(1.0f, l_val) : 0.0f;
+        const float inv_l = safe_inv_l(l_val);
         const uint16_t* const gate_ptr =
             gate != nullptr ? (gate + static_cast<std::size_t>(mi) * gate_row_stride +
                                static_cast<std::size_t>(hq) * gate_head_stride)

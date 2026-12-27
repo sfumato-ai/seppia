@@ -14,23 +14,7 @@ namespace seppia::kernels {
 inline constexpr int k_wgemm_q8_tn = 128;
 
 constexpr int wgemm_q8_k_align(ExpertFormat fmt) noexcept {
-    switch (fmt) {
-        case ExpertFormat::q4_0:
-        case ExpertFormat::q8_0:
-        case ExpertFormat::iq4_nl:
-        case ExpertFormat::mxfp4:
-            return 128;
-        case ExpertFormat::q2_k:
-        case ExpertFormat::iq3_s:
-        case ExpertFormat::iq4_xs:
-        case ExpertFormat::q4_k:
-        case ExpertFormat::q5_k:
-        case ExpertFormat::q6_k:
-        case ExpertFormat::q3_k:
-            return 256;
-        default:
-            return 0;
-    }
+    return weights::expert_spec(fmt).wgemm_q8_k_align;
 }
 
 constexpr bool wgemm_q8_supported_shape(ExpertFormat fmt, GateUpLayout layout, bool is_up, int m,

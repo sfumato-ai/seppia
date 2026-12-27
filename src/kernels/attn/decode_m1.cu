@@ -445,14 +445,15 @@ __global__ void __launch_bounds__(k_m1_nt, 4) decode_m1_kernel(const M1Params p)
     if (p.use_cluster) {
         asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
         cluster_reduce_decode<k_gqa>(p.part, sm + L::k_sink, sm + L::k_gate, p.out, g, rank, cs, tid);
-        if (owner) owner_writes();
         pdl_launch_dependents();
+        if (owner) owner_writes();
         return;
     }
 #endif
 
     __shared__ uint32_t s_last;
     if (!split_barrier_last(p.counters + 1 + g, cs, tid, s_last)) {
+        pdl_launch_dependents();
         if (owner) owner_writes();
         return;
     }
