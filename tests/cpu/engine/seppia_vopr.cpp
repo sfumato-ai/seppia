@@ -658,6 +658,18 @@ void test_all_12_fault_points_m10() {
 
     // 8. http_midstream_rst (Recoverable)
     {
+        {
+            int warm_port = 0;
+            const os::SocketHandle warm_srv = os::listen_tcp("127.0.0.1", 0, 1, warm_port);
+            if (warm_srv != os::k_invalid_socket && warm_port > 0) {
+                const os::SocketHandle warm_cli =
+                    os::connect_tcp_ip("127.0.0.1", static_cast<uint16_t>(warm_port), 2000);
+                const os::SocketHandle warm_acc = os::accept_nonblock(warm_srv);
+                if (warm_acc != os::k_invalid_socket) os::close_socket(warm_acc);
+                if (warm_cli != os::k_invalid_socket) os::close_socket(warm_cli);
+                os::close_socket(warm_srv);
+            }
+        }
         const uint64_t fds_before = os::fd_limit_info().open_fds;
         int port = 0;
         const os::SocketHandle srv = os::listen_tcp("127.0.0.1", 0, 4, port);

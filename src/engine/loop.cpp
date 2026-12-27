@@ -29,6 +29,37 @@ constexpr double k_max_decode_credit_ms = 250.0;
 constexpr double k_min_credit_eps_ms = 1e-6;
 constexpr std::size_t k_max_sync_park_branches = 8;
 
+std::exception_ptr clone_exception(const std::exception_ptr& ep) noexcept {
+    if (!ep) return nullptr;
+    try {
+        std::rethrow_exception(ep);
+    } catch (const DeviceError& e) {
+        return std::make_exception_ptr(e);
+    } catch (const admission::Exhausted& e) {
+        return std::make_exception_ptr(e);
+    } catch (const std::invalid_argument& e) {
+        return std::make_exception_ptr(e);
+    } catch (const std::out_of_range& e) {
+        return std::make_exception_ptr(e);
+    } catch (const std::logic_error& e) {
+        return std::make_exception_ptr(e);
+    } catch (const std::bad_alloc& e) {
+        return std::make_exception_ptr(e);
+    } catch (const std::runtime_error& e) {
+        return std::make_exception_ptr(e);
+    } catch (const std::exception& e) {
+        return std::make_exception_ptr(std::runtime_error(e.what()));
+    } catch (...) {
+        return std::make_exception_ptr(
+            std::runtime_error("engine::Loop: unknown worker exception"));
+    }
+}
+
+std::exception_ptr take_recipient_exception(std::exception_ptr& ep,
+                                            std::size_t remaining) noexcept {
+    return remaining <= 1 ? std::move(ep) : clone_exception(ep);
+}
+
 bool is_current_source(const tier::Store& store, const tier::Meta& source) {
     const auto current = store.meta(source.id);
     if (current.get() == &source) return true;
@@ -810,39 +841,41 @@ void Loop::handle_worker_exception(std::exception_ptr ep, bool known_fatal) noex
     }
     has_batch_prev_step_end_ = false;
     discard_pending_batch_draft();
+    std::deque<std::shared_ptr<Request>> failed_waiting;
+    std::deque<std::shared_ptr<ControlCmd>> failed_cmds;
+    if (fatal_device_error_.load(std::memory_order_acquire)) {
+        std::lock_guard lock(mu_);
+        failed_waiting.swap(waiting_);
+        failed_cmds.swap(control_cmds_);
+        sync_waiting_gauges_locked();
+    }
+    std::size_t remaining = active_.size() + failed_waiting.size() + failed_cmds.size();
     while (!active_.empty()) {
+        std::exception_ptr slot_err = take_recipient_exception(ep, remaining--);
         try {
-            fail_active(active_.size() - 1, ep);
+            fail_active(active_.size() - 1, std::move(slot_err));
         } catch (...) {
             if (!active_.empty()) active_.pop_back();
             active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_release);
         }
     }
-    if (fatal_device_error_.load(std::memory_order_acquire)) {
-        std::deque<std::shared_ptr<Request>> failed_waiting;
-        std::deque<std::shared_ptr<ControlCmd>> failed_cmds;
+    for (auto& req : failed_waiting) {
+        std::exception_ptr owned_err = take_recipient_exception(ep, remaining--);
         {
-            std::lock_guard lock(mu_);
-            failed_waiting.swap(waiting_);
-            failed_cmds.swap(control_cmds_);
-            sync_waiting_gauges_locked();
+            std::lock_guard dlk(req->done_mu);
+            req->error = std::move(owned_err);
+            req->done = true;
         }
-        for (auto& req : failed_waiting) {
-            {
-                std::lock_guard dlk(req->done_mu);
-                req->error = ep;
-                req->done = true;
-            }
-            req->done_cv.notify_all();
+        req->done_cv.notify_all();
+    }
+    for (auto& cmd : failed_cmds) {
+        std::exception_ptr owned_err = take_recipient_exception(ep, remaining--);
+        {
+            std::lock_guard clk(cmd->mu);
+            cmd->error = std::move(owned_err);
+            cmd->done = true;
         }
-        for (auto& cmd : failed_cmds) {
-            {
-                std::lock_guard clk(cmd->mu);
-                cmd->error = ep;
-                cmd->done = true;
-            }
-            cmd->cv.notify_all();
-        }
+        cmd->cv.notify_all();
     }
 }
 
@@ -955,12 +988,18 @@ void Loop::worker_main() noexcept {
             }
             return;
         }
+        std::exception_ptr caught;
+        bool known_fatal = false;
         try {
             worker_tick();
         } catch (const DeviceError& e) {
-            handle_worker_exception(std::current_exception(), e.is_fatal());
+            known_fatal = e.is_fatal();
+            caught = std::make_exception_ptr(e);
         } catch (...) {
-            handle_worker_exception(std::current_exception(), false);
+            caught = std::current_exception();
+        }
+        if (caught) {
+            handle_worker_exception(std::move(caught), known_fatal);
         }
     }
 }
@@ -973,6 +1012,8 @@ void Loop::handle_control_cmds() {
         cmd = std::move(control_cmds_.front());
         control_cmds_.pop_front();
     }
+    std::exception_ptr cmd_err;
+    bool cmd_fatal = false;
     try {
         if (ops_.drain_stream) ops_.drain_stream();
         if (cmd->kind == ControlCmd::Kind::force_park) {
@@ -1009,23 +1050,23 @@ void Loop::handle_control_cmds() {
             }
         }
     } catch (const DeviceError& e) {
-        if (e.is_fatal() || check_device_fatal_noexcept()) {
-            fatal_device_error_.store(true, std::memory_order_release);
-        }
-        cmd->error = std::current_exception();
+        cmd_fatal = e.is_fatal() || check_device_fatal_noexcept();
+        if (cmd_fatal) fatal_device_error_.store(true, std::memory_order_release);
+        cmd_err = std::make_exception_ptr(e);
     } catch (...) {
-        if (check_device_fatal_noexcept()) {
-            fatal_device_error_.store(true, std::memory_order_release);
-        }
-        cmd->error = std::current_exception();
+        cmd_fatal = check_device_fatal_noexcept();
+        if (cmd_fatal) fatal_device_error_.store(true, std::memory_order_release);
+        cmd_err = std::current_exception();
     }
+    std::exception_ptr fatal_drain_err = cmd_fatal ? clone_exception(cmd_err) : nullptr;
     {
         std::lock_guard clk(cmd->mu);
+        cmd->error = std::move(cmd_err);
         cmd->done = true;
     }
     cmd->cv.notify_all();
-    if (cmd->error && fatal_device_error_.load(std::memory_order_acquire)) {
-        handle_worker_exception(cmd->error, true);
+    if (fatal_drain_err) {
+        handle_worker_exception(std::move(fatal_drain_err), true);
     }
 }
 
@@ -1122,7 +1163,7 @@ void Loop::try_admit_waiting() {
             ++tick_progress_events_;
             continue;
         }
-        auto fail_admit_front = [&](const std::exception_ptr& ep, bool known_fatal) {
+        auto fail_admit_front = [&](std::exception_ptr ep, bool known_fatal) {
             if (known_fatal || check_device_fatal_noexcept()) {
                 fatal_device_error_.store(true, std::memory_order_release);
             }
@@ -1141,23 +1182,26 @@ void Loop::try_admit_waiting() {
             }
             {
                 std::lock_guard dlk(cand->done_mu);
-                cand->error = ep;
+                cand->error = std::move(ep);
                 cand->done = true;
             }
             cand->done_cv.notify_all();
             ++tick_progress_events_;
         };
         auto try_admit_front = [&](bool& out_admitted) -> bool {
+            std::exception_ptr admit_err;
+            bool admit_fatal = false;
             try {
                 out_admitted = admit_one(cand);
                 return true;
             } catch (const DeviceError& e) {
-                fail_admit_front(std::current_exception(), e.is_fatal());
-                return false;
+                admit_fatal = e.is_fatal();
+                admit_err = std::make_exception_ptr(e);
             } catch (...) {
-                fail_admit_front(std::current_exception(), false);
-                return false;
+                admit_err = std::current_exception();
             }
+            fail_admit_front(std::move(admit_err), admit_fatal);
+            return false;
         };
         bool admitted = false;
         if (!try_admit_front(admitted)) continue;
@@ -2080,6 +2124,7 @@ void Loop::step_prefill(ActiveReq& ar) {
 
     const auto t0 = now();
     models::PrefillResult pre{};
+    std::exception_ptr prefill_err;
     try {
         pre = runtime_.prefill(
             models::PrefillRequest{
@@ -2096,25 +2141,12 @@ void Loop::step_prefill(ActiveReq& ar) {
             drafter_);
     } catch (const DeviceError& e) {
         if (e.is_fatal() || check_device_fatal_noexcept()) throw;
-        try {
-            runtime_.recover();
-        } catch (...) {
-        }
-        if (ops_.drain_stream) {
-            try {
-                ops_.drain_stream();
-            } catch (...) {
-            }
-        }
-        for (std::size_t i = 0; i < active_.size(); ++i) {
-            if (active_[i].get() == &ar) {
-                fail_active(i, std::current_exception());
-                return;
-            }
-        }
-        return;
+        prefill_err = std::make_exception_ptr(e);
     } catch (...) {
         if (check_device_fatal_noexcept()) throw;
+        prefill_err = std::current_exception();
+    }
+    if (prefill_err) {
         try {
             runtime_.recover();
         } catch (...) {
@@ -2127,7 +2159,7 @@ void Loop::step_prefill(ActiveReq& ar) {
         }
         for (std::size_t i = 0; i < active_.size(); ++i) {
             if (active_[i].get() == &ar) {
-                fail_active(i, std::current_exception());
+                fail_active(i, std::move(prefill_err));
                 return;
             }
         }
@@ -2287,24 +2319,34 @@ void Loop::step_prefill_batch(std::size_t leader_idx, int decode_count) {
             } catch (...) {
             }
         }
+        std::vector<std::size_t> matched;
+        matched.reserve(packed.size());
         for (const PackedItem& item : packed) {
             for (std::size_t i = 0; i < active_.size(); ++i) {
                 if (active_[i].get() == item.active_req) {
-                    fail_active(i, ep);
+                    matched.push_back(i);
                     break;
                 }
             }
         }
+        std::sort(matched.begin(), matched.end(), std::greater<std::size_t>());
+        std::size_t rem = matched.size();
+        for (std::size_t idx : matched) {
+            fail_active(idx, take_recipient_exception(ep, rem--));
+        }
     };
+    std::exception_ptr packed_err;
     try {
         results = runtime_.prefill_batch(reqs, drafter_);
     } catch (const DeviceError& e) {
         if (e.is_fatal() || check_device_fatal_noexcept()) throw;
-        isolate_packed_failure(std::current_exception());
-        return;
+        packed_err = std::make_exception_ptr(e);
     } catch (...) {
         if (check_device_fatal_noexcept()) throw;
-        isolate_packed_failure(std::current_exception());
+        packed_err = std::current_exception();
+    }
+    if (packed_err) {
+        isolate_packed_failure(std::move(packed_err));
         return;
     }
     const auto t1 = now();
@@ -2387,7 +2429,7 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
             {
                 std::lock_guard dlk(active.req->done_mu);
                 if (!active.req->done) {
-                    active.req->error = std::current_exception();
+                    active.req->error = clone_exception(std::current_exception());
                     if (!active.req->error) {
                         active.req->error =
                             std::make_exception_ptr(std::runtime_error("finish_active aborted"));
@@ -2515,7 +2557,7 @@ void Loop::fail_active(std::size_t idx, std::exception_ptr ep) {
     }
     {
         std::lock_guard dlk(ar->req->done_mu);
-        ar->req->error = ep;
+        ar->req->error = std::move(ep);
         ar->req->done = true;
     }
     ar->req->done_cv.notify_all();
