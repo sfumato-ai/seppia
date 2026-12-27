@@ -813,6 +813,57 @@ struct SpillMoe::Impl {
         }
     }
 
+    void rebuild_active_prefill_staging(Stream compute_stream) {
+        if (!prefill.active) return;
+        cuda::DeviceGuard dev_guard(cfg.device_id);
+        if (compute_stream != nullptr) cuda::sync_setup(compute_stream);
+        if (prefill.stream != nullptr && prefill.stream != compute_stream) {
+            cuda::sync_setup(prefill.stream);
+        }
+        cuda::sync_setup(copy_stream.get());
+        prefill.stream = compute_stream;
+
+        prefill.bank_layer.fill(-1);
+        prefill.bank_wave.fill(-1);
+        prefill.bank_used.fill(false);
+        prefill.bank_done_recorded.fill(false);
+
+        prefill.off_experts.assign(layers.size(), {});
+        auto* map_all_ptr = prefill.miss_map.data();
+        const auto map_all_bytes = prefill.miss_map_all_dev.bytes();
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            const LayerRuntime& lr = layers[i];
+            const std::span<const int32_t> tab = lr.lru.expert_to_slot();
+            auto& off = prefill.off_experts[i];
+            int32_t* layer_map = map_all_ptr + lr.tab_offset;
+            if (lr.desc.is_drafter_layer) {
+                std::fill_n(layer_map, lr.desc.shape.experts, -1);
+                continue;
+            }
+            for (int e = 0; e < lr.desc.shape.experts; ++e) {
+                if (tab[static_cast<std::size_t>(e)] < 0) {
+                    layer_map[e] = static_cast<int32_t>(off.size());
+                    off.push_back(e);
+                } else {
+                    layer_map[e] = -1;
+                }
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(prefill.miss_map_all_dev.data(), map_all_ptr, map_all_bytes,
+                                   cudaMemcpyHostToDevice, copy_stream.get()));
+        cuda::sync_setup(copy_stream.get());
+
+        int first_layer = find_first_non_drafter_layer(prefill.active_layer + 1);
+        if (first_layer < 0) first_layer = find_first_non_drafter_layer(0);
+        if (first_layer >= 0) {
+            prefetch_prefill_bank(0, first_layer, 0);
+            const auto [second_layer, second_wave] = find_next_wave(first_layer, 0);
+            if (second_layer >= 0) {
+                prefetch_prefill_bank(1, second_layer, second_wave);
+            }
+        }
+    }
+
     std::size_t current_mapped_bytes() const noexcept {
         std::size_t total = 0;
         for (const LayerRuntime& lr : layers) {
@@ -859,6 +910,7 @@ struct SpillMoe::Impl {
                                            cudaMemcpyDeviceToHost, copy_stream.get()));
                 cuda::sync_download(copy_stream.get());
             }
+            prefill.active = false;
             if (!prefill.restore_slots.empty()) {
                 owner->restore_slots(prefill.restore_slots, prefill.stream, nullptr);
             }
@@ -1884,39 +1936,7 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
         }
     }
     impl.upload_slot_tables_async(compute_stream);
-    impl.prefill.off_experts.assign(impl.layers.size(), {});
-    auto* map_all_ptr = impl.prefill.miss_map.data();
-    const auto map_all_bytes = impl.prefill.miss_map_all_dev.bytes();
-    for (std::size_t i = 0; i < impl.layers.size(); ++i) {
-        const Impl::LayerRuntime& lr = impl.layers[i];
-        const std::span<const int32_t> tab = lr.lru.expert_to_slot();
-        auto& off = impl.prefill.off_experts[i];
-        int32_t* layer_map = map_all_ptr + lr.tab_offset;
-        if (lr.desc.is_drafter_layer) {
-            std::fill_n(layer_map, lr.desc.shape.experts, -1);
-            continue;
-        }
-        for (int e = 0; e < lr.desc.shape.experts; ++e) {
-            if (tab[static_cast<std::size_t>(e)] < 0) {
-                layer_map[e] = static_cast<int32_t>(off.size());
-                off.push_back(e);
-            } else {
-                layer_map[e] = -1;
-            }
-        }
-    }
-    CUDA_CHECK(cudaMemcpyAsync(impl.prefill.miss_map_all_dev.data(), map_all_ptr, map_all_bytes,
-                               cudaMemcpyHostToDevice, impl.copy_stream.get()));
-    cuda::sync_setup(impl.copy_stream.get());
-
-    const int first_layer = impl.find_first_non_drafter_layer(0);
-    if (first_layer >= 0) {
-        impl.prefetch_prefill_bank(0, first_layer, 0);
-        const auto [second_layer, second_wave] = impl.find_next_wave(first_layer, 0);
-        if (second_layer >= 0) {
-            impl.prefetch_prefill_bank(1, second_layer, second_wave);
-        }
-    }
+    impl.rebuild_active_prefill_staging(compute_stream);
     return guard;
 }
 
@@ -2023,10 +2043,12 @@ void SpillMoe::fence_lending(Stream stream) {
 
 void SpillMoe::commit_slots(std::span<const int> counts, Stream stream) {
     auto& impl = *impl_;
+    bool any_live_changed = false;
     for (std::size_t i = 0; i < counts.size(); ++i) {
         auto& lr = impl.layers.at(i);
         const int old_live = lr.live_slots;
         if (counts[i] == old_live) continue;
+        any_live_changed = true;
         Impl::clear_layer_claims(lr);
         lr.lru.resize_live_slots(counts[i]);
         lr.live_slots = counts[i];
@@ -2056,6 +2078,9 @@ void SpillMoe::commit_slots(std::span<const int> counts, Stream stream) {
     impl.upload_slot_tables_async(stream);
     const auto mapped = impl.current_mapped_bytes();
     impl.lent_bytes = impl.initial_vmm_bytes > mapped ? (impl.initial_vmm_bytes - mapped) : 0;
+    if (any_live_changed && impl.prefill.active) {
+        impl.rebuild_active_prefill_staging(stream);
+    }
 }
 
 void SpillMoe::fill(Stream stream) {

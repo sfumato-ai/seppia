@@ -1322,6 +1322,172 @@ void test_multiwave_prefill_staged_parity(GpuCtx& ctx) {
     SEPPIA_TEST_CHECK(rel_l2_err(f_ref, f_stg) < 1e-4);
 }
 
+void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
+    if (!cuda::vmm_supported(0)) return;
+    SyntheticTwoLayerMoe syn(ctx.stream.get(), 2048, 1024, 16, 4, 12);
+    auto spill = SpillMoe::create(syn.make_config(/*use_vmm=*/true), ctx.facts, ctx.stream.get());
+    if (spill->is_fallback_vmm()) return;
+    spill->fill(ctx.stream.get());
+    SEPPIA_TEST_EQ(spill->live_slots(0), 12);
+    SEPPIA_TEST_EQ(spill->live_slots(1), 12);
+
+    const int tokens = 32;
+    auto h_x = make_random_bf16_matrix(tokens, syn.hidden, 7771u);
+    std::vector<float> h_logits(static_cast<std::size_t>(tokens * syn.experts), -10.0f);
+    for (int t = 0; t < tokens; ++t) {
+        h_logits[static_cast<std::size_t>(t * syn.experts + 8)] = 5.0f;
+        h_logits[static_cast<std::size_t>(t * syn.experts + 9)] = 4.5f;
+        h_logits[static_cast<std::size_t>(t * syn.experts + 10)] = 4.0f;
+        h_logits[static_cast<std::size_t>(t * syn.experts + 11)] = 3.5f;
+    }
+
+    cuda::DeviceBuffer d_x(h_x.size() * sizeof(uint16_t));
+    cuda::DeviceBuffer d_logits(h_logits.size() * sizeof(float));
+    cuda::DeviceBuffer d_out_ref0(static_cast<std::size_t>(tokens * syn.hidden) * sizeof(uint16_t));
+    cuda::DeviceBuffer d_out_ref1(static_cast<std::size_t>(tokens * syn.hidden) * sizeof(uint16_t));
+    cuda::DeviceBuffer d_out_stg(static_cast<std::size_t>(tokens * syn.hidden) * sizeof(uint16_t));
+    CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x.data(), h_x.size() * sizeof(uint16_t),
+                               cudaMemcpyHostToDevice, ctx.stream.get()));
+    CUDA_CHECK(cudaMemcpyAsync(d_logits.data(), h_logits.data(), h_logits.size() * sizeof(float),
+                               cudaMemcpyHostToDevice, ctx.stream.get()));
+
+    const nn::MoE moe_ref0{syn.ref_views[0], nullptr, nullptr, &ctx.facts, &ctx.paths, syn.shape};
+    const nn::MoE moe_ref1{syn.ref_views[1], nullptr, nullptr, &ctx.facts, &ctx.paths, syn.shape};
+    const nn::MoE moe_sp0{spill->layer_gpu_view(0), nullptr, nullptr, &ctx.facts, &ctx.paths,
+                          syn.shape};
+    const nn::MoE moe_sp1{spill->layer_gpu_view(1), nullptr, nullptr, &ctx.facts, &ctx.paths,
+                          syn.shape};
+    nn::PrefillMissStage dummy{};
+    nn::Ctx m = nn::Ctx::measure();
+    moe_sp0.prefill(m, nn::Tensor<const __nv_bfloat16>{nullptr, tokens, syn.hidden},
+                    static_cast<const float*>(d_logits.data()),
+                    nn::Tensor<__nv_bfloat16>{nullptr, tokens, syn.hidden}, {}, nullptr,
+                    RouterScore::softmax, nullptr, &dummy);
+    cuda::Arena scratch(math::align_up(m.peak_bytes + (std::size_t{2} << 20), 4096u));
+
+    const auto run_ref = [&](const nn::MoE& moe_ref, cuda::DeviceBuffer& out_buf) {
+        nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
+        moe_ref.prefill(
+            c,
+            nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
+                                            tokens, syn.hidden},
+            static_cast<const float*>(d_logits.data()),
+            nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(out_buf.data()), tokens,
+                                      syn.hidden},
+            {}, nullptr, RouterScore::softmax);
+    };
+    run_ref(moe_ref0, d_out_ref0);
+    run_ref(moe_ref1, d_out_ref1);
+
+    std::vector<uint16_t> h_ref0(static_cast<std::size_t>(tokens * syn.hidden));
+    std::vector<uint16_t> h_ref1(static_cast<std::size_t>(tokens * syn.hidden));
+    CUDA_CHECK(cudaMemcpyAsync(h_ref0.data(), d_out_ref0.data(), h_ref0.size() * sizeof(uint16_t),
+                               cudaMemcpyDeviceToHost, ctx.stream.get()));
+    CUDA_CHECK(cudaMemcpyAsync(h_ref1.data(), d_out_ref1.data(), h_ref1.size() * sizeof(uint16_t),
+                               cudaMemcpyDeviceToHost, ctx.stream.get()));
+    cuda::sync_download(ctx.stream.get());
+    std::vector<float> f_ref0(h_ref0.size());
+    std::vector<float> f_ref1(h_ref1.size());
+    for (std::size_t i = 0; i < h_ref0.size(); ++i) {
+        f_ref0[i] = bf16_bits_to_f32(h_ref0[i]);
+        f_ref1[i] = bf16_bits_to_f32(h_ref1[i]);
+    }
+
+    auto& ledger = cuda::memory_ledger();
+    const admission::Resource dev_res{admission::ResourceKind::device, 0};
+    ledger.refresh(cuda::observe_memory, false, {&dev_res, 1});
+    const std::size_t owned_before = ledger.inspect(dev_res).value().account.owned_bytes;
+
+    const auto verify_partition_and_parity = [&](SpillMoe::PrefillGuard& guard, int layer_idx,
+                                                 const nn::MoE& moe_sp,
+                                                 const std::vector<float>& f_ref) {
+        CUDA_CHECK(cudaMemsetAsync(d_out_stg.data(), 0, d_out_stg.bytes(), ctx.stream.get()));
+        CUDA_CHECK(cudaMemsetAsync(scratch.data(), 0, scratch.capacity_bytes(), ctx.stream.get()));
+        const auto st = guard.stage_layer(layer_idx, ctx.stream.get());
+        std::vector<int32_t> h_slot(static_cast<std::size_t>(syn.experts));
+        std::vector<int32_t> h_miss(static_cast<std::size_t>(syn.experts));
+        CUDA_CHECK(cudaMemcpyAsync(h_slot.data(), st.slot_table_dev,
+                                   h_slot.size() * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                   ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(h_miss.data(), st.miss_slot_map_dev,
+                                   h_miss.size() * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                   ctx.stream.get()));
+        cuda::sync_download(ctx.stream.get());
+        for (int e = 0; e < syn.experts; ++e) {
+            const bool is_res = h_slot[static_cast<std::size_t>(e)] >= 0;
+            const bool is_miss = h_miss[static_cast<std::size_t>(e)] >= 0;
+            SEPPIA_TEST_CHECK(is_res != is_miss);
+        }
+        {
+            nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
+            moe_sp.prefill(
+                c,
+                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
+                                                tokens, syn.hidden},
+                static_cast<const float*>(d_logits.data()),
+                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_stg.data()),
+                                          tokens, syn.hidden},
+                {}, nullptr, RouterScore::softmax, nullptr, &st);
+        }
+        std::vector<uint16_t> h_stg(f_ref.size());
+        CUDA_CHECK(cudaMemcpyAsync(h_stg.data(), d_out_stg.data(), h_stg.size() * sizeof(uint16_t),
+                                   cudaMemcpyDeviceToHost, ctx.stream.get()));
+        cuda::sync_download(ctx.stream.get());
+        std::vector<float> f_stg(h_stg.size());
+        for (std::size_t i = 0; i < h_stg.size(); ++i) f_stg[i] = bf16_bits_to_f32(h_stg[i]);
+        SEPPIA_TEST_CHECK(rel_l2_err(f_stg, f_ref) < 1e-2);
+    };
+
+    {
+        VramLoan scratch_loan;
+        auto spill_guard =
+            spill->begin_prefill(spill->crossover_tokens() + 64, 0, ctx.stream.get());
+        SEPPIA_TEST_CHECK(spill_guard.is_staged());
+
+        ReclaimTargets targets{};
+        targets.stream = ctx.stream.get();
+        targets.spill_moe = spill.get();
+        bool first_query = true;
+        targets.query_free_vram_bytes = [&]() -> std::optional<std::size_t> {
+            if (first_query) {
+                first_query = false;
+                return std::size_t{0};
+            }
+            return std::size_t{1} << 30;
+        };
+        scratch_loan = reclaim_vram(targets, std::size_t{36} << 20);
+        SEPPIA_TEST_CHECK(scratch_loan.is_armed());
+        SEPPIA_TEST_CHECK(spill->lent_bytes() > 0);
+        SEPPIA_TEST_CHECK(spill->live_slots(0) < 12);
+
+        verify_partition_and_parity(spill_guard, 0, moe_sp0, f_ref0);
+
+        const std::size_t deeper_lent =
+            spill->set_kv_lend_bytes(spill->lent_bytes() + (std::size_t{16} << 20),
+                                     ctx.stream.get());
+        SEPPIA_TEST_CHECK(deeper_lent >= spill->lent_bytes());
+        verify_partition_and_parity(spill_guard, 1, moe_sp1, f_ref1);
+
+        const std::size_t rem_mid = spill->set_kv_lend_bytes(0, ctx.stream.get());
+        SEPPIA_TEST_EQ(rem_mid, std::size_t{0});
+        SEPPIA_TEST_EQ(spill->live_slots(0), 12);
+        verify_partition_and_parity(spill_guard, 0, moe_sp0, f_ref0);
+
+        const std::size_t relend =
+            spill->set_kv_lend_bytes(std::size_t{24} << 20, ctx.stream.get());
+        SEPPIA_TEST_CHECK(relend > 0);
+        verify_partition_and_parity(spill_guard, 1, moe_sp1, f_ref1);
+    }
+
+    cuda::sync_setup(ctx.stream.get());
+    SEPPIA_TEST_EQ(spill->lent_bytes(), std::size_t{0});
+    SEPPIA_TEST_EQ(spill->live_slots(0), spill->max_slots(0));
+    SEPPIA_TEST_EQ(spill->live_slots(1), spill->max_slots(1));
+    ledger.refresh(cuda::observe_memory, false, {&dev_res, 1});
+    const std::size_t owned_after = ledger.inspect(dev_res).value().account.owned_bytes;
+    SEPPIA_TEST_EQ(owned_after, owned_before);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1346,5 +1512,6 @@ int main(int argc, char** argv) {
         test_spill_pcie_probe_4shot(ctx);
         test_vision_vram_guard_spill_borrow_and_raii_restore(ctx);
         test_multiwave_prefill_staged_parity(ctx);
+        test_active_prefill_guard_lend_and_restore_parity(ctx);
     });
 }
