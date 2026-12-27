@@ -1026,7 +1026,7 @@ void test_f4d_router_c02_c05_invariants() {
         router.close();
     }
 
-    {
+    if (os::supports_vmm_ram_parking()) {
         serve::RouterOptions opts;
         opts.max_loaded_models = 1;
         opts.ram_park_budget_bytes = 1;
