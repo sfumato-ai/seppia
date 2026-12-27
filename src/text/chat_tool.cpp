@@ -268,17 +268,36 @@ const Json* resolve_json_pointer(const Json& root, std::string_view ref) {
     return cur;
 }
 
-const Json* function_params_root(const Json& tools, std::string_view function) {
+const Json* function_params_root(const Json& tools, std::string_view function, bool include_members) {
     if (!tools.is_array()) return nullptr;
-    for (const Json& tool : tools) {
-        if (is_namespace(tool)) continue;
-        const Json& func = function_object(tool);
-        if (declared_name(func) != function) continue;
+    const auto parameters = [](const Json& func) {
         const Json* params = get_field(func, "parameters");
         if (params == nullptr) params = get_field(func, "input_schema");
         return params != nullptr && params->is_object() ? params : nullptr;
+    };
+    const Json* member = nullptr;
+    bool ambiguous = false;
+    for (const Json& tool : tools) {
+        if (!is_namespace(tool)) {
+            const Json& func = function_object(tool);
+            if (declared_name(func) == function) return parameters(func);
+            continue;
+        }
+        if (!include_members) continue;
+        const std::string_view ns = declared_name(tool);
+        if (ns.empty() || !function.starts_with(ns) || function.size() <= ns.size() + 1 ||
+            function[ns.size()] != '.') continue;
+        const Json* members = get_field(tool, "tools");
+        if (members == nullptr || !members->is_array()) continue;
+        const std::string_view name = function.substr(ns.size() + 1);
+        for (const Json& entry : *members) {
+            const Json& func = function_object(entry);
+            if (declared_name(func) != name) continue;
+            ambiguous = member != nullptr;
+            member = &func;
+        }
     }
-    return nullptr;
+    return member != nullptr && !ambiguous ? parameters(*member) : nullptr;
 }
 
 const Json* find_param_in_object_schema(const Json& node, const Json& root, std::string_view param,
@@ -325,8 +344,8 @@ struct ParamSchemaView {
 };
 
 ParamSchemaView param_schema_view(const Json& tools, std::string_view function,
-                                  std::string_view param) {
-    const Json* root = function_params_root(tools, function);
+                                  std::string_view param, bool include_members = false) {
+    const Json* root = function_params_root(tools, function, include_members);
     if (root == nullptr) return {};
     std::vector<const Json*> visited;
     const Json* found = find_param_in_object_schema(*root, *root, param, 0, visited);
@@ -370,7 +389,7 @@ bool object_schema_has_any_properties(const Json& node, const Json& root, int de
 }
 
 bool function_has_schema_properties(const Json& tools, std::string_view function) {
-    const Json* root = function_params_root(tools, function);
+    const Json* root = function_params_root(tools, function, false);
     if (root == nullptr) return false;
     std::vector<const Json*> visited;
     return object_schema_has_any_properties(*root, *root, 0, visited);
@@ -580,7 +599,7 @@ StringSchemaKind classify_string_schema(const Json& schema, const Json* root = n
 StringSchemaKind param_string_kind(const Json& tools, std::string_view function,
                                    std::string_view param, std::optional<bool> attr) {
     if (attr.has_value()) return {*attr, false};
-    const ParamSchemaView view = param_schema_view(tools, function, param);
+    const ParamSchemaView view = param_schema_view(tools, function, param, true);
     if (view.schema == nullptr) return {};
     return classify_string_schema(*view.schema, view.root);
 }
@@ -630,7 +649,7 @@ std::size_t trim_trailing_utf8_split(std::string_view buf, std::size_t cut) noex
 std::string coerce_param(const Json& tools, std::string_view function, std::string_view param,
                          std::string_view raw, bool force_non_string) {
     const ParamSchemaView view =
-        force_non_string ? ParamSchemaView{} : param_schema_view(tools, function, param);
+        force_non_string ? ParamSchemaView{} : param_schema_view(tools, function, param, true);
     const StringSchemaKind sk =
         view.schema != nullptr ? classify_string_schema(*view.schema, view.root) : StringSchemaKind{};
     if (sk.is_string) {

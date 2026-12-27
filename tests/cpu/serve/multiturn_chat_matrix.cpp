@@ -1012,7 +1012,7 @@ void test_muse_glimmer_repeated_tool_names_100x_http_multiturn() {
     };
     const ToolCalls expected_t2_oa = {
         {"Bash", Json{{"cmd", "777"}}},
-        {"search.search", Json{{"q", 7}}},
+        {"search.search", Json{{"q", "7"}}},
         {"ambig.ambig", Json{{"k", 7}}},
         {"Unknown.Unknown", Json{{"k", 7}}},
     };
@@ -1036,7 +1036,7 @@ void test_muse_glimmer_repeated_tool_names_100x_http_multiturn() {
     const Json search_ns = {
         {"type", "namespace"},
         {"name", "search"},
-        {"tools", Json::array({{{"name", "search"}}, {{"name", "open"}}})},
+        {"tools", Json::array({{{"name", "search"}, {"parameters", str_q_schema}}, {{"name", "open"}}})},
     };
     const Json ambig_ns = {{"type", "namespace"}, {"name", "ambig"}, {"tools", Json::array()}};
 
