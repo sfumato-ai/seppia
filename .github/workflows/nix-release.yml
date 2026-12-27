@@ -1,0 +1,101 @@
+name: Update Nix binary release
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nix-release-update
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Discover and verify both CUDA releases
+    if: github.event_name != 'workflow_dispatch' || github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      changed: ${{ steps.candidate.outputs.changed }}
+      base_sha: ${{ steps.candidate.outputs.base_sha }}
+      manifest_sha: ${{ steps.candidate.outputs.manifest_sha }}
+      version: ${{ steps.candidate.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Test updater
+        run: python3 scripts/test_update_nix_release.py
+      - name: Discover latest stable release
+        id: candidate
+        run: |
+          python3 scripts/update_nix_release.py
+          if git diff --quiet -- nix/release.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "changed=true"
+              echo "base_sha=$(git rev-parse HEAD)"
+              echo "manifest_sha=$(sha256sum nix/release.json | cut -d' ' -f1)"
+              echo "version=$(python3 -c 'import json; print(json.load(open("nix/release.json"))["version"])')"
+            } >> "$GITHUB_OUTPUT"
+          fi
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        if: steps.candidate.outputs.changed == 'true'
+      - name: Verify pinned downloads and both CLI smoke checks
+        if: steps.candidate.outputs.changed == 'true'
+        run: |
+          nix build .#checks.x86_64-linux.binary-cu128 .#checks.x86_64-linux.binary-cu134 \
+            --no-link --no-update-lock-file --max-jobs 1 --cores 2 -L
+          test "$(sha256sum nix/release.json | cut -d' ' -f1)" = "$VERIFIED_MANIFEST_SHA"
+        env:
+          VERIFIED_MANIFEST_SHA: ${{ steps.candidate.outputs.manifest_sha }}
+
+  publish:
+    name: Open or update release bump PR
+    needs: verify
+    if: needs.verify.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Reproduce the tested manifest (no downloaded binaries executed)
+        env:
+          VERIFIED_BASE_SHA: ${{ needs.verify.outputs.base_sha }}
+          VERIFIED_MANIFEST_SHA: ${{ needs.verify.outputs.manifest_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$VERIFIED_BASE_SHA"
+          python3 scripts/update_nix_release.py
+          test "$(sha256sum nix/release.json | cut -d' ' -f1)" = "$VERIFIED_MANIFEST_SHA"
+          if git diff --quiet -- nix/release.json; then
+            echo "Expected a release update" >&2
+            exit 1
+          fi
+      - name: Create or update pull request
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+        with:
+          add-paths: nix/release.json
+          base: ${{ github.event.repository.default_branch }}
+          branch: automation/nix-release
+          commit-message: 'chore(nix): update binary release to v${{ needs.verify.outputs.version }}'
+          title: 'chore(nix): update binary release to v${{ needs.verify.outputs.version }}'
+          author: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>
+          body: |
+            Update the pinned upstream release and both CUDA archive SHA-256 hashes.
+
+            Both Nix binary smoke checks passed with the exact proposed manifest:
+            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+            Review the update before merging. GPU inference is not tested by this workflow.
