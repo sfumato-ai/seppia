@@ -63,7 +63,7 @@ class [[nodiscard]] DoorbellScope {
         if (owner == nullptr) return;
         try {
             DeviceGuard guard(owner->device());
-            if (stream != nullptr) sync_setup(stream);
+            sync_setup(stream);
         } catch (...) {
             owner->abort_and_wait_idle();
             throw;
@@ -150,7 +150,9 @@ class Doorbell {
     void recover(Stream compute_stream) {
         abort();
         NothrowDeviceGuard dev_guard(device_id_);
-        if (compute_stream != nullptr) drain_teardown(compute_stream);
+        if (device_id_ < 0 || dev_guard.ok()) {
+            drain_teardown(compute_stream);
+        }
         wait_idle();
 
         {

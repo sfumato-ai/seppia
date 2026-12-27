@@ -81,9 +81,7 @@ inline void sync_setup(Stream stream) {
     check(cudaStreamSynchronize(stream), "cudaStreamSynchronize", __FILE__, __LINE__);
 }
 
-inline void drain_teardown(Stream stream) noexcept {
-    if (stream != nullptr) (void)cudaStreamSynchronize(stream);
-}
+inline void drain_teardown(Stream stream) noexcept { (void)cudaStreamSynchronize(stream); }
 
 inline void bind_thread_device(int target_device) {
     if (target_device < 0) return;
@@ -163,7 +161,7 @@ class [[nodiscard]] StreamDrain {
   public:
     StreamDrain() noexcept = default;
     explicit StreamDrain(Stream stream, int device = -1) noexcept
-        : stream_(stream), device_(device), armed_(stream != nullptr) {}
+        : stream_(stream), device_(device), armed_(true) {}
     ~StreamDrain() noexcept { drain_now(); }
 
     StreamDrain(const StreamDrain&) = delete;
@@ -189,6 +187,7 @@ class [[nodiscard]] StreamDrain {
         if (!armed_) return;
         armed_ = false;
         NothrowDeviceGuard guard(device_);
+        if (device_ >= 0 && !guard.ok()) return;
         drain_teardown(stream_);
     }
 

@@ -78,10 +78,11 @@ class [[nodiscard]] DmaSlot {
     void enqueue_h2d_bytes(void* dst_dev, std::size_t nbytes, Stream stream,
                            std::size_t src_offset_bytes = 0) {
         require_active("enqueue_h2d_bytes", src_offset_bytes, nbytes);
+        require_stream_affinity(stream, "enqueue_h2d_bytes");
         if (nbytes == 0) return;
         SEPPIA_CHECK(dst_dev != nullptr, "cuda::DmaSlot::enqueue_h2d_bytes: null dst_dev");
-        require_uncaptured(stream, "enqueue_h2d_bytes");
         DeviceGuard guard(ring_->device());
+        require_uncaptured(stream, "enqueue_h2d_bytes");
         state_ = State::queued;
         stream_ = stream;
         CUDA_CHECK(cudaMemcpyAsync(dst_dev, ring_->slot_bytes_ptr(slot_) + src_offset_bytes,
@@ -98,10 +99,11 @@ class [[nodiscard]] DmaSlot {
                               std::size_t rows, Stream stream, std::size_t src_offset_bytes = 0) {
         const std::size_t nbytes = checked::mul(row_bytes, rows);
         require_active("enqueue_2d_h2d_bytes", src_offset_bytes, nbytes);
+        require_stream_affinity(stream, "enqueue_2d_h2d_bytes");
         if (nbytes == 0) return;
         SEPPIA_CHECK(dst_dev != nullptr, "cuda::DmaSlot::enqueue_2d_h2d_bytes: null dst_dev");
-        require_uncaptured(stream, "enqueue_2d_h2d_bytes");
         DeviceGuard guard(ring_->device());
+        require_uncaptured(stream, "enqueue_2d_h2d_bytes");
         state_ = State::queued;
         stream_ = stream;
         CUDA_CHECK(cudaMemcpy2DAsync(dst_dev, dst_pitch_bytes,
@@ -112,10 +114,11 @@ class [[nodiscard]] DmaSlot {
     void enqueue_d2h_bytes(const void* src_dev, std::size_t nbytes, Stream stream,
                            std::size_t dst_offset_bytes = 0) {
         require_active("enqueue_d2h_bytes", dst_offset_bytes, nbytes);
+        require_stream_affinity(stream, "enqueue_d2h_bytes");
         if (nbytes == 0) return;
         SEPPIA_CHECK(src_dev != nullptr, "cuda::DmaSlot::enqueue_d2h_bytes: null src_dev");
-        require_uncaptured(stream, "enqueue_d2h_bytes");
         DeviceGuard guard(ring_->device());
+        require_uncaptured(stream, "enqueue_d2h_bytes");
         state_ = State::queued;
         stream_ = stream;
         CUDA_CHECK(cudaMemcpyAsync(ring_->slot_bytes_ptr(slot_) + dst_offset_bytes, src_dev,
@@ -133,10 +136,11 @@ class [[nodiscard]] DmaSlot {
                               std::size_t dst_offset_bytes = 0) {
         const std::size_t nbytes = checked::mul(row_bytes, rows);
         require_active("enqueue_2d_d2h_bytes", dst_offset_bytes, nbytes);
+        require_stream_affinity(stream, "enqueue_2d_d2h_bytes");
         if (nbytes == 0) return;
         SEPPIA_CHECK(src_dev != nullptr, "cuda::DmaSlot::enqueue_2d_d2h_bytes: null src_dev");
-        require_uncaptured(stream, "enqueue_2d_d2h_bytes");
         DeviceGuard guard(ring_->device());
+        require_uncaptured(stream, "enqueue_2d_d2h_bytes");
         state_ = State::queued;
         stream_ = stream;
         CUDA_CHECK(cudaMemcpy2DAsync(ring_->slot_bytes_ptr(slot_) + dst_offset_bytes, row_bytes,
@@ -146,19 +150,22 @@ class [[nodiscard]] DmaSlot {
 
     void commit(Stream stream) {
         SEPPIA_CHECK(ring_ != nullptr, "cuda::DmaSlot::commit: empty slot");
+        require_stream_affinity(stream, "commit");
+        DeviceGuard guard(ring_->device());
         require_uncaptured(stream, "commit");
         PinnedRing<T>* const owner = ring_;
         const std::size_t idx = slot_;
         try {
-            DeviceGuard guard(owner->device());
             owner->record_slot_event(idx, stream);
             owner->release_lease(idx);
             ring_ = nullptr;
             stream_ = nullptr;
             state_ = State::committed;
         } catch (...) {
-            NothrowDeviceGuard guard(owner->device());
-            drain_teardown(stream);
+            NothrowDeviceGuard drain_guard(owner->device());
+            if (owner->device() < 0 || drain_guard.ok()) {
+                drain_teardown(stream);
+            }
             owner->clear_slot_armed(idx);
             owner->release_lease(idx);
             ring_ = nullptr;
@@ -210,9 +217,11 @@ class [[nodiscard]] DmaSlot {
         const std::size_t idx = std::exchange(slot_, 0);
         const Stream pending_stream = std::exchange(stream_, nullptr);
         const State prev = std::exchange(state_, State::empty);
-        if (prev == State::queued && pending_stream != nullptr) {
+        if (prev == State::queued) {
             NothrowDeviceGuard guard(owner->device());
-            drain_teardown(pending_stream);
+            if (owner->device() < 0 || guard.ok()) {
+                drain_teardown(pending_stream);
+            }
             owner->clear_slot_armed(idx);
         }
         owner->release_lease(idx);
@@ -232,6 +241,12 @@ class [[nodiscard]] DmaSlot {
         if (offset_bytes > cap || nbytes > cap - offset_bytes) {
             throw std::out_of_range(std::string("cuda::DmaSlot::") + op + ": range out of bounds");
         }
+    }
+
+    void require_stream_affinity(Stream stream, const char* op) const {
+        SEPPIA_CHECK(state_ != State::queued || stream_ == stream,
+                     std::string("cuda::DmaSlot::") + op +
+                         ": cross-stream DMA forbidden on an active slot");
     }
 
     static void require_uncaptured(Stream stream, const char* op) {
@@ -348,6 +363,8 @@ class PinnedRing {
 
     std::size_t ready_count() const noexcept {
         if (slots_.empty()) return 0;
+        NothrowDeviceGuard guard(device_);
+        if (device_ >= 0 && !guard.ok()) return 0;
         std::size_t ready = 0;
         for (std::size_t k = 0; k < slots_.size(); ++k) {
             const std::size_t idx = (cursor_ + k) % slots_.size();
@@ -357,6 +374,7 @@ class PinnedRing {
                 try {
                     if (!s.done.is_ready()) break;
                 } catch (...) {
+                    clear_nonfatal_error();
                     break;
                 }
             }
@@ -368,6 +386,7 @@ class PinnedRing {
     void drain_all() noexcept {
         if (slots_.empty()) return;
         NothrowDeviceGuard guard(device_);
+        if (device_ >= 0 && !guard.ok()) return;
         const bool fatal = is_fatal_error(cudaPeekAtLastError());
         for (Slot& s : slots_) {
             if (s.armed && s.done) {

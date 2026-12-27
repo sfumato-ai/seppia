@@ -825,8 +825,8 @@ struct SpillMoe::Impl {
         if (!prefill.active) return;
         if (!owner) {
             cuda::NothrowDeviceGuard dev_guard(cfg.device_id);
-            if (prefill.stream != nullptr) cuda::drain_teardown(prefill.stream);
-            cuda::drain_teardown(copy_stream.get());
+            cuda::drain_teardown(prefill.stream);
+            if (copy_stream) cuda::drain_teardown(copy_stream.get());
             prefill.pe128_tokens.assign(layers.size(), 0);
             prefill.pe128_cursor.assign(layers.size(), 0);
             prefill.off_experts.clear();
@@ -1031,7 +1031,7 @@ struct SpillMoe::Impl {
             if (doorbell) doorbell->record_error(std::current_exception());
             cuda::NothrowDeviceGuard dg(cfg.device_id);
             if (copy_stream) cuda::drain_teardown(copy_stream.get());
-            if (prefill.stream != nullptr) cuda::drain_teardown(prefill.stream);
+            cuda::drain_teardown(prefill.stream);
         }
         prefill.restore_slots.clear();
         prefill.pe128_tokens.assign(layers.size(), 0);
@@ -1931,7 +1931,7 @@ void SpillMoe::recover(Stream compute_stream) {
     Impl& impl = *impl_;
     impl.active_window.abort();
     cuda::NothrowDeviceGuard dev_guard(impl.cfg.device_id);
-    cuda::drain_teardown(impl.copy_stream.get());
+    if (impl.copy_stream) cuda::drain_teardown(impl.copy_stream.get());
     impl.log_in_flight = false;
 
     for (Impl::LayerRuntime& lr : impl.layers) {

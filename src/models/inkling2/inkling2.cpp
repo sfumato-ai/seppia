@@ -107,8 +107,8 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
 }
 
 Inkling2Runtime::~Inkling2Runtime() {
-    cuda::drain_teardown(stream_.get());
-    cuda::drain_teardown(capture_stream_.get());
+    if (stream_) cuda::drain_teardown(stream_.get());
+    if (capture_stream_) cuda::drain_teardown(capture_stream_.get());
     verify_switch_graph_.reset();
     step_graphs_.clear(stream_.get());
     tree_spec_.reset_graphs();

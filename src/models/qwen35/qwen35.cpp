@@ -152,7 +152,7 @@ Qwen35Runtime::~Qwen35Runtime() noexcept {
     }
     if (state_ && state_->draft_bg_stream) cuda::drain_teardown(state_->draft_bg_stream.get());
     if (state_ && state_->aux_stream) cuda::drain_teardown(state_->aux_stream.get());
-    cuda::drain_teardown(stream_.get());
+    if (stream_) cuda::drain_teardown(stream_.get());
     if (weights_ != nullptr) report_cache(*weights_, stream_.get());
 }
 

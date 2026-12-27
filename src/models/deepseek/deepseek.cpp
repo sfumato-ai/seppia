@@ -339,7 +339,7 @@ void DeepSeekRuntime::warm_batch_graphs(std::span<const int> slot_buckets,
         });
     } catch (...) {
         state_->engram_worker.cancel_noexcept();
-        cuda::drain_teardown(state_->engram_copy_stream.get());
+        if (state_->engram_copy_stream) cuda::drain_teardown(state_->engram_copy_stream.get());
         throw;
     }
 }

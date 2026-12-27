@@ -143,19 +143,24 @@ void test_stream_drain_unwind() {
     auto stream = cuda::OwnedStream::create();
     DeviceArray<uint64_t> sink = DeviceArray<uint64_t>::uninit(1);
     DeviceArray<uint32_t> dev = DeviceArray<uint32_t>::uninit(k_elems);
+    DeviceArray<uint32_t> dev_s0 = DeviceArray<uint32_t>::uninit(k_elems);
     constexpr uint32_t k_seed = 0xCAFEBABEu;
+    constexpr uint32_t k_seed_s0 = 0x0DEF5000u;
+
+    cuda::PinnedHost host_stage(k_elems * sizeof(uint32_t));
+    auto* words = reinterpret_cast<uint32_t*>(host_stage.data());
 
     bool caught = false;
     try {
-        std::vector<uint32_t> local_host(k_elems);
-        for (std::size_t i = 0; i < k_elems; ++i) local_host[i] = expected_word(i, k_seed);
+        for (std::size_t i = 0; i < k_elems; ++i) words[i] = expected_word(i, k_seed);
         cuda::StreamDrain drain(stream.get(), 0);
         launch_clock_delay(k_delay_cycles, sink.get(), stream.get());
-        CUDA_CHECK(cudaMemcpyAsync(dev.get(), local_host.data(), k_elems * sizeof(uint32_t),
+        CUDA_CHECK(cudaMemcpyAsync(dev.get(), words, k_elems * sizeof(uint32_t),
                                    cudaMemcpyHostToDevice, stream.get()));
         throw std::runtime_error("simulated stream unwind");
     } catch (const std::runtime_error&) {
         caught = true;
+        std::memset(words, 0xEF, k_elems * sizeof(uint32_t));
     }
     SEPPIA_TEST_CHECK(caught);
     const auto out = dev.download();
@@ -163,8 +168,105 @@ void test_stream_drain_unwind() {
         SEPPIA_TEST_EQ(out[i], expected_word(i, k_seed));
     }
 
+    // Default stream (nullptr == CUDA stream 0) MUST arm and drain on unwind.
+    bool caught_s0 = false;
+    try {
+        for (std::size_t i = 0; i < k_elems; ++i) words[i] = expected_word(i, k_seed_s0);
+        cuda::StreamDrain drain(nullptr, 0);
+        launch_clock_delay(k_delay_cycles, sink.get(), nullptr);
+        CUDA_CHECK(cudaMemcpyAsync(dev_s0.get(), words, k_elems * sizeof(uint32_t),
+                                   cudaMemcpyHostToDevice, nullptr));
+        throw std::runtime_error("simulated default-stream unwind");
+    } catch (const std::runtime_error&) {
+        caught_s0 = true;
+        std::memset(words, 0xAB, k_elems * sizeof(uint32_t));
+    }
+    SEPPIA_TEST_CHECK(caught_s0);
+    const auto out_s0 = dev_s0.download();
+    for (std::size_t i = 0; i < k_elems; ++i) {
+        SEPPIA_TEST_EQ(out_s0[i], expected_word(i, k_seed_s0));
+    }
+
     emit_matrix_ledger("dma_stream_hazard_contract", "M10", "stream_drain",
-                       "armed_unwind_before_host_free", true, "zero_ulp", 2);
+                       "armed_unwind_before_host_free_and_stream0", true, "zero_ulp", 4);
+}
+
+void test_dma_slot_default_stream_and_cross_stream_affinity() {
+    auto s1 = cuda::OwnedStream::create();
+    auto s2 = cuda::OwnedStream::create();
+    DeviceArray<uint64_t> sink = DeviceArray<uint64_t>::uninit(1);
+    DeviceArray<uint32_t> dev_s0 = DeviceArray<uint32_t>::uninit(k_elems);
+    DeviceArray<uint32_t> dev1 = DeviceArray<uint32_t>::uninit(k_elems);
+    DeviceArray<uint32_t> dev2 = DeviceArray<uint32_t>::uninit(k_elems);
+
+    auto ring = cuda::PinnedRing<uint32_t>::create(1, k_elems, 0, cuda::PinMode::allow_unpinned);
+    SEPPIA_TEST_EQ(ring.ready_count(), std::size_t{1});
+
+    // 1. DmaSlot unwind on default stream (nullptr == stream 0) MUST drain before slot reuse.
+    constexpr uint32_t k_seed_s0 = 0x11223344u;
+    bool caught_s0 = false;
+    try {
+        launch_clock_delay(k_delay_cycles, sink.get(), nullptr);
+        auto slot = ring.acquire();
+        for (std::size_t i = 0; i < k_elems; ++i) slot.span()[i] = expected_word(i, k_seed_s0);
+        slot.enqueue_h2d(dev_s0.get(), k_elems, nullptr);
+        throw std::runtime_error("simulated default-stream dma unwind");
+    } catch (const std::runtime_error&) {
+        caught_s0 = true;
+        auto poison = ring.acquire();
+        std::fill(poison.span().begin(), poison.span().end(), 0xBAD0F00Du);
+    }
+    SEPPIA_TEST_CHECK(caught_s0);
+    SEPPIA_TEST_EQ(ring.ready_count(), std::size_t{1});
+    const auto out_s0 = dev_s0.download();
+    for (std::size_t i = 0; i < k_elems; ++i) {
+        SEPPIA_TEST_EQ(out_s0[i], expected_word(i, k_seed_s0));
+    }
+
+    // 2. Cross-stream enqueue (s1 -> s2) MUST fail closed and unwind-drain s1.
+    constexpr uint32_t k_seed_enq = 0x55667788u;
+    bool caught_cross_enq = false;
+    try {
+        launch_clock_delay(k_delay_cycles, sink.get(), s1.get());
+        auto slot = ring.acquire();
+        for (std::size_t i = 0; i < k_elems; ++i) slot.span()[i] = expected_word(i, k_seed_enq);
+        slot.enqueue_h2d(dev1.get(), k_elems, s1.get());
+        slot.enqueue_h2d(dev2.get(), k_elems, s2.get());
+    } catch (const std::runtime_error&) {
+        caught_cross_enq = true;
+        auto poison = ring.acquire();
+        std::fill(poison.span().begin(), poison.span().end(), 0xFEEDFACEu);
+    }
+    SEPPIA_TEST_CHECK(caught_cross_enq);
+    SEPPIA_TEST_EQ(ring.ready_count(), std::size_t{1});
+    const auto out_enq = dev1.download();
+    for (std::size_t i = 0; i < k_elems; ++i) {
+        SEPPIA_TEST_EQ(out_enq[i], expected_word(i, k_seed_enq));
+    }
+
+    // 3. Cross-stream commit (s1 -> s2) MUST fail closed and unwind-drain s1.
+    constexpr uint32_t k_seed_com = 0x99AABBCCu;
+    bool caught_cross_com = false;
+    try {
+        launch_clock_delay(k_delay_cycles, sink.get(), s1.get());
+        auto slot = ring.acquire();
+        for (std::size_t i = 0; i < k_elems; ++i) slot.span()[i] = expected_word(i, k_seed_com);
+        slot.enqueue_h2d(dev1.get(), k_elems, s1.get());
+        slot.commit(s2.get());
+    } catch (const std::runtime_error&) {
+        caught_cross_com = true;
+        auto poison = ring.acquire();
+        std::fill(poison.span().begin(), poison.span().end(), 0xCAFE0000u);
+    }
+    SEPPIA_TEST_CHECK(caught_cross_com);
+    SEPPIA_TEST_EQ(ring.ready_count(), std::size_t{1});
+    const auto out_com = dev1.download();
+    for (std::size_t i = 0; i < k_elems; ++i) {
+        SEPPIA_TEST_EQ(out_com[i], expected_word(i, k_seed_com));
+    }
+
+    emit_matrix_ledger("dma_stream_hazard_contract", "M10", "dma_slot_stream_affinity",
+                       "stream0_unwind_and_cross_stream_fail_closed", true, "zero_ulp", 6);
 }
 
 void test_doorbell_gpu_roundtrip_and_abort_recover() {
@@ -211,14 +313,28 @@ void test_doorbell_gpu_roundtrip_and_abort_recover() {
     }
     SEPPIA_TEST_CHECK(rejected_after_abort);
 
-    bell.recover(stream.get());
+    bell.recover(nullptr);
     SEPPIA_TEST_EQ(bell.host_ptr()->abort, uint32_t{0});
+
+    // commit_stream(nullptr) MUST synchronize default stream 0 so the delayed ring is served 1/1.
+    observed_meta.store(0u, std::memory_order_release);
+    rings_served.store(0, std::memory_order_release);
+    DeviceArray<uint32_t> obs_done_s0 = DeviceArray<uint32_t>::zeroed(1);
+    constexpr uint32_t k_meta_s0 = (7u << 16) | (3u << 8) | 2u;
     {
         auto scope = bell.open_window();
-        scope.commit_stream(stream.get());
+        launch_clock_delay(k_delay_cycles / 2, sink.get(), nullptr);
+        launch_ring_doorbell(bell.device_ptr(), k_ticket, k_meta_s0, 200'000'000ULL,
+                             obs_done_s0.get(), nullptr);
+        scope.commit_stream(nullptr);
     }
+    SEPPIA_TEST_EQ(rings_served.load(), 1);
+    SEPPIA_TEST_EQ(observed_meta.load(), k_meta_s0);
+    SEPPIA_TEST_EQ(obs_done_s0.download()[0], k_ticket);
+
     emit_matrix_ledger("dma_stream_hazard_contract", "M10", "doorbell",
-                       "gpu_sys_fence_and_abort_recover", true, "state_conservation", 4);
+                       "gpu_sys_fence_and_abort_recover_and_stream0", true, "state_conservation",
+                       6);
     emit_matrix_ledger("dma_stream_hazard_contract", "M10", "doorbell",
                        "fail_closed_post_abort", false, "exception", 1);
 }
@@ -350,6 +466,7 @@ int main() {
         test_pinned_ring_h2d_poison_under_delay();
         test_pinned_ring_d2h_and_unwind();
         test_stream_drain_unwind();
+        test_dma_slot_default_stream_and_cross_stream_affinity();
         test_doorbell_gpu_roundtrip_and_abort_recover();
         test_skewed_multistream_live_owners();
     });
