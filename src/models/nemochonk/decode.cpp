@@ -83,7 +83,9 @@ constexpr kernels::moe::Shape make_latent_moe_shape(const ArchConfig& arch,
 bool can_use_cached_decode(const LatentMoeWeights& moe_w, int rows,
                            const kernels::moe::Shape& mshape) noexcept {
     if (!moe_w.cache.active()) return false;
-    return rows <= kernels::moe::decode_chunk_limit(moe_w.experts, mshape) &&
+    const int max_decode_rows = std::max(kernels::moe::decode_chunk_limit(moe_w.experts, mshape),
+                                         kernels::dense::k_max_batch_decode_m);
+    return rows <= max_decode_rows &&
            rows * mshape.top_k <= moe_w.cache.min_occupied_slots + moe_w.cache.fetch_scratch_slots;
 }
 
@@ -861,7 +863,8 @@ void NemochonkRuntime::fork_latent_moe(nn::Ctx& c, const LatentMoeWeights& moe_w
     const bool enable_pdl = (paths().pdl == gpu::PdlMode::on);
     const bool use_spill_moe = (weights_->spill_moe != nullptr && moe_w.spill_index >= 0);
     const kernels::moe::Shape mshape = make_latent_moe_shape(arch, model_);
-    const int max_resident = kernels::moe::decode_chunk_limit(moe_w.experts, mshape);
+    const int max_resident = std::max(kernels::moe::decode_chunk_limit(moe_w.experts, mshape),
+                                      kernels::dense::k_max_batch_decode_m);
     const bool overlap_spill = use_spill_moe && rows <= k_spill_max_decode_rows;
     const bool overlap_resident =
         !use_spill_moe && !moe_w.cache.active() && rows <= max_resident &&
@@ -1020,7 +1023,8 @@ void NemochonkRuntime::run_latent_moe_exec(
 
     const kernels::moe::Shape mshape = make_latent_moe_shape(arch, model_);
 
-    const int max_resident_rows = kernels::moe::decode_chunk_limit(moe_w.experts, mshape);
+    const int max_resident_rows = std::max(kernels::moe::decode_chunk_limit(moe_w.experts, mshape),
+                                           kernels::dense::k_max_batch_decode_m);
     const bool cached_dec =
         !is_prefill && !use_spill_moe && can_use_cached_decode(moe_w, rows, mshape);
     const bool resident_dec =

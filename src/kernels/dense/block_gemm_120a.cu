@@ -790,7 +790,7 @@ void launch_mxfp8_gemm(int m, int n, bool use_pdl, cudaStream_t stream, const Bl
 template <DenseEpilogueKind k_epi>
 void launch_nvfp4_gemm_epi(int m, int n, bool use_pdl, cudaStream_t stream,
                            const BlockGemmArgs& g) {
-    if (m <= 32) {
+    if (m <= 64) {
         constexpr std::size_t k_smem = static_cast<std::size_t>(Nvfp4GemmCfg<32>::k_smem_bytes);
         const dim3 grid(static_cast<unsigned>((n + k_tn - 1) / k_tn),
                         static_cast<unsigned>((m + 31) / 32));
@@ -810,14 +810,6 @@ void launch_nvfp4_gemm_epi(int m, int n, bool use_pdl, cudaStream_t stream,
 bool is_block_gemm_120a_format(DenseFormat fmt) noexcept {
     return fmt == DenseFormat::mxfp8 || fmt == DenseFormat::mxfp8_block32 ||
            fmt == DenseFormat::fp8_block || fmt == DenseFormat::nvfp4;
-}
-
-bool nvfp4_prefers_mx_decode(int rows, int m, int sms) noexcept {
-    if (m <= 1) return true;
-    if (m > k_max_decode_m) return false;
-    const int grid_n = (rows + k_tn - 1) / k_tn;
-    const int sm_count = sms > 0 ? sms : 128;
-    return grid_n < sm_count;
 }
 
 }  // namespace
@@ -848,8 +840,8 @@ BlockGemm120aPath pick_block_gemm_120a_path(const weights::Dense& w, int m, cons
         if (w.scales != nullptr && (reinterpret_cast<std::uintptr_t>(w.scales) & 7u) != 0u) {
             return BlockGemm120aPath::none;
         }
-        if (nvfp4_prefers_mx_decode(w.rows, m, facts.sms)) return BlockGemm120aPath::none;
-        return (m <= 32) ? BlockGemm120aPath::nvfp4_tile32 : BlockGemm120aPath::nvfp4_tile128;
+        if (m <= k_max_batch_decode_m) return BlockGemm120aPath::none;
+        return (m <= 64) ? BlockGemm120aPath::nvfp4_tile32 : BlockGemm120aPath::nvfp4_tile128;
     }
     if (w.format == DenseFormat::mxfp8 || w.format == DenseFormat::mxfp8_block32) {
         if (w.scales != nullptr && (reinterpret_cast<std::uintptr_t>(w.scales) & 3u) != 0u) {

@@ -52,6 +52,11 @@ std::size_t FakeEngine::resident_vram_bytes() const noexcept {
     return config_.resident_vram_bytes > 0 ? config_.resident_vram_bytes : stats_.vram_used_bytes;
 }
 
+bool FakeEngine::can_sleep_to_ram() const noexcept {
+    std::lock_guard lock(mu_);
+    return config_.supports_ram_park;
+}
+
 bool FakeEngine::sleep_to_ram(std::size_t /*ram_floor_bytes*/) {
     std::lock_guard lock(mu_);
     if (!config_.supports_ram_park) return false;

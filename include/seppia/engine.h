@@ -529,6 +529,7 @@ class Engine {
         return std::span<const int>(&device_index_, 1);
     }
     virtual std::size_t resident_vram_bytes() const noexcept { return 0; }
+    virtual bool can_sleep_to_ram() const noexcept { return false; }
     virtual bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) { return false; }
     virtual bool wake_from_ram() { return false; }
     virtual bool is_parked() const noexcept { return false; }

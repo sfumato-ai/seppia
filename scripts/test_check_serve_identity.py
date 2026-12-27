@@ -1262,6 +1262,79 @@ def test_recipient_header_think_logprob_alignment() -> None:
     assert "logprob gap 0.4300 nats" in failures_wide[0], failures_wide
 
 
+def test_solo_lp_earlier_tie_branch_verified_via_batch_logprobs() -> None:
+    def _row(tok: str, lp: float, tops: list[tuple[str, float]]) -> dict[str, Any]:
+        return {
+            "token": tok,
+            "logprob": lp,
+            "top_logprobs": [{"token": t, "logprob": v} for t, v in tops],
+        }
+
+    # solo and batch agree at tok[1] (' /') while solo_lp flipped an exact 0.0-nat tie to ').'
+    solo_lp = {
+        "text": "GEMV). Later",
+        "finish_reason": "length",
+        "logprobs": [
+            _row("GEMV", -0.01, [("GEMV", -0.01)]),
+            _row(").", -0.90, [(").", -0.90), (" /", -0.90)]),
+            _row(" Later", -0.05, [(" Later", -0.05), (" Other", -1.50)]),
+        ],
+    }
+    ref = {"text": "GEMV / SpMV products", "finish_reason": "length"}
+    got = {"text": "GEMV / SpMV multiplication", "finish_reason": "length"}
+
+    # Pass when concurrent batch_lp matches solo_lp cleanly
+    fails_ok: list[str] = []
+    ok_res, info_res = csi._check_batch_equal(
+        "batch[prose]",
+        ref,
+        got,
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: solo_lp,
+        failures=fails_ok,
+        fetch_batch_logprobs=lambda: {"text": "GEMV). Later", "finish_reason": "length"},
+    )
+    assert ok_res and not fails_ok and info_res is not None, (ok_res, fails_ok, info_res)
+    assert info_res.get("verified_via_batch_logprobs") is True, info_res
+
+    # Fail closed when batch_lp diverges from solo_lp by > max_logprob_gap
+    fails_bad: list[str] = []
+    bad_res, _ = csi._check_batch_equal(
+        "batch[prose]",
+        ref,
+        got,
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: solo_lp,
+        failures=fails_bad,
+        fetch_batch_logprobs=lambda: {"text": "GEMV). Other", "finish_reason": "length"},
+    )
+    assert not bad_res and fails_bad and "logprob gap 1.4500 nats" in fails_bad[0], (bad_res, fails_bad)
+
+    # Fail closed when solo_lp itself branched by > max_logprob_gap
+    solo_lp_wide = {
+        "text": "GEMV). Later",
+        "finish_reason": "length",
+        "logprobs": [
+            _row("GEMV", -0.01, [("GEMV", -0.01)]),
+            _row(").", -0.50, [(").", -0.50), (" /", -1.10)]),
+        ],
+    }
+    fails_wide: list[str] = []
+    wide_res, _ = csi._check_batch_equal(
+        "batch[prose]",
+        ref,
+        got,
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: solo_lp_wide,
+        failures=fails_wide,
+        fetch_batch_logprobs=lambda: {"text": "GEMV). Later", "finish_reason": "length"},
+    )
+    assert not wide_res and fails_wide, (wide_res, fails_wide)
+
+
 def main() -> int:
     test_clean_pass_and_save_compare_ref()
     test_repeat_determinism_failure()
@@ -1281,7 +1354,8 @@ def main() -> int:
     test_think_end_stripped_whitespace_logprob_alignment()
     test_repeat_cache_shift_tie_and_drift()
     test_recipient_header_think_logprob_alignment()
-    print("PASS test_check_serve_identity (18/18)")
+    test_solo_lp_earlier_tie_branch_verified_via_batch_logprobs()
+    print("PASS test_check_serve_identity (19/19)")
     return 0
 
 

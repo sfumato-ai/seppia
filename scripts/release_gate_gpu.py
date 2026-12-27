@@ -2899,18 +2899,25 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, timeout_s: float
 
 
 def _chat_completion(
-    base_url: str, prompt: str, max_tokens: int = 64, timeout_s: float = 180.0
+    base_url: str,
+    prompt: str,
+    max_tokens: int = 64,
+    timeout_s: float = 180.0,
+    cache_prompt: bool | None = None,
 ) -> str:
+    body: dict[str, Any] = {
+        "model": "default",
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.0,
+        "seed": 42,
+        "max_tokens": max_tokens,
+        "stream": False,
+    }
+    if cache_prompt is not None:
+        body["cache_prompt"] = cache_prompt
     obj = _http_json(
         f"{base_url}/v1/chat/completions",
-        {
-            "model": "default",
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.0,
-            "seed": 42,
-            "max_tokens": max_tokens,
-            "stream": False,
-        },
+        body,
         timeout_s=timeout_s,
     )
     choices = obj.get("choices") or []
@@ -3258,14 +3265,19 @@ def _run_reuse(
     tight_plan: dict[str, Any] | None = None,
     check_growth: bool = False,
     env: dict[str, str] | None = None,
+    startup_timeout_s: float = 180.0,
 ) -> dict[str, Any]:
     prompt = make_reuse_prompt(2048)
     followup = prompt + "\nConfirm again concisely."
     growth: dict[str, Any] = {}
     server_ctx = (
-        managed_server(seppia_bin, model_path, extra_args, port, env=env)
+        managed_server(
+            seppia_bin, model_path, extra_args, port, startup_timeout_s=startup_timeout_s, env=env
+        )
         if env is not None
-        else managed_server(seppia_bin, model_path, extra_args, port)
+        else managed_server(
+            seppia_bin, model_path, extra_args, port, startup_timeout_s=startup_timeout_s
+        )
     )
     with server_ctx as (url, log_path):
         def stats() -> dict[str, Any]:
@@ -3763,6 +3775,16 @@ def _run_case(
 
     if cid == "B3_tight_12g_mistral5":
         b3_args = build_b3_subcase_args()
+        b3_timeout_mx = (
+            600.0
+            if detect_backing_tier(manifest["mistral5_mxfp4"]).get("backing_tier") == "nfs_mmap"
+            else 180.0
+        )
+        b3_timeout_q4 = (
+            600.0
+            if detect_backing_tier(manifest["mistral5_q4kxl"]).get("backing_tier") == "nfs_mmap"
+            else 180.0
+        )
         r_mx = _run_reuse(
             seppia_bin,
             manifest["mistral5_mxfp4"],
@@ -3770,6 +3792,7 @@ def _run_case(
             port,
             None,
             "mistral5_mxfp4",
+            startup_timeout_s=b3_timeout_mx,
         )
         r_q4 = _run_reuse(
             seppia_bin,
@@ -3778,6 +3801,7 @@ def _run_case(
             port,
             None,
             "mistral5_q4kxl",
+            startup_timeout_s=b3_timeout_q4,
         )
         return _merge_two_turn_pair(
             "mistral5_mxfp4+q4kxl", "+".join(dict.fromkeys((r_mx["kv_format"], r_q4["kv_format"]))),
@@ -4461,7 +4485,7 @@ def _run_case(
                     warm_sparse = make_reuse_prompt(2560)
                     _chat_completion(url, warm_sparse, max_tokens=1)
                     _chat_completion(url, warm_sparse + "\nConfirm.", max_tokens=1)
-                    _chat_completion(url, short_prompt, max_tokens=64)
+                    _chat_completion(url, short_prompt, max_tokens=64, cache_prompt=False)
                     base_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
                     base_vram_mib = float(gpu_mon.sample()[1].get(pid, 0.0))
                     if base_vram_mib <= 0.0:
@@ -4476,7 +4500,7 @@ def _run_case(
                         url, base_stats, _http_json, log_path=log_path, log_offset=len(base_log)
                     )
                     _chat_completion(url, mid_prompt, max_tokens=32, timeout_s=300.0)
-                    _chat_completion(url, short_prompt + " Repeat.", max_tokens=64)
+                    _chat_completion(url, short_prompt, max_tokens=64, cache_prompt=False)
                     post_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
                     post_vram_mib = float(gpu_mon.sample()[1].get(pid, 0.0))
                     if post_vram_mib <= 0.0:

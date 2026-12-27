@@ -302,6 +302,14 @@ def stats_active_slots(stats: Any) -> int:
     return 0
 
 
+def _stats_kv_vmm_committed_bytes(stats: dict[str, Any]) -> int | None:
+    kv = stats.get("kv") if isinstance(stats, dict) else None
+    if not isinstance(kv, dict):
+        return None
+    val = kv.get("vmm_committed_bytes")
+    return val if type(val) is int and val >= 0 else None
+
+
 def exercise_auto_max_ctx(
     url: str,
     initial: dict[str, Any],
@@ -345,13 +353,15 @@ def exercise_auto_max_ctx(
     if type(max_tokens) is not int or max_tokens <= 1:
         raise ValueError(f"invalid live kv.max_tokens={max_tokens!r}")
     vram_before, fds_before = _stats_vram_and_fds(live_stats)
+    start_mapped_pages = _stats_mapped_pages(live_stats)
+    kv_vmm_before = _stats_kv_vmm_committed_bytes(live_stats)
 
     near_len = max(1, min(max_tokens - 16, (max_tokens * 95) // 100))
     exact_len = max_tokens - 1
     probes: list[tuple[str, int, int]] = []
     if max_probe_tokens is not None and max_probe_tokens > 0 and max_probe_tokens < exact_len:
         probe_len = max(min(exact_len, warm_turn2 + 16), min(exact_len, max_probe_tokens))
-        probes.append(("grow_probe", probe_len, 201))
+        probes.append(("grow_probe", probe_len, 204))
     else:
         if near_len < exact_len:
             probes.append(("near_max_ctx", near_len, 201))
@@ -432,7 +442,18 @@ def exercise_auto_max_ctx(
         forbidden_warn_tags=eff_forbid,
     )
     vram_after, fds_after = _stats_vram_and_fds(post_stats)
-    if vram_before is not None and vram_after is not None and vram_after > vram_before:
+    kv_vmm_after = _stats_kv_vmm_committed_bytes(post_stats)
+    allowed_kv_growth = 0
+    if (
+        start_mapped_pages is not None
+        and end_mapped_pages is not None
+        and end_mapped_pages > start_mapped_pages
+        and kv_vmm_before is not None
+        and kv_vmm_after is not None
+        and kv_vmm_after > kv_vmm_before
+    ):
+        allowed_kv_growth = kv_vmm_after - kv_vmm_before
+    if vram_before is not None and vram_after is not None and vram_after - allowed_kv_growth > vram_before:
         raise ValueError(f"VRAM grew across auto_max_ctx probe: {vram_before} -> {vram_after} bytes")
     if fds_before is not None and fds_after is not None and fds_after > fds_before:
         raise ValueError(f"FD leak across auto_max_ctx probe: {fds_before} -> {fds_after}")

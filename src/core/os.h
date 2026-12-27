@@ -384,6 +384,7 @@ std::optional<std::size_t> windows_dxgi_non_local_budget_bytes(
     const std::array<char, 8>& luid, uint32_t node_mask) noexcept;
 void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
 void trim_heap() noexcept;
+void configure_allocator() noexcept;
 
 namespace detail {
 

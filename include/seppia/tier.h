@@ -166,6 +166,7 @@ struct Usage {
     int slots_used = 0;
     std::size_t used_bytes = 0;
     std::size_t budget_bytes = 0;
+    std::size_t allocated_bytes = 0;
 };
 
 struct Stats {

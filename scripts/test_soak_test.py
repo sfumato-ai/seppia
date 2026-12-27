@@ -88,6 +88,7 @@ class _FakeSoakServer:
         enable_admin_listener: bool = False,
         admin_api_key: str = "",
         sleep_unsupported: bool = False,
+        vram_used_bytes: int | None = None,
         log_path: Path | None = None,
     ) -> None:
         self.max_ctx = max_ctx
@@ -104,6 +105,7 @@ class _FakeSoakServer:
         self.enable_admin_listener = enable_admin_listener
         self.admin_api_key = admin_api_key
         self.sleep_unsupported = sleep_unsupported
+        self.vram_used_bytes = vram_used_bytes
         self._lock = threading.Lock()
         self.chat_calls = 0
         self.stream_aborts = 0
@@ -189,6 +191,8 @@ class _FakeSoakServer:
                             "fallback_notes": [],
                         },
                     }
+                    if parent.vram_used_bytes is not None:
+                        payload["gpu"] = {"vram_used_bytes": parent.vram_used_bytes}
                     if parent.enable_tiering:
                         payload["parking"] = {
                             "host": {
@@ -1406,7 +1410,110 @@ class SoakTestSuite(unittest.TestCase):
                     sleep_fn=lambda _s: None,
                 )
             self.assertTrue(rep_mid["passed"], rep_mid["failures"])
-            self.assertEqual(seen_max_probes, [None, None, 512, 512, None])
+            self.assertEqual(seen_max_probes, [None, 512, 512, None, 512, 512, None])
+
+    def test_pid_namespace_vram_stats_fallback(self) -> None:
+        zero_vram = _SequenceSampler([soak_test.ProcessSample(0.0, 2048.0, 32)] * 8)
+        with _FakeSoakServer(vram_used_bytes=20 * 1024 * 1024 * 1024) as srv:
+            rep = soak_test.run_soak(
+                srv.url,
+                server_pid=1,
+                log_path=None,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=zero_vram,
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+        self.assertTrue(rep["passed"], rep["failures"])
+        self.assertEqual(rep["vram_start_mib"], 20480.0)
+        self.assertEqual(rep["vram_delta_mib"], 0.0)
+
+    def test_bounded_host_park_allocated_bytes_accounting(self) -> None:
+        # Bounded L2 chunk commits inside budget_bytes must not trip rss_slope,
+        # while exceeding budget_bytes or leaking outside allocated_bytes MUST fail closed.
+        mib = 1024 * 1024
+        alloc_seq = iter([64 * mib, 128 * mib, 192 * mib])
+        cur_alloc = [64 * mib]
+        budget = 256 * mib
+
+        def make_http(orig_http: Any, seq: Any, budget_bytes: int) -> Any:
+            def wrapped(url: str, payload: Any = None, timeout_s: float = 10.0) -> dict[str, Any]:
+                res = orig_http(url, payload, timeout_s=timeout_s)
+                if url.endswith("/v1/stats") and isinstance(res, dict):
+                    res["parking"] = {
+                        "host": {
+                            "slots_used": 2,
+                            "used_bytes": cur_alloc[0],
+                            "budget_bytes": budget_bytes,
+                            "allocated_bytes": cur_alloc[0],
+                        },
+                        "disk": None,
+                    }
+                return res
+
+            return wrapped
+
+        class _StepSampler:
+            def __init__(self, samples: list[tuple[float, int]]) -> None:
+                self._samples = samples
+                self._idx = 0
+
+            def sample(self, _pid: int) -> soak_test.ProcessSample:
+                rss_mib, next_alloc = self._samples[min(self._idx, len(self._samples) - 1)]
+                self._idx += 1
+                cur_alloc[0] = next_alloc
+                return soak_test.ProcessSample(18000.0, rss_mib, 32)
+
+        with _FakeSoakServer(enable_tiering=True) as srv:
+            # 1) Exact match: raw RSS grows +64 MiB/cycle solely due to bounded ChunkedSlab chunks
+            rep_ok = soak_test.run_soak(
+                srv.url,
+                server_pid=1,
+                log_path=None,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=_StepSampler([(2064.0, 64 * mib), (2128.0, 128 * mib), (2192.0, 192 * mib)]),
+                http=make_http(soak_test.memory_growth.http_json, alloc_seq, budget),
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertTrue(rep_ok["passed"], rep_ok["failures"])
+            self.assertEqual(rep_ok["rss_slope_kib_per_cycle"], 0.0)
+
+            # 2) Real leak outside allocated_bytes MUST still fail closed
+            rep_leak = soak_test.run_soak(
+                srv.url,
+                server_pid=1,
+                log_path=None,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=_StepSampler([(2064.0, 64 * mib), (2138.0, 128 * mib), (2212.0, 192 * mib)]),
+                http=make_http(soak_test.memory_growth.http_json, alloc_seq, budget),
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(rep_leak["passed"])
+            self.assertTrue(any("rss_slope_kib_per_cycle" in f for f in rep_leak["failures"]), rep_leak["failures"])
+
+            # 3) allocated_bytes > budget_bytes MUST fail closed
+            rep_over = soak_test.run_soak(
+                srv.url,
+                server_pid=1,
+                log_path=None,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=_StepSampler([(2064.0, 64 * mib), (2320.0, 320 * mib), (2320.0, 320 * mib)]),
+                http=make_http(soak_test.memory_growth.http_json, alloc_seq, budget),
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(rep_over["passed"])
+            self.assertTrue(any("allocated_bytes" in f for f in rep_over["failures"]), rep_over["failures"])
 
 
 if __name__ == "__main__":

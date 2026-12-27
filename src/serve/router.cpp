@@ -1188,6 +1188,29 @@ RouterResult ModelRouter::sleep(std::string_view id, CancelToken cancel,
         router_cv_->notify_all();
         return {RouterError::unsupported, "engine missing"};
     }
+    if (!handle->engine->can_sleep_to_ram()) {
+        {
+            std::lock_guard lk(router_mu_);
+            if (draining_ || closing_ || closed_) {
+                aborted_for_drain = true;
+            } else {
+                target->handle = std::move(handle);
+                target->state = ModelState::ready;
+            }
+        }
+        if (aborted_for_drain) {
+            destroy_handle_outside_lock(handle);
+            {
+                std::lock_guard lk(router_mu_);
+                erase_card_owners_locked(card_owner_, *target);
+                target->state = ModelState::unloaded;
+            }
+            router_cv_->notify_all();
+            return {RouterError::server_draining, "server is draining"};
+        }
+        router_cv_->notify_all();
+        return {RouterError::unsupported, "model runtime does not support RAM parking"};
+    }
 
     const std::size_t vram_bytes = handle->engine->resident_vram_bytes();
     const std::size_t avail = current_mem_avail_bytes();

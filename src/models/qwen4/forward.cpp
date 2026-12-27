@@ -3520,21 +3520,9 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
         } else {
             make_lm_head().forward(c, final_h, {state_->dev_batch_logits, rows, model_.vocab_size});
             if (!c.is_measuring()) {
-                static const uint32_t k_bitmask_sentinel = 0u;
-                eff_req.bitmasks_host =
-                    key.has_bitmask()
-                        ? (eff_req.bitmasks_host ? eff_req.bitmasks_host : &k_bitmask_sentinel)
-                        : nullptr;
-                eff_req.bitmask_stride_words =
-                    key.has_bitmask()
-                        ? (eff_req.bitmask_stride_words > 0
-                               ? eff_req.bitmask_stride_words
-                               : state_->batch_sampler.bitmask_stride_words())
-                        : 0;
                 state_->batch_sampler.emit_apply_and_sample(state_->dev_batch_logits,
                                                             model_.vocab_size, eff_req, c.stream,
-                                                            key.has_modifiers(),
-                                                            batch_slot_trees_dev);
+                                                            true, batch_slot_trees_dev);
             }
         }
         if (!c.is_measuring()) {

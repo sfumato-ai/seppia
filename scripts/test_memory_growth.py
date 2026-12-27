@@ -540,6 +540,37 @@ class AutoMaxCtxTests(unittest.TestCase):
                     forbidden_warn_tags=growth.FORBIDDEN_ALWAYS_WARN_TAGS,
                 )
 
+    def test_vram_growth_accounts_only_for_exact_live_kv_vmm_expansion(self):
+        kv_delta = 280 * 1024 * 1024
+
+        def exact_kv_growth(kind, call_idx, stats):
+            if kind != "stats":
+                return
+            stats["gpu"] = {"vram_used_bytes": 24_000_000_000 + (kv_delta if call_idx >= 2 else 0)}
+            stats["kv"]["mapped_pages"] = 512 if call_idx == 1 else 2064
+            stats["kv"]["vmm_committed_bytes"] = 128 * 1024 * 1024 + (kv_delta if call_idx >= 2 else 0)
+
+        res = growth.exercise_auto_max_ctx(
+            "http://test",
+            {"kv": {"max_tokens": 512}},
+            AutoMaxCtxRecords(512, exact_kv_growth),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(res["end_mapped_pages"], 2064)
+
+        def extra_non_kv_leak(kind, call_idx, stats):
+            exact_kv_growth(kind, call_idx, stats)
+            if kind == "stats" and call_idx >= 3:
+                stats["gpu"]["vram_used_bytes"] += 4096
+
+        with self.assertRaisesRegex(ValueError, "VRAM grew across auto_max_ctx probe"):
+            growth.exercise_auto_max_ctx(
+                "http://test",
+                {"kv": {"max_tokens": 512}},
+                AutoMaxCtxRecords(512, extra_non_kv_leak),
+                sleep_fn=lambda _s: None,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

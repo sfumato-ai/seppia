@@ -357,6 +357,7 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
         kernels::moe::exl3_prefill_v2_supported(self.experts, self.shape);
     const kernels::moe::LaunchConfig pol = moe_policy(f, p);
     const bool use_mxfp4_w4a8 =
+        tokens > kernels::dense::k_max_batch_decode_m &&
         !use_exl3_v2 && !has_lora_up && !has_lora_down &&
         self.experts.w13_factor == nullptr && self.experts.w2_factor == nullptr &&
         self.experts.w13_format == weights::ExpertFormat::mxfp4 &&

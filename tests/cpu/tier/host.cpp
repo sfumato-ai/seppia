@@ -945,6 +945,9 @@ int main() {
         const auto id1 = store.park_bytes(make_entry({1, 2, 3}), b1);
         const auto id2 = store.park_bytes(make_entry({4, 5, 6}), b2);
         SEPPIA_TEST_CHECK(id1.has_value() && id2.has_value());
+        SEPPIA_TEST_CHECK(store.stats().host.has_value());
+        SEPPIA_TEST_EQ(store.stats().host->allocated_bytes, store.allocated_bytes());
+        SEPPIA_TEST_CHECK(store.stats().host->allocated_bytes <= store.stats().host->budget_bytes);
 
         const auto id3 = store.park_bytes(make_entry({7, 8, 9}), b3);
         SEPPIA_TEST_CHECK(id3.has_value());
@@ -960,6 +963,7 @@ int main() {
         fail_next_alloc.store(true, std::memory_order_release);
         store.clear(TierMask::l2_ram);
         SEPPIA_TEST_EQ(store.allocated_bytes(), std::size_t{0});
+        SEPPIA_TEST_EQ(store.stats().host->allocated_bytes, std::size_t{0});
         SEPPIA_TEST_CHECK(store.park_bytes(make_entry({10, 11, 12}), b1).has_value() ||
                           store.is_pin_clamped());
         const auto after_cooldown = store.park_bytes(make_entry({13, 14, 15}), b1);

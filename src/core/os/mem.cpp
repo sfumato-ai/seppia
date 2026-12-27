@@ -1150,6 +1150,14 @@ void trim_heap() noexcept {
 #endif
 }
 
+void configure_allocator() noexcept {
+#if defined(__linux__) && defined(__GLIBC__)
+    (void)::mallopt(M_MMAP_THRESHOLD, 64 * 1024);
+    (void)::mallopt(M_TRIM_THRESHOLD, 64 * 1024);
+    (void)::mallopt(M_ARENA_MAX, 4);
+#endif
+}
+
 bool within_pin_limit(std::size_t bytes) noexcept { return bytes <= host_pin_limit_bytes(); }
 
 bool has_ram_headroom(std::size_t bytes, std::size_t headroom_bytes) noexcept {

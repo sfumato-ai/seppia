@@ -594,6 +594,18 @@ void test_linear_dispatch_matrix() {
                     check_weight(nv_a16, "nvfp4/a16_only");
 
                     for (int m : k_ms) {
+                        if (m <= kernels::dense::k_max_batch_decode_m) {
+                            SEPPIA_TEST_EQ(
+                                nn::pick_linear_path(nv_lt, m, profiles[k_sm120a_5090].facts,
+                                                     profiles[k_sm120a_5090].paths, true, nullptr,
+                                                     true),
+                                nn::LinearPath::mx_mma);
+                            SEPPIA_TEST_EQ(
+                                nn::pick_linear_path(nv_lt, m, profiles[k_sm120a_pro6000].facts,
+                                                     profiles[k_sm120a_pro6000].paths, true,
+                                                     nullptr, true),
+                                nn::LinearPath::mx_mma);
+                        }
                         if (m >= 64) {
                             SEPPIA_TEST_EQ(
                                 nn::pick_linear_path(nv_lt, m, profiles[k_sm120a_5090].facts,

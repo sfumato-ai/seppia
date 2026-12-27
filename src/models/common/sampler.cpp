@@ -115,7 +115,7 @@ void prepare_batch(ModelRuntime& runtime, WarmBatch batch) {
 }
 
 void prepare_decode(ModelRuntime& runtime, int slots, bool fast_head, bool record_taps,
-                    int first_slot) {
+                    int first_slot, bool warm_dense) {
     WarmBatch batch{.slots = slots, .rows = slots, .first_slot = first_slot};
     prepare_batch(runtime, batch);
     if (slots == 1 && first_slot == 0) {
@@ -123,7 +123,7 @@ void prepare_decode(ModelRuntime& runtime, int slots, bool fast_head, bool recor
         prepare_batch(runtime, batch);
     }
     if (fast_head) {
-        if (slots == 1 && first_slot == 0) {
+        if ((slots == 1 && first_slot == 0) || warm_dense) {
             batch.head = WarmHead::dense;
             prepare_batch(runtime, batch);
         }
@@ -134,14 +134,21 @@ void prepare_decode(ModelRuntime& runtime, int slots, bool fast_head, bool recor
         batch.head = WarmHead::greedy;
         batch.record_taps = true;
         prepare_batch(runtime, batch);
+        if (fast_head && warm_dense) {
+            batch.head = WarmHead::dense;
+            prepare_batch(runtime, batch);
+        }
     }
 }
 
 void prepare_verify(ModelRuntime& runtime, int slots, int rows, bool fast_head, bool record_taps,
-                    bool use_tree) {
+                    bool use_tree, bool warm_dense) {
     prepare_batch(runtime, {slots, rows, WarmHead::greedy, record_taps});
     if (fast_head) {
         prepare_batch(runtime, {slots, rows, WarmHead::topk, record_taps});
+        if (warm_dense) {
+            prepare_batch(runtime, {slots, rows, WarmHead::dense, record_taps});
+        }
     }
     if (use_tree) {
         prepare_batch(runtime, {slots, rows, WarmHead::greedy, record_taps, true});
@@ -434,6 +441,7 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
                                static_cast<std::size_t>(k_max_active_slots) *
                                    sizeof(kernels::head::SlotModifierArgs),
                                stream));
+    dev_modifiers_dirty_slots_ = 0;
     if (head_wb.counter_bytes > 0) {
         CUDA_CHECK(cudaMemsetAsync(head_ws_.counters, 0, head_wb.counter_bytes, stream));
     }
@@ -739,6 +747,17 @@ void Sampler::stage_request(const BatchRequest& req, Stream stream) {
             dev_slot_modifiers_, host_slot_modifiers_,
             static_cast<std::size_t>(bucket_slots) * sizeof(kernels::head::SlotModifierArgs),
             cudaMemcpyHostToDevice, stream));
+        dev_modifiers_dirty_slots_ = std::max(dev_modifiers_dirty_slots_, bucket_slots);
+    } else if (dev_modifiers_dirty_slots_ > 0) {
+        for (int slot_idx = bucket_slots; slot_idx < dev_modifiers_dirty_slots_; ++slot_idx) {
+            host_slot_modifiers_[slot_idx] = kernels::head::SlotModifierArgs{};
+        }
+        CUDA_CHECK(cudaMemcpyAsync(
+            dev_slot_modifiers_, host_slot_modifiers_,
+            static_cast<std::size_t>(dev_modifiers_dirty_slots_) *
+                sizeof(kernels::head::SlotModifierArgs),
+            cudaMemcpyHostToDevice, stream));
+        dev_modifiers_dirty_slots_ = 0;
     }
 
     if (!req.draft_token_ids.empty()) {
@@ -822,7 +841,7 @@ void Sampler::emit_apply_and_sample(float* logits_dev, int64_t logits_stride_ele
                                                   stream);
     }
     const uint32_t* bitmasks_dev =
-        (req.bitmasks_host != nullptr && req.bitmask_stride_words > 0) ? dev_bitmasks_ : nullptr;
+        (dev_bitmasks_ != nullptr && bitmask_stride_words_ > 0) ? dev_bitmasks_ : nullptr;
     if (req.is_spec_verify()) {
         kernels::head::verify_coupled(logits_dev, req.bucket_slots, req.verify_bucket_rows,
                                       vocab_size_, logits_stride_elems, dev_slot_inputs_,

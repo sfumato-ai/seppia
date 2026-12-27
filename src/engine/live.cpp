@@ -1092,6 +1092,11 @@ class LiveEngine final : public Engine {
         return parked_;
     }
 
+    bool can_sleep_to_ram() const noexcept override {
+        return runtime_ != nullptr && runtime_->can_sleep_to_ram() &&
+               (!drafter_ || drafter_->can_sleep_to_ram());
+    }
+
     bool sleep_to_ram(std::size_t ram_floor_bytes) override {
         {
             std::lock_guard lock(stats_mu_);

@@ -26,6 +26,7 @@ constexpr std::array<std::pair<std::string_view, Command>, 8> k_commands{{
 }
 
 int main(int argc, char** argv) {
+    seppia::os::configure_allocator();
     (void)seppia::os::enable_utf8_output();
     const std::string_view cmd = argc > 1 ? std::string_view(argv[1]) : std::string_view{};
     for (const auto& [name, run] : k_commands) {

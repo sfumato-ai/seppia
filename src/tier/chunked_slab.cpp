@@ -567,6 +567,7 @@ Stats ChunkedHostStore::stats() const {
     std::lock_guard lock(chunks_.mutex());
     Stats s{};
     s.host = chunks_.slab().usage();
+    s.host->allocated_bytes = chunks_.allocated_bytes_locked();
     if (spill_tier_) s.disk = spill_tier_->stats().disk;
     return s;
 }

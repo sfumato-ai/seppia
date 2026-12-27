@@ -112,7 +112,6 @@ ChatRequest parse_completions_request(const Json& body, const text::ChatFormat& 
                 }
                 prompt_ids.push_back(static_cast<int32_t>(tid));
             }
-            prompt_text = tok.decode_lossy(prompt_ids);
         } else if (prompt_val->size() == 1 && (*prompt_val)[0].is_string()) {
             encode_str((*prompt_val)[0].get_ref<const std::string&>());
         } else if (prompt_val->size() == 1 && (*prompt_val)[0].is_array()) {
@@ -133,7 +132,6 @@ ChatRequest parse_completions_request(const Json& body, const text::ChatFormat& 
                 }
                 prompt_ids.push_back(static_cast<int32_t>(tid));
             }
-            prompt_text = tok.decode_lossy(prompt_ids);
         } else {
             throw BadRequest("only a single prompt string or token array is supported", "prompt");
         }
@@ -187,7 +185,10 @@ ChatRequest parse_completions_request(const Json& body, const text::ChatFormat& 
     if (echo && req.want_logprobs && !supports_prompt_logprobs) {
         throw BadRequest("'echo=true' with 'logprobs' is not supported by this engine", "echo");
     }
-    if (echo) req.echo_prefix = std::move(prompt_text);
+    if (echo) {
+        req.echo_prefix =
+            prompt_text.empty() ? tok.decode_lossy(req.prompt_ids) : std::move(prompt_text);
+    }
 
     return req;
 }

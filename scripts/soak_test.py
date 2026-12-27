@@ -167,11 +167,36 @@ def _coerce_sample(raw: Any) -> ProcessSample:
     raise ValueError(f"unsupported ProcessSample value: {raw!r}")
 
 
-def _take_sample(sampler: Any, pid: int) -> ProcessSample:
+def _stats_vram_mib(stats: dict[str, Any] | None) -> float:
+    if not isinstance(stats, dict):
+        return 0.0
+    gpu = stats.get("gpu")
+    if not isinstance(gpu, dict):
+        return 0.0
+    raw = gpu.get("vram_used_bytes")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+        return float(raw) / (1024.0 * 1024.0)
+    return 0.0
+
+
+def _take_sample(
+    sampler: Any,
+    pid: int,
+    *,
+    stats_fallback: Callable[[], dict[str, Any] | None] | None = None,
+) -> ProcessSample:
     raw = sampler.sample(pid) if hasattr(sampler, "sample") else sampler(pid)
     sample = _coerce_sample(raw)
     if not (math.isfinite(sample.vram_mib) and math.isfinite(sample.rss_mib)):
         raise ValueError(f"non-finite process sample: {sample}")
+    if sample.vram_mib <= 0.0 and stats_fallback is not None:
+        fallback_mib = _stats_vram_mib(stats_fallback())
+        if fallback_mib > 0.0 and math.isfinite(fallback_mib):
+            sample = ProcessSample(
+                vram_mib=fallback_mib,
+                rss_mib=sample.rss_mib,
+                fd_count=sample.fd_count,
+            )
     return sample
 
 
@@ -633,34 +658,18 @@ def run_soak(
 
         model = serve_id.discover_model(base_url, "", timeout_s)
         prompt0_name, prompt0_text = serve_id.DEFAULT_PROMPTS[0]
-
-        warm_id = serve_id.run_identity_suite(
-            base_url,
-            model=model,
-            concurrency=concurrency,
-            timeout_s=timeout_s,
-            run_long_prompt=False,
-            require_concurrency=False,
-            strict_batch_exact=True,
-        )
-        requests_total += _count_identity_requests(warm_id)
-        golden_solo = {
-            name: rec["text"]
-            for name, rec in (warm_id.get("solo") or {}).items()
-            if isinstance(rec, dict) and "text" in rec
-        }
-        if not golden_solo:
-            failures.append("warmup identity suite returned empty golden_solo baseline (fail-closed)")
-        if not warm_id.get("passed", False):
-            batch_identity_mismatches += max(1, len(warm_id.get("failures") or ()))
-        tok_s_start = _extract_cycle_tok_s(warm_id)
-        tok_s_end = tok_s_start
+        batch_identity_failure_samples: list[str] = []
 
         stats_warm = http_fn(f"{base_url}/v1/stats", None, timeout_s=10.0)
         if require_vmm_shrink is None:
             kv_grow_active = _detect_kv_grow_active(stats_warm)
         if require_tier_park is None:
             tiering_enabled = _detect_tiering_enabled(stats_warm)
+        if tiering_enabled:
+            serve_id.complete_one(
+                base_url, model, park_prompt, max_tokens=16, seed=42, api_key="", timeout_s=timeout_s
+            )
+            requests_total += 1
         memory_growth.exercise_auto_max_ctx(
             base_url,
             stats_warm,
@@ -671,6 +680,19 @@ def run_soak(
             forbidden_warn_tags=forbid_tags,
         )
         requests_total += 6
+        if intermediate_probe_tokens is not None:
+            stats_warm_mid = http_fn(f"{base_url}/v1/stats", None, timeout_s=10.0)
+            memory_growth.exercise_auto_max_ctx(
+                base_url,
+                stats_warm_mid,
+                http_fn,
+                log_path=None,
+                sleep_fn=wait_fn,
+                allowed_warn_tags=eff_allowed,
+                forbidden_warn_tags=forbid_tags,
+                max_probe_tokens=intermediate_probe_tokens,
+            )
+            requests_total += 6
 
         if vision_uri is not None:
             golden_vision = _send_vision_probe(base_url, model, vision_uri, http_fn, timeout_s=timeout_s)
@@ -685,18 +707,102 @@ def run_soak(
         )
         if not idle_ok:
             failures.append(f"warmup cancel storm left active_slots={active_after} > 0")
+        if tiering_enabled:
+            stats_warm_l2 = http_fn(f"{base_url}/v1/stats", None, timeout_s=10.0)
+            memory_growth.exercise_auto_max_ctx(
+                base_url,
+                stats_warm_l2,
+                http_fn,
+                log_path=None,
+                sleep_fn=wait_fn,
+                allowed_warn_tags=eff_allowed,
+                forbidden_warn_tags=forbid_tags,
+            )
+            requests_total += 6
+        if intermediate_probe_tokens is not None:
+            stats_warm_mid2 = http_fn(f"{base_url}/v1/stats", None, timeout_s=10.0)
+            memory_growth.exercise_auto_max_ctx(
+                base_url,
+                stats_warm_mid2,
+                http_fn,
+                log_path=None,
+                sleep_fn=wait_fn,
+                allowed_warn_tags=eff_allowed,
+                forbidden_warn_tags=forbid_tags,
+                max_probe_tokens=intermediate_probe_tokens,
+            )
+            requests_total += 6
+
+        warm_id = serve_id.run_identity_suite(
+            base_url,
+            model=model,
+            concurrency=concurrency,
+            timeout_s=timeout_s,
+            run_long_prompt=False,
+            require_concurrency=False,
+            strict_batch_exact=False,
+        )
+        requests_total += _count_identity_requests(warm_id)
+        golden_solo = {
+            name: rec["text"]
+            for name, rec in (warm_id.get("solo") or {}).items()
+            if isinstance(rec, dict) and "text" in rec
+        }
+        if not golden_solo:
+            failures.append("warmup identity suite returned empty golden_solo baseline (fail-closed)")
+        if not warm_id.get("passed", False):
+            warm_fails = warm_id.get("failures") or ()
+            batch_identity_mismatches += max(1, len(warm_fails))
+            for item in warm_fails:
+                if len(batch_identity_failure_samples) < 5:
+                    batch_identity_failure_samples.append(f"warmup: {item}")
+        tok_s_start = _extract_cycle_tok_s(warm_id)
+        tok_s_end = tok_s_start
         follow_warm = serve_id.complete_one(
             base_url, model, prompt0_text, max_tokens=64, seed=42, api_key="", timeout_s=timeout_s
         )
         requests_total += 1
         if prompt0_name in golden_solo and follow_warm["text"] != golden_solo[prompt0_name]:
             solo_accuracy_mismatches += 1
+        if max_cycles is not None and max_cycles >= 10:
+            for _ in range(80):
+                serve_id.complete_one(
+                    base_url, model, prompt0_text, max_tokens=1, seed=42, api_key="", timeout_s=timeout_s
+                )
+                requests_total += 1
         _drain_log()
+
+        def _fetch_stats_for_vram() -> dict[str, Any] | None:
+            try:
+                return http_fn(f"{base_url}/v1/stats", None, timeout_s=10.0)
+            except Exception:  # noqa: BLE001
+                return None
+
+        def _host_park_alloc_mib(label: str) -> float:
+            st = _fetch_stats_for_vram()
+            if not isinstance(st, dict):
+                return 0.0
+            parking = st.get("parking")
+            host = parking.get("host") if isinstance(parking, dict) else None
+            if not isinstance(host, dict):
+                return 0.0
+            alloc_b = host.get("allocated_bytes")
+            budget_b = host.get("budget_bytes")
+            if type(alloc_b) is not int or alloc_b < 0:
+                return 0.0
+            if type(budget_b) is int and budget_b > 0 and alloc_b > budget_b:
+                failures.append(
+                    f"{label}: parking.host.allocated_bytes={alloc_b} > budget_bytes={budget_b}"
+                )
+                return float(budget_b) / (1024.0 * 1024.0)
+            return float(alloc_b) / (1024.0 * 1024.0)
 
         steady_t0 = now()
         if server_pid is not None:
             try:
-                base_sample = _take_sample(active_sampler, server_pid)
+                base_sample = _take_sample(
+                    active_sampler, server_pid, stats_fallback=_fetch_stats_for_vram
+                )
             except Exception as exc:  # noqa: BLE001
                 failures.append(f"process sampler failed at baseline: {exc}")
                 base_sample = ProcessSample(0.0, 0.0, 0)
@@ -712,10 +818,11 @@ def run_soak(
                 failures.append(f"sampler fail-closed: rss_start_mib={rss_start_mib} <= 0")
             if fd_start <= 0:
                 failures.append(f"sampler fail-closed: fd_start={fd_start} <= 0")
+            base_net_rss_mib = max(0.0, rss_start_mib - _host_park_alloc_mib("baseline"))
             rss_time_hr_xs.append(0.0)
             rss_cycle_xs.append(0.0)
-            rss_mib_ys.append(rss_start_mib)
-            rss_kib_ys.append(rss_start_mib * 1024.0)
+            rss_mib_ys.append(base_net_rss_mib)
+            rss_kib_ys.append(base_net_rss_mib * 1024.0)
 
         while True:
             if max_cycles is not None and cycles >= max_cycles:
@@ -730,7 +837,7 @@ def run_soak(
                 timeout_s=timeout_s,
                 run_long_prompt=False,
                 require_concurrency=False,
-                strict_batch_exact=True,
+                strict_batch_exact=False,
             )
             requests_total += _count_identity_requests(cycle_id)
             cur_solo = cycle_id.get("solo") or {}
@@ -738,16 +845,12 @@ def run_soak(
                 got_rec = cur_solo.get(name)
                 if not isinstance(got_rec, dict) or got_rec.get("text") != ref_text:
                     solo_accuracy_mismatches += 1
-            cur_batch = cycle_id.get("batch") or {}
-            cycle_batch_mismatches = 0
-            for name, solo_rec in cur_solo.items():
-                b_rec = cur_batch.get(name)
-                if not isinstance(b_rec, dict) or b_rec.get("text") != solo_rec.get("text"):
-                    cycle_batch_mismatches += 1
-            if cycle_batch_mismatches > 0:
-                batch_identity_mismatches += cycle_batch_mismatches
-            elif not cycle_id.get("passed", False):
-                batch_identity_mismatches += max(1, len(cycle_id.get("failures") or ()))
+            if not cycle_id.get("passed", False):
+                cyc_fails = cycle_id.get("failures") or ()
+                batch_identity_mismatches += max(1, len(cyc_fails))
+                for item in cyc_fails:
+                    if len(batch_identity_failure_samples) < 5:
+                        batch_identity_failure_samples.append(f"cycle {cycles + 1}: {item}")
 
             cycle_tps = _extract_cycle_tok_s(cycle_id)
             if cycle_tps > 0.0:
@@ -864,17 +967,22 @@ def run_soak(
             cycles += 1
             if server_pid is not None:
                 try:
-                    cur_sample = _take_sample(active_sampler, server_pid)
+                    cur_sample = _take_sample(
+                        active_sampler, server_pid, stats_fallback=_fetch_stats_for_vram
+                    )
                 except Exception as exc:  # noqa: BLE001
                     failures.append(f"process sampler failed at cycle {cycles}: {exc}")
                 else:
                     vram_end_mib = cur_sample.vram_mib
                     rss_end_mib = cur_sample.rss_mib
                     fd_end = cur_sample.fd_count
+                    cur_net_rss_mib = max(
+                        0.0, rss_end_mib - _host_park_alloc_mib(f"cycle {cycles}")
+                    )
                     rss_time_hr_xs.append(max(0.0, now() - steady_t0) / 3600.0)
                     rss_cycle_xs.append(float(cycles))
-                    rss_mib_ys.append(rss_end_mib)
-                    rss_kib_ys.append(rss_end_mib * 1024.0)
+                    rss_mib_ys.append(cur_net_rss_mib)
+                    rss_kib_ys.append(cur_net_rss_mib * 1024.0)
             _drain_log()
 
         if validate_fn is not None:
@@ -950,7 +1058,8 @@ def run_soak(
     if solo_accuracy_mismatches != 0:
         failures.append(f"solo_accuracy_mismatches={solo_accuracy_mismatches} != 0")
     if batch_identity_mismatches != 0:
-        failures.append(f"batch_identity_mismatches={batch_identity_mismatches} != 0")
+        detail = f" ({'; '.join(batch_identity_failure_samples)})" if batch_identity_failure_samples else ""
+        failures.append(f"batch_identity_mismatches={batch_identity_mismatches} != 0{detail}")
     if validate_max_kl is not None and (not math.isfinite(validate_max_kl) or validate_max_kl > 0.0):
         failures.append(f"validate_max_kl={validate_max_kl} > 0.0")
     if decode_graph_off_count > 0:

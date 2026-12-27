@@ -22,6 +22,7 @@ Json tier_usage_json(const std::optional<tier::Usage>& u) {
         {"slots_used", u->slots_used},
         {"used_bytes", u->used_bytes},
         {"budget_bytes", u->budget_bytes},
+        {"allocated_bytes", u->allocated_bytes},
     };
 }
 
