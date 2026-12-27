@@ -287,6 +287,10 @@ class ModelRuntime {
                                     std::span<const int32_t> history_tokens) = 0;
     virtual void copy_slot(SlotRef dst, SlotRef src) = 0;
     virtual void set_slot_lora(int32_t /*slot_id*/, int32_t /*lora*/) {}
+    virtual bool set_loras(std::span<const std::pair<std::filesystem::path, float>> /*loras*/,
+                           std::size_t /*reserved_vram_bytes*/) {
+        return false;
+    }
     virtual void copy_kv_pages(std::span<const int32_t> /*dst_pages*/,
                                std::span<const int32_t> /*src_pages*/) {}
     virtual void invalidate_kv_pages(std::span<const int32_t> /*page_ids*/) {}

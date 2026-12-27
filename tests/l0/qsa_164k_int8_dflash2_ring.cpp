@@ -1467,10 +1467,13 @@ constexpr int k_lora_slots = 4;
 using SlotLoras = std::array<int32_t, k_lora_slots>;
 
 std::vector<SlotLogits> logits_with_loras(const models::RuntimeConfig& cfg,
-                                          std::span<const SlotLoras> rounds) {
+                                          std::span<const SlotLoras> rounds,
+                                          bool swap_loras = false) {
     constexpr int k_slot_pages = 16;
     constexpr int slot_count = k_lora_slots;
-    q4::Qwen4Runtime rt(cfg, edit::Plan{});
+    models::RuntimeConfig start = cfg;
+    if (swap_loras) start.loras.clear();
+    q4::Qwen4Runtime rt(start, edit::Plan{});
     rt.init_batch_pool({.max_slots = slot_count,
                         .reserved_kv_pages = k_pages_164k,
                         .initial_kv_pages = slot_count * k_slot_pages,
@@ -1484,6 +1487,24 @@ std::vector<SlotLogits> logits_with_loras(const models::RuntimeConfig& cfg,
     std::vector<int32_t> tokens(256);
     for (int i = 0; i < 256; ++i) tokens[static_cast<std::size_t>(i)] = 1 + i * 29 % 511;
     for (const SlotLoras& loras : rounds) {
+        const int swap = swap_loras ? static_cast<int>(&loras - rounds.data()) : -1;
+        if (swap == 0) {
+            SEPPIA_TEST_THROWS((void)rt.set_loras(cfg.loras, std::size_t{1} << 50), admission::Exhausted);
+        }
+        if (swap == 1) {
+            const std::size_t scratch_bytes = rt.working_arenas().front().bytes;
+            SEPPIA_TEST_CHECK(rt.set_loras(cfg.loras, 0));
+            SEPPIA_TEST_EQ(rt.working_arenas().front().bytes, scratch_bytes);
+        }
+        if (swap == 2) {
+            const std::pair<std::filesystem::path, float> missing{"/missing.gguf", 1.0f};
+            SEPPIA_TEST_THROWS((void)rt.set_loras({&missing, 1}, 0), std::exception);
+            const std::vector too_many(models::k_max_dynamic_loras + 1, cfg.loras[0]);
+            SEPPIA_TEST_THROWS((void)rt.set_loras(too_many, 0), std::exception);
+            const std::array reversed = {cfg.loras[1], cfg.loras[0]};
+            SEPPIA_TEST_CHECK(rt.set_loras(cfg.loras, std::size_t{1} << 50));
+            SEPPIA_TEST_CHECK(rt.set_loras(reversed, 0));
+        }
         std::vector<std::vector<int32_t>> pages(k_lora_slots);
         std::vector<int> length(k_lora_slots, 0);
         const auto request = [&](int slot, int count) {
@@ -1500,7 +1521,8 @@ std::vector<SlotLogits> logits_with_loras(const models::RuntimeConfig& cfg,
             const auto i = static_cast<std::size_t>(slot);
             for (int p = 0; p < k_slot_pages; ++p) pages[i].push_back(slot * k_slot_pages + p);
             rt.reset_slot(slot);
-            rt.set_slot_lora(slot, cfg.use_dynamic_lora ? loras[i] : k_no_lora);
+            const bool is_base = !cfg.use_dynamic_lora || swap == 0 || loras[i] == k_no_lora;
+            rt.set_slot_lora(slot, is_base ? k_no_lora : swap == 2 ? 1 - loras[i] : loras[i]);
             record(slot, rt.prefill(request(slot, 5 + 60 * slot)).last_logits_dev);
         }
         std::vector<models::PrefillRequest> packed;
@@ -1508,6 +1530,7 @@ std::vector<SlotLogits> logits_with_loras(const models::RuntimeConfig& cfg,
         const uint64_t live_graphs = perf::state().live_graph_instantiations.load();
         const auto packed_results = rt.prefill_batch(packed);
         SEPPIA_TEST_CHECK(!cfg.use_cuda_graphs || !cfg.use_dynamic_lora || &loras != rounds.data() ||
+                          swap == 0 ||
                           perf::state().live_graph_instantiations.load() > live_graphs);
         for (int slot = 0; slot < slot_count; ++slot) {
             record(slot, packed_results[static_cast<std::size_t>(slot)].last_logits_dev);
@@ -1577,11 +1600,17 @@ void test_qwen4_dynamic_lora_matches_folded(models::RuntimeConfig cfg, const tes
         const std::array folded = {run({adapters[0]}, false), run({adapters[1]}, false)};
         const auto requantized = run({{adapters[0].first, 1e-6f}}, false);
         const auto mixed = run(adapters, true);
+        cfg.loras = adapters;
+        const std::array<SlotLoras, 3> before_and_mixed = {k_mixed[0], k_mixed[0], k_mixed[1]};
+        const auto swapped = logits_with_loras(cfg, before_and_mixed, true);
+        const std::size_t before = swapped.size() - mixed.size();
         const auto zero = run({{adapters[0].first, 0.0f}, {adapters[1].first, 0.0f}}, true);
         for (std::size_t i = 0; i < base.size(); ++i) {
             const auto& loras = k_mixed[i / (base.size() / k_mixed.size())];
             const int32_t lora = loras[static_cast<std::size_t>(mixed[i].slot)];
             SEPPIA_TEST_CHECK(zero[i].values == base[i].values);
+            SEPPIA_TEST_CHECK(swapped[before + i].values == mixed[i].values);
+            SEPPIA_TEST_CHECK(i >= before || swapped[i].values == base[i].values);
             if (lora == k_no_lora) {
                 SEPPIA_TEST_CHECK(mixed[i].values == base[i].values);
             } else {

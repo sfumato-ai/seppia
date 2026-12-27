@@ -1559,8 +1559,6 @@ RouterResult ModelRouter::reload_with_loras_serialized(const std::shared_ptr<Mod
         detach_drained_handle(slot, cancel, timeout_s, true, ModelState::loading, old_handle);
     if (!dr.ok()) return dr;
 
-    destroy_handle_outside_lock(old_handle);
-
     auto open_for = [&](const ModelSpec& sp) -> std::shared_ptr<ModelHandle> {
         LoadedModel loaded = factory_(sp);
         if (!loaded.engine) throw std::runtime_error("model factory returned null engine");
@@ -1570,7 +1568,13 @@ RouterResult ModelRouter::reload_with_loras_serialized(const std::shared_ptr<Mod
     std::string err;
     std::shared_ptr<ModelHandle> committed;
     try {
-        committed = open_for(next_spec);
+        if (next_spec.engine_options.lora_mode == LoraMode::dynamic &&
+            old_handle->engine->try_swap_loras(loras)) {
+            committed = std::move(old_handle);
+        } else {
+            destroy_handle_outside_lock(old_handle);
+            committed = open_for(next_spec);
+        }
     } catch (const std::exception& e) {
         err = e.what();
     } catch (...) {
@@ -1599,9 +1603,10 @@ RouterResult ModelRouter::reload_with_loras_serialized(const std::shared_ptr<Mod
         return {RouterError::none, {}};
     }
 
+    if (old_handle && !old_handle->engine->is_healthy()) destroy_handle_outside_lock(old_handle);
     {
         std::lock_guard lk(router_mu_);
-        if (draining_ || closing_ || closed_) {
+        if (!old_handle && (draining_ || closing_ || closed_)) {
             erase_card_owners_locked(card_owner_, *slot);
             slot->handle.reset();
             slot->state = ModelState::unloaded;
@@ -1612,7 +1617,7 @@ RouterResult ModelRouter::reload_with_loras_serialized(const std::shared_ptr<Mod
 
     std::shared_ptr<ModelHandle> restored;
     try {
-        restored = open_for(prev_spec);
+        restored = old_handle ? std::move(old_handle) : open_for(prev_spec);
     } catch (...) {
         restored.reset();
     }

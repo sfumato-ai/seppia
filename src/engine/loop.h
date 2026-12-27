@@ -113,6 +113,8 @@ class Loop {
     WarmStats warm_prefix(std::span<const int32_t> prefix, uint64_t tenant_ns = 0);
 
     void clear_caches(tier::TierMask mask = tier::TierMask::all);
+    bool set_loras(std::vector<std::pair<std::filesystem::path, float>> loras,
+                   std::vector<uint64_t> lora_keys);
     std::size_t force_park_to_disk();
     bool set_max_active_slots(int max_slots) noexcept;
     int max_active_slots() const noexcept {  // dead-wiring-ok: test-hook
@@ -212,10 +214,13 @@ class Loop {
     };
 
     struct ControlCmd {
-        enum class Kind : uint8_t { clear_caches, force_park };
+        enum class Kind : uint8_t { clear_caches, force_park, set_loras };
         Kind kind = Kind::clear_caches;
         tier::TierMask mask = tier::TierMask::all;
         std::size_t parked_count = 0;
+        std::vector<std::pair<std::filesystem::path, float>> loras;
+        std::vector<uint64_t> lora_keys;
+        bool is_applied = false;
         std::mutex mu;
         std::condition_variable cv;
         bool done = false;
@@ -365,6 +370,9 @@ class Loop {
     void worker_tick();
     void handle_control_cmds();
     uint64_t lora_key(int32_t lora) const;
+    void run_control_cmd(const std::shared_ptr<ControlCmd>& cmd);
+    std::size_t kv_vram_extent(int pages) const noexcept;
+    std::size_t context_growth_bytes() const;
     void sync_waiting_gauges_locked() noexcept;
     bool is_stopping_requested() const noexcept {
         return stop_cancel_flag_.load(std::memory_order_acquire) != 0;

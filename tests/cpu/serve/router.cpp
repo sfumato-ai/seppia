@@ -1086,6 +1086,35 @@ void test_dynamic_lora_names() {
     serve::ModelSpec second = base;
     second.id = "second";
     second.engine_options.loras.clear();
+    int opens = 0;
+    bool is_healthy = true;
+    serve::ModelRouter swapping({base}, serve::RouterOptions{}, [&](const serve::ModelSpec& spec) {
+        ++opens;
+        test::ContractConfig config;
+        config.model_id = spec.id;
+        is_healthy = true;
+        config.is_healthy = [&] { return is_healthy; };
+        config.on_set_loras = [&](std::span<const LoraAdapterSpec> loras) {
+            if (!loras.empty() && loras[0].id == "broken") throw std::runtime_error("bad adapter");
+            if (!loras.empty() && loras[0].id == "fatal") {
+                is_healthy = false;
+                throw std::runtime_error("device lost");
+            }
+            return true;
+        };
+        return serve::LoadedModel{std::make_unique<test::ContractEngine>(std::move(config)), fmt};
+    });
+    const auto hash = [&] { return swapping.acquire("base").lease->model_hash; };
+    const uint64_t before = hash();
+    SEPPIA_TEST_CHECK(swapping.reload_with_loras("base", {{"novel", "/tmp/n.gguf"}}).ok());
+    SEPPIA_TEST_CHECK(swapping.serves("novel") && !swapping.serves("poet") && hash() == before);
+    SEPPIA_TEST_CHECK(!swapping.reload_with_loras("base", {{"broken", "/tmp/b.gguf"}}).ok());
+    SEPPIA_TEST_CHECK(swapping.serves("novel") && !swapping.serves("broken") && hash() == before);
+    SEPPIA_TEST_EQ(opens, 1);
+    SEPPIA_TEST_CHECK(!swapping.reload_with_loras("base", {{"fatal", "/tmp/f.gguf"}}).ok());
+    SEPPIA_TEST_CHECK(swapping.serves("novel") && !swapping.serves("fatal") && is_healthy);
+    SEPPIA_TEST_EQ(opens, 2);
+
     std::promise<void> loading, release;
     std::atomic<int> loads{0};
     serve::ModelRouter racing({base, second}, serve::RouterOptions{}, [&](const serve::ModelSpec& spec) {

@@ -210,7 +210,6 @@ GenerateStats Loop::generate(
     req->checkpoint_split_count =
         req->cache_prompt ? std::clamp(prompt.checkpoint_split_count, 0, 4) : 0;
     req->lora = prompt.lora.value_or(cfg_.default_lora);
-    req->tenant_ns = tier::lora_tenant_ns(prompt.tenant_ns, lora_key(req->lora));
     req->cache_parkable = prompt.cache_parkable;
     req->max_new_tokens = max_new_tokens;
     req->sampling = sampling;
@@ -234,6 +233,7 @@ GenerateStats Loop::generate(
         if (fatal_device_error_.load(std::memory_order_acquire)) {
             throw DeviceError(0, true, "engine::Loop: fatal device error");
         }
+        req->tenant_ns = tier::lora_tenant_ns(prompt.tenant_ns, lora_key(req->lora));
         req->id = next_req_id_++;
         waiting_.push_back(req);
         sync_waiting_gauges_locked();
@@ -260,7 +260,6 @@ WarmStats Loop::warm_prefix(std::span<const int32_t> prefix, uint64_t tenant_ns)
     auto req = std::make_shared<Request>();
     req->prompt_ids.assign(prefix.begin(), prefix.end());
     req->lora = cfg_.default_lora;
-    req->tenant_ns = tier::lora_tenant_ns(tenant_ns, lora_key(req->lora));
     req->max_new_tokens = 0;
     req->resolved_seed = models::resolve_seed(std::nullopt);
     req->is_warm_only = true;
@@ -272,6 +271,7 @@ WarmStats Loop::warm_prefix(std::span<const int32_t> prefix, uint64_t tenant_ns)
         if (fatal_device_error_.load(std::memory_order_acquire)) {
             throw DeviceError(0, true, "engine::Loop: fatal device error");
         }
+        req->tenant_ns = tier::lora_tenant_ns(tenant_ns, lora_key(req->lora));
         req->id = next_req_id_++;
         waiting_.push_back(req);
         sync_waiting_gauges_locked();
@@ -295,6 +295,20 @@ void Loop::clear_caches(tier::TierMask mask) {
     auto cmd = std::make_shared<ControlCmd>();
     cmd->kind = ControlCmd::Kind::clear_caches;
     cmd->mask = mask;
+    run_control_cmd(cmd);
+}
+
+bool Loop::set_loras(std::vector<std::pair<std::filesystem::path, float>> loras,
+                     std::vector<uint64_t> lora_keys) {
+    auto cmd = std::make_shared<ControlCmd>();
+    cmd->kind = ControlCmd::Kind::set_loras;
+    cmd->loras = std::move(loras);
+    cmd->lora_keys = std::move(lora_keys);
+    run_control_cmd(cmd);
+    return cmd->is_applied;
+}
+
+void Loop::run_control_cmd(const std::shared_ptr<ControlCmd>& cmd) {
     {
         std::lock_guard lock(mu_);
         if (stopping_) return;
@@ -461,6 +475,24 @@ int Loop::sync_shrink_kv_pages(int desired_pages, bool park_before_evict, uint64
     return rt_after;
 }
 
+std::size_t Loop::kv_vram_extent(int pages) const noexcept {
+    const std::size_t granularity =
+        std::max(cfg_.kv_layout.granularity_bytes, cfg_.kv_layout.vmm_grow_chunk_bytes);
+    const auto extent = cfg_.uses_kv_resident
+                            ? cfg_.kv_layout.index_plane_extent(pages, granularity)
+                            : cfg_.kv_layout.extent(pages, granularity);
+    return extent.value_or(0);
+}
+
+std::size_t Loop::context_growth_bytes() const {
+    if (runtime_.elastic_cache_state().max_slots > 0) return 0;
+    const KvPoolStats pool = kv_pool_.stats();
+    const int context_pages = std::min(
+        pool.reserved_max_pages,
+        math::ceil_div(runtime_.max_ctx_tokens(), kv_pool_.config().page_tokens));
+    return vram::sat_sub(kv_vram_extent(context_pages), kv_vram_extent(pool.mapped_pages));
+}
+
 void Loop::reclaim_kv_for_vision_scratch(std::span<const PromptImage> chunk_imgs) {
     if (chunk_imgs.empty() || (!ops_.query_vram_headroom_bytes && !ops_.query_vram_bytes)) return;
     const KvPoolStats ks = kv_pool_.stats();
@@ -489,19 +521,12 @@ void Loop::reclaim_kv_for_vision_scratch(std::span<const PromptImage> chunk_imgs
     int target_pages = init_mapped_pages_;
     const bool has_layout = cfg_.kv_layout.bytes_per_page() > 0;
     if (has_layout) {
-        const std::size_t gran =
-            std::max(cfg_.kv_layout.granularity_bytes, cfg_.kv_layout.vmm_grow_chunk_bytes);
-        auto vram_extent = [&](int pages) noexcept -> std::size_t {
-            const auto ext = cfg_.uses_kv_resident ? cfg_.kv_layout.index_plane_extent(pages, gran)
-                                                   : cfg_.kv_layout.extent(pages, gran);
-            return ext.value_or(0);
-        };
-        const std::size_t cur_bytes = vram_extent(ks.mapped_pages);
+        const std::size_t cur_bytes = kv_vram_extent(ks.mapped_pages);
         int lo = init_mapped_pages_;
         int hi = ks.mapped_pages;
         while (lo < hi) {
             const int mid = lo + (hi - lo + 1) / 2;
-            const std::size_t freed = vram::sat_sub(cur_bytes, vram_extent(mid));
+            const std::size_t freed = vram::sat_sub(cur_bytes, kv_vram_extent(mid));
             if (freed >= deficit) lo = mid;
             else hi = mid - 1;
         }
@@ -1030,6 +1055,12 @@ void Loop::handle_control_cmds() {
         if (ops_.drain_stream) ops_.drain_stream();
         if (cmd->kind == ControlCmd::Kind::force_park) {
             cmd->parked_count = run_force_park_on_worker();
+        } else if (cmd->kind == ControlCmd::Kind::set_loras) {
+            discard_pending_batch_draft();
+            const std::size_t reserved_bytes = context_growth_bytes();
+            std::lock_guard lock(mu_);
+            cmd->is_applied = waiting_.empty() && runtime_.set_loras(cmd->loras, reserved_bytes);
+            if (cmd->is_applied) cfg_.lora_keys.swap(cmd->lora_keys);
         } else {
             if (tier::has_tier(cmd->mask, tier::TierMask::l1_vram)) {
                 discard_pending_batch_draft();

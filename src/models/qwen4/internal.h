@@ -717,6 +717,8 @@ class Qwen4Runtime final : public ModelRuntime {
     void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                             std::span<const int32_t> history_tokens) override;
     void set_slot_lora(int32_t slot_id, int32_t lora) override;
+    bool set_loras(std::span<const std::pair<std::filesystem::path, float>> loras,
+                   std::size_t reserved_vram_bytes) override;
     void copy_slot(SlotRef dst, SlotRef src) override;
     void copy_kv_pages(std::span<const int32_t> dst_pages,
                        std::span<const int32_t> src_pages) override;
@@ -960,6 +962,7 @@ class Qwen4Runtime final : public ModelRuntime {
     void rollback_mega_truncated_state(const kernels::TreeCommit& keep_commit, int keep_tokens,
                                        int raw_tokens, int round_pos, Stream s);
     std::size_t measure_decode_scratch_bytes(int max_batch_rows) const;
+    int decode_scratch_rows() const;
     std::size_t measure_slot_state_bytes() const noexcept;
     std::size_t measure_spec_verify_row_bytes() const noexcept;
     std::size_t kv_page_bytes_total() const noexcept;

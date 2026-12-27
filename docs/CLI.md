@@ -199,7 +199,7 @@ curl localhost:8003/v1/chat/completions -H 'Content-Type: application/json' \
 
 - `GET /v1/models` lists adapters with `"parent": "base"`. An unknown `model` is always a 404 in this mode. The built-in chat page talks to the base.
 - The base keeps its quantized weights, and every adapter has its own prefix cache. The first request of an adapter in each batch shape captures a step graph on demand, outside the VRAM plan.
-- An adapter list changed through `/admin/lora/*` reloads the model.
+- An adapter list changed through `/admin/lora/*` is swapped between requests, without a reload. Its VRAM is not in the plan: the model reloads when the new adapters do not fit beside the old ones, need a larger scratch, or leave no VRAM for one request of full context (not checked with an expert cache, which gives its VRAM back). The log names the reason.
 - `validate`, `ppl`, `bench` and `warmup` have no `model` to choose by: they run every prompt through the adapter and take exactly one.
 - `warmup` parks the prefix of the adapter; run it without `--lora` and `--lora-mode` for the base.
 - A step computes the adapter its rows use, or all loaded adapters when the rows use several. Base rows that share a step with adapter rows get a zero delta, but on FP8 and INT8 formats they leave the fused kernels and may round differently.

@@ -154,6 +154,25 @@ std::string derive_model_id(std::string_view base_id, edit::Kind edit_kind) {
     return base;
 }
 
+std::vector<uint64_t> lora_keys(std::span<const std::pair<std::filesystem::path, float>> loras) {
+    std::vector<uint64_t> keys;
+    for (const auto& lora : loras) keys.push_back(lora::hash_files(0, std::span(&lora, 1)));
+    return keys;
+}
+
+std::vector<LoraAdapterInfo> describe_loras(std::span<const LoraAdapterSpec> loras, LoraMode mode) {
+    std::vector<LoraAdapterInfo> out;
+    for (const LoraAdapterSpec& lora : loras) {
+        out.push_back(LoraAdapterInfo{
+            .id = lora.id.empty() ? os::path_utf8(lora.path.stem()) : lora.id,
+            .path_utf8 = os::path_utf8(lora.path),
+            .strength = lora.strength,
+            .mode = mode,
+        });
+    }
+    return out;
+}
+
 class LiveEngine final : public Engine {
   public:
     LiveEngine(const Options& options, const MemoryPlanResult& selection, gpu::Phase& phase) {
@@ -381,11 +400,7 @@ class LiveEngine final : public Engine {
         loop_cfg.use_multi_slot_spec = resolved.options.use_multi_slot_spec;
         loop_cfg.cache_isolation = resolved.options.cache_isolation;
         loop_cfg.default_lora = resolved.options.default_lora;
-        if (cfg.use_dynamic_lora) {
-            for (const auto& lora : cfg.loras) {
-                loop_cfg.lora_keys.push_back(lora::hash_files(0, std::span(&lora, 1)));
-            }
-        }
+        if (cfg.use_dynamic_lora) loop_cfg.lora_keys = lora_keys(cfg.loras);
         loop_cfg.kv_layout = plan.kv_layout;
         loop_cfg.uses_kv_resident = plan.uses_kv_resident();
 
@@ -1049,15 +1064,7 @@ class LiveEngine final : public Engine {
         st.has_vision = runtime_->has_vision();
         st.pruned_unembed_active = runtime_->pruned_unembed_active();
         st.batch_size_max = std::max(1, bspec.max_slots);
-        st.active_loras.reserve(resolved.options.loras.size());
-        for (const LoraAdapterSpec& lora : resolved.options.loras) {
-            st.active_loras.push_back(LoraAdapterInfo{
-                .id = lora.id.empty() ? os::path_utf8(lora.path.stem()) : lora.id,
-                .path_utf8 = os::path_utf8(lora.path),
-                .strength = lora.strength,
-                .mode = resolved.options.lora_mode,
-            });
-        }
+        st.active_loras = describe_loras(resolved.options.loras, resolved.options.lora_mode);
         st.parking = store_ ? store_->stats() : tier::Stats{};
         st.spill = runtime_->spill_stats();
 
@@ -1182,6 +1189,28 @@ class LiveEngine final : public Engine {
             }
         }
         refresh_vram_cache();
+    }
+
+    bool try_swap_loras(std::span<const LoraAdapterSpec> loras) override {
+        std::vector<std::pair<std::filesystem::path, float>> files;
+        for (const LoraAdapterSpec& lora : loras) files.emplace_back(lora.path, lora.strength);
+        std::vector<uint64_t> keys = lora_keys(files);
+        std::vector<LoraAdapterInfo> infos = describe_loras(loras, LoraMode::dynamic);
+        std::string reason = "engine is busy";
+        try {
+            if (loop_->set_loras(std::move(files), std::move(keys))) reason.clear();
+        } catch (const admission::Exhausted& e) {
+            reason = e.what();
+        }
+        if (!reason.empty()) {
+            perf::state().note_engine("lora_swap_reload", reason.c_str(), perf::NoteSeverity::info);
+            log::warn("engine: adapter swap needs a model reload: " + reason);
+            return false;
+        }
+        refresh_vram_cache();
+        std::lock_guard lock(stats_mu_);
+        cached_stats_.active_loras.swap(infos);
+        return true;
     }
 
     std::size_t flush_kv_to_disk() override {

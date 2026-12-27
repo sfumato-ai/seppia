@@ -127,6 +127,13 @@ class FakeBatchRuntime final : public models::ModelRuntime {
         for (auto& s : slot_state_) s = {};
     }
     void set_slot_lora(int32_t slot_id, int32_t lora) override { slot_loras[slot_id] = lora; }
+    bool set_loras(std::span<const std::pair<std::filesystem::path, float>>,
+                   std::size_t reserved_bytes) override {
+        reserved_vram_bytes = reserved_bytes;
+        return can_set_loras;
+    }
+    bool can_set_loras = false;
+    std::size_t reserved_vram_bytes = 0;
     void reset_slot(int32_t slot_id) override {
         if (slot_id >= 0 && static_cast<std::size_t>(slot_id) < slot_state_.size()) {
             slot_state_[static_cast<std::size_t>(slot_id)] = {};
@@ -10691,6 +10698,28 @@ void test_elastic_vmm_shrinks_without_degraded_cache_and_preserves_prefix() {
     loop.kv_pool().verify_invariants();
 }
 
+void test_loop_lora_swap_reserves_one_context() {
+    FakeBatchRuntime runtime({.branch_mode = models::BranchMode::any_page,
+                              .page_tokens = 16,
+                              .min_prefix_align_tokens = 16,
+                              .max_slots = 1,
+                              .recommended_max_slots = 1,
+                              .max_kv_pages = 4096,
+                              .mapped_kv_pages = 4});
+    runtime.init_batch_pool({1, 4096, 4, 0, 0});
+    runtime.can_set_loras = true;
+    engine::LoopConfig config{};
+    config.kv_layout = gpu::KvFormatFootprint::layered(16, 2, 30, 20);
+    engine::Loop loop(runtime, nullptr, nullptr, config);
+    const int context_pages = math::ceil_div(runtime.max_ctx_tokens(), 16);
+    SEPPIA_TEST_CHECK(context_pages > 4 && context_pages < 4096);
+    SEPPIA_TEST_CHECK(loop.set_loras({}, {}));
+    SEPPIA_TEST_EQ(runtime.reserved_vram_bytes, static_cast<std::size_t>(context_pages - 4) * 100);
+    runtime.elastic_state_override = models::ElasticCacheState{8, 64, 0};
+    SEPPIA_TEST_CHECK(loop.set_loras({}, {}));
+    SEPPIA_TEST_EQ(runtime.reserved_vram_bytes, std::size_t{0});
+}
+
 void test_loop_dynamic_lora() {
     for (const uint64_t tenant : {uint64_t{0}, uint64_t{2}, ~uint64_t{0}}) {
         SEPPIA_TEST_EQ(tier::lora_tenant_ns(tenant, 0), tenant);
@@ -10724,6 +10753,21 @@ void test_loop_dynamic_lora() {
         for (const auto lora : {std::optional<int32_t>{}, std::optional{-1}, std::optional{0}}) {
             SEPPIA_TEST_CHECK(run(shared, lora, 2).reused_tokens >= 48);
         }
+
+        SEPPIA_TEST_CHECK(!loop.set_loras({}, {}));
+        runtime.can_set_loras = true;
+        std::vector<int32_t> talk(40, 9);
+        (void)loop.generate(Prompt{.ids = talk, .lora = -1}, 2, Sampling{}, {},
+                            [&](std::span<const int32_t> tokens) {
+                                talk.insert(talk.end(), tokens.begin(), tokens.end());
+                                return true;
+                            });
+        talk.push_back(5);
+        SEPPIA_TEST_CHECK(loop.set_loras({}, {22, 33}));
+        SEPPIA_TEST_CHECK(run(talk, -1, 2).reuse == ReuseMode::extend);
+        SEPPIA_TEST_CHECK(run(shared, 0, 2).reused_tokens >= 48);
+        SEPPIA_TEST_CHECK(run(shared, -1, 2).reused_tokens >= 48);
+        SEPPIA_TEST_EQ(run(shared, 1, 2).reused_tokens, 0);
 
         loop.clear_caches();
         int wrong_binding = 0;
@@ -10844,6 +10888,7 @@ int main() {
         test_m2_reconcile_post_capture_and_max_prompt_tokens();
         test_m2_single_slot_exception_isolation_and_control_fairness();
         test_elastic_vmm_shrinks_without_degraded_cache_and_preserves_prefix();
+        test_loop_lora_swap_reserves_one_context();
         test_loop_dynamic_lora();
     });
 }

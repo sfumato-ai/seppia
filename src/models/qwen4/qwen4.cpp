@@ -911,12 +911,14 @@ std::size_t measure_prefill_peak_for_cap(int cap_m, MeasureFn&& measure_fn) {
 
 }  // namespace
 
+int Qwen4Runtime::decode_scratch_rows() const {
+    const int rows = std::max({1, state_->max_slots, state_->fitted_spec_verify_rows});
+    return std::max(rows, static_cast<int>(pick_step_row_bucket(rows, effective_vram_bytes())));
+}
+
 void Qwen4Runtime::allocate_scratch() {
-    const int raw_batch_rows = std::max({1, state_->max_slots, state_->fitted_spec_verify_rows});
-    const int max_batch_rows = std::max(
-        raw_batch_rows,
-        static_cast<int>(pick_step_row_bucket(raw_batch_rows, effective_vram_bytes())));
-    state_->decode_scratch.resize(measure_decode_scratch_bytes(max_batch_rows), stream_.get());
+    state_->decode_scratch.resize(measure_decode_scratch_bytes(decode_scratch_rows()),
+                                  stream_.get());
 
     int cap = std::clamp(cfg_.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
     if (state_->max_ctx > 0) cap = std::min(cap, state_->max_ctx);

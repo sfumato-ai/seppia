@@ -40,6 +40,8 @@ struct ContractConfig {
     std::function<TokenLogprob(int32_t token, int top_k)> logprob_fn;
     std::function<void()> on_prefill_start;
     std::function<void()> on_start;
+    std::function<bool(std::span<const LoraAdapterSpec>)> on_set_loras;
+    std::function<bool()> is_healthy;
     LiveStats initial_stats{};
 };
 
@@ -158,7 +160,12 @@ class ContractEngine final : public Engine {
     bool supports_sliced_vision() const noexcept override { return config_.supports_sliced_vision; }
     bool supports_logprobs() const noexcept override { return runtime_->supports_logprobs(); }
     bool supports_prompt_logprobs() const noexcept override { return config_.supports_prompt_logprobs; }
-    bool is_healthy() const noexcept override { return loop_->is_healthy(); }
+    bool is_healthy() const noexcept override {
+        return config_.is_healthy ? config_.is_healthy() : loop_->is_healthy();
+    }
+    bool try_swap_loras(std::span<const LoraAdapterSpec> loras) override {
+        return config_.on_set_loras && config_.on_set_loras(loras);
+    }
     std::size_t resident_vram_bytes() const noexcept override;
     bool can_sleep_to_ram() const noexcept override;
     bool sleep_to_ram(std::size_t ram_floor_bytes) override;
