@@ -277,10 +277,12 @@ bool validate_repacked_mxfp4_header(const os::MappedFile& mf,
 }
 
 kernels::ExpertLayout resolve_spilled_mxfp4_w2_layout(bool is_gguf, bool is_file_mmap,
+                                                      kernels::ExpertFormat w13_format,
                                                       kernels::ExpertFormat w2_format, int hidden,
                                                       int inter,
                                                       bool& noted_gguf_mmap_fallback) noexcept {
-    if (w2_format != kernels::ExpertFormat::mxfp4 || hidden <= 0 || inter <= 0 ||
+    if (w13_format != kernels::ExpertFormat::mxfp4 ||
+        w2_format != kernels::ExpertFormat::mxfp4 || hidden <= 0 || inter <= 0 ||
         (hidden % 128) != 0 || (inter % 32) != 0) {
         return kernels::ExpertLayout::row_major;
     }

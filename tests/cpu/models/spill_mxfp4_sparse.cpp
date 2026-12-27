@@ -433,25 +433,25 @@ void test_v2_header_and_ro_gguf_mmap_fallback_guard() {
     seppia::perf::state().reset();
     bool noted = false;
     SEPPIA_TEST_EQ(
-        nemochonk::resolve_spilled_mxfp4_w2_layout(true, false, kernels::ExpertFormat::mxfp4, 768,
-                                                   4096, noted),
+        nemochonk::resolve_spilled_mxfp4_w2_layout(true, false, kernels::ExpertFormat::mxfp4,
+                                                   kernels::ExpertFormat::mxfp4, 768, 4096, noted),
         kernels::ExpertLayout::mxfp4_col_g32);
     SEPPIA_TEST_CHECK(!noted);
 
     SEPPIA_TEST_EQ(
-        nemochonk::resolve_spilled_mxfp4_w2_layout(false, true, kernels::ExpertFormat::mxfp4, 768,
-                                                   4096, noted),
+        nemochonk::resolve_spilled_mxfp4_w2_layout(false, true, kernels::ExpertFormat::mxfp4,
+                                                   kernels::ExpertFormat::mxfp4, 768, 4096, noted),
         kernels::ExpertLayout::mxfp4_col_g32);
     SEPPIA_TEST_CHECK(!noted);
 
     SEPPIA_TEST_EQ(
-        nemochonk::resolve_spilled_mxfp4_w2_layout(true, true, kernels::ExpertFormat::mxfp4, 768,
-                                                   4096, noted),
+        nemochonk::resolve_spilled_mxfp4_w2_layout(true, true, kernels::ExpertFormat::mxfp4,
+                                                   kernels::ExpertFormat::mxfp4, 768, 4096, noted),
         kernels::ExpertLayout::row_major);
     SEPPIA_TEST_CHECK(noted);
     SEPPIA_TEST_EQ(
-        nemochonk::resolve_spilled_mxfp4_w2_layout(true, true, kernels::ExpertFormat::mxfp4, 768,
-                                                   4096, noted),
+        nemochonk::resolve_spilled_mxfp4_w2_layout(true, true, kernels::ExpertFormat::mxfp4,
+                                                   kernels::ExpertFormat::mxfp4, 768, 4096, noted),
         kernels::ExpertLayout::row_major);
 
     std::size_t note_hits = 0;
@@ -745,6 +745,66 @@ void test_8thread_tsan_stress_and_speedup_bench() {
 #endif
 }
 
+void test_heterogeneous_w13_mxfp4_w2_layout_stays_row_major() {
+    seppia::perf::state().reset();
+    bool noted = false;
+    const kernels::ExpertLayout resolved = nemochonk::resolve_spilled_mxfp4_w2_layout(
+        true, false, kernels::ExpertFormat::iq3_xxs, kernels::ExpertFormat::mxfp4, 768, 4096,
+        noted);
+    SEPPIA_TEST_EQ(resolved, kernels::ExpertLayout::row_major);
+    SEPPIA_TEST_CHECK(!noted);
+
+    SEPPIA_TEST_EQ(
+        nemochonk::resolve_spilled_mxfp4_w2_layout(true, true, kernels::ExpertFormat::iq3_xxs,
+                                                   kernels::ExpertFormat::mxfp4, 768, 4096, noted),
+        kernels::ExpertLayout::row_major);
+    SEPPIA_TEST_CHECK(!noted);
+
+    SEPPIA_TEST_EQ(
+        nemochonk::resolve_spilled_mxfp4_w2_layout(false, false, kernels::ExpertFormat::q4_k,
+                                                   kernels::ExpertFormat::mxfp4, 768, 4096, noted),
+        kernels::ExpertLayout::row_major);
+    SEPPIA_TEST_CHECK(!noted);
+
+    const kernels::MoeShape shape{
+        .hidden = 768,
+        .inter = 4096,
+        .experts = 2,
+        .top_k = 2,
+        .softcap_act = false,
+        .swiglu_limit = 0.0f,
+        .act = kernels::MoeAct::squared_relu_tanh,
+        .act_clamp = 7.0f,
+    };
+    kernels::Expert ex{};
+    ex.w13_format = kernels::ExpertFormat::iq3_xxs;
+    ex.w13_layout = kernels::ExpertLayout::row_major;
+    ex.w2_format = kernels::ExpertFormat::mxfp4;
+    ex.w2_layout = resolved;
+    ex.gate_up = kernels::GateUpLayout::nongated;
+
+    const std::size_t w13_bytes = required_expert_plane_bytes(ex, shape, 0u);
+    const std::size_t w2_bytes = required_expert_plane_bytes(ex, shape, 3u);
+    SEPPIA_TEST_CHECK(w13_bytes > 0u);
+    SEPPIA_TEST_CHECK(w2_bytes > 0u);
+
+    std::vector<uint8_t> w13_buf(w13_bytes, 0);
+    std::vector<uint8_t> w2_buf(w2_bytes, 0);
+    ex.w13 = w13_buf.data();
+    ex.w2 = w2_buf.data();
+
+    std::array<std::size_t, k_spill_planes> plane_strides{};
+    plane_strides[0] = w13_bytes;
+    plane_strides[3] = w2_bytes;
+
+    validate_expert_planes(ex, shape, plane_strides, true);
+
+    kernels::Expert bad_ex = ex;
+    bad_ex.w2_layout = kernels::ExpertLayout::mxfp4_col_g32;
+    SEPPIA_TEST_THROWS(validate_expert_planes(bad_ex, shape, plane_strides, true),
+                       std::runtime_error);
+}
+
 }  // namespace
 
 int main() {
@@ -752,6 +812,7 @@ int main() {
         test_repack_bijection_and_validation();
         test_fused_parity_sparsity_and_slices();
         test_v2_header_and_ro_gguf_mmap_fallback_guard();
+        test_heterogeneous_w13_mxfp4_w2_layout_stays_row_major();
         test_8thread_tsan_stress_and_speedup_bench();
     });
 }

@@ -56,6 +56,13 @@ Out read_stream(const fs::path& path) {
     return out;
 }
 
+#ifdef _WIN32
+bool is_transient_win32_fs_error(DWORD err) noexcept {
+    return err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION ||
+           err == ERROR_LOCK_VIOLATION || err == ERROR_DELETE_PENDING;
+}
+#endif
+
 }  // namespace
 
 namespace detail {
@@ -323,15 +330,32 @@ void sync_file(std::FILE* fp, const fs::path& path) {
 
 FileHandle open_readonly(const fs::path& path) {
 #ifdef _WIN32
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        throw std::runtime_error("os::open_readonly: cannot open " + path_utf8(path) +
-                                 " (win32 error " + std::to_string(GetLastError()) + ")");
+    constexpr int k_max_attempts = 16;
+    DWORD err = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < k_max_attempts; ++attempt) {
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                               nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            return reinterpret_cast<FileHandle>(h);
+        }
+        err = GetLastError();
+        if (!is_transient_win32_fs_error(err)) break;
+        if (err == ERROR_ACCESS_DENIED) {
+            const DWORD attrs = GetFileAttributesW(path.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                break;
+            }
+        }
+        if (attempt + 1 < k_max_attempts) {
+            const DWORD base_ms = std::min<DWORD>(DWORD{25}, DWORD{1} << std::min(attempt, 5));
+            const DWORD jitter_ms = GetCurrentThreadId() & 3u;
+            Sleep(base_ms + jitter_ms);
+        }
     }
-    return reinterpret_cast<FileHandle>(h);
+    throw std::runtime_error("os::open_readonly: cannot open " + path_utf8(path) +
+                             " (win32 error " + std::to_string(err) + ")");
 #else
     int fd = -1;
     do {
@@ -465,7 +489,8 @@ void atomic_replace(const fs::path& tmp, const fs::path& final_path,
         return ok != 0;
     };
 #endif
-    for (int attempt = 0; attempt < 4; ++attempt) {
+    constexpr int k_max_attempts = 16;
+    for (int attempt = 0; attempt < k_max_attempts; ++attempt) {
 #if defined(FILE_RENAME_FLAG_POSIX_SEMANTICS) && defined(FILE_RENAME_FLAG_REPLACE_IF_EXISTS)
         if (try_posix_rename()) return;
 #endif
@@ -474,12 +499,15 @@ void atomic_replace(const fs::path& tmp, const fs::path& final_path,
             return;
         }
         err = ::GetLastError();
-        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) break;
-        if (attempt + 1 < 4) ::Sleep(static_cast<DWORD>(25 * (attempt + 1)));
+        if (!is_transient_win32_fs_error(err) && err != ERROR_ALREADY_EXISTS) break;
+        if (attempt + 1 < k_max_attempts) {
+            const DWORD base_ms = std::min<DWORD>(DWORD{30}, DWORD{2} << std::min(attempt, 4));
+            const DWORD jitter_ms = ::GetCurrentThreadId() & 3u;
+            ::Sleep(base_ms + jitter_ms);
+        }
     }
     std::error_code ec;
-    const bool race_err = err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION ||
-                          err == ERROR_ALREADY_EXISTS;
+    const bool race_err = is_transient_win32_fs_error(err) || err == ERROR_ALREADY_EXISTS;
     if (accept_existing_on_race && race_err && fs::is_regular_file(final_path, ec) &&
         fs::file_size(final_path, ec) >= 8 && !ec) {
         fs::remove(tmp, ec);

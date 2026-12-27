@@ -206,7 +206,8 @@ std::optional<Archive> load(const std::filesystem::path& file_path, uint64_t exp
         sweep_stale_temps(file_path.parent_path());
     }
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(file_path, ec)) return std::nullopt;
+    const std::filesystem::file_status st = std::filesystem::status(file_path, ec);
+    if (!ec && !std::filesystem::is_regular_file(st)) return std::nullopt;
 
     os::MappedFile mapped;
     try {

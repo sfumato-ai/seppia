@@ -89,6 +89,7 @@ struct alignas(4096) RepackedMxfp4Header {
 static_assert(sizeof(RepackedMxfp4Header) == 4096);
 
 kernels::ExpertLayout resolve_spilled_mxfp4_w2_layout(bool is_gguf, bool is_file_mmap,
+                                                      kernels::ExpertFormat w13_format,
                                                       kernels::ExpertFormat w2_format, int hidden,
                                                       int inter,
                                                       bool& noted_gguf_mmap_fallback) noexcept;

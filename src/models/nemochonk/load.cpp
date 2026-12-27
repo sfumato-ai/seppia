@@ -2121,15 +2121,15 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 } else if (!up_nvfp4 && !dn_nvfp4 && !layer_elastic && use_file_mmap_spill &&
                            up_ti->data != nullptr && dn_ti->data != nullptr) {
                     exp.w2_layout = resolve_spilled_mxfp4_w2_layout(
-                        true, true, exp.w2_format, arch.moe_latent_dim, arch.moe_inter_size,
-                        noted_gguf_mmap_row_major_w2);
+                        true, true, exp.w13_format, exp.w2_format, arch.moe_latent_dim,
+                        arch.moe_inter_size, noted_gguf_mmap_row_major_w2);
                     register_hybrid_mmap_layer(lw, exp, up_ti->mapped, up_ti->data, w1_stride,
                                                dn_ti->mapped, dn_ti->data, w2_stride,
                                                spill_plan.layer_vram_slots[moe_idx]);
                 } else {
                     const bool repack_w2_col =
                         !dn_nvfp4 && use_hybrid_spill && !layer_elastic &&
-                        resolve_spilled_mxfp4_w2_layout(true, false, exp.w2_format,
+                        resolve_spilled_mxfp4_w2_layout(true, false, exp.w13_format, exp.w2_format,
                                                         arch.moe_latent_dim, arch.moe_inter_size,
                                                         noted_gguf_mmap_row_major_w2) ==
                             weights::ExpertLayout::mxfp4_col_g32;
@@ -2293,8 +2293,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 if (layer_spilled || layer_elastic) {
                     if (!layer_elastic && use_file_mmap_spill && repacked_st_mmap != nullptr) {
                         exp.w2_layout = resolve_spilled_mxfp4_w2_layout(
-                            false, true, exp.w2_format, arch.moe_latent_dim, arch.moe_inter_size,
-                            noted_gguf_mmap_row_major_w2);
+                            false, true, exp.w13_format, exp.w2_format, arch.moe_latent_dim,
+                            arch.moe_inter_size, noted_gguf_mmap_row_major_w2);
                         const std::size_t layer_base =
                             sizeof(RepackedMxfp4Header) +
                             repacked_layer_cursor * repacked_layer_stride;
@@ -2307,8 +2307,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     } else {
                         const bool repack_w2_col =
                             use_hybrid_spill && !layer_elastic &&
-                            resolve_spilled_mxfp4_w2_layout(false, false, exp.w2_format,
-                                                            arch.moe_latent_dim,
+                            resolve_spilled_mxfp4_w2_layout(false, false, exp.w13_format,
+                                                            exp.w2_format, arch.moe_latent_dim,
                                                             arch.moe_inter_size,
                                                             noted_gguf_mmap_row_major_w2) ==
                                 weights::ExpertLayout::mxfp4_col_g32;
