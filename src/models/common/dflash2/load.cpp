@@ -14,7 +14,10 @@
 #include "core/uploader.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
+#include "kernels/dense/mul1.h"
+#include "models/common/exl3_host.h"
 #include "models/common/nvfp4_reorder.h"
+#include "models/common/qcache.h"
 #include "models/common/weight_layout.h"
 #include "seppia/vram.h"
 
@@ -63,6 +66,10 @@ void upload_raw_tensor(const checkpoint::TensorInfo& t, void* dst_dev, cuda::Upl
         t.mapped ? nullptr : t.data,
     };
     uploader.upload(std::span<const cuda::UploadSlice>(&slice, 1), stream);
+}
+
+bool is_trellis(const checkpoint::TensorInfo& t) {
+    return t.storage == weights::Storage::i16 && t.name.ends_with(".trellis");
 }
 
 void upload_tensor_as_bf16(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& t,
@@ -114,6 +121,33 @@ struct WeightPass {
         }
     }
 };
+
+void expand_mul1(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& t, int rows,
+                 int cols, void* dst, std::size_t stage_offset, WeightPass& pass) {
+    const auto stem = t.name.substr(0, t.name.rfind('.'));
+    const auto& su = bundle.require(stem + ".suh");
+    const auto& sv = bundle.require(stem + ".svh");
+    const int padded_rows = math::align_up(rows, 128);
+    const int words = model::mul1_tile_words(t, cols, padded_rows);
+    SEPPIA_CHECK(words == 64 && model::detect_exl3_codebook(bundle, stem) ==
+                                     weights::Exl3Codebook::mul1,
+                 "dflash2: expected EXL3 mul1 8-bit weights for " + stem);
+    model::check_mul1_multiplier(bundle.require(stem + ".mul1"));
+    model::check_exl3_vec(su, cols, su.name);
+    model::check_exl3_vec(sv, padded_rows, sv.name);
+    const std::size_t need = t.bytes + su.bytes + sv.bytes;
+    auto* base = static_cast<std::byte*>(pass.stage(stage_offset + need));
+    if (!pass.io) return;
+    auto* data = base + stage_offset;
+    auto* suh = reinterpret_cast<uint16_t*>(data + t.bytes);
+    auto* svh = suh + cols;
+    upload_raw_tensor(t, data, pass.io->uploader, pass.io->stream);
+    upload_raw_tensor(su, suh, pass.io->uploader, pass.io->stream);
+    upload_raw_tensor(sv, svh, pass.io->uploader, pass.io->stream);
+    seppia::kernels::mul1::expand8(
+        {reinterpret_cast<const uint32_t*>(data), suh, svh, cols, padded_rows, words}, rows,
+        static_cast<__nv_bfloat16*>(dst), pass.io->stream);
+}
 
 struct DenseSliceBytes {
     std::size_t data_bytes = 0;
@@ -279,8 +313,9 @@ weights::Dense load_stacked_dense(const checkpoint::Bundle& bundle,
                                   std::span<const int> row_counts, int cols,
                                   weights::DenseFormat fmt, WeightPass& pass, int int4_group_elems = 128,
                                   bool allow_raw_quant = true) {
-    bool all_same_quant =
-        allow_raw_quant && !entries.empty() && !weights::is_float_storage(entries[0]->storage);
+    bool all_same_quant = allow_raw_quant && !entries.empty() &&
+                          !weights::is_float_storage(entries[0]->storage) &&
+                          !is_trellis(*entries[0]);
     for (std::size_t i = 1; i < entries.size() && all_same_quant; ++i) {
         if (entries[i]->storage != entries[0]->storage) all_same_quant = false;
     }
@@ -292,7 +327,16 @@ weights::Dense load_stacked_dense(const checkpoint::Bundle& bundle,
 
     int total_rows = 0;
     for (std::size_t i = 0; i < entries.size(); ++i) {
-        check_tensor_shape(*entries[i], {row_counts[i], cols});
+        SEPPIA_CHECK(row_counts[i] > 0 &&
+                         row_counts[i] <= std::numeric_limits<int>::max() - total_rows,
+                     "dflash2: stacked row count out of range");
+        if (is_trellis(*entries[i])) {
+            SEPPIA_CHECK((fmt == weights::DenseFormat::bf16 || fmt == weights::DenseFormat::int8) &&
+                             row_counts[i] <= std::numeric_limits<int>::max() - 127,
+                         "dflash2: EXL3 drafter requires BF16 or INT8 and valid padded rows");
+        } else {
+            check_tensor_shape(*entries[i], {row_counts[i], cols});
+        }
         total_rows += row_counts[i];
     }
     const DenseSliceBytes slice = dense_slice_bytes(total_rows, cols, fmt, int4_group_elems);
@@ -305,7 +349,13 @@ weights::Dense load_stacked_dense(const checkpoint::Bundle& bundle,
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const std::size_t part_bytes = static_cast<std::size_t>(row_counts[i]) *
                                        static_cast<std::size_t>(cols) * sizeof(uint16_t);
-        pass.bf16(bundle, *entries[i], bf16_dst, off_bytes);
+        if (is_trellis(*entries[i])) {
+            const std::size_t payload = fmt == weights::DenseFormat::bf16 ? 0 : bf16_bytes;
+            auto* dst = pass.io ? static_cast<std::byte*>(bf16_dst) + off_bytes : nullptr;
+            expand_mul1(bundle, *entries[i], row_counts[i], cols, dst, payload, pass);
+        } else {
+            pass.bf16(bundle, *entries[i], bf16_dst, off_bytes);
+        }
         off_bytes += part_bytes;
     }
 
@@ -485,20 +535,23 @@ WeightSet load_weights(const Config& cfg, const checkpoint::Bundle& bundle,
     const int conv_taps = cfg.conv_kernel_size;
     const int conv_proj_out = cfg.conv_proj_out();
 
+    const auto* fc_entry = find_tensor(bundle, "fc.weight");
+    const bool is_mul1 = fc_entry && is_trellis(*fc_entry);
     const weights::DenseFormat ctx_proj_fmt =
-        (format == weights::DenseFormat::int8 && facts.has_fp8 && (tap_cols % 16) == 0 &&
+        (!is_mul1 && format == weights::DenseFormat::int8 && facts.has_fp8 &&
+         (tap_cols % 16) == 0 &&
          (hidden % 16) == 0 && (q_dim % 16) == 0 && (kv_dim % 16) == 0)
             ? weights::DenseFormat::fp8
             : format;
     const bool use_int4_g32_heavy =
-        format != weights::DenseFormat::bf16 && (hidden % 128) == 0 && (q_dim % 128) == 0 &&
-        (inter % 128) == 0;
+        !is_mul1 && format != weights::DenseFormat::bf16 && (hidden % 128) == 0 &&
+        (q_dim % 128) == 0 && (inter % 128) == 0;
     const weights::DenseFormat float_heavy_fmt =
         use_int4_g32_heavy ? weights::DenseFormat::int4 : format;
     const int heavy_grp = use_int4_g32_heavy ? 32 : 128;
 
     const bool native_nvfp4_heavy =
-        detect_nvfp4_module(bundle, "layers.0.mlp.down_proj.weight").has_value();
+        !is_mul1 && detect_nvfp4_module(bundle, "layers.0.mlp.down_proj.weight").has_value();
     const weights::DenseFormat conv_proj_target =
         native_nvfp4_heavy
             ? ((facts.has_fp8 && format != weights::DenseFormat::bf16 &&
@@ -673,6 +726,7 @@ gpu::Paths draft_paths(const gpu::Facts& facts) {
 
 bool supports_format(const Config& cfg, weights::DenseFormat format) noexcept {
     using F = weights::DenseFormat;
+    if (cfg.exl3_mul1_weights) return format == F::bf16 || format == F::int8;
     return format == F::bf16 || format == F::int8 ||
            (format == F::int4 && cfg.hidden_size % 128 == 0 && cfg.q_dim() % 128 == 0 &&
             cfg.intermediate_size % 128 == 0);
@@ -895,6 +949,12 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     paths_ = draft_paths(facts_);
     const auto ckpt_path = resolve_dflash2_path(settings, model_path);
     cfg_ = load_config(ckpt_path);
+    const checkpoint::Bundle bundle(ckpt_path);
+    const auto* fc_entry = find_tensor(bundle, "fc.weight");
+    const bool is_mul1 = fc_entry && is_trellis(*fc_entry);
+    SEPPIA_CHECK(!is_mul1 || weight_format_ == weights::DenseFormat::bf16 ||
+                     weight_format_ == weights::DenseFormat::int8,
+                 "dflash2: EXL3 drafter requires BF16 or INT8");
     validate_shared_weights(cfg_, shared_weights);
     shared_ = shared_weights;
     embed_on_host_ = shared_.embed_on_host;
@@ -939,7 +999,6 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         .vocab_override = settings.vocab_override,
     };
     valid_vocab_ = prepare_config(cfg_, in);
-    const checkpoint::Bundle bundle(ckpt_path);
     const auto layout = measure_layout(cfg_, bundle, in, valid_vocab_);
     const auto* selected = grant ? bind_choice(layout, cfg_, bundle, in, valid_vocab_, *grant)
                                  : choose_direct(layout, free_above_floor, settings.host_codebooks);
@@ -1071,6 +1130,10 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     fp = math::hash_combine(fp, static_cast<uint64_t>(ring_slots_));
     fp = math::hash_combine(fp, static_cast<uint64_t>(weight_format_));
     fp = math::hash_combine(fp, static_cast<uint64_t>(layers_.front().mlp.fc2.w.format));
+    if (is_mul1) {
+        fp = math::hash_combine(fp, qcache::fingerprint(ckpt_path));
+        fp = math::hash_combine(fp, static_cast<uint64_t>(codebooks_on_host_));
+    }
     if (exl3_strip_mode_) {
         fp = math::hash_combine(fp, math::fnv1a64("exl3_strips.v2"));
         fp = math::hash_combine(fp, static_cast<uint64_t>(total_strips_));
@@ -1095,6 +1158,10 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         } else {
             exl3_note = ", exl3_strips=off";
         }
+    }
+    if (is_mul1) {
+        exl3_note += ", source=exl3_mul1_8, load_stage_bytes=" +
+                     std::to_string(selected->stage_bytes);
     }
     char msg[512];
     const std::string_view wf_name = weights::name_of(weight_format_);
