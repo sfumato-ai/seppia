@@ -235,15 +235,20 @@ SplitMlpPath pick_split_mlp_path(const Mlp& mlp, int rows, const gpu::Facts& fac
         return SplitMlpPath::separate_linear_swiglu;
     }
     if (mlp.is_split_gate()) {
-        if (pick_linear_path(gate, rows, facts, paths) != LinearPath::mx_mma ||
-            pick_linear_path(up, rows, facts, paths) != LinearPath::mx_mma) {
+        if (pick_linear_path(gate, rows, facts, paths, true, nullptr, true,
+                             mlp.fc1.allow_native_wide, mlp.fc1.prefer_a16_decode) !=
+                LinearPath::mx_mma ||
+            pick_linear_path(up, rows, facts, paths, true, nullptr, true,
+                             mlp.up.allow_native_wide, mlp.up.prefer_a16_decode) !=
+                LinearPath::mx_mma) {
             return SplitMlpPath::separate_linear_swiglu;
         }
         return SplitMlpPath::fused_mx_mma_pair;
     }
     if (rows >= 2 && rows <= 16) return SplitMlpPath::separate_linear_swiglu;
     const weights::Dense fc1 = probe_dense_for_measure(mlp.fc1.w);
-    if (pick_linear_path(fc1, rows, facts, paths) != LinearPath::mx_mma) {
+    if (pick_linear_path(fc1, rows, facts, paths, true, nullptr, true, mlp.fc1.allow_native_wide,
+                         mlp.fc1.prefer_a16_decode) != LinearPath::mx_mma) {
         return SplitMlpPath::separate_linear_swiglu;
     }
     return SplitMlpPath::fused_mx_mma_pair;

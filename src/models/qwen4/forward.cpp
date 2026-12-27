@@ -1029,7 +1029,7 @@ HcUpPrefillMode hc_up_prefill_mode(const weights::Dense& w_up, int tokens, int h
         w_up.format == weights::DenseFormat::exl3) {
         return HcUpPrefillMode::none;
     }
-    return nn::supports_fused_quant_act(w_up, tokens, nn::QuantActKind::fp8, facts, paths)
+    return nn::supports_fused_quant_act(w_up, eff_mode_tokens, nn::QuantActKind::fp8, facts, paths)
                ? HcUpPrefillMode::dequant_fp8
                : HcUpPrefillMode::none;
 }
@@ -1067,17 +1067,18 @@ HcPrefillPlan plan_hc_prefill(const HcWeights& hc, bool need_inject, int tokens,
         }
     }
     if (plan.down_w.data == nullptr) return plan;
+    const int eff_mode_tokens = mode_tokens > 0 ? mode_tokens : tokens;
     if (plan.down_w.format == weights::DenseFormat::fp8 &&
-        tokens <= kernels::dense::k_fp8_a16_max_m) {
+        eff_mode_tokens <= kernels::dense::k_fp8_a16_max_m) {
         return plan;
     }
     if (plan.sep_inject_linear) {
         plan.quant_mode = kernels_q4::HcPrefillQuant::none;
-    } else if (nn::supports_fused_quant_act(plan.down_w, tokens, nn::QuantActKind::fp8, facts,
-                                            paths)) {
+    } else if (nn::supports_fused_quant_act(plan.down_w, eff_mode_tokens, nn::QuantActKind::fp8,
+                                            facts, paths)) {
         plan.quant_mode = kernels_q4::HcPrefillQuant::fp8;
-    } else if (nn::supports_fused_quant_act(plan.down_w, tokens, nn::QuantActKind::int8, facts,
-                                            paths)) {
+    } else if (nn::supports_fused_quant_act(plan.down_w, eff_mode_tokens, nn::QuantActKind::int8,
+                                            facts, paths)) {
         plan.quant_mode = kernels_q4::HcPrefillQuant::int8;
     }
     plan.supported = true;
@@ -1087,7 +1088,8 @@ HcPrefillPlan plan_hc_prefill(const HcWeights& hc, bool need_inject, int tokens,
 nn::Linear Qwen4Runtime::make_linear(const weights::Dense& w, int chunk_rows,
                                      bool allow_native_wide) const noexcept {
     return {.w = w, .facts = &cfg_.facts, .paths = &cfg_.profile.precision.paths,
-            .chunk_rows = chunk_rows, .allow_native_wide = allow_native_wide};
+            .chunk_rows = chunk_rows, .allow_native_wide = allow_native_wide,
+            .prefer_a16_decode = allow_native_wide};
 }
 
 nn::LmHead Qwen4Runtime::make_lm_head() const noexcept {

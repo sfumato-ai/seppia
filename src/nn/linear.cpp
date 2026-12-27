@@ -55,12 +55,13 @@ bool can_block_scaled_lt(const weights::Dense& w, int step, const gpu::Facts& fa
 }
 
 bool can_nvfp4_lt(const weights::Dense& w, int step, const gpu::Facts& facts,
-                  bool allow_block_scaled_lt) noexcept {
+                  bool allow_block_scaled_lt, bool prefer_a16_decode) noexcept {
     return allow_block_scaled_lt && facts.has_block_scaled_mma &&
            w.format == weights::DenseFormat::nvfp4 &&
            w.layout == weights::DenseLayout::row_major &&
            w.nvfp4_act_mode == weights::Nvfp4ActMode::auto_pick && w.act_scale > 0.0f &&
-           step > kernels::dense::k_max_batch_decode_m && w.row_map == nullptr && w.rows > 0 &&
+           (!prefer_a16_decode || step > kernels::dense::k_max_batch_decode_m) &&
+           w.row_map == nullptr && w.rows > 0 &&
            (w.rows % 16) == 0 && w.cols > 0 && (w.cols % 32) == 0 &&
            (w.data == nullptr || w.scales != nullptr) &&
            (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u) &&
@@ -111,8 +112,10 @@ bool supports_row_dequant_8bit_format(const weights::Dense& w) noexcept {
     }
 }
 
-bool can_prefill_fp8_dequant(const weights::Dense& w, int step, const gpu::Facts& facts) noexcept {
-    if (!facts.has_fp8 || step < 64 || w.row_map != nullptr || w.rows < 64 || w.cols < 256 ||
+bool can_prefill_fp8_dequant(const weights::Dense& w, int step, const gpu::Facts& facts,
+                             bool prefer_a16_decode = true) noexcept {
+    const int min_step = (!prefer_a16_decode && w.format == weights::DenseFormat::nvfp4) ? 16 : 64;
+    if (!facts.has_fp8 || step < min_step || w.row_map != nullptr || w.rows < 64 || w.cols < 256 ||
         (w.cols % 16) != 0) {
         return false;
     }
@@ -229,7 +232,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
     const LinearPath path =
         pick_linear_path(lin.w, step, facts, paths, x_aligned16,
                          has_prefill_act ? prefill_act : nullptr, allow_block_scaled_lt,
-                         lin.allow_native_wide);
+                         lin.allow_native_wide, lin.prefer_a16_decode);
 
     const bool use_bf16_row1 = (path == LinearPath::bf16_row1);
     const bool use_mxfp8_lt = (path == LinearPath::mxfp8_lt);
@@ -565,7 +568,8 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         } else if (use_block_120a) {
             require_bf16_source();
             kernels::dense::block_gemm_120a(in.data, n, lin.w, gemm_dst.data, bg_ws.data,
-                                            bg_ws.bytes, facts, paths, c.stream, kernel_epi);
+                                            bg_ws.bytes, facts, paths, c.stream, kernel_epi,
+                                            !lin.prefer_a16_decode);
             gemm_done = true;
         } else if (use_mx_mma) {
             require_bf16_source();
@@ -713,7 +717,8 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
 
 LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts& facts,
                             const gpu::Paths& paths, bool x_aligned16, const QuantAct* prefill_act,
-                            bool allow_block_scaled_lt, bool allow_native_wide) noexcept {
+                            bool allow_block_scaled_lt, bool allow_native_wide,
+                            bool prefer_a16_decode) noexcept {
     alignas(16) static constexpr std::byte k_measure_ptr[16]{};
     weights::Dense measure_probe{};
     const weights::Dense* mw = &w;
@@ -737,9 +742,15 @@ LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts&
     if (allow_block_scaled_lt && kernels::dense::supports_mxfp8_cublaslt_shape(*mw, step, facts)) {
         return LinearPath::mxfp8_lt;
     }
-    if (can_nvfp4_lt(*mw, step, facts, allow_block_scaled_lt)) return LinearPath::nvfp4_lt;
-    if (kernels::dense::supports_block_gemm_120a(*mw, step, facts, paths)) {
+    if (can_nvfp4_lt(*mw, step, facts, allow_block_scaled_lt, prefer_a16_decode)) {
+        return LinearPath::nvfp4_lt;
+    }
+    if (kernels::dense::supports_block_gemm_120a(*mw, step, facts, paths, !prefer_a16_decode)) {
         return LinearPath::block_gemm_120a;
+    }
+    if (!prefer_a16_decode && mw->format == weights::DenseFormat::nvfp4 &&
+        can_prefill_fp8_dequant(*mw, step, facts, prefer_a16_decode)) {
+        return LinearPath::fp8_dequant;
     }
     if ((step <= kernels::dense::k_max_decode_m || x_aligned16) &&
         kernels::dense::supports_mx_mma(*mw, step, facts, paths)) {
@@ -755,7 +766,7 @@ LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts&
     if (facts.cc_major >= 8 && kernels::dense::supports_small_gemm_q8(*mw, step)) {
         return LinearPath::small_gemm_q8;
     }
-    if (can_prefill_fp8_dequant(*mw, step, facts)) return LinearPath::fp8_dequant;
+    if (can_prefill_fp8_dequant(*mw, step, facts, prefer_a16_decode)) return LinearPath::fp8_dequant;
     if (kernels::dense::supports_q8_tc_gemm(*mw, step, facts)) return LinearPath::q8_tc;
     if (mw->format == weights::DenseFormat::exl3 && step < 64 &&
         kernels::dense::supports_gemv(*mw, 1)) {

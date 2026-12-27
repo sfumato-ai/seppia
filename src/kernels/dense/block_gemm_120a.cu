@@ -815,7 +815,8 @@ bool is_block_gemm_120a_format(DenseFormat fmt) noexcept {
 }  // namespace
 
 BlockGemm120aPath pick_block_gemm_120a_path(const weights::Dense& w, int m, const gpu::Facts& facts,
-                                            const gpu::Paths& paths) noexcept {
+                                            const gpu::Paths& paths,
+                                            bool allow_small_nvfp4) noexcept {
     if (!facts.has_block_scaled_mma || paths.dense_mma != gpu::DenseMmaPath::block_scaled_120a) {
         return BlockGemm120aPath::none;
     }
@@ -840,7 +841,7 @@ BlockGemm120aPath pick_block_gemm_120a_path(const weights::Dense& w, int m, cons
         if (w.scales != nullptr && (reinterpret_cast<std::uintptr_t>(w.scales) & 7u) != 0u) {
             return BlockGemm120aPath::none;
         }
-        if (m <= k_max_batch_decode_m) return BlockGemm120aPath::none;
+        if (!allow_small_nvfp4 && m <= k_max_batch_decode_m) return BlockGemm120aPath::none;
         return (m <= 64) ? BlockGemm120aPath::nvfp4_tile32 : BlockGemm120aPath::nvfp4_tile128;
     }
     if (w.format == DenseFormat::mxfp8 || w.format == DenseFormat::mxfp8_block32) {
@@ -856,8 +857,9 @@ BlockGemm120aPath pick_block_gemm_120a_path(const weights::Dense& w, int m, cons
 }
 
 bool supports_block_gemm_120a(const weights::Dense& w, int m, const gpu::Facts& facts,
-                              const gpu::Paths& paths) noexcept {
-    return pick_block_gemm_120a_path(w, m, facts, paths) != BlockGemm120aPath::none;
+                              const gpu::Paths& paths, bool allow_small_nvfp4) noexcept {
+    return pick_block_gemm_120a_path(w, m, facts, paths, allow_small_nvfp4) !=
+           BlockGemm120aPath::none;
 }
 
 std::size_t block_gemm_120a_scratch_bytes(const weights::Dense& w, int m) noexcept {
@@ -882,10 +884,10 @@ std::size_t block_gemm_120a_scratch_bytes(const weights::Dense& w, int m) noexce
 
 void block_gemm_120a(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16, void* ws,
                      std::size_t ws_bytes, const gpu::Facts& facts, const gpu::Paths& paths,
-                     Stream stream, DenseEpilogue epi) {
+                     Stream stream, DenseEpilogue epi, bool allow_small_nvfp4) {
     SEPPIA_CHECK(x_bf16 != nullptr && out_bf16 != nullptr && ws != nullptr,
                  "dense::block_gemm_120a: null pointer");
-    const BlockGemm120aPath path = pick_block_gemm_120a_path(w, m, facts, paths);
+    const BlockGemm120aPath path = pick_block_gemm_120a_path(w, m, facts, paths, allow_small_nvfp4);
     SEPPIA_CHECK(path != BlockGemm120aPath::none,
                  "dense::block_gemm_120a: unsupported arguments");
     weights::validate_dense(w, w.cols, false);

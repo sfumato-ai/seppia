@@ -4,6 +4,7 @@
 #include "core/check.h"
 #include "core/checked.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "core/perf.h"
 #include "models/common/spill_moe.h"
 #include "seppia/vram.h"
@@ -973,6 +974,7 @@ void Loop::handle_control_cmds() {
                           tier::has_tier(cmd->mask, tier::TierMask::l3_disk))) {
                         reload_tier_index();
                     }
+                    os::trim_heap();
                 }
             }
         }

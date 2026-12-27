@@ -1733,7 +1733,9 @@ def evaluate_case_floors(
         if act_s != req_s:
             failures.append(f"{case_id}: actual_slots={act_s} != requested_slots={req_s}")
     if "serve_identity_pass" in metrics and not bool(metrics["serve_identity_pass"]):
-        failures.append(f"{case_id}: check_serve_identity.py failed")
+        id_fails = metrics.get("serve_identity_failures") or []
+        suffix = f" ({'; '.join(str(x) for x in id_fails[:3])})" if id_fails else ""
+        failures.append(f"{case_id}: check_serve_identity.py failed{suffix}")
     if "l0_multiarch_pass" in metrics and not bool(metrics["l0_multiarch_pass"]):
         bad_arches = [
             arch
@@ -3419,6 +3421,23 @@ def _allow_fallback_note_args(case_id: str) -> list[str]:
     return args
 
 
+def _extract_serve_identity_failures(proc: subprocess.CompletedProcess[str]) -> list[str]:
+    lines: list[str] = []
+    combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines()
+    in_failures = False
+    for raw in combined:
+        line = raw.strip()
+        if line == "FAILURES:":
+            in_failures = True
+            continue
+        if in_failures and line.startswith("- "):
+            lines.append(line[2:].strip())
+    if not lines and proc.returncode != 0:
+        tail = [ln.strip() for ln in combined if ln.strip()][-3:]
+        lines.extend(tail)
+    return lines
+
+
 def _run_batch_matrix_case(
     seppia_bin: Path,
     model_path: Path,
@@ -3475,6 +3494,7 @@ def _run_batch_matrix_case(
         "requested_slots": 4,
         "actual_slots": sstats["actual_slots"],
         "serve_identity_pass": id_rc.returncode == 0,
+        "serve_identity_failures": _extract_serve_identity_failures(id_rc),
         "require_spec_graph": True,
         "decode_graph": sstats["decode_graph"],
         "spec_graph": spec_graph,
@@ -3842,6 +3862,7 @@ def _run_case(
                 "requested_slots": 3,
                 "actual_slots": sstats["actual_slots"],
                 "serve_identity_pass": id_rc.returncode == 0,
+                "serve_identity_failures": _extract_serve_identity_failures(id_rc),
                 "decode_graph": sstats["decode_graph"],
                 "spec_graph": sstats["spec_graph"],
                 "perf_warns": sstats["perf_warns"],
@@ -4308,6 +4329,7 @@ def _run_case(
             "requested_slots": 4,
             "actual_slots": sstats["actual_slots"],
             "serve_identity_pass": id_rc.returncode == 0,
+            "serve_identity_failures": _extract_serve_identity_failures(id_rc),
             **_decode_measurements(stats_raw, turn2),
             "reuse_mode": turn2["reuse_mode"],
             "reused_pct": turn2["reused_pct"],

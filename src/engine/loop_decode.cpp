@@ -1226,6 +1226,11 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
             std::chrono::duration_cast<std::chrono::nanoseconds>(t_now.time_since_epoch()).count();
         publish_live_decode(now_ns, total_committed_tokens, step_round_ms / 1000.0);
     }
+    if (batch_spec_.has_offloaded_experts) {
+        const float miss_ema = runtime_.spill_stats().miss_frac_ema;
+        batch_draft_policy_.observe_spill_miss_rate(miss_ema);
+        spec_gate_.observe_spill_miss_rate(miss_ema);
+    }
     if (active_decode_count >= 2 && step_round_ms > 0.0) {
         if (used_spec) {
             batch_draft_policy_.observe_batch_spec_round(active_decode_count,

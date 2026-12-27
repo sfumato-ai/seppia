@@ -1641,6 +1641,47 @@ void test_v26_all7_sms_all30_dense_all29_expert() {
     }
 }
 
+void test_nvfp4_prefill_vs_decode_a16_toggle() {
+    const DummyBuffers buf{};
+    const auto profiles = make_gpu_profiles();
+    const GpuProfile& pro6000 = profiles[k_sm120a_pro6000];
+    weights::Dense w = make_dense_weight(buf, weights::DenseFormat::nvfp4,
+                                         weights::DenseLayout::row_major, 4096, 4096);
+    w.act_scale = 1.0f;
+
+    const nn::LinearPath dec_m18 =
+        nn::pick_linear_path(w, 18, pro6000.facts, pro6000.paths, true, nullptr, true, true, true);
+    const nn::LinearPath pre_m18 =
+        nn::pick_linear_path(w, 18, pro6000.facts, pro6000.paths, true, nullptr, true, true, false);
+    const nn::LinearPath pre_m162 =
+        nn::pick_linear_path(w, 162, pro6000.facts, pro6000.paths, true, nullptr, true, true, false);
+    SEPPIA_TEST_EQ(dec_m18, nn::LinearPath::mx_mma);
+    SEPPIA_TEST_EQ(pre_m18, nn::LinearPath::nvfp4_lt);
+    SEPPIA_TEST_EQ(pre_m162, nn::LinearPath::nvfp4_lt);
+
+    w.act_scale = 0.0f;
+    const nn::LinearPath dec_no_as =
+        nn::pick_linear_path(w, 18, pro6000.facts, pro6000.paths, true, nullptr, true, true, true);
+    const nn::LinearPath pre_no_as =
+        nn::pick_linear_path(w, 18, pro6000.facts, pro6000.paths, true, nullptr, true, true, false);
+    SEPPIA_TEST_EQ(dec_no_as, nn::LinearPath::mx_mma);
+#ifdef SEPPIA_HAS_SM120A
+    SEPPIA_TEST_EQ(pre_no_as, nn::LinearPath::block_gemm_120a);
+#else
+    SEPPIA_TEST_EQ(pre_no_as, nn::LinearPath::fp8_dequant);
+#endif
+
+    w.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+    SEPPIA_TEST_EQ(
+        nn::pick_linear_path(w, 18, pro6000.facts, pro6000.paths, true, nullptr, true, true, true),
+        nn::LinearPath::mx_mma);
+    for (int m : {18, 40, 45, 162, 197}) {
+        SEPPIA_TEST_EQ(nn::pick_linear_path(w, m, pro6000.facts, pro6000.paths, true, nullptr, true,
+                                            true, false),
+                       nn::LinearPath::fp8_dequant);
+    }
+}
+
 #endif
 
 }  // namespace
@@ -1657,6 +1698,7 @@ int main() {
         test_nvfp4_act_scale_routing_sm120a_vs_sm89();
         test_dispatch_reachability_2d();
         test_v26_all7_sms_all30_dense_all29_expert();
+        test_nvfp4_prefill_vs_decode_a16_toggle();
 #endif
     });
 }

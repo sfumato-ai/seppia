@@ -4196,6 +4196,37 @@ while True:
             self.assertEqual(res["kv_vmm_committed_delta_mib"], 80.0)
             self.assertEqual(res["vram_leak_mb"], expected_leak)
 
+    def test_serve_identity_failure_extraction_and_floor_reporting(self) -> None:
+        proc = gate.subprocess.CompletedProcess(
+            args=["python3", "scripts/check_serve_identity.py"],
+            returncode=1,
+            stdout=(
+                "[PASS] repeat\n"
+                "[FAIL] batch\n"
+                "  batch[prose]: token[38] logprob gap 0.2500 nats > 0.1500\n"
+                "[FAIL] concurrency: overlap 1.00 > 0.85\n"
+            ),
+            stderr="",
+        )
+        extracted = gate._extract_serve_identity_failures(proc)
+        self.assertEqual(len(extracted), 3)
+        self.assertTrue(any("token[38]" in ln for ln in extracted))
+        self.assertTrue(any("concurrency" in ln for ln in extracted))
+
+        floors = gate.evaluate_case_floors(
+            "C2_batch_matrix_nemochonk",
+            {
+                "serve_identity_pass": False,
+                "serve_identity_failures": extracted,
+                "decode_graph": "ON(replays=10)",
+                "perf_warns": [],
+            },
+        )
+        joined = "\n".join(floors)
+        self.assertIn("check_serve_identity.py failed", joined)
+        self.assertIn("token[38]", joined)
+        self.assertIn("concurrency", joined)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

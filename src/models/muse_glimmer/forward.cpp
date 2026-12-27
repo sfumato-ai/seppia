@@ -149,8 +149,9 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
 
     auto apply_nvfp4_step_mode = [&](weights::Dense& dw, int cur_rows,
                                      int& chunk_rows) noexcept {
-        const bool use_a16 = cur_rows <= kernels::dense::k_mx_mma_max_m ||
-                             (!is_prefill && is_batched && cur_rows <= 64);
+        const bool use_a16 = !is_prefill &&
+                             (cur_rows <= kernels::dense::k_mx_mma_max_m ||
+                              (is_batched && cur_rows <= 64));
         if (use_a16 && dw.format == weights::DenseFormat::nvfp4) {
             dw.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
             if (cur_rows > kernels::dense::k_mx_mma_max_m) {
@@ -163,7 +164,9 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
         weights::Dense dw = w;
         int chunk = 4096;
         apply_nvfp4_step_mode(dw, cur_rows, chunk);
-        return nn::Linear{dw, nullptr, &facts(), &paths(), chunk};
+        nn::Linear lin{dw, nullptr, &facts(), &paths(), chunk};
+        lin.prefer_a16_decode = !is_prefill;
+        return lin;
     };
 
     auto stash_swa_kv = [&](std::size_t si, const __nv_bfloat16* k_data,
@@ -705,6 +708,9 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
         apply_nvfp4_step_mode(mlp_run.fc1.w, active_rows, mlp_run.chunk_rows);
         apply_nvfp4_step_mode(mlp_run.up.w, active_rows, mlp_run.chunk_rows);
         apply_nvfp4_step_mode(mlp_run.fc2.w, active_rows, mlp_run.chunk_rows);
+        mlp_run.fc1.prefer_a16_decode = !is_prefill;
+        mlp_run.up.prefer_a16_decode = !is_prefill;
+        mlp_run.fc2.prefer_a16_decode = !is_prefill;
 
         if (use_fused_sandwich) {
             if (!c.is_measuring()) {

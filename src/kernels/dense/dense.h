@@ -186,16 +186,18 @@ enum class BlockGemm120aPath : uint8_t {
 };
 
 BlockGemm120aPath pick_block_gemm_120a_path(const weights::Dense& w, int m, const gpu::Facts& facts,
-                                            const gpu::Paths& paths) noexcept;
+                                            const gpu::Paths& paths,
+                                            bool allow_small_nvfp4 = false) noexcept;
 
 bool supports_block_gemm_120a(const weights::Dense& w, int m, const gpu::Facts& facts,
-                              const gpu::Paths& paths) noexcept;
+                              const gpu::Paths& paths,
+                              bool allow_small_nvfp4 = false) noexcept;
 
 std::size_t block_gemm_120a_scratch_bytes(const weights::Dense& w, int m) noexcept;
 
 void block_gemm_120a(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16, void* ws,
                      std::size_t ws_bytes, const gpu::Facts& facts, const gpu::Paths& paths,
-                     Stream stream, DenseEpilogue epi = {});
+                     Stream stream, DenseEpilogue epi = {}, bool allow_small_nvfp4 = false);
 
 struct Q8Scratch {
     int32_t* qs = nullptr;

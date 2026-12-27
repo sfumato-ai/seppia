@@ -43,6 +43,40 @@ constexpr int batch_tree_nodes(int active_slots, int verify_row_cap, int max_dra
     return nodes >= 4 ? nodes : 0;
 }
 
+struct CanonicalBatchTreeWidths {
+    std::array<int, 4> widths{};
+    std::array<int, 4> buckets{};
+    int count = 0;
+
+    constexpr int floor_width(int cap) const noexcept {
+        int best = 0;
+        for (int i = 0; i < count; ++i) {
+            const int w = widths[static_cast<std::size_t>(i)];
+            if (w <= cap) best = w;
+        }
+        return best;
+    }
+};
+static_assert(std::is_trivially_copyable_v<CanonicalBatchTreeWidths>);
+
+constexpr CanonicalBatchTreeWidths canonical_batch_tree_widths(int active_slots, int verify_row_cap,
+                                                               int max_nodes = 8) noexcept {
+    CanonicalBatchTreeWidths out{};
+    if (active_slots < 2 || verify_row_cap <= 0 || max_nodes < 4) return out;
+    for (const int k : {4, 5, 6, 8}) {
+        if (k > max_nodes || active_slots * k > verify_row_cap) continue;
+        const int b = models::pick_verify_bucket_rows(active_slots * k);
+        if (out.count > 0 && out.buckets[static_cast<std::size_t>(out.count - 1)] == b) {
+            out.widths[static_cast<std::size_t>(out.count - 1)] = k;
+        } else if (out.count == 0 || out.widths[static_cast<std::size_t>(out.count - 1)] != k) {
+            out.widths[static_cast<std::size_t>(out.count)] = k;
+            out.buckets[static_cast<std::size_t>(out.count)] = b;
+            ++out.count;
+        }
+    }
+    return out;
+}
+
 constexpr int effective_verify_row_cap(int active_slots, int max_verify_rows,
                                        bool has_offloaded_experts) noexcept {
     if (active_slots <= 0 || max_verify_rows <= active_slots) {

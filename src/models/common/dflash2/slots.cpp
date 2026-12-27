@@ -166,23 +166,11 @@ void DFlash2::prepare_draft_buckets(std::span<const int> slot_counts, int verify
         int config_count = 0;
         configs[static_cast<std::size_t>(config_count++)] = {lin_block, false};
         if (tree_block >= 4) {
-            std::array<int, 4> tree_cands{};
-            std::array<int, 4> tree_buckets{};
-            int tc = 0;
-            for (const int k : {4, 5, 6, 8}) {
-                if (k < 4 || k > tree_block || active_slot_count * k > 32) continue;
-                const int b = models::pick_verify_bucket_rows(active_slot_count * k);
-                if (tc > 0 && tree_buckets[static_cast<std::size_t>(tc - 1)] == b) {
-                    tree_cands[static_cast<std::size_t>(tc - 1)] = k;
-                } else if (tc == 0 || tree_cands[static_cast<std::size_t>(tc - 1)] != k) {
-                    tree_cands[static_cast<std::size_t>(tc)] = k;
-                    tree_buckets[static_cast<std::size_t>(tc)] = b;
-                    ++tc;
-                }
-            }
-            for (int i = 0; i < tc; ++i) {
+            const draft::CanonicalBatchTreeWidths canon =
+                draft::canonical_batch_tree_widths(active_slot_count, 32, tree_block);
+            for (int i = 0; i < canon.count; ++i) {
                 configs[static_cast<std::size_t>(config_count++)] = {
-                    tree_cands[static_cast<std::size_t>(i)], true};
+                    canon.widths[static_cast<std::size_t>(i)], true};
             }
         }
         for (int ci = 0; ci < config_count; ++ci) {
@@ -749,8 +737,16 @@ draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
         }
         target_nodes = std::min(target_nodes, req.max_draft_tokens + 1);
     }
-    if (want_tree && (target_nodes < 4 || exec_slots * target_nodes > k_max_batch_draft_rows)) {
-        want_tree = false;
+    if (want_tree) {
+        const int tree_cap = draft::batch_tree_nodes(exec_slots, row_budget, cfg_.block_size - 1);
+        const int snapped =
+            draft::canonical_batch_tree_widths(exec_slots, row_budget, tree_cap)
+                .floor_width(target_nodes);
+        if (snapped < 4 || exec_slots * snapped > k_max_batch_draft_rows) {
+            want_tree = false;
+        } else {
+            target_nodes = snapped;
+        }
     }
     const int block_tokens = want_tree
                                  ? std::min(cfg_.block_size, target_nodes)

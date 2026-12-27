@@ -148,18 +148,25 @@ BatchWindowPlan plan_batch_window_online(std::span<const SlotDraftCandidate> slo
             static_cast<double>(candidates[static_cast<std::size_t>(i)].joint_prob);
     }
 
+    if (policy.has_offloaded_experts() && active_slots >= 4 &&
+        policy.is_unmeasured(min_bucket_rows)) {
+        return out;
+    }
+
     const int max_needed_bucket =
         std::min(row_cap, models::pick_verify_bucket_rows(active_slots + max_draft_rows));
     const double avg_exp_drafts =
         prefix_exp[static_cast<std::size_t>(max_draft_rows)] / static_cast<double>(active_slots);
     const int floor_bucket =
-        (active_slots >= 5)
-            ? std::min(max_needed_bucket,
-                       models::pick_verify_bucket_rows(
-                           std::min(row_cap, active_slots * (1 + floor_steps))))
-            : ((active_slots == 4 && row_cap >= 20 && avg_exp_drafts >= 0.8)
-                   ? std::min(max_needed_bucket, 20)
-                   : min_bucket_rows);
+        policy.has_offloaded_experts()
+            ? min_bucket_rows
+            : ((active_slots >= 5)
+                   ? std::min(max_needed_bucket,
+                              models::pick_verify_bucket_rows(
+                                  std::min(row_cap, active_slots * (1 + floor_steps))))
+                   : ((active_slots == 4 && row_cap >= 20 && avg_exp_drafts >= 0.8)
+                          ? std::min(max_needed_bucket, 20)
+                          : min_bucket_rows));
     const int min_eval_bucket = std::max(min_bucket_rows, floor_bucket);
     std::array<int, models::k_verify_bucket_rows.size()> eval_buckets{};
     int eval_count = 0;
@@ -169,6 +176,7 @@ BatchWindowPlan plan_batch_window_online(std::span<const SlotDraftCandidate> slo
     }
     if (eval_count == 0) return out;
 
+    const bool step_up_offloaded = policy.has_offloaded_experts() && active_slots >= 4;
     int best_idx = -1;
     int best_take = 0;
     double best_rate = static_cast<double>(active_slots) / policy.cost_ms(min_bucket_rows);
@@ -176,6 +184,7 @@ BatchWindowPlan plan_batch_window_online(std::span<const SlotDraftCandidate> slo
         const int bucket_rows = eval_buckets[static_cast<std::size_t>(i)];
         const int take = std::min(max_draft_rows, bucket_rows - active_slots);
         if (take <= 0) continue;
+        if (step_up_offloaded && policy.is_unmeasured(bucket_rows)) break;
         const double exp_tokens =
             static_cast<double>(active_slots) + prefix_exp[static_cast<std::size_t>(take)];
         const double rate = exp_tokens / policy.cost_ms(bucket_rows);
@@ -186,7 +195,12 @@ BatchWindowPlan plan_batch_window_online(std::span<const SlotDraftCandidate> slo
         }
     }
 
-    const int next_idx = best_idx + 1;
+    int next_idx = best_idx + 1;
+    while (step_up_offloaded && next_idx < eval_count &&
+           std::min(max_draft_rows, eval_buckets[static_cast<std::size_t>(next_idx)] - active_slots) <=
+               best_take) {
+        ++next_idx;
+    }
     if (next_idx < eval_count) {
         const int next_bucket = eval_buckets[static_cast<std::size_t>(next_idx)];
         const int next_take = std::min(max_draft_rows, next_bucket - active_slots);
@@ -441,21 +455,19 @@ int DraftCostModel::choose_batch_tree_nodes(int active_slots, int max_nodes,
     if (active_slots < 2 || cap < k_min_batch_tree_nodes) return 0;
     if (cap <= k_min_batch_tree_nodes) return cap;
 
+    const CanonicalBatchTreeWidths canon =
+        canonical_batch_tree_widths(active_slots, k_max_rows, k_max_batch_tree_nodes);
     std::array<int, 4> cands{};
     std::array<int, 4> buckets{};
     int cand_count = 0;
-    for (const int k : {4, 5, 6, 8}) {
-        if (k < k_min_batch_tree_nodes || k > cap || active_slots * k > k_max_rows) continue;
-        const int b = models::pick_verify_bucket_rows(active_slots * k);
-        if (cand_count > 0 && buckets[static_cast<std::size_t>(cand_count - 1)] == b) {
-            cands[static_cast<std::size_t>(cand_count - 1)] = k;
-        } else if (cand_count == 0 || cands[static_cast<std::size_t>(cand_count - 1)] != k) {
-            cands[static_cast<std::size_t>(cand_count)] = k;
-            buckets[static_cast<std::size_t>(cand_count)] = b;
-            ++cand_count;
-        }
+    for (int i = 0; i < canon.count; ++i) {
+        const int k = canon.widths[static_cast<std::size_t>(i)];
+        if (k < k_min_batch_tree_nodes || k > cap) continue;
+        cands[static_cast<std::size_t>(cand_count)] = k;
+        buckets[static_cast<std::size_t>(cand_count)] = canon.buckets[static_cast<std::size_t>(i)];
+        ++cand_count;
     }
-    if (cand_count <= 1) return cand_count == 1 ? cands[0] : cap;
+    if (cand_count <= 1) return cand_count == 1 ? cands[0] : 0;
 
     constexpr double k_c4_promote_hysteresis = 1.03;
     if (deterministic) {

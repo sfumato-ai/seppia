@@ -515,12 +515,12 @@ void bf16_row1_dot(const void* x_bf16, int m, const weights::Dense& w, void* out
 
 #ifndef SEPPIA_HAS_SM120A
 BlockGemm120aPath pick_block_gemm_120a_path(const weights::Dense&, int, const gpu::Facts&,
-                                            const gpu::Paths&) noexcept {
+                                            const gpu::Paths&, bool) noexcept {
     return BlockGemm120aPath::none;
 }
 
-bool supports_block_gemm_120a(const weights::Dense&, int, const gpu::Facts&,
-                              const gpu::Paths&) noexcept {
+bool supports_block_gemm_120a(const weights::Dense&, int, const gpu::Facts&, const gpu::Paths&,
+                              bool) noexcept {
     return false;
 }
 
@@ -529,7 +529,7 @@ std::size_t block_gemm_120a_scratch_bytes(const weights::Dense&, int) noexcept {
 }
 
 void block_gemm_120a(const void*, int, const weights::Dense&, void*, void*, std::size_t,
-                     const gpu::Facts&, const gpu::Paths&, Stream, DenseEpilogue) {
+                     const gpu::Facts&, const gpu::Paths&, Stream, DenseEpilogue, bool) {
     SEPPIA_CHECK(false, "dense::block_gemm_120a: binary built without sm_120a/sm_120f support");
 }
 #endif

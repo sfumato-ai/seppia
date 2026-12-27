@@ -694,6 +694,17 @@ def run_soak(
             )
             requests_total += 6
 
+        if exercise_admin_controls and clean_admin_url is not None:
+            if tiering_enabled:
+                _call_admin("/admin/cache/park", {"model": model})
+                _call_admin("/admin/cache/flush", {"model": model, "tier": "l1"})
+                serve_id.complete_one(
+                    base_url, model, park_prompt, max_tokens=16, seed=42, api_key="", timeout_s=timeout_s
+                )
+                requests_total += 1
+            _call_admin("/admin/cache/park", {"model": model})
+            _call_admin("/admin/cache/flush", {"model": model, "tier": "all"})
+
         if vision_uri is not None:
             golden_vision = _send_vision_probe(base_url, model, vision_uri, http_fn, timeout_s=timeout_s)
             vision_requests_total += 1
@@ -770,9 +781,6 @@ def run_soak(
                     base_url, model, prompt0_text, max_tokens=1, seed=42, api_key="", timeout_s=timeout_s
                 )
                 requests_total += 1
-        if exercise_admin_controls and clean_admin_url is not None:
-            _call_admin("/admin/cache/park", {"model": model})
-            _call_admin("/admin/cache/flush", {"model": model, "tier": "all"})
         _drain_log()
 
         def _fetch_stats_for_vram() -> dict[str, Any] | None:
