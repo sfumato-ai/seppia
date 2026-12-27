@@ -448,7 +448,8 @@ void test_moe_v2_and_hc_suite(const gpu::Facts& facts, cudaStream_t stream) {
 
             if (m == 3 && !softcap) {
                 const int hc_count = 2;
-                DeviceArray<__nv_bfloat16> d_hc(static_cast<std::size_t>(m) * hc_count * hidden);
+                auto d_hc = DeviceArray<__nv_bfloat16>::zeroed(static_cast<std::size_t>(m) *
+                                                               hc_count * hidden);
                 std::vector<float> h_inj(static_cast<std::size_t>(m) * hc_count, 1.0f);
                 DeviceArray<float> d_inj(h_inj);
                 kq4::hc_post_combine_moe_slots(d_hc.get(), d_slots, d_idx.get(), top_k, experts,

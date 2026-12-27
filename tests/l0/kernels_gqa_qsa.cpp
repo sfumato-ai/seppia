@@ -2162,7 +2162,7 @@ void test_qsa_wide_tree_paged_tie_parity(const GpuContext& gpu) {
         slot_args.compress_ratio = k_qsa_r;
         slot_args.budget_tokens = k_budget;
         slot_args.max_blocks = k_n_blocks;
-        slot_args.read_only_verify = true;
+        slot_args.read_only_verify = false;
         slot_args.scratch = d_ws_slot.get();
         slot_args.scratch_bytes = ws_slot_b;
         slot_args.selected_blocks = d_sel_slot.get();
@@ -2188,6 +2188,37 @@ void test_qsa_wide_tree_paged_tie_parity(const GpuContext& gpu) {
                                row_slot[static_cast<std::size_t>(i)]);
                 SEPPIA_TEST_EQ(row_sel[static_cast<std::size_t>(i)],
                                ref_ids[static_cast<std::size_t>(i)]);
+            }
+        }
+
+        DeviceArray<int32_t> d_cnt_ro(m);
+        slot_args.read_only_verify = true;
+        slot_args.selected_counts = d_cnt_ro.get();
+        attn::qsa_index_select_slots(slot_args, gpu.stream.get());
+        gpu.sync();
+        const auto got_ro = d_sel_slot.download();
+        const auto got_cnt_ro = d_cnt_ro.download();
+        for (int mi = 0; mi < m; ++mi) {
+            const int64_t extra = ((pos0 + mi + 1) / k_qsa_r) - (pos0 / k_qsa_r);
+            const int expected_k =
+                extra > 0 ? std::max(1, k_top_blocks - static_cast<int>(extra)) : k_top_blocks;
+            SEPPIA_TEST_EQ(got_cnt_ro[static_cast<std::size_t>(mi)], expected_k);
+            const std::size_t off = static_cast<std::size_t>(mi) * k_top_blocks;
+            std::vector<int32_t> row_ro(
+                got_ro.begin() + static_cast<std::ptrdiff_t>(off),
+                got_ro.begin() + static_cast<std::ptrdiff_t>(off + expected_k));
+            std::vector<int32_t> ref_ro(static_cast<std::size_t>(expected_k));
+            for (int i = 0; i < expected_k; ++i) {
+                ref_ro[static_cast<std::size_t>(i)] = scored[static_cast<std::size_t>(i)].second;
+            }
+            std::sort(row_ro.begin(), row_ro.end());
+            std::sort(ref_ro.begin(), ref_ro.end());
+            for (int i = 0; i < expected_k; ++i) {
+                SEPPIA_TEST_EQ(row_ro[static_cast<std::size_t>(i)],
+                               ref_ro[static_cast<std::size_t>(i)]);
+            }
+            for (int i = expected_k; i < k_top_blocks; ++i) {
+                SEPPIA_TEST_EQ(got_ro[off + static_cast<std::size_t>(i)], -1);
             }
         }
         std::printf("  qsa_wide_tree_paged_tie_parity m=%d blocks=%d: PASS (bit-exact)\n", m,

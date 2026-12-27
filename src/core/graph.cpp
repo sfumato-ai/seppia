@@ -209,6 +209,7 @@ void Graph::arm_done_event(Stream stream) const {
 void Graph::launch(Stream stream) const {
     if (!exec_) throw std::logic_error("cuda::Graph::launch: empty executable");
     DeviceGuard guard(device_);
+    require_uncaptured(stream);
     if (!done_event_) done_event_ = Event::create(cudaEventDisableTiming);
     const unsigned long long sid = stream_id_of(stream);
     if (event_armed_ && (sid == 0 || last_stream_id_ != sid)) {
@@ -217,7 +218,6 @@ void Graph::launch(Stream stream) const {
     if (has_replayed_) {
         CUDA_CHECK(cudaGraphLaunch(exec_, stream));
     } else {
-        require_uncaptured(stream);
         const Resource target{ResourceKind::device, device_};
         bool launched = false;
         try {

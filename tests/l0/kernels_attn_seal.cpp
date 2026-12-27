@@ -920,6 +920,18 @@ bool test_seal_lut_exact(GpuContext& ctx) {
     return false;
 }
 
+std::vector<int32_t> make_aliased_sealed_block_table(int max_pages, int phys_tokens) {
+    const int sink_pages = kv::k_seal_sink_tokens / attn::k_kv_page_tokens;
+    const int sealed_end_pages = kv::seal_boundary(phys_tokens) / attn::k_kv_page_tokens;
+    const int sealed_phys_pages = sealed_end_pages - sink_pages;
+    SEPPIA_TEST_CHECK(sealed_phys_pages > 0);
+    std::vector<int32_t> bt(static_cast<std::size_t>(max_pages));
+    for (int p = 0; p < max_pages; ++p) {
+        bt[static_cast<std::size_t>(p)] = sink_pages + (p % sealed_phys_pages);
+    }
+    return bt;
+}
+
 bool test_seal_sparse_tight_vram_planned_scratch(GpuContext& ctx, Rng& rng, bool fast) {
     VramScope vram;
     bool ok = true;
@@ -936,9 +948,7 @@ bool test_seal_sparse_tight_vram_planned_scratch(GpuContext& ctx, Rng& rng, bool
         const int max_pages = kv_len / attn::k_kv_page_tokens;
         const int n_pool_blocks = pos0 / k_cr;
 
-        std::vector<int32_t> h_bt(static_cast<std::size_t>(max_pages));
-        for (int p = 0; p < max_pages; ++p) h_bt[static_cast<std::size_t>(p)] = p % k_phys_pages;
-        DeviceArray<int32_t> d_bt(h_bt);
+        DeviceArray<int32_t> d_bt(make_aliased_sealed_block_table(max_pages, k_phys_tokens));
 
         const std::vector<float> kh =
             randn_bf16(rng, static_cast<std::size_t>(k_phys_tokens) * k_shape.kv_heads * k_shape.head_dim, 0.4);
@@ -1083,9 +1093,7 @@ bool test_seal_dense_strip_unpack_over_16k(GpuContext& ctx, Rng& rng, bool fast)
         const int pos0 = kv_len - q_tokens;
         const int max_pages = kv_len / attn::k_kv_page_tokens;
 
-        std::vector<int32_t> h_bt(static_cast<std::size_t>(max_pages));
-        for (int p = 0; p < max_pages; ++p) h_bt[static_cast<std::size_t>(p)] = p % phys_pages;
-        DeviceArray<int32_t> d_bt(h_bt);
+        DeviceArray<int32_t> d_bt(make_aliased_sealed_block_table(max_pages, phys_tokens));
 
         for (const attn::GqaShape shape : {attn::GqaShape{16, 2, 256}, attn::GqaShape{16, 4, 128}}) {
             const std::vector<float> kh = randn_bf16(
@@ -1891,9 +1899,8 @@ bool test_seal_long_context_prefill_perf_and_parity(GpuContext& ctx, Rng& rng, b
             for (const int kv_len : kv_lens) {
                 const int pos0 = kv_len - q_tokens;
                 const int max_pages = (kv_len + attn::k_kv_page_tokens - 1) / attn::k_kv_page_tokens;
-                std::vector<int32_t> h_bt(static_cast<std::size_t>(max_pages));
-                for (int p = 0; p < max_pages; ++p) h_bt[static_cast<std::size_t>(p)] = p % k_phys_pages;
-                DeviceArray<int32_t> d_bt(h_bt);
+                DeviceArray<int32_t> d_bt(
+                    make_aliased_sealed_block_table(max_pages, k_phys_tokens));
 
                 const std::size_t ws_bytes = attn::gqa_prefill_scratch_bytes(fmt, kv_len, k_shape);
                 DeviceArray<uint8_t> d_ws(ws_bytes);

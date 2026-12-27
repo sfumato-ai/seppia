@@ -174,6 +174,32 @@ void fill_block_tables(std::vector<const float*>& host_pool, const float** dev_p
     out.final_blocks_dev = push({rb.b0, rb.b1, b2_last, e_last});
 }
 
+State::State() { init_layout(); }
+
+void State::init_layout() {
+    const auto fv = static_cast<std::size_t>(std::max(0, arch.full_visits));
+    if (k_full.size() != fv) k_full.assign(fv, nullptr);
+    if (v_full.size() != fv) v_full.assign(fv, nullptr);
+    if (aux_full.size() != fv) aux_full.assign(fv, nullptr);
+    if (k_heaps.size() != fv) k_heaps.resize(fv);
+    if (v_heaps.size() != fv) v_heaps.resize(fv);
+    if (aux_heaps.size() != fv) aux_heaps.resize(fv);
+
+    ring_slot_stride_elems =
+        static_cast<int64_t>(arch.sliding_visits) * arch.window * arch.kv_dim();
+    ring_pos_slot_stride_elems = static_cast<int64_t>(arch.sliding_visits) * arch.window;
+    conv_kv_slot_stride_elems =
+        static_cast<int64_t>(arch.visits) * (arch.conv_k - 1) * arch.kv_dim();
+    conv_h_slot_stride_elems =
+        static_cast<int64_t>(arch.visits) * (arch.conv_k - 1) * arch.hidden;
+    seal_sink_slot_stride_elems =
+        static_cast<int64_t>(arch.full_visits) * arch.kv_heads * kv::k_seal_sink_tokens *
+        arch.head_dim;
+    seal_win_slot_stride_elems =
+        static_cast<int64_t>(arch.full_visits) * arch.kv_heads * kv::k_seal_ring_tokens *
+        arch.head_dim;
+}
+
 kernels::control::StatePtrs State::control_ptrs() const noexcept {
     kernels::control::StatePtrs p{};
     p.conv[0] = conv_k;
@@ -205,6 +231,7 @@ kv::CacheView State::kv_cache_view() const noexcept {
 }
 
 void State::reallocate_fixed(int total_slots, Stream stream) {
+    init_layout();
     const int slots = std::max(1, total_slots);
     const bool sealed = kv::is_sealed(kv_format);
     const std::size_t rb = static_cast<std::size_t>(slots) * ring_bytes();
@@ -256,6 +283,7 @@ void State::reallocate_fixed(int total_slots, Stream stream) {
 }
 
 void State::map_ctx(int fitted_ctx_tokens, Stream stream) {
+    init_layout();
     SEPPIA_CHECK(fitted_ctx_tokens >= 16 && fitted_ctx_tokens <= cap_ctx_tokens,
                  "State::map_ctx: fitted_ctx_tokens out of [16, cap_ctx_tokens]");
     const ModelConfig mc = arch.to_model_config();
@@ -431,27 +459,7 @@ std::unique_ptr<State> State::create(int cap_ctx_tokens, kv::Format kv_format, S
     st->max_ctx_tokens = 0;
     st->kv_format = kv_format;
     st->length = 0;
-
-    st->k_full.assign(static_cast<std::size_t>(arch.full_visits), nullptr);
-    st->v_full.assign(static_cast<std::size_t>(arch.full_visits), nullptr);
-    st->aux_full.assign(static_cast<std::size_t>(arch.full_visits), nullptr);
-    st->k_heaps.resize(static_cast<std::size_t>(arch.full_visits));
-    st->v_heaps.resize(static_cast<std::size_t>(arch.full_visits));
-    st->aux_heaps.resize(static_cast<std::size_t>(arch.full_visits));
-
-    st->ring_slot_stride_elems =
-        static_cast<int64_t>(arch.sliding_visits) * arch.window * arch.kv_dim();
-    st->ring_pos_slot_stride_elems = static_cast<int64_t>(arch.sliding_visits) * arch.window;
-    st->conv_kv_slot_stride_elems =
-        static_cast<int64_t>(arch.visits) * (arch.conv_k - 1) * arch.kv_dim();
-    st->conv_h_slot_stride_elems =
-        static_cast<int64_t>(arch.visits) * (arch.conv_k - 1) * arch.hidden;
-    st->seal_sink_slot_stride_elems =
-        static_cast<int64_t>(arch.full_visits) * arch.kv_heads * kv::k_seal_sink_tokens *
-        arch.head_dim;
-    st->seal_win_slot_stride_elems =
-        static_cast<int64_t>(arch.full_visits) * arch.kv_heads * kv::k_seal_ring_tokens *
-        arch.head_dim;
+    st->init_layout();
 
     const std::size_t rb = st->ring_bytes();
     const std::size_t pb = st->pos_bytes();

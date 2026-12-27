@@ -382,6 +382,8 @@ struct State {
                    static_cast<std::size_t>(arch.hidden);
     }
 
+    State();
+    void init_layout();
     kernels::control::StatePtrs control_ptrs() const noexcept;
     kv::CacheView kv_cache_view() const noexcept;
     void reallocate_fixed(int total_slots, Stream stream);

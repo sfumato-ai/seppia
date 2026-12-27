@@ -180,7 +180,14 @@ class Trace:
                     self.fill(start + granule, 0, size - granule)
         self.expect("fence", self.stream)
         for plane in reversed(planes):
-            for heap in reversed(plane):
+            is_reverse = (
+                len(plane) > 1
+                and self.index + 1 < len(self.events)
+                and self.events[self.index + 1][0] == "unmap"
+                and len(self.events[self.index + 1][1]) >= 2
+                and self.events[self.index + 1][1][1] == plane[-1][2][-1][0]
+            )
+            for heap in (reversed(plane) if is_reverse else plane):
                 self.close(*heap)
         self.close(base, reserved, fixed)
         return reserved + (steps - sliding) * sum(sizes)
