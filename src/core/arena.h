@@ -29,7 +29,10 @@ class Arena {
     void resize(std::size_t bytes) {
         SEPPIA_CHECK(!storage_ || bytes == storage_.bytes(),
                      "cuda::Arena::resize: pass Stream when resizing non-empty arena");
-        if (bytes != storage_.bytes()) storage_ = DeviceBuffer(bytes);
+        if (bytes != storage_.bytes()) {
+            storage_.reset();
+            if (bytes > 0) storage_ = DeviceBuffer(bytes);
+        }
     }
     void resize(const layout::Placement& placement) { resize(placement.total_bytes); }
     void release() noexcept { storage_.reset(); }

@@ -368,7 +368,29 @@ void test_page_size_and_ram_budget() {
     SEPPIA_TEST_CHECK(capped_avail <= (std::size_t{10} << 20));
     SEPPIA_TEST_CHECK(capped_avail > 0);
     SEPPIA_TEST_CHECK(!os::has_ram_headroom(0, 0));
+    SEPPIA_TEST_CHECK(!vram::has_ram_headroom_bytes(0, capped_avail, 4096, 0));
     SEPPIA_TEST_CHECK(os::has_ram_headroom(4096, 0));
+    {
+        const auto parsed = os::detail::parse_proc_meminfo(
+            "MemTotal:       65536 kB\n"
+            "MemFree:        16384 kB\n"
+            "MemAvailable:   32768 kB\n"
+            "CmaTotal:        4096 kB\n"
+            "CmaFree:         2048 kB\n"
+            "CommitLimit:    81920 kB\n"
+            "Committed_AS:   12288 kB\n"
+            "SwapTotal:       8192 kB\n"
+            "SwapFree:        4096 kB\n");
+        SEPPIA_TEST_EQ(parsed.total_bytes, std::size_t{65536} * 1024);
+        SEPPIA_TEST_EQ(parsed.available_bytes, std::size_t{32768} * 1024);
+        SEPPIA_TEST_EQ(parsed.cma_total_bytes, std::size_t{4096} * 1024);
+        SEPPIA_TEST_EQ(parsed.cma_free_bytes, std::size_t{2048} * 1024);
+        SEPPIA_TEST_CHECK(parsed.has_cma_total);
+        SEPPIA_TEST_EQ(parsed.commit_limit_bytes.value_or(0), std::size_t{81920} * 1024);
+        SEPPIA_TEST_EQ(parsed.committed_bytes.value_or(0), std::size_t{12288} * 1024);
+        SEPPIA_TEST_EQ(parsed.swap_total_bytes, uint64_t{8192} * 1024);
+        SEPPIA_TEST_EQ(parsed.swap_free_bytes, uint64_t{4096} * 1024);
+    }
     SEPPIA_TEST_CHECK(!os::has_ram_headroom(capped_avail + 1, 0));
     SEPPIA_TEST_CHECK(!os::has_ram_headroom(4096, capped_avail));
     if (capped_avail > 4096) {
@@ -831,7 +853,7 @@ void test_cgroup_mem_parsers_and_clamp() {
                                "\ntotal_writeback " + std::to_string(512ULL << 20) + "\n");
                    });
         SEPPIA_TEST_EQ(cap.limit_bytes, 16 * k_gib);
-        SEPPIA_TEST_EQ(cap.available_bytes, 12 * k_gib + (512ULL << 20));
+        SEPPIA_TEST_EQ(cap.available_bytes, 4 * k_gib + (512ULL << 20));
     }
     {
         const auto cap =
@@ -849,7 +871,7 @@ void test_cgroup_mem_parsers_and_clamp() {
                                "\nwriteback " + std::to_string(1 * k_gib) + "\n");
                    });
         SEPPIA_TEST_EQ(cap.limit_bytes, 16 * k_gib);
-        SEPPIA_TEST_EQ(cap.available_bytes, 11 * k_gib);
+        SEPPIA_TEST_EQ(cap.available_bytes, 6 * k_gib);
     }
     {
         const auto cap =

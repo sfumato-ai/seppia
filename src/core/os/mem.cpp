@@ -41,6 +41,7 @@
 #include <dxgi1_4.h>
 #include <malloc.h>
 #else
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #if defined(__linux__) && defined(__GLIBC__)
@@ -191,22 +192,19 @@ std::size_t saturating_add_bytes(std::size_t a, std::size_t b) noexcept {
     return a <= k_max - b ? a + b : k_max;
 }
 
-std::size_t reclaimable_file_bytes(std::size_t inactive_file, std::size_t active_file,
-                                   std::size_t dirty, std::size_t writeback) noexcept {
-    const std::size_t file_cache = saturating_add_bytes(inactive_file, active_file);
+std::size_t reclaimable_file_bytes(std::size_t inactive_file, std::size_t dirty,
+                                   std::size_t writeback) noexcept {
     const std::size_t unreclaim = saturating_add_bytes(dirty, writeback);
-    return file_cache > unreclaim ? file_cache - unreclaim : std::size_t{0};
+    return inactive_file > unreclaim ? inactive_file - unreclaim : std::size_t{0};
 }
 
 std::size_t read_cgroup_v1_reclaimable_file(const fs::path& path) noexcept {
     try {
         std::ifstream in(path);
         std::optional<std::size_t> total_inactive;
-        std::optional<std::size_t> total_active;
         std::optional<std::size_t> total_dirty;
         std::optional<std::size_t> total_wb;
         std::size_t local_inactive = 0;
-        std::size_t local_active = 0;
         std::size_t local_dirty = 0;
         std::size_t local_wb = 0;
         for (std::string line; std::getline(in, line);) {
@@ -217,16 +215,12 @@ std::size_t read_cgroup_v1_reclaimable_file(const fs::path& path) noexcept {
             const std::size_t val = parse_u64(sv.substr(sp + 1)).value_or(0);
             if (key == "total_inactive_file") {
                 total_inactive = val;
-            } else if (key == "total_active_file") {
-                total_active = val;
             } else if (key == "total_dirty") {
                 total_dirty = val;
             } else if (key == "total_writeback") {
                 total_wb = val;
             } else if (key == "inactive_file") {
                 local_inactive = val;
-            } else if (key == "active_file") {
-                local_active = val;
             } else if (key == "dirty") {
                 local_dirty = val;
             } else if (key == "writeback") {
@@ -234,7 +228,6 @@ std::size_t read_cgroup_v1_reclaimable_file(const fs::path& path) noexcept {
             }
         }
         return reclaimable_file_bytes(total_inactive.value_or(local_inactive),
-                                      total_active.value_or(local_active),
                                       total_dirty.value_or(local_dirty),
                                       total_wb.value_or(local_wb));
     } catch (...) {
@@ -273,54 +266,28 @@ std::size_t ram_override_bytes() noexcept {
 }
 
 #if !defined(_WIN32) && !defined(__APPLE__)
-struct ProcMemInfo {
-    std::size_t total = 0;
-    std::size_t available = 0;
-    std::size_t cma_total = 0;
-    std::size_t cma_free = 0;
-    bool has_cma_total = false;
-    std::optional<std::size_t> commit_limit;
-    std::optional<std::size_t> committed;
-    uint64_t swap_total = 0;
-    uint64_t swap_free = 0;
-};
-
-ProcMemInfo read_proc_meminfo() noexcept {
-    ProcMemInfo info;
-    try {
-        std::ifstream in("/proc/meminfo");
-        std::size_t mem_free = 0;
-        bool has_avail = false;
-        for (std::string line; std::getline(in, line);) {
-            if (line.rfind("MemTotal:", 0) == 0) {
-                info.total = std::strtoull(line.c_str() + 9, nullptr, 10) * 1024ULL;
-            } else if (line.rfind("MemAvailable:", 0) == 0) {
-                info.available = std::strtoull(line.c_str() + 13, nullptr, 10) * 1024ULL;
-                has_avail = true;
-            } else if (line.rfind("MemFree:", 0) == 0) {
-                mem_free = std::strtoull(line.c_str() + 8, nullptr, 10) * 1024ULL;
-            } else if (line.rfind("CmaTotal:", 0) == 0) {
-                const detail::CmaMemInfo cma = detail::parse_proc_meminfo_cma_bytes(line);
-                if (cma.has_total) {
-                    info.cma_total = cma.total_bytes;
-                    info.has_cma_total = true;
-                }
-            } else if (line.rfind("CmaFree:", 0) == 0) {
-                info.cma_free = detail::parse_proc_meminfo_cma_bytes(line).free_bytes;
-            } else if (line.rfind("CommitLimit:", 0) == 0) {
-                info.commit_limit = std::strtoull(line.c_str() + 12, nullptr, 10) * 1024ULL;
-            } else if (line.rfind("Committed_AS:", 0) == 0) {
-                info.committed = std::strtoull(line.c_str() + 13, nullptr, 10) * 1024ULL;
-            } else if (line.rfind("SwapTotal:", 0) == 0) {
-                info.swap_total = std::strtoull(line.c_str() + 10, nullptr, 10) * 1024ULL;
-            } else if (line.rfind("SwapFree:", 0) == 0) {
-                info.swap_free = std::strtoull(line.c_str() + 9, nullptr, 10) * 1024ULL;
-            }
+detail::ProcMemInfo read_proc_meminfo() noexcept {
+    constexpr std::size_t k_buf_bytes = std::size_t{16} << 10;
+    char buf[k_buf_bytes];
+    int fd = -1;
+    do {
+        fd = ::open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return {};
+    std::size_t total_read = 0;
+    while (total_read < k_buf_bytes) {
+        const ssize_t n = ::read(fd, buf + total_read, k_buf_bytes - total_read);
+        if (n > 0) {
+            total_read += static_cast<std::size_t>(n);
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            total_read = 0;
+            break;
         }
-        if (!has_avail) info.available = mem_free;
-    } catch (...) {
     }
-    return info;
+    while (::close(fd) < 0 && errno == EINTR) {}
+    return detail::parse_proc_meminfo(std::string_view(buf, total_read));
 }
 
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
@@ -462,7 +429,9 @@ static_assert(sizeof(PagefileInfoEx) == 40 && offsetof(PagefileInfoEx, name_buff
 #endif
 
 constexpr ULONG k_system_pagefile_information_ex = 144;
-constexpr std::size_t k_pagefile_info_bytes = 4096;
+constexpr std::size_t k_pagefile_info_initial_bytes = 4096;
+constexpr std::size_t k_pagefile_info_max_bytes = 65536;
+constexpr LONG k_status_info_length_mismatch = static_cast<LONG>(0xC0000004L);
 constexpr std::size_t k_max_pagefiles = 16;
 
 std::optional<detail::Pagefile> parse_pagefile(const PagefileInfoEx& e, const std::byte* buf,
@@ -508,11 +477,27 @@ std::size_t query_pagefile_growth_bytes() noexcept {
                      : nullptr;
     }();
     if (!nt_query) return 0;
-    alignas(8) std::byte buf[k_pagefile_info_bytes];
+    std::vector<std::byte> storage;
     ULONG ret_len = 0;
-    const LONG status = nt_query(k_system_pagefile_information_ex, buf,
-                                 static_cast<ULONG>(sizeof(buf)), &ret_len);
-    if (status < 0 || ret_len > sizeof(buf)) return 0;
+    LONG status = -1;
+    std::size_t cap = k_pagefile_info_initial_bytes;
+    while (cap <= k_pagefile_info_max_bytes) {
+        try {
+            storage.resize(cap);
+        } catch (...) {
+            return 0;
+        }
+        ret_len = 0;
+        status = nt_query(k_system_pagefile_information_ex, storage.data(),
+                          static_cast<ULONG>(storage.size()), &ret_len);
+        if (status >= 0) break;
+        if (status != k_status_info_length_mismatch) return 0;
+        const std::size_t next = std::max(cap * 2, static_cast<std::size_t>(ret_len));
+        if (next <= cap || next > k_pagefile_info_max_bytes) return 0;
+        cap = next;
+    }
+    if (status < 0 || ret_len > storage.size()) return 0;
+    const std::byte* const buf = storage.data();
     std::array<detail::Pagefile, k_max_pagefiles> files{};
     std::size_t count = 0;
     for (std::size_t off = 0; count < files.size() && off + sizeof(PagefileInfoEx) <= ret_len;) {
@@ -650,7 +635,12 @@ void* reserve_host(std::size_t bytes) {
     if (bytes == 0) throw std::invalid_argument("os::reserve_host: size must be nonzero");
 #ifdef _WIN32
     void* ptr = VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_NOACCESS);
-    if (!ptr) throw std::runtime_error(win_alloc_error("os::reserve_host", bytes));
+    if (!ptr) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_COMMITMENT_LIMIT || error == ERROR_NOT_ENOUGH_MEMORY ||
+            error == ERROR_OUTOFMEMORY) throw std::bad_alloc();
+        throw std::runtime_error(win_alloc_error("os::reserve_host", bytes));
+    }
     return ptr;
 #else
     return alloc_host(bytes);
@@ -668,6 +658,9 @@ void commit_host(void* base, std::size_t offset_bytes, std::size_t bytes) {
     const std::size_t end = ((raw_end + pg - 1) / pg) * pg;
     if (!VirtualAlloc(static_cast<std::byte*>(base) + start, end - start, MEM_COMMIT,
                       PAGE_READWRITE)) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_COMMITMENT_LIMIT || error == ERROR_NOT_ENOUGH_MEMORY ||
+            error == ERROR_OUTOFMEMORY) throw std::bad_alloc();
         throw std::runtime_error(win_alloc_error("os::commit_host", end - start));
     }
 #else
@@ -780,19 +773,21 @@ HostCapacity read_host_capacity(bool live) noexcept {
         info.commit_available_bytes = info.available_bytes;
     }
 #else
-    const ProcMemInfo lm = read_proc_meminfo();
-    cma_total_bytes = lm.cma_total;
+    const detail::ProcMemInfo lm = read_proc_meminfo();
+    cma_total_bytes = lm.cma_total_bytes;
     const std::size_t avail_adj = detail::apply_linux_cma_free_adjustment(
-        lm.available, detail::CmaMemInfo{lm.cma_total, lm.cma_free, lm.has_cma_total});
-    info.total_bytes = lm.total;
+        lm.available_bytes,
+        detail::CmaMemInfo{lm.cma_total_bytes, lm.cma_free_bytes, lm.has_cma_total});
+    info.total_bytes = lm.total_bytes;
     info.available_bytes = avail_adj;
     info.commit_available_bytes = avail_adj;
     info.reclaimable_ws_bytes = 0;
 #ifdef __linux__
     if (read_limit("/proc/sys/vm/overcommit_memory") == 2) {
-        if (!lm.commit_limit || !lm.committed) return {};
-        info.commit_available_bytes = *lm.commit_limit > *lm.committed
-            ? *lm.commit_limit - *lm.committed : 0;
+        if (!lm.commit_limit_bytes || !lm.committed_bytes) return {};
+        info.commit_available_bytes = *lm.commit_limit_bytes > *lm.committed_bytes
+                                          ? *lm.commit_limit_bytes - *lm.committed_bytes
+                                          : 0;
     }
     cg = detail::read_cgroup_mem("/proc/self/cgroup", "/sys/fs/cgroup");
     if (cg.limit_bytes == std::numeric_limits<std::size_t>::max()) {
@@ -847,11 +842,9 @@ HostCapacity finalize_host_capacity(HostMemInfo info, const CgroupMemCap& cg,
     return host;
 }
 
-CmaMemInfo parse_proc_meminfo_cma_bytes(std::string_view meminfo) noexcept {
-    constexpr std::string_view k_total_prefix = "CmaTotal:";
-    constexpr std::string_view k_free_prefix = "CmaFree:";
+ProcMemInfo parse_proc_meminfo(std::string_view text) noexcept {
     constexpr std::size_t k_max_kib = std::numeric_limits<std::size_t>::max() / 1024u;
-    auto parse_kib_field = [&](std::string_view rest) noexcept -> std::optional<std::size_t> {
+    auto parse_kib = [&](std::string_view rest) noexcept -> std::optional<std::size_t> {
         const std::string_view trimmed = parse::trim_ascii(rest);
         const std::size_t sp = trimmed.find_first_of(" \t");
         const std::string_view num =
@@ -862,29 +855,53 @@ CmaMemInfo parse_proc_meminfo_cma_bytes(std::string_view meminfo) noexcept {
         }
         return std::nullopt;
     };
-    CmaMemInfo out{};
+    ProcMemInfo info{};
+    std::size_t mem_free = 0;
+    bool has_avail = false;
     std::size_t pos = 0;
-    while (pos < meminfo.size()) {
-        const std::size_t nl = meminfo.find('\n', pos);
-        const std::size_t end = (nl == std::string_view::npos) ? meminfo.size() : nl;
-        std::string_view line = meminfo.substr(pos, end - pos);
+    while (pos < text.size()) {
+        const std::size_t nl = text.find('\n', pos);
+        const std::size_t end = (nl == std::string_view::npos) ? text.size() : nl;
+        std::string_view line = text.substr(pos, end - pos);
         if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-        if (line.size() >= k_total_prefix.size() &&
-            line.substr(0, k_total_prefix.size()) == k_total_prefix) {
-            if (const auto bytes = parse_kib_field(line.substr(k_total_prefix.size()))) {
-                out.total_bytes = *bytes;
-                out.has_total = true;
-            }
-        } else if (line.size() >= k_free_prefix.size() &&
-                   line.substr(0, k_free_prefix.size()) == k_free_prefix) {
-            if (const auto bytes = parse_kib_field(line.substr(k_free_prefix.size()))) {
-                out.free_bytes = *bytes;
+        const std::size_t colon = line.find(':');
+        if (colon != std::string_view::npos) {
+            const std::string_view key = line.substr(0, colon);
+            const std::string_view rest = line.substr(colon + 1);
+            if (const auto bytes = parse_kib(rest)) {
+                if (key == "MemTotal") {
+                    info.total_bytes = *bytes;
+                } else if (key == "MemAvailable") {
+                    info.available_bytes = *bytes;
+                    has_avail = true;
+                } else if (key == "MemFree") {
+                    mem_free = *bytes;
+                } else if (key == "CmaTotal") {
+                    info.cma_total_bytes = *bytes;
+                    info.has_cma_total = true;
+                } else if (key == "CmaFree") {
+                    info.cma_free_bytes = *bytes;
+                } else if (key == "CommitLimit") {
+                    info.commit_limit_bytes = *bytes;
+                } else if (key == "Committed_AS") {
+                    info.committed_bytes = *bytes;
+                } else if (key == "SwapTotal") {
+                    info.swap_total_bytes = static_cast<uint64_t>(*bytes);
+                } else if (key == "SwapFree") {
+                    info.swap_free_bytes = static_cast<uint64_t>(*bytes);
+                }
             }
         }
         if (nl == std::string_view::npos) break;
         pos = nl + 1;
     }
-    return out;
+    if (!has_avail) info.available_bytes = mem_free;
+    return info;
+}
+
+CmaMemInfo parse_proc_meminfo_cma_bytes(std::string_view meminfo) noexcept {
+    const ProcMemInfo info = parse_proc_meminfo(meminfo);
+    return CmaMemInfo{info.cma_total_bytes, info.cma_free_bytes, info.has_cma_total};
 }
 
 CgroupMemCap read_cgroup_mem(const fs::path& proc_cgroup_path,
@@ -943,7 +960,7 @@ CgroupMemCap read_cgroup_mem(const fs::path& proc_cgroup_path,
                 const std::size_t file_dirty = read_cgroup_stat_field(stat_path, "file_dirty");
                 const std::size_t file_wb = read_cgroup_stat_field(stat_path, "file_writeback");
                 const std::size_t reclaim_file =
-                    reclaimable_file_bytes(inactive_file, 0, file_dirty, file_wb);
+                    reclaimable_file_bytes(inactive_file, file_dirty, file_wb);
                 const std::size_t used =
                     cur > reclaim_file ? cur - reclaim_file : std::size_t{0};
                 const std::size_t avail = *lim > used ? *lim - used : std::size_t{0};
@@ -1161,11 +1178,9 @@ void configure_allocator() noexcept {
 bool within_pin_limit(std::size_t bytes) noexcept { return bytes <= host_pin_limit_bytes(); }
 
 bool has_ram_headroom(std::size_t bytes, std::size_t headroom_bytes) noexcept {
-    if (bytes == 0) return false;
     const HostMemInfo mem = host_mem_info();
-    if (mem.total_bytes == 0) return true;
-    const std::size_t avail = mem.effective_available_bytes();
-    return bytes <= avail && (avail - bytes) >= headroom_bytes;
+    return vram::has_ram_headroom_bytes(mem.total_bytes, mem.effective_available_bytes(), bytes,
+                                        headroom_bytes);
 }
 
 std::size_t ram_total_bytes() noexcept { return host_mem_info().total_bytes; }
@@ -1174,8 +1189,11 @@ std::size_t ram_available_bytes() noexcept { return host_mem_info().available_by
 
 SwapInfo swap_info() noexcept {
 #if !defined(_WIN32) && !defined(__APPLE__)
-    const ProcMemInfo lm = read_proc_meminfo();
-    return SwapInfo{lm.swap_total, lm.swap_total > lm.swap_free ? lm.swap_total - lm.swap_free : 0};
+    const detail::ProcMemInfo lm = read_proc_meminfo();
+    return SwapInfo{lm.swap_total_bytes,
+                    lm.swap_total_bytes > lm.swap_free_bytes
+                        ? lm.swap_total_bytes - lm.swap_free_bytes
+                        : 0};
 #else
     return {};
 #endif

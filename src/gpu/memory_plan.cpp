@@ -26,8 +26,8 @@ namespace seppia::gpu {
 namespace {
 
 constexpr int k_min_ctx_tokens = 16;
-constexpr int k_kv_resident_slab_pages = 512;
-constexpr std::size_t k_kv_resident_plane_align_bytes = 256;
+constexpr int k_kv_resident_slab_pages = vram::k_kv_resident_slab_pages;
+constexpr std::size_t k_kv_resident_plane_align_bytes = vram::k_kv_resident_plane_align_bytes;
 constexpr std::size_t k_kv_resident_transient_prefill_stage_budget_bytes = std::size_t{64} << 20;
 constexpr std::size_t k_prepare_blas_workspace_bytes = std::size_t{32} << 20;
 constexpr std::size_t k_prepare_graph_context_baseline_bytes = std::size_t{16} << 20;
@@ -351,8 +351,9 @@ std::size_t kv_resident_slab_pin_bytes(const KvFormatFootprint& layout,
     std::size_t slab_bytes = 0;
     for (const auto& plane : {layout.keys, layout.values, layout.auxiliary}) {
         if (plane.stride_bytes == 0 || plane.copies == 0) continue;
-        const std::size_t plane_slab = checked::round_up(
-            mul(k_kv_resident_slab_pages, plane.stride_bytes), k_kv_resident_plane_align_bytes);
+        const std::size_t plane_slab = vram::kv_resident_plane_span_bytes(
+            static_cast<std::size_t>(k_kv_resident_slab_pages), plane.stride_bytes,
+            k_kv_resident_plane_align_bytes);
         slab_bytes = add(slab_bytes, mul(plane_slab, plane.copies));
     }
     return checked::round_up(slab_bytes, host_page_bytes);
@@ -360,9 +361,9 @@ std::size_t kv_resident_slab_pin_bytes(const KvFormatFootprint& layout,
 
 std::size_t kv_resident_host_bytes(const KvFormatFootprint& layout, int reserved_pages,
                                    std::size_t host_page_bytes) {
-    const int total_slabs = std::max(
-        1, checked::narrow<int>(checked::ceil_div(std::max(1, reserved_pages),
-                                                  k_kv_resident_slab_pages)));
+    const std::size_t total_slabs = std::max<std::size_t>(
+        1, vram::kv_resident_slab_count(static_cast<std::size_t>(std::max(1, reserved_pages)),
+                                        static_cast<std::size_t>(k_kv_resident_slab_pages)));
     return mul(total_slabs, kv_resident_slab_pin_bytes(layout, host_page_bytes));
 }
 

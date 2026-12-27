@@ -410,9 +410,7 @@ void Heap::ensure_reserved(std::size_t min_bytes) {
         return;
     }
     const DriverApi& cu = driver();
-    std::size_t free_bytes = 0;
-    std::size_t total_bytes = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    const std::size_t total_bytes = device_vram_info(device_).total_bytes;
     const std::size_t max_alignable = std::numeric_limits<std::size_t>::max() - (gran - 1);
     if (min_bytes > max_alignable) throw std::bad_alloc();
     const std::size_t floor_bytes = math::align_up(std::max(min_bytes, gran), gran);

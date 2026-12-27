@@ -1,5 +1,7 @@
 #pragma once
 
+#include "seppia/memory_cost.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -11,8 +13,9 @@
 
 namespace seppia::model {
 
-inline constexpr int k_kv_resident_slab_pages = 512;
-inline constexpr std::size_t k_kv_resident_plane_align_bytes = 256;
+inline constexpr int k_kv_resident_slab_pages = vram::k_kv_resident_slab_pages;
+inline constexpr std::size_t k_kv_resident_plane_align_bytes =
+    vram::k_kv_resident_plane_align_bytes;
 
 struct KvResidentPlaneSpec {
     std::size_t k_page_stride_bytes = 0;

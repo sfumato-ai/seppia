@@ -402,6 +402,19 @@ struct CmaMemInfo {
     bool has_total = false;
 };
 
+struct ProcMemInfo {
+    std::size_t total_bytes = 0;
+    std::size_t available_bytes = 0;
+    std::size_t cma_total_bytes = 0;
+    std::size_t cma_free_bytes = 0;
+    bool has_cma_total = false;
+    std::optional<std::size_t> commit_limit_bytes;
+    std::optional<std::size_t> committed_bytes;
+    uint64_t swap_total_bytes = 0;
+    uint64_t swap_free_bytes = 0;
+};
+
+ProcMemInfo parse_proc_meminfo(std::string_view text) noexcept;
 CmaMemInfo parse_proc_meminfo_cma_bytes(std::string_view meminfo) noexcept;
 
 constexpr std::size_t effective_linux_cma_free_bytes(const CmaMemInfo& cma) noexcept {

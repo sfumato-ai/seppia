@@ -16,11 +16,9 @@ inline constexpr std::size_t k_max_safety_bytes = std::size_t{512} << 20;
 
 constexpr std::optional<std::size_t> align_pin_bytes(std::size_t bytes,
                                                      std::size_t page_bytes) noexcept {
-    if (bytes == 0 || page_bytes == 0) return std::nullopt;
-    const auto remainder = bytes % page_bytes;
-    const auto padding = remainder == 0 ? 0 : page_bytes - remainder;
-    if (padding > k_size_max - bytes) return std::nullopt;
-    return bytes + padding;
+    const std::size_t aligned = align_pin_checked_bytes(bytes, page_bytes);
+    if (aligned == 0) return std::nullopt;
+    return aligned;
 }
 
 constexpr std::size_t pin_charge(std::size_t bytes, std::size_t page_bytes) noexcept {

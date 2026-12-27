@@ -46,7 +46,8 @@ KvResidentMirrorLayout compute_kv_resident_layout(const KvResidentMirrorConfig& 
     KvResidentMirrorLayout out{};
     out.slab_pages = config.slab_pages;
     out.max_pages = config.max_pages;
-    out.max_slabs = math::ceil_div(config.max_pages, config.slab_pages);
+    out.max_slabs = static_cast<int>(vram::kv_resident_slab_count(
+        static_cast<std::size_t>(config.max_pages), static_cast<std::size_t>(config.slab_pages)));
     out.layers.reserve(planes.size());
 
     const auto pages_u = static_cast<std::size_t>(config.slab_pages);

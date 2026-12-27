@@ -114,7 +114,8 @@ gpu::ModelFootprint make_dense_footprint() {
 
 void assert_plan_conservation(const gpu::MemoryPlan& plan,
                               std::span<const gpu::DeviceSnapshot> devs,
-                              const gpu::ModelFootprint& fp) {
+                              const gpu::ModelFootprint& fp,
+                              std::size_t primary_reclaim_bytes = 0) {
     SEPPIA_TEST_CHECK(plan.is_feasible);
     SEPPIA_TEST_EQ(plan.cards.size(), devs.size());
     for (std::size_t i = 0; i < devs.size(); ++i) {
@@ -125,10 +126,13 @@ void assert_plan_conservation(const gpu::MemoryPlan& plan,
                 ? std::min(devs[i].cuda_free_bytes,
                            std::min(devs[i].nvml_free_bytes, devs[i].total_vram_bytes))
                 : devs[i].cuda_free_bytes;
+        const std::size_t avail_free =
+            i == 0 ? std::min(devs[i].total_vram_bytes, vram::sat_add(raw_free, primary_reclaim_bytes))
+                   : raw_free;
         const std::size_t used = vram::sat_add(
             vram::sat_add(c.static_weights_bytes, c.expert_vram_bytes),
             vram::sat_add(c.kv_initial_mapped_bytes, c.scratch_and_graph_bytes));
-        SEPPIA_TEST_CHECK(used <= raw_free + (std::size_t{64} << 30));
+        SEPPIA_TEST_CHECK(vram::sat_add(used, c.vram_floor_bytes) <= avail_free);
     }
     SEPPIA_TEST_EQ(plan.expert_layers.size(), fp.moe_layers.size());
     std::size_t ram_sum = 0;
@@ -2437,7 +2441,7 @@ void test_probe_vs_finalize_reserve_vs_pool_ssot() {
         req.reclaim_bytes = {{0, 18 * k_gib}};
         req.vram_budget_bytes = 20 * k_gib;
         const gpu::MemoryPlan mp = gpu::plan_memory(devs, host64, fp, req);
-        assert_plan_conservation(mp, devs, fp);
+        assert_plan_conservation(mp, devs, fp, 18 * k_gib);
         const std::size_t hw = 22 * k_gib;
         const std::size_t exp_floor = 512 * k_mib;
         SEPPIA_TEST_EQ(mp.cards[0].vram_floor_bytes, exp_floor);

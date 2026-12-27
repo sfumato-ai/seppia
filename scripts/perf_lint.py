@@ -66,8 +66,25 @@ RAW_SM_DISPATCH_ALLOWED_FILES = {
 }
 RAW_HOST_PIN_ALLOWED_FILES = {"src/core/memory.cpp"}
 RAW_MEMCPY_BATCH_ALLOWED_FILES = {"src/core/dma_batch.cpp"}
-RAW_MEM_GET_INFO_ALLOWED_FILES = {"src/gpu/device.cpp"}
-RAW_MEM_GET_INFO_ALLOWED_PREFIXES = ("src/core/",)
+RAW_MEM_GET_INFO_ALLOWED_FILES = {"src/core/capacity.cpp"}
+RAW_VRAM_INFO_ALLOWED_FILES = {
+    "src/core/capacity.cpp",
+    "src/core/capacity.h",
+    "src/core/heap.cpp",
+    "src/gpu/device.cpp",
+    "src/gpu/vram.cpp",
+    "src/cli/doctor.cpp",
+}
+RAW_VRAM_INFO_SIZING_RE = re.compile(r"\b(?:try_)?device_vram_info\s*\(")
+PROBE_LIVE_OS_QUERY_RE = re.compile(
+    r"\bos::(?:host_mem_info|ram_available_bytes|ram_total_bytes|host_capacity)\s*\("
+)
+CGROUP_ACTIVE_FILE_RE = re.compile(r"\b(?:total_)?active_file\b")
+FAIL_OPEN_RAM_HEADROOM_RE = re.compile(r"\bif\s*\(\s*mem\.total_bytes\s*==\s*0\s*\)\s*return\s+true\s*;")
+RAW_OS_RAM_PAIR_DIRS = ("src/core/", "src/gpu/", "src/tier/", "src/nn/", "src/models/", "src/engine/")
+CONSERVATION_SLACK_RE = re.compile(
+    r"\+\s*(?:\(\s*(?:std::size_t\s*\{\s*64\s*\}|64(?:ULL|UL|u|U)?)\s*<<\s*30\s*\)|64\s*\*\s*k_gib)"
+)
 RAW_DEVICE_VRAM_INFO_DIRS = ("src/models/", "src/nn/", "src/tier/", "src/engine/", "src/lora/", "src/edit/")
 MODELS_HOST_STEMS = frozenset({"probe", "prompt", "names", "arch", "registry", "host_table", "suffix", "config"})
 PERF_LOG_ALLOWED_FILES = {"src/core/perf.cpp"}
@@ -2590,19 +2607,60 @@ def scan_file(
                     "cudaMemcpyBatchAsync() bypasses cuda::DmaBatch WDDM host-alias resolution",
                 )
             )
-        if (
-            rel not in RAW_MEM_GET_INFO_ALLOWED_FILES
-            and not rel.startswith(RAW_MEM_GET_INFO_ALLOWED_PREFIXES)
-            and (m := RAW_MEM_GET_INFO_RE.search(code))
-        ):
+        if rel not in RAW_MEM_GET_INFO_ALLOWED_FILES and (m := RAW_MEM_GET_INFO_RE.search(code)):
             out.append(
                 Finding(
                     rel,
                     ln,
                     "raw-mem-get-info",
-                    f"{m.group(1)}() bypasses core::capacity / Ledger / gpu::device VRAM observation",
+                    f"{m.group(1)}() outside src/core/capacity.cpp; route through core::capacity",
                 )
             )
+        if (
+            rel.startswith("src/")
+            and rel not in RAW_VRAM_INFO_ALLOWED_FILES
+            and (m := RAW_VRAM_INFO_SIZING_RE.search(code))
+        ):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "raw-vram-info-sizing",
+                    f"{m.group(0).strip()}) bypasses Ledger/vram_floor; use cuda::available_vram_above_floor() or cuda::telemetry_vram_info()",
+                )
+            )
+        if (
+            rel.startswith("src/models/")
+            and rel.endswith("/probe.cpp")
+            and (m := PROBE_LIVE_OS_QUERY_RE.search(code))
+        ):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "probe-live-os-query",
+                    f"{m.group(0).strip()}) inside model probe.cpp; consume deterministic FootprintProbeInput",
+                )
+            )
+        if rel == "src/core/os/mem.cpp":
+            if CGROUP_ACTIVE_FILE_RE.search(no_comment):
+                out.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "cgroup-active-file-reclaim",
+                        "active_file must not be counted as reclaimable in cgroup memory accounting",
+                    )
+                )
+            if FAIL_OPEN_RAM_HEADROOM_RE.search(code):
+                out.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "fail-open-ram-headroom",
+                        "has_ram_headroom must fail closed (return false) when total_bytes == 0",
+                    )
+                )
         if rel.startswith(RAW_DEVICE_VRAM_INFO_DIRS) and (m := RAW_DEVICE_VRAM_INFO_RE.search(code)):
             out.append(
                 Finding(
@@ -2797,6 +2855,20 @@ def scan_file(
                             "throwing cuda::DeviceGuard inside noexcept teardown; use cuda::NothrowDeviceGuard",
                         )
                     )
+    if rel.startswith(RAW_OS_RAM_PAIR_DIRS) and rel != "src/core/os/mem.cpp":
+        has_total = re.search(r"\bos::ram_total_bytes\s*\(", masked)
+        has_avail = re.search(r"\bos::ram_available_bytes\s*\(", masked)
+        if has_total and has_avail:
+            ln = masked.count("\n", 0, has_avail.start()) + 1
+            if not is_allowed(lines, ln - 1):
+                out.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "raw-os-ram-pair",
+                        "both os::ram_total_bytes() and os::ram_available_bytes() called in same TU; use single atomic os::host_mem_info()",
+                    )
+                )
     out.extend(find_static_gpu_buffers(rel, masked, lines))
     out.extend(find_model_fastpath_hazards(rel, comment_free, masked, lines))
     out.extend(find_dispatch_monotonicity_hazards(rel, masked, lines, device_ranges=dev_spans))
@@ -3111,7 +3183,20 @@ def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> 
             rel = path.relative_to(root).as_posix()
             text = path.read_text(encoding="utf-8", errors="replace")
             _, mk = strip_comments_and_mask(text)
-            findings.extend(find_silent_skip_test_loops(rel, mk, text.splitlines()))
+            raw_test_lines = text.splitlines()
+            findings.extend(find_silent_skip_test_loops(rel, mk, raw_test_lines))
+            if rel.startswith("tests/cpu/gpu/"):
+                for m_slack in CONSERVATION_SLACK_RE.finditer(mk):
+                    ln = mk.count("\n", 0, m_slack.start()) + 1
+                    if not is_allowed(raw_test_lines, ln - 1):
+                        findings.append(
+                            Finding(
+                                rel,
+                                ln,
+                                "conservation-slack-ban",
+                                "artificial +64 GiB conservation slack in GPU memory planner test; assert exact headroom bound",
+                            )
+                        )
     check_stale = check_stale_allowlists if check_stale_allowlists is not None else (root.resolve() == ROOT)
     if check_stale:
         scanned_rels = {rel for _, rel in files}
