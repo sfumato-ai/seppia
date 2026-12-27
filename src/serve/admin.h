@@ -102,7 +102,9 @@ struct AdminDeps {
     std::function<bool(uint64_t epoch, double timeout_s)> wait_drain;
     std::function<int()> in_flight_count;
     std::function<void(int)> set_max_connections;
-    std::function<void()> on_cache_flush;
+    std::function<RouterResult(std::string_view model, tier::TierMask mask, CancelToken cancel,
+                               std::optional<double> timeout_s)>
+        clear_caches;
     std::function<std::string(std::string_view job_id)> protocol_for_job;
     std::function<std::vector<JobSnapshot>()> extra_in_flight_requests;
     std::function<bool(std::string_view id, CancelReason reason)> cancel_extra_request;
@@ -154,6 +156,10 @@ class Admin {
                       std::vector<std::pair<std::string, std::string>> hdrs,
                       RejectReason reason = RejectReason::bad_request,
                       const std::optional<std::string>& param = std::nullopt);
+    HttpResponse fail_router(const RouterResult& r, std::string_view fallback_msg,
+                             std::vector<std::pair<std::string, std::string>> hdrs,
+                             int code_override = 0,
+                             std::optional<RejectReason> reason_override = std::nullopt);
 
     AdminDeps deps_;
     mutable std::mutex limits_mu_;

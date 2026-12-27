@@ -34,6 +34,8 @@ class Server {
     Metrics& metrics() noexcept;
     StatsHistory& stats_history() noexcept;
     RateLimiter& rate_limiter() noexcept;
+    const Zdr& zdr() const noexcept;
+    const Caches& caches() const noexcept;
     const std::string& model_id() const noexcept;
     int max_model_len() const noexcept;
 

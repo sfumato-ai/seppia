@@ -161,6 +161,7 @@ void test_probes_auth_admin_split_and_drain() {
 
     httplib::Client pub("127.0.0.1", server.port());
     httplib::Client adm("127.0.0.1", server.admin_port());
+    pub.set_keep_alive(true);
     pub.set_read_timeout(5, 0);
     adm.set_read_timeout(5, 0);
     const httplib::Headers auth_bearer{{"Authorization", "Bearer top-secret-key"}};

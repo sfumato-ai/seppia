@@ -1,10 +1,11 @@
 #include "serve/trace.h"
 
+#include "core/os.h"
 #include "core/parse.h"
 
 #include <algorithm>
 #include <cstddef>
-#include <random>
+#include <cstring>
 #include <span>
 
 namespace seppia::serve {
@@ -32,19 +33,9 @@ bool all_zero(std::span<const uint8_t> bytes) noexcept {
 }
 
 void fill_nonzero_random(std::span<uint8_t> out) {
-    thread_local std::mt19937_64 rng{[] {
-        std::random_device rd;
-        std::seed_seq seq{rd(), rd(), rd(), rd()};
-        return std::mt19937_64(seq);
-    }()};
+    const std::span<std::byte> raw(reinterpret_cast<std::byte*>(out.data()), out.size());
     do {
-        for (std::size_t i = 0; i < out.size(); i += 8) {
-            const uint64_t v = rng();
-            const std::size_t take = std::min<std::size_t>(8, out.size() - i);
-            for (std::size_t b = 0; b < take; ++b) {
-                out[i + b] = static_cast<uint8_t>((v >> (b * 8)) & 0xFFu);
-            }
-        }
+        os::random_bytes(raw);
     } while (all_zero(out));
 }
 

@@ -214,8 +214,14 @@ struct Server::Impl {
     std::unique_ptr<AsyncServer> admin_server;
     std::string bound_public_host;
     std::mutex stop_mu;
+    std::condition_variable stop_cv;
+    std::atomic<bool> cancel_grace_wait{false};
+    bool shutdown_in_progress = false;
+    bool shutdown_done = false;
     bool started = false;
-    log::EntrySinkId log_sink_id = 0;
+    std::atomic<log::EntrySinkId> log_sink_id{0};
+    std::mutex admin_cancel_mu;
+    std::vector<std::weak_ptr<std::atomic<uint8_t>>> admin_cancels;
 
     Impl(ModelRouter& router_in, ServerOptions options)
         : router(router_in),
@@ -257,7 +263,10 @@ struct Server::Impl {
         adeps.set_max_connections = [this](int n) {
             if (public_server) public_server->set_max_connections(n);
         };
-        adeps.on_cache_flush = [this] { chat.clear_image_cache(); };
+        adeps.clear_caches = [this](std::string_view model, tier::TierMask mask, CancelToken cancel,
+                                    std::optional<double> timeout_s) {
+            return chat.caches().clear_all(model, mask, cancel, timeout_s);
+        };
         adeps.protocol_for_job = [this](std::string_view id) { return chat.protocol_for_job(id); };
         adeps.extra_in_flight_requests = [this] { return chat.pending_in_flight_requests(); };
         adeps.cancel_extra_request = [this](std::string_view id, CancelReason r) {
@@ -296,6 +305,31 @@ struct Server::Impl {
     }
 
     ~Impl() noexcept { shutdown_drain(0.0); }
+
+    void register_admin_cancel(const std::shared_ptr<std::atomic<uint8_t>>& token) {
+        std::lock_guard lk(admin_cancel_mu);
+        admin_cancels.erase(
+            std::remove_if(admin_cancels.begin(), admin_cancels.end(),
+                           [](const auto& w) { return w.expired(); }),
+            admin_cancels.end());
+        admin_cancels.push_back(token);
+    }
+
+    void cancel_all_admin_ops(CancelReason reason) noexcept {
+        std::vector<std::shared_ptr<std::atomic<uint8_t>>> live;
+        {
+            std::lock_guard lk(admin_cancel_mu);
+            for (const auto& w : admin_cancels) {
+                if (auto p = w.lock()) live.push_back(std::move(p));
+            }
+            admin_cancels.clear();
+        }
+        for (const auto& p : live) {
+            uint8_t expected = 0;
+            p->compare_exchange_strong(expected, static_cast<uint8_t>(reason),
+                                       std::memory_order_acq_rel, std::memory_order_acquire);
+        }
+    }
 
     void notify_drain_waiters() noexcept {
         std::lock_guard lk(drain_mu);
@@ -346,18 +380,31 @@ struct Server::Impl {
         return route_is_fast(*matched.route, req.method, is_admin_listener);
     }
 
-    std::vector<std::pair<std::string, std::string>> base_headers(
-        const std::string& req_id, const TraceContext& trace, bool is_admin_listener) const {
-        std::vector<std::pair<std::string, std::string>> hdrs;
-        hdrs.emplace_back("X-Request-Id", req_id);
-        hdrs.emplace_back("traceparent", format_traceparent(trace));
+    void append_listener_headers(std::vector<std::pair<std::string, std::string>>& hdrs,
+                                 bool is_admin_listener) const {
         if (is_admin_listener) {
             hdrs.emplace_back("X-Frame-Options", "DENY");
             hdrs.emplace_back("Content-Security-Policy", "frame-ancestors 'none'");
         } else if (!cors_origin.empty()) {
             hdrs.emplace_back("Access-Control-Allow-Origin", cors_origin);
         }
+    }
+
+    std::vector<std::pair<std::string, std::string>> base_headers(
+        const std::string& req_id, const TraceContext& trace, bool is_admin_listener) const {
+        std::vector<std::pair<std::string, std::string>> hdrs;
+        hdrs.emplace_back("X-Request-Id", req_id);
+        hdrs.emplace_back("traceparent", format_traceparent(trace));
+        append_listener_headers(hdrs, is_admin_listener);
         return hdrs;
+    }
+
+    HttpResponse make_not_found(const HttpRequest& req, bool is_admin_listener,
+                                std::vector<std::pair<std::string, std::string>> hdrs = {}) {
+        metrics.record_rejection(404, RejectReason::not_found);
+        if (hdrs.empty() && is_admin_listener) append_listener_headers(hdrs, true);
+        return make_json_response(404, error_body(404, "no route for " + req.method + " " + req.path),
+                                  std::move(hdrs));
     }
 
     bool prepare_request(const HttpRequest& req, const RouteSpec* matched_route,
@@ -372,55 +419,45 @@ struct Server::Impl {
         if (invalid_crlf) {
             metrics.record_rejection(400, RejectReason::bad_request);
             hdrs.clear();
-            if (is_admin_listener) {
-                hdrs.emplace_back("X-Frame-Options", "DENY");
-                hdrs.emplace_back("Content-Security-Policy", "frame-ancestors 'none'");
-            } else if (!cors_origin.empty()) {
-                hdrs.emplace_back("Access-Control-Allow-Origin", cors_origin);
-            }
+            append_listener_headers(hdrs, is_admin_listener);
             reject_out = make_json_response(
                 400, protocol_error_body(proto, 400, "invalid X-Request-Id header", "X-Request-Id"),
                 hdrs);
             return false;
         }
         hdrs = base_headers(req_id, trace, is_admin_listener);
+        auto reject_with = [&](int code, RejectReason reason, std::string_view msg,
+                               bool auth_hdr = false) {
+            metrics.record_rejection(code, reason);
+            if (auth_hdr) hdrs.emplace_back("WWW-Authenticate", "Bearer");
+            const Json err_json = is_admin_listener ? error_body(code, msg)
+                                                    : protocol_error_body(proto, code, msg);
+            reject_out = make_json_response(code, err_json, hdrs);
+            return false;
+        };
 
         if (is_admin_listener) {
             if (req.method == "OPTIONS") {
-                metrics.record_rejection(403, RejectReason::forbidden);
-                reject_out = make_json_response(403, error_body(403, "admin CORS disabled"), hdrs);
-                return false;
+                return reject_with(403, RejectReason::forbidden, "admin CORS disabled");
             }
             if (is_loopback_host(admin_host) && !is_loopback_host_header(req.header("Host"))) {
-                metrics.record_rejection(403, RejectReason::forbidden);
-                reject_out = make_json_response(
-                    403, error_body(403, "invalid Host header for loopback admin"), hdrs);
-                return false;
+                return reject_with(403, RejectReason::forbidden,
+                                   "invalid Host header for loopback admin");
             }
             if (!is_same_origin_or_absent(req.header("Origin"), req.header("Host"))) {
-                metrics.record_rejection(403, RejectReason::forbidden);
-                reject_out = make_json_response(403, error_body(403, "cross-origin request blocked"),
-                                                hdrs);
-                return false;
+                return reject_with(403, RejectReason::forbidden, "cross-origin request blocked");
             }
             if (has_forbidden_query_key(req.query)) {
-                metrics.record_rejection(401, RejectReason::unauthorized);
-                hdrs.emplace_back("WWW-Authenticate", "Bearer");
-                reject_out = make_json_response(
-                    401, error_body(401, "API keys in query string are forbidden"), hdrs);
-                return false;
+                return reject_with(401, RejectReason::unauthorized,
+                                   "API keys in query string are forbidden", true);
             }
             presented_key_out = std::string(presented_admin_key(
                 req.header("X-Admin-Key"), req.header("X-API-Key"), req.header("Authorization")));
             const bool needs_key = matched_route != nullptr && route_needs_key(*matched_route);
             if (!admin_api_key.empty() && needs_key &&
                 !keys_match(presented_key_out, admin_api_key)) {
-                metrics.record_rejection(401, RejectReason::unauthorized);
-                hdrs.emplace_back("WWW-Authenticate", "Bearer");
-                reject_out =
-                    make_json_response(401, error_body(401, "missing or invalid admin API key"),
-                                       hdrs);
-                return false;
+                return reject_with(401, RejectReason::unauthorized,
+                                   "missing or invalid admin API key", true);
             }
             return true;
         }
@@ -430,19 +467,11 @@ struct Server::Impl {
         if (req.method == "OPTIONS") return true;
         const bool needs_key = matched_route != nullptr && route_needs_key(*matched_route);
         if (needs_key && has_forbidden_query_key(req.query)) {
-            metrics.record_rejection(401, RejectReason::unauthorized);
-            hdrs.emplace_back("WWW-Authenticate", "Bearer");
-            reject_out = make_json_response(
-                401, protocol_error_body(proto, 401, "API keys in query string are forbidden"),
-                hdrs);
-            return false;
+            return reject_with(401, RejectReason::unauthorized,
+                               "API keys in query string are forbidden", true);
         }
         if (!api_key.empty() && needs_key && !keys_match(presented_key_out, api_key)) {
-            metrics.record_rejection(401, RejectReason::unauthorized);
-            hdrs.emplace_back("WWW-Authenticate", "Bearer");
-            reject_out = make_json_response(
-                401, protocol_error_body(proto, 401, "missing or invalid API key"), hdrs);
-            return false;
+            return reject_with(401, RejectReason::unauthorized, "missing or invalid API key", true);
         }
         return true;
     }
@@ -500,14 +529,7 @@ struct Server::Impl {
         };
         const RouteMatch matched = match_route(req.path, has_admin_listener, is_admin_listener);
         if (req.method != "OPTIONS" && !matched.route) {
-            metrics.record_rejection(404, RejectReason::not_found);
-            std::vector<std::pair<std::string, std::string>> h;
-            if (is_admin_listener) {
-                h.emplace_back("X-Frame-Options", "DENY");
-                h.emplace_back("Content-Security-Policy", "frame-ancestors 'none'");
-            }
-            return finalize_fast(make_json_response(
-                404, error_body(404, "no route for " + req.method + " " + req.path), std::move(h)));
+            return finalize_fast(make_not_found(req, is_admin_listener));
         }
         std::string req_id;
         std::string presented;
@@ -595,7 +617,7 @@ struct Server::Impl {
                     200, stats_history->history_json(&metrics), std::move(hdrs)));
             case RouteId::logs: {
                 Json arr = Json::array();
-                if (!(zdr && matched.route->zdr_redacts_body)) {
+                if (!(chat.is_zdr() && matched.route->zdr_redacts_body)) {
                     for (const log::Entry& e : log::recent(200)) {
                         arr.push_back(Json{
                             {"seq", e.seq},
@@ -635,22 +657,13 @@ struct Server::Impl {
             case RouteId::admin_lora_unload:
                 break;
         }
-        metrics.record_rejection(404, RejectReason::not_found);
-        return finalize_fast(make_json_response(
-            404, error_body(404, "no route for " + req.method + " " + req.path), std::move(hdrs)));
+        return finalize_fast(make_not_found(req, is_admin_listener, std::move(hdrs)));
     }
 
     void handle_async(HttpRequest req, AsyncResponseHandle handle, bool is_admin_listener) {
         const RouteMatch matched = match_route(req.path, has_admin_listener, is_admin_listener);
         if (!matched.route) {
-            metrics.record_rejection(404, RejectReason::not_found);
-            std::vector<std::pair<std::string, std::string>> h;
-            if (is_admin_listener) {
-                h.emplace_back("X-Frame-Options", "DENY");
-                h.emplace_back("Content-Security-Policy", "frame-ancestors 'none'");
-            }
-            handle.send(make_json_response(
-                404, error_body(404, "no route for " + req.method + " " + req.path), std::move(h)));
+            handle.send(make_not_found(req, is_admin_listener));
             return;
         }
         const RouteSpec& route = *matched.route;
@@ -676,6 +689,7 @@ struct Server::Impl {
                 return;
             }
             auto cancel_reason = std::make_shared<std::atomic<uint8_t>>(0);
+            register_admin_cancel(cancel_reason);
             handle.set_disconnect_callback([cancel_reason] {
                 uint8_t expected = 0;
                 cancel_reason->compare_exchange_strong(
@@ -717,62 +731,27 @@ struct Server::Impl {
             }
         }
 
-        switch (route.id) {
-            case RouteId::chat_completions:
-            case RouteId::completions:
-            case RouteId::responses:
-            case RouteId::messages:
-                chat.handle_protocol(std::move(req), std::move(handle), route.protocol,
-                                     std::move(req_id), trace, std::move(hdrs), presented);
-                return;
-            case RouteId::messages_count_tokens:
-                chat.handle_count_tokens(std::move(req), std::move(handle), std::move(hdrs),
-                                         presented);
-                return;
-            case RouteId::livez:
-            case RouteId::ready:
-            case RouteId::readyz:
-            case RouteId::health:
-            case RouteId::openapi:
-            case RouteId::web_ui_root:
-            case RouteId::web_ui_index:
-            case RouteId::hud:
-            case RouteId::admin_ui:
-            case RouteId::models_list_v1:
-            case RouteId::models_list_legacy:
-            case RouteId::model_card_v1:
-            case RouteId::model_card_legacy:
-            case RouteId::stats:
-            case RouteId::stats_history:
-            case RouteId::logs:
-            case RouteId::metrics:
-            case RouteId::admin_events:
-            case RouteId::admin_requests:
-            case RouteId::admin_request_cancel:
-            case RouteId::admin_drain:
-            case RouteId::admin_resume:
-            case RouteId::admin_cache_flush:
-            case RouteId::admin_cache_park:
-            case RouteId::admin_models_load:
-            case RouteId::admin_models_unload:
-            case RouteId::admin_models_sleep:
-            case RouteId::admin_models_wake:
-            case RouteId::admin_lora_load:
-            case RouteId::admin_lora_unload:
-            case RouteId::admin_limits:
-                break;
+        if (route.id == RouteId::messages_count_tokens) {
+            chat.handle_count_tokens(std::move(req), std::move(handle), std::move(hdrs), presented);
+            return;
         }
-        metrics.record_rejection(404, RejectReason::not_found);
-        handle.send(make_json_response(404, error_body(404, "no route for " + req.method + " " + req.path),
-                                       std::move(hdrs)));
+        if (route.id == RouteId::chat_completions || route.id == RouteId::completions ||
+            route.id == RouteId::responses || route.id == RouteId::messages) {
+            chat.handle_protocol(std::move(req), std::move(handle), route.protocol,
+                                 std::move(req_id), trace, std::move(hdrs), presented);
+            return;
+        }
+        handle.send(make_not_found(req, is_admin_listener, std::move(hdrs)));
     }
 
     void start_background_telemetry_locked() {
-        if (!zdr && log_sink_id == 0) {
+        if (!chat.is_zdr() && log_sink_id.load(std::memory_order_acquire) == 0) {
             std::weak_ptr<StatsHistory> weak = stats_history;
-            log_sink_id = log::add_entry_sink([weak](const log::Entry& e) {
-                if (auto sh = weak.lock()) sh->record_log(e);
-            });
+            log_sink_id.store(
+                log::add_entry_sink([weak](const log::Entry& e) {
+                    if (auto sh = weak.lock()) sh->record_log(e);
+                }),
+                std::memory_order_release);
         }
         if (stats_history->capacity() > 0) {
             stats_history->start_sampler([this] { return collect_history_sample(router); },
@@ -782,7 +761,10 @@ struct Server::Impl {
 
     bool start_servers() {
         std::lock_guard lk(stop_mu);
-        if (phase.load(std::memory_order_acquire) == ServerPhase::stopped) return false;
+        if (shutdown_in_progress || shutdown_done ||
+            phase.load(std::memory_order_acquire) == ServerPhase::stopped) {
+            return false;
+        }
         if (started) return true;
         start_background_telemetry_locked();
         try {
@@ -792,7 +774,7 @@ struct Server::Impl {
             if (public_server) public_server->stop();
             if (admin_server) admin_server->stop();
             stats_history->stop_sampler();
-            log::remove_entry_sink(std::exchange(log_sink_id, 0));
+            log::remove_entry_sink(log_sink_id.exchange(0, std::memory_order_acq_rel));
             stats_history->close_all_sse();
             throw;
         }
@@ -817,8 +799,20 @@ struct Server::Impl {
     }
 
     void shutdown_drain(double timeout_s) noexcept {
-        std::lock_guard lk(stop_mu);
-        if (phase.load(std::memory_order_acquire) == ServerPhase::stopped) return;
+        {
+            std::unique_lock lk(stop_mu);
+            if (shutdown_done) return;
+            if (shutdown_in_progress) {
+                if (timeout_s <= 0.0 || !std::isfinite(timeout_s)) {
+                    cancel_grace_wait.store(true, std::memory_order_release);
+                    chat.wake_drain_waiters();
+                }
+                stop_cv.wait(lk, [&] { return !shutdown_in_progress; });
+                return;
+            }
+            shutdown_in_progress = true;
+        }
+
         {
             std::lock_guard dlk(drain_mu);
             phase.store(ServerPhase::draining, std::memory_order_release);
@@ -827,21 +821,43 @@ struct Server::Impl {
             drain_cv.notify_all();
         }
         router.begin_drain();
-        if (timeout_s > 0.0 && std::isfinite(timeout_s)) chat.wait_drained(timeout_s);
+
+        if (public_server) public_server->stop_accept();
+        if (admin_server) admin_server->stop_accept();
+
+        if (timeout_s > 0.0 && std::isfinite(timeout_s)) {
+            chat.wait_drained(timeout_s, &cancel_grace_wait);
+        }
+        cancel_all_admin_ops(CancelReason::shutdown);
+        chat.cancel_all_pending(CancelReason::shutdown);
+        router.cancel_all_requests(CancelReason::shutdown);
+
         stats_history->stop_sampler();
-        log::remove_entry_sink(std::exchange(log_sink_id, 0));
+        log::remove_entry_sink(log_sink_id.exchange(0, std::memory_order_acq_rel));
         stats_history->close_all_sse();
+
+        if (public_server) public_server->stop_parse_pool();
+        if (admin_server) admin_server->stop_parse_pool();
+        chat.stop_pools();
+
+        if (public_server) public_server->stop_reactors();
+        if (admin_server) admin_server->stop_reactors();
+
+        chat.close();
+        router.close();
+
         {
             std::lock_guard dlk(drain_mu);
             phase.store(ServerPhase::stopped, std::memory_order_release);
             ++drain_epoch;
             drain_cv.notify_all();
         }
-        // Strict unwind order: public_server + chat (release leases) BEFORE router.close() BEFORE admin_server.
-        if (public_server) public_server->stop();
-        chat.close();
-        router.close();
-        if (admin_server) admin_server->stop();
+        {
+            std::lock_guard lk(stop_mu);
+            shutdown_in_progress = false;
+            shutdown_done = true;
+        }
+        stop_cv.notify_all();
     }
 };
 
@@ -894,6 +910,10 @@ Metrics& Server::metrics() noexcept { return impl_->metrics; }
 StatsHistory& Server::stats_history() noexcept { return *impl_->stats_history; }
 
 RateLimiter& Server::rate_limiter() noexcept { return impl_->rate_limiter; }
+
+const Zdr& Server::zdr() const noexcept { return impl_->chat.zdr(); }
+
+const Caches& Server::caches() const noexcept { return impl_->chat.caches(); }
 
 const std::string& Server::model_id() const noexcept { return impl_->chat.model_id(); }
 

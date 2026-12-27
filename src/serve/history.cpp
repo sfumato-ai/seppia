@@ -471,7 +471,8 @@ void StatsHistory::record_sample(HistorySample sample) {
 
 void StatsHistory::record_request(RequestRecord record) {
     if (record.ts_utc.empty()) record.ts_utc = os::utc_time_iso8601_ms();
-    const std::string payload = zdr_ ? std::string{} : dump(request_to_json(record));
+    const bool suppress = zdr_ || log::is_zdr();
+    const std::string payload = suppress ? std::string{} : dump(request_to_json(record));
     {
         std::lock_guard lk(history_mu_);
         if (record.reused_tokens > 0) {
@@ -479,16 +480,16 @@ void StatsHistory::record_request(RequestRecord record) {
         } else {
             cold_minmax_.observe(record);
         }
-        if (!zdr_) {
+        if (!suppress) {
             while (recent_requests_.size() >= k_recent_requests_cap) recent_requests_.pop_front();
             recent_requests_.push_back(std::move(record));
         }
     }
-    if (!zdr_) broadcast_sse("request", payload);
+    if (!suppress) broadcast_sse("request", payload);
 }
 
 void StatsHistory::record_log(const log::Entry& entry) {
-    if (zdr_) return;
+    if (zdr_ || log::is_zdr()) return;
     const std::string payload = dump(log_entry_to_json(entry));
     broadcast_sse("log", payload);
 }
@@ -592,6 +593,11 @@ bool StatsHistory::attach_sse(AsyncResponseHandle handle,
 std::size_t StatsHistory::sse_subscriber_count() const {
     std::lock_guard lk(broker_->mu);
     return broker_->subscribers.size();
+}
+
+std::size_t StatsHistory::recent_request_count() const noexcept {
+    std::lock_guard lk(history_mu_);
+    return recent_requests_.size();
 }
 
 void StatsHistory::close_all_sse() noexcept {

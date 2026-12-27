@@ -90,48 +90,37 @@ ChatRequest parse_completions_request(const Json& body, const text::ChatFormat& 
         if (prompt_ids.empty()) throw BadRequest("'prompt' encoded to zero tokens", "prompt");
     };
 
+    auto append_token_array = [&](const Json& arr) {
+        if (arr.empty()) throw BadRequest("'prompt' token array must not be empty", "prompt");
+        prompt_ids.reserve(arr.size());
+        for (const Json& e : arr) {
+            if (e.is_boolean() || (!e.is_number_integer() && !e.is_number_unsigned())) {
+                throw BadRequest("'prompt' token array must contain integers", "prompt");
+            }
+            const int64_t tid = e.is_number_unsigned() ? static_cast<int64_t>(e.get<uint64_t>())
+                                                       : e.get<int64_t>();
+            if (tid < 0 || tid >= vocab_size) {
+                throw BadRequest("token id in 'prompt' is out of range [0, " +
+                                     std::to_string(vocab_size) + ")",
+                                 "prompt");
+            }
+            prompt_ids.push_back(static_cast<int32_t>(tid));
+        }
+    };
+
     if (prompt_val->is_string()) {
         encode_str(prompt_val->get_ref<const std::string&>());
     } else if (prompt_val->is_array()) {
-        if (prompt_val->empty()) {
-            throw BadRequest("'prompt' array must not be empty", "prompt");
-        }
+        if (prompt_val->empty()) throw BadRequest("'prompt' array must not be empty", "prompt");
         const bool all_ints = std::all_of(prompt_val->begin(), prompt_val->end(), [](const Json& e) {
-            return e.is_number_integer() || e.is_number_unsigned();
+            return !e.is_boolean() && (e.is_number_integer() || e.is_number_unsigned());
         });
         if (all_ints) {
-            prompt_ids.reserve(prompt_val->size());
-            for (const Json& e : *prompt_val) {
-                const int64_t tid = e.is_number_unsigned()
-                                        ? static_cast<int64_t>(e.get<uint64_t>())
-                                        : e.get<int64_t>();
-                if (tid < 0 || tid >= vocab_size) {
-                    throw BadRequest("token id in 'prompt' is out of range [0, " +
-                                         std::to_string(vocab_size) + ")",
-                                     "prompt");
-                }
-                prompt_ids.push_back(static_cast<int32_t>(tid));
-            }
+            append_token_array(*prompt_val);
         } else if (prompt_val->size() == 1 && (*prompt_val)[0].is_string()) {
             encode_str((*prompt_val)[0].get_ref<const std::string&>());
         } else if (prompt_val->size() == 1 && (*prompt_val)[0].is_array()) {
-            const Json& inner = (*prompt_val)[0];
-            if (inner.empty()) throw BadRequest("'prompt' token array must not be empty", "prompt");
-            prompt_ids.reserve(inner.size());
-            for (const Json& e : inner) {
-                if (e.is_boolean() || (!e.is_number_integer() && !e.is_number_unsigned())) {
-                    throw BadRequest("'prompt' token array must contain integers", "prompt");
-                }
-                const int64_t tid = e.is_number_unsigned()
-                                        ? static_cast<int64_t>(e.get<uint64_t>())
-                                        : e.get<int64_t>();
-                if (tid < 0 || tid >= vocab_size) {
-                    throw BadRequest("token id in 'prompt' is out of range [0, " +
-                                         std::to_string(vocab_size) + ")",
-                                     "prompt");
-                }
-                prompt_ids.push_back(static_cast<int32_t>(tid));
-            }
+            append_token_array((*prompt_val)[0]);
         } else {
             throw BadRequest("only a single prompt string or token array is supported", "prompt");
         }

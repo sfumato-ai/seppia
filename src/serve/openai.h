@@ -92,6 +92,7 @@ struct ParseOptions {
     CancelToken cancel{};
     ImageCache* image_cache = nullptr;
     uint64_t tenant_ns = 0;
+    bool cache_prompt_allowed = true;
 };
 
 void validate_chat_body_cheap(const Json& body, bool structured_outputs);

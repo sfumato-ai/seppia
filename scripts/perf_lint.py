@@ -279,6 +279,13 @@ FATAL_CUDA_ERR_FN_RE = re.compile(r"\bbool\s+is_fatal_error\s*\([^)]*\)[^{;]*\{"
 STICKY_CUDA_ERR_RE = re.compile(r"(?:!=\s*cudaSuccess\b|\bcudaSuccess\s*!=)")
 LT_HEURISTIC_RE = re.compile(r"\bcublasLtMatmulAlgoGetHeuristic\s*\(")
 HOT_GETENV_RE = re.compile(r"\b(?:std::)?getenv\s*\(")
+SERVE_ENV_LEAK_RE = re.compile(
+    r"(?:\b(?:std::)?(?:getenv|secure_getenv|_wgetenv|_dupenv_s|_wdupenv_s)\s*\("
+    r"|\bGetEnvironment(?:Variable[AW]?|Strings[AW]?)\s*\("
+    r"|\b(?:_?_?environ)\b"
+    r"|\bos::(?:env_var|has_env|set_env|unset_env)\s*\("
+    r"|\b(?:seppia::)?env::[A-Za-z_]\w*\s*\()"
+)
 STATIC_DEV_MAILBOX_RE = re.compile(
     r"(?:\bstatic\s+(?:void|char|int|unsigned|float|double|std::(?:byte|u?int\d+_t)|__nv_bfloat16|__half)\s*\*\s*(?:d_|dev_)\w*"
     r"|\bstatic\s+__device__\s+(?!const\b|constexpr\b|__constant__\b|__forceinline__|__noinline__)"
@@ -2511,7 +2518,16 @@ def scan_file(
                 out.append(Finding(rel, ln, "hot-event-sync", "host event .sync()/.sync_noexcept() in hot-path file (use core/ semantic helpers)"))
             if rel not in LT_ALLOWED_FILES and LT_HEURISTIC_RE.search(code):
                 out.append(Finding(rel, ln, "uncached-lt-heuristic", "cublasLtMatmulAlgoGetHeuristic() outside src/kernels/blas/blas.cpp"))
-        if is_getenv_forbidden and HOT_GETENV_RE.search(code):
+        if rel.startswith("src/serve/") and SERVE_ENV_LEAK_RE.search(code):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "serve-env-leak",
+                    "M7_SERVE_ENV_LEAK: raw environment access in src/serve/ is forbidden (pass typed ServerOptions or use core/os/ helpers)",
+                )
+            )
+        elif is_getenv_forbidden and HOT_GETENV_RE.search(code):
             out.append(Finding(rel, ln, "hot-getenv", "getenv() outside src/cli/, src/engine/options.cpp, or src/core/os/"))
         if is_kernel and STATIC_DEV_MAILBOX_RE.search(code):
             out.append(Finding(rel, ln, "static-device-mailbox", "mutable __device__ global mailbox (use caller Arena workspace)"))

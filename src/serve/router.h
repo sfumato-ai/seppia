@@ -145,6 +145,34 @@ class ModelPin {
     std::shared_ptr<ModelHandle> handle_;
 };
 
+class SlotPin {
+  public:
+    SlotPin() noexcept = default;
+    SlotPin(std::shared_ptr<ModelSlot> slot, std::shared_ptr<ModelHandle> handle,
+            std::shared_ptr<Scheduler> scheduler) noexcept;
+    ~SlotPin() noexcept;
+
+    SlotPin(const SlotPin&) = delete;
+    SlotPin& operator=(const SlotPin&) = delete;
+    SlotPin(SlotPin&& other) noexcept;
+    SlotPin& operator=(SlotPin&& other) noexcept;
+
+    explicit operator bool() const noexcept { return handle_ != nullptr; }
+    const std::shared_ptr<ModelHandle>& handle() const noexcept { return handle_; }
+    const std::shared_ptr<Scheduler>& scheduler() const noexcept { return scheduler_; }
+
+    void release() noexcept;
+
+  private:
+    friend class ModelRouter;
+    static SlotPin acquire_locked(const std::shared_ptr<ModelSlot>& slot, bool ready_only,
+                                  bool router_closing) noexcept;
+
+    std::shared_ptr<ModelSlot> slot_;
+    std::shared_ptr<ModelHandle> handle_;
+    std::shared_ptr<Scheduler> scheduler_;
+};
+
 struct AcquireResult {
     ModelPin lease;
     RouterResult status;
@@ -182,6 +210,7 @@ class ModelRouter {
 
     AcquireResult acquire(std::string_view id, CancelToken cancel = {});
     AcquireResult try_acquire_ready(std::string_view id);
+    SlotPin pin_slot(std::string_view id, bool ready_only = true) const noexcept;
     bool is_ready(std::string_view id) const noexcept;
     bool has_model(std::string_view id) const noexcept;
     std::size_t catalog_size() const noexcept;
@@ -212,6 +241,7 @@ class ModelRouter {
     std::vector<LoraAdapterSpec> configured_loras(std::string_view id) const;
 
     bool cancel_request(std::string_view id, CancelReason reason = CancelReason::admin_cancel);
+    void cancel_all_requests(CancelReason reason = CancelReason::shutdown) noexcept;
     std::vector<JobSnapshot> in_flight_requests() const;
 
     void set_max_queue(int max_queue) noexcept;
@@ -241,10 +271,27 @@ class ModelRouter {
         }
     };
 
-    struct PendingSwapGuard;
-    struct ScopedOpGuard;
+    struct PendingSwapScope;
+    struct OpScope;
 
     std::shared_ptr<ModelSlot> find_slot_locked(std::string_view id) const noexcept;
+    std::vector<SlotPin> pin_all_slots(bool ready_only) const;
+    bool try_reserve_ram_park_locked(std::size_t vram_bytes, std::size_t avail_bytes) noexcept;
+    void unreserve_ram_park_locked(std::size_t bytes) noexcept;
+    bool commit_parked_slot(const std::shared_ptr<ModelSlot>& slot,
+                            std::shared_ptr<ModelHandle>& handle, std::size_t vram_bytes,
+                            std::size_t reserved) noexcept;
+    void release_parked_bytes_locked(std::size_t bytes) noexcept;
+    void finish_unload_after_destroy(const std::shared_ptr<ModelSlot>& slot,
+                                     std::shared_ptr<ModelHandle>& handle,
+                                     std::size_t reserved_bytes = 0) noexcept;
+    RouterResult detach_drained_handle(const std::shared_ptr<ModelSlot>& slot, CancelToken cancel,
+                                       std::optional<double> timeout_s, bool abort_on_drain,
+                                       std::optional<ModelState> next_state,
+                                       std::shared_ptr<ModelHandle>& handle_out);
+    std::shared_ptr<ModelHandle> build_handle(const ModelSpec& spec, int64_t created,
+                                              std::unique_ptr<Engine> engine,
+                                              text::ChatFormat fmt) const;
     bool has_conflicting_pending_swap_locked(const ModelSlot& slot) const;
     int active_resident_count_locked() const noexcept;
     bool cards_busy_locked(const std::vector<int>& devices, std::string_view self_id) const;
@@ -258,8 +305,8 @@ class ModelRouter {
     void wake_all_slot_drains_locked() noexcept;
     void watchdog_loop();
     std::size_t current_mem_avail_bytes() const noexcept;
-    RouterResult for_each_ready_engine(std::string_view id,
-                                       const std::function<void(Engine&)>& fn,
+    RouterResult for_each_ready_handle(std::string_view id,
+                                       const std::function<void(ModelHandle&)>& fn,
                                        CancelToken cancel = {},
                                        std::optional<double> timeout_s = std::nullopt);
     RouterResult reload_with_loras_serialized(const std::shared_ptr<ModelSlot>& slot,

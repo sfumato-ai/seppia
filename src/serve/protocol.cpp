@@ -1,12 +1,9 @@
 #include "serve/protocol.h"
 
-#include "core/os.h"
 #include "core/json.h"
+#include "core/os.h"
 #include "serve/chat.h"
 
-#include <atomic>
-#include <cstdio>
-#include <random>
 #include <string>
 #include <utility>
 
@@ -375,146 +372,6 @@ std::unique_ptr<SseWriter> make_sse_writer(ApiProtocol protocol, SseSink& sink,
     }
     return std::make_unique<OpenAiSseWriter>(sink, job_id, created, model_id, input_tokens,
                                              include_usage, tok);
-}
-
-namespace {
-
-constexpr uint64_t k_sip_k0 = 0x7365707069613234ULL;
-constexpr uint64_t k_sip_k1 = 0x7072656669786873ULL;
-constexpr std::size_t k_prefix_hash_max_tokens = 256;
-
-uint64_t rotl64(uint64_t x, int b) noexcept { return (x << b) | (x >> (64 - b)); }
-
-void sip_round(uint64_t& v0, uint64_t& v1, uint64_t& v2, uint64_t& v3) noexcept {
-    v0 += v1; v1 = rotl64(v1, 13); v1 ^= v0; v0 = rotl64(v0, 32);
-    v2 += v3; v3 = rotl64(v3, 16); v3 ^= v2;
-    v0 += v3; v3 = rotl64(v3, 21); v3 ^= v0;
-    v2 += v1; v1 = rotl64(v1, 17); v1 ^= v2; v2 = rotl64(v2, 32);
-}
-
-uint64_t load_le64(const uint8_t* p) noexcept {
-    uint64_t v = 0;
-    for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(p[i]) << (i * 8);
-    return v;
-}
-
-}  // namespace
-
-uint64_t siphash24(uint64_t k0, uint64_t k1, std::span<const uint8_t> data) noexcept {
-    uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
-    uint64_t v1 = 0x646f72616e646f6dULL ^ k1;
-    uint64_t v2 = 0x6c7967656e657261ULL ^ k0;
-    uint64_t v3 = 0x7465646279746573ULL ^ k1;
-    const std::size_t nblocks = data.size() / 8;
-    for (std::size_t i = 0; i < nblocks; ++i) {
-        const uint64_t m = load_le64(data.data() + i * 8);
-        v3 ^= m;
-        sip_round(v0, v1, v2, v3);
-        sip_round(v0, v1, v2, v3);
-        v0 ^= m;
-    }
-    uint64_t b = static_cast<uint64_t>(data.size()) << 56;
-    const uint8_t* tail = data.data() + nblocks * 8;
-    const std::size_t rem = data.size() & 7;
-    for (std::size_t i = 0; i < rem; ++i) b |= static_cast<uint64_t>(tail[i]) << (i * 8);
-    v3 ^= b;
-    sip_round(v0, v1, v2, v3);
-    sip_round(v0, v1, v2, v3);
-    v0 ^= b;
-    v2 ^= 0xff;
-    for (int i = 0; i < 4; ++i) sip_round(v0, v1, v2, v3);
-    return v0 ^ v1 ^ v2 ^ v3;
-}
-
-struct ProcessSipKey {
-    uint64_t k0 = 0;
-    uint64_t k1 = 0;
-};
-
-const ProcessSipKey& tenant_sip_key() noexcept {
-    static const ProcessSipKey key = [] {
-        std::random_device rd;
-        auto next64 = [&]() -> uint64_t {
-            return (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
-        };
-        uint64_t k0 = next64();
-        uint64_t k1 = next64();
-        if (k0 == 0 && k1 == 0) {
-            k0 = k_sip_k0;
-            k1 = k_sip_k1;
-        }
-        return ProcessSipKey{k0, k1};
-    }();
-    return key;
-}
-
-tier::TenantKey derive_tenant_key(std::string_view cache_ns_header,
-                                  std::string_view presented_api_key,
-                                  tier::CacheIsolation isolation) noexcept {
-    if (isolation == tier::CacheIsolation::off) return tier::TenantKey{0, false};
-    const ProcessSipKey& pk = tenant_sip_key();
-    const std::string_view key = parse::trim_ascii(presented_api_key);
-    const std::string_view raw = parse::trim_ascii(cache_ns_header);
-    if (!raw.empty()) {
-        uint64_t k0 = pk.k0;
-        uint64_t k1 = pk.k1;
-        if (!key.empty()) {
-            const uint64_t key_tag = siphash24(
-                pk.k1, pk.k0,
-                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(key.data()), key.size()));
-            k0 ^= key_tag;
-            k1 ^= key_tag * 0x9E3779B97F4A7C15ULL;
-        }
-        const uint64_t h = siphash24(
-            k0, k1,
-            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(raw.data()), raw.size()));
-        return tier::TenantKey{h != 0 ? h : 1ULL, true};
-    }
-    if (isolation == tier::CacheIsolation::tenant) {
-        if (!key.empty()) {
-            const uint64_t h = siphash24(
-                pk.k1, pk.k0,
-                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(key.data()), key.size()));
-            return tier::TenantKey{h != 0 ? h : 1ULL, true};
-        }
-        return tier::TenantKey{0, false};
-    }
-    return tier::TenantKey{0, true};
-}
-
-std::string compute_prefix_hash_hex(std::string_view model_id, uint64_t tenant_ns,
-                                    std::span<const int32_t> prompt_ids, uint64_t model_hash,
-                                    uint64_t edit_hash) {
-    const std::size_t n = std::min(prompt_ids.size(), k_prefix_hash_max_tokens);
-    std::vector<uint8_t> buf;
-    buf.reserve(model_id.size() + 1 + 8 + 8 + 8 + n * 4);
-    buf.insert(buf.end(), reinterpret_cast<const uint8_t*>(model_id.data()),
-               reinterpret_cast<const uint8_t*>(model_id.data() + model_id.size()));
-    buf.push_back(0);
-    for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((tenant_ns >> (i * 8)) & 0xFF));
-    for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((model_hash >> (i * 8)) & 0xFF));
-    for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((edit_hash >> (i * 8)) & 0xFF));
-    for (std::size_t i = 0; i < n; ++i) {
-        const uint32_t tok = static_cast<uint32_t>(prompt_ids[i]);
-        for (int b = 0; b < 4; ++b) buf.push_back(static_cast<uint8_t>((tok >> (b * 8)) & 0xFF));
-    }
-    return os::hex_u64(siphash24(k_sip_k0, k_sip_k1, buf));
-}
-
-std::string resolve_request_id(std::string_view incoming, bool& invalid_crlf) {
-    invalid_crlf = false;
-    if (incoming.empty()) return random_request_id();
-    for (unsigned char c : incoming) {
-        if (c == '\r' || c == '\n') {
-            invalid_crlf = true;
-            return {};
-        }
-    }
-    if (incoming.size() > 128) return random_request_id();
-    for (unsigned char c : incoming) {
-        if (c < 0x21 || c > 0x7E) return random_request_id();
-    }
-    return std::string(incoming);
 }
 
 std::string normalize_default_effort(std::string_view raw) {

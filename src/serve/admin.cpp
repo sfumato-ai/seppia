@@ -236,6 +236,31 @@ Json limits_to_json(const RuntimeLimits& l) {
     };
 }
 
+RejectReason reject_reason_for_status(int code) noexcept {
+    switch (code) {
+        case 400: return RejectReason::bad_request;
+        case 403: return RejectReason::forbidden;
+        case 404: return RejectReason::unknown_model;
+        case 409: return RejectReason::conflict;
+        case 503: return RejectReason::draining;
+        default: return RejectReason::internal_error;
+    }
+}
+
+bool parse_admin_body_common(const HttpRequest& req, bool allow_empty, bool zdr, Json& body,
+                             std::string& model, std::optional<double>& timeout_s,
+                             std::string& err) {
+    if (!parse_json_object(req.body, allow_empty, zdr, body, err)) return false;
+    if (const Json* m = find_non_null(body, "model")) {
+        if (!m->is_string()) {
+            err = "'model' must be a string";
+            return false;
+        }
+        model = m->get<std::string>();
+    }
+    return parse_optional_timeout_s(body, timeout_s, err);
+}
+
 int map_router_status(RouterError err) noexcept {
     switch (err) {
         case RouterError::none: return 200;
@@ -495,6 +520,14 @@ HttpResponse Admin::fail(int status, std::string_view msg,
     return make_json_response(status, error_body(status, msg, param), std::move(hdrs));
 }
 
+HttpResponse Admin::fail_router(const RouterResult& r, std::string_view fallback_msg,
+                                std::vector<std::pair<std::string, std::string>> hdrs,
+                                int code_override, std::optional<RejectReason> reason_override) {
+    const int code = code_override > 0 ? code_override : map_router_status(r.error);
+    return fail(code, sanitize_admin_router_detail(r, deps_.zdr, fallback_msg), std::move(hdrs),
+                reason_override.value_or(reject_reason_for_status(code)));
+}
+
 HttpResponse Admin::handle(const HttpRequest& req,
                            std::vector<std::pair<std::string, std::string>> hdrs,
                            CancelToken cancel) {
@@ -580,25 +613,18 @@ HttpResponse Admin::handle(const HttpRequest& req,
 HttpResponse Admin::handle_drain(const HttpRequest& req,
                                  std::vector<std::pair<std::string, std::string>> hdrs) {
     Json body;
+    std::string unused_model;
+    std::optional<double> opt_timeout;
     std::string err;
-    if (!parse_json_object(req.body, true, deps_.zdr, body, err)) {
+    if (!parse_admin_body_common(req, true, deps_.zdr, body, unused_model, opt_timeout, err)) {
         return fail(400, err, std::move(hdrs));
     }
     bool wait = false;
-    double timeout_s = 30.0;
     if (const Json* w = find_non_null(body, "wait")) {
         if (!w->is_boolean()) return fail(400, "'wait' must be a boolean", std::move(hdrs));
         wait = w->get<bool>();
     }
-    if (const Json* t = find_non_null(body, "timeout_s")) {
-        if (!t->is_number() || t->is_boolean()) {
-            return fail(400, "'timeout_s' must be a number", std::move(hdrs));
-        }
-        timeout_s = t->get<double>();
-        if (!std::isfinite(timeout_s) || timeout_s < 0.0 || timeout_s > 300.0) {
-            return fail(400, "'timeout_s' must be in [0, 300]", std::move(hdrs));
-        }
-    }
+    const double timeout_s = opt_timeout.value_or(30.0);
     const uint64_t epoch = deps_.enter_drain ? deps_.enter_drain() : 0;
     bool timed_out = false;
     if (wait && deps_.wait_drain) timed_out = deps_.wait_drain(epoch, timeout_s);
@@ -627,42 +653,28 @@ HttpResponse Admin::handle_cache_flush(const HttpRequest& req,
                                        std::vector<std::pair<std::string, std::string>> hdrs,
                                        CancelToken cancel) {
     Json body;
-    std::string err;
-    if (!parse_json_object(req.body, true, deps_.zdr, body, err)) {
-        return fail(400, err, std::move(hdrs));
-    }
     std::string model;
-    if (const Json* m = find_non_null(body, "model")) {
-        if (!m->is_string()) return fail(400, "'model' must be a string", std::move(hdrs));
-        model = m->get<std::string>();
+    std::optional<double> timeout_s;
+    std::string err;
+    if (!parse_admin_body_common(req, true, deps_.zdr, body, model, timeout_s, err)) {
+        return fail(400, err, std::move(hdrs));
     }
     std::string tier_str = "all";
     if (const Json* t = find_non_null(body, "tier")) {
         if (!t->is_string()) return fail(400, "'tier' must be a string", std::move(hdrs));
         tier_str = parse::ascii_lower(parse::trim_ascii(t->get<std::string>()));
     }
-    std::optional<double> timeout_s;
-    if (!parse_optional_timeout_s(body, timeout_s, err)) return fail(400, err, std::move(hdrs));
     const auto mask = tier::parse_tier_mask(tier_str);
     if (!mask.has_value()) {
         return fail(400, "invalid tier (expected all, l1, l2, or l3)", std::move(hdrs),
                     RejectReason::bad_request, "tier");
     }
-    const RouterResult r = deps_.router->clear_caches(model, *mask, cancel, timeout_s);
-    if (!r.ok()) {
-        const int code = map_router_status(r.error);
-        const RejectReason rr = code == 404   ? RejectReason::unknown_model
-                                : code == 409 ? RejectReason::conflict
-                                              : RejectReason::internal_error;
-        return fail(code, sanitize_admin_router_detail(r, deps_.zdr, "cache flush failed"),
-                    std::move(hdrs), rr);
-    }
-    if (deps_.on_cache_flush) deps_.on_cache_flush();
+    const RouterResult r = deps_.clear_caches
+                               ? deps_.clear_caches(model, *mask, cancel, timeout_s)
+                               : deps_.router->clear_caches(model, *mask, cancel, timeout_s);
+    if (!r.ok()) return fail_router(r, "cache flush failed", std::move(hdrs));
     return make_json_response(
-        200,
-        Json{{"status", "ok"},
-             {"model", model.empty() ? "all" : model},
-             {"tier", tier_str}},
+        200, Json{{"status", "ok"}, {"model", model.empty() ? "all" : model}, {"tier", tier_str}},
         std::move(hdrs));
 }
 
@@ -670,32 +682,17 @@ HttpResponse Admin::handle_cache_park(const HttpRequest& req,
                                       std::vector<std::pair<std::string, std::string>> hdrs,
                                       CancelToken cancel) {
     Json body;
+    std::string model;
+    std::optional<double> timeout_s;
     std::string err;
-    if (!parse_json_object(req.body, true, deps_.zdr, body, err)) {
+    if (!parse_admin_body_common(req, true, deps_.zdr, body, model, timeout_s, err)) {
         return fail(400, err, std::move(hdrs));
     }
-    std::string model;
-    if (const Json* m = find_non_null(body, "model")) {
-        if (!m->is_string()) return fail(400, "'model' must be a string", std::move(hdrs));
-        model = m->get<std::string>();
-    }
-    std::optional<double> timeout_s;
-    if (!parse_optional_timeout_s(body, timeout_s, err)) return fail(400, err, std::move(hdrs));
     std::size_t parked = 0;
     const RouterResult r = deps_.router->force_park_caches(model, &parked, cancel, timeout_s);
-    if (!r.ok()) {
-        const int code = map_router_status(r.error);
-        const RejectReason rr = code == 404   ? RejectReason::unknown_model
-                                : code == 409 ? RejectReason::conflict
-                                              : RejectReason::internal_error;
-        return fail(code, sanitize_admin_router_detail(r, deps_.zdr, "cache park failed"),
-                    std::move(hdrs), rr);
-    }
+    if (!r.ok()) return fail_router(r, "cache park failed", std::move(hdrs));
     return make_json_response(
-        200,
-        Json{{"status", "ok"},
-             {"model", model.empty() ? "all" : model},
-             {"parked", parked}},
+        200, Json{{"status", "ok"}, {"model", model.empty() ? "all" : model}, {"parked", parked}},
         std::move(hdrs));
 }
 
@@ -703,46 +700,20 @@ HttpResponse Admin::handle_model_op(RouteId route_id, const HttpRequest& req,
                                     std::vector<std::pair<std::string, std::string>> hdrs,
                                     CancelToken cancel) {
     Json body;
+    std::string target;
+    std::optional<double> timeout_s;
     std::string err;
-    if (!parse_json_object(req.body, true, deps_.zdr, body, err)) {
+    if (!parse_admin_body_common(req, true, deps_.zdr, body, target, timeout_s, err)) {
         return fail(400, err, std::move(hdrs));
     }
-    std::string target;
-    if (const Json* m = find_non_null(body, "model")) {
-        if (!m->is_string()) return fail(400, "'model' must be a string", std::move(hdrs));
-        target = m->get<std::string>();
-    }
-    std::optional<double> timeout_s;
-    if (!parse_optional_timeout_s(body, timeout_s, err)) return fail(400, err, std::move(hdrs));
     if (target.empty()) target = deps_.router->default_model_id();
 
-    RouterResult r{};
-    switch (route_id) {
-        case RouteId::admin_models_load:
-            r = deps_.router->load(target, cancel);
-            break;
-        case RouteId::admin_models_unload:
-            r = deps_.router->unload(target, cancel, timeout_s);
-            break;
-        case RouteId::admin_models_sleep:
-            r = deps_.router->sleep(target, cancel, timeout_s);
-            break;
-        case RouteId::admin_models_wake:
-            r = deps_.router->wake(target, cancel);
-            break;
-        default:
-            r = {RouterError::unsupported, "unsupported model operation"};
-            break;
-    }
-    if (!r.ok()) {
-        const int code = map_router_status(r.error);
-        const RejectReason rr = code == 404   ? RejectReason::unknown_model
-                                : code == 409 ? RejectReason::conflict
-                                : code == 400 ? RejectReason::bad_request
-                                              : RejectReason::internal_error;
-        return fail(code, sanitize_admin_router_detail(r, deps_.zdr, "model operation failed"),
-                    std::move(hdrs), rr);
-    }
+    RouterResult r{RouterError::unsupported, "unsupported model operation"};
+    if (route_id == RouteId::admin_models_load) r = deps_.router->load(target, cancel);
+    else if (route_id == RouteId::admin_models_unload) r = deps_.router->unload(target, cancel, timeout_s);
+    else if (route_id == RouteId::admin_models_sleep) r = deps_.router->sleep(target, cancel, timeout_s);
+    else if (route_id == RouteId::admin_models_wake) r = deps_.router->wake(target, cancel);
+    if (!r.ok()) return fail_router(r, "model operation failed", std::move(hdrs));
     const auto snap = deps_.router->find(target);
     const std::string st = snap.has_value() ? std::string(name_of(snap->state)) : "unknown";
     return make_json_response(
@@ -757,14 +728,11 @@ HttpResponse Admin::handle_lora_load(const HttpRequest& req,
                     RejectReason::forbidden);
     }
     Json body;
-    std::string err;
-    if (!parse_json_object(req.body, false, deps_.zdr, body, err)) {
-        return fail(400, err, std::move(hdrs));
-    }
     std::string model;
-    if (const Json* m = find_non_null(body, "model")) {
-        if (!m->is_string()) return fail(400, "'model' must be a string", std::move(hdrs));
-        model = m->get<std::string>();
+    std::optional<double> timeout_s;
+    std::string err;
+    if (!parse_admin_body_common(req, false, deps_.zdr, body, model, timeout_s, err)) {
+        return fail(400, err, std::move(hdrs));
     }
     if (model.empty()) model = deps_.router->default_model_id();
     if (!deps_.router->has_model(model)) {
@@ -790,16 +758,13 @@ HttpResponse Admin::handle_lora_load(const HttpRequest& req,
     if (!std::isfinite(strength) || strength < -10.0 || strength > 10.0) {
         return fail(400, "'strength' must be finite and in [-10, 10]", std::move(hdrs));
     }
-    std::optional<double> timeout_s;
-    if (!parse_optional_timeout_s(body, timeout_s, err)) return fail(400, err, std::move(hdrs));
 
     const std::string req_path = path_f->get<std::string>();
     std::filesystem::path resolved;
     int path_status = 400;
     if (!resolve_lora_path(deps_.canonical_lora_dir, req_path, resolved, path_status, err)) {
-        const RejectReason rr = path_status == 403   ? RejectReason::forbidden
-                                : path_status == 404 ? RejectReason::not_found
-                                                     : RejectReason::bad_request;
+        const RejectReason rr = path_status == 404 ? RejectReason::not_found
+                                                   : reject_reason_for_status(path_status);
         return fail(path_status, err, std::move(hdrs), rr);
     }
 
@@ -816,8 +781,7 @@ HttpResponse Admin::handle_lora_load(const HttpRequest& req,
                 }
             }
             if (loras.size() >= k_max_stacked_adapters) {
-                return {RouterError::unsupported,
-                        "maximum of 4 stacked LoRA adapters exceeded"};
+                return {RouterError::unsupported, "maximum of 4 stacked LoRA adapters exceeded"};
             }
             std::filesystem::path rechecked;
             int rstatus = 400;
@@ -836,17 +800,8 @@ HttpResponse Admin::handle_lora_load(const HttpRequest& req,
         },
         cancel, timeout_s);
     if (!r.ok()) {
-        const int code = revalidate_status > 0 ? revalidate_status
-                         : duplicate           ? 409
-                                               : map_router_status(r.error);
-        const RejectReason rr = code == 403   ? RejectReason::forbidden
-                                : code == 409 ? RejectReason::conflict
-                                : code == 404 ? RejectReason::unknown_model
-                                : code == 400 ? RejectReason::bad_request
-                                : code == 503 ? RejectReason::draining
-                                              : RejectReason::internal_error;
-        return fail(code, sanitize_admin_router_detail(r, deps_.zdr, "LoRA load failed"),
-                    std::move(hdrs), rr);
+        return fail_router(r, "LoRA load failed", std::move(hdrs),
+                           revalidate_status > 0 ? revalidate_status : (duplicate ? 409 : 0));
     }
     return make_json_response(
         200, Json{{"status", "ok"}, {"model", model}, {"adapter_id", adapter_id}},
@@ -861,14 +816,11 @@ HttpResponse Admin::handle_lora_unload(const HttpRequest& req,
                     RejectReason::forbidden);
     }
     Json body;
-    std::string err;
-    if (!parse_json_object(req.body, false, deps_.zdr, body, err)) {
-        return fail(400, err, std::move(hdrs));
-    }
     std::string model;
-    if (const Json* m = find_non_null(body, "model")) {
-        if (!m->is_string()) return fail(400, "'model' must be a string", std::move(hdrs));
-        model = m->get<std::string>();
+    std::optional<double> timeout_s;
+    std::string err;
+    if (!parse_admin_body_common(req, false, deps_.zdr, body, model, timeout_s, err)) {
+        return fail(400, err, std::move(hdrs));
     }
     if (model.empty()) model = deps_.router->default_model_id();
     if (!deps_.router->has_model(model)) {
@@ -879,8 +831,6 @@ HttpResponse Admin::handle_lora_unload(const HttpRequest& req,
     if (!id_f || !id_f->is_string() || id_f->get<std::string>().empty()) {
         return fail(400, "'adapter_id' must be a non-empty string", std::move(hdrs));
     }
-    std::optional<double> timeout_s;
-    if (!parse_optional_timeout_s(body, timeout_s, err)) return fail(400, err, std::move(hdrs));
     const std::string adapter_id = id_f->get<std::string>();
     bool missing = false;
     const RouterResult r = deps_.router->mutate_loras(
@@ -898,14 +848,9 @@ HttpResponse Admin::handle_lora_unload(const HttpRequest& req,
         },
         cancel, timeout_s);
     if (!r.ok()) {
-        const int code = missing ? 404 : map_router_status(r.error);
-        const RejectReason rr = missing       ? RejectReason::not_found
-                                : code == 409 ? RejectReason::conflict
-                                : code == 404 ? RejectReason::unknown_model
-                                : code == 503 ? RejectReason::draining
-                                              : RejectReason::internal_error;
-        return fail(code, sanitize_admin_router_detail(r, deps_.zdr, "LoRA unload failed"),
-                    std::move(hdrs), rr);
+        return fail_router(r, "LoRA unload failed", std::move(hdrs), missing ? 404 : 0,
+                           missing ? std::optional<RejectReason>(RejectReason::not_found)
+                                   : std::nullopt);
     }
     return make_json_response(
         200, Json{{"status", "ok"}, {"model", model}, {"adapter_id", adapter_id}},

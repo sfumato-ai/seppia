@@ -1,19 +1,26 @@
 #pragma once
 
 #include "image/image.h"
+#include "seppia/engine.h"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace seppia::serve {
+
+bool fetch_remote_image_bytes(std::string_view uri, std::chrono::steady_clock::time_point deadline,
+                              CancelToken cancel, std::vector<uint8_t>& out,
+                              std::string& err_out);
 
 enum class ImageSourceKind : uint8_t {
     data_uri = 0,

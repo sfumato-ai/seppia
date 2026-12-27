@@ -198,67 +198,28 @@ class AnthropicSseWriter final : public SseWriter {
         ensure_started(cached_tokens_, cache_created_tokens_);
         if (!d.reasoning_content.empty()) {
             if (block_ != Block::thinking) {
-                close_block();
-                ++block_index_;
-                block_ = Block::thinking;
-                emitted_any_block_ = true;
-                sink_.write(sse_event_frame(
-                    "content_block_start",
-                    Json{{"type", "content_block_start"},
-                         {"index", block_index_},
-                         {"content_block",
-                          {{"type", "thinking"}, {"thinking", ""}, {"signature", ""}}}}));
+                open_block(Block::thinking, {{"type", "thinking"}, {"thinking", ""}, {"signature", ""}});
             }
-            sink_.write(sse_event_frame(
-                "content_block_delta",
-                Json{{"type", "content_block_delta"},
-                     {"index", block_index_},
-                     {"delta", {{"type", "thinking_delta"}, {"thinking", d.reasoning_content}}}}));
+            emit_delta({{"type", "thinking_delta"}, {"thinking", d.reasoning_content}});
         }
         if (!d.content.empty()) {
-            if (block_ != Block::text) {
-                close_block();
-                ++block_index_;
-                block_ = Block::text;
-                emitted_any_block_ = true;
-                sink_.write(sse_event_frame(
-                    "content_block_start",
-                    Json{{"type", "content_block_start"},
-                         {"index", block_index_},
-                         {"content_block", {{"type", "text"}, {"text", ""}}}}));
-            }
-            sink_.write(sse_event_frame(
-                "content_block_delta",
-                Json{{"type", "content_block_delta"},
-                     {"index", block_index_},
-                     {"delta", {{"type", "text_delta"}, {"text", d.content}}}}));
+            if (block_ != Block::text) open_block(Block::text, {{"type", "text"}, {"text", ""}});
+            emit_delta({{"type", "text_delta"}, {"text", d.content}});
         }
         if (d.tool_call.has_value()) {
             const text::ToolCallDelta& tc = *d.tool_call;
             if (block_ != Block::tool || tc.index != active_tool_index_) {
-                close_block();
-                ++block_index_;
-                block_ = Block::tool;
-                emitted_any_block_ = true;
                 active_tool_index_ = tc.index;
-                sink_.write(sse_event_frame(
-                    "content_block_start",
-                    Json{{"type", "content_block_start"},
-                         {"index", block_index_},
-                         {"content_block",
-                          {{"type", "tool_use"},
-                           {"id", ensure_anthropic_tool_id(
-                                      tc.id.has_value() ? std::string_view(*tc.id) : std::string_view{},
-                                      tc.index)},
-                           {"name", tc.name.value_or("")},
-                           {"input", Json::object()}}}}));
+                open_block(Block::tool,
+                           {{"type", "tool_use"},
+                            {"id", ensure_anthropic_tool_id(
+                                       tc.id.has_value() ? std::string_view(*tc.id) : std::string_view{},
+                                       tc.index)},
+                            {"name", tc.name.value_or("")},
+                            {"input", Json::object()}});
             }
             if (!tc.arguments.empty()) {
-                sink_.write(sse_event_frame(
-                    "content_block_delta",
-                    Json{{"type", "content_block_delta"},
-                         {"index", block_index_},
-                         {"delta", {{"type", "input_json_delta"}, {"partial_json", tc.arguments}}}}));
+                emit_delta({{"type", "input_json_delta"}, {"partial_json", tc.arguments}});
             }
         }
     }
@@ -267,34 +228,22 @@ class AnthropicSseWriter final : public SseWriter {
                 const std::optional<std::string>& stop_sequence, int output_tokens,
                 int cached_tokens, int, int cache_created_tokens) override {
         ensure_started(cached_tokens, cache_created_tokens);
-        if (!emitted_any_block_) {
-            ++block_index_;
-            block_ = Block::text;
-            emitted_any_block_ = true;
-            sink_.write(sse_event_frame(
-                "content_block_start",
-                Json{{"type", "content_block_start"},
-                     {"index", block_index_},
-                     {"content_block", {{"type", "text"}, {"text", ""}}}}));
-        }
+        if (!emitted_any_block_) open_block(Block::text, {{"type", "text"}, {"text", ""}});
         close_block();
         const AnthropicInputUsage u =
             split_anthropic_input(prompt_tokens_, cached_tokens, cache_created_tokens);
         const std::string sr = anthropic_stop_reason(finish_reason, stop_sequence.has_value());
-        sink_.write(sse_event_frame(
-            "message_delta",
-            Json{{"type", "message_delta"},
-                 {"delta",
-                  {{"stop_reason", sr},
-                   {"stop_sequence",
-                    (sr == "stop_sequence" && stop_sequence) ? Json(*stop_sequence)
-                                                             : Json(nullptr)}}},
-                 {"usage",
-                  {{"input_tokens", u.input_tokens},
-                   {"output_tokens", output_tokens},
-                   {"cache_read_input_tokens", u.cache_read_input_tokens},
-                   {"cache_creation_input_tokens", u.cache_creation_input_tokens}}}}));
-        sink_.write(sse_event_frame("message_stop", Json{{"type", "message_stop"}}));
+        emit("message_delta",
+             {{"delta",
+               {{"stop_reason", sr},
+                {"stop_sequence",
+                 (sr == "stop_sequence" && stop_sequence) ? Json(*stop_sequence) : Json(nullptr)}}},
+              {"usage",
+               {{"input_tokens", u.input_tokens},
+                {"output_tokens", output_tokens},
+                {"cache_read_input_tokens", u.cache_read_input_tokens},
+                {"cache_creation_input_tokens", u.cache_creation_input_tokens}}}});
+        emit("message_stop", Json::object());
     }
 
     void fail(std::string_view message, int, int status) override {
@@ -305,33 +254,48 @@ class AnthropicSseWriter final : public SseWriter {
   private:
     enum class Block { none, thinking, text, tool };
 
+    void emit(std::string_view event, Json payload) {
+        payload["type"] = event;
+        sink_.write(sse_event_frame(event, payload));
+    }
+
+    void emit_delta(Json delta) {
+        emit("content_block_delta", {{"index", block_index_}, {"delta", std::move(delta)}});
+    }
+
+    void open_block(Block next, Json content_block) {
+        close_block();
+        ++block_index_;
+        block_ = next;
+        emitted_any_block_ = true;
+        emit("content_block_start",
+             {{"index", block_index_}, {"content_block", std::move(content_block)}});
+    }
+
     void ensure_started(int cached_tokens, int cache_created_tokens) {
         if (started_) return;
         started_ = true;
         const AnthropicInputUsage u =
             split_anthropic_input(prompt_tokens_, cached_tokens, cache_created_tokens);
-        sink_.write(sse_event_frame(
-            "message_start",
-            Json{{"type", "message_start"},
-                 {"message",
-                  {{"id", "msg_" + job_id_},
-                   {"type", "message"},
-                   {"role", "assistant"},
-                   {"model", model_id_},
-                   {"content", Json::array()},
-                   {"stop_reason", nullptr},
-                   {"stop_sequence", nullptr},
-                   {"usage",
-                    {{"input_tokens", u.input_tokens},
-                     {"output_tokens", 0},
-                     {"cache_read_input_tokens", u.cache_read_input_tokens},
-                     {"cache_creation_input_tokens", u.cache_creation_input_tokens}}}}}}));
+        emit("message_start",
+             {{"message",
+               {{"id", "msg_" + job_id_},
+                {"type", "message"},
+                {"role", "assistant"},
+                {"model", model_id_},
+                {"content", Json::array()},
+                {"stop_reason", nullptr},
+                {"stop_sequence", nullptr},
+                {"usage",
+                 {{"input_tokens", u.input_tokens},
+                  {"output_tokens", 0},
+                  {"cache_read_input_tokens", u.cache_read_input_tokens},
+                  {"cache_creation_input_tokens", u.cache_creation_input_tokens}}}}}});
     }
 
     void close_block() {
         if (block_ == Block::none) return;
-        sink_.write(sse_event_frame(
-            "content_block_stop", Json{{"type", "content_block_stop"}, {"index", block_index_}}));
+        emit("content_block_stop", {{"index", block_index_}});
         block_ = Block::none;
     }
 

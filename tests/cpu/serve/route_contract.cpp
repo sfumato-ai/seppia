@@ -6,6 +6,7 @@
 #include "serve/auth.h"
 #include "serve/http.h"
 #include "serve/openapi.h"
+#include "serve/pipeline.h"
 #include "serve/routes.h"
 #include "serve_fixture.h"
 #include "test_support.h"
@@ -13,11 +14,17 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <atomic>
 #include <barrier>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -509,6 +516,479 @@ void test_concurrent_burst(const text::ChatFormat& fmt, MatrixLedger& ledger) {
                            k_threads);
 }
 
+void test_write_buf_sliding_backpressure(MatrixLedger& ledger) {
+    serve::WriteBuf buf;
+    SEPPIA_TEST_CHECK(buf.empty());
+    SEPPIA_TEST_EQ(buf.pending(), std::size_t{0});
+
+    std::string expected;
+    std::string drained;
+    constexpr std::array<std::size_t, 5> k_steps{13, 37, 257, 511, 1021};
+    std::size_t max_cap = 0;
+    for (int i = 0; i < 64; ++i) {
+        std::string payload(4096, static_cast<char>('a' + (i % 26)));
+        if ((i & 1) == 0) {
+            buf.append(payload);
+            expected += payload;
+        } else {
+            buf.append_chunked(payload);
+            char hdr[32];
+            const int n = std::snprintf(hdr, sizeof(hdr), "%zx\r\n", payload.size());
+            expected.append(hdr, static_cast<std::size_t>(n));
+            expected += payload;
+            expected += "\r\n";
+        }
+        for (int drain_iter = 0; drain_iter < 6 && !buf.empty(); ++drain_iter) {
+            const auto span = buf.readable();
+            const std::size_t take =
+                std::min(span.size(), k_steps[static_cast<std::size_t>(i + drain_iter) % k_steps.size()]);
+            drained.append(reinterpret_cast<const char*>(span.data()), take);
+            buf.advance(take);
+            buf.compact();
+        }
+        max_cap = std::max(max_cap, buf.capacity());
+    }
+    while (!buf.empty()) {
+        const auto span = buf.readable();
+        const std::size_t take = std::min<std::size_t>(span.size(), 97);
+        drained.append(reinterpret_cast<const char*>(span.data()), take);
+        buf.advance(take);
+        buf.compact();
+    }
+    SEPPIA_TEST_EQ(drained, expected);
+    SEPPIA_TEST_CHECK(buf.empty());
+    SEPPIA_TEST_CHECK(max_cap < expected.size());
+    buf.clear_and_trim(4096);
+    SEPPIA_TEST_CHECK(buf.empty());
+    ledger.record_positive("M3", "write_buf", "sliding_partial_backpressure", "golden_wire", 5);
+}
+
+void test_task_pool_exception_safety_and_bounds(MatrixLedger& ledger) {
+    auto exercise_pool = [](auto& pool) {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool worker_entered = false;
+        bool release = false;
+        std::atomic<int> ok_ran{0};
+
+        SEPPIA_TEST_CHECK(pool.submit(pool.alloc_id(), [&] {
+            {
+                std::lock_guard lk(mu);
+                worker_entered = true;
+            }
+            cv.notify_all();
+            std::unique_lock lk(mu);
+            cv.wait(lk, [&] { return release; });
+            ok_ran.fetch_add(1, std::memory_order_acq_rel);
+        }));
+        {
+            std::unique_lock lk(mu);
+            SEPPIA_TEST_CHECK(
+                cv.wait_for(lk, std::chrono::seconds(5), [&] { return worker_entered; }));
+        }
+
+        const uint64_t id_cancel = pool.alloc_id();
+        std::atomic<bool> cancelled_ran{false};
+        SEPPIA_TEST_CHECK(pool.submit(id_cancel, [&] {
+            cancelled_ran.store(true, std::memory_order_release);
+        }));
+        SEPPIA_TEST_CHECK(pool.submit(pool.alloc_id(), [] {
+            throw std::runtime_error("simulated worker std exception");
+        }));
+        SEPPIA_TEST_CHECK(!pool.submit(pool.alloc_id(), [] {}));
+        SEPPIA_TEST_CHECK(pool.cancel_queued(id_cancel));
+        SEPPIA_TEST_CHECK(pool.submit(pool.alloc_id(), [] { throw 42; }));
+
+        {
+            std::lock_guard lk(mu);
+            release = true;
+        }
+        cv.notify_all();
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (pool.caught_exceptions() < 2 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        SEPPIA_TEST_EQ(pool.caught_exceptions(), uint64_t{2});
+        SEPPIA_TEST_CHECK(!cancelled_ran.load(std::memory_order_acquire));
+
+        std::mutex done_mu;
+        std::condition_variable done_cv;
+        bool after_done = false;
+        SEPPIA_TEST_CHECK(pool.submit([&] {
+            {
+                std::lock_guard lk(done_mu);
+                after_done = true;
+            }
+            done_cv.notify_all();
+        }));
+        {
+            std::unique_lock lk(done_mu);
+            SEPPIA_TEST_CHECK(
+                done_cv.wait_for(lk, std::chrono::seconds(5), [&] { return after_done; }));
+        }
+        SEPPIA_TEST_EQ(ok_ran.load(std::memory_order_acquire), 1);
+
+        std::thread s1([&] { pool.stop(); });
+        std::thread s2([&] { pool.stop(); });
+        s1.join();
+        s2.join();
+        SEPPIA_TEST_CHECK(!pool.submit([] {}));
+    };
+
+    serve::MediaFetchPool media_pool(1, "test_media", 2);
+    exercise_pool(media_pool);
+    serve::SwapPool swap_pool(1, "test_swap", 2);
+    exercise_pool(swap_pool);
+    ledger.record_positive("M3", "task_pools", "exception_safety_and_bounds", "state_conservation",
+                           8);
+}
+
+void test_zdr_csprng_salt_and_caches(const text::ChatFormat& fmt, MatrixLedger& ledger) {
+    std::array<std::byte, 32> r1{};
+    std::array<std::byte, 32> r2{};
+    os::random_bytes(r1);
+    os::random_bytes(r2);
+    SEPPIA_TEST_CHECK(std::memcmp(r1.data(), r2.data(), r1.size()) != 0);
+
+    std::unordered_set<uint64_t> seen_salts;
+    for (int i = 0; i < 8; ++i) {
+        const auto s = serve::Zdr::csprng_salt();
+        SEPPIA_TEST_CHECK(s[0] != 0 || s[1] != 0);
+        SEPPIA_TEST_CHECK(seen_salts.insert(s[0] ^ (s[1] * 0x9E3779B97F4A7C15ULL)).second);
+    }
+
+    const serve::Zdr zdr_on = serve::Zdr::make(true);
+    SEPPIA_TEST_CHECK(zdr_on.active());
+    SEPPIA_TEST_CHECK(!zdr_on.allows_cache());
+    SEPPIA_TEST_CHECK(!zdr_on.allows_remote_fetch());
+    SEPPIA_TEST_CHECK(!zdr_on.allows_telemetry_payload());
+    const tier::TenantKey zt1 =
+        zdr_on.derive_tenant("tenant-a", "key-a", tier::CacheIsolation::tenant);
+    const tier::TenantKey zt2 =
+        zdr_on.derive_tenant("tenant-a", "key-a", tier::CacheIsolation::tenant);
+    SEPPIA_TEST_CHECK(!zt1.parkable && !zt2.parkable);
+    SEPPIA_TEST_CHECK(zt1.ns != 0 && zt2.ns != 0 && zt1.ns != zt2.ns);
+
+    const serve::Zdr zdr_off = serve::Zdr::make(false);
+    SEPPIA_TEST_CHECK(!zdr_off.active());
+    const tier::TenantKey ta1 =
+        zdr_off.derive_tenant("tenant-a", "key-1", tier::CacheIsolation::tenant);
+    const tier::TenantKey ta2 =
+        zdr_off.derive_tenant("tenant-a", "key-1", tier::CacheIsolation::tenant);
+    const tier::TenantKey tb =
+        zdr_off.derive_tenant("tenant-b", "key-1", tier::CacheIsolation::tenant);
+    const tier::TenantKey tk2 =
+        zdr_off.derive_tenant("tenant-a", "key-2", tier::CacheIsolation::tenant);
+    SEPPIA_TEST_CHECK(ta1.parkable && ta1.ns == ta2.ns);
+    SEPPIA_TEST_CHECK(ta1.ns != tb.ns && ta1.ns != tk2.ns);
+
+    serve::ServerOptions zopts;
+    zopts.zdr = true;
+    zopts.cache_isolation = tier::CacheIsolation::tenant;
+    zopts.stats_history_capacity = 32;
+    TestServer zts(make_reply_cfg(std::string(k_model_id), fmt, "zdr-reply"), fmt, zopts);
+    SEPPIA_TEST_CHECK(zts.server.zdr().active());
+    SEPPIA_TEST_CHECK(zts.server.zdr().salt[0] != 0 || zts.server.zdr().salt[1] != 0);
+
+    const httplib::Headers thdr{{"X-Seppia-Cache-Namespace", "tenant-secret"}};
+    const Json r_a = post_json(zts.cli, "/v1/chat/completions",
+                               chat_req(k_model_id, "first secret prompt"), 200, thdr);
+    const Json r_b = post_json(zts.cli, "/v1/chat/completions",
+                               chat_req(k_model_id, "second secret prompt"), 200, thdr);
+    SEPPIA_TEST_CHECK(r_a.contains("choices") && r_b.contains("choices"));
+
+    const auto calls = zts.engine.calls();
+    SEPPIA_TEST_EQ(calls.size(), std::size_t{2});
+    SEPPIA_TEST_CHECK(!calls[0].cache_prompt && !calls[1].cache_prompt);
+    SEPPIA_TEST_CHECK(!calls[0].cache_parkable && !calls[1].cache_parkable);
+    SEPPIA_TEST_CHECK(calls[0].tenant_ns != calls[1].tenant_ns);
+
+    const serve::CacheCounts counts = zts.server.caches().counts();
+    SEPPIA_TEST_EQ(counts.image_entries, std::size_t{0});
+    SEPPIA_TEST_EQ(counts.history_requests, std::size_t{0});
+    SEPPIA_TEST_EQ(counts.log_entries, std::size_t{0});
+
+    const Json hist = get_json(zts.cli, "/v1/stats/history", 200);
+    SEPPIA_TEST_CHECK(hist.at("recent_requests").is_array() &&
+                      hist.at("recent_requests").empty());
+    zts.server.stop();
+
+    constexpr std::string_view k_1x1_png_uri =
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    serve::Caches non_zdr_caches(serve::Zdr::make(false), serve::ImageCacheConfig{.enabled = true});
+    const image::Limits lim{};
+    (void)non_zdr_caches.image_cache().decode_data_uri(k_1x1_png_uri, lim, ta1.ns);
+    (void)non_zdr_caches.image_cache().decode_data_uri(k_1x1_png_uri, lim, ta1.ns);
+    (void)non_zdr_caches.image_cache().decode_data_uri(k_1x1_png_uri, lim, tb.ns);
+    const serve::ImageCacheStats ist = non_zdr_caches.image_cache().stats();
+    SEPPIA_TEST_EQ(ist.entries, std::size_t{2});
+    SEPPIA_TEST_EQ(ist.hits, uint64_t{1});
+    SEPPIA_TEST_EQ(ist.misses, uint64_t{2});
+    non_zdr_caches.clear_transient();
+    SEPPIA_TEST_EQ(non_zdr_caches.counts().image_entries, std::size_t{0});
+
+    serve::Caches zdr_caches(serve::Zdr::make(true), serve::ImageCacheConfig{.enabled = true});
+    SEPPIA_TEST_CHECK(zdr_caches.image_cache_for_request() == nullptr);
+    (void)zdr_caches.image_cache().decode_data_uri(k_1x1_png_uri, lim, ta1.ns);
+    SEPPIA_TEST_EQ(zdr_caches.counts().image_entries, std::size_t{0});
+
+    ledger.record_positive("M7", "serve_zdr", "csprng_salt_and_zero_retention",
+                           "state_conservation", 10);
+    ledger.record_positive("M7", "serve_caches", "tenant_isolation", "state_conservation", 6);
+}
+
+void test_slot_pin_and_destroy_before_publish(const text::ChatFormat& fmt, MatrixLedger& ledger) {
+    struct LiveTracker {
+        std::atomic<int> live{0};
+        std::atomic<int> max_live{0};
+        std::atomic<int> constructions{0};
+        std::atomic<int> destructions{0};
+
+        void on_construct() noexcept {
+            const int cur = live.fetch_add(1, std::memory_order_acq_rel) + 1;
+            constructions.fetch_add(1, std::memory_order_acq_rel);
+            int prev = max_live.load(std::memory_order_relaxed);
+            while (cur > prev && !max_live.compare_exchange_weak(
+                                     prev, cur, std::memory_order_acq_rel,
+                                     std::memory_order_relaxed)) {
+            }
+        }
+        void on_destroy() noexcept {
+            live.fetch_sub(1, std::memory_order_acq_rel);
+            destructions.fetch_add(1, std::memory_order_acq_rel);
+        }
+    };
+
+    auto tracker = std::make_shared<LiveTracker>();
+    auto make_tracked_engine = [&](const std::string& id) {
+        struct LifeToken {
+            std::shared_ptr<LiveTracker> t;
+            explicit LifeToken(std::shared_ptr<LiveTracker> tr) : t(std::move(tr)) {
+                t->on_construct();
+            }
+            ~LifeToken() noexcept { t->on_destroy(); }
+        };
+        auto tok = std::make_shared<LifeToken>(tracker);
+        FakeConfig cfg = make_reply_cfg(id, fmt, "swap-ok");
+        cfg.on_start = [tok] {};
+        return std::make_unique<FakeEngine>(std::move(cfg));
+    };
+
+    serve::ModelSpec spec;
+    spec.id = "swap-model";
+    spec.max_model_len = 8192;
+    serve::RouterOptions ropts;
+    ropts.max_loaded_models = 1;
+    serve::ModelRouter router({spec}, ropts, [&](const serve::ModelSpec& sp) -> serve::LoadedModel {
+        return serve::LoadedModel{make_tracked_engine(sp.id), fmt};
+    });
+    SEPPIA_TEST_CHECK(router.load(spec.id).ok());
+    SEPPIA_TEST_EQ(tracker->live.load(std::memory_order_acquire), 1);
+
+    std::atomic<bool> reload_done{false};
+    serve::RouterResult reload_res{};
+    {
+        serve::SlotPin pin = router.pin_slot(spec.id);
+        SEPPIA_TEST_CHECK(static_cast<bool>(pin));
+        SEPPIA_TEST_CHECK(pin.handle() != nullptr);
+
+        std::thread reloader([&] {
+            reload_res = router.reload_with_loras(spec.id, {});
+            reload_done.store(true, std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        SEPPIA_TEST_CHECK(!reload_done.load(std::memory_order_acquire));
+        SEPPIA_TEST_EQ(tracker->destructions.load(std::memory_order_acquire), 0);
+
+        pin = {};
+        reloader.join();
+    }
+    SEPPIA_TEST_CHECK(reload_res.ok());
+    SEPPIA_TEST_EQ(tracker->max_live.load(std::memory_order_acquire), 1);
+    SEPPIA_TEST_EQ(tracker->constructions.load(std::memory_order_acquire), 2);
+    SEPPIA_TEST_EQ(tracker->destructions.load(std::memory_order_acquire), 1);
+
+    std::atomic<bool> stop_readers{false};
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 4; ++i) {
+        readers.emplace_back([&] {
+            while (!stop_readers.load(std::memory_order_acquire)) {
+                if (auto pin = router.pin_slot(spec.id)) {
+                    SEPPIA_TEST_EQ(pin.handle()->model_id, spec.id);
+                }
+                auto acq = router.try_acquire_ready(spec.id);
+                if (acq.status.ok()) {
+                    SEPPIA_TEST_EQ(acq.lease->model_id, spec.id);
+                }
+                std::this_thread::yield();
+            }
+        });
+    }
+    for (int iter = 0; iter < 5; ++iter) {
+        const auto r = router.reload_with_loras(spec.id, {});
+        SEPPIA_TEST_CHECK(r.ok());
+    }
+    stop_readers.store(true, std::memory_order_release);
+    for (auto& t : readers) t.join();
+
+    SEPPIA_TEST_EQ(tracker->max_live.load(std::memory_order_acquire), 1);
+    SEPPIA_TEST_EQ(tracker->live.load(std::memory_order_acquire), 1);
+    router.close();
+    SEPPIA_TEST_EQ(tracker->live.load(std::memory_order_acquire), 0);
+
+    ledger.record_positive("M3", "model_router", "slot_pin_destroy_before_publish",
+                           "state_conservation", 8);
+    ledger.record_positive("M7", "model_router", "zero_overlap_engine_swap", "state_conservation",
+                           4);
+}
+
+void test_seven_step_sigterm_unwind_under_load(const text::ChatFormat& fmt, MatrixLedger& ledger) {
+    std::mutex stream_mu;
+    std::condition_variable stream_cv;
+    bool stream_started = false;
+
+    std::mutex swap_mu;
+    std::condition_variable swap_cv;
+    bool release_swap = false;
+
+    serve::ModelSpec m1;
+    m1.id = "unwind-m1";
+    m1.max_model_len = 8192;
+    serve::ModelSpec m2;
+    m2.id = "unwind-m2";
+    m2.max_model_len = 8192;
+
+    serve::RouterOptions ropts;
+    ropts.max_loaded_models = 1;
+    ropts.queue_timeout_s = 10.0;
+    serve::ModelRouter router(
+        {m1, m2}, ropts, [&](const serve::ModelSpec& sp) -> serve::LoadedModel {
+            if (sp.id == m2.id) {
+                std::unique_lock lk(swap_mu);
+                swap_cv.wait_for(lk, std::chrono::seconds(2), [&] { return release_swap; });
+            }
+            FakeConfig cfg = make_reply_cfg(sp.id, fmt, "stream token sequence");
+            if (sp.id == m1.id) {
+                cfg.default_tokens.assign(40, 101);
+                cfg.token_delay_s = 0.03;
+                cfg.on_start = [&] {
+                    {
+                        std::lock_guard lk(stream_mu);
+                        stream_started = true;
+                    }
+                    stream_cv.notify_all();
+                };
+            }
+            return serve::LoadedModel{std::make_unique<FakeEngine>(std::move(cfg)), fmt};
+        });
+    SEPPIA_TEST_CHECK(router.load(m1.id).ok());
+
+    serve::ServerOptions sopts;
+    sopts.separate_admin_listener = true;
+    sopts.stats_history_capacity = 32;
+    sopts.stats_history_interval_ms = 20;
+    serve::Server server(router, sopts);
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+    struct StopScope {
+        serve::Server& srv;
+        ~StopScope() noexcept { srv.stop(); }
+    } stop_scope{server};
+
+    httplib::Client pub_ka("127.0.0.1", server.port());
+    pub_ka.set_keep_alive(true);
+    pub_ka.set_connection_timeout(5, 0);
+    pub_ka.set_read_timeout(10, 0);
+    SEPPIA_TEST_EQ(get_raw(pub_ka, "/health", 200).status, 200);
+
+    std::atomic<int> sse_status{0};
+    std::atomic<int> swap_status{0};
+    std::atomic<int> admin_sse_status{0};
+
+    std::thread sse_thread([&] {
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_connection_timeout(5, 0);
+        cli.set_read_timeout(10, 0);
+        const Json req = chat_req(m1.id, "slow stream", {{"stream", true}, {"max_tokens", 32}});
+        const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        sse_status.store(res ? res->status : -1, std::memory_order_release);
+    });
+    {
+        std::unique_lock lk(stream_mu);
+        SEPPIA_TEST_CHECK(
+            stream_cv.wait_for(lk, std::chrono::seconds(5), [&] { return stream_started; }));
+    }
+
+    std::thread swap_thread([&] {
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_connection_timeout(5, 0);
+        cli.set_read_timeout(10, 0);
+        const Json req = chat_req(m2.id, "trigger swap", {{"max_tokens", 4}});
+        const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        swap_status.store(res ? res->status : -1, std::memory_order_release);
+    });
+
+    std::thread admin_sse_thread([&] {
+        httplib::Client cli("127.0.0.1", server.admin_port());
+        cli.set_connection_timeout(5, 0);
+        cli.set_read_timeout(10, 0);
+        const auto res = cli.Get("/admin/events");
+        admin_sse_status.store(res ? res->status : -1, std::memory_order_release);
+    });
+    const auto sub_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (server.stats_history().sse_subscriber_count() == 0 &&
+           std::chrono::steady_clock::now() < sub_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    std::thread drain_thread([&] { server.begin_drain(0.25); });
+    const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (server.phase() != serve::ServerPhase::draining &&
+           server.phase() != serve::ServerPhase::stopped &&
+           std::chrono::steady_clock::now() < drain_deadline) {
+        std::this_thread::yield();
+    }
+
+    if (server.phase() == serve::ServerPhase::draining) {
+        const auto drain_503 = pub_ka.Post(
+            "/v1/chat/completions", chat_req(m1.id, "rejected during drain").dump(),
+            "application/json");
+        if (drain_503 != nullptr) {
+            SEPPIA_TEST_EQ(drain_503->status, 503);
+            SEPPIA_TEST_EQ(drain_503->get_header_value("Retry-After"), std::string("2"));
+        }
+        httplib::Client fresh_cli("127.0.0.1", server.port());
+        fresh_cli.set_connection_timeout(1, 0);
+        fresh_cli.set_read_timeout(1, 0);
+        const auto fresh_res = fresh_cli.Get("/health");
+        SEPPIA_TEST_CHECK(fresh_res == nullptr || fresh_res->status == 503);
+    }
+
+    {
+        std::lock_guard lk(swap_mu);
+        release_swap = true;
+    }
+    swap_cv.notify_all();
+
+    drain_thread.join();
+    sse_thread.join();
+    swap_thread.join();
+    admin_sse_thread.join();
+
+    SEPPIA_TEST_EQ(server.phase(), serve::ServerPhase::stopped);
+    SEPPIA_TEST_CHECK(sse_status.load(std::memory_order_acquire) != 500);
+    SEPPIA_TEST_CHECK(swap_status.load(std::memory_order_acquire) != 500);
+    SEPPIA_TEST_CHECK(admin_sse_status.load(std::memory_order_acquire) != 500);
+    SEPPIA_TEST_EQ(server.stats_history().sse_subscriber_count(), std::size_t{0});
+    SEPPIA_TEST_EQ(router.ready_count(), 0);
+    server.stop();
+
+    ledger.record_positive("M3", "server_shutdown", "seven_step_unwind_under_load",
+                           "state_conservation", 7);
+}
+
 }  // namespace
 
 int main() {
@@ -521,6 +1001,11 @@ int main() {
         test_issue_594_anthropic_forward_compat(fmt, ledger);
         test_drain_and_zdr_and_lora_jail(fmt, ledger);
         test_concurrent_burst(fmt, ledger);
+        test_write_buf_sliding_backpressure(ledger);
+        test_task_pool_exception_safety_and_bounds(ledger);
+        test_zdr_csprng_salt_and_caches(fmt, ledger);
+        test_slot_pin_and_destroy_before_publish(fmt, ledger);
+        test_seven_step_sigterm_unwind_under_load(fmt, ledger);
         ledger.flush();
     });
 }

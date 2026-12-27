@@ -2,7 +2,6 @@
 
 #include "core/log.h"
 #include "core/parse.h"
-#include "core/url.h"
 #include "serve/media.h"
 #include "seppia/draft.h"
 #include "seppia/edit.h"
@@ -188,13 +187,11 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
         try {
             if (part.uri) {
                 if (parse::starts_with_icase(*part.uri, "data:")) {
-                    if (image_cache != nullptr) {
-                        decoded.push_back(
-                            image_cache->decode_data_uri(*part.uri, options.limits, tenant_ns));
-                    } else {
-                        decoded.push_back(
-                            decode_uncached_image(image::decode_data_uri(*part.uri, options.limits)));
-                    }
+                    decoded.push_back(
+                        image_cache
+                            ? image_cache->decode_data_uri(*part.uri, options.limits, tenant_ns)
+                            : decode_uncached_image(
+                                  image::decode_data_uri(*part.uri, options.limits)));
                 } else if (parse::starts_with_icase(*part.uri, "https://")) {
                     if (log::is_zdr()) {
                         throw BadRequest(part.where + ": remote image URLs are disabled in ZDR mode",
@@ -205,55 +202,32 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
                             part.where + ": remote image URLs are disabled on this server",
                             "messages");
                     }
-                    const auto now = std::chrono::steady_clock::now();
-                    if (now >= fetch_deadline) {
-                        throw BadRequest(part.where + ": image URL fetch deadline exceeded",
-                                         "messages");
-                    }
-                    const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                            fetch_deadline - now)
-                                            .count();
-                    url::FetchOptions fopts{};
-                    fopts.timeout_ms = static_cast<int>(
-                        std::clamp<int64_t>(rem_ms, 1, std::numeric_limits<int>::max()));
-                    fopts.cancel = cancel;
-                    url::FetchResult fetched;
-                    try {
-                        fetched = url::fetch(*part.uri, fopts);
-                    } catch (const std::exception& e) {
+                    std::vector<uint8_t> fetched;
+                    std::string ferr;
+                    if (!fetch_remote_image_bytes(*part.uri, fetch_deadline, cancel, fetched, ferr)) {
                         if (cancel.is_requested()) {
                             throw RequestCancelled("request cancelled during image URL fetch");
                         }
-                        if (!log::is_zdr()) {
-                            log::warn("serve: image URL fetch rejected (" + part.where + "): " +
-                                      e.what());
-                        }
-                        throw BadRequest(part.where + ": failed to fetch image URL", "messages");
+                        throw BadRequest(part.where + ": " + ferr, "messages");
                     }
-                    if (cancel.is_requested()) {
-                        throw RequestCancelled("request cancelled after image URL fetch");
-                    }
-                    const std::span<const uint8_t> view(fetched.body.data(), fetched.body.size());
-                    if (image_cache != nullptr) {
-                        decoded.push_back(
-                            image_cache->decode_bytes(view, options.limits, tenant_ns));
-                    } else {
-                        decoded.push_back(decode_uncached_image(image::decode(view, options.limits)));
-                    }
+                    const std::span<const uint8_t> view(fetched.data(), fetched.size());
+                    decoded.push_back(
+                        image_cache ? image_cache->decode_bytes(view, options.limits, tenant_ns)
+                                    : decode_uncached_image(image::decode(view, options.limits)));
                 } else {
                     throw BadRequest(part.where + ": image URL must be a data: URI or https:// URL",
                                      "messages");
                 }
             } else {
-                if (image_cache != nullptr) {
-                    decoded.push_back(
-                        image_cache->decode_base64(*part.base64, options.limits, tenant_ns));
-                } else {
-                    const std::string raw = image::decode_base64(*part.base64);
-                    const std::span<const uint8_t> view(
-                        reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
-                    decoded.push_back(decode_uncached_image(image::decode(view, options.limits)));
-                }
+                decoded.push_back(
+                    image_cache
+                        ? image_cache->decode_base64(*part.base64, options.limits, tenant_ns)
+                        : decode_uncached_image([&] {
+                              const std::string raw = image::decode_base64(*part.base64);
+                              const std::span<const uint8_t> view(
+                                  reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
+                              return image::decode(view, options.limits);
+                          }()));
             }
         } catch (const image::Error& e) {
             throw BadRequest(part.where + ": " + e.what(), "messages");
@@ -777,14 +751,45 @@ void parse_stream_options(const Json& body, bool& stream, bool& include_usage) {
     }
 }
 
-void validate_chat_body_cheap(const Json& body, bool structured_outputs) {
-    reject_unsupported_fields(body);
+namespace {
+
+void validate_common_sampling_cheap(const Json& body, bool full_penalties) {
     if (parse_int_field(body, "n", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
         throw BadRequest("only n=1 is supported", "n");
     }
     if (parse_int_field(body, "best_of", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
         throw BadRequest("only best_of=1 is supported", "best_of");
     }
+    (void)parse_int_field(body, "max_tokens", Bound{1, "1"});
+    (void)parse_float_field(body, "temperature", Bound{0.0, "0.0"}, Bound{2.0, "2.0"});
+    const auto top_p = parse_float_field(body, "top_p", Bound{0.0, "0.0"}, Bound{1.0, "1.0"});
+    if (top_p.has_value() && *top_p <= 0.0) throw BadRequest("'top_p' must be in (0, 1]", "top_p");
+    if (full_penalties) {
+        (void)parse_int_field(body, "max_completion_tokens", Bound{1, "1"});
+        (void)parse_int_field(body, "top_k", Bound{-1, "-1"});
+        (void)parse_float_field(body, "min_p", Bound{0.0, "0.0"}, Bound{1.0, "1.0"});
+        (void)parse_float_field(body, "presence_penalty", Bound{-2.0, "-2.0"}, Bound{2.0, "2.0"});
+        (void)parse_float_field(body, "frequency_penalty", Bound{-2.0, "-2.0"}, Bound{2.0, "2.0"});
+        if (const auto rp = parse_float_field(body, "repeat_penalty", Bound{0.0, "0.0"}, std::nullopt);
+            rp.has_value() && *rp <= 0.0) {
+            throw BadRequest("'repeat_penalty' must be > 0", "repeat_penalty");
+        }
+        if (const auto rep_p =
+                parse_float_field(body, "repetition_penalty", Bound{0.0, "0.0"}, std::nullopt);
+            rep_p.has_value() && *rep_p <= 0.0) {
+            throw BadRequest("'repetition_penalty' must be > 0", "repetition_penalty");
+        }
+    }
+    (void)parse_stop_field(body);
+    bool stream = false;
+    bool include_usage = false;
+    parse_stream_options(body, stream, include_usage);
+}
+
+}  // namespace
+
+void validate_chat_body_cheap(const Json& body, bool structured_outputs) {
+    reject_unsupported_fields(body);
     const auto messages = body.find("messages");
     if (messages == body.end() || !messages->is_array() || messages->empty()) {
         throw BadRequest("'messages' must be a non-empty list", "messages");
@@ -799,28 +804,7 @@ void validate_chat_body_cheap(const Json& body, bool structured_outputs) {
         throw BadRequest("'tool_choice' cannot be combined with constrained 'response_format'",
                          "tool_choice");
     }
-    (void)parse_int_field(body, "max_completion_tokens", Bound{1, "1"});
-    (void)parse_int_field(body, "max_tokens", Bound{1, "1"});
-    (void)parse_float_field(body, "temperature", Bound{0.0, "0.0"}, Bound{2.0, "2.0"});
-    const auto top_p = parse_float_field(body, "top_p", Bound{0.0, "0.0"}, Bound{1.0, "1.0"});
-    if (top_p.has_value() && *top_p <= 0.0) throw BadRequest("'top_p' must be in (0, 1]", "top_p");
-    (void)parse_int_field(body, "top_k", Bound{-1, "-1"});
-    (void)parse_float_field(body, "min_p", Bound{0.0, "0.0"}, Bound{1.0, "1.0"});
-    (void)parse_float_field(body, "presence_penalty", Bound{-2.0, "-2.0"}, Bound{2.0, "2.0"});
-    (void)parse_float_field(body, "frequency_penalty", Bound{-2.0, "-2.0"}, Bound{2.0, "2.0"});
-    if (const auto rp = parse_float_field(body, "repeat_penalty", Bound{0.0, "0.0"}, std::nullopt);
-        rp.has_value() && *rp <= 0.0) {
-        throw BadRequest("'repeat_penalty' must be > 0", "repeat_penalty");
-    }
-    if (const auto rep_p =
-            parse_float_field(body, "repetition_penalty", Bound{0.0, "0.0"}, std::nullopt);
-        rep_p.has_value() && *rep_p <= 0.0) {
-        throw BadRequest("'repetition_penalty' must be > 0", "repetition_penalty");
-    }
-    (void)parse_stop_field(body);
-    bool stream = false;
-    bool include_usage = false;
-    parse_stream_options(body, stream, include_usage);
+    validate_common_sampling_cheap(body, true);
 }
 
 void validate_completions_body_cheap(const Json& body) {
@@ -829,20 +813,7 @@ void validate_completions_body_cheap(const Json& body) {
     if (!prompt->is_string() && !prompt->is_array()) {
         throw BadRequest("'prompt' must be a string or an array", "prompt");
     }
-    if (parse_int_field(body, "n", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
-        throw BadRequest("only n=1 is supported", "n");
-    }
-    if (parse_int_field(body, "best_of", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
-        throw BadRequest("only best_of=1 is supported", "best_of");
-    }
-    (void)parse_int_field(body, "max_tokens", Bound{1, "1"});
-    (void)parse_float_field(body, "temperature", Bound{0.0, "0.0"}, Bound{2.0, "2.0"});
-    const auto top_p = parse_float_field(body, "top_p", Bound{0.0, "0.0"}, Bound{1.0, "1.0"});
-    if (top_p.has_value() && *top_p <= 0.0) throw BadRequest("'top_p' must be in (0, 1]", "top_p");
-    (void)parse_stop_field(body);
-    bool stream = false;
-    bool include_usage = false;
-    parse_stream_options(body, stream, include_usage);
+    validate_common_sampling_cheap(body, false);
 }
 
 ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
@@ -937,7 +908,9 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
         render_messages = &trimmed_messages;
     }
 
-    const bool cache_prompt_req = parse_bool_field(body, "cache_prompt").value_or(true);
+    const bool cache_prompt_req =
+        options.cache_prompt_allowed && !log::is_zdr() &&
+        parse_bool_field(body, "cache_prompt").value_or(true);
     chat_opts.tenant_ns = options.tenant_ns;
     chat_opts.cache_prompt = cache_prompt_req;
 

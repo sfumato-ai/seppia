@@ -1819,6 +1819,72 @@ def test_dynamic_runtime_families_model_leak() -> None:
         assert any(f.rule == "model-leak-identifier" and "zebra" in f.message for f in findings), findings
 
 
+def test_serve_env_leak() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_serve_env_") as td:
+        root = Path(td)
+        bad = write_case(
+            root,
+            "src/serve/bad_env.cpp",
+            "\n".join(
+                [
+                    "extern char** environ;",
+                    "extern char** _environ;",
+                    "extern char** __environ;",
+                    "void f() {",
+                    '  (void)getenv("API_KEY");',
+                    '  (void)std::getenv("SECRET");',
+                    '  (void)secure_getenv("TOKEN");',
+                    '  (void)_wgetenv(L"KEY");',
+                    '  (void)_dupenv_s(nullptr, nullptr, "K");',
+                    '  (void)GetEnvironmentVariableA("K", nullptr, 0);',
+                    '  (void)GetEnvironmentVariableW(L"K", nullptr, 0);',
+                    '  (void)GetEnvironmentStringsW();',
+                    "  (void)environ;",
+                    "  (void)_environ;",
+                    "  (void)__environ;",
+                    '  (void)os::env_var("K");',
+                    '  (void)seppia::env::str("K");',
+                    '  (void)env::flag("K");',
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        hits = [f for f in perf_lint.scan_file(bad, root=root) if f.rule == "serve-env-leak"]
+        expected = [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        assert [f.line for f in hits] == expected, f"expected lines {expected}, got {hits}"
+        assert all("M7_SERVE_ENV_LEAK" in f.message for f in hits), hits
+
+        good_serve = write_case(
+            root,
+            "src/serve/good_env.cpp",
+            "\n".join(
+                [
+                    "void g() {",
+                    "  int environment = 42;",
+                    "  int my_environ_flag = environment;",
+                    "  (void)os::cuda_visible_devices();",
+                    "  std::array<std::byte, 8> raw{};",
+                    "  os::random_bytes(raw);",
+                    '  const char* s = "getenv(SECRET) environ";',
+                    "  (void)my_environ_flag; (void)s;",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        good_hits = [f for f in perf_lint.scan_file(good_serve, root=root) if f.rule == "serve-env-leak"]
+        assert not good_hits, f"unexpected serve-env-leak in good_env.cpp: {good_hits}"
+
+        allowed_cli = write_case(
+            root,
+            "src/cli/serve.cpp",
+            'void h() { (void)std::getenv("SEPPIA_API_KEY"); (void)os::env_var("K"); }\n',
+        )
+        cli_hits = [f for f in perf_lint.scan_file(allowed_cli, root=root) if f.rule == "serve-env-leak"]
+        assert not cli_hits, f"src/cli/ must not hit serve-env-leak: {cli_hits}"
+
+
 def test_live_repo_clean() -> None:
     findings, counts = perf_lint.scan_tree(perf_lint.ROOT)
     assert not findings, f"live repo has perf_lint findings: {findings}"
@@ -1863,8 +1929,9 @@ def main() -> int:
     test_unchecked_json_parse()
     test_empty_tree_fails_closed()
     test_dynamic_runtime_families_model_leak()
+    test_serve_env_leak()
     test_live_repo_clean()
-    print("PASS test_perf_lint (37/37)")
+    print("PASS test_perf_lint (38/38)")
     return 0
 
 

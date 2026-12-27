@@ -619,6 +619,10 @@ std::string env_var(const char* name);
 bool has_env(const char* name) noexcept;
 void set_env(const char* name, const char* value);
 void unset_env(const char* name);
+std::string cuda_visible_devices();
+
+bool try_random_bytes(std::span<std::byte> dst) noexcept;
+void random_bytes(std::span<std::byte> dst);
 
 uint64_t process_id() noexcept;
 std::string hex_u64(uint64_t value);

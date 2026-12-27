@@ -82,7 +82,7 @@ const TelemetryDevices& telemetry_devices() noexcept {
             return ptr;
         }
 
-        const std::string visible = seppia::env::str("CUDA_VISIBLE_DEVICES");
+        const std::string visible = os::cuda_visible_devices();
         const std::vector<VisibleDevice> parsed = parse_visible_devices(visible);
         if (!parsed.empty()) {
             for (const VisibleDevice& dev : parsed) {

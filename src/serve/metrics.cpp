@@ -226,6 +226,33 @@ void render_kv_metrics(std::string& out, const std::vector<ModelSnapshot>& snaps
     }
 }
 
+template <typename Range, typename EmitFn>
+void append_header(std::string& out, std::string_view name, std::string_view help,
+                   std::string_view type, const Range& items, EmitFn&& emit) {
+    append_header(out, name, help, type);
+    for (const auto& item : items) emit(item, name);
+}
+
+void append_model_int(std::string& out, std::string_view name, std::string_view model_id,
+                      int64_t val) {
+    out += name;
+    out += "{model=\"" + Metrics::escape_label(model_id) + "\"} " + std::to_string(val) + '\n';
+}
+
+void append_model_u64(std::string& out, std::string_view name, std::string_view model_id,
+                      uint64_t val) {
+    out += name;
+    out += "{model=\"" + Metrics::escape_label(model_id) + "\"} " + std::to_string(val) + '\n';
+}
+
+void append_model_fixed(std::string& out, std::string_view name, std::string_view model_id,
+                        double val, int precision) {
+    out += name;
+    out += "{model=\"" + Metrics::escape_label(model_id) + "\"} ";
+    append_fixed(out, val, precision);
+    out += '\n';
+}
+
 void render_gpu_section(std::string& out, const std::vector<int>& devs) {
     if (devs.empty()) return;
     std::vector<std::pair<std::string, telemetry::GpuMetrics>> samples;
@@ -233,84 +260,69 @@ void render_gpu_section(std::string& out, const std::vector<int>& devs) {
     for (int dev : devs) {
         samples.emplace_back(std::to_string(dev), telemetry::sample_gpu(dev));
     }
-
-    append_header(out, "seppia_gpu_vram_used_bytes", "GPU VRAM used in bytes.", "gauge");
-    for (const auto& [dl, gm] : samples) {
-        if (gm.vram_used_bytes.has_value()) {
-            out += "seppia_gpu_vram_used_bytes{device=\"" + dl + "\"} " +
-                   std::to_string(*gm.vram_used_bytes) + "\n";
-        }
-    }
-    append_header(out, "seppia_gpu_vram_total_bytes", "GPU VRAM total in bytes.", "gauge");
-    for (const auto& [dl, gm] : samples) {
-        if (gm.vram_total_bytes.has_value()) {
-            out += "seppia_gpu_vram_total_bytes{device=\"" + dl + "\"} " +
-                   std::to_string(*gm.vram_total_bytes) + "\n";
-        }
-    }
+    auto gpu_u64 = [&](auto getter) {
+        return [&out, getter](const auto& s, std::string_view n) {
+            if (const auto v = getter(s.second); v.has_value()) {
+                out += n;
+                out += "{device=\"" + s.first + "\"} " + std::to_string(*v) + '\n';
+            }
+        };
+    };
+    auto gpu_fixed = [&](int prec, auto getter) {
+        return [&out, prec, getter](const auto& s, std::string_view n) {
+            if (const auto v = getter(s.second); v.has_value()) {
+                out += n;
+                out += "{device=\"" + s.first + "\"} ";
+                append_fixed(out, *v, prec);
+                out += '\n';
+            }
+        };
+    };
+    append_header(out, "seppia_gpu_vram_used_bytes", "GPU VRAM used in bytes.", "gauge", samples,
+                  gpu_u64([](const telemetry::GpuMetrics& g) { return g.vram_used_bytes; }));
+    append_header(out, "seppia_gpu_vram_total_bytes", "GPU VRAM total in bytes.", "gauge", samples,
+                  gpu_u64([](const telemetry::GpuMetrics& g) { return g.vram_total_bytes; }));
     append_header(out, "seppia_gpu_sm_utilization_ratio", "GPU SM utilization ratio [0, 1].",
-                  "gauge");
-    for (const auto& [dl, gm] : samples) {
-        if (gm.util_pct.has_value()) {
-            out += "seppia_gpu_sm_utilization_ratio{device=\"" + dl + "\"} ";
-            append_fixed(out, static_cast<double>(*gm.util_pct) / 100.0, 4);
-            out += "\n";
-        }
-    }
+                  "gauge", samples,
+                  gpu_fixed(4, [](const telemetry::GpuMetrics& g) -> std::optional<double> {
+                      return g.util_pct ? std::optional<double>(*g.util_pct / 100.0) : std::nullopt;
+                  }));
     append_header(out, "seppia_gpu_mem_utilization_ratio", "GPU memory utilization ratio [0, 1].",
-                  "gauge");
-    for (const auto& [dl, gm] : samples) {
-        if (gm.mem_util_pct.has_value()) {
-            out += "seppia_gpu_mem_utilization_ratio{device=\"" + dl + "\"} ";
-            append_fixed(out, static_cast<double>(*gm.mem_util_pct) / 100.0, 4);
-            out += "\n";
-        }
-    }
-    append_header(out, "seppia_gpu_temp_celsius", "GPU temperature in Celsius.", "gauge");
-    for (const auto& [dl, gm] : samples) {
-        if (gm.temp_c.has_value()) {
-            out += "seppia_gpu_temp_celsius{device=\"" + dl + "\"} " + std::to_string(*gm.temp_c) +
-                   "\n";
-        }
-    }
-    append_header(out, "seppia_gpu_power_watts", "GPU power draw in watts.", "gauge");
-    for (const auto& [dl, gm] : samples) {
-        if (gm.power_w.has_value()) {
-            out += "seppia_gpu_power_watts{device=\"" + dl + "\"} ";
-            append_fixed(out, *gm.power_w, 3);
-            out += "\n";
-        }
-    }
+                  "gauge", samples,
+                  gpu_fixed(4, [](const telemetry::GpuMetrics& g) -> std::optional<double> {
+                      return g.mem_util_pct ? std::optional<double>(*g.mem_util_pct / 100.0)
+                                            : std::nullopt;
+                  }));
+    append_header(out, "seppia_gpu_temp_celsius", "GPU temperature in Celsius.", "gauge", samples,
+                  gpu_u64([](const telemetry::GpuMetrics& g) { return g.temp_c; }));
+    append_header(out, "seppia_gpu_power_watts", "GPU power draw in watts.", "gauge", samples,
+                  gpu_fixed(3, [](const telemetry::GpuMetrics& g) { return g.power_w; }));
     append_header(out, "seppia_gpu_power_limit_watts", "GPU enforced power limit in watts.",
-                  "gauge");
-    for (const auto& [dl, gm] : samples) {
-        if (gm.power_limit_w.has_value()) {
-            out += "seppia_gpu_power_limit_watts{device=\"" + dl + "\"} ";
-            append_fixed(out, *gm.power_limit_w, 3);
-            out += "\n";
-        }
-    }
+                  "gauge", samples,
+                  gpu_fixed(3, [](const telemetry::GpuMetrics& g) { return g.power_limit_w; }));
     append_header(out, "seppia_gpu_throttle_active", "GPU clock throttle active indicator.",
                   "gauge");
     for (const auto& [dl, gm] : samples) {
-        out += "seppia_gpu_throttle_active{device=\"" + dl + "\",reason=\"thermal\"} " +
-               (gm.throttle_thermal ? "1\n" : "0\n");
-        out += "seppia_gpu_throttle_active{device=\"" + dl + "\",reason=\"sw_thermal\"} " +
-               (gm.throttle_sw_thermal ? "1\n" : "0\n");
-        out += "seppia_gpu_throttle_active{device=\"" + dl + "\",reason=\"power\"} " +
-               (gm.throttle_power ? "1\n" : "0\n");
-        out += "seppia_gpu_throttle_active{device=\"" + dl + "\",reason=\"hw_slowdown\"} " +
-               (gm.throttle_hw_slowdown ? "1\n" : "0\n");
+        const std::array<std::pair<const char*, bool>, 4> reasons{{
+            {"thermal", gm.throttle_thermal},
+            {"sw_thermal", gm.throttle_sw_thermal},
+            {"power", gm.throttle_power},
+            {"hw_slowdown", gm.throttle_hw_slowdown},
+        }};
+        for (const auto& [r, active] : reasons) {
+            out += "seppia_gpu_throttle_active{device=\"" + dl + "\",reason=\"" + r + "\"} " +
+                   (active ? "1\n" : "0\n");
+        }
     }
     append_header(out, "seppia_gpu_ecc_errors_total", "GPU volatile ECC errors total.", "counter");
     for (const auto& [dl, gm] : samples) {
         if (gm.ecc_corrected.has_value()) {
             out += "seppia_gpu_ecc_errors_total{device=\"" + dl + "\",type=\"corrected\"} " +
-                   std::to_string(*gm.ecc_corrected) + "\n";
+                   std::to_string(*gm.ecc_corrected) + '\n';
         }
         if (gm.ecc_uncorrected.has_value()) {
             out += "seppia_gpu_ecc_errors_total{device=\"" + dl + "\",type=\"uncorrected\"} " +
-                   std::to_string(*gm.ecc_uncorrected) + "\n";
+                   std::to_string(*gm.ecc_uncorrected) + '\n';
         }
     }
 }
@@ -443,11 +455,13 @@ void render_model_counter_snaps(std::string& out, const std::vector<ModelCounter
                    k_cancel_source_labels[si] + "\"} " + std::to_string(c.cancels[si]) + "\n";
         }
     }
-    append_header(out, "seppia_preemptions_total", "Total KV preemptions per model.", "counter");
-    for (const ModelCounterSnap& c : csnaps) {
-        out += "seppia_preemptions_total{model=\"" + Metrics::escape_label(c.id) + "\"} " +
-               std::to_string(c.preemptions) + "\n";
-    }
+    auto counter_u64 = [&](auto getter) {
+        return [&out, getter](const ModelCounterSnap& c, std::string_view n) {
+            append_model_u64(out, n, c.id, getter(c));
+        };
+    };
+    append_header(out, "seppia_preemptions_total", "Total KV preemptions per model.", "counter",
+                  csnaps, counter_u64([](const ModelCounterSnap& c) { return c.preemptions; }));
     append_header(out, "seppia_prefix_cache_hits_tokens_total",
                   "Total prompt tokens served from prefix cache by tier.", "counter");
     for (const ModelCounterSnap& c : csnaps) {
@@ -460,41 +474,23 @@ void render_model_counter_snaps(std::string& out, const std::vector<ModelCounter
                std::to_string(c.hits_l3) + "\n";
     }
     append_header(out, "seppia_prefix_cache_queries_tokens_total",
-                  "Total prompt tokens queried against prefix cache.", "counter");
-    for (const ModelCounterSnap& c : csnaps) {
-        out += "seppia_prefix_cache_queries_tokens_total{model=\"" + Metrics::escape_label(c.id) +
-               "\"} " + std::to_string(c.queries) + "\n";
-    }
-    append_header(out, "seppia_tokens_prompt_total", "Total prompt tokens processed.", "counter");
-    for (const ModelCounterSnap& c : csnaps) {
-        out += "seppia_tokens_prompt_total{model=\"" + Metrics::escape_label(c.id) + "\"} " +
-               std::to_string(c.prompt) + "\n";
-    }
+                  "Total prompt tokens queried against prefix cache.", "counter", csnaps,
+                  counter_u64([](const ModelCounterSnap& c) { return c.queries; }));
+    append_header(out, "seppia_tokens_prompt_total", "Total prompt tokens processed.", "counter",
+                  csnaps, counter_u64([](const ModelCounterSnap& c) { return c.prompt; }));
     append_header(out, "seppia_tokens_generated_total", "Total completion tokens generated.",
-                  "counter");
-    for (const ModelCounterSnap& c : csnaps) {
-        out += "seppia_tokens_generated_total{model=\"" + Metrics::escape_label(c.id) + "\"} " +
-               std::to_string(c.generated) + "\n";
-    }
+                  "counter", csnaps,
+                  counter_u64([](const ModelCounterSnap& c) { return c.generated; }));
     append_header(out, "seppia_spec_draft_tokens_total", "Total speculative draft tokens proposed.",
-                  "counter");
-    for (const ModelCounterSnap& c : csnaps) {
-        out += "seppia_spec_draft_tokens_total{model=\"" + Metrics::escape_label(c.id) + "\"} " +
-               std::to_string(c.spec_draft) + "\n";
-    }
+                  "counter", csnaps,
+                  counter_u64([](const ModelCounterSnap& c) { return c.spec_draft; }));
     append_header(out, "seppia_spec_accepted_tokens_total",
-                  "Total speculative draft tokens accepted.", "counter");
-    for (const ModelCounterSnap& c : csnaps) {
-        out += "seppia_spec_accepted_tokens_total{model=\"" + Metrics::escape_label(c.id) + "\"} " +
-               std::to_string(c.spec_accepted) + "\n";
-    }
+                  "Total speculative draft tokens accepted.", "counter", csnaps,
+                  counter_u64([](const ModelCounterSnap& c) { return c.spec_accepted; }));
     append_header(out, "seppia_spec_accept_rate", "Latest speculative tokens accepted per round.",
-                  "gauge");
-    for (const ModelCounterSnap& c : csnaps) {
-        out += "seppia_spec_accept_rate{model=\"" + Metrics::escape_label(c.id) + "\"} ";
-        append_fixed(out, c.spec_accept_rate, 4);
-        out += "\n";
-    }
+                  "gauge", csnaps, [&](const ModelCounterSnap& c, std::string_view n) {
+                      append_model_fixed(out, n, c.id, c.spec_accept_rate, 4);
+                  });
 }
 
 }  // namespace
@@ -732,97 +728,70 @@ std::string Metrics::render_prometheus(const ModelRouter* router,
         if (s.live.has_value()) atomic_fetch_max_u64(c->preemptions, s.live->preemptions);
     }
 
+    auto snap_int = [&](auto getter) {
+        return [&out, getter](const ModelSnapshot& s, std::string_view n) {
+            append_model_int(out, n, s.id, getter(s));
+        };
+    };
+    auto snap_fixed = [&](auto getter) {
+        return [&out, getter](const ModelSnapshot& s, std::string_view n) {
+            append_model_fixed(out, n, s.id, getter(s), 3);
+        };
+    };
     append_header(out, "seppia_requests_running", "Number of currently running requests per model.",
-                  "gauge");
-    for (const ModelSnapshot& s : snaps) {
-        out += "seppia_requests_running{model=\"" + escape_label(s.id) + "\"} " +
-               std::to_string(s.queue.running) + "\n";
-    }
-    append_header(out, "seppia_requests_waiting", "Number of waiting requests per model.", "gauge");
-    for (const ModelSnapshot& s : snaps) {
-        out += "seppia_requests_waiting{model=\"" + escape_label(s.id) + "\"} " +
-               std::to_string(s.queue.waiting) + "\n";
-    }
+                  "gauge", snaps, snap_int([](const ModelSnapshot& s) { return s.queue.running; }));
+    append_header(out, "seppia_requests_waiting", "Number of waiting requests per model.", "gauge",
+                  snaps, snap_int([](const ModelSnapshot& s) { return s.queue.waiting; }));
     append_header(out, "seppia_requests_parked",
-                  "Current number of running requests temporarily preempted (KV-parked) and awaiting "
-                  "KV re-promotion.",
-                  "gauge");
-    for (const ModelSnapshot& s : snaps) {
-        const int parked = s.live.has_value() ? std::max(0, s.live->parked_requests) : 0;
-        out += "seppia_requests_parked{model=\"" + escape_label(s.id) + "\"} " +
-               std::to_string(parked) + "\n";
-    }
+                  "Current number of running requests temporarily preempted (KV-parked) and "
+                  "awaiting KV re-promotion.",
+                  "gauge", snaps, snap_int([](const ModelSnapshot& s) {
+                      return s.live ? std::max(0, s.live->parked_requests) : 0;
+                  }));
     append_header(out, "seppia_requests_running_peak", "Peak concurrent running requests per model.",
-                  "gauge");
-    for (const ModelSnapshot& s : snaps) {
-        ModelCounters* c = find_or_fallback(s.id);
-        out += "seppia_requests_running_peak{model=\"" + escape_label(s.id) + "\"} " +
-               std::to_string(c->running_peak.load(std::memory_order_relaxed)) + "\n";
-    }
+                  "gauge", snaps, snap_int([this](const ModelSnapshot& s) {
+                      return find_or_fallback(s.id)->running_peak.load(std::memory_order_relaxed);
+                  }));
     append_header(out, "seppia_requests_waiting_peak", "Peak queued waiting requests per model.",
-                  "gauge");
-    for (const ModelSnapshot& s : snaps) {
-        ModelCounters* c = find_or_fallback(s.id);
-        out += "seppia_requests_waiting_peak{model=\"" + escape_label(s.id) + "\"} " +
-               std::to_string(c->waiting_peak.load(std::memory_order_relaxed)) + "\n";
-    }
-    append_header(out, "seppia_batch_size_current", "Current decode batch size per model.", "gauge");
-    for (const ModelSnapshot& s : snaps) {
-        const int bcur = s.live.has_value() ? s.live->batch_size_current : s.queue.running;
-        out += "seppia_batch_size_current{model=\"" + escape_label(s.id) + "\"} " +
-               std::to_string(bcur) + "\n";
-    }
+                  "gauge", snaps, snap_int([this](const ModelSnapshot& s) {
+                      return find_or_fallback(s.id)->waiting_peak.load(std::memory_order_relaxed);
+                  }));
+    append_header(out, "seppia_batch_size_current", "Current decode batch size per model.", "gauge",
+                  snaps, snap_int([](const ModelSnapshot& s) {
+                      return s.live ? s.live->batch_size_current : s.queue.running;
+                  }));
     append_header(out, "seppia_batch_size_max", "Configured maximum decode batch size per model.",
-                  "gauge");
-    for (const ModelSnapshot& s : snaps) {
-        const int bmax = s.live.has_value() ? std::max(1, s.live->batch_size_max) : 1;
-        out += "seppia_batch_size_max{model=\"" + escape_label(s.id) + "\"} " +
-               std::to_string(bmax) + "\n";
-    }
+                  "gauge", snaps, snap_int([](const ModelSnapshot& s) {
+                      return s.live ? std::max(1, s.live->batch_size_max) : 1;
+                  }));
     append_header(out, "seppia_live_prefill_tok_s",
-                  "Live rolling-window prefill throughput in tokens per second.", "gauge");
-    for (const ModelSnapshot& s : snaps) {
-        const double live_pf = s.live.has_value() ? s.live->live_prefill_tok_s : 0.0;
-        out += "seppia_live_prefill_tok_s{model=\"" + escape_label(s.id) + "\"} ";
-        append_fixed(out, live_pf, 3);
-        out += "\n";
-    }
+                  "Live rolling-window prefill throughput in tokens per second.", "gauge", snaps,
+                  snap_fixed([](const ModelSnapshot& s) {
+                      return s.live ? s.live->live_prefill_tok_s : 0.0;
+                  }));
     append_header(out, "seppia_live_decode_tok_s",
-                  "Live rolling-window decode throughput in tokens per second.", "gauge");
-    for (const ModelSnapshot& s : snaps) {
-        const double live_dec = s.live.has_value() ? s.live->live_decode_tok_s : 0.0;
-        out += "seppia_live_decode_tok_s{model=\"" + escape_label(s.id) + "\"} ";
-        append_fixed(out, live_dec, 3);
-        out += "\n";
-    }
+                  "Live rolling-window decode throughput in tokens per second.", "gauge", snaps,
+                  snap_fixed([](const ModelSnapshot& s) {
+                      return s.live ? s.live->live_decode_tok_s : 0.0;
+                  }));
     append_header(out, "seppia_moe_cache_slots_live",
-                  "Currently mapped MoE VRAM cache slots per model.", "gauge");
-    for (const ModelSnapshot& s : snaps) {
-        const int moe_live = s.live.has_value() ? s.live->moe_cache_live_slots : 0;
-        out += "seppia_moe_cache_slots_live{model=\"" + escape_label(s.id) + "\"} " +
-               std::to_string(moe_live) + "\n";
-    }
-    append_header(out, "seppia_moe_cache_slots_max",
-                  "Maximum MoE VRAM cache slots per model.", "gauge");
-    for (const ModelSnapshot& s : snaps) {
-        const int moe_max = s.live.has_value() ? s.live->moe_cache_max_slots : 0;
-        out += "seppia_moe_cache_slots_max{model=\"" + escape_label(s.id) + "\"} " +
-               std::to_string(moe_max) + "\n";
-    }
-    append_header(out, "seppia_kv_mapped_pages",
-                  "Currently VMM-mapped KV cache pages per model.", "gauge");
-    for (const ModelSnapshot& s : snaps) {
-        const int kv_mapped = s.live.has_value() ? s.live->kv_mapped_pages : 0;
-        out += "seppia_kv_mapped_pages{model=\"" + escape_label(s.id) + "\"} " +
-               std::to_string(kv_mapped) + "\n";
-    }
+                  "Currently mapped MoE VRAM cache slots per model.", "gauge", snaps,
+                  snap_int([](const ModelSnapshot& s) {
+                      return s.live ? s.live->moe_cache_live_slots : 0;
+                  }));
+    append_header(out, "seppia_moe_cache_slots_max", "Maximum MoE VRAM cache slots per model.",
+                  "gauge", snaps, snap_int([](const ModelSnapshot& s) {
+                      return s.live ? s.live->moe_cache_max_slots : 0;
+                  }));
+    append_header(out, "seppia_kv_mapped_pages", "Currently VMM-mapped KV cache pages per model.",
+                  "gauge", snaps, snap_int([](const ModelSnapshot& s) {
+                      return s.live ? s.live->kv_mapped_pages : 0;
+                  }));
     append_header(out, "seppia_kv_reserved_pages",
-                  "Reserved virtual address KV cache pages per model.", "gauge");
-    for (const ModelSnapshot& s : snaps) {
-        const int kv_reserved = s.live.has_value() ? s.live->kv_reserved_pages : 0;
-        out += "seppia_kv_reserved_pages{model=\"" + escape_label(s.id) + "\"} " +
-               std::to_string(kv_reserved) + "\n";
-    }
+                  "Reserved virtual address KV cache pages per model.", "gauge", snaps,
+                  snap_int([](const ModelSnapshot& s) {
+                      return s.live ? s.live->kv_reserved_pages : 0;
+                  }));
 
     render_kv_metrics(out, snaps);
 

@@ -96,10 +96,8 @@ class ResponsesSseWriter final : public SseWriter {
           input_tokens_(input_tokens) {
         Json initial = responses_object_json(job_id_, created_, model_id_, {}, input_tokens_, 0,
                                              "in_progress");
-        send_event("response.created",
-                   Json{{"type", "response.created"}, {"response", initial}});
-        send_event("response.in_progress",
-                   Json{{"type", "response.in_progress"}, {"response", std::move(initial)}});
+        send_typed("response.created", {{"response", initial}});
+        send_typed("response.in_progress", {{"response", std::move(initial)}});
     }
 
     void write_delta(const text::Delta& d, int) override {
@@ -110,62 +108,37 @@ class ResponsesSseWriter final : public SseWriter {
                 item_ = Item::reasoning;
                 item_reasoning_.clear();
                 active_item_id_ = "rs_" + job_id_ + "_" + std::to_string(output_index_);
-                send_event("response.output_item.added",
-                           Json{{"type", "response.output_item.added"},
-                                {"output_index", output_index_},
-                                {"item",
-                                 {{"id", active_item_id_},
-                                  {"type", "reasoning"},
-                                  {"status", "in_progress"},
-                                  {"summary", Json::array()}}}});
-                send_event("response.reasoning_summary_part.added",
-                           Json{{"type", "response.reasoning_summary_part.added"},
-                                {"item_id", active_item_id_},
-                                {"output_index", output_index_},
-                                {"summary_index", 0},
-                                {"part", {{"type", "summary_text"}, {"text", ""}}}});
-            }
-            item_reasoning_ += d.reasoning_content;
-            send_event("response.reasoning_summary_text.delta",
-                       Json{{"type", "response.reasoning_summary_text.delta"},
-                            {"item_id", active_item_id_},
+                send_typed("response.output_item.added",
+                           {{"output_index", output_index_},
+                            {"item",
+                             {{"id", active_item_id_},
+                              {"type", "reasoning"},
+                              {"status", "in_progress"},
+                              {"summary", Json::array()}}}});
+                send_typed("response.reasoning_summary_part.added",
+                           {{"item_id", active_item_id_},
                             {"output_index", output_index_},
                             {"summary_index", 0},
-                            {"delta", d.reasoning_content}});
+                            {"part", {{"type", "summary_text"}, {"text", ""}}}});
+            }
+            item_reasoning_ += d.reasoning_content;
+            send_typed("response.reasoning_summary_text.delta",
+                       {{"item_id", active_item_id_},
+                        {"output_index", output_index_},
+                        {"summary_index", 0},
+                        {"delta", d.reasoning_content}});
         }
         if (!d.content.empty()) {
             if (item_ != Item::message) {
                 close_item();
-                ++output_index_;
-                item_ = Item::message;
-                item_text_.clear();
-                active_item_id_ = "msg_" + job_id_ + "_" + std::to_string(output_index_);
-                send_event("response.output_item.added",
-                           Json{{"type", "response.output_item.added"},
-                                {"output_index", output_index_},
-                                {"item",
-                                 {{"id", active_item_id_},
-                                  {"type", "message"},
-                                  {"status", "in_progress"},
-                                  {"role", "assistant"},
-                                  {"content", Json::array()}}}});
-                send_event("response.content_part.added",
-                           Json{{"type", "response.content_part.added"},
-                                {"item_id", active_item_id_},
-                                {"output_index", output_index_},
-                                {"content_index", 0},
-                                {"part",
-                                 {{"type", "output_text"},
-                                  {"text", ""},
-                                  {"annotations", Json::array()}}}});
+                open_message_item();
             }
             item_text_ += d.content;
-            send_event("response.output_text.delta",
-                       Json{{"type", "response.output_text.delta"},
-                            {"item_id", active_item_id_},
-                            {"output_index", output_index_},
-                            {"content_index", 0},
-                            {"delta", d.content}});
+            send_typed("response.output_text.delta",
+                       {{"item_id", active_item_id_},
+                        {"output_index", output_index_},
+                        {"content_index", 0},
+                        {"delta", d.content}});
         }
         if (d.tool_call.has_value()) {
             const text::ToolCallDelta& tc = *d.tool_call;
@@ -181,24 +154,22 @@ class ResponsesSseWriter final : public SseWriter {
                 item_tool_ = text::ToolCall{
                     tc.id.value_or("call_" + std::to_string(tc.index)), tc.name.value_or(""), ""};
                 active_item_id_ = "fc_" + job_id_ + "_" + std::to_string(output_index_);
-                send_event("response.output_item.added",
-                           Json{{"type", "response.output_item.added"},
-                                {"output_index", output_index_},
-                                {"item",
-                                 {{"id", active_item_id_},
-                                  {"type", "function_call"},
-                                  {"status", "in_progress"},
-                                  {"call_id", item_tool_.id},
-                                  {"name", item_tool_.name},
-                                  {"arguments", ""}}}});
+                send_typed("response.output_item.added",
+                           {{"output_index", output_index_},
+                            {"item",
+                             {{"id", active_item_id_},
+                              {"type", "function_call"},
+                              {"status", "in_progress"},
+                              {"call_id", item_tool_.id},
+                              {"name", item_tool_.name},
+                              {"arguments", ""}}}});
             }
             if (!tc.arguments.empty()) {
                 item_tool_.arguments += tc.arguments;
-                send_event("response.function_call_arguments.delta",
-                           Json{{"type", "response.function_call_arguments.delta"},
-                                {"item_id", active_item_id_},
-                                {"output_index", output_index_},
-                                {"delta", tc.arguments}});
+                send_typed("response.function_call_arguments.delta",
+                           {{"item_id", active_item_id_},
+                            {"output_index", output_index_},
+                            {"delta", tc.arguments}});
             }
         }
     }
@@ -207,52 +178,30 @@ class ResponsesSseWriter final : public SseWriter {
                 const std::optional<std::string>&, int output_tokens, int cached_tokens,
                 int reasoning_tokens, int) override {
         const bool is_incomplete = finish_reason.has_value() && *finish_reason == "length";
-        if (item_ == Item::none && completed_output_.empty()) {
-            ++output_index_;
-            item_ = Item::message;
-            item_text_.clear();
-            active_item_id_ = "msg_" + job_id_ + "_" + std::to_string(output_index_);
-            send_event("response.output_item.added",
-                       Json{{"type", "response.output_item.added"},
-                            {"output_index", output_index_},
-                            {"item",
-                             {{"id", active_item_id_},
-                              {"type", "message"},
-                              {"status", "in_progress"},
-                              {"role", "assistant"},
-                              {"content", Json::array()}}}});
-            send_event("response.content_part.added",
-                       Json{{"type", "response.content_part.added"},
-                            {"item_id", active_item_id_},
-                            {"output_index", output_index_},
-                            {"content_index", 0},
-                            {"part",
-                             {{"type", "output_text"},
-                              {"text", ""},
-                              {"annotations", Json::array()}}}});
-        }
+        if (item_ == Item::none && completed_output_.empty()) open_message_item();
         close_item(is_incomplete ? "incomplete" : "completed");
         const std::string status = is_incomplete ? "incomplete" : "completed";
-        Json terminal{{"id", "resp_" + job_id_},
-                      {"object", "response"},
-                      {"created_at", created_},
-                      {"status", status},
-                      {"model", model_id_},
-                      {"output", completed_output_},
-                      {"usage",
-                       {{"input_tokens", input_tokens_},
-                        {"input_tokens_details",
-                         {{"cached_tokens", std::clamp(cached_tokens, 0, std::max(0, input_tokens_))}}},
-                        {"output_tokens", output_tokens},
-                        {"output_tokens_details",
-                         {{"reasoning_tokens",
-                           std::clamp(reasoning_tokens, 0, std::max(0, output_tokens))}}},
-                        {"total_tokens", input_tokens_ + output_tokens}}}};
+        Json terminal{
+            {"id", "resp_" + job_id_},
+            {"object", "response"},
+            {"created_at", created_},
+            {"status", status},
+            {"model", model_id_},
+            {"output", completed_output_},
+            {"usage",
+             {{"input_tokens", input_tokens_},
+              {"input_tokens_details",
+               {{"cached_tokens", std::clamp(cached_tokens, 0, std::max(0, input_tokens_))}}},
+              {"output_tokens", output_tokens},
+              {"output_tokens_details",
+               {{"reasoning_tokens",
+                 std::clamp(reasoning_tokens, 0, std::max(0, output_tokens))}}},
+              {"total_tokens", input_tokens_ + output_tokens}}}};
         if (is_incomplete) {
             terminal["incomplete_details"] = Json{{"reason", "max_output_tokens"}};
         }
-        const char* event_name = is_incomplete ? "response.incomplete" : "response.completed";
-        send_event(event_name, Json{{"type", event_name}, {"response", std::move(terminal)}});
+        send_typed(is_incomplete ? "response.incomplete" : "response.completed",
+                   {{"response", std::move(terminal)}});
     }
 
     void fail(std::string_view message, int output_tokens, int status) override {
@@ -267,91 +216,93 @@ class ResponsesSseWriter final : public SseWriter {
                            : status == 503 ? "server_busy"
                                            : "server_error";
         failed["error"] = Json{{"code", code}, {"message", message}};
-        send_event("response.failed",
-                   Json{{"type", "response.failed"}, {"response", std::move(failed)}});
+        send_typed("response.failed", {{"response", std::move(failed)}});
     }
 
   private:
     enum class Item { none, reasoning, message, function_call };
 
-    void send_event(std::string_view event, Json payload) {
+    void send_typed(std::string_view event, Json payload) {
+        payload["type"] = event;
         payload["sequence_number"] = seq_++;
         sink_.write(sse_event_frame(event, payload));
     }
 
+    void open_message_item() {
+        ++output_index_;
+        item_ = Item::message;
+        item_text_.clear();
+        active_item_id_ = "msg_" + job_id_ + "_" + std::to_string(output_index_);
+        send_typed("response.output_item.added",
+                   {{"output_index", output_index_},
+                    {"item",
+                     {{"id", active_item_id_},
+                      {"type", "message"},
+                      {"status", "in_progress"},
+                      {"role", "assistant"},
+                      {"content", Json::array()}}}});
+        send_typed("response.content_part.added",
+                   {{"item_id", active_item_id_},
+                    {"output_index", output_index_},
+                    {"content_index", 0},
+                    {"part", {{"type", "output_text"}, {"text", ""}, {"annotations", Json::array()}}}});
+    }
+
     void close_item(std::string_view item_status = "completed") {
         if (item_ == Item::none) return;
+        Json done_item;
         if (item_ == Item::reasoning) {
-            send_event("response.reasoning_summary_text.done",
-                       Json{{"type", "response.reasoning_summary_text.done"},
-                            {"item_id", active_item_id_},
-                            {"output_index", output_index_},
-                            {"summary_index", 0},
-                            {"text", item_reasoning_}});
+            send_typed("response.reasoning_summary_text.done",
+                       {{"item_id", active_item_id_},
+                        {"output_index", output_index_},
+                        {"summary_index", 0},
+                        {"text", item_reasoning_}});
             Json part{{"type", "summary_text"}, {"text", item_reasoning_}};
-            send_event("response.reasoning_summary_part.done",
-                       Json{{"type", "response.reasoning_summary_part.done"},
-                            {"item_id", active_item_id_},
-                            {"output_index", output_index_},
-                            {"summary_index", 0},
-                            {"part", part}});
-            Json done_item{{"id", active_item_id_},
-                           {"type", "reasoning"},
-                           {"status", item_status},
-                           {"summary", Json::array({std::move(part)})}};
-            send_event("response.output_item.done",
-                       Json{{"type", "response.output_item.done"},
-                            {"output_index", output_index_},
-                            {"item", done_item}});
-            completed_output_.push_back(std::move(done_item));
+            send_typed("response.reasoning_summary_part.done",
+                       {{"item_id", active_item_id_},
+                        {"output_index", output_index_},
+                        {"summary_index", 0},
+                        {"part", part}});
+            done_item = {{"id", active_item_id_},
+                         {"type", "reasoning"},
+                         {"status", item_status},
+                         {"summary", Json::array({std::move(part)})}};
         } else if (item_ == Item::message) {
-            send_event("response.output_text.done",
-                       Json{{"type", "response.output_text.done"},
-                            {"item_id", active_item_id_},
-                            {"output_index", output_index_},
-                            {"content_index", 0},
-                            {"text", item_text_}});
-            Json part{{"type", "output_text"},
-                      {"text", item_text_},
-                      {"annotations", Json::array()}};
-            send_event("response.content_part.done",
-                       Json{{"type", "response.content_part.done"},
-                            {"item_id", active_item_id_},
-                            {"output_index", output_index_},
-                            {"content_index", 0},
-                            {"part", part}});
-            Json done_item{{"id", active_item_id_},
-                           {"type", "message"},
-                           {"status", item_status},
-                           {"role", "assistant"},
-                           {"content", Json::array({std::move(part)})}};
-            send_event("response.output_item.done",
-                       Json{{"type", "response.output_item.done"},
-                            {"output_index", output_index_},
-                            {"item", done_item}});
-            completed_output_.push_back(std::move(done_item));
+            send_typed("response.output_text.done",
+                       {{"item_id", active_item_id_},
+                        {"output_index", output_index_},
+                        {"content_index", 0},
+                        {"text", item_text_}});
+            Json part{{"type", "output_text"}, {"text", item_text_}, {"annotations", Json::array()}};
+            send_typed("response.content_part.done",
+                       {{"item_id", active_item_id_},
+                        {"output_index", output_index_},
+                        {"content_index", 0},
+                        {"part", part}});
+            done_item = {{"id", active_item_id_},
+                         {"type", "message"},
+                         {"status", item_status},
+                         {"role", "assistant"},
+                         {"content", Json::array({std::move(part)})}};
         } else if (item_ == Item::function_call) {
             const std::string final_args =
                 item_tool_.arguments.empty() ? std::string("{}") : item_tool_.arguments;
-            send_event("response.function_call_arguments.done",
-                       Json{{"type", "response.function_call_arguments.done"},
-                            {"item_id", active_item_id_},
-                            {"output_index", output_index_},
-                            {"name", item_tool_.name},
-                            {"arguments", final_args}});
-            Json done_item{{"id", active_item_id_},
-                           {"type", "function_call"},
-                           {"status", item_status},
-                           {"call_id", item_tool_.id},
-                           {"name", item_tool_.name},
-                           {"arguments", final_args}};
-            send_event("response.output_item.done",
-                       Json{{"type", "response.output_item.done"},
-                            {"output_index", output_index_},
-                            {"item", done_item}});
-            completed_output_.push_back(std::move(done_item));
+            send_typed("response.function_call_arguments.done",
+                       {{"item_id", active_item_id_},
+                        {"output_index", output_index_},
+                        {"name", item_tool_.name},
+                        {"arguments", final_args}});
+            done_item = {{"id", active_item_id_},
+                         {"type", "function_call"},
+                         {"status", item_status},
+                         {"call_id", item_tool_.id},
+                         {"name", item_tool_.name},
+                         {"arguments", final_args}};
             closed_tool_indices_.insert(active_tool_index_);
         }
+        send_typed("response.output_item.done",
+                   {{"output_index", output_index_}, {"item", done_item}});
+        completed_output_.push_back(std::move(done_item));
         item_ = Item::none;
     }
 

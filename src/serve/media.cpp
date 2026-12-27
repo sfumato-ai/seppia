@@ -2,11 +2,42 @@
 
 #include "core/log.h"
 #include "core/math.h"
+#include "core/url.h"
 #include "engine/kv_pool.h"
 
+#include <algorithm>
+#include <limits>
 #include <utility>
 
 namespace seppia::serve {
+
+bool fetch_remote_image_bytes(std::string_view uri, std::chrono::steady_clock::time_point deadline,
+                              CancelToken cancel, std::vector<uint8_t>& out,
+                              std::string& err_out) {
+    if (cancel.is_requested()) return false;
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+        err_out = "image URL fetch deadline exceeded";
+        return false;
+    }
+    const auto rem_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    url::FetchOptions fopts{};
+    fopts.timeout_ms =
+        static_cast<int>(std::clamp<int64_t>(rem_ms, 1, std::numeric_limits<int>::max()));
+    fopts.cancel = cancel;
+    try {
+        url::FetchResult fetched = url::fetch(uri, fopts);
+        if (cancel.is_requested()) return false;
+        out = std::move(fetched.body);
+        return true;
+    } catch (const std::exception& e) {
+        if (cancel.is_requested()) return false;
+        if (!log::is_zdr()) log::warn(std::string("serve: image URL fetch rejected: ") + e.what());
+        err_out = "failed to fetch image URL";
+        return false;
+    }
+}
 
 namespace {
 

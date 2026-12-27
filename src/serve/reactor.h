@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/os.h"
+#include "serve/pipeline.h"
 
 #include <atomic>
 #include <chrono>
@@ -62,16 +63,10 @@ struct HttpResponse {
     void set_header(std::string name, std::string value);
 };
 
-enum class SsePumpStatus : uint8_t {
-    more = 0,
-    eof_clean = 1,
-    abort_close = 2,
-};
-
 struct SseStreamOps {
     std::vector<std::pair<std::string, std::string>> headers;
     std::function<bool(std::string& out)> pump;
-    std::function<SsePumpStatus(std::string& out)> pump_ex;
+    std::function<PumpStatus(std::string& out)> pump_ex;
     std::function<bool()> abort_if_stalled;
     std::function<void()> on_disconnect;
 };
@@ -99,13 +94,12 @@ struct ConnState {
     bool in_reactor = false;
     std::size_t expected_body_bytes = 0;
     std::size_t chunk_wire_bytes = 0;
-    std::size_t write_offset = 0;
     std::size_t linger_drained_bytes = 0;
     std::chrono::steady_clock::time_point phase_started_at{};
     std::chrono::steady_clock::time_point last_write_at{};
     std::string read_buf;
     std::string decoded_body;
-    std::string write_buf;
+    WriteBuf write_buf;
     HttpRequest pending_req;
     SseStreamOps sse;
     std::function<void()> disconnect_cb;
@@ -172,6 +166,9 @@ class AsyncServer {
     bool is_running() const noexcept;
     void start();
     void run();
+    void stop_accept() noexcept;
+    void stop_parse_pool() noexcept;
+    void stop_reactors() noexcept;
     void stop() noexcept;
 
     void set_max_connections(int max_connections) noexcept;

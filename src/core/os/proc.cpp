@@ -31,6 +31,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <bcrypt.h>
 #if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_AMD64))
 #include <intrin.h>
 #endif
@@ -42,6 +43,7 @@
 #include <unistd.h>
 #if defined(__linux__)
 #include <dirent.h>
+#include <sys/random.h>
 #endif
 #ifdef __APPLE__
 #include <sys/sysctl.h>
@@ -541,6 +543,63 @@ void unset_env(const char* name) {
     std::lock_guard lk(posix_env_mutex());
     ::unsetenv(name);
 #endif
+}
+
+std::string cuda_visible_devices() { return env_var("CUDA_VISIBLE_DEVICES"); }
+
+bool try_random_bytes(std::span<std::byte> dst) noexcept {
+    if (dst.empty()) return true;
+#if defined(_WIN32)
+    std::size_t off = 0;
+    while (off < dst.size()) {
+        const ULONG chunk =
+            static_cast<ULONG>(std::min<std::size_t>(dst.size() - off, std::size_t{1} << 24));
+        if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(dst.data() + off), chunk,
+                            BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+            return false;
+        }
+        off += static_cast<std::size_t>(chunk);
+    }
+    return true;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    ::arc4random_buf(dst.data(), dst.size());
+    return true;
+#else
+    std::size_t off = 0;
+#if defined(__linux__)
+    while (off < dst.size()) {
+        const ssize_t n = ::getrandom(dst.data() + off, dst.size() - off, 0);
+        if (n > 0) {
+            off += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == ENOSYS) break;
+        return false;
+    }
+    if (off == dst.size()) return true;
+#endif
+    const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    while (off < dst.size()) {
+        const ssize_t n = ::read(fd, dst.data() + off, dst.size() - off);
+        if (n > 0) {
+            off += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        ::close(fd);
+        return false;
+    }
+    ::close(fd);
+    return true;
+#endif
+}
+
+void random_bytes(std::span<std::byte> dst) {
+    if (!try_random_bytes(dst)) {
+        throw std::runtime_error("os::random_bytes: OS CSPRNG failed");
+    }
 }
 
 uint64_t process_id() noexcept {

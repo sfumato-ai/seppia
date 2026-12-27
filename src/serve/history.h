@@ -134,6 +134,7 @@ class StatsHistory {
     bool attach_sse(AsyncResponseHandle handle,
                     std::vector<std::pair<std::string, std::string>> headers, int max_events = 0);
     std::size_t sse_subscriber_count() const;
+    std::size_t recent_request_count() const noexcept;
     void close_all_sse() noexcept;
 
     Json history_json(const Metrics* metrics = nullptr) const;
