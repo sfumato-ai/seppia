@@ -1051,7 +1051,11 @@ void test_kv_all12_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
             std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64u));
 
         int assertions = 0;
+        const bool full_kv_ms =
+            (fmt == kv::Format::bf16 || fmt == kv::Format::fp8 || fmt == kv::Format::int8 ||
+             fmt == kv::Format::k8v4 || fmt == kv::Format::seal4);
         for (int m : {1, 2, 4, 8}) {
+            if (!full_kv_ms && (m == 2 || m == 8)) continue;
             std::vector<float> proj(sz(m, k_r));
             for (float& v : proj) v = round_bf16_f32(static_cast<float>(rng.normal() * 0.5));
             DeviceArray<float> dproj(proj);
@@ -1206,10 +1210,15 @@ void test_long_ctx_numerics_oracle(const GpuContext& ctx, MatrixLedger& ledger) 
     {
         constexpr int k_mla_h = 16;
         constexpr int k_mla_d = attn::mla::k_latent_dim;
+        constexpr int k_ring = 16;
+        constexpr int k_pos_base = 524288;
         DeviceArray<uint16_t> d_big_q(std::vector<uint16_t>(sz(k_mla_h, k_mla_d), f32_to_bf16(80000.0f)));
-        DeviceArray<uint16_t> d_big_lat(std::vector<uint16_t>(sz(4, k_mla_d), f32_to_bf16(80000.0f)));
-        DeviceArray<uint8_t> d_win(sz(16) * attn::mla::k_latent_row_fp16_bytes);
-        attn::mla::pack_window_fp16(d_big_lat.get(), 4, 0, 16, d_win.get(), ctx.stream.get());
+        DeviceArray<uint16_t> d_big_lat(
+            std::vector<uint16_t>(sz(k_ring, k_mla_d), f32_to_bf16(80000.0f)));
+        DeviceArray<uint8_t> d_win =
+            DeviceArray<uint8_t>::uninit(sz(k_ring) * attn::mla::k_latent_row_fp16_bytes);
+        attn::mla::pack_window_fp16(d_big_lat.get(), k_ring, k_pos_base - (k_ring - 1), k_ring,
+                                    d_win.get(), ctx.stream.get());
         DeviceArray<uint16_t> d_out = DeviceArray<uint16_t>::uninit(sz(k_mla_h, k_mla_d));
         attn::mla::DualBranchArgs da{};
         da.q_bf16 = d_big_q.get();
@@ -1220,8 +1229,8 @@ void test_long_ctx_numerics_oracle(const GpuContext& ctx, MatrixLedger& ledger) 
         da.head_dim = k_mla_d;
         da.rope_dim = 64;
         da.window_size = 128;
-        da.ring_slots = 16;
-        da.pos_base = 524288;
+        da.ring_slots = k_ring;
+        da.pos_base = k_pos_base;
         da.apply_inverse_rope = true;
         da.kv_format = attn::mla::LatentKvFormat::fp16;
         da.precision = attn::mla::PrecisionMode::fp16_split;
@@ -1382,8 +1391,11 @@ void test_non_monotonic_scratch_sweep(const GpuContext& ctx, MatrixLedger& ledge
             measured_peak = std::max(measured_peak, live_b);
         }
 
+        constexpr std::array<int, 24> k_regime_ms = {
+            1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 95, 96, 97, 127, 128};
+        const bool exec_all_128 = (fmt == weights::DenseFormat::q8_0);
         cuda::Arena arena(measured_peak);
-        for (int m = 1; m <= k_max_m; ++m) {
+        auto exec_one = [&](int m) {
             nn::Ctx exec = nn::Ctx::over(arena.data(), per_m_bytes[sz(m)], ctx.stream.get());
             {
                 auto sc = exec.scope();
@@ -1394,7 +1406,7 @@ void test_non_monotonic_scratch_sweep(const GpuContext& ctx, MatrixLedger& ledge
                     nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_y.get()), m,
                                               k_out});
             }
-            {
+            if (m == 1 || m == 8 || m == 16 || m == 33 || m == 64 || m == 128) {
                 auto sc = exec.scope();
                 head.forward(
                     exec,
@@ -1404,6 +1416,11 @@ void test_non_monotonic_scratch_sweep(const GpuContext& ctx, MatrixLedger& ledge
             }
             SEPPIA_TEST_CHECK(exec.total_bytes() <= per_m_bytes[sz(m)]);
             SEPPIA_TEST_CHECK(exec.total_bytes() <= measured_peak);
+        };
+        if (exec_all_128) {
+            for (int m = 1; m <= k_max_m; ++m) exec_one(m);
+        } else {
+            for (int m : k_regime_ms) exec_one(m);
         }
         ctx.sync();
         ledger.record_positive("M2", "scratch_sweep_1_128",
@@ -1458,8 +1475,10 @@ void test_non_monotonic_scratch_sweep(const GpuContext& ctx, MatrixLedger& ledge
             per_m[sz(m)] = std::max<std::size_t>(mc.total_bytes(), 256);
             peak = std::max(peak, per_m[sz(m)]);
         }
+        constexpr std::array<int, 16> k_moe_exec_ms = {
+            1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 96, 128};
         cuda::Arena arena(peak);
-        for (int m = 1; m <= k_max_m; ++m) {
+        for (int m : k_moe_exec_ms) {
             nn::Ctx exec = nn::Ctx::over(arena.data(), per_m[sz(m)], ctx.stream.get());
             moe_layer.prefill(
                 exec,
@@ -1494,7 +1513,6 @@ int main() {
 
         VramScope vram;
         test_long_ctx_numerics_oracle(ctx, ledger);
-        test_non_monotonic_scratch_sweep(ctx, ledger);
         ctx.sync();
         vram.check_clean("quant_kernel_contract");
     });

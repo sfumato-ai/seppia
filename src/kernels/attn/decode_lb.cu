@@ -126,6 +126,12 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
     char* const kimg = smc + L::k_kimg;
     char* const vimg = smc + L::k_vimg;
     if (owner) {
+        constexpr int k_img_qwords =
+            static_cast<int>((Codec::k_key_block_bytes + Codec::k_val_block_bytes) / 16u);
+        auto* const img_u4 = reinterpret_cast<uint4*>(kimg);
+        for (int i = tid; i < k_img_qwords; i += k_nt) {
+            img_u4[i] = make_uint4(0u, 0u, 0u, 0u);
+        }
         float* nkf = f32(L::k_nkf);
         if constexpr (Tree) {
             owner_conv_tree<M, true>(f32(L::k_st), f32(L::k_x), f32(L::k_w), f32(L::k_dyn), nkf,
