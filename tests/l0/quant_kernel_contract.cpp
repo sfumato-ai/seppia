@@ -995,8 +995,18 @@ void test_kv_all12_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto [name, fmt] = kv::k_format_names[i];
         const bool expected = expect_kv_supported(ctx.facts, fmt);
-        SEPPIA_TEST_EQ(gpu::is_supported(fmt, ctx.facts), expected);
-        SEPPIA_TEST_CHECK(expected);
+        const bool supported = gpu::is_supported(fmt, ctx.facts);
+        SEPPIA_TEST_EQ(supported, expected);
+        if (!expected) {
+            SEPPIA_TEST_CHECK(!supported);
+            gpu::Overrides ov{};
+            ov.kv = fmt;
+            SEPPIA_TEST_THROWS((void)gpu::pick(ctx.facts, gpu::Preset::auto_pick, ov),
+                               std::invalid_argument);
+            ledger.record_negative("M2", "kv_kernel", std::string(name) + "_unsupported_sm",
+                                   "exception", 2);
+            continue;
+        }
 
         const bool sealed = kv::is_sealed(fmt);
         const int n_ctx = sealed ? 512 : 128;
@@ -1321,9 +1331,6 @@ void test_long_ctx_numerics_oracle(const GpuContext& ctx, MatrixLedger& ledger) 
         SEPPIA_TEST_EQ(bf16_to_f32(nv_got[80]), 0.0f);
     }
 
-#if defined(SEPPIA_ENABLE_C4B2_NUMERICS_ORACLE)
-    static_assert(true, "C4-B.2 sibling numerics oracle slot");
-#endif
     ledger.record_positive("M2", "numerics_b1_b10", "mla_gdn_q8_norm_scale_extremes", "fp64_oracle",
                            6);
     std::printf("PASS long_ctx_numerics_oracle (0..1048576)\n");

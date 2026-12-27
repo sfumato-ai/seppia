@@ -874,7 +874,11 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
                                        ? *parsed_kv
                                        : parse::named("--quant", raw, kv::k_format_names, fmt);
             } else if (comp == "vision") {
-                opt.overrides.vision = parse::named("--quant", raw, gpu::k_vision_format_names, fmt);
+                const auto parsed_vision = gpu::parse_vision(fmt);
+                opt.overrides.vision =
+                    parsed_vision.has_value()
+                        ? *parsed_vision
+                        : parse::named("--quant", raw, gpu::k_vision_format_names, fmt);
             } else {
                 parse::fail("--quant", raw,
                             "unknown component '" + comp +

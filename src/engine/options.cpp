@@ -112,9 +112,15 @@ void apply_quant_spec(std::string_view key, std::string_view raw, gpu::Overrides
         } else if (comp == "drafter" || comp == "draft") {
             overrides.draft = parse::named(key, raw, k_drafter_quant_names, fmt);
         } else if (comp == "kv") {
-            overrides.kv = parse::named(key, raw, kv::k_format_names, fmt);
+            const auto parsed_kv = kv::parse(fmt);
+            overrides.kv = parsed_kv.has_value()
+                               ? *parsed_kv
+                               : parse::named(key, raw, kv::k_format_names, fmt);
         } else if (comp == "vision") {
-            overrides.vision = parse::named(key, raw, gpu::k_vision_format_names, fmt);
+            const auto parsed_vision = gpu::parse_vision(fmt);
+            overrides.vision = parsed_vision.has_value()
+                                   ? *parsed_vision
+                                   : parse::named(key, raw, gpu::k_vision_format_names, fmt);
         } else {
             parse::fail(key, raw,
                         "unknown component '" + comp +

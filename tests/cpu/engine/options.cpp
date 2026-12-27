@@ -254,6 +254,13 @@ void test_cli_quant_flags() {
         SEPPIA_TEST_CHECK(opt_mx.overrides.vision == gpu::VisionFormat::mxfp8);
         const Options opt_nv4 = parse_engine_args({"seppia", "model", "--quant", "vision=nvfp4"});
         SEPPIA_TEST_CHECK(opt_nv4.overrides.vision == gpu::VisionFormat::nvfp4);
+        const Options opt_w4a8 = parse_engine_args({"seppia", "model", "--quant", "vision=w4a8"});
+        SEPPIA_TEST_CHECK(opt_w4a8.overrides.vision == gpu::VisionFormat::int4);
+        {
+            test::ScopedEnv env_q("SEPPIA_QUANT", "vision=w4a8");
+            const Options opt_env = parse_engine_args({"seppia", "model"});
+            SEPPIA_TEST_CHECK(opt_env.overrides.vision == gpu::VisionFormat::int4);
+        }
     }
     {
         const Options opt_def = parse_engine_args({"seppia", "model"});

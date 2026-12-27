@@ -126,6 +126,10 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
     char* const kimg = smc + L::k_kimg;
     char* const vimg = smc + L::k_vimg;
     if (owner) {
+        static_assert(L::k_kimg % 16 == 0 &&
+                          L::k_vimg == L::k_kimg + static_cast<int>(Codec::k_key_block_bytes) &&
+                          ((Codec::k_key_block_bytes + Codec::k_val_block_bytes) % 16u) == 0u,
+                      "kimg+vimg must be 16B aligned and contiguous");
         constexpr int k_img_qwords =
             static_cast<int>((Codec::k_key_block_bytes + Codec::k_val_block_bytes) / 16u);
         auto* const img_u4 = reinterpret_cast<uint4*>(kimg);
