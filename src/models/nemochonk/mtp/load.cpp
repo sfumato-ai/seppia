@@ -895,6 +895,8 @@ void MtpDrafter::alloc_kv_and_buffers(int max_ctx_tokens, Stream stream) {
 void MtpDrafter::ensure_prompt_tok_cap(int tokens) {
     if (tokens <= prompt_tok_cap_ && dev_prompt_toks_ != nullptr) return;
     const int cap = std::max(tokens, 64);
+    dev_prompt_toks_ = nullptr;
+    prompt_tok_cap_ = 0;
     prompt_tok_arena_.resize(static_cast<std::size_t>(cap) * sizeof(int32_t), rt_.stream());
     dev_prompt_toks_ = static_cast<int32_t*>(prompt_tok_arena_.data());
     prompt_tok_cap_ = cap;
