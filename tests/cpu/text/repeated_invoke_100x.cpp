@@ -305,18 +305,7 @@ std::string oracle_collapse(const OJson& tools, std::string_view emitted) {
 
 bool oracle_has_string_param(const OJson& tools, std::string_view fn_name, std::string_view param) {
     if (!tools.is_array()) return false;
-    for (const OJson& tool : tools) {
-        if (!tool.is_object()) continue;
-        const auto type_it = tool.find("type");
-        if (type_it != tool.end() && *type_it == "namespace") continue;
-        const OJson* fn = &tool;
-        if (const auto fit = tool.find("function"); fit != tool.end() && fit->is_object()) {
-            fn = &*fit;
-        }
-        const auto nit = fn->find("name");
-        if (nit == fn->end() || !nit->is_string() || nit->get_ref<const std::string&>() != fn_name) {
-            continue;
-        }
+    const auto has_string = [&](const OJson* fn) {
         const OJson* params = nullptr;
         if (const auto pit = fn->find("parameters"); pit != fn->end()) {
             params = &*pit;
@@ -330,8 +319,31 @@ bool oracle_has_string_param(const OJson& tools, std::string_view fn_name, std::
         if (field_it == props_it->end() || !field_it->is_object()) return false;
         const auto ft = field_it->find("type");
         return ft != field_it->end() && ft->is_string() && ft->get_ref<const std::string&>() == "string";
+    };
+    const auto function = [](const OJson& tool) {
+        const auto it = tool.find("function");
+        return it != tool.end() && it->is_object() ? &*it : &tool;
+    };
+    std::vector<const OJson*> matches;
+    for (const OJson& tool : tools) {
+        if (!tool.is_object()) continue;
+        if (!tool.contains("type") || tool.at("type") != "namespace") {
+            const OJson* fn = function(tool);
+            if (fn->contains("name") && fn->at("name") == fn_name) return has_string(fn);
+            continue;
+        }
+        if (!tool.contains("name") || !tool.at("name").is_string() ||
+            !tool.contains("tools") || !tool.at("tools").is_array()) continue;
+        const auto& ns = tool.at("name").get_ref<const std::string&>();
+        if (ns.empty()) continue;
+        for (const OJson& member : tool.at("tools")) {
+            const OJson* fn = function(member);
+            if (!fn->contains("name") || !fn->at("name").is_string()) continue;
+            const auto& name = fn->at("name").get_ref<const std::string&>();
+            if (!name.empty() && ns + "." + name == fn_name) matches.push_back(fn);
+        }
     }
-    return false;
+    return matches.size() == 1 && has_string(matches.front());
 }
 
 OJson make_openai_fn(std::string_view name, OJson props) {
@@ -446,9 +458,44 @@ void test_algebraic_collapse_oracle_and_permutations() {
         SEPPIA_TEST_EQ(oracle_collapse(ns_tools, emitted), std::string(expected));
         const ToolCall tc = run_single_invoke(fmt, ns_tools, "search", emitted, "v", "123");
         SEPPIA_TEST_EQ(tc.name, std::string(expected));
-        SEPPIA_TEST_EQ(tc.arguments, emitted == "search" ? std::string(R"({"v":"123"})")
-                                                         : std::string(R"({"v":123})"));
+        const bool expect_str = expected == "search" || expected == "search.search" ||
+                                expected == "search.deep.find";
+        SEPPIA_TEST_EQ(tc.arguments, expect_str ? std::string(R"({"v":"123"})")
+                                               : std::string(R"({"v":123})"));
     }
+
+    const OJson deep = {{"type", "namespace"}, {"name", "search.deep"},
+                        {"tools", OJson::array({make_flat_fn("find", str_prop)})}};
+    const auto invoke = [&](const OJson& tools, std::string_view value) {
+        return run_single_invoke(fmt, tools, "search.deep.find", "search.deep.find", "v", value);
+    };
+    for (const std::string_view value : {"false", "null"}) {
+        const ToolCall tc = invoke(OJson::array({deep}), value);
+        SEPPIA_TEST_EQ(OJson::parse(tc.arguments).at("v"), OJson(value));
+    }
+    const OJson direct = make_openai_fn("search.deep.find", {{"v", {{"type", "integer"}}}});
+    for (const OJson& other : {direct, ns_with_member}) {
+        for (const auto& tools : {OJson::array({deep, other}), OJson::array({other, deep})}) {
+            SEPPIA_TEST_EQ(invoke(tools, "123").arguments, std::string(R"({"v":123})"));
+        }
+    }
+
+    OJson numeric = deep;
+    numeric["tools"][0] = make_flat_fn("find", {{"v", {{"type", "integer"}}}});
+    const OJson direct_str = make_openai_fn("search.deep.find", str_prop);
+    for (const auto& tools : {OJson::array({numeric, direct_str}), OJson::array({direct_str, numeric})}) {
+        SEPPIA_TEST_EQ(invoke(tools, "123").arguments, std::string(R"({"v":"123"})"));
+    }
+
+    const std::string repeated = "1</atem:parameter>\n<atem:parameter name=\"v\">2";
+    const auto duplicate = invoke(OJson::array({numeric}), repeated);
+    const OJson literal = {{"v", repeated + "</atem:parameter>\n"}};
+    SEPPIA_TEST_EQ(duplicate.arguments, literal.dump());
+
+    OJson open = deep;
+    open["tools"][0]["parameters"]["additionalProperties"] = true;
+    const auto extra = invoke(OJson::array({open}), "123</atem:parameter>\n<atem:parameter name=\"limit\">7");
+    SEPPIA_TEST_EQ(extra.arguments, std::string(R"({"v":"123","limit":7})"));
 
     const std::array<OJson, 2> empty_name_namespaces = {
         OJson::array({OJson{{"type", "namespace"},

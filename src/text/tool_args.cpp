@@ -76,17 +76,36 @@ const Json* resolve_json_pointer(const Json& root, std::string_view ref) {
     return cur;
 }
 
-const Json* function_params_root(const Json& tools, std::string_view function) {
+const Json* function_params_root(const Json& tools, std::string_view function, bool include_members) {
     if (!tools.is_array()) return nullptr;
-    for (const Json& tool : tools) {
-        if (is_namespace(tool)) continue;
-        const Json& func = function_object(tool);
-        if (declared_name(func) != function) continue;
+    const auto parameters = [](const Json& func) {
         const Json* params = detail::get_field(func, "parameters");
         if (params == nullptr) params = detail::get_field(func, "input_schema");
         return params != nullptr && params->is_object() ? params : nullptr;
+    };
+    const Json* member = nullptr;
+    bool ambiguous = false;
+    for (const Json& tool : tools) {
+        if (!is_namespace(tool)) {
+            const Json& func = function_object(tool);
+            if (declared_name(func) == function) return parameters(func);
+            continue;
+        }
+        if (!include_members) continue;
+        const std::string_view ns = declared_name(tool);
+        if (ns.empty() || !function.starts_with(ns) || function.size() <= ns.size() + 1 ||
+            function[ns.size()] != '.') continue;
+        const Json* members = detail::get_field(tool, "tools");
+        if (members == nullptr || !members->is_array()) continue;
+        const std::string_view name = function.substr(ns.size() + 1);
+        for (const Json& entry : *members) {
+            const Json& func = function_object(entry);
+            if (declared_name(func) != name) continue;
+            ambiguous = member != nullptr;
+            member = &func;
+        }
     }
-    return nullptr;
+    return member != nullptr && !ambiguous ? parameters(*member) : nullptr;
 }
 
 template <class OnPropsFn>
@@ -255,11 +274,7 @@ bool starts_with_or_is_prefix_of_tag(std::string_view tail, const TagToolSpec& s
     return false;
 }
 
-}  // namespace
-
-ToolSchemaView find_tool_param_schema(const Json& tools, std::string_view function,
-                                      std::string_view param) {
-    const Json* root = function_params_root(tools, function);
+ToolSchemaView param_schema(const Json* root, std::string_view param) {
     if (root == nullptr) return {};
     std::vector<const Json*> visited;
     const std::string key(param);
@@ -270,8 +285,15 @@ ToolSchemaView find_tool_param_schema(const Json& tools, std::string_view functi
     return {found, root};
 }
 
+}  // namespace
+
+ToolSchemaView find_tool_param_schema(const Json& tools, std::string_view function,
+                                      std::string_view param) {
+    return param_schema(function_params_root(tools, function, false), param);
+}
+
 bool tool_has_schema_properties(const Json& tools, std::string_view function) {
-    const Json* root = function_params_root(tools, function);
+    const Json* root = function_params_root(tools, function, false);
     if (root == nullptr) return false;
     std::vector<const Json*> visited;
     return walk_object_schema(*root, *root, 0, visited, [&](const Json& props) -> const Json* {
@@ -282,7 +304,7 @@ bool tool_has_schema_properties(const Json& tools, std::string_view function) {
 ParamKind classify_tool_param(const Json& tools, std::string_view function, std::string_view param,
                               std::optional<bool> attr) {
     if (attr.has_value()) return {*attr, false};
-    const ToolSchemaView view = find_tool_param_schema(tools, function, param);
+    const ToolSchemaView view = param_schema(function_params_root(tools, function, true), param);
     if (view.schema == nullptr) return {};
     std::vector<const Json*> visited;
     return classify_schema_impl(*view.schema, view.root, 0, visited);
