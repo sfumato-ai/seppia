@@ -67,6 +67,7 @@ RAW_MEM_GET_INFO_ALLOWED_PREFIXES = ("src/core/",)
 RAW_DEVICE_VRAM_INFO_DIRS = ("src/models/", "src/nn/", "src/tier/", "src/engine/", "src/lora/", "src/edit/")
 MODELS_HOST_STEMS = frozenset({"probe", "prompt", "names", "arch", "registry", "host_table", "suffix", "config"})
 PERF_LOG_ALLOWED_FILES = {"src/core/perf.cpp"}
+UNCHECKED_JSON_PARSE_ALLOWED_FILES = {"src/core/json.h"}
 MODEL_LEAK_LEGACY_ALLOWLIST: dict[str, int] = {
     "src/edit/edit.h": 1,
     "src/lora/stack_parse.cpp": 1,
@@ -108,6 +109,9 @@ NOTE_SHADOW_RE = re.compile(
 )
 RAW_PERF_LOG_RE = re.compile(
     r'\b(?:log::(?:info|warn|error|debug|record)|std::(?:fprintf|printf|fwrite)|fprintf|printf|fwrite)\s*\([^;\n]*"\[seppia:perf(?::warn)?\]'
+)
+UNCHECKED_JSON_PARSE_RE = re.compile(
+    r"\b(?:nlohmann::(?:basic_|ordered_)?json|OJson|JsonT?)::parse\s*\("
 )
 
 ALLOW_RE = re.compile(r"//\s*(?:perf-lint-ok:\s*(.+)|perf-lint:\s*allow\s*\(([^)]+)\))")
@@ -2526,6 +2530,15 @@ def scan_file(
                     ln,
                     "raw-seppia-perf-log",
                     "raw [seppia:perf] log outside src/core/perf.cpp; route through perf::state()",
+                )
+            )
+        if rel not in UNCHECKED_JSON_PARSE_ALLOWED_FILES and UNCHECKED_JSON_PARSE_RE.search(code):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "unchecked-json-parse",
+                    "raw nlohmann::json::parse() outside src/core/json.h; use parse::json_checked() or parse::try_json_checked()",
                 )
             )
         if rel.startswith("src/models/") and (m := RAW_MOE_CHUNK_LIMIT_RE.search(code)):

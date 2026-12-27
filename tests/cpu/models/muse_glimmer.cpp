@@ -1182,7 +1182,6 @@ void test_issue598_commentary_backtick_and_grammar() {
 
     const text::ChatDialect& dialect = mg::chat_dialect();
     SEPPIA_TEST_EQ(dialect.tool_text_channel, std::string_view("commentary"));
-    SEPPIA_TEST_EQ(dialect.thinking_channel_alt, std::string_view(""));
 
     const text::ChatFormat byte_fmt = test::make_muse_glimmer_chat_format();
     const text::ChatFormat bpe_fmt =

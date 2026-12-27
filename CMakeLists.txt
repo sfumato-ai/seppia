@@ -260,8 +260,8 @@ seppia_static_library(seppia_tier_host
 seppia_link(seppia_tier_host PUBLIC seppia_core_host)
 
 seppia_static_library(seppia_text
+  src/text/channels.cpp
   src/text/chat.cpp
-  src/text/chat_frame.cpp
   src/text/chat_stream.cpp
   src/text/chat_tool.cpp
   src/text/grammar.cpp
@@ -269,6 +269,7 @@ seppia_static_library(seppia_text
   src/text/pretokenize.cpp
   src/text/pyjson.cpp
   src/text/tokenizer.cpp
+  src/text/tool_args.cpp
   src/text/unicode.cpp
 )
 seppia_link(seppia_text PUBLIC seppia_core_host nlohmann_json::nlohmann_json)

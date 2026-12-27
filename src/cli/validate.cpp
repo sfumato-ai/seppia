@@ -3,7 +3,7 @@
 #include "cli/commands.h"
 #include "cli/validate_core.h"
 #include "core/os.h"
-#include "core/parse.h"
+#include "core/json.h"
 #include "engine/validate.h"
 #include "seppia/engine.h"
 #include "models/common/registry.h"
@@ -59,14 +59,12 @@ struct Gaps {
 };
 
 nlohmann::json load_json(const std::filesystem::path& path) {
-    std::ifstream in(path);
-    if (!in) throw std::runtime_error("cannot open " + os::path_utf8(path));
-    return nlohmann::json::parse(in);
+    return parse::json_checked<nlohmann::json>(os::read_text(path));
 }
 
 nlohmann::ordered_json prompt_messages(const nlohmann::json& item) {
     if (item.contains("messages")) {
-        return nlohmann::ordered_json::parse(item.at("messages").dump());
+        return parse::json_checked<nlohmann::ordered_json>(item.at("messages").dump());
     }
     return nlohmann::ordered_json::array(
         {{{"role", "user"}, {"content", item.at("prompt").get<std::string>()}}});

@@ -5,7 +5,7 @@
 #include "core/checkpoint.h"
 #include "core/gguf.h"
 #include "core/os.h"
-#include "core/parse.h"
+#include "core/json.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "models/common/dflash2_config.h"

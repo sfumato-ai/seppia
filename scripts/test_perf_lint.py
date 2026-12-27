@@ -1770,6 +1770,37 @@ def test_raw_memcpy_batch() -> None:
         assert not core_hits, core_hits
 
 
+def test_unchecked_json_parse() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_json_parse_") as td:
+        root = Path(td)
+        bad_cli = write_case(
+            root,
+            "src/cli/bad.cpp",
+            "\n".join(
+                [
+                    "auto a = nlohmann::json::parse(raw);",
+                    "auto b = nlohmann::ordered_json::parse(raw);",
+                    "auto c = Json::parse(raw);",
+                    "auto d = JsonT::parse(raw);",
+                    "auto e = OJson::parse(raw);",
+                    "auto ok = parse::json_checked<nlohmann::json>(raw);",
+                    "auto ok2 = parse::try_json_checked<nlohmann::json>(raw);",
+                ]
+            )
+            + "\n",
+        )
+        hits = [f for f in perf_lint.scan_file(bad_cli, root=root) if f.rule == "unchecked-json-parse"]
+        assert [h.line for h in hits] == [1, 2, 3, 4, 5], hits
+
+        ok_leaf = write_case(
+            root,
+            "src/core/json.h",
+            "template <class JsonT> JsonT f(std::string_view r) { return JsonT::parse(r); }\n",
+        )
+        leaf_hits = [f for f in perf_lint.scan_file(ok_leaf, root=root) if f.rule == "unchecked-json-parse"]
+        assert not leaf_hits, leaf_hits
+
+
 def test_empty_tree_fails_closed() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_empty_") as td:
         findings, counts = perf_lint.scan_tree(Path(td))
@@ -1818,9 +1849,10 @@ def main() -> int:
     test_s11_zero_shortfall_collapse()
     test_s12_zero_floor_vram_query_and_nn_static_gpu_buffer()
     test_raw_memcpy_batch()
+    test_unchecked_json_parse()
     test_empty_tree_fails_closed()
     test_live_repo_clean()
-    print("PASS test_perf_lint (36/36)")
+    print("PASS test_perf_lint (37/37)")
     return 0
 
 

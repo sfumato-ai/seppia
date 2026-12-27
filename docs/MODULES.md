@@ -88,7 +88,8 @@ seppia (single CLI binary: src/cli)
 | `check.h` | `seppia` | `SEPPIA_UNREACHABLE()`, `SEPPIA_CHECK()` host boundary invariant macros |
 | `convert.h` | `seppia` | Exact `bf16_to_f32`, `f32_to_bf16`, `f16_to_f32`, `f32_to_f16` (uses unified `weights::Storage` — no duplicate `DType`) |
 | `math.h` | `seppia::math` | `align_up()`, `ceil_div()`, `splitmix64()` |
-| `parse.h` | `seppia::parse` | `fail()`, `ascii_lower()`, `named()`, `name_of()`, `bytes()` |
+| `parse.h`, `parse.cpp` | `seppia::parse` | `fail()`, `ascii_lower()`, `named()`, `name_of()`, `bytes()`, `check_json_depth()` (100% `<nlohmann/json.hpp>`-free) |
+| `json.h` | `seppia::parse` | Dedicated JSON leaf (`json_checked()`, `try_json_checked()`, sole allowed `nlohmann::json::parse` site enforced by `unchecked-json-parse`) |
 | `string_map.h` | `seppia` | Transparent heterogeneous `StringHash` and `StringMap<V>` for zero-alloc `string_view` lookups |
 | `bump.h` | `seppia` | Dual-pass `Bump::measure()` / `over()` / `fork()` / `take_max()` |
 | `layout.h`, `layout.cpp` | `seppia::layout` | `Slot`, `Placement`, `pack_slots()` greedy largest-first lifetime interval packer |
@@ -152,8 +153,8 @@ Every kernel header exposes a `Workspace` struct + CPU-callable `WorkspaceBytes 
 ### `src/text/`, `src/image/`, `src/engine/`, `src/serve/`, `src/cli/`, `web/`
 | Folder & Files | Library | Namespace | One-Line Job |
 |---|---|---|---|
-| `src/text/{unicode,pyjson,jinja,tokenizer,chat,grammar}.{h,cpp}`, `chat_internal.h`, `chat_stream.cpp` | `seppia_text` [CPU] | `seppia::text` | Transparent `string_view` BPE tokenizer (+ GGUF embedded loader), Jinja templates, O(1) incremental `StreamParser`, `pyjson`, XGrammar integration |
-| `src/image/{image.h,image.cpp,resize.cpp,stb_image_impl.cpp}` | `seppia_image` [CPU] | `seppia::image` | PNG/JPEG/GIF/BMP/WebP decode (ARM64-safe `libwebp` config), fast RGB `memcpy`, alpha checkerboard, flat box-filter resize, content-hash token IDs |
+| `src/text/{unicode,pyjson,jinja,tokenizer,chat,channels,tool_args,grammar}.{h,cpp}`, `limits.h`, `chat_internal.h`, `chat_stream.cpp`, `chat_tool.{h,cpp}` | `seppia_text` [CPU] | `seppia::text` | Transparent `string_view` BPE tokenizer (+ GGUF embedded loader), Jinja templates, `limits.h` parser/stream bounds, unified `text::Channels` & reversible `text::ThinkState`, `text::coerce_tool_args`, O(1) incremental `StreamParser`, `pyjson`, XGrammar integration |
+| `src/image/{image.h,image.cpp,resize.cpp,stb_image_impl.cpp}` | `seppia_image` [CPU] | `seppia::image` | PNG/JPEG/GIF/BMP/WebP decode (`image::DecodeScope` budget RAII, unified `image::exif_orientation`, ARM64-safe `libwebp`), fast RGB `memcpy`, alpha checkerboard, flat box-filter resize, content-hash token IDs |
 | `src/engine/{options,scheduler,session,fake}.{h,cpp}` | `seppia_engine_host` [CPU] | `seppia` | Single `Options` parser (only non-CLI `getenv` site), FIFO `Scheduler` (`CancelToken` cancellation), 4-tier prefix-reuse `Session`, `FakeEngine` |
 | `src/engine/{live.cpp,validate.h,validate.cpp}` | `seppia_engine_cuda` [CUDA `.cpp`] | `seppia` | Live GPU engine (`open_engine()`), `[seppia:perf]` emit, and `validate` logits driver |
 | `src/serve/{admin,chat,history,http,i18n,metrics,openai,openapi,protocol,reactor,router,telemetry,trace}.{h,cpp}`, `{anthropic,completions,responses}.cpp`, `auth.h`, `web/index.html` -> `${CMAKE_BINARY_DIR}/generated/serve/web_ui.h` | `seppia_serve` [CPU] | `seppia::serve` | OpenAI `/v1/chat/completions`, `/v1/completions` & `/v1/responses`, Anthropic `/v1/messages`, OpenAPI 3.1.0 `GET /openapi.json`, constant-time API key auth (`auth.h`), unified SSE/protocol layer (`protocol.{h,cpp}`), structured outputs, `logprobs`, `/health`, `/v1/models`, `GET /v1/stats`, `GET /v1/logs`, `GET /` seppia chat UI |

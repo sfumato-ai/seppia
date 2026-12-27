@@ -2,7 +2,7 @@
 
 #include "core/log.h"
 #include "core/os.h"
-#include "core/parse.h"
+#include "core/json.h"
 #include "serve/chat.h"
 
 #include <algorithm>
@@ -87,7 +87,8 @@ bool validate_adapter_config_in_jail(const std::filesystem::path& canonical_lora
         return false;
     }
     try {
-        const auto parsed = nlohmann::json::parse(raw);
+        const auto parsed =
+            parse::json_checked<nlohmann::json>(raw, 32, k_max_adapter_config_bytes);
         if (!parsed.is_object()) {
             http_status_out = 400;
             err_out = "adapter_config.json must be a JSON object";
@@ -195,7 +196,7 @@ bool validate_safetensors_header(const std::filesystem::path& path, std::string&
         return false;
     }
     try {
-        const auto parsed = nlohmann::json::parse(hdr);
+        const auto parsed = parse::json_checked<nlohmann::json>(hdr);
         if (!parsed.is_object()) {
             err_out = "invalid safetensors file: header is not a JSON object";
             return false;

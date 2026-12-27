@@ -1,12 +1,13 @@
 #include "text/chat_tool.h"
 
 #include "core/parse.h"
+#include "text/limits.h"
 #include "text/pyjson.h"
+#include "text/tool_args.h"
 #include "text/unicode.h"
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <utility>
 
 namespace seppia::text::detail {
@@ -168,216 +169,6 @@ void erase_to_next_tag(std::string& buf) {
     buf.erase(0, lt == std::string::npos ? buf.size() : lt);
 }
 
-const Json& function_object(const Json& tool) {
-    const Json* func = get_field(tool, "function");
-    return func != nullptr && func->is_object() ? *func : tool;
-}
-
-std::string_view declared_name(const Json& func) {
-    const Json* name = get_field(func, "name");
-    return name != nullptr && name->is_string()
-               ? std::string_view(name->get_ref<const std::string&>())
-               : std::string_view{};
-}
-
-bool is_dotted_repeat(std::string_view name, std::string_view unit) noexcept {
-    if (unit.empty() || !name.starts_with(unit)) return false;
-    name.remove_prefix(unit.size());
-    while (name.starts_with('.') && name.substr(1).starts_with(unit)) {
-        name.remove_prefix(unit.size() + 1u);
-    }
-    return name.empty();
-}
-
-bool is_namespace(const Json& tool) {
-    const Json* type = get_field(tool, "type");
-    return type != nullptr && *type == "namespace";
-}
-
-std::string collapse_repeated_name(const Json& tools, std::string_view name) {
-    if (!tools.is_array()) return std::string(name);
-    std::string collapsed;
-    const auto consider = [&](std::string_view declared) {
-        if (declared.size() > collapsed.size() && is_dotted_repeat(name, declared)) {
-            collapsed.assign(declared);
-        }
-    };
-    for (const Json& tool : tools) {
-        if (!is_namespace(tool)) {
-            consider(declared_name(function_object(tool)));
-            continue;
-        }
-        const std::string_view ns = declared_name(tool);
-        if (ns.empty() || !name.starts_with(ns)) continue;
-        const Json* members = get_field(tool, "tools");
-        if (members == nullptr || !members->is_array()) continue;
-        const std::string prefix = std::string(ns) + ".";
-        for (const Json& member : *members) {
-            const std::string_view fn = declared_name(function_object(member));
-            if (!fn.empty()) consider(prefix + std::string(fn));
-        }
-    }
-    if (collapsed.empty() || collapsed == name) return std::string(name);
-    const bool is_ambiguous = std::any_of(tools.begin(), tools.end(), [&](const Json& tool) {
-        if (!is_namespace(tool)) return false;
-        const std::string_view ns = declared_name(tool);
-        return ns.size() >= collapsed.size() && name.size() > ns.size() && name.starts_with(ns) &&
-               name[ns.size()] == '.';
-    });
-    return is_ambiguous ? std::string(name) : collapsed;
-}
-
-constexpr int k_max_schema_depth = 16;
-
-const Json* resolve_json_pointer(const Json& root, std::string_view ref) {
-    if (ref == "#") return &root;
-    if (!ref.starts_with("#/")) return nullptr;
-    const Json* cur = &root;
-    std::size_t pos = 2;
-    while (pos <= ref.size()) {
-        const std::size_t slash = ref.find('/', pos);
-        const std::string_view raw_seg =
-            slash == std::string_view::npos ? ref.substr(pos) : ref.substr(pos, slash - pos);
-        std::string seg;
-        seg.reserve(raw_seg.size());
-        for (std::size_t i = 0; i < raw_seg.size(); ++i) {
-            if (raw_seg[i] == '~' && i + 1 < raw_seg.size()) {
-                if (raw_seg[i + 1] == '1') {
-                    seg.push_back('/');
-                    ++i;
-                    continue;
-                }
-                if (raw_seg[i + 1] == '0') {
-                    seg.push_back('~');
-                    ++i;
-                    continue;
-                }
-            }
-            seg.push_back(raw_seg[i]);
-        }
-        if (cur->is_object()) {
-            const auto it = cur->find(seg);
-            if (it == cur->end()) return nullptr;
-            cur = &*it;
-        } else {
-            return nullptr;
-        }
-        if (slash == std::string_view::npos) break;
-        pos = slash + 1;
-    }
-    return cur;
-}
-
-const Json* function_params_root(const Json& tools, std::string_view function) {
-    if (!tools.is_array()) return nullptr;
-    for (const Json& tool : tools) {
-        if (is_namespace(tool)) continue;
-        const Json& func = function_object(tool);
-        if (declared_name(func) != function) continue;
-        const Json* params = get_field(func, "parameters");
-        if (params == nullptr) params = get_field(func, "input_schema");
-        return params != nullptr && params->is_object() ? params : nullptr;
-    }
-    return nullptr;
-}
-
-const Json* find_param_in_object_schema(const Json& node, const Json& root, std::string_view param,
-                                        int depth, std::vector<const Json*>& visited) {
-    if (!node.is_object() || depth > k_max_schema_depth) return nullptr;
-    if (std::find(visited.begin(), visited.end(), &node) != visited.end()) return nullptr;
-    visited.push_back(&node);
-    const auto pop_guard = [&] { visited.pop_back(); };
-
-    if (const Json* ref = get_field(node, "$ref"); ref != nullptr && ref->is_string()) {
-        if (const Json* target = resolve_json_pointer(root, ref->get_ref<const std::string&>())) {
-            if (const Json* found =
-                    find_param_in_object_schema(*target, root, param, depth + 1, visited)) {
-                pop_guard();
-                return found;
-            }
-        }
-    }
-    if (const Json* props = get_field(node, "properties");
-        props != nullptr && props->is_object()) {
-        if (const auto it = props->find(std::string(param)); it != props->end()) {
-            pop_guard();
-            return &*it;
-        }
-    }
-    for (const char* comb : {"allOf", "anyOf", "oneOf"}) {
-        const Json* branches = get_field(node, comb);
-        if (branches == nullptr || !branches->is_array()) continue;
-        for (const Json& branch : *branches) {
-            if (const Json* found =
-                    find_param_in_object_schema(branch, root, param, depth + 1, visited)) {
-                pop_guard();
-                return found;
-            }
-        }
-    }
-    pop_guard();
-    return nullptr;
-}
-
-struct ParamSchemaView {
-    const Json* schema = nullptr;
-    const Json* root = nullptr;
-};
-
-ParamSchemaView param_schema_view(const Json& tools, std::string_view function,
-                                  std::string_view param) {
-    const Json* root = function_params_root(tools, function);
-    if (root == nullptr) return {};
-    std::vector<const Json*> visited;
-    const Json* found = find_param_in_object_schema(*root, *root, param, 0, visited);
-    return {found, root};
-}
-
-const Json* param_schema(const Json& tools, std::string_view function, std::string_view param) {
-    return param_schema_view(tools, function, param).schema;
-}
-
-bool object_schema_has_any_properties(const Json& node, const Json& root, int depth,
-                                      std::vector<const Json*>& visited) {
-    if (!node.is_object() || depth > k_max_schema_depth) return false;
-    if (std::find(visited.begin(), visited.end(), &node) != visited.end()) return false;
-    visited.push_back(&node);
-    const auto done = [&](bool res) {
-        visited.pop_back();
-        return res;
-    };
-    if (const Json* ref = get_field(node, "$ref"); ref != nullptr && ref->is_string()) {
-        if (const Json* target = resolve_json_pointer(root, ref->get_ref<const std::string&>())) {
-            if (object_schema_has_any_properties(*target, root, depth + 1, visited)) {
-                return done(true);
-            }
-        }
-    }
-    if (const Json* props = get_field(node, "properties");
-        props != nullptr && props->is_object() && !props->empty()) {
-        return done(true);
-    }
-    for (const char* comb : {"allOf", "anyOf", "oneOf"}) {
-        const Json* branches = get_field(node, comb);
-        if (branches == nullptr || !branches->is_array()) continue;
-        for (const Json& branch : *branches) {
-            if (object_schema_has_any_properties(branch, root, depth + 1, visited)) {
-                return done(true);
-            }
-        }
-    }
-    return done(false);
-}
-
-bool function_has_schema_properties(const Json& tools, std::string_view function) {
-    const Json* root = function_params_root(tools, function);
-    if (root == nullptr) return false;
-    std::vector<const Json*> visited;
-    return object_schema_has_any_properties(*root, *root, 0, visited);
-}
-
-constexpr std::size_t k_max_value_probe_bytes = 192;
-
 enum class HeaderStatus : uint8_t { incomplete, matched, rejected };
 
 struct ParsedHeader {
@@ -396,7 +187,7 @@ ParsedHeader parse_tag_header(std::string_view input, std::string_view open,
     if (!input.starts_with(open)) return {};
     const std::string_view tail = input.substr(open.size());
     const std::string_view bounded =
-        tail.substr(0, std::min(tail.size(), k_max_value_probe_bytes));
+        tail.substr(0, std::min(tail.size(), limits::k_max_value_probe_bytes));
     const std::size_t close_pos = bounded.find(close);
     const std::string_view scan =
         close_pos == std::string_view::npos ? bounded : bounded.substr(0, close_pos);
@@ -404,7 +195,7 @@ ParsedHeader parse_tag_header(std::string_view input, std::string_view open,
         if (ch == '\r' || ch == '\n' || ch == '<') return {};
     }
     if (close_pos == std::string_view::npos) {
-        return tail.size() >= k_max_value_probe_bytes
+        return tail.size() >= limits::k_max_value_probe_bytes
                    ? ParsedHeader{}
                    : ParsedHeader{HeaderStatus::incomplete, {}, 0};
     }
@@ -425,198 +216,6 @@ std::pair<std::string_view, std::optional<bool>> strip_param_string_attr(
     return {parse::trim_ascii(raw), is_string_attr};
 }
 
-struct StringSchemaKind {
-    bool is_string = false;
-    bool is_nullable = false;
-};
-
-bool is_null_only_schema(const Json& schema, const Json* root, int depth,
-                         std::vector<const Json*>& visited) {
-    if (!schema.is_object() || depth > k_max_schema_depth) return false;
-    if (std::find(visited.begin(), visited.end(), &schema) != visited.end()) return false;
-    visited.push_back(&schema);
-    if (const Json* ref = get_field(schema, "$ref");
-        ref != nullptr && ref->is_string() && root != nullptr) {
-        if (const Json* target = resolve_json_pointer(*root, ref->get_ref<const std::string&>())) {
-            const bool res = is_null_only_schema(*target, root, depth + 1, visited);
-            visited.pop_back();
-            return res;
-        }
-    }
-    const Json* type = get_field(schema, "type");
-    if (type != nullptr && type->is_string()) {
-        const bool res = (*type == "null");
-        visited.pop_back();
-        return res;
-    }
-    if (type != nullptr && type->is_array()) {
-        const bool res = !type->empty() &&
-                         std::all_of(type->begin(), type->end(),
-                                     [](const Json& t) { return t == "null"; });
-        visited.pop_back();
-        return res;
-    }
-    if (const Json* c = get_field(schema, "const"); c != nullptr) {
-        const bool res = c->is_null();
-        visited.pop_back();
-        return res;
-    }
-    if (const Json* values = get_field(schema, "enum");
-        values != nullptr && values->is_array() && !values->empty()) {
-        const bool res = std::all_of(values->begin(), values->end(),
-                                     [](const Json& v) { return v.is_null(); });
-        visited.pop_back();
-        return res;
-    }
-    visited.pop_back();
-    return false;
-}
-
-StringSchemaKind classify_string_schema_impl(const Json& schema, const Json* root, int depth,
-                                             std::vector<const Json*>& visited) {
-    if (!schema.is_object() || depth > k_max_schema_depth) return {};
-    if (std::find(visited.begin(), visited.end(), &schema) != visited.end()) return {};
-    visited.push_back(&schema);
-    const auto finish = [&](StringSchemaKind r) {
-        visited.pop_back();
-        return r;
-    };
-
-    const Json* nullable_field = get_field(schema, "nullable");
-    const bool nullable_flag =
-        nullable_field != nullptr && nullable_field->is_boolean() && nullable_field->get<bool>();
-
-    if (const Json* ref = get_field(schema, "$ref");
-        ref != nullptr && ref->is_string() && root != nullptr) {
-        if (const Json* target = resolve_json_pointer(*root, ref->get_ref<const std::string&>())) {
-            StringSchemaKind sub = classify_string_schema_impl(*target, root, depth + 1, visited);
-            if (sub.is_string) sub.is_nullable = sub.is_nullable || nullable_flag;
-            return finish(sub);
-        }
-        return finish({});
-    }
-
-    const Json* type = get_field(schema, "type");
-    if (type != nullptr && type->is_string()) {
-        return finish({*type == "string", *type == "string" && nullable_flag});
-    }
-    if (type != nullptr && type->is_array()) {
-        bool has_str = false;
-        bool has_null = nullable_flag;
-        for (const Json& t : *type) {
-            if (t == "null") {
-                has_null = true;
-            } else if (t == "string") {
-                has_str = true;
-            } else {
-                return finish({});
-            }
-        }
-        return finish({has_str, has_str && has_null});
-    }
-    if (const Json* all_of = get_field(schema, "allOf");
-        all_of != nullptr && all_of->is_array() && !all_of->empty()) {
-        bool found_str = false;
-        bool all_nullable = true;
-        for (const Json& branch : *all_of) {
-            if (!branch.is_object()) continue;
-            const StringSchemaKind sub =
-                classify_string_schema_impl(branch, root, depth + 1, visited);
-            if (sub.is_string) {
-                found_str = true;
-                all_nullable = all_nullable && sub.is_nullable;
-            } else if (const Json* bt = get_field(branch, "type");
-                       bt != nullptr && bt->is_string() && *bt != "string") {
-                return finish({});
-            }
-        }
-        if (found_str) return finish({true, nullable_flag || all_nullable});
-    }
-    for (const char* union_key : {"anyOf", "oneOf"}) {
-        const Json* branches = get_field(schema, union_key);
-        if (branches == nullptr || !branches->is_array() || branches->empty()) continue;
-        bool has_str = false;
-        bool has_null = nullable_flag;
-        for (const Json& branch : *branches) {
-            if (!branch.is_object()) return finish({});
-            if (is_null_only_schema(branch, root, depth + 1, visited)) {
-                has_null = true;
-                continue;
-            }
-            const StringSchemaKind sub =
-                classify_string_schema_impl(branch, root, depth + 1, visited);
-            if (!sub.is_string) return finish({});
-            has_str = true;
-            has_null = has_null || sub.is_nullable;
-        }
-        return finish({has_str, has_str && has_null});
-    }
-    if (const Json* c = get_field(schema, "const"); c != nullptr && c->is_string()) {
-        return finish({true, nullable_flag});
-    }
-    const Json* values = get_field(schema, "enum");
-    if (type == nullptr && values != nullptr && values->is_array() && !values->empty()) {
-        bool has_str = false;
-        bool has_null = nullable_flag;
-        for (const Json& v : *values) {
-            if (v.is_null()) {
-                has_null = true;
-            } else if (v.is_string()) {
-                has_str = true;
-            } else {
-                return finish({});
-            }
-        }
-        return finish({has_str, has_str && has_null});
-    }
-    return finish({});
-}
-
-StringSchemaKind classify_string_schema(const Json& schema, const Json* root = nullptr) {
-    std::vector<const Json*> visited;
-    return classify_string_schema_impl(schema, root, 0, visited);
-}
-
-StringSchemaKind param_string_kind(const Json& tools, std::string_view function,
-                                   std::string_view param, std::optional<bool> attr) {
-    if (attr.has_value()) return {*attr, false};
-    const ParamSchemaView view = param_schema_view(tools, function, param);
-    if (view.schema == nullptr) return {};
-    return classify_string_schema(*view.schema, view.root);
-}
-
-bool starts_with_or_is_prefix_of_tag(std::string_view tail, const TagToolSpec& spec) noexcept {
-    for (const std::string_view tag : {spec.param_close, spec.invoke_close, spec.param_open}) {
-        if (tag.empty()) continue;
-        if (tail.starts_with(tag) || tag.starts_with(tail)) return true;
-    }
-    return false;
-}
-
-bool can_still_be_nullable_literal(std::string_view raw, const TagToolSpec& spec) noexcept {
-    if (spec.unwrap_param_newlines && raw.starts_with('\n')) raw.remove_prefix(1);
-    while (!raw.empty() &&
-           (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '\r' || raw.front() == '\n')) {
-        raw.remove_prefix(1);
-    }
-    if (raw.empty()) return true;
-    constexpr std::string_view k_null = "null";
-    constexpr std::string_view k_none = "None";
-    if (raw.size() <= 4u) {
-        return k_null.starts_with(raw) || k_none.starts_with(raw);
-    }
-    if (raw.starts_with(k_null) || raw.starts_with(k_none)) {
-        std::string_view tail = raw.substr(4);
-        while (!tail.empty() &&
-               (tail.front() == ' ' || tail.front() == '\t' || tail.front() == '\r' ||
-                tail.front() == '\n')) {
-            tail.remove_prefix(1);
-        }
-        return tail.empty() || starts_with_or_is_prefix_of_tag(tail, spec);
-    }
-    return false;
-}
-
 std::size_t trim_trailing_utf8_split(std::string_view buf, std::size_t cut) noexcept {
     std::size_t steps = 0;
     while (cut > 0 && cut < buf.size() && steps < 3u &&
@@ -625,33 +224,6 @@ std::size_t trim_trailing_utf8_split(std::string_view buf, std::size_t cut) noex
         ++steps;
     }
     return cut;
-}
-
-std::string coerce_param(const Json& tools, std::string_view function, std::string_view param,
-                         std::string_view raw, bool force_non_string) {
-    const ParamSchemaView view =
-        force_non_string ? ParamSchemaView{} : param_schema_view(tools, function, param);
-    const StringSchemaKind sk =
-        view.schema != nullptr ? classify_string_schema(*view.schema, view.root) : StringSchemaKind{};
-    if (sk.is_string) {
-        if (sk.is_nullable) {
-            const std::string_view lit = parse::trim_ascii(raw);
-            if (lit == "null" || lit == "None") return "null";
-        }
-        return py::json_dumps(Json(std::string(raw)));
-    }
-    const std::string_view lit = parse::trim_ascii(raw);
-    if (lit == "True") return "true";
-    if (lit == "False") return "false";
-    if (lit == "None") return "null";
-    try {
-        const Json value = py::json_loads(raw, true);
-        if (!value.is_number_float() || std::isfinite(value.get<double>())) {
-            return py::json_dumps(value, true);
-        }
-    } catch (const py::JsonDecodeError&) {
-    }
-    return py::json_dumps(Json(std::string(raw)));
 }
 
 std::size_t find_tag_respecting_json_strings(std::string_view body, std::string_view tag) {
@@ -1017,7 +589,7 @@ TagToolParser::CloseVerdict TagToolParser::validate_close_tail(std::string_view 
         return CloseVerdict::confirm_close;
     }
     if (ws.empty()) {
-        return (is_eof || after_close.size() >= k_max_value_probe_bytes)
+        return (is_eof || after_close.size() >= limits::k_max_value_probe_bytes)
                    ? CloseVerdict::confirm_close
                    : CloseVerdict::need_more;
     }
@@ -1028,8 +600,8 @@ TagToolParser::CloseVerdict TagToolParser::validate_close_tail(std::string_view 
         return CloseVerdict::reject_literal;
     }
     const std::size_t max_tag = max_tag_bytes();
-    const std::string_view probe =
-        after_close.substr(0, std::min(after_close.size(), k_max_value_probe_bytes + max_tag));
+    const std::string_view probe = after_close.substr(
+        0, std::min(after_close.size(), limits::k_max_value_probe_bytes + max_tag));
     std::size_t next_block = std::string_view::npos;
     bool next_block_incomplete = false;
     const std::string_view block_tag = open_tag_.empty() ? tag_spec_.invoke_open : open_tag_;
@@ -1069,8 +641,9 @@ TagToolParser::CloseVerdict TagToolParser::validate_close_tail(std::string_view 
     if (next_block != std::string_view::npos && !next_block_incomplete) {
         return CloseVerdict::confirm_close;
     }
-    return (is_eof || after_close.size() >= k_max_value_probe_bytes) ? CloseVerdict::confirm_close
-                                                                     : CloseVerdict::need_more;
+    return (is_eof || after_close.size() >= limits::k_max_value_probe_bytes)
+               ? CloseVerdict::confirm_close
+               : CloseVerdict::need_more;
 }
 
 TagToolParser::CloseVerdict TagToolParser::validate_invoke_tail(std::string_view after_invoke,
@@ -1078,7 +651,8 @@ TagToolParser::CloseVerdict TagToolParser::validate_invoke_tail(std::string_view
                                                                 bool is_eof) const {
     const auto incomplete = [&](std::size_t n) noexcept {
         if (is_eof) return CloseVerdict::confirm_close;
-        return n >= k_max_value_probe_bytes ? CloseVerdict::reject_literal : CloseVerdict::need_more;
+        return n >= limits::k_max_value_probe_bytes ? CloseVerdict::reject_literal
+                                                    : CloseVerdict::need_more;
     };
     const std::string_view ws = lstrip_unicode(after_invoke);
     if (ws.empty()) return incomplete(after_invoke.size());
@@ -1111,12 +685,12 @@ TagToolParser::CloseVerdict TagToolParser::validate_invoke_tail(std::string_view
                 }
             }
             const std::string_view probe_hdr = after_hdr.substr(
-                0, std::min(after_hdr.size(), k_max_value_probe_bytes + max_tag_bytes()));
+                0, std::min(after_hdr.size(), limits::k_max_value_probe_bytes + max_tag_bytes()));
             const std::size_t i2 = tag_spec_.invoke_close.empty()
                                        ? std::string_view::npos
                                        : probe_hdr.find(tag_spec_.invoke_close);
             if (i2 == std::string_view::npos) {
-                if (is_eof || after_invoke.size() >= k_max_value_probe_bytes) {
+                if (is_eof || after_invoke.size() >= limits::k_max_value_probe_bytes) {
                     return CloseVerdict::confirm_close;
                 }
                 return CloseVerdict::need_more;
@@ -1182,16 +756,17 @@ TagToolParser::CloseVerdict TagToolParser::validate_next_param(std::string_view 
                                                                const Json& tools) const {
     const bool is_seen =
         std::find(seen_params_.begin(), seen_params_.end(), param_name) != seen_params_.end();
-    const ParamSchemaView cur_view = param_schema_view(tools, active_fn_name_, param_key_);
+    const ToolSchemaView cur_view = find_tool_param_schema(tools, active_fn_name_, param_key_);
     const bool cur_is_string_like =
         is_streaming_string_ || is_probing_nullable_string_ ||
         (!param_is_string_.has_value() &&
          (cur_view.schema == nullptr ||
-          classify_string_schema(*cur_view.schema, cur_view.root).is_string));
+          classify_tool_param(tools, active_fn_name_, param_key_).is_string));
     if (is_seen && cur_is_string_like) return CloseVerdict::reject_literal;
 
-    const bool has_schema = function_has_schema_properties(tools, active_fn_name_);
-    const bool declared = has_schema && param_schema(tools, active_fn_name_, param_name) != nullptr;
+    const bool has_schema = tool_has_schema_properties(tools, active_fn_name_);
+    const bool declared =
+        has_schema && find_tool_param_schema(tools, active_fn_name_, param_name).schema != nullptr;
     if (has_schema && !declared && !has_string_attr) return CloseVerdict::reject_literal;
     if (has_explicit_close && declared) {
         if (after_param_open.empty()) {
@@ -1201,15 +776,16 @@ TagToolParser::CloseVerdict TagToolParser::validate_next_param(std::string_view 
     }
 
     const std::string_view probe_body = after_param_open.substr(
-        0, std::min(after_param_open.size(), k_max_value_probe_bytes + max_tag_bytes()));
+        0, std::min(after_param_open.size(), limits::k_max_value_probe_bytes + max_tag_bytes()));
     const std::size_t p2 = find_tag_respecting_json_strings(probe_body, tag_spec_.param_close);
     const std::size_t i2 = find_tag_respecting_json_strings(probe_body, tag_spec_.invoke_close);
     if (p2 < i2) {
         const std::string_view after_p2 =
             lstrip_unicode(after_param_open.substr(p2 + tag_spec_.param_close.size()));
         if (after_p2.empty()) {
-            return (is_eof || probe_bytes >= k_max_value_probe_bytes) ? CloseVerdict::confirm_close
-                                                                      : CloseVerdict::need_more;
+            return (is_eof || probe_bytes >= limits::k_max_value_probe_bytes)
+                       ? CloseVerdict::confirm_close
+                       : CloseVerdict::need_more;
         }
         if (!tag_spec_.invoke_close.empty() && after_p2.starts_with(tag_spec_.invoke_close)) {
             return validate_invoke_tail(after_p2.substr(tag_spec_.invoke_close.size()),
@@ -1246,8 +822,8 @@ TagToolParser::CloseVerdict TagToolParser::validate_next_param(std::string_view 
         return validate_invoke_tail(after_param_open.substr(i2 + tag_spec_.invoke_close.size()),
                                     nested_active, is_eof);
     }
-    return (is_eof || probe_bytes >= k_max_value_probe_bytes) ? CloseVerdict::confirm_close
-                                                              : CloseVerdict::need_more;
+    return (is_eof || probe_bytes >= limits::k_max_value_probe_bytes) ? CloseVerdict::confirm_close
+                                                                      : CloseVerdict::need_more;
 }
 
 TagToolParser::CloseVerdict TagToolParser::classify_value_close(std::size_t pos,
@@ -1263,8 +839,8 @@ TagToolParser::CloseVerdict TagToolParser::classify_value_close(std::size_t pos,
         if (!is_eof && scan_.same_line_param_depth > 0) return CloseVerdict::reject_literal;
         const auto incomplete = [&]() noexcept {
             if (is_eof) return CloseVerdict::confirm_close;
-            return tail.size() >= k_max_value_probe_bytes ? CloseVerdict::reject_literal
-                                                          : CloseVerdict::need_more;
+            return tail.size() >= limits::k_max_value_probe_bytes ? CloseVerdict::reject_literal
+                                                                  : CloseVerdict::need_more;
         };
         const std::string_view ws = lstrip_unicode(tail);
         if (ws.empty()) return incomplete();
@@ -1309,21 +885,22 @@ TagToolParser::CloseVerdict TagToolParser::classify_value_close(std::size_t pos,
         parse_tag_header(from_tag, tag_spec_.param_open, tag_spec_.param_name_close);
     if (pm.status == HeaderStatus::rejected) return CloseVerdict::reject_literal;
     if (pm.status == HeaderStatus::incomplete) {
-        return (is_eof || from_tag.size() >= k_max_value_probe_bytes) ? CloseVerdict::reject_literal
-                                                                      : CloseVerdict::need_more;
+        return (is_eof || from_tag.size() >= limits::k_max_value_probe_bytes)
+                   ? CloseVerdict::reject_literal
+                   : CloseVerdict::need_more;
     }
     const auto [name, attr] = strip_param_string_attr(pm.inner, tag_spec_);
     if (name.empty() ||
         std::find(seen_params_.begin(), seen_params_.end(), name) != seen_params_.end()) {
         return CloseVerdict::reject_literal;
     }
-    if (function_has_schema_properties(tools, active_fn_name_) &&
-        param_schema(tools, active_fn_name_, name) == nullptr) {
+    if (tool_has_schema_properties(tools, active_fn_name_) &&
+        find_tool_param_schema(tools, active_fn_name_, name).schema == nullptr) {
         return CloseVerdict::reject_literal;
     }
     const std::string_view body = from_tag.substr(pm.end);
     const std::string_view probe_body =
-        body.substr(0, std::min(body.size(), k_max_value_probe_bytes + max_tag_bytes()));
+        body.substr(0, std::min(body.size(), limits::k_max_value_probe_bytes + max_tag_bytes()));
     const std::size_t p2 = find_tag_respecting_json_strings(probe_body, tag_spec_.param_close);
     const std::size_t i2 = find_tag_respecting_json_strings(probe_body, tag_spec_.invoke_close);
     if (p2 < i2) {
@@ -1334,13 +911,14 @@ TagToolParser::CloseVerdict TagToolParser::classify_value_close(std::size_t pos,
     if (i2 != std::string_view::npos) {
         return validate_invoke_tail(body.substr(i2 + tag_spec_.invoke_close.size()), false, is_eof);
     }
-    return (is_eof || from_tag.size() >= k_max_value_probe_bytes) ? CloseVerdict::reject_literal
-                                                                  : CloseVerdict::need_more;
+    return (is_eof || from_tag.size() >= limits::k_max_value_probe_bytes)
+               ? CloseVerdict::reject_literal
+               : CloseVerdict::need_more;
 }
 
 TagToolParser::StepOutcome TagToolParser::step_value(const ToolSink& sink, bool is_eof) {
     if (is_probing_nullable_string_ && !buf_.empty() &&
-        !can_still_be_nullable_literal(buf_, tag_spec_)) {
+        !may_be_nullable_literal(buf_, tag_spec_)) {
         is_probing_nullable_string_ = false;
         if (active_call_index_.has_value()) begin_streaming_string(sink);
     }
@@ -1494,11 +1072,11 @@ TagToolParser::StepOutcome TagToolParser::step_invoke(const ToolSink& sink) {
         is_probing_nullable_string_ = false;
         has_checked_leading_nl_ = false;
         if (active_call_index_.has_value()) {
-            const StringSchemaKind sk =
-                param_string_kind(sink.tools(), active_fn_name_, param_key_, param_is_string_);
-            if (sk.is_string && !sk.is_nullable) {
+            const ParamKind pk =
+                classify_tool_param(sink.tools(), active_fn_name_, param_key_, param_is_string_);
+            if (pk.is_string && !pk.is_nullable) {
                 begin_streaming_string(sink);
-            } else if (sk.is_string && sk.is_nullable) {
+            } else if (pk.is_string && pk.is_nullable) {
                 is_probing_nullable_string_ = true;
             }
         }
@@ -1626,7 +1204,7 @@ void TagToolParser::open_invoke(std::string_view name, const ToolSink& sink) {
     active_fn_name_.clear();
     if (name.empty()) return;
     active_fn_name_ = tag_spec_.collapse_repeated_invoke_name
-                          ? collapse_repeated_name(sink.tools(), name)
+                          ? collapse_repeated_tool_name(sink.tools(), name)
                           : std::string(name);
     active_call_index_ = sink.open_call(active_fn_name_);
 }
@@ -1664,7 +1242,7 @@ void TagToolParser::emit_param(std::string_view value, const ToolSink& sink) {
         args += py::json_dumps(Json(std::string(value)));
     } else {
         const bool force_non_string = param_is_string_.has_value() && !*param_is_string_;
-        args += coerce_param(sink.tools(), active_fn_name_, param_key_, value, force_non_string);
+        args += coerce_tool_args(sink.tools(), active_fn_name_, param_key_, value, force_non_string);
     }
     sink.append_args(*active_call_index_, args);
     has_any_param_ = true;

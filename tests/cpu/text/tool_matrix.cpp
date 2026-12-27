@@ -9,6 +9,7 @@
 #include "test_chat_format.h"
 #include "test_support.h"
 #include "text/chat.h"
+#include "text/tool_args.h"
 #include "text/tokenizer.h"
 #include "text/unicode.h"
 
@@ -3192,6 +3193,49 @@ void test_f4e_schema_ref_nullable_probe_call_id_and_utf8_flush() {
         const std::string val = args.at("msg").get<std::string>();
         SEPPIA_TEST_EQ(val, std::string("caf\xC3\xA9 \xF0\x9F\x9A\x80"));
         SEPPIA_TEST_CHECK(val.find("\xEF\xBF\xBD") == std::string::npos);
+    }
+
+    {
+        const OJson tools = OJson::parse(R"([{
+            "type": "function",
+            "function": {
+                "name": "query",
+                "parameters": {
+                    "type": "object",
+                    "$defs": {
+                        "OptStr": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "Cycle": {"$ref": "#/$defs/Cycle"}
+                    },
+                    "allOf": [{
+                        "properties": {
+                            "tag": {"$ref": "#/$defs/OptStr"},
+                            "count": {"type": "integer"},
+                            "flag": {"type": "boolean"},
+                            "loop": {"$ref": "#/$defs/Cycle"}
+                        }
+                    }]
+                }
+            }
+        }])");
+        SEPPIA_TEST_EQ(coerce_tool_args(tools, "query", "tag", "null"), std::string("null"));
+        SEPPIA_TEST_EQ(coerce_tool_args(tools, "query", "tag", "None"), std::string("null"));
+        SEPPIA_TEST_EQ(coerce_tool_args(tools, "query", "tag", "123"), std::string("\"123\""));
+        SEPPIA_TEST_EQ(coerce_tool_args(tools, "query", "count", "42"), std::string("42"));
+        SEPPIA_TEST_EQ(coerce_tool_args(tools, "query", "flag", "True"), std::string("true"));
+        SEPPIA_TEST_EQ(coerce_tool_args(tools, "query", "loop", "7"), std::string("7"));
+    }
+
+    {
+        const ChatFormat qwen4 = test::make_qwen4_chat_format();
+        StreamOptions opts{};
+        opts.parse_think_tags = true;
+        opts.parse_tool_calls = true;
+        const std::string malformed = "<tool_call><think>oops</tool_call>answer<|im_end|>";
+        const ParsedPair pair =
+            parse_both_modes(qwen4, qwen4.tokenizer().encode(malformed, true), {}, opts);
+        SEPPIA_TEST_EQ(pair.accumulated.tool_calls.size(), std::size_t{0});
+        SEPPIA_TEST_EQ(pair.accumulated.reasoning_content, std::string("oops"));
+        SEPPIA_TEST_EQ(pair.accumulated.content, std::string("answer"));
     }
 }
 

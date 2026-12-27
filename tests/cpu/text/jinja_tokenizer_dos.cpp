@@ -18,7 +18,7 @@
 #include "core/gguf.h"
 #include "core/log.h"
 #include "core/os.h"
-#include "core/parse.h"
+#include "core/json.h"
 #include "core/safetensors.h"
 #include "engine/options.h"
 #include "inkling2_chat_fixture.h"
@@ -763,6 +763,12 @@ void test_f4e_json_checked_jinja_pyjson_tokenizer_and_zdr_cache() {
         SEPPIA_TEST_THROWS((void)parse::json_checked<nlohmann::json>(deep_json), std::runtime_error);
         SEPPIA_TEST_THROWS((void)parse::json_checked<nlohmann::json>("{\"a\":1}", 64, 4),
                            std::runtime_error);
+
+        const auto opt_ok = parse::try_json_checked<nlohmann::json>(R"({"k":42})");
+        SEPPIA_TEST_CHECK(opt_ok.has_value() && opt_ok->at("k").get<int>() == 42);
+        SEPPIA_TEST_CHECK(!parse::try_json_checked<nlohmann::json>("{bad").has_value());
+        SEPPIA_TEST_CHECK(!parse::try_json_checked<nlohmann::json>(deep_json).has_value());
+        SEPPIA_TEST_CHECK(!parse::try_json_checked<nlohmann::json>(R"({"a":1})", 64, 4).has_value());
     }
 
     {

@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 
+#include "text/limits.h"
 #include "text/unicode.h"
 
 #include <cctype>
@@ -18,9 +19,9 @@ namespace {
 namespace uni = unicode;
 
 constexpr char k_hex[] = "0123456789abcdef";
-constexpr int k_max_json_depth = 900;
-constexpr int k_max_dump_depth = 64;
-constexpr std::size_t k_max_dump_bytes = 16u * 1024u * 1024u;
+constexpr int k_max_json_depth = limits::k_max_pyjson_depth;
+constexpr int k_max_dump_depth = limits::k_max_pyjson_dump_depth;
+constexpr std::size_t k_max_dump_bytes = limits::k_max_pyjson_dump_bytes;
 
 double out_of_range_decimal(std::string_view num, bool negative) noexcept {
     std::size_t i = 0;

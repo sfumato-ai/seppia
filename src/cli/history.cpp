@@ -1,7 +1,7 @@
 #include "cli/history.h"
 
 #include "core/os.h"
-#include "core/parse.h"
+#include "core/json.h"
 
 #include <nlohmann/json.hpp>
 
@@ -206,7 +206,7 @@ std::string compact_json(const Json& j) {
 }
 
 Json parse_json_object(std::string_view text) {
-    return Json::parse(text.begin(), text.end(), nullptr, false);
+    return parse::try_json_checked<Json>(text).value_or(Json(Json::value_t::discarded));
 }
 
 std::string tool_text(const std::string& name, const Json* input) {

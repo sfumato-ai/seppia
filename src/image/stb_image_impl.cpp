@@ -84,25 +84,28 @@ void* stbi_budget_realloc_sized(void* ptr, std::size_t /*oldsz*/, std::size_t ne
 }
 
 }  // namespace
-
-StbiBudgetGuard::StbiBudgetGuard(std::size_t limit_bytes) noexcept
-    : prev_limit_bytes_(t_stbi_budget.limit_bytes),
-      prev_live_bytes_(t_stbi_budget.live_bytes),
-      prev_exceeded_(t_stbi_budget.exceeded) {
-    t_stbi_budget.limit_bytes = limit_bytes;
-    t_stbi_budget.live_bytes = 0;
-    t_stbi_budget.exceeded = false;
-}
-
-StbiBudgetGuard::~StbiBudgetGuard() noexcept {
-    t_stbi_budget.limit_bytes = prev_limit_bytes_;
-    t_stbi_budget.live_bytes = prev_live_bytes_;
-    t_stbi_budget.exceeded = prev_exceeded_;
-}
-
-bool StbiBudgetGuard::exceeded() const noexcept { return t_stbi_budget.exceeded; }
-
 }  // namespace seppia::image::detail
+
+namespace seppia::image {
+
+DecodeScope::DecodeScope(std::size_t limit_bytes) noexcept
+    : prev_limit_bytes_(detail::t_stbi_budget.limit_bytes),
+      prev_live_bytes_(detail::t_stbi_budget.live_bytes),
+      prev_exceeded_(detail::t_stbi_budget.exceeded) {
+    detail::t_stbi_budget.limit_bytes = limit_bytes;
+    detail::t_stbi_budget.live_bytes = 0;
+    detail::t_stbi_budget.exceeded = false;
+}
+
+DecodeScope::~DecodeScope() noexcept {
+    detail::t_stbi_budget.limit_bytes = prev_limit_bytes_;
+    detail::t_stbi_budget.live_bytes = prev_live_bytes_;
+    detail::t_stbi_budget.exceeded = prev_exceeded_;
+}
+
+bool DecodeScope::exceeded() const noexcept { return detail::t_stbi_budget.exceeded; }
+
+}  // namespace seppia::image
 
 #define STBI_MALLOC(sz) seppia::image::detail::stbi_budget_malloc(sz)
 #define STBI_REALLOC_SIZED(p, oldsz, newsz) \

@@ -2,7 +2,7 @@
 #include "core/admission.h"
 #include "core/bump.h"
 #include "core/capacity.h"
-#include "core/parse.h"
+#include "core/json.h"
 #include "core/perf.h"
 #include "seppia/vram.h"
 #include <cuda_bf16.h>

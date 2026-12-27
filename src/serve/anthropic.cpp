@@ -1,6 +1,6 @@
 #include "serve/protocol.h"
 
-#include "core/parse.h"
+#include "core/json.h"
 
 #include <algorithm>
 #include <string>
@@ -81,56 +81,19 @@ bool convert_anthropic_user_blocks(const Json& blocks, Json& out_messages, int& 
                 is_error = err_it->get<bool>();
             }
             const auto content_it = block.find("content");
-            bool has_images = false;
             if (content_it != block.end() && content_it->is_array()) {
                 for (const Json& sub : *content_it) {
-                    if (sub.is_string()) continue;
-                    if (!sub.is_object()) {
-                        throw BadRequest("tool_result content block must be a string or an object",
-                                         "messages");
-                    }
-                    if (check_cache_control(sub, total_breakpoints)) has_bp = true;
-                    const std::string* sub_type = str_at(sub, "type");
-                    if (sub_type && *sub_type == "image") {
-                        has_images = true;
-                    } else if (!sub_type || *sub_type != "text") {
-                        throw BadRequest(
-                            "unsupported tool_result content block type: " +
-                                (sub_type ? *sub_type : std::string("<missing>")),
-                            "messages");
+                    if (sub.is_object() && check_cache_control(sub, total_breakpoints)) {
+                        has_bp = true;
                     }
                 }
             }
-            if (has_images) {
-                Json tool_parts = Json::array();
-                if (is_error) {
-                    tool_parts.push_back(Json{{"type", "text"}, {"text", "[Tool Error]\n"}});
-                }
-                for (const Json& sub : *content_it) {
-                    if (sub.is_string()) {
-                        tool_parts.push_back(Json{{"type", "text"}, {"text", sub}});
-                    } else {
-                        const std::string* sub_type = str_at(sub, "type");
-                        if (sub_type && *sub_type == "text") {
-                            const std::string* t = str_at(sub, "text");
-                            if (!t) throw BadRequest("text block requires string 'text'", "messages");
-                            tool_parts.push_back(Json{{"type", "text"}, {"text", *t}});
-                        } else {
-                            tool_parts.push_back(sub);
-                        }
-                    }
-                }
-                out_messages.push_back(Json{{"role", "tool"},
-                                            {"tool_call_id", *call_id},
-                                            {"content", std::move(tool_parts)}});
-            } else {
-                std::string text = content_it == block.end()
-                                       ? std::string{}
-                                       : flatten_text_blocks(*content_it, "messages");
-                if (is_error) text = "[Tool Error]\n" + text;
-                out_messages.push_back(
-                    Json{{"role", "tool"}, {"tool_call_id", *call_id}, {"content", std::move(text)}});
-            }
+            Json normalized = normalize_tool_content(
+                content_it == block.end() ? Json(nullptr) : *content_it, "messages", false,
+                is_error ? std::string_view("[Tool Error]\n") : std::string_view{});
+            out_messages.push_back(Json{{"role", "tool"},
+                                        {"tool_call_id", *call_id},
+                                        {"content", std::move(normalized)}});
         } else if (type && *type == "image") {
             user_parts.push_back(block);
         } else if (type && *type == "text") {

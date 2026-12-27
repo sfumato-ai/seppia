@@ -1,5 +1,7 @@
 #include "text/jinja.h"
 
+#include "text/limits.h"
+
 #include <jinja/lexer.h>
 #include <jinja/parser.h>
 #include <jinja/runtime.h>
@@ -10,16 +12,13 @@
 namespace seppia::text {
 namespace {
 
-constexpr std::size_t k_max_template_steps = 1000000;
-constexpr int k_max_convert_json_depth = 64;
-
 struct Raised {
     std::string message;
 };
 
 jinja::value convert_json(const nlohmann::ordered_json& input, bool is_literal, int depth = 0) {
     using namespace jinja;
-    if (depth > k_max_convert_json_depth) {
+    if (depth > limits::k_max_template_json_depth) {
         throw std::invalid_argument("template context JSON nesting depth limit exceeded");
     }
     if (input.is_null()) return mk_val<value_none>();
@@ -81,7 +80,7 @@ RenderedParts JinjaTemplate::render_parts(const nlohmann::ordered_json& input) c
         jinja::context context(impl_->source);
         std::size_t step_count = 0;
         context.checkpoint = [&step_count] {
-            if (++step_count > k_max_template_steps) {
+            if (++step_count > limits::k_max_template_steps) {
                 throw Raised{"template execution step limit exceeded"};
             }
         };

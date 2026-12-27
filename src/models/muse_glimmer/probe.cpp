@@ -4,7 +4,7 @@
 #include "core/checkpoint.h"
 #include "core/gguf.h"
 #include "core/math.h"
-#include "core/parse.h"
+#include "core/json.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
 #include "models/common/dflash2_config.h"

@@ -2,7 +2,7 @@
 
 #include "core/math.h"
 #include "core/os.h"
-#include "core/parse.h"
+#include "core/json.h"
 
 #include <algorithm>
 #include <cmath>
@@ -95,12 +95,12 @@ std::vector<CorpusDoc> parse_json_docs(const nlohmann::json& root) {
 std::vector<CorpusDoc> load_corpus(const std::filesystem::path& path) {
     const std::string raw = os::read_text(path);
     const std::string ext = parse::ascii_lower(path.extension().string());
-    if (ext == ".json") return parse_json_docs(nlohmann::json::parse(raw));
+    if (ext == ".json") return parse_json_docs(parse::json_checked<nlohmann::json>(raw));
     const auto first_ws = raw.find_first_not_of(" \t\r\n");
     if (first_ws != std::string::npos && (raw[first_ws] == '[' || raw[first_ws] == '{')) {
-        const nlohmann::json parsed = nlohmann::json::parse(raw, nullptr, false);
-        if (!parsed.is_discarded() && find_doc_array(parsed) != nullptr) {
-            return parse_json_docs(parsed);
+        if (const auto parsed = parse::try_json_checked<nlohmann::json>(raw);
+            parsed.has_value() && find_doc_array(*parsed) != nullptr) {
+            return parse_json_docs(*parsed);
         }
     }
     CorpusDoc single;

@@ -3,7 +3,7 @@
 #include "core/checked.h"
 #include "core/math.h"
 #include "core/os.h"
-#include "core/parse.h"
+#include "core/json.h"
 #include "engine/plan.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/spec/policy.h"
@@ -845,7 +845,7 @@ void validate_options(const Options& options) {
         if (trimmed.front() == '[' || trimmed.front() == '{') {
             nlohmann::json j;
             try {
-                j = nlohmann::json::parse(trimmed);
+                j = parse::json_checked<nlohmann::json>(trimmed);
             } catch (const std::exception& e) {
                 throw std::invalid_argument(std::string("--draft-profile invalid JSON: ") +
                                             e.what());

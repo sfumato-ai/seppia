@@ -5,7 +5,8 @@
 #include "core/gguf.h"
 #include "core/math.h"
 #include "core/os.h"
-#include "core/parse.h"
+#include "core/json.h"
+#include "text/limits.h"
 #include "core/string_map.h"
 #include "text/pretokenize.h"
 #include "text/unicode.h"
@@ -49,7 +50,7 @@ constexpr std::string_view k_cjk_num_stage0_pattern = "\\p{N}{1,3}";
 constexpr std::int32_t k_gguf_token_control = 3;
 constexpr std::int32_t k_gguf_token_user_defined = 4;
 constexpr std::int32_t k_gguf_token_unused = 5;
-constexpr std::int32_t k_max_vocab_id = 2 * 1024 * 1024;
+constexpr std::int32_t k_max_vocab_id = limits::k_max_vocab_id;
 constexpr std::uint64_t k_vacant_key = 1ULL;
 constexpr std::uint16_t k_empty_bucket = 0xFFFFu;
 constexpr std::uint64_t k_safe_mask = 1ULL << 30U;

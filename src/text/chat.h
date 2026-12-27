@@ -112,7 +112,6 @@ struct ChatDialect {
     std::string_view tool_args_sep{};
     std::string_view tool_call_id_sep{};
 
-    std::string_view thinking_channel_alt{};
     std::string_view recipient_prefix{};
     std::string_view message_sep{};
     std::string_view header_modifier_prefix{};
@@ -278,7 +277,6 @@ class ChatFormat {
         std::optional<int32_t> message_sep_token;
         std::string_view recipient_prefix;
         std::string_view thinking_channel;
-        std::string_view thinking_channel_alt;
         std::string_view text_channel;
         bool allow_bare_recipient_switch = false;
         CallIdStyle call_id_style = CallIdStyle::call_hex24;

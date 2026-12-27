@@ -78,14 +78,14 @@ struct Image {
 
 [[nodiscard]] std::int32_t token_id(std::uint64_t hash, int index) noexcept;
 
-namespace detail {
+[[nodiscard]] int exif_orientation(std::span<const std::uint8_t> bytes) noexcept;
 
-class StbiBudgetGuard {
+class DecodeScope {
   public:
-    explicit StbiBudgetGuard(std::size_t limit_bytes) noexcept;
-    ~StbiBudgetGuard() noexcept;
-    StbiBudgetGuard(const StbiBudgetGuard&) = delete;
-    StbiBudgetGuard& operator=(const StbiBudgetGuard&) = delete;
+    explicit DecodeScope(std::size_t limit_bytes) noexcept;
+    ~DecodeScope() noexcept;
+    DecodeScope(const DecodeScope&) = delete;
+    DecodeScope& operator=(const DecodeScope&) = delete;
 
     [[nodiscard]] bool exceeded() const noexcept;
 
@@ -94,7 +94,5 @@ class StbiBudgetGuard {
     std::size_t prev_live_bytes_ = 0;
     bool prev_exceeded_ = false;
 };
-
-}  // namespace detail
 
 }  // namespace seppia::image

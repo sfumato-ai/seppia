@@ -4,7 +4,7 @@
 #include "core/checked.h"
 #include "core/checkpoint.h"
 #include "core/os.h"
-#include "core/parse.h"
+#include "core/json.h"
 #include "kernels/dense/dense.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/exl3_host.h"
