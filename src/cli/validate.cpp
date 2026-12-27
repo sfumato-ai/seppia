@@ -834,7 +834,7 @@ int validate(int argc, char** argv) {
             if (!ap.given("--prefill-chunk")) {
                 opt.overrides.prefill_chunk_tokens = manifest.value("prefill_chunk", 2048);
             }
-            opt.overrides.vision_mode = gpu::VisionMode::off;
+            opt.overrides.vision_preference = gpu::VisionPreference::off;
             if (!(f.generate_mode || f.path_tokens > 0) || !with_spec) {
                 opt.overrides.drafter = draft::Kind::none;
             }

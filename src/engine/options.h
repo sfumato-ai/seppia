@@ -52,7 +52,7 @@ std::optional<std::size_t> parse_moe_host(std::string_view key, std::string_view
 std::vector<int> parse_peer_gpus(std::string_view key, std::string_view spec);
 std::pair<int, std::size_t> parse_plan_reclaim(std::string_view key, std::string_view spec);
 void parse_vision_spec(std::string_view key, std::string_view spec,
-                       std::optional<gpu::VisionMode>& mode_out,
+                       gpu::VisionPreference& pref_out,
                        std::optional<std::filesystem::path>& path_out);
 PleIoPreference parse_ple_io(std::string_view key, std::string_view spec);
 std::optional<std::size_t> parse_ple_cache(std::string_view key, std::string_view spec);

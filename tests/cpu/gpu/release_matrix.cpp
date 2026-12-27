@@ -684,8 +684,9 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
                         req.max_batch_slots = batch;
                         req.max_decode_m = 8;
                         req.has_drafter = (vt.total_gib >= 12);
-                        req.vision_mode =
-                            (batch == 3) ? gpu::VisionMode::dynamic : gpu::VisionMode::off;
+                        req.vision_preference =
+                            (batch == 3) ? gpu::VisionPreference::dynamic
+                                         : gpu::VisionPreference::off;
                         req.spill_mode = SpillMode::auto_pick;
                         req.ple_io = PleIoPreference::auto_pick;
                         const auto plan = gpu::plan_memory(devs, host, fx.footprint, req);
@@ -764,8 +765,7 @@ void test_ampere_seal3_host_ple(CheckLog& log, const std::vector<BuiltFixture>& 
     auto req = make_plan_req(512000, kv::Format::seal3, true, 1);
     req.ctx.mode = gpu::CtxMode::auto_fit;
     req.is_embed_host = true;
-    req.vision_mode = gpu::VisionMode::dynamic;
-    req.is_vision_explicit = true;
+    req.vision_preference = gpu::VisionPreference::dynamic;
     const auto plain = gpu::plan_memory(devs, host, fp, req);
     log.check(plain.is_feasible && plain.fitted_ctx_tokens == req.ctx.tokens,
               k_case, "unmodified probe failed: " + plain.reject_reason);
@@ -941,11 +941,11 @@ void test_invariant2_feasibility_contract(CheckLog& log,
         req.kv_grow = true;
         req.max_decode_m = 4;
 
-        req.vision_mode = gpu::VisionMode::off;
+        req.vision_preference = gpu::VisionPreference::off;
         const auto p_off = gpu::plan_memory(d12, h64, q4.footprint, req);
-        req.vision_mode = gpu::VisionMode::dynamic;
+        req.vision_preference = gpu::VisionPreference::dynamic;
         const auto p_dyn = gpu::plan_memory(d12, h64, q4.footprint, req);
-        req.vision_mode = gpu::VisionMode::resident;
+        req.vision_preference = gpu::VisionPreference::resident;
         const auto p_res = gpu::plan_memory(d12, h64, q4.footprint, req);
 
         log.check(p_off.is_feasible && p_dyn.is_feasible, "inv2_vision_cap",
@@ -1002,7 +1002,7 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
         req.is_kv_format_explicit = true;
         req.kv_grow = true;
         req.has_drafter = drafter;
-        req.vision_mode = vision;
+        req.vision_preference = gpu::vision_preference_from_mode(vision);
         req.max_decode_m = 8;
         const auto p = gpu::plan_memory(devs, h64, tier_q4.footprint, req);
         if (!p.is_feasible) {

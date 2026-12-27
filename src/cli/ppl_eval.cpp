@@ -205,7 +205,7 @@ Options make_ppl_options(const Options& base, bool vision_flag_given,
     opt.drafter.weights_path.reset();
     opt.drafter.suffix_corpus_path.reset();
     if (!vision_flag_given && !vision_path_flag_given && !opt.vision_path.has_value()) {
-        opt.overrides.vision_mode = gpu::VisionMode::off;
+        opt.overrides.vision_preference = gpu::VisionPreference::off;
     }
     return opt;
 }

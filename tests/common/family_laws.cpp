@@ -82,7 +82,7 @@ Options make_options(const LawConfig& cfg, kv::Format kv_fmt, bool graphs,
     opt.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, cfg.max_ctx_tokens};
     opt.overrides.kv = kv_fmt;
     opt.overrides.drafter = drafter;
-    opt.overrides.vision_mode = vision;
+    opt.overrides.vision_preference = gpu::vision_preference_from_mode(vision);
     if (drafter != draft::Kind::none) {
         opt.drafter.weights_path = drafter_path_for_kind(cfg, drafter);
     }

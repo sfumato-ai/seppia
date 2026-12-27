@@ -305,6 +305,7 @@ class SpillMoe {
     std::size_t set_kv_lend_bytes(std::size_t target_lent_bytes, Stream compute_stream);
     model::MoeCacheView cache_view(bool startup = false);
     void fill(Stream stream);
+    void finalize_floor_slots();
     void fence_lending(Stream stream = nullptr);
     void commit_slots(std::span<const int> counts, Stream stream);
     void set_reservoir(cuda::VmmReservoir* reservoir) noexcept;

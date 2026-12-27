@@ -789,6 +789,7 @@ inline gpu::DrafterLayout probe_external_drafter_footprint(
         layout.storage = {sizes.bytes, vram::sat_add(sizes.bytes, sizes.headroom_bytes)};
         layout.neural_slot_bytes = sizes.neural_slot_bytes;
         layout.max_neural_slots = sizes.max_neural_slots;
+        layout.tap_count = cfg.num_taps();
         return layout;
     }
 
@@ -897,6 +898,9 @@ inline gpu::ModelFootprint probe_standard_footprint(
             fp.drafter = probe_external_drafter_footprint(
                 *in.drafter_path, profile, cfg.vocab_size, dflash2::ShortlistMode::compact_q4,
                 in.drafter_vocab_override, schema.sidecar_drafter);
+        }
+        if (in.has_drafter && fp.drafter.tap_count == 0 && in.drafter_tap_count > 0) {
+            fp.drafter.tap_count = in.drafter_tap_count;
         }
         fp.drafter.unembed.rows = cfg.vocab_size;
         fp.drafter.unembed.cols = cfg.hidden;
@@ -1052,6 +1056,9 @@ inline gpu::ModelFootprint probe_standard_footprint(
                    profile.drafter != draft::Kind::dflash2) {
             fp.drafter.storage = gpu::WorkingSet{drafter.used_bytes()};
             if (schema.native_drafter) fp.drafter.native = schema.native_drafter(bundle, cfg);
+        }
+        if (fp.drafter.tap_count == 0 && in.drafter_tap_count > 0) {
+            fp.drafter.tap_count = in.drafter_tap_count;
         }
         auto& unembed = fp.drafter.unembed;
         unembed = selected_head;

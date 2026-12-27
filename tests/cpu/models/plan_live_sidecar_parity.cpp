@@ -302,7 +302,7 @@ void check_deepseek_sidecar(const fs::path& model, const models::DetectedModel& 
         safetensors::write_file(path, tensors);
         Options opts{};
         opts.model_path = model;
-        opts.overrides.vision_mode = gpu::VisionMode::off;
+        opts.overrides.vision_preference = gpu::VisionPreference::off;
         opts.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 1024};
         opts.overrides.drafter = draft::Kind::dspark;
         opts.drafter.weights_path = path;

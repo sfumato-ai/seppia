@@ -250,7 +250,7 @@ std::unique_ptr<models::ModelRuntime> open_synthetic_runtime(const std::filesyst
     ov.prefill_chunk_tokens = prefill_chunk;
     ov.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, total_pages * k_page_tokens};
     ov.drafter = draft::Kind::none;
-    ov.vision_mode = gpu::VisionMode::off;
+    ov.vision_preference = gpu::VisionPreference::off;
     gpu::Profile profile = gpu::pick(facts, gpu::Preset::auto_pick, ov, det.config);
     profile.prefill_chunk_tokens = prefill_chunk;
     profile.precision.kv = kv_fmt;

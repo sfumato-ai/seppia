@@ -1425,10 +1425,10 @@ void test_qwen4_mtp_window_and_batch_keys() {
     SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(49), 64);
     SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(64), 64);
     SEPPIA_TEST_EQ(q4::k_max_step_rows, 128);
-    SEPPIA_TEST_EQ(q4::pick_step_row_bucket(64, 0), 64);
-    SEPPIA_TEST_EQ(q4::pick_step_row_bucket(65, 0), 80);
-    SEPPIA_TEST_EQ(q4::pick_step_row_bucket(96, 0), 96);
-    SEPPIA_TEST_EQ(q4::pick_step_row_bucket(128, 0), 128);
+    SEPPIA_TEST_EQ(q4::pick_step_row_bucket(64), 64);
+    SEPPIA_TEST_EQ(q4::pick_step_row_bucket(65), 80);
+    SEPPIA_TEST_EQ(q4::pick_step_row_bucket(96), 96);
+    SEPPIA_TEST_EQ(q4::pick_step_row_bucket(128), 128);
     SEPPIA_TEST_CHECK(q4::valid_solo_commit(128, 64));
     SEPPIA_TEST_CHECK(q4::should_chunk_fp8_decode_a16(false, true, 96, 32));
 
@@ -1746,13 +1746,8 @@ void test_qwen4_probe_mega_rollback_and_sampler_parity() {
     SEPPIA_TEST_EQ(layout_seal4.seal_offset % q4::MegaRollbackLayout::k_align_bytes,
                    std::size_t{0});
     SEPPIA_TEST_CHECK(layout_seal4.total_bytes > layout_int8.total_bytes);
-    const std::size_t uncharged_rows = static_cast<std::size_t>(
-        q4::default_gdn_stash_rows(facts.vram_bytes) - q4::k_tight_gdn_stash_rows);
-    const std::size_t seal_stash_delta =
-        uncharged_rows * static_cast<std::size_t>(q4::num_full_layers(cfg)) * 2u *
-        static_cast<std::size_t>(cfg.kv_heads * cfg.head_dim) * sizeof(uint16_t);
     SEPPIA_TEST_EQ(fp_seal4.decode_scratch_bytes - fp_int8.decode_scratch_bytes,
-                   (layout_seal4.total_bytes - layout_int8.total_bytes) + seal_stash_delta);
+                   layout_seal4.total_bytes - layout_int8.total_bytes);
 
     SEPPIA_TEST_EQ(
         fp_int8.bytes_per_verify_row,
@@ -1786,31 +1781,19 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
     const gpu::ModelFootprint q4_fp = q4_fam->probe_footprint(pin);
     const std::size_t q4_base = std::max<std::size_t>(
         std::size_t{144} << 20, static_cast<std::size_t>(pin.config.hidden) * 16384u);
-    const std::size_t gdn_qkv = static_cast<std::size_t>(2 * 16 + 32) * 128u;
-    const std::size_t gdn_extra =
-        static_cast<std::size_t>(128 - 48) * 2u * 30u * (2u * gdn_qkv + 2u * 32u) * sizeof(uint16_t);
-    const std::size_t ple_qsa_extra =
-        static_cast<std::size_t>(128 - 48) *
-        (static_cast<std::size_t>(4 * pin.config.hidden) + 10u * 128u) * sizeof(uint16_t);
     const std::size_t sampler_logits_extra =
         static_cast<std::size_t>(pin.config.vocab_size) * sizeof(float);
-    SEPPIA_TEST_CHECK(q4_fp.decode_scratch_bytes >=
-                      q4_base + q8_ws + gdn_extra + ple_qsa_extra + sampler_logits_extra);
-    SEPPIA_TEST_CHECK(q4_fp.expected_warm_graph_count >= 114);
+    SEPPIA_TEST_CHECK(q4_fp.decode_scratch_bytes >= q4_base + q8_ws + sampler_logits_extra);
+    SEPPIA_TEST_EQ(q4_fp.expected_warm_graph_count, 0);
+    SEPPIA_TEST_EQ(q4_fp.min_verify_rows, 0);
 
     models::FootprintProbeInput pin_drafter = pin;
     pin_drafter.has_drafter = true;
     const gpu::ModelFootprint q4_fp_draft = q4_fam->probe_footprint(pin_drafter);
     SEPPIA_TEST_EQ(q4_fp_draft.decode_scratch_bytes - q4_fp.decode_scratch_bytes,
                    static_cast<std::size_t>(q4::k_max_decode_m + 1) * sampler_logits_extra);
-
-    SEPPIA_TEST_EQ(q4::default_gdn_stash_rows(std::size_t{12} << 30), 48);
-    SEPPIA_TEST_EQ(q4::default_gdn_stash_rows(std::size_t{16} << 30), 128);
-    SEPPIA_TEST_EQ(q4::default_gdn_stash_rows(std::size_t{24} << 30), 128);
-    models::FootprintProbeInput q4_12g = pin;
-    q4_12g.facts.vram_bytes = std::size_t{12} << 30;
-    const gpu::ModelFootprint q4_fp_12g = q4_fam->probe_footprint(q4_12g);
-    SEPPIA_TEST_CHECK(q4_fp_12g.decode_scratch_bytes + gdn_extra <= q4_fp.decode_scratch_bytes);
+    SEPPIA_TEST_EQ(q4_fp_draft.expected_warm_graph_count, 114);
+    SEPPIA_TEST_EQ(q4_fp_draft.min_verify_rows, q4::k_tight_gdn_stash_rows);
 
     const models::Family* q35_fam = models::find_family(models::ArchFamily::qwen35);
     SEPPIA_TEST_CHECK(q35_fam != nullptr);
@@ -1829,6 +1812,70 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
     const gpu::ModelFootprint mg_fp = mg_fam->probe_footprint(mg_in);
     SEPPIA_TEST_CHECK(mg_fp.aliases_prefill_decode_scratch);
     SEPPIA_TEST_CHECK(mg_fp.prefill.minimum_bytes >= (std::size_t{128} << 20) + q8_ws);
+}
+
+void test_issue663c_gdn_stash_ssot_no_cliff_or_double_count() {
+    const models::Family* q4_fam = models::find_family(models::ArchFamily::qwen4);
+    SEPPIA_TEST_CHECK(q4_fam != nullptr);
+    const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
+
+    for (const int max_slots : {1, 4, 8}) {
+        for (const int fitted_verify : {0, 1, 8, 48, 128}) {
+            const int no_draft = q4::resolve_gdn_stash_rows(max_slots, fitted_verify, false);
+            const int with_draft = q4::resolve_gdn_stash_rows(max_slots, fitted_verify, true);
+            SEPPIA_TEST_EQ(no_draft, std::min(q4::k_max_step_rows, std::max(max_slots, fitted_verify)));
+            SEPPIA_TEST_EQ(with_draft, std::min(q4::k_max_step_rows,
+                                                std::max({max_slots, fitted_verify,
+                                                          q4::k_tight_gdn_stash_rows})));
+        }
+    }
+    SEPPIA_TEST_EQ(q4::resolve_gdn_stash_rows(1, 0, false), 1);
+    SEPPIA_TEST_EQ(q4::resolve_gdn_stash_rows(1, 0, true), 48);
+    SEPPIA_TEST_EQ(q4::resolve_gdn_stash_rows(8, 128, true), 128);
+
+    const std::size_t row_fp8 = q4::gdn_stash_row_bytes(cfg, kv::Format::fp8, true);
+    const std::size_t row_seal4 = q4::gdn_stash_row_bytes(cfg, kv::Format::seal4, true);
+    SEPPIA_TEST_CHECK(row_fp8 > 0);
+    SEPPIA_TEST_CHECK(row_seal4 > row_fp8);
+    SEPPIA_TEST_EQ(q4::estimate_spec_verify_row_bytes(cfg, kv::Format::fp8, true, 0),
+                   row_fp8 + static_cast<std::size_t>(cfg.vocab_size) * sizeof(float));
+    SEPPIA_TEST_EQ(q4::estimate_spec_verify_row_bytes(cfg, kv::Format::fp8, true, 5),
+                   row_fp8 + static_cast<std::size_t>(cfg.vocab_size) * sizeof(float) +
+                       std::size_t{5} * static_cast<std::size_t>(cfg.hidden) * sizeof(uint16_t));
+
+    std::size_t prev_decode_scratch = 0;
+    for (const std::size_t vram_gib : {std::size_t{12}, std::size_t{16}, std::size_t{24},
+                                       std::size_t{96}}) {
+        models::FootprintProbeInput pin{};
+        pin.config = cfg;
+        pin.facts.vram_bytes = vram_gib << 30;
+        pin.profile.prefill_chunk_tokens = 4096;
+        pin.profile.precision.kv = kv::Format::fp8;
+        pin.has_drafter = true;
+        const gpu::ModelFootprint fp = q4_fam->probe_footprint(pin);
+        if (prev_decode_scratch == 0) {
+            prev_decode_scratch = fp.decode_scratch_bytes;
+        } else {
+            SEPPIA_TEST_EQ(fp.decode_scratch_bytes, prev_decode_scratch);
+        }
+        SEPPIA_TEST_EQ(fp.min_verify_rows, q4::k_tight_gdn_stash_rows);
+        SEPPIA_TEST_EQ(fp.max_prefill_chunk_tokens, 4096);
+        SEPPIA_TEST_EQ(fp.min_prefill_chunk_tokens, q4::k_min_vram_clamped_chunk);
+        models::FootprintProbeInput pin_min = pin;
+        pin_min.profile.prefill_chunk_tokens = fp.min_prefill_chunk_tokens;
+        const gpu::ModelFootprint fp_min = q4_fam->probe_footprint(pin_min);
+        SEPPIA_TEST_EQ(fp.prefill.minimum_bytes, fp_min.prefill.preferred_bytes);
+    }
+
+    models::FootprintProbeInput pin_nodraft{};
+    pin_nodraft.config = cfg;
+    pin_nodraft.facts.vram_bytes = std::size_t{24} << 30;
+    pin_nodraft.profile.prefill_chunk_tokens = 4096;
+    pin_nodraft.profile.precision.kv = kv::Format::fp8;
+    pin_nodraft.has_drafter = false;
+    const gpu::ModelFootprint fp_nodraft = q4_fam->probe_footprint(pin_nodraft);
+    SEPPIA_TEST_EQ(fp_nodraft.expected_warm_graph_count, 0);
+    SEPPIA_TEST_EQ(fp_nodraft.min_verify_rows, 0);
 }
 
 }  // namespace
@@ -1857,5 +1904,6 @@ int main() {
         test_fp8_decode_a16_chunk_policy();
         test_qwen4_probe_mega_rollback_and_sampler_parity();
         test_q8_workspace_and_gdn_stash_footprint_accounting();
+        test_issue663c_gdn_stash_ssot_no_cliff_or_double_count();
     });
 }

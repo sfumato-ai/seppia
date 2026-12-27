@@ -68,6 +68,15 @@ inline constexpr auto k_vision_mode_names =
         {"dynamic", VisionMode::dynamic},
     });
 
+inline constexpr auto k_vision_preference_names =
+    std::to_array<std::pair<std::string_view, VisionPreference>>({
+        {"auto", VisionPreference::auto_pick},
+        {"on", VisionPreference::enabled},
+        {"resident", VisionPreference::resident},
+        {"dynamic", VisionPreference::dynamic},
+        {"off", VisionPreference::off},
+    });
+
 enum class CtxMode : uint8_t {
     fixed,
     auto_fit,
@@ -133,7 +142,7 @@ struct Overrides {
     std::optional<int> prefill_chunk_tokens;
     std::optional<draft::Kind> drafter;
     std::optional<bool> is_embed_host;
-    std::optional<VisionMode> vision_mode;
+    VisionPreference vision_preference = VisionPreference::auto_pick;
     PathOverrides paths{};
 };
 
@@ -184,6 +193,17 @@ constexpr std::optional<VisionFormat> parse_vision(std::string_view s) noexcept 
 constexpr std::string_view name_of(VisionMode mode) noexcept { return lookup_name(k_vision_mode_names, mode); }
 constexpr std::optional<VisionMode> parse_vision_mode(std::string_view s) noexcept {
     return lookup_value(k_vision_mode_names, s);
+}
+constexpr std::string_view name_of(VisionPreference pref) noexcept {
+    return lookup_name(k_vision_preference_names, pref);
+}
+constexpr VisionPreference vision_preference_from_mode(VisionMode mode) noexcept {
+    switch (mode) {
+        case VisionMode::off: return VisionPreference::off;
+        case VisionMode::resident: return VisionPreference::resident;
+        case VisionMode::dynamic: return VisionPreference::dynamic;
+    }
+    return VisionPreference::off;
 }
 
 }  // namespace seppia::gpu

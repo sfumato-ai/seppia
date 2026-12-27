@@ -341,7 +341,7 @@ void MoeCache::fill(int device, Stream stream,
         break;
     }
 
-    for (std::size_t i = 0; i < layers.size(); ++i) layers[i].max_slots = counts[i];
+    finalize_startup_fill_max_slots(layers, counts);
     for (auto& plane : planes) plane.max_slots = counts.at(plane.layer_index);
     layer_live_slots = counts;
     layer_max_slots = counts;
@@ -353,6 +353,26 @@ void MoeCache::fill(int device, Stream stream,
         log::info("moe-cache " + std::to_string(live_slots) + "/" + std::to_string(total_experts) +
                   " slots x " + std::to_string(layers.size()) + " layers (filled)");
     }
+}
+
+void MoeCache::finalize_floor_slots() {
+    if (spill != nullptr) {
+        spill->finalize_floor_slots();
+        return;
+    }
+    if (layers.empty()) return;
+    std::vector<int> committed(layers.size(), 0);
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        committed[i] = (i < tables.size() && tables[i] != nullptr) ? tables[i]->live_slots
+                                                                   : layers[i].floor_slots;
+    }
+    finalize_startup_fill_max_slots(layers, committed);
+    for (auto& plane : planes) plane.max_slots = committed.at(plane.layer_index);
+    layer_live_slots = committed;
+    layer_max_slots = committed;
+    initial_vmm_bytes_ = current_mapped_bytes();
+    lent_bytes_ = 0;
+    sync_slot_summary();
 }
 
 MoeCacheView MoeCache::cache_view() {
@@ -448,20 +468,26 @@ std::size_t MoeCache::lend_vram(std::size_t target_lent_bytes, Stream stream,
     return lent_bytes_;
 }
 
-void MoeCache::restore_vram(Stream stream) {
+void MoeCache::restore_vram(std::size_t target_lent_bytes, Stream stream) {
     if (spill) {
-        (void)spill->set_kv_lend_bytes(0, stream);
+        if (spill->lent_bytes() > target_lent_bytes) {
+            (void)spill->set_kv_lend_bytes(target_lent_bytes, stream);
+        }
         return;
     }
     if (!has_planes() || desired_live_slots_.size() != layers.size()) return;
+    if (target_lent_bytes >= lent_bytes_) return;
     if (stream != nullptr) cuda::sync_setup(stream);
     auto view = cache_view();
-    if (view.live == desired_live_slots_) {
-        desired_live_slots_.clear();
+    const std::vector<int> target_counts = plan_moe_restore_counts(
+        layers, view.live, desired_live_slots_, view.planes, initial_vmm_bytes_,
+        target_lent_bytes);
+    if (view.live == target_counts) {
+        if (layer_live_slots == desired_live_slots_) desired_live_slots_.clear();
         return;
     }
     for (std::size_t i = 0; i < layers.size(); ++i) {
-        view.layers[i].max_slots = std::min(layers[i].max_slots, desired_live_slots_[i]);
+        view.layers[i].max_slots = std::min(layers[i].max_slots, target_counts[i]);
     }
     for (auto& mp : view.planes) {
         mp.max_slots = view.layers[mp.layer_index].max_slots;
@@ -475,7 +501,7 @@ void MoeCache::restore_vram(Stream stream) {
     }
     if (layer_live_slots == desired_live_slots_) {
         desired_live_slots_.clear();
-    } else {
+    } else if (layer_live_slots != target_counts) {
         perf::state().note("expert_restore_pressure",
                            "retained partial moe cache restore under VRAM pressure");
     }

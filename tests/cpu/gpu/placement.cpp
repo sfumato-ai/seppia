@@ -189,11 +189,11 @@ void test_rank() {
     }
     choices[0].preference.ctx_tokens = 4095;
     choices[1].preference.profile_order = 2;
-    choices[2].preference.working_set_order = 2;
-    choices[3].capacity.is_fully_resident = false;
-    choices[4].preference.tier_order = 2;
-    choices[5].capacity.resident_experts = 19;
-    choices[6].capacity.min_cached_slots = 1;
+    choices[2].capacity.is_fully_resident = false;
+    choices[3].preference.tier_order = 2;
+    choices[4].capacity.resident_experts = 19;
+    choices[5].capacity.min_cached_slots = 1;
+    choices[6].preference.working_set_order = 2;
     choices[7].capacity.active_slots = 1;
     choices[8].preference.upgrade_order = 2;
     choices[9].capacity.checkpoint_slots = 0;

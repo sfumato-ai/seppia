@@ -388,26 +388,29 @@ std::pair<int, std::size_t> parse_plan_reclaim(std::string_view key, std::string
 }
 
 void parse_vision_spec(std::string_view key, std::string_view spec,
-                       std::optional<gpu::VisionMode>& mode_out,
+                       gpu::VisionPreference& pref_out,
                        std::optional<std::filesystem::path>& path_out) {
     const std::string_view trimmed = parse::trim_ascii(spec);
     const std::string lower = parse::ascii_lower(trimmed);
     if (lower.empty()) parse::fail(key, spec, "empty vision specification");
     if (lower == "auto") {
-        mode_out.reset();
+        pref_out = gpu::VisionPreference::auto_pick;
         return;
     }
     if (lower == "off" || lower == "0" || lower == "false" || lower == "no") {
-        mode_out = gpu::VisionMode::off;
+        pref_out = gpu::VisionPreference::off;
         return;
     }
-    if (lower == "on" || lower == "1" || lower == "true" || lower == "yes" ||
-        lower == "resident") {
-        mode_out = gpu::VisionMode::resident;
+    if (lower == "on" || lower == "1" || lower == "true" || lower == "yes") {
+        pref_out = gpu::VisionPreference::enabled;
+        return;
+    }
+    if (lower == "resident") {
+        pref_out = gpu::VisionPreference::resident;
         return;
     }
     if (lower == "dynamic") {
-        mode_out = gpu::VisionMode::dynamic;
+        pref_out = gpu::VisionPreference::dynamic;
         return;
     }
     if (!looks_like_vision_path(trimmed)) {
@@ -415,8 +418,8 @@ void parse_vision_spec(std::string_view key, std::string_view spec,
                     "expected auto, on, off, resident, dynamic, or a vision weights path");
     }
     path_out = os::path_from_utf8(trimmed);
-    if (!mode_out.has_value() || *mode_out == gpu::VisionMode::off) {
-        mode_out = gpu::VisionMode::resident;
+    if (pref_out == gpu::VisionPreference::auto_pick || pref_out == gpu::VisionPreference::off) {
+        pref_out = gpu::VisionPreference::enabled;
     }
 }
 
@@ -578,14 +581,15 @@ Options options_from_env(Options base) {
     if (const std::string v = env::str("SEPPIA_VISION"); !v.empty()) {
         const std::string lower = parse::ascii_lower(parse::trim_ascii(v));
         if (lower == "auto") {
-            base.overrides.vision_mode.reset();
+            base.overrides.vision_preference = gpu::VisionPreference::auto_pick;
         } else if (lower == "resident") {
-            base.overrides.vision_mode = gpu::VisionMode::resident;
+            base.overrides.vision_preference = gpu::VisionPreference::resident;
         } else if (lower == "dynamic") {
-            base.overrides.vision_mode = gpu::VisionMode::dynamic;
+            base.overrides.vision_preference = gpu::VisionPreference::dynamic;
         } else {
-            base.overrides.vision_mode =
-                parse_env_bool("SEPPIA_VISION") ? gpu::VisionMode::resident : gpu::VisionMode::off;
+            base.overrides.vision_preference = parse_env_bool("SEPPIA_VISION")
+                                                   ? gpu::VisionPreference::enabled
+                                                   : gpu::VisionPreference::off;
         }
     }
     if (!env::str("SEPPIA_VISION_RESIDENT").empty()) {
@@ -758,7 +762,7 @@ void validate_options(const Options& options) {
         throw std::invalid_argument("--ple-cache exceeds maximum allowed bound");
     }
     if (options.vision_path.has_value() &&
-        options.overrides.vision_mode == gpu::VisionMode::off) {
+        options.overrides.vision_preference == gpu::VisionPreference::off) {
         throw std::invalid_argument("--vision-path cannot be combined with --vision off");
     }
     if (options.layer_policy_spec.has_value()) {
@@ -1152,9 +1156,15 @@ gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_dr
         resolved.options.loras.begin(), resolved.options.loras.end(),
         [](const LoraAdapterSpec& l) noexcept { return l.mode == LoraMode::dynamic; });
     req.is_embed_host = resolved.options.overrides.is_embed_host;
-    req.vision_mode = resolved.profile.vision_mode;
-    req.is_vision_explicit = resolved.options.overrides.vision_mode.has_value() ||
-                             resolved.options.vision_path.has_value();
+    if (resolved.profile.vision_mode == gpu::VisionMode::off) {
+        req.vision_preference = gpu::VisionPreference::off;
+    } else if (resolved.options.overrides.vision_preference != gpu::VisionPreference::auto_pick) {
+        req.vision_preference = resolved.options.overrides.vision_preference;
+    } else if (resolved.options.vision_path.has_value() && !resolved.options.vision_path->empty()) {
+        req.vision_preference = gpu::VisionPreference::enabled;
+    } else {
+        req.vision_preference = gpu::VisionPreference::auto_pick;
+    }
     req.has_drafter = has_drafter;
     req.dense_repack = resolved.options.overrides.dense_repack;
     req.ple_io = resolved.options.ple_io;
@@ -1196,8 +1206,8 @@ models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
                                                        resolved.profile.precision.vision};
     }
     cfg.is_vision_explicit =
-        (resolved.options.overrides.vision_mode.has_value() &&
-         *resolved.options.overrides.vision_mode != gpu::VisionMode::off) ||
+        (resolved.options.overrides.vision_preference != gpu::VisionPreference::auto_pick &&
+         resolved.options.overrides.vision_preference != gpu::VisionPreference::off) ||
         (resolved.options.vision_path.has_value() && !resolved.options.vision_path->empty());
     cfg.allow_prompt_skip = resolved.options.allow_prompt_skip;
     cfg.model = selection.detected.config;
@@ -1210,11 +1220,18 @@ models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
     cfg.memory_plan = memory_plan;
     cfg.has_user_vram_limit = resolved.options.vram_budget_bytes > 0 ||
                               resolved.options.vram_reserve_bytes.has_value();
+    cfg.has_explicit_vram_reserve = resolved.options.vram_reserve_bytes.has_value();
     if (cfg.has_user_vram_limit && memory_plan.cards.empty()) {
         throw std::invalid_argument("runtime: missing planned VRAM floor");
     }
     cfg.vram_floor_bytes =
         !memory_plan.cards.empty() ? memory_plan.cards[0].vram_floor_bytes : std::size_t{0};
+    const bool is_wddm = memory_plan.is_wddm || selection.facts.is_wddm;
+    const std::size_t raw_steady_floor = vram::steady_floor_bytes(
+        is_wddm, selection.facts.vram_bytes, resolved.options.vram_reserve_bytes);
+    cfg.steady_vram_floor_bytes =
+        cfg.vram_floor_bytes > 0 ? std::min(cfg.vram_floor_bytes, raw_steady_floor)
+                                 : raw_steady_floor;
     const int ctx_tokens =
         memory_plan.fitted_ctx_tokens > 0
             ? memory_plan.fitted_ctx_tokens
@@ -1393,15 +1410,17 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     }
     const auto vision = models::resolve_vision(out.detected.family, probe);
     if (!vision.path) {
-        if (options.overrides.vision_mode && *options.overrides.vision_mode != gpu::VisionMode::off) {
+        if (options.overrides.vision_preference != gpu::VisionPreference::auto_pick &&
+            options.overrides.vision_preference != gpu::VisionPreference::off) {
             throw std::invalid_argument("requested vision unavailable: no compatible checkpoint");
         }
         resolved.profile.vision_mode = gpu::VisionMode::off;
+        resolved.options.overrides.vision_preference = gpu::VisionPreference::off;
     } else {
         const auto* family = models::find_family(out.detected.family);
-        if (!options.overrides.vision_mode && options.prefer_vision_resident && family &&
-            family->caps.supports_vision_resident) {
-            resolved.options.overrides.vision_mode = gpu::VisionMode::resident;
+        if (options.overrides.vision_preference == gpu::VisionPreference::auto_pick &&
+            options.prefer_vision_resident && family && family->caps.supports_vision_resident) {
+            resolved.options.overrides.vision_preference = gpu::VisionPreference::resident;
             resolved.profile.vision_mode = gpu::VisionMode::resident;
         }
         resolved.profile.precision.vision = vision.layout.format;
@@ -1412,6 +1431,11 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     out.edit = edit::parse(resolved.options.edit, model);
     out.has_dflash2_path = settings.weights_path &&
                            dflash2::is_dflash2_checkpoint(*settings.weights_path);
+    std::optional<dflash2::Config> dflash2_cfg;
+    if (out.has_dflash2_path) {
+        dflash2_cfg = dflash2::load_config(*settings.weights_path);
+        probe.drafter_tap_count = dflash2_cfg->num_taps();
+    }
     if (out.has_dflash2_path && hardware.measure_drafter) {
         probe.profile.drafter = draft::Kind::dflash2;
         probe.drafter_path.reset();
@@ -1421,6 +1445,7 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
             probe.has_drafter = false;
             probe.profile.drafter = draft::Kind::none;
             probe.drafter_path.reset();
+            probe.drafter_tap_count = 0;
         }
         auto fp = models::probe_footprint(out.detected, probe, vision);
         fp.static_dense_bytes = checked::add(fp.static_dense_bytes, out.edit.blob.size());
@@ -1524,7 +1549,9 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     const auto req = request(out.has_drafter());
     int block_size = 0;
     if (dflash) {
-        const dflash2::Config config = dflash2::load_config(*settings.weights_path);
+        const dflash2::Config& config =
+            dflash2_cfg ? *dflash2_cfg
+                        : dflash2_cfg.emplace(dflash2::load_config(*settings.weights_path));
         if (!dflash2::is_compatible(config, model, family ? family->matches_arch : nullptr)) {
             throw std::invalid_argument("DFlash2 checkpoint incompatible with target model");
         }

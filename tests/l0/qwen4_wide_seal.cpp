@@ -230,7 +230,7 @@ void kernels_by_width(const GpuContext& gpu, kv::Format fmt, bool graph) {
     constexpr std::array<int, 8> buckets{7, 8, 16, 20, 24, 32, 48, 64};
     for (int live = 7; live <= 64; ++live) {
         const int bucket = *std::lower_bound(buckets.begin(), buckets.end(), live);
-        const q4::StepGraphKey key{q4::pick_solo_verify_rows(live, gpu.facts.vram_bytes),
+        const q4::StepGraphKey key{q4::pick_solo_verify_rows(live),
                                    q4::StepHeadKind::pruned_argmax, q4::StepKind::solo_verify_only,
                                    q4::k_step_flag_paged};
         SEPPIA_TEST_EQ(key.bucket_rows, bucket);
@@ -361,7 +361,7 @@ void runtime(const GpuContext& gpu, const std::filesystem::path& path,
     q4::Qwen4Runtime rt(config(gpu, path, fmt, graph), edit::Plan{});
     rt.init_batch_pool(models::PoolConfig{
         .max_slots = 2, .reserved_kv_pages = 64, .initial_kv_pages = 64,
-        .checkpoint_slots = 1, .max_spec_verify_rows = 48});
+        .checkpoint_slots = 1, .max_spec_verify_rows = 64});
     SEPPIA_TEST_CHECK(rt.pruned_unembed_active());
     draft::Settings settings{};
     settings.suffix_corpus_path = corpus;

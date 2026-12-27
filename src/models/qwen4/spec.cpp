@@ -1142,7 +1142,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 (drafter.supports_tree_mode() && !is_wide && !is_cascade && m <= k_max_decode_m &&
                  tree_linear_bucket <= rem_ctx)
                     ? static_cast<uint8_t>(tree_linear_bucket)
-                    : pick_solo_verify_rows(m, effective_vram_bytes());
+                    : pick_solo_verify_rows(m);
             const int exec_rows = static_cast<int>(bucket_rows);
             ensure_kv_capacity(round_pos + exec_rows);
 

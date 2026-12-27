@@ -21,7 +21,7 @@ using seppia::kv::Format;
 void test_verify_stash() {
     using q4::StepKind;
     for (int rows = 1; rows <= 64; ++rows) {
-        const auto bucket = q4::pick_solo_verify_rows(rows, 0);
+        const auto bucket = q4::pick_solo_verify_rows(rows);
         const int expected = rows <= 8 ? rows : rows <= 16 ? 16 : rows <= 20 ? 20
                            : rows <= 24 ? 24 : rows <= 32 ? 32 : rows <= 48 ? 48 : 64;
         SEPPIA_TEST_EQ(bucket, expected);

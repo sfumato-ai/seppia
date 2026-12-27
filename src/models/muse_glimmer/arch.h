@@ -1,18 +1,24 @@
 #pragma once
 
+#include "core/bump.h"
 #include "core/math.h"
 #include "kernels/attn/gqa_qsa.h"
+#include "kernels/head/pruned_unembed.h"
 #include "models/common/batch.h"
+#include "models/common/weight_layout.h"
+#include "models/muse_glimmer/kernels.h"
 #include "seppia/engine.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace seppia::models::muse_glimmer {
@@ -74,6 +80,56 @@ inline constexpr float k_vision_norm_eps = 1e-5f;
 
 inline constexpr bool k_final_norm_is_centered = false;
 inline constexpr int k_default_checkpoint_slots = 16;
+inline constexpr int k_max_decode_m = 16;
+inline constexpr int k_max_step_rows = 128;
+
+constexpr uint8_t pick_step_row_bucket(int rows) noexcept {
+    if (rows <= 1) return 1;
+    if (rows <= 2) return 2;
+    if (rows <= 4) return 4;
+    if (rows <= 8) return 8;
+    if (rows <= 12) return 12;
+    if (rows <= 16) return 16;
+    if (rows <= 24) return 24;
+    if (rows <= 32) return 32;
+    if (rows <= 48) return 48;
+    if (rows <= 64) return 64;
+    if (rows <= 96) return 96;
+    return 128;
+}
+
+struct StepInDev {
+    int32_t tokens[k_max_step_rows]{};
+    int64_t pos[2]{};
+    int32_t active_rows = 1;
+    int32_t active_slots = 1;
+    const int32_t* dev_draft_tokens = nullptr;
+    int32_t dev_draft_stride = 0;
+    const kernels::TreeSpec* dev_draft_slot_trees = nullptr;
+    int8_t draft_src_idx[k_max_active_slots]{};
+};
+static_assert(std::is_trivially_copyable_v<StepInDev>);
+static_assert(!std::is_polymorphic_v<StepInDev>);
+
+struct PrefillIoLayout {
+    std::size_t tok_off = 0;
+    std::size_t emb_off = 0;
+    std::size_t total_bytes = 0;
+};
+static_assert(std::is_trivially_copyable_v<PrefillIoLayout>);
+static_assert(!std::is_polymorphic_v<PrefillIoLayout>);
+
+inline PrefillIoLayout layout_prefill_io(int target, int hidden) noexcept {
+    const int rows = std::max(target, 64);
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(std::max(1, hidden)) * sizeof(uint16_t);
+    Bump pb;
+    PrefillIoLayout l{};
+    l.tok_off = model::bump_offset(pb, static_cast<std::size_t>(rows) * sizeof(int32_t));
+    l.emb_off = model::bump_offset(pb, static_cast<std::size_t>(rows) * row_bytes);
+    l.total_bytes = pb.offset;
+    return l;
+}
 
 constexpr BranchMode batch_branch_mode(int num_swa, kv::Format kv_fmt) noexcept {
     return (num_swa > 0 || kv::is_sealed(kv_fmt)) ? BranchMode::checkpointed
@@ -320,6 +376,114 @@ inline ArchParams default_arch_params() {
 inline std::size_t swa_ring_slot_bytes(const ArchParams& arch) noexcept {
     return swa_ring_slot_bytes(arch.num_sliding_layers(), arch.sliding_window_tokens,
                                arch.kv_heads, arch.head_dim);
+}
+
+inline std::size_t estimate_seal_stash_arena_bytes(const ArchParams& arch,
+                                                   kv::Format fmt) noexcept {
+    const int num_full = arch.num_full_layers();
+    if (!kv::is_sealed(fmt) || num_full <= 0) return 0;
+    constexpr std::size_t k_align = 256;
+    const std::size_t seal_row_bytes =
+        std::size_t{2} * static_cast<std::size_t>(arch.kv_heads) *
+        static_cast<std::size_t>(arch.head_dim) * sizeof(uint16_t);
+    const std::size_t seal_layer_bytes =
+        math::align_up(static_cast<std::size_t>(k_max_step_rows) * seal_row_bytes, k_align);
+    return static_cast<std::size_t>(num_full) * seal_layer_bytes;
+}
+
+inline std::size_t estimate_swa_stash_arena_bytes(const ArchParams& arch) noexcept {
+    const int num_swa = arch.num_sliding_layers();
+    if (num_swa <= 0) return 0;
+    constexpr std::size_t k_align = 256;
+    const std::size_t stash_plane_b = math::align_up(
+        static_cast<std::size_t>(k_max_step_rows) * static_cast<std::size_t>(arch.kv_dim()) *
+            sizeof(uint16_t),
+        k_align);
+    const std::size_t desc_b = math::align_up(
+        static_cast<std::size_t>(num_swa) * sizeof(kernels_mg::SwaLayerRingArgs), k_align);
+    return static_cast<std::size_t>(num_swa) * 2u * stash_plane_b + desc_b +
+           math::align_up(sizeof(kernels::TreeCommit), k_align) +
+           math::align_up(k_max_active_slots * sizeof(kernels::SlotInput), k_align) +
+           math::align_up(k_max_active_slots * sizeof(int32_t), k_align) +
+           math::align_up(k_max_active_slots * sizeof(kernels::SlotTreeCommit), k_align);
+}
+
+inline std::size_t estimate_slot_meta_fixed_bytes() noexcept {
+    Bump mb;
+    (void)model::bump_offset(mb, k_max_step_rows * sizeof(int32_t));
+    (void)model::bump_offset(mb, kernels::k_max_batch_tree_slots * sizeof(kernels::TreeSpec));
+    return mb.offset;
+}
+
+inline std::size_t estimate_fixed_io_arena_bytes(const ArchParams& arch) noexcept {
+    const int v = std::max(0, arch.vocab_size);
+    const int hidden = std::max(1, arch.hidden);
+    const int bitmask_words = math::ceil_div(v, 32);
+    const int bitmask_stride_words = math::align_up(bitmask_words, 8);
+    const auto head_ws = kernels::head::workspace_bytes(k_max_step_rows);
+    const std::size_t head_scratch_bytes = std::max<std::size_t>(head_ws.scratch_bytes, 4096);
+    const std::size_t head_counter_bytes = std::max<std::size_t>(head_ws.counter_bytes, 256);
+
+    Bump fb;
+    (void)model::bump_offset(fb, sizeof(StepInDev));
+    (void)model::bump_offset(fb, 2u * sizeof(int64_t));
+    (void)model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
+                                     static_cast<std::size_t>(hidden) * sizeof(uint16_t));
+    (void)model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
+                                     static_cast<std::size_t>(hidden) * sizeof(uint16_t));
+    (void)model::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) *
+                                     static_cast<std::size_t>(v) * sizeof(float));
+    (void)model::bump_offset(fb, k_max_step_rows * sizeof(int32_t));
+    (void)model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
+                                     kernels::head::pruned::k_max_top_k * sizeof(int32_t));
+    (void)model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
+                                     kernels::head::pruned::k_max_top_k * sizeof(float));
+    (void)model::bump_offset(fb, sizeof(kernels::head::AcceptResult));
+    (void)model::bump_offset(fb, head_scratch_bytes);
+    (void)model::bump_offset(fb, head_counter_bytes);
+    (void)model::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) *
+                                     static_cast<std::size_t>(v) * sizeof(float));
+    (void)model::bump_offset(fb, static_cast<std::size_t>(v) * sizeof(float));
+    (void)model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) * sizeof(int32_t));
+    (void)model::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) *
+                                     static_cast<std::size_t>(bitmask_stride_words) *
+                                     sizeof(uint32_t));
+    (void)model::bump_offset(fb, models::penalty_dev_bytes(v));
+    (void)model::bump_offset(fb, sizeof(kernels::TreeSpec));
+    (void)model::bump_offset(fb, sizeof(kernels::TreeCommit));
+    (void)model::bump_offset(fb, kernels::k_max_commit_tokens * sizeof(int32_t));
+    return fb.offset;
+}
+
+inline std::size_t estimate_taps_arena_bytes(const ArchParams& arch, int tap_count,
+                                             int max_rows = k_max_step_rows) noexcept {
+    if (tap_count <= 0) return 0;
+    constexpr std::size_t k_align = 256;
+    const int rows = std::max(k_max_step_rows, max_rows);
+    const std::size_t row_bytes = static_cast<std::size_t>(tap_count) *
+                                  static_cast<std::size_t>(std::max(1, arch.hidden)) *
+                                  sizeof(uint16_t);
+    return math::align_up(static_cast<std::size_t>(rows) * row_bytes, k_align);
+}
+
+inline std::size_t estimate_prefill_taps_arena_bytes(const ArchParams& arch, int chunk_tokens,
+                                                     int tap_count) noexcept {
+    if (tap_count <= 0 || chunk_tokens <= 0) return 0;
+    return static_cast<std::size_t>(chunk_tokens) * static_cast<std::size_t>(tap_count) *
+           static_cast<std::size_t>(std::max(1, arch.hidden)) * sizeof(uint16_t);
+}
+
+inline std::size_t estimate_bound_arena_bytes(const ArchParams& arch, int prefill_chunk_tokens,
+                                              int tap_count) noexcept {
+    const std::size_t swa_stash = estimate_swa_stash_arena_bytes(arch);
+    const std::size_t slot_meta = estimate_slot_meta_fixed_bytes();
+    const std::size_t fixed_io = estimate_fixed_io_arena_bytes(arch);
+    const std::size_t prefill_io =
+        layout_prefill_io(std::max(1, prefill_chunk_tokens), arch.hidden).total_bytes;
+    const std::size_t taps = estimate_taps_arena_bytes(arch, tap_count);
+    const std::size_t prefill_taps =
+        estimate_prefill_taps_arena_bytes(arch, std::max(1, prefill_chunk_tokens), tap_count);
+    return swa_stash + slot_meta + fixed_io + prefill_io + taps + prefill_taps;
 }
 
 }  // namespace seppia::models::muse_glimmer

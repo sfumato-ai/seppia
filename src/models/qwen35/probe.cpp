@@ -175,11 +175,14 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
             ? std::clamp(in.profile.prefill_chunk_tokens, 64,
                          std::max(64, cfg.max_position_embeddings))
             : std::max(64, in.profile.prefill_chunk_tokens);
+    const int min_prefill_chunk = std::min(eff_prefill_chunk, 2048);
+    fp.max_prefill_chunk_tokens = eff_prefill_chunk;
+    fp.min_prefill_chunk_tokens = min_prefill_chunk;
     const std::size_t full_prefill_bytes =
         estimate_prefill_scratch_bytes(eff_prefill_chunk, cfg.hidden);
     const std::size_t minimum = std::max(
         fp.prefill.minimum_bytes,
-        estimate_prefill_scratch_bytes(std::min(eff_prefill_chunk, 2048), cfg.hidden));
+        estimate_prefill_scratch_bytes(min_prefill_chunk, cfg.hidden));
     fp.prefill = {minimum, std::max(minimum, full_prefill_bytes)};
     const bool has_fp8 =
         in.facts.cc_major > 0
@@ -213,7 +216,7 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
         kv_fp.bytes_per_slot_state =
             std::max(fp.bytes_per_slot_state, fmt_ckpt_bytes) + sampler_slot_bytes;
         kv_fp.bytes_per_verify_row =
-            estimate_spec_verify_row_bytes(cfg, fmt, 0) + sampler_verify_row;
+            estimate_spec_verify_row_bytes(cfg, fmt, fp.drafter.tap_count) + sampler_verify_row;
         kv_fp.vmm_grow_chunk_bytes = std::size_t{2} << 20;
     }
     const kv::Format probe_kv_fmt =

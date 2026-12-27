@@ -3162,58 +3162,266 @@ void test_m2_basic_graph_cache_post_launch_exhausted() {
 }
 
 void test_m2_reclaim_vram_host_mt12_tsan() {
-    constexpr int k_threads = 4;
+    constexpr int k_threads = 12;
     std::barrier gate(k_threads);
     std::atomic<int> failures{0};
+    std::mutex shared_mu;
+    std::atomic<uint64_t> total_lends{0};
+    std::size_t shared_pool_free = 1024;
     std::vector<std::thread> workers;
     workers.reserve(k_threads);
     for (int t = 0; t < k_threads; ++t) {
         workers.emplace_back([&, t] {
-            gate.arrive_and_wait();
-            for (int iter = 0; iter < 50; ++iter) {
-                std::size_t free_vram = 16;
-                std::size_t reservoir = 16;
-                bool scratch_released = false;
-                bool caches_cleared = false;
-                std::size_t lent = 0;
-                std::vector<int> order;
+            try {
+                gate.arrive_and_wait();
+                for (int iter = 0; iter < 50; ++iter) {
+                    std::size_t free_vram = 16;
+                    std::size_t reservoir = 16;
+                    bool scratch_released = false;
+                    bool caches_cleared = false;
+                    std::size_t lent = 0;
+                    std::vector<int> order;
 
-                models::ReclaimHostOps ops{};
-                ops.query_free_vram_bytes = [&] { return std::optional<std::size_t>{free_vram}; };
-                ops.reservoir_bytes = [&] { return reservoir; };
-                ops.clear_reservoir = [&] {
-                    order.push_back(1);
-                    free_vram += reservoir;
-                    reservoir = 0;
-                };
-                ops.release_scratch = [&] {
-                    order.push_back(2);
-                    scratch_released = true;
-                    free_vram += 16;
-                };
-                ops.clear_caches = [&] {
-                    order.push_back(3);
-                    caches_cleared = true;
-                    free_vram += 16;
-                };
-                ops.can_lend_moe = [&] { return true; };
-                ops.current_lent_bytes = [&] { return lent; };
-                ops.lend_moe = [&](std::size_t target) {
-                    order.push_back(4);
-                    lent = target;
-                    free_vram += target;
-                    return lent;
-                };
-                const auto res = models::reclaim_vram_host(ops, 100 + static_cast<std::size_t>(t));
-                if (!scratch_released || !caches_cleared || !res.lent_moe ||
-                    order != std::vector<int>{1, 2, 3, 4}) {
-                    failures.fetch_add(1, std::memory_order_relaxed);
+                    models::ReclaimHostOps ops{};
+                    ops.query_free_vram_bytes = [&] {
+                        std::lock_guard<std::mutex> lk(shared_mu);
+                        (void)shared_pool_free;
+                        return std::optional<std::size_t>{free_vram};
+                    };
+                    ops.reservoir_bytes = [&] { return reservoir; };
+                    ops.clear_reservoir = [&] {
+                        order.push_back(1);
+                        free_vram += reservoir;
+                        reservoir = 0;
+                    };
+                    ops.release_scratch = [&] {
+                        order.push_back(2);
+                        scratch_released = true;
+                        free_vram += 16;
+                    };
+                    ops.can_lend_moe = [&] { return true; };
+                    ops.current_lent_bytes = [&] { return lent; };
+                    ops.lend_moe = [&](std::size_t target) {
+                        order.push_back(4);
+                        std::lock_guard<std::mutex> lk(shared_mu);
+                        const std::size_t partial = std::min<std::size_t>(target, 24);
+                        lent += partial;
+                        free_vram += partial;
+                        shared_pool_free += partial;
+                        total_lends.fetch_add(1, std::memory_order_relaxed);
+                        return lent;
+                    };
+                    ops.clear_caches = [&] {
+                        order.push_back(3);
+                        caches_cleared = true;
+                        free_vram += 100;
+                    };
+                    const auto res =
+                        models::reclaim_vram_host(ops, 100 + static_cast<std::size_t>(t));
+                    if (!scratch_released || !caches_cleared || !res.lent_moe || !res.did_reclaim ||
+                        order != std::vector<int>{1, 2, 4, 3}) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
             }
         });
     }
     for (auto& w : workers) w.join();
     SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+    SEPPIA_TEST_EQ(total_lends.load(std::memory_order_acquire), std::uint64_t{k_threads * 50});
+}
+
+void test_issue661a_plan_startup_elastic_fill_wddm_budget_cap() {
+    model::StartupElasticFillInput in{};
+    in.use_cuda_graphs = true;
+    in.can_become_direct = false;
+    in.num_layers = 40;
+    in.has_drafter = false;
+    in.pool.max_slots = 2;
+    in.pool.max_spec_verify_rows = 48;
+    in.expected_warm_graph_count = 0;
+    in.graph_pool_bytes = 64 * k_mib;
+    in.spent_graph_bytes = 64 * k_mib;
+    in.steady_primary_floor_bytes = 1280 * k_mib;
+    in.cur_free_bytes = 8 * k_gib;
+    in.cur_owned_bytes = 15 * k_gib;
+    in.budget_cap_bytes = 16 * k_gib;
+
+    const model::StartupElasticFillPlan plan = model::plan_startup_elastic_fill(in);
+    SEPPIA_TEST_CHECK(plan.should_fill);
+    SEPPIA_TEST_CHECK(plan.fill_ceilings.cap_bytes.has_value());
+    SEPPIA_TEST_CHECK(*plan.fill_ceilings.cap_bytes > in.cur_owned_bytes);
+    SEPPIA_TEST_CHECK(*plan.fill_ceilings.cap_bytes <= *in.budget_cap_bytes);
+
+    model::StartupElasticFillInput at_cap = in;
+    at_cap.cur_owned_bytes = 16 * k_gib;
+    const model::StartupElasticFillPlan cap_plan = model::plan_startup_elastic_fill(at_cap);
+    SEPPIA_TEST_CHECK(!cap_plan.should_fill);
+
+    std::vector<gpu::CacheLayer> layers{
+        gpu::CacheLayer{.layer = 0, .floor_slots = 8, .max_slots = 256, .weight = 1},
+        gpu::CacheLayer{.layer = 1, .floor_slots = 8, .max_slots = 256, .weight = 1},
+    };
+    const std::array<int, 2> zero_extra_committed{8, 8};
+    model::finalize_startup_fill_max_slots(layers, zero_extra_committed);
+    SEPPIA_TEST_EQ(layers[0].max_slots, 8);
+    SEPPIA_TEST_EQ(layers[1].max_slots, 8);
+
+    std::vector<gpu::CacheLayer> partial_layers{
+        gpu::CacheLayer{.layer = 0, .floor_slots = 8, .max_slots = 256, .weight = 1},
+        gpu::CacheLayer{.layer = 1, .floor_slots = 8, .max_slots = 256, .weight = 1},
+    };
+    const std::array<int, 2> partial_committed{64, 8};
+    model::finalize_startup_fill_max_slots(partial_layers, partial_committed);
+    SEPPIA_TEST_EQ(partial_layers[0].max_slots, 64);
+    SEPPIA_TEST_EQ(partial_layers[1].max_slots, 8);
+
+    const std::array<int, 1> bad_size{8};
+    SEPPIA_TEST_THROWS(model::finalize_startup_fill_max_slots(partial_layers, bad_size),
+                       std::invalid_argument);
+    const std::array<int, 2> bad_bounds{4, 8};
+    SEPPIA_TEST_THROWS(model::finalize_startup_fill_max_slots(partial_layers, bad_bounds),
+                       std::invalid_argument);
+}
+
+void test_issue661c_reclaim_lend_moe_first_nested_restore_and_vision_guard() {
+    {
+        std::size_t free_vram = 100 * k_mib;
+        std::size_t lent = 0;
+        bool caches_cleared = false;
+        std::vector<int> order;
+        models::ReclaimHostOps ops{};
+        ops.query_free_vram_bytes = [&] { return std::optional<std::size_t>{free_vram}; };
+        ops.can_lend_moe = [] { return true; };
+        ops.current_lent_bytes = [&] { return lent; };
+        ops.lend_moe = [&](std::size_t target) {
+            order.push_back(4);
+            lent = target;
+            free_vram += target;
+            return lent;
+        };
+        ops.clear_caches = [&] {
+            order.push_back(3);
+            caches_cleared = true;
+            free_vram += 512 * k_mib;
+        };
+        const auto res = models::reclaim_vram_host(ops, 300 * k_mib);
+        SEPPIA_TEST_CHECK(res.lent_moe);
+        SEPPIA_TEST_CHECK(res.did_reclaim);
+        SEPPIA_TEST_CHECK(!caches_cleared);
+        SEPPIA_TEST_EQ(order.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(order[0], 4);
+    }
+
+    {
+        std::size_t free_vram = 100 * k_mib;
+        std::size_t lent = 0;
+        bool caches_cleared = false;
+        std::vector<int> order;
+        models::ReclaimHostOps ops{};
+        ops.query_free_vram_bytes = [&] { return std::optional<std::size_t>{free_vram}; };
+        ops.can_lend_moe = [] { return true; };
+        ops.current_lent_bytes = [&] { return lent; };
+        ops.lend_moe = [&](std::size_t) {
+            order.push_back(4);
+            lent += 50 * k_mib;
+            free_vram += 50 * k_mib;
+            return lent;
+        };
+        ops.clear_caches = [&] {
+            order.push_back(3);
+            caches_cleared = true;
+            free_vram += 500 * k_mib;
+        };
+        const auto res = models::reclaim_vram_host(ops, 300 * k_mib);
+        SEPPIA_TEST_CHECK(res.lent_moe);
+        SEPPIA_TEST_CHECK(caches_cleared);
+        SEPPIA_TEST_CHECK(res.did_reclaim);
+        SEPPIA_TEST_EQ(order.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(order[0], 4);
+        SEPPIA_TEST_EQ(order[1], 3);
+    }
+
+    {
+        models::ReclaimHostOps ops{};
+        ops.query_free_vram_bytes = [] { return std::optional<std::size_t>{64 * k_mib}; };
+        SEPPIA_TEST_THROWS(
+            (void)models::reclaim_vram_host(ops, 128 * k_mib, std::size_t{128} * k_mib),
+            std::runtime_error);
+    }
+
+    {
+        models::RuntimeConfig cfg{};
+        cfg.vram_floor_bytes = 1024 * k_mib;
+        cfg.steady_vram_floor_bytes = 128 * k_mib;
+        cfg.has_user_vram_limit = true;
+        cfg.has_explicit_vram_reserve = false;
+        SEPPIA_TEST_EQ(cfg.inference_vram_floor_bytes(), 128 * k_mib);
+        SEPPIA_TEST_CHECK(cfg.inference_required_floor().has_value());
+        SEPPIA_TEST_EQ(*cfg.inference_required_floor(), 128 * k_mib);
+
+        cfg.has_explicit_vram_reserve = true;
+        SEPPIA_TEST_EQ(cfg.inference_vram_floor_bytes(), 1024 * k_mib);
+        SEPPIA_TEST_EQ(*cfg.inference_required_floor(), 1024 * k_mib);
+
+        cfg.has_user_vram_limit = false;
+        SEPPIA_TEST_CHECK(!cfg.inference_required_floor().has_value());
+    }
+
+    {
+        SEPPIA_TEST_CHECK(!models::should_release_vision_scratch(gpu::VisionMode::resident, false,
+                                                                 false));
+        SEPPIA_TEST_CHECK(
+            models::should_release_vision_scratch(gpu::VisionMode::resident, true, false));
+        SEPPIA_TEST_CHECK(
+            models::should_release_vision_scratch(gpu::VisionMode::resident, false, true));
+        SEPPIA_TEST_CHECK(
+            models::should_release_vision_scratch(gpu::VisionMode::dynamic, false, false));
+    }
+
+    {
+        constexpr std::size_t k_gran = 2 * k_mib;
+        constexpr std::size_t k_stride = 2 * k_mib;
+        const std::array<gpu::CacheLayer, 2> layers{
+            gpu::CacheLayer{0, 4, 20, 1},
+            gpu::CacheLayer{1, 4, 20, 1},
+        };
+        const std::array<int, 2> desired{20, 20};
+        const std::array<int, 2> live_after_inner{8, 8};
+        const std::array<model::MoePlaneSpec, 2> planes{
+            model::MoePlaneSpec{.mapped_bytes = 16 * k_mib,
+                                .stride_bytes = k_stride,
+                                .granularity_bytes = k_gran,
+                                .max_slots = 20,
+                                .layer_index = 0},
+            model::MoePlaneSpec{.mapped_bytes = 16 * k_mib,
+                                .stride_bytes = k_stride,
+                                .granularity_bytes = k_gran,
+                                .max_slots = 20,
+                                .layer_index = 1},
+        };
+        const std::size_t initial_vmm_bytes = 80 * k_mib;
+        const std::vector<int> nested = model::plan_moe_restore_counts(
+            layers, live_after_inner, desired, planes, initial_vmm_bytes, 24 * k_mib);
+        SEPPIA_TEST_EQ(nested.size(), std::size_t{2});
+        SEPPIA_TEST_CHECK(nested[0] >= live_after_inner[0] && nested[0] < desired[0]);
+        SEPPIA_TEST_CHECK(nested[1] >= live_after_inner[1] && nested[1] < desired[1]);
+        const std::size_t restored_mapped =
+            static_cast<std::size_t>(nested[0] + nested[1]) * k_stride;
+        SEPPIA_TEST_CHECK(initial_vmm_bytes - restored_mapped >= 24 * k_mib);
+
+        const std::vector<int> full = model::plan_moe_restore_counts(
+            layers, nested, desired, planes, initial_vmm_bytes, 0);
+        SEPPIA_TEST_EQ(full[0], 20);
+        SEPPIA_TEST_EQ(full[1], 20);
+
+        const std::vector<int> downward_only_noop = model::plan_moe_restore_counts(
+            layers, desired, desired, planes, initial_vmm_bytes, 24 * k_mib);
+        SEPPIA_TEST_EQ(downward_only_noop[0], 20);
+        SEPPIA_TEST_EQ(downward_only_noop[1], 20);
+    }
 }
 
 void test_issue590_progressive_fill_backoff() {
@@ -3865,6 +4073,8 @@ int main(int argc, char** argv) {
             test_m2_apply_elastic_step_matrix();
             test_m2_basic_graph_cache_post_launch_exhausted();
             test_m2_reclaim_vram_host_mt12_tsan();
+            test_issue661a_plan_startup_elastic_fill_wddm_budget_cap();
+            test_issue661c_reclaim_lend_moe_first_nested_restore_and_vision_guard();
             test_issue590_progressive_fill_backoff();
             test_issue597_and_592_elastic_headroom_and_ownership_shrink();
         }

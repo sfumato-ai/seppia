@@ -576,7 +576,9 @@ constexpr PageCost expected_kv(ArchFamily family, kv::Format format) {
             const std::size_t bits = format == seal4 ? 8u : format == seal2 ? 4u : 6u;
             const std::size_t groups = heads * (width / 128u);
             const std::size_t encoded = groups * (256u * bits + 2u * 32u + 144u);
-            return {16, encoded + pool};
+            const std::size_t fixed =
+                family == ArchFamily::muse_glimmer ? 128u * 2u * heads * width * 2u : 0u;
+            return {16, encoded + pool, fixed};
         }
     }
     return {};
@@ -669,8 +671,10 @@ void check_resident(const gpu::ModelFootprint& fp, const gpu::DeviceSnapshot& de
         fp.aliases_prefill_decode_scratch
             ? std::max(fp.decode_scratch_bytes, fp.prefill.preferred_bytes)
             : (fp.decode_scratch_bytes + fp.prefill.preferred_bytes);
+    const int solo_verify_rows = req.has_drafter ? std::max(1, req.max_decode_m) : 1;
     const std::size_t verify_rows = static_cast<std::size_t>(
-        std::max(plan.pool.max_spec_verify_rows, plan.pool.max_slots));
+        std::max({plan.pool.max_spec_verify_rows, plan.pool.max_slots, solo_verify_rows,
+                  fp.min_verify_rows}));
     SEPPIA_TEST_EQ(alloc.scratch_and_graph_bytes,
                    scratch_bytes + fp.bytes_per_slot_state +
                        (fp.has_slot_checkpoints ? fp.bytes_per_checkpoint : 0u) +

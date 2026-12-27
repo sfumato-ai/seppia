@@ -396,29 +396,59 @@ constexpr bool should_use_prefill_moe(bool is_prefill, int tokens, int decode_li
 
 inline constexpr int k_max_step_rows = 128;
 inline constexpr int k_tight_gdn_stash_rows = 48;
-inline constexpr std::size_t k_wide_gdn_stash_vram_floor = std::size_t{16} << 30;
 
-constexpr int default_gdn_stash_rows(std::size_t vram_bytes) noexcept {
-    return (vram_bytes > 0 && vram_bytes < k_wide_gdn_stash_vram_floor)
-               ? k_tight_gdn_stash_rows
-               : k_max_step_rows;
+constexpr std::size_t gdn_stash_row_bytes(const ModelConfig& cfg, kv::Format kv_fmt,
+                                          bool has_ple) noexcept {
+    const int k_heads = cfg.gdn_k_heads > 0 ? cfg.gdn_k_heads : k_gdn_k_heads;
+    const int v_heads = cfg.gdn_v_heads > 0 ? cfg.gdn_v_heads : k_gdn_v_heads;
+    const int gdn_hd = cfg.gdn_head_dim > 0 ? cfg.gdn_head_dim : k_gdn_head_dim;
+    const int qkv_dim = (2 * k_heads + v_heads) * gdn_hd;
+    const int hc_count = cfg.hc_count > 0 ? cfg.hc_count : k_hc_count;
+    const int hidden = std::max(1, cfg.hidden);
+    const int hc_dim = hc_count * hidden;
+    const int idx_kv_heads =
+        cfg.indexer_kv_heads > 0 ? cfg.indexer_kv_heads : k_idx_kv_heads;
+    const int idx_hd = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_idx_head_dim;
+    const std::size_t gdn_layers = static_cast<std::size_t>(std::max(0, num_gdn_layers(cfg)));
+    const std::size_t full_layers = static_cast<std::size_t>(std::max(0, num_full_layers(cfg)));
+
+    const std::size_t gdn_row =
+        2u * gdn_layers * static_cast<std::size_t>(2 * qkv_dim + 2 * v_heads) * sizeof(uint16_t);
+    const std::size_t ple_row =
+        has_ple ? static_cast<std::size_t>(hc_dim) * sizeof(uint16_t) : std::size_t{0};
+    const std::size_t qsa_row =
+        full_layers * static_cast<std::size_t>(idx_kv_heads * idx_hd) * sizeof(uint16_t);
+    const std::size_t seal_row =
+        kv::is_sealed(kv_fmt)
+            ? full_layers * 2u * static_cast<std::size_t>(cfg.kv_heads * cfg.head_dim) *
+                  sizeof(uint16_t)
+            : std::size_t{0};
+    return gdn_row + ple_row + qsa_row + seal_row;
+}
+
+constexpr int resolve_gdn_stash_rows(int max_slots, int fitted_spec_verify_rows,
+                                     bool has_drafter) noexcept {
+    const int clamped_slots = std::max(1, max_slots);
+    const int base_rows = std::max(clamped_slots, fitted_spec_verify_rows);
+    const int target = has_drafter ? std::max(base_rows, k_tight_gdn_stash_rows) : base_rows;
+    return target > k_max_step_rows ? k_max_step_rows : target;
 }
 
 inline constexpr std::array<uint8_t, 13> k_step_row_buckets = {
     1, 4, 8, 16, 20, 24, 32, 48, 64, 80, 96, 112, 128};
 
-constexpr uint8_t pick_step_row_bucket(int rows, std::size_t) noexcept {
+constexpr uint8_t pick_step_row_bucket(int rows) noexcept {
     for (auto bucket : k_step_row_buckets) {
         if (rows <= bucket) return bucket;
     }
     return k_step_row_buckets.back();
 }
 
-constexpr uint8_t pick_solo_verify_rows(int rows, std::size_t vram_bytes) noexcept {
+constexpr uint8_t pick_solo_verify_rows(int rows) noexcept {
     if (rows <= k_max_decode_m) {
         return static_cast<uint8_t>(rows > 1 ? rows : 1);
     }
-    return pick_step_row_bucket(rows, vram_bytes);
+    return pick_step_row_bucket(rows);
 }
 
 enum class StepHeadKind : uint8_t {

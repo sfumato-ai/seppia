@@ -203,6 +203,7 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
             kernels::attn::gqa_k_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim),
             kernels::attn::gqa_v_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim),
             kernels::attn::gqa_aux_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim));
+        kv_fp.fixed_bytes = estimate_seal_stash_arena_bytes(arch, fmt);
         const std::size_t fmt_seal_bytes =
             kv::is_sealed(fmt)
                 ? full_layers * std::size_t{2} *
@@ -229,10 +230,16 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     fp.has_slot_checkpoints = probe_kv.has_slot_checkpoints.value_or(false);
     fp.bytes_per_checkpoint = probe_kv.bytes_per_checkpoint;
     fp.bytes_per_verify_row = verify_row_bytes;
+    fp.min_verify_rows = k_max_decode_m;
     fp.aliases_prefill_decode_scratch = true;
+    const int eff_chunk = std::max(1, in.profile.prefill_chunk_tokens);
     const std::size_t q8_ws_bytes = kernels::dense::q8_workspace_bytes();
-    fp.prefill.minimum_bytes = vram::sat_add(fp.prefill.minimum_bytes, q8_ws_bytes);
-    fp.prefill.preferred_bytes = vram::sat_add(fp.prefill.preferred_bytes, q8_ws_bytes);
+    const std::size_t bound_arena_bytes =
+        estimate_bound_arena_bytes(arch, eff_chunk, fp.drafter.tap_count);
+    const std::size_t prefill_extra_bytes = vram::sat_add(q8_ws_bytes, bound_arena_bytes);
+    fp.prefill.minimum_bytes = vram::sat_add(fp.prefill.minimum_bytes, prefill_extra_bytes);
+    fp.prefill.preferred_bytes = vram::sat_add(fp.prefill.preferred_bytes, prefill_extra_bytes);
+    fp.decode_scratch_bytes = vram::sat_add(fp.decode_scratch_bytes, bound_arena_bytes);
 
     return fp;
 }

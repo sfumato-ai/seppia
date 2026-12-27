@@ -359,8 +359,9 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
             static_cast<std::size_t>(arch.head_dim) * sizeof(uint16_t);
         const std::size_t seal_layer_bytes =
             math::align_up(static_cast<std::size_t>(k_max_step_rows) * seal_row_bytes, k_align);
-        const std::size_t seal_stash_total =
-            static_cast<std::size_t>(st.num_full) * seal_layer_bytes;
+        const std::size_t seal_stash_total = estimate_seal_stash_arena_bytes(arch, st.kv_fmt);
+        SEPPIA_CHECK(seal_stash_total == static_cast<std::size_t>(st.num_full) * seal_layer_bytes,
+                     "muse_glimmer: seal_stash_arena SSOT mismatch");
         st.seal_stash_arena.resize(seal_stash_total, stream_.get());
         CUDA_CHECK(cudaMemsetAsync(st.seal_stash_arena.data(), 0, seal_stash_total, stream_.get()));
         auto* sbase = static_cast<std::byte*>(st.seal_stash_arena.data());
@@ -411,12 +412,15 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
             k_align);
         const std::size_t desc_b = math::align_up(
             static_cast<std::size_t>(st.num_swa) * sizeof(kernels_mg::SwaLayerRingArgs), k_align);
-        const std::size_t stash_total =
-            static_cast<std::size_t>(st.num_swa) * 2u * stash_plane_b + desc_b +
-            math::align_up(sizeof(kernels::TreeCommit), k_align) +
-            math::align_up(k_max_active_slots * sizeof(kernels::SlotInput), k_align) +
-            math::align_up(k_max_active_slots * sizeof(int32_t), k_align) +
-            math::align_up(k_max_active_slots * sizeof(kernels::SlotTreeCommit), k_align);
+        const std::size_t stash_total = estimate_swa_stash_arena_bytes(arch);
+        SEPPIA_CHECK(
+            stash_total ==
+                static_cast<std::size_t>(st.num_swa) * 2u * stash_plane_b + desc_b +
+                    math::align_up(sizeof(kernels::TreeCommit), k_align) +
+                    math::align_up(k_max_active_slots * sizeof(kernels::SlotInput), k_align) +
+                    math::align_up(k_max_active_slots * sizeof(int32_t), k_align) +
+                    math::align_up(k_max_active_slots * sizeof(kernels::SlotTreeCommit), k_align),
+            "muse_glimmer: swa_stash_arena SSOT mismatch");
         st.swa_stash_arena.resize(stash_total, stream_.get());
         CUDA_CHECK(cudaMemsetAsync(st.swa_stash_arena.data(), 0, stash_total, stream_.get()));
         st.swa_k_stash.resize(static_cast<std::size_t>(st.num_swa));
@@ -527,6 +531,8 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
         const std::size_t temit_off =
             model::bump_offset(fb, kernels::k_max_commit_tokens * sizeof(int32_t));
 
+        SEPPIA_CHECK(fb.offset == estimate_fixed_io_arena_bytes(arch),
+                     "muse_glimmer: fixed_io_arena SSOT mismatch");
         st.fixed_io_arena.resize(fb.offset, stream_.get());
         CUDA_CHECK(cudaMemsetAsync(st.fixed_io_arena.data(), 0, fb.offset, stream_.get()));
         auto* base = static_cast<std::byte*>(st.fixed_io_arena.data());

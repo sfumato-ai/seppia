@@ -94,18 +94,17 @@ void test_validate_and_ppl_option_shaping() {
     const Options ppl_default = cli::ppl_eval::make_ppl_options(base, false, false);
     SEPPIA_TEST_CHECK(ppl_default.overrides.drafter.has_value());
     SEPPIA_TEST_EQ(*ppl_default.overrides.drafter, draft::Kind::none);
-    SEPPIA_TEST_CHECK(ppl_default.overrides.vision_mode.has_value());
-    SEPPIA_TEST_EQ(*ppl_default.overrides.vision_mode, gpu::VisionMode::off);
+    SEPPIA_TEST_EQ(ppl_default.overrides.vision_preference, gpu::VisionPreference::off);
 
     Options with_vp = base;
     with_vp.vision_path = "/tmp/custom-mmproj.gguf";
     const Options ppl_vision_path = cli::ppl_eval::make_ppl_options(with_vp, false, true);
-    SEPPIA_TEST_CHECK(!ppl_vision_path.overrides.vision_mode.has_value());
+    SEPPIA_TEST_EQ(ppl_vision_path.overrides.vision_preference, gpu::VisionPreference::auto_pick);
     SEPPIA_TEST_CHECK(ppl_vision_path.vision_path.has_value());
     SEPPIA_TEST_EQ(*ppl_vision_path.vision_path, *with_vp.vision_path);
 
     const Options ppl_env_vp = cli::ppl_eval::make_ppl_options(with_vp, false, false);
-    SEPPIA_TEST_CHECK(!ppl_env_vp.overrides.vision_mode.has_value());
+    SEPPIA_TEST_EQ(ppl_env_vp.overrides.vision_preference, gpu::VisionPreference::auto_pick);
     SEPPIA_TEST_CHECK(ppl_env_vp.vision_path.has_value());
     SEPPIA_TEST_EQ(*ppl_env_vp.vision_path, *with_vp.vision_path);
 }

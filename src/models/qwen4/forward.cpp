@@ -4104,8 +4104,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
 
     const bool has_images = !req.images.empty();
     const bool use_uva_ple = state_->has_ple && weights_->ple_uva.active();
-    const int short_bucket_rows =
-        static_cast<int>(pick_step_row_bucket(total, effective_vram_bytes()));
+    const int short_bucket_rows = static_cast<int>(pick_step_row_bucket(total));
     if (!has_images && paged && req.start_pos > 0 && total <= k_short_prefill_tokens &&
         !req.cancel.is_requested() &&
         state_->batch_pool_initialized && (!state_->has_ple || use_uva_ple) &&
@@ -4260,8 +4259,8 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                 : std::size_t{0};
         ReclaimTargets targets{};
         targets.stream = stream_.get();
-        targets.vram_floor_bytes = cfg_.vram_floor_bytes;
-        targets.required_floor = cfg_.required_vram_floor();
+        targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
+        targets.required_floor = cfg_.inference_required_floor();
         targets.reservoir = &state_->kv_reservoir;
         targets.moe_bank = &weights_->moe_cache;
         targets.spill_moe = weights_->spill_moe.get();
@@ -4272,7 +4271,10 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         };
         targets.release_scratch = [this] { state_->prefill_scratch.resize(0, stream_.get()); };
         vis_loan = reclaim_vram(targets, vis_need);
-        VisionScratchGuard vis_guard(vision_.get(), stream_.get());
+        VisionScratchGuard vis_guard(
+            vision_.get(), stream_.get(),
+            should_release_vision_scratch(cfg_.vision_mode, vis_loan.is_armed(),
+                                          vis_loan.did_reclaim()));
         for (const PromptImage& im : req.images) {
             const int ny = math::ceil_div(im.height_px, vision_kernels::k_tile_px);
             const int nx = math::ceil_div(im.width_px, vision_kernels::k_tile_px);
@@ -4305,6 +4307,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     }
 
     PlePrefetchGuard ple_guard{state_.get()};
+    VramLoan scratch_loan;
     SpillMoe::PrefillGuard spill_guard;
     struct SpillPrefillBind {
         State* st = nullptr;
@@ -4328,8 +4331,8 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         if (spill_guard.is_staged()) {
             state_->active_spill_prefill = &spill_guard;
             spill_bind.st = state_.get();
-            if (const auto free_avail =
-                    cuda::try_available_vram_above_floor(-1, cfg_.vram_floor_bytes)) {
+            if (const auto free_avail = cuda::try_available_vram_above_floor(
+                    -1, cfg_.inference_vram_floor_bytes())) {
                 const std::size_t avail = *free_avail + cur_scratch;
                 constexpr std::size_t k_headroom = std::size_t{64} << 20;
                 const std::size_t budget =
@@ -4346,12 +4349,11 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     }
     const std::size_t need_prefill_scratch =
         std::max(measure_prefill_scratch_bytes(std::min(total, eff_chunk_cap)), std::size_t{4096});
-    VramLoan scratch_loan;
     if (state_->prefill_scratch.capacity_bytes() < need_prefill_scratch) {
         ReclaimTargets scratch_targets{};
         scratch_targets.stream = stream_.get();
-        scratch_targets.vram_floor_bytes = cfg_.vram_floor_bytes;
-        scratch_targets.required_floor = cfg_.required_vram_floor();
+        scratch_targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
+        scratch_targets.required_floor = cfg_.inference_required_floor();
         scratch_targets.reservoir = &state_->kv_reservoir;
         scratch_targets.moe_bank = &weights_->moe_cache;
         scratch_targets.spill_moe = weights_->spill_moe.get();
@@ -4463,7 +4465,7 @@ std::vector<PrefillResult> Qwen4Runtime::prefill_batch(std::span<const PrefillRe
     for (const PrefillRequest& req : reqs) {
         if (!all_small_graphed) break;
         const int n = static_cast<int>(req.tokens.size());
-        const int b_rows = static_cast<int>(pick_step_row_bucket(n, effective_vram_bytes()));
+        const int b_rows = static_cast<int>(pick_step_row_bucket(n));
         if (!req.images.empty() || req.page_ids.empty() || req.start_pos <= 0 || n <= 0 ||
             n > 16 || req.cancel.is_requested() || b_rows > state_->batch_logits_rows ||
             (req.slot_id != 0 && req.slot_id >= state_->batch_logits_rows)) {

@@ -492,62 +492,33 @@ class LiveEngine final : public Engine {
                         if (slots == committed_plan_.pool.max_slots) break;
                     }
                 }
-                const std::size_t second_graph_est =
-                    (use_graphs && cache->can_become_direct())
-                        ? gpu::estimate_second_graph_set_bytes(
-                              runtime_->config().num_layers, true, drafter_ != nullptr,
-                              committed_plan_.pool, expected_warm_graph_count, graph_pool_bytes,
-                              extra_resident_verify_pairs)
-                        : std::size_t{0};
-                const std::size_t second_fill_headroom =
-                    std::max(vram::k_min_safety_bytes, second_graph_est);
-                const std::size_t second_cap_headroom =
-                    cap.has_value()
-                        ? vram::sat_add(second_fill_headroom, vram::k_min_safety_bytes / 2u)
-                        : second_fill_headroom;
-                std::size_t direct_fill_avail = vram::sat_sub(
-                    cur_free, vram::sat_add(steady_primary_floor, second_fill_headroom));
-                if (cap.has_value()) {
-                    direct_fill_avail = std::min(
-                        direct_fill_avail,
-                        vram::sat_sub(*cap, vram::sat_add(cur_owned, second_cap_headroom)));
-                }
-                const bool allow_direct =
-                    !use_graphs || !cache->can_become_direct() ||
-                    cache->bytes_to_full_direct() <= direct_fill_avail;
-                const bool expects_dual_dispatch =
-                    use_graphs && cache->can_become_direct() && allow_direct;
-                const std::size_t planned_graph_bytes = gpu::prepare_graph_bytes(
-                    runtime_->config().num_layers, use_graphs, drafter_ != nullptr,
-                    committed_plan_.pool, expected_warm_graph_count, expects_dual_dispatch);
-                const std::size_t second_graph_reserve =
-                    expects_dual_dispatch ? second_graph_est : std::size_t{0};
-                const std::size_t fill_headroom_bytes = gpu::compute_elastic_fill_headroom_bytes(
-                    planned_graph_bytes, spent_graph_bytes, use_graphs, true,
-                    second_graph_reserve);
-                const std::size_t cap_headroom_bytes =
-                    expects_dual_dispatch
-                        ? vram::sat_add(fill_headroom_bytes, vram::k_min_safety_bytes / 2u)
-                        : fill_headroom_bytes;
+                const model::StartupElasticFillPlan fill_plan = model::plan_startup_elastic_fill(
+                    model::StartupElasticFillInput{
+                        .use_cuda_graphs = use_graphs,
+                        .can_become_direct = cache->can_become_direct(),
+                        .num_layers = runtime_->config().num_layers,
+                        .has_drafter = drafter_ != nullptr,
+                        .pool = committed_plan_.pool,
+                        .expected_warm_graph_count = expected_warm_graph_count,
+                        .graph_pool_bytes = graph_pool_bytes,
+                        .spent_graph_bytes = spent_graph_bytes,
+                        .extra_resident_verify_pairs = extra_resident_verify_pairs,
+                        .bytes_to_full_direct =
+                            cache->can_become_direct() ? cache->bytes_to_full_direct()
+                                                       : std::size_t{0},
+                        .steady_primary_floor_bytes = steady_primary_floor,
+                        .cur_free_bytes = cur_free,
+                        .cur_owned_bytes = cur_owned,
+                        .budget_cap_bytes = cap,
+                    });
                 cache->runtime_headroom_bytes = vram::k_min_safety_bytes;
-                const bool skip_fill =
-                    cap.has_value() && cur_owned >= vram::sat_sub(*cap, steady_primary_floor);
-                if (!skip_fill) {
-                    model::ElasticFillCeilings fill_ceilings =
-                        model::compute_elastic_fill_ceilings(steady_primary_floor, budget_cap,
-                                                             cur_free, cur_owned,
-                                                             fill_headroom_bytes);
-                    if (cap.has_value() && cap_headroom_bytes > fill_headroom_bytes) {
-                        fill_ceilings.cap_bytes =
-                            model::compute_elastic_fill_ceilings(steady_primary_floor, budget_cap,
-                                                                 cur_free, cur_owned,
-                                                                 cap_headroom_bytes)
-                                .cap_bytes;
-                    }
+                if (fill_plan.should_fill) {
                     auto fill_budget = std::make_unique<admission::Ledger::Budget>(
-                        charges, std::vector<admission::Ledger::Ceiling>{
-                                     {{admission::ResourceKind::device, device_index_},
-                                      fill_ceilings.floor_bytes, fill_ceilings.cap_bytes}});
+                        charges,
+                        std::vector<admission::Ledger::Ceiling>{
+                            {{admission::ResourceKind::device, device_index_},
+                             fill_plan.fill_ceilings.floor_bytes,
+                             fill_plan.fill_ceilings.cap_bytes}});
                     cache->fill(
                         device_index_, runtime_->stream(),
                         [&](bool direct, bool trim_inactive) {
@@ -576,7 +547,9 @@ class LiveEngine final : public Engine {
                                          retry_ceilings.floor_bytes, retry_ceilings.cap_bytes}});
                             }
                         },
-                        allow_direct);
+                        fill_plan.allow_direct);
+                } else {
+                    cache->finalize_floor_slots();
                 }
             }
             cuda::trim_device_mem_pools(runtime_->stream());

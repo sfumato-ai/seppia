@@ -1199,6 +1199,44 @@ void test_spill_prefill_crossover_boundary() {
     SEPPIA_TEST_CHECK(should_stage_spill_prefill(1, 0));
 }
 
+void test_issue661b_measure_spill_hybrid_stage_bytes_control_buffers() {
+    using seppia::gpu::LayerExpertFootprint;
+    using seppia::models::k_spill_max_decode_rows;
+    using seppia::models::k_spill_pe128_tail_tokens;
+    using seppia::models::k_spill_prefill_stage_wave_slots;
+    using seppia::models::measure_spill_hybrid_stage_bytes;
+
+    std::vector<LayerExpertFootprint> layers;
+    for (int l = 0; l < 4; ++l) {
+        LayerExpertFootprint lf{};
+        lf.layer = l;
+        lf.experts = 256;
+        lf.top_k = 8;
+        lf.plane_strides[0] = std::size_t{1} << 20;
+        lf.plane_strides[3] = std::size_t{512} << 10;
+        layers.push_back(lf);
+    }
+
+    const std::array<int, 4> zero_off{0, 0, 0, 0};
+    SEPPIA_TEST_EQ(measure_spill_hybrid_stage_bytes(layers, zero_off), std::size_t{0});
+
+    const std::array<int, 3> mismatch{1, 1, 1};
+    SEPPIA_TEST_THROWS((void)measure_spill_hybrid_stage_bytes(layers, mismatch),
+                       std::invalid_argument);
+
+    const std::array<int, 4> partial_off{64, 64, 0, 0};
+    const std::size_t actual = measure_spill_hybrid_stage_bytes(layers, partial_off);
+    const std::size_t expected_planes =
+        2u * (static_cast<std::size_t>(k_spill_prefill_stage_wave_slots) * (std::size_t{1} << 20) +
+              static_cast<std::size_t>(k_spill_prefill_stage_wave_slots) * (std::size_t{512} << 10));
+    const std::size_t per_layer_tables =
+        (2u * 256u + k_spill_pe128_tail_tokens * 8u +
+         static_cast<std::size_t>(k_spill_max_decode_rows) * 8u) *
+        sizeof(int32_t);
+    const std::size_t expected = expected_planes + 2u * per_layer_tables + 2u * sizeof(uint32_t);
+    SEPPIA_TEST_EQ(actual, expected);
+}
+
 }  // namespace
 
 int main() {
@@ -1214,5 +1252,6 @@ int main() {
         test_spilled_prefill_pcie_ladder_and_span_borrow_table();
         test_spill_decode_verify_wave_chunking();
         test_spill_prefill_crossover_boundary();
+        test_issue661b_measure_spill_hybrid_stage_bytes_control_buffers();
     });
 }

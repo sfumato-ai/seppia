@@ -118,7 +118,7 @@ BatchSpec Qwen4Runtime::batch_spec() const noexcept {
 }
 
 void Qwen4Runtime::allocate_gdn_stash(int max_rows) {
-    max_rows = std::max(max_rows, k_max_decode_m);
+    max_rows = std::max(max_rows, 1);
     const int k_heads = model_.gdn_k_heads > 0 ? model_.gdn_k_heads : k_gdn_k_heads;
     const int v_heads = model_.gdn_v_heads > 0 ? model_.gdn_v_heads : k_gdn_v_heads;
     const int gdn_hd = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim;
@@ -417,9 +417,8 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
     const int slots = std::max(1, state_->max_slots);
     const int total_slots = slots + std::max(0, state_->checkpoint_slots);
     const int raw_max_rows = std::max(slots, state_->fitted_spec_verify_rows);
-    const int max_rows = std::max(
-        raw_max_rows,
-        static_cast<int>(pick_step_row_bucket(raw_max_rows, cfg_.facts.vram_bytes)));
+    const int max_rows =
+        std::max(raw_max_rows, static_cast<int>(pick_step_row_bucket(raw_max_rows)));
     const int pages_per_slot = std::max(1, state_->max_pages_per_slot);
     state_->batch_logits_rows = max_rows;
 

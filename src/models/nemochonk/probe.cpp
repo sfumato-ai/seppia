@@ -349,9 +349,16 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                                                   cfg.gdn_head_dim, arch.gdp_v_head_dim,
                                                   cfg.gdn_conv_k, arch.num_householder);
     const std::size_t sampler_slot_bytes = sampler_per_slot_state_bytes(cfg.vocab_size);
+    const int tap_count = fp.drafter.tap_count > 0 ? fp.drafter.tap_count : (has_mtp ? 6 : 0);
+    const std::size_t taps_verify_row_bytes =
+        (tap_count > 0 && cfg.hidden > 0)
+            ? static_cast<std::size_t>(tap_count) * static_cast<std::size_t>(cfg.hidden) *
+                  sizeof(uint16_t)
+            : std::size_t{0};
     const std::size_t verify_row_bytes =
         sampler_per_verify_row_bytes(cfg.vocab_size) +
-        static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float);
+        static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float) +
+        taps_verify_row_bytes;
 
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
@@ -409,15 +416,17 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     fp.decode_scratch_bytes =
         vram::sat_add(fp.decode_scratch_bytes, kernels::dense::q8_workspace_bytes());
     const std::size_t prefill_taps_bytes =
-        (has_mtp && cfg.hidden > 0)
+        (tap_count > 0 && cfg.hidden > 0)
             ? static_cast<std::size_t>(std::clamp(in.profile.prefill_chunk_tokens, 64, 512)) *
-                  std::size_t{6} * static_cast<std::size_t>(cfg.hidden) * sizeof(uint16_t)
+                  static_cast<std::size_t>(tap_count) * static_cast<std::size_t>(cfg.hidden) *
+                  sizeof(uint16_t)
             : std::size_t{0};
     const std::size_t min_prefill_bytes =
         vram::sat_add(std::size_t{512} << 20, prefill_taps_bytes);
     const std::size_t full_prefill_bytes =
         vram::sat_add(fp.prefill.preferred_bytes, prefill_taps_bytes);
     fp.prefill = {min_prefill_bytes, std::max(min_prefill_bytes, full_prefill_bytes)};
+    fp.min_prefill_chunk_tokens = std::min(fp.max_prefill_chunk_tokens, 512);
 
     if (!in.model_path.empty() && cfg.experts > 0) {
         const auto elements = checked::mul(arch.moe_inter_size, arch.moe_latent_dim);

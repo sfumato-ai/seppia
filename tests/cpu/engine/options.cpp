@@ -160,7 +160,7 @@ void test_env_parsing() {
     SEPPIA_TEST_CHECK(opt.overrides.drafter == draft::Kind::dspark);
     SEPPIA_TEST_NEAR(opt.drafter.min_confidence, 0.75, 1e-6);
     SEPPIA_TEST_CHECK(opt.overrides.is_embed_host == true &&
-                      opt.overrides.vision_mode == gpu::VisionMode::off);
+                      opt.overrides.vision_preference == gpu::VisionPreference::off);
     SEPPIA_TEST_NEAR(opt.edit.steer_scale, 1.5, 1e-6);
     SEPPIA_TEST_CHECK(opt.tier.host_mode == tier::HostMode::fixed_bytes);
     SEPPIA_TEST_EQ(opt.tier.host_budget_bytes, std::size_t{8} << 30);
@@ -218,7 +218,7 @@ void test_validation_and_resolve() {
     {
         Options opt;
         opt.preset = gpu::Preset::none;
-        opt.overrides.vision_mode = gpu::VisionMode::off;
+        opt.overrides.vision_preference = gpu::VisionPreference::off;
         const ResolvedOptions res = resolve_options(opt, f3090);
         SEPPIA_TEST_CHECK(res.profile.vision_mode == gpu::VisionMode::off &&
                           res.profile.precision.kv == kv::Format::int8);
@@ -415,19 +415,20 @@ void test_arg_parser() {
         }
     }
     {
-        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision"}).overrides.vision_mode ==
-                          gpu::VisionMode::resident);
-        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision", "on"}).overrides.vision_mode ==
-                          gpu::VisionMode::resident);
-        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision", "resident"}).overrides.vision_mode ==
-                          gpu::VisionMode::resident);
-        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision", "dynamic"}).overrides.vision_mode ==
-                          gpu::VisionMode::dynamic);
-        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision", "off"}).overrides.vision_mode ==
-                          gpu::VisionMode::off);
-        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--no-vision"}).overrides.vision_mode ==
-                          gpu::VisionMode::off);
-        SEPPIA_TEST_CHECK(!parse({"seppia", "model", "--vision", "auto"}).overrides.vision_mode.has_value());
+        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision"}).overrides.vision_preference ==
+                          gpu::VisionPreference::enabled);
+        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision", "on"}).overrides.vision_preference ==
+                          gpu::VisionPreference::enabled);
+        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision", "resident"}).overrides.vision_preference ==
+                          gpu::VisionPreference::resident);
+        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision", "dynamic"}).overrides.vision_preference ==
+                          gpu::VisionPreference::dynamic);
+        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision", "off"}).overrides.vision_preference ==
+                          gpu::VisionPreference::off);
+        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--no-vision"}).overrides.vision_preference ==
+                          gpu::VisionPreference::off);
+        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision", "auto"}).overrides.vision_preference ==
+                          gpu::VisionPreference::auto_pick);
         SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision=/m/mmproj-f16.gguf"}).vision_path ==
                           std::filesystem::path("/m/mmproj-f16.gguf"));
         SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision-path", "/m/side"}).vision_path ==
@@ -435,7 +436,7 @@ void test_arg_parser() {
         SEPPIA_TEST_CHECK(parse({"seppia", "model", "--mmproj=/m/mmproj.gguf"}).vision_path ==
                           std::filesystem::path("/m/mmproj.gguf"));
         const Options bare = parse({"seppia", "--vision", "model"});
-        SEPPIA_TEST_CHECK(bare.overrides.vision_mode == gpu::VisionMode::resident &&
+        SEPPIA_TEST_CHECK(bare.overrides.vision_preference == gpu::VisionPreference::enabled &&
                           bare.model_path == std::filesystem::path("model"));
     }
     {
@@ -960,12 +961,12 @@ void test_cli_flag_fixes_and_subcommands() {
         test::ScopedEnv e_vis_off("SEPPIA_VISION", "off");
         const Options vp = parse_engine_args({"seppia", "model", "--vision-path", dir_str.c_str()});
         SEPPIA_TEST_CHECK(vp.vision_path == tmp.path() &&
-                          vp.overrides.vision_mode == gpu::VisionMode::resident &&
+                          vp.overrides.vision_preference == gpu::VisionPreference::enabled &&
                           resolve_options(vp, f4090).profile.vision_mode == gpu::VisionMode::resident &&
                           resolve_options(vp, f3090).profile.vision_mode == gpu::VisionMode::resident);
         const Options vp_gguf = parse_engine_args({"seppia", "model", "--vision=/m/mmproj.gguf"});
         SEPPIA_TEST_CHECK(vp_gguf.vision_path == std::filesystem::path("/m/mmproj.gguf") &&
-                          vp_gguf.overrides.vision_mode == gpu::VisionMode::resident &&
+                          vp_gguf.overrides.vision_preference == gpu::VisionPreference::enabled &&
                           resolve_options(vp_gguf, f4090).profile.vision_mode == gpu::VisionMode::resident);
     }
     {
@@ -977,7 +978,7 @@ void test_cli_flag_fixes_and_subcommands() {
             e4("SEPPIA_DRAFT_TOKENS", "5"), e5("SEPPIA_KV_DISK_DIR", "auto");
         const Options env_opt = options_from_env();
         SEPPIA_TEST_CHECK(!env_opt.overrides.drafter.has_value() &&
-                          !env_opt.overrides.vision_mode.has_value() &&
+                          env_opt.overrides.vision_preference == gpu::VisionPreference::auto_pick &&
                           !env_opt.overrides.is_embed_host.has_value() && env_opt.drafter.max_tokens_explicit &&
                           env_opt.drafter.max_tokens == 5 && env_opt.tier.disk_dir.has_value() &&
                           env_opt.tier.disk_dir->filename().string() == "kv" &&
@@ -1545,66 +1546,66 @@ void test_tela_cli_ux_and_safety() {
 
     {
         const Options vg = parse_engine_args({"seppia", "--vision", "/path/to/model.gguf"});
-        SEPPIA_TEST_CHECK(vg.overrides.vision_mode == gpu::VisionMode::resident &&
+        SEPPIA_TEST_CHECK(vg.overrides.vision_preference == gpu::VisionPreference::enabled &&
                           vg.model_path == std::filesystem::path("/path/to/model.gguf") &&
                           !vg.vision_path.has_value());
 
         test::TempDir mdir("seppia_test_vision_model_dir");
         const std::string mdir_s = mdir.path().string();
         const Options vd = parse_engine_args({"seppia", "--vision", mdir_s.c_str()});
-        SEPPIA_TEST_CHECK(vd.overrides.vision_mode == gpu::VisionMode::resident &&
+        SEPPIA_TEST_CHECK(vd.overrides.vision_preference == gpu::VisionPreference::enabled &&
                           vd.model_path == mdir.path() && !vd.vision_path.has_value());
 
         const Options vt = parse_engine_args({"seppia", "--vision", "true", "/path/to/model.gguf"});
-        SEPPIA_TEST_CHECK(vt.overrides.vision_mode == gpu::VisionMode::resident &&
+        SEPPIA_TEST_CHECK(vt.overrides.vision_preference == gpu::VisionPreference::enabled &&
                           vt.model_path == std::filesystem::path("/path/to/model.gguf"));
         const Options vf = parse_engine_args({"seppia", "--vision", "0", "/path/to/model.gguf"});
-        SEPPIA_TEST_CHECK(vf.overrides.vision_mode == gpu::VisionMode::off &&
+        SEPPIA_TEST_CHECK(vf.overrides.vision_preference == gpu::VisionPreference::off &&
                           vf.model_path == std::filesystem::path("/path/to/model.gguf"));
         const Options vdp = parse_engine_args(
             {"seppia", "model", "--vision", "dynamic", "--vision-path", "/m/mmproj.gguf"});
-        SEPPIA_TEST_CHECK(vdp.overrides.vision_mode == gpu::VisionMode::dynamic &&
+        SEPPIA_TEST_CHECK(vdp.overrides.vision_preference == gpu::VisionPreference::dynamic &&
                           vdp.vision_path == std::filesystem::path("/m/mmproj.gguf"));
         const Options vsp_before = parse_engine_args(
             {"seppia", "--vision", "/path/to/mmproj.gguf", "/path/to/model.gguf"});
-        SEPPIA_TEST_CHECK(vsp_before.overrides.vision_mode == gpu::VisionMode::resident &&
+        SEPPIA_TEST_CHECK(vsp_before.overrides.vision_preference == gpu::VisionPreference::enabled &&
                           vsp_before.vision_path == std::filesystem::path("/path/to/mmproj.gguf") &&
                           vsp_before.model_path == std::filesystem::path("/path/to/model.gguf"));
         const Options vsp_after = parse_engine_args(
             {"seppia", "/path/to/model.gguf", "--vision", "/path/to/mmproj.gguf"});
-        SEPPIA_TEST_CHECK(vsp_after.overrides.vision_mode == gpu::VisionMode::resident &&
+        SEPPIA_TEST_CHECK(vsp_after.overrides.vision_preference == gpu::VisionPreference::enabled &&
                           vsp_after.vision_path == std::filesystem::path("/path/to/mmproj.gguf") &&
                           vsp_after.model_path == std::filesystem::path("/path/to/model.gguf"));
         const Options vsp_dir = parse_engine_args(
             {"seppia", "/path/to/model.gguf", "--vision", mdir_s.c_str()});
-        SEPPIA_TEST_CHECK(vsp_dir.overrides.vision_mode == gpu::VisionMode::resident &&
+        SEPPIA_TEST_CHECK(vsp_dir.overrides.vision_preference == gpu::VisionPreference::enabled &&
                           vsp_dir.vision_path == mdir.path() &&
                           vsp_dir.model_path == std::filesystem::path("/path/to/model.gguf"));
         const Options von_model = parse_engine_args({"seppia", "--vision", "on", "model.gguf"});
-        SEPPIA_TEST_CHECK(von_model.overrides.vision_mode == gpu::VisionMode::resident &&
+        SEPPIA_TEST_CHECK(von_model.overrides.vision_preference == gpu::VisionPreference::enabled &&
                           !von_model.vision_path.has_value() &&
                           von_model.model_path == std::filesystem::path("model.gguf"));
         const Options voff_model = parse_engine_args({"seppia", "--vision", "off", "model.gguf"});
-        SEPPIA_TEST_CHECK(voff_model.overrides.vision_mode == gpu::VisionMode::off &&
+        SEPPIA_TEST_CHECK(voff_model.overrides.vision_preference == gpu::VisionPreference::off &&
                           !voff_model.vision_path.has_value() &&
                           voff_model.model_path == std::filesystem::path("model.gguf"));
         const Options vauto_model = parse_engine_args({"seppia", "--vision", "auto", "model.gguf"});
-        SEPPIA_TEST_CHECK(!vauto_model.overrides.vision_mode.has_value() &&
+        SEPPIA_TEST_CHECK(vauto_model.overrides.vision_preference == gpu::VisionPreference::auto_pick &&
                           !vauto_model.vision_path.has_value() &&
                           vauto_model.model_path == std::filesystem::path("model.gguf"));
         const Options vdyn_model = parse_engine_args({"seppia", "--vision", "dynamic", "model.gguf"});
-        SEPPIA_TEST_CHECK(vdyn_model.overrides.vision_mode == gpu::VisionMode::dynamic &&
+        SEPPIA_TEST_CHECK(vdyn_model.overrides.vision_preference == gpu::VisionPreference::dynamic &&
                           !vdyn_model.vision_path.has_value() &&
                           vdyn_model.model_path == std::filesystem::path("model.gguf"));
         const Options vbare_guard_u = parse_engine_args(
             {"seppia", "--vision", "/path/to/model.gguf", "--prefill_chunk", "512"});
-        SEPPIA_TEST_CHECK(vbare_guard_u.overrides.vision_mode == gpu::VisionMode::resident &&
+        SEPPIA_TEST_CHECK(vbare_guard_u.overrides.vision_preference == gpu::VisionPreference::enabled &&
                           !vbare_guard_u.vision_path.has_value() &&
                           vbare_guard_u.model_path == std::filesystem::path("/path/to/model.gguf") &&
                           vbare_guard_u.overrides.prefill_chunk_tokens == 512);
         const Options veq_path = parse_engine_args(
             {"seppia", "--vision=/path/to/mmproj.gguf", "/path/to/model.gguf"});
-        SEPPIA_TEST_CHECK(veq_path.overrides.vision_mode == gpu::VisionMode::resident &&
+        SEPPIA_TEST_CHECK(veq_path.overrides.vision_preference == gpu::VisionPreference::enabled &&
                           veq_path.vision_path == std::filesystem::path("/path/to/mmproj.gguf") &&
                           veq_path.model_path == std::filesystem::path("/path/to/model.gguf"));
         SEPPIA_TEST_THROWS(

@@ -380,6 +380,7 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
     const auto& probe_kv = fp.kv_by_format[static_cast<std::size_t>(in.profile.precision.kv)];
     fp.prefill = gpu::WorkingSet{min_prefill_bytes, prefill_bytes};
     fp.max_prefill_chunk_tokens = eff_chunk_tokens;
+    fp.min_prefill_chunk_tokens = std::min(eff_chunk_tokens, 256);
     const std::size_t decode_base_est =
         arch.is_prod()
             ? (static_cast<std::size_t>(k_visits) * (std::size_t{26} << 20))

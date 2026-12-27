@@ -87,6 +87,13 @@ enum class L2PersistMode : uint8_t { off, active_state };
 enum class PdlMode : uint8_t { off, on };
 enum class VisionFormat : uint8_t { auto_pick, bf16, fp8, mxfp8, int8, nvfp4, int4 };
 enum class VisionMode : uint8_t { off, resident, dynamic };
+enum class VisionPreference : uint8_t {
+    auto_pick = 0,
+    enabled = 1,
+    resident = 2,
+    dynamic = 3,
+    off = 4,
+};
 enum class KvResidentMode : uint8_t { off, auto_pick, fixed };
 
 struct Paths {

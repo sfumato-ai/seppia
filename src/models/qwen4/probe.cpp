@@ -249,11 +249,27 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         {.reload_tied_head = true, .native_host_only = true, .host_table = measure_ple}, adapters);
     const int eff_prefill_chunk =
         std::clamp(in.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
+    const int min_prefill_chunk = std::min(eff_prefill_chunk, k_min_vram_clamped_chunk);
     fp.max_prefill_chunk_tokens = eff_prefill_chunk;
+    fp.min_prefill_chunk_tokens = min_prefill_chunk;
+    const std::size_t full_prefill_taps =
+        fp.drafter.tap_count > 0
+            ? static_cast<std::size_t>(eff_prefill_chunk) *
+                  static_cast<std::size_t>(fp.drafter.tap_count) *
+                  static_cast<std::size_t>(std::max(1, cfg.hidden)) * sizeof(uint16_t)
+            : std::size_t{0};
+    const std::size_t min_prefill_taps =
+        fp.drafter.tap_count > 0
+            ? static_cast<std::size_t>(min_prefill_chunk) *
+                  static_cast<std::size_t>(fp.drafter.tap_count) *
+                  static_cast<std::size_t>(std::max(1, cfg.hidden)) * sizeof(uint16_t)
+            : std::size_t{0};
     const std::size_t full_prefill_bytes =
-        estimate_prefill_scratch_bytes(eff_prefill_chunk, cfg.hidden);
-    const std::size_t minimum = estimate_prefill_scratch_bytes(
-        std::min(eff_prefill_chunk, k_min_vram_clamped_chunk), cfg.hidden);
+        vram::sat_add(estimate_prefill_scratch_bytes(eff_prefill_chunk, cfg.hidden),
+                      full_prefill_taps);
+    const std::size_t minimum =
+        vram::sat_add(estimate_prefill_scratch_bytes(min_prefill_chunk, cfg.hidden),
+                      min_prefill_taps);
     fp.prefill = {minimum, std::max(minimum, full_prefill_bytes)};
     fp.supports_nvme_experts = false;
     const bool has_fp8 =
@@ -299,7 +315,8 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         kv_fp.bytes_per_slot_state =
             std::max(fp.bytes_per_slot_state, fmt_ckpt_bytes) + sampler_slot_bytes;
         kv_fp.bytes_per_verify_row =
-            estimate_spec_verify_row_bytes(cfg, fmt, has_ple, 0) + sampler_verify_row;
+            estimate_spec_verify_row_bytes(cfg, fmt, has_ple, fp.drafter.tap_count) +
+            sampler_verify_row;
         kv_fp.vmm_grow_chunk_bytes = std::size_t{2} << 20;
     }
     const kv::Format probe_kv_fmt = is_supported_kv_format(in.profile.precision.kv)
@@ -372,36 +389,6 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         fp.aux_pinned_ram_bytes,
         vram::sat_add(k_qwen4_base_pinned_ram_bytes, ple_host_ring_bytes));
     const std::size_t mega_rollback_bytes = mega_rollback_arena_bytes(cfg, probe_kv_fmt, has_ple);
-    const int gdn_kh = cfg.gdn_k_heads > 0 ? cfg.gdn_k_heads : k_gdn_k_heads;
-    const int gdn_vh = cfg.gdn_v_heads > 0 ? cfg.gdn_v_heads : k_gdn_v_heads;
-    const int gdn_hd = cfg.gdn_head_dim > 0 ? cfg.gdn_head_dim : k_gdn_head_dim;
-    const int gdn_qkv_dim = (2 * gdn_kh + gdn_vh) * gdn_hd;
-    const int hc_count = cfg.hc_count > 0 ? cfg.hc_count : k_hc_count;
-    const int idx_kv_heads =
-        cfg.indexer_kv_heads > 0 ? cfg.indexer_kv_heads : k_idx_kv_heads;
-    const int idx_hd = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_idx_head_dim;
-    const std::size_t gdn_layers_u = static_cast<std::size_t>(std::max(0, num_gdn_layers(cfg)));
-    const std::size_t gdn_row_bytes =
-        2u * gdn_layers_u * static_cast<std::size_t>(2 * gdn_qkv_dim + 2 * gdn_vh) *
-        sizeof(uint16_t);
-    const std::size_t ple_stash_row_bytes =
-        has_ple ? static_cast<std::size_t>(hc_count) * hidden_bytes * sizeof(uint16_t)
-                : std::size_t{0};
-    const std::size_t qsa_stash_row_bytes =
-        full_layers * static_cast<std::size_t>(idx_kv_heads * idx_hd) * sizeof(uint16_t);
-    const std::size_t seal_stash_row_bytes =
-        kv::is_sealed(probe_kv_fmt)
-            ? full_layers * 2u * static_cast<std::size_t>(cfg.kv_heads * cfg.head_dim) *
-                  sizeof(uint16_t)
-            : std::size_t{0};
-    const std::size_t stash_row_bytes =
-        gdn_row_bytes + ple_stash_row_bytes + qsa_stash_row_bytes + seal_stash_row_bytes;
-    const int stash_floor_rows = default_gdn_stash_rows(eff_vram_bytes);
-    const std::size_t uncharged_gdn_stash_rows =
-        stash_floor_rows > k_tight_gdn_stash_rows
-            ? static_cast<std::size_t>(stash_floor_rows - k_tight_gdn_stash_rows)
-            : std::size_t{0};
-    const std::size_t gdn_stash_floor_bytes = uncharged_gdn_stash_rows * stash_row_bytes;
     const std::size_t vocab_f32_bytes =
         static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float);
     const std::size_t fixed_sampler_and_spec_io_bytes =
@@ -410,10 +397,10 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
                         : std::size_t{0});
     const std::size_t non_prefill_extra = vram::sat_add(
         vram::sat_add(vram::sat_add(decode_bytes, ple_dev_bytes), mega_rollback_bytes),
-        vram::sat_add(vram::sat_add(kernels::dense::q8_workspace_bytes(), gdn_stash_floor_bytes),
-                      fixed_sampler_and_spec_io_bytes));
+        vram::sat_add(kernels::dense::q8_workspace_bytes(), fixed_sampler_and_spec_io_bytes));
     fp.decode_scratch_bytes = std::max(fp.decode_scratch_bytes, non_prefill_extra);
-    fp.expected_warm_graph_count = 114;
+    fp.min_verify_rows = in.has_drafter ? k_tight_gdn_stash_rows : 0;
+    fp.expected_warm_graph_count = in.has_drafter ? 114 : 0;
     return fp;
 }
 
@@ -428,37 +415,15 @@ std::size_t estimate_slot_state_bytes(const ModelConfig& cfg, kv::Format kv_fmt,
 
 std::size_t estimate_spec_verify_row_bytes(const ModelConfig& cfg, kv::Format kv_fmt, bool has_ple,
                                            int num_taps) noexcept {
-    const int k_heads = cfg.gdn_k_heads > 0 ? cfg.gdn_k_heads : k_gdn_k_heads;
-    const int v_heads = cfg.gdn_v_heads > 0 ? cfg.gdn_v_heads : k_gdn_v_heads;
-    const int gdn_hd = cfg.gdn_head_dim > 0 ? cfg.gdn_head_dim : k_gdn_head_dim;
-    const int qkv_dim = (2 * k_heads + v_heads) * gdn_hd;
-    const int hc_count = cfg.hc_count > 0 ? cfg.hc_count : k_hc_count;
     const int hidden = std::max(1, cfg.hidden);
-    const int hc_dim = hc_count * hidden;
-    const int idx_kv_heads =
-        cfg.indexer_kv_heads > 0 ? cfg.indexer_kv_heads : k_idx_kv_heads;
-    const int idx_hd = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_idx_head_dim;
-    const std::size_t gdn_layers = static_cast<std::size_t>(std::max(0, num_gdn_layers(cfg)));
-    const std::size_t full_layers = static_cast<std::size_t>(std::max(0, num_full_layers(cfg)));
-
-    const std::size_t gdn_row =
-        2u * gdn_layers * static_cast<std::size_t>(2 * qkv_dim + 2 * v_heads) * sizeof(uint16_t);
-    const std::size_t ple_row =
-        has_ple ? static_cast<std::size_t>(hc_dim) * sizeof(uint16_t) : std::size_t{0};
-    const std::size_t qsa_row =
-        full_layers * static_cast<std::size_t>(idx_kv_heads * idx_hd) * sizeof(uint16_t);
-    const std::size_t seal_row =
-        kv::is_sealed(kv_fmt)
-            ? full_layers * 2u * static_cast<std::size_t>(cfg.kv_heads * cfg.head_dim) *
-                  sizeof(uint16_t)
-            : std::size_t{0};
+    const std::size_t stash_row = gdn_stash_row_bytes(cfg, kv_fmt, has_ple);
     const std::size_t logits_row =
         static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float);
     const std::size_t taps_row =
         num_taps > 0 ? static_cast<std::size_t>(num_taps) * static_cast<std::size_t>(hidden) *
                            sizeof(uint16_t)
                      : std::size_t{0};
-    return gdn_row + ple_row + qsa_row + seal_row + logits_row + taps_row;
+    return stash_row + logits_row + taps_row;
 }
 
 const Family& family() noexcept {

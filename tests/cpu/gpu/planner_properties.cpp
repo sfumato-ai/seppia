@@ -177,7 +177,7 @@ void audit_vram_monotonicity_and_pareto(AuditReport& r) {
                 req.is_kv_format_explicit = true;
                 req.kv_grow = true;
                 req.is_embed_host = true;
-                req.vision_mode = gpu::VisionMode::off;
+                req.vision_preference = gpu::VisionPreference::off;
                 req.dense_repack = gpu::DenseRepackMode::native;
                 req.max_batch_slots = 1;
                 req.is_max_batch_explicit = true;
@@ -1197,7 +1197,6 @@ void audit_dense_boundaries(AuditReport& r) {
     req.kv_grow = false;
     req.kv_host_mode = tier::HostMode::disabled;
     req.vram_reserve_bytes = 0;
-    req.is_vision_explicit = true;
     auto& kv = fp.kv_by_format[static_cast<std::size_t>(req.kv_format)];
     for (int page : {1, 16, 32, 127, 256}) {
         for (std::size_t stride : {1u, 255u, 256u, 257u, 65537u}) {
@@ -1209,14 +1208,15 @@ void audit_dense_boundaries(AuditReport& r) {
                 for (int path = 0; path < 12; ++path) {
                     req.has_drafter = (path & 1) != 0;
                     req.is_embed_host = (path & 2) != 0;
-                    req.vision_mode = path < 4 ? gpu::VisionMode::off :
+                    const auto vmode = path < 4 ? gpu::VisionMode::off :
                         path < 8 ? gpu::VisionMode::resident : gpu::VisionMode::dynamic;
+                    req.vision_preference = gpu::vision_preference_from_mode(vmode);
                     const auto weights = k_gib + 3 + 5051 + (*req.is_embed_host ? 0u : 8093u) +
                                          (req.has_drafter ? 17389u : 0u) +
-                                         (req.vision_mode == gpu::VisionMode::resident ? 3691u : 0u);
+                                         (vmode == gpu::VisionMode::resident ? 3691u : 0u);
                     const auto scratch = 15013u + 2431u + 271u + 758u;
                     const auto live = weights + scratch + kv_bytes;
-                    const auto peak = live + (req.vision_mode == gpu::VisionMode::dynamic ? 8129u : 0u);
+                    const auto peak = live + (vmode == gpu::VisionMode::dynamic ? 8129u : 0u);
                     for (int source = 0; source < 3; ++source) {
                         for (int delta : {-1, 0, 1}) {
                             auto dev = peak > 23 * k_gib ? make_device(0, 96, 95000, 12, 0, 188, 1792)
@@ -1442,8 +1442,10 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
                             for (int variant = 0; variant < variants; variant += variant_stride) {
                                 req.is_embed_host = embed_grid[variant % 3];
                                 req.has_drafter = (variant / 3) % 2 != 0;
-                                req.vision_mode = vision_grid[(variant / 6) % 3];
-                                req.is_vision_explicit = true;
+                                const gpu::VisionMode expected_vision =
+                                    vision_grid[(variant / 6) % 3];
+                                req.vision_preference =
+                                    gpu::vision_preference_from_mode(expected_vision);
                                 req.ctx = {(variant / 18) % 2 ? gpu::CtxMode::auto_fit
                                                               : gpu::CtxMode::fixed,
                                            ctx};
@@ -1472,7 +1474,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
                                     (mp.fitted_ctx_tokens + kv.page_tokens - 1) / kv.page_tokens;
                                 const bool ok =
                                     mp.cards.size() == 1 && mp.resolved_kv_format == fmt &&
-                                    mp.vision_mode == req.vision_mode &&
+                                    mp.vision_mode == expected_vision &&
                                     (req.ctx.mode == gpu::CtxMode::fixed
                                          ? mp.fitted_ctx_tokens == ctx
                                          : mp.fitted_ctx_tokens <= ctx) &&

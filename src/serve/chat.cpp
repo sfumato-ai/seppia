@@ -392,9 +392,10 @@ bool resolve_multi_model_images_enabled(std::span<const ModelSpec> specs, bool i
     if (use_preset || initial_has_vision) return true;
     for (const ModelSpec& sp : specs) {
         const auto& opt = sp.engine_options;
-        if (opt.overrides.vision_mode == gpu::VisionMode::off) continue;
+        if (opt.overrides.vision_preference == gpu::VisionPreference::off) continue;
         const bool has_vision_path = opt.vision_path.has_value() && !opt.vision_path->empty();
-        if (specs.size() > 1 || has_vision_path || opt.overrides.vision_mode.has_value()) {
+        if (specs.size() > 1 || has_vision_path ||
+            opt.overrides.vision_preference != gpu::VisionPreference::auto_pick) {
             return true;
         }
     }

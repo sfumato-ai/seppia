@@ -48,9 +48,6 @@ void prepare_verify(ModelRuntime& runtime, int slots, int rows, bool fast_head, 
 void prepare_solo(ModelRuntime& runtime, int rows,
                   const std::function<void(std::span<const int32_t>)>& dispatch);
 
-inline constexpr int k_penalty_chunk_tokens = 1024;
-inline constexpr std::size_t k_penalty_align_bytes = 256;
-
 struct PenaltyBuf {
     uint32_t* counts_dev = nullptr;
     int32_t* tokens_dev = nullptr;
@@ -61,27 +58,6 @@ struct PenaltyBuf {
     float* bias_vals_host = nullptr;
     int vocab = 0;
 };
-
-constexpr std::size_t penalty_dev_bytes(int vocab) noexcept {
-    if (vocab <= 0) return 0;
-    return math::align_up(static_cast<std::size_t>(vocab) * sizeof(uint32_t),
-                          k_penalty_align_bytes) +
-           math::align_up(static_cast<std::size_t>(k_penalty_chunk_tokens) * sizeof(int32_t),
-                          k_penalty_align_bytes) +
-           math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(int32_t),
-                          k_penalty_align_bytes) +
-           math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(float),
-                          k_penalty_align_bytes);
-}
-
-constexpr std::size_t penalty_host_bytes() noexcept {
-    return math::align_up(static_cast<std::size_t>(k_penalty_chunk_tokens) * sizeof(int32_t),
-                          k_penalty_align_bytes) +
-           math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(int32_t),
-                          k_penalty_align_bytes) +
-           math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(float),
-                          k_penalty_align_bytes);
-}
 
 inline void bind_penalty_dev(void* base, int vocab, PenaltyBuf& out) noexcept {
     auto* p = static_cast<std::byte*>(base);

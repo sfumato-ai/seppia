@@ -2139,10 +2139,12 @@ void SpillMoe::fill(Stream stream) {
         }
         for (std::size_t i = 0; i < counts.size(); ++i) {
             auto& lr = impl.layers[i];
-            if (counts[i] == lr.live_slots) continue;
-            Impl::clear_layer_claims(lr);
-            lr.lru.seed_initial(counts[i]);
-            lr.max_slots = lr.live_slots = counts[i];
+            if (counts[i] != lr.live_slots) {
+                Impl::clear_layer_claims(lr);
+                lr.lru.seed_initial(counts[i]);
+                lr.live_slots = counts[i];
+            }
+            lr.max_slots = counts[i];
         }
         impl.upload_slot_tables_async(stream);
         cuda::sync_setup(stream);
@@ -2163,9 +2165,12 @@ void SpillMoe::fill(Stream stream) {
                 }
             }
         }
-    } else if (counts.size() == impl.layers.size()) {
-        for (std::size_t i = 0; i < counts.size(); ++i) {
-            impl.layers[i].max_slots = counts[i];
+    }
+    if (counts.size() == impl.layers.size()) {
+        std::vector<gpu::CacheLayer> finalized = view.layers;
+        model::finalize_startup_fill_max_slots(finalized, counts);
+        for (std::size_t i = 0; i < finalized.size(); ++i) {
+            impl.layers[i].max_slots = finalized[i].max_slots;
         }
     }
     if (!impl.layers.empty() && impl.layers[0].desc.shape.experts > 0) {
@@ -2173,6 +2178,23 @@ void SpillMoe::fill(Stream stream) {
             static_cast<double>(impl.layers[0].live_slots) /
             static_cast<double>(impl.layers[0].desc.shape.experts);
         impl.crossover_tokens = compute_crossover_tokens(impl.crossover_input);
+    }
+    impl.initial_vmm_bytes = impl.current_mapped_bytes();
+    impl.lent_bytes = 0;
+}
+
+void SpillMoe::finalize_floor_slots() {
+    if (impl_ == nullptr || impl_->layers.empty()) return;
+    auto& impl = *impl_;
+    const auto view = cache_view(true);
+    std::vector<int> committed(impl.layers.size(), 0);
+    for (std::size_t i = 0; i < impl.layers.size(); ++i) {
+        committed[i] = impl.layers[i].live_slots;
+    }
+    std::vector<gpu::CacheLayer> finalized = view.layers;
+    model::finalize_startup_fill_max_slots(finalized, committed);
+    for (std::size_t i = 0; i < finalized.size(); ++i) {
+        impl.layers[i].max_slots = finalized[i].max_slots;
     }
     impl.initial_vmm_bytes = impl.current_mapped_bytes();
     impl.lent_bytes = 0;

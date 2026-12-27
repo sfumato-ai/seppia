@@ -113,13 +113,15 @@ struct MoeCache {
     void report(std::span<gpu::LayerExpertPlan> placement) const;
     void fill(int device, Stream stream, const std::function<void(bool, bool)>& bind_dispatch,
               bool allow_direct = true);
+    void finalize_floor_slots();
     MoeCacheView cache_view();
     void commit_slots(std::span<const int> counts, Stream stream);
 
     std::size_t lent_bytes() const noexcept { return lent_bytes_; }
     std::size_t lend_vram(std::size_t target_lent_bytes, Stream stream,
                           cuda::VmmReservoir* reservoir = nullptr);
-    void restore_vram(Stream stream);
+    void restore_vram(std::size_t target_lent_bytes, Stream stream);
+    void restore_vram(Stream stream) { restore_vram(0, stream); }
 
   private:
     std::size_t current_mapped_bytes() const noexcept;

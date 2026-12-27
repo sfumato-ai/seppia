@@ -227,7 +227,8 @@ int serve(int argc, char** argv) {
         srv_opts.sampling = multi_model_cli ? specs[0].sampling_defaults : default_sampling;
         srv_opts.lazy_models = lazy_start;
         const bool explicit_vision_off =
-            ap.given("--vision") && base_options.overrides.vision_mode == gpu::VisionMode::off;
+            ap.given("--vision") &&
+            base_options.overrides.vision_preference == gpu::VisionPreference::off;
         srv_opts.images.enabled = serve::resolve_multi_model_images_enabled(
             specs, has_vision, explicit_vision_off, use_preset);
         srv_opts.images.limits.max_tokens = f.image_max_tokens;

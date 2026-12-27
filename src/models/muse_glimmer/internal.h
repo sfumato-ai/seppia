@@ -47,25 +47,8 @@ namespace seppia::models::muse_glimmer {
 class VisionEncoder;
 
 inline constexpr int k_kv_grow_init_tokens = 16384;
-inline constexpr int k_max_decode_m = 16;
-inline constexpr int k_max_step_rows = 128;
 inline constexpr int k_step_graph_cache_cap = 320;
 inline constexpr int k_pinned_h2d_i32_ring_cap = 16384;
-
-constexpr uint8_t pick_step_row_bucket(int rows) noexcept {
-    if (rows <= 1) return 1;
-    if (rows <= 2) return 2;
-    if (rows <= 4) return 4;
-    if (rows <= 8) return 8;
-    if (rows <= 12) return 12;
-    if (rows <= 16) return 16;
-    if (rows <= 24) return 24;
-    if (rows <= 32) return 32;
-    if (rows <= 48) return 48;
-    if (rows <= 64) return 64;
-    if (rows <= 96) return 96;
-    return 128;
-}
 
 enum class StepHeadKind : uint8_t {
     pruned_argmax = 0,
@@ -104,19 +87,6 @@ struct StepGraphKey {
 };
 static_assert(std::is_trivially_copyable_v<StepGraphKey>);
 static_assert(!std::is_polymorphic_v<StepGraphKey>);
-
-struct StepInDev {
-    int32_t tokens[k_max_step_rows]{};
-    int64_t pos[2]{};
-    int32_t active_rows = 1;
-    int32_t active_slots = 1;
-    const int32_t* dev_draft_tokens = nullptr;
-    int32_t dev_draft_stride = 0;
-    const kernels::TreeSpec* dev_draft_slot_trees = nullptr;
-    int8_t draft_src_idx[k_max_active_slots]{};
-};
-static_assert(std::is_trivially_copyable_v<StepInDev>);
-static_assert(!std::is_polymorphic_v<StepInDev>);
 
 struct StepOutDev {
     int32_t argmax_tokens[k_max_step_rows]{};

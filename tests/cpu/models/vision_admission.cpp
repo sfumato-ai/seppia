@@ -147,10 +147,9 @@ void check_admission(const gpu::ModelFootprint& measured, const Expected& expect
     req.kv_grow = false;
     req.kv_host_mode = tier::HostMode::disabled;
     req.vram_reserve_bytes = 0;
-    req.is_vision_explicit = true;
     const auto base = fp.static_dense_bytes + 512;
     for (const auto mode : {VisionMode::resident, VisionMode::dynamic}) {
-        req.vision_mode = mode;
+        req.vision_preference = gpu::vision_preference_from_mode(mode);
         const auto threshold = base + (mode == VisionMode::resident ? expected.resident : expected.staged);
         for (const auto budget : {threshold - 1, threshold, threshold + 1}) {
             req.vram_budget_bytes = budget;
@@ -233,7 +232,7 @@ void check_explicit(const fs::path& model, const fs::path& tower) {
     options.overrides.drafter = draft::Kind::none;
     options.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 4096};
     for (const auto mode : {VisionMode::dynamic, VisionMode::resident}) {
-        options.overrides.vision_mode = mode;
+        options.overrides.vision_preference = gpu::vision_preference_from_mode(mode);
         for (const auto& source : {tower, model, fs::path{}}) {
             if (source.empty()) options.vision_path.reset();
             else options.vision_path = source;

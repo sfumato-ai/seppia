@@ -34,30 +34,26 @@ namespace {
 
 bool test_step_graph_key_and_buckets(const GpuContext& ctx) {
     bool ok = true;
-    constexpr std::size_t k_24g = std::size_t{24} << 30;
-    constexpr std::size_t k_48g = std::size_t{48} << 30;
-    ok &= (q4::pick_step_row_bucket(1, k_24g) == 1);
-    ok &= (q4::pick_step_row_bucket(3, k_24g) == 4);
-    ok &= (q4::pick_step_row_bucket(7, k_24g) == 8);
-    ok &= (q4::pick_step_row_bucket(12, k_24g) == 16);
-    ok &= (q4::pick_step_row_bucket(20, k_24g) == 20);
-    ok &= (q4::pick_step_row_bucket(22, k_24g) == 24);
-    ok &= (q4::pick_step_row_bucket(32, k_24g) == 32);
-    ok &= (q4::pick_step_row_bucket(48, k_24g) == 48);
-    ok &= (q4::pick_step_row_bucket(60, k_24g) == 64);
-    ok &= (q4::pick_step_row_bucket(40, k_48g) == 48);
-    ok &= (q4::pick_step_row_bucket(60, k_48g) == 64);
+    ok &= (q4::pick_step_row_bucket(1) == 1);
+    ok &= (q4::pick_step_row_bucket(3) == 4);
+    ok &= (q4::pick_step_row_bucket(7) == 8);
+    ok &= (q4::pick_step_row_bucket(12) == 16);
+    ok &= (q4::pick_step_row_bucket(20) == 20);
+    ok &= (q4::pick_step_row_bucket(22) == 24);
+    ok &= (q4::pick_step_row_bucket(32) == 32);
+    ok &= (q4::pick_step_row_bucket(48) == 48);
+    ok &= (q4::pick_step_row_bucket(60) == 64);
 
-    ok &= (q4::pick_solo_verify_rows(0, k_24g) == 1);
+    ok &= (q4::pick_solo_verify_rows(0) == 1);
     for (int m = 1; m <= q4::k_max_decode_m; ++m) {
-        ok &= (q4::pick_solo_verify_rows(m, k_24g) == static_cast<uint8_t>(m));
+        ok &= (q4::pick_solo_verify_rows(m) == static_cast<uint8_t>(m));
     }
-    ok &= (q4::pick_solo_verify_rows(9, k_24g) == 16);
-    ok &= (q4::pick_solo_verify_rows(16, k_24g) == 16);
-    ok &= (q4::pick_solo_verify_rows(20, k_24g) == 20);
-    ok &= (q4::pick_solo_verify_rows(22, k_24g) == 24);
-    ok &= (q4::pick_solo_verify_rows(32, k_24g) == 32);
-    ok &= (q4::pick_solo_verify_rows(60, k_24g) == 64);
+    ok &= (q4::pick_solo_verify_rows(9) == 16);
+    ok &= (q4::pick_solo_verify_rows(16) == 16);
+    ok &= (q4::pick_solo_verify_rows(20) == 20);
+    ok &= (q4::pick_solo_verify_rows(22) == 24);
+    ok &= (q4::pick_solo_verify_rows(32) == 32);
+    ok &= (q4::pick_solo_verify_rows(60) == 64);
 
     model::GraphCache<q4::StepGraphKey, std::monostate, q4::k_step_graph_cache_cap> cache;
     DeviceArray<int64_t> d_pos(std::vector<int64_t>(2, 0));

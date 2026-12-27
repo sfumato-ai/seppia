@@ -43,7 +43,7 @@ void check_family() {
     options.model_path = tmp.path();
     options.kv_grow = false;
     options.overrides.drafter = draft::Kind::none;
-    options.overrides.vision_mode = gpu::VisionMode::off;
+    options.overrides.vision_preference = gpu::VisionPreference::off;
     options.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 34};
     options.overrides.kv = kv::Format::bf16;
     const PlanHardware hardware{{test_fixtures::make_gpu_by_vram(24)},

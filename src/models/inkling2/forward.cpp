@@ -1996,12 +1996,15 @@ bool Inkling2Runtime::prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualB
         for (const auto& ci : chunk_imgs) active.push_back(*ci.img);
         ReclaimTargets targets{};
         targets.stream = c.stream;
-        targets.vram_floor_bytes = cfg_.vram_floor_bytes;
-        targets.required_floor = cfg_.required_vram_floor();
+        targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
+        targets.required_floor = cfg_.inference_required_floor();
         targets.reservoir = &state_->kv_reservoir;
         targets.clear_caches = [this] { clear_caches(); };
         vis_loan = reclaim_vram(targets, vision_encode_scratch_bytes(active));
-        VisionScratchGuard vis_guard(vision_.get(), c.stream);
+        VisionScratchGuard vis_guard(
+            vision_.get(), c.stream,
+            should_release_vision_scratch(cfg_.vision_mode, vis_loan.is_armed(),
+                                          vis_loan.did_reclaim()));
         encoded_imgs.reserve(chunk_imgs.size());
         for (const ChunkImageSpan& ci : chunk_imgs) {
             if (cancel.is_requested()) return false;

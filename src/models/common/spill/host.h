@@ -161,10 +161,12 @@ inline std::size_t measure_spill_hybrid_stage_bytes(
     }
     std::array<std::size_t, k_spill_planes> max_miss_plane_bytes{};
     std::size_t table_bytes = 0;
+    bool has_offloaded = false;
     for (std::size_t idx = 0; idx < layers.size(); ++idx) {
         const gpu::LayerExpertFootprint& layer = layers[idx];
         const int offloaded = std::min(offloaded_slots[idx], k_spill_prefill_stage_wave_slots);
         if (offloaded <= 0) continue;
+        has_offloaded = true;
         const std::size_t plane_count =
             std::min(max_miss_plane_bytes.size(), layer.plane_strides.size());
         bool has_plane_stride = false;
@@ -180,11 +182,15 @@ inline std::size_t measure_spill_hybrid_stage_bytes(
                 max_miss_plane_bytes[0],
                 checked::mul(offloaded, layer.expert_slab_bytes));
         }
+        const std::size_t tab_elems = checked::mul(std::size_t{2}, layer.experts);
+        const std::size_t pe128_elems = checked::mul(k_spill_pe128_tail_tokens, layer.top_k);
+        const std::size_t log_elems = checked::mul(k_spill_max_decode_rows, layer.top_k);
         const std::size_t map_elems =
-            checked::add(layer.experts, checked::mul(k_spill_pe128_tail_tokens, layer.top_k));
+            checked::add(tab_elems, checked::add(pe128_elems, log_elems));
         table_bytes = checked::add(table_bytes, checked::mul(map_elems, sizeof(std::int32_t)));
     }
-    std::size_t total_bytes = table_bytes;
+    if (!has_offloaded) return 0;
+    std::size_t total_bytes = checked::add(table_bytes, std::size_t{2} * sizeof(std::uint32_t));
     for (const std::size_t plane_bytes : max_miss_plane_bytes) {
         total_bytes = checked::add(total_bytes, checked::mul(2u, plane_bytes));
     }

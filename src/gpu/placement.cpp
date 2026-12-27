@@ -193,10 +193,10 @@ bool outranks(const Choice& left, const Choice& right) noexcept {
         const auto& pref = choice.preference;
         const auto& cap = choice.capacity;
         return std::tuple{pref.ctx_tokens, ~pref.profile_order, pref.protected_work,
-                          ~pref.working_set_order, cap.is_fully_resident, ~pref.tier_order,
+                          cap.is_fully_resident, ~pref.tier_order,
                           pref.has_pinned_host_table, cap.resident_experts, cap.min_cached_slots,
-                          !pref.uses_kv_resident, cap.active_slots, ~pref.upgrade_order,
-                          cap.checkpoint_slots};
+                          !pref.uses_kv_resident, ~pref.working_set_order, cap.active_slots,
+                          ~pref.upgrade_order, cap.checkpoint_slots};
     };
     const auto left_rank = priority(left);
     const auto right_rank = priority(right);

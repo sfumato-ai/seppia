@@ -161,7 +161,9 @@ struct RuntimeConfig {
     weights::Policy policy{};
     gpu::MemoryPlan memory_plan{};
     std::size_t vram_floor_bytes = 0;
+    std::size_t steady_vram_floor_bytes = 0;
     bool has_user_vram_limit = false;
+    bool has_explicit_vram_reserve = false;
     int max_ctx_tokens = 65536;
     int cap_ctx_tokens = 65536;
     bool use_cuda_graphs = true;
@@ -172,8 +174,18 @@ struct RuntimeConfig {
     std::vector<std::filesystem::path> extra_weights;
     bool verify_pack = false;
 
-    std::optional<std::size_t> required_vram_floor() const noexcept {
+    constexpr std::size_t inference_vram_floor_bytes() const noexcept {
+        if (has_explicit_vram_reserve) return vram_floor_bytes;
+        return steady_vram_floor_bytes > 0 ? steady_vram_floor_bytes : vram_floor_bytes;
+    }
+
+    constexpr std::optional<std::size_t> required_vram_floor() const noexcept {
         if (has_user_vram_limit) return vram_floor_bytes;
+        return std::nullopt;
+    }
+
+    constexpr std::optional<std::size_t> inference_required_floor() const noexcept {
+        if (has_user_vram_limit) return inference_vram_floor_bytes();
         return std::nullopt;
     }
 };

@@ -1368,6 +1368,65 @@ void test_can_fuse_parts_nvfp4_ggml_scale_guard() {
     SEPPIA_TEST_CHECK(!mg::can_fuse_parts(bundle, diff_names, false));
 }
 
+void test_issue648b_muse_glimmer_bound_arena_ssot() {
+    const mg::ArchParams arch = mg::default_arch_params();
+    SEPPIA_TEST_EQ(mg::estimate_seal_stash_arena_bytes(arch, kv::Format::fp8), std::size_t{0});
+    const std::size_t seal4_stash = mg::estimate_seal_stash_arena_bytes(arch, kv::Format::seal4);
+    SEPPIA_TEST_CHECK(seal4_stash > 0);
+    SEPPIA_TEST_EQ(seal4_stash, mg::estimate_seal_stash_arena_bytes(arch, kv::Format::seal2));
+
+    const std::size_t swa_stash = mg::estimate_swa_stash_arena_bytes(arch);
+    const std::size_t fixed_io = mg::estimate_fixed_io_arena_bytes(arch);
+    const std::size_t prefill_io = mg::layout_prefill_io(2048, arch.hidden).total_bytes;
+    const std::size_t taps_0 = mg::estimate_taps_arena_bytes(arch, 0);
+    const std::size_t taps_5 = mg::estimate_taps_arena_bytes(arch, 5);
+    const std::size_t ptaps_5 = mg::estimate_prefill_taps_arena_bytes(arch, 2048, 5);
+    SEPPIA_TEST_CHECK(swa_stash > 0);
+    SEPPIA_TEST_CHECK(fixed_io > (std::size_t{20} << 20));
+    SEPPIA_TEST_CHECK(prefill_io > (std::size_t{20} << 20));
+    SEPPIA_TEST_EQ(taps_0, std::size_t{0});
+    SEPPIA_TEST_CHECK(taps_5 > (std::size_t{8} << 20));
+    SEPPIA_TEST_CHECK(ptaps_5 > (std::size_t{120} << 20));
+
+    const std::size_t bound_0 = mg::estimate_bound_arena_bytes(arch, 2048, 0);
+    const std::size_t bound_5 = mg::estimate_bound_arena_bytes(arch, 2048, 5);
+    SEPPIA_TEST_EQ(bound_5 - bound_0, taps_5 + ptaps_5);
+
+    const models::Family* fam = models::find_family(models::ArchFamily::muse_glimmer);
+    SEPPIA_TEST_CHECK(fam != nullptr);
+    models::DetectedModel det{};
+    det.family = models::ArchFamily::muse_glimmer;
+    det.config = arch.to_model_config();
+
+    models::FootprintProbeInput pin{};
+    pin.config = det.config;
+    pin.facts.cc_major = 8;
+    pin.facts.cc_minor = 9;
+    pin.facts.has_fp8 = true;
+    pin.profile.precision.kv = kv::Format::fp8;
+    pin.profile.prefill_chunk_tokens = 2048;
+    const gpu::ModelFootprint fp0 = models::probe_footprint(det, pin);
+
+    SEPPIA_TEST_CHECK(fp0.aliases_prefill_decode_scratch);
+    SEPPIA_TEST_EQ(fp0.min_verify_rows, mg::k_max_decode_m);
+    SEPPIA_TEST_EQ(fp0.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)].fixed_bytes,
+                   std::size_t{0});
+    SEPPIA_TEST_EQ(fp0.kv_by_format[static_cast<std::size_t>(kv::Format::seal4)].fixed_bytes,
+                   seal4_stash);
+    SEPPIA_TEST_CHECK(fp0.decode_scratch_bytes > bound_0);
+    SEPPIA_TEST_CHECK(fp0.prefill.minimum_bytes > bound_0);
+    SEPPIA_TEST_CHECK(fp0.prefill.preferred_bytes > bound_0);
+
+    models::FootprintProbeInput pin_dflash = pin;
+    pin_dflash.has_drafter = true;
+    pin_dflash.drafter_tap_count = 5;
+    const gpu::ModelFootprint fp5 = models::probe_footprint(det, pin_dflash);
+    SEPPIA_TEST_EQ(fp5.drafter.tap_count, 5);
+    SEPPIA_TEST_EQ(fp5.decode_scratch_bytes - fp0.decode_scratch_bytes, taps_5 + ptaps_5);
+    SEPPIA_TEST_EQ(fp5.prefill.minimum_bytes - fp0.prefill.minimum_bytes, taps_5 + ptaps_5);
+    SEPPIA_TEST_EQ(fp5.prefill.preferred_bytes - fp0.prefill.preferred_bytes, taps_5 + ptaps_5);
+}
+
 }  // namespace
 
 int main() {
@@ -1382,5 +1441,6 @@ int main() {
         test_issue598_commentary_backtick_and_grammar();
         test_concurrent_probe_and_chat_tsan();
         test_can_fuse_parts_nvfp4_ggml_scale_guard();
+        test_issue648b_muse_glimmer_bound_arena_ssot();
     });
 }

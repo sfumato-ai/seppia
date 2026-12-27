@@ -22,7 +22,8 @@ VramLoan::VramLoan(VramLoan&& other) noexcept
       stream_(std::exchange(other.stream_, nullptr)),
       prev_lent_bytes_(std::exchange(other.prev_lent_bytes_, 0)),
       lent_bytes_(std::exchange(other.lent_bytes_, 0)),
-      armed_(std::exchange(other.armed_, false)) {}
+      armed_(std::exchange(other.armed_, false)),
+      did_reclaim_(std::exchange(other.did_reclaim_, false)) {}
 
 VramLoan& VramLoan::operator=(VramLoan&& other) noexcept {
     if (this == &other) return *this;
@@ -33,17 +34,26 @@ VramLoan& VramLoan::operator=(VramLoan&& other) noexcept {
     prev_lent_bytes_ = std::exchange(other.prev_lent_bytes_, 0);
     lent_bytes_ = std::exchange(other.lent_bytes_, 0);
     armed_ = std::exchange(other.armed_, false);
+    did_reclaim_ = std::exchange(other.did_reclaim_, false);
     return *this;
 }
 
 void VramLoan::release() noexcept {
-    if (!armed_) return;
+    if (!armed_) {
+        did_reclaim_ = false;
+        return;
+    }
     armed_ = false;
+    did_reclaim_ = false;
     try {
         if (spill_moe_ != nullptr) {
-            (void)spill_moe_->set_kv_lend_bytes(prev_lent_bytes_, stream_);
+            if (spill_moe_->lent_bytes() > prev_lent_bytes_) {
+                (void)spill_moe_->set_kv_lend_bytes(prev_lent_bytes_, stream_);
+            }
         } else if (moe_bank_ != nullptr) {
-            moe_bank_->restore_vram(stream_);
+            if (moe_bank_->lent_bytes() > prev_lent_bytes_) {
+                moe_bank_->restore_vram(prev_lent_bytes_, stream_);
+            }
         }
     } catch (...) {
         (void)cudaGetLastError();
@@ -145,7 +155,8 @@ VramLoan reclaim_vram(const ReclaimTargets& targets, std::size_t need_bytes) {
                            "VRAM reclaim exhausted; proceeding under tight VRAM");
     };
 
-    (void)reclaim_vram_host(ops, need_bytes, step_floor);
+    const ReclaimHostResult result = reclaim_vram_host(ops, need_bytes, step_floor);
+    loan.did_reclaim_ = result.did_reclaim;
     return loan;
 }
 

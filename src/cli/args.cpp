@@ -934,17 +934,17 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
                           opt.kv_resident_tokens);
     }
     if (ap.given("--vision")) {
-        parse_vision_spec("--vision", f.vision, opt.overrides.vision_mode, opt.vision_path);
+        parse_vision_spec("--vision", f.vision, opt.overrides.vision_preference, opt.vision_path);
     }
     if (ap.given("--vision-path")) {
         if (f.vision_path.empty()) parse::fail("--vision-path", f.vision_path, "path must be non-empty");
-        if (ap.given("--vision") && opt.overrides.vision_mode == gpu::VisionMode::off) {
+        if (ap.given("--vision") && opt.overrides.vision_preference == gpu::VisionPreference::off) {
             throw ArgError("--vision-path cannot be combined with --vision off");
         }
         opt.vision_path = os::path_from_utf8(f.vision_path);
-        if (!opt.overrides.vision_mode.has_value() ||
-            *opt.overrides.vision_mode == gpu::VisionMode::off) {
-            opt.overrides.vision_mode = gpu::VisionMode::resident;
+        if (opt.overrides.vision_preference == gpu::VisionPreference::auto_pick ||
+            opt.overrides.vision_preference == gpu::VisionPreference::off) {
+            opt.overrides.vision_preference = gpu::VisionPreference::enabled;
         }
     }
     if (ap.given("--ple-path")) opt.ple_path = os::path_from_utf8(f.ple_path);

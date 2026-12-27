@@ -44,7 +44,8 @@ class [[nodiscard]] VramLoan {
     VramLoan(VramLoan&& other) noexcept;
     VramLoan& operator=(VramLoan&& other) noexcept;
 
-    bool is_armed() const noexcept { return armed_; }  // dead-wiring-ok: test-hook
+    bool is_armed() const noexcept { return armed_; }
+    bool did_reclaim() const noexcept { return did_reclaim_; }
     std::size_t borrowed_bytes() const noexcept {  // dead-wiring-ok: test-hook
         return armed_ && lent_bytes_ > prev_lent_bytes_ ? (lent_bytes_ - prev_lent_bytes_) : 0;
     }
@@ -59,6 +60,7 @@ class [[nodiscard]] VramLoan {
     std::size_t prev_lent_bytes_ = 0;
     std::size_t lent_bytes_ = 0;
     bool armed_ = false;
+    bool did_reclaim_ = false;
 };
 
 static_assert(!std::is_polymorphic_v<VramLoan>);
@@ -77,9 +79,11 @@ static_assert(!std::is_polymorphic_v<VramLoan>);
 template <class Encoder>
 class VisionScratchGuard {
   public:
-    VisionScratchGuard(Encoder* encoder, Stream stream) noexcept
-        : encoder_(encoder), stream_(stream) {}
-    ~VisionScratchGuard() noexcept { release(); }
+    VisionScratchGuard(Encoder* encoder, Stream stream, bool release_on_exit = true) noexcept
+        : encoder_(encoder), stream_(stream), release_on_exit_(release_on_exit) {}
+    ~VisionScratchGuard() noexcept {
+        if (release_on_exit_) release();
+    }
     VisionScratchGuard(const VisionScratchGuard&) = delete;
     VisionScratchGuard& operator=(const VisionScratchGuard&) = delete;
 
@@ -95,6 +99,7 @@ class VisionScratchGuard {
   private:
     Encoder* encoder_ = nullptr;
     Stream stream_ = nullptr;
+    bool release_on_exit_ = true;
 };
 
 }  // namespace seppia::models

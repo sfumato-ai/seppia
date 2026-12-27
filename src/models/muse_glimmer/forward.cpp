@@ -52,23 +52,6 @@ const int32_t* slot0_block_table_of(const State& st) noexcept {
     return st.dev_block_tables;
 }
 
-struct PrefillIoLayout {
-    std::size_t tok_off = 0;
-    std::size_t emb_off = 0;
-    std::size_t total_bytes = 0;
-};
-
-PrefillIoLayout layout_prefill_io(int target, int hidden) noexcept {
-    const int rows = std::max(target, 64);
-    const std::size_t row_bytes = static_cast<std::size_t>(hidden) * sizeof(uint16_t);
-    Bump pb;
-    PrefillIoLayout l{};
-    l.tok_off = model::bump_offset(pb, static_cast<std::size_t>(rows) * sizeof(int32_t));
-    l.emb_off = model::bump_offset(pb, static_cast<std::size_t>(rows) * row_bytes);
-    l.total_bytes = pb.offset;
-    return l;
-}
-
 }  // namespace
 
 void Runtime::stage_step_in(Stream s) {
@@ -1122,12 +1105,15 @@ PrefillResult Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafte
                      "muse_glimmer::prefill: image supplied but vision encoder is not loaded");
         ReclaimTargets targets{};
         targets.stream = s;
-        targets.vram_floor_bytes = cfg_.vram_floor_bytes;
-        targets.required_floor = cfg_.required_vram_floor();
+        targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
+        targets.required_floor = cfg_.inference_required_floor();
         targets.reservoir = &state_->kv_reservoir;
         targets.clear_caches = [this] { clear_caches(); };
         vis_loan = reclaim_vram(targets, vision_encode_scratch_bytes(req.images));
-        VisionScratchGuard vis_guard(vision_.get(), s);
+        VisionScratchGuard vis_guard(
+            vision_.get(), s,
+            should_release_vision_scratch(cfg_.vision_mode, vis_loan.is_armed(),
+                                          vis_loan.did_reclaim()));
         enc_imgs.reserve(req.images.size());
         for (const PromptImage& img : req.images) {
             if (req.cancel.is_requested()) {

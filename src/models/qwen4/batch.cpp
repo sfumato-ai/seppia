@@ -54,7 +54,7 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
             if (slots == 1 && state_->max_slots > 1) prepare_decode(*this, 1, fast, taps, 1, true);
             for (int rows : verify_row_buckets) {
                 if (rows <= slots || rows > slots * k_max_decode_m ||
-                    pick_step_row_bucket(rows, effective_vram_bytes()) > state_->batch_logits_rows) {
+                    pick_step_row_bucket(rows) > state_->batch_logits_rows) {
                     continue;
                 }
                 const bool tree = trees && slots >= 2 && slots <= kernels::k_max_batch_tree_slots &&
@@ -66,8 +66,7 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                 if (state_->max_slots > 1) prepare_decode(*this, 1, fast, taps, 1, true);
                 for (int rows : verify_row_buckets) {
                     if (rows <= 1 || rows > k_max_decode_m ||
-                        pick_step_row_bucket(rows, effective_vram_bytes()) >
-                            state_->batch_logits_rows) {
+                        pick_step_row_bucket(rows) > state_->batch_logits_rows) {
                         continue;
                     }
                     prepare_verify(*this, 1, rows, fast, taps, false, true);
@@ -358,7 +357,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         req.verify_bucket_rows > 0
             ? req.verify_bucket_rows
             : std::max({req.total_rows, req.active_slots, req.bucket_slots, 1});
-    const uint8_t bucket_rows = pick_step_row_bucket(req_rows, effective_vram_bytes());
+    const uint8_t bucket_rows = pick_step_row_bucket(req_rows);
     const int exec_rows = static_cast<int>(bucket_rows);
     const int capture_slots = std::min(
         exec_rows, models::pick_slot_bucket(std::max(1, req.active_slots), state_->max_slots));

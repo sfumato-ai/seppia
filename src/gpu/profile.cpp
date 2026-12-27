@@ -317,7 +317,13 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides, cons
     }
     if (overrides.drafter) p.drafter = *overrides.drafter;
     if (overrides.is_embed_host) p.is_embed_host = *overrides.is_embed_host;
-    if (overrides.vision_mode) p.vision_mode = *overrides.vision_mode;
+    switch (overrides.vision_preference) {
+        case VisionPreference::auto_pick: break;
+        case VisionPreference::enabled:
+        case VisionPreference::resident: p.vision_mode = VisionMode::resident; break;
+        case VisionPreference::dynamic: p.vision_mode = VisionMode::dynamic; break;
+        case VisionPreference::off: p.vision_mode = VisionMode::off; break;
+    }
 
     const PathOverrides& po = overrides.paths;
     if (po.attn) p.precision.paths.attn = *po.attn;

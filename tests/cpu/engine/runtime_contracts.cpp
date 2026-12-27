@@ -870,8 +870,8 @@ void test_seam3_effective_image_options_and_multi_model_vision() {
         multi[1].id = "vision-1";
         SEPPIA_TEST_CHECK(serve::resolve_multi_model_images_enabled(multi, false, false, false));
         SEPPIA_TEST_CHECK(!serve::resolve_multi_model_images_enabled(multi, false, true, false));
-        multi[0].engine_options.overrides.vision_mode = gpu::VisionMode::off;
-        multi[1].engine_options.overrides.vision_mode = gpu::VisionMode::off;
+        multi[0].engine_options.overrides.vision_preference = gpu::VisionPreference::off;
+        multi[1].engine_options.overrides.vision_preference = gpu::VisionPreference::off;
         SEPPIA_TEST_CHECK(!serve::resolve_multi_model_images_enabled(multi, false, false, false));
     }
 

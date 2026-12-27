@@ -151,8 +151,8 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         const std::size_t vis_need = vision_encode_scratch_bytes(req.images);
         ReclaimTargets targets{};
         targets.stream = s;
-        targets.vram_floor_bytes = cfg_.vram_floor_bytes;
-        targets.required_floor = cfg_.required_vram_floor();
+        targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
+        targets.required_floor = cfg_.inference_required_floor();
         targets.reservoir = &state_->kv_reservoir;
         targets.moe_bank = &weights_->moe_cache;
         targets.spill_moe = weights_->spill_moe.get();
@@ -163,7 +163,10 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         };
         targets.release_scratch = [this] { release_prefill_scratch(*state_); };
         vis_loan = reclaim_vram(targets, vis_need);
-        VisionScratchGuard vis_guard(vision_.get(), s);
+        VisionScratchGuard vis_guard(
+            vision_.get(), s,
+            should_release_vision_scratch(cfg_.vision_mode, vis_loan.is_armed(),
+                                          vis_loan.did_reclaim()));
         enc_imgs.reserve(req.images.size());
         for (const PromptImage& img : req.images) {
             if (req.cancel.is_requested()) {
@@ -275,7 +278,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
     if (scratch_reclaim > 0 && !spill_guard.is_staged()) {
         ReclaimTargets scratch_targets{};
         scratch_targets.stream = s;
-        scratch_targets.vram_floor_bytes = cfg_.vram_floor_bytes;
+        scratch_targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
         scratch_targets.reservoir = &state_->kv_reservoir;
         scratch_targets.moe_bank = &weights_->moe_cache;
         scratch_targets.spill_moe = weights_->spill_moe.get();
@@ -283,7 +286,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         const bool can_vmm_lend =
             weights_->spill_moe != nullptr && !weights_->spill_moe->is_fallback_vmm();
         if (!can_vmm_lend) {
-            scratch_targets.required_floor = cfg_.required_vram_floor();
+            scratch_targets.required_floor = cfg_.inference_required_floor();
             scratch_targets.clear_caches = [this] {
                 invalidate_step_graphs();
                 if (drafter_) drafter_->clear_caches();
@@ -292,7 +295,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         scratch_loan = reclaim_vram(scratch_targets, scratch_reclaim);
         if (can_vmm_lend) {
             const std::size_t effective_floor =
-                cfg_.required_vram_floor().value_or(cfg_.vram_floor_bytes);
+                cfg_.inference_required_floor().value_or(cfg_.inference_vram_floor_bytes());
             const auto avail = cuda::try_available_vram_above_floor(-1, effective_floor);
             if (!avail.has_value() || *avail < scratch_reclaim) {
                 cuda::sync_setup(s);
@@ -429,7 +432,8 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                 : 0u;
 
         std::size_t avail_span_bytes = 0;
-        if (const auto avail = cuda::try_available_vram_above_floor(-1, cfg_.vram_floor_bytes)) {
+        if (const auto avail =
+                cuda::try_available_vram_above_floor(-1, cfg_.inference_vram_floor_bytes())) {
             constexpr std::size_t k_span_headroom = std::size_t{128} << 20;
             const std::size_t free_above =
                 *avail > k_span_headroom ? (*avail - k_span_headroom) : 0u;

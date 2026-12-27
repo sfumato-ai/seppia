@@ -523,8 +523,8 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
             !active_imgs.empty() ? vision_encode_scratch_bytes(active_imgs) : std::size_t{0};
         ReclaimTargets targets{};
         targets.stream = stream;
-        targets.vram_floor_bytes = cfg_.vram_floor_bytes;
-        targets.required_floor = cfg_.required_vram_floor();
+        targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
+        targets.required_floor = cfg_.inference_required_floor();
         targets.reservoir = &state_->vmm_reservoir;
         targets.moe_bank = &weights_->moe_cache;
         targets.spill_moe = weights_->spill_moe.get();
@@ -540,7 +540,10 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
             state_->prefill_measured_kv_len = 0;
         };
         vis_loan = reclaim_vram(targets, vis_need);
-        VisionScratchGuard vis_guard(vision_.get(), stream);
+        VisionScratchGuard vis_guard(
+            vision_.get(), stream,
+            should_release_vision_scratch(cfg_.vision_mode, vis_loan.is_armed(),
+                                          vis_loan.did_reclaim()));
         mrope_thw.resize(static_cast<std::size_t>(full_len) * 3u);
         const bool incremental_imgs =
             req.start_pos > 0 &&
@@ -619,8 +622,8 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
         if (spill_guard.is_staged()) {
             state_->active_spill_prefill = &spill_guard;
             spill_bind.st = state_.get();
-            if (const auto free_avail =
-                    cuda::try_available_vram_above_floor(-1, cfg_.vram_floor_bytes)) {
+            if (const auto free_avail = cuda::try_available_vram_above_floor(
+                    -1, cfg_.inference_vram_floor_bytes())) {
                 const std::size_t avail = *free_avail + state_->prefill_scratch.capacity_bytes();
                 constexpr std::size_t k_headroom = std::size_t{64} << 20;
                 const std::size_t budget = avail > k_headroom ? (avail - k_headroom) : 0;

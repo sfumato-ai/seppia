@@ -853,7 +853,7 @@ void test_real_hardware_vram_tier_planner_matrix() {
                     req.is_kv_format_explicit = true;
                     req.kv_grow = kv_grow;
                     req.is_embed_host = true;
-                    req.vision_mode = gpu::VisionMode::off;
+                    req.vision_preference = gpu::VisionPreference::off;
                     req.dense_repack = gpu::DenseRepackMode::native;
                     req.max_batch_slots = 1;
                     req.is_max_batch_explicit = true;

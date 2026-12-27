@@ -108,6 +108,34 @@ struct ElasticFillCeilings {
     std::optional<std::size_t> cap_bytes;
 };
 
+struct StartupElasticFillInput {
+    bool use_cuda_graphs = false;
+    bool can_become_direct = false;
+    int num_layers = 0;
+    bool has_drafter = false;
+    gpu::PoolConfig pool{};
+    int expected_warm_graph_count = 0;
+    std::size_t graph_pool_bytes = 0;
+    std::size_t spent_graph_bytes = 0;
+    int extra_resident_verify_pairs = 0;
+    std::size_t bytes_to_full_direct = 0;
+    std::size_t steady_primary_floor_bytes = 0;
+    std::size_t cur_free_bytes = 0;
+    std::size_t cur_owned_bytes = 0;
+    std::optional<std::size_t> budget_cap_bytes{};
+};
+
+struct StartupElasticFillPlan {
+    bool should_fill = false;
+    bool allow_direct = false;
+    bool expects_dual_dispatch = false;
+    std::size_t planned_graph_bytes = 0;
+    std::size_t second_graph_est_bytes = 0;
+    std::size_t fill_headroom_bytes = 0;
+    std::size_t cap_headroom_bytes = 0;
+    ElasticFillCeilings fill_ceilings{};
+};
+
 struct CacheFillResult {
     std::vector<int> requested_counts;
     std::vector<int> committed_counts;
@@ -127,6 +155,9 @@ ElasticFillCeilings compute_elastic_fill_ceilings(std::size_t vram_floor_bytes,
                                                   std::size_t cur_free_bytes,
                                                   std::size_t cur_owned_bytes,
                                                   std::size_t headroom_bytes) noexcept;
+StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& in) noexcept;
+void finalize_startup_fill_max_slots(std::span<gpu::CacheLayer> layers,
+                                     std::span<const int> committed_counts);
 std::size_t kv_plane_target_bytes(const KvPlaneSpec& plane, int pages);
 std::size_t moe_plane_target_bytes(const MoePlaneSpec& plane, int slots);
 constexpr bool allow_direct_expert_dispatch(bool direct_graphs_prepared,
@@ -142,6 +173,12 @@ MoeBorrowPlan plan_moe_borrow_counts(std::span<const gpu::CacheLayer> layers,
                                      std::span<const int> live,
                                      std::span<const MoePlaneSpec> planes,
                                      std::size_t need_bytes);
+std::vector<int> plan_moe_restore_counts(std::span<const gpu::CacheLayer> layers,
+                                         std::span<const int> live,
+                                         std::span<const int> desired,
+                                         std::span<const MoePlaneSpec> planes,
+                                         std::size_t initial_vmm_bytes,
+                                         std::size_t target_lent_bytes);
 
 template <typename ObserveFn, typename ApplyFn, typename RollbackFn>
 CacheFillResult execute_cache_fill(int device, std::span<const gpu::CacheLayer> layers,

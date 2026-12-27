@@ -1454,11 +1454,14 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
         const std::size_t vis_need = vision_encode_scratch_bytes(active);
         ReclaimTargets targets{};
         targets.stream = stream_.get();
-        targets.vram_floor_bytes = cfg_.vram_floor_bytes;
-        targets.required_floor = cfg_.required_vram_floor();
+        targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
+        targets.required_floor = cfg_.inference_required_floor();
         targets.clear_caches = [this] { clear_caches(); };
         vis_loan = reclaim_vram(targets, vis_need);
-        VisionScratchGuard vis_guard(vision_.get(), stream_.get());
+        VisionScratchGuard vis_guard(
+            vision_.get(), stream_.get(),
+            should_release_vision_scratch(cfg_.vision_mode, vis_loan.is_armed(),
+                                          vis_loan.did_reclaim()));
         img_embs.reserve(active.size());
         for (const auto& img : active) {
             if (req.cancel.is_requested()) {

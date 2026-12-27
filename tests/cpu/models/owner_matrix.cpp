@@ -247,7 +247,8 @@ bool check_profile(const gpu::Facts& facts, const ModelConfig& config, const gpu
     SEPPIA_TEST_EQ(profile.precision.kv, *request.kv);
     SEPPIA_TEST_EQ(profile.precision.vision, *request.vision);
     SEPPIA_TEST_EQ(profile.drafter, *request.drafter);
-    SEPPIA_TEST_EQ(profile.vision_mode, *request.vision_mode);
+    SEPPIA_TEST_EQ(gpu::vision_preference_from_mode(profile.vision_mode),
+                   request.vision_preference);
     SEPPIA_TEST_EQ(profile.ctx.mode, request.ctx->mode);
     SEPPIA_TEST_EQ(profile.ctx.tokens, request.ctx->tokens);
     SEPPIA_TEST_EQ(profile.prefill_chunk_tokens, *request.prefill_chunk_tokens);
@@ -282,7 +283,8 @@ void check_profiles() {
                     for (auto precision : k_vision_quant) {
                         if (tower == Vision::off && precision != gpu::VisionFormat::auto_pick) continue;
                         requests.push_back({.dense = encoding.dense, .kv = format,
-                                            .vision = precision, .drafter = draft, .vision_mode = tower});
+                                            .vision = precision, .drafter = draft,
+                                            .vision_preference = gpu::vision_preference_from_mode(tower)});
                     }
                 }
             }
@@ -442,7 +444,7 @@ void check_checkpoints(const std::filesystem::path& manifest) {
         options.model_path = path;
         options.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 4097};
         options.overrides.drafter = Draft::none;
-        options.overrides.vision_mode = Vision::off;
+        options.overrides.vision_preference = gpu::VisionPreference::off;
         options.overrides.kv = Kv::bf16;
         if (source.family == Family::inkling2) {
             test::owner_modifiers::check(options, detected, hw);
@@ -454,7 +456,8 @@ void check_checkpoints(const std::filesystem::path& manifest) {
             if (!result.is_feasible) throw std::runtime_error(result.reject_reason);
             SEPPIA_TEST_EQ(result.fitted_ctx_tokens, 4097);
             SEPPIA_TEST_EQ(result.resolved_kv_format, *options.overrides.kv);
-            SEPPIA_TEST_EQ(result.vision_mode, *options.overrides.vision_mode);
+            SEPPIA_TEST_EQ(gpu::vision_preference_from_mode(result.vision_mode),
+                           options.overrides.vision_preference);
             SEPPIA_TEST_CHECK(result.spec_plan);
             SEPPIA_TEST_EQ(result.spec_plan->kind, expected);
             SEPPIA_TEST_EQ(selection.resolved.profile.drafter, expected);
@@ -477,7 +480,8 @@ void check_checkpoints(const std::filesystem::path& manifest) {
             SEPPIA_TEST_EQ(runtime.model.hidden, source.hidden);
             SEPPIA_TEST_EQ(runtime.max_ctx_tokens, 4097);
             SEPPIA_TEST_EQ(runtime.profile.precision.kv, *options.overrides.kv);
-            SEPPIA_TEST_EQ(runtime.vision_mode, *options.overrides.vision_mode);
+            SEPPIA_TEST_EQ(gpu::vision_preference_from_mode(runtime.vision_mode),
+                           options.overrides.vision_preference);
             SEPPIA_TEST_EQ(runtime.vision_path.has_value(), runtime.vision_mode != Vision::off);
             ++supported;
         };
@@ -496,14 +500,14 @@ void check_checkpoints(const std::filesystem::path& manifest) {
         }
         options.overrides.kv = Kv::bf16;
         for (auto tower : {Vision::resident, Vision::dynamic}) {
-            options.overrides.vision_mode = tower;
+            options.overrides.vision_preference = gpu::vision_preference_from_mode(tower);
             if (source.vision) check(Draft::none);
             else {
                 require_rejection<std::invalid_argument>("requested vision unavailable", plan);
                 ++rejected;
             }
         }
-        options.overrides.vision_mode = Vision::off;
+        options.overrides.vision_preference = gpu::VisionPreference::off;
         options.overrides.drafter = Draft::suffix;
         check(Draft::suffix);
         if (source.native != Draft::none) {

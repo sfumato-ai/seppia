@@ -202,6 +202,7 @@ struct DrafterLayout {
     WorkingSet storage{};
     std::size_t neural_slot_bytes = 0;
     int max_neural_slots = 0;
+    int tap_count = 0;
     weights::Dense unembed{};
     std::vector<draft::Placement> choices;
     draft::Kind native = draft::Kind::none;
@@ -271,6 +272,8 @@ struct ModelFootprint {
     int max_position_embeddings = 0;
     int num_layers = 0;
     int max_prefill_chunk_tokens = 0;
+    int min_prefill_chunk_tokens = 0;
+    int min_verify_rows = 0;
     int expected_warm_graph_count = 0;
 
     constexpr bool format_has_slot_checkpoints(kv::Format fmt) const noexcept {
@@ -315,7 +318,7 @@ struct PlanRequest {
     std::optional<std::size_t> vram_reserve_bytes;
     std::optional<std::size_t> moe_host_bytes;
     std::optional<bool> is_embed_host;
-    VisionMode vision_mode = VisionMode::off;
+    VisionPreference vision_preference = VisionPreference::off;
     bool has_drafter = false;
     DenseRepackMode dense_repack = DenseRepackMode::auto_pick;
     PleIoPreference ple_io = PleIoPreference::auto_pick;
@@ -325,7 +328,6 @@ struct PlanRequest {
     SpillMode spill_mode = SpillMode::auto_pick;
     bool has_dynamic_moe_lora = false;
     bool lm_head_q6 = false;
-    bool is_vision_explicit = false;
     std::optional<PoolLimits> pool_limits;
     std::span<const Pressure> pressures{};
     int preferred_prefill_tokens = 0;

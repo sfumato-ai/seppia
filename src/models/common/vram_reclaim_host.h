@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/checked.h"
+#include "seppia/gpu_facts.h"
 #include "seppia/memory_cost.h"
 
 #include <cstddef>
@@ -56,11 +57,11 @@ constexpr ReclaimStep next_reclaim_step(const ReclaimState& state) {
     if (deficit == 0) return {};
     if (state.reservoir_bytes > 0) return {ReclaimAction::clear_reservoir, deficit, 0};
     if (state.can_release_scratch) return {ReclaimAction::release_scratch, deficit, 0};
-    if (state.can_clear_caches) return {ReclaimAction::clear_caches, deficit, 0};
     if (state.can_lend_moe) {
         return {ReclaimAction::lend_moe, deficit,
                 checked::add(state.prev_lent_bytes, deficit)};
     }
+    if (state.can_clear_caches) return {ReclaimAction::clear_caches, deficit, 0};
     if (state.required_floor) {
         throw std::runtime_error("vram_reclaim: request exceeds configured VRAM limit");
     }
@@ -80,6 +81,7 @@ struct ReclaimHostOps {
 };
 
 struct ReclaimHostResult {
+    bool did_reclaim = false;
     bool lent_moe = false;
     std::size_t prev_lent_bytes = 0;
     std::size_t actual_lent_bytes = 0;
@@ -87,6 +89,11 @@ struct ReclaimHostResult {
 };
 static_assert(std::is_trivially_copyable_v<ReclaimHostResult>);
 static_assert(!std::is_polymorphic_v<ReclaimHostResult>);
+
+constexpr bool should_release_vision_scratch(gpu::VisionMode mode, bool loan_armed,
+                                             bool did_reclaim) noexcept {
+    return mode == gpu::VisionMode::dynamic || loan_armed || did_reclaim;
+}
 
 inline ReclaimHostResult reclaim_vram_host(const ReclaimHostOps& ops, std::size_t need_bytes,
                                            std::optional<std::size_t> required_floor = std::nullopt) {
@@ -131,19 +138,23 @@ inline ReclaimHostResult reclaim_vram_host(const ReclaimHostOps& ops, std::size_
             case ReclaimAction::clear_reservoir:
                 ops.clear_reservoir();
                 reservoir_cleared = true;
+                out.did_reclaim = true;
                 break;
             case ReclaimAction::release_scratch:
                 ops.release_scratch();
                 scratch_released = true;
+                out.did_reclaim = true;
                 break;
             case ReclaimAction::clear_caches:
                 ops.clear_caches();
                 caches_cleared = true;
+                out.did_reclaim = true;
                 break;
             case ReclaimAction::lend_moe: {
                 moe_lent = true;
                 const std::size_t actual_lent = ops.lend_moe(step.target_lent_bytes);
                 if (actual_lent > prev_lent) {
+                    out.did_reclaim = true;
                     out.lent_moe = true;
                     out.prev_lent_bytes = prev_lent;
                     out.actual_lent_bytes = actual_lent;
@@ -151,6 +162,7 @@ inline ReclaimHostResult reclaim_vram_host(const ReclaimHostOps& ops, std::size_
                 if (ops.reservoir_bytes && ops.clear_reservoir && ops.reservoir_bytes() > 0) {
                     ops.clear_reservoir();
                     reservoir_cleared = true;
+                    out.did_reclaim = true;
                 }
                 break;
             }
