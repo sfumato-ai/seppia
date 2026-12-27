@@ -21,6 +21,15 @@ struct CaptureDepthScope {
     ~CaptureDepthScope() noexcept { --t_capture_depth; }
 };
 
+unsigned long long stream_id_of(Stream stream) noexcept {
+    unsigned long long id = 0;
+    if (cudaStreamGetId(stream, &id) != cudaSuccess) {
+        clear_nonfatal_error();
+        return 0;
+    }
+    return id;
+}
+
 void require_uncaptured(Stream stream) {
     cudaStreamCaptureStatus status{};
     CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
@@ -115,7 +124,7 @@ Graph::Graph(Graph&& other) noexcept
       exec_(std::exchange(other.exec_, nullptr)),
       device_(other.device_),
       done_event_(std::move(other.done_event_)),
-      last_stream_(std::exchange(other.last_stream_, nullptr)),
+      last_stream_id_(std::exchange(other.last_stream_id_, 0)),
       event_armed_(std::exchange(other.event_armed_, false)),
       has_replayed_(std::exchange(other.has_replayed_, false)),
       ledger_(std::move(other.ledger_)) {}
@@ -127,7 +136,7 @@ Graph& Graph::operator=(Graph&& other) noexcept {
         exec_ = std::exchange(other.exec_, nullptr);
         device_ = other.device_;
         done_event_ = std::move(other.done_event_);
-        last_stream_ = std::exchange(other.last_stream_, nullptr);
+        last_stream_id_ = std::exchange(other.last_stream_id_, 0);
         event_armed_ = std::exchange(other.event_armed_, false);
         has_replayed_ = std::exchange(other.has_replayed_, false);
         ledger_ = std::move(other.ledger_);
@@ -138,7 +147,7 @@ Graph& Graph::operator=(Graph&& other) noexcept {
 Graph Graph::create(Stream stream) {
     require_uncaptured(stream);
     Graph result;
-    result.last_stream_ = stream;
+    result.last_stream_id_ = stream_id_of(stream);
     result.ledger_ = memory_ledger().state();
     CUDA_CHECK(cudaGetDevice(&result.device_));
     acquire(result.device_, stream, "cudaGraphCreate", [&] {
@@ -161,7 +170,7 @@ void Graph::instantiate(Stream upload_stream) {
     Graph next;
     next.device_ = device_;
     next.done_event_ = Event::create(cudaEventDisableTiming);
-    next.last_stream_ = upload_stream;
+    next.last_stream_id_ = stream_id_of(upload_stream);
     next.ledger_ = ledger_ ? ledger_ : memory_ledger().state();
     try {
         acquire(device_, upload_stream, "cudaGraphInstantiateWithFlags", [&] {
@@ -201,7 +210,8 @@ void Graph::launch(Stream stream) const {
     if (!exec_) throw std::logic_error("cuda::Graph::launch: empty executable");
     DeviceGuard guard(device_);
     if (!done_event_) done_event_ = Event::create(cudaEventDisableTiming);
-    if (event_armed_ && last_stream_ != stream) {
+    const unsigned long long sid = stream_id_of(stream);
+    if (event_armed_ && (sid == 0 || last_stream_id_ != sid)) {
         done_event_.wait(stream);
     }
     if (has_replayed_) {
@@ -230,7 +240,7 @@ void Graph::launch(Stream stream) const {
         }
     }
     arm_done_event(stream);
-    last_stream_ = stream;
+    last_stream_id_ = sid;
 }
 
 void Graph::destroy_handles() {
@@ -287,7 +297,7 @@ void Graph::release() {
         throw;
     }
     done_event_.reset();
-    last_stream_ = nullptr;
+    last_stream_id_ = 0;
     event_armed_ = false;
     has_replayed_ = false;
 }

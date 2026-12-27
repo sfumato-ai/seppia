@@ -34,13 +34,15 @@ enum class PinStatus : uint8_t {
     error = 3,
 };
 
-constexpr PinStatus classify_pin_status(int cuda_error_code) noexcept {
+constexpr PinStatus classify_pin_status(int cuda_error_code,
+                                        bool device_healthy = false) noexcept {
     switch (cuda_error_code) {
         case 0:
             return PinStatus::ok;
         case 2:
-        case 304:
             return PinStatus::exhausted;
+        case 304:
+            return device_healthy ? PinStatus::exhausted : PinStatus::error;
         case 35:
         case 100:
         case 801:
@@ -57,13 +59,15 @@ enum class VmmErrorKind : uint8_t {
     error = 3,
 };
 
-constexpr VmmErrorKind classify_vmm_error(int cu_result_code) noexcept {
+constexpr VmmErrorKind classify_vmm_error(int cu_result_code,
+                                          bool device_healthy = false) noexcept {
     switch (cu_result_code) {
         case 0:
             return VmmErrorKind::ok;
         case 2:
-        case 304:
             return VmmErrorKind::exhausted;
+        case 304:
+            return device_healthy ? VmmErrorKind::exhausted : VmmErrorKind::error;
         case 801:
             return VmmErrorKind::unsupported;
         default:

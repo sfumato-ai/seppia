@@ -143,27 +143,25 @@ int pin_device(const char* operation) {
     return device;
 }
 
-void check_pin_status(cudaError_t status, const char* operation) {
-    switch (classify_pin_status(static_cast<int>(status))) {
+void check_pin_status(cudaError_t status, const char* operation, int device) {
+    const bool healthy = (status == cudaErrorOperatingSystem)
+                             ? is_device_healthy_after_os_error(device)
+                             : false;
+    switch (classify_pin_status(static_cast<int>(status), healthy)) {
         case PinStatus::ok:
             return;
-        case PinStatus::exhausted: {
-            (void)cudaGetLastError();
-            if (status == cudaErrorOperatingSystem) {
-                const cudaError_t probe = cudaStreamQuery(nullptr);
-                if (probe != cudaSuccess && probe != cudaErrorNotReady) {
-                    (void)cudaGetLastError();
-                    if (is_fatal_error(probe)) {
-                        check(probe, operation, __FILE__, __LINE__);
-                    }
-                }
-            }
+        case PinStatus::exhausted:
+            clear_nonfatal_error();
             throw Exhausted(k_pin, operation);
-        }
         case PinStatus::unavailable:
-            (void)cudaGetLastError();
+            clear_nonfatal_error();
             throw PinUnavailable(std::string(operation) + " failed: " + cudaGetErrorString(status));
         case PinStatus::error:
+            if (status == cudaErrorOperatingSystem) {
+                throw Error(status, true,
+                            std::string(operation) + ": " + cudaGetErrorName(status) + ": " +
+                                cudaGetErrorString(status));
+            }
             check(status, operation, __FILE__, __LINE__);
     }
 }
@@ -238,7 +236,7 @@ void DeviceBuffer::copy_from_host_async(const void* src, std::size_t count_bytes
 void DeviceBuffer::reset() noexcept {
     if (data_ != nullptr) {
         grant_.teardown([this] {
-            DeviceGuard guard(device_);
+            NothrowDeviceGuard guard(device_);
             CUDA_CHECK(cudaFree(data_));
         });
         data_ = nullptr;
@@ -283,7 +281,7 @@ void PinnedHost::register_pages(std::byte* base, std::size_t span_bytes, Ledger:
     pin.back([&] {
         device_ = pin_device("cudaHostRegister");
         check_pin_status(cudaHostRegister(base, span_bytes, cudaHostRegisterPortable |
-                                         cudaHostRegisterMapped), "cudaHostRegister");
+                                         cudaHostRegisterMapped), "cudaHostRegister", device_);
         pinned_base_ = base;
         if (base == data_) {
             const auto status = cudaHostGetDevicePointer(&device_ptr_, base, 0);
@@ -350,7 +348,7 @@ bool PinnedHost::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t he
 
 void PinnedHost::unregister_pages() {
     try {
-        DeviceGuard guard(device_);
+        NothrowDeviceGuard guard(device_);
         CUDA_CHECK(cudaHostUnregister(pinned_base_));
     } catch (...) {
         pinned_base_ = nullptr;
@@ -448,7 +446,7 @@ MappedHost::MappedHost(std::size_t bytes, std::size_t headroom_bytes) {
     grant_.back([&] {
         device_ = pin_device("cudaHostAlloc");
         check_pin_status(cudaHostAlloc(&ptr, span, cudaHostAllocPortable | cudaHostAllocMapped),
-                         "cudaHostAlloc");
+                         "cudaHostAlloc", device_);
         CUDA_CHECK(cudaHostGetDevicePointer(&dev, ptr, 0));
         SEPPIA_CHECK(dev != nullptr, "cuda::MappedHost: null device pointer");
         std::memset(ptr, 0, bytes);
@@ -478,7 +476,7 @@ MappedHost& MappedHost::operator=(MappedHost&& other) noexcept {
 
 void MappedHost::reset() noexcept {
     if (data_) grant_.teardown([this] {
-        DeviceGuard guard(device_);
+        NothrowDeviceGuard guard(device_);
         CUDA_CHECK(cudaFreeHost(data_));
     });
     data_ = nullptr;

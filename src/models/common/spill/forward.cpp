@@ -5,12 +5,14 @@
 #include "core/checked.h"
 #include "core/cuda_check.h"
 #include "core/dma_batch.h"
+#include "core/doorbell.h"
 #include "core/heap.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/memory.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "core/pinned_ring.h"
 #include "core/stream.h"
 #include "core/vmm.h"
 #include "kernels/moe/spill_ring.h"
@@ -286,10 +288,7 @@ struct SpillMoe::Impl {
         cuda::DeviceBuffer pe128_dev;
         std::array<cuda::Event, 2> ready_ev;
         std::array<cuda::Event, 2> done_ev;
-        std::array<cuda::PinnedHost, 2> io_stage_pin;
-        std::array<cuda::Event, 2> io_stage_ev;
-        std::array<bool, 2> io_stage_in_flight{false, false};
-        int io_stage_cursor = 0;
+        cuda::PinnedRing<std::byte> io_stage_ring;
         std::array<int, 2> bank_layer{-1, -1};
         std::array<int, 2> bank_wave{-1, -1};
         std::array<bool, 2> bank_used{false, false};
@@ -325,44 +324,26 @@ struct SpillMoe::Impl {
 
     cuda::OwnedStream copy_stream;
     cuda::Event log_done_ev;
-    Stream bound_compute_stream = nullptr;
 
     cuda::DeviceBuffer d_tab_all;
     cuda::DeviceBuffer d_log_all;
     cuda::DeviceBuffer d_seq;
     cuda::DeviceBuffer d_merge_state;
-    std::array<cuda::PinnedHost, k_pinned_ring_slots> ring_tab_host;
-    std::array<cuda::Event, k_pinned_ring_slots> ring_ev;
-    std::array<bool, k_pinned_ring_slots> ring_used{};
-    uint64_t ring_cursor = 0;
+    cuda::PinnedRing<int32_t> ring_tab;
 
-    std::array<cuda::PinnedHost, k_promo_stage_slots> promo_stage_host;
-    std::array<cuda::Event, k_promo_stage_slots> promo_stage_ev;
-    std::array<bool, k_promo_stage_slots> promo_stage_used{};
-    int promo_stage_count = 0;
-    uint64_t promo_stage_cursor = 0;
+    cuda::PinnedRing<std::byte> promo_ring;
     std::size_t promo_layer_cursor = 0;
 
     cuda::PinnedHost h_log_all;
     bool log_in_flight = false;
 
-    cuda::MappedHost bell_mapped;
+    std::unique_ptr<cuda::Doorbell<kernels::moe::MoeBell>> doorbell;
+    cuda::DoorbellScope<kernels::moe::MoeBell> active_window;
     cuda::MappedHost ids_mapped;
     cuda::MappedHost x_mapped;
     cuda::MappedHost out_mapped;
 
     std::unique_ptr<ExpertPool> pool;
-
-    std::mutex server_mu;
-    std::condition_variable server_cv;
-    std::condition_variable server_idle_cv;
-    bool server_in_window = false;
-    std::atomic<bool> window_active{false};
-    std::atomic<bool> stop_server{false};
-    std::atomic<uint32_t> last_served_ticket{0};
-    std::mutex err_mu;
-    std::exception_ptr server_err;
-    std::thread server_thread;
 
     std::atomic<uint64_t> stat_hits{0};
     std::atomic<uint64_t> stat_misses{0};
@@ -372,31 +353,7 @@ struct SpillMoe::Impl {
 
     PrefillState prefill;
 
-    struct WindowCloseGuard {
-        Impl& impl;
-        bool committed = false;
-        void commit() noexcept {
-            committed = true;
-            impl.window_active.store(false, std::memory_order_release);
-        }
-        ~WindowCloseGuard() noexcept {
-            if (!committed) {
-                if (impl.bell_mapped) {
-                    std::atomic_ref<uint32_t>(impl.bell_host()->abort)
-                        .store(1u, std::memory_order_release);
-                    std::atomic_thread_fence(std::memory_order_seq_cst);
-                }
-                impl.window_active.store(false, std::memory_order_release);
-            }
-        }
-    };
-
-    kernels::moe::MoeBell* bell_host() noexcept {
-        return reinterpret_cast<kernels::moe::MoeBell*>(bell_mapped.data());
-    }
-    kernels::moe::MoeBell* bell_dev() noexcept {
-        return reinterpret_cast<kernels::moe::MoeBell*>(bell_mapped.device_ptr());
-    }
+    kernels::moe::MoeBell* bell_dev() noexcept { return doorbell ? doorbell->device_ptr() : nullptr; }
     int32_t* ids_host_ptr() noexcept { return reinterpret_cast<int32_t*>(ids_mapped.data()); }
     int32_t* ids_dev_ptr() noexcept { return reinterpret_cast<int32_t*>(ids_mapped.device_ptr()); }
     float* x_host_ptr() noexcept { return reinterpret_cast<float*>(x_mapped.data()); }
@@ -404,127 +361,54 @@ struct SpillMoe::Impl {
     float* out_host_ptr() noexcept { return reinterpret_cast<float*>(out_mapped.data()); }
     float* out_dev_ptr() noexcept { return reinterpret_cast<float*>(out_mapped.device_ptr()); }
 
-    void check_server_error() {
-        std::lock_guard lk(err_mu);
-        if (server_err) {
-            std::rethrow_exception(server_err);
-        }
+    void check_server_error() const {
+        if (doorbell) doorbell->check_healthy();
     }
 
-    void start_server_thread() {
-        server_thread = std::thread([this]() noexcept { server_loop(); });
-    }
-
-    void server_loop() noexcept {
-        auto* bell = bell_host();
-        std::atomic_ref<uint32_t> ring_ticket(bell->ring_ticket);
-        std::atomic_ref<uint32_t> done_ticket(bell->done_ticket);
-        std::atomic_ref<uint32_t> abort_flag(bell->abort);
-
-        while (true) {
-            {
-                std::unique_lock lk(server_mu);
-                server_in_window = false;
-                server_idle_cv.notify_all();
-                server_cv.wait(lk, [&]() noexcept {
-                    return stop_server.load(std::memory_order_acquire) ||
-                           window_active.load(std::memory_order_acquire);
-                });
-                if (stop_server.load(std::memory_order_acquire)) break;
-                server_in_window = true;
-            }
-
-            while (window_active.load(std::memory_order_acquire) &&
-                   !stop_server.load(std::memory_order_acquire)) {
-                if (abort_flag.load(std::memory_order_acquire) != 0u) {
-                    os::cpu_relax();
-                    continue;
-                }
-                const uint32_t ticket = ring_ticket.load(std::memory_order_acquire);
-                const uint32_t prev = last_served_ticket.load(std::memory_order_relaxed);
-                if (ticket == 0u || ticket == prev) {
-                    os::cpu_relax();
-                    continue;
-                }
-                try {
-                    const uint32_t meta = bell->meta;
-                    const int layer = static_cast<int>((meta >> 8) & 0xFFu);
-                    const int rows = static_cast<int>(meta >> 16);
-                    SEPPIA_CHECK(layer >= 0 && static_cast<std::size_t>(layer) < layers.size(),
-                                 "SpillMoe::server_loop: layer index out of range");
-                    SEPPIA_CHECK(rows > 0 && rows <= cfg.max_decode_rows,
-                                 "SpillMoe::server_loop: row count out of range");
-                    const LayerRuntime& lr = layers[static_cast<std::size_t>(layer)];
-                    const std::size_t pairs =
-                        static_cast<std::size_t>(rows) * static_cast<std::size_t>(lr.desc.shape.top_k);
-                    const int32_t* ids_h = ids_host_ptr();
-                    uint64_t missed_pairs = 0;
-                    for (std::size_t i = 0; i < pairs; ++i) {
-                        if (ids_h[i] >= 0) ++missed_pairs;
-                    }
-                    pool->run_layer(
-                        lr.desc.host_experts, lr.desc.shape, lr.desc.plane_strides, rows,
-                        std::span<const int32_t>(ids_h, pairs),
-                        std::span<const float>(x_host_ptr(), static_cast<std::size_t>(rows) *
-                                                                 static_cast<std::size_t>(lr.desc.shape.hidden)),
-                        std::span<float>(out_host_ptr(),
-                                         pairs * static_cast<std::size_t>(lr.desc.shape.hidden)));
-                    stat_cpu_misses.fetch_add(missed_pairs, std::memory_order_relaxed);
-                    last_served_ticket.store(ticket, std::memory_order_relaxed);
-                    done_ticket.store(ticket, std::memory_order_release);
-                } catch (...) {
-                    {
-                        std::lock_guard lk(err_mu);
-                        if (!server_err) server_err = std::current_exception();
-                    }
-                    abort_flag.store(1u, std::memory_order_release);
-                    window_active.store(false, std::memory_order_release);
-                    break;
-                }
-            }
+    void handle_ring(const kernels::moe::MoeBell& bell) {
+        const uint32_t meta = bell.meta;
+        const int layer = static_cast<int>((meta >> 8) & 0xFFu);
+        const int rows = static_cast<int>(meta >> 16);
+        SEPPIA_CHECK(layer >= 0 && static_cast<std::size_t>(layer) < layers.size(),
+                     "SpillMoe::server_loop: layer index out of range");
+        SEPPIA_CHECK(rows > 0 && rows <= cfg.max_decode_rows,
+                     "SpillMoe::server_loop: row count out of range");
+        const LayerRuntime& lr = layers[static_cast<std::size_t>(layer)];
+        const std::size_t pairs =
+            static_cast<std::size_t>(rows) * static_cast<std::size_t>(lr.desc.shape.top_k);
+        const int32_t* ids_h = ids_host_ptr();
+        uint64_t missed_pairs = 0;
+        for (std::size_t i = 0; i < pairs; ++i) {
+            if (ids_h[i] >= 0) ++missed_pairs;
         }
+        pool->run_layer(
+            lr.desc.host_experts, lr.desc.shape, lr.desc.plane_strides, rows,
+            std::span<const int32_t>(ids_h, pairs),
+            std::span<const float>(x_host_ptr(), static_cast<std::size_t>(rows) *
+                                                     static_cast<std::size_t>(lr.desc.shape.hidden)),
+            std::span<float>(out_host_ptr(),
+                             pairs * static_cast<std::size_t>(lr.desc.shape.hidden)));
+        stat_cpu_misses.fetch_add(missed_pairs, std::memory_order_relaxed);
     }
 
     void upload_slot_tables_async(Stream stream) {
-        const std::size_t slot = static_cast<std::size_t>(ring_cursor & (k_pinned_ring_slots - 1));
-        if (ring_used[slot]) {
-            cuda::sync_stage(ring_ev[slot]);
-        }
-        auto* dst = reinterpret_cast<int32_t*>(ring_tab_host[slot].data());
+        auto slot = ring_tab.acquire();
+        int32_t* dst = slot.data();
         for (LayerRuntime& lr : layers) {
             const std::span<const int32_t> tab = lr.lru.expert_to_slot();
             std::memcpy(dst + lr.tab_offset, tab.data(), tab.size() * sizeof(int32_t));
             lr.lru.clear_dirty();
         }
-        CUDA_CHECK(cudaMemcpyAsync(d_tab_all.data(), dst, total_tab_elems * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, stream));
-        ring_ev[slot].record(stream);
-        ring_used[slot] = true;
-        ++ring_cursor;
+        slot.copy_h2d_and_commit(d_tab_all.data(), total_tab_elems, stream);
     }
 
-    std::size_t ready_promo_stage_slots() const noexcept {
-        if (promo_stage_count <= 0) return 0u;
-        const auto n = static_cast<uint64_t>(promo_stage_count);
-        std::size_t ready = 0;
-        for (int k = 0; k < promo_stage_count; ++k) {
-            const std::size_t slot =
-                static_cast<std::size_t>((promo_stage_cursor + static_cast<uint64_t>(k)) % n);
-            if (promo_stage_used[slot] && !promo_stage_ev[slot].is_ready()) break;
-            ++ready;
-        }
-        return ready;
-    }
+    std::size_t ready_promo_stage_slots() const noexcept { return promo_ring.ready_count(); }
 
     void copy_expert_to_vram_async(const LayerRuntime& lr, int expert_id, int dst_slot,
                                    Stream stream) {
-        if (lr.desc.is_host_unpinned && promo_stage_count > 0) {
-            const std::size_t slot = static_cast<std::size_t>(
-                promo_stage_cursor % static_cast<uint64_t>(promo_stage_count));
-            if (promo_stage_used[slot]) {
-                cuda::sync_stage(promo_stage_ev[slot]);
-            }
-            std::byte* stage_base = promo_stage_host[slot].data();
+        if (lr.desc.is_host_unpinned && promo_ring) {
+            auto slot = promo_ring.acquire();
+            std::byte* stage_base = slot.data();
             std::size_t stage_off = 0;
             for (std::size_t p = 0; p < k_spill_planes; ++p) {
                 const std::size_t stride = lr.desc.plane_strides[p];
@@ -534,15 +418,11 @@ struct SpillMoe::Impl {
                     static_cast<std::size_t>(expert_id) * stride;
                 auto* dst_p = static_cast<std::byte*>(lr.plane_dev_base(p)) +
                               static_cast<std::size_t>(dst_slot) * stride;
-                std::byte* stage_p = stage_base + stage_off;
-                std::memcpy(stage_p, src_p, stride);
-                CUDA_CHECK(
-                    cudaMemcpyAsync(dst_p, stage_p, stride, cudaMemcpyHostToDevice, stream));
+                std::memcpy(stage_base + stage_off, src_p, stride);
+                slot.enqueue_h2d_bytes(dst_p, stride, stream, stage_off);
                 stage_off += math::align_up(stride, std::size_t{16});
             }
-            promo_stage_ev[slot].record(stream);
-            promo_stage_used[slot] = true;
-            ++promo_stage_cursor;
+            slot.commit(stream);
             return;
         }
         for (std::size_t p = 0; p < k_spill_planes; ++p) {
@@ -567,20 +447,19 @@ struct SpillMoe::Impl {
                 break;
             }
         }
-        if (!lr.desc.is_host_unpinned || !has_any_file || promo_stage_count <= 0) {
+        if (!lr.desc.is_host_unpinned || !has_any_file || !promo_ring) {
             for (const auto& [eid, dst_slot] : list) {
                 copy_expert_to_vram_async(lr, eid, dst_slot, stream);
             }
             return;
         }
+        const std::size_t ring_slots = promo_ring.slot_count();
         const std::size_t batch_cap =
-            std::min(static_cast<std::size_t>(std::max(1, promo_stage_count / 2)),
-                     static_cast<std::size_t>(promo_stage_count));
-        const auto stage_n = static_cast<uint64_t>(promo_stage_count);
+            std::min(std::max<std::size_t>(1, ring_slots / 2), ring_slots);
 
         struct Item {
             std::array<std::optional<std::size_t>, k_spill_planes> file_offs{};
-            std::size_t slot = 0;
+            cuda::DmaSlot<std::byte> slot;
             int32_t expert_id = 0;
             int dst_slot = 0;
         };
@@ -588,8 +467,8 @@ struct SpillMoe::Impl {
         batch.reserve(batch_cap);
         std::vector<std::pair<int32_t, int>> unmapped_deferred;
 
-        const auto stage_item = [&](const Item& it) {
-            std::byte* stage_base = promo_stage_host[it.slot].data();
+        const auto stage_item = [&](Item& it) {
+            std::byte* stage_base = it.slot.data();
             std::size_t stage_off = 0;
             for (std::size_t p = 0; p < k_spill_planes; ++p) {
                 const std::size_t stride = lr.desc.plane_strides[p];
@@ -628,14 +507,8 @@ struct SpillMoe::Impl {
                     unmapped_deferred.emplace_back(eid, dst_slot);
                     continue;
                 }
-                const std::size_t slot = static_cast<std::size_t>(promo_stage_cursor % stage_n);
-                ++promo_stage_cursor;
-                if (promo_stage_used[slot]) {
-                    cuda::sync_stage(promo_stage_ev[slot]);
-                    promo_stage_used[slot] = false;
-                }
-                it.slot = slot;
-                batch.push_back(it);
+                it.slot = promo_ring.acquire();
+                batch.push_back(std::move(it));
             }
             if (batch.empty()) continue;
 
@@ -672,27 +545,17 @@ struct SpillMoe::Impl {
                 if (read_err) std::rethrow_exception(read_err);
             }
 
-            for (const Item& it : batch) {
-                std::byte* stage_base = promo_stage_host[it.slot].data();
+            for (Item& it : batch) {
                 std::size_t stage_off = 0;
-                bool queued = false;
-                try {
-                    for (std::size_t p = 0; p < k_spill_planes; ++p) {
-                        const std::size_t stride = lr.desc.plane_strides[p];
-                        if (stride == 0u) continue;
-                        auto* dst_p = static_cast<std::byte*>(lr.plane_dev_base(p)) +
-                                      static_cast<std::size_t>(it.dst_slot) * stride;
-                        queued = true;
-                        CUDA_CHECK(cudaMemcpyAsync(dst_p, stage_base + stage_off, stride,
-                                                   cudaMemcpyHostToDevice, stream));
-                        stage_off += math::align_up(stride, std::size_t{16});
-                    }
-                    promo_stage_ev[it.slot].record(stream);
-                    promo_stage_used[it.slot] = true;
-                } catch (...) {
-                    if (queued) cuda::drain_teardown(stream);
-                    throw;
+                for (std::size_t p = 0; p < k_spill_planes; ++p) {
+                    const std::size_t stride = lr.desc.plane_strides[p];
+                    if (stride == 0u) continue;
+                    auto* dst_p = static_cast<std::byte*>(lr.plane_dev_base(p)) +
+                                  static_cast<std::size_t>(it.dst_slot) * stride;
+                    it.slot.enqueue_h2d_bytes(dst_p, stride, stream, stage_off);
+                    stage_off += math::align_up(stride, std::size_t{16});
                 }
+                it.slot.commit(stream);
             }
         }
 
@@ -702,8 +565,7 @@ struct SpillMoe::Impl {
     }
 
     void wait_server_idle() noexcept {
-        std::unique_lock lk(server_mu);
-        server_idle_cv.wait(lk, [&]() noexcept { return !server_in_window; });
+        if (doorbell) doorbell->wait_idle();
     }
 
     static void clear_layer_claims(LayerRuntime& lr) noexcept {
@@ -757,18 +619,12 @@ struct SpillMoe::Impl {
         if (total_bytes == 0) return true;
         const auto base_off = file.offset_of(src_ptr, total_bytes);
         if (!base_off.has_value()) return false;
-        const std::size_t stage_cap =
-            std::min(prefill.io_stage_pin[0].bytes(), prefill.io_stage_pin[1].bytes());
+        const std::size_t stage_cap = prefill.io_stage_ring.slot_bytes();
         if (stage_cap == 0) return false;
         for (std::size_t off = 0; off < total_bytes;) {
             const std::size_t chunk = std::min(stage_cap, total_bytes - off);
-            const int slot = prefill.io_stage_cursor;
-            prefill.io_stage_cursor ^= 1;
-            if (prefill.io_stage_in_flight[slot]) {
-                cuda::sync_stage(prefill.io_stage_ev[slot]);
-                prefill.io_stage_in_flight[slot] = false;
-            }
-            auto* const host_dst = static_cast<std::byte*>(prefill.io_stage_pin[slot].data());
+            auto slot = prefill.io_stage_ring.acquire();
+            std::byte* const host_dst = slot.data();
             const std::size_t file_off = *base_off + off;
             const int n_threads = (chunk >= (std::size_t{4} << 20)) ? k_prefill_io_threads : 1;
             if (n_threads <= 1) {
@@ -805,10 +661,7 @@ struct SpillMoe::Impl {
                 }
                 if (read_err) std::rethrow_exception(read_err);
             }
-            CUDA_CHECK(cudaMemcpyAsync(dst_dev + off, host_dst, chunk, cudaMemcpyHostToDevice,
-                                       copy_stream.get()));
-            prefill.io_stage_ev[slot].record(copy_stream.get());
-            prefill.io_stage_in_flight[slot] = true;
+            slot.copy_h2d_bytes_and_commit(dst_dev + off, chunk, copy_stream.get());
             off += chunk;
         }
         return true;
@@ -835,7 +688,7 @@ struct SpillMoe::Impl {
             SEPPIA_CHECK(slice.size() * stride <= prefill.plane_bufs[bank][p].bytes(),
                          "SpillMoe::prefetch_prefill_bank: stage bank overflow");
             if (lr.desc.is_host_unpinned && lr.desc.plane_files[p] != nullptr &&
-                prefill.io_stage_pin[0] && prefill.io_stage_pin[1]) {
+                prefill.io_stage_ring) {
                 auto* dst_p = static_cast<std::byte*>(prefill.plane_bufs[bank][p].data());
                 const auto* src_p =
                     static_cast<const std::byte*>(expert_plane_ptr(lr.desc.host_experts, p));
@@ -980,8 +833,7 @@ struct SpillMoe::Impl {
             prefill.bank_layer.fill(-1);
             prefill.bank_wave.fill(-1);
             prefill.bank_done_recorded.fill(false);
-            prefill.io_stage_in_flight.fill(false);
-            prefill.io_stage_pin = {};
+            prefill.io_stage_ring.reset();
             prefill.active_layer = -1;
             prefill.active = false;
             prefill.stream = nullptr;
@@ -1176,10 +1028,7 @@ struct SpillMoe::Impl {
                 }
             }
         } catch (...) {
-            {
-                std::lock_guard lock(err_mu);
-                if (!server_err) server_err = std::current_exception();
-            }
+            if (doorbell) doorbell->record_error(std::current_exception());
             cuda::NothrowDeviceGuard dg(cfg.device_id);
             if (copy_stream) cuda::drain_teardown(copy_stream.get());
             if (prefill.stream != nullptr) cuda::drain_teardown(prefill.stream);
@@ -1191,8 +1040,7 @@ struct SpillMoe::Impl {
         prefill.bank_layer.fill(-1);
         prefill.bank_wave.fill(-1);
         prefill.bank_done_recorded.fill(false);
-        prefill.io_stage_in_flight.fill(false);
-        prefill.io_stage_pin = {};
+        prefill.io_stage_ring.reset();
         prefill.active_layer = -1;
         prefill.active = false;
         prefill.stream = nullptr;
@@ -1201,18 +1049,8 @@ struct SpillMoe::Impl {
     void teardown() noexcept {
         cuda::NothrowDeviceGuard dev_guard(cfg.device_id);
         end_prefill();
-        if (bell_mapped) {
-            std::atomic_ref<uint32_t> abort_flag(bell_host()->abort);
-            abort_flag.store(1u, std::memory_order_release);
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-        }
-        window_active.store(false, std::memory_order_release);
-        stop_server.store(true, std::memory_order_release);
-        {
-            std::lock_guard lk(server_mu);
-        }
-        server_cv.notify_all();
-        if (server_thread.joinable()) server_thread.join();
+        active_window.abort();
+        if (doorbell) doorbell->stop();
 
         if (log_in_flight && log_done_ev) {
             cuda::drain_teardown(log_done_ev);
@@ -1222,13 +1060,9 @@ struct SpillMoe::Impl {
             if (lr.has_done_ev && lr.done_ev) cuda::drain_teardown(lr.done_ev);
             if (lr.promo_in_flight && lr.promo_ev) cuda::drain_teardown(lr.promo_ev);
         }
-        for (int s = 0; s < k_pinned_ring_slots; ++s) {
-            if (ring_used[static_cast<std::size_t>(s)] && ring_ev[static_cast<std::size_t>(s)]) {
-                cuda::drain_teardown(ring_ev[static_cast<std::size_t>(s)]);
-            }
-        }
+        ring_tab.reset();
+        promo_ring.reset();
         if (copy_stream) cuda::drain_teardown(copy_stream.get());
-        bound_compute_stream = nullptr;
         cfg.host_owners.clear();
     }
 };
@@ -1385,7 +1219,6 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
     impl.cfg = cfg;
     impl.facts = facts;
     impl.reservoir = reservoir;
-    impl.bound_compute_stream = setup_stream;
 
     cuda::DeviceGuard dev_guard(cfg.device_id);
     const std::size_t vmm_gran = cfg.use_vmm ? cuda::vmm_granularity_bytes(cfg.device_id) : 0u;
@@ -1393,12 +1226,9 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
     impl.is_fallback_vmm = !use_vmm;
     impl.copy_stream = cuda::OwnedStream::create(false);
     impl.log_done_ev = cuda::Event::create();
-    for (int i = 0; i < k_pinned_ring_slots; ++i) impl.ring_ev[i] = cuda::Event::create();
-    for (int i = 0; i < k_promo_stage_slots; ++i) impl.promo_stage_ev[i] = cuda::Event::create();
     for (int b = 0; b < 2; ++b) {
         impl.prefill.ready_ev[b] = cuda::Event::create();
         impl.prefill.done_ev[b] = cuda::Event::create();
-        impl.prefill.io_stage_ev[b] = cuda::Event::create();
     }
 
     for (SpillLayerSpec& d : impl.cfg.layers) normalize_layer_desc(d);
@@ -1483,13 +1313,13 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
         }
     }
     if (max_unpinned_slab > 0) {
-        for (int i = 0; i < k_promo_stage_slots; ++i) {
-            auto pin = cuda::try_pin(max_unpinned_slab);
-            if (!pin.has_value()) break;
-            impl.promo_stage_host[i] = std::move(*pin);
-            ++impl.promo_stage_count;
+        for (int n = k_promo_stage_slots; n >= 1; n /= 2) {
+            impl.promo_ring = cuda::PinnedRing<std::byte>::create(
+                static_cast<std::size_t>(n), max_unpinned_slab, cfg.device_id,
+                cuda::PinMode::allow_empty);
+            if (impl.promo_ring) break;
         }
-        if (impl.promo_stage_count == 0) {
+        if (!impl.promo_ring) {
             perf::state().note("spill_promo_stage_unpinned",
                                "SpillMoe: pinned DMA staging ring unavailable; using pageable copy");
         }
@@ -1555,7 +1385,7 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
             }
         }
 
-        if (d.is_host_unpinned && impl.promo_stage_count > 0) {
+        if (d.is_host_unpinned && impl.promo_ring) {
             for (int s = 0; s < lr.live_slots; ++s) {
                 impl.copy_expert_to_vram_async(lr, s, s, setup_stream);
             }
@@ -1581,14 +1411,9 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
     CUDA_CHECK(cudaMemsetAsync(impl.d_seq.data(), 0, sizeof(uint32_t), setup_stream));
     CUDA_CHECK(cudaMemsetAsync(impl.d_merge_state.data(), 0, sizeof(uint32_t), setup_stream));
 
-    for (int i = 0; i < k_pinned_ring_slots; ++i) {
-        auto pin = cuda::try_pin(tab_bytes);
-        if (!pin.has_value()) {
-            throw admission::Exhausted({admission::ResourceKind::pin},
-                                       "SpillMoe::create: host pin budget exhausted for d_tab ring");
-        }
-        impl.ring_tab_host[i] = std::move(*pin);
-    }
+    impl.ring_tab = cuda::PinnedRing<int32_t>::create(
+        static_cast<std::size_t>(k_pinned_ring_slots), impl.total_tab_elems, cfg.device_id,
+        cuda::PinMode::require_pinned);
     {
         auto pin = cuda::try_pin(log_bytes);
         if (!pin.has_value()) {
@@ -1598,13 +1423,8 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
         impl.h_log_all = std::move(*pin);
     }
 
-    auto bell_opt = cuda::try_map(sizeof(kernels::moe::MoeBell));
-    if (!bell_opt.has_value()) {
-        throw admission::Exhausted({admission::ResourceKind::pin},
-                                   "SpillMoe::create: host map budget exhausted for MoeBell");
-    }
-    impl.bell_mapped = std::move(*bell_opt);
-    std::memset(impl.bell_mapped.data(), 0, sizeof(kernels::moe::MoeBell));
+    impl.doorbell = std::make_unique<cuda::Doorbell<kernels::moe::MoeBell>>(
+        cfg.device_id, [&impl](const kernels::moe::MoeBell& bell) { impl.handle_ring(bell); });
 
     const std::size_t ids_bytes =
         static_cast<std::size_t>(cfg.max_decode_rows) * static_cast<std::size_t>(impl.max_top_k) *
@@ -1670,7 +1490,6 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
     impl.prefill.pe128_cursor.assign(impl.layers.size(), 0);
 
     cuda::sync_setup(setup_stream);
-    impl.start_server_thread();
     return out;
 }
 
@@ -1721,12 +1540,7 @@ void SpillMoe::begin_window(Stream compute_stream) {
         lr.lru.begin_spec_window();
     }
 
-    impl.bound_compute_stream = compute_stream;
-    impl.window_active.store(true, std::memory_order_release);
-    {
-        std::lock_guard lk(impl.server_mu);
-    }
-    impl.server_cv.notify_one();
+    impl.active_window = impl.doorbell->open_window();
 }
 
 void SpillMoe::record_layer_ring(int layer_index, int rows, const int32_t* ids_dev,
@@ -1820,7 +1634,7 @@ void SpillMoe::after_graph_launch(Stream compute_stream) {
         Impl::LayerRuntime& lr = impl.layers[idx];
         if (lr.promo_in_flight || lr.queued_claims.empty()) continue;
         std::size_t take = lr.queued_claims.size();
-        if (lr.desc.is_host_unpinned && impl.promo_stage_count > 0) {
+        if (lr.desc.is_host_unpinned && impl.promo_ring) {
             const std::size_t ready = impl.ready_promo_stage_slots();
             if (ready == 0u) break;
             take = std::min(take, ready);
@@ -1851,13 +1665,17 @@ void SpillMoe::settle_accepted(int accepted_rows) {
     SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::settle_accepted: null instance");
     Impl& impl = *impl_;
     cuda::DeviceGuard dev_guard(impl.cfg.device_id);
-    Impl::WindowCloseGuard close_guard{impl};
 
     if (impl.log_in_flight) {
-        cuda::sync_download(impl.log_done_ev);
         impl.log_in_flight = false;
+        if (impl.active_window) {
+            impl.active_window.commit(impl.log_done_ev);
+        } else {
+            cuda::sync_download(impl.log_done_ev);
+        }
+    } else if (impl.active_window) {
+        impl.active_window.commit_stream(nullptr);
     }
-    close_guard.commit();
     impl.check_server_error();
 
     const int rows = std::clamp(accepted_rows, 0, impl.cfg.max_decode_rows);
@@ -1912,16 +1730,18 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
     }
 
     cuda::DeviceGuard dev_guard(impl.cfg.device_id);
-    {
-        Impl::WindowCloseGuard drain_guard{impl};
-        if (impl.log_in_flight) {
+    if (impl.log_in_flight) {
+        impl.log_in_flight = false;
+        if (impl.active_window) {
+            impl.active_window.commit(impl.log_done_ev);
+        } else {
             cuda::sync_download(impl.log_done_ev);
-            impl.log_in_flight = false;
         }
-        cuda::sync_setup(impl.copy_stream.get());
-        if (compute_stream != nullptr) cuda::sync_setup(compute_stream);
-        drain_guard.commit();
+    } else if (impl.active_window) {
+        impl.active_window.commit_stream(compute_stream);
     }
+    cuda::sync_setup(impl.copy_stream.get());
+    if (compute_stream != nullptr) cuda::sync_setup(compute_stream);
     impl.wait_server_idle();
 
     for (Impl::LayerRuntime& lr : impl.layers) {
@@ -2025,9 +1845,7 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
     impl.prefill.bank_wave.fill(-1);
     impl.prefill.bank_used.fill(false);
     impl.prefill.bank_done_recorded.fill(false);
-    impl.prefill.io_stage_in_flight.fill(false);
-    impl.prefill.io_stage_cursor = 0;
-    impl.prefill.io_stage_pin = {};
+    impl.prefill.io_stage_ring.reset();
     const bool has_file_backed = std::ranges::any_of(impl.layers, [](const Impl::LayerRuntime& lr) {
         if (lr.desc.is_drafter_layer || !lr.desc.is_host_unpinned) return false;
         for (std::size_t p = 0; p < k_spill_planes; ++p) {
@@ -2036,12 +1854,9 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
         return false;
     });
     if (has_file_backed) {
-        auto p0 = cuda::try_pin(k_prefill_io_stage_bytes);
-        auto p1 = p0 ? cuda::try_pin(k_prefill_io_stage_bytes) : std::nullopt;
-        if (p0 && p1) {
-            impl.prefill.io_stage_pin[0] = std::move(*p0);
-            impl.prefill.io_stage_pin[1] = std::move(*p1);
-        } else {
+        impl.prefill.io_stage_ring = cuda::PinnedRing<std::byte>::create(
+            2, k_prefill_io_stage_bytes, impl.cfg.device_id, cuda::PinMode::allow_empty);
+        if (!impl.prefill.io_stage_ring) {
             perf::state().note("spill_prefill_io_stage_unpinned",
                                "host pin budget insufficient for prefill file staging; using mmap");
         }
@@ -2107,52 +1922,23 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
 
 void SpillMoe::abort() noexcept {
     if (impl_ == nullptr) return;
-    if (impl_->bell_mapped) {
-        std::atomic_ref<uint32_t> abort_flag(impl_->bell_host()->abort);
-        abort_flag.store(1u, std::memory_order_release);
-    }
-    impl_->window_active.store(false, std::memory_order_release);
+    impl_->active_window.abort();
+    if (impl_->doorbell) impl_->doorbell->abort();
 }
 
 void SpillMoe::recover(Stream compute_stream) {
     SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::recover: null instance");
     Impl& impl = *impl_;
-    abort();
+    impl.active_window.abort();
     cuda::NothrowDeviceGuard dev_guard(impl.cfg.device_id);
-    if (compute_stream != nullptr) cuda::drain_teardown(compute_stream);
     cuda::drain_teardown(impl.copy_stream.get());
-    impl.wait_server_idle();
-
     impl.log_in_flight = false;
-    {
-        std::lock_guard lk(impl.err_mu);
-        impl.server_err = nullptr;
-    }
-
-    auto* bell = impl.bell_host();
-    std::atomic_ref<uint32_t>(bell->ring_ticket).store(0u, std::memory_order_relaxed);
-    bell->meta = 0u;
-    std::atomic_ref<uint32_t>(bell->done_ticket).store(0u, std::memory_order_relaxed);
-    std::atomic_ref<uint32_t>(bell->abort).store(0u, std::memory_order_release);
-    impl.last_served_ticket.store(0u, std::memory_order_release);
 
     for (Impl::LayerRuntime& lr : impl.layers) {
         Impl::clear_layer_claims(lr);
     }
 
-    const cudaError_t sticky = cudaPeekAtLastError();
-    if (cuda::is_fatal_error(sticky)) {
-        CUDA_CHECK(sticky);
-    }
-    (void)cudaGetLastError();
-    const cudaError_t probe = cudaStreamQuery(compute_stream);
-    if (probe != cudaSuccess && probe != cudaErrorNotReady) {
-        if (cuda::is_fatal_error(probe)) {
-            CUDA_CHECK(probe);
-        }
-        (void)cudaGetLastError();
-        return;
-    }
+    if (impl.doorbell) impl.doorbell->recover(compute_stream);
 
     if (impl.prefill.active) {
         impl.prefill.restore_slots.clear();
@@ -2162,8 +1948,7 @@ void SpillMoe::recover(Stream compute_stream) {
         impl.prefill.bank_layer.fill(-1);
         impl.prefill.bank_wave.fill(-1);
         impl.prefill.bank_done_recorded.fill(false);
-        impl.prefill.io_stage_in_flight.fill(false);
-        impl.prefill.io_stage_pin = {};
+        impl.prefill.io_stage_ring.reset();
         impl.prefill.active_layer = -1;
         impl.prefill.active = false;
         impl.prefill.stream = nullptr;
@@ -2222,16 +2007,14 @@ model::MoeCacheView SpillMoe::cache_view(bool startup) {
 
 void SpillMoe::fence_lending() {
     impl_->check_server_error();
-    if (impl_->window_active.load(std::memory_order_acquire)) {
+    if (impl_->active_window) {
         cuda::DeviceGuard dev_guard(impl_->cfg.device_id);
-        Impl::WindowCloseGuard guard{*impl_};
         if (impl_->log_in_flight) {
-            cuda::sync_download(impl_->log_done_ev);
             impl_->log_in_flight = false;
-        } else if (impl_->bound_compute_stream != nullptr) {
-            cuda::sync_setup(impl_->bound_compute_stream);
+            impl_->active_window.commit(impl_->log_done_ev);
+        } else {
+            impl_->active_window.abort();
         }
-        guard.commit();
     }
     impl_->wait_server_idle();
     cuda::DeviceGuard dev_guard(impl_->cfg.device_id);

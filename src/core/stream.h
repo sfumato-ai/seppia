@@ -138,4 +138,27 @@ inline void sync_setup(const Event& ev) { ev.sync(); }
 inline void sync_diagnostic(const Event& ev) { ev.sync(); }
 inline void drain_teardown(const Event& ev) noexcept { ev.sync_noexcept(); }
 
+class [[nodiscard]] ActivityFence {
+  public:
+    ActivityFence(Event& ev, bool& armed, Stream stream) noexcept
+        : ev_(&ev), armed_(&armed), stream_(stream) {}
+    ~ActivityFence() noexcept {
+        if (ev_ != nullptr && *ev_) {
+            try {
+                ev_->record_external(stream_);
+                *armed_ = true;
+            } catch (...) {
+                drain_teardown(stream_);
+            }
+        }
+    }
+    ActivityFence(const ActivityFence&) = delete;
+    ActivityFence& operator=(const ActivityFence&) = delete;
+
+  private:
+    Event* ev_ = nullptr;
+    bool* armed_ = nullptr;
+    Stream stream_ = nullptr;
+};
+
 }  // namespace seppia::cuda

@@ -326,7 +326,9 @@ class DFlash2 final : public draft::Drafter {
     int32_t sampling_top_k_ = 0;
     float sampling_top_p_ = 1.0f;
     uint64_t fingerprint_hash_ = 0;
-    Stream last_stream_ = nullptr;
+    cuda::OwnedStream trim_stream_;
+    cuda::Event activity_done_;
+    bool activity_armed_ = false;
 
     cuda::DeviceBuffer arena_;
     cuda::DeviceBuffer q8_workspace_owned_;

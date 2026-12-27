@@ -293,15 +293,44 @@ STATIC_DEV_MAILBOX_RE = re.compile(
     r"|\b__device__\s+(?!const\b|constexpr\b|__constant__\b|inline\b|__forceinline__\b|__noinline__\b|__host__\b)(?:alignas\s*\([^)]*\)\s*)?[^(;]*\[)"
 )
 CUDA_RAII_TYPE_RE = (
-    r"(?:(?:seppia::)?cuda::)?(?:DeviceBuffer|Arena|Heap|PinnedHost|MappedHost|OwnedStream|Event|Graph)\b"
+    r"(?:(?:seppia::)?cuda::)?(?:(?:DeviceBuffer|Arena|Heap|PinnedHost|MappedHost|OwnedStream|Event|Graph)\b"
+    r"|(?:PinnedRing|DmaSlot|Doorbell|DoorbellScope)\b(?:\s*<[^;{}<>]+>)?)"
 )
 CUDA_RAII_WRAPPED_TYPE_RE = (
     rf"(?:std::(?:array|vector|unique_ptr|optional)\s*<[^;{{}}]*\b{CUDA_RAII_TYPE_RE}[^;{{}}]*>"
     rf"|\b{CUDA_RAII_TYPE_RE})"
 )
 STATIC_GPU_BUFFER_RE = re.compile(
-    rf"\bstatic\s+(?:inline\s+)?(?:const\s+)?{CUDA_RAII_WRAPPED_TYPE_RE}\s+([A-Za-z_]\w*)\b"
+    rf"\b(?:static|thread_local)\s+(?:inline\s+)?(?:const\s+)?{CUDA_RAII_WRAPPED_TYPE_RE}\s+([A-Za-z_]\w*)\b"
 )
+RAW_SET_DEVICE_RE = re.compile(r"\b(cudaSetDevice|cuCtxSetCurrent|cuCtxPushCurrent)\s*\(")
+RAW_SET_DEVICE_ALLOWED_FILES = {"src/core/cuda_check.h"}
+RAW_NONOWNING_STREAM_MEMBER_RE = re.compile(
+    r"\b(?:mutable\s+)?(?:(?:seppia::)?Stream|cudaStream_t)\s+(last_stream_|bound_compute_stream_?)\b"
+)
+RAW_DOORBELL_PROTOCOL_RE = re.compile(
+    r"(?:->|\.)(?:ring_ticket|done_ticket)\b|->abort\b(?!\s*\()|\bwindow_active\s*\.\s*store\s*\("
+)
+RAW_DOORBELL_ALLOWED_FILES = {"src/core/doorbell.h", "src/kernels/moe/spill_ring.cu"}
+UNCONDITIONAL_304_EXHAUSTED_RE = re.compile(
+    r"\bcase\s+304\s*:\s*return\s+(?:PinStatus|VmmErrorKind)::exhausted\s*;"
+)
+CHECK_DRIVER_RUNTIME_ERR_RE = re.compile(
+    r"\bvoid\s+check_driver\s*\([^)]*CUresult[^)]*\)[^{]*\{[^}]*\bthrow\s+std::runtime_error\s*\(",
+    re.DOTALL,
+)
+LOCAL_STREAM_DRAIN_DUP_RE = re.compile(r"\b(?:struct|class)\s+StreamDrain\b")
+HAND_ROLLED_PINNED_RING_RE = re.compile(
+    r"\bstd::array\s*<\s*(?:(?:seppia::)?cuda::)?PinnedHost\s*,"
+)
+UNSCOPED_LEDGER_VERIFY_DIRS = ("src/core/vmm.cpp", "src/models/", "src/nn/", "src/kernels/")
+UNSCOPED_LEDGER_VERIFY_CALL_RE = re.compile(
+    r"\b(?:memory_ledger\s*\(\s*\)|ledger)\s*\.\s*verify\s*\(\s*\)"
+)
+NOEXCEPT_DEVICE_GUARD_DEF_RE = re.compile(
+    r"(?:~[A-Za-z_]\w*\s*\(\s*\)|\b(?:reset|teardown|release|drop)\s*\([^)]*\))\s*(?:const\s*)?noexcept\s*\{"
+)
+THROWING_DEVICE_GUARD_RE = re.compile(r"\b(?:(?:seppia::)?cuda::)?DeviceGuard\s+[A-Za-z_]\w*\s*[({]")
 NAMESPACE_GPU_BUFFER_RE = re.compile(
     rf"^\s*(?:inline\s+)?(?:const\s+)?{CUDA_RAII_WRAPPED_TYPE_RE}\s+([A-Za-z_]\w*)\s*(?:[={{;\[]|\([^;{{}}]*\)\s*;)"
 )
@@ -925,7 +954,7 @@ def has_nearby(lines: list[str], idx: int, tokens: tuple[str, ...], window: int)
 
 def has_sticky_clear(lines: list[str], idx: int) -> bool:
     for j in range(idx, min(len(lines), idx + 9)):
-        if "cudaGetLastError" in lines[j]:
+        if "cudaGetLastError" in lines[j] or "clear_nonfatal_error" in lines[j]:
             return True
     for j in range(idx, min(len(lines), idx + 3)):
         if "CUDA_CHECK(" in lines[j] or "throw " in lines[j]:
@@ -1786,10 +1815,27 @@ def _is_static_gpu_buffer_fn_decl(code: str, ident_end: int) -> bool:
 
 
 def find_static_gpu_buffers(rel: str, masked: str, raw_lines: list[str]) -> list[Finding]:
-    """Detect static or file/namespace-scope owning CUDA RAII buffers in HOT_DIRS."""
+    """Detect static, thread_local, or namespace-scope owning CUDA RAII buffers in HOT_DIRS."""
     if not rel.startswith(HOT_DIRS):
         return []
     mk_lines = masked.split("\n")
+    # Also detect file-local struct/class wrappers containing CUDA RAII fields.
+    local_raii_types: set[str] = set()
+    for m_def in re.finditer(r"\b(?:struct|class)\s+([A-Za-z_]\w*)\s*(?:final\s*)?\{", masked):
+        close = _matching_brace_end(masked, m_def.end() - 1)
+        if close > m_def.end() and re.search(CUDA_RAII_TYPE_RE, masked[m_def.end() : close]):
+            local_raii_types.add(m_def.group(1))
+    local_static_re = (
+        re.compile(
+            r"\b(?:static|thread_local)\s+(?:inline\s+)?(?:const\s+)?"
+            r"(?:std::(?:array|vector|unique_ptr|optional)\s*<[^;{}]*"
+            r"\b(?:" + "|".join(re.escape(t) for t in sorted(local_raii_types)) + r")\b[^;{}]*>"
+            r"|\b(?:" + "|".join(re.escape(t) for t in sorted(local_raii_types)) + r")\b)"
+            r"\s+([A-Za-z_]\w*)\b"
+        )
+        if local_raii_types
+        else None
+    )
     hits: list[Finding] = []
     # Track scope kinds per open brace: 'ns' for namespace blocks, 'other' for class/struct/fn/block.
     scope_stack: list[str] = []
@@ -1806,8 +1852,23 @@ def find_static_gpu_buffers(rel: str, masked: str, raw_lines: list[str]) -> list
                         rel,
                         ln,
                         "static-gpu-buffer",
-                        f"static owning CUDA RAII buffer '{m.group(1)}' in hot-path file; "
+                        f"static/thread_local owning CUDA RAII buffer '{m.group(1)}' in hot-path file; "
                         "pass caller-owned nn::Ctx/Arena scratch instead",
+                    )
+                )
+            elif (
+                local_static_re
+                and (m_loc := local_static_re.search(code))
+                and not code[m_loc.end(1) :].lstrip().startswith("(")
+                and not _is_static_gpu_buffer_fn_decl(code, m_loc.end(1))
+            ):
+                hits.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "static-gpu-buffer",
+                        f"static/thread_local wrapper '{m_loc.group(1)}' holding CUDA RAII buffer in hot-path file; "
+                        "pass caller-owned scratch instead",
                     )
                 )
             elif in_ns_only and (m_ns := NAMESPACE_GPU_BUFFER_RE.search(code)):
@@ -2446,6 +2507,78 @@ def scan_file(
                 model_leak_hits.append(hit)
         if DEVICE_SYNC_RE.search(code):
             out.append(Finding(rel, ln, "device-sync", "cudaDeviceSynchronize() stalls all GPU streams"))
+        if rel not in RAW_SET_DEVICE_ALLOWED_FILES and (m := RAW_SET_DEVICE_RE.search(code)):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "raw-set-device",
+                    f"{m.group(1)}() outside src/core/cuda_check.h; use cuda::DeviceGuard, "
+                    "cuda::NothrowDeviceGuard, or cuda::bind_thread_device()",
+                )
+            )
+        if rel.startswith("src/") and (m := RAW_NONOWNING_STREAM_MEMBER_RE.search(code)):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "raw-nonowning-stream-member",
+                    f"non-owning Stream cache '{m.group(1)}' risks dangling handle teardown; "
+                    "use cuda::Event / cuda::ActivityFence or cuda::PinnedRing",
+                )
+            )
+        if (
+            rel.startswith("src/")
+            and rel not in RAW_DOORBELL_ALLOWED_FILES
+            and (m := RAW_DOORBELL_PROTOCOL_RE.search(code))
+        ):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "raw-doorbell-protocol",
+                    f"direct doorbell protocol access '{m.group(0).strip()}' outside src/core/doorbell.h; "
+                    "route through cuda::Doorbell / cuda::DoorbellScope",
+                )
+            )
+        if rel == "src/core/capacity_host.h" and UNCONDITIONAL_304_EXHAUSTED_RE.search(code):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "driver-error-non-device-error",
+                    "case 304 unconditionally returns exhausted; gate on device_healthy probe to escalate device-lost 304",
+                )
+            )
+        if rel != "src/core/cuda_check.h" and rel.startswith("src/") and LOCAL_STREAM_DRAIN_DUP_RE.search(code):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "local-stream-drain-dup",
+                    "duplicate local StreamDrain type; use cuda::StreamDrain from src/core/cuda_check.h",
+                )
+            )
+        if rel.startswith(("src/tier/", "src/nn/", "src/models/")) and HAND_ROLLED_PINNED_RING_RE.search(code):
+            window = "\n".join(mk_lines[max(0, idx - 3) : min(len(mk_lines), idx + 6)])
+            if ("ring_ev" in window or "io_stage_ev" in window or "ring_used" in window or "in_flight" in window) and "ple_host_ring" not in code:
+                out.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "direct-pinned-ring-bypass",
+                        "hand-rolled std::array<PinnedHost, N> + Event staging ring; use cuda::PinnedRing<T>",
+                    )
+                )
+        if rel.startswith(UNSCOPED_LEDGER_VERIFY_DIRS) and UNSCOPED_LEDGER_VERIFY_CALL_RE.search(code):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "unscoped-ledger-verify",
+                    "0-arg ledger.verify() on GPU path; pass explicit device resource span",
+                )
+            )
         if rel not in RAW_HOST_PIN_ALLOWED_FILES and (m := RAW_HOST_PIN_RE.search(code)):
             out.append(Finding(rel, ln, "raw-host-pin", f"{m.group(1)}() bypasses cuda::PinnedHost/MappedHost budget/headroom"))
         if rel not in RAW_MEMCPY_BATCH_ALLOWED_FILES and RAW_MEMCPY_BATCH_RE.search(code):
@@ -2635,6 +2768,35 @@ def scan_file(
         if len(model_leak_hits) > cap:
             out.extend(model_leak_hits[cap:])
     out.extend(find_unchecked_cuda_calls(rel, masked, lines))
+    if rel == "src/core/heap.cpp":
+        for m in CHECK_DRIVER_RUNTIME_ERR_RE.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if not is_allowed(lines, ln - 1):
+                out.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "driver-error-non-device-error",
+                        "check_driver() must throw seppia::DeviceError via cuda::check_driver(), not std::runtime_error",
+                    )
+                )
+    if rel.startswith(("src/core/memory.cpp", "src/core/heap.cpp", "src/models/common/")):
+        for m in NOEXCEPT_DEVICE_GUARD_DEF_RE.finditer(masked):
+            close = _matching_brace_end(masked, m.end() - 1)
+            if close <= m.end():
+                continue
+            body = masked[m.end() : close]
+            for gm in THROWING_DEVICE_GUARD_RE.finditer(body):
+                ln = masked.count("\n", 0, m.end() + gm.start()) + 1
+                if not is_allowed(lines, ln - 1):
+                    out.append(
+                        Finding(
+                            rel,
+                            ln,
+                            "throwing-device-guard-in-noexcept",
+                            "throwing cuda::DeviceGuard inside noexcept teardown; use cuda::NothrowDeviceGuard",
+                        )
+                    )
     out.extend(find_static_gpu_buffers(rel, masked, lines))
     out.extend(find_model_fastpath_hazards(rel, comment_free, masked, lines))
     out.extend(find_dispatch_monotonicity_hazards(rel, masked, lines, device_ranges=dev_spans))

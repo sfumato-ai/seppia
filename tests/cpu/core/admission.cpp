@@ -685,7 +685,8 @@ void test_launch_timeout_pin_status_and_vmm_classifiers() {
 
     SEPPIA_TEST_EQ(cuda::classify_pin_status(0), cuda::PinStatus::ok);
     SEPPIA_TEST_EQ(cuda::classify_pin_status(2), cuda::PinStatus::exhausted);
-    SEPPIA_TEST_EQ(cuda::classify_pin_status(304), cuda::PinStatus::exhausted);
+    SEPPIA_TEST_EQ(cuda::classify_pin_status(304), cuda::PinStatus::error);
+    SEPPIA_TEST_EQ(cuda::classify_pin_status(304, true), cuda::PinStatus::exhausted);
     SEPPIA_TEST_EQ(cuda::classify_pin_status(801), cuda::PinStatus::unavailable);
     SEPPIA_TEST_EQ(cuda::classify_pin_status(100), cuda::PinStatus::unavailable);
     SEPPIA_TEST_EQ(cuda::classify_pin_status(35), cuda::PinStatus::unavailable);
@@ -693,7 +694,8 @@ void test_launch_timeout_pin_status_and_vmm_classifiers() {
 
     SEPPIA_TEST_EQ(cuda::classify_vmm_error(0), cuda::VmmErrorKind::ok);
     SEPPIA_TEST_EQ(cuda::classify_vmm_error(2), cuda::VmmErrorKind::exhausted);
-    SEPPIA_TEST_EQ(cuda::classify_vmm_error(304), cuda::VmmErrorKind::exhausted);
+    SEPPIA_TEST_EQ(cuda::classify_vmm_error(304), cuda::VmmErrorKind::error);
+    SEPPIA_TEST_EQ(cuda::classify_vmm_error(304, true), cuda::VmmErrorKind::exhausted);
     SEPPIA_TEST_EQ(cuda::classify_vmm_error(801), cuda::VmmErrorKind::unsupported);
     SEPPIA_TEST_EQ(cuda::classify_vmm_error(700), cuda::VmmErrorKind::error);
 

@@ -215,7 +215,8 @@ class Dspark final : public DeviceDrafter {
     std::vector<std::byte> note_stage_fallback_;
     cuda::Event note_done_;
     bool note_inflight_ = false;
-    Stream last_stream_ = nullptr;
+    cuda::Event activity_done_;
+    bool activity_armed_ = false;
 
     kernels::draft::Params* params_ = nullptr;
     uint16_t* res_ = nullptr;

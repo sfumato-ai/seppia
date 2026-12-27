@@ -1,7 +1,6 @@
 #pragma once
 
-#include "core/memory.h"
-#include "core/stream.h"
+#include "core/pinned_ring.h"
 #include "seppia/engine.h"
 
 #include <cuda_runtime.h>
@@ -17,7 +16,7 @@ namespace seppia::models {
 class LogprobCapture {
   public:
     LogprobCapture() = default;
-    ~LogprobCapture() noexcept;
+    ~LogprobCapture() noexcept = default;
 
     LogprobCapture(const LogprobCapture&) = delete;
     LogprobCapture& operator=(const LogprobCapture&) = delete;
@@ -37,10 +36,8 @@ class LogprobCapture {
     int rows_ = 0;
     int stride_ = 0;
     bool active_ = false;
-    cuda::PinnedHost ring_;
-    cuda::Event event_;
-    int head_ = 0;
-    int pending_ = 0;
+    cuda::PinnedRing<float> ring_;
+    std::vector<std::size_t> pending_slots_;
     std::vector<TokenLogprob> stats_;
 };
 

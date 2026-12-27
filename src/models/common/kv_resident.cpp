@@ -99,6 +99,20 @@ void build_stage_runs(const KvResidentLayerLayout& lay, const void* vram_k, cons
 
 }  // namespace
 
+namespace {
+
+thread_local Stream t_kv_resident_publish_stream = nullptr;
+
+struct PublishStreamScope {
+    Stream prev = nullptr;
+    explicit PublishStreamScope(Stream s) noexcept : prev(t_kv_resident_publish_stream) {
+        t_kv_resident_publish_stream = s;
+    }
+    ~PublishStreamScope() noexcept { t_kv_resident_publish_stream = prev; }
+};
+
+}  // namespace
+
 KvResident::~KvResident() noexcept { release(); }
 
 void KvResident::release() noexcept {
@@ -106,8 +120,15 @@ void KvResident::release() noexcept {
     if (chunks_h2d_pending_ && chunks_h2d_ev_) {
         cuda::drain_teardown(chunks_h2d_ev_);
     }
-    if (bound_compute_stream_ != nullptr) {
-        cuda::drain_teardown(bound_compute_stream_);
+    if (stats_copy_pending_ && stats_ev_) {
+        cuda::drain_teardown(stats_ev_);
+    }
+    if (plan_ev_) {
+        cuda::drain_teardown(plan_ev_);
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (stage_ready_ev_[i]) cuda::drain_teardown(stage_ready_ev_[i]);
+        if (d2h_done_ev_[i]) cuda::drain_teardown(d2h_done_ev_[i]);
     }
     if (copy_stream_.get() != nullptr) {
         cuda::drain_teardown(copy_stream_.get());
@@ -145,7 +166,6 @@ void KvResident::release() noexcept {
     max_pages_ = 0;
     resident_pages_ = 0;
     prefill_stage_pages_ = 0;
-    bound_compute_stream_ = nullptr;
 }
 
 void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
@@ -186,7 +206,6 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
     }
     prefill_stage_pages_ = std::max(1, cfg.prefill_stage_pages);
     headroom_bytes_ = std::max(cfg.headroom_bytes, vram::k_min_host_headroom_bytes);
-    bound_compute_stream_ = compute_stream;
 
     const KvResidentMirrorConfig mcfg{
         .slab_pages = k_kv_resident_slab_pages,
@@ -351,7 +370,14 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
         if (slab.host_ptr == nullptr) return;
         {
             cuda::NothrowDeviceGuard guard(device_);
-            if (bound_compute_stream_ != nullptr) cuda::drain_teardown(bound_compute_stream_);
+            if (chunks_h2d_pending_ && chunks_h2d_ev_) {
+                cuda::drain_teardown(chunks_h2d_ev_);
+                chunks_h2d_pending_ = false;
+            }
+            for (int i = 0; i < 2; ++i) {
+                if (stage_ready_ev_[i]) cuda::drain_teardown(stage_ready_ev_[i]);
+                if (d2h_done_ev_[i]) cuda::drain_teardown(d2h_done_ev_[i]);
+            }
             if (copy_stream_.get() != nullptr) cuda::drain_teardown(copy_stream_.get());
         }
         for (std::size_t i = slabs_.size(); i > 0; --i) {
@@ -368,6 +394,7 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
     };
     ops.publish_device_addrs = [this](int start_slab, std::span<const std::uint64_t> addrs) {
         if (addrs.empty()) return;
+        const Stream stream = t_kv_resident_publish_stream;
         cuda::DeviceGuard guard(device_);
         if (chunks_h2d_pending_ && chunks_h2d_ev_) {
             cuda::sync_stage(chunks_h2d_ev_);
@@ -375,22 +402,21 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
         }
         auto* dst_host = reinterpret_cast<uint64_t*>(d_chunks_stage_.data()) + start_slab;
         std::memcpy(dst_host, addrs.data(), addrs.size() * sizeof(uint64_t));
+        cuda::StreamDrain drain(stream, device_);
         CUDA_CHECK(cudaMemcpyAsync(d_chunks_dev_ + start_slab, dst_host,
                                    addrs.size() * sizeof(uint64_t), cudaMemcpyHostToDevice,
-                                   bound_compute_stream_));
-        try {
-            chunks_h2d_ev_.record(bound_compute_stream_);
-            chunks_h2d_pending_ = true;
-        } catch (...) {
-            cuda::drain_teardown(bound_compute_stream_);
-            chunks_h2d_pending_ = false;
-            throw;
-        }
+                                   stream));
+        chunks_h2d_ev_.record(stream);
+        chunks_h2d_pending_ = true;
+        drain.disarm();
     };
 
     mirror_ = KvResidentMirrorCore(mcfg, cfg.planes, std::move(ops));
     const int init_pages = std::clamp(cfg.initial_pages > 0 ? cfg.initial_pages : 1, 1, cfg.max_pages);
-    mirror_.ensure_pages(init_pages);
+    {
+        PublishStreamScope publish_scope(compute_stream);
+        mirror_.ensure_pages(init_pages);
+    }
     SEPPIA_CHECK(static_cast<int>(mirror_.device_addrs_snapshot().size()) == mirror_.slab_count(),
                  "kv_resident::init: host slab address table mismatch");
     active_ = true;
@@ -418,7 +444,7 @@ const kernels::attn::KvResidentMap& KvResident::map(int layer) const {
 int KvResident::ensure_pages(int target_pages, Stream compute_stream) {
     if (!active_) return 0;
     std::lock_guard<std::mutex> lk(ensure_mu_);
-    bound_compute_stream_ = compute_stream;
+    PublishStreamScope publish_scope(compute_stream);
     return mirror_.ensure_pages(std::clamp(target_pages, 1, max_pages_));
 }
 

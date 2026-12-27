@@ -406,7 +406,7 @@ void DFlash2::reset_staged_embed_anchors(Stream stream) {
 
 void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int start_pos,
                                Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     const bool use_preproj = (taps_bf16_dev != nullptr && preprojected_taps_dev_ == taps_bf16_dev &&
                               rows > 0 && rows <= preprojected_rows_ && rows <= ring_slots_ &&
                               ctx_kv_proj_dev_ != nullptr);
@@ -506,7 +506,7 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
 
 void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
                            float temperature, uint64_t seed, Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     const float raw_temp = (temperature > 0.0f) ? temperature : 0.0f;
     if (embed_on_host_) {
         SEPPIA_CHECK(anchor_dev == nullptr, "dflash2: host embedding requires host anchor token");
@@ -557,8 +557,12 @@ void DFlash2::clear_caches() {
         cuda::sync_stage(batch_draft_h2d_done_);
         batch_draft_h2d_inflight_ = false;
     }
-    if (last_stream_) cuda::sync_setup(last_stream_);
-    cuda::release_graphs_and_trim(last_stream_, [&] {
+    if (activity_armed_ && activity_done_) {
+        cuda::sync_setup(activity_done_);
+        activity_armed_ = false;
+    }
+    const Stream trim_s = trim_stream_.get();
+    cuda::release_graphs_and_trim(trim_s, [&] {
         for (auto& g : draft_graphs_) g.destroy_handles();
         for (auto& tier : draft_tree_graphs_) {
             for (auto& g : tier) g.destroy_handles();
@@ -566,8 +570,8 @@ void DFlash2::clear_caches() {
         for (auto& g : commit_graphs_) g.destroy_handles();
     });
     tree_graph_ready_.fill(false);
-    batch_draft_graphs_.clear(last_stream_);
-    batch_commit_graphs_.clear(last_stream_);
+    batch_draft_graphs_.clear(trim_s);
+    batch_commit_graphs_.clear(trim_s);
 }
 
 void DFlash2::launch_commit_graph(int rows, Stream stream) {
@@ -689,7 +693,7 @@ void DFlash2::rebuild_hot_mask() noexcept {
 }
 
 void DFlash2::reset(Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     length_ = 0;
     suffix_hint_ = {};
     preprojected_taps_dev_ = nullptr;
@@ -719,7 +723,7 @@ void DFlash2::reset(Stream stream) {
 
 void DFlash2::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
                           int start_token_pos, Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     if (tokens.empty()) return;
     observe_tokens(tokens);
     if (taps_bf16_dev == nullptr) return;
@@ -750,7 +754,7 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
     const int commit_rows = static_cast<int>(verified_tokens.size());
     const int commit_start = first_verified_pos - 1;
     const int next_pos = commit_start + commit_rows;
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
 
     if (verified_taps_bf16_dev == nullptr) {
         preprojected_taps_dev_ = nullptr;
@@ -874,7 +878,7 @@ void DFlash2::finish_round(std::span<const int32_t> accepted_tokens,
 }
 
 draft::Proposal DFlash2::override_proposal(std::span<const int32_t> tokens, Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     const int count = std::min(static_cast<int>(tokens.size()), max_tokens_);
     kernels::override_draft_tokens(params_dev_, tokens.data(), count, stream);
     draft::Proposal p = make_proposal(false);
@@ -893,7 +897,7 @@ int DFlash2::cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_o
         rope_offset <= 0 || out_tokens.empty() || out_confs.empty()) {
         return 0;
     }
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     const int32_t safe_anchor = draft::sanitize_token_id(anchor_token, cfg_.mask_token_id);
     if (safe_anchor < 0 || safe_anchor >= cfg_.vocab_size) return 0;
     const float raw_temp = (temperature > 0.0f) ? temperature : 0.0f;
@@ -973,8 +977,13 @@ void DFlash2::set_max_verify_nodes(int max_nodes) noexcept {
     for (const auto& tier : draft_tree_graphs_) {
         for (const auto& g : tier) has_live_graphs |= g.is_ready();
     }
+    const Stream trim_s = trim_stream_.get();
     if (has_live_graphs) {
-        cuda::release_graphs_and_trim(last_stream_, [&] {
+        if (activity_armed_ && activity_done_) {
+            cuda::sync_setup(activity_done_);
+            activity_armed_ = false;
+        }
+        cuda::release_graphs_and_trim(trim_s, [&] {
             for (auto& g : draft_graphs_) g.destroy_handles();
             for (auto& tier : draft_tree_graphs_) {
                 for (auto& g : tier) g.destroy_handles();
@@ -982,7 +991,7 @@ void DFlash2::set_max_verify_nodes(int max_nodes) noexcept {
         });
     }
     tree_graph_ready_.fill(false);
-    if (!batch_draft_graphs_.entries.empty()) batch_draft_graphs_.clear(last_stream_);
+    if (!batch_draft_graphs_.entries.empty()) batch_draft_graphs_.clear(trim_s);
 }
 
 void DFlash2::set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept {
@@ -1000,7 +1009,7 @@ void DFlash2::set_suffix_hint(int match_len, std::span<const int32_t> tokens) no
 }
 
 void DFlash2::save_checkpoint(Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     CUDA_CHECK(
         cudaMemcpyAsync(checkpoint_buf_, kv_ring_base_, kv_ring_bytes_, cudaMemcpyDeviceToDevice, stream));
     checkpoint_length_ = length_;
@@ -1030,7 +1039,7 @@ void DFlash2::save_checkpoint(Stream stream) {
 }
 
 void DFlash2::restore_checkpoint(Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     suffix_hint_ = {};
     preprojected_taps_dev_ = nullptr;
     preprojected_rows_ = 0;
@@ -1107,7 +1116,7 @@ bool DFlash2::can_adopt_checkpoint(std::span<const int32_t> ctx_tokens) const no
 }
 
 bool DFlash2::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     int parsed_len = 0;
     ShortlistState parsed_state{};
     if (!parse_checkpoint_meta(ctx_tokens, parsed_len, parsed_state)) return false;

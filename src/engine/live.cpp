@@ -397,7 +397,7 @@ class LiveEngine final : public Engine {
                                         selection.footprint.expected_warm_graph_count,
                                     is_auto_ctx,
                                     vmm_granularity_bytes](engine::WorkerRole role) mutable {
-            CUDA_CHECK(cudaSetDevice(device_index_));
+            cuda::bind_thread_device(device_index_);
             if (role == engine::WorkerRole::parking) return;
             auto scope = std::make_unique<perf::RequestScope>(&engine_perf_, true);
             static std::atomic<uint64_t> next_generation{1};
@@ -1113,7 +1113,7 @@ class LiveEngine final : public Engine {
                                "drafter does not support VMM RAM parking");
             return false;
         }
-        CUDA_CHECK(cudaSetDevice(device_index_));
+        cuda::DeviceGuard guard(device_index_);
         if (loop_ && store_) (void)loop_->force_park_to_disk();
         if (loop_) loop_->clear_caches(tier::TierMask::l1_vram);
         if (aux_park_stream_.get() != nullptr) cuda::drain_teardown(aux_park_stream_.get());
@@ -1143,7 +1143,7 @@ class LiveEngine final : public Engine {
             std::lock_guard lock(stats_mu_);
             if (!parked_) return true;
         }
-        CUDA_CHECK(cudaSetDevice(device_index_));
+        cuda::DeviceGuard guard(device_index_);
         if (!runtime_ || !runtime_->wake_from_ram()) return false;
         if (drafter_ && !drafter_->wake_from_ram()) {
             (void)runtime_->sleep_to_ram(0);
@@ -1158,7 +1158,7 @@ class LiveEngine final : public Engine {
     }
 
     void clear_caches(tier::TierMask mask = tier::TierMask::all) override {
-        CUDA_CHECK(cudaSetDevice(device_index_));
+        cuda::DeviceGuard guard(device_index_);
         if (loop_) {
             loop_->clear_caches(mask);
         } else {
@@ -1178,7 +1178,7 @@ class LiveEngine final : public Engine {
     }
 
     std::size_t flush_kv_to_disk() override {
-        CUDA_CHECK(cudaSetDevice(device_index_));
+        cuda::DeviceGuard guard(device_index_);
         const std::size_t parked = loop_ ? loop_->force_park_to_disk()
                                          : (store_ ? store_->flush_to_disk() : std::size_t{0});
         refresh_vram_cache();
@@ -1574,7 +1574,7 @@ std::optional<std::filesystem::path> find_dflash2(const std::filesystem::path& m
 
 std::unique_ptr<Engine> open_engine(const Options& options) {
     validate_options(options);
-    CUDA_CHECK(cudaSetDevice(options.device_index));
+    cuda::DeviceGuard guard(options.device_index);
     std::optional<Sources> sources;
     struct Candidate {
         MemoryPlanResult result;

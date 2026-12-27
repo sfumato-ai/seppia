@@ -1276,12 +1276,13 @@ void Qwen4Runtime::submit_ple_prefetch_rows(int slot, std::vector<int32_t> row_i
         .host_dst = host_dst,
         .before_gather =
             [dev_id, wait_host, host_done] {
-                CUDA_CHECK(cudaSetDevice(dev_id));
+                cuda::DeviceGuard guard(dev_id);
                 if (wait_host && !host_done->is_ready()) cuda::sync_stage(*host_done);
             },
         .after_gather =
-            [wait_dev, consumed_ev, dev_dst, host_dst, copy_bytes, copy_stream, ready_ev,
+            [dev_id, wait_dev, consumed_ev, dev_dst, host_dst, copy_bytes, copy_stream, ready_ev,
              host_done] {
+                cuda::DeviceGuard guard(dev_id);
                 if (wait_dev) consumed_ev->wait(copy_stream);
                 dev_dst->copy_from_host_async(host_dst, copy_bytes, copy_stream);
                 ready_ev->record(copy_stream);

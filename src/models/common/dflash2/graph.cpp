@@ -1277,7 +1277,7 @@ void DFlash2::emit_graph_context_proj(const uint16_t* taps_dev, int rows, Stream
 }
 
 bool DFlash2::emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     if (io.active_slots <= 1) {
         nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
         if (io.taps_bf16_dev != nullptr && io.max_rows > 0 && io.max_rows <= ctx_kv_proj_max_rows_) {

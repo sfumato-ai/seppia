@@ -51,7 +51,7 @@ draft::SlotCaps DFlash2::slot_caps() const noexcept {
 
 void DFlash2::init_slots(int neural_slots, int suffix_slots, Stream stream) {
     (void)suffix_slots;
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     if (batch_commit_h2d_inflight_ && batch_commit_h2d_done_) {
         cuda::sync_stage(batch_commit_h2d_done_);
         batch_commit_h2d_inflight_ = false;
@@ -102,7 +102,7 @@ void DFlash2::init_slots(int neural_slots, int suffix_slots, Stream stream) {
 
 void DFlash2::warm_slots(std::span<const int> slot_counts, int verify_row_cap, Stream stream,
                          std::size_t vram_floor_bytes) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     if (!use_cuda_graphs_ || slot_counts.empty()) return;
     batch_draft_graphs_.prepare(vram_floor_bytes, [&] {
         if (!slots_initialized_) {
@@ -341,7 +341,7 @@ void DFlash2::prepare_commit_buckets(int verify_row_cap, Stream stream) {
 }
 
 void DFlash2::reset_slot(int32_t slot_id, Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     preprojected_taps_dev_ = nullptr;
     preprojected_rows_ = 0;
     preprojected_row_index_count_ = 0;
@@ -357,13 +357,13 @@ void DFlash2::reset_slot(int32_t slot_id, Stream stream) {
 }
 
 void DFlash2::retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     if (slot_id == 0) length_ = std::max(0, prefix_tokens);
 }
 
 void DFlash2::observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
                            const uint16_t* taps_bf16_dev, Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     if (slot_id < 0 || slot_id >= slot_count_ || tokens.empty() || taps_bf16_dev == nullptr) return;
     const int total_rows = static_cast<int>(tokens.size());
     if (preprojected_taps_dev_ == taps_bf16_dev && preprojected_rows_ >= total_rows &&
@@ -459,7 +459,7 @@ void DFlash2::observe_slots(std::span<const draft::ObserveSlot> slots,
                             std::span<const int32_t> accepted_token_ids,
                             const uint16_t* taps_bf16_dev, int tap_row_stride_elems,
                             Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     const uint16_t* const preproj_taps = preprojected_taps_dev_;
     const int preproj_rows = preprojected_rows_;
     preprojected_taps_dev_ = nullptr;
@@ -695,7 +695,7 @@ void DFlash2::observe_slots(std::span<const draft::ObserveSlot> slots,
 draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
                                                        std::span<const draft::ProposeSlot> slots,
                                                        int verify_row_cap, Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     if (batch_pending_slots_ > 0 && batch_draft_done_) {
         cuda::sync_download(batch_draft_done_);
     }

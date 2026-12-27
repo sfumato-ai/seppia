@@ -209,7 +209,6 @@ class KvResident {
     int sparse_block_tokens_ = 4;
     int prefill_stage_pages_ = 0;
     std::size_t headroom_bytes_ = 0;
-    Stream bound_compute_stream_ = nullptr;
     std::mutex ensure_mu_;
 
     std::vector<std::variant<cuda::MappedHost, cuda::PinnedHost>> slabs_;

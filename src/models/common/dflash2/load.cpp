@@ -891,7 +891,8 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                            ? 0.0f
                            : k_default_step_cost_ratio),
       c0_ratio_(k_default_c0_ratio),
-      last_stream_(stream) {
+      trim_stream_(cuda::OwnedStream::create()),
+      activity_done_(cuda::Event::create(cudaEventDisableTiming)) {
     paths_ = draft_paths(facts_);
     const auto ckpt_path = resolve_dflash2_path(settings, model_path);
     cfg_ = load_config(ckpt_path);
@@ -982,13 +983,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     arena_ = cuda::DeviceBuffer(selected->arena_bytes);
     cuda::Uploader uploader;
     cuda::DeviceBuffer stage(selected->stage_bytes);
-    struct StreamDrain {
-        Stream s;
-        bool armed = true;
-        ~StreamDrain() noexcept {
-            if (armed) cuda::drain_teardown(s);
-        }
-    } drain_guard{stream};
+    cuda::StreamDrain drain_guard(stream);
     Upload upload{stage, uploader, stream};
     WeightPass pass{Bump::over(arena_.data(), arena_.bytes()), 0, &upload};
     auto core = load_weights(cfg_, bundle, weight_format_, facts_, paths_, pass);
@@ -1080,7 +1075,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     }
     fingerprint_hash_ = fp;
 
-    drain_guard.armed = false;
+    drain_guard.disarm();
 
     std::string exl3_note;
     if (shared_.unembed.format == weights::DenseFormat::exl3) {
@@ -1133,9 +1128,10 @@ DFlash2::~DFlash2() noexcept {
         cuda::drain_teardown(batch_commit_h2d_done_);
         batch_commit_h2d_inflight_ = false;
     }
-    batch_draft_graphs_.clear(last_stream_);
-    batch_commit_graphs_.clear(last_stream_);
-    cuda::drain_teardown(last_stream_);
+    if (activity_armed_ && activity_done_) {
+        cuda::drain_teardown(activity_done_);
+        activity_armed_ = false;
+    }
 }
 
 void DFlash2::init_shortlist(const ShortlistTierPlan& plan, CompactQ4 chosen, Stream stream) {

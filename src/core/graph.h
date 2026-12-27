@@ -47,7 +47,7 @@ class Graph {
     cudaGraphExec_t exec_ = nullptr;
     int device_ = -1;
     mutable Event done_event_;
-    mutable Stream last_stream_ = nullptr;
+    mutable unsigned long long last_stream_id_ = 0;
     mutable bool event_armed_ = false;
     mutable bool has_replayed_ = false;
     std::shared_ptr<admission::Ledger::State> ledger_;

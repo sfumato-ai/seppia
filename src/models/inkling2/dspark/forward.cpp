@@ -64,7 +64,7 @@ constexpr float k_default_min_confidence = 0.8f;
 }  // namespace
 
 void Dspark::reset(Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     for (const Layer& L : layers_) {
         if (L.ctx_pos != nullptr) {
             CUDA_CHECK(cudaMemsetAsync(L.ctx_pos, 0xff,
@@ -293,8 +293,11 @@ void Dspark::clear_caches() {
         cuda::sync_stage(note_done_);
         note_inflight_ = false;
     }
-    if (last_stream_ != nullptr) cuda::sync_setup(last_stream_);
-    cuda::release_graphs_and_trim(last_stream_, [&] {
+    if (activity_armed_ && activity_done_) {
+        cuda::sync_setup(activity_done_);
+        activity_armed_ = false;
+    }
+    cuda::release_graphs_and_trim(nullptr, [&] {
         commit_graph_.destroy_handles();
         for (auto& bg : bucket_graphs_) {
             bg.draft.destroy_handles();
@@ -370,7 +373,7 @@ void Dspark::bind_round(const RoundBinding& in, Stream stream) {
 }
 
 Proposal Dspark::advance_device(int round_start_pos, Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     SEPPIA_CHECK(round_bound_, "draft::dspark::advance_device: round not bound");
     mark_global_written(round_start_pos, round_start_pos + 2 * k_block);
     const int idx = bucket_index_for(round_start_pos + k_block);
@@ -387,7 +390,7 @@ Proposal Dspark::advance_device(int round_start_pos, Stream stream) {
 }
 
 void Dspark::finish_overlapped(std::span<const int32_t> tokens, int committed_rows, Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     length_ += committed_rows;
     if (!tokens.empty()) note_tokens(tokens, stream);
 }
@@ -446,7 +449,7 @@ void Dspark::run_layers(int bucket, bool tree_mode, Stream stream) {
 
 void Dspark::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
                          int start_token_pos, Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     if (tokens.empty()) return;
     note_tokens(tokens, stream);
     commit_taps(taps_bf16_dev, static_cast<int>(tokens.size()), start_token_pos, stream);
@@ -454,7 +457,7 @@ void Dspark::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_b
 
 Proposal Dspark::propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
                          Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     const int32_t safe_anchor = sanitize_token_id(anchor_token, models::inkling2::k_image_placeholder_token_id);
     SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < vocab_,
                  "draft::dspark::propose: anchor out of range");
@@ -469,7 +472,7 @@ Proposal Dspark::advance(std::span<const int32_t> verified_tokens,
                          const int32_t* verified_tokens_dev,
                          const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
                          float temperature, uint64_t seed, Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     SEPPIA_CHECK(!verified_tokens.empty(), "draft::dspark::advance: verified_tokens is empty");
     SEPPIA_CHECK(first_verified_pos >= 1, "draft::dspark::advance: first_verified_pos must be >= 1");
     SEPPIA_CHECK(verified_taps_bf16_dev != nullptr, "draft::dspark::advance: null verified taps");
@@ -502,7 +505,7 @@ void Dspark::finish_round(std::span<const int32_t> accepted_tokens,
                           const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
                           Stream stream) {
     (void)accepted_tokens_dev;
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     SEPPIA_CHECK(first_accepted_pos >= 1,
                  "draft::dspark::finish_round: first_accepted_pos must be >= 1");
     SEPPIA_CHECK(verified_taps_bf16_dev != nullptr,
@@ -548,7 +551,7 @@ void Dspark::transfer_checkpoint(bool save, bool transfer_global, int token_len,
 }
 
 void Dspark::save_checkpoint(Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     transfer_checkpoint(true, true, length_, stream);
     has_checkpoint_ = true;
     checkpoint_length_ = length_;
@@ -557,7 +560,7 @@ void Dspark::save_checkpoint(Stream stream) {
 }
 
 void Dspark::restore_checkpoint(Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     SEPPIA_CHECK(has_checkpoint_, "draft::dspark::restore_checkpoint: no saved checkpoint");
     transfer_checkpoint(false, checkpoint_clobbered_, checkpoint_length_, stream);
     length_ = checkpoint_length_;
@@ -584,7 +587,7 @@ std::vector<DeviceSpan> Dspark::checkpoint_write_spans() {
 std::span<const int32_t> Dspark::context_tokens() const noexcept { return checkpoint_extra_; }
 
 bool Dspark::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) {
-    last_stream_ = stream;
+    const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     has_checkpoint_ = true;
     checkpoint_length_ = ctx_;
     checkpoint_clobbered_ = true;

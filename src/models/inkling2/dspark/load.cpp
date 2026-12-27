@@ -162,7 +162,7 @@ Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_
       ctx_(max_ctx_tokens),
       max_tokens_(std::clamp(settings.max_tokens, 1, k_gamma)),
       shared_(shared_weights),
-      last_stream_(stream) {
+      activity_done_(cuda::Event::create(cudaEventDisableTiming)) {
     SEPPIA_CHECK(max_ctx_tokens >= 2 * k_block, "draft::dspark: max_ctx_tokens must be >= 16");
     SEPPIA_CHECK(shared_.embed.data != nullptr && shared_.embed_norm_dev != nullptr &&
                      shared_.unembed.data != nullptr,
@@ -225,7 +225,10 @@ Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_
 
 Dspark::~Dspark() noexcept {
     if (note_inflight_) cuda::drain_teardown(note_done_);
-    cuda::drain_teardown(last_stream_);
+    if (activity_armed_ && activity_done_) {
+        cuda::drain_teardown(activity_done_);
+        activity_armed_ = false;
+    }
 }
 
 void Dspark::load_weights(const std::filesystem::path& weights_file, Stream stream) {
