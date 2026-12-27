@@ -795,7 +795,6 @@ HttpResponse Admin::handle_lora_load(const HttpRequest& req,
                 .id = adapter_id,
                 .path = std::move(rechecked),
                 .strength = static_cast<float>(strength),
-                .mode = LoraMode::folded,
             });
             return {RouterError::none, {}};
         },

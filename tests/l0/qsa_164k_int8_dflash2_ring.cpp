@@ -1432,6 +1432,173 @@ void write_tiny_164k_qwen4_gguf(const std::filesystem::path& path, const ModelCo
     w.write_to(path);
 }
 
+void write_attention_lora(const std::filesystem::path& path, const ModelConfig& m, uint64_t seed) {
+    test::GgufWriter w;
+    w.header(0, 4);
+    w.kv_str("general.type", "adapter");
+    w.kv_str("adapter.type", "lora");
+    w.kv_str("general.architecture", "qwen4exp");
+    w.kv_f32("adapter.lora.alpha", 4.0f);
+    const auto add = [&](const std::string& key, int rows, int cols) {
+        constexpr uint64_t k_rank = 4;
+        w.add_det_f32_tensor(key + ".weight.lora_a", {static_cast<uint64_t>(cols), k_rank}, seed, 0.1f);
+        w.add_det_f32_tensor(key + ".weight.lora_b", {k_rank, static_cast<uint64_t>(rows)}, seed, 0.1f);
+    };
+    const int gdn_val = m.gdn_v_heads * m.gdn_head_dim;
+    const int q = m.q_heads * m.head_dim;
+    const int kv = m.kv_heads * m.head_dim;
+    add("blk.0.attn_qkv", 2 * m.gdn_k_heads * m.gdn_head_dim + gdn_val, m.hidden);
+    add("blk.0.attn_gate", gdn_val, m.hidden);
+    add("blk.0.ssm_out", m.hidden, gdn_val);
+    add("blk.1.attn_q", 2 * q, m.hidden);
+    add("blk.1.attn_k", kv, m.hidden);
+    add("blk.1.attn_v", kv, m.hidden);
+    add("blk.1.attn_output", m.hidden, q);
+    w.emit_tensors();
+    w.write_to(path);
+}
+
+struct SlotLogits {
+    int slot = 0;
+    std::vector<float> values;
+};
+
+constexpr int k_lora_slots = 4;
+using SlotLoras = std::array<int32_t, k_lora_slots>;
+
+std::vector<SlotLogits> logits_with_loras(const models::RuntimeConfig& cfg,
+                                          std::span<const SlotLoras> rounds) {
+    constexpr int k_slot_pages = 16;
+    constexpr int slot_count = k_lora_slots;
+    q4::Qwen4Runtime rt(cfg, edit::Plan{});
+    rt.init_batch_pool({.max_slots = slot_count,
+                        .reserved_kv_pages = k_pages_164k,
+                        .initial_kv_pages = slot_count * k_slot_pages,
+                        .checkpoint_slots = 1,
+                        .max_spec_verify_rows = 48});
+    std::vector<SlotLogits> out;
+    const auto record = [&](int slot, const float* logits_dev) {
+        out.push_back({slot, std::vector<float>(static_cast<std::size_t>(rt.vocab_size()))});
+        rt.copy_logits_to_host(logits_dev, out.back().values);
+    };
+    std::vector<int32_t> tokens(256);
+    for (int i = 0; i < 256; ++i) tokens[static_cast<std::size_t>(i)] = 1 + i * 29 % 511;
+    for (const SlotLoras& loras : rounds) {
+        std::vector<std::vector<int32_t>> pages(k_lora_slots);
+        std::vector<int> length(k_lora_slots, 0);
+        const auto request = [&](int slot, int count) {
+            const auto i = static_cast<std::size_t>(slot);
+            length[i] += count;
+            return models::PrefillRequest{
+                .tokens = std::span(tokens).subspan(i, static_cast<std::size_t>(count)),
+                .start_pos = length[i] - count,
+                .slot_id = slot,
+                .page_ids = pages[i],
+                .total_seq_tokens = length[i]};
+        };
+        for (int slot = 0; slot < slot_count; ++slot) {
+            const auto i = static_cast<std::size_t>(slot);
+            for (int p = 0; p < k_slot_pages; ++p) pages[i].push_back(slot * k_slot_pages + p);
+            rt.reset_slot(slot);
+            rt.set_slot_lora(slot, cfg.use_dynamic_lora ? loras[i] : k_no_lora);
+            record(slot, rt.prefill(request(slot, 5 + 60 * slot)).last_logits_dev);
+        }
+        std::vector<models::PrefillRequest> packed;
+        for (int slot = 0; slot < slot_count; ++slot) packed.push_back(request(slot, 9 + slot));
+        const uint64_t live_graphs = perf::state().live_graph_instantiations.load();
+        const auto packed_results = rt.prefill_batch(packed);
+        SEPPIA_TEST_CHECK(!cfg.use_cuda_graphs || !cfg.use_dynamic_lora || &loras != rounds.data() ||
+                          perf::state().live_graph_instantiations.load() > live_graphs);
+        for (int slot = 0; slot < slot_count; ++slot) {
+            record(slot, packed_results[static_cast<std::size_t>(slot)].last_logits_dev);
+        }
+        const auto step = [&](int slots_in_step, int rows_per_slot) {
+            std::vector<models::SlotInput> slots;
+            for (int slot = 0; slot < slots_in_step; ++slot) {
+                slots.push_back({.slot_id = slot,
+                                 .token_id = 17 + slot,
+                                 .seq_tokens = length[static_cast<std::size_t>(slot)]++,
+                                 .draft_tokens = rows_per_slot - 1,
+                                 .offset_rows = slot * rows_per_slot});
+            }
+            const int rows = slots_in_step * rows_per_slot;
+            models::SlotSampling greedy{};
+            greedy.params.temperature = 0.0f;
+            greedy.logprobs_top_k = 1;
+            const std::vector<models::SlotSampling> sampling(slots.size(), greedy);
+            const auto result = rt.step_batch(
+                {.bucket_slots = slots_in_step,
+                 .verify_bucket_rows = rows_per_slot > 1 ? rows : 0,
+                 .active_slots = slots_in_step,
+                 .total_rows = rows,
+                 .slots = slots,
+                 .sampling = sampling,
+                 .draft_token_ids = std::span(tokens).first(static_cast<std::size_t>(rows) - slots.size())});
+            for (int row = 0; row < rows; ++row) {
+                record(row / rows_per_slot,
+                       result.logits_dev + static_cast<int64_t>(row) * result.logits_row_stride_elems);
+            }
+        };
+        for (const auto& [slots, rows] :
+             {std::pair{1, 1}, {1, 1}, {slot_count, 1}, {slot_count, 4}, {slot_count, 12}, {slot_count, 12}}) {
+            step(slots, rows);
+        }
+        rt.set_inputs(std::span(tokens).first(4), length[0]);
+        const float* const solo = rt.run_step(4);
+        for (int row = 0; row < 4; ++row) record(0, solo + row * rt.vocab_size());
+    }
+    return out;
+}
+
+void test_qwen4_dynamic_lora_matches_folded(models::RuntimeConfig cfg, const test::TempDir& tmp) {
+    constexpr std::array<SlotLoras, 2> k_mixed = {{{0, k_no_lora, 1, 0}, {1, 0, k_no_lora, 1}}};
+    cfg.max_ctx_tokens = cfg.cap_ctx_tokens = 4096;
+    std::vector<std::pair<std::filesystem::path, float>> adapters;
+    for (const float scale : {1.0f, 0.5f}) {
+        adapters.emplace_back(tmp.child(std::to_string(adapters.size()) + ".gguf"), scale);
+        write_attention_lora(adapters.back().first, cfg.model, 0x4C4F5241ULL + adapters.size());
+    }
+    const auto distance = [](const SlotLogits& a, const SlotLogits& b) {
+        double sum = 0.0;
+        for (std::size_t i = 0; i < a.values.size(); ++i) {
+            sum += (a.values[i] - b.values[i]) * (a.values[i] - b.values[i]);
+        }
+        return std::sqrt(sum);
+    };
+    const auto run = [&](std::vector<std::pair<std::filesystem::path, float>> loras, bool is_dynamic) {
+        cfg.loras = std::move(loras);
+        cfg.use_dynamic_lora = is_dynamic;
+        return logits_with_loras(cfg, k_mixed);
+    };
+    std::vector<SlotLogits> graph_mixed;
+    for (const bool use_graphs : {true, false}) {
+        cfg.use_cuda_graphs = use_graphs;
+        const auto base = run({}, false);
+        const std::array folded = {run({adapters[0]}, false), run({adapters[1]}, false)};
+        const auto requantized = run({{adapters[0].first, 1e-6f}}, false);
+        const auto mixed = run(adapters, true);
+        const auto zero = run({{adapters[0].first, 0.0f}, {adapters[1].first, 0.0f}}, true);
+        for (std::size_t i = 0; i < base.size(); ++i) {
+            const auto& loras = k_mixed[i / (base.size() / k_mixed.size())];
+            const int32_t lora = loras[static_cast<std::size_t>(mixed[i].slot)];
+            SEPPIA_TEST_CHECK(zero[i].values == base[i].values);
+            if (lora == k_no_lora) {
+                SEPPIA_TEST_CHECK(mixed[i].values == base[i].values);
+            } else {
+                const double requantization_error = distance(requantized[i], base[i]);
+                const auto& own = folded[static_cast<std::size_t>(lora)][i];
+                const auto& other = folded[static_cast<std::size_t>(1 - lora)][i];
+                SEPPIA_TEST_CHECK(distance(mixed[i], own) < 4.0 * requantization_error);
+                SEPPIA_TEST_CHECK(distance(mixed[i], base[i]) > 4.0 * requantization_error);
+                SEPPIA_TEST_CHECK(distance(mixed[i], own) < distance(mixed[i], other));
+            }
+            SEPPIA_TEST_CHECK(use_graphs || distance(mixed[i], graph_mixed[i]) <
+                                                4.0 * distance(requantized[i], base[i]));
+        }
+        graph_mixed = mixed;
+    }
+}
+
 void test_qwen4_164k_int8_runtime_scratch_and_step(const GpuContext& gpu) {
     const ModelConfig m = make_tiny_164k_qwen4_cfg();
     const test::TempDir tmp("seppia_qsa_164k_issue534",
@@ -1527,6 +1694,7 @@ void test_qwen4_164k_int8_runtime_scratch_and_step(const GpuContext& gpu) {
     SEPPIA_TEST_CHECK(b1.sampled_tokens[0] >= 0 && b1.sampled_tokens[0] < m.vocab_size);
     cuda::sync_download(rt.stream());
 
+    test_qwen4_dynamic_lora_matches_folded(cfg, tmp);
     std::printf("  qwen4_164k_int8_runtime_scratch_and_step: PASS\n");
 }
 

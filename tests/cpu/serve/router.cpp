@@ -786,7 +786,7 @@ void test_f4d_router_c02_c05_invariants() {
         serve::RouterResult reload_res{};
         std::thread reloader([&] {
             reload_res = router.reload_with_loras(
-                "lease-m", {LoraAdapterSpec{"a1", "a1.safetensors", 1.0f, LoraMode::folded}});
+                "lease-m", {LoraAdapterSpec{"a1", "a1.safetensors", 1.0f}});
         });
         release_stats_p.set_value();
         reader.join();
@@ -824,7 +824,7 @@ void test_f4d_router_c02_c05_invariants() {
         serve::RouterResult reload_res{};
         std::thread reloader([&] {
             reload_res = router->reload_with_loras(
-                "close-uaf", {LoraAdapterSpec{"l1", "l1.safetensors", 1.0f, LoraMode::folded}});
+                "close-uaf", {LoraAdapterSpec{"l1", "l1.safetensors", 1.0f}});
         });
         SEPPIA_TEST_CHECK(in_factory_f.wait_for(std::chrono::seconds(5)) ==
                           std::future_status::ready);
@@ -1050,6 +1050,63 @@ void test_f4d_router_c02_c05_invariants() {
     }
 }
 
+void test_dynamic_lora_names() {
+    const auto fmt = test::make_qwen4_chat_format();
+    const auto open = [&](std::vector<serve::ModelSpec> specs) {
+        return std::make_unique<serve::ModelRouter>(
+            std::move(specs), serve::RouterOptions{},
+            [&](const serve::ModelSpec& spec) { return make_fake_loaded(spec, fmt); });
+    };
+    serve::ModelSpec base = make_spec("base");
+    base.engine_options.loras = {{"poet", "/tmp/p.gguf"}, {"coder", "/tmp/c.gguf"}};
+    SEPPIA_TEST_CHECK(!open({base})->serves("poet") && open({base})->has_single_name());
+
+    base.engine_options.lora_mode = LoraMode::dynamic;
+    const auto router = open({base, make_spec("other")});
+    for (const auto& [name, lora] : {std::pair{"coder", 1}, std::pair{"base", -1}, std::pair{"poet", 0}}) {
+        const auto acquired = router->acquire(name);
+        SEPPIA_TEST_CHECK(acquired.status.ok());
+        SEPPIA_TEST_EQ(acquired.lease->model_id, std::string("base"));
+        SEPPIA_TEST_EQ(acquired.lease.lora_of(name).value(), lora);
+        SEPPIA_TEST_CHECK(!acquired.lease.lora_of("poet2").has_value());
+        SEPPIA_TEST_EQ(router->find(name).value().id, std::string("base"));
+    }
+    SEPPIA_TEST_CHECK(router->acquire("poet2").status.error == serve::RouterError::unknown_model);
+    SEPPIA_TEST_CHECK(!router->has_model("poet") && !open({base})->has_single_name());
+
+    SEPPIA_TEST_CHECK(router->reload_with_loras("base", {{"coder", "/tmp/c.gguf"}}).ok());
+    SEPPIA_TEST_CHECK(!router->serves("poet"));
+    SEPPIA_TEST_EQ(router->acquire("coder").lease.lora_of("coder").value(), 0);
+    for (const char* taken : {"base", "other"}) {
+        SEPPIA_TEST_CHECK(!router->reload_with_loras("base", {{taken, "/tmp/c.gguf"}}).ok());
+    }
+
+    SEPPIA_TEST_THROWS((void)open({base, make_spec("poet")}), std::invalid_argument);
+
+    serve::ModelSpec second = base;
+    second.id = "second";
+    second.engine_options.loras.clear();
+    std::promise<void> loading, release;
+    std::atomic<int> loads{0};
+    serve::ModelRouter racing({base, second}, serve::RouterOptions{}, [&](const serve::ModelSpec& spec) {
+        if (loads.fetch_add(1) == 1) {
+            loading.set_value();
+            release.get_future().wait();
+        }
+        return make_fake_loaded(spec, fmt);
+    });
+    SEPPIA_TEST_CHECK(racing.load("base").ok());
+    std::thread first([&] {
+        SEPPIA_TEST_CHECK(racing.reload_with_loras("base", {{"novel", "/tmp/n.gguf"}}).ok());
+    });
+    loading.get_future().wait();
+    SEPPIA_TEST_CHECK(!racing.reload_with_loras("second", {{"novel", "/tmp/n.gguf"}}).ok());
+    release.set_value();
+    first.join();
+    SEPPIA_TEST_CHECK(!racing.reload_with_loras("second", {{"novel", "/tmp/n.gguf"}}).ok());
+    SEPPIA_TEST_CHECK(racing.reload_with_loras("second", {{"other", "/tmp/n.gguf"}}).ok());
+}
+
 }  // namespace
 
 int main() {
@@ -1063,5 +1120,6 @@ int main() {
         test_router_concurrent_sleep_lora_reload_and_error_epoch();
         test_wave_r4_reload_sleep_close_races_park_budget_and_max_batch_clamp();
         test_f4d_router_c02_c05_invariants();
+        test_dynamic_lora_names();
     });
 }

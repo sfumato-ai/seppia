@@ -323,7 +323,6 @@ struct PlanRequest {
     std::vector<int> peer_gpu_ids;
     std::vector<std::pair<int, std::size_t>> reclaim_bytes;
     SpillMode spill_mode = SpillMode::auto_pick;
-    bool has_dynamic_moe_lora = false;
     bool lm_head_q6 = false;
     bool is_vision_explicit = false;
     std::optional<PoolLimits> pool_limits;

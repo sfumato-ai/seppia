@@ -80,6 +80,8 @@ struct ChatRequest {
     std::string echo_prefix;
     std::string suffix;
     bool cache_prompt = true;
+    std::string model;
+    int32_t lora = k_no_lora;
 };
 
 class ImageCache;

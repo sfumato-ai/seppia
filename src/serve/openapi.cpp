@@ -209,6 +209,7 @@ void add_core_schemas(Json& schemas) {
                                               {"top_k", nullable("integer")}});
     schemas["ModelCard"] =
         obj_schema({{"id", prim("string")},
+                    {"parent", prim("string")},
                     {"object", str_const("model")},
                     {"created", prim("integer")},
                     {"owned_by", prim("string")},
@@ -666,10 +667,10 @@ Json build_openapi_path_item(const RouteSpec& route, const Json& pub_auth, const
                                    "AdminModelOpRequest", false, "AdminModelOpResponse");
         case RouteId::admin_lora_load:
             return make_admin_post("adminLoraLoad",
-                                   "Load and fold a LoRA adapter from --lora-dir",
+                                   "Load a LoRA adapter from --lora-dir",
                                    "AdminLoraLoadRequest", true, "AdminLoraOpResponse");
         case RouteId::admin_lora_unload:
-            return make_admin_post("adminLoraUnload", "Unload a folded LoRA adapter",
+            return make_admin_post("adminLoraUnload", "Unload a LoRA adapter",
                                    "AdminLoraUnloadRequest", true, "AdminLoraOpResponse");
         case RouteId::admin_limits:
             return {{"get", make_authed_get_op("getAdminLimits",

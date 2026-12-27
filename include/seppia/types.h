@@ -16,6 +16,8 @@ struct CUstream_st;
 
 namespace seppia {
 
+inline constexpr int32_t k_no_lora = -1;
+
 inline constexpr std::string_view k_version = "0.8.6";
 
 using Stream = CUstream_st*;

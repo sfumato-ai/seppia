@@ -34,6 +34,7 @@ engine::LoopConfig make_loop_cfg(const ContractConfig& cfg) {
     lc.prefill_chunk_tokens =
         cfg.initial_stats.prefill_chunk_tokens > 0 ? cfg.initial_stats.prefill_chunk_tokens : 2048;
     lc.idle_vmm_reclaim_ms = 0;
+    lc.lora_keys = {1, 2, 3, 4};
     return lc;
 }
 
@@ -262,7 +263,8 @@ GenerateStats ContractEngine::generate(
         calls_.push_back(Call{std::vector<int32_t>(prompt.ids.begin(), prompt.ids.end()), max_new_tokens,
                               sampling, static_cast<int>(prompt.images.size()), img_tokens,
                               prompt.checkpoint_splits, prompt.checkpoint_split_count, prompt.tenant_ns,
-                              prompt.cache_parkable, 0, FinishReason::stop, false, false, prompt.cache_prompt});
+                              prompt.cache_parkable, 0, FinishReason::stop, false, false, prompt.cache_prompt,
+                              prompt.lora.value_or(k_no_lora)});
     }
     std::vector<int32_t> scripted =
         !sampling.forced.empty() ? std::vector<int32_t>(sampling.forced.begin(), sampling.forced.end())

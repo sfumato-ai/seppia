@@ -2282,7 +2282,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
         [&](std::string_view name) { return has_hf_linear(bundle, name); });
 
     std::unique_ptr<lora::Stack> lora_stack;
-    if (!cfg.loras.empty()) {
+    if (!cfg.loras.empty() && !cfg.use_dynamic_lora) {
         lora_stack = std::make_unique<lora::Stack>(
             open_adapters(bundle, model, cfg.loras, cfg.policy.is_embed_host));
         ld.set_lora(lora_stack.get());
@@ -2673,6 +2673,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
     }
     ld.release_scratch();
     build_caches(*w, cfg, model, stream);
+    if (cfg.use_dynamic_lora) w->loras = load_loras(*w, cfg, model, bundle, stream);
     w->heap.trim();
 
     if (model.ple_layer_idx >= 0) {
@@ -2821,7 +2822,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     h = math::fnv1a64(path_s, h);
     h = math::hash_combine(h, qcache::fingerprint(cfg.model_path, cfg.extra_weights));
     h = hash_extra_files(h, cfg.extra_weights, loaded.pack_ids);
-    h = lora::hash_files(h, cfg.loras);
+    if (!cfg.use_dynamic_lora) h = lora::hash_files(h, cfg.loras);
     h = math::hash_combine(h, static_cast<uint64_t>(w->resolved_policy.dense_fp8_repack ? 1 : 0));
     if (loaded.has_exl3) {
         h = math::hash_combine(h, static_cast<uint64_t>(cfg.profile.precision.exl3_dense));

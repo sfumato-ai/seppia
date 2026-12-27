@@ -348,8 +348,8 @@ bool resolve_target_model(const ModelRouter& router, const Json& body, bool allo
         err_out = "'model' is required when serving multiple models";
         return false;
     }
-    if (!router.has_model(target_out)) {
-        if (allow_fallback_single && router.catalog_size() == 1) {
+    if (!router.serves(target_out)) {
+        if (allow_fallback_single && router.has_single_name()) {
             target_out = router.default_model_id();
         } else {
             status_out = 404;
@@ -674,6 +674,7 @@ void ChatDispatcher::record_completed(const Job& job, std::string_view model_id,
         metrics_.observe_tpot(stats.decode_s / static_cast<double>(output_tokens - 1));
     }
     const int in_tok = static_cast<int>(job.prompt_ids.size());
+    metrics_.register_model(job.model_id);
     metrics_.record_tokens(model_id, in_tok, stats.reused_tokens, output_tokens, stats.reuse,
                            stats.reuse_location);
     metrics_.record_request(model_id, protocol, stats.finish);
@@ -804,16 +805,26 @@ Json ChatDispatcher::model_card(const ModelSnapshot& snap) const {
     };
 }
 
+Json ChatDispatcher::lora_card(const ModelSnapshot& base, std::string_view lora) const {
+    Json card = model_card(base);
+    card["id"] = lora;
+    card["parent"] = base.id;
+    return card;
+}
+
 Json ChatDispatcher::models_list_json() const {
     Json arr = Json::array();
-    for (const ModelSnapshot& snap : router_.list()) arr.push_back(model_card(snap));
+    for (const ModelSnapshot& snap : router_.list()) {
+        arr.push_back(model_card(snap));
+        for (const std::string& lora : snap.loras) arr.push_back(lora_card(snap, lora));
+    }
     return Json{{"object", "list"}, {"data", std::move(arr)}};
 }
 
 std::optional<Json> ChatDispatcher::model_card_by_id(std::string_view id) const {
     const auto snap = router_.find(id);
     if (!snap.has_value()) return std::nullopt;
-    return model_card(*snap);
+    return snap->id == id ? model_card(*snap) : lora_card(*snap, id);
 }
 
 Json ChatDispatcher::health_json(bool is_ready, bool is_draining) const {
@@ -1197,6 +1208,14 @@ void ChatDispatcher::execute_protocol(
             return;
         }
         if (check_cancelled()) return;
+        const std::optional<int32_t> lora = lease.lora_of(target_model);
+        if (!lora.has_value()) {
+            reject(handle, protocol, 404, RejectReason::unknown_model,
+                   "model not found: " + target_model, std::move(base_headers), "model");
+            return;
+        }
+        parsed.model = target_model;
+        parsed.lora = *lora;
         if (count_tokens_only) {
             handle.send(make_json_response(
                 200, Json{{"input_tokens", static_cast<int>(parsed.prompt_ids.size())}},
@@ -1228,7 +1247,7 @@ void ChatDispatcher::execute_protocol(
         if (check_cancelled()) return;
 
         const std::string prefix_hash = compute_prefix_hash_hex(
-            lease->model_id, tenant.ns, parsed.prompt_ids, lease->model_hash, lease->edit_hash);
+            parsed.model, tenant.ns, parsed.prompt_ids, lease->model_hash, lease->edit_hash);
         base_headers.emplace_back("X-Seppia-Prefix-Hash", prefix_hash);
         launch_session(std::move(lease), std::move(parsed), protocol, handle, std::move(req_id),
                        trace, prefix_hash, tenant, std::move(base_headers), std::move(active_pin));
@@ -1298,7 +1317,7 @@ struct ChatDispatcher::JobSession {
         : mode(m),
           keepalive(std::move(ka)),
           svc(s),
-          model_id(keepalive && keepalive->lease ? keepalive->lease->model_id : std::string{}),
+          model_id(j->model_id),
           protocol(p),
           job(std::move(j)),
           parser(std::move(tp)),
@@ -1730,8 +1749,9 @@ void ChatDispatcher::launch_session(
         .prefix_hash_hex = std::move(prefix_hash),
         .trace_id = trace_id_hex(trace),
         .span_id = span_id_hex(trace),
-        .model_id = lease->model_id,
+        .model_id = std::move(request.model),
         .cache_prompt = caches_.allow_prompt_cache(request.cache_prompt),
+        .lora = request.lora,
     };
     auto job = std::make_shared<Job>(std::move(spec));
 
@@ -1760,7 +1780,7 @@ void ChatDispatcher::launch_session(
         SinkScope sscope{session->sink};
         session->writer = make_sse_writer(
             protocol, session->sink, session->job->id, static_cast<int64_t>(std::time(nullptr)),
-            keepalive->lease->model_id, static_cast<int>(session->job->prompt_ids.size()),
+            session->model_id, static_cast<int>(session->job->prompt_ids.size()),
             request.include_usage,
             session->want_logprobs ? &keepalive->lease->fmt.tokenizer() : nullptr,
             session->echo_prefix, session->suffix);
@@ -1790,8 +1810,8 @@ void ChatDispatcher::launch_session(
         return;
     }
     const SchedulerStats qst = scheduler->stats();
-    metrics_.set_running(session->model_id, qst.running);
-    metrics_.set_waiting(session->model_id, qst.waiting);
+    metrics_.set_running(keepalive->lease->model_id, qst.running);
+    metrics_.set_waiting(keepalive->lease->model_id, qst.waiting);
 
     try {
         if (mode == JobSession::DeliveryMode::sse) {

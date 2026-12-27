@@ -71,6 +71,7 @@ int warmup(int argc, char** argv) {
     Options opt;
     try {
         opt = build_engine_options(ap, f.engine, true);
+        use_offline_lora(opt);
         check_flags(ap, f, opt);
     } catch (const std::invalid_argument& e) {
         std::fprintf(stderr, "%sseppia warmup: error: %s\n", ap.usage().c_str(), e.what());
@@ -113,6 +114,8 @@ int warmup(int argc, char** argv) {
         std::printf("warmup: parked %s (%.1f MiB)\n",
                     kv_file ? kv_file->string().c_str() : opt.tier.disk_dir->string().c_str(),
                     static_cast<double>(kv_bytes) / (1024.0 * 1024.0));
+        std::printf("warmup: the prefix belongs to requests for \"%s\"\n",
+                    served_model_name(opt, *engine).c_str());
         std::printf("serve with the same engine flags so the fingerprint matches:\n  %s\n",
                     serve_command(argc, argv, *opt.tier.disk_dir, has_disk_flag).c_str());
         return 0;

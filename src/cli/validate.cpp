@@ -658,7 +658,7 @@ int run_gen_prompts(const Options& opt, const std::filesystem::path& prompts_pat
     }
 
     nlohmann::ordered_json doc;
-    doc["model_id"] = std::string(engine->model_id());
+    doc["model_id"] = served_model_name(opt, *engine);
     doc["gpu_name"] = live.gpu_name;
     doc["max_ctx_tokens"] = engine->max_ctx_tokens();
     doc["items"] = std::move(items);
@@ -730,6 +730,7 @@ int validate(int argc, char** argv) {
 
     try {
         Options base = build_engine_options(ap, f.engine);
+        use_offline_lora(base);
         if (base.model_path.empty()) {
             std::cerr << ap.usage() << "seppia validate: error: MODEL path is required\n";
             return 2;

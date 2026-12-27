@@ -25,7 +25,7 @@ class File;
 
 namespace seppia::lora {
 
-enum class Apply : uint8_t { fold };
+enum class Apply : uint8_t { fold, dynamic };
 
 enum class AdapterKind : uint8_t { lora, kron, loha, diff };
 
@@ -48,6 +48,7 @@ struct Alias {
     std::string target_key;
     int row_offset = 0;
     bool swap_up_halves = false;
+    int rows = 0;
 };
 
 struct KeyOps {
@@ -290,6 +291,14 @@ std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_v
 std::vector<Factors> read_factors_host(const Stack& stack, Apply apply, std::string_view key,
                                        std::byte* host_dst, std::uintptr_t va_base);
 HostFactors read_host(const Stack& stack, Apply apply, std::string_view key);
+
+struct HostLowRank {
+    std::vector<float> down;
+    std::vector<float> up;
+    int rank = 0;
+};
+
+HostLowRank read_low_rank(const Stack& stack, std::size_t file_idx, std::string_view key, int rows);
 std::size_t moe_factor_bytes(const Stack& stack, Apply apply, std::string_view key);
 std::vector<MoeFactors> read_moe_factors_host(const Stack& stack, Apply apply, std::string_view key,
                                               std::byte* host_dst, std::uintptr_t va_base);

@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/dma_batch.h"
+#include "core/checkpoint.h"
 #include "core/heap.h"
 #include "core/l2_window.h"
 #include "core/memory.h"
@@ -27,12 +28,14 @@
 #include "models/qwen4/arch.h"
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/kernels/ple_tree.h"
+#include "models/qwen4/lora.h"
 #include "models/qwen4/ple.h"
 #include "models/common/vision/vit_merger.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
 #include "nn/linear.h"
+#include "nn/low_rank.h"
 #include "seppia/draft.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
@@ -83,6 +86,7 @@ struct StepInDev {
     int32_t dev_draft_stride = 0;
     int8_t draft_src_idx[k_max_active_slots]{};
     int64_t slot_rope_deltas[k_max_active_slots]{};
+    float lora_scales[k_max_dynamic_loras][k_max_step_rows]{};
 };
 static_assert(std::is_trivially_copyable_v<StepInDev>);
 static_assert(!std::is_polymorphic_v<StepInDev>);
@@ -329,6 +333,18 @@ struct MoeWeights {
     weights::Dense shared_gate_inp{};
 };
 
+struct LoraSet {
+    struct Layer {
+        std::vector<nn::LowRank> in;
+        std::vector<nn::LowRank> out;
+    };
+
+    cuda::Heap heap;
+    std::vector<Layer> layers;
+    std::size_t count = 0;
+    const float* unit_scales = nullptr;
+};
+
 struct LayerWeights {
     int idx = 0;
     bool full_attn = false;
@@ -366,6 +382,7 @@ struct Weights {
 
     weights::Policy resolved_policy{};
     uint64_t hash = 0;
+    LoraSet loras;
     bool exl3_lru_disabled = false;
     bool exl3_mtp_disabled = false;
 };
@@ -599,6 +616,7 @@ struct State {
 
     int cur_pos = 0;
     std::array<int64_t, k_max_total_slots> rope_pos_delta{};
+    std::vector<int32_t> slot_loras = std::vector<int32_t>(k_max_total_slots, k_no_lora);
     std::array<int32_t, k_max_step_rows> last_set_tokens{};
     int32_t solo_linear_token = 0;
     int32_t solo_linear_accepted = 0;
@@ -628,6 +646,8 @@ inline void record_host_slot_page(State& st, int slot_id, int logical_page, int 
     pages[static_cast<std::size_t>(logical_page)] = page_id;
 }
 
+LoraSet load_loras(const Weights& w, const RuntimeConfig& cfg, const ModelConfig& model,
+                   const checkpoint::Bundle& bundle, Stream stream);
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                       Stream stream);
 
@@ -696,6 +716,7 @@ class Qwen4Runtime final : public ModelRuntime {
     void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) override;
     void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                             std::span<const int32_t> history_tokens) override;
+    void set_slot_lora(int32_t slot_id, int32_t lora) override;
     void copy_slot(SlotRef dst, SlotRef src) override;
     void copy_kv_pages(std::span<const int32_t> dst_pages,
                        std::span<const int32_t> src_pages) override;
@@ -787,6 +808,9 @@ class Qwen4Runtime final : public ModelRuntime {
 
     nn::Linear make_linear(const weights::Dense& w, int chunk_rows = 0,
                            bool allow_native_wide = true) const noexcept;
+    void add_lora(nn::Ctx& c, const LayerWeights& lw, std::vector<nn::LowRank> LoraSet::Layer::* part,
+                  nn::Tensor<const __nv_bfloat16> x, nn::Tensor<__nv_bfloat16> y,
+                  std::span<const nn::LowRankRows> lora_rows) const;
     nn::LmHead make_lm_head() const noexcept;
     int prefill_chunk_cap() const noexcept;
     void run_linear_bf16_prepared(nn::Ctx& c, const weights::Dense& w,
@@ -891,7 +915,8 @@ class Qwen4Runtime final : public ModelRuntime {
         bool x_q8_ready, bool is_prefill, const DeferredStash* deferred, int slot_id = 0,
         std::span<const PrefillSlotSlice> prefill_slices = {},
         const BatchStepSlots* batch_slots = nullptr,
-        const kernels_q4::HcWriteSpec* hc_write = nullptr) const;
+        const kernels_q4::HcWriteSpec* hc_write = nullptr,
+        std::span<const nn::LowRankRows> lora_rows = {}) const;
     nn::Tensor<__nv_bfloat16> run_qsa_layer(
         nn::Ctx& c, const LayerWeights& lw, int full_idx, nn::Tensor<const __nv_bfloat16> x,
         bool x_q8_ready, int pos0, const int64_t* pos_dev, const int32_t* mrope_thw,
@@ -899,7 +924,8 @@ class Qwen4Runtime final : public ModelRuntime {
         const int32_t* block_table = nullptr,
         std::span<const PrefillSlotSlice> prefill_slices = {},
         const BatchStepSlots* batch_slots = nullptr,
-        const kernels_q4::HcWriteSpec* hc_write = nullptr) const;
+        const kernels_q4::HcWriteSpec* hc_write = nullptr,
+        std::span<const nn::LowRankRows> lora_rows = {}) const;
     void run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                              bool x_q8_ready, nn::Tensor<__nv_bfloat16> hc_state,
                              const float* inject_w, const float* next_norm_w,
@@ -918,12 +944,14 @@ class Qwen4Runtime final : public ModelRuntime {
                    std::span<const PrefillSlotSlice> prefill_slices = {},
                    const BatchStepSlots* batch_slots = nullptr,
                    HcPrefillCache* hc_cache = nullptr,
-                   const HcWeights* next_hc = nullptr) const;
+                   const HcWeights* next_hc = nullptr,
+                   std::span<const nn::LowRankRows> lora_rows = {}) const;
 
     void forward_step(nn::Ctx& c, const StepGraphKey& key,
                       const BatchRequest* batch_req = nullptr) const;
-    model::GraphCaptureResult run_step_graph(const StepGraphKey& key, bool allow_graph,
-                                             const BatchRequest* batch_req = nullptr);
+    model::GraphCaptureResult run_step_graph(StepGraphKey key, bool allow_graph,
+                                             const BatchRequest* batch_req = nullptr,
+                                             int solo_slot = 0);
     void flush_pending_gdn_if_needed(Stream stream = nullptr);
     void commit_solo_non_gdn_deferred(int keep_tokens, int round_pos, bool compact_tree,
                                       bool need_dflash_taps, Stream s);

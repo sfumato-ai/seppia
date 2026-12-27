@@ -242,6 +242,7 @@ int ppl(int argc, char** argv) {
 
     try {
         Options opt = build_engine_options(ap, args.engine);
+        use_offline_lora(opt);
         try {
             check_flags(args, opt, args.engine.gpu_plan);
         } catch (const std::invalid_argument& e) {

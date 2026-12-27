@@ -736,6 +736,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/nn/embedding.cpp
     src/nn/head.cpp
     src/nn/linear.cpp
+    src/nn/low_rank.cpp
     src/nn/mla.cpp
     src/nn/mlp.cpp
     src/nn/moe.cpp
@@ -874,6 +875,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/qwen4/kernels/ops.cu
     src/models/qwen4/kernels/slots.cu
     src/models/qwen4/load.cpp
+    src/models/qwen4/lora.cpp
     src/models/qwen4/mtp/forward.cpp
     src/models/qwen4/mtp/load.cpp
     src/models/qwen4/mtp/slots.cpp

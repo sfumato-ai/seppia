@@ -41,6 +41,7 @@ struct FootprintProbeInput {
     std::optional<std::filesystem::path> drafter_path;
     std::vector<std::filesystem::path> extra_weights;
     std::vector<std::pair<std::filesystem::path, float>> loras;
+    bool use_dynamic_lora = false;
     ModelConfig config{};
     gpu::Profile profile{};
     bool has_drafter = false;
@@ -68,6 +69,7 @@ struct FamilyCaps {
     bool supports_native_hybrid = false;
     bool supports_peer_vram_experts = false;
     bool supports_ablation = false;
+    bool supports_dynamic_lora = false;
     bool supports_vision_resident = false;
     bool supports_tier_parking = true;
     bool supports_per_layer_policy = false;

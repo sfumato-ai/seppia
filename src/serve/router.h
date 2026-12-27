@@ -137,6 +137,7 @@ class ModelPin {
     ModelHandle* get() const noexcept { return handle_.get(); }
     ModelHandle& operator*() const noexcept { return *handle_; }
     ModelHandle* operator->() const noexcept { return handle_.get(); }
+    std::optional<int32_t> lora_of(std::string_view served_name) const;
 
     void release() noexcept;
 
@@ -180,6 +181,7 @@ struct AcquireResult {
 
 struct ModelSnapshot {
     std::string id;
+    std::vector<std::string> loras;
     ModelState state = ModelState::unloaded;
     std::vector<int> device_indices;
     int max_model_len = 0;
@@ -213,6 +215,8 @@ class ModelRouter {
     SlotPin pin_slot(std::string_view id, bool ready_only = true) const noexcept;
     bool is_ready(std::string_view id) const noexcept;
     bool has_model(std::string_view id) const noexcept;
+    bool serves(std::string_view name) const;
+    bool has_single_name() const;
     std::size_t catalog_size() const noexcept;
     std::string default_model_id() const;
     std::vector<ModelSnapshot> list() const;
@@ -292,6 +296,7 @@ class ModelRouter {
     std::shared_ptr<ModelHandle> build_handle(const ModelSpec& spec, int64_t created,
                                               std::unique_ptr<Engine> engine,
                                               text::ChatFormat fmt) const;
+    std::shared_ptr<ModelSlot> find_served_locked(std::string_view name) const;
     bool has_conflicting_pending_swap_locked(const ModelSlot& slot) const;
     int active_resident_count_locked() const noexcept;
     bool cards_busy_locked(const std::vector<int>& devices, std::string_view self_id) const;
@@ -319,6 +324,7 @@ class ModelRouter {
     ModelLoaderFn factory_;
     bool supports_vmm_park_ = false;
     mutable std::mutex router_mu_;
+    std::mutex lora_names_mu_;
     std::shared_ptr<std::condition_variable> router_cv_;
     std::condition_variable ops_cv_;
     std::vector<std::shared_ptr<ModelSlot>> catalog_;

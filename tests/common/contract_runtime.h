@@ -143,6 +143,7 @@ class ContractEngine final : public Engine {
         int checkpoint_split_count = 0; uint64_t tenant_ns = 0; bool cache_parkable = true;
         int yielded_tokens = 0; FinishReason finish = FinishReason::stop;
         bool cancelled = false, done = false, cache_prompt = true;
+        int32_t lora = k_no_lora;
     };
 
     explicit ContractEngine(ContractConfig config = {}, tier::Store* store = nullptr,
