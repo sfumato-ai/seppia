@@ -556,7 +556,7 @@ HttpResponse Admin::handle(const HttpRequest& req,
                 return req.method == "PATCH" ? handle_patch_limits(req, std::move(hdrs))
                                              : handle_get_limits(std::move(hdrs));
             case RouteId::admin_drain:
-                return handle_drain(req, std::move(hdrs));
+                return handle_drain(req, std::move(hdrs), cancel);
             case RouteId::admin_resume:
                 return handle_resume(std::move(hdrs));
             case RouteId::admin_cache_flush:
@@ -611,7 +611,8 @@ HttpResponse Admin::handle(const HttpRequest& req,
 }
 
 HttpResponse Admin::handle_drain(const HttpRequest& req,
-                                 std::vector<std::pair<std::string, std::string>> hdrs) {
+                                 std::vector<std::pair<std::string, std::string>> hdrs,
+                                 CancelToken cancel) {
     Json body;
     std::string unused_model;
     std::optional<double> opt_timeout;
@@ -627,7 +628,7 @@ HttpResponse Admin::handle_drain(const HttpRequest& req,
     const double timeout_s = opt_timeout.value_or(30.0);
     const uint64_t epoch = deps_.enter_drain ? deps_.enter_drain() : 0;
     bool timed_out = false;
-    if (wait && deps_.wait_drain) timed_out = deps_.wait_drain(epoch, timeout_s);
+    if (wait && deps_.wait_drain) timed_out = deps_.wait_drain(epoch, timeout_s, cancel);
     const ServerPhase cur = deps_.get_phase ? deps_.get_phase() : ServerPhase::draining;
     const int inflight = deps_.in_flight_count ? deps_.in_flight_count() : 0;
     return make_json_response(

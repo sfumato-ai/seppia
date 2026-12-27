@@ -385,7 +385,7 @@ Caches::Caches(Zdr zdr, ImageCacheConfig image_cfg, ModelRouter* router,
                StatsHistory* history) noexcept
     : zdr_(zdr),
       image_cache_(ImageCacheConfig{
-          .enabled = image_cfg.enabled && !zdr.enabled,
+          .enabled = image_cfg.enabled && !zdr.active(),
           .max_entries = image_cfg.max_entries,
           .max_bytes = image_cfg.max_bytes,
       }),

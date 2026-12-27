@@ -128,6 +128,9 @@ class ChatDispatcher {
                 std::vector<std::pair<std::string, std::string>> headers,
                 const std::optional<std::string>& param = std::nullopt,
                 std::string_view retry_after = {});
+    void send_cancelled_if_open(const AsyncResponseHandle& handle, ApiProtocol protocol,
+                                CancelReason reason,
+                                std::vector<std::pair<std::string, std::string>> headers);
     void send_caught_request_error(ApiProtocol protocol, const AsyncResponseHandle& handle,
                                    std::vector<std::pair<std::string, std::string>> base_headers,
                                    std::optional<std::string> grammar_param = std::nullopt);

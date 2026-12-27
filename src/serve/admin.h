@@ -99,7 +99,7 @@ struct AdminDeps {
     std::function<ServerPhase()> get_phase;
     std::function<uint64_t()> enter_drain;
     std::function<bool()> resume_from_drain;
-    std::function<bool(uint64_t epoch, double timeout_s)> wait_drain;
+    std::function<bool(uint64_t epoch, double timeout_s, CancelToken cancel)> wait_drain;
     std::function<int()> in_flight_count;
     std::function<void(int)> set_max_connections;
     std::function<RouterResult(std::string_view model, tier::TierMask mask, CancelToken cancel,
@@ -128,7 +128,8 @@ class Admin {
 
   private:
     HttpResponse handle_drain(const HttpRequest& req,
-                              std::vector<std::pair<std::string, std::string>> hdrs);
+                              std::vector<std::pair<std::string, std::string>> hdrs,
+                              CancelToken cancel);
     HttpResponse handle_resume(std::vector<std::pair<std::string, std::string>> hdrs);
     HttpResponse handle_cache_flush(const HttpRequest& req,
                                     std::vector<std::pair<std::string, std::string>> hdrs,

@@ -989,6 +989,287 @@ void test_seven_step_sigterm_unwind_under_load(const text::ChatFormat& fmt, Matr
                            "state_conservation", 7);
 }
 
+void test_butcher_stop_accept_vs_stop_reactors_race(MatrixLedger& ledger) {
+    for (int iter = 0; iter < 8; ++iter) {
+        std::atomic<bool> in_fast{false};
+        serve::AsyncServerOptions opts;
+        opts.reactor_shards = 1;
+        opts.parse_threads = 1;
+        serve::AsyncServer srv(
+            opts, [](const serve::HttpRequest&) { return true; },
+            [&](const serve::HttpRequest&) {
+                in_fast.store(true, std::memory_order_release);
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                return serve::HttpResponse{};
+            },
+            [](serve::HttpRequest, serve::AsyncResponseHandle h) {
+                h.send(serve::HttpResponse{});
+            });
+        SEPPIA_TEST_CHECK(srv.bind("127.0.0.1", 0));
+        srv.start();
+
+        std::thread client([&] {
+            httplib::Client cli("127.0.0.1", srv.port());
+            cli.set_connection_timeout(2, 0);
+            cli.set_read_timeout(2, 0);
+            (void)cli.Get("/pin");
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!in_fast.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        std::thread t1([&] { srv.stop_reactors(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        std::thread t2([&] { srv.stop_accept(); });
+        t1.join();
+        t2.join();
+        client.join();
+    }
+    ledger.record_positive("M3", "async_server", "stop_accept_vs_stop_reactors_race",
+                           "state_conservation", 8);
+}
+
+void test_butcher_admin_cancel_queued_swap_returns_503(const text::ChatFormat& fmt,
+                                                       MatrixLedger& ledger) {
+    std::mutex load_mu;
+    std::condition_variable load_cv;
+    bool m2_started = false;
+    bool release_m2 = false;
+
+    serve::ModelSpec m1{.id = "qcancel-m1", .max_model_len = 4096};
+    serve::ModelSpec m2{.id = "qcancel-m2", .max_model_len = 4096};
+    serve::RouterOptions ropts;
+    ropts.max_loaded_models = 1;
+    ropts.queue_timeout_s = 10.0;
+    serve::ModelRouter router({m1, m2}, ropts, [&](const serve::ModelSpec& sp) -> serve::LoadedModel {
+        if (sp.id == m2.id) {
+            {
+                std::lock_guard lk(load_mu);
+                m2_started = true;
+            }
+            load_cv.notify_all();
+            std::unique_lock lk(load_mu);
+            load_cv.wait_for(lk, std::chrono::seconds(5), [&] { return release_m2; });
+        }
+        return serve::LoadedModel{std::make_unique<FakeEngine>(make_reply_cfg(sp.id, fmt, "ok")),
+                                  fmt};
+    });
+    SEPPIA_TEST_CHECK(router.load(m1.id).ok());
+
+    serve::ServerOptions sopts;
+    sopts.separate_admin_listener = true;
+    serve::Server server(router, sopts);
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+    struct StopScope {
+        serve::Server& srv;
+        ~StopScope() noexcept { srv.stop(); }
+    } stop_scope{server};
+
+    std::vector<std::thread> blockers;
+    for (int i = 0; i < 4; ++i) {
+        blockers.emplace_back([&, i] {
+            httplib::Client cli("127.0.0.1", server.port());
+            cli.set_connection_timeout(5, 0);
+            cli.set_read_timeout(10, 0);
+            httplib::Headers h{{"X-Request-Id", "req-blk-" + std::to_string(i)}};
+            (void)cli.Post("/v1/chat/completions", h, chat_req(m2.id, "blk").dump(),
+                           "application/json");
+        });
+    }
+    {
+        std::unique_lock lk(load_mu);
+        SEPPIA_TEST_CHECK(
+            load_cv.wait_for(lk, std::chrono::seconds(5), [&] { return m2_started; }));
+    }
+    httplib::Client admin("127.0.0.1", server.admin_port());
+    admin.set_connection_timeout(5, 0);
+    admin.set_read_timeout(5, 0);
+    for (int i = 0; i < 200; ++i) {
+        const auto r = admin.Get("/admin/requests");
+        if (r && r->status == 200 && Json::parse(r->body).at("requests").size() >= 4) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    std::atomic<int> req5_status{-1};
+    std::string req5_body;
+    std::thread t5([&] {
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_connection_timeout(5, 0);
+        cli.set_read_timeout(3, 0);
+        httplib::Headers h{{"X-Request-Id", "req-queued-5"}};
+        const auto res = cli.Post("/v1/chat/completions", h, chat_req(m2.id, "victim").dump(),
+                                  "application/json");
+        if (res) {
+            req5_status.store(res->status, std::memory_order_release);
+            req5_body = res->body;
+        }
+    });
+    for (int i = 0; i < 200; ++i) {
+        const auto r = admin.Get("/admin/requests");
+        if (r && r->status == 200 && r->body.find("req-queued-5") != std::string::npos) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto cres = admin.Post("/admin/requests/req-queued-5/cancel", "{}", "application/json");
+    SEPPIA_TEST_CHECK(cres != nullptr && cres->status == 200);
+    t5.join();
+    const double elapsed_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    SEPPIA_TEST_EQ(req5_status.load(std::memory_order_acquire), 503);
+    SEPPIA_TEST_CHECK(req5_body.find("request_cancelled") != std::string::npos);
+    SEPPIA_TEST_CHECK(elapsed_s < 1.5);
+
+    {
+        std::lock_guard lk(load_mu);
+        release_m2 = true;
+    }
+    load_cv.notify_all();
+    for (auto& b : blockers) b.join();
+    server.stop();
+    ledger.record_positive("M3", "admin_cancel", "queued_swap_returns_503_immediately",
+                           "golden_wire", 4);
+}
+
+void test_butcher_adopt_loaded_vs_close(const text::ChatFormat& fmt, MatrixLedger& ledger) {
+    auto live_engines = std::make_shared<std::atomic<int>>(0);
+    auto make_tracked = [&](const std::string& id) {
+        struct LifeTok {
+            std::shared_ptr<std::atomic<int>> c;
+            explicit LifeTok(std::shared_ptr<std::atomic<int>> p) : c(std::move(p)) {
+                c->fetch_add(1, std::memory_order_acq_rel);
+            }
+            ~LifeTok() noexcept { c->fetch_sub(1, std::memory_order_acq_rel); }
+        };
+        auto tok = std::make_shared<LifeTok>(live_engines);
+        FakeConfig cfg = make_reply_cfg(id, fmt, "v");
+        cfg.on_start = [tok] {};
+        return std::make_unique<FakeEngine>(std::move(cfg));
+    };
+
+    serve::ModelSpec m1{.id = "adopt-close-m1", .max_model_len = 4096};
+    serve::RouterOptions ropts;
+    serve::ModelRouter router({m1}, ropts);
+    router.adopt_loaded(m1.id, make_tracked(m1.id), fmt);
+    SEPPIA_TEST_EQ(live_engines->load(std::memory_order_acquire), 1);
+
+    auto acq = router.try_acquire_ready(m1.id);
+    SEPPIA_TEST_CHECK(acq.status.ok());
+
+    std::thread adopter([&] { router.adopt_loaded(m1.id, make_tracked(m1.id), fmt); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+    acq.lease.release();
+    router.close();
+    adopter.join();
+
+    SEPPIA_TEST_EQ(router.ready_count(), 0);
+    SEPPIA_TEST_EQ(live_engines->load(std::memory_order_acquire), 0);
+
+    router.adopt_loaded(m1.id, make_tracked(m1.id), fmt);
+    SEPPIA_TEST_EQ(router.ready_count(), 0);
+    SEPPIA_TEST_EQ(live_engines->load(std::memory_order_acquire), 0);
+    ledger.record_positive("M3", "model_router", "adopt_loaded_vs_close_zero_leak",
+                           "state_conservation", 5);
+}
+
+void test_butcher_sigterm_admin_drain_and_resume_locked(const text::ChatFormat& fmt,
+                                                        MatrixLedger& ledger) {
+    std::mutex start_mu;
+    std::condition_variable start_cv;
+    bool req_started = false;
+
+    FakeConfig cfg = make_reply_cfg("sig-m1", fmt, "slow");
+    cfg.default_tokens.assign(40, 101);
+    cfg.token_delay_s = 0.025;
+    cfg.on_start = [&] {
+        {
+            std::lock_guard lk(start_mu);
+            req_started = true;
+        }
+        start_cv.notify_all();
+    };
+
+    serve::ModelSpec m1{.id = "sig-m1", .max_model_len = 4096};
+    serve::RouterOptions ropts;
+    serve::ModelRouter router({m1}, ropts);
+    router.adopt_loaded(m1.id, std::make_unique<FakeEngine>(std::move(cfg)), fmt);
+
+    serve::ServerOptions sopts;
+    sopts.separate_admin_listener = true;
+    serve::Server server(router, sopts);
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+    struct StopScope {
+        serve::Server& srv;
+        ~StopScope() noexcept { srv.stop(); }
+    } stop_scope{server};
+
+    httplib::Client pub_ka("127.0.0.1", server.port());
+    pub_ka.set_keep_alive(true);
+    pub_ka.set_connection_timeout(5, 0);
+    pub_ka.set_read_timeout(5, 0);
+    SEPPIA_TEST_EQ(get_raw(pub_ka, "/health", 200).status, 200);
+
+    httplib::Client adm_ka("127.0.0.1", server.admin_port());
+    adm_ka.set_keep_alive(true);
+    adm_ka.set_connection_timeout(5, 0);
+    adm_ka.set_read_timeout(5, 0);
+    SEPPIA_TEST_EQ(get_raw(adm_ka, "/admin/requests", 200).status, 200);
+
+    std::thread slow_req([&] {
+        httplib::Client c("127.0.0.1", server.port());
+        c.set_connection_timeout(5, 0);
+        c.set_read_timeout(10, 0);
+        (void)c.Post("/v1/chat/completions", chat_req(m1.id, "hi", {{"max_tokens", 40}}).dump(),
+                     "application/json");
+    });
+    {
+        std::unique_lock lk(start_mu);
+        SEPPIA_TEST_CHECK(
+            start_cv.wait_for(lk, std::chrono::seconds(5), [&] { return req_started; }));
+    }
+
+    std::thread drain_t([&] { server.begin_drain(2.0); });
+    const auto dline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (server.phase() != serve::ServerPhase::draining &&
+           server.phase() != serve::ServerPhase::stopped &&
+           std::chrono::steady_clock::now() < dline) {
+        std::this_thread::yield();
+    }
+    SEPPIA_TEST_EQ(server.phase(), serve::ServerPhase::draining);
+
+    const auto res_resume = adm_ka.Post("/admin/resume", "{}", "application/json");
+    SEPPIA_TEST_CHECK(res_resume != nullptr && res_resume->status == 409);
+    const auto res_readyz = pub_ka.Get("/readyz");
+    SEPPIA_TEST_CHECK(res_readyz != nullptr && res_readyz->status == 503);
+    SEPPIA_TEST_EQ(server.phase(), serve::ServerPhase::draining);
+
+    std::atomic<int> adm_drain_status{0};
+    std::thread adm_drain_t([&] {
+        const auto r = adm_ka.Post("/admin/drain", "{\"wait\":true,\"timeout_s\":5.0}",
+                                   "application/json");
+        adm_drain_status.store(r ? r->status : -1, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+    const auto stop_t0 = std::chrono::steady_clock::now();
+    server.stop();
+    drain_t.join();
+    adm_drain_t.join();
+    slow_req.join();
+    const double stop_elapsed_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - stop_t0).count();
+
+    SEPPIA_TEST_EQ(server.phase(), serve::ServerPhase::stopped);
+    SEPPIA_TEST_CHECK(stop_elapsed_s < 1.5);
+    SEPPIA_TEST_CHECK(adm_drain_status.load(std::memory_order_acquire) != 500);
+    ledger.record_positive("M3", "server_shutdown", "sigterm_blocks_resume_and_unblocks_admin_drain",
+                           "state_conservation", 6);
+}
+
 }  // namespace
 
 int main() {
@@ -1006,6 +1287,10 @@ int main() {
         test_zdr_csprng_salt_and_caches(fmt, ledger);
         test_slot_pin_and_destroy_before_publish(fmt, ledger);
         test_seven_step_sigterm_unwind_under_load(fmt, ledger);
+        test_butcher_stop_accept_vs_stop_reactors_race(ledger);
+        test_butcher_admin_cancel_queued_swap_returns_503(fmt, ledger);
+        test_butcher_adopt_loaded_vs_close(fmt, ledger);
+        test_butcher_sigterm_admin_drain_and_resume_locked(fmt, ledger);
         ledger.flush();
     });
 }

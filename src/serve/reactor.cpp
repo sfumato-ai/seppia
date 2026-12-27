@@ -1233,8 +1233,10 @@ struct AsyncServer::Impl {
                 continue;
             }
             if (item.kind == AsyncResponseHandle::Inbox::Kind::response) {
-                c.disconnect_cb = nullptr;
-                begin_write_response(shard, c, std::get<HttpResponse>(item.payload));
+                if (c.phase == ConnState::Phase::waiting_dispatch) {
+                    c.disconnect_cb = nullptr;
+                    begin_write_response(shard, c, std::get<HttpResponse>(item.payload));
+                }
             } else if (item.kind == AsyncResponseHandle::Inbox::Kind::fallback_error) {
                 if (c.phase == ConnState::Phase::waiting_dispatch) {
                     c.disconnect_cb = nullptr;
@@ -1242,19 +1244,23 @@ struct AsyncServer::Impl {
                     send_error_and_close(shard, c, fe.status, fe.message, fe.req_path);
                 }
             } else if (item.kind == AsyncResponseHandle::Inbox::Kind::start_sse) {
-                c.disconnect_cb = nullptr;
-                c.decoded_body.clear();
-                c.decoded_body.shrink_to_fit();
-                c.pending_req = HttpRequest{};
-                c.sse = std::move(std::get<SseStreamOps>(item.payload));
-                c.sse_finished = false;
-                c.sse_end_framed = false;
-                c.phase = ConnState::Phase::streaming_sse;
-                const auto now = SteadyClock::now();
-                c.phase_started_at = now;
-                c.last_write_at = now;
-                c.write_buf.append_owned(format_sse_head(c.sse.headers, c.keep_alive));
-                pump_sse(shard, c);
+                if (c.phase == ConnState::Phase::waiting_dispatch) {
+                    c.disconnect_cb = nullptr;
+                    c.decoded_body.clear();
+                    c.decoded_body.shrink_to_fit();
+                    c.pending_req = HttpRequest{};
+                    c.sse = std::move(std::get<SseStreamOps>(item.payload));
+                    c.sse_finished = false;
+                    c.sse_end_framed = false;
+                    c.phase = ConnState::Phase::streaming_sse;
+                    const auto now = SteadyClock::now();
+                    c.phase_started_at = now;
+                    c.last_write_at = now;
+                    c.write_buf.append_owned(format_sse_head(c.sse.headers, c.keep_alive));
+                    pump_sse(shard, c);
+                } else {
+                    AsyncResponseHandle::Inbox::cleanup_item(item);
+                }
             } else if (item.kind == AsyncResponseHandle::Inbox::Kind::wake_sse) {
                 pump_sse(shard, c);
             } else if (item.kind == AsyncResponseHandle::Inbox::Kind::set_disconnect) {
@@ -1529,6 +1535,11 @@ struct AsyncServer::Impl {
             }
             parse_pool.reset();
             shards.clear();
+            {
+                std::lock_guard alk(accept_mu);
+                accept_closed = true;
+            }
+            accept_cv.notify_all();
             throw;
         }
     }
@@ -1537,7 +1548,8 @@ struct AsyncServer::Impl {
         accept_stop_requested.store(true, std::memory_order_release);
         std::shared_ptr<AsyncResponseHandle::Inbox> shard0_inbox;
         {
-            std::lock_guard lk(life_mu);
+            std::unique_lock lk(life_mu);
+            stop_cv.wait(lk, [&] { return !stopping; });
             if (!running.load(std::memory_order_acquire) || shards.empty()) {
                 if (listen_fd != os::k_invalid_socket) {
                     os::close_socket(listen_fd);
@@ -1562,7 +1574,7 @@ struct AsyncServer::Impl {
             }
         }
         std::unique_lock alk(accept_mu);
-        accept_cv.wait(alk, [&] { return accept_closed || !running.load(std::memory_order_acquire); });
+        accept_cv.wait(alk, [&] { return accept_closed; });
     }
 
     void stop_parse_pool() noexcept {

@@ -208,6 +208,8 @@ struct Server::Impl {
     std::mutex drain_mu;
     std::condition_variable drain_cv;
     uint64_t drain_epoch = 0;
+    bool shutting_down = false;
+    bool shutdown_cancelling = false;
     ChatDispatcher chat;
     std::unique_ptr<Admin> admin;
     std::unique_ptr<AsyncServer> public_server;
@@ -258,7 +260,9 @@ struct Server::Impl {
         adeps.get_phase = [this] { return phase.load(std::memory_order_acquire); };
         adeps.enter_drain = [this] { return enter_drain(); };
         adeps.resume_from_drain = [this] { return resume_from_drain(); };
-        adeps.wait_drain = [this](uint64_t ep, double t) { return wait_drain(ep, t); };
+        adeps.wait_drain = [this](uint64_t ep, double t, CancelToken c) {
+            return wait_drain(ep, t, c);
+        };
         adeps.in_flight_count = [this] { return chat.active_requests(); };
         adeps.set_max_connections = [this](int n) {
             if (public_server) public_server->set_max_connections(n);
@@ -350,6 +354,7 @@ struct Server::Impl {
 
     bool resume_from_drain() noexcept {
         std::lock_guard lk(drain_mu);
+        if (shutting_down) return false;
         const ServerPhase cur = phase.load(std::memory_order_acquire);
         if (cur != ServerPhase::draining) return false;
         phase.store(ServerPhase::ready, std::memory_order_release);
@@ -359,15 +364,17 @@ struct Server::Impl {
         return true;
     }
 
-    bool wait_drain(uint64_t expected_epoch, double timeout_s) noexcept {
+    bool wait_drain(uint64_t expected_epoch, double timeout_s, CancelToken cancel) noexcept {
         if (!std::isfinite(timeout_s) || timeout_s <= 0.0) return chat.active_requests() > 0;
         std::unique_lock lk(drain_mu);
         const auto deadline = Clock::now() + clamp_timeout_duration(timeout_s);
         drain_cv.wait_until(lk, deadline, [&] {
             return chat.active_requests() <= 0 || drain_epoch != expected_epoch ||
+                   shutdown_cancelling || cancel.is_requested() ||
                    phase.load(std::memory_order_acquire) == ServerPhase::stopped;
         });
         return chat.active_requests() > 0 && drain_epoch == expected_epoch &&
+               !shutdown_cancelling && !cancel.is_requested() &&
                phase.load(std::memory_order_acquire) == ServerPhase::draining;
     }
 
@@ -690,11 +697,12 @@ struct Server::Impl {
             }
             auto cancel_reason = std::make_shared<std::atomic<uint8_t>>(0);
             register_admin_cancel(cancel_reason);
-            handle.set_disconnect_callback([cancel_reason] {
+            handle.set_disconnect_callback([this, cancel_reason] {
                 uint8_t expected = 0;
                 cancel_reason->compare_exchange_strong(
                     expected, static_cast<uint8_t>(CancelReason::client_disconnect),
                     std::memory_order_acq_rel, std::memory_order_acquire);
+                notify_drain_waiters();
             });
             handle.send(admin->handle(req, std::move(hdrs), CancelToken{cancel_reason.get()}));
             return;
@@ -731,15 +739,50 @@ struct Server::Impl {
             }
         }
 
-        if (route.id == RouteId::messages_count_tokens) {
-            chat.handle_count_tokens(std::move(req), std::move(handle), std::move(hdrs), presented);
-            return;
-        }
-        if (route.id == RouteId::chat_completions || route.id == RouteId::completions ||
-            route.id == RouteId::responses || route.id == RouteId::messages) {
-            chat.handle_protocol(std::move(req), std::move(handle), route.protocol,
-                                 std::move(req_id), trace, std::move(hdrs), presented);
-            return;
+        switch (route.id) {
+            case RouteId::messages_count_tokens:
+                chat.handle_count_tokens(std::move(req), std::move(handle), std::move(hdrs),
+                                         presented);
+                return;
+            case RouteId::chat_completions:
+            case RouteId::completions:
+            case RouteId::responses:
+            case RouteId::messages:
+                chat.handle_protocol(std::move(req), std::move(handle), route.protocol,
+                                     std::move(req_id), trace, std::move(hdrs), presented);
+                return;
+            case RouteId::livez:
+            case RouteId::ready:
+            case RouteId::readyz:
+            case RouteId::health:
+            case RouteId::openapi:
+            case RouteId::web_ui_root:
+            case RouteId::web_ui_index:
+            case RouteId::hud:
+            case RouteId::admin_ui:
+            case RouteId::models_list_v1:
+            case RouteId::models_list_legacy:
+            case RouteId::model_card_v1:
+            case RouteId::model_card_legacy:
+            case RouteId::stats:
+            case RouteId::stats_history:
+            case RouteId::logs:
+            case RouteId::metrics:
+            case RouteId::admin_events:
+            case RouteId::admin_requests:
+            case RouteId::admin_request_cancel:
+            case RouteId::admin_drain:
+            case RouteId::admin_resume:
+            case RouteId::admin_cache_flush:
+            case RouteId::admin_cache_park:
+            case RouteId::admin_models_load:
+            case RouteId::admin_models_unload:
+            case RouteId::admin_models_sleep:
+            case RouteId::admin_models_wake:
+            case RouteId::admin_lora_load:
+            case RouteId::admin_lora_unload:
+            case RouteId::admin_limits:
+                break;
         }
         handle.send(make_not_found(req, is_admin_listener, std::move(hdrs)));
     }
@@ -815,6 +858,7 @@ struct Server::Impl {
 
         {
             std::lock_guard dlk(drain_mu);
+            shutting_down = true;
             phase.store(ServerPhase::draining, std::memory_order_release);
             metrics.set_draining(true);
             ++drain_epoch;
@@ -829,6 +873,12 @@ struct Server::Impl {
             chat.wait_drained(timeout_s, &cancel_grace_wait);
         }
         cancel_all_admin_ops(CancelReason::shutdown);
+        {
+            std::lock_guard dlk(drain_mu);
+            shutdown_cancelling = true;
+            ++drain_epoch;
+            drain_cv.notify_all();
+        }
         chat.cancel_all_pending(CancelReason::shutdown);
         router.cancel_all_requests(CancelReason::shutdown);
 
