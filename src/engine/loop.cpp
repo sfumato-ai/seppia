@@ -230,6 +230,9 @@ WarmStats Loop::warm_prefix(std::span<const int32_t> prefix, uint64_t tenant_ns)
     {
         std::lock_guard lock(mu_);
         if (stopping_) throw std::runtime_error("engine::Loop: loop stopped");
+        if (fatal_device_error_.load(std::memory_order_acquire)) {
+            throw DeviceError(0, true, "engine::Loop: fatal device error");
+        }
         req->id = next_req_id_++;
         waiting_.push_back(req);
         sync_waiting_gauges_locked();
@@ -254,6 +257,9 @@ void Loop::clear_caches(tier::TierMask mask) {
     {
         std::lock_guard lock(mu_);
         if (stopping_) return;
+        if (fatal_device_error_.load(std::memory_order_acquire)) {
+            throw DeviceError(0, true, "engine::Loop: fatal device error");
+        }
         control_cmds_.push_back(cmd);
     }
     cv_.notify_one();
@@ -814,9 +820,11 @@ void Loop::handle_worker_exception(std::exception_ptr ep, bool known_fatal) noex
     }
     if (fatal_device_error_.load(std::memory_order_acquire)) {
         std::deque<std::shared_ptr<Request>> failed_waiting;
+        std::deque<std::shared_ptr<ControlCmd>> failed_cmds;
         {
             std::lock_guard lock(mu_);
             failed_waiting.swap(waiting_);
+            failed_cmds.swap(control_cmds_);
             sync_waiting_gauges_locked();
         }
         for (auto& req : failed_waiting) {
@@ -826,6 +834,14 @@ void Loop::handle_worker_exception(std::exception_ptr ep, bool known_fatal) noex
                 req->done = true;
             }
             req->done_cv.notify_all();
+        }
+        for (auto& cmd : failed_cmds) {
+            {
+                std::lock_guard clk(cmd->mu);
+                cmd->error = ep;
+                cmd->done = true;
+            }
+            cmd->cv.notify_all();
         }
     }
 }
@@ -1008,6 +1024,9 @@ void Loop::handle_control_cmds() {
         cmd->done = true;
     }
     cmd->cv.notify_all();
+    if (cmd->error && fatal_device_error_.load(std::memory_order_acquire)) {
+        handle_worker_exception(cmd->error, true);
+    }
 }
 
 void Loop::compact_cancelled_waiting() {
@@ -2341,6 +2360,46 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
     active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_release);
     ++tick_progress_events_;
 
+    struct FinishCleanup {
+        Loop& loop;
+        ActiveReq& active;
+        bool committed = false;
+
+        ~FinishCleanup() noexcept {
+            if (committed) return;
+            if (active.slot_id >= 0) {
+                loop.spec_gate_.release_slot(active.slot_id);
+                try {
+                    loop.kv_pool_.release_slot(active.slot_id);
+                    loop.flush_invalidated_kv_pages();
+                } catch (...) {
+                }
+                try {
+                    loop.reset_slot_and_drafter(active.slot_id);
+                } catch (...) {
+                }
+            }
+            if (loop.active_.empty()) {
+                loop.has_batch_prev_step_end_ = false;
+                loop.idle_reclaim_blocked_ = false;
+            }
+            bool should_notify = false;
+            {
+                std::lock_guard dlk(active.req->done_mu);
+                if (!active.req->done) {
+                    active.req->error = std::current_exception();
+                    if (!active.req->error) {
+                        active.req->error =
+                            std::make_exception_ptr(std::runtime_error("finish_active aborted"));
+                    }
+                    active.req->done = true;
+                    should_notify = true;
+                }
+            }
+            if (should_notify) active.req->done_cv.notify_all();
+        }
+    } cleanup{*this, *ar};
+
     invalidate_pending_batch_draft_slot(ar->slot_id);
     allow_seal = allow_seal && ar->req->cache_prompt;
     if (allow_seal) {
@@ -2371,9 +2430,38 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
     }
     ar->req->done_cv.notify_all();
 
+    bool park_failed = false;
+    std::exception_ptr fatal_park_ep;
     if (allow_seal && !ar->req->is_warm_only && store_ != nullptr &&
         store_->kind() == tier::Kind::disk) {
-        (void)park_active_to_tier(*ar, false);
+        try {
+            (void)park_active_to_tier(*ar, false);
+        } catch (const DeviceError& e) {
+            park_failed = true;
+            if (e.is_fatal() || check_device_fatal_noexcept()) {
+                fatal_park_ep = std::current_exception();
+            } else {
+                try {
+                    perf::state().note_engine("disk_park_failed", e.what());
+                } catch (...) {
+                }
+            }
+        } catch (const std::exception& e) {
+            park_failed = true;
+            if (check_device_fatal_noexcept()) {
+                fatal_park_ep = std::current_exception();
+            } else {
+                try {
+                    perf::state().note_engine("disk_park_failed", e.what());
+                } catch (...) {
+                }
+            }
+        } catch (...) {
+            park_failed = true;
+            if (check_device_fatal_noexcept()) {
+                fatal_park_ep = std::current_exception();
+            }
+        }
     }
     spec_gate_.release_slot(ar->slot_id);
     if (active_.empty()) {
@@ -2381,8 +2469,8 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
         idle_reclaim_blocked_ = false;
     }
     const int kv_tokens = std::min(ar->kv_synced_tokens, static_cast<int>(ar->all_tokens.size()));
-    const bool keep_idle_slot0 = allow_seal && ar->req->cache_parkable && ar->req->cache_prompt &&
-                                 ar->slot_id == 0 && active_.empty() &&
+    const bool keep_idle_slot0 = !park_failed && allow_seal && ar->req->cache_parkable &&
+                                 ar->req->cache_prompt && ar->slot_id == 0 && active_.empty() &&
                                  cfg_.cache_isolation != tier::CacheIsolation::off &&
                                  ar->req->max_new_tokens > 0 && kv_tokens > 0;
     if (keep_idle_slot0) {
@@ -2400,6 +2488,8 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
         flush_invalidated_kv_pages();
         reset_slot_and_drafter(ar->slot_id);
     }
+    cleanup.committed = true;
+    if (fatal_park_ep) std::rethrow_exception(fatal_park_ep);
 }
 
 void Loop::fail_active(std::size_t idx, std::exception_ptr ep) {

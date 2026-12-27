@@ -47,12 +47,23 @@ class ContractRuntime final : public models::ModelRuntime {
     explicit ContractRuntime(const ContractConfig& cfg);
     ~ContractRuntime() override { stop_waits(); }
 
+    class CancelScope {
+      public:
+        CancelScope(ContractRuntime& rt, CancelToken c);
+        CancelScope(const CancelScope&) = delete;
+        CancelScope& operator=(const CancelScope&) = delete;
+        ~CancelScope() noexcept;
+
+      private:
+        ContractRuntime* rt_ = nullptr;
+        uint64_t id_ = 0;
+    };
+
     void stop_waits() noexcept;
     void set_supports_logprobs(bool v) noexcept { supports_logprobs_.store(v, std::memory_order_release); }
     bool in_prefill() const noexcept { return in_prefill_.load(std::memory_order_acquire); }
     bool in_decode() const noexcept { return in_decode_.load(std::memory_order_acquire); }
     void set_in_decode(bool v) noexcept { in_decode_.store(v, std::memory_order_release); }
-    void set_active_cancel(CancelToken c) noexcept { std::lock_guard lk(delay_mu_); active_cancel_ = c; }
 
     const ModelConfig& config() const noexcept override { return cfg_; }
     const gpu::Facts& facts() const noexcept override { return facts_; }
@@ -102,7 +113,14 @@ class ContractRuntime final : public models::ModelRuntime {
     models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }
 
   private:
+    struct ActiveCancel {
+        uint64_t id = 0;
+        CancelToken token{};
+    };
     bool wait_cancellable(double delay_s, CancelToken cancel);
+    bool wait_decode_delay();
+    uint64_t add_cancel(CancelToken c);
+    void remove_cancel(uint64_t id) noexcept;
     models::SlotSampleResult make_sample(const models::SlotSampling& s);
     ContractConfig opt_; ModelConfig cfg_{}; gpu::Facts facts_{}; gpu::Paths paths_{};
     edit::Plan edit_{}; weights::Policy policy_{}; models::BatchSpec spec_{};
@@ -111,7 +129,9 @@ class ContractRuntime final : public models::ModelRuntime {
     std::vector<models::SlotError> batch_errors_;
     std::vector<TokenLogprob> batch_logprobs_;
     std::atomic<bool> supports_logprobs_{true}, in_prefill_{false}, in_decode_{false}, stopping_{false};
-    std::mutex delay_mu_; std::condition_variable delay_cv_; CancelToken active_cancel_{};
+    std::mutex delay_mu_; std::condition_variable delay_cv_;
+    uint64_t next_cancel_id_ = 1;
+    std::vector<ActiveCancel> active_cancels_;
 };
 
 class ContractEngine final : public Engine {

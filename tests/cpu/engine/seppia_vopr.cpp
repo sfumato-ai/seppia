@@ -18,6 +18,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +26,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -550,14 +552,23 @@ void test_all_12_fault_points_m10() {
             fault::Scope f(fault::Point::disk_eacces_unlink);
             tier::disk::evict(*reopened, hit->id);
             SEPPIA_TEST_CHECK(!reopened->find_prefix(e1.tokens, 1).has_value());
+            const auto reparked = tier::disk::put(*reopened, e1, b2);
+            SEPPIA_TEST_CHECK(reparked.has_value());
+            const auto id2 = tier::disk::put(*reopened, e2, b2);
+            SEPPIA_TEST_CHECK(id2.has_value());
+            SEPPIA_TEST_CHECK(reopened->stats().disk->used_bytes <= std::size_t{16384});
         }
-        const auto id2 = tier::disk::put(*reopened, e2, b2);
-        SEPPIA_TEST_CHECK(id2.has_value());
+        const auto after_sweep = tier::disk::put(*reopened, tier::Entry{{9, 8, 7}, {}, {}}, b1);
+        SEPPIA_TEST_CHECK(after_sweep.has_value());
+        const auto reparked_hit = reopened->find_prefix(e1.tokens, 1);
+        SEPPIA_TEST_CHECK(reparked_hit.has_value());
+        std::vector<std::byte> got_reparked(b2.size());
+        SEPPIA_TEST_CHECK(tier::disk::get(*reopened, reparked_hit->id, got_reparked));
+        SEPPIA_TEST_CHECK(got_reparked == b2);
         test::emit_matrix_ledger("seppia_vopr", "M10", "fault", "disk_eacces_unlink", true,
-                                 "state_conservation", 2);
+                                 "state_conservation", 4);
     }
 
-    // 7. dma_stream_throw (Recoverable)
     {
         test::TempDir tmp("vopr_fault_dma");
         tier::Fingerprint fp{};
@@ -566,6 +577,9 @@ void test_all_12_fault_points_m10() {
         test::ContractConfig cfg{};
         cfg.max_ctx_tokens = 512;
         test::ContractRuntime rt(cfg);
+        std::mutex tick_mu;
+        std::condition_variable tick_cv;
+        uint64_t ticks_completed = 0;
         engine::LoopHostOps ops{};
         ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t>,
                              std::optional<models::SlotRef>, uint64_t protected_id,
@@ -576,6 +590,13 @@ void test_all_12_fault_points_m10() {
             out_id = *id;
             return true;
         };
+        ops.on_tick_end = [&](uint64_t tick) {
+            {
+                std::lock_guard lk(tick_mu);
+                ticks_completed = tick;
+            }
+            tick_cv.notify_all();
+        };
         engine::LoopConfig lcfg{};
         lcfg.min_park_tokens = 16;
         lcfg.sync_bg_park = true;
@@ -583,20 +604,41 @@ void test_all_12_fault_points_m10() {
         const std::vector<int32_t> dma_ids(32, 9);
         Prompt p{};
         p.ids = dma_ids;
+        const uint64_t triggers_before = fault::stats(fault::Point::dma_stream_throw).triggers;
         {
             fault::Scope f(fault::Point::dma_stream_throw);
+            uint64_t tick_at_return = 0;
             try {
                 (void)loop.generate(p, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
             } catch (const std::runtime_error&) {
             }
+            {
+                std::lock_guard lk(tick_mu);
+                tick_at_return = ticks_completed;
+            }
+            {
+                std::unique_lock lk(tick_mu);
+                SEPPIA_TEST_CHECK(tick_cv.wait_for(lk, std::chrono::seconds(2), [&] {
+                    return ticks_completed > tick_at_return ||
+                           fault::stats(fault::Point::dma_stream_throw).triggers > triggers_before;
+                }));
+            }
+            std::unique_lock lk(tick_mu);
+            SEPPIA_TEST_CHECK(tick_cv.wait_for(lk, std::chrono::seconds(2), [&] {
+                const engine::LoopStats ls = loop.stats();
+                return ls.active_slots == 0 && ls.kv.active_pages == 0;
+            }));
         }
+        SEPPIA_TEST_CHECK(fault::stats(fault::Point::dma_stream_throw).triggers > triggers_before);
         SEPPIA_TEST_CHECK(loop.is_healthy());
+        SEPPIA_TEST_EQ(loop.stats().active_slots, 0);
+        SEPPIA_TEST_EQ(loop.stats().kv.active_pages, 0);
         const GenerateStats st = loop.generate(
             p, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
         SEPPIA_TEST_EQ(st.generated_tokens, 2);
         loop.stop();
         test::emit_matrix_ledger("seppia_vopr", "M10", "fault", "dma_stream_throw", true,
-                                 "state_conservation", 2);
+                                 "state_conservation", 4);
     }
 
     // 8. http_midstream_rst (Recoverable)
@@ -662,17 +704,21 @@ void test_all_12_fault_points_m10() {
                                  "state_conservation", 2);
     }
 
-    // 11. cuda_device_lost (Fatal across 999/719/700/304)
     {
         for (int code : {999, 719, 700, 304}) {
+            test::TempDir tmp("vopr_fault_devlost");
+            tier::Fingerprint fp{};
+            fp.model_hash = 0xFA170011ULL + static_cast<uint64_t>(code);
+            auto disk_store = tier::disk::open(tmp.path(), 65536, fp);
             test::ContractConfig cfg{};
             cfg.max_ctx_tokens = 256;
             test::ContractRuntime rt(cfg);
-            engine::Loop loop(rt, nullptr, nullptr, engine::LoopConfig{.sync_bg_park = true});
+            engine::Loop loop(rt, nullptr, disk_store.get(),
+                              engine::LoopConfig{.sync_bg_park = true});
             bool saw_fatal = false;
             {
                 fault::Scope inject(fault::Rule{
-                    .point = fault::Point::cuda_device_lost, .max_triggers = 1, .param = code});
+                    .point = fault::Point::cuda_device_lost, .max_triggers = 0, .param = code});
                 const std::array<int32_t, 4> ids{1, 2, 3, 4};
                 Prompt p{};
                 p.ids = ids;
@@ -682,6 +728,8 @@ void test_all_12_fault_points_m10() {
                 } catch (const DeviceError& e) {
                     saw_fatal = e.is_fatal() && e.code() == code;
                 }
+                SEPPIA_TEST_THROWS(loop.clear_caches(tier::TierMask::all), DeviceError);
+                SEPPIA_TEST_THROWS((void)loop.force_park_to_disk(), DeviceError);
             }
             SEPPIA_TEST_CHECK(saw_fatal);
             SEPPIA_TEST_CHECK(!loop.is_healthy());
@@ -693,22 +741,44 @@ void test_all_12_fault_points_m10() {
                 (void)loop.generate(p2, 2, Sampling{}, {},
                                     [](std::span<const int32_t>) { return true; }),
                 DeviceError);
+            SEPPIA_TEST_THROWS(loop.clear_caches(tier::TierMask::all), DeviceError);
+            SEPPIA_TEST_THROWS((void)loop.force_park_to_disk(), DeviceError);
+            loop.stop();
+        }
+        {
+            test::TempDir tmp("vopr_fault_devlost_ctrl_first");
+            tier::Fingerprint fp{};
+            fp.model_hash = 0xFA170012ULL;
+            auto disk_store = tier::disk::open(tmp.path(), 65536, fp);
+            test::ContractConfig cfg{};
+            cfg.max_ctx_tokens = 256;
+            test::ContractRuntime rt(cfg);
+            engine::Loop loop(rt, nullptr, disk_store.get(),
+                              engine::LoopConfig{.sync_bg_park = true});
+            fault::Scope inject(
+                fault::Rule{.point = fault::Point::cuda_device_lost, .max_triggers = 0, .param = 719});
+            SEPPIA_TEST_THROWS(loop.clear_caches(tier::TierMask::all), DeviceError);
+            SEPPIA_TEST_CHECK(!loop.is_healthy());
+            SEPPIA_TEST_THROWS((void)loop.force_park_to_disk(), DeviceError);
             loop.stop();
         }
         test::emit_matrix_ledger("seppia_vopr", "M10", "fault", "cuda_device_lost", false,
-                                 "exception", 4);
+                                 "exception", 6);
     }
 
-    // 12. cuda_watchdog_timeout (Fatal)
     {
+        test::TempDir tmp("vopr_fault_watchdog");
+        tier::Fingerprint fp{};
+        fp.model_hash = 0xFA170013ULL;
+        auto disk_store = tier::disk::open(tmp.path(), 65536, fp);
         test::ContractConfig cfg{};
         cfg.max_ctx_tokens = 256;
         test::ContractRuntime rt(cfg);
-        engine::Loop loop(rt, nullptr, nullptr, engine::LoopConfig{.sync_bg_park = true});
+        engine::Loop loop(rt, nullptr, disk_store.get(), engine::LoopConfig{.sync_bg_park = true});
         bool saw_fatal = false;
         {
             fault::Scope inject(
-                fault::Rule{.point = fault::Point::cuda_watchdog_timeout, .max_triggers = 1});
+                fault::Rule{.point = fault::Point::cuda_watchdog_timeout, .max_triggers = 0});
             const std::array<int32_t, 4> ids{1, 2, 3, 4};
             Prompt p{};
             p.ids = ids;
@@ -718,13 +788,15 @@ void test_all_12_fault_points_m10() {
             } catch (const DeviceError& e) {
                 saw_fatal = e.is_fatal();
             }
+            SEPPIA_TEST_THROWS(loop.clear_caches(tier::TierMask::all), DeviceError);
+            SEPPIA_TEST_THROWS((void)loop.force_park_to_disk(), DeviceError);
         }
         SEPPIA_TEST_CHECK(saw_fatal);
         SEPPIA_TEST_CHECK(!loop.is_healthy());
         SEPPIA_TEST_EQ(loop.stats().active_slots, 0);
         loop.stop();
         test::emit_matrix_ledger("seppia_vopr", "M10", "fault", "cuda_watchdog_timeout", false,
-                                 "exception", 3);
+                                 "exception", 4);
     }
 }
 

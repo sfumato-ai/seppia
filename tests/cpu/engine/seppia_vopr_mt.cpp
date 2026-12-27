@@ -240,8 +240,163 @@ void test_vopr_mt_loop_tier_router_globals() {
                              completed_reqs.load(std::memory_order_relaxed));
 }
 
+void test_contract_runtime_concurrent_cancel_no_uaf() {
+    test::ContractConfig cfg{};
+    cfg.model_id = "cancel-uaf-guard";
+    cfg.max_ctx_tokens = 256;
+    cfg.max_batch_slots = 2;
+    cfg.max_batch = 2;
+    cfg.token_delay_s = 0.004;
+    cfg.default_tokens.assign(16, 7);
+    test::ContractEngine eng(std::move(cfg));
+
+    for (int round = 0; round < 6; ++round) {
+        std::barrier start_gate(2);
+        std::atomic<int> errs{0};
+        std::thread long_req([&] {
+            try {
+                start_gate.arrive_and_wait();
+                auto cancel_long = std::make_unique<std::atomic<uint8_t>>(0);
+                const std::array<int32_t, 4> ids{10, 11, 12, round};
+                Prompt p{};
+                p.ids = ids;
+                const GenerateStats st = eng.generate(
+                    p, 10, Sampling{}, {}, [](std::span<const int32_t>) { return true; },
+                    CancelToken{cancel_long.get()});
+                if (st.generated_tokens != 10) errs.fetch_add(1, std::memory_order_relaxed);
+            } catch (...) {
+                errs.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+        std::thread short_req([&] {
+            try {
+                start_gate.arrive_and_wait();
+                auto cancel_short = std::make_unique<std::atomic<uint8_t>>(0);
+                const std::array<int32_t, 4> ids{20, 21, 22, round};
+                Prompt p{};
+                p.ids = ids;
+                const GenerateStats st = eng.generate(
+                    p, 1, Sampling{}, {}, [](std::span<const int32_t>) { return true; },
+                    CancelToken{cancel_short.get()});
+                cancel_short.reset();
+                if (st.generated_tokens != 1) errs.fetch_add(1, std::memory_order_relaxed);
+            } catch (...) {
+                errs.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+        short_req.join();
+        long_req.join();
+        SEPPIA_TEST_EQ(errs.load(std::memory_order_acquire), 0);
+    }
+}
+
+void test_fault_concurrency_and_nesting_proofs() {
+    {
+        std::barrier installed(3);
+        std::barrier finished(3);
+        std::atomic<int> errs{0};
+        auto run_isolated = [&](int64_t expected_param) {
+            try {
+                fault::Scope sc(fault::Rule{.point = fault::Point::clock_jump,
+                                            .param = expected_param,
+                                            .thread_local_only = true});
+                installed.arrive_and_wait();
+                for (int i = 0; i < 500; ++i) {
+                    int64_t got = -1;
+                    if (!fault::should_fail(fault::Point::clock_jump, 0, &got) ||
+                        got != expected_param) {
+                        errs.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                finished.arrive_and_wait();
+            } catch (...) {
+                errs.fetch_add(1, std::memory_order_relaxed);
+            }
+        };
+        std::thread t1(run_isolated, int64_t{101});
+        std::thread t2(run_isolated, int64_t{202});
+        std::thread t3([&] {
+            try {
+                installed.arrive_and_wait();
+                for (int i = 0; i < 500; ++i) {
+                    int64_t got = -1;
+                    if (fault::should_fail(fault::Point::clock_jump, 0, &got)) {
+                        errs.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                finished.arrive_and_wait();
+            } catch (...) {
+                errs.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+        t1.join();
+        t2.join();
+        t3.join();
+        SEPPIA_TEST_EQ(errs.load(std::memory_order_acquire), 0);
+    }
+
+    {
+        fault::Scope outer(fault::Rule{
+            .point = fault::Point::vram_oom, .max_triggers = 1, .param = 11, .thread_local_only = true});
+        int64_t param = 0;
+        SEPPIA_TEST_CHECK(fault::should_fail(fault::Point::vram_oom, 0, &param));
+        SEPPIA_TEST_EQ(param, int64_t{11});
+        SEPPIA_TEST_CHECK(!fault::should_fail(fault::Point::vram_oom, 0, &param));
+        {
+            fault::Scope inner(fault::Rule{.point = fault::Point::vram_oom,
+                                           .max_triggers = 1,
+                                           .param = 22,
+                                           .thread_local_only = true});
+            SEPPIA_TEST_CHECK(fault::should_fail(fault::Point::vram_oom, 0, &param));
+            SEPPIA_TEST_EQ(param, int64_t{22});
+        }
+        SEPPIA_TEST_CHECK(!fault::should_fail(fault::Point::vram_oom, 0, &param));
+    }
+
+    {
+        constexpr int k_stress_threads = 4;
+        constexpr int k_iters = 10000;
+        std::barrier gate(k_stress_threads);
+        std::atomic<int> torn_or_stolen{0};
+        std::vector<std::thread> workers;
+        workers.reserve(k_stress_threads);
+        for (int tid = 0; tid < k_stress_threads; ++tid) {
+            workers.emplace_back([&, tid] {
+                try {
+                    const int64_t mine = int64_t{0x1000} + tid;
+                    gate.arrive_and_wait();
+                    for (int i = 0; i < k_iters; ++i) {
+                        int64_t got = -1;
+                        if (fault::should_fail(fault::Point::clock_jump, 0, &got)) {
+                            torn_or_stolen.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        {
+                            fault::Scope sc(fault::Rule{.point = fault::Point::clock_jump,
+                                                        .param = mine,
+                                                        .thread_local_only = true});
+                            got = -1;
+                            if (!fault::should_fail(fault::Point::clock_jump, 0, &got) ||
+                                got != mine) {
+                                torn_or_stolen.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                    }
+                } catch (...) {
+                    torn_or_stolen.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        for (std::thread& th : workers) th.join();
+        SEPPIA_TEST_EQ(torn_or_stolen.load(std::memory_order_acquire), 0);
+    }
+}
+
 }  // namespace
 
 int main() {
-    return seppia::test::run("seppia_vopr_mt", [] { test_vopr_mt_loop_tier_router_globals(); });
+    return seppia::test::run("seppia_vopr_mt", [] {
+        test_vopr_mt_loop_tier_router_globals();
+        test_contract_runtime_concurrent_cancel_no_uaf();
+        test_fault_concurrency_and_nesting_proofs();
+    });
 }

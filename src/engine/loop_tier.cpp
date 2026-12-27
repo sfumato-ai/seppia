@@ -73,6 +73,9 @@ std::size_t Loop::force_park_to_disk() {
     {
         std::lock_guard lock(mu_);
         if (stopping_) return 0;
+        if (fatal_device_error_.load(std::memory_order_acquire)) {
+            throw DeviceError(0, true, "engine::Loop: fatal device error");
+        }
         control_cmds_.push_back(cmd);
     }
     cv_.notify_one();

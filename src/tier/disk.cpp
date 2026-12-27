@@ -353,9 +353,9 @@ WriteStatus write_buffered_file(const std::filesystem::path& tmp_path,
     return st;
 }
 
-WriteStatus write_atomic(const std::filesystem::path& file_path, const FileHeader& hdr,
-                         const Entry& entry, std::span<const std::span<const std::byte>> chunks,
-                         std::size_t payload_bytes) {
+WriteStatus stage_temp_file(const std::filesystem::path& file_path, const FileHeader& hdr,
+                            const Entry& entry, std::span<const std::span<const std::byte>> chunks,
+                            std::size_t payload_bytes, std::filesystem::path& out_tmp_path) {
     if (fault::should_fail(fault::Point::disk_eio, payload_bytes)) return WriteStatus::io_error;
     const std::filesystem::path tmp_path = os::unique_temp_path(file_path);
     auto fail = [&](WriteStatus status) noexcept {
@@ -379,12 +379,8 @@ WriteStatus write_atomic(const std::filesystem::path& file_path, const FileHeade
         st = write_buffered_file(tmp_path, meta_prefix, chunks);
         if (st != WriteStatus::ok) return fail(st);
     }
-    try {
-        os::atomic_replace(tmp_path, file_path, false);
-        return WriteStatus::ok;
-    } catch (const std::exception&) {
-        return fail(WriteStatus::io_error);
-    }
+    out_tmp_path = tmp_path;
+    return WriteStatus::ok;
 }
 
 bool read_payload_direct(const std::filesystem::path& path, uint64_t offset_bytes,
@@ -514,6 +510,10 @@ class DiskStore final : public Store {
 
         const std::filesystem::path target =
             entry_path(entry.tokens, entry.tenant_ns, entry.image_digests, entry.warmed_prefix);
+        {
+            std::error_code target_ec;
+            if (std::filesystem::is_directory(target, target_ec)) return std::nullopt;
+        }
         std::size_t pinned_bytes = 0;
         for (const Slot& slot : slots_) {
             if (slot.unlink_pending) continue;
@@ -561,19 +561,57 @@ class DiskStore final : public Store {
         const uint64_t id = next_id_;
         auto m = std::make_shared<const Meta>(Meta{id, std::move(entry), payload_bytes, Location::disk});
         Slot next{id, target, payload_offset, payload_cs, tick, std::move(m)};
-        WriteStatus ws = write_atomic(target, hdr, next.meta->entry, chunks, payload_bytes);
+        std::filesystem::path tmp_path;
+        WriteStatus ws =
+            stage_temp_file(target, hdr, next.meta->entry, chunks, payload_bytes, tmp_path);
         bool victims_committed = false;
+        std::size_t unfreed_foreign_bytes = 0;
         if (ws == WriteStatus::no_space &&
             (!plan->victim_ids.empty() || !plan->foreign_victims.empty())) {
-            commit_victims_locked(*plan);
+            unfreed_foreign_bytes = commit_victims_locked(*plan);
             victims_committed = true;
-            ws = write_atomic(target, hdr, next.meta->entry, chunks, payload_bytes);
+            ws = stage_temp_file(target, hdr, next.meta->entry, chunks, payload_bytes, tmp_path);
         }
         if (ws != WriteStatus::ok) {
             sweep_orphan_temps_locked();
             return std::nullopt;
         }
-        if (!victims_committed) commit_victims_locked(*plan);
+        if (!victims_committed) {
+            unfreed_foreign_bytes = commit_victims_locked(*plan);
+        }
+
+        std::size_t replaced_accounted_bytes = 0;
+        for (const Slot& s : slots_) {
+            if (s.used_bytes_accounted && s.file_path == target) {
+                replaced_accounted_bytes += s.meta->payload_bytes;
+            }
+        }
+        if ((used_bytes_ - replaced_accounted_bytes) + unfreed_foreign_bytes + payload_bytes >
+            budget_bytes_) {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+            sweep_orphan_temps_locked();
+            return std::nullopt;
+        }
+
+        try {
+            os::atomic_replace(tmp_path, target, false);
+        } catch (const std::exception&) {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+            sweep_orphan_temps_locked();
+            return std::nullopt;
+        }
+
+        for (std::size_t i = slots_.size(); i > 0; --i) {
+            Slot& s = slots_[i - 1];
+            if (!s.unlink_pending || s.file_path != target) continue;
+            release_used_bytes_locked(s);
+            s.file_path.clear();
+            if (s.in_flight_reads == 0) {
+                slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(i - 1));
+            }
+        }
 
         const auto replaced = std::find_if(slots_.begin(), slots_.end(), [&](const Slot& s) {
             return !s.unlink_pending && s.file_path == target;
@@ -582,7 +620,7 @@ class DiskStore final : public Store {
         if (replaced == slots_.end()) {
             slots_.push_back(std::move(next));
         } else {
-            old_bytes = replaced->meta->payload_bytes;
+            old_bytes = replaced->used_bytes_accounted ? replaced->meta->payload_bytes : 0;
             if (replaced->is_restorable) push_evicted_id_locked(replaced->id);
             *replaced = std::move(next);
         }
@@ -864,7 +902,7 @@ class DiskStore final : public Store {
 
     struct AdmissionPlan {
         std::vector<uint64_t> victim_ids;
-        std::vector<std::filesystem::path> foreign_victims;
+        std::vector<std::pair<std::filesystem::path, std::size_t>> foreign_victims;
         std::size_t replaced_bytes = 0;
         bool evicted_lru = false;
     };
@@ -941,10 +979,21 @@ class DiskStore final : public Store {
             return true;
         };
         for (std::size_t i = 0; i < slots_.size(); ++i) {
-            if (slots_[i].unlink_pending || slots_[i].id == protected_id) continue;
-            if (slots_[i].file_path == target) plan.replaced_bytes = slots_[i].meta->payload_bytes;
-            else if (slots_[i].is_restorable && !slots_[i].meta->entry.warmed_prefix &&
-                     is_superseded_by(slots_[i].meta->entry, entry) && !mark(i)) return std::nullopt;
+            if (slots_[i].unlink_pending) {
+                if (slots_[i].file_path == target && slots_[i].used_bytes_accounted) {
+                    plan.replaced_bytes += slots_[i].meta->payload_bytes;
+                }
+                continue;
+            }
+            if (slots_[i].id == protected_id) continue;
+            if (slots_[i].file_path == target) {
+                if (slots_[i].used_bytes_accounted) {
+                    plan.replaced_bytes += slots_[i].meta->payload_bytes;
+                }
+            } else if (slots_[i].is_restorable && !slots_[i].meta->entry.warmed_prefix &&
+                       is_superseded_by(slots_[i].meta->entry, entry) && !mark(i)) {
+                return std::nullopt;
+            }
         }
         auto total_live_bytes = [&]() noexcept -> std::size_t {
             return (used_bytes_ - plan.replaced_bytes) + foreign_bytes - freed_bytes;
@@ -958,7 +1007,7 @@ class DiskStore final : public Store {
             if (has_foreign &&
                 should_evict_foreign_locked(best_own, foreign_files[foreign_cursor])) {
                 const ForeignFile& ff = foreign_files[foreign_cursor++];
-                plan.foreign_victims.push_back(ff.file_path);
+                plan.foreign_victims.emplace_back(ff.file_path, ff.payload_bytes);
                 freed_bytes += ff.payload_bytes;
             } else if (!mark(best_own)) {
                 return std::nullopt;
@@ -968,20 +1017,28 @@ class DiskStore final : public Store {
         return plan;
     }
 
-    void commit_victims_locked(const AdmissionPlan& plan) {
+    std::size_t commit_victims_locked(const AdmissionPlan& plan) {
         for (uint64_t vid : plan.victim_ids) {
             for (std::size_t i = 0; i < slots_.size(); ++i) {
                 if (slots_[i].id == vid) { discard_at_locked(i); break; }
             }
         }
+        std::size_t unfreed_foreign_bytes = 0;
         std::error_code ec;
-        for (const std::filesystem::path& p : plan.foreign_victims) {
+        for (const auto& [p, bytes] : plan.foreign_victims) {
+            if (fault::should_fail(fault::Point::disk_eacces_unlink)) {
+                unfreed_foreign_bytes += bytes;
+                continue;
+            }
+            ec.clear();
             std::filesystem::remove(p, ec);
+            if (ec) unfreed_foreign_bytes += bytes;
         }
         if (plan.evicted_lru) {
             perf::state().note("tier_disk_lru_evict", "disk KV parking evicted LRU conversation",
                                perf::NoteSeverity::info);
         }
+        return unfreed_foreign_bytes;
     }
 
     std::size_t pick_lru_victim_locked(bool allow_warmed_prefix,
@@ -1025,6 +1082,11 @@ class DiskStore final : public Store {
         for (std::size_t i = slots_.size(); i > 0; --i) {
             const std::size_t idx = i - 1;
             if (!slots_[idx].unlink_pending || slots_[idx].in_flight_reads > 0) continue;
+            if (slots_[idx].file_path.empty()) {
+                release_used_bytes_locked(slots_[idx]);
+                slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(idx));
+                continue;
+            }
             if (fault::should_fail(fault::Point::disk_eacces_unlink)) continue;
             ec.clear();
             std::filesystem::remove(slots_[idx].file_path, ec);
@@ -1040,6 +1102,11 @@ class DiskStore final : public Store {
             if (slots_[i].id != slot_id) continue;
             if (slots_[i].in_flight_reads > 0) --slots_[i].in_flight_reads;
             if (slots_[i].unlink_pending && slots_[i].in_flight_reads == 0) {
+                if (slots_[i].file_path.empty()) {
+                    release_used_bytes_locked(slots_[i]);
+                    slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(i));
+                    return;
+                }
                 if (fault::should_fail(fault::Point::disk_eacces_unlink)) return;
                 std::error_code ec;
                 std::filesystem::remove(slots_[i].file_path, ec);

@@ -3,11 +3,14 @@
 #include "core/os.h"
 #include "engine/kv_pool.h"
 #include "engine/loop.h"
+#include "qwen4_chat_fixture.h"
 #include "serve/admin.h"
+#include "serve/router.h"
 #include "test_support.h"
 #include "tier/disk.h"
 #include "tier/slab.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -43,18 +46,41 @@ void test_soak_7day_virtual_clock() {
         return epoch + std::chrono::seconds(virtual_s.load(std::memory_order_acquire));
     };
     auto ms_clock_fn = [&]() -> int64_t {
-        return virtual_s.load(std::memory_order_acquire) * 1000LL;
+        int64_t jump_s = 0;
+        const int64_t base_s = virtual_s.load(std::memory_order_acquire);
+        if (fault::should_fail(fault::Point::clock_jump, 0, &jump_s)) {
+            return (base_s + jump_s) * 1000LL;
+        }
+        return base_s * 1000LL;
     };
 
     test::TempDir tmp("soak_7day_disk");
     tier::Fingerprint fp{};
     fp.model_hash = 0x50A407D1ULL;
     fp.kv_page_tokens = 16;
-    constexpr std::size_t k_disk_budget_bytes = std::size_t{128} << 10;
+    constexpr std::size_t k_disk_budget_bytes = std::size_t{32} << 10;
     auto disk_store = tier::disk::open(tmp.path(), k_disk_budget_bytes, fp);
     constexpr std::size_t k_slab_budget_bytes = std::size_t{128} << 10;
     tier::Slab slab(k_slab_budget_bytes, 64);
     serve::RateLimiter limiter(60, 10000, ms_clock_fn);
+
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    serve::ModelSpec spec_a{};
+    spec_a.id = "soak-router-a";
+    spec_a.device_indices = {0};
+    spec_a.max_model_len = 1024;
+    serve::RouterOptions ropts{};
+    ropts.max_loaded_models = 1;
+    if (os::supports_vmm_ram_parking()) ropts.ram_park_budget_bytes = std::size_t{2} << 30;
+    serve::ModelRouter router({spec_a}, ropts, [&](const serve::ModelSpec& s) {
+        test::ContractConfig mc{};
+        mc.model_id = s.id;
+        mc.max_ctx_tokens = s.max_model_len;
+        mc.supports_ram_park = os::supports_vmm_ram_parking();
+        mc.resident_vram_bytes = std::size_t{64} << 20;
+        mc.default_tokens = {51, 52};
+        return serve::LoadedModel{std::make_unique<test::ContractEngine>(std::move(mc)), fmt};
+    });
 
     test::ContractConfig cfg{};
     cfg.model_id = "soak-7day";
@@ -90,9 +116,17 @@ void test_soak_7day_virtual_clock() {
     const uint64_t baseline_fds = os::fd_limit_info().open_fds;
     const test::Timer wall_timer;
     const std::vector<std::byte> disk_blob(1024, std::byte{0x7E});
+    const uint64_t clock_triggers_before = fault::stats(fault::Point::clock_jump).triggers;
+    const uint64_t eacces_triggers_before = fault::stats(fault::Point::disk_eacces_unlink).triggers;
+    uint64_t last_disk_id = 0;
 
     for (int step = 0; step < k_steps; ++step) {
         virtual_s.store(static_cast<int64_t>(step) * k_step_s, std::memory_order_release);
+        const bool inject_clock = ((step % 252) == 128);
+        fault::Scope clock_scope =
+            inject_clock
+                ? fault::Scope(fault::Rule{.point = fault::Point::clock_jump, .param = 3600})
+                : fault::Scope{};
 
         if ((step % 16) == 0) {
             std::vector<int32_t> pids(32);
@@ -107,6 +141,22 @@ void test_soak_7day_virtual_clock() {
             SEPPIA_TEST_EQ(st.generated_tokens, 3);
         }
 
+        if ((step % 64) == 0) {
+            auto acq = router.acquire(spec_a.id);
+            SEPPIA_TEST_CHECK(acq.status.ok() && acq.lease);
+            const std::array<int32_t, 4> rids{1, 2, 3, step};
+            Prompt rp{};
+            rp.ids = rids;
+            const GenerateStats rst = acq.lease->engine->generate(
+                rp, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+            SEPPIA_TEST_EQ(rst.generated_tokens, 2);
+            acq.lease.release();
+            if (os::supports_vmm_ram_parking() && (step % 128) == 0) {
+                SEPPIA_TEST_CHECK(router.sleep(spec_a.id).ok());
+                SEPPIA_TEST_CHECK(router.wake(spec_a.id).ok());
+            }
+        }
+
         const auto rl = limiter.try_admit(16);
         SEPPIA_TEST_CHECK(rl.allowed);
 
@@ -118,11 +168,15 @@ void test_soak_7day_virtual_clock() {
             slab.mark_restorable(alloc->id);
         }
         if ((step % 8) == 0) {
-            (void)tier::disk::put(*disk_store, e, disk_blob);
-        }
-        if ((step % 252) == 126) {
-            fault::Scope f(fault::Rule{.point = fault::Point::clock_jump, .param = 3600});
-            (void)fault::should_fail(fault::Point::clock_jump);
+            if ((step % 160) == 80) {
+                fault::Scope eacces(fault::Point::disk_eacces_unlink);
+                if (last_disk_id != 0) tier::disk::evict(*disk_store, last_disk_id);
+                if (const auto id = tier::disk::put(*disk_store, e, disk_blob)) {
+                    last_disk_id = *id;
+                }
+            } else if (const auto id = tier::disk::put(*disk_store, e, disk_blob)) {
+                last_disk_id = *id;
+            }
         }
 
         const KvPoolStats ks = loop.kv_pool().stats();
@@ -133,11 +187,17 @@ void test_soak_7day_virtual_clock() {
                           static_cast<std::size_t>(ks.reserved_max_pages) + 64);
         SEPPIA_TEST_CHECK(slab.usage().used_bytes <= k_slab_budget_bytes);
         SEPPIA_TEST_CHECK(disk_store->stats().disk->used_bytes <= k_disk_budget_bytes);
+        SEPPIA_TEST_CHECK(disk_store->stats().disk->slots_used <=
+                          static_cast<int>(k_disk_budget_bytes / 256) + 8);
     }
 
+    SEPPIA_TEST_CHECK(fault::stats(fault::Point::clock_jump).triggers > clock_triggers_before);
+    SEPPIA_TEST_CHECK(fault::stats(fault::Point::disk_eacces_unlink).triggers >
+                      eacces_triggers_before);
     virtual_s.store(k_seven_days_s, std::memory_order_release);
     SEPPIA_TEST_EQ(virtual_s.load(std::memory_order_acquire), k_seven_days_s);
 
+    router.close();
     loop.clear_caches(tier::TierMask::all);
     (void)slab.clear();
     const engine::LoopStats final_ls = loop.stats();
@@ -145,6 +205,7 @@ void test_soak_7day_virtual_clock() {
     SEPPIA_TEST_EQ(final_ls.kv.active_pages, 0);
     SEPPIA_TEST_EQ(slab.usage().used_bytes, std::size_t{0});
     SEPPIA_TEST_EQ(disk_store->stats().disk->used_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(disk_store->stats().disk->slots_used, 0);
     SEPPIA_TEST_EQ(count_tmp_files(tmp.path()), std::size_t{0});
     SEPPIA_TEST_CHECK(loop.max_zero_progress_streak() <= 16);
     loop.stop();

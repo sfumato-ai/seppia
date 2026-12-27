@@ -51,6 +51,34 @@ ContractRuntime::ContractRuntime(const ContractConfig& cfg) : opt_(cfg) {
     spec_.checkpoint_slots = 4;
 }
 
+ContractRuntime::CancelScope::CancelScope(ContractRuntime& rt, CancelToken c)
+    : rt_(&rt), id_(rt.add_cancel(c)) {}
+
+ContractRuntime::CancelScope::~CancelScope() noexcept {
+    if (rt_ != nullptr && id_ != 0) rt_->remove_cancel(id_);
+}
+
+uint64_t ContractRuntime::add_cancel(CancelToken c) {
+    if (c.reason == nullptr) return 0;
+    std::lock_guard lk(delay_mu_);
+    const uint64_t id = next_cancel_id_++;
+    active_cancels_.push_back(ActiveCancel{id, c});
+    return id;
+}
+
+void ContractRuntime::remove_cancel(uint64_t id) noexcept {
+    {
+        std::lock_guard lk(delay_mu_);
+        for (std::size_t i = 0; i < active_cancels_.size(); ++i) {
+            if (active_cancels_[i].id == id) {
+                active_cancels_.erase(active_cancels_.begin() + static_cast<std::ptrdiff_t>(i));
+                break;
+            }
+        }
+    }
+    delay_cv_.notify_all();
+}
+
 void ContractRuntime::stop_waits() noexcept { stopping_.store(true, std::memory_order_release); delay_cv_.notify_all(); }
 int ContractRuntime::grow_kv_pages(int target, int /*min_target_pages*/) {
     return (spec_.mapped_kv_pages =
@@ -100,15 +128,36 @@ models::PrefillResult ContractRuntime::prefill(const models::PrefillRequest& req
     return models::PrefillResult{&dummy_logit_, ok ? static_cast<int>(req.tokens.size()) : 0, !ok};
 }
 
+bool ContractRuntime::wait_decode_delay() {
+    if (opt_.token_delay_s <= 0.0) return !stopping_.load(std::memory_order_acquire);
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                              std::chrono::duration<double>(opt_.token_delay_s));
+    std::unique_lock lk(delay_mu_);
+    auto any_cancel = [&]() noexcept {
+        for (const ActiveCancel& ac : active_cancels_) {
+            if (ac.token.is_requested()) return true;
+        }
+        return false;
+    };
+    while (!stopping_.load(std::memory_order_acquire) && !any_cancel()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        delay_cv_.wait_for(lk,
+                           std::min<std::chrono::steady_clock::duration>(
+                               deadline - now, std::chrono::milliseconds(2)),
+                           [&] { return stopping_.load(std::memory_order_acquire) || any_cancel(); });
+    }
+    return !stopping_.load(std::memory_order_acquire) && !any_cancel();
+}
+
 models::SlotSampleResult ContractRuntime::sample_slot_logits(int32_t, const models::SlotSampling& s, const uint32_t*, int) {
-    CancelToken c{}; { std::lock_guard lk(delay_mu_); c = active_cancel_; }
-    (void)wait_cancellable(opt_.token_delay_s, c);
+    (void)wait_decode_delay();
     return make_sample(s);
 }
 
 models::BatchResult ContractRuntime::step_batch(const models::BatchRequest& req) {
-    CancelToken c{}; { std::lock_guard lk(delay_mu_); c = active_cancel_; }
-    (void)wait_cancellable(opt_.token_delay_s, c);
+    (void)wait_decode_delay();
     batch_tokens_.clear();
     batch_errors_.clear();
     batch_logprobs_.clear();
@@ -217,7 +266,7 @@ GenerateStats ContractEngine::generate(
     if (!config_.enforce_constraints) loop_sampling.constraint.reset();
     loop_sampling.forced = scripted;
     const int eff_max_new = scripted.empty() ? 0 : std::min(max_new_tokens, static_cast<int>(scripted.size()));
-    runtime_.set_active_cancel(cancel);
+    ContractRuntime::CancelScope cancel_scope(runtime_, cancel);
     struct DecodeGuard { ContractRuntime& rt; ~DecodeGuard() noexcept { rt.set_in_decode(false); } } dg{runtime_};
     std::vector<int32_t> chunk_buf;
     int yielded = 0;

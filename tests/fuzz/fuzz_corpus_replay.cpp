@@ -204,9 +204,25 @@ void fuzz_json_corpus(const fs::path& dir) {
             const text::py::Json parsed = text::py::json_loads(raw);
             SEPPIA_TEST_CHECK(parsed.is_object());
             SEPPIA_TEST_CHECK(!text::py::json_dumps(parsed).empty());
+            if (seed.extension() == ".json") {
+                const nlohmann::json strict = nlohmann::json::parse(raw);
+                SEPPIA_TEST_CHECK(strict.is_object());
+                SEPPIA_TEST_CHECK(!strict.dump().empty());
+            } else {
+                try {
+                    const nlohmann::json ignored = nlohmann::json::parse(raw);
+                    (void)ignored;
+                } catch (const nlohmann::json::exception&) {
+                }
+            }
             ++valid;
         } else {
             SEPPIA_TEST_CHECK(threw_exception([&] { (void)text::py::json_loads(raw); }));
+            try {
+                const nlohmann::json ignored = nlohmann::json::parse(raw);
+                (void)ignored;
+            } catch (const nlohmann::json::exception&) {
+            }
             ++adv;
         }
     }

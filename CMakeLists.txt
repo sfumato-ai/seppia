@@ -1284,7 +1284,7 @@ if(SEPPIA_BUILD_TESTS)
                   seppia_model_qwen4_host seppia_models_common_host MT)
   seppia_add_test(cpu soak_7day_virtual_clock tests/cpu/engine/soak_7day_virtual_clock.cpp
                   seppia_contract_runtime seppia_serve seppia_engine_host seppia_tier_host
-                  seppia_models_common_host MT)
+                  seppia_model_qwen4_host seppia_models_common_host MT)
   seppia_add_test(cpu sealkv_split_evict tests/cpu/engine/sealkv_split_evict.cpp
                   seppia_engine_host seppia_tier_host MT)
   seppia_add_test(cpu elastic_vmm_invariants tests/cpu/models/elastic_vmm_invariants.cpp
