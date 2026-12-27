@@ -5,6 +5,7 @@
 #include "core/uploader.h"
 #include "dma_stream_hazard_kernels.h"
 #include "l0_harness.h"
+#include "matrix_ledger.h"
 #include "models/common/kv_resident.h"
 #include "models/common/logprob_capture.h"
 #include "models/common/sampler.h"
@@ -31,7 +32,7 @@ uint32_t expected_word(std::size_t i, uint32_t seed) noexcept {
     return seed ^ static_cast<uint32_t>(i * 2654435761u);
 }
 
-void test_pinned_ring_h2d_poison_under_delay() {
+void test_pinned_ring_h2d_poison_under_delay(MatrixLedger& ledger) {
     auto copy_stream = cuda::OwnedStream::create();
     DeviceArray<uint64_t> sink = DeviceArray<uint64_t>::uninit(1);
     DeviceArray<uint32_t> dev0 = DeviceArray<uint32_t>::uninit(k_elems);
@@ -71,11 +72,10 @@ void test_pinned_ring_h2d_poison_under_delay() {
         SEPPIA_TEST_EQ(out1[i], expected_word(i, k_seed1));
         SEPPIA_TEST_EQ(out2[i], expected_word(i, k_seed2));
     }
-    emit_matrix_ledger("dma_stream_hazard_contract", "M5", "pinned_ring",
-                       "h2d_immediate_poison_delayed", true, "zero_ulp", 3);
+    ledger.record_positive("M5", "pinned_ring", "h2d_immediate_poison_delayed", "zero_ulp", 3);
 }
 
-void test_pinned_ring_d2h_and_unwind() {
+void test_pinned_ring_d2h_and_unwind(MatrixLedger& ledger) {
     auto copy_stream = cuda::OwnedStream::create();
     DeviceArray<uint64_t> sink = DeviceArray<uint64_t>::uninit(1);
     DeviceArray<uint32_t> src_dev = DeviceArray<uint32_t>::uninit(k_elems);
@@ -130,13 +130,13 @@ void test_pinned_ring_d2h_and_unwind() {
     }
     SEPPIA_TEST_CHECK(double_lease_rejected);
 
-    emit_matrix_ledger("dma_stream_hazard_contract", "M10", "dma_slot_unwind",
-                       "d2h_and_exception_unwind_drain", true, "state_conservation", 3);
-    emit_matrix_ledger("dma_stream_hazard_contract", "M10", "pinned_ring_exclusivity",
-                       "double_lease_reject", false, "exception", 1);
+    ledger.record_positive("M10", "dma_slot_unwind", "d2h_and_exception_unwind_drain",
+                           "state_conservation", 3);
+    ledger.record_negative("M10", "pinned_ring_exclusivity", "double_lease_reject",
+                           "exception", 1);
 }
 
-void test_stream_drain_unwind() {
+void test_stream_drain_unwind(MatrixLedger& ledger) {
     auto stream = cuda::OwnedStream::create();
     DeviceArray<uint64_t> sink = DeviceArray<uint64_t>::uninit(1);
     DeviceArray<uint32_t> dev = DeviceArray<uint32_t>::uninit(k_elems);
@@ -183,11 +183,11 @@ void test_stream_drain_unwind() {
         SEPPIA_TEST_EQ(out_s0[i], expected_word(i, k_seed_s0));
     }
 
-    emit_matrix_ledger("dma_stream_hazard_contract", "M10", "stream_drain",
-                       "armed_unwind_before_host_free_and_stream0", true, "zero_ulp", 4);
+    ledger.record_positive("M10", "stream_drain", "armed_unwind_before_host_free_and_stream0",
+                           "zero_ulp", 4);
 }
 
-void test_dma_slot_default_stream_and_cross_stream_affinity() {
+void test_dma_slot_default_stream_and_cross_stream_affinity(MatrixLedger& ledger) {
     auto s1 = cuda::OwnedStream::create();
     auto s2 = cuda::OwnedStream::create();
     DeviceArray<uint64_t> sink = DeviceArray<uint64_t>::uninit(1);
@@ -258,11 +258,11 @@ void test_dma_slot_default_stream_and_cross_stream_affinity() {
         SEPPIA_TEST_EQ(out_com[i], expected_word(i, k_seed_com));
     }
 
-    emit_matrix_ledger("dma_stream_hazard_contract", "M10", "dma_slot_stream_affinity",
-                       "stream0_unwind_and_cross_stream_fail_closed", true, "zero_ulp", 6);
+    ledger.record_positive("M10", "dma_slot_stream_affinity",
+                           "stream0_unwind_and_cross_stream_fail_closed", "zero_ulp", 6);
 }
 
-void test_doorbell_gpu_roundtrip_and_abort_recover() {
+void test_doorbell_gpu_roundtrip_and_abort_recover(MatrixLedger& ledger) {
     auto stream = cuda::OwnedStream::create();
     DeviceArray<uint64_t> sink = DeviceArray<uint64_t>::uninit(1);
     DeviceArray<uint32_t> obs_done = DeviceArray<uint32_t>::zeroed(1);
@@ -323,14 +323,12 @@ void test_doorbell_gpu_roundtrip_and_abort_recover() {
     SEPPIA_TEST_EQ(observed_meta.load(), k_meta_s0);
     SEPPIA_TEST_EQ(obs_done_s0.download()[0], k_ticket);
 
-    emit_matrix_ledger("dma_stream_hazard_contract", "M10", "doorbell",
-                       "gpu_sys_fence_and_abort_recover_and_stream0", true, "state_conservation",
-                       6);
-    emit_matrix_ledger("dma_stream_hazard_contract", "M10", "doorbell",
-                       "fail_closed_post_abort", false, "exception", 1);
+    ledger.record_positive("M10", "doorbell", "gpu_sys_fence_and_abort_recover_and_stream0",
+                           "state_conservation", 6);
+    ledger.record_negative("M10", "doorbell", "fail_closed_post_abort", "exception", 1);
 }
 
-void test_skewed_multistream_live_owners() {
+void test_skewed_multistream_live_owners(MatrixLedger& ledger) {
     auto compute_stream = cuda::OwnedStream::create();
     auto copy_stream = cuda::OwnedStream::create();
     DeviceArray<uint64_t> sink = DeviceArray<uint64_t>::uninit(1);
@@ -439,19 +437,20 @@ void test_skewed_multistream_live_owners() {
         drafter.reset();
     }
 
-    emit_matrix_ledger("dma_stream_hazard_contract", "M5", "skewed_multistream",
-                       "kv_resident_sampler_logprob_uploader_drafter", true, "zero_ulp", 5);
+    ledger.record_positive("M5", "skewed_multistream",
+                           "kv_resident_sampler_logprob_uploader_drafter", "zero_ulp", 5);
 }
 
 }  // namespace
 
 int main() {
     return run_gpu("dma_stream_hazard_contract", [] {
-        test_pinned_ring_h2d_poison_under_delay();
-        test_pinned_ring_d2h_and_unwind();
-        test_stream_drain_unwind();
-        test_dma_slot_default_stream_and_cross_stream_affinity();
-        test_doorbell_gpu_roundtrip_and_abort_recover();
-        test_skewed_multistream_live_owners();
+        MatrixLedger ledger("dma_stream_hazard_contract");
+        test_pinned_ring_h2d_poison_under_delay(ledger);
+        test_pinned_ring_d2h_and_unwind(ledger);
+        test_stream_drain_unwind(ledger);
+        test_dma_slot_default_stream_and_cross_stream_affinity(ledger);
+        test_doorbell_gpu_roundtrip_and_abort_recover(ledger);
+        test_skewed_multistream_live_owners(ledger);
     });
 }
