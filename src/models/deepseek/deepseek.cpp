@@ -1166,7 +1166,6 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
         const bool is_last_sb = (sb_off + sb_n == total);
         const int rem_after_sb = total - (sb_off + sb_n);
 
-        const int chunk_tokens = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
         cuda::DeviceBuffer carry_x(static_cast<std::size_t>(sb_n) * hc_count * hidden *
                                    sizeof(__nv_bfloat16));
         cuda::DeviceBuffer carry_pre(static_cast<std::size_t>(sb_n) * hc_count * sizeof(float));

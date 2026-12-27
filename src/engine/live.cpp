@@ -710,9 +710,9 @@ class LiveEngine final : public Engine {
         auto pinned_stage = [this](std::size_t need) {
             return park_pinned_stage_.bytes() >= need ? park_pinned_stage_.data() : nullptr;
         };
-        auto submit_park = [this, park_capacity](const cuda::PackPlan& plan,
+        auto submit_park = [this, park_capacity](const cuda::PackPlan& pack_plan,
                                                      auto&& submit) -> bool {
-            if (park_capacity(plan.total_bytes) == 0) return false;
+            if (park_capacity(pack_plan.total_bytes) == 0) return false;
             const Stream aux = aux_park_stream_.get();
             park_src_ready_ev_.record(runtime_->stream());
             try {
@@ -730,21 +730,21 @@ class LiveEngine final : public Engine {
         };
 
         auto transfer_pages_d2h = [this, pinned_stage](
-                                      const cuda::PackPlan& plan, std::size_t offset_bytes,
+                                      const cuda::PackPlan& pack_plan, std::size_t offset_bytes,
                                       std::size_t total_bytes, std::byte* host_dst,
                                       bool host_is_pinned, Stream stream) -> bool {
             SEPPIA_CHECK(stream == aux_park_stream_.get() && host_dst &&
-                             offset_bytes <= plan.total_bytes &&
-                             total_bytes <= plan.total_bytes - offset_bytes,
+                             offset_bytes <= pack_plan.total_bytes &&
+                             total_bytes <= pack_plan.total_bytes - offset_bytes,
                          "invalid KV park chunk");
             const std::size_t chunk_cap_bytes = std::min(total_bytes, park_bounce_.bytes());
             std::byte* const stage_ptr =
                 host_is_pinned ? nullptr : pinned_stage(chunk_cap_bytes);
             park_src_ready_ev_.wait(stream);
-            cuda::SegmentCursor cursor(plan.segments);
+            cuda::SegmentCursor cursor(pack_plan.segments);
             cursor.seek(offset_bytes);
             std::vector<cuda::DmaCopy> dma_ops;
-            dma_ops.reserve(std::min<std::size_t>(plan.segments.size(), 256u));
+            dma_ops.reserve(std::min<std::size_t>(pack_plan.segments.size(), 256u));
             for (std::size_t copied = 0; copied < total_bytes;) {
                 const std::size_t take_bytes = std::min(chunk_cap_bytes, total_bytes - copied);
                 const std::size_t wrote_bytes =
@@ -775,24 +775,25 @@ class LiveEngine final : public Engine {
                                        std::vector<std::byte>& out_blob) -> bool {
             if (!runtime_) return false;
             runtime_->prepare_page_transfer(runtime_->stream(), state_slot);
-            cuda::PackPlan plan;
-            const bool has_vram = runtime_->describe_page_segments(page_ids, state_slot, plan);
+            cuda::PackPlan pack_plan;
+            const bool has_vram = runtime_->describe_page_segments(page_ids, state_slot, pack_plan);
             const std::size_t host_bytes = runtime_->host_kv_pages_bytes(page_ids);
-            const std::size_t total_bytes = (has_vram ? plan.total_bytes : 0) + host_bytes;
+            const std::size_t total_bytes = (has_vram ? pack_plan.total_bytes : 0) + host_bytes;
             if (total_bytes == 0) return false;
-            if (plan.total_bytes == 0) {
+            if (pack_plan.total_bytes == 0) {
                 out_blob.resize(host_bytes);
                 runtime_->pack_host_kv_pages(page_ids, 0, host_bytes, out_blob.data());
                 return true;
             }
-            return submit_park(plan, [&](Stream aux) {
+            return submit_park(pack_plan, [&](Stream aux) {
                 out_blob.resize(total_bytes);
-                if (!transfer_pages_d2h(plan, 0, plan.total_bytes, out_blob.data(), false, aux)) {
+                if (!transfer_pages_d2h(pack_plan, 0, pack_plan.total_bytes, out_blob.data(), false,
+                                        aux)) {
                     return false;
                 }
                 if (host_bytes > 0) {
                     runtime_->pack_host_kv_pages(page_ids, 0, host_bytes,
-                                                 out_blob.data() + plan.total_bytes);
+                                                 out_blob.data() + pack_plan.total_bytes);
                 }
                 return true;
             });
@@ -803,10 +804,10 @@ class LiveEngine final : public Engine {
                                   uint64_t& out_store_id) -> bool {
             if (!store_ || !runtime_) return false;
             runtime_->prepare_page_transfer(runtime_->stream(), state_slot);
-            cuda::PackPlan plan;
-            const bool has_vram = runtime_->describe_page_segments(page_ids, state_slot, plan);
+            cuda::PackPlan pack_plan;
+            const bool has_vram = runtime_->describe_page_segments(page_ids, state_slot, pack_plan);
             const std::size_t host_bytes = runtime_->host_kv_pages_bytes(page_ids);
-            const std::size_t vram_bytes = has_vram ? plan.total_bytes : 0;
+            const std::size_t vram_bytes = has_vram ? pack_plan.total_bytes : 0;
             const std::size_t total_bytes = vram_bytes + host_bytes;
             if (total_bytes == 0) return false;
             auto write_combined = [&](std::size_t offset_bytes, std::size_t chunk_bytes,
@@ -814,7 +815,7 @@ class LiveEngine final : public Engine {
                 std::size_t done = 0;
                 if (offset_bytes < vram_bytes) {
                     const std::size_t take_vram = std::min(chunk_bytes, vram_bytes - offset_bytes);
-                    if (!transfer_pages_d2h(plan, offset_bytes, take_vram, host_dst,
+                    if (!transfer_pages_d2h(pack_plan, offset_bytes, take_vram, host_dst,
                                             host_is_pinned, stream)) {
                         return false;
                     }
@@ -834,7 +835,7 @@ class LiveEngine final : public Engine {
                 out_store_id = *id;
                 return true;
             }
-            return submit_park(plan, [&](Stream aux) {
+            return submit_park(pack_plan, [&](Stream aux) {
                 const auto id =
                     store_->park_chunked(entry, total_bytes, write_combined, aux, protected_id);
                 if (!id) return false;
@@ -848,18 +849,18 @@ class LiveEngine final : public Engine {
                                      CancelToken cancel) -> bool {
             if (!store_ || !runtime_ || cancel.is_requested()) return false;
             runtime_->prepare_page_transfer(runtime_->stream(), state_slot);
-            cuda::PackPlan plan;
-            const bool has_vram = runtime_->describe_page_segments(page_ids, state_slot, plan);
+            cuda::PackPlan pack_plan;
+            const bool has_vram = runtime_->describe_page_segments(page_ids, state_slot, pack_plan);
             const std::size_t host_bytes = runtime_->host_kv_pages_bytes(page_ids);
-            const std::size_t vram_bytes = has_vram ? plan.total_bytes : 0;
+            const std::size_t vram_bytes = has_vram ? pack_plan.total_bytes : 0;
             const std::size_t total_bytes = vram_bytes + host_bytes;
             if (total_bytes == 0) return false;
             const std::size_t chunk_cap_bytes = vram_bytes > 0 ? park_capacity(vram_bytes) : 1;
             if (chunk_cap_bytes == 0) return false;
             const Stream aux = aux_park_stream_.get();
-            cuda::SegmentCursor cursor(plan.segments);
+            cuda::SegmentCursor cursor(pack_plan.segments);
             std::vector<cuda::DmaCopy> dma_ops;
-            dma_ops.reserve(std::min<std::size_t>(plan.segments.size(), 256u));
+            dma_ops.reserve(std::min<std::size_t>(pack_plan.segments.size(), 256u));
             std::size_t restored_pos = 0;
             bool host_pages_unpacked = false;
             auto read_chunk = [&](std::size_t offset_bytes, std::size_t chunk_bytes,

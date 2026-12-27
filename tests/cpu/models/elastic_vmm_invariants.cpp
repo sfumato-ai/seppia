@@ -3679,7 +3679,6 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
     }
 
     {
-        constexpr std::size_t k_gran = 2 * k_mib;
         constexpr int k_init_pages = 16;
         constexpr int k_peak_pages = 128;
         const std::vector<std::size_t> kv_chunks(8, k_gran);

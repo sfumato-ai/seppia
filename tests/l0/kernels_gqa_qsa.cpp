@@ -3911,7 +3911,7 @@ void test_qsa_wave_r6a_dispatch_and_slots(const GpuContext& gpu, bool fast) {
     }
 
     {
-        Rng rng(0xB17E5A12ULL);
+        Rng branch_rng(0xB17E5A12ULL);
         constexpr int k_r = 16;
         constexpr int k_top = 128;
         constexpr int k_budget = k_top * k_r;
@@ -3931,8 +3931,8 @@ void test_qsa_wave_r6a_dispatch_and_slots(const GpuContext& gpu, bool fast) {
             hst ^= hst >> 27;
             byte = static_cast<uint8_t>((hst * 0x2545F4914F6CDD1DULL) >> 57) & 0x7Eu;
         }
-        const auto q_h =
-            to_bf16(randn_bf16(rng, static_cast<std::size_t>(k_m) * k_qsa_hq * k_qsa_d, 0.5));
+        const auto q_h = to_bf16(
+            randn_bf16(branch_rng, static_cast<std::size_t>(k_m) * k_qsa_hq * k_qsa_d, 0.5));
 
         DeviceArray<uint8_t> d_pool(pool);
         DeviceArray<uint16_t> d_q(q_h);
