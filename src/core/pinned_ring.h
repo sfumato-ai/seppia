@@ -77,16 +77,11 @@ class [[nodiscard]] DmaSlot {
 
     void enqueue_h2d_bytes(void* dst_dev, std::size_t nbytes, Stream stream,
                            std::size_t src_offset_bytes = 0) {
-        require_active("enqueue_h2d_bytes", src_offset_bytes, nbytes);
-        require_stream_affinity(stream, "enqueue_h2d_bytes");
-        if (nbytes == 0) return;
-        SEPPIA_CHECK(dst_dev != nullptr, "cuda::DmaSlot::enqueue_h2d_bytes: null dst_dev");
-        DeviceGuard guard(ring_->device());
-        require_uncaptured(stream, "enqueue_h2d_bytes");
-        state_ = State::queued;
-        stream_ = stream;
-        CUDA_CHECK(cudaMemcpyAsync(dst_dev, ring_->slot_bytes_ptr(slot_) + src_offset_bytes,
-                                   nbytes, cudaMemcpyHostToDevice, stream));
+        enqueue_with("enqueue_h2d_bytes", dst_dev, "dst_dev", src_offset_bytes, nbytes, stream,
+                     [=](std::byte* host_ptr) noexcept {
+                         return cudaMemcpyAsync(dst_dev, host_ptr, nbytes, cudaMemcpyHostToDevice,
+                                                stream);
+                     });
     }
 
     void enqueue_h2d(void* dst_dev, std::size_t count_elems, Stream stream,
@@ -97,32 +92,20 @@ class [[nodiscard]] DmaSlot {
 
     void enqueue_2d_h2d_bytes(void* dst_dev, std::size_t dst_pitch_bytes, std::size_t row_bytes,
                               std::size_t rows, Stream stream, std::size_t src_offset_bytes = 0) {
-        const std::size_t nbytes = checked::mul(row_bytes, rows);
-        require_active("enqueue_2d_h2d_bytes", src_offset_bytes, nbytes);
-        require_stream_affinity(stream, "enqueue_2d_h2d_bytes");
-        if (nbytes == 0) return;
-        SEPPIA_CHECK(dst_dev != nullptr, "cuda::DmaSlot::enqueue_2d_h2d_bytes: null dst_dev");
-        DeviceGuard guard(ring_->device());
-        require_uncaptured(stream, "enqueue_2d_h2d_bytes");
-        state_ = State::queued;
-        stream_ = stream;
-        CUDA_CHECK(cudaMemcpy2DAsync(dst_dev, dst_pitch_bytes,
-                                     ring_->slot_bytes_ptr(slot_) + src_offset_bytes, row_bytes,
-                                     row_bytes, rows, cudaMemcpyHostToDevice, stream));
+        enqueue_with("enqueue_2d_h2d_bytes", dst_dev, "dst_dev", src_offset_bytes,
+                     checked::mul(row_bytes, rows), stream, [=](std::byte* host_ptr) noexcept {
+                         return cudaMemcpy2DAsync(dst_dev, dst_pitch_bytes, host_ptr, row_bytes,
+                                                  row_bytes, rows, cudaMemcpyHostToDevice, stream);
+                     });
     }
 
     void enqueue_d2h_bytes(const void* src_dev, std::size_t nbytes, Stream stream,
                            std::size_t dst_offset_bytes = 0) {
-        require_active("enqueue_d2h_bytes", dst_offset_bytes, nbytes);
-        require_stream_affinity(stream, "enqueue_d2h_bytes");
-        if (nbytes == 0) return;
-        SEPPIA_CHECK(src_dev != nullptr, "cuda::DmaSlot::enqueue_d2h_bytes: null src_dev");
-        DeviceGuard guard(ring_->device());
-        require_uncaptured(stream, "enqueue_d2h_bytes");
-        state_ = State::queued;
-        stream_ = stream;
-        CUDA_CHECK(cudaMemcpyAsync(ring_->slot_bytes_ptr(slot_) + dst_offset_bytes, src_dev,
-                                   nbytes, cudaMemcpyDeviceToHost, stream));
+        enqueue_with("enqueue_d2h_bytes", src_dev, "src_dev", dst_offset_bytes, nbytes, stream,
+                     [=](std::byte* host_ptr) noexcept {
+                         return cudaMemcpyAsync(host_ptr, src_dev, nbytes, cudaMemcpyDeviceToHost,
+                                                stream);
+                     });
     }
 
     void enqueue_d2h(const void* src_dev, std::size_t count_elems, Stream stream,
@@ -134,18 +117,11 @@ class [[nodiscard]] DmaSlot {
     void enqueue_2d_d2h_bytes(const void* src_dev, std::size_t src_pitch_bytes,
                               std::size_t row_bytes, std::size_t rows, Stream stream,
                               std::size_t dst_offset_bytes = 0) {
-        const std::size_t nbytes = checked::mul(row_bytes, rows);
-        require_active("enqueue_2d_d2h_bytes", dst_offset_bytes, nbytes);
-        require_stream_affinity(stream, "enqueue_2d_d2h_bytes");
-        if (nbytes == 0) return;
-        SEPPIA_CHECK(src_dev != nullptr, "cuda::DmaSlot::enqueue_2d_d2h_bytes: null src_dev");
-        DeviceGuard guard(ring_->device());
-        require_uncaptured(stream, "enqueue_2d_d2h_bytes");
-        state_ = State::queued;
-        stream_ = stream;
-        CUDA_CHECK(cudaMemcpy2DAsync(ring_->slot_bytes_ptr(slot_) + dst_offset_bytes, row_bytes,
-                                     src_dev, src_pitch_bytes, row_bytes, rows,
-                                     cudaMemcpyDeviceToHost, stream));
+        enqueue_with("enqueue_2d_d2h_bytes", src_dev, "src_dev", dst_offset_bytes,
+                     checked::mul(row_bytes, rows), stream, [=](std::byte* host_ptr) noexcept {
+                         return cudaMemcpy2DAsync(host_ptr, row_bytes, src_dev, src_pitch_bytes,
+                                                  row_bytes, rows, cudaMemcpyDeviceToHost, stream);
+                     });
     }
 
     void commit(Stream stream) {
@@ -234,6 +210,20 @@ class [[nodiscard]] DmaSlot {
 
     DmaSlot(PinnedRing<T>* ring, std::size_t slot) noexcept
         : ring_(ring), slot_(slot), state_(State::acquired) {}
+
+    template <class Fn>
+    void enqueue_with(const char* op, const void* dev_ptr, const char* ptr_name,
+                      std::size_t offset_bytes, std::size_t nbytes, Stream stream, Fn&& launch) {
+        require_active(op, offset_bytes, nbytes);
+        require_stream_affinity(stream, op);
+        if (nbytes == 0) return;
+        SEPPIA_CHECK(dev_ptr != nullptr, std::string("cuda::DmaSlot::") + op + ": null " + ptr_name);
+        DeviceGuard guard(ring_->device());
+        require_uncaptured(stream, op);
+        state_ = State::queued;
+        stream_ = stream;
+        CUDA_CHECK(launch(ring_->slot_bytes_ptr(slot_) + offset_bytes));
+    }
 
     void require_active(const char* op, std::size_t offset_bytes, std::size_t nbytes) const {
         SEPPIA_CHECK(ring_ != nullptr, std::string("cuda::DmaSlot::") + op + ": empty slot");

@@ -2005,7 +2005,7 @@ model::MoeCacheView SpillMoe::cache_view(bool startup) {
     return view;
 }
 
-void SpillMoe::fence_lending() {
+void SpillMoe::fence_lending(Stream stream) {
     impl_->check_server_error();
     if (impl_->active_window) {
         cuda::DeviceGuard dev_guard(impl_->cfg.device_id);
@@ -2013,7 +2013,7 @@ void SpillMoe::fence_lending() {
             impl_->log_in_flight = false;
             impl_->active_window.commit(impl_->log_done_ev);
         } else {
-            impl_->active_window.abort();
+            impl_->active_window.commit_stream(stream);
         }
     }
     impl_->wait_server_idle();
@@ -2222,7 +2222,7 @@ std::size_t SpillMoe::set_kv_lend_bytes(std::size_t target_lent_bytes, Stream st
     if (is_fallback_vmm() || target_lent_bytes == lent_bytes()) return lent_bytes();
     cuda::DeviceGuard guard(impl_->cfg.device_id);
     cuda::sync_setup(stream);
-    fence_lending();
+    fence_lending(stream);
     const auto view = cache_view();
     const gpu::CacheSchedule schedule(view.layers);
     const gpu::Interval range{0, checked::narrow<int>(schedule.extra_slots()), true};

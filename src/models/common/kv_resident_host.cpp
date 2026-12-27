@@ -156,7 +156,7 @@ void KvResidentMirrorCore::release_slab_noexcept(KvResidentSlab& slab) noexcept 
     slab.grant = {};
 }
 
-int KvResidentMirrorCore::ensure_pages(int target_pages) {
+int KvResidentMirrorCore::ensure_pages(int target_pages, Stream stream) {
     SEPPIA_CHECK(target_pages >= 0 && target_pages <= layout_.max_pages,
                  "kv_resident: target_pages out of bounds");
     if (target_pages == 0) return 0;
@@ -226,7 +226,7 @@ int KvResidentMirrorCore::ensure_pages(int target_pages) {
     device_addrs_.reserve(static_cast<std::size_t>(need_slabs));
 
     if (ops_.publish_device_addrs) {
-        ops_.publish_device_addrs(have_slabs, staged_addrs);
+        ops_.publish_device_addrs(have_slabs, staged_addrs, stream);
     }
 
     for (std::size_t i = 0; i < staged.size(); ++i) {

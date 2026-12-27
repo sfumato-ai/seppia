@@ -99,20 +99,6 @@ void build_stage_runs(const KvResidentLayerLayout& lay, const void* vram_k, cons
 
 }  // namespace
 
-namespace {
-
-thread_local Stream t_kv_resident_publish_stream = nullptr;
-
-struct PublishStreamScope {
-    Stream prev = nullptr;
-    explicit PublishStreamScope(Stream s) noexcept : prev(t_kv_resident_publish_stream) {
-        t_kv_resident_publish_stream = s;
-    }
-    ~PublishStreamScope() noexcept { t_kv_resident_publish_stream = prev; }
-};
-
-}  // namespace
-
 KvResident::~KvResident() noexcept { release(); }
 
 void KvResident::release() noexcept {
@@ -392,9 +378,9 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
         slab.device_addr = 0;
         slab.bytes = 0;
     };
-    ops.publish_device_addrs = [this](int start_slab, std::span<const std::uint64_t> addrs) {
+    ops.publish_device_addrs = [this](int start_slab, std::span<const std::uint64_t> addrs,
+                                      Stream stream) {
         if (addrs.empty()) return;
-        const Stream stream = t_kv_resident_publish_stream;
         cuda::DeviceGuard guard(device_);
         if (chunks_h2d_pending_ && chunks_h2d_ev_) {
             cuda::sync_stage(chunks_h2d_ev_);
@@ -413,10 +399,7 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
 
     mirror_ = KvResidentMirrorCore(mcfg, cfg.planes, std::move(ops));
     const int init_pages = std::clamp(cfg.initial_pages > 0 ? cfg.initial_pages : 1, 1, cfg.max_pages);
-    {
-        PublishStreamScope publish_scope(compute_stream);
-        mirror_.ensure_pages(init_pages);
-    }
+    mirror_.ensure_pages(init_pages, compute_stream);
     SEPPIA_CHECK(static_cast<int>(mirror_.device_addrs_snapshot().size()) == mirror_.slab_count(),
                  "kv_resident::init: host slab address table mismatch");
     active_ = true;
@@ -444,8 +427,7 @@ const kernels::attn::KvResidentMap& KvResident::map(int layer) const {
 int KvResident::ensure_pages(int target_pages, Stream compute_stream) {
     if (!active_) return 0;
     std::lock_guard<std::mutex> lk(ensure_mu_);
-    PublishStreamScope publish_scope(compute_stream);
-    return mirror_.ensure_pages(std::clamp(target_pages, 1, max_pages_));
+    return mirror_.ensure_pages(std::clamp(target_pages, 1, max_pages_), compute_stream);
 }
 
 void KvResident::reset_maps(Stream compute_stream) {

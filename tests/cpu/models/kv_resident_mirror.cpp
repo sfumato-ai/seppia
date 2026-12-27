@@ -90,7 +90,7 @@ struct FakeSlabPool {
             if (it != live_slabs.end()) live_slabs.erase(it);
         };
         ops.publish_device_addrs = [this](int first_slab_idx,
-                                          std::span<const std::uint64_t> addrs) {
+                                          std::span<const std::uint64_t> addrs, seppia::Stream) {
             if (fail_publish) {
                 throw std::runtime_error("simulated d_chunks publish failure");
             }

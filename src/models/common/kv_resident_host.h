@@ -1,6 +1,7 @@
 #pragma once
 
 #include "seppia/memory_cost.h"
+#include "seppia/types.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -80,7 +81,7 @@ struct KvResidentSlabOps {
     std::function<void(KvResidentPinGrant)> release_pin;
     std::function<KvResidentSlab(std::size_t)> alloc_slab;
     std::function<void(KvResidentSlab&)> free_slab;
-    std::function<void(int, std::span<const std::uint64_t>)> publish_device_addrs;
+    std::function<void(int, std::span<const std::uint64_t>, Stream)> publish_device_addrs;
 };
 
 KvResidentMirrorLayout compute_kv_resident_layout(const KvResidentMirrorConfig& config,
@@ -98,7 +99,7 @@ class KvResidentMirrorCore {
     KvResidentMirrorCore(KvResidentMirrorCore&& other) noexcept;
     KvResidentMirrorCore& operator=(KvResidentMirrorCore&& other) noexcept;
 
-    int ensure_pages(int target_pages);
+    int ensure_pages(int target_pages, Stream stream = nullptr);
     void reset() noexcept;
 
     int slab_pages() const noexcept { return layout_.slab_pages; }

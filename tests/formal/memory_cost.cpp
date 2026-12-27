@@ -59,11 +59,12 @@ int main() {
     const bool headroom_ok = (a > 0) && (c > 0) && (static_cast<Wide>(c) + d <= b);
     __CPROVER_assert(seppia::vram::has_ram_headroom_bytes(a, b, c, d) == headroom_ok,
                      "has_ram_headroom_bytes admits exactly positive requests leaving headroom");
-    const std::size_t resize_peak = seppia::vram::arena_resize_peak_bytes(a, b);
-    __CPROVER_assert(resize_peak == (a > b ? a : b),
-                     "single-peak arena resize peak equals max of old and new extents");
-    __CPROVER_assert(static_cast<Wide>(resize_peak) <= static_cast<Wide>(a) + b,
-                     "single-peak arena resize never exceeds simultaneous old plus new");
+    __CPROVER_assert(a > b || seppia::vram::usable_with_floor(a, c, d, e, 0) <=
+                                  seppia::vram::usable_with_floor(b, c, d, e, 0),
+                     "usable_with_floor is monotonically non-decreasing in free_bytes");
+    __CPROVER_assert(c > d || seppia::gpu::unbacked_growth_bytes(a, b, d) <=
+                                  seppia::gpu::unbacked_growth_bytes(a, b, c),
+                     "unbacked_growth_bytes is monotonically non-increasing in reclaimable");
     const std::size_t reclaim_need = seppia::vram::vram_reclaim_deficit_bytes(a, b);
     __CPROVER_assert(reclaim_need == (a > b ? a - b : static_cast<std::size_t>(0)),
                      "vram_reclaim_deficit_bytes computes exact uncovered shortfall without wrap");

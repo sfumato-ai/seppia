@@ -492,8 +492,10 @@ std::size_t query_pagefile_growth_bytes() noexcept {
                           static_cast<ULONG>(storage.size()), &ret_len);
         if (status >= 0) break;
         if (status != k_status_info_length_mismatch) return 0;
-        const std::size_t next = std::max(cap * 2, static_cast<std::size_t>(ret_len));
-        if (next <= cap || next > k_pagefile_info_max_bytes) return 0;
+        const std::size_t need = static_cast<std::size_t>(ret_len);
+        if (need > k_pagefile_info_max_bytes) return 0;
+        const std::size_t next = std::min(k_pagefile_info_max_bytes, std::max(cap * 2, need));
+        if (next <= cap) return 0;
         cap = next;
     }
     if (status < 0 || ret_len > storage.size()) return 0;

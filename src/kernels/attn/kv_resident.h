@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/common/slot_input.h"
+#include "seppia/memory_cost.h"
 #include "seppia/types.h"
 
 #include <cstddef>
@@ -9,7 +10,7 @@
 
 namespace seppia::kernels::attn {
 
-inline constexpr int k_kv_resident_slab_pages = 512;
+inline constexpr int k_kv_resident_slab_pages = vram::k_kv_resident_slab_pages;
 inline constexpr int k_kv_resident_page_tokens = 16;
 inline constexpr int32_t k_kv_resident_absent = -1;
 inline constexpr int32_t k_kv_resident_pending = -2;

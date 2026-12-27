@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/checked.h"
+#include "seppia/memory_cost.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -50,8 +51,9 @@ constexpr ReclaimStep next_reclaim_step(const ReclaimState& state) {
     }
     const std::size_t required =
         checked::add(state.need_bytes, state.required_floor.value_or(0));
-    if (*state.free_vram_bytes >= required) return {};
-    const std::size_t deficit = required - *state.free_vram_bytes;
+    const std::size_t deficit =
+        vram::vram_reclaim_deficit_bytes(required, *state.free_vram_bytes);
+    if (deficit == 0) return {};
     if (state.reservoir_bytes > 0) return {ReclaimAction::clear_reservoir, deficit, 0};
     if (state.can_release_scratch) return {ReclaimAction::release_scratch, deficit, 0};
     if (state.can_clear_caches) return {ReclaimAction::clear_caches, deficit, 0};

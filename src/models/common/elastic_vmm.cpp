@@ -608,7 +608,7 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
     for (Stream aux : ctx.aux_sync_streams) {
         if (aux != nullptr && aux != ctx.stream) cuda::sync_setup(aux);
     }
-    if (spill) spill->fence_lending();
+    if (spill) spill->fence_lending(ctx.stream);
     const std::size_t elastic_headroom_bytes =
         (!ctx.is_initial_map && !cache.layers.empty())
             ? (ctx.elastic_headroom_bytes > 0

@@ -56,7 +56,6 @@ void test_pinned_ring_h2d_poison_under_delay() {
         for (std::size_t i = 0; i < k_elems; ++i) s1.span()[i] = expected_word(i, k_seed1);
         s1.copy_h2d_and_commit(dev1.get(), k_elems, copy_stream.get());
     }
-    // Re-acquiring slot 0 while copy_stream is delayed MUST await slot 0's event before poison.
     {
         auto s0_reuse = ring.acquire();
         for (std::size_t i = 0; i < k_elems; ++i) s0_reuse.span()[i] = expected_word(i, k_seed2);
@@ -99,7 +98,6 @@ void test_pinned_ring_d2h_and_unwind() {
         SEPPIA_TEST_EQ(host_view[i], expected_word(i, k_seed));
     }
 
-    // Exception unwind mid-DMA must drain copy_stream before ring/host buffer destruction.
     bool caught = false;
     try {
         auto ephemeral_ring =
@@ -118,7 +116,6 @@ void test_pinned_ring_d2h_and_unwind() {
         SEPPIA_TEST_EQ(out[i], expected_word(i, k_seed ^ 7u));
     }
 
-    // Disjoint slot exclusivity: double-leasing an active slot must fail closed.
     bool double_lease_rejected = false;
     {
         auto s0 = ring.acquire();
@@ -168,7 +165,6 @@ void test_stream_drain_unwind() {
         SEPPIA_TEST_EQ(out[i], expected_word(i, k_seed));
     }
 
-    // Default stream (nullptr == CUDA stream 0) MUST arm and drain on unwind.
     bool caught_s0 = false;
     try {
         for (std::size_t i = 0; i < k_elems; ++i) words[i] = expected_word(i, k_seed_s0);
@@ -202,7 +198,6 @@ void test_dma_slot_default_stream_and_cross_stream_affinity() {
     auto ring = cuda::PinnedRing<uint32_t>::create(1, k_elems, 0, cuda::PinMode::allow_unpinned);
     SEPPIA_TEST_EQ(ring.ready_count(), std::size_t{1});
 
-    // 1. DmaSlot unwind on default stream (nullptr == stream 0) MUST drain before slot reuse.
     constexpr uint32_t k_seed_s0 = 0x11223344u;
     bool caught_s0 = false;
     try {
@@ -223,7 +218,6 @@ void test_dma_slot_default_stream_and_cross_stream_affinity() {
         SEPPIA_TEST_EQ(out_s0[i], expected_word(i, k_seed_s0));
     }
 
-    // 2. Cross-stream enqueue (s1 -> s2) MUST fail closed and unwind-drain s1.
     constexpr uint32_t k_seed_enq = 0x55667788u;
     bool caught_cross_enq = false;
     try {
@@ -244,7 +238,6 @@ void test_dma_slot_default_stream_and_cross_stream_affinity() {
         SEPPIA_TEST_EQ(out_enq[i], expected_word(i, k_seed_enq));
     }
 
-    // 3. Cross-stream commit (s1 -> s2) MUST fail closed and unwind-drain s1.
     constexpr uint32_t k_seed_com = 0x99AABBCCu;
     bool caught_cross_com = false;
     try {
@@ -296,7 +289,6 @@ void test_doorbell_gpu_roundtrip_and_abort_recover() {
     SEPPIA_TEST_EQ(observed_meta.load(), k_meta);
     SEPPIA_TEST_EQ(obs_done.download()[0], k_ticket);
 
-    // Uncommitted scope unwind MUST set bell->abort=1 and fail closed until recover().
     {
         auto scope = bell.open_window();
         SEPPIA_TEST_CHECK(bell.is_window_active());
@@ -316,7 +308,6 @@ void test_doorbell_gpu_roundtrip_and_abort_recover() {
     bell.recover(nullptr);
     SEPPIA_TEST_EQ(bell.host_ptr()->abort, uint32_t{0});
 
-    // commit_stream(nullptr) MUST synchronize default stream 0 so the delayed ring is served 1/1.
     observed_meta.store(0u, std::memory_order_release);
     rings_served.store(0, std::memory_order_release);
     DeviceArray<uint32_t> obs_done_s0 = DeviceArray<uint32_t>::zeroed(1);
@@ -344,7 +335,6 @@ void test_skewed_multistream_live_owners() {
     auto copy_stream = cuda::OwnedStream::create();
     DeviceArray<uint64_t> sink = DeviceArray<uint64_t>::uninit(1);
 
-    // 1. Live KvResident with skewed delayed compute_stream.
     {
         const std::array<model::KvResidentPlaneSpec, 2> planes{{
             {.k_page_stride_bytes = 2048, .v_page_stride_bytes = 2048, .aux_page_stride_bytes = 0,
@@ -374,7 +364,6 @@ void test_skewed_multistream_live_owners() {
         kv.release();
     }
 
-    // 2. Live Sampler on delayed compute_stream.
     {
         constexpr int k_vocab = 256;
         models::Sampler sampler;
@@ -389,7 +378,6 @@ void test_skewed_multistream_live_owners() {
         SEPPIA_TEST_EQ(res.token_id, 42);
     }
 
-    // 3. Live LogprobCapture (PinnedRing<float>) on delayed compute_stream.
     {
         constexpr int k_vocab = 64;
         models::LogprobCapture cap;
@@ -410,7 +398,6 @@ void test_skewed_multistream_live_owners() {
         SEPPIA_TEST_EQ(emitted, 1);
     }
 
-    // 4. Live Uploader staging upload onto delayed copy_stream.
     {
         constexpr std::size_t k_bytes = std::size_t{512} << 10;
         std::vector<uint32_t> host_src(k_bytes / sizeof(uint32_t));
@@ -431,7 +418,6 @@ void test_skewed_multistream_live_owners() {
         }};
         const auto stats = uploader.upload(slices, copy_stream.get());
         SEPPIA_TEST_EQ(stats.bytes, k_bytes);
-        // Immediate poison of host_src after upload() returns to verify Uploader synced/staged safely.
         std::fill(host_src.begin(), host_src.end(), 0xDEADDEADu);
         cuda::sync_download(copy_stream.get());
         const auto out = dst.download();
@@ -440,7 +426,6 @@ void test_skewed_multistream_live_owners() {
         }
     }
 
-    // 5. Live SuffixDrafter (PinnedRing<int32_t> + ActivityFence) on delayed compute_stream.
     {
         draft::Settings ds{};
         ds.max_tokens = 8;
@@ -451,7 +436,6 @@ void test_skewed_multistream_live_owners() {
         const auto prop = drafter->propose(40, static_cast<int>(prompt.size()), 0.0f, 0,
                                            compute_stream.get());
         SEPPIA_TEST_CHECK(prop.tokens_dev != nullptr);
-        // Destroy drafter immediately while delayed stream runs to verify PinnedRing/Event drain.
         drafter.reset();
     }
 

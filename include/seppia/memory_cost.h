@@ -41,11 +41,6 @@ constexpr bool has_ram_headroom_bytes(std::size_t total_bytes, std::size_t avail
            (avail_bytes - need_bytes) >= headroom_bytes;
 }
 
-constexpr std::size_t arena_resize_peak_bytes(std::size_t old_bytes,
-                                              std::size_t new_bytes) noexcept {
-    return old_bytes > new_bytes ? old_bytes : new_bytes;
-}
-
 constexpr std::size_t vram_reclaim_deficit_bytes(std::size_t need_bytes,
                                                  std::size_t free_bytes) noexcept {
     return sat_sub(need_bytes, free_bytes);
