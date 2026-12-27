@@ -7,6 +7,7 @@ option(SEPPIA_BUILD_TESTS "Build Seppia test targets" ON)
 option(SEPPIA_BUILD_CLI "Build Seppia CLI binary" ON)
 option(SEPPIA_STATIC_CRT "Link Windows standalone CLI with static MSVC CRT (/MT) and static cudart (disables COMPONENT sdk)" OFF)
 option(SEPPIA_ENABLE_FAULT_INJECTION "Enable internal test/chaos fault injection hooks" ${SEPPIA_BUILD_TESTS})
+option(SEPPIA_BUILD_CUPTI_LEDGER "Build Linux CUPTI kernel launch ledger injection .so" OFF)
 option(SEPPIA_WARNINGS_AS_ERRORS "Treat compiler warnings as errors on Seppia targets" OFF)
 
 if(SEPPIA_STATIC_CRT)
@@ -1349,6 +1350,7 @@ if(SEPPIA_BUILD_TESTS)
   target_include_directories(test_serve_i18n PRIVATE "${CMAKE_BINARY_DIR}/generated")
   seppia_add_test(cpu concurrency tests/cpu/engine/concurrency.cpp seppia_contract_runtime seppia_serve seppia_tier_host seppia_models_common_host seppia_model_inkling2_host seppia_model_qwen4_host seppia_model_deepseek_host httplib::httplib nlohmann_json::nlohmann_json MT RUN_SERIAL TIMEOUT 180)
   seppia_add_test(cpu quant_concurrency tests/cpu/weights/quant_concurrency.cpp seppia_models_common_host MT)
+  seppia_add_test(cpu quant_host_contract tests/cpu/weights/quant_host_contract.cpp seppia_gpu_host seppia_core_host MT)
   seppia_add_test(cpu stack_headroom tests/cpu/core/stack_headroom.cpp seppia_cli_args_host seppia_serve seppia_engine_host seppia_model_inkling2_host seppia_model_qwen4_host seppia_model_deepseek_host seppia_models_common_host seppia_text nlohmann_json::nlohmann_json MT)
   seppia_add_test(cpu fuzz_corpus_replay tests/fuzz/fuzz_corpus_replay.cpp seppia_contract_runtime seppia_serve seppia_image seppia_tier_host seppia_text seppia_core_host httplib::httplib nlohmann_json::nlohmann_json MT)
   target_compile_definitions(test_fuzz_corpus_replay PRIVATE SEPPIA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
@@ -1400,6 +1402,43 @@ if(SEPPIA_BUILD_TESTS)
       add_executable(vram_balloon tools/vram_balloon.cu)
       target_link_libraries(vram_balloon PRIVATE ${_seppia_cudart_target})
       seppia_apply_warnings(vram_balloon)
+    endif()
+
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      find_path(SEPPIA_CUPTI_INCLUDE_DIR cupti.h
+        HINTS ${CUDAToolkit_CUPTI_INCLUDE_DIR} ${CUDAToolkit_INCLUDE_DIRS}
+              "${CUDAToolkit_ROOT}/include" "${CUDAToolkit_ROOT}/extras/CUPTI/include"
+      )
+      find_library(SEPPIA_CUPTI_LIBRARY cupti
+        HINTS "${CUDAToolkit_LIBRARY_DIR}" "${CUDAToolkit_ROOT}/lib64"
+              "${CUDAToolkit_ROOT}/extras/CUPTI/lib64"
+      )
+      if(SEPPIA_CUPTI_INCLUDE_DIR AND SEPPIA_CUPTI_LIBRARY)
+        add_library(cupti_kernel_ledger SHARED tools/cupti_kernel_ledger.cpp)
+        target_include_directories(cupti_kernel_ledger PRIVATE
+          "${SEPPIA_CUPTI_INCLUDE_DIR}"
+          ${CUDAToolkit_INCLUDE_DIRS}
+        )
+        target_link_libraries(cupti_kernel_ledger PRIVATE "${SEPPIA_CUPTI_LIBRARY}" Threads::Threads)
+        set(_cupti_act_h "${SEPPIA_CUPTI_INCLUDE_DIR}/cupti_activity.h")
+        if(EXISTS "${_cupti_act_h}")
+          file(STRINGS "${_cupti_act_h}" _cupti_kernel_lines REGEX "\\}[ \t]*CUpti_ActivityKernel[0-9]+;")
+          if(_cupti_kernel_lines)
+            list(GET _cupti_kernel_lines -1 _cupti_kernel_last)
+            if(_cupti_kernel_last MATCHES "(CUpti_ActivityKernel[0-9]+)")
+              target_compile_definitions(cupti_kernel_ledger PRIVATE
+                SEPPIA_CUPTI_KERNEL_RECORD=${CMAKE_MATCH_1}
+              )
+            endif()
+          endif()
+        endif()
+        seppia_apply_warnings(cupti_kernel_ledger)
+      elseif(SEPPIA_BUILD_CUPTI_LEDGER)
+        message(FATAL_ERROR
+          "SEPPIA_BUILD_CUPTI_LEDGER=ON requires CUPTI (cupti.h and libcupti) on Linux")
+      endif()
+    elseif(SEPPIA_BUILD_CUPTI_LEDGER)
+      message(FATAL_ERROR "SEPPIA_BUILD_CUPTI_LEDGER=ON is only supported on Linux")
     endif()
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -1523,6 +1562,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 model_runtime_warm_batch_contract tests/l0/model_runtime_warm_batch_contract.cpp ${seppia_family_runtimes} seppia_models_registry_host seppia_gpu_cuda nlohmann_json::nlohmann_json SANITIZER_LIFECYCLE)
     seppia_add_test(l0 kv_all12_matrix tests/l0/kv_all12_matrix.cpp seppia_kernels_attn seppia_gpu_cuda SANITIZER_KERNEL)
     seppia_add_test(l0 quant_all_loaders tests/l0/quant_all_loaders.cpp seppia_nn seppia_kernels_dense seppia_kernels_moe seppia_gpu_cuda seppia_models_common SANITIZER_KERNEL)
+    seppia_add_test(l0 quant_kernel_contract tests/l0/quant_kernel_contract.cpp seppia_nn seppia_kernels_dense seppia_kernels_moe seppia_kernels_attn seppia_kernels_rope seppia_kernels_gdn seppia_kernels_norm seppia_gpu_cuda seppia_models_common_host SANITIZER_KERNEL)
     seppia_add_test(l0 lora_quant_and_steering tests/l0/lora_quant_and_steering.cpp seppia_lora seppia_edit seppia_nn seppia_kernels_dense seppia_model_deepseek seppia_gpu_cuda seppia_models_common_host SANITIZER_KERNEL)
 
     seppia_add_test(l1 model_contract tests/l1/model_contract.cpp seppia_engine_cuda)

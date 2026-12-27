@@ -49,8 +49,17 @@ inline constexpr auto k_vision_format_names =
         {"int8", VisionFormat::int8},
         {"nvfp4", VisionFormat::nvfp4},
         {"int4", VisionFormat::int4},
-        {"w4a8", VisionFormat::int4},
     });
+inline constexpr std::size_t k_vision_format_count = k_vision_format_names.size();
+static_assert(static_cast<uint8_t>(VisionFormat::auto_pick) == 0);
+static_assert(k_vision_format_count == 7);
+static_assert(static_cast<std::size_t>(VisionFormat::int4) + 1 == k_vision_format_count);
+static_assert([]() constexpr noexcept {
+    for (std::size_t i = 0; i < k_vision_format_count; ++i) {
+        if (static_cast<std::size_t>(k_vision_format_names[i].second) != i) return false;
+    }
+    return true;
+}());
 
 inline constexpr auto k_vision_mode_names =
     std::to_array<std::pair<std::string_view, VisionMode>>({
@@ -169,6 +178,7 @@ constexpr std::string_view name_of(Preset preset) noexcept { return lookup_name(
 constexpr std::optional<Preset> parse(std::string_view s) noexcept { return lookup_value(k_preset_names, s); }
 constexpr std::string_view name_of(VisionFormat fmt) noexcept { return lookup_name(k_vision_format_names, fmt); }
 constexpr std::optional<VisionFormat> parse_vision(std::string_view s) noexcept {
+    if (s == "w4a8") return VisionFormat::int4;
     return lookup_value(k_vision_format_names, s);
 }
 constexpr std::string_view name_of(VisionMode mode) noexcept { return lookup_name(k_vision_mode_names, mode); }

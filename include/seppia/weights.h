@@ -61,6 +61,52 @@ enum class Storage : uint8_t {
 
 static_assert(static_cast<uint8_t>(Storage::nvfp4_ggml) == 21);
 
+inline constexpr auto k_storage_names = std::to_array<std::pair<std::string_view, Storage>>({
+    {"f32", Storage::f32},
+    {"f16", Storage::f16},
+    {"bf16", Storage::bf16},
+    {"fp8_e4m3", Storage::fp8_e4m3},
+    {"u8", Storage::u8},
+    {"i8", Storage::i8},
+    {"i16", Storage::i16},
+    {"i32", Storage::i32},
+    {"i64", Storage::i64},
+    {"q4_0", Storage::q4_0},
+    {"q4_1", Storage::q4_1},
+    {"q5_0", Storage::q5_0},
+    {"q8_0", Storage::q8_0},
+    {"q2_k", Storage::q2_k},
+    {"q3_k", Storage::q3_k},
+    {"q4_k", Storage::q4_k},
+    {"q5_k", Storage::q5_k},
+    {"q6_k", Storage::q6_k},
+    {"iq4_nl", Storage::iq4_nl},
+    {"iq4_xs", Storage::iq4_xs},
+    {"mxfp4", Storage::mxfp4},
+    {"nvfp4_ggml", Storage::nvfp4_ggml},
+    {"fp8_e5m2", Storage::fp8_e5m2},
+    {"fp8_e8m0", Storage::fp8_e8m0},
+    {"q5_1", Storage::q5_1},
+    {"q2_0", Storage::q2_0},
+    {"iq1_s", Storage::iq1_s},
+    {"iq1_m", Storage::iq1_m},
+    {"iq2_xxs", Storage::iq2_xxs},
+    {"iq2_xs", Storage::iq2_xs},
+    {"iq2_s", Storage::iq2_s},
+    {"iq3_xxs", Storage::iq3_xxs},
+    {"iq3_s", Storage::iq3_s},
+    {"mxfp8_ggml", Storage::mxfp8_ggml},
+});
+inline constexpr std::size_t k_storage_count = k_storage_names.size();
+static_assert(k_storage_count == 34);
+static_assert(static_cast<std::size_t>(Storage::mxfp8_ggml) + 1 == k_storage_count);
+static_assert([]() constexpr noexcept {
+    for (std::size_t i = 0; i < k_storage_count; ++i) {
+        if (static_cast<std::size_t>(k_storage_names[i].second) != i) return false;
+    }
+    return true;
+}());
+
 constexpr bool is_float_storage(Storage s) noexcept {
     return s == Storage::bf16 || s == Storage::f16 || s == Storage::f32;
 }
@@ -136,7 +182,15 @@ inline constexpr auto k_dense_names = std::to_array<std::pair<std::string_view, 
     {"iq3_xxs", DenseFormat::iq3_xxs},
     {"iq3_s", DenseFormat::iq3_s},
 });
-static_assert(k_dense_names.size() == 30);
+inline constexpr std::size_t k_dense_format_count = k_dense_names.size();
+static_assert(k_dense_format_count == 30);
+static_assert(static_cast<std::size_t>(DenseFormat::iq3_s) + 1 == k_dense_format_count);
+static_assert([]() constexpr noexcept {
+    for (std::size_t i = 0; i < k_dense_format_count; ++i) {
+        if (static_cast<std::size_t>(k_dense_names[i].second) != i) return false;
+    }
+    return true;
+}());
 
 using kernels::ExpertFormat;
 static_assert(static_cast<uint8_t>(ExpertFormat::exl3) == 17);
@@ -172,7 +226,15 @@ inline constexpr auto k_expert_names = std::to_array<std::pair<std::string_view,
     {"iq3_s", ExpertFormat::iq3_s},
     {"mxfp8_block32", ExpertFormat::mxfp8_block32},
 });
-static_assert(k_expert_names.size() == 29);
+inline constexpr std::size_t k_expert_format_count = k_expert_names.size();
+static_assert(k_expert_format_count == 29);
+static_assert(static_cast<std::size_t>(ExpertFormat::mxfp8_block32) + 1 == k_expert_format_count);
+static_assert([]() constexpr noexcept {
+    for (std::size_t i = 0; i < k_expert_format_count; ++i) {
+        if (static_cast<std::size_t>(k_expert_names[i].second) != i) return false;
+    }
+    return true;
+}());
 
 enum class Exl3DenseMode : uint8_t {
     native = 0,
@@ -203,6 +265,83 @@ enum class DenseLayout : uint8_t {
     row_major = 0,
     s8tc_16x32 = 1,
 };
+
+inline constexpr auto k_dense_layout_names =
+    std::to_array<std::pair<std::string_view, DenseLayout>>({
+        {"row_major", DenseLayout::row_major},
+        {"s8tc_16x32", DenseLayout::s8tc_16x32},
+    });
+inline constexpr std::size_t k_dense_layout_count = k_dense_layout_names.size();
+static_assert(k_dense_layout_count == 2);
+static_assert(static_cast<std::size_t>(DenseLayout::s8tc_16x32) + 1 == k_dense_layout_count);
+static_assert([]() constexpr noexcept {
+    for (std::size_t i = 0; i < k_dense_layout_count; ++i) {
+        if (static_cast<std::size_t>(k_dense_layout_names[i].second) != i) return false;
+    }
+    return true;
+}());
+
+inline constexpr auto k_expert_layout_names =
+    std::to_array<std::pair<std::string_view, ExpertLayout>>({
+        {"row_major", ExpertLayout::row_major},
+        {"s8tc_16x256", ExpertLayout::s8tc_16x256},
+        {"mxfp4_col_g32", ExpertLayout::mxfp4_col_g32},
+    });
+inline constexpr std::size_t k_expert_layout_count = k_expert_layout_names.size();
+static_assert(k_expert_layout_count == 3);
+static_assert(static_cast<std::size_t>(ExpertLayout::mxfp4_col_g32) + 1 == k_expert_layout_count);
+static_assert([]() constexpr noexcept {
+    for (std::size_t i = 0; i < k_expert_layout_count; ++i) {
+        if (static_cast<std::size_t>(k_expert_layout_names[i].second) != i) return false;
+    }
+    return true;
+}());
+
+inline constexpr auto k_gate_up_layout_names =
+    std::to_array<std::pair<std::string_view, GateUpLayout>>({
+        {"interleaved", GateUpLayout::interleaved},
+        {"split", GateUpLayout::split},
+        {"nongated", GateUpLayout::nongated},
+    });
+inline constexpr std::size_t k_gate_up_layout_count = k_gate_up_layout_names.size();
+static_assert(k_gate_up_layout_count == 3);
+static_assert(static_cast<std::size_t>(GateUpLayout::nongated) + 1 == k_gate_up_layout_count);
+static_assert([]() constexpr noexcept {
+    for (std::size_t i = 0; i < k_gate_up_layout_count; ++i) {
+        if (static_cast<std::size_t>(k_gate_up_layout_names[i].second) != i) return false;
+    }
+    return true;
+}());
+
+inline constexpr auto k_moe_act_names = std::to_array<std::pair<std::string_view, MoeAct>>({
+    {"swiglu", MoeAct::swiglu},
+    {"squared_relu_tanh", MoeAct::squared_relu_tanh},
+});
+inline constexpr std::size_t k_moe_act_count = k_moe_act_names.size();
+static_assert(k_moe_act_count == 2);
+static_assert(static_cast<std::size_t>(MoeAct::squared_relu_tanh) + 1 == k_moe_act_count);
+static_assert([]() constexpr noexcept {
+    for (std::size_t i = 0; i < k_moe_act_count; ++i) {
+        if (static_cast<std::size_t>(k_moe_act_names[i].second) != i) return false;
+    }
+    return true;
+}());
+
+inline constexpr auto k_exl3_codebook_names =
+    std::to_array<std::pair<std::string_view, Exl3Codebook>>({
+        {"inst3", Exl3Codebook::inst3},
+        {"mcg", Exl3Codebook::mcg},
+        {"mul1", Exl3Codebook::mul1},
+    });
+inline constexpr std::size_t k_exl3_codebook_count = k_exl3_codebook_names.size();
+static_assert(k_exl3_codebook_count == 3);
+static_assert(static_cast<std::size_t>(Exl3Codebook::mul1) + 1 == k_exl3_codebook_count);
+static_assert([]() constexpr noexcept {
+    for (std::size_t i = 0; i < k_exl3_codebook_count; ++i) {
+        if (static_cast<std::size_t>(k_exl3_codebook_names[i].second) != i) return false;
+    }
+    return true;
+}());
 
 enum class Nvfp4ActMode : uint8_t {
     auto_pick = 0,
@@ -356,9 +495,31 @@ constexpr std::optional<std::size_t> dense_scale_row_bytes(const Dense& w) noexc
             return ((static_cast<std::size_t>(w.cols) + 127u) / 128u) * sizeof(float);
         case DenseFormat::nvfp4:
             return static_cast<std::size_t>(w.cols / 16);
-        default:
+        case DenseFormat::bf16:
+        case DenseFormat::q4_0:
+        case DenseFormat::q5_0:
+        case DenseFormat::q2_k:
+        case DenseFormat::q3_k:
+        case DenseFormat::q4_k:
+        case DenseFormat::q5_k:
+        case DenseFormat::q6_k:
+        case DenseFormat::iq4_nl:
+        case DenseFormat::iq4_xs:
+        case DenseFormat::mxfp4:
+        case DenseFormat::exl3:
+        case DenseFormat::q4_1:
+        case DenseFormat::q5_1:
+        case DenseFormat::q2_0:
+        case DenseFormat::iq1_s:
+        case DenseFormat::iq1_m:
+        case DenseFormat::iq2_xxs:
+        case DenseFormat::iq2_xs:
+        case DenseFormat::iq2_s:
+        case DenseFormat::iq3_xxs:
+        case DenseFormat::iq3_s:
             return std::nullopt;
     }
+    return std::nullopt;
 }
 
 }  // namespace detail
@@ -566,6 +727,11 @@ inline void validate_expert(const Expert& e, int hidden, int inter, int experts,
     check_role(e.w2_format, e.w2_layout, e.w2_scale, e.gate_up, false, hidden, inter, inter);
 }
 
+constexpr std::string_view name_of(Storage s) noexcept { return lookup_name(k_storage_names, s); }
+constexpr std::optional<Storage> parse_storage(std::string_view s) noexcept {
+    return lookup_value(k_storage_names, s);
+}
+
 constexpr std::string_view name_of(DenseFormat fmt) noexcept { return lookup_name(k_dense_names, fmt); }
 constexpr std::optional<DenseFormat> parse_dense(std::string_view s) noexcept {
     return lookup_value(k_dense_names, s);
@@ -581,6 +747,41 @@ constexpr std::string_view name_of(Exl3DenseMode mode) noexcept {
 }
 constexpr std::optional<Exl3DenseMode> parse_exl3_dense(std::string_view s) noexcept {
     return lookup_value(k_exl3_dense_names, s);
+}
+
+constexpr std::string_view name_of(DenseLayout layout) noexcept {
+    return lookup_name(k_dense_layout_names, layout);
+}
+constexpr std::optional<DenseLayout> parse_dense_layout(std::string_view s) noexcept {
+    return lookup_value(k_dense_layout_names, s);
+}
+
+constexpr std::string_view name_of(ExpertLayout layout) noexcept {
+    return lookup_name(k_expert_layout_names, layout);
+}
+constexpr std::optional<ExpertLayout> parse_expert_layout(std::string_view s) noexcept {
+    return lookup_value(k_expert_layout_names, s);
+}
+
+constexpr std::string_view name_of(GateUpLayout layout) noexcept {
+    return lookup_name(k_gate_up_layout_names, layout);
+}
+constexpr std::optional<GateUpLayout> parse_gate_up_layout(std::string_view s) noexcept {
+    return lookup_value(k_gate_up_layout_names, s);
+}
+
+constexpr std::string_view name_of(MoeAct act) noexcept {
+    return lookup_name(k_moe_act_names, act);
+}
+constexpr std::optional<MoeAct> parse_moe_act(std::string_view s) noexcept {
+    return lookup_value(k_moe_act_names, s);
+}
+
+constexpr std::string_view name_of(Exl3Codebook cb) noexcept {
+    return lookup_name(k_exl3_codebook_names, cb);
+}
+constexpr std::optional<Exl3Codebook> parse_exl3_codebook(std::string_view s) noexcept {
+    return lookup_value(k_exl3_codebook_names, s);
 }
 
 constexpr std::optional<std::size_t> storage_bytes(Storage type, std::size_t row_elems,

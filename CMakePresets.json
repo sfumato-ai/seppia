@@ -76,6 +76,16 @@
       }
     },
     {
+      "name": "gpu-cov",
+      "inherits": "dev",
+      "displayName": "GPU kernel launch ledger coverage build (CUPTI injection .so)",
+      "binaryDir": "${sourceDir}/build/gpu-cov",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "SEPPIA_BUILD_CUPTI_LEDGER": "ON"
+      }
+    },
+    {
       "name": "release",
       "inherits": "dev",
       "displayName": "Release build (sm_86, sm_89, sm_120, CLI only)",
@@ -142,6 +152,10 @@
       "configurePreset": "sm121"
     },
     {
+      "name": "gpu-cov",
+      "configurePreset": "gpu-cov"
+    },
+    {
       "name": "release",
       "configurePreset": "release"
     },
@@ -182,6 +196,21 @@
       "filter": {
         "include": {
           "label": "cpu"
+        }
+      }
+    },
+    {
+      "name": "gpu-cov",
+      "configurePreset": "gpu-cov",
+      "execution": {
+        "jobs": 1
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "filter": {
+        "include": {
+          "label": "l0"
         }
       }
     },

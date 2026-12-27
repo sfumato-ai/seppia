@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -18,9 +19,11 @@ import gate_contract as gc  # noqa: E402
 ROOT = gc.ROOT
 
 # Monotonic Phase A axis activation (Wave T0 -> T1 -> T2 -> T3 -> deleted in T4 when M1..M10 lock).
-PHASE_A_AXES: frozenset[str] = frozenset({"M3", "M4_static", "M5", "M6_mt", "M7", "M8", "M9", "M10"})
+PHASE_A_AXES: frozenset[str] = frozenset(
+    {"M2", "M3", "M4_static", "M5", "M6_draft", "M6_mt", "M7", "M8", "M9", "M10"}
+)
 ALL_KNOWN_AXES: frozenset[str] = frozenset(
-    {"M1", "M2", "M3", "M4", "M4_static", "M5", "M6", "M6_mt", "M7", "M8", "M9", "M10"}
+    {"M1", "M2", "M3", "M4", "M4_static", "M5", "M6", "M6_draft", "M6_mt", "M7", "M8", "M9", "M10"}
 )
 
 CPP_EXTS = frozenset({".h", ".hpp", ".cuh", ".cpp", ".cc", ".cu", ".c"})
@@ -91,6 +94,12 @@ _LEGACY_ROUTE_HELPERS: tuple[str, ...] = (
 )
 _RAW_ROUTE_CMP_RE = re.compile(r'\b(?:req\.path|req_path|path|p)\s*==\s*"/')
 _SEED_LINE_RE = re.compile(r"^[A-Za-z0-9_.-]+\s+0x[0-9a-fA-F]+\s+[A-Za-z0-9_.:=-]+\s+[A-Za-z0-9_#.:/-]+$")
+_DEFAULT_LABEL_RE = re.compile(r"\bdefault\s*:")
+_GPU_PROFILE_SM_RE = re.compile(r'"(sm_\d+[af]?)"')
+_CUPTI_LEDGER_FILENAME_RE = re.compile(r"^cupti(?:_[A-Za-z0-9_.-]+)?\.\d+\.jsonl$")
+_REQUIRED_GPU_PROFILE_ARCHS: frozenset[str] = frozenset(
+    {"sm_80", "sm_86", "sm_87", "sm_89", "sm_120", "sm_120a", "sm_121"}
+)
 _LEGACY_L0_HEADERS: tuple[str, ...] = (
     "tests/l0/l0_common.h",
     "tests/l0/test_gpu_utils.h",
@@ -284,6 +293,204 @@ def extract_sm_archs(repo_root: Path) -> set[str]:
             if t:
                 archs.add(f"sm_{t}")
     return archs
+
+
+def extract_gpu_profile_archs(repo_root: Path) -> set[str]:
+    gp = repo_root / "tests" / "common" / "gpu_profiles.h"
+    if not gp.is_file():
+        return set()
+    clean = strip_cpp_comments_keep_strings(gp.read_text(encoding="utf-8", errors="replace"))
+    return set(_GPU_PROFILE_SM_RE.findall(clean))
+
+
+def check_m2_static(repo_root: Path) -> list[str]:
+    errors: list[str] = []
+    enum_header_checks: tuple[tuple[str, tuple[str, ...]], ...] = (
+        (
+            "include/seppia/weights.h",
+            (
+                "k_storage_count",
+                "k_dense_format_count",
+                "k_expert_format_count",
+                "k_dense_layout_count",
+                "k_expert_layout_count",
+                "k_gate_up_layout_count",
+                "k_moe_act_count",
+                "k_exl3_codebook_count",
+            ),
+        ),
+        ("include/seppia/gpu.h", ("k_vision_format_count", "parse_vision")),
+        ("include/seppia/kv.h", ("k_format_count",)),
+        ("include/seppia/draft.h", ("k_kind_count",)),
+    )
+    for rel, required_syms in enum_header_checks:
+        hp = repo_root / rel
+        if not hp.is_file():
+            errors.append(f"M2: missing header {rel}")
+            continue
+        clean = strip_cpp_comments_keep_strings(hp.read_text(encoding="utf-8", errors="replace"))
+        if _DEFAULT_LABEL_RE.search(clean):
+            errors.append(f"M2: {rel} contains 'default:' label (contract switches must be exhaustive)")
+        if "static_assert" not in clean:
+            errors.append(f"M2: {rel} missing enum contiguity static_assert")
+        for sym in required_syms:
+            if sym not in clean:
+                errors.append(f"M2: {rel} missing single-source enum symbol '{sym}'")
+
+    gp_archs = extract_gpu_profile_archs(repo_root)
+    if not gp_archs:
+        errors.append("M2: tests/common/gpu_profiles.h missing or defines 0 SM profiles")
+    else:
+        missing_req = sorted(_REQUIRED_GPU_PROFILE_ARCHS - gp_archs)
+        if missing_req:
+            errors.append(f"M2: tests/common/gpu_profiles.h missing required SM profile(s): {missing_req}")
+        preset_archs = extract_sm_archs(repo_root)
+        missing_presets = sorted(preset_archs - gp_archs)
+        if missing_presets:
+            errors.append(
+                f"M2: tests/common/gpu_profiles.h missing CMakePresets.json SM arch(s): {missing_presets}"
+            )
+
+    presets_path = repo_root / "CMakePresets.json"
+    if not presets_path.is_file():
+        errors.append("M2: CMakePresets.json missing")
+    else:
+        doc = json.loads(presets_path.read_text(encoding="utf-8"))
+        cfg_names = {c.get("name") for c in doc.get("configurePresets", []) if isinstance(c, dict)}
+        if "gpu-cov" not in cfg_names:
+            errors.append("M2: CMakePresets.json missing 'gpu-cov' configurePreset")
+
+    if not (repo_root / "tools" / "cupti_kernel_ledger.cpp").is_file():
+        errors.append("M2: tools/cupti_kernel_ledger.cpp missing")
+
+    cmake_path = repo_root / "CMakeLists.txt"
+    if cmake_path.is_file():
+        tests = extract_cmake_tests(cmake_path.read_text(encoding="utf-8", errors="replace"))
+        host_t = tests.get("quant_host_contract")
+        if not host_t or "cpu" not in host_t["labels"]:
+            errors.append("M2: quant_host_contract (-L cpu) not registered via seppia_add_test")
+        kern_t = tests.get("quant_kernel_contract")
+        if not kern_t or "l0" not in kern_t["labels"]:
+            errors.append("M2: quant_kernel_contract (-L l0) not registered via seppia_add_test")
+
+    if not (repo_root / "tests" / "cpu" / "weights" / "quant_host_contract.cpp").is_file():
+        errors.append("M2: tests/cpu/weights/quant_host_contract.cpp missing")
+    if not (repo_root / "tests" / "l0" / "quant_kernel_contract.cpp").is_file():
+        errors.append("M2: tests/l0/quant_kernel_contract.cpp missing")
+
+    return errors
+
+
+def check_m6_draft_static(repo_root: Path) -> list[str]:
+    errors: list[str] = []
+    draft_h = repo_root / "include" / "seppia" / "draft.h"
+    if not draft_h.is_file():
+        return ["M6_draft: include/seppia/draft.h missing"]
+    clean = strip_cpp_comments_keep_strings(draft_h.read_text(encoding="utf-8", errors="replace"))
+    for sym in ("enum class Kind", "k_kind_names", "k_kind_count"):
+        if sym not in clean:
+            errors.append(f"M6_draft: include/seppia/draft.h missing '{sym}'")
+    host_c = repo_root / "tests" / "cpu" / "weights" / "quant_host_contract.cpp"
+    if not host_c.is_file() or "k_kind_count" not in host_c.read_text(encoding="utf-8", errors="replace"):
+        errors.append("M6_draft: tests/cpu/weights/quant_host_contract.cpp must exhaustively check draft::Kind")
+    return errors
+
+
+def load_cupti_ledger(cupti_dir: Path) -> tuple[dict[str, int], list[str]]:
+    errors: list[str] = []
+    launched: dict[str, int] = {}
+    if not cupti_dir.is_dir():
+        return launched, [f"CUPTI ledger directory does not exist: {cupti_dir}"]
+    files = sorted(
+        p for p in cupti_dir.iterdir() if p.is_file() and _CUPTI_LEDGER_FILENAME_RE.match(p.name)
+    )
+    if not files:
+        return launched, [f"no cupti.<pid>.jsonl files found in {cupti_dir}"]
+    for fp in files:
+        for idx, raw_ln in enumerate(fp.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if not raw_ln.strip():
+                continue
+            try:
+                obj = json.loads(raw_ln)
+            except json.JSONDecodeError as exc:
+                errors.append(f"{fp.name}:{idx}: invalid JSON ({exc})")
+                continue
+            if not isinstance(obj, dict):
+                errors.append(f"{fp.name}:{idx}: CUPTI entry must be an object")
+                continue
+            name = obj.get("kernel")
+            count = obj.get("launches")
+            if not isinstance(name, str) or not name.strip():
+                errors.append(f"{fp.name}:{idx}: empty/non-string kernel name")
+                continue
+            if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+                errors.append(f"{fp.name}:{idx}: launches must be int >= 1 (got {count!r})")
+                continue
+            launched[name] = launched.get(name, 0) + count
+    if not launched and not errors:
+        errors.append(f"CUPTI ledger directory '{cupti_dir}' recorded 0 launched kernels")
+    return launched, errors
+
+
+def extract_cuobjdump_kernels_for_sm(
+    binary_paths: list[Path],
+    sm_arch: str,
+    cuobjdump_bin: str = "cuobjdump",
+) -> set[str]:
+    kernels: set[str] = set()
+    cur_arch: str | None = None
+    arch_re = re.compile(r"^\s*arch\s*=\s*(sm_\d+[af]?)\b")
+    fn_re = re.compile(r"^\s*Function\s+([^\s:]+)\s*:")
+    for bp in binary_paths:
+        proc = subprocess.run(
+            [cuobjdump_bin, "--dump-resource-usage", str(bp)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"cuobjdump failed on {bp} (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        cur_arch = None
+        for line in proc.stdout.splitlines():
+            am = arch_re.match(line)
+            if am:
+                cur_arch = am.group(1)
+                continue
+            if cur_arch == sm_arch:
+                fm = fn_re.match(line)
+                if fm:
+                    kernels.add(fm.group(1))
+    return kernels
+
+
+def verify_cupti_ledger(
+    cupti_dir: Path,
+    reachable_for_sm: set[str],
+    sm_arch: str,
+) -> tuple[bool, dict, list[str]]:
+    launched, errors = load_cupti_ledger(cupti_dir)
+    if not reachable_for_sm:
+        errors.append(f"CUPTI verification has 0 reachable cuobjdump kernels for {sm_arch}")
+    launched_set = set(launched.keys())
+    missing = sorted(reachable_for_sm - launched_set)
+    for k in missing:
+        errors.append(f"CUPTI {sm_arch}: reachable kernel never launched: {k}")
+    receipt = {
+        "schema_version": 1,
+        "mode": "cupti-ledger",
+        "sm": sm_arch,
+        "status": "PASS" if not errors else "FAIL",
+        "reachable_count": len(reachable_for_sm),
+        "launched_count": len(launched_set),
+        "covered_count": len(reachable_for_sm & launched_set),
+        "missing_count": len(missing),
+        "missing_kernels": missing,
+    }
+    return not errors, receipt, errors
 
 
 def extract_cmake_tests(cmake_text: str) -> dict[str, dict[str, object]]:
@@ -751,6 +958,8 @@ def check_m10_static(repo_root: Path) -> list[str]:
 def run_static_check(repo_root: Path, axes: set[str]) -> tuple[bool, dict, list[str]]:
     errors: list[str] = []
     tags: set[str] = set()
+    if "M2" in axes:
+        errors.extend(check_m2_static(repo_root))
     if "M3" in axes:
         errors.extend(check_m3_static(repo_root))
     if "M4_static" in axes or "M4" in axes:
@@ -760,6 +969,8 @@ def run_static_check(repo_root: Path, axes: set[str]) -> tuple[bool, dict, list[
         errors.extend(check_m5_static(repo_root))
     if "M6_mt" in axes or "M6" in axes:
         errors.extend(check_m6_mt_static(repo_root))
+    if "M6_draft" in axes or "M6" in axes:
+        errors.extend(check_m6_draft_static(repo_root))
     if "M7" in axes:
         errors.extend(check_m7_static(repo_root))
     if "M8" in axes:
@@ -780,6 +991,7 @@ def run_static_check(repo_root: Path, axes: set[str]) -> tuple[bool, dict, list[
         "cli_commands_count": len(cmds),
         "perf_note_tags_count": len(tags),
         "sm_archs": sorted(extract_sm_archs(repo_root)),
+        "gpu_profile_archs": sorted(extract_gpu_profile_archs(repo_root)),
         "error_count": len(errors),
         "status": "PASS" if not errors else "FAIL",
     }
@@ -993,10 +1205,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--label", default=None, help="Optional CTest label filter when using --build")
     ap.add_argument("--expected-binaries", default=None, help="JSON list of expected test names")
     ap.add_argument("--surface", default=None, help="JSON surface cells file to enforce 100%% execution")
+    ap.add_argument("--cupti-ledger-dir", default=None, help="Optional CUPTI cupti.<pid>.jsonl directory")
+    ap.add_argument("--cupti-sm", default=None, help="Target SM arch for CUPTI check (e.g. sm_89)")
+    ap.add_argument("--cuobjdump-kernels", default=None, help="JSON list of reachable kernels for --cupti-sm")
+    ap.add_argument("--cuobjdump-bin", action="append", default=[], help="CUDA binary/object to query via cuobjdump")
     ap.add_argument("--receipt-out", default=None, help="Optional JSON receipt output path")
     args = ap.parse_args(argv)
 
-    if not args.static and not args.verify_ledger:
+    if not args.static and not args.verify_ledger and not args.cupti_ledger_dir:
         args.static = True
 
     try:
@@ -1058,6 +1274,37 @@ def main(argv: list[str] | None = None) -> int:
         else:
             all_ok = False
             print(f"check_test_matrix --verify-ledger FAILED ({len(errs)} violation(s)):", file=sys.stderr)
+            for e in errs:
+                print(f"  - {e}", file=sys.stderr)
+
+    if args.cupti_ledger_dir:
+        sm_arch = args.cupti_sm or "sm_89"
+        try:
+            if args.cuobjdump_kernels:
+                raw_k = json.loads(Path(args.cuobjdump_kernels).read_text(encoding="utf-8"))
+                if not isinstance(raw_k, list):
+                    raise ValueError("--cuobjdump-kernels JSON must be a list of kernel names")
+                reachable = {str(x) for x in raw_k}
+            elif args.cuobjdump_bin:
+                reachable = extract_cuobjdump_kernels_for_sm(
+                    [Path(p) for p in args.cuobjdump_bin], sm_arch
+                )
+            else:
+                raise ValueError("--cupti-ledger-dir requires --cuobjdump-kernels or --cuobjdump-bin")
+        except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
+            print(f"check_test_matrix error: {exc}", file=sys.stderr)
+            return 2
+
+        ok, cupti_receipt, errs = verify_cupti_ledger(Path(args.cupti_ledger_dir), reachable, sm_arch)
+        receipt = cupti_receipt
+        if ok:
+            print(
+                f"check_test_matrix --cupti-ledger OK (sm={sm_arch}, "
+                f"covered={cupti_receipt['covered_count']}/{cupti_receipt['reachable_count']})"
+            )
+        else:
+            all_ok = False
+            print(f"check_test_matrix --cupti-ledger FAILED ({len(errs)} violation(s)):", file=sys.stderr)
             for e in errs:
                 print(f"  - {e}", file=sys.stderr)
 

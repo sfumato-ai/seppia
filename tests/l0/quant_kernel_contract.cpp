@@ -1,0 +1,1501 @@
+#include "core/arena.h"
+#include "core/convert.h"
+#include "core/cuda_check.h"
+#include "core/perf.h"
+#include "gpu_profiles.h"
+#include "kernels/attn/attn.h"
+#include "kernels/attn/gqa_qsa.h"
+#include "kernels/attn/mla.h"
+#include "kernels/attn/sparse_indexer.h"
+#include "kernels/dense/dense.h"
+#include "kernels/gdn/gdn.h"
+#include "kernels/moe/moe.h"
+#include "kernels/norm/norm.h"
+#include "kernels/rope/rope.h"
+#include "l0_harness.h"
+#include "l0_q8.h"
+#include "matrix_ledger.h"
+#include "models/inkling2/arch.h"
+#include "nn/ctx.h"
+#include "nn/head.h"
+#include "nn/linear.h"
+#include "nn/moe.h"
+#include "seppia/draft.h"
+#include "seppia/gpu.h"
+#include "seppia/kv.h"
+#include "seppia/weights.h"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using namespace seppia;
+using namespace seppia::test;
+using namespace seppia::test::l0;
+namespace attn = seppia::kernels::attn;
+namespace moe = seppia::kernels::moe;
+
+enum class QuantTier : uint8_t { bf16, b8, b4, b1_3, exl3 };
+
+constexpr QuantTier dense_quant_tier(weights::DenseFormat fmt) noexcept {
+    using F = weights::DenseFormat;
+    switch (fmt) {
+        case F::bf16:
+            return QuantTier::bf16;
+        case F::fp8:
+        case F::int8:
+        case F::q8_0:
+        case F::mxfp8:
+        case F::mxfp8_block32:
+        case F::fp8_block:
+            return QuantTier::b8;
+        case F::int4:
+        case F::q4_0:
+        case F::q4_1:
+        case F::q5_0:
+        case F::q5_1:
+        case F::q4_k:
+        case F::q5_k:
+        case F::q6_k:
+        case F::iq4_nl:
+        case F::iq4_xs:
+        case F::mxfp4:
+        case F::nvfp4:
+            return QuantTier::b4;
+        case F::q2_k:
+        case F::q3_k:
+        case F::q2_0:
+        case F::iq1_s:
+        case F::iq1_m:
+        case F::iq2_xxs:
+        case F::iq2_xs:
+        case F::iq2_s:
+        case F::iq3_xxs:
+        case F::iq3_s:
+            return QuantTier::b1_3;
+        case F::exl3:
+            return QuantTier::exl3;
+    }
+    return QuantTier::b1_3;
+}
+
+constexpr double e2e_fidelity_bar(QuantTier tier) noexcept {
+    switch (tier) {
+        case QuantTier::bf16:
+            return 5e-4;
+        case QuantTier::b8:
+            return 2e-2;
+        case QuantTier::b4:
+            return 8e-2;
+        case QuantTier::b1_3:
+        case QuantTier::exl3:
+            return 2e-1;
+    }
+    return 2e-1;
+}
+
+constexpr bool expect_dense_supported(const gpu::Facts& facts, weights::DenseFormat fmt) noexcept {
+    if (facts.cc() < 80) return false;
+    return fmt != weights::DenseFormat::fp8 || facts.has_fp8;
+}
+
+constexpr bool expect_expert_supported(const gpu::Facts& facts,
+                                       weights::ExpertFormat /*fmt*/) noexcept {
+    return facts.cc() >= 80;
+}
+
+constexpr bool expect_kv_supported(const gpu::Facts& facts, kv::Format fmt) noexcept {
+    if (facts.cc() < 80) return false;
+    return !kv::spec(fmt).is_hw_fp8_required || facts.has_fp8;
+}
+
+constexpr bool is_dp4a_dense(weights::DenseFormat fmt) noexcept {
+    using F = weights::DenseFormat;
+    switch (fmt) {
+        case F::q4_0:
+        case F::q5_0:
+        case F::q8_0:
+        case F::q2_k:
+        case F::q3_k:
+        case F::q4_k:
+        case F::q5_k:
+        case F::q6_k:
+        case F::iq4_nl:
+        case F::iq4_xs:
+        case F::mxfp4:
+        case F::q4_1:
+        case F::q5_1:
+        case F::q2_0:
+        case F::iq1_s:
+        case F::iq1_m:
+        case F::iq2_xxs:
+        case F::iq2_xs:
+        case F::iq2_s:
+        case F::iq3_xxs:
+        case F::iq3_s:
+            return true;
+        case F::bf16:
+        case F::fp8:
+        case F::int8:
+        case F::int4:
+        case F::exl3:
+        case F::mxfp8:
+        case F::mxfp8_block32:
+        case F::nvfp4:
+        case F::fp8_block:
+            return false;
+    }
+    return false;
+}
+
+constexpr double linear_path_exact_bar(nn::LinearPath path, weights::DenseFormat fmt) noexcept {
+    using LP = nn::LinearPath;
+    switch (path) {
+        case LP::bf16_row1:
+        case LP::fp8_a16:
+        case LP::native_wide:
+        case LP::bf16_dequant:
+        case LP::mx_mma:
+            return 5e-3;
+        case LP::gemv:
+            return is_dp4a_dense(fmt) ? 2.5e-2 : 5e-3;
+        case LP::mxfp8_lt:
+        case LP::native_fp8:
+        case LP::q8_tc:
+        case LP::fp8_dequant:
+        case LP::w8a8:
+        case LP::small_gemm_q8:
+            return 3.5e-2;
+        case LP::nvfp4_lt:
+        case LP::block_gemm_120a:
+            return (fmt == weights::DenseFormat::nvfp4) ? 1.2e-1 : 3.5e-2;
+    }
+    return 3.5e-2;
+}
+
+uint8_t quant_e2m1_code(double scaled_abs, bool neg) noexcept {
+    constexpr double k_vals[8] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+    int best = 0;
+    double best_d = std::fabs(scaled_abs - k_vals[0]);
+    for (int i = 1; i < 8; ++i) {
+        const double d = std::fabs(scaled_abs - k_vals[i]);
+        if (d < best_d) {
+            best_d = d;
+            best = i;
+        }
+    }
+    return static_cast<uint8_t>(best | (neg ? 8 : 0));
+}
+
+DenseMat quantize_from_f64(const std::vector<double>& src, int rows, int cols,
+                           weights::DenseFormat fmt) {
+    DenseMat m{};
+    m.rows = rows;
+    m.cols = cols;
+    m.fmt = fmt;
+    m.ref_vals.resize(sz(rows, cols));
+
+    if (fmt == weights::DenseFormat::bf16) {
+        std::vector<uint16_t> raw(sz(rows, cols));
+        for (std::size_t i = 0; i < src.size(); ++i) {
+            raw[i] = f32_to_bf16(static_cast<float>(src[i]));
+            m.ref_vals[i] = bf16_to_f32(raw[i]);
+        }
+        m.data.emplace(as_bytes_vec(raw));
+        return m;
+    }
+    if (fmt == weights::DenseFormat::fp8 || fmt == weights::DenseFormat::int8) {
+        const bool is_fp8 = (fmt == weights::DenseFormat::fp8);
+        std::vector<uint8_t> codes(sz(rows, cols));
+        m.row_scales.resize(sz(rows));
+        for (int r = 0; r < rows; ++r) {
+            double amax = 1e-6;
+            for (int c = 0; c < cols; ++c) amax = std::max(amax, std::fabs(src[sz(r, cols) + sz(c)]));
+            const float sc = static_cast<float>(amax / (is_fp8 ? 448.0 : 127.0));
+            m.row_scales[sz(r)] = sc;
+            if (is_fp8) {
+                for (int c = 0; c < cols; ++c) {
+                    const uint8_t code =
+                        f32_to_e4m3(static_cast<float>(src[sz(r, cols) + sz(c)] / sc));
+                    codes[sz(r, cols) + sz(c)] = code;
+                    m.ref_vals[sz(r, cols) + sz(c)] =
+                        static_cast<double>(fp8_e4m3_to_f32(code)) * static_cast<double>(sc);
+                }
+            } else {
+                for (int c = 0; c < cols; c += 4) {
+                    int q[4];
+                    for (int j = 0; j < 4; ++j) {
+                        q[j] = std::clamp(
+                            static_cast<int>(std::lround(src[sz(r, cols) + sz(c + j)] / sc)), -127,
+                            127);
+                        m.ref_vals[sz(r, cols) + sz(c + j)] =
+                            static_cast<double>(q[j]) * static_cast<double>(sc);
+                    }
+                    pack_int8_sm(q, &codes[sz(r, cols) + sz(c)]);
+                }
+            }
+        }
+        m.data.emplace(codes);
+        m.scales.emplace(as_bytes_vec(m.row_scales));
+        return m;
+    }
+    if (fmt == weights::DenseFormat::q8_0) {
+        const std::size_t rb = weights::storage_bytes(weights::Storage::q8_0, sz(cols)).value();
+        std::vector<uint8_t> raw(sz(rows) * rb, 0u);
+        for (int r = 0; r < rows; ++r) {
+            for (int b = 0; b < cols / 32; ++b) {
+                double amax = 1e-6;
+                for (int j = 0; j < 32; ++j) {
+                    amax = std::max(amax, std::fabs(src[sz(r, cols) + sz(b * 32 + j)]));
+                }
+                const uint16_t dh = f32_to_f16(static_cast<float>(amax / 127.0));
+                const float df = f16_to_f32(dh);
+                kernels::BlockQ8_0 blk{};
+                blk.d = dh;
+                for (int j = 0; j < 32; ++j) {
+                    const int q = std::clamp(
+                        static_cast<int>(std::lround(src[sz(r, cols) + sz(b * 32 + j)] / df)), -127,
+                        127);
+                    blk.qs[j] = static_cast<int8_t>(q);
+                    m.ref_vals[sz(r, cols) + sz(b * 32 + j)] =
+                        static_cast<double>(q) * static_cast<double>(df);
+                }
+                std::memcpy(raw.data() + sz(r) * rb + sz(b) * sizeof(blk), &blk, sizeof(blk));
+            }
+        }
+        m.data.emplace(raw);
+        return m;
+    }
+    if (fmt == weights::DenseFormat::q4_0) {
+        const std::size_t rb = weights::storage_bytes(weights::Storage::q4_0, sz(cols)).value();
+        std::vector<uint8_t> raw(sz(rows) * rb, 0u);
+        for (int r = 0; r < rows; ++r) {
+            for (int b = 0; b < cols / 32; ++b) {
+                double amax = 1e-6;
+                for (int j = 0; j < 32; ++j) {
+                    amax = std::max(amax, std::fabs(src[sz(r, cols) + sz(b * 32 + j)]));
+                }
+                const uint16_t dh = f32_to_f16(static_cast<float>(amax / 7.5));
+                const float df = f16_to_f32(dh);
+                kernels::BlockQ4_0 blk{};
+                blk.d = dh;
+                for (int j = 0; j < 16; ++j) {
+                    const int q0 = std::clamp(
+                        static_cast<int>(std::lround(src[sz(r, cols) + sz(b * 32 + j)] / df)) + 8,
+                        0, 15);
+                    const int q1 = std::clamp(
+                        static_cast<int>(std::lround(src[sz(r, cols) + sz(b * 32 + j + 16)] / df)) +
+                            8,
+                        0, 15);
+                    blk.qs[j] = static_cast<uint8_t>(q0 | (q1 << 4));
+                    m.ref_vals[sz(r, cols) + sz(b * 32 + j)] =
+                        static_cast<double>(q0 - 8) * static_cast<double>(df);
+                    m.ref_vals[sz(r, cols) + sz(b * 32 + j + 16)] =
+                        static_cast<double>(q1 - 8) * static_cast<double>(df);
+                }
+                std::memcpy(raw.data() + sz(r) * rb + sz(b) * sizeof(blk), &blk, sizeof(blk));
+            }
+        }
+        m.data.emplace(raw);
+        return m;
+    }
+    if (fmt == weights::DenseFormat::nvfp4) {
+        m.global_scale = 1.0f / 256.0f;
+        const int sc_cols = cols / 16;
+        std::vector<uint8_t> codes(sz(rows, cols / 2));
+        std::vector<uint8_t> sc(sz(rows, sc_cols));
+        for (int r = 0; r < rows; ++r) {
+            for (int sb = 0; sb < sc_cols; ++sb) {
+                double amax = 1e-6;
+                for (int j = 0; j < 16; ++j) {
+                    amax = std::max(amax, std::fabs(src[sz(r, cols) + sz(sb * 16 + j)]));
+                }
+                const uint8_t s_byte =
+                    f32_to_e4m3(static_cast<float>(amax / (6.0 * static_cast<double>(m.global_scale)))) &
+                    0x7Fu;
+                sc[sz(r, sc_cols) + sz(sb)] = s_byte;
+                const double s_full = static_cast<double>(fp8_e4m3_to_f32(s_byte)) *
+                                      static_cast<double>(m.global_scale);
+                const double s_half = s_full * 0.5;
+                for (int j = 0; j < 8; ++j) {
+                    const double v0 = src[sz(r, cols) + sz(sb * 16 + 2 * j)];
+                    const double v1 = src[sz(r, cols) + sz(sb * 16 + 2 * j + 1)];
+                    const uint8_t c0 =
+                        quant_e2m1_code(std::fabs(v0) / std::max(s_full, 1e-12), v0 < 0.0);
+                    const uint8_t c1 =
+                        quant_e2m1_code(std::fabs(v1) / std::max(s_full, 1e-12), v1 < 0.0);
+                    codes[sz(r, cols / 2) + sz(sb * 8 + j)] = static_cast<uint8_t>(c0 | (c1 << 4));
+                    m.ref_vals[sz(r, cols) + sz(sb * 16 + 2 * j)] =
+                        static_cast<double>(kernels::mxfp4_value(c0)) * s_half;
+                    m.ref_vals[sz(r, cols) + sz(sb * 16 + 2 * j + 1)] =
+                        static_cast<double>(kernels::mxfp4_value(c1)) * s_half;
+                }
+            }
+        }
+        m.data.emplace(codes);
+        m.scales.emplace(sc);
+        return m;
+    }
+    if (fmt == weights::DenseFormat::q3_k) {
+        const std::size_t rb = weights::storage_bytes(weights::Storage::q3_k, sz(cols)).value();
+        std::vector<uint8_t> raw(sz(rows) * rb, 0u);
+        for (int r = 0; r < rows; ++r) {
+            for (int b = 0; b < cols / 256; ++b) {
+                double amax = 1e-6;
+                for (int j = 0; j < 256; ++j) {
+                    amax = std::max(amax, std::fabs(src[sz(r, cols) + sz(b * 256 + j)]));
+                }
+                const uint16_t dh = f32_to_f16(static_cast<float>(amax / 3.5));
+                const float df = f16_to_f32(dh);
+                kernels::BlockQ3_K blk{};
+                blk.d = dh;
+                for (int k = 0; k < 8; ++k) blk.scales[k] = 0x11u;
+                for (int k = 8; k < 12; ++k) blk.scales[k] = 0xAAu;
+                uint8_t mask = 1u;
+                int elem = 0;
+                for (int n = 0; n < 2; ++n) {
+                    uint8_t* q = blk.qs + n * 32;
+                    for (int j = 0; j < 4; ++j) {
+                        const int shift = 2 * j;
+                        for (int l = 0; l < 32; ++l) {
+                            const double v = src[sz(r, cols) + sz(b * 256 + elem)];
+                            ++elem;
+                            const int qi = std::clamp(
+                                static_cast<int>(std::lround(v / std::max<double>(df, 1e-12))), -4,
+                                3);
+                            const uint8_t low2 = static_cast<uint8_t>((qi + 4) & 3);
+                            q[l] |= static_cast<uint8_t>(low2 << shift);
+                            if (qi >= 0) blk.hmask[l] |= mask;
+                        }
+                        mask = static_cast<uint8_t>(mask << 1);
+                    }
+                }
+                std::memcpy(raw.data() + sz(r) * rb + sz(b) * sizeof(blk), &blk, sizeof(blk));
+            }
+            std::vector<float> row_f(sz(cols));
+            model::dequant_row_f32(weights::Storage::q3_k, raw.data() + sz(r) * rb, cols,
+                                   row_f.data());
+            for (int c = 0; c < cols; ++c) m.ref_vals[sz(r, cols) + sz(c)] = row_f[sz(c)];
+        }
+        m.data.emplace(raw);
+        return m;
+    }
+    throw std::invalid_argument("quantize_from_f64: unsupported format");
+}
+
+void run_dense_linear_checked(const GpuContext& ctx, const weights::Dense& w,
+                              const std::vector<float>& x_f, int m, std::vector<uint16_t>& out_bits) {
+    DeviceArray<uint16_t> d_x(to_bf16(x_f));
+    DeviceArray<uint16_t> d_y = DeviceArray<uint16_t>::uninit(sz(m, w.rows));
+
+    nn::Linear lin{};
+    lin.w = w;
+    lin.facts = &ctx.facts;
+    lin.paths = &ctx.paths;
+    lin.blas_workspace_bytes = std::size_t{4} << 20;
+
+    nn::Ctx mc = nn::Ctx::measure();
+    lin.forward(mc, nn::Tensor<const __nv_bfloat16>{nullptr, m, w.cols},
+                nn::Tensor<__nv_bfloat16>{nullptr, m, w.rows});
+    cuda::Arena arena(std::max<std::size_t>(mc.total_bytes(), 256));
+
+    d_y.poison_nan(ctx.stream.get());
+    nn::Ctx c = nn::Ctx::over(arena.data(), arena.capacity_bytes(), ctx.stream.get());
+    lin.forward(c, nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m, w.cols},
+                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_y.get()), m, w.rows});
+    ctx.sync();
+    SEPPIA_TEST_CHECK(c.total_bytes() <= arena.capacity_bytes());
+    out_bits = d_y.download();
+}
+
+void test_dense_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
+    Rng rng(0x73D00001ULL);
+    constexpr int k_rows = 64;
+    constexpr int k_cols = 256;
+
+    const std::array<int, 8> all_ms = {1, 2, 3, 4, 7, 8, 16, 33};
+    const std::array<int, 4> repeat_ms = {1, 2, 4, 8};
+
+    for (std::size_t i = 0; i < weights::k_dense_format_count; ++i) {
+        const auto [name, fmt] = weights::k_dense_names[i];
+        const bool expected = expect_dense_supported(ctx.facts, fmt);
+        SEPPIA_TEST_EQ(gpu::is_supported(fmt, ctx.facts), expected);
+        if (!expected) {
+            gpu::Overrides ov{};
+            ov.dense = fmt;
+            SEPPIA_TEST_THROWS((void)gpu::pick(ctx.facts, gpu::Preset::auto_pick, ov),
+                               std::invalid_argument);
+            ledger.record_negative("M2", "dense_kernel", std::string(name) + "_unsupported_sm",
+                                   "exception", 2);
+            continue;
+        }
+
+        const QuantTier tier = dense_quant_tier(fmt);
+        if (fmt == weights::DenseFormat::exl3) {
+            constexpr int k_er = 128;
+            constexpr int k_ec = 128;
+            constexpr int k_bits = 4;
+            const std::size_t words = sz(k_ec / 16) * sz(k_er / 16) * sz(8 * k_bits);
+            std::vector<uint32_t> tr(words);
+            for (uint32_t& v : tr) v = static_cast<uint32_t>(rng.next());
+            DeviceArray<uint32_t> d_tr(tr);
+            DeviceArray<uint16_t> d_suh(std::vector<uint16_t>(k_ec, f32_to_f16(1.0f)));
+            DeviceArray<uint16_t> d_svh(std::vector<uint16_t>(k_er, f32_to_f16(0.25f)));
+            weights::Dense w{d_tr.get(), d_suh.get(), d_svh.get(), nullptr, k_er, k_ec, 128,
+                             weights::DenseFormat::exl3, static_cast<uint8_t>(k_bits),
+                             static_cast<uint8_t>(weights::Exl3Codebook::mcg), 0u};
+            int assertions = 0;
+            for (int m : repeat_ms) {
+                const auto row0 = randn_bf16(rng, k_ec, 0.5);
+                std::vector<float> x_rep(sz(m, k_ec));
+                for (int r = 0; r < m; ++r) {
+                    std::memcpy(&x_rep[sz(r, k_ec)], row0.data(), sz(k_ec) * sizeof(float));
+                }
+                DeviceArray<uint16_t> d_x(to_bf16(x_rep));
+                DeviceArray<float> d_y1 = DeviceArray<float>::uninit(sz(m, k_er));
+                DeviceArray<float> d_y2 = DeviceArray<float>::uninit(sz(m, k_er));
+                const std::size_t ws_b =
+                    std::max<std::size_t>(kernels::dense::exl3_gemv_scratch_bytes(m, w, ctx.facts.sms), 256);
+                DeviceArray<uint8_t> d_ws(ws_b);
+                d_y1.poison_nan(ctx.stream.get());
+                kernels::dense::exl3_gemv(d_x.get(), m, w, d_y1.get(), nullptr, d_ws.get(), ws_b,
+                                          ctx.facts.sms, ctx.stream.get());
+                ctx.sync();
+                d_y2.poison_nan(ctx.stream.get());
+                kernels::dense::exl3_gemv(d_x.get(), m, w, d_y2.get(), nullptr, d_ws.get(), ws_b,
+                                          ctx.facts.sms, ctx.stream.get());
+                ctx.sync();
+                const auto r1 = d_y1.download();
+                const auto r2 = d_y2.download();
+                for (float v : r1) SEPPIA_TEST_CHECK(std::isfinite(v));
+                SEPPIA_TEST_CHECK(std::memcmp(r1.data(), r2.data(), r1.size() * sizeof(float)) == 0);
+                for (int r = 1; r < m; ++r) {
+                    SEPPIA_TEST_CHECK(std::memcmp(&r1[0], &r1[sz(r, k_er)], sz(k_er) * sizeof(float)) == 0);
+                }
+                assertions += 3;
+            }
+            ledger.record_positive("M2", "dense_kernel", name, "zero_ulp", assertions);
+            continue;
+        }
+
+        const DenseMat dm = make_dense(rng, k_rows, k_cols, fmt, 0.2);
+        const weights::Dense w = dm.desc();
+        int assertions = 0;
+
+        DeviceArray<uint16_t> dq_dev = DeviceArray<uint16_t>::uninit(sz(k_rows, k_cols));
+        kernels::dense::dequant_rows(w, dq_dev.get(), ctx.stream.get());
+        ctx.sync();
+        const auto dq_f = bf16_download(dq_dev);
+        SEPPIA_TEST_CHECK(rel_l2(dq_f, dm.ref_vals) <= 5e-3);
+        ++assertions;
+
+        const bool full_m_sweep =
+            (fmt == weights::DenseFormat::bf16 || fmt == weights::DenseFormat::fp8 ||
+             fmt == weights::DenseFormat::int8 || fmt == weights::DenseFormat::int4 ||
+             fmt == weights::DenseFormat::q8_0 || fmt == weights::DenseFormat::q4_k ||
+             fmt == weights::DenseFormat::mxfp4 || fmt == weights::DenseFormat::mxfp8 ||
+             fmt == weights::DenseFormat::nvfp4 || fmt == weights::DenseFormat::fp8_block);
+
+        for (int m : all_ms) {
+            const bool is_repeat_m = (m == 1 || m == 2 || m == 4 || m == 8);
+            if (!full_m_sweep && !is_repeat_m) continue;
+
+            const auto row0 = randn_bf16(rng, k_cols, 0.5);
+            std::vector<float> x_f(sz(m, k_cols));
+            for (int r = 0; r < m; ++r) {
+                if (is_repeat_m) {
+                    std::memcpy(&x_f[sz(r, k_cols)], row0.data(), sz(k_cols) * sizeof(float));
+                } else {
+                    const auto xr = randn_bf16(rng, k_cols, 0.5);
+                    std::memcpy(&x_f[sz(r, k_cols)], xr.data(), sz(k_cols) * sizeof(float));
+                }
+            }
+
+            std::vector<uint16_t> run1, run2;
+            run_dense_linear_checked(ctx, w, x_f, m, run1);
+            if (is_repeat_m) {
+                run_dense_linear_checked(ctx, w, x_f, m, run2);
+                SEPPIA_TEST_CHECK(
+                    std::memcmp(run1.data(), run2.data(), run1.size() * sizeof(uint16_t)) == 0);
+                for (int r = 1; r < m; ++r) {
+                    SEPPIA_TEST_CHECK(std::memcmp(&run1[0], &run1[sz(r, k_rows)],
+                                                  sz(k_rows) * sizeof(uint16_t)) == 0);
+                }
+                assertions += 2;
+            }
+
+            const auto got_f = bf16_to_f32_vec(run1);
+            const auto ref = matmul_ref(x_f, m, k_cols, dm.ref_vals, k_rows);
+            std::vector<double> ref_bf16(ref.size());
+            for (std::size_t ri = 0; ri < ref.size(); ++ri) ref_bf16[ri] = rbf(ref[ri]);
+            const double l2 = rel_l2(got_f, ref_bf16);
+            const nn::LinearPath lpath = nn::pick_linear_path(w, m, ctx.facts, ctx.paths);
+            const double exact_bar = linear_path_exact_bar(lpath, fmt);
+            if (!(std::isfinite(l2) && l2 <= exact_bar)) {
+                std::fprintf(stderr, "FAIL linear fmt=%s m=%d path=%d l2=%.6e bar=%.4g\n",
+                             std::string(name).c_str(), m, static_cast<int>(lpath), l2, exact_bar);
+            }
+            SEPPIA_TEST_CHECK(std::isfinite(l2) && l2 <= exact_bar);
+            ++assertions;
+
+            if (is_repeat_m && kernels::dense::supports_gemv(w, m) && !is_dp4a_dense(fmt)) {
+                DeviceArray<uint16_t> d_x(to_bf16(x_f));
+                DeviceArray<float> d_g1 = DeviceArray<float>::uninit(sz(m, k_rows));
+                DeviceArray<float> d_g2 = DeviceArray<float>::uninit(sz(m, k_rows));
+                kernels::dense::gemv(d_x.get(), m, k_cols, w, d_g1.get(), ctx.facts, ctx.paths,
+                                     ctx.stream.get());
+                ctx.sync();
+                kernels::dense::gemv(d_x.get(), m, k_cols, w, d_g2.get(), ctx.facts, ctx.paths,
+                                     ctx.stream.get());
+                ctx.sync();
+                const auto g1 = d_g1.download();
+                const auto g2 = d_g2.download();
+                SEPPIA_TEST_CHECK(std::memcmp(g1.data(), g2.data(), g1.size() * sizeof(float)) == 0);
+                const double g_l2 = rel_l2(g1, ref_bf16);
+                if (!(std::isfinite(g_l2) && g_l2 <= 5e-4)) {
+                    std::fprintf(stderr, "FAIL gemv fmt=%s m=%d g_l2=%.6e\n",
+                                 std::string(name).c_str(), m, g_l2);
+                }
+                SEPPIA_TEST_CHECK(std::isfinite(g_l2) && g_l2 <= 5e-4);
+                assertions += 2;
+            }
+        }
+
+        ledger.record_positive("M2", "dense_kernel", name, "fp64_oracle", assertions);
+        std::printf("PASS dense_matrix %-14s tier=%d checks=%d\n", std::string(name).c_str(),
+                    static_cast<int>(tier), assertions);
+    }
+
+    std::vector<double> w_src(sz(k_rows, k_cols));
+    for (double& v : w_src) v = rng.uniform(-0.5, 0.5);
+    const auto x_e2e = randn_bf16(rng, sz(16, k_cols), 0.5);
+    const auto ref_e2e = matmul_ref(x_e2e, 16, k_cols, w_src, k_rows);
+
+    const std::array<weights::DenseFormat, 7> e2e_fmts = {
+        weights::DenseFormat::bf16, weights::DenseFormat::fp8,  weights::DenseFormat::int8,
+        weights::DenseFormat::q8_0, weights::DenseFormat::q4_0, weights::DenseFormat::nvfp4,
+        weights::DenseFormat::q3_k,
+    };
+    for (weights::DenseFormat fmt : e2e_fmts) {
+        if (!expect_dense_supported(ctx.facts, fmt)) continue;
+        const DenseMat qm = quantize_from_f64(w_src, k_rows, k_cols, fmt);
+        const weights::Dense w = qm.desc();
+        double l2 = 0.0;
+        if (fmt == weights::DenseFormat::bf16) {
+            DeviceArray<uint16_t> d_x(to_bf16(x_e2e));
+            DeviceArray<float> d_y = DeviceArray<float>::uninit(sz(16, k_rows));
+            nn::LmHead hd{};
+            hd.w = w;
+            hd.facts = &ctx.facts;
+            hd.paths = &ctx.paths;
+            nn::Ctx mc = nn::Ctx::measure();
+            hd.forward(mc, nn::Tensor<const __nv_bfloat16>{nullptr, 16, k_cols},
+                       nn::Tensor<float>{nullptr, 16, k_rows});
+            cuda::Arena arena(std::max<std::size_t>(mc.total_bytes(), 256));
+            nn::Ctx c = nn::Ctx::over(arena.data(), arena.capacity_bytes(), ctx.stream.get());
+            hd.forward(
+                c,
+                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()), 16,
+                                                k_cols},
+                nn::Tensor<float>{d_y.get(), 16, k_rows});
+            ctx.sync();
+            const auto ref_bf16_src = matmul_ref(x_e2e, 16, k_cols, qm.ref_vals, k_rows);
+            l2 = rel_l2(d_y.download(), ref_bf16_src);
+        } else {
+            std::vector<uint16_t> y_bits;
+            run_dense_linear_checked(ctx, w, x_e2e, 16, y_bits);
+            l2 = rel_l2(bf16_to_f32_vec(y_bits), ref_e2e);
+        }
+        const double bar = (fmt == weights::DenseFormat::fp8)
+                               ? 3e-2
+                               : ((fmt == weights::DenseFormat::nvfp4)
+                                      ? 1.1e-1
+                                      : e2e_fidelity_bar(dense_quant_tier(fmt)));
+        std::printf("PASS dense_e2e %-14s rel_l2=%.5f (bar=%.4g)\n",
+                    std::string(weights::name_of(fmt)).c_str(), l2, bar);
+        SEPPIA_TEST_CHECK(std::isfinite(l2) && l2 <= bar);
+        ledger.record_positive("M2", "dense_e2e_fidelity", weights::name_of(fmt), "fp64_oracle", 1);
+    }
+
+    for (weights::DenseFormat fmt : {weights::DenseFormat::bf16, weights::DenseFormat::int8,
+                                     weights::DenseFormat::q8_0, weights::DenseFormat::q4_k,
+                                     weights::DenseFormat::mxfp4, weights::DenseFormat::nvfp4}) {
+        const DenseMat dm_un = make_dense(rng, 37, 256, fmt, 0.2);
+        const auto x_un = randn_bf16(rng, sz(3, 256), 0.5);
+        std::vector<uint16_t> y_bits;
+        run_dense_linear_checked(ctx, dm_un.desc(), x_un, 3, y_bits);
+        const auto ref_un = matmul_ref(x_un, 3, 256, dm_un.ref_vals, 37);
+        const double l2 = rel_l2(bf16_to_f32_vec(y_bits), ref_un);
+        SEPPIA_TEST_CHECK(std::isfinite(l2) && l2 <= (is_dp4a_dense(fmt) ? 2.5e-2 : 6e-3));
+
+        const std::vector<float> x_zero(sz(2, 256), 0.0f);
+        std::vector<uint16_t> y_zero;
+        run_dense_linear_checked(ctx, dm_un.desc(), x_zero, 2, y_zero);
+        for (uint16_t b : y_zero) SEPPIA_TEST_EQ(bf16_to_f32(b), 0.0f);
+    }
+    ledger.record_positive("M2", "dense_unaligned_and_zero", "n37_k256_m3_zero", "fp64_oracle", 12);
+
+    const auto profiles = make_gpu_profiles();
+    gpu::Overrides ov_fp8{};
+    ov_fp8.dense = weights::DenseFormat::fp8;
+    SEPPIA_TEST_THROWS((void)gpu::pick(profiles[0].facts, gpu::Preset::auto_pick, ov_fp8),
+                       std::invalid_argument);
+    weights::Dense bad_w{};
+    bad_w.rows = -1;
+    bad_w.cols = 256;
+    SEPPIA_TEST_THROWS(weights::validate_dense(bad_w), std::runtime_error);
+    ledger.record_negative("M2", "dense_negative", "fp8_on_sm80_and_neg_rows", "exception", 2);
+}
+
+struct ExpertHolder {
+    int experts = 0;
+    int rows = 0;
+    int cols = 0;
+    weights::ExpertFormat fmt = weights::ExpertFormat::bf16;
+    std::vector<double> ref_vals;
+    std::optional<DeviceArray<uint8_t>> codes;
+    std::optional<DeviceArray<uint8_t>> scales;
+    std::optional<DeviceArray<float>> factor;
+};
+
+ExpertHolder make_experts(Rng& rng, int experts, int rows, int cols, weights::ExpertFormat fmt,
+                          double sd) {
+    using EF = weights::ExpertFormat;
+    ExpertHolder h{};
+    h.experts = experts;
+    h.rows = rows;
+    h.cols = cols;
+    h.fmt = fmt;
+    const std::size_t n = sz(experts, rows, cols);
+    h.ref_vals.resize(n);
+
+    if (fmt == EF::bf16) {
+        const auto v = randn_bf16(rng, n, sd);
+        for (std::size_t i = 0; i < n; ++i) h.ref_vals[i] = v[i];
+        h.codes.emplace(as_bytes_vec(to_bf16(v)));
+    } else if (fmt == EF::nvfp4) {
+        std::vector<uint8_t> codes(n / 2);
+        std::vector<uint8_t> scales(n / 16);
+        std::vector<float> factor(sz(experts));
+        for (uint8_t& c : codes) c = static_cast<uint8_t>(rng.next());
+        for (uint8_t& s : scales) s = f32_to_e4m3(static_cast<float>(rng.uniform(0.5, 4.0))) & 0x7Fu;
+        for (int e = 0; e < experts; ++e) {
+            factor[sz(e)] = static_cast<float>(rng.uniform(0.5, 1.5) * sd * 0.25);
+        }
+        std::vector<float> tmp(sz(cols));
+        for (int e = 0; e < experts; ++e) {
+            for (int r = 0; r < rows; ++r) {
+                const std::size_t ri = sz(e, rows) + sz(r);
+                model::dequant_nvfp4_native_row_f32(&codes[ri * sz(cols / 2)],
+                                                    &scales[ri * sz(cols / 16)], cols, tmp.data(),
+                                                    factor[sz(e)]);
+                for (int c = 0; c < cols; ++c) h.ref_vals[ri * sz(cols) + sz(c)] = tmp[sz(c)];
+            }
+        }
+        h.codes.emplace(codes);
+        h.scales.emplace(scales);
+        h.factor.emplace(factor);
+    } else if (fmt == EF::mxfp8 || fmt == EF::mxfp8_block32) {
+        const bool blk32 = (fmt == EF::mxfp8_block32);
+        const int sc_r = blk32 ? ((experts * rows) / 32) : (experts * rows);
+        const int sc_c = cols / 32;
+        std::vector<uint8_t> codes(n);
+        std::vector<uint8_t> sc(sz(sc_r, sc_c));
+        for (uint8_t& s : sc) s = static_cast<uint8_t>(124 + (rng.next() % 5));
+        for (int r = 0; r < experts * rows; ++r) {
+            const int sr = blk32 ? (r >> 5) : r;
+            for (int c = 0; c < cols; ++c) {
+                const uint8_t code = f32_to_e4m3(static_cast<float>(rng.normal() * 1.2));
+                codes[sz(r, cols) + sz(c)] = code;
+                h.ref_vals[sz(r, cols) + sz(c)] =
+                    static_cast<double>(fp8_e4m3_to_f32(code)) *
+                    static_cast<double>(ue8m0_to_f32(sc[sz(sr, sc_c) + sz(c >> 5)]));
+            }
+        }
+        h.codes.emplace(codes);
+        h.scales.emplace(sc);
+    } else if (fmt == EF::fp8_block) {
+        const int rb_n = rows / 128;
+        const int cb_n = cols / 128;
+        std::vector<uint8_t> codes(n);
+        std::vector<float> sc(sz(experts * rb_n, cb_n));
+        for (float& s : sc) s = static_cast<float>(rng.uniform(0.05, 0.25));
+        for (int e = 0; e < experts; ++e) {
+            for (int r = 0; r < rows; ++r) {
+                const std::size_t ri = sz(e, rows) + sz(r);
+                for (int c = 0; c < cols; ++c) {
+                    const uint8_t code = f32_to_e4m3(static_cast<float>(rng.normal() * 1.2));
+                    codes[ri * sz(cols) + sz(c)] = code;
+                    h.ref_vals[ri * sz(cols) + sz(c)] =
+                        static_cast<double>(fp8_e4m3_to_f32(code)) *
+                        static_cast<double>(sc[sz(e * rb_n + r / 128, cb_n) + sz(c / 128)]);
+                }
+            }
+        }
+        h.codes.emplace(codes);
+        h.scales.emplace(as_bytes_vec(sc));
+    } else if (fmt == EF::fp8 || fmt == EF::int8) {
+        const bool is_fp8 = (fmt == EF::fp8);
+        std::vector<uint8_t> codes(n);
+        std::vector<float> sc =
+            rand_uniform_vec(rng, sz(experts, rows), 0.5 * sd / (is_fp8 ? 16.0 : 64.0),
+                             1.5 * sd / (is_fp8 ? 16.0 : 64.0));
+        for (std::size_t ri = 0; ri < sc.size(); ++ri) {
+            for (int c = 0; c < cols; ++c) {
+                if (is_fp8) {
+                    const uint8_t code = f32_to_e4m3(static_cast<float>(rng.normal() * 16.0));
+                    codes[ri * sz(cols) + sz(c)] = code;
+                    h.ref_vals[ri * sz(cols) + sz(c)] =
+                        static_cast<double>(fp8_e4m3_to_f32(code)) * static_cast<double>(sc[ri]);
+                } else {
+                    const int8_t q = static_cast<int8_t>(static_cast<int>(rng.next() % 255) - 127);
+                    codes[ri * sz(cols) + sz(c)] = static_cast<uint8_t>(q);
+                    h.ref_vals[ri * sz(cols) + sz(c)] =
+                        static_cast<double>(q) * static_cast<double>(sc[ri]);
+                }
+            }
+        }
+        h.codes.emplace(codes);
+        h.scales.emplace(as_bytes_vec(sc));
+    } else {
+        const weights::Storage st = gguf_storage_of(fmt);
+        const std::size_t rb = weights::storage_bytes(st, sz(cols)).value();
+        std::vector<uint8_t> raw(sz(experts, rows) * rb, 0u);
+        std::vector<float> tmp(sz(cols));
+        for (int r = 0; r < experts * rows; ++r) {
+            uint8_t* rp = raw.data() + sz(r) * rb;
+            fill_gguf_row(rng, st, rp, cols, sd, GgufProfile::moe);
+            model::dequant_row_f32(st, rp, cols, tmp.data());
+            for (int c = 0; c < cols; ++c) h.ref_vals[sz(r, cols) + sz(c)] = tmp[sz(c)];
+        }
+        h.codes.emplace(raw);
+    }
+    return h;
+}
+
+void test_expert_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
+    Rng rng(0x73E00002ULL);
+    constexpr int k_e = 4;
+    constexpr int k_h = 256;
+    constexpr int k_i = 256;
+    constexpr int k_topk = 2;
+    const moe::Shape shape{.hidden = k_h, .inter = k_i, .experts = k_e, .top_k = k_topk, .softcap_act = false};
+    const moe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
+
+    for (std::size_t idx_fmt = 0; idx_fmt < weights::k_expert_format_count; ++idx_fmt) {
+        const auto [name, fmt] = weights::k_expert_names[idx_fmt];
+        const bool expected = expect_expert_supported(ctx.facts, fmt);
+        SEPPIA_TEST_EQ(gpu::is_supported(fmt, ctx.facts), expected);
+        SEPPIA_TEST_CHECK(expected);
+
+        if (fmt == weights::ExpertFormat::exl3) {
+            constexpr int k_bits = 4;
+            const std::size_t w13_words = sz(k_e) * sz(k_h / 16) * sz((2 * k_i) / 16) * sz(8 * k_bits);
+            const std::size_t w2_words = sz(k_e) * sz(k_i / 16) * sz(k_h / 16) * sz(8 * k_bits);
+            std::vector<uint32_t> tr13(w13_words, 0x13572468u);
+            std::vector<uint32_t> tr2(w2_words, 0x24681357u);
+            DeviceArray<uint32_t> d_w13(tr13), d_w2(tr2);
+            DeviceArray<uint16_t> d_suh13(std::vector<uint16_t>(sz(k_e, k_h), f32_to_f16(1.0f)));
+            DeviceArray<uint16_t> d_svh13(std::vector<uint16_t>(sz(k_e, 2 * k_i), f32_to_f16(0.25f)));
+            DeviceArray<uint16_t> d_suh2(std::vector<uint16_t>(sz(k_e, k_i), f32_to_f16(1.0f)));
+            DeviceArray<uint16_t> d_svh2(std::vector<uint16_t>(sz(k_e, k_h), f32_to_f16(0.25f)));
+            weights::Expert ex{};
+            ex.w13 = d_w13.get();
+            ex.w13_scale = d_suh13.get();
+            ex.w13_svh = d_svh13.get();
+            ex.w2 = d_w2.get();
+            ex.w2_scale = d_suh2.get();
+            ex.w2_svh = d_svh2.get();
+            ex.w13_format = weights::ExpertFormat::exl3;
+            ex.w2_format = weights::ExpertFormat::exl3;
+            ex.gate_up = weights::GateUpLayout::split;
+            ex.exl3_w13_bits = k_bits;
+            ex.exl3_w2_bits = k_bits;
+            ex.exl3_codebook = static_cast<uint8_t>(weights::Exl3Codebook::mcg);
+            ex.exl3_flags = weights::k_exl3_flag_moe_strips;
+
+            int assertions = 0;
+            for (int m : {1, 2, 4, 8}) {
+                const auto row0 = randn_bf16(rng, k_h, 0.25);
+                std::vector<float> x_f(sz(m, k_h));
+                std::vector<int32_t> idx_h(sz(m, k_topk));
+                std::vector<float> wts_h(sz(m, k_topk));
+                for (int r = 0; r < m; ++r) {
+                    std::memcpy(&x_f[sz(r, k_h)], row0.data(), sz(k_h) * sizeof(float));
+                    idx_h[sz(r, k_topk) + 0] = 0;
+                    idx_h[sz(r, k_topk) + 1] = 2;
+                    wts_h[sz(r, k_topk) + 0] = 0.6f;
+                    wts_h[sz(r, k_topk) + 1] = 0.4f;
+                }
+                DeviceArray<uint16_t> d_x(to_bf16(x_f));
+                DeviceArray<int32_t> d_idx(idx_h);
+                DeviceArray<float> d_wts(wts_h);
+                const std::size_t ws_b = std::max<std::size_t>(moe::exl3_v2_scratch_bytes(m, shape), 256);
+                DeviceArray<uint8_t> d_ws(ws_b);
+                DeviceArray<float> d_o1 = DeviceArray<float>::uninit(sz(m, k_h));
+                DeviceArray<float> d_o2 = DeviceArray<float>::uninit(sz(m, k_h));
+
+                const float* p1 = moe::exl3_up_down_slots(d_x.get(), m, d_idx.get(), d_wts.get(), ex,
+                                                          d_ws.get(), ws_b, pol, ctx.stream.get(),
+                                                          shape);
+                moe::exl3_reduce_slots_f32(p1, m, k_topk, k_h, d_o1.get(), ctx.stream.get());
+                ctx.sync();
+                const float* p2 = moe::exl3_up_down_slots(d_x.get(), m, d_idx.get(), d_wts.get(), ex,
+                                                          d_ws.get(), ws_b, pol, ctx.stream.get(),
+                                                          shape);
+                moe::exl3_reduce_slots_f32(p2, m, k_topk, k_h, d_o2.get(), ctx.stream.get());
+                ctx.sync();
+                const auto o1 = d_o1.download();
+                const auto o2 = d_o2.download();
+                for (float v : o1) SEPPIA_TEST_CHECK(std::isfinite(v));
+                SEPPIA_TEST_CHECK(std::memcmp(o1.data(), o2.data(), o1.size() * sizeof(float)) == 0);
+                for (int r = 1; r < m; ++r) {
+                    SEPPIA_TEST_CHECK(std::memcmp(&o1[0], &o1[sz(r, k_h)], sz(k_h) * sizeof(float)) == 0);
+                }
+                assertions += 3;
+            }
+            ledger.record_positive("M2", "expert_kernel", name, "zero_ulp", assertions);
+            continue;
+        }
+
+        const ExpertHolder e13 = make_experts(rng, k_e, 2 * k_i, k_h, fmt, 0.2);
+        const ExpertHolder e2 = make_experts(rng, k_e, k_h, k_i, fmt, 0.2);
+        weights::Expert ex{};
+        ex.w13 = e13.codes->get();
+        ex.w13_scale = e13.scales ? e13.scales->get() : nullptr;
+        ex.w13_factor = e13.factor ? e13.factor->get() : nullptr;
+        ex.w2 = e2.codes->get();
+        ex.w2_scale = e2.scales ? e2.scales->get() : nullptr;
+        ex.w2_factor = e2.factor ? e2.factor->get() : nullptr;
+        ex.w13_format = fmt;
+        ex.w2_format = fmt;
+        ex.gate_up = weights::GateUpLayout::split;
+
+        DeviceArray<int32_t> d_eids(std::vector<int32_t>{0, 3});
+        DeviceArray<uint16_t> d_dq = DeviceArray<uint16_t>::uninit(sz(2, 2 * k_i, k_h));
+        moe::dequant_experts(ex.w13, ex.w13_scale, ex.w13_factor, d_eids.get(), 2, 2 * k_i, k_h, fmt,
+                             d_dq.get(), ctx.stream.get());
+        ctx.sync();
+        const auto dq_f = bf16_download(d_dq);
+        std::vector<double> dq_ref(sz(2, 2 * k_i, k_h));
+        std::memcpy(dq_ref.data(), e13.ref_vals.data(), sz(2 * k_i, k_h) * sizeof(double));
+        std::memcpy(dq_ref.data() + sz(2 * k_i, k_h), e13.ref_vals.data() + sz(3, 2 * k_i, k_h),
+                    sz(2 * k_i, k_h) * sizeof(double));
+        SEPPIA_TEST_CHECK(rel_l2(dq_f, dq_ref) <= 5e-3);
+
+        const auto wb = moe::workspace_bytes(pol, 8, 8, shape);
+        DeviceArray<uint8_t> d_ws(std::max<std::size_t>(wb.scratch_bytes, 256));
+        auto d_cnt = DeviceArray<uint32_t>::zeroed(
+            std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64u));
+        const moe::Workspace mws{d_ws.get(), d_ws.bytes(), d_cnt.get(), d_cnt.bytes()};
+
+        int assertions = 1;
+        for (int m : {1, 2, 4, 8}) {
+            const auto row0 = randn_bf16(rng, k_h, 0.35);
+            std::vector<float> x_f(sz(m, k_h));
+            std::vector<int32_t> idx_h(sz(m, k_topk));
+            std::vector<float> wts_h(sz(m, k_topk));
+            for (int r = 0; r < m; ++r) {
+                std::memcpy(&x_f[sz(r, k_h)], row0.data(), sz(k_h) * sizeof(float));
+                idx_h[sz(r, k_topk) + 0] = 1;
+                idx_h[sz(r, k_topk) + 1] = 3;
+                wts_h[sz(r, k_topk) + 0] = 0.65f;
+                wts_h[sz(r, k_topk) + 1] = 0.35f;
+            }
+            DeviceArray<uint16_t> d_x(to_bf16(x_f));
+            DeviceArray<int32_t> d_idx(idx_h);
+            DeviceArray<float> d_wts(wts_h);
+            DeviceArray<uint16_t> d_act = DeviceArray<uint16_t>::uninit(sz(m * k_topk, k_i));
+            DeviceArray<float> d_o1 = DeviceArray<float>::uninit(sz(m, k_h));
+            DeviceArray<float> d_o2 = DeviceArray<float>::uninit(sz(m, k_h));
+
+            auto run_once = [&](DeviceArray<float>& dst) {
+                d_act.poison_nan(ctx.stream.get());
+                dst.poison_nan(ctx.stream.get());
+                moe::up(d_x.get(), m, d_idx.get(), ex, d_act.get(), pol, ctx.stream.get(), shape,
+                        nullptr, &mws);
+                moe::down(d_act.get(), m, d_idx.get(), d_wts.get(), ex, nullptr, nullptr, dst.get(),
+                          nullptr, mws, pol, ctx.stream.get(), shape);
+                ctx.sync();
+            };
+            run_once(d_o1);
+            run_once(d_o2);
+            const auto o1 = d_o1.download();
+            const auto o2 = d_o2.download();
+            SEPPIA_TEST_CHECK(std::memcmp(o1.data(), o2.data(), o1.size() * sizeof(float)) == 0);
+            for (int r = 1; r < m; ++r) {
+                SEPPIA_TEST_CHECK(std::memcmp(&o1[0], &o1[sz(r, k_h)], sz(k_h) * sizeof(float)) == 0);
+            }
+
+            std::vector<double> ref_out(sz(m, k_h), 0.0);
+            for (int r = 0; r < m; ++r) {
+                for (int k = 0; k < k_topk; ++k) {
+                    const int e = idx_h[sz(r, k_topk) + sz(k)];
+                    const double wgt = wts_h[sz(r, k_topk) + sz(k)];
+                    std::vector<double> act_e(k_i);
+                    for (int j = 0; j < k_i; ++j) {
+                        double g = 0.0;
+                        double u = 0.0;
+                        const double* wg = &e13.ref_vals[sz(e, 2 * k_i, k_h) + sz(j, k_h)];
+                        const double* wu = &e13.ref_vals[sz(e, 2 * k_i, k_h) + sz(k_i + j, k_h)];
+                        for (int c = 0; c < k_h; ++c) {
+                            const double xv = x_f[sz(r, k_h) + sz(c)];
+                            g += xv * wg[c];
+                            u += xv * wu[c];
+                        }
+                        act_e[sz(j)] = rbf(silu_f64(rbf(g)) * rbf(u));
+                    }
+                    for (int o = 0; o < k_h; ++o) {
+                        double s = 0.0;
+                        const double* w2r = &e2.ref_vals[sz(e, k_h, k_i) + sz(o, k_i)];
+                        for (int j = 0; j < k_i; ++j) s += act_e[sz(j)] * w2r[j];
+                        ref_out[sz(r, k_h) + sz(o)] += wgt * s;
+                    }
+                }
+            }
+            const double l2 = rel_l2(o1, ref_out);
+            SEPPIA_TEST_CHECK(std::isfinite(l2) && l2 <= 0.08);
+            assertions += 3;
+        }
+        ledger.record_positive("M2", "expert_kernel", name, "fp64_oracle", assertions);
+        std::printf("PASS expert_matrix %-14s checks=%d\n", std::string(name).c_str(), assertions);
+    }
+
+    weights::Expert bad_ex{};
+    SEPPIA_TEST_THROWS(weights::validate_expert(bad_ex, k_h, k_i, k_e, k_topk), std::runtime_error);
+    SEPPIA_TEST_THROWS(weights::validate_expert(bad_ex, k_h, k_i, k_e, -1), std::runtime_error);
+    ledger.record_negative("M2", "expert_negative", "null_and_neg_topk", "exception", 2);
+}
+
+void test_kv_all12_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
+    Rng rng(0x73C00003ULL);
+    constexpr int k_hq = models::inkling2::k_q_heads;
+    constexpr int k_hkv = models::inkling2::k_kv_heads;
+    constexpr int k_d = models::inkling2::k_head_dim;
+    constexpr int k_drel = attn::k_rel_dim;
+    constexpr int k_ext = attn::k_rel_extent;
+    constexpr int k_r = attn::k_proj_cols_full;
+
+    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+        const auto [name, fmt] = kv::k_format_names[i];
+        const bool expected = expect_kv_supported(ctx.facts, fmt);
+        SEPPIA_TEST_EQ(gpu::is_supported(fmt, ctx.facts), expected);
+        SEPPIA_TEST_CHECK(expected);
+
+        const bool sealed = kv::is_sealed(fmt);
+        const int n_ctx = sealed ? 512 : 128;
+        const int cap = n_ctx + 32;
+
+        std::vector<float> rk(sz(n_ctx, k_hkv, k_d));
+        std::vector<float> rv(sz(n_ctx, k_hkv, k_d));
+        for (float& v : rk) v = round_bf16_f32(static_cast<float>(rng.normal() * 0.5));
+        for (float& v : rv) v = round_bf16_f32(static_cast<float>(rng.normal() * 0.5));
+        DeviceArray<uint16_t> drk(to_bf16(rk)), drv(to_bf16(rv));
+
+        DeviceArray<uint8_t> dk(kv::k_bytes(fmt, cap));
+        DeviceArray<uint8_t> dv(kv::v_bytes(fmt, cap));
+        DeviceArray<uint8_t> daux(std::max<std::size_t>(kv::aux_bytes(fmt, cap), 16u));
+        DeviceArray<uint16_t> dks(sealed ? kv::seal_sink_visit_bytes() / 2 : 16u);
+        DeviceArray<uint16_t> dvs(sealed ? kv::seal_sink_visit_bytes() / 2 : 16u);
+        DeviceArray<uint16_t> dkw(sealed ? kv::seal_win_visit_bytes() / 2 : 16u);
+        DeviceArray<uint16_t> dvw(sealed ? kv::seal_win_visit_bytes() / 2 : 16u);
+
+        attn::PackKv pk{};
+        pk.format = fmt;
+        pk.k = drk.get();
+        pk.v = drv.get();
+        pk.tokens = n_ctx;
+        pk.pos0 = 0;
+        pk.k_cache = dk.get();
+        pk.v_cache = dv.get();
+        if (sealed) {
+            pk.aux_cache = daux.get();
+            pk.k_sink = dks.get();
+            pk.v_sink = dvs.get();
+            pk.k_win = dkw.get();
+            pk.v_win = dvw.get();
+        }
+        attn::pack_kv(pk, ctx.stream.get());
+
+        auto q_scale = randn_bf16(rng, k_hq * k_d, 0.2);
+        for (float& v : q_scale) v += 1.0f;
+        auto r_scale = randn_bf16(rng, k_hq * k_drel, 0.2);
+        for (float& v : r_scale) v += 1.0f;
+        auto rel_proj = randn_bf16(rng, k_drel * k_ext, 0.3);
+        std::vector<float> kconv(4 * k_hkv * k_d, 0.0f);
+        std::vector<float> vconv(4 * k_hkv * k_d, 0.0f);
+        for (int c = 0; c < k_hkv * k_d; ++c) {
+            kconv[sz(3, k_hkv * k_d) + sz(c)] = 1.0f;
+            vconv[sz(3, k_hkv * k_d) + sz(c)] = 1.0f;
+        }
+        DeviceArray<float> dqs(q_scale), drs(r_scale), drp(rel_proj), dkc(kconv), dvc(vconv);
+        const attn::WorkspaceBytes wb = attn::workspace_bytes(ctx.facts, ctx.paths, 8, cap, fmt);
+        DeviceArray<uint8_t> dsc(std::max<std::size_t>(wb.scratch_bytes, 256u));
+        auto dcnt = DeviceArray<uint32_t>::zeroed(
+            std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64u));
+
+        int assertions = 0;
+        for (int m : {1, 2, 4, 8}) {
+            std::vector<float> proj(sz(m, k_r));
+            for (float& v : proj) v = round_bf16_f32(static_cast<float>(rng.normal() * 0.5));
+            DeviceArray<float> dproj(proj);
+            DeviceArray<int64_t> dpos(std::vector<int64_t>{n_ctx});
+
+            auto run_dec = [&]() {
+                DeviceArray<float> dck = DeviceArray<float>::zeroed(3 * k_hkv * k_d);
+                DeviceArray<float> dcv = DeviceArray<float>::zeroed(3 * k_hkv * k_d);
+                DeviceArray<uint16_t> dout = DeviceArray<uint16_t>::uninit(sz(m, k_hq, k_d));
+                dout.poison_nan(ctx.stream.get());
+                attn::Decode dec{};
+                dec.proj = dproj.get();
+                dec.m = m;
+                dec.q_scale = dqs.get();
+                dec.r_scale = drs.get();
+                dec.rel_proj = drp.get();
+                dec.k_conv = dkc.get();
+                dec.v_conv = dvc.get();
+                dec.conv_k_state = dck.get();
+                dec.conv_v_state = dcv.get();
+                dec.k_cache = dk.get();
+                dec.v_cache = dv.get();
+                if (sealed) {
+                    dec.aux_cache = daux.get();
+                    dec.k_sink = dks.get();
+                    dec.v_sink = dvs.get();
+                    dec.k_win = dkw.get();
+                    dec.v_win = dvw.get();
+                }
+                dec.format = fmt;
+                dec.cache_rows = cap;
+                dec.pos = dpos.get();
+                dec.window = 0;
+                dec.log_scaling = true;
+                dec.workspace = {dsc.get(), dsc.bytes(), dcnt.get(), dcnt.bytes()};
+                dec.out = dout.get();
+                attn::decode(dec, ctx.facts, ctx.paths, ctx.stream.get());
+                ctx.sync();
+                return dout.download();
+            };
+
+            const auto r1 = run_dec();
+            const auto r2 = run_dec();
+            for (uint16_t b : r1) SEPPIA_TEST_CHECK(std::isfinite(bf16_to_f32(b)));
+            SEPPIA_TEST_CHECK(std::memcmp(r1.data(), r2.data(), r1.size() * sizeof(uint16_t)) == 0);
+            assertions += 2;
+        }
+        ledger.record_positive("M2", "kv_kernel", name, "zero_ulp", assertions);
+        std::printf("PASS kv_matrix %-8s checks=%d\n", std::string(name).c_str(), assertions);
+    }
+
+    attn::DispatchQuery bad_q{};
+    bad_q.facts = ctx.facts;
+    bad_q.paths = ctx.paths;
+    bad_q.shape.head_dim = 64;
+    SEPPIA_TEST_EQ(attn::pick_decode_path(bad_q), attn::DecodePath::none);
+    ledger.record_negative("M2", "kv_negative", "unsupported_head_dim_64", "exception", 1);
+}
+
+void test_long_ctx_numerics_oracle(const GpuContext& ctx, MatrixLedger& ledger) {
+    Rng rng(0xB5020001ULL);
+    constexpr int k_heads = 2;
+    constexpr int k_head_dim = 128;
+    constexpr int k_rot_dim = 64;
+    constexpr int k_half = k_rot_dim / 2;
+
+    std::vector<uint16_t> h_base(sz(k_heads, k_head_dim));
+    for (uint16_t& v : h_base) v = f32_to_bf16(static_cast<float>(rng.normal() * 0.7));
+
+    const std::array<int64_t, 5> positions = {0, 32768, 131072, 524288, 1048576};
+    int rope_assertions = 0;
+    for (int64_t pos : positions) {
+        for (bool interleaved : {false, true}) {
+            DeviceArray<uint16_t> d_q(h_base);
+            kernels::rope::Args args{};
+            args.q = reinterpret_cast<__nv_bfloat16*>(d_q.get());
+            args.tokens = 1;
+            args.q_heads = k_heads;
+            args.q_row_stride = k_heads * k_head_dim;
+            args.pos_offset = pos;
+            args.params.theta = 1000000.0f;
+            args.params.head_dim = k_head_dim;
+            args.params.rotary_dim = k_rot_dim;
+            args.params.scale = 4.0f;
+            args.params.orig_max_pos = 32768;
+            args.params.yarn_beta_fast = 32.0f;
+            args.params.yarn_beta_slow = 1.0f;
+            args.params.yarn_attn_scale = 1.15f;
+            if (interleaved) {
+                kernels::rope::apply_interleaved(args, ctx.stream.get());
+            } else {
+                kernels::rope::apply_neox(args, ctx.stream.get());
+            }
+            ctx.sync();
+            const auto fwd = d_q.download();
+
+            constexpr double k_two_pi = 6.283185307179586476925286766559;
+            const double log_theta = std::log(1000000.0);
+            auto corr_dim = [&](double n_rot) {
+                return (static_cast<double>(k_rot_dim) * std::log(32768.0 / (n_rot * k_two_pi))) /
+                       (2.0 * log_theta);
+            };
+            const double lo = std::max(0.0, std::floor(corr_dim(32.0)));
+            const double hi = std::min(static_cast<double>(k_half - 1), std::ceil(corr_dim(1.0)));
+            const double span = (hi > lo) ? (hi - lo) : 1e-3;
+            double worst = 0.0;
+            for (int h = 0; h < k_heads; ++h) {
+                const std::size_t off = sz(h, k_head_dim);
+                for (int p = 0; p < k_half; ++p) {
+                    const double base_inv =
+                        std::pow(1000000.0, -static_cast<double>(2 * p) / static_cast<double>(k_rot_dim));
+                    const double ramp =
+                        1.0 - std::clamp((static_cast<double>(p) - lo) / span, 0.0, 1.0);
+                    const double inv_freq = base_inv * (ramp * 0.75 + 0.25);
+                    const double ang = static_cast<double>(pos) * inv_freq;
+                    const double ce = std::cos(ang) * 1.15;
+                    const double se = std::sin(ang) * 1.15;
+                    const std::size_t i0 = interleaved ? (off + 2u * sz(p)) : (off + sz(p));
+                    const std::size_t i1 =
+                        interleaved ? (off + 2u * sz(p) + 1u) : (off + sz(p) + sz(k_half));
+                    const double x0 = bf16_to_f32(h_base[i0]);
+                    const double x1 = bf16_to_f32(h_base[i1]);
+                    const double g0 = bf16_to_f32(fwd[i0]);
+                    const double g1 = bf16_to_f32(fwd[i1]);
+                    SEPPIA_TEST_CHECK(std::isfinite(g0) && std::isfinite(g1));
+                    worst = std::max(worst, std::fabs(g0 - (x0 * ce - x1 * se)));
+                    worst = std::max(worst, std::fabs(g1 - (x0 * se + x1 * ce)));
+                }
+            }
+            SEPPIA_TEST_CHECK(worst < 0.02);
+
+            args.inverse = true;
+            if (interleaved) {
+                kernels::rope::apply_interleaved(args, ctx.stream.get());
+            } else {
+                kernels::rope::apply_neox(args, ctx.stream.get());
+            }
+            ctx.sync();
+            const auto back = d_q.download();
+            double rt_worst = 0.0;
+            for (std::size_t k = 0; k < back.size(); ++k) {
+                rt_worst = std::max(rt_worst,
+                                    static_cast<double>(std::fabs(bf16_to_f32(back[k]) - bf16_to_f32(h_base[k]))));
+            }
+            SEPPIA_TEST_CHECK(rt_worst < 0.04);
+            rope_assertions += 2;
+        }
+    }
+    ledger.record_positive("M2", "numerics_b1_b10", "rope_yarn_0_to_1m", "fp64_oracle",
+                           rope_assertions);
+
+    {
+        constexpr int k_mla_h = 16;
+        constexpr int k_mla_d = attn::mla::k_latent_dim;
+        DeviceArray<uint16_t> d_big_q(std::vector<uint16_t>(sz(k_mla_h, k_mla_d), f32_to_bf16(80000.0f)));
+        DeviceArray<uint16_t> d_big_lat(std::vector<uint16_t>(sz(4, k_mla_d), f32_to_bf16(80000.0f)));
+        DeviceArray<uint8_t> d_win(sz(16) * attn::mla::k_latent_row_fp16_bytes);
+        attn::mla::pack_window_fp16(d_big_lat.get(), 4, 0, 16, d_win.get(), ctx.stream.get());
+        DeviceArray<uint16_t> d_out = DeviceArray<uint16_t>::uninit(sz(k_mla_h, k_mla_d));
+        attn::mla::DualBranchArgs da{};
+        da.q_bf16 = d_big_q.get();
+        da.window_cache = d_win.get();
+        da.out_bf16 = d_out.get();
+        da.batch = 1;
+        da.q_heads = k_mla_h;
+        da.head_dim = k_mla_d;
+        da.rope_dim = 64;
+        da.window_size = 128;
+        da.ring_slots = 16;
+        da.pos_base = 524288;
+        da.apply_inverse_rope = true;
+        da.kv_format = attn::mla::LatentKvFormat::fp16;
+        da.precision = attn::mla::PrecisionMode::fp16_split;
+        attn::mla::dual_branch_decode(da, ctx.stream.get());
+        ctx.sync();
+        for (uint16_t b : d_out.download()) SEPPIA_TEST_CHECK(std::isfinite(bf16_to_f32(b)));
+    }
+
+    {
+        kernels::gdn::Shape gsh{};
+        gsh.k_heads = 2;
+        gsh.v_heads = 4;
+        gsh.head_dim = 128;
+        gsh.conv_k = 4;
+        gsh.rms_eps = 1e-6f;
+        const std::size_t st_elems = gsh.recurrent_state_elems();
+        DeviceArray<float> d_st_big(std::vector<float>(st_elems, 75000.0f));
+        DeviceArray<float> d_st_out = DeviceArray<float>::uninit(st_elems);
+        DeviceArray<__half> d_snap = DeviceArray<__half>::uninit(st_elems);
+        DeviceArray<uint16_t> d_a1(std::vector<uint16_t>(gsh.v_heads, f32_to_bf16(-20.0f)));
+        DeviceArray<uint16_t> d_b1(std::vector<uint16_t>(gsh.v_heads, f32_to_bf16(0.0f)));
+        DeviceArray<float> d_alog(std::vector<float>(gsh.v_heads, 0.0f));
+        DeviceArray<float> d_dtbias(std::vector<float>(gsh.v_heads, -20.0f));
+        DeviceArray<uint16_t> d_k1(std::vector<uint16_t>(gsh.key_dim(), f32_to_bf16(1.0f)));
+        DeviceArray<uint16_t> d_v1(std::vector<uint16_t>(gsh.value_dim(), f32_to_bf16(10000.0f)));
+        DeviceArray<float> d_out1 = DeviceArray<float>::uninit(gsh.value_dim());
+        kernels::gdn::recurrent_step_fused_snap16(
+            gsh, reinterpret_cast<const __nv_bfloat16*>(d_k1.get()),
+            reinterpret_cast<const __nv_bfloat16*>(d_k1.get()),
+            reinterpret_cast<const __nv_bfloat16*>(d_v1.get()), gsh.key_dim(), gsh.key_dim(),
+            gsh.value_dim(), reinterpret_cast<const __nv_bfloat16*>(d_a1.get()),
+            reinterpret_cast<const __nv_bfloat16*>(d_b1.get()), d_alog.get(), d_dtbias.get(), false,
+            d_st_big.get(), d_st_out.get(), d_out1.get(), 1, ctx.stream.get(), d_snap.get(), 1, 1);
+        ctx.sync();
+        std::vector<uint16_t> snap_bits(st_elems);
+        CUDA_CHECK(cudaMemcpy(snap_bits.data(), d_snap.get(), st_elems * sizeof(uint16_t),
+                              cudaMemcpyDeviceToHost));
+        for (uint16_t hbits : snap_bits) {
+            const float f = f16_to_f32(hbits);
+            SEPPIA_TEST_CHECK(std::isfinite(f) && std::fabs(f) <= 65504.0f);
+        }
+    }
+
+    {
+        constexpr int k_c = 256;
+        std::vector<uint16_t> h_sub(sz(4, k_c), 0u);
+        h_sub[0] = 0x0001u;
+        h_sub[k_c] = f32_to_bf16(1e-37f);
+        h_sub[2 * k_c] = f32_to_bf16(1e20f);
+        h_sub[3 * k_c] = 0x7F80u;
+        DeviceArray<uint16_t> d_sub(h_sub);
+        DeviceArray<int8_t> d_i8 = DeviceArray<int8_t>::uninit(sz(4, k_c));
+        DeviceArray<float> d_ds = DeviceArray<float>::uninit(sz(4, k_c / 32));
+        kernels::dense::quantize_act_q8_tc(d_sub.get(), 4, k_c, d_i8.get(), d_ds.get(),
+                                           ctx.stream.get());
+        ctx.sync();
+        for (float d : d_ds.download()) SEPPIA_TEST_CHECK(std::isfinite(d));
+
+        DeviceArray<uint16_t> d_f16_in(std::vector<uint16_t>(k_c, f32_to_f16(1.0f)));
+        DeviceArray<float> d_w_big(std::vector<float>(k_c, 100000.0f));
+        DeviceArray<uint16_t> d_f16_out = DeviceArray<uint16_t>::uninit(k_c);
+        kernels::norm::rms_norm(reinterpret_cast<const __half*>(d_f16_in.get()), d_w_big.get(), 1,
+                                k_c, 1e-6f, reinterpret_cast<__half*>(d_f16_out.get()),
+                                ctx.stream.get());
+        ctx.sync();
+        for (uint16_t hbits : d_f16_out.download()) {
+            const float f = f16_to_f32(hbits);
+            SEPPIA_TEST_CHECK(std::isfinite(f));
+            SEPPIA_TEST_NEAR(f, 65504.0f, 1.0f);
+        }
+
+        std::vector<uint8_t> nv_codes(48, 0x77u);
+        std::vector<uint8_t> nv_sc = {0x00u, 0x7Eu, 0x7Fu, 0x80u, 0xFEu, 0xFFu};
+        DeviceArray<uint8_t> d_c(nv_codes), d_s(nv_sc);
+        DeviceArray<uint16_t> d_dq = DeviceArray<uint16_t>::uninit(96);
+        weights::Dense w_nv{};
+        w_nv.data = d_c.get();
+        w_nv.scales = d_s.get();
+        w_nv.rows = 1;
+        w_nv.cols = 96;
+        w_nv.global_scale = 1.0f;
+        w_nv.format = weights::DenseFormat::nvfp4;
+        kernels::dense::dequant_rows(w_nv, d_dq.get(), ctx.stream.get());
+        ctx.sync();
+        const auto nv_got = d_dq.download();
+        for (uint16_t b : nv_got) SEPPIA_TEST_CHECK(std::isfinite(bf16_to_f32(b)));
+        SEPPIA_TEST_EQ(bf16_to_f32(nv_got[32]), 0.0f);
+        SEPPIA_TEST_EQ(bf16_to_f32(nv_got[80]), 0.0f);
+    }
+
+#if defined(SEPPIA_ENABLE_C4B2_NUMERICS_ORACLE)
+    static_assert(true, "C4-B.2 sibling numerics oracle slot");
+#endif
+    ledger.record_positive("M2", "numerics_b1_b10", "mla_gdn_q8_norm_scale_extremes", "fp64_oracle",
+                           6);
+    std::printf("PASS long_ctx_numerics_oracle (0..1048576)\n");
+}
+
+void test_non_monotonic_scratch_sweep(const GpuContext& ctx, MatrixLedger& ledger) {
+    Rng rng(0x63100001ULL);
+    constexpr int k_max_m = 128;
+    constexpr int k_in = 512;
+    constexpr int k_out = 512;
+    constexpr int k_vocab = 1024;
+
+    DeviceArray<uint16_t> d_x = DeviceArray<uint16_t>::zeroed(sz(k_max_m, k_in));
+    DeviceArray<uint16_t> d_y = DeviceArray<uint16_t>::uninit(sz(k_max_m, k_out));
+    DeviceArray<float> d_logits = DeviceArray<float>::uninit(sz(k_max_m, k_vocab));
+    const DenseMat head_m = make_dense(rng, k_vocab, k_in, weights::DenseFormat::bf16, 0.1);
+
+    nn::LmHead head{};
+    head.w = head_m.desc();
+    head.facts = &ctx.facts;
+    head.paths = &ctx.paths;
+
+    const std::array<weights::DenseFormat, 8> sweep_dense = {
+        weights::DenseFormat::bf16, weights::DenseFormat::fp8,  weights::DenseFormat::int8,
+        weights::DenseFormat::int4, weights::DenseFormat::q8_0, weights::DenseFormat::q4_k,
+        weights::DenseFormat::mxfp8, weights::DenseFormat::nvfp4,
+    };
+
+    for (weights::DenseFormat fmt : sweep_dense) {
+        if (!expect_dense_supported(ctx.facts, fmt)) continue;
+        const DenseMat dm = make_dense(rng, k_out, k_in, fmt, 0.2);
+        nn::Linear lin{};
+        lin.w = dm.desc();
+        lin.facts = &ctx.facts;
+        lin.paths = &ctx.paths;
+        lin.blas_workspace_bytes = std::size_t{4} << 20;
+
+        nn::Linear null_lin = lin;
+        null_lin.w.data = nullptr;
+        null_lin.w.scales = nullptr;
+        null_lin.w.zeros = nullptr;
+
+        auto measure_pair = [&](const nn::Linear& target, int m) -> std::size_t {
+            nn::Ctx mc = nn::Ctx::measure();
+            {
+                auto sc = mc.scope();
+                target.forward(mc, nn::Tensor<const __nv_bfloat16>{nullptr, m, k_in},
+                               nn::Tensor<__nv_bfloat16>{nullptr, m, k_out});
+            }
+            {
+                auto sc = mc.scope();
+                head.forward(mc, nn::Tensor<const __nv_bfloat16>{nullptr, 1, k_in},
+                             nn::Tensor<float>{nullptr, 1, k_vocab});
+            }
+            return mc.total_bytes();
+        };
+
+        std::size_t measured_peak = 256;
+        std::array<std::size_t, k_max_m + 1> per_m_bytes{};
+        for (int m = 1; m <= k_max_m; ++m) {
+            const std::size_t live_b = measure_pair(lin, m);
+            const std::size_t null_b = measure_pair(null_lin, m);
+            SEPPIA_TEST_EQ(live_b, null_b);
+            per_m_bytes[sz(m)] = live_b;
+            measured_peak = std::max(measured_peak, live_b);
+        }
+
+        cuda::Arena arena(measured_peak);
+        for (int m = 1; m <= k_max_m; ++m) {
+            nn::Ctx exec = nn::Ctx::over(arena.data(), per_m_bytes[sz(m)], ctx.stream.get());
+            {
+                auto sc = exec.scope();
+                lin.forward(
+                    exec,
+                    nn::Tensor<const __nv_bfloat16>{
+                        reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m, k_in},
+                    nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_y.get()), m,
+                                              k_out});
+            }
+            {
+                auto sc = exec.scope();
+                head.forward(
+                    exec,
+                    nn::Tensor<const __nv_bfloat16>{
+                        reinterpret_cast<const __nv_bfloat16*>(d_x.get()), 1, k_in},
+                    nn::Tensor<float>{d_logits.get(), 1, k_vocab});
+            }
+            SEPPIA_TEST_CHECK(exec.total_bytes() <= per_m_bytes[sz(m)]);
+            SEPPIA_TEST_CHECK(exec.total_bytes() <= measured_peak);
+        }
+        ctx.sync();
+        ledger.record_positive("M2", "scratch_sweep_1_128",
+                               std::string("dense_") + std::string(weights::name_of(fmt)),
+                               "state_conservation", k_max_m * 3);
+        if (fmt == weights::DenseFormat::q8_0 || fmt == weights::DenseFormat::q4_k ||
+            fmt == weights::DenseFormat::bf16) {
+            ledger.record_positive("M6", "mtp_scratch_sweep_1_128", weights::name_of(fmt),
+                                   "state_conservation", k_max_m * 2);
+        }
+    }
+
+    constexpr int k_mh = 256;
+    constexpr int k_mi = 256;
+    constexpr int k_me = 4;
+    constexpr int k_mk = 2;
+    const moe::Shape mshape{.hidden = k_mh, .inter = k_mi, .experts = k_me, .top_k = k_mk, .softcap_act = false};
+    DeviceArray<uint16_t> d_mx = DeviceArray<uint16_t>::zeroed(sz(k_max_m, k_mh));
+    DeviceArray<uint16_t> d_my = DeviceArray<uint16_t>::uninit(sz(k_max_m, k_mh));
+    std::vector<float> rlog(sz(k_max_m, k_me), 0.25f);
+    for (int t = 0; t < k_max_m; ++t) rlog[sz(t, k_me) + sz(t % k_me)] = 1.5f;
+    DeviceArray<float> d_rlog(rlog);
+
+    for (weights::ExpertFormat fmt :
+         {weights::ExpertFormat::bf16, weights::ExpertFormat::fp8, weights::ExpertFormat::q8_0,
+          weights::ExpertFormat::q4_k, weights::ExpertFormat::nvfp4, weights::ExpertFormat::mxfp4}) {
+        const ExpertHolder e13 = make_experts(rng, k_me, 2 * k_mi, k_mh, fmt, 0.2);
+        const ExpertHolder e2 = make_experts(rng, k_me, k_mh, k_mi, fmt, 0.2);
+        weights::Expert ex{};
+        ex.w13 = e13.codes->get();
+        ex.w13_scale = e13.scales ? e13.scales->get() : nullptr;
+        ex.w13_factor = e13.factor ? e13.factor->get() : nullptr;
+        ex.w2 = e2.codes->get();
+        ex.w2_scale = e2.scales ? e2.scales->get() : nullptr;
+        ex.w2_factor = e2.factor ? e2.factor->get() : nullptr;
+        ex.w13_format = fmt;
+        ex.w2_format = fmt;
+        ex.gate_up = weights::GateUpLayout::split;
+
+        nn::MoE moe_layer{ex, nullptr, nullptr, &ctx.facts, &ctx.paths, mshape};
+        const auto wb = moe_layer.workspace_bytes(k_max_m, k_max_m);
+        DeviceArray<uint8_t> d_ws(std::max<std::size_t>(wb.scratch_bytes, 256));
+        auto d_cnt = DeviceArray<uint32_t>::zeroed(
+            std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64u));
+        const moe::Workspace mws{d_ws.get(), d_ws.bytes(), d_cnt.get(), d_cnt.bytes()};
+
+        std::size_t peak = 256;
+        std::array<std::size_t, k_max_m + 1> per_m{};
+        for (int m = 1; m <= k_max_m; ++m) {
+            nn::Ctx mc = nn::Ctx::measure();
+            moe_layer.prefill(mc, {nullptr, m, k_mh}, d_rlog.get(), {nullptr, m, k_mh}, mws);
+            per_m[sz(m)] = std::max<std::size_t>(mc.total_bytes(), 256);
+            peak = std::max(peak, per_m[sz(m)]);
+        }
+        cuda::Arena arena(peak);
+        for (int m = 1; m <= k_max_m; ++m) {
+            nn::Ctx exec = nn::Ctx::over(arena.data(), per_m[sz(m)], ctx.stream.get());
+            moe_layer.prefill(
+                exec,
+                {reinterpret_cast<const __nv_bfloat16*>(d_mx.get()), m, k_mh}, d_rlog.get(),
+                {reinterpret_cast<__nv_bfloat16*>(d_my.get()), m, k_mh}, mws);
+            SEPPIA_TEST_CHECK(exec.total_bytes() <= per_m[sz(m)]);
+        }
+        ctx.sync();
+        ledger.record_positive("M2", "scratch_sweep_1_128",
+                               std::string("moe_") + std::string(weights::name_of(fmt)),
+                               "state_conservation", k_max_m);
+    }
+    std::printf("PASS non_monotonic_scratch_sweep (M=1..128 dense+moe+mtp)\n");
+}
+
+}  // namespace
+
+int main() {
+    return run_gpu("quant_kernel_contract", [] {
+        GpuContext ctx;
+        TestQ8Workspace q8_ws(ctx.stream.get());
+        kernels::blas::prewarm(0, ctx.stream.get());
+        ctx.sync();
+        MatrixLedger ledger("quant_kernel_contract");
+
+        test_dense_matrix(ctx, ledger);
+        test_expert_matrix(ctx, ledger);
+        test_kv_all12_matrix(ctx, ledger);
+        test_long_ctx_numerics_oracle(ctx, ledger);
+        test_non_monotonic_scratch_sweep(ctx, ledger);
+        ctx.sync();
+
+        VramScope vram;
+        test_long_ctx_numerics_oracle(ctx, ledger);
+        test_non_monotonic_scratch_sweep(ctx, ledger);
+        ctx.sync();
+        vram.check_clean("quant_kernel_contract");
+    });
+}

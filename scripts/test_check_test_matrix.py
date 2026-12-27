@@ -55,8 +55,21 @@ def _make_minimal_valid_repo(root: Path) -> None:
         "seppia_add_test(cpu seppia_vopr_mt tests/cpu/engine/seppia_vopr_mt.cpp seppia_core_host MT)\n"
         "seppia_add_test(cpu soak_7day_virtual_clock tests/cpu/engine/soak_7day_virtual_clock.cpp seppia_core_host MT)\n"
         "seppia_add_test(cpu fuzz_corpus_replay tests/fuzz/fuzz_corpus_replay.cpp seppia_core_host MT)\n"
+        "seppia_add_test(cpu quant_host_contract tests/cpu/weights/quant_host_contract.cpp seppia_gpu_host MT)\n"
+        "seppia_add_test(l0 quant_kernel_contract tests/l0/quant_kernel_contract.cpp seppia_nn SANITIZER_KERNEL)\n"
         "seppia_add_test(l0 core_cuda_memory tests/cpu/core/cuda_memory.cpp seppia_core_cuda SANITIZER_LIFECYCLE)\n"
         "seppia_add_test(l0 tier_auto_pin_note tests/cpu/tier/auto_pin_note.cpp seppia_tier_cuda SANITIZER_LIFECYCLE)\n",
+        encoding="utf-8",
+    )
+    (root / "CMakePresets.json").write_text(
+        json.dumps(
+            {
+                "configurePresets": [
+                    {"name": "sm89", "cacheVariables": {"CMAKE_CUDA_ARCHITECTURES": "89"}},
+                    {"name": "gpu-cov", "cacheVariables": {"CMAKE_CUDA_ARCHITECTURES": "86;89;120"}},
+                ]
+            }
+        ),
         encoding="utf-8",
     )
     (root / "include" / "seppia").mkdir(parents=True, exist_ok=True)
@@ -77,6 +90,35 @@ def _make_minimal_valid_repo(root: Path) -> None:
         "  windows-cuda:\n"
         "    runs-on: windows-2022\n"
         "    # cu134 SEPPIA_STATIC_CRT dumpbin\n",
+        encoding="utf-8",
+    )
+    (root / "include" / "seppia" / "weights.h").write_text(
+        "static_assert(true);\n"
+        "inline constexpr std::size_t k_storage_count = 34;\n"
+        "inline constexpr std::size_t k_dense_format_count = 30;\n"
+        "inline constexpr std::size_t k_expert_format_count = 29;\n"
+        "inline constexpr std::size_t k_dense_layout_count = 2;\n"
+        "inline constexpr std::size_t k_expert_layout_count = 3;\n"
+        "inline constexpr std::size_t k_gate_up_layout_count = 3;\n"
+        "inline constexpr std::size_t k_moe_act_count = 2;\n"
+        "inline constexpr std::size_t k_exl3_codebook_count = 3;\n",
+        encoding="utf-8",
+    )
+    (root / "include" / "seppia" / "gpu.h").write_text(
+        "static_assert(true);\n"
+        "inline constexpr std::size_t k_vision_format_count = 7;\n"
+        "constexpr void parse_vision() {}\n",
+        encoding="utf-8",
+    )
+    (root / "include" / "seppia" / "kv.h").write_text(
+        "static_assert(true);\ninline constexpr std::size_t k_format_count = 12;\n",
+        encoding="utf-8",
+    )
+    (root / "include" / "seppia" / "draft.h").write_text(
+        "static_assert(true);\n"
+        "enum class Kind : uint8_t { none };\n"
+        "inline constexpr int k_kind_names = 1;\n"
+        "inline constexpr std::size_t k_kind_count = 6;\n",
         encoding="utf-8",
     )
     (root / "src" / "serve").mkdir(parents=True, exist_ok=True)
@@ -104,6 +146,8 @@ def _make_minimal_valid_repo(root: Path) -> None:
         'std::vector<CommandSchema> all_command_schemas() { return {"serve"}; }\n',
         encoding="utf-8",
     )
+    (root / "tools").mkdir(parents=True, exist_ok=True)
+    (root / "tools" / "cupti_kernel_ledger.cpp").write_text("// cupti\n", encoding="utf-8")
     (root / "tests" / "cpu" / "serve").mkdir(parents=True, exist_ok=True)
     (root / "tests" / "cpu" / "serve" / "route_contract.cpp").write_text(
         'const char* a = "auth_and_listener"; const char* b = "lora_dir_path_jail";\n',
@@ -138,6 +182,12 @@ def _make_minimal_valid_repo(root: Path) -> None:
         for j in range(3):
             (cdir / f"corrupt_{j}.bin").write_text("bad", encoding="utf-8")
     (root / "tests" / "fuzz" / "fuzz_registry.inc").write_text("".join(reg_lines), encoding="utf-8")
+    (root / "tests" / "cpu" / "weights").mkdir(parents=True, exist_ok=True)
+    (root / "tests" / "cpu" / "weights" / "quant_host_contract.cpp").write_text(
+        "// uses draft::k_kind_count\n", encoding="utf-8"
+    )
+    (root / "tests" / "l0").mkdir(parents=True, exist_ok=True)
+    (root / "tests" / "l0" / "quant_kernel_contract.cpp").write_text("// l0\n", encoding="utf-8")
     (root / "src" / "models" / "common").mkdir(parents=True, exist_ok=True)
     (root / "src" / "models" / "common" / "model.h").write_text(
         "enum class ArchFamily : uint8_t { unknown = 0, alpha };\n",
@@ -149,6 +199,10 @@ def _make_minimal_valid_repo(root: Path) -> None:
         encoding="utf-8",
     )
     (root / "tests" / "common").mkdir(parents=True, exist_ok=True)
+    (root / "tests" / "common" / "gpu_profiles.h").write_text(
+        'inline constexpr const char* k_gpu_profile_archs[] = {"sm_80","sm_86","sm_87","sm_89","sm_120","sm_120a","sm_121"};\n',
+        encoding="utf-8",
+    )
     (root / "tests" / "common" / "l0_harness.h").write_text(
         "uninit( zeroed( guarded( require_gpu( run_gpu(\n",
         encoding="utf-8",
@@ -466,6 +520,77 @@ class CheckTestMatrixTest(unittest.TestCase):
             )
             self.assertNotEqual(
                 mod.main(["--verify-ledger", "--strict", "--axes", "M5", "--ledger-dir", str(ledger)]),
+                0,
+            )
+
+    def test_static_m2_catches_default_label_missing_sm_and_missing_gpu_cov(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_minimal_valid_repo(root)
+            self.assertEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M2,M6_draft"]), 0)
+
+            weights_h = root / "include" / "seppia" / "weights.h"
+            orig_w = weights_h.read_text(encoding="utf-8")
+            weights_h.write_text(orig_w + "\nswitch (x) { default: break; }\n", encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M2"]), 0)
+            weights_h.write_text(orig_w, encoding="utf-8")
+
+            gp = root / "tests" / "common" / "gpu_profiles.h"
+            orig_gp = gp.read_text(encoding="utf-8")
+            gp.write_text(orig_gp.replace('"sm_120a",', ""), encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M2"]), 0)
+            gp.write_text(orig_gp, encoding="utf-8")
+
+            presets = root / "CMakePresets.json"
+            presets.write_text(json.dumps({"configurePresets": [{"name": "sm89"}]}), encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M2"]), 0)
+
+    def test_cupti_ledger_verifies_arch_exact_reachability(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cupti_dir = root / "cupti"
+            cupti_dir.mkdir()
+            reachable_file = root / "reachable.json"
+            reachable_file.write_text(json.dumps(["_Z6krn_av", "_Z6krn_bv"]), encoding="utf-8")
+
+            (cupti_dir / "cupti.42.jsonl").write_text(
+                json.dumps({"kernel": "_Z6krn_av", "launches": 4})
+                + "\n"
+                + json.dumps({"kernel": "_Z6krn_bv", "launches": 1})
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                mod.main(
+                    [
+                        "--strict",
+                        "--cupti-ledger-dir",
+                        str(cupti_dir),
+                        "--cupti-sm",
+                        "sm_89",
+                        "--cuobjdump-kernels",
+                        str(reachable_file),
+                    ]
+                ),
+                0,
+            )
+
+            (cupti_dir / "cupti.42.jsonl").write_text(
+                json.dumps({"kernel": "_Z6krn_av", "launches": 4}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertNotEqual(
+                mod.main(
+                    [
+                        "--strict",
+                        "--cupti-ledger-dir",
+                        str(cupti_dir),
+                        "--cupti-sm",
+                        "sm_89",
+                        "--cuobjdump-kernels",
+                        str(reachable_file),
+                    ]
+                ),
                 0,
             )
 

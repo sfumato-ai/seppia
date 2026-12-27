@@ -44,6 +44,8 @@ inline constexpr auto k_format_names = std::to_array<std::pair<std::string_view,
 });
 
 inline constexpr std::size_t k_format_count = k_format_names.size();
+static_assert(k_format_count == 12);
+static_assert(static_cast<std::size_t>(Format::seal2) + 1 == k_format_count);
 
 static_assert([]() constexpr noexcept {
     for (std::size_t i = 0; i < k_format_count; ++i) {
