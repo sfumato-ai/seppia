@@ -289,7 +289,7 @@ _CPP_COMMENT_OR_STR_RE = re.compile(
 _UNPAREN_MINMAX_RE = re.compile(r"\b(?:min|max)\s*\(")
 _CUDA_HEADER_INC_RE = re.compile(r'^\s*#\s*include\s*[<"]cuda', re.IGNORECASE)
 _CUDA_ODR_MACRO_RE = re.compile(
-    r"\b(?:SEPPIA_HAS_SM\d+\w*|CUDART_VERSION|CUDA_VERSION|SEPPIA_ENABLE_CUDA|SEPPIA_STATIC_CRT)\b"
+    r"\b(?:SEPPIA_HAS_SM\d+\w*|CUDART_VERSION|CUDA_VERSION|SEPPIA_ENABLE_CUDA|SEPPIA_STATIC_CRT|_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)\b"
 )
 _CUDA_PP_GUARD_RE = re.compile(r"^\s*#\s*(?:if|ifdef|ifndef|elif)\b.*\bSEPPIA_HAS_CUDA(?:_RUNTIME)?\b")
 _SCOPE_TOKEN_RE = re.compile(r"\b(?:namespace|struct|class|union)\b|[{};]")

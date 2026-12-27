@@ -37,6 +37,9 @@ def _make_minimal_valid_repo(root: Path) -> None:
         "set(CMAKE_MSVC_RUNTIME_LIBRARY \"MultiThreadedDLL\")\n"
         "set(CMAKE_CUDA_RUNTIME_LIBRARY Static)\n"
         "set(_cudart CUDA::cudart_static)\n"
+        "if(SEPPIA_STATIC_CRT)\n"
+        "  add_compile_definitions(_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)\n"
+        "endif()\n"
         "set(SEPPIA_RUNTIME_FAMILIES alpha)\n"
         "set(_msvc_flags /W4 /we4062)\n"
         "set(_cxx_flags -Wall -Werror=switch)\n"
@@ -166,6 +169,15 @@ class CheckTestMatrixTest(unittest.TestCase):
             self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M8"]), 0)
 
             cm.write_text(orig.replace("/we4062", ""), encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M8"]), 0)
+
+            cm.write_text(
+                orig.replace(
+                    "if(SEPPIA_STATIC_CRT)\n  add_compile_definitions(_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)\nendif()\n",
+                    "add_compile_definitions(_CRT_SECURE_NO_WARNINGS _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)\n",
+                ),
+                encoding="utf-8",
+            )
             self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M8"]), 0)
 
             cm.write_text(orig, encoding="utf-8")

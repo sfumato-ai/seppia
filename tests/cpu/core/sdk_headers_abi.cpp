@@ -156,9 +156,9 @@ void test_gpu_facts_and_weights_abi() {
 }  // namespace
 
 int main() {
-    test_grid_spec_under_minmax_macros();
-    test_vram_and_host_mem_helpers();
-    test_gpu_facts_and_weights_abi();
-    std::printf("PASS: sdk_headers_abi\n");
-    return 0;
+    return seppia::test::run("sdk_headers_abi", [] {
+        test_grid_spec_under_minmax_macros();
+        test_vram_and_host_mem_helpers();
+        test_gpu_facts_and_weights_abi();
+    });
 }

@@ -612,9 +612,17 @@ def check_m8_static(repo_root: Path) -> list[str]:
         "CMAKE_MSVC_RUNTIME_LIBRARY",
         "CMAKE_CUDA_RUNTIME_LIBRARY",
         "CUDA::cudart_static",
+        "_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR",
     ):
         if token not in cmake_clean:
             errors.append(f"M8: CMakeLists.txt missing Windows/SDK ABI token '{token}'")
+    if not re.search(
+        r"if\s*\(\s*SEPPIA_STATIC_CRT\s*\)\s*add_compile_definitions\s*\(\s*_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR\s*\)",
+        cmake_clean,
+    ):
+        errors.append(
+            "M8: CMakeLists.txt must gate _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR strictly under if(SEPPIA_STATIC_CRT)"
+        )
     sdk_abi_info = tests.get("sdk_headers_abi")
     if not sdk_abi_info or "cpu" not in sdk_abi_info["labels"]:
         errors.append("M8: test 'sdk_headers_abi' must be registered via seppia_add_test(cpu ...)")

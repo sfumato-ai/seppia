@@ -51,6 +51,11 @@ class CheckSdkInstallTest(unittest.TestCase):
                 ("enable_cuda_odr.h", "#ifdef SEPPIA_ENABLE_CUDA\ninline bool f() { return true; }\n#endif\n", "ODR skew"),
                 ("static_crt_odr.h", "#ifdef SEPPIA_STATIC_CRT\ninline bool f() { return true; }\n#endif\n", "ODR skew"),
                 (
+                    "mutex_ctor_odr.h",
+                    "#ifdef _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR\ninline bool f() { return true; }\n#endif\n",
+                    "ODR skew",
+                ),
+                (
                     "struct_cuda_field.h",
                     "struct Bad {\n"
                     "    int a = 0;\n"
