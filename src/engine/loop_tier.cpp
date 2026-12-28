@@ -173,7 +173,7 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
         const std::size_t est_bytes =
             page_ids.size() * batch_spec_.kv_page_bytes +
             (state_slot.has_value() ? batch_spec_.checkpoint_bytes : std::size_t{0});
-        const std::size_t max_bg_park_bytes = tier::detail::choose_bg_park_budget_bytes(
+        const std::size_t max_bg_park_bytes = tier::detail::pick_bg_park_budget_bytes(
             os::host_mem_info().effective_available_bytes());
         if (est_bytes > max_bg_park_bytes) {
             perf::state().note("tier_bg_park_oversize",
@@ -497,7 +497,7 @@ void Loop::enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob, uint6
     std::unique_lock lock(bg_park_mu_);
     if (bg_park_stopping_) return;
     const std::size_t max_bg_park_bytes =
-        tier::detail::choose_bg_park_budget_bytes(os::host_mem_info().effective_available_bytes());
+        tier::detail::pick_bg_park_budget_bytes(os::host_mem_info().effective_available_bytes());
     if (blob.size() > max_bg_park_bytes) {
         perf::state().note("tier_bg_park_oversize",
                            "dropped background KV disk park entry exceeding single-entry cap");

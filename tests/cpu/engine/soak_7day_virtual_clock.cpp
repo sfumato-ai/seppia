@@ -62,7 +62,7 @@ void test_soak_7day_virtual_clock() {
     auto disk_store = tier::disk::open(tmp.path(), k_disk_budget_bytes, fp);
     constexpr std::size_t k_slab_budget_bytes = std::size_t{128} << 10;
     tier::Slab slab(k_slab_budget_bytes, 64);
-    serve::RateLimiter limiter(60, 10000, ms_clock_fn);
+    serve::RateLimit limiter(60, 10000, ms_clock_fn);
 
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
     serve::ModelSpec spec_a{};
@@ -143,14 +143,14 @@ void test_soak_7day_virtual_clock() {
 
         if ((step % 64) == 0) {
             auto acq = router.acquire(spec_a.id);
-            SEPPIA_TEST_CHECK(acq.status.ok() && acq.lease);
+            SEPPIA_TEST_CHECK(acq.status.ok() && acq.pin);
             const std::array<int32_t, 4> rids{1, 2, 3, step};
             Prompt rp{};
             rp.ids = rids;
-            const GenerateStats rst = acq.lease->engine->generate(
+            const GenerateStats rst = acq.pin->engine->generate(
                 rp, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
             SEPPIA_TEST_EQ(rst.generated_tokens, 2);
-            acq.lease.release();
+            acq.pin.release();
             if (os::supports_vmm_ram_parking() && (step % 128) == 0) {
                 SEPPIA_TEST_CHECK(router.sleep(spec_a.id).ok());
                 SEPPIA_TEST_CHECK(router.wake(spec_a.id).ok());
@@ -170,11 +170,11 @@ void test_soak_7day_virtual_clock() {
         if ((step % 8) == 0) {
             if ((step % 160) == 80) {
                 fault::Scope eacces(fault::Point::disk_eacces_unlink);
-                if (last_disk_id != 0) tier::disk::evict(*disk_store, last_disk_id);
-                if (const auto id = tier::disk::put(*disk_store, e, disk_blob)) {
+                if (last_disk_id != 0) disk_store->remove(last_disk_id);
+                if (const auto id = disk_store->park_bytes(e, disk_blob)) {
                     last_disk_id = *id;
                 }
-            } else if (const auto id = tier::disk::put(*disk_store, e, disk_blob)) {
+            } else if (const auto id = disk_store->park_bytes(e, disk_blob)) {
                 last_disk_id = *id;
             }
         }

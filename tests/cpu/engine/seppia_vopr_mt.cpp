@@ -194,11 +194,11 @@ void test_vopr_mt_loop_tier_router_globals() {
                 for (int i = 0; i < 12; ++i) {
                     const std::string& id = (i % 2 == 0) ? spec_a.id : spec_b.id;
                     auto acq = router.acquire(id);
-                    if (acq.status.ok() && acq.lease) {
+                    if (acq.status.ok() && acq.pin) {
                         const std::array<int32_t, 4> rids{1, 2, 3, 4};
                         Prompt p{};
                         p.ids = rids;
-                        (void)acq.lease->engine->generate(
+                        (void)acq.pin->engine->generate(
                             p, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
                     }
                     if (i % 4 == 0) (void)router.sleep(id);
@@ -210,8 +210,8 @@ void test_vopr_mt_loop_tier_router_globals() {
                 for (int i = 0; i < 16; ++i) {
                     tier::Entry e{};
                     e.tokens = {tid, i, tid + i};
-                    if (auto id = tier::disk::put(*disk_store, e, blob)) {
-                        (void)tier::disk::get(*disk_store, *id, out);
+                    if (auto id = disk_store->park_bytes(e, blob)) {
+                        (void)disk_store->restore_bytes(*id, out);
                     }
                     {
                         fault::Scope local_f(fault::Point::clock_jump, /*thread_local_only=*/true);

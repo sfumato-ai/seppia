@@ -13,28 +13,28 @@ namespace seppia::serve {
 
 bool fetch_remote_image_bytes(std::string_view uri, std::chrono::steady_clock::time_point deadline,
                               CancelToken cancel, std::vector<uint8_t>& out,
-                              std::string& err_out) {
+                              std::string& error_out) {
     if (cancel.is_requested()) return false;
     const auto now = std::chrono::steady_clock::now();
     if (now >= deadline) {
-        err_out = "image URL fetch deadline exceeded";
+        error_out = "image URL fetch deadline exceeded";
         return false;
     }
-    const auto rem_ms =
+    const auto remaining_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-    url::FetchOptions fopts{};
-    fopts.timeout_ms =
-        static_cast<int>(std::clamp<int64_t>(rem_ms, 1, std::numeric_limits<int>::max()));
-    fopts.cancel = cancel;
+    url::FetchOptions fetch_options{};
+    fetch_options.timeout_ms =
+        static_cast<int>(std::clamp<int64_t>(remaining_ms, 1, std::numeric_limits<int>::max()));
+    fetch_options.cancel = cancel;
     try {
-        url::FetchResult fetched = url::fetch(uri, fopts);
+        url::FetchResult fetched = url::fetch(uri, fetch_options);
         if (cancel.is_requested()) return false;
         out = std::move(fetched.body);
         return true;
     } catch (const std::exception& e) {
         if (cancel.is_requested()) return false;
         if (!log::is_zdr()) log::warn(std::string("serve: image URL fetch rejected: ") + e.what());
-        err_out = "failed to fetch image URL";
+        error_out = "failed to fetch image URL";
         return false;
     }
 }
@@ -47,7 +47,7 @@ std::span<const uint8_t> as_bytes(std::string_view text) noexcept {
 
 }  // namespace
 
-ImageCache::ImageCache(ImageCacheConfig config) noexcept : cfg_(config) {}
+ImageCache::ImageCache(ImageCacheConfig config) noexcept : config_(config) {}
 
 std::size_t ImageCache::KeyHash::operator()(const Key& k) const noexcept {
     uint64_t h = math::splitmix64(static_cast<uint64_t>(k.kind) ^
@@ -95,7 +95,7 @@ ImageCache::Key ImageCache::make_key(ImageSourceKind kind, std::span<const uint8
     };
 }
 
-CachedImage ImageCache::wrap_decoded(image::Image img, const image::Limits& /*limits*/) {
+CachedImage ImageCache::wrap_decoded(image::Image img) {
     CachedImage out{};
     out.width_px = img.width_px;
     out.height_px = img.height_px;
@@ -113,7 +113,7 @@ CachedImage ImageCache::wrap_decoded(image::Image img, const image::Limits& /*li
 }
 
 bool ImageCache::active_locked() const noexcept {
-    return cfg_.enabled && !log::is_zdr() && cfg_.max_entries > 0 && cfg_.max_bytes > 0;
+    return config_.enabled && !log::is_zdr() && config_.max_entries > 0 && config_.max_bytes > 0;
 }
 
 void ImageCache::clear_locked() noexcept {
@@ -124,8 +124,8 @@ void ImageCache::clear_locked() noexcept {
 
 void ImageCache::evict_to_fit_locked(std::size_t incoming_bytes) noexcept {
     while (!lru_.empty() &&
-           (lru_.size() >= cfg_.max_entries ||
-            cached_bytes_ > cfg_.max_bytes - incoming_bytes)) {
+           (lru_.size() >= config_.max_entries ||
+            cached_bytes_ > config_.max_bytes - incoming_bytes)) {
         const Node& back = lru_.back();
         index_.erase(back.key);
         cached_bytes_ -= back.bytes;
@@ -140,18 +140,18 @@ CachedImage ImageCache::get_or_decode(ImageSourceKind kind, std::span<const uint
                                       DecodeFn&& decode_fn) {
     bool bypass = false;
     {
-        std::lock_guard lk(mu_);
+        std::lock_guard lock(mu_);
         if (!active_locked()) {
             if (!lru_.empty()) clear_locked();
             ++bypasses_;
             bypass = true;
         }
     }
-    if (bypass) return wrap_decoded(decode_fn(), limits);
+    if (bypass) return wrap_decoded(decode_fn());
 
     const Key key = make_key(kind, payload, limits, tenant_ns);
     {
-        std::lock_guard lk(mu_);
+        std::lock_guard lock(mu_);
         if (!active_locked()) {
             if (!lru_.empty()) clear_locked();
             ++bypasses_;
@@ -166,17 +166,17 @@ CachedImage ImageCache::get_or_decode(ImageSourceKind kind, std::span<const uint
             ++misses_;
         }
     }
-    if (bypass) return wrap_decoded(decode_fn(), limits);
+    if (bypass) return wrap_decoded(decode_fn());
 
-    CachedImage decoded = wrap_decoded(decode_fn(), limits);
+    CachedImage decoded = wrap_decoded(decode_fn());
     const std::size_t entry_bytes = decoded.rgb ? decoded.rgb->size() : 0u;
 
-    std::lock_guard lk(mu_);
+    std::lock_guard lock(mu_);
     if (!active_locked()) {
         if (!lru_.empty()) clear_locked();
         return decoded;
     }
-    if (entry_bytes > cfg_.max_bytes) return decoded;
+    if (entry_bytes > config_.max_bytes) return decoded;
     if (const auto it = index_.find(key); it != index_.end()) {
         lru_.splice(lru_.begin(), lru_, it->second);
         return it->second->value;
@@ -216,23 +216,23 @@ CachedImage ImageCache::decode_bytes(std::span<const uint8_t> bytes, const image
 }
 
 void ImageCache::set_enabled(bool enabled) noexcept {
-    std::lock_guard lk(mu_);
-    cfg_.enabled = enabled;
+    std::lock_guard lock(mu_);
+    config_.enabled = enabled;
     if (!enabled) clear_locked();
 }
 
 bool ImageCache::is_enabled() const noexcept {
-    std::lock_guard lk(mu_);
+    std::lock_guard lock(mu_);
     return active_locked();
 }
 
 void ImageCache::clear() noexcept {
-    std::lock_guard lk(mu_);
+    std::lock_guard lock(mu_);
     clear_locked();
 }
 
 ImageCacheStats ImageCache::stats() const noexcept {
-    std::lock_guard lk(mu_);
+    std::lock_guard lock(mu_);
     return ImageCacheStats{
         .entries = lru_.size(),
         .bytes = cached_bytes_,

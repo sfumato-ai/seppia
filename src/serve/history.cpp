@@ -343,13 +343,13 @@ Json stats_json(const LiveStats& s, const SchedulerStats& q,
     };
 }
 
-RequestRecord build_request_record(const Job& job, std::string_view model_id,
+RequestRecord make_request_record(const Job& job, std::string_view model_id,
                                    std::string_view protocol, const GenerateStats& stats,
                                    int output_tokens, double e2e_s, double ttft_s,
                                    double spec_rate, const std::optional<std::string>& finish_str) {
-    const int in_tok = std::max(0, static_cast<int>(job.prompt_ids.size()));
-    const int safe_reused = std::clamp(stats.reused_tokens, 0, in_tok);
-    const int prefilled = in_tok - safe_reused;
+    const int prompt_tokens = std::max(0, static_cast<int>(job.prompt_ids.size()));
+    const int safe_reused = std::clamp(stats.reused_tokens, 0, prompt_tokens);
+    const int prefilled = prompt_tokens - safe_reused;
     const double prefill_tok_s =
         stats.prefill_s > 0.0 ? static_cast<double>(prefilled) / stats.prefill_s : 0.0;
     const double decode_tok_s =
@@ -363,7 +363,7 @@ RequestRecord build_request_record(const Job& job, std::string_view model_id,
         .trace_id = job.trace_id,
         .model = std::string(model_id),
         .protocol = std::string(protocol),
-        .prompt_tokens = in_tok,
+        .prompt_tokens = prompt_tokens,
         .reused_tokens = safe_reused,
         .generated_tokens = output_tokens,
         .queue_wait_s = stats.queue_wait_s,
@@ -383,9 +383,9 @@ StatsHistory::StatsHistory(std::size_t capacity, int interval_ms, bool zdr)
     : capacity_(std::min(capacity, k_max_capacity)),
       interval_ms_(std::max(10, interval_ms)),
       zdr_(zdr),
-      broker_(std::make_shared<SseBroker>()) {}
+      hub_(std::make_shared<SseHub>()) {}
 
-void StatsHistory::SseBroker::remove(const SseClient* sub) noexcept {
+void StatsHistory::SseHub::remove(const SseClient* sub) noexcept {
     std::lock_guard lk(mu);
     subscribers.erase(
         std::remove_if(subscribers.begin(), subscribers.end(),
@@ -410,7 +410,7 @@ PumpStatus StatsHistory::SseClient::pump(std::string& out) {
         done = closed;
     }
     if (done) {
-        if (auto b = broker.lock()) b->remove(this);
+        if (auto b = hub.lock()) b->remove(this);
         return PumpStatus::eof_clean;
     }
     return PumpStatus::more;
@@ -422,7 +422,7 @@ void StatsHistory::SseClient::on_disconnect() {
         closed = true;
         frames.clear();
     }
-    if (auto b = broker.lock()) b->remove(this);
+    if (auto b = hub.lock()) b->remove(this);
 }
 
 StatsHistory::~StatsHistory() noexcept {
@@ -532,13 +532,13 @@ void StatsHistory::record_log(const log::Entry& entry) {
 void StatsHistory::broadcast_sse(std::string_view event_name, std::string_view json_payload) {
     std::vector<std::shared_ptr<SseClient>> targets;
     {
-        std::lock_guard lk(broker_->mu);
-        if (broker_->closed || broker_->subscribers.empty()) return;
-        targets.reserve(broker_->subscribers.size());
-        auto it = broker_->subscribers.begin();
-        while (it != broker_->subscribers.end()) {
+        std::lock_guard lk(hub_->mu);
+        if (hub_->closed || hub_->subscribers.empty()) return;
+        targets.reserve(hub_->subscribers.size());
+        auto it = hub_->subscribers.begin();
+        while (it != hub_->subscribers.end()) {
             if (!(*it) || (*it)->handle.is_closed()) {
-                it = broker_->subscribers.erase(it);
+                it = hub_->subscribers.erase(it);
             } else {
                 targets.push_back(*it);
                 ++it;
@@ -574,19 +574,19 @@ bool StatsHistory::attach_sse(AsyncResponseHandle handle,
                               int max_events) {
     auto sub = std::make_shared<SseClient>();
     sub->handle = handle;
-    sub->broker = broker_;
+    sub->hub = hub_;
     sub->max_events = std::max(0, max_events);
     {
-        std::lock_guard lk(broker_->mu);
-        if (broker_->closed) return false;
-        broker_->subscribers.erase(
-            std::remove_if(broker_->subscribers.begin(), broker_->subscribers.end(),
+        std::lock_guard lk(hub_->mu);
+        if (hub_->closed) return false;
+        hub_->subscribers.erase(
+            std::remove_if(hub_->subscribers.begin(), hub_->subscribers.end(),
                            [](const std::shared_ptr<SseClient>& s) {
                                return !s || s->handle.is_closed();
                            }),
-            broker_->subscribers.end());
-        if (broker_->subscribers.size() >= k_max_sse_subscribers) return false;
-        broker_->subscribers.push_back(sub);
+            hub_->subscribers.end());
+        if (hub_->subscribers.size() >= k_max_sse_subscribers) return false;
+        hub_->subscribers.push_back(sub);
     }
 
     handle.start_sse(std::move(sub), std::move(headers));
@@ -594,8 +594,8 @@ bool StatsHistory::attach_sse(AsyncResponseHandle handle,
 }
 
 std::size_t StatsHistory::sse_subscriber_count() const {
-    std::lock_guard lk(broker_->mu);
-    return broker_->subscribers.size();
+    std::lock_guard lk(hub_->mu);
+    return hub_->subscribers.size();
 }
 
 std::size_t StatsHistory::recent_request_count() const noexcept {
@@ -606,9 +606,9 @@ std::size_t StatsHistory::recent_request_count() const noexcept {
 void StatsHistory::close_all_sse() noexcept {
     std::vector<std::shared_ptr<SseClient>> targets;
     {
-        std::lock_guard lk(broker_->mu);
-        broker_->closed = true;
-        targets.swap(broker_->subscribers);
+        std::lock_guard lk(hub_->mu);
+        hub_->closed = true;
+        targets.swap(hub_->subscribers);
     }
     for (const auto& sub : targets) {
         if (!sub) continue;
@@ -622,45 +622,45 @@ void StatsHistory::close_all_sse() noexcept {
 }
 
 Json StatsHistory::history_json(const Metrics* metrics) const {
-    std::vector<HistorySample> s_copy;
-    std::vector<RequestRecord> r_copy;
+    std::vector<HistorySample> samples_copy;
+    std::vector<RequestRecord> requests_copy;
     MinMaxBucket cold{};
     MinMaxBucket hot{};
-    std::string err;
+    std::string error;
     {
-        std::lock_guard lk(history_mu_);
-        s_copy.assign(samples_.begin(), samples_.end());
-        r_copy.assign(recent_requests_.begin(), recent_requests_.end());
+        std::lock_guard lock(history_mu_);
+        samples_copy.assign(samples_.begin(), samples_.end());
+        requests_copy.assign(recent_requests_.begin(), recent_requests_.end());
         cold = cold_minmax_;
         hot = hot_minmax_;
-        err = last_error_;
+        error = last_error_;
     }
-    Json samples_arr = Json::array();
-    for (const HistorySample& s : s_copy) samples_arr.push_back(sample_to_json(s));
-    Json reqs_arr = Json::array();
-    for (const RequestRecord& r : r_copy) reqs_arr.push_back(request_to_json(r));
+    Json samples_array = Json::array();
+    for (const HistorySample& s : samples_copy) samples_array.push_back(sample_to_json(s));
+    Json requests_array = Json::array();
+    for (const RequestRecord& r : requests_copy) requests_array.push_back(request_to_json(r));
 
-    Json pcts = Json::object();
+    Json percentiles = Json::object();
     if (metrics != nullptr) {
-        pcts["ttft_s"] = percentiles_for(metrics->ttft_histogram());
-        pcts["itl_s"] = percentiles_for(metrics->itl_histogram());
-        pcts["tpot_s"] = percentiles_for(metrics->tpot_histogram());
+        percentiles["ttft_s"] = percentiles_for(metrics->ttft_histogram());
+        percentiles["itl_s"] = percentiles_for(metrics->itl_histogram());
+        percentiles["tpot_s"] = percentiles_for(metrics->tpot_histogram());
     } else {
         const Json zero{{"p50", 0.0}, {"p95", 0.0}, {"p99", 0.0}};
-        pcts["ttft_s"] = zero;
-        pcts["itl_s"] = zero;
-        pcts["tpot_s"] = zero;
+        percentiles["ttft_s"] = zero;
+        percentiles["itl_s"] = zero;
+        percentiles["tpot_s"] = zero;
     }
 
     return Json{
         {"capacity", capacity_},
         {"interval_s", interval_s()},
-        {"count", samples_arr.size()},
-        {"samples", std::move(samples_arr)},
-        {"recent_requests", std::move(reqs_arr)},
-        {"percentiles", std::move(pcts)},
+        {"count", samples_array.size()},
+        {"samples", std::move(samples_array)},
+        {"recent_requests", std::move(requests_array)},
+        {"percentiles", std::move(percentiles)},
         {"minmax", {{"cold", minmax_to_json(cold)}, {"hot", minmax_to_json(hot)}}},
-        {"error", err.empty() ? Json() : Json(err)},
+        {"error", error.empty() ? Json() : Json(error)},
     };
 }
 

@@ -170,22 +170,25 @@ void test_f4d_history_uaf_and_multi_server_log_sink_registry() {
     }
     {
         auto hist = std::make_unique<serve::StatsHistory>(16, 50, false);
-        serve::AsyncServer srv(
-            serve::AsyncServerOptions{},
-            [](const serve::HttpRequest&) { return false; },
-            [](const serve::HttpRequest&) { return serve::HttpResponse{}; },
-            [&](serve::HttpRequest, serve::AsyncResponseHandle handle) {
+        struct EventsRoutes final : serve::HttpRoutes {
+            std::unique_ptr<serve::StatsHistory>& hist;
+            explicit EventsRoutes(std::unique_ptr<serve::StatsHistory>& h) : hist(h) {}
+            bool is_fast(const serve::HttpRequest&) const noexcept override { return false; }
+            serve::HttpResponse on_fast(const serve::HttpRequest&) override { return {}; }
+            void on_async(serve::HttpRequest, serve::AsyncResponseHandle handle) override {
                 if (!hist->attach_sse(handle, {}, 0)) {
                     serve::HttpResponse r;
                     r.status = 503;
                     handle.send(std::move(r));
                 }
-            });
+            }
+        } routes{hist};
+        serve::AsyncServer srv(serve::AsyncServerOptions{}, routes);
         SEPPIA_TEST_CHECK(srv.bind("127.0.0.1", 0));
         srv.start();
         const int port = srv.port();
 
-        test::SocketGuard sock(test::connect_raw(port));
+        test::OwnedSocket sock(test::connect_raw(port));
         const std::string req =
             "GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
         test::send_all(sock.fd, req);

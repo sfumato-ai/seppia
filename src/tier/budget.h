@@ -14,8 +14,8 @@ constexpr std::size_t align_down_pages(std::size_t bytes, std::size_t page_bytes
     return (bytes / page_bytes) * page_bytes;
 }
 
-constexpr std::size_t choose_host_stage_bytes(std::size_t total_bytes,
-                                              std::size_t avail_pin_bytes) noexcept {
+constexpr std::size_t pick_host_stage_bytes(std::size_t total_bytes,
+                                            std::size_t avail_pin_bytes) noexcept {
     if (total_bytes == 0 || avail_pin_bytes == 0) return 0;
     constexpr std::size_t k_min_stage_bytes = std::size_t{4} << 20;
     constexpr std::size_t k_max_stage_bytes = std::size_t{256} << 20;
@@ -25,7 +25,7 @@ constexpr std::size_t choose_host_stage_bytes(std::size_t total_bytes,
     return std::min(total_bytes, std::min(avail_pin_bytes, clamped_bytes));
 }
 
-constexpr std::size_t choose_bg_park_budget_bytes(
+constexpr std::size_t pick_bg_park_budget_bytes(
     std::size_t effective_avail_ram_bytes) noexcept {
     constexpr std::size_t k_min_bg_park_bytes = std::size_t{256} << 20;
     constexpr std::size_t k_max_bg_park_bytes = std::size_t{1} << 30;
@@ -46,7 +46,7 @@ struct AutoHostBudgetInput {
     std::optional<std::size_t> platform_pin_budget_bytes = std::nullopt;
 };
 
-constexpr std::size_t resolve_auto_host_budget(const AutoHostBudgetInput& in) noexcept {
+constexpr std::size_t plan_auto_host_budget(const AutoHostBudgetInput& in) noexcept {
     if (in.planned_budget_bytes.has_value() && *in.planned_budget_bytes == 0) return 0;
     const std::size_t pin_cap = vram::probe_host_budget(
         in.mem, in.currently_pinned_bytes, in.pin_limit_bytes, in.pin_headroom_bytes,

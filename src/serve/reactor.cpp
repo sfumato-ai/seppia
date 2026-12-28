@@ -75,20 +75,20 @@ std::string json_quote_string(std::string_view s) {
     return out;
 }
 
-std::string format_http_response(const HttpResponse& res, bool keep_alive) {
-    const bool close_conn = res.close_connection || !keep_alive;
+std::string format_http_response(const HttpResponse& response, bool keep_alive) {
+    const bool close_conn = response.close_connection || !keep_alive;
     std::string out;
-    out.reserve(256 + res.body.size());
+    out.reserve(256 + response.body.size());
     out += "HTTP/1.1 ";
-    out += std::to_string(res.status);
+    out += std::to_string(response.status);
     out += ' ';
-    out += http_reason_phrase(res.status);
+    out += http_reason_phrase(response.status);
     out += "\r\n";
 
     bool has_ct = false;
     bool has_cl = false;
     bool has_conn = false;
-    for (const auto& [k, v] : res.headers) {
+    for (const auto& [k, v] : response.headers) {
         if (parse::iequals_ascii(k, "Content-Type")) has_ct = true;
         if (parse::iequals_ascii(k, "Content-Length")) has_cl = true;
         if (parse::iequals_ascii(k, "Connection")) has_conn = true;
@@ -97,21 +97,21 @@ std::string format_http_response(const HttpResponse& res, bool keep_alive) {
         out += v;
         out += "\r\n";
     }
-    if (!has_ct && res.status != 204 && !res.content_type.empty()) {
+    if (!has_ct && response.status != 204 && !response.content_type.empty()) {
         out += "Content-Type: ";
-        out += res.content_type;
+        out += response.content_type;
         out += "\r\n";
     }
-    if (!has_cl && res.status != 204) {
+    if (!has_cl && response.status != 204) {
         out += "Content-Length: ";
-        out += std::to_string(res.body.size());
+        out += std::to_string(response.body.size());
         out += "\r\n";
     }
     if (!has_conn) {
         out += close_conn ? "Connection: close\r\n" : "Connection: keep-alive\r\n";
     }
     out += "\r\n";
-    if (res.status != 204) out += res.body;
+    if (response.status != 204) out += response.body;
     return out;
 }
 
@@ -150,7 +150,7 @@ enum class ChunkDecodeStatus : uint8_t {
 
 constexpr std::size_t k_chunk_wire_overhead = 4096;
 
-ChunkDecodeStatus decode_chunked_incremental(ConnState& c, std::size_t max_body_bytes) {
+ChunkDecodeStatus decode_chunked_incremental(Conn& c, std::size_t max_body_bytes) {
     const std::size_t max_wire_bytes =
         max_body_bytes > (std::numeric_limits<std::size_t>::max() - k_chunk_wire_overhead)
             ? std::numeric_limits<std::size_t>::max()
@@ -208,8 +208,8 @@ ChunkDecodeStatus decode_chunked_incremental(ConnState& c, std::size_t max_body_
     }
 }
 
-std::size_t conn_memory_bytes(const ConnState& c) noexcept {
-    return sizeof(ConnState) + c.read_buf.capacity() + c.decoded_body.capacity() +
+std::size_t conn_memory_bytes(const Conn& c) noexcept {
+    return sizeof(Conn) + c.read_buf.capacity() + c.decoded_body.capacity() +
            c.write_buf.capacity();
 }
 
@@ -239,55 +239,55 @@ void HttpResponse::set_header(std::string name, std::string value) {
     headers.emplace_back(std::move(name), std::move(value));
 }
 
-HttpHeadParseResult parse_http_request_head(std::string_view raw, std::size_t max_header_bytes,
-                                            std::size_t max_body_bytes) {
-    HttpHeadParseResult res{};
-    auto fail_head = [&](int code, std::string msg) -> HttpHeadParseResult {
-        res.status = HttpHeadParseResult::Status::error;
-        res.http_error = code;
-        res.error_message = std::move(msg);
-        return res;
+HttpHeadParse parse_http_request_head(std::string_view raw, std::size_t max_header_bytes,
+                                      std::size_t max_body_bytes) {
+    HttpHeadParse parsed{};
+    auto fail_head = [&](int code, std::string message) -> HttpHeadParse {
+        parsed.status = HttpHeadParse::Status::error;
+        parsed.http_error = code;
+        parsed.error_message = std::move(message);
+        return parsed;
     };
     const std::size_t head_end = raw.find("\r\n\r\n");
     if (head_end == std::string_view::npos) {
         if (raw.size() > max_header_bytes) {
             return fail_head(431, "request headers exceed maximum size");
         }
-        return res;
+        return parsed;
     }
     if (head_end + 4 > max_header_bytes) {
         return fail_head(431, "request headers exceed maximum size");
     }
-    res.body_offset = head_end + 4;
+    parsed.body_offset = head_end + 4;
 
     const std::string_view head = raw.substr(0, head_end);
     const std::size_t first_crlf = head.find("\r\n");
-    const std::string_view req_line =
+    const std::string_view request_line =
         first_crlf == std::string_view::npos ? head : head.substr(0, first_crlf);
-    const std::size_t sp1 = req_line.find(' ');
-    const std::size_t sp2 = sp1 == std::string_view::npos ? sp1 : req_line.find(' ', sp1 + 1);
+    const std::size_t sp1 = request_line.find(' ');
+    const std::size_t sp2 = sp1 == std::string_view::npos ? sp1 : request_line.find(' ', sp1 + 1);
     if (sp1 == std::string_view::npos || sp2 == std::string_view::npos || sp1 == 0 ||
         sp2 == sp1 + 1) {
         return fail_head(400, "malformed HTTP request line");
     }
-    res.request.method = std::string(req_line.substr(0, sp1));
-    res.request.target = std::string(req_line.substr(sp1 + 1, sp2 - sp1 - 1));
-    res.request.version = std::string(req_line.substr(sp2 + 1));
-    if (res.request.version != "HTTP/1.1" && res.request.version != "HTTP/1.0") {
+    parsed.request.method = std::string(request_line.substr(0, sp1));
+    parsed.request.target = std::string(request_line.substr(sp1 + 1, sp2 - sp1 - 1));
+    parsed.request.version = std::string(request_line.substr(sp2 + 1));
+    if (parsed.request.version != "HTTP/1.1" && parsed.request.version != "HTTP/1.0") {
         return fail_head(400, "unsupported HTTP version");
     }
-    if (res.request.target.empty() || res.request.target[0] != '/') {
+    if (parsed.request.target.empty() || parsed.request.target[0] != '/') {
         return fail_head(400, "invalid request target");
     }
-    const std::size_t qpos = res.request.target.find('?');
-    res.request.path = qpos == std::string::npos ? res.request.target
-                                                 : res.request.target.substr(0, qpos);
-    if (qpos != std::string::npos) res.request.query = res.request.target.substr(qpos + 1);
-    while (res.request.path.size() > 1 && res.request.path.back() == '/') {
-        res.request.path.pop_back();
+    const std::size_t qpos = parsed.request.target.find('?');
+    parsed.request.path = qpos == std::string::npos ? parsed.request.target
+                                                    : parsed.request.target.substr(0, qpos);
+    if (qpos != std::string::npos) parsed.request.query = parsed.request.target.substr(qpos + 1);
+    while (parsed.request.path.size() > 1 && parsed.request.path.back() == '/') {
+        parsed.request.path.pop_back();
     }
 
-    res.request.keep_alive = (res.request.version == "HTTP/1.1");
+    parsed.request.keep_alive = (parsed.request.version == "HTTP/1.1");
     std::optional<uint64_t> parsed_cl;
     bool has_te = false;
     bool has_host = false;
@@ -326,20 +326,22 @@ HttpHeadParseResult parse_http_request_head(std::string_view raw, std::size_t ma
                     return fail_head(400, "conflicting duplicate Content-Length headers");
                 }
                 parsed_cl = cl;
-                res.request.has_content_length = true;
+                parsed.request.has_content_length = true;
             } else if (parse::iequals_ascii(key, "Transfer-Encoding")) {
                 has_te = true;
-                res.request.has_transfer_encoding = true;
+                parsed.request.has_transfer_encoding = true;
                 if (parse::ascii_lower(val) != "chunked") {
                     return fail_head(400, "unsupported Transfer-Encoding");
                 }
-                res.chunked = true;
+                parsed.chunked = true;
             } else if (parse::iequals_ascii(key, "Connection")) {
                 const std::string low = parse::ascii_lower(val);
-                if (low.find("close") != std::string::npos) res.request.keep_alive = false;
-                else if (low.find("keep-alive") != std::string::npos) res.request.keep_alive = true;
+                if (low.find("close") != std::string::npos) parsed.request.keep_alive = false;
+                else if (low.find("keep-alive") != std::string::npos) {
+                    parsed.request.keep_alive = true;
+                }
             }
-            res.request.headers.emplace_back(std::string(key), std::string(val));
+            parsed.request.headers.emplace_back(std::string(key), std::string(val));
             if (next == std::string_view::npos) break;
             pos = next + 2;
         }
@@ -352,14 +354,14 @@ HttpHeadParseResult parse_http_request_head(std::string_view raw, std::size_t ma
         if (*parsed_cl > max_body_bytes) {
             return fail_head(413, "request payload exceeds maximum body size");
         }
-        res.content_length = *parsed_cl;
-    } else if (!has_te && (res.request.method == "POST" || res.request.method == "PUT" ||
-                           res.request.method == "PATCH")) {
+        parsed.content_length = *parsed_cl;
+    } else if (!has_te && (parsed.request.method == "POST" || parsed.request.method == "PUT" ||
+                           parsed.request.method == "PATCH")) {
         return fail_head(411, "Content-Length required");
     }
 
-    res.status = HttpHeadParseResult::Status::ok;
-    return res;
+    parsed.status = HttpHeadParse::Status::ok;
+    return parsed;
 }
 
 struct AsyncResponseHandle::Inbox {
@@ -376,7 +378,7 @@ struct AsyncResponseHandle::Inbox {
     struct FallbackError {
         int status = 500;
         std::string message;
-        std::string req_path;
+        std::string request_path;
     };
 
     struct StartSse {
@@ -393,7 +395,7 @@ struct AsyncResponseHandle::Inbox {
     };
 
     os::NetReactor reactor;
-    std::weak_ptr<ParsePool> parse_pool;
+    std::weak_ptr<TaskPool> parse_pool;
     std::mutex mu;
     std::deque<Item> queue;
 
@@ -548,16 +550,14 @@ struct AsyncServer::Impl {
     struct Shard {
         std::shared_ptr<AsyncResponseHandle::Inbox> inbox =
             std::make_shared<AsyncResponseHandle::Inbox>();
-        std::unordered_map<uint64_t, std::unique_ptr<ConnState>> conns;
+        std::unordered_map<uint64_t, std::unique_ptr<Conn>> conns;
         std::thread thread;
         std::atomic<int> active_conns{0};
         std::atomic<std::size_t> conn_bytes{0};
     };
 
     AsyncServerOptions opts;
-    FastRoutePredicate is_fast;
-    FastRouteFn fast_handler;
-    AsyncRouteFn async_handler;
+    HttpRoutes& routes;
 
     os::SocketHandle listen_fd = os::k_invalid_socket;
     std::atomic<int> bound_port{0};
@@ -574,14 +574,10 @@ struct AsyncServer::Impl {
     bool accept_closed = true;
     bool stopping = false;
     std::vector<std::unique_ptr<Shard>> shards;
-    std::shared_ptr<ParsePool> parse_pool;
+    std::shared_ptr<TaskPool> parse_pool;
 
-    Impl(AsyncServerOptions options, FastRoutePredicate fast_pred, FastRouteFn fast_fn,
-         AsyncRouteFn async_fn)
-        : opts(options),
-          is_fast(std::move(fast_pred)),
-          fast_handler(std::move(fast_fn)),
-          async_handler(std::move(async_fn)) {
+    Impl(AsyncServerOptions options, HttpRoutes& routes_in)
+        : opts(options), routes(routes_in) {
         if (opts.max_connections < 1) opts.max_connections = 1;
         max_connections_limit.store(opts.max_connections, std::memory_order_release);
         if (opts.parse_threads <= 0) {
@@ -625,7 +621,7 @@ struct AsyncServer::Impl {
         accept_cv.notify_all();
     }
 
-    void update_conn_interest(Shard& shard, ConnState& c, bool want_write) {
+    void update_conn_interest(Shard& shard, Conn& c, bool want_write) {
         if (c.peer_read_eof) {
             c.want_write = want_write;
             return;
@@ -642,7 +638,7 @@ struct AsyncServer::Impl {
         }
     }
 
-    void mark_peer_read_eof(Shard& shard, ConnState& c) {
+    void set_peer_read_eof(Shard& shard, Conn& c) {
         if (c.peer_read_eof) return;
         c.peer_read_eof = true;
         c.keep_alive = false;
@@ -651,7 +647,7 @@ struct AsyncServer::Impl {
             shard.inbox->reactor.remove(c.fd);
             c.in_reactor = false;
         }
-        if (c.phase == ConnState::Phase::streaming_sse && !c.sse_finished && c.write_buf.empty()) {
+        if (c.phase == Conn::Phase::streaming_sse && !c.sse_finished && c.write_buf.empty()) {
             c.write_buf.append_chunked(k_eof_probe_comment);
             c.last_write_at = SteadyClock::now();
             (void)flush_writes(shard, c);
@@ -661,14 +657,12 @@ struct AsyncServer::Impl {
     void close_conn(Shard& shard, uint64_t conn_id) {
         const auto it = shard.conns.find(conn_id);
         if (it == shard.conns.end()) return;
-        std::unique_ptr<ConnState> c = std::move(it->second);
+        std::unique_ptr<Conn> c = std::move(it->second);
         shard.conns.erase(it);
         if (c->in_reactor) {
             shard.inbox->reactor.remove(c->fd);
             c->in_reactor = false;
         }
-        os::close_socket(c->fd);
-        c->fd = os::k_invalid_socket;
         if (c->closed_flag) c->closed_flag->store(true, std::memory_order_release);
         total_conns.fetch_sub(1, std::memory_order_relaxed);
         shard.active_conns.store(static_cast<int>(shard.conns.size()), std::memory_order_relaxed);
@@ -687,6 +681,8 @@ struct AsyncServer::Impl {
             } catch (...) {
             }
         }
+        os::close_socket(c->fd);
+        c->fd = os::k_invalid_socket;
     }
 
     int linger_timeout_ms() const noexcept {
@@ -696,8 +692,8 @@ struct AsyncServer::Impl {
         return std::max(limit, 50);
     }
 
-    void drain_lingering_read(Shard& shard, ConnState& c) {
-        const uint64_t cid = c.id;
+    void drain_lingering_read(Shard& shard, Conn& c) {
+        const uint64_t conn_id = c.id;
         std::array<std::byte, 4096> discard{};
         for (;;) {
             bool would_block = false;
@@ -705,22 +701,22 @@ struct AsyncServer::Impl {
             if (n > 0) {
                 c.linger_drained_bytes += static_cast<std::size_t>(n);
                 if (c.linger_drained_bytes >= k_max_linger_drain_bytes) {
-                    close_conn(shard, cid);
+                    close_conn(shard, conn_id);
                     return;
                 }
                 continue;
             }
             if (n == 0 || !would_block) {
-                close_conn(shard, cid);
+                close_conn(shard, conn_id);
                 return;
             }
             return;
         }
     }
 
-    void begin_lingering_close(Shard& shard, ConnState& c) {
+    void start_lingering_close(Shard& shard, Conn& c) {
         os::shutdown_socket_write(c.fd);
-        c.phase = ConnState::Phase::lingering_close;
+        c.phase = Conn::Phase::lingering_close;
         c.phase_started_at = SteadyClock::now();
         c.keep_alive = false;
         c.linger_drained_bytes = 0;
@@ -728,7 +724,7 @@ struct AsyncServer::Impl {
         c.read_buf.shrink_to_fit();
         c.decoded_body.clear();
         c.decoded_body.shrink_to_fit();
-        c.pending_req = HttpRequest{};
+        c.pending_request = HttpRequest{};
         c.disconnect_cb = nullptr;
         c.sse.reset();
         if (c.closed_flag) c.closed_flag->store(true, std::memory_order_release);
@@ -737,73 +733,73 @@ struct AsyncServer::Impl {
     }
 
     bool reclaim_lingering_conn(Shard& shard) {
-        uint64_t oldest_cid = 0;
+        uint64_t oldest_conn_id = 0;
         SteadyClock::time_point oldest_at{};
         bool found_oldest = false;
         std::vector<uint64_t> lingering;
-        for (const auto& [cid, ptr] : shard.conns) {
-            if (ptr->phase == ConnState::Phase::lingering_close) {
-                lingering.push_back(cid);
+        for (const auto& [conn_id, ptr] : shard.conns) {
+            if (ptr->phase == Conn::Phase::lingering_close) {
+                lingering.push_back(conn_id);
                 if (!found_oldest || ptr->phase_started_at < oldest_at) {
                     found_oldest = true;
                     oldest_at = ptr->phase_started_at;
-                    oldest_cid = cid;
+                    oldest_conn_id = conn_id;
                 }
             }
         }
         bool reclaimed = false;
-        for (uint64_t cid : lingering) {
-            const auto it = shard.conns.find(cid);
+        for (uint64_t conn_id : lingering) {
+            const auto it = shard.conns.find(conn_id);
             if (it == shard.conns.end()) continue;
             drain_lingering_read(shard, *it->second);
-            if (!shard.conns.contains(cid)) reclaimed = true;
+            if (!shard.conns.contains(conn_id)) reclaimed = true;
         }
         if (reclaimed) return true;
-        if (found_oldest && shard.conns.contains(oldest_cid)) {
-            close_conn(shard, oldest_cid);
+        if (found_oldest && shard.conns.contains(oldest_conn_id)) {
+            close_conn(shard, oldest_conn_id);
             return true;
         }
         return false;
     }
 
-    void begin_write_response(Shard& shard, ConnState& c, const HttpResponse& res) {
-        c.close_after_write = res.close_connection || !c.keep_alive;
+    void start_write_response(Shard& shard, Conn& c, const HttpResponse& response) {
+        c.close_after_write = response.close_connection || !c.keep_alive;
         if (c.close_after_write) c.keep_alive = false;
-        c.write_buf.append_owned(format_http_response(res, c.keep_alive));
-        c.phase = ConnState::Phase::writing_response;
+        c.write_buf.append_owned(format_http_response(response, c.keep_alive));
+        c.phase = Conn::Phase::writing_response;
         const auto now = SteadyClock::now();
         c.phase_started_at = now;
         c.last_write_at = now;
         flush_writes(shard, c);
     }
 
-    void send_error_and_close(Shard& shard, ConnState& c, int status, std::string_view msg,
-                              std::string_view req_path = {}) {
-        if (opts.on_reject) opts.on_reject(status);
-        const std::string safe_msg =
-            log::is_zdr() ? log::sanitize_error_for_log(msg) : std::string(msg);
-        HttpResponse res;
-        res.status = status;
-        res.close_connection = true;
-        res.set_header("X-Request-Id", random_request_id());
-        if (status == 503) res.set_header("Retry-After", "1");
-        if (route_protocol_for_path(req_path) == ApiProtocol::anthropic_messages) {
+    void send_error_and_close(Shard& shard, Conn& c, int status, std::string_view message,
+                              std::string_view request_path = {}) {
+        routes.on_reject(status);
+        const std::string safe_message =
+            log::is_zdr() ? log::sanitize_error_for_log(message) : std::string(message);
+        HttpResponse response;
+        response.status = status;
+        response.close_connection = true;
+        response.set_header("X-Request-Id", random_request_id());
+        if (status == 503) response.set_header("Retry-After", "1");
+        if (route_protocol_for_path(request_path) == ApiProtocol::anthropic_messages) {
             const char* kind = status == 413   ? "request_too_large"
                                : status == 503 ? "overloaded_error"
                                                : "invalid_request_error";
-            res.body = "{\"type\":\"error\",\"error\":{\"type\":\"" + std::string(kind) +
-                       "\",\"message\":" + json_quote_string(safe_msg) + "}}";
+            response.body = "{\"type\":\"error\",\"error\":{\"type\":\"" + std::string(kind) +
+                            "\",\"message\":" + json_quote_string(safe_message) + "}}";
         } else {
             const char* kind = status == 503 ? "server_busy" : "invalid_request_error";
-            res.body = "{\"error\":{\"message\":" + json_quote_string(safe_msg) + ",\"type\":\"" +
-                       std::string(kind) + "\",\"param\":null,\"code\":" + std::to_string(status) +
-                       "}}";
+            response.body = "{\"error\":{\"message\":" + json_quote_string(safe_message) +
+                            ",\"type\":\"" + std::string(kind) +
+                            "\",\"param\":null,\"code\":" + std::to_string(status) + "}}";
         }
-        begin_write_response(shard, c, res);
+        start_write_response(shard, c, response);
     }
 
-    bool flush_writes(Shard& shard, ConnState& c) {
-        const uint64_t cid = c.id;
+    bool flush_writes(Shard& shard, Conn& c) {
+        const uint64_t conn_id = c.id;
         while (!c.write_buf.empty()) {
             bool would_block = false;
             const int64_t n = os::send_nonblock(c.fd, c.write_buf.readable(), would_block);
@@ -817,51 +813,51 @@ struct AsyncServer::Impl {
                 update_conn_interest(shard, c, true);
                 return true;
             }
-            close_conn(shard, cid);
+            close_conn(shard, conn_id);
             return false;
         }
         c.write_buf.clear_and_trim(std::max<std::size_t>(opts.write_ring_bytes * 2, 32768));
         update_conn_interest(shard, c, false);
 
-        const bool done_resp = (c.phase == ConnState::Phase::writing_response);
-        const bool done_sse = (c.phase == ConnState::Phase::streaming_sse && c.sse_end_framed);
-        if (done_resp || done_sse) {
+        const bool done_response = (c.phase == Conn::Phase::writing_response);
+        const bool done_sse = (c.phase == Conn::Phase::streaming_sse && c.sse_end_framed);
+        if (done_response || done_sse) {
             if (done_sse) {
                 c.sse.reset();
                 c.sse_finished = false;
                 c.sse_end_framed = false;
             }
             if (c.close_after_write || (done_sse && !c.keep_alive)) {
-                if (done_resp && !c.peer_read_eof &&
+                if (done_response && !c.peer_read_eof &&
                     !stop_requested.load(std::memory_order_acquire)) {
-                    begin_lingering_close(shard, c);
-                    return shard.conns.contains(cid);
+                    start_lingering_close(shard, c);
+                    return shard.conns.contains(conn_id);
                 }
-                close_conn(shard, cid);
+                close_conn(shard, conn_id);
                 return false;
             }
-            c.phase = ConnState::Phase::reading_headers;
+            c.phase = Conn::Phase::reading_headers;
             c.phase_started_at = SteadyClock::now();
             if (!c.read_buf.empty()) {
-                process_read_buffer(shard, c);
-                return shard.conns.contains(cid);
+                parse_read_buffer(shard, c);
+                return shard.conns.contains(conn_id);
             }
         }
         return true;
     }
 
-    void pump_sse(Shard& shard, ConnState& c) {
-        if (c.phase != ConnState::Phase::streaming_sse) return;
-        const uint64_t cid = c.id;
+    void pump_sse(Shard& shard, Conn& c) {
+        if (c.phase != Conn::Phase::streaming_sse) return;
+        const uint64_t conn_id = c.id;
         if (!c.sse_finished && c.write_buf.pending() >= opts.write_ring_bytes && c.sse) {
             bool abort_now = false;
             try {
-                abort_now = c.sse->abort_if_stalled();
+                abort_now = c.sse->check_stall();
             } catch (...) {
                 abort_now = true;
             }
             if (abort_now) {
-                close_conn(shard, cid);
+                close_conn(shard, conn_id);
                 return;
             }
         }
@@ -872,16 +868,16 @@ struct AsyncServer::Impl {
             if (!c.sse_finished && c.sse) {
                 while (!c.sse_finished && c.write_buf.pending() < opts.write_ring_bytes) {
                     std::string chunk;
-                    PumpStatus st = PumpStatus::eof_clean;
+                    PumpStatus status = PumpStatus::eof_clean;
                     try {
-                        st = c.sse->pump(chunk);
+                        status = c.sse->pump(chunk);
                     } catch (const std::exception& e) {
                         log::error(std::string("sse pump error: ") + e.what());
-                        close_conn(shard, cid);
+                        close_conn(shard, conn_id);
                         return;
                     } catch (...) {
                         log::error("sse pump error: unknown exception");
-                        close_conn(shard, cid);
+                        close_conn(shard, conn_id);
                         return;
                     }
                     if (!chunk.empty()) {
@@ -889,7 +885,7 @@ struct AsyncServer::Impl {
                         c.write_buf.append_chunked(chunk);
                     }
                     bool stop_pumping = false;
-                    switch (st) {
+                    switch (status) {
                         case PumpStatus::more:
                             if (chunk.empty()) stop_pumping = true;
                             break;
@@ -899,7 +895,7 @@ struct AsyncServer::Impl {
                             break;
                         case PumpStatus::abort_close:
                             if (c.write_buf.empty()) {
-                                close_conn(shard, cid);
+                                close_conn(shard, conn_id);
                                 return;
                             }
                             c.sse_finished = true;
@@ -920,203 +916,210 @@ struct AsyncServer::Impl {
                 c.sse_end_framed = true;
             }
             if (!flush_writes(shard, c)) return;
-            if (c.phase != ConnState::Phase::streaming_sse || c.sse_finished) return;
+            if (c.phase != Conn::Phase::streaming_sse || c.sse_finished) return;
             if (!c.write_buf.empty()) return;
             if (!hit_ring_cap) return;
             if (tick_bytes >= tick_cap) {
-                shard.inbox->wake_conn(cid);
+                shard.inbox->wake_conn(conn_id);
                 return;
             }
         }
     }
 
-    void dispatch_request(Shard& shard, ConnState& c, HttpRequest req) {
-        c.keep_alive = req.keep_alive && !c.peer_read_eof;
+    void route_request(Shard& shard, Conn& c, HttpRequest request) {
+        c.keep_alive = request.keep_alive && !c.peer_read_eof;
         if (c.read_buf.empty() && c.read_buf.capacity() > 8192) c.read_buf.shrink_to_fit();
         c.decoded_body.clear();
         c.decoded_body.shrink_to_fit();
 
-        if (is_fast && is_fast(req)) {
-            HttpResponse res;
+        if (routes.is_fast(request)) {
+            HttpResponse response;
             try {
-                res = fast_handler(req);
+                response = routes.on_fast(request);
             } catch (const std::exception& e) {
-                const std::string safe_msg =
+                const std::string safe_message =
                     log::is_zdr() ? std::string("internal error") : std::string(e.what());
-                res.status = 500;
-                res.body = "{\"error\":{\"message\":" + json_quote_string(safe_msg) +
-                           ",\"type\":\"server_error\",\"param\":null,\"code\":500}}";
+                response.status = 500;
+                response.body = "{\"error\":{\"message\":" + json_quote_string(safe_message) +
+                                ",\"type\":\"server_error\",\"param\":null,\"code\":500}}";
             } catch (...) {
-                res.status = 500;
-                res.body =
+                response.status = 500;
+                response.body =
                     "{\"error\":{\"message\":\"internal error\",\"type\":\"server_error\","
                     "\"param\":null,\"code\":500}}";
             }
-            begin_write_response(shard, c, res);
+            start_write_response(shard, c, response);
             return;
         }
 
-        c.phase = ConnState::Phase::waiting_dispatch;
+        c.phase = Conn::Phase::waiting_dispatch;
         c.phase_started_at = SteadyClock::now();
-        const uint64_t cid = c.id;
-        std::string req_path = req.path;
+        const uint64_t conn_id = c.id;
+        std::string request_path = request.path;
         std::weak_ptr<AsyncResponseHandle::Inbox> weak_inbox = shard.inbox;
-        AsyncResponseHandle handle(shard.inbox, cid, c.closed_flag);
-        const std::size_t req_body_bytes = req.body.size();
+        AsyncResponseHandle handle(shard.inbox, conn_id, c.closed_flag);
+        const std::size_t request_body_bytes = request.body.size();
         const bool submitted =
             parse_pool &&
-            parse_pool->submit([this, req = std::move(req), handle = std::move(handle),
-                                weak_inbox = std::move(weak_inbox), cid,
-                                req_path = std::move(req_path), req_body_bytes]() mutable {
+            parse_pool->submit([this, request = std::move(request), handle = std::move(handle),
+                                weak_inbox = std::move(weak_inbox), conn_id,
+                                request_path = std::move(request_path),
+                                request_body_bytes]() mutable {
                 struct TrimScope {
                     bool should_trim = false;
                     ~TrimScope() noexcept {
                         if (should_trim) os::trim_heap();
                     }
-                } trim_scope{req_body_bytes >= (std::size_t{64} << 10)};
+                } trim_scope{request_body_bytes >= (std::size_t{64} << 10)};
                 if (handle.is_closed()) return;
-                auto send_fallback = [&](std::string msg) noexcept {
+                auto send_fallback = [&](std::string message) noexcept {
                     if (handle.is_closed()) return;
                     if (auto in = weak_inbox.lock()) {
                         try {
                             AsyncResponseHandle::Inbox::Item item;
                             item.kind = AsyncResponseHandle::Inbox::Kind::fallback_error;
-                            item.conn_id = cid;
+                            item.conn_id = conn_id;
                             item.payload.emplace<AsyncResponseHandle::Inbox::FallbackError>(
-                                AsyncResponseHandle::Inbox::FallbackError{500, std::move(msg),
-                                                                          req_path});
+                                AsyncResponseHandle::Inbox::FallbackError{500, std::move(message),
+                                                                          request_path});
                             in->push(std::move(item));
                         } catch (...) {
                         }
                     }
                 };
                 try {
-                    HttpRequest local_req = std::move(req);
-                    async_handler(std::move(local_req), handle);
+                    HttpRequest local_request = std::move(request);
+                    routes.on_async(std::move(local_request), handle);
                 } catch (const std::exception& e) {
-                    log::error(std::string("async_server handler error: ") + e.what());
+                    log::error(std::string("reactor handler error: ") + e.what());
                     send_fallback(log::is_zdr() ? std::string("internal error")
                                                 : std::string(e.what()));
                 } catch (...) {
-                    log::error("async_server handler error: unknown exception");
+                    log::error("reactor handler error: unknown exception");
                     send_fallback("internal error");
                 }
             });
         if (!submitted) {
-            send_error_and_close(shard, c, 503, "server is shutting down", req_path);
+            send_error_and_close(shard, c, 503, "server is shutting down", request_path);
         }
     }
 
-    void process_read_buffer(Shard& shard, ConnState& c) {
-        const uint64_t cid = c.id;
+    void parse_read_buffer(Shard& shard, Conn& c) {
+        const uint64_t conn_id = c.id;
         for (;;) {
-            if (!shard.conns.contains(cid)) return;
-            if (c.phase == ConnState::Phase::reading_headers) {
-                HttpHeadParseResult parsed =
+            if (!shard.conns.contains(conn_id)) return;
+            if (c.phase == Conn::Phase::reading_headers) {
+                HttpHeadParse parsed =
                     parse_http_request_head(c.read_buf, opts.max_header_bytes, opts.max_body_bytes);
-                if (parsed.status == HttpHeadParseResult::Status::incomplete) return;
-                if (parsed.status == HttpHeadParseResult::Status::error) {
+                if (parsed.status == HttpHeadParse::Status::incomplete) return;
+                if (parsed.status == HttpHeadParse::Status::error) {
                     send_error_and_close(shard, c, parsed.http_error, parsed.error_message,
                                          parsed.request.path);
                     return;
                 }
                 c.read_buf.erase(0, parsed.body_offset);
-                c.pending_req = std::move(parsed.request);
+                c.pending_request = std::move(parsed.request);
                 c.chunked_body = parsed.chunked;
                 c.expected_body_bytes = static_cast<std::size_t>(parsed.content_length);
                 c.chunk_wire_bytes = 0;
                 c.decoded_body.clear();
-                c.phase = ConnState::Phase::reading_body;
+                c.phase = Conn::Phase::reading_body;
                 c.phase_started_at = SteadyClock::now();
-                if (c.pending_req.version == "HTTP/1.1" &&
-                    parse::iequals_ascii(c.pending_req.header("Expect"), "100-continue") &&
+                if (c.pending_request.version == "HTTP/1.1" &&
+                    parse::iequals_ascii(c.pending_request.header("Expect"), "100-continue") &&
                     (c.chunked_body || c.read_buf.size() < c.expected_body_bytes)) {
                     c.write_buf.append("HTTP/1.1 100 Continue\r\n\r\n");
                     if (!flush_writes(shard, c)) return;
                 }
             }
-            if (c.phase == ConnState::Phase::reading_body) {
+            if (c.phase == Conn::Phase::reading_body) {
                 if (c.chunked_body) {
-                    const ChunkDecodeStatus st = decode_chunked_incremental(c, opts.max_body_bytes);
-                    if (st == ChunkDecodeStatus::need_more) return;
-                    if (st == ChunkDecodeStatus::bad_request) {
+                    const ChunkDecodeStatus status =
+                        decode_chunked_incremental(c, opts.max_body_bytes);
+                    if (status == ChunkDecodeStatus::need_more) return;
+                    if (status == ChunkDecodeStatus::bad_request) {
                         send_error_and_close(shard, c, 400, "malformed chunked request body",
-                                             c.pending_req.path);
+                                             c.pending_request.path);
                         return;
                     }
-                    if (st == ChunkDecodeStatus::too_large) {
+                    if (status == ChunkDecodeStatus::too_large) {
                         send_error_and_close(shard, c, 413,
                                              "request payload exceeds maximum body size",
-                                             c.pending_req.path);
+                                             c.pending_request.path);
                         return;
                     }
-                    HttpRequest req = std::move(c.pending_req);
-                    req.body = std::move(c.decoded_body);
+                    HttpRequest request = std::move(c.pending_request);
+                    request.body = std::move(c.decoded_body);
                     c.decoded_body.clear();
-                    dispatch_request(shard, c, std::move(req));
+                    route_request(shard, c, std::move(request));
                     return;
                 }
                 if (c.read_buf.size() < c.expected_body_bytes) return;
-                HttpRequest req = std::move(c.pending_req);
+                HttpRequest request = std::move(c.pending_request);
                 if (c.expected_body_bytes > 0) {
                     if (c.read_buf.size() == c.expected_body_bytes) {
-                        req.body = std::move(c.read_buf);
+                        request.body = std::move(c.read_buf);
                         c.read_buf.clear();
                     } else {
-                        req.body.assign(c.read_buf.data(), c.expected_body_bytes);
+                        request.body.assign(c.read_buf.data(), c.expected_body_bytes);
                         c.read_buf.erase(0, c.expected_body_bytes);
                     }
                 }
-                dispatch_request(shard, c, std::move(req));
+                route_request(shard, c, std::move(request));
                 return;
             }
             return;
         }
     }
 
-    void handle_readable(Shard& shard, ConnState& c) {
-        if (c.phase == ConnState::Phase::lingering_close) {
+    void on_readable(Shard& shard, Conn& c) {
+        if (c.phase == Conn::Phase::lingering_close) {
             drain_lingering_read(shard, c);
             return;
         }
-        const uint64_t cid = c.id;
+        const uint64_t conn_id = c.id;
         std::array<std::byte, 8192> buf{};
         int discarded_reads = 0;
         for (;;) {
             bool would_block = false;
             const int64_t n = os::recv_nonblock(c.fd, buf, would_block);
             if (n > 0) {
-                if (c.phase == ConnState::Phase::reading_headers ||
-                    c.phase == ConnState::Phase::reading_body) {
+                if (c.phase == Conn::Phase::reading_headers ||
+                    c.phase == Conn::Phase::reading_body) {
                     c.read_buf.append(reinterpret_cast<const char*>(buf.data()),
                                       static_cast<std::size_t>(n));
-                    process_read_buffer(shard, c);
-                    if (!shard.conns.contains(cid)) return;
-                    if (c.phase != ConnState::Phase::reading_headers &&
-                        c.phase != ConnState::Phase::reading_body) {
+                    parse_read_buffer(shard, c);
+                    if (!shard.conns.contains(conn_id)) return;
+                    if (c.phase != Conn::Phase::reading_headers &&
+                        c.phase != Conn::Phase::reading_body) {
                         return;
                     }
                 } else if (c.keep_alive) {
                     const std::size_t cap =
-                        opts.max_header_bytes + std::min<std::size_t>(opts.max_body_bytes, std::size_t{1} << 20);
-                    if (c.read_buf.size() + static_cast<std::size_t>(n) > cap) { close_conn(shard, cid); return; }
-                    c.read_buf.append(reinterpret_cast<const char*>(buf.data()), static_cast<std::size_t>(n));
+                        opts.max_header_bytes +
+                        std::min<std::size_t>(opts.max_body_bytes, std::size_t{1} << 20);
+                    if (c.read_buf.size() + static_cast<std::size_t>(n) > cap) {
+                        close_conn(shard, conn_id);
+                        return;
+                    }
+                    c.read_buf.append(reinterpret_cast<const char*>(buf.data()),
+                                      static_cast<std::size_t>(n));
                 } else if (++discarded_reads >= 4) {
                     return;
                 }
                 continue;
             }
             if (n == 0) {
-                if (c.phase == ConnState::Phase::reading_headers ||
-                    c.phase == ConnState::Phase::reading_body) {
-                    close_conn(shard, cid);
+                if (c.phase == Conn::Phase::reading_headers ||
+                    c.phase == Conn::Phase::reading_body) {
+                    close_conn(shard, conn_id);
                 } else {
-                    mark_peer_read_eof(shard, c);
+                    set_peer_read_eof(shard, c);
                 }
                 return;
             }
             if (would_block) return;
-            close_conn(shard, cid);
+            close_conn(shard, conn_id);
             return;
         }
     }
@@ -1124,23 +1127,23 @@ struct AsyncServer::Impl {
     void adopt_connection(Shard& shard, os::SocketHandle fd) noexcept {
         bool registered = false;
         try {
-            const uint64_t cid = next_conn_id.fetch_add(1, std::memory_order_relaxed);
-            auto c = std::make_unique<ConnState>();
-            c->id = cid;
+            const uint64_t conn_id = next_conn_id.fetch_add(1, std::memory_order_relaxed);
+            auto c = std::make_unique<Conn>();
+            c->id = conn_id;
             c->fd = fd;
-            c->phase = ConnState::Phase::reading_headers;
+            c->phase = Conn::Phase::reading_headers;
             const auto now = SteadyClock::now();
             c->phase_started_at = now;
             c->last_write_at = now;
             c->closed_flag = std::make_shared<std::atomic<bool>>(false);
-            if (!shard.inbox->reactor.add(fd, cid, os::NetEventMask::readable)) {
+            if (!shard.inbox->reactor.add(fd, conn_id, os::NetEventMask::readable)) {
                 os::close_socket(fd);
                 total_conns.fetch_sub(1, std::memory_order_relaxed);
                 return;
             }
             registered = true;
             c->in_reactor = true;
-            shard.conns.emplace(cid, std::move(c));
+            shard.conns.emplace(conn_id, std::move(c));
             shard.active_conns.store(static_cast<int>(shard.conns.size()),
                                      std::memory_order_relaxed);
         } catch (...) {
@@ -1166,7 +1169,7 @@ struct AsyncServer::Impl {
             }
             if (cur > limit) {
                 total_conns.fetch_sub(1, std::memory_order_acq_rel);
-                if (opts.on_reject) opts.on_reject(503);
+                routes.on_reject(503);
                 const std::string wire =
                     "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
                     "Retry-After: 1\r\nX-Request-Id: " +
@@ -1228,33 +1231,35 @@ struct AsyncServer::Impl {
                 AsyncResponseHandle::Inbox::cleanup_item(item);
                 continue;
             }
-            ConnState& c = *it->second;
-            if (c.phase == ConnState::Phase::lingering_close) {
+            Conn& c = *it->second;
+            if (c.phase == Conn::Phase::lingering_close) {
                 AsyncResponseHandle::Inbox::cleanup_item(item);
                 continue;
             }
             if (item.kind == AsyncResponseHandle::Inbox::Kind::response) {
-                if (c.phase == ConnState::Phase::waiting_dispatch) {
+                if (c.phase == Conn::Phase::waiting_dispatch) {
                     c.disconnect_cb = nullptr;
-                    begin_write_response(shard, c, std::get<HttpResponse>(item.payload));
+                    start_write_response(shard, c, std::get<HttpResponse>(item.payload));
                 }
             } else if (item.kind == AsyncResponseHandle::Inbox::Kind::fallback_error) {
-                if (c.phase == ConnState::Phase::waiting_dispatch) {
+                if (c.phase == Conn::Phase::waiting_dispatch) {
                     c.disconnect_cb = nullptr;
-                    const auto& fe = std::get<AsyncResponseHandle::Inbox::FallbackError>(item.payload);
-                    send_error_and_close(shard, c, fe.status, fe.message, fe.req_path);
+                    const auto& fallback =
+                        std::get<AsyncResponseHandle::Inbox::FallbackError>(item.payload);
+                    send_error_and_close(shard, c, fallback.status, fallback.message,
+                                         fallback.request_path);
                 }
             } else if (item.kind == AsyncResponseHandle::Inbox::Kind::start_sse) {
-                if (c.phase == ConnState::Phase::waiting_dispatch) {
+                if (c.phase == Conn::Phase::waiting_dispatch) {
                     c.disconnect_cb = nullptr;
                     c.decoded_body.clear();
                     c.decoded_body.shrink_to_fit();
-                    c.pending_req = HttpRequest{};
+                    c.pending_request = HttpRequest{};
                     auto& start = std::get<AsyncResponseHandle::Inbox::StartSse>(item.payload);
                     c.sse = std::move(start.stream);
                     c.sse_finished = false;
                     c.sse_end_framed = false;
-                    c.phase = ConnState::Phase::streaming_sse;
+                    c.phase = Conn::Phase::streaming_sse;
                     const auto now = SteadyClock::now();
                     c.phase_started_at = now;
                     c.last_write_at = now;
@@ -1279,8 +1284,8 @@ struct AsyncServer::Impl {
         std::vector<uint64_t> to_flush_eof;
         std::vector<uint64_t> to_probe_eof;
         std::size_t mem_total = 0;
-        for (auto& [cid, ptr] : shard.conns) {
-            ConnState& c = *ptr;
+        for (auto& [conn_id, ptr] : shard.conns) {
+            Conn& c = *ptr;
             mem_total += conn_memory_bytes(c);
             const auto phase_ms =
                 std::chrono::duration_cast<std::chrono::milliseconds>(now - c.phase_started_at)
@@ -1288,91 +1293,91 @@ struct AsyncServer::Impl {
             const auto write_ms =
                 std::chrono::duration_cast<std::chrono::milliseconds>(now - c.last_write_at)
                     .count();
-            if (c.phase == ConnState::Phase::reading_headers) {
+            if (c.phase == Conn::Phase::reading_headers) {
                 const int limit = c.read_buf.empty() ? opts.keep_alive_timeout_ms : opts.read_timeout_ms;
                 if (limit > 0 && phase_ms >= limit) {
-                    if (!c.read_buf.empty()) to_timeout_408.push_back(cid);
-                    else to_close.push_back(cid);
+                    if (!c.read_buf.empty()) to_timeout_408.push_back(conn_id);
+                    else to_close.push_back(conn_id);
                 }
-            } else if (c.phase == ConnState::Phase::reading_body) {
+            } else if (c.phase == Conn::Phase::reading_body) {
                 if (opts.read_timeout_ms > 0 && phase_ms >= opts.read_timeout_ms) {
-                    to_timeout_408.push_back(cid);
+                    to_timeout_408.push_back(conn_id);
                 }
-            } else if (c.phase == ConnState::Phase::waiting_dispatch) {
-                if (c.peer_read_eof) to_probe_eof.push_back(cid);
-            } else if (c.phase == ConnState::Phase::writing_response) {
+            } else if (c.phase == Conn::Phase::waiting_dispatch) {
+                if (c.peer_read_eof) to_probe_eof.push_back(conn_id);
+            } else if (c.phase == Conn::Phase::writing_response) {
                 if (opts.write_stall_timeout_ms > 0 && write_ms >= opts.write_stall_timeout_ms) {
-                    to_close.push_back(cid);
+                    to_close.push_back(conn_id);
                 } else if (c.peer_read_eof && !c.write_buf.empty()) {
-                    to_flush_eof.push_back(cid);
+                    to_flush_eof.push_back(conn_id);
                 }
-            } else if (c.phase == ConnState::Phase::streaming_sse) {
+            } else if (c.phase == Conn::Phase::streaming_sse) {
                 if (!c.write_buf.empty()) {
                     if (opts.write_stall_timeout_ms > 0 && write_ms >= opts.write_stall_timeout_ms) {
-                        to_close.push_back(cid);
+                        to_close.push_back(conn_id);
                     } else if (c.peer_read_eof) {
-                        to_flush_eof.push_back(cid);
+                        to_flush_eof.push_back(conn_id);
                     }
                 } else {
-                    if (c.peer_read_eof) to_probe_eof.push_back(cid);
+                    if (c.peer_read_eof) to_probe_eof.push_back(conn_id);
                     if (!c.sse_finished && opts.heartbeat_interval_ms > 0 &&
                         write_ms >= opts.heartbeat_interval_ms) {
-                        to_heartbeat.push_back(cid);
+                        to_heartbeat.push_back(conn_id);
                     }
                 }
-            } else if (c.phase == ConnState::Phase::lingering_close) {
+            } else if (c.phase == Conn::Phase::lingering_close) {
                 if (phase_ms >= linger_timeout_ms()) {
-                    to_close.push_back(cid);
+                    to_close.push_back(conn_id);
                 }
             }
         }
-        for (uint64_t cid : to_flush_eof) {
-            const auto it = shard.conns.find(cid);
+        for (uint64_t conn_id : to_flush_eof) {
+            const auto it = shard.conns.find(conn_id);
             if (it == shard.conns.end()) continue;
-            ConnState& c = *it->second;
+            Conn& c = *it->second;
             if (!flush_writes(shard, c)) continue;
-            if (c.phase == ConnState::Phase::streaming_sse && !c.sse_finished) {
+            if (c.phase == Conn::Phase::streaming_sse && !c.sse_finished) {
                 pump_sse(shard, c);
             }
         }
-        for (uint64_t cid : to_probe_eof) {
-            const auto it = shard.conns.find(cid);
+        for (uint64_t conn_id : to_probe_eof) {
+            const auto it = shard.conns.find(conn_id);
             if (it == shard.conns.end()) continue;
-            ConnState& c = *it->second;
+            Conn& c = *it->second;
             if (os::socket_peer_reset(c.fd)) {
-                close_conn(shard, cid);
+                close_conn(shard, conn_id);
                 continue;
             }
             std::array<std::byte, 1> probe{};
             bool would_block = false;
             const int64_t n = os::recv_nonblock(c.fd, probe, would_block);
-            if (n < 0 && !would_block) close_conn(shard, cid);
+            if (n < 0 && !would_block) close_conn(shard, conn_id);
         }
-        for (uint64_t cid : to_heartbeat) {
-            const auto it = shard.conns.find(cid);
+        for (uint64_t conn_id : to_heartbeat) {
+            const auto it = shard.conns.find(conn_id);
             if (it == shard.conns.end()) continue;
-            ConnState& c = *it->second;
+            Conn& c = *it->second;
             c.write_buf.append_chunked(k_heartbeat_comment);
             c.last_write_at = now;
             (void)flush_writes(shard, c);
         }
-        for (uint64_t cid : to_timeout_408) {
-            const auto it = shard.conns.find(cid);
+        for (uint64_t conn_id : to_timeout_408) {
+            const auto it = shard.conns.find(conn_id);
             if (it == shard.conns.end()) continue;
             send_error_and_close(shard, *it->second, 408, "request timeout",
-                                 it->second->pending_req.path);
+                                 it->second->pending_request.path);
         }
-        for (uint64_t cid : to_close) close_conn(shard, cid);
+        for (uint64_t conn_id : to_close) close_conn(shard, conn_id);
         mem_total = 0;
         for (const auto& [_, ptr] : shard.conns) mem_total += conn_memory_bytes(*ptr);
         shard.active_conns.store(static_cast<int>(shard.conns.size()), std::memory_order_relaxed);
         shard.conn_bytes.store(mem_total, std::memory_order_relaxed);
     }
 
-    void drain_inbox_shutdown(Shard& shard, bool flush_responses = false) noexcept {
+    void drain_inbox_on_stop(Shard& shard, bool flush_responses = false) noexcept {
         std::deque<AsyncResponseHandle::Inbox::Item> items;
         {
-            std::lock_guard lk(shard.inbox->mu);
+            std::lock_guard lock(shard.inbox->mu);
             items.swap(shard.inbox->queue);
         }
         for (auto& item : items) {
@@ -1390,12 +1395,12 @@ struct AsyncServer::Impl {
             } else if (flush_responses &&
                        item.kind == AsyncResponseHandle::Inbox::Kind::response) {
                 if (const auto it = shard.conns.find(item.conn_id); it != shard.conns.end()) {
-                    ConnState& c = *it->second;
-                    if (c.phase == ConnState::Phase::waiting_dispatch) {
+                    Conn& c = *it->second;
+                    if (c.phase == Conn::Phase::waiting_dispatch) {
                         c.disconnect_cb = nullptr;
                         c.keep_alive = false;
                         try {
-                            begin_write_response(shard, c, std::get<HttpResponse>(item.payload));
+                            start_write_response(shard, c, std::get<HttpResponse>(item.payload));
                         } catch (...) {
                         }
                     }
@@ -1423,12 +1428,12 @@ struct AsyncServer::Impl {
                     }
                     const auto it = shard.conns.find(ev.tag);
                     if (it == shard.conns.end()) continue;
-                    ConnState& c = *it->second;
+                    Conn& c = *it->second;
                     if (os::has_mask(ev.mask, os::NetEventMask::error)) {
                         close_conn(shard, ev.tag);
                         continue;
                     }
-                    if (c.phase == ConnState::Phase::lingering_close) {
+                    if (c.phase == Conn::Phase::lingering_close) {
                         drain_lingering_read(shard, c);
                         if (shard.conns.contains(ev.tag) &&
                             os::has_mask(ev.mask, os::NetEventMask::hangup)) {
@@ -1438,26 +1443,26 @@ struct AsyncServer::Impl {
                     }
                     if (os::has_mask(ev.mask, os::NetEventMask::hangup)) {
                         if (os::has_mask(ev.mask, os::NetEventMask::readable) &&
-                            (c.phase == ConnState::Phase::reading_headers ||
-                             c.phase == ConnState::Phase::reading_body)) {
-                            handle_readable(shard, c);
+                            (c.phase == Conn::Phase::reading_headers ||
+                             c.phase == Conn::Phase::reading_body)) {
+                            on_readable(shard, c);
                             if (!shard.conns.contains(ev.tag)) continue;
                         }
-                        if (c.phase == ConnState::Phase::reading_headers ||
-                            c.phase == ConnState::Phase::reading_body) {
+                        if (c.phase == Conn::Phase::reading_headers ||
+                            c.phase == Conn::Phase::reading_body) {
                             close_conn(shard, ev.tag);
                             continue;
                         }
-                        mark_peer_read_eof(shard, c);
+                        set_peer_read_eof(shard, c);
                         if (!shard.conns.contains(ev.tag)) continue;
                     }
                     if (!c.peer_read_eof && os::has_mask(ev.mask, os::NetEventMask::readable)) {
-                        handle_readable(shard, c);
+                        on_readable(shard, c);
                         if (!shard.conns.contains(ev.tag)) continue;
                     }
                     if (os::has_mask(ev.mask, os::NetEventMask::writable)) {
                         if (!flush_writes(shard, c)) continue;
-                        if (c.phase == ConnState::Phase::streaming_sse && !c.sse_finished) {
+                        if (c.phase == Conn::Phase::streaming_sse && !c.sse_finished) {
                             pump_sse(shard, c);
                         }
                     }
@@ -1472,20 +1477,20 @@ struct AsyncServer::Impl {
                 }
             }
         } catch (const std::exception& e) {
-            log::error(std::string("async_server reactor error: ") + e.what());
+            log::error(std::string("reactor loop error: ") + e.what());
         } catch (...) {
-            log::error("async_server reactor error: unknown exception");
+            log::error("reactor loop error: unknown exception");
         }
 
         if (shard_idx == 0 && listen_fd != os::k_invalid_socket) {
             close_listen_fd_on_shard0(shard);
         }
-        drain_inbox_shutdown(shard, true);
+        drain_inbox_on_stop(shard, true);
         std::vector<uint64_t> remaining;
         remaining.reserve(shard.conns.size());
-        for (const auto& [cid, _] : shard.conns) remaining.push_back(cid);
-        for (uint64_t cid : remaining) close_conn(shard, cid);
-        drain_inbox_shutdown(shard, false);
+        for (const auto& [conn_id, _] : shard.conns) remaining.push_back(conn_id);
+        for (uint64_t conn_id : remaining) close_conn(shard, conn_id);
+        drain_inbox_on_stop(shard, false);
         shard.active_conns.store(0, std::memory_order_relaxed);
         shard.conn_bytes.store(0, std::memory_order_relaxed);
     }
@@ -1499,7 +1504,7 @@ struct AsyncServer::Impl {
         }
         accept_stop_requested.store(false, std::memory_order_release);
         stop_requested.store(false, std::memory_order_release);
-        parse_pool = std::make_shared<ParsePool>(opts.parse_threads, "parse");
+        parse_pool = std::make_shared<TaskPool>(opts.parse_threads, "parse");
         shards.clear();
         shards.reserve(static_cast<std::size_t>(opts.reactor_shards));
         for (int i = 0; i < opts.reactor_shards; ++i) {
@@ -1533,7 +1538,7 @@ struct AsyncServer::Impl {
             }
             if (parse_pool) parse_pool->stop();
             for (auto& s : shards) {
-                if (s) drain_inbox_shutdown(*s);
+                if (s) drain_inbox_on_stop(*s);
             }
             parse_pool.reset();
             shards.clear();
@@ -1580,7 +1585,7 @@ struct AsyncServer::Impl {
     }
 
     void stop_parse_pool() noexcept {
-        std::shared_ptr<ParsePool> pool;
+        std::shared_ptr<TaskPool> pool;
         {
             std::lock_guard lk(life_mu);
             pool = parse_pool;
@@ -1589,7 +1594,7 @@ struct AsyncServer::Impl {
     }
 
     void stop_reactors() noexcept {
-        std::shared_ptr<ParsePool> pool;
+        std::shared_ptr<TaskPool> pool;
         std::vector<std::unique_ptr<Shard>> local_shards;
         std::array<std::thread, k_max_reactor_shards> join_threads{};
         std::size_t join_count = 0;
@@ -1621,7 +1626,7 @@ struct AsyncServer::Impl {
         }
         if (pool) pool->stop();
         for (auto& s : local_shards) {
-            if (s) drain_inbox_shutdown(*s);
+            if (s) drain_inbox_on_stop(*s);
         }
         if (lfd != os::k_invalid_socket) os::close_socket(lfd);
         {
@@ -1668,10 +1673,8 @@ struct AsyncServer::Impl {
     }
 };
 
-AsyncServer::AsyncServer(AsyncServerOptions options, FastRoutePredicate is_fast,
-                         FastRouteFn fast_handler, AsyncRouteFn async_handler)
-    : impl_(std::make_unique<Impl>(options, std::move(is_fast), std::move(fast_handler),
-                                   std::move(async_handler))) {}
+AsyncServer::AsyncServer(AsyncServerOptions options, HttpRoutes& routes)
+    : impl_(std::make_unique<Impl>(options, routes)) {}
 
 AsyncServer::~AsyncServer() noexcept = default;
 

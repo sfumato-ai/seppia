@@ -91,10 +91,10 @@ void test_metrics_unit_and_cardinality_bound() {
     m.observe_queue_wait(0.002);
     m.record_tokens("m1", 100, 40, 20);
     for (int i = 0; i < 500; ++i) {
-        m.record_rejection(404, serve::RejectReason::unknown_model);
+        m.record_rejection(serve::RejectReason::unknown_model);
     }
 
-    const std::string text = m.render_prometheus(nullptr, {});
+    const std::string text = m.format_prometheus(nullptr, {});
     validate_prometheus_004(text);
     SEPPIA_TEST_CHECK(text.find("seppia_ttft_seconds_count 1") != std::string::npos);
     SEPPIA_TEST_CHECK(text.find("seppia_requests_rejected_total") != std::string::npos);
@@ -111,12 +111,12 @@ void test_metrics_unit_and_cardinality_bound() {
                 m.observe_ttft(0.01 * static_cast<double>((t + i) % 10));
                 m.observe_itl(0.005);
                 m.record_tokens("m1", 10, 2, 1);
-                if (i % 10 == 0) (void)m.render_prometheus(nullptr, {});
+                if (i % 10 == 0) (void)m.format_prometheus(nullptr, {});
             }
         });
     }
     for (auto& th : workers) th.join();
-    validate_prometheus_004(m.render_prometheus(nullptr, {}));
+    validate_prometheus_004(m.format_prometheus(nullptr, {}));
 }
 
 void test_probes_auth_admin_split_and_drain() {
@@ -236,7 +236,7 @@ void test_probes_auth_admin_split_and_drain() {
             gate_cv.wait_for(lk, std::chrono::seconds(5), [&] { return entered_hold; }));
     }
 
-    std::thread drainer([&] { server.begin_drain(5.0); });
+    std::thread drainer([&] { server.start_drain(5.0); });
     const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (server.phase() != serve::ServerPhase::draining &&
            std::chrono::steady_clock::now() < drain_deadline) {
@@ -273,7 +273,7 @@ void test_cached_tokens_billing_tiers_and_perf_scope() {
         m.record_tokens("tier-m", 50, 999, 5, ReuseMode::extend);
         m.record_tokens("tier-m", 40, -17, 5, ReuseMode::parked, tier::Location::disk);
 
-        const std::string text = m.render_prometheus(nullptr, {});
+        const std::string text = m.format_prometheus(nullptr, {});
         validate_prometheus_004(text);
         SEPPIA_TEST_CHECK(
             text.find("seppia_tokens_prompt_total{model=\"tier-m\"} 900\n") != std::string::npos);
@@ -674,7 +674,7 @@ void test_wave_r4_rejection_metrics_spec_draft_tokens_and_slow_loris() {
         const int port = server.port();
 
         auto raw_req = [&](std::string_view req) {
-            test::SocketGuard s(test::connect_raw(port));
+            test::OwnedSocket s(test::connect_raw(port));
             test::send_all(s.fd, req);
             std::string out;
             char buf[2048];
@@ -702,14 +702,14 @@ void test_wave_r4_rejection_metrics_spec_draft_tokens_and_slow_loris() {
         SEPPIA_TEST_CHECK(r431.find("HTTP/1.1 431") == 0);
 
         {
-            test::SocketGuard h1(test::connect_raw(port));
-            test::SocketGuard h2(test::connect_raw(port));
+            test::OwnedSocket h1(test::connect_raw(port));
+            test::OwnedSocket h2(test::connect_raw(port));
             const auto wait_conn = std::chrono::steady_clock::now() + std::chrono::seconds(2);
             while (server.stats().active_connections < 2 &&
                    std::chrono::steady_clock::now() < wait_conn) {
                 std::this_thread::yield();
             }
-            test::SocketGuard h3(test::connect_raw(port));
+            test::OwnedSocket h3(test::connect_raw(port));
             std::string r503;
             char buf[2048];
             for (;;) {
@@ -934,7 +934,7 @@ void test_f4e_prometheus_contiguity_escaping_and_auth() {
     m.observe_ttft(1e12);
     m.observe_ttft(1e12);
 
-    const std::string prom = m.render_prometheus(nullptr, {});
+    const std::string prom = m.format_prometheus(nullptr, {});
     validate_prometheus_004(prom);
 
     const std::string bad_label("a\rb\"\\c\nd" + std::string(1, '\0') + "e");

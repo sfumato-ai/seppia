@@ -402,7 +402,7 @@ void Caches::record_request(RequestRecord record) {
 
 void Caches::clear_transient() noexcept { image_cache_.clear(); }
 
-RouterResult Caches::clear_all(std::string_view model_id, tier::TierMask mask, CancelToken cancel,
+RouterStatus Caches::clear_all(std::string_view model_id, tier::TierMask mask, CancelToken cancel,
                                std::optional<double> timeout_s) {
     clear_transient();
     if (!router_) return {RouterError::none, {}};

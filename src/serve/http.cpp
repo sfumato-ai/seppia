@@ -6,7 +6,6 @@
 #include "serve/admin_ui.h"
 #include "serve/auth.h"
 #include "serve/i18n.h"
-#include "serve/openapi.h"
 #include "serve/protocol.h"
 #include "serve/reactor.h"
 #include "serve/routes.h"
@@ -54,7 +53,7 @@ bool valid_header_token(std::string_view s) noexcept {
     return true;
 }
 
-std::string build_cors_allow_headers(std::string_view requested_headers) {
+std::string format_cors_allow_headers(std::string_view requested_headers) {
     std::string out =
         "Authorization, Content-Type, X-API-Key, X-Request-Id, "
         "X-Seppia-Cache-Namespace, anthropic-version, anthropic-beta, "
@@ -95,7 +94,7 @@ bool hosts_collide(std::string_view a, std::string_view b) noexcept {
 }
 
 int parse_sse_limit(std::string_view query) noexcept {
-    const std::string_view raw = extract_query_param(query, "n");
+    const std::string_view raw = parse_query_param(query, "n");
     if (raw.empty()) return 0;
     int val = 0;
     const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), val, 10);
@@ -114,85 +113,109 @@ std::filesystem::path canonicalize_lora_dir(const std::filesystem::path& p) {
 }
 
 HistorySample collect_history_sample(const ModelRouter& router) {
-    HistorySample hs{};
-    hs.ts_utc = os::utc_time_iso8601_ms();
-    hs.ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                   std::chrono::system_clock::now().time_since_epoch())
-                   .count();
-    const std::vector<ModelSnapshot> snaps = router.list();
-    std::vector<int> devs;
-    for (const ModelSnapshot& s : snaps) {
-        if (s.state == ModelState::ready) {
-            hs.running += s.queue.running;
-            hs.waiting += s.queue.waiting;
+    HistorySample sample{};
+    sample.ts_utc = os::utc_time_iso8601_ms();
+    sample.ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::system_clock::now().time_since_epoch())
+                       .count();
+    const std::vector<ModelSnapshot> snapshots = router.list();
+    std::vector<int> devices;
+    for (const ModelSnapshot& snapshot : snapshots) {
+        if (snapshot.phase == ModelPhase::ready) {
+            sample.running += snapshot.queue.running;
+            sample.waiting += snapshot.queue.waiting;
         }
-        for (int d : s.device_indices) {
-            if (std::find(devs.begin(), devs.end(), d) == devs.end()) devs.push_back(d);
+        for (int d : snapshot.device_indices) {
+            if (std::find(devices.begin(), devices.end(), d) == devices.end()) devices.push_back(d);
         }
-        if (s.state == ModelState::ready && s.live.has_value()) {
-            const LiveStats& l = *s.live;
-            hs.kv_used_tokens = l.used_ctx_tokens;
-            hs.kv_max_tokens = l.max_ctx_tokens;
-            hs.batch_size = std::max(hs.batch_size, l.batch_size_current);
-            if (l.max_ctx_tokens > 0) {
-                hs.kv_l1_ratio = std::clamp(static_cast<double>(l.used_ctx_tokens) /
-                                                static_cast<double>(l.max_ctx_tokens),
-                                            0.0, 1.0);
+        if (snapshot.phase == ModelPhase::ready && snapshot.live.has_value()) {
+            const LiveStats& live = *snapshot.live;
+            sample.kv_used_tokens = live.used_ctx_tokens;
+            sample.kv_max_tokens = live.max_ctx_tokens;
+            sample.batch_size = std::max(sample.batch_size, live.batch_size_current);
+            if (live.max_ctx_tokens > 0) {
+                sample.kv_l1_ratio = std::clamp(static_cast<double>(live.used_ctx_tokens) /
+                                                    static_cast<double>(live.max_ctx_tokens),
+                                                0.0, 1.0);
             }
-            if (l.parking.host.has_value() && l.parking.host->budget_bytes > 0) {
-                hs.kv_l2_ratio = std::clamp(static_cast<double>(l.parking.host->used_bytes) /
-                                                static_cast<double>(l.parking.host->budget_bytes),
-                                            0.0, 1.0);
+            if (live.parking.host.has_value() && live.parking.host->budget_bytes > 0) {
+                sample.kv_l2_ratio =
+                    std::clamp(static_cast<double>(live.parking.host->used_bytes) /
+                                   static_cast<double>(live.parking.host->budget_bytes),
+                               0.0, 1.0);
             }
-            if (l.parking.disk.has_value() && l.parking.disk->budget_bytes > 0) {
-                hs.kv_l3_ratio = std::clamp(static_cast<double>(l.parking.disk->used_bytes) /
-                                                static_cast<double>(l.parking.disk->budget_bytes),
-                                            0.0, 1.0);
+            if (live.parking.disk.has_value() && live.parking.disk->budget_bytes > 0) {
+                sample.kv_l3_ratio =
+                    std::clamp(static_cast<double>(live.parking.disk->used_bytes) /
+                                   static_cast<double>(live.parking.disk->budget_bytes),
+                               0.0, 1.0);
             }
-            const GenerateStats& lr = l.last_request;
-            if (lr.decode_s > 0.0 && lr.generated_tokens > 1) {
-                hs.decode_tok_s = static_cast<double>(lr.generated_tokens - 1) / lr.decode_s;
+            const GenerateStats& last = live.last_request;
+            if (last.decode_s > 0.0 && last.generated_tokens > 1) {
+                sample.decode_tok_s = static_cast<double>(last.generated_tokens - 1) / last.decode_s;
             }
-            const int pref = std::max(0, lr.prompt_tokens - lr.reused_tokens);
-            if (lr.prefill_s > 0.0 && pref > 0) {
-                hs.prefill_tok_s = static_cast<double>(pref) / lr.prefill_s;
+            const int prefilled = std::max(0, last.prompt_tokens - last.reused_tokens);
+            if (last.prefill_s > 0.0 && prefilled > 0) {
+                sample.prefill_tok_s = static_cast<double>(prefilled) / last.prefill_s;
             }
-            if (lr.spec_rounds > 0) {
-                hs.spec_accept_rate = static_cast<double>(lr.spec_accepted_tokens) /
-                                      static_cast<double>(lr.spec_rounds);
+            if (last.spec_rounds > 0) {
+                sample.spec_accept_rate = static_cast<double>(last.spec_accepted_tokens) /
+                                          static_cast<double>(last.spec_rounds);
             }
         }
     }
-    std::sort(devs.begin(), devs.end());
-    const telemetry::Snapshot sys_snap = telemetry::sample(devs.empty() ? 0 : devs[0]);
-    hs.ram_used_bytes = sys_snap.system.ram_used_bytes;
-    hs.ram_total_bytes = sys_snap.system.ram_total_bytes;
-    hs.cpu_pct = sys_snap.system.cpu_pct;
+    std::sort(devices.begin(), devices.end());
+    const telemetry::Snapshot system_snapshot = telemetry::sample(devices.empty() ? 0 : devices[0]);
+    sample.ram_used_bytes = system_snapshot.system.ram_used_bytes;
+    sample.ram_total_bytes = system_snapshot.system.ram_total_bytes;
+    sample.cpu_pct = system_snapshot.system.cpu_pct;
 
-    if (devs.empty()) devs.push_back(0);
-    for (int d : devs) {
-        const telemetry::GpuMetrics gm = (d == devs[0]) ? sys_snap.gpu : telemetry::sample_gpu(d);
-        hs.gpus.push_back(GpuHistorySample{
+    if (devices.empty()) devices.push_back(0);
+    for (int d : devices) {
+        const telemetry::GpuMetrics gpu_metrics =
+            (d == devices[0]) ? system_snapshot.gpu : telemetry::sample_gpu(d);
+        sample.gpus.push_back(GpuHistorySample{
             .device_index = d,
-            .vram_used_bytes = gm.vram_used_bytes,
-            .vram_total_bytes = gm.vram_total_bytes,
-            .util_pct = gm.util_pct,
-            .mem_util_pct = gm.mem_util_pct,
-            .temp_c = gm.temp_c,
-            .power_w = gm.power_w,
-            .throttle_mask = gm.throttle_reasons_mask,
+            .vram_used_bytes = gpu_metrics.vram_used_bytes,
+            .vram_total_bytes = gpu_metrics.vram_total_bytes,
+            .util_pct = gpu_metrics.util_pct,
+            .mem_util_pct = gpu_metrics.mem_util_pct,
+            .temp_c = gpu_metrics.temp_c,
+            .power_w = gpu_metrics.power_w,
+            .throttle_mask = gpu_metrics.throttle_reasons_mask,
         });
     }
-    return hs;
+    return sample;
 }
 
 }  // namespace
 
 struct Server::Impl {
+    struct ListenerRoutes final : HttpRoutes {
+        Impl* owner = nullptr;
+        bool is_admin = false;
+
+        ListenerRoutes(Impl* owner_in, bool is_admin_in) noexcept
+            : owner(owner_in), is_admin(is_admin_in) {}
+
+        bool is_fast(const HttpRequest& request) const noexcept override {
+            return owner->is_fast_route(request, is_admin);
+        }
+        HttpResponse on_fast(const HttpRequest& request) override {
+            return owner->on_fast(request, is_admin);
+        }
+        void on_async(HttpRequest request, AsyncResponseHandle handle) override {
+            owner->on_async(std::move(request), std::move(handle), is_admin);
+        }
+        void on_reject(int status) noexcept override {
+            owner->metrics.record_rejection(reject_reason_for_reactor_status(status));
+        }
+    };
+
     ModelRouter& router;
     Metrics metrics;
     std::shared_ptr<StatsHistory> stats_history;
-    RateLimiter rate_limiter;
+    RateLimit rate_limit;
     const std::string api_key;
     const std::string admin_api_key;
     const std::string cors_origin;
@@ -204,8 +227,10 @@ struct Server::Impl {
     const bool lazy_models;
     const int stats_interval_ms;
     const AsyncServerOptions http_opts;
-    DrainState drain;
-    ChatDispatcher chat;
+    ServerGate gate;
+    Chat chat;
+    ListenerRoutes public_routes;
+    ListenerRoutes admin_routes;
     std::unique_ptr<AsyncServer> public_server;
     std::unique_ptr<AsyncServer> admin_server;
     std::unique_ptr<Admin> admin;
@@ -213,8 +238,8 @@ struct Server::Impl {
     std::mutex stop_mu;
     std::condition_variable stop_cv;
     std::atomic<bool> cancel_grace_wait{false};
-    bool shutdown_in_progress = false;
-    bool shutdown_done = false;
+    bool stop_in_progress = false;
+    bool stopped = false;
     bool started = false;
     std::atomic<log::EntrySinkId> log_sink_id{0};
     std::mutex admin_cancel_mu;
@@ -225,7 +250,7 @@ struct Server::Impl {
           stats_history(std::make_shared<StatsHistory>(options.stats_history_capacity,
                                                        options.stats_history_interval_ms,
                                                        options.zdr)),
-          rate_limiter(options.rpm_limit, options.tpm_limit),
+          rate_limit(options.rpm_limit, options.tpm_limit),
           api_key(options.api_key),
           admin_api_key(options.admin_api_key),
           cors_origin(options.cors_origin),
@@ -237,38 +262,25 @@ struct Server::Impl {
           lazy_models(options.lazy_models),
           stats_interval_ms(options.stats_history_interval_ms),
           http_opts(options.http),
-          drain(options.initially_ready ? ServerPhase::ready : ServerPhase::loading),
-          chat(router, metrics, options, stats_history.get(), &rate_limiter) {
+          gate(options.initially_ready ? ServerPhase::ready : ServerPhase::loading),
+          chat(router, metrics, options, stats_history.get(), &rate_limit),
+          public_routes{this, false},
+          admin_routes{this, true} {
         if (cors_origin.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
             throw std::invalid_argument("cors_origin must not contain CR, LF, or NUL");
         }
         if (configured_admin_port < 0 || configured_admin_port > 65535) {
             throw std::invalid_argument("admin_port must be in [0, 65535]");
         }
-        const std::filesystem::path canon_lora = canonicalize_lora_dir(options.lora_dir);
+        const std::filesystem::path canonical_lora_dir = canonicalize_lora_dir(options.lora_dir);
 
-        auto make_server = [&](bool is_admin_listener) {
-            AsyncServerOptions srv_http = http_opts;
-            srv_http.on_reject = [this](int status) {
-                metrics.record_rejection(status, reject_reason_for_reactor_status(status));
-            };
-            return std::make_unique<AsyncServer>(
-                std::move(srv_http),
-                [this, is_admin_listener](const HttpRequest& req) {
-                    return is_fast_route(req, is_admin_listener);
-                },
-                [this, is_admin_listener](const HttpRequest& req) {
-                    return handle_fast(req, is_admin_listener);
-                },
-                [this, is_admin_listener](HttpRequest req, AsyncResponseHandle handle) {
-                    handle_async(std::move(req), std::move(handle), is_admin_listener);
-                });
-        };
-        public_server = make_server(false);
-        if (has_admin_listener) admin_server = make_server(true);
+        public_server = std::make_unique<AsyncServer>(http_opts, public_routes);
+        if (has_admin_listener) {
+            admin_server = std::make_unique<AsyncServer>(http_opts, admin_routes);
+        }
 
-        AdminConfig acfg{
-            .canonical_lora_dir = canon_lora,
+        AdminConfig admin_config{
+            .canonical_lora_dir = canonical_lora_dir,
             .initial_limits =
                 RuntimeLimits{
                     .max_queue = router.max_queue(),
@@ -279,14 +291,14 @@ struct Server::Impl {
                 },
             .zdr = zdr,
         };
-        admin = std::make_unique<Admin>(drain, router, &chat, &chat.caches(), public_server.get(),
-                                        &metrics, &rate_limiter, std::move(acfg));
+        admin = std::make_unique<Admin>(gate, router, &chat, &chat.caches(), public_server.get(),
+                                        &metrics, &rate_limit, std::move(admin_config));
     }
 
-    ~Impl() noexcept { shutdown_drain(0.0); }
+    ~Impl() noexcept { stop_and_drain(0.0); }
 
     void register_admin_cancel(const std::shared_ptr<std::atomic<uint8_t>>& token) {
-        std::lock_guard lk(admin_cancel_mu);
+        std::lock_guard lock(admin_cancel_mu);
         admin_cancels.erase(
             std::remove_if(admin_cancels.begin(), admin_cancels.end(),
                            [](const auto& w) { return w.expired(); }),
@@ -297,7 +309,7 @@ struct Server::Impl {
     void cancel_all_admin_ops(CancelReason reason) noexcept {
         std::vector<std::shared_ptr<std::atomic<uint8_t>>> live;
         {
-            std::lock_guard lk(admin_cancel_mu);
+            std::lock_guard lock(admin_cancel_mu);
             for (const auto& w : admin_cancels) {
                 if (auto p = w.lock()) live.push_back(std::move(p));
             }
@@ -310,88 +322,92 @@ struct Server::Impl {
         }
     }
 
-    bool is_fast_route(const HttpRequest& req, bool is_admin_listener) const noexcept {
-        if (req.method == "OPTIONS") return true;
-        const RouteMatch matched = match_route(req.path, has_admin_listener, is_admin_listener);
+    bool is_fast_route(const HttpRequest& request, bool is_admin_listener) const noexcept {
+        if (request.method == "OPTIONS") return true;
+        const RouteMatch matched =
+            match_route(request.path, has_admin_listener, is_admin_listener);
         if (!matched.route) {
-            return req.method == "GET" || (!is_admin_listener && req.method == "HEAD");
+            return request.method == "GET" || (!is_admin_listener && request.method == "HEAD");
         }
-        return route_is_fast(*matched.route, req.method, is_admin_listener);
+        return route_is_fast(*matched.route, request.method, is_admin_listener);
     }
 
-    void append_listener_headers(std::vector<std::pair<std::string, std::string>>& hdrs,
+    void append_listener_headers(std::vector<std::pair<std::string, std::string>>& headers,
                                  bool is_admin_listener) const {
         if (is_admin_listener) {
-            hdrs.emplace_back("X-Frame-Options", "DENY");
-            hdrs.emplace_back("Content-Security-Policy", "frame-ancestors 'none'");
+            headers.emplace_back("X-Frame-Options", "DENY");
+            headers.emplace_back("Content-Security-Policy", "frame-ancestors 'none'");
         } else if (!cors_origin.empty()) {
-            hdrs.emplace_back("Access-Control-Allow-Origin", cors_origin);
+            headers.emplace_back("Access-Control-Allow-Origin", cors_origin);
         }
     }
 
     std::vector<std::pair<std::string, std::string>> base_headers(
-        const std::string& req_id, const TraceContext& trace, bool is_admin_listener) const {
-        std::vector<std::pair<std::string, std::string>> hdrs;
-        hdrs.emplace_back("X-Request-Id", req_id);
-        hdrs.emplace_back("traceparent", format_traceparent(trace));
-        append_listener_headers(hdrs, is_admin_listener);
-        return hdrs;
+        const std::string& request_id, const Trace& trace, bool is_admin_listener) const {
+        std::vector<std::pair<std::string, std::string>> headers;
+        headers.emplace_back("X-Request-Id", request_id);
+        headers.emplace_back("traceparent", format_traceparent(trace));
+        append_listener_headers(headers, is_admin_listener);
+        return headers;
     }
 
-    HttpResponse make_not_found(const HttpRequest& req, bool is_admin_listener,
-                                std::vector<std::pair<std::string, std::string>> hdrs = {}) {
-        metrics.record_rejection(404, RejectReason::not_found);
-        if (hdrs.empty() && is_admin_listener) append_listener_headers(hdrs, true);
-        return make_json_response(404, error_body(404, "no route for " + req.method + " " + req.path),
-                                  std::move(hdrs));
+    HttpResponse make_not_found(const HttpRequest& request, bool is_admin_listener,
+                                std::vector<std::pair<std::string, std::string>> headers = {}) {
+        metrics.record_rejection(RejectReason::not_found);
+        if (headers.empty() && is_admin_listener) append_listener_headers(headers, true);
+        return make_json_response(
+            404, error_body(404, "no route for " + request.method + " " + request.path),
+            std::move(headers));
     }
 
-    bool prepare_request(const HttpRequest& req, const RouteSpec* matched_route,
-                         bool is_admin_listener, std::string& req_id, TraceContext& trace,
-                         std::vector<std::pair<std::string, std::string>>& hdrs,
+    bool prepare_request(const HttpRequest& request, const RouteSpec* matched_route,
+                         bool is_admin_listener, std::string& request_id, Trace& trace,
+                         std::vector<std::pair<std::string, std::string>>& headers,
                          HttpResponse& reject_out, std::string& presented_key_out) {
-        const ApiProtocol proto =
-            matched_route ? matched_route->protocol : route_protocol_for_path(req.path);
-        trace = parse_or_create_traceparent(req.header("traceparent"));
+        const ApiProtocol protocol =
+            matched_route ? matched_route->protocol : route_protocol_for_path(request.path);
+        trace = parse_traceparent(request.header("traceparent"));
         bool invalid_crlf = false;
-        req_id = resolve_request_id(req.header("X-Request-Id"), invalid_crlf);
+        request_id = resolve_request_id(request.header("X-Request-Id"), invalid_crlf);
         if (invalid_crlf) {
-            metrics.record_rejection(400, RejectReason::bad_request);
-            hdrs.clear();
-            append_listener_headers(hdrs, is_admin_listener);
+            metrics.record_rejection(RejectReason::bad_request);
+            headers.clear();
+            append_listener_headers(headers, is_admin_listener);
             reject_out = make_json_response(
-                400, protocol_error_body(proto, 400, "invalid X-Request-Id header", "X-Request-Id"),
-                hdrs);
+                400,
+                protocol_error_body(protocol, 400, "invalid X-Request-Id header", "X-Request-Id"),
+                headers);
             return false;
         }
-        hdrs = base_headers(req_id, trace, is_admin_listener);
-        auto reject_with = [&](int code, RejectReason reason, std::string_view msg,
-                               bool auth_hdr = false) {
-            metrics.record_rejection(code, reason);
-            if (auth_hdr) hdrs.emplace_back("WWW-Authenticate", "Bearer");
-            const Json err_json = is_admin_listener ? error_body(code, msg)
-                                                    : protocol_error_body(proto, code, msg);
-            reject_out = make_json_response(code, err_json, hdrs);
+        headers = base_headers(request_id, trace, is_admin_listener);
+        auto reject_with = [&](int code, RejectReason reason, std::string_view message,
+                               bool send_auth_header = false) {
+            metrics.record_rejection(reason);
+            if (send_auth_header) headers.emplace_back("WWW-Authenticate", "Bearer");
+            const Json error_json = is_admin_listener ? error_body(code, message)
+                                                      : protocol_error_body(protocol, code, message);
+            reject_out = make_json_response(code, error_json, headers);
             return false;
         };
 
         if (is_admin_listener) {
-            if (req.method == "OPTIONS") {
+            if (request.method == "OPTIONS") {
                 return reject_with(403, RejectReason::forbidden, "admin CORS disabled");
             }
-            if (is_loopback_host(admin_host) && !is_loopback_host_header(req.header("Host"))) {
+            if (is_loopback_host(admin_host) && !is_loopback_host_header(request.header("Host"))) {
                 return reject_with(403, RejectReason::forbidden,
                                    "invalid Host header for loopback admin");
             }
-            if (!is_same_origin_or_absent(req.header("Origin"), req.header("Host"))) {
+            if (!is_same_origin_or_absent(request.header("Origin"), request.header("Host"))) {
                 return reject_with(403, RejectReason::forbidden, "cross-origin request blocked");
             }
-            if (has_forbidden_query_key(req.query)) {
+            if (has_forbidden_query_key(request.query)) {
                 return reject_with(401, RejectReason::unauthorized,
                                    "API keys in query string are forbidden", true);
             }
             presented_key_out = std::string(presented_admin_key(
-                req.header("X-Admin-Key"), req.header("X-API-Key"), req.header("Authorization")));
+                request.header("X-Admin-Key"), request.header("X-API-Key"),
+                request.header("Authorization")));
             const bool needs_key = matched_route != nullptr && route_needs_key(*matched_route);
             if (!admin_api_key.empty() && needs_key &&
                 !keys_match(presented_key_out, admin_api_key)) {
@@ -402,10 +418,10 @@ struct Server::Impl {
         }
 
         presented_key_out =
-            std::string(presented_key(req.header("x-api-key"), req.header("Authorization")));
-        if (req.method == "OPTIONS") return true;
+            std::string(presented_key(request.header("x-api-key"), request.header("Authorization")));
+        if (request.method == "OPTIONS") return true;
         const bool needs_key = matched_route != nullptr && route_needs_key(*matched_route);
-        if (needs_key && has_forbidden_query_key(req.query)) {
+        if (needs_key && has_forbidden_query_key(request.query)) {
             return reject_with(401, RejectReason::unauthorized,
                                "API keys in query string are forbidden", true);
         }
@@ -415,150 +431,157 @@ struct Server::Impl {
         return true;
     }
 
-    HttpResponse handle_options(const HttpRequest& req, const RouteSpec* matched_route,
-                                std::vector<std::pair<std::string, std::string>> hdrs) const {
-        HttpResponse res;
-        res.headers = std::move(hdrs);
+    HttpResponse on_options(const HttpRequest& request, const RouteSpec* matched_route,
+                            std::vector<std::pair<std::string, std::string>> headers) const {
+        HttpResponse response;
+        response.headers = std::move(headers);
         if (cors_origin.empty()) {
-            res.status = 405;
+            response.status = 405;
             if (matched_route != nullptr) {
-                res.set_header("Allow", std::string(allow_header_for(*matched_route, false, false)));
+                response.set_header("Allow",
+                                    std::string(allow_header_for(*matched_route, false, false)));
             }
-            const ApiProtocol proto =
-                matched_route ? matched_route->protocol : route_protocol_for_path(req.path);
-            res.body = dump(protocol_error_body(proto, 405, "CORS preflight disabled"));
-            return res;
+            const ApiProtocol protocol =
+                matched_route ? matched_route->protocol : route_protocol_for_path(request.path);
+            response.body = dump(protocol_error_body(protocol, 405, "CORS preflight disabled"));
+            return response;
         }
-        res.status = 204;
-        res.set_header("Access-Control-Allow-Origin", cors_origin);
-        res.set_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS");
-        res.set_header("Access-Control-Allow-Headers",
-                       build_cors_allow_headers(req.header("Access-Control-Request-Headers")));
-        res.set_header("Access-Control-Max-Age", "86400");
-        return res;
+        response.status = 204;
+        response.set_header("Access-Control-Allow-Origin", cors_origin);
+        response.set_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS");
+        response.set_header("Access-Control-Allow-Headers",
+                            format_cors_allow_headers(
+                                request.header("Access-Control-Request-Headers")));
+        response.set_header("Access-Control-Max-Age", "86400");
+        return response;
     }
 
-    HttpResponse serve_html(const HttpRequest& req, std::string_view tmpl, bool read_only,
-                            std::vector<std::pair<std::string, std::string>> hdrs) const {
-        const std::string_view q_lang = extract_query_param(req.query, "lang");
-        const std::string_view matched_query = match_locale(q_lang);
-        const std::string_view loc = resolve_locale(q_lang, req.header("Cookie"),
-                                                    req.header("Accept-Language"), default_lang);
-        HttpResponse res;
-        res.status = 200;
-        res.content_type = "text/html; charset=utf-8";
-        res.headers = std::move(hdrs);
-        res.set_header("Cache-Control", "no-cache");
+    HttpResponse serve_html(const HttpRequest& request, std::string_view template_html,
+                            bool read_only,
+                            std::vector<std::pair<std::string, std::string>> headers) const {
+        const std::string_view query_lang = parse_query_param(request.query, "lang");
+        const std::string_view matched_query = match_locale(query_lang);
+        const std::string_view locale = pick_locale(query_lang, request.header("Cookie"),
+                                                    request.header("Accept-Language"), default_lang);
+        HttpResponse response;
+        response.status = 200;
+        response.content_type = "text/html; charset=utf-8";
+        response.headers = std::move(headers);
+        response.set_header("Cache-Control", "no-cache");
         if (!matched_query.empty()) {
-            res.set_header("Set-Cookie",
-                           "seppia_lang=" + std::string(matched_query) + "; Path=/; SameSite=Lax");
+            response.set_header("Set-Cookie",
+                                "seppia_lang=" + std::string(matched_query) +
+                                    "; Path=/; SameSite=Lax");
         }
-        res.body = render_localized_html(tmpl, loc, read_only);
-        return res;
+        response.body = format_localized_html(template_html, locale, read_only);
+        return response;
     }
 
-    HttpResponse handle_fast(const HttpRequest& req, bool is_admin_listener) {
-        const bool is_head = (!is_admin_listener && req.method == "HEAD");
-        auto finalize_fast = [is_head](HttpResponse res) -> HttpResponse {
-            if (is_head && res.status != 204) {
-                res.set_header("Content-Length", std::to_string(res.body.size()));
-                res.body.clear();
+    HttpResponse on_fast(const HttpRequest& request, bool is_admin_listener) {
+        const bool is_head = (!is_admin_listener && request.method == "HEAD");
+        auto finalize_fast = [is_head](HttpResponse response) -> HttpResponse {
+            if (is_head && response.status != 204) {
+                response.set_header("Content-Length", std::to_string(response.body.size()));
+                response.body.clear();
             }
-            return res;
+            return response;
         };
-        const RouteMatch matched = match_route(req.path, has_admin_listener, is_admin_listener);
-        if (req.method != "OPTIONS" && !matched.route) {
-            return finalize_fast(make_not_found(req, is_admin_listener));
+        const RouteMatch matched =
+            match_route(request.path, has_admin_listener, is_admin_listener);
+        if (request.method != "OPTIONS" && !matched.route) {
+            return finalize_fast(make_not_found(request, is_admin_listener));
         }
-        std::string req_id;
+        std::string request_id;
         std::string presented;
-        TraceContext trace{};
-        std::vector<std::pair<std::string, std::string>> hdrs;
+        Trace trace{};
+        std::vector<std::pair<std::string, std::string>> headers;
         HttpResponse reject;
-        if (!prepare_request(req, matched.route, is_admin_listener, req_id, trace, hdrs, reject,
-                             presented)) {
+        if (!prepare_request(request, matched.route, is_admin_listener, request_id, trace, headers,
+                             reject, presented)) {
             return finalize_fast(std::move(reject));
         }
-        if (req.method == "OPTIONS") return handle_options(req, matched.route, std::move(hdrs));
+        if (request.method == "OPTIONS") return on_options(request, matched.route, std::move(headers));
 
-        const ServerPhase cur_phase = drain.current_phase();
+        const ServerPhase current_phase = gate.phase();
         const bool is_draining =
-            (cur_phase == ServerPhase::draining || cur_phase == ServerPhase::stopped);
+            (current_phase == ServerPhase::draining || current_phase == ServerPhase::stopped);
         const bool any_unhealthy = router.has_unhealthy_model();
         const bool all_failed = router.all_models_failed();
         const int ready_models = router.ready_count();
-        const bool is_ready = cur_phase == ServerPhase::ready && !any_unhealthy &&
+        const bool is_ready = current_phase == ServerPhase::ready && !any_unhealthy &&
                               (ready_models > 0 || (lazy_models && !all_failed));
 
         switch (matched.route->id) {
             case RouteId::livez:
                 return finalize_fast(make_json_response(
-                    200, Json{{"status", "ok"}, {"alive", true}}, std::move(hdrs)));
+                    200, Json{{"status", "ok"}, {"alive", true}}, std::move(headers)));
             case RouteId::ready:
             case RouteId::readyz: {
-                if (!is_ready) hdrs.emplace_back("Retry-After", "2");
-                const char* st = is_ready        ? "ok"
-                                 : is_draining   ? "draining"
-                                 : any_unhealthy ? "unhealthy"
-                                 : all_failed    ? "load_failed"
-                                                 : "loading";
+                if (!is_ready) headers.emplace_back("Retry-After", "2");
+                const char* status_text = is_ready        ? "ok"
+                                          : is_draining   ? "draining"
+                                          : any_unhealthy ? "unhealthy"
+                                          : all_failed    ? "load_failed"
+                                                          : "loading";
                 return finalize_fast(make_json_response(
                     is_ready ? 200 : 503,
-                    Json{{"status", st}, {"ready", is_ready}, {"models_ready", ready_models}},
-                    std::move(hdrs)));
+                    Json{{"status", status_text},
+                         {"ready", is_ready},
+                         {"models_ready", ready_models}},
+                    std::move(headers)));
             }
             case RouteId::health:
                 return finalize_fast(make_json_response(
-                    200, chat.health_json(is_ready, is_draining), std::move(hdrs)));
+                    200, chat.health_json(is_ready, is_draining), std::move(headers)));
             case RouteId::openapi: {
-                HttpResponse res;
-                res.status = 200;
-                res.content_type = "application/json; charset=utf-8";
-                res.headers = std::move(hdrs);
-                res.body = openapi_spec_json();
-                return finalize_fast(std::move(res));
+                HttpResponse response;
+                response.status = 200;
+                response.content_type = "application/json; charset=utf-8";
+                response.headers = std::move(headers);
+                response.body = openapi_spec_json();
+                return finalize_fast(std::move(response));
             }
             case RouteId::metrics: {
-                HttpResponse res;
-                res.status = 200;
-                res.content_type = "text/plain; version=0.0.4; charset=utf-8";
-                res.headers = std::move(hdrs);
-                res.body = metrics.render_prometheus(&router);
-                return finalize_fast(std::move(res));
+                HttpResponse response;
+                response.status = 200;
+                response.content_type = "text/plain; version=0.0.4; charset=utf-8";
+                response.headers = std::move(headers);
+                response.body = metrics.format_prometheus(&router);
+                return finalize_fast(std::move(response));
             }
             case RouteId::web_ui_root:
             case RouteId::web_ui_index:
-                return finalize_fast(serve_html(req, k_web_ui_html, false, std::move(hdrs)));
+                return finalize_fast(serve_html(request, k_web_ui_html, false, std::move(headers)));
             case RouteId::hud:
                 return finalize_fast(
-                    serve_html(req, k_admin_ui_html, !is_admin_listener, std::move(hdrs)));
+                    serve_html(request, k_admin_ui_html, !is_admin_listener, std::move(headers)));
             case RouteId::admin_ui:
-                return finalize_fast(serve_html(req, k_admin_ui_html, false, std::move(hdrs)));
+                return finalize_fast(serve_html(request, k_admin_ui_html, false, std::move(headers)));
             case RouteId::models_list_v1:
             case RouteId::models_list_legacy:
                 return finalize_fast(
-                    make_json_response(200, chat.models_list_json(), std::move(hdrs)));
+                    make_json_response(200, chat.models_list_json(), std::move(headers)));
             case RouteId::model_card_v1:
             case RouteId::model_card_legacy: {
                 if (auto card = chat.model_card_by_id(matched.param)) {
-                    return finalize_fast(make_json_response(200, *card, std::move(hdrs)));
+                    return finalize_fast(make_json_response(200, *card, std::move(headers)));
                 }
-                metrics.record_rejection(404, RejectReason::unknown_model);
+                metrics.record_rejection(RejectReason::unknown_model);
                 return finalize_fast(make_json_response(
                     404, error_body(404, "model not found: " + std::string(matched.param), "model"),
-                    std::move(hdrs)));
+                    std::move(headers)));
             }
             case RouteId::stats:
                 return finalize_fast(
-                    make_json_response(200, chat.live_stats_json(), std::move(hdrs)));
+                    make_json_response(200, chat.live_stats_json(), std::move(headers)));
             case RouteId::stats_history:
                 return finalize_fast(make_json_response(
-                    200, stats_history->history_json(&metrics), std::move(hdrs)));
+                    200, stats_history->history_json(&metrics), std::move(headers)));
             case RouteId::logs: {
-                Json arr = Json::array();
+                Json logs = Json::array();
                 if (!(chat.is_zdr() && matched.route->zdr_redacts_body)) {
                     for (const log::Entry& e : log::recent(200)) {
-                        arr.push_back(Json{
+                        logs.push_back(Json{
                             {"seq", e.seq},
                             {"time", e.time},
                             {"ts_utc", e.ts_utc},
@@ -572,12 +595,12 @@ struct Server::Impl {
                     }
                 }
                 return finalize_fast(
-                    make_json_response(200, Json{{"logs", std::move(arr)}}, std::move(hdrs)));
+                    make_json_response(200, Json{{"logs", std::move(logs)}}, std::move(headers)));
             }
             case RouteId::admin_requests:
             case RouteId::admin_limits:
             case RouteId::admin_request_cancel:
-                return admin->handle(req, std::move(hdrs));
+                return admin->on_request(request, std::move(headers));
             case RouteId::chat_completions:
             case RouteId::completions:
             case RouteId::responses:
@@ -596,32 +619,33 @@ struct Server::Impl {
             case RouteId::admin_lora_unload:
                 break;
         }
-        return finalize_fast(make_not_found(req, is_admin_listener, std::move(hdrs)));
+        return finalize_fast(make_not_found(request, is_admin_listener, std::move(headers)));
     }
 
-    void handle_async(HttpRequest req, AsyncResponseHandle handle, bool is_admin_listener) {
-        const RouteMatch matched = match_route(req.path, has_admin_listener, is_admin_listener);
+    void on_async(HttpRequest request, AsyncResponseHandle handle, bool is_admin_listener) {
+        const RouteMatch matched =
+            match_route(request.path, has_admin_listener, is_admin_listener);
         if (!matched.route) {
-            handle.send(make_not_found(req, is_admin_listener));
+            handle.send(make_not_found(request, is_admin_listener));
             return;
         }
         const RouteSpec& route = *matched.route;
-        std::string req_id;
+        std::string request_id;
         std::string presented;
-        TraceContext trace{};
-        std::vector<std::pair<std::string, std::string>> hdrs;
+        Trace trace{};
+        std::vector<std::pair<std::string, std::string>> headers;
         HttpResponse reject;
-        if (!prepare_request(req, &route, is_admin_listener, req_id, trace, hdrs, reject,
+        if (!prepare_request(request, &route, is_admin_listener, request_id, trace, headers, reject,
                              presented)) {
             handle.send(std::move(reject));
             return;
         }
 
         if (is_admin_listener) {
-            if (route.id == RouteId::admin_events && req.method == "GET") {
-                const int max_ev = parse_sse_limit(req.query);
-                if (!stats_history->attach_sse(handle, std::move(hdrs), max_ev)) {
-                    metrics.record_rejection(503, RejectReason::server_busy);
+            if (route.id == RouteId::admin_events && request.method == "GET") {
+                const int max_events = parse_sse_limit(request.query);
+                if (!stats_history->attach_sse(handle, std::move(headers), max_events)) {
+                    metrics.record_rejection(RejectReason::server_busy);
                     handle.send(make_json_response(
                         503, error_body(503, "max admin SSE subscribers reached")));
                 }
@@ -634,54 +658,55 @@ struct Server::Impl {
                 cancel_reason->compare_exchange_strong(
                     expected, static_cast<uint8_t>(CancelReason::client_disconnect),
                     std::memory_order_acq_rel, std::memory_order_acquire);
-                drain.notify_waiters();
+                gate.notify_waiters();
             });
-            handle.send(admin->handle(req, std::move(hdrs), CancelToken{cancel_reason.get()}));
+            handle.send(
+                admin->on_request(request, std::move(headers), CancelToken{cancel_reason.get()}));
             return;
         }
 
-        if (!route_allows_method(route, req.method, false)) {
-            metrics.record_rejection(405, RejectReason::bad_request);
-            hdrs.emplace_back("Allow",
-                              std::string(allow_header_for(route, false, !cors_origin.empty())));
+        if (!route_allows_method(route, request.method, false)) {
+            metrics.record_rejection(RejectReason::bad_request);
+            headers.emplace_back("Allow",
+                                 std::string(allow_header_for(route, false, !cors_origin.empty())));
             handle.send(make_json_response(
                 405,
-                protocol_error_body(route.protocol, 405, "method not allowed for " + req.path),
-                std::move(hdrs)));
+                protocol_error_body(route.protocol, 405, "method not allowed for " + request.path),
+                std::move(headers)));
             return;
         }
 
-        DrainPin drain_pin;
+        RequestPin pin;
         if (!route.allow_during_drain) {
-            ServerPhase cur_phase = ServerPhase::ready;
-            drain_pin = drain.try_admit(&cur_phase);
-            if (!drain_pin) {
+            ServerPhase current_phase = ServerPhase::ready;
+            pin = gate.try_admit(&current_phase);
+            if (!pin) {
                 const bool draining =
-                    cur_phase == ServerPhase::draining || cur_phase == ServerPhase::stopped;
-                metrics.record_rejection(503,
-                                         draining ? RejectReason::draining : RejectReason::server_busy);
-                hdrs.emplace_back("Retry-After", "2");
+                    current_phase == ServerPhase::draining || current_phase == ServerPhase::stopped;
+                metrics.record_rejection(draining ? RejectReason::draining
+                                                  : RejectReason::server_busy);
+                headers.emplace_back("Retry-After", "2");
                 handle.send(make_json_response(
                     503,
                     protocol_error_body(route.protocol, 503,
                                         draining ? "server is draining" : "server is loading models"),
-                    std::move(hdrs)));
+                    std::move(headers)));
                 return;
             }
         }
 
         switch (route.id) {
             case RouteId::messages_count_tokens:
-                chat.handle_count_tokens(std::move(req), std::move(handle), std::move(hdrs),
-                                         presented, std::move(drain_pin));
+                chat.submit_count_tokens(std::move(request), std::move(handle), std::move(headers),
+                                         presented, std::move(pin));
                 return;
             case RouteId::chat_completions:
             case RouteId::completions:
             case RouteId::responses:
             case RouteId::messages:
-                chat.handle_protocol(std::move(req), std::move(handle), route.protocol,
-                                     std::move(req_id), trace, std::move(hdrs), presented,
-                                     std::move(drain_pin));
+                chat.submit(std::move(request), std::move(handle), route.protocol,
+                            std::move(request_id), trace, std::move(headers), presented,
+                            std::move(pin));
                 return;
             case RouteId::livez:
             case RouteId::ready:
@@ -716,7 +741,7 @@ struct Server::Impl {
             case RouteId::admin_limits:
                 break;
         }
-        handle.send(make_not_found(req, is_admin_listener, std::move(hdrs)));
+        handle.send(make_not_found(request, is_admin_listener, std::move(headers)));
     }
 
     void start_background_telemetry_locked() {
@@ -735,9 +760,8 @@ struct Server::Impl {
     }
 
     bool start_servers() {
-        std::lock_guard lk(stop_mu);
-        if (shutdown_in_progress || shutdown_done ||
-            drain.current_phase() == ServerPhase::stopped) {
+        std::lock_guard lock(stop_mu);
+        if (stop_in_progress || stopped || gate.phase() == ServerPhase::stopped) {
             return false;
         }
         if (started) return true;
@@ -773,23 +797,23 @@ struct Server::Impl {
         return true;
     }
 
-    void shutdown_drain(double timeout_s) noexcept {
+    void stop_and_drain(double timeout_s) noexcept {
         {
-            std::unique_lock lk(stop_mu);
-            if (shutdown_done) return;
-            if (shutdown_in_progress) {
+            std::unique_lock lock(stop_mu);
+            if (stopped) return;
+            if (stop_in_progress) {
                 if (timeout_s <= 0.0 || !std::isfinite(timeout_s)) {
                     cancel_grace_wait.store(true, std::memory_order_release);
                     chat.wake_drain_waiters();
                 }
-                stop_cv.wait(lk, [&] { return !shutdown_in_progress; });
+                stop_cv.wait(lock, [&] { return !stop_in_progress; });
                 return;
             }
-            shutdown_in_progress = true;
+            stop_in_progress = true;
         }
 
-        drain.begin_shutdown(&metrics);
-        router.begin_drain();
+        gate.start_stop(&metrics);
+        router.start_drain();
 
         if (public_server) public_server->stop_accept();
         if (admin_server) admin_server->stop_accept();
@@ -798,7 +822,7 @@ struct Server::Impl {
             chat.wait_drained(timeout_s, &cancel_grace_wait);
         }
         cancel_all_admin_ops(CancelReason::shutdown);
-        drain.mark_shutdown_cancelling();
+        gate.set_cancelling();
         chat.cancel_all_pending(CancelReason::shutdown);
         router.cancel_all_requests(CancelReason::shutdown);
 
@@ -816,11 +840,11 @@ struct Server::Impl {
         chat.close();
         router.close();
 
-        drain.mark_stopped();
+        gate.set_stopped();
         {
-            std::lock_guard lk(stop_mu);
-            shutdown_in_progress = false;
-            shutdown_done = true;
+            std::lock_guard lock(stop_mu);
+            stop_in_progress = false;
+            stopped = true;
         }
         stop_cv.notify_all();
     }
@@ -841,19 +865,19 @@ int Server::admin_port() const noexcept {
 
 bool Server::listen() {
     if (!impl_->start_servers()) return false;
-    impl_->drain.wait_stopped();
+    impl_->gate.wait_stopped();
     return true;
 }
 
 void Server::start() { (void)impl_->start_servers(); }
 
-void Server::set_ready(bool ready) noexcept { impl_->drain.set_ready(ready); }
+void Server::set_ready(bool ready) noexcept { impl_->gate.set_ready(ready); }
 
-void Server::begin_drain(double timeout_s) noexcept { impl_->shutdown_drain(timeout_s); }
+void Server::start_drain(double timeout_s) noexcept { impl_->stop_and_drain(timeout_s); }
 
-void Server::stop() noexcept { impl_->shutdown_drain(0.0); }
+void Server::stop() noexcept { impl_->stop_and_drain(0.0); }
 
-ServerPhase Server::phase() const noexcept { return impl_->drain.current_phase(); }
+ServerPhase Server::phase() const noexcept { return impl_->gate.phase(); }
 
 ServerStats Server::stats() const noexcept {
     return impl_->public_server ? impl_->public_server->stats() : ServerStats{};
@@ -863,7 +887,7 @@ Metrics& Server::metrics() noexcept { return impl_->metrics; }
 
 StatsHistory& Server::stats_history() noexcept { return *impl_->stats_history; }
 
-RateLimiter& Server::rate_limiter() noexcept { return impl_->rate_limiter; }
+RateLimit& Server::rate_limit() noexcept { return impl_->rate_limit; }
 
 const Zdr& Server::zdr() const noexcept { return impl_->chat.zdr(); }
 

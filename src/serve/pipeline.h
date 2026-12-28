@@ -31,7 +31,7 @@ namespace seppia::serve {
 class ModelRouter;
 class StatsHistory;
 struct RequestRecord;
-struct RouterResult;
+struct RouterStatus;
 
 // Lock-order race/deadlock fence: stop_mu -> drain_mu -> router_mu_ -> slot_mu -> loop_mu_ -> kv_pool_mu_ -> tier_mu_.
 
@@ -100,10 +100,6 @@ class TaskPool {
     bool stopping_ = false;
     std::vector<std::thread> threads_;
 };
-
-using ParsePool = TaskPool;
-using MediaFetchPool = TaskPool;
-using SwapPool = TaskPool;
 
 uint64_t siphash24(uint64_t k0, uint64_t k1, std::span<const uint8_t> data) noexcept;
 
@@ -174,7 +170,7 @@ class Caches {
     void suppress_grammar_if_zdr(text::GrammarCache& grammar) const noexcept;
     void record_request(RequestRecord record);
     void clear_transient() noexcept;
-    RouterResult clear_all(std::string_view model_id = {},
+    RouterStatus clear_all(std::string_view model_id = {},
                            tier::TierMask mask = tier::TierMask::all, CancelToken cancel = {},
                            std::optional<double> timeout_s = std::nullopt);
     void disable() noexcept;

@@ -26,14 +26,14 @@ class Server {
     bool listen();
     void start();
     void set_ready(bool ready) noexcept;
-    void begin_drain(double timeout_s = 30.0) noexcept;
+    void start_drain(double timeout_s = 30.0) noexcept;
     void stop() noexcept;
 
     ServerPhase phase() const noexcept;
     ServerStats stats() const noexcept;
     Metrics& metrics() noexcept;
     StatsHistory& stats_history() noexcept;
-    RateLimiter& rate_limiter() noexcept;
+    RateLimit& rate_limit() noexcept;
     const Zdr& zdr() const noexcept;
     const Caches& caches() const noexcept;
     const std::string& model_id() const noexcept;

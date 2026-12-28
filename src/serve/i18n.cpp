@@ -5,12 +5,10 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cstddef>
 #include <cstdlib>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace seppia::serve {
 namespace {
@@ -62,7 +60,7 @@ std::string_view normalize_lang_tag(std::string_view raw) noexcept {
     return {};
 }
 
-std::string_view extract_cookie_lang(std::string_view cookie_header) noexcept {
+std::string_view parse_cookie_lang(std::string_view cookie_header) noexcept {
     std::size_t pos = 0;
     while (pos < cookie_header.size()) {
         const std::size_t semi = cookie_header.find(';', pos);
@@ -170,7 +168,7 @@ std::string_view locale_json_pack(std::string_view locale) noexcept {
     return detail::k_compiled_locales[0].json_pack;
 }
 
-std::string_view extract_query_param(std::string_view query, std::string_view key) noexcept {
+std::string_view parse_query_param(std::string_view query, std::string_view key) noexcept {
     std::size_t pos = 0;
     while (pos < query.size()) {
         const std::size_t amp = query.find('&', pos);
@@ -186,11 +184,11 @@ std::string_view extract_query_param(std::string_view query, std::string_view ke
     return {};
 }
 
-std::string_view resolve_locale(std::string_view query_lang, std::string_view cookie_header,
-                                std::string_view accept_language,
-                                std::string_view default_lang) noexcept {
+std::string_view pick_locale(std::string_view query_lang, std::string_view cookie_header,
+                             std::string_view accept_language,
+                             std::string_view default_lang) noexcept {
     if (const std::string_view q = normalize_lang_tag(query_lang); !q.empty()) return q;
-    if (const std::string_view c = normalize_lang_tag(extract_cookie_lang(cookie_header));
+    if (const std::string_view c = normalize_lang_tag(parse_cookie_lang(cookie_header));
         !c.empty()) {
         return c;
     }
@@ -203,7 +201,7 @@ std::string_view resolve_locale(std::string_view query_lang, std::string_view co
     return detail::k_compiled_locales[0].code;
 }
 
-std::string render_localized_html(std::string_view html_template, std::string_view locale,
+std::string format_localized_html(std::string_view html_template, std::string_view locale,
                                   bool read_only) {
     const std::string_view resolved =
         normalize_lang_tag(locale).empty() ? detail::k_compiled_locales[0].code

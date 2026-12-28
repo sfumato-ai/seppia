@@ -65,9 +65,10 @@ serve::ModelSpec parse_model_cli_spec(std::string_view raw, const ArgParser& ap,
 std::vector<serve::ModelSpec> load_models_config_file(const std::string& path_str,
                                                       const ArgParser& ap, const ServeFlags& f,
                                                       const Options& base_opts);
-std::vector<serve::ModelSpec> build_preset_specs(const PresetPlan& plan, const ArgParser& cli,
-                                                 const std::vector<std::string>& cli_tokens, bool zdr);
-HudTarget select_hud_target(std::span<const serve::ModelSnapshot> snaps,
-                            std::string_view fallback_id, int fallback_device);
+std::vector<serve::ModelSpec> plan_preset_specs(const PresetPlan& plan, const ArgParser& cli,
+                                                const std::vector<std::string>& cli_tokens,
+                                                bool zdr);
+HudTarget pick_hud_target(std::span<const serve::ModelSnapshot> snaps,
+                          std::string_view fallback_id, int fallback_device);
 
 }  // namespace seppia::cli

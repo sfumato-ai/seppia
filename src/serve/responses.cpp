@@ -23,15 +23,15 @@ Json convert_responses_content(const Json& content) {
         if (!p.is_object()) {
             throw BadRequest("content part must be a string or an object", "input");
         }
-        const std::string* type = str_at(p, "type");
+        const std::string* type = string_at(p, "type");
         if (type && (*type == "input_text" || *type == "output_text" || *type == "text")) {
-            const std::string* t = str_at(p, "text");
-            if (!t) throw BadRequest("text part requires string 'text'", "input");
-            parts.push_back(Json{{"type", "text"}, {"text", *t}});
+            const std::string* text = string_at(p, "text");
+            if (!text) throw BadRequest("text part requires string 'text'", "input");
+            parts.push_back(Json{{"type", "text"}, {"text", *text}});
         } else if (type && *type == "refusal") {
-            const std::string* r = str_at(p, "refusal");
-            if (!r) throw BadRequest("refusal part requires string 'refusal'", "input");
-            parts.push_back(Json{{"type", "text"}, {"text", *r}});
+            const std::string* refusal = string_at(p, "refusal");
+            if (!refusal) throw BadRequest("refusal part requires string 'refusal'", "input");
+            parts.push_back(Json{{"type", "text"}, {"text", *refusal}});
         } else if (type && (*type == "input_image" || *type == "image_url" || *type == "image")) {
             if (*type == "input_image") {
                 Json normalized = p;
@@ -50,7 +50,7 @@ Json convert_responses_content(const Json& content) {
     return parts;
 }
 
-std::string extract_reasoning_blocks(const Json& field) {
+std::string parse_reasoning_blocks(const Json& field) {
     if (field.is_string()) return field.get<std::string>();
     if (!field.is_array()) return {};
     std::string out;
@@ -60,270 +60,244 @@ std::string extract_reasoning_blocks(const Json& field) {
             continue;
         }
         if (!part.is_object()) continue;
-        const std::string* type = str_at(part, "type");
+        const std::string* type = string_at(part, "type");
         if (type && *type != "reasoning_text" && *type != "summary_text" && *type != "text" &&
             *type != "output_text" && *type != "input_text") {
             continue;
         }
-        if (const std::string* text = str_at(part, "text")) out += *text;
+        if (const std::string* text = string_at(part, "text")) out += *text;
     }
     return out;
 }
 
-std::string extract_responses_reasoning(const Json& item) {
+std::string parse_responses_reasoning(const Json& item) {
     if (const auto content_it = item.find("content");
         content_it != item.end() && !content_it->is_null()) {
-        std::string raw = extract_reasoning_blocks(*content_it);
+        std::string raw = parse_reasoning_blocks(*content_it);
         if (!raw.empty()) return raw;
     }
     if (const auto summary_it = item.find("summary");
         summary_it != item.end() && !summary_it->is_null()) {
-        std::string summary = extract_reasoning_blocks(*summary_it);
+        std::string summary = parse_reasoning_blocks(*summary_it);
         if (!summary.empty()) return summary;
     }
-    if (const std::string* text = str_at(item, "text")) return *text;
+    if (const std::string* text = string_at(item, "text")) return *text;
     return {};
 }
 
-class ResponsesSseWriter final : public SseWriter {
-  public:
-    ResponsesSseWriter(SseSink& sink, std::string_view job_id, int64_t created,
-                       std::string_view model_id, int input_tokens)
-        : sink_(sink),
-          job_id_(job_id),
-          created_(created),
-          model_id_(model_id),
-          input_tokens_(input_tokens) {
-        Json initial = responses_object_json(job_id_, created_, model_id_, {}, input_tokens_, 0,
-                                             "in_progress");
-        send_typed("response.created", {{"response", initial}});
-        send_typed("response.in_progress", {{"response", std::move(initial)}});
-    }
+}  // namespace
 
-    void write_delta(const text::Delta& d, int) override {
-        if (!d.reasoning_content.empty()) {
-            if (item_ != Item::reasoning) {
-                close_item();
-                ++output_index_;
-                item_ = Item::reasoning;
-                item_reasoning_.clear();
-                active_item_id_ = "rs_" + job_id_ + "_" + std::to_string(output_index_);
-                send_typed("response.output_item.added",
-                           {{"output_index", output_index_},
-                            {"item",
-                             {{"id", active_item_id_},
-                              {"type", "reasoning"},
-                              {"status", "in_progress"},
-                              {"summary", Json::array()}}}});
-                send_typed("response.reasoning_summary_part.added",
-                           {{"item_id", active_item_id_},
-                            {"output_index", output_index_},
-                            {"summary_index", 0},
-                            {"part", {{"type", "summary_text"}, {"text", ""}}}});
-            }
-            item_reasoning_ += d.reasoning_content;
-            send_typed("response.reasoning_summary_text.delta",
+ResponsesSse::ResponsesSse(std::string& out, std::string_view job_id, int64_t created,
+                           std::string_view model_id, int input_tokens)
+    : job_id_(job_id), created_(created), model_id_(model_id), input_tokens_(input_tokens) {
+    Json initial =
+        responses_object_json(job_id_, created_, model_id_, {}, input_tokens_, 0, "in_progress");
+    send_typed(out, "response.created", {{"response", initial}});
+    send_typed(out, "response.in_progress", {{"response", std::move(initial)}});
+}
+
+void ResponsesSse::write_delta(std::string& out, const text::Delta& delta, int) {
+    if (!delta.reasoning_content.empty()) {
+        if (item_ != Item::reasoning) {
+            close_item(out);
+            ++output_index_;
+            item_ = Item::reasoning;
+            item_reasoning_.clear();
+            active_item_id_ = "rs_" + job_id_ + "_" + std::to_string(output_index_);
+            send_typed(out, "response.output_item.added",
+                       {{"output_index", output_index_},
+                        {"item",
+                         {{"id", active_item_id_},
+                          {"type", "reasoning"},
+                          {"status", "in_progress"},
+                          {"summary", Json::array()}}}});
+            send_typed(out, "response.reasoning_summary_part.added",
                        {{"item_id", active_item_id_},
                         {"output_index", output_index_},
                         {"summary_index", 0},
-                        {"delta", d.reasoning_content}});
+                        {"part", {{"type", "summary_text"}, {"text", ""}}}});
         }
-        if (!d.content.empty()) {
-            if (item_ != Item::message) {
-                close_item();
-                open_message_item();
-            }
-            item_text_ += d.content;
-            send_typed("response.output_text.delta",
-                       {{"item_id", active_item_id_},
-                        {"output_index", output_index_},
-                        {"content_index", 0},
-                        {"delta", d.content}});
+        item_reasoning_ += delta.reasoning_content;
+        send_typed(out, "response.reasoning_summary_text.delta",
+                   {{"item_id", active_item_id_},
+                    {"output_index", output_index_},
+                    {"summary_index", 0},
+                    {"delta", delta.reasoning_content}});
+    }
+    if (!delta.content.empty()) {
+        if (item_ != Item::message) {
+            close_item(out);
+            open_message_item(out);
         }
-        if (d.tool_call.has_value()) {
-            const text::ToolCallDelta& tc = *d.tool_call;
-            if (item_ != Item::function_call || tc.index != active_tool_index_) {
-                if (!tc.id.has_value() && !tc.name.has_value() &&
-                    closed_tool_indices_.contains(tc.index)) {
-                    return;
-                }
-                close_item();
-                ++output_index_;
-                item_ = Item::function_call;
-                active_tool_index_ = tc.index;
-                item_tool_ = text::ToolCall{
-                    tc.id.value_or("call_" + std::to_string(tc.index)), tc.name.value_or(""), ""};
-                active_item_id_ = "fc_" + job_id_ + "_" + std::to_string(output_index_);
-                send_typed("response.output_item.added",
-                           {{"output_index", output_index_},
-                            {"item",
-                             {{"id", active_item_id_},
-                              {"type", "function_call"},
-                              {"status", "in_progress"},
-                              {"call_id", item_tool_.id},
-                              {"name", item_tool_.name},
-                              {"arguments", ""}}}});
-            }
-            if (!tc.arguments.empty()) {
-                item_tool_.arguments += tc.arguments;
-                send_typed("response.function_call_arguments.delta",
-                           {{"item_id", active_item_id_},
-                            {"output_index", output_index_},
-                            {"delta", tc.arguments}});
-            }
-        }
-    }
-
-    void finish(const std::optional<std::string>& finish_reason,
-                const std::optional<std::string>&, int output_tokens, int cached_tokens,
-                int reasoning_tokens, int) override {
-        const bool is_incomplete = finish_reason.has_value() && *finish_reason == "length";
-        if (item_ == Item::none && completed_output_.empty()) open_message_item();
-        close_item(is_incomplete ? "incomplete" : "completed");
-        const std::string status = is_incomplete ? "incomplete" : "completed";
-        Json terminal{
-            {"id", "resp_" + job_id_},
-            {"object", "response"},
-            {"created_at", created_},
-            {"status", status},
-            {"model", model_id_},
-            {"output", completed_output_},
-            {"usage",
-             {{"input_tokens", input_tokens_},
-              {"input_tokens_details",
-               {{"cached_tokens", std::clamp(cached_tokens, 0, std::max(0, input_tokens_))}}},
-              {"output_tokens", output_tokens},
-              {"output_tokens_details",
-               {{"reasoning_tokens",
-                 std::clamp(reasoning_tokens, 0, std::max(0, output_tokens))}}},
-              {"total_tokens", input_tokens_ + output_tokens}}}};
-        if (is_incomplete) {
-            terminal["incomplete_details"] = Json{{"reason", "max_output_tokens"}};
-        }
-        send_typed(is_incomplete ? "response.incomplete" : "response.completed",
-                   {{"response", std::move(terminal)}});
-    }
-
-    void fail(std::string_view message, int output_tokens, int status) override {
-        close_item("incomplete");
-        Json failed = responses_object_json(job_id_, created_, model_id_, {}, input_tokens_,
-                                            output_tokens, "failed");
-        failed["output"] = completed_output_;
-        failed["usage"] = {{"input_tokens", input_tokens_},
-                           {"output_tokens", output_tokens},
-                           {"total_tokens", input_tokens_ + output_tokens}};
-        const char* code = status == 400   ? "invalid_request_error"
-                           : status == 503 ? "server_busy"
-                                           : "server_error";
-        failed["error"] = Json{{"code", code}, {"message", message}};
-        send_typed("response.failed", {{"response", std::move(failed)}});
-    }
-
-  private:
-    enum class Item { none, reasoning, message, function_call };
-
-    void send_typed(std::string_view event, Json payload) {
-        payload["type"] = event;
-        payload["sequence_number"] = seq_++;
-        sink_.write(sse_event_frame(event, payload));
-    }
-
-    void open_message_item() {
-        ++output_index_;
-        item_ = Item::message;
-        item_text_.clear();
-        active_item_id_ = "msg_" + job_id_ + "_" + std::to_string(output_index_);
-        send_typed("response.output_item.added",
-                   {{"output_index", output_index_},
-                    {"item",
-                     {{"id", active_item_id_},
-                      {"type", "message"},
-                      {"status", "in_progress"},
-                      {"role", "assistant"},
-                      {"content", Json::array()}}}});
-        send_typed("response.content_part.added",
+        item_text_ += delta.content;
+        send_typed(out, "response.output_text.delta",
                    {{"item_id", active_item_id_},
                     {"output_index", output_index_},
                     {"content_index", 0},
-                    {"part", {{"type", "output_text"}, {"text", ""}, {"annotations", Json::array()}}}});
+                    {"delta", delta.content}});
     }
-
-    void close_item(std::string_view item_status = "completed") {
-        if (item_ == Item::none) return;
-        Json done_item;
-        if (item_ == Item::reasoning) {
-            send_typed("response.reasoning_summary_text.done",
-                       {{"item_id", active_item_id_},
-                        {"output_index", output_index_},
-                        {"summary_index", 0},
-                        {"text", item_reasoning_}});
-            Json part{{"type", "summary_text"}, {"text", item_reasoning_}};
-            send_typed("response.reasoning_summary_part.done",
-                       {{"item_id", active_item_id_},
-                        {"output_index", output_index_},
-                        {"summary_index", 0},
-                        {"part", part}});
-            done_item = {{"id", active_item_id_},
-                         {"type", "reasoning"},
-                         {"status", item_status},
-                         {"summary", Json::array({std::move(part)})}};
-        } else if (item_ == Item::message) {
-            send_typed("response.output_text.done",
-                       {{"item_id", active_item_id_},
-                        {"output_index", output_index_},
-                        {"content_index", 0},
-                        {"text", item_text_}});
-            Json part{{"type", "output_text"}, {"text", item_text_}, {"annotations", Json::array()}};
-            send_typed("response.content_part.done",
-                       {{"item_id", active_item_id_},
-                        {"output_index", output_index_},
-                        {"content_index", 0},
-                        {"part", part}});
-            done_item = {{"id", active_item_id_},
-                         {"type", "message"},
-                         {"status", item_status},
-                         {"role", "assistant"},
-                         {"content", Json::array({std::move(part)})}};
-        } else if (item_ == Item::function_call) {
-            const std::string final_args =
-                item_tool_.arguments.empty() ? std::string("{}") : item_tool_.arguments;
-            send_typed("response.function_call_arguments.done",
-                       {{"item_id", active_item_id_},
-                        {"output_index", output_index_},
-                        {"name", item_tool_.name},
-                        {"arguments", final_args}});
-            done_item = {{"id", active_item_id_},
-                         {"type", "function_call"},
-                         {"status", item_status},
-                         {"call_id", item_tool_.id},
-                         {"name", item_tool_.name},
-                         {"arguments", final_args}};
-            closed_tool_indices_.insert(active_tool_index_);
+    if (delta.tool_call.has_value()) {
+        const text::ToolCallDelta& tc = *delta.tool_call;
+        if (item_ != Item::function_call || tc.index != active_tool_index_) {
+            if (!tc.id.has_value() && !tc.name.has_value() &&
+                closed_tool_indices_.contains(tc.index)) {
+                return;
+            }
+            close_item(out);
+            ++output_index_;
+            item_ = Item::function_call;
+            active_tool_index_ = tc.index;
+            item_tool_ = text::ToolCall{
+                tc.id.value_or("call_" + std::to_string(tc.index)), tc.name.value_or(""), ""};
+            active_item_id_ = "fc_" + job_id_ + "_" + std::to_string(output_index_);
+            send_typed(out, "response.output_item.added",
+                       {{"output_index", output_index_},
+                        {"item",
+                         {{"id", active_item_id_},
+                          {"type", "function_call"},
+                          {"status", "in_progress"},
+                          {"call_id", item_tool_.id},
+                          {"name", item_tool_.name},
+                          {"arguments", ""}}}});
         }
-        send_typed("response.output_item.done",
-                   {{"output_index", output_index_}, {"item", done_item}});
-        completed_output_.push_back(std::move(done_item));
-        item_ = Item::none;
+        if (!tc.arguments.empty()) {
+            item_tool_.arguments += tc.arguments;
+            send_typed(out, "response.function_call_arguments.delta",
+                       {{"item_id", active_item_id_},
+                        {"output_index", output_index_},
+                        {"delta", tc.arguments}});
+        }
     }
+}
 
-    SseSink& sink_;
-    std::string job_id_;
-    int64_t created_ = 0;
-    std::string model_id_;
-    int input_tokens_ = 0;
-    Item item_ = Item::none;
-    int output_index_ = -1;
-    int active_tool_index_ = -1;
-    int seq_ = 0;
-    std::string active_item_id_;
-    std::string item_reasoning_;
-    std::string item_text_;
-    text::ToolCall item_tool_;
-    std::unordered_set<int> closed_tool_indices_;
-    Json completed_output_ = Json::array();
-};
+void ResponsesSse::finish(std::string& out, const std::optional<std::string>& finish_reason,
+                          const std::optional<std::string>&, int output_tokens, int cached_tokens,
+                          int reasoning_tokens, int) {
+    const bool is_incomplete = finish_reason.has_value() && *finish_reason == "length";
+    if (item_ == Item::none && completed_output_.empty()) open_message_item(out);
+    close_item(out, is_incomplete ? "incomplete" : "completed");
+    const std::string status = is_incomplete ? "incomplete" : "completed";
+    Json terminal{
+        {"id", "resp_" + job_id_},
+        {"object", "response"},
+        {"created_at", created_},
+        {"status", status},
+        {"model", model_id_},
+        {"output", completed_output_},
+        {"usage",
+         {{"input_tokens", input_tokens_},
+          {"input_tokens_details",
+           {{"cached_tokens", std::clamp(cached_tokens, 0, std::max(0, input_tokens_))}}},
+          {"output_tokens", output_tokens},
+          {"output_tokens_details",
+           {{"reasoning_tokens", std::clamp(reasoning_tokens, 0, std::max(0, output_tokens))}}},
+          {"total_tokens", input_tokens_ + output_tokens}}}};
+    if (is_incomplete) {
+        terminal["incomplete_details"] = Json{{"reason", "max_output_tokens"}};
+    }
+    send_typed(out, is_incomplete ? "response.incomplete" : "response.completed",
+               {{"response", std::move(terminal)}});
+}
 
-}  // namespace
+void ResponsesSse::fail(std::string& out, std::string_view message, int output_tokens, int status) {
+    close_item(out, "incomplete");
+    Json failed =
+        responses_object_json(job_id_, created_, model_id_, {}, input_tokens_, output_tokens,
+                              "failed");
+    failed["output"] = completed_output_;
+    failed["usage"] = {{"input_tokens", input_tokens_},
+                       {"output_tokens", output_tokens},
+                       {"total_tokens", input_tokens_ + output_tokens}};
+    const char* code = status == 400   ? "invalid_request_error"
+                       : status == 503 ? "server_busy"
+                                       : "server_error";
+    failed["error"] = Json{{"code", code}, {"message", message}};
+    send_typed(out, "response.failed", {{"response", std::move(failed)}});
+}
+
+void ResponsesSse::send_typed(std::string& out, std::string_view event, Json payload) {
+    payload["type"] = event;
+    payload["sequence_number"] = sequence_++;
+    out.append(sse_event_frame(event, payload));
+}
+
+void ResponsesSse::open_message_item(std::string& out) {
+    ++output_index_;
+    item_ = Item::message;
+    item_text_.clear();
+    active_item_id_ = "msg_" + job_id_ + "_" + std::to_string(output_index_);
+    send_typed(out, "response.output_item.added",
+               {{"output_index", output_index_},
+                {"item",
+                 {{"id", active_item_id_},
+                  {"type", "message"},
+                  {"status", "in_progress"},
+                  {"role", "assistant"},
+                  {"content", Json::array()}}}});
+    send_typed(out, "response.content_part.added",
+               {{"item_id", active_item_id_},
+                {"output_index", output_index_},
+                {"content_index", 0},
+                {"part", {{"type", "output_text"}, {"text", ""}, {"annotations", Json::array()}}}});
+}
+
+void ResponsesSse::close_item(std::string& out, std::string_view item_status) {
+    if (item_ == Item::none) return;
+    Json done_item;
+    if (item_ == Item::reasoning) {
+        send_typed(out, "response.reasoning_summary_text.done",
+                   {{"item_id", active_item_id_},
+                    {"output_index", output_index_},
+                    {"summary_index", 0},
+                    {"text", item_reasoning_}});
+        Json part{{"type", "summary_text"}, {"text", item_reasoning_}};
+        send_typed(out, "response.reasoning_summary_part.done",
+                   {{"item_id", active_item_id_},
+                    {"output_index", output_index_},
+                    {"summary_index", 0},
+                    {"part", part}});
+        done_item = {{"id", active_item_id_},
+                     {"type", "reasoning"},
+                     {"status", item_status},
+                     {"summary", Json::array({std::move(part)})}};
+    } else if (item_ == Item::message) {
+        send_typed(out, "response.output_text.done",
+                   {{"item_id", active_item_id_},
+                    {"output_index", output_index_},
+                    {"content_index", 0},
+                    {"text", item_text_}});
+        Json part{{"type", "output_text"}, {"text", item_text_}, {"annotations", Json::array()}};
+        send_typed(out, "response.content_part.done",
+                   {{"item_id", active_item_id_},
+                    {"output_index", output_index_},
+                    {"content_index", 0},
+                    {"part", part}});
+        done_item = {{"id", active_item_id_},
+                     {"type", "message"},
+                     {"status", item_status},
+                     {"role", "assistant"},
+                     {"content", Json::array({std::move(part)})}};
+    } else if (item_ == Item::function_call) {
+        const std::string final_args =
+            item_tool_.arguments.empty() ? std::string("{}") : item_tool_.arguments;
+        send_typed(out, "response.function_call_arguments.done",
+                   {{"item_id", active_item_id_},
+                    {"output_index", output_index_},
+                    {"name", item_tool_.name},
+                    {"arguments", final_args}});
+        done_item = {{"id", active_item_id_},
+                     {"type", "function_call"},
+                     {"status", item_status},
+                     {"call_id", item_tool_.id},
+                     {"name", item_tool_.name},
+                     {"arguments", final_args}};
+        closed_tool_indices_.insert(active_tool_index_);
+    }
+    send_typed(out, "response.output_item.done",
+               {{"output_index", output_index_}, {"item", done_item}});
+    completed_output_.push_back(std::move(done_item));
+    item_ = Item::none;
+}
 
 Json responses_to_chat_body(const Json& body) {
     if (!body.is_object()) throw BadRequest("request body must be a JSON object");
@@ -396,7 +370,7 @@ Json responses_to_chat_body(const Json& body) {
                 flush_pending_assistant(pending_calls, messages);
                 if (!pending_reasoning.empty()) {
                     Json& prev = messages.back();
-                    if (const std::string* existing = str_at(prev, "reasoning_content")) {
+                    if (const std::string* existing = string_at(prev, "reasoning_content")) {
                         prev["reasoning_content"] = *existing + pending_reasoning;
                     } else {
                         prev["reasoning_content"] = std::move(pending_reasoning);
@@ -417,8 +391,8 @@ Json responses_to_chat_body(const Json& body) {
                 continue;
             }
             if (!item.is_object()) throw BadRequest("each input item must be an object", "input");
-            const std::string* type = str_at(item, "type");
-            const std::string* role = str_at(item, "role");
+            const std::string* type = string_at(item, "type");
+            const std::string* role = string_at(item, "role");
 
             if ((!type || *type == "message") && role) {
                 const std::string mapped_role = (*role == "developer") ? "system" : *role;
@@ -434,9 +408,9 @@ Json responses_to_chat_body(const Json& body) {
                 }
                 messages.push_back(std::move(msg));
             } else if (type && *type == "function_call") {
-                const std::string* call_id = str_at(item, "call_id");
-                if (!call_id) call_id = str_at(item, "id");
-                const std::string* name = str_at(item, "name");
+                const std::string* call_id = string_at(item, "call_id");
+                if (!call_id) call_id = string_at(item, "id");
+                const std::string* name = string_at(item, "name");
                 if (!call_id || !name) {
                     throw BadRequest("function_call item requires 'call_id' and 'name'", "input");
                 }
@@ -450,15 +424,15 @@ Json responses_to_chat_body(const Json& body) {
                                              {"function", {{"name", *name}, {"arguments", args}}}});
             } else if (type && *type == "function_call_output") {
                 flush_pending_turn();
-                const std::string* call_id = str_at(item, "call_id");
+                const std::string* call_id = string_at(item, "call_id");
                 if (!call_id) {
-                    const std::string* name = str_at(item, "name");
-                    const std::string* tool_namespace = str_at(item, "namespace");
+                    const std::string* name = string_at(item, "name");
+                    const std::string* tool_namespace = string_at(item, "namespace");
                     if (item.contains("call_id") || !name || *name != "goal_objective" ||
                         !tool_namespace || *tool_namespace != "agent") {
                         throw BadRequest("function_call_output requires 'call_id'", "input");
                     }
-                    const std::string* objective = str_at(item, "output");
+                    const std::string* objective = string_at(item, "output");
                     if (!objective) {
                         throw BadRequest("goal_objective requires a string 'output'", "input");
                     }
@@ -474,7 +448,7 @@ Json responses_to_chat_body(const Json& body) {
                                         {"tool_call_id", *call_id},
                                         {"content", std::move(normalized)}});
             } else if (type && *type == "reasoning") {
-                std::string text = extract_responses_reasoning(item);
+                std::string text = parse_responses_reasoning(item);
                 if (!text.empty()) pending_reasoning += text;
             } else {
                 throw BadRequest(
@@ -495,7 +469,7 @@ Json responses_to_chat_body(const Json& body) {
         Json mapped = Json::array();
         for (const Json& t : *tools) {
             if (!t.is_object()) throw BadRequest("each tool entry must be an object", "tools");
-            const std::string* type = str_at(t, "type");
+            const std::string* type = string_at(t, "type");
             if (type && *type != "function") {
                 if (*type == "namespace" || *type == "web_search" || *type == "web_search_preview") {
                     continue;
@@ -511,25 +485,30 @@ Json responses_to_chat_body(const Json& body) {
         if (!mapped.empty()) out["tools"] = std::move(mapped);
     }
 
-    if (const auto tc = body.find("tool_choice"); tc != body.end() && !tc->is_null()) {
-        const std::string* type = tc->is_object() ? str_at(*tc, "type") : nullptr;
-        const std::string* name = (type && *type == "function") ? str_at(*tc, "name") : nullptr;
-        out["tool_choice"] = name ? make_named_tool_choice(*name) : *tc;
+    if (const auto tool_choice = body.find("tool_choice");
+        tool_choice != body.end() && !tool_choice->is_null()) {
+        const std::string* type = tool_choice->is_object() ? string_at(*tool_choice, "type") : nullptr;
+        const std::string* name =
+            (type && *type == "function") ? string_at(*tool_choice, "name") : nullptr;
+        out["tool_choice"] = name ? make_named_tool_choice(*name) : *tool_choice;
     }
 
-    if (const auto r = body.find("reasoning"); r != body.end() && !r->is_null()) {
-        if (!r->is_object()) throw BadRequest("'reasoning' must be an object", "reasoning");
-        if (const auto eff_it = r->find("effort"); eff_it != r->end() && !eff_it->is_null()) {
-            if (!eff_it->is_string()) {
+    if (const auto reasoning = body.find("reasoning");
+        reasoning != body.end() && !reasoning->is_null()) {
+        if (!reasoning->is_object()) throw BadRequest("'reasoning' must be an object", "reasoning");
+        if (const auto effort_it = reasoning->find("effort");
+            effort_it != reasoning->end() && !effort_it->is_null()) {
+            if (!effort_it->is_string()) {
                 throw BadRequest("'reasoning.effort' must be a string", "reasoning");
             }
-            const std::string& effort = eff_it->get_ref<const std::string&>();
+            const std::string& effort = effort_it->get_ref<const std::string&>();
             const std::string lower_effort = parse::ascii_lower(parse::trim_ascii(effort));
             out["reasoning_effort"] = effort;
             if (lower_effort == "none" || lower_effort == "off") out["enable_thinking"] = false;
         }
-        if (const auto sum_it = r->find("summary"); sum_it != r->end() && !sum_it->is_null()) {
-            if (!sum_it->is_string()) {
+        if (const auto summary_it = reasoning->find("summary");
+            summary_it != reasoning->end() && !summary_it->is_null()) {
+            if (!summary_it->is_string()) {
                 throw BadRequest("'reasoning.summary' must be a string", "reasoning");
             }
         }
@@ -537,22 +516,25 @@ Json responses_to_chat_body(const Json& body) {
 
     if (const auto text = body.find("text"); text != body.end() && !text->is_null()) {
         if (!text->is_object()) throw BadRequest("'text' must be an object", "text");
-        if (const auto fmt = text->find("format"); fmt != text->end() && !fmt->is_null()) {
-            if (!fmt->is_object()) throw BadRequest("'text.format' must be an object", "text");
-            const std::string* type = str_at(*fmt, "type");
+        if (const auto format_it = text->find("format");
+            format_it != text->end() && !format_it->is_null()) {
+            if (!format_it->is_object()) throw BadRequest("'text.format' must be an object", "text");
+            const std::string* type = string_at(*format_it, "type");
             if (!type) throw BadRequest("'text.format.type' must be a string", "text");
             if (*type == "json_schema") {
-                const auto schema_it = fmt->find("schema");
-                if (schema_it == fmt->end() || !schema_it->is_object()) {
+                const auto schema_it = format_it->find("schema");
+                if (schema_it == format_it->end() || !schema_it->is_object()) {
                     throw BadRequest(
                         "text.format requires an object 'schema' when type is 'json_schema'",
                         "text");
                 }
-                Json js{{"schema", *schema_it}};
-                if (const std::string* name = str_at(*fmt, "name")) js["name"] = *name;
-                if (fmt->contains("strict")) js["strict"] = (*fmt)["strict"];
+                Json json_schema{{"schema", *schema_it}};
+                if (const std::string* name = string_at(*format_it, "name")) {
+                    json_schema["name"] = *name;
+                }
+                if (format_it->contains("strict")) json_schema["strict"] = (*format_it)["strict"];
                 out["response_format"] =
-                    Json{{"type", "json_schema"}, {"json_schema", std::move(js)}};
+                    Json{{"type", "json_schema"}, {"json_schema", std::move(json_schema)}};
             } else if (*type == "json_object" || *type == "text") {
                 out["response_format"] = Json{{"type", *type}};
             } else {
@@ -637,12 +619,6 @@ Json responses_object_json(std::string_view id, int64_t created, std::string_vie
                              {"total_tokens", input_tokens + output_tokens}};
     }
     return resp;
-}
-
-std::unique_ptr<SseWriter> make_responses_sse_writer(SseSink& sink, std::string_view job_id,
-                                                     int64_t created, std::string_view model_id,
-                                                     int input_tokens) {
-    return std::make_unique<ResponsesSseWriter>(sink, job_id, created, model_id, input_tokens);
 }
 
 }  // namespace seppia::serve

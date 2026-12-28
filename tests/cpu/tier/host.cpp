@@ -46,7 +46,7 @@ void test_auto_host_budget_resolution() {
     constexpr std::size_t k_embed_pinned = 4 * k_gib;
     constexpr std::size_t k_stale_planned = 30 * k_gib;
 
-    const std::size_t resolved = resolve_auto_host_budget(AutoHostBudgetInput{
+    const std::size_t resolved = plan_auto_host_budget(AutoHostBudgetInput{
         .mem = linux_mem,
         .currently_pinned_bytes = k_embed_pinned,
         .pin_limit_bytes = k_pin_limit,
@@ -61,7 +61,7 @@ void test_auto_host_budget_resolution() {
     SEPPIA_TEST_CHECK(seppia::cuda::detail::fits_pin_quota(resolved, k_embed_pinned, k_pin_limit,
                                                            k_page_bytes));
 
-    const std::size_t zero_planned = resolve_auto_host_budget(AutoHostBudgetInput{
+    const std::size_t zero_planned = plan_auto_host_budget(AutoHostBudgetInput{
         .mem = linux_mem,
         .currently_pinned_bytes = k_embed_pinned,
         .pin_limit_bytes = k_pin_limit,
@@ -74,7 +74,7 @@ void test_auto_host_budget_resolution() {
     });
     SEPPIA_TEST_EQ(zero_planned, std::size_t{0});
 
-    const std::size_t exhausted = resolve_auto_host_budget(AutoHostBudgetInput{
+    const std::size_t exhausted = plan_auto_host_budget(AutoHostBudgetInput{
         .mem = linux_mem,
         .currently_pinned_bytes = k_pin_limit,
         .pin_limit_bytes = k_pin_limit,
@@ -117,13 +117,13 @@ void test_chunked_slab_lazy_alloc_and_3chunk_rw() {
     constexpr std::size_t k_chunk = 64 * k_kib;
     constexpr std::size_t k_budget = 256 * k_kib;
 
-    SEPPIA_TEST_EQ(choose_host_chunk_bytes(0, 4096), std::size_t{0});
-    SEPPIA_TEST_EQ(choose_host_chunk_bytes(std::size_t{32} << 20, 4096), std::size_t{32} << 20);
-    SEPPIA_TEST_EQ(choose_host_chunk_bytes(std::size_t{128} << 20, 4096), std::size_t{64} << 20);
-    SEPPIA_TEST_EQ(choose_host_chunk_bytes(std::size_t{64} << 30, 4096), std::size_t{64} << 20);
+    SEPPIA_TEST_EQ(pick_host_chunk_bytes(0, 4096), std::size_t{0});
+    SEPPIA_TEST_EQ(pick_host_chunk_bytes(std::size_t{32} << 20, 4096), std::size_t{32} << 20);
+    SEPPIA_TEST_EQ(pick_host_chunk_bytes(std::size_t{128} << 20, 4096), std::size_t{64} << 20);
+    SEPPIA_TEST_EQ(pick_host_chunk_bytes(std::size_t{64} << 30, 4096), std::size_t{64} << 20);
 
     std::atomic<int> alloc_calls{0};
-    ChunkedHostStore store(k_budget, k_chunk, make_cpu_chunk_allocator(&alloc_calls));
+    HostRam store(k_budget, k_chunk, make_cpu_chunk_allocator(&alloc_calls));
     SEPPIA_TEST_EQ(store.allocated_bytes(), std::size_t{0});
     SEPPIA_TEST_EQ(alloc_calls.load(std::memory_order_acquire), 0);
 
@@ -182,7 +182,7 @@ void test_chunked_slab_mid_chunk_oom_pinned_shrink_and_disk_spill() {
     {
         std::atomic<int> calls{0};
         seppia::perf::state().reset();
-        ChunkedHostStore store(1024 * k_kib, 256 * k_kib, make_cpu_chunk_allocator(&calls, 2));
+        HostRam store(1024 * k_kib, 256 * k_kib, make_cpu_chunk_allocator(&calls, 2));
         const auto a = make_pattern(100 * k_kib, 0xA1);
         const auto hole = make_pattern(100 * k_kib, 0xA2);
         const auto b = make_pattern(200 * k_kib, 0xA3);
@@ -211,7 +211,7 @@ void test_chunked_slab_mid_chunk_oom_pinned_shrink_and_disk_spill() {
 
     {
         std::atomic<int> calls{0};
-        ChunkedHostStore store(1024 * k_kib, 256 * k_kib, make_cpu_chunk_allocator(&calls));
+        HostRam store(1024 * k_kib, 256 * k_kib, make_cpu_chunk_allocator(&calls));
         const auto slot_a = make_pattern(300 * k_kib, 0xB1);
         const auto slot_b = make_pattern(200 * k_kib, 0xB2);
         const auto id_a = store.park_bytes(make_entry({1, 2}), slot_a);
@@ -234,7 +234,7 @@ void test_chunked_slab_mid_chunk_oom_pinned_shrink_and_disk_spill() {
         auto disk = disk::open(tmp.path(), 4 * 1024 * k_kib, Fingerprint{});
         std::atomic<int> calls{0};
         seppia::perf::state().reset();
-        ChunkedHostStore store(512 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&calls, 2),
+        HostRam store(512 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&calls, 2),
                                std::move(disk));
         const auto live = make_pattern(100 * k_kib, 0xC1);
         const auto id_live = store.park_bytes(make_entry({21, 22, 23}), live);
@@ -264,12 +264,12 @@ void test_chunked_slab_mid_chunk_oom_pinned_shrink_and_disk_spill() {
         seppia::test::TempDir tmp("seppia_chunked_zero_chunk");
         auto disk = disk::open(tmp.path(), 1024 * k_kib, Fingerprint{});
         std::atomic<int> calls{0};
-        ChunkedHostStore no_spill(256 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&calls, 0));
+        HostRam no_spill(256 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&calls, 0));
         const auto p = make_pattern(32 * k_kib, 0xD1);
         SEPPIA_TEST_CHECK(!no_spill.park_bytes(make_entry({1, 2}), p).has_value());
 
         std::atomic<int> calls2{0};
-        ChunkedHostStore with_spill(256 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&calls2, 0),
+        HostRam with_spill(256 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&calls2, 0),
                                     std::move(disk));
         const auto spilled_id = with_spill.park_bytes(make_entry({1, 2}), p);
         SEPPIA_TEST_CHECK(spilled_id.has_value());
@@ -294,7 +294,7 @@ void test_chunked_slab_mid_chunk_oom_pinned_shrink_and_disk_spill() {
         Entry e1 = make_entry({1, 2});
         const auto a1 = cs.ensure_backing_and_alloc_locked(lk, e1, 90 * k_kib);
         SEPPIA_TEST_CHECK(a1.has_value());
-        SlabPinGuard pin(cs.slab(), a1->id);
+        SlabPin pin(cs.slab(), a1->id);
         SEPPIA_TEST_CHECK(static_cast<bool>(pin));
         Entry e2 = make_entry({3, 4});
         const auto a2 = cs.ensure_backing_and_alloc_locked(lk, e2, 100 * k_kib);
@@ -305,7 +305,7 @@ void test_chunked_slab_mid_chunk_oom_pinned_shrink_and_disk_spill() {
 
     {
         std::atomic<int> calls{0};
-        ChunkedHostStore store(256 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&calls));
+        HostRam store(256 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&calls));
         int chunk_n = 0;
         const auto cancelled = store.park_chunked(
             make_entry({41, 42}), 150 * k_kib,
@@ -333,7 +333,7 @@ void test_chunked_slab_mid_chunk_oom_pinned_shrink_and_disk_spill() {
         seppia::test::TempDir tmp("seppia_chunked_3chunk_flush");
         auto disk = disk::open(tmp.path(), 4 * 1024 * k_kib, Fingerprint{});
         std::atomic<int> calls{0};
-        ChunkedHostStore store(256 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&calls),
+        HostRam store(256 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&calls),
                                std::move(disk));
         const auto payload = make_pattern(160 * k_kib, 0xE7);
         const auto id1 = store.park_bytes(make_entry({71, 72, 73}), payload);
@@ -369,22 +369,22 @@ void test_choose_host_stage_bg_park_and_vram_bounce() {
     constexpr std::size_t k_gib = std::size_t{1} << 30;
     constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
 
-    SEPPIA_TEST_EQ(choose_host_stage_bytes(0, 4 * k_gib), std::size_t{0});
-    SEPPIA_TEST_EQ(choose_host_stage_bytes(1 * k_gib, 0), std::size_t{0});
-    SEPPIA_TEST_EQ(choose_host_stage_bytes(1 * k_gib, 8 * k_mib), 4 * k_mib);
-    SEPPIA_TEST_EQ(choose_host_stage_bytes(1 * k_gib, 2 * k_mib), 2 * k_mib);
-    SEPPIA_TEST_EQ(choose_host_stage_bytes(1 * k_gib, 512 * k_mib), 16 * k_mib);
-    SEPPIA_TEST_EQ(choose_host_stage_bytes(1 * k_gib, 3 * k_gib), 64 * k_mib);
-    SEPPIA_TEST_EQ(choose_host_stage_bytes(1 * k_gib, 4 * k_gib), 128 * k_mib);
-    SEPPIA_TEST_EQ(choose_host_stage_bytes(1 * k_gib, 16 * k_gib), 256 * k_mib);
-    SEPPIA_TEST_EQ(choose_host_stage_bytes(1 * k_gib, k_max), 256 * k_mib);
-    SEPPIA_TEST_EQ(choose_host_stage_bytes(32 * k_mib, 16 * k_gib), 32 * k_mib);
+    SEPPIA_TEST_EQ(pick_host_stage_bytes(0, 4 * k_gib), std::size_t{0});
+    SEPPIA_TEST_EQ(pick_host_stage_bytes(1 * k_gib, 0), std::size_t{0});
+    SEPPIA_TEST_EQ(pick_host_stage_bytes(1 * k_gib, 8 * k_mib), 4 * k_mib);
+    SEPPIA_TEST_EQ(pick_host_stage_bytes(1 * k_gib, 2 * k_mib), 2 * k_mib);
+    SEPPIA_TEST_EQ(pick_host_stage_bytes(1 * k_gib, 512 * k_mib), 16 * k_mib);
+    SEPPIA_TEST_EQ(pick_host_stage_bytes(1 * k_gib, 3 * k_gib), 64 * k_mib);
+    SEPPIA_TEST_EQ(pick_host_stage_bytes(1 * k_gib, 4 * k_gib), 128 * k_mib);
+    SEPPIA_TEST_EQ(pick_host_stage_bytes(1 * k_gib, 16 * k_gib), 256 * k_mib);
+    SEPPIA_TEST_EQ(pick_host_stage_bytes(1 * k_gib, k_max), 256 * k_mib);
+    SEPPIA_TEST_EQ(pick_host_stage_bytes(32 * k_mib, 16 * k_gib), 32 * k_mib);
 
-    SEPPIA_TEST_EQ(choose_bg_park_budget_bytes(0), 256 * k_mib);
-    SEPPIA_TEST_EQ(choose_bg_park_budget_bytes(2 * k_gib), 256 * k_mib);
-    SEPPIA_TEST_EQ(choose_bg_park_budget_bytes(8 * k_gib), 512 * k_mib);
-    SEPPIA_TEST_EQ(choose_bg_park_budget_bytes(16 * k_gib), 1 * k_gib);
-    SEPPIA_TEST_EQ(choose_bg_park_budget_bytes(128 * k_gib), 1 * k_gib);
+    SEPPIA_TEST_EQ(pick_bg_park_budget_bytes(0), 256 * k_mib);
+    SEPPIA_TEST_EQ(pick_bg_park_budget_bytes(2 * k_gib), 256 * k_mib);
+    SEPPIA_TEST_EQ(pick_bg_park_budget_bytes(8 * k_gib), 512 * k_mib);
+    SEPPIA_TEST_EQ(pick_bg_park_budget_bytes(16 * k_gib), 1 * k_gib);
+    SEPPIA_TEST_EQ(pick_bg_park_budget_bytes(128 * k_gib), 1 * k_gib);
 
     SEPPIA_TEST_EQ(seppia::vram::choose_vram_park_bounce_bytes(0, 16 * k_gib), std::size_t{0});
     SEPPIA_TEST_EQ(seppia::vram::choose_vram_park_bounce_bytes(8 * k_mib, 16 * k_gib), 8 * k_mib);
@@ -400,7 +400,7 @@ void test_chunked_slab_8thread_tsan() {
     constexpr int k_threads = 8;
 
     std::atomic<int> calls{0};
-    ChunkedHostStore store(512 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&calls, 5));
+    HostRam store(512 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&calls, 5));
     std::barrier gate(k_threads);
     std::atomic<int> mismatches{0};
     std::vector<std::thread> workers;
@@ -739,7 +739,7 @@ int main() {
             ids.push_back(slot->id);
         }
         {
-            SlabPinGuard guard(pin_slab, ids[0]);
+            SlabPin guard(pin_slab, ids[0]);
             SEPPIA_TEST_CHECK(static_cast<bool>(guard));
             SEPPIA_TEST_EQ(pin_slab.pin_count(ids[0]), uint32_t{1});
             SEPPIA_TEST_CHECK(!pin_slab.free(ids[0]));
@@ -864,7 +864,7 @@ int main() {
 
         constexpr std::size_t k_kib = std::size_t{1} << 10;
         std::atomic<int> alloc_calls{0};
-        ChunkedHostStore store(64 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&alloc_calls),
+        HostRam store(64 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&alloc_calls),
                                std::make_unique<FaultSpillStore>(true));
         const auto pat_a = make_pattern(48 * k_kib, 0xA1);
         const auto pat_b = make_pattern(48 * k_kib, 0xB2);
@@ -891,7 +891,7 @@ int main() {
         SEPPIA_TEST_CHECK(!store.find_prefix(std::vector<int32_t>{31, 32, 33, 34}, 2).has_value());
 
         const auto disk_blob = make_pattern(32 * k_kib, 0x5C);
-        ChunkedHostStore promo_store(64 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&alloc_calls),
+        HostRam promo_store(64 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&alloc_calls),
                                      std::make_unique<FaultSpillStore>(false, disk_blob));
         const auto hit = promo_store.find_prefix(std::vector<int32_t>{50, 51, 52, 53}, 2);
         SEPPIA_TEST_CHECK(hit.has_value() && hit->resident == Location::disk);
@@ -906,7 +906,7 @@ int main() {
         SEPPIA_TEST_EQ(out, disk_blob);
         SEPPIA_TEST_EQ(promo_store.stats().host->slots_used, 1);
 
-        ChunkedHostStore direct_store(16 * k_kib, 16 * k_kib, make_cpu_chunk_allocator(&alloc_calls),
+        HostRam direct_store(16 * k_kib, 16 * k_kib, make_cpu_chunk_allocator(&alloc_calls),
                                       std::make_unique<FaultSpillStore>(false, disk_blob));
         const auto hit2 = direct_store.find_prefix(std::vector<int32_t>{50, 51, 52, 53}, 2);
         SEPPIA_TEST_CHECK(hit2.has_value() && hit2->resident == Location::disk);
@@ -937,7 +937,7 @@ int main() {
             };
         };
 
-        ChunkedHostStore store(/*budget_bytes=*/4096, /*chunk_bytes=*/1024, alloc_fn,
+        HostRam store(/*budget_bytes=*/4096, /*chunk_bytes=*/1024, alloc_fn,
                                std::move(disk), 256, std::chrono::milliseconds{0});
         const std::vector<std::byte> b1(1536, std::byte{0x11});
         const std::vector<std::byte> b2(1536, std::byte{0x22});
@@ -1010,7 +1010,7 @@ int main() {
                 .is_pinned = false,
             };
         };
-        ChunkedHostStore store(/*budget_bytes=*/4096, /*chunk_bytes=*/1024, unpinned_alloc,
+        HostRam store(/*budget_bytes=*/4096, /*chunk_bytes=*/1024, unpinned_alloc,
                                nullptr, 256, std::chrono::milliseconds{0});
         const std::vector<std::byte> payload(1536, std::byte{0x5A});
         int write_calls = 0;
@@ -1046,7 +1046,7 @@ int main() {
         seppia::test::TempDir tmp("seppia_c3_l2_oversize_l3_spill");
         auto disk = disk::open(tmp.path(), 4 * 1024 * k_kib, Fingerprint{});
         std::atomic<int> calls{0};
-        ChunkedHostStore store(/*budget_bytes=*/512 * k_kib, /*chunk_bytes=*/128 * k_kib,
+        HostRam store(/*budget_bytes=*/512 * k_kib, /*chunk_bytes=*/128 * k_kib,
                                make_cpu_chunk_allocator(&calls), std::move(disk));
         const auto small = make_pattern(128 * k_kib, 0x31);
         const auto id_small = store.park_bytes(make_entry({101, 102}), small);
@@ -1094,7 +1094,7 @@ int main() {
     {
         constexpr std::size_t k_kib = 1024;
         std::atomic<int> calls{0};
-        ChunkedHostStore store(/*budget_bytes=*/512 * k_kib, /*chunk_bytes=*/128 * k_kib,
+        HostRam store(/*budget_bytes=*/512 * k_kib, /*chunk_bytes=*/128 * k_kib,
                                make_cpu_chunk_allocator(&calls));
         const auto kept = make_pattern(128 * k_kib, 0x71);
         const auto id_kept = store.park_bytes(make_entry({401, 402}), kept);

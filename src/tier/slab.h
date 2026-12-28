@@ -79,7 +79,7 @@ class Slab {
         std::size_t aligned_bytes = 0;
         uint64_t last_used_tick = 0;
         uint32_t in_flight_pins = 0;
-        BlockState state = BlockState::Staging;
+        BlockState state = BlockState::staging;
         std::shared_ptr<const Meta> meta;
     };
 
@@ -96,25 +96,25 @@ class Slab {
     std::vector<Slot> slots_;
 };
 
-class SlabPinGuard {
+class SlabPin {
   public:
-    SlabPinGuard() noexcept = default;
-    SlabPinGuard(Slab& slab, uint64_t id) noexcept : slab_(&slab), id_(id) {
+    SlabPin() noexcept = default;
+    SlabPin(Slab& slab, uint64_t id) noexcept : slab_(&slab), id_(id) {
         if (!slab_->pin(id_)) {
             slab_ = nullptr;
             id_ = 0;
         }
     }
-    ~SlabPinGuard() noexcept { reset(); }
+    ~SlabPin() noexcept { reset(); }
 
-    SlabPinGuard(const SlabPinGuard&) = delete;
-    SlabPinGuard& operator=(const SlabPinGuard&) = delete;
-    SlabPinGuard(SlabPinGuard&& other) noexcept
+    SlabPin(const SlabPin&) = delete;
+    SlabPin& operator=(const SlabPin&) = delete;
+    SlabPin(SlabPin&& other) noexcept
         : slab_(other.slab_), id_(other.id_) {
         other.slab_ = nullptr;
         other.id_ = 0;
     }
-    SlabPinGuard& operator=(SlabPinGuard&& other) noexcept {
+    SlabPin& operator=(SlabPin&& other) noexcept {
         if (this != &other) {
             reset();
             slab_ = other.slab_;

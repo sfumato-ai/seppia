@@ -39,7 +39,7 @@ cuda::PinnedRing<std::byte> try_pin_stage_ring(
         os::host_pin_headroom_bytes(), os::has_host_pin_limit_override(), os::k_is_windows,
         os::is_wddm_host(), false, platform_pin_budget_bytes);
     const std::size_t floor_bytes = std::min(total_bytes, k_disk_stage_min_bytes);
-    std::size_t want = detail::choose_host_stage_bytes(total_bytes, avail_pin_bytes);
+    std::size_t want = detail::pick_host_stage_bytes(total_bytes, avail_pin_bytes);
     if (want == 0) want = floor_bytes;
     while (want >= floor_bytes) {
         if (want >= 2 * k_disk_stage_min_bytes && total_bytes > want / 2) {
@@ -177,7 +177,7 @@ class CudaDisk final : public Store {
         }
         if (auto pinned = cuda::try_pin(total_bytes)) {
             cuda::StreamDrain drain(stream);
-            copy_spans_d2h(pinned->data(), src, stream);
+            copy_spans<true>(pinned->data(), src, stream);
             cuda::sync_download(stream);
             drain.disarm();
             return inner_->park_bytes(std::move(entry),
@@ -190,7 +190,7 @@ class CudaDisk final : public Store {
         } else {
             perf::state().note("tier_disk_pageable_d2h", "disk KV park copies via pageable host buffer");
             cuda::StreamDrain drain(stream);
-            copy_spans_d2h(host.data(), src, stream);
+            copy_spans<true>(host.data(), src, stream);
             cuda::sync_download(stream);
             drain.disarm();
         }
@@ -218,7 +218,7 @@ class CudaDisk final : public Store {
             const std::span<std::byte> buf(pinned->data(), dst_bytes);
             if (!restore_bytes_toctou_safe(buf)) return false;
             cuda::StreamDrain drain(stream);
-            copy_spans_h2d(buf.data(), dst, stream);
+            copy_spans<false>(buf.data(), dst, stream);
             cuda::sync_setup(stream);
             drain.disarm();
             return true;
@@ -230,7 +230,7 @@ class CudaDisk final : public Store {
         } else {
             perf::state().note("tier_disk_pageable_h2d", "disk KV restore copies via pageable host buffer");
             cuda::StreamDrain drain(stream);
-            copy_spans_h2d(host.data(), dst, stream);
+            copy_spans<false>(host.data(), dst, stream);
             cuda::sync_setup(stream);
             drain.disarm();
         }
@@ -295,6 +295,24 @@ class CudaDisk final : public Store {
     std::optional<std::size_t> platform_pin_budget_bytes_;
 };
 
+detail::AutoHostBudgetInput live_host_budget_input(
+    std::size_t full_snapshot_bytes, std::optional<std::size_t> planned_budget_bytes,
+    std::optional<std::size_t> platform_pin_budget_bytes) {
+    return detail::AutoHostBudgetInput{
+        .mem = os::host_mem_info(),
+        .currently_pinned_bytes = cuda::PinnedHost::total_pinned_bytes(),
+        .pin_limit_bytes = os::host_pin_limit_bytes(),
+        .pin_headroom_bytes = os::host_pin_headroom_bytes(),
+        .page_bytes = os::page_size_bytes(),
+        .full_snapshot_bytes = full_snapshot_bytes,
+        .planned_budget_bytes = planned_budget_bytes,
+        .has_pin_limit_override = os::has_host_pin_limit_override(),
+        .is_windows = os::k_is_windows,
+        .is_wddm_host = os::is_wddm_host(),
+        .platform_pin_budget_bytes = platform_pin_budget_bytes,
+    };
+}
+
 }  // namespace
 
 std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerprint,
@@ -312,20 +330,8 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
 
     if (settings.host_mode == HostMode::fixed_bytes) {
         if (settings.host_budget_bytes == 0) return make_disk_tier();
-        const std::size_t page_bytes = os::page_size_bytes();
-        const std::size_t safe_cap = detail::resolve_auto_host_budget(detail::AutoHostBudgetInput{
-            .mem = os::host_mem_info(),
-            .currently_pinned_bytes = cuda::PinnedHost::total_pinned_bytes(),
-            .pin_limit_bytes = os::host_pin_limit_bytes(),
-            .pin_headroom_bytes = os::host_pin_headroom_bytes(),
-            .page_bytes = page_bytes,
-            .full_snapshot_bytes = full_snapshot_bytes,
-            .planned_budget_bytes = settings.host_budget_bytes,
-            .has_pin_limit_override = os::has_host_pin_limit_override(),
-            .is_windows = os::k_is_windows,
-            .is_wddm_host = os::is_wddm_host(),
-            .platform_pin_budget_bytes = settings.platform_pin_budget_bytes,
-        });
+        const std::size_t safe_cap = detail::plan_auto_host_budget(live_host_budget_input(
+            full_snapshot_bytes, settings.host_budget_bytes, settings.platform_pin_budget_bytes));
         if (safe_cap == 0) {
             throw std::runtime_error(
                 "tier::make: --kv-host-budget " +
@@ -345,21 +351,9 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
     }
     if (settings.host_mode != HostMode::auto_size) return make_disk_tier();
 
-    const std::size_t page_bytes = os::page_size_bytes();
-    const std::size_t initial_budget_bytes = detail::resolve_auto_host_budget(
-        detail::AutoHostBudgetInput{
-            .mem = os::host_mem_info(),
-            .currently_pinned_bytes = cuda::PinnedHost::total_pinned_bytes(),
-            .pin_limit_bytes = os::host_pin_limit_bytes(),
-            .pin_headroom_bytes = os::host_pin_headroom_bytes(),
-            .page_bytes = page_bytes,
-            .full_snapshot_bytes = full_snapshot_bytes,
-            .planned_budget_bytes = settings.planned_host_budget_bytes,
-            .has_pin_limit_override = os::has_host_pin_limit_override(),
-            .is_windows = os::k_is_windows,
-            .is_wddm_host = os::is_wddm_host(),
-            .platform_pin_budget_bytes = settings.platform_pin_budget_bytes,
-        });
+    const std::size_t initial_budget_bytes = detail::plan_auto_host_budget(live_host_budget_input(
+        full_snapshot_bytes, settings.planned_host_budget_bytes,
+        settings.platform_pin_budget_bytes));
     if (initial_budget_bytes == 0) {
         const char* msg = settings.planned_host_budget_bytes.has_value() &&
                                   *settings.planned_host_budget_bytes == 0

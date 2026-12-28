@@ -66,12 +66,12 @@ void test_card_exclusivity_and_lru_eviction() {
 
     {
         auto acq = router.acquire("model-a");
-        SEPPIA_TEST_CHECK(acq.status.ok() && acq.lease);
+        SEPPIA_TEST_CHECK(acq.status.ok() && acq.pin);
         SEPPIA_TEST_EQ(router.ready_count(), 1);
     }
     {
         auto acq = router.acquire("model-b");
-        SEPPIA_TEST_CHECK(acq.status.ok() && acq.lease);
+        SEPPIA_TEST_CHECK(acq.status.ok() && acq.pin);
         SEPPIA_TEST_EQ(router.ready_count(), 1);
         SEPPIA_TEST_CHECK(router.is_ready("model-b"));
         SEPPIA_TEST_CHECK(!router.is_ready("model-a"));
@@ -111,7 +111,7 @@ void test_anti_thrash_cancel_timeout_and_lease_lifetime() {
         [&](const serve::ModelSpec& spec) { return make_fake_loaded(spec, fmt); });
 
     auto held = router.acquire("m-a");
-    SEPPIA_TEST_CHECK(held.status.ok() && held.lease);
+    SEPPIA_TEST_CHECK(held.status.ok() && held.pin);
 
     std::atomic<uint8_t> cancel_flag{0};
     std::thread cancel_trigger([&] {
@@ -133,11 +133,11 @@ void test_anti_thrash_cancel_timeout_and_lease_lifetime() {
         {make_spec("m-a", {0}), make_spec("m-b", {0})}, slow_opts,
         [&](const serve::ModelSpec& spec) { return make_fake_loaded(spec, fmt); });
     auto slow_held = slow_router.acquire("m-a");
-    SEPPIA_TEST_CHECK(slow_held.status.ok() && slow_held.lease);
+    SEPPIA_TEST_CHECK(slow_held.status.ok() && slow_held.pin);
 
     std::atomic<bool> swap_started{false};
     std::atomic<bool> swap_done{false};
-    serve::RouterResult swap_res{};
+    serve::RouterStatus swap_res{};
     std::thread swapper([&] {
         swap_started.store(true, std::memory_order_release);
         swap_res = slow_router.load("m-b");
@@ -146,8 +146,8 @@ void test_anti_thrash_cancel_timeout_and_lease_lifetime() {
     while (!swap_started.load(std::memory_order_acquire)) std::this_thread::yield();
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
     SEPPIA_TEST_CHECK(!swap_done.load(std::memory_order_acquire));
-    SEPPIA_TEST_EQ(slow_held.lease->model_id, std::string("m-a"));
-    slow_held.lease.release();
+    SEPPIA_TEST_EQ(slow_held.pin->model_id, std::string("m-a"));
+    slow_held.pin.release();
     swapper.join();
     SEPPIA_TEST_CHECK(swap_res.ok());
     SEPPIA_TEST_CHECK(swap_done.load(std::memory_order_acquire));
@@ -171,7 +171,7 @@ void test_factory_throw_rollback() {
     SEPPIA_TEST_EQ(fail_res.error, serve::RouterError::load_failed);
     const auto snap1 = router.find("flaky");
     SEPPIA_TEST_CHECK(snap1.has_value());
-    SEPPIA_TEST_EQ(snap1->state, serve::ModelState::unloaded);
+    SEPPIA_TEST_EQ(snap1->phase, serve::ModelPhase::unloaded);
 
     should_throw.store(false, std::memory_order_release);
     const auto ok_res = router.load("flaky");
@@ -212,13 +212,13 @@ void test_ram_park_and_watchdog() {
     if (os::supports_vmm_ram_parking()) {
         const auto sa = router.find("p-a");
         SEPPIA_TEST_CHECK(sa.has_value());
-        SEPPIA_TEST_EQ(sa->state, serve::ModelState::parked);
+        SEPPIA_TEST_EQ(sa->phase, serve::ModelPhase::parked);
         SEPPIA_TEST_CHECK(router.parked_bytes() > 0);
 
         SEPPIA_TEST_CHECK(router.wake("p-a").ok());
         SEPPIA_TEST_CHECK(router.is_ready("p-a"));
         const auto sb = router.find("p-b");
-        SEPPIA_TEST_CHECK(sb.has_value() && sb->state == serve::ModelState::parked);
+        SEPPIA_TEST_CHECK(sb.has_value() && sb->phase == serve::ModelPhase::parked);
 
         fake_avail_bytes.store(std::size_t{2} << 30, std::memory_order_release);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -227,7 +227,7 @@ void test_ram_park_and_watchdog() {
         }
         SEPPIA_TEST_EQ(router.parked_bytes(), std::size_t{0});
         const auto sb2 = router.find("p-b");
-        SEPPIA_TEST_CHECK(sb2.has_value() && sb2->state == serve::ModelState::unloaded);
+        SEPPIA_TEST_CHECK(sb2.has_value() && sb2->phase == serve::ModelPhase::unloaded);
     }
 }
 
@@ -267,8 +267,8 @@ void test_concurrent_16_thread_tsan_hammer() {
             for (int iter = 0; iter < 6; ++iter) {
                 const char* id = k_ids[(t + iter) % 3];
                 auto acq = router.acquire(id);
-                if (acq.status.ok() && acq.lease) {
-                    SEPPIA_TEST_EQ(acq.lease->model_id, std::string(id));
+                if (acq.status.ok() && acq.pin) {
+                    SEPPIA_TEST_EQ(acq.pin->model_id, std::string(id));
                     ok_leases.fetch_add(1, std::memory_order_relaxed);
                 }
                 (void)router.list();
@@ -358,7 +358,7 @@ void test_router_concurrent_sleep_lora_reload_and_error_epoch() {
         SEPPIA_TEST_CHECK(router.sleep("b8-m0").ok());
         const auto parked_snap = router.find("b8-m0");
         SEPPIA_TEST_CHECK(parked_snap.has_value() &&
-                          parked_snap->state == serve::ModelState::parked);
+                          parked_snap->phase == serve::ModelPhase::parked);
         SEPPIA_TEST_CHECK(router.parked_bytes() > 0);
 
         std::vector<LoraAdapterSpec> new_loras = {
@@ -367,7 +367,7 @@ void test_router_concurrent_sleep_lora_reload_and_error_epoch() {
         SEPPIA_TEST_CHECK(rel.ok());
         SEPPIA_TEST_EQ(router.parked_bytes(), std::size_t{0});
         const auto acq = router.acquire("b8-m0");
-        SEPPIA_TEST_CHECK(acq.status.ok() && acq.lease);
+        SEPPIA_TEST_CHECK(acq.status.ok() && acq.pin);
         SEPPIA_TEST_EQ(factory_opens.load(std::memory_order_acquire), 2);
         {
             std::lock_guard<std::mutex> lk(spec_mu);
@@ -397,7 +397,7 @@ void test_router_concurrent_sleep_lora_reload_and_error_epoch() {
         SEPPIA_TEST_CHECK(fail_res.error == serve::RouterError::load_failed);
 
         auto hold_a = router.acquire("rec-a");
-        SEPPIA_TEST_CHECK(hold_a.status.ok() && hold_a.lease);
+        SEPPIA_TEST_CHECK(hold_a.status.ok() && hold_a.pin);
         fail_b.store(false, std::memory_order_release);
 
         std::atomic<bool> retry_ok{false};
@@ -405,14 +405,14 @@ void test_router_concurrent_sleep_lora_reload_and_error_epoch() {
         std::thread waiter([&] {
             waiter_started.arrive_and_wait();
             auto r = router.acquire("rec-b");
-            retry_ok.store(r.status.ok() && static_cast<bool>(r.lease), std::memory_order_release);
+            retry_ok.store(r.status.ok() && static_cast<bool>(r.pin), std::memory_order_release);
         });
         waiter_started.arrive_and_wait();
         std::atomic<uint8_t> already_cancelled{1};
         while (router.acquire("rec-a", CancelToken{&already_cancelled}).status.ok()) {
             std::this_thread::yield();
         }
-        hold_a.lease.release();
+        hold_a.pin.release();
         waiter.join();
         SEPPIA_TEST_CHECK(retry_ok.load(std::memory_order_acquire));
         router.close();
@@ -561,12 +561,12 @@ void test_wave_r4_reload_sleep_close_races_park_budget_and_max_batch_clamp() {
             });
         SEPPIA_TEST_CHECK(router.load("rl-close").ok());
 
-        serve::RouterResult reload_st{};
+        serve::RouterStatus reload_st{};
         std::thread reloader([&] { reload_st = router.reload_with_loras("rl-close", {}); });
         SEPPIA_TEST_CHECK(in_reload_f.wait_for(std::chrono::seconds(5)) ==
                           std::future_status::ready);
 
-        router.begin_drain();
+        router.start_drain();
         std::thread closer([&] { router.close(); });
         release_reload_p.set_value();
         reloader.join();
@@ -614,7 +614,7 @@ void test_wave_r4_reload_sleep_close_races_park_budget_and_max_batch_clamp() {
                 return {std::move(eng), fmt};
             });
         SEPPIA_TEST_CHECK(router.load("sleep-close").ok());
-        serve::RouterResult sleep_st{};
+        serve::RouterStatus sleep_st{};
         std::thread sleeper([&] { sleep_st = router.sleep("sleep-close"); });
         SEPPIA_TEST_CHECK(in_sleep_f.wait_for(std::chrono::seconds(5)) ==
                           std::future_status::ready);
@@ -783,7 +783,7 @@ void test_f4d_router_c02_c05_invariants() {
         SEPPIA_TEST_CHECK(in_stats_f.wait_for(std::chrono::seconds(5)) ==
                           std::future_status::ready);
 
-        serve::RouterResult reload_res{};
+        serve::RouterStatus reload_res{};
         std::thread reloader([&] {
             reload_res = router.reload_with_loras(
                 "lease-m", {LoraAdapterSpec{"a1", "a1.safetensors", 1.0f, LoraMode::folded}});
@@ -821,7 +821,7 @@ void test_f4d_router_c02_c05_invariants() {
             });
         SEPPIA_TEST_CHECK(router->load("close-uaf").ok());
 
-        serve::RouterResult reload_res{};
+        serve::RouterStatus reload_res{};
         std::thread reloader([&] {
             reload_res = router->reload_with_loras(
                 "close-uaf", {LoraAdapterSpec{"l1", "l1.safetensors", 1.0f, LoraMode::folded}});
@@ -853,7 +853,7 @@ void test_f4d_router_c02_c05_invariants() {
     }
 
     // C02-06: Per-device PendingSwapGuard does NOT freeze disjoint card 0 when card 1 swaps,
-    // and concurrent acquire() waiter classifies begin_drain() as server_draining (not load_failed).
+    // and concurrent acquire() waiter classifies start_drain() as server_draining (not load_failed).
     {
         std::atomic<int> live{0};
         std::atomic<int> max_live{0};
@@ -879,19 +879,19 @@ void test_f4d_router_c02_c05_invariants() {
         SEPPIA_TEST_CHECK(router.load("c0-a").ok());
         SEPPIA_TEST_CHECK(router.load("c1-a").ok());
 
-        serve::AcquireResult c1b_res{};
+        serve::ModelAcquire c1b_res{};
         std::thread swapper([&] { c1b_res = router.acquire("c1-b"); });
         SEPPIA_TEST_CHECK(card1_loading_f.wait_for(std::chrono::seconds(5)) ==
                           std::future_status::ready);
 
         // Card 0 MUST remain immediately acquirable while card 1 swaps c1-a -> c1-b!
         auto c0_fast = router.try_acquire_ready("c0-a");
-        SEPPIA_TEST_CHECK(c0_fast.status.ok() && c0_fast.lease);
-        c0_fast.lease.release();
+        SEPPIA_TEST_CHECK(c0_fast.status.ok() && c0_fast.pin);
+        c0_fast.pin.release();
 
-        serve::AcquireResult waiter_res{};
+        serve::ModelAcquire waiter_res{};
         std::thread waiter([&] { waiter_res = router.acquire("c1-b"); });
-        router.begin_drain();
+        router.start_drain();
         release_card1_p.set_value();
         swapper.join();
         waiter.join();
@@ -944,8 +944,8 @@ void test_f4d_router_c02_c05_invariants() {
             });
         SEPPIA_TEST_CHECK(router.load("pk-0").ok());
         SEPPIA_TEST_CHECK(router.load("pk-1").ok());
-        serve::RouterResult r0{};
-        serve::RouterResult r1{};
+        serve::RouterStatus r0{};
+        serve::RouterStatus r1{};
         std::thread t0([&] {
             sleep_gate.arrive_and_wait();
             r0 = router.sleep("pk-0");
@@ -996,20 +996,20 @@ void test_f4d_router_c02_c05_invariants() {
                           std::future_status::ready);
 
         std::atomic<uint8_t> cancel_1{0};
-        serve::AcquireResult res_1{};
+        serve::ModelAcquire res_1{};
         std::thread t1([&] { res_1 = router.acquire("np-b", CancelToken{&cancel_1}); });
 
         const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (std::chrono::steady_clock::now() < dl) {
             const auto snap = router.find("np-b");
-            if (snap.has_value() && snap->state == serve::ModelState::loading) break;
+            if (snap.has_value() && snap->phase == serve::ModelPhase::loading) break;
             std::this_thread::yield();
         }
         const auto snap_loading = router.find("np-b");
         SEPPIA_TEST_CHECK(snap_loading.has_value() &&
-                          snap_loading->state == serve::ModelState::loading);
+                          snap_loading->phase == serve::ModelPhase::loading);
 
-        serve::AcquireResult res_2{};
+        serve::ModelAcquire res_2{};
         std::thread t2([&] { res_2 = router.acquire("np-b"); });
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
 
@@ -1021,8 +1021,8 @@ void test_f4d_router_c02_c05_invariants() {
         release_read_p.set_value();
         reader.join();
         t2.join();
-        SEPPIA_TEST_CHECK(res_2.status.ok() && res_2.lease);
-        res_2.lease.release();
+        SEPPIA_TEST_CHECK(res_2.status.ok() && res_2.pin);
+        res_2.pin.release();
         router.close();
     }
 
@@ -1045,7 +1045,7 @@ void test_f4d_router_c02_c05_invariants() {
         const auto sr = router.sleep("no-park");
         SEPPIA_TEST_EQ(sr.error, serve::RouterError::unsupported);
         const auto snap = router.find("no-park");
-        SEPPIA_TEST_CHECK(snap.has_value() && snap->state == serve::ModelState::ready);
+        SEPPIA_TEST_CHECK(snap.has_value() && snap->phase == serve::ModelPhase::ready);
         router.close();
     }
 }

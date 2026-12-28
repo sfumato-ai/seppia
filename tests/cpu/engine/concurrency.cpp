@@ -1957,9 +1957,9 @@ void test_stats_history_metrics_and_router_concurrent_stress() {
                     const int role = t % 4;
                     if (role == 0) {
                         auto acq = router.acquire("conc-router-m1");
-                        if (acq.status.ok() && acq.lease) {
-                            (void)acq.lease->engine->live_stats();
-                            acq.lease.release();
+                        if (acq.status.ok() && acq.pin) {
+                            (void)acq.pin->engine->live_stats();
+                            acq.pin.release();
                         }
                     } else if (role == 1) {
                         if ((i & 3) == 0) {
@@ -2013,7 +2013,7 @@ void test_stats_history_metrics_and_router_concurrent_stress() {
                         }
                         (void)router.find("conc-router-m1");
                         (void)router.in_flight_requests();
-                        const std::string prom = metrics.render_prometheus(&router);
+                        const std::string prom = metrics.format_prometheus(&router);
                         if (prom.find("seppia_") == std::string::npos) {
                             failures.fetch_add(1, std::memory_order_relaxed);
                         }

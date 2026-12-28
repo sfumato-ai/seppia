@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/string_map.h"
 #include "seppia/engine.h"
 #include "serve/protocol.h"
 #include "serve/router.h"
@@ -13,7 +14,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 
 namespace seppia::serve {
 
@@ -52,7 +52,7 @@ struct Histogram {
     std::atomic<uint64_t> sum_us_{0};
 };
 
-struct RuntimeLimitMetrics {
+struct RuntimeLimits {
     int max_queue = 64;
     int max_batch = 1;
     int max_connections = 1024;
@@ -85,13 +85,13 @@ class Metrics {
     }
     bool is_draining() const noexcept { return draining_.load(std::memory_order_acquire); }
 
-    void set_runtime_limits(const RuntimeLimitMetrics& limits) noexcept;
+    void set_runtime_limits(const RuntimeLimits& limits) noexcept;
     void set_running(std::string_view model_id, int running);
     void set_waiting(std::string_view model_id, int waiting);
     int running_peak(std::string_view model_id) const;
     int waiting_peak(std::string_view model_id) const;
 
-    void record_rejection(int http_code, RejectReason reason) noexcept;
+    void record_rejection(RejectReason reason) noexcept;
     void record_request(std::string_view model_id, ApiProtocol protocol, FinishReason finish);
     void record_cancellation(std::string_view model_id, CancelReason reason);
     void record_tokens(std::string_view model_id, int prompt_tokens, int reused_tokens,
@@ -101,7 +101,7 @@ class Metrics {
                      double accept_rate);
     void record_preemptions(std::string_view model_id, uint64_t delta);
 
-    std::string render_prometheus(const ModelRouter* router = nullptr,
+    std::string format_prometheus(const ModelRouter* router = nullptr,
                                   std::span<const int> gpu_devices = {}) const;
 
     static std::string escape_label(std::string_view raw);
@@ -146,7 +146,7 @@ class Metrics {
     std::array<std::atomic<uint64_t>, static_cast<std::size_t>(RejectReason::count)> rejections_{};
 
     mutable std::mutex models_mu_;
-    std::unordered_map<std::string, std::unique_ptr<ModelCounters>> model_counters_;
+    StringMap<std::unique_ptr<ModelCounters>> model_counters_;
     mutable ModelCounters fallback_counters_;
 };
 

@@ -38,13 +38,13 @@ std::string_view match_locale(std::string_view raw) noexcept;
 const HudLabels& hud_labels(std::string_view locale) noexcept;
 std::string_view locale_json_pack(std::string_view locale) noexcept;
 
-std::string_view resolve_locale(std::string_view query_lang, std::string_view cookie_header,
-                                std::string_view accept_language,
-                                std::string_view default_lang = "en") noexcept;
+std::string_view pick_locale(std::string_view query_lang, std::string_view cookie_header,
+                             std::string_view accept_language,
+                             std::string_view default_lang = "en") noexcept;
 
-std::string_view extract_query_param(std::string_view query, std::string_view key) noexcept;
+std::string_view parse_query_param(std::string_view query, std::string_view key) noexcept;
 
-std::string render_localized_html(std::string_view html_template, std::string_view locale,
+std::string format_localized_html(std::string_view html_template, std::string_view locale,
                                   bool read_only = false);
 
 }  // namespace seppia::serve

@@ -294,7 +294,7 @@ class KvPool {
     };
 
     struct CheckpointSlot {
-        tier::BlockState state = tier::BlockState::Empty;
+        tier::BlockState state = tier::BlockState::empty;
         uint64_t epoch = 0;
         uint64_t tenant_ns = 0;
         uint64_t last_used_tick = 0;
@@ -306,9 +306,9 @@ class KvPool {
         std::vector<tier::ImageDigest> images;
 
         bool is_live() const noexcept {
-            return state == tier::BlockState::Staging || state == tier::BlockState::ResidentL1;
+            return state == tier::BlockState::staging || state == tier::BlockState::resident_l1;
         }
-        bool is_restorable() const noexcept { return state == tier::BlockState::ResidentL1; }
+        bool is_restorable() const noexcept { return state == tier::BlockState::resident_l1; }
     };
 
     struct RadixNode {

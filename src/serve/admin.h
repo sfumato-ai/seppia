@@ -20,10 +20,8 @@
 
 namespace seppia::serve {
 
-class ChatDispatcher;
-struct DrainState;
-
-inline constexpr std::size_t k_admin_max_body_bytes = k_admin_route_max_body_bytes;
+class Chat;
+class ServerGate;
 
 enum class ServerPhase : uint8_t {
     loading,
@@ -42,38 +40,30 @@ constexpr std::string_view name_of(ServerPhase phase) noexcept {
     return "unknown";
 }
 
-struct RuntimeLimits {
-    int max_queue = 64;
-    int max_batch = 1;
-    int max_connections = 1024;
-    int rpm_limit = 0;
-    int tpm_limit = 0;
-};
-
-enum class AdmitStatus : uint8_t {
+enum class LimitStatus : uint8_t {
     ok = 0,
     rate_limited,
     exceeds_tpm_limit,
 };
 
-struct AdmitResult {
-    AdmitStatus status = AdmitStatus::ok;
-    bool allowed = true;
-    int retry_after_s = 0;
-};
-
-class RateLimiter {
+class RateLimit {
   public:
     using ClockFn = std::function<int64_t()>;
 
-    explicit RateLimiter(int rpm_limit = 0, int tpm_limit = 0, ClockFn clock_fn = {});
+    struct Check {
+        LimitStatus status = LimitStatus::ok;
+        bool allowed = true;
+        int retry_after_s = 0;
+    };
+
+    explicit RateLimit(int rpm_limit = 0, int tpm_limit = 0, ClockFn clock_fn = {});
 
     void set_limits(int rpm_limit, int tpm_limit) noexcept;
     void set_clock(ClockFn clock_fn);
 
-    AdmitResult try_admit_rpm();
-    AdmitResult try_admit_tpm(int prompt_tokens);
-    AdmitResult try_admit(int prompt_tokens);
+    Check try_admit_rpm();
+    Check try_admit_tpm(int prompt_tokens);
+    Check try_admit(int prompt_tokens);
     void charge_completion(int completion_tokens) noexcept;
 
     int rpm_limit() const noexcept;
@@ -93,61 +83,63 @@ class RateLimiter {
     bool initialized_ = false;
 };
 
-bool resolve_lora_path(const std::filesystem::path& canonical_lora_dir, std::string_view req_path,
-                       std::filesystem::path& resolved_out, int& http_status_out,
-                       std::string& err_out);
+bool resolve_lora_path(const std::filesystem::path& canonical_lora_dir,
+                       std::string_view request_path, std::filesystem::path& resolved_out,
+                       int& http_status_out, std::string& error_out);
 
-class DrainPin {
+class RequestPin {
   public:
-    DrainPin() noexcept = default;
-    explicit DrainPin(DrainState* state) noexcept : state_(state) {}
-    ~DrainPin() noexcept { release(); }
+    RequestPin() noexcept = default;
+    explicit RequestPin(ServerGate* gate) noexcept : gate_(gate) {}
+    ~RequestPin() noexcept { release(); }
 
-    DrainPin(const DrainPin&) = delete;
-    DrainPin& operator=(const DrainPin&) = delete;
-    DrainPin(DrainPin&& other) noexcept : state_(std::exchange(other.state_, nullptr)) {}
-    DrainPin& operator=(DrainPin&& other) noexcept {
+    RequestPin(const RequestPin&) = delete;
+    RequestPin& operator=(const RequestPin&) = delete;
+    RequestPin(RequestPin&& other) noexcept : gate_(std::exchange(other.gate_, nullptr)) {}
+    RequestPin& operator=(RequestPin&& other) noexcept {
         if (this != &other) {
             release();
-            state_ = std::exchange(other.state_, nullptr);
+            gate_ = std::exchange(other.gate_, nullptr);
         }
         return *this;
     }
 
-    explicit operator bool() const noexcept { return state_ != nullptr; }
+    explicit operator bool() const noexcept { return gate_ != nullptr; }
     void release() noexcept;
 
   private:
-    DrainState* state_ = nullptr;
+    ServerGate* gate_ = nullptr;
 };
 
-struct DrainState {
-    std::atomic<ServerPhase> phase{ServerPhase::ready};
-    std::atomic<int> in_flight{0};
-    mutable std::mutex mu;
-    std::condition_variable cv;
-    uint64_t epoch = 0;
-    bool shutting_down = false;
-    bool shutdown_cancelling = false;
+class ServerGate {
+  public:
+    explicit ServerGate(ServerPhase initial = ServerPhase::ready) noexcept : phase_(initial) {}
+    ServerGate(const ServerGate&) = delete;
+    ServerGate& operator=(const ServerGate&) = delete;
 
-    explicit DrainState(ServerPhase initial = ServerPhase::ready) noexcept : phase(initial) {}
-    DrainState(const DrainState&) = delete;
-    DrainState& operator=(const DrainState&) = delete;
+    ServerPhase phase() const noexcept { return phase_.load(std::memory_order_acquire); }
+    int in_flight() const noexcept { return in_flight_.load(std::memory_order_acquire); }
 
-    ServerPhase current_phase() const noexcept { return phase.load(std::memory_order_acquire); }
-    int in_flight_count() const noexcept { return in_flight.load(std::memory_order_acquire); }
-
-    DrainPin try_admit(ServerPhase* observed_phase = nullptr) noexcept;
+    RequestPin try_admit(ServerPhase* observed_phase = nullptr) noexcept;
     void release_in_flight() noexcept;
     void set_ready(bool ready) noexcept;
-    uint64_t enter_drain(Metrics* metrics = nullptr) noexcept;
+    uint64_t start_drain(Metrics* metrics = nullptr) noexcept;
     bool resume(Metrics* metrics = nullptr) noexcept;
-    void begin_shutdown(Metrics* metrics = nullptr) noexcept;
-    void mark_shutdown_cancelling() noexcept;
-    void mark_stopped() noexcept;
+    void start_stop(Metrics* metrics = nullptr) noexcept;
+    void set_cancelling() noexcept;
+    void set_stopped() noexcept;
     void notify_waiters() noexcept;
     bool wait_drain(uint64_t expected_epoch, double timeout_s, CancelToken cancel = {}) noexcept;
     void wait_stopped() noexcept;
+
+  private:
+    std::atomic<ServerPhase> phase_{ServerPhase::ready};
+    std::atomic<int> in_flight_{0};
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    uint64_t epoch_ = 0;
+    bool stopping_ = false;
+    bool cancelling_ = false;
 };
 
 struct AdminConfig {
@@ -158,63 +150,62 @@ struct AdminConfig {
 
 class Admin {
   public:
-    Admin(DrainState& drain, ModelRouter& router, ChatDispatcher* chat = nullptr,
-          Caches* caches = nullptr, AsyncServer* public_server = nullptr,
-          Metrics* metrics = nullptr, RateLimiter* rate_limiter = nullptr,
-          AdminConfig config = {});
+    Admin(ServerGate& gate, ModelRouter& router, Chat* chat = nullptr, Caches* caches = nullptr,
+          AsyncServer* public_server = nullptr, Metrics* metrics = nullptr,
+          RateLimit* rate_limit = nullptr, AdminConfig config = {});
 
     Admin(const Admin&) = delete;
     Admin& operator=(const Admin&) = delete;
 
-    HttpResponse handle(const HttpRequest& req,
-                        std::vector<std::pair<std::string, std::string>> hdrs,
-                        CancelToken cancel = {});
+    HttpResponse on_request(const HttpRequest& request,
+                            std::vector<std::pair<std::string, std::string>> headers,
+                            CancelToken cancel = {});
 
     RuntimeLimits limits() const;
 
   private:
-    HttpResponse handle_drain(const HttpRequest& req,
-                              std::vector<std::pair<std::string, std::string>> hdrs,
+    HttpResponse on_drain(const HttpRequest& request,
+                          std::vector<std::pair<std::string, std::string>> headers,
+                          CancelToken cancel);
+    HttpResponse on_resume(std::vector<std::pair<std::string, std::string>> headers);
+    HttpResponse on_cache_flush(const HttpRequest& request,
+                                std::vector<std::pair<std::string, std::string>> headers,
+                                CancelToken cancel);
+    HttpResponse on_cache_park(const HttpRequest& request,
+                               std::vector<std::pair<std::string, std::string>> headers,
+                               CancelToken cancel);
+    HttpResponse on_model_op(RouteId route_id, const HttpRequest& request,
+                             std::vector<std::pair<std::string, std::string>> headers,
+                             CancelToken cancel);
+    HttpResponse on_lora_load(const HttpRequest& request,
+                              std::vector<std::pair<std::string, std::string>> headers,
                               CancelToken cancel);
-    HttpResponse handle_resume(std::vector<std::pair<std::string, std::string>> hdrs);
-    HttpResponse handle_cache_flush(const HttpRequest& req,
-                                    std::vector<std::pair<std::string, std::string>> hdrs,
-                                    CancelToken cancel);
-    HttpResponse handle_cache_park(const HttpRequest& req,
-                                   std::vector<std::pair<std::string, std::string>> hdrs,
-                                   CancelToken cancel);
-    HttpResponse handle_model_op(RouteId route_id, const HttpRequest& req,
-                                 std::vector<std::pair<std::string, std::string>> hdrs,
-                                 CancelToken cancel);
-    HttpResponse handle_lora_load(const HttpRequest& req,
-                                  std::vector<std::pair<std::string, std::string>> hdrs,
-                                  CancelToken cancel);
-    HttpResponse handle_lora_unload(const HttpRequest& req,
-                                    std::vector<std::pair<std::string, std::string>> hdrs,
-                                    CancelToken cancel);
-    HttpResponse handle_requests_list(std::vector<std::pair<std::string, std::string>> hdrs);
-    HttpResponse handle_request_cancel(std::string_view id,
-                                       std::vector<std::pair<std::string, std::string>> hdrs);
-    HttpResponse handle_get_limits(std::vector<std::pair<std::string, std::string>> hdrs);
-    HttpResponse handle_patch_limits(const HttpRequest& req,
-                                     std::vector<std::pair<std::string, std::string>> hdrs);
+    HttpResponse on_lora_unload(const HttpRequest& request,
+                                std::vector<std::pair<std::string, std::string>> headers,
+                                CancelToken cancel);
+    HttpResponse on_requests_list(std::vector<std::pair<std::string, std::string>> headers);
+    HttpResponse on_request_cancel(std::string_view id,
+                                   std::vector<std::pair<std::string, std::string>> headers);
+    HttpResponse on_get_limits(std::vector<std::pair<std::string, std::string>> headers);
+    HttpResponse on_patch_limits(const HttpRequest& request,
+                                 std::vector<std::pair<std::string, std::string>> headers);
 
-    HttpResponse fail(int status, std::string_view msg,
-                      std::vector<std::pair<std::string, std::string>> hdrs,
+    HttpResponse fail(int status, std::string_view message,
+                      std::vector<std::pair<std::string, std::string>> headers,
                       RejectReason reason = RejectReason::bad_request,
                       const std::optional<std::string>& param = std::nullopt);
-    HttpResponse fail_router(const RouterResult& r, std::string_view fallback_msg,
-                             std::vector<std::pair<std::string, std::string>> hdrs,
+    HttpResponse fail_router(const RouterStatus& status, std::string_view fallback_message,
+                             std::vector<std::pair<std::string, std::string>> headers,
                              int code_override = 0,
                              std::optional<RejectReason> reason_override = std::nullopt);
 
-    DrainState& drain_;
+    ServerGate& gate_;
     ModelRouter& router_;
-    ChatDispatcher* chat_ = nullptr;
+    Chat* chat_ = nullptr;
     Caches* caches_ = nullptr;
     AsyncServer* public_server_ = nullptr;
     Metrics* metrics_ = nullptr;
-    RateLimiter* rate_limiter_ = nullptr;
+    RateLimit* rate_limit_ = nullptr;
     AdminConfig config_;
     mutable std::mutex limits_mu_;
     RuntimeLimits limits_{};

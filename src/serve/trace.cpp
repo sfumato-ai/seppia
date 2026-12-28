@@ -52,47 +52,47 @@ std::string to_hex(std::span<const uint8_t> bytes) {
 
 }  // namespace
 
-TraceContext parse_or_create_traceparent(std::string_view header) {
-    TraceContext ctx{};
-    const std::string_view h = parse::trim_ascii(header);
+Trace parse_traceparent(std::string_view header) {
+    Trace trace{};
+    const std::string_view trimmed = parse::trim_ascii(header);
     bool ok = false;
-    if (h.size() >= 55 && h[2] == '-' && h[35] == '-' && h[52] == '-') {
+    if (trimmed.size() >= 55 && trimmed[2] == '-' && trimmed[35] == '-' && trimmed[52] == '-') {
         uint8_t version = 0;
         uint8_t flags = 0;
-        const bool len_ok = (h.size() == 55) || (h.size() > 55 && h[55] == '-');
-        if (len_ok && parse_hex_bytes(h.substr(0, 2), std::span<uint8_t>(&version, 1)) &&
-            version != 0xFFu && (version != 0x00u || h.size() == 55) &&
-            parse_hex_bytes(h.substr(3, 32), ctx.trace_id) &&
-            parse_hex_bytes(h.substr(36, 16), ctx.parent_span_id) &&
-            parse_hex_bytes(h.substr(53, 2), std::span<uint8_t>(&flags, 1)) &&
-            !all_zero(ctx.trace_id) && !all_zero(ctx.parent_span_id)) {
-            ctx.trace_flags = flags;
-            ctx.from_header = true;
+        const bool len_ok = (trimmed.size() == 55) || (trimmed.size() > 55 && trimmed[55] == '-');
+        if (len_ok && parse_hex_bytes(trimmed.substr(0, 2), std::span<uint8_t>(&version, 1)) &&
+            version != 0xFFu && (version != 0x00u || trimmed.size() == 55) &&
+            parse_hex_bytes(trimmed.substr(3, 32), trace.trace_id) &&
+            parse_hex_bytes(trimmed.substr(36, 16), trace.parent_span_id) &&
+            parse_hex_bytes(trimmed.substr(53, 2), std::span<uint8_t>(&flags, 1)) &&
+            !all_zero(trace.trace_id) && !all_zero(trace.parent_span_id)) {
+            trace.trace_flags = flags;
+            trace.from_header = true;
             ok = true;
         }
     }
     if (!ok) {
-        ctx = TraceContext{};
-        fill_nonzero_random(ctx.trace_id);
-        ctx.trace_flags = 0x01;
-        ctx.from_header = false;
+        trace = Trace{};
+        fill_nonzero_random(trace.trace_id);
+        trace.trace_flags = 0x01;
+        trace.from_header = false;
     }
-    fill_nonzero_random(ctx.span_id);
-    return ctx;
+    fill_nonzero_random(trace.span_id);
+    return trace;
 }
 
-std::string trace_id_hex(const TraceContext& ctx) { return to_hex(ctx.trace_id); }
+std::string trace_id_hex(const Trace& trace) { return to_hex(trace.trace_id); }
 
-std::string span_id_hex(const TraceContext& ctx) { return to_hex(ctx.span_id); }
+std::string span_id_hex(const Trace& trace) { return to_hex(trace.span_id); }
 
-std::string format_traceparent(const TraceContext& ctx) {
-    const uint8_t flags_arr[1] = {ctx.trace_flags};
+std::string format_traceparent(const Trace& trace) {
+    const uint8_t flags_arr[1] = {trace.trace_flags};
     std::string out;
     out.reserve(55);
     out += "00-";
-    out += to_hex(ctx.trace_id);
+    out += to_hex(trace.trace_id);
     out += '-';
-    out += to_hex(ctx.span_id);
+    out += to_hex(trace.span_id);
     out += '-';
     out += to_hex(flags_arr);
     return out;

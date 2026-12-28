@@ -12,7 +12,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -33,17 +32,68 @@ AllocChunkFn make_cuda_chunk_allocator() {
     };
 }
 
-class HostRam final : public ChunkedHostStore {
+class CudaSlotFence : public SlotFence {
   public:
-    HostRam(std::size_t budget_bytes, std::unique_ptr<Store> spill_tier)
-        : ChunkedHostStore(budget_bytes,
-                           choose_host_chunk_bytes(budget_bytes, os::page_size_bytes()),
-                           make_cuda_chunk_allocator(), std::move(spill_tier)) {}
-
-    ~HostRam() noexcept override {
-        std::lock_guard lock(store_mutex());
-        drain_all_slots_locked();
+    void record(uint64_t id, Stream stream, const Slab& slab) override {
+        auto& evs = events_[id];
+        std::erase_if(evs, [](const cuda::Event& ev) noexcept {
+            const cudaError_t q = cudaEventQuery(ev.get());
+            if (q == cudaSuccess) return true;
+            if (q != cudaErrorNotReady) (void)cudaGetLastError();
+            return false;
+        });
+        cuda::Event ev = cuda::Event::create(cudaEventDisableTiming);
+        ev.record(stream);
+        evs.push_back(std::move(ev));
+        const std::size_t max_event_slots =
+            static_cast<std::size_t>(std::max(0, slab.usage().slots_used)) + 16u;
+        if (events_.size() > max_event_slots) {
+            for (auto it = events_.begin(); it != events_.end();) {
+                if (it->first != id && !slab.contains_slot(it->first)) {
+                    for (auto& stale_ev : it->second) cuda::drain_teardown(stale_ev);
+                    it = events_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
     }
+
+    void sync(uint64_t id) override {
+        if (auto it = events_.find(id); it != events_.end()) {
+            for (auto& ev : it->second) cuda::sync_download(ev);
+            it->second.clear();
+        }
+    }
+
+    void drain(uint64_t id) noexcept override {
+        if (id == 0) {
+            for (auto& [slot_id, evs] : events_) {
+                (void)slot_id;
+                for (auto& ev : evs) cuda::drain_teardown(ev);
+            }
+            events_.clear();
+            return;
+        }
+        if (auto it = events_.find(id); it != events_.end()) {
+            for (auto& e : it->second) cuda::drain_teardown(e);
+            events_.erase(it);
+        }
+    }
+
+    void drain_stream(Stream stream) noexcept override { cuda::drain_teardown(stream); }
+
+  private:
+    std::unordered_map<uint64_t, std::vector<cuda::Event>> events_;
+};
+
+class CudaHostRam final : private CudaSlotFence, public HostRam {
+  public:
+    CudaHostRam(std::size_t budget_bytes, std::unique_ptr<Store> spill_tier)
+        : CudaSlotFence(),
+          HostRam(budget_bytes, pick_host_chunk_bytes(budget_bytes, os::page_size_bytes()),
+                  make_cuda_chunk_allocator(), std::move(spill_tier), 256,
+                  ChunkedSlab::k_default_pin_clamp_cooldown, static_cast<SlotFence*>(this)) {}
 
     std::optional<uint64_t> park(Entry entry, std::span<const ConstDeviceSpan> src,
                                  Stream stream, uint64_t protected_id = 0) override {
@@ -53,7 +103,7 @@ class HostRam final : public ChunkedHostStore {
             [&src](std::size_t offset_bytes, std::size_t chunk_bytes, std::byte* host_dst,
                    bool host_is_pinned, Stream s) {
                 cuda::StreamDrain drain(s);
-                copy_spans_d2h_slice(host_dst, offset_bytes, chunk_bytes, src, s);
+                copy_spans_slice<true>(host_dst, offset_bytes, chunk_bytes, src, s);
                 if (!host_is_pinned) cuda::sync_download(s);
                 drain.disarm();
                 return true;
@@ -68,76 +118,19 @@ class HostRam final : public ChunkedHostStore {
             [&dst](std::size_t offset_bytes, std::size_t chunk_bytes, const std::byte* host_src,
                    bool host_is_pinned, Stream s) {
                 cuda::StreamDrain drain(s);
-                copy_spans_h2d_slice(host_src, offset_bytes, chunk_bytes, dst, s);
+                copy_spans_slice<false>(host_src, offset_bytes, chunk_bytes, dst, s);
                 if (!host_is_pinned) cuda::sync_setup(s);
                 drain.disarm();
                 return true;
             },
             stream);
     }
-
-  protected:
-    void wait_slot_locked(uint64_t id, Stream stream) override {
-        (void)stream;
-        sync_slot_locked(id);
-    }
-
-    void record_slot_locked(uint64_t id, Stream stream) override {
-        auto& evs = events_[id];
-        std::erase_if(evs, [](const cuda::Event& ev) noexcept {
-            const cudaError_t q = cudaEventQuery(ev.get());
-            if (q == cudaSuccess) return true;
-            if (q != cudaErrorNotReady) (void)cudaGetLastError();
-            return false;
-        });
-        cuda::Event ev = cuda::Event::create(cudaEventDisableTiming);
-        ev.record(stream);
-        evs.push_back(std::move(ev));
-        const std::size_t max_event_slots =
-            static_cast<std::size_t>(std::max(0, host_slab_locked().usage().slots_used)) + 16u;
-        if (events_.size() > max_event_slots) {
-            for (auto it = events_.begin(); it != events_.end();) {
-                if (it->first != id && !host_slab_locked().contains_slot(it->first)) {
-                    for (auto& stale_ev : it->second) cuda::drain_teardown(stale_ev);
-                    it = events_.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        }
-    }
-
-    void sync_slot_locked(uint64_t id) override {
-        if (auto it = events_.find(id); it != events_.end()) {
-            for (auto& ev : it->second) cuda::sync_download(ev);
-            it->second.clear();
-        }
-    }
-
-    void drain_slot_locked(uint64_t id) noexcept override {
-        if (auto it = events_.find(id); it != events_.end()) {
-            for (auto& e : it->second) cuda::drain_teardown(e);
-            events_.erase(it);
-        }
-    }
-
-    void drain_all_slots_locked() noexcept override {
-        for (auto& [id, evs] : events_) {
-            for (auto& ev : evs) cuda::drain_teardown(ev);
-        }
-        events_.clear();
-    }
-
-    void drain_stream_noexcept(Stream stream) noexcept override { cuda::drain_teardown(stream); }
-
-  private:
-    std::unordered_map<uint64_t, std::vector<cuda::Event>> events_;
 };
 
 }  // namespace
 
 std::unique_ptr<Store> open_host(std::size_t budget_bytes, std::unique_ptr<Store> spill_tier) {
-    return std::make_unique<HostRam>(budget_bytes, std::move(spill_tier));
+    return std::make_unique<CudaHostRam>(budget_bytes, std::move(spill_tier));
 }
 
 }  // namespace seppia::tier

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/os.h"
+#include "core/string_map.h"
 #include "engine/scheduler.h"
 #include "seppia/engine.h"
 #include "text/chat.h"
@@ -35,7 +36,7 @@ inline Clock::duration clamp_timeout_duration(double seconds) noexcept {
     return std::chrono::duration_cast<Clock::duration>(std::chrono::microseconds(us));
 }
 
-enum class ModelState : uint8_t {
+enum class ModelPhase : uint8_t {
     unloaded,
     loading,
     ready,
@@ -43,13 +44,13 @@ enum class ModelState : uint8_t {
     parked,
 };
 
-constexpr std::string_view name_of(ModelState state) noexcept {
-    switch (state) {
-        case ModelState::unloaded: return "unloaded";
-        case ModelState::loading: return "loading";
-        case ModelState::ready: return "ready";
-        case ModelState::draining: return "draining";
-        case ModelState::parked: return "parked";
+constexpr std::string_view name_of(ModelPhase phase) noexcept {
+    switch (phase) {
+        case ModelPhase::unloaded: return "unloaded";
+        case ModelPhase::loading: return "loading";
+        case ModelPhase::ready: return "ready";
+        case ModelPhase::draining: return "draining";
+        case ModelPhase::parked: return "parked";
     }
     return "unknown";
 }
@@ -65,7 +66,7 @@ enum class RouterError : uint8_t {
     unsupported,
 };
 
-struct RouterResult {
+struct RouterStatus {
     RouterError error = RouterError::none;
     std::string detail;
     bool ok() const noexcept { return error == RouterError::none; }
@@ -165,7 +166,7 @@ class SlotPin {
 
   private:
     friend class ModelRouter;
-    static SlotPin acquire_locked(const std::shared_ptr<ModelSlot>& slot, bool ready_only,
+    static SlotPin pin_locked(const std::shared_ptr<ModelSlot>& slot, bool ready_only,
                                   bool router_closing) noexcept;
 
     std::shared_ptr<ModelSlot> slot_;
@@ -173,14 +174,14 @@ class SlotPin {
     std::shared_ptr<Scheduler> scheduler_;
 };
 
-struct AcquireResult {
-    ModelPin lease;
-    RouterResult status;
+struct ModelAcquire {
+    ModelPin pin;
+    RouterStatus status;
 };
 
 struct ModelSnapshot {
     std::string id;
-    ModelState state = ModelState::unloaded;
+    ModelPhase phase = ModelPhase::unloaded;
     std::vector<int> device_indices;
     int max_model_len = 0;
     int64_t created = 0;
@@ -188,7 +189,7 @@ struct ModelSnapshot {
     bool has_vision = false;
     bool is_healthy = true;
     image::GridSpec vision_grid{};
-    int active_leases = 0;
+    int active_pins = 0;
     std::size_t parked_bytes = 0;
     SchedulerStats queue{};
     std::optional<LiveStats> live;
@@ -208,8 +209,8 @@ class ModelRouter {
 
     void adopt_loaded(const std::string& id, std::unique_ptr<Engine> engine, text::ChatFormat fmt);
 
-    AcquireResult acquire(std::string_view id, CancelToken cancel = {});
-    AcquireResult try_acquire_ready(std::string_view id);
+    ModelAcquire acquire(std::string_view id, CancelToken cancel = {});
+    ModelAcquire try_acquire_ready(std::string_view id);
     SlotPin pin_slot(std::string_view id, bool ready_only = true) const noexcept;
     bool is_ready(std::string_view id) const noexcept;
     bool has_model(std::string_view id) const noexcept;
@@ -219,24 +220,24 @@ class ModelRouter {
     std::optional<ModelSnapshot> find(std::string_view id) const;
     std::optional<MemoryMap> memory_map(std::string_view id) const;
 
-    RouterResult load(std::string_view id, CancelToken cancel = {});
-    RouterResult unload(std::string_view id, CancelToken cancel = {},
+    RouterStatus load(std::string_view id, CancelToken cancel = {});
+    RouterStatus unload(std::string_view id, CancelToken cancel = {},
                         std::optional<double> timeout_s = std::nullopt);
-    RouterResult sleep(std::string_view id, CancelToken cancel = {},
+    RouterStatus sleep(std::string_view id, CancelToken cancel = {},
                        std::optional<double> timeout_s = std::nullopt);
-    RouterResult wake(std::string_view id, CancelToken cancel = {});
-    RouterResult clear_caches(std::string_view id = {}, tier::TierMask mask = tier::TierMask::all,
+    RouterStatus wake(std::string_view id, CancelToken cancel = {});
+    RouterStatus clear_caches(std::string_view id = {}, tier::TierMask mask = tier::TierMask::all,
                               CancelToken cancel = {},
                               std::optional<double> timeout_s = std::nullopt);
-    RouterResult force_park_caches(std::string_view id = {}, std::size_t* parked_out = nullptr,
+    RouterStatus force_park_caches(std::string_view id = {}, std::size_t* parked_out = nullptr,
                                    CancelToken cancel = {},
                                    std::optional<double> timeout_s = std::nullopt);
-    RouterResult reload_with_loras(std::string_view id, std::vector<LoraAdapterSpec> loras,
+    RouterStatus reload_with_loras(std::string_view id, std::vector<LoraAdapterSpec> loras,
                                    CancelToken cancel = {},
                                    std::optional<double> timeout_s = std::nullopt);
-    RouterResult mutate_loras(
+    RouterStatus mutate_loras(
         std::string_view id,
-        const std::function<RouterResult(std::vector<LoraAdapterSpec>&)>& mutator,
+        const std::function<RouterStatus(std::vector<LoraAdapterSpec>&)>& mutator,
         CancelToken cancel = {}, std::optional<double> timeout_s = std::nullopt);
     std::vector<LoraAdapterSpec> configured_loras(std::string_view id) const;
 
@@ -257,20 +258,10 @@ class ModelRouter {
         return parked_total_bytes_.load(std::memory_order_acquire);
     }
 
-    void begin_drain() noexcept;
+    void start_drain() noexcept;
     void close() noexcept;
 
   private:
-    struct TransparentStringHash {
-        using is_transparent = void;
-        std::size_t operator()(std::string_view sv) const noexcept {
-            return std::hash<std::string_view>{}(sv);
-        }
-        std::size_t operator()(const std::string& s) const noexcept {
-            return std::hash<std::string_view>{}(s);
-        }
-    };
-
     struct PendingSwapScope;
     struct OpScope;
 
@@ -281,35 +272,35 @@ class ModelRouter {
     bool commit_parked_slot(const std::shared_ptr<ModelSlot>& slot,
                             std::shared_ptr<ModelHandle>& handle, std::size_t vram_bytes,
                             std::size_t reserved) noexcept;
-    void release_parked_bytes_locked(std::size_t bytes) noexcept;
-    void finish_unload_after_destroy(const std::shared_ptr<ModelSlot>& slot,
-                                     std::shared_ptr<ModelHandle>& handle,
-                                     std::size_t reserved_bytes = 0) noexcept;
-    RouterResult detach_drained_handle(const std::shared_ptr<ModelSlot>& slot, CancelToken cancel,
+    void free_parked_bytes_locked(std::size_t bytes) noexcept;
+    void complete_unload(const std::shared_ptr<ModelSlot>& slot,
+                         std::shared_ptr<ModelHandle>& handle,
+                         std::size_t reserved_bytes = 0) noexcept;
+    RouterStatus detach_drained_handle(const std::shared_ptr<ModelSlot>& slot, CancelToken cancel,
                                        std::optional<double> timeout_s, bool abort_on_drain,
-                                       std::optional<ModelState> next_state,
+                                       std::optional<ModelPhase> next_state,
                                        std::shared_ptr<ModelHandle>& handle_out);
-    std::shared_ptr<ModelHandle> build_handle(const ModelSpec& spec, int64_t created,
-                                              std::unique_ptr<Engine> engine,
-                                              text::ChatFormat fmt) const;
+    std::shared_ptr<ModelHandle> make_handle(const ModelSpec& spec, int64_t created,
+                                             std::unique_ptr<Engine> engine,
+                                             text::ChatFormat fmt) const;
     bool has_conflicting_pending_swap_locked(const ModelSlot& slot) const;
     int active_resident_count_locked() const noexcept;
     bool cards_busy_locked(const std::vector<int>& devices, std::string_view self_id) const;
     bool plan_victims_locked(const std::shared_ptr<ModelSlot>& target,
                              std::vector<std::shared_ptr<ModelSlot>>& victims_out);
-    RouterResult wait_slot_drained(const std::shared_ptr<ModelSlot>& slot, CancelToken cancel = {},
+    RouterStatus wait_slot_drained(const std::shared_ptr<ModelSlot>& slot, CancelToken cancel = {},
                                    std::optional<double> timeout_s = std::nullopt);
-    RouterResult evict_or_park_victim(const std::shared_ptr<ModelSlot>& victim, bool force_unload,
+    RouterStatus evict_or_park_victim(const std::shared_ptr<ModelSlot>& victim, bool force_unload,
                                       CancelToken cancel = {},
                                       std::optional<double> timeout_s = std::nullopt);
     void wake_all_slot_drains_locked() noexcept;
     void watchdog_loop();
-    std::size_t current_mem_avail_bytes() const noexcept;
-    RouterResult for_each_ready_handle(std::string_view id,
+    std::size_t mem_avail_bytes() const noexcept;
+    RouterStatus for_each_ready_handle(std::string_view id,
                                        const std::function<void(ModelHandle&)>& fn,
                                        CancelToken cancel = {},
                                        std::optional<double> timeout_s = std::nullopt);
-    RouterResult reload_with_loras_serialized(const std::shared_ptr<ModelSlot>& slot,
+    RouterStatus reload_with_loras_serialized(const std::shared_ptr<ModelSlot>& slot,
                                               std::vector<LoraAdapterSpec> loras,
                                               CancelToken cancel = {},
                                               std::optional<double> timeout_s = std::nullopt);
@@ -322,9 +313,7 @@ class ModelRouter {
     std::shared_ptr<std::condition_variable> router_cv_;
     std::condition_variable ops_cv_;
     std::vector<std::shared_ptr<ModelSlot>> catalog_;
-    std::unordered_map<std::string, std::shared_ptr<ModelSlot>, TransparentStringHash,
-                       std::equal_to<>>
-        by_id_;
+    StringMap<std::shared_ptr<ModelSlot>> by_id_;
     std::unordered_map<int, std::string> card_owner_;
     std::unordered_map<std::string, int> pending_swaps_;
     uint64_t lru_clock_ = 0;

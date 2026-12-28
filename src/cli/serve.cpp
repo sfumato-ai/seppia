@@ -125,7 +125,7 @@ int serve(int argc, char** argv) {
 
         std::vector<serve::ModelSpec> specs;
         if (use_preset) {
-            specs = build_preset_specs(*preset_plan, ap, strip_catalog_args(argc, argv), f.zdr);
+            specs = plan_preset_specs(*preset_plan, ap, strip_catalog_args(argc, argv), f.zdr);
             const auto startup = std::find_if(specs.begin(), specs.end(), [&](const serve::ModelSpec& m) {
                 return m.id == preset_plan->load_on_startup;
             });
@@ -196,7 +196,7 @@ int serve(int argc, char** argv) {
             router->adopt_loaded(specs[0].id, std::move(engine), fmt);
         } else if (!lazy_start) {
             router = std::make_unique<serve::ModelRouter>(specs, router_opts, factory);
-            const serve::RouterResult lr = router->load(specs[0].id);
+            const serve::RouterStatus lr = router->load(specs[0].id);
             if (!lr.ok()) throw std::runtime_error("failed to load initial model: " + lr.detail);
             if (auto snap = router->find(specs[0].id); snap && snap->live) {
                 initial_stats = *snap->live;
@@ -229,8 +229,12 @@ int serve(int argc, char** argv) {
         const bool explicit_vision_off =
             ap.given("--vision") &&
             base_options.overrides.vision_preference == gpu::VisionPreference::off;
-        srv_opts.images.enabled = serve::resolve_multi_model_images_enabled(
-            specs, has_vision, explicit_vision_off, use_preset);
+        srv_opts.images.enabled = serve::is_multi_model_vision_enabled(
+            specs, serve::MultiModelVisionInput{
+                       .initial_has_vision = has_vision,
+                       .explicit_vision_off = explicit_vision_off,
+                       .use_preset = use_preset,
+                   });
         srv_opts.images.limits.max_tokens = f.image_max_tokens;
         srv_opts.images.limits.tile_px = vision_grid.tile_px;
         srv_opts.images.limits.grid = vision_grid;
@@ -280,7 +284,7 @@ int serve(int argc, char** argv) {
                 [router_ptr, url, key_mode, schema_on, hud_model_id, resolved_lang,
                  hud_device](HudState& st) {
                     const std::vector<serve::ModelSnapshot> snaps = router_ptr->list();
-                    const HudTarget target = select_hud_target(snaps, hud_model_id, hud_device);
+                    const HudTarget target = pick_hud_target(snaps, hud_model_id, hud_device);
                     if (target.live.has_value()) st.stats = *target.live;
                     if (!target.model_id.empty()) st.stats.model_id = target.model_id;
                     st.tel = serve::telemetry::sample(target.device_index);
@@ -328,7 +332,7 @@ int serve(int argc, char** argv) {
 
         (void)signals.wait(-1);
         panel.stop();
-        server.begin_drain(f.drain_timeout_s);
+        server.start_drain(f.drain_timeout_s);
         if (listener.joinable()) listener.join();
 
         if (!listened) {

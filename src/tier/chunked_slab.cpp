@@ -22,10 +22,10 @@ void push_evicted_id_bounded(std::vector<uint64_t>& out, uint64_t id) {
     out.push_back(id);
 }
 
-struct SlotFreeGuard {
+struct SlotRollback {
     Slab& slab;
     uint64_t slot_id = 0;
-    ~SlotFreeGuard() noexcept {
+    ~SlotRollback() noexcept {
         if (slot_id != 0) (void)slab.free(slot_id);
     }
 };
@@ -56,7 +56,7 @@ std::size_t ChunkedSlab::chunk_size_for(std::size_t chunk_index) const noexcept 
     return std::min(chunk_bytes_, initial_budget_bytes_ - start_bytes);
 }
 
-bool ChunkedSlab::maybe_clear_pin_clamp_locked() noexcept {
+bool ChunkedSlab::try_clear_pin_clamp_locked() noexcept {
     if (!pin_clamped_) return false;
     if (std::chrono::steady_clock::now() < pin_clamped_until_) return false;
     pin_clamped_ = false;
@@ -67,36 +67,36 @@ bool ChunkedSlab::maybe_clear_pin_clamp_locked() noexcept {
 bool ChunkedSlab::try_grow_backing_locked(std::unique_lock<std::mutex>& lock,
                                           std::size_t need_end) {
     if (need_end <= allocated_bytes_) return true;
-    (void)maybe_clear_pin_clamp_locked();
+    (void)try_clear_pin_clamp_locked();
     if (pin_clamped_) return false;
 
     const std::size_t target_chunks =
         std::min(chunks_.size(), math::ceil_div(need_end, chunk_bytes_));
     const std::size_t start_idx = allocated_chunks_;
     pin_in_flight_ = true;
-    struct PinFlightGuard {
+    struct PinFlightScope {
         std::unique_lock<std::mutex>& lock;
         std::condition_variable& cv;
         bool& flag;
-        ~PinFlightGuard() noexcept {
+        ~PinFlightScope() noexcept {
             if (!lock.owns_lock()) lock.lock();
             flag = false;
             cv.notify_all();
         }
-    } flight_guard{lock, pin_cv_, pin_in_flight_};
+    } flight_scope{lock, pin_cv_, pin_in_flight_};
 
     lock.unlock();
     std::vector<ChunkBuffer> fresh;
     fresh.reserve(target_chunks > start_idx ? target_chunks - start_idx : 0);
     bool failed = false;
-    std::string fail_err;
+    std::string fail_error;
     for (std::size_t idx = start_idx; idx < target_chunks; ++idx) {
         const std::size_t want_bytes = chunk_size_for(idx);
         std::optional<ChunkBuffer> got;
         try {
-            got = alloc_chunk_(want_bytes, &fail_err);
-        } catch (const admission::Exhausted& e) {
-            fail_err = e.what();
+            got = alloc_chunk_(want_bytes, &fail_error);
+        } catch (const admission::Exhausted& err) {
+            fail_error = err.what();
         }
         if (!got.has_value() || !(*got) || got->bytes < want_bytes) {
             failed = true;
@@ -118,9 +118,9 @@ bool ChunkedSlab::try_grow_backing_locked(std::unique_lock<std::mutex>& lock,
         pin_clamped_ = true;
         pin_clamped_until_ = std::chrono::steady_clock::now() + pin_clamp_cooldown_;
         const std::string msg =
-            fail_err.empty()
+            fail_error.empty()
                 ? "host KV chunk pinning reached host memory limit; ceiling clamped"
-                : "host KV chunk pinning clamped (" + fail_err + ")";
+                : "host KV chunk pinning clamped (" + fail_error + ")";
         perf::state().note_engine("tier_host_pin_clamped", msg.c_str());
         const bool shrunk = slab_.shrink_budget(allocated_bytes_);
         SEPPIA_CHECK(shrunk,
@@ -129,7 +129,7 @@ bool ChunkedSlab::try_grow_backing_locked(std::unique_lock<std::mutex>& lock,
     return need_end <= allocated_bytes_;
 }
 
-void ChunkedSlab::release_all_chunks_locked() noexcept {
+void ChunkedSlab::clear_chunks_locked() noexcept {
     for (ChunkBuffer& chunk : chunks_) chunk = {};
     allocated_chunks_ = 0;
     allocated_bytes_ = 0;
@@ -143,7 +143,7 @@ std::optional<SlabAllocation> ChunkedSlab::ensure_backing_and_alloc_locked(
     std::vector<SlabEvicted>* evicted_out, uint64_t protected_id, bool restorable) {
     for (;;) {
         pin_cv_.wait(lock, [&] { return !pin_in_flight_; });
-        (void)maybe_clear_pin_clamp_locked();
+        (void)try_clear_pin_clamp_locked();
         const auto need_end =
             slab_.plan_alloc_end_bytes(entry, total_bytes, protected_id, restorable);
         if (!need_end.has_value()) return std::nullopt;
@@ -160,9 +160,9 @@ std::optional<SlabAllocation> ChunkedSlab::ensure_backing_and_alloc_locked(
     }
 }
 
-void ChunkedSlab::slices_locked(std::size_t offset_bytes, std::size_t len_bytes,
-                                std::vector<ByteSlice>& out) const {
-    out.clear();
+template <class Emit>
+void ChunkedSlab::for_each_slice_locked(std::size_t offset_bytes, std::size_t len_bytes,
+                                        Emit&& emit) const {
     if (len_bytes == 0) return;
     SEPPIA_CHECK(chunk_bytes_ > 0 && offset_bytes <= allocated_bytes_ &&
                      len_bytes <= allocated_bytes_ - offset_bytes,
@@ -170,38 +170,32 @@ void ChunkedSlab::slices_locked(std::size_t offset_bytes, std::size_t len_bytes,
     std::size_t cursor = offset_bytes;
     std::size_t remaining = len_bytes;
     while (remaining > 0) {
-        const std::size_t idx = cursor / chunk_bytes_;
+        const std::size_t index = cursor / chunk_bytes_;
         const std::size_t in_chunk = cursor % chunk_bytes_;
-        SEPPIA_CHECK(idx < allocated_chunks_ && chunks_[idx].data != nullptr,
+        SEPPIA_CHECK(index < allocated_chunks_ && chunks_[index].data != nullptr,
                      "tier::ChunkedSlab: unallocated chunk access");
-        const std::size_t avail = chunk_size_for(idx) - in_chunk;
+        const std::size_t avail = chunk_size_for(index) - in_chunk;
         const std::size_t take = std::min(remaining, avail);
-        out.push_back(ByteSlice{chunks_[idx].data + in_chunk, take, chunks_[idx].is_pinned});
+        emit(chunks_[index].data + in_chunk, take, chunks_[index].is_pinned);
         cursor += take;
         remaining -= take;
     }
 }
 
+void ChunkedSlab::slices_locked(std::size_t offset_bytes, std::size_t len_bytes,
+                                std::vector<ByteSlice>& out) const {
+    out.clear();
+    for_each_slice_locked(offset_bytes, len_bytes, [&](std::byte* ptr, std::size_t bytes, bool is_pinned) {
+        out.push_back(ByteSlice{ptr, bytes, is_pinned});
+    });
+}
+
 void ChunkedSlab::slices_const_locked(std::size_t offset_bytes, std::size_t len_bytes,
                                       std::vector<std::span<const std::byte>>& out) const {
     out.clear();
-    if (len_bytes == 0) return;
-    SEPPIA_CHECK(chunk_bytes_ > 0 && offset_bytes <= allocated_bytes_ &&
-                     len_bytes <= allocated_bytes_ - offset_bytes,
-                 "tier::ChunkedSlab: const slice range exceeds backed chunks");
-    std::size_t cursor = offset_bytes;
-    std::size_t remaining = len_bytes;
-    while (remaining > 0) {
-        const std::size_t idx = cursor / chunk_bytes_;
-        const std::size_t in_chunk = cursor % chunk_bytes_;
-        SEPPIA_CHECK(idx < allocated_chunks_ && chunks_[idx].data != nullptr,
-                     "tier::ChunkedSlab: unallocated const chunk access");
-        const std::size_t avail = chunk_size_for(idx) - in_chunk;
-        const std::size_t take = std::min(remaining, avail);
-        out.emplace_back(chunks_[idx].data + in_chunk, take);
-        cursor += take;
-        remaining -= take;
-    }
+    for_each_slice_locked(offset_bytes, len_bytes, [&](std::byte* ptr, std::size_t bytes, bool) {
+        out.emplace_back(ptr, bytes);
+    });
 }
 
 void ChunkedSlab::copy_from_bytes_locked(std::size_t offset_bytes,
@@ -228,14 +222,39 @@ void ChunkedSlab::copy_to_bytes_locked(std::size_t offset_bytes,
     }
 }
 
-ChunkedHostStore::ChunkedHostStore(std::size_t budget_bytes, std::size_t chunk_bytes,
-                                   AllocChunkFn alloc_chunk, std::unique_ptr<Store> spill_tier,
-                                   std::size_t align_bytes,
-                                   std::chrono::milliseconds pin_clamp_cooldown)
+HostRam::HostRam(std::size_t budget_bytes, std::size_t chunk_bytes, AllocChunkFn alloc_chunk,
+                 std::unique_ptr<Store> spill_tier, std::size_t align_bytes,
+                 std::chrono::milliseconds pin_clamp_cooldown, SlotFence* fence)
     : chunks_(budget_bytes, chunk_bytes, std::move(alloc_chunk), align_bytes, pin_clamp_cooldown),
-      spill_tier_(std::move(spill_tier)) {}
+      spill_tier_(std::move(spill_tier)),
+      fence_(fence) {}
 
-uint64_t ChunkedHostStore::handle_for_host_locked(uint64_t inner_id) const {
+HostRam::~HostRam() noexcept {
+    std::lock_guard lock(chunks_.mutex());
+    drain_all_slots_locked();
+}
+
+void HostRam::record_slot_locked(uint64_t id, Stream stream) {
+    if (fence_) fence_->record(id, stream, chunks_.slab());
+}
+
+void HostRam::sync_slot_locked(uint64_t id) {
+    if (fence_) fence_->sync(id);
+}
+
+void HostRam::drain_slot_locked(uint64_t id) noexcept {
+    if (fence_) fence_->drain(id);
+}
+
+void HostRam::drain_all_slots_locked() noexcept {
+    if (fence_) fence_->drain(0);
+}
+
+void HostRam::drain_stream_noexcept(Stream stream) noexcept {
+    if (fence_) fence_->drain_stream(stream);
+}
+
+uint64_t HostRam::host_handle_locked(uint64_t inner_id) const {
     if (inner_id == 0) return 0;
     if (const auto it = host_handles_.find(inner_id); it != host_handles_.end()) {
         return it->second;
@@ -246,7 +265,7 @@ uint64_t ChunkedHostStore::handle_for_host_locked(uint64_t inner_id) const {
     return ext_id;
 }
 
-uint64_t ChunkedHostStore::handle_for_disk_locked(uint64_t inner_id) const {
+uint64_t HostRam::disk_handle_locked(uint64_t inner_id) const {
     if (inner_id == 0) return 0;
     if (const auto it = disk_handles_.find(inner_id); it != disk_handles_.end()) {
         return it->second;
@@ -257,7 +276,7 @@ uint64_t ChunkedHostStore::handle_for_disk_locked(uint64_t inner_id) const {
     return ext_id;
 }
 
-std::optional<ChunkedHostStore::HandleTarget> ChunkedHostStore::resolve_handle_locked(
+std::optional<HostRam::HandleTarget> HostRam::lookup_handle_locked(
     uint64_t ext_id) const noexcept {
     if (ext_id == 0) return std::nullopt;
     const auto it = handles_.find(ext_id);
@@ -265,7 +284,7 @@ std::optional<ChunkedHostStore::HandleTarget> ChunkedHostStore::resolve_handle_l
     return it->second;
 }
 
-void ChunkedHostStore::forget_host_slot_locked(uint64_t inner_id, bool push_evicted) {
+void HostRam::forget_host_slot_locked(uint64_t inner_id, bool push_evicted) {
     const auto it = host_handles_.find(inner_id);
     if (it == host_handles_.end()) return;
     const uint64_t ext_id = it->second;
@@ -274,7 +293,7 @@ void ChunkedHostStore::forget_host_slot_locked(uint64_t inner_id, bool push_evic
     if (push_evicted) push_evicted_id_bounded(evicted_ids_, ext_id);
 }
 
-void ChunkedHostStore::forget_disk_slot_locked(uint64_t inner_id, bool push_evicted) {
+void HostRam::forget_disk_slot_locked(uint64_t inner_id, bool push_evicted) {
     const auto it = disk_handles_.find(inner_id);
     if (it == disk_handles_.end()) return;
     const uint64_t ext_id = it->second;
@@ -283,7 +302,7 @@ void ChunkedHostStore::forget_disk_slot_locked(uint64_t inner_id, bool push_evic
     if (push_evicted) push_evicted_id_bounded(evicted_ids_, ext_id);
 }
 
-void ChunkedHostStore::evict_superseded_host_locked(uint64_t keep_inner_id,
+void HostRam::evict_superseded_host_locked(uint64_t keep_inner_id,
                                                     const Entry& committed_entry,
                                                     uint64_t host_protected) {
     std::vector<uint64_t> superseded_ids;
@@ -294,37 +313,37 @@ void ChunkedHostStore::evict_superseded_host_locked(uint64_t keep_inner_id,
             superseded_ids.push_back(a.id);
         }
     }
-    for (uint64_t sid : superseded_ids) {
-        drain_slot_locked(sid);
-        if (chunks_.slab().free(sid).has_value()) {
-            forget_host_slot_locked(sid, true);
+    for (uint64_t slot_id : superseded_ids) {
+        drain_slot_locked(slot_id);
+        if (chunks_.slab().free(slot_id).has_value()) {
+            forget_host_slot_locked(slot_id, true);
         }
     }
 }
 
-Kind ChunkedHostStore::kind() const noexcept {
+Kind HostRam::kind() const noexcept {
     return spill_tier_ ? Kind::host_and_disk : Kind::host_ram;
 }
 
-std::optional<PrefixMatch> ChunkedHostStore::find_prefix(
+std::optional<PrefixMatch> HostRam::find_prefix(
     std::span<const int32_t> prompt, int min_tokens, uint64_t tenant_ns,
     std::span<const ImageDigest> images) const {
     std::lock_guard lock(chunks_.mutex());
     std::optional<PrefixMatch> best =
         chunks_.slab().find_prefix(prompt, min_tokens, tenant_ns, images);
     if (best.has_value()) {
-        best->id = handle_for_host_locked(best->id);
+        best->id = host_handle_locked(best->id);
     }
     if (spill_tier_) {
         if (auto disk = spill_tier_->find_prefix(prompt, min_tokens, tenant_ns, images)) {
-            disk->id = handle_for_disk_locked(disk->id);
+            disk->id = disk_handle_locked(disk->id);
             if (!best || disk->matched_tokens > best->matched_tokens) best = disk;
         }
     }
     return best;
 }
 
-std::shared_ptr<const Meta> ChunkedHostStore::meta(uint64_t id) const {
+std::shared_ptr<const Meta> HostRam::meta(uint64_t id) const {
     std::lock_guard lock(chunks_.mutex());
     const auto it = handles_.find(id);
     if (it == handles_.end()) return nullptr;
@@ -355,25 +374,29 @@ std::shared_ptr<const Meta> ChunkedHostStore::meta(uint64_t id) const {
     return tagged;
 }
 
-std::optional<uint64_t> ChunkedHostStore::park(Entry, std::span<const ConstDeviceSpan>, Stream,
+std::optional<uint64_t> HostRam::park(Entry, std::span<const ConstDeviceSpan>, Stream,
                                                uint64_t) {
     throw std::runtime_error(
-        "tier::ChunkedHostStore::park: CUDA device transfer requires CUDA host tier");
+        "tier::HostRam::park: CUDA device transfer requires CUDA host tier");
 }
 
-bool ChunkedHostStore::restore(uint64_t, std::span<const DeviceSpan>, Stream) {
+bool HostRam::restore(uint64_t, std::span<const DeviceSpan>, Stream) {
     throw std::runtime_error(
-        "tier::ChunkedHostStore::restore: CUDA device transfer requires CUDA host tier");
+        "tier::HostRam::restore: CUDA device transfer requires CUDA host tier");
 }
 
-std::optional<uint64_t> ChunkedHostStore::park_bytes(Entry entry, std::span<const std::byte> blob,
+std::optional<uint64_t> HostRam::park_bytes(Entry entry, std::span<const std::byte> blob,
                                                      uint64_t protected_id) {
     std::unique_lock lock(chunks_.mutex());
-    const auto prot = resolve_handle_locked(protected_id);
+    const auto protected_target = lookup_handle_locked(protected_id);
     const uint64_t host_protected =
-        (prot.has_value() && prot->location == Location::host_ram) ? prot->inner_id : 0;
+        (protected_target.has_value() && protected_target->location == Location::host_ram)
+            ? protected_target->inner_id
+            : 0;
     const uint64_t disk_protected =
-        (prot.has_value() && prot->location == Location::disk) ? prot->inner_id : 0;
+        (protected_target.has_value() && protected_target->location == Location::disk)
+            ? protected_target->inner_id
+            : 0;
 
     auto spill_direct_to_disk = [&]() -> std::optional<uint64_t> {
         if (!spill_tier_) return std::nullopt;
@@ -382,7 +405,7 @@ std::optional<uint64_t> ChunkedHostStore::park_bytes(Entry entry, std::span<cons
         auto disk_id = spill->park_bytes(std::move(entry), blob, disk_protected);
         lock.lock();
         if (!disk_id.has_value()) return std::nullopt;
-        return handle_for_disk_locked(*disk_id);
+        return disk_handle_locked(*disk_id);
     };
 
     if (blob.size() > chunks_.max_budget_bytes()) {
@@ -394,19 +417,19 @@ std::optional<uint64_t> ChunkedHostStore::park_bytes(Entry entry, std::span<cons
     if (!alloc) {
         return spill_direct_to_disk();
     }
-    SlotFreeGuard rollback{chunks_.slab(), alloc->id};
+    SlotRollback rollback{chunks_.slab(), alloc->id};
     if (!blob.empty()) chunks_.copy_from_bytes_locked(alloc->offset_bytes, blob);
     chunks_.slab().commit_resident(alloc->id);
     rollback.slot_id = 0;
     if (alloc->meta) {
         evict_superseded_host_locked(alloc->id, alloc->meta->entry, host_protected);
     }
-    return handle_for_host_locked(alloc->id);
+    return host_handle_locked(alloc->id);
 }
 
-bool ChunkedHostStore::restore_bytes(uint64_t id, std::span<std::byte> out_blob) {
+bool HostRam::restore_bytes(uint64_t id, std::span<std::byte> out_blob) {
     std::lock_guard lock(chunks_.mutex());
-    const auto target = resolve_handle_locked(id);
+    const auto target = lookup_handle_locked(id);
     if (!target.has_value()) return false;
     if (target->location == Location::disk) {
         return spill_tier_ ? spill_tier_->restore_bytes(target->inner_id, out_blob) : false;
@@ -415,7 +438,7 @@ bool ChunkedHostStore::restore_bytes(uint64_t id, std::span<std::byte> out_blob)
     if (!alloc) return false;
     if (out_blob.size() != alloc->payload_bytes) {
         throw std::invalid_argument(
-            "tier::ChunkedHostStore::restore_bytes: out_blob size mismatch payload_bytes");
+            "tier::HostRam::restore_bytes: out_blob size mismatch payload_bytes");
     }
     sync_slot_locked(target->inner_id);
     if (alloc->payload_bytes > 0) chunks_.copy_to_bytes_locked(alloc->offset_bytes, out_blob);
@@ -423,15 +446,19 @@ bool ChunkedHostStore::restore_bytes(uint64_t id, std::span<std::byte> out_blob)
     return true;
 }
 
-std::optional<uint64_t> ChunkedHostStore::park_chunked(Entry entry, std::size_t total_bytes,
+std::optional<uint64_t> HostRam::park_chunked(Entry entry, std::size_t total_bytes,
                                                        const ChunkWriter& write_chunk,
                                                        Stream stream, uint64_t protected_id) {
     std::unique_lock lock(chunks_.mutex());
-    const auto prot = resolve_handle_locked(protected_id);
+    const auto protected_target = lookup_handle_locked(protected_id);
     const uint64_t host_protected =
-        (prot.has_value() && prot->location == Location::host_ram) ? prot->inner_id : 0;
+        (protected_target.has_value() && protected_target->location == Location::host_ram)
+            ? protected_target->inner_id
+            : 0;
     const uint64_t disk_protected =
-        (prot.has_value() && prot->location == Location::disk) ? prot->inner_id : 0;
+        (protected_target.has_value() && protected_target->location == Location::disk)
+            ? protected_target->inner_id
+            : 0;
 
     auto spill_direct_to_disk = [&]() -> std::optional<uint64_t> {
         if (!spill_tier_) return std::nullopt;
@@ -441,7 +468,7 @@ std::optional<uint64_t> ChunkedHostStore::park_chunked(Entry entry, std::size_t 
             spill->park_chunked(std::move(entry), total_bytes, write_chunk, stream, disk_protected);
         lock.lock();
         if (!disk_id.has_value()) return std::nullopt;
-        return handle_for_disk_locked(*disk_id);
+        return disk_handle_locked(*disk_id);
     };
 
     if (total_bytes > chunks_.max_budget_bytes()) {
@@ -453,27 +480,27 @@ std::optional<uint64_t> ChunkedHostStore::park_chunked(Entry entry, std::size_t 
     if (!alloc) {
         return spill_direct_to_disk();
     }
-    struct SlabSlotGuard {
-        ChunkedHostStore& store;
+    struct SlabSlotScope {
+        HostRam& store;
         Slab& slab;
         uint64_t slot_id = 0;
         Stream stream = nullptr;
         bool dma_started = false;
-        ~SlabSlotGuard() noexcept {
+        ~SlabSlotScope() noexcept {
             if (slot_id != 0) {
                 if (dma_started) store.drain_stream_noexcept(stream);
                 store.drain_slot_locked(slot_id);
                 (void)slab.free(slot_id);
             }
         }
-    } guard{*this, chunks_.slab(), alloc->id, stream, false};
+    } slot_scope{*this, chunks_.slab(), alloc->id, stream, false};
 
     std::vector<ByteSlice> slices;
     chunks_.slices_locked(alloc->offset_bytes, total_bytes, slices);
 
     std::size_t offset_bytes = 0;
     for (const ByteSlice& slice : slices) {
-        guard.dma_started = true;
+        slot_scope.dma_started = true;
         if (!write_chunk(offset_bytes, slice.bytes, slice.ptr, slice.is_pinned, stream)) {
             return std::nullopt;
         }
@@ -481,20 +508,43 @@ std::optional<uint64_t> ChunkedHostStore::park_chunked(Entry entry, std::size_t 
     }
     record_slot_locked(alloc->id, stream);
     chunks_.slab().commit_resident(alloc->id);
-    guard.slot_id = 0;
+    slot_scope.slot_id = 0;
     if (alloc->meta) {
         evict_superseded_host_locked(alloc->id, alloc->meta->entry, host_protected);
     }
-    return handle_for_host_locked(alloc->id);
+    return host_handle_locked(alloc->id);
 }
 
-bool ChunkedHostStore::restore_chunked(uint64_t id, std::size_t total_bytes,
+bool HostRam::restore_chunked(uint64_t id, std::size_t total_bytes,
                                        const ChunkReader& read_chunk, Stream stream,
                                        CancelToken cancel, bool requires_host_visible_sync) {
     if (cancel.is_requested()) return false;
     std::unique_lock lock(chunks_.mutex());
-    const auto target = resolve_handle_locked(id);
+    const auto target = lookup_handle_locked(id);
     if (!target.has_value()) return false;
+    struct RestoreRollback {
+        HostRam& store;
+        std::unique_lock<std::mutex>& lock;
+        std::condition_variable& cv;
+        Slab& slab;
+        SlabPin& pin;
+        uint64_t free_slot_id = 0;
+        Stream stream = nullptr;
+        bool committed = false;
+        bool dma_started = false;
+        ~RestoreRollback() noexcept {
+            if (!committed) {
+                if (lock.owns_lock()) lock.unlock();
+                if (dma_started) store.drain_stream_noexcept(stream);
+                lock.lock();
+                if (free_slot_id != 0) store.drain_slot_locked(free_slot_id);
+                pin.reset();
+                if (free_slot_id != 0) (void)slab.free(free_slot_id);
+                cv.notify_all();
+            }
+        }
+    };
+
     if (target->location == Location::disk) {
         if (!spill_tier_) return false;
         const uint64_t disk_id = target->inner_id;
@@ -502,7 +552,7 @@ bool ChunkedHostStore::restore_chunked(uint64_t id, std::size_t total_bytes,
         if (!disk_meta) return false;
         if (total_bytes != disk_meta->payload_bytes) {
             throw std::invalid_argument(
-                "tier::ChunkedHostStore::restore: dst bytes mismatch payload_bytes");
+                "tier::HostRam::restore: dst bytes mismatch payload_bytes");
         }
         Entry promoted = disk_meta->entry;
         auto alloc =
@@ -510,41 +560,20 @@ bool ChunkedHostStore::restore_chunked(uint64_t id, std::size_t total_bytes,
                 ? alloc_with_spill_locked(lock, promoted, total_bytes, 0, disk_id, false)
                 : std::nullopt;
         if (alloc) {
-            SlotFreeGuard pre_pin_rollback{chunks_.slab(), alloc->id};
-            SlabPinGuard pin_guard(chunks_.slab(), alloc->id);
-            if (!pin_guard) return false;
+            SlotRollback pre_pin_rollback{chunks_.slab(), alloc->id};
+            SlabPin slot_pin(chunks_.slab(), alloc->id);
+            if (!slot_pin) return false;
             std::vector<ByteSlice> slices;
             chunks_.slices_locked(alloc->offset_bytes, total_bytes, slices);
             pre_pin_rollback.slot_id = 0;
             lock.unlock();
 
-            struct PromoteRollbackGuard {
-                ChunkedHostStore& store;
-                std::unique_lock<std::mutex>& lock;
-                std::condition_variable& cv;
-                Slab& slab;
-                SlabPinGuard& pin;
-                uint64_t slot_id = 0;
-                Stream stream = nullptr;
-                bool committed = false;
-                bool dma_started = false;
-                ~PromoteRollbackGuard() noexcept {
-                    if (!committed) {
-                        if (lock.owns_lock()) lock.unlock();
-                        if (dma_started) store.drain_stream_noexcept(stream);
-                        lock.lock();
-                        store.drain_slot_locked(slot_id);
-                        pin.reset();
-                        if (slot_id != 0) (void)slab.free(slot_id);
-                        cv.notify_all();
-                    }
-                }
-            } promote_guard{*this,     lock,      chunks_.pin_cv(), chunks_.slab(),
-                            pin_guard, alloc->id, stream,           false,
-                            false};
+            RestoreRollback promote_rollback{*this,     lock,     chunks_.pin_cv(), chunks_.slab(),
+                                             slot_pin,  alloc->id, stream,          false,
+                                             false};
 
-            std::size_t slice_idx = 0;
-            std::size_t slice_off = 0;
+            std::size_t slice_index = 0;
+            std::size_t slice_offset = 0;
             std::size_t copied = 0;
             const bool ok = spill_tier_->restore_chunked(
                 disk_id, total_bytes,
@@ -554,23 +583,23 @@ bool ChunkedHostStore::restore_chunked(uint64_t id, std::size_t total_bytes,
                     if (s != stream || !host_src || offset_bytes != copied || chunk_bytes == 0 ||
                         chunk_bytes > total_bytes - copied) {
                         throw std::invalid_argument(
-                            "tier::ChunkedHostStore: invalid promotion chunk");
+                            "tier::HostRam: invalid promotion chunk");
                     }
-                    std::size_t rem = chunk_bytes;
-                    std::size_t src_off = 0;
-                    while (rem > 0) {
-                        SEPPIA_CHECK(slice_idx < slices.size(),
-                                     "tier::ChunkedHostStore: promotion slice overrun");
-                        ByteSlice& dst = slices[slice_idx];
-                        const std::size_t take = std::min(rem, dst.bytes - slice_off);
-                        std::memcpy(dst.ptr + slice_off, host_src + src_off, take);
+                    std::size_t remaining = chunk_bytes;
+                    std::size_t src_offset = 0;
+                    while (remaining > 0) {
+                        SEPPIA_CHECK(slice_index < slices.size(),
+                                     "tier::HostRam: promotion slice overrun");
+                        ByteSlice& dst = slices[slice_index];
+                        const std::size_t take = std::min(remaining, dst.bytes - slice_offset);
+                        std::memcpy(dst.ptr + slice_offset, host_src + src_offset, take);
                         copied += take;
-                        src_off += take;
-                        slice_off += take;
-                        rem -= take;
-                        if (slice_off == dst.bytes) {
-                            ++slice_idx;
-                            slice_off = 0;
+                        src_offset += take;
+                        slice_offset += take;
+                        remaining -= take;
+                        if (slice_offset == dst.bytes) {
+                            ++slice_index;
+                            slice_offset = 0;
                         }
                     }
                     return !cancel.is_requested();
@@ -578,22 +607,22 @@ bool ChunkedHostStore::restore_chunked(uint64_t id, std::size_t total_bytes,
                 stream, cancel, requires_host_visible_sync);
             if (!ok || cancel.is_requested()) return false;
             if (copied != total_bytes) {
-                throw std::invalid_argument("tier::ChunkedHostStore: incomplete promotion");
+                throw std::invalid_argument("tier::HostRam: incomplete promotion");
             }
 
-            std::size_t global_off = 0;
+            std::size_t global_offset = 0;
             for (const ByteSlice& slice : slices) {
                 for (std::size_t in_slice = 0; in_slice < slice.bytes;) {
                     if (cancel.is_requested()) return false;
                     const std::size_t take =
                         std::min(k_restore_subchunk_bytes, slice.bytes - in_slice);
-                    promote_guard.dma_started = true;
-                    if (!read_chunk(global_off, take, slice.ptr + in_slice, slice.is_pinned,
+                    promote_rollback.dma_started = true;
+                    if (!read_chunk(global_offset, take, slice.ptr + in_slice, slice.is_pinned,
                                     stream)) {
                         return false;
                     }
                     in_slice += take;
-                    global_off += take;
+                    global_offset += take;
                 }
             }
             if (cancel.is_requested()) return false;
@@ -603,9 +632,9 @@ bool ChunkedHostStore::restore_chunked(uint64_t id, std::size_t total_bytes,
             if ((after_meta && after_meta != disk_meta) || cancel.is_requested()) return false;
             record_slot_locked(alloc->id, stream);
             chunks_.slab().commit_resident(alloc->id);
-            (void)handle_for_host_locked(alloc->id);
-            pin_guard.reset();
-            promote_guard.committed = true;
+            (void)host_handle_locked(alloc->id);
+            slot_pin.reset();
+            promote_rollback.committed = true;
             chunks_.pin_cv().notify_all();
             return true;
         }
@@ -625,49 +654,31 @@ bool ChunkedHostStore::restore_chunked(uint64_t id, std::size_t total_bytes,
     if (!alloc) return false;
     if (total_bytes != alloc->payload_bytes) {
         throw std::invalid_argument(
-            "tier::ChunkedHostStore::restore: dst bytes mismatch payload_bytes");
+            "tier::HostRam::restore: dst bytes mismatch payload_bytes");
     }
-    SlabPinGuard pin_guard(chunks_.slab(), host_id);
-    if (!pin_guard) return false;
-    if (requires_host_visible_sync) {
-        sync_slot_locked(host_id);
-    } else {
-        wait_slot_locked(host_id, stream);
-    }
+    SlabPin slot_pin(chunks_.slab(), host_id);
+    if (!slot_pin) return false;
+    sync_slot_locked(host_id);
+    (void)requires_host_visible_sync;
     std::vector<ByteSlice> slices;
     chunks_.slices_locked(alloc->offset_bytes, total_bytes, slices);
     lock.unlock();
 
-    struct UnlockPinGuard {
-        ChunkedHostStore& store;
-        std::unique_lock<std::mutex>& lock;
-        std::condition_variable& cv;
-        SlabPinGuard& pin;
-        Stream stream;
-        bool committed = false;
-        bool dma_started = false;
-        ~UnlockPinGuard() noexcept {
-            if (!committed) {
-                if (lock.owns_lock()) lock.unlock();
-                if (dma_started) store.drain_stream_noexcept(stream);
-                lock.lock();
-                pin.reset();
-                cv.notify_all();
-            }
-        }
-    } unpin_guard{*this, lock, chunks_.pin_cv(), pin_guard, stream, false, false};
+    RestoreRollback unpin_rollback{*this,    lock,   chunks_.pin_cv(), chunks_.slab(),
+                                   slot_pin, 0,      stream,           false,
+                                   false};
 
-    std::size_t global_off = 0;
+    std::size_t global_offset = 0;
     for (const ByteSlice& slice : slices) {
         for (std::size_t in_slice = 0; in_slice < slice.bytes;) {
             if (cancel.is_requested()) return false;
             const std::size_t take = std::min(k_restore_subchunk_bytes, slice.bytes - in_slice);
-            unpin_guard.dma_started = true;
-            if (!read_chunk(global_off, take, slice.ptr + in_slice, slice.is_pinned, stream)) {
+            unpin_rollback.dma_started = true;
+            if (!read_chunk(global_offset, take, slice.ptr + in_slice, slice.is_pinned, stream)) {
                 return false;
             }
             in_slice += take;
-            global_off += take;
+            global_offset += take;
         }
     }
     if (cancel.is_requested()) return false;
@@ -676,15 +687,15 @@ bool ChunkedHostStore::restore_chunked(uint64_t id, std::size_t total_bytes,
     if (cancel.is_requested()) return false;
     record_slot_locked(host_id, stream);
     chunks_.slab().touch(host_id);
-    pin_guard.reset();
-    unpin_guard.committed = true;
+    slot_pin.reset();
+    unpin_rollback.committed = true;
     chunks_.pin_cv().notify_all();
     return true;
 }
 
-void ChunkedHostStore::remove(uint64_t id) {
+void HostRam::remove(uint64_t id) {
     std::unique_lock lock(chunks_.mutex());
-    const auto target = resolve_handle_locked(id);
+    const auto target = lookup_handle_locked(id);
     if (!target.has_value()) return;
     if (target->location == Location::disk) {
         const uint64_t disk_id = target->inner_id;
@@ -700,7 +711,7 @@ void ChunkedHostStore::remove(uint64_t id) {
     }
 }
 
-void ChunkedHostStore::clear(TierMask mask) {
+void HostRam::clear(TierMask mask) {
     std::unique_lock lock(chunks_.mutex());
     if (has_tier(mask, TierMask::l2_ram)) {
         chunks_.pin_cv().wait(lock, [&] {
@@ -710,7 +721,7 @@ void ChunkedHostStore::clear(TierMask mask) {
         for (const SlabEvicted& ev : chunks_.slab().clear()) {
             forget_host_slot_locked(ev.id, true);
         }
-        chunks_.release_all_chunks_locked();
+        chunks_.clear_chunks_locked();
     }
     if (spill_tier_ && has_tier(mask, TierMask::l3_disk)) {
         spill_tier_->clear(mask);
@@ -721,7 +732,7 @@ void ChunkedHostStore::clear(TierMask mask) {
     }
 }
 
-Stats ChunkedHostStore::stats() const {
+Stats HostRam::stats() const {
     std::lock_guard lock(chunks_.mutex());
     Stats s{};
     s.host = chunks_.slab().usage();
@@ -730,27 +741,27 @@ Stats ChunkedHostStore::stats() const {
     return s;
 }
 
-std::vector<std::shared_ptr<const Meta>> ChunkedHostStore::list_entries() const {
+std::vector<std::shared_ptr<const Meta>> HostRam::list_entries() const {
     std::lock_guard lock(chunks_.mutex());
     std::vector<std::shared_ptr<const Meta>> out;
     for (const SlabAllocation& a : chunks_.slab().list_mru()) {
         if (!a.meta) continue;
         auto tagged = std::make_shared<Meta>(*a.meta);
-        tagged->id = handle_for_host_locked(a.id);
+        tagged->id = host_handle_locked(a.id);
         out.push_back(std::move(tagged));
     }
     if (spill_tier_) {
         for (const auto& m : spill_tier_->list_entries()) {
             if (!m) continue;
             auto tagged = std::make_shared<Meta>(*m);
-            tagged->id = handle_for_disk_locked(m->id);
+            tagged->id = disk_handle_locked(m->id);
             out.push_back(std::move(tagged));
         }
     }
     return out;
 }
 
-std::size_t ChunkedHostStore::flush_to_disk() {
+std::size_t HostRam::flush_to_disk() {
     std::lock_guard lock(chunks_.mutex());
     if (!spill_tier_) return 0;
     std::size_t persisted = 0;
@@ -760,20 +771,20 @@ std::size_t ChunkedHostStore::flush_to_disk() {
         sync_slot_locked(a.id);
         chunks_.slices_const_locked(a.offset_bytes, a.payload_bytes, spans);
         if (auto disk_id = spill_tier_->park_chunks(a.meta->entry, spans)) {
-            (void)handle_for_disk_locked(*disk_id);
+            (void)disk_handle_locked(*disk_id);
             ++persisted;
         }
     }
     return persisted;
 }
 
-void ChunkedHostStore::drain_evicted_ids(std::vector<uint64_t>& out) {
+void HostRam::drain_evicted_ids(std::vector<uint64_t>& out) {
     std::vector<uint64_t> disk_evicted;
     {
         std::lock_guard lock(chunks_.mutex());
         if (spill_tier_) spill_tier_->drain_evicted_ids(disk_evicted);
-        for (uint64_t did : disk_evicted) {
-            forget_disk_slot_locked(did, true);
+        for (uint64_t disk_id : disk_evicted) {
+            forget_disk_slot_locked(disk_id, true);
         }
         if (!evicted_ids_.empty()) {
             out.insert(out.end(), evicted_ids_.begin(), evicted_ids_.end());
@@ -782,12 +793,12 @@ void ChunkedHostStore::drain_evicted_ids(std::vector<uint64_t>& out) {
     }
 }
 
-std::optional<SlabAllocation> ChunkedHostStore::alloc_with_spill_locked(
+std::optional<SlabAllocation> HostRam::alloc_with_spill_locked(
     std::unique_lock<std::mutex>& lock, Entry& entry, std::size_t total_bytes,
     uint64_t host_protected, uint64_t disk_protected, bool restorable) {
     for (;;) {
         chunks_.pin_cv().wait(lock, [&] { return !chunks_.has_pin_in_flight_locked(); });
-        (void)chunks_.maybe_clear_pin_clamp_locked();
+        (void)chunks_.try_clear_pin_clamp_locked();
         const auto need_end =
             chunks_.slab().plan_alloc_end_bytes(entry, total_bytes, host_protected, restorable);
         if (!need_end.has_value()) return std::nullopt;
@@ -830,7 +841,7 @@ std::optional<SlabAllocation> ChunkedHostStore::alloc_with_spill_locked(
                     continue;
                 }
                 {
-                    SlabPinGuard pin(chunks_.slab(), victim->id);
+                    SlabPin pin(chunks_.slab(), victim->id);
                     if (pin) {
                         sync_slot_locked(victim->id);
                         std::vector<std::span<const std::byte>> spans;
@@ -840,11 +851,11 @@ std::optional<SlabAllocation> ChunkedHostStore::alloc_with_spill_locked(
                         Store* const spill = spill_tier_.get();
                         std::optional<uint64_t> spilled_id;
                         {
-                            struct SpillRelockGuard {
+                            struct SpillRelockScope {
                                 std::unique_lock<std::mutex>& lock;
-                                SlabPinGuard& pin;
+                                SlabPin& pin;
                                 std::condition_variable& cv;
-                                ~SpillRelockGuard() noexcept {
+                                ~SpillRelockScope() noexcept {
                                     if (!lock.owns_lock()) lock.lock();
                                     pin.reset();
                                     cv.notify_all();
@@ -854,7 +865,7 @@ std::optional<SlabAllocation> ChunkedHostStore::alloc_with_spill_locked(
                             spilled_id = spill->park_chunks(victim_entry, spans, disk_protected);
                         }
                         if (spilled_id.has_value()) {
-                            (void)handle_for_disk_locked(*spilled_id);
+                            (void)disk_handle_locked(*spilled_id);
                         }
                         drain_slot_locked(victim->id);
                         if (chunks_.slab().free(victim->id).has_value()) {
@@ -874,14 +885,14 @@ std::optional<SlabAllocation> ChunkedHostStore::alloc_with_spill_locked(
         if (alloc.has_value()) {
             SEPPIA_CHECK(alloc->offset_bytes + alloc->aligned_bytes <=
                              chunks_.allocated_bytes_locked(),
-                         "tier::ChunkedHostStore: allocation exceeded backed chunks");
+                         "tier::HostRam: allocation exceeded backed chunks");
         }
         drain_evicted_locked(evicted);
         return alloc;
     }
 }
 
-void ChunkedHostStore::drain_evicted_locked(const std::vector<SlabEvicted>& evicted) {
+void HostRam::drain_evicted_locked(const std::vector<SlabEvicted>& evicted) {
     for (const SlabEvicted& ev : evicted) {
         forget_host_slot_locked(ev.id, true);
         drain_slot_locked(ev.id);

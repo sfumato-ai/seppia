@@ -27,47 +27,47 @@ inline bool same_entry(const Entry& a, const Entry& b) noexcept {
 inline bool image_digests_match_prefix(std::span<const ImageDigest> stored,
                                        std::span<const ImageDigest> query,
                                        int64_t prefix_tokens) noexcept {
-    std::size_t si = 0;
-    std::size_t qi = 0;
-    while (si < stored.size() && stored[si].start_token < prefix_tokens) {
-        if (qi >= query.size()) return false;
-        if (!(stored[si] == query[qi])) return false;
-        ++si;
-        ++qi;
+    std::size_t stored_index = 0;
+    std::size_t query_index = 0;
+    while (stored_index < stored.size() && stored[stored_index].start_token < prefix_tokens) {
+        if (query_index >= query.size()) return false;
+        if (!(stored[stored_index] == query[query_index])) return false;
+        ++stored_index;
+        ++query_index;
     }
-    if (qi < query.size() && query[qi].start_token < prefix_tokens) return false;
+    if (query_index < query.size() && query[query_index].start_token < prefix_tokens) return false;
     return true;
 }
 
 template <class SlotT>
 std::optional<PrefixMatch> find_longest_prefix(
-    const std::vector<SlotT>& slots, std::span<const int32_t> prompt, int min_tokens, Location loc,
-    bool allow_equal = false, uint64_t tenant_ns = 0,
+    const std::vector<SlotT>& slots, std::span<const int32_t> prompt, int min_tokens,
+    Location location, bool allow_equal = false, uint64_t tenant_ns = 0,
     std::span<const ImageDigest> image_digests = {}) noexcept {
     const std::size_t min_len = min_tokens > 0 ? static_cast<std::size_t>(min_tokens) : 0;
     const SlotT* best = nullptr;
-    for (const SlotT& s : slots) {
-        if constexpr (requires { s.state; }) {
-            if (!is_restorable_block(s.state)) continue;
+    for (const SlotT& slot : slots) {
+        if constexpr (requires { slot.state; }) {
+            if (!is_restorable_block(slot.state)) continue;
         }
-        const Entry& entry = s.meta->entry;
+        const Entry& entry = slot.meta->entry;
         if (entry.tenant_ns != tenant_ns) continue;
-        const auto& toks = entry.tokens;
-        if (toks.size() < min_len ||
-            (allow_equal ? toks.size() > prompt.size() : toks.size() >= prompt.size())) {
+        const auto& tokens = entry.tokens;
+        if (tokens.size() < min_len ||
+            (allow_equal ? tokens.size() > prompt.size() : tokens.size() >= prompt.size())) {
             continue;
         }
-        if (best && toks.size() <= best->meta->entry.tokens.size()) continue;
+        if (best && tokens.size() <= best->meta->entry.tokens.size()) continue;
         if (!image_digests_match_prefix(entry.image_digests, image_digests,
-                                        static_cast<int64_t>(toks.size()))) {
+                                        static_cast<int64_t>(tokens.size()))) {
             continue;
         }
-        if (std::equal(toks.begin(), toks.end(), prompt.begin())) {
-            best = &s;
+        if (std::equal(tokens.begin(), tokens.end(), prompt.begin())) {
+            best = &slot;
         }
     }
     if (!best) return std::nullopt;
-    return PrefixMatch{best->id, static_cast<int>(best->meta->entry.tokens.size()), loc};
+    return PrefixMatch{best->id, static_cast<int>(best->meta->entry.tokens.size()), location};
 }
 
 }  // namespace seppia::tier

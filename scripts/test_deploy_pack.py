@@ -27,7 +27,7 @@ def extract_emitted_metrics(metrics_cpp: Path) -> set[str]:
     names: set[str] = set()
     for m in re.finditer(r'append_header\s*\(\s*out\s*,\s*"(seppia_[a-z0-9_]+)"', text):
         names.add(m.group(1))
-    for m in re.finditer(r'render_histogram\s*\(\s*out\s*,\s*"(seppia_[a-z0-9_]+)"', text):
+    for m in re.finditer(r'format_histogram\s*\(\s*out\s*,\s*"(seppia_[a-z0-9_]+)"', text):
         base = m.group(1)
         names.add(base)
         names.add(base + "_bucket")

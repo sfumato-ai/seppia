@@ -410,7 +410,7 @@ bool KvPool::node_has_active_pinned_checkpoint_locked(int32_t node_id) const noe
     for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
         const CheckpointSlot& ckpt = checkpoints_[static_cast<std::size_t>(c)];
         if (ckpt.is_live() && ckpt.owner_radix_node == node_id &&
-            (ckpt.state == tier::BlockState::Staging || is_checkpoint_in_use_locked(c))) {
+            (ckpt.state == tier::BlockState::staging || is_checkpoint_in_use_locked(c))) {
             return true;
         }
     }
@@ -813,7 +813,7 @@ int KvPool::staging_checkpoint_count() const {  // dead-wiring-ok: test-hook
     std::lock_guard lock(mu_);
     int n = 0;
     for (const CheckpointSlot& ckpt : checkpoints_) {
-        if (ckpt.state == tier::BlockState::Staging) ++n;
+        if (ckpt.state == tier::BlockState::staging) ++n;
     }
     return n;
 }
@@ -1625,7 +1625,7 @@ KvCheckpointResult KvPool::attach_seal_checkpoint_locked(
 
     CheckpointSlot& target = checkpoints_[static_cast<std::size_t>(ckpt_id)];
     target = CheckpointSlot{};
-    target.state = stage_only ? tier::BlockState::Staging : tier::BlockState::ResidentL1;
+    target.state = stage_only ? tier::BlockState::staging : tier::BlockState::resident_l1;
     target.epoch = ++page_epoch_;
     target.is_intermediate = is_intermediate;
     target.tenant_ns = slot.tenant_ns;
@@ -1742,7 +1742,7 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
 
     CheckpointSlot& ckpt = checkpoints_[static_cast<std::size_t>(ckpt_id)];
     ckpt = CheckpointSlot{};
-    ckpt.state = stage_only ? tier::BlockState::Staging : tier::BlockState::ResidentL1;
+    ckpt.state = stage_only ? tier::BlockState::staging : tier::BlockState::resident_l1;
     ckpt.epoch = ++page_epoch_;
     ckpt.tenant_ns = target.tenant_ns;
     ckpt.last_used_tick = target.last_used_tick;
@@ -1769,8 +1769,8 @@ void KvPool::commit_checkpoint(int32_t checkpoint_slot) {
     require_arg(checkpoint_slot >= 0 && checkpoint_slot < cfg_.checkpoint_slots,
                 "KvPool::commit_checkpoint: slot out of range");
     CheckpointSlot& ckpt = checkpoints_[static_cast<std::size_t>(checkpoint_slot)];
-    if (ckpt.state == tier::BlockState::Staging) {
-        ckpt.state = tier::BlockState::ResidentL1;
+    if (ckpt.state == tier::BlockState::staging) {
+        ckpt.state = tier::BlockState::resident_l1;
         ckpt.epoch = ++page_epoch_;
         for (int32_t pid : ckpt.tail_pages) {
             PageSlot& ps = pages_[static_cast<std::size_t>(pid)];

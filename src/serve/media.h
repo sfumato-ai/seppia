@@ -20,7 +20,7 @@ namespace seppia::serve {
 
 bool fetch_remote_image_bytes(std::string_view uri, std::chrono::steady_clock::time_point deadline,
                               CancelToken cancel, std::vector<uint8_t>& out,
-                              std::string& err_out);
+                              std::string& error_out);
 
 enum class ImageSourceKind : uint8_t {
     data_uri = 0,
@@ -105,7 +105,7 @@ class ImageCache {
 
     static Key make_key(ImageSourceKind kind, std::span<const uint8_t> payload,
                         const image::Limits& limits, uint64_t tenant_ns) noexcept;
-    static CachedImage wrap_decoded(image::Image img, const image::Limits& limits);
+    static CachedImage wrap_decoded(image::Image img);
 
     template <class DecodeFn>
     CachedImage get_or_decode(ImageSourceKind kind, std::span<const uint8_t> payload,
@@ -116,7 +116,7 @@ class ImageCache {
     bool active_locked() const noexcept;
 
     mutable std::mutex mu_;
-    ImageCacheConfig cfg_{};
+    ImageCacheConfig config_{};
     std::list<Node> lru_;
     std::unordered_map<Key, std::list<Node>::iterator, KeyHash> index_;
     std::size_t cached_bytes_ = 0;

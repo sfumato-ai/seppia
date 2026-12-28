@@ -192,7 +192,7 @@ void verify_matrix_pass(const gpu::ModelFootprint& moe_fp, const gpu::ModelFootp
             SEPPIA_TEST_CHECK(plan.host_kv_budget_bytes <= row.max_expected_bytes);
             SEPPIA_TEST_EQ(plan.host_kv_disable_reason, gpu::KvDisableReason::none);
 
-            const std::size_t stage2_unplanned = tier::detail::resolve_auto_host_budget(
+            const std::size_t stage2_unplanned = tier::detail::plan_auto_host_budget(
                 tier::detail::AutoHostBudgetInput{
                     .mem = host.mem,
                     .currently_pinned_bytes = already_pinned,
@@ -209,7 +209,7 @@ void verify_matrix_pass(const gpu::ModelFootprint& moe_fp, const gpu::ModelFootp
                 SEPPIA_TEST_EQ(plan.host_kv_budget_bytes, stage2_unplanned);
             }
 
-            const std::size_t stage2_handoff = tier::detail::resolve_auto_host_budget(
+            const std::size_t stage2_handoff = tier::detail::plan_auto_host_budget(
                 tier::detail::AutoHostBudgetInput{
                     .mem = host.mem,
                     .currently_pinned_bytes = already_pinned,
@@ -244,7 +244,7 @@ void verify_matrix_pass(const gpu::ModelFootprint& moe_fp, const gpu::ModelFootp
             SEPPIA_TEST_EQ(std::string(gpu::name_of(plan.host_kv_disable_reason)),
                            std::string(row.expect_disable_reason));
 
-            const std::size_t stage2_zero = tier::detail::resolve_auto_host_budget(
+            const std::size_t stage2_zero = tier::detail::plan_auto_host_budget(
                 tier::detail::AutoHostBudgetInput{
                     .mem = host.mem,
                     .currently_pinned_bytes = already_pinned,

@@ -14,7 +14,7 @@ using namespace seppia::serve;
 
 void test_valid_traceparent_propagation() {
     const std::string incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
-    const TraceContext tc = parse_or_create_traceparent(incoming);
+    const Trace tc = parse_traceparent(incoming);
     SEPPIA_TEST_CHECK(tc.from_header);
     SEPPIA_TEST_EQ(trace_id_hex(tc), std::string("4bf92f3577b34da6a3ce929d0e0e4736"));
     SEPPIA_TEST_CHECK(span_id_hex(tc) != std::string("00f067aa0ba902b7"));
@@ -39,7 +39,7 @@ void test_invalid_traceparent_generates_fresh() {
         "not-a-traceparent",
     };
     for (const char* raw : bad_inputs) {
-        const TraceContext tc = parse_or_create_traceparent(raw);
+        const Trace tc = parse_traceparent(raw);
         SEPPIA_TEST_CHECK(!tc.from_header);
         const std::string tid = trace_id_hex(tc);
         const std::string sid = span_id_hex(tc);
@@ -65,7 +65,7 @@ void test_concurrent_uniqueness() {
             std::vector<std::string> local_t;
             std::vector<std::string> local_s;
             for (int i = 0; i < k_per_thread; ++i) {
-                const TraceContext tc = parse_or_create_traceparent("");
+                const Trace tc = parse_traceparent("");
                 local_t.push_back(trace_id_hex(tc));
                 local_s.push_back(span_id_hex(tc));
             }

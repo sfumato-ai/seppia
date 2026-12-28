@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <type_traits>
 
@@ -338,5 +339,7 @@ constexpr ApiProtocol route_protocol_for_path(std::string_view path) noexcept {
     const RouteMatch m = match_route_any(path);
     return m.route ? m.route->protocol : ApiProtocol::chat_completions;
 }
+
+const std::string& openapi_spec_json();
 
 }  // namespace seppia::serve

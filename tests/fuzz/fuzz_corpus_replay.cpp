@@ -253,7 +253,7 @@ void fuzz_http_sse_corpus(const fs::path& dir) {
         const std::string bytes = read_all_bytes(seed);
         if (is_valid_seed(seed)) {
             const auto parsed = serve::parse_http_request_head(bytes, 65536, 65536);
-            SEPPIA_TEST_CHECK(parsed.status == serve::HttpHeadParseResult::Status::ok);
+            SEPPIA_TEST_CHECK(parsed.status == serve::HttpHeadParse::Status::ok);
             ++valid;
         } else if (seed.extension() == ".json") {
             const auto r = client.Post("/v1/chat/completions", bytes, "application/json");
@@ -401,10 +401,10 @@ void fuzz_disk_kv_corpus(const fs::path& dir) {
             e.tokens = spec.at("tokens").get<std::vector<int32_t>>();
             const std::size_t sz = spec.at("bytes").get<std::size_t>();
             const std::vector<std::byte> blob(sz, std::byte{0x3C});
-            const auto id = tier::disk::put(*store, e, blob);
+            const auto id = store->park_bytes(e, blob);
             SEPPIA_TEST_CHECK(id.has_value());
             std::vector<std::byte> out(sz);
-            SEPPIA_TEST_CHECK(tier::disk::get(*store, *id, out) && out == blob);
+            SEPPIA_TEST_CHECK(store->restore_bytes(*id, out) && out == blob);
             ++valid;
         } else {
             test::TempDir tmp("fuzz_disk_kv_adv");

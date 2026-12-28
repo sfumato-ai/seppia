@@ -5,7 +5,6 @@
 #include "serve/admin.h"
 #include "serve/auth.h"
 #include "serve/http.h"
-#include "serve/openapi.h"
 #include "serve/pipeline.h"
 #include "serve/routes.h"
 #include "serve_fixture.h"
@@ -231,9 +230,9 @@ void test_mode_a_and_mode_b_matrix(const text::ChatFormat& fmt, MatrixLedger& le
     serve::Server mode_b_server(mode_b_router, mode_b_opts);
     SEPPIA_TEST_CHECK(mode_b_server.bind("127.0.0.1", 0));
     mode_b_server.start();
-    struct StopGuard {
+    struct StopScope {
         serve::Server& srv;
-        ~StopGuard() noexcept { srv.stop(); }
+        ~StopScope() noexcept { srv.stop(); }
     } stop_mode_b{mode_b_server};
 
     httplib::Client mode_b_pub("127.0.0.1", mode_b_server.port());
@@ -470,7 +469,7 @@ void test_drain_and_zdr_and_lora_jail(const text::ChatFormat& fmt, MatrixLedger&
     SEPPIA_TEST_CHECK(resume_res != nullptr && resume_res->status == 200);
     SEPPIA_TEST_EQ(ts.server.phase(), serve::ServerPhase::ready);
 
-    ts.server.begin_drain(0.1);
+    ts.server.start_drain(0.1);
     SEPPIA_TEST_EQ(ts.server.phase(), serve::ServerPhase::stopped);
     ledger.record_positive("M3", "server_lifecycle", "drain_resume_stop", "state_conservation", 4);
 }
@@ -636,9 +635,9 @@ void test_task_pool_exception_safety_and_bounds(MatrixLedger& ledger) {
         SEPPIA_TEST_CHECK(!pool.submit([] {}));
     };
 
-    serve::MediaFetchPool media_pool(1, "test_media", 2);
+    serve::TaskPool media_pool(1, "test_media", 2);
     exercise_pool(media_pool);
-    serve::SwapPool swap_pool(1, "test_swap", 2);
+    serve::TaskPool swap_pool(1, "test_swap", 2);
     exercise_pool(swap_pool);
     ledger.record_positive("M3", "task_pools", "exception_safety_and_bounds", "state_conservation",
                            8);
@@ -788,7 +787,7 @@ void test_slot_pin_and_destroy_before_publish(const text::ChatFormat& fmt, Matri
     SEPPIA_TEST_EQ(tracker->live.load(std::memory_order_acquire), 1);
 
     std::atomic<bool> reload_done{false};
-    serve::RouterResult reload_res{};
+    serve::RouterStatus reload_res{};
     {
         serve::SlotPin pin = router.pin_slot(spec.id);
         SEPPIA_TEST_CHECK(static_cast<bool>(pin));
@@ -820,7 +819,7 @@ void test_slot_pin_and_destroy_before_publish(const text::ChatFormat& fmt, Matri
                 }
                 auto acq = router.try_acquire_ready(spec.id);
                 if (acq.status.ok()) {
-                    SEPPIA_TEST_EQ(acq.lease->model_id, spec.id);
+                    SEPPIA_TEST_EQ(acq.pin->model_id, spec.id);
                 }
                 std::this_thread::yield();
             }
@@ -943,7 +942,7 @@ void test_seven_step_sigterm_unwind_under_load(const text::ChatFormat& fmt, Matr
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 
-    std::thread drain_thread([&] { server.begin_drain(0.25); });
+    std::thread drain_thread([&] { server.start_drain(0.25); });
     const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (server.phase() != serve::ServerPhase::draining &&
            server.phase() != serve::ServerPhase::stopped &&
@@ -995,16 +994,20 @@ void test_butcher_stop_accept_vs_stop_reactors_race(MatrixLedger& ledger) {
         serve::AsyncServerOptions opts;
         opts.reactor_shards = 1;
         opts.parse_threads = 1;
-        serve::AsyncServer srv(
-            opts, [](const serve::HttpRequest&) { return true; },
-            [&](const serve::HttpRequest&) {
+        struct PinRoutes final : serve::HttpRoutes {
+            std::atomic<bool>& in_fast;
+            explicit PinRoutes(std::atomic<bool>& flag) : in_fast(flag) {}
+            bool is_fast(const serve::HttpRequest&) const noexcept override { return true; }
+            serve::HttpResponse on_fast(const serve::HttpRequest&) override {
                 in_fast.store(true, std::memory_order_release);
                 std::this_thread::sleep_for(std::chrono::milliseconds(15));
                 return serve::HttpResponse{};
-            },
-            [](serve::HttpRequest, serve::AsyncResponseHandle h) {
+            }
+            void on_async(serve::HttpRequest, serve::AsyncResponseHandle h) override {
                 h.send(serve::HttpResponse{});
-            });
+            }
+        } routes{in_fast};
+        serve::AsyncServer srv(opts, routes);
         SEPPIA_TEST_CHECK(srv.bind("127.0.0.1", 0));
         srv.start();
 
@@ -1161,7 +1164,7 @@ void test_butcher_adopt_loaded_vs_close(const text::ChatFormat& fmt, MatrixLedge
     std::thread adopter([&] { router.adopt_loaded(m1.id, make_tracked(m1.id), fmt); });
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
-    acq.lease.release();
+    acq.pin.release();
     router.close();
     adopter.join();
 
@@ -1232,7 +1235,7 @@ void test_butcher_sigterm_admin_drain_and_resume_locked(const text::ChatFormat& 
             start_cv.wait_for(lk, std::chrono::seconds(5), [&] { return req_started; }));
     }
 
-    std::thread drain_t([&] { server.begin_drain(2.0); });
+    std::thread drain_t([&] { server.start_drain(2.0); });
     const auto dline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (server.phase() != serve::ServerPhase::draining &&
            server.phase() != serve::ServerPhase::stopped &&
@@ -1272,7 +1275,7 @@ void test_butcher_sigterm_admin_drain_and_resume_locked(const text::ChatFormat& 
 
 void test_http_400_403_413_boundaries(const text::ChatFormat& fmt, MatrixLedger& ledger) {
     auto raw_status = [](int port, std::string_view wire, std::string* body_out = nullptr) -> int {
-        SocketGuard sock(connect_raw(port));
+        OwnedSocket sock(connect_raw(port));
         send_all(sock.fd, wire);
         std::string resp;
         char buf[2048];
@@ -1442,7 +1445,7 @@ void test_http_400_403_413_boundaries(const text::ChatFormat& fmt, MatrixLedger&
     }
 
     ledger.record_positive("M3", "http_boundaries", "status_400_403_413_exact_limits",
-                           "boundary_contract", 16);
+                           "golden_wire", 16);
 }
 
 }  // namespace

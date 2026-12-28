@@ -79,7 +79,7 @@ bool KvPool::needs_eviction_park(int extra_pages, bool allow_active_pinned) cons
         for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
             const CheckpointSlot& ckpt = checkpoints_[static_cast<std::size_t>(c)];
             if (!ckpt.is_live()) continue;
-            if (is_checkpoint_in_use_locked(c) || ckpt.state == tier::BlockState::Staging) {
+            if (is_checkpoint_in_use_locked(c) || ckpt.state == tier::BlockState::staging) {
                 has_pinned_ckpt = true;
             } else {
                 has_unpinned_ckpt = true;
@@ -294,7 +294,7 @@ int KvPool::count_active_pinned_checkpoint_pages_locked() const {
     for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
         const CheckpointSlot& ckpt = checkpoints_[static_cast<std::size_t>(c)];
         if (!ckpt.is_live()) continue;
-        if (ckpt.state != tier::BlockState::Staging && !is_checkpoint_in_use_locked(c)) continue;
+        if (ckpt.state != tier::BlockState::staging && !is_checkpoint_in_use_locked(c)) continue;
         pinned_pages += static_cast<int>(ckpt.tail_pages.size());
         if (ckpt.owner_radix_node > 0) mark_ancestors(ckpt.owner_radix_node);
     }

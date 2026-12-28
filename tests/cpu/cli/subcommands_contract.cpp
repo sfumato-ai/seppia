@@ -594,7 +594,7 @@ void test_multimodel_sampling_zdr_precedence_hud_and_help() {
         cli::add_flags(ap, f);
         ap.parse_or_throw(buf.argc(), buf.data());
         const cli::PresetPlan plan = cli::resolve_preset(pf, ap);
-        const auto zspecs = cli::build_preset_specs(plan, ap, {"--zdr"}, true);
+        const auto zspecs = cli::plan_preset_specs(plan, ap, {"--zdr"}, true);
         SEPPIA_TEST_EQ(zspecs.size(), std::size_t{1});
         SEPPIA_TEST_EQ(zspecs[0].engine_options.tier.host_budget_bytes, std::size_t{0});
         SEPPIA_TEST_CHECK(!zspecs[0].engine_options.tier.disk_dir.has_value());
@@ -605,17 +605,17 @@ void test_multimodel_sampling_zdr_precedence_hud_and_help() {
     {
         std::vector<serve::ModelSnapshot> snaps(2);
         snaps[0].id = "cold";
-        snaps[0].state = serve::ModelState::unloaded;
+        snaps[0].phase = serve::ModelPhase::unloaded;
         snaps[0].device_indices = {0};
         snaps[1].id = "hot";
-        snaps[1].state = serve::ModelState::ready;
+        snaps[1].phase = serve::ModelPhase::ready;
         snaps[1].device_indices = {2, 3};
         LiveStats ls{};
         ls.model_id = "hot";
         ls.gpu_pci_bus_id = "0000:81:00.0";
         snaps[1].live = ls;
 
-        const cli::HudTarget ht = cli::select_hud_target(snaps, "fallback", 0);
+        const cli::HudTarget ht = cli::pick_hud_target(snaps, "fallback", 0);
         SEPPIA_TEST_EQ(ht.model_id, std::string("hot"));
         SEPPIA_TEST_EQ(ht.device_index, 2);
         SEPPIA_TEST_CHECK(ht.live.has_value());

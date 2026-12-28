@@ -531,12 +531,12 @@ void test_all_12_fault_points_m10() {
         tier::Entry e2{};
         e2.tokens = {40, 50, 60};
         auto store = tier::disk::open(tmp.path(), 16384, fp);
-        const auto id1 = tier::disk::put(*store, e1, b1);
+        const auto id1 = store->park_bytes(e1, b1);
         SEPPIA_TEST_CHECK(id1.has_value());
 
         {
             fault::Scope f(fault::Rule{.point = fault::Point::disk_enospc, .byte_limit = 512});
-            SEPPIA_TEST_CHECK(!tier::disk::put(*store, e2, b2).has_value());
+            SEPPIA_TEST_CHECK(!store->park_bytes(e2, b2).has_value());
             SEPPIA_TEST_EQ(count_tmp_files(tmp.path()), std::size_t{0});
         }
         test::emit_matrix_ledger("seppia_vopr", "M10", "fault", "disk_enospc", true,
@@ -544,7 +544,7 @@ void test_all_12_fault_points_m10() {
 
         {
             fault::Scope f(fault::Point::disk_eio);
-            SEPPIA_TEST_CHECK(!tier::disk::put(*store, e2, b2).has_value());
+            SEPPIA_TEST_CHECK(!store->park_bytes(e2, b2).has_value());
             SEPPIA_TEST_EQ(count_tmp_files(tmp.path()), std::size_t{0});
         }
         test::emit_matrix_ledger("seppia_vopr", "M10", "fault", "disk_eio", true,
@@ -552,7 +552,7 @@ void test_all_12_fault_points_m10() {
 
         {
             fault::Scope f(fault::Rule{.point = fault::Point::disk_torn_write, .byte_limit = 512});
-            SEPPIA_TEST_CHECK(!tier::disk::put(*store, e2, b2).has_value());
+            SEPPIA_TEST_CHECK(!store->park_bytes(e2, b2).has_value());
             SEPPIA_TEST_EQ(count_tmp_files(tmp.path()), std::size_t{0});
         }
         store.reset();
@@ -560,27 +560,27 @@ void test_all_12_fault_points_m10() {
         const auto hit = reopened->find_prefix(e1.tokens, 1);
         SEPPIA_TEST_CHECK(hit.has_value());
         std::vector<std::byte> read_back(b1.size());
-        SEPPIA_TEST_CHECK(tier::disk::get(*reopened, hit->id, read_back));
+        SEPPIA_TEST_CHECK(reopened->restore_bytes(hit->id, read_back));
         SEPPIA_TEST_CHECK(read_back == b1);
         test::emit_matrix_ledger("seppia_vopr", "M10", "fault", "disk_torn_write", true,
                                  "state_conservation", 3);
 
         {
             fault::Scope f(fault::Point::disk_eacces_unlink);
-            tier::disk::evict(*reopened, hit->id);
+            reopened->remove(hit->id);
             SEPPIA_TEST_CHECK(!reopened->find_prefix(e1.tokens, 1).has_value());
-            const auto reparked = tier::disk::put(*reopened, e1, b2);
+            const auto reparked = reopened->park_bytes(e1, b2);
             SEPPIA_TEST_CHECK(reparked.has_value());
-            const auto id2 = tier::disk::put(*reopened, e2, b2);
+            const auto id2 = reopened->park_bytes(e2, b2);
             SEPPIA_TEST_CHECK(id2.has_value());
             SEPPIA_TEST_CHECK(reopened->stats().disk->used_bytes <= std::size_t{16384});
         }
-        const auto after_sweep = tier::disk::put(*reopened, tier::Entry{{9, 8, 7}, {}, {}}, b1);
+        const auto after_sweep = reopened->park_bytes(tier::Entry{{9, 8, 7}, {}, {}}, b1);
         SEPPIA_TEST_CHECK(after_sweep.has_value());
         const auto reparked_hit = reopened->find_prefix(e1.tokens, 1);
         SEPPIA_TEST_CHECK(reparked_hit.has_value());
         std::vector<std::byte> got_reparked(b2.size());
-        SEPPIA_TEST_CHECK(tier::disk::get(*reopened, reparked_hit->id, got_reparked));
+        SEPPIA_TEST_CHECK(reopened->restore_bytes(reparked_hit->id, got_reparked));
         SEPPIA_TEST_CHECK(got_reparked == b2);
         test::emit_matrix_ledger("seppia_vopr", "M10", "fault", "disk_eacces_unlink", true,
                                  "state_conservation", 4);
@@ -1043,7 +1043,7 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
         return tier::ChunkBuffer{ptr, bytes, std::move(mem), true};
     };
 
-    // 1. P0: Real ChunkedHostStore (both host_ram and host_and_disk) stable meta() & L2 parked restore.
+    // 1. P0: Real HostRam (both host_ram and host_and_disk) stable meta() & L2 parked restore.
     for (const bool with_disk : {false, true}) {
         test::TempDir tmp(with_disk ? "vopr_l2_host_disk" : "vopr_l2_host_only");
         std::unique_ptr<tier::Store> disk;
@@ -1052,7 +1052,7 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
             fp.model_hash = 0xB07C0001ULL;
             disk = tier::disk::open(tmp.path(), std::size_t{2} << 20, fp);
         }
-        tier::ChunkedHostStore store(std::size_t{512} << 10, std::size_t{64} << 10,
+        tier::HostRam store(std::size_t{512} << 10, std::size_t{64} << 10,
                                      cpu_chunk_alloc, std::move(disk));
 
         test::ContractConfig rcfg{};
@@ -1113,7 +1113,7 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
         tier::Fingerprint fp{};
         fp.model_hash = 0xB07C0647ULL;
         auto disk = tier::disk::open(tmp.path(), std::size_t{2} << 20, fp);
-        tier::ChunkedHostStore store(std::size_t{128} << 10, std::size_t{64} << 10,
+        tier::HostRam store(std::size_t{128} << 10, std::size_t{64} << 10,
                                      cpu_chunk_alloc, std::move(disk));
         test::ContractConfig rcfg{};
         rcfg.max_ctx_tokens = 1024;

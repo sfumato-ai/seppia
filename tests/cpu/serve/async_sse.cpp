@@ -55,7 +55,7 @@ std::string recv_response_head(socket_t fd, int timeout_ms = 5000) {
 }
 
 std::string send_raw_and_read_all(int port, std::string_view req) {
-    test::SocketGuard sock(test::connect_raw(port));
+    test::OwnedSocket sock(test::connect_raw(port));
     test::send_all(sock.fd, req);
     std::string out;
     char buf[4096];
@@ -229,10 +229,10 @@ void test_128_concurrent_sse_streams_and_fast_cancel() {
         "Connection: keep-alive\r\n\r\n" + body;
 
     constexpr int k_streams = 128;
-    std::vector<test::SocketGuard> socks;
+    std::vector<test::OwnedSocket> socks;
     socks.reserve(k_streams);
     for (int i = 0; i < k_streams; ++i) {
-        test::SocketGuard s(test::connect_raw(port));
+        test::OwnedSocket s(test::connect_raw(port));
         test::send_all(s.fd, http_req);
         socks.push_back(std::move(s));
     }
@@ -265,8 +265,8 @@ void test_128_concurrent_sse_streams_and_fast_cancel() {
     SEPPIA_TEST_CHECK(router->in_flight_requests().empty());
     {
         const auto acq = router->acquire("async-sse");
-        SEPPIA_TEST_CHECK(acq.status.ok() && acq.lease && acq.lease->scheduler != nullptr);
-        SEPPIA_TEST_CHECK(acq.lease->scheduler->in_flight().empty());
+        SEPPIA_TEST_CHECK(acq.status.ok() && acq.pin && acq.pin->scheduler != nullptr);
+        SEPPIA_TEST_CHECK(acq.pin->scheduler->in_flight().empty());
     }
 
     const int started = eng.active_started();
@@ -334,7 +334,7 @@ void test_rfc9112_smuggling_pipelining_and_limits() {
         SEPPIA_TEST_CHECK(resp.find("HTTP/1.1 431") == 0);
     }
     {
-        test::SocketGuard sock(test::connect_raw(port));
+        test::OwnedSocket sock(test::connect_raw(port));
         const std::string p1 = "GET /livez HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n";
         const std::string p2 = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
         test::send_all(sock.fd, p1.substr(0, 12));
@@ -356,13 +356,13 @@ void test_rfc9112_smuggling_pipelining_and_limits() {
     {
         const auto res = serve::parse_http_request_head(
             "GET /livez HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Request-Id: ok-123\r\n\r\n", 8192, 8192);
-        SEPPIA_TEST_EQ(res.status, serve::HttpHeadParseResult::Status::ok);
+        SEPPIA_TEST_EQ(res.status, serve::HttpHeadParse::Status::ok);
         SEPPIA_TEST_EQ(res.request.header("x-request-id"), std::string_view("ok-123"));
     }
     {
         const auto res = serve::parse_http_request_head(
             "GET /livez HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Bad: a\rb\r\n\r\n", 8192, 8192);
-        SEPPIA_TEST_EQ(res.status, serve::HttpHeadParseResult::Status::error);
+        SEPPIA_TEST_EQ(res.status, serve::HttpHeadParse::Status::error);
     }
 }
 
@@ -373,7 +373,7 @@ void test_read_timeout_and_non_starving_parse_pool() {
         opts.model_id = "timeout-test";
         opts.http.read_timeout_ms = 60;
         test::TestServer ts(test::make_reply_cfg("timeout-test", fmt, "</think>ok<|im_end|>"), fmt, opts);
-        test::SocketGuard sock(test::connect_raw(ts.server.port()));
+        test::OwnedSocket sock(test::connect_raw(ts.server.port()));
         test::send_all(sock.fd, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\n\r\n{");
         const std::string head = recv_response_head(sock.fd, 3000);
         SEPPIA_TEST_CHECK(head.find("HTTP/1.1 408") == 0);
@@ -448,7 +448,7 @@ void test_read_timeout_and_non_starving_parse_pool() {
         swap_cv.notify_all();
         slow_client.join();
 
-        std::thread drainer([&] { server.begin_drain(2.0); });
+        std::thread drainer([&] { server.start_drain(2.0); });
         std::thread stopper([&] { server.stop(); });
         drainer.join();
         stopper.join();
@@ -689,7 +689,7 @@ void test_multi_shard_accept_flood_shutdown_zero_fd_leak() {
     server.start();
     const int port = server.port();
 
-    std::vector<test::SocketGuard> conns;
+    std::vector<test::OwnedSocket> conns;
     conns.reserve(64);
     for (int i = 0; i < 64; ++i) {
         const socket_t fd = test::connect_raw(port);
@@ -756,7 +756,7 @@ void test_sse_rst_holds_lease_until_worker_exits_and_swap_pool_drain() {
             "Content-Length: " +
             std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
         {
-            test::SocketGuard sock(test::connect_raw(port));
+            test::OwnedSocket sock(test::connect_raw(port));
             test::send_all(sock.fd, req);
             std::string buf;
             char tmp[512];
@@ -773,7 +773,7 @@ void test_sse_rst_holds_lease_until_worker_exits_and_swap_pool_drain() {
         std::atomic<bool> drain_done{false};
         std::atomic<bool> drained_before_exit{false};
         std::thread drainer([&] {
-            (void)server.begin_drain(5.0);
+            (void)server.start_drain(5.0);
             if (!worker_exited.load(std::memory_order_acquire)) {
                 drained_before_exit.store(true, std::memory_order_release);
             }
@@ -833,7 +833,7 @@ void test_sse_rst_holds_lease_until_worker_exits_and_swap_pool_drain() {
         SEPPIA_TEST_CHECK(in_factory_f.wait_for(std::chrono::seconds(5)) ==
                           std::future_status::ready);
 
-        std::thread drainer([&] { (void)server.begin_drain(5.0); });
+        std::thread drainer([&] { (void)server.start_drain(5.0); });
         release_factory_p.set_value();
         drainer.join();
         lazy_client.join();
@@ -841,7 +841,7 @@ void test_sse_rst_holds_lease_until_worker_exits_and_swap_pool_drain() {
     }
 }
 
-void rst_close_socket(test::SocketGuard& sock) noexcept {
+void rst_close_socket(test::OwnedSocket& sock) noexcept {
     if (sock.fd == INVALID_SOCKET) return;
     struct linger lg{};
     lg.l_onoff = 1;
@@ -863,7 +863,7 @@ void test_f4d_reactor_half_close_compaction_exceptions_and_stop_order() {
         const int port = ts.server.port();
 
         auto run_half_closed = [&](const std::string& raw_req) {
-            test::SocketGuard sock(test::connect_raw(port));
+            test::OwnedSocket sock(test::connect_raw(port));
             test::send_all(sock.fd, raw_req);
             (void)::shutdown(sock.fd, 1);
             std::string resp;
@@ -907,10 +907,14 @@ void test_f4d_reactor_half_close_compaction_exceptions_and_stop_order() {
         aopts.reactor_shards = 1;
         aopts.parse_threads = 2;
         aopts.write_ring_bytes = 4096;
-        serve::AsyncServer srv(
-            aopts, [](const serve::HttpRequest&) { return false; },
-            [](const serve::HttpRequest&) { return serve::HttpResponse{}; },
-            [&](serve::HttpRequest req, serve::AsyncResponseHandle handle) {
+        struct TestRoutes final : serve::HttpRoutes {
+            std::atomic<int>& pump_disconnects;
+            std::atomic<int>& chunk_counter;
+            TestRoutes(std::atomic<int>& disconnects_in, std::atomic<int>& counter_in)
+                : pump_disconnects(disconnects_in), chunk_counter(counter_in) {}
+            bool is_fast(const serve::HttpRequest&) const noexcept override { return false; }
+            serve::HttpResponse on_fast(const serve::HttpRequest&) override { return {}; }
+            void on_async(serve::HttpRequest req, serve::AsyncResponseHandle handle) override {
                 if (req.path == "/throw_async") {
                     throw std::runtime_error("async boom");
                 }
@@ -949,7 +953,9 @@ void test_f4d_reactor_half_close_compaction_exceptions_and_stop_order() {
                 r.status = 200;
                 r.body = "{}";
                 handle.send(std::move(r));
-            });
+            }
+        } routes{pump_disconnects, chunk_counter};
+        serve::AsyncServer srv(aopts, routes);
         SEPPIA_TEST_CHECK(srv.bind("127.0.0.1", 0));
         srv.start();
         const int port = srv.port();
@@ -1015,7 +1021,7 @@ void test_f4d_abort_backpressure_keepalive_sync_drain_and_metrics() {
         SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
         server.start();
 
-        test::SocketGuard sock(test::connect_raw(server.port()));
+        test::OwnedSocket sock(test::connect_raw(server.port()));
         const int small_buf = 4096;
         (void)::setsockopt(sock.fd, SOL_SOCKET, SO_RCVBUF,
                            reinterpret_cast<const char*>(&small_buf), sizeof(small_buf));
@@ -1061,7 +1067,7 @@ void test_f4d_abort_backpressure_keepalive_sync_drain_and_metrics() {
     }
 
     // C07-02: Healthy stream:false (600 tokens) drains via dedicated SyncDrainPool even if
-    // ParsePool is busy, and url::fetch polls CancelToken in short slices on a tarpit socket.
+    // parse TaskPool is busy, and url::fetch polls CancelToken in short slices on a tarpit socket.
     {
         LatchEngine eng(
             "sync-drain-600", 2,
@@ -1207,10 +1213,10 @@ void test_f4d_abort_backpressure_keepalive_sync_drain_and_metrics() {
                        std::string("error"));
         SEPPIA_TEST_CHECK(hist.at("recent_requests")[0].at("generated_tokens").get<int>() >= 50);
         // 50 completion tokens + prompt tokens charged against tpm_limit=100 -> 60 prompt tokens must be 429!
-        SEPPIA_TEST_CHECK(!server.rate_limiter().try_admit_tpm(60).allowed);
+        SEPPIA_TEST_CHECK(!server.rate_limit().try_admit_tpm(60).allowed);
 
         // 2) CancelReason::timeout -> HTTP 504 (NEVER HTTP 200!).
-        server.rate_limiter().set_limits(0, 0);
+        server.rate_limit().set_limits(0, 0);
         mode.store(0, std::memory_order_release);
         std::atomic<int> timeout_status{0};
         std::thread timeout_cli([&] {
@@ -1251,7 +1257,7 @@ void test_f4d_abort_backpressure_keepalive_sync_drain_and_metrics() {
         server.stop();
     }
 
-    // C07-08: Queued SwapPool requests are visible to GET /admin/requests and RST drops them cleanly.
+    // C07-08: Queued swap TaskPool requests are visible to GET /admin/requests and RST drops them cleanly.
     {
         std::promise<void> in_factory_p;
         auto in_factory_f = in_factory_p.get_future();
@@ -1285,9 +1291,9 @@ void test_f4d_abort_backpressure_keepalive_sync_drain_and_metrics() {
 
         const std::string body =
             test::chat_req("swap-vis", "hi", {{"stream", false}, {"max_tokens", 8}}).dump();
-        std::vector<test::SocketGuard> clients;
+        std::vector<test::OwnedSocket> clients;
         for (int i = 0; i < 6; ++i) {
-            test::SocketGuard s(test::connect_raw(server.port()));
+            test::OwnedSocket s(test::connect_raw(server.port()));
             const std::string req =
                 "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                 "X-Request-Id: swap-req-" + std::to_string(i) + "\r\n"
@@ -1367,7 +1373,7 @@ void test_f4d_abort_backpressure_keepalive_sync_drain_and_metrics() {
             "Content-Type: application/json\r\nContent-Length: " +
             std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
 
-        test::SocketGuard sock(test::connect_raw(server.port()));
+        test::OwnedSocket sock(test::connect_raw(server.port()));
         test::send_all(sock.fd, http_req);
 
         std::string stream_buf;
@@ -1476,10 +1482,10 @@ void test_sse_no_lost_terminal_wake_between_record_stats_and_finish() {
             gate_cv.wait_for(lk, std::chrono::milliseconds(50), [&] { return client_saw_sse; });
         }
     });
-    struct SinkGuard {
+    struct SinkScope {
         log::EntrySinkId id;
-        ~SinkGuard() noexcept { log::remove_entry_sink(id); }
-    } sink_guard{sink_id};
+        ~SinkScope() noexcept { log::remove_entry_sink(id); }
+    } sink_scope{sink_id};
 
     std::atomic<bool> stop_noise{false};
     std::vector<std::thread> noise;
@@ -1490,16 +1496,16 @@ void test_sse_no_lost_terminal_wake_between_record_stats_and_finish() {
             }
         });
     }
-    struct NoiseGuard {
+    struct NoiseScope {
         std::atomic<bool>& stop;
         std::vector<std::thread>& threads;
-        ~NoiseGuard() noexcept {
+        ~NoiseScope() noexcept {
             stop.store(true, std::memory_order_release);
             for (auto& w : threads) {
                 if (w.joinable()) w.join();
             }
         }
-    } noise_guard{stop_noise, noise};
+    } noise_scope{stop_noise, noise};
 
     const Json req{
         {"model", "wake-race-model"},
@@ -1776,7 +1782,7 @@ void test_sse_stream_16_thread_concurrent_cancel_disconnect() {
             return serve::PumpStatus::more;
         }
 
-        bool abort_if_stalled() override {
+        bool check_stall() override {
             return mode == Mode::stall_abort && stall_armed.load(std::memory_order_acquire);
         }
 
@@ -1799,10 +1805,14 @@ void test_sse_stream_16_thread_concurrent_cancel_disconnect() {
     aopts.max_connections = 256;
     aopts.write_ring_bytes = 2048;
 
-    serve::AsyncServer srv(
-        aopts, [](const serve::HttpRequest&) { return false; },
-        [](const serve::HttpRequest&) { return serve::HttpResponse{}; },
-        [&](serve::HttpRequest req, serve::AsyncResponseHandle handle) {
+    struct StressRoutes final : serve::HttpRoutes {
+        std::mutex& reg_mu;
+        std::vector<std::shared_ptr<StressStream>>& all_streams;
+        StressRoutes(std::mutex& mu_in, std::vector<std::shared_ptr<StressStream>>& streams_in)
+            : reg_mu(mu_in), all_streams(streams_in) {}
+        bool is_fast(const serve::HttpRequest&) const noexcept override { return false; }
+        serve::HttpResponse on_fast(const serve::HttpRequest&) override { return {}; }
+        void on_async(serve::HttpRequest req, serve::AsyncResponseHandle handle) override {
             StressStream::Mode mode = StressStream::Mode::clean;
             if (req.path == "/cancel") mode = StressStream::Mode::cancel_mid;
             else if (req.path == "/abort") mode = StressStream::Mode::abort_mid;
@@ -1815,7 +1825,9 @@ void test_sse_stream_16_thread_concurrent_cancel_disconnect() {
             }
             handle.start_sse(stream, {{"X-Stress-Mode", req.path}});
             stream->push_frame("data: hello\n\n", false, false);
-        });
+        }
+    } routes{reg_mu, all_streams};
+    serve::AsyncServer srv(aopts, routes);
 
     SEPPIA_TEST_CHECK(srv.bind("127.0.0.1", 0));
     srv.start();
@@ -1877,7 +1889,7 @@ void test_sse_stream_16_thread_concurrent_cancel_disconnect() {
                         clean_ok.fetch_add(1, std::memory_order_relaxed);
                     }
                 } else if (kind == 1) {
-                    test::SocketGuard sock(test::connect_raw(port));
+                    test::OwnedSocket sock(test::connect_raw(port));
                     test::send_all(
                         sock.fd,
                         "GET /cancel HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
@@ -1895,7 +1907,7 @@ void test_sse_stream_16_thread_concurrent_cancel_disconnect() {
                         abort_ok.fetch_add(1, std::memory_order_relaxed);
                     }
                 } else {
-                    test::SocketGuard sock(test::connect_raw(port));
+                    test::OwnedSocket sock(test::connect_raw(port));
                     const int small_buf = 4096;
                     (void)::setsockopt(sock.fd, SOL_SOCKET, SO_RCVBUF,
                                        reinterpret_cast<const char*>(&small_buf),
@@ -1968,7 +1980,7 @@ int run_bench_server(int port, double token_delay_ms, int max_queue, int max_con
     while (!signals.is_signaled()) {
         (void)signals.wait(500);
     }
-    server.begin_drain(5.0);
+    server.start_drain(5.0);
     server.stop();
     return 0;
 }

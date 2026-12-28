@@ -256,21 +256,21 @@ struct TestServer {
     }
 };
 
-struct SocketGuard {
+struct OwnedSocket {
     socket_t fd = INVALID_SOCKET;
-    ~SocketGuard() noexcept { close(); }
+    ~OwnedSocket() noexcept { close(); }
     void close() noexcept {
         if (fd != INVALID_SOCKET) {
             httplib::detail::close_socket(fd);
             fd = INVALID_SOCKET;
         }
     }
-    SocketGuard() = default;
-    explicit SocketGuard(socket_t s) noexcept : fd(s) {}
-    SocketGuard(const SocketGuard&) = delete;
-    SocketGuard& operator=(const SocketGuard&) = delete;
-    SocketGuard(SocketGuard&& o) noexcept : fd(std::exchange(o.fd, INVALID_SOCKET)) {}
-    SocketGuard& operator=(SocketGuard&& o) noexcept {
+    OwnedSocket() = default;
+    explicit OwnedSocket(socket_t s) noexcept : fd(s) {}
+    OwnedSocket(const OwnedSocket&) = delete;
+    OwnedSocket& operator=(const OwnedSocket&) = delete;
+    OwnedSocket(OwnedSocket&& o) noexcept : fd(std::exchange(o.fd, INVALID_SOCKET)) {}
+    OwnedSocket& operator=(OwnedSocket&& o) noexcept {
         if (this != &o) {
             close();
             fd = std::exchange(o.fd, INVALID_SOCKET);

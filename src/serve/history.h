@@ -99,10 +99,10 @@ struct MinMaxBucket {
 Json stats_json(const LiveStats& stats, const SchedulerStats& queue,
                 const telemetry::Snapshot* tel_opt = nullptr, int device_index = 0);
 
-RequestRecord build_request_record(const Job& job, std::string_view model_id,
-                                   std::string_view protocol, const GenerateStats& stats,
-                                   int output_tokens, double e2e_s, double ttft_s,
-                                   double spec_rate, const std::optional<std::string>& finish_str);
+RequestRecord make_request_record(const Job& job, std::string_view model_id,
+                                  std::string_view protocol, const GenerateStats& stats,
+                                  int output_tokens, double e2e_s, double ttft_s,
+                                  double spec_rate, const std::optional<std::string>& finish_str);
 
 class StatsHistory {
   public:
@@ -140,12 +140,12 @@ class StatsHistory {
     Json history_json(const Metrics* metrics = nullptr) const;
 
   private:
-    struct SseBroker;
+    struct SseHub;
     struct SseClient final : SseStream {
         std::mutex mu;
         std::deque<std::string> frames;
         AsyncResponseHandle handle;
-        std::weak_ptr<SseBroker> broker;
+        std::weak_ptr<SseHub> hub;
         int max_events = 0;
         int emitted = 0;
         bool closed = false;
@@ -154,7 +154,7 @@ class StatsHistory {
         void on_disconnect() override;
     };
 
-    struct SseBroker {
+    struct SseHub {
         mutable std::mutex mu;
         bool closed = false;
         std::vector<std::shared_ptr<SseClient>> subscribers;
@@ -176,7 +176,7 @@ class StatsHistory {
     MinMaxBucket hot_minmax_{};
     std::string last_error_;
 
-    std::shared_ptr<SseBroker> broker_;
+    std::shared_ptr<SseHub> hub_;
 
     std::mutex sampler_lifecycle_mu_;
     std::mutex sampler_mu_;

@@ -1829,7 +1829,7 @@ void test_models_preset() {
         SEPPIA_TEST_CHECK(!has(toggle_plan.models[0], "--cache-isolation=TENANT"));
         SEPPIA_TEST_CHECK(!has(toggle_plan.models[0], "--spec"));
         SEPPIA_TEST_CHECK(has(toggle_plan.models[1], "--spec"));
-        const auto specs = cli::build_preset_specs(toggle_plan, ap, {}, false);
+        const auto specs = cli::plan_preset_specs(toggle_plan, ap, {}, false);
         SEPPIA_TEST_EQ(specs.size(), std::size_t{2});
         SEPPIA_TEST_CHECK(specs[0].engine_options.cache_isolation == tier::CacheIsolation::tenant);
         SEPPIA_TEST_EQ(specs[0].engine_options.model_path, os::path_from_utf8("/m/caf\xC3\xA9.gguf"));
@@ -1869,7 +1869,7 @@ void test_models_preset() {
             ap.parse_or_throw(static_cast<int>(av.size()), const_cast<char**>(av.data()));
             std::vector<std::string> tokens;
             for (const char* a : cli_args) tokens.emplace_back(a);
-            return cli::build_preset_specs(cli::resolve_preset(pf, ap), ap, tokens, zdr);
+            return cli::plan_preset_specs(cli::resolve_preset(pf, ap), ap, tokens, zdr);
         };
         auto specs = specs_for({"--models-preset", "x.ini"});
         SEPPIA_TEST_EQ(specs.size(), std::size_t{2});

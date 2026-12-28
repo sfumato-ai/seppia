@@ -257,7 +257,7 @@ void test_orthogonal_host_pin_limit_and_tier_parity() {
             &admission::Limit::resource);
         SEPPIA_TEST_CHECK(pin_lim != plan.observed.limits.end());
 
-        const std::size_t tier_budget = tier::detail::resolve_auto_host_budget(
+        const std::size_t tier_budget = tier::detail::plan_auto_host_budget(
             tier::detail::AutoHostBudgetInput{
                 .mem = host.mem,
                 .currently_pinned_bytes = 0,

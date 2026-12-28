@@ -8,7 +8,7 @@
 
 namespace seppia::serve {
 
-struct TraceContext {
+struct Trace {
     std::array<uint8_t, 16> trace_id{};
     std::array<uint8_t, 8> span_id{};
     std::array<uint8_t, 8> parent_span_id{};
@@ -16,11 +16,11 @@ struct TraceContext {
     bool from_header = false;
 };
 
-static_assert(std::is_trivially_copyable_v<TraceContext>);
+static_assert(std::is_trivially_copyable_v<Trace>);
 
-TraceContext parse_or_create_traceparent(std::string_view header);
-std::string format_traceparent(const TraceContext& ctx);
-std::string trace_id_hex(const TraceContext& ctx);
-std::string span_id_hex(const TraceContext& ctx);
+Trace parse_traceparent(std::string_view header);
+std::string format_traceparent(const Trace& trace);
+std::string trace_id_hex(const Trace& trace);
+std::string span_id_hex(const Trace& trace);
 
 }  // namespace seppia::serve

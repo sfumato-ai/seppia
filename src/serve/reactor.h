@@ -28,7 +28,6 @@ struct AsyncServerOptions {
     std::size_t write_ring_bytes = 12288;
     int parse_threads = 0;
     int reactor_shards = 1;
-    std::function<void(int status)> on_reject;
 };
 
 struct ServerStats {
@@ -66,11 +65,11 @@ struct HttpResponse {
 struct SseStream {
     virtual ~SseStream() = default;
     virtual PumpStatus pump(std::string& out) = 0;
-    virtual bool abort_if_stalled() { return false; }
+    virtual bool check_stall() { return false; }
     virtual void on_disconnect() {}
 };
 
-struct ConnState {
+struct Conn {
     enum class Phase : uint8_t {
         reading_headers,
         reading_body,
@@ -99,15 +98,15 @@ struct ConnState {
     std::string read_buf;
     std::string decoded_body;
     WriteBuf write_buf;
-    HttpRequest pending_req;
+    HttpRequest pending_request;
     std::shared_ptr<SseStream> sse;
     std::function<void()> disconnect_cb;
     std::shared_ptr<std::atomic<bool>> closed_flag;
 };
 
-static_assert(sizeof(ConnState) <= 4096);
+static_assert(sizeof(Conn) <= 4096);
 
-struct HttpHeadParseResult {
+struct HttpHeadParse {
     enum class Status : uint8_t {
         incomplete,
         ok,
@@ -123,8 +122,8 @@ struct HttpHeadParseResult {
     HttpRequest request;
 };
 
-HttpHeadParseResult parse_http_request_head(std::string_view raw, std::size_t max_header_bytes,
-                                            std::size_t max_body_bytes);
+HttpHeadParse parse_http_request_head(std::string_view raw, std::size_t max_header_bytes,
+                                      std::size_t max_body_bytes);
 
 class AsyncResponseHandle {
   public:
@@ -148,14 +147,17 @@ class AsyncResponseHandle {
     std::shared_ptr<std::atomic<bool>> closed_;
 };
 
-using FastRoutePredicate = std::function<bool(const HttpRequest&)>;
-using FastRouteFn = std::function<HttpResponse(const HttpRequest&)>;
-using AsyncRouteFn = std::function<void(HttpRequest, AsyncResponseHandle)>;
+struct HttpRoutes {
+    virtual ~HttpRoutes() = default;
+    virtual bool is_fast(const HttpRequest& request) const noexcept = 0;
+    virtual HttpResponse on_fast(const HttpRequest& request) = 0;
+    virtual void on_async(HttpRequest request, AsyncResponseHandle handle) = 0;
+    virtual void on_reject(int status) noexcept { (void)status; }
+};
 
 class AsyncServer {
   public:
-    AsyncServer(AsyncServerOptions options, FastRoutePredicate is_fast,
-                FastRouteFn fast_handler, AsyncRouteFn async_handler);
+    AsyncServer(AsyncServerOptions options, HttpRoutes& routes);
     ~AsyncServer() noexcept;
 
     AsyncServer(const AsyncServer&) = delete;

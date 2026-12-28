@@ -25,7 +25,7 @@ bool check_cache_control(const Json& obj, int& total_breakpoints) {
     if (!it->is_object()) {
         throw BadRequest("'cache_control' must be an object", "cache_control");
     }
-    const std::string* type = str_at(*it, "type");
+    const std::string* type = string_at(*it, "type");
     if (type == nullptr || *type != "ephemeral") {
         throw BadRequest("unsupported 'cache_control.type': expected 'ephemeral'", "cache_control");
     }
@@ -65,10 +65,10 @@ bool convert_anthropic_user_blocks(const Json& blocks, Json& out_messages, int& 
             throw BadRequest("user content block must be a string or an object", "messages");
         }
         if (check_cache_control(block, total_breakpoints)) has_bp = true;
-        const std::string* type = str_at(block, "type");
+        const std::string* type = string_at(block, "type");
         if (type && *type == "tool_result") {
             flush_user();
-            const std::string* call_id = str_at(block, "tool_use_id");
+            const std::string* call_id = string_at(block, "tool_use_id");
             if (!call_id || call_id->empty()) {
                 throw BadRequest("tool_result block requires 'tool_use_id'", "messages");
             }
@@ -97,9 +97,9 @@ bool convert_anthropic_user_blocks(const Json& blocks, Json& out_messages, int& 
         } else if (type && *type == "image") {
             user_parts.push_back(block);
         } else if (type && *type == "text") {
-            const std::string* t = str_at(block, "text");
-            if (!t) throw BadRequest("text block requires string 'text'", "messages");
-            user_parts.push_back(Json{{"type", "text"}, {"text", *t}});
+            const std::string* text = string_at(block, "text");
+            if (!text) throw BadRequest("text block requires string 'text'", "messages");
+            user_parts.push_back(Json{{"type", "text"}, {"text", *text}});
         } else {
             throw BadRequest(
                 "unsupported content block type: " + (type ? *type : std::string("<missing>")),
@@ -125,21 +125,23 @@ bool convert_anthropic_assistant_blocks(const Json& blocks, Json& out_messages,
             throw BadRequest("assistant content block must be a string or an object", "messages");
         }
         if (check_cache_control(block, total_breakpoints)) has_bp = true;
-        const std::string* type = str_at(block, "type");
+        const std::string* type = string_at(block, "type");
         if (type && *type == "text") {
-            const std::string* t = str_at(block, "text");
-            if (!t) throw BadRequest("text block requires string 'text'", "messages");
-            text += *t;
+            const std::string* text_value = string_at(block, "text");
+            if (!text_value) throw BadRequest("text block requires string 'text'", "messages");
+            text += *text_value;
         } else if (type && *type == "thinking") {
-            const std::string* t = str_at(block, "thinking");
-            if (!t) throw BadRequest("thinking block requires string 'thinking'", "messages");
-            thinking += *t;
+            const std::string* thinking_value = string_at(block, "thinking");
+            if (!thinking_value) {
+                throw BadRequest("thinking block requires string 'thinking'", "messages");
+            }
+            thinking += *thinking_value;
         } else if (type && *type == "redacted_thinking") {
-            const std::string* data = str_at(block, "data");
+            const std::string* data = string_at(block, "data");
             if (!data) throw BadRequest("redacted_thinking block requires string 'data'", "messages");
         } else if (type && *type == "tool_use") {
-            const std::string* id = str_at(block, "id");
-            const std::string* name = str_at(block, "name");
+            const std::string* id = string_at(block, "id");
+            const std::string* name = string_at(block, "name");
             if (!id || !name) throw BadRequest("tool_use block requires 'id' and 'name'", "messages");
             const auto input_it = block.find("input");
             if (input_it != block.end() && !input_it->is_null() && !input_it->is_object()) {
@@ -178,141 +180,123 @@ AnthropicInputUsage split_anthropic_input(int prompt_tokens, int cached_tokens,
     return {total - cache_read - cache_creation, cache_read, cache_creation};
 }
 
-class AnthropicSseWriter final : public SseWriter {
-  public:
-    AnthropicSseWriter(SseSink& sink, std::string_view job_id, std::string_view model_id,
-                       int input_tokens)
-        : sink_(sink), job_id_(job_id), model_id_(model_id), prompt_tokens_(input_tokens) {}
-
-    void on_prefill_ready(int cached_tokens, int cache_created_tokens) override {
-        set_cache_usage(cached_tokens, cache_created_tokens);
-        ensure_started(cached_tokens_, cache_created_tokens_);
-    }
-
-    void set_cache_usage(int cached_tokens, int cache_created_tokens) override {
-        cached_tokens_ = cached_tokens;
-        cache_created_tokens_ = cache_created_tokens;
-    }
-
-    void write_delta(const text::Delta& d, int) override {
-        ensure_started(cached_tokens_, cache_created_tokens_);
-        if (!d.reasoning_content.empty()) {
-            if (block_ != Block::thinking) {
-                open_block(Block::thinking, {{"type", "thinking"}, {"thinking", ""}, {"signature", ""}});
-            }
-            emit_delta({{"type", "thinking_delta"}, {"thinking", d.reasoning_content}});
-        }
-        if (!d.content.empty()) {
-            if (block_ != Block::text) open_block(Block::text, {{"type", "text"}, {"text", ""}});
-            emit_delta({{"type", "text_delta"}, {"text", d.content}});
-        }
-        if (d.tool_call.has_value()) {
-            const text::ToolCallDelta& tc = *d.tool_call;
-            if (block_ != Block::tool || tc.index != active_tool_index_) {
-                active_tool_index_ = tc.index;
-                open_block(Block::tool,
-                           {{"type", "tool_use"},
-                            {"id", ensure_anthropic_tool_id(
-                                       tc.id.has_value() ? std::string_view(*tc.id) : std::string_view{},
-                                       tc.index)},
-                            {"name", tc.name.value_or("")},
-                            {"input", Json::object()}});
-            }
-            if (!tc.arguments.empty()) {
-                emit_delta({{"type", "input_json_delta"}, {"partial_json", tc.arguments}});
-            }
-        }
-    }
-
-    void finish(const std::optional<std::string>& finish_reason,
-                const std::optional<std::string>& stop_sequence, int output_tokens,
-                int cached_tokens, int, int cache_created_tokens) override {
-        ensure_started(cached_tokens, cache_created_tokens);
-        if (!emitted_any_block_) open_block(Block::text, {{"type", "text"}, {"text", ""}});
-        close_block();
-        const AnthropicInputUsage u =
-            split_anthropic_input(prompt_tokens_, cached_tokens, cache_created_tokens);
-        const std::string sr = anthropic_stop_reason(finish_reason, stop_sequence.has_value());
-        emit("message_delta",
-             {{"delta",
-               {{"stop_reason", sr},
-                {"stop_sequence",
-                 (sr == "stop_sequence" && stop_sequence) ? Json(*stop_sequence) : Json(nullptr)}}},
-              {"usage",
-               {{"input_tokens", u.input_tokens},
-                {"output_tokens", output_tokens},
-                {"cache_read_input_tokens", u.cache_read_input_tokens},
-                {"cache_creation_input_tokens", u.cache_creation_input_tokens}}}});
-        emit("message_stop", Json::object());
-    }
-
-    void fail(std::string_view message, int, int status) override {
-        close_block();
-        sink_.write(sse_event_frame("error", anthropic_error_body(status, message)));
-    }
-
-  private:
-    enum class Block { none, thinking, text, tool };
-
-    void emit(std::string_view event, Json payload) {
-        payload["type"] = event;
-        sink_.write(sse_event_frame(event, payload));
-    }
-
-    void emit_delta(Json delta) {
-        emit("content_block_delta", {{"index", block_index_}, {"delta", std::move(delta)}});
-    }
-
-    void open_block(Block next, Json content_block) {
-        close_block();
-        ++block_index_;
-        block_ = next;
-        emitted_any_block_ = true;
-        emit("content_block_start",
-             {{"index", block_index_}, {"content_block", std::move(content_block)}});
-    }
-
-    void ensure_started(int cached_tokens, int cache_created_tokens) {
-        if (started_) return;
-        started_ = true;
-        const AnthropicInputUsage u =
-            split_anthropic_input(prompt_tokens_, cached_tokens, cache_created_tokens);
-        emit("message_start",
-             {{"message",
-               {{"id", "msg_" + job_id_},
-                {"type", "message"},
-                {"role", "assistant"},
-                {"model", model_id_},
-                {"content", Json::array()},
-                {"stop_reason", nullptr},
-                {"stop_sequence", nullptr},
-                {"usage",
-                 {{"input_tokens", u.input_tokens},
-                  {"output_tokens", 0},
-                  {"cache_read_input_tokens", u.cache_read_input_tokens},
-                  {"cache_creation_input_tokens", u.cache_creation_input_tokens}}}}}});
-    }
-
-    void close_block() {
-        if (block_ == Block::none) return;
-        emit("content_block_stop", {{"index", block_index_}});
-        block_ = Block::none;
-    }
-
-    SseSink& sink_;
-    std::string job_id_;
-    std::string model_id_;
-    int prompt_tokens_ = 0;
-    int cached_tokens_ = 0;
-    int cache_created_tokens_ = 0;
-    bool started_ = false;
-    Block block_ = Block::none;
-    bool emitted_any_block_ = false;
-    int block_index_ = -1;
-    int active_tool_index_ = -1;
-};
-
 }  // namespace
+
+AnthropicSse::AnthropicSse(std::string_view job_id, std::string_view model_id, int input_tokens)
+    : job_id_(job_id), model_id_(model_id), prompt_tokens_(input_tokens) {}
+
+void AnthropicSse::on_prefill_ready(std::string& out, int cached_tokens, int cache_created_tokens) {
+    set_cache_usage(cached_tokens, cache_created_tokens);
+    ensure_started(out, cached_tokens_, cache_created_tokens_);
+}
+
+void AnthropicSse::set_cache_usage(int cached_tokens, int cache_created_tokens) noexcept {
+    cached_tokens_ = cached_tokens;
+    cache_created_tokens_ = cache_created_tokens;
+}
+
+void AnthropicSse::write_delta(std::string& out, const text::Delta& delta, int) {
+    ensure_started(out, cached_tokens_, cache_created_tokens_);
+    if (!delta.reasoning_content.empty()) {
+        if (block_ != Block::thinking) {
+            open_block(out, Block::thinking,
+                       {{"type", "thinking"}, {"thinking", ""}, {"signature", ""}});
+        }
+        emit_delta(out, {{"type", "thinking_delta"}, {"thinking", delta.reasoning_content}});
+    }
+    if (!delta.content.empty()) {
+        if (block_ != Block::text) open_block(out, Block::text, {{"type", "text"}, {"text", ""}});
+        emit_delta(out, {{"type", "text_delta"}, {"text", delta.content}});
+    }
+    if (delta.tool_call.has_value()) {
+        const text::ToolCallDelta& tc = *delta.tool_call;
+        if (block_ != Block::tool || tc.index != active_tool_index_) {
+            active_tool_index_ = tc.index;
+            open_block(out, Block::tool,
+                       {{"type", "tool_use"},
+                        {"id", ensure_anthropic_tool_id(
+                                   tc.id.has_value() ? std::string_view(*tc.id) : std::string_view{},
+                                   tc.index)},
+                        {"name", tc.name.value_or("")},
+                        {"input", Json::object()}});
+        }
+        if (!tc.arguments.empty()) {
+            emit_delta(out, {{"type", "input_json_delta"}, {"partial_json", tc.arguments}});
+        }
+    }
+}
+
+void AnthropicSse::finish(std::string& out, const std::optional<std::string>& finish_reason,
+                          const std::optional<std::string>& stop_sequence, int output_tokens,
+                          int cached_tokens, int, int cache_created_tokens) {
+    ensure_started(out, cached_tokens, cache_created_tokens);
+    if (!emitted_any_block_) open_block(out, Block::text, {{"type", "text"}, {"text", ""}});
+    close_block(out);
+    const AnthropicInputUsage usage =
+        split_anthropic_input(prompt_tokens_, cached_tokens, cache_created_tokens);
+    const std::string stop_reason = anthropic_stop_reason(finish_reason, stop_sequence.has_value());
+    emit(out, "message_delta",
+         {{"delta",
+           {{"stop_reason", stop_reason},
+            {"stop_sequence",
+             (stop_reason == "stop_sequence" && stop_sequence) ? Json(*stop_sequence) : Json(nullptr)}}},
+          {"usage",
+           {{"input_tokens", usage.input_tokens},
+            {"output_tokens", output_tokens},
+            {"cache_read_input_tokens", usage.cache_read_input_tokens},
+            {"cache_creation_input_tokens", usage.cache_creation_input_tokens}}}});
+    emit(out, "message_stop", Json::object());
+}
+
+void AnthropicSse::fail(std::string& out, std::string_view message, int, int status) {
+    close_block(out);
+    out.append(sse_event_frame("error", anthropic_error_body(status, message)));
+}
+
+void AnthropicSse::emit(std::string& out, std::string_view event, Json payload) {
+    payload["type"] = event;
+    out.append(sse_event_frame(event, payload));
+}
+
+void AnthropicSse::emit_delta(std::string& out, Json delta) {
+    emit(out, "content_block_delta", {{"index", block_index_}, {"delta", std::move(delta)}});
+}
+
+void AnthropicSse::open_block(std::string& out, Block next, Json content_block) {
+    close_block(out);
+    ++block_index_;
+    block_ = next;
+    emitted_any_block_ = true;
+    emit(out, "content_block_start",
+         {{"index", block_index_}, {"content_block", std::move(content_block)}});
+}
+
+void AnthropicSse::ensure_started(std::string& out, int cached_tokens, int cache_created_tokens) {
+    if (started_) return;
+    started_ = true;
+    const AnthropicInputUsage usage =
+        split_anthropic_input(prompt_tokens_, cached_tokens, cache_created_tokens);
+    emit(out, "message_start",
+         {{"message",
+           {{"id", "msg_" + job_id_},
+            {"type", "message"},
+            {"role", "assistant"},
+            {"model", model_id_},
+            {"content", Json::array()},
+            {"stop_reason", nullptr},
+            {"stop_sequence", nullptr},
+            {"usage",
+             {{"input_tokens", usage.input_tokens},
+              {"output_tokens", 0},
+              {"cache_read_input_tokens", usage.cache_read_input_tokens},
+              {"cache_creation_input_tokens", usage.cache_creation_input_tokens}}}}}});
+}
+
+void AnthropicSse::close_block(std::string& out) {
+    if (block_ == Block::none) return;
+    emit(out, "content_block_stop", {{"index", block_index_}});
+    block_ = Block::none;
+}
 
 Json anthropic_to_chat_body(const Json& body, bool require_max_tokens,
                             CacheBreakpointPlan* cache_plan_out) {
@@ -343,8 +327,9 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens,
         if (sys->is_array()) {
             for (const Json& block : *sys) {
                 if (block.is_object()) {
-                    if (const std::string* bt = str_at(block, "type");
-                        bt && (*bt == "image" || *bt == "image_url" || *bt == "input_image")) {
+                    if (const std::string* block_type = string_at(block, "type");
+                        block_type && (*block_type == "image" || *block_type == "image_url" ||
+                                       *block_type == "input_image")) {
                         throw BadRequest("image content blocks are not supported in 'system'",
                                          "system");
                     }
@@ -395,7 +380,7 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens,
     }
     for (const Json& m : *msgs_it) {
         if (!m.is_object()) throw BadRequest("each message must be an object", "messages");
-        const std::string* role = str_at(m, "role");
+        const std::string* role = string_at(m, "role");
         if (!role) throw BadRequest("each message must have a string 'role'", "messages");
         bool msg_bp = check_cache_control(m, total_breakpoints);
         const auto content_it = m.find("content");
@@ -438,12 +423,12 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens,
                 }
                 if (dp->get<bool>()) out["parallel_tool_calls"] = false;
             }
-            const std::string* type = str_at(*tc, "type");
+            const std::string* type = string_at(*tc, "type");
             if (type && *type == "auto") out["tool_choice"] = "auto";
             else if (type && *type == "any") out["tool_choice"] = "required";
             else if (type && *type == "none") out["tool_choice"] = "none";
             else if (type && *type == "tool") {
-                const std::string* name = str_at(*tc, "name");
+                const std::string* name = string_at(*tc, "name");
                 if (!name || name->empty()) {
                     throw BadRequest("'tool_choice.name' is required when type is 'tool'",
                                      "tool_choice");
@@ -459,7 +444,7 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens,
 
     if (const auto th = body.find("thinking"); th != body.end() && !th->is_null()) {
         if (!th->is_object()) throw BadRequest("'thinking' must be an object", "thinking");
-        const std::string* type = str_at(*th, "type");
+        const std::string* type = string_at(*th, "type");
         if (!type) throw BadRequest("'thinking.type' must be a string", "thinking");
         if (*type == "disabled") {
             if (const auto bt = th->find("budget_tokens"); bt != th->end() && !bt->is_null()) {
@@ -491,7 +476,7 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens,
             if (!fmt->is_object()) {
                 throw BadRequest("'output_config.format' must be an object", "output_config");
             }
-            const std::string* type = str_at(*fmt, "type");
+            const std::string* type = string_at(*fmt, "type");
             if (!type) {
                 throw BadRequest("'output_config.format.type' must be a string", "output_config");
             }
@@ -597,11 +582,6 @@ Json anthropic_error_body(int status, std::string_view message) {
                        : status == 503 ? "overloaded_error"
                                        : "api_error";
     return Json{{"type", "error"}, {"error", {{"type", kind}, {"message", message}}}};
-}
-
-std::unique_ptr<SseWriter> make_anthropic_sse_writer(SseSink& sink, std::string_view job_id,
-                                                     std::string_view model_id, int input_tokens) {
-    return std::make_unique<AnthropicSseWriter>(sink, job_id, model_id, input_tokens);
 }
 
 }  // namespace seppia::serve

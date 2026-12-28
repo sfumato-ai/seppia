@@ -1,8 +1,7 @@
-#include "serve/openapi.h"
+#include "serve/routes.h"
 
 #include "serve/i18n.h"
 #include "serve/openai.h"
-#include "serve/routes.h"
 #include "seppia/types.h"
 
 #include <initializer_list>
@@ -485,8 +484,8 @@ void add_admin_schemas(Json& schemas) {
         {"status", "model", "adapter_id"});
 }
 
-Json build_openapi_path_item(const RouteSpec& route, const Json& pub_auth, const Json& admin_auth,
-                             const Json& lang_params) {
+Json format_openapi_path_item(const RouteSpec& route, const Json& pub_auth, const Json& admin_auth,
+                              const Json& lang_params) {
     static constexpr std::string_view k_admin_unauth = "Missing or invalid admin API key";
     auto make_ready = [&](std::string_view op_id) {
         Json op = make_get_op(op_id, "Readiness probe", "Health", "Server is ready",
@@ -687,7 +686,7 @@ Json build_openapi_path_item(const RouteSpec& route, const Json& pub_auth, const
     return Json::object();
 }
 
-Json build_openapi_spec() {
+Json format_openapi_spec() {
     Json schemas = Json::object();
     add_core_schemas(schemas);
     add_openai_schemas(schemas);
@@ -701,7 +700,7 @@ Json build_openapi_spec() {
     for (const RouteSpec& route : k_http_routes) {
         if (!route.in_openapi) continue;
         paths[std::string(route.pattern)] =
-            build_openapi_path_item(route, pub_auth, admin_auth, lang_params);
+            format_openapi_path_item(route, pub_auth, admin_auth, lang_params);
     }
 
     return Json{
@@ -746,7 +745,7 @@ Json build_openapi_spec() {
 }  // namespace
 
 const std::string& openapi_spec_json() {
-    static const std::string k_cached = dump(build_openapi_spec());
+    static const std::string k_cached = dump(format_openapi_spec());
     return k_cached;
 }
 

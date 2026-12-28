@@ -211,10 +211,10 @@ void exercise_hot_stack_paths() {
         SEPPIA_TEST_EQ(plan.expert_layers.size(), static_cast<std::size_t>(cfg.num_layers));
     }
     {
-        const serve::TraceContext tc = serve::parse_or_create_traceparent("");
+        const serve::Trace tc = serve::parse_traceparent("");
         SEPPIA_TEST_EQ(serve::format_traceparent(tc).size(), std::size_t{55});
-        SEPPIA_TEST_EQ(serve::resolve_locale("", "", "ja-JP,ja;q=0.9", "en"), std::string_view("ja"));
-        serve::RateLimiter rl(100, 10000);
+        SEPPIA_TEST_EQ(serve::pick_locale("", "", "ja-JP,ja;q=0.9", "en"), std::string_view("ja"));
+        serve::RateLimit rl(100, 10000);
         SEPPIA_TEST_CHECK(rl.try_admit(64).allowed);
         serve::StatsHistory sh(64);
         serve::HistorySample hs{};

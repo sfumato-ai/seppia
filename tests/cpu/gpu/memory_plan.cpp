@@ -2847,7 +2847,7 @@ void test_combined_host_pin_and_kv_ctx_drafter_matrix() {
                     } else if (hc.mode == tier::HostMode::fixed_bytes) {
                         SEPPIA_TEST_EQ(plan.host_kv_budget_bytes, hc.budget_bytes);
                     } else {
-                        const std::size_t tier_budget = tier::detail::resolve_auto_host_budget(
+                        const std::size_t tier_budget = tier::detail::plan_auto_host_budget(
                             tier::detail::AutoHostBudgetInput{
                                 .mem = host.mem,
                                 .currently_pinned_bytes = fixed_host + plan.expert_ram_bytes,

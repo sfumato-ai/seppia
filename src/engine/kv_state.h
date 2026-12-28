@@ -43,8 +43,8 @@ enum class PageState : uint8_t {
 inline constexpr std::size_t k_page_state_count = 9;
 static_assert(static_cast<uint8_t>(PageState::Unmapped) == 0);
 static_assert(static_cast<uint8_t>(PageState::Poisoned) + 1 == k_page_state_count);
-static_assert(static_cast<uint8_t>(BlockState::Empty) == 0);
-static_assert(static_cast<uint8_t>(BlockState::Poisoned) + 1 == k_block_state_count);
+static_assert(static_cast<uint8_t>(BlockState::empty) == 0);
+static_assert(static_cast<uint8_t>(BlockState::poisoned) + 1 == k_block_state_count);
 
 enum class SlotState : uint8_t {
     Free = 0,
@@ -79,7 +79,6 @@ struct TierHandle {
 };
 
 static_assert(std::is_trivially_copyable_v<TierHandle>);
-static_assert(!std::is_polymorphic_v<TierHandle>);
 
 enum class ReuseMissReason : uint8_t {
     none_cold = 0,

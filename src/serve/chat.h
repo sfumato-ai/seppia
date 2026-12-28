@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/string_map.h"
 #include "engine/scheduler.h"
 #include "seppia/engine.h"
 #include "serve/admin.h"
@@ -18,7 +19,6 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -28,7 +28,6 @@
 #include <string>
 #include <string_view>
 #include <thread>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -66,22 +65,24 @@ struct ServerOptions {
     AsyncServerOptions http{};
 };
 
-int effective_thinking_budget(int max_new_tokens, std::optional<int> explicit_budget,
-                              int reserve_tokens, bool has_tools = false,
-                              int thinking_max_tokens = 0) noexcept;
+struct MultiModelVisionInput {
+    bool initial_has_vision = false;
+    bool explicit_vision_off = false;
+    bool use_preset = false;
+};
 
 ImageOptions effective_image_options(const ImageOptions& base, const Engine& engine);
-bool resolve_multi_model_images_enabled(std::span<const ModelSpec> specs, bool initial_has_vision,
-                                        bool explicit_vision_off, bool use_preset) noexcept;
+bool is_multi_model_vision_enabled(std::span<const ModelSpec> specs,
+                                   MultiModelVisionInput input) noexcept;
 
-class ChatDispatcher {
+class Chat {
   public:
-    ChatDispatcher(ModelRouter& router, Metrics& metrics, ServerOptions options = {},
-                   StatsHistory* stats_history = nullptr, RateLimiter* rate_limiter = nullptr);
-    ~ChatDispatcher();
+    Chat(ModelRouter& router, Metrics& metrics, ServerOptions options = {},
+         StatsHistory* stats_history = nullptr, RateLimit* rate_limit = nullptr);
+    ~Chat();
 
-    ChatDispatcher(const ChatDispatcher&) = delete;
-    ChatDispatcher& operator=(const ChatDispatcher&) = delete;
+    Chat(const Chat&) = delete;
+    Chat& operator=(const Chat&) = delete;
 
     const std::string& model_id() const noexcept { return default_model_id_; }
     int max_model_len() const noexcept;
@@ -97,18 +98,17 @@ class ChatDispatcher {
     Json live_stats_json() const;
 
     std::string protocol_for_job(std::string_view job_id) const;
-    std::vector<JobSnapshot> pending_in_flight_requests() const;
-    bool cancel_pending_request(std::string_view id,
-                                CancelReason reason = CancelReason::admin_cancel);
+    std::vector<JobSnapshot> pending_requests() const;
+    bool cancel_pending(std::string_view id, CancelReason reason = CancelReason::admin_cancel);
     void cancel_all_pending(CancelReason reason = CancelReason::shutdown) noexcept;
 
-    void handle_protocol(HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
-                         std::string req_id, TraceContext trace,
-                         std::vector<std::pair<std::string, std::string>> base_headers,
-                         std::string_view presented_api_key, DrainPin drain_pin = {});
-    void handle_count_tokens(HttpRequest req, AsyncResponseHandle handle,
+    void submit(HttpRequest request, AsyncResponseHandle handle, ApiProtocol protocol,
+                std::string request_id, Trace trace,
+                std::vector<std::pair<std::string, std::string>> base_headers,
+                std::string_view presented_api_key, RequestPin pin = {});
+    void submit_count_tokens(HttpRequest request, AsyncResponseHandle handle,
                              std::vector<std::pair<std::string, std::string>> base_headers,
-                             std::string_view presented_api_key = {}, DrainPin drain_pin = {});
+                             std::string_view presented_api_key = {}, RequestPin pin = {});
 
     void wait_drained(double timeout_s, const std::atomic<bool>* abort_wait = nullptr) noexcept;
     void wake_drain_waiters() noexcept;
@@ -119,6 +119,7 @@ class ChatDispatcher {
   private:
     struct ActivePin;
     struct JobKeepalive;
+    struct PendingCall;
     struct PendingSwapEntry;
     struct JobSession;
 
@@ -133,19 +134,15 @@ class ChatDispatcher {
     void send_caught_request_error(ApiProtocol protocol, const AsyncResponseHandle& handle,
                                    std::vector<std::pair<std::string, std::string>> base_headers,
                                    std::optional<std::string> grammar_param = std::nullopt);
-    void dispatch_protocol(HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
-                           std::string req_id, TraceContext trace,
-                           std::vector<std::pair<std::string, std::string>> base_headers,
-                           std::string_view presented_api_key, bool count_tokens_only,
-                           DrainPin drain_pin);
-    void enqueue_protocol_work(TaskPool& pool, std::string_view busy_msg, bool prefetch_media,
-                               HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
-                               std::string req_id, TraceContext trace,
-                               std::vector<std::pair<std::string, std::string>> base_headers,
-                               std::string_view presented_api_key, Json body,
-                               CacheBreakpointPlan cache_plan, std::string target_model,
-                               bool count_tokens_only, std::shared_ptr<ActivePin> active_pin);
+    void dispatch(HttpRequest request, AsyncResponseHandle handle, ApiProtocol protocol,
+                  std::string request_id, Trace trace,
+                  std::vector<std::pair<std::string, std::string>> base_headers,
+                  std::string_view presented_api_key, bool count_tokens_only, RequestPin pin);
+    void enqueue_work(TaskPool& pool, std::string_view busy_message, bool prefetch_media,
+                      PendingCall call);
 
+    bool try_cancel_queued_swap(const std::shared_ptr<PendingSwapEntry>& entry,
+                                CancelReason reason) noexcept;
     void register_job_protocol(const std::string& job_id, ApiProtocol protocol);
     void unregister_job_protocol(const std::string& job_id);
     void register_pending_swap(const std::shared_ptr<PendingSwapEntry>& entry);
@@ -155,30 +152,20 @@ class ChatDispatcher {
                           const std::optional<Clock::time_point>& first_token_at,
                           const std::optional<std::string>& finish_str);
 
-    bool parse_protocol_request(const ModelPin& lease, ApiProtocol protocol, const Json& body,
-                                const CacheBreakpointPlan& cache_plan, bool count_tokens_only,
-                                CancelToken cancel, uint64_t tenant_ns,
-                                AsyncResponseHandle& handle,
-                                std::vector<std::pair<std::string, std::string>>& base_headers,
-                                ChatRequest& out);
-    void execute_protocol(HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
-                          std::string req_id, TraceContext trace,
-                          std::vector<std::pair<std::string, std::string>> base_headers,
-                          std::string_view presented_api_key, Json body,
-                          CacheBreakpointPlan cache_plan, std::string target_model,
-                          bool count_tokens_only, std::shared_ptr<ActivePin> active_pin,
-                          ModelPin pre_acquired_lease = {},
-                          std::shared_ptr<std::atomic<uint8_t>> existing_cancel = {});
-    void launch_session(ModelPin lease, ChatRequest request, ApiProtocol protocol,
-                        AsyncResponseHandle handle, std::string req_id, TraceContext trace,
-                        std::string prefix_hash, tier::TenantKey tenant,
-                        std::vector<std::pair<std::string, std::string>> base_headers,
-                        std::shared_ptr<ActivePin> active_pin);
+    bool parse_protocol_request(const ModelPin& pin, PendingCall& call, CancelToken cancel,
+                                uint64_t tenant_ns, ChatRequest& out);
+    void run_request(PendingCall call, ModelPin pre_acquired_pin = {},
+                     std::shared_ptr<std::atomic<uint8_t>> existing_cancel = {});
+    void start_session(ModelPin pin, ChatRequest request, ApiProtocol protocol,
+                       AsyncResponseHandle handle, std::string request_id, Trace trace,
+                       std::string prefix_hash, tier::TenantKey tenant,
+                       std::vector<std::pair<std::string, std::string>> base_headers,
+                       std::shared_ptr<ActivePin> active_pin);
 
     ModelRouter& router_;
     Metrics& metrics_;
     StatsHistory* stats_history_ = nullptr;
-    RateLimiter* rate_limiter_ = nullptr;
+    RateLimit* rate_limit_ = nullptr;
     const std::string default_model_id_;
     const int max_model_len_override_;
     const Sampling sampling_defaults_;
@@ -196,16 +183,13 @@ class ChatDispatcher {
     mutable std::mutex drain_mu_;
     std::condition_variable drain_cv_;
     mutable std::mutex job_proto_mu_;
-    std::unordered_map<std::string, std::string> job_protocols_;
+    StringMap<std::string> job_protocols_;
     mutable std::mutex pending_mu_;
     std::vector<std::shared_ptr<PendingSwapEntry>> pending_swaps_;
     Caches caches_;
-    std::unique_ptr<SwapPool> swap_pool_;
+    std::unique_ptr<TaskPool> swap_pool_;
     std::unique_ptr<TaskPool> sync_drain_pool_;
-    std::unique_ptr<MediaFetchPool> media_pool_;
+    std::unique_ptr<TaskPool> media_pool_;
 };
-
-HttpResponse make_json_response(int status, const Json& body,
-                                std::vector<std::pair<std::string, std::string>> headers = {});
 
 }  // namespace seppia::serve

@@ -23,8 +23,8 @@ namespace seppia::tier {
 inline constexpr std::size_t k_host_chunk_min_bytes = std::size_t{64} << 20;
 inline constexpr std::size_t k_host_chunk_max_bytes = std::size_t{64} << 20;
 
-constexpr std::size_t choose_host_chunk_bytes(std::size_t budget_bytes,
-                                              std::size_t page_bytes) noexcept {
+constexpr std::size_t pick_host_chunk_bytes(std::size_t budget_bytes,
+                                            std::size_t page_bytes) noexcept {
     if (budget_bytes == 0) return 0;
     const std::size_t clamped =
         std::clamp(std::min(budget_bytes, k_host_chunk_max_bytes),
@@ -67,9 +67,9 @@ class ChunkedSlab {
         std::unique_lock<std::mutex>& lock, Entry& entry, std::size_t total_bytes,
         std::vector<SlabEvicted>* evicted_out = nullptr, uint64_t protected_id = 0,
         bool restorable = true);
-    bool maybe_clear_pin_clamp_locked() noexcept;
+    bool try_clear_pin_clamp_locked() noexcept;
     bool try_grow_backing_locked(std::unique_lock<std::mutex>& lock, std::size_t need_end);
-    void release_all_chunks_locked() noexcept;
+    void clear_chunks_locked() noexcept;
 
     void slices_locked(std::size_t offset_bytes, std::size_t len_bytes,
                        std::vector<ByteSlice>& out) const;
@@ -101,6 +101,9 @@ class ChunkedSlab {
     }
 
   private:
+    template <class Emit>
+    void for_each_slice_locked(std::size_t offset_bytes, std::size_t len_bytes,
+                               Emit&& emit) const;
     std::size_t chunk_size_for(std::size_t chunk_index) const noexcept;
 
     mutable std::mutex mu_;
@@ -118,13 +121,22 @@ class ChunkedSlab {
     AllocChunkFn alloc_chunk_;
 };
 
-class ChunkedHostStore : public Store {
+struct SlotFence {
+    virtual ~SlotFence() = default;
+    virtual void record(uint64_t id, Stream stream, const Slab& slab) = 0;
+    virtual void sync(uint64_t id) = 0;
+    virtual void drain(uint64_t id) noexcept = 0;
+    virtual void drain_stream(Stream stream) noexcept = 0;
+};
+
+class HostRam : public Store {
   public:
-    ChunkedHostStore(std::size_t budget_bytes, std::size_t chunk_bytes, AllocChunkFn alloc_chunk,
-                     std::unique_ptr<Store> spill_tier = nullptr, std::size_t align_bytes = 256,
-                     std::chrono::milliseconds pin_clamp_cooldown =
-                         ChunkedSlab::k_default_pin_clamp_cooldown);
-    ~ChunkedHostStore() noexcept override = default;
+    HostRam(std::size_t budget_bytes, std::size_t chunk_bytes, AllocChunkFn alloc_chunk,
+            std::unique_ptr<Store> spill_tier = nullptr, std::size_t align_bytes = 256,
+            std::chrono::milliseconds pin_clamp_cooldown =
+                ChunkedSlab::k_default_pin_clamp_cooldown,
+            SlotFence* fence = nullptr);
+    ~HostRam() noexcept override;
 
     Kind kind() const noexcept override;
     std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt, int min_tokens,
@@ -160,17 +172,6 @@ class ChunkedHostStore : public Store {
         chunks_.set_pin_clamp_cooldown(cooldown);
     }
 
-  protected:
-    virtual void wait_slot_locked(uint64_t /*id*/, Stream /*stream*/) {}
-    virtual void record_slot_locked(uint64_t /*id*/, Stream /*stream*/) {}
-    virtual void sync_slot_locked(uint64_t /*id*/) {}
-    virtual void drain_slot_locked(uint64_t /*id*/) noexcept {}
-    virtual void drain_all_slots_locked() noexcept {}
-    virtual void drain_stream_noexcept(Stream /*stream*/) noexcept {}
-
-    std::mutex& store_mutex() const noexcept { return chunks_.mutex(); }
-    const Slab& host_slab_locked() const noexcept { return chunks_.slab(); }
-
   private:
     struct HandleTarget {
         Location location = Location::host_ram;
@@ -179,9 +180,15 @@ class ChunkedHostStore : public Store {
         std::shared_ptr<const Meta> cached_meta;
     };
 
-    uint64_t handle_for_host_locked(uint64_t inner_id) const;
-    uint64_t handle_for_disk_locked(uint64_t inner_id) const;
-    std::optional<HandleTarget> resolve_handle_locked(uint64_t ext_id) const noexcept;
+    void record_slot_locked(uint64_t id, Stream stream);
+    void sync_slot_locked(uint64_t id);
+    void drain_slot_locked(uint64_t id) noexcept;
+    void drain_all_slots_locked() noexcept;
+    void drain_stream_noexcept(Stream stream) noexcept;
+
+    uint64_t host_handle_locked(uint64_t inner_id) const;
+    uint64_t disk_handle_locked(uint64_t inner_id) const;
+    std::optional<HandleTarget> lookup_handle_locked(uint64_t ext_id) const noexcept;
     void forget_host_slot_locked(uint64_t inner_id, bool push_evicted);
     void forget_disk_slot_locked(uint64_t inner_id, bool push_evicted);
     void evict_superseded_host_locked(uint64_t keep_inner_id, const Entry& committed_entry,
@@ -193,6 +200,7 @@ class ChunkedHostStore : public Store {
 
     ChunkedSlab chunks_;
     std::unique_ptr<Store> spill_tier_;
+    SlotFence* fence_ = nullptr;
     std::vector<uint64_t> evicted_ids_;
     mutable uint64_t next_handle_id_ = 1;
     mutable std::unordered_map<uint64_t, HandleTarget> handles_;

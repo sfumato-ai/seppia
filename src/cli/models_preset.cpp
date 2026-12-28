@@ -394,13 +394,13 @@ std::vector<serve::ModelSpec> load_models_config_file(const std::string& path_st
     return specs;
 }
 
-HudTarget select_hud_target(std::span<const serve::ModelSnapshot> snaps,
-                            std::string_view fallback_id, int fallback_device) {
+HudTarget pick_hud_target(std::span<const serve::ModelSnapshot> snaps,
+                          std::string_view fallback_id, int fallback_device) {
     const serve::ModelSnapshot* best = nullptr;
     for (const serve::ModelSnapshot& s : snaps) {
-        if (s.state != serve::ModelState::ready) continue;
-        if (best == nullptr || s.active_leases > best->active_leases ||
-            (s.active_leases == best->active_leases && s.id == fallback_id)) {
+        if (s.phase != serve::ModelPhase::ready) continue;
+        if (best == nullptr || s.active_pins > best->active_pins ||
+            (s.active_pins == best->active_pins && s.id == fallback_id)) {
             best = &s;
         }
     }
@@ -430,8 +430,8 @@ bool is_zdr_overridden_preset_token(std::string_view tok) noexcept {
            name == "--checkpoint-slots" || name == "--cache-isolation";
 }
 
-serve::ModelSpec build_preset_spec(const PresetModel& pm, const std::vector<std::string>& cli_tokens,
-                                   const ArgParser& cli, bool zdr) {
+serve::ModelSpec plan_preset_spec(const PresetModel& pm, const std::vector<std::string>& cli_tokens,
+                                  const ArgParser& cli, bool zdr) {
     ServeFlags sf;
     ArgParser sap("seppia serve", "per-model preset");
     add_flags(sap, sf);
@@ -477,10 +477,11 @@ serve::ModelSpec build_preset_spec(const PresetModel& pm, const std::vector<std:
 
 }  // namespace
 
-std::vector<serve::ModelSpec> build_preset_specs(const PresetPlan& plan, const ArgParser& cli,
-                                                 const std::vector<std::string>& cli_tokens, bool zdr) {
+std::vector<serve::ModelSpec> plan_preset_specs(const PresetPlan& plan, const ArgParser& cli,
+                                                const std::vector<std::string>& cli_tokens,
+                                                bool zdr) {
     std::vector<serve::ModelSpec> specs;
-    for (const PresetModel& pm : plan.models) specs.push_back(build_preset_spec(pm, cli_tokens, cli, zdr));
+    for (const PresetModel& pm : plan.models) specs.push_back(plan_preset_spec(pm, cli_tokens, cli, zdr));
     return specs;
 }
 
