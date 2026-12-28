@@ -140,13 +140,18 @@ class StatsHistory {
     Json history_json(const Metrics* metrics = nullptr) const;
 
   private:
-    struct SseClient {
+    struct SseBroker;
+    struct SseClient final : SseStream {
         std::mutex mu;
         std::deque<std::string> frames;
         AsyncResponseHandle handle;
+        std::weak_ptr<SseBroker> broker;
         int max_events = 0;
         int emitted = 0;
         bool closed = false;
+
+        PumpStatus pump(std::string& out) override;
+        void on_disconnect() override;
     };
 
     struct SseBroker {
@@ -154,7 +159,7 @@ class StatsHistory {
         bool closed = false;
         std::vector<std::shared_ptr<SseClient>> subscribers;
 
-        void remove(const std::shared_ptr<SseClient>& sub) noexcept;
+        void remove(const SseClient* sub) noexcept;
     };
 
     void stop_sampler_locked() noexcept;

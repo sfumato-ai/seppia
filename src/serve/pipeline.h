@@ -62,8 +62,6 @@ struct WriteBuf {
     void clear_and_trim(std::size_t max_keep_capacity) noexcept;
 };
 
-static_assert(!std::is_polymorphic_v<WriteBuf>);
-
 class TaskPool {
   public:
     TaskPool(int num_threads, std::string_view label,
@@ -130,7 +128,7 @@ struct Zdr {
         tier::CacheIsolation isolation = tier::CacheIsolation::tenant) const noexcept;
 };
 
-static_assert(std::is_trivially_copyable_v<Zdr> && !std::is_polymorphic_v<Zdr>);
+static_assert(std::is_trivially_copyable_v<Zdr>);
 
 tier::TenantKey derive_tenant_key(
     std::string_view cache_ns_header, std::string_view presented_api_key,

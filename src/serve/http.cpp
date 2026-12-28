@@ -204,16 +204,11 @@ struct Server::Impl {
     const bool lazy_models;
     const int stats_interval_ms;
     const AsyncServerOptions http_opts;
-    std::atomic<ServerPhase> phase;
-    std::mutex drain_mu;
-    std::condition_variable drain_cv;
-    uint64_t drain_epoch = 0;
-    bool shutting_down = false;
-    bool shutdown_cancelling = false;
+    DrainState drain;
     ChatDispatcher chat;
-    std::unique_ptr<Admin> admin;
     std::unique_ptr<AsyncServer> public_server;
     std::unique_ptr<AsyncServer> admin_server;
+    std::unique_ptr<Admin> admin;
     std::string bound_public_host;
     std::mutex stop_mu;
     std::condition_variable stop_cv;
@@ -242,9 +237,8 @@ struct Server::Impl {
           lazy_models(options.lazy_models),
           stats_interval_ms(options.stats_history_interval_ms),
           http_opts(options.http),
-          phase(options.initially_ready ? ServerPhase::ready : ServerPhase::loading),
-          chat(router, metrics, options, stats_history.get(), &rate_limiter,
-               [this] { notify_drain_waiters(); }) {
+          drain(options.initially_ready ? ServerPhase::ready : ServerPhase::loading),
+          chat(router, metrics, options, stats_history.get(), &rate_limiter) {
         if (cors_origin.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
             throw std::invalid_argument("cors_origin must not contain CR, LF, or NUL");
         }
@@ -252,40 +246,6 @@ struct Server::Impl {
             throw std::invalid_argument("admin_port must be in [0, 65535]");
         }
         const std::filesystem::path canon_lora = canonicalize_lora_dir(options.lora_dir);
-
-        AdminDeps adeps{};
-        adeps.router = &router;
-        adeps.metrics = &metrics;
-        adeps.rate_limiter = &rate_limiter;
-        adeps.get_phase = [this] { return phase.load(std::memory_order_acquire); };
-        adeps.enter_drain = [this] { return enter_drain(); };
-        adeps.resume_from_drain = [this] { return resume_from_drain(); };
-        adeps.wait_drain = [this](uint64_t ep, double t, CancelToken c) {
-            return wait_drain(ep, t, c);
-        };
-        adeps.in_flight_count = [this] { return chat.active_requests(); };
-        adeps.set_max_connections = [this](int n) {
-            if (public_server) public_server->set_max_connections(n);
-        };
-        adeps.clear_caches = [this](std::string_view model, tier::TierMask mask, CancelToken cancel,
-                                    std::optional<double> timeout_s) {
-            return chat.caches().clear_all(model, mask, cancel, timeout_s);
-        };
-        adeps.protocol_for_job = [this](std::string_view id) { return chat.protocol_for_job(id); };
-        adeps.extra_in_flight_requests = [this] { return chat.pending_in_flight_requests(); };
-        adeps.cancel_extra_request = [this](std::string_view id, CancelReason r) {
-            return chat.cancel_pending_request(id, r);
-        };
-        adeps.canonical_lora_dir = canon_lora;
-        adeps.initial_limits = RuntimeLimits{
-            .max_queue = router.max_queue(),
-            .max_batch = std::max(1, router.active_max_batch()),
-            .max_connections = std::max(1, http_opts.max_connections),
-            .rpm_limit = std::max(0, options.rpm_limit),
-            .tpm_limit = std::max(0, options.tpm_limit),
-        };
-        adeps.zdr = zdr;
-        admin = std::make_unique<Admin>(std::move(adeps));
 
         auto make_server = [&](bool is_admin_listener) {
             AsyncServerOptions srv_http = http_opts;
@@ -306,6 +266,21 @@ struct Server::Impl {
         };
         public_server = make_server(false);
         if (has_admin_listener) admin_server = make_server(true);
+
+        AdminConfig acfg{
+            .canonical_lora_dir = canon_lora,
+            .initial_limits =
+                RuntimeLimits{
+                    .max_queue = router.max_queue(),
+                    .max_batch = std::max(1, router.active_max_batch()),
+                    .max_connections = std::max(1, http_opts.max_connections),
+                    .rpm_limit = std::max(0, options.rpm_limit),
+                    .tpm_limit = std::max(0, options.tpm_limit),
+                },
+            .zdr = zdr,
+        };
+        admin = std::make_unique<Admin>(drain, router, &chat, &chat.caches(), public_server.get(),
+                                        &metrics, &rate_limiter, std::move(acfg));
     }
 
     ~Impl() noexcept { shutdown_drain(0.0); }
@@ -333,49 +308,6 @@ struct Server::Impl {
             p->compare_exchange_strong(expected, static_cast<uint8_t>(reason),
                                        std::memory_order_acq_rel, std::memory_order_acquire);
         }
-    }
-
-    void notify_drain_waiters() noexcept {
-        std::lock_guard lk(drain_mu);
-        drain_cv.notify_all();
-    }
-
-    uint64_t enter_drain() noexcept {
-        std::lock_guard lk(drain_mu);
-        const ServerPhase cur = phase.load(std::memory_order_acquire);
-        if (cur == ServerPhase::ready) {
-            phase.store(ServerPhase::draining, std::memory_order_release);
-            metrics.set_draining(true);
-            ++drain_epoch;
-            drain_cv.notify_all();
-        }
-        return drain_epoch;
-    }
-
-    bool resume_from_drain() noexcept {
-        std::lock_guard lk(drain_mu);
-        if (shutting_down) return false;
-        const ServerPhase cur = phase.load(std::memory_order_acquire);
-        if (cur != ServerPhase::draining) return false;
-        phase.store(ServerPhase::ready, std::memory_order_release);
-        metrics.set_draining(false);
-        ++drain_epoch;
-        drain_cv.notify_all();
-        return true;
-    }
-
-    bool wait_drain(uint64_t expected_epoch, double timeout_s, CancelToken cancel) noexcept {
-        if (!std::isfinite(timeout_s) || timeout_s <= 0.0) return chat.active_requests() > 0;
-        std::unique_lock lk(drain_mu);
-        const auto deadline = Clock::now() + clamp_timeout_duration(timeout_s);
-        drain_cv.wait_until(lk, deadline, [&] {
-            return chat.active_requests() <= 0 || drain_epoch != expected_epoch ||
-                   shutdown_cancelling || cancel.is_requested() ||
-                   phase.load(std::memory_order_acquire) == ServerPhase::stopped;
-        });
-        return chat.active_requests() > 0 && drain_epoch == expected_epoch &&
-               !shutdown_cancelling && !cancel.is_requested() &&
-               phase.load(std::memory_order_acquire) == ServerPhase::draining;
     }
 
     bool is_fast_route(const HttpRequest& req, bool is_admin_listener) const noexcept {
@@ -549,7 +481,7 @@ struct Server::Impl {
         }
         if (req.method == "OPTIONS") return handle_options(req, matched.route, std::move(hdrs));
 
-        const ServerPhase cur_phase = phase.load(std::memory_order_acquire);
+        const ServerPhase cur_phase = drain.current_phase();
         const bool is_draining =
             (cur_phase == ServerPhase::draining || cur_phase == ServerPhase::stopped);
         const bool any_unhealthy = router.has_unhealthy_model();
@@ -702,7 +634,7 @@ struct Server::Impl {
                 cancel_reason->compare_exchange_strong(
                     expected, static_cast<uint8_t>(CancelReason::client_disconnect),
                     std::memory_order_acq_rel, std::memory_order_acquire);
-                notify_drain_waiters();
+                drain.notify_waiters();
             });
             handle.send(admin->handle(req, std::move(hdrs), CancelToken{cancel_reason.get()}));
             return;
@@ -719,21 +651,20 @@ struct Server::Impl {
             return;
         }
 
+        DrainPin drain_pin;
         if (!route.allow_during_drain) {
-            const ServerPhase cur_phase = phase.load(std::memory_order_acquire);
-            if (cur_phase == ServerPhase::draining || cur_phase == ServerPhase::stopped) {
-                metrics.record_rejection(503, RejectReason::draining);
+            ServerPhase cur_phase = ServerPhase::ready;
+            drain_pin = drain.try_admit(&cur_phase);
+            if (!drain_pin) {
+                const bool draining =
+                    cur_phase == ServerPhase::draining || cur_phase == ServerPhase::stopped;
+                metrics.record_rejection(503,
+                                         draining ? RejectReason::draining : RejectReason::server_busy);
                 hdrs.emplace_back("Retry-After", "2");
                 handle.send(make_json_response(
-                    503, protocol_error_body(route.protocol, 503, "server is draining"),
-                    std::move(hdrs)));
-                return;
-            }
-            if (cur_phase == ServerPhase::loading) {
-                metrics.record_rejection(503, RejectReason::server_busy);
-                hdrs.emplace_back("Retry-After", "2");
-                handle.send(make_json_response(
-                    503, protocol_error_body(route.protocol, 503, "server is loading models"),
+                    503,
+                    protocol_error_body(route.protocol, 503,
+                                        draining ? "server is draining" : "server is loading models"),
                     std::move(hdrs)));
                 return;
             }
@@ -742,14 +673,15 @@ struct Server::Impl {
         switch (route.id) {
             case RouteId::messages_count_tokens:
                 chat.handle_count_tokens(std::move(req), std::move(handle), std::move(hdrs),
-                                         presented);
+                                         presented, std::move(drain_pin));
                 return;
             case RouteId::chat_completions:
             case RouteId::completions:
             case RouteId::responses:
             case RouteId::messages:
                 chat.handle_protocol(std::move(req), std::move(handle), route.protocol,
-                                     std::move(req_id), trace, std::move(hdrs), presented);
+                                     std::move(req_id), trace, std::move(hdrs), presented,
+                                     std::move(drain_pin));
                 return;
             case RouteId::livez:
             case RouteId::ready:
@@ -805,7 +737,7 @@ struct Server::Impl {
     bool start_servers() {
         std::lock_guard lk(stop_mu);
         if (shutdown_in_progress || shutdown_done ||
-            phase.load(std::memory_order_acquire) == ServerPhase::stopped) {
+            drain.current_phase() == ServerPhase::stopped) {
             return false;
         }
         if (started) return true;
@@ -856,14 +788,7 @@ struct Server::Impl {
             shutdown_in_progress = true;
         }
 
-        {
-            std::lock_guard dlk(drain_mu);
-            shutting_down = true;
-            phase.store(ServerPhase::draining, std::memory_order_release);
-            metrics.set_draining(true);
-            ++drain_epoch;
-            drain_cv.notify_all();
-        }
+        drain.begin_shutdown(&metrics);
         router.begin_drain();
 
         if (public_server) public_server->stop_accept();
@@ -873,12 +798,7 @@ struct Server::Impl {
             chat.wait_drained(timeout_s, &cancel_grace_wait);
         }
         cancel_all_admin_ops(CancelReason::shutdown);
-        {
-            std::lock_guard dlk(drain_mu);
-            shutdown_cancelling = true;
-            ++drain_epoch;
-            drain_cv.notify_all();
-        }
+        drain.mark_shutdown_cancelling();
         chat.cancel_all_pending(CancelReason::shutdown);
         router.cancel_all_requests(CancelReason::shutdown);
 
@@ -896,12 +816,7 @@ struct Server::Impl {
         chat.close();
         router.close();
 
-        {
-            std::lock_guard dlk(drain_mu);
-            phase.store(ServerPhase::stopped, std::memory_order_release);
-            ++drain_epoch;
-            drain_cv.notify_all();
-        }
+        drain.mark_stopped();
         {
             std::lock_guard lk(stop_mu);
             shutdown_in_progress = false;
@@ -926,30 +841,19 @@ int Server::admin_port() const noexcept {
 
 bool Server::listen() {
     if (!impl_->start_servers()) return false;
-    std::unique_lock lk(impl_->drain_mu);
-    impl_->drain_cv.wait(lk, [&] {
-        return impl_->phase.load(std::memory_order_acquire) == ServerPhase::stopped;
-    });
+    impl_->drain.wait_stopped();
     return true;
 }
 
 void Server::start() { (void)impl_->start_servers(); }
 
-void Server::set_ready(bool ready) noexcept {
-    std::lock_guard dlk(impl_->drain_mu);
-    const ServerPhase cur = impl_->phase.load(std::memory_order_acquire);
-    if (cur == ServerPhase::draining || cur == ServerPhase::stopped) return;
-    impl_->phase.store(ready ? ServerPhase::ready : ServerPhase::loading,
-                       std::memory_order_release);
-}
+void Server::set_ready(bool ready) noexcept { impl_->drain.set_ready(ready); }
 
 void Server::begin_drain(double timeout_s) noexcept { impl_->shutdown_drain(timeout_s); }
 
 void Server::stop() noexcept { impl_->shutdown_drain(0.0); }
 
-ServerPhase Server::phase() const noexcept {
-    return impl_->phase.load(std::memory_order_acquire);
-}
+ServerPhase Server::phase() const noexcept { return impl_->drain.current_phase(); }
 
 ServerStats Server::stats() const noexcept {
     return impl_->public_server ? impl_->public_server->stats() : ServerStats{};

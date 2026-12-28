@@ -6,6 +6,8 @@
 #include "serve/router.h"
 #include "serve/routes.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -17,6 +19,9 @@
 #include <vector>
 
 namespace seppia::serve {
+
+class ChatDispatcher;
+struct DrainState;
 
 inline constexpr std::size_t k_admin_max_body_bytes = k_admin_route_max_body_bytes;
 
@@ -92,22 +97,60 @@ bool resolve_lora_path(const std::filesystem::path& canonical_lora_dir, std::str
                        std::filesystem::path& resolved_out, int& http_status_out,
                        std::string& err_out);
 
-struct AdminDeps {
-    ModelRouter* router = nullptr;
-    Metrics* metrics = nullptr;
-    RateLimiter* rate_limiter = nullptr;
-    std::function<ServerPhase()> get_phase;
-    std::function<uint64_t()> enter_drain;
-    std::function<bool()> resume_from_drain;
-    std::function<bool(uint64_t epoch, double timeout_s, CancelToken cancel)> wait_drain;
-    std::function<int()> in_flight_count;
-    std::function<void(int)> set_max_connections;
-    std::function<RouterResult(std::string_view model, tier::TierMask mask, CancelToken cancel,
-                               std::optional<double> timeout_s)>
-        clear_caches;
-    std::function<std::string(std::string_view job_id)> protocol_for_job;
-    std::function<std::vector<JobSnapshot>()> extra_in_flight_requests;
-    std::function<bool(std::string_view id, CancelReason reason)> cancel_extra_request;
+class DrainPin {
+  public:
+    DrainPin() noexcept = default;
+    explicit DrainPin(DrainState* state) noexcept : state_(state) {}
+    ~DrainPin() noexcept { release(); }
+
+    DrainPin(const DrainPin&) = delete;
+    DrainPin& operator=(const DrainPin&) = delete;
+    DrainPin(DrainPin&& other) noexcept : state_(std::exchange(other.state_, nullptr)) {}
+    DrainPin& operator=(DrainPin&& other) noexcept {
+        if (this != &other) {
+            release();
+            state_ = std::exchange(other.state_, nullptr);
+        }
+        return *this;
+    }
+
+    explicit operator bool() const noexcept { return state_ != nullptr; }
+    void release() noexcept;
+
+  private:
+    DrainState* state_ = nullptr;
+};
+
+struct DrainState {
+    std::atomic<ServerPhase> phase{ServerPhase::ready};
+    std::atomic<int> in_flight{0};
+    mutable std::mutex mu;
+    std::condition_variable cv;
+    uint64_t epoch = 0;
+    bool shutting_down = false;
+    bool shutdown_cancelling = false;
+
+    explicit DrainState(ServerPhase initial = ServerPhase::ready) noexcept : phase(initial) {}
+    DrainState(const DrainState&) = delete;
+    DrainState& operator=(const DrainState&) = delete;
+
+    ServerPhase current_phase() const noexcept { return phase.load(std::memory_order_acquire); }
+    int in_flight_count() const noexcept { return in_flight.load(std::memory_order_acquire); }
+
+    DrainPin try_admit(ServerPhase* observed_phase = nullptr) noexcept;
+    void release_in_flight() noexcept;
+    void set_ready(bool ready) noexcept;
+    uint64_t enter_drain(Metrics* metrics = nullptr) noexcept;
+    bool resume(Metrics* metrics = nullptr) noexcept;
+    void begin_shutdown(Metrics* metrics = nullptr) noexcept;
+    void mark_shutdown_cancelling() noexcept;
+    void mark_stopped() noexcept;
+    void notify_waiters() noexcept;
+    bool wait_drain(uint64_t expected_epoch, double timeout_s, CancelToken cancel = {}) noexcept;
+    void wait_stopped() noexcept;
+};
+
+struct AdminConfig {
     std::filesystem::path canonical_lora_dir;
     RuntimeLimits initial_limits{};
     bool zdr = false;
@@ -115,7 +158,10 @@ struct AdminDeps {
 
 class Admin {
   public:
-    explicit Admin(AdminDeps deps);
+    Admin(DrainState& drain, ModelRouter& router, ChatDispatcher* chat = nullptr,
+          Caches* caches = nullptr, AsyncServer* public_server = nullptr,
+          Metrics* metrics = nullptr, RateLimiter* rate_limiter = nullptr,
+          AdminConfig config = {});
 
     Admin(const Admin&) = delete;
     Admin& operator=(const Admin&) = delete;
@@ -162,7 +208,14 @@ class Admin {
                              int code_override = 0,
                              std::optional<RejectReason> reason_override = std::nullopt);
 
-    AdminDeps deps_;
+    DrainState& drain_;
+    ModelRouter& router_;
+    ChatDispatcher* chat_ = nullptr;
+    Caches* caches_ = nullptr;
+    AsyncServer* public_server_ = nullptr;
+    Metrics* metrics_ = nullptr;
+    RateLimiter* rate_limiter_ = nullptr;
+    AdminConfig config_;
     mutable std::mutex limits_mu_;
     RuntimeLimits limits_{};
 };

@@ -379,10 +379,15 @@ struct AsyncResponseHandle::Inbox {
         std::string req_path;
     };
 
+    struct StartSse {
+        std::shared_ptr<SseStream> stream;
+        std::vector<std::pair<std::string, std::string>> headers;
+    };
+
     struct Item {
         Kind kind = Kind::wake_sse;
         uint64_t conn_id = 0;
-        std::variant<std::monostate, HttpResponse, SseStreamOps, std::function<void()>,
+        std::variant<std::monostate, HttpResponse, StartSse, std::function<void()>,
                      os::SocketHandle, FallbackError>
             payload;
     };
@@ -400,13 +405,13 @@ struct AsyncResponseHandle::Inbox {
                 *fd = os::k_invalid_socket;
             }
         } else if (item.kind == Kind::start_sse) {
-            if (auto* sse = std::get_if<SseStreamOps>(&item.payload);
-                sse != nullptr && sse->on_disconnect) {
+            if (auto* start = std::get_if<StartSse>(&item.payload);
+                start != nullptr && start->stream) {
+                std::shared_ptr<SseStream> stream = std::move(start->stream);
                 try {
-                    sse->on_disconnect();
+                    stream->on_disconnect();
                 } catch (...) {
                 }
-                sse->on_disconnect = nullptr;
             }
         } else if (item.kind == Kind::set_disconnect) {
             if (auto* cb = std::get_if<std::function<void()>>(&item.payload);
@@ -463,28 +468,32 @@ void AsyncResponseHandle::send(HttpResponse response) const {
     }
 }
 
-void AsyncResponseHandle::start_sse(SseStreamOps handler) const {
-    auto invoke_disc = [](SseStreamOps& h) noexcept {
-        if (h.on_disconnect) {
+void AsyncResponseHandle::start_sse(
+    std::shared_ptr<SseStream> stream,
+    std::vector<std::pair<std::string, std::string>> headers) const {
+    auto invoke_disc = [](std::shared_ptr<SseStream>& s) noexcept {
+        if (s) {
             try {
-                h.on_disconnect();
+                s->on_disconnect();
             } catch (...) {
             }
-            h.on_disconnect = nullptr;
+            s.reset();
         }
     };
+    if (!stream) return;
     if (is_closed()) {
-        invoke_disc(handler);
+        invoke_disc(stream);
         return;
     }
     if (auto in = inbox_.lock()) {
         Inbox::Item item;
         item.kind = Inbox::Kind::start_sse;
         item.conn_id = conn_id_;
-        item.payload.emplace<SseStreamOps>(std::move(handler));
+        item.payload.emplace<Inbox::StartSse>(
+            Inbox::StartSse{std::move(stream), std::move(headers)});
         in->push(std::move(item));
     } else {
-        invoke_disc(handler);
+        invoke_disc(stream);
     }
 }
 
@@ -664,14 +673,11 @@ struct AsyncServer::Impl {
         total_conns.fetch_sub(1, std::memory_order_relaxed);
         shard.active_conns.store(static_cast<int>(shard.conns.size()), std::memory_order_relaxed);
 
-        std::function<void()> disc = std::move(c->sse.on_disconnect);
+        std::shared_ptr<SseStream> stream = std::move(c->sse);
         std::function<void()> extra_disc = std::move(c->disconnect_cb);
-        c->sse.pump = nullptr;
-        c->sse.pump_ex = nullptr;
-        c->sse.abort_if_stalled = nullptr;
-        if (disc) {
+        if (stream) {
             try {
-                disc();
+                stream->on_disconnect();
             } catch (...) {
             }
         }
@@ -724,7 +730,7 @@ struct AsyncServer::Impl {
         c.decoded_body.shrink_to_fit();
         c.pending_req = HttpRequest{};
         c.disconnect_cb = nullptr;
-        c.sse = SseStreamOps{};
+        c.sse.reset();
         if (c.closed_flag) c.closed_flag->store(true, std::memory_order_release);
         update_conn_interest(shard, c, false);
         drain_lingering_read(shard, c);
@@ -821,7 +827,7 @@ struct AsyncServer::Impl {
         const bool done_sse = (c.phase == ConnState::Phase::streaming_sse && c.sse_end_framed);
         if (done_resp || done_sse) {
             if (done_sse) {
-                c.sse = SseStreamOps{};
+                c.sse.reset();
                 c.sse_finished = false;
                 c.sse_end_framed = false;
             }
@@ -847,11 +853,10 @@ struct AsyncServer::Impl {
     void pump_sse(Shard& shard, ConnState& c) {
         if (c.phase != ConnState::Phase::streaming_sse) return;
         const uint64_t cid = c.id;
-        if (!c.sse_finished && c.write_buf.pending() >= opts.write_ring_bytes &&
-            c.sse.abort_if_stalled) {
+        if (!c.sse_finished && c.write_buf.pending() >= opts.write_ring_bytes && c.sse) {
             bool abort_now = false;
             try {
-                abort_now = c.sse.abort_if_stalled();
+                abort_now = c.sse->abort_if_stalled();
             } catch (...) {
                 abort_now = true;
             }
@@ -864,16 +869,12 @@ struct AsyncServer::Impl {
         std::size_t tick_bytes = 0;
         for (;;) {
             bool hit_ring_cap = false;
-            if (!c.sse_finished && (c.sse.pump_ex || c.sse.pump)) {
+            if (!c.sse_finished && c.sse) {
                 while (!c.sse_finished && c.write_buf.pending() < opts.write_ring_bytes) {
                     std::string chunk;
                     PumpStatus st = PumpStatus::eof_clean;
                     try {
-                        if (c.sse.pump_ex) {
-                            st = c.sse.pump_ex(chunk);
-                        } else {
-                            st = c.sse.pump(chunk) ? PumpStatus::more : PumpStatus::eof_clean;
-                        }
+                        st = c.sse->pump(chunk);
                     } catch (const std::exception& e) {
                         log::error(std::string("sse pump error: ") + e.what());
                         close_conn(shard, cid);
@@ -1249,14 +1250,15 @@ struct AsyncServer::Impl {
                     c.decoded_body.clear();
                     c.decoded_body.shrink_to_fit();
                     c.pending_req = HttpRequest{};
-                    c.sse = std::move(std::get<SseStreamOps>(item.payload));
+                    auto& start = std::get<AsyncResponseHandle::Inbox::StartSse>(item.payload);
+                    c.sse = std::move(start.stream);
                     c.sse_finished = false;
                     c.sse_end_framed = false;
                     c.phase = ConnState::Phase::streaming_sse;
                     const auto now = SteadyClock::now();
                     c.phase_started_at = now;
                     c.last_write_at = now;
-                    c.write_buf.append_owned(format_sse_head(c.sse.headers, c.keep_alive));
+                    c.write_buf.append_owned(format_sse_head(start.headers, c.keep_alive));
                     pump_sse(shard, c);
                 } else {
                     AsyncResponseHandle::Inbox::cleanup_item(item);

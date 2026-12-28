@@ -1270,6 +1270,181 @@ void test_butcher_sigterm_admin_drain_and_resume_locked(const text::ChatFormat& 
                            "state_conservation", 6);
 }
 
+void test_http_400_403_413_boundaries(const text::ChatFormat& fmt, MatrixLedger& ledger) {
+    auto raw_status = [](int port, std::string_view wire, std::string* body_out = nullptr) -> int {
+        SocketGuard sock(connect_raw(port));
+        send_all(sock.fd, wire);
+        std::string resp;
+        char buf[2048];
+        for (;;) {
+            const auto n = ::recv(sock.fd, buf, static_cast<int>(sizeof(buf)), 0);
+            if (n <= 0) break;
+            resp.append(buf, static_cast<std::size_t>(n));
+        }
+        if (body_out) {
+            const std::size_t sep = resp.find("\r\n\r\n");
+            *body_out = sep == std::string::npos ? std::string{} : resp.substr(sep + 4);
+        }
+        const std::size_t sp = resp.find(' ');
+        if (sp == std::string::npos || sp + 4 > resp.size()) return 0;
+        return std::atoi(resp.substr(sp + 1, 3).c_str());
+    };
+
+    serve::ModelSpec m1{.id = "bounds-m1", .max_model_len = 4096};
+    serve::RouterOptions ropts;
+    serve::ModelRouter router({m1}, ropts);
+    router.adopt_loaded(
+        m1.id, std::make_unique<ContractEngine>(make_reply_cfg(m1.id, fmt, "ok")), fmt);
+
+    // Server A: tight 4 KiB max_body_bytes for wire 400 / 403 / 413 checks.
+    {
+        serve::ServerOptions sopts;
+        sopts.model_id = m1.id;
+        sopts.separate_admin_listener = true;
+        sopts.admin_host = "127.0.0.1";
+        sopts.admin_api_key = "adm-b-key";
+        sopts.http.max_body_bytes = 4096;
+        serve::Server server(router, sopts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+        struct StopScope {
+            serve::Server& srv;
+            ~StopScope() noexcept { srv.stop(); }
+        } stop_scope{server};
+
+        const int pub_port = server.port();
+        const int adm_port = server.admin_port();
+
+        // 400 wire boundaries.
+        SEPPIA_TEST_EQ(raw_status(pub_port, "BADLINE\r\n\r\n"), 400);
+        SEPPIA_TEST_EQ(
+            raw_status(pub_port, "GET /livez HTTP/2.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+            400);
+        SEPPIA_TEST_EQ(
+            raw_status(pub_port,
+                       "GET /livez HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\n"
+                       "Connection: close\r\n\r\n"),
+            400);
+        SEPPIA_TEST_EQ(
+            raw_status(pub_port,
+                       "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                       "Content-Length: 2\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{}"),
+            400);
+        SEPPIA_TEST_EQ(
+            raw_status(pub_port,
+                       "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                       "Transfer-Encoding: chunked\r\nContent-Length: 2\r\n"
+                       "Connection: close\r\n\r\n0\r\n\r\n"),
+            400);
+
+        httplib::Client pub("127.0.0.1", pub_port);
+        pub.set_read_timeout(5, 0);
+        for (const char* path :
+             {"/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages"}) {
+            const auto r = pub.Post(path, "{not-valid-json", "application/json");
+            SEPPIA_TEST_CHECK(r != nullptr && r->status == 400);
+        }
+
+        // 403 admin listener boundaries: OPTIONS, bad Host, cross-origin Origin, disabled LoRA.
+        SEPPIA_TEST_EQ(
+            raw_status(adm_port,
+                       "OPTIONS /admin/requests HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                       "X-Admin-Key: adm-b-key\r\nConnection: close\r\n\r\n"),
+            403);
+        SEPPIA_TEST_EQ(
+            raw_status(adm_port,
+                       "GET /admin/requests HTTP/1.1\r\nHost: evil.example\r\n"
+                       "X-Admin-Key: adm-b-key\r\nConnection: close\r\n\r\n"),
+            403);
+        SEPPIA_TEST_EQ(
+            raw_status(adm_port,
+                       "GET /admin/requests HTTP/1.1\r\nHost: 127.0.0.1:" +
+                           std::to_string(adm_port) +
+                           "\r\nOrigin: https://evil.example\r\n"
+                           "X-Admin-Key: adm-b-key\r\nConnection: close\r\n\r\n"),
+            403);
+        httplib::Client adm("127.0.0.1", adm_port);
+        adm.set_read_timeout(5, 0);
+        const httplib::Headers adm_hdr{{"X-Admin-Key", "adm-b-key"}};
+        const auto lora_403 = adm.Post("/admin/lora/load", adm_hdr,
+                                       R"({"adapter_id":"a1","path":"a1.safetensors"})",
+                                       "application/json");
+        SEPPIA_TEST_CHECK(lora_403 != nullptr && lora_403->status == 403);
+
+        // 413 boundaries on public listener: exact 4096 bytes OK, 4097 bytes -> 413.
+        std::string exact_chat = chat_req(m1.id, "hi", {{"max_tokens", 2}}).dump();
+        SEPPIA_TEST_CHECK(exact_chat.size() < 4096u);
+        exact_chat.insert(exact_chat.size() - 1, 4096u - exact_chat.size(), ' ');
+        SEPPIA_TEST_EQ(exact_chat.size(), std::size_t{4096});
+        const auto exact_ok = pub.Post("/v1/chat/completions", exact_chat, "application/json");
+        SEPPIA_TEST_CHECK(exact_ok != nullptr && exact_ok->status == 200);
+
+        std::string oai_413_body;
+        SEPPIA_TEST_EQ(
+            raw_status(pub_port,
+                       "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                       "Content-Type: application/json\r\nContent-Length: 4097\r\n"
+                       "Connection: close\r\n\r\n",
+                       &oai_413_body),
+            413);
+        SEPPIA_TEST_CHECK(Json::parse(oai_413_body).contains("error"));
+
+        std::string anth_413_body;
+        SEPPIA_TEST_EQ(
+            raw_status(pub_port,
+                       "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                       "Content-Type: application/json\r\nContent-Length: 4097\r\n"
+                       "Connection: close\r\n\r\n",
+                       &anth_413_body),
+            413);
+        SEPPIA_TEST_EQ(Json::parse(anth_413_body).at("error").at("type").get<std::string>(),
+                       std::string("request_too_large"));
+
+        const std::string chunk_over =
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            "1001\r\n" +
+            std::string(4097, 'a') + "\r\n0\r\n\r\n";
+        SEPPIA_TEST_EQ(raw_status(pub_port, chunk_over), 413);
+    }
+
+    // Server B: default 32 MiB reactor cap; verify admin route 64 KiB boundary (exact vs +1).
+    {
+        serve::ModelRouter router_b({m1}, ropts);
+        router_b.adopt_loaded(
+            m1.id, std::make_unique<ContractEngine>(make_reply_cfg(m1.id, fmt, "ok")), fmt);
+        serve::ServerOptions sopts;
+        sopts.model_id = m1.id;
+        sopts.separate_admin_listener = true;
+        sopts.admin_host = "127.0.0.1";
+        sopts.admin_api_key = "adm-b-key";
+        serve::Server server(router_b, sopts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+        struct StopScope {
+            serve::Server& srv;
+            ~StopScope() noexcept { srv.stop(); }
+        } stop_scope{server};
+
+        httplib::Client adm("127.0.0.1", server.admin_port());
+        adm.set_read_timeout(5, 0);
+        const httplib::Headers adm_hdr{{"X-Admin-Key", "adm-b-key"}};
+
+        std::string exact_admin = "{";
+        exact_admin.append(serve::k_admin_route_max_body_bytes - 2, ' ');
+        exact_admin.push_back('}');
+        const auto ok_64k = adm.Post("/admin/cache/flush", adm_hdr, exact_admin, "application/json");
+        SEPPIA_TEST_CHECK(ok_64k != nullptr && ok_64k->status == 200);
+
+        const std::string over_64k(serve::k_admin_route_max_body_bytes + 1, ' ');
+        const auto rej_64k = adm.Post("/admin/cache/flush", adm_hdr, over_64k, "application/json");
+        SEPPIA_TEST_CHECK(rej_64k != nullptr && rej_64k->status == 413);
+    }
+
+    ledger.record_positive("M3", "http_boundaries", "status_400_403_413_exact_limits",
+                           "boundary_contract", 16);
+}
+
 }  // namespace
 
 int main() {
@@ -1291,6 +1466,7 @@ int main() {
         test_butcher_admin_cancel_queued_swap_returns_503(fmt, ledger);
         test_butcher_adopt_loaded_vs_close(fmt, ledger);
         test_butcher_sigterm_admin_drain_and_resume_locked(fmt, ledger);
+        test_http_400_403_413_boundaries(fmt, ledger);
         ledger.flush();
     });
 }

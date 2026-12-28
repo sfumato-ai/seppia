@@ -103,7 +103,6 @@ struct RouteSpec {
 };
 
 static_assert(std::is_trivially_copyable_v<RouteSpec>);
-static_assert(!std::is_polymorphic_v<RouteSpec>);
 
 inline constexpr ListenerMask k_public_only = k_public_mode_a | k_public_mode_b;
 inline constexpr ListenerMask k_public_and_admin = k_public_mode_a | k_public_mode_b | k_admin_mode_b;

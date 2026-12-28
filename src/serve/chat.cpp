@@ -404,21 +404,17 @@ bool resolve_multi_model_images_enabled(std::span<const ModelSpec> specs, bool i
 
 struct ChatDispatcher::ActivePin {
     ChatDispatcher* svc = nullptr;
-    explicit ActivePin(ChatDispatcher* s) noexcept : svc(s) {
+    DrainPin drain_pin;
+    explicit ActivePin(ChatDispatcher* s, DrainPin pin = {}) noexcept
+        : svc(s), drain_pin(std::move(pin)) {
         if (svc) svc->active_requests_.fetch_add(1, std::memory_order_acq_rel);
     }
     ~ActivePin() noexcept {
-        if (!svc) return;
-        const int rem = svc->active_requests_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (rem <= 0) {
-            svc->wake_drain_waiters();
-            if (svc->on_idle_) {
-                try {
-                    svc->on_idle_();
-                } catch (...) {
-                }
-            }
+        if (svc) {
+            const int rem = svc->active_requests_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+            if (rem <= 0) svc->wake_drain_waiters();
         }
+        drain_pin.release();
     }
     ActivePin(const ActivePin&) = delete;
     ActivePin& operator=(const ActivePin&) = delete;
@@ -458,13 +454,11 @@ struct ChatDispatcher::PendingSwapEntry {
 };
 
 ChatDispatcher::ChatDispatcher(ModelRouter& router, Metrics& metrics, ServerOptions options,
-                               StatsHistory* stats_history, RateLimiter* rate_limiter,
-                               std::function<void()> on_idle)
+                               StatsHistory* stats_history, RateLimiter* rate_limiter)
     : router_(router),
       metrics_(metrics),
       stats_history_(stats_history),
       rate_limiter_(rate_limiter),
-      on_idle_(std::move(on_idle)),
       default_model_id_(options.model_id.empty() ? router.default_model_id()
                                                  : std::move(options.model_id)),
       max_model_len_override_(options.max_model_len),
@@ -882,17 +876,18 @@ Json ChatDispatcher::live_stats_json() const {
 void ChatDispatcher::handle_count_tokens(
     HttpRequest req, AsyncResponseHandle handle,
     std::vector<std::pair<std::string, std::string>> base_headers,
-    std::string_view presented_api_key) {
+    std::string_view presented_api_key, DrainPin drain_pin) {
     dispatch_protocol(std::move(req), std::move(handle), ApiProtocol::anthropic_messages, {},
-                      TraceContext{}, std::move(base_headers), presented_api_key, true);
+                      TraceContext{}, std::move(base_headers), presented_api_key, true,
+                      std::move(drain_pin));
 }
 
 void ChatDispatcher::handle_protocol(HttpRequest req, AsyncResponseHandle handle,
                                      ApiProtocol protocol, std::string req_id, TraceContext trace,
                                      std::vector<std::pair<std::string, std::string>> base_headers,
-                                     std::string_view presented_api_key) {
+                                     std::string_view presented_api_key, DrainPin drain_pin) {
     dispatch_protocol(std::move(req), std::move(handle), protocol, std::move(req_id), trace,
-                      std::move(base_headers), presented_api_key, false);
+                      std::move(base_headers), presented_api_key, false, std::move(drain_pin));
 }
 
 void ChatDispatcher::enqueue_protocol_work(
@@ -981,7 +976,7 @@ void ChatDispatcher::enqueue_protocol_work(
 void ChatDispatcher::dispatch_protocol(
     HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol, std::string req_id,
     TraceContext trace, std::vector<std::pair<std::string, std::string>> base_headers,
-    std::string_view presented_api_key, bool count_tokens_only) {
+    std::string_view presented_api_key, bool count_tokens_only, DrainPin drain_pin) {
     Json raw_body;
     std::string parse_err;
     if (!parse_json_object(req.body, false, caches_.is_zdr(), raw_body, parse_err)) {
@@ -1041,7 +1036,7 @@ void ChatDispatcher::dispatch_protocol(
                                     protocol != ApiProtocol::legacy_completions &&
                                     has_remote_https_image_url(work_body);
 
-    auto active_pin = std::make_shared<ActivePin>(this);
+    auto active_pin = std::make_shared<ActivePin>(this, std::move(drain_pin));
 
     if (needs_remote_fetch) {
         enqueue_protocol_work(*media_pool_, "server busy: media fetch queue is full", true,
@@ -1249,7 +1244,7 @@ void ChatDispatcher::execute_protocol(
     }
 }
 
-struct ChatDispatcher::JobSession {
+struct ChatDispatcher::JobSession final : SseStream {
     enum class DeliveryMode : uint8_t {
         sync = 0,
         sse = 1,
@@ -1476,12 +1471,12 @@ struct ChatDispatcher::JobSession {
         return status_out;
     }
 
-    bool should_abort_when_stalled() const noexcept {
+    bool abort_if_stalled() override {
         if (!job->try_stats().has_value()) return false;
         return is_abort_cancel(job->cancel_reason());
     }
 
-    PumpStatus pump_sse(std::string& out) {
+    PumpStatus pump(std::string& out) override {
         wake_pending.store(false, std::memory_order_seq_cst);
         std::shared_ptr<JobKeepalive> released_ka;
         std::shared_ptr<Scheduler> sched_to_withdraw;
@@ -1657,7 +1652,7 @@ struct ChatDispatcher::JobSession {
         }
     }
 
-    void on_disconnect() {
+    void on_disconnect() override {
         job->cancel(CancelReason::client_disconnect);
         std::shared_ptr<JobKeepalive> released_ka;
         std::shared_ptr<Scheduler> sched_to_withdraw;
@@ -1796,12 +1791,7 @@ void ChatDispatcher::launch_session(
 
     try {
         if (mode == JobSession::DeliveryMode::sse) {
-            SseStreamOps sse;
-            sse.headers = std::move(base_headers);
-            sse.pump_ex = [session](std::string& out) { return session->pump_sse(out); };
-            sse.abort_if_stalled = [session] { return session->should_abort_when_stalled(); };
-            sse.on_disconnect = [session] { session->on_disconnect(); };
-            handle.start_sse(std::move(sse));
+            handle.start_sse(session, std::move(base_headers));
             std::weak_ptr<JobSession> weak_session(session);
             session->job->set_wake_callback([weak_session = std::move(weak_session), handle] {
                 if (auto s = weak_session.lock()) {

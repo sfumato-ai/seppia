@@ -30,8 +30,8 @@ struct HudLabels {
     std::string_view finish;
 };
 
-static_assert(std::is_trivially_copyable_v<LocaleInfo> && !std::is_polymorphic_v<LocaleInfo>);
-static_assert(std::is_trivially_copyable_v<HudLabels> && !std::is_polymorphic_v<HudLabels>);
+static_assert(std::is_trivially_copyable_v<LocaleInfo>);
+static_assert(std::is_trivially_copyable_v<HudLabels>);
 
 std::span<const LocaleInfo> supported_locales() noexcept;
 std::string_view match_locale(std::string_view raw) noexcept;

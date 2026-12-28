@@ -63,12 +63,11 @@ struct HttpResponse {
     void set_header(std::string name, std::string value);
 };
 
-struct SseStreamOps {
-    std::vector<std::pair<std::string, std::string>> headers;
-    std::function<bool(std::string& out)> pump;
-    std::function<PumpStatus(std::string& out)> pump_ex;
-    std::function<bool()> abort_if_stalled;
-    std::function<void()> on_disconnect;
+struct SseStream {
+    virtual ~SseStream() = default;
+    virtual PumpStatus pump(std::string& out) = 0;
+    virtual bool abort_if_stalled() { return false; }
+    virtual void on_disconnect() {}
 };
 
 struct ConnState {
@@ -101,7 +100,7 @@ struct ConnState {
     std::string decoded_body;
     WriteBuf write_buf;
     HttpRequest pending_req;
-    SseStreamOps sse;
+    std::shared_ptr<SseStream> sse;
     std::function<void()> disconnect_cb;
     std::shared_ptr<std::atomic<bool>> closed_flag;
 };
@@ -136,7 +135,8 @@ class AsyncResponseHandle {
                         std::shared_ptr<std::atomic<bool>> closed) noexcept;
 
     void send(HttpResponse response) const;
-    void start_sse(SseStreamOps handler) const;
+    void start_sse(std::shared_ptr<SseStream> stream,
+                   std::vector<std::pair<std::string, std::string>> headers = {}) const;
     void wake_sse() const noexcept;
     bool post_work(std::function<void()> fn) const;
     bool is_closed() const noexcept;

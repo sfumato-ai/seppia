@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <future>
 #include <mutex>
@@ -914,28 +915,34 @@ void test_f4d_reactor_half_close_compaction_exceptions_and_stop_order() {
                     throw std::runtime_error("async boom");
                 }
                 if (req.path == "/throw_pump") {
-                    serve::SseStreamOps sse;
-                    sse.pump = [](std::string& out) -> bool {
-                        out = "data: partial\n\n";
-                        throw std::runtime_error("pump boom");
+                    struct ThrowingStream final : serve::SseStream {
+                        std::atomic<int>& disconnects;
+                        explicit ThrowingStream(std::atomic<int>& d) : disconnects(d) {}
+                        serve::PumpStatus pump(std::string& out) override {
+                            out = "data: partial\n\n";
+                            throw std::runtime_error("pump boom");
+                        }
+                        void on_disconnect() override {
+                            disconnects.fetch_add(1, std::memory_order_acq_rel);
+                        }
                     };
-                    sse.on_disconnect = [&] {
-                        pump_disconnects.fetch_add(1, std::memory_order_acq_rel);
-                    };
-                    handle.start_sse(std::move(sse));
+                    handle.start_sse(std::make_shared<ThrowingStream>(pump_disconnects));
                     return;
                 }
                 if (req.path == "/big_sse") {
-                    auto emitted = std::make_shared<int>(0);
-                    serve::SseStreamOps sse;
-                    sse.pump = [emitted, &chunk_counter](std::string& out) -> bool {
-                        if (*emitted >= 120) return false;
-                        ++(*emitted);
-                        chunk_counter.fetch_add(1, std::memory_order_relaxed);
-                        out = "data: " + std::string(1024, 'x') + "\n\n";
-                        return true;
+                    struct ChunkedStream final : serve::SseStream {
+                        std::atomic<int>& counter;
+                        int emitted = 0;
+                        explicit ChunkedStream(std::atomic<int>& c) : counter(c) {}
+                        serve::PumpStatus pump(std::string& out) override {
+                            if (emitted >= 120) return serve::PumpStatus::eof_clean;
+                            ++emitted;
+                            counter.fetch_add(1, std::memory_order_relaxed);
+                            out = "data: " + std::string(1024, 'x') + "\n\n";
+                            return serve::PumpStatus::more;
+                        }
                     };
-                    handle.start_sse(std::move(sse));
+                    handle.start_sse(std::make_shared<ChunkedStream>(chunk_counter));
                     return;
                 }
                 serve::HttpResponse r;
@@ -1724,6 +1731,205 @@ void test_rfc7230_lingering_close_mid_upload_rejection() {
     }
 }
 
+void test_sse_stream_16_thread_concurrent_cancel_disconnect() {
+    struct StressStream final : serve::SseStream {
+        enum class Mode : uint8_t { clean, cancel_mid, abort_mid, stall_abort };
+
+        const Mode mode;
+        const serve::AsyncResponseHandle handle;
+        std::mutex mu;
+        std::deque<std::string> frames;
+        bool finished = false;
+        bool abort_close = false;
+        std::atomic<bool> disconnected{false};
+        std::atomic<int> disconnect_calls{0};
+        std::atomic<bool> stall_armed{false};
+
+        StressStream(Mode m, serve::AsyncResponseHandle h) : mode(m), handle(std::move(h)) {}
+
+        void push_frame(std::string frame, bool end_clean, bool end_abort) {
+            bool wake = false;
+            {
+                std::lock_guard lk(mu);
+                if (!disconnected.load(std::memory_order_acquire) && !finished) {
+                    if (!frame.empty()) frames.push_back(std::move(frame));
+                    if (end_clean) finished = true;
+                    if (end_abort) abort_close = true;
+                    wake = true;
+                }
+            }
+            if (wake) handle.wake_sse();
+        }
+
+        serve::PumpStatus pump(std::string& out) override {
+            std::lock_guard lk(mu);
+            if (disconnected.load(std::memory_order_acquire)) return serve::PumpStatus::abort_close;
+            if (!frames.empty()) {
+                out += frames.front();
+                frames.pop_front();
+                if (abort_close && frames.empty()) return serve::PumpStatus::abort_close;
+                if (finished && frames.empty()) return serve::PumpStatus::eof_clean;
+                return serve::PumpStatus::more;
+            }
+            if (abort_close) return serve::PumpStatus::abort_close;
+            if (finished) return serve::PumpStatus::eof_clean;
+            return serve::PumpStatus::more;
+        }
+
+        bool abort_if_stalled() override {
+            return mode == Mode::stall_abort && stall_armed.load(std::memory_order_acquire);
+        }
+
+        void on_disconnect() override {
+            disconnected.store(true, std::memory_order_release);
+            disconnect_calls.fetch_add(1, std::memory_order_acq_rel);
+            std::lock_guard lk(mu);
+            frames.clear();
+            finished = true;
+        }
+    };
+
+    std::mutex reg_mu;
+    std::vector<std::shared_ptr<StressStream>> all_streams;
+    std::atomic<bool> stop_producers{false};
+
+    serve::AsyncServerOptions aopts;
+    aopts.reactor_shards = 4;
+    aopts.parse_threads = 4;
+    aopts.max_connections = 256;
+    aopts.write_ring_bytes = 2048;
+
+    serve::AsyncServer srv(
+        aopts, [](const serve::HttpRequest&) { return false; },
+        [](const serve::HttpRequest&) { return serve::HttpResponse{}; },
+        [&](serve::HttpRequest req, serve::AsyncResponseHandle handle) {
+            StressStream::Mode mode = StressStream::Mode::clean;
+            if (req.path == "/cancel") mode = StressStream::Mode::cancel_mid;
+            else if (req.path == "/abort") mode = StressStream::Mode::abort_mid;
+            else if (req.path == "/stall") mode = StressStream::Mode::stall_abort;
+
+            auto stream = std::make_shared<StressStream>(mode, handle);
+            {
+                std::lock_guard lk(reg_mu);
+                all_streams.push_back(stream);
+            }
+            handle.start_sse(stream, {{"X-Stress-Mode", req.path}});
+            stream->push_frame("data: hello\n\n", false, false);
+        });
+
+    SEPPIA_TEST_CHECK(srv.bind("127.0.0.1", 0));
+    srv.start();
+    const int port = srv.port();
+
+    constexpr int k_producers = 4;
+    std::vector<std::thread> producers;
+    producers.reserve(k_producers);
+    for (int p = 0; p < k_producers; ++p) {
+        producers.emplace_back([&, p] {
+            int tick = 0;
+            while (!stop_producers.load(std::memory_order_acquire)) {
+                std::vector<std::shared_ptr<StressStream>> snap;
+                {
+                    std::lock_guard lk(reg_mu);
+                    snap = all_streams;
+                }
+                for (std::size_t i = static_cast<std::size_t>(p); i < snap.size();
+                     i += k_producers) {
+                    const auto& s = snap[i];
+                    if (s->disconnected.load(std::memory_order_acquire)) continue;
+                    if (s->mode == StressStream::Mode::clean) {
+                        s->push_frame("data: chunk\n\n", true, false);
+                    } else if (s->mode == StressStream::Mode::abort_mid) {
+                        s->push_frame("data: partial\n\n", false, true);
+                    } else if (s->mode == StressStream::Mode::stall_abort) {
+                        s->stall_armed.store(true, std::memory_order_release);
+                        s->push_frame("data: " + std::string(1536, 's') + "\n\n", false, false);
+                    } else {
+                        s->push_frame("data: tok-" + std::to_string(tick) + "\n\n", false, false);
+                    }
+                }
+                ++tick;
+                std::this_thread::yield();
+            }
+        });
+    }
+
+    constexpr int k_clients = 16;
+    constexpr int k_rounds = 6;
+    std::barrier gate(k_clients);
+    std::atomic<int> clean_ok{0};
+    std::atomic<int> abort_ok{0};
+    std::atomic<int> cancel_ok{0};
+    std::vector<std::thread> clients;
+    clients.reserve(k_clients);
+
+    for (int t = 0; t < k_clients; ++t) {
+        clients.emplace_back([&, t] {
+            gate.arrive_and_wait();
+            for (int r = 0; r < k_rounds; ++r) {
+                const int kind = (t + r) % 4;
+                if (kind == 0) {
+                    const std::string resp = send_raw_and_read_all(
+                        port,
+                        "GET /clean HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                    if (resp.find("HTTP/1.1 200 OK") == 0 &&
+                        resp.find("0\r\n\r\n") != std::string::npos) {
+                        clean_ok.fetch_add(1, std::memory_order_relaxed);
+                    }
+                } else if (kind == 1) {
+                    test::SocketGuard sock(test::connect_raw(port));
+                    test::send_all(
+                        sock.fd,
+                        "GET /cancel HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                    const std::string head = recv_response_head(sock.fd, 3000);
+                    if (head.find("HTTP/1.1 200 OK") == 0) {
+                        cancel_ok.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    sock.close();
+                } else if (kind == 2) {
+                    const std::string resp = send_raw_and_read_all(
+                        port,
+                        "GET /abort HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                    if (resp.find("HTTP/1.1 200 OK") == 0 &&
+                        resp.find("0\r\n\r\n") == std::string::npos) {
+                        abort_ok.fetch_add(1, std::memory_order_relaxed);
+                    }
+                } else {
+                    test::SocketGuard sock(test::connect_raw(port));
+                    const int small_buf = 4096;
+                    (void)::setsockopt(sock.fd, SOL_SOCKET, SO_RCVBUF,
+                                       reinterpret_cast<const char*>(&small_buf),
+                                       sizeof(small_buf));
+                    test::send_all(
+                        sock.fd,
+                        "GET /stall HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                    const std::string head = recv_response_head(sock.fd, 3000);
+                    if (head.find("HTTP/1.1 200 OK") == 0) {
+                        cancel_ok.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    sock.close();
+                }
+            }
+        });
+    }
+
+    for (auto& c : clients) c.join();
+    stop_producers.store(true, std::memory_order_release);
+    for (auto& p : producers) p.join();
+    srv.stop();
+
+    SEPPIA_TEST_EQ(srv.stats().active_connections, 0);
+    SEPPIA_TEST_EQ(clean_ok.load(std::memory_order_acquire), k_clients * k_rounds / 4);
+    SEPPIA_TEST_EQ(abort_ok.load(std::memory_order_acquire), k_clients * k_rounds / 4);
+    SEPPIA_TEST_EQ(cancel_ok.load(std::memory_order_acquire), k_clients * k_rounds / 2);
+
+    std::lock_guard lk(reg_mu);
+    SEPPIA_TEST_CHECK(!all_streams.empty());
+    for (const auto& s : all_streams) {
+        SEPPIA_TEST_CHECK(s->disconnect_calls.load(std::memory_order_acquire) <= 1);
+    }
+}
+
 int run_bench_server(int port, double token_delay_ms, int max_queue, int max_conns) {
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
     test::ContractConfig cfg;
@@ -1796,5 +2002,6 @@ int main(int argc, char** argv) {
         test_f4d_abort_backpressure_keepalive_sync_drain_and_metrics();
         test_sse_no_lost_terminal_wake_between_record_stats_and_finish();
         test_rfc7230_lingering_close_mid_upload_rejection();
+        test_sse_stream_16_thread_concurrent_cancel_disconnect();
     });
 }

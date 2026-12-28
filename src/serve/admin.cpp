@@ -496,9 +496,129 @@ bool resolve_lora_path(const std::filesystem::path& canonical_lora_dir, std::str
     return false;
 }
 
-Admin::Admin(AdminDeps deps) : deps_(std::move(deps)), limits_(deps_.initial_limits) {
-    if (deps_.metrics) {
-        deps_.metrics->set_runtime_limits(RuntimeLimitMetrics{
+void DrainPin::release() noexcept {
+    if (state_) {
+        state_->release_in_flight();
+        state_ = nullptr;
+    }
+}
+
+DrainPin DrainState::try_admit(ServerPhase* observed_phase) noexcept {
+    const ServerPhase cur = phase.load(std::memory_order_acquire);
+    if (cur != ServerPhase::ready) {
+        if (observed_phase) *observed_phase = cur;
+        return {};
+    }
+    in_flight.fetch_add(1, std::memory_order_seq_cst);
+    const ServerPhase post = phase.load(std::memory_order_seq_cst);
+    if (post != ServerPhase::ready) {
+        if (observed_phase) *observed_phase = post;
+        release_in_flight();
+        return {};
+    }
+    if (observed_phase) *observed_phase = ServerPhase::ready;
+    return DrainPin(this);
+}
+
+void DrainState::release_in_flight() noexcept {
+    const int rem = in_flight.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (rem <= 0) notify_waiters();
+}
+
+void DrainState::set_ready(bool ready) noexcept {
+    std::lock_guard lk(mu);
+    const ServerPhase cur = phase.load(std::memory_order_acquire);
+    if (cur == ServerPhase::draining || cur == ServerPhase::stopped) return;
+    phase.store(ready ? ServerPhase::ready : ServerPhase::loading, std::memory_order_seq_cst);
+}
+
+uint64_t DrainState::enter_drain(Metrics* metrics) noexcept {
+    std::lock_guard lk(mu);
+    if (phase.load(std::memory_order_acquire) == ServerPhase::ready) {
+        phase.store(ServerPhase::draining, std::memory_order_seq_cst);
+        if (metrics) metrics->set_draining(true);
+        ++epoch;
+        cv.notify_all();
+    }
+    return epoch;
+}
+
+bool DrainState::resume(Metrics* metrics) noexcept {
+    std::lock_guard lk(mu);
+    if (shutting_down || phase.load(std::memory_order_acquire) != ServerPhase::draining) {
+        return false;
+    }
+    phase.store(ServerPhase::ready, std::memory_order_seq_cst);
+    if (metrics) metrics->set_draining(false);
+    ++epoch;
+    cv.notify_all();
+    return true;
+}
+
+void DrainState::begin_shutdown(Metrics* metrics) noexcept {
+    std::lock_guard lk(mu);
+    shutting_down = true;
+    phase.store(ServerPhase::draining, std::memory_order_seq_cst);
+    if (metrics) metrics->set_draining(true);
+    ++epoch;
+    cv.notify_all();
+}
+
+void DrainState::mark_shutdown_cancelling() noexcept {
+    std::lock_guard lk(mu);
+    shutdown_cancelling = true;
+    ++epoch;
+    cv.notify_all();
+}
+
+void DrainState::mark_stopped() noexcept {
+    std::lock_guard lk(mu);
+    phase.store(ServerPhase::stopped, std::memory_order_seq_cst);
+    ++epoch;
+    cv.notify_all();
+}
+
+void DrainState::notify_waiters() noexcept {
+    std::lock_guard lk(mu);
+    cv.notify_all();
+}
+
+bool DrainState::wait_drain(uint64_t expected_epoch, double timeout_s,
+                            CancelToken cancel) noexcept {
+    if (!std::isfinite(timeout_s) || timeout_s <= 0.0) {
+        return in_flight.load(std::memory_order_seq_cst) > 0;
+    }
+    std::unique_lock lk(mu);
+    const auto deadline = Clock::now() + clamp_timeout_duration(timeout_s);
+    cv.wait_until(lk, deadline, [&] {
+        return in_flight.load(std::memory_order_seq_cst) <= 0 || epoch != expected_epoch ||
+               shutdown_cancelling || cancel.is_requested() ||
+               phase.load(std::memory_order_acquire) == ServerPhase::stopped;
+    });
+    return in_flight.load(std::memory_order_seq_cst) > 0 && epoch == expected_epoch &&
+           !shutdown_cancelling && !cancel.is_requested() &&
+           phase.load(std::memory_order_acquire) == ServerPhase::draining;
+}
+
+void DrainState::wait_stopped() noexcept {
+    std::unique_lock lk(mu);
+    cv.wait(lk, [&] { return phase.load(std::memory_order_acquire) == ServerPhase::stopped; });
+}
+
+Admin::Admin(DrainState& drain, ModelRouter& router, ChatDispatcher* chat, Caches* caches,
+             AsyncServer* public_server, Metrics* metrics, RateLimiter* rate_limiter,
+             AdminConfig config)
+    : drain_(drain),
+      router_(router),
+      chat_(chat),
+      caches_(caches),
+      public_server_(public_server),
+      metrics_(metrics),
+      rate_limiter_(rate_limiter),
+      config_(std::move(config)),
+      limits_(config_.initial_limits) {
+    if (metrics_) {
+        metrics_->set_runtime_limits(RuntimeLimitMetrics{
             limits_.max_queue,
             limits_.max_batch,
             limits_.max_connections,
@@ -516,7 +636,7 @@ RuntimeLimits Admin::limits() const {
 HttpResponse Admin::fail(int status, std::string_view msg,
                          std::vector<std::pair<std::string, std::string>> hdrs, RejectReason reason,
                          const std::optional<std::string>& param) {
-    if (deps_.metrics) deps_.metrics->record_rejection(status, reason);
+    if (metrics_) metrics_->record_rejection(status, reason);
     return make_json_response(status, error_body(status, msg, param), std::move(hdrs));
 }
 
@@ -524,7 +644,7 @@ HttpResponse Admin::fail_router(const RouterResult& r, std::string_view fallback
                                 std::vector<std::pair<std::string, std::string>> hdrs,
                                 int code_override, std::optional<RejectReason> reason_override) {
     const int code = code_override > 0 ? code_override : map_router_status(r.error);
-    return fail(code, sanitize_admin_router_detail(r, deps_.zdr, fallback_msg), std::move(hdrs),
+    return fail(code, sanitize_admin_router_detail(r, config_.zdr, fallback_msg), std::move(hdrs),
                 reason_override.value_or(reject_reason_for_status(code)));
 }
 
@@ -603,7 +723,7 @@ HttpResponse Admin::handle(const HttpRequest& req,
         return fail(404, "no admin route for " + req.method + " " + req.path, std::move(hdrs),
                     RejectReason::not_found);
     } catch (const std::exception& e) {
-        return fail(500, deps_.zdr ? std::string("internal error") : std::string(e.what()),
+        return fail(500, config_.zdr ? std::string("internal error") : std::string(e.what()),
                     err_hdrs, RejectReason::internal_error);
     } catch (...) {
         return fail(500, "internal error", err_hdrs, RejectReason::internal_error);
@@ -617,7 +737,7 @@ HttpResponse Admin::handle_drain(const HttpRequest& req,
     std::string unused_model;
     std::optional<double> opt_timeout;
     std::string err;
-    if (!parse_admin_body_common(req, true, deps_.zdr, body, unused_model, opt_timeout, err)) {
+    if (!parse_admin_body_common(req, true, config_.zdr, body, unused_model, opt_timeout, err)) {
         return fail(400, err, std::move(hdrs));
     }
     bool wait = false;
@@ -626,11 +746,10 @@ HttpResponse Admin::handle_drain(const HttpRequest& req,
         wait = w->get<bool>();
     }
     const double timeout_s = opt_timeout.value_or(30.0);
-    const uint64_t epoch = deps_.enter_drain ? deps_.enter_drain() : 0;
-    bool timed_out = false;
-    if (wait && deps_.wait_drain) timed_out = deps_.wait_drain(epoch, timeout_s, cancel);
-    const ServerPhase cur = deps_.get_phase ? deps_.get_phase() : ServerPhase::draining;
-    const int inflight = deps_.in_flight_count ? deps_.in_flight_count() : 0;
+    const uint64_t epoch = drain_.enter_drain(metrics_);
+    const bool timed_out = wait ? drain_.wait_drain(epoch, timeout_s, cancel) : false;
+    const ServerPhase cur = drain_.current_phase();
+    const int inflight = drain_.in_flight_count();
     return make_json_response(
         200,
         Json{{"status", "ok"},
@@ -641,11 +760,11 @@ HttpResponse Admin::handle_drain(const HttpRequest& req,
 }
 
 HttpResponse Admin::handle_resume(std::vector<std::pair<std::string, std::string>> hdrs) {
-    if (!deps_.resume_from_drain || !deps_.resume_from_drain()) {
+    if (!drain_.resume(metrics_)) {
         return fail(409, "cannot resume server in current phase", std::move(hdrs),
                     RejectReason::conflict);
     }
-    const ServerPhase cur = deps_.get_phase ? deps_.get_phase() : ServerPhase::ready;
+    const ServerPhase cur = drain_.current_phase();
     return make_json_response(200, Json{{"status", "ok"}, {"phase", std::string(name_of(cur))}},
                               std::move(hdrs));
 }
@@ -657,7 +776,7 @@ HttpResponse Admin::handle_cache_flush(const HttpRequest& req,
     std::string model;
     std::optional<double> timeout_s;
     std::string err;
-    if (!parse_admin_body_common(req, true, deps_.zdr, body, model, timeout_s, err)) {
+    if (!parse_admin_body_common(req, true, config_.zdr, body, model, timeout_s, err)) {
         return fail(400, err, std::move(hdrs));
     }
     std::string tier_str = "all";
@@ -670,9 +789,8 @@ HttpResponse Admin::handle_cache_flush(const HttpRequest& req,
         return fail(400, "invalid tier (expected all, l1, l2, or l3)", std::move(hdrs),
                     RejectReason::bad_request, "tier");
     }
-    const RouterResult r = deps_.clear_caches
-                               ? deps_.clear_caches(model, *mask, cancel, timeout_s)
-                               : deps_.router->clear_caches(model, *mask, cancel, timeout_s);
+    const RouterResult r = caches_ ? caches_->clear_all(model, *mask, cancel, timeout_s)
+                                   : router_.clear_caches(model, *mask, cancel, timeout_s);
     if (!r.ok()) return fail_router(r, "cache flush failed", std::move(hdrs));
     return make_json_response(
         200, Json{{"status", "ok"}, {"model", model.empty() ? "all" : model}, {"tier", tier_str}},
@@ -686,11 +804,11 @@ HttpResponse Admin::handle_cache_park(const HttpRequest& req,
     std::string model;
     std::optional<double> timeout_s;
     std::string err;
-    if (!parse_admin_body_common(req, true, deps_.zdr, body, model, timeout_s, err)) {
+    if (!parse_admin_body_common(req, true, config_.zdr, body, model, timeout_s, err)) {
         return fail(400, err, std::move(hdrs));
     }
     std::size_t parked = 0;
-    const RouterResult r = deps_.router->force_park_caches(model, &parked, cancel, timeout_s);
+    const RouterResult r = router_.force_park_caches(model, &parked, cancel, timeout_s);
     if (!r.ok()) return fail_router(r, "cache park failed", std::move(hdrs));
     return make_json_response(
         200, Json{{"status", "ok"}, {"model", model.empty() ? "all" : model}, {"parked", parked}},
@@ -704,18 +822,18 @@ HttpResponse Admin::handle_model_op(RouteId route_id, const HttpRequest& req,
     std::string target;
     std::optional<double> timeout_s;
     std::string err;
-    if (!parse_admin_body_common(req, true, deps_.zdr, body, target, timeout_s, err)) {
+    if (!parse_admin_body_common(req, true, config_.zdr, body, target, timeout_s, err)) {
         return fail(400, err, std::move(hdrs));
     }
-    if (target.empty()) target = deps_.router->default_model_id();
+    if (target.empty()) target = router_.default_model_id();
 
     RouterResult r{RouterError::unsupported, "unsupported model operation"};
-    if (route_id == RouteId::admin_models_load) r = deps_.router->load(target, cancel);
-    else if (route_id == RouteId::admin_models_unload) r = deps_.router->unload(target, cancel, timeout_s);
-    else if (route_id == RouteId::admin_models_sleep) r = deps_.router->sleep(target, cancel, timeout_s);
-    else if (route_id == RouteId::admin_models_wake) r = deps_.router->wake(target, cancel);
+    if (route_id == RouteId::admin_models_load) r = router_.load(target, cancel);
+    else if (route_id == RouteId::admin_models_unload) r = router_.unload(target, cancel, timeout_s);
+    else if (route_id == RouteId::admin_models_sleep) r = router_.sleep(target, cancel, timeout_s);
+    else if (route_id == RouteId::admin_models_wake) r = router_.wake(target, cancel);
     if (!r.ok()) return fail_router(r, "model operation failed", std::move(hdrs));
-    const auto snap = deps_.router->find(target);
+    const auto snap = router_.find(target);
     const std::string st = snap.has_value() ? std::string(name_of(snap->state)) : "unknown";
     return make_json_response(
         200, Json{{"status", "ok"}, {"model", target}, {"state", st}}, std::move(hdrs));
@@ -724,7 +842,7 @@ HttpResponse Admin::handle_model_op(RouteId route_id, const HttpRequest& req,
 HttpResponse Admin::handle_lora_load(const HttpRequest& req,
                                      std::vector<std::pair<std::string, std::string>> hdrs,
                                      CancelToken cancel) {
-    if (deps_.canonical_lora_dir.empty()) {
+    if (config_.canonical_lora_dir.empty()) {
         return fail(403, "LoRA admin loading is disabled (configure --lora-dir)", std::move(hdrs),
                     RejectReason::forbidden);
     }
@@ -732,11 +850,11 @@ HttpResponse Admin::handle_lora_load(const HttpRequest& req,
     std::string model;
     std::optional<double> timeout_s;
     std::string err;
-    if (!parse_admin_body_common(req, false, deps_.zdr, body, model, timeout_s, err)) {
+    if (!parse_admin_body_common(req, false, config_.zdr, body, model, timeout_s, err)) {
         return fail(400, err, std::move(hdrs));
     }
-    if (model.empty()) model = deps_.router->default_model_id();
-    if (!deps_.router->has_model(model)) {
+    if (model.empty()) model = router_.default_model_id();
+    if (!router_.has_model(model)) {
         return fail(404, "unknown model '" + model + "'", std::move(hdrs),
                     RejectReason::unknown_model);
     }
@@ -763,7 +881,7 @@ HttpResponse Admin::handle_lora_load(const HttpRequest& req,
     const std::string req_path = path_f->get<std::string>();
     std::filesystem::path resolved;
     int path_status = 400;
-    if (!resolve_lora_path(deps_.canonical_lora_dir, req_path, resolved, path_status, err)) {
+    if (!resolve_lora_path(config_.canonical_lora_dir, req_path, resolved, path_status, err)) {
         const RejectReason rr = path_status == 404 ? RejectReason::not_found
                                                    : reject_reason_for_status(path_status);
         return fail(path_status, err, std::move(hdrs), rr);
@@ -772,7 +890,7 @@ HttpResponse Admin::handle_lora_load(const HttpRequest& req,
     const std::string adapter_id = id_f->get<std::string>();
     bool duplicate = false;
     int revalidate_status = 0;
-    const RouterResult r = deps_.router->mutate_loras(
+    const RouterResult r = router_.mutate_loras(
         model,
         [&](std::vector<LoraAdapterSpec>& loras) -> RouterResult {
             for (const LoraAdapterSpec& existing : loras) {
@@ -787,7 +905,7 @@ HttpResponse Admin::handle_lora_load(const HttpRequest& req,
             std::filesystem::path rechecked;
             int rstatus = 400;
             std::string rerr;
-            if (!resolve_lora_path(deps_.canonical_lora_dir, req_path, rechecked, rstatus, rerr)) {
+            if (!resolve_lora_path(config_.canonical_lora_dir, req_path, rechecked, rstatus, rerr)) {
                 revalidate_status = rstatus;
                 return {RouterError::unsupported, std::move(rerr)};
             }
@@ -812,7 +930,7 @@ HttpResponse Admin::handle_lora_load(const HttpRequest& req,
 HttpResponse Admin::handle_lora_unload(const HttpRequest& req,
                                        std::vector<std::pair<std::string, std::string>> hdrs,
                                        CancelToken cancel) {
-    if (deps_.canonical_lora_dir.empty()) {
+    if (config_.canonical_lora_dir.empty()) {
         return fail(403, "LoRA admin unloading is disabled (configure --lora-dir)", std::move(hdrs),
                     RejectReason::forbidden);
     }
@@ -820,11 +938,11 @@ HttpResponse Admin::handle_lora_unload(const HttpRequest& req,
     std::string model;
     std::optional<double> timeout_s;
     std::string err;
-    if (!parse_admin_body_common(req, false, deps_.zdr, body, model, timeout_s, err)) {
+    if (!parse_admin_body_common(req, false, config_.zdr, body, model, timeout_s, err)) {
         return fail(400, err, std::move(hdrs));
     }
-    if (model.empty()) model = deps_.router->default_model_id();
-    if (!deps_.router->has_model(model)) {
+    if (model.empty()) model = router_.default_model_id();
+    if (!router_.has_model(model)) {
         return fail(404, "unknown model '" + model + "'", std::move(hdrs),
                     RejectReason::unknown_model);
     }
@@ -834,7 +952,7 @@ HttpResponse Admin::handle_lora_unload(const HttpRequest& req,
     }
     const std::string adapter_id = id_f->get<std::string>();
     bool missing = false;
-    const RouterResult r = deps_.router->mutate_loras(
+    const RouterResult r = router_.mutate_loras(
         model,
         [&](std::vector<LoraAdapterSpec>& loras) -> RouterResult {
             const std::size_t before = loras.size();
@@ -861,8 +979,7 @@ HttpResponse Admin::handle_lora_unload(const HttpRequest& req,
 HttpResponse Admin::handle_requests_list(std::vector<std::pair<std::string, std::string>> hdrs) {
     Json arr = Json::array();
     auto append_snap = [&](const JobSnapshot& s) {
-        const std::string proto =
-            deps_.protocol_for_job ? deps_.protocol_for_job(s.job_id) : std::string();
+        const std::string proto = chat_ ? chat_->protocol_for_job(s.job_id) : std::string();
         arr.push_back(Json{
             {"job_id", s.job_id},
             {"request_id", s.request_id},
@@ -881,18 +998,18 @@ HttpResponse Admin::handle_requests_list(std::vector<std::pair<std::string, std:
             {"cancel_requested", s.cancel_requested},
         });
     };
-    for (const JobSnapshot& s : deps_.router->in_flight_requests()) append_snap(s);
-    if (deps_.extra_in_flight_requests) {
-        for (const JobSnapshot& s : deps_.extra_in_flight_requests()) append_snap(s);
+    for (const JobSnapshot& s : router_.in_flight_requests()) append_snap(s);
+    if (chat_) {
+        for (const JobSnapshot& s : chat_->pending_in_flight_requests()) append_snap(s);
     }
     return make_json_response(200, Json{{"requests", std::move(arr)}}, std::move(hdrs));
 }
 
 HttpResponse Admin::handle_request_cancel(std::string_view id,
                                           std::vector<std::pair<std::string, std::string>> hdrs) {
-    bool cancelled = deps_.router->cancel_request(id, CancelReason::admin_cancel);
-    if (!cancelled && deps_.cancel_extra_request) {
-        cancelled = deps_.cancel_extra_request(id, CancelReason::admin_cancel);
+    bool cancelled = router_.cancel_request(id, CancelReason::admin_cancel);
+    if (!cancelled && chat_) {
+        cancelled = chat_->cancel_pending_request(id, CancelReason::admin_cancel);
     }
     if (!cancelled) {
         return fail(404, "request not found: " + std::string(id), std::move(hdrs),
@@ -911,7 +1028,7 @@ HttpResponse Admin::handle_patch_limits(const HttpRequest& req,
                                         std::vector<std::pair<std::string, std::string>> hdrs) {
     Json body;
     std::string err;
-    if (!parse_json_object(req.body, false, deps_.zdr, body, err)) {
+    if (!parse_json_object(req.body, false, config_.zdr, body, err)) {
         return fail(400, err, std::move(hdrs));
     }
     static const std::unordered_set<std::string> k_allowed = {
@@ -926,7 +1043,7 @@ HttpResponse Admin::handle_patch_limits(const HttpRequest& req,
 
     std::lock_guard lk(limits_mu_);
     RuntimeLimits cand = limits_;
-    const int max_supported_batch = deps_.router->active_max_batch();
+    const int max_supported_batch = router_.active_max_batch();
     if (!parse_strict_int(body, "max_queue", 0, 4096, cand.max_queue, err) ||
         !parse_strict_int(body, "max_connections", 1, 65536, cand.max_connections, err) ||
         !parse_strict_int(body, "rpm_limit", 0, 10000000, cand.rpm_limit, err) ||
@@ -937,22 +1054,22 @@ HttpResponse Admin::handle_patch_limits(const HttpRequest& req,
         if (!parse_strict_int(body, "max_batch", 1, max_supported_batch, cand.max_batch, err)) {
             return fail(400, err, std::move(hdrs), RejectReason::bad_request, "max_batch");
         }
-        if (!deps_.router->set_max_batch_limit(cand.max_batch)) {
+        if (!router_.set_max_batch_limit(cand.max_batch)) {
             return fail(400, "engine rejected requested max_batch", std::move(hdrs),
                         RejectReason::bad_request, "max_batch");
         }
     }
-    if (cand.max_queue != limits_.max_queue) deps_.router->set_max_queue(cand.max_queue);
-    if (cand.max_connections != limits_.max_connections && deps_.set_max_connections) {
-        deps_.set_max_connections(cand.max_connections);
+    if (cand.max_queue != limits_.max_queue) router_.set_max_queue(cand.max_queue);
+    if (cand.max_connections != limits_.max_connections && public_server_) {
+        public_server_->set_max_connections(cand.max_connections);
     }
     if ((cand.rpm_limit != limits_.rpm_limit || cand.tpm_limit != limits_.tpm_limit) &&
-        deps_.rate_limiter) {
-        deps_.rate_limiter->set_limits(cand.rpm_limit, cand.tpm_limit);
+        rate_limiter_) {
+        rate_limiter_->set_limits(cand.rpm_limit, cand.tpm_limit);
     }
     limits_ = cand;
-    if (deps_.metrics) {
-        deps_.metrics->set_runtime_limits(RuntimeLimitMetrics{
+    if (metrics_) {
+        metrics_->set_runtime_limits(RuntimeLimitMetrics{
             limits_.max_queue,
             limits_.max_batch,
             limits_.max_connections,

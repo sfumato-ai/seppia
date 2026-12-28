@@ -77,8 +77,7 @@ bool resolve_multi_model_images_enabled(std::span<const ModelSpec> specs, bool i
 class ChatDispatcher {
   public:
     ChatDispatcher(ModelRouter& router, Metrics& metrics, ServerOptions options = {},
-                   StatsHistory* stats_history = nullptr, RateLimiter* rate_limiter = nullptr,
-                   std::function<void()> on_idle = {});
+                   StatsHistory* stats_history = nullptr, RateLimiter* rate_limiter = nullptr);
     ~ChatDispatcher();
 
     ChatDispatcher(const ChatDispatcher&) = delete;
@@ -106,10 +105,10 @@ class ChatDispatcher {
     void handle_protocol(HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
                          std::string req_id, TraceContext trace,
                          std::vector<std::pair<std::string, std::string>> base_headers,
-                         std::string_view presented_api_key);
+                         std::string_view presented_api_key, DrainPin drain_pin = {});
     void handle_count_tokens(HttpRequest req, AsyncResponseHandle handle,
                              std::vector<std::pair<std::string, std::string>> base_headers,
-                             std::string_view presented_api_key = {});
+                             std::string_view presented_api_key = {}, DrainPin drain_pin = {});
 
     void wait_drained(double timeout_s, const std::atomic<bool>* abort_wait = nullptr) noexcept;
     void wake_drain_waiters() noexcept;
@@ -137,7 +136,8 @@ class ChatDispatcher {
     void dispatch_protocol(HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
                            std::string req_id, TraceContext trace,
                            std::vector<std::pair<std::string, std::string>> base_headers,
-                           std::string_view presented_api_key, bool count_tokens_only);
+                           std::string_view presented_api_key, bool count_tokens_only,
+                           DrainPin drain_pin);
     void enqueue_protocol_work(TaskPool& pool, std::string_view busy_msg, bool prefetch_media,
                                HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
                                std::string req_id, TraceContext trace,
@@ -179,7 +179,6 @@ class ChatDispatcher {
     Metrics& metrics_;
     StatsHistory* stats_history_ = nullptr;
     RateLimiter* rate_limiter_ = nullptr;
-    std::function<void()> on_idle_;
     const std::string default_model_id_;
     const int max_model_len_override_;
     const Sampling sampling_defaults_;

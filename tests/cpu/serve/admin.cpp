@@ -969,6 +969,285 @@ void test_f4d_admin_lora_jail_sigterm_fast_cancel_zdr_and_bias_verify() {
     std::filesystem::remove(outside_cfg);
 }
 
+void test_admin_direct_boundaries_and_drain_state() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    const auto lora_root = std::filesystem::temp_directory_path() / "seppia_admin_direct_lora";
+    std::filesystem::remove_all(lora_root);
+    std::filesystem::create_directories(lora_root);
+    write_minimal_safetensors(lora_root / "ok.safetensors");
+    const auto canon_lora = std::filesystem::canonical(lora_root);
+
+    serve::ModelSpec spec;
+    spec.id = "direct-m1";
+    spec.device_indices = {0};
+    spec.max_model_len = 4096;
+    serve::RouterOptions ropts;
+    ropts.max_loaded_models = 1;
+    serve::ModelRouter router({spec}, ropts, [&](const serve::ModelSpec& s) -> serve::LoadedModel {
+        test::ContractConfig cfg = test::make_reply_cfg(s.id, fmt, "</think>ok<|im_end|>");
+        return {std::make_unique<test::ContractEngine>(std::move(cfg)), fmt};
+    });
+    SEPPIA_TEST_CHECK(router.load("direct-m1").ok());
+
+    auto make_req = [](std::string method, std::string path, std::string body = {}) {
+        serve::HttpRequest req;
+        req.method = std::move(method);
+        req.path = std::move(path);
+        req.body = std::move(body);
+        return req;
+    };
+
+    serve::DrainState drain;
+    serve::Metrics metrics;
+    serve::RateLimiter rl;
+    serve::AdminConfig no_lora_cfg{
+        .canonical_lora_dir = {},
+        .initial_limits = {.max_queue = 8, .max_batch = 1, .max_connections = 64},
+        .zdr = false,
+    };
+    serve::Admin admin_no_lora(drain, router, nullptr, nullptr, nullptr, &metrics, &rl,
+                               no_lora_cfg);
+
+    // 403 boundaries: LoRA endpoints disabled without --lora-dir.
+    SEPPIA_TEST_EQ(
+        admin_no_lora.handle(make_req("POST", "/admin/lora/load",
+                                      R"({"adapter_id":"a1","path":"ok.safetensors"})"),
+                             {})
+            .status,
+        403);
+    SEPPIA_TEST_EQ(
+        admin_no_lora.handle(make_req("POST", "/admin/lora/unload", R"({"adapter_id":"a1"})"), {})
+            .status,
+        403);
+
+    serve::AdminConfig with_lora_cfg{
+        .canonical_lora_dir = canon_lora,
+        .initial_limits = {.max_queue = 8, .max_batch = 1, .max_connections = 64},
+        .zdr = false,
+    };
+    serve::Admin admin(drain, router, nullptr, nullptr, nullptr, &metrics, &rl, with_lora_cfg);
+
+    // 400 boundaries across drain, limits, cache flush, and LoRA load.
+    SEPPIA_TEST_EQ(admin.handle(make_req("POST", "/admin/drain", "{bad json"), {}).status, 400);
+    SEPPIA_TEST_EQ(admin.handle(make_req("POST", "/admin/drain", R"({"wait":"yes"})"), {}).status,
+                   400);
+    SEPPIA_TEST_EQ(admin.handle(make_req("POST", "/admin/drain", R"({"timeout_s":-1})"), {}).status,
+                   400);
+    SEPPIA_TEST_EQ(admin.handle(make_req("POST", "/admin/drain", R"({"timeout_s":301})"), {}).status,
+                   400);
+    SEPPIA_TEST_EQ(admin.handle(make_req("POST", "/admin/cache/flush", R"({"tier":123})"), {})
+                       .status,
+                   400);
+    SEPPIA_TEST_EQ(admin.handle(make_req("POST", "/admin/cache/flush", R"({"tier":"l99"})"), {})
+                       .status,
+                   400);
+    SEPPIA_TEST_EQ(admin.handle(make_req("PATCH", "/admin/limits", "{bad"), {}).status, 400);
+    SEPPIA_TEST_EQ(admin.handle(make_req("PATCH", "/admin/limits", R"({"unknown_field":1})"), {})
+                       .status,
+                   400);
+    SEPPIA_TEST_EQ(admin.handle(make_req("PATCH", "/admin/limits", R"({"max_queue":-1})"), {})
+                       .status,
+                   400);
+    SEPPIA_TEST_EQ(admin.handle(make_req("PATCH", "/admin/limits", R"({"max_queue":4097})"), {})
+                       .status,
+                   400);
+    SEPPIA_TEST_EQ(admin.handle(make_req("PATCH", "/admin/limits", R"({"max_queue":true})"), {})
+                       .status,
+                   400);
+    SEPPIA_TEST_EQ(admin.handle(make_req("PATCH", "/admin/limits", R"({"max_connections":0})"), {})
+                       .status,
+                   400);
+    SEPPIA_TEST_EQ(
+        admin.handle(make_req("PATCH", "/admin/limits", R"({"max_connections":65537})"), {}).status,
+        400);
+    SEPPIA_TEST_EQ(admin.handle(make_req("PATCH", "/admin/limits", R"({"max_batch":0})"), {})
+                       .status,
+                   400);
+    SEPPIA_TEST_EQ(admin.handle(make_req("PATCH", "/admin/limits", R"({"max_batch":99})"), {})
+                       .status,
+                   400);
+    SEPPIA_TEST_EQ(
+        admin.handle(make_req("POST", "/admin/lora/load", R"({"adapter_id":"","path":"ok.safetensors"})"),
+                     {})
+            .status,
+        400);
+    SEPPIA_TEST_EQ(
+        admin.handle(make_req("POST", "/admin/lora/load",
+                              R"({"adapter_id":"a1","path":"ok.safetensors","strength":11.0})"),
+                     {})
+            .status,
+        400);
+    SEPPIA_TEST_EQ(
+        admin.handle(make_req("POST", "/admin/lora/load",
+                              R"({"adapter_id":"a1","path":"ok.safetensors","strength":true})"),
+                     {})
+            .status,
+        400);
+
+    // 403 boundaries: traversal, absolute path, and drive-prefixed path.
+    SEPPIA_TEST_EQ(
+        admin.handle(make_req("POST", "/admin/lora/load",
+                              R"({"adapter_id":"a1","path":"../escape.safetensors"})"),
+                     {})
+            .status,
+        403);
+    SEPPIA_TEST_EQ(
+        admin.handle(make_req("POST", "/admin/lora/load",
+                              R"({"adapter_id":"a1","path":"/etc/passwd"})"),
+                     {})
+            .status,
+        403);
+    SEPPIA_TEST_EQ(
+        admin.handle(make_req("POST", "/admin/lora/load",
+                              R"({"adapter_id":"a1","path":"C:\\evil.safetensors"})"),
+                     {})
+            .status,
+        403);
+
+    // 413 boundaries: exact k_admin_route_max_body_bytes accepted, +1 byte rejected as 413.
+    std::string exact_json = "{";
+    exact_json.append(serve::k_admin_route_max_body_bytes - 2, ' ');
+    exact_json.push_back('}');
+    SEPPIA_TEST_EQ(exact_json.size(), serve::k_admin_route_max_body_bytes);
+    SEPPIA_TEST_EQ(admin.handle(make_req("POST", "/admin/cache/flush", exact_json), {}).status,
+                   200);
+
+    const std::string over_body(serve::k_admin_route_max_body_bytes + 1, ' ');
+    for (const char* path :
+         {"/admin/drain", "/admin/cache/flush", "/admin/lora/load", "/admin/models/load"}) {
+        SEPPIA_TEST_EQ(admin.handle(make_req("POST", path, over_body), {}).status, 413);
+    }
+    SEPPIA_TEST_EQ(admin.handle(make_req("PATCH", "/admin/limits", over_body), {}).status, 413);
+
+    // Direct DrainState + DrainPin + Admin drain/wait/resume lifecycle (zero callbacks).
+    serve::ServerPhase obs = serve::ServerPhase::loading;
+    serve::DrainPin pin = drain.try_admit(&obs);
+    SEPPIA_TEST_CHECK(static_cast<bool>(pin));
+    SEPPIA_TEST_EQ(obs, serve::ServerPhase::ready);
+    SEPPIA_TEST_EQ(drain.in_flight_count(), 1);
+
+    const auto d_timeout =
+        admin.handle(make_req("POST", "/admin/drain", R"({"wait":true,"timeout_s":0.02})"), {});
+    SEPPIA_TEST_EQ(d_timeout.status, 200);
+    const Json d_timeout_j = Json::parse(d_timeout.body);
+    SEPPIA_TEST_EQ(d_timeout_j.at("phase").get<std::string>(), std::string("draining"));
+    SEPPIA_TEST_EQ(d_timeout_j.at("in_flight").get<int>(), 1);
+    SEPPIA_TEST_CHECK(d_timeout_j.at("timed_out").get<bool>());
+
+    serve::DrainPin rejected = drain.try_admit(&obs);
+    SEPPIA_TEST_CHECK(!static_cast<bool>(rejected));
+    SEPPIA_TEST_EQ(obs, serve::ServerPhase::draining);
+
+    std::promise<serve::HttpResponse> drain_done_p;
+    auto drain_done_f = drain_done_p.get_future();
+    std::thread waiter([&] {
+        drain_done_p.set_value(
+            admin.handle(make_req("POST", "/admin/drain", R"({"wait":true,"timeout_s":2.0})"), {}));
+    });
+    pin.release();
+    SEPPIA_TEST_CHECK(drain_done_f.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    const serve::HttpResponse d_ok = drain_done_f.get();
+    waiter.join();
+    SEPPIA_TEST_EQ(d_ok.status, 200);
+    const Json d_ok_j = Json::parse(d_ok.body);
+    SEPPIA_TEST_CHECK(!d_ok_j.at("timed_out").get<bool>());
+    SEPPIA_TEST_EQ(d_ok_j.at("in_flight").get<int>(), 0);
+
+    SEPPIA_TEST_EQ(admin.handle(make_req("POST", "/admin/resume", "{}"), {}).status, 200);
+    SEPPIA_TEST_EQ(drain.current_phase(), serve::ServerPhase::ready);
+    SEPPIA_TEST_EQ(admin.handle(make_req("POST", "/admin/resume", "{}"), {}).status, 409);
+
+    drain.begin_shutdown(&metrics);
+    SEPPIA_TEST_EQ(admin.handle(make_req("POST", "/admin/resume", "{}"), {}).status, 409);
+
+    std::filesystem::remove_all(lora_root);
+}
+
+void test_drain_state_16_thread_concurrent_stress() {
+    serve::DrainState drain(serve::ServerPhase::ready);
+    serve::Metrics metrics;
+
+    constexpr int k_admitters = 8;
+    constexpr int k_drainers = 4;
+    constexpr int k_resumers = 4;
+    constexpr int k_total_threads = k_admitters + k_drainers + k_resumers;
+    std::barrier gate(k_total_threads);
+    std::atomic<int> admitted_total{0};
+    std::atomic<int> rejected_total{0};
+    std::atomic<int> resumed_total{0};
+    std::atomic<int> bad_invariants{0};
+
+    std::vector<std::thread> threads;
+    threads.reserve(k_total_threads);
+
+    for (int i = 0; i < k_admitters; ++i) {
+        threads.emplace_back([&, i] {
+            gate.arrive_and_wait();
+            for (int iter = 0; iter < 250; ++iter) {
+                serve::ServerPhase obs = serve::ServerPhase::stopped;
+                serve::DrainPin pin = drain.try_admit(&obs);
+                if (pin) {
+                    if (obs != serve::ServerPhase::ready || drain.in_flight_count() < 1) {
+                        bad_invariants.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    admitted_total.fetch_add(1, std::memory_order_relaxed);
+                    serve::DrainPin moved = std::move(pin);
+                    if ((i + iter) % 3 == 0) std::this_thread::yield();
+                    if ((i + iter) % 2 == 0) moved.release();
+                } else {
+                    if (obs == serve::ServerPhase::ready) {
+                        bad_invariants.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    rejected_total.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+
+    for (int i = 0; i < k_drainers; ++i) {
+        threads.emplace_back([&, i] {
+            gate.arrive_and_wait();
+            for (int iter = 0; iter < 80; ++iter) {
+                const uint64_t ep = drain.enter_drain(&metrics);
+                std::atomic<uint8_t> cancel_flag{
+                    (i == 0 && iter % 4 == 0)
+                        ? static_cast<uint8_t>(CancelReason::client_disconnect)
+                        : uint8_t{0}};
+                (void)drain.wait_drain(ep, 0.002, CancelToken{&cancel_flag});
+            }
+        });
+    }
+
+    for (int i = 0; i < k_resumers; ++i) {
+        threads.emplace_back([&] {
+            gate.arrive_and_wait();
+            for (int iter = 0; iter < 80; ++iter) {
+                if (drain.resume(&metrics)) {
+                    resumed_total.fetch_add(1, std::memory_order_relaxed);
+                }
+                drain.notify_waiters();
+                std::this_thread::yield();
+            }
+        });
+    }
+
+    for (auto& th : threads) th.join();
+
+    SEPPIA_TEST_EQ(bad_invariants.load(std::memory_order_acquire), 0);
+    SEPPIA_TEST_EQ(drain.in_flight_count(), 0);
+    SEPPIA_TEST_CHECK(admitted_total.load(std::memory_order_acquire) +
+                          rejected_total.load(std::memory_order_acquire) ==
+                      k_admitters * 250);
+
+    const uint64_t final_ep = drain.enter_drain(&metrics);
+    SEPPIA_TEST_CHECK(!drain.wait_drain(final_ep, 1.0));
+    drain.begin_shutdown(&metrics);
+    SEPPIA_TEST_CHECK(!drain.resume(&metrics));
+    drain.mark_shutdown_cancelling();
+    drain.mark_stopped();
+    SEPPIA_TEST_EQ(drain.current_phase(), serve::ServerPhase::stopped);
+}
+
 }  // namespace
 
 int main() {
@@ -980,5 +1259,7 @@ int main() {
         test_admin_host_zdr_count_tokens_and_tenant_isolation();
         test_wave_r4_two_phase_rl_gguf_lora_concurrency_cache_409_and_max_batch();
         test_f4d_admin_lora_jail_sigterm_fast_cancel_zdr_and_bias_verify();
+        test_admin_direct_boundaries_and_drain_state();
+        test_drain_state_16_thread_concurrent_stress();
     });
 }

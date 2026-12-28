@@ -385,9 +385,44 @@ StatsHistory::StatsHistory(std::size_t capacity, int interval_ms, bool zdr)
       zdr_(zdr),
       broker_(std::make_shared<SseBroker>()) {}
 
-void StatsHistory::SseBroker::remove(const std::shared_ptr<SseClient>& sub) noexcept {
+void StatsHistory::SseBroker::remove(const SseClient* sub) noexcept {
     std::lock_guard lk(mu);
-    subscribers.erase(std::remove(subscribers.begin(), subscribers.end(), sub), subscribers.end());
+    subscribers.erase(
+        std::remove_if(subscribers.begin(), subscribers.end(),
+                       [sub](const std::shared_ptr<SseClient>& s) { return s.get() == sub; }),
+        subscribers.end());
+}
+
+PumpStatus StatsHistory::SseClient::pump(std::string& out) {
+    bool done = false;
+    {
+        std::lock_guard slk(mu);
+        while (!frames.empty()) {
+            if (max_events > 0 && emitted >= max_events) {
+                closed = true;
+                break;
+            }
+            out += frames.front();
+            frames.pop_front();
+            ++emitted;
+        }
+        if (max_events > 0 && emitted >= max_events) closed = true;
+        done = closed;
+    }
+    if (done) {
+        if (auto b = broker.lock()) b->remove(this);
+        return PumpStatus::eof_clean;
+    }
+    return PumpStatus::more;
+}
+
+void StatsHistory::SseClient::on_disconnect() {
+    {
+        std::lock_guard slk(mu);
+        closed = true;
+        frames.clear();
+    }
+    if (auto b = broker.lock()) b->remove(this);
 }
 
 StatsHistory::~StatsHistory() noexcept {
@@ -539,6 +574,7 @@ bool StatsHistory::attach_sse(AsyncResponseHandle handle,
                               int max_events) {
     auto sub = std::make_shared<SseClient>();
     sub->handle = handle;
+    sub->broker = broker_;
     sub->max_events = std::max(0, max_events);
     {
         std::lock_guard lk(broker_->mu);
@@ -553,40 +589,7 @@ bool StatsHistory::attach_sse(AsyncResponseHandle handle,
         broker_->subscribers.push_back(sub);
     }
 
-    SseStreamOps sse;
-    sse.headers = std::move(headers);
-    std::shared_ptr<SseBroker> broker = broker_;
-    sse.pump = [broker, sub](std::string& out) -> bool {
-        bool done = false;
-        {
-            std::lock_guard slk(sub->mu);
-            while (!sub->frames.empty()) {
-                if (sub->max_events > 0 && sub->emitted >= sub->max_events) {
-                    sub->closed = true;
-                    break;
-                }
-                out += sub->frames.front();
-                sub->frames.pop_front();
-                ++sub->emitted;
-            }
-            if (sub->max_events > 0 && sub->emitted >= sub->max_events) sub->closed = true;
-            done = sub->closed;
-        }
-        if (done) {
-            broker->remove(sub);
-            return false;
-        }
-        return true;
-    };
-    sse.on_disconnect = [broker, sub] {
-        {
-            std::lock_guard slk(sub->mu);
-            sub->closed = true;
-            sub->frames.clear();
-        }
-        broker->remove(sub);
-    };
-    handle.start_sse(std::move(sse));
+    handle.start_sse(std::move(sub), std::move(headers));
     return true;
 }
 

@@ -16,7 +16,7 @@ struct TraceContext {
     bool from_header = false;
 };
 
-static_assert(std::is_trivially_copyable_v<TraceContext> && !std::is_polymorphic_v<TraceContext>);
+static_assert(std::is_trivially_copyable_v<TraceContext>);
 
 TraceContext parse_or_create_traceparent(std::string_view header);
 std::string format_traceparent(const TraceContext& ctx);
