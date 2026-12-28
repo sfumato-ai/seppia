@@ -30,14 +30,15 @@ Define each persona via `define_subagent` with its exact `docs/HOUSE/<NAME>.md` 
 
 ## Canonical `src/` Layout
 
-Keep the layer dependency DAG strictly acyclic:
-`core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> serve/ -> cli/`
-(with side-branches `weights/`, `gpu/`, `tier/`, `edit/`, `text/`, `image/` feeding upward without cycles).
+Keep the layer dependency DAG strictly acyclic (full architecture & anti-slop rules live in [docs/CODING_STYLE.md](docs/CODING_STYLE.md) §1–2):
+`core/ -> cuda/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> serve/ -> cli/`
+(with pure-CPU side-branches `mem/`, `weights/`, `gpu/`, `tier/`, `edit/`, `text/`, `image/` feeding upward without cycles).
 
+- **ONE `src/cuda/` hardware layer & ONE pure-CPU `src/mem/` owner:** All ML-free CUDA primitives live in `src/cuda/`; all memory headroom, pin-budget, and planning math live in `src/mem/`.
+- **Zero hard LOC caps:** Never cap file or function line counts (`<= 120 LOC`, forced `< 1000`-LOC splits). Keep cohesive logic together; split only on independent domains or uniform model phases.
 - Put one primitive per file pair in `src/nn/`: `tensor.h`, `ctx.h`, `norm.{h,cpp}`, `linear.{h,cpp}`, `mlp.{h,cpp}`, `embedding.{h,cpp}`, `attn.{h,cpp}`, `moe.{h,cpp}`, `head.{h,cpp}`.
 - Keep `src/models/common/`, `src/lora/`, `src/edit/`, and `src/text/` 100% model-agnostic with zero family includes (only `src/models/common/registry.cpp` registers families).
-- Put each LLM family in `src/models/<family>/` as a flat `<family>::Model final : public models::Model` using shared `models::Loader`, `finalize_family_footprint`, `model::StepKey` + `StepGraphCache::seal()`, `model::PagedKv` + `KvSlots`, `nn::LmHead` + `PrunedHead::try_init`, `spec::Verify`/`spec::Target`/`spec::PendingCommits`/`spec::MtpHost`/`spec::MtpOps`/`spec::SuffixHybridDrafter`, and `checkpoint::read_meta`/`try_read_meta`, with family-only kernels in `src/models/<family>/kernels/` and uniform drafter subdirs `mtp/{load,forward}.cpp` or `dspark/{load,forward}.cpp` (zero `*_helpers.*`/`*_utils.*`/`*_misc.*` or per-family `mtp/slots.cpp` files anywhere in `src/`).
-- **Mandatory scaffold for new model families:** Always initialize any new family with `python3 scripts/new_model.py <family> --arch <dense|moe> [--drafter mtp|dflash2|dspark|none] [--vision] [--multi-phase-forward]` before writing family code.
+- Put each LLM family in `src/models/<family>/` with uniform canonical filenames & function names (`<family>.{h,cpp}`, `arch.h`, `internal.h`, `probe.{h,cpp}`, `prompt.{h,cpp}`, `names.{h,cpp}`, `load.{h,cpp}`, `state.{h,cpp}`, `forward.{h,cpp}`, `batch.cpp`, `spec.cpp`, optional `vision.{h,cpp}` + `mtp/{load,forward}.cpp` or `dspark/{load,forward}.cpp` + `kernels/`), initialized via `python3 scripts/new_model.py`.
 - Declare explicit CMake targets in [CMakeLists.txt](CMakeLists.txt) with zero `GLOB` or `GLOB_RECURSE` on `src/nn/`, `src/lora/`, `src/edit/`, or `src/models/`.
 
 ## Pre-Merge Gates & SOTA Verification Matrix
@@ -78,9 +79,8 @@ Red flags blocked by `scripts/perf_lint.py` unless routed through `core/` semant
 Mechanical structural & layout gates blocked by `scripts/style_scan.py . --include-tests --strict`:
 - `slop_filename`: bans `_(helpers?|utils?|misc).(h|hpp|cuh|cpp|cu)` under `src/` and `*_common.*` inside `common/` (shrinking legacy allowlist enforced by `stale_allowlist`).
 - `shared_family_filename`: bans model-family stem prefixes (`qwen`, `nemochonk`, `deepseek`, `inkling`, `muse`, `llama`, `mistral`, `gemma`, `minimax`, `dspark`) in `src/{models/common,nn,kernels,lora,edit,text}/`.
-- `family_duplicate_boilerplate`, `family_direct_head_launch`, `probe_hardcoded_graph_bytes`, `no_family_mtp_slots_file`, `family_solo_sampler_fork`, & `family_spec_batch_ceiling`: enforces shared `StepKey`/`Loader`/`LmHead`/`finalize_family_footprint`/`spec::Verify`/`spec::MtpHost`/`models::Sampler` and `<= 120 LOC` `Model::{run_spec_decode,step_batch}` wrappers across every family in `SEPPIA_RUNTIME_FAMILIES`.
-- `canonical_filename` & `model_family_allowlist` & `stale_allowlist`: enforces canonical filenames (`mtp/{load,forward}.cpp`, `dspark/{load,forward}.cpp`, banning `mtp_load.*`, `mtp_slots.*`, `mtp/slots.*`, `dspark_slots.*`, and non-canonical family subdirs outside `kernels/`, `mtp/`, `dspark/`) and deletes retired entries from structural allowlists.
-- **No hard per-file LOC ceiling (`large_files` advisory only):** `style_scan.py` reports files `> 1,000` LOC (`.h/.cpp`) or `> 1,500` LOC (`.cu/.cuh`) as an informational `"worth a look"` prompt without failing `--strict` CI. Split a large file into `<folder>/{a,b,c}` only when clean semantic sub-parts exist; if keeping a cohesive model/kernel file together is clearer, pay the file-size tax instead of making artificial splits.
+- `family_duplicate_boilerplate`, `family_direct_head_launch`, `probe_hardcoded_graph_bytes`, `no_family_mtp_slots_file`, `family_solo_sampler_fork`, `host_split_filename`, & `callback_bag_struct`: enforces shared primitives, zero `*_host`/`*_core`/`*_cuda` splits, and zero callback bags across `src/` (zero hard LOC caps).
+- `canonical_filename` & `model_family_allowlist` & `stale_allowlist`: enforces uniform model family filenames and deletes retired allowlist entries.
 
 Review requirement enforced by runtime `[seppia:perf]` and code review:
 - Never add silent fast-path fallbacks such as graph bypass, non-fused path, or pageable copy without `perf::state().note(...)`.

@@ -39,7 +39,7 @@ Verify from first principles (code, silicon roofline, memory math, real benchmar
 
 ### Gate 2 — Code, Correctness & `docs/CODING_STYLE.md` Audit
 Audit every changed file against **`docs/CODING_STYLE.md`** (§1–8) and `docs/PERF_ENGINEERING.md`:
-- **Structural Code Judo (`§1–2`):** Flag cascading `if/else` or flag matrices, unjustified `> 1,000`-line sprawl, hidden `this` state smuggling, non-atomic partial updates, thin wrappers failing the 3-Question Wrapper Bar, and layer-boundary leaks.
+- **Structural Code Judo (`§1.1–2`):** Reject any violation of `docs/CODING_STYLE.md` §1.1 Anti-Slop Patterns, hidden `this` state smuggling, non-atomic partial updates, thin wrappers failing the 3-Question Wrapper Bar, or layer-boundary leaks. Never reject a clean cohesive file purely for line count.
 - **Deduplication, Hygiene & Safety (`§1`, `§4–8`):** Flag copy-pasted CUDA/host helpers, zero-caller code, host test oracles in `src/`, prose/stale comments, stuttering names, unchecked CUDA calls, spill/race risks, `perf_lint.py --strict` violations, and cross-arch (`86;89;120`/`120a`/`121`) or Windows MSVC `/W4` breakage.
 
 ### Gate 3 — Ruthless Score (`0.0–10.0`) & 4-Outcome Escalation Matrix
