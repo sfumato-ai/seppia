@@ -273,6 +273,7 @@ core/ -> cuda/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engin
 
 ## 4. Naming, Types & Units (Zero Stutter)
 
+- **Folder = Namespace Law (`src/<dir>/` = `seppia::<dir>`):** Every folder owns ONE matching namespace (`src/mem/` → `seppia::mem`, `src/cuda/` → `seppia::cuda`, `src/weights/` → `seppia::weights`, `src/models/` → `seppia::models`, `src/spec/` → `seppia::spec`, `src/vision/` → `seppia::vision`). Never split singular vs plural (`seppia::model` vs `seppia::models`) or leave old folder namespaces (`gpu::` on `src/mem/` planning structs; `gpu::` is strictly for hardware `Facts`/`Paths`/`is_supported` in `include/seppia/gpu*.h`).
 - **Namespace = noun, function = 1–2 word canonical verb.** Never repeat the module or type name (`mem::plan()` not `mem::plan_memory()`; `gate.phase()` not `gate.current_phase()`), never name control flow instead of domain operations (`abort_if_stalled` → `check_stall`; ban `execute`, `attempt`, `do_work`, `process_result`), and never write opaque booleans (`fast_lagged`).
 - **Canonical Verb Table (One Locked Verb Per Operation — Zero Ad-Hoc Synonyms):**
 
