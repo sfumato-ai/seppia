@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "models/common/model.h"
 #include "models/common/vision/layout.h"
 

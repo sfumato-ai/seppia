@@ -8,7 +8,7 @@
 #include "engine/loop.h"
 #include "lora/lora.h"
 #include "lora/stack_types.h"
-#include "models/common/kv_resident_host.h"
+#include "models/common/kv_mirror.h"
 #include "plan_fixtures.h"
 #include "seppia/gpu.h"
 #include "test_support.h"

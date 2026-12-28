@@ -1,4 +1,4 @@
-#include "gpu/placement.h"
+#include "mem/solver.h"
 #include "test_support.h"
 
 #include <algorithm>

@@ -1,6 +1,6 @@
 #include "core/bump.h"
-#include "gpu/layout.h"
-#include "gpu/placement.h"
+#include "mem/layout.h"
+#include "mem/solver.h"
 #include "test_support.h"
 
 #include <algorithm>

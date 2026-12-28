@@ -1,7 +1,8 @@
 #include "core/perf.h"
 #include "models/common/pruned_head.h"
 #include "seppia/kv.h"
-#include "gpu/layout.h"
+#include "cli/plan_format.h"
+#include "mem/layout.h"
 #include "seppia/vram.h"
 #include "test_support.h"
 #include "tier/budget.h"
@@ -173,11 +174,11 @@ void verify_matrix_pass(const gpu::ModelFootprint& moe_fp, const gpu::ModelFootp
         SEPPIA_TEST_CHECK(plan.is_feasible);
 
         if (check_json) {
-            const nlohmann::json j = nlohmann::json::parse(gpu::format_plan(plan, true));
+            const nlohmann::json j = nlohmann::json::parse(cli::format_plan(plan, true));
             SEPPIA_TEST_EQ(j.at("host_kv_budget_bytes").get<std::size_t>(),
                            plan.host_kv_budget_bytes);
             SEPPIA_TEST_EQ(j.at("host_kv_disable_reason").get<std::string>(),
-                           plan.host_kv_disable_reason);
+                           std::string(gpu::name_of(plan.host_kv_disable_reason)));
         }
 
         const std::size_t already_pinned = vram::sat_add(
@@ -189,7 +190,7 @@ void verify_matrix_pass(const gpu::ModelFootprint& moe_fp, const gpu::ModelFootp
         if (row.expect_enabled) {
             SEPPIA_TEST_CHECK(plan.host_kv_budget_bytes > 0);
             SEPPIA_TEST_CHECK(plan.host_kv_budget_bytes <= row.max_expected_bytes);
-            SEPPIA_TEST_CHECK(plan.host_kv_disable_reason.empty());
+            SEPPIA_TEST_EQ(plan.host_kv_disable_reason, gpu::KvDisableReason::none);
 
             const std::size_t stage2_unplanned = tier::detail::resolve_auto_host_budget(
                 tier::detail::AutoHostBudgetInput{
@@ -240,7 +241,8 @@ void verify_matrix_pass(const gpu::ModelFootprint& moe_fp, const gpu::ModelFootp
             SEPPIA_TEST_EQ(grow_pin_bytes, plan.host_kv_budget_bytes);
         } else {
             SEPPIA_TEST_EQ(plan.host_kv_budget_bytes, std::size_t{0});
-            SEPPIA_TEST_EQ(plan.host_kv_disable_reason, std::string(row.expect_disable_reason));
+            SEPPIA_TEST_EQ(std::string(gpu::name_of(plan.host_kv_disable_reason)),
+                           std::string(row.expect_disable_reason));
 
             const std::size_t stage2_zero = tier::detail::resolve_auto_host_budget(
                 tier::detail::AutoHostBudgetInput{
@@ -307,8 +309,9 @@ void test_host_kv_budget_matrix() {
         const gpu::MemoryPlan win_plan = gpu::plan_memory(devs, win_commit_tight, dense_fp, req);
         SEPPIA_TEST_CHECK(win_plan.is_feasible);
         SEPPIA_TEST_EQ(win_plan.host_kv_budget_bytes, std::size_t{0});
-        SEPPIA_TEST_EQ(win_plan.host_kv_disable_reason, std::string("insufficient_free_ram"));
-        SEPPIA_TEST_CHECK(gpu::format_plan(win_plan, false).find("kv_budget=0.00 GiB (insufficient_free_ram)") !=
+        SEPPIA_TEST_EQ(win_plan.host_kv_disable_reason,
+                       gpu::KvDisableReason::insufficient_free_ram);
+        SEPPIA_TEST_CHECK(cli::format_plan(win_plan, false).find("kv_budget=0.00 GiB (insufficient_free_ram)") !=
                           std::string::npos);
     }
 }

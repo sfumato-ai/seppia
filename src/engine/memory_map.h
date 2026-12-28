@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "seppia/engine.h"
 
 #include <cstdint>

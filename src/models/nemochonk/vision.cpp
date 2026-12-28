@@ -3,7 +3,7 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/checkpoint.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/perf.h"
 #include "image/image.h"
 #include "kernels/blas/blas.h"

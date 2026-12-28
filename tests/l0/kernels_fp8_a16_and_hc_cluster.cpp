@@ -2,7 +2,7 @@
 #include "l0_harness.h"
 
 #include "core/convert.h"
-#include "core/graph.h"
+#include "cuda/graph.h"
 #include "core/perf.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"

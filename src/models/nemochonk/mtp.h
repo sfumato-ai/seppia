@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/heap.h"
+#include "cuda/heap.h"
 #include "models/nemochonk/internal.h"
 #include "seppia/draft.h"
 

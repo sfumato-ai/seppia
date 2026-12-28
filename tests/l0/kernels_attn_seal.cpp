@@ -1,4 +1,4 @@
-#include "core/capacity.h"
+#include "cuda/probe.h"
 #include "core/perf.h"
 #include "kernels/attn/attn.h"
 #include "kernels/attn/gqa_qsa.h"

@@ -1,10 +1,10 @@
 #include "models/muse_glimmer/internal.h"
 #include "models/muse_glimmer/vision.h"
 
-#include "core/admission.h"
+#include "mem/admission.h"
 #include "core/bump.h"
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
@@ -13,7 +13,7 @@
 #include "kernels/head/pruned_unembed.h"
 #include "models/common/graph.h"
 #include "models/common/hybrid.h"
-#include "models/common/vram_reclaim.h"
+#include "models/common/reclaim.h"
 #include "models/common/weight_layout.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
@@ -1098,9 +1098,10 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         ReclaimTargets targets{};
         targets.stream = s;
         targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
-        targets.required_floor = cfg_.inference_required_floor();
+        targets.mode =
+            cfg_.has_user_vram_limit ? ReclaimMode::strict_floor : ReclaimMode::advisory;
         targets.reservoir = &kv_.reservoir;
-        targets.clear_caches = [this] { clear_caches(); };
+        targets.model = this;
         vis_loan = reclaim_vram(targets, vision_encode_scratch_bytes(req.images));
         VisionScratchGuard vis_guard(
             vision_.get(), s,

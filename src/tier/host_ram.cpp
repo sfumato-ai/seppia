@@ -1,9 +1,9 @@
 #include "seppia/tier.h"
 
-#include "core/cuda_check.h"
-#include "core/memory.h"
+#include "cuda/check.h"
+#include "cuda/buffer.h"
 #include "core/os.h"
-#include "core/stream.h"
+#include "cuda/stream.h"
 #include "tier/chunked_slab.h"
 #include "tier/internal.h"
 

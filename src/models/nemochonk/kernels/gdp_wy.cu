@@ -1,7 +1,7 @@
 #include "models/nemochonk/kernels.h"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
 #include "kernels/common/dispatch.cuh"
 #include "kernels/common/mma.cuh"

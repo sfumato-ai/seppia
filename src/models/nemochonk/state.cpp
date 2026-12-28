@@ -1,19 +1,19 @@
 #include "models/nemochonk/state.h"
 
-#include "core/admission.h"
+#include "mem/admission.h"
 #include "core/bump.h"
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "seppia/vram.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "kernels/moe/moe.h"
 #include "models/common/vision/layout.h"
-#include "models/common/vram_reclaim.h"
+#include "models/common/reclaim.h"
 #include "models/common/weight_layout.h"
 
 #include <cuda_runtime.h>
@@ -116,8 +116,7 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
     const int total_slots = eff_max_slots + eff_ckpt_slots;
     (void)pruned_head_.try_init(cfg_.use_pruned_unembed, weights_->lm_head, model_.vocab_size,
                                 cfg_.facts, stream_.get(), cfg_.vram_floor_bytes,
-                                "nemochonk: pruned unembed skipped (low VRAM)",
-                                std::size_t{64} << 20);
+                                "nemochonk: pruned unembed skipped (low VRAM)");
 
     const int res_pages = std::max(1, reserved_kv_pages);
     const int init_pages =
@@ -668,13 +667,13 @@ model::ElasticKvArgs Model::make_elastic_kv_args() {
     return model::ElasticKvArgs{
         .moe_cache = weights_ ? &weights_->moe_cache : nullptr,
         .spill_moe = weights_ ? weights_->spill_moe.get() : nullptr,
+        .model = this,
         .drafter = drafter_,
         .stream = stream_.get(),
         .vram_floor_bytes = cfg_.vram_floor_bytes,
         .retry_vram_floor_bytes = retry_floor,
         .is_wddm = is_wddm,
         .log_prefix = "nemochonk",
-        .on_invalidate_graphs = [this] { invalidate_step_graphs(); },
     };
 }
 

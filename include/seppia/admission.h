@@ -34,6 +34,7 @@ struct Account {
     std::size_t observed_used_bytes = 0;
 
     [[nodiscard]] Shortfall check(std::size_t physical_bytes, std::size_t ownership_bytes) const;
+    [[nodiscard]] std::size_t headroom_bytes(std::size_t extra_floor_bytes = 0) const noexcept;
 };
 
 struct Limit {

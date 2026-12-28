@@ -1,24 +1,24 @@
 #include "l0_harness.h"
 
-#include "core/arena.h"
-#include "core/capacity.h"
-#include "core/cuda_check.h"
-#include "core/dma_batch.h"
-#include "core/graph.h"
-#include "core/heap.h"
-#include "core/memory.h"
+#include "cuda/arena.h"
+#include "cuda/probe.h"
+#include "cuda/check.h"
+#include "cuda/dma.h"
+#include "cuda/graph.h"
+#include "cuda/heap.h"
+#include "cuda/buffer.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "core/vmm.h"
+#include "cuda/vmm.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/moe/cache.h"
 #include "kernels/rope/rope.h"
-#include "models/common/elastic_vmm.h"
+#include "models/common/elastic.h"
 #include "models/common/graph.h"
 #include "models/common/spill_moe.h"
 #include "models/common/step_graph.h"
-#include "models/common/vram_reclaim.h"
+#include "models/common/reclaim.h"
 #include "models/inkling2/internal.h"
 #include "seppia/kv.h"
 
@@ -1233,68 +1233,56 @@ void test_vision_vram_guard_reclaim_order(const GpuContext& ctx) {
     (void)cuda::vmm_shrink_elastic(donor, gran, ctx.stream.get(), &reservoir);
     SEPPIA_TEST_EQ(reservoir.cached_bytes(), 3 * gran);
 
+    const std::size_t cur_free_0 = cuda::available_vram_above_floor(-1, 0);
     {
-        bool released_scratch = false;
+        cuda::Arena scratch(4 * k_mib);
         models::ReclaimTargets vctx{};
         vctx.stream = ctx.stream.get();
+        vctx.vram_floor_bytes = cur_free_0 > (512 * k_mib) ? (cur_free_0 - 512 * k_mib) : 0;
         vctx.reservoir = &reservoir;
-        vctx.release_scratch = [&] { released_scratch = true; };
-        vctx.query_free_vram_bytes = [&]() -> std::optional<std::size_t> { return 512 * k_mib; };
+        vctx.scratch_arenas = {&scratch, nullptr, nullptr, nullptr};
         models::VramLoan g = models::reclaim_vram(vctx, 256 * k_mib);
         SEPPIA_TEST_EQ(reservoir.cached_bytes(), 3 * gran);
-        SEPPIA_TEST_CHECK(!released_scratch);
+        SEPPIA_TEST_EQ(scratch.capacity_bytes(), 4 * k_mib);
         SEPPIA_TEST_CHECK(!g.is_armed());
     }
 
     {
-        int query_n = 0;
-        bool released_scratch = false;
+        cuda::Arena scratch(4 * k_mib);
+        const std::size_t cur_free = cuda::available_vram_above_floor(-1, 0);
         models::ReclaimTargets vctx{};
         vctx.stream = ctx.stream.get();
+        vctx.vram_floor_bytes = cur_free;
         vctx.reservoir = &reservoir;
-        vctx.release_scratch = [&] { released_scratch = true; };
-        vctx.query_free_vram_bytes = [&]() -> std::optional<std::size_t> {
-            return (query_n++ == 0) ? (128 * k_mib) : (300 * k_mib);
-        };
-        models::VramLoan g = models::reclaim_vram(vctx, 256 * k_mib);
+        vctx.scratch_arenas = {&scratch, nullptr, nullptr, nullptr};
+        models::VramLoan g = models::reclaim_vram(vctx, gran);
         SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
-        SEPPIA_TEST_CHECK(!released_scratch);
+        SEPPIA_TEST_EQ(scratch.capacity_bytes(), 4 * k_mib);
         SEPPIA_TEST_CHECK(!g.is_armed());
     }
 
     (void)cuda::vmm_shrink_elastic(donor, 0, ctx.stream.get(), &reservoir);
     SEPPIA_TEST_EQ(reservoir.cached_bytes(), gran);
     {
-        bool released_scratch = false;
-        cuda::Arena fake_prefill_scratch(4 * k_mib);
+        cuda::Arena fake_prefill_scratch(8 * k_mib);
+        const std::size_t cur_free = cuda::available_vram_above_floor(-1, 0);
         models::ReclaimTargets vctx{};
         vctx.stream = ctx.stream.get();
+        vctx.vram_floor_bytes = cur_free;
         vctx.reservoir = &reservoir;
-        vctx.release_scratch = [&] {
-            released_scratch = true;
-            fake_prefill_scratch.resize(0, ctx.stream.get());
-        };
-        vctx.query_free_vram_bytes = [&]() -> std::optional<std::size_t> {
-            return released_scratch ? (400 * k_mib) : (64 * k_mib);
-        };
-        models::VramLoan g = models::reclaim_vram(vctx, 256 * k_mib);
+        vctx.scratch_arenas = {&fake_prefill_scratch, nullptr, nullptr, nullptr};
+        models::VramLoan g = models::reclaim_vram(vctx, gran + 4 * k_mib);
         SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
-        SEPPIA_TEST_CHECK(released_scratch);
         SEPPIA_TEST_EQ(fake_prefill_scratch.capacity_bytes(), std::size_t{0});
         SEPPIA_TEST_CHECK(!g.is_armed());
     }
     {
+        const std::size_t cur_free = cuda::available_vram_above_floor(-1, 0);
         models::ReclaimTargets vctx{};
-        vctx.required_floor = 8 * k_mib;
-        vctx.query_free_vram_bytes = [] { return std::nullopt; };
+        vctx.vram_floor_bytes = cur_free + (128 * k_mib);
+        vctx.mode = models::ReclaimMode::strict_floor;
         SEPPIA_TEST_THROWS((void)models::reclaim_vram(vctx, 16 * k_mib), std::runtime_error);
-        vctx.query_free_vram_bytes = []() -> std::optional<std::size_t> {
-            throw std::runtime_error("injected query failure");
-        };
-        SEPPIA_TEST_THROWS((void)models::reclaim_vram(vctx, 16 * k_mib), std::runtime_error);
-        vctx.query_free_vram_bytes = [] { return 24 * k_mib - 1; };
-        SEPPIA_TEST_THROWS((void)models::reclaim_vram(vctx, 16 * k_mib), std::runtime_error);
-        vctx.query_free_vram_bytes = [] { return 24 * k_mib; };
+        vctx.vram_floor_bytes = cur_free > (32 * k_mib) ? (cur_free - 32 * k_mib) : 0;
         SEPPIA_TEST_CHECK(!models::reclaim_vram(vctx, 16 * k_mib).is_armed());
     }
     {
@@ -1354,11 +1342,12 @@ void test_vision_vram_guard_reclaim_order(const GpuContext& ctx) {
         SEPPIA_TEST_EQ(spill->live_slots(0), k_vram_slots);
 
         perf::state().reset();
+        const std::size_t cur_free = cuda::available_vram_above_floor(-1, 0);
         models::ReclaimTargets tight_ctx{};
         tight_ctx.stream = ctx.stream.get();
+        tight_ctx.vram_floor_bytes = cur_free;
+        tight_ctx.mode = models::ReclaimMode::advisory;
         tight_ctx.spill_moe = spill.get();
-        tight_ctx.required_floor = std::nullopt;
-        tight_ctx.query_free_vram_bytes = []() -> std::optional<std::size_t> { return 1 * k_mib; };
         models::VramLoan g = models::reclaim_vram(tight_ctx, 256 * k_mib);
         SEPPIA_TEST_CHECK(g.is_armed());
         SEPPIA_TEST_EQ(test::perf_note_count("vram_reclaim_tight"), std::size_t{1});
@@ -1400,32 +1389,33 @@ void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
         {
             const admission::Ledger::Budget zero_new_vram(
                 ledger, {{k_gpu, gpu_snap->account.free_bytes, zero_new_cap}});
-            int grow_remap_calls = 0;
+            std::uint32_t grow_remap_calls = 0;
             model::ElasticVmmContext gctx{
                 .kv_planes = planes,
                 .reservoir = &warm_reservoir,
                 .moe_bank = nullptr,
                 .spill_moe = nullptr,
+                .kv_generation = &grow_remap_calls,
                 .stream = ctx.stream.get(),
                 .vram_floor_bytes = gpu_snap->account.free_bytes,
                 .init_mapped_pages = 4,
                 .max_pages = 8,
                 .current_mapped_pages = 4,
                 .is_initial_map = false,
+                .invalidate_before_remap = true,
                 .log_prefix = "transition_faults",
-                .before_remap = [&] { ++grow_remap_calls; },
             };
             const model::ElasticVmmResult after = model::elastic_vmm_grow(gctx, 8);
             SEPPIA_TEST_EQ(after.mapped_pages, 8);
-            SEPPIA_TEST_EQ(grow_remap_calls, 1);
+            SEPPIA_TEST_EQ(grow_remap_calls, 1u);
             SEPPIA_TEST_EQ(warm_reservoir.cached_bytes(), std::size_t{0});
 
-            int shrink_remap_calls = 0;
+            std::uint32_t shrink_remap_calls = 0;
             gctx.current_mapped_pages = 8;
-            gctx.before_remap = [&] { ++shrink_remap_calls; };
+            gctx.kv_generation = &shrink_remap_calls;
             const model::ElasticVmmResult shrunk = model::elastic_vmm_shrink(gctx, 4);
             SEPPIA_TEST_EQ(shrunk.mapped_pages, 4);
-            SEPPIA_TEST_EQ(shrink_remap_calls, 1);
+            SEPPIA_TEST_EQ(shrink_remap_calls, 1u);
             warm_reservoir.clear();
         }
 
@@ -1454,24 +1444,25 @@ void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
             ledger.refresh(cuda::observe_memory);
             const auto snap_tight = ledger.inspect(k_gpu);
             SEPPIA_TEST_CHECK(snap_tight.has_value());
-            int fallback_shrink_calls = 0;
+            std::uint32_t fallback_shrink_calls = 0;
             model::ElasticVmmContext sctx{
                 .kv_planes = planes,
                 .reservoir = nullptr,
                 .moe_bank = &bank,
                 .spill_moe = nullptr,
+                .kv_generation = &fallback_shrink_calls,
                 .stream = ctx.stream.get(),
                 .vram_floor_bytes = snap_tight->account.free_bytes + gran * 8,
                 .init_mapped_pages = 4,
                 .max_pages = 8,
                 .current_mapped_pages = 8,
                 .is_initial_map = false,
+                .invalidate_before_remap = true,
                 .log_prefix = "shrink_unfit",
-                .before_remap = [&] { ++fallback_shrink_calls; },
             };
             const model::ElasticVmmResult sres = model::elastic_vmm_shrink(sctx, 4);
             SEPPIA_TEST_EQ(sres.mapped_pages, 4);
-            SEPPIA_TEST_EQ(fallback_shrink_calls, 1);
+            SEPPIA_TEST_EQ(fallback_shrink_calls, 1u);
             SEPPIA_TEST_EQ(kv_heap.mapped_bytes(), gran);
         }
 
@@ -1560,28 +1551,97 @@ void test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(const GpuC
         bank.live_slots = 2;
         bank.max_slots = experts;
 
+        struct StubDispatchModel final : public models::Model {
+            ModelConfig cfg{};
+            gpu::Facts facts_v{};
+            gpu::Paths paths_v{};
+            edit::Plan edit_v{};
+            weights::Policy pol_v{};
+            int* direct_calls = nullptr;
+            int* remapped_calls = nullptr;
+            int* trim_calls = nullptr;
+            bool* fail_direct = nullptr;
+
+            const ModelConfig& config() const noexcept override { return cfg; }
+            const gpu::Facts& facts() const noexcept override { return facts_v; }
+            const gpu::Paths& paths() const noexcept override { return paths_v; }
+            Stream stream() const noexcept override { return nullptr; }
+            const edit::Plan& edit_plan() const noexcept override { return edit_v; }
+            const weights::Policy& resolved_policy() const noexcept override { return pol_v; }
+            uint64_t model_hash() const noexcept override { return 0; }
+            std::string_view family_name() const noexcept override { return "stub"; }
+            std::string_view default_model_id() const noexcept override { return "stub"; }
+            int vocab_size() const noexcept override { return 1; }
+            int max_ctx_tokens() const noexcept override { return 16; }
+            void clamp_max_ctx_tokens(int) override {}
+            kv::Format kv_format() const noexcept override { return kv::Format::bf16; }
+            bool has_vision() const noexcept override { return false; }
+            bool has_drafter() const noexcept override { return false; }
+            bool has_width(int) const noexcept override { return false; }
+            std::span<const int> verify_widths() const noexcept override { return {}; }
+            draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
+            void bind_drafter(draft::Drafter*) override {}
+            models::BatchSpec batch_spec() const noexcept override { return {}; }
+            void init_batch_pool(const models::PoolConfig&) override {}
+            void warm_batch_graphs(std::span<const int>, std::span<const int>,
+                                   std::size_t) override {}
+            void reset_state() override {}
+            void reset_slot(int32_t) override {}
+            void set_slot_modifiers(int32_t, const Sampling&,
+                                    std::span<const int32_t>) override {}
+            void copy_slot(models::SlotRef, models::SlotRef) override {}
+            models::SlotSampleResult sample_slot_logits(int32_t, const models::SlotSampling&,
+                                                        const uint32_t*, int) override {
+                return {};
+            }
+            models::BatchResult step_batch(const models::BatchRequest&) override { return {}; }
+            void set_inputs(std::span<const int32_t>, int) override {}
+            const float* run_step(int) override { return nullptr; }
+            const float* run_step_eager(int) override { return nullptr; }
+            void run_greedy_step1() override {}
+            const float* decode_logits(int32_t, int) override { return nullptr; }
+            models::PrefillResult prefill(const models::PrefillRequest&,
+                                          draft::Drafter*) override {
+                return {};
+            }
+            models::SpecStats run_spec_decode(
+                const float*, int, int, const Sampling&, std::span<const int32_t>, draft::Drafter&,
+                const std::function<bool(std::span<const int32_t>)>&, CancelToken,
+                std::span<const int32_t>, const models::SpecRoundHook*) override {
+                return {};
+            }
+            void copy_logits_to_host(const float*, std::span<float>) const override {}
+            void clear_caches() override {}
+            models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }
+            void bind_expert_dispatch(bool direct, bool trim_inactive) override {
+                if (trim_inactive) ++(*trim_calls);
+                if (direct) {
+                    ++(*direct_calls);
+                    SEPPIA_TEST_CHECK(!trim_inactive);
+                    if (*fail_direct) {
+                        throw admission::Exhausted({admission::ResourceKind::device, 0},
+                                                   "injected bind_dispatch pressure");
+                    }
+                } else {
+                    ++(*remapped_calls);
+                }
+            }
+        };
+
         int prepare_worker_calls = 0;
         int dispatch_direct_calls = 0;
         int dispatch_remapped_calls = 0;
         int dispatch_trim_calls = 0;
         bool fail_direct_bind = false;
-        auto dispatch_cb = [&](bool direct, bool trim_inactive) {
-            if (trim_inactive) ++dispatch_trim_calls;
-            if (direct) {
-                ++dispatch_direct_calls;
-                SEPPIA_TEST_CHECK(!trim_inactive);
-                if (fail_direct_bind) {
-                    throw admission::Exhausted({admission::ResourceKind::device, 0},
-                                               "injected bind_dispatch pressure");
-                }
-            } else {
-                ++dispatch_remapped_calls;
-            }
-        };
-        bank.bind_dispatch_change(dispatch_cb);
+        StubDispatchModel stub_owner;
+        stub_owner.direct_calls = &dispatch_direct_calls;
+        stub_owner.remapped_calls = &dispatch_remapped_calls;
+        stub_owner.trim_calls = &dispatch_trim_calls;
+        stub_owner.fail_direct = &fail_direct_bind;
+        bank.bind_dispatch_owner(&stub_owner);
 
         SEPPIA_TEST_EQ(bank.direct_experts(), 0);
-        bank.fill(0, ctx.stream.get(), dispatch_cb);
+        bank.fill(0, ctx.stream.get());
         ctx.sync();
         SEPPIA_TEST_EQ(prepare_worker_calls, 0);
         SEPPIA_TEST_EQ(dispatch_direct_calls, 1);

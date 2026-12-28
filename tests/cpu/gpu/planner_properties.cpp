@@ -3,13 +3,14 @@
 #include "engine/plan.h"
 #include "pool_case.h"
 #include "models/common/dflash2_config.h"
-#include "models/common/elastic_vmm_host.h"
+#include "models/common/elastic_plan.h"
 #include "models/common/registry.h"
 #include "models/common/spec/auto_budget.h"
 #include "models/common/spec/policy.h"
 #include "plan_fixtures.h"
 #include "seppia/gpu.h"
-#include "gpu/layout.h"
+#include "cli/plan_format.h"
+#include "mem/layout.h"
 #include "seppia/vram.h"
 #include "test_support.h"
 
@@ -243,7 +244,7 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
             if (mp.is_feasible && !mp.has_spilled_experts) {
                 const int el = count_elastic_layers(mp, q4.fp);
                 if (el > 0) {
-                    const auto pj = nlohmann::json::parse(gpu::format_plan(mp, true));
+                    const auto pj = nlohmann::json::parse(cli::format_plan(mp, true));
                     const bool json_match = pj.at("elastic_layers").get<int>() == el &&
                                             pj.at("expert_layers").size() == mp.expert_layers.size();
                     std::ostringstream os;
@@ -1558,7 +1559,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
             prev_slots = mp.cards[0].expert_slots_total;
 
             if (cap_gib == 24) {
-                const auto j = nlohmann::json::parse(gpu::format_plan(mp, true));
+                const auto j = nlohmann::json::parse(cli::format_plan(mp, true));
                 const bool schema_ok =
                     j.at("is_feasible").get<bool>() && j.at("cards").size() == 2 &&
                     j.at("cards").at(0).at("vram_floor_bytes").get<std::size_t>() ==

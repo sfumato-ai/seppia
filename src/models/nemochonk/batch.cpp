@@ -1,7 +1,7 @@
 #include "models/nemochonk/internal.h"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/head/pruned_unembed.h"

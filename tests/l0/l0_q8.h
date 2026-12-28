@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/memory.h"
+#include "cuda/buffer.h"
 #include "kernels/dense/dense.h"
 #include "seppia/types.h"
 

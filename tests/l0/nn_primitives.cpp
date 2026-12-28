@@ -1,6 +1,6 @@
-#include "core/arena.h"
+#include "cuda/arena.h"
 #include "core/convert.h"
-#include "core/memory.h"
+#include "cuda/buffer.h"
 #include "core/perf.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"

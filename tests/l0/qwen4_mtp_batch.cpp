@@ -1,13 +1,13 @@
 #include "gguf_writer.h"
 #include "l0_harness.h"
 
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/perf.h"
 #include "models/common/spec/window.h"
 #include "models/qwen4/internal.h"
 #include "models/qwen4/mtp.h"
 #include "seppia/gpu.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "seppia/weights.h"
 
 #include <cuda_bf16.h>

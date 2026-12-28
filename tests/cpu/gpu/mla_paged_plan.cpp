@@ -1,7 +1,7 @@
 #include "core/math.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "seppia/gpu.h"
-#include "models/common/kv_resident_host.h"
+#include "models/common/kv_mirror.h"
 #include "models/common/registry.h"
 #include "models/deepseek/probe.h"
 #include "test_support.h"
@@ -229,12 +229,7 @@ void test_single_plane_kv_resident_mirror_core() {
         {.k_page_stride_bytes = 2304, .v_page_stride_bytes = 0, .aux_page_stride_bytes = 0, .sparse_block_tokens = 2},
         {.k_page_stride_bytes = 4608, .v_page_stride_bytes = 0, .aux_page_stride_bytes = 0, .sparse_block_tokens = 1},
     }};
-    const model::KvResidentMirrorConfig cfg{
-        .slab_pages = 64,
-        .max_pages = 256,
-        .plane_align_bytes = 256,
-    };
-    const model::KvResidentMirrorLayout layout = model::compute_kv_resident_layout(cfg, planes);
+    const model::KvMirrorLayout layout = model::plan_kv_mirror_layout(256, planes, 64, 256);
     SEPPIA_TEST_EQ(layout.layers.size(), std::size_t{4});
     for (std::size_t l = 0; l < 4; ++l) {
         SEPPIA_TEST_EQ(layout.layers[l].v_page_stride_bytes, std::size_t{0});
@@ -244,37 +239,32 @@ void test_single_plane_kv_resident_mirror_core() {
     }
 
     std::vector<std::unique_ptr<std::byte[]>> slabs;
-    model::KvResidentSlabOps ops{};
-    ops.reserve_pin = [](std::size_t bytes) {
-        return model::KvResidentPinGrant{.bytes = bytes, .token = 1, .active = true};
-    };
-    ops.release_pin = [](model::KvResidentPinGrant) {};
-    ops.alloc_slab = [&](std::size_t bytes) {
-        auto buf = std::make_unique<std::byte[]>(bytes);
+    model::KvMirror mirror(256, planes, 64, 256);
+    const model::KvSlabGrowPlan plan = mirror.admit_grow(100);
+    SEPPIA_TEST_EQ(plan.new_slabs, 2);
+    std::vector<model::KvSlab> descs;
+    for (int i = 0; i < plan.new_slabs; ++i) {
+        auto buf = std::make_unique<std::byte[]>(plan.slab_bytes);
         std::byte* ptr = buf.get();
         slabs.push_back(std::move(buf));
-        return model::KvResidentSlab{
+        descs.push_back(model::KvSlab{
             .host_ptr = ptr,
             .device_addr = static_cast<uint64_t>(slabs.size()) * 0x100000ULL,
-            .bytes = bytes,
-            .grant = {},
-        };
-    };
-    ops.free_slab = [](model::KvResidentSlab& s) { s.host_ptr = nullptr; };
-
-    model::KvResidentMirrorCore core(cfg, planes, std::move(ops));
-    SEPPIA_TEST_EQ(core.ensure_pages(100), 2);
-    SEPPIA_TEST_EQ(core.mapped_pages(), 128);
-    SEPPIA_TEST_CHECK(core.host_k_ptr(0, 0) != nullptr);
-    SEPPIA_TEST_CHECK(core.host_k_ptr(3, 99) != nullptr);
-    SEPPIA_TEST_CHECK(core.host_v_ptr(0, 0) == nullptr);
-    SEPPIA_TEST_CHECK(core.host_aux_ptr(0, 0) == nullptr);
-    SEPPIA_TEST_CHECK(core.host_v_ptr(3, 99) == nullptr);
+            .bytes = plan.slab_bytes,
+        });
+    }
+    mirror.commit_grow(descs);
+    SEPPIA_TEST_EQ(mirror.mapped_pages(), 128);
+    SEPPIA_TEST_CHECK(mirror.host_k_ptr(0, 0) != nullptr);
+    SEPPIA_TEST_CHECK(mirror.host_k_ptr(3, 99) != nullptr);
+    SEPPIA_TEST_CHECK(mirror.host_v_ptr(0, 0) == nullptr);
+    SEPPIA_TEST_CHECK(mirror.host_aux_ptr(0, 0) == nullptr);
+    SEPPIA_TEST_CHECK(mirror.host_v_ptr(3, 99) == nullptr);
 
     const std::array<model::KvResidentPlaneSpec, 1> bad_plane{{
         {.k_page_stride_bytes = 0, .v_page_stride_bytes = 0, .aux_page_stride_bytes = 0, .sparse_block_tokens = 2},
     }};
-    SEPPIA_TEST_THROWS((void)model::compute_kv_resident_layout(cfg, bad_plane), std::exception);
+    SEPPIA_TEST_THROWS((void)model::plan_kv_mirror_layout(256, bad_plane, 64, 256), std::exception);
 }
 
 void test_schedule_page_tokens_and_generalized_rollback_math() {

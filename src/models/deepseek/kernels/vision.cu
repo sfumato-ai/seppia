@@ -1,7 +1,7 @@
 #include "models/deepseek/vision.h"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "kernels/common/convert.cuh"
 
 #include <cuda_bf16.h>

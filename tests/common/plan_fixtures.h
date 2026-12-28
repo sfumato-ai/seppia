@@ -4,7 +4,7 @@
 #include "models/common/footprint.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "seppia/model_config.h"
 
 #include <algorithm>

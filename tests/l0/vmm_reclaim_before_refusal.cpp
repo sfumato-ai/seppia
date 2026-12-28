@@ -1,12 +1,12 @@
-#include "core/admission.h"
-#include "core/arena.h"
-#include "core/capacity.h"
-#include "core/heap.h"
-#include "core/memory.h"
-#include "core/vmm.h"
+#include "mem/admission.h"
+#include "cuda/arena.h"
+#include "cuda/probe.h"
+#include "cuda/heap.h"
+#include "cuda/buffer.h"
+#include "cuda/vmm.h"
 #include "l0_harness.h"
-#include "models/common/elastic_vmm.h"
-#include "models/common/vram_reclaim.h"
+#include "models/common/elastic.h"
+#include "models/common/reclaim.h"
 #include "test_support.h"
 
 #include <cuda_runtime.h>
@@ -62,10 +62,11 @@ void test_elastic_partial_grow_and_reclaim_under_ledger_budget(const GpuContext&
             admission::Ledger::Budget cap_budget(
                 ledger, std::vector<admission::Ledger::Ceiling>{
                             {{admission::ResourceKind::device, 0}, std::size_t{0}, tight_cap}});
-            int remap_calls = 0;
+            std::uint32_t remap_calls = 0;
             const model::ElasticVmmContext grow_ctx{
                 .kv_planes = planes,
                 .reservoir = &reservoir,
+                .kv_generation = &remap_calls,
                 .stream = ctx.stream.get(),
                 .vram_floor_bytes = 0,
                 .init_mapped_pages = 8,
@@ -74,15 +75,15 @@ void test_elastic_partial_grow_and_reclaim_under_ledger_budget(const GpuContext&
                 .min_target_pages = 16,
                 .is_initial_map = false,
                 .is_wddm = ctx.facts.is_wddm,
+                .invalidate_before_remap = true,
                 .log_prefix = "reclaim_test",
-                .before_remap = [&] { ++remap_calls; },
             };
             const model::ElasticVmmResult partial =
                 model::elastic_vmm_grow(grow_ctx, k_max_pages);
             SEPPIA_TEST_CHECK(partial.mapped_pages >= 16);
             SEPPIA_TEST_CHECK(partial.mapped_pages < k_max_pages);
             SEPPIA_TEST_CHECK(partial.oom_clamped);
-            SEPPIA_TEST_EQ(remap_calls, 1);
+            SEPPIA_TEST_EQ(remap_calls, 1u);
 
             const model::ElasticVmmContext shrink_ctx{
                 .kv_planes = planes,

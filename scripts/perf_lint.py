@@ -60,19 +60,18 @@ MODEL_H_FILE = "src/models/common/model.h"
 GETENV_ALLOWED_PREFIXES = ("src/cli/", "src/engine/options.cpp", "src/core/os.", "src/core/os/")
 LT_ALLOWED_FILES = {"src/kernels/blas/blas.cpp"}
 RAW_SM_DISPATCH_ALLOWED_FILES = {
-    "src/gpu/device.cpp",
-    "src/gpu/profile.cpp",
+    "src/cuda/device.cpp",
+    "src/mem/profile.cpp",
     "src/kernels/blas/blas.cpp",
 }
-RAW_HOST_PIN_ALLOWED_FILES = {"src/core/memory.cpp"}
-RAW_MEMCPY_BATCH_ALLOWED_FILES = {"src/core/dma_batch.cpp"}
-RAW_MEM_GET_INFO_ALLOWED_FILES = {"src/core/capacity.cpp"}
+RAW_HOST_PIN_ALLOWED_FILES = {"src/cuda/buffer.cpp"}
+RAW_MEMCPY_BATCH_ALLOWED_FILES = {"src/cuda/dma.cpp"}
+RAW_MEM_GET_INFO_ALLOWED_FILES = {"src/cuda/probe.cpp"}
 RAW_VRAM_INFO_ALLOWED_FILES = {
-    "src/core/capacity.cpp",
-    "src/core/capacity.h",
-    "src/core/heap.cpp",
-    "src/gpu/device.cpp",
-    "src/gpu/vram.cpp",
+    "src/cuda/probe.cpp",
+    "src/cuda/probe.h",
+    "src/cuda/heap.cpp",
+    "src/cuda/device.cpp",
     "src/cli/doctor.cpp",
 }
 RAW_VRAM_INFO_SIZING_RE = re.compile(r"\b(?:try_)?device_vram_info\s*\(")
@@ -81,7 +80,7 @@ PROBE_LIVE_OS_QUERY_RE = re.compile(
 )
 CGROUP_ACTIVE_FILE_RE = re.compile(r"\b(?:total_)?active_file\b")
 FAIL_OPEN_RAM_HEADROOM_RE = re.compile(r"\bif\s*\(\s*mem\.total_bytes\s*==\s*0\s*\)\s*return\s+true\s*;")
-RAW_OS_RAM_PAIR_DIRS = ("src/core/", "src/gpu/", "src/tier/", "src/nn/", "src/models/", "src/engine/")
+RAW_OS_RAM_PAIR_DIRS = ("src/core/", "src/cuda/", "src/mem/", "src/tier/", "src/nn/", "src/models/", "src/engine/")
 CONSERVATION_SLACK_RE = re.compile(
     r"\+\s*(?:\(\s*(?:std::size_t\s*\{\s*64\s*\}|64(?:ULL|UL|u|U)?)\s*<<\s*30\s*\)|64\s*\*\s*k_gib)"
 )
@@ -324,14 +323,14 @@ STATIC_GPU_BUFFER_RE = re.compile(
     rf"\b(?:static|thread_local)\s+(?:inline\s+)?(?:const\s+)?{CUDA_RAII_WRAPPED_TYPE_RE}\s+([A-Za-z_]\w*)\b"
 )
 RAW_SET_DEVICE_RE = re.compile(r"\b(cudaSetDevice|cuCtxSetCurrent|cuCtxPushCurrent)\s*\(")
-RAW_SET_DEVICE_ALLOWED_FILES = {"src/core/cuda_check.h"}
+RAW_SET_DEVICE_ALLOWED_FILES = {"src/cuda/check.h"}
 RAW_NONOWNING_STREAM_MEMBER_RE = re.compile(
     r"\b(?:mutable\s+)?(?:(?:seppia::)?Stream|cudaStream_t)\s+(last_stream_|bound_compute_stream_?)\b"
 )
 RAW_DOORBELL_PROTOCOL_RE = re.compile(
     r"(?:->|\.)(?:ring_ticket|done_ticket)\b|->abort\b(?!\s*\()|\bwindow_active\s*\.\s*store\s*\("
 )
-RAW_DOORBELL_ALLOWED_FILES = {"src/core/doorbell.h", "src/kernels/moe/spill_ring.cu"}
+RAW_DOORBELL_ALLOWED_FILES = {"src/cuda/doorbell.h", "src/kernels/moe/spill_ring.cu"}
 UNCONDITIONAL_304_EXHAUSTED_RE = re.compile(
     r"\bcase\s+304\s*:\s*return\s+(?:PinStatus|VmmErrorKind)::exhausted\s*;"
 )
@@ -343,7 +342,7 @@ LOCAL_STREAM_DRAIN_DUP_RE = re.compile(r"\b(?:struct|class)\s+StreamDrain\b")
 HAND_ROLLED_PINNED_RING_RE = re.compile(
     r"\bstd::array\s*<\s*(?:(?:seppia::)?cuda::)?PinnedHost\s*,"
 )
-UNSCOPED_LEDGER_VERIFY_DIRS = ("src/core/vmm.cpp", "src/models/", "src/nn/", "src/kernels/")
+UNSCOPED_LEDGER_VERIFY_DIRS = ("src/cuda/vmm.cpp", "src/models/", "src/nn/", "src/kernels/")
 UNSCOPED_LEDGER_VERIFY_CALL_RE = re.compile(
     r"\b(?:memory_ledger\s*\(\s*\)|ledger)\s*\.\s*verify\s*\(\s*\)"
 )
@@ -370,6 +369,9 @@ OPT_DATA_MEMCPY_RE = re.compile(
 )
 
 LAYER_INCLUDE_LEAK_RE = {
+    "core": re.compile(r'#\s*include\s*["<](?:cuda/|mem/|kernels/|lora/|nn/|edit/|models/|engine/|serve/|cli/|text/)'),
+    "mem": re.compile(r'#\s*include\s*["<](?:cuda/|kernels/|lora/|nn/|edit/|models/|engine/|serve/|cli/|text/)'),
+    "cuda": re.compile(r'#\s*include\s*["<](?:kernels/|lora/|nn/|edit/|models/|engine/|serve/|cli/|text/)'),
     "kernels": re.compile(r'#\s*include\s*["<](?:lora/|nn/|models/|engine/|serve/|cli/|text/)'),
     "lora": re.compile(r'#\s*include\s*["<](?:nn/|models/|engine/|serve/|cli/|text/)'),
     "nn": re.compile(r'#\s*include\s*["<](?:models/|engine/|serve/|cli/|text/)'),
@@ -2140,6 +2142,12 @@ def find_unchecked_cuda_calls(rel: str, masked: str, raw_lines: list[str]) -> li
 
 
 def layer_of(rel: str) -> str | None:
+    if rel.startswith("src/core/"):
+        return "core"
+    if rel.startswith("src/mem/"):
+        return "mem"
+    if rel.startswith("src/cuda/"):
+        return "cuda"
     if rel.startswith("src/kernels/"):
         return "kernels"
     if rel.startswith("src/lora/"):
@@ -2760,9 +2768,9 @@ def find_fatal_cuda_error_completeness(
     masked_by_file: dict[str, str],
     raw_lines_by_file: dict[str, list[str]],
 ) -> list[Finding]:
-    """S9: assert is_fatal_cuda_error_code() / cuda_check.h includes cudaErrorLaunchTimeout (702)."""
+    """S9: assert is_fatal_cuda_error_code() / cuda/check.h includes cudaErrorLaunchTimeout (702)."""
     findings: list[Finding] = []
-    for rel in ("src/core/capacity_host.h", "src/core/capacity_host.cpp", "src/core/cuda_check.h"):
+    for rel in ("src/cuda/error.h", "src/cuda/check.h"):
         mk = masked_by_file.get(rel)
         if mk is None:
             continue
@@ -2782,7 +2790,7 @@ def find_fatal_cuda_error_completeness(
                             "is_fatal_cuda_error_code() must include cudaErrorLaunchTimeout (702)",
                         )
                     )
-        if rel == "src/core/cuda_check.h":
+        if rel == "src/cuda/check.h":
             for m in FATAL_CUDA_ERR_FN_RE.finditer(mk):
                 body_start = m.end() - 1
                 body_end = _skip_balanced(mk, body_start, "{", "}")
@@ -2797,7 +2805,7 @@ def find_fatal_cuda_error_completeness(
                                 rel,
                                 ln,
                                 "fatal-cuda-error-completeness",
-                                "src/core/cuda_check.h is_fatal_error() must cover cudaErrorLaunchTimeout (702)",
+                                "src/cuda/check.h is_fatal_error() must cover cudaErrorLaunchTimeout (702)",
                             )
                         )
     return findings
@@ -2882,7 +2890,7 @@ def scan_file(
                     rel,
                     ln,
                     "raw-set-device",
-                    f"{m.group(1)}() outside src/core/cuda_check.h; use cuda::DeviceGuard, "
+                    f"{m.group(1)}() outside src/cuda/check.h; use cuda::DeviceGuard, "
                     "cuda::NothrowDeviceGuard, or cuda::bind_thread_device()",
                 )
             )
@@ -2906,11 +2914,11 @@ def scan_file(
                     rel,
                     ln,
                     "raw-doorbell-protocol",
-                    f"direct doorbell protocol access '{m.group(0).strip()}' outside src/core/doorbell.h; "
+                    f"direct doorbell protocol access '{m.group(0).strip()}' outside src/cuda/doorbell.h; "
                     "route through cuda::Doorbell / cuda::DoorbellScope",
                 )
             )
-        if rel == "src/core/capacity_host.h" and UNCONDITIONAL_304_EXHAUSTED_RE.search(code):
+        if rel == "src/cuda/error.h" and UNCONDITIONAL_304_EXHAUSTED_RE.search(code):
             out.append(
                 Finding(
                     rel,
@@ -2919,13 +2927,13 @@ def scan_file(
                     "case 304 unconditionally returns exhausted; gate on device_healthy probe to escalate device-lost 304",
                 )
             )
-        if rel != "src/core/cuda_check.h" and rel.startswith("src/") and LOCAL_STREAM_DRAIN_DUP_RE.search(code):
+        if rel != "src/cuda/check.h" and rel.startswith("src/") and LOCAL_STREAM_DRAIN_DUP_RE.search(code):
             out.append(
                 Finding(
                     rel,
                     ln,
                     "local-stream-drain-dup",
-                    "duplicate local StreamDrain type; use cuda::StreamDrain from src/core/cuda_check.h",
+                    "duplicate local StreamDrain type; use cuda::StreamDrain from src/cuda/check.h",
                 )
             )
         if rel.startswith(("src/tier/", "src/nn/", "src/models/")) and HAND_ROLLED_PINNED_RING_RE.search(code):
@@ -2965,7 +2973,7 @@ def scan_file(
                     rel,
                     ln,
                     "raw-mem-get-info",
-                    f"{m.group(1)}() outside src/core/capacity.cpp; route through core::capacity",
+                    f"{m.group(1)}() outside src/cuda/probe.cpp; route through cuda::probe",
                 )
             )
         if (
@@ -3178,7 +3186,7 @@ def scan_file(
         if len(model_leak_hits) > cap:
             out.extend(model_leak_hits[cap:])
     out.extend(find_unchecked_cuda_calls(rel, masked, lines))
-    if rel == "src/core/heap.cpp":
+    if rel == "src/cuda/heap.cpp":
         for m in CHECK_DRIVER_RUNTIME_ERR_RE.finditer(masked):
             ln = masked.count("\n", 0, m.start()) + 1
             if not is_allowed(lines, ln - 1):
@@ -3190,7 +3198,7 @@ def scan_file(
                         "check_driver() must throw seppia::DeviceError via cuda::check_driver(), not std::runtime_error",
                     )
                 )
-    if rel.startswith(("src/core/memory.cpp", "src/core/heap.cpp", "src/models/common/")):
+    if rel.startswith(("src/cuda/buffer.cpp", "src/cuda/heap.cpp", "src/models/common/")):
         for m in NOEXCEPT_DEVICE_GUARD_DEF_RE.finditer(masked):
             close = _matching_brace_end(masked, m.end() - 1)
             if close <= m.end():

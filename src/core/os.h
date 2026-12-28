@@ -374,6 +374,8 @@ void* open_library(std::initializer_list<const char*> names, bool system_only = 
 void* library_symbol(void* lib, const char* symbol) noexcept;
 void* open_cuda_driver_library() noexcept;
 void* load_nvml_library() noexcept;
+int invoke_seh_guarded(int (*fn)(void*) noexcept, void* arg, bool* faulted_out,
+                       int fault_return) noexcept;
 
 void* alloc_aligned(std::size_t bytes, std::size_t align_bytes = 64);
 void free_aligned(void* ptr) noexcept;

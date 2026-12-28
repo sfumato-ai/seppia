@@ -1,7 +1,7 @@
 #include "models/qwen35/internal.h"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/perf.h"
 #include "kernels/common/tree_spec.h"
 #include "models/common/head_policy.h"

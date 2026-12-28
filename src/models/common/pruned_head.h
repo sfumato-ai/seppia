@@ -1,8 +1,8 @@
 #pragma once
 
-#include "core/capacity.h"
+#include "cuda/probe.h"
 #include "core/log.h"
-#include "core/memory.h"
+#include "cuda/buffer.h"
 #include "core/perf.h"
 #include "kernels/head/pruned_unembed.h"
 #include "seppia/gpu_facts.h"
@@ -85,7 +85,7 @@ struct PrunedHead {
     bool try_init(bool enabled, const weights::Dense& w, int vocab_rows, const gpu::Facts& facts,
                   Stream stream, std::size_t vram_floor_bytes = 0,
                   const char* oom_msg = "insufficient free VRAM for pruned unembed index",
-                  std::size_t headroom_bytes = std::size_t{256} << 20) {
+                  std::size_t headroom_bytes = 0) {
         if (!can_use(enabled, w)) return false;
         return init(w, vocab_rows, facts, stream, headroom_bytes, oom_msg, vram_floor_bytes);
     }

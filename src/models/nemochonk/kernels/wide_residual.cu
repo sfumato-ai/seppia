@@ -1,8 +1,8 @@
 #include "models/nemochonk/kernels.h"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
-#include "core/memory.h"
+#include "cuda/check.h"
+#include "cuda/buffer.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/common/dispatch.cuh"
 #include "kernels/common/l2.cuh"

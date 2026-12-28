@@ -1,9 +1,9 @@
 #pragma once
 
-#include "core/cuda_check.h"
-#include "core/memory.h"
+#include "cuda/check.h"
+#include "cuda/buffer.h"
 #include "core/perf.h"
-#include "core/stream.h"
+#include "cuda/stream.h"
 #include "kernels/common/tree_spec.h"
 #include "kernels/dense/dense.h"
 #include "models/common/graph.h"

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/dma_batch.h"
+#include "cuda/dma.h"
 #include "core/perf.h"
 #include "models/common/batch.h"
 #include "models/common/vision/layout.h"
@@ -9,7 +9,7 @@
 #include "seppia/engine.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "seppia/model_config.h"
 #include "seppia/types.h"
 #include "seppia/weights_policy.h"
@@ -452,6 +452,7 @@ class Model {
     virtual bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) { return false; }
     virtual bool wake_from_ram() { return false; }
     virtual void clear_caches() = 0;
+    virtual void invalidate_graphs() {}
     virtual KvMemoryStats kv_memory_stats() const noexcept = 0;
     virtual SpillStats spill_stats() const noexcept { return {}; }
     virtual model::MoeCache* expert_cache() noexcept { return nullptr; }

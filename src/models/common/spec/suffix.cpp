@@ -1,8 +1,8 @@
 #include "core/os.h"
 #include "models/common/spec/suffix.h"
 
-#include "core/admission.h"
-#include "core/capacity_host.h"
+#include "mem/admission.h"
+#include "cuda/error.h"
 #include "core/check.h"
 #include "core/log.h"
 #include "core/math.h"

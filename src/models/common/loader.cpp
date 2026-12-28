@@ -2,7 +2,7 @@
 
 #include "core/check.h"
 #include "core/convert.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "kernels/common/s8tc_moe_layout.h"

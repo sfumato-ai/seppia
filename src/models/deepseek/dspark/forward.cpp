@@ -1,8 +1,8 @@
 #include "models/deepseek/dspark.h"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
-#include "core/graph.h"
+#include "cuda/check.h"
+#include "cuda/graph.h"
 #include "core/perf.h"
 #include "kernels/attn/mla.h"
 #include "kernels/blas/blas.h"

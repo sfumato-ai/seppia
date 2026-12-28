@@ -1,7 +1,7 @@
 #pragma once
 
-#include "core/cuda_check.h"
-#include "core/memory.h"
+#include "cuda/check.h"
+#include "cuda/buffer.h"
 #include "test_support.h"
 
 #include <cuda_runtime.h>

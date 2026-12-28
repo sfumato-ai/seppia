@@ -1,7 +1,7 @@
 #include "models/nemochonk/kernels.h"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/q8_quant.cuh"

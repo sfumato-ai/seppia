@@ -1,6 +1,6 @@
 #include "tier/chunked_slab.h"
 
-#include "core/admission.h"
+#include "mem/admission.h"
 #include "core/check.h"
 #include "core/perf.h"
 #include "tier/prefix.h"

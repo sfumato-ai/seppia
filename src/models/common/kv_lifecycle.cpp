@@ -1,9 +1,9 @@
 #include "models/common/kv_lifecycle.h"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "cuda/check.h"
 #include "seppia/draft.h"
 
 #include <cuda_runtime.h>
@@ -33,20 +33,14 @@ ElasticVmmResult run_paged_kv_elastic(PagedKv& kv, int target_pages, int min_tar
     const bool any_fallback = std::ranges::any_of(
         planes, [](const KvVmmPlane& p) { return p.heap != nullptr && p.heap->is_fallback(); });
 
-    std::function<void()> invalidate;
-    if (args.on_invalidate_graphs) {
-        invalidate = [&kv, fn = args.on_invalidate_graphs] {
-            ++kv.generation;
-            fn();
-        };
-    }
-
     const ElasticVmmContext ctx{
         .kv_planes = planes,
         .reservoir = &kv.reservoir,
         .moe_bank = kv_res ? nullptr : args.moe_cache,
         .spill_moe = kv_res ? nullptr : args.spill_moe,
+        .model = args.model,
         .drafter = args.drafter,
+        .kv_generation = args.model != nullptr ? &kv.generation : nullptr,
         .stream = args.stream,
         .aux_sync_streams = args.aux_sync_streams,
         .vram_floor_bytes = args.vram_floor_bytes,
@@ -59,9 +53,8 @@ ElasticVmmResult run_paged_kv_elastic(PagedKv& kv, int target_pages, int min_tar
         .is_initial_map = is_initial,
         .is_wddm = args.is_wddm,
         .release_to_driver = release_to_driver,
+        .invalidate_before_remap = any_fallback && args.model != nullptr,
         .log_prefix = args.log_prefix,
-        .before_remap = any_fallback ? invalidate : std::function<void()>{},
-        .reclaim_graphs = any_fallback ? std::function<void()>{} : std::move(invalidate),
     };
 
     const ElasticVmmResult res =
@@ -73,8 +66,9 @@ ElasticVmmResult run_paged_kv_elastic(PagedKv& kv, int target_pages, int min_tar
             ElasticVmmContext rb = ctx;
             rb.current_mapped_pages = res.mapped_pages;
             rb.init_mapped_pages = std::max(1, prev_pages);
-            rb.before_remap = {};
-            rb.reclaim_graphs = {};
+            rb.model = nullptr;
+            rb.kv_generation = nullptr;
+            rb.invalidate_before_remap = false;
             (void)elastic_vmm_shrink(rb, std::max(1, prev_pages));
             return ElasticVmmResult{
                 .mapped_pages = prev_pages,

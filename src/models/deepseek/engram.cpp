@@ -1,7 +1,7 @@
 #include "models/deepseek/engram.h"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/perf.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"

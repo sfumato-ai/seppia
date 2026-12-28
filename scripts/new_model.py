@@ -317,7 +317,7 @@ def _load_host_h(spec: ScaffoldSpec) -> str:
 
         MoeSpillPlan resolve_spill_plan(const gpu::MemoryPlan& plan, const ArchParams& params);
     """
-    return _unit([f"models/{spec.family}/arch.h", "gpu/layout.h"], ["vector"], spec.family, body, header=True)
+    return _unit([f"models/{spec.family}/arch.h", "mem/layout.h"], ["vector"], spec.family, body, header=True)
 
 
 def _load_host_cpp(spec: ScaffoldSpec) -> str:
@@ -342,8 +342,8 @@ def _family_h(spec: ScaffoldSpec) -> str:
 def _internal_h(spec: ScaffoldSpec) -> str:
     f = spec.family
     incs = [
-        "core/arena.h",
-        "core/stream.h",
+        "cuda/arena.h",
+        "cuda/stream.h",
         "models/common/batch.h",
         "models/common/head_policy.h",
         "models/common/kv_lifecycle.h",
@@ -1001,7 +1001,7 @@ def format_registration_snippets(spec: ScaffoldSpec) -> str:
         f"   seppia_static_library(seppia_model_{f}_host",
         *host_srcs,
         "   )",
-        f"   target_link_libraries(seppia_model_{f}_host PUBLIC seppia_core_host seppia_gpu_host seppia_weights seppia_text)",
+        f"   target_link_libraries(seppia_model_{f}_host PUBLIC seppia_core seppia_mem_plan seppia_weights seppia_text)",
         f"   target_link_libraries(seppia_model_{f}_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)",
         "",
         f"   seppia_static_library(seppia_model_{f}",

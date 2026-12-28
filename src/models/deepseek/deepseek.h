@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/stream.h"
+#include "cuda/stream.h"
 #include "models/common/kv_lifecycle.h"
 #include "models/common/model.h"
 #include "models/common/sampler.h"
@@ -137,6 +137,9 @@ class Model final : public models::Model {
     bool sleep_to_ram(std::size_t ram_floor_bytes) override;
     bool wake_from_ram() override;
     void clear_caches() override;
+    void invalidate_graphs() override {
+        if (state_) state_->clear_graphs(stream_.get());
+    }
     void clamp_max_ctx_tokens(int new_max_ctx_tokens) override;
     KvMemoryStats kv_memory_stats() const noexcept override;
     std::size_t graph_cache_size() const noexcept {  // dead-wiring-ok: test-hook

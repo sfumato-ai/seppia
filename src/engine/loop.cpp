@@ -1,6 +1,6 @@
 #include "engine/loop.h"
 
-#include "core/admission.h"
+#include "mem/admission.h"
 #include "core/check.h"
 #include "core/checked.h"
 #include "core/fault.h"

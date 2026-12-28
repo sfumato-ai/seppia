@@ -1,7 +1,7 @@
 #include "models/muse_glimmer/muse_glimmer.h"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/head/head.h"

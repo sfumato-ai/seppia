@@ -1,8 +1,8 @@
 #include "l0_harness.h"
 
-#include "core/cuda_check.h"
-#include "core/memory.h"
-#include "core/stream.h"
+#include "cuda/check.h"
+#include "cuda/buffer.h"
+#include "cuda/stream.h"
 #include "models/muse_glimmer/kernels.h"
 #include "models/muse_glimmer/vision.h"
 #include "seppia/gpu.h"

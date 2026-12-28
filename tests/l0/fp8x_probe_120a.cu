@@ -4,7 +4,7 @@
 #error "fp8x_probe_120a.cu requires sm_120a, sm_121a, or sm_120f"
 #endif
 
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/nvfp4_quant.cuh"
 

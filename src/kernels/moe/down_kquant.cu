@@ -1,5 +1,5 @@
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "kernels/moe/kquant_down_codec.cuh"
 
 #include <cstddef>

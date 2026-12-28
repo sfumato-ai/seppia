@@ -1,8 +1,8 @@
 #pragma once
 
 #include "core/checkpoint.h"
-#include "core/memory.h"
-#include "core/uploader.h"
+#include "cuda/buffer.h"
+#include "cuda/uploader.h"
 #include "models/common/exl3_host.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"

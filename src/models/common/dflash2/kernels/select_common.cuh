@@ -4,7 +4,7 @@
 #include "models/common/dflash2/kernels/device.cuh"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/pdl.cuh"

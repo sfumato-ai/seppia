@@ -1,5 +1,5 @@
-#include "core/arena.h"
-#include "core/memory.h"
+#include "cuda/arena.h"
+#include "cuda/buffer.h"
 #include "core/convert.h"
 #include "l0_harness.h"
 #include "lora/lora.h"

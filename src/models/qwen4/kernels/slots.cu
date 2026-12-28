@@ -4,7 +4,7 @@
 #include "models/common/hybrid/kernels/device.cuh"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
 #include "kernels/attn/gqa_common.cuh"
 #include "kernels/common/convert.cuh"

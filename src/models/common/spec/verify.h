@@ -297,7 +297,7 @@ void commit_gqa_batch(const GqaCommitTarget& tgt, const kernels::SlotInput* slot
 struct WideVerifyPlan {
     int chunk_cap = 128;
     std::size_t vram_floor_bytes = 0;
-    std::size_t headroom_bytes = std::size_t{64} << 20;
+    std::size_t headroom_bytes = 0;
     std::size_t align_bytes = 256;
     const char* oom_note_detail = "insufficient free VRAM for wide suffix verify buffers";
 };

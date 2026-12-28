@@ -1,4 +1,4 @@
-#include "core/capacity.h"
+#include "cuda/probe.h"
 #include "engine/live.h"
 #include "family_laws.h"
 #include "l0_harness.h"

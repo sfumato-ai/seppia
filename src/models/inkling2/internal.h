@@ -1,13 +1,13 @@
 #pragma once
 
-#include "core/arena.h"
+#include "cuda/arena.h"
 #include "core/check.h"
-#include "core/dma_batch.h"
-#include "core/graph.h"
-#include "core/heap.h"
-#include "core/memory.h"
-#include "core/stream.h"
-#include "core/vmm.h"
+#include "cuda/dma.h"
+#include "cuda/graph.h"
+#include "cuda/heap.h"
+#include "cuda/buffer.h"
+#include "cuda/stream.h"
+#include "cuda/vmm.h"
 #include "kernels/attn/attn.h"
 #include "kernels/blas/blas.h"
 #include "kernels/control/control.h"
@@ -741,6 +741,7 @@ class Model final : public models::Model {
     bool sleep_to_ram(std::size_t ram_floor_bytes) override;
     bool wake_from_ram() override;
     void clear_caches() override;
+    void invalidate_graphs() override { invalidate_kv_graphs(); }
     int effective_prefill_chunk_tokens() const noexcept override {
         return scratch_ ? scratch_->max_prefill_chunk
                         : resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens,

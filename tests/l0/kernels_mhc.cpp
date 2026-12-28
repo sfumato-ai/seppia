@@ -1,6 +1,6 @@
 #include "l0_harness.h"
 
-#include "core/graph.h"
+#include "cuda/graph.h"
 #include "kernels/norm/mhc.h"
 
 #include <algorithm>

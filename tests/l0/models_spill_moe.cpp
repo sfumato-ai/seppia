@@ -1,16 +1,16 @@
-#include "core/arena.h"
-#include "core/capacity.h"
-#include "core/cuda_check.h"
-#include "core/heap.h"
+#include "cuda/arena.h"
+#include "cuda/probe.h"
+#include "cuda/check.h"
+#include "cuda/heap.h"
 #include "core/math.h"
-#include "core/memory.h"
-#include "core/stream.h"
-#include "core/vmm.h"
+#include "cuda/buffer.h"
+#include "cuda/stream.h"
+#include "cuda/vmm.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
-#include "models/common/elastic_vmm.h"
+#include "models/common/elastic.h"
 #include "models/common/spill_moe.h"
-#include "models/common/vram_reclaim.h"
+#include "models/common/reclaim.h"
 #include "nn/ctx.h"
 #include "nn/moe.h"
 #include "seppia/gpu.h"
@@ -1171,18 +1171,19 @@ void test_vision_vram_guard_spill_borrow_and_raii_restore(GpuCtx& ctx) {
     if (spill->is_fallback_vmm()) return;
     const std::size_t initial_lent = spill->lent_bytes();
     const int initial_live = spill->live_slots(0);
-    bool released_scratch = false;
+    cuda::Arena scratch(std::size_t{4} << 20);
+    const std::size_t cur_free = cuda::available_vram_above_floor(-1, 0);
+    const std::size_t tight_floor =
+        cur_free > (std::size_t{16} << 20) ? (cur_free - (std::size_t{16} << 20)) : std::size_t{0};
     {
         ReclaimTargets vctx{};
         vctx.stream = ctx.stream.get();
+        vctx.vram_floor_bytes = tight_floor;
         vctx.reservoir = &reservoir;
+        vctx.scratch_arenas = {&scratch, nullptr, nullptr, nullptr};
         vctx.spill_moe = spill.get();
-        vctx.release_scratch = [&] { released_scratch = true; };
-        vctx.query_free_vram_bytes = [&]() -> std::optional<std::size_t> {
-            return std::size_t{16} << 20;
-        };
         VramLoan guard = reclaim_vram(vctx, std::size_t{48} << 20);
-        SEPPIA_TEST_CHECK(released_scratch);
+        SEPPIA_TEST_EQ(scratch.capacity_bytes(), std::size_t{0});
         SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
         SEPPIA_TEST_CHECK(guard.is_armed());
         SEPPIA_TEST_CHECK(guard.borrowed_bytes() > 0);
@@ -1191,21 +1192,14 @@ void test_vision_vram_guard_spill_borrow_and_raii_restore(GpuCtx& ctx) {
     }
     SEPPIA_TEST_EQ(spill->lent_bytes(), initial_lent);
     SEPPIA_TEST_EQ(spill->live_slots(0), initial_live);
-    for (bool unknown : {false, true}) {
+    {
         ReclaimTargets vctx{};
         vctx.stream = ctx.stream.get();
+        vctx.vram_floor_bytes = cur_free + (std::size_t{1} << 30);
+        vctx.mode = ReclaimMode::strict_floor;
         vctx.reservoir = &reservoir;
         vctx.spill_moe = spill.get();
-        vctx.required_floor = std::size_t{4} << 20;
-        bool observed_borrow = false;
-        vctx.query_free_vram_bytes = [&]() -> std::optional<std::size_t> {
-            observed_borrow = spill->lent_bytes() > initial_lent;
-            if (observed_borrow && unknown) return std::nullopt;
-            return std::size_t{16} << 20;
-        };
-        SEPPIA_TEST_THROWS((void)reclaim_vram(vctx, std::size_t{44} << 20),
-                           std::runtime_error);
-        SEPPIA_TEST_CHECK(observed_borrow);
+        SEPPIA_TEST_THROWS((void)reclaim_vram(vctx, std::size_t{44} << 20), std::runtime_error);
         SEPPIA_TEST_EQ(spill->lent_bytes(), initial_lent);
         SEPPIA_TEST_EQ(spill->live_slots(0), initial_live);
     }
@@ -1444,17 +1438,11 @@ void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
             spill->begin_prefill(spill->crossover_tokens() + 64, 0, ctx.stream.get());
         SEPPIA_TEST_CHECK(spill_guard.is_staged());
 
+        const std::size_t cur_free = cuda::available_vram_above_floor(-1, 0);
         ReclaimTargets targets{};
         targets.stream = ctx.stream.get();
+        targets.vram_floor_bytes = cur_free;
         targets.spill_moe = spill.get();
-        bool first_query = true;
-        targets.query_free_vram_bytes = [&]() -> std::optional<std::size_t> {
-            if (first_query) {
-                first_query = false;
-                return std::size_t{0};
-            }
-            return std::size_t{1} << 30;
-        };
         scratch_loan = reclaim_vram(targets, std::size_t{36} << 20);
         SEPPIA_TEST_CHECK(scratch_loan.is_armed());
         SEPPIA_TEST_CHECK(spill->lent_bytes() > 0);

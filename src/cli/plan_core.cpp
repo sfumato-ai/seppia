@@ -1,6 +1,7 @@
 #include "cli/plan_core.h"
 
 #include "cli/args.h"
+#include "cli/plan_format.h"
 #include "engine/options.h"
 #include "models/common/registry.h"
 
@@ -41,7 +42,7 @@ int run_plan_options(const Options& options, bool as_json, const PlanHardwarePro
             err << "seppia plan: DFlash2 placement deferred until runtime measurement\n";
         }
         const gpu::MemoryPlan& plan = selection.plan;
-        out << gpu::format_plan(plan, as_json) << "\n";
+        out << format_plan(plan, as_json) << "\n";
         if (!plan.is_feasible) {
             if (!as_json) err << "seppia plan: infeasible: " << plan.reject_reason << "\n";
             return 2;

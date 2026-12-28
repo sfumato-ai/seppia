@@ -1,8 +1,8 @@
 #pragma once
 
-#include "core/arena.h"
-#include "core/memory.h"
-#include "core/stream.h"
+#include "cuda/arena.h"
+#include "cuda/buffer.h"
+#include "cuda/stream.h"
 #include "kernels/attn/mla.h"
 #include "models/common/pruned_head.h"
 #include "models/deepseek/arch.h"

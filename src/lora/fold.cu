@@ -2,9 +2,9 @@
 #include "lora/fold_layout.h"
 #include "lora/lora_internal.cuh"
 
-#include "core/arena.h"
-#include "core/cuda_check.h"
-#include "core/uploader.h"
+#include "cuda/arena.h"
+#include "cuda/check.h"
+#include "cuda/uploader.h"
 #include "core/check.h"
 #include "core/math.h"
 #include "core/perf.h"

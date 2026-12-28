@@ -1,12 +1,12 @@
 #pragma once
 
-#include "core/dma_batch.h"
-#include "core/heap.h"
-#include "core/memory.h"
-#include "core/stream.h"
-#include "core/vmm.h"
+#include "cuda/buffer.h"
+#include "cuda/dma.h"
+#include "cuda/heap.h"
+#include "cuda/stream.h"
+#include "cuda/vmm.h"
 #include "kernels/attn/attn.h"
-#include "models/common/elastic_vmm.h"
+#include "models/common/elastic.h"
 #include "models/common/kv_resident.h"
 #include "models/common/model.h"
 #include "models/common/sampler.h"
@@ -34,6 +34,7 @@ namespace seppia::model {
 struct ElasticKvArgs {
     MoeCache* moe_cache = nullptr;
     models::SpillMoe* spill_moe = nullptr;
+    models::Model* model = nullptr;
     draft::Drafter* drafter = nullptr;
     Stream stream = nullptr;
     std::span<const Stream> aux_sync_streams{};
@@ -42,7 +43,6 @@ struct ElasticKvArgs {
     std::size_t elastic_headroom_bytes = 0;
     bool is_wddm = false;
     const char* log_prefix = "kv";
-    std::function<void()> on_invalidate_graphs{};
 };
 static_assert(!std::is_polymorphic_v<ElasticKvArgs>);
 

@@ -1,13 +1,13 @@
 #include "models/inkling2/internal.h"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/head/topk_lm_head.h"
-#include "models/common/vram_reclaim.h"
+#include "models/common/reclaim.h"
 #include "models/inkling2/kernels/vision/vision.h"
 #include "nn/attn.h"
 #include "nn/head.h"
@@ -1875,9 +1875,10 @@ bool Model::prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualBlocks& rb,
         ReclaimTargets targets{};
         targets.stream = c.stream;
         targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
-        targets.required_floor = cfg_.inference_required_floor();
+        targets.mode =
+            cfg_.has_user_vram_limit ? ReclaimMode::strict_floor : ReclaimMode::advisory;
         targets.reservoir = &state_->kv.reservoir;
-        targets.clear_caches = [this] { clear_caches(); };
+        targets.model = this;
         vis_loan = reclaim_vram(targets, vision_encode_scratch_bytes(active));
         VisionScratchGuard vis_guard(
             vision_.get(), c.stream,

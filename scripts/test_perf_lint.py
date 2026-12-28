@@ -838,8 +838,8 @@ def test_dispatch_monotonicity_rules() -> None:
             + "\n",
         )
         for allowed_rel in (
-            "src/gpu/device.cpp",
-            "src/gpu/profile.cpp",
+            "src/cuda/device.cpp",
+            "src/mem/profile.cpp",
             "src/kernels/blas/blas.cpp",
         ):
             write_case(
@@ -1093,9 +1093,9 @@ def test_raw_mem_get_info_guardrail() -> None:
             "src/models/muse_glimmer/state.cpp",
             "src/engine/live.cpp",
             "src/tier/host_ram.cpp",
-            "src/core/heap.cpp",
-            "src/core/cuda_check.h",
-            "src/gpu/device.cpp",
+            "src/cuda/heap.cpp",
+            "src/cuda/check.h",
+            "src/cuda/device.cpp",
             "include/seppia/memory_plan.h",
         ):
             p = write_case(
@@ -1108,11 +1108,11 @@ def test_raw_mem_get_info_guardrail() -> None:
 
         p_ok = write_case(
             root,
-            "src/core/capacity.cpp",
+            "src/cuda/probe.cpp",
             "void f(std::size_t* a, std::size_t* b) {\n  cudaMemGetInfo(a, b);\n  cuMemGetInfo(a, b);\n}\n",
         )
         hits_ok = [f for f in perf_lint.scan_file(p_ok, root=root) if f.rule == "raw-mem-get-info"]
-        assert not hits_ok, f"src/core/capacity.cpp must not hit raw-mem-get-info, got {hits_ok}"
+        assert not hits_ok, f"src/cuda/probe.cpp must not hit raw-mem-get-info, got {hits_ok}"
 
 
 def test_static_gpu_buffer_rule() -> None:
@@ -1245,7 +1245,7 @@ def test_s1_raw_device_vram_info() -> None:
             hits = [f for f in perf_lint.scan_file(p, root=root) if f.rule == "raw-device-vram-info"]
             assert [h.line for h in hits] == [2, 3, 4, 5], f"{rel}: {hits}"
 
-        for rel in ("src/core/capacity.cpp", "src/gpu/vram.cpp", "src/cli/doctor.cpp"):
+        for rel in ("src/cuda/probe.cpp", "src/cuda/device.cpp", "src/cli/doctor.cpp"):
             p = write_case(
                 root,
                 rel,
@@ -1596,14 +1596,14 @@ def test_s9_fatal_cuda_error_completeness() -> None:
         root = Path(td)
         write_case(
             root,
-            "src/core/capacity_host.h",
+            "src/cuda/error.h",
             "constexpr bool is_fatal_cuda_error_code(int c) noexcept {\n"
             "  switch (c) { case 700: return true; default: return false; }\n"
             "}\n",
         )
         write_case(
             root,
-            "src/core/cuda_check.h",
+            "src/cuda/check.h",
             "constexpr bool is_fatal_error(cudaError_t e) noexcept {\n"
             "  return is_fatal_cuda_error_code(static_cast<int>(e));\n"
             "}\n",
@@ -1611,20 +1611,20 @@ def test_s9_fatal_cuda_error_completeness() -> None:
         findings, _ = perf_lint.scan_tree(root)
         hits = [(f.file, f.line) for f in findings if f.rule == "fatal-cuda-error-completeness"]
         assert hits == [
-            ("src/core/capacity_host.h", 1),
-            ("src/core/cuda_check.h", 1),
+            ("src/cuda/error.h", 1),
+            ("src/cuda/check.h", 1),
         ], hits
 
         write_case(
             root,
-            "src/core/capacity_host.h",
+            "src/cuda/error.h",
             "constexpr bool is_fatal_cuda_error_code(int c) noexcept {\n"
             "  switch (c) { case 700: case 702: return true; default: return false; }\n"
             "}\n",
         )
         write_case(
             root,
-            "src/core/cuda_check.h",
+            "src/cuda/check.h",
             "static_assert(static_cast<int>(cudaErrorLaunchTimeout) == 702);\n"
             "constexpr bool is_fatal_error(cudaError_t e) noexcept {\n"
             "  return is_fatal_cuda_error_code(static_cast<int>(e));\n"
@@ -1765,7 +1765,7 @@ def test_raw_memcpy_batch() -> None:
 
         ok_core = write_case(
             root,
-            "src/core/dma_batch.cpp",
+            "src/cuda/dma.cpp",
             "cudaError_t err = cudaMemcpyBatchAsync(d, s, n, c, &a, &i, 1, st);\n",
         )
         core_hits = [f for f in perf_lint.scan_file(ok_core, root=root) if f.rule == "raw-memcpy-batch"]
@@ -1890,10 +1890,17 @@ def test_serve_env_leak() -> None:
 def test_c2a_device_dma_doorbell_rules() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_c2a_") as td:
         root = Path(td)
-        p_set = write_case(root, "src/gpu/bad_dev.cpp", "void f() { cudaSetDevice(0); }\n")
+        p_set = write_case(root, "src/cuda/bad_dev.cpp", "void f() { cudaSetDevice(0); }\n")
         assert any(f.rule == "raw-set-device" for f in perf_lint.scan_file(p_set, root=root))
-        p_set_ok = write_case(root, "src/core/cuda_check.h", "void f() { cudaSetDevice(0); }\n")
+        p_set_ok = write_case(root, "src/cuda/check.h", "void f() { cudaSetDevice(0); }\n")
         assert not any(f.rule == "raw-set-device" for f in perf_lint.scan_file(p_set_ok, root=root))
+
+        p_leak_core = write_case(root, "src/core/bad_inc.cpp", '#include "cuda/check.h"\n#include "mem/layout.h"\n')
+        assert [f.line for f in perf_lint.scan_file(p_leak_core, root=root) if f.rule == "layer-include-leak"] == [1, 2]
+        p_leak_mem = write_case(root, "src/mem/bad_inc.cpp", '#include "cuda/buffer.h"\n')
+        assert [f.line for f in perf_lint.scan_file(p_leak_mem, root=root) if f.rule == "layer-include-leak"] == [1]
+        p_leak_cuda = write_case(root, "src/cuda/bad_inc.cpp", '#include "kernels/common/l2.cuh"\n')
+        assert [f.line for f in perf_lint.scan_file(p_leak_cuda, root=root) if f.rule == "layer-include-leak"] == [1]
 
         p_stream = write_case(root, "src/models/common/bad_stream.h", "struct X { Stream last_stream_ = nullptr; };\n")
         assert any(f.rule == "raw-nonowning-stream-member" for f in perf_lint.scan_file(p_stream, root=root))
@@ -1910,13 +1917,13 @@ def test_c2a_device_dma_doorbell_rules() -> None:
 
         p_304 = write_case(
             root,
-            "src/core/capacity_host.h",
+            "src/cuda/error.h",
             "PinStatus f(int c) { switch(c) { case 304: return PinStatus::exhausted; default: return PinStatus::ok; } }\n",
         )
         assert any(f.rule == "driver-error-non-device-error" for f in perf_lint.scan_file(p_304, root=root))
         p_drv = write_case(
             root,
-            "src/core/heap.cpp",
+            "src/cuda/heap.cpp",
             'void check_driver(CUresult r) { if (r) throw std::runtime_error("bad"); }\n',
         )
         assert any(f.rule == "driver-error-non-device-error" for f in perf_lint.scan_file(p_drv, root=root))
@@ -1943,7 +1950,7 @@ def test_c2a_device_dma_doorbell_rules() -> None:
 
         p_noexcept = write_case(
             root,
-            "src/core/memory.cpp",
+            "src/cuda/buffer.cpp",
             "void DeviceBuffer::reset() noexcept { DeviceGuard g(device_); }\n",
         )
         assert any(
@@ -1954,7 +1961,7 @@ def test_c2a_device_dma_doorbell_rules() -> None:
 def test_c2b_capacity_os_mem_rules() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_c2b_") as td:
         root = Path(td)
-        p_vram = write_case(root, "src/gpu/memory_plan.cpp", "void f() { (void)cuda::device_vram_info(0); }\n")
+        p_vram = write_case(root, "src/mem/plan.cpp", "void f() { (void)cuda::device_vram_info(0); }\n")
         assert any(f.rule == "raw-vram-info-sizing" for f in perf_lint.scan_file(p_vram, root=root))
 
         p_probe = write_case(root, "src/models/qwen4/probe.cpp", "void f() { (void)os::host_mem_info(); }\n")
@@ -1971,10 +1978,16 @@ def test_c2b_capacity_os_mem_rules() -> None:
 
         p_pair = write_case(
             root,
-            "src/gpu/bad_pair.cpp",
+            "src/mem/bad_pair.cpp",
             "void f() { auto t = os::ram_total_bytes(); auto a = os::ram_available_bytes(); (void)t; (void)a; }\n",
         )
         assert any(f.rule == "raw-os-ram-pair" for f in perf_lint.scan_file(p_pair, root=root))
+        p_cuda_pair = write_case(
+            root,
+            "src/cuda/bad_pair.cpp",
+            "void f() { auto t = os::ram_total_bytes(); auto a = os::ram_available_bytes(); (void)t; (void)a; }\n",
+        )
+        assert any(f.rule == "raw-os-ram-pair" for f in perf_lint.scan_file(p_cuda_pair, root=root))
 
         write_case(
             root,

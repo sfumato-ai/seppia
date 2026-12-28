@@ -1,8 +1,8 @@
 #pragma once
 
 #include "core/checkpoint.h"
-#include "core/heap.h"
-#include "core/memory.h"
+#include "cuda/heap.h"
+#include "cuda/buffer.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "models/common/expert_tier.h"

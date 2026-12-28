@@ -1,5 +1,5 @@
 #include "l0_harness.h"
-#include "core/arena.h"
+#include "cuda/arena.h"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/moe/moe.h"
 #include "nn/ctx.h"

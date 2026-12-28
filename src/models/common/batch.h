@@ -2,7 +2,7 @@
 
 #include "core/checked.h"
 #include "core/math.h"
-#include "gpu/pool.h"
+#include "mem/pool.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
 #include "kernels/head/head.h"
@@ -38,31 +38,9 @@ inline constexpr int k_max_spec_verify_rows = kernels::k_max_spec_verify_rows;
 using gpu::floor_verify_bucket_rows;
 using gpu::k_slot_buckets;
 using gpu::k_verify_bucket_rows;
-
-constexpr int pick_slot_bucket(int active_slots, int max_slots = k_max_active_slots) noexcept {
-    if (max_slots <= 1) return 1;
-    const int clamped_active = active_slots < max_slots ? active_slots : max_slots;
-    if (clamped_active <= 1) return 1;
-    for (int bucket : k_slot_buckets) {
-        if (clamped_active <= bucket) return bucket < max_slots ? bucket : max_slots;
-    }
-    return k_slot_buckets.back() < max_slots ? k_slot_buckets.back() : max_slots;
-}
-
-constexpr int pick_verify_bucket_rows(int total_rows) noexcept {
-    if (total_rows <= 0) return 0;
-    for (int rows : k_verify_bucket_rows) {
-        if (total_rows <= rows) return rows;
-    }
-    return k_verify_bucket_rows.back();
-}
-
-constexpr int slot_bucket_index(int bucket_slots) noexcept {
-    for (std::size_t i = 0; i < k_slot_buckets.size(); ++i) {
-        if (bucket_slots <= k_slot_buckets[i]) return static_cast<int>(i);
-    }
-    return static_cast<int>(k_slot_buckets.size() - 1);
-}
+using gpu::pick_slot_bucket;
+using gpu::pick_verify_bucket_rows;
+using gpu::slot_bucket_index;
 
 enum class BranchMode : uint8_t {
     any_page = 0,

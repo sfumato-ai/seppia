@@ -1,9 +1,9 @@
 #include "models/common/spec/mtp.h"
 
 #include "core/bump.h"
-#include "core/capacity.h"
+#include "cuda/probe.h"
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/os.h"
 #include "core/perf.h"
 #include "models/common/spec/suffix.h"

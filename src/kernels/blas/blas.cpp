@@ -1,12 +1,12 @@
 #include "kernels/blas/blas.h"
 
-#include "core/admission.h"
-#include "core/capacity.h"
-#include "core/cuda_check.h"
+#include "mem/admission.h"
+#include "cuda/probe.h"
+#include "cuda/check.h"
 #include "core/check.h"
-#include "core/memory.h"
+#include "cuda/buffer.h"
 #include "core/perf.h"
-#include "core/stream.h"
+#include "cuda/stream.h"
 
 #include <cublasLt.h>
 #include <cuda_runtime.h>

@@ -6,12 +6,12 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/checked.h"
-#include "core/capacity.h"
-#include "core/cuda_check.h"
-#include "core/l2_window.h"
+#include "cuda/probe.h"
+#include "cuda/check.h"
+#include "cuda/l2_window.h"
 #include "core/math.h"
 #include "kernels/dense/dense.h"
-#include "models/common/vram_reclaim.h"
+#include "models/common/reclaim.h"
 #include "models/common/weight_layout.h"
 #include "models/nemochonk/kernels.h"
 
@@ -141,17 +141,20 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         ReclaimTargets targets{};
         targets.stream = s;
         targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
-        targets.required_floor = cfg_.inference_required_floor();
+        targets.mode =
+            cfg_.has_user_vram_limit ? ReclaimMode::strict_floor : ReclaimMode::advisory;
         targets.reservoir = &kv_.reservoir;
+        targets.scratch_arenas = {&state_->prefill_scratch, &state_->prefill_io_arena,
+                                  &state_->prefill_taps_arena, nullptr};
         targets.moe_bank = &weights_->moe_cache;
         targets.spill_moe = weights_->spill_moe.get();
         targets.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
-        targets.clear_caches = [this] {
-            invalidate_step_graphs();
-            if (drafter_) drafter_->clear_caches();
-        };
-        targets.release_scratch = [this] { release_prefill_scratch(*state_); };
+        targets.model = this;
+        targets.drafter = drafter_;
         vis_loan = reclaim_vram(targets, vis_need);
+        if (state_->prefill_io_arena.capacity_bytes() == 0) {
+            release_prefill_scratch(*state_);
+        }
         VisionScratchGuard vis_guard(
             vision_.get(), s,
             should_release_vision_scratch(cfg_.vision_mode, vis_loan.is_armed(),
@@ -189,7 +192,12 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         };
     };
 
+    constexpr int k_spill_staged_prefill_chunk_tokens = 4096;
     int staged_chunk_cap = std::max(64, cfg_.profile.prefill_chunk_tokens);
+    if (weights_->spill_moe != nullptr) {
+        staged_chunk_cap = std::min(
+            kv_.max_ctx, std::max(staged_chunk_cap, k_spill_staged_prefill_chunk_tokens));
+    }
     VramLoan scratch_loan;
     SpillMoe::PrefillGuard spill_guard;
     struct ClearSpillPrefill {
@@ -250,13 +258,14 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
     const int max_pages = block_table != nullptr ? slots_.max_pages_per_slot : 0;
 
     const bool unstaged_spill = (weights_->spill_moe != nullptr && !spill_guard.is_staged());
-    const int base_chunk_cap =
+    const int effective_profile_cap =
         (weights_->spill_moe != nullptr && spill_guard.is_staged())
-            ? std::min(staged_chunk_cap, std::max(64, cfg_.profile.prefill_chunk_tokens))
+            ? std::max(64, staged_chunk_cap)
             : std::max(64, cfg_.profile.prefill_chunk_tokens);
+    const int base_chunk_cap = effective_profile_cap;
     const int cur_ceiling = state_->prefill_chunk_ceiling.load(std::memory_order_acquire);
     const PrefillChunkDecision chunk_dec = resolve_prefill_chunk_decision(
-        cfg_.profile.prefill_chunk_tokens, base_chunk_cap, cur_ceiling, unstaged_spill,
+        effective_profile_cap, base_chunk_cap, cur_ceiling, unstaged_spill,
         k_spill_max_decode_rows);
     if (chunk_dec.updated_ceiling != cur_ceiling) {
         state_->prefill_chunk_ceiling.store(chunk_dec.updated_ceiling, std::memory_order_release);
@@ -268,31 +277,15 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         ReclaimTargets scratch_targets{};
         scratch_targets.stream = s;
         scratch_targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
+        scratch_targets.mode =
+            cfg_.has_user_vram_limit ? ReclaimMode::strict_floor : ReclaimMode::advisory;
         scratch_targets.reservoir = &kv_.reservoir;
         scratch_targets.moe_bank = &weights_->moe_cache;
         scratch_targets.spill_moe = weights_->spill_moe.get();
         scratch_targets.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
-        const bool can_vmm_lend =
-            weights_->spill_moe != nullptr && !weights_->spill_moe->is_fallback_vmm();
-        if (!can_vmm_lend) {
-            scratch_targets.required_floor = cfg_.inference_required_floor();
-            scratch_targets.clear_caches = [this] {
-                invalidate_step_graphs();
-                if (drafter_) drafter_->clear_caches();
-            };
-        }
+        scratch_targets.model = this;
+        scratch_targets.drafter = drafter_;
         scratch_loan = reclaim_vram(scratch_targets, scratch_reclaim);
-        if (can_vmm_lend) {
-            const std::size_t effective_floor =
-                cfg_.inference_required_floor().value_or(cfg_.inference_vram_floor_bytes());
-            const auto avail = cuda::try_available_vram_above_floor(-1, effective_floor);
-            if (!avail.has_value() || *avail < scratch_reclaim) {
-                cuda::sync_setup(s);
-                invalidate_step_graphs();
-                if (drafter_) drafter_->clear_caches();
-                cuda::trim_device_mem_pools(s);
-            }
-        }
     }
     ensure_prefill_scratch(exec_chunk);
     if (capture_dflash_taps) {
@@ -423,13 +416,10 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         std::size_t avail_span_bytes = 0;
         if (const auto avail =
                 cuda::try_available_vram_above_floor(-1, cfg_.inference_vram_floor_bytes())) {
-            constexpr std::size_t k_span_headroom = std::size_t{128} << 20;
-            const std::size_t free_above =
-                *avail > k_span_headroom ? (*avail - k_span_headroom) : 0u;
             if (weights_->spill_moe != nullptr && spill_guard.is_staged()) {
-                avail_span_bytes = std::min(spill_guard.span_plan().state_bytes, free_above);
+                avail_span_bytes = std::min(spill_guard.span_plan().state_bytes, *avail);
             } else {
-                avail_span_bytes = free_above / 2u;
+                avail_span_bytes = *avail / 2u;
             }
         }
         const PrefillSpanPlan span_plan = plan_prefill_span(

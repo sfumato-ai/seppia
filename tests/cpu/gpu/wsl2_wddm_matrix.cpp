@@ -1,6 +1,6 @@
 #include "engine/options.h"
 #include "engine/plan.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"
 #include "seppia/vram.h"

@@ -1,4 +1,4 @@
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/check.h"
 #include "kernels/head/head_device.cuh"
 

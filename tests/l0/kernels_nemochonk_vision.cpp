@@ -1,5 +1,5 @@
 #include "core/convert.h"
-#include "core/memory.h"
+#include "cuda/buffer.h"
 #include "gguf_writer.h"
 #include "l0_harness.h"
 #include "models/nemochonk/arch.h"

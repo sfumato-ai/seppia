@@ -1,8 +1,8 @@
 #pragma once
 
-#include "core/capacity.h"
-#include "core/cuda_check.h"
-#include "core/graph.h"
+#include "cuda/probe.h"
+#include "cuda/check.h"
+#include "cuda/graph.h"
 #include "models/common/graph_host.h"
 
 #include <cuda_runtime.h>

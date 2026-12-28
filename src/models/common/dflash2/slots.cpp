@@ -2,10 +2,10 @@
 #include "models/common/spec/round.h"
 #include "models/common/spec/policy.h"
 
-#include "core/admission.h"
-#include "core/capacity.h"
+#include "mem/admission.h"
+#include "cuda/probe.h"
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/perf.h"
 #include "nn/ctx.h"
 

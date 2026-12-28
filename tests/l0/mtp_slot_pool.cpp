@@ -1,7 +1,7 @@
-#include "core/arena.h"
+#include "cuda/arena.h"
 #include "core/check.h"
-#include "core/cuda_check.h"
-#include "core/stream.h"
+#include "cuda/check.h"
+#include "cuda/stream.h"
 #include "models/common/hybrid.h"
 #include "models/common/spec/mtp_pool.h"
 

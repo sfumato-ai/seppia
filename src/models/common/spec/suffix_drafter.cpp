@@ -1,12 +1,12 @@
 #include "models/common/spec/suffix_drafter.h"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
-#include "core/memory.h"
+#include "cuda/buffer.h"
 #include "core/perf.h"
-#include "core/pinned_ring.h"
-#include "core/stream.h"
+#include "cuda/pinned_ring.h"
+#include "cuda/stream.h"
 #include "models/common/batch.h"
 #include "models/common/spec/suffix.h"
 

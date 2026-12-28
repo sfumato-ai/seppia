@@ -1,7 +1,7 @@
 #include "l0_harness.h"
 
 #include "core/convert.h"
-#include "core/memory.h"
+#include "cuda/buffer.h"
 #include "core/os.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"

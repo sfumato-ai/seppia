@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/pinned_ring.h"
+#include "cuda/pinned_ring.h"
 #include "seppia/engine.h"
 
 #include <cuda_runtime.h>

@@ -1,9 +1,9 @@
 #pragma once
 
-#include "core/arena.h"
-#include "core/heap.h"
-#include "core/memory.h"
-#include "core/stream.h"
+#include "cuda/arena.h"
+#include "cuda/heap.h"
+#include "cuda/buffer.h"
+#include "cuda/stream.h"
 #include "models/common/spec/mtp.h"
 #include "models/common/spec/mtp_ops.h"
 #include "models/common/spec/mtp_pool.h"

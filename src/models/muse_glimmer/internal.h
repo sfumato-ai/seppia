@@ -1,10 +1,10 @@
 #pragma once
 
-#include "core/arena.h"
-#include "core/heap.h"
-#include "core/memory.h"
+#include "cuda/arena.h"
+#include "cuda/heap.h"
+#include "cuda/buffer.h"
 #include "core/perf.h"
-#include "core/stream.h"
+#include "cuda/stream.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
@@ -199,6 +199,7 @@ class Model final : public models::Model {
     bool sleep_to_ram(std::size_t ram_floor_bytes) override;
     bool wake_from_ram() override;
     void clear_caches() override;
+    void invalidate_graphs() override { invalidate_step_graphs(); }
     KvMemoryStats kv_memory_stats() const noexcept override;
 
     void flush_pending_swa_if_needed(Stream s);

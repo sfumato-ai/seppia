@@ -19,7 +19,7 @@ import gate_contract as gc  # noqa: E402
 
 ROOT = gc.ROOT
 HARNESS = "tests/formal/memory_cost.cpp"
-EXPECTED_CLAIMS = 23
+EXPECTED_CLAIMS = 34
 
 
 def verify(command: list[str], properties: list[str]) -> int:

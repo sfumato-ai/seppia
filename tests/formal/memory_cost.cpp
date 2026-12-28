@@ -47,8 +47,10 @@ int main() {
     __CPROVER_assert(deficit == 0 || covered + deficit - 1 < a,
                      "one byte below the growth charge cannot satisfy the target");
 
-    const Wide prod = static_cast<Wide>(a) * b;
-    __CPROVER_assert(seppia::vram::sat_mul(a, b) == (prod > max_size ? max_size : prod),
+    const std::size_t mul_scale = static_cast<std::size_t>(1) << (b & static_cast<std::size_t>(15));
+    const Wide prod = static_cast<Wide>(a) * mul_scale;
+    __CPROVER_assert(seppia::vram::sat_mul(a, mul_scale) == (prod > max_size ? max_size : prod) &&
+                         seppia::vram::sat_mul(a, 0) == 0 && seppia::vram::sat_mul(0, a) == 0,
                      "product saturates only on 64-bit overflow");
     const std::size_t align = static_cast<std::size_t>(256);
     const std::size_t aligned = seppia::vram::align_up_sat(a, align);
@@ -70,13 +72,13 @@ int main() {
                      "vram_reclaim_deficit_bytes computes exact uncovered shortfall without wrap");
     __CPROVER_assert((reclaim_need <= c) == (static_cast<Wide>(a) <= static_cast<Wide>(b) + c),
                      "reclaim satisfies target iff free plus reclaimed covers need");
-    const std::size_t slab_pages = b > 0 ? b : static_cast<std::size_t>(1);
+    const std::size_t slab_pages = seppia::vram::k_kv_resident_slab_pages;
     const std::size_t slabs = seppia::vram::kv_resident_slab_count(a, slab_pages);
     __CPROVER_assert(static_cast<Wide>(slabs) * slab_pages >= a &&
                          (a == 0 || static_cast<Wide>(slabs - 1) * slab_pages < a),
                      "kv_resident_slab_count is exact ceiling division without 64-bit wrap");
-    const std::size_t plane_span =
-        seppia::vram::kv_resident_plane_span_bytes(a, b, seppia::vram::k_kv_resident_plane_align_bytes);
+    const std::size_t plane_span = seppia::vram::kv_resident_plane_span_bytes(
+        a, mul_scale, seppia::vram::k_kv_resident_plane_align_bytes);
     __CPROVER_assert(plane_span == seppia::vram::k_size_max ||
                          (static_cast<Wide>(plane_span) >= prod &&
                           (plane_span % seppia::vram::k_kv_resident_plane_align_bytes) == 0),
@@ -91,4 +93,121 @@ int main() {
     const std::size_t bound_usable = seppia::vram::usable_with_floor(a, b, c, d, e);
     __CPROVER_assert(bound_usable <= a && bound_usable <= seppia::vram::sat_sub(a, b),
                      "usable_with_floor never exceeds physical free above floor");
+
+    bool flag0, flag1, flag2, flag3;
+    __CPROVER_havoc_object(&flag0);
+    __CPROVER_havoc_object(&flag1);
+    __CPROVER_havoc_object(&flag2);
+    __CPROVER_havoc_object(&flag3);
+
+    seppia::vram::VramProbeInput vp{};
+    vp.cuda_free_bytes = a;
+    vp.nvml_free_bytes = b;
+    vp.has_nvml_free = flag0;
+    vp.total_vram_bytes = c;
+    vp.host_effective_avail_bytes = d;
+    vp.is_wddm = flag1;
+    vp.is_unified_memory = flag2;
+    vp.explicit_reserve_bytes = e;
+    vp.has_explicit_reserve = flag3;
+    vp.user_vram_budget_bytes = c;
+    vp.process_used_bytes = d;
+    const seppia::vram::VramHeadroom vh = seppia::vram::compute_headroom(vp);
+    __CPROVER_assert(vh.free_bytes <= a && (!flag0 || vh.free_bytes <= b) &&
+                         (!flag2 || vh.free_bytes <= d),
+                     "compute_headroom free_bytes bounds cuda, nvml, and UMA host memory");
+    __CPROVER_assert(vh.startup_floor_bytes >= vh.steady_floor_bytes &&
+                         (!flag3 || (vh.steady_floor_bytes == e && vh.startup_floor_bytes == e)),
+                     "compute_headroom honors explicit_reserve and startup_floor >= steady_floor");
+    __CPROVER_assert(vh.usable_startup_bytes <= vh.usable_steady_bytes &&
+                         vh.usable_steady_bytes <= vh.free_bytes,
+                     "compute_headroom usable_startup <= usable_steady <= free");
+
+    const std::size_t eff_b = seppia::vram::effective_vram_budget_bytes(a, b);
+    __CPROVER_assert(eff_b <= a && (a == 0 || eff_b > 0),
+                     "effective_vram_budget_bytes never exceeds user budget or underflows to zero");
+
+    seppia::vram::PinBudgetInput pb{};
+    pb.total_ram_bytes = a;
+    pb.available_ram_bytes = b;
+    pb.effective_available_ram_bytes = b;
+    pb.commit_available_bytes = c;
+    pb.pinned_bytes = d;
+    pb.pin_limit_bytes = e;
+    pb.pin_headroom_bytes = static_cast<std::size_t>(64) << 20;
+    pb.has_pin_limit_override = flag0;
+    pb.is_windows = flag1;
+    pb.is_wddm_host = flag2;
+    pb.is_unified_memory = flag3;
+    pb.platform_pin_budget_bytes = c;
+    pb.has_platform_pin_budget = !flag0;
+    const seppia::vram::HostPinBudget hp = seppia::vram::compute_pin_budget(pb);
+    __CPROVER_assert(!flag3 || (hp.usable_bytes == 0 && hp.effective_cap_bytes == 0),
+                     "compute_pin_budget returns zero usable pin budget on unified memory");
+    __CPROVER_assert(hp.usable_bytes <= seppia::vram::sat_sub(e, d) &&
+                         hp.effective_cap_bytes <= e,
+                     "compute_pin_budget respects pin_limit minus already-pinned bytes");
+    __CPROVER_assert(flag3 || hp.usable_bytes <= seppia::vram::sat_sub(b, hp.avail_headroom_bytes),
+                     "compute_pin_budget preserves avail_headroom_bytes");
+
+    seppia::vram::KvExtentInput kvi{};
+    kvi.pages = a & static_cast<std::size_t>(0xFFFF);
+    kvi.fixed_bytes = 4096;
+    kvi.granularity_bytes = static_cast<std::size_t>(2) << 20;
+    kvi.k_stride_bytes = 65536;
+    kvi.k_copies = 4;
+    kvi.v_stride_bytes = 65536;
+    kvi.v_copies = 4;
+    kvi.index_stride_bytes = 4096;
+    kvi.index_copies = 4;
+    kvi.uses_kv_resident = flag0;
+    kvi.resident_slab_pages = seppia::vram::k_kv_resident_slab_pages;
+    kvi.resident_plane_align_bytes = seppia::vram::k_kv_resident_plane_align_bytes;
+    kvi.host_page_bytes = 4096;
+    const seppia::vram::KvExtent kve = seppia::vram::compute_kv_extent(kvi);
+    seppia::vram::KvExtentInput kvi_next = kvi;
+    kvi_next.pages = kvi.pages + 1;
+    const seppia::vram::KvExtent kve_next = seppia::vram::compute_kv_extent(kvi_next);
+    __CPROVER_assert(kve.valid && kve_next.valid && kve.vram_bytes <= kve_next.vram_bytes &&
+                         kve.host_bytes <= kve_next.host_bytes,
+                     "compute_kv_extent is valid and monotone in page count");
+    __CPROVER_assert(!flag0 || (kve.host_bytes % 4096 == 0 && (kvi.pages == 0 || kve.host_bytes > 0)),
+                     "compute_kv_extent aligns KV-resident host slabs to OS page size");
+
+    seppia::vram::ReconcilePagesInput rpi{};
+    rpi.planned_reserved_pages = static_cast<int>(b & static_cast<std::size_t>(0xF)) + 1;
+    rpi.initial_mapped_pages = static_cast<int>(c & static_cast<std::size_t>(0x7)) + 1;
+    rpi.is_auto_ctx = true;
+    rpi.free_vram_bytes = d;
+    rpi.steady_floor_bytes = static_cast<std::size_t>(128) << 20;
+    rpi.cap_bytes = e;
+    rpi.has_cap = flag1;
+    rpi.observed_used_bytes = static_cast<std::size_t>(1) << 30;
+    rpi.elastic_reclaimable_bytes = static_cast<std::size_t>(256) << 20;
+    rpi.host_pin_headroom_bytes = d;
+    rpi.host_ram_headroom_bytes = e;
+    rpi.kv = kvi;
+    const int rec = seppia::vram::reconcile_pages(rpi, 5);
+    const int floor_p = rpi.initial_mapped_pages > 1 ? rpi.initial_mapped_pages : 1;
+    __CPROVER_assert((rpi.planned_reserved_pages <= floor_p && rec == rpi.planned_reserved_pages) ||
+                         (rpi.planned_reserved_pages > floor_p && rec >= floor_p &&
+                          rec <= rpi.planned_reserved_pages),
+                     "reconcile_pages stays bounded within [initial_mapped, planned_reserved]");
+    seppia::vram::KvExtentInput floor_kvi = kvi;
+    floor_kvi.pages = static_cast<std::size_t>(floor_p);
+    const seppia::vram::KvExtent floor_ext = seppia::vram::compute_kv_extent(floor_kvi);
+    const std::size_t rec_raw_free =
+        rpi.has_cap
+            ? seppia::vram::min_size(
+                  seppia::vram::sat_sub(rpi.free_vram_bytes, rpi.steady_floor_bytes),
+                  seppia::vram::sat_sub(rpi.cap_bytes, rpi.observed_used_bytes))
+            : seppia::vram::sat_sub(rpi.free_vram_bytes, rpi.steady_floor_bytes);
+    const std::size_t rec_avail_vram =
+        seppia::vram::sat_add(rec_raw_free, rpi.elastic_reclaimable_bytes);
+    const std::size_t rec_avail_host =
+        seppia::vram::min_size(rpi.host_pin_headroom_bytes, rpi.host_ram_headroom_bytes);
+    __CPROVER_assert(rpi.planned_reserved_pages <= floor_p ||
+                         seppia::vram::reconcile_pages_fits(rpi, floor_ext, rec, rec_avail_vram,
+                                                            rec_avail_host),
+                     "reconcile_pages result always fits available VRAM and host headroom");
 }

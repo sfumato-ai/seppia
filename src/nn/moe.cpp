@@ -1,6 +1,6 @@
 #include "nn/moe.h"
 
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/dense/dense.h"

@@ -1,4 +1,4 @@
-#include "core/os/nvml.h"
+#include "cuda/nvml.h"
 #include "core/perf.h"
 #include "test_support.h"
 
@@ -12,7 +12,7 @@
 namespace {
 
 using namespace seppia;
-using namespace seppia::os;
+using namespace seppia::cuda;
 
 struct MockNvmlState {
     std::atomic<int> init_calls{0};

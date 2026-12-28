@@ -1,15 +1,15 @@
 #include "l0_harness.h"
 
-#include "core/arena.h"
-#include "core/capacity.h"
-#include "core/cuda_check.h"
-#include "core/dma_batch.h"
-#include "core/heap.h"
-#include "core/memory.h"
+#include "cuda/arena.h"
+#include "cuda/probe.h"
+#include "cuda/check.h"
+#include "cuda/dma.h"
+#include "cuda/heap.h"
+#include "cuda/buffer.h"
 #include "core/perf.h"
-#include "core/stream.h"
+#include "cuda/stream.h"
 #include "kernels/blas/blas.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "seppia/vram.h"
 
 #include <cuda_runtime.h>
@@ -522,6 +522,162 @@ void test_pack_plan_coalesced_and_segment_cursor() {
     vram.check_clean("core_dma_batch_pack_plan");
 }
 
+void test_dma_batch_shared_src_broadcast() {
+    GpuContext ctx;
+    VramScope vram;
+    {
+        constexpr std::size_t k_bytes = 4096;
+        std::vector<uint8_t> h_src0(k_bytes);
+        std::vector<uint8_t> h_src1(k_bytes);
+        for (std::size_t i = 0; i < k_bytes; ++i) {
+            h_src0[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+            h_src1[i] = static_cast<uint8_t>((i * 73u + 5u) & 0xFFu);
+        }
+        cuda::DeviceBuffer d_src0(k_bytes);
+        cuda::DeviceBuffer d_src1(k_bytes);
+        cuda::DeviceBuffer d_dst_a(k_bytes);
+        cuda::DeviceBuffer d_dst_b(k_bytes);
+        cuda::DeviceBuffer d_dst_c(k_bytes);
+        d_src0.copy_from_host_async(h_src0.data(), k_bytes, ctx.stream.get());
+        d_src1.copy_from_host_async(h_src1.data(), k_bytes, ctx.stream.get());
+        d_dst_a.zero_async(ctx.stream.get());
+        d_dst_b.zero_async(ctx.stream.get());
+        d_dst_c.zero_async(ctx.stream.get());
+
+        cuda::DmaBatch batch;
+        const std::array<cuda::DmaCopy, 3> ops{{
+            {d_dst_a.data(), d_src0.data(), k_bytes},
+            {d_dst_b.data(), d_src0.data(), k_bytes},
+            {d_dst_c.data(), d_src1.data(), k_bytes},
+        }};
+        batch.copy_async(ops, ctx.stream.get());
+        ctx.sync();
+
+        std::vector<uint8_t> got_a(k_bytes, 0);
+        std::vector<uint8_t> got_b(k_bytes, 0);
+        std::vector<uint8_t> got_c(k_bytes, 0);
+        CUDA_CHECK(cudaMemcpy(got_a.data(), d_dst_a.data(), k_bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_b.data(), d_dst_b.data(), k_bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_c.data(), d_dst_c.data(), k_bytes, cudaMemcpyDeviceToHost));
+        SEPPIA_TEST_CHECK(std::memcmp(got_a.data(), h_src0.data(), k_bytes) == 0);
+        SEPPIA_TEST_CHECK(std::memcmp(got_b.data(), h_src0.data(), k_bytes) == 0);
+        SEPPIA_TEST_CHECK(std::memcmp(got_c.data(), h_src1.data(), k_bytes) == 0);
+    }
+    vram.check_clean("core_dma_batch_shared_src_broadcast");
+}
+
+void test_blas_gemm_m_invariance() {
+    GpuContext ctx;
+    VramScope vram;
+    {
+        int major = 0;
+        int minor = 0;
+        CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0));
+        CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0));
+        const int cc = major * 10 + minor;
+
+        struct Shape {
+            int n;
+            int k;
+        };
+        const std::array<Shape, 4> shapes{{
+            {1536, 256},
+            {1024, 256},
+            {256, 512},
+            {256, 256},
+        }};
+        const std::array<int, 8> ms{{16, 48, 64, 128, 240, 256, 512, 544}};
+        constexpr int k_max_m = 544;
+        cuda::DeviceBuffer ws(kernels::blas::k_default_workspace_bytes);
+
+        for (const Shape& s : shapes) {
+            std::vector<uint16_t> h_x_bf16(static_cast<std::size_t>(k_max_m) * s.k);
+            std::vector<uint16_t> h_w_bf16(static_cast<std::size_t>(s.n) * s.k);
+            for (std::size_t i = 0; i < h_x_bf16.size(); ++i) {
+                const uint16_t sign = static_cast<uint16_t>(((i * 13u) & 1u) << 15u);
+                const uint16_t exp = static_cast<uint16_t>((124u + (i % 4u)) << 7u);
+                const uint16_t mant = static_cast<uint16_t>((i * 29u) & 0x7Fu);
+                h_x_bf16[i] = static_cast<uint16_t>(sign | exp | mant);
+            }
+            for (std::size_t i = 0; i < h_w_bf16.size(); ++i) {
+                const uint16_t sign = static_cast<uint16_t>(((i * 17u) & 1u) << 15u);
+                const uint16_t exp = static_cast<uint16_t>((124u + (i % 4u)) << 7u);
+                const uint16_t mant = static_cast<uint16_t>((i * 43u) & 0x7Fu);
+                h_w_bf16[i] = static_cast<uint16_t>(sign | exp | mant);
+            }
+
+            cuda::DeviceBuffer d_x(h_x_bf16.size() * sizeof(uint16_t));
+            cuda::DeviceBuffer d_w(h_w_bf16.size() * sizeof(uint16_t));
+            cuda::DeviceBuffer d_y_ref(static_cast<std::size_t>(k_max_m) * s.n * sizeof(uint16_t));
+            cuda::DeviceBuffer d_y_cur(static_cast<std::size_t>(k_max_m) * s.n * sizeof(uint16_t));
+            d_x.copy_from_host_async(h_x_bf16.data(), d_x.bytes(), ctx.stream.get());
+            d_w.copy_from_host_async(h_w_bf16.data(), d_w.bytes(), ctx.stream.get());
+
+            kernels::blas::bf16_gemm(d_x.data(), s.k, d_w.data(), s.k, d_y_ref.data(), s.n, false,
+                                     k_max_m, s.n, s.k, ws.data(), ws.bytes(), ctx.stream.get());
+            ctx.sync();
+            std::vector<uint16_t> h_ref(static_cast<std::size_t>(k_max_m) * s.n);
+            CUDA_CHECK(cudaMemcpy(h_ref.data(), d_y_ref.data(), d_y_ref.bytes(),
+                                  cudaMemcpyDeviceToHost));
+
+            for (int m : ms) {
+                d_y_cur.zero_async(ctx.stream.get());
+                kernels::blas::bf16_gemm(d_x.data(), s.k, d_w.data(), s.k, d_y_cur.data(), s.n,
+                                         false, m, s.n, s.k, ws.data(), ws.bytes(),
+                                         ctx.stream.get());
+                ctx.sync();
+                const std::size_t cmp_bytes =
+                    static_cast<std::size_t>(m) * static_cast<std::size_t>(s.n) * sizeof(uint16_t);
+                std::vector<uint16_t> h_cur(static_cast<std::size_t>(m) * s.n);
+                CUDA_CHECK(cudaMemcpy(h_cur.data(), d_y_cur.data(), cmp_bytes,
+                                      cudaMemcpyDeviceToHost));
+                SEPPIA_TEST_CHECK(std::memcmp(h_cur.data(), h_ref.data(), cmp_bytes) == 0);
+            }
+
+            if (cc >= 89) {
+                std::vector<uint8_t> h_x_fp8(static_cast<std::size_t>(k_max_m) * s.k);
+                std::vector<uint8_t> h_w_fp8(static_cast<std::size_t>(s.n) * s.k);
+                for (std::size_t i = 0; i < h_x_fp8.size(); ++i) {
+                    const uint8_t sign = static_cast<uint8_t>(((i * 19u) & 1u) << 7u);
+                    const uint8_t mag = static_cast<uint8_t>(0x28u + (i % 24u));
+                    h_x_fp8[i] = static_cast<uint8_t>(sign | mag);
+                }
+                for (std::size_t i = 0; i < h_w_fp8.size(); ++i) {
+                    const uint8_t sign = static_cast<uint8_t>(((i * 23u) & 1u) << 7u);
+                    const uint8_t mag = static_cast<uint8_t>(0x28u + (i % 24u));
+                    h_w_fp8[i] = static_cast<uint8_t>(sign | mag);
+                }
+                cuda::DeviceBuffer d_xf(h_x_fp8.size());
+                cuda::DeviceBuffer d_wf(h_w_fp8.size());
+                d_xf.copy_from_host_async(h_x_fp8.data(), d_xf.bytes(), ctx.stream.get());
+                d_wf.copy_from_host_async(h_w_fp8.data(), d_wf.bytes(), ctx.stream.get());
+
+                SEPPIA_TEST_CHECK(kernels::blas::fp8_gemm(
+                    d_xf.data(), s.k, d_wf.data(), s.k, d_y_ref.data(), s.n, false, k_max_m, s.n,
+                    s.k, true, ws.data(), ws.bytes(), ctx.stream.get()));
+                ctx.sync();
+                CUDA_CHECK(cudaMemcpy(h_ref.data(), d_y_ref.data(), d_y_ref.bytes(),
+                                      cudaMemcpyDeviceToHost));
+
+                for (int m : ms) {
+                    d_y_cur.zero_async(ctx.stream.get());
+                    SEPPIA_TEST_CHECK(kernels::blas::fp8_gemm(
+                        d_xf.data(), s.k, d_wf.data(), s.k, d_y_cur.data(), s.n, false, m, s.n,
+                        s.k, true, ws.data(), ws.bytes(), ctx.stream.get()));
+                    ctx.sync();
+                    const std::size_t cmp_bytes = static_cast<std::size_t>(m) *
+                                                  static_cast<std::size_t>(s.n) * sizeof(uint16_t);
+                    std::vector<uint16_t> h_cur(static_cast<std::size_t>(m) * s.n);
+                    CUDA_CHECK(cudaMemcpy(h_cur.data(), d_y_cur.data(), cmp_bytes,
+                                          cudaMemcpyDeviceToHost));
+                    SEPPIA_TEST_CHECK(std::memcmp(h_cur.data(), h_ref.data(), cmp_bytes) == 0);
+                }
+            }
+        }
+    }
+    vram.check_clean("core_dma_batch_blas_m_invariance");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -535,5 +691,7 @@ int main(int argc, char** argv) {
         test_prewarm_and_snapshot_concurrent(fast);
         test_dma_batch_and_pinned_freshness();
         test_pack_plan_coalesced_and_segment_cursor();
+        test_dma_batch_shared_src_broadcast();
+        test_blas_gemm_m_invariance();
     });
 }

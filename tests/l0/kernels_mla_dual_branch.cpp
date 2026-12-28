@@ -1,6 +1,6 @@
 #include "l0_harness.h"
 
-#include "core/graph.h"
+#include "cuda/graph.h"
 #include "kernels/attn/mla.h"
 #include "kernels/attn/sparse_indexer.h"
 #include "kernels/dense/dense.h"

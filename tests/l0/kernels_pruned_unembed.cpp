@@ -1,7 +1,7 @@
 #include "l0_q8.h"
 #include "l0_harness.h"
 
-#include "core/graph.h"
+#include "cuda/graph.h"
 #include "core/safetensors.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"

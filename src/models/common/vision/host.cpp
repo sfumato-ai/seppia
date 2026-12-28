@@ -1,6 +1,6 @@
 #include "models/common/vision.h"
 
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/check.h"
 #include "core/convert.h"
 #include "core/math.h"

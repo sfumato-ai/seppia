@@ -1,7 +1,7 @@
 #include "kernels/head/topk_lm_head.h"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"

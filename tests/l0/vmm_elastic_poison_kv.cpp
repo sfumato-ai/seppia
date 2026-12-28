@@ -1,10 +1,10 @@
-#include "core/capacity.h"
-#include "core/heap.h"
-#include "core/memory.h"
+#include "cuda/probe.h"
+#include "cuda/heap.h"
+#include "cuda/buffer.h"
 #include "core/os.h"
-#include "core/vmm.h"
+#include "cuda/vmm.h"
 #include "l0_harness.h"
-#include "models/common/elastic_vmm.h"
+#include "models/common/elastic.h"
 #include "test_support.h"
 
 #include <cuda_runtime.h>

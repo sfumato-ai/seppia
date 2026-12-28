@@ -1,7 +1,7 @@
 #include "core/os.h"
 #include "models/inkling2/vision.h"
 
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/checkpoint.h"

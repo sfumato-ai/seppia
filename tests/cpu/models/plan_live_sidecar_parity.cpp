@@ -14,7 +14,7 @@
 #include "models/qwen35/probe.h"
 #include "models/qwen4/probe.h"
 #include "plan_fixtures.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "test_support.h"
 
 #include <nlohmann/json.hpp>

@@ -2,10 +2,10 @@
 #include "models/common/spec/suffix_drafter.h"
 #include "models/inkling2/dspark.h"
 
-#include "core/admission.h"
+#include "mem/admission.h"
 #include "core/check.h"
-#include "core/cuda_check.h"
-#include "core/graph.h"
+#include "cuda/check.h"
+#include "cuda/graph.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/blas/blas.h"

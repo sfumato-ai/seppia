@@ -1,7 +1,7 @@
 #pragma once
 
-#include "core/memory.h"
-#include "core/stream.h"
+#include "cuda/buffer.h"
+#include "cuda/stream.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/engram_host.h"
 #include "seppia/gpu_facts.h"

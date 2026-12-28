@@ -1,10 +1,10 @@
 #pragma once
 
-#include "core/arena.h"
-#include "core/cuda_check.h"
-#include "core/memory.h"
+#include "cuda/arena.h"
+#include "cuda/check.h"
+#include "cuda/buffer.h"
 #include "core/perf.h"
-#include "core/stream.h"
+#include "cuda/stream.h"
 #include "kernels/common/slot_input.h"
 #include "models/common/graph.h"
 #include "models/common/spec/window.h"

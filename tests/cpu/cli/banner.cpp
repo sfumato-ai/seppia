@@ -9,7 +9,7 @@
 #include "seppia/draft.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "seppia/vram.h"
 #include "test_support.h"
 

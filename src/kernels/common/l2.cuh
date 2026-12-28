@@ -1,21 +1,12 @@
 #pragma once
 
+#include "cuda/l2_window.h"
 #include "kernels/common/sync.cuh"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 #include <type_traits>
-
-// Requires CUDA 13.4+ ptxas (13.1 left cache_hint operands uninitialized on some fills).
-#ifndef SEPPIA_L2_HINTS
-#if defined(__CUDACC_VER_MAJOR__) && \
-    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
-#define SEPPIA_L2_HINTS 1
-#else
-#define SEPPIA_L2_HINTS 0
-#endif
-#endif
 
 namespace seppia::kernels::l2 {
 

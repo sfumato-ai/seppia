@@ -1,10 +1,10 @@
 #pragma once
 
-#include "core/graph.h"
-#include "core/heap.h"
+#include "cuda/graph.h"
+#include "cuda/heap.h"
 #include "core/math.h"
-#include "core/memory.h"
-#include "core/stream.h"
+#include "cuda/buffer.h"
+#include "cuda/stream.h"
 #include "models/inkling2/kernels/draft/draft.h"
 #include "models/inkling2/arch.h"
 #include "seppia/draft.h"

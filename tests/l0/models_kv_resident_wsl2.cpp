@@ -1,10 +1,10 @@
-#include "core/admission.h"
-#include "core/capacity.h"
-#include "core/cuda_check.h"
-#include "core/memory.h"
+#include "mem/admission.h"
+#include "cuda/probe.h"
+#include "cuda/check.h"
+#include "cuda/buffer.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "core/stream.h"
+#include "cuda/stream.h"
 #include "gpu_support.h"
 #include "models/common/kv_resident.h"
 #include "test_support.h"
@@ -101,7 +101,7 @@ void test_case1_wsl2_pinned_slab_happy_path() {
         SEPPIA_TEST_CHECK(std::memcmp(dst.data(), src.data(), total_bytes) == 0);
 
         std::vector<models::detail::KvSlabStorage> direct_slabs;
-        const model::KvResidentSlab slab =
+        const model::KvSlab slab =
             models::detail::alloc_wsl_kv_slab(std::size_t{2} << 20, 0, direct_slabs);
         SEPPIA_TEST_EQ(direct_slabs.size(), std::size_t{1});
         SEPPIA_TEST_CHECK(std::holds_alternative<cuda::PinnedHost>(direct_slabs[0]));
@@ -146,7 +146,7 @@ void test_case3_fallback_seam_and_no_double_charge() {
     {
         perf::state().reset();
         std::vector<models::detail::KvSlabStorage> slabs;
-        const model::KvResidentSlab slab = models::detail::alloc_wsl_kv_slab(
+        const model::KvSlab slab = models::detail::alloc_wsl_kv_slab(
             k_slab_bytes, 0, slabs,
             [](std::size_t, std::size_t, std::string* err) -> std::optional<cuda::PinnedHost> {
                 if (err) *err = "simulated PinUnavailable";
@@ -163,7 +163,7 @@ void test_case3_fallback_seam_and_no_double_charge() {
     {
         perf::state().reset();
         std::vector<models::detail::KvSlabStorage> slabs;
-        const model::KvResidentSlab slab = models::detail::alloc_wsl_kv_slab(
+        const model::KvSlab slab = models::detail::alloc_wsl_kv_slab(
             k_slab_bytes, 0, slabs,
             [](std::size_t bytes, std::size_t headroom,
                std::string* err) -> std::optional<cuda::PinnedHost> {
@@ -234,6 +234,51 @@ void test_case4_max_headroom_no_wraparound_or_overflow() {
     vram.check_clean("case4_max_headroom_no_wraparound_or_overflow");
 }
 
+void test_case5_fault_injection_chunk3_rollback() {
+    test::VramScope vram;
+    const std::size_t pinned_before = cuda::PinnedHost::total_pinned_bytes();
+    const std::array<model::KvResidentPlaneSpec, 2> planes{{
+        {1024, 1024, 64},
+        {1024, 512, 0},
+    }};
+    model::KvResidentConfig cfg = make_test_config(planes);
+    cfg.max_pages = 2048;
+    cfg.initial_pages = model::k_kv_resident_slab_pages;
+
+    {
+        cuda::OwnedStream stream = cuda::OwnedStream::create();
+        model::KvResident res;
+        res.init(cfg, stream.get());
+        SEPPIA_TEST_EQ(res.slab_count(), 1);
+        const std::size_t pinned_after_slab0 = cuda::PinnedHost::total_pinned_bytes();
+        SEPPIA_TEST_CHECK(pinned_after_slab0 > pinned_before);
+
+        const std::array<int32_t, 1> pid17{17};
+        const std::size_t pbytes = res.host_pages_bytes(pid17);
+        std::vector<std::byte> sentinel(pbytes, std::byte{0x5A});
+        res.unpack_host_pages(pid17, 0, pbytes, sentinel.data(), stream.get());
+
+        res.set_fail_slab_index_for_test(2);
+        SEPPIA_TEST_THROWS(res.ensure_pages(2048, stream.get()), std::runtime_error);
+        SEPPIA_TEST_EQ(res.slab_count(), 1);
+        SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), pinned_after_slab0);
+
+        std::vector<std::byte> readback(pbytes, std::byte{0});
+        res.pack_host_pages(pid17, 0, pbytes, readback.data());
+        SEPPIA_TEST_CHECK(readback == sentinel);
+
+        res.set_fail_slab_index_for_test(-1);
+        res.ensure_pages(1536, stream.get());
+        SEPPIA_TEST_EQ(res.slab_count(), 3);
+
+        res.release();
+    }
+
+    SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), pinned_before);
+    cuda::memory_ledger().verify();
+    vram.check_clean("case5_fault_injection_chunk3_rollback");
+}
+
 }  // namespace
 
 int main() {
@@ -245,5 +290,6 @@ int main() {
         test_case2_k_pin_quota_exhaustion_throws_without_false_fallback();
         test_case3_fallback_seam_and_no_double_charge();
         test_case4_max_headroom_no_wraparound_or_overflow();
+        test_case5_fault_injection_chunk3_rollback();
     });
 }

@@ -47,7 +47,7 @@ _PERF_NOTE_CALL_RE = re.compile(
 # Exact internal forwarding helpers that accept a const char* tag forwarded from literal call sites.
 _PERF_NOTE_FORWARDERS: frozenset[tuple[str, str]] = frozenset(
     {
-        ("src/core/memory.cpp", "perf_key"),
+        ("src/cuda/buffer.cpp", "perf_key"),
         ("src/models/common/graph_host.h", "fallback_note_tag"),
         ("src/models/common/step_graph.h", "cfg.fallback_note_tag"),
         ("src/models/common/host_table.cpp", "clamp_note_key"),
@@ -769,10 +769,10 @@ def check_m8_static(repo_root: Path) -> list[str]:
         if not info:
             errors.append(f"M8: test '{pure_host_test}' not registered via seppia_add_test")
         else:
-            has_core_host = any("seppia_core_host" in toks for toks in info["tokens"])
+            has_core_host = any("seppia_core" in toks for toks in info["tokens"])
             if not has_core_host or "cpu" not in info["labels"]:
                 errors.append(
-                    f"M8: test '{pure_host_test}' must have pure-host seppia_core_host -L cpu registration"
+                    f"M8: test '{pure_host_test}' must have pure-host seppia_core -L cpu registration"
                 )
     for l0_relabel in ("core_cuda_memory", "tier_auto_pin_note"):
         info = tests.get(l0_relabel)

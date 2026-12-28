@@ -1,10 +1,10 @@
 #include "nn/embedding.h"
 
-#include "core/memory.h"
+#include "cuda/buffer.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "core/pinned_ring.h"
-#include "core/stream.h"
+#include "cuda/pinned_ring.h"
+#include "cuda/stream.h"
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
 #include "nn/nn_internal.h"

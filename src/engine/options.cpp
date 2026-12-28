@@ -1294,7 +1294,7 @@ gpu::MemoryPlan place_dflash2(const PlanHardware& hw, gpu::ModelFootprint& fp,
         auto choices = hw.measure_drafter(input);
         if (choices.empty()) continue;
         fp.drafter.choices = std::move(choices);
-        auto plan = gpu::plan_memory(hw.devices, hw.host, fp, req);
+        auto plan = mem::plan(hw.devices, hw.host, fp, req);
         if (limit.mode == gpu::CtxMode::auto_fit && config.has_full_attention_layer() &&
             (!plan.is_feasible || plan.fitted_ctx_tokens < cap)) {
             auto trial = req;
@@ -1305,7 +1305,7 @@ gpu::MemoryPlan place_dflash2(const PlanHardware& hw, gpu::ModelFootprint& fp,
                 for (auto& choice : fp.drafter.choices) {
                     choice = dflash2::resize_placement(config, choice, tokens);
                 }
-                auto resized = gpu::plan_memory(hw.devices, hw.host, fp, trial);
+                auto resized = mem::plan(hw.devices, hw.host, fp, trial);
                 if (resized.is_feasible && resized.fitted_ctx_tokens == tokens) {
                     resized_best = std::move(resized);
                     return true;
@@ -1394,7 +1394,12 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     probe.supports_nvfp4_gemm = primary.supports_nvfp4_gemm;
     probe.host = hardware.host;
     if (resolved.options.vram_budget_bytes > 0) {
-        probe.vram_budget_bytes = resolved.options.vram_budget_bytes;
+        const std::size_t cap_safety =
+            resolved.options.vram_reserve_bytes
+                ? vram::min_size(*resolved.options.vram_reserve_bytes, vram::k_min_safety_bytes)
+                : vram::k_min_safety_bytes;
+        probe.vram_budget_bytes = vram::effective_vram_budget_bytes(
+            resolved.options.vram_budget_bytes, primary.process_used_bytes, cap_safety);
     }
     const auto vision = models::resolve_vision(out.detected.family, probe);
     if (!vision.path) {
@@ -1509,6 +1514,7 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     }
     auto request = [&](bool with_drafter) {
         auto req = build_plan_request(resolved, with_drafter);
+        req.vram_budget_bytes = gpu::effective_vram_budget(primary, req);
         req.kv_grow = req.kv_grow && hardware.vmm_supported;
         req.pressures = hardware.pressures;
         req.preferred_prefill_tokens = resolved.profile.prefill_chunk_tokens;
@@ -1558,11 +1564,11 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
         }
     }
     if (!dflash || !hardware.measure_drafter) {
-        plan = gpu::plan_memory(hardware.devices, hardware.host, out.footprint, req);
+        plan = mem::plan(hardware.devices, hardware.host, out.footprint, req);
     }
     if (!plan.is_feasible && out.has_drafter() && !out.drafter_required) {
         auto footprint = measure(false);
-        auto retry = gpu::plan_memory(hardware.devices, hardware.host, footprint, request(false));
+        auto retry = mem::plan(hardware.devices, hardware.host, footprint, request(false));
         if (retry.is_feasible) {
             plan = std::move(retry);
             out.drafter_dropped_for_vram =

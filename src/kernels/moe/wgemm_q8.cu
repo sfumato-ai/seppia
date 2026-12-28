@@ -1,5 +1,5 @@
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "kernels/common/format_predicates.h"
 #include "kernels/common/numerics.cuh"
 #include "kernels/common/pdl.cuh"

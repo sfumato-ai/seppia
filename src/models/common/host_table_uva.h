@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/memory.h"
+#include "cuda/buffer.h"
 #include "models/common/host_table.h"
 
 #include <cstddef>

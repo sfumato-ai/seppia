@@ -1,4 +1,4 @@
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "kernels/attn/seal_codec.cuh"
 
 #include <cuda_runtime.h>

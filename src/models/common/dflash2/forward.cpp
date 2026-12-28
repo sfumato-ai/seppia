@@ -1,8 +1,8 @@
 #include "models/common/dflash2/internal.h"
 
-#include "core/admission.h"
+#include "mem/admission.h"
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "models/common/spec/suffix_hybrid.h"

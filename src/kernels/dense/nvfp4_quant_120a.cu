@@ -5,7 +5,7 @@
 #endif
 
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/nvfp4_quant.cuh"
 #include "kernels/dense/dense.h"

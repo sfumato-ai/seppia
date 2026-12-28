@@ -1,5 +1,5 @@
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "kernels/moe/decode_formats.cuh"
 
 #include <algorithm>

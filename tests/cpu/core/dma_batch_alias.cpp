@@ -1,5 +1,4 @@
-#include "core/dma_batch_host.h"
-#include "core/perf.h"
+#include "core/dma_wave.h"
 #include "test_support.h"
 
 #include <atomic>
@@ -13,7 +12,7 @@
 namespace {
 
 using namespace seppia;
-using namespace seppia::cuda;
+using namespace seppia::dma;
 
 struct MockRegion {
     std::uintptr_t host_base = 0;
@@ -30,22 +29,16 @@ struct MockCudaEnv {
     std::mutex regions_mu;
     std::vector<MockRegion> regions;
 
-    static int get_device(void* user) noexcept {
-        return static_cast<MockCudaEnv*>(user)->current_device.load(std::memory_order_acquire);
+    int query_can_use_host_ptr(int) noexcept {
+        attr_query_count.fetch_add(1, std::memory_order_relaxed);
+        return can_use_host_ptr_val.load(std::memory_order_acquire);
     }
 
-    static int can_use_host_ptr(int, void* user) noexcept {
-        auto* self = static_cast<MockCudaEnv*>(user);
-        self->attr_query_count.fetch_add(1, std::memory_order_relaxed);
-        return self->can_use_host_ptr_val.load(std::memory_order_acquire);
-    }
-
-    static DmaPtrAttrs query_ptr(const void* ptr, void* user) noexcept {
-        auto* self = static_cast<MockCudaEnv*>(user);
-        self->ptr_query_count.fetch_add(1, std::memory_order_relaxed);
+    DmaPtrAttrs query_ptr(const void* ptr) noexcept {
+        ptr_query_count.fetch_add(1, std::memory_order_relaxed);
         const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
-        std::lock_guard<std::mutex> lock(self->regions_mu);
-        for (const MockRegion& reg : self->regions) {
+        std::lock_guard<std::mutex> lock(regions_mu);
+        for (const MockRegion& reg : regions) {
             if (addr >= reg.host_base && addr < reg.host_base + reg.bytes) {
                 const std::uintptr_t offset = addr - reg.host_base;
                 return DmaPtrAttrs{reg.kind, reinterpret_cast<void*>(reg.dev_base + offset)};
@@ -53,16 +46,13 @@ struct MockCudaEnv {
         }
         return DmaPtrAttrs{DmaPtrKind::unregistered, nullptr};
     }
-
-    DmaAliasOps ops() noexcept {
-        return DmaAliasOps{&get_device, &can_use_host_ptr, &query_ptr, this};
-    }
 };
 
 void test_base_interior_pageable_and_mixed_batch() {
     MockCudaEnv env;
     DmaDeviceAliasCache cache;
-    const DmaAliasOps ops = env.ops();
+    auto can_use = [&](int dev) noexcept { return env.query_can_use_host_ptr(dev); };
+    auto query = [&](const void* p) noexcept { return env.query_ptr(p); };
 
     std::vector<std::byte> host_buf(16384);
     std::vector<std::byte> dev_alias_buf(16384);
@@ -85,41 +75,38 @@ void test_base_interior_pageable_and_mixed_batch() {
         });
     }
 
-    const bool needs_alias = cache.needs_device_alias(ops);
+    const bool needs_alias = cache.needs_device_alias(env.current_device.load(), can_use);
     SEPPIA_TEST_CHECK(needs_alias);
     SEPPIA_TEST_EQ(env.attr_query_count.load(), 1);
-    SEPPIA_TEST_CHECK(cache.needs_device_alias(ops));
+    SEPPIA_TEST_CHECK(cache.needs_device_alias(env.current_device.load(), can_use));
     SEPPIA_TEST_EQ(env.attr_query_count.load(), 1);
 
     bool is_pageable = true;
-    SEPPIA_TEST_EQ(resolve_dma_operand(static_cast<void*>(host_buf.data()), needs_alias, ops,
-                                       &is_pageable),
+    SEPPIA_TEST_EQ(resolve_dma_operand(static_cast<void*>(host_buf.data()), needs_alias,
+                                       query(host_buf.data()), &is_pageable),
                    static_cast<void*>(dev_alias_buf.data()));
     SEPPIA_TEST_CHECK(!is_pageable);
 
-    SEPPIA_TEST_EQ(resolve_dma_operand(static_cast<void*>(host_buf.data() + 4096), needs_alias, ops,
-                                       &is_pageable),
+    SEPPIA_TEST_EQ(resolve_dma_operand(static_cast<void*>(host_buf.data() + 4096), needs_alias,
+                                       query(host_buf.data() + 4096), &is_pageable),
                    static_cast<void*>(dev_alias_buf.data() + 4096));
     SEPPIA_TEST_CHECK(!is_pageable);
 
-    perf::state().reset();
     const DmaCopy pageable_op{device_buf.data(), pageable_buf.data(), 512};
     const DmaResolvedWave pageable_wave =
-        build_dma_wave(std::span<const DmaCopy>(&pageable_op, 1), 0, needs_alias, ops);
+        plan_dma_wave(std::span<const DmaCopy>(&pageable_op, 1), 0, needs_alias, query);
     SEPPIA_TEST_EQ(pageable_wave.count, std::size_t{1});
     SEPPIA_TEST_EQ(pageable_wave.dsts[0], static_cast<void*>(device_buf.data()));
     SEPPIA_TEST_EQ(pageable_wave.srcs[0], static_cast<const void*>(pageable_buf.data()));
     SEPPIA_TEST_CHECK(pageable_wave.saw_pageable_src);
     SEPPIA_TEST_CHECK(!pageable_wave.saw_pageable_dst);
-    SEPPIA_TEST_EQ(test::perf_note_count("pageable_h2d"), std::size_t{1});
 
     const DmaCopy pageable_dst_op{pageable_buf.data(), device_buf.data(), 512};
     const DmaResolvedWave pageable_dst_wave =
-        build_dma_wave(std::span<const DmaCopy>(&pageable_dst_op, 1), 0, needs_alias, ops);
+        plan_dma_wave(std::span<const DmaCopy>(&pageable_dst_op, 1), 0, needs_alias, query);
     SEPPIA_TEST_CHECK(!pageable_dst_wave.saw_pageable_src);
     SEPPIA_TEST_CHECK(pageable_dst_wave.saw_pageable_dst);
 
-    perf::state().reset();
     std::vector<DmaCopy> mixed(64);
     for (std::size_t i = 0; i < 64; ++i) {
         const std::size_t off = i * 128;
@@ -129,11 +116,10 @@ void test_base_interior_pageable_and_mixed_batch() {
             mixed[i] = DmaCopy{host_buf.data() + off, device_buf.data() + off, 128};
         }
     }
-    const DmaResolvedWave mixed_wave = build_dma_wave(mixed, 0, needs_alias, ops);
+    const DmaResolvedWave mixed_wave = plan_dma_wave(mixed, 0, needs_alias, query);
     SEPPIA_TEST_EQ(mixed_wave.count, std::size_t{64});
     SEPPIA_TEST_EQ(mixed_wave.next_offset, std::size_t{64});
     SEPPIA_TEST_CHECK(!mixed_wave.saw_pageable_src);
-    SEPPIA_TEST_EQ(test::perf_note_count("pageable_h2d"), std::size_t{0});
     for (std::size_t i = 0; i < 64; ++i) {
         const std::size_t off = i * 128;
         if ((i & 1u) == 0u) {
@@ -150,7 +136,7 @@ void test_base_interior_pageable_and_mixed_batch() {
 
 void test_aba_pointer_reuse_no_stale_alias() {
     MockCudaEnv env;
-    const DmaAliasOps ops = env.ops();
+    auto query = [&](const void* p) noexcept { return env.query_ptr(p); };
 
     std::vector<std::byte> shared_va(8192);
     std::vector<std::byte> dev_alias_a(8192);
@@ -165,7 +151,8 @@ void test_aba_pointer_reuse_no_stale_alias() {
             DmaPtrKind::host_registered,
         });
     }
-    SEPPIA_TEST_EQ(resolve_dma_operand(static_cast<void*>(shared_va.data() + 2048), true, ops),
+    SEPPIA_TEST_EQ(resolve_dma_operand(static_cast<void*>(shared_va.data() + 2048), true,
+                                       query(shared_va.data() + 2048)),
                    static_cast<void*>(dev_alias_a.data() + 2048));
 
     {
@@ -173,8 +160,8 @@ void test_aba_pointer_reuse_no_stale_alias() {
         env.regions.clear();
     }
     bool pageable_after_unpin = false;
-    SEPPIA_TEST_EQ(resolve_dma_operand(static_cast<void*>(shared_va.data() + 2048), true, ops,
-                                       &pageable_after_unpin),
+    SEPPIA_TEST_EQ(resolve_dma_operand(static_cast<void*>(shared_va.data() + 2048), true,
+                                       query(shared_va.data() + 2048), &pageable_after_unpin),
                    static_cast<void*>(shared_va.data() + 2048));
     SEPPIA_TEST_CHECK(pageable_after_unpin);
 
@@ -188,8 +175,8 @@ void test_aba_pointer_reuse_no_stale_alias() {
         });
     }
     bool pageable_after_realloc = true;
-    SEPPIA_TEST_EQ(resolve_dma_operand(static_cast<void*>(shared_va.data() + 2048), true, ops,
-                                       &pageable_after_realloc),
+    SEPPIA_TEST_EQ(resolve_dma_operand(static_cast<void*>(shared_va.data() + 2048), true,
+                                       query(shared_va.data() + 2048), &pageable_after_realloc),
                    static_cast<void*>(dev_alias_b.data() + 2048));
     SEPPIA_TEST_CHECK(!pageable_after_realloc);
 }
@@ -198,21 +185,48 @@ void test_direct_host_ptr_skips_pointer_queries() {
     MockCudaEnv env;
     env.can_use_host_ptr_val.store(1, std::memory_order_release);
     DmaDeviceAliasCache cache;
-    const DmaAliasOps ops = env.ops();
+    auto can_use = [&](int dev) noexcept { return env.query_can_use_host_ptr(dev); };
+    auto query = [&](const void* p) noexcept { return env.query_ptr(p); };
 
     std::vector<std::byte> host_buf(256);
     std::vector<std::byte> dev_buf(256);
-    const bool needs_alias = cache.needs_device_alias(ops);
+    const bool needs_alias = cache.needs_device_alias(env.current_device.load(), can_use);
     SEPPIA_TEST_CHECK(!needs_alias);
     SEPPIA_TEST_EQ(env.attr_query_count.load(), 1);
 
     const DmaCopy op{dev_buf.data(), host_buf.data(), 256};
     const DmaResolvedWave wave =
-        build_dma_wave(std::span<const DmaCopy>(&op, 1), 0, needs_alias, ops);
+        plan_dma_wave(std::span<const DmaCopy>(&op, 1), 0, needs_alias, query);
     SEPPIA_TEST_EQ(wave.count, std::size_t{1});
     SEPPIA_TEST_EQ(wave.dsts[0], static_cast<void*>(dev_buf.data()));
     SEPPIA_TEST_EQ(wave.srcs[0], static_cast<const void*>(host_buf.data()));
     SEPPIA_TEST_EQ(env.ptr_query_count.load(), 0);
+}
+
+void test_overlapping_src_splits_wave() {
+    MockCudaEnv env;
+    auto query = [&](const void* p) noexcept { return env.query_ptr(p); };
+
+    std::vector<std::byte> src_buf(4096);
+    std::vector<std::byte> dst_buf(16384);
+    const std::vector<DmaCopy> broadcast{
+        {dst_buf.data() + 0, src_buf.data(), 1024},
+        {dst_buf.data() + 1024, src_buf.data(), 1024},
+        {dst_buf.data() + 2048, src_buf.data() + 512, 1024},
+        {dst_buf.data() + 3072, src_buf.data() + 2048, 1024},
+    };
+
+    const DmaResolvedWave w0 = plan_dma_wave(broadcast, 0, false, query);
+    SEPPIA_TEST_EQ(w0.count, std::size_t{1});
+    SEPPIA_TEST_EQ(w0.next_offset, std::size_t{1});
+
+    const DmaResolvedWave w1 = plan_dma_wave(broadcast, w0.next_offset, false, query);
+    SEPPIA_TEST_EQ(w1.count, std::size_t{1});
+    SEPPIA_TEST_EQ(w1.next_offset, std::size_t{2});
+
+    const DmaResolvedWave w2 = plan_dma_wave(broadcast, w1.next_offset, false, query);
+    SEPPIA_TEST_EQ(w2.count, std::size_t{2});
+    SEPPIA_TEST_EQ(w2.next_offset, std::size_t{4});
 }
 
 void test_concurrent_device_attr_cache_single_query() {
@@ -220,7 +234,7 @@ void test_concurrent_device_attr_cache_single_query() {
     MockCudaEnv env;
     env.can_use_host_ptr_val.store(0, std::memory_order_release);
     DmaDeviceAliasCache cache;
-    const DmaAliasOps ops = env.ops();
+    auto can_use = [&](int dev) noexcept { return env.query_can_use_host_ptr(dev); };
 
     std::barrier sync(k_threads);
     std::atomic<int> failures{0};
@@ -231,7 +245,7 @@ void test_concurrent_device_attr_cache_single_query() {
             try {
                 sync.arrive_and_wait();
                 for (int i = 0; i < 128; ++i) {
-                    if (!cache.needs_device_alias(ops)) {
+                    if (!cache.needs_device_alias(0, can_use)) {
                         failures.fetch_add(1, std::memory_order_relaxed);
                     }
                 }
@@ -252,6 +266,7 @@ int main() {
         test_base_interior_pageable_and_mixed_batch();
         test_aba_pointer_reuse_no_stale_alias();
         test_direct_host_ptr_skips_pointer_queries();
+        test_overlapping_src_splits_wave();
         test_concurrent_device_attr_cache_single_query();
     });
 }

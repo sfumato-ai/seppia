@@ -1,13 +1,13 @@
 #include "models/common/spec/pending_commits.h"
 
-#include "core/arena.h"
+#include "cuda/arena.h"
 #include "core/bump.h"
 #include "core/check.h"
-#include "core/cuda_check.h"
-#include "core/memory.h"
+#include "cuda/check.h"
+#include "cuda/buffer.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "core/stream.h"
+#include "cuda/stream.h"
 #include "models/common/weight_layout.h"
 
 #include <cuda_runtime.h>

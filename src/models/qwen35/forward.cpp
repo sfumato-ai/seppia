@@ -1,8 +1,8 @@
 #include "models/qwen35/internal.h"
 
-#include "core/capacity.h"
+#include "cuda/probe.h"
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/perf.h"
@@ -1691,8 +1691,7 @@ void Model::allocate_scratch() {
         const std::size_t free_bytes =
             cuda::try_available_vram_above_floor(-1, cfg_.vram_floor_bytes).value_or(0);
         const std::size_t avail_bytes = free_bytes + prefill_scratch_.capacity_bytes();
-        constexpr std::size_t k_prefill_headroom_bytes = std::size_t{256} << 20;
-        const std::size_t reserve_bytes = pruned_unembed_reserve_bytes() + k_prefill_headroom_bytes;
+        const std::size_t reserve_bytes = pruned_unembed_reserve_bytes();
         const std::size_t budget_bytes =
             avail_bytes > reserve_bytes ? (avail_bytes - reserve_bytes) : std::size_t{0};
         const int req_cap = cap;

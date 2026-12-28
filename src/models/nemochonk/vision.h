@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/memory.h"
+#include "cuda/buffer.h"
 #include "models/common/vision.h"
 #include "models/nemochonk/vision_layout.h"
 #include "models/nemochonk/arch.h"

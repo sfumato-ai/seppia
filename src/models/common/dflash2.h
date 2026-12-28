@@ -1,8 +1,8 @@
 #pragma once
 
-#include "core/graph.h"
-#include "core/memory.h"
-#include "core/stream.h"
+#include "cuda/graph.h"
+#include "cuda/buffer.h"
+#include "cuda/stream.h"
 #include "models/common/dflash2/kernels.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/graph.h"

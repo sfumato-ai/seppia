@@ -1,11 +1,11 @@
 #pragma once
 
 #include "core/convert.h"
-#include "core/cuda_check.h"
-#include "core/graph.h"
+#include "cuda/check.h"
+#include "cuda/graph.h"
 #include "core/math.h"
-#include "core/memory.h"
-#include "core/stream.h"
+#include "cuda/buffer.h"
+#include "cuda/stream.h"
 #include "gpu_support.h"
 #include "kernels/common/quant_blocks.cuh"
 #include "models/common/nvfp4_reorder.h"

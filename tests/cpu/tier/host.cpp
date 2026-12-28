@@ -1,4 +1,4 @@
-#include "core/memory.h"
+#include "cuda/buffer.h"
 #include "core/perf.h"
 #include "seppia/vram.h"
 #include "tier/budget.h"

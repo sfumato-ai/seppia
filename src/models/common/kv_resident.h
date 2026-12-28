@@ -1,20 +1,22 @@
 #pragma once
 
-#include "core/arena.h"
-#include "core/memory.h"
-#include "core/stream.h"
+#include "core/check.h"
+#include "core/math.h"
+#include "core/perf.h"
+#include "cuda/arena.h"
+#include "cuda/buffer.h"
+#include "cuda/stream.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/attn/kv_resident.h"
-#include "models/common/kv_resident_host.h"
+#include "models/common/kv_mirror.h"
 #include "nn/ctx.h"
 #include "seppia/kv.h"
 #include "seppia/types.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -51,7 +53,6 @@ struct KvResidentPackView {
     int64_t host_aux_page_stride_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<KvResidentPackView>);
-static_assert(!std::is_polymorphic_v<KvResidentPackView>);
 
 struct KvResidentStageTarget {
     void* k = nullptr;
@@ -63,7 +64,6 @@ struct KvResidentStageTarget {
     int sparse_block_tokens = 1;
 };
 static_assert(std::is_trivially_copyable_v<KvResidentStageTarget>);
-static_assert(!std::is_polymorphic_v<KvResidentStageTarget>);
 
 struct KvResidentPrefillSlice {
     int row_offset = 0;
@@ -77,7 +77,6 @@ struct KvResidentPrefillSlice {
     bool is_dense_prefix = false;
 };
 static_assert(std::is_trivially_copyable_v<KvResidentPrefillSlice>);
-static_assert(!std::is_polymorphic_v<KvResidentPrefillSlice>);
 
 struct KvResidentStats {
     bool is_active = false;
@@ -104,6 +103,7 @@ class KvResident {
 
     bool is_active() const noexcept { return active_; }
     bool uses_pinned_slabs() const noexcept;
+    int slab_count() const noexcept { return mirror_.slab_count(); }
     int max_pages() const noexcept { return max_pages_; }
     int page_tokens() const noexcept { return page_tokens_; }
     int layer_sparse_block_tokens(int layer) const;
@@ -130,11 +130,19 @@ class KvResident {
                                bool read_only_verify, void* vram_k, void* vram_v, void* vram_aux,
                                Stream compute_stream);
 
+    template <class PackFn>
     void prefill_stage_and_d2h(int layer, int first_page, int num_pages, bool preserve_first_page,
                                const int32_t* block_table_dev,
                                std::span<const int32_t> host_slot_pages, void* vram_k, void* vram_v,
-                               void* vram_aux, Stream compute_stream,
-                               const std::function<void(const KvResidentStageTarget&)>& pack_fn);
+                               void* vram_aux, Stream compute_stream, PackFn&& pack_fn) {
+        int buf_idx = 0;
+        const KvResidentStageTarget target =
+            start_prefill_stage(layer, first_page, num_pages, preserve_first_page, block_table_dev,
+                                host_slot_pages, vram_k, vram_v, vram_aux, compute_stream, buf_idx);
+        pack_fn(target);
+        commit_prefill_stage(layer, first_page, num_pages, block_table_dev, host_slot_pages,
+                             compute_stream, buf_idx);
+    }
 
     void prefill_pack_and_d2h(int layer, kv::Format fmt, const kernels::attn::GqaShape& shape,
                               const void* k, const void* v, int tokens, int pos0,
@@ -143,12 +151,117 @@ class KvResident {
                               void* vram_aux, Stream compute_stream);
 
     void measure_prefill_stage(int layer, nn::Ctx& c) const;
+
+    template <class AttnFn>
     void run_prefill_staged(int layer, int pos0, int num_rows, int kv_len,
                             const int32_t* block_table_dev, int max_pages,
                             const int32_t* selected_blocks, int top_blocks, int budget_tokens,
                             void* vram_k, void* vram_v, void* vram_aux, nn::Ctx& c,
-                            const std::function<void(const KvResidentPrefillSlice&)>& attn_fn,
-                            bool allow_transient_stage = true);
+                            AttnFn&& attn_fn, bool allow_transient_stage = true) {
+        SEPPIA_CHECK(active_ && block_table_dev != nullptr && num_rows > 0,
+                     "kv_resident::run_prefill_staged: invalid args");
+        const int pt = page_tokens_;
+        const int seq_pages = math::ceil_div(kv_len, pt);
+        const int stage_cap =
+            allow_transient_stage
+                ? transient_stage_cap_pages(layer, k_transient_prefill_stage_budget_bytes)
+                : 0;
+        if (seq_pages > 0 && seq_pages <= stage_cap) {
+            auto stg_sc = c.scope();
+            auto stg_ws = c.alloc_ws(transient_stage_bytes(layer, seq_pages));
+            const StageView sv = stage_prefill_into_scratch(layer, block_table_dev, seq_pages,
+                                                            vram_k, vram_v, vram_aux, stg_ws.data,
+                                                            stg_ws.bytes, c.stream);
+            attn_fn(KvResidentPrefillSlice{
+                .row_offset = 0,
+                .num_rows = num_rows,
+                .k_cache = sv.k,
+                .v_cache = sv.v,
+                .aux_cache = sv.aux,
+                .res_table = nullptr,
+                .res_table_pages = 0,
+                .is_linear_staged = true,
+                .is_dense_prefix = false,
+            });
+            return;
+        }
+
+        const bool use_sparse = (selected_blocks != nullptr && top_blocks > 0);
+        const int sbt = layer_sparse_block_tokens(layer);
+        const int dense_limit = use_sparse ? std::max(budget_tokens, top_blocks * sbt) : 0;
+        const int dense_prefix =
+            use_sparse ? std::clamp(dense_limit - pos0, 0, num_rows) : num_rows;
+        if (dense_prefix > 0) {
+            const int dense_kv_len = pos0 + dense_prefix;
+            const int dense_pages = math::ceil_div(dense_kv_len, pt);
+            if (dense_pages <= prefill_stage_pages_) {
+                const StageView sv = stage_prefill_dense(layer, block_table_dev, dense_pages,
+                                                         vram_k, vram_v, vram_aux, c.stream);
+                attn_fn(KvResidentPrefillSlice{
+                    .row_offset = 0,
+                    .num_rows = dense_prefix,
+                    .k_cache = sv.k,
+                    .v_cache = sv.v,
+                    .aux_cache = sv.aux,
+                    .res_table = nullptr,
+                    .res_table_pages = 0,
+                    .is_linear_staged = true,
+                    .is_dense_prefix = true,
+                });
+            } else {
+                resolve_and_copy_solo(layer, pos0, dense_prefix, block_table_dev, max_pages,
+                                      nullptr, 0, false, vram_k, vram_v, vram_aux, c.stream);
+                attn_fn(KvResidentPrefillSlice{
+                    .row_offset = 0,
+                    .num_rows = dense_prefix,
+                    .k_cache = vram_k,
+                    .v_cache = vram_v,
+                    .aux_cache = vram_aux,
+                    .res_table = res_table(layer),
+                    .res_table_pages = max_pages_,
+                    .is_linear_staged = false,
+                    .is_dense_prefix = true,
+                });
+            }
+        }
+
+        if (dense_prefix < num_rows) {
+            const int max_plan = kernels::attn::k_kv_resident_max_plan_spans;
+            for (int base = dense_prefix; base < num_rows; base += max_plan) {
+                const int slice_rows = std::min(max_plan, num_rows - base);
+                const int32_t* const slice_sel =
+                    selected_blocks +
+                    static_cast<std::size_t>(base) * static_cast<std::size_t>(top_blocks);
+                const std::span<const int32_t> span_ends = plan_sparse_prefill_spans(
+                    layer, pos0 + base, slice_rows, slice_sel, top_blocks, max_pages, 8, c.stream);
+                int prev_end = 0;
+                for (int32_t end_row : span_ends) {
+                    const int off = base + prev_end;
+                    const int step = end_row - prev_end;
+                    prev_end = end_row;
+                    if (step <= 0) continue;
+                    const int32_t* const sub_sel =
+                        selected_blocks +
+                        static_cast<std::size_t>(off) * static_cast<std::size_t>(top_blocks);
+                    resolve_and_copy_solo(layer, pos0 + off, step, block_table_dev, max_pages,
+                                          sub_sel, top_blocks, false, vram_k, vram_v, vram_aux,
+                                          c.stream);
+                    attn_fn(KvResidentPrefillSlice{
+                        .row_offset = off,
+                        .num_rows = step,
+                        .k_cache = vram_k,
+                        .v_cache = vram_v,
+                        .aux_cache = vram_aux,
+                        .res_table = res_table(layer),
+                        .res_table_pages = max_pages_,
+                        .is_linear_staged = false,
+                        .is_dense_prefix = false,
+                    });
+                }
+            }
+        }
+    }
+
     void run_prefill(int layer, const kernels::attn::GqaPrefill& pf, void* vram_k, void* vram_v,
                      void* vram_aux, nn::Ctx& c, bool allow_transient_stage = true);
 
@@ -164,6 +277,10 @@ class KvResident {
     void poll_stats(Stream compute_stream) noexcept;
     KvResidentStats cached_stats() const noexcept;
 
+    void set_fail_slab_index_for_test(int slab_index) noexcept {  // dead-wiring-ok: test-hook
+        fail_slab_index_ = slab_index;
+    }
+
   private:
     struct StageView {
         void* k = nullptr;
@@ -178,6 +295,19 @@ class KvResident {
 
     int num_layers() const noexcept { return static_cast<int>(maps_.size()); }
     const kernels::attn::KvResidentMap& map(int layer) const;
+    int grow_slabs_locked(int target_pages, Stream compute_stream);
+    void publish_device_addrs(int start_slab, std::span<const std::uint64_t> addrs, Stream stream);
+
+    KvResidentStageTarget start_prefill_stage(int layer, int first_page, int num_pages,
+                                              bool preserve_first_page,
+                                              const int32_t* block_table_dev,
+                                              std::span<const int32_t> host_slot_pages,
+                                              void* vram_k, void* vram_v, void* vram_aux,
+                                              Stream compute_stream, int& buf_idx_out);
+    void commit_prefill_stage(int layer, int first_page, int num_pages,
+                              const int32_t* block_table_dev,
+                              std::span<const int32_t> host_slot_pages, Stream compute_stream,
+                              int buf_idx);
 
     template <class PackArgs>
     void fill_pack_fields_impl(int layer, PackArgs& pk) const;
@@ -209,10 +339,10 @@ class KvResident {
     int sparse_block_tokens_ = 4;
     int prefill_stage_pages_ = 0;
     std::size_t headroom_bytes_ = 0;
-    std::mutex ensure_mu_;
+    int fail_slab_index_ = -1;
 
     std::vector<std::variant<cuda::MappedHost, cuda::PinnedHost>> slabs_;
-    KvResidentMirrorCore mirror_{};
+    KvMirror mirror_{};
 
     cuda::PinnedHost d_chunks_stage_;
     cuda::PinnedHost inv_stage_;
@@ -253,15 +383,37 @@ class KvResident {
 namespace seppia::models::detail {
 
 using KvSlabStorage = std::variant<cuda::MappedHost, cuda::PinnedHost>;
-using WslPinSlabFn =
-    std::function<std::optional<cuda::PinnedHost>(std::size_t, std::size_t, std::string*)>;
 
 std::optional<cuda::PinnedHost> default_try_pin_silent(std::size_t bytes,
                                                        std::size_t headroom_bytes,
                                                        std::string* error_out);
 
-model::KvResidentSlab alloc_wsl_kv_slab(std::size_t bytes, std::size_t headroom_bytes,
-                                        std::vector<KvSlabStorage>& slabs,
-                                        WslPinSlabFn pin_fn = default_try_pin_silent);
+template <class PinFn = decltype(&default_try_pin_silent)>
+model::KvSlab alloc_wsl_kv_slab(std::size_t bytes, std::size_t headroom_bytes,
+                                    std::vector<KvSlabStorage>& slabs,
+                                    PinFn&& pin_fn = default_try_pin_silent) {
+    std::string pin_err;
+    auto pinned = pin_fn(bytes, headroom_bytes, &pin_err);
+    if (pinned.has_value() && pinned->is_pinned() && pinned->device_ptr() != nullptr) {
+        model::KvSlab out{
+            .host_ptr = pinned->data(),
+            .device_addr = reinterpret_cast<std::uint64_t>(pinned->device_ptr()),
+            .bytes = pinned->bytes(),
+        };
+        slabs.emplace_back(std::move(*pinned));
+        return out;
+    }
+    pinned.reset();
+    cuda::MappedHost host(bytes, headroom_bytes);
+    model::KvSlab out{
+        .host_ptr = static_cast<std::byte*>(host.data()),
+        .device_addr = reinterpret_cast<std::uint64_t>(host.device_ptr()),
+        .bytes = host.bytes(),
+    };
+    slabs.emplace_back(std::move(host));
+    perf::state().note("kv_resident_wsl_mapped_fallback",
+                       "kv_resident: WSL2 try_pin unavailable; fell back to MappedHost");
+    return out;
+}
 
 }  // namespace seppia::models::detail

@@ -1,11 +1,11 @@
-#include "core/arena.h"
-#include "core/cuda_check.h"
-#include "core/heap.h"
+#include "cuda/arena.h"
+#include "cuda/check.h"
+#include "cuda/heap.h"
 #include "core/layout.h"
-#include "core/memory.h"
+#include "cuda/buffer.h"
 #include "core/os.h"
-#include "core/stream.h"
-#include "core/uploader.h"
+#include "cuda/stream.h"
+#include "cuda/uploader.h"
 #include "models/inkling2/internal.h"
 
 #include <cuda_runtime.h>

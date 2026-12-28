@@ -1,5 +1,5 @@
 #include "gguf_writer.h"
-#include "models/common/vram_reclaim_host.h"
+#include "models/common/reclaim.h"
 #include "models/deepseek/vision_layout.h"
 #include "models/muse_glimmer/vision_layout.h"
 #include "models/nemochonk/vision_layout.h"
@@ -343,6 +343,7 @@ void test_workspace_unwind() {
 
 void test_explicit_floor() {
     using models::ReclaimAction;
+    using models::ReclaimMode;
     using models::ReclaimState;
     using models::next_reclaim_step;
     for (std::size_t floor = 0; floor <= 64; ++floor) {
@@ -353,7 +354,8 @@ void test_explicit_floor() {
                     .need_bytes = need,
                     .can_lend_moe = true,
                     .prev_lent_bytes = 4096,
-                    .required_floor = floor,
+                    .mode = ReclaimMode::strict_floor,
+                    .floor_bytes = floor,
                 });
                 if (available < need + floor) {
                     SEPPIA_TEST_EQ(step.action, ReclaimAction::lend_moe);
@@ -367,11 +369,13 @@ void test_explicit_floor() {
             SEPPIA_TEST_THROWS(
                 (void)next_reclaim_step(ReclaimState{.free_vram_bytes = need + floor - 1,
                                                      .need_bytes = need,
-                                                     .required_floor = floor}),
+                                                     .mode = ReclaimMode::strict_floor,
+                                                     .floor_bytes = floor}),
                 std::runtime_error);
             SEPPIA_TEST_EQ(next_reclaim_step(ReclaimState{.free_vram_bytes = need + floor,
                                                           .need_bytes = need,
-                                                          .required_floor = floor})
+                                                          .mode = ReclaimMode::strict_floor,
+                                                          .floor_bytes = floor})
                                .action,
                            ReclaimAction::none);
         }
@@ -389,20 +393,23 @@ void test_explicit_floor() {
                                                   .reservoir_bytes = 4096,
                                                   .can_release_scratch = true,
                                                   .can_lend_moe = true,
-                                                  .required_floor = 8192})
+                                                  .mode = ReclaimMode::strict_floor,
+                                                  .floor_bytes = 8192})
                        .action,
                    ReclaimAction::none);
     SEPPIA_TEST_THROWS((void)next_reclaim_step(ReclaimState{.free_vram_bytes = unknown,
                                                             .need_bytes = 1,
                                                             .can_lend_moe = true,
-                                                            .required_floor = 0}),
+                                                            .mode = ReclaimMode::strict_floor,
+                                                            .floor_bytes = 0}),
                        std::runtime_error);
     SEPPIA_TEST_THROWS((void)next_reclaim_step(ReclaimState{.free_vram_bytes = unknown,
                                                             .need_bytes = 1,
                                                             .reservoir_bytes = 4096,
                                                             .can_release_scratch = true,
                                                             .can_lend_moe = true,
-                                                            .required_floor = 8192}),
+                                                            .mode = ReclaimMode::strict_floor,
+                                                            .floor_bytes = 8192}),
                        std::runtime_error);
     SEPPIA_TEST_THROWS((void)next_reclaim_step(ReclaimState{.free_vram_bytes = 0,
                                                             .need_bytes = 1,
@@ -412,7 +419,8 @@ void test_explicit_floor() {
     SEPPIA_TEST_THROWS((void)next_reclaim_step(ReclaimState{.free_vram_bytes = k_max_bytes,
                                                             .need_bytes = 1,
                                                             .can_lend_moe = true,
-                                                            .required_floor = k_max_bytes}),
+                                                            .mode = ReclaimMode::strict_floor,
+                                                            .floor_bytes = k_max_bytes}),
                        std::overflow_error);
 }
 

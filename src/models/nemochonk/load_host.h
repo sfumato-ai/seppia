@@ -8,7 +8,7 @@
 #include "models/common/weight_layout.h"
 #include "seppia/expert_types.h"
 #include "models/nemochonk/arch.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 
 #include <array>
 #include <cstddef>

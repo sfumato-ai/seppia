@@ -1,4 +1,4 @@
-#include "core/memory.h"
+#include "cuda/buffer.h"
 #include "core/os.h"
 #include "test_support.h"
 

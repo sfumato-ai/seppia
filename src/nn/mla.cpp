@@ -1,7 +1,7 @@
 #include "nn/mla.h"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"

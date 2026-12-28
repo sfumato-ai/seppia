@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "kernels/common/arch.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"

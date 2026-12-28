@@ -1,6 +1,6 @@
 #include "models/inkling2/internal.h"
 
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/layout.h"

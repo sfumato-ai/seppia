@@ -1,5 +1,5 @@
 #include "core/convert.h"
-#include "core/graph.h"
+#include "cuda/graph.h"
 #include "core/perf.h"
 #include "core/safetensors.h"
 #include "dflash2_oracle.h"

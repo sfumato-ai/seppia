@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/checked.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "kernels/moe/cache_host.h"
 
 #include <algorithm>

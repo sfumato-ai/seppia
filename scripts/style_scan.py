@@ -142,6 +142,8 @@ def build_shared_family_stem_re(root: Path | None = None) -> re.Pattern[str]:
 
 SHARED_FAMILY_STEM_RE = build_shared_family_stem_re(REPO_ROOT)
 SHARED_FAMILY_DIRS: tuple[str, ...] = (
+    "src/cuda/",
+    "src/mem/",
     "src/models/common/",
     "src/nn/",
     "src/kernels/",
@@ -416,7 +418,7 @@ def build_slices(root: Path) -> list[tuple[str, tuple[str, ...]]]:
         (
             "3_core_engine_cli",
             (
-                f"{pfx}src/core/", f"{pfx}src/edit/", f"{pfx}src/gpu/", f"{pfx}src/weights/", f"{pfx}src/tier/",
+                f"{pfx}src/core/", f"{pfx}src/cuda/", f"{pfx}src/mem/", f"{pfx}src/edit/", f"{pfx}src/weights/", f"{pfx}src/tier/",
                 f"{pfx}src/image/", f"{pfx}src/engine/", f"{pfx}src/serve/", f"{pfx}src/cli/",
                 f"{pfx}include/",
             ),
@@ -599,8 +601,12 @@ def scan_cpp_file(
         inc_m = INCLUDE_RE.match(line)
         if inc_m and not is_test_or_tool:
             inc = inc_m.group(1)
-            if "/src/core/" in norm_rel and inc.startswith(("kernels/", "lora/", "nn/", "edit/", "models/", "engine/", "serve/", "cli/", "text/")):
+            if "/src/core/" in norm_rel and inc.startswith(("cuda/", "mem/", "kernels/", "lora/", "nn/", "edit/", "models/", "engine/", "serve/", "cli/", "text/")):
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"core includes {inc}"})
+            if "/src/mem/" in norm_rel and inc.startswith(("cuda/", "kernels/", "lora/", "nn/", "edit/", "models/", "engine/", "serve/", "cli/", "text/")):
+                hits.append({"line": idx, "rule": "layer_violation", "detail": f"mem includes {inc}"})
+            if "/src/cuda/" in norm_rel and inc.startswith(("kernels/", "lora/", "nn/", "edit/", "models/", "engine/", "serve/", "cli/", "text/")):
+                hits.append({"line": idx, "rule": "layer_violation", "detail": f"cuda includes {inc}"})
             if "/src/kernels/" in norm_rel and inc.startswith(("lora/", "nn/", "edit/", "models/", "engine/", "serve/", "cli/", "text/")):
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"kernels includes {inc}"})
             if "/src/lora/" in norm_rel and inc.startswith(("nn/", "models/", "engine/", "serve/", "cli/", "text/")):

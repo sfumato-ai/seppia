@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

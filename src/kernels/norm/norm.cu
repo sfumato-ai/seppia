@@ -1,6 +1,6 @@
 #include "kernels/norm/norm.h"
 
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/convert.cuh"

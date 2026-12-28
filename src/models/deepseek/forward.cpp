@@ -3,7 +3,7 @@
 #include "models/deepseek/forward.h"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/perf.h"
 #include "kernels/attn/mla.h"
 #include "kernels/blas/blas.h"

@@ -2,9 +2,9 @@
 #include "models/common/spec/suffix_drafter.h"
 #include "models/inkling2/dspark.h"
 
-#include "core/capacity.h"
-#include "core/cuda_check.h"
-#include "core/uploader.h"
+#include "cuda/probe.h"
+#include "cuda/check.h"
+#include "cuda/uploader.h"
 #include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/convert.h"

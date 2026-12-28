@@ -1,5 +1,5 @@
 #include "core/convert.h"
-#include "core/memory.h"
+#include "cuda/buffer.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"

@@ -5,7 +5,7 @@
 #include "seppia/gpu.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "seppia/model_config.h"
 #include "seppia/tier.h"
 #include "seppia/types.h"

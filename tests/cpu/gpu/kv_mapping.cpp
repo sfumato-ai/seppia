@@ -1,7 +1,7 @@
 #include "engine/plan.h"
 #include "pool_case.h"
 #include "plan_fixtures.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "test_support.h"
 
 #include <algorithm>

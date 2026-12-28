@@ -1,13 +1,13 @@
 #pragma once
 
-#include "core/arena.h"
-#include "core/dma_batch.h"
-#include "core/heap.h"
-#include "core/l2_window.h"
-#include "core/memory.h"
+#include "cuda/arena.h"
+#include "cuda/dma.h"
+#include "cuda/heap.h"
+#include "cuda/l2_window.h"
+#include "cuda/buffer.h"
 #include "core/perf.h"
-#include "core/stream.h"
-#include "core/vmm.h"
+#include "cuda/stream.h"
+#include "cuda/vmm.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
@@ -15,7 +15,7 @@
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
-#include "models/common/elastic_vmm.h"
+#include "models/common/elastic.h"
 #include "models/common/graph.h"
 #include "models/common/host_table_uva.h"
 #include "models/common/kv_lifecycle.h"
@@ -673,6 +673,7 @@ class Model final : public models::Model {
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
     void clear_caches() override;
+    void invalidate_graphs() override { clear_all_graphs(); }
     SpillStats spill_stats() const noexcept override;
     void bind_expert_dispatch(bool direct, bool trim_inactive = false) override {
         step_graphs_.bind_experts(direct, stream_.get(), trim_inactive);

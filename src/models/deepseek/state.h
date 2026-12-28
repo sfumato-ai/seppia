@@ -1,15 +1,15 @@
 #pragma once
 
-#include "core/arena.h"
-#include "core/dma_batch.h"
-#include "core/heap.h"
-#include "core/memory.h"
-#include "core/stream.h"
-#include "core/vmm.h"
+#include "cuda/arena.h"
+#include "cuda/dma.h"
+#include "cuda/heap.h"
+#include "cuda/buffer.h"
+#include "cuda/stream.h"
+#include "cuda/vmm.h"
 #include "kernels/attn/mla.h"
 #include "kernels/common/slot_input.h"
 #include "models/common/batch.h"
-#include "models/common/elastic_vmm.h"
+#include "models/common/elastic.h"
 #include "models/common/graph.h"
 #include "models/common/host_table.h"
 #include "models/common/kv_lifecycle.h"
@@ -246,12 +246,10 @@ struct RuntimeState {
 
     int grow_kv_pages(int target_pages, int min_target_pages, std::size_t vram_floor_bytes,
                       std::optional<std::size_t> retry_vram_floor_bytes, bool is_wddm,
-                      draft::Drafter* drafter, Stream stream,
-                      std::function<void()> before_remap = {});
+                      models::Model* model, draft::Drafter* drafter, Stream stream);
     int shrink_kv_pages(int target_pages, bool release_to_driver, std::size_t vram_floor_bytes,
                         std::optional<std::size_t> retry_vram_floor_bytes, bool is_wddm,
-                        draft::Drafter* drafter, Stream stream,
-                        std::function<void()> before_remap = {});
+                        models::Model* model, draft::Drafter* drafter, Stream stream);
 
     bool describe_state_bundle(std::span<const int32_t> page_ids,
                                std::optional<SlotRef> state_slot, std::size_t host_mirror_bytes,

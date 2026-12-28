@@ -1,8 +1,8 @@
 #include "edit/edit.h"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
-#include "core/memory.h"
+#include "cuda/check.h"
+#include "cuda/buffer.h"
 
 #include <cstddef>
 #include <memory>

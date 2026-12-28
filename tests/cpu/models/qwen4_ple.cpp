@@ -3,7 +3,7 @@
 #include "core/perf.h"
 #include "core/safetensors.h"
 #include "gguf_writer.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "models/common/host_table.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/ple.h"

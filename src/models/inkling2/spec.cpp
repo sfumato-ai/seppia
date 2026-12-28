@@ -1,9 +1,9 @@
 #include "models/inkling2/internal.h"
 
 #include "core/bump.h"
-#include "core/capacity.h"
+#include "cuda/probe.h"
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/perf.h"
@@ -32,7 +32,6 @@ namespace dense = kernels::dense;
 namespace head = kernels::head;
 
 constexpr std::size_t k_wide_align_bytes = 256;
-constexpr std::size_t k_wide_headroom_bytes = std::size_t{64} << 20;
 
 int pick_host_width(int draft_count, int rem_ctx, std::span<const int> verify_widths) noexcept {
     if (draft_count <= 0 || rem_ctx < 2 || verify_widths.empty()) return 1;
@@ -399,7 +398,7 @@ bool init_wide_verify_runtime(
     const spec::WideVerifyPlan plan{
         .chunk_cap = chunk_cap,
         .vram_floor_bytes = vram_floor_bytes,
-        .headroom_bytes = k_wide_headroom_bytes,
+        .headroom_bytes = 0,
         .align_bytes = k_wide_align_bytes,
         .oom_note_detail = "inkling2: insufficient free VRAM for wide suffix verify buffers",
     };

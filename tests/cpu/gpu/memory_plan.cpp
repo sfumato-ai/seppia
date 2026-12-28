@@ -11,13 +11,14 @@
 #include "models/common/footprint.h"
 #include "models/common/pruned_head.h"
 #include "models/common/registry.h"
-#include "models/common/vram_reclaim_host.h"
+#include "models/common/reclaim.h"
 #include "models/qwen35/arch.h"
 #include "models/qwen4/arch.h"
 #include "plan_fixtures.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
-#include "gpu/layout.h"
+#include "cli/plan_format.h"
+#include "mem/layout.h"
 #include "seppia/vram.h"
 #include "test_support.h"
 #include "tier/budget.h"
@@ -903,7 +904,7 @@ void test_dense_fp8_repack_planning() {
     SEPPIA_TEST_CHECK(!plan_tight.dense_fp8_repack);
     SEPPIA_TEST_CHECK(!plan_tight.has_spilled_experts);
 
-    const auto j = nlohmann::json::parse(gpu::format_plan(plan_auto_32, true));
+    const auto j = nlohmann::json::parse(cli::format_plan(plan_auto_32, true));
     SEPPIA_TEST_CHECK(j.at("dense_fp8_repack").get<bool>());
     SEPPIA_TEST_EQ(j.at("dense_fp8_repack_bytes").get<std::size_t>(),
                    fp.dense_fp8_repack_delta_bytes);
@@ -1253,10 +1254,10 @@ void test_ple_io_modes_planning() {
         assert_plan_conservation(p_ok, devs, fp);
         SEPPIA_TEST_CHECK(p_ok.resolved_ple_io == PleIoPreference::ram);
         SEPPIA_TEST_EQ(p_ok.ple_host_ram_bytes, 6 * k_gib);
-        const auto j = nlohmann::json::parse(gpu::format_plan(p_ok, true));
+        const auto j = nlohmann::json::parse(cli::format_plan(p_ok, true));
         SEPPIA_TEST_EQ(j.at("resolved_ple_io").get<std::string>(), std::string("ram"));
         SEPPIA_TEST_EQ(j.at("ple_host_ram_bytes").get<std::size_t>(), 6 * k_gib);
-        SEPPIA_TEST_CHECK(gpu::format_plan(p_ok, false).find("ple=6.00 GiB (ram)") !=
+        SEPPIA_TEST_CHECK(cli::format_plan(p_ok, false).find("ple=6.00 GiB (ram)") !=
                           std::string::npos);
 
         const auto p_bad = gpu::plan_memory(devs, host_tight, fp, r);
@@ -1281,7 +1282,7 @@ void test_ple_io_modes_planning() {
         assert_plan_conservation(p_dir, devs, fp);
         SEPPIA_TEST_CHECK(p_dir.resolved_ple_io == PleIoPreference::direct);
         SEPPIA_TEST_EQ(p_dir.ple_host_ram_bytes, 256 * k_mib);
-        const auto j = nlohmann::json::parse(gpu::format_plan(p_dir, true));
+        const auto j = nlohmann::json::parse(cli::format_plan(p_dir, true));
         SEPPIA_TEST_EQ(j.at("resolved_ple_io").get<std::string>(), std::string("direct"));
         SEPPIA_TEST_EQ(j.at("ple_host_ram_bytes").get<std::size_t>(), 256 * k_mib);
 
@@ -1612,10 +1613,10 @@ void test_hybrid_spill_mode_and_weighted_slots() {
         req_hyb_explicit.spill_mode = SpillMode::hybrid;
         SEPPIA_TEST_CHECK(!gpu::plan_memory(disc_dev, no_avx2, fp, req_hyb_explicit).is_feasible);
 
-        const auto js = nlohmann::json::parse(gpu::format_plan(p_hyb, true));
+        const auto js = nlohmann::json::parse(cli::format_plan(p_hyb, true));
         SEPPIA_TEST_EQ(js.at("resolved_spill_mode").get<std::string>(), std::string("hybrid"));
         SEPPIA_TEST_CHECK(js.at("has_spilled_experts").get<bool>());
-        SEPPIA_TEST_CHECK(gpu::format_plan(p_hyb, false).find("spill_mode=hybrid") !=
+        SEPPIA_TEST_CHECK(cli::format_plan(p_hyb, false).find("spill_mode=hybrid") !=
                           std::string::npos);
     }
 
@@ -1743,11 +1744,11 @@ void test_hybrid_spill_mode_and_weighted_slots() {
         SEPPIA_TEST_CHECK(p38.expert_disjoint_host_bytes > 0 &&
                           p38.expert_disjoint_host_bytes < p38.expert_mmap_bytes);
         SEPPIA_TEST_CHECK(!p38.lm_head_q6);
-        const auto j38 = nlohmann::json::parse(gpu::format_plan(p38, true));
+        const auto j38 = nlohmann::json::parse(cli::format_plan(p38, true));
         SEPPIA_TEST_EQ(j38.at("expert_backing").get<std::string>(), std::string("file_mmap"));
         SEPPIA_TEST_EQ(j38.at("expert_mmap_bytes").get<std::size_t>(), p38.expert_mmap_bytes);
         SEPPIA_TEST_CHECK(!j38.at("lm_head_q6").get<bool>());
-        SEPPIA_TEST_CHECK(gpu::format_plan(p38, false).find("expert_backing=file_mmap") !=
+        SEPPIA_TEST_CHECK(cli::format_plan(p38, false).find("expert_backing=file_mmap") !=
                           std::string::npos);
 
         const auto p32 = gpu::plan_memory(rtx4090, host32, nc_fp, req);
@@ -1771,7 +1772,7 @@ void test_hybrid_spill_mode_and_weighted_slots() {
         SEPPIA_TEST_CHECK(p38_q6.cards[0].expert_slots_total >=
                           p38.cards[0].expert_slots_total + 250);
         SEPPIA_TEST_CHECK(p38_q6.expert_disjoint_host_bytes < p38.expert_disjoint_host_bytes);
-        SEPPIA_TEST_CHECK(gpu::format_plan(p38_q6, false).find("lm_head_q6=on") !=
+        SEPPIA_TEST_CHECK(cli::format_plan(p38_q6, false).find("lm_head_q6=on") !=
                           std::string::npos);
     }
 }
@@ -1984,7 +1985,7 @@ void test_elastic_full_24g_1m_and_resident_vs_spill_cliff() {
             SEPPIA_TEST_EQ(elastic_layers, 40);
             SEPPIA_TEST_EQ(plan.expert_layers.front().ram_slots, 256);
             SEPPIA_TEST_EQ(plan.expert_layers.back().ram_slots, 256);
-            const auto pj = nlohmann::json::parse(gpu::format_plan(plan, true));
+            const auto pj = nlohmann::json::parse(cli::format_plan(plan, true));
             SEPPIA_TEST_EQ(pj.at("elastic_layers").get<int>(), 40);
         }
     }
@@ -3242,7 +3243,7 @@ void test_wave_r2_pin_budget_conservation_uma_and_seal2_probe() {
                 embed_pin + plan.expert_ram_bytes + plan.ple_host_ram_bytes +
                 plan.host_kv_budget_bytes + plan.runtime_pin_overhead_bytes;
             SEPPIA_TEST_CHECK(total_pinned <= pin_cap);
-            const auto j = nlohmann::json::parse(gpu::format_plan(plan, true));
+            const auto j = nlohmann::json::parse(cli::format_plan(plan, true));
             SEPPIA_TEST_EQ(j.at("runtime_pin_overhead_bytes").get<std::size_t>(),
                            plan.runtime_pin_overhead_bytes);
         }
@@ -3843,7 +3844,7 @@ void test_kv_resident_planner_matrix() {
         SEPPIA_TEST_CHECK(plan16k.uses_kv_resident());
         SEPPIA_TEST_EQ(plan16k.kv_elastic_reclaimable_bytes, std::size_t{0});
         SEPPIA_TEST_EQ(plan16k.host_kv_budget_bytes, std::size_t{0});
-        SEPPIA_TEST_EQ(plan16k.host_kv_disable_reason, std::string("kv_resident_active"));
+        SEPPIA_TEST_EQ(plan16k.host_kv_disable_reason, gpu::KvDisableReason::kv_resident_active);
 
         gpu::PlanRequest req1m = req16k;
         req1m.ctx = {gpu::CtxMode::fixed, 1048576};
@@ -3854,7 +3855,7 @@ void test_kv_resident_planner_matrix() {
         SEPPIA_TEST_EQ(plan1m.fitted_ctx_tokens, 1048576);
         SEPPIA_TEST_EQ(plan1m.kv_elastic_reclaimable_bytes, std::size_t{0});
         SEPPIA_TEST_EQ(plan1m.host_kv_budget_bytes, std::size_t{0});
-        SEPPIA_TEST_EQ(plan1m.host_kv_disable_reason, std::string("kv_resident_active"));
+        SEPPIA_TEST_EQ(plan1m.host_kv_disable_reason, gpu::KvDisableReason::kv_resident_active);
         SEPPIA_TEST_EQ(plan1m.cards[0].expert_slots_total, plan16k.cards[0].expert_slots_total);
 
         bool has_prepare_pin = false;
@@ -3963,7 +3964,7 @@ void test_kv_resident_planner_matrix() {
             gpu::plan_memory(std::span(&dev_uma, 1), host64, dense_fit_fp, req_uma);
         SEPPIA_TEST_CHECK(plan_uma.is_feasible);
         SEPPIA_TEST_CHECK(!plan_uma.uses_kv_resident());
-        SEPPIA_TEST_EQ(plan_uma.kv_resident_disable_reason, std::string("unified_memory"));
+        SEPPIA_TEST_EQ(plan_uma.kv_resident_disable_reason, gpu::KvDisableReason::unified_memory);
 
         req_uma.kv_resident_mode = gpu::KvResidentMode::fixed;
         req_uma.kv_resident_tokens = 32768;
@@ -3985,7 +3986,8 @@ void test_kv_resident_planner_matrix() {
             gpu::plan_memory(std::span(&dev_nomap, 1), host64, dense_fit_fp, req_nomap);
         SEPPIA_TEST_CHECK(plan_auto.is_feasible);
         SEPPIA_TEST_CHECK(!plan_auto.uses_kv_resident());
-        SEPPIA_TEST_EQ(plan_auto.kv_resident_disable_reason, std::string("no_mapped_host_memory"));
+        SEPPIA_TEST_EQ(plan_auto.kv_resident_disable_reason,
+                       gpu::KvDisableReason::no_mapped_host_memory);
 
         req_nomap.kv_resident_mode = gpu::KvResidentMode::fixed;
         req_nomap.kv_resident_tokens = 32768;
@@ -4007,7 +4009,7 @@ void test_kv_resident_planner_matrix() {
         SEPPIA_TEST_CHECK(plan_seal_auto.is_feasible);
         SEPPIA_TEST_CHECK(!plan_seal_auto.uses_kv_resident());
         SEPPIA_TEST_EQ(plan_seal_auto.kv_resident_disable_reason,
-                       std::string("kv_resident_sealed_unsupported"));
+                       gpu::KvDisableReason::sealed_unsupported);
 
         req_seal.kv_resident_mode = gpu::KvResidentMode::fixed;
         req_seal.kv_resident_tokens = 32768;
@@ -4743,7 +4745,7 @@ void test_format_plan_json_emits_wddm_parking_and_pin_limit() {
     SEPPIA_TEST_CHECK(!p_linux.is_wddm);
     SEPPIA_TEST_CHECK(p_linux.vmm_ram_parking);
     SEPPIA_TEST_EQ(p_linux.host_pin_limit_bytes, host_linux.pin_limit_bytes);
-    const auto j_linux = nlohmann::json::parse(gpu::format_plan(p_linux, true));
+    const auto j_linux = nlohmann::json::parse(cli::format_plan(p_linux, true));
     const bool linux_wddm = j_linux.at("is_wddm").get<bool>();
     const bool linux_park = j_linux.at("vmm_ram_parking").get<bool>();
     const std::size_t linux_pin = j_linux.at("host_pin_limit_bytes").get<std::size_t>();
@@ -4761,7 +4763,7 @@ void test_format_plan_json_emits_wddm_parking_and_pin_limit() {
     SEPPIA_TEST_CHECK(p_wddm.is_wddm);
     SEPPIA_TEST_CHECK(!p_wddm.vmm_ram_parking);
     SEPPIA_TEST_EQ(p_wddm.host_pin_limit_bytes, host_wddm.pin_limit_bytes);
-    const auto j_wddm = nlohmann::json::parse(gpu::format_plan(p_wddm, true));
+    const auto j_wddm = nlohmann::json::parse(cli::format_plan(p_wddm, true));
     const bool wddm_wddm = j_wddm.at("is_wddm").get<bool>();
     const bool wddm_park = j_wddm.at("vmm_ram_parking").get<bool>();
     const std::size_t wddm_pin = j_wddm.at("host_pin_limit_bytes").get<std::size_t>();
@@ -4962,7 +4964,7 @@ void test_issue640_infeasible_plan_diagnostic_format_and_cards() {
     SEPPIA_TEST_CHECK(plan.cards[0].vram_floor_bytes > 0);
     SEPPIA_TEST_EQ(plan.cards[0].estimated_free_vram_bytes, 7 * k_gib);
 
-    const std::string text = gpu::format_plan(plan, false);
+    const std::string text = cli::format_plan(plan, false);
     SEPPIA_TEST_CHECK(text.find("GPU Memory Plan: INFEASIBLE") != std::string::npos);
     SEPPIA_TEST_CHECK(text.find("requested_kv_format=seal3") != std::string::npos);
     SEPPIA_TEST_CHECK(text.find("  kv_format=") == std::string::npos);
@@ -4973,7 +4975,7 @@ void test_issue640_infeasible_plan_diagnostic_format_and_cards() {
     SEPPIA_TEST_CHECK(text.find("residency:") == std::string::npos);
     SEPPIA_TEST_CHECK(text.find("spec:") == std::string::npos);
 
-    const auto j = nlohmann::json::parse(gpu::format_plan(plan, true));
+    const auto j = nlohmann::json::parse(cli::format_plan(plan, true));
     SEPPIA_TEST_CHECK(!j.at("is_feasible").get<bool>());
     SEPPIA_TEST_EQ(j.at("resolved_kv_format").get<std::string>(), std::string("seal3"));
     SEPPIA_TEST_EQ(j.at("resident_layers").get<int>(), 0);

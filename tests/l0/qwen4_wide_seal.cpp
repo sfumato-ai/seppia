@@ -1,7 +1,7 @@
 #include "gguf_writer.h"
 #include "l0_harness.h"
 
-#include "core/dma_batch.h"
+#include "cuda/dma.h"
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "models/common/spec/suffix.h"

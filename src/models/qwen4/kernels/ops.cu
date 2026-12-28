@@ -3,7 +3,7 @@
 #include "models/qwen4/kernels/ple_tree.h"
 #include "models/common/hybrid/kernels/device.cuh"
 
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/attn/gqa_common.cuh"

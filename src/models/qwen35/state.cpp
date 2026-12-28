@@ -2,7 +2,7 @@
 
 #include "core/bump.h"
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
@@ -12,7 +12,7 @@
 #include "kernels/moe/nvfp4_decode.h"
 #include "models/common/footprint.h"
 #include "models/common/vision/layout.h"
-#include "models/common/vram_reclaim.h"
+#include "models/common/reclaim.h"
 #include "models/common/weight_layout.h"
 #include "nn/moe.h"
 #include "seppia/vram.h"
@@ -55,6 +55,7 @@ model::ElasticKvArgs Model::elastic_kv_args(bool invalidate_graphs) {
     return model::ElasticKvArgs{
         .moe_cache = &weights_->moe_cache,
         .spill_moe = weights_->spill_moe.get(),
+        .model = invalidate_graphs ? this : nullptr,
         .drafter = drafter_,
         .stream = stream_.get(),
         .aux_sync_streams = aux_sync_streams_,
@@ -62,9 +63,6 @@ model::ElasticKvArgs Model::elastic_kv_args(bool invalidate_graphs) {
         .retry_vram_floor_bytes = retry_floor,
         .is_wddm = is_wddm,
         .log_prefix = "qwen35",
-        .on_invalidate_graphs =
-            invalidate_graphs ? std::function<void()>{[this] { clear_all_graphs(); }}
-                              : std::function<void()>{},
     };
 }
 

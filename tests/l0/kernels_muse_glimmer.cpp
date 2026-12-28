@@ -1,8 +1,8 @@
 #include "l0_harness.h"
 
 #include "core/convert.h"
-#include "core/cuda_check.h"
-#include "core/memory.h"
+#include "cuda/check.h"
+#include "cuda/buffer.h"
 #include "core/os.h"
 #include "kernels/blas/blas.h"
 #include "kernels/head/head.h"

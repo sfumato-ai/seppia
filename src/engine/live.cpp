@@ -1,19 +1,19 @@
 #include "engine/live.h"
 
-#include "core/capacity.h"
+#include "cuda/probe.h"
 #include "core/checked.h"
 #include "core/check.h"
-#include "core/cuda_check.h"
-#include "core/dma_batch.h"
-#include "core/graph.h"
-#include "core/heap.h"
+#include "cuda/check.h"
+#include "cuda/dma.h"
+#include "cuda/graph.h"
+#include "cuda/heap.h"
 #include "core/log.h"
 #include "core/math.h"
-#include "core/memory.h"
+#include "cuda/buffer.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
-#include "core/stream.h"
+#include "cuda/stream.h"
 #include "edit/edit.h"
 #include "engine/kv_state.h"
 #include "engine/loop.h"
@@ -23,7 +23,7 @@
 #include "image/image.h"
 #include "kernels/blas/blas.h"
 #include "models/common/dflash2_config.h"
-#include "models/common/elastic_vmm.h"
+#include "models/common/elastic.h"
 #include "models/common/hybrid.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
@@ -31,7 +31,7 @@
 #include "models/common/spec/policy.h"
 #include "nn/embedding.h"
 #include "seppia/engine.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "seppia/vram.h"
 
 #include "runtime_headers.inc"
@@ -121,23 +121,8 @@ MemoryPlanResult plan_engine_memory(const Options& options, bool enable_spec,
     register_builtin_models();
     auto hardware = probe_live_hardware(options);
     hardware.pressures = pressures;
-    Options plan_options = options;
-    if (plan_options.vram_budget_bytes > 0) {
-        const std::size_t proc_used =
-            cuda::process_usage_bytes(options.device_index).value_or(0);
-        const std::size_t reserved_cap_overhead =
-            vram::sat_add(proc_used, vram::k_min_safety_bytes);
-        if (reserved_cap_overhead < plan_options.vram_budget_bytes) {
-            plan_options.vram_budget_bytes -= reserved_cap_overhead;
-        }
-    }
-    auto result = plan_model_memory(plan_options, models::detect_model(options.model_path),
-                                    hardware, enable_spec);
-    if (options.vram_budget_bytes > 0) {
-        result.resolved.options.vram_budget_bytes = options.vram_budget_bytes;
-        result.plan.vram_budget_bytes = options.vram_budget_bytes;
-    }
-    return result;
+    return plan_model_memory(options, models::detect_model(options.model_path), hardware,
+                             enable_spec);
 }
 
 namespace {
@@ -204,7 +189,7 @@ class LiveEngine final : public Engine {
     }
     models::RuntimeConfig admit_base(const Options& options, const MemoryPlanResult& selection) {
         const auto& resolved = selection.resolved;
-        if (selection.plan.kv_resident_disable_reason == "kv_resident_sealed_unsupported") {
+        if (selection.plan.kv_resident_disable_reason == gpu::KvDisableReason::sealed_unsupported) {
             engine_perf_.note_engine("kv_resident_sealed_unsupported",
                                      "sealed KV format is incompatible with --kv-resident auto",
                                      perf::NoteSeverity::info);
@@ -304,6 +289,7 @@ class LiveEngine final : public Engine {
         const auto& detected = selection.detected;
         const auto& plan = selection.plan;
         const std::size_t vram_floor = cfg.vram_floor_bytes;
+        const std::size_t steady_vram_floor = cfg.inference_vram_floor_bytes();
 
         log::progress("load", "done=0 total=0 label=warmup");
 
@@ -377,7 +363,7 @@ class LiveEngine final : public Engine {
         loop_cfg.itl_target_ms = resolved.options.itl_target_ms;
         loop_cfg.idle_vmm_reclaim_ms =
             engine::resolve_idle_vmm_reclaim_ms(resolved.options.kv_idle_reclaim_ms);
-        loop_cfg.vram_floor_bytes = vram_floor;
+        loop_cfg.vram_floor_bytes = steady_vram_floor;
         loop_cfg.use_multi_slot_spec = resolved.options.use_multi_slot_spec;
         loop_cfg.cache_isolation = resolved.options.cache_isolation;
         loop_cfg.kv_layout = plan.kv_layout;
@@ -514,6 +500,9 @@ class LiveEngine final : public Engine {
                     });
                 cache->runtime_headroom_bytes = vram::k_min_safety_bytes;
                 if (fill_plan.should_fill) {
+                    const bool was_offloaded_before_fill =
+                        runtime_->batch_spec().has_offloaded_experts;
+                    bool prepared_after_fill = false;
                     auto fill_budget = std::make_unique<admission::Ledger::Budget>(
                         charges,
                         std::vector<admission::Ledger::Ceiling>{
@@ -526,6 +515,7 @@ class LiveEngine final : public Engine {
                             if (direct) fill_budget.reset();
                             runtime_->bind_expert_dispatch(direct, trim_inactive);
                             prepare_worker(committed_plan_.pool, steady_primary_floor, use_graphs);
+                            if (direct) prepared_after_fill = true;
                             if (!direct && !fill_budget) {
                                 charges.refresh(cuda::observe_memory);
                                 const auto dev_retry = charges.inspect(
@@ -549,6 +539,11 @@ class LiveEngine final : public Engine {
                             }
                         },
                         fill_plan.allow_direct);
+                    if (use_graphs && !prepared_after_fill && was_offloaded_before_fill &&
+                        !runtime_->batch_spec().has_offloaded_experts) {
+                        fill_budget.reset();
+                        prepare_worker(committed_plan_.pool, steady_primary_floor, use_graphs);
+                    }
                 } else {
                     cache->finalize_floor_slots();
                 }
@@ -567,28 +562,29 @@ class LiveEngine final : public Engine {
                         dev_after ? std::max(dev_after->account.owned_bytes,
                                              dev_after->account.observed_used_bytes)
                                   : std::size_t{0};
+                    const std::size_t ram_headroom =
+                        cuda::available_ram_above_floor(vram::k_min_host_headroom_bytes);
                     const std::size_t pin_headroom =
                         (pin_after && pin_after->account.cap_bytes)
                             ? vram::sat_sub(*pin_after->account.cap_bytes,
                                             pin_after->account.owned_bytes)
-                            : cuda::available_ram_above_floor(vram::k_min_host_headroom_bytes);
-                    const int provable_max_pages = plan::reconcile_post_capture_pages(
-                        plan::PostCaptureReconcileInput{
-                            .planned_reserved_pages = committed_plan_.pool.reserved_kv_pages,
-                            .initial_mapped_pages = committed_plan_.pool.initial_kv_pages,
-                            .free_vram_bytes = free_vram,
-                            .steady_floor_bytes = steady_primary_floor,
-                            .cap_bytes = cap,
-                            .observed_used_bytes = obs_used,
-                            .vmm_granularity_bytes = vmm_granularity_bytes,
-                            .elastic_reclaimable_bytes =
-                                committed_plan_.kv_elastic_reclaimable_bytes,
-                            .kv_layout = committed_plan_.kv_layout,
-                            .uses_kv_resident = committed_plan_.uses_kv_resident(),
-                            .host_pin_headroom_bytes = pin_headroom,
-                            .is_wddm = is_wddm,
-                            .is_auto_ctx = true,
-                        });
+                            : ram_headroom;
+                    const int provable_max_pages = mem::reconcile_pages(mem::ReconcileInput{
+                        .planned_reserved_pages = committed_plan_.pool.reserved_kv_pages,
+                        .initial_mapped_pages = committed_plan_.pool.initial_kv_pages,
+                        .free_vram_bytes = free_vram,
+                        .steady_floor_bytes = steady_primary_floor,
+                        .cap_bytes = cap,
+                        .observed_used_bytes = obs_used,
+                        .vmm_granularity_bytes = vmm_granularity_bytes,
+                        .elastic_reclaimable_bytes = committed_plan_.kv_elastic_reclaimable_bytes,
+                        .kv_layout = committed_plan_.kv_layout,
+                        .uses_kv_resident = committed_plan_.uses_kv_resident(),
+                        .host_pin_headroom_bytes = pin_headroom,
+                        .host_ram_headroom_bytes = ram_headroom,
+                        .host_page_bytes = os::page_size_bytes(),
+                        .is_auto_ctx = true,
+                    });
                     if (provable_max_pages < committed_plan_.pool.reserved_kv_pages) {
                         const int pt = std::max(1, runtime_->batch_spec().page_tokens);
                         const int new_ctx = provable_max_pages * pt;
@@ -631,9 +627,9 @@ class LiveEngine final : public Engine {
                                         : std::pair<std::size_t, std::size_t>{0, 0};
         };
         host_ops.query_vram_headroom_bytes = [dev = device_index_,
-                                              vram_floor]() -> std::optional<std::size_t> {
+                                              steady_vram_floor]() -> std::optional<std::size_t> {
             try {
-                return cuda::available_vram_above_floor(dev, vram_floor);
+                return cuda::available_vram_above_floor(dev, steady_vram_floor);
             } catch (...) {
                 return std::nullopt;
             }

@@ -1,6 +1,6 @@
 #include "l0_harness.h"
 
-#include "core/l2_window.h"
+#include "cuda/l2_window.h"
 #include "kernels/attn/attn.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/attn/mla.h"

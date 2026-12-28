@@ -1,8 +1,8 @@
 #include "l0_harness.h"
 
 #include "core/convert.h"
-#include "core/l2_window.h"
-#include "core/memory.h"
+#include "cuda/l2_window.h"
+#include "cuda/buffer.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"

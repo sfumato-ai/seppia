@@ -9,7 +9,7 @@
 #include "models/qwen4/ple.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "gguf_writer.h"
 #include "test_support.h"
 

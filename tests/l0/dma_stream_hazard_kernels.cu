@@ -1,6 +1,6 @@
 #include "dma_stream_hazard_kernels.h"
 
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 
 #include <cuda_runtime.h>
 

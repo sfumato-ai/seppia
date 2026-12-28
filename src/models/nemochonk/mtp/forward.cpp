@@ -1,15 +1,15 @@
 #include "models/nemochonk/mtp.h"
 
-#include "core/admission.h"
-#include "core/arena.h"
+#include "mem/admission.h"
+#include "cuda/arena.h"
 #include "core/bump.h"
-#include "core/capacity.h"
+#include "cuda/probe.h"
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
-#include "core/memory.h"
+#include "cuda/buffer.h"
 #include "core/perf.h"
-#include "core/stream.h"
+#include "cuda/stream.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
@@ -218,9 +218,8 @@ struct MtpBackend {
         const std::size_t n_blocks =
             static_cast<std::size_t>(src.rows) * static_cast<std::size_t>(src.cols / 32);
         const std::size_t need_bytes = n_blocks * 18u;
-        constexpr std::size_t k_headroom_bytes = std::size_t{256} << 20;
-        const std::size_t usable = cuda::available_vram_above_floor(
-            -1, rt.runtime_cfg().vram_floor_bytes + k_headroom_bytes);
+        const std::size_t usable =
+            cuda::available_vram_above_floor(-1, rt.runtime_cfg().vram_floor_bytes);
         if (usable < need_bytes) {
             perf::state().note("mtp_q4_head_oom",
                                "nemochonk::mtp: Q4_0 draft head skipped (low VRAM)");

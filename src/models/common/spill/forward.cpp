@@ -1,22 +1,22 @@
 #include "models/common/spill_moe.h"
 
-#include "core/capacity.h"
+#include "cuda/probe.h"
 #include "core/check.h"
 #include "core/checked.h"
-#include "core/cuda_check.h"
-#include "core/dma_batch.h"
-#include "core/doorbell.h"
-#include "core/heap.h"
+#include "cuda/check.h"
+#include "cuda/dma.h"
+#include "cuda/doorbell.h"
+#include "cuda/heap.h"
 #include "core/log.h"
 #include "core/math.h"
-#include "core/memory.h"
+#include "cuda/buffer.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "core/pinned_ring.h"
-#include "core/stream.h"
-#include "core/vmm.h"
+#include "cuda/pinned_ring.h"
+#include "cuda/stream.h"
+#include "cuda/vmm.h"
 #include "kernels/moe/spill_ring.h"
-#include "models/common/elastic_vmm.h"
+#include "models/common/elastic.h"
 
 #include <cuda_runtime.h>
 
@@ -2132,7 +2132,7 @@ void SpillMoe::fill(Stream stream) {
         }
         verify();
     };
-    const model::CacheFillResult fill_res = model::execute_cache_fill(
+    const model::CacheFillResult fill_res = model::fill_cache(
         impl.cfg.device_id, view.layers, view.planes, observe, grow_to, shrink_to);
     const auto& counts = fill_res.committed_counts;
     if (fill_res.partial) {
@@ -2257,14 +2257,8 @@ void SpillMoe::restore_slots(std::span<const int> counts, Stream stream,
     for (auto& mp : view.planes) {
         mp.max_slots = view.layers[mp.layer_index].max_slots;
     }
-    const model::ElasticStepInput input{.shrink = true, .device = impl_->cfg.device_id};
-    const auto applied = view.apply(
-        input, {}, view.heaps, reservoir, stream, {}, {}, {}, {},
-        [&]() {
-            auto cur = cache_view();
-            for (auto& mp : cur.planes) mp.max_slots = view.layers[mp.layer_index].max_slots;
-            return cur.planes;
-        });
+    const auto applied =
+        model::elastic_restore_moe_view(view, impl_->cfg.device_id, reservoir, stream, this);
     if (applied.applied && !applied.plan.counts.empty()) commit_slots(applied.plan.counts, stream);
     if (!std::ranges::equal(applied.applied ? applied.plan.counts : view.live, counts)) {
         perf::state().note("expert_restore_pressure", "retained a partial spill cache");

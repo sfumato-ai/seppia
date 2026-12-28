@@ -1,8 +1,8 @@
 #include "l0_harness.h"
 
-#include "core/capacity.h"
-#include "core/cuda_check.h"
-#include "core/memory.h"
+#include "cuda/probe.h"
+#include "cuda/check.h"
+#include "cuda/buffer.h"
 #include "core/os.h"
 #include "core/perf.h"
 #include "models/common/expert_tier.h"

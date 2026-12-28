@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "seppia/draft.h"
 #include "seppia/types.h"
 

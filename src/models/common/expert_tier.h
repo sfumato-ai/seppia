@@ -1,13 +1,13 @@
 #pragma once
 
-#include "core/dma_batch.h"
-#include "core/heap.h"
-#include "core/memory.h"
+#include "cuda/dma.h"
+#include "cuda/heap.h"
+#include "cuda/buffer.h"
 #include "core/os.h"
-#include "core/stream.h"
+#include "cuda/stream.h"
 #include "kernels/moe/cache.h"
 #include "models/common/expert_tier_plan.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "seppia/types.h"
 
 #include <array>

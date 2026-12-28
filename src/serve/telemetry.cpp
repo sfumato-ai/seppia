@@ -2,7 +2,7 @@
 
 #include "core/log.h"
 #include "core/os.h"
-#include "core/os/nvml.h"
+#include "cuda/nvml.h"
 #include "core/parse.h"
 
 #include <algorithm>
@@ -42,7 +42,7 @@ std::optional<double> sample_cpu_pct() noexcept {
 }
 
 struct TelemetryDevices {
-    std::array<os::NvmlDevice, k_max_gpus> devices{};
+    std::array<cuda::NvmlDevice, k_max_gpus> devices{};
     int device_count = 0;
     mutable std::array<std::atomic<bool>, k_max_gpus> ecc_unsupported{};
     mutable std::array<std::atomic<bool>, k_max_gpus> throttle_unsupported{};
@@ -52,7 +52,7 @@ struct TelemetryDevices {
 struct PciBusMap {
     std::mutex mu;
     std::array<std::string, k_max_gpus> ids{};
-    std::array<os::NvmlDevice, k_max_gpus> handles{};
+    std::array<cuda::NvmlDevice, k_max_gpus> handles{};
     std::array<bool, k_max_gpus> resolved{};
     int count = 0;
 };
@@ -76,7 +76,7 @@ const TelemetryDevices& telemetry_devices() noexcept {
     static const std::unique_ptr<TelemetryDevices> state = [] {
         auto ptr = std::make_unique<TelemetryDevices>();
         TelemetryDevices& out = *ptr;
-        const os::NvmlClient& nvml = os::nvml_client();
+        const cuda::NvmlClient& nvml = cuda::nvml_client();
         if (!nvml.is_ready() || !nvml.has_device_by_index()) {
             warn_nvml_unavailable();
             return ptr;
@@ -87,13 +87,13 @@ const TelemetryDevices& telemetry_devices() noexcept {
         if (!parsed.empty()) {
             for (const VisibleDevice& dev : parsed) {
                 if (out.device_count >= k_max_gpus || !nvml.is_ready()) break;
-                os::NvmlDevice handle = nullptr;
+                cuda::NvmlDevice handle = nullptr;
                 bool ok = false;
                 if (dev.is_uuid && nvml.has_device_by_uuid()) {
-                    ok = nvml.device_by_uuid(dev.uuid.c_str(), &handle) == os::k_nvml_success &&
+                    ok = nvml.device_by_uuid(dev.uuid.c_str(), &handle) == cuda::k_nvml_success &&
                          handle != nullptr;
                 } else if (!dev.is_uuid) {
-                    ok = nvml.device_by_index(dev.index, &handle) == os::k_nvml_success &&
+                    ok = nvml.device_by_index(dev.index, &handle) == cuda::k_nvml_success &&
                          handle != nullptr;
                 }
                 if (ok) {
@@ -102,18 +102,18 @@ const TelemetryDevices& telemetry_devices() noexcept {
             }
         } else if (visible.empty()) {
             unsigned int count = 0;
-            if (nvml.has_device_count() && nvml.device_count(&count) == os::k_nvml_success) {
+            if (nvml.has_device_count() && nvml.device_count(&count) == cuda::k_nvml_success) {
                 const unsigned int capped =
                     std::min<unsigned int>(count, static_cast<unsigned int>(k_max_gpus));
                 for (unsigned int i = 0; i < capped && nvml.is_ready(); ++i) {
-                    os::NvmlDevice handle = nullptr;
-                    if (nvml.device_by_index(i, &handle) == os::k_nvml_success && handle != nullptr) {
+                    cuda::NvmlDevice handle = nullptr;
+                    if (nvml.device_by_index(i, &handle) == cuda::k_nvml_success && handle != nullptr) {
                         out.devices[static_cast<std::size_t>(out.device_count++)] = handle;
                     }
                 }
             } else if (nvml.is_ready()) {
-                os::NvmlDevice handle = nullptr;
-                if (nvml.device_by_index(0, &handle) == os::k_nvml_success && handle != nullptr) {
+                cuda::NvmlDevice handle = nullptr;
+                if (nvml.device_by_index(0, &handle) == cuda::k_nvml_success && handle != nullptr) {
                     out.devices[0] = handle;
                     out.device_count = 1;
                 }
@@ -140,7 +140,7 @@ SystemMetrics sample_system() {
     return out;
 }
 
-os::NvmlDevice resolve_nvml_device(const os::NvmlClient& nvml, const TelemetryDevices& devs,
+cuda::NvmlDevice resolve_nvml_device(const cuda::NvmlClient& nvml, const TelemetryDevices& devs,
                                    int device_index) noexcept {
     if (device_index < 0 || device_index >= k_max_gpus || !nvml.is_ready()) return nullptr;
     const auto idx = static_cast<std::size_t>(device_index);
@@ -149,10 +149,10 @@ os::NvmlDevice resolve_nvml_device(const os::NvmlClient& nvml, const TelemetryDe
         std::lock_guard<std::mutex> lk(map.mu);
         if (device_index < map.count && !map.ids[idx].empty()) {
             if (!map.resolved[idx]) {
-                os::NvmlDevice handle = nullptr;
-                const os::NvmlReturn rc = nvml.device_by_pci(map.ids[idx].c_str(), &handle);
+                cuda::NvmlDevice handle = nullptr;
+                const cuda::NvmlReturn rc = nvml.device_by_pci(map.ids[idx].c_str(), &handle);
                 if (!nvml.is_ready()) return nullptr;
-                map.handles[idx] = (rc == os::k_nvml_success) ? handle : nullptr;
+                map.handles[idx] = (rc == cuda::k_nvml_success) ? handle : nullptr;
                 map.resolved[idx] = true;
             }
             if (map.handles[idx] != nullptr) return map.handles[idx];
@@ -222,16 +222,16 @@ std::vector<VisibleDevice> parse_visible_devices(std::string_view env_value) {
 GpuMetrics sample_gpu(int device_index) noexcept {
     GpuMetrics out{};
     if (device_index < 0 || device_index >= k_max_gpus) return out;
-    const os::NvmlClient& nvml = os::nvml_client();
+    const cuda::NvmlClient& nvml = cuda::nvml_client();
     const TelemetryDevices& devs = telemetry_devices();
     if (!nvml.is_ready() || !devs.has_source) return out;
     const auto idx = static_cast<std::size_t>(device_index);
-    os::NvmlDevice dev = resolve_nvml_device(nvml, devs, device_index);
+    cuda::NvmlDevice dev = resolve_nvml_device(nvml, devs, device_index);
     if (!dev || !nvml.is_ready()) return out;
 
     if (nvml.has_utilization_rates()) {
-        os::NvmlUtilization u{};
-        if (nvml.utilization_rates(dev, &u) == os::k_nvml_success) {
+        cuda::NvmlUtilization u{};
+        if (nvml.utilization_rates(dev, &u) == cuda::k_nvml_success) {
             out.util_pct = static_cast<int>(std::min(u.gpu, 100U));
             out.mem_util_pct = static_cast<int>(std::min(u.memory, 100U));
         } else if (!nvml.is_ready()) {
@@ -240,7 +240,7 @@ GpuMetrics sample_gpu(int device_index) noexcept {
     }
     if (nvml.has_power_usage()) {
         unsigned int mw = 0;
-        if (nvml.power_usage(dev, &mw) == os::k_nvml_success) {
+        if (nvml.power_usage(dev, &mw) == cuda::k_nvml_success) {
             out.power_w = static_cast<double>(mw) / 1000.0;
         } else if (!nvml.is_ready()) {
             return {};
@@ -248,7 +248,7 @@ GpuMetrics sample_gpu(int device_index) noexcept {
     }
     if (nvml.has_power_limit()) {
         unsigned int mw = 0;
-        if (nvml.power_limit(dev, &mw) == os::k_nvml_success) {
+        if (nvml.power_limit(dev, &mw) == cuda::k_nvml_success) {
             out.power_limit_w = static_cast<double>(mw) / 1000.0;
         } else if (!nvml.is_ready()) {
             return {};
@@ -256,15 +256,15 @@ GpuMetrics sample_gpu(int device_index) noexcept {
     }
     if (nvml.has_temperature()) {
         unsigned int temp = 0;
-        if (nvml.temperature(dev, os::k_nvml_temperature_gpu, &temp) == os::k_nvml_success) {
+        if (nvml.temperature(dev, cuda::k_nvml_temperature_gpu, &temp) == cuda::k_nvml_success) {
             out.temp_c = static_cast<int>(temp);
         } else if (!nvml.is_ready()) {
             return {};
         }
     }
     if (nvml.has_memory_info()) {
-        os::NvmlMemory mem{};
-        if (nvml.memory_info(dev, &mem) == os::k_nvml_success) {
+        cuda::NvmlMemory mem{};
+        if (nvml.memory_info(dev, &mem) == cuda::k_nvml_success) {
             out.vram_used_bytes = static_cast<uint64_t>(mem.used);
             out.vram_total_bytes = static_cast<uint64_t>(mem.total);
         } else if (!nvml.is_ready()) {
@@ -274,27 +274,27 @@ GpuMetrics sample_gpu(int device_index) noexcept {
     if (nvml.has_total_ecc_errors() && !devs.ecc_unsupported[idx].load(std::memory_order_acquire)) {
         unsigned long long corr = 0;
         unsigned long long uncorr = 0;
-        const os::NvmlReturn rc_c =
-            nvml.total_ecc_errors(dev, os::k_nvml_ecc_corrected, os::k_nvml_volatile_ecc, &corr);
+        const cuda::NvmlReturn rc_c =
+            nvml.total_ecc_errors(dev, cuda::k_nvml_ecc_corrected, cuda::k_nvml_volatile_ecc, &corr);
         if (!nvml.is_ready()) return {};
-        const os::NvmlReturn rc_u = nvml.total_ecc_errors(
-            dev, os::k_nvml_ecc_uncorrected, os::k_nvml_volatile_ecc, &uncorr);
+        const cuda::NvmlReturn rc_u = nvml.total_ecc_errors(
+            dev, cuda::k_nvml_ecc_uncorrected, cuda::k_nvml_volatile_ecc, &uncorr);
         if (!nvml.is_ready()) return {};
-        if (rc_c == os::k_nvml_err_not_supported && rc_u == os::k_nvml_err_not_supported) {
+        if (rc_c == cuda::k_nvml_err_not_supported && rc_u == cuda::k_nvml_err_not_supported) {
             devs.ecc_unsupported[idx].store(true, std::memory_order_release);
         } else {
-            if (rc_c == os::k_nvml_success) out.ecc_corrected = static_cast<uint64_t>(corr);
-            if (rc_u == os::k_nvml_success) out.ecc_uncorrected = static_cast<uint64_t>(uncorr);
+            if (rc_c == cuda::k_nvml_success) out.ecc_corrected = static_cast<uint64_t>(corr);
+            if (rc_u == cuda::k_nvml_success) out.ecc_uncorrected = static_cast<uint64_t>(uncorr);
         }
     }
     if (nvml.has_clocks_throttle_reasons() &&
         !devs.throttle_unsupported[idx].load(std::memory_order_acquire)) {
         unsigned long long mask = 0;
-        const os::NvmlReturn rc = nvml.clocks_throttle_reasons(dev, &mask);
+        const cuda::NvmlReturn rc = nvml.clocks_throttle_reasons(dev, &mask);
         if (!nvml.is_ready()) return {};
-        if (rc == os::k_nvml_success) {
+        if (rc == cuda::k_nvml_success) {
             decode_throttle_mask(static_cast<uint64_t>(mask), out);
-        } else if (rc == os::k_nvml_err_not_supported) {
+        } else if (rc == cuda::k_nvml_err_not_supported) {
             devs.throttle_unsupported[idx].store(true, std::memory_order_release);
         }
     }

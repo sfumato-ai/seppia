@@ -218,6 +218,33 @@ void* load_nvml_library() noexcept {
 #endif
 }
 
+#if defined(_MSC_VER)
+namespace {
+int seh_access_violation_filter(unsigned long code) noexcept {
+    return (code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR)
+               ? EXCEPTION_EXECUTE_HANDLER
+               : EXCEPTION_CONTINUE_SEARCH;
+}
+}  // namespace
+
+__declspec(noinline) int invoke_seh_guarded(int (*fn)(void*) noexcept, void* arg,
+                                            bool* faulted_out, int fault_return) noexcept {
+    __try {
+        return fn(arg);
+    } __except (seh_access_violation_filter(GetExceptionCode())) {
+        if (faulted_out != nullptr) *faulted_out = true;
+        return fault_return;
+    }
+}
+#else
+int invoke_seh_guarded(int (*fn)(void*) noexcept, void* arg, bool* faulted_out,
+                       int fault_return) noexcept {
+    (void)faulted_out;
+    (void)fault_return;
+    return fn(arg);
+}
+#endif
+
 FdLimitInfo fd_limit_info() noexcept {
     FdLimitInfo info;
 #if defined(_WIN32)

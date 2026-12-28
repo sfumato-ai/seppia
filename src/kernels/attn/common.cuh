@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/attn/attn.h"

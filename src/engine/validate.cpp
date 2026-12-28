@@ -1,7 +1,7 @@
 #include "engine/validate.h"
 
-#include "core/cuda_check.h"
-#include "core/stream.h"
+#include "cuda/check.h"
+#include "cuda/stream.h"
 #include "edit/edit.h"
 #include "engine/live.h"
 #include "engine/options.h"

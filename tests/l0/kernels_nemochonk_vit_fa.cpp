@@ -1,5 +1,5 @@
 #include "core/convert.h"
-#include "core/memory.h"
+#include "cuda/buffer.h"
 #include "core/perf.h"
 #include "gguf_writer.h"
 #include "l0_harness.h"

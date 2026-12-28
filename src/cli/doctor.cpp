@@ -4,10 +4,10 @@
 #include "cli/commands.h"
 #include "cli/history.h"
 #include "cli/sfumato_ui.h"
-#include "core/capacity.h"
+#include "cuda/probe.h"
 #include "core/os.h"
 #include "core/parse.h"
-#include "kernels/common/l2.h"
+#include "cuda/device.h"
 #include "models/common/qcache.h"
 #include "seppia/engine.h"
 #include "seppia/gpu.h"
@@ -142,7 +142,7 @@ DoctorHistoryReport probe_history() {
 DoctorReport collect_doctor_report(int device, const fs::path& model_path) {
     DoctorReport r{};
     r.version = std::string(k_version);
-    r.build = BuildInfo::from(kernels::l2::cuda_toolkit_version(), kernels::l2::hints_enabled());
+    r.build = BuildInfo::from(cuda::cuda_toolkit_version(), cuda::l2_hints_enabled());
 #if defined(SEPPIA_HAS_SM120A) || defined(SEPPIA_HAS_SM120F)
     r.has_sm120a_build = true;
 #endif

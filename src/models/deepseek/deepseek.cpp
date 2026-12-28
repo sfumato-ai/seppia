@@ -1,10 +1,10 @@
 #include "models/deepseek/deepseek.h"
 #include "models/common/vision/layout.h"
-#include "models/common/vram_reclaim.h"
+#include "models/common/reclaim.h"
 
-#include "core/capacity.h"
+#include "cuda/probe.h"
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
@@ -336,10 +336,7 @@ int Model::grow_kv_pages(int target_pages, int min_target_pages) {
     ensure_state();
     const int mapped = state_->grow_kv_pages(
         target_pages, min_target_pages, cfg_.vram_floor_bytes, cfg_.required_vram_floor(),
-        cfg_.facts.is_wddm, bound_drafter_, stream_.get(),
-        [this] {
-            if (state_) state_->clear_graphs(stream_.get());
-        });
+        cfg_.facts.is_wddm, this, bound_drafter_, stream_.get());
     mapped_kv_pages_ = mapped;
     return mapped;
 }
@@ -348,10 +345,7 @@ int Model::shrink_kv_pages(int target_pages, bool release_to_driver) {
     if (!state_) return mapped_kv_pages_;
     const int mapped = state_->shrink_kv_pages(
         target_pages, release_to_driver, cfg_.vram_floor_bytes, cfg_.required_vram_floor(),
-        cfg_.facts.is_wddm, bound_drafter_, stream_.get(),
-        [this] {
-            if (state_) state_->clear_graphs(stream_.get());
-        });
+        cfg_.facts.is_wddm, this, bound_drafter_, stream_.get());
     mapped_kv_pages_ = mapped;
     return mapped;
 }
@@ -1105,8 +1099,7 @@ PrefillResult Model::prefill_layer_major(
         static_cast<std::size_t>(mask_stride) + sizeof(int32_t) + 1u;
     const std::size_t chunk_io_bytes =
         static_cast<std::size_t>(chunk_tokens) * (sizeof(int32_t) + hidden * sizeof(__nv_bfloat16));
-    const std::size_t raw_budget =
-        free_vram > (128u << 20) ? (free_vram - (128u << 20)) / 2u : 0u;
+    const std::size_t raw_budget = free_vram / 2u;
     const std::size_t budget_vram =
         raw_budget > chunk_io_bytes ? (raw_budget - chunk_io_bytes) : 0u;
     const int max_sb = std::clamp(
@@ -1403,8 +1396,9 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         ReclaimTargets targets{};
         targets.stream = stream_.get();
         targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
-        targets.required_floor = cfg_.inference_required_floor();
-        targets.clear_caches = [this] { clear_caches(); };
+        targets.mode =
+            cfg_.has_user_vram_limit ? ReclaimMode::strict_floor : ReclaimMode::advisory;
+        targets.model = this;
         vis_loan = reclaim_vram(targets, vis_need);
         VisionScratchGuard vis_guard(
             vision_.get(), stream_.get(),
@@ -1437,8 +1431,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         const std::size_t min_sb_bytes =
             std::size_t{64} * per_tok_bytes +
             static_cast<std::size_t>(chunk_tokens) *
-                (sizeof(int32_t) + static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16)) +
-            (std::size_t{64} << 20);
+                (sizeof(int32_t) + static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16));
         const std::size_t free_vram =
             cuda::try_available_vram_above_floor(-1, cfg_.vram_floor_bytes).value_or(0);
         if (free_vram >= min_sb_bytes) {

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/memory.h"
+#include "cuda/buffer.h"
 #include "models/common/vision/vit_merger_layout.h"
 #include "models/common/vision.h"
 #include "seppia/gpu_facts.h"

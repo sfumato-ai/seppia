@@ -1,13 +1,13 @@
 #include "models/muse_glimmer/internal.h"
 
-#include "core/capacity.h"
+#include "cuda/probe.h"
 #include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/convert.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
 #include "core/perf.h"
-#include "core/uploader.h"
+#include "cuda/uploader.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "lora/lora.h"
@@ -31,7 +31,6 @@ namespace seppia::models::muse_glimmer {
 namespace {
 
 constexpr std::size_t k_align = model::k_align_bytes;
-constexpr std::size_t k_tight_vram_headroom_bytes = std::size_t{1024} << 20;
 
 std::size_t estimate_dense_vram_bytes(const checkpoint::Bundle& bundle, bool is_gguf,
                                       std::string_view name, int rows, int cols) {
@@ -170,9 +169,8 @@ void Model::load_weights() {
     if (!place_on_host && !has_lora_embed) {
         const std::size_t usable_vram =
             cuda::available_vram_above_floor(-1, cfg_.vram_floor_bytes);
-        if (usable_vram > 0 &&
-            embed_est + non_embed_est + k_tight_vram_headroom_bytes > usable_vram &&
-            non_embed_est + (std::size_t{256} << 20) <= usable_vram) {
+        if (usable_vram > 0 && embed_est + non_embed_est > usable_vram &&
+            non_embed_est <= usable_vram) {
             place_on_host = true;
             perf::state().note("embed_host_auto",
                                "muse_glimmer: auto-mapped token_embd to host UVA for tight VRAM");

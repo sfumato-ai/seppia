@@ -1,8 +1,8 @@
 #include "models/deepseek/state.h"
 
-#include "core/admission.h"
+#include "mem/admission.h"
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/attn/sparse_indexer.h"
@@ -193,7 +193,7 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
 
     if (!kv_sources.empty()) {
         const int mapped = grow_kv_pages(init_mapped_pages, 1, sc.vram_floor_bytes,
-                                         sc.retry_vram_floor_bytes, sc.is_wddm, nullptr,
+                                         sc.retry_vram_floor_bytes, sc.is_wddm, nullptr, nullptr,
                                          main_stream);
         SEPPIA_CHECK(mapped >= 1, "deepseek::RuntimeState: failed to map initial VMM KV pages");
     } else {
@@ -566,8 +566,7 @@ void RuntimeState::rollback_draft_checkpoint(int slot_id, int start_pos, int tot
 int RuntimeState::grow_kv_pages(int target_pages, int min_target_pages,
                                 std::size_t vram_floor_bytes,
                                 std::optional<std::size_t> retry_vram_floor_bytes, bool is_wddm,
-                                draft::Drafter* drafter, Stream stream,
-                                std::function<void()> before_remap) {
+                                models::Model* model, draft::Drafter* drafter, Stream stream) {
     const int clamped = std::clamp(target_pages, 1, max_kv_pages);
     if (kv_sources.empty()) {
         mapped_kv_pages = std::max(mapped_kv_pages, clamped);
@@ -585,16 +584,14 @@ int RuntimeState::grow_kv_pages(int target_pages, int min_target_pages,
     };
     const bool any_fallback = std::ranges::any_of(
         planes, [](const model::KvVmmPlane& p) { return p.heap != nullptr && p.heap->is_fallback(); });
-    std::function<void()> invalidate = [this, fn = std::move(before_remap)] {
-        ++kv_generation;
-        if (fn) fn();
-    };
     const model::ElasticVmmContext ctx{
         .kv_planes = planes,
         .reservoir = &kv_reservoir,
         .moe_bank = nullptr,
         .spill_moe = nullptr,
+        .model = model,
         .drafter = drafter,
+        .kv_generation = &kv_generation,
         .stream = stream,
         .aux_sync_streams = aux_streams,
         .vram_floor_bytes = vram_floor_bytes,
@@ -606,9 +603,8 @@ int RuntimeState::grow_kv_pages(int target_pages, int min_target_pages,
         .is_initial_map = is_initial,
         .is_wddm = is_wddm,
         .release_to_driver = false,
+        .invalidate_before_remap = any_fallback,
         .log_prefix = "deepseek",
-        .before_remap = any_fallback ? invalidate : std::function<void()>{},
-        .reclaim_graphs = any_fallback ? std::function<void()>{} : std::move(invalidate),
     };
     const model::ElasticVmmResult res = model::elastic_vmm_grow(ctx, clamped);
     if (kv_res && res.mapped_pages > prev_pages) {
@@ -618,8 +614,9 @@ int RuntimeState::grow_kv_pages(int target_pages, int min_target_pages,
             model::ElasticVmmContext rb = ctx;
             rb.current_mapped_pages = res.mapped_pages;
             rb.init_mapped_pages = std::max(1, prev_pages);
-            rb.before_remap = {};
-            rb.reclaim_graphs = {};
+            rb.model = nullptr;
+            rb.kv_generation = nullptr;
+            rb.invalidate_before_remap = false;
             (void)model::elastic_vmm_shrink(rb, std::max(1, prev_pages));
             mapped_kv_pages = prev_pages;
             return mapped_kv_pages;
@@ -632,8 +629,7 @@ int RuntimeState::grow_kv_pages(int target_pages, int min_target_pages,
 int RuntimeState::shrink_kv_pages(int target_pages, bool release_to_driver,
                                   std::size_t vram_floor_bytes,
                                   std::optional<std::size_t> retry_vram_floor_bytes, bool is_wddm,
-                                  draft::Drafter* drafter, Stream stream,
-                                  std::function<void()> before_remap) {
+                                  models::Model* model, draft::Drafter* drafter, Stream stream) {
     const int min_pages = std::max(1, init_mapped_pages);
     const int clamped = std::clamp(target_pages, min_pages, max_kv_pages);
     if (kv_sources.empty()) {
@@ -650,16 +646,14 @@ int RuntimeState::shrink_kv_pages(int target_pages, bool release_to_driver,
     };
     const bool any_fallback = std::ranges::any_of(
         planes, [](const model::KvVmmPlane& p) { return p.heap != nullptr && p.heap->is_fallback(); });
-    std::function<void()> invalidate = [this, fn = std::move(before_remap)] {
-        ++kv_generation;
-        if (fn) fn();
-    };
     const model::ElasticVmmContext ctx{
         .kv_planes = planes,
         .reservoir = &kv_reservoir,
         .moe_bank = nullptr,
         .spill_moe = nullptr,
+        .model = model,
         .drafter = drafter,
+        .kv_generation = &kv_generation,
         .stream = stream,
         .aux_sync_streams = aux_streams,
         .vram_floor_bytes = vram_floor_bytes,
@@ -671,9 +665,8 @@ int RuntimeState::shrink_kv_pages(int target_pages, bool release_to_driver,
         .is_initial_map = false,
         .is_wddm = is_wddm,
         .release_to_driver = release_to_driver,
+        .invalidate_before_remap = any_fallback,
         .log_prefix = "deepseek",
-        .before_remap = any_fallback ? invalidate : std::function<void()>{},
-        .reclaim_graphs = any_fallback ? std::function<void()>{} : std::move(invalidate),
     };
     const model::ElasticVmmResult res = model::elastic_vmm_shrink(ctx, clamped);
     mapped_kv_pages = res.mapped_pages;

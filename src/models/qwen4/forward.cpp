@@ -1,8 +1,8 @@
 #include "models/common/head_policy.h"
 #include "models/qwen4/internal.h"
 
-#include "core/capacity.h"
-#include "core/cuda_check.h"
+#include "cuda/probe.h"
+#include "cuda/check.h"
 #include "core/check.h"
 #include "core/math.h"
 #include "core/log.h"
@@ -15,7 +15,7 @@
 #include "kernels/moe/moe.h"
 #include "kernels/moe/nvfp4_decode.h"
 #include "kernels/norm/norm.h"
-#include "models/common/vram_reclaim.h"
+#include "models/common/reclaim.h"
 #include "models/common/weight_layout.h"
 #include "nn/moe.h"
 #include "kernels/rope/rope.h"
@@ -4107,16 +4107,15 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         ReclaimTargets targets{};
         targets.stream = stream_.get();
         targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
-        targets.required_floor = cfg_.inference_required_floor();
+        targets.mode =
+            cfg_.has_user_vram_limit ? ReclaimMode::strict_floor : ReclaimMode::advisory;
         targets.reservoir = &state_->kv.reservoir;
+        targets.scratch_arenas = {&state_->prefill_scratch, nullptr, nullptr, nullptr};
         targets.moe_bank = &weights_->moe_cache;
         targets.spill_moe = weights_->spill_moe.get();
         targets.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
-        targets.clear_caches = [this] {
-            clear_all_graphs();
-            if (drafter_) drafter_->clear_caches();
-        };
-        targets.release_scratch = [this] { state_->prefill_scratch.resize(0, stream_.get()); };
+        targets.model = this;
+        targets.drafter = drafter_;
         vis_loan = reclaim_vram(targets, vis_need);
         VisionScratchGuard vis_guard(
             vision_.get(), stream_.get(),
@@ -4180,10 +4179,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
             spill_bind.st = state_.get();
             if (const auto free_avail = cuda::try_available_vram_above_floor(
                     -1, cfg_.inference_vram_floor_bytes())) {
-                const std::size_t avail = *free_avail + cur_scratch;
-                constexpr std::size_t k_headroom = std::size_t{64} << 20;
-                const std::size_t budget =
-                    std::max(cur_scratch, avail > k_headroom ? (avail - k_headroom) : std::size_t{0});
+                const std::size_t budget = *free_avail + cur_scratch;
                 while (eff_chunk_cap > 128 &&
                        measure_prefill_scratch_bytes(std::min(total, eff_chunk_cap)) > budget) {
                     eff_chunk_cap = std::max(128, eff_chunk_cap / 2);
@@ -4200,12 +4196,14 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         ReclaimTargets scratch_targets{};
         scratch_targets.stream = stream_.get();
         scratch_targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
-        scratch_targets.required_floor = cfg_.inference_required_floor();
+        scratch_targets.mode =
+            cfg_.has_user_vram_limit ? ReclaimMode::strict_floor : ReclaimMode::advisory;
         scratch_targets.reservoir = &state_->kv.reservoir;
         scratch_targets.moe_bank = &weights_->moe_cache;
         scratch_targets.spill_moe = weights_->spill_moe.get();
         scratch_targets.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
-        scratch_targets.clear_caches = [this] { clear_caches(); };
+        scratch_targets.model = this;
+        scratch_targets.drafter = drafter_;
         scratch_loan = grow_arena(state_->prefill_scratch, need_prefill_scratch, scratch_targets);
     }
     int prefetched_slot = -1;
@@ -4420,8 +4418,20 @@ std::vector<PrefillResult> Model::prefill_batch(std::span<const PrefillRequest> 
     }
     const std::size_t need_prefill_scratch =
         std::max(measure_prefill_scratch_bytes(total_tokens, min_slice_tokens), std::size_t{4096});
+    VramLoan scratch_loan;
     if (state_->prefill_scratch.capacity_bytes() < need_prefill_scratch) {
-        state_->prefill_scratch.resize(need_prefill_scratch, stream_.get());
+        ReclaimTargets scratch_targets{};
+        scratch_targets.stream = stream_.get();
+        scratch_targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
+        scratch_targets.mode =
+            cfg_.has_user_vram_limit ? ReclaimMode::strict_floor : ReclaimMode::advisory;
+        scratch_targets.reservoir = &state_->kv.reservoir;
+        scratch_targets.moe_bank = &weights_->moe_cache;
+        scratch_targets.spill_moe = weights_->spill_moe.get();
+        scratch_targets.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
+        scratch_targets.model = this;
+        scratch_targets.drafter = drafter_;
+        scratch_loan = grow_arena(state_->prefill_scratch, need_prefill_scratch, scratch_targets);
     }
 
     run_prefill_chunk(slices, true, total_tokens, use_ple_async, ple_uva, chunk_ple_slot, {},

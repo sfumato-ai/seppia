@@ -2,10 +2,10 @@
 #include "models/qwen4/internal.h"
 #include "models/qwen4/mtp.h"
 
-#include "core/admission.h"
+#include "mem/admission.h"
 #include "core/bump.h"
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/os.h"
@@ -115,8 +115,7 @@ Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
 
     weights_ = load_weights(cfg_, model_, stream_.get());
-    weights_->moe_cache.bind_dispatch_change(
-        [this](bool direct, bool trim_inactive) { bind_expert_dispatch(direct, trim_inactive); });
+    weights_->moe_cache.bind_dispatch_owner(this);
     if (weights_->spill_moe != nullptr) {
         weights_->spill_moe->set_reservoir(&state_->kv.reservoir);
     }
@@ -280,6 +279,7 @@ model::ElasticKvArgs Model::make_elastic_kv_args(std::array<Stream, 2>& aux_stre
     return model::ElasticKvArgs{
         .moe_cache = weights_ ? &weights_->moe_cache : nullptr,
         .spill_moe = weights_ ? weights_->spill_moe.get() : nullptr,
+        .model = this,
         .drafter = drafter_,
         .stream = stream_.get(),
         .aux_sync_streams = aux_streams,
@@ -287,7 +287,6 @@ model::ElasticKvArgs Model::make_elastic_kv_args(std::array<Stream, 2>& aux_stre
         .retry_vram_floor_bytes = retry_floor,
         .is_wddm = is_wddm,
         .log_prefix = "qwen4",
-        .on_invalidate_graphs = [this] { clear_all_graphs(); },
     };
 }
 

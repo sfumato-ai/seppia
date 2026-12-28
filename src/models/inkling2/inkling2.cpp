@@ -1,14 +1,14 @@
 #include "models/inkling2/inkling2.h"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
-#include "core/memory.h"
+#include "cuda/check.h"
+#include "cuda/buffer.h"
 #include "core/perf.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "models/common/registry.h"
 #include "models/common/vision/layout.h"
-#include "models/common/vram_reclaim.h"
+#include "models/common/reclaim.h"
 #include "models/inkling2/dspark.h"
 #include "models/inkling2/internal.h"
 #include "models/inkling2/kernels/draft/draft.h"
@@ -157,6 +157,7 @@ model::ElasticKvArgs Model::elastic_kv_args() {
     return model::ElasticKvArgs{
         .moe_cache = nullptr,
         .spill_moe = nullptr,
+        .model = this,
         .drafter = drafter_,
         .stream = stream_.get(),
         .aux_sync_streams = {},
@@ -165,7 +166,6 @@ model::ElasticKvArgs Model::elastic_kv_args() {
         .elastic_headroom_bytes = 0,
         .is_wddm = is_wddm,
         .log_prefix = "inkling2",
-        .on_invalidate_graphs = [this] { invalidate_kv_graphs(); },
     };
 }
 
@@ -291,11 +291,9 @@ void Model::bind_single_stream(int reserved_ctx_tokens, int initial_mapped_ctx_t
     scratch_->reset_counters(stream_.get());
     state_->reset(stream_.get());
 
-    constexpr std::size_t k_pruned_headroom_bytes = std::size_t{128} << 20;
     (void)pruned_unembed_.try_init(
         cfg_.use_pruned_unembed, weights_->unembed, arch_.vocab_unpadded, cfg_.facts, stream_.get(),
-        cfg_.vram_floor_bytes, "inkling2: insufficient free VRAM for pruned unembed index",
-        k_pruned_headroom_bytes);
+        cfg_.vram_floor_bytes, "inkling2: insufficient free VRAM for pruned unembed index");
 
     invalidate_kv_graphs();
 

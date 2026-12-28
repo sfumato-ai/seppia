@@ -1,6 +1,6 @@
 #include "kernels/gdn/gdn_device.cuh"
 
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
 #include "kernels/common/pdl.cuh"
 

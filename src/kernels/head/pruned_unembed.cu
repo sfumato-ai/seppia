@@ -1,6 +1,6 @@
 #include "kernels/head/pruned_unembed.h"
 
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/check.h"
 #include "kernels/common/atomic.cuh"
 #include "kernels/common/convert.cuh"

@@ -2,10 +2,10 @@
 
 #include "core/check.h"
 #include "core/checked.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
 #include "core/perf.h"
-#include "core/vmm.h"
+#include "cuda/vmm.h"
 #include "models/common/expert_tier_host.h"
 
 #include <cuda_runtime.h>

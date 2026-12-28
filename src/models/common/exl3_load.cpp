@@ -1,7 +1,7 @@
 #include "models/common/exl3_load.h"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
 #include "kernels/dense/dense.h"
 

@@ -1,6 +1,6 @@
-#include "core/admission.h"
-#include "core/capacity_host.h"
-#include "core/heap.h"
+#include "mem/admission.h"
+#include "cuda/error.h"
+#include "cuda/heap.h"
 #include "core/bump.h"
 #include "core/checked.h"
 #include "test_support.h"
@@ -136,8 +136,9 @@ void test_initial_balances() {
 }
 
 void test_overlap() {
-    int discovered = 0;
-    Ledger ledger({{k_ram, Account{.free_bytes = 40}}}, [&](Resource id) {
+    static int discovered = 0;
+    discovered = 0;
+    Ledger ledger({{k_ram, Account{.free_bytes = 40}}}, [](Resource id) {
         ++discovered;
         return Limit{id, Account{.free_bytes = 32}, true, true};
     });

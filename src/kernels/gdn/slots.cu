@@ -1,7 +1,7 @@
 #include "kernels/gdn/gdn_device.cuh"
 #include "kernels/gdn/tree_plan.h"
 
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
 #include "kernels/common/pdl.cuh"
 

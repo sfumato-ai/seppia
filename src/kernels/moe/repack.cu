@@ -1,5 +1,5 @@
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/common/s8tc_moe_layout.h"
 #include "kernels/moe/moe.h"

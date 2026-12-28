@@ -1,6 +1,6 @@
 #include "l0_harness.h"
 
-#include "core/arena.h"
+#include "cuda/arena.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"

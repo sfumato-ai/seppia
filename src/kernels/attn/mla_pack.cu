@@ -2,7 +2,7 @@
 #include "kernels/attn/mla_common.cuh"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

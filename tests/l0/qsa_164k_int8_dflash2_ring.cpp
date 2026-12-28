@@ -2,7 +2,7 @@
 #include "gguf_writer.h"
 #include "l0_harness.h"
 
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/os.h"
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"

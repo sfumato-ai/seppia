@@ -1,6 +1,6 @@
 #include "family_laws.h"
 
-#include "core/capacity.h"
+#include "cuda/probe.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "engine/live.h"

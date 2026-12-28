@@ -1,5 +1,5 @@
 #include "seppia/gpu.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "test_support.h"
 
 #include <cstdio>

@@ -1,6 +1,6 @@
 #include "models/inkling2/kernels/draft/draft.h"
 
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/check.h"
 #include "kernels/blas/blas.h"
 #include "kernels/common/numerics.cuh"

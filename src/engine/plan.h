@@ -4,7 +4,7 @@
 #include "models/common/batch.h"
 #include "seppia/draft.h"
 #include "seppia/engine.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 
 #include <chrono>
 #include <cstddef>
@@ -29,26 +29,6 @@ models::PoolConfig target_pool(const models::BatchSpec& limits, const draft::Slo
 void bind_pool(models::Model& runtime, draft::Drafter* drafter, const models::PoolConfig& pool);
 void validate_bound_pool(const models::Model& runtime, const draft::Drafter* drafter,
                          const models::PoolConfig& pool);
-
-struct PostCaptureReconcileInput {
-    int planned_reserved_pages = 0;
-    int initial_mapped_pages = 0;
-    std::size_t free_vram_bytes = 0;
-    std::size_t steady_floor_bytes = 0;
-    std::optional<std::size_t> cap_bytes = std::nullopt;
-    std::size_t observed_used_bytes = 0;
-    std::size_t vmm_granularity_bytes = 0;
-    std::size_t elastic_reclaimable_bytes = 0;
-    gpu::KvFormatFootprint kv_layout{};
-    bool uses_kv_resident = false;
-    std::size_t host_pin_headroom_bytes = 0;
-    bool is_wddm = false;
-    bool is_auto_ctx = false;
-};
-static_assert(std::is_trivially_copyable_v<PostCaptureReconcileInput>);
-static_assert(!std::is_polymorphic_v<PostCaptureReconcileInput>);
-
-int reconcile_post_capture_pages(const PostCaptureReconcileInput& in) noexcept;
 
 constexpr int sealkv_checkpoint_tail_pages(kv::Format kv_fmt, bool has_checkpoints,
                                            int page_tokens) noexcept {

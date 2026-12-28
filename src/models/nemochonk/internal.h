@@ -1,13 +1,13 @@
 #pragma once
 
-#include "core/arena.h"
-#include "core/dma_batch.h"
-#include "core/heap.h"
-#include "core/l2_window.h"
-#include "core/memory.h"
+#include "cuda/arena.h"
+#include "cuda/dma.h"
+#include "cuda/heap.h"
+#include "cuda/l2_window.h"
+#include "cuda/buffer.h"
 #include "core/perf.h"
-#include "core/stream.h"
-#include "core/vmm.h"
+#include "cuda/stream.h"
+#include "cuda/vmm.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
@@ -15,7 +15,7 @@
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
-#include "models/common/elastic_vmm.h"
+#include "models/common/elastic.h"
 #include "models/common/graph.h"
 #include "models/common/head_policy.h"
 #include "models/common/kv_lifecycle.h"
@@ -512,6 +512,7 @@ class Model final : public models::Model {
     bool sleep_to_ram(std::size_t ram_floor_bytes) override;
     bool wake_from_ram() override;
     void clear_caches() override;
+    void invalidate_graphs() override { invalidate_step_graphs(); }
     KvMemoryStats kv_memory_stats() const noexcept override;
     SpillStats spill_stats() const noexcept override;
     void bind_expert_dispatch(bool direct, bool trim_inactive = false) override {

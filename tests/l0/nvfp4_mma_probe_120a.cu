@@ -4,7 +4,7 @@
 #error "nvfp4_mma_probe_120a.cu requires sm_120a, sm_121a, or sm_120f"
 #endif
 
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "kernels/moe/wgemm_common.cuh"
 
 #include <cstdint>

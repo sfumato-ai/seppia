@@ -3,7 +3,7 @@
 #include "models/nemochonk/mtp.h"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/common/tree_spec.h"
 #include "kernels/head/head.h"

@@ -1,6 +1,6 @@
 #include "l0_harness.h"
 
-#include "core/l2_window.h"
+#include "cuda/l2_window.h"
 #include "kernels/gdn/gdn.h"
 
 #include <cuda_bf16.h>

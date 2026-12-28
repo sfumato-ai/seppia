@@ -4,7 +4,7 @@
 #include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/convert.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "models/common/nvfp4_reorder.h"

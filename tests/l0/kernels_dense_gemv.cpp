@@ -1,7 +1,7 @@
 #include "l0_q8.h"
 #include "l0_harness.h"
 
-#include "core/arena.h"
+#include "cuda/arena.h"
 #include "core/convert.h"
 #include "core/perf.h"
 #include "kernels/blas/blas.h"

@@ -20,7 +20,7 @@
 #include "models/common/vision/probe.h"
 #include "models/common/weight_layout.h"
 #include "seppia/kv.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "seppia/model_config.h"
 #include "seppia/vram.h"
 #include "seppia/weights_policy.h"

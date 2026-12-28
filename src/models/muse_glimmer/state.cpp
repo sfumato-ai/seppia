@@ -5,7 +5,7 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/checked.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
@@ -43,6 +43,7 @@ model::ElasticKvArgs Model::make_elastic_kv_args(std::span<const Stream> aux_str
     return model::ElasticKvArgs{
         .moe_cache = nullptr,
         .spill_moe = nullptr,
+        .model = this,
         .drafter = drafter_,
         .stream = stream_.get(),
         .aux_sync_streams = aux_streams,
@@ -51,7 +52,6 @@ model::ElasticKvArgs Model::make_elastic_kv_args(std::span<const Stream> aux_str
         .elastic_headroom_bytes = 0,
         .is_wddm = is_wddm,
         .log_prefix = "muse_glimmer",
-        .on_invalidate_graphs = [this] { invalidate_step_graphs(); },
     };
 }
 
@@ -136,8 +136,7 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
 
     (void)pruned_unembed_.try_init(cfg_.use_pruned_unembed, lm_head_, model_.vocab_size, cfg_.facts,
                                    stream_.get(), cfg_.vram_floor_bytes,
-                                   "muse_glimmer: pruned unembed skipped (low VRAM)",
-                                   std::size_t{64} << 20);
+                                   "muse_glimmer: pruned unembed skipped (low VRAM)");
 
     const bool vmm_ok = cuda::vmm_supported();
     const int res_pages = std::max(1, reserved_kv_pages);

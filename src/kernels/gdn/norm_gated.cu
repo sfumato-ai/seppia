@@ -1,7 +1,7 @@
 #include "kernels/common/fp8x.cuh"
 #include "kernels/gdn/gdn_device.cuh"
 
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/math.h"
 
 namespace seppia::kernels::gdn {

@@ -9,6 +9,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "core/safetensors.h"
+#include "cli/plan_format.h"
 #include "engine/options.h"
 #include "gguf_writer.h"
 #include "inkling2_chat_fixture.h"
@@ -2790,7 +2791,7 @@ void test_planned_drafter_runtime_contract() {
                     SEPPIA_TEST_EQ(cfg.profile.is_embed_host, selected.plan.is_embed_host);
                     SEPPIA_TEST_EQ(cfg.profile.vision_mode, selected.plan.vision_mode);
                     SEPPIA_TEST_EQ(cfg.max_ctx_tokens, selected.plan.fitted_ctx_tokens);
-                    const auto json = nlohmann::json::parse(gpu::format_plan(selected.plan, true));
+                    const auto json = nlohmann::json::parse(cli::format_plan(selected.plan, true));
                     const auto& preview = json.at("layout_v1");
                     SEPPIA_TEST_EQ(preview.at("stage"), "preview");
                     SEPPIA_TEST_EQ(preview.at("generation"), 0);

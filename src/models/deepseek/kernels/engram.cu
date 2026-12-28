@@ -2,7 +2,7 @@
 
 #include "core/check.h"
 #include "core/convert.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/quant_blocks.cuh"

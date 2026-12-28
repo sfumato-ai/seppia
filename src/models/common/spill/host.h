@@ -2,7 +2,7 @@
 
 #include "core/checked.h"
 #include "core/os.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 #include "seppia/expert_types.h"
 #include "seppia/weights.h"
 

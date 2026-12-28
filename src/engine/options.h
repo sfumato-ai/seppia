@@ -6,7 +6,7 @@
 #include "models/common/registry.h"
 #include "models/common/spec/auto_budget.h"
 #include "seppia/engine.h"
-#include "gpu/layout.h"
+#include "mem/layout.h"
 
 #include <cstddef>
 #include <filesystem>

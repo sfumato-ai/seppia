@@ -4,9 +4,9 @@
 #include "models/qwen35/prompt.h"
 
 #include "core/bump.h"
-#include "core/capacity.h"
+#include "cuda/probe.h"
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/perf.h"
@@ -14,7 +14,7 @@
 #include "lora/lora.h"
 #include "models/common/registry.h"
 #include "models/common/vision/layout.h"
-#include "models/common/vram_reclaim.h"
+#include "models/common/reclaim.h"
 #include "models/common/weight_layout.h"
 
 #include <cuda_runtime.h>
@@ -120,8 +120,7 @@ Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
         .paths = &cfg_.profile.precision.paths,
         .valid_vocab = model_.vocab_size,
     };
-    weights_->moe_cache.bind_dispatch_change(
-        [this](bool direct, bool trim_inactive) { bind_expert_dispatch(direct, trim_inactive); });
+    weights_->moe_cache.bind_dispatch_owner(this);
     if (weights_->spill_moe != nullptr) {
         weights_->spill_moe->set_reservoir(&kv_.reservoir);
     }
@@ -494,22 +493,21 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         ReclaimTargets targets{};
         targets.stream = stream;
         targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
-        targets.required_floor = cfg_.inference_required_floor();
+        targets.mode =
+            cfg_.has_user_vram_limit ? ReclaimMode::strict_floor : ReclaimMode::advisory;
         targets.reservoir = &kv_.reservoir;
+        targets.scratch_arenas = {&prefill_scratch_, nullptr, nullptr, nullptr};
         targets.moe_bank = &weights_->moe_cache;
         targets.spill_moe = weights_->spill_moe.get();
         targets.pending_spill_settle_rows = &pending_spill_settle_rows_;
-        targets.clear_caches = [this] {
-            clear_all_graphs();
-            if (drafter_) drafter_->clear_caches();
-        };
-        targets.release_scratch = [this, stream] {
-            prefill_scratch_.resize(0, stream);
+        targets.model = this;
+        targets.drafter = drafter_;
+        vis_loan = reclaim_vram(targets, vis_need);
+        if (prefill_scratch_.capacity_bytes() == 0) {
             prefill_scratch_cap_bytes_ = 0;
             prefill_scratch_hwm_ = 0;
             prefill_measured_kv_len_ = 0;
-        };
-        vis_loan = reclaim_vram(targets, vis_need);
+        }
         VisionScratchGuard vis_guard(
             vision_.get(), stream,
             should_release_vision_scratch(cfg_.vision_mode, vis_loan.is_armed(),
@@ -594,9 +592,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
             spill_bind.slot = &active_spill_prefill_;
             if (const auto free_avail = cuda::try_available_vram_above_floor(
                     -1, cfg_.inference_vram_floor_bytes())) {
-                const std::size_t avail = *free_avail + prefill_scratch_.capacity_bytes();
-                constexpr std::size_t k_headroom = std::size_t{64} << 20;
-                const std::size_t budget = avail > k_headroom ? (avail - k_headroom) : 0;
+                const std::size_t budget = *free_avail + prefill_scratch_.capacity_bytes();
                 while (eff_chunk_cap > 128 &&
                        measure_prefill_scratch_bytes(std::min(total, eff_chunk_cap), est_kv_len) >
                            budget) {

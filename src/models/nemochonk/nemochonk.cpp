@@ -1,7 +1,7 @@
 #include "models/nemochonk/nemochonk.h"
 
 #include "core/check.h"
-#include "core/cuda_check.h"
+#include "cuda/check.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "models/common/registry.h"
@@ -120,8 +120,7 @@ Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
         (cfg_.kv_grow && cuda::vmm_supported()) ? std::min(max_ctx, k_kv_grow_init_tokens) : max_ctx;
     const int init_pages = std::clamp(math::ceil_div(init_tokens, pt), 1, res_pages);
     allocate_state_core(max_ctx, 1, res_pages, init_pages, 0);
-    weights_->moe_cache.bind_dispatch_change(
-        [this](bool direct, bool trim_inactive) { bind_expert_dispatch(direct, trim_inactive); });
+    weights_->moe_cache.bind_dispatch_owner(this);
     if (weights_->spill_moe != nullptr) {
         weights_->spill_moe->set_reservoir(&kv_.reservoir);
     }
