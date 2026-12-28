@@ -273,13 +273,38 @@ core/ -> cuda/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engin
 
 ## 4. Naming, Types & Units (Zero Stutter)
 
-- **Namespace = noun, function = 1–2 word verb.** Never repeat the module or type name, never use vague verbs (`put`, `place`, `do_work`), and never write opaque booleans (`fast_lagged`).
+- **Namespace = noun, function = 1–2 word canonical verb.** Never repeat the module or type name (`mem::plan()` not `mem::plan_memory()`; `gate.phase()` not `gate.current_phase()`), never name control flow instead of domain operations (`abort_if_stalled` → `check_stall`; ban `execute`, `attempt`, `do_work`, `process_result`), and never write opaque booleans (`fast_lagged`).
+- **Canonical Verb Table (One Locked Verb Per Operation — Zero Ad-Hoc Synonyms):**
+
+  | Category | Canonical Verb | Use For | Banned Synonyms |
+  | :--- | :--- | :--- | :--- |
+  | **Inspect (pure)** | `probe` | Inspect hardware, file, or checkpoint metadata | `inspect`, `detect`, `discover`, `query_hw` |
+  | | `parse` | Decode text/JSON/GGUF/CLI into typed struct | `decode_cfg`, `read_json`, `extract` |
+  | | `pick` | Pure router returning an `enum class` path | `select`, `choose`, `resolve_path`, `decide` |
+  | | `plan` | Pure Sans-I/O computation (`Input -> Plan`) | `compute_plan`, `build_plan`, `decide` |
+  | | `format` | Render typed struct to string/JSON/table | `stringify`, `to_pretty`, `render_str` |
+  | **Lifecycle** | `init` / `reset` / `close` | Initialize state / clear for reuse / tear down | `setup`, `teardown`, `destroy`, `shutdown_all` |
+  | | `load` / `upload` | Disk→CPU / CPU→GPU transfer | `fetch`, `hydrate`, `materialize`, `ingest` |
+  | | `start` / `stop` / `resume` / `cancel` | Begin phase/loop, halt cleanly, unpause, abort in-flight | `begin`, `enter`, `mark_stopped`, `terminate`, `abort_if_*` |
+  | **State & sync** | noun getter / `set` | Cheap accessor (`phase()`, `in_flight()`) / direct mutation | `current_*`, `mark_*`, `update_*`, `fetch_*` |
+  | | `try_*` | Non-blocking or fallible attempt (`bool` / `optional` / `Pin`) | `attempt_*`, `maybe_*` |
+  | | `wait_*` / `sync` | Block host thread until condition / drain GPU stream or event | `await_*`, `block_until`, `flush_wait` |
+  | | `on_*` | Lifecycle or event hook (`on_disconnect`) | `handle_event_*` |
+  | **Memory** | `admit` / `commit` / `rollback` | Reserve budget / atomic `noexcept` swap / undo staged deltas | `acquire_budget`, `apply_staged`, `revert` |
+  | | `pack` / `copy` | Arrange layout/pages / duplicate slot state | `place`, `put`, `clone_slot`, `dup` |
+  | | `evict` / `reclaim` / `trim` | Drop cached entry / free VRAM to floor / shrink pool | `purge`, `prune_mem`, `shrink_free`, `release_vram` |
+  | **Inference / GPU** | `prefill` / `step` | Multi-token prompt pass / single decode, verify, or batch step | `forward_prompt`, `execute_step`, `run_once` |
+  | | `emit` / `launch` | Record work into stream or CUDA graph / invoke `__global__` kernel | `dispatch_kernel`, `invoke_gpu`, `enqueue_op` |
+
 - **Avoid `std::` and C collisions.** Keep 1-word verbs as methods (`heap.trim()`, `graph.launch()`) or sub-namespace-qualified calls (`layout::pack_slots()`, `kv::visit_bytes()`, `gpu::pick()`, `tier::make()`). Never put bare `move`, `swap`, `copy`, `open`, `close`, or `free` in root namespace. `extern "C"` ABI symbols keep the flat `seppia_*` prefix.
 - **Units last, descending significance (`TIGER_STYLE`).** Attach `_bytes`, `_s`, `_ms`, `_rows`, `_elems`, `_px`, `_tokens`, or `_tok_s` when units are non-obvious, with qualifiers before the unit (`vram_max_bytes`, `step_ms`, `stride_bytes`, `workspace_bytes`, `max_ctx_tokens`).
 - **Signed dims, 64-bit byte math.** Use `int` for tensor dimensions, sequence positions, and loop indices. Promote to `std::size_t` before multiplying for byte offsets (`std::size_t(rows) * cols * sizeof(T)`) to prevent 32-bit overflow on 512K-context KV caches or padded vocab tables.
 - **Casing:** `PascalCase` types/enums/aliases, `snake_case` functions/variables/enum values, `member_` trailing underscore for private fields, `k_snake_case` for `constexpr` constants, `is_`/`has_` for booleans, `supports_*` for capability predicates.
 - **Single-Word Sibling Law:** Inside `src/models/<family>/`, the main entry carries the family name (`<family>.{h,cpp}`); every sibling file drops the prefix and stays a crisp single word (`load.cpp`, `state.cpp`, `batch.cpp`, `forward.cpp`, `prompt.cpp`, `names.cpp`; and `reactor.{h,cpp}`, `history.{h,cpp}` in `src/serve/`). **Never create `*_host`, `*_core`, or `*_cuda` split files.**
-- **Cryptic-Abbreviation Ban (Review Rule):** Outside standard 1-letter loop/tensor indices (`i, j, k, m, n, r, c, h, l, b, t, d, q, v, s, p, x, y, w`), math constants (`pi`), and CUDA thread/warp coords (`tid, wid, bid, lane, cta, warp`), ban vowel-stripped or opaque host locals (`di`, `si`, `sid`, `cnt`, `p_cnts`, `src_t`, `dst_t`, `n_dec`, `rem_gen`, `rem_ctx`). Use crisp nouns with units (`slot_id`, `draft_count`, `active_slots`, `remaining_tokens`).
+- **Host Variable Discipline (Review Rule):**
+  - **Spell out host locals:** Outside tight `for` loop indices (`i, j, k`), `ctx` for `nn::Ctx`, and standard math/CUDA tensor+PTX coords inside `.cu`/`.cuh` (`m, n, k, q, v, d, b, t, h, r, c, l, s, p, x, y, w, pi, tid, wid, bid, lane, cta, warp`), ban truncated or vowel-stripped host identifiers (`hdrs`, `req`, `res`, `cfg`, `di`, `si`, `sid`, `cnt`, `p_cnts`, `src_t`, `dst_t`, `n_dec`, `rem_gen`, `rem_ctx`). Spell them out (`headers`, `request`, `response`, `config`, `slot_id`, `draft_count`, `active_slots`, `remaining_tokens`).
+  - **No meaningless suffixes:** Never append `_result`, `_data`, or `_payload` when the domain noun is clear (`const auto plan = mem::plan(...)`, not `plan_result`; `const auto meta = checkpoint::read_meta(...)`, not `meta_data`).
+  - **IDs vs objects & maps by key:** Suffix ID vectors with `_ids` (`slot_ids`, `token_ids`); name maps `<value>_by_<key>` (`model_by_id`, `slot_by_request_id`) so lookups never read like arrays.
 - **Java-Enterprise & Callback-Bag Ban (`java_slop_name` + `callback_bag_struct` enforced by `scripts/style_scan.py --strict`):** Never name types, files, or helpers with enterprise filler (`*Manager`, `*Controller`, `*Coercer`, `*Policy`, `*PolicyConfig`, `*Engine`, `*Base`, `*Desc`, `*Machine`, `*Tx`, `*Factory`, `*Service`, `*Provider`, `*Lease`, `*Registry`, `*Handler`, `*Strategy`, `*Tracker`, `*Subscriber`, `*Bank`, `*BankSnapshot`, `*Banks`; only ABI/core allowlist `Engine`, `LiveEngine`, `FakeEngine`, `Policy`, `ResizePolicy` are exempt). **Ban callback-bag structs (`>= 3` `std::function` fields OR `void* self` + function pointers, e.g., `*Ops`, `*Deps`)** — only `dlopen` C tables (`NvmlOps`) and device CRTP mixins (`BlockTileOps`) are exempt. Put the subsystem in the namespace and enforce **1 Clean Postfix = 1 Exact C++20 Category**:
 
 | C++20 Category | Locked Postfix | Canonical Examples |
@@ -367,7 +392,7 @@ struct l2::Persist;
 ## 6. Safety, Assertions, Concurrency, Tests & Hardware Proof Gates
 
 - **Three-tier assertions:**
-  1. **Compile-time (`static_assert`):** Struct sizes, alignments, trivial copyability, non-polymorphism, tile divisibility, and warp counts on host and device.
+  1. **Compile-time (`static_assert`):** Real ABI/kernel layout invariants (`sizeof`, `alignof`, `is_trivially_copyable_v` on GPU-uploaded PODs, tile divisibility, warp counts). Never paste cargo-cult `!std::is_polymorphic_v<T>` on ordinary host structs.
   2. **Host boundaries (always on, `SEPPIA_CHECK` / throw):** Check non-null pointers, positive dims, alignment, file bounds, and non-overlapping workspaces before kernel launch — never rely on `assert()`, which compiles out under `-DNDEBUG`.
   3. **Device hot loops:** Zero runtime `assert()` in Release `__global__`/`__device__` kernels because it injects `__assertfail` branches and register spills. Gate device invariant traps strictly behind `#ifndef NDEBUG`.
 - **Error propagation & thread safety:** Throw `std::runtime_error`, `std::invalid_argument`, `std::out_of_range`, or `std::logic_error` on errors; never throw from destructors (`noexcept`) or across `extern "C"`. Wrap every `std::thread` body in `try/catch` (`std::exception_ptr`) so `SEPPIA_CHECK` never triggers `std::terminate()`. Verify shared mutable state under `cmake --workflow --preset cpu-tsan` (`5×` `test_concurrency` loops, `0` reports) and `cpu-asan`.
