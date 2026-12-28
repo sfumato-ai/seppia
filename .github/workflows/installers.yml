@@ -1,0 +1,23 @@
+name: Installer lifecycle
+on:
+  push:
+    paths: [install.sh, install.ps1, 'scripts/test_install*.py', .github/workflows/installers.yml]
+  pull_request:
+    paths: [install.sh, install.ps1, 'scripts/test_install*.py', .github/workflows/installers.yml]
+permissions:
+  contents: read
+jobs:
+  installers:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest discover -s scripts -p "test_install*.py" -v
+        env:
+          # Native registry PATH test runs only on disposable CI.
+          SEPPIA_TEST_NATIVE_PATH: '1'
