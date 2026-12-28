@@ -3,7 +3,7 @@
 #include "core/checked.h"
 #include "models/common/adapter_stage.h"
 #include "models/common/footprint.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "models/qwen35/arch.h"
 
 #include <cstdint>
@@ -126,7 +126,7 @@ std::vector<lora::Linear> collect_dense_linears(const weights::checkpoint::Bundl
         gdn_v_heads * (model.gdn_head_dim > 0 ? model.gdn_head_dim : k_gdn_head_dim);
     auto add = [&](std::string name, int rows, int cols) {
         if (bundle.contains(name) ||
-            (!gguf && weights::detect_ct_nvfp4(bundle, lora::strip_weight_suffix(name)).has_value())) {
+            (!gguf && weights::probe_ct_nvfp4(bundle, lora::strip_weight_suffix(name)).has_value())) {
             out.push_back(lora::Linear{std::move(name), rows, cols});
         }
     };
@@ -187,7 +187,7 @@ std::vector<lora::Linear> collect_dense_linears(const weights::checkpoint::Bundl
 lora::Stack open_adapters(const weights::checkpoint::Bundle& bundle, const ModelConfig& model,
                           lora::AdapterFiles files, bool embed_host) {
     const bool gguf = bundle.container() == weights::Container::gguf;
-    const std::string prefix = gguf ? std::string{} : weights::detect_hf_prefix(bundle);
+    const std::string prefix = gguf ? std::string{} : weights::probe_hf_prefix(bundle);
     const std::string embed = gguf ? std::string("token_embd.weight") : prefix + "embed_tokens.weight";
     const std::string head = weights::output_weight_name(
         gguf, prefix, embed,

@@ -7,7 +7,7 @@
 #include "cuda/stream.h"
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
-#include "nn/nn_internal.h"
+#include "nn/internal.h"
 
 #include <cuda_runtime_api.h>
 

@@ -14,9 +14,9 @@
 #include "kernels/blas/blas.h"
 #include "lora/lora.h"
 #include "models/common/loader.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "nn/moe.h"
-#include "weights/repack_moe.h"
+#include "weights/repack.h"
 
 #include <algorithm>
 #include <array>
@@ -114,7 +114,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     const weights::QuantFormat dense_fmt = resolve_dense_format(cfg);
     const bool dense_fp8_repack = cfg.policy.dense_fp8_repack && cfg.facts.has_fp8;
     const bool is_gguf = bundle.container() == weights::Container::gguf;
-    const std::string hf_pfx = is_gguf ? std::string{} : weights::detect_hf_prefix(bundle);
+    const std::string hf_pfx = is_gguf ? std::string{} : weights::probe_hf_prefix(bundle);
 
     const std::string embed_name = is_gguf ? "token_embd.weight" : (hf_pfx + "embed_tokens.weight");
     const auto head_name = weights::output_weight_name(
@@ -454,7 +454,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     }
     (void)try_init_hybrid_spill(*w, cfg, model, stream);
     {
-        std::vector<weights::MoeS8tcHostJob> host_jobs;
+        std::vector<weights::MoeS8tcJob> host_jobs;
         host_jobs.reserve(w->layers.size() * 2u);
         for (const RepackJob& job : repack_jobs) {
             LayerWeights& lw = w->layers[static_cast<std::size_t>(job.layer)];
@@ -463,7 +463,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                           job.on_host ? &host_jobs : nullptr, experts, moe_inter,
                                           hidden, stream);
         }
-        weights::repack_moe_s8tc_host_batch(host_jobs);
+        weights::repack_moe_s8tc_batch(host_jobs);
         cuda::sync_setup(stream);
     }
     init_moe_caches(*w, cfg, model, stream);

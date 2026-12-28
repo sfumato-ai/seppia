@@ -1139,7 +1139,7 @@ void test_r5_perf_engine_notes_and_pack_stress() {
     std::vector<std::byte> sec2(65536, std::byte{0x33});
     const auto p1 = tmp.child("mt-01.seppia");
     test::write_pack_v3_fixture(p1, {{"s0", sec0, 0}, {"s1", sec1, 1}, {"s2", sec2, 2}});
-    const weights::pack::PackFile pf(p1);
+    const weights::pack::File pf(p1);
 
     perf::state().reset();
     constexpr int k_threads = 16;

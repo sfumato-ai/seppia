@@ -4,7 +4,7 @@
 #include "models/common/adapter_stage.h"
 #include "weights/exl3.h"
 #include "models/common/footprint.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "models/qwen4/arch.h"
 
 #include <initializer_list>
@@ -291,7 +291,7 @@ std::vector<lora::Linear> collect_dense_linears(const weights::checkpoint::Bundl
 lora::Stack open_adapters(const weights::checkpoint::Bundle& bundle, const ModelConfig& model,
                           lora::AdapterFiles files, bool embed_host) {
     const bool gguf = bundle.container() == weights::Container::gguf;
-    std::string prefix = gguf ? std::string{} : weights::detect_hf_prefix(bundle);
+    std::string prefix = gguf ? std::string{} : weights::probe_hf_prefix(bundle);
     if (!gguf && prefix.empty() && !has_hf_linear(bundle, "embed_tokens.weight") &&
         !bundle.contains("layers.0.input_layernorm.weight")) {
         prefix = "model.";

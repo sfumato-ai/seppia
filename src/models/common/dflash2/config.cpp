@@ -8,7 +8,7 @@
 #include "core/os.h"
 #include "core/json.h"
 #include "weights/nvfp4_reorder.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 
 #include <nlohmann/json.hpp>
 
@@ -806,7 +806,7 @@ std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::
     const std::string exact_file = "dflash-" + file_stem + ".gguf";
     const std::string exact_dir = "dflash-" + dir_stem + ".gguf";
     const std::vector<fs::path> gguf_cands =
-        weights::checkpoint::discover_sidecar_ggufs(model_path, &is_dflash_sidecar_gguf, true);
+        weights::checkpoint::probe_sidecar_ggufs(model_path, &is_dflash_sidecar_gguf, true);
     for (const fs::path& p : gguf_cands) {
         const std::string fname = parse::ascii_lower(os::path_utf8(p.filename()));
         if ((fname == exact_file || fname == exact_dir) && accept_candidate(p)) return p;

@@ -5,7 +5,7 @@
 #include "core/bump.h"
 #include "cuda/probe.h"
 #include "core/check.h"
-#include "weights/repack_mxfp4.h"
+#include "weights/repack.h"
 #include "weights/io/checkpoint.h"
 #include "core/convert.h"
 #include "cuda/check.h"
@@ -16,7 +16,7 @@
 #include "cuda/uploader.h"
 #include "cuda/vmm.h"
 #include "kernels/dense/dense.h"
-#include "lora/fold_arena.h"
+#include "lora/fold_layout.h"
 #include "lora/lora.h"
 #include "models/common/adapter_stage.h"
 #include "weights/exl3_upload.h"
@@ -25,7 +25,7 @@
 #include "weights/nvfp4_reorder.h"
 #include "weights/qcache.h"
 #include "models/common/spill/host.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "models/nemochonk/load_host.h"
 #include "models/nemochonk/names.h"
 #include "models/nemochonk/probe.h"
@@ -890,7 +890,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     }
 
     cuda::Uploader uploader;
-    const std::string hf_prefix = is_gguf ? std::string{} : weights::detect_hf_prefix(bundle);
+    const std::string hf_prefix = is_gguf ? std::string{} : weights::probe_hf_prefix(bundle);
     (void)hf_prefix;
     std::unordered_map<std::string, std::string> st_map;
     if (!is_gguf) {
@@ -1283,7 +1283,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     const auto bf16 = read_tensor_bf16(bundle, emb_raw, m.vocab_size, m.hidden);
                     std::memcpy(dst_ptr, bf16.data(), bf16_bytes);
                 } else {
-                    const auto df = weights::storage_to_dense(emb_ti->storage);
+                    const auto df = weights::storage_to_quant_format(emb_ti->storage);
                     SEPPIA_CHECK(df.has_value(), "nemochonk::load: unsupported embed storage");
                     const weights::FormatSpec sp = weights::format_spec(*df);
                     SEPPIA_CHECK(sp.qk > 0 && sp.block_bytes > 0 && (m.hidden % sp.qk) == 0,
@@ -1437,10 +1437,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 has_gguf_nvfp4 = has_gguf_nvfp4 || up_nv || dn_nv;
                 const auto ef1 =
                     up_nv ? std::optional<weights::QuantFormat>{weights::QuantFormat::nvfp4}
-                          : weights::storage_to_expert(up_ti->storage);
+                          : weights::storage_to_quant_format(up_ti->storage);
                 const auto ef2 =
                     dn_nv ? std::optional<weights::QuantFormat>{weights::QuantFormat::nvfp4}
-                          : weights::storage_to_expert(dn_ti->storage);
+                          : weights::storage_to_quant_format(dn_ti->storage);
                 if (!ef1.has_value() || !ef2.has_value() ||
                     !supports_cpu_miss_compute_layer(*ef1, weights::ExpertLayout::row_major, *ef2,
                                                      weights::ExpertLayout::row_major,
@@ -1999,10 +1999,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 const bool dn_nvfp4 = dn_ti->storage == weights::Storage::nvfp4_ggml;
                 const auto ef1 =
                     up_nvfp4 ? std::optional<weights::QuantFormat>{weights::QuantFormat::nvfp4}
-                             : weights::storage_to_expert(up_ti->storage);
+                             : weights::storage_to_quant_format(up_ti->storage);
                 const auto ef2 =
                     dn_nvfp4 ? std::optional<weights::QuantFormat>{weights::QuantFormat::nvfp4}
-                             : weights::storage_to_expert(dn_ti->storage);
+                             : weights::storage_to_quant_format(dn_ti->storage);
                 SEPPIA_CHECK(ef1.has_value() && ef2.has_value(),
                              "nemochonk::load: unsupported GGUF expert format");
                 exp.w13_format = *ef1;

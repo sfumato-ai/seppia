@@ -5,7 +5,7 @@
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/head/pruned_unembed.h"
 #include "models/common/batch.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "models/muse_glimmer/kernels.h"
 #include "seppia/engine.h"
 #include "seppia/kv.h"

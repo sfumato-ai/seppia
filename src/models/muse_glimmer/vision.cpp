@@ -10,7 +10,7 @@
 #include "kernels/norm/norm.h"
 #include "models/common/footprint.h"
 #include "weights/nvfp4_reorder.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "models/muse_glimmer/kernels.h"
 #include "models/muse_glimmer/names.h"
 #include "nn/linear.h"

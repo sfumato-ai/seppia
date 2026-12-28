@@ -132,7 +132,7 @@ std::optional<uint64_t> read_gguf_split_count(const std::filesystem::path& path)
     return gf.kv_u64("split.count");
 }
 
-std::vector<std::filesystem::path> discover_split_gguf_all(const std::filesystem::path& path,
+std::vector<std::filesystem::path> probe_split_gguf_all(const std::filesystem::path& path,
                                                            bool allow_partial_trailing = false) {
     namespace fs = std::filesystem;
     const std::string fname = os::path_utf8(path.filename());
@@ -306,7 +306,7 @@ void validate_split_gguf_metadata(const std::vector<const gguf::File*>& shards,
 
 }  // namespace
 
-GgufMeta::GgufMeta(std::filesystem::path path_in, std::unique_ptr<pack::PackFile> pack_in,
+GgufMeta::GgufMeta(std::filesystem::path path_in, std::unique_ptr<pack::File> pack_in,
                    std::unique_ptr<gguf::File> gguf_in)
     : path(std::move(path_in)), pack(std::move(pack_in)), gguf(std::move(gguf_in)) {
     SEPPIA_CHECK(gguf != nullptr, "checkpoint::GgufMeta: null gguf");
@@ -704,7 +704,7 @@ SidecarSearchDirs sidecar_search_dirs(const std::filesystem::path& model_path) {
     return out;
 }
 
-std::vector<std::filesystem::path> discover_sidecar_ggufs(
+std::vector<std::filesystem::path> probe_sidecar_ggufs(
     const std::filesystem::path& model_path,
     bool (*matcher)(std::string_view lower_filename) noexcept, bool search_parent) {
     namespace fs = std::filesystem;
@@ -751,7 +751,7 @@ std::vector<std::filesystem::path> discover_sidecar_ggufs(
 
 std::optional<GgufMeta> open_gguf_meta(const std::filesystem::path& resolved) {
     if (pack::is_pack_file(resolved)) {
-        auto pf = std::make_unique<pack::PackFile>(resolved);
+        auto pf = std::make_unique<pack::File>(resolved);
         if (const pack::Section* gsec = pf->find_section("gguf");
             gsec != nullptr && section_has_gguf_magic(*gsec)) {
             auto gf = std::make_unique<gguf::File>(
@@ -783,7 +783,7 @@ std::optional<Meta> try_read_meta(const std::filesystem::path& path,
 
     if (fs::is_regular_file(path, ec) && !ec) {
         if (pack::is_pack_file(path)) {
-            auto pf = std::make_unique<pack::PackFile>(path);
+            auto pf = std::make_unique<pack::File>(path);
             if (const pack::Section* gsec = pf->find_section("gguf");
                 gsec != nullptr && section_has_gguf_magic(*gsec)) {
                 auto gf = std::make_unique<gguf::File>(
@@ -838,7 +838,7 @@ Meta read_meta(const std::filesystem::path& path, std::span<const std::string_vi
 std::optional<std::string> read_optional_meta_text(const std::filesystem::path& resolved,
                                                    std::string_view filename) {
     if (pack::is_pack_file(resolved)) {
-        const pack::PackFile pf(resolved);
+        const pack::File pf(resolved);
         const pack::Section* sec = pf.find_section(filename);
         if (sec == nullptr) {
             sec = pf.find_section("tokenizer/" + std::string(filename));
@@ -890,7 +890,7 @@ FingerprintSources collect_fingerprint_sources(const std::filesystem::path& mode
         resolved = resolve_model_path(model_path);
     }
     if (pack::is_pack_file(resolved)) {
-        const pack::PackFile pf(resolved);
+        const pack::File pf(resolved);
         out.pack_ids.push_back(pf.pack_id());
         for (uint8_t p = 0; p < pf.part_count(); ++p) {
             out.files.push_back(pf.part_file(p).path());
@@ -898,7 +898,7 @@ FingerprintSources collect_fingerprint_sources(const std::filesystem::path& mode
         return out;
     }
     if (is_gguf_file(resolved)) {
-        out.files = discover_split_gguf_all(resolved, allow_partial_trailing);
+        out.files = probe_split_gguf_all(resolved, allow_partial_trailing);
         return out;
     }
     if (fs::is_regular_file(resolved, ec)) {
@@ -998,7 +998,7 @@ Bundle& Bundle::operator=(Bundle&&) noexcept = default;
 void Bundle::add_source(const std::filesystem::path& source_path, bool is_primary, bool external,
                         bool allow_override, bool allow_partial_trailing) {
     if (pack::is_pack_file(source_path)) {
-        auto pf = std::make_unique<pack::PackFile>(source_path);
+        auto pf = std::make_unique<pack::File>(source_path);
         const pack::Section* gsec = pf->find_section("gguf");
         const bool has_gguf = (gsec != nullptr && section_has_gguf_magic(*gsec));
         if (is_primary) {
@@ -1017,7 +1017,7 @@ void Bundle::add_source(const std::filesystem::path& source_path, bool is_primar
     if (is_gguf_file(source_path)) {
         if (is_primary) container_ = weights::Container::gguf;
         const std::vector<std::filesystem::path> shards =
-            discover_split_gguf_all(source_path, allow_partial_trailing);
+            probe_split_gguf_all(source_path, allow_partial_trailing);
         check_shard_headroom(shards.size());
         std::vector<const gguf::File*> opened;
         opened.reserve(shards.size());

@@ -238,6 +238,5 @@ struct ModelConfig {
 };
 
 static_assert(std::is_trivially_copyable_v<ModelConfig>);
-static_assert(!std::is_polymorphic_v<ModelConfig>);
 
 }  // namespace seppia

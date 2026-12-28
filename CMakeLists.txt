@@ -261,7 +261,6 @@ seppia_static_library(seppia_nvml
 seppia_link(seppia_nvml PUBLIC seppia_core)
 
 seppia_static_library(seppia_weights_io
-  src/weights/detect_hf_prefix.cpp
   src/weights/edit.cpp
   src/weights/exl3.cpp
   src/weights/host_table.cpp

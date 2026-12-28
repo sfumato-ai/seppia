@@ -1,6 +1,5 @@
 #include "lora/lora.h"
 #include "lora/fold_layout.h"
-#include "lora/lora_internal.cuh"
 #include "lora/stack_types.h"
 
 #include "core/bump.h"
@@ -408,6 +407,15 @@ std::vector<Factors> pack_dense(const Stack& stack, const std::vector<PlannedIte
         const SourceFile& src = stack.impl->sources[e.file_idx];
         const float* dora_ptr = p.dora_elems > 0
             ? pack.put<float>(p.dora_elems, [&] { return build_dora(src, e); }) : nullptr;
+        const FactorMeta meta{
+            .out_rows = p.out_rows,
+            .row_offset = p.row_offset,
+            .scale = p.scale,
+            .alpha_scale = p.alpha_scale,
+            .strength = p.strength,
+            .dora_scale = dora_ptr,
+            .dora_input_axis = p.dora_input_axis,
+        };
         switch (p.kind) {
             case AdapterKind::lora: {
                 const uint16_t* a =
@@ -418,9 +426,7 @@ std::vector<Factors> pack_dense(const Stack& stack, const std::vector<PlannedIte
                 const uint16_t* b =
                     pack.view(src, e.t1, p.out_rows, e.rank, p.out_rows, p.pad_rank,
                               e.swap_up_halves);
-                out.push_back(Factors::make_lora(a, b, p.pad_rank, p.out_rows, p.scale,
-                                                 p.alpha_scale, p.strength, p.row_offset, dora_ptr,
-                                                 p.dora_input_axis));
+                out.push_back(Factors::make_lora({a, b, p.pad_rank}, meta));
                 break;
             }
             case AdapterKind::kron: {
@@ -435,9 +441,8 @@ std::vector<Factors> pack_dense(const Stack& stack, const std::vector<PlannedIte
                                   : pack.put<uint16_t>(checked::mul(e.r2, e.c2), [&] {
                                         return build_kron_w2(src, e);
                                     });
-                out.push_back(Factors::make_kron(w1, w2, e.r1, e.c1, e.r2, e.c2, p.swap_kron_halves,
-                                                 p.scale, p.alpha_scale, p.strength, p.row_offset,
-                                                 dora_ptr, p.dora_input_axis));
+                out.push_back(Factors::make_kron(
+                    {w1, w2, e.r1, e.c1, e.r2, e.c2, p.swap_kron_halves}, meta));
                 break;
             }
             case AdapterKind::loha: {
@@ -459,16 +464,14 @@ std::vector<Factors> pack_dense(const Stack& stack, const std::vector<PlannedIte
                                    });
                 const uint16_t* w2_b =
                     pack.view(src, e.t3, p.loha_r2, p.in_cols, p.loha_r2, p.in_cols, false);
-                out.push_back(Factors::make_loha(w1_a, w1_b, w2_a, w2_b, p.loha_r1, p.loha_r2,
-                                                 p.out_rows, p.scale, p.alpha_scale, p.strength,
-                                                 p.row_offset, dora_ptr, p.dora_input_axis));
+                out.push_back(
+                    Factors::make_loha({w1_a, w1_b, w2_a, w2_b, p.loha_r1, p.loha_r2}, meta));
                 break;
             }
             case AdapterKind::diff: {
                 const uint16_t* delta = pack.view(src, e.t0, p.out_rows, p.in_cols, p.out_rows,
                                                   p.in_cols, e.swap_up_halves);
-                out.push_back(Factors::make_diff(delta, p.out_rows, p.scale, p.strength,
-                                                 p.row_offset, dora_ptr, p.dora_input_axis));
+                out.push_back(Factors::make_diff({delta}, meta));
                 break;
             }
         }

@@ -110,7 +110,7 @@ std::optional<std::filesystem::path> find_compatible_mmproj(
     const std::filesystem::path& model_path, const ModelConfig& model_cfg) {
     if (model_path.empty()) return std::nullopt;
     const std::vector<std::filesystem::path> candidates =
-        weights::checkpoint::discover_sidecar_ggufs(model_path, &weights::checkpoint::is_mmproj_gguf, true);
+        weights::checkpoint::probe_sidecar_ggufs(model_path, &weights::checkpoint::is_mmproj_gguf, true);
     for (const std::filesystem::path& cand : candidates) {
         try {
             const weights::gguf::File gf(cand);

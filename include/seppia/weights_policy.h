@@ -39,11 +39,10 @@ struct Policy {
 };
 
 void validate_overrides_syntax(std::string_view spec);
-LayerOverrides parse_overrides(std::string_view spec,
-                               const ModelConfig& cfg = ModelConfig::inkling2_mini());
+LayerOverrides parse_overrides(std::string_view spec, const ModelConfig& cfg);
 
 Policy resolve(QuantFormat base_dense, bool is_embed_host, const LayerOverrides& overrides,
-               const ModelConfig& cfg = ModelConfig::inkling2_mini());
+               const ModelConfig& cfg);
 std::string summarize(const Policy& policy);
 uint64_t hash(const Policy& policy) noexcept;
 

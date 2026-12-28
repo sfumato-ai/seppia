@@ -2226,7 +2226,7 @@ bool test_lm_head_vocab_strip_rows256(const GpuContext& ctx, Rng& rng, bool fast
     bool ok = true;
     for (const HeadStripCase& tc : cases) {
         const nn::HeadPath path = nn::pick_head_path(
-            tc.w, rows, ctx.facts, ctx.paths, kernels::blas::supports_mxfp8_gemm());
+            {tc.w, rows, ctx.facts, ctx.paths, kernels::blas::supports_mxfp8_gemm()});
         SEPPIA_TEST_EQ(path, nn::HeadPath::bf16_dequant);
 
         const nn::LmHead head{tc.w, &ctx.facts, &ctx.paths, k_blas_ws_bytes};

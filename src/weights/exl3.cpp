@@ -13,7 +13,7 @@ bool has_exl3_module(const checkpoint::Bundle& bundle, std::string_view stem) {
            bundle.contains(s + ".svh");
 }
 
-Exl3Codebook detect_exl3_codebook(const checkpoint::Bundle& bundle, std::string_view stem) {
+Exl3Codebook probe_exl3_codebook(const checkpoint::Bundle& bundle, std::string_view stem) {
     const std::string s(stem);
     if (bundle.contains(s + ".mcg")) return Exl3Codebook::mcg;
     if (bundle.contains(s + ".mul1")) return Exl3Codebook::mul1;
@@ -62,7 +62,7 @@ Dense exl3_dense_layout(const checkpoint::Bundle& bundle, std::string_view stem,
     const int bits = parse_exl3_trellis_bits(tr, rows, cols, stem);
     check_exl3_vec(suh, cols, s + ".suh");
     check_exl3_vec(svh, rows, s + ".svh");
-    const Exl3Codebook cb = detect_exl3_codebook(bundle, stem);
+    const Exl3Codebook cb = probe_exl3_codebook(bundle, stem);
     Dense out{};
     out.rows = rows;
     out.cols = cols;

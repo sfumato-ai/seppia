@@ -700,7 +700,7 @@ WorkingSetEstimate estimate_working_set_bytes(const ModelConfig& cfg, const Sche
         engram_row_bytes;
     out.prefill_io_bytes =
         t * (sizeof(int32_t) + std::size_t{1} + 4u * hidden * sizeof(uint16_t));
-    out.q8_workspace_bytes = kernels::dense::q8_workspace_bytes();
+    out.q8_workspace_bytes = 2u * kernels::dense::q8_workspace_bytes();
     out.state_misc_bytes =
         static_cast<std::size_t>(std::max(1, cfg.num_layers)) * 8192u +
         std::size_t{8} * static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float) +

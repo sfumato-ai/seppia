@@ -247,6 +247,7 @@ std::optional<Archive> load(const std::filesystem::path& file_path, uint64_t exp
         std::memcpy(&rec, mapped.data() + sizeof(Header) + static_cast<std::size_t>(i) * sizeof(EntryRecord),
                     sizeof(EntryRecord));
 
+        if (rec.format >= static_cast<uint32_t>(weights::k_quant_format_count)) return std::nullopt;
         const auto fmt = static_cast<weights::QuantFormat>(rec.format);
         if (!is_row_quant_format(fmt) || rec.rows <= 0 || rec.cols <= 0) return std::nullopt;
 

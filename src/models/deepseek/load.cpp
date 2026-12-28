@@ -2,7 +2,7 @@
 #include "models/deepseek/probe.h"
 
 #include "core/check.h"
-#include "weights/repack_mxfp4.h"
+#include "weights/repack.h"
 #include "weights/io/checkpoint.h"
 #include "cuda/check.h"
 #include "core/json.h"
@@ -17,7 +17,7 @@
 #include "weights/host_table.h"
 #include "models/common/loader.h"
 #include "weights/nvfp4_reorder.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "models/deepseek/expert_layout.h"
 
 #include <cuda_runtime.h>
@@ -244,7 +244,7 @@ weights::Dense load_dense(models::Loader& loader, const TensorSlot& slot, int ro
 
     const std::string_view stem = lora::strip_weight_suffix(slot.weight);
     if (!has_lora && !force_bf16 && ti->storage == weights::Storage::u8 && fac_ti != nullptr &&
-        !weights::detect_nvfp4_dense(b, stem).has_value()) {
+        !weights::probe_nvfp4_dense(b, stem).has_value()) {
         d.format = weights::QuantFormat::nvfp4;
         d.data = loader.raw_upload(*ti);
         if (sc_ti != nullptr) d.scales = loader.raw_upload(*sc_ti);
@@ -602,7 +602,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
                     cfg.ple_cache_bytes.has_value()
                         ? std::optional<std::size_t>(*cfg.ple_cache_bytes / n_engram)
                         : std::nullopt;
-                const std::size_t cache_bytes = weights::select_host_table_cache_bytes(
+                const std::size_t cache_bytes = weights::plan_host_table_cache_bytes(
                     tbl_bytes, per_table_req, "engram_cache_clamped", "deepseek_engram");
                 (void)lw.engram_host.enable_direct_io(cache_bytes);
             }

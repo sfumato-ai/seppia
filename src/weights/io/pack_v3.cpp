@@ -372,7 +372,7 @@ bool is_pack_file(const std::filesystem::path& path) noexcept {
     }
 }
 
-PackFile::PackFile(const std::filesystem::path& part1_path) {
+File::File(const std::filesystem::path& part1_path) {
     auto p1 = std::make_unique<os::MappedFile>(part1_path);
     if (p1->size() < k_header_bytes) {
         fail_pack(part1_path, "truncated (shorter than 64 KiB header)");
@@ -551,19 +551,19 @@ PackFile::PackFile(const std::filesystem::path& part1_path) {
     pack_id_ = h.pack_id;
 }
 
-const os::MappedFile& PackFile::part_file(uint8_t part_0based) const {
+const os::MappedFile& File::part_file(uint8_t part_0based) const {
     if (part_0based >= parts_.size()) {
-        throw std::out_of_range("PackFile::part_file: part index out of range");
+        throw std::out_of_range("File::part_file: part index out of range");
     }
     return *parts_[part_0based];
 }
 
-const Section* PackFile::find_section(std::string_view name) const noexcept {
+const Section* File::find_section(std::string_view name) const noexcept {
     const auto it = section_index_.find(name);
     return it == section_index_.end() ? nullptr : &sections_[it->second];
 }
 
-const Section& PackFile::require_section(std::string_view name) const {
+const Section& File::require_section(std::string_view name) const {
     const Section* sec = find_section(name);
     if (!sec) {
         throw std::runtime_error("pack: missing section '" + std::string(name) + "'");
@@ -571,7 +571,7 @@ const Section& PackFile::require_section(std::string_view name) const {
     return *sec;
 }
 
-bool PackFile::verify_section(std::string_view name) const {
+bool File::verify_section(std::string_view name) const {
     const Section& sec = require_section(name);
     if (sec.bytes == 0) {
         return Sha256::hash(nullptr, 0) == sec.sha256;
@@ -610,7 +610,7 @@ bool PackFile::verify_section(std::string_view name) const {
     return hasher.finalize() == sec.sha256;
 }
 
-bool PackFile::verify_all() const {
+bool File::verify_all() const {
     for (const Section& sec : sections_) {
         if (!verify_section(sec.name)) return false;
     }

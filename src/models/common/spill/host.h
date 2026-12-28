@@ -4,7 +4,7 @@
 #include "core/os.h"
 #include "mem/layout.h"
 #include "seppia/expert_types.h"
-#include "weights/repack_mxfp4.h"
+#include "weights/repack.h"
 #include "seppia/weights.h"
 
 #include <array>

@@ -90,8 +90,4 @@ struct Plan {
     }
 };
 
-#if defined(SEPPIA_HAS_CUDA)
-Plan load(const Settings& settings, Stream stream, const ModelConfig& cfg);
-#endif
-
 }

@@ -62,7 +62,7 @@ std::optional<std::string_view> detect_file_tokenizer(const fs::path& resolved) 
 
 std::optional<fs::path> find_mmproj_sidecar(const fs::path& model) {
     const std::vector<fs::path> matches =
-        weights::checkpoint::discover_sidecar_ggufs(model, &weights::checkpoint::is_mmproj_gguf);
+        weights::checkpoint::probe_sidecar_ggufs(model, &weights::checkpoint::is_mmproj_gguf);
     if (matches.empty()) return std::nullopt;
     return matches.front();
 }

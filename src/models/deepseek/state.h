@@ -178,6 +178,7 @@ struct RuntimeState {
     std::vector<EngramStageBuffer> engram_stages;
 
     cuda::OwnedStream side_stream;
+    cuda::DeviceBuffer side_q8_workspace;
     cuda::Event fork_ev;
     cuda::Event join_ev;
     cuda::Event shared_fork_ev;

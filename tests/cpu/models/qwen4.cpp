@@ -5,7 +5,7 @@
 #include "seppia/weights.h"
 #include "models/common/footprint.h"
 #include "models/common/registry.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "models/qwen4/arch.h"
 #include "models/common/spec/window.h"
 #include "models/qwen4/ple.h"
@@ -1194,8 +1194,8 @@ void test_ple_params_split_gguf_reads_shard0_metadata() {
 }
 
 void test_ct_nvfp4_and_storage_u8_guard() {
-    SEPPIA_TEST_CHECK(!weights::storage_to_dense(weights::Storage::u8).has_value());
-    SEPPIA_TEST_CHECK(!weights::storage_to_expert(weights::Storage::u8).has_value());
+    SEPPIA_TEST_CHECK(!weights::storage_to_quant_format(weights::Storage::u8).has_value());
+    SEPPIA_TEST_CHECK(!weights::storage_to_quant_format(weights::Storage::u8).has_value());
 
     test::TempDir tmp("seppia_qwen4_ct_nvfp4");
     const std::filesystem::path sf = tmp.child("model.safetensors");
@@ -1215,12 +1215,12 @@ void test_ct_nvfp4_and_storage_u8_guard() {
     out.close();
 
     const weights::checkpoint::Bundle bundle(sf);
-    const auto ct = weights::detect_ct_nvfp4(bundle, "model.layers.0.self_attn.o_proj");
+    const auto ct = weights::probe_ct_nvfp4(bundle, "model.layers.0.self_attn.o_proj");
     SEPPIA_TEST_CHECK(ct.has_value());
-    SEPPIA_TEST_EQ(ct->weight_packed, "model.layers.0.self_attn.o_proj.weight_packed");
+    SEPPIA_TEST_EQ(ct->weight, "model.layers.0.self_attn.o_proj.weight_packed");
     SEPPIA_TEST_EQ(ct->weight_scale, "model.layers.0.self_attn.o_proj.weight_scale");
     SEPPIA_TEST_EQ(ct->weight_global_scale, "model.layers.0.self_attn.o_proj.weight_global_scale");
-    SEPPIA_TEST_CHECK(!weights::detect_ct_nvfp4(bundle, "model.layers.0.self_attn.q_proj").has_value());
+    SEPPIA_TEST_CHECK(!weights::probe_ct_nvfp4(bundle, "model.layers.0.self_attn.q_proj").has_value());
 }
 
 void test_ple_path_override_duplicate_tensor() {
@@ -1645,7 +1645,7 @@ void test_modelopt_nvfp4_radixark_qwen4_bundle() {
 
     const weights::checkpoint::Bundle bundle(dir);
     const auto nv_dense =
-        weights::detect_nvfp4_dense(bundle, "model.language_model.layers.0.self_attn.q_proj");
+        weights::probe_nvfp4_dense(bundle, "model.language_model.layers.0.self_attn.q_proj");
     SEPPIA_TEST_CHECK(nv_dense.has_value());
     SEPPIA_TEST_CHECK(!nv_dense->invert_global);
     const weights::Nvfp4DenseScales sc = weights::read_nvfp4_dense_scales(bundle, *nv_dense);
@@ -1656,9 +1656,9 @@ void test_modelopt_nvfp4_radixark_qwen4_bundle() {
         const std::string ep =
             "model.language_model.layers.0.mlp.experts." + std::to_string(e) + ".";
         for (const char* proj : {"gate_proj", "up_proj", "down_proj"}) {
-            const auto mo = weights::detect_modelopt_nvfp4(bundle, ep + proj);
+            const auto mo = weights::probe_modelopt_nvfp4(bundle, ep + proj);
             SEPPIA_TEST_CHECK(mo.has_value());
-            SEPPIA_TEST_EQ(weights::read_scalar_f32(bundle, mo->weight_scale_2), f_w2);
+            SEPPIA_TEST_EQ(weights::read_scalar_f32(bundle, mo->weight_global_scale), f_w2);
             SEPPIA_TEST_EQ(weights::read_nvfp4_input_scale(bundle, mo->input_scale, false), f_in);
         }
     }
@@ -1880,6 +1880,25 @@ void test_issue663c_gdn_stash_ssot_no_cliff_or_double_count() {
     SEPPIA_TEST_EQ(fp_nodraft.min_verify_rows, 0);
 }
 
+void test_dense_no_splitk_non_fp8_m1_guard() {
+    weights::Dense qkv_w{};
+    qkv_w.format = weights::QuantFormat::bf16;
+    qkv_w.layout = weights::DenseLayout::row_major;
+    qkv_w.rows = 1536;
+    qkv_w.cols = 5120;
+    SEPPIA_TEST_CHECK(!q4::dense_no_splitk_non_fp8(qkv_w, 1, 128));
+    SEPPIA_TEST_CHECK(!q4::dense_no_splitk_non_fp8(qkv_w, 4, 128));
+
+    weights::Dense ba_w = qkv_w;
+    ba_w.rows = 64;
+    SEPPIA_TEST_CHECK(!q4::dense_no_splitk_non_fp8(ba_w, 1, 128));
+    SEPPIA_TEST_CHECK(!q4::dense_no_splitk_non_fp8(ba_w, 1, 82));
+
+    weights::Dense wide_w = qkv_w;
+    wide_w.rows = 4096;
+    SEPPIA_TEST_CHECK(q4::dense_no_splitk_non_fp8(wide_w, 1, 128));
+}
+
 }  // namespace
 
 int main() {
@@ -1907,5 +1926,6 @@ int main() {
         test_qwen4_probe_mega_rollback_and_sampler_parity();
         test_q8_workspace_and_gdn_stash_footprint_accounting();
         test_issue663c_gdn_stash_ssot_no_cliff_or_double_count();
+        test_dense_no_splitk_non_fp8_m1_guard();
     });
 }

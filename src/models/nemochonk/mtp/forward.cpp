@@ -20,7 +20,7 @@
 #include "models/common/spec/mtp_ops.h"
 #include "models/common/spec/mtp_pool.h"
 #include "models/common/spec/suffix_hybrid.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "models/nemochonk/kernels.h"
 #include "seppia/vram.h"
 

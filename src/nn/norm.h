@@ -50,7 +50,6 @@ struct RmsNormRef {
     }
 };
 static_assert(std::is_trivially_copyable_v<RmsNormRef>);
-static_assert(!std::is_polymorphic_v<RmsNormRef>);
 
 template <class ActT, class WeightT = ActT>
 struct LayerNorm {
@@ -73,7 +72,5 @@ struct LayerNorm {
 void add_inplace(Ctx& c, Tensor<Bf16> dst, Tensor<const Bf16> src);
 static_assert(std::is_trivially_copyable_v<RmsNorm<Bf16>>);
 static_assert(std::is_trivially_copyable_v<LayerNorm<float, Bf16>>);
-static_assert(!std::is_polymorphic_v<RmsNorm<Bf16>>);
-static_assert(!std::is_polymorphic_v<LayerNorm<float, Bf16>>);
 
 }  // namespace seppia::nn

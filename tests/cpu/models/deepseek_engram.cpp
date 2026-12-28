@@ -227,7 +227,7 @@ void test_engram_storage_formats_and_async_u64_prefetch() {
     worker.wait_slot(1);
     SEPPIA_TEST_EQ(std::memcmp(dst0.data(), ref0.data(), ref0.size()), 0);
     SEPPIA_TEST_EQ(std::memcmp(dst1.data(), ref1.data(), ref1.size()), 0);
-    worker.shutdown();
+    worker.close();
 }
 
 void test_engram_corrupt_bundle_and_noexcept_guards() {

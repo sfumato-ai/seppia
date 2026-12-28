@@ -546,7 +546,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
         .top_k = arch.top_k,
     };
     const auto moe_wb = kernels::moe::workspace_bytes(
-        nn::moe_policy(facts, profile.precision.paths), max_m, 0, mshape);
+        nn::moe_launch_config(facts, profile.precision.paths), max_m, 0, mshape);
     const auto head_wb = kernels::head::workspace_bytes(max_m);
 
     sc->attn_counter_bytes = math::align_up(attn_wb.counter_bytes, k_align_bytes);

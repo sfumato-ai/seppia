@@ -236,7 +236,6 @@ struct CancelToken {
     }
 };
 
-static_assert(!std::is_polymorphic_v<CancelToken>);
 
 class DeviceError : public std::runtime_error {
   public:

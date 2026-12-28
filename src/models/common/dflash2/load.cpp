@@ -15,7 +15,7 @@
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "weights/nvfp4_reorder.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "seppia/vram.h"
 
 #include <cuda_runtime_api.h>
@@ -44,11 +44,11 @@ std::optional<weights::Nvfp4DenseNames> detect_nvfp4_module(const weights::check
     constexpr std::string_view k_sfx = ".weight";
     if (!weight_name.ends_with(k_sfx)) return std::nullopt;
     const std::string_view stem = weight_name.substr(0, weight_name.size() - k_sfx.size());
-    if (auto m = weights::detect_nvfp4_dense(bundle, stem)) return m;
+    if (auto m = weights::probe_nvfp4_dense(bundle, stem)) return m;
     const std::string prefixed = "model." + std::string(stem);
-    if (auto m = weights::detect_nvfp4_dense(bundle, prefixed)) return m;
+    if (auto m = weights::probe_nvfp4_dense(bundle, prefixed)) return m;
     if (weight_name == "fc.weight") {
-        if (auto m = weights::detect_nvfp4_dense(bundle, "encoder.fc")) return m;
+        if (auto m = weights::probe_nvfp4_dense(bundle, "encoder.fc")) return m;
     }
     return std::nullopt;
 }
@@ -289,7 +289,7 @@ weights::Dense load_stacked_dense(const weights::checkpoint::Bundle& bundle,
         if (entries[i]->storage != entries[0]->storage) all_same_quant = false;
     }
     if (all_same_quant) {
-        if (const auto raw_fmt = weights::storage_to_dense(entries[0]->storage); raw_fmt.has_value()) {
+        if (const auto raw_fmt = weights::storage_to_quant_format(entries[0]->storage); raw_fmt.has_value()) {
             return load_raw_quant_stacked(entries, row_counts, cols, *raw_fmt, pass);
         }
     }

@@ -20,11 +20,11 @@
 #include "lora/lora.h"
 #include "weights/exl3.h"
 #include "models/common/loader.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "nn/moe.h"
 #include "seppia/kv.h"
 #include "seppia/vram.h"
-#include "weights/repack_moe.h"
+#include "weights/repack.h"
 
 #include <cuda_runtime.h>
 
@@ -112,14 +112,14 @@ bool is_layer_host_backed(const gpu::LayerExpertPlan& lp, int experts) noexcept 
 }
 
 void repack_moe_s8tc_weights(Weights& w, int experts, int inter, int hidden, Stream stream) {
-    std::vector<weights::MoeS8tcHostJob> host_jobs;
+    std::vector<weights::MoeS8tcJob> host_jobs;
     host_jobs.reserve(w.layers.size() * 2u);
     for (LayerWeights& lw : w.layers) {
         if (lw.moe.spill_index >= 0) continue;
         models::repack_moe_s8tc_layer(lw.moe.experts, &w.moe_pinned, &host_jobs, experts, inter,
                                      hidden, stream);
     }
-    weights::repack_moe_s8tc_host_batch(host_jobs);
+    weights::repack_moe_s8tc_batch(host_jobs);
     cuda::sync_setup(stream);
 }
 
@@ -676,7 +676,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     static_cast<double>(ple_bytes) / k_gib_bytes, w->ple_uva.slice_count());
                 log::info(msg);
             } else {
-                const std::size_t ple_headroom_bytes = weights::host_table_ram_headroom_bytes(
+                const std::size_t ple_headroom_bytes = vram::host_table_ram_headroom_bytes(
                     os::HostMemInfo{.total_bytes = os::ram_total_bytes()});
                 const std::size_t avail_ram_above_headroom =
                     cuda::available_ram_above_floor(ple_headroom_bytes);

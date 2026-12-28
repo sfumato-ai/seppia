@@ -15,7 +15,7 @@
 #include "models/common/footprint.h"
 #include "models/common/registry.h"
 #include "models/common/spec/policy.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "models/qwen4/kernels.h"
 #include "nn/moe.h"
 #include "seppia/vram.h"
@@ -170,7 +170,7 @@ Model::~Model() noexcept {
     if (weights_ != nullptr && weights_->spill_moe != nullptr) weights_->spill_moe->abort();
     if (state_) {
         drain_ple_staging();
-        state_->ple_prefetch.shutdown();
+        state_->ple_prefetch.close();
     }
     clear_all_graphs();
     if (state_) state_->kv.resident.release();
@@ -531,7 +531,7 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         const kernels::head::WorkspaceBytes hwb = kernels::head::workspace_bytes(k_max_step_rows);
         const kernels::moe::Shape mshape = nn::moe_shape(model_);
         kernels::moe::WorkspaceBytes mwb = kernels::moe::workspace_bytes(
-            nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths), k_max_step_rows, 0, mshape);
+            nn::moe_launch_config(cfg_.facts, cfg_.profile.precision.paths), k_max_step_rows, 0, mshape);
         mwb.scratch_bytes =
             std::max(mwb.scratch_bytes,
                      kernels::moe::nvfp4_bf16tc_scratch_bytes(k_max_step_rows, mshape));

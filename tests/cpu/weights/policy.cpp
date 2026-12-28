@@ -1,10 +1,10 @@
 #include "weights/tile_layout.h"
 #include "kernels/dense/dense.h"
 #include "models/common/footprint.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "seppia/weights_policy.h"
 #include "test_support.h"
-#include "weights/repack_moe.h"
+#include "weights/repack.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -326,8 +326,8 @@ int main() {
     using namespace seppia::weights;
 
     {
-        const LayerOverrides empty = parse_overrides("   ");
-        const Policy p = resolve(QuantFormat::int8, false, empty);
+        const LayerOverrides empty = parse_overrides("   ", ModelConfig::inkling2_mini());
+        const Policy p = resolve(QuantFormat::int8, false, empty, ModelConfig::inkling2_mini());
         for (int i = 0; i < ModelConfig::inkling2_mini().num_layers; ++i) {
             SEPPIA_TEST_CHECK(p.wproj[i] == QuantFormat::int8);
             SEPPIA_TEST_CHECK(p.wo[i] == QuantFormat::int8);
@@ -342,8 +342,9 @@ int main() {
 
     {
         const LayerOverrides ov =
-            parse_overrides("L0-5:bf16,L6-17:int8,head:bf16,embed:int8,wproj0-5:fp8,wo0-5:int4");
-        const Policy p = resolve(QuantFormat::q4_k, true, ov);
+            parse_overrides("L0-5:bf16,L6-17:int8,head:bf16,embed:int8,wproj0-5:fp8,wo0-5:int4",
+                            ModelConfig::inkling2_mini());
+        const Policy p = resolve(QuantFormat::q4_k, true, ov, ModelConfig::inkling2_mini());
         for (int i = 0; i <= 5; ++i) {
             SEPPIA_TEST_CHECK(p.wproj[i] == QuantFormat::fp8);
             SEPPIA_TEST_CHECK(p.wo[i] == QuantFormat::int4);
@@ -368,8 +369,8 @@ int main() {
     }
 
     {
-        const LayerOverrides ov = parse_overrides("all:int4,L3:fp8");
-        const Policy p = resolve(QuantFormat::bf16, false, ov);
+        const LayerOverrides ov = parse_overrides("all:int4,L3:fp8", ModelConfig::inkling2_mini());
+        const Policy p = resolve(QuantFormat::bf16, false, ov, ModelConfig::inkling2_mini());
         SEPPIA_TEST_CHECK(p.wproj[3] == QuantFormat::fp8);
         SEPPIA_TEST_CHECK(p.wo[3] == QuantFormat::fp8);
         SEPPIA_TEST_CHECK(p.wproj[0] == QuantFormat::int4);
@@ -378,9 +379,9 @@ int main() {
     }
 
     {
-        LayerOverrides ov = parse_overrides("L0-5:bf16,L6-17:int8");
-        const Policy host_off = resolve(QuantFormat::fp8, false, ov);
-        const Policy host_on = resolve(QuantFormat::fp8, true, ov);
+        LayerOverrides ov = parse_overrides("L0-5:bf16,L6-17:int8", ModelConfig::inkling2_mini());
+        const Policy host_off = resolve(QuantFormat::fp8, false, ov, ModelConfig::inkling2_mini());
+        const Policy host_on = resolve(QuantFormat::fp8, true, ov, ModelConfig::inkling2_mini());
         SEPPIA_TEST_CHECK(hash(host_off) == hash(host_on));
 
         Policy diff_wo = host_off;
@@ -402,12 +403,12 @@ int main() {
         SEPPIA_TEST_CHECK(summarize(host_off).find("dense_fp8_repack") == std::string::npos);
     }
 
-    SEPPIA_TEST_THROWS((void)parse_overrides("L0-24:bf16");, std::invalid_argument);
-    SEPPIA_TEST_THROWS((void)parse_overrides("L5-2:bf16");, std::invalid_argument);
-    SEPPIA_TEST_THROWS((void)parse_overrides("L0:bogus");, std::invalid_argument);
-    SEPPIA_TEST_THROWS((void)parse_overrides("foo:bf16");, std::invalid_argument);
-    SEPPIA_TEST_THROWS((void)parse_overrides("L0:");, std::invalid_argument);
-    SEPPIA_TEST_THROWS((void)parse_overrides("L0:bf16,");, std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)parse_overrides("L0-24:bf16", ModelConfig::inkling2_mini());, std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)parse_overrides("L5-2:bf16", ModelConfig::inkling2_mini());, std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)parse_overrides("L0:bogus", ModelConfig::inkling2_mini());, std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)parse_overrides("foo:bf16", ModelConfig::inkling2_mini());, std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)parse_overrides("L0:", ModelConfig::inkling2_mini());, std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)parse_overrides("L0:bf16,", ModelConfig::inkling2_mini());, std::invalid_argument);
 
     {
         ModelConfig llama32{};
@@ -617,7 +618,7 @@ int main() {
                 b = static_cast<uint8_t>(state >> 24);
             }
             std::vector<uint8_t> packed = orig;
-            repack_moe_s8tc_host_inplace(packed.data(), experts, rows, cols, fmt);
+            repack_moe_s8tc_inplace(packed.data(), experts, rows, cols, fmt);
 
             const int n_strips = rows / 16;
             const std::size_t tile_b = weights::moe_s8tc_tile_bytes(fmt);
@@ -762,29 +763,29 @@ int main() {
             std::vector<uint8_t> b1(2u * 32u * 144u, 0xA5u);
             std::vector<uint8_t> r0 = b0;
             std::vector<uint8_t> r1 = b1;
-            repack_moe_s8tc_host_inplace(r0.data(), 2, 32, 256, QuantFormat::iq4_xs);
-            repack_moe_s8tc_host_inplace(r1.data(), 2, 32, 256, QuantFormat::q4_k);
-            const std::vector<MoeS8tcHostJob> jobs = {
+            repack_moe_s8tc_inplace(r0.data(), 2, 32, 256, QuantFormat::iq4_xs);
+            repack_moe_s8tc_inplace(r1.data(), 2, 32, 256, QuantFormat::q4_k);
+            const std::vector<MoeS8tcJob> jobs = {
                 {b0.data(), 2, 32, 256, QuantFormat::iq4_xs},
                 {b1.data(), 2, 32, 256, QuantFormat::q4_k},
             };
-            repack_moe_s8tc_host_batch(jobs);
+            repack_moe_s8tc_batch(jobs);
             SEPPIA_TEST_CHECK(b0 == r0);
             SEPPIA_TEST_CHECK(b1 == r1);
         }
 
         uint8_t dummy[16]{};
         SEPPIA_TEST_THROWS(
-            repack_moe_s8tc_host_inplace(nullptr, 1, 16, 256, QuantFormat::iq4_xs);,
+            repack_moe_s8tc_inplace(nullptr, 1, 16, 256, QuantFormat::iq4_xs);,
             std::runtime_error);
         SEPPIA_TEST_THROWS(
-            repack_moe_s8tc_host_inplace(dummy, 0, 16, 256, QuantFormat::iq4_xs);,
+            repack_moe_s8tc_inplace(dummy, 0, 16, 256, QuantFormat::iq4_xs);,
             std::runtime_error);
         SEPPIA_TEST_THROWS(
-            repack_moe_s8tc_host_inplace(dummy, 1, 16, 1152, QuantFormat::q4_k);,
+            repack_moe_s8tc_inplace(dummy, 1, 16, 1152, QuantFormat::q4_k);,
             std::runtime_error);
         SEPPIA_TEST_THROWS(
-            repack_moe_s8tc_host_inplace(dummy, 1, 16, 256, QuantFormat::q5_k);,
+            repack_moe_s8tc_inplace(dummy, 1, 16, 256, QuantFormat::q5_k);,
             std::runtime_error);
     }
 
@@ -812,21 +813,21 @@ int main() {
                           QuantFormat::iq3_s, std::numeric_limits<int>::max(), 256) == 0 ||
                       kernels::dense::s8tc_matrix_bytes(QuantFormat::iq3_s, 16, 256) == 2304);
 
-        SEPPIA_TEST_CHECK(!weights::storage_to_dense(Storage::nvfp4_ggml).has_value());
-        SEPPIA_TEST_CHECK(!weights::storage_to_dense(Storage::mxfp8_ggml).has_value());
-        SEPPIA_TEST_CHECK(!weights::storage_to_expert(Storage::nvfp4_ggml).has_value());
-        SEPPIA_TEST_CHECK(!weights::storage_to_expert(Storage::mxfp8_ggml).has_value());
-        SEPPIA_TEST_CHECK(weights::storage_to_dense(Storage::q2_0) == QuantFormat::q2_0);
-        SEPPIA_TEST_CHECK(weights::storage_to_expert(Storage::q2_0) == QuantFormat::q2_0);
-        SEPPIA_TEST_CHECK(weights::storage_to_dense(Storage::iq1_s) == QuantFormat::iq1_s);
-        SEPPIA_TEST_CHECK(weights::storage_to_expert(Storage::iq3_s) == QuantFormat::iq3_s);
+        SEPPIA_TEST_CHECK(!weights::storage_to_quant_format(Storage::nvfp4_ggml).has_value());
+        SEPPIA_TEST_CHECK(!weights::storage_to_quant_format(Storage::mxfp8_ggml).has_value());
+        SEPPIA_TEST_CHECK(!weights::storage_to_quant_format(Storage::nvfp4_ggml).has_value());
+        SEPPIA_TEST_CHECK(!weights::storage_to_quant_format(Storage::mxfp8_ggml).has_value());
+        SEPPIA_TEST_CHECK(weights::storage_to_quant_format(Storage::q2_0) == QuantFormat::q2_0);
+        SEPPIA_TEST_CHECK(weights::storage_to_quant_format(Storage::q2_0) == QuantFormat::q2_0);
+        SEPPIA_TEST_CHECK(weights::storage_to_quant_format(Storage::iq1_s) == QuantFormat::iq1_s);
+        SEPPIA_TEST_CHECK(weights::storage_to_quant_format(Storage::iq3_s) == QuantFormat::iq3_s);
 
         std::set<uint64_t> hashes;
         for (QuantFormat df : {QuantFormat::q4_1, QuantFormat::q5_1, QuantFormat::q2_0,
                                QuantFormat::iq1_s, QuantFormat::iq1_m, QuantFormat::iq2_xxs,
                                QuantFormat::iq2_xs, QuantFormat::iq2_s, QuantFormat::iq3_xxs,
                                QuantFormat::iq3_s}) {
-            const Policy p = resolve(df, false, {});
+            const Policy p = resolve(df, false, {}, ModelConfig::inkling2_mini());
             SEPPIA_TEST_CHECK(hashes.insert(hash(p)).second);
         }
 

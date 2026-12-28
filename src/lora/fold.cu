@@ -1,6 +1,5 @@
 #include "lora/lora.h"
 #include "lora/fold_layout.h"
-#include "lora/lora_internal.cuh"
 
 #include "cuda/arena.h"
 #include "cuda/check.h"

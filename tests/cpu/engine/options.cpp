@@ -2538,8 +2538,8 @@ void test_dense_native_policy_resolution() {
         SEPPIA_TEST_CHECK(build_plan_request(r_native, false).dense_repack ==
                           gpu::DenseRepackMode::native);
 
-        const weights::Policy wp =
-            weights::resolve(r_native.profile.precision.dense, false, {});
+        const weights::Policy wp = weights::resolve(r_native.profile.precision.dense, false, {},
+                                                    ModelConfig::inkling2_mini());
         SEPPIA_TEST_CHECK(wp.embed == weights::QuantFormat::bf16);
         SEPPIA_TEST_CHECK(wp.head == weights::QuantFormat::bf16);
         for (std::size_t i = 0; i < wp.wproj.size(); ++i) {

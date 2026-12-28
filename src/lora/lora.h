@@ -85,7 +85,16 @@ struct AliasTable {
 
     std::optional<Alias> resolve(std::string_view raw_key) const;
 };
-static_assert(!std::is_polymorphic_v<AliasTable>);
+
+struct FactorMeta {
+    int out_rows = 0;
+    int row_offset = 0;
+    float scale = 0.0f;
+    float alpha_scale = 1.0f;
+    float strength = 1.0f;
+    const float* dora_scale = nullptr;
+    bool dora_input_axis = false;
+};
 
 struct Factors {
     AdapterKind kind = AdapterKind::lora;
@@ -131,78 +140,48 @@ struct Factors {
 
     constexpr Factors() noexcept : lora{} {}
 
-    static Factors make_lora(const uint16_t* a, const uint16_t* b, int rank, int out_rows,
-                             float scale, float alpha_scale, float strength, int row_offset = 0,
-                             const float* dora_scale = nullptr,
-                             bool dora_input_axis = false) noexcept {
-        Factors f{};
-        f.kind = AdapterKind::lora;
-        f.out_rows = out_rows;
-        f.row_offset = row_offset;
-        f.scale = scale;
-        f.alpha_scale = alpha_scale;
-        f.strength = strength;
-        f.dora_scale = dora_scale;
-        f.dora_input_axis = dora_input_axis;
-        f.lora = {a, b, rank};
+    static Factors make_lora(const Lora& payload, const FactorMeta& meta) noexcept {
+        Factors f = from_meta(AdapterKind::lora, meta);
+        f.lora = payload;
         return f;
     }
 
-    static Factors make_kron(const uint16_t* w1, const uint16_t* w2, int r1, int c1, int r2,
-                             int c2, bool swap_halves, float scale, float alpha_scale,
-                             float strength, int row_offset = 0,
-                             const float* dora_scale = nullptr,
-                             bool dora_input_axis = false) noexcept {
-        Factors f{};
-        f.kind = AdapterKind::kron;
-        f.out_rows = r1 * r2;
-        f.row_offset = row_offset;
-        f.scale = scale;
-        f.alpha_scale = alpha_scale;
-        f.strength = strength;
-        f.dora_scale = dora_scale;
-        f.dora_input_axis = dora_input_axis;
-        f.kron = {w1, w2, r1, c1, r2, c2, swap_halves};
+    static Factors make_kron(const Kron& payload, const FactorMeta& meta) noexcept {
+        Factors f = from_meta(AdapterKind::kron, meta);
+        f.out_rows = meta.out_rows > 0 ? meta.out_rows : (payload.r1 * payload.r2);
+        f.kron = payload;
         return f;
     }
 
-    static Factors make_loha(const uint16_t* w1_a, const uint16_t* w1_b, const uint16_t* w2_a,
-                             const uint16_t* w2_b, int r1, int r2, int out_rows, float scale,
-                             float alpha_scale, float strength, int row_offset = 0,
-                             const float* dora_scale = nullptr,
-                             bool dora_input_axis = false) noexcept {
-        Factors f{};
-        f.kind = AdapterKind::loha;
-        f.out_rows = out_rows;
-        f.row_offset = row_offset;
-        f.scale = scale;
-        f.alpha_scale = alpha_scale;
-        f.strength = strength;
-        f.dora_scale = dora_scale;
-        f.dora_input_axis = dora_input_axis;
-        f.loha = {w1_a, w1_b, w2_a, w2_b, r1, r2};
+    static Factors make_loha(const Loha& payload, const FactorMeta& meta) noexcept {
+        Factors f = from_meta(AdapterKind::loha, meta);
+        f.loha = payload;
         return f;
     }
 
-    static Factors make_diff(const uint16_t* delta, int out_rows, float scale, float strength,
-                             int row_offset = 0, const float* dora_scale = nullptr,
-                             bool dora_input_axis = false) noexcept {
-        Factors f{};
-        f.kind = AdapterKind::diff;
-        f.out_rows = out_rows;
-        f.row_offset = row_offset;
-        f.scale = scale;
+    static Factors make_diff(const Diff& payload, const FactorMeta& meta) noexcept {
+        Factors f = from_meta(AdapterKind::diff, meta);
         f.alpha_scale = 1.0f;
-        f.strength = strength;
-        f.dora_scale = dora_scale;
-        f.dora_input_axis = dora_input_axis;
-        f.diff = {delta};
+        f.diff = payload;
+        return f;
+    }
+
+  private:
+    static Factors from_meta(AdapterKind kind, const FactorMeta& meta) noexcept {
+        Factors f{};
+        f.kind = kind;
+        f.out_rows = meta.out_rows;
+        f.row_offset = meta.row_offset;
+        f.scale = meta.scale;
+        f.alpha_scale = meta.alpha_scale;
+        f.strength = meta.strength;
+        f.dora_scale = meta.dora_scale;
+        f.dora_input_axis = meta.dora_input_axis;
         return f;
     }
 };
 static_assert(std::is_default_constructible_v<Factors>);
 static_assert(std::is_trivially_copyable_v<Factors>);
-static_assert(!std::is_polymorphic_v<Factors>);
 
 struct MoeFactors {
     const uint16_t* a = nullptr;
@@ -216,7 +195,6 @@ struct MoeFactors {
 };
 static_assert(std::is_default_constructible_v<MoeFactors>);
 static_assert(std::is_trivially_copyable_v<MoeFactors>);
-static_assert(!std::is_polymorphic_v<MoeFactors>);
 
 struct HostFactors {
     std::vector<std::byte> storage;

@@ -120,7 +120,7 @@ void test_single_and_multipart_roundtrip() {
              .zero_pack_id_single = true});
 
         SEPPIA_TEST_CHECK(weights::pack::is_pack_file(p));
-        const weights::pack::PackFile pf(p);
+        const weights::pack::File pf(p);
         SEPPIA_TEST_EQ(pf.magic(), weights::pack::Magic::seppia_mf);
         SEPPIA_TEST_EQ(pf.version(), weights::pack::k_version_v3);
         SEPPIA_TEST_EQ(pf.part_count(), uint8_t{1});
@@ -169,7 +169,7 @@ void test_single_and_multipart_roundtrip() {
              .zero_pack_id_single = false});
 
         SEPPIA_TEST_CHECK(weights::pack::is_pack_file(p));
-        const weights::pack::PackFile pf(p);
+        const weights::pack::File pf(p);
         SEPPIA_TEST_EQ(pf.magic(), weights::pack::Magic::basalt_mf);
         SEPPIA_TEST_EQ(pf.version(), weights::pack::k_version_v2);
         SEPPIA_TEST_CHECK(pf.verify_all());
@@ -192,7 +192,7 @@ void test_single_and_multipart_roundtrip() {
              .write_subset_tables = subset_tables});
         SEPPIA_TEST_EQ(paths.size(), std::size_t{3});
 
-        const weights::pack::PackFile pf(p1);
+        const weights::pack::File pf(p1);
         SEPPIA_TEST_EQ(pf.part_count(), uint8_t{3});
         SEPPIA_TEST_EQ(pf.sections().size(), std::size_t{4});
         SEPPIA_TEST_CHECK(pf.verify_all());
@@ -200,7 +200,7 @@ void test_single_and_multipart_roundtrip() {
         SEPPIA_TEST_EQ(pf.require_section("tokenizer/tokenizer.json").part, uint8_t{1});
         SEPPIA_TEST_THROWS(pf.part_file(3), std::out_of_range);
 
-        expect_throws_containing([&] { (void)weights::pack::PackFile(paths[1]); }, "not part 1");
+        expect_throws_containing([&] { (void)weights::pack::File(paths[1]); }, "not part 1");
     }
 }
 
@@ -247,7 +247,7 @@ void test_corruption_and_bounds_matrix() {
     {
         const auto [c1, c2] = clone_pair("missing");
         fs::remove(c2);
-        expect_throws_containing([&] { (void)weights::pack::PackFile(c1); }, "missing");
+        expect_throws_containing([&] { (void)weights::pack::File(c1); }, "missing");
     }
 
     {
@@ -261,7 +261,7 @@ void test_corruption_and_bounds_matrix() {
             },
             {.magic = weights::pack::Magic::seppia_mf, .version = weights::pack::k_version_v3});
         write_raw_file(c2, read_raw_file(other_paths[1]));
-        expect_throws_containing([&] { (void)weights::pack::PackFile(c1); }, "not this pack");
+        expect_throws_containing([&] { (void)weights::pack::File(c1); }, "not this pack");
     }
 
     {
@@ -269,7 +269,7 @@ void test_corruption_and_bounds_matrix() {
         auto raw = read_raw_file(c1);
         raw.pop_back();
         write_raw_file(c1, raw);
-        expect_throws_containing([&] { (void)weights::pack::PackFile(c1); }, "truncated");
+        expect_throws_containing([&] { (void)weights::pack::File(c1); }, "truncated");
     }
 
     {
@@ -277,7 +277,7 @@ void test_corruption_and_bounds_matrix() {
         auto raw = read_raw_file(c2);
         raw.pop_back();
         write_raw_file(c2, raw);
-        expect_throws_containing([&] { (void)weights::pack::PackFile(c1); }, "truncated");
+        expect_throws_containing([&] { (void)weights::pack::File(c1); }, "truncated");
     }
 
     {
@@ -285,7 +285,7 @@ void test_corruption_and_bounds_matrix() {
         auto raw = read_raw_file(c1);
         raw.push_back(std::byte{0x42});
         write_raw_file(c1, raw);
-        expect_throws_containing([&] { (void)weights::pack::PackFile(c1); }, "trailing");
+        expect_throws_containing([&] { (void)weights::pack::File(c1); }, "trailing");
     }
 
     {
@@ -293,7 +293,7 @@ void test_corruption_and_bounds_matrix() {
         auto raw = read_raw_file(c2);
         raw.back() ^= std::byte{0x01};
         write_raw_file(c2, raw);
-        const weights::pack::PackFile pf(c1);
+        const weights::pack::File pf(c1);
         SEPPIA_TEST_CHECK(pf.verify_section("sec_a"));
         SEPPIA_TEST_CHECK(!pf.verify_section("sec_b"));
         SEPPIA_TEST_CHECK(!pf.verify_all());
@@ -302,7 +302,7 @@ void test_corruption_and_bounds_matrix() {
     {
         const fs::path p = tmp.path() / "nostem.seppia";
         write_raw_file(p, read_raw_file(base_paths[0]));
-        expect_throws_containing([&] { (void)weights::pack::PackFile(p); }, "-01");
+        expect_throws_containing([&] { (void)weights::pack::File(p); }, "-01");
     }
 
     const fs::path s_base = tmp.path() / "sbase.seppia";
@@ -314,7 +314,7 @@ void test_corruption_and_bounds_matrix() {
         mutator(raw);
         const fs::path p = tmp.path() / (std::string(tag) + ".seppia");
         write_raw_file(p, raw);
-        SEPPIA_TEST_THROWS((void)weights::pack::PackFile(p), std::runtime_error);
+        SEPPIA_TEST_THROWS((void)weights::pack::File(p), std::runtime_error);
     };
 
     test_mutated_single("bad_magic", [](auto& r) { r[0] = std::byte{'X'}; });
@@ -371,7 +371,7 @@ void test_corruption_and_bounds_matrix() {
         auto raw = read_raw_file(c1);
         test::detail::put_le64(raw.data() + 64 + 2 * 128, 12345);
         write_raw_file(c1, raw);
-        SEPPIA_TEST_THROWS((void)weights::pack::PackFile(c1), std::runtime_error);
+        SEPPIA_TEST_THROWS((void)weights::pack::File(c1), std::runtime_error);
     }
 
     {
@@ -379,7 +379,7 @@ void test_corruption_and_bounds_matrix() {
         auto raw = read_raw_file(c1);
         raw[64 + 2 * 128 + 8] ^= std::byte{0xFF};
         write_raw_file(c1, raw);
-        SEPPIA_TEST_THROWS((void)weights::pack::PackFile(c1), std::runtime_error);
+        SEPPIA_TEST_THROWS((void)weights::pack::File(c1), std::runtime_error);
     }
 
     {
@@ -387,7 +387,7 @@ void test_corruption_and_bounds_matrix() {
         auto raw = read_raw_file(c2);
         std::memcpy(raw.data(), "BASALTMF", 8);
         write_raw_file(c2, raw);
-        expect_throws_containing([&] { (void)weights::pack::PackFile(c1); }, "not this pack");
+        expect_throws_containing([&] { (void)weights::pack::File(c1); }, "not this pack");
     }
 
     {
@@ -395,7 +395,7 @@ void test_corruption_and_bounds_matrix() {
         auto raw = read_raw_file(c2);
         raw[25] = std::byte{2};
         write_raw_file(c2, raw);
-        expect_throws_containing([&] { (void)weights::pack::PackFile(c1); }, "not this pack");
+        expect_throws_containing([&] { (void)weights::pack::File(c1); }, "not this pack");
     }
 
     {
@@ -403,7 +403,7 @@ void test_corruption_and_bounds_matrix() {
         auto raw = read_raw_file(c2);
         raw[64 + 80] ^= std::byte{0x01};
         write_raw_file(c2, raw);
-        SEPPIA_TEST_THROWS((void)weights::pack::PackFile(c1), std::runtime_error);
+        SEPPIA_TEST_THROWS((void)weights::pack::File(c1), std::runtime_error);
     }
 }
 

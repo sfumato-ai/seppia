@@ -7,15 +7,15 @@
 #include "cuda/heap.h"
 #include "cuda/uploader.h"
 #include "kernels/moe/moe.h"
-#include "lora/fold_arena.h"
+#include "lora/fold_layout.h"
 #include "lora/lora.h"
 #include "models/common/footprint.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
 #include "weights/io/checkpoint.h"
 #include "weights/nvfp4_reorder.h"
-#include "weights/repack_moe.h"
-#include "weights/weight_layout.h"
+#include "weights/repack.h"
+#include "weights/layout.h"
 
 #include <array>
 #include <cstddef>
@@ -293,7 +293,7 @@ std::uint64_t compute_model_hash(
     bool allow_partial_trailing = false) noexcept;
 
 void repack_moe_s8tc_layer(weights::Expert& ex, std::vector<cuda::PinnedHost>* moe_pinned,
-                           std::vector<weights::MoeS8tcHostJob>* host_jobs, int experts, int inter,
+                           std::vector<weights::MoeS8tcJob>* host_jobs, int experts, int inter,
                            int hidden, Stream stream);
 
 struct DenseLoadConfig {

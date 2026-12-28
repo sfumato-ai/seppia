@@ -403,7 +403,7 @@ void test_moe_v2_and_hc_suite(const gpu::Facts& facts, cudaStream_t stream) {
             dirty_fill(d_ws, stream);
             const float* d_slots = kmoe::exl3_up_down_slots(
                 d_x.get(), m, d_idx.get(), d_wts.get(), ex, d_ws.get(), ws_b,
-                nn::moe_policy(facts, paths), stream, shape);
+                nn::moe_launch_config(facts, paths), stream, shape);
             CUDA_CHECK(cudaStreamSynchronize(stream));
 
             std::vector<float> h_slots(static_cast<std::size_t>(p_count) * hidden);
@@ -1206,7 +1206,7 @@ void test_moe_v2_per_expert_w13_suh(const gpu::Facts& facts, cudaStream_t stream
             dirty_fill(d_ws, stream);
             const float* d_slots = kmoe::exl3_up_down_slots(
                 d_x.get(), m, d_idx.get(), d_wts.get(), ex, d_ws.get(), ws_b,
-                nn::moe_policy(facts, paths), stream, shape);
+                nn::moe_launch_config(facts, paths), stream, shape);
             CUDA_CHECK(cudaStreamSynchronize(stream));
             std::vector<float> h_slots(static_cast<std::size_t>(p_count) * hidden);
             CUDA_CHECK(cudaMemcpy(h_slots.data(), d_slots, h_slots.size() * sizeof(float),

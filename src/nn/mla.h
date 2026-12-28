@@ -50,7 +50,6 @@ struct DualLatentCacheView {
     void* on_run_prefill_user = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<DualLatentCacheView>);
-static_assert(!std::is_polymorphic_v<DualLatentCacheView>);
 
 struct DualLatentAttention {
     weights::Dense wq_a{};
@@ -104,6 +103,5 @@ struct DualLatentAttention {
                  const std::int64_t* pos_i64_dev = nullptr) const;
 };
 static_assert(std::is_trivially_copyable_v<DualLatentAttention>);
-static_assert(!std::is_polymorphic_v<DualLatentAttention>);
 
 }  // namespace seppia::nn

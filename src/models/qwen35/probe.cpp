@@ -23,7 +23,7 @@ draft::Kind native_drafter(const weights::checkpoint::Bundle& bundle, const Mode
         return bundle.contains(prefix + "eh_proj.weight") && bundle.contains(prefix + "enorm.weight")
                    ? draft::Kind::mtp : draft::Kind::none;
     }
-    return (bundle.contains("mtp.fc.weight") || weights::detect_ct_nvfp4(bundle, "mtp.fc")) &&
+    return (bundle.contains("mtp.fc.weight") || weights::probe_ct_nvfp4(bundle, "mtp.fc")) &&
                    bundle.contains("mtp.pre_fc_norm_embedding.weight") &&
                    bundle.contains("mtp.layers.0.input_layernorm.weight")
                ? draft::Kind::mtp : draft::Kind::none;

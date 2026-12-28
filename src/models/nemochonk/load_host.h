@@ -5,7 +5,7 @@
 #include "core/os.h"
 #include "seppia/vram.h"
 #include "lora/lora.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "seppia/expert_types.h"
 #include "models/nemochonk/arch.h"
 #include "mem/layout.h"

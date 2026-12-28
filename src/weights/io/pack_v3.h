@@ -53,13 +53,13 @@ class Sha256 {
 
 bool is_pack_file(const std::filesystem::path& path) noexcept;
 
-class PackFile {
+class File {
   public:
-    explicit PackFile(const std::filesystem::path& part1_path);
-    PackFile(const PackFile&) = delete;
-    PackFile& operator=(const PackFile&) = delete;
-    PackFile(PackFile&&) noexcept = default;
-    PackFile& operator=(PackFile&&) noexcept = default;
+    explicit File(const std::filesystem::path& part1_path);
+    File(const File&) = delete;
+    File& operator=(const File&) = delete;
+    File(File&&) noexcept = default;
+    File& operator=(File&&) noexcept = default;
 
     Magic magic() const noexcept { return magic_; }
     uint32_t version() const noexcept { return version_; }

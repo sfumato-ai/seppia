@@ -3,7 +3,7 @@
 #include "core/math.h"
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
-#include "nn/nn_internal.h"
+#include "nn/internal.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -30,18 +30,6 @@ SwigluPair resolve_swiglu_pair(const Mlp& mlp, bool allow_null_data) noexcept {
     const auto u = weights::slice_rows(mlp.fc1.w, hidden, hidden, allow_null_data);
     if (!g.has_value() || !u.has_value()) return {};
     return {*g, *u, true};
-}
-
-weights::Dense probe_dense_for_measure(const weights::Dense& w) noexcept {
-    alignas(16) static constexpr std::byte k_measure_ptr[16]{};
-    weights::Dense out = w;
-    if (out.data == nullptr) {
-        out.data = k_measure_ptr;
-        if (out.scales == nullptr && weights::format_spec(w.format).needs_scales) {
-            out.scales = k_measure_ptr;
-        }
-    }
-    return out;
 }
 
 void run_activation_inplace(Activation act, float act_clamp, Tensor<Bf16> buf,
@@ -105,8 +93,19 @@ void run_mlp(const Mlp& mlp, Ctx& c, RmsNormRef norm, Tensor<const Bf16> x,
             (reinterpret_cast<std::uintptr_t>(in.data) & 15u) == 0u;
         const bool use_fused_mx_pair =
             swiglu_pair.valid && (n <= kernels::dense::k_max_decode_m || in_aligned16) &&
-            pick_split_mlp_path(mlp, n, detail::resolve_facts(mlp.fc1.facts),
-                                detail::resolve_paths(mlp.fc1.paths)) ==
+            pick_mlp_path({.fc1_w = mlp.fc1.w,
+                           .up_w = mlp.up.w,
+                           .act = mlp.act,
+                           .has_bias = mlp.fc1.has_bias() || mlp.up.has_bias(),
+                           .act_clamp = mlp.act_clamp,
+                           .hidden = hidden,
+                           .rows = n,
+                           .facts = detail::resolve_facts(mlp.fc1.facts),
+                           .paths = detail::resolve_paths(mlp.fc1.paths),
+                           .allow_native_wide = mlp.fc1.allow_native_wide &&
+                                                (!split || mlp.up.allow_native_wide),
+                           .prefer_a16_decode = mlp.fc1.prefer_a16_decode &&
+                                                (!split || mlp.up.prefer_a16_decode)}) ==
                 SplitMlpPath::fused_mx_mma_pair;
         if (use_fused_mx_pair) {
             const gpu::Facts& facts = detail::resolve_facts(mlp.fc1.facts);
@@ -141,7 +140,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, RmsNormRef norm, Tensor<const Bf16> x,
             const gpu::Facts& fc2_facts = detail::resolve_facts(mlp.fc2.facts);
             const gpu::Paths& fc2_paths = detail::resolve_paths(mlp.fc2.paths);
             const weights::Dense fc2_probe =
-                c.is_measuring() ? probe_dense_for_measure(mlp.fc2.w) : mlp.fc2.w;
+                c.is_measuring() ? detail::probe_dense_for_measure(mlp.fc2.w) : mlp.fc2.w;
             const bool allow_nvfp4_lt =
                 fc2_facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm();
             const bool fuse_swiglu_nvfp4 =

@@ -14,7 +14,7 @@
 #include "core/parse.h"
 #include "core/perf.h"
 #include "cuda/stream.h"
-#include "weights/edit_upload.h"
+#include "weights/edit.h"
 #include "engine/kv_state.h"
 #include "engine/loop.h"
 #include "engine/memory_map.h"

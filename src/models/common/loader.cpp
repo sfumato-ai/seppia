@@ -9,11 +9,10 @@
 #include "weights/tile_layout.h"
 #include "kernels/dense/dense.h"
 #include "models/common/adapter_stage.h"
-#include "weights/detect_hf_prefix.h"
+#include "weights/layout.h"
 #include "weights/exl3.h"
 #include "weights/exl3_upload.h"
 #include "weights/nvfp4_reorder.h"
-#include "weights/weight_layout.h"
 #include "models/common/moe_lora.h"
 #include "weights/qcache.h"
 
@@ -595,7 +594,7 @@ std::uint64_t compute_model_hash(const weights::checkpoint::Bundle& bundle, cons
 }
 
 void repack_moe_s8tc_layer(weights::Expert& ex, std::vector<cuda::PinnedHost>* moe_pinned,
-                           std::vector<weights::MoeS8tcHostJob>* host_jobs, int experts, int inter,
+                           std::vector<weights::MoeS8tcJob>* host_jobs, int experts, int inter,
                            int hidden, Stream stream) {
     auto repack_one = [&](const void* ptr, int rows, int cols, weights::QuantFormat fmt,
                           weights::ExpertLayout& layout) {
@@ -603,7 +602,7 @@ void repack_moe_s8tc_layer(weights::Expert& ex, std::vector<cuda::PinnedHost>* m
             for (cuda::PinnedHost& pin : *moe_pinned) {
                 if (pin.device_ptr() == ptr) {
                     host_jobs->push_back(
-                        weights::MoeS8tcHostJob{pin.data(), experts, rows, cols, fmt});
+                        weights::MoeS8tcJob{pin.data(), experts, rows, cols, fmt});
                     layout = weights::ExpertLayout::s8tc_16x256;
                     return;
                 }
@@ -614,7 +613,8 @@ void repack_moe_s8tc_layer(weights::Expert& ex, std::vector<cuda::PinnedHost>* m
     };
     if (ex.w13 != nullptr &&
         weights::supports_moe_s8tc_gate_up(ex.w13_format, ex.gate_up, inter, hidden)) {
-        repack_one(ex.w13, 2 * inter, hidden, ex.w13_format, ex.w13_layout);
+        repack_one(ex.w13, weights::w13_rows(ex.gate_up, inter), hidden, ex.w13_format,
+                   ex.w13_layout);
     }
     if (ex.w2 != nullptr && weights::supports_moe_s8tc(ex.w2_format, hidden, inter)) {
         repack_one(ex.w2, hidden, inter, ex.w2_format, ex.w2_layout);
@@ -663,7 +663,7 @@ Loader::Loader(const weights::checkpoint::Bundle& bundle, cuda::Uploader& upload
       allow_nvfp4_lt_(allow_nvfp4_lt),
       retain_quantized_folds_(retain_quantized_folds),
       is_gguf_(bundle.container() == weights::Container::gguf),
-      hf_prefix_(is_gguf_ ? std::string{} : detect_hf_prefix(bundle)),
+      hf_prefix_(is_gguf_ ? std::string{} : probe_hf_prefix(bundle)),
       lora_stack_(lora_stack) {}
 
 Loader::~Loader() noexcept {
@@ -989,7 +989,7 @@ weights::Dense Loader::try_load_fp8(std::span<const StackedPart> parts, int cols
         if (p.rows <= 0 || has_lora(p.name)) return {};
         const auto* t = bundle_.find(p.name);
         if (!t) return {};
-        const auto fp8 = weights::detect_fp8_dense(bundle_, *t, p.rows, cols);
+        const auto fp8 = weights::probe_fp8_dense(bundle_, *t, p.rows, cols);
         if (!fp8 || (block_only && fp8->format != F::fp8_block) ||
             (parts.size() > 1u && !fp8->stackable(p.rows, cols)) ||
             (rows != 0 && source != fp8->format)) {
@@ -1126,7 +1126,7 @@ weights::Dense Loader::load_dense_lora(std::string_view name, int rows, int cols
     bool float_base = false;
 
     const std::string_view stem_sv = lora::strip_weight_suffix(name);
-    if (const auto nv = !is_gguf_ ? weights::detect_nvfp4_dense(bundle_, stem_sv)
+    if (const auto nv = !is_gguf_ ? weights::probe_nvfp4_dense(bundle_, stem_sv)
                                   : std::optional<weights::Nvfp4DenseNames>{};
         nv.has_value()) {
         dequant_nvfp4_to_bf16(*nv, rows, cols, wbf_ptr, buffers);
@@ -1178,7 +1178,7 @@ weights::Dense Loader::load_dense_lora(std::string_view name, int rows, int cols
             model::dequant_gguf_nvfp4_rows_to_bf16(bundle_, t, 0, rows, cols, buffers.raw, wbf_ptr,
                                                    uploader_, stream_, nvfp4_raw_);
         } else {
-            const auto fmt = weights::storage_to_dense(t.storage);
+            const auto fmt = weights::storage_to_quant_format(t.storage);
             SEPPIA_CHECK(fmt.has_value(),
                          "models::Loader: unsupported LoRA base format for " + nm);
             const auto expect_b = weights::storage_bytes(t.storage, static_cast<std::size_t>(cols),
@@ -1269,7 +1269,7 @@ void Loader::queue_exl3_transcode_slice(std::string_view stem, int rows, int col
                  "models::Loader: EXL3 transcode requires 4-bit or 8-bit trellis for " + s);
     weights::check_exl3_vec(suh, cols, s + ".suh");
     weights::check_exl3_vec(svh, rows, s + ".svh");
-    const weights::Exl3Codebook cb = weights::detect_exl3_codebook(bundle_, stem);
+    const weights::Exl3Codebook cb = weights::probe_exl3_codebook(bundle_, stem);
     SEPPIA_CHECK(cb == weights::Exl3Codebook::mcg,
                  "models::Loader: EXL3 transcode requires MCG codebook for " + s);
     if (!exl3_mcg_verified_) {
@@ -1429,7 +1429,7 @@ void Loader::load_mixed_half_quant(const weights::checkpoint::TensorInfo& t, std
                                    int num_experts, int inter, int hidden, std::byte* dst,
                                    bool on_host, weights::QuantFormat target_fmt,
                                    std::size_t dst_half_bytes) {
-    const auto src_fmt = weights::storage_to_dense(t.storage);
+    const auto src_fmt = weights::storage_to_quant_format(t.storage);
     SEPPIA_CHECK(src_fmt.has_value(),
                  "models::Loader: unsupported separate expert format for " + t.name);
     const bool need_pack = (target_fmt == weights::QuantFormat::q8_0);
@@ -1490,7 +1490,7 @@ void Loader::load_mixed_separate_gate_up(const weights::checkpoint::TensorInfo& 
     const std::array<const weights::checkpoint::TensorInfo*, 2> halves{&wg, &wu};
     for (const weights::checkpoint::TensorInfo* tp : halves) {
         SEPPIA_CHECK(weights::is_float_storage(tp->storage) ||
-                         weights::storage_to_dense(tp->storage).has_value(),
+                         weights::storage_to_quant_format(tp->storage).has_value(),
                      "models::Loader: unsupported separate expert format for " + tp->name);
         const auto expect_b =
             weights::storage_bytes(tp->storage, static_cast<std::size_t>(hidden), total_rows);
@@ -1617,7 +1617,7 @@ weights::Dense Loader::load_dense(std::string_view name, int rows, int cols,
     }
     if (!is_gguf_) {
         const std::string_view stem = lora::strip_weight_suffix(name);
-        if (const auto nv = weights::detect_nvfp4_dense(bundle_, stem); nv.has_value()) {
+        if (const auto nv = weights::probe_nvfp4_dense(bundle_, stem); nv.has_value()) {
             return stamp_act(load_nvfp4_dense(*nv, rows, cols, cfg.repack_nvfp4_to_fp8,
                                               cfg.allow_nvfp4_swizzle));
         }
@@ -1848,7 +1848,7 @@ weights::Expert Loader::load_moe_experts(const MoeLoadSpec& spec) {
             out_fmt = weights::QuantFormat::bf16;
             return;
         }
-        const auto fmt = weights::storage_to_expert(t.storage);
+        const auto fmt = weights::storage_to_quant_format(t.storage);
         SEPPIA_CHECK(fmt.has_value(), "models::Loader: unsupported expert format for " + t.name);
         std::byte* dst = alloc_plane(t.bytes, t.name, out_w, host_ptr);
         queue_dst(t, dst);
@@ -1955,9 +1955,9 @@ weights::Expert Loader::load_moe_experts(const MoeLoadSpec& spec) {
         }
         const bool is_modelopt = weights::has_modelopt_nvfp4_experts(bundle_, pfx);
         const bool is_ct = !is_modelopt &&
-                           weights::detect_ct_nvfp4(bundle_, pfx + "0.gate_proj").has_value() &&
-                           weights::detect_ct_nvfp4(bundle_, pfx + "0.up_proj").has_value() &&
-                           weights::detect_ct_nvfp4(bundle_, pfx + "0.down_proj").has_value();
+                           weights::probe_ct_nvfp4(bundle_, pfx + "0.gate_proj").has_value() &&
+                           weights::probe_ct_nvfp4(bundle_, pfx + "0.up_proj").has_value() &&
+                           weights::probe_ct_nvfp4(bundle_, pfx + "0.down_proj").has_value();
         if (is_modelopt || is_ct) {
             const weights::Nvfp4ExpertPlanes planes =
                 weights::nvfp4_expert_planes(spec.num_experts, spec.inter, spec.hidden);
@@ -2125,7 +2125,7 @@ weights::Expert Loader::load_moe_experts(const MoeLoadSpec& spec) {
             ex.w13_format = weights::QuantFormat::nvfp4;
             ex.gate_up = weights::GateUpLayout::interleaved;
         } else {
-            const auto fmt_opt = weights::storage_to_expert(wg.storage);
+            const auto fmt_opt = weights::storage_to_quant_format(wg.storage);
             if (wg.storage == wu.storage && wg.bytes == wu.bytes && fmt_opt.has_value() &&
                 (wg.bytes % static_cast<std::size_t>(spec.num_experts)) == 0) {
                 const std::size_t exp_bytes = wg.bytes / static_cast<std::size_t>(spec.num_experts);

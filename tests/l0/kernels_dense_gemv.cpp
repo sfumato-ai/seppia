@@ -2704,16 +2704,27 @@ bool test_mx_mma_packed_swiglu_mlp(const GpuContext& ctx, Rng& rng, bool fast_mo
 
             for (int m : ms) {
                 const bool split_want_fused =
-                    nn::pick_linear_path(split_mlp.fc1.w, m, ctx.facts, ctx.paths) ==
+                    nn::pick_linear_path({split_mlp.fc1.w, m, ctx.facts, ctx.paths}) ==
                     nn::LinearPath::mx_mma;
                 const bool packed_want_fused =
                     (m == 1 || m > 16) &&
-                    nn::pick_linear_path(packed_mlp.fc1.w, m, ctx.facts, ctx.paths) ==
+                    nn::pick_linear_path({packed_mlp.fc1.w, m, ctx.facts, ctx.paths}) ==
                         nn::LinearPath::mx_mma;
-                SEPPIA_TEST_EQ(nn::pick_split_mlp_path(packed_mlp, m, ctx.facts, ctx.paths),
+                const auto pick_mlp = [&](const nn::Mlp& mlp) {
+                    return nn::pick_mlp_path({.fc1_w = mlp.fc1.w,
+                                              .up_w = mlp.up.w,
+                                              .act = mlp.act,
+                                              .has_bias = mlp.fc1.has_bias() || mlp.up.has_bias(),
+                                              .act_clamp = mlp.act_clamp,
+                                              .hidden = mlp.hidden_features(),
+                                              .rows = m,
+                                              .facts = ctx.facts,
+                                              .paths = ctx.paths});
+                };
+                SEPPIA_TEST_EQ(pick_mlp(packed_mlp),
                                packed_want_fused ? nn::SplitMlpPath::fused_mx_mma_pair
                                                  : nn::SplitMlpPath::separate_linear_swiglu);
-                SEPPIA_TEST_EQ(nn::pick_split_mlp_path(split_mlp, m, ctx.facts, ctx.paths),
+                SEPPIA_TEST_EQ(pick_mlp(split_mlp),
                                split_want_fused ? nn::SplitMlpPath::fused_mx_mma_pair
                                                 : nn::SplitMlpPath::separate_linear_swiglu);
 
@@ -2773,11 +2784,11 @@ bool test_mx_mma_packed_swiglu_mlp(const GpuContext& ctx, Rng& rng, bool fast_mo
                 const double l2_packed = rel_l2(bf16_download(dy_packed), ref);
                 const double l2_split = rel_l2(bf16_download(dy_split), ref);
                 const nn::LinearPath fc1_path =
-                    nn::pick_linear_path(packed_mlp.fc1.w, m, ctx.facts, ctx.paths);
+                    nn::pick_linear_path({packed_mlp.fc1.w, m, ctx.facts, ctx.paths});
                 const double bar_packed =
                     (fc1_path == nn::LinearPath::mx_mma) ? 2e-2 : 5e-2;
                 const nn::LinearPath gate_path =
-                    nn::pick_linear_path(split_mlp.fc1.w, m, ctx.facts, ctx.paths);
+                    nn::pick_linear_path({split_mlp.fc1.w, m, ctx.facts, ctx.paths});
                 const double bar_split =
                     (gate_path == nn::LinearPath::mx_mma) ? 2e-2 : 5e-2;
                 const bool pass_packed = std::isfinite(l2_packed) && l2_packed <= bar_packed;
@@ -3436,7 +3447,7 @@ bool test_s8tc_tiled_and_runtime_k_gemv(const GpuContext& ctx, Rng& rng) {
             SEPPIA_TEST_CHECK(dense::supports_native_wide_gemv(w_bf16.desc(), m));
             SEPPIA_TEST_CHECK(!dense::supports_native_wide_gemv(w_int8.desc(), m));
             SEPPIA_TEST_EQ(
-                nn::pick_linear_path(w_bf16.desc(), m, ctx.facts, ctx.paths, true, nullptr, true),
+                nn::pick_linear_path({w_bf16.desc(), m, ctx.facts, ctx.paths}),
                 nn::LinearPath::native_wide);
             std::vector<double> rnd;
             const std::vector<double> ref = matvec_ref(w_bf16, x_128, m, &rnd);

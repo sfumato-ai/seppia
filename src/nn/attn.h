@@ -62,8 +62,6 @@ struct Attention {
 };
 
 static_assert(std::is_trivially_copyable_v<KvView>);
-static_assert(!std::is_polymorphic_v<KvView>);
 static_assert(std::is_trivially_copyable_v<Attention>);
-static_assert(!std::is_polymorphic_v<Attention>);
 
 }

@@ -10,7 +10,7 @@
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
 #include "models/common/hybrid.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
 

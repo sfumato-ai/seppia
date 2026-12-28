@@ -33,7 +33,6 @@ struct HeadTopkArgs {
     bool round_bf16_out = false;
 };
 static_assert(std::is_trivially_copyable_v<HeadTopkArgs>);
-static_assert(!std::is_polymorphic_v<HeadTopkArgs>);
 
 struct LmHead {
     weights::Dense w{};
@@ -82,8 +81,6 @@ struct Sampler {
 };
 
 static_assert(std::is_trivially_copyable_v<LmHead>);
-static_assert(!std::is_polymorphic_v<LmHead>);
 static_assert(std::is_trivially_copyable_v<Sampler>);
-static_assert(!std::is_polymorphic_v<Sampler>);
 
 }  // namespace seppia::nn

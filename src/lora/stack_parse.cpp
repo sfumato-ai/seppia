@@ -3,7 +3,6 @@
 #include "core/check.h"
 #include "core/fault.h"
 #include "core/os.h"
-#include "lora/lora_internal.cuh"
 #include "weights/io/checkpoint.h"
 
 #include <array>

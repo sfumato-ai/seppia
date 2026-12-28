@@ -1,4 +1,4 @@
-#include "weights/edit_upload.h"
+#include "weights/edit.h"
 
 #include "core/check.h"
 #include "cuda/buffer.h"
@@ -61,11 +61,3 @@ edit::Plan upload_edit(const ParsedEditPlan& parsed, Stream stream, const ModelC
 }
 
 }  // namespace seppia::weights
-
-namespace seppia::edit {
-
-Plan load(const Settings& settings, Stream stream, const ModelConfig& cfg) {
-    return weights::upload_edit(weights::parse_edit(settings, cfg), stream, cfg);
-}
-
-}  // namespace seppia::edit

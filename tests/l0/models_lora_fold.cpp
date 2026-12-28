@@ -95,8 +95,9 @@ void test_lora_ranks(Rng& rng, const GpuContext& gpu, void* scratch, std::size_t
         DeviceArray<float> dw_f32(w_f32);
         DeviceArray<uint16_t> da(a);
         DeviceArray<uint16_t> db(b);
-        const lora::Factors f =
-            lora::Factors::make_lora(da.get(), db.get(), rank, rows, scale, scale, 1.0f);
+        const lora::Factors f = lora::Factors::make_lora(
+            {da.get(), db.get(), rank},
+            {.out_rows = rows, .scale = scale, .alpha_scale = scale, .strength = 1.0f});
 
         lora::fold_bf16(dw_bf.get(), rows, cols, std::span<const lora::Factors>(&f, 1),
                         gpu.stream.get(), scratch, scratch_bytes);
@@ -129,8 +130,12 @@ void test_stacking_and_row_offset(Rng& rng, const GpuContext& gpu, void* scratch
     DeviceArray<uint16_t> dw(w_bf);
     DeviceArray<uint16_t> da1(a1), db1(b1), da2(a2), db2(b2);
     const lora::Factors factors[2] = {
-        lora::Factors::make_lora(da1.get(), db1.get(), 8, 48, 0.75f, 0.75f, 1.0f, 16),
-        lora::Factors::make_lora(da2.get(), db2.get(), 16, 48, -0.5f, -0.5f, 1.0f, 64),
+        lora::Factors::make_lora(
+            {da1.get(), db1.get(), 8},
+            {.out_rows = 48, .row_offset = 16, .scale = 0.75f, .alpha_scale = 0.75f}),
+        lora::Factors::make_lora(
+            {da2.get(), db2.get(), 16},
+            {.out_rows = 48, .row_offset = 64, .scale = -0.5f, .alpha_scale = -0.5f}),
     };
     lora::fold_bf16(dw.get(), rows, cols, factors, gpu.stream.get(), scratch, scratch_bytes);
     gpu.sync();
@@ -168,8 +173,9 @@ void test_kron_and_small_strip(Rng& rng, const GpuContext& gpu) {
     cpu_fold_kron(ref, cols, w1, w2, r1, c1, r2, c2, true, 0, scale);
 
     DeviceArray<uint16_t> dw(w_bf), dw1(w1), dw2(w2);
-    const lora::Factors f =
-        lora::Factors::make_kron(dw1.get(), dw2.get(), r1, c1, r2, c2, true, scale, scale, 1.0f);
+    const lora::Factors f = lora::Factors::make_kron(
+        {dw1.get(), dw2.get(), r1, c1, r2, c2, true},
+        {.scale = scale, .alpha_scale = scale, .strength = 1.0f});
 
     cuda::Arena tiny_scratch(std::size_t{8} * static_cast<std::size_t>(cols) * sizeof(uint16_t));
     lora::fold_bf16(dw.get(), rows, cols, std::span<const lora::Factors>(&f, 1), gpu.stream.get(),
@@ -190,8 +196,9 @@ void test_zero_delta_bit_exact(Rng& rng, const GpuContext& gpu, void* scratch,
     DeviceArray<uint16_t> dw(w_bf);
     DeviceArray<uint16_t> da(a);
     DeviceArray<uint16_t> db(b_zero);
-    const lora::Factors f =
-        lora::Factors::make_lora(da.get(), db.get(), rank, rows, 1.0f, 1.0f, 1.0f);
+    const lora::Factors f = lora::Factors::make_lora(
+        {da.get(), db.get(), rank},
+        {.out_rows = rows, .scale = 1.0f, .alpha_scale = 1.0f, .strength = 1.0f});
     lora::fold_bf16(dw.get(), rows, cols, std::span<const lora::Factors>(&f, 1), gpu.stream.get(),
                     scratch, scratch_bytes);
     gpu.sync();
@@ -217,8 +224,9 @@ void test_m2_lora_fold_exception_no_async_uaf(Rng& rng, const GpuContext& gpu) {
         DeviceArray<uint16_t> da(a);
         DeviceArray<uint16_t> db(b);
 
-        const lora::Factors valid_f =
-            lora::Factors::make_lora(da.get(), db.get(), rank, rows, 1.0f, 1.0f, 1.0f);
+        const lora::Factors valid_f = lora::Factors::make_lora(
+            {da.get(), db.get(), rank},
+            {.out_rows = rows, .scale = 1.0f, .alpha_scale = 1.0f, .strength = 1.0f});
         lora::Factors invalid_f = valid_f;
         invalid_f.row_offset = rows + 16;
 

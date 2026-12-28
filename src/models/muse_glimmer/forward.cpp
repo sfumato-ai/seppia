@@ -14,7 +14,7 @@
 #include "models/common/graph.h"
 #include "models/common/hybrid.h"
 #include "models/common/reclaim.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
 #include "nn/linear.h"

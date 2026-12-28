@@ -8,7 +8,7 @@
 #include "core/perf.h"
 #include "models/common/spec/suffix.h"
 #include "models/common/step_graph.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

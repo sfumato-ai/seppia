@@ -376,9 +376,20 @@ void test_packed_swiglu_mlp_measure_parity() {
                     SEPPIA_TEST_EQ(null_b, live_b);
                     SEPPIA_TEST_CHECK(live_b <= grid_alloc);
                     if (packed && (m == 8 || m == 16) && fmt != weights::QuantFormat::bf16) {
-                        SEPPIA_TEST_EQ(nn::pick_split_mlp_path(live_mlp, m, facts, paths),
+                        const auto pick_mlp = [&](const nn::Mlp& mlp) {
+                            return nn::pick_mlp_path({.fc1_w = mlp.fc1.w,
+                                                      .up_w = mlp.up.w,
+                                                      .act = mlp.act,
+                                                      .has_bias = mlp.fc1.has_bias() || mlp.up.has_bias(),
+                                                      .act_clamp = mlp.act_clamp,
+                                                      .hidden = mlp.hidden_features(),
+                                                      .rows = m,
+                                                      .facts = facts,
+                                                      .paths = paths});
+                        };
+                        SEPPIA_TEST_EQ(pick_mlp(live_mlp),
                                        nn::SplitMlpPath::separate_linear_swiglu);
-                        SEPPIA_TEST_EQ(nn::pick_split_mlp_path(null_mlp, m, facts, paths),
+                        SEPPIA_TEST_EQ(pick_mlp(null_mlp),
                                        nn::SplitMlpPath::separate_linear_swiglu);
                     }
                 }
@@ -407,11 +418,17 @@ void test_packed_swiglu_mlp_measure_parity() {
         lt_mlp.fc2.facts = &sm120a_188;
         lt_mlp.fc2.paths = &paths;
         lt_mlp.act = Activation::swiglu;
-        SEPPIA_TEST_EQ(nn::pick_linear_path(lt_mlp.fc1.w, 32, sm120a_188, paths),
+        SEPPIA_TEST_EQ(nn::pick_linear_path({lt_mlp.fc1.w, 32, sm120a_188, paths}),
                        nn::LinearPath::mx_mma);
-        SEPPIA_TEST_EQ(nn::pick_linear_path(lt_mlp.fc1.w, 40, sm120a_188, paths),
+        SEPPIA_TEST_EQ(nn::pick_linear_path({lt_mlp.fc1.w, 40, sm120a_188, paths}),
                        nn::LinearPath::mxfp8_lt);
-        SEPPIA_TEST_EQ(nn::pick_split_mlp_path(lt_mlp, 40, sm120a_188, paths),
+        SEPPIA_TEST_EQ(nn::pick_mlp_path({.fc1_w = lt_mlp.fc1.w,
+                                          .up_w = lt_mlp.up.w,
+                                          .act = lt_mlp.act,
+                                          .hidden = lt_mlp.hidden_features(),
+                                          .rows = 40,
+                                          .facts = sm120a_188,
+                                          .paths = paths}),
                        nn::SplitMlpPath::separate_linear_swiglu);
     }
 #ifdef SEPPIA_HAS_SM120A
@@ -436,13 +453,25 @@ void test_packed_swiglu_mlp_measure_parity() {
         };
         const nn::Mlp live_mlp = make_wide_mlp(false);
         const nn::Mlp null_mlp = make_wide_mlp(true);
-        SEPPIA_TEST_EQ(nn::pick_linear_path(live_mlp.fc1.w, 32, sm120a_188, paths),
+        SEPPIA_TEST_EQ(nn::pick_linear_path({live_mlp.fc1.w, 32, sm120a_188, paths}),
                        nn::LinearPath::mx_mma);
-        SEPPIA_TEST_EQ(nn::pick_linear_path(live_mlp.fc1.w, 40, sm120a_188, paths),
+        SEPPIA_TEST_EQ(nn::pick_linear_path({live_mlp.fc1.w, 40, sm120a_188, paths}),
                        nn::LinearPath::block_gemm_120a);
-        SEPPIA_TEST_EQ(nn::pick_split_mlp_path(live_mlp, 40, sm120a_188, paths),
+        SEPPIA_TEST_EQ(nn::pick_mlp_path({.fc1_w = live_mlp.fc1.w,
+                                          .up_w = live_mlp.up.w,
+                                          .act = live_mlp.act,
+                                          .hidden = live_mlp.hidden_features(),
+                                          .rows = 40,
+                                          .facts = sm120a_188,
+                                          .paths = paths}),
                        nn::SplitMlpPath::separate_linear_swiglu);
-        SEPPIA_TEST_EQ(nn::pick_split_mlp_path(null_mlp, 40, sm120a_188, paths),
+        SEPPIA_TEST_EQ(nn::pick_mlp_path({.fc1_w = null_mlp.fc1.w,
+                                          .up_w = null_mlp.up.w,
+                                          .act = null_mlp.act,
+                                          .hidden = null_mlp.hidden_features(),
+                                          .rows = 40,
+                                          .facts = sm120a_188,
+                                          .paths = paths}),
                        nn::SplitMlpPath::separate_linear_swiglu);
         SEPPIA_TEST_EQ(measure_mlp(null_mlp, 40), measure_mlp(live_mlp, 40));
     }

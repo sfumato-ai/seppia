@@ -37,4 +37,8 @@ struct ParsedEditPlan {
 
 ParsedEditPlan parse_edit(const edit::Settings& settings, const ModelConfig& config);
 
+#if defined(SEPPIA_HAS_CUDA)
+edit::Plan upload_edit(const ParsedEditPlan& parsed, Stream stream, const ModelConfig& config);
+#endif
+
 }  // namespace seppia::weights

@@ -9,7 +9,7 @@
 #include "kernels/dense/dense.h"
 #include "models/common/head_policy.h"
 #include "models/common/spec/verify.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "seppia/vram.h"
 
 #include <cuda_runtime.h>

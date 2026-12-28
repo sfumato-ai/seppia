@@ -6,7 +6,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/moe/nvfp4_decode.h"
 #include "kernels/norm/norm.h"
-#include "nn/nn_internal.h"
+#include "nn/internal.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -160,20 +160,14 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::QuantFor
     const bool has_non_nvfp4_factor =
         (fmt != weights::QuantFormat::nvfp4) &&
         ((is_gate_up ? experts.w13_factor : experts.w2_factor) != nullptr);
-    PrefillGemmKind kind =
-        pick_moe_prefill_gemm(fmt, layout, is_gate_up, tokens, policy, shape, force_bf16);
-    if (has_non_nvfp4_factor &&
-        (kind == PrefillGemmKind::mxfp4_120a || kind == PrefillGemmKind::mxfp8_120a)) {
-        if (kernels::moe::wgemm_fp8_supported(fmt, layout, is_gate_up, policy, shape)) {
-            kind = PrefillGemmKind::fp8;
-        } else if (kernels::moe::wgemm_q8_supported(fmt, layout, is_gate_up, policy, shape)) {
-            kind = PrefillGemmKind::q8;
-        } else if (kernels::moe::wgemm_int8_supported(fmt, layout, is_gate_up, policy, shape)) {
-            kind = PrefillGemmKind::int8;
-        } else {
-            kind = PrefillGemmKind::bf16;
-        }
-    }
+    const PrefillGemmKind kind = pick_moe_path({.format = fmt,
+                                                .layout = layout,
+                                                .is_gate_up = is_gate_up,
+                                                .tokens = tokens,
+                                                .launch = policy,
+                                                .shape = shape,
+                                                .force_bf16 = force_bf16,
+                                                .has_non_nvfp4_factor = has_non_nvfp4_factor});
     const int mma_min_tokens =
         (fmt == weights::QuantFormat::nvfp4 || fmt == weights::QuantFormat::mxfp4)
             ? k_w4a4_min_tokens
@@ -353,7 +347,7 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const Bf16> x,
     const bool use_exl3_v2 =
         !use_stage && !has_lora_up &&
         kernels::moe::exl3_prefill_v2_supported(self.experts, self.shape);
-    const kernels::moe::LaunchConfig pol = moe_policy(f, p);
+    const kernels::moe::LaunchConfig pol = moe_launch_config(f, p);
     const bool use_mxfp4_w4a8 =
         tokens > kernels::dense::k_max_batch_decode_m &&
         !use_exl3_v2 && !has_lora_up && !has_lora_down &&
@@ -634,7 +628,7 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const Bf16> x,
 kernels::moe::WorkspaceBytes MoE::workspace_bytes(int max_m,
                                                   int max_prefill_tokens) const noexcept {
     kernels::moe::WorkspaceBytes wb = kernels::moe::workspace_bytes(
-        moe_policy(detail::resolve_facts(facts), detail::resolve_paths(paths)), max_m,
+        moe_launch_config(detail::resolve_facts(facts), detail::resolve_paths(paths)), max_m,
         max_prefill_tokens, shape);
     if (experts.w13_format == weights::QuantFormat::nvfp4 ||
         experts.w2_format == weights::QuantFormat::nvfp4) {
@@ -671,7 +665,7 @@ void MoE::decode(Ctx& c, Tensor<const Bf16> x, const std::int32_t* idx, const fl
         kernels::moe::exl3_supports_v2(experts, x.rows, shape);
 
     const kernels::moe::LaunchConfig pol =
-        moe_policy(detail::resolve_facts(facts), detail::resolve_paths(paths));
+        moe_launch_config(detail::resolve_facts(facts), detail::resolve_paths(paths));
     if (use_exl3_v2) {
         auto tmp = c.scope();
         auto exl3_ws = c.alloc_ws(kernels::moe::exl3_v2_scratch_bytes(x.rows, shape));
@@ -864,7 +858,7 @@ void MoE::prefill(Ctx& c, Tensor<const Bf16> x, const float* router_logits,
             logits = logits_buf.data;
         }
 
-        const kernels::moe::LaunchConfig pol = moe_policy(f, p);
+        const kernels::moe::LaunchConfig pol = moe_launch_config(f, p);
         kernels::moe::Workspace mws = ws;
         kernels::moe::WorkspaceBytes wb{};
         wb.scratch_bytes = kernels::moe::nvfp4_down_slots_scratch_bytes(tokens, shape);

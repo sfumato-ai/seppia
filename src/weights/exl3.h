@@ -25,7 +25,7 @@ constexpr std::size_t exl3_trellis_bytes(int rows, int cols, int bits) noexcept 
 
 bool has_exl3_module(const checkpoint::Bundle& bundle, std::string_view stem);
 
-Exl3Codebook detect_exl3_codebook(const checkpoint::Bundle& bundle, std::string_view stem);
+Exl3Codebook probe_exl3_codebook(const checkpoint::Bundle& bundle, std::string_view stem);
 
 Dense exl3_dense_layout(const checkpoint::Bundle& bundle, std::string_view stem, int rows,
                         int cols);

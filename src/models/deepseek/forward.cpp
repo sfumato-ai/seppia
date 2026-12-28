@@ -189,6 +189,7 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
         lw.experts, moe_layer.shape, false, false, has_lora_up, has_lora_down);
 
     const bool has_side_stream = state != nullptr && state->side_stream.get() != nullptr &&
+                                 state->side_q8_workspace.data() != nullptr &&
                                  state->shared_fork_ev.get() != nullptr &&
                                  state->join_ev.get() != nullptr &&
                                  state->side_stream.get() != c.stream;
@@ -212,8 +213,10 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
             state->shared_fork_ev.record(c.stream);
             CUDA_CHECK(
                 cudaStreamWaitEvent(state->side_stream.get(), state->shared_fork_ev.get(), 0));
+            const weights::Q8WorkspaceView side_q8{state->side_q8_workspace.data(),
+                                                   state->side_q8_workspace.bytes()};
             nn::Ctx side_c =
-                nn::Ctx::over(side_ws.data, side_ws.bytes, state->side_stream.get(), {}, c.q8_ws);
+                nn::Ctx::over(side_ws.data, side_ws.bytes, state->side_stream.get(), {}, side_q8);
             shared_mlp.forward(side_c, x, shared_out);
             if (!split_moe_fill) state->join_ev.record(state->side_stream.get());
         }
@@ -332,7 +335,7 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
                 1, weights.expert_tier->live_slots(tier_idx) +
                        weights.expert_tier->fetch_scratch_slots(tier_idx));
             const int tr = work.tile_rows > 0 ? work.tile_rows : kernels::moe::tile_rows(tokens);
-            const kernels::moe::LaunchConfig pol = nn::moe_policy(facts, paths);
+            const kernels::moe::LaunchConfig pol = nn::moe_launch_config(facts, paths);
             const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x.data);
             auto* act_u16 = reinterpret_cast<std::uint16_t*>(act.data);
             auto* down_u16 = reinterpret_cast<std::uint16_t*>(down_buf.data);

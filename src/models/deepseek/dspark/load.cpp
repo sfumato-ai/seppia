@@ -13,7 +13,7 @@
 #include "kernels/norm/mhc.h"
 #include "kernels/norm/norm.h"
 #include "weights/nvfp4_reorder.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "models/deepseek/engram.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -114,7 +114,7 @@ weights::Dense upload_dense(const weights::checkpoint::Bundle& bundle, const std
                             std::vector<cuda::DeviceBuffer>& bufs, Stream stream) {
     const weights::checkpoint::TensorInfo* e = bundle.find(name);
     if (e == nullptr) return {};
-    const auto qfmt = weights::storage_to_dense(e->storage);
+    const auto qfmt = weights::storage_to_quant_format(e->storage);
     if (qfmt.has_value() && !weights::is_float_storage(e->storage)) {
         weights::Dense d{};
         const std::span<const int64_t> shape = weights::effective_tensor_shape(*e, 2);
@@ -331,7 +331,7 @@ std::unique_ptr<DSparkWeights> load_dspark_weights(const std::filesystem::path& 
         if (const auto* w13 = bundle.find(p + "mlp.experts.w13.weight")) {
             auto raw = read_tensor_host(bundle, *w13);
             const std::size_t exp_bytes = raw.size() / static_cast<std::size_t>(out->experts);
-            const auto efmt = weights::storage_to_expert(w13->storage);
+            const auto efmt = weights::storage_to_quant_format(w13->storage);
             lw.experts.w13_format = efmt.value_or(weights::QuantFormat::bf16);
             lw.experts.gate_up = weights::GateUpLayout::split;
             lw.experts.w13 = !out->active_expert_ids.empty()
@@ -343,7 +343,7 @@ std::unique_ptr<DSparkWeights> load_dspark_weights(const std::filesystem::path& 
         if (const auto* w2 = bundle.find(p + "mlp.experts.w2.weight")) {
             auto raw = read_tensor_host(bundle, *w2);
             const std::size_t exp_bytes = raw.size() / static_cast<std::size_t>(out->experts);
-            const auto efmt = weights::storage_to_expert(w2->storage);
+            const auto efmt = weights::storage_to_quant_format(w2->storage);
             lw.experts.w2_format = efmt.value_or(weights::QuantFormat::bf16);
             lw.experts.w2 = !out->active_expert_ids.empty()
                                 ? upload_pruned_rows_raw(raw.data(), exp_bytes,

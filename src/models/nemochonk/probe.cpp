@@ -858,7 +858,7 @@ std::optional<std::filesystem::path> find_mmproj_gguf(const std::filesystem::pat
         return vision::find_compatible_mmproj(model_path, *model_cfg);
     }
     for (const auto& cand :
-         weights::checkpoint::discover_sidecar_ggufs(model_path, &weights::checkpoint::is_mmproj_gguf, true)) {
+         weights::checkpoint::probe_sidecar_ggufs(model_path, &weights::checkpoint::is_mmproj_gguf, true)) {
         if (has_vision_weights(cand)) return cand;
     }
     return std::nullopt;

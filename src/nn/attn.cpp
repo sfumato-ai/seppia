@@ -1,6 +1,6 @@
 #include "nn/attn.h"
 
-#include "nn/nn_internal.h"
+#include "nn/internal.h"
 
 #include <stdexcept>
 

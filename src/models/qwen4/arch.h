@@ -569,4 +569,12 @@ constexpr bool supports_device_drafts(bool embed_on_host, bool has_ple, bool ple
     return !embed_on_host && (!has_ple || ple_uva);
 }
 
+constexpr bool dense_no_splitk_non_fp8(const weights::Dense& w, int tokens, int eff_sms) noexcept {
+    if (w.layout == weights::DenseLayout::s8tc_16x32) {
+        return (((w.rows + 15) / 16) * ((tokens + 7) / 8)) >=
+               ((tokens <= 8) ? (3 * eff_sms) : eff_sms);
+    }
+    return ((w.rows + 15) / 16) >= eff_sms;
+}
+
 }  // namespace seppia::models::qwen4

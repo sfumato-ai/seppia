@@ -4,7 +4,7 @@
 #include "core/check.h"
 #include "weights/io/gguf.h"
 #include "core/math.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 
 #include <algorithm>
 #include <array>
@@ -343,12 +343,12 @@ std::size_t storage_row_bytes(weights::Storage storage, int cols) {
 
 PleIoMode select_ple_host_io_mode(std::size_t table_bytes,
                                   std::optional<std::size_t> avail_ram_bytes) noexcept {
-    return weights::select_host_table_io_mode(table_bytes, avail_ram_bytes);
+    return weights::pick_host_table_io_mode(table_bytes, avail_ram_bytes);
 }
 
 std::size_t select_ple_cache_bytes(std::size_t table_bytes, std::optional<std::size_t> requested,
                                    std::optional<std::size_t> avail_ram_bytes) {
-    return weights::select_host_table_cache_bytes(table_bytes, requested, "ple_cache_clamped",
+    return weights::plan_host_table_cache_bytes(table_bytes, requested, "ple_cache_clamped",
                                                   "qwen4", avail_ram_bytes);
 }
 

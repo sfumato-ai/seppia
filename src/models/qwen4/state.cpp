@@ -10,7 +10,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "models/qwen4/kernels.h"
 
 #include <cuda_runtime.h>

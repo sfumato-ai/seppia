@@ -1,4 +1,4 @@
-#include "weights/repack_moe.h"
+#include "weights/repack.h"
 
 #include "core/check.h"
 #include "core/os.h"
@@ -47,24 +47,24 @@ void repack_strips_host(uint8_t* base, int experts, int rows, int cols) {
 
 }  // namespace
 
-void repack_moe_s8tc_host_inplace(void* data, int experts, int rows, int cols, QuantFormat format) {
-    SEPPIA_CHECK(data != nullptr, "weights::repack_moe_s8tc_host_inplace: null data");
-    SEPPIA_CHECK(experts > 0, "weights::repack_moe_s8tc_host_inplace: experts must be > 0");
+void repack_moe_s8tc_inplace(void* data, int experts, int rows, int cols, QuantFormat format) {
+    SEPPIA_CHECK(data != nullptr, "weights::repack_moe_s8tc_inplace: null data");
+    SEPPIA_CHECK(experts > 0, "weights::repack_moe_s8tc_inplace: experts must be > 0");
     SEPPIA_CHECK(supports_moe_s8tc(format, rows, cols),
-                 "weights::repack_moe_s8tc_host_inplace: unsupported format or shape");
+                 "weights::repack_moe_s8tc_inplace: unsupported format or shape");
     auto* base = static_cast<uint8_t*>(data);
     dispatch_moe_s8tc_fmt(format, [&](auto fmt_tag) {
         repack_strips_host<std::decay_t<decltype(fmt_tag)>::value>(base, experts, rows, cols);
     });
 }
 
-void repack_moe_s8tc_host_batch(std::span<const MoeS8tcHostJob> jobs) {
+void repack_moe_s8tc_batch(std::span<const MoeS8tcJob> jobs) {
     if (jobs.empty()) return;
     const std::size_t hw = static_cast<std::size_t>(std::clamp(os::effective_cpu_count(), 1, 8));
     const std::size_t n_threads = std::min(jobs.size(), hw);
     if (n_threads <= 1u) {
-        for (const MoeS8tcHostJob& j : jobs) {
-            repack_moe_s8tc_host_inplace(j.data, j.experts, j.rows, j.cols, j.format);
+        for (const MoeS8tcJob& j : jobs) {
+            repack_moe_s8tc_inplace(j.data, j.experts, j.rows, j.cols, j.format);
         }
         return;
     }
@@ -79,8 +79,8 @@ void repack_moe_s8tc_host_batch(std::span<const MoeS8tcHostJob> jobs) {
                 for (;;) {
                     const std::size_t i = next.fetch_add(1u, std::memory_order_relaxed);
                     if (i >= jobs.size()) break;
-                    const MoeS8tcHostJob& j = jobs[i];
-                    repack_moe_s8tc_host_inplace(j.data, j.experts, j.rows, j.cols, j.format);
+                    const MoeS8tcJob& j = jobs[i];
+                    repack_moe_s8tc_inplace(j.data, j.experts, j.rows, j.cols, j.format);
                 }
             } catch (...) {
                 std::lock_guard<std::mutex> lock(err_mu);

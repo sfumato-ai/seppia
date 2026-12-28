@@ -520,7 +520,7 @@ void check_weights(const FamilyFixtureSpec& spec, EncodedRow row,
         const auto expected_fmt =
             row.storage == Storage::nvfp4_ggml
                 ? std::optional<weights::QuantFormat>{weights::QuantFormat::nvfp4}
-                : weights::storage_to_expert(row.storage);
+                : weights::storage_to_quant_format(row.storage);
         const bool expect_cpu_miss =
             expected_fmt.has_value() &&
             supports_cpu_miss_compute_format(*expected_fmt, weights::ExpertLayout::row_major);
@@ -785,9 +785,9 @@ void test_encoded_checkpoint_matrix() {
                 in.profile.drafter = draft::Kind::suffix;
                 auto& precision = in.profile.precision;
                 precision.dense =
-                    weights::storage_to_dense(row.storage).value_or(weights::QuantFormat::bf16);
+                    weights::storage_to_quant_format(row.storage).value_or(weights::QuantFormat::bf16);
                 precision.w13_expert =
-                    weights::storage_to_expert(row.storage).value_or(weights::QuantFormat::bf16);
+                    weights::storage_to_quant_format(row.storage).value_or(weights::QuantFormat::bf16);
                 precision.w2_expert = precision.w13_expert;
                 std::optional<std::size_t> unsealed_checkpoint;
                 for (const auto& [name, fmt] : kv::k_format_names) {
@@ -1907,7 +1907,7 @@ void test_fp8_storage() {
 
 void check_nvfp4_upload(const fs::path& path, int rows, int cols, bool ct, float activation) {
     weights::checkpoint::Bundle bundle(path);
-    const auto names = weights::detect_nvfp4_dense(bundle, "model.layers.0.self_attn.o_proj");
+    const auto names = weights::probe_nvfp4_dense(bundle, "model.layers.0.self_attn.o_proj");
     SEPPIA_TEST_CHECK(names.has_value());
     const auto src = weights::read_nvfp4_dense_source(bundle, *names, rows, cols);
     const auto layout = weights::nvfp4_layout(rows, cols, src.factors.act_scale, true);

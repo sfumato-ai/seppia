@@ -308,7 +308,7 @@ VisionSource resolve_vision(ArchFamily family, const FootprintProbeInput& in) {
     const auto model = weights::checkpoint::resolve_model_path(in.model_path);
     if (auto source = inspect(model); source.path) return source;
     for (const auto& candidate :
-         weights::checkpoint::discover_sidecar_ggufs(model, &weights::checkpoint::is_mmproj_gguf, true)) {
+         weights::checkpoint::probe_sidecar_ggufs(model, &weights::checkpoint::is_mmproj_gguf, true)) {
         if (auto source = inspect(candidate, true); source.path) return source;
     }
     return {};

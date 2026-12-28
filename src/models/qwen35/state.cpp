@@ -13,7 +13,7 @@
 #include "models/common/footprint.h"
 #include "models/common/vision/layout.h"
 #include "models/common/reclaim.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "nn/moe.h"
 #include "seppia/vram.h"
 

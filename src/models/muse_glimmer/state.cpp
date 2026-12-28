@@ -11,7 +11,7 @@
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "seppia/vram.h"
 
 #include <cuda_runtime.h>

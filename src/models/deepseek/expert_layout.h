@@ -2,7 +2,7 @@
 
 #include "seppia/weights.h"
 #include "models/common/expert_tier_host.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "models/deepseek/names.h"
 #include "seppia/model_config.h"
 
@@ -99,7 +99,7 @@ inline LayerExpertMeta inspect_layer_experts(const weights::checkpoint::Bundle& 
         }
         SEPPIA_CHECK(!scale, "deepseek: unexpected expert scale for " + src.name);
         if (storage == S::fp8_e4m3) return F::fp8;
-        const auto fmt = weights::storage_to_expert(storage);
+        const auto fmt = weights::storage_to_quant_format(storage);
         SEPPIA_CHECK(fmt.has_value(), "deepseek: unsupported expert storage for " + src.name);
         return *fmt;
     };

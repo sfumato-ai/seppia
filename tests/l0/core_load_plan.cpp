@@ -205,7 +205,7 @@ void run_gpu_suite(bool fast_mode) {
 
     const fs::path pack_p1 = tmp.child("c-01.seppia");
     test::write_pack_v3_fixture(pack_p1, {{"sec0", big_raw, 0}, {"sec1", make_pattern_bytes(65536, 99), 1}});
-    const weights::pack::PackFile pf(pack_p1);
+    const weights::pack::File pf(pack_p1);
 
     {
         cuda::OwnedStream stream = cuda::OwnedStream::create();

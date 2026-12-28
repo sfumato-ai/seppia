@@ -69,7 +69,6 @@ struct TagToolSpec {
 };
 
 static_assert(std::is_trivially_copyable_v<TagToolSpec>);
-static_assert(!std::is_polymorphic_v<TagToolSpec>);
 
 struct ChatDialect {
     std::string_view name;
@@ -124,7 +123,6 @@ struct ChatDialect {
 };
 
 static_assert(std::is_trivially_copyable_v<ChatDialect>);
-static_assert(!std::is_polymorphic_v<ChatDialect>);
 static_assert(std::is_aggregate_v<ChatDialect>);
 
 struct ChatError : std::runtime_error {

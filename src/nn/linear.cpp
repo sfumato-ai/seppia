@@ -6,7 +6,7 @@
 #include "cuda/check.h"
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
-#include "nn/nn_internal.h"
+#include "nn/internal.h"
 
 #include <cuda_runtime.h>
 
@@ -230,9 +230,15 @@ void run_linear(const Linear& lin, Ctx& c, RmsNormRef norm, Tensor<const Bf16> x
     const bool allow_block_scaled_lt =
         (c.is_measuring() && !has_prefill_act) ? true : can_block_scaled_lt(lin.w, step, facts);
     const LinearPath path =
-        pick_linear_path(lin.w, step, facts, paths, x_aligned16,
-                         has_prefill_act ? prefill_act : nullptr, allow_block_scaled_lt,
-                         lin.allow_native_wide, lin.prefer_a16_decode);
+        pick_linear_path({.w = lin.w,
+                          .step = step,
+                          .facts = facts,
+                          .paths = paths,
+                          .x_aligned16 = x_aligned16,
+                          .prefill_act = has_prefill_act ? prefill_act : nullptr,
+                          .allow_block_scaled_lt = allow_block_scaled_lt,
+                          .allow_native_wide = lin.allow_native_wide,
+                          .prefer_a16_decode = lin.prefer_a16_decode});
 
     const bool reuse_prequant = uses_prequant_act(path, lin.w, has_prefill_act ? prefill_act : nullptr);
     if (has_prefill_act && !reuse_prequant) {

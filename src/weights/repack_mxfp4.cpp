@@ -1,4 +1,4 @@
-#include "weights/repack_mxfp4.h"
+#include "weights/repack.h"
 
 #include "core/check.h"
 #include "core/checked.h"

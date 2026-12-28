@@ -200,7 +200,7 @@ void run_gpu_resident_decode(const GpuCtx& ctx, const kernels::Expert& ex,
                              const int32_t* d_ids, const float* d_wts, float* d_out,
                              cuda::DeviceBuffer& act_buf, cuda::DeviceBuffer& ws_buf,
                              cuda::DeviceBuffer& cnt_buf) {
-    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     const kernels::moe::Workspace mws{ws_buf.data(), ws_buf.bytes(),
                                       static_cast<uint32_t*>(cnt_buf.data()), cnt_buf.bytes()};
     kernels::moe::up(d_x, m, d_ids, ex, static_cast<uint16_t*>(act_buf.data()), pol,
@@ -214,7 +214,7 @@ void test_hybrid_vs_resident_parity_and_graph_replay(GpuCtx& ctx, bool fast) {
     auto spill = SpillMoe::create(syn.make_config(), ctx.facts, ctx.stream.get());
     SEPPIA_TEST_CHECK(spill->crossover_tokens() >= 32);
 
-    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     const auto wb = kernels::moe::workspace_bytes(pol, 16, 0, syn.shape);
     cuda::DeviceBuffer ws_buf(std::max<std::size_t>(wb.scratch_bytes, 4096));
     cuda::DeviceBuffer cnt_buf(std::max<std::size_t>(wb.counter_bytes, 256));
@@ -354,7 +354,7 @@ void test_pinned_ring_wraparound_and_2hit_promotion(GpuCtx& ctx) {
     cfg.policy.admit_margin = 0;
     auto spill = SpillMoe::create(cfg, ctx.facts, ctx.stream.get());
 
-    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     const auto wb = kernels::moe::workspace_bytes(pol, 4, 0, syn.shape);
     cuda::DeviceBuffer ws_buf(std::max<std::size_t>(wb.scratch_bytes, 4096));
     cuda::DeviceBuffer cnt_buf(std::max<std::size_t>(wb.counter_bytes, 256));
@@ -551,7 +551,7 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
     SEPPIA_TEST_CHECK(rel_l2_err(stg_f, ref_f) < 1e-2);
 
     {
-        const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+        const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
         const auto wb = kernels::moe::workspace_bytes(pol, 1, 0, syn.shape);
         cuda::DeviceBuffer ws_b(std::max<std::size_t>(wb.scratch_bytes, 4096));
         cuda::DeviceBuffer cnt_b(std::max<std::size_t>(wb.counter_bytes, 256));
@@ -836,7 +836,7 @@ void test_abort_recover_and_inflight_teardown(GpuCtx& ctx) {
     SyntheticTwoLayerMoe syn(ctx.stream.get());
     auto spill = SpillMoe::create(syn.make_config(), ctx.facts, ctx.stream.get());
 
-    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     const auto wb = kernels::moe::workspace_bytes(pol, 4, 0, syn.shape);
     cuda::DeviceBuffer ws_buf(std::max<std::size_t>(wb.scratch_bytes, 4096));
     cuda::DeviceBuffer cnt_buf(std::max<std::size_t>(wb.counter_bytes, 256));
@@ -1117,7 +1117,7 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
         }
     }
 
-    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     const auto wb = kernels::moe::workspace_bytes(pol, 1, 0, shape);
     cuda::DeviceBuffer ws_b(std::max<std::size_t>(wb.scratch_bytes, 4096));
     cuda::DeviceBuffer cnt_b(std::max<std::size_t>(wb.counter_bytes, 256));

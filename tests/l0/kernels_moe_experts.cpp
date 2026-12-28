@@ -7,7 +7,7 @@
 #include "kernels/moe/nvfp4_decode.h"
 #include "models/inkling2/arch.h"
 #include "nn/moe.h"
-#include "weights/repack_moe.h"
+#include "weights/repack.h"
 
 #include <algorithm>
 #include <array>
@@ -465,7 +465,7 @@ bool verify_cached_eviction(const GpuContext& ctx, Rng& rng, const ExpertMatrix&
     if (s_w2s > 0) cex.w2_scale = c_w2s.get();
     if (w2.factor) cex.w2_factor = c_w2f.get();
 
-    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     MoeWs mws(pol, 1, 0, sh);
     mws.counters.zero(ctx.stream.get());
     DeviceArray<uint16_t> dx(to_bf16(randn_bf16(rng, sz(sh.hidden), 0.5))),
@@ -537,7 +537,7 @@ bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
     if (sms_override > 0) facts.sms = sms_override;
     gpu::Paths up_paths = ctx.paths;
     if (mma_override.has_value()) up_paths.moe_mma = *mma_override;
-    const moe::LaunchConfig up_policy = nn::moe_policy(facts, up_paths);
+    const moe::LaunchConfig up_policy = nn::moe_launch_config(facts, up_paths);
     moe::up(dx.get(), m, didx.get(), ex, dact.get(), up_policy, ctx.stream.get(), k_default_shape);
     ctx.sync();
 
@@ -597,7 +597,7 @@ bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
 
     gpu::Paths p = up_paths;
     p.moe_down = down_path;
-    const moe::LaunchConfig down_policy = nn::moe_policy(facts, p);
+    const moe::LaunchConfig down_policy = nn::moe_launch_config(facts, p);
     MoeWs ws(down_policy, 8, 256, k_default_shape);
     moe::down(dact2.get(), m, didx.get(), dwts.get(), ex, dcw.get(), dst.get(), dout.get(),
               dhist.get(), ws.view(), down_policy, ctx.stream.get(), k_default_shape);
@@ -647,11 +647,11 @@ bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
 bool test_prefill_moe(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w13,
                       const ExpertMatrix& w2, weights::GateUpLayout layout, int tokens) {
     const moe::Shape sh = k_default_shape;
-    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     PrefillSetup pf(ctx, rng, pol, sh, tokens, false, 1.0, true);
     const weights::Expert ex = make_expert_desc(w13, w2, layout);
-    moe::wgemm_gate_up(ex, pf.d_x.get(), tokens, pf.work, pf.d_act.get(), nn::moe_policy(ctx.facts), ctx.stream.get());
-    moe::wgemm_down(ex, pf.d_act.get(), tokens, pf.work, pf.d_down.get(), nn::moe_policy(ctx.facts), ctx.stream.get());
+    moe::wgemm_gate_up(ex, pf.d_x.get(), tokens, pf.work, pf.d_act.get(), nn::moe_launch_config(ctx.facts), ctx.stream.get());
+    moe::wgemm_down(ex, pf.d_act.get(), tokens, pf.work, pf.d_down.get(), nn::moe_launch_config(ctx.facts), ctx.stream.get());
     moe::combine(pf.d_down.get(), pf.d_wts.get(), tokens, pf.d_out.get(), ctx.stream.get(), sh);
     ctx.sync();
 
@@ -721,14 +721,14 @@ enum class PrefillQuant { fp8, int8 };
 bool test_prefill_moe_quant(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w13,
                             const ExpertMatrix& w2, int tokens, PrefillQuant mode) {
     const bool is_fp8 = (mode == PrefillQuant::fp8);
-    const auto pol = nn::moe_policy(ctx.facts);
+    const auto pol = nn::moe_launch_config(ctx.facts);
     const bool sup = is_fp8 ? (moe::wgemm_fp8_supported(w13.fmt, weights::GateUpLayout::interleaved, true, pol, k_default_shape) &&
                                moe::wgemm_fp8_supported(w2.fmt, weights::GateUpLayout::interleaved, false, pol, k_default_shape))
                             : (moe::wgemm_int8_supported(w13.fmt, weights::GateUpLayout::interleaved, true, pol, k_default_shape) &&
                                moe::wgemm_int8_supported(w2.fmt, weights::GateUpLayout::interleaved, false, pol, k_default_shape));
     if (!sup) return true;
 
-    PrefillSetup pf(ctx, rng, nn::moe_policy(ctx.facts, ctx.paths), k_default_shape, tokens, false, 1.0, true);
+    PrefillSetup pf(ctx, rng, nn::moe_launch_config(ctx.facts, ctx.paths), k_default_shape, tokens, false, 1.0, true);
     const weights::Expert ex = make_expert_desc(w13, w2, weights::GateUpLayout::interleaved);
     DeviceArray<float> d_x_sc(sz(tokens)), d_act_sc(sz(tokens, k_topk));
     std::vector<double> x_q_vals(sz(tokens, k_h)), act_q_vals(sz(tokens, k_topk, k_i));
@@ -869,10 +869,10 @@ bool test_prefill_moe_quant(const GpuContext& ctx, Rng& rng, const ExpertMatrix&
 bool test_prefill_moe_q8(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w13,
                          const ExpertMatrix& w2, weights::GateUpLayout layout, int tokens) {
     constexpr moe::Shape k_sh = nn::moe_shape(ModelConfig::qwen4_35b_a3b());
-    const moe::LaunchConfig pol = nn::moe_policy(ctx.facts);
+    const moe::LaunchConfig pol = nn::moe_launch_config(ctx.facts);
     const bool q8_up = moe::wgemm_q8_supported(w13.fmt, layout, true, pol, k_sh);
     const bool q8_dn = moe::wgemm_q8_supported(w2.fmt, weights::GateUpLayout::interleaved, false, pol, k_sh);
-    PrefillSetup pf(ctx, rng, nn::moe_policy(ctx.facts, ctx.paths), k_sh, tokens, true);
+    PrefillSetup pf(ctx, rng, nn::moe_launch_config(ctx.facts, ctx.paths), k_sh, tokens, true);
     const weights::Expert ex = make_expert_desc(w13, w2, layout);
     DeviceArray<int8_t> d_xi(sz(tokens, k_sh.hidden)), d_ai(sz(tokens, k_sh.top_k, k_sh.inter));
     DeviceArray<float> d_xds(sz(tokens, k_sh.hidden / 32) * 2), d_ads(sz(tokens, k_sh.top_k, k_sh.inter / 32) * 2);
@@ -944,7 +944,7 @@ bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatr
     DeviceArray<int32_t> didx(idx);
     DeviceArray<float> dwts(wts), dout(sz(m, k_sh.hidden));
 
-    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     MoeWs mws(pol, m, 0, k_sh);
     moe::up(dx.get(), m, didx.get(), ex, dact.get(), pol, ctx.stream.get(), k_sh);
     moe::down(dact2.get(), m, didx.get(), dwts.get(), ex, nullptr, nullptr, dout.get(), nullptr,
@@ -1037,7 +1037,7 @@ bool test_qwen4_cached_kquant(const GpuContext& ctx, Rng& rng, const ExpertMatri
         DeviceArray<uint16_t> dx(to_bf16(x)), dact(sz(m, k_sh.top_k, k_sh.inter));
         DeviceArray<int32_t> didx(idx), dslot(idx.size());
         DeviceArray<float> dwts(wts), dout(sz(m, k_sh.hidden));
-        const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+        const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
         MoeWs mws(pol, m, 0, k_sh);
 
         moe::cache::remap(tab, didx.get(), static_cast<int>(idx.size()), dslot.get(), ctx.stream.get());
@@ -1066,7 +1066,7 @@ bool verify_qwen4_decode_grid(const GpuContext& ctx, Rng& rng, const ExpertMatri
         for (int m : {1, 2, 4, 8}) {
             gpu::Facts facts = ctx.facts;
             facts.sms = sms;
-            const auto pol = nn::moe_policy(facts, ctx.paths);
+            const auto pol = nn::moe_launch_config(facts, ctx.paths);
             const auto x = randn_bf16(rng, sz(m, k_q4.hidden), 0.5);
             const auto idx = make_routing(rng, m, k_q4.top_k, k_e_alloc);
             const auto act2 = randn_bf16(rng, sz(m, k_q4.top_k, k_q4.inter), 0.5);
@@ -1196,7 +1196,7 @@ bool test_fp8_block_suite(const GpuContext& ctx, Rng& rng) {
         DeviceArray<int32_t> didx(idx);
         dact.poison_nan(ctx.stream.get());
         moe::up(dx.get(), 1, didx.get(), make_expert_desc(sub_m, w2, weights::GateUpLayout::split),
-                dact.get(), nn::moe_policy(ctx.facts, ctx.paths), ctx.stream.get(), k_q4);
+                dact.get(), nn::moe_launch_config(ctx.facts, ctx.paths), ctx.stream.get(), k_q4);
         ctx.sync();
         const auto got = bf16_download(dact);
         const auto ref = moe_up_ref(x, idx, sub_m, true, 1, k_q4, false);
@@ -1207,7 +1207,7 @@ bool test_fp8_block_suite(const GpuContext& ctx, Rng& rng) {
         ok &= pass;
     }
 
-    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     const weights::Expert ex = make_expert_desc(w13, w2, weights::GateUpLayout::split);
     if (moe::wgemm_fp8_supported(weights::QuantFormat::fp8_block, weights::GateUpLayout::split, true, pol, k_q4)) {
         for (int tokens : {16, 48, 128, 256, 512, 1024}) {
@@ -1265,7 +1265,7 @@ bool test_fp8_block_suite(const GpuContext& ctx, Rng& rng) {
     no_fp8.has_fp8 = false;
     SEPPIA_TEST_CHECK(!moe::wgemm_fp8_supported(weights::QuantFormat::fp8_block,
                                                 weights::GateUpLayout::split, true,
-                                                nn::moe_policy(no_fp8, ctx.paths), k_q4));
+                                                nn::moe_launch_config(no_fp8, ctx.paths), k_q4));
     ok &= verify_cached_eviction(ctx, rng, w13, w2, weights::GateUpLayout::split, k_q4, "fp8_block");
     return ok;
 }
@@ -1278,7 +1278,7 @@ bool test_qwen4_nvfp4_suite(const GpuContext& ctx, Rng& rng) {
     ok &= verify_qwen4_decode_grid(ctx, rng, w13, w2, weights::GateUpLayout::interleaved,
                                    {82, 128, 170}, 170, false, true, 0.005, "qwen4_nvfp4");
 
-    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     const weights::Expert ex = make_expert_desc(w13, w2, weights::GateUpLayout::interleaved);
     if (ctx.facts.has_fp8) {
         SEPPIA_TEST_CHECK(moe::wgemm_fp8_supported(weights::QuantFormat::nvfp4, weights::GateUpLayout::interleaved, true, pol, k_q4));
@@ -1403,7 +1403,7 @@ bool test_arbitrary_route_topk_combine(const GpuContext& ctx, Rng& rng) {
         DeviceArray<float> d_logits(logits), d_bias(bias), d_wts(sz(tc.tokens, tc.top_k));
         DeviceArray<int32_t> d_idx(sz(tc.tokens, tc.top_k)), d_cnt(sz(tc.experts));
         DeviceArray<uint16_t> d_down(to_bf16(down_f)), d_out(sz(tc.tokens, tc.hidden));
-        MoeWs ws(nn::moe_policy(ctx.facts, ctx.paths), 1, tc.tokens, sh);
+        MoeWs ws(nn::moe_launch_config(ctx.facts, ctx.paths), 1, tc.tokens, sh);
         const auto work = moe::bind_route_work(ws.view(false), tc.tokens, sh);
 
         moe::topk(d_logits.get(), tc.use_softmax ? nullptr : d_bias.get(), tc.tokens, d_idx.get(),
@@ -1474,7 +1474,7 @@ bool test_topk_nonfinite(const GpuContext& ctx) {
         }
         DeviceArray<float> d_logits(logits), d_wts(sz(tokens, tc.top_k));
         DeviceArray<int32_t> d_idx(sz(tokens, tc.top_k)), d_cnt(sz(tc.experts));
-        MoeWs ws(nn::moe_policy(ctx.facts, ctx.paths), 1, tokens, sh);
+        MoeWs ws(nn::moe_launch_config(ctx.facts, ctx.paths), 1, tokens, sh);
         const auto work = moe::bind_route_work(ws.view(false), tokens, sh);
         moe::topk(d_logits.get(), nullptr, tokens, d_idx.get(), d_wts.get(), d_cnt.get(),
                   ctx.stream.get(), sh,
@@ -1607,7 +1607,7 @@ bool test_arbitrary_decode(const GpuContext& ctx, Rng& rng, const moe::Shape& sh
         for (int k = 0; k < sh.top_k; ++k) wts[sz(mi, sh.top_k) + sz(k)] = static_cast<float>(wts[sz(mi, sh.top_k) + sz(k)] / s);
     }
     const weights::Expert ex = make_expert_desc(w13, w2, layout);
-    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     DeviceArray<uint16_t> dx(to_bf16(x)), dact(sz(m, sh.top_k, sh.inter));
     DeviceArray<int32_t> didx(idx);
     DeviceArray<float> dwts(wts), dout(sz(m, sh.hidden));
@@ -1645,7 +1645,7 @@ bool test_arbitrary_decode(const GpuContext& ctx, Rng& rng, const moe::Shape& sh
 bool test_arbitrary_prefill(const GpuContext& ctx, Rng& rng, const moe::Shape& sh,
                             const ExpertMatrix& w13, const ExpertMatrix& w2,
                             weights::GateUpLayout layout, int tokens) {
-    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     PrefillSetup pf(ctx, rng, pol, sh, tokens, true, 0.5, false, -100.0f, false);
     const weights::Expert ex = make_expert_desc(w13, w2, layout);
     moe::wgemm_gate_up(ex, pf.d_x.get(), tokens, pf.work, pf.d_act.get(), pol, ctx.stream.get());
@@ -1695,12 +1695,12 @@ bool test_arbitrary_prefill(const GpuContext& ctx, Rng& rng, const moe::Shape& s
 bool test_moe_s8tc_suite(const GpuContext& ctx, Rng& rng) {
     bool ok = true;
     const Stream stream = ctx.stream.get();
-    const moe::LaunchConfig pol = nn::moe_policy(ctx.facts);
+    const moe::LaunchConfig pol = nn::moe_launch_config(ctx.facts);
 
     auto repack_exact = [&](const ExpertMatrix& src) -> DeviceArray<uint8_t> {
         std::vector<uint8_t> host_buf = src.codes->download();
         DeviceArray<uint8_t> dev_buf(host_buf);
-        weights::repack_moe_s8tc_host_inplace(host_buf.data(), k_e_alloc, src.rows, src.cols, src.fmt);
+        weights::repack_moe_s8tc_inplace(host_buf.data(), k_e_alloc, src.rows, src.cols, src.fmt);
         moe::repack_s8tc_inplace(dev_buf.get(), k_e_alloc, src.rows, src.cols, src.fmt, stream);
         ctx.sync();
         const auto gpu_buf = dev_buf.download();
@@ -2235,7 +2235,7 @@ bool test_nvfp4_mma_atom_120a(const GpuContext& ctx) {
 }
 
 bool test_quantize_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
-    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     if (!moe::wgemm_nvfp4_supported(weights::QuantFormat::nvfp4, weights::GateUpLayout::interleaved,
                                     true, pol, nn::moe_shape(ModelConfig::qwen4_35b_a3b()))) {
         return true;
@@ -2312,7 +2312,7 @@ bool test_quantize_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
 }
 
 bool test_prefill_moe_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
-    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     constexpr moe::Shape k_q4 = nn::moe_shape(ModelConfig::qwen4_35b_a3b()), k_i2{},
                          k_gen{1536, 512, 64, 4, false};
     if (!moe::wgemm_nvfp4_supported(weights::QuantFormat::nvfp4, weights::GateUpLayout::interleaved, true, pol, k_q4)) {
@@ -2462,7 +2462,7 @@ bool test_moe_nvfp4_fp16tc_outlier_and_spills(const GpuContext& ctx, Rng& rng) {
         k_default_shape,
     };
     const char* labels[] = {"qwen4", "inkling2"};
-    const moe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const moe::LaunchConfig pol = nn::moe_launch_config(ctx.facts, ctx.paths);
 
     for (int si = 0; si < 2; ++si) {
         const moe::Shape& sh = shapes[si];
@@ -2636,7 +2636,7 @@ bool test_nvfp4_and_s8tc_multilayer_pdl_graph_parity(const GpuContext& ctx, Rng&
     const Stream stream = ctx.stream.get();
     const moe::Shape sh = nn::moe_shape(ModelConfig::qwen4_35b_a3b());
 
-    moe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
+    moe::LaunchConfig pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     pol.pdl = ctx.facts.has_pdl;
 
     const ExpertMatrix nv_w13 =
@@ -2824,7 +2824,7 @@ bool test_nvfp4_and_s8tc_multilayer_pdl_graph_parity(const GpuContext& ctx, Rng&
 
 bool test_nvfp4_bf16tc_epilogues_lora_and_limits(const GpuContext& ctx, Rng& rng) {
     const Stream stream = ctx.stream.get();
-    const moe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const moe::LaunchConfig pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     moe::Shape base_sh = nn::moe_shape(ModelConfig::qwen4_35b_a3b());
     const ExpertMatrix w13 =
         make_expert_matrix(rng, 2 * base_sh.inter, base_sh.hidden, weights::QuantFormat::nvfp4,
@@ -3152,7 +3152,7 @@ bool test_wave2a_moe_suite(const GpuContext& ctx, Rng& rng, bool fast) {
     using G = weights::GateUpLayout;
     bool ok = true;
     const Stream stream = ctx.stream.get();
-    const moe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const moe::LaunchConfig pol = nn::moe_launch_config(ctx.facts, ctx.paths);
 
     {
         const moe::Shape sh_bad{256, 128, 8, 2, false};
@@ -3607,7 +3607,7 @@ bool test_wave2a_moe_suite(const GpuContext& ctx, Rng& rng, bool fast) {
 
 bool test_active_rows_dev_and_neg_idx_safety(GpuContext& ctx, Rng& rng) {
     cudaStream_t stream = ctx.stream.get();
-    const moe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const moe::LaunchConfig pol = nn::moe_launch_config(ctx.facts, ctx.paths);
 
     {
         struct RouterCase {
@@ -4028,7 +4028,7 @@ int main(int argc, char** argv) {
             }
             ok &= test_active_rows_dev_and_neg_idx_safety(ctx, arb_rng);
         {
-            const moe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
+            const moe::LaunchConfig pol = nn::moe_launch_config(ctx.facts, ctx.paths);
             auto run_wide_s8tc = [&](const moe::Shape& sh, const char* tag) -> bool {
                 SEPPIA_TEST_CHECK(
                     weights::supports_moe_s8tc_gate_up(F::q4_k, G::split, sh.inter, sh.hidden));
@@ -4183,9 +4183,9 @@ int main(int argc, char** argv) {
                 if (force_int8) p.has_fp8 = false;
                 const int tokens = 24;
                 const auto kind_up =
-                    nn::pick_moe_prefill_gemm(fmt, layout, true, tokens, p, sh, false);
-                const auto kind_dn = nn::pick_moe_prefill_gemm(fmt, G::interleaved, false, tokens,
-                                                               p, sh, false);
+                    nn::pick_moe_path({fmt, layout, true, tokens, p, sh, false});
+                const auto kind_dn =
+                    nn::pick_moe_path({fmt, G::interleaved, false, tokens, p, sh, false});
                 SEPPIA_TEST_CHECK(kind_up != nn::PrefillGemmKind::bf16);
                 SEPPIA_TEST_CHECK(kind_dn != nn::PrefillGemmKind::bf16);
 
@@ -4321,12 +4321,12 @@ int main(int argc, char** argv) {
                 fallback_shape.top_k = 2;
                 fallback_shape.act = Activation::squared_relu_tanh;
                 fallback_shape.act_clamp = 16.0f;
-                SEPPIA_TEST_EQ(nn::pick_moe_prefill_gemm(F::fp8_block, G::nongated, true, 24, pol,
-                                                         fallback_shape, false),
-                               nn::PrefillGemmKind::bf16);
-                SEPPIA_TEST_EQ(nn::pick_moe_prefill_gemm(F::fp8_block, G::interleaved, false, 24,
-                                                         pol, fallback_shape, false),
-                               nn::PrefillGemmKind::bf16);
+                SEPPIA_TEST_EQ(
+                    nn::pick_moe_path({F::fp8_block, G::nongated, true, 24, pol, fallback_shape}),
+                    nn::PrefillGemmKind::bf16);
+                SEPPIA_TEST_EQ(
+                    nn::pick_moe_path({F::fp8_block, G::interleaved, false, 24, pol, fallback_shape}),
+                    nn::PrefillGemmKind::bf16);
                 std::printf("PASS moe_prefill fp8_block_nongated (has_fp8=0 bf16 fallback)\n");
             }
 

@@ -14,7 +14,7 @@
 #include "kernels/moe/moe.h"
 #include "models/common/vision/layout.h"
 #include "models/common/reclaim.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 
 #include <cuda_runtime.h>
 
@@ -424,7 +424,7 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         };
         const int moe_prefill_cap = cfg_.profile.prefill_chunk_tokens;
         const auto moe_ws = kernels::moe::workspace_bytes(
-            nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths), k_max_step_rows,
+            nn::moe_launch_config(cfg_.facts, cfg_.profile.precision.paths), k_max_step_rows,
             std::max(moe_prefill_cap, k_max_step_rows), mshape);
         st.moe_scratch_bytes = std::max<std::size_t>(moe_ws.scratch_bytes, 4096);
         st.moe_counter_bytes = std::max<std::size_t>(moe_ws.counter_bytes, 256);

@@ -168,7 +168,7 @@ Expert upload_exl3_expert_slab(const checkpoint::Bundle& bundle, cuda::Uploader&
     SEPPIA_CHECK(is_supported_exl3_moe_bits(w13_bits) && is_supported_exl3_moe_bits(w2_bits),
                  "upload_exl3_expert_slab: unsupported MoE bitrate (w13=" +
                      std::to_string(w13_bits) + ", w2=" + std::to_string(w2_bits) + ")");
-    const Exl3Codebook cb = detect_exl3_codebook(bundle, up0);
+    const Exl3Codebook cb = probe_exl3_codebook(bundle, up0);
     if (cb == Exl3Codebook::mcg) {
         verify_exl3_mcg_scalar(bundle.require(up0 + ".mcg"), uploader, up0);
     }
@@ -220,7 +220,7 @@ Expert upload_exl3_expert_slab(const checkpoint::Bundle& bundle, cuda::Uploader&
                          "upload_exl3_expert_slab: mixed gate bitrate at " + gp);
             check_exl3_vec(sg_in, req.hidden, gp + ".suh");
             check_exl3_vec(sg_out, req.inter, gp + ".svh");
-            SEPPIA_CHECK(detect_exl3_codebook(bundle, gp) == cb,
+            SEPPIA_CHECK(probe_exl3_codebook(bundle, gp) == cb,
                          "upload_exl3_expert_slab: mixed codebook at " + gp);
             w13_trs.push_back(&tg);
             copy_to_plane(sg_out, w13_svh_dst + (2u * ei) * gu_svh_b, on_host, gpu_slices,
@@ -245,8 +245,8 @@ Expert upload_exl3_expert_slab(const checkpoint::Bundle& bundle, cuda::Uploader&
         check_exl3_vec(su_out, req.inter, up + ".svh");
         check_exl3_vec(sd_in, req.inter, dp + ".suh");
         check_exl3_vec(sd_out, req.hidden, dp + ".svh");
-        SEPPIA_CHECK(detect_exl3_codebook(bundle, up) == cb &&
-                         detect_exl3_codebook(bundle, dp) == cb,
+        SEPPIA_CHECK(probe_exl3_codebook(bundle, up) == cb &&
+                         probe_exl3_codebook(bundle, dp) == cb,
                      "upload_exl3_expert_slab: mixed codebook at " + ep);
 
         const std::size_t up_slot = gated ? (2u * ei + 1u) : ei;

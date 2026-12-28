@@ -7,7 +7,7 @@
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "weights/nvfp4_reorder.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "models/inkling2/arch.h"
 #include "models/inkling2/load_host.h"
 #include "models/inkling2/names.h"

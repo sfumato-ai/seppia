@@ -1,5 +1,5 @@
 #include "lora/lora.h"
-#include "lora/lora_internal.cuh"
+#include "lora/stack_types.h"
 
 #include "core/os.h"
 #include "core/json.h"

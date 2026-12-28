@@ -216,7 +216,7 @@ void test_repo_layouts_sidecars_and_cwd_relative() {
         write_mmproj_gguf(rank_dir / "x-mmproj-Q8_0.gguf", 256u);
         write_mmproj_gguf(rank_dir / "x-mmproj-F16.gguf", 256u);
         write_mmproj_gguf(rank_dir / "x-mmproj-BF16.gguf", 256u);
-        const auto cands = weights::checkpoint::discover_sidecar_ggufs(
+        const auto cands = weights::checkpoint::probe_sidecar_ggufs(
             rank_dir / "model-Q4_K_M.gguf", &weights::checkpoint::is_mmproj_gguf);
         SEPPIA_TEST_EQ(cands.size(), std::size_t{4});
         SEPPIA_TEST_EQ(cands[0].filename().string(), std::string("x-mmproj-BF16.gguf"));
@@ -236,7 +236,7 @@ void test_repo_layouts_sidecars_and_cwd_relative() {
                                                              "chat_template.jinja");
         SEPPIA_TEST_CHECK(txt.has_value() && *txt == "REL_OK");
         const auto cands =
-            weights::checkpoint::discover_sidecar_ggufs("local_model.gguf", &weights::checkpoint::is_mmproj_gguf);
+            weights::checkpoint::probe_sidecar_ggufs("local_model.gguf", &weights::checkpoint::is_mmproj_gguf);
         SEPPIA_TEST_EQ(cands.size(), std::size_t{1});
         SEPPIA_TEST_EQ(cands[0].filename().string(), std::string("local-mmproj-BF16.gguf"));
     }

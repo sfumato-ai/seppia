@@ -8,7 +8,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "seppia/vram.h"
 
 #include <cuda_runtime.h>

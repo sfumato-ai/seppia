@@ -8,13 +8,13 @@
 #include "cuda/uploader.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
-#include "lora/fold_arena.h"
+#include "lora/fold_layout.h"
 #include "lora/lora.h"
 #include "models/common/loader.h"
 #include "models/common/moe_lora.h"
 #include "weights/nvfp4_reorder.h"
 #include "weights/qcache.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "models/inkling2/internal.h"
 #include "models/inkling2/load_host.h"
 #include "models/inkling2/names.h"
@@ -392,7 +392,7 @@ weights::Dense load_dense_single(LoadContext& ctx, TensorRole role, int layer, i
         const bool is_nvfp4_ggml = (t.storage == weights::Storage::nvfp4_ggml);
         const auto fmt =
             is_nvfp4_ggml ? std::optional<weights::QuantFormat>{weights::QuantFormat::nvfp4}
-                          : weights::storage_to_dense(t.storage);
+                          : weights::storage_to_quant_format(t.storage);
         SEPPIA_CHECK(fmt.has_value(), "weights: unsupported dense storage format");
         const auto need_row = weights::storage_bytes(t.storage, static_cast<std::size_t>(cols), 1);
         SEPPIA_CHECK(need_row.has_value(), "weights: cols incompatible with block format");
@@ -626,7 +626,7 @@ weights::Dense load_wproj(LoadContext& ctx, int layer, bool full, weights::Quant
                                                          static_cast<std::size_t>(nseg)),
                 r_rows, h, ctx.ld.heap(), ctx.ld.uploader(), ctx.ld.stream(), ctx.cold_raw);
         }
-        const auto fmt = weights::storage_to_dense(first_st);
+        const auto fmt = weights::storage_to_quant_format(first_st);
         SEPPIA_CHECK(fmt.has_value(), "weights: unsupported wproj segment format");
         const auto row_b = weights::storage_bytes(first_st, static_cast<std::size_t>(h), 1);
         SEPPIA_CHECK(row_b.has_value(), "weights: invalid wproj row bytes");
@@ -1123,7 +1123,7 @@ std::unique_ptr<Weights> load_weights(
             !emb_lora && (!is_float_storage(emb.storage) || emb.storage == weights::Storage::bf16);
         const weights::QuantFormat fmt =
             (emb_lora || is_float_storage(emb.storage)) ? weights::QuantFormat::bf16 : [&] {
-                const auto f = weights::storage_to_dense(emb.storage);
+                const auto f = weights::storage_to_quant_format(emb.storage);
                 SEPPIA_CHECK(f.has_value(), "weights: unsupported host embed format");
                 return *f;
             }();
@@ -1137,7 +1137,7 @@ std::unique_ptr<Weights> load_weights(
         if (emb_lora) {
             const bool is_float_emb = is_float_storage(emb.storage);
             const std::optional<weights::QuantFormat> src_qfmt_opt =
-                is_float_emb ? std::nullopt : weights::storage_to_dense(emb.storage);
+                is_float_emb ? std::nullopt : weights::storage_to_quant_format(emb.storage);
             SEPPIA_CHECK(is_float_emb || src_qfmt_opt.has_value(),
                          "weights: unsupported host embed format for LoRA");
             const weights::QuantFormat src_qfmt =

@@ -84,10 +84,7 @@ struct Tensor {
 };
 
 static_assert(std::is_trivially_copyable_v<Tensor<float>>);
-static_assert(!std::is_polymorphic_v<Tensor<float>>);
 static_assert(std::is_trivially_copyable_v<Tensor<Bf16>>);
-static_assert(!std::is_polymorphic_v<Tensor<Bf16>>);
 static_assert(std::is_trivially_copyable_v<Tensor<F16>>);
-static_assert(!std::is_polymorphic_v<Tensor<F16>>);
 
 }  // namespace seppia::nn

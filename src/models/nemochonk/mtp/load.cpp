@@ -9,7 +9,7 @@
 #include <algorithm>
 
 #include "core/check.h"
-#include "weights/repack_mxfp4.h"
+#include "weights/repack.h"
 #include "weights/io/checkpoint.h"
 #include "core/convert.h"
 #include "cuda/check.h"
@@ -18,7 +18,7 @@
 #include "weights/exl3_upload.h"
 #include "weights/nvfp4_reorder.h"
 #include "models/common/loader.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "models/nemochonk/load.h"
 #include "models/nemochonk/load_host.h"
 #include "models/nemochonk/names.h"
@@ -85,7 +85,7 @@ weights::Dense upload_dense_bf16_or_raw(cuda::Heap& heap, const weights::checkpo
     d.cols = cols;
     d.layout = weights::DenseLayout::row_major;
 
-    d.format = weights::storage_to_dense(ti.storage).value_or(weights::QuantFormat::bf16);
+    d.format = weights::storage_to_quant_format(ti.storage).value_or(weights::QuantFormat::bf16);
     const auto planes = mtp_native_planes(d, ti.bytes);
     if (d.format != weights::QuantFormat::bf16) {
         if (d.format == weights::QuantFormat::q8_0) {
@@ -553,8 +553,8 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const Model& rt, const draft::Setti
                                        stream));
             cuda::sync_setup(stream);
 
-            const auto fmt_u = weights::storage_to_expert(eu_ti->storage);
-            const auto fmt_d = weights::storage_to_expert(ed_ti->storage);
+            const auto fmt_u = weights::storage_to_quant_format(eu_ti->storage);
+            const auto fmt_d = weights::storage_to_quant_format(ed_ti->storage);
             SEPPIA_CHECK(fmt_u.has_value() && fmt_d.has_value(),
                          "nemochonk::mtp: unsupported MoE expert storage format");
             w->moe.experts.w13 = dev_u;

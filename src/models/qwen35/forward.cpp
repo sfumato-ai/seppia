@@ -16,7 +16,7 @@
 #include "models/common/footprint.h"
 #include "models/common/head_policy.h"
 #include "models/common/hybrid.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
 #include "nn/linear.h"
@@ -834,7 +834,7 @@ void Model::run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __n
     const int hidden = model_.hidden;
     const int sh_inter = model_.shared_inter_size > 0 ? model_.shared_inter_size : k_shared_inter;
     const auto shape = nn::moe_shape(model_);
-    const auto mpol = nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
+    const auto mpol = nn::moe_launch_config(cfg_.facts, cfg_.profile.precision.paths);
     const kernels::moe::cache::Table& cache = mw.cache;
 
     auto shared_gate_logit = c.alloc<__nv_bfloat16>(tokens, 1);

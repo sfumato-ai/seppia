@@ -5,7 +5,7 @@
 #include "core/os.h"
 #include "kernels/common/iq_grids.h"
 #include "kernels/common/quant_blocks.cuh"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 
 #include <algorithm>
 #include <cmath>

@@ -71,7 +71,6 @@ struct ToolSink {
     const nlohmann::ordered_json& tools() const noexcept;
 };
 
-static_assert(!std::is_polymorphic_v<ToolSink>);
 
 class JsonToolParser {
   public:

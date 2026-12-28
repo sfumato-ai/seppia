@@ -10,7 +10,7 @@
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "models/muse_glimmer/names.h"
 #include "models/muse_glimmer/prompt.h"
 
@@ -480,7 +480,7 @@ static vision_host::Layout probe_vision(const weights::checkpoint::Bundle& bundl
                                           "v.position_embd.weight"})) return {};
     const VisionConfig cfg = parse_vision_config(bundle, in.model_path);
     for (const char* stem : {"model.vision_projection", "vision_projection", "mm.2"}) {
-        const auto packed = weights::detect_nvfp4_dense(bundle, stem);
+        const auto packed = weights::probe_nvfp4_dense(bundle, stem);
         const auto name = packed ? packed->weight : std::string(stem) + ".weight";
         const int cols = packed ? cfg.adapter_dim / 2 : cfg.adapter_dim;
         if (vision_host::has_projection(bundle, {name}, in.config.hidden, cols)) {

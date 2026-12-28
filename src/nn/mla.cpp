@@ -7,7 +7,7 @@
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
 #include "nn/linear.h"
-#include "nn/nn_internal.h"
+#include "nn/internal.h"
 #include "nn/norm.h"
 
 #include <cuda_runtime.h>

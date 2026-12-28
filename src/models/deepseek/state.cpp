@@ -1,3 +1,4 @@
+#include "kernels/dense/dense.h"
 #include "models/deepseek/state.h"
 
 #include "mem/admission.h"
@@ -75,6 +76,9 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
                  "deepseek::RuntimeState: invalid dims");
 
     side_stream = cuda::OwnedStream::create();
+    side_q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
+    kernels::dense::init_q8_workspace(side_q8_workspace.data(), side_q8_workspace.bytes(),
+                                      main_stream);
     fork_ev = cuda::Event::create();
     join_ev = cuda::Event::create();
     shared_fork_ev = cuda::Event::create();
@@ -253,7 +257,7 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
 }
 
 RuntimeState::~RuntimeState() noexcept {
-    engram_worker.shutdown();
+    engram_worker.close();
     slots.drain_uploads();
     if (kv_resident) kv_resident->release();
     if (main_stream != nullptr) cuda::drain_teardown(main_stream);

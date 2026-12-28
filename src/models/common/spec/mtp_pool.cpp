@@ -6,7 +6,7 @@
 #include "core/perf.h"
 #include "models/common/hybrid.h"
 #include "models/common/spec/suffix.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

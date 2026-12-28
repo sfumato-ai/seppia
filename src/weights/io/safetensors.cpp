@@ -304,7 +304,7 @@ std::optional<uint32_t> parse_consolidated_shard_index(std::string_view filename
     return idx;
 }
 
-std::vector<std::filesystem::path> discover_numbered_safetensors_siblings(
+std::vector<std::filesystem::path> probe_numbered_safetensors_siblings(
     const std::filesystem::path& path, const parse::NumberedShard& shard) {
     namespace fs = std::filesystem;
     const fs::path parent = path.parent_path();
@@ -475,7 +475,7 @@ Manifest discover(const std::filesystem::path& path) {
         const std::string fname = os::path_utf8(path.filename());
         if (const auto shard = parse::numbered_shard(fname, ".safetensors");
             shard && shard->total > 1) {
-            shard_paths = discover_numbered_safetensors_siblings(path, *shard);
+            shard_paths = probe_numbered_safetensors_siblings(path, *shard);
         } else {
             shard_paths.push_back(path);
         }

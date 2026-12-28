@@ -8,7 +8,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/moe/moe.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"

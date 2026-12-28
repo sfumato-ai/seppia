@@ -108,7 +108,7 @@ bool test_sh9_hc_post_combine_pdl_and_graph_parity(const GpuContext& ctx, Rng& r
     const weights::Dense wu = pack_split_q8(ru, dq_u, ds_u);
     const weights::Dense wd = pack_split_q8(rd, dq_d, ds_d);
 
-    auto pol_off = nn::moe_policy(ctx.facts, ctx.paths);
+    auto pol_off = nn::moe_launch_config(ctx.facts, ctx.paths);
     pol_off.pdl = false;
     auto pol_on = pol_off;
     pol_on.pdl = true;

@@ -67,6 +67,5 @@ struct Linear {
 };
 
 static_assert(std::is_trivially_copyable_v<Linear>);
-static_assert(!std::is_polymorphic_v<Linear>);
 
 }  // namespace seppia::nn

@@ -1,7 +1,7 @@
 #include "models/muse_glimmer/names.h"
 
 #include "weights/nvfp4_reorder.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 
 #include <algorithm>
 #include <array>
@@ -291,15 +291,15 @@ bool can_fuse_parts(const weights::checkpoint::Bundle& bundle, std::span<const s
     };
     const bool is_gguf = bundle.container() == weights::Container::gguf;
     if (!is_gguf) {
-        const auto m0 = weights::detect_modelopt_nvfp4(bundle, strip_stem(names[0]));
+        const auto m0 = weights::probe_modelopt_nvfp4(bundle, strip_stem(names[0]));
         if (m0.has_value()) {
-            const float s2_0 = weights::read_scalar_f32(bundle, m0->weight_scale_2);
+            const float s2_0 = weights::read_scalar_f32(bundle, m0->weight_global_scale);
             const bool has_in0 = !m0->input_scale.empty();
             const float in0 = has_in0 ? weights::read_scalar_f32(bundle, m0->input_scale) : 0.0f;
             for (std::size_t i = 1; i < names.size(); ++i) {
-                const auto mi = weights::detect_modelopt_nvfp4(bundle, strip_stem(names[i]));
+                const auto mi = weights::probe_modelopt_nvfp4(bundle, strip_stem(names[i]));
                 if (!mi.has_value()) return false;
-                if (weights::read_scalar_f32(bundle, mi->weight_scale_2) != s2_0) return false;
+                if (weights::read_scalar_f32(bundle, mi->weight_global_scale) != s2_0) return false;
                 if (check_input_scale) {
                     const bool has_ini = !mi->input_scale.empty();
                     if (has_ini != has_in0) return false;
@@ -310,11 +310,11 @@ bool can_fuse_parts(const weights::checkpoint::Bundle& bundle, std::span<const s
             }
             return true;
         }
-        const auto c0 = weights::detect_ct_nvfp4(bundle, strip_stem(names[0]));
+        const auto c0 = weights::probe_ct_nvfp4(bundle, strip_stem(names[0]));
         if (c0.has_value()) {
             const float g0 = weights::read_scalar_f32(bundle, c0->weight_global_scale);
             for (std::size_t i = 1; i < names.size(); ++i) {
-                const auto ci = weights::detect_ct_nvfp4(bundle, strip_stem(names[i]));
+                const auto ci = weights::probe_ct_nvfp4(bundle, strip_stem(names[i]));
                 if (!ci.has_value()) return false;
                 if (weights::read_scalar_f32(bundle, ci->weight_global_scale) != g0) return false;
             }

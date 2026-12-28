@@ -230,27 +230,23 @@ std::size_t dedup_row_ids_u64(std::span<const uint64_t> row_ids, std::span<uint6
     return unique_count;
 }
 
-std::size_t host_table_ram_headroom_bytes(const os::HostMemInfo& mem) noexcept {
-    return vram::host_table_ram_headroom_bytes(mem);
-}
-
-HostTableIoMode select_host_table_io_mode(std::size_t table_bytes,
-                                          std::optional<std::size_t> avail_ram_bytes) noexcept {
+HostTableIoMode pick_host_table_io_mode(std::size_t table_bytes,
+                                        std::optional<std::size_t> avail_ram_bytes) noexcept {
     if (table_bytes == 0) return HostTableIoMode::mmap;
     if (avail_ram_bytes.has_value()) {
         return table_bytes <= *avail_ram_bytes ? HostTableIoMode::mmap : HostTableIoMode::direct;
     }
     const os::HostMemInfo mem = os::host_mem_info();
     if (mem.total_bytes == 0) return HostTableIoMode::mmap;
-    return os::has_ram_headroom(table_bytes, host_table_ram_headroom_bytes(mem))
+    return os::has_ram_headroom(table_bytes, vram::host_table_ram_headroom_bytes(mem))
                ? HostTableIoMode::mmap
                : HostTableIoMode::direct;
 }
 
-std::size_t select_host_table_cache_bytes(std::size_t table_bytes,
-                                          std::optional<std::size_t> requested,
-                                          const os::HostMemInfo& mem,
-                                          const char* clamp_note_key, const char* label) {
+std::size_t plan_host_table_cache_bytes(std::size_t table_bytes,
+                                        std::optional<std::size_t> requested,
+                                        const os::HostMemInfo& mem,
+                                        const char* clamp_note_key, const char* label) {
     const vram::HostTableCacheChoice choice =
         vram::resolve_host_table_cache_bytes(table_bytes, requested, mem);
     if (choice.clamped) {
@@ -267,16 +263,16 @@ std::size_t select_host_table_cache_bytes(std::size_t table_bytes,
     return choice.bytes;
 }
 
-std::size_t select_host_table_cache_bytes(std::size_t table_bytes,
-                                          std::optional<std::size_t> requested,
-                                          const char* clamp_note_key, const char* label,
-                                          std::optional<std::size_t> avail_ram_bytes) {
+std::size_t plan_host_table_cache_bytes(std::size_t table_bytes,
+                                        std::optional<std::size_t> requested,
+                                        const char* clamp_note_key, const char* label,
+                                        std::optional<std::size_t> avail_ram_bytes) {
     os::HostMemInfo mem = os::host_mem_info();
     if (avail_ram_bytes.has_value()) {
         mem.available_bytes = std::min(mem.available_bytes, *avail_ram_bytes);
         mem.commit_available_bytes = std::min(mem.commit_available_bytes, *avail_ram_bytes);
     }
-    return select_host_table_cache_bytes(table_bytes, requested, mem, clamp_note_key, label);
+    return plan_host_table_cache_bytes(table_bytes, requested, mem, clamp_note_key, label);
 }
 
 struct HostTable::RamCache {
@@ -746,7 +742,7 @@ void HostTable::start_prefault(std::optional<bool> override_flag,
     } else {
         const os::HostMemInfo mem = os::host_mem_info();
         if (mem.total_bytes > 0) {
-            should_prefault = os::has_ram_headroom(total_b, host_table_ram_headroom_bytes(mem));
+            should_prefault = os::has_ram_headroom(total_b, vram::host_table_ram_headroom_bytes(mem));
         }
     }
     if (!should_prefault) {
@@ -1081,7 +1077,7 @@ void HostTablePrefetchWorker::cancel_noexcept() noexcept {
     err_ = nullptr;
 }
 
-void HostTablePrefetchWorker::shutdown() noexcept {
+void HostTablePrefetchWorker::close() noexcept {
     std::deque<QueueItem> dropped;
     std::thread worker;
     {

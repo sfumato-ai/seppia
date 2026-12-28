@@ -1,9 +1,23 @@
 #pragma once
 
+#include "seppia/weights.h"
+
 #include <cstdint>
 #include <span>
 
 namespace seppia::weights {
+
+struct MoeS8tcJob {
+    void* data = nullptr;
+    int experts = 0;
+    int rows = 0;
+    int cols = 0;
+    QuantFormat format = QuantFormat::iq4_xs;
+};
+
+void repack_moe_s8tc_inplace(void* data, int experts, int rows, int cols, QuantFormat format);
+
+void repack_moe_s8tc_batch(std::span<const MoeS8tcJob> jobs);
 
 void repack_mxfp4_even_odd_to_split_half(const uint8_t* raw_u8, const uint8_t* scale_e8m0,
                                          void* dst_blocks, int rows, int cols);

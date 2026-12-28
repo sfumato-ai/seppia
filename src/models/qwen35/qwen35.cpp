@@ -15,7 +15,7 @@
 #include "models/common/registry.h"
 #include "models/common/vision/layout.h"
 #include "models/common/reclaim.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 
 #include <cuda_runtime.h>
 

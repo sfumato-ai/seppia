@@ -59,7 +59,7 @@ _PERF_NOTE_FORWARDERS: frozenset[tuple[str, str]] = frozenset(
 # Forwarding helper call patterns to also extract their callers' literal perf-note tags.
 _FORWARDER_CALL_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
     (re.compile(r"\breplay_or_emit\s*\("), 4),
-    (re.compile(r"\bselect_host_table_cache_bytes\s*\("), 3),
+    (re.compile(r"\bplan_host_table_cache_bytes\s*\("), 3),
     (re.compile(r"\benable_direct_io\s*\("), 1),
 )
 
@@ -229,7 +229,7 @@ def extract_perf_note_tags_from_text(raw_text: str, rel: str = "") -> tuple[set[
                 lit = _extract_string_literal(args[arg_idx])
                 if lit:
                     tags.add(lit)
-            elif pat.pattern.startswith(r"\bselect_host_table_cache_bytes") and len(args) == 4:
+            elif pat.pattern.startswith(r"\bplan_host_table_cache_bytes") and len(args) == 4:
                 lit = _extract_string_literal(args[2])
                 if lit:
                     tags.add(lit)

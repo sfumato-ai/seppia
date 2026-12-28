@@ -1,3 +1,4 @@
+#include "core/math.h"
 #include "core/os.h"
 #include "gguf_writer.h"
 #include "models/inkling2/names.h"
@@ -221,6 +222,26 @@ void test_invalidation_cases() {
         bitflip.back() ^= std::byte{0x01};
         const auto p = tmp.child("payload_bitflip.qcache");
         write_corrupt(p, std::move(bitflip));
+        SEPPIA_TEST_CHECK(!weights::qcache::load(p, k).has_value());
+    }
+    for (const uint32_t bad_fmt : {uint32_t{0xDEAD000Cu}, uint32_t{0x103u},
+                                   static_cast<uint32_t>(weights::k_quant_format_count)}) {
+        auto bad = original;
+        SEPPIA_TEST_CHECK(bad.size() >= sizeof(weights::qcache::Header) + sizeof(weights::qcache::EntryRecord));
+        if (bad.size() < sizeof(weights::qcache::Header) + sizeof(weights::qcache::EntryRecord)) {
+            continue;
+        }
+        weights::qcache::Header hdr{};
+        weights::qcache::EntryRecord rec{};
+        std::memcpy(&hdr, bad.data(), sizeof(hdr));
+        std::memcpy(&rec, bad.data() + sizeof(hdr), sizeof(rec));
+        rec.format = bad_fmt;
+        std::memcpy(bad.data() + sizeof(hdr), &rec, sizeof(rec));
+        hdr.payload_checksum =
+            math::checksum64(bad.data() + sizeof(hdr), bad.size() - sizeof(hdr));
+        std::memcpy(bad.data(), &hdr, sizeof(hdr));
+        const auto p = tmp.child("bad_fmt_" + std::to_string(bad_fmt) + ".qcache");
+        write_corrupt(p, std::move(bad));
         SEPPIA_TEST_CHECK(!weights::qcache::load(p, k).has_value());
     }
 }

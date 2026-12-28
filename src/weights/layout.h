@@ -3,6 +3,7 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/checked.h"
+#include "weights/exl3.h"
 #include "weights/io/checkpoint.h"
 #include "weights/io/gguf.h"
 #include "core/math.h"
@@ -221,7 +222,7 @@ struct Fp8DenseSource {
     }
 };
 
-inline std::optional<Fp8DenseSource> detect_fp8_dense(const checkpoint::Bundle& bundle,
+inline std::optional<Fp8DenseSource> probe_fp8_dense(const checkpoint::Bundle& bundle,
                                                       const checkpoint::TensorInfo& weight,
                                                       int rows, int cols) {
     using F = QuantFormat;
@@ -242,7 +243,7 @@ inline std::optional<Fp8DenseSource> detect_fp8_dense(const checkpoint::Bundle& 
     return Fp8DenseSource{fmt, *scale};
 }
 
-constexpr std::optional<QuantFormat> storage_to_dense(Storage s) noexcept {
+constexpr std::optional<QuantFormat> storage_to_quant_format(Storage s) noexcept {
     switch (s) {
         case Storage::bf16: return QuantFormat::bf16;
         case Storage::q4_0: return QuantFormat::q4_0;
@@ -294,7 +295,7 @@ struct QuantizedProjection {
                                                       Options opts) {
         if (parts.empty() || !parts.front().first) return std::nullopt;
         const auto storage = parts.front().first->storage;
-        const auto fmt = storage_to_dense(storage);
+        const auto fmt = storage_to_quant_format(storage);
         if (!fmt || is_float_storage(storage)) return std::nullopt;
         QuantizedProjection layout{};
         layout.format = *fmt;
@@ -366,7 +367,7 @@ struct QuantizedProjection {
 
 constexpr std::optional<QuantFormat> host_embedding_format(Storage s) noexcept {
     if (is_float_storage(s)) return QuantFormat::bf16;
-    return storage_to_dense(s);
+    return storage_to_quant_format(s);
 }
 
 struct HostEmbeddingLayout {
@@ -385,93 +386,59 @@ inline std::optional<HostEmbeddingLayout> host_embedding_layout(const checkpoint
     return HostEmbeddingLayout{*fmt, bytes};
 }
 
-constexpr std::optional<QuantFormat> storage_to_expert(Storage s) noexcept {
-    switch (s) {
-        case Storage::bf16: return QuantFormat::bf16;
-        case Storage::q4_0: return QuantFormat::q4_0;
-        case Storage::q4_1: return QuantFormat::q4_1;
-        case Storage::q5_0: return QuantFormat::q5_0;
-        case Storage::q5_1: return QuantFormat::q5_1;
-        case Storage::q8_0: return QuantFormat::q8_0;
-        case Storage::q2_0: return QuantFormat::q2_0;
-        case Storage::q2_k: return QuantFormat::q2_k;
-        case Storage::q3_k: return QuantFormat::q3_k;
-        case Storage::q4_k: return QuantFormat::q4_k;
-        case Storage::q5_k: return QuantFormat::q5_k;
-        case Storage::q6_k: return QuantFormat::q6_k;
-        case Storage::iq1_s: return QuantFormat::iq1_s;
-        case Storage::iq1_m: return QuantFormat::iq1_m;
-        case Storage::iq2_xxs: return QuantFormat::iq2_xxs;
-        case Storage::iq2_xs: return QuantFormat::iq2_xs;
-        case Storage::iq2_s: return QuantFormat::iq2_s;
-        case Storage::iq3_xxs: return QuantFormat::iq3_xxs;
-        case Storage::iq3_s: return QuantFormat::iq3_s;
-        case Storage::iq4_xs: return QuantFormat::iq4_xs;
-        case Storage::iq4_nl: return QuantFormat::iq4_nl;
-        case Storage::mxfp4: return QuantFormat::mxfp4;
-        default: return std::nullopt;
-    }
-}
-
-struct CtNvfp4Names {
-    std::string weight_packed;
+struct Nvfp4DenseNames {
+    std::string weight;
     std::string weight_scale;
     std::string weight_global_scale;
-    std::string input_global_scale;
+    std::string input_scale;
+    bool invert_global = false;
 };
 
-inline std::optional<CtNvfp4Names> detect_ct_nvfp4(const checkpoint::Bundle& bundle,
-                                                   std::string_view module_prefix) {
+inline std::optional<Nvfp4DenseNames> probe_ct_nvfp4(const checkpoint::Bundle& bundle,
+                                                     std::string_view module_prefix) {
     if (module_prefix.empty()) return std::nullopt;
     std::string base(module_prefix);
     if (base.back() != '.') base.push_back('.');
-    CtNvfp4Names names{
+    Nvfp4DenseNames names{
         base + "weight_packed",
         base + "weight_scale",
         base + "weight_global_scale",
         {},
+        true,
     };
-    const checkpoint::TensorInfo* packed = bundle.find(names.weight_packed);
+    const checkpoint::TensorInfo* packed = bundle.find(names.weight);
     const checkpoint::TensorInfo* scale = bundle.find(names.weight_scale);
     const checkpoint::TensorInfo* global_scale = bundle.find(names.weight_global_scale);
     if (packed == nullptr || scale == nullptr || global_scale == nullptr) return std::nullopt;
-    if (packed->storage != Storage::u8 ||
-        scale->storage != Storage::fp8_e4m3 ||
+    if (packed->storage != Storage::u8 || scale->storage != Storage::fp8_e4m3 ||
         !is_float_storage(global_scale->storage)) {
         return std::nullopt;
     }
     const std::string in_scale_name = base + "input_global_scale";
     if (const checkpoint::TensorInfo* in_scale = bundle.find(in_scale_name);
         in_scale != nullptr && is_float_storage(in_scale->storage)) {
-        names.input_global_scale = in_scale_name;
+        names.input_scale = in_scale_name;
     }
     return names;
 }
 
-struct ModelOptNvfp4Names {
-    std::string weight;
-    std::string weight_scale;
-    std::string weight_scale_2;
-    std::string input_scale;
-};
-
-inline std::optional<ModelOptNvfp4Names> detect_modelopt_nvfp4(const checkpoint::Bundle& bundle,
-                                                               std::string_view module_prefix) {
+inline std::optional<Nvfp4DenseNames> probe_modelopt_nvfp4(const checkpoint::Bundle& bundle,
+                                                           std::string_view module_prefix) {
     if (module_prefix.empty()) return std::nullopt;
     std::string base(module_prefix);
     if (base.back() != '.') base.push_back('.');
-    ModelOptNvfp4Names names{
+    Nvfp4DenseNames names{
         base + "weight",
         base + "weight_scale",
         base + "weight_scale_2",
         {},
+        false,
     };
     const checkpoint::TensorInfo* packed = bundle.find(names.weight);
     const checkpoint::TensorInfo* scale = bundle.find(names.weight_scale);
-    const checkpoint::TensorInfo* scale_2 = bundle.find(names.weight_scale_2);
+    const checkpoint::TensorInfo* scale_2 = bundle.find(names.weight_global_scale);
     if (packed == nullptr || scale == nullptr || scale_2 == nullptr) return std::nullopt;
-    if (packed->storage != Storage::u8 ||
-        scale->storage != Storage::fp8_e4m3 ||
+    if (packed->storage != Storage::u8 || scale->storage != Storage::fp8_e4m3 ||
         !is_float_storage(scale_2->storage)) {
         return std::nullopt;
     }
@@ -483,33 +450,38 @@ inline std::optional<ModelOptNvfp4Names> detect_modelopt_nvfp4(const checkpoint:
     return names;
 }
 
-struct Nvfp4DenseNames {
-    std::string weight;
-    std::string weight_scale;
-    std::string weight_global_scale;
-    std::string input_scale;
-    bool invert_global = false;
-};
-
-inline std::optional<Nvfp4DenseNames> detect_nvfp4_dense(const checkpoint::Bundle& bundle,
-                                                         std::string_view module_prefix) {
-    if (auto mo = detect_modelopt_nvfp4(bundle, module_prefix); mo.has_value()) {
-        return Nvfp4DenseNames{std::move(mo->weight), std::move(mo->weight_scale),
-                               std::move(mo->weight_scale_2), std::move(mo->input_scale), false};
-    }
-    if (auto ct = detect_ct_nvfp4(bundle, module_prefix); ct.has_value()) {
-        return Nvfp4DenseNames{std::move(ct->weight_packed), std::move(ct->weight_scale),
-                               std::move(ct->weight_global_scale),
-                               std::move(ct->input_global_scale), true};
-    }
-    return std::nullopt;
+inline std::optional<Nvfp4DenseNames> probe_nvfp4_dense(const checkpoint::Bundle& bundle,
+                                                        std::string_view module_prefix) {
+    if (auto mo = probe_modelopt_nvfp4(bundle, module_prefix); mo.has_value()) return mo;
+    return probe_ct_nvfp4(bundle, module_prefix);
 }
 
 inline bool has_dense_weight(const checkpoint::Bundle& bundle, std::string_view name) {
     constexpr std::string_view suffix = ".weight";
     if (bundle.contains(name)) return true;
     if (!name.ends_with(suffix)) return false;
-    return detect_ct_nvfp4(bundle, name.substr(0, name.size() - suffix.size())).has_value();
+    return probe_ct_nvfp4(bundle, name.substr(0, name.size() - suffix.size())).has_value();
+}
+
+inline std::string probe_hf_prefix(const checkpoint::Bundle& bundle) {
+    if (bundle.container() == Container::gguf) return {};
+    constexpr std::string_view k_suffix = ".weight";
+    const auto has = [&](std::string_view name) {
+        const std::string_view stem =
+            (name.ends_with(k_suffix) && name.size() > k_suffix.size())
+                ? name.substr(0, name.size() - k_suffix.size())
+                : name;
+        return has_dense_weight(bundle, name) || has_exl3_module(bundle, stem);
+    };
+    if (has("model.language_model.embed_tokens.weight") ||
+        bundle.contains("model.language_model.layers.0.input_layernorm.weight")) {
+        return "model.language_model.";
+    }
+    if (has("model.embed_tokens.weight") ||
+        bundle.contains("model.layers.0.input_layernorm.weight")) {
+        return "model.";
+    }
+    return {};
 }
 
 template <class HasLinear>

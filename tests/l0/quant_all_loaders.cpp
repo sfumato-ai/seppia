@@ -981,6 +981,39 @@ void test_modelopt_nvfp4_moe_loader_interleaved_parity(const GpuContext& gpu,
     SEPPIA_TEST_CHECK(std::isfinite(l2) && l2 <= 4.5e-2 && cos >= 0.998);
 }
 
+void test_repack_moe_s8tc_layer_nongated_exact_bounds(const GpuContext& gpu, Rng& rng) {
+    using F = weights::QuantFormat;
+    constexpr int k_e = 4;
+    constexpr int k_h = 256;
+    constexpr int k_i = 256;
+    for (const F fmt : {F::q4_k, F::iq4_xs}) {
+        const auto spec = weights::format_spec(fmt);
+        const std::size_t w13_bytes = static_cast<std::size_t>(k_e) * static_cast<std::size_t>(k_i) *
+                                      static_cast<std::size_t>(k_h / spec.qk) * spec.block_bytes;
+        const std::size_t w2_bytes = static_cast<std::size_t>(k_e) * static_cast<std::size_t>(k_h) *
+                                     static_cast<std::size_t>(k_i / spec.qk) * spec.block_bytes;
+        SEPPIA_TEST_CHECK(w13_bytes > 0 && w2_bytes > 0);
+        std::vector<uint8_t> h_w13(w13_bytes), h_w2(w2_bytes);
+        for (uint8_t& b : h_w13) b = static_cast<uint8_t>(rng.next());
+        for (uint8_t& b : h_w2) b = static_cast<uint8_t>(rng.next());
+        DeviceArray<uint8_t> d_w13(h_w13);
+        DeviceArray<uint8_t> d_w2(h_w2);
+
+        weights::Expert ex{};
+        ex.w13 = d_w13.get();
+        ex.w2 = d_w2.get();
+        ex.w13_format = fmt;
+        ex.w2_format = fmt;
+        ex.gate_up = weights::GateUpLayout::nongated;
+
+        models::repack_moe_s8tc_layer(ex, nullptr, nullptr, k_e, k_i, k_h, gpu.stream.get());
+        gpu.sync();
+        SEPPIA_TEST_EQ(ex.w13_layout, weights::ExpertLayout::s8tc_16x256);
+        SEPPIA_TEST_EQ(ex.w2_layout, weights::ExpertLayout::s8tc_16x256);
+    }
+    std::printf("  repack moe_s8tc_layer nongated exact-bounds PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -995,6 +1028,7 @@ int main() {
         test_synthetic_checkpoint_loaders(gpu, q8_ws.view(), rng);
         test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(gpu, q8_ws.view(), rng);
         test_modelopt_nvfp4_moe_loader_interleaved_parity(gpu, q8_ws.view(), rng);
+        test_repack_moe_s8tc_layer_nongated_exact_bounds(gpu, rng);
         gpu.sync();
 
         VramScope vram;
@@ -1003,6 +1037,7 @@ int main() {
         test_synthetic_checkpoint_loaders(gpu, q8_ws.view(), rng);
         test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(gpu, q8_ws.view(), rng);
         test_modelopt_nvfp4_moe_loader_interleaved_parity(gpu, q8_ws.view(), rng);
+        test_repack_moe_s8tc_layer_nongated_exact_bounds(gpu, rng);
         gpu.sync();
         vram.check_clean("quant_all_loaders");
     });

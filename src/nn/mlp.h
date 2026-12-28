@@ -43,15 +43,6 @@ struct Mlp {
     void add_to(Ctx& c, RmsNormRef norm, Tensor<Bf16> h) const;
 };
 
-inline SplitMlpPath pick_split_mlp_path(const Mlp& mlp, int rows, const gpu::Facts& facts,
-                                        const gpu::Paths& paths) noexcept {
-    return pick_mlp_path(mlp.fc1.w, mlp.up.w, mlp.act, mlp.fc1.has_bias() || mlp.up.has_bias(),
-                         mlp.act_clamp, mlp.hidden_features(), rows, facts, paths,
-                         mlp.fc1.allow_native_wide && (!mlp.is_split_gate() || mlp.up.allow_native_wide),
-                         mlp.fc1.prefer_a16_decode && (!mlp.is_split_gate() || mlp.up.prefer_a16_decode));
-}
-
 static_assert(std::is_trivially_copyable_v<Mlp>);
-static_assert(!std::is_polymorphic_v<Mlp>);
 
 }  // namespace seppia::nn

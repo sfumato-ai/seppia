@@ -382,7 +382,7 @@ void test_ple_io_modes_cache_clamp_and_prefetch_tsan() {
     }
     for (std::thread& th : threads) th.join();
     worker.cancel_pending();
-    worker.shutdown();
+    worker.close();
     SEPPIA_TEST_EQ(failures.load(), 0);
 }
 
@@ -392,25 +392,25 @@ void test_host_table_cache_ssot_pure_mem_and_planner_parity() {
 
     const HostMemInfo mem128{128 * k_gib, 100 * k_gib, 100 * k_gib, 0};
     SEPPIA_TEST_EQ(vram::host_table_ram_headroom_bytes(mem128), 4 * k_gib);
-    SEPPIA_TEST_EQ(weights::select_host_table_cache_bytes(32 * k_gib, std::nullopt, mem128),
+    SEPPIA_TEST_EQ(weights::plan_host_table_cache_bytes(32 * k_gib, std::nullopt, mem128),
                    24 * k_gib);
-    SEPPIA_TEST_EQ(weights::select_host_table_cache_bytes(10 * k_gib, std::nullopt, mem128),
+    SEPPIA_TEST_EQ(weights::plan_host_table_cache_bytes(10 * k_gib, std::nullopt, mem128),
                    10 * k_gib);
 
     const HostMemInfo mem_tight{16 * k_gib, 2 * k_gib + 200 * k_mib, 2 * k_gib + 200 * k_mib, 0};
-    SEPPIA_TEST_EQ(weights::select_host_table_cache_bytes(10 * k_gib, std::nullopt, mem_tight),
+    SEPPIA_TEST_EQ(weights::plan_host_table_cache_bytes(10 * k_gib, std::nullopt, mem_tight),
                    std::size_t{0});
 
     perf::state().reset();
-    const std::size_t clamped = weights::select_host_table_cache_bytes(
+    const std::size_t clamped = weights::plan_host_table_cache_bytes(
         10 * k_gib, 8 * k_gib, mem_tight, "test_ple_cache_clamp", "ple");
     SEPPIA_TEST_EQ(clamped, 200 * k_mib);
     SEPPIA_TEST_EQ(test::perf_note_count("test_ple_cache_clamp"), std::size_t{1});
 
-    SEPPIA_TEST_EQ(weights::select_host_table_cache_bytes(10 * k_gib, std::size_t{0}, mem128),
+    SEPPIA_TEST_EQ(weights::plan_host_table_cache_bytes(10 * k_gib, std::size_t{0}, mem128),
                    std::size_t{0});
-    SEPPIA_TEST_EQ(weights::select_host_table_cache_bytes(0, std::nullopt, mem128), std::size_t{0});
-    SEPPIA_TEST_EQ(weights::select_host_table_cache_bytes(10 * k_gib, std::nullopt, HostMemInfo{}),
+    SEPPIA_TEST_EQ(weights::plan_host_table_cache_bytes(0, std::nullopt, mem128), std::size_t{0});
+    SEPPIA_TEST_EQ(weights::plan_host_table_cache_bytes(10 * k_gib, std::nullopt, HostMemInfo{}),
                    std::size_t{0});
 
     gpu::DeviceSnapshot dev{};

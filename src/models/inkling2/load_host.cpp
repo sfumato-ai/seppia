@@ -3,7 +3,7 @@
 #include "core/check.h"
 #include "core/checked.h"
 #include "weights/nvfp4_reorder.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "models/inkling2/prompt.h"
 
 #include <algorithm>

@@ -17,7 +17,7 @@
 #include <vector>
 
 namespace seppia::weights::pack {
-class PackFile;
+class File;
 }  // namespace seppia::weights::pack
 
 namespace seppia::weights::checkpoint {
@@ -40,17 +40,17 @@ struct SidecarSearchDirs {
 
 SidecarSearchDirs sidecar_search_dirs(const std::filesystem::path& model_path);
 
-std::vector<std::filesystem::path> discover_sidecar_ggufs(
+std::vector<std::filesystem::path> probe_sidecar_ggufs(
     const std::filesystem::path& model_path,
     bool (*matcher)(std::string_view lower_filename) noexcept,
     bool search_parent = true);
 
 struct GgufMeta {
     std::filesystem::path path;
-    std::unique_ptr<pack::PackFile> pack;
+    std::unique_ptr<pack::File> pack;
     std::unique_ptr<gguf::File> gguf;
 
-    GgufMeta(std::filesystem::path path_in, std::unique_ptr<pack::PackFile> pack_in,
+    GgufMeta(std::filesystem::path path_in, std::unique_ptr<pack::File> pack_in,
              std::unique_ptr<gguf::File> gguf_in);
     ~GgufMeta() noexcept;
     GgufMeta(const GgufMeta&) = delete;
@@ -152,7 +152,7 @@ class Bundle {
     const safetensors::Bundle* safetensors() const noexcept {
         return safetensors_bundles_.empty() ? nullptr : safetensors_bundles_.front().get();
     }
-    const pack::PackFile* pack() const noexcept {
+    const pack::File* pack() const noexcept {
         return packs_.empty() ? nullptr : packs_.front().get();
     }
     bool verify_all_packs() const;
@@ -168,7 +168,7 @@ class Bundle {
 
     std::filesystem::path path_;
     weights::Container container_ = weights::Container::safetensors;
-    std::vector<std::unique_ptr<pack::PackFile>> packs_;
+    std::vector<std::unique_ptr<pack::File>> packs_;
     std::vector<std::unique_ptr<safetensors::Bundle>> safetensors_bundles_;
     std::vector<std::unique_ptr<gguf::File>> gguf_files_;
     std::vector<TensorInfo> tensors_;

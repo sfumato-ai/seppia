@@ -2,7 +2,7 @@
 
 #include "weights/io/gguf.h"
 #include "models/common/registry.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 
 #include <nlohmann/json.hpp>
 

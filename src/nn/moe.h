@@ -100,6 +100,5 @@ struct MoE {
 };
 
 static_assert(std::is_trivially_copyable_v<MoE>);
-static_assert(!std::is_polymorphic_v<MoE>);
 
 }  // namespace seppia::nn

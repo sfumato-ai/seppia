@@ -88,7 +88,6 @@ struct QuantAct {
     }
 };
 static_assert(std::is_trivially_copyable_v<QuantAct>);
-static_assert(!std::is_polymorphic_v<QuantAct>);
 
 #if defined(SEPPIA_HAS_SM120A) || !defined(SEPPIA_HAS_CUDA)
 inline constexpr bool k_dispatch_has_sm120a = true;
@@ -96,8 +95,24 @@ inline constexpr bool k_dispatch_has_sm120a = true;
 inline constexpr bool k_dispatch_has_sm120a = false;
 #endif
 
-constexpr kernels::moe::LaunchConfig moe_policy(const gpu::Facts& facts,
-                                                const gpu::Paths& paths = {}) noexcept {
+namespace detail {
+
+inline weights::Dense probe_dense_for_measure(const weights::Dense& w) noexcept {
+    alignas(16) static constexpr std::byte k_measure_ptr[16]{};
+    weights::Dense out = w;
+    if (out.data == nullptr) {
+        out.data = k_measure_ptr;
+        if (out.scales == nullptr && weights::format_spec(w.format).needs_scales) {
+            out.scales = k_measure_ptr;
+        }
+    }
+    return out;
+}
+
+}  // namespace detail
+
+constexpr kernels::moe::LaunchConfig moe_launch_config(const gpu::Facts& facts,
+                                                       const gpu::Paths& paths = {}) noexcept {
     return kernels::moe::LaunchConfig{
         .cc = facts.cc(),
         .sms = facts.sms,
@@ -135,6 +150,52 @@ constexpr bool supports_row_dequant_8bit_format(const weights::Dense& w) noexcep
     return (w.cols % spec.qk) == 0;
 }
 
+struct LinearDispatchArgs {
+    const weights::Dense& w;
+    int step = 0;
+    const gpu::Facts& facts;
+    const gpu::Paths& paths;
+    bool x_aligned16 = true;
+    const QuantAct* prefill_act = nullptr;
+    bool allow_block_scaled_lt = true;
+    bool allow_native_wide = true;
+    bool prefer_a16_decode = true;
+};
+
+struct HeadDispatchArgs {
+    const weights::Dense& w;
+    int rows = 0;
+    const gpu::Facts& facts;
+    const gpu::Paths& paths;
+    bool allow_mxfp8_lt = true;
+    bool x_aligned16 = true;
+};
+
+struct MoeDispatchArgs {
+    weights::QuantFormat format = weights::QuantFormat::bf16;
+    weights::GateUpLayout layout = weights::GateUpLayout::split;
+    bool is_gate_up = true;
+    int tokens = 0;
+    const kernels::moe::LaunchConfig& launch;
+    const weights::MoeShape& shape;
+    bool force_bf16 = false;
+    bool has_non_nvfp4_factor = false;
+};
+
+struct MlpDispatchArgs {
+    const weights::Dense& fc1_w;
+    const weights::Dense& up_w;
+    Activation act = Activation::swiglu;
+    bool has_bias = false;
+    float act_clamp = 0.0f;
+    int hidden = 0;
+    int rows = 0;
+    const gpu::Facts& facts;
+    const gpu::Paths& paths;
+    bool allow_native_wide = true;
+    bool prefer_a16_decode = true;
+};
+
 bool can_w8a8_linear(const weights::Dense& w) noexcept;
 bool can_prefill_fp8_dequant(const weights::Dense& w, int step, const gpu::Facts& facts,
                              bool prefer_a16_decode = true) noexcept;
@@ -146,40 +207,10 @@ bool supports_mx_mma_dispatch(const weights::Dense& w, int m, const gpu::Facts& 
 bool supports_mx_mma_pair_dispatch(const weights::Dense& w_gate, const weights::Dense& w_up, int m,
                                    const gpu::Facts& facts, const gpu::Paths& paths) noexcept;
 
-LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts& facts,
-                            const gpu::Paths& paths, bool x_aligned16 = true,
-                            const QuantAct* prefill_act = nullptr,
-                            bool allow_block_scaled_lt = true, bool allow_native_wide = true,
-                            bool prefer_a16_decode = true) noexcept;
-
-inline LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts& facts,
-                                   const gpu::Paths& paths, StepPhase phase,
-                                   bool x_aligned16 = true, const QuantAct* prefill_act = nullptr,
-                                   bool allow_block_scaled_lt = true,
-                                   bool allow_native_wide = true) noexcept {
-    return pick_linear_path(w, step, facts, paths, x_aligned16, prefill_act, allow_block_scaled_lt,
-                            allow_native_wide, phase != StepPhase::prefill);
-}
-
-HeadPath pick_head_path(const weights::Dense& w, int rows, const gpu::Facts& facts,
-                        const gpu::Paths& paths, bool allow_mxfp8_lt = true) noexcept;
-
-PrefillGemmKind pick_moe_path(weights::QuantFormat fmt, weights::GateUpLayout layout,
-                              bool is_gate_up, int tokens, const kernels::moe::LaunchConfig& policy,
-                              const weights::MoeShape& shape, bool force_bf16 = false) noexcept;
-
-inline PrefillGemmKind pick_moe_prefill_gemm(weights::QuantFormat fmt, weights::GateUpLayout layout,
-                                             bool is_gate_up, int tokens,
-                                             const kernels::moe::LaunchConfig& policy,
-                                             const weights::MoeShape& shape,
-                                             bool force_bf16 = false) noexcept {
-    return pick_moe_path(fmt, layout, is_gate_up, tokens, policy, shape, force_bf16);
-}
-
-SplitMlpPath pick_mlp_path(const weights::Dense& fc1_w, const weights::Dense& up_w, Activation act,
-                           bool has_bias, float act_clamp, int hidden, int rows,
-                           const gpu::Facts& facts, const gpu::Paths& paths,
-                           bool allow_native_wide = true, bool prefer_a16_decode = true) noexcept;
+LinearPath pick_linear_path(const LinearDispatchArgs& args) noexcept;
+HeadPath pick_head_path(const HeadDispatchArgs& args) noexcept;
+PrefillGemmKind pick_moe_path(const MoeDispatchArgs& args) noexcept;
+SplitMlpPath pick_mlp_path(const MlpDispatchArgs& args) noexcept;
 
 weights::ActMode preferred_quant_act_kind(const weights::Dense& w, int rows,
                                           const gpu::Facts& facts, const gpu::Paths& paths,

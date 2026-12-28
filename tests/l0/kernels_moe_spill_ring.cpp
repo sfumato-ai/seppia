@@ -174,7 +174,7 @@ void test_cpu_vs_gpu_mxfp4_parity_and_100pct_miss(const GpuContext& ctx) {
     const int top_k = 4;
     const int vram_slots = 4;
     const bool pdl = ctx.paths.pdl && ctx.facts.has_pdl;
-    const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const kmoe::LaunchConfig pol = nn::moe_launch_config(ctx.facts, ctx.paths);
 
     struct ModeSpec {
         weights::GateUpLayout layout;
@@ -374,7 +374,7 @@ void test_per_slot_abort_graph_and_warmer(const GpuContext& ctx, bool fast_mode)
     const int top_k = 4;
     const int rows = 2;
     const bool pdl = ctx.paths.pdl && ctx.facts.has_pdl;
-    const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const kmoe::LaunchConfig pol = nn::moe_launch_config(ctx.facts, ctx.paths);
 
     {
         MappedRingState ring(rows, top_k, hidden);

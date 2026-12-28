@@ -16,7 +16,7 @@
 #include "kernels/moe/nvfp4_decode.h"
 #include "kernels/norm/norm.h"
 #include "models/common/reclaim.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "nn/moe.h"
 #include "kernels/rope/rope.h"
 #include "models/common/spec/suffix.h"
@@ -141,14 +141,6 @@ bool dense_has_fast_decode(const weights::Dense& w, int tokens, const gpu::Facts
     return kernels::dense::supports_mx_mma(w, tokens, facts, paths) ||
            kernels::dense::supports_fp8_a16(w, tokens) ||
            kernels::dense::supports_gemv(w, tokens) || kernels::dense::can_prepare_q8_1(w, tokens);
-}
-
-bool dense_no_splitk_non_fp8(const weights::Dense& w, int tokens, int eff_sms) noexcept {
-    if (w.layout == weights::DenseLayout::s8tc_16x32) {
-        return (((w.rows + 15) / 16) * ((tokens + 7) / 8)) >=
-               ((tokens <= 8) ? (3 * eff_sms) : eff_sms);
-    }
-    return tokens <= 1 || ((w.rows + 15) / 16) >= eff_sms;
 }
 
 bool supports_fp8_a16_pair(const weights::Dense& a, const weights::Dense& b, int tokens) noexcept {
@@ -1843,7 +1835,7 @@ void Model::run_ple_layer(nn::Ctx& c, const LayerWeights& lw,
                 kernels_q4::ple_gather_dequant_indexed(
                     st, raw_dev, inv_dev, tokens * pp.n_heads, pp.head_dim,
                     weights_->ple_table.fp8_scale(), ple_emb.data, c.stream);
-            } else if (const auto dfmt = weights::storage_to_dense(st); dfmt.has_value()) {
+            } else if (const auto dfmt = weights::storage_to_quant_format(st); dfmt.has_value()) {
                 weights::Dense raw_d{raw_dev, nullptr, nullptr, nullptr,
                                      tokens * pp.n_heads, pp.head_dim, 0, *dfmt};
                 kernels::dense::dequant_rows(raw_d, ple_emb.data, c.stream);
@@ -1946,6 +1938,7 @@ nn::Tensor<__nv_bfloat16> Model::run_gdn_layer(
                                                             cfg_.profile.precision.paths);
     const bool ba_is_mx = kernels::dense::supports_mx_mma(lw.gdn.ba, tokens, cfg_.facts,
                                                           cfg_.profile.precision.paths);
+    const int eff_sms = cfg_.facts.sms > 0 ? cfg_.facts.sms : 128;
     const bool can_par_ba =
         !is_prefill && state_->aux_stream && merged_qkvz && merged_ba && !merged_qkvz_ba &&
         (kernels::dense::is_native_format(lw.gdn.qkv_z.format) || q8_x) &&
@@ -1954,8 +1947,8 @@ nn::Tensor<__nv_bfloat16> Model::run_gdn_layer(
         dense_has_fast_decode(lw.gdn.qkv_z, tokens, cfg_.facts, cfg_.profile.precision.paths) &&
         dense_has_fast_decode(lw.gdn.ba, tokens, cfg_.facts, cfg_.profile.precision.paths) &&
         (qkvz_is_fp8_a16 || qkvz_is_mx ||
-         dense_no_splitk_non_fp8(lw.gdn.qkv_z, tokens,
-                                 cfg_.facts.sms > 0 ? cfg_.facts.sms : 128));
+         dense_no_splitk_non_fp8(lw.gdn.qkv_z, tokens, eff_sms)) &&
+        (ba_is_fp8_a16 || ba_is_mx || dense_no_splitk_non_fp8(lw.gdn.ba, tokens, eff_sms));
     constexpr std::size_t k_early_fork_min_l2_bytes = std::size_t{32} << 20;
     const bool early_aux_fork = cfg_.facts.l2_bytes >= k_early_fork_min_l2_bytes;
     const bool par_ba = can_par_ba && !c.is_measuring();
@@ -2322,10 +2315,17 @@ nn::Tensor<__nv_bfloat16> Model::run_qsa_layer(
     const int qg_dim = d.q_heads * d.head_dim * 2;
     const int kv_dim = d.kv_heads * d.head_dim;
     const bool stash_k_idx = (deferred != nullptr && deferred->qsa_k_idx != nullptr);
+    const int qsa_eff_sms = cfg_.facts.sms > 0 ? cfg_.facts.sms : 128;
     const auto is_par_idx_w = [&](const weights::Dense& w) noexcept {
+        const bool w_no_splitk =
+            (w.format == weights::QuantFormat::fp8)
+                ? fp8_no_splitk(w, tokens, cfg_.facts)
+                : (kernels::dense::supports_mx_mma(w, tokens, cfg_.facts,
+                                                   cfg_.profile.precision.paths)
+                       ? mx_no_splitk(w, tokens, cfg_.facts, cfg_.profile.precision.paths)
+                       : dense_no_splitk_non_fp8(w, tokens, qsa_eff_sms));
         return is_par_dense_fmt(w.format) && (kernels::dense::is_native_format(w.format) || q8_x) &&
-               fp8_no_splitk(w, tokens, cfg_.facts) &&
-               mx_no_splitk(w, tokens, cfg_.facts, cfg_.profile.precision.paths) &&
+               w_no_splitk &&
                dense_has_fast_decode(w, tokens, cfg_.facts, cfg_.profile.precision.paths);
     };
     const bool qkv_no_splitk =
@@ -2334,8 +2334,7 @@ nn::Tensor<__nv_bfloat16> Model::run_qsa_layer(
             : (kernels::dense::supports_mx_mma(lw.qsa.qkv, tokens, cfg_.facts,
                                                cfg_.profile.precision.paths)
                    ? mx_no_splitk(lw.qsa.qkv, tokens, cfg_.facts, cfg_.profile.precision.paths)
-                   : dense_no_splitk_non_fp8(lw.qsa.qkv, tokens,
-                                             cfg_.facts.sms > 0 ? cfg_.facts.sms : 128));
+                   : dense_no_splitk_non_fp8(lw.qsa.qkv, tokens, qsa_eff_sms));
     const bool solo_seal_wide = deferred && deferred->solo_stash;
     const bool fork_idx =
         !is_prefill && !solo_seal_wide &&
@@ -2769,7 +2768,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         }
         constexpr std::size_t k_early_fork_min_l2_bytes = std::size_t{32} << 20;
         const bool early_aux_fork = cfg_.facts.l2_bytes >= k_early_fork_min_l2_bytes;
-        const auto mpol = nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
+        const auto mpol = nn::moe_launch_config(cfg_.facts, cfg_.profile.precision.paths);
         const bool use_pdl = mpol.pdl;
         const bool split_moe_fill =
             !use_spill_moe && !use_exl3_v2 && !use_sh9 && !chunk_s8tc_cache &&

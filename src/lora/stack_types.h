@@ -18,6 +18,19 @@
 
 namespace seppia::lora::detail {
 
+struct AdapterConfig {
+    std::optional<double> lora_alpha;
+    bool use_rslora = false;
+    std::unordered_map<std::string, double> alpha_pattern;
+};
+
+std::optional<double> metadata_alpha(const weights::safetensors::File& map,
+                                     const std::filesystem::path& path);
+double read_alpha_checked(const weights::safetensors::File& map, const std::filesystem::path& path,
+                          std::string_view name);
+AdapterConfig read_adapter_config(const std::filesystem::path& weights_path);
+std::optional<double> config_alpha_for(const AdapterConfig& cfg, std::string_view stem) noexcept;
+
 struct SourceFile {
     std::unique_ptr<weights::safetensors::File> st;
     std::unique_ptr<weights::gguf::File> gf;

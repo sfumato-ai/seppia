@@ -6,7 +6,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/head/topk_lm_head.h"
 #include "kernels/norm/norm.h"
-#include "nn/nn_internal.h"
+#include "nn/internal.h"
 
 #include <algorithm>
 #include <optional>
@@ -61,7 +61,13 @@ void LmHead::forward(Ctx& c, Tensor<const Bf16> x, Tensor<float> logits) const {
 
     const gpu::Facts& f = detail::resolve_facts(facts);
     const gpu::Paths& p = detail::resolve_paths(paths);
-    HeadPath path = pick_head_path(w, x.rows, f, p, kernels::blas::supports_mxfp8_gemm());
+    const bool x_aligned16 = (reinterpret_cast<std::uintptr_t>(x.data) & 15u) == 0u;
+    HeadPath path = pick_head_path({.w = w,
+                                    .rows = x.rows,
+                                    .facts = f,
+                                    .paths = p,
+                                    .allow_mxfp8_lt = kernels::blas::supports_mxfp8_gemm(),
+                                    .x_aligned16 = x_aligned16});
     const auto finalize_logits = [&] {
         if (!c.is_measuring() && (output_multiplier != 1.0f || softcap > 0.0f)) {
             kernels::head::apply_logit_softcap(logits.data, logits.numel(), output_multiplier,
@@ -80,7 +86,12 @@ void LmHead::forward(Ctx& c, Tensor<const Bf16> x, Tensor<float> logits) const {
                 auto y_bf16 = c.alloc<Bf16>(m_pad, vocab_size());
                 auto blas_ws = c.alloc_ws(blas_workspace_bytes);
                 if (c.is_measuring()) {
-                    path = pick_head_path(w, x.rows, f, p, false);
+                    path = pick_head_path({.w = w,
+                                       .rows = x.rows,
+                                       .facts = f,
+                                       .paths = p,
+                                       .allow_mxfp8_lt = false,
+                                       .x_aligned16 = x_aligned16});
                     continue;
                 }
                 kernels::dense::quantize_mxfp8_rows(x.data, x.rows, m_pad, in_features(),
@@ -97,7 +108,12 @@ void LmHead::forward(Ctx& c, Tensor<const Bf16> x, Tensor<float> logits) const {
                 }
                 perf::state().note("mxfp8_gemm_fallback",
                                    "nn::LmHead mxfp8_gemm unsupported; using bf16");
-                path = pick_head_path(w, x.rows, f, p, false);
+                path = pick_head_path({.w = w,
+                                       .rows = x.rows,
+                                       .facts = f,
+                                       .paths = p,
+                                       .allow_mxfp8_lt = false,
+                                       .x_aligned16 = x_aligned16});
                 continue;
             }
             case HeadPath::exl3_gemv: {

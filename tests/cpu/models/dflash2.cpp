@@ -8,7 +8,7 @@
 #include "models/common/footprint.h"
 #include "models/common/spec/auto_budget.h"
 #include "models/common/spec/round.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #ifdef SEPPIA_HAS_CUDA
 #include "kernels/dense/dense.h"
 #include "models/common/dflash2.h"
@@ -1160,23 +1160,23 @@ void test_weight_layout_modelopt_nvfp4() {
     weights::safetensors::write_file(tmp.child("model.safetensors"), tensors);
 
     const weights::checkpoint::Bundle bundle(tmp.path());
-    const auto fc = weights::detect_modelopt_nvfp4(bundle, "fc");
+    const auto fc = weights::probe_modelopt_nvfp4(bundle, "fc");
     SEPPIA_TEST_CHECK(fc.has_value());
     SEPPIA_TEST_EQ(fc->weight, std::string("fc.weight"));
     SEPPIA_TEST_EQ(fc->weight_scale, std::string("fc.weight_scale"));
-    SEPPIA_TEST_EQ(fc->weight_scale_2, std::string("fc.weight_scale_2"));
+    SEPPIA_TEST_EQ(fc->weight_global_scale, std::string("fc.weight_scale_2"));
     SEPPIA_TEST_EQ(fc->input_scale, std::string("fc.input_scale"));
-    SEPPIA_TEST_NEAR(weights::read_scalar_f32(bundle, fc->weight_scale_2), 0.00025, 1e-7);
+    SEPPIA_TEST_NEAR(weights::read_scalar_f32(bundle, fc->weight_global_scale), 0.00025, 1e-7);
     SEPPIA_TEST_NEAR(weights::read_scalar_f32(bundle, fc->input_scale), 0.00025, 1e-7);
 
-    const auto q = weights::detect_modelopt_nvfp4(bundle, "layers.0.self_attn.q_proj.");
+    const auto q = weights::probe_modelopt_nvfp4(bundle, "layers.0.self_attn.q_proj.");
     SEPPIA_TEST_CHECK(q.has_value());
     SEPPIA_TEST_CHECK(q->input_scale.empty());
-    SEPPIA_TEST_NEAR(weights::read_scalar_f32(bundle, q->weight_scale_2), 0.5, 1e-3);
+    SEPPIA_TEST_NEAR(weights::read_scalar_f32(bundle, q->weight_global_scale), 0.5, 1e-3);
 
-    SEPPIA_TEST_CHECK(!weights::detect_modelopt_nvfp4(bundle, "").has_value());
-    SEPPIA_TEST_CHECK(!weights::detect_modelopt_nvfp4(bundle, "bad").has_value());
-    SEPPIA_TEST_CHECK(!weights::detect_modelopt_nvfp4(bundle, "missing").has_value());
+    SEPPIA_TEST_CHECK(!weights::probe_modelopt_nvfp4(bundle, "").has_value());
+    SEPPIA_TEST_CHECK(!weights::probe_modelopt_nvfp4(bundle, "bad").has_value());
+    SEPPIA_TEST_CHECK(!weights::probe_modelopt_nvfp4(bundle, "missing").has_value());
     SEPPIA_TEST_THROWS(weights::read_scalar_f32(bundle, "nan_scalar"), std::runtime_error);
     SEPPIA_TEST_THROWS(weights::read_scalar_f32(bundle, "vec2_scalar"), std::runtime_error);
     SEPPIA_TEST_THROWS(weights::read_scalar_f32(bundle, "fc.weight"), std::runtime_error);

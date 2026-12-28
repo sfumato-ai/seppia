@@ -21,10 +21,9 @@
 #include "seppia/model_config.h"
 #include "seppia/vram.h"
 #include "seppia/weights_policy.h"
-#include "weights/detect_hf_prefix.h"
+#include "weights/layout.h"
 #include "weights/exl3.h"
 #include "weights/io/checkpoint.h"
-#include "weights/weight_layout.h"
 
 #include <algorithm>
 #include <charconv>
@@ -42,7 +41,7 @@
 
 namespace seppia::models {
 
-using weights::detect_hf_prefix;
+using weights::probe_hf_prefix;
 
 constexpr std::size_t sampler_per_slot_state_bytes(int vocab_size) noexcept {
     if (vocab_size <= 0) return 0;
@@ -369,7 +368,7 @@ struct DenseTensor {
         weight.rows = static_cast<int>(shape[reversed ? 1 : 0]);
         weight.cols = static_cast<int>(shape[reversed ? 0 : 1]);
         weights::check_tensor(src, {weight.rows, weight.cols});
-        weight.format = weights::storage_to_dense(src.storage).value_or(weights::QuantFormat::bf16);
+        weight.format = weights::storage_to_quant_format(src.storage).value_or(weights::QuantFormat::bf16);
     }
 
     bool adapted(std::string_view key) const {
@@ -555,7 +554,7 @@ inline std::optional<weights::DensePlanes> scaled_projection_layout(
     const bool fp8 = policy.native_fp8;
     if (name.ends_with(".weight_scale") || name.ends_with(".weight_scale_inv")) {
         const auto stem = strip_tensor_weight_suffix(name);
-        if (name.ends_with(".weight_scale") && weights::detect_nvfp4_dense(bundle, stem)) {
+        if (name.ends_with(".weight_scale") && weights::probe_nvfp4_dense(bundle, stem)) {
             return weights::DensePlanes{};
         }
         const auto* payload = fp8 ? bundle.find(std::string(stem) + ".weight") : nullptr;
@@ -567,7 +566,7 @@ inline std::optional<weights::DensePlanes> scaled_projection_layout(
     auto& w = tensor.weight;
     const bool dense = tensor.role == DenseRole::dense;
     if (src.storage == S::u8) {
-        const auto names = weights::detect_nvfp4_dense(bundle, strip_tensor_weight_suffix(name));
+        const auto names = weights::probe_nvfp4_dense(bundle, strip_tensor_weight_suffix(name));
         if (!names || names->weight != name) {
             SEPPIA_CHECK(!name.ends_with(".weight_packed") && !bundle.contains(src.name + "_scale") &&
                              !bundle.contains(src.name + "_scale_2"),
@@ -586,12 +585,12 @@ inline std::optional<weights::DensePlanes> scaled_projection_layout(
         return layout.planes;
     }
     if (src.storage != S::fp8_e4m3) return std::nullopt;
-    const auto source = weights::detect_fp8_dense(bundle, src, w.rows, w.cols);
+    const auto source = weights::probe_fp8_dense(bundle, src, w.rows, w.cols);
     if (!source) return std::nullopt;
     SEPPIA_CHECK(fp8, "unsupported native FP8 dense weight " + src.name);
     if (dense && source->stackable(w.rows, w.cols)) {
         auto accepts = [&](const DenseTensor& member) {
-            const auto part = weights::detect_fp8_dense(bundle, member.src, member.weight.rows,
+            const auto part = weights::probe_fp8_dense(bundle, member.src, member.weight.rows,
                                                       member.weight.cols);
             return part && part->format == source->format &&
                    part->stackable(member.weight.rows, member.weight.cols);
@@ -897,7 +896,7 @@ inline std::optional<weights::QuantFormat> infer_moe_expert_format(
     const weights::checkpoint::TensorInfo& ti, const weights::checkpoint::Bundle& bundle) {
     const std::string_view name = ti.name;
     if (ti.storage == weights::Storage::nvfp4_ggml) return weights::QuantFormat::nvfp4;
-    if (name.starts_with("blk.")) return weights::storage_to_expert(ti.storage);
+    if (name.starts_with("blk.")) return weights::storage_to_quant_format(ti.storage);
     if (ti.storage == weights::Storage::fp8_e4m3) {
         return bundle.contains(std::string(name) + "_scale_inv")
                    ? std::optional<weights::QuantFormat>{weights::QuantFormat::fp8_block}
@@ -918,7 +917,7 @@ inline std::optional<weights::QuantFormat> infer_moe_expert_format(
         }
         return std::nullopt;
     }
-    return weights::storage_to_expert(ti.storage);
+    return weights::storage_to_quant_format(ti.storage);
 }
 
 struct WordTableConfig {
@@ -1051,7 +1050,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
                     selected = weights::exl3_dense_layout(bundle, stem, cfg.vocab_size, cfg.hidden);
                 } else if (selected.format != weights::QuantFormat::nvfp4 &&
                            ti.storage == weights::Storage::u8 && !tensor.folded_linear() &&
-                           weights::detect_nvfp4_dense(bundle, stem)) {
+                           weights::probe_nvfp4_dense(bundle, stem)) {
                     selected.format = weights::QuantFormat::nvfp4;
                     selected.cols = weights::add_matrix_rows(selected.cols, selected.cols);
                 }

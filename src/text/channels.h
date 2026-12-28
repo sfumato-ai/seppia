@@ -153,7 +153,6 @@ struct ChannelSink {
     bool is_in_xml_param_value() const noexcept;
 };
 
-static_assert(!std::is_polymorphic_v<ChannelSink>);
 
 class Channels {
   public:

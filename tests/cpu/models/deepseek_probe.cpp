@@ -1,4 +1,4 @@
-#include "weights/repack_mxfp4.h"
+#include "weights/repack.h"
 #include "weights/tile_layout.h"
 #include "core/os.h"
 #include "weights/io/safetensors.h"
@@ -7,7 +7,7 @@
 #include "kernels/dense/dense.h"
 #include "models/common/expert_tier_host.h"
 #include "models/common/registry.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/expert_layout.h"
 #include "models/deepseek/names.h"
@@ -527,16 +527,16 @@ void test_v41_schedule_gguf_aliases_quant_and_suffix_bounds() {
     SEPPIA_TEST_EQ(l0_nv.wq_a.factor, "model.layers.0.self_attn.wq_a.weight_scale_2");
     SEPPIA_TEST_EQ(l0_nv.wq_a.input_scale, "model.layers.0.self_attn.wq_a.input_scale");
 
-    SEPPIA_TEST_EQ(weights::storage_to_dense(weights::Storage::iq1_s), weights::QuantFormat::iq1_s);
-    SEPPIA_TEST_EQ(weights::storage_to_dense(weights::Storage::iq2_xxs), weights::QuantFormat::iq2_xxs);
-    SEPPIA_TEST_EQ(weights::storage_to_dense(weights::Storage::q6_k), weights::QuantFormat::q6_k);
-    SEPPIA_TEST_EQ(weights::storage_to_expert(weights::Storage::iq1_s), weights::QuantFormat::iq1_s);
-    SEPPIA_TEST_EQ(weights::storage_to_expert(weights::Storage::iq2_xxs),
+    SEPPIA_TEST_EQ(weights::storage_to_quant_format(weights::Storage::iq1_s), weights::QuantFormat::iq1_s);
+    SEPPIA_TEST_EQ(weights::storage_to_quant_format(weights::Storage::iq2_xxs), weights::QuantFormat::iq2_xxs);
+    SEPPIA_TEST_EQ(weights::storage_to_quant_format(weights::Storage::q6_k), weights::QuantFormat::q6_k);
+    SEPPIA_TEST_EQ(weights::storage_to_quant_format(weights::Storage::iq1_s), weights::QuantFormat::iq1_s);
+    SEPPIA_TEST_EQ(weights::storage_to_quant_format(weights::Storage::iq2_xxs),
                    weights::QuantFormat::iq2_xxs);
-    SEPPIA_TEST_EQ(weights::storage_to_expert(weights::Storage::iq2_xs), weights::QuantFormat::iq2_xs);
-    SEPPIA_TEST_EQ(weights::storage_to_expert(weights::Storage::iq3_s), weights::QuantFormat::iq3_s);
-    SEPPIA_TEST_EQ(weights::storage_to_expert(weights::Storage::mxfp4), weights::QuantFormat::mxfp4);
-    SEPPIA_TEST_EQ(weights::storage_to_expert(weights::Storage::q4_k), weights::QuantFormat::q4_k);
+    SEPPIA_TEST_EQ(weights::storage_to_quant_format(weights::Storage::iq2_xs), weights::QuantFormat::iq2_xs);
+    SEPPIA_TEST_EQ(weights::storage_to_quant_format(weights::Storage::iq3_s), weights::QuantFormat::iq3_s);
+    SEPPIA_TEST_EQ(weights::storage_to_quant_format(weights::Storage::mxfp4), weights::QuantFormat::mxfp4);
+    SEPPIA_TEST_EQ(weights::storage_to_quant_format(weights::Storage::q4_k), weights::QuantFormat::q4_k);
 
     const auto b20 = compute_decoder_suffix_bounds(4096, 20, 40, 20, 128, 1);
     SEPPIA_TEST_EQ(b20.full_start, 0);
@@ -750,7 +750,7 @@ void test_working_set_conservation_and_chunk_cap() {
     const WorkingSetEstimate ws_1m = estimate_working_set_bytes(
         det.config, sched, k_max_prefill_chunk_tokens, 1048576, true, 0);
     SEPPIA_TEST_EQ(fp_1m.prefill.minimum_bytes, ws_1m.total_vram_bytes);
-    SEPPIA_TEST_CHECK(ws_1m.q8_workspace_bytes == kernels::dense::q8_workspace_bytes());
+    SEPPIA_TEST_CHECK(ws_1m.q8_workspace_bytes == 2u * kernels::dense::q8_workspace_bytes());
     SEPPIA_TEST_CHECK(ws_1m.engram_stage_bytes > 0);
     SEPPIA_TEST_CHECK(ws_1m.prefill_io_bytes > 0);
     SEPPIA_TEST_CHECK(fp_1m.aux_pinned_ram_bytes >= (std::size_t{64} << 20) + ws_1m.engram_stage_bytes);

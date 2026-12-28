@@ -206,7 +206,7 @@ class PlePrefetchWorker {
     void cancel_pending() { worker_.cancel_pending(); }
     void drain() { worker_.drain(); }
     void cancel_noexcept() noexcept { worker_.cancel_noexcept(); }
-    void shutdown() noexcept { worker_.shutdown(); }
+    void close() noexcept { worker_.close(); }
 
   private:
     weights::HostTablePrefetchWorker worker_;

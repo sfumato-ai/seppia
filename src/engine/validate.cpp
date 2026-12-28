@@ -2,7 +2,7 @@
 
 #include "cuda/check.h"
 #include "cuda/stream.h"
-#include "weights/edit_upload.h"
+#include "weights/edit.h"
 #include "engine/live.h"
 #include "engine/options.h"
 #include "models/common/model.h"

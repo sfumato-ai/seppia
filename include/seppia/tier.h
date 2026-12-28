@@ -66,7 +66,6 @@ struct TenantKey {
     constexpr bool operator==(const TenantKey&) const noexcept = default;
 };
 static_assert(std::is_trivially_copyable_v<TenantKey>);
-static_assert(!std::is_polymorphic_v<TenantKey>);
 
 constexpr uint64_t effective_tenant_ns(CacheIsolation mode, uint64_t tenant_ns) noexcept {
     return mode == CacheIsolation::off ? 0ULL : tenant_ns;
@@ -97,7 +96,6 @@ struct ImageDigest {
     constexpr bool operator==(const ImageDigest&) const noexcept = default;
 };
 static_assert(std::is_trivially_copyable_v<ImageDigest>);
-static_assert(!std::is_polymorphic_v<ImageDigest>);
 
 enum class TierMask : uint8_t {
     none = 0,

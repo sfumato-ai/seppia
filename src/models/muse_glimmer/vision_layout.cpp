@@ -1,6 +1,6 @@
 #include "models/muse_glimmer/vision_layout.h"
 
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 
 namespace seppia::models::muse_glimmer {
 namespace {
@@ -29,7 +29,7 @@ ResolvedLinear inspect_linear(const weights::checkpoint::Bundle& b,
     const auto* w_ti = vision_host::find_first(b, weight_candidates);
     for (const auto name : weight_candidates) {
         if (w_ti && w_ti->name != name) continue;
-        if (const auto nv = weights::detect_nvfp4_dense(b, strip_weight_tail(name))) {
+        if (const auto nv = weights::probe_nvfp4_dense(b, strip_weight_tail(name))) {
             r.weight_name = nv->weight;
             r.scale_name = nv->weight_scale;
             r.scale2_name = nv->weight_global_scale;
@@ -66,7 +66,7 @@ ResolvedLinear inspect_linear(const weights::checkpoint::Bundle& b,
     }
 
     if (!weights::is_float_storage(w_ti->storage)) {
-        const auto fmt_opt = weights::storage_to_dense(w_ti->storage);
+        const auto fmt_opt = weights::storage_to_quant_format(w_ti->storage);
         SEPPIA_CHECK(fmt_opt.has_value(),
                      "muse_glimmer::vision: unsupported quantized tensor " + w_ti->name);
         r.format = *fmt_opt;

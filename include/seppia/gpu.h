@@ -145,7 +145,7 @@ bool is_supported(weights::QuantFormat fmt, weights::Role role, const Facts& fac
 bool is_supported(const Paths& paths, const Facts& facts) noexcept;
 
 Profile pick(const Facts& facts, Preset preset, const Overrides& overrides = {},
-             const ModelConfig& model = ModelConfig::inkling2_mini());
+             const ModelConfig& model = {});
 std::string format_cuda_version(int version);
 inline std::string format_bandwidth(std::size_t mem_bw_gbps) {
     if (mem_bw_gbps == 0) return {};

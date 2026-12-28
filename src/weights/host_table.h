@@ -54,7 +54,6 @@ struct UvaSlicePlan {
     }
 };
 static_assert(std::is_trivially_copyable_v<UvaSlicePlan>);
-static_assert(!std::is_polymorphic_v<UvaSlicePlan>);
 
 struct HostTableUvaView {
     const void* slice_ptrs[k_max_uva_slices]{};
@@ -68,26 +67,24 @@ struct HostTableUvaView {
     }
 };
 static_assert(std::is_trivially_copyable_v<HostTableUvaView>);
-static_assert(!std::is_polymorphic_v<HostTableUvaView>);
 
 UvaSlicePlan plan_uva_slices(std::size_t total_rows, std::size_t row_bytes,
                              std::size_t max_slice_bytes = k_default_uva_slice_bytes) noexcept;
 std::size_t dedup_row_ids_u64(std::span<const uint64_t> row_ids, std::span<uint64_t> unique_out,
                               std::span<uint16_t> inverse_out) noexcept;
 
-std::size_t host_table_ram_headroom_bytes(const os::HostMemInfo& mem) noexcept;
-HostTableIoMode select_host_table_io_mode(
+HostTableIoMode pick_host_table_io_mode(
     std::size_t table_bytes, std::optional<std::size_t> avail_ram_bytes = std::nullopt) noexcept;
-std::size_t select_host_table_cache_bytes(std::size_t table_bytes,
-                                          std::optional<std::size_t> requested,
-                                          const os::HostMemInfo& mem,
-                                          const char* clamp_note_key = "host_table_cache_clamped",
-                                          const char* label = "host_table");
-std::size_t select_host_table_cache_bytes(std::size_t table_bytes,
-                                          std::optional<std::size_t> requested,
-                                          const char* clamp_note_key = "host_table_cache_clamped",
-                                          const char* label = "host_table",
-                                          std::optional<std::size_t> avail_ram_bytes = std::nullopt);
+std::size_t plan_host_table_cache_bytes(std::size_t table_bytes,
+                                        std::optional<std::size_t> requested,
+                                        const os::HostMemInfo& mem,
+                                        const char* clamp_note_key = "host_table_cache_clamped",
+                                        const char* label = "host_table");
+std::size_t plan_host_table_cache_bytes(std::size_t table_bytes,
+                                        std::optional<std::size_t> requested,
+                                        const char* clamp_note_key = "host_table_cache_clamped",
+                                        const char* label = "host_table",
+                                        std::optional<std::size_t> avail_ram_bytes = std::nullopt);
 
 class HostTable {
   public:
@@ -182,7 +179,7 @@ struct HostTablePrefetchJob {
 class HostTablePrefetchWorker {
   public:
     HostTablePrefetchWorker() = default;
-    ~HostTablePrefetchWorker() noexcept { shutdown(); }
+    ~HostTablePrefetchWorker() noexcept { close(); }
     HostTablePrefetchWorker(const HostTablePrefetchWorker&) = delete;
     HostTablePrefetchWorker& operator=(const HostTablePrefetchWorker&) = delete;
 
@@ -191,7 +188,7 @@ class HostTablePrefetchWorker {
     void cancel_pending();
     void drain();
     void cancel_noexcept() noexcept;
-    void shutdown() noexcept;
+    void close() noexcept;
 
   private:
     struct QueueItem {

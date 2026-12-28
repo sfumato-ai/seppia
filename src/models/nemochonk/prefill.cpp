@@ -12,7 +12,7 @@
 #include "core/math.h"
 #include "kernels/dense/dense.h"
 #include "models/common/reclaim.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "models/nemochonk/kernels.h"
 
 #include <cuda_bf16.h>

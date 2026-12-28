@@ -1098,6 +1098,7 @@ void test_bf16_gemm_odd_m_shapes(Rng& rng, const GpuContext& gpu) {
         const auto x = rand_bf16(rng, std::size_t(m) * k_k, 0.15);
         DeviceArray<__nv_bfloat16> d_x(x);
         DeviceArray<__nv_bfloat16> d_y(std::size_t(m) * k_n);
+        d_y.zero(gpu.stream.get());
         const auto ref = cpu_gemm_ref(x, w, m, k_n, k_k);
 
         for (const bool with_workspace : {true, false}) {
@@ -1120,6 +1121,9 @@ void test_bf16_gemm_odd_m_shapes(Rng& rng, const GpuContext& gpu) {
             DeviceArray<__nv_bfloat16> dx(std::size_t(m) * k);
             DeviceArray<__nv_bfloat16> dw(std::size_t(n) * k);
             DeviceArray<__nv_bfloat16> dy(std::size_t(m) * n);
+            dx.zero(gpu.stream.get());
+            dw.zero(gpu.stream.get());
+            dy.zero(gpu.stream.get());
             perf::state().reset();
             kernels::blas::bf16_gemm(dx.get(), k, dw.get(), k, dy.get(), n, false, m, n, k,
                                      workspace.data(), workspace.bytes(), gpu.stream.get(),
@@ -1132,6 +1136,9 @@ void test_bf16_gemm_odd_m_shapes(Rng& rng, const GpuContext& gpu) {
             DeviceArray<__nv_bfloat16> dx(std::size_t(m) * k);
             DeviceArray<__nv_bfloat16> dw(std::size_t(n) * k);
             DeviceArray<__nv_bfloat16> dy(std::size_t(m) * n);
+            dx.zero(gpu.stream.get());
+            dw.zero(gpu.stream.get());
+            dy.zero(gpu.stream.get());
             perf::state().reset();
             kernels::blas::bf16_gemm(dx.get(), k, dw.get(), k, dy.get(), n, false, m, n, k,
                                      workspace.data(), workspace.bytes(), gpu.stream.get(),
@@ -1227,8 +1234,15 @@ void test_linear_and_mlp_mx_paths(Rng& rng, const GpuContext& gpu, weights::Q8Wo
     };
 
     for (int m : {1, 4, 8, 32}) {
-        const nn::LinearPath path =
-            nn::pick_linear_path(lin_mx.w, m, gpu.facts, mx_paths, true, nullptr, true);
+        const nn::LinearPath path = nn::pick_linear_path({
+            .w = lin_mx.w,
+            .step = m,
+            .facts = gpu.facts,
+            .paths = mx_paths,
+            .x_aligned16 = true,
+            .prefill_act = nullptr,
+            .allow_block_scaled_lt = true,
+        });
         const bool quant_act =
             (path == nn::LinearPath::mxfp8_lt || path == nn::LinearPath::block_gemm_120a);
         const auto x = rand_bf16(rng, std::size_t(m) * k_in, 0.35);
@@ -1355,8 +1369,13 @@ void test_lm_head_wide_no_dequant_fallback(Rng& rng, const GpuContext& gpu, weig
                               std::string::npos);
             const auto got = d_logits.download();
             const auto ref = cpu_gemm_ref(x, w_bf, m, k_vocab, k_hidden);
-            const nn::HeadPath hp = nn::pick_head_path(w_desc, m, gpu.facts, gpu.paths,
-                                                       kernels::blas::supports_mxfp8_gemm());
+            const nn::HeadPath hp = nn::pick_head_path({
+                .w = w_desc,
+                .rows = m,
+                .facts = gpu.facts,
+                .paths = gpu.paths,
+                .allow_mxfp8_lt = kernels::blas::supports_mxfp8_gemm(),
+            });
             const bool quant_act =
                 (w_desc.format == weights::QuantFormat::fp8 && hp == nn::HeadPath::block_gemm_120a);
             SEPPIA_TEST_CHECK(rel_l2(got, ref) < (quant_act ? 5e-2 : 3e-2));
@@ -1615,9 +1634,17 @@ void test_linear_mid_m_no_bf16_dequant_dead_zone(Rng& rng, GpuContext& gpu, weig
 
     for (const int m : {16, 32, 48}) {
         const auto expected = (m <= 32) ? nn::LinearPath::native_wide : nn::LinearPath::w8a8;
-        SEPPIA_TEST_EQ(nn::pick_linear_path(w_i8, m, gpu.facts, gpu.paths, true, nullptr, false),
+        SEPPIA_TEST_EQ(nn::pick_linear_path({.w = w_i8,
+                                             .step = m,
+                                             .facts = gpu.facts,
+                                             .paths = gpu.paths,
+                                             .allow_block_scaled_lt = false}),
                        expected);
-        SEPPIA_TEST_EQ(nn::pick_linear_path(w_i8, m, sm86_facts, gpu.paths, true, nullptr, false),
+        SEPPIA_TEST_EQ(nn::pick_linear_path({.w = w_i8,
+                                             .step = m,
+                                             .facts = sm86_facts,
+                                             .paths = gpu.paths,
+                                             .allow_block_scaled_lt = false}),
                        expected);
 
         const auto x = rand_bf16(rng, std::size_t(m) * k_k, 0.25);
@@ -1650,31 +1677,279 @@ void test_linear_mid_m_no_bf16_dequant_dead_zone(Rng& rng, GpuContext& gpu, weig
     w_exl3_probe.exl3_codebook = static_cast<uint8_t>(weights::Exl3Codebook::mcg);
     w_exl3_probe.exl3_flags = weights::k_exl3_flag_strips;
     for (const int m : {16, 32, 48}) {
-        SEPPIA_TEST_EQ(
-            nn::pick_linear_path(w_exl3_probe, m, gpu.facts, gpu.paths, true, nullptr, false),
-            nn::LinearPath::gemv);
-        SEPPIA_TEST_EQ(
-            nn::pick_linear_path(w_exl3_probe, m, sm86_facts, gpu.paths, true, nullptr, false),
-            nn::LinearPath::gemv);
+        SEPPIA_TEST_EQ(nn::pick_linear_path({.w = w_exl3_probe,
+                                             .step = m,
+                                             .facts = gpu.facts,
+                                             .paths = gpu.paths,
+                                             .allow_block_scaled_lt = false}),
+                       nn::LinearPath::gemv);
+        SEPPIA_TEST_EQ(nn::pick_linear_path({.w = w_exl3_probe,
+                                             .step = m,
+                                             .facts = sm86_facts,
+                                             .paths = gpu.paths,
+                                             .allow_block_scaled_lt = false}),
+                       nn::LinearPath::gemv);
     }
-    SEPPIA_TEST_CHECK(
-        nn::pick_linear_path(w_exl3_probe, 64, gpu.facts, gpu.paths, true, nullptr, false) !=
-        nn::LinearPath::bf16_dequant);
-    SEPPIA_TEST_CHECK(
-        nn::pick_linear_path(w_exl3_probe, 64, sm86_facts, gpu.paths, true, nullptr, false) !=
-        nn::LinearPath::bf16_dequant);
+    SEPPIA_TEST_CHECK(nn::pick_linear_path({.w = w_exl3_probe,
+                                            .step = 64,
+                                            .facts = gpu.facts,
+                                            .paths = gpu.paths,
+                                            .allow_block_scaled_lt = false}) !=
+                      nn::LinearPath::bf16_dequant);
+    SEPPIA_TEST_CHECK(nn::pick_linear_path({.w = w_exl3_probe,
+                                            .step = 64,
+                                            .facts = sm86_facts,
+                                            .paths = gpu.paths,
+                                            .allow_block_scaled_lt = false}) !=
+                      nn::LinearPath::bf16_dequant);
 
     weights::Dense w_q4k_probe{};
     w_q4k_probe.rows = 1024;
     w_q4k_probe.cols = 1024;
     w_q4k_probe.format = weights::QuantFormat::q4_k;
     for (const int m : {16, 32, 48}) {
+        SEPPIA_TEST_CHECK(nn::pick_linear_path({.w = w_q4k_probe,
+                                                .step = m,
+                                                .facts = gpu.facts,
+                                                .paths = gpu.paths,
+                                                .allow_block_scaled_lt = false}) !=
+                          nn::LinearPath::gemv);
+        SEPPIA_TEST_CHECK(nn::pick_linear_path({.w = w_q4k_probe,
+                                                .step = m,
+                                                .facts = sm86_facts,
+                                                .paths = gpu.paths,
+                                                .allow_block_scaled_lt = false}) !=
+                          nn::LinearPath::gemv);
+    }
+}
+
+void test_concurrent_side_stream_q8_workspace_isolation(Rng& rng, const GpuContext& gpu,
+                                                        weights::Q8WorkspaceView main_q8_ws) {
+    constexpr int k_hidden = 7168;
+    constexpr int k_shared_inter = 1536;
+    constexpr int k_experts = 256;
+    constexpr int k_m = 1;
+    constexpr int k_iters = 48;
+
+    const auto x_h = rand_bf16(rng, std::size_t(k_m) * k_hidden, 0.25);
+    const auto w_router_h = rand_bf16(rng, std::size_t(k_experts) * k_hidden, 0.15);
+    const auto w_gate_h = rand_bf16(rng, std::size_t(k_shared_inter) * k_hidden, 0.15);
+    const auto w_up_h = rand_bf16(rng, std::size_t(k_shared_inter) * k_hidden, 0.15);
+    const auto w_down_h = rand_bf16(rng, std::size_t(k_hidden) * k_shared_inter, 0.15);
+
+    DeviceArray<__nv_bfloat16> d_x(x_h);
+    DeviceArray<__nv_bfloat16> d_w_router(w_router_h);
+    DeviceArray<__nv_bfloat16> d_w_gate(w_gate_h);
+    DeviceArray<__nv_bfloat16> d_w_up(w_up_h);
+    DeviceArray<__nv_bfloat16> d_w_down(w_down_h);
+    DeviceArray<__nv_bfloat16> d_router_out(std::size_t(k_m) * k_experts);
+    DeviceArray<__nv_bfloat16> d_shared_out(std::size_t(k_m) * k_hidden);
+
+    auto make_bf16_lin = [&](const __nv_bfloat16* w, int rows, int cols) {
+        nn::Linear lin{};
+        lin.w = weights::Dense{
+            .data = w,
+            .rows = rows,
+            .cols = cols,
+            .format = weights::QuantFormat::bf16,
+        };
+        lin.facts = &gpu.facts;
+        lin.paths = &gpu.paths;
+        lin.blas_workspace_bytes = std::size_t{4} << 20;
+        return lin;
+    };
+
+    const nn::Linear router = make_bf16_lin(d_w_router.get(), k_experts, k_hidden);
+    const nn::Mlp shared_mlp{
+        .fc1 = make_bf16_lin(d_w_gate.get(), k_shared_inter, k_hidden),
+        .up = make_bf16_lin(d_w_up.get(), k_shared_inter, k_hidden),
+        .fc2 = make_bf16_lin(d_w_down.get(), k_hidden, k_shared_inter),
+        .act = Activation::swiglu,
+    };
+
+    nn::Ctx mc_main = nn::Ctx::measure();
+    router.forward(mc_main, {nullptr, k_m, k_hidden}, {nullptr, k_m, k_experts});
+    nn::Ctx mc_side = nn::Ctx::measure();
+    shared_mlp.forward(mc_side, {nullptr, k_m, k_hidden}, {nullptr, k_m, k_hidden});
+
+    cuda::Arena main_scratch(std::max<std::size_t>(mc_main.total_bytes(), 256));
+    cuda::Arena side_scratch(std::max<std::size_t>(mc_side.total_bytes(), 256));
+    cuda::OwnedStream side_stream = cuda::OwnedStream::create();
+    cuda::Event fork_ev = cuda::Event::create();
+    cuda::Event join_ev = cuda::Event::create();
+    TestQ8Workspace side_q8_ws(side_stream.get());
+    gpu.sync();
+    CUDA_CHECK(cudaStreamSynchronize(side_stream.get()));
+
+    const auto ref_router = cpu_gemm_ref(x_h, w_router_h, k_m, k_experts, k_hidden);
+    const auto g_ref = cpu_gemm_ref(x_h, w_gate_h, k_m, k_shared_inter, k_hidden);
+    const auto u_ref = cpu_gemm_ref(x_h, w_up_h, k_m, k_shared_inter, k_hidden);
+    std::vector<__nv_bfloat16> act_ref(std::size_t(k_m) * k_shared_inter);
+    for (std::size_t i = 0; i < act_ref.size(); ++i) {
+        act_ref[i] = __float2bfloat16_rn(static_cast<float>(silu_f64(g_ref[i]) * u_ref[i]));
+    }
+    const auto ref_shared = cpu_gemm_ref(act_ref, w_down_h, k_m, k_hidden, k_shared_inter);
+
+    auto check_split_done_zero = [](weights::Q8WorkspaceView ws) {
+        constexpr std::size_t k_done_elems = 1024;
+        constexpr std::size_t k_done_bytes = k_done_elems * sizeof(uint32_t);
+        std::vector<uint32_t> done(k_done_elems, 0xDEADBEEFu);
+        const auto* dev_done =
+            static_cast<const std::byte*>(ws.data) + (ws.bytes - k_done_bytes);
+        CUDA_CHECK(cudaMemcpy(done.data(), dev_done, k_done_bytes, cudaMemcpyDeviceToHost));
+        for (uint32_t v : done) SEPPIA_TEST_EQ(v, 0u);
+    };
+
+    for (int iter = 0; iter < k_iters; ++iter) {
+        fork_ev.record(gpu.stream.get());
+        CUDA_CHECK(cudaStreamWaitEvent(side_stream.get(), fork_ev.get(), 0));
+
+        nn::Ctx side_c = nn::Ctx::over(side_scratch.at(0), side_scratch.capacity_bytes(),
+                                       side_stream.get(), {}, side_q8_ws.view());
+        shared_mlp.forward(side_c, {d_x.get(), k_m, k_hidden}, {d_shared_out.get(), k_m, k_hidden});
+        join_ev.record(side_stream.get());
+
+        nn::Ctx main_c = nn::Ctx::over(main_scratch.at(0), main_scratch.capacity_bytes(),
+                                       gpu.stream.get(), {}, main_q8_ws);
+        router.forward(main_c, {d_x.get(), k_m, k_hidden}, {d_router_out.get(), k_m, k_experts});
+        CUDA_CHECK(cudaStreamWaitEvent(gpu.stream.get(), join_ev.get(), 0));
+    }
+    gpu.sync();
+    CUDA_CHECK(cudaStreamSynchronize(side_stream.get()));
+
+    const auto got_router = d_router_out.download();
+    const auto got_shared = d_shared_out.download();
+    for (const __nv_bfloat16 v : got_router) SEPPIA_TEST_CHECK(std::isfinite(__bfloat162float(v)));
+    for (const __nv_bfloat16 v : got_shared) SEPPIA_TEST_CHECK(std::isfinite(__bfloat162float(v)));
+    SEPPIA_TEST_CHECK(rel_l2(got_router, ref_router) < 1.5e-2);
+    SEPPIA_TEST_CHECK(rel_l2(got_shared, ref_shared) < 2.0e-2);
+    check_split_done_zero(main_q8_ws);
+    check_split_done_zero(side_q8_ws.view());
+}
+
+void test_lm_head_measure_and_unaligned_x(Rng& rng, const GpuContext& gpu,
+                                          weights::Q8WorkspaceView q8_ws) {
+    constexpr int k_vocab = 512;
+    constexpr int k_hidden = 512;
+
+    const auto w_bf = rand_bf16(rng, std::size_t(k_vocab) * k_hidden, 0.25);
+    DeviceArray<__nv_bfloat16> d_w_bf(w_bf);
+    DeviceArray<uint8_t> d_w_fp8(std::size_t(k_vocab) * k_hidden);
+    DeviceArray<float> d_s_fp8(k_vocab);
+    kernels::dense::quantize_fp8_rows(d_w_bf.get(), k_vocab, k_hidden, d_w_fp8.get(),
+                                      d_s_fp8.get(), gpu.stream.get());
+    gpu.sync();
+
+    gpu::Paths tc_paths = gpu.paths;
+    tc_paths.dense_m1 = gpu::DenseM1Path::tensor_core;
+    {
+        weights::Dense w_null{};
+        w_null.rows = k_vocab;
+        w_null.cols = k_hidden;
+        w_null.format = weights::QuantFormat::bf16;
+        weights::Dense w_live = w_null;
+        w_live.data = d_w_bf.get();
+
+        for (int m : {1, 4}) {
+            const auto x = rand_bf16(rng, std::size_t(m) * k_hidden, 0.35);
+            DeviceArray<__nv_bfloat16> d_x(x);
+            DeviceArray<float> d_logits(std::size_t(m) * k_vocab);
+
+            const nn::LmHead head_null{w_null, &gpu.facts, &tc_paths, std::size_t{4} << 20};
+            const nn::LmHead head_live{w_live, &gpu.facts, &tc_paths, std::size_t{4} << 20};
+            nn::Ctx mc_null = nn::Ctx::measure();
+            head_null.forward(mc_null, {nullptr, m, k_hidden}, {nullptr, m, k_vocab});
+            nn::Ctx mc_live = nn::Ctx::measure();
+            head_live.forward(mc_live, {nullptr, m, k_hidden}, {nullptr, m, k_vocab});
+            SEPPIA_TEST_EQ(mc_null.total_bytes(), mc_live.total_bytes());
+
+            cuda::Arena scratch(std::max<std::size_t>(mc_null.total_bytes(), 256));
+            nn::Ctx c =
+                nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get(), {}, q8_ws);
+            head_live.forward(c, {d_x.get(), m, k_hidden}, {d_logits.get(), m, k_vocab});
+            gpu.sync();
+            SEPPIA_TEST_CHECK(rel_l2(d_logits.download(), cpu_gemm_ref(x, w_bf, m, k_vocab, k_hidden)) <
+                              1.5e-2);
+        }
+    }
+
+    {
+        constexpr int k_m = 4;
+        weights::Dense w_null{};
+        w_null.rows = k_vocab;
+        w_null.cols = k_hidden;
+        w_null.format = weights::QuantFormat::fp8;
+        weights::Dense w_live = w_null;
+        w_live.data = d_w_fp8.get();
+        w_live.scales = d_s_fp8.get();
+
+        const auto x = rand_bf16(rng, std::size_t(k_m) * k_hidden, 0.35);
+        DeviceArray<__nv_bfloat16> d_x(x);
+        DeviceArray<float> d_logits(std::size_t(k_m) * k_vocab);
+
+        const nn::LmHead head_null{w_null, &gpu.facts, &gpu.paths, std::size_t{4} << 20};
+        const nn::LmHead head_live{w_live, &gpu.facts, &gpu.paths, std::size_t{4} << 20};
+        nn::Ctx mc_null = nn::Ctx::measure();
+        head_null.forward(mc_null, {nullptr, k_m, k_hidden}, {nullptr, k_m, k_vocab});
+        nn::Ctx mc_live = nn::Ctx::measure();
+        head_live.forward(mc_live, {nullptr, k_m, k_hidden}, {nullptr, k_m, k_vocab});
+        SEPPIA_TEST_EQ(mc_null.total_bytes(), mc_live.total_bytes());
+
+        cuda::Arena scratch(std::max<std::size_t>(mc_null.total_bytes(), 256));
+        nn::Ctx c =
+            nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get(), {}, q8_ws);
+        head_live.forward(c, {d_x.get(), k_m, k_hidden}, {d_logits.get(), k_m, k_vocab});
+        gpu.sync();
+        SEPPIA_TEST_CHECK(rel_l2(d_logits.download(), cpu_gemm_ref(x, w_bf, k_m, k_vocab, k_hidden)) <
+                          3.5e-2);
+    }
+
+    {
+        constexpr int k_m = 12;
+        std::vector<uint8_t> w_q(std::size_t(k_vocab) * (k_hidden / 2), uint8_t{0x22});
+        std::vector<uint8_t> w_s(std::size_t(k_vocab) * (k_hidden / 16), f32_to_fp8_e4m3(0.5f));
+        std::vector<__nv_bfloat16> w_ref(std::size_t(k_vocab) * k_hidden,
+                                         __float2bfloat16_rn(0.5f));
+        DeviceArray<uint8_t> d_wq(w_q);
+        DeviceArray<uint8_t> d_ws(w_s);
+
+        weights::Dense w_nv{};
+        w_nv.data = d_wq.get();
+        w_nv.scales = d_ws.get();
+        w_nv.rows = k_vocab;
+        w_nv.cols = k_hidden;
+        w_nv.format = weights::QuantFormat::nvfp4;
+        w_nv.global_scale = 1.0f;
+
+        const nn::HeadPath hp_unaligned = nn::pick_head_path({
+            .w = w_nv,
+            .rows = k_m,
+            .facts = gpu.facts,
+            .paths = gpu.paths,
+            .allow_mxfp8_lt = false,
+            .x_aligned16 = false,
+        });
+        SEPPIA_TEST_CHECK(hp_unaligned != nn::HeadPath::mx_mma &&
+                          hp_unaligned != nn::HeadPath::mx_mma_strip);
+
+        const auto x_raw = rand_bf16(rng, std::size_t(k_m) * k_hidden + 1, 0.35);
+        std::vector<__nv_bfloat16> x_shifted(x_raw.begin() + 1, x_raw.end());
+        DeviceArray<__nv_bfloat16> d_x_raw(x_raw);
+        const __nv_bfloat16* x_unaligned = d_x_raw.get() + 1;
+        SEPPIA_TEST_CHECK((reinterpret_cast<std::uintptr_t>(x_unaligned) & 15u) != 0u);
+        DeviceArray<float> d_logits(std::size_t(k_m) * k_vocab);
+
+        const nn::LmHead head_nv{w_nv, &gpu.facts, &gpu.paths, std::size_t{4} << 20};
+        nn::Ctx mc = nn::Ctx::measure();
+        head_nv.forward(mc, {x_unaligned, k_m, k_hidden}, {nullptr, k_m, k_vocab});
+        cuda::Arena scratch(std::max<std::size_t>(mc.total_bytes(), 256));
+        nn::Ctx c =
+            nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get(), {}, q8_ws);
+        head_nv.forward(c, {x_unaligned, k_m, k_hidden}, {d_logits.get(), k_m, k_vocab});
+        gpu.sync();
         SEPPIA_TEST_CHECK(
-            nn::pick_linear_path(w_q4k_probe, m, gpu.facts, gpu.paths, true, nullptr, false) !=
-            nn::LinearPath::gemv);
-        SEPPIA_TEST_CHECK(
-            nn::pick_linear_path(w_q4k_probe, m, sm86_facts, gpu.paths, true, nullptr, false) !=
-            nn::LinearPath::gemv);
+            rel_l2(d_logits.download(), cpu_gemm_ref(x_shifted, w_ref, k_m, k_vocab, k_hidden)) <
+            1.5e-2);
     }
 }
 
@@ -1703,5 +1978,7 @@ int main() {
         test_ctx_and_graph_cache(rng, gpu, q8_ws.view());
         test_linear_dense_epilogue(rng, gpu, q8_ws.view());
         test_linear_mid_m_no_bf16_dequant_dead_zone(rng, gpu, q8_ws.view());
+        test_concurrent_side_stream_q8_workspace_isolation(rng, gpu, q8_ws.view());
+        test_lm_head_measure_and_unaligned_x(rng, gpu, q8_ws.view());
     });
 }

@@ -139,12 +139,12 @@ void fuzz_binary_containers_corpus(const fs::path& dir) {
             const fs::path pack_path = tmp.child("valid.seppia");
             (void)test::write_pack_v3_fixture(
                 pack_path, {test::PackSectionSpec{sec_name, std::move(bytes), 0}});
-            const weights::pack::PackFile pf(pack_path);
+            const weights::pack::File pf(pack_path);
             SEPPIA_TEST_CHECK(pf.verify_all());
             ++valid;
         } else {
             SEPPIA_TEST_CHECK(threw_exception([&] {
-                const weights::pack::PackFile pf(seed);
+                const weights::pack::File pf(seed);
                 (void)pf.verify_all();
             }));
             ++adv;

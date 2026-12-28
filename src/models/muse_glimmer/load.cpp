@@ -13,7 +13,7 @@
 #include "lora/lora.h"
 #include "models/common/loader.h"
 #include "weights/nvfp4_reorder.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "models/muse_glimmer/names.h"
 #include "models/muse_glimmer/probe.h"
 
@@ -35,7 +35,7 @@ constexpr std::size_t k_align = weights::k_align_bytes;
 std::size_t estimate_dense_vram_bytes(const weights::checkpoint::Bundle& bundle, bool is_gguf,
                                       std::string_view name, int rows, int cols) {
     if (!is_gguf) {
-        if (const auto nv = weights::detect_nvfp4_dense(bundle, lora::strip_weight_suffix(name))) {
+        if (const auto nv = weights::probe_nvfp4_dense(bundle, lora::strip_weight_suffix(name))) {
             return static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 2) +
                    static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 16);
         }
@@ -109,7 +109,7 @@ void Model::load_weights() {
     }
 
     const WeightNames sources(bundle, arch_);
-    (void)weights::detect_hf_prefix(bundle);
+    (void)weights::probe_hf_prefix(bundle);
     has_vision_weights_ = sources.has_vision || arch_.has_vision;
 
     std::optional<lora::Stack> lora_stack;
@@ -191,7 +191,7 @@ void Model::load_weights() {
         const int cols = arch_.hidden;
         bool loaded_host_embed = false;
         if (!sources.gguf) {
-            if (const auto nv = weights::detect_nvfp4_dense(
+            if (const auto nv = weights::probe_nvfp4_dense(
                     bundle, lora::strip_weight_suffix(embed_name))) {
                 const auto src = weights::read_nvfp4_dense_source(bundle, *nv, rows, cols);
                 const std::size_t s_off = math::align_up(src.packed.bytes, k_align);

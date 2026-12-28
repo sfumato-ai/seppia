@@ -580,7 +580,7 @@ void test_dense_matrix(const GpuContext& ctx, weights::Q8WorkspaceView q8_ws, Ma
             std::vector<double> ref_bf16(ref.size());
             for (std::size_t ri = 0; ri < ref.size(); ++ri) ref_bf16[ri] = rbf(ref[ri]);
             const double l2 = rel_l2(got_f, ref_bf16);
-            const nn::LinearPath lpath = nn::pick_linear_path(w, m, ctx.facts, ctx.paths);
+            const nn::LinearPath lpath = nn::pick_linear_path({w, m, ctx.facts, ctx.paths});
             const double exact_bar = linear_path_exact_bar(lpath, fmt);
             if (!(std::isfinite(l2) && l2 <= exact_bar)) {
                 std::fprintf(stderr, "FAIL linear fmt=%s m=%d path=%d l2=%.6e bar=%.4g\n",
@@ -833,7 +833,7 @@ void test_expert_matrix(const GpuContext& ctx, weights::Q8WorkspaceView q8_ws, M
     constexpr int k_i = 256;
     constexpr int k_topk = 2;
     const moe::Shape shape{.hidden = k_h, .inter = k_i, .experts = k_e, .top_k = k_topk, .softcap_act = false};
-    const moe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const moe::LaunchConfig pol = nn::moe_launch_config(ctx.facts, ctx.paths);
 
     for (std::size_t idx_fmt = 0; idx_fmt < weights::k_quant_format_count; ++idx_fmt) {
         const auto [name, fmt] = weights::k_quant_format_names[idx_fmt];
@@ -1793,7 +1793,7 @@ void test_blas_nvfp4_gemm_and_linear_lt(const GpuContext& ctx, weights::Q8Worksp
         const DenseMat dm = make_dense(rng, n, k, F::nvfp4, 0.2);
         weights::Dense w = dm.desc();
         w.act.scale = k_act_scale;
-        SEPPIA_TEST_EQ(nn::pick_linear_path(w, m, ctx.facts, ctx.paths, true, nullptr, true),
+        SEPPIA_TEST_EQ(nn::pick_linear_path({w, m, ctx.facts, ctx.paths}),
                        nn::LinearPath::nvfp4_lt);
 
         constexpr float k_exact_e2m1[8] = {-4.0f, -2.0f, -1.0f, 0.0f, 1.0f, 2.0f, 4.0f, 0.0f};
@@ -2036,6 +2036,7 @@ void test_blas_fp8_splitk_invariance(const GpuContext& ctx, MatrixLedger& ledger
     DeviceArray<uint8_t> w_dev(w_host);
     DeviceArray<uint8_t> x_dev(x_host);
     DeviceArray<uint16_t> y_dev(sz(k_max_m, k_n));
+    y_dev.zero(stream);
     DeviceArray<uint8_t> ws_dev(kernels::blas::k_default_workspace_bytes);
 
     std::vector<uint16_t> ref_row0;
@@ -2101,7 +2102,7 @@ void test_uncalibrated_nvfp4_fp64_oracle_and_m_invariance(const GpuContext& ctx,
 
                 const auto ref_f64 = matmul_ref(x_sub_f, m, cols, dm.ref_vals, rows);
                 const nn::LinearPath path =
-                    nn::pick_linear_path(w, m, ctx.facts, ctx.paths, true, nullptr, true);
+                    nn::pick_linear_path({w, m, ctx.facts, ctx.paths});
                 const double err = rel_l2(y_f, ref_f64);
                 const double bar =
                     (path == nn::LinearPath::fp8_dequant) ? 4.5e-2

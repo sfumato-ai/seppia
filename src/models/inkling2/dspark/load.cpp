@@ -14,7 +14,7 @@
 #include "core/perf.h"
 #include "weights/nvfp4_reorder.h"
 #include "models/common/spec/suffix.h"
-#include "weights/weight_layout.h"
+#include "weights/layout.h"
 #include "kernels/dense/dense.h"
 
 #include <cuda_runtime.h>
