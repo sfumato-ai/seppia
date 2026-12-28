@@ -202,7 +202,11 @@ VramLoan reclaim_vram(const ReclaimTargets& targets, std::size_t need_bytes) {
 VramLoan grow_arena(cuda::Arena& arena, std::size_t need_bytes, const ReclaimTargets& targets) {
     if (need_bytes <= arena.capacity_bytes()) return {};
     const std::size_t delta = need_bytes - arena.capacity_bytes();
-    VramLoan loan = reclaim_vram(targets, delta);
+    ReclaimTargets local_targets = targets;
+    for (cuda::Arena*& scratch : local_targets.scratch_arenas) {
+        if (scratch == &arena) scratch = nullptr;
+    }
+    VramLoan loan = reclaim_vram(local_targets, delta);
     arena.resize(need_bytes, targets.stream);
     return loan;
 }

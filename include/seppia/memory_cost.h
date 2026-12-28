@@ -304,7 +304,7 @@ constexpr KvExtent compute_kv_extent(KvExtentInput in) noexcept {
         return out;
     }
 
-    std::size_t vram_total = 0;
+    std::size_t vram_total = in.fixed_bytes;
     if (!add_aligned_plane(in.pages, in.index_stride_bytes, in.index_copies, in.granularity_bytes,
                            vram_total)) {
         return out;

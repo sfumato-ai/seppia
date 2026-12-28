@@ -3,9 +3,11 @@
 #include "cuda/heap.h"
 #include "cuda/probe.h"
 #include "cuda/vmm.h"
+#include "kernels/moe/cache.h"
 #include "l0_harness.h"
 #include "mem/admission.h"
 #include "models/common/elastic.h"
+#include "models/common/model.h"
 #include "models/common/reclaim.h"
 #include "test_support.h"
 
@@ -14,6 +16,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -131,6 +134,91 @@ void test_m5_m6_physical_vram_conservation(const GpuContext& ctx) {
     vram.check_clean("vmm_m5_m6_physical_conservation");
 }
 
+void test_kv_only_shrink_bisect_releases_leftover_donated_chunks(const GpuContext& ctx) {
+    if (!cuda::vmm_supported()) return;
+    const std::size_t gran = cuda::vmm_granularity_bytes();
+    if (gran == 0) return;
+
+    VramScope vram;
+    auto& ledger = cuda::memory_ledger();
+    const admission::Resource dev_res{admission::ResourceKind::device, 0};
+
+    {
+        namespace cache = kernels::moe::cache;
+        constexpr int k_init_pages = 4;
+        constexpr int k_peak_pages = 48;
+        constexpr int k_max_pages = 48;
+        constexpr int k_experts = 8;
+        const std::size_t page_stride = gran / 4u;
+
+        cuda::Heap kv_heap;
+        kv_heap.reserve(static_cast<std::size_t>(k_max_pages) * page_stride);
+        kv_heap.grow(static_cast<std::size_t>(k_peak_pages) * page_stride, gran);
+        SEPPIA_TEST_EQ(kv_heap.mapped_bytes(), 12u * gran);
+
+        cuda::Arena table_arena(cache::bytes(k_experts, k_experts, 0));
+        auto table = cache::bind(table_arena.data(), k_experts, k_experts, 0, 1);
+        cache::seed(table, ctx.stream.get());
+        ctx.sync();
+
+        model::MoeCache moe_bank;
+        moe_bank.layers.push_back({0, 1, k_experts, 1});
+        moe_bank.tables.push_back(&table);
+        moe_bank.layer_live_slots.push_back(1);
+        moe_bank.layer_max_slots.push_back(k_experts);
+        for (int p = 0; p < 2; ++p) {
+            auto& plane = moe_bank.planes.emplace_back();
+            plane.layer_index = 0;
+            plane.max_slots = k_experts;
+            plane.stride_bytes = gran;
+            plane.chunk_bytes = gran;
+            plane.heap.reserve(static_cast<std::size_t>(k_experts) * gran);
+            plane.heap.grow(gran, gran);
+        }
+        moe_bank.floor_slots = 1;
+        moe_bank.live_slots = 1;
+        moe_bank.max_slots = k_experts;
+
+        cuda::VmmReservoir reservoir;
+        SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
+
+        ledger.refresh(cuda::observe_memory);
+        const std::size_t owned_before = ledger.inspect(dev_res)->account.owned_bytes;
+        std::optional<admission::Ledger::Budget> tight_budget;
+        tight_budget.emplace(ledger,
+                             std::vector<admission::Ledger::Ceiling>{{dev_res, 0, owned_before}});
+
+        const std::array<model::KvVmmPlane, 1> planes{{
+            {.heap = &kv_heap, .base = kv_heap.base(), .page_stride_bytes = page_stride},
+        }};
+        model::ElasticVmmContext step_ctx{};
+        step_ctx.kv_planes = planes;
+        step_ctx.reservoir = &reservoir;
+        step_ctx.moe_bank = &moe_bank;
+        step_ctx.stream = ctx.stream.get();
+        step_ctx.init_mapped_pages = k_init_pages;
+        step_ctx.max_pages = k_max_pages;
+        step_ctx.current_mapped_pages = k_peak_pages;
+        step_ctx.release_to_driver = false;
+        step_ctx.log_prefix = "m5_bisect";
+
+        const model::ElasticVmmResult shrunk = model::elastic_vmm_shrink(step_ctx, k_init_pages);
+        SEPPIA_TEST_EQ(shrunk.mapped_pages, k_init_pages);
+        SEPPIA_TEST_CHECK(shrunk.next_moe_slots > 1);
+        SEPPIA_TEST_CHECK(shrunk.next_moe_slots < k_experts);
+        SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
+
+        tight_budget.reset();
+        reservoir.clear();
+        kv_heap.release();
+        for (auto& plane : moe_bank.planes) plane.heap.release();
+        ctx.sync();
+    }
+
+    ledger.verify();
+    vram.check_clean("vmm_kv_only_shrink_bisect_releases_donated");
+}
+
 }  // namespace
 
 int main() {
@@ -138,5 +226,6 @@ int main() {
     return seppia::test::run("vmm_m5_m6_conservation", [] {
         GpuContext ctx;
         test_m5_m6_physical_vram_conservation(ctx);
+        test_kv_only_shrink_bisect_releases_leftover_donated_chunks(ctx);
     });
 }

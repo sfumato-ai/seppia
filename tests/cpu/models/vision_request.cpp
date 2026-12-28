@@ -411,17 +411,23 @@ void test_explicit_floor() {
                                                             .mode = ReclaimMode::strict_floor,
                                                             .floor_bytes = 8192}),
                        std::runtime_error);
-    SEPPIA_TEST_THROWS((void)next_reclaim_step(ReclaimState{.free_vram_bytes = 0,
-                                                            .need_bytes = 1,
-                                                            .can_lend_moe = true,
-                                                            .prev_lent_bytes = k_max_bytes}),
-                       std::overflow_error);
-    SEPPIA_TEST_THROWS((void)next_reclaim_step(ReclaimState{.free_vram_bytes = k_max_bytes,
-                                                            .need_bytes = 1,
-                                                            .can_lend_moe = true,
-                                                            .mode = ReclaimMode::strict_floor,
-                                                            .floor_bytes = k_max_bytes}),
-                       std::overflow_error);
+    const models::ReclaimStep sat_lend = next_reclaim_step(ReclaimState{.free_vram_bytes = 0,
+                                                                        .need_bytes = 1,
+                                                                        .can_lend_moe = true,
+                                                                        .prev_lent_bytes = k_max_bytes});
+    SEPPIA_TEST_EQ(sat_lend.action, ReclaimAction::lend_moe);
+    SEPPIA_TEST_EQ(sat_lend.deficit_bytes, std::size_t{1});
+    SEPPIA_TEST_EQ(sat_lend.target_lent_bytes, k_max_bytes);
+
+    const models::ReclaimStep sat_floor =
+        next_reclaim_step(ReclaimState{.free_vram_bytes = 0,
+                                       .need_bytes = 1,
+                                       .can_lend_moe = true,
+                                       .mode = ReclaimMode::strict_floor,
+                                       .floor_bytes = k_max_bytes});
+    SEPPIA_TEST_EQ(sat_floor.action, ReclaimAction::lend_moe);
+    SEPPIA_TEST_EQ(sat_floor.deficit_bytes, k_max_bytes);
+    SEPPIA_TEST_EQ(sat_floor.target_lent_bytes, k_max_bytes);
 }
 
 void test_vision_request() {

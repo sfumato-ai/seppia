@@ -168,7 +168,8 @@ int main() {
     seppia::vram::KvExtentInput kvi_next = kvi;
     kvi_next.pages = kvi.pages + 1;
     const seppia::vram::KvExtent kve_next = seppia::vram::compute_kv_extent(kvi_next);
-    __CPROVER_assert(kve.valid && kve_next.valid && kve.vram_bytes <= kve_next.vram_bytes &&
+    __CPROVER_assert(kve.valid && kve_next.valid && kve.vram_bytes >= kvi.fixed_bytes &&
+                         kve.vram_bytes <= kve_next.vram_bytes &&
                          kve.host_bytes <= kve_next.host_bytes,
                      "compute_kv_extent is valid and monotone in page count");
     __CPROVER_assert(!flag0 || (kve.host_bytes % 4096 == 0 && (kvi.pages == 0 || kve.host_bytes > 0)),

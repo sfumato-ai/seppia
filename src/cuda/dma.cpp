@@ -75,12 +75,17 @@ void DmaBatch::copy_async(std::span<const DmaCopy> ops, Stream stream) {
     }
     if (!has_nonzero) return;
 
+    if (stream == nullptr || batch_disabled_) {
+        copy_per_op_async(ops, stream);
+        return;
+    }
+
     cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &capture_status) != cudaSuccess) {
         (void)cudaGetLastError();
         capture_status = cudaStreamCaptureStatusNone;
     }
-    if (capture_status != cudaStreamCaptureStatusNone || batch_disabled_) {
+    if (capture_status != cudaStreamCaptureStatusNone) {
         copy_per_op_async(ops, stream);
         return;
     }

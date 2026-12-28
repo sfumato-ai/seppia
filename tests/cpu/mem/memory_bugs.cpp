@@ -110,6 +110,22 @@ void test_bug3_reconcile_pages_aligned_slabs_ram_and_no_wddm_cushion() {
     SEPPIA_TEST_CHECK(one_slab > 0);
     SEPPIA_TEST_EQ(one_slab % 4096, std::size_t{0});
 
+    const vram::KvExtent fixed_resident = vram::compute_kv_extent(vram::KvExtentInput{
+        .pages = 512,
+        .fixed_bytes = 64 * k_mib,
+        .granularity_bytes = 2 * k_mib,
+        .k_stride_bytes = 4096,
+        .k_copies = 32,
+        .v_stride_bytes = 4096,
+        .v_copies = 32,
+        .index_stride_bytes = 1024,
+        .index_copies = 32,
+        .uses_kv_resident = true,
+        .host_page_bytes = 4096,
+    });
+    SEPPIA_TEST_CHECK(fixed_resident.valid);
+    SEPPIA_TEST_CHECK(fixed_resident.vram_bytes >= 64 * k_mib);
+
     mem::ReconcileInput ram_tight = base;
     ram_tight.host_pin_headroom_bytes = 16 * k_gib;
     ram_tight.host_ram_headroom_bytes = one_slab + 4096;
@@ -164,6 +180,17 @@ void test_bug4_and_bug6_reclaim_modes_and_order() {
     });
     SEPPIA_TEST_EQ(adv_exhaust.action, ReclaimAction::none);
     SEPPIA_TEST_EQ(adv_exhaust.deficit_bytes, 192 * k_mib);
+
+    const ReclaimStep adv_sat = next_reclaim_step(ReclaimState{
+        .free_vram_bytes = 64 * k_mib,
+        .need_bytes = vram::k_size_max - 16,
+        .can_lend_moe = true,
+        .prev_lent_bytes = vram::k_size_max - 8,
+        .mode = ReclaimMode::advisory,
+        .floor_bytes = 128 * k_mib,
+    });
+    SEPPIA_TEST_EQ(adv_sat.action, ReclaimAction::lend_moe);
+    SEPPIA_TEST_EQ(adv_sat.target_lent_bytes, vram::k_size_max);
 
     SEPPIA_TEST_THROWS(
         (void)next_reclaim_step(ReclaimState{

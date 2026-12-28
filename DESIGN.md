@@ -21,12 +21,12 @@ It loads both **Hugging Face Safetensors** directories and **community GGUF v3**
 Calls go strictly downward with explicit static library targets in `CMakeLists.txt` (pure-host CUDA API wrappers compile as `.cpp` inside `*_cuda` targets, keeping CPU-only `*_host` targets CUDA-free). See [docs/MODULES.md](docs/MODULES.md) for the exact per-file table.
 
 - `src/cli` (`serve | warmup | suffix-build | bench | ppl | validate | doctor`) -> `src/serve` + `src/text` + `src/image` + `seppia_engine_cuda` (`seppia_serve` links `seppia_engine_host`, `seppia_text`, and `seppia_image`, never CUDA)
-- `src/engine/{live.cpp,validate.{h,cpp}}` (`seppia_engine_cuda`) -> `seppia_engine_host` (`fake`, `options`, `scheduler`, `session`) + `seppia_edit` + `seppia_tier_cuda` + `seppia_gpu_cuda` + `src/models/common` + `src/models/{inkling2,qwen4}`
-- `src/models/{inkling2,qwen4}` -> `src/models/common` + `src/lora` + `src/nn` + `src/kernels/*`
-- `src/edit` (`parse.cpp`, `upload.cpp`) -> `seppia_core_host` / `seppia_core_cuda`
-- `src/lora` (`keys.cpp`, `stack.cpp`, `fold.cu`) -> `seppia_kernels_blas` + `seppia_kernels_common` + `seppia_core_cuda`
-- `src/nn` (`ctx`, `tensor`, `norm`, `linear`, `mlp`, `embedding`, `attn`, `moe`, `head`) -> `src/kernels/*` + `seppia_core_cuda`
-- `src/kernels/{attn,dense,gdn,moe,control,head,norm,rope}` -> `src/kernels/common` (`STATIC`, `l2.cu` + `.cuh` headers) -> `seppia_core_cuda` -> `seppia_core_host` (leaf; zero `include/seppia/` deps in `perf.h`)
+- `src/engine/{live.cpp,validate.{h,cpp}}` (`seppia_engine_cuda`) -> `seppia_engine_host` (`fake`, `options`, `scheduler`, `session`) + `seppia_edit` + `seppia_tier_cuda` + `seppia_cuda` + `src/models/common` + `src/models/{inkling2,qwen4,...}`
+- `src/models/{inkling2,qwen4,...}` -> `src/models/common` + `src/lora` + `src/nn` + `src/kernels/*`
+- `src/edit` (`parse.cpp`, `upload.cpp`) -> `seppia_core` / `seppia_cuda`
+- `src/lora` (`keys.cpp`, `stack.cpp`, `fold.cu`) -> `seppia_kernels_blas` + `seppia_kernels_common` + `seppia_cuda`
+- `src/nn` (`ctx`, `tensor`, `norm`, `linear`, `mlp`, `embedding`, `attn`, `moe`, `head`) -> `src/kernels/*` + `seppia_cuda`
+- `src/kernels/{attn,dense,gdn,moe,control,head,norm,rope}` -> `src/kernels/common` (`.cuh` headers + optional `sm_120a`) -> `seppia_cuda` -> `seppia_mem_core` -> `seppia_core` (leaf; zero `include/seppia/` deps in `perf.h`)
 - `src/kernels/blas` (`STATIC`, cached cuBLASLt `blas.{h,cpp}`) is linked by `seppia_lora` and `seppia_nn` (and transitively by model runtimes).
 
 ---
@@ -68,8 +68,8 @@ All engine-lifetime and decode-lifetime memory is allocated at start-up. **Zero 
 Every seam is one NVCC-free header in `include/seppia/` (with kernel-safe POD headers `gpu_facts.h`, `weights.h`, `edit_visit.h` free of `<filesystem>`/`<string>`/`<vector>`/`<memory>`). Zero registries, factories, or dynamic plugins; all choices resolve once at start-up.
 
 ### 5.1 GPU Profile (`include/seppia/{gpu_facts,gpu}.h`, `seppia::gpu`)
-- **Contract:** Kernel-safe `Facts` (`std::array<char, 128> name`, `smem_block_optin_bytes`, `cuda_runtime_version`, `cuda_driver_version`, `has_fp8`, runtime-verified multi-CTA `has_clusters` [false on `sm_86`/`sm_89`/`sm_120`], `has_pdl`, `has_l2_evict_first`, `has_coop_launch`, CUDA 12.8 `has_graph_conditionals`, exact `cc == 120` + `SEPPIA_HAS_SM120A` `has_block_scaled_mma`) and `Paths` (`AttnPath`, `DenseM1Path`, `MoeDownPath`, `MoeMmaPath`, `PrefillGemmPath`, `SlidingPrefillPath`, `GatesRouterPath` defaulting to `non_coop`, `L2HintMode`, `PdlMode`); host-only `Support`, `Preset`, `CtxLimit`, `PathOverrides`, `Precision`, `Overrides`, `Profile`, `read()` (in `src/gpu/device.cpp`), pure `pick()`, `is_supported()`, `describe()`, `fit_ctx()`.
-- **Support rule:** `is_supported(kv::Format, facts)` checks `!kv::spec(fmt).is_hw_fp8_required || facts.has_fp8`; `is_supported(DenseFormat/ExpertFormat, facts)` returns `true` for all formats (FP8 has software decode on `sm_86`, hardware on `sm_89+`). Adding a new KV or weight format requires **0 edits in `src/gpu/`**.
+- **Contract:** Kernel-safe `Facts` (`std::array<char, 128> name`, `smem_block_optin_bytes`, `cuda_runtime_version`, `cuda_driver_version`, `has_fp8`, runtime-verified multi-CTA `has_clusters` [false on `sm_86`/`sm_89`/`sm_120`], `has_pdl`, `has_l2_evict_first`, `has_coop_launch`, CUDA 12.8 `has_graph_conditionals`, exact `cc == 120` + `SEPPIA_HAS_SM120A` `has_block_scaled_mma`) and `Paths` (`AttnPath`, `DenseM1Path`, `MoeDownPath`, `MoeMmaPath`, `PrefillGemmPath`, `SlidingPrefillPath`, `GatesRouterPath` defaulting to `non_coop`, `L2HintMode`, `PdlMode`); host-only `Support`, `Preset`, `CtxLimit`, `PathOverrides`, `Precision`, `Overrides`, `Profile`, `read()` (in `src/cuda/device.cpp`), pure `pick()`, `is_supported()`, `describe()`, `fit_ctx()` (in `src/mem/profile.cpp`).
+- **Support rule:** `is_supported(kv::Format, facts)` checks `!kv::spec(fmt).is_hw_fp8_required || facts.has_fp8`; `is_supported(DenseFormat/ExpertFormat, facts)` returns `true` for all formats (FP8 has software decode on `sm_86`, hardware on `sm_89+`). Adding a new KV or weight format requires **0 edits in `src/mem/` or `src/cuda/`**.
 - **Serving presets:** `rtx_3090` & `rtx_4090` (24 GB): `int8` dense, `k8v4` KV on Inkling-2-Mini (Qwen4 rejects `k8v4` and resolves to `int8` by default; pass `seal4`/`seal2`/`fp8` as needed), `CtxMode::auto_fit` (cap `512,000`), `prefill_chunk_tokens = 2048`, `draft::Kind::dspark`, `is_embed_host = true`, `has_vision = false`. `rtx_5090` (32 GB): `fp8` dense, `fp8` KV, `CtxMode::fixed` (`262,144` tested default), `prefill_chunk_tokens = 3072`, `draft::Kind::dspark`, `is_embed_host = false`, `has_vision = true`. `none`: `bf16` dense, `has_fp8 ? fp8 : int8` KV, `65,536` ctx, `has_vision = true`.
 
 ### 5.2 KV Format (`include/seppia/kv.h`, `seppia::kv`)

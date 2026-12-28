@@ -12,7 +12,7 @@ python3 scripts/prove_memory_layout.py --cbmc /path/to/cbmc
 
 The [harness](../../tests/formal/memory_cost.cpp) includes [the same functions used in production](../../include/seppia/memory_cost.h). Five independent symbolic unsigned 64-bit inputs cover every bit pattern. There is no sampling, input assumption or loop bound in these functions. The reference calculations use 128-bit intermediates. Each property runs separately and the driver requires an affirmative result for every discovered property. Solver errors, missing assertions and unknown results fail the run.
 
-The 23 December run after replacing the growth allowance with physical page accounting verified **11 contracts and 25 safety checks**. The assertions cover the following claims.
+The Wave 1 CBMC 6.11.0 run after consolidating `compute_headroom`, `compute_pin_budget`, `compute_kv_extent`, `effective_vram_budget_bytes`, and `reconcile_pages` into `include/seppia/memory_cost.h` verified **34 contracts and 107 safety checks** (`141` total properties, fail-closed). The assertions cover the following claims.
 
 1. Addition clamps to the representable maximum and subtraction clamps at zero. Clamping a diagnostic total never establishes that an allocation fits.
 2. Where conversion ends before scratch and KV are allocated, the extra peak is the maximum of conversion and simultaneous scratch plus KV. This theorem requires that lifetime ordering.

@@ -110,6 +110,7 @@ KvMirror::KvMirror(KvMirror&& other) noexcept
       sync_(std::move(other.sync_)),
       slabs_(std::move(other.slabs_)),
       device_addrs_(std::move(other.device_addrs_)) {
+    other.layout_ = {};
     if (!sync_) sync_ = std::make_unique<SyncState>();
 }
 
@@ -120,12 +121,14 @@ KvMirror& KvMirror::operator=(KvMirror&& other) noexcept {
         sync_ = std::move(other.sync_);
         slabs_ = std::move(other.slabs_);
         device_addrs_ = std::move(other.device_addrs_);
+        other.layout_ = {};
         if (!sync_) sync_ = std::make_unique<SyncState>();
     }
     return *this;
 }
 
 KvSlabGrowPlan KvMirror::admit_grow(int target_pages) {
+    SEPPIA_CHECK(sync_ != nullptr, "kv_mirror: moved-from instance");
     SEPPIA_CHECK(target_pages >= 0 && target_pages <= layout_.max_pages,
                  "kv_mirror: target_pages out of bounds");
     if (target_pages == 0) return {};
@@ -144,6 +147,20 @@ KvSlabGrowPlan KvMirror::admit_grow(int target_pages) {
 }
 
 void KvMirror::commit_grow(std::span<const KvSlab> added) {
+    SEPPIA_CHECK(sync_ != nullptr, "kv_mirror: moved-from instance");
+    struct GrowReleaseGuard {
+        SyncState* sync = nullptr;
+        bool active = true;
+        ~GrowReleaseGuard() noexcept {
+            if (!active || sync == nullptr) return;
+            {
+                std::lock_guard lock(sync->mu);
+                sync->growing = false;
+            }
+            sync->cv.notify_all();
+        }
+    } release_guard{sync_.get(), true};
+
     for (const KvSlab& slab : added) {
         if (slab.host_ptr == nullptr || slab.device_addr == 0 || slab.bytes < layout_.slab_bytes) {
             throw std::runtime_error(
@@ -164,6 +181,7 @@ void KvMirror::commit_grow(std::span<const KvSlab> added) {
             device_addrs_.push_back(slab.device_addr);
         }
         sync_->growing = false;
+        release_guard.active = false;
     }
     sync_->cv.notify_all();
 }
@@ -216,11 +234,13 @@ std::size_t KvMirror::total_pinned_bytes() const noexcept {
 }
 
 std::vector<std::uint64_t> KvMirror::device_addrs_snapshot() const {
+    if (!sync_) return {};
     std::lock_guard lock(sync_->mu);
     return device_addrs_;
 }
 
 std::byte* KvMirror::host_plane_ptr(int layer, int hpid, PlaneKind kind) const {
+    SEPPIA_CHECK(sync_ != nullptr, "kv_mirror: moved-from instance");
     const KvResidentLayerLayout& lay = layer_layout(layer);
     if (kind == PlaneKind::v && lay.v_page_stride_bytes == 0) return nullptr;
     if (kind == PlaneKind::aux && lay.aux_page_stride_bytes == 0) return nullptr;

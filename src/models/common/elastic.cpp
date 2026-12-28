@@ -222,7 +222,6 @@ ElasticApplyResult apply_elastic(ElasticStepInput input, const MoeCacheView& cac
             }
             case ElasticCmdKind::commit_vmm: {
                 if (cmd.prepare_remap) invalidate_graphs();
-                pool_guard.pre_pool_size = pool.size();
                 try {
                     cuda::transfer_vmm(ordered, cmd.targets, pool);
                 } catch (const admission::Exhausted& e) {

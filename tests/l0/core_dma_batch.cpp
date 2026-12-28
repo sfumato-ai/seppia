@@ -294,6 +294,52 @@ void test_dma_batch_and_pinned_freshness() {
         }
 
         {
+            cuda::PinnedHost h_in(k_slot_bytes);
+            cuda::PinnedHost h_out(k_slot_bytes);
+            cuda::DeviceBuffer d_mid(k_slot_bytes);
+            auto* in_bytes = reinterpret_cast<uint8_t*>(h_in.data());
+            auto* out_bytes = reinterpret_cast<uint8_t*>(h_out.data());
+            for (std::size_t i = 0; i < k_slot_bytes; ++i) {
+                in_bytes[i] = static_cast<uint8_t>((i * 13 + 7) & 0xFF);
+                out_bytes[i] = 0;
+            }
+            d_mid.zero_async(ctx.stream.get());
+            ctx.sync();
+
+            const std::array<cuda::DmaCopy, 2> raw_chain{
+                cuda::DmaCopy{d_mid.data(), h_in.data(), k_slot_bytes},
+                cuda::DmaCopy{h_out.data(), d_mid.data(), k_slot_bytes},
+            };
+            batch.copy_async(raw_chain, ctx.stream.get());
+            ctx.sync();
+            SEPPIA_TEST_CHECK(std::memcmp(out_bytes, in_bytes, k_slot_bytes) == 0);
+
+            cuda::PinnedHost h_overwrite(k_slot_bytes);
+            auto* overwrite_bytes = reinterpret_cast<uint8_t*>(h_overwrite.data());
+            for (std::size_t i = 0; i < k_slot_bytes; ++i) {
+                overwrite_bytes[i] = static_cast<uint8_t>((i * 29 + 3) & 0xFF);
+                out_bytes[i] = 0;
+            }
+            const std::array<cuda::DmaCopy, 2> war_chain{
+                cuda::DmaCopy{h_out.data(), d_mid.data(), k_slot_bytes},
+                cuda::DmaCopy{d_mid.data(), h_overwrite.data(), k_slot_bytes},
+            };
+            batch.copy_async(war_chain, ctx.stream.get());
+            ctx.sync();
+            SEPPIA_TEST_CHECK(std::memcmp(out_bytes, in_bytes, k_slot_bytes) == 0);
+            std::vector<uint8_t> d_after(k_slot_bytes, 0);
+            CUDA_CHECK(cudaMemcpy(d_after.data(), d_mid.data(), k_slot_bytes,
+                                  cudaMemcpyDeviceToHost));
+            SEPPIA_TEST_CHECK(std::memcmp(d_after.data(), overwrite_bytes, k_slot_bytes) == 0);
+
+            cuda::DmaBatch null_stream_batch;
+            const cuda::DmaCopy null_op{d_mid.data(), h_in.data(), k_slot_bytes};
+            null_stream_batch.copy_async(std::span(&null_op, 1), nullptr);
+            CUDA_CHECK(cudaStreamSynchronize(nullptr));
+            SEPPIA_TEST_CHECK(!null_stream_batch.is_batch_disabled());
+        }
+
+        {
             perf::state().reset();
             cuda::DmaBatch fail_batch;
             fail_batch.force_batch_failure_for_test(true);

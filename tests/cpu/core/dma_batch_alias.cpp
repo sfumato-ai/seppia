@@ -227,6 +227,37 @@ void test_overlapping_src_splits_wave() {
     const DmaResolvedWave w2 = plan_dma_wave(broadcast, w1.next_offset, false, query);
     SEPPIA_TEST_EQ(w2.count, std::size_t{2});
     SEPPIA_TEST_EQ(w2.next_offset, std::size_t{4});
+
+    const auto* top_ptr = reinterpret_cast<const void*>(std::numeric_limits<std::uintptr_t>::max());
+    SEPPIA_TEST_CHECK(ranges_overlap(top_ptr, 1, top_ptr, 1));
+    SEPPIA_TEST_CHECK(!ranges_overlap(top_ptr, 1, nullptr, 1));
+
+    std::vector<std::byte> buf_a(4096);
+    std::vector<std::byte> buf_b(4096);
+    std::vector<std::byte> buf_c(4096);
+    const std::array<DmaCopy, 2> raw_ops{
+        DmaCopy{buf_b.data(), buf_a.data(), 1024},
+        DmaCopy{buf_c.data(), buf_b.data() + 512, 512},
+    };
+    const DmaResolvedWave raw_wave = plan_dma_wave(raw_ops, 0, false, query);
+    SEPPIA_TEST_EQ(raw_wave.count, std::size_t{1});
+    SEPPIA_TEST_EQ(raw_wave.next_offset, std::size_t{1});
+
+    const std::array<DmaCopy, 2> war_ops{
+        DmaCopy{buf_b.data(), buf_a.data(), 1024},
+        DmaCopy{buf_a.data() + 512, buf_c.data(), 512},
+    };
+    const DmaResolvedWave war_wave = plan_dma_wave(war_ops, 0, false, query);
+    SEPPIA_TEST_EQ(war_wave.count, std::size_t{1});
+    SEPPIA_TEST_EQ(war_wave.next_offset, std::size_t{1});
+
+    const std::array<DmaCopy, 2> waw_ops{
+        DmaCopy{buf_b.data(), buf_a.data(), 1024},
+        DmaCopy{buf_b.data() + 512, buf_c.data(), 512},
+    };
+    const DmaResolvedWave waw_wave = plan_dma_wave(waw_ops, 0, false, query);
+    SEPPIA_TEST_EQ(waw_wave.count, std::size_t{1});
+    SEPPIA_TEST_EQ(waw_wave.next_offset, std::size_t{1});
 }
 
 void test_concurrent_device_attr_cache_single_query() {

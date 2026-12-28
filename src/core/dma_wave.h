@@ -150,12 +150,11 @@ const void* resolve_dma_operand(const void* ptr, bool needs_alias, const DmaPtrA
 bool ranges_overlap(const void* a, std::size_t a_bytes, const void* b,
                     std::size_t b_bytes) noexcept;
 
-DmaResolvedWave plan_dma_wave(std::span<const DmaCopy> ops, std::span<const DmaCopyAttrs> attrs,
-                              std::size_t start_offset, bool needs_alias) noexcept;
+namespace detail {
 
-template <class QueryPtrFn>
-DmaResolvedWave plan_dma_wave(std::span<const DmaCopy> ops, std::size_t start_offset,
-                              bool needs_alias, QueryPtrFn&& query_ptr) noexcept {
+template <class FetchAttrsFn>
+DmaResolvedWave plan_dma_wave_impl(std::span<const DmaCopy> ops, std::size_t start_offset,
+                                   bool needs_alias, FetchAttrsFn&& fetch_attrs) noexcept {
     DmaResolvedWave wave{};
     std::size_t offset = start_offset;
     while (offset < ops.size() && wave.count < k_max_wave_ops) {
@@ -164,22 +163,23 @@ DmaResolvedWave plan_dma_wave(std::span<const DmaCopy> ops, std::size_t start_of
             ++offset;
             continue;
         }
+        const DmaCopyAttrs op_attrs = fetch_attrs(offset, op);
         bool dst_pageable = false;
         bool src_pageable = false;
-        const DmaPtrAttrs dst_attrs =
-            (needs_alias && op.dst != nullptr) ? query_ptr(op.dst) : DmaPtrAttrs{};
-        const DmaPtrAttrs src_attrs =
-            (needs_alias && op.src != nullptr) ? query_ptr(op.src) : DmaPtrAttrs{};
-        void* const dst = resolve_dma_operand(op.dst, needs_alias, dst_attrs, &dst_pageable);
-        const void* const src = resolve_dma_operand(op.src, needs_alias, src_attrs, &src_pageable);
-        bool src_overlaps = false;
+        void* const dst = resolve_dma_operand(op.dst, needs_alias, op_attrs.dst, &dst_pageable);
+        const void* const src =
+            resolve_dma_operand(op.src, needs_alias, op_attrs.src, &src_pageable);
+        bool has_hazard = false;
         for (std::size_t i = 0; i < wave.count; ++i) {
-            if (ranges_overlap(wave.srcs[i], wave.sizes[i], src, op.bytes)) {
-                src_overlaps = true;
+            if (ranges_overlap(wave.srcs[i], wave.sizes[i], src, op.bytes) ||
+                ranges_overlap(wave.dsts[i], wave.sizes[i], src, op.bytes) ||
+                ranges_overlap(wave.srcs[i], wave.sizes[i], dst, op.bytes) ||
+                ranges_overlap(wave.dsts[i], wave.sizes[i], dst, op.bytes)) {
+                has_hazard = true;
                 break;
             }
         }
-        if (src_overlaps) break;
+        if (has_hazard) break;
         ++offset;
         wave.dsts[wave.count] = dst;
         wave.srcs[wave.count] = src;
@@ -190,6 +190,23 @@ DmaResolvedWave plan_dma_wave(std::span<const DmaCopy> ops, std::size_t start_of
     }
     wave.next_offset = offset;
     return wave;
+}
+
+}  // namespace detail
+
+DmaResolvedWave plan_dma_wave(std::span<const DmaCopy> ops, std::span<const DmaCopyAttrs> attrs,
+                              std::size_t start_offset, bool needs_alias) noexcept;
+
+template <class QueryPtrFn>
+DmaResolvedWave plan_dma_wave(std::span<const DmaCopy> ops, std::size_t start_offset,
+                              bool needs_alias, QueryPtrFn&& query_ptr) noexcept {
+    return detail::plan_dma_wave_impl(
+        ops, start_offset, needs_alias, [&](std::size_t, const DmaCopy& op) noexcept {
+            DmaCopyAttrs attrs{};
+            if (needs_alias && op.dst != nullptr) attrs.dst = query_ptr(op.dst);
+            if (needs_alias && op.src != nullptr) attrs.src = query_ptr(op.src);
+            return attrs;
+        });
 }
 
 }  // namespace seppia::dma

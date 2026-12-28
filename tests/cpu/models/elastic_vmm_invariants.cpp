@@ -4163,6 +4163,86 @@ void test_startup_elastic_fill_budget_monotonicity_and_release_to_driver() {
     SEPPIA_TEST_EQ(env.returned_pool_size, std::size_t{0});
 }
 
+void test_kv_only_shrink_commit_failure_returns_fail_oom_unapplied() {
+    constexpr std::size_t k_gran = 2 * k_mib;
+    constexpr std::size_t k_kv_stride = 512 * std::size_t{1024};
+    constexpr std::size_t k_moe_stride = 2 * k_mib;
+
+    const std::array<gpu::CacheLayer, 1> layers{gpu::CacheLayer{0, 2, 8, 1}};
+    const std::array<int, 1> live{2};
+    const std::vector<std::size_t> kv_chunks(4, k_gran);
+    const std::vector<std::size_t> moe_chunks(2, k_gran);
+    const std::array<model::KvPlaneSpec, 1> kv{model::KvPlaneSpec{
+        .mapped_bytes = 8 * k_mib,
+        .page_stride_bytes = k_kv_stride,
+        .granularity_bytes = k_gran,
+        .is_fallback = false,
+        .chunks = kv_chunks,
+    }};
+    const std::array<model::MoePlaneSpec, 1> moe{model::MoePlaneSpec{
+        .mapped_bytes = 4 * k_mib,
+        .stride_bytes = k_moe_stride,
+        .granularity_bytes = k_gran,
+        .max_slots = 8,
+        .is_fallback = false,
+        .chunks = moe_chunks,
+        .layer_index = 0,
+    }};
+
+    gpu::Snapshot budget{};
+    budget.limits.push_back({
+        {gpu::ResourceKind::device, 0},
+        admission::Account{
+            .free_bytes = 128 * k_mib,
+            .floor_bytes = 16 * k_mib,
+            .owned_bytes = 12 * k_mib,
+            .cap_bytes = 0,
+        },
+        true,
+    });
+
+    const model::ElasticStepInput input{
+        .current_mapped_pages = 16,
+        .init_mapped_pages = 4,
+        .max_pages = 16,
+        .target_pages = 4,
+        .shrink = true,
+        .release_to_driver = false,
+        .device = 0,
+        .layers = layers,
+        .live = live,
+    };
+
+    model::ElasticStepper stepper(input);
+    model::ElasticObservation obs{};
+    obs.budget = budget;
+    obs.kv_planes = kv;
+    obs.moe_planes = moe;
+
+    model::ElasticCmd first{};
+    for (int step = 0; step < 8; ++step) {
+        first = stepper.advance(obs);
+        if (first.kind == model::ElasticCmdKind::commit_vmm) break;
+    }
+    SEPPIA_TEST_EQ(first.kind, model::ElasticCmdKind::commit_vmm);
+
+    obs.vmm_commit_failed = true;
+    obs.failed_resource = {gpu::ResourceKind::device, 0};
+    obs.failed_shortfall_bytes = k_gran;
+    const model::ElasticCmd second = stepper.advance(obs);
+    SEPPIA_TEST_EQ(second.kind, model::ElasticCmdKind::commit_vmm);
+
+    obs.vmm_commit_failed = true;
+    obs.failed_resource = {gpu::ResourceKind::device, 0};
+    obs.failed_shortfall_bytes = 2 * k_gran;
+    const model::ElasticCmd third = stepper.advance(obs);
+    SEPPIA_TEST_EQ(third.kind, model::ElasticCmdKind::fail_oom);
+    const auto outcome = stepper.take_outcome();
+    SEPPIA_TEST_CHECK(!outcome.applied);
+    SEPPIA_TEST_CHECK(!outcome.graphs_invalidated);
+    SEPPIA_TEST_EQ(outcome.shortfall_bytes.value_or(0), 2 * k_gran);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4190,6 +4270,7 @@ int main(int argc, char** argv) {
             test_issue590_progressive_fill_backoff();
             test_issue597_and_592_elastic_headroom_and_ownership_shrink();
             test_startup_elastic_fill_budget_monotonicity_and_release_to_driver();
+            test_kv_only_shrink_commit_failure_returns_fail_oom_unapplied();
         }
         if (argc <= 1 || std::string_view(argv[1]) == "vmm") {
             test_l1_flush_sync_and_moe_restore_invariants();

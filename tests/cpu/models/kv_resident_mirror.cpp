@@ -343,6 +343,39 @@ void test_concurrent_8thread_slab_growth() {
     SEPPIA_TEST_EQ(drv.pin_grants_live.load(), 0);
 }
 
+void test_moved_from_safety_and_commit_throw_wakes_waiter() {
+    const std::array<KvResidentPlaneSpec, 2> planes{{{1024, 1024, 64}, {1024, 512, 0}}};
+    KvMirror source(1024, planes, 512);
+    KvMirror moved(std::move(source));
+
+    SEPPIA_TEST_EQ(source.slab_count(), 0);
+    SEPPIA_TEST_EQ(source.mapped_pages(), 0);
+    SEPPIA_TEST_EQ(source.total_pinned_bytes(), std::size_t{0});
+    SEPPIA_TEST_CHECK(source.device_addrs_snapshot().empty());
+    SEPPIA_TEST_THROWS((void)source.admit_grow(1), std::runtime_error);
+    const std::array<KvSlab, 1> dummy_slab{KvSlab{nullptr, 0, 0}};
+    SEPPIA_TEST_THROWS(source.commit_grow(dummy_slab), std::runtime_error);
+    SEPPIA_TEST_THROWS((void)source.host_k_ptr(0, 0), std::runtime_error);
+
+    const KvSlabGrowPlan plan = moved.admit_grow(512);
+    SEPPIA_TEST_EQ(plan.new_slabs, 1);
+
+    std::atomic<bool> waiter_done{false};
+    std::atomic<int> waiter_new_slabs{-1};
+    std::thread waiter([&] {
+        const KvSlabGrowPlan waiter_plan = moved.admit_grow(512);
+        waiter_new_slabs.store(waiter_plan.new_slabs, std::memory_order_release);
+        moved.rollback_grow();
+        waiter_done.store(true, std::memory_order_release);
+    });
+
+    const std::array<KvSlab, 1> bad_slab{KvSlab{nullptr, 0, 0}};
+    SEPPIA_TEST_THROWS(moved.commit_grow(bad_slab), std::runtime_error);
+    waiter.join();
+    SEPPIA_TEST_CHECK(waiter_done.load(std::memory_order_acquire));
+    SEPPIA_TEST_EQ(waiter_new_slabs.load(std::memory_order_acquire), 1);
+}
+
 }  // namespace
 
 int main() {
@@ -351,5 +384,6 @@ int main() {
         test_chunk3_failure_atomic_rollback();
         test_wddm_null_device_ptr_and_publish_rollback();
         test_concurrent_8thread_slab_growth();
+        test_moved_from_safety_and_commit_throw_wakes_waiter();
     });
 }

@@ -167,51 +167,15 @@ bool ranges_overlap(const void* a, std::size_t a_bytes, const void* b,
     if (a == nullptr || b == nullptr || a_bytes == 0 || b_bytes == 0) return false;
     const auto a0 = reinterpret_cast<std::uintptr_t>(a);
     const auto b0 = reinterpret_cast<std::uintptr_t>(b);
-    const std::uintptr_t a1 =
-        a_bytes <= std::numeric_limits<std::uintptr_t>::max() - a0
-            ? a0 + a_bytes
-            : std::numeric_limits<std::uintptr_t>::max();
-    const std::uintptr_t b1 =
-        b_bytes <= std::numeric_limits<std::uintptr_t>::max() - b0
-            ? b0 + b_bytes
-            : std::numeric_limits<std::uintptr_t>::max();
-    return a0 < b1 && b0 < a1;
+    return a0 <= b0 ? (b0 - a0) < a_bytes : (a0 - b0) < b_bytes;
 }
 
 DmaResolvedWave plan_dma_wave(std::span<const DmaCopy> ops, std::span<const DmaCopyAttrs> attrs,
                               std::size_t start_offset, bool needs_alias) noexcept {
-    DmaResolvedWave wave{};
-    std::size_t offset = start_offset;
-    while (offset < ops.size() && wave.count < k_max_wave_ops) {
-        const DmaCopy& op = ops[offset];
-        if (op.bytes == 0) {
-            ++offset;
-            continue;
-        }
-        const DmaCopyAttrs op_attrs = offset < attrs.size() ? attrs[offset] : DmaCopyAttrs{};
-        bool dst_pageable = false;
-        bool src_pageable = false;
-        void* const dst = resolve_dma_operand(op.dst, needs_alias, op_attrs.dst, &dst_pageable);
-        const void* const src =
-            resolve_dma_operand(op.src, needs_alias, op_attrs.src, &src_pageable);
-        bool src_overlaps = false;
-        for (std::size_t i = 0; i < wave.count; ++i) {
-            if (ranges_overlap(wave.srcs[i], wave.sizes[i], src, op.bytes)) {
-                src_overlaps = true;
-                break;
-            }
-        }
-        if (src_overlaps) break;
-        ++offset;
-        wave.dsts[wave.count] = dst;
-        wave.srcs[wave.count] = src;
-        wave.sizes[wave.count] = op.bytes;
-        wave.saw_pageable_dst = wave.saw_pageable_dst || dst_pageable;
-        wave.saw_pageable_src = wave.saw_pageable_src || src_pageable;
-        ++wave.count;
-    }
-    wave.next_offset = offset;
-    return wave;
+    return detail::plan_dma_wave_impl(
+        ops, start_offset, needs_alias, [&](std::size_t offset, const DmaCopy&) noexcept {
+            return offset < attrs.size() ? attrs[offset] : DmaCopyAttrs{};
+        });
 }
 
 }  // namespace seppia::dma

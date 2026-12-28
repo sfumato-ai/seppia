@@ -160,6 +160,22 @@ void test_vision_scratch_guard_and_arena_resize_oom_unwind(const GpuContext& ctx
                                admission::Exhausted);
             SEPPIA_TEST_EQ(arena.capacity_bytes(), std::size_t{0});
         }
+        {
+            constexpr std::size_t k_mib = std::size_t{1} << 20;
+            cuda::Arena target_arena(4u * k_mib);
+            cuda::Arena sibling_scratch(8u * k_mib);
+            const std::size_t free_now = cuda::available_vram_above_floor(-1, 0);
+            models::ReclaimTargets targets{};
+            targets.stream = ctx.stream.get();
+            targets.vram_floor_bytes =
+                free_now > 2u * k_mib ? (free_now - 2u * k_mib) : std::size_t{0};
+            targets.scratch_arenas = {&target_arena, &sibling_scratch, nullptr, nullptr};
+
+            const models::VramLoan loan = models::grow_arena(target_arena, 8u * k_mib, targets);
+            SEPPIA_TEST_CHECK(loan.did_reclaim());
+            SEPPIA_TEST_EQ(sibling_scratch.capacity_bytes(), std::size_t{0});
+            SEPPIA_TEST_CHECK(target_arena.capacity_bytes() >= 8u * k_mib);
+        }
         ctx.sync();
     }
     SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), pinned_before);

@@ -403,11 +403,11 @@ int KvResident::grow_slabs_locked(int target_pages, Stream compute_stream) {
 
         slabs_.reserve(slabs_.size() + staged_storage.size());
         publish_device_addrs(plan.start_slab, staged_addrs, compute_stream);
+        mirror_.commit_grow(staged_descs);
 
         for (auto& storage : staged_storage) {
             slabs_.emplace_back(std::move(storage));
         }
-        mirror_.commit_grow(staged_descs);
         return plan.new_slabs;
     } catch (...) {
         {

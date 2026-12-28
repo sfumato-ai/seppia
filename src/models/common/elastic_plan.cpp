@@ -824,6 +824,16 @@ ElasticCmd ElasticStepper::advance(const ElasticObservation& obs) {
             return cmd;
         }
         case Phase::kv_only_shrink_committed: {
+            if (obs.vmm_commit_failed) {
+                outcome_.shortfall_bytes = obs.failed_shortfall_bytes;
+                outcome_.plan.fit = {.status = gpu::FitStatus::exhausted,
+                                     .resource = obs.failed_resource,
+                                     .shortfall_bytes = obs.failed_shortfall_bytes.value_or(1)};
+                phase_ = Phase::finished;
+                ElasticCmd cmd{};
+                cmd.kind = ElasticCmdKind::fail_oom;
+                return cmd;
+            }
             outcome_.applied = true;
             outcome_.graphs_invalidated = true;
             return start_bisect_moe_restore(outcome_.plan.clamped_target_pages, obs);
