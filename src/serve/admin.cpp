@@ -529,7 +529,11 @@ void DrainState::set_ready(bool ready) noexcept {
     std::lock_guard lk(mu);
     const ServerPhase cur = phase.load(std::memory_order_acquire);
     if (cur == ServerPhase::draining || cur == ServerPhase::stopped) return;
-    phase.store(ready ? ServerPhase::ready : ServerPhase::loading, std::memory_order_seq_cst);
+    const ServerPhase next = ready ? ServerPhase::ready : ServerPhase::loading;
+    if (cur != next) {
+        phase.store(next, std::memory_order_seq_cst);
+        cv.notify_all();
+    }
 }
 
 uint64_t DrainState::enter_drain(Metrics* metrics) noexcept {
@@ -585,19 +589,16 @@ void DrainState::notify_waiters() noexcept {
 
 bool DrainState::wait_drain(uint64_t expected_epoch, double timeout_s,
                             CancelToken cancel) noexcept {
-    if (!std::isfinite(timeout_s) || timeout_s <= 0.0) {
-        return in_flight.load(std::memory_order_seq_cst) > 0;
-    }
     std::unique_lock lk(mu);
+    auto still_draining = [&] {
+        return in_flight.load(std::memory_order_seq_cst) > 0 && epoch == expected_epoch &&
+               !shutdown_cancelling && !cancel.is_requested() &&
+               phase.load(std::memory_order_acquire) == ServerPhase::draining;
+    };
+    if (!std::isfinite(timeout_s) || timeout_s <= 0.0) return still_draining();
     const auto deadline = Clock::now() + clamp_timeout_duration(timeout_s);
-    cv.wait_until(lk, deadline, [&] {
-        return in_flight.load(std::memory_order_seq_cst) <= 0 || epoch != expected_epoch ||
-               shutdown_cancelling || cancel.is_requested() ||
-               phase.load(std::memory_order_acquire) == ServerPhase::stopped;
-    });
-    return in_flight.load(std::memory_order_seq_cst) > 0 && epoch == expected_epoch &&
-           !shutdown_cancelling && !cancel.is_requested() &&
-           phase.load(std::memory_order_acquire) == ServerPhase::draining;
+    cv.wait_until(lk, deadline, [&] { return !still_draining(); });
+    return still_draining();
 }
 
 void DrainState::wait_stopped() noexcept {

@@ -1248,6 +1248,77 @@ void test_drain_state_16_thread_concurrent_stress() {
     SEPPIA_TEST_EQ(drain.current_phase(), serve::ServerPhase::stopped);
 }
 
+void test_drain_state_wait_drain_non_draining_and_zero_timeout() {
+    // Case 1: loading -> enter_drain -> set_ready(true) -> try_admit -> wait_drain must NOT stall.
+    {
+        serve::DrainState drain(serve::ServerPhase::loading);
+        const uint64_t ep = drain.enter_drain();
+        drain.set_ready(true);
+        serve::DrainPin pin = drain.try_admit();
+        SEPPIA_TEST_CHECK(static_cast<bool>(pin));
+
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool timed_out = drain.wait_drain(ep, 2.0);
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+        SEPPIA_TEST_CHECK(!timed_out);
+        SEPPIA_TEST_CHECK(elapsed_ms < 50);
+    }
+
+    // Case 2: timeout_s == 0 agrees with timeout_s == 0.01 across active, cancelled, stale epoch,
+    // and stopped states.
+    {
+        const text::ChatFormat fmt = test::make_qwen4_chat_format();
+        serve::ModelSpec spec;
+        spec.id = "drain-zero-m1";
+        spec.device_indices = {0};
+        spec.max_model_len = 4096;
+        serve::RouterOptions ropts;
+        ropts.max_loaded_models = 1;
+        serve::ModelRouter router({spec}, ropts, [&](const serve::ModelSpec& s) -> serve::LoadedModel {
+            test::ContractConfig cfg = test::make_reply_cfg(s.id, fmt, "</think>ok<|im_end|>");
+            return {std::make_unique<test::ContractEngine>(std::move(cfg)), fmt};
+        });
+
+        serve::DrainState drain(serve::ServerPhase::ready);
+        serve::Metrics metrics;
+        serve::Admin admin(drain, router, nullptr, nullptr, nullptr, &metrics);
+
+        auto post_drain = [&](double timeout_s, CancelToken cancel = {}) {
+            serve::HttpRequest req;
+            req.method = "POST";
+            req.path = "/admin/drain";
+            req.body = Json{{"wait", true}, {"timeout_s", timeout_s}}.dump();
+            return admin.handle(req, {}, cancel);
+        };
+
+        serve::DrainPin pin = drain.try_admit();
+        SEPPIA_TEST_CHECK(static_cast<bool>(pin));
+        const uint64_t ep = drain.enter_drain(&metrics);
+
+        // Active draining with in-flight request: both 0 and 0.01 report timed_out=true.
+        SEPPIA_TEST_CHECK(Json::parse(post_drain(0.0).body).at("timed_out").get<bool>());
+        SEPPIA_TEST_CHECK(Json::parse(post_drain(0.01).body).at("timed_out").get<bool>());
+
+        // Cancelled token: both 0 and 0.01 report timed_out=false.
+        std::atomic<uint8_t> cancelled{static_cast<uint8_t>(CancelReason::client_disconnect)};
+        SEPPIA_TEST_CHECK(
+            !Json::parse(post_drain(0.0, CancelToken{&cancelled}).body).at("timed_out").get<bool>());
+        SEPPIA_TEST_CHECK(
+            !Json::parse(post_drain(0.01, CancelToken{&cancelled}).body).at("timed_out").get<bool>());
+
+        // Stale epoch: both 0 and 0.01 return false.
+        SEPPIA_TEST_CHECK(!drain.wait_drain(ep + 99, 0.0));
+        SEPPIA_TEST_CHECK(!drain.wait_drain(ep + 99, 0.01));
+
+        // Stopped state with held pin: both 0 and 0.01 report timed_out=false.
+        drain.mark_stopped();
+        SEPPIA_TEST_CHECK(!Json::parse(post_drain(0.0).body).at("timed_out").get<bool>());
+        SEPPIA_TEST_CHECK(!Json::parse(post_drain(0.01).body).at("timed_out").get<bool>());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1261,5 +1332,6 @@ int main() {
         test_f4d_admin_lora_jail_sigterm_fast_cancel_zdr_and_bias_verify();
         test_admin_direct_boundaries_and_drain_state();
         test_drain_state_16_thread_concurrent_stress();
+        test_drain_state_wait_drain_non_draining_and_zero_timeout();
     });
 }
