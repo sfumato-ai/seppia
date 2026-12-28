@@ -747,7 +747,7 @@ _PROTO_FINISH_MAP: dict[str, str] = {
 _PROTO_FILES_RE = re.compile(r"(?:^|/)src/serve/(?:openai|anthropic|completions|responses|protocol)\.cpp$")
 _AUTH_FILES_RE = re.compile(r"(?:^|/)src/serve/(?:auth\.h|http\.cpp|admin\.cpp|routes\.h)$")
 _MINMAX_FILES_RE = re.compile(
-    r"(?:^|/)src/(?:engine|gpu|tier|core/admission|models/common)/"
+    r"(?:^|/)src/(?:engine|mem|cuda|tier|models/common)/"
 )
 _ZDR_FILES_RE = re.compile(r"(?:^|/)src/(?:core/(?:log|perf)\.cpp|serve/)")
 

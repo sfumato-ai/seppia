@@ -2776,20 +2776,20 @@ void test_before_remap_fires_strictly_before_vmm_mutation() {
         .max_pages = 32,
         .target_pages = 16,
         .shrink = false,
+        .invalidate_before_remap = true,
         .device = 0,
         .budget = loan_budget(16 * k_gran),
     };
     const auto grow_plan = model::plan_elastic_step(grow_in, kv, {});
     SEPPIA_TEST_CHECK(!grow_plan.is_noop && grow_plan.fit);
 
-    std::vector<std::string_view> events;
-    const bool ran = model::commit_elastic_remap(
-        grow_plan, [&] { events.push_back("before_remap"); },
-        [&] { events.push_back("vmm_mutate"); });
-    SEPPIA_TEST_CHECK(ran);
-    SEPPIA_TEST_EQ(events.size(), 2u);
-    SEPPIA_TEST_EQ(events[0], std::string_view{"before_remap"});
-    SEPPIA_TEST_EQ(events[1], std::string_view{"vmm_mutate"});
+    model::ElasticStepper grow_stepper(grow_in);
+    model::ElasticObservation grow_obs{};
+    grow_obs.budget = grow_in.budget;
+    grow_obs.kv_planes = kv;
+    const model::ElasticCmd grow_cmd = grow_stepper.advance(grow_obs);
+    SEPPIA_TEST_EQ(grow_cmd.kind, model::ElasticCmdKind::commit_vmm);
+    SEPPIA_TEST_CHECK(grow_cmd.prepare_remap);
 
     const model::ElasticStepInput noop_in{
         .current_mapped_pages = 8,
@@ -2797,17 +2797,20 @@ void test_before_remap_fires_strictly_before_vmm_mutation() {
         .max_pages = 32,
         .target_pages = 8,
         .shrink = false,
+        .invalidate_before_remap = true,
         .device = 0,
         .budget = loan_budget(16 * k_gran),
     };
     const auto noop_plan = model::plan_elastic_step(noop_in, kv, {});
     SEPPIA_TEST_CHECK(noop_plan.is_noop);
-    events.clear();
-    const bool ran_noop = model::commit_elastic_remap(
-        noop_plan, [&] { events.push_back("before_remap"); },
-        [&] { events.push_back("vmm_mutate"); });
-    SEPPIA_TEST_CHECK(!ran_noop);
-    SEPPIA_TEST_CHECK(events.empty());
+
+    model::ElasticStepper noop_stepper(noop_in);
+    model::ElasticObservation noop_obs{};
+    noop_obs.budget = noop_in.budget;
+    noop_obs.kv_planes = kv;
+    const model::ElasticCmd noop_cmd = noop_stepper.advance(noop_obs);
+    SEPPIA_TEST_EQ(noop_cmd.kind, model::ElasticCmdKind::done);
+    SEPPIA_TEST_CHECK(!noop_cmd.prepare_remap);
 }
 
 void test_shrink_zero_cold_converges_below_floor() {

@@ -16,6 +16,8 @@ FAMILY_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 RESERVED_FAMILIES: frozenset[str] = frozenset({
     "common",
     "core",
+    "cuda",
+    "mem",
     "kernels",
     "nn",
     "lora",

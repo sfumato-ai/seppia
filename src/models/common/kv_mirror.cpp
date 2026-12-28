@@ -1,38 +1,14 @@
 #include "models/common/kv_mirror.h"
 
 #include "core/check.h"
+#include "core/checked.h"
 #include "core/math.h"
 
 #include <algorithm>
-#include <limits>
 #include <stdexcept>
 #include <utility>
 
 namespace seppia::model {
-namespace {
-
-std::size_t checked_mul_size(std::size_t a, std::size_t b, const char* msg) {
-    if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a) {
-        throw std::overflow_error(msg);
-    }
-    return a * b;
-}
-
-std::size_t checked_add_size(std::size_t a, std::size_t b, const char* msg) {
-    if (b > std::numeric_limits<std::size_t>::max() - a) {
-        throw std::overflow_error(msg);
-    }
-    return a + b;
-}
-
-std::size_t checked_align_up(std::size_t value, std::size_t align_bytes, const char* msg) {
-    if (align_bytes <= 1) return value;
-    const std::size_t rem = value % align_bytes;
-    if (rem == 0) return value;
-    return checked_add_size(value, align_bytes - rem, msg);
-}
-
-}  // namespace
 
 KvMirrorLayout plan_kv_mirror_layout(int max_pages, std::span<const KvResidentPlaneSpec> planes,
                                         int slab_pages, std::size_t plane_align_bytes) {
@@ -63,40 +39,26 @@ KvMirrorLayout plan_kv_mirror_layout(int max_pages, std::span<const KvResidentPl
         lay.aux_page_stride_bytes = spec.aux_page_stride_bytes;
         lay.sparse_block_tokens = spec.sparse_block_tokens;
 
-        cursor = checked_align_up(cursor, plane_align_bytes, "kv_mirror: k plane offset overflow");
+        cursor = checked::round_up(cursor, plane_align_bytes);
         lay.k_slab_offset_bytes = cursor;
-        cursor = checked_add_size(
-            cursor,
-            checked_mul_size(pages_u, spec.k_page_stride_bytes, "kv_mirror: k plane size overflow"),
-            "kv_mirror: slab offset overflow after k");
+        cursor = checked::add(cursor, checked::mul(pages_u, spec.k_page_stride_bytes));
 
         if (spec.v_page_stride_bytes > 0) {
-            cursor =
-                checked_align_up(cursor, plane_align_bytes, "kv_mirror: v plane offset overflow");
+            cursor = checked::round_up(cursor, plane_align_bytes);
             lay.v_slab_offset_bytes = cursor;
-            cursor = checked_add_size(
-                cursor,
-                checked_mul_size(pages_u, spec.v_page_stride_bytes,
-                                 "kv_mirror: v plane size overflow"),
-                "kv_mirror: slab offset overflow after v");
+            cursor = checked::add(cursor, checked::mul(pages_u, spec.v_page_stride_bytes));
         }
 
         if (spec.aux_page_stride_bytes > 0) {
-            cursor =
-                checked_align_up(cursor, plane_align_bytes, "kv_mirror: aux plane offset overflow");
+            cursor = checked::round_up(cursor, plane_align_bytes);
             lay.aux_slab_offset_bytes = cursor;
-            cursor = checked_add_size(
-                cursor,
-                checked_mul_size(pages_u, spec.aux_page_stride_bytes,
-                                 "kv_mirror: aux plane size overflow"),
-                "kv_mirror: slab offset overflow after aux");
+            cursor = checked::add(cursor, checked::mul(pages_u, spec.aux_page_stride_bytes));
         }
 
         out.layers.push_back(lay);
     }
 
-    out.slab_bytes =
-        checked_align_up(cursor, plane_align_bytes, "kv_mirror: total slab bytes overflow");
+    out.slab_bytes = checked::round_up(cursor, plane_align_bytes);
     SEPPIA_CHECK(out.slab_bytes > 0, "kv_mirror: slab_bytes must be positive");
     return out;
 }

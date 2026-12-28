@@ -4302,7 +4302,7 @@ std::vector<PrefillResult> Model::prefill_batch(std::span<const PrefillRequest> 
                                                        draft::Drafter* drafter) {
     if (reqs.empty()) return {};
     if (reqs.size() == 1) return {prefill(reqs[0], drafter)};
-    if (weights_->spill_moe != nullptr) return Model::prefill_batch(reqs, drafter);
+    if (weights_->spill_moe != nullptr) return models::Model::prefill_batch(reqs, drafter);
 
     const bool use_uva_ple = state_->has_ple && weights_->ple_uva.active();
     bool all_small_graphed =

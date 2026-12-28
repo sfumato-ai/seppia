@@ -65,7 +65,7 @@ python3 scripts/perf_lint.py --report
 
 - `device-sync`: `cudaDeviceSynchronize()` anywhere in `src/` or `include/`.
 - `hot-path-sync-alloc`: `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in runtime hot-path files (`src/nn/`, `src/lora/`, `src/models/`, `src/kernels/`, `src/tier/`, `src/edit/`, `src/engine/{live,session,validate}.*`).
-- `hot-event-sync`: raw `cudaEventSynchronize()` or host-side value-member `.sync()` / `.sync_noexcept()` in runtime hot-path files outside `__global__`/`__device__` bodies — route justified staging, readback, and teardown barriers through semantic helpers (`src/core/cuda_check.h` for `Stream` overloads; `src/core/stream.h` for `Event` overloads).
+- `hot-event-sync`: raw `cudaEventSynchronize()` or host-side value-member `.sync()` / `.sync_noexcept()` in runtime hot-path files outside `__global__`/`__device__` bodies — route justified staging, readback, and teardown barriers through semantic helpers (`src/cuda/check.h` for `Stream` overloads; `src/cuda/stream.h` for `Event` overloads).
 - `pdl-missing-wait`: `pdl_launch(kernel, ..., enable_pdl)` or `launch_pdl(kernel, ..., enable_pdl)` where `enable_pdl` is not literal `false`/`0` and the target `__global__` kernel (including local `auto fn = kernel<...>` aliases and transitive `__device__` helpers) never calls `pdl_wait()`, `pdl_wait_fenced()`, or `griddepcontrol.wait` — prevents `sm_90`/`sm_120` PDL read-before-write races.
 - `uncached-lt-heuristic`: `cublasLtMatmulAlgoGetHeuristic()` outside `src/kernels/blas/blas.cpp`.
 - `hot-getenv`: uncached `getenv()` / `std::getenv()` anywhere outside `src/cli/`, `src/engine/options.cpp`, and `src/core/os/`.
@@ -83,12 +83,12 @@ python3 scripts/perf_lint.py --report
 
 ### Zero-Pragma Cold-Path Helpers
 
-Do not annotate routine cold-path syncs or pinned allocations with inline `// perf-lint-ok:` pragmas. Route them through `src/core/` semantic helpers:
-- **`Stream` drains (`src/core/cuda_check.h`):** `cuda::sync_download(Stream)`, `cuda::sync_setup(Stream)`, `cuda::drain_teardown(Stream)`.
-- **`Event` drains (`src/core/stream.h`):** `cuda::sync_download(const Event&)`, `cuda::sync_stage(const Event&)`, `cuda::sync_setup(const Event&)`, `cuda::sync_diagnostic(const Event&)`, `cuda::drain_teardown(const Event&)`.
-- **Budget-checked pinning (`src/core/memory.h`):** `cuda::try_pin()`, `cuda::try_map()`.
+Do not annotate routine cold-path syncs or pinned allocations with inline `// perf-lint-ok:` pragmas. Route them through `src/cuda/` semantic helpers:
+- **`Stream` drains (`src/cuda/check.h`):** `cuda::sync_download(Stream)`, `cuda::sync_setup(Stream)`, `cuda::drain_teardown(Stream)`.
+- **`Event` drains (`src/cuda/stream.h`):** `cuda::sync_download(const Event&)`, `cuda::sync_stage(const Event&)`, `cuda::sync_setup(const Event&)`, `cuda::sync_diagnostic(const Event&)`, `cuda::drain_teardown(const Event&)`.
+- **Budget-checked pinning (`src/cuda/buffer.h`):** `cuda::try_pin()`, `cuda::try_map()`.
 
-Reserve `// perf-lint-ok: <reason>` strictly for genuinely irreducible `cudaDeviceSynchronize()` barriers — currently only cold VMM teardown before `cuMemUnmap` in `src/core/heap.cpp:373`.
+Reserve `// perf-lint-ok: <reason>` strictly for genuinely irreducible `cudaDeviceSynchronize()` barriers — currently only cold VMM teardown before `cuMemUnmap` in `src/cuda/heap.cpp`.
 
 GitHub Actions runs `python3 scripts/premerge_gate.py --mode lint` (including `style_scan.py --strict`, `perf_lint.py --strict`, and Python linter self-tests) automatically on every PR via `.github/workflows/ci.yml`.
 

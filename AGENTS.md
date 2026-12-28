@@ -32,7 +32,7 @@ Define each persona via `define_subagent` with its exact `docs/HOUSE/<NAME>.md` 
 
 Keep the layer dependency DAG strictly acyclic (full architecture & anti-slop rules live in [docs/CODING_STYLE.md](docs/CODING_STYLE.md) §1–2):
 `core/ -> cuda/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> serve/ -> cli/`
-(with pure-CPU side-branches `mem/`, `weights/`, `gpu/`, `tier/`, `edit/`, `text/`, `image/` feeding upward without cycles).
+(with pure-CPU side-branches `mem/`, `weights/`, `tier/`, `edit/`, `text/`, `image/` feeding upward without cycles).
 
 - **ONE `src/cuda/` hardware layer & ONE pure-CPU `src/mem/` owner:** All ML-free CUDA primitives live in `src/cuda/`; all memory headroom, pin-budget, and planning math live in `src/mem/`.
 - **Zero hard LOC caps:** Never cap file or function line counts (`<= 120 LOC`, forced `< 1000`-LOC splits). Keep cohesive logic together; split only on independent domains or uniform model phases.

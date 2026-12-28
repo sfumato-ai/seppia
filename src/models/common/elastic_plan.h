@@ -326,19 +326,6 @@ std::optional<ElasticStepPlan> plan_largest_fitting_grow(
     const ElasticStepInput& base, int min_pages, int max_pages,
     std::span<const KvPlaneSpec> kv_planes, std::span<const MoePlaneSpec> moe_planes);
 
-template <typename BeforeRemapFn, typename MutateVmmFn>
-bool commit_elastic_remap(const ElasticStepPlan& plan, BeforeRemapFn&& before_remap,  // dead-wiring-ok: test-hook
-                           MutateVmmFn&& mutate_vmm) {
-    if (plan.is_noop || !plan.fit) return false;
-    if constexpr (std::is_constructible_v<bool, const BeforeRemapFn&>) {
-        if (before_remap) before_remap();
-    } else {
-        before_remap();
-    }
-    mutate_vmm();
-    return true;
-}
-
 struct MoeCacheSnapshot {
     bool has_planes = false;
     bool is_degraded = false;
