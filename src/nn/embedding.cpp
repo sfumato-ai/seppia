@@ -96,7 +96,7 @@ bool stream_is_capturing(Stream stream) noexcept {
 }  // namespace
 
 void Embedding::forward(Ctx& c, const std::int32_t* token_ids, int tokens,
-                        Tensor<__nv_bfloat16> out) const {
+                        Tensor<Bf16> out) const {
     if (tokens < 0 || out.rows != tokens || out.cols != dim() || dim() <= 0) {
         throw std::invalid_argument("Embedding::forward(bf16): shape mismatch");
     }
@@ -110,7 +110,8 @@ void Embedding::forward(Ctx& c, const std::int32_t* token_ids, int tokens,
     gather.row_map = token_ids;
     kernels::dense::dequant_rows(gather, out.data, c.stream, table.rows);
     if (has_norm()) {
-        kernels::norm::rms_norm(out.data, norm_w, tokens, dim(), norm_eps, out.data, c.stream);
+        kernels::norm::rms_norm(detail::as_bf16(out.data), norm_w, tokens, dim(), norm_eps,
+                                detail::as_bf16(out.data), c.stream);
     }
 }
 
@@ -130,12 +131,12 @@ void Embedding::forward(Ctx& c, const std::int64_t* token_ids, int tokens,
 }
 
 void Embedding::forward_host(Ctx& c, std::span<const std::int32_t> host_token_ids,
-                             Tensor<__nv_bfloat16> out) const {
+                             Tensor<Bf16> out) const {
     const int tokens = static_cast<int>(host_token_ids.size());
     if (out.rows != tokens || out.cols != dim() || dim() <= 0) {
         throw std::invalid_argument("Embedding::forward_host: shape mismatch");
     }
-    if (table.format != weights::DenseFormat::bf16) {
+    if (table.format != weights::QuantFormat::bf16) {
         throw std::invalid_argument("Embedding::forward_host: requires bf16 host table");
     }
     if (tokens == 0 || c.is_measuring()) return;
@@ -143,8 +144,8 @@ void Embedding::forward_host(Ctx& c, std::span<const std::int32_t> host_token_id
         throw std::invalid_argument("Embedding::forward_host: null pointer");
     }
 
-    const auto* base = static_cast<const __nv_bfloat16*>(table.data);
-    const std::size_t row_bytes = std::size_t(dim()) * sizeof(__nv_bfloat16);
+    const auto* base = static_cast<const Bf16*>(table.data);
+    const std::size_t row_bytes = std::size_t(dim()) * sizeof(Bf16);
     for (int t = 0; t < tokens; ++t) {
         const std::int32_t id = host_token_ids[static_cast<std::size_t>(t)];
         if (id < 0 || id >= vocab_size()) {
@@ -171,7 +172,7 @@ void Embedding::forward_host(Ctx& c, std::span<const std::int32_t> host_token_id
                 for (int t0 = 0; t0 < tokens; t0 += rows_per_chunk) {
                     const int chunk = std::min(rows_per_chunk, tokens - t0);
                     auto slot = stage.ring.acquire();
-                    auto* dst = reinterpret_cast<__nv_bfloat16*>(slot.data());
+                    auto* dst = reinterpret_cast<Bf16*>(slot.data());
                     for (int i = 0; i < chunk; ++i) {
                         const std::int32_t id = host_token_ids[static_cast<std::size_t>(t0 + i)];
                         std::memcpy(dst + std::size_t(i) * std::size_t(dim()),
@@ -212,7 +213,8 @@ void Embedding::forward_host(Ctx& c, std::span<const std::int32_t> host_token_id
         }
     }
     if (has_norm()) {
-        kernels::norm::rms_norm(out.data, norm_w, tokens, dim(), norm_eps, out.data, c.stream);
+        kernels::norm::rms_norm(out.as<__nv_bfloat16>(), norm_w, tokens, dim(), norm_eps,
+                                out.as<__nv_bfloat16>(), c.stream);
     }
 }
 

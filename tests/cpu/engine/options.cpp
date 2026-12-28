@@ -8,7 +8,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "cli/plan_format.h"
 #include "engine/options.h"
 #include "gguf_writer.h"
@@ -153,7 +153,7 @@ void test_env_parsing() {
     SEPPIA_TEST_CHECK(opt.vision_path == std::filesystem::path("/tmp/mmproj.gguf"));
     SEPPIA_TEST_EQ(opt.device_index, 1);
     SEPPIA_TEST_CHECK(opt.preset == gpu::Preset::rtx_4090);
-    SEPPIA_TEST_CHECK(opt.overrides.dense == weights::DenseFormat::int8);
+    SEPPIA_TEST_CHECK(opt.overrides.dense == weights::QuantFormat::int8);
     SEPPIA_TEST_CHECK(opt.overrides.kv == kv::Format::k8v4);
     SEPPIA_TEST_CHECK(opt.overrides.ctx.has_value() && opt.overrides.ctx->mode == gpu::CtxMode::auto_fit);
     SEPPIA_TEST_EQ(opt.overrides.ctx->tokens, 262144);
@@ -213,7 +213,7 @@ void test_validation_and_resolve() {
         opt.preset = gpu::Preset::none;
         const ResolvedOptions res = resolve_options(opt, f4090);
         SEPPIA_TEST_CHECK(res.profile.vision_mode == gpu::VisionMode::resident &&
-                          res.profile.precision.dense == weights::DenseFormat::bf16 &&
+                          res.profile.precision.dense == weights::QuantFormat::bf16 &&
                           res.profile.precision.kv == kv::Format::fp8);
     }
     {
@@ -229,9 +229,9 @@ void test_validation_and_resolve() {
         opt.preset = gpu::Preset::auto_pick;
         const ResolvedOptions res = resolve_options(opt, f5090);
         SEPPIA_TEST_CHECK(res.profile.vision_mode == gpu::VisionMode::resident &&
-                          res.profile.precision.dense == weights::DenseFormat::fp8 &&
+                          res.profile.precision.dense == weights::QuantFormat::fp8 &&
                           res.profile.precision.kv == kv::Format::fp8 &&
-                          res.weight_policy.wproj[0] == weights::DenseFormat::fp8);
+                          res.weight_policy.wproj[0] == weights::QuantFormat::fp8);
     }
 }
 
@@ -239,28 +239,28 @@ void test_cli_quant_flags() {
     {
         const Options opt = parse_engine_args(
             {"seppia", "model", "--quant", "dense=int8", "--quant", "kv=k8v4", "--quant", "vision=fp8"});
-        SEPPIA_TEST_CHECK(opt.overrides.dense == weights::DenseFormat::int8 &&
+        SEPPIA_TEST_CHECK(opt.overrides.dense == weights::QuantFormat::int8 &&
                           opt.overrides.kv == kv::Format::k8v4 &&
-                          opt.overrides.vision == gpu::VisionFormat::fp8);
+                          opt.overrides.vision == weights::QuantFormat::fp8);
     }
     {
         const Options opt = parse_engine_args({"seppia", "model", "--quant=dense=bf16,kv=fp8,vision=bf16"});
-        SEPPIA_TEST_CHECK(opt.overrides.dense == weights::DenseFormat::bf16 &&
+        SEPPIA_TEST_CHECK(opt.overrides.dense == weights::QuantFormat::bf16 &&
                           opt.overrides.dense_repack == gpu::DenseRepackMode::native &&
                           opt.overrides.kv == kv::Format::fp8 &&
-                          opt.overrides.vision == gpu::VisionFormat::bf16);
+                          opt.overrides.vision == weights::QuantFormat::bf16);
     }
     {
         const Options opt_mx = parse_engine_args({"seppia", "model", "--quant", "vision=mxfp8"});
-        SEPPIA_TEST_CHECK(opt_mx.overrides.vision == gpu::VisionFormat::mxfp8);
+        SEPPIA_TEST_CHECK(opt_mx.overrides.vision == weights::QuantFormat::mxfp8);
         const Options opt_nv4 = parse_engine_args({"seppia", "model", "--quant", "vision=nvfp4"});
-        SEPPIA_TEST_CHECK(opt_nv4.overrides.vision == gpu::VisionFormat::nvfp4);
+        SEPPIA_TEST_CHECK(opt_nv4.overrides.vision == weights::QuantFormat::nvfp4);
         const Options opt_w4a8 = parse_engine_args({"seppia", "model", "--quant", "vision=w4a8"});
-        SEPPIA_TEST_CHECK(opt_w4a8.overrides.vision == gpu::VisionFormat::int4);
+        SEPPIA_TEST_CHECK(opt_w4a8.overrides.vision == weights::QuantFormat::int4);
         {
             test::ScopedEnv env_q("SEPPIA_QUANT", "vision=w4a8");
             const Options opt_env = parse_engine_args({"seppia", "model"});
-            SEPPIA_TEST_CHECK(opt_env.overrides.vision == gpu::VisionFormat::int4);
+            SEPPIA_TEST_CHECK(opt_env.overrides.vision == weights::QuantFormat::int4);
         }
     }
     {
@@ -273,7 +273,7 @@ void test_cli_quant_flags() {
                           opt_native.overrides.dense_repack == gpu::DenseRepackMode::native);
 
         const Options opt_fp8 = parse_engine_args({"seppia", "model", "--quant", "dense=fp8"});
-        SEPPIA_TEST_CHECK(opt_fp8.overrides.dense == weights::DenseFormat::fp8 &&
+        SEPPIA_TEST_CHECK(opt_fp8.overrides.dense == weights::QuantFormat::fp8 &&
                           opt_fp8.overrides.dense_repack == gpu::DenseRepackMode::fp8);
 
         const Options opt_auto =
@@ -306,10 +306,10 @@ void test_cli_quant_flags() {
         for (const auto& args : std::vector<std::vector<const char*>>{
                  {"seppia", "model"}, {"seppia", "model", "--quant", "vision=auto"}}) {
             const Options o = parse_engine_args(args);
-            SEPPIA_TEST_CHECK(resolve_options(o, f4090).profile.precision.vision == gpu::VisionFormat::auto_pick);
-            SEPPIA_TEST_CHECK(resolve_options(o, f3090).profile.precision.vision == gpu::VisionFormat::auto_pick);
+            SEPPIA_TEST_CHECK(!resolve_options(o, f4090).profile.precision.vision.has_value());
+            SEPPIA_TEST_CHECK(!resolve_options(o, f3090).profile.precision.vision.has_value());
         }
-        SEPPIA_TEST_CHECK(gpu::pick(f4090, gpu::Preset::auto_pick).precision.vision == gpu::VisionFormat::auto_pick);
+        SEPPIA_TEST_CHECK(!gpu::pick(f4090, gpu::Preset::auto_pick).precision.vision.has_value());
         SEPPIA_TEST_THROWS((void)resolve_options(parse_engine_args({"seppia", "model", "--quant", "vision=fp8"}), f3090),
                            std::invalid_argument);
     }
@@ -327,7 +327,7 @@ void test_cli_quant_flags() {
                           opt_df.drafter.max_tokens == 7);
         const Options opt_d4 = parse_engine_args(
             {"seppia", "model", "--quant", "draft=int4", "--min-confidence", "0.35", "--draft-tokens", "4"});
-        SEPPIA_TEST_CHECK(opt_d4.overrides.draft == weights::DenseFormat::int4 &&
+        SEPPIA_TEST_CHECK(opt_d4.overrides.draft == weights::QuantFormat::int4 &&
                           opt_d4.drafter.min_confidence_explicit && opt_d4.drafter.max_tokens_explicit &&
                           opt_d4.drafter.max_tokens == 4);
         SEPPIA_TEST_NEAR(opt_d4.drafter.min_confidence, 0.35f, 1e-6);
@@ -1012,7 +1012,7 @@ void test_cli_flag_fixes_and_subcommands() {
         const Options on = parse_engine_args({"seppia", "model", "--lm-head-q6"});
         SEPPIA_TEST_CHECK(on.lm_head_q6);
         const ResolvedOptions on_res = resolve_options(on, f4090);
-        SEPPIA_TEST_CHECK(on_res.weight_policy.head == weights::DenseFormat::q6_k);
+        SEPPIA_TEST_CHECK(on_res.weight_policy.head == weights::QuantFormat::q6_k);
         SEPPIA_TEST_CHECK(build_plan_request(on_res, false).lm_head_q6);
 
         const Options off = parse_engine_args({"seppia", "model", "--lm-head-q6", "--no-lm-head-q6"});
@@ -1022,10 +1022,10 @@ void test_cli_flag_fixes_and_subcommands() {
         const Options override_bf16 =
             parse_engine_args({"seppia", "model", "--lm-head-q6", "--layer-policy", "head:bf16"});
         const ResolvedOptions ov_res = resolve_options(override_bf16, f4090);
-        SEPPIA_TEST_CHECK(ov_res.weight_policy.head == weights::DenseFormat::bf16);
+        SEPPIA_TEST_CHECK(ov_res.weight_policy.head == weights::QuantFormat::bf16);
         SEPPIA_TEST_CHECK(!build_plan_request(ov_res, false).lm_head_q6);
         Options policy{};
-        policy.weight_overrides.head = weights::DenseFormat::q6_k;
+        policy.weight_overrides.head = weights::QuantFormat::q6_k;
         SEPPIA_TEST_CHECK(build_plan_request(resolve_options(policy, f4090), false).lm_head_q6);
     }
     {
@@ -1480,11 +1480,11 @@ void test_tela_cli_ux_and_safety() {
     {
         const Options q1 = parse_engine_args(
             {"seppia", "model", "--quant", "drafter=int4,exl3-dense=q8_0"});
-        SEPPIA_TEST_CHECK(q1.overrides.draft == weights::DenseFormat::int4 &&
+        SEPPIA_TEST_CHECK(q1.overrides.draft == weights::QuantFormat::int4 &&
                           q1.overrides.exl3_dense == weights::Exl3DenseMode::q8_0);
         const Options q2 = parse_engine_args(
             {"seppia", "model", "--quant", "draft=bf16,exl3_dense=native"});
-        SEPPIA_TEST_CHECK(q2.overrides.draft == weights::DenseFormat::bf16 &&
+        SEPPIA_TEST_CHECK(q2.overrides.draft == weights::QuantFormat::bf16 &&
                           q2.overrides.exl3_dense == weights::Exl3DenseMode::native);
         const std::string bad_dq = err_engine({"seppia", "model", "--quant", "drafter=fp8"});
         SEPPIA_TEST_CHECK(bad_dq.find("--quant") != std::string::npos &&
@@ -1492,9 +1492,9 @@ void test_tela_cli_ux_and_safety() {
 
         test::ScopedEnv e_q("SEPPIA_QUANT", "dense=int8,kv=k8v4,drafter=int4,exl3-dense=q8_0");
         const Options eq = options_from_env();
-        SEPPIA_TEST_CHECK(eq.overrides.dense == weights::DenseFormat::int8 &&
+        SEPPIA_TEST_CHECK(eq.overrides.dense == weights::QuantFormat::int8 &&
                           eq.overrides.kv == kv::Format::k8v4 &&
-                          eq.overrides.draft == weights::DenseFormat::int4 &&
+                          eq.overrides.draft == weights::QuantFormat::int4 &&
                           eq.overrides.exl3_dense == weights::Exl3DenseMode::q8_0);
 
         const Options u_norm =
@@ -1672,7 +1672,7 @@ void test_tela_cli_ux_and_safety() {
         SEPPIA_TEST_CHECK(val_err([](Options& o) { o.max_batch_slots = 99; }).find("--max-batch") !=
                           std::string::npos);
         SEPPIA_TEST_CHECK(
-            val_err([](Options& o) { o.overrides.draft = weights::DenseFormat::fp8; })
+            val_err([](Options& o) { o.overrides.draft = weights::QuantFormat::fp8; })
                 .find("--quant drafter=") != std::string::npos);
         SEPPIA_TEST_CHECK(
             val_err([](Options& o) { o.drafter.min_confidence = 2.0f; }).find("--min-confidence") !=
@@ -1988,10 +1988,10 @@ void test_auto_batch_kv_budget_and_elastic_spec_parity() {
     SEPPIA_TEST_CHECK(exp_res.resident_layers < 40);
 
     auto frozen = exp_resolved;
-    frozen.options.drafter.weight_format = weights::DenseFormat::int8;
+    frozen.options.drafter.weight_format = weights::QuantFormat::int8;
     const auto elastic_spec =
         plan_auto_spec(frozen, {.config = mcfg}, {draft::Kind::hybrid, {}}, 8);
-    SEPPIA_TEST_EQ(elastic_spec.drafter_format, weights::DenseFormat::int8);
+    SEPPIA_TEST_EQ(elastic_spec.drafter_format, weights::QuantFormat::int8);
     SEPPIA_TEST_EQ(elastic_spec.max_verify_nodes, 8);
 }
 
@@ -2037,8 +2037,8 @@ void test_v26_all_env_vars_models_config_and_peer_gpus() {
 
         const Options env_opt = options_from_env();
         SEPPIA_TEST_CHECK(!env_opt.use_pruned_unembed);
-        SEPPIA_TEST_EQ(env_opt.overrides.paths.l2_hints, gpu::L2HintMode::off);
-        SEPPIA_TEST_EQ(env_opt.overrides.paths.pdl, gpu::PdlMode::off);
+        SEPPIA_TEST_EQ(env_opt.overrides.paths.l2_evict_first, false);
+        SEPPIA_TEST_EQ(env_opt.overrides.paths.pdl, false);
         SEPPIA_TEST_EQ(env_opt.overrides.paths.moe_mma, gpu::MoeMmaPath::bf16_dequant);
         SEPPIA_TEST_CHECK(env_opt.drafter.host_codebooks.has_value() && *env_opt.drafter.host_codebooks);
         SEPPIA_TEST_CHECK(!env_opt.drafter.has_dflash2_suffix);
@@ -2515,11 +2515,11 @@ void test_cli_mutual_exclusion_help_parity() {
 
 void test_dense_native_policy_resolution() {
     const gpu::Facts f4060ti = make_gpu("NVIDIA GeForce RTX 4060 Ti", 8, 9, 34, 16, true);
-    const std::vector<std::pair<gpu::Facts, weights::DenseFormat>> gpus = {
-        {make_3090_facts(), weights::DenseFormat::int8},
-        {make_4090_facts(), weights::DenseFormat::int8},
-        {f4060ti, weights::DenseFormat::int8},
-        {make_5090_facts(), weights::DenseFormat::fp8},
+    const std::vector<std::pair<gpu::Facts, weights::QuantFormat>> gpus = {
+        {make_3090_facts(), weights::QuantFormat::int8},
+        {make_4090_facts(), weights::QuantFormat::int8},
+        {f4060ti, weights::QuantFormat::int8},
+        {make_5090_facts(), weights::QuantFormat::fp8},
     };
 
     const Options opt_auto = parse_engine_args({"seppia", "model"});
@@ -2534,26 +2534,26 @@ void test_dense_native_policy_resolution() {
         SEPPIA_TEST_CHECK(r_auto.profile.precision.dense == auto_dense);
 
         const ResolvedOptions r_native = resolve_options(opt_native, facts);
-        SEPPIA_TEST_CHECK(r_native.profile.precision.dense == weights::DenseFormat::bf16);
+        SEPPIA_TEST_CHECK(r_native.profile.precision.dense == weights::QuantFormat::bf16);
         SEPPIA_TEST_CHECK(build_plan_request(r_native, false).dense_repack ==
                           gpu::DenseRepackMode::native);
 
         const weights::Policy wp =
             weights::resolve(r_native.profile.precision.dense, false, {});
-        SEPPIA_TEST_CHECK(wp.embed == weights::DenseFormat::bf16);
-        SEPPIA_TEST_CHECK(wp.head == weights::DenseFormat::bf16);
+        SEPPIA_TEST_CHECK(wp.embed == weights::QuantFormat::bf16);
+        SEPPIA_TEST_CHECK(wp.head == weights::QuantFormat::bf16);
         for (std::size_t i = 0; i < wp.wproj.size(); ++i) {
-            SEPPIA_TEST_CHECK(wp.wproj[i] == weights::DenseFormat::bf16);
-            SEPPIA_TEST_CHECK(wp.wo[i] == weights::DenseFormat::bf16);
+            SEPPIA_TEST_CHECK(wp.wproj[i] == weights::QuantFormat::bf16);
+            SEPPIA_TEST_CHECK(wp.wo[i] == weights::QuantFormat::bf16);
         }
 
         const ResolvedOptions r_override_back = resolve_options(opt_int8_then_native, facts);
-        SEPPIA_TEST_CHECK(r_override_back.profile.precision.dense == weights::DenseFormat::bf16);
+        SEPPIA_TEST_CHECK(r_override_back.profile.precision.dense == weights::QuantFormat::bf16);
         SEPPIA_TEST_CHECK(build_plan_request(r_override_back, false).dense_repack ==
                           gpu::DenseRepackMode::native);
 
         const ResolvedOptions r_override_int8 = resolve_options(opt_native_then_int8, facts);
-        SEPPIA_TEST_CHECK(r_override_int8.profile.precision.dense == weights::DenseFormat::int8);
+        SEPPIA_TEST_CHECK(r_override_int8.profile.precision.dense == weights::QuantFormat::int8);
         SEPPIA_TEST_CHECK(build_plan_request(r_override_int8, false).dense_repack ==
                           gpu::DenseRepackMode::native);
     }
@@ -2577,7 +2577,7 @@ void test_dense_native_policy_resolution() {
             SEPPIA_TEST_CHECK(!opt.overrides.dense.has_value() &&
                               opt.overrides.dense_repack == gpu::DenseRepackMode::native);
             SEPPIA_TEST_CHECK(resolve_options(opt, f4060ti).profile.precision.dense ==
-                              weights::DenseFormat::bf16);
+                              weights::QuantFormat::bf16);
         }
         {
             EnvGuard g("SEPPIA_QUANT", "dense=native");
@@ -2585,15 +2585,15 @@ void test_dense_native_policy_resolution() {
             SEPPIA_TEST_CHECK(!opt.overrides.dense.has_value() &&
                               opt.overrides.dense_repack == gpu::DenseRepackMode::native);
             SEPPIA_TEST_CHECK(resolve_options(opt, f4060ti).profile.precision.dense ==
-                              weights::DenseFormat::bf16);
+                              weights::QuantFormat::bf16);
         }
     }
 }
 
 std::vector<draft::Placement> measure_fixture_drafter(const dflash2::PlacementInput& in) {
-    using weights::DenseFormat;
-    const std::size_t base_mib = in.format == DenseFormat::bf16 ? 384u :
-                                 in.format == DenseFormat::int8 ? 192u : 96u;
+    using weights::QuantFormat;
+    const std::size_t base_mib = in.format == QuantFormat::bf16 ? 384u :
+                                 in.format == QuantFormat::int8 ? 192u : 96u;
     const int ring = std::min(in.full_ring_cap, in.max_ctx_tokens);
     const auto slot = static_cast<std::size_t>(ring) * 2u * 2u * 64u * 4u;
     const auto bytes = base_mib * test_fixtures::k_mib + 2u * slot;
@@ -2649,12 +2649,12 @@ void test_nvfp4_snapshot() {
     const std::vector<std::byte> scales(128u * 96u / 16u);
     const float one = 1.0f;
     const auto scalar = std::as_bytes(std::span{&one, 1u});
-    const std::vector<safetensors::WriteTensor> tensors{
+    const std::vector<weights::safetensors::WriteTensor> tensors{
         {stem + "weight", Storage::u8, {128, 48}, codes},
         {stem + "weight_scale", Storage::fp8_e4m3, {128, 6}, scales},
         {stem + "weight_scale_2", Storage::f32, {}, scalar},
         {stem + "input_scale", Storage::f32, {}, scalar}};
-    safetensors::write_file(opts.model_path, tensors);
+    weights::safetensors::write_file(opts.model_path, tensors);
     PlanHardware hw{{test_fixtures::make_gpu_by_vram(96)}, test_fixtures::make_host()};
     for (const auto id : {models::ArchFamily::qwen4, models::ArchFamily::qwen35}) {
         const auto* family = models::find_family(id);
@@ -2701,7 +2701,7 @@ void test_planned_drafter_runtime_contract() {
                 ++repacked_heads;
                 auto q6 = hw;
                 q6.measure_drafter = [](const dflash2::PlacementInput& in) {
-                    SEPPIA_TEST_EQ(in.unembed.format, weights::DenseFormat::q6_k);
+                    SEPPIA_TEST_EQ(in.unembed.format, weights::QuantFormat::q6_k);
                     SEPPIA_TEST_EQ(in.unembed.layout, weights::DenseLayout::row_major);
                     SEPPIA_TEST_EQ(in.unembed.rows, in.target_vocab);
                     SEPPIA_TEST_EQ(in.unembed.group_elems, 0);
@@ -2710,7 +2710,7 @@ void test_planned_drafter_runtime_contract() {
                     return measure_fixture_drafter(in);
                 };
                 Options repack = automatic;
-                repack.weight_overrides.head = weights::DenseFormat::q6_k;
+                repack.weight_overrides.head = weights::QuantFormat::q6_k;
                 const auto choice = plan_model_memory(repack, capped, q6);
                 SEPPIA_TEST_CHECK(choice.plan.is_feasible && choice.plan.lm_head_q6);
             }
@@ -2748,8 +2748,8 @@ void test_planned_drafter_runtime_contract() {
             }
             opts.overrides.drafter.reset();
             opts.drafter.weights_path = dir;
-            for (const auto fmt : {weights::DenseFormat::bf16, weights::DenseFormat::int8,
-                                   weights::DenseFormat::int4}) {
+            for (const auto fmt : {weights::QuantFormat::bf16, weights::QuantFormat::int8,
+                                   weights::QuantFormat::int4}) {
                 opts.overrides.draft = fmt;
                 for (int tokens = 1; tokens <= 16; ++tokens) {
                     opts.drafter.max_tokens = tokens;
@@ -2870,14 +2870,14 @@ void test_embedded_drafter_discovery() {
             SEPPIA_TEST_EQ(automatic.plan.cards.front().scratch_and_graph_bytes,
                            disabled.plan.cards.front().scratch_and_graph_bytes);
             SEPPIA_TEST_EQ(automatic.plan.fitted_ctx_tokens, disabled.plan.fitted_ctx_tokens);
-            opts.overrides.draft = weights::DenseFormat::int8;
+            opts.overrides.draft = weights::QuantFormat::int8;
             SEPPIA_TEST_THROWS((void)plan_model_memory(opts, detected, hw), std::invalid_argument);
         }
     }
 }
 
 void test_drafter_candidate_boundaries() {
-    using weights::DenseFormat;
+    using weights::QuantFormat;
     test::TempDir tmp("seppia_candidate_caps");
     const auto dir = tmp.child("config.json").parent_path();
     const auto* family = models::find_family(models::ArchFamily::qwen4);
@@ -2889,7 +2889,7 @@ void test_drafter_candidate_boundaries() {
     Options opts{};
     opts.max_batch_slots = 1;
     opts.kv_grow = false;
-    opts.overrides.dense = DenseFormat::bf16;
+    opts.overrides.dense = QuantFormat::bf16;
     opts.overrides.is_embed_host = false;
     opts.overrides.ctx = parse_ctx_limit("1024");
     opts.drafter.weights_path = dir;
@@ -2905,7 +2905,7 @@ void test_drafter_candidate_boundaries() {
         }
         return low;
     };
-    constexpr std::array formats{DenseFormat::bf16, DenseFormat::int8, DenseFormat::int4};
+    constexpr std::array formats{QuantFormat::bf16, QuantFormat::int8, QuantFormat::int4};
     for (const bool host : {false, true}) {
         opts.drafter.host_codebooks = host;
         std::size_t previous = hw.devices.front().cuda_free_bytes;
@@ -2969,7 +2969,7 @@ void test_drafter_candidate_boundaries() {
     for (const int first : {16, 1008, 4080}) {
         for (int tokens = first; tokens < first + 33; ++tokens) {
             Options fixed = opts;
-            fixed.overrides.draft = DenseFormat::int8;
+            fixed.overrides.draft = QuantFormat::int8;
             fixed.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, tokens};
             fixed.vram_budget_bytes = minimum_budget(fixed, hw.devices.front().cuda_free_bytes);
             const auto exact = plan(fixed);
@@ -3033,7 +3033,7 @@ void test_drafter_candidate_boundaries() {
         PlanHardware drift = hw;
         drift.measure_drafter = [](const dflash2::PlacementInput& in) {
             auto choices = measure_fixture_drafter(in);
-            choices.front().format = DenseFormat::int4;
+            choices.front().format = QuantFormat::int4;
             return choices;
         };
         SEPPIA_TEST_THROWS((void)plan_model_memory(opts, detected, drift), std::logic_error);
@@ -3074,7 +3074,7 @@ void test_drafter_candidate_boundaries() {
                        std::string("off (unsupported drafter layout)"));
         for (const auto& force : std::array<void (*)(Options&), 9>{
                  [](Options& o) { o.overrides.drafter = draft::Kind::dflash2; },
-                 [](Options& o) { o.overrides.draft = DenseFormat::int4; },
+                 [](Options& o) { o.overrides.draft = QuantFormat::int4; },
                  [](Options& o) { o.drafter.weight_format_explicit = true; },
                  [](Options& o) { o.drafter.host_codebooks = false; },
                  [](Options& o) { o.drafter.max_tokens_explicit = true; },
@@ -3190,14 +3190,14 @@ void test_safetensors_drafter_diagnostics() {
 
     const auto write_dummy_safetensors = [](const std::filesystem::path& path) {
         const std::array<float, 4> vals{1.0f, 2.0f, 3.0f, 4.0f};
-        const safetensors::WriteTensor tensor{
+        const weights::safetensors::WriteTensor tensor{
             .name = "fc.weight",
             .storage = weights::Storage::f32,
             .shape = {2, 2},
             .data = std::as_bytes(std::span<const float>(vals)),
         };
         const StringMap<std::string> meta{{"format", "pt"}};
-        safetensors::write_file(path, std::span<const safetensors::WriteTensor>(&tensor, 1), meta);
+        weights::safetensors::write_file(path, std::span<const weights::safetensors::WriteTensor>(&tensor, 1), meta);
     };
 
     const auto model = tmp.child("Qwen4-35B-A3B.gguf");
@@ -3245,11 +3245,11 @@ void test_safetensors_drafter_diagnostics() {
         const auto renamed = valid_dir / "Qwen4-35B-A3B-Dflash2.safetensors";
         write_dummy_safetensors(renamed);
         SEPPIA_TEST_CHECK(dflash2::is_dflash2_checkpoint(renamed));
-        const auto meta = checkpoint::try_read_meta(renamed);
+        const auto meta = weights::checkpoint::try_read_meta(renamed);
         SEPPIA_TEST_CHECK(meta.has_value());
         const auto resolved = std::visit([](const auto& m) { return m.path; }, *meta);
         SEPPIA_TEST_CHECK(resolved == valid_dir);
-        const checkpoint::Bundle bundle(resolved);
+        const weights::checkpoint::Bundle bundle(resolved);
         SEPPIA_TEST_CHECK(bundle.find("fc.weight") != nullptr);
         for (const auto mode : {draft::Kind::hybrid, draft::Kind::dflash2}) {
             Options opts = make_base_opts(renamed);
@@ -3268,7 +3268,7 @@ void test_safetensors_drafter_diagnostics() {
         write_dummy_safetensors(standalone);
         write_dummy_safetensors(upper);
         SEPPIA_TEST_CHECK(!dflash2::is_dflash2_checkpoint(standalone));
-        SEPPIA_TEST_CHECK(!checkpoint::try_read_meta(standalone).has_value());
+        SEPPIA_TEST_CHECK(!weights::checkpoint::try_read_meta(standalone).has_value());
         for (const std::optional<draft::Kind> mode :
              {std::optional<draft::Kind>{draft::Kind::hybrid},
               std::optional<draft::Kind>{draft::Kind::dflash2}, std::optional<draft::Kind>{}}) {

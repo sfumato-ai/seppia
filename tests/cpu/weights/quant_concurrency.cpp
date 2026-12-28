@@ -1,5 +1,5 @@
 #include "core/perf.h"
-#include "models/common/nvfp4_reorder.h"
+#include "weights/nvfp4_reorder.h"
 #include "seppia/weights.h"
 #include "test_support.h"
 
@@ -106,7 +106,7 @@ void test_quant_host_unpack_concurrent_stress() {
             }
         }
         std::vector<float> ref(k_cols, 0.0f);
-        model::dequant_row_f32(k_fmts[idx], raw.data(), k_cols, ref.data());
+        weights::dequant_row_f32(k_fmts[idx], raw.data(), k_cols, ref.data());
         inputs.push_back(std::move(raw));
         refs.push_back(std::move(ref));
     }
@@ -126,13 +126,13 @@ void test_quant_host_unpack_concurrent_stress() {
                 for (int round = 0; round < 8; ++round) {
                     for (std::size_t i = 0; i < std::size(k_fmts); ++i) {
                         const std::size_t k = (i + static_cast<std::size_t>(t + round)) % std::size(k_fmts);
-                        model::dequant_row_f32(k_fmts[k], inputs[k].data(), k_cols, out.data());
+                        weights::dequant_row_f32(k_fmts[k], inputs[k].data(), k_cols, out.data());
                         if (std::memcmp(out.data(), refs[k].data(), k_cols * sizeof(float)) != 0) {
                             failures.fetch_add(1, std::memory_order_relaxed);
                             return;
                         }
                         if (k_fmts[k] == S::mxfp8_ggml) {
-                            model::unpack_mxfp8_ggml_row(inputs[k].data(), k_cols, mx_codes.data(),
+                            weights::unpack_mxfp8_ggml_row(inputs[k].data(), k_cols, mx_codes.data(),
                                                          mx_scales.data());
                         }
                     }

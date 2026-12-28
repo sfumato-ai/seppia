@@ -10,7 +10,7 @@
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
 #include "models/common/hybrid.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
 
@@ -79,7 +79,7 @@ void MtpBackend::stage_host_embed(nn::Ctx& c, std::span<const int32_t> toks,
                                   nn::TapScalar* dst_dev) const {
     const int hidden = rt_.config().hidden;
     const int vocab = rt_.weights().embed.rows;
-    if (rt_.weights().embed.format == weights::DenseFormat::bf16) {
+    if (rt_.weights().embed.format == weights::QuantFormat::bf16) {
         const std::size_t rb = static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16);
         const auto* const emb_base = static_cast<const std::byte*>(rt_.weights().embed.data);
         auto s = static_cast<cudaStream_t>(c.stream);
@@ -448,12 +448,12 @@ void MtpBackend::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* to
     const int hidden = rt_.config().hidden;
     const bool batched = (batch_slots_dev != nullptr);
     auto step_sc = c.scope();
-    std::optional<kernels::dense::Q8WorkspaceScope> q8_scope;
-    if (!c.is_measuring() && rt_.q8_workspace().data() != nullptr) {
-        q8_scope.emplace(rt_.q8_workspace().data(), rt_.q8_workspace().bytes());
+    if (!c.is_measuring() && rt_.q8_workspace().data() != nullptr && c.q8_ws.data == nullptr) {
+        c.q8_ws = {rt_.q8_workspace().data(), rt_.q8_workspace().bytes()};
     }
     nn::Tensor<__nv_bfloat16> h_cur{dev_h_cur_, rows, hidden};
-    emit_input_proj(c, rows, tok_dev, {}, host_emb_dev, h_in, h_cur);
+    emit_input_proj(c, rows, tok_dev, {}, reinterpret_cast<const __nv_bfloat16*>(host_emb_dev), h_in,
+                    h_cur);
     emit_layer(c, h_cur, 0, 0, solo_pos_dev, batch_slots_dev, batch_rope_off_dev);
     auto final_h = c.alloc<__nv_bfloat16>(rows, hidden);
     if (!c.is_measuring()) {
@@ -476,9 +476,8 @@ void MtpBackend::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, cons
     const FullAttnWeights& aw = lw.attn;
 
     auto sc = c.scope();
-    std::optional<kernels::dense::Q8WorkspaceScope> q8_scope;
-    if (!c.is_measuring() && rt_.q8_workspace().data() != nullptr) {
-        q8_scope.emplace(rt_.q8_workspace().data(), rt_.q8_workspace().bytes());
+    if (!c.is_measuring() && rt_.q8_workspace().data() != nullptr && c.q8_ws.data == nullptr) {
+        c.q8_ws = {rt_.q8_workspace().data(), rt_.q8_workspace().bytes()};
     }
     auto h = c.alloc<__nv_bfloat16>(tokens, hidden);
     auto x = c.alloc<__nv_bfloat16>(tokens, hidden);
@@ -575,9 +574,8 @@ void MtpBackend::emit_kv_only_slots(nn::Ctx& c, int total_rows, int bucket_slots
     const FullAttnWeights& aw = lw.attn;
 
     auto sc = c.scope();
-    std::optional<kernels::dense::Q8WorkspaceScope> q8_scope;
-    if (!c.is_measuring() && rt_.q8_workspace().data() != nullptr) {
-        q8_scope.emplace(rt_.q8_workspace().data(), rt_.q8_workspace().bytes());
+    if (!c.is_measuring() && rt_.q8_workspace().data() != nullptr && c.q8_ws.data == nullptr) {
+        c.q8_ws = {rt_.q8_workspace().data(), rt_.q8_workspace().bytes()};
     }
     auto h = c.alloc<__nv_bfloat16>(total_rows, hidden);
     auto x = c.alloc<__nv_bfloat16>(total_rows, hidden);

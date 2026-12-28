@@ -3,7 +3,7 @@
 #include "cuda/buffer.h"
 #include "cuda/stream.h"
 #include "models/common/vision/layout.h"
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"
 
@@ -112,16 +112,16 @@ class LayerStreamer {
     bool has_active_pin_ = false;
 };
 
-const checkpoint::TensorInfo& require_first(const checkpoint::Bundle& b,
+const weights::checkpoint::TensorInfo& require_first(const weights::checkpoint::Bundle& b,
                                             std::initializer_list<std::string_view> names,
                                             const char* prefix);
-std::vector<float> read_f32(const checkpoint::Bundle& b,
+std::vector<float> read_f32(const weights::checkpoint::Bundle& b,
                             std::initializer_list<std::string_view> names,
                             std::size_t expected_numel, const char* prefix);
 void copy_f32_padded(std::byte* base, std::size_t off, const std::vector<float>& vals,
                      std::size_t padded_count) noexcept;
 
-void quantize_row_8bit(const float* src, std::size_t cols, gpu::VisionFormat fmt, uint8_t* dst,
+void quantize_row_8bit(const float* src, std::size_t cols, weights::QuantFormat fmt, uint8_t* dst,
                        float* out_scales) noexcept;
 void quantize_row_fp8_per_row(const float* src, std::size_t cols, uint8_t* dst,
                               float& out_row_scale) noexcept;
@@ -132,9 +132,9 @@ void quantize_row_nvfp4(const float* src, std::size_t cols, uint8_t* dst, uint8_
 void quantize_row_int4(const float* src, std::size_t cols, uint8_t* dst, float* out_group_scales,
                        float& out_row_scale, float& out_inv_row_scale) noexcept;
 
-void pack_matrix(const checkpoint::Bundle& b, std::initializer_list<std::string_view> names,
+void pack_matrix(const weights::checkpoint::Bundle& b, std::initializer_list<std::string_view> names,
                  std::size_t src_rows, std::size_t src_cols, std::size_t dst_rows,
-                 std::size_t dst_cols, gpu::VisionFormat fmt, std::byte* dst_w, float* dst_scale,
+                 std::size_t dst_cols, weights::QuantFormat fmt, std::byte* dst_w, float* dst_scale,
                  float* dst_row_scale, float* dst_inv_row_scale, const char* prefix);
 
 void run_parallel_load(int num_layers, const std::function<void(int)>& load_layer,

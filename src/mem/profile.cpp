@@ -61,10 +61,6 @@ constexpr bool supports_l2_persist(const Facts& facts) noexcept {
            facts.persisting_l2_max_bytes >= k_min_l2_persist_max_bytes;
 }
 
-constexpr int moe_down_tiles(const ModelConfig& model) noexcept {
-    return model.hidden > 0 ? math::ceil_div(model.hidden, 16) : 0;
-}
-
 constexpr std::size_t slide_bias_1024_bytes(const ModelConfig& model) noexcept {
     return std::size_t{1024} * static_cast<std::size_t>(model.q_heads) * std::size_t{1024} *
            sizeof(uint16_t);
@@ -75,23 +71,14 @@ constexpr bool is_tested_arch(const Facts& f) noexcept {
     return cc == 86 || cc == 89 || cc == 120;
 }
 
-bool split_mxfp8_down(const Facts& f, const ModelConfig& model) noexcept {
-    if (f.has_clusters || f.cc() >= 90 || f.sms <= 0) return false;
-    const int tiles = moe_down_tiles(model);
-    return tiles > 0 && (tiles % f.sms) < (f.sms / 2);
-}
-
 Paths default_paths(const Facts& facts, const ModelConfig& model) noexcept {
     Paths paths{};
     paths.attn = facts.has_clusters ? AttnPath::cluster_reduce : AttnPath::atomic_reduce;
     paths.dense_m1 = DenseM1Path::auto_pick;
     paths.dense_mma = facts.has_block_scaled_mma ? DenseMmaPath::block_scaled_120a
                                                  : DenseMmaPath::bf16_dequant;
-    paths.moe_down_nvfp4 = (facts.has_clusters || facts.cc() >= 90)
-                               ? MoeDownPath::fused_persistent
-                               : MoeDownPath::split_k;
-    paths.moe_down_mxfp8 =
-        split_mxfp8_down(facts, model) ? MoeDownPath::split_k : MoeDownPath::fused_persistent;
+    paths.moe_down = (facts.has_clusters || facts.cc() >= 90) ? MoeDownPath::fused_persistent
+                                                              : MoeDownPath::split_k;
     paths.moe_mma = facts.has_block_scaled_mma ? MoeMmaPath::block_scaled_120a
                                                : MoeMmaPath::bf16_dequant;
     paths.prefill_gemm =
@@ -100,10 +87,9 @@ Paths default_paths(const Facts& facts, const ModelConfig& model) noexcept {
                                 ? SlidingPrefillPath::split_1024_l2
                                 : SlidingPrefillPath::whole_chunk;
     paths.gates_router = GatesRouterPath::non_coop;
-    paths.l2_hints = facts.has_l2_evict_first ? L2HintMode::evict_first : L2HintMode::off;
-    paths.l2_persist =
-        supports_l2_persist(facts) ? L2PersistMode::active_state : L2PersistMode::off;
-    paths.pdl = facts.has_pdl ? PdlMode::on : PdlMode::off;
+    paths.l2_evict_first = facts.has_l2_evict_first;
+    paths.l2_persist_state = supports_l2_persist(facts);
+    paths.pdl = facts.has_pdl;
     return paths;
 }
 
@@ -111,16 +97,15 @@ Profile build_preset(const Facts& facts, Preset preset, Support support,
                      const ModelConfig& model) noexcept {
     Profile p{};
     p.support = support;
-    p.precision.w13_expert = weights::ExpertFormat::nvfp4;
-    p.precision.w2_expert = weights::ExpertFormat::nvfp4;
-    p.precision.vision = VisionFormat::auto_pick;
+    p.precision.w13_expert = weights::QuantFormat::nvfp4;
+    p.precision.w2_expert = weights::QuantFormat::nvfp4;
+    p.precision.vision = std::nullopt;
 
     if (preset == Preset::none) {
-        p.precision.dense = weights::DenseFormat::bf16;
+        p.precision.dense = weights::QuantFormat::bf16;
         p.precision.kv = facts.has_fp8 ? kv::Format::fp8 : kv::Format::int8;
         p.precision.paths.gates_router = GatesRouterPath::non_coop;
-        p.precision.paths.l2_hints =
-            facts.has_l2_evict_first ? L2HintMode::evict_first : L2HintMode::off;
+        p.precision.paths.l2_evict_first = facts.has_l2_evict_first;
         p.ctx = CtxLimit{CtxMode::fixed, 65536};
         p.prefill_chunk_tokens = 2048;
         p.drafter = draft::Kind::none;
@@ -133,10 +118,9 @@ Profile build_preset(const Facts& facts, Preset preset, Support support,
 
     switch (preset) {
         case Preset::rtx_3090:
-            p.precision.dense = weights::DenseFormat::int8;
+            p.precision.dense = weights::QuantFormat::int8;
             p.precision.kv = kv::Format::k8v4;
-            p.precision.paths.moe_down_nvfp4 = MoeDownPath::split_k;
-            p.precision.paths.moe_down_mxfp8 = MoeDownPath::fused_persistent;
+            p.precision.paths.moe_down = MoeDownPath::split_k;
             p.precision.paths.prefill_gemm = PrefillGemmPath::heuristic;
             p.precision.paths.sliding_prefill = SlidingPrefillPath::whole_chunk;
             p.ctx = CtxLimit::auto_uncapped();
@@ -147,10 +131,9 @@ Profile build_preset(const Facts& facts, Preset preset, Support support,
             break;
 
         case Preset::rtx_4090:
-            p.precision.dense = weights::DenseFormat::int8;
+            p.precision.dense = weights::QuantFormat::int8;
             p.precision.kv = kv::Format::k8v4;
-            p.precision.paths.moe_down_nvfp4 = MoeDownPath::split_k;
-            p.precision.paths.moe_down_mxfp8 = MoeDownPath::split_k;
+            p.precision.paths.moe_down = MoeDownPath::split_k;
             p.precision.paths.prefill_gemm = PrefillGemmPath::pinned_algo;
             p.precision.paths.sliding_prefill = SlidingPrefillPath::split_1024_l2;
             p.ctx = CtxLimit::auto_uncapped();
@@ -161,10 +144,9 @@ Profile build_preset(const Facts& facts, Preset preset, Support support,
             break;
 
         case Preset::rtx_5090:
-            p.precision.dense = weights::DenseFormat::fp8;
+            p.precision.dense = weights::QuantFormat::fp8;
             p.precision.kv = kv::Format::fp8;
-            p.precision.paths.moe_down_nvfp4 = MoeDownPath::fused_persistent;
-            p.precision.paths.moe_down_mxfp8 = MoeDownPath::fused_persistent;
+            p.precision.paths.moe_down = MoeDownPath::fused_persistent;
             p.precision.paths.prefill_gemm = PrefillGemmPath::heuristic;
             p.precision.paths.sliding_prefill =
                 (facts.l2_bytes == 0 || facts.l2_bytes >= slide_bias_1024_bytes(model))
@@ -180,7 +162,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support,
         case Preset::auto_pick:
             if (facts.vram_bytes >= 30 * k_gib) {
                 p.precision.dense =
-                    facts.has_fp8 ? weights::DenseFormat::fp8 : weights::DenseFormat::bf16;
+                    facts.has_fp8 ? weights::QuantFormat::fp8 : weights::QuantFormat::bf16;
                 p.precision.kv = facts.has_fp8 ? kv::Format::fp8 : kv::Format::int8;
                 p.ctx = CtxLimit::auto_uncapped();
                 p.prefill_chunk_tokens = (facts.cc() >= 120)
@@ -191,8 +173,8 @@ Profile build_preset(const Facts& facts, Preset preset, Support support,
                 p.vision_mode = VisionMode::resident;
             } else {
                 p.precision.dense = (facts.cc() >= 120 && facts.has_fp8)
-                                        ? weights::DenseFormat::fp8
-                                        : weights::DenseFormat::int8;
+                                        ? weights::QuantFormat::fp8
+                                        : weights::QuantFormat::int8;
                 p.precision.kv = kv::Format::k8v4;
                 p.ctx = CtxLimit::auto_uncapped();
                 p.prefill_chunk_tokens = default_sub30g_prefill_chunk(facts, model);
@@ -224,13 +206,13 @@ const char* unsupported_path_reason(const Paths& paths, const Facts& facts) noex
     if (paths.moe_mma == MoeMmaPath::block_scaled_120a && !facts.has_block_scaled_mma) {
         return "gpu::pick: block_scaled_120a requires sm_120a";
     }
-    if (paths.l2_hints == L2HintMode::evict_first && !facts.has_l2_evict_first) {
+    if (paths.l2_evict_first && !facts.has_l2_evict_first) {
         return "gpu::pick: l2_hints=evict_first is unsupported on this GPU/driver";
     }
-    if (paths.l2_persist == L2PersistMode::active_state && !supports_l2_persist(facts)) {
+    if (paths.l2_persist_state && !supports_l2_persist(facts)) {
         return "gpu::pick: l2_persist=active_state requires >= 32 MiB L2 and >= 16 MiB persisting L2";
     }
-    if (paths.pdl == PdlMode::on && !facts.has_pdl) {
+    if (paths.pdl && !facts.has_pdl) {
         return "gpu::pick: pdl=on requires sm_90+";
     }
     return nullptr;
@@ -242,20 +224,18 @@ bool is_supported(kv::Format fmt, const Facts& facts) noexcept {
     return !kv::spec(fmt).is_hw_fp8_required || facts.has_fp8;
 }
 
-bool is_supported(weights::DenseFormat fmt, const Facts& facts) noexcept {
-    if (fmt == weights::DenseFormat::fp8) return facts.has_fp8;
-    return true;
-}
-
-bool is_supported(weights::ExpertFormat fmt, const Facts& facts) noexcept {
-    (void)fmt;
-    (void)facts;
-    return true;
-}
-
-bool is_supported(VisionFormat fmt, const Facts& facts) noexcept {
-    if (fmt == VisionFormat::fp8) return facts.has_fp8;
-    return true;
+bool is_supported(weights::QuantFormat fmt, weights::Role role, const Facts& facts) noexcept {
+    switch (role) {
+        case weights::Role::dense:
+            if (!weights::has_cap(fmt, weights::QuantCap::dense)) return false;
+            return fmt != weights::QuantFormat::fp8 || facts.has_fp8;
+        case weights::Role::expert:
+            return weights::has_cap(fmt, weights::QuantCap::expert);
+        case weights::Role::vision:
+            if (!weights::has_cap(fmt, weights::QuantCap::vision)) return false;
+            return fmt != weights::QuantFormat::fp8 || facts.has_fp8;
+    }
+    return false;
 }
 
 bool is_supported(const Paths& paths, const Facts& facts) noexcept {
@@ -269,13 +249,13 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides,
     Profile p = build_preset(facts, preset, sup, model);
 
     if (overrides.dense) {
-        if (!is_supported(*overrides.dense, facts)) {
+        if (!is_supported(*overrides.dense, weights::Role::dense, facts)) {
             throw std::invalid_argument("gpu::pick: unsupported dense format '" +
                                         std::string(weights::name_of(*overrides.dense)) + "'");
         }
         p.precision.dense = *overrides.dense;
     } else if (overrides.dense_repack == DenseRepackMode::native) {
-        p.precision.dense = weights::DenseFormat::bf16;
+        p.precision.dense = weights::QuantFormat::bf16;
     }
     if (overrides.kv) {
         if (!is_supported(*overrides.kv, facts)) {
@@ -285,9 +265,9 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides,
         p.precision.kv = *overrides.kv;
     }
     if (overrides.vision) {
-        if (!is_supported(*overrides.vision, facts)) {
+        if (!is_supported(*overrides.vision, weights::Role::vision, facts)) {
             throw std::invalid_argument("gpu::pick: unsupported vision format '" +
-                                        std::string(name_of(*overrides.vision)) + "'");
+                                        std::string(weights::name_of(*overrides.vision)) + "'");
         }
         p.precision.vision = *overrides.vision;
     }
@@ -319,16 +299,15 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides,
     if (po.attn) p.precision.paths.attn = *po.attn;
     if (po.dense_m1) p.precision.paths.dense_m1 = *po.dense_m1;
     if (po.dense_mma) p.precision.paths.dense_mma = *po.dense_mma;
-    if (po.moe_down_nvfp4) p.precision.paths.moe_down_nvfp4 = *po.moe_down_nvfp4;
-    if (po.moe_down_mxfp8) p.precision.paths.moe_down_mxfp8 = *po.moe_down_mxfp8;
+    if (po.moe_down) p.precision.paths.moe_down = *po.moe_down;
     if (po.moe_mma) p.precision.paths.moe_mma = *po.moe_mma;
     if (po.prefill_gemm) p.precision.paths.prefill_gemm = *po.prefill_gemm;
     if (po.sliding_prefill) p.precision.paths.sliding_prefill = *po.sliding_prefill;
     if (po.gates_router) p.precision.paths.gates_router = *po.gates_router;
-    if (po.l2_hints) p.precision.paths.l2_hints = *po.l2_hints;
+    if (po.l2_evict_first) p.precision.paths.l2_evict_first = *po.l2_evict_first;
     if (po.pdl) p.precision.paths.pdl = *po.pdl;
 
-    if (!is_supported(p.precision.dense, facts)) {
+    if (!is_supported(p.precision.dense, weights::Role::dense, facts)) {
         throw std::invalid_argument("gpu::pick: unsupported dense format '" +
                                     std::string(weights::name_of(p.precision.dense)) +
                                     "' on sm_" + std::to_string(facts.cc()));
@@ -338,12 +317,12 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides,
                                     std::string(kv::name_of(p.precision.kv)) +
                                     "' on sm_" + std::to_string(facts.cc()));
     }
-    if (!is_supported(p.precision.vision, facts)) {
+    if (p.precision.vision && !is_supported(*p.precision.vision, weights::Role::vision, facts)) {
         throw std::invalid_argument("gpu::pick: unsupported vision format '" +
-                                    std::string(name_of(p.precision.vision)) +
+                                    std::string(weights::name_of(*p.precision.vision)) +
                                     "' on sm_" + std::to_string(facts.cc()));
     }
-    if (p.precision.paths.l2_hints == L2HintMode::evict_first && !facts.has_l2_evict_first) {
+    if (p.precision.paths.l2_evict_first && !facts.has_l2_evict_first) {
         throw std::invalid_argument("gpu::pick: l2_hints=evict_first is unsupported (" +
                                     l2_hints_off_reason(facts) + ")");
     }
@@ -418,7 +397,7 @@ std::string describe(const Precision& p) {
     }
     out.append(" kv=");
     out.append(kv::name_of(p.kv));
-    if (p.w13_expert == weights::ExpertFormat::exl3 || p.dense == weights::DenseFormat::exl3 ||
+    if (p.w13_expert == weights::QuantFormat::exl3 || p.dense == weights::QuantFormat::exl3 ||
         p.exl3_dense != weights::Exl3DenseMode::native) {
         out.append(" exl3_dense=");
         out.append(weights::name_of(p.exl3_dense));

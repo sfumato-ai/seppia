@@ -63,30 +63,30 @@ struct VitMergerLayout : vision_host::TowerLayout {
     VisionEpilogueOffsets epilogue{};
 };
 
-constexpr bool fmt_has_group_scales(gpu::VisionFormat fmt) noexcept {
-    return fmt == gpu::VisionFormat::int8 || fmt == gpu::VisionFormat::int4 ||
-           fmt == gpu::VisionFormat::mxfp8 || fmt == gpu::VisionFormat::nvfp4;
+constexpr bool fmt_has_group_scales(weights::QuantFormat fmt) noexcept {
+    return fmt == weights::QuantFormat::int8 || fmt == weights::QuantFormat::int4 ||
+           fmt == weights::QuantFormat::mxfp8 || fmt == weights::QuantFormat::nvfp4;
 }
 
-constexpr bool fmt_has_row_scales(gpu::VisionFormat fmt) noexcept {
-    return fmt == gpu::VisionFormat::fp8 || fmt == gpu::VisionFormat::mxfp8 ||
-           fmt == gpu::VisionFormat::nvfp4 || fmt == gpu::VisionFormat::int4;
+constexpr bool fmt_has_row_scales(weights::QuantFormat fmt) noexcept {
+    return fmt == weights::QuantFormat::fp8 || fmt == weights::QuantFormat::mxfp8 ||
+           fmt == weights::QuantFormat::nvfp4 || fmt == weights::QuantFormat::int4;
 }
 
-constexpr bool fmt_has_inv_row_scales(gpu::VisionFormat fmt) noexcept {
-    return fmt == gpu::VisionFormat::mxfp8 || fmt == gpu::VisionFormat::nvfp4 ||
-           fmt == gpu::VisionFormat::int4;
+constexpr bool fmt_has_inv_row_scales(weights::QuantFormat fmt) noexcept {
+    return fmt == weights::QuantFormat::mxfp8 || fmt == weights::QuantFormat::nvfp4 ||
+           fmt == weights::QuantFormat::int4;
 }
 
-constexpr std::size_t group_scale_bytes(std::size_t rows, std::size_t cols, gpu::VisionFormat fmt) noexcept {
-    if (fmt == gpu::VisionFormat::int8) return rows * (cols / vision_kernels::k_weight_group) * sizeof(float);
-    if (fmt == gpu::VisionFormat::int4) return rows * (cols / vision_kernels::k_int4_group) * sizeof(float);
-    if (fmt == gpu::VisionFormat::mxfp8) return rows * (cols / vision_kernels::k_mxfp8_group);
-    if (fmt == gpu::VisionFormat::nvfp4) return rows * (cols / vision_kernels::k_nvfp4_group);
+constexpr std::size_t group_scale_bytes(std::size_t rows, std::size_t cols, weights::QuantFormat fmt) noexcept {
+    if (fmt == weights::QuantFormat::int8) return rows * (cols / vision_kernels::k_weight_group) * sizeof(float);
+    if (fmt == weights::QuantFormat::int4) return rows * (cols / vision_kernels::k_int4_group) * sizeof(float);
+    if (fmt == weights::QuantFormat::mxfp8) return rows * (cols / vision_kernels::k_mxfp8_group);
+    if (fmt == weights::QuantFormat::nvfp4) return rows * (cols / vision_kernels::k_nvfp4_group);
     return 0;
 }
 
-inline VitMergerLayout plan_vision_weights(gpu::VisionFormat format) {
+inline VitMergerLayout plan_vision_weights(weights::QuantFormat format) {
     VitMergerLayout w{};
     w.format = format;
     const bool has_scales = fmt_has_group_scales(w.format);
@@ -150,7 +150,7 @@ inline VitMergerLayout plan_vision_weights(gpu::VisionFormat format) {
     return w;
 }
 
-inline bool has_merger(const checkpoint::Bundle& bundle, int hidden) {
+inline bool has_merger(const weights::checkpoint::Bundle& bundle, int hidden) {
     return hidden == vision_kernels::k_llm_hidden &&
            vision_host::find_first(bundle, {"model.visual.patch_embed.proj.weight",
                                             "visual.patch_embed.proj.weight", "v.patch_embd.weight"}) &&

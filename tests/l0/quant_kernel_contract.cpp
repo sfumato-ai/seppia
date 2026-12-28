@@ -59,8 +59,8 @@ namespace moe = seppia::kernels::moe;
 
 enum class QuantTier : uint8_t { bf16, b8, b4, b1_3, exl3 };
 
-constexpr QuantTier dense_quant_tier(weights::DenseFormat fmt) noexcept {
-    using F = weights::DenseFormat;
+constexpr QuantTier dense_quant_tier(weights::QuantFormat fmt) noexcept {
+    using F = weights::QuantFormat;
     switch (fmt) {
         case F::bf16:
             return QuantTier::bf16;
@@ -97,6 +97,17 @@ constexpr QuantTier dense_quant_tier(weights::DenseFormat fmt) noexcept {
             return QuantTier::b1_3;
         case F::exl3:
             return QuantTier::exl3;
+        case F::f32:
+        case F::f16:
+        case F::fp8_e5m2:
+        case F::mxfp6_e3m2:
+        case F::mxfp6_e2m3:
+        case F::aqlm:
+        case F::tq1_0:
+        case F::tq2_0:
+        case F::q8_1:
+        case F::q8_k:
+            return QuantTier::b1_3;
     }
     return QuantTier::b1_3;
 }
@@ -116,14 +127,20 @@ constexpr double e2e_fidelity_bar(QuantTier tier) noexcept {
     return 2e-1;
 }
 
-constexpr bool expect_dense_supported(const gpu::Facts& facts, weights::DenseFormat fmt) noexcept {
+constexpr bool expect_quant_supported(const gpu::Facts& facts, weights::QuantFormat fmt,
+                                      weights::Role role) noexcept {
     if (facts.cc() < 80) return false;
-    return fmt != weights::DenseFormat::fp8 || facts.has_fp8;
-}
-
-constexpr bool expect_expert_supported(const gpu::Facts& facts,
-                                       weights::ExpertFormat /*fmt*/) noexcept {
-    return facts.cc() >= 80;
+    switch (role) {
+        case weights::Role::dense:
+            return weights::has_cap(fmt, weights::QuantCap::dense) &&
+                   (fmt != weights::QuantFormat::fp8 || facts.has_fp8);
+        case weights::Role::expert:
+            return weights::has_cap(fmt, weights::QuantCap::expert);
+        case weights::Role::vision:
+            return weights::has_cap(fmt, weights::QuantCap::vision) &&
+                   (fmt != weights::QuantFormat::fp8 || facts.has_fp8);
+    }
+    return false;
 }
 
 constexpr bool expect_kv_supported(const gpu::Facts& facts, kv::Format fmt) noexcept {
@@ -131,8 +148,8 @@ constexpr bool expect_kv_supported(const gpu::Facts& facts, kv::Format fmt) noex
     return !kv::spec(fmt).is_hw_fp8_required || facts.has_fp8;
 }
 
-constexpr bool is_dp4a_dense(weights::DenseFormat fmt) noexcept {
-    using F = weights::DenseFormat;
+constexpr bool is_dp4a_dense(weights::QuantFormat fmt) noexcept {
+    using F = weights::QuantFormat;
     switch (fmt) {
         case F::q4_0:
         case F::q5_0:
@@ -165,12 +182,22 @@ constexpr bool is_dp4a_dense(weights::DenseFormat fmt) noexcept {
         case F::mxfp8_block32:
         case F::nvfp4:
         case F::fp8_block:
+        case F::f32:
+        case F::f16:
+        case F::fp8_e5m2:
+        case F::mxfp6_e3m2:
+        case F::mxfp6_e2m3:
+        case F::aqlm:
+        case F::tq1_0:
+        case F::tq2_0:
+        case F::q8_1:
+        case F::q8_k:
             return false;
     }
     return false;
 }
 
-constexpr double linear_path_exact_bar(nn::LinearPath path, weights::DenseFormat fmt) noexcept {
+constexpr double linear_path_exact_bar(nn::LinearPath path, weights::QuantFormat fmt) noexcept {
     using LP = nn::LinearPath;
     switch (path) {
         case LP::bf16_row1:
@@ -190,7 +217,7 @@ constexpr double linear_path_exact_bar(nn::LinearPath path, weights::DenseFormat
             return 3.5e-2;
         case LP::nvfp4_lt:
         case LP::block_gemm_120a:
-            return (fmt == weights::DenseFormat::nvfp4) ? 1.2e-1 : 3.5e-2;
+            return (fmt == weights::QuantFormat::nvfp4) ? 1.2e-1 : 3.5e-2;
     }
     return 3.5e-2;
 }
@@ -210,14 +237,14 @@ uint8_t quant_e2m1_code(double scaled_abs, bool neg) noexcept {
 }
 
 DenseMat quantize_from_f64(const std::vector<double>& src, int rows, int cols,
-                           weights::DenseFormat fmt) {
+                           weights::QuantFormat fmt) {
     DenseMat m{};
     m.rows = rows;
     m.cols = cols;
     m.fmt = fmt;
     m.ref_vals.resize(sz(rows, cols));
 
-    if (fmt == weights::DenseFormat::bf16) {
+    if (fmt == weights::QuantFormat::bf16) {
         std::vector<uint16_t> raw(sz(rows, cols));
         for (std::size_t i = 0; i < src.size(); ++i) {
             raw[i] = f32_to_bf16(static_cast<float>(src[i]));
@@ -226,8 +253,8 @@ DenseMat quantize_from_f64(const std::vector<double>& src, int rows, int cols,
         m.data.emplace(as_bytes_vec(raw));
         return m;
     }
-    if (fmt == weights::DenseFormat::fp8 || fmt == weights::DenseFormat::int8) {
-        const bool is_fp8 = (fmt == weights::DenseFormat::fp8);
+    if (fmt == weights::QuantFormat::fp8 || fmt == weights::QuantFormat::int8) {
+        const bool is_fp8 = (fmt == weights::QuantFormat::fp8);
         std::vector<uint8_t> codes(sz(rows, cols));
         m.row_scales.resize(sz(rows));
         for (int r = 0; r < rows; ++r) {
@@ -261,7 +288,7 @@ DenseMat quantize_from_f64(const std::vector<double>& src, int rows, int cols,
         m.scales.emplace(as_bytes_vec(m.row_scales));
         return m;
     }
-    if (fmt == weights::DenseFormat::q8_0) {
+    if (fmt == weights::QuantFormat::q8_0) {
         const std::size_t rb = weights::storage_bytes(weights::Storage::q8_0, sz(cols)).value();
         std::vector<uint8_t> raw(sz(rows) * rb, 0u);
         for (int r = 0; r < rows; ++r) {
@@ -288,7 +315,7 @@ DenseMat quantize_from_f64(const std::vector<double>& src, int rows, int cols,
         m.data.emplace(raw);
         return m;
     }
-    if (fmt == weights::DenseFormat::q4_0) {
+    if (fmt == weights::QuantFormat::q4_0) {
         const std::size_t rb = weights::storage_bytes(weights::Storage::q4_0, sz(cols)).value();
         std::vector<uint8_t> raw(sz(rows) * rb, 0u);
         for (int r = 0; r < rows; ++r) {
@@ -321,7 +348,7 @@ DenseMat quantize_from_f64(const std::vector<double>& src, int rows, int cols,
         m.data.emplace(raw);
         return m;
     }
-    if (fmt == weights::DenseFormat::nvfp4) {
+    if (fmt == weights::QuantFormat::nvfp4) {
         m.global_scale = 1.0f / 256.0f;
         const int sc_cols = cols / 16;
         std::vector<uint8_t> codes(sz(rows, cols / 2));
@@ -358,7 +385,7 @@ DenseMat quantize_from_f64(const std::vector<double>& src, int rows, int cols,
         m.scales.emplace(sc);
         return m;
     }
-    if (fmt == weights::DenseFormat::q3_k) {
+    if (fmt == weights::QuantFormat::q3_k) {
         const std::size_t rb = weights::storage_bytes(weights::Storage::q3_k, sz(cols)).value();
         std::vector<uint8_t> raw(sz(rows) * rb, 0u);
         for (int r = 0; r < rows; ++r) {
@@ -395,7 +422,7 @@ DenseMat quantize_from_f64(const std::vector<double>& src, int rows, int cols,
                 std::memcpy(raw.data() + sz(r) * rb + sz(b) * sizeof(blk), &blk, sizeof(blk));
             }
             std::vector<float> row_f(sz(cols));
-            model::dequant_row_f32(weights::Storage::q3_k, raw.data() + sz(r) * rb, cols,
+            weights::dequant_row_f32(weights::Storage::q3_k, raw.data() + sz(r) * rb, cols,
                                    row_f.data());
             for (int c = 0; c < cols; ++c) m.ref_vals[sz(r, cols) + sz(c)] = row_f[sz(c)];
         }
@@ -406,7 +433,8 @@ DenseMat quantize_from_f64(const std::vector<double>& src, int rows, int cols,
 }
 
 void run_dense_linear_checked(const GpuContext& ctx, const weights::Dense& w,
-                              const std::vector<float>& x_f, int m, std::vector<uint16_t>& out_bits) {
+                              const std::vector<float>& x_f, int m, std::vector<uint16_t>& out_bits,
+                              weights::Q8WorkspaceView q8_ws = {}) {
     DeviceArray<uint16_t> d_x(to_bf16(x_f));
     DeviceArray<uint16_t> d_y = DeviceArray<uint16_t>::uninit(sz(m, w.rows));
 
@@ -422,15 +450,15 @@ void run_dense_linear_checked(const GpuContext& ctx, const weights::Dense& w,
     cuda::Arena arena(std::max<std::size_t>(mc.total_bytes(), 256));
 
     d_y.poison_nan(ctx.stream.get());
-    nn::Ctx c = nn::Ctx::over(arena.data(), arena.capacity_bytes(), ctx.stream.get());
-    lin.forward(c, nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m, w.cols},
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_y.get()), m, w.rows});
+    nn::Ctx c = nn::Ctx::over(arena.data(), arena.capacity_bytes(), ctx.stream.get(), {}, q8_ws);
+    lin.forward(c, nn::Tensor<const Bf16>{reinterpret_cast<const Bf16*>(d_x.get()), m, w.cols},
+                nn::Tensor<Bf16>{reinterpret_cast<Bf16*>(d_y.get()), m, w.rows});
     ctx.sync();
     SEPPIA_TEST_CHECK(c.total_bytes() <= arena.capacity_bytes());
     out_bits = d_y.download();
 }
 
-void test_dense_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
+void test_dense_matrix(const GpuContext& ctx, weights::Q8WorkspaceView q8_ws, MatrixLedger& ledger) {
     Rng rng(0x73D00001ULL);
     constexpr int k_rows = 64;
     constexpr int k_cols = 256;
@@ -438,10 +466,11 @@ void test_dense_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
     const std::array<int, 8> all_ms = {1, 2, 3, 4, 7, 8, 16, 33};
     const std::array<int, 4> repeat_ms = {1, 2, 4, 8};
 
-    for (std::size_t i = 0; i < weights::k_dense_format_count; ++i) {
-        const auto [name, fmt] = weights::k_dense_names[i];
-        const bool expected = expect_dense_supported(ctx.facts, fmt);
-        SEPPIA_TEST_EQ(gpu::is_supported(fmt, ctx.facts), expected);
+    for (std::size_t i = 0; i < weights::k_quant_format_count; ++i) {
+        const auto [name, fmt] = weights::k_quant_format_names[i];
+        if (!weights::has_cap(fmt, weights::QuantCap::dense)) continue;
+        const bool expected = expect_quant_supported(ctx.facts, fmt, weights::Role::dense);
+        SEPPIA_TEST_EQ(gpu::is_supported(fmt, weights::Role::dense, ctx.facts), expected);
         if (!expected) {
             gpu::Overrides ov{};
             ov.dense = fmt;
@@ -453,7 +482,7 @@ void test_dense_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
         }
 
         const QuantTier tier = dense_quant_tier(fmt);
-        if (fmt == weights::DenseFormat::exl3) {
+        if (fmt == weights::QuantFormat::exl3) {
             constexpr int k_er = 128;
             constexpr int k_ec = 128;
             constexpr int k_bits = 4;
@@ -464,7 +493,7 @@ void test_dense_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
             DeviceArray<uint16_t> d_suh(std::vector<uint16_t>(k_ec, f32_to_f16(1.0f)));
             DeviceArray<uint16_t> d_svh(std::vector<uint16_t>(k_er, f32_to_f16(0.25f)));
             weights::Dense w{d_tr.get(), d_suh.get(), d_svh.get(), nullptr, k_er, k_ec, 128,
-                             weights::DenseFormat::exl3, static_cast<uint8_t>(k_bits),
+                             weights::QuantFormat::exl3, static_cast<uint8_t>(k_bits),
                              static_cast<uint8_t>(weights::Exl3Codebook::mcg), 0u};
             int assertions = 0;
             for (int m : repeat_ms) {
@@ -512,11 +541,11 @@ void test_dense_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
         ++assertions;
 
         const bool full_m_sweep =
-            (fmt == weights::DenseFormat::bf16 || fmt == weights::DenseFormat::fp8 ||
-             fmt == weights::DenseFormat::int8 || fmt == weights::DenseFormat::int4 ||
-             fmt == weights::DenseFormat::q8_0 || fmt == weights::DenseFormat::q4_k ||
-             fmt == weights::DenseFormat::mxfp4 || fmt == weights::DenseFormat::mxfp8 ||
-             fmt == weights::DenseFormat::nvfp4 || fmt == weights::DenseFormat::fp8_block);
+            (fmt == weights::QuantFormat::bf16 || fmt == weights::QuantFormat::fp8 ||
+             fmt == weights::QuantFormat::int8 || fmt == weights::QuantFormat::int4 ||
+             fmt == weights::QuantFormat::q8_0 || fmt == weights::QuantFormat::q4_k ||
+             fmt == weights::QuantFormat::mxfp4 || fmt == weights::QuantFormat::mxfp8 ||
+             fmt == weights::QuantFormat::nvfp4 || fmt == weights::QuantFormat::fp8_block);
 
         for (int m : all_ms) {
             const bool is_repeat_m = (m == 1 || m == 2 || m == 4 || m == 8);
@@ -534,9 +563,9 @@ void test_dense_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
             }
 
             std::vector<uint16_t> run1, run2;
-            run_dense_linear_checked(ctx, w, x_f, m, run1);
+            run_dense_linear_checked(ctx, w, x_f, m, run1, q8_ws);
             if (is_repeat_m) {
-                run_dense_linear_checked(ctx, w, x_f, m, run2);
+                run_dense_linear_checked(ctx, w, x_f, m, run2, q8_ws);
                 SEPPIA_TEST_CHECK(
                     std::memcmp(run1.data(), run2.data(), run1.size() * sizeof(uint16_t)) == 0);
                 for (int r = 1; r < m; ++r) {
@@ -565,10 +594,10 @@ void test_dense_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
                 DeviceArray<float> d_g1 = DeviceArray<float>::uninit(sz(m, k_rows));
                 DeviceArray<float> d_g2 = DeviceArray<float>::uninit(sz(m, k_rows));
                 kernels::dense::gemv(d_x.get(), m, k_cols, w, d_g1.get(), ctx.facts, ctx.paths,
-                                     ctx.stream.get());
+                                     ctx.stream.get(), q8_ws);
                 ctx.sync();
                 kernels::dense::gemv(d_x.get(), m, k_cols, w, d_g2.get(), ctx.facts, ctx.paths,
-                                     ctx.stream.get());
+                                     ctx.stream.get(), q8_ws);
                 ctx.sync();
                 const auto g1 = d_g1.download();
                 const auto g2 = d_g2.download();
@@ -593,17 +622,17 @@ void test_dense_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
     const auto x_e2e = randn_bf16(rng, sz(16, k_cols), 0.5);
     const auto ref_e2e = matmul_ref(x_e2e, 16, k_cols, w_src, k_rows);
 
-    const std::array<weights::DenseFormat, 7> e2e_fmts = {
-        weights::DenseFormat::bf16, weights::DenseFormat::fp8,  weights::DenseFormat::int8,
-        weights::DenseFormat::q8_0, weights::DenseFormat::q4_0, weights::DenseFormat::nvfp4,
-        weights::DenseFormat::q3_k,
+    const std::array<weights::QuantFormat, 7> e2e_fmts = {
+        weights::QuantFormat::bf16, weights::QuantFormat::fp8,  weights::QuantFormat::int8,
+        weights::QuantFormat::q8_0, weights::QuantFormat::q4_0, weights::QuantFormat::nvfp4,
+        weights::QuantFormat::q3_k,
     };
-    for (weights::DenseFormat fmt : e2e_fmts) {
-        if (!expect_dense_supported(ctx.facts, fmt)) continue;
+    for (weights::QuantFormat fmt : e2e_fmts) {
+        if (!expect_quant_supported(ctx.facts, fmt, weights::Role::dense)) continue;
         const DenseMat qm = quantize_from_f64(w_src, k_rows, k_cols, fmt);
         const weights::Dense w = qm.desc();
         double l2 = 0.0;
-        if (fmt == weights::DenseFormat::bf16) {
+        if (fmt == weights::QuantFormat::bf16) {
             DeviceArray<uint16_t> d_x(to_bf16(x_e2e));
             DeviceArray<float> d_y = DeviceArray<float>::uninit(sz(16, k_rows));
             nn::LmHead hd{};
@@ -614,7 +643,8 @@ void test_dense_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
             hd.forward(mc, nn::Tensor<const __nv_bfloat16>{nullptr, 16, k_cols},
                        nn::Tensor<float>{nullptr, 16, k_rows});
             cuda::Arena arena(std::max<std::size_t>(mc.total_bytes(), 256));
-            nn::Ctx c = nn::Ctx::over(arena.data(), arena.capacity_bytes(), ctx.stream.get());
+            nn::Ctx c = nn::Ctx::over(arena.data(), arena.capacity_bytes(), ctx.stream.get(), {},
+                                      q8_ws);
             hd.forward(
                 c,
                 nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()), 16,
@@ -625,12 +655,12 @@ void test_dense_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
             l2 = rel_l2(d_y.download(), ref_bf16_src);
         } else {
             std::vector<uint16_t> y_bits;
-            run_dense_linear_checked(ctx, w, x_e2e, 16, y_bits);
+            run_dense_linear_checked(ctx, w, x_e2e, 16, y_bits, q8_ws);
             l2 = rel_l2(bf16_to_f32_vec(y_bits), ref_e2e);
         }
-        const double bar = (fmt == weights::DenseFormat::fp8)
+        const double bar = (fmt == weights::QuantFormat::fp8)
                                ? 3e-2
-                               : ((fmt == weights::DenseFormat::nvfp4)
+                               : ((fmt == weights::QuantFormat::nvfp4)
                                       ? 1.1e-1
                                       : e2e_fidelity_bar(dense_quant_tier(fmt)));
         std::printf("PASS dense_e2e %-14s rel_l2=%.5f (bar=%.4g)\n",
@@ -639,27 +669,27 @@ void test_dense_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
         ledger.record_positive("M2", "dense_e2e_fidelity", weights::name_of(fmt), "fp64_oracle", 1);
     }
 
-    for (weights::DenseFormat fmt : {weights::DenseFormat::bf16, weights::DenseFormat::int8,
-                                     weights::DenseFormat::q8_0, weights::DenseFormat::q4_k,
-                                     weights::DenseFormat::mxfp4, weights::DenseFormat::nvfp4}) {
+    for (weights::QuantFormat fmt : {weights::QuantFormat::bf16, weights::QuantFormat::int8,
+                                     weights::QuantFormat::q8_0, weights::QuantFormat::q4_k,
+                                     weights::QuantFormat::mxfp4, weights::QuantFormat::nvfp4}) {
         const DenseMat dm_un = make_dense(rng, 37, 256, fmt, 0.2);
         const auto x_un = randn_bf16(rng, sz(3, 256), 0.5);
         std::vector<uint16_t> y_bits;
-        run_dense_linear_checked(ctx, dm_un.desc(), x_un, 3, y_bits);
+        run_dense_linear_checked(ctx, dm_un.desc(), x_un, 3, y_bits, q8_ws);
         const auto ref_un = matmul_ref(x_un, 3, 256, dm_un.ref_vals, 37);
         const double l2 = rel_l2(bf16_to_f32_vec(y_bits), ref_un);
         SEPPIA_TEST_CHECK(std::isfinite(l2) && l2 <= (is_dp4a_dense(fmt) ? 2.5e-2 : 6e-3));
 
         const std::vector<float> x_zero(sz(2, 256), 0.0f);
         std::vector<uint16_t> y_zero;
-        run_dense_linear_checked(ctx, dm_un.desc(), x_zero, 2, y_zero);
+        run_dense_linear_checked(ctx, dm_un.desc(), x_zero, 2, y_zero, q8_ws);
         for (uint16_t b : y_zero) SEPPIA_TEST_EQ(bf16_to_f32(b), 0.0f);
     }
     ledger.record_positive("M2", "dense_unaligned_and_zero", "n37_k256_m3_zero", "fp64_oracle", 12);
 
     const auto profiles = make_gpu_profiles();
     gpu::Overrides ov_fp8{};
-    ov_fp8.dense = weights::DenseFormat::fp8;
+    ov_fp8.dense = weights::QuantFormat::fp8;
     SEPPIA_TEST_THROWS((void)gpu::pick(profiles[0].facts, gpu::Preset::auto_pick, ov_fp8),
                        std::invalid_argument);
     weights::Dense bad_w{};
@@ -673,16 +703,16 @@ struct ExpertHolder {
     int experts = 0;
     int rows = 0;
     int cols = 0;
-    weights::ExpertFormat fmt = weights::ExpertFormat::bf16;
+    weights::QuantFormat fmt = weights::QuantFormat::bf16;
     std::vector<double> ref_vals;
     std::optional<DeviceArray<uint8_t>> codes;
     std::optional<DeviceArray<uint8_t>> scales;
     std::optional<DeviceArray<float>> factor;
 };
 
-ExpertHolder make_experts(Rng& rng, int experts, int rows, int cols, weights::ExpertFormat fmt,
+ExpertHolder make_experts(Rng& rng, int experts, int rows, int cols, weights::QuantFormat fmt,
                           double sd) {
-    using EF = weights::ExpertFormat;
+    using EF = weights::QuantFormat;
     ExpertHolder h{};
     h.experts = experts;
     h.rows = rows;
@@ -708,7 +738,7 @@ ExpertHolder make_experts(Rng& rng, int experts, int rows, int cols, weights::Ex
         for (int e = 0; e < experts; ++e) {
             for (int r = 0; r < rows; ++r) {
                 const std::size_t ri = sz(e, rows) + sz(r);
-                model::dequant_nvfp4_native_row_f32(&codes[ri * sz(cols / 2)],
+                weights::dequant_nvfp4_native_row_f32(&codes[ri * sz(cols / 2)],
                                                     &scales[ri * sz(cols / 16)], cols, tmp.data(),
                                                     factor[sz(e)]);
                 for (int c = 0; c < cols; ++c) h.ref_vals[ri * sz(cols) + sz(c)] = tmp[sz(c)];
@@ -787,7 +817,7 @@ ExpertHolder make_experts(Rng& rng, int experts, int rows, int cols, weights::Ex
         for (int r = 0; r < experts * rows; ++r) {
             uint8_t* rp = raw.data() + sz(r) * rb;
             fill_gguf_row(rng, st, rp, cols, sd, GgufProfile::moe);
-            model::dequant_row_f32(st, rp, cols, tmp.data());
+            weights::dequant_row_f32(st, rp, cols, tmp.data());
             for (int c = 0; c < cols; ++c) h.ref_vals[sz(r, cols) + sz(c)] = tmp[sz(c)];
         }
         h.codes.emplace(raw);
@@ -795,7 +825,8 @@ ExpertHolder make_experts(Rng& rng, int experts, int rows, int cols, weights::Ex
     return h;
 }
 
-void test_expert_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
+void test_expert_matrix(const GpuContext& ctx, weights::Q8WorkspaceView q8_ws, MatrixLedger& ledger) {
+    (void)q8_ws;
     Rng rng(0x73E00002ULL);
     constexpr int k_e = 4;
     constexpr int k_h = 256;
@@ -804,13 +835,14 @@ void test_expert_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
     const moe::Shape shape{.hidden = k_h, .inter = k_i, .experts = k_e, .top_k = k_topk, .softcap_act = false};
     const moe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
 
-    for (std::size_t idx_fmt = 0; idx_fmt < weights::k_expert_format_count; ++idx_fmt) {
-        const auto [name, fmt] = weights::k_expert_names[idx_fmt];
-        const bool expected = expect_expert_supported(ctx.facts, fmt);
-        SEPPIA_TEST_EQ(gpu::is_supported(fmt, ctx.facts), expected);
+    for (std::size_t idx_fmt = 0; idx_fmt < weights::k_quant_format_count; ++idx_fmt) {
+        const auto [name, fmt] = weights::k_quant_format_names[idx_fmt];
+        if (!weights::has_cap(fmt, weights::QuantCap::expert)) continue;
+        const bool expected = expect_quant_supported(ctx.facts, fmt, weights::Role::expert);
+        SEPPIA_TEST_EQ(gpu::is_supported(fmt, weights::Role::expert, ctx.facts), expected);
         SEPPIA_TEST_CHECK(expected);
 
-        if (fmt == weights::ExpertFormat::exl3) {
+        if (fmt == weights::QuantFormat::exl3) {
             constexpr int k_bits = 4;
             const std::size_t w13_words = sz(k_e) * sz(k_h / 16) * sz((2 * k_i) / 16) * sz(8 * k_bits);
             const std::size_t w2_words = sz(k_e) * sz(k_i / 16) * sz(k_h / 16) * sz(8 * k_bits);
@@ -828,8 +860,8 @@ void test_expert_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
             ex.w2 = d_w2.get();
             ex.w2_scale = d_suh2.get();
             ex.w2_svh = d_svh2.get();
-            ex.w13_format = weights::ExpertFormat::exl3;
-            ex.w2_format = weights::ExpertFormat::exl3;
+            ex.w13_format = weights::QuantFormat::exl3;
+            ex.w2_format = weights::QuantFormat::exl3;
             ex.gate_up = weights::GateUpLayout::split;
             ex.exl3_w13_bits = k_bits;
             ex.exl3_w2_bits = k_bits;
@@ -1328,7 +1360,7 @@ void test_long_ctx_numerics_oracle(const GpuContext& ctx, MatrixLedger& ledger) 
         w_nv.rows = 1;
         w_nv.cols = 96;
         w_nv.global_scale = 1.0f;
-        w_nv.format = weights::DenseFormat::nvfp4;
+        w_nv.format = weights::QuantFormat::nvfp4;
         kernels::dense::dequant_rows(w_nv, d_dq.get(), ctx.stream.get());
         ctx.sync();
         const auto nv_got = d_dq.download();
@@ -1342,7 +1374,8 @@ void test_long_ctx_numerics_oracle(const GpuContext& ctx, MatrixLedger& ledger) 
     std::printf("PASS long_ctx_numerics_oracle (0..1048576)\n");
 }
 
-void test_non_monotonic_scratch_sweep(const GpuContext& ctx, MatrixLedger& ledger) {
+void test_non_monotonic_scratch_sweep(const GpuContext& ctx, weights::Q8WorkspaceView q8_ws,
+                                      MatrixLedger& ledger) {
     Rng rng(0x63100001ULL);
     constexpr int k_max_m = 128;
     constexpr int k_in = 512;
@@ -1352,21 +1385,21 @@ void test_non_monotonic_scratch_sweep(const GpuContext& ctx, MatrixLedger& ledge
     DeviceArray<uint16_t> d_x = DeviceArray<uint16_t>::zeroed(sz(k_max_m, k_in));
     DeviceArray<uint16_t> d_y = DeviceArray<uint16_t>::uninit(sz(k_max_m, k_out));
     DeviceArray<float> d_logits = DeviceArray<float>::uninit(sz(k_max_m, k_vocab));
-    const DenseMat head_m = make_dense(rng, k_vocab, k_in, weights::DenseFormat::bf16, 0.1);
+    const DenseMat head_m = make_dense(rng, k_vocab, k_in, weights::QuantFormat::bf16, 0.1);
 
     nn::LmHead head{};
     head.w = head_m.desc();
     head.facts = &ctx.facts;
     head.paths = &ctx.paths;
 
-    const std::array<weights::DenseFormat, 8> sweep_dense = {
-        weights::DenseFormat::bf16, weights::DenseFormat::fp8,  weights::DenseFormat::int8,
-        weights::DenseFormat::int4, weights::DenseFormat::q8_0, weights::DenseFormat::q4_k,
-        weights::DenseFormat::mxfp8, weights::DenseFormat::nvfp4,
+    const std::array<weights::QuantFormat, 8> sweep_dense = {
+        weights::QuantFormat::bf16, weights::QuantFormat::fp8,  weights::QuantFormat::int8,
+        weights::QuantFormat::int4, weights::QuantFormat::q8_0, weights::QuantFormat::q4_k,
+        weights::QuantFormat::mxfp8, weights::QuantFormat::nvfp4,
     };
 
-    for (weights::DenseFormat fmt : sweep_dense) {
-        if (!expect_dense_supported(ctx.facts, fmt)) continue;
+    for (weights::QuantFormat fmt : sweep_dense) {
+        if (!expect_quant_supported(ctx.facts, fmt, weights::Role::dense)) continue;
         const DenseMat dm = make_dense(rng, k_out, k_in, fmt, 0.2);
         nn::Linear lin{};
         lin.w = dm.desc();
@@ -1406,10 +1439,11 @@ void test_non_monotonic_scratch_sweep(const GpuContext& ctx, MatrixLedger& ledge
 
         constexpr std::array<int, 24> k_regime_ms = {
             1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 95, 96, 97, 127, 128};
-        const bool exec_all_128 = (fmt == weights::DenseFormat::q8_0);
+        const bool exec_all_128 = (fmt == weights::QuantFormat::q8_0);
         cuda::Arena arena(measured_peak);
         auto exec_one = [&](int m) {
-            nn::Ctx exec = nn::Ctx::over(arena.data(), per_m_bytes[sz(m)], ctx.stream.get());
+            nn::Ctx exec = nn::Ctx::over(arena.data(), per_m_bytes[sz(m)], ctx.stream.get(), {},
+                                         q8_ws);
             {
                 auto sc = exec.scope();
                 lin.forward(
@@ -1439,8 +1473,8 @@ void test_non_monotonic_scratch_sweep(const GpuContext& ctx, MatrixLedger& ledge
         ledger.record_positive("M2", "scratch_sweep_1_128",
                                std::string("dense_") + std::string(weights::name_of(fmt)),
                                "state_conservation", k_max_m * 3);
-        if (fmt == weights::DenseFormat::q8_0 || fmt == weights::DenseFormat::q4_k ||
-            fmt == weights::DenseFormat::bf16) {
+        if (fmt == weights::QuantFormat::q8_0 || fmt == weights::QuantFormat::q4_k ||
+            fmt == weights::QuantFormat::bf16) {
             ledger.record_positive("M6", "mtp_scratch_sweep_1_128", weights::name_of(fmt),
                                    "state_conservation", k_max_m * 2);
         }
@@ -1457,9 +1491,9 @@ void test_non_monotonic_scratch_sweep(const GpuContext& ctx, MatrixLedger& ledge
     for (int t = 0; t < k_max_m; ++t) rlog[sz(t, k_me) + sz(t % k_me)] = 1.5f;
     DeviceArray<float> d_rlog(rlog);
 
-    for (weights::ExpertFormat fmt :
-         {weights::ExpertFormat::bf16, weights::ExpertFormat::fp8, weights::ExpertFormat::q8_0,
-          weights::ExpertFormat::q4_k, weights::ExpertFormat::nvfp4, weights::ExpertFormat::mxfp4}) {
+    for (weights::QuantFormat fmt :
+         {weights::QuantFormat::bf16, weights::QuantFormat::fp8, weights::QuantFormat::q8_0,
+          weights::QuantFormat::q4_k, weights::QuantFormat::nvfp4, weights::QuantFormat::mxfp4}) {
         const ExpertHolder e13 = make_experts(rng, k_me, 2 * k_mi, k_mh, fmt, 0.2);
         const ExpertHolder e2 = make_experts(rng, k_me, k_mh, k_mi, fmt, 0.2);
         weights::Expert ex{};
@@ -1492,7 +1526,7 @@ void test_non_monotonic_scratch_sweep(const GpuContext& ctx, MatrixLedger& ledge
             1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 96, 128};
         cuda::Arena arena(peak);
         for (int m : k_moe_exec_ms) {
-            nn::Ctx exec = nn::Ctx::over(arena.data(), per_m[sz(m)], ctx.stream.get());
+            nn::Ctx exec = nn::Ctx::over(arena.data(), per_m[sz(m)], ctx.stream.get(), {}, q8_ws);
             moe_layer.prefill(
                 exec,
                 {reinterpret_cast<const __nv_bfloat16*>(d_mx.get()), m, k_mh}, d_rlog.get(),
@@ -1701,10 +1735,11 @@ void test_nvfp4_quant_swiglu_and_swizzle_oracle(const GpuContext& ctx, MatrixLed
     std::printf("PASS nvfp4_quant_swiglu_and_swizzle_oracle (checks=%d)\n", assertions);
 }
 
-void test_blas_nvfp4_gemm_and_linear_lt(const GpuContext& ctx, MatrixLedger& ledger) {
+void test_blas_nvfp4_gemm_and_linear_lt(const GpuContext& ctx, weights::Q8WorkspaceView q8_ws,
+                                        MatrixLedger& ledger) {
     Rng rng(0x5E991A88ULL);
     const Stream stream = ctx.stream.get();
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
     using EK = kernels::dense::DenseEpilogueKind;
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
     const bool expect_blas = ctx.facts.cc() >= 120;
@@ -1757,7 +1792,7 @@ void test_blas_nvfp4_gemm_and_linear_lt(const GpuContext& ctx, MatrixLedger& led
         const int k = 256;
         const DenseMat dm = make_dense(rng, n, k, F::nvfp4, 0.2);
         weights::Dense w = dm.desc();
-        w.act_scale = k_act_scale;
+        w.act.scale = k_act_scale;
         SEPPIA_TEST_EQ(nn::pick_linear_path(w, m, ctx.facts, ctx.paths, true, nullptr, true),
                        nn::LinearPath::nvfp4_lt);
 
@@ -1779,7 +1814,8 @@ void test_blas_nvfp4_gemm_and_linear_lt(const GpuContext& ctx, MatrixLedger& led
             nn::Ctx mc = nn::Ctx::measure();
             fn(mc);
             cuda::Arena scratch(std::max<std::size_t>(mc.total_bytes(), 256));
-            nn::Ctx live = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), stream);
+            nn::Ctx live = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), stream, {},
+                                         q8_ws);
             fn(live);
             SEPPIA_TEST_CHECK(live.total_bytes() <= scratch.capacity_bytes());
             ctx.sync();
@@ -1811,7 +1847,7 @@ void test_blas_nvfp4_gemm_and_linear_lt(const GpuContext& ctx, MatrixLedger& led
             const auto res_f = randn_bf16(rng, sz(m, n), 0.3);
             DeviceArray<uint16_t> bias_dev(to_bf16(bias_f));
             DeviceArray<uint16_t> h_dev(to_bf16(res_f));
-            lin.bias = reinterpret_cast<const __nv_bfloat16*>(bias_dev.get());
+            lin.bias = reinterpret_cast<const Bf16*>(bias_dev.get());
             run_lin([&](nn::Ctx& c) { lin.forward(c, xgt, ygt); });
             std::vector<double> ref_b(sz(m, n));
             for (int r = 0; r < m; ++r) {
@@ -2028,6 +2064,81 @@ void test_blas_fp8_splitk_invariance(const GpuContext& ctx, MatrixLedger& ledger
     std::printf("PASS blas::fp8_gemm splitk invariance (272x8192, cc=%d)\n", ctx.facts.cc());
 }
 
+void test_uncalibrated_nvfp4_fp64_oracle_and_m_invariance(const GpuContext& ctx,
+                                                          weights::Q8WorkspaceView q8_ws,
+                                                          MatrixLedger& ledger) {
+    using F = weights::QuantFormat;
+    Rng rng(0x73F40009ULL);
+    constexpr std::array<int, 8> k_ms = {1, 2, 4, 8, 16, 32, 64, 128};
+    constexpr std::array<std::pair<int, int>, 2> k_shapes = {{{256, 256}, {512, 512}}};
+    const std::array<std::pair<const char*, weights::ActConfig>, 2> k_modes = {{
+        {"a16_forced", {weights::ActMode::a16, weights::ActMode::a16, 0.0f}},
+        {"auto_uncalibrated", {weights::ActMode::auto_pick, weights::ActMode::auto_pick, 0.0f}},
+    }};
+
+    int checks = 0;
+    for (const auto& [rows, cols] : k_shapes) {
+        const DenseMat dm = make_dense(rng, rows, cols, F::nvfp4, 0.25);
+        const auto x_full_f = randn_bf16(rng, sz(k_ms.back(), cols), 0.5);
+
+        for (const auto& [mode_name, act_cfg] : k_modes) {
+            weights::Dense w = dm.desc();
+            w.act = act_cfg;
+            w.swizzled_scales = nullptr;
+
+            std::vector<double> row0_m1;
+            for (const int m : k_ms) {
+                std::vector<float> x_sub_f(x_full_f.begin(),
+                                           x_full_f.begin() + static_cast<std::ptrdiff_t>(sz(m, cols)));
+                std::vector<uint16_t> out_bits;
+                run_dense_linear_checked(ctx, w, x_sub_f, m, out_bits, q8_ws);
+
+                std::vector<float> y_f(out_bits.size());
+                for (std::size_t i = 0; i < out_bits.size(); ++i) {
+                    y_f[i] = bf16_to_f32(out_bits[i]);
+                    SEPPIA_TEST_CHECK(std::isfinite(y_f[i]));
+                }
+
+                const auto ref_f64 = matmul_ref(x_sub_f, m, cols, dm.ref_vals, rows);
+                const nn::LinearPath path =
+                    nn::pick_linear_path(w, m, ctx.facts, ctx.paths, true, nullptr, true);
+                const double err = rel_l2(y_f, ref_f64);
+                const double bar =
+                    (path == nn::LinearPath::fp8_dequant) ? 4.5e-2
+                                                          : linear_path_exact_bar(path, F::nvfp4);
+                if (!(err <= bar)) {
+                    std::fprintf(stderr,
+                                 "FAIL nvfp4 oracle mode=%s [%d,%d] m=%d path=%d err=%.6e bar=%.4g\n",
+                                 mode_name, rows, cols, m, static_cast<int>(path), err, bar);
+                }
+                SEPPIA_TEST_CHECK(err <= bar);
+                ++checks;
+
+                std::vector<double> row0(static_cast<std::size_t>(rows));
+                for (int r = 0; r < rows; ++r) row0[sz(r)] = static_cast<double>(y_f[sz(r)]);
+                if (m == 1) {
+                    row0_m1 = std::move(row0);
+                } else {
+                    std::vector<float> row0_f(static_cast<std::size_t>(rows));
+                    for (int r = 0; r < rows; ++r) row0_f[sz(r)] = y_f[sz(r)];
+                    const double inv_err = rel_l2(row0_f, row0_m1);
+                    const double inv_bar =
+                        (path == nn::LinearPath::mx_mma || path == nn::LinearPath::bf16_dequant)
+                            ? 5e-3
+                            : bar;
+                    SEPPIA_TEST_CHECK(inv_err <= inv_bar);
+                    ++checks;
+                }
+            }
+            (void)mode_name;
+        }
+    }
+    ledger.record_positive("M2", "nvfp4_uncalibrated", "fp64_oracle_and_m_invariance",
+                           "fp64_oracle", checks);
+    std::printf("PASS nvfp4 uncalibrated FP64 oracle + M-invariance (M=1..128, checks=%d)\n",
+                checks);
+}
+
 }  // namespace
 
 int main() {
@@ -2038,14 +2149,15 @@ int main() {
         ctx.sync();
         MatrixLedger ledger("quant_kernel_contract");
 
-        test_dense_matrix(ctx, ledger);
-        test_expert_matrix(ctx, ledger);
+        test_dense_matrix(ctx, q8_ws.view(), ledger);
+        test_expert_matrix(ctx, q8_ws.view(), ledger);
         test_kv_all12_matrix(ctx, ledger);
         test_long_ctx_numerics_oracle(ctx, ledger);
-        test_non_monotonic_scratch_sweep(ctx, ledger);
+        test_non_monotonic_scratch_sweep(ctx, q8_ws.view(), ledger);
         test_nvfp4_quant_swiglu_and_swizzle_oracle(ctx, ledger);
-        test_blas_nvfp4_gemm_and_linear_lt(ctx, ledger);
+        test_blas_nvfp4_gemm_and_linear_lt(ctx, q8_ws.view(), ledger);
         test_blas_fp8_splitk_invariance(ctx, ledger);
+        test_uncalibrated_nvfp4_fp64_oracle_and_m_invariance(ctx, q8_ws.view(), ledger);
         ctx.sync();
 
         VramScope vram;

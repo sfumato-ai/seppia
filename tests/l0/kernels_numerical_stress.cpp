@@ -577,7 +577,7 @@ void test_quant_q8_exl3_scale_and_norm_bombs(const GpuContext& ctx) {
         DeviceArray<uint16_t> d_suh(std::vector<uint16_t>(k_ec, f32_to_f16(1.0f)));
         DeviceArray<uint16_t> d_svh(std::vector<uint16_t>(k_er, f32_to_f16(0.25f)));
         weights::Dense w{d_tr.get(), d_suh.get(), d_svh.get(), nullptr, k_er, k_ec, 128,
-                         weights::DenseFormat::exl3, static_cast<uint8_t>(k_bits),
+                         weights::QuantFormat::exl3, static_cast<uint8_t>(k_bits),
                          static_cast<uint8_t>(weights::Exl3Codebook::mcg), 0u};
         DeviceArray<uint16_t> d_ex(std::vector<uint16_t>(k_ec, f32_to_bf16(8000.0f)));
         DeviceArray<float> d_ey(k_er);
@@ -600,7 +600,7 @@ void test_quant_q8_exl3_scale_and_norm_bombs(const GpuContext& ctx) {
         w.scales = d_s.get();
         w.rows = 1;
         w.cols = 128;
-        w.format = weights::DenseFormat::mxfp8;
+        w.format = weights::QuantFormat::mxfp8;
         dense::dequant_rows(w, d_dq.get(), ctx.stream.get());
         ctx.sync();
         for (uint16_t b : d_dq.download()) SEPPIA_TEST_CHECK(std::isfinite(bf16_to_f32(b)));
@@ -617,7 +617,7 @@ void test_quant_q8_exl3_scale_and_norm_bombs(const GpuContext& ctx) {
         w.rows = 1;
         w.cols = 96;
         w.global_scale = 1.0f;
-        w.format = weights::DenseFormat::nvfp4;
+        w.format = weights::QuantFormat::nvfp4;
         dense::dequant_rows(w, d_dq.get(), ctx.stream.get());
         ctx.sync();
         const auto nv_got = d_dq.download();
@@ -639,7 +639,7 @@ void test_quant_q8_exl3_scale_and_norm_bombs(const GpuContext& ctx) {
         w.data = d_q8.get();
         w.rows = 1;
         w.cols = 160;
-        w.format = weights::DenseFormat::q8_0;
+        w.format = weights::QuantFormat::q8_0;
         dense::dequant_rows(w, d_dq.get(), ctx.stream.get());
         ctx.sync();
         const auto q8_got = d_dq.download();
@@ -863,17 +863,17 @@ void test_c4a_sync_hash_l2_and_quant_table(const GpuContext& ctx) {
     }
 
     {
-        SEPPIA_TEST_CHECK(weights::dense_has_cap(weights::DenseFormat::q8_0,
+        SEPPIA_TEST_CHECK(weights::has_cap(weights::QuantFormat::q8_0,
                                                  weights::QuantCap::draft_q4_pack));
-        SEPPIA_TEST_CHECK(weights::expert_has_cap(weights::ExpertFormat::q8_0,
+        SEPPIA_TEST_CHECK(weights::has_cap(weights::QuantFormat::q8_0,
                                                   weights::QuantCap::wgemm_q8));
-        SEPPIA_TEST_CHECK(weights::expert_has_cap(weights::ExpertFormat::mxfp4,
+        SEPPIA_TEST_CHECK(weights::has_cap(weights::QuantFormat::mxfp4,
                                                   weights::QuantCap::block_scaled));
-        SEPPIA_TEST_CHECK(weights::expert_has_cap(weights::ExpertFormat::iq4_xs,
+        SEPPIA_TEST_CHECK(weights::has_cap(weights::QuantFormat::iq4_xs,
                                                   weights::QuantCap::moe_s8tc));
-        SEPPIA_TEST_CHECK(weights::expert_has_cap(weights::ExpertFormat::iq3_s,
+        SEPPIA_TEST_CHECK(weights::has_cap(weights::QuantFormat::iq3_s,
                                                   weights::QuantCap::iq_dp4a));
-        SEPPIA_TEST_EQ(weights::expert_spec(weights::ExpertFormat::q8_0).qk, 32);
+        SEPPIA_TEST_EQ(weights::format_spec(weights::QuantFormat::q8_0).qk, 32);
     }
     std::printf("PASS stress_c4a_sync_hash_l2_and_quant_table\n");
 }

@@ -18,8 +18,8 @@
 namespace seppia::nn {
 namespace {
 
-bool supports_fused_grouped_proj(weights::DenseFormat fmt) noexcept {
-    return weights::dense_has_cap(fmt, weights::QuantCap::grouped_proj);
+bool supports_fused_grouped_proj(weights::QuantFormat fmt) noexcept {
+    return weights::has_cap(fmt, weights::QuantCap::grouped_proj);
 }
 
 kernels::rope::Params to_rope_params(const kernels::attn::mla::RopeSpec& r, int head_dim) noexcept {
@@ -37,9 +37,9 @@ kernels::rope::Params to_rope_params(const kernels::attn::mla::RopeSpec& r, int 
 
 }  // namespace
 
-void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos_base,
+void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, int pos_base,
                                   const std::int32_t* pos_dev, DualLatentCacheView& cache,
-                                  Tensor<__nv_bfloat16> out,
+                                  Tensor<Bf16> out,
                                   const std::int32_t* external_selected_indices,
                                   std::int32_t* out_selected_indices, bool update_cache,
                                   const std::uint8_t* candidate_block_mask,
@@ -56,29 +56,29 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
     const gpu::Facts& f = detail::resolve_facts(facts);
     const gpu::Paths& p = detail::resolve_paths(paths);
 
-    auto q_low = c.alloc<__nv_bfloat16>(tokens, q_lora_rank);
-    auto q_buf = c.alloc<__nv_bfloat16>(tokens, q_heads * head_dim);
-    auto o_attn = c.alloc<__nv_bfloat16>(tokens, q_heads * head_dim);
-    auto o_grouped = c.alloc<__nv_bfloat16>(tokens, o_groups * o_lora_rank);
+    auto q_low = c.alloc<Bf16>(tokens, q_lora_rank);
+    auto q_buf = c.alloc<Bf16>(tokens, q_heads * head_dim);
+    auto o_attn = c.alloc<Bf16>(tokens, q_heads * head_dim);
+    auto o_grouped = c.alloc<Bf16>(tokens, o_groups * o_lora_rank);
 
-    Tensor<__nv_bfloat16> kv_lat{};
-    Tensor<__nv_bfloat16> comp_lat{};
-    Tensor<__nv_bfloat16> comp_kv_in{};
-    Tensor<__nv_bfloat16> comp_sc_in{};
-    Tensor<__nv_bfloat16> idx_k_unrot{};
+    Tensor<Bf16> kv_lat{};
+    Tensor<Bf16> comp_lat{};
+    Tensor<Bf16> comp_kv_in{};
+    Tensor<Bf16> comp_sc_in{};
+    Tensor<Bf16> idx_k_unrot{};
     Tensor<std::int32_t> slot_dst_rows{};
     Tensor<std::int64_t> slot_comp_pos{};
     const bool use_mat_comp = is_kv_source && compress_kv_w.data != nullptr;
     const bool is_multi_slot = (cache.batch_slot_ids != nullptr);
     if (update_cache) {
-        kv_lat = c.alloc<__nv_bfloat16>(tokens, head_dim);
+        kv_lat = c.alloc<Bf16>(tokens, head_dim);
         if (is_kv_source) {
-            comp_lat = c.alloc<__nv_bfloat16>(tokens, head_dim);
-            idx_k_unrot = c.alloc<__nv_bfloat16>(tokens, indexer_head_dim);
+            comp_lat = c.alloc<Bf16>(tokens, head_dim);
+            idx_k_unrot = c.alloc<Bf16>(tokens, indexer_head_dim);
             if (use_mat_comp) {
-                comp_kv_in = c.alloc<__nv_bfloat16>(tokens, head_dim);
+                comp_kv_in = c.alloc<Bf16>(tokens, head_dim);
                 if (compress_gate_w_mat.data != nullptr) {
-                    comp_sc_in = c.alloc<__nv_bfloat16>(tokens, head_dim);
+                    comp_sc_in = c.alloc<Bf16>(tokens, head_dim);
                 }
             }
             if (c.is_measuring() || is_multi_slot) {
@@ -104,7 +104,7 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
           (post_compress_len > 0 || cache.compress_len_dev != nullptr)));
     Tensor<std::int32_t> local_sel{};
     std::int32_t* sel_dst = out_selected_indices;
-    Tensor<__nv_bfloat16> iq_buf{};
+    Tensor<Bf16> iq_buf{};
     Tensor<float> iw_buf{};
     Tensor<float> score_scratch{};
     int score_tile_tokens = tokens;
@@ -114,7 +114,7 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
             local_sel = c.alloc<std::int32_t>(tokens, indexer_topk);
             sel_dst = local_sel.data;
         }
-        iq_buf = c.alloc<__nv_bfloat16>(tokens, indexer_heads * indexer_head_dim);
+        iq_buf = c.alloc<Bf16>(tokens, indexer_heads * indexer_head_dim);
         iw_buf = c.alloc<float>(tokens, indexer_heads);
         if (c.is_measuring() || post_compress_len > indexer_topk ||
             cache.compress_len_dev != nullptr) {
@@ -137,7 +137,7 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
     Linear lin_ob{.w = wo_b, .facts = &f, .paths = &p, .blas_workspace_bytes = blas_workspace_bytes};
     lin_qa.forward(c, x, q_low);
     if (!c.is_measuring() && q_norm_w != nullptr) {
-        RmsNorm<__nv_bfloat16, float>{q_norm_w, rms_eps}.forward(c, q_low, q_low);
+        RmsNorm<Bf16, float>{q_norm_w, rms_eps}.forward(c, q_low, q_low);
     }
     lin_qb.forward(c, q_low, q_buf);
 
@@ -145,7 +145,7 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
         Linear lin_kv{.w = wkv_a, .facts = &f, .paths = &p, .blas_workspace_bytes = blas_workspace_bytes};
         lin_kv.forward(c, x, kv_lat);
         if (!c.is_measuring() && kv_norm_w != nullptr) {
-            RmsNorm<__nv_bfloat16, float>{kv_norm_w, rms_eps}.forward(c, kv_lat, kv_lat);
+            RmsNorm<Bf16, float>{kv_norm_w, rms_eps}.forward(c, kv_lat, kv_lat);
         }
     }
 
@@ -203,12 +203,14 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
                     lin_ik.forward(c, comp_lat, idx_k_unrot);
                     if (indexer_k_norm_w != nullptr) {
                         if (indexer_k_norm_b != nullptr) {
-                            kernels::norm::layer_norm(idx_k_unrot.data, indexer_k_norm_w,
-                                                      indexer_k_norm_b, tokens, indexer_head_dim,
-                                                      rms_eps, idx_k_unrot.data, c.stream);
+                            kernels::norm::layer_norm(detail::as_bf16(idx_k_unrot.data),
+                                                      indexer_k_norm_w, indexer_k_norm_b, tokens,
+                                                      indexer_head_dim, rms_eps,
+                                                      detail::as_bf16(idx_k_unrot.data), c.stream);
                         } else {
-                            kernels::norm::rms_norm(idx_k_unrot.data, indexer_k_norm_w, tokens,
-                                                    indexer_head_dim, rms_eps, idx_k_unrot.data,
+                            kernels::norm::rms_norm(detail::as_bf16(idx_k_unrot.data),
+                                                    indexer_k_norm_w, tokens, indexer_head_dim,
+                                                    rms_eps, detail::as_bf16(idx_k_unrot.data),
                                                     c.stream);
                         }
                     }
@@ -228,7 +230,7 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
                 }
 
                 kernels::rope::Args comp_r{};
-                comp_r.q = comp_lat.data;
+                comp_r.q = detail::as_bf16(comp_lat.data);
                 comp_r.tokens = tokens;
                 comp_r.q_heads = 1;
                 comp_r.q_row_stride = head_dim;
@@ -273,14 +275,17 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
                                        idx_k_unrot.slice(0, new_comp));
                         if (indexer_k_norm_w != nullptr) {
                             if (indexer_k_norm_b != nullptr) {
-                                kernels::norm::layer_norm(idx_k_unrot.data, indexer_k_norm_w,
-                                                          indexer_k_norm_b, new_comp,
-                                                          indexer_head_dim, rms_eps,
-                                                          idx_k_unrot.data, c.stream);
+                                kernels::norm::layer_norm(detail::as_bf16(idx_k_unrot.data),
+                                                          indexer_k_norm_w, indexer_k_norm_b,
+                                                          new_comp, indexer_head_dim, rms_eps,
+                                                          detail::as_bf16(idx_k_unrot.data),
+                                                          c.stream);
                             } else {
-                                kernels::norm::rms_norm(idx_k_unrot.data, indexer_k_norm_w,
-                                                        new_comp, indexer_head_dim, rms_eps,
-                                                        idx_k_unrot.data, c.stream);
+                                kernels::norm::rms_norm(detail::as_bf16(idx_k_unrot.data),
+                                                        indexer_k_norm_w, new_comp,
+                                                        indexer_head_dim, rms_eps,
+                                                        detail::as_bf16(idx_k_unrot.data),
+                                                        c.stream);
                             }
                         }
                         kernels::attn::sparse_indexer::PackKArgs pargs{};
@@ -299,7 +304,7 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
                     }
 
                     kernels::rope::Args comp_r{};
-                    comp_r.q = comp_lat.data;
+                    comp_r.q = detail::as_bf16(comp_lat.data);
                     comp_r.tokens = new_comp;
                     comp_r.q_heads = 1;
                     comp_r.q_row_stride = head_dim;
@@ -349,11 +354,11 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
     if (run_indexer && indexer_wq.data != nullptr && indexer_w_proj.data != nullptr) {
         Linear lin_iq{.w = indexer_wq, .facts = &f, .paths = &p, .blas_workspace_bytes = blas_workspace_bytes};
         lin_iq.forward(c, q_low, iq_buf);
-        if (indexer_w_proj.format == weights::DenseFormat::bf16) {
+        if (indexer_w_proj.format == weights::QuantFormat::bf16) {
             if (tokens >= 1 && kernels::dense::supports_gemv(indexer_w_proj, tokens)) {
                 if (!c.is_measuring()) {
                     kernels::dense::gemv(x.data, tokens, hidden, indexer_w_proj, iw_buf.data, f, p,
-                                         c.stream);
+                                         c.stream, c.q8_ws);
                 }
             } else {
                 auto iw_ws = c.alloc_ws(blas_workspace_bytes);
@@ -366,14 +371,15 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
             }
         } else {
             auto iw_scope = c.scope();
-            auto iw_bf16 = c.alloc<__nv_bfloat16>(tokens, indexer_heads);
+            auto iw_bf16 = c.alloc<Bf16>(tokens, indexer_heads);
             Linear lin_iw{.w = indexer_w_proj,
                           .facts = &f,
                           .paths = &p,
                           .blas_workspace_bytes = blas_workspace_bytes};
             lin_iw.forward(c, x, iw_bf16);
             if (!c.is_measuring()) {
-                kernels::norm::bf16_to_f32(iw_bf16.data, iw_buf.data, iw_buf.numel(), c.stream);
+                kernels::norm::bf16_to_f32(detail::as_bf16(iw_bf16.data), iw_buf.data,
+                                           iw_buf.numel(), c.stream);
             }
         }
     }
@@ -381,8 +387,8 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
     if (!c.is_measuring()) {
         const kernels::rope::Params rp = to_rope_params(rope, head_dim);
         kernels::rope::Args rargs{};
-        rargs.q = q_buf.data;
-        rargs.k = (update_cache && kv_lat.data != nullptr) ? kv_lat.data : nullptr;
+        rargs.q = detail::as_bf16(q_buf.data);
+        rargs.k = (update_cache && kv_lat.data != nullptr) ? detail::as_bf16(kv_lat.data) : nullptr;
         rargs.tokens = tokens;
         rargs.q_heads = q_heads;
         rargs.kv_heads = (rargs.k != nullptr) ? 1 : 0;
@@ -417,7 +423,7 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
         const std::int32_t* active_sel = external_selected_indices;
         if (run_indexer) {
             kernels::rope::Args iargs{};
-            iargs.q = iq_buf.data;
+            iargs.q = detail::as_bf16(iq_buf.data);
             iargs.tokens = tokens;
             iargs.q_heads = indexer_heads;
             iargs.q_row_stride = indexer_heads * indexer_head_dim;
@@ -559,16 +565,15 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
         }
     } else {
         auto gp_scope = c.scope();
-        Tensor<__nv_bfloat16> grp_in{};
-        Tensor<__nv_bfloat16> grp_out{};
+        Tensor<Bf16> grp_in{};
+        Tensor<Bf16> grp_out{};
         if (tokens > 1) {
-            grp_in = c.alloc<__nv_bfloat16>(tokens, group_in);
-            grp_out = c.alloc<__nv_bfloat16>(tokens, o_lora_rank);
+            grp_in = c.alloc<Bf16>(tokens, group_in);
+            grp_out = c.alloc<Bf16>(tokens, o_lora_rank);
         }
-        const std::size_t row_in_bytes = static_cast<std::size_t>(group_in) * sizeof(__nv_bfloat16);
+        const std::size_t row_in_bytes = static_cast<std::size_t>(group_in) * sizeof(Bf16);
         const std::size_t src_pitch = static_cast<std::size_t>(o_groups) * row_in_bytes;
-        const std::size_t row_out_bytes =
-            static_cast<std::size_t>(o_lora_rank) * sizeof(__nv_bfloat16);
+        const std::size_t row_out_bytes = static_cast<std::size_t>(o_lora_rank) * sizeof(Bf16);
         const std::size_t dst_pitch = static_cast<std::size_t>(o_groups) * row_out_bytes;
         for (int g = 0; g < o_groups; ++g) {
             weights::Dense wg = wo_a;
@@ -582,10 +587,10 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
             }
             Linear lin_g{.w = wg, .facts = &f, .paths = &p, .blas_workspace_bytes = blas_workspace_bytes};
             if (tokens == 1) {
-                Tensor<const __nv_bfloat16> xg{
-                    o_attn.data + static_cast<std::size_t>(g) * group_in, 1, group_in};
-                Tensor<__nv_bfloat16> yg{
-                    o_grouped.data + static_cast<std::size_t>(g) * o_lora_rank, 1, o_lora_rank};
+                Tensor<const Bf16> xg{o_attn.data + static_cast<std::size_t>(g) * group_in, 1,
+                                      group_in};
+                Tensor<Bf16> yg{o_grouped.data + static_cast<std::size_t>(g) * o_lora_rank, 1,
+                                o_lora_rank};
                 lin_g.forward(c, xg, yg);
             } else {
                 if (!c.is_measuring()) {

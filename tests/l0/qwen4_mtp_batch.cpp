@@ -177,18 +177,18 @@ models::RuntimeConfig make_runtime_cfg(const std::filesystem::path& gguf_path,
     cfg.model = m;
     cfg.facts = ctx.facts;
     gpu::Overrides ov{};
-    ov.dense = weights::DenseFormat::bf16;
+    ov.dense = weights::QuantFormat::bf16;
     ov.kv = kv::Format::bf16;
     ov.is_embed_host = embed_host;
     cfg.profile = gpu::pick(ctx.facts, gpu::Preset::auto_pick, ov, m);
-    cfg.policy.wproj.assign(static_cast<std::size_t>(m.num_layers), weights::DenseFormat::bf16);
-    cfg.policy.wo.assign(static_cast<std::size_t>(m.num_layers), weights::DenseFormat::bf16);
+    cfg.policy.wproj.assign(static_cast<std::size_t>(m.num_layers), weights::QuantFormat::bf16);
+    cfg.policy.wo.assign(static_cast<std::size_t>(m.num_layers), weights::QuantFormat::bf16);
     cfg.policy.w13_expert.assign(static_cast<std::size_t>(m.num_layers),
-                                 weights::ExpertFormat::bf16);
+                                 weights::QuantFormat::bf16);
     cfg.policy.w2_expert.assign(static_cast<std::size_t>(m.num_layers),
-                                weights::ExpertFormat::bf16);
-    cfg.policy.head = weights::DenseFormat::bf16;
-    cfg.policy.embed = weights::DenseFormat::bf16;
+                                weights::QuantFormat::bf16);
+    cfg.policy.head = weights::QuantFormat::bf16;
+    cfg.policy.embed = weights::QuantFormat::bf16;
     cfg.policy.is_embed_host = embed_host;
     cfg.max_ctx_tokens = 128;
     cfg.cap_ctx_tokens = 128;

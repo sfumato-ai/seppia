@@ -8,6 +8,7 @@
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
+#include "weights/tile_layout.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -54,7 +55,8 @@ class VisionEncoder {
     std::size_t scratch_capacity_bytes() const noexcept { return scratch_buf_.bytes(); }
 
     vision_host::ImageMemory measure_image(int height_px, int width_px);
-    EncodedVisionImage encode(const uint8_t* rgb, int height_px, int width_px);
+    EncodedVisionImage encode(const uint8_t* rgb, int height_px, int width_px,
+                              weights::Q8WorkspaceView q8_ws = {});
 
     void release_scratch() noexcept {
         scratch_buf_.reset();
@@ -64,7 +66,7 @@ class VisionEncoder {
   private:
     vision_host::ImageMemory measure_grid(const vision_host::EncodeGrid& grid);
     void run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host,
-                     const vision_host::EncodeGrid& grid, __nv_bfloat16* out_dev,
+                     const vision_host::EncodeGrid& grid, Bf16* out_dev,
                      const vision_host::StageBuffer& stage);
 
     VisionConfig cfg_{};

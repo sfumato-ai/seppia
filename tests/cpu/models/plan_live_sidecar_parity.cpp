@@ -1,8 +1,8 @@
 #include "cli/plan_core.h"
-#include "core/checkpoint.h"
-#include "core/gguf.h"
-#include "core/pack_v3.h"
-#include "core/safetensors.h"
+#include "weights/io/checkpoint.h"
+#include "weights/io/gguf.h"
+#include "weights/io/pack_v3.h"
+#include "weights/io/safetensors.h"
 #include "gguf_writer.h"
 #include "pack_v3_writer.h"
 #include "models/common/dflash2_config.h"
@@ -81,8 +81,8 @@ void write_dflash2_dir(const fs::path& dir, int hidden, int vocab, int num_targe
     }
     test::write_text_file(dir / "config.json", j.dump());
     const std::vector<std::byte> blob(64, std::byte{0});
-    const safetensors::WriteTensor t{"fc.weight", weights::Storage::bf16, {4, 8}, blob};
-    safetensors::write_file(dir / "model.safetensors", std::span(&t, 1));
+    const weights::safetensors::WriteTensor t{"fc.weight", weights::Storage::bf16, {4, 8}, blob};
+    weights::safetensors::write_file(dir / "model.safetensors", std::span(&t, 1));
 }
 
 void test_dflash2_compatibility_and_discovery() {
@@ -96,9 +96,9 @@ void test_dflash2_compatibility_and_discovery() {
             "hidden_size":256,"intermediate_size":512,"num_hidden_layers":4,
             "num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"vocab_size":1024})");
     const std::vector<std::byte> emb(256u * 8u * 2u, std::byte{0});
-    const safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
+    const weights::safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
                                       {8, 256}, emb};
-    safetensors::write_file(model_dir / "model.safetensors", std::span(&wt, 1));
+    weights::safetensors::write_file(model_dir / "model.safetensors", std::span(&wt, 1));
 
     const models::DetectedModel det = models::detect_model(model_dir);
     const models::Family* fam = models::find_family(det.family);
@@ -154,8 +154,8 @@ void test_mmproj_compatibility_and_discovery() {
     write_mmproj(bad_bf16, 2048u);
     write_mmproj(good_f16, 256u);
 
-    const gguf::File gf_bad(bad_bf16);
-    const gguf::File gf_good(good_f16);
+    const weights::gguf::File gf_bad(bad_bf16);
+    const weights::gguf::File gf_good(good_f16);
     SEPPIA_TEST_EQ(models::vision::mmproj_out_hidden_size(gf_bad), 2048);
     SEPPIA_TEST_EQ(models::vision::mmproj_out_hidden_size(gf_good), 256);
     SEPPIA_TEST_CHECK(!models::vision::is_compatible_mmproj(gf_bad, det.config));
@@ -291,7 +291,7 @@ void check_deepseek_sidecar(const fs::path& model, const models::DetectedModel& 
     test::write_text_file(corpus, "one two three four one two four\n");
     const std::array<float, 4> values{1, 2, 3, 4};
     for (unsigned mask = 0; mask < 4; ++mask) {
-        std::vector<safetensors::WriteTensor> tensors;
+        std::vector<weights::safetensors::WriteTensor> tensors;
         const auto add = [&](std::string_view name) {
             tensors.push_back({std::string(name), weights::Storage::f32, {2, 2},
                                std::as_bytes(std::span(values))});
@@ -299,7 +299,7 @@ void check_deepseek_sidecar(const fs::path& model, const models::DetectedModel& 
         add("mtp.unrelated.weight");
         if (mask & 1u) add("mtp.main_proj.weight");
         if (mask & 2u) add("mtp.0.hc_attn.fn.weight");
-        safetensors::write_file(path, tensors);
+        weights::safetensors::write_file(path, tensors);
         Options opts{};
         opts.model_path = model;
         opts.overrides.vision_preference = gpu::VisionPreference::off;
@@ -470,14 +470,14 @@ void test_native_source_requirements() {
                 writer.emit_tensors(32);
                 writer.write_to(path);
             } else {
-                std::vector<safetensors::WriteTensor> tensors;
+                std::vector<weights::safetensors::WriteTensor> tensors;
                 for (const auto& name : names) {
                     tensors.push_back({name, seppia::weights::Storage::f32, {2, 2},
                                        std::as_bytes(std::span(weights))});
                 }
-                safetensors::write_file(path, tensors);
+                weights::safetensors::write_file(path, tensors);
             }
-            const checkpoint::Bundle source(path);
+            const weights::checkpoint::Bundle source(path);
             for (const bool declared : {false, true}) {
                 ModelConfig config{};
                 config.num_layers = 7;
@@ -499,7 +499,7 @@ void test_native_source_requirements() {
           {"blk.7.nextn.eh_proj.weight", "blk.7.nextn.enorm.weight", "blk.7.nextn.hnorm.weight"});
     check(models::qwen4::native_drafter, Kind::mtp, false,
           {"mtp.fc_embedding.weight", "mtp.fc_hidden.weight", "mtp.layers.0.self_attn.q_proj.weight"});
-    const auto nemo = [](const checkpoint::Bundle& source, const ModelConfig& config) {
+    const auto nemo = [](const weights::checkpoint::Bundle& source, const ModelConfig& config) {
         return models::nemochonk::mtp_projection_stem(source, config.num_layers)
                    ? Kind::mtp : Kind::none;
     };

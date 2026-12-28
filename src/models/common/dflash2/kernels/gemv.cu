@@ -734,7 +734,7 @@ void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
 }
 
 bool supports_int4_gemv(const weights::Dense& w, int m) noexcept {
-    return m >= 1 && m <= k_max_batch_draft_rows && w.format == weights::DenseFormat::int4 &&
+    return m >= 1 && m <= k_max_batch_draft_rows && w.format == weights::QuantFormat::int4 &&
            (w.group_elems == 128 || w.group_elems == 32) && w.zeros == nullptr &&
            w.row_map == nullptr && w.rows > 0 && w.cols > 0 && (w.cols % 128) == 0;
 }
@@ -778,7 +778,7 @@ void int4_gemv_bf16(const __nv_bfloat16* x, int m, const weights::Dense& w, __nv
     SEPPIA_CHECK(x != nullptr && w.data != nullptr && w.scales != nullptr && out != nullptr,
                  "dflash2::int4_gemv_bf16: null pointer");
     SEPPIA_CHECK(supports_int4_gemv(w, m), "dflash2::int4_gemv_bf16: unsupported shape or format");
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     if (use_l2) dispatch_int4_gemv<seppia::kernels::l2::Evict::first>(x, m, w, out, add_to_out, stream);
     else dispatch_int4_gemv<seppia::kernels::l2::Evict::none>(x, m, w, out, add_to_out, stream);
 }
@@ -791,7 +791,7 @@ void int4_gemv_swiglu_bf16(const __nv_bfloat16* x, int m, const weights::Dense& 
                  "dflash2::int4_gemv_swiglu_bf16: null pointer");
     SEPPIA_CHECK(supports_int4_gemv_swiglu(w, m),
                  "dflash2::int4_gemv_swiglu_bf16: unsupported shape or format");
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     if (use_l2) dispatch_int4_swiglu<seppia::kernels::l2::Evict::first>(x, m, w, out, stream);
     else dispatch_int4_swiglu<seppia::kernels::l2::Evict::none>(x, m, w, out, stream);
 }

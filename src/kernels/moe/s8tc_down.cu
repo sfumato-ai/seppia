@@ -1,7 +1,7 @@
 #include "core/check.h"
 #include "cuda/check.h"
 #include "core/math.h"
-#include "kernels/common/format_predicates.h"
+#include "weights/tile_layout.h"
 #include "kernels/moe/s8tc_device.cuh"
 
 #include <algorithm>
@@ -65,7 +65,7 @@ s8tc_prep_down_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __re
     pdl_trigger();
 }
 
-template <ExpertFormat k_fmt, int BT, l2::Evict E>
+template <QuantFormat k_fmt, int BT, l2::Evict E>
 __device__ __forceinline__ void moe_down_run_sb(const uint8_t* __restrict__ w_strip,
                                                 const uint32_t* __restrict__ inter_qs,
                                                 const float2* __restrict__ inter_ds, int start_chunk,
@@ -120,15 +120,15 @@ __device__ __forceinline__ void moe_down_run_sb(const uint8_t* __restrict__ w_st
     }
 }
 
-template <ExpertFormat k_fmt, int MaxBT, int Warps, l2::Evict E>
+template <QuantFormat k_fmt, int MaxBT, int Warps, l2::Evict E>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 __global__ void __launch_bounds__(
     Warps * 32, (Warps == 8) ? ((MaxBT == 2) ? 2 : 3) : ((MaxBT == 1) ? 8 : 4))
 #else
 __global__ void __launch_bounds__(
-    Warps * 32, (Warps == 8) ? ((MaxBT == 2 && k_fmt == ExpertFormat::iq4_xs) ? 2 : 3)
+    Warps * 32, (Warps == 8) ? ((MaxBT == 2 && k_fmt == QuantFormat::iq4_xs) ? 2 : 3)
                              : ((MaxBT == 1) ? 8
-                                             : ((k_fmt == ExpertFormat::iq4_xs) ? 4 : 6)))
+                                             : ((k_fmt == QuantFormat::iq4_xs) ? 4 : 6)))
 #endif
 moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
                                 const uint32_t* __restrict__ inter_qs,
@@ -284,7 +284,7 @@ s8tc_down_reduce_kernel(const float* __restrict__ part_f32, const int32_t* __res
     pdl_trigger();
 }
 
-template <ExpertFormat k_fmt, bool SplitU, bool SplitK, l2::Evict E>
+template <QuantFormat k_fmt, bool SplitU, bool SplitK, l2::Evict E>
 __global__ void __launch_bounds__(SplitK ? 512 : 256, SplitK ? 1 : 2)
 moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __restrict__ idx,
                         const float* __restrict__ wts, const uint8_t* __restrict__ w,
@@ -311,7 +311,7 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
     const int tile = static_cast<int>(blockIdx.x);
     const int sp = SplitU ? static_cast<int>(blockIdx.y) : 0;
     const int n_sb = inter >> 8;
-    constexpr int k_tile_sb = k_moe_s8tc_k_tile_cols >> 8;
+    constexpr int k_tile_sb = weights::k_moe_s8tc_k_tile_cols >> 8;
     const int tile_sb_cap = (n_sb < k_tile_sb) ? n_sb : k_tile_sb;
 
     pdl_wait();
@@ -471,7 +471,7 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
     }
 }
 
-template <ExpertFormat k_fmt, l2::Evict E>
+template <QuantFormat k_fmt, l2::Evict E>
 __global__ void __launch_bounds__(128, 8)
 moe_down_shared_s8tc_kernel(const S8tcWorklist* __restrict__ wl,
                             const uint32_t* __restrict__ inter_qs,
@@ -620,7 +620,7 @@ moe_down_shared_s8tc_kernel(const S8tcWorklist* __restrict__ wl,
     pdl_trigger();
 }
 
-template <ExpertFormat k_fmt>
+template <QuantFormat k_fmt>
 void launch_down_s8tc_shared_fmt(const S8tcScratch& s, int m, const float* wts, const uint8_t* w,
                                  const float* wfactor, const SharedExpert& shared,
                                  const LaunchConfig& policy, const Shape& shape,
@@ -642,7 +642,7 @@ void launch_down_s8tc_shared_fmt(const S8tcScratch& s, int m, const float* wts, 
     });
 }
 
-template <ExpertFormat k_fmt>
+template <QuantFormat k_fmt>
 void launch_down_s8tc_slots_fmt(const S8tcScratch& s, int m, const float* wts, const uint8_t* w,
                                 const float* wfactor, const LaunchConfig& policy,
                                 const Shape& shape, cudaStream_t stream) {
@@ -682,7 +682,7 @@ void launch_down_reduce(const float* part_f32, const int32_t* idx, int m, const 
     });
 }
 
-template <ExpertFormat k_fmt>
+template <QuantFormat k_fmt>
 void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                           const uint8_t* w, const float* wfactor, const float* conv_w,
                           float* conv_state, float* out_f32, float* conv_hist_f32,
@@ -697,7 +697,7 @@ void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, c
         const int eff_sms = policy.sms > 0 ? policy.sms : 128;
         const bool split_u = (shape.top_k > 8) && (n_tiles < eff_sms * 2) && has_cnt &&
                              (ws.scratch != nullptr) && (ws.scratch_bytes >= split_u_bytes);
-        const int tile_blks = std::min(shape.inter, k_moe_s8tc_k_tile_cols) >> 5;
+        const int tile_blks = std::min(shape.inter, weights::k_moe_s8tc_k_tile_cols) >> 5;
         const std::size_t dyn_smem = 8u * static_cast<std::size_t>(tile_blks) * 40u;
         float* split_p = split_u ? static_cast<float*>(ws.scratch) : nullptr;
         dispatch_evict(policy.l2_evict_first, [&](auto evict_c) {
@@ -742,13 +742,13 @@ bool supports_fused_s8tc_decode(const Expert& expert, int m, const Shape& shape)
     }
     return supports_s8tc_decode_shape(expert.w13_format, expert.w2_format, expert.gate_up, m,
                                       shape.hidden, shape.inter, shape.experts, shape.top_k,
-                                      shape.act == MoeAct::swiglu);
+                                      shape.act == Activation::swiglu);
 }
 
 bool supports_fused_s8tc_shared_decode(const Expert& expert, const SharedExpert& shared, int m,
                                        const Shape& shape) noexcept {
     if (m < 1 || m > k_max_decode_m) return false;
-    if (expert.gate_up == GateUpLayout::nongated || shape.act != MoeAct::swiglu) return false;
+    if (expert.gate_up == GateUpLayout::nongated || shape.act != Activation::swiglu) return false;
     if (shape.hidden <= 0 || shape.inter <= 0 || shape.experts <= 0 || shape.top_k <= 0) {
         return false;
     }
@@ -777,7 +777,7 @@ bool supports_fused_s8tc_shared_decode(const Expert& expert, const SharedExpert&
 const float* up_down_s8tc_slots(const uint16_t* x_bf16, int m, const int32_t* idx,
                                 const float* wts, const Expert& expert, const Workspace& ws,
                                 const LaunchConfig& policy, cudaStream_t stream, const Shape& shape,
-                                const float2* delta_gu, const int32_t* x_q8_qs,
+                                const Float2* delta_gu, const int32_t* x_q8_qs,
                                 const float* x_q8_ds, const SharedExpert* shared,
                                 cudaEvent_t down_ready) {
     SEPPIA_CHECK(shared != nullptr ? supports_fused_s8tc_shared_decode(expert, *shared, m, shape)
@@ -795,14 +795,14 @@ const float* up_down_s8tc_slots(const uint16_t* x_bf16, int m, const int32_t* id
     const float2* x_ds = has_x_q8 ? reinterpret_cast<const float2*>(x_q8_ds) : s.x_ds;
 
     if (shared != nullptr) {
-        detail::up_s8tc_shared_emit_q8(s, x_bf16, idx, m, expert, *shared, policy, shape, delta_gu,
-                                       x_qs, x_ds, has_x_q8, stream);
+        detail::up_s8tc_shared_emit_q8(s, x_bf16, idx, m, expert, *shared, policy, shape,
+                                       as_float2(delta_gu), x_qs, x_ds, has_x_q8, stream);
     } else {
-        detail::up_s8tc_fused_emit_q8(s, x_bf16, idx, m, expert, policy, shape, delta_gu, x_qs,
-                                      x_ds, has_x_q8, stream);
+        detail::up_s8tc_fused_emit_q8(s, x_bf16, idx, m, expert, policy, shape, as_float2(delta_gu),
+                                      x_qs, x_ds, has_x_q8, stream);
     }
     if (down_ready != nullptr) CUDA_CHECK(cudaStreamWaitEvent(stream, down_ready, 0));
-    dispatch_moe_s8tc_fmt(expert.w2_format, [&](auto fmt_tag) {
+    weights::dispatch_moe_s8tc_fmt(expert.w2_format, [&](auto fmt_tag) {
         constexpr auto fmt = std::decay_t<decltype(fmt_tag)>::value;
         if (shared != nullptr) {
             launch_down_s8tc_shared_fmt<fmt>(s, m, wts, w2, expert.w2_factor, *shared, policy,
@@ -818,7 +818,7 @@ void up_down_s8tc(const uint16_t* x_bf16, int m, const int32_t* idx, const float
                   const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
                   float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
                   const LaunchConfig& policy, cudaStream_t stream, const Shape& shape,
-                  const float2* delta_gu, const int32_t* x_q8_qs, const float* x_q8_ds,
+                  const Float2* delta_gu, const int32_t* x_q8_qs, const float* x_q8_ds,
                   cudaEvent_t down_ready) {
     SEPPIA_CHECK(out_f32 != nullptr, "moe::up_down_s8tc: null output");
     SEPPIA_CHECK(conv_w == nullptr || m <= k_max_decode_m, "moe::up_down_s8tc: conv_w requires m <= 8");

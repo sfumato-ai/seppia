@@ -144,20 +144,18 @@ add_bias_bf16_kernel(__nv_bfloat16* __restrict__ y, const __nv_bfloat16* __restr
     }
 }
 
-enum class ActKind : int { gelu_tanh, gelu_exact, silu };
-
-template <ActKind Kind>
+template <Activation Kind>
 __device__ __forceinline__ float eval_act(float x) {
-    if constexpr (Kind == ActKind::gelu_tanh) {
+    if constexpr (Kind == Activation::gelu_tanh) {
         return gelu_tanh_f32(x);
-    } else if constexpr (Kind == ActKind::gelu_exact) {
+    } else if constexpr (Kind == Activation::gelu_exact) {
         return gelu_exact_f32(x);
     } else {
         return silu_f32(x);
     }
 }
 
-template <class T, ActKind Kind>
+template <class T, Activation Kind>
 __global__ void __launch_bounds__(k_block_threads)
 act_inplace_kernel(T* __restrict__ x, std::size_t count) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * k_block_threads + threadIdx.x;
@@ -239,7 +237,7 @@ void launch_row_norm(const InT* x, const WeightT* weight, const WeightT* bias, i
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <class T, ActKind Kind>
+template <class T, Activation Kind>
 void launch_act(T* x, std::size_t count, cudaStream_t stream) {
     if (count == 0) return;
     SEPPIA_CHECK(x != nullptr, "norm: null activation pointer");
@@ -363,10 +361,10 @@ void add_bias(__nv_bfloat16* y, const __nv_bfloat16* bias, int rows, int cols,
 
 #define SEPPIA_DEFINE_ACT(Name)                                                                 \
     void Name(__nv_bfloat16* x, std::size_t count, cudaStream_t stream) {                       \
-        launch_act<__nv_bfloat16, ActKind::Name>(x, count, stream);                             \
+        launch_act<__nv_bfloat16, Activation::Name>(x, count, stream);                          \
     }                                                                                           \
     void Name(float* x, std::size_t count, cudaStream_t stream) {                               \
-        launch_act<float, ActKind::Name>(x, count, stream);                                     \
+        launch_act<float, Activation::Name>(x, count, stream);                                  \
     }
 SEPPIA_DEFINE_ACT(gelu_tanh)
 SEPPIA_DEFINE_ACT(gelu_exact)

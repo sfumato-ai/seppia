@@ -1,8 +1,8 @@
 #include "text/tokenizer.h"
 
 #include "core/check.h"
-#include "core/checkpoint.h"
-#include "core/gguf.h"
+#include "weights/io/checkpoint.h"
+#include "weights/io/gguf.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/json.h"
@@ -918,7 +918,7 @@ std::string byte_level_to_bytes(std::string_view token, const std::unordered_map
     return bytes;
 }
 
-std::optional<std::int32_t> read_gguf_token_id(const gguf::File& file, std::string_view key, std::size_t vocab_size) {
+std::optional<std::int32_t> read_gguf_token_id(const weights::gguf::File& file, std::string_view key, std::size_t vocab_size) {
     if (const auto u = file.kv_u64(key)) {
         if (*u >= vocab_size) throw std::invalid_argument("gguf: out-of-range " + std::string(key));
         return static_cast<std::int32_t>(*u);
@@ -932,7 +932,7 @@ std::optional<std::int32_t> read_gguf_token_id(const gguf::File& file, std::stri
     return std::nullopt;
 }
 
-std::vector<std::int32_t> read_gguf_token_types(const gguf::File& file, std::size_t expected_count) {
+std::vector<std::int32_t> read_gguf_token_types(const weights::gguf::File& file, std::size_t expected_count) {
     if (const auto* i32 = file.kv_i32_array("tokenizer.ggml.token_type")) {
         if (i32->size() != expected_count) {
             throw std::invalid_argument("gguf: tokenizer.ggml.token_type length mismatch");
@@ -1674,24 +1674,24 @@ Tokenizer::Tokenizer(std::shared_ptr<const Impl> impl) noexcept : impl_(std::mov
 Tokenizer::~Tokenizer() = default;
 
 Tokenizer Tokenizer::load(const std::filesystem::path& model_path) {
-    const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
+    const std::filesystem::path resolved = weights::checkpoint::resolve_model_path(model_path);
     auto try_load_sidecar = [&]() -> std::optional<Tokenizer> {
-        if (const auto tok_json = checkpoint::read_optional_meta_text(resolved, "tokenizer.json")) {
+        if (const auto tok_json = weights::checkpoint::read_optional_meta_text(resolved, "tokenizer.json")) {
             return from_json(*tok_json);
         }
-        if (const auto tekken = checkpoint::read_optional_meta_text(resolved, "tekken.json")) {
+        if (const auto tekken = weights::checkpoint::read_optional_meta_text(resolved, "tekken.json")) {
             return from_tekken(*tekken);
         }
-        if (const auto tiktoken = checkpoint::read_optional_meta_text(resolved, "tiktoken.model")) {
+        if (const auto tiktoken = weights::checkpoint::read_optional_meta_text(resolved, "tiktoken.model")) {
             const std::string cfg =
-                checkpoint::read_optional_meta_text(resolved, "tokenizer_config.json").value_or("");
+                weights::checkpoint::read_optional_meta_text(resolved, "tokenizer_config.json").value_or("");
             return from_tiktoken(*tiktoken, cfg);
         }
         return std::nullopt;
     };
 
     std::optional<Tokenizer> loaded;
-    if (auto pg = checkpoint::open_gguf_meta(resolved)) {
+    if (auto pg = weights::checkpoint::open_gguf_meta(resolved)) {
         if (pg->gguf->kv_string_array("tokenizer.ggml.tokens") != nullptr) {
             return from_gguf(**pg);
         }
@@ -1725,7 +1725,7 @@ Tokenizer Tokenizer::load(const std::filesystem::path& model_path) {
     };
 
     auto apply_meta_ids = [&](std::string_view filename) {
-        const auto text = checkpoint::read_optional_meta_text(resolved, filename);
+        const auto text = weights::checkpoint::read_optional_meta_text(resolved, filename);
         if (!text.has_value()) return;
         try {
             const Json root = parse::json_checked<Json>(*text);
@@ -2108,7 +2108,7 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
     return Tokenizer(std::move(impl));
 }
 
-Tokenizer Tokenizer::from_gguf(const gguf::File& file) {
+Tokenizer Tokenizer::from_gguf(const weights::gguf::File& file) {
     if (const auto model_kind = file.kv_string("tokenizer.ggml.model")) {
         const std::string low = parse::ascii_lower(*model_kind);
         if (low != "gpt2" && low != "bpe") {

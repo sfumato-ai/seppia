@@ -7,7 +7,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 
 #include <cuda_runtime.h>
 
@@ -20,7 +20,7 @@
 namespace seppia::models::qwen4 {
 namespace {
 
-constexpr std::size_t k_align_bytes = model::k_align_bytes;
+constexpr std::size_t k_align_bytes = weights::k_align_bytes;
 constexpr int k_mtp_suffix_t1_min_len = 8;
 constexpr float k_mtp_d1_t1_min_conf = 0.45f;
 
@@ -89,26 +89,26 @@ spec::MtpOps make_mtp_ops(MtpState* state) noexcept {
                        const int64_t* solo_pos_dev, const kernels::SlotInput* slots_dev,
                        const int64_t* rope_off_dev, int draft_vocab, bool stochastic, uint64_t) {
         static_cast<const MtpState*>(self)->emit_step(
-            c, exec_slots, step_idx, tok_dev, host_embed_dev, h_in, solo_pos_dev, slots_dev,
-            rope_off_dev, draft_vocab, stochastic, slots_dev != nullptr);
+            c, exec_slots, step_idx, tok_dev, reinterpret_cast<const __nv_bfloat16*>(host_embed_dev),
+            h_in, solo_pos_dev, slots_dev, rope_off_dev, draft_vocab, stochastic,
+            slots_dev != nullptr);
     };
     ops.scratch_ctx = [](void* self, Stream s) {
-        auto& st = *static_cast<MtpState*>(self);
-        return nn::Ctx::over(st.scratch_arena_.data(), st.scratch_arena_.capacity_bytes(),
-                             static_cast<cudaStream_t>(s));
+        return static_cast<const MtpState*>(self)->scratch_ctx(s);
     };
     ops.stage_host_embed = [](void* self, nn::Ctx& c, std::span<const int32_t> toks,
                               nn::TapScalar* dst_dev) {
-        static_cast<const MtpState*>(self)->stage_host_embed(c, toks, dst_dev);
+        static_cast<const MtpState*>(self)->stage_host_embed(
+            c, toks, reinterpret_cast<__nv_bfloat16*>(dst_dev));
     };
     ops.dev_draft_tokens = [](void* self) noexcept {
         return static_cast<MtpState*>(self)->dev_draft_tokens_;
     };
     ops.dev_h_cur = [](void* self) noexcept {
-        return static_cast<MtpState*>(self)->dev_hc_cur_;
+        return reinterpret_cast<nn::TapScalar*>(static_cast<MtpState*>(self)->dev_hc_cur_);
     };
     ops.dev_embed_stage = [](void* self) noexcept {
-        return static_cast<MtpState*>(self)->dev_embed_stage_;
+        return reinterpret_cast<nn::TapScalar*>(static_cast<MtpState*>(self)->dev_embed_stage_);
     };
     ops.stable_taps_ptr = [](const void* self) noexcept -> const void* {
         return static_cast<const MtpState*>(self)->stable_taps_ptr();
@@ -264,19 +264,19 @@ void MtpState::allocate_fixed_buffers() {
     const int hd = hc_dim();
 
     Bump b = Bump::measure();
-    const std::size_t o_hc_cur = model::bump_offset(
+    const std::size_t o_hc_cur = weights::bump_offset(
         b, static_cast<std::size_t>(k_mtp_max_batch_slots) * static_cast<std::size_t>(hd) *
                sizeof(__nv_bfloat16));
-    const std::size_t o_emb = model::bump_offset(
+    const std::size_t o_emb = weights::bump_offset(
         b, static_cast<std::size_t>(k_mtp_max_batch_slots) * static_cast<std::size_t>(hidden) *
                sizeof(__nv_bfloat16));
     const std::size_t o_draft_tok =
-        model::bump_offset(b, static_cast<std::size_t>(k_max_mtp_steps) * sizeof(int32_t));
+        weights::bump_offset(b, static_cast<std::size_t>(k_max_mtp_steps) * sizeof(int32_t));
     const std::size_t sparse_elems =
         static_cast<std::size_t>(k_max_mtp_steps) * static_cast<std::size_t>(k_mtp_sparse_k);
-    const std::size_t o_sparse_ids = model::bump_offset(b, sparse_elems * sizeof(int32_t));
-    const std::size_t o_sparse_probs = model::bump_offset(b, sparse_elems * sizeof(float));
-    const std::size_t o_samp = model::bump_offset(b, sizeof(MtpSoloSampleParams));
+    const std::size_t o_sparse_ids = weights::bump_offset(b, sparse_elems * sizeof(int32_t));
+    const std::size_t o_sparse_probs = weights::bump_offset(b, sparse_elems * sizeof(float));
+    const std::size_t o_samp = weights::bump_offset(b, sizeof(MtpSoloSampleParams));
 
     fixed_arena_.resize(b.used_bytes(k_align_bytes), rt_.stream());
     dev_hc_cur_ = reinterpret_cast<__nv_bfloat16*>(fixed_arena_.at(o_hc_cur));

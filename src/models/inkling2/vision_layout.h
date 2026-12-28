@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "models/common/vision/layout.h"
 #include "models/inkling2/arch.h"
 #include "models/inkling2/kernels/vision/vision.h"
@@ -56,15 +56,15 @@ struct VisionLayout : vision_host::TowerLayout {
     VisionEpilogueOffsets epilogue{};
 };
 
-inline std::optional<VisionArch> detect_vision_arch(const checkpoint::Bundle& bundle,
+inline std::optional<VisionArch> detect_vision_arch(const weights::checkpoint::Bundle& bundle,
                                                     int expected_llm_hidden = 0) {
-    const checkpoint::TensorInfo* patch = vision_host::find_first(
+    const weights::checkpoint::TensorInfo* patch = vision_host::find_first(
         bundle, {"model.visual.backbone.embeddings.patch_embedding.weight", "v.patch_embd.weight"});
-    const checkpoint::TensorInfo* proj_out = vision_host::find_first(
+    const weights::checkpoint::TensorInfo* proj_out = vision_host::find_first(
         bundle, {"model.visual.proj_out.weight", "mm.proj_out.weight", "mm.2.weight"});
     if (patch == nullptr || proj_out == nullptr) return std::nullopt;
 
-    auto mat_dims = [](const checkpoint::TensorInfo& t) -> std::pair<int, int> {
+    auto mat_dims = [](const weights::checkpoint::TensorInfo& t) -> std::pair<int, int> {
         const auto s = weights::squeeze_trailing_ones(t.shape, 2);
         if (s.size() < 2) return {0, 0};
         if (t.source_container == weights::Container::gguf) {
@@ -93,7 +93,7 @@ inline std::optional<VisionArch> detect_vision_arch(const checkpoint::Bundle& bu
     if (va.hidden % va.head_dim != 0) return std::nullopt;
     va.heads = va.hidden / va.head_dim;
 
-    const checkpoint::TensorInfo* fc0 = vision_host::find_first(
+    const weights::checkpoint::TensorInfo* fc0 = vision_host::find_first(
         bundle, {"model.visual.backbone.layers.0.mlp.c_fc.weight", "v.blk.0.ffn_up.weight"});
     if (fc0 == nullptr) return std::nullopt;
     const auto [mlp_dim, fc_in] = mat_dims(*fc0);
@@ -111,7 +111,7 @@ inline std::optional<VisionArch> detect_vision_arch(const checkpoint::Bundle& bu
     if (n_layers <= 0) return std::nullopt;
     va.layers = n_layers;
 
-    const checkpoint::TensorInfo* pos = vision_host::find_first(
+    const weights::checkpoint::TensorInfo* pos = vision_host::find_first(
         bundle, {"model.visual.backbone.embeddings.position_embedding", "v.position_embd.weight",
                  "v.position_embd"});
     if (pos == nullptr) return std::nullopt;
@@ -131,17 +131,17 @@ inline std::optional<VisionArch> detect_vision_arch(const checkpoint::Bundle& bu
     return va;
 }
 
-inline VisionLayout plan_vision_weights(gpu::VisionFormat format,
+inline VisionLayout plan_vision_weights(weights::QuantFormat format,
                                         const VisionArch& va = VisionArch::production()) {
     VisionLayout w{};
-    if (format == gpu::VisionFormat::int4 || format == gpu::VisionFormat::mxfp8 ||
-        format == gpu::VisionFormat::nvfp4) {
+    if (format == weights::QuantFormat::int4 || format == weights::QuantFormat::mxfp8 ||
+        format == weights::QuantFormat::nvfp4) {
         throw std::invalid_argument(
             "inkling2 vision does not support int4/mxfp8/nvfp4; use int8, fp8, or bf16");
     }
     w.arch = va;
     w.format = format;
-    const bool has_scales = (w.format != gpu::VisionFormat::bf16);
+    const bool has_scales = (w.format != weights::QuantFormat::bf16);
     const std::size_t h = static_cast<std::size_t>(va.hidden);
     const std::size_t mlp_d = static_cast<std::size_t>(va.mlp_dim);
     const std::size_t merged_d = static_cast<std::size_t>(va.merged);

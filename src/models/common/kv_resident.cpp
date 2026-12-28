@@ -8,7 +8,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #include "seppia/vram.h"
 
 #include <cuda_runtime.h>
@@ -23,7 +23,7 @@ namespace seppia::model {
 namespace {
 
 std::size_t bump_off(Bump& b, std::size_t bytes) {
-    return model::bump_offset(b, bytes, k_align_bytes);
+    return weights::bump_offset(b, bytes, weights::k_align_bytes);
 }
 
 void build_copy_runs(const KvResidentLayerLayout& lay, void* vram_k, void* vram_v, void* vram_aux,
@@ -219,7 +219,7 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
             bump_off(mb, static_cast<std::size_t>(cfg.resident_pages) * sizeof(uint32_t));
         lo.miss_hpids = bump_off(mb, static_cast<std::size_t>(max_misses) * sizeof(int32_t));
         lo.miss_vslots = bump_off(mb, static_cast<std::size_t>(max_misses) * sizeof(int32_t));
-        lo.counters = bump_off(mb, k_align_bytes);
+        lo.counters = bump_off(mb, weights::k_align_bytes);
     }
     const std::size_t d_chunks_off =
         bump_off(mb, static_cast<std::size_t>(layout.max_slabs) * sizeof(uint64_t));
@@ -232,7 +232,7 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
     const std::size_t plan_words =
         static_cast<std::size_t>(kernels::attn::k_kv_resident_max_plan_spans) + 1u;
     const std::size_t plan_off = bump_off(mb, plan_words * sizeof(int32_t));
-    map_arena_.resize(mb.used_bytes(k_align_bytes), compute_stream);
+    map_arena_.resize(mb.used_bytes(weights::k_align_bytes), compute_stream);
 
     maps_.resize(static_cast<std::size_t>(cfg.num_layers));
     for (int f = 0; f < cfg.num_layers; ++f) {
@@ -284,7 +284,7 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
         sv_off[b] = max_v_stride > 0 ? bump_off(sb, sp * max_v_stride) : 0;
         sa_off[b] = max_aux_stride > 0 ? bump_off(sb, sp * max_aux_stride) : 0;
     }
-    stage_arena_.resize(sb.used_bytes(k_align_bytes), compute_stream);
+    stage_arena_.resize(sb.used_bytes(weights::k_align_bytes), compute_stream);
     for (int b = 0; b < 2; ++b) {
         stage_views_[b] = StageView{
             .k = max_k_stride > 0 ? stage_arena_.at(sk_off[b]) : nullptr,
@@ -746,7 +746,7 @@ int KvResident::transient_stage_cap_pages(int layer, std::size_t budget_bytes) c
     const KvResidentLayerLayout& lay = mirror_.layer_layout(layer);
     const std::size_t per_page = lay.page_bytes();
     if (per_page == 0) return 0;
-    const std::size_t pad_overhead = 3u * k_align_bytes;
+    const std::size_t pad_overhead = 3u * weights::k_align_bytes;
     if (budget_bytes <= pad_overhead) return 0;
     const std::size_t cap = (budget_bytes - pad_overhead) / per_page;
     return static_cast<int>(std::min<std::size_t>(cap, static_cast<std::size_t>(max_pages_)));
@@ -762,7 +762,7 @@ std::size_t KvResident::transient_stage_bytes(int layer, int num_pages) const no
     if (lay.k_page_stride_bytes > 0) (void)bump_off(b, n * lay.k_page_stride_bytes);
     if (lay.v_page_stride_bytes > 0) (void)bump_off(b, n * lay.v_page_stride_bytes);
     if (lay.aux_page_stride_bytes > 0) (void)bump_off(b, n * lay.aux_page_stride_bytes);
-    return b.used_bytes(k_align_bytes);
+    return b.used_bytes(weights::k_align_bytes);
 }
 
 KvResident::StageView KvResident::stage_prefill_into_scratch(
@@ -780,7 +780,7 @@ KvResident::StageView KvResident::stage_prefill_into_scratch(
         lay.v_page_stride_bytes > 0 ? bump_off(b, n * lay.v_page_stride_bytes) : 0;
     const std::size_t aux_off =
         lay.aux_page_stride_bytes > 0 ? bump_off(b, n * lay.aux_page_stride_bytes) : 0;
-    SEPPIA_CHECK(b.used_bytes(k_align_bytes) <= scratch_bytes,
+    SEPPIA_CHECK(b.used_bytes(weights::k_align_bytes) <= scratch_bytes,
                  "kv_resident::stage_prefill_into_scratch: scratch buffer too small");
     wait_d2h_on_compute(compute_stream);
     auto* const base = static_cast<std::byte*>(scratch_ptr);

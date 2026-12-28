@@ -7,6 +7,7 @@
 #include "seppia/model_config.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
+#include "weights/tile_layout.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -29,9 +30,18 @@ inline constexpr int k_max_mix_blocks = 5;
 inline constexpr int k_max_mix_queries = 4;
 inline constexpr int k_max_gates = 3;
 inline constexpr int k_gate_rank = 64;
-inline constexpr int k_head_hidden = 2304;
 inline constexpr int k_gemv_topk_max_k = 32;
 inline constexpr int k_gemv_topk_max_blocks = 2048;
+
+using weights::mxfp8_swizzled_scale_bytes;
+using weights::nvfp4_swizzled_scale_bytes;
+using weights::q4_0_s8tc_chunk_scratch_bytes;
+using weights::Q8WorkspaceView;
+using weights::s8tc_matrix_bytes;
+using weights::s8tc_supports_format;
+using weights::s8tc_tile_bytes;
+using weights::swizzled_scale_128x4_bytes;
+using weights::k_s8tc_repack_chunk_rows;
 
 struct WorkspaceBytes {
     std::size_t scratch_bytes = 0;
@@ -45,7 +55,8 @@ struct Workspace {
     std::size_t counter_bytes = 0;
 };
 
-constexpr std::size_t dense_scratch_bytes(int max_m, int experts = 128) noexcept {
+constexpr std::size_t dense_scratch_bytes(int max_m, int experts = 128,
+                                          int hidden = 2304) noexcept {
     constexpr int k_cl = 16;
     const std::size_t g_down = math::align_up(
         static_cast<std::size_t>(k_max_gates) * static_cast<std::size_t>(max_m) * k_gate_rank *
@@ -56,8 +67,8 @@ constexpr std::size_t dense_scratch_bytes(int max_m, int experts = 128) noexcept
             sizeof(float),
         std::size_t{256});
     const std::size_t g_gated = math::align_up(
-        static_cast<std::size_t>(k_max_gates) * static_cast<std::size_t>(max_m) * k_head_hidden *
-            sizeof(float),
+        static_cast<std::size_t>(k_max_gates) * static_cast<std::size_t>(max_m) *
+            static_cast<std::size_t>(hidden) * sizeof(float),
         std::size_t{256});
     const std::size_t g_bytes = g_down + g_ss + g_gated;
     const std::size_t r_bytes = math::align_up(
@@ -76,18 +87,20 @@ WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Paths& paths,
                                int experts = 128);
 
 void proj(const void* xin_bf16, int m, const weights::Dense& w, const int* segments, int nseg,
-          float* out, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+          float* out, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+          Q8WorkspaceView q8_ws = {});
 
 void proj_conv(const void* x_bf16, int m, const weights::Dense& w, const float* conv_w,
                float* conv_state, float* out, float* conv_hist, const gpu::Facts& facts,
-               const gpu::Paths& paths, Stream stream);
+               const gpu::Paths& paths, Stream stream, Q8WorkspaceView q8_ws = {});
 
 void proj_conv_tree(const void* x_bf16, int m, const weights::Dense& w, const float* conv_w,
                     float* conv_state, float* out, float* conv_hist, const uint64_t* tree_mask,
-                    const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+                    const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+                    Q8WorkspaceView q8_ws = {});
 
 void head(const void* x_bf16, int m, const weights::Dense& w, float* out, const gpu::Facts& facts,
-          const gpu::Paths& paths, Stream stream);
+          const gpu::Paths& paths, Stream stream, Q8WorkspaceView q8_ws = {});
 
 bool supports_gemv(const weights::Dense& w, int rows) noexcept;
 
@@ -103,14 +116,16 @@ static_assert(std::is_trivially_copyable_v<DenseEpilogue>);
 static_assert(!std::is_polymorphic_v<DenseEpilogue>);
 
 void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
-          const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+          const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+          Q8WorkspaceView q8_ws = {});
 
 void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* out_bf16,
                const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
-               DenseEpilogue epi = {});
+               DenseEpilogue epi = {}, Q8WorkspaceView q8_ws = {});
 
 void gemv_bf16_wide(const void* x_bf16, int m, int cols, const weights::Dense& w, void* out_bf16,
-                    const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+                    const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+                    Q8WorkspaceView q8_ws = {});
 
 bool supports_small_gemm_q8(const weights::Dense& w, int m) noexcept;
 
@@ -121,7 +136,8 @@ void prepare_small_gemm_q8(const void* x_bf16, int m, int cols, bool needs_sum, 
 
 void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& w, void* out_bf16,
                      void* ws, std::size_t ws_bytes, bool x_q8_ready, const gpu::Facts& facts,
-                     const gpu::Paths& paths, Stream stream, DenseEpilogue epi = {});
+                     const gpu::Paths& paths, Stream stream, DenseEpilogue epi = {},
+                     Q8WorkspaceView q8_ws = {});
 
 bool supports_small_gemm_gated_mix(const weights::Dense& down_w, const weights::Dense& up_w, int m,
                                    int silu_rows, int tail_rows, int groups,
@@ -136,7 +152,7 @@ void small_gemm_gated_mix(const void* xn_bf16, int m, int in_cols, const weights
                           void* out_bf16, void* tap_out, std::size_t tap_row_elems,
                           std::size_t tap_col_offset, void* ws, std::size_t ws_bytes,
                           const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
-                          int q8_out_slot = -1);
+                          int q8_out_slot = -1, Q8WorkspaceView q8_ws = {});
 
 bool supports_bf16_row1_dot(const weights::Dense& w) noexcept;
 
@@ -221,13 +237,13 @@ inline Q8Scratch bind_q8_1_scratch(void* base, std::size_t bytes, int m, int col
     return Q8Scratch{reinterpret_cast<int32_t*>(p), reinterpret_cast<float*>(p + qs_b)};
 }
 
-constexpr bool is_native_format(weights::DenseFormat fmt) noexcept {
-    return fmt == weights::DenseFormat::bf16 || fmt == weights::DenseFormat::fp8 ||
-           fmt == weights::DenseFormat::int8;
+constexpr bool is_native_format(weights::QuantFormat fmt) noexcept {
+    return fmt == weights::QuantFormat::bf16 || fmt == weights::QuantFormat::fp8 ||
+           fmt == weights::QuantFormat::int8;
 }
 
-constexpr bool q8_1_needs_sum(weights::DenseFormat fmt) noexcept {
-    return weights::dense_spec(fmt).needs_q8_sum;
+constexpr bool q8_1_needs_sum(weights::QuantFormat fmt) noexcept {
+    return weights::format_spec(fmt).needs_q8_sum;
 }
 
 struct SiluQ8Spec {
@@ -241,13 +257,6 @@ struct SiluQ8Spec {
 static_assert(std::is_trivially_copyable_v<SiluQ8Spec>);
 static_assert(!std::is_polymorphic_v<SiluQ8Spec>);
 
-struct Q8WorkspaceView {
-    void* data = nullptr;
-    std::size_t bytes = 0;
-};
-static_assert(std::is_trivially_copyable_v<Q8WorkspaceView>);
-static_assert(!std::is_polymorphic_v<Q8WorkspaceView>);
-
 constexpr std::size_t q8_workspace_bytes() noexcept {
     constexpr std::size_t k_inputs = 3;
     constexpr std::size_t k_blocks = static_cast<std::size_t>(k_max_batch_decode_m) * 1024u;
@@ -260,57 +269,28 @@ constexpr std::size_t q8_workspace_bytes() noexcept {
 
 void init_q8_workspace(void* base, std::size_t bytes, Stream stream);
 
-Q8WorkspaceView bind_q8_workspace(Q8WorkspaceView ws) noexcept;
-
-class Q8WorkspaceScope {
-  public:
-    Q8WorkspaceScope(void* data, std::size_t bytes) noexcept
-        : prev_(bind_q8_workspace({data, bytes})), active_(true) {}
-    ~Q8WorkspaceScope() noexcept {
-        if (active_) (void)bind_q8_workspace(prev_);
-    }
-    Q8WorkspaceScope(const Q8WorkspaceScope&) = delete;
-    Q8WorkspaceScope& operator=(const Q8WorkspaceScope&) = delete;
-    Q8WorkspaceScope(Q8WorkspaceScope&& other) noexcept
-        : prev_(other.prev_), active_(std::exchange(other.active_, false)) {}
-    Q8WorkspaceScope& operator=(Q8WorkspaceScope&& other) noexcept {
-        if (this != &other) {
-            if (active_) (void)bind_q8_workspace(prev_);
-            prev_ = other.prev_;
-            active_ = std::exchange(other.active_, false);
-        }
-        return *this;
-    }
-
-  private:
-    Q8WorkspaceView prev_{};
-    bool active_ = false;
-};
-static_assert(!std::is_polymorphic_v<Q8WorkspaceScope>);
-
-Q8Scratch q8_1_scratch(int slot = 0);
-
-void q8_1_prewarm_scratch(Stream stream);
+Q8Scratch q8_1_scratch(Q8WorkspaceView q8_ws, int slot = 0);
 
 bool can_prepare_q8_1(const weights::Dense& w, int m) noexcept;
 
-void prepare_q8_1(const void* x_bf16, int m, int cols, bool needs_sum, Stream stream,
-                  int slot = 0);
+void prepare_q8_1(const void* x_bf16, int m, int cols, bool needs_sum, Q8WorkspaceView q8_ws,
+                  Stream stream, int slot = 0);
 
 void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,
                         void* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths,
-                        Stream stream, int q8_slot = 0);
+                        Stream stream, int q8_slot = 0, Q8WorkspaceView q8_ws = {});
 
 void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,
                         void* out_bf16, const Q8Scratch& q8, const gpu::Facts& facts,
-                        const gpu::Paths& paths, Stream stream);
+                        const gpu::Paths& paths, Stream stream, Q8WorkspaceView q8_ws = {});
 
 bool can_gemv_silu_q8(const weights::Dense& w, int m, int silu_rows, int tail_rows,
                       bool require_q8_out = false) noexcept;
 
 void gemv_silu_q8(const void* x_bf16, int m, int cols, const weights::Dense& w,
                   const SiluQ8Spec& spec, bool x_q8_ready, void* silu_bf16_out, float* tail_out,
-                  const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+                  const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+                  Q8WorkspaceView q8_ws = {});
 
 struct GatedMixSpec {
     int groups = 0;
@@ -323,14 +303,13 @@ struct GatedMixSpec {
     std::size_t tap_col_offset = 0;
 };
 static_assert(std::is_trivially_copyable_v<GatedMixSpec>);
-static_assert(!std::is_polymorphic_v<GatedMixSpec>);
 
 bool can_gemv_gated_mix(const weights::Dense& w, int m, int groups, int group_dim) noexcept;
 
 void gemv_gated_mix(const void* x_bf16, const void* xn_bf16, int m, int cols,
                     const weights::Dense& w, const GatedMixSpec& spec, bool x_q8_ready,
                     void* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths,
-                    Stream stream);
+                    Stream stream, Q8WorkspaceView q8_ws = {});
 
 bool supports_gemv_swiglu(const weights::Dense& w_gate, const weights::Dense& w_up,
                           int m) noexcept;
@@ -340,7 +319,7 @@ bool can_gemv_swiglu_q8(const weights::Dense& w_gate, const weights::Dense& w_up
 bool gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w_gate,
                                const weights::Dense& w_up, void* out_bf16, const gpu::Facts& facts,
                                const gpu::Paths& paths, Stream stream, int q8_in_slot = 0,
-                               int q8_out_slot = -1);
+                               int q8_out_slot = -1, Q8WorkspaceView q8_ws = {});
 
 inline constexpr int k_fp8_a16_max_m = 32;
 
@@ -481,28 +460,6 @@ void split_q8_0(const void* src_raw, std::size_t num_blocks, void* dst_qs, void*
 
 void pack_bf16_to_q8_0(const void* src_bf16, int rows, int cols, void* dst_raw, Stream stream);
 
-constexpr bool s8tc_supports_format(weights::DenseFormat fmt) noexcept {
-    return weights::dense_spec(fmt).s8tc_tile_bytes > 0;
-}
-
-constexpr std::size_t s8tc_tile_bytes(weights::DenseFormat fmt) noexcept {
-    return weights::dense_spec(fmt).s8tc_tile_bytes;
-}
-
-constexpr std::size_t s8tc_matrix_bytes(weights::DenseFormat fmt, int rows, int cols) noexcept {
-    const weights::FormatSpec spec = weights::dense_spec(fmt);
-    if (spec.s8tc_tile_bytes == 0 || rows <= 0 || cols <= 0 || (cols % 32) != 0 ||
-        (cols % spec.qk) != 0) {
-        return 0;
-    }
-    const std::size_t row_tiles = (static_cast<std::size_t>(rows) + 15u) / 16u;
-    const std::size_t col_tiles = static_cast<std::size_t>(cols / 32);
-    if (row_tiles > (std::numeric_limits<std::size_t>::max() / spec.s8tc_tile_bytes) / col_tiles) {
-        return 0;
-    }
-    return row_tiles * col_tiles * spec.s8tc_tile_bytes;
-}
-
 enum class S8tcPath : uint8_t {
     none = 0,
     splitk_bt1_m1,
@@ -519,7 +476,7 @@ enum class S8tcPath : uint8_t {
 S8tcPath pick_s8tc_path(const weights::Dense& w, int m, bool out_f32, int sms,
                         bool has_split_scratch) noexcept;
 
-void repack_to_s8tc(const void* src_raw, weights::DenseFormat fmt, int rows, int cols,
+void repack_to_s8tc(const void* src_raw, weights::QuantFormat fmt, int rows, int cols,
                     void* dst_tiles, Stream stream);
 
 bool exl3_supports_gemv(const weights::Dense& w, int rows) noexcept;
@@ -624,7 +581,7 @@ struct Gates {
     const float* w_down_scales = nullptr;
     const float* w_forget_scales = nullptr;
     const float* w_gain_scales = nullptr;
-    weights::DenseFormat weight_format = weights::DenseFormat::bf16;
+    weights::QuantFormat weight_format = weights::QuantFormat::bf16;
     const float* norm_w = nullptr;
     void* out_bf16 = nullptr;
     float* out_f32 = nullptr;
@@ -707,23 +664,6 @@ void head_logits(const void* x_bf16, const weights::Dense& w, float* out, Stream
 void quantize_act_fp8(const void* x_bf16, int rows, int cols, void* out_fp8, float* out_scales,
                       Stream stream);
 
-inline constexpr std::size_t swizzled_scale_128x4_bytes(int rows, int cols,
-                                                        int group_elems) noexcept {
-    if (rows <= 0 || cols <= 0 || group_elems <= 0 || (cols % group_elems) != 0) return 0;
-    const std::size_t rows_pad = (static_cast<std::size_t>(rows) + 127u) & ~std::size_t{127u};
-    const std::size_t k_sf = static_cast<std::size_t>(cols / group_elems);
-    const std::size_t k_sf_pad = (k_sf + 3u) & ~std::size_t{3u};
-    return rows_pad * k_sf_pad;
-}
-
-inline constexpr std::size_t mxfp8_swizzled_scale_bytes(int rows, int cols) noexcept {
-    return swizzled_scale_128x4_bytes(rows, cols, 32);
-}
-
-inline constexpr std::size_t nvfp4_swizzled_scale_bytes(int rows, int cols) noexcept {
-    return swizzled_scale_128x4_bytes(rows, cols, 16);
-}
-
 void quantize_bf16_to_nvfp4_swz(const void* x_bf16, int m, int k, float inv_act_scale,
                                 void* out_fp4, uint8_t* out_scales_swz, Stream stream);
 
@@ -746,7 +686,7 @@ inline constexpr int mxfp8_cublaslt_min_m(const weights::Dense& w,
 
 inline constexpr bool supports_mxfp8_cublaslt_shape(const weights::Dense& w, int m,
                                                     const gpu::Facts& facts) noexcept {
-    return facts.has_block_scaled_mma && w.format == weights::DenseFormat::mxfp8 &&
+    return facts.has_block_scaled_mma && w.format == weights::QuantFormat::mxfp8 &&
            w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
            w.swizzled_scales != nullptr && w.zeros == nullptr && w.group_elems == 0 &&
            w.rows >= 64 && (w.rows % 16) == 0 && w.cols >= 256 && (w.cols % 32) == 0 &&
@@ -771,16 +711,6 @@ void scale_wproj_bf16(void* proj_bf16, int ldy, const float* row_scales, int row
 void unpack_int8_rows(const weights::Dense& w, int8_t* out_i8, int pad_rows, Stream stream);
 
 void unpack_int8_to_fp8(const weights::Dense& w, void* out_fp8, Stream stream);
-
-inline constexpr int k_s8tc_repack_chunk_rows = 16384;
-
-constexpr std::size_t q4_0_s8tc_chunk_scratch_bytes(
-    int rows, int cols, int chunk_rows = k_s8tc_repack_chunk_rows) noexcept {
-    if (rows <= 0 || cols <= 0 || (cols % 32) != 0) return 0;
-    const int eff_chunk = (chunk_rows >= 16 ? (chunk_rows & ~15) : 16);
-    const int n = rows < eff_chunk ? rows : eff_chunk;
-    return static_cast<std::size_t>(n) * static_cast<std::size_t>(cols / 32) * 18u;
-}
 
 void pack_dense_to_q4_0(const weights::Dense& src, void* out_q4_0, Stream stream);
 

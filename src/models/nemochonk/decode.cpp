@@ -75,7 +75,7 @@ constexpr kernels::moe::Shape make_latent_moe_shape(const ArchConfig& arch,
         .top_k = model.top_k,
         .softcap_act = false,
         .swiglu_limit = 0.0f,
-        .act = kernels::moe::MoeAct::squared_relu_tanh,
+        .act = Activation::squared_relu_tanh,
         .act_clamp = arch.act_clamp,
     };
 }
@@ -90,7 +90,7 @@ bool can_use_cached_decode(const LatentMoeWeights& moe_w, int rows,
 }
 
 bool is_side_stream_safe_dense(const weights::Dense& w) noexcept {
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
     if (w.format == F::exl3) return true;
     if (w.layout != weights::DenseLayout::row_major) return false;
     return w.format == F::fp8 || w.format == F::fp8_block || w.format == F::mxfp8 ||
@@ -99,10 +99,10 @@ bool is_side_stream_safe_dense(const weights::Dense& w) noexcept {
 
 std::size_t dense_l2_warm_bytes(const weights::Dense& d) noexcept {
     if (d.data == nullptr || d.rows <= 0 || d.cols <= 0) return 0;
-    if (d.format == weights::DenseFormat::bf16) {
+    if (d.format == weights::QuantFormat::bf16) {
         return static_cast<std::size_t>(d.rows) * static_cast<std::size_t>(d.cols) * 2u;
     }
-    if (d.format == weights::DenseFormat::fp8 || d.format == weights::DenseFormat::mxfp8) {
+    if (d.format == weights::QuantFormat::fp8 || d.format == weights::QuantFormat::mxfp8) {
         return static_cast<std::size_t>(d.rows) * static_cast<std::size_t>(d.cols);
     }
     return 0;
@@ -177,7 +177,7 @@ void run_sqrelu_mlp(nn::Ctx& c, const weights::Dense& w1, const weights::Dense& 
         .fc1 = nn::Linear{w1, nullptr, &facts, &paths},
         .up = {},
         .fc2 = nn::Linear{w2, nullptr, &facts, &paths},
-        .act = nn::Activation::squared_relu_tanh,
+        .act = Activation::squared_relu_tanh,
         .chunk_rows = 4096,
         .act_clamp = act_clamp,
     };
@@ -264,7 +264,7 @@ void Model::run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
         }
     }
 
-    const bool enable_pdl = !is_prefill && (paths().pdl == gpu::PdlMode::on);
+    const bool enable_pdl = !is_prefill && (paths().pdl);
     const bool use_fused_solo =
         !is_prefill && !defer_gdp && rows == 1 && (slots_dev == nullptr || bucket_slots == 1);
     const bool use_wo_q8 = !is_prefill && rows <= k_max_decode_m && (out_dim & 31) == 0 &&
@@ -604,7 +604,7 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
     if (sparse_dsa) {
         top_blocks = idx_budget;
         auto q_norm = c.alloc<__nv_bfloat16>(rows, model_.hidden);
-        nn::LayerNorm<__nv_bfloat16, float>{lw.dsa.idx_q_norm_w, lw.dsa.idx_q_norm_b,
+        nn::LayerNorm<Bf16, float>{lw.dsa.idx_q_norm_w, lw.dsa.idx_q_norm_b,
                                             arch.indexer_norm_eps}
             .forward(c, x, q_norm);
         auto q_idx =
@@ -858,7 +858,7 @@ void Model::fork_latent_moe(nn::Ctx& c, const LatentMoeWeights& moe_w,
                                        bool is_prefill, LatentMoeFork& out) {
     if (is_prefill) return;
     const ArchConfig& arch = weights_->arch;
-    const bool enable_pdl = (paths().pdl == gpu::PdlMode::on);
+    const bool enable_pdl = (paths().pdl);
     const bool use_spill_moe = (weights_->spill_moe != nullptr && moe_w.spill_index >= 0);
     const kernels::moe::Shape mshape = make_latent_moe_shape(arch, model_);
     const int max_resident = std::max(kernels::moe::decode_chunk_limit(moe_w.experts, mshape),
@@ -928,7 +928,7 @@ void Model::fork_latent_moe(nn::Ctx& c, const LatentMoeWeights& moe_w,
                     state_->ev_shared_start_.get(), 0));
                 nn::Ctx c_side = nn::Ctx::over(
                     side_ws.data, side_ws.bytes,
-                    static_cast<cudaStream_t>(state_->shared_stream_.get()));
+                    static_cast<cudaStream_t>(state_->shared_stream_.get()), {}, c.q8_ws);
                 moe.decode_chunked(c_side, out.x_lat, idx_side, out.wts.data, out.lat_out_f32.data,
                                    mws);
                 CUDA_CHECK(cudaEventRecord(
@@ -973,7 +973,7 @@ void Model::run_latent_moe_exec(
     PrefetchJoinGuard* const join_guard =
         (pre != nullptr && pre->join_guard.has_value()) ? &(*pre->join_guard) : nullptr;
     const ArchConfig& arch = weights_->arch;
-    const bool enable_pdl = !is_prefill && (paths().pdl == gpu::PdlMode::on);
+    const bool enable_pdl = !is_prefill && (paths().pdl);
     const bool use_spill_moe = (weights_->spill_moe != nullptr && moe_w.spill_index >= 0);
     const bool spill_staged_prefill =
         use_spill_moe && state_->active_spill_prefill != nullptr &&
@@ -1058,7 +1058,7 @@ void Model::run_latent_moe_exec(
                                            state_->ev_shared_start_.get(), 0));
             nn::Ctx c_shared = nn::Ctx::over(
                 shared_ws.data, shared_ws.bytes,
-                static_cast<cudaStream_t>(state_->shared_stream_.get()));
+                static_cast<cudaStream_t>(state_->shared_stream_.get()), {}, c.q8_ws);
             run_sqrelu_mlp(c_shared, moe_w.shared_w1, moe_w.shared_w2, arch.act_clamp, x_shared,
                            x_shared_q8, shared_out, facts(), paths());
             CUDA_CHECK(cudaEventRecord(state_->ev_shared_done_.get(),
@@ -1238,7 +1238,7 @@ void Model::run_latent_moe_exec(
             state_->active_spill_prefill->record_pe128(moe_w.spill_index, rows, spill_top_idx.data,
                                                        c.stream);
         }
-        nn::RmsNorm<__nv_bfloat16, float>{moe_w.routed_norm, model_.rms_norm_eps}.forward(
+        nn::RmsNorm<Bf16, float>{moe_w.routed_norm, model_.rms_norm_eps}.forward(
             c, lat_out_bf16, lat_norm);
     }
 
@@ -1260,7 +1260,7 @@ void Model::emit_transformer_block(
     const int dim = model_.hidden;
     const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(block_idx)];
     const bool pre_moe_shortcut = (lw.ffn == FfnKind::moe && arch.shortcut_moe_pos1);
-    const bool enable_pdl = !is_prefill && (paths().pdl == gpu::PdlMode::on);
+    const bool enable_pdl = !is_prefill && (paths().pdl);
     const bool use_clusters = !is_prefill && (facts().max_cluster_size >= 4);
 
     const StackedProjGroup& in_proj = mixer_in_proj_of(lw);
@@ -1614,7 +1614,8 @@ void Model::run_or_replay_step(const model::StepKey& key,
     };
     const model::GraphCaptureResult res = model::run_step_graph(step_graphs_, key, run_cfg, [&] {
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
-                                  state_->decode_scratch.capacity_bytes(), s);
+                                  state_->decode_scratch.capacity_bytes(), s, {},
+                                  {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
         emit(c);
     });
     if (res.status == model::GraphReplay::captured) ++step_graph_captures_;

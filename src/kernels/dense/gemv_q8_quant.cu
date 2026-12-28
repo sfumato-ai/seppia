@@ -31,8 +31,6 @@ inline constexpr std::size_t k_total_q8_ws_bytes =
     k_qs_bytes + k_ds_bytes + k_partial_bytes + k_done_bytes;
 static_assert(q8_workspace_bytes() == k_total_q8_ws_bytes);
 
-thread_local Q8WorkspaceView t_q8_workspace{};
-
 template <bool NeedsSum>
 __global__ void __launch_bounds__(128)
 quantize_x_q8_1_flat_kernel(const __nv_bfloat16* __restrict__ x, int m_rows, int cols, int nblocks,
@@ -55,10 +53,10 @@ quantize_x_q8_1_flat_kernel(const __nv_bfloat16* __restrict__ x, int m_rows, int
 
 namespace detail {
 
-Q8ScratchDev q8_scratch_for_current_device(cudaStream_t) {
-    SEPPIA_CHECK(t_q8_workspace.data != nullptr && t_q8_workspace.bytes >= k_total_q8_ws_bytes,
-                 "dense: caller-owned Q8 workspace not bound on current thread");
-    auto* base = static_cast<std::byte*>(t_q8_workspace.data);
+Q8ScratchDev bind_q8_workspace_dev(Q8WorkspaceView ws) {
+    SEPPIA_CHECK(ws.data != nullptr && ws.bytes >= k_total_q8_ws_bytes,
+                 "dense: caller-owned Q8 workspace required");
+    auto* base = static_cast<std::byte*>(ws.data);
     return Q8ScratchDev{
         reinterpret_cast<int32_t*>(base),
         reinterpret_cast<float2*>(base + k_qs_bytes),
@@ -75,38 +73,28 @@ void init_q8_workspace(void* base, std::size_t bytes, Stream stream) {
     CUDA_CHECK(cudaMemsetAsync(done_ptr, 0, k_done_bytes, stream));
 }
 
-Q8WorkspaceView bind_q8_workspace(Q8WorkspaceView ws) noexcept {
-    Q8WorkspaceView prev = t_q8_workspace;
-    t_q8_workspace = ws;
-    return prev;
-}
-
-Q8Scratch q8_1_scratch(int slot) {
-    const Q8ScratchDev q8 = slot_of(q8_scratch_for_current_device(), slot);
+Q8Scratch q8_1_scratch(Q8WorkspaceView q8_ws, int slot) {
+    const Q8ScratchDev q8 = slot_of(bind_q8_workspace_dev(q8_ws), slot);
     return Q8Scratch{q8.qs, reinterpret_cast<float*>(q8.ds)};
-}
-
-void q8_1_prewarm_scratch(Stream stream) {
-    if (t_q8_workspace.data != nullptr && t_q8_workspace.bytes >= k_total_q8_ws_bytes) {
-        init_q8_workspace(t_q8_workspace.data, t_q8_workspace.bytes, stream);
-    }
 }
 
 bool can_prepare_q8_1(const weights::Dense& w, int m) noexcept {
     if (!dp4a_eligible(w) && !q8_smallk_eligible(w)) return false;
-    const int max_m = (w.layout == weights::DenseLayout::s8tc_16x32 && s8tc_supports_format(w.format))
-                          ? k_q8_max_m
-                          : k_max_decode_m;
+    const int max_m =
+        (w.layout == weights::DenseLayout::s8tc_16x32 && s8tc_supports_format(w.format))
+            ? k_q8_max_m
+            : k_max_decode_m;
     return m >= 1 && m <= max_m;
 }
 
-void prepare_q8_1(const void* x_bf16, int m, int cols, bool needs_sum, Stream stream, int slot) {
+void prepare_q8_1(const void* x_bf16, int m, int cols, bool needs_sum, Q8WorkspaceView q8_ws,
+                  Stream stream, int slot) {
     SEPPIA_CHECK(x_bf16 != nullptr, "dense::prepare_q8_1: null input");
     SEPPIA_CHECK(m >= 1 && m <= k_q8_max_m, "dense::prepare_q8_1: m must be in 1..32");
     SEPPIA_CHECK(cols > 0 && (cols & 31) == 0 && (cols >> 5) <= k_q8_max_blocks,
                  "dense::prepare_q8_1: invalid cols");
     const int nblocks = cols >> 5;
-    const Q8ScratchDev q8 = slot_of(q8_scratch_for_current_device(), slot);
+    const Q8ScratchDev q8 = slot_of(bind_q8_workspace_dev(q8_ws), slot);
     const dim3 qgrid(static_cast<unsigned>((m * nblocks + 3) / 4));
     const auto* xp = static_cast<const __nv_bfloat16*>(x_bf16);
     if (needs_sum) {

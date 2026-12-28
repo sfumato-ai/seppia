@@ -166,7 +166,7 @@ void test_active_topk_graph(const GpuContext& ctx, bool fast) {
     w.scales = scales.get();
     w.rows = rows;
     w.cols = cols;
-    w.format = weights::DenseFormat::q8_0;
+    w.format = weights::QuantFormat::q8_0;
     std::vector<float> x(sz(m, cols), 1.0f / cols);
     x[0] = 1.5f / cols;
     std::fill_n(x.data() + sz(5, cols), cols, -1.0f / cols);
@@ -2152,7 +2152,7 @@ bool test_lm_head_vocab_strip_rows256(const GpuContext& ctx, Rng& rng, bool fast
     DeviceArray<float> d_sc_i8(fast ? 0 : sz(vocab_strip_test));
     DeviceArray<uint8_t> d_w_q4_s8tc(
         fast ? 0
-             : kernels::dense::s8tc_matrix_bytes(weights::DenseFormat::q4_0, vocab_strip_test,
+             : kernels::dense::s8tc_matrix_bytes(weights::QuantFormat::q4_0, vocab_strip_test,
                                                  k_hidden));
     DeviceArray<int32_t> d_row_map(fast ? 0 : sz(vocab_strip_test));
     if (!fast) {
@@ -2163,7 +2163,7 @@ bool test_lm_head_vocab_strip_rows256(const GpuContext& ctx, Rng& rng, bool fast
         w_bf_desc.data = d_w_bf16.get();
         w_bf_desc.rows = vocab_strip_test;
         w_bf_desc.cols = k_hidden;
-        w_bf_desc.format = weights::DenseFormat::bf16;
+        w_bf_desc.format = weights::QuantFormat::bf16;
         kernels::dense::pack_dense_to_q4_0_s8tc_chunked(w_bf_desc, d_w_q4_s8tc.get(),
                                                         ctx.stream.get());
 
@@ -2185,12 +2185,12 @@ bool test_lm_head_vocab_strip_rows256(const GpuContext& ctx, Rng& rng, bool fast
           .scales = d_sc_fp8.get(),
           .rows = vocab_strip_test,
           .cols = k_hidden,
-          .format = weights::DenseFormat::fp8}},
+          .format = weights::QuantFormat::fp8}},
         {"q8_0",
          {.data = d_w_q8.get(),
           .rows = vocab_strip_test,
           .cols = k_hidden,
-          .format = weights::DenseFormat::q8_0}},
+          .format = weights::QuantFormat::q8_0}},
     };
     if (!fast) {
         cases.push_back({"int8",
@@ -2198,12 +2198,12 @@ bool test_lm_head_vocab_strip_rows256(const GpuContext& ctx, Rng& rng, bool fast
                           .scales = d_sc_i8.get(),
                           .rows = vocab_strip_test,
                           .cols = k_hidden,
-                          .format = weights::DenseFormat::int8}});
+                          .format = weights::QuantFormat::int8}});
         cases.push_back({"q4_0_s8tc",
                          {.data = d_w_q4_s8tc.get(),
                           .rows = vocab_strip_test,
                           .cols = k_hidden,
-                          .format = weights::DenseFormat::q4_0,
+                          .format = weights::QuantFormat::q4_0,
                           .layout = weights::DenseLayout::s8tc_16x32}});
         cases.push_back({"int8_row_map",
                          {.data = d_w_i8.get(),
@@ -2211,7 +2211,7 @@ bool test_lm_head_vocab_strip_rows256(const GpuContext& ctx, Rng& rng, bool fast
                           .row_map = d_row_map.get(),
                           .rows = vocab_strip_test,
                           .cols = k_hidden,
-                          .format = weights::DenseFormat::int8}});
+                          .format = weights::QuantFormat::int8}});
     }
 
     const std::size_t full_dequant_bytes =

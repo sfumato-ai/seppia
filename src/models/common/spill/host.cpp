@@ -118,11 +118,11 @@ void dispatch_matvec_f32(CpuMoeIsa isa, const uint8_t* w_base, int row_begin, in
     }
 }
 
-bool prefer_bf16_act(CpuMoeIsa isa, weights::ExpertFormat fmt) noexcept {
-    if (fmt == weights::ExpertFormat::mxfp4) {
+bool prefer_bf16_act(CpuMoeIsa isa, weights::QuantFormat fmt) noexcept {
+    if (fmt == weights::QuantFormat::mxfp4) {
         return isa == CpuMoeIsa::avx512_bf16 || isa == CpuMoeIsa::scalar;
     }
-    if (fmt == weights::ExpertFormat::bf16) {
+    if (fmt == weights::QuantFormat::bf16) {
         return isa == CpuMoeIsa::avx512_bf16;
     }
     return false;
@@ -180,8 +180,8 @@ void fwht128_row(CpuMoeIsa isa, const float* src, const uint16_t* suh, int cols,
 }
 
 void dispatch_quant_matvec(CpuMoeIsa isa, const detail::quant::QuantMatvecArgs& args) noexcept {
-    if (args.format == weights::ExpertFormat::mxfp4) {
-        if (args.act.kind == detail::quant::CpuActKind::bf16) {
+    if (args.format == weights::QuantFormat::mxfp4) {
+        if (args.act.kind == weights::ActMode::a16) {
             dispatch_matvec_bf16(isa, args.w_data, args.row_begin, args.row_end, args.cols,
                                  args.act.bf16, args.nt, args.y_out, args.y_stride);
         } else {
@@ -244,16 +244,16 @@ float expert_factor_at(const kernels::Expert& ex,
     return value;
 }
 
-void eval_up_act_row_scalar(kernels::UpActMode mode, const float* gate, const float* up, int count,
+void eval_up_act_row_scalar(UpActMode mode, const float* gate, const float* up, int count,
                             float swiglu_limit, float act_clamp, float* dst,
                             bool is_exl3 = false) noexcept {
-    if (mode == kernels::UpActMode::nongated_sqrelu_tanh) {
+    if (mode == UpActMode::nongated_sqrelu_tanh) {
         for (int c = 0; c < count; ++c) {
             dst[c] = round_bf16_host(
                 eval_up_act_host(mode, gate[c], 0.0f, swiglu_limit, act_clamp, is_exl3));
         }
-    } else if (mode == kernels::UpActMode::gated_interleaved ||
-               mode == kernels::UpActMode::gated_interleaved_softcap) {
+    } else if (mode == UpActMode::gated_interleaved ||
+               mode == UpActMode::gated_interleaved_softcap) {
         for (int c = 0; c < count; ++c) {
             dst[c] = round_bf16_host(eval_up_act_host(mode, gate[2 * c], gate[2 * c + 1],
                                                       swiglu_limit, act_clamp, is_exl3));
@@ -849,9 +849,9 @@ void convert_row_bf16(const float* src, int cols, uint16_t* dst) noexcept {
     for (int i = 0; i < cols; ++i) dst[i] = f32_to_bf16(src[i]);
 }
 
-float eval_up_act_host(kernels::UpActMode mode, float gate, float up, float swiglu_limit,
+float eval_up_act_host(UpActMode mode, float gate, float up, float swiglu_limit,
                        float act_clamp, bool is_exl3) noexcept {
-    if (mode == kernels::UpActMode::nongated_sqrelu_tanh) {
+    if (mode == UpActMode::nongated_sqrelu_tanh) {
         const float x = is_exl3 ? gate : round_bf16_host(gate);
         if (x <= 0.0f) return 0.0f;
         const float t = act_clamp > 0.0f ? (act_clamp * std::tanh(x / act_clamp)) : x;
@@ -860,8 +860,8 @@ float eval_up_act_host(kernels::UpActMode mode, float gate, float up, float swig
     }
     const float g_bf = is_exl3 ? gate : round_bf16_host(gate);
     const float u_bf = is_exl3 ? up : round_bf16_host(up);
-    if (mode == kernels::UpActMode::gated_interleaved_softcap ||
-        mode == kernels::UpActMode::gated_split_softcap) {
+    if (mode == UpActMode::gated_interleaved_softcap ||
+        mode == UpActMode::gated_split_softcap) {
         const float sig = 1.0f / (1.0f + std::exp(-g_bf));
         if (is_exl3) {
             constexpr float k_exl3_cap = 30.0f;
@@ -881,15 +881,15 @@ std::size_t required_expert_plane_bytes(const kernels::Expert& ex, const kernels
                                         std::size_t plane) noexcept {
     if (shape.hidden <= 0 || shape.inter <= 0 || plane >= k_spill_planes) return 0;
     const bool is_w13 = (plane == 0u || plane == 1u || plane == 2u || plane == 6u);
-    const weights::ExpertFormat fmt = is_w13 ? ex.w13_format : ex.w2_format;
+    const weights::QuantFormat fmt = is_w13 ? ex.w13_format : ex.w2_format;
     const int rows = is_w13 ? kernels::w13_rows(ex.gate_up, shape.inter) : shape.hidden;
     const int cols = is_w13 ? shape.hidden : shape.inter;
     const uint8_t bits = is_w13 ? ex.exl3_w13_bits : ex.exl3_w2_bits;
-    const weights::FormatSpec spec = weights::expert_spec(fmt);
+    const weights::FormatSpec spec = weights::format_spec(fmt);
     if (rows <= 0 || cols <= 0 || spec.qk <= 0 || spec.group_rows <= 0) return 0;
     if ((cols % spec.qk) != 0 || (rows % spec.group_rows) != 0) return 0;
     if (plane == 0u || plane == 3u) {
-        if (fmt == weights::ExpertFormat::exl3) {
+        if (fmt == weights::QuantFormat::exl3) {
             if (bits != 2u && bits != 3u && bits != 4u) return 0;
             return (static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) *
                     static_cast<std::size_t>(bits)) /
@@ -903,7 +903,7 @@ std::size_t required_expert_plane_bytes(const kernels::Expert& ex, const kernels
     }
     if (plane == 2u || plane == 5u) return sizeof(float);
     if (plane == 6u || plane == 7u) {
-        return fmt == weights::ExpertFormat::exl3
+        return fmt == weights::QuantFormat::exl3
                    ? static_cast<std::size_t>(rows) * sizeof(uint16_t)
                    : 0u;
     }
@@ -923,10 +923,10 @@ void validate_expert_planes(const kernels::Expert& ex, const kernels::MoeShape& 
     SEPPIA_CHECK(kernels::is_supported_moe_act_layout(ex.gate_up, shape.act),
                  "spill: unsupported gate_up / MoeAct combination");
     if (ex.w2_layout == weights::ExpertLayout::mxfp4_col_g32) {
-        SEPPIA_CHECK(ex.w13_format == weights::ExpertFormat::mxfp4 &&
-                         ex.w2_format == weights::ExpertFormat::mxfp4 &&
+        SEPPIA_CHECK(ex.w13_format == weights::QuantFormat::mxfp4 &&
+                         ex.w2_format == weights::QuantFormat::mxfp4 &&
                          ex.gate_up == kernels::GateUpLayout::nongated &&
-                         shape.act == kernels::MoeAct::squared_relu_tanh &&
+                         shape.act == Activation::squared_relu_tanh &&
                          (shape.hidden % 128) == 0,
                      "spill: mxfp4_col_g32 requires nongated squared_relu_tanh MXFP4 and "
                      "hidden % 128 == 0");
@@ -937,7 +937,7 @@ void validate_expert_planes(const kernels::Expert& ex, const kernels::MoeShape& 
         const std::size_t p_s = is_w13 ? 1u : 4u;
         const std::size_t p_f = is_w13 ? 2u : 5u;
         const std::size_t p_v = is_w13 ? 6u : 7u;
-        const weights::ExpertFormat fmt = is_w13 ? ex.w13_format : ex.w2_format;
+        const weights::QuantFormat fmt = is_w13 ? ex.w13_format : ex.w2_format;
 
         const std::size_t req_w = required_expert_plane_bytes(ex, shape, p_w);
         SEPPIA_CHECK(expert_plane_ptr(ex, p_w) != nullptr && req_w > 0 &&
@@ -946,12 +946,12 @@ void validate_expert_planes(const kernels::Expert& ex, const kernels::MoeShape& 
 
         const void* s_ptr = expert_plane_ptr(ex, p_s);
         const std::size_t req_s = required_expert_plane_bytes(ex, shape, p_s);
-        const bool needs_scale = fmt == weights::ExpertFormat::int8 ||
-                                 fmt == weights::ExpertFormat::fp8_block ||
-                                 fmt == weights::ExpertFormat::mxfp8 ||
-                                 fmt == weights::ExpertFormat::mxfp8_block32 ||
-                                 fmt == weights::ExpertFormat::nvfp4 ||
-                                 fmt == weights::ExpertFormat::exl3;
+        const bool needs_scale = fmt == weights::QuantFormat::int8 ||
+                                 fmt == weights::QuantFormat::fp8_block ||
+                                 fmt == weights::QuantFormat::mxfp8 ||
+                                 fmt == weights::QuantFormat::mxfp8_block32 ||
+                                 fmt == weights::QuantFormat::nvfp4 ||
+                                 fmt == weights::QuantFormat::exl3;
         if (needs_scale) {
             SEPPIA_CHECK(s_ptr != nullptr && req_s > 0, "spill: missing required scale/suh plane");
             if (is_w13 && is_shared_exl3_w13_suh(ex)) {
@@ -961,12 +961,12 @@ void validate_expert_planes(const kernels::Expert& ex, const kernels::MoeShape& 
                 SEPPIA_CHECK(plane_strides[p_s] >= req_s,
                              "spill: truncated expert scale/suh plane stride");
             }
-        } else if (fmt == weights::ExpertFormat::fp8 && s_ptr != nullptr) {
+        } else if (fmt == weights::QuantFormat::fp8 && s_ptr != nullptr) {
             SEPPIA_CHECK(plane_strides[p_s] >= req_s, "spill: truncated FP8 scale plane stride");
         }
 
         const void* f_ptr = expert_plane_ptr(ex, p_f);
-        if (fmt == weights::ExpertFormat::nvfp4) {
+        if (fmt == weights::QuantFormat::nvfp4) {
             SEPPIA_CHECK(f_ptr != nullptr && plane_strides[p_f] >= sizeof(float),
                          "spill: NVFP4 requires per-expert factor plane");
         } else if (f_ptr != nullptr) {
@@ -974,7 +974,7 @@ void validate_expert_planes(const kernels::Expert& ex, const kernels::MoeShape& 
                          "spill: truncated per-expert factor plane stride");
         }
 
-        if (fmt == weights::ExpertFormat::exl3) {
+        if (fmt == weights::QuantFormat::exl3) {
             const std::size_t req_v = required_expert_plane_bytes(ex, shape, p_v);
             SEPPIA_CHECK(expert_plane_ptr(ex, p_v) != nullptr && req_v > 0 &&
                              plane_strides[p_v] >= req_v,
@@ -1039,122 +1039,6 @@ bool resolve_host_expert_planes(std::span<const HostSpanMapping> mappings,
         return false;
     }
     return true;
-}
-
-void repack_mxfp4_row_to_col_g32(const uint8_t* src_row_major, uint8_t* dst_col_g32, int hidden,
-                                 int inter) {
-    SEPPIA_CHECK(src_row_major != nullptr && dst_col_g32 != nullptr && hidden > 0 && inter > 0 &&
-                     (hidden % 128) == 0 && (inter % k_mxfp4_qk) == 0,
-                 "repack_mxfp4_row_to_col_g32: invalid dimensions or null pointer");
-    const int n_groups = inter / k_mxfp4_qk;
-    const int half_d = hidden / 2;
-    const std::size_t group_bytes = static_cast<std::size_t>(hidden) * k_mxfp4_block_bytes;
-    for (int g = 0; g < n_groups; ++g) {
-        uint8_t* const dst_sc = dst_col_g32 + static_cast<std::size_t>(g) * group_bytes;
-        uint8_t* const dst_cols = dst_sc + hidden;
-        for (int j = 0; j < half_d; ++j) {
-            const int d0 = 2 * j;
-            const int d1 = d0 + 1;
-            const uint8_t* const blk0 =
-                src_row_major +
-                (static_cast<std::size_t>(d0) * static_cast<std::size_t>(n_groups) +
-                 static_cast<std::size_t>(g)) *
-                    k_mxfp4_block_bytes;
-            const uint8_t* const blk1 =
-                src_row_major +
-                (static_cast<std::size_t>(d1) * static_cast<std::size_t>(n_groups) +
-                 static_cast<std::size_t>(g)) *
-                    k_mxfp4_block_bytes;
-            dst_sc[d0] = blk0[0];
-            dst_sc[d1] = blk1[0];
-            const uint8_t* const qs0 = blk0 + 1;
-            const uint8_t* const qs1 = blk1 + 1;
-            for (int m = 0; m < 16; ++m) {
-                dst_cols[static_cast<std::size_t>(m) * half_d + j] =
-                    static_cast<uint8_t>((qs0[m] & 0x0Fu) | ((qs1[m] & 0x0Fu) << 4));
-                dst_cols[static_cast<std::size_t>(16 + m) * half_d + j] =
-                    static_cast<uint8_t>((qs0[m] >> 4) | (qs1[m] & 0xF0u));
-            }
-        }
-    }
-}
-
-void repack_mxfp4_even_odd_to_col_g32(const uint8_t* raw_u8, const uint8_t* raw_sc,
-                                      uint8_t* dst_col_g32, int hidden, int inter) {
-    SEPPIA_CHECK(raw_u8 != nullptr && raw_sc != nullptr && dst_col_g32 != nullptr && hidden > 0 &&
-                     inter > 0 && (hidden % 128) == 0 && (inter % k_mxfp4_qk) == 0,
-                 "repack_mxfp4_even_odd_to_col_g32: invalid dimensions or null pointer");
-    const int n_groups = inter / k_mxfp4_qk;
-    const int half_d = hidden / 2;
-    const std::size_t group_bytes = static_cast<std::size_t>(hidden) * k_mxfp4_block_bytes;
-    for (int g = 0; g < n_groups; ++g) {
-        uint8_t* const dst_sc = dst_col_g32 + static_cast<std::size_t>(g) * group_bytes;
-        uint8_t* const dst_cols = dst_sc + hidden;
-        for (int j = 0; j < half_d; ++j) {
-            const int d0 = 2 * j;
-            const int d1 = d0 + 1;
-            const std::size_t idx0 =
-                static_cast<std::size_t>(d0) * static_cast<std::size_t>(n_groups) +
-                static_cast<std::size_t>(g);
-            const std::size_t idx1 =
-                static_cast<std::size_t>(d1) * static_cast<std::size_t>(n_groups) +
-                static_cast<std::size_t>(g);
-            dst_sc[d0] = raw_sc[idx0];
-            dst_sc[d1] = raw_sc[idx1];
-            const uint8_t* const in0 = raw_u8 + idx0 * 16u;
-            const uint8_t* const in1 = raw_u8 + idx1 * 16u;
-            for (int b = 0; b < 16; ++b) {
-                dst_cols[static_cast<std::size_t>(2 * b) * half_d + j] =
-                    static_cast<uint8_t>((in0[b] & 0x0Fu) | ((in1[b] & 0x0Fu) << 4));
-                dst_cols[static_cast<std::size_t>(2 * b + 1) * half_d + j] =
-                    static_cast<uint8_t>((in0[b] >> 4) | (in1[b] & 0xF0u));
-            }
-        }
-    }
-}
-
-void repack_mxfp4_experts_col_g32_inplace(uint8_t* base, int experts, int hidden, int inter,
-                                          int threads) {
-    SEPPIA_CHECK(base != nullptr && experts > 0 && hidden > 0 && inter > 0 &&
-                     (hidden % 128) == 0 && (inter % k_mxfp4_qk) == 0,
-                 "repack_mxfp4_experts_col_g32_inplace: invalid dimensions or null pointer");
-    const std::size_t exp_bytes =
-        static_cast<std::size_t>(hidden) * static_cast<std::size_t>(inter / k_mxfp4_qk) *
-        k_mxfp4_block_bytes;
-    const int n_threads = std::clamp(threads, 1, std::min(experts, k_max_pool_workers));
-    if (n_threads <= 1) {
-        std::vector<uint8_t> scratch(exp_bytes);
-        for (int e = 0; e < experts; ++e) {
-            uint8_t* const ep = base + static_cast<std::size_t>(e) * exp_bytes;
-            repack_mxfp4_row_to_col_g32(ep, scratch.data(), hidden, inter);
-            std::memcpy(ep, scratch.data(), exp_bytes);
-        }
-        return;
-    }
-    std::mutex err_mu;
-    std::exception_ptr err;
-    std::vector<std::thread> pool;
-    pool.reserve(static_cast<std::size_t>(n_threads));
-    for (int t = 0; t < n_threads; ++t) {
-        const int beg = (experts * t) / n_threads;
-        const int end = (experts * (t + 1)) / n_threads;
-        if (beg >= end) continue;
-        pool.emplace_back([&, beg, end]() {
-            try {
-                std::vector<uint8_t> scratch(exp_bytes);
-                for (int e = beg; e < end; ++e) {
-                    uint8_t* const ep = base + static_cast<std::size_t>(e) * exp_bytes;
-                    repack_mxfp4_row_to_col_g32(ep, scratch.data(), hidden, inter);
-                    std::memcpy(ep, scratch.data(), exp_bytes);
-                }
-            } catch (...) {
-                std::lock_guard lk(err_mu);
-                if (!err) err = std::current_exception();
-            }
-        });
-    }
-    for (std::thread& th : pool) th.join();
-    if (err) std::rethrow_exception(err);
 }
 
 namespace detail {
@@ -1247,7 +1131,7 @@ void fused_sqrelu_mxfp4_col_g32_scalar_impl(const uint8_t* w2_e, int hidden, int
             uint32_t m = 0u;
             for (int k = 0; k < k_mxfp4_qk; ++k) {
                 const float a = round_bf16_host(eval_up_act_host(
-                    kernels::UpActMode::nongated_sqrelu_tanh, raw_g[t][k], 0.0f, 0.0f, act_clamp));
+                    UpActMode::nongated_sqrelu_tanh, raw_g[t][k], 0.0f, 0.0f, act_clamp));
                 act_g[t][k] = a;
                 if (a != 0.0f || std::isnan(a)) m |= (uint32_t{1} << static_cast<unsigned>(k));
             }
@@ -1354,7 +1238,7 @@ void mxfp4_matvec_avx512_bf16(const uint8_t* w_base, int row_begin, int row_end,
     mxfp4_matvec_scalar_bf16(w_base, row_begin, row_end, cols, x_bf16, nt, y_out, y_stride);
 }
 
-void eval_up_act_row_avx2(kernels::UpActMode mode, const float* gate, const float* up, int count,
+void eval_up_act_row_avx2(UpActMode mode, const float* gate, const float* up, int count,
                           float swiglu_limit, float act_clamp, float* dst) noexcept {
     eval_up_act_row_scalar(mode, gate, up, count, swiglu_limit, act_clamp, dst);
 }
@@ -1545,8 +1429,8 @@ struct alignas(64) ExpertPool::Impl {
         int act_q8_k_blocks = 0;
         int total_tasks = 0;
         CpuMoeIsa isa = CpuMoeIsa::scalar;
-        detail::quant::CpuActKind w13_act_kind = detail::quant::CpuActKind::f32;
-        detail::quant::CpuActKind w2_act_kind = detail::quant::CpuActKind::f32;
+        weights::ActMode w13_act_kind = weights::ActMode::f32;
+        weights::ActMode w2_act_kind = weights::ActMode::f32;
         bool use_avx2_act = false;
         bool use_fused_col_g32 = false;
         const float* x_host = nullptr;
@@ -1679,7 +1563,7 @@ struct alignas(64) ExpertPool::Impl {
         return forced_isa.value_or(select_cpu_moe_isa(features));
     }
 
-    void apply_up_act_row(kernels::UpActMode act_mode, const float* gate, const float* up,
+    void apply_up_act_row(UpActMode act_mode, const float* gate, const float* up,
                           int count, float* dst, bool is_exl3) const noexcept {
         const EpochJob& job = job_line.job;
         if (job.use_avx2_act && !is_exl3) {
@@ -1710,30 +1594,30 @@ struct alignas(64) ExpertPool::Impl {
         detail::quant::ActivationView view{};
         view.kind = job.w13_act_kind;
         switch (job.w13_act_kind) {
-            case detail::quant::CpuActKind::f32:
+            case weights::ActMode::f32:
                 view.f32 = gather_indexed_tile(job.x_host, ws.x_f32_buf.as<float>(), st.row_indices,
                                                p0, nt, job.shape.hidden);
                 view.row_stride_elems = job.shape.hidden;
                 break;
-            case detail::quant::CpuActKind::bf16:
+            case weights::ActMode::a16:
                 view.bf16 = gather_indexed_tile(x_bf16_all.as<uint16_t>(),
                                                 ws.x_bf16_buf.as<uint16_t>(), st.row_indices, p0,
                                                 nt, job.shape.hidden);
                 view.row_stride_elems = job.shape.hidden;
                 break;
-            case detail::quant::CpuActKind::q8_0:
+            case weights::ActMode::q8_0:
                 view.q8_0 = gather_indexed_tile(x_q8_0_all.as<detail::quant::BlockQ8_0>(),
                                                 ws.x_q8_0_buf.as<detail::quant::BlockQ8_0>(),
                                                 st.row_indices, p0, nt, job.x_q8_0_blocks);
                 view.row_stride_elems = job.x_q8_0_blocks;
                 break;
-            case detail::quant::CpuActKind::q8_k:
+            case weights::ActMode::q8_k:
                 view.q8_k = gather_indexed_tile(x_q8_k_all.as<detail::quant::BlockQ8_K>(),
                                                 ws.x_q8_k_buf.as<detail::quant::BlockQ8_K>(),
                                                 st.row_indices, p0, nt, job.x_q8_k_blocks);
                 view.row_stride_elems = job.x_q8_k_blocks;
                 break;
-            case detail::quant::CpuActKind::exl3_had128:
+            case weights::ActMode::exl3_had128:
                 if (is_shared_exl3_w13_suh(job.host_expert)) {
                     view.f32 = gather_indexed_tile(x_had_all.as<float>(), ws.x_f32_buf.as<float>(),
                                                    st.row_indices, p0, nt, job.shape.hidden);
@@ -1750,6 +1634,8 @@ struct alignas(64) ExpertPool::Impl {
                 }
                 view.row_stride_elems = job.shape.hidden;
                 break;
+            default:
+                break;
         }
         return view;
     }
@@ -1760,33 +1646,35 @@ struct alignas(64) ExpertPool::Impl {
         detail::quant::ActivationView view{};
         view.kind = job.w2_act_kind;
         switch (job.w2_act_kind) {
-            case detail::quant::CpuActKind::f32:
+            case weights::ActMode::f32:
                 view.f32 = gather_indexed_tile(act_f32_all.as<float>(), ws.x_f32_buf.as<float>(),
                                                st.pair_indices, p0, nt, job.shape.inter);
                 view.row_stride_elems = job.shape.inter;
                 break;
-            case detail::quant::CpuActKind::bf16:
+            case weights::ActMode::a16:
                 view.bf16 = gather_indexed_tile(act_bf16_all.as<uint16_t>(),
                                                 ws.x_bf16_buf.as<uint16_t>(), st.pair_indices, p0,
                                                 nt, job.shape.inter);
                 view.row_stride_elems = job.shape.inter;
                 break;
-            case detail::quant::CpuActKind::q8_0:
+            case weights::ActMode::q8_0:
                 view.q8_0 = gather_indexed_tile(act_q8_0_all.as<detail::quant::BlockQ8_0>(),
                                                 ws.x_q8_0_buf.as<detail::quant::BlockQ8_0>(),
                                                 st.pair_indices, p0, nt, job.act_q8_0_blocks);
                 view.row_stride_elems = job.act_q8_0_blocks;
                 break;
-            case detail::quant::CpuActKind::q8_k:
+            case weights::ActMode::q8_k:
                 view.q8_k = gather_indexed_tile(act_q8_k_all.as<detail::quant::BlockQ8_K>(),
                                                 ws.x_q8_k_buf.as<detail::quant::BlockQ8_K>(),
                                                 st.pair_indices, p0, nt, job.act_q8_k_blocks);
                 view.row_stride_elems = job.act_q8_k_blocks;
                 break;
-            case detail::quant::CpuActKind::exl3_had128:
+            case weights::ActMode::exl3_had128:
                 view.f32 = gather_indexed_tile(act_had_all.as<float>(), ws.x_f32_buf.as<float>(),
                                                st.pair_indices, p0, nt, job.shape.inter);
                 view.row_stride_elems = job.shape.inter;
+                break;
+            default:
                 break;
         }
         return view;
@@ -1811,9 +1699,9 @@ struct alignas(64) ExpertPool::Impl {
             const auto* w13_svh_e = reinterpret_cast<const uint16_t*>(
                 expert_plane_at(job.host_expert, job.plane_strides, 6u, e));
             const auto* w13_suh_e = static_cast<const uint16_t*>(w13_scale_e);
-            const kernels::UpActMode act_mode =
-                kernels::resolve_up_act_mode(job.host_expert.gate_up, job.shape);
-            const bool is_exl3 = (job.host_expert.w13_format == weights::ExpertFormat::exl3);
+            const UpActMode act_mode =
+                resolve_up_act_mode(job.host_expert.gate_up, job.shape);
+            const bool is_exl3 = (job.host_expert.w13_format == weights::QuantFormat::exl3);
             const int total_w13_rows = kernels::w13_rows(job.host_expert.gate_up, job.shape.inter);
 
             for (int p0 = 0; p0 < st.pair_count; p0 += k_spill_tile_nt) {
@@ -1896,27 +1784,29 @@ struct alignas(64) ExpertPool::Impl {
                 const float* src =
                     act_f32_all.as<float>() + static_cast<std::size_t>(pid) * job.shape.inter;
                 switch (job.w2_act_kind) {
-                    case detail::quant::CpuActKind::f32:
+                    case weights::ActMode::f32:
                         break;
-                    case detail::quant::CpuActKind::bf16:
+                    case weights::ActMode::a16:
                         convert_row_bf16(src, job.shape.inter,
                                          act_bf16_all.as<uint16_t>() +
                                              static_cast<std::size_t>(pid) * job.shape.inter);
                         break;
-                    case detail::quant::CpuActKind::q8_0:
+                    case weights::ActMode::q8_0:
                         quantize_row_q8_0(job.isa, src, job.shape.inter,
                                           act_q8_0_all.as<detail::quant::BlockQ8_0>() +
                                               static_cast<std::size_t>(pid) * job.act_q8_0_blocks);
                         break;
-                    case detail::quant::CpuActKind::q8_k:
+                    case weights::ActMode::q8_k:
                         quantize_row_q8_k(job.isa, src, job.shape.inter,
                                           act_q8_k_all.as<detail::quant::BlockQ8_K>() +
                                               static_cast<std::size_t>(pid) * job.act_q8_k_blocks);
                         break;
-                    case detail::quant::CpuActKind::exl3_had128:
+                    case weights::ActMode::exl3_had128:
                         fwht128_row(job.isa, src, w2_suh_e, job.shape.inter,
                                     act_had_all.as<float>() +
                                         static_cast<std::size_t>(pid) * job.shape.inter);
+                        break;
+                    default:
                         break;
                 }
             }
@@ -1945,10 +1835,10 @@ struct alignas(64) ExpertPool::Impl {
 
         const std::size_t w2_stride = job.plane_strides[3u];
         std::size_t w2_row_bytes = 0;
-        if (job.host_expert.w2_format == weights::ExpertFormat::exl3) {
+        if (job.host_expert.w2_format == weights::QuantFormat::exl3) {
             w2_row_bytes = w2_stride / static_cast<std::size_t>(job.shape.hidden);
         } else {
-            const weights::FormatSpec spec = weights::expert_spec(job.host_expert.w2_format);
+            const weights::FormatSpec spec = weights::format_spec(job.host_expert.w2_format);
             w2_row_bytes = static_cast<std::size_t>(job.shape.inter / spec.qk) * spec.block_bytes;
         }
         const std::size_t warm_off =
@@ -2282,9 +2172,9 @@ void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::Mo
     if (n_missed == 0) return;
 
     const CpuMoeIsa isa = impl_->resolve_isa();
-    const detail::quant::CpuActKind w13_act_kind = detail::quant::act_kind_for(
+    const weights::ActMode w13_act_kind = detail::quant::act_kind_for(
         host_expert.w13_format, prefer_bf16_act(isa, host_expert.w13_format));
-    const detail::quant::CpuActKind w2_act_kind = detail::quant::act_kind_for(
+    const weights::ActMode w2_act_kind = detail::quant::act_kind_for(
         host_expert.w2_format, prefer_bf16_act(isa, host_expert.w2_format));
     const int x_q8_0_blocks = (shape.hidden + 31) / 32;
     const int x_q8_k_blocks = shape.hidden / 256;
@@ -2295,24 +2185,24 @@ void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::Mo
         if (row_needed[static_cast<std::size_t>(r)] == 0) continue;
         const float* src = x_host.data() + static_cast<std::size_t>(r) * shape.hidden;
         switch (w13_act_kind) {
-            case detail::quant::CpuActKind::f32:
+            case weights::ActMode::f32:
                 break;
-            case detail::quant::CpuActKind::bf16:
+            case weights::ActMode::a16:
                 convert_row_bf16(src, shape.hidden,
                                  impl_->x_bf16_all.as<uint16_t>() +
                                      static_cast<std::size_t>(r) * shape.hidden);
                 break;
-            case detail::quant::CpuActKind::q8_0:
+            case weights::ActMode::q8_0:
                 quantize_row_q8_0(isa, src, shape.hidden,
                                   impl_->x_q8_0_all.as<detail::quant::BlockQ8_0>() +
                                       static_cast<std::size_t>(r) * x_q8_0_blocks);
                 break;
-            case detail::quant::CpuActKind::q8_k:
+            case weights::ActMode::q8_k:
                 quantize_row_q8_k(isa, src, shape.hidden,
                                   impl_->x_q8_k_all.as<detail::quant::BlockQ8_K>() +
                                       static_cast<std::size_t>(r) * x_q8_k_blocks);
                 break;
-            case detail::quant::CpuActKind::exl3_had128:
+            case weights::ActMode::exl3_had128:
                 if (is_shared_exl3_w13_suh(host_expert)) {
                     fwht128_row(isa, src, static_cast<const uint16_t*>(host_expert.w13_scale),
                                 shape.hidden,
@@ -2320,11 +2210,13 @@ void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::Mo
                                     static_cast<std::size_t>(r) * shape.hidden);
                 }
                 break;
+            default:
+                break;
         }
     }
 
-    const weights::FormatSpec w13_spec = weights::expert_spec(host_expert.w13_format);
-    const weights::FormatSpec w2_spec = weights::expert_spec(host_expert.w2_format);
+    const weights::FormatSpec w13_spec = weights::format_spec(host_expert.w13_format);
+    const weights::FormatSpec w2_spec = weights::format_spec(host_expert.w2_format);
     const int gu_row_align =
         (w13_spec.group_rows > 1 && host_expert.gate_up == kernels::GateUpLayout::interleaved)
             ? std::max(1, w13_spec.group_rows / 2)

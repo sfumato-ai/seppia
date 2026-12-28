@@ -10,7 +10,7 @@
 #include <string_view>
 #include <vector>
 
-namespace seppia::gguf {
+namespace seppia::weights::gguf {
 class File;
 }
 
@@ -40,7 +40,7 @@ class Tokenizer {
     static Tokenizer from_tekken(std::string_view tekken_json);
     static Tokenizer from_tiktoken(std::string_view tiktoken_model,
                                    std::string_view tokenizer_config_json = {});
-    static Tokenizer from_gguf(const gguf::File& file);
+    static Tokenizer from_gguf(const weights::gguf::File& file);
 
     Tokenizer(const Tokenizer&) = default;
     Tokenizer(Tokenizer&&) noexcept = default;

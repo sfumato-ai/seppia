@@ -1,5 +1,6 @@
+#include "weights/tile_layout.h"
 #include "gguf_writer.h"
-#include "kernels/common/format_predicates.h"
+#include "seppia/weights.h"
 #include "models/common/registry.h"
 #include "models/qwen35/arch.h"
 #include "models/qwen35/probe.h"
@@ -347,7 +348,7 @@ void test_official_fp8_and_bf16_footprint() {
     models::FootprintProbeInput in_fp8{};
     in_fp8.model_path = fp8_dir;
     in_fp8.config = det_fp8.config;
-    in_fp8.profile.precision.dense = weights::DenseFormat::fp8;
+    in_fp8.profile.precision.dense = weights::QuantFormat::fp8;
     const gpu::ModelFootprint fp_fp8 = models::probe_footprint(det_fp8, in_fp8);
     SEPPIA_TEST_CHECK(fp_fp8.static_dense_bytes > 0);
     SEPPIA_TEST_CHECK(fp_fp8.lm_head_bytes > 0);
@@ -355,11 +356,11 @@ void test_official_fp8_and_bf16_footprint() {
         fp_fp8.kv_by_format[static_cast<std::size_t>(kv::Format::seal4)].bytes_per_page() > 0);
 
     models::FootprintProbeInput in_bf16 = in_fp8;
-    in_bf16.profile.precision.dense = weights::DenseFormat::bf16;
+    in_bf16.profile.precision.dense = weights::QuantFormat::bf16;
     const gpu::ModelFootprint fp_bf16 = models::probe_footprint(det_fp8, in_bf16);
 
     models::FootprintProbeInput in_mx = in_fp8;
-    in_mx.profile.precision.dense = weights::DenseFormat::mxfp8;
+    in_mx.profile.precision.dense = weights::QuantFormat::mxfp8;
     const gpu::ModelFootprint fp_mx = models::probe_footprint(det_fp8, in_mx);
 
     SEPPIA_TEST_CHECK(fp_bf16.static_dense_bytes > fp_fp8.static_dense_bytes);
@@ -378,7 +379,7 @@ void test_mxfp8_slice_dense_rows() {
     w.swizzled_scales = swz.data();
     w.rows = 12352;
     w.cols = 2048;
-    w.format = weights::DenseFormat::mxfp8;
+    w.format = weights::QuantFormat::mxfp8;
 
     const auto ba = weights::slice_rows(w, 12288, 64);
     SEPPIA_TEST_CHECK(ba.has_value());
@@ -398,14 +399,14 @@ void test_mxfp8_slice_dense_rows() {
 
 void test_spilled_moe_split_fill_eligibility() {
     const ModelConfig cfg = ModelConfig::qwen35_35b_a3b();
-    const bool s8tc_m2 = kernels::supports_s8tc_decode_shape(
-        weights::ExpertFormat::iq4_xs, weights::ExpertFormat::q4_k, weights::GateUpLayout::split, 2,
+    const bool s8tc_m2 = weights::supports_s8tc_decode_shape(
+        weights::QuantFormat::iq4_xs, weights::QuantFormat::q4_k, weights::GateUpLayout::split, 2,
         cfg.hidden, cfg.inter_size, cfg.experts, cfg.top_k);
-    const bool s8tc_m8 = kernels::supports_s8tc_decode_shape(
-        weights::ExpertFormat::q4_k, weights::ExpertFormat::q3_k, weights::GateUpLayout::split, 8,
+    const bool s8tc_m8 = weights::supports_s8tc_decode_shape(
+        weights::QuantFormat::q4_k, weights::QuantFormat::q3_k, weights::GateUpLayout::split, 8,
         cfg.hidden, cfg.inter_size, cfg.experts, cfg.top_k);
-    const bool s8tc_q6k = kernels::supports_s8tc_decode_shape(
-        weights::ExpertFormat::q4_k, weights::ExpertFormat::q6_k, weights::GateUpLayout::split, 8,
+    const bool s8tc_q6k = weights::supports_s8tc_decode_shape(
+        weights::QuantFormat::q4_k, weights::QuantFormat::q6_k, weights::GateUpLayout::split, 8,
         cfg.hidden, cfg.inter_size, cfg.experts, cfg.top_k);
     SEPPIA_TEST_CHECK(s8tc_m2 && s8tc_m8 && !s8tc_q6k);
     SEPPIA_TEST_CHECK(

@@ -1,8 +1,8 @@
 #pragma once
 
-#include "core/gguf.h"
+#include "weights/io/gguf.h"
 #include "models/common/registry.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 
 #include <nlohmann/json.hpp>
 
@@ -30,7 +30,7 @@ inline float json_float(const nlohmann::json& j, const char* key, float fallback
     return it->get<float>();
 }
 
-inline int gguf_int(const gguf::File& file, std::string_view prefix, std::string_view suffix, int fallback) {
+inline int gguf_int(const weights::gguf::File& file, std::string_view prefix, std::string_view suffix, int fallback) {
     if (prefix.empty()) return fallback;
     const std::string key = std::string(prefix) + std::string(suffix);
     if (auto v = file.kv_u64(key)) return static_cast<int>(*v);
@@ -38,16 +38,16 @@ inline int gguf_int(const gguf::File& file, std::string_view prefix, std::string
     return fallback;
 }
 
-inline float gguf_float(const gguf::File& file, std::string_view prefix, std::string_view suffix, float fallback) {
+inline float gguf_float(const weights::gguf::File& file, std::string_view prefix, std::string_view suffix, float fallback) {
     if (prefix.empty()) return fallback;
     if (auto v = file.kv_f64(std::string(prefix) + std::string(suffix))) return static_cast<float>(*v);
     return fallback;
 }
 
-inline std::vector<uint64_t> gguf_u64_arr(const gguf::File& file, std::string_view prefix,
+inline std::vector<uint64_t> gguf_u64_arr(const weights::gguf::File& file, std::string_view prefix,
                                           std::string_view suffix) {
     if (prefix.empty()) return {};
-    return model::gguf_u64_array(file, std::string(prefix) + std::string(suffix));
+    return weights::gguf_u64_array(file, std::string(prefix) + std::string(suffix));
 }
 
 inline void parse_common_json(const JsonProbeView& view, ModelConfig& cfg) {
@@ -82,7 +82,7 @@ inline void parse_common_json(const JsonProbeView& view, ModelConfig& cfg) {
     }
 }
 
-inline void parse_common_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
+inline void parse_common_gguf(const weights::gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
     cfg.hidden = gguf_int(file, pfx, "embedding_length", cfg.hidden);
     cfg.num_layers = gguf_int(file, pfx, "block_count", cfg.num_layers);
     cfg.q_heads = gguf_int(file, pfx, "attention.head_count", cfg.q_heads);

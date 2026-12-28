@@ -8,7 +8,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "cuda/stream.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 
 #include <cuda_runtime.h>
 
@@ -69,14 +69,14 @@ void PendingCommits::init(int max_slots, Stream stream) {
 
     Bump b = Bump::measure();
     const std::size_t off_solo =
-        model::bump_offset(b, sizeof(kernels::TreeCommit), PendingCommitStaging::k_align_bytes);
-    const std::size_t off_slots = model::bump_offset(
+        weights::bump_offset(b, sizeof(kernels::TreeCommit), PendingCommitStaging::k_align_bytes);
+    const std::size_t off_slots = weights::bump_offset(
         b, static_cast<std::size_t>(capped) * sizeof(kernels::SlotInput),
         PendingCommitStaging::k_align_bytes);
-    const std::size_t off_acc = model::bump_offset(
+    const std::size_t off_acc = weights::bump_offset(
         b, static_cast<std::size_t>(capped) * sizeof(int32_t),
         PendingCommitStaging::k_align_bytes);
-    const std::size_t off_commits = model::bump_offset(
+    const std::size_t off_commits = weights::bump_offset(
         b, static_cast<std::size_t>(capped) * sizeof(kernels::SlotTreeCommit),
         PendingCommitStaging::k_align_bytes);
     const std::size_t total_bytes = b.used_bytes(PendingCommitStaging::k_align_bytes);

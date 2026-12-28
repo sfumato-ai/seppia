@@ -175,7 +175,7 @@ __global__ void __launch_bounds__(256) dequant_8bit_rows_kernel(const uint4* __r
                         pack_bf16x2(f[12] * s, f[13] * s), pack_bf16x2(f[14] * s, f[15] * s));
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 __global__ void __launch_bounds__(256) dequant_tile_rows_kernel(weights::Dense w, int64_t total8,
                                                                 int max_source_rows,
                                                                 uint4* __restrict__ out_u4) {
@@ -278,7 +278,7 @@ unpack_int8_mapped_kernel(const uint4* __restrict__ q, const int32_t* __restrict
     }
 }
 
-template <weights::DenseFormat Fmt, bool k_to_int8>
+template <weights::QuantFormat Fmt, bool k_to_int8>
 __global__ void __launch_bounds__(256)
 dequant_tile_8bit_rows_kernel(weights::Dense w, uint8_t* __restrict__ out,
                               float* __restrict__ out_scales) {
@@ -340,7 +340,7 @@ void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream, int ma
     if (w.rows == 0) return;
     SEPPIA_CHECK(w.data != nullptr && out_bf16 != nullptr, "dense::dequant_rows: null pointer");
 
-    if (w.format == weights::DenseFormat::exl3) {
+    if (w.format == weights::QuantFormat::exl3) {
         exl3_dequant_rows_bf16(w, out_bf16, stream);
         return;
     }
@@ -350,10 +350,10 @@ void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream, int ma
         return;
     }
 
-    if (w.format == weights::DenseFormat::fp8 || w.format == weights::DenseFormat::int8) {
+    if (w.format == weights::QuantFormat::fp8 || w.format == weights::QuantFormat::int8) {
         SEPPIA_CHECK(w.scales != nullptr && (w.cols % 16 == 0), "dense::dequant_rows 8bit: bad layout");
         const int64_t total16 = static_cast<int64_t>(w.rows) * (w.cols / 16);
-        auto fn = w.format == weights::DenseFormat::fp8 ? dequant_8bit_rows_kernel<true>
+        auto fn = w.format == weights::QuantFormat::fp8 ? dequant_8bit_rows_kernel<true>
                                                         : dequant_8bit_rows_kernel<false>;
         fn<<<static_cast<unsigned>((total16 + 255) / 256), 256, 0, stream>>>(
             static_cast<const uint4*>(w.data), static_cast<const float*>(w.scales), w.row_map,
@@ -366,15 +366,15 @@ void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream, int ma
     const unsigned grid = static_cast<unsigned>((total8 + 255) / 256);
     auto* dst = static_cast<uint4*>(out_bf16);
     auto launch = [&](auto fmt_tag) {
-        constexpr weights::DenseFormat k_fmt = decltype(fmt_tag)::value;
+        constexpr weights::QuantFormat k_fmt = decltype(fmt_tag)::value;
         using Tile = WeightTile<k_fmt>;
-        if constexpr (k_fmt == weights::DenseFormat::int4) {
+        if constexpr (k_fmt == weights::QuantFormat::int4) {
             SEPPIA_CHECK(w.group_elems == 128 && w.scales != nullptr && (w.cols % 128 == 0),
                          "dense::dequant_rows int4: requires group_elems == 128 and cols % 128 == 0");
-        } else if constexpr (k_fmt == weights::DenseFormat::mxfp8 ||
-                             k_fmt == weights::DenseFormat::mxfp8_block32 ||
-                             k_fmt == weights::DenseFormat::fp8_block ||
-                             k_fmt == weights::DenseFormat::nvfp4) {
+        } else if constexpr (k_fmt == weights::QuantFormat::mxfp8 ||
+                             k_fmt == weights::QuantFormat::mxfp8_block32 ||
+                             k_fmt == weights::QuantFormat::fp8_block ||
+                             k_fmt == weights::QuantFormat::nvfp4) {
             weights::validate_dense(w);
         } else if constexpr (Tile::k_block_k > 8) {
             SEPPIA_CHECK((w.cols % Tile::k_block_k) == 0, "dense::dequant_rows: bad cols alignment");
@@ -382,16 +382,16 @@ void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream, int ma
         dequant_tile_rows_kernel<k_fmt><<<grid, 256, 0, stream>>>(w, total8, max_source_rows, dst);
     };
 
-    if (w.format == weights::DenseFormat::bf16) {
-        launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::bf16>{});
-    } else if (w.format == weights::DenseFormat::mxfp8) {
-        launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::mxfp8>{});
-    } else if (w.format == weights::DenseFormat::mxfp8_block32) {
-        launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::mxfp8_block32>{});
-    } else if (w.format == weights::DenseFormat::fp8_block) {
-        launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::fp8_block>{});
-    } else if (w.format == weights::DenseFormat::nvfp4) {
-        launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::nvfp4>{});
+    if (w.format == weights::QuantFormat::bf16) {
+        launch(std::integral_constant<weights::QuantFormat, weights::QuantFormat::bf16>{});
+    } else if (w.format == weights::QuantFormat::mxfp8) {
+        launch(std::integral_constant<weights::QuantFormat, weights::QuantFormat::mxfp8>{});
+    } else if (w.format == weights::QuantFormat::mxfp8_block32) {
+        launch(std::integral_constant<weights::QuantFormat, weights::QuantFormat::mxfp8_block32>{});
+    } else if (w.format == weights::QuantFormat::fp8_block) {
+        launch(std::integral_constant<weights::QuantFormat, weights::QuantFormat::fp8_block>{});
+    } else if (w.format == weights::QuantFormat::nvfp4) {
+        launch(std::integral_constant<weights::QuantFormat, weights::QuantFormat::nvfp4>{});
     } else {
         dispatch_quant_format(w.format, "dense::dequant_rows: unsupported format", launch);
     }
@@ -453,7 +453,7 @@ void pack_bf16_to_q8_0(const void* src_bf16, int rows, int cols, void* dst_raw, 
 template <bool ToFp8>
 void launch_unpack_int8(const weights::Dense& w, void* out, int pad_rows, const char* layout_err,
                         const char* ptr_err, Stream stream) {
-    SEPPIA_CHECK(w.format == weights::DenseFormat::int8 && w.rows >= 0 && pad_rows >= w.rows &&
+    SEPPIA_CHECK(w.format == weights::QuantFormat::int8 && w.rows >= 0 && pad_rows >= w.rows &&
                      w.cols > 0 && (w.cols % 16 == 0),
                  layout_err);
     if (pad_rows == 0) return;
@@ -488,7 +488,7 @@ void launch_dequant_8bit_rows(const weights::Dense& w, void* out_q, float* out_s
     SEPPIA_CHECK(w.rows >= 0 && w.cols > 0 && (w.cols % 16 == 0), err);
     if (w.rows == 0) return;
     SEPPIA_CHECK(w.data != nullptr && out_q != nullptr && out_scales != nullptr, err);
-    SEPPIA_CHECK(w.format != weights::DenseFormat::exl3, exl3_err);
+    SEPPIA_CHECK(w.format != weights::QuantFormat::exl3, exl3_err);
     if (w.layout == weights::DenseLayout::s8tc_16x32) {
         if constexpr (k_to_int8) {
             detail::s8tc_dequant_int8_rows(w, static_cast<int8_t*>(out_q), out_scales, stream);
@@ -498,7 +498,7 @@ void launch_dequant_8bit_rows(const weights::Dense& w, void* out_q, float* out_s
         return;
     }
     if constexpr (k_to_int8) {
-        if (w.format == weights::DenseFormat::int8) {
+        if (w.format == weights::QuantFormat::int8) {
             SEPPIA_CHECK(w.scales != nullptr && w.row_map == nullptr, err);
             unpack_int8_rows(w, static_cast<int8_t*>(out_q), w.rows, stream);
             CUDA_CHECK(cudaMemcpyAsync(out_scales, w.scales,
@@ -510,14 +510,14 @@ void launch_dequant_8bit_rows(const weights::Dense& w, void* out_q, float* out_s
     const unsigned grid = static_cast<unsigned>((w.rows + 7) / 8);
     auto* dst = static_cast<uint8_t*>(out_q);
     auto launch_8bit = [&](auto fmt_tag) {
-        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+        constexpr weights::QuantFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
         using Tile = WeightTile<k_fmt>;
-        if constexpr (k_fmt == weights::DenseFormat::int4) {
+        if constexpr (k_fmt == weights::QuantFormat::int4) {
             SEPPIA_CHECK(w.group_elems == 128 && w.scales != nullptr && (w.cols % 128 == 0), err);
-        } else if constexpr (k_fmt == weights::DenseFormat::mxfp8 ||
-                             k_fmt == weights::DenseFormat::mxfp8_block32 ||
-                             k_fmt == weights::DenseFormat::fp8_block ||
-                             k_fmt == weights::DenseFormat::nvfp4) {
+        } else if constexpr (k_fmt == weights::QuantFormat::mxfp8 ||
+                             k_fmt == weights::QuantFormat::mxfp8_block32 ||
+                             k_fmt == weights::QuantFormat::fp8_block ||
+                             k_fmt == weights::QuantFormat::nvfp4) {
             weights::validate_dense(w);
         } else if constexpr (Tile::k_block_k > 8) {
             SEPPIA_CHECK((w.cols % Tile::k_block_k) == 0, err);
@@ -525,16 +525,16 @@ void launch_dequant_8bit_rows(const weights::Dense& w, void* out_q, float* out_s
         dequant_tile_8bit_rows_kernel<k_fmt, k_to_int8><<<grid, 256, 0, stream>>>(w, dst,
                                                                                   out_scales);
     };
-    if (w.format == weights::DenseFormat::mxfp8) {
-        launch_8bit(std::integral_constant<weights::DenseFormat, weights::DenseFormat::mxfp8>{});
-    } else if (w.format == weights::DenseFormat::mxfp8_block32) {
+    if (w.format == weights::QuantFormat::mxfp8) {
+        launch_8bit(std::integral_constant<weights::QuantFormat, weights::QuantFormat::mxfp8>{});
+    } else if (w.format == weights::QuantFormat::mxfp8_block32) {
         launch_8bit(
-            std::integral_constant<weights::DenseFormat, weights::DenseFormat::mxfp8_block32>{});
-    } else if (w.format == weights::DenseFormat::fp8_block) {
+            std::integral_constant<weights::QuantFormat, weights::QuantFormat::mxfp8_block32>{});
+    } else if (w.format == weights::QuantFormat::fp8_block) {
         launch_8bit(
-            std::integral_constant<weights::DenseFormat, weights::DenseFormat::fp8_block>{});
-    } else if (w.format == weights::DenseFormat::nvfp4) {
-        launch_8bit(std::integral_constant<weights::DenseFormat, weights::DenseFormat::nvfp4>{});
+            std::integral_constant<weights::QuantFormat, weights::QuantFormat::fp8_block>{});
+    } else if (w.format == weights::QuantFormat::nvfp4) {
+        launch_8bit(std::integral_constant<weights::QuantFormat, weights::QuantFormat::nvfp4>{});
     } else {
         dispatch_quant_format(w.format, err, launch_8bit);
     }
@@ -555,7 +555,7 @@ void dequant_int8_rows(const weights::Dense& w, int8_t* out_i8, float* out_scale
 
 namespace {
 
-template <weights::DenseFormat k_fmt, bool k_q8_split>
+template <weights::QuantFormat k_fmt, bool k_q8_split>
 __global__ void __launch_bounds__(256)
 pack_dense_to_q4_0_kernel(const void* __restrict__ data, const void* __restrict__ scales, int rows,
                           int cols, BlockQ4_0* __restrict__ out) {
@@ -568,7 +568,7 @@ pack_dense_to_q4_0_kernel(const void* __restrict__ data, const void* __restrict_
 
     float vals[32];
     float amax = 0.0f;
-    if constexpr (k_fmt == weights::DenseFormat::bf16) {
+    if constexpr (k_fmt == weights::QuantFormat::bf16) {
         const auto* src = static_cast<const __nv_bfloat16*>(data) + bi * 32u;
 #pragma unroll
         for (int i = 0; i < 32; ++i) {
@@ -576,7 +576,7 @@ pack_dense_to_q4_0_kernel(const void* __restrict__ data, const void* __restrict_
             vals[i] = isfinite(v) ? v : 0.0f;
             amax = fmaxf(amax, fabsf(vals[i]));
         }
-    } else if constexpr (k_fmt == weights::DenseFormat::mxfp8) {
+    } else if constexpr (k_fmt == weights::QuantFormat::mxfp8) {
         const auto* src = static_cast<const uint8_t*>(data) + bi * 32u;
         const float sc = safe_ue8m0_to_f32(__ldg(static_cast<const uint8_t*>(scales) + bi));
 #pragma unroll
@@ -585,7 +585,7 @@ pack_dense_to_q4_0_kernel(const void* __restrict__ data, const void* __restrict_
             vals[i] = isfinite(v) ? v : 0.0f;
             amax = fmaxf(amax, fabsf(vals[i]));
         }
-    } else if constexpr (k_fmt == weights::DenseFormat::fp8) {
+    } else if constexpr (k_fmt == weights::QuantFormat::fp8) {
         const std::size_t row = bi / static_cast<std::size_t>(n_blks_row);
         const auto* src = static_cast<const uint8_t*>(data) + bi * 32u;
         const float sc = __ldg(static_cast<const float*>(scales) + row);
@@ -595,7 +595,7 @@ pack_dense_to_q4_0_kernel(const void* __restrict__ data, const void* __restrict_
             vals[i] = isfinite(v) ? v : 0.0f;
             amax = fmaxf(amax, fabsf(vals[i]));
         }
-    } else if constexpr (k_fmt == weights::DenseFormat::q8_0 && k_q8_split) {
+    } else if constexpr (k_fmt == weights::QuantFormat::q8_0 && k_q8_split) {
         const auto* src = static_cast<const int8_t*>(data) + bi * 32u;
         const float sc = safe_f16_scale_to_f32(__ldg(static_cast<const uint16_t*>(scales) + bi));
 #pragma unroll
@@ -645,8 +645,8 @@ void pack_dense_to_q4_0(const weights::Dense& src, void* out_q4_0, Stream stream
         SEPPIA_CHECK(src.scales != nullptr, "dense::pack_dense_to_q4_0: missing scales");
     }
     quant::dispatch_dense_cap<weights::QuantCap::draft_q4_pack>(src.format, [&](auto fmt_tag) {
-        constexpr weights::DenseFormat k_fmt = decltype(fmt_tag)::value;
-        if constexpr (k_fmt == weights::DenseFormat::q8_0) {
+        constexpr weights::QuantFormat k_fmt = decltype(fmt_tag)::value;
+        if constexpr (k_fmt == weights::QuantFormat::q8_0) {
             if (src.scales != nullptr) {
                 pack_dense_to_q4_0_kernel<k_fmt, true>
                     <<<grid, 256, 0, s>>>(src.data, src.scales, src.rows, src.cols, dst);

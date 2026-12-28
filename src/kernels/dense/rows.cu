@@ -341,7 +341,7 @@ __global__ void __launch_bounds__(k_row_t) tap_kernel(const float* __restrict__ 
     store_bf16x4(out + static_cast<std::size_t>(t) * stride + c, v.x, v.y, v.z, v.w);
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 __global__ void __launch_bounds__(256) head_logits_kernel(const uint16_t* __restrict__ x,
                                                           weights::Dense w,
                                                           float* __restrict__ out) {
@@ -362,7 +362,7 @@ __global__ void __launch_bounds__(256) head_logits_kernel(const uint16_t* __rest
     for (int col = lane * 8; col < k_h; col += 256) {
         const typename Tile::BlockState st = Tile::load_block(w, phys_row, col / Tile::k_block_k);
         const uint32_t xb[4] = {xs[col / 2 + 0], xs[col / 2 + 1], xs[col / 2 + 2], xs[col / 2 + 3]};
-        if constexpr (Fmt == weights::DenseFormat::fp8 || Fmt == weights::DenseFormat::int8) {
+        if constexpr (Fmt == weights::QuantFormat::fp8 || Fmt == weights::QuantFormat::int8) {
             float wf[8];
             Tile::decode8_f32(st, col % Tile::k_block_k, wf);
 #pragma unroll
@@ -837,7 +837,7 @@ void gate_apply(const float* h, const float* msg, const float* f, const float* g
 
 void block_residual_prefill(const Mix& args, Stream stream) {
     gpu::Paths paths{};
-    paths.pdl = gpu::PdlMode::off;
+    paths.pdl = false;
     mix(args, paths, stream);
 }
 
@@ -882,10 +882,10 @@ void head_logits(const void* x_bf16, const weights::Dense& w, float* out, Stream
     const auto* xs = static_cast<const uint16_t*>(x_bf16);
     const unsigned grid = static_cast<unsigned>((w.rows + 7) / 8);
     auto launch = [&](auto fmt_tag) {
-        constexpr weights::DenseFormat k_fmt = decltype(fmt_tag)::value;
-        if constexpr (k_fmt == weights::DenseFormat::fp8 || k_fmt == weights::DenseFormat::int8) {
+        constexpr weights::QuantFormat k_fmt = decltype(fmt_tag)::value;
+        if constexpr (k_fmt == weights::QuantFormat::fp8 || k_fmt == weights::QuantFormat::int8) {
             SEPPIA_CHECK(w.scales != nullptr, "dense::head_logits: scales required");
-        } else if constexpr (k_fmt == weights::DenseFormat::int4) {
+        } else if constexpr (k_fmt == weights::QuantFormat::int4) {
             SEPPIA_CHECK(w.group_elems == 128 && w.scales != nullptr,
                          "dense::head_logits int4: requires group_elems == 128");
         }

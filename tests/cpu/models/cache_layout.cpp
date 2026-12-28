@@ -1,4 +1,4 @@
-#include "kernels/moe/cache_host.h"
+#include "kernels/moe/cache.h"
 #include "test_support.h"
 
 #include <array>

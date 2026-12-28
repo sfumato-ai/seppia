@@ -1,10 +1,10 @@
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "gguf_writer.h"
 #include "mem/layout.h"
-#include "models/common/host_table.h"
+#include "weights/host_table.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/ple.h"
 #include "models/qwen4/probe.h"
@@ -61,7 +61,7 @@ void test_ple_host_table_loads_q5_1_gguf() {
     w.emit_tensors(32);
     w.write_to(gguf_path);
 
-    const checkpoint::Bundle bundle(gguf_path);
+    const weights::checkpoint::Bundle bundle(gguf_path);
     q4::PleParams pp{};
     pp.layer_idx = 0;
     pp.ngram_size = 3;
@@ -180,7 +180,7 @@ void test_ple_from_bundle_and_load_reject_corrupt_metadata() {
         const std::vector<std::byte> offs_b = as_bytes(offs);
         const std::vector<std::byte> vocs_b = as_bytes(vocs);
         const std::string base = "model.layers.0.ple.ple_embedding.";
-        const std::vector<safetensors::WriteTensor> st = {
+        const std::vector<weights::safetensors::WriteTensor> st = {
             {base + "layer_multipliers", weights::Storage::i64, {3}, mults_b},
             {base + "ngram_heads_offsets", weights::Storage::i64, {static_cast<int64_t>(offs.size())},
              offs_b},
@@ -188,28 +188,28 @@ void test_ple_from_bundle_and_load_reject_corrupt_metadata() {
              {static_cast<int64_t>(vocs.size())}, vocs_b},
             {base + "ngram_embedding.weight", weights::Storage::bf16, {k_rows, k_head_dim}, payload},
         };
-        safetensors::write_file(st_path, st);
+        weights::safetensors::write_file(st_path, st);
         return st_path;
     };
 
     {
         const auto p = write_bundle("zero_vocab", {0, 4, 8, 12}, {0, 4, 4, 4});
-        const checkpoint::Bundle bundle(p);
+        const weights::checkpoint::Bundle bundle(p);
         SEPPIA_TEST_THROWS((void)q4::PleParams::from_bundle(cfg, bundle), std::runtime_error);
     }
     {
         const auto p = write_bundle("u64_overflow", {0, 4, 8, 12}, {int64_t{1} << 33, 4, 4, 4});
-        const checkpoint::Bundle bundle(p);
+        const weights::checkpoint::Bundle bundle(p);
         SEPPIA_TEST_THROWS((void)q4::PleParams::from_bundle(cfg, bundle), std::runtime_error);
     }
     {
         const auto p = write_bundle("oob_table", {0, 4, 8, 14}, {4, 4, 4, 4});
-        const checkpoint::Bundle bundle(p);
+        const weights::checkpoint::Bundle bundle(p);
         SEPPIA_TEST_THROWS((void)q4::PleParams::from_bundle(cfg, bundle), std::runtime_error);
     }
     {
         const auto p = write_bundle("valid", {0, 4, 8, 12}, {4, 4, 4, 4});
-        const checkpoint::Bundle bundle(p);
+        const weights::checkpoint::Bundle bundle(p);
         q4::PleParams ok = q4::PleParams::from_bundle(cfg, bundle);
         SEPPIA_TEST_EQ(ok.total_rows, uint64_t{16});
         q4::PleHostTable tbl;
@@ -221,11 +221,11 @@ void test_ple_from_bundle_and_load_reject_corrupt_metadata() {
 
         const std::filesystem::path trunc_st = tmp.child("truncated_ple.safetensors");
         const std::vector<std::byte> trunc_payload(row_bytes * 12u, std::byte{0});
-        const safetensors::WriteTensor wt{
+        const weights::safetensors::WriteTensor wt{
             "model.layers.0.ple.ple_embedding.ngram_embedding.weight", weights::Storage::bf16,
             {12, k_head_dim}, trunc_payload};
-        safetensors::write_file(trunc_st, std::span(&wt, 1));
-        const checkpoint::Bundle trunc_bundle(trunc_st);
+        weights::safetensors::write_file(trunc_st, std::span(&wt, 1));
+        const weights::checkpoint::Bundle trunc_bundle(trunc_st);
         q4::PleHostTable trunc_tbl;
         SEPPIA_TEST_THROWS((void)trunc_tbl.load_from_bundle(ok, trunc_bundle, false),
                            std::runtime_error);
@@ -273,13 +273,13 @@ void test_ple_from_bundle_and_load_reject_corrupt_metadata() {
                  std::pair{"ple_scale_neg.gguf", -0.5f},
              }) {
             const auto gp = write_fp8_ple_gguf(fname, bad_scale);
-            const checkpoint::Bundle b(gp);
+            const weights::checkpoint::Bundle b(gp);
             q4::PleHostTable t;
             SEPPIA_TEST_THROWS((void)t.load_from_bundle(pp, b, false), std::runtime_error);
         }
 
         const auto ok_gp = write_fp8_ple_gguf("ple_scale_ok.gguf", 0.25f);
-        const checkpoint::Bundle ok_b(ok_gp);
+        const weights::checkpoint::Bundle ok_b(ok_gp);
         q4::PleHostTable ok_t;
         SEPPIA_TEST_CHECK(ok_t.load_from_bundle(pp, ok_b, false));
         SEPPIA_TEST_EQ(ok_t.fp8_scale(), 0.25f);
@@ -297,11 +297,11 @@ void test_ple_io_modes_cache_clamp_and_prefetch_tsan() {
     }
 
     const std::filesystem::path st_path = tmp.child("ple_bf16.safetensors");
-    const std::vector<safetensors::WriteTensor> st = {
+    const std::vector<weights::safetensors::WriteTensor> st = {
         {"model.language_model.layers.0.ple.ple_embedding.ngram_embedding.weight",
          weights::Storage::bf16, {k_rows, k_head_dim}, payload},
     };
-    safetensors::write_file(st_path, st);
+    weights::safetensors::write_file(st_path, st);
 
     q4::PleParams pp{};
     pp.layer_idx = 0;
@@ -318,7 +318,7 @@ void test_ple_io_modes_cache_clamp_and_prefetch_tsan() {
     SEPPIA_TEST_CHECK(clamped <= payload.size());
     SEPPIA_TEST_EQ(q4::select_ple_cache_bytes(payload.size(), std::size_t{0}), std::size_t{0});
 
-    const checkpoint::Bundle bundle(st_path);
+    const weights::checkpoint::Bundle bundle(st_path);
     q4::PleHostTable mmap_tbl;
     q4::PleHostTable dir_tbl;
     q4::PleHostTable ram_tbl;
@@ -392,25 +392,25 @@ void test_host_table_cache_ssot_pure_mem_and_planner_parity() {
 
     const HostMemInfo mem128{128 * k_gib, 100 * k_gib, 100 * k_gib, 0};
     SEPPIA_TEST_EQ(vram::host_table_ram_headroom_bytes(mem128), 4 * k_gib);
-    SEPPIA_TEST_EQ(models::select_host_table_cache_bytes(32 * k_gib, std::nullopt, mem128),
+    SEPPIA_TEST_EQ(weights::select_host_table_cache_bytes(32 * k_gib, std::nullopt, mem128),
                    24 * k_gib);
-    SEPPIA_TEST_EQ(models::select_host_table_cache_bytes(10 * k_gib, std::nullopt, mem128),
+    SEPPIA_TEST_EQ(weights::select_host_table_cache_bytes(10 * k_gib, std::nullopt, mem128),
                    10 * k_gib);
 
     const HostMemInfo mem_tight{16 * k_gib, 2 * k_gib + 200 * k_mib, 2 * k_gib + 200 * k_mib, 0};
-    SEPPIA_TEST_EQ(models::select_host_table_cache_bytes(10 * k_gib, std::nullopt, mem_tight),
+    SEPPIA_TEST_EQ(weights::select_host_table_cache_bytes(10 * k_gib, std::nullopt, mem_tight),
                    std::size_t{0});
 
     perf::state().reset();
-    const std::size_t clamped = models::select_host_table_cache_bytes(
+    const std::size_t clamped = weights::select_host_table_cache_bytes(
         10 * k_gib, 8 * k_gib, mem_tight, "test_ple_cache_clamp", "ple");
     SEPPIA_TEST_EQ(clamped, 200 * k_mib);
     SEPPIA_TEST_EQ(test::perf_note_count("test_ple_cache_clamp"), std::size_t{1});
 
-    SEPPIA_TEST_EQ(models::select_host_table_cache_bytes(10 * k_gib, std::size_t{0}, mem128),
+    SEPPIA_TEST_EQ(weights::select_host_table_cache_bytes(10 * k_gib, std::size_t{0}, mem128),
                    std::size_t{0});
-    SEPPIA_TEST_EQ(models::select_host_table_cache_bytes(0, std::nullopt, mem128), std::size_t{0});
-    SEPPIA_TEST_EQ(models::select_host_table_cache_bytes(10 * k_gib, std::nullopt, HostMemInfo{}),
+    SEPPIA_TEST_EQ(weights::select_host_table_cache_bytes(0, std::nullopt, mem128), std::size_t{0});
+    SEPPIA_TEST_EQ(weights::select_host_table_cache_bytes(10 * k_gib, std::nullopt, HostMemInfo{}),
                    std::size_t{0});
 
     gpu::DeviceSnapshot dev{};
@@ -623,9 +623,9 @@ void test_plan_uva_slices_matrix() {
         const std::size_t row_bytes = q4::storage_row_bytes(st, 128);
         const std::size_t total_rows = 4096u + 137u;
         const std::size_t max_slice = row_bytes * 700u;
-        const models::UvaSlicePlan plan = models::plan_uva_slices(total_rows, row_bytes, max_slice);
+        const weights::UvaSlicePlan plan = weights::plan_uva_slices(total_rows, row_bytes, max_slice);
         SEPPIA_TEST_CHECK(plan.valid);
-        SEPPIA_TEST_CHECK(plan.slice_count >= 2u && plan.slice_count <= models::k_max_uva_slices);
+        SEPPIA_TEST_CHECK(plan.slice_count >= 2u && plan.slice_count <= weights::k_max_uva_slices);
         SEPPIA_TEST_EQ(plan.rows_per_slice & (plan.rows_per_slice - 1u), std::size_t{0});
         SEPPIA_TEST_EQ(plan.row_mask, static_cast<uint64_t>(plan.rows_per_slice - 1u));
         SEPPIA_TEST_EQ(std::size_t{1} << plan.row_shift, plan.rows_per_slice);
@@ -655,37 +655,37 @@ void test_plan_uva_slices_matrix() {
     for (weights::Storage k_st : {weights::Storage::q4_k, weights::Storage::iq4_xs}) {
         const auto rb = weights::storage_bytes(k_st, 256);
         SEPPIA_TEST_CHECK(rb.has_value());
-        const models::UvaSlicePlan plan = models::plan_uva_slices(2000u, *rb, (*rb) * 512u);
+        const weights::UvaSlicePlan plan = weights::plan_uva_slices(2000u, *rb, (*rb) * 512u);
         SEPPIA_TEST_CHECK(plan.valid);
         SEPPIA_TEST_EQ(plan.slice_count, std::size_t{4});
         SEPPIA_TEST_EQ(plan.rows_per_slice, std::size_t{512});
     }
 
-    const models::UvaSlicePlan single = models::plan_uva_slices(100u, 256u, std::size_t{1} << 20);
+    const weights::UvaSlicePlan single = weights::plan_uva_slices(100u, 256u, std::size_t{1} << 20);
     SEPPIA_TEST_CHECK(single.valid);
     SEPPIA_TEST_EQ(single.slice_count, std::size_t{1});
     SEPPIA_TEST_EQ(single.slice_bytes[0], std::size_t{25600});
 
     constexpr std::size_t k_gib = std::size_t{1} << 30;
-    const models::UvaSlicePlan large_10g =
-        models::plan_uva_slices(std::size_t{40} << 20, 256u, 2u * k_gib);
+    const weights::UvaSlicePlan large_10g =
+        weights::plan_uva_slices(std::size_t{40} << 20, 256u, 2u * k_gib);
     SEPPIA_TEST_CHECK(large_10g.valid);
     SEPPIA_TEST_CHECK(large_10g.slice_count >= 5u &&
-                      large_10g.slice_count <= models::k_max_uva_slices);
+                      large_10g.slice_count <= weights::k_max_uva_slices);
 
-    SEPPIA_TEST_CHECK(!models::plan_uva_slices(0u, 256u, 4096u).valid);
-    SEPPIA_TEST_CHECK(!models::plan_uva_slices(100u, 0u, 4096u).valid);
-    SEPPIA_TEST_CHECK(!models::plan_uva_slices(100u, 256u, 128u).valid);
-    SEPPIA_TEST_CHECK(!models::plan_uva_slices(100000u, 256u, 256u).valid);
+    SEPPIA_TEST_CHECK(!weights::plan_uva_slices(0u, 256u, 4096u).valid);
+    SEPPIA_TEST_CHECK(!weights::plan_uva_slices(100u, 0u, 4096u).valid);
+    SEPPIA_TEST_CHECK(!weights::plan_uva_slices(100u, 256u, 128u).valid);
+    SEPPIA_TEST_CHECK(!weights::plan_uva_slices(100000u, 256u, 256u).valid);
     SEPPIA_TEST_CHECK(
-        !models::plan_uva_slices(std::numeric_limits<std::size_t>::max(), 256u, 2u * k_gib).valid);
+        !weights::plan_uva_slices(std::numeric_limits<std::size_t>::max(), 256u, 2u * k_gib).valid);
 }
 
 void test_dedup_row_ids_u64_matrix() {
     std::vector<uint64_t> empty_in;
     std::vector<uint64_t> empty_uniq;
     std::vector<uint16_t> empty_inv;
-    SEPPIA_TEST_EQ(models::dedup_row_ids_u64(empty_in, empty_uniq, empty_inv), std::size_t{0});
+    SEPPIA_TEST_EQ(weights::dedup_row_ids_u64(empty_in, empty_uniq, empty_inv), std::size_t{0});
 
     ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
     const q4::PleParams pp = q4::PleParams::from_config(cfg);
@@ -703,7 +703,7 @@ void test_dedup_row_ids_u64_matrix() {
     }
     std::vector<uint64_t> uniq(n_rows, 0u);
     std::vector<uint16_t> inv(n_rows, 0u);
-    const std::size_t u = models::dedup_row_ids_u64(in_u64, uniq, inv);
+    const std::size_t u = weights::dedup_row_ids_u64(in_u64, uniq, inv);
     SEPPIA_TEST_CHECK(u > 0u && u < n_rows);
     for (std::size_t i = 0; i < n_rows; ++i) {
         SEPPIA_TEST_CHECK(inv[i] < u);
@@ -718,7 +718,7 @@ void test_dedup_row_ids_u64_matrix() {
         }
         std::vector<uint64_t> out_u(worst_n, 0u);
         std::vector<uint16_t> out_inv(worst_n, 0u);
-        const std::size_t got_u = models::dedup_row_ids_u64(all_distinct, out_u, out_inv);
+        const std::size_t got_u = weights::dedup_row_ids_u64(all_distinct, out_u, out_inv);
         SEPPIA_TEST_EQ(got_u, worst_n);
         for (std::size_t i = 0; i < worst_n; ++i) {
             SEPPIA_TEST_EQ(out_inv[i], static_cast<uint16_t>(i));
@@ -728,8 +728,8 @@ void test_dedup_row_ids_u64_matrix() {
 
     std::vector<uint64_t> short_uniq(1);
     std::vector<uint16_t> short_inv(1);
-    SEPPIA_TEST_EQ(models::dedup_row_ids_u64(in_u64, short_uniq, inv), std::size_t{0});
-    SEPPIA_TEST_EQ(models::dedup_row_ids_u64(in_u64, uniq, short_inv), std::size_t{0});
+    SEPPIA_TEST_EQ(weights::dedup_row_ids_u64(in_u64, short_uniq, inv), std::size_t{0});
+    SEPPIA_TEST_EQ(weights::dedup_row_ids_u64(in_u64, uniq, short_inv), std::size_t{0});
 }
 
 void test_ple_mmap_fallback_note_and_ring_policy() {
@@ -809,11 +809,11 @@ void test_host_table_sliced_adopt_and_direct_release_tsan() {
         payload[i] = static_cast<std::byte>((i * 53u + 19u) & 0xFFu);
     }
     const std::filesystem::path st_path = tmp.child("ple_sliced.safetensors");
-    const std::vector<safetensors::WriteTensor> st = {
+    const std::vector<weights::safetensors::WriteTensor> st = {
         {"model.language_model.layers.0.ple.ple_embedding.ngram_embedding.weight",
          weights::Storage::bf16, {k_rows, k_head_dim}, payload},
     };
-    safetensors::write_file(st_path, st);
+    weights::safetensors::write_file(st_path, st);
 
     q4::PleParams pp{};
     pp.layer_idx = 0;
@@ -825,7 +825,7 @@ void test_host_table_sliced_adopt_and_direct_release_tsan() {
     pp.conv_k = 4;
     pp.total_rows = k_rows;
 
-    const checkpoint::Bundle bundle(st_path);
+    const weights::checkpoint::Bundle bundle(st_path);
     q4::PleHostTable mmap_tbl;
     q4::PleHostTable sliced_tbl;
     q4::PleHostTable dir_tbl;
@@ -833,24 +833,24 @@ void test_host_table_sliced_adopt_and_direct_release_tsan() {
     SEPPIA_TEST_CHECK(sliced_tbl.load_from_bundle(pp, bundle, false));
     SEPPIA_TEST_CHECK(dir_tbl.load_from_bundle(pp, bundle, false));
 
-    const models::UvaSlicePlan plan = models::plan_uva_slices(k_rows, row_bytes, 16384u);
+    const weights::UvaSlicePlan plan = weights::plan_uva_slices(k_rows, row_bytes, 16384u);
     SEPPIA_TEST_CHECK(plan.valid && plan.slice_count >= 5u);
     std::vector<std::vector<std::byte>> slice_backing(plan.slice_count);
-    std::array<std::byte*, models::k_max_uva_slices> slice_dsts{};
-    std::array<uint64_t, models::k_max_uva_slices> slice_rows{};
-    std::array<models::HostTable::ExternalSlice, models::k_max_uva_slices> ext_slices{};
+    std::array<std::byte*, weights::k_max_uva_slices> slice_dsts{};
+    std::array<uint64_t, weights::k_max_uva_slices> slice_rows{};
+    std::array<weights::HostTable::ExternalSlice, weights::k_max_uva_slices> ext_slices{};
     for (std::size_t s = 0; s < plan.slice_count; ++s) {
         slice_backing[s].resize(plan.slice_bytes[s]);
         slice_dsts[s] = slice_backing[s].data();
         slice_rows[s] = static_cast<uint64_t>(plan.slice_rows[s]);
-        ext_slices[s] = models::HostTable::ExternalSlice{slice_backing[s].data(), slice_rows[s]};
+        ext_slices[s] = weights::HostTable::ExternalSlice{slice_backing[s].data(), slice_rows[s]};
     }
     sliced_tbl.host_table().copy_all_shards_to_slices(
         std::span<std::byte* const>(slice_dsts.data(), plan.slice_count),
         std::span<const uint64_t>(slice_rows.data(), plan.slice_count));
     sliced_tbl.host_table().adopt_external_slices(
-        std::span<const models::HostTable::ExternalSlice>(ext_slices.data(), plan.slice_count));
-    SEPPIA_TEST_EQ(sliced_tbl.io_mode(), models::HostTableIoMode::ram);
+        std::span<const weights::HostTable::ExternalSlice>(ext_slices.data(), plan.slice_count));
+    SEPPIA_TEST_EQ(sliced_tbl.io_mode(), weights::HostTableIoMode::ram);
 
     const bool direct_ok = dir_tbl.enable_direct_io(std::size_t{32} << 10);
     if (direct_ok && dir_tbl.is_unbuffered_direct()) {

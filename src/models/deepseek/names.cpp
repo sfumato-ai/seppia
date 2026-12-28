@@ -13,18 +13,18 @@
 namespace seppia::models::deepseek {
 namespace {
 
-bool has_tensor(const checkpoint::Bundle& b, const std::string& name) noexcept {
+bool has_tensor(const weights::checkpoint::Bundle& b, const std::string& name) noexcept {
     return b.find(name) != nullptr;
 }
 
-std::string find_any(const checkpoint::Bundle& b, std::initializer_list<std::string> names) {
+std::string find_any(const weights::checkpoint::Bundle& b, std::initializer_list<std::string> names) {
     for (const std::string& n : names) {
         if (has_tensor(b, n)) return n;
     }
     return {};
 }
 
-TensorSlot slot_from(const checkpoint::Bundle& b, std::initializer_list<std::string> weights) {
+TensorSlot slot_from(const weights::checkpoint::Bundle& b, std::initializer_list<std::string> weights) {
     TensorSlot s{};
     s.weight = find_any(b, weights);
     if (s.weight.empty()) return s;
@@ -50,26 +50,10 @@ TensorSlot slot_from(const checkpoint::Bundle& b, std::initializer_list<std::str
     return s;
 }
 
-using AliasMap = std::unordered_map<std::string, std::string>;
-
-std::optional<lora::Alias> resolve_deepseek_lora_alias(const void* ctx, std::string_view raw_key) {
-    const auto* aliases = static_cast<const AliasMap*>(ctx);
-    if (aliases == nullptr) return std::nullopt;
-    const std::string_view stripped = lora::strip_prefixes(raw_key);
-    const std::string with_w =
-        stripped.ends_with(".weight") ? std::string(stripped) : (std::string(stripped) + ".weight");
-    if (auto it = aliases->find(with_w); it != aliases->end()) {
-        return lora::Alias{it->second, 0, false};
-    }
-    if (auto it = aliases->find(std::string(stripped)); it != aliases->end()) {
-        return lora::Alias{it->second, 0, false};
-    }
-    return std::nullopt;
-}
 
 }  // namespace
 
-std::optional<std::string> resolve_first_present(const checkpoint::Bundle& bundle,
+std::optional<std::string> resolve_first_present(const weights::checkpoint::Bundle& bundle,
                                                  std::span<const std::string> candidates) {
     for (const std::string& c : candidates) {
         if (has_tensor(bundle, c)) return c;
@@ -77,7 +61,7 @@ std::optional<std::string> resolve_first_present(const checkpoint::Bundle& bundl
     return std::nullopt;
 }
 
-CheckpointStyle detect_checkpoint_style(const checkpoint::Bundle& bundle) noexcept {
+CheckpointStyle detect_checkpoint_style(const weights::checkpoint::Bundle& bundle) noexcept {
     if (has_tensor(bundle, "token_embd.weight") || has_tensor(bundle, "blk.0.attn_norm.weight")) {
         return CheckpointStyle::gguf;
     }
@@ -91,7 +75,7 @@ CheckpointStyle detect_checkpoint_style(const checkpoint::Bundle& bundle) noexce
     return CheckpointStyle::hf_fp8_mxfp4;
 }
 
-GlobalTensorMap resolve_global_tensors(const checkpoint::Bundle& bundle) {
+GlobalTensorMap resolve_global_tensors(const weights::checkpoint::Bundle& bundle) {
     GlobalTensorMap g{};
     g.style = detect_checkpoint_style(bundle);
     g.embed = slot_from(bundle, {"model.embed_tokens.weight", "token_embd.weight",
@@ -103,7 +87,7 @@ GlobalTensorMap resolve_global_tensors(const checkpoint::Bundle& bundle) {
     return g;
 }
 
-LayerTensorMap resolve_layer_tensors(const checkpoint::Bundle& bundle, int layer,
+LayerTensorMap resolve_layer_tensors(const weights::checkpoint::Bundle& bundle, int layer,
                                      bool is_kv_source, bool is_index_source, bool is_engram) {
     LayerTensorMap m{};
     const std::string hp = "model.layers." + std::to_string(layer) + ".";
@@ -268,7 +252,7 @@ LayerTensorMap resolve_layer_tensors(const checkpoint::Bundle& bundle, int layer
     return m;
 }
 
-MtpTensorMap resolve_mtp_tensors(const checkpoint::Bundle& bundle, int mtp_idx,
+MtpTensorMap resolve_mtp_tensors(const weights::checkpoint::Bundle& bundle, int mtp_idx,
                                  int num_backbone_layers) {
     MtpTensorMap m{};
     const std::string mp = "model.mtp." + std::to_string(mtp_idx) + ".";
@@ -311,42 +295,12 @@ MtpTensorMap resolve_mtp_tensors(const checkpoint::Bundle& bundle, int mtp_idx,
     return m;
 }
 
-void repack_mxfp4_hf_to_ggml(std::span<const uint8_t> hf_codes, std::span<const uint8_t> hf_scales,
-                             std::span<uint8_t> ggml_blocks, int rows, int cols) {
-    SEPPIA_CHECK(rows > 0 && cols > 0 && (cols % 32) == 0,
-                 "deepseek::repack_mxfp4_hf_to_ggml: cols must be positive multiple of 32");
-    const std::size_t n_blocks =
-        static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 32);
-    SEPPIA_CHECK(hf_codes.size() >= n_blocks * 16u,
-                 "deepseek::repack_mxfp4_hf_to_ggml: hf_codes too small");
-    SEPPIA_CHECK(hf_scales.size() >= n_blocks,
-                 "deepseek::repack_mxfp4_hf_to_ggml: hf_scales too small");
-    SEPPIA_CHECK(ggml_blocks.size() >= n_blocks * 17u,
-                 "deepseek::repack_mxfp4_hf_to_ggml: ggml_blocks too small");
-
-    for (std::size_t b = 0; b < n_blocks; ++b) {
-        const uint8_t* src = hf_codes.data() + b * 16u;
-        uint8_t* dst = ggml_blocks.data() + b * 17u;
-        dst[0] = hf_scales[b];
-        for (int j = 0; j < 16; ++j) {
-            const uint8_t lo =
-                (j & 1) ? static_cast<uint8_t>(src[j >> 1] >> 4)
-                        : static_cast<uint8_t>(src[j >> 1] & 0x0Fu);
-            const int hi_idx = j + 16;
-            const uint8_t hi =
-                (hi_idx & 1) ? static_cast<uint8_t>(src[hi_idx >> 1] >> 4)
-                             : static_cast<uint8_t>(src[hi_idx >> 1] & 0x0Fu);
-            dst[1 + j] = static_cast<uint8_t>(lo | (hi << 4));
-        }
-    }
-}
-
 std::string expert_lora_key(int layer, std::string_view proj) {
     return "model.layers." + std::to_string(layer) + ".mlp.experts." + std::string(proj) +
            ".weight";
 }
 
-std::vector<LayerTensorMap> resolve_layers(const checkpoint::Bundle& bundle,
+std::vector<LayerTensorMap> resolve_layers(const weights::checkpoint::Bundle& bundle,
                                            const ModelConfig& cfg, const Schedule& sched) {
     const int n_layers = cfg.num_layers;
     std::vector<LayerTensorMap> layer_maps(checked::narrow<std::size_t>(n_layers));
@@ -362,16 +316,20 @@ lora::Stack open_adapters(const GlobalTensorMap& gm, std::span<const LayerTensor
     const int n_layers = checked::narrow<int>(layer_maps.size());
     const int d = cfg.hidden;
     const int v = cfg.vocab_size;
-    AliasMap by_key;
+    lora::AliasTable aliases{};
+    aliases.expected_arch = "deepseek_v41";
+    auto add_alias = [&](const std::string& from, const std::string& to) {
+        aliases.exact_aliases[from] = lora::Alias{to, 0, false};
+    };
     std::vector<lora::Linear> linears;
     auto add_linear = [&](const std::string& key, int rows, int cols,
-                          std::initializer_list<std::string> aliases = {}) {
+                          std::initializer_list<std::string> alias_keys = {}) {
         if (key.empty() || rows <= 0 || cols <= 0) return;
         linears.push_back(lora::Linear{key, rows, cols});
-        by_key[key] = key;
-        by_key[std::string(lora::strip_prefixes(key))] = key;
-        for (const std::string& a : aliases) {
-            if (!a.empty()) by_key[a] = key;
+        add_alias(key, key);
+        add_alias(std::string(lora::strip_prefixes(key)), key);
+        for (const std::string& a : alias_keys) {
+            if (!a.empty()) add_alias(a, key);
         }
     };
     add_linear(gm.embed.weight, v, d, {"token_embd.weight", "embed_tokens.weight"});
@@ -435,25 +393,21 @@ lora::Stack open_adapters(const GlobalTensorMap& gm, std::span<const LayerTensor
                                            cfg.experts});
             linears.push_back(lora::Linear{k2, d, cfg.inter_size, 0, false,
                                            cfg.experts});
-            by_key[k1] = k1;
-            by_key[k3] = k3;
-            by_key[k2] = k2;
-            by_key[expert_lora_key(l, "gate_proj")] = k1;
-            by_key[expert_lora_key(l, "up_proj")] = k3;
-            by_key[expert_lora_key(l, "down_proj")] = k2;
-            by_key[hp + "mlp.experts.w1.weight"] = k1;
-            by_key[hp + "mlp.experts.w3.weight"] = k3;
-            by_key[hp + "mlp.experts.w2.weight"] = k2;
-            by_key[hp + "mlp.experts.gate_proj.weight"] = k1;
-            by_key[hp + "mlp.experts.up_proj.weight"] = k3;
-            by_key[hp + "mlp.experts.down_proj.weight"] = k2;
+            add_alias(k1, k1);
+            add_alias(k3, k3);
+            add_alias(k2, k2);
+            add_alias(expert_lora_key(l, "gate_proj"), k1);
+            add_alias(expert_lora_key(l, "up_proj"), k3);
+            add_alias(expert_lora_key(l, "down_proj"), k2);
+            add_alias(hp + "mlp.experts.w1.weight", k1);
+            add_alias(hp + "mlp.experts.w3.weight", k3);
+            add_alias(hp + "mlp.experts.w2.weight", k2);
+            add_alias(hp + "mlp.experts.gate_proj.weight", k1);
+            add_alias(hp + "mlp.experts.up_proj.weight", k3);
+            add_alias(hp + "mlp.experts.down_proj.weight", k2);
         }
     }
-    lora::KeyOps policy{};
-    policy.ctx = &by_key;
-    policy.alias = &resolve_deepseek_lora_alias;
-    policy.expected_arch = "deepseek_v41";
-    return lora::open_folded(files, linears, std::move(policy));
+    return lora::open_folded(files, linears, &aliases);
 }
 
 }  // namespace seppia::models::deepseek

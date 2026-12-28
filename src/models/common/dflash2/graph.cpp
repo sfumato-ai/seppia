@@ -39,7 +39,7 @@ struct DraftView {
     float c0_ratio = 0.0f;
     nn::Embedding embed{};
     nn::LmHead lm_head{};
-    nn::RmsNorm<__nv_bfloat16> final_norm{};
+    nn::RmsNorm<Bf16> final_norm{};
     nn::Linear selector_proj{};
     weights::Dense pred_codebook{};
     weights::Dense succ_codebook{};
@@ -60,7 +60,7 @@ struct CommitView {
     int ring_slots = 0;
     std::span<const int> layer_ring_slots;
     nn::Linear fc{};
-    nn::RmsNorm<__nv_bfloat16> hidden_norm{};
+    nn::RmsNorm<Bf16> hidden_norm{};
     std::span<const LayerWeights> layers;
     BatchCommitRings* commit_rings_dev = nullptr;
 };
@@ -69,13 +69,13 @@ weights::Dense dispatch_weight(weights::Dense w) noexcept {
     alignas(256) static constexpr std::byte k_aligned[256]{};
     if (!w.data) {
         w.data = k_aligned;
-        if (!w.scales && weights::dense_spec(w.format).needs_scales) w.scales = k_aligned;
+        if (!w.scales && weights::format_spec(w.format).needs_scales) w.scales = k_aligned;
     }
     return w;
 }
 
 bool can_fp8_a16_forward(const nn::Linear& lin, int rows) noexcept {
-    if (rows <= 0 || lin.has_bias() || lin.w.format != weights::DenseFormat::fp8) return false;
+    if (rows <= 0 || lin.has_bias() || lin.w.format != weights::QuantFormat::fp8) return false;
     const int slice = std::min(rows, seppia::kernels::dense::k_fp8_a16_max_m);
     return seppia::kernels::dense::supports_fp8_a16(dispatch_weight(lin.w), slice);
 }
@@ -115,10 +115,10 @@ int dequant_strip_rows(int rows, int cols) noexcept {
 
 bool is_compact_quant_linear(const nn::Linear& lin) noexcept {
     return !lin.has_bias() &&
-           (lin.w.format == weights::DenseFormat::nvfp4 ||
+           (lin.w.format == weights::QuantFormat::nvfp4 ||
             (!seppia::kernels::dense::is_native_format(lin.w.format) &&
-             lin.w.format != weights::DenseFormat::int4 &&
-             lin.w.format != weights::DenseFormat::exl3));
+             lin.w.format != weights::QuantFormat::int4 &&
+             lin.w.format != weights::QuantFormat::exl3));
 }
 
 void stripped_dequant_linear_forward(const nn::Linear& lin, nn::Ctx& c,
@@ -179,7 +179,7 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
             SEPPIA_CHECK(lin.facts != nullptr && lin.paths != nullptr,
                          "dflash2::linear_forward: missing gpu facts/paths");
             seppia::kernels::dense::gemv_bf16(x.data, x.rows, lin.in_features(), lin.w, y.data,
-                                              *lin.facts, *lin.paths, c.stream);
+                                              *lin.facts, *lin.paths, c.stream, {}, c.q8_ws);
         }
         return;
     }
@@ -188,15 +188,15 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
             SEPPIA_CHECK(lin.facts != nullptr && lin.paths != nullptr,
                          "dflash2::linear_forward: missing gpu facts/paths");
             seppia::kernels::dense::gemv_bf16_wide(x.data, x.rows, lin.in_features(), lin.w, y.data,
-                                                   *lin.facts, *lin.paths, c.stream);
+                                                   *lin.facts, *lin.paths, c.stream, c.q8_ws);
         }
         return;
     }
     const int nvfp4_native_max_m =
-        (lin.w.nvfp4_act_mode == weights::Nvfp4ActMode::a16_only)
+        (lin.w.act.prefill == weights::ActMode::a16)
             ? 128
             : seppia::kernels::dense::k_mx_mma_max_m;
-    if (!lin.has_bias() && lin.w.format == weights::DenseFormat::nvfp4 &&
+    if (!lin.has_bias() && lin.w.format == weights::QuantFormat::nvfp4 &&
         x.rows <= nvfp4_native_max_m) {
         const int strip_m = std::min(x.rows, seppia::kernels::dense::k_mx_mma_max_m);
         if (lin.facts != nullptr && lin.paths != nullptr &&
@@ -245,7 +245,7 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
         return;
     }
     if (!lin.has_bias() && !seppia::kernels::dense::is_native_format(lin.w.format) &&
-        lin.w.format != weights::DenseFormat::int4 && lin.w.format != weights::DenseFormat::exl3) {
+        lin.w.format != weights::QuantFormat::int4 && lin.w.format != weights::QuantFormat::exl3) {
         const int strip_m = std::min(x.rows, seppia::kernels::dense::k_max_decode_m);
         if (x.rows <= k_max_batch_draft_rows &&
             seppia::kernels::dense::supports_gemv(lin.w, strip_m)) {
@@ -258,7 +258,7 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
                         x.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(x.cols),
                         m, lin.in_features(), lin.w,
                         y.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(y.cols),
-                        *lin.facts, *lin.paths, c.stream);
+                        *lin.facts, *lin.paths, c.stream, {}, c.q8_ws);
                 }
             }
             return;
@@ -267,7 +267,7 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
         return;
     }
     if (!lin.has_bias() &&
-        (lin.w.format == weights::DenseFormat::int8 || lin.w.format == weights::DenseFormat::fp8)) {
+        (lin.w.format == weights::QuantFormat::int8 || lin.w.format == weights::QuantFormat::fp8)) {
         const std::size_t bf16_bytes = static_cast<std::size_t>(lin.out_features()) *
                                        static_cast<std::size_t>(lin.in_features()) *
                                        sizeof(uint16_t);
@@ -378,7 +378,7 @@ void project_kv_packed(const LayerWeights& ly, nn::Ctx& c, nn::Tensor<const __nv
 void mlp_run(const nn::Mlp& mlp, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
              nn::Tensor<__nv_bfloat16> out, bool add_to_out) {
     const int inter = mlp.hidden_features();
-    if (mlp.is_split_gate() && mlp.act == nn::Activation::swiglu &&
+    if (mlp.is_split_gate() && mlp.act == Activation::swiglu &&
         (is_compact_quant_linear(mlp.fc1) || is_compact_quant_linear(mlp.up))) {
         auto scope = c.scope();
         auto gate_buf = c.alloc<__nv_bfloat16>(x.rows, inter);
@@ -396,7 +396,7 @@ void mlp_run(const nn::Mlp& mlp, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
         else linear_forward(mlp.fc2, c, gate_buf, out);
         return;
     }
-    if (!mlp.is_split_gate() && mlp.act == nn::Activation::swiglu && !mlp.fc1.has_bias() &&
+    if (!mlp.is_split_gate() && mlp.act == Activation::swiglu && !mlp.fc1.has_bias() &&
         kernels::supports_int4_gemv_swiglu(mlp.fc1.w, x.rows)) {
         auto scope = c.scope();
         auto act_buf = c.alloc<__nv_bfloat16>(x.rows, inter);
@@ -410,7 +410,7 @@ void mlp_run(const nn::Mlp& mlp, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
         else linear_forward(mlp.fc2, c, act_buf, out);
         return;
     }
-    if (!mlp.is_split_gate() && mlp.act == nn::Activation::swiglu && !mlp.fc1.has_bias() &&
+    if (!mlp.is_split_gate() && mlp.act == Activation::swiglu && !mlp.fc1.has_bias() &&
         seppia::kernels::dense::is_native_format(mlp.fc1.w.format) &&
         mlp.fc1.w.rows == 2 * inter && x.rows >= 1 &&
         x.rows <= seppia::kernels::dense::k_max_batch_decode_m &&
@@ -426,14 +426,14 @@ void mlp_run(const nn::Mlp& mlp, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
                              "dflash2::mlp_run: missing gpu facts/paths");
                 seppia::kernels::dense::gemv_swiglu_bf16_prepared(
                     x.data, x.rows, mlp.fc1.in_features(), *w_gate, *w_up, act_buf.data,
-                    *mlp.fc1.facts, *mlp.fc1.paths, c.stream);
+                    *mlp.fc1.facts, *mlp.fc1.paths, c.stream, 0, -1, c.q8_ws);
             }
             if (add_to_out) linear_add_to(mlp.fc2, c, act_buf, out);
             else linear_forward(mlp.fc2, c, act_buf, out);
             return;
         }
     }
-    const bool fast_fc1 = !mlp.is_split_gate() && mlp.act == nn::Activation::swiglu &&
+    const bool fast_fc1 = !mlp.is_split_gate() && mlp.act == Activation::swiglu &&
                           (kernels::supports_int4_gemv(mlp.fc1.w, x.rows) ||
                            seppia::kernels::dense::supports_gemv(mlp.fc1.w, x.rows) ||
                            is_compact_quant_linear(mlp.fc1));
@@ -537,7 +537,9 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                         const int64_t* rope_off_ptr =
                             batched ? nullptr : &v.params->rope_pos_offset;
                         kernels::fused_qkv_norm_rope(
-                            qkv.data, ly.q_norm.weight, ly.k_norm.weight, q.data, k.data,
+                            qkv.data, reinterpret_cast<const __nv_bfloat16*>(ly.q_norm.weight),
+                            reinterpret_cast<const __nv_bfloat16*>(ly.k_norm.weight), q.data,
+                            k.data,
                             v_blk.data, blk, cfg.num_attention_heads, cfg.num_kv_heads,
                             cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, prefix_ptr, 0,
                             c.stream, num_slots, rope_off_ptr, cfg.uses_rope(l));
@@ -574,7 +576,8 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                     kernels::grouped_conv_add_norm(
                         o_out.data, conv_coeffs.data,
                         ly.attn_conv_base + static_cast<std::size_t>(conv_taps) * hidden,
-                        ly.post_attn_norm.weight, residual.data, h.data, total_rows, hidden, blk,
+                        reinterpret_cast<const __nv_bfloat16*>(ly.post_attn_norm.weight),
+                        residual.data, h.data, total_rows, hidden, blk,
                         conv_taps, conv_group, conv_proj_out, conv_side_off, cfg.rms_norm_eps,
                         c.stream);
                 }
@@ -584,9 +587,9 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
             }
         }
 
-        const __nv_bfloat16* next_norm_w =
+        const __nv_bfloat16* next_norm_w = reinterpret_cast<const __nv_bfloat16*>(
             (l + 1 < cfg.num_layers) ? v.layers[static_cast<std::size_t>(l + 1)].input_norm.weight
-                                     : v.final_norm.weight;
+                                     : v.final_norm.weight);
 
         {
             auto mlp_scope = c.scope();
@@ -642,7 +645,7 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                   ? cfg.final_logit_softcapping
                                   : 0.0f;
         const int strip_max = std::min(num_pred, 8);
-        if (hw.format == weights::DenseFormat::exl3) {
+        if (hw.format == weights::QuantFormat::exl3) {
             SEPPIA_CHECK(v.row_map_dev == nullptr && hw.row_map == nullptr,
                          "dflash2: EXL3 lm_head does not support token row_map");
             if (v.strip_map_dev != nullptr) {
@@ -801,7 +804,7 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                         seppia::kernels::dense::gemv(
                             pred_hidden.data + static_cast<std::size_t>(m_off) * hidden_u, chunk,
                             hidden, pruned_hw, logits.data, *v.lm_head.facts, *v.lm_head.paths,
-                            c.stream);
+                            c.stream, c.q8_ws);
                         kernels::topk_candidates(
                             logits.data, chunk, v.valid_vocab, logits.cols, top_k,
                             cfg.output_multiplier, pre_cap, stage_vals.data, stage_ids.data,
@@ -841,11 +844,11 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                 }
             } else {
                 if (c.is_measuring() && v.lm_head.facts == nullptr &&
-                    (pruned_hw.format == weights::DenseFormat::bf16 ||
-                     pruned_hw.format == weights::DenseFormat::nvfp4 ||
-                     pruned_hw.format == weights::DenseFormat::mxfp8 ||
-                     pruned_hw.format == weights::DenseFormat::mxfp8_block32 ||
-                     pruned_hw.format == weights::DenseFormat::fp8_block)) {
+                    (pruned_hw.format == weights::QuantFormat::bf16 ||
+                     pruned_hw.format == weights::QuantFormat::nvfp4 ||
+                     pruned_hw.format == weights::QuantFormat::mxfp8 ||
+                     pruned_hw.format == weights::QuantFormat::mxfp8_block32 ||
+                     pruned_hw.format == weights::QuantFormat::fp8_block)) {
                     auto mx_m_sc = c.scope();
                     (void)c.alloc<float>(mx_strip, pruned_hw.rows);
                     (void)c.alloc<float>(mx_strip, k_topk_chunks * top_k);
@@ -861,7 +864,7 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                 auto stage_vals = c.alloc<float>(gemv_strip, k_topk_chunks * top_k);
                 auto stage_ids = c.alloc<int32_t>(gemv_strip, k_topk_chunks * top_k);
                 const bool need_dequant =
-                    pruned_hw.format != weights::DenseFormat::bf16 || pruned_hw.row_map != nullptr;
+                    pruned_hw.format != weights::QuantFormat::bf16 || pruned_hw.row_map != nullptr;
                 const int dq_strip_rows = dequant_strip_rows(pruned_hw.rows, pruned_hw.cols);
                 weights::Dense slice_probe = pruned_hw;
                 if (c.is_measuring()) slice_probe.data = nullptr;
@@ -1019,10 +1022,13 @@ void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps
                 }
                 BatchCommitRings* rings_dev = &v.commit_rings_dev[l % k_max_batch_layers];
                 kernels::fused_kv_norm_rope_store_dev(
-                    kv.data, ly.k_norm.weight, rings_dev, rows, cfg.num_kv_heads, cfg.head_dim,
+                    kv.data, reinterpret_cast<const __nv_bfloat16*>(ly.k_norm.weight), rings_dev,
+                    rows, cfg.num_kv_heads, cfg.head_dim,
                     cfg.rms_norm_eps, cfg.rope_theta, layer_ring, c.stream, layer_rope);
             } else {
-                kernels::fused_kv_norm_rope_store(kv.data, ly.k_norm.weight, ly.k_ring, ly.v_ring,
+                kernels::fused_kv_norm_rope_store(
+                    kv.data, reinterpret_cast<const __nv_bfloat16*>(ly.k_norm.weight), ly.k_ring,
+                    ly.v_ring,
                                                   rows, cfg.num_kv_heads, cfg.head_dim,
                                                   cfg.rms_norm_eps, cfg.rope_theta, start_pos_dev,
                                                   start_pos, layer_ring, c.stream, layer_rope);
@@ -1050,7 +1056,7 @@ Scratch measure_scratch(const Config& cfg, const WeightSet& core, const Placemen
     dv.cfg = &cfg;
     dv.global_valid_vocab = plan.vocabs[static_cast<std::size_t>(plan.count - 1)];
     dv.embed.table = {nullptr, nullptr, nullptr, nullptr, cfg.vocab_size, cfg.hidden_size, 0,
-                      weights::DenseFormat::bf16};
+                      weights::QuantFormat::bf16};
     dv.embed_stage_dev = in.embed_on_host ? &k_embed : nullptr;
     dv.lm_head = {in.unembed, core.fc.facts, core.fc.paths, k_blas_ws_bytes};
     dv.final_norm = core.final_norm;
@@ -1089,7 +1095,7 @@ Scratch measure_scratch(const Config& cfg, const WeightSet& core, const Placemen
     return out;
 }
 
-std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
+std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::QuantFormat weight_format,
                                         const weights::Dense& unembed, int valid_vocab,
                                         bool with_strip_map, int map_strips, int batch_num_slots,
                                         int batch_block_size, bool with_compact_q4,
@@ -1105,17 +1111,17 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
     const int conv_proj = cfg.conv_proj_out();
 
     const bool use_int4_g32_heavy =
-        weight_format != weights::DenseFormat::bf16 &&
+        weight_format != weights::QuantFormat::bf16 &&
         seppia::kernels::dense::is_native_format(weight_format) && (hidden % 128) == 0 &&
         (q_dim % 128) == 0 && (cfg.intermediate_size % 128) == 0;
-    const weights::DenseFormat qkv_fmt = format_spec ? format_spec->qkv : weight_format;
-    const weights::DenseFormat heavy_fmt =
+    const weights::QuantFormat qkv_fmt = format_spec ? format_spec->qkv : weight_format;
+    const weights::QuantFormat heavy_fmt =
         format_spec ? format_spec->heavy
-                    : (use_int4_g32_heavy ? weights::DenseFormat::int4 : weight_format);
+                    : (use_int4_g32_heavy ? weights::QuantFormat::int4 : weight_format);
     const int heavy_grp = format_spec ? format_spec->heavy_group_elems
                                       : (use_int4_g32_heavy ? 32 : 128);
-    const weights::DenseFormat conv_fmt = format_spec ? format_spec->conv_proj : weight_format;
-    const weights::DenseFormat sel_fmt = format_spec ? format_spec->selector_proj : weight_format;
+    const weights::QuantFormat conv_fmt = format_spec ? format_spec->conv_proj : weight_format;
+    const weights::QuantFormat sel_fmt = format_spec ? format_spec->selector_proj : weight_format;
 
     std::vector<LayerWeights> layers(static_cast<std::size_t>(cfg.num_layers));
     for (int l = 0; l < cfg.num_layers; ++l) {
@@ -1131,7 +1137,7 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
                                       nullptr, heavy_grp);
         ly.mlp.fc2 = make_linear_desc(hidden, cfg.intermediate_size, heavy_fmt, nullptr, nullptr,
                                       heavy_grp);
-        ly.mlp.act = nn::Activation::swiglu;
+        ly.mlp.act = Activation::swiglu;
         ly.mlp.chunk_rows = k_ctx_chunk_rows;
         if (cfg.conv_kernel_size > 0) {
             ly.attn_conv_proj = make_linear_desc(conv_proj, hidden, conv_fmt, nullptr, nullptr);
@@ -1163,7 +1169,7 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
         dv.batch_block_size = batch_block_size;
     }
     dv.embed.table = weights::Dense{nullptr, nullptr, nullptr, nullptr, cfg.vocab_size, hidden, 0,
-                                    weights::DenseFormat::bf16};
+                                    weights::QuantFormat::bf16};
     dv.lm_head.w = unembed;
     dv.lm_head.blas_workspace_bytes = k_blas_ws_bytes;
     dv.final_norm = {nullptr, cfg.rms_norm_eps};
@@ -1175,14 +1181,14 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
     return c.total_bytes();
 }
 
-std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
+std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::QuantFormat weight_format,
                                          int max_chunk_rows,
                                          const WeightFormatSpec* format_spec) {
     cfg.validate();
     const int hidden = cfg.hidden_size;
     const int kv_dim = cfg.kv_dim();
-    const weights::DenseFormat fc_fmt = format_spec ? format_spec->fc : weight_format;
-    const weights::DenseFormat kv_fmt = format_spec ? format_spec->qkv : weight_format;
+    const weights::QuantFormat fc_fmt = format_spec ? format_spec->fc : weight_format;
+    const weights::QuantFormat kv_fmt = format_spec ? format_spec->qkv : weight_format;
 
     std::vector<LayerWeights> layers(static_cast<std::size_t>(cfg.num_layers));
     for (int l = 0; l < cfg.num_layers; ++l) {
@@ -1244,9 +1250,8 @@ void DFlash2::run_commit_proj(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, in
         rows > ctx_kv_proj_max_rows_) {
         return;
     }
-    std::optional<seppia::kernels::dense::Q8WorkspaceScope> q8_scope;
-    if (!c.is_measuring() && shared_.q8_workspace_dev != nullptr) {
-        q8_scope.emplace(shared_.q8_workspace_dev, shared_.q8_workspace_bytes);
+    if (!c.is_measuring() && shared_.q8_workspace_dev != nullptr && c.q8_ws.data == nullptr) {
+        c.q8_ws = {shared_.q8_workspace_dev, shared_.q8_workspace_bytes};
     }
     const int hidden = cfg_.hidden_size;
     const int kv_dim = cfg_.kv_dim();
@@ -1272,14 +1277,14 @@ void DFlash2::run_commit_proj(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, in
 
 void DFlash2::emit_graph_context_proj(const uint16_t* taps_dev, int rows, Stream bg_stream) {
     if (!supports_bg_context_proj(rows) || taps_dev == nullptr) return;
-    nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, bg_stream);
+    nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, bg_stream, {}, {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
     run_commit_proj(c, reinterpret_cast<const __nv_bfloat16*>(taps_dev), rows);
 }
 
 bool DFlash2::emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream) {
     const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     if (io.active_slots <= 1) {
-        nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+        nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {}, {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
         if (io.taps_bf16_dev != nullptr && io.max_rows > 0 && io.max_rows <= ctx_kv_proj_max_rows_) {
             if (io.use_preprojected_ctx && ctx_kv_proj_dev_ != nullptr &&
                 io.tree_commit_dev == nullptr) {
@@ -1289,7 +1294,8 @@ bool DFlash2::emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream)
                         ctx_kv_proj_dev_ + static_cast<std::size_t>(l) *
                                                static_cast<std::size_t>(ctx_kv_proj_layer_stride_elems_);
                     kernels::fused_kv_norm_rope_store(
-                        kv, ly.k_norm.weight, ly.k_ring, ly.v_ring, io.max_rows, cfg_.num_kv_heads,
+                        kv, reinterpret_cast<const __nv_bfloat16*>(ly.k_norm.weight), ly.k_ring,
+                        ly.v_ring, io.max_rows, cfg_.num_kv_heads,
                         cfg_.head_dim, cfg_.rms_norm_eps, cfg_.rope_theta, io.commit_start_pos_dev,
                         0, layer_ring_slots_[static_cast<std::size_t>(l)], stream,
                         cfg_.uses_rope(l));
@@ -1310,16 +1316,15 @@ bool DFlash2::emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream)
     const int exec_slots = bucket_batch_slots(io.active_slots, slot_count_);
     if (exec_slots <= 0) return false;
     const int block_tokens = batch_block_size(exec_slots, io.max_rows, cfg_.block_size);
-    nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+    nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {}, {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
     run_draft_pass(c, active_tier_, false, exec_slots, block_tokens);
     return true;
 }
 
 void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode, int num_slots,
                              int block_size, int tree_target_nodes) const {
-    std::optional<seppia::kernels::dense::Q8WorkspaceScope> q8_scope;
-    if (!c.is_measuring() && shared_.q8_workspace_dev != nullptr) {
-        q8_scope.emplace(shared_.q8_workspace_dev, shared_.q8_workspace_bytes);
+    if (!c.is_measuring() && shared_.q8_workspace_dev != nullptr && c.q8_ws.data == nullptr) {
+        c.q8_ws = {shared_.q8_workspace_dev, shared_.q8_workspace_bytes};
     }
     const ShortlistTier& st = tiers_[static_cast<std::size_t>(tier_idx)];
     const bool batched = (num_slots > 0);
@@ -1367,9 +1372,8 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode, int num_s
 
 void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                          const int64_t* start_pos_dev, int64_t start_pos) {
-    std::optional<seppia::kernels::dense::Q8WorkspaceScope> q8_scope;
-    if (!c.is_measuring() && shared_.q8_workspace_dev != nullptr) {
-        q8_scope.emplace(shared_.q8_workspace_dev, shared_.q8_workspace_bytes);
+    if (!c.is_measuring() && shared_.q8_workspace_dev != nullptr && c.q8_ws.data == nullptr) {
+        c.q8_ws = {shared_.q8_workspace_dev, shared_.q8_workspace_bytes};
     }
     const CommitView cv{&cfg_,   ring_slots_, layer_ring_slots_, fc_, hidden_norm_,
                         layers_, nullptr};
@@ -1379,9 +1383,8 @@ void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int row
 
 void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int total_rows,
                          const BatchCommitSegment* segments, int segment_count) {
-    std::optional<seppia::kernels::dense::Q8WorkspaceScope> q8_scope;
-    if (!c.is_measuring() && shared_.q8_workspace_dev != nullptr) {
-        q8_scope.emplace(shared_.q8_workspace_dev, shared_.q8_workspace_bytes);
+    if (!c.is_measuring() && shared_.q8_workspace_dev != nullptr && c.q8_ws.data == nullptr) {
+        c.q8_ws = {shared_.q8_workspace_dev, shared_.q8_workspace_bytes};
     }
     const CommitView cv{&cfg_,
                         ring_slots_,
@@ -1410,7 +1413,7 @@ void DFlash2::ensure_graph(Stream stream, std::size_t vram_floor_bytes) {
     kernels::set_advance_params(params_dev_, cfg_.mask_token_id, nullptr, cfg_.mask_token_id,
                                 cfg_.block_size, 0, 0, 0.0f, stream);
     for (int r = 1; r <= cfg_.block_size; ++r) {
-        nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+        nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {}, {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
         run_commit(warm, commit_taps_stage_dev_, r, &params_dev_->commit_start_pos, 0);
     }
 
@@ -1429,7 +1432,7 @@ void DFlash2::ensure_graph(Stream stream, std::size_t vram_floor_bytes) {
 
     for (int t = 0; t < num_tiers_; ++t) {
         if (!is_boundary_shortlist_tier(t, num_tiers_) && !warm_middle) continue;
-        nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+        nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {}, {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
         run_draft_pass(warm, t);
     }
     cuda::sync_setup(stream);
@@ -1437,7 +1440,7 @@ void DFlash2::ensure_graph(Stream stream, std::size_t vram_floor_bytes) {
     for (int r = 1; r <= cfg_.block_size; ++r) {
         auto& graph = commit_graphs_[static_cast<std::size_t>(r - 1)];
         graph.capture(stream, [this, stream, r]() {
-            nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+            nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {}, {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
             run_commit(c, commit_taps_stage_dev_, r, &params_dev_->commit_start_pos, 0);
         });
         graph.instantiate(stream);
@@ -1447,7 +1450,7 @@ void DFlash2::ensure_graph(Stream stream, std::size_t vram_floor_bytes) {
     auto capture_draft_tier = [&](int t) {
         auto& graph = draft_graphs_[static_cast<std::size_t>(t)];
         graph.capture(stream, [this, stream, t]() {
-            nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+            nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {}, {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
             run_draft_pass(c, t, false);
         });
         graph.instantiate(stream);
@@ -1513,7 +1516,7 @@ void DFlash2::ensure_tree_graph(Stream stream, int max_nodes_tier, bool& warm_mi
         auto& graph =
             draft_tree_graphs_[static_cast<std::size_t>(t)][static_cast<std::size_t>(tier_idx)];
         graph.capture(stream, [this, stream, t, tier_nodes]() {
-            nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+            nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {}, {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
             run_draft_pass(c, t, true, 0, 0, tier_nodes);
         });
         graph.instantiate(stream);

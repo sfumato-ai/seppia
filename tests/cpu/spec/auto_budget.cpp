@@ -18,10 +18,10 @@ namespace {
 using namespace seppia;
 using namespace seppia::draft;
 
-constexpr std::array formats{weights::DenseFormat::bf16, weights::DenseFormat::int8,
-                             weights::DenseFormat::int4};
+constexpr std::array formats{weights::QuantFormat::bf16, weights::QuantFormat::int8,
+                             weights::QuantFormat::int4};
 
-AutoSpecInput make_base_dflash(int block, int cap, weights::DenseFormat format) {
+AutoSpecInput make_base_dflash(int block, int cap, weights::QuantFormat format) {
     AutoSpecInput in{};
     in.drafter_kind = Kind::hybrid;
     in.has_dflash2_checkpoint = true;
@@ -43,7 +43,7 @@ void test_format_candidates() {
         }
     }
     for (const bool forced : {false, true}) {
-        SEPPIA_TEST_CHECK(dflash2_formats(weights::DenseFormat::exl3, forced).empty());
+        SEPPIA_TEST_CHECK(dflash2_formats(weights::QuantFormat::exl3, forced).empty());
     }
 }
 
@@ -78,7 +78,7 @@ void test_width_format_matrix() {
 
 void test_mtp_and_user_overrides() {
     AutoSpecInput mtp_res{};
-    mtp_res.drafter_format = weights::DenseFormat::int4;
+    mtp_res.drafter_format = weights::QuantFormat::int4;
     mtp_res.drafter_kind = Kind::hybrid;
     mtp_res.has_dflash2_checkpoint = false;
     mtp_res.model_max_verify_nodes = 8;
@@ -101,22 +101,22 @@ void test_mtp_and_user_overrides() {
     mtp_user.max_tokens_explicit = true;
     mtp_user.explicit_max_tokens = 3;
     mtp_user.weight_format_explicit = true;
-    mtp_user.drafter_format = weights::DenseFormat::bf16;
+    mtp_user.drafter_format = weights::QuantFormat::bf16;
     const AutoSpecPlan p_mtp_user = solve_auto_spec_budget(mtp_user);
     SEPPIA_TEST_CHECK(!p_mtp_user.is_auto);
     SEPPIA_TEST_EQ(p_mtp_user.initial_mtp_depth, 3);
-    SEPPIA_TEST_EQ(p_mtp_user.drafter_format, weights::DenseFormat::bf16);
+    SEPPIA_TEST_EQ(p_mtp_user.drafter_format, weights::QuantFormat::bf16);
     SEPPIA_TEST_CHECK(p_mtp_user.summary_label.find("user") != std::string::npos);
     SEPPIA_TEST_CHECK(p_mtp_user.summary_label.find("bf16") != std::string::npos);
 
-    AutoSpecInput df_user = make_base_dflash(16, 8, weights::DenseFormat::int8);
+    AutoSpecInput df_user = make_base_dflash(16, 8, weights::QuantFormat::int8);
     df_user.weight_format_explicit = true;
-    df_user.drafter_format = weights::DenseFormat::bf16;
+    df_user.drafter_format = weights::QuantFormat::bf16;
     df_user.max_tokens_explicit = true;
     df_user.explicit_max_tokens = 5;
     const AutoSpecPlan p_df_user = solve_auto_spec_budget(df_user);
     SEPPIA_TEST_CHECK(!p_df_user.is_auto);
-    SEPPIA_TEST_EQ(p_df_user.drafter_format, weights::DenseFormat::bf16);
+    SEPPIA_TEST_EQ(p_df_user.drafter_format, weights::QuantFormat::bf16);
     SEPPIA_TEST_EQ(p_df_user.max_verify_nodes, 6);
     SEPPIA_TEST_CHECK(p_df_user.summary_label.find("T<=6 user") != std::string::npos);
 
@@ -133,7 +133,7 @@ void test_mtp_and_user_overrides() {
 }
 
 void test_dflash2_cascade_passes_capability() {
-    AutoSpecInput single_pass = make_base_dflash(8, 16, weights::DenseFormat::int8);
+    AutoSpecInput single_pass = make_base_dflash(8, 16, weights::QuantFormat::int8);
     single_pass.model_max_verify_nodes = 16;
     single_pass.max_dflash2_cascade_passes = 1;
     const AutoSpecPlan p1 = solve_auto_spec_budget(single_pass);

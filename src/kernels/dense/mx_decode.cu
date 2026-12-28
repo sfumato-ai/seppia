@@ -26,14 +26,14 @@
 namespace seppia::kernels::dense {
 namespace {
 
-using weights::DenseFormat;
+using weights::QuantFormat;
 using weights::DenseLayout;
 using namespace fp8_detail;
 
-constexpr bool is_mx_decode_format(DenseFormat fmt) noexcept {
-    return fmt == DenseFormat::mxfp8 || fmt == DenseFormat::mxfp8_block32 ||
-           fmt == DenseFormat::fp8_block || fmt == DenseFormat::nvfp4 ||
-           fmt == DenseFormat::bf16;
+constexpr bool is_mx_decode_format(QuantFormat fmt) noexcept {
+    return fmt == QuantFormat::mxfp8 || fmt == QuantFormat::mxfp8_block32 ||
+           fmt == QuantFormat::fp8_block || fmt == QuantFormat::nvfp4 ||
+           fmt == QuantFormat::bf16;
 }
 
 __device__ __forceinline__ uint16_t select_u16_from_u2(uint32_t lo, uint32_t hi, int gth) {
@@ -47,20 +47,20 @@ __device__ __forceinline__ __nv_bfloat16 swiglu_bf16_from_f32(float g, float u) 
     return __float2bfloat16_rn(silu_f32(g_bf) * u_bf);
 }
 
-template <DenseFormat k_fmt>
+template <QuantFormat k_fmt>
 __device__ __forceinline__ float load_block_scale(const void* scales, int row, int rows, int n_blks,
                                                   int n_k128, int blk) {
     if (row >= rows) return 0.0f;
-    if constexpr (k_fmt == DenseFormat::mxfp8 || k_fmt == DenseFormat::mxfp8_block32) {
-        const int sc_row = (k_fmt == DenseFormat::mxfp8) ? row : (row >> 5);
+    if constexpr (k_fmt == QuantFormat::mxfp8 || k_fmt == QuantFormat::mxfp8_block32) {
+        const int sc_row = (k_fmt == QuantFormat::mxfp8) ? row : (row >> 5);
         const auto* sc = static_cast<const uint8_t*>(scales);
         return ue8m0_scale_f32(ld_ro_weight_u8(
             sc + static_cast<std::size_t>(sc_row) * static_cast<std::size_t>(n_blks) + blk));
-    } else if constexpr (k_fmt == DenseFormat::fp8_block) {
+    } else if constexpr (k_fmt == QuantFormat::fp8_block) {
         const auto* sc = static_cast<const float*>(scales);
         return ld_ro_weight_f32(
             sc + static_cast<std::size_t>(row >> 7) * static_cast<std::size_t>(n_k128) + (blk >> 2));
-    } else if constexpr (k_fmt == DenseFormat::nvfp4) {
+    } else if constexpr (k_fmt == QuantFormat::nvfp4) {
         const auto* sc = static_cast<const uint8_t*>(scales);
         const uint8_t sb = ld_ro_weight_u8(
             sc + static_cast<std::size_t>(row) * static_cast<std::size_t>(n_blks) + blk);
@@ -74,7 +74,7 @@ __device__ __forceinline__ float load_block_scale(const void* scales, int row, i
     }
 }
 
-template <DenseFormat k_fmt>
+template <QuantFormat k_fmt>
 __device__ __forceinline__ void load_block_scale_pair(const void* scales, int row, bool valid,
                                                       int n_blks, int n_k128, int blk0, float& s0,
                                                       float& s1) {
@@ -83,14 +83,14 @@ __device__ __forceinline__ void load_block_scale_pair(const void* scales, int ro
         s1 = 0.0f;
         return;
     }
-    if constexpr (k_fmt == DenseFormat::mxfp8 || k_fmt == DenseFormat::mxfp8_block32) {
-        const int sc_row = (k_fmt == DenseFormat::mxfp8) ? row : (row >> 5);
+    if constexpr (k_fmt == QuantFormat::mxfp8 || k_fmt == QuantFormat::mxfp8_block32) {
+        const int sc_row = (k_fmt == QuantFormat::mxfp8) ? row : (row >> 5);
         const auto* sc = static_cast<const uint8_t*>(scales) +
                          static_cast<std::size_t>(sc_row) * static_cast<std::size_t>(n_blks) + blk0;
         const uint16_t packed = ld_ro_weight_u16(reinterpret_cast<const uint16_t*>(sc));
         s0 = ue8m0_scale_f32(static_cast<uint8_t>(packed & 0xFFu));
         s1 = ue8m0_scale_f32(static_cast<uint8_t>(packed >> 8));
-    } else if constexpr (k_fmt == DenseFormat::fp8_block) {
+    } else if constexpr (k_fmt == QuantFormat::fp8_block) {
         const auto* sc = static_cast<const float*>(scales);
         const float sv = ld_ro_weight_f32(
             sc + static_cast<std::size_t>(row >> 7) * static_cast<std::size_t>(n_k128) +
@@ -112,17 +112,17 @@ __device__ __forceinline__ float2 mx_e4m3x2_to_f32x2(uint32_t word, bool high) {
     return fp8x::e4m3x2_to_f32x2(packed);
 }
 
-template <DenseFormat k_fmt, int Values>
+template <QuantFormat k_fmt, int Values>
 struct MxPack {
     static_assert(Values == 8 || Values == 16);
-    static constexpr int k_words = (k_fmt == DenseFormat::nvfp4) ? (Values / 8) : (Values / 4);
+    static constexpr int k_words = (k_fmt == QuantFormat::nvfp4) ? (Values / 8) : (Values / 4);
     uint32_t words[k_words];
 };
 
-template <DenseFormat k_fmt, l2::Evict E, int Values>
+template <QuantFormat k_fmt, l2::Evict E, int Values>
 __device__ __forceinline__ MxPack<k_fmt, Values> load_mx_pack(const uint8_t* ptr, uint64_t wpol) {
     MxPack<k_fmt, Values> out{};
-    if constexpr (k_fmt == DenseFormat::nvfp4) {
+    if constexpr (k_fmt == QuantFormat::nvfp4) {
         if constexpr (Values == 8) {
             out.words[0] = l2::ld_stream_u32<E>(ptr, wpol);
         } else {
@@ -138,7 +138,7 @@ __device__ __forceinline__ MxPack<k_fmt, Values> load_mx_pack(const uint8_t* ptr
     return out;
 }
 
-template <DenseFormat k_fmt, int Values, int Slots>
+template <QuantFormat k_fmt, int Values, int Slots>
 __device__ __forceinline__ void accum_mx_m1(const MxPack<k_fmt, Values> (&codes)[Slots],
                                             const float (&scales)[Slots],
                                             const __nv_bfloat16* act_ptr, float (&acc0)[Slots],
@@ -164,7 +164,7 @@ __device__ __forceinline__ void accum_mx_m1(const MxPack<k_fmt, Values> (&codes)
     }
     float d0[Slots] = {};
     float d1[Slots] = {};
-    if constexpr (k_fmt == DenseFormat::nvfp4) {
+    if constexpr (k_fmt == QuantFormat::nvfp4) {
 #pragma unroll
         for (int w = 0; w < Values / 8; ++w) {
 #pragma unroll
@@ -210,14 +210,14 @@ __device__ __forceinline__ void store_mx_bf16(__nv_bfloat16* dst, std::size_t of
     }
 }
 
-template <DenseFormat k_fmt, int RowWarps, int RowsPerWarp, int ValuesPerLane, int KSplit,
+template <QuantFormat k_fmt, int RowWarps, int RowsPerWarp, int ValuesPerLane, int KSplit,
           l2::Evict E, bool k_pair>
 __global__ void __launch_bounds__(RowWarps * KSplit * 32, (RowWarps * KSplit <= 4) ? 4 : 2)
 mx_gemv_m1_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w0,
                   const void* __restrict__ s0, float gs0, const uint8_t* __restrict__ w1,
                   const void* __restrict__ s1, float gs1, int rows, int cols,
                   __nv_bfloat16* __restrict__ out_bf16, uint32_t zero_opaque, DenseEpilogue epi) {
-    constexpr bool k_is_nvfp4 = (k_fmt == DenseFormat::nvfp4);
+    constexpr bool k_is_nvfp4 = (k_fmt == QuantFormat::nvfp4);
     constexpr int k_slots = k_pair ? (RowsPerWarp * 2) : RowsPerWarp;
     constexpr int k_phase_elems = 32 * ValuesPerLane;
     constexpr int k_blks_per_phase = k_is_nvfp4 ? (k_phase_elems / 16) : (k_phase_elems / 32);
@@ -362,7 +362,7 @@ __device__ __forceinline__ int swz_narrow_u4(int v, int values_per_lane) {
     return (values_per_lane == 16) ? (v ^ ((v >> 3) & 1)) : v;
 }
 
-template <DenseFormat k_fmt, int Values, int Slots, bool UseSmem>
+template <QuantFormat k_fmt, int Values, int Slots, bool UseSmem>
 __device__ __forceinline__ void accum_mx_narrow(const MxPack<k_fmt, Values> (&codes)[Slots],
                                                 const float (&scales)[Slots],
                                                 const uint4 (*s_x)[32 * Values / 8],
@@ -381,7 +381,7 @@ __device__ __forceinline__ void accum_mx_narrow(const MxPack<k_fmt, Values> (&co
         float wf[Slots][8];
 #pragma unroll
         for (int s = 0; s < Slots; ++s) {
-            if constexpr (k_fmt == DenseFormat::nvfp4) {
+            if constexpr (k_fmt == QuantFormat::nvfp4) {
                 uint32_t bf2[4];
                 nvfp4::bf16x2_from_e2m1x4(codes[s].words[ch], bf2);
                 wf[s][0] = bf16_lo_to_f32(bf2[0]);
@@ -448,7 +448,7 @@ __device__ __forceinline__ void accum_mx_narrow(const MxPack<k_fmt, Values> (&co
     }
 }
 
-template <DenseFormat k_fmt, int RowWarps, int ValuesPerLane, int KSplit, l2::Evict E, bool k_pair>
+template <QuantFormat k_fmt, int RowWarps, int ValuesPerLane, int KSplit, l2::Evict E, bool k_pair>
 __global__ void __launch_bounds__(128, 4)
 mx_gemv_narrow_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
                       const uint8_t* __restrict__ w0, const void* __restrict__ s0, float gs0,
@@ -457,7 +457,7 @@ mx_gemv_narrow_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
                       uint32_t zero_opaque, DenseEpilogue epi) {
     static_assert(RowWarps * KSplit == 4);
     static_assert(ValuesPerLane == 8 || ValuesPerLane == 16);
-    constexpr bool k_is_nvfp4 = (k_fmt == DenseFormat::nvfp4);
+    constexpr bool k_is_nvfp4 = (k_fmt == QuantFormat::nvfp4);
     constexpr bool k_use_smem = (RowWarps > 1);
     constexpr int k_slots = k_pair ? 2 : 1;
     constexpr int k_phase_elems = 32 * ValuesPerLane;
@@ -634,7 +634,7 @@ mx_gemv_narrow_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
     }
 }
 
-template <DenseFormat k_fmt, l2::Evict E, bool k_pair, bool SplitKOut, int k_m_tiles, int k_mw>
+template <QuantFormat k_fmt, l2::Evict E, bool k_pair, bool SplitKOut, int k_m_tiles, int k_mw>
 __global__ void __launch_bounds__(128, (k_m_tiles == 8) ? 2 : 4)
 mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
                      const uint8_t* __restrict__ w0, const void* __restrict__ s0, float gs0,
@@ -644,7 +644,7 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
                      uint32_t zero_opaque, DenseEpilogue epi) {
     static_assert(k_m_tiles == 1 || k_m_tiles == 2 || k_m_tiles == 4 || k_m_tiles == 8);
     static_assert(k_mw == 1 || (k_mw == 2 && !k_pair && k_m_tiles <= 2));
-    constexpr bool k_is_nvfp4 = (k_fmt == DenseFormat::nvfp4);
+    constexpr bool k_is_nvfp4 = (k_fmt == QuantFormat::nvfp4);
     constexpr int k_warps = 4;
     constexpr int k_tile_k = 64;
     constexpr int k_group_k = k_warps * k_tile_k;
@@ -1090,7 +1090,7 @@ __device__ __forceinline__ uint32_t shfl_e4m3_bf16x2(uint2 u, int src_lane, int 
     return fp8x::e4m3x2_to_bf16x2(select_u16_from_u2(lo, hi, gth));
 }
 
-template <DenseFormat k_fmt, l2::Evict E>
+template <QuantFormat k_fmt, l2::Evict E>
 __device__ __forceinline__ void mma_mx_block32(const void* w_data, const void* w_scales, int rows,
                                                int cols, int n_blks, int r0, int r1, int blk,
                                                int gid, int gth, bool has_hi, uint32_t b_lo0,
@@ -1098,7 +1098,7 @@ __device__ __forceinline__ void mma_mx_block32(const void* w_data, const void* w
                                                float (&acc)[4]) {
     const uint64_t pol = l2::policy<E>();
     const std::size_t k_base = static_cast<std::size_t>(blk) * 32u;
-    if constexpr (k_fmt == DenseFormat::bf16) {
+    if constexpr (k_fmt == QuantFormat::bf16) {
         const auto* w_u32 = static_cast<const uint32_t*>(w_data);
         const std::size_t stride_u32 = static_cast<std::size_t>(cols) >> 1;
         uint32_t a_lo[4] = {0u, 0u, 0u, 0u};
@@ -1123,7 +1123,7 @@ __device__ __forceinline__ void mma_mx_block32(const void* w_data, const void* w
         }
         mma_m16n8k16_bf16(acc, a_lo, b_lo0, b_lo1);
         if (has_hi) mma_m16n8k16_bf16(acc, a_hi, b_hi0, b_hi1);
-    } else if constexpr (k_fmt == DenseFormat::nvfp4) {
+    } else if constexpr (k_fmt == QuantFormat::nvfp4) {
         const auto* w_u32 = static_cast<const uint32_t*>(w_data);
         const std::size_t stride_u32 = static_cast<std::size_t>(cols) >> 3;
         const bool load_lane = has_hi || (gth < 2);
@@ -1236,7 +1236,7 @@ __device__ __forceinline__ float reduce_4chain(const float (&s_red)[4][16][8], i
     return __fadd_rn(__fadd_rn(v0, v2), __fadd_rn(v1, v3));
 }
 
-template <DenseFormat k_fmt, int k_wpb, l2::Evict E>
+template <QuantFormat k_fmt, int k_wpb, l2::Evict E>
 __global__ void __launch_bounds__(k_wpb * 32)
 mx_decode_bf16_kernel(const uint32_t* __restrict__ x_u32, int m, const void* __restrict__ w_data,
                       const void* __restrict__ w_scales, float gs, int rows, int cols,
@@ -1283,7 +1283,7 @@ mx_decode_bf16_kernel(const uint32_t* __restrict__ x_u32, int m, const void* __r
     if (kw == 0 && row0 < rows) {
         auto emit = [&](int r_loc, int row_idx, int col_m) {
             float v = reduce_4chain(s_red[tile_in_cta], r_loc, col_m);
-            if constexpr (k_fmt == DenseFormat::nvfp4) v *= gs;
+            if constexpr (k_fmt == QuantFormat::nvfp4) v *= gs;
             store_mx_bf16(out_bf16,
                           static_cast<std::size_t>(col_m) * static_cast<std::size_t>(rows) +
                               row_idx,
@@ -1301,7 +1301,7 @@ mx_decode_bf16_kernel(const uint32_t* __restrict__ x_u32, int m, const void* __r
     pdl_trigger();
 }
 
-template <DenseFormat k_fmt, int k_wpb, l2::Evict E>
+template <QuantFormat k_fmt, int k_wpb, l2::Evict E>
 __global__ void __launch_bounds__(k_wpb * 32)
 mx_decode_gate_up_bf16_kernel(const uint32_t* __restrict__ x_u32, int m,
                               const void* __restrict__ wg_data, const void* __restrict__ wg_scales,
@@ -1371,7 +1371,7 @@ mx_decode_gate_up_bf16_kernel(const uint32_t* __restrict__ x_u32, int m,
         auto emit = [&](int r_loc, int row_idx, int col_m) {
             float gv = reduce_4chain(s_gate[tile_in_cta], r_loc, col_m);
             float uv = reduce_4chain(s_up[tile_in_cta], r_loc, col_m);
-            if constexpr (k_fmt == DenseFormat::nvfp4) {
+            if constexpr (k_fmt == QuantFormat::nvfp4) {
                 gv *= gs_g;
                 uv *= gs_u;
             }
@@ -1467,18 +1467,18 @@ std::size_t mx_splitk_partial_bytes(int row_ctas, int sk, int mw, int m) noexcep
 }
 
 bool can_fast_mx_weight(const weights::Dense& w) noexcept {
-    if (w.format == DenseFormat::bf16 || (w.cols % 256) != 0) return false;
+    if (w.format == QuantFormat::bf16 || (w.cols % 256) != 0) return false;
     const std::uintptr_t scale_mask =
-        (w.format == DenseFormat::fp8_block || w.format == DenseFormat::nvfp4) ? 3u : 1u;
+        (w.format == QuantFormat::fp8_block || w.format == QuantFormat::nvfp4) ? 3u : 1u;
     return is_aligned_16(w.data) &&
            (reinterpret_cast<std::uintptr_t>(w.scales) & scale_mask) == 0u;
 }
 
-bool use_mx_narrow_path(DenseFormat fmt, int rows, int cols, int m, int sms) noexcept {
+bool use_mx_narrow_path(QuantFormat fmt, int rows, int cols, int m, int sms) noexcept {
     if (m < 2 || m > 4 || cols < 256 || (cols % 256) != 0) return false;
     const int row_tiles16 = (rows + 15) >> 4;
     const int target = (sms > 0) ? sms : 128;
-    if (fmt == DenseFormat::nvfp4) {
+    if (fmt == QuantFormat::nvfp4) {
         return row_tiles16 < target && m <= 3;
     }
     return row_tiles16 <= target;
@@ -1494,19 +1494,19 @@ MxMmaPlan plan_mx_mma(const weights::Dense& w, int m, const gpu::Facts& facts,
     if (w.layout != DenseLayout::row_major || w.data == nullptr) {
         return plan;
     }
-    if (w.row_map != nullptr && (pair_rows || w.format == DenseFormat::bf16)) {
+    if (w.row_map != nullptr && (pair_rows || w.format == QuantFormat::bf16)) {
         return plan;
     }
     if (w.rows <= 0 || w.cols <= 0 || (w.cols & 15) != 0) return plan;
     if ((reinterpret_cast<std::uintptr_t>(w.data) & 7u) != 0u) return plan;
-    if (w.format == DenseFormat::bf16) {
+    if (w.format == QuantFormat::bf16) {
         if (paths.dense_m1 != gpu::DenseM1Path::tensor_core || m > k_max_decode_m) return plan;
         plan.path = MxMmaPath::fallback_m8;
         return plan;
     }
     if (paths.dense_m1 == gpu::DenseM1Path::cuda_core) return plan;
     if (w.scales == nullptr) return plan;
-    if (w.format == DenseFormat::mxfp8 && (w.cols & 31) != 0) return plan;
+    if (w.format == QuantFormat::mxfp8 && (w.cols & 31) != 0) return plan;
 
     const bool fast_ok =
         x_aligned16 && can_fast_mx_weight(w) && (w_up == nullptr || can_fast_mx_weight(*w_up));
@@ -1533,7 +1533,7 @@ MxMmaPlan plan_mx_mma(const weights::Dense& w, int m, const gpu::Facts& facts,
     return plan;
 }
 
-template <DenseFormat k_fmt, int RowWarps, int RowsPerWarp, int ValuesPerLane, int KSplit,
+template <QuantFormat k_fmt, int RowWarps, int RowsPerWarp, int ValuesPerLane, int KSplit,
           l2::Evict E, bool k_pair>
 void launch_mx_m1_cfg(const __nv_bfloat16* x, const uint8_t* w0, const void* s0, float gs0,
                       const uint8_t* w1, const void* s1, float gs1, int rows, int cols,
@@ -1547,7 +1547,7 @@ void launch_mx_m1_cfg(const __nv_bfloat16* x, const uint8_t* w0, const void* s0,
                           w1, s1, gs1, rows, cols, out_bf16, 0u, epi));
 }
 
-template <DenseFormat k_fmt, int ValuesPerLane, l2::Evict E, bool k_pair>
+template <QuantFormat k_fmt, int ValuesPerLane, l2::Evict E, bool k_pair>
 void launch_mx_m1_vals(const __nv_bfloat16* x, const uint8_t* w0, const void* s0, float gs0,
                        const uint8_t* w1, const void* s1, float gs1, int rows, int cols,
                        __nv_bfloat16* out_bf16, DenseEpilogue epi, bool use_pdl,
@@ -1578,7 +1578,7 @@ void launch_mx_m1_vals(const __nv_bfloat16* x, const uint8_t* w0, const void* s0
         x, w0, s0, gs0, w1, s1, gs1, rows, cols, out_bf16, epi, use_pdl, stream);
 }
 
-template <DenseFormat k_fmt, int RowWarps, int ValuesPerLane, int KSplit, l2::Evict E, bool k_pair>
+template <QuantFormat k_fmt, int RowWarps, int ValuesPerLane, int KSplit, l2::Evict E, bool k_pair>
 void launch_mx_narrow_cfg(const __nv_bfloat16* x, int m, const uint8_t* w0, const void* s0,
                           float gs0, const uint8_t* w1, const void* s1, float gs1, int rows,
                           int cols, __nv_bfloat16* out_bf16, DenseEpilogue epi, bool use_pdl,
@@ -1589,7 +1589,7 @@ void launch_mx_narrow_cfg(const __nv_bfloat16* x, int m, const uint8_t* w0, cons
         0, stream, use_pdl, x, m, w0, s0, gs0, w1, s1, gs1, rows, cols, out_bf16, 0u, epi));
 }
 
-template <DenseFormat k_fmt, int ValuesPerLane, l2::Evict E, bool k_pair>
+template <QuantFormat k_fmt, int ValuesPerLane, l2::Evict E, bool k_pair>
 void launch_mx_narrow_vals(const __nv_bfloat16* x, int m, const uint8_t* w0, const void* s0,
                            float gs0, const uint8_t* w1, const void* s1, float gs1, int rows,
                            int cols, __nv_bfloat16* out_bf16, DenseEpilogue epi, int sms,
@@ -1624,7 +1624,7 @@ struct MxLaunchArgs {
     cudaStream_t stream = nullptr;
 };
 
-template <DenseFormat k_fmt, l2::Evict E, bool k_pair, int k_m_tiles, int k_mw>
+template <QuantFormat k_fmt, l2::Evict E, bool k_pair, int k_m_tiles, int k_mw>
 void launch_mx_ksplit_cfg(const MxLaunchArgs& a) {
     const auto* x = static_cast<const __nv_bfloat16*>(a.x_bf16);
     const auto* w0 = static_cast<const uint8_t*>(a.w0->data);
@@ -1657,7 +1657,7 @@ void launch_mx_ksplit_cfg(const MxLaunchArgs& a) {
                           a.out, 0u, a.epi));
 }
 
-template <DenseFormat k_fmt, l2::Evict E, bool k_pair>
+template <QuantFormat k_fmt, l2::Evict E, bool k_pair>
 void launch_mx_ksplit(const MxLaunchArgs& a) {
     const MxKsplitPlan& ks = a.plan.ksplit;
     if constexpr (!k_pair) {
@@ -1676,7 +1676,7 @@ void launch_mx_ksplit(const MxLaunchArgs& a) {
     }
 }
 
-template <DenseFormat k_fmt, l2::Evict E>
+template <QuantFormat k_fmt, l2::Evict E>
 void launch_mx_single(const uint32_t* x_u32, int m, const weights::Dense& w,
                       __nv_bfloat16* out_bf16, DenseEpilogue epi, int wpb, bool use_pdl,
                       cudaStream_t stream) {
@@ -1699,7 +1699,7 @@ void launch_mx_single(const uint32_t* x_u32, int m, const weights::Dense& w,
     }
 }
 
-template <DenseFormat k_fmt, l2::Evict E>
+template <QuantFormat k_fmt, l2::Evict E>
 void launch_mx_pair(const uint32_t* x_u32, int m, const weights::Dense& w_gate,
                     const weights::Dense& w_up, __nv_bfloat16* out_bf16, int wpb, bool use_pdl,
                     cudaStream_t stream) {
@@ -1725,7 +1725,7 @@ void launch_mx_pair(const uint32_t* x_u32, int m, const weights::Dense& w_gate,
     }
 }
 
-template <DenseFormat k_fmt, bool k_pair, l2::Evict E>
+template <QuantFormat k_fmt, bool k_pair, l2::Evict E>
 void dispatch_mx_evict_impl(const MxLaunchArgs& a) {
     const weights::Dense& w0 = *a.w0;
     const auto* x_bf = static_cast<const __nv_bfloat16*>(a.x_bf16);
@@ -1736,7 +1736,7 @@ void dispatch_mx_evict_impl(const MxLaunchArgs& a) {
 
     switch (a.plan.path) {
         case MxMmaPath::gemv_m1:
-            if constexpr (k_fmt != DenseFormat::bf16) {
+            if constexpr (k_fmt != QuantFormat::bf16) {
                 if ((w0.cols % 512) == 0) {
                     launch_mx_m1_vals<k_fmt, 16, E, k_pair>(x_bf, w0_u8, w0.scales, w0.global_scale,
                         w1_u8, s1_ptr, gs1, w0.rows, w0.cols, a.out, a.epi, a.use_pdl, a.stream);
@@ -1749,7 +1749,7 @@ void dispatch_mx_evict_impl(const MxLaunchArgs& a) {
             }
             return;
         case MxMmaPath::narrow:
-            if constexpr (k_fmt != DenseFormat::bf16) {
+            if constexpr (k_fmt != QuantFormat::bf16) {
                 if ((w0.cols % 512) == 0) {
                     launch_mx_narrow_vals<k_fmt, 16, E, k_pair>(x_bf, a.m, w0_u8, w0.scales,
                         w0.global_scale, w1_u8, s1_ptr, gs1, w0.rows, w0.cols, a.out, a.epi, a.sms,
@@ -1764,7 +1764,7 @@ void dispatch_mx_evict_impl(const MxLaunchArgs& a) {
             }
             return;
         case MxMmaPath::ksplit_mma:
-            if constexpr (k_fmt != DenseFormat::bf16) launch_mx_ksplit<k_fmt, E, k_pair>(a);
+            if constexpr (k_fmt != QuantFormat::bf16) launch_mx_ksplit<k_fmt, E, k_pair>(a);
             else SEPPIA_CHECK(false, "dense::mx_mma: invalid ksplit_mma format");
             return;
         case MxMmaPath::fallback_m8: {
@@ -1783,7 +1783,7 @@ void dispatch_mx_evict_impl(const MxLaunchArgs& a) {
     }
 }
 
-template <DenseFormat k_fmt, bool k_pair>
+template <QuantFormat k_fmt, bool k_pair>
 void dispatch_mx_evict(const MxLaunchArgs& a, bool use_l2) {
     if (use_l2) dispatch_mx_evict_impl<k_fmt, k_pair, l2::Evict::first>(a);
     else dispatch_mx_evict_impl<k_fmt, k_pair, l2::Evict::none>(a);
@@ -1792,15 +1792,15 @@ void dispatch_mx_evict(const MxLaunchArgs& a, bool use_l2) {
 template <bool k_pair>
 void dispatch_mx_fmt_typed(const MxLaunchArgs& a, bool use_l2) {
     switch (a.w0->format) {
-        case DenseFormat::mxfp8: dispatch_mx_evict<DenseFormat::mxfp8, k_pair>(a, use_l2); break;
-        case DenseFormat::mxfp8_block32:
-            dispatch_mx_evict<DenseFormat::mxfp8_block32, k_pair>(a, use_l2);
+        case QuantFormat::mxfp8: dispatch_mx_evict<QuantFormat::mxfp8, k_pair>(a, use_l2); break;
+        case QuantFormat::mxfp8_block32:
+            dispatch_mx_evict<QuantFormat::mxfp8_block32, k_pair>(a, use_l2);
             break;
-        case DenseFormat::fp8_block:
-            dispatch_mx_evict<DenseFormat::fp8_block, k_pair>(a, use_l2);
+        case QuantFormat::fp8_block:
+            dispatch_mx_evict<QuantFormat::fp8_block, k_pair>(a, use_l2);
             break;
-        case DenseFormat::nvfp4: dispatch_mx_evict<DenseFormat::nvfp4, k_pair>(a, use_l2); break;
-        case DenseFormat::bf16: dispatch_mx_evict<DenseFormat::bf16, k_pair>(a, use_l2); break;
+        case QuantFormat::nvfp4: dispatch_mx_evict<QuantFormat::nvfp4, k_pair>(a, use_l2); break;
+        case QuantFormat::bf16: dispatch_mx_evict<QuantFormat::bf16, k_pair>(a, use_l2); break;
         default: SEPPIA_CHECK(false, "dense::mx_mma: unsupported format");
     }
 }
@@ -1839,9 +1839,9 @@ void mx_mma_bf16(const void* x_bf16, int m, const weights::Dense& w, void* out_b
     const MxMmaPlan plan = plan_mx_mma(w, m, facts, paths, false, nullptr, is_aligned_16(x_bf16));
     SEPPIA_CHECK(plan.path != MxMmaPath::none, "dense::mx_mma_bf16: unsupported arguments");
     weights::validate_dense(w, w.cols, true);
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     const MxLaunchArgs a{x_bf16, m, &w, nullptr, static_cast<__nv_bfloat16*>(out_bf16), ws, plan,
-                         epi, facts.sms, (paths.pdl == gpu::PdlMode::on) && facts.has_pdl, stream};
+                         epi, facts.sms, (paths.pdl) && facts.has_pdl, stream};
     dispatch_mx_fmt_typed<false>(a, use_l2);
 }
 
@@ -1857,9 +1857,9 @@ void mx_mma_gate_up_bf16(const void* x_bf16, int m, const weights::Dense& w_gate
     SEPPIA_CHECK(plan.path != MxMmaPath::none, "dense::mx_mma_gate_up_bf16: unsupported arguments");
     weights::validate_dense(w_gate, w_gate.cols, false);
     weights::validate_dense(w_up, w_up.cols, false);
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     const MxLaunchArgs a{x_bf16, m, &w_gate, &w_up, static_cast<__nv_bfloat16*>(out_bf16), ws, plan,
-                         DenseEpilogue{}, facts.sms, (paths.pdl == gpu::PdlMode::on) && facts.has_pdl,
+                         DenseEpilogue{}, facts.sms, (paths.pdl) && facts.has_pdl,
                          stream};
     dispatch_mx_fmt_typed<true>(a, use_l2);
 }

@@ -44,9 +44,9 @@ constexpr bool is_supported_cols(int cols) noexcept {
 }
 
 constexpr bool supports_format(
-    weights::DenseFormat fmt,
+    weights::QuantFormat fmt,
     weights::DenseLayout layout = weights::DenseLayout::row_major) noexcept {
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
     if (layout == weights::DenseLayout::s8tc_16x32) {
         switch (fmt) {
             case F::q4_0:
@@ -80,6 +80,16 @@ constexpr bool supports_format(
             case F::iq2_s:
             case F::iq3_xxs:
             case F::iq3_s:
+            case F::f32:
+            case F::f16:
+            case F::fp8_e5m2:
+            case F::mxfp6_e3m2:
+            case F::mxfp6_e2m3:
+            case F::aqlm:
+            case F::tq1_0:
+            case F::tq2_0:
+            case F::q8_1:
+            case F::q8_k:
                 return false;
         }
         return false;
@@ -117,6 +127,16 @@ constexpr bool supports_format(
         case F::iq2_s:
         case F::iq3_xxs:
         case F::iq3_s:
+        case F::f32:
+        case F::f16:
+        case F::fp8_e5m2:
+        case F::mxfp6_e3m2:
+        case F::mxfp6_e2m3:
+        case F::aqlm:
+        case F::tq1_0:
+        case F::tq2_0:
+        case F::q8_1:
+        case F::q8_k:
             return false;
     }
     return false;
@@ -125,20 +145,20 @@ constexpr bool supports_format(
 constexpr bool supports_layout(const weights::Dense& w) noexcept {
     return w.rows > 0 && is_supported_cols(w.cols) && w.row_map == nullptr &&
            supports_format(w.format, w.layout) &&
-           (w.format == weights::DenseFormat::nvfp4 || w.global_scale == 1.0f) &&
-           (w.format != weights::DenseFormat::int4 || w.group_elems == 128);
+           (w.format == weights::QuantFormat::nvfp4 || w.global_scale == 1.0f) &&
+           (w.format != weights::QuantFormat::int4 || w.group_elems == 128);
 }
 
 constexpr bool supports_weights(const weights::Dense& w) noexcept {
     if (w.data == nullptr || !supports_layout(w)) return false;
-    const weights::FormatSpec spec = weights::dense_spec(w.format);
+    const weights::FormatSpec spec = weights::format_spec(w.format);
     if (w.layout == weights::DenseLayout::s8tc_16x32) {
         return w.scales == nullptr;
     }
-    if (w.format == weights::DenseFormat::int4) {
+    if (w.format == weights::QuantFormat::int4) {
         return w.scales != nullptr;
     }
-    if (w.format == weights::DenseFormat::q8_0) {
+    if (w.format == weights::QuantFormat::q8_0) {
         return true;
     }
     return spec.needs_scales ? (w.scales != nullptr) : (w.scales == nullptr);
@@ -172,7 +192,7 @@ struct Index {
     int topk_ctas = 0;
     int device = -1;
     MmaMode mma_mode = MmaMode::auto_select;
-    weights::DenseFormat format{};
+    weights::QuantFormat format{};
     weights::DenseLayout layout{};
 };
 

@@ -117,10 +117,10 @@ void test_m0_and_all_hit_fast_path(const GpuContext& ctx) {
 
     kmoe::SpillRingArgs r0{};
     r0.rows = 0;
-    kmoe::launch_spill_ring(r0, ctx.stream.get(), ctx.paths.pdl == gpu::PdlMode::on);
+    kmoe::launch_spill_ring(r0, ctx.stream.get(), ctx.paths.pdl);
     kmoe::SpillMergeArgs m0{};
     m0.rows = 0;
-    kmoe::launch_spill_merge(m0, ctx.stream.get(), ctx.paths.pdl == gpu::PdlMode::on);
+    kmoe::launch_spill_merge(m0, ctx.stream.get(), ctx.paths.pdl);
 
     kmoe::SpillRingArgs ra{};
     ra.layer = 1;
@@ -152,7 +152,7 @@ void test_m0_and_all_hit_fast_path(const GpuContext& ctx) {
     ma.out_host_dev = ring.out_dev();
     ma.out_f32_dev = d_out.get();
 
-    const bool pdl = ctx.paths.pdl == gpu::PdlMode::on && ctx.facts.has_pdl;
+    const bool pdl = ctx.paths.pdl && ctx.facts.has_pdl;
     kmoe::launch_spill_ring(ra, ctx.stream.get(), pdl);
     kmoe::launch_spill_merge(ma, ctx.stream.get(), pdl);
     ctx.sync();
@@ -173,22 +173,22 @@ void test_cpu_vs_gpu_mxfp4_parity_and_100pct_miss(const GpuContext& ctx) {
     const int experts = 8;
     const int top_k = 4;
     const int vram_slots = 4;
-    const bool pdl = ctx.paths.pdl == gpu::PdlMode::on && ctx.facts.has_pdl;
+    const bool pdl = ctx.paths.pdl && ctx.facts.has_pdl;
     const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
 
     struct ModeSpec {
         weights::GateUpLayout layout;
-        kmoe::MoeAct act;
+        Activation act;
         bool softcap;
         float swiglu_limit;
         float act_clamp;
     };
     const std::array<ModeSpec, 5> modes{{
-        {weights::GateUpLayout::nongated, kmoe::MoeAct::squared_relu_tanh, false, 0.0f, 10.0f},
-        {weights::GateUpLayout::interleaved, kmoe::MoeAct::swiglu, false, 0.0f, 0.0f},
-        {weights::GateUpLayout::interleaved, kmoe::MoeAct::swiglu, true, 0.0f, 0.0f},
-        {weights::GateUpLayout::split, kmoe::MoeAct::swiglu, false, 7.0f, 0.0f},
-        {weights::GateUpLayout::split, kmoe::MoeAct::swiglu, true, 0.0f, 0.0f},
+        {weights::GateUpLayout::nongated, Activation::squared_relu_tanh, false, 0.0f, 10.0f},
+        {weights::GateUpLayout::interleaved, Activation::swiglu, false, 0.0f, 0.0f},
+        {weights::GateUpLayout::interleaved, Activation::swiglu, true, 0.0f, 0.0f},
+        {weights::GateUpLayout::split, Activation::swiglu, false, 7.0f, 0.0f},
+        {weights::GateUpLayout::split, Activation::swiglu, true, 0.0f, 0.0f},
     }};
 
     models::ExpertPoolPlan pplan{};
@@ -225,8 +225,8 @@ void test_cpu_vs_gpu_mxfp4_parity_and_100pct_miss(const GpuContext& ctx) {
         weights::Expert ex_full{};
         ex_full.w13 = d_w13_full.get();
         ex_full.w2 = d_w2_full.get();
-        ex_full.w13_format = weights::ExpertFormat::mxfp4;
-        ex_full.w2_format = weights::ExpertFormat::mxfp4;
+        ex_full.w13_format = weights::QuantFormat::mxfp4;
+        ex_full.w2_format = weights::QuantFormat::mxfp4;
         ex_full.gate_up = ms.layout;
 
         weights::Expert ex_vram = ex_full;
@@ -373,7 +373,7 @@ void test_per_slot_abort_graph_and_warmer(const GpuContext& ctx, bool fast_mode)
     const int experts = 8;
     const int top_k = 4;
     const int rows = 2;
-    const bool pdl = ctx.paths.pdl == gpu::PdlMode::on && ctx.facts.has_pdl;
+    const bool pdl = ctx.paths.pdl && ctx.facts.has_pdl;
     const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
 
     {
@@ -575,8 +575,8 @@ void test_per_slot_abort_graph_and_warmer(const GpuContext& ctx, bool fast_mode)
         weights::Expert ex_vram{};
         ex_vram.w13 = d_w13_vram.get();
         ex_vram.w2 = d_w2_vram.get();
-        ex_vram.w13_format = weights::ExpertFormat::mxfp4;
-        ex_vram.w2_format = weights::ExpertFormat::mxfp4;
+        ex_vram.w13_format = weights::QuantFormat::mxfp4;
+        ex_vram.w2_format = weights::QuantFormat::mxfp4;
         ex_vram.gate_up = weights::GateUpLayout::interleaved;
 
         weights::Expert ex_host = ex_vram;

@@ -15,11 +15,11 @@
 
 #include "cli/args.h"
 #include "cli/plan_core.h"
-#include "core/gguf.h"
+#include "weights/io/gguf.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "core/json.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "engine/options.h"
 #include "inkling2_chat_fixture.h"
 #include "models/common/spec/suffix.h"
@@ -409,7 +409,7 @@ void test_corrupt_checkpoint_header_raii_unwind() {
         write_bytes(bad_magic, raw);
         bool threw = false;
         try {
-            gguf::File f(bad_magic);
+            weights::gguf::File f(bad_magic);
         } catch (const std::exception&) {
             threw = true;
         }
@@ -425,7 +425,7 @@ void test_corrupt_checkpoint_header_raii_unwind() {
         write_bytes(bad_ver, raw);
         bool threw = false;
         try {
-            gguf::File f(bad_ver);
+            weights::gguf::File f(bad_ver);
         } catch (const std::exception&) {
             threw = true;
         }
@@ -443,7 +443,7 @@ void test_corrupt_checkpoint_header_raii_unwind() {
         write_bytes(giant_count, raw);
         bool threw = false;
         try {
-            gguf::File f(giant_count);
+            weights::gguf::File f(giant_count);
         } catch (const std::exception&) {
             threw = true;
         }
@@ -455,7 +455,7 @@ void test_corrupt_checkpoint_header_raii_unwind() {
         write_bytes(empty_st, {});
         bool threw = false;
         try {
-            safetensors::File f(empty_st);
+            weights::safetensors::File f(empty_st);
         } catch (const std::exception&) {
             threw = true;
         }
@@ -470,7 +470,7 @@ void test_corrupt_checkpoint_header_raii_unwind() {
         write_bytes(trunc_st, raw);
         bool threw = false;
         try {
-            safetensors::File f(trunc_st);
+            weights::safetensors::File f(trunc_st);
         } catch (const std::exception&) {
             threw = true;
         }
@@ -487,7 +487,7 @@ void test_corrupt_checkpoint_header_raii_unwind() {
         write_bytes(oob_st, raw);
         bool threw = false;
         try {
-            safetensors::File f(oob_st);
+            weights::safetensors::File f(oob_st);
         } catch (const std::exception&) {
             threw = true;
         }
@@ -504,7 +504,7 @@ void test_corrupt_checkpoint_header_raii_unwind() {
         write_bytes(rev_st, raw);
         bool threw = false;
         try {
-            safetensors::File f(rev_st);
+            weights::safetensors::File f(rev_st);
         } catch (const std::exception&) {
             threw = true;
         }
@@ -527,7 +527,7 @@ void test_corrupt_checkpoint_header_raii_unwind() {
 
         bool threw = false;
         try {
-            safetensors::Bundle b(bundle_dir);
+            weights::safetensors::Bundle b(bundle_dir);
         } catch (const std::exception&) {
             threw = true;
         }
@@ -593,14 +593,14 @@ void test_chat_xgrammar_and_unicode_64bit_offsets() {
         std::filesystem::create_directories(uni_dir);
         const auto uni_st = uni_dir / os::path_from_utf8("w caf\xC3\xA9.safetensors");
         const std::array<float, 4> vals = {1.25f, -2.5f, 3.75f, 4.0f};
-        const safetensors::WriteTensor wt{
+        const weights::safetensors::WriteTensor wt{
             .name = "w",
             .storage = weights::Storage::f32,
             .shape = {4},
             .data = std::as_bytes(std::span<const float>(vals)),
         };
-        safetensors::write_file(uni_st, std::span<const safetensors::WriteTensor>(&wt, 1));
-        safetensors::File opened(uni_st);
+        weights::safetensors::write_file(uni_st, std::span<const weights::safetensors::WriteTensor>(&wt, 1));
+        weights::safetensors::File opened(uni_st);
         const auto got = opened.read_f32("w");
         SEPPIA_TEST_EQ(got.size(), std::size_t{4});
         for (std::size_t i = 0; i < 4; ++i) SEPPIA_TEST_EQ(got[i], vals[i]);
@@ -621,7 +621,7 @@ void test_chat_xgrammar_and_unicode_64bit_offsets() {
                       static_cast<std::streamsize>(sizeof(vals)));
             SEPPIA_TEST_CHECK(out.good());
         }
-        safetensors::File sparse_file(sparse_st);
+        weights::safetensors::File sparse_file(sparse_st);
         const auto sparse_got = sparse_file.read_f32("hi");
         SEPPIA_TEST_EQ(sparse_got.size(), std::size_t{4});
         for (std::size_t i = 0; i < 4; ++i) SEPPIA_TEST_EQ(sparse_got[i], vals[i]);

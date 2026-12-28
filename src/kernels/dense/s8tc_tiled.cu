@@ -55,7 +55,7 @@ static_assert(s8tc_tiled_smem_bytes<8>() <= 49152u);
 static_assert(s8tc_tiled_smem_bytes<16>() > 49152u);
 static_assert(s8tc_tiled_smem_bytes<16>() <= 101376u);
 
-template <weights::DenseFormat Fmt, int RowWarps, int KWarps, int NOCT, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int RowWarps, int KWarps, int NOCT, l2::Evict Evict>
 __global__ void __launch_bounds__(RowWarps * KWarps * 32,
                                   (NOCT <= 8 && RowWarps * KWarps <= 8) ? 2 : 1)
 s8tc_tiled_gemm_q8_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
@@ -71,7 +71,7 @@ s8tc_tiled_gemm_q8_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
     constexpr std::size_t k_qs_total_bytes = s8tc_tiled_qs_total_bytes<NOCT>();
     constexpr bool k_prefetch_w =
         (NOCT <= 8 || k_warps <= 8) &&
-        (Fmt != weights::DenseFormat::iq3_xxs && Fmt != weights::DenseFormat::iq3_s);
+        (Fmt != weights::QuantFormat::iq3_xxs && Fmt != weights::QuantFormat::iq3_s);
 
     extern __shared__ std::byte smem_raw[];
     auto* sm_qs = reinterpret_cast<int32_t*>(smem_raw);
@@ -165,7 +165,7 @@ s8tc_tiled_gemm_q8_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
             const uint32_t b1 = static_cast<uint32_t>(qptr[4]);
             const int m0 = oct * 8 + 2 * gth;
 
-            if constexpr (Fmt == weights::DenseFormat::q6_k || Fmt == weights::DenseFormat::q3_k) {
+            if constexpr (Fmt == weights::QuantFormat::q6_k || Fmt == weights::QuantFormat::q3_k) {
                 const float ds0x = ds_buf[m0 * k_s8tc_tiled_ds_stride + k].x;
                 const float ds1x = ds_buf[(m0 + 1) * k_s8tc_tiled_ds_stride + k].x;
                 int32_t s[4] = {0, 0, 0, 0};
@@ -189,8 +189,8 @@ s8tc_tiled_gemm_q8_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
                 int32_t s[4] = {0, 0, 0, 0};
                 const uint32_t af[4] = {a0, a1, a2, a3};
                 mma_m16n8k32_s8(s, af, b0, b1);
-                if constexpr (Fmt == weights::DenseFormat::q4_k ||
-                              Fmt == weights::DenseFormat::q5_k) {
+                if constexpr (Fmt == weights::QuantFormat::q4_k ||
+                              Fmt == weights::QuantFormat::q5_k) {
                     const float2 ds0 = ds_buf[m0 * k_s8tc_tiled_ds_stride + k];
                     const float2 ds1 = ds_buf[(m0 + 1) * k_s8tc_tiled_ds_stride + k];
                     acc[oct][0] = fmaf(dw0 * ds0.x, static_cast<float>(s[0]),
@@ -368,7 +368,7 @@ s8tc_tiled_gemm_q8_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
     pdl_trigger();
 }
 
-template <weights::DenseFormat Fmt, int RowWarps, int KWarps, int NOCT, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int RowWarps, int KWarps, int NOCT, l2::Evict Evict>
 void launch_s8tc_tiled_impl(const weights::Dense& w, int m, const int32_t* q8_qs,
                             const float2* q8_ds, uint16_t* out_bf16, bool use_pdl,
                             DenseEpilogue epi, cudaStream_t stream) {
@@ -386,7 +386,7 @@ void launch_s8tc_tiled_impl(const weights::Dense& w, int m, const int32_t* q8_qs
                           w_bytes, q8_qs, q8_ds, out_bf16, w.rows, w.cols, m, epi));
 }
 
-template <weights::DenseFormat Fmt, int NOCT>
+template <weights::QuantFormat Fmt, int NOCT>
 void launch_s8tc_tiled_noct(const weights::Dense& w, int m, const int32_t* q8_qs,
                             const float2* q8_ds, uint16_t* out_bf16, int sms, bool use_pdl,
                             bool use_l2, DenseEpilogue epi, cudaStream_t stream) {
@@ -453,7 +453,7 @@ void s8tc_tiled_gemm_q8(const weights::Dense& w, int m, const int32_t* q8_qs, co
     const bool use_noct16 = want_noct16 && can_noct16;
     const bool use_noct4 = (m <= 32);
     dispatch_s8tc_fmt(w.format, "dense::s8tc_tiled_gemm_q8: unsupported format", [&](auto fmt_c) {
-        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_c)>::value;
+        constexpr weights::QuantFormat k_fmt = std::decay_t<decltype(fmt_c)>::value;
         if (use_noct16) {
             launch_s8tc_tiled_noct<k_fmt, 16>(w, m, q8_qs, q8_ds, dst, facts.sms, use_pdl, use_l2,
                                               epi, stream);

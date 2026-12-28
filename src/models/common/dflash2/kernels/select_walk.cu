@@ -9,7 +9,7 @@
 namespace seppia::dflash2::kernels {
 namespace {
 
-using detail::CodebookFmt;
+using weights::QuantFormat;
 using detail::dispatch_codebook_fmt;
 using detail::dot_succ_warp;
 using detail::load_pred_h_to_smem;
@@ -67,7 +67,7 @@ __device__ __forceinline__ bool warp_argmax_scores(const float* sm_scores, int t
     return false;
 }
 
-template <CodebookFmt Fmt>
+template <QuantFormat Fmt>
 __global__ void __launch_bounds__(512, 1)
 selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restrict__ unary_logits,
                      const __nv_bfloat16* __restrict__ h_sel, const void* __restrict__ pred_data,
@@ -219,7 +219,7 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
     if (tid == 0 && draft_count_out != nullptr) *draft_count_out = adaptive ? best_k : slots;
 }
 
-template <CodebookFmt Fmt>
+template <QuantFormat Fmt>
 __global__ void __launch_bounds__(512, 1)
 selector_walk_segs_kernel(const int32_t* __restrict__ cand_ids,
                           const float* __restrict__ unary_logits,
@@ -348,7 +348,7 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
     const bool pdl = pdl_device_enabled();
     dispatch_codebook_fmt(
         pred_codebook, succ_codebook, rank, [&](auto fmt_tag, const void* ps, const void* ss) {
-            constexpr CodebookFmt k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+            constexpr QuantFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
             CUDA_CHECK(pdl_launch(selector_walk_kernel<k_fmt>, dim3(1), dim3(512), 0, stream, pdl,
                                   cand_ids, unary_logits, h_sel, pred_codebook.data, ps,
                                   succ_codebook.data, ss, pred_codebook.rows, succ_codebook.rows,
@@ -375,7 +375,7 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
     const bool pdl = pdl_device_enabled();
     dispatch_codebook_fmt(
         pred_codebook, succ_codebook, rank, [&](auto fmt_tag, const void* ps, const void* ss) {
-            constexpr CodebookFmt k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+            constexpr QuantFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
             CUDA_CHECK(pdl_launch(selector_walk_segs_kernel<k_fmt>,
                                   dim3(static_cast<unsigned>(num_slots)), dim3(512), 0, stream, pdl,
                                   cand_ids, unary_logits, h_sel, pred_codebook.data, ps,

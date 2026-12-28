@@ -18,7 +18,7 @@ namespace {
 
 using namespace detail;
 
-template <weights::DenseFormat Fmt, int BT, bool IsM1, int Step, l2::Evict Evict,
+template <weights::QuantFormat Fmt, int BT, bool IsM1, int Step, l2::Evict Evict,
           bool FullK = false>
 __device__ __forceinline__ void s8tc_accumulate_strided_k(
     const uint8_t* __restrict__ tp, const int32_t* __restrict__ q8_qs,
@@ -26,17 +26,17 @@ __device__ __forceinline__ void s8tc_accumulate_strided_k(
     int lane, int gid, int gth, uint64_t wpol, float (&acc)[BT][4]) {
     constexpr std::size_t k_tb = s8tc_tile_bytes_ct<Fmt>();
     constexpr bool k_iq3 =
-        (Fmt == weights::DenseFormat::iq3_xxs || Fmt == weights::DenseFormat::iq3_s);
+        (Fmt == weights::QuantFormat::iq3_xxs || Fmt == weights::QuantFormat::iq3_s);
     constexpr bool k_no_prefetch =
-        (BT >= 2 && k_iq3) || (BT == 4 && Fmt == weights::DenseFormat::q3_k);
+        (BT >= 2 && k_iq3) || (BT == 4 && Fmt == weights::QuantFormat::q3_k);
     constexpr bool k_two_stage =
         !k_no_prefetch && !k_iq3 &&
         (((Step == 4) && (BT == 3) &&
-          (Fmt == weights::DenseFormat::q8_0 || Fmt == weights::DenseFormat::q4_0 ||
-           Fmt == weights::DenseFormat::q4_k || Fmt == weights::DenseFormat::iq4_nl ||
-           Fmt == weights::DenseFormat::iq4_xs)) ||
-         ((Step == 4) && (BT == 1) && (Fmt == weights::DenseFormat::q5_k)) ||
-         ((Step == 16) && (BT == 1) && (Fmt == weights::DenseFormat::q8_0)));
+          (Fmt == weights::QuantFormat::q8_0 || Fmt == weights::QuantFormat::q4_0 ||
+           Fmt == weights::QuantFormat::q4_k || Fmt == weights::QuantFormat::iq4_nl ||
+           Fmt == weights::QuantFormat::iq4_xs)) ||
+         ((Step == 4) && (BT == 1) && (Fmt == weights::QuantFormat::q5_k)) ||
+         ((Step == 16) && (BT == 1) && (Fmt == weights::QuantFormat::q8_0)));
     const int blk_end = FullK ? n_blks : blk_end_arg;
     if (first_blk < blk_end) {
         if constexpr (k_no_prefetch) {
@@ -110,7 +110,7 @@ __device__ __forceinline__ void s8tc_accumulate_strided_k(
     }
 }
 
-template <weights::DenseFormat Fmt, int BT, int Warps, bool OutF32, l2::Evict Evict,
+template <weights::QuantFormat Fmt, int BT, int Warps, bool OutF32, l2::Evict Evict,
           bool IsM1 = false>
 __global__ void __launch_bounds__(Warps * 32)
 s8tc_gemv_16r_sk_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
@@ -249,7 +249,7 @@ s8tc_gemv_16r_sk_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __re
     }
 }
 
-template <weights::DenseFormat Fmt, int BT, bool OutF32, bool IsM1, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int BT, bool OutF32, bool IsM1, l2::Evict Evict>
 __global__ void __launch_bounds__(128)
 s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
                                   const int32_t* __restrict__ q8_qs,
@@ -395,7 +395,7 @@ s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
     pdl_trigger();
 }
 
-template <weights::DenseFormat Fmt, int BT, bool OutF32, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int BT, bool OutF32, l2::Evict Evict>
 __global__ void __launch_bounds__(128)
 s8tc_gemv_64r_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
                      const float2* __restrict__ q8_ds, void* __restrict__ out, int rows, int cols,
@@ -458,7 +458,7 @@ s8tc_gemv_64r_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restr
     pdl_trigger();
 }
 
-template <weights::DenseFormat Fmt, int BT, bool OutF32, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int BT, bool OutF32, l2::Evict Evict>
 void launch_s8tc_gemv_bt(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
                          void* out, int sms, bool use_pdl, DenseEpilogue epi,
                          cudaStream_t stream) {
@@ -516,7 +516,7 @@ int compute_s8tc_split_k(int n_tiles, int n_blks, int m, int eff_sms,
     return split_k;
 }
 
-template <weights::DenseFormat Fmt, l2::Evict Evict>
+template <weights::QuantFormat Fmt, l2::Evict Evict>
 void launch_s8tc_gemv_fmt(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
                           void* out_bf16, float* out_f32, int sms, bool use_pdl,
                           float* split_partial, uint32_t* split_done, DenseEpilogue epi,
@@ -618,7 +618,7 @@ void launch_s8tc_gemv_fmt(const weights::Dense& w, int m, const int32_t* q8_qs, 
     SEPPIA_UNREACHABLE();
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 void launch_s8tc_gemv_evict(const weights::Dense& w, int m, const int32_t* q8_qs,
                             const float2* q8_ds, void* out_bf16, float* out_f32, int sms,
                             bool use_pdl, bool use_l2, float* split_partial, uint32_t* split_done,

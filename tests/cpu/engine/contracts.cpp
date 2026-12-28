@@ -1,6 +1,7 @@
-#include "kernels/common/format_predicates.h"
+#include "seppia/weights.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/pruned_unembed.h"
+#include "kernels/moe/moe.h"
 #include "models/common/head_policy.h"
 #include "models/common/spec/window.h"
 #include "test_support.h"
@@ -15,8 +16,8 @@ namespace {
 using namespace seppia;
 
 void test_moe_decode_chunk_limit_ssot() {
-    using F = kernels::ExpertFormat;
-    using L = kernels::ExpertLayout;
+    using F = weights::QuantFormat;
+    using L = weights::ExpertLayout;
     using namespace kernels::moe;
 
     auto make_expert = [](F fmt, L lay) {
@@ -25,16 +26,16 @@ void test_moe_decode_chunk_limit_ssot() {
         e.w2_format = fmt;
         e.w13_layout = lay;
         e.w2_layout = lay;
-        e.gate_up = kernels::GateUpLayout::split;
+        e.gate_up = weights::GateUpLayout::split;
         return e;
     };
     auto make_shape = [](int top_k) {
-        kernels::MoeShape s{};
+        weights::MoeShape s{};
         s.hidden = 2048;
         s.inter = 1024;
         s.experts = 512;
         s.top_k = top_k;
-        s.act = kernels::MoeAct::swiglu;
+        s.act = Activation::swiglu;
         return s;
     };
 

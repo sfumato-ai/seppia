@@ -1,7 +1,7 @@
 #include "models/deepseek/engram_host.h"
 
 #include "core/check.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #include "text/unicode.h"
 
 #include <algorithm>
@@ -231,9 +231,9 @@ EngramParams EngramParams::build(const EngramHashConfig& cfg,
 }
 
 EngramParams EngramParams::from_bundle(const EngramHashConfig& cfg,
-                                       const checkpoint::Bundle& bundle,
+                                       const weights::checkpoint::Bundle& bundle,
                                        std::span<const std::string> vocab_pieces) {
-    const gguf::File* gf = bundle.gguf();
+    const weights::gguf::File* gf = bundle.gguf();
     if (gf == nullptr) {
         return build(cfg, vocab_pieces);
     }
@@ -298,7 +298,7 @@ EngramParams EngramParams::from_bundle(const EngramHashConfig& cfg,
         p.multipliers = compute_engram_multipliers(eff.layer_id, p.compressed_vocab_size);
     }
 
-    const auto mults = model::gguf_u64_array(*gf, pfx + "ple.layer_multipliers");
+    const auto mults = weights::gguf_u64_array(*gf, pfx + "ple.layer_multipliers");
     const std::size_t m_base = static_cast<std::size_t>(ord) * static_cast<std::size_t>(eff.max_ngram_size);
     if (mults.size() >= m_base + static_cast<std::size_t>(eff.max_ngram_size)) {
         for (int i = 0; i < eff.max_ngram_size; ++i) {
@@ -306,8 +306,8 @@ EngramParams EngramParams::from_bundle(const EngramHashConfig& cfg,
         }
     }
 
-    const auto offs = model::gguf_u64_array(*gf, pfx + "ple.head_offsets");
-    const auto vocs = model::gguf_u64_array(*gf, pfx + "ple.head_vocab_sizes");
+    const auto offs = weights::gguf_u64_array(*gf, pfx + "ple.head_offsets");
+    const auto vocs = weights::gguf_u64_array(*gf, pfx + "ple.head_vocab_sizes");
     const std::size_t h_base = static_cast<std::size_t>(ord) * static_cast<std::size_t>(p.total_heads);
     if (!offs.empty() || !vocs.empty()) {
         if (offs.size() < h_base + static_cast<std::size_t>(p.total_heads) ||
@@ -434,7 +434,7 @@ std::size_t engram_storage_row_bytes(weights::Storage storage, int head_dim) {
     }
 }
 
-bool EngramHostTable::load_from_shards(const EngramParams& params, const checkpoint::Bundle& bundle,
+bool EngramHostTable::load_from_shards(const EngramParams& params, const weights::checkpoint::Bundle& bundle,
                                        std::span<const std::string> shard_names,
                                        bool auto_prefault) {
     if (shard_names.empty()) return false;
@@ -444,7 +444,7 @@ bool EngramHostTable::load_from_shards(const EngramParams& params, const checkpo
     uint64_t accum_rows = 0;
     bool first = true;
     for (const std::string& name : shard_names) {
-        const checkpoint::TensorInfo* ti = bundle.find(name);
+        const weights::checkpoint::TensorInfo* ti = bundle.find(name);
         if (ti == nullptr) {
             throw std::runtime_error("deepseek::EngramHostTable: missing shard tensor " + name);
         }

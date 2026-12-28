@@ -23,14 +23,14 @@
 #include <type_traits>
 #include <vector>
 
-namespace seppia::checkpoint {
+namespace seppia::weights::checkpoint {
 class Bundle;
 struct TensorInfo;
-}  // namespace seppia::checkpoint
+}  // namespace seppia::weights::checkpoint
 
-namespace seppia::gguf {
+namespace seppia::weights::gguf {
 class File;
-}  // namespace seppia::gguf
+}  // namespace seppia::weights::gguf
 
 namespace seppia::dflash2 {
 
@@ -341,7 +341,7 @@ inline void validate_shared_weights(const Config& cfg, const draft::SharedWeight
                  "dflash2: mask_token_id exceeds target embedding rows");
     SEPPIA_CHECK(shared.unembed.rows <= cfg.vocab_size,
                  "dflash2: target unembed rows exceed drafter vocab_size");
-    SEPPIA_CHECK(!shared.embed_on_host || shared.embed.format == weights::DenseFormat::bf16,
+    SEPPIA_CHECK(!shared.embed_on_host || shared.embed.format == weights::QuantFormat::bf16,
                  "dflash2: host embedding requires bf16 format");
 }
 
@@ -354,7 +354,7 @@ struct CodebookLayout {
     std::size_t total_bytes = 0;
 };
 
-CodebookLayout plan_codebook_layout(int rows, int cols, weights::DenseFormat fmt);
+CodebookLayout plan_codebook_layout(int rows, int cols, weights::QuantFormat fmt);
 
 constexpr bool should_use_host_codebooks(std::optional<bool> explicit_pref,
                                          std::size_t avail_vram_bytes,
@@ -372,11 +372,11 @@ constexpr bool should_use_host_codebooks(std::optional<bool> explicit_pref,
 }
 
 struct WeightFormatSpec {
-    weights::DenseFormat fc = weights::DenseFormat::bf16;
-    weights::DenseFormat qkv = weights::DenseFormat::bf16;
-    weights::DenseFormat heavy = weights::DenseFormat::bf16;
-    weights::DenseFormat conv_proj = weights::DenseFormat::bf16;
-    weights::DenseFormat selector_proj = weights::DenseFormat::bf16;
+    weights::QuantFormat fc = weights::QuantFormat::bf16;
+    weights::QuantFormat qkv = weights::QuantFormat::bf16;
+    weights::QuantFormat heavy = weights::QuantFormat::bf16;
+    weights::QuantFormat conv_proj = weights::QuantFormat::bf16;
+    weights::QuantFormat selector_proj = weights::QuantFormat::bf16;
     int heavy_group_elems = 128;
 };
 
@@ -407,13 +407,13 @@ struct RuntimeFootprint {
 static_assert(std::is_trivially_copyable_v<RuntimeFootprint>);
 static_assert(!std::is_polymorphic_v<RuntimeFootprint>);
 
-std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat weight_fmt,
+std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::QuantFormat weight_fmt,
                                         int max_ctx_tokens, bool host_codebooks,
                                         int full_ring_cap = 0,
                                         const WeightFormatSpec* format_spec = nullptr);
 
 RuntimeFootprint estimate_dflash2_runtime_footprint(
-    const Config& cfg, weights::DenseFormat weight_fmt,
+    const Config& cfg, weights::QuantFormat weight_fmt,
     ShortlistMode mode = ShortlistMode::compact_q4, int vocab_override = 0, int target_vocab = 0,
     int max_ctx_tokens = 0, int full_ring_cap = k_min_full_ring_tokens);
 
@@ -421,7 +421,7 @@ struct PlacementInput {
     std::filesystem::path drafter_path;
     gpu::Facts facts{};
     weights::Dense unembed{};
-    weights::DenseFormat format = weights::DenseFormat::bf16;
+    weights::QuantFormat format = weights::QuantFormat::bf16;
     int target_vocab = 0;
     int max_ctx_tokens = 0;
     int full_ring_cap = k_min_full_ring_tokens;
@@ -442,15 +442,15 @@ draft::Placement resize_placement(const Config& cfg, draft::Placement choice, in
 using ArchMatcherFn = bool (*)(std::string_view lower_arch) noexcept;
 
 Config parse_config_json(std::string_view json_text);
-Config parse_config_gguf(const gguf::File& file);
+Config parse_config_gguf(const weights::gguf::File& file);
 Config load_config(const std::filesystem::path& checkpoint_path);
 bool is_compatible(const Config& cfg, const ModelConfig& model_cfg,
                    ArchMatcherFn arch_matcher = nullptr) noexcept;
-const checkpoint::TensorInfo* find_tensor(const checkpoint::Bundle& bundle, std::string_view name);
-const checkpoint::TensorInfo& require_tensor(const checkpoint::Bundle& bundle,
+const weights::checkpoint::TensorInfo* find_tensor(const weights::checkpoint::Bundle& bundle, std::string_view name);
+const weights::checkpoint::TensorInfo& require_tensor(const weights::checkpoint::Bundle& bundle,
                                              std::string_view name);
-void check_tensor_shape(const checkpoint::TensorInfo& info, std::initializer_list<int64_t> want);
-void read_tensor_bf16_into(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& t,
+void check_tensor_shape(const weights::checkpoint::TensorInfo& info, std::initializer_list<int64_t> want);
+void read_tensor_bf16_into(const weights::checkpoint::Bundle& bundle, const weights::checkpoint::TensorInfo& t,
                            uint16_t* dst, std::size_t expect_elems);
 bool is_dflash2_checkpoint(const std::filesystem::path& path);
 std::optional<std::filesystem::path> discover_checkpoint(

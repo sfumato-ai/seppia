@@ -1,15 +1,15 @@
 #include "mem/admission.h"
 #include "cuda/probe.h"
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "core/convert.h"
 #include "cuda/buffer.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "cuda/stream.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
 #include "l0_harness.h"
-#include "models/common/host_table.h"
-#include "models/common/host_table_uva.h"
+#include "weights/host_table.h"
+#include "weights/host_table_uva.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/ple.h"
@@ -297,7 +297,7 @@ void test_ple_uva_storage_matrix(Stream stream) {
         std::vector<uint64_t> uniq_rows(cpu_rows.size(), 0u);
         std::vector<uint16_t> inv_rows(cpu_rows.size(), 0u);
         const std::size_t unique_count =
-            models::dedup_row_ids_u64(cpu_rows_u64, uniq_rows, inv_rows);
+            weights::dedup_row_ids_u64(cpu_rows_u64, uniq_rows, inv_rows);
         SEPPIA_TEST_CHECK(unique_count > 0u && unique_count < cpu_rows.size());
         DeviceArray<uint16_t> d_inv(inv_rows);
 
@@ -315,7 +315,7 @@ void test_ple_uva_storage_matrix(Stream stream) {
             single_view.slice_count = 1;
             single_view.total_rows = pp.total_rows;
 
-            const models::UvaSlicePlan plan = models::plan_uva_slices(
+            const weights::UvaSlicePlan plan = weights::plan_uva_slices(
                 static_cast<std::size_t>(pp.total_rows), row_bytes, row_bytes * 64u);
             SEPPIA_TEST_CHECK(plan.valid && plan.slice_count >= 4u);
             std::vector<cuda::PinnedHost> pinned_slices;
@@ -451,13 +451,13 @@ void test_host_table_uva_slices_and_direct_parity(Stream stream) {
     std::memcpy(payload.data(), raw_u8.data(), raw_u8.size());
 
     const std::filesystem::path st_path = tmp.child("ple_l0.safetensors");
-    const std::vector<safetensors::WriteTensor> st = {
+    const std::vector<weights::safetensors::WriteTensor> st = {
         {"model.language_model.layers.0.ple.ple_embedding.ngram_embedding.weight",
          weights::Storage::bf16, {static_cast<int64_t>(pp.total_rows), k_head_dim}, payload},
     };
-    safetensors::write_file(st_path, st);
+    weights::safetensors::write_file(st_path, st);
 
-    const checkpoint::Bundle bundle(st_path);
+    const weights::checkpoint::Bundle bundle(st_path);
     q4::PleHostTable uva_tbl;
     q4::PleHostTable mmap_tbl;
     q4::PleHostTable dir_tbl;
@@ -467,7 +467,7 @@ void test_host_table_uva_slices_and_direct_parity(Stream stream) {
     (void)dir_tbl.enable_direct_io(std::size_t{32} << 10);
 
     std::string uva_err;
-    auto uva_slices = models::HostTableUvaSlices::try_create(
+    auto uva_slices = weights::HostTableUvaSlices::try_create(
         uva_tbl.host_table(), uva_tbl.row_bytes() * 64u, 0, &uva_err);
     SEPPIA_TEST_CHECK(uva_slices.has_value() && uva_slices->active());
     SEPPIA_TEST_CHECK(uva_slices->slice_count() >= 4u);
@@ -483,7 +483,7 @@ void test_host_table_uva_slices_and_direct_parity(Stream stream) {
     for (std::size_t i = 0; i < n_rows; ++i) in_u64[i] = static_cast<uint64_t>(row_ids[i]);
     std::vector<uint64_t> uniq_u64(n_rows, 0u);
     std::vector<uint16_t> inv_u16(n_rows, 0u);
-    const std::size_t unique_count = models::dedup_row_ids_u64(in_u64, uniq_u64, inv_u16);
+    const std::size_t unique_count = weights::dedup_row_ids_u64(in_u64, uniq_u64, inv_u16);
     SEPPIA_TEST_CHECK(unique_count < n_rows);
 
     std::vector<std::byte> mmap_raw(unique_count * uva_tbl.row_bytes());
@@ -662,7 +662,7 @@ void test_ple_ping_pong_events_and_cancel_drain(Stream compute_stream) {
         for (std::size_t i = 0; i < n_rows; ++i) in_u64[i] = static_cast<uint64_t>(row_ids[i]);
         std::vector<uint64_t> uniq_u64(n_rows, 0u);
         auto* inv_ptr = reinterpret_cast<uint16_t*>(inv_host[idx].data());
-        const std::size_t unique_count = models::dedup_row_ids_u64(
+        const std::size_t unique_count = weights::dedup_row_ids_u64(
             in_u64, uniq_u64, std::span<uint16_t>(inv_ptr, n_rows));
         for (std::size_t u = 0; u < unique_count; ++u) {
             std::memcpy(host_ring[idx].data() + u * row_bytes,

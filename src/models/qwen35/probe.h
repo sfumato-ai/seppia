@@ -5,6 +5,6 @@
 namespace seppia::models::qwen35 {
 
 const Family& family() noexcept;
-draft::Kind native_drafter(const checkpoint::Bundle& bundle, const ModelConfig& model);
+draft::Kind native_drafter(const weights::checkpoint::Bundle& bundle, const ModelConfig& model);
 
 }  // namespace seppia::models::qwen35

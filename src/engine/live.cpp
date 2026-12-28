@@ -14,7 +14,7 @@
 #include "core/parse.h"
 #include "core/perf.h"
 #include "cuda/stream.h"
-#include "edit/edit.h"
+#include "weights/edit_upload.h"
 #include "engine/kv_state.h"
 #include "engine/loop.h"
 #include "engine/memory_map.h"
@@ -232,7 +232,7 @@ class LiveEngine final : public Engine {
 
         models::RuntimeConfig cfg =
             make_runtime_config(selection, resolved.options.use_pruned_unembed);
-        edit::Plan edit_plan = edit::upload(selection.edit, nullptr, cfg.model);
+        edit::Plan edit_plan = weights::upload_edit(selection.edit, nullptr, cfg.model);
         runtime_ = models::open_model(cfg, std::move(edit_plan));
 
         const draft::SharedWeights shared_weights = runtime_->shared_drafter_weights();
@@ -970,7 +970,7 @@ class LiveEngine final : public Engine {
         st.vram_total_bytes = vram_info.total_bytes;
         st.ready_s = seconds_since(t_start);
         st.precision_name = gpu::describe(precision);
-        if (resolved_policy.head == weights::DenseFormat::exl3) {
+        if (resolved_policy.head == weights::QuantFormat::exl3) {
             st.precision_name.append(" head=exl3");
         }
         st.dense_summary = weights::summarize(resolved_policy);

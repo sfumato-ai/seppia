@@ -14,7 +14,7 @@
 #include "kernels/moe/moe.h"
 #include "models/common/vision/layout.h"
 #include "models/common/reclaim.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 
 #include <cuda_runtime.h>
 
@@ -26,7 +26,7 @@
 namespace seppia::models::nemochonk {
 namespace {
 
-constexpr std::size_t k_align = model::k_align_bytes;
+constexpr std::size_t k_align = weights::k_align_bytes;
 
 }  // namespace
 
@@ -314,7 +314,7 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         st.l2_persist.configure(
             l2::PersistBudget{
                 .enabled =
-                    cfg_.profile.precision.paths.l2_persist == gpu::L2PersistMode::active_state,
+                    cfg_.profile.precision.paths.l2_persist_state,
                 .l2_bytes = cfg_.facts.l2_bytes,
                 .persisting_l2_max_bytes = cfg_.facts.persisting_l2_max_bytes,
                 .access_policy_max_window_bytes = cfg_.facts.access_policy_max_window_bytes,
@@ -383,16 +383,16 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         st.prev_chunk_last_pos.assign(static_cast<std::size_t>(eff_max_slots), -1);
 
         Bump mb;
-        const std::size_t bt_off = model::bump_offset(
+        const std::size_t bt_off = weights::bump_offset(
             mb, static_cast<std::size_t>(eff_max_slots) *
                     static_cast<std::size_t>(max_pages_per_slot) * sizeof(int32_t));
-        const std::size_t btok_off = model::bump_offset(mb, k_max_step_rows * sizeof(int32_t));
+        const std::size_t btok_off = weights::bump_offset(mb, k_max_step_rows * sizeof(int32_t));
         const std::size_t bsl_off =
-            model::bump_offset(mb, k_max_active_slots * sizeof(kernels::SlotInput));
+            weights::bump_offset(mb, k_max_active_slots * sizeof(kernels::SlotInput));
         const int bl_rows = static_cast<int>(pick_step_row_bucket(
             std::clamp(std::max({eff_max_slots, max_verify_rows, k_max_decode_m}),
                        k_max_decode_m, k_max_step_rows)));
-        const std::size_t blog_off = model::bump_offset(
+        const std::size_t blog_off = weights::bump_offset(
             mb, static_cast<std::size_t>(bl_rows) * static_cast<std::size_t>(model_.vocab_size) *
                     sizeof(float));
         st.slot_meta_arena.resize(mb.offset, stream_.get());
@@ -419,7 +419,7 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
             .inter = arch.moe_inter_size,
             .experts = model_.experts,
             .top_k = model_.top_k,
-            .act = kernels::moe::MoeAct::squared_relu_tanh,
+            .act = Activation::squared_relu_tanh,
             .act_clamp = arch.act_clamp,
         };
         const int moe_prefill_cap = cfg_.profile.prefill_chunk_tokens;
@@ -435,39 +435,39 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         st.router_counter_bytes = std::max<std::size_t>(rws.counter_bytes, 256);
 
         Bump fb;
-        const std::size_t in_off = model::bump_offset(fb, sizeof(StepInDev));
+        const std::size_t in_off = weights::bump_offset(fb, sizeof(StepInDev));
         const std::size_t emb_off =
-            model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) * model_.hidden *
+            weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) * model_.hidden *
                                        sizeof(uint16_t));
         const std::size_t yf_off =
-            model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) * model_.hidden *
+            weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) * model_.hidden *
                                        sizeof(uint16_t));
         const std::size_t prev_h_off =
-            model::bump_offset(fb, static_cast<std::size_t>(eff_max_slots) * model_.hidden *
+            weights::bump_offset(fb, static_cast<std::size_t>(eff_max_slots) * model_.hidden *
                                        sizeof(uint16_t));
         const std::size_t log_off =
-            model::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) * v * sizeof(float));
-        const std::size_t arg_off = model::bump_offset(fb, k_max_step_rows * sizeof(int32_t));
+            weights::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) * v * sizeof(float));
+        const std::size_t arg_off = weights::bump_offset(fb, k_max_step_rows * sizeof(int32_t));
         const std::size_t topk_id_off =
-            model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
+            weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
                                        kernels::head::pruned::k_max_top_k * sizeof(int32_t));
         const std::size_t topk_val_off =
-            model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
+            weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
                                        kernels::head::pruned::k_max_top_k * sizeof(float));
-        const std::size_t acc_off = model::bump_offset(fb, sizeof(kernels::head::AcceptResult));
-        const std::size_t hws_off = model::bump_offset(fb, st.head_scratch_bytes);
-        const std::size_t hcnt_off = model::bump_offset(fb, st.head_counter_bytes);
-        const std::size_t prop_off = model::bump_offset(fb, k_max_wide_verify_m * sizeof(int32_t));
-        const std::size_t bm_off = model::bump_offset(
+        const std::size_t acc_off = weights::bump_offset(fb, sizeof(kernels::head::AcceptResult));
+        const std::size_t hws_off = weights::bump_offset(fb, st.head_scratch_bytes);
+        const std::size_t hcnt_off = weights::bump_offset(fb, st.head_counter_bytes);
+        const std::size_t prop_off = weights::bump_offset(fb, k_max_wide_verify_m * sizeof(int32_t));
+        const std::size_t bm_off = weights::bump_offset(
             fb, static_cast<std::size_t>(k_max_decode_m) * st.bitmask_stride_words * sizeof(uint32_t));
-        const std::size_t mws_off = model::bump_offset(fb, st.moe_scratch_bytes);
-        const std::size_t mcnt_off = model::bump_offset(fb, st.moe_counter_bytes);
-        const std::size_t rws_off = model::bump_offset(fb, st.router_scratch_bytes);
-        const std::size_t rcnt_off = model::bump_offset(fb, st.router_counter_bytes);
-        const std::size_t tspec_off = model::bump_offset(fb, sizeof(kernels::TreeSpec));
-        const std::size_t tcom_off = model::bump_offset(fb, sizeof(kernels::TreeCommit));
+        const std::size_t mws_off = weights::bump_offset(fb, st.moe_scratch_bytes);
+        const std::size_t mcnt_off = weights::bump_offset(fb, st.moe_counter_bytes);
+        const std::size_t rws_off = weights::bump_offset(fb, st.router_scratch_bytes);
+        const std::size_t rcnt_off = weights::bump_offset(fb, st.router_counter_bytes);
+        const std::size_t tspec_off = weights::bump_offset(fb, sizeof(kernels::TreeSpec));
+        const std::size_t tcom_off = weights::bump_offset(fb, sizeof(kernels::TreeCommit));
         const std::size_t temit_off =
-            model::bump_offset(fb, k_nemochonk_max_tree_nodes * sizeof(int32_t));
+            weights::bump_offset(fb, k_nemochonk_max_tree_nodes * sizeof(int32_t));
 
         st.fixed_io_arena.resize(fb.offset, stream_.get());
         CUDA_CHECK(cudaMemsetAsync(st.fixed_io_arena.data(), 0, fb.offset, stream_.get()));

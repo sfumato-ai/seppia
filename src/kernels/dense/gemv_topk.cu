@@ -15,14 +15,14 @@ using namespace detail;
 
 inline constexpr int k_gemv_topk_max_m = 32;
 
-template <weights::DenseFormat Fmt, int NJ, int U, l2::Evict Evict, bool Pred, bool Use256B, int MB>
+template <weights::QuantFormat Fmt, int NJ, int U, l2::Evict Evict, bool Pred, bool Use256B, int MB>
 __device__ __forceinline__ void mma_k_loop_mb(float (&acc)[MB][4], const uint8_t* wa,
                                               const uint8_t* wb, const __nv_bfloat16* x, int K,
                                               int m, int g, std::size_t c0, bool la, bool lb,
                                               uint64_t wpol, uint32_t zero_opaque, bool& waited) {
-    constexpr int k_cpl = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
+    constexpr int k_cpl = (Fmt != weights::QuantFormat::bf16) ? 16 : 8;
     constexpr int k_span = 4 * k_cpl;
-    constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
+    constexpr std::size_t k_elem_bytes = (Fmt != weights::QuantFormat::bf16) ? 1 : 2;
     constexpr std::size_t k_span_bytes = static_cast<std::size_t>(k_span) * k_elem_bytes;
 
 #pragma unroll 1
@@ -57,7 +57,7 @@ __device__ __forceinline__ void mma_k_loop_mb(float (&acc)[MB][4], const uint8_t
             for (int u = 0; u < U; ++u) {
                 const std::size_t xoff = static_cast<std::size_t>(jb + u) * k_span;
                 const uint4 x0 = lx ? load_x_u4(xp + xoff) : make_uint4(0u, 0u, 0u, 0u);
-                const uint4 x1 = (Fmt != weights::DenseFormat::bf16 && lx)
+                const uint4 x1 = (Fmt != weights::QuantFormat::bf16 && lx)
                                      ? load_x_u4(xp + xoff + 8)
                                      : make_uint4(0u, 0u, 0u, 0u);
                 mma_step<Fmt, true>(acc[mb], a_vec[u], b_vec[u], x0, x1);
@@ -66,7 +66,7 @@ __device__ __forceinline__ void mma_k_loop_mb(float (&acc)[MB][4], const uint8_t
     }
 }
 
-template <weights::DenseFormat Fmt, int K, int U, l2::Evict Evict, int MB>
+template <weights::QuantFormat Fmt, int K, int U, l2::Evict Evict, int MB>
 __global__ void __launch_bounds__(128, (MB == 4) ? 2 : 4)
 gemv_topk_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
                  const __nv_bfloat16* __restrict__ x, const int32_t* __restrict__ row_map,
@@ -75,11 +75,11 @@ gemv_topk_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales
     constexpr int k_warps = 4;
     constexpr int k_tile_rows = 16 * k_warps;
     constexpr int k_m_cap = MB * 8;
-    constexpr int k_cpl = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
+    constexpr int k_cpl = (Fmt != weights::QuantFormat::bf16) ? 16 : 8;
     constexpr int k_span = 4 * k_cpl;
     static_assert(K % (k_span * U) == 0);
     constexpr int k_nj = K / k_span;
-    constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
+    constexpr std::size_t k_elem_bytes = (Fmt != weights::QuantFormat::bf16) ? 1 : 2;
     constexpr std::size_t k_row_bytes = static_cast<std::size_t>(K) * k_elem_bytes;
 
     __shared__ float sm_vals[k_m_cap][k_gemv_topk_max_k];
@@ -254,13 +254,13 @@ gemv_topk_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales
     pdl_trigger();
 }
 
-template <weights::DenseFormat Fmt, int K, l2::Evict Evict, int MB>
+template <weights::QuantFormat Fmt, int K, l2::Evict Evict, int MB>
 void launch_gemv_topk_mb(const uint8_t* w, const float* scales, const __nv_bfloat16* x,
                          const int32_t* row_map, int valid_rows, int m, int top_k, int n_blocks,
                          bool use_pdl, Stream stream, float* stage_vals, int32_t* stage_ids) {
-    constexpr int k_span = (Fmt == weights::DenseFormat::bf16) ? 32 : 64;
+    constexpr int k_span = (Fmt == weights::QuantFormat::bf16) ? 32 : 64;
     constexpr int k_u_pref =
-        (MB == 1) ? ((Fmt == weights::DenseFormat::bf16) ? k_mma_u_bf16 : k_mma_u_q_proj) : 2;
+        (MB == 1) ? ((Fmt == weights::QuantFormat::bf16) ? k_mma_u_bf16 : k_mma_u_q_proj) : 2;
     constexpr int k_u = (K % (k_span * k_u_pref) == 0) ? k_u_pref
                         : (K % (k_span * 2) == 0)      ? 2
                                                        : 1;
@@ -269,7 +269,7 @@ void launch_gemv_topk_mb(const uint8_t* w, const float* scales, const __nv_bfloa
                  scales, x, row_map, valid_rows, m, top_k, 0u, stage_vals, stage_ids);
 }
 
-template <weights::DenseFormat Fmt, int K, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int K, l2::Evict Evict>
 void launch_gemv_topk(const uint8_t* w, const float* scales, const __nv_bfloat16* x,
                       const int32_t* row_map, int valid_rows, int m, int top_k, int n_blocks,
                       bool use_pdl, Stream stream, float* stage_vals, int32_t* stage_ids) {
@@ -292,18 +292,18 @@ void dispatch_gemv_topk_fmt(const weights::Dense& w, const __nv_bfloat16* x, int
     const auto* wp = static_cast<const uint8_t*>(w.data);
     const auto* sc = static_cast<const float*>(w.scales);
     switch (w.format) {
-        case weights::DenseFormat::bf16:
-            launch_gemv_topk<weights::DenseFormat::bf16, K, Evict>(
+        case weights::QuantFormat::bf16:
+            launch_gemv_topk<weights::QuantFormat::bf16, K, Evict>(
                 wp, sc, x, w.row_map, valid_rows, m, top_k, n_blocks, use_pdl, stream, stage_vals,
                 stage_ids);
             break;
-        case weights::DenseFormat::fp8:
-            launch_gemv_topk<weights::DenseFormat::fp8, K, Evict>(
+        case weights::QuantFormat::fp8:
+            launch_gemv_topk<weights::QuantFormat::fp8, K, Evict>(
                 wp, sc, x, w.row_map, valid_rows, m, top_k, n_blocks, use_pdl, stream, stage_vals,
                 stage_ids);
             break;
-        case weights::DenseFormat::int8:
-            launch_gemv_topk<weights::DenseFormat::int8, K, Evict>(
+        case weights::QuantFormat::int8:
+            launch_gemv_topk<weights::QuantFormat::int8, K, Evict>(
                 wp, sc, x, w.row_map, valid_rows, m, top_k, n_blocks, use_pdl, stream, stage_vals,
                 stage_ids);
             break;
@@ -318,7 +318,7 @@ bool supports_gemv_topk(const weights::Dense& w, int m, int top_k) noexcept {
     if (m <= 0 || m > k_gemv_topk_max_m) return false;
     if (top_k <= 0 || top_k > k_gemv_topk_max_k) return false;
     return is_native_format(w.format) &&
-           (w.cols == k_head_hidden || w.cols == 2048 || w.cols == 3072);
+           (w.cols == 2304 || w.cols == 2048 || w.cols == 3072);
 }
 
 void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int valid_rows, int top_k,
@@ -331,8 +331,8 @@ void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int va
                  "dense::gemv_topk: invalid valid_rows");
     validate_weight(w, k, true);
     const int n_blocks = gemv_topk_blocks(valid_rows);
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_pdl = (paths.pdl) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     const auto* xp = static_cast<const __nv_bfloat16*>(x_bf16);
     if (k == 2048) {
         if (use_l2) {
@@ -351,10 +351,10 @@ void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int va
                                                           use_pdl, stream, stage_vals, stage_ids);
         }
     } else if (use_l2) {
-        dispatch_gemv_topk_fmt<k_head_hidden, l2::Evict::first>(
+        dispatch_gemv_topk_fmt<2304, l2::Evict::first>(
             w, xp, valid_rows, m, top_k, n_blocks, use_pdl, stream, stage_vals, stage_ids);
     } else {
-        dispatch_gemv_topk_fmt<k_head_hidden, l2::Evict::none>(
+        dispatch_gemv_topk_fmt<2304, l2::Evict::none>(
             w, xp, valid_rows, m, top_k, n_blocks, use_pdl, stream, stage_vals, stage_ids);
     }
 }

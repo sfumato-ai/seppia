@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/bump.h"
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "image/image.h"
 #include "seppia/engine.h"
 #include "seppia/gpu_facts.h"
@@ -143,7 +143,7 @@ constexpr StagePlan plan_stage(std::size_t prologue_bytes, std::size_t layer_str
 struct Layout {
     std::size_t resident_bytes = 0;
     std::size_t stage_bytes = 0;
-    gpu::VisionFormat format = gpu::VisionFormat::auto_pick;
+    std::optional<weights::QuantFormat> format;
 
     constexpr bool operator==(const Layout&) const noexcept = default;
 };
@@ -167,7 +167,7 @@ constexpr TowerDims tower_dims(int hidden, int intermediate, int patch, int merg
 }
 
 struct TowerLayout {
-    gpu::VisionFormat format = gpu::VisionFormat::bf16;
+    weights::QuantFormat format = weights::QuantFormat::bf16;
     std::size_t prologue_off = 0;
     std::size_t prologue_bytes = 0;
     std::size_t layers_off = 0;
@@ -201,24 +201,24 @@ inline std::size_t alloc_off(Bump& b, std::size_t bytes) {
     return off;
 }
 
-inline std::size_t matrix_bytes(std::size_t rows, std::size_t cols, gpu::VisionFormat fmt) {
-    if (fmt == gpu::VisionFormat::bf16) return product(product(rows, cols), 2);
-    if (fmt == gpu::VisionFormat::int4 || fmt == gpu::VisionFormat::nvfp4) {
+inline std::size_t matrix_bytes(std::size_t rows, std::size_t cols, weights::QuantFormat fmt) {
+    if (fmt == weights::QuantFormat::bf16) return product(product(rows, cols), 2);
+    if (fmt == weights::QuantFormat::int4 || fmt == weights::QuantFormat::nvfp4) {
         if (cols % 2) throw std::invalid_argument("vision: odd 4-bit matrix width");
         return product(rows, cols / 2);
     }
     return product(rows, cols);
 }
 
-inline const checkpoint::TensorInfo* find_first(
-    const checkpoint::Bundle& b, std::initializer_list<std::string_view> names) noexcept {
+inline const weights::checkpoint::TensorInfo* find_first(
+    const weights::checkpoint::Bundle& b, std::initializer_list<std::string_view> names) noexcept {
     for (std::string_view n : names) {
         if (const auto* t = b.find(n)) return t;
     }
     return nullptr;
 }
 
-inline bool has_projection(const checkpoint::Bundle& bundle,
+inline bool has_projection(const weights::checkpoint::Bundle& bundle,
                            std::initializer_list<std::string_view> names, int rows, int cols) {
     const auto* tensor = find_first(bundle, names);
     if (!tensor || tensor->shape.size() != 2u) return false;

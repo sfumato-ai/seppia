@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "core/checked.h"
 #include "core/convert.h"
 #include "core/math.h"
@@ -15,7 +15,7 @@
 #include <string_view>
 #include <vector>
 
-namespace seppia::model {
+namespace seppia::weights {
 
 inline constexpr int k_nvfp4_ggml_block_elems = 64;
 inline constexpr int k_nvfp4_subblock_elems = 16;
@@ -138,7 +138,7 @@ void pack_modelopt_nvfp4_gate_up_batch(const uint8_t* gate_codes, const uint8_t*
                                        std::span<float> out_factors);
 void resolve_nvfp4_factors(std::span<const float> gguf_scale, int experts, std::span<float> out_factors);
 
-void dequant_row_f32(weights::Storage type, const void* src, int cols, float* out, float global_scale = 1.0f);
+void dequant_row_f32(Storage type, const void* src, int cols, float* out, float global_scale = 1.0f);
 void dequant_nvfp4_native_row_f32(const uint8_t* codes, const uint8_t* scales, int cols, float* out,
                                   float global_scale = 1.0f);
 std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle,
@@ -150,4 +150,4 @@ std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle,
 std::vector<float> read_norm_f32(const checkpoint::Bundle& bundle, std::string_view name,
                                  std::size_t count, bool add_one);
 
-}  // namespace seppia::model
+}  // namespace seppia::weights

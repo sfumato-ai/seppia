@@ -160,7 +160,7 @@ __device__ __forceinline__ void finish_down_split(
 }
 
 
-template <int kH, int kI, int kExperts, ExpertFormat k_fmt, bool Tree = false>
+template <int kH, int kI, int kExperts, QuantFormat k_fmt, bool Tree = false>
 #if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
 __global__ void __launch_bounds__((kI / 128) * k_down_par * 32, 1)
 #else
@@ -220,7 +220,7 @@ moe_down_fused_generic_kernel(const uint16_t* __restrict__ act, const int32_t* _
                 const uint32_t am[4] = {a0[2 * i], a1[2 * i], a0[2 * i + 1], a1[2 * i + 1]};
                 mma_m16n8k16_bf16(d, am, xv[2 * i], xv[2 * i + 1]);
             }
-            if constexpr (k_fmt != ExpertFormat::nvfp4) {
+            if constexpr (k_fmt != QuantFormat::nvfp4) {
                 if (wfactor != nullptr) {
                     const float wf = ld_ro_weight_f32(wfactor + e);
 #pragma unroll
@@ -237,7 +237,7 @@ moe_down_fused_generic_kernel(const uint16_t* __restrict__ act, const int32_t* _
                                           tree_mask);
 }
 
-template <int kH, int kI, int kExperts, ExpertFormat k_fmt, bool k_loop,
+template <int kH, int kI, int kExperts, QuantFormat k_fmt, bool k_loop,
           bool Tree = false>
 __global__ void __launch_bounds__((kI / 128) * 32, 1)
 moe_down_split_generic_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
@@ -283,7 +283,7 @@ moe_down_split_generic_kernel(const uint16_t* __restrict__ act, const int32_t* _
             const uint32_t am[4] = {a0[2 * i], a1[2 * i], a0[2 * i + 1], a1[2 * i + 1]};
             mma_m16n8k16_bf16(d, am, xv[2 * i], xv[2 * i + 1]);
         }
-        if constexpr (k_fmt != ExpertFormat::nvfp4) {
+        if constexpr (k_fmt != QuantFormat::nvfp4) {
             if (wfactor != nullptr) {
                 const float wf = ld_ro_weight_f32(wfactor + e);
 #pragma unroll
@@ -298,7 +298,7 @@ moe_down_split_generic_kernel(const uint16_t* __restrict__ act, const int32_t* _
                                           tree_mask);
 }
 
-template <int kH, int kI, int kExperts, ExpertFormat k_fmt, bool Tree>
+template <int kH, int kI, int kExperts, QuantFormat k_fmt, bool Tree>
 void launch_down_generic(const uint16_t* act, int m, const int32_t* idx, const float* wts,
                          const Expert& expert, const float* conv_w, float* conv_state,
                          float* out, float* conv_hist, const uint64_t* tree_mask, const Workspace& ws,
@@ -327,7 +327,7 @@ void validate_down_args(const uint16_t* act_bf16, int m, const int32_t* idx, con
                         const float* out_f32, const float* conv_hist_f32, const Shape& shape) {
     SEPPIA_CHECK(shape.hidden > 0 && shape.inter > 0 && shape.experts > 0 && shape.top_k > 0,
                  "moe::down: invalid MoE shape");
-    const ExpertFormat fmt = expert.w2_format;
+    const QuantFormat fmt = expert.w2_format;
     Expert down_ex = expert;
     down_ex.w13_format = fmt;
     down_ex.w13_layout = (expert.w2_layout == ExpertLayout::s8tc_16x256)
@@ -344,17 +344,17 @@ void validate_down_args(const uint16_t* act_bf16, int m, const int32_t* idx, con
     SEPPIA_CHECK(conv_w != nullptr || conv_hist_f32 == nullptr,
                  "moe::down: conv_hist_f32 requires conv_w");
 
-    SEPPIA_CHECK(fmt != ExpertFormat::exl3, "moe::down: exl3 requires exl3_up_down_slots");
-    if (fmt == ExpertFormat::nvfp4) {
+    SEPPIA_CHECK(fmt != QuantFormat::exl3, "moe::down: exl3 requires exl3_up_down_slots");
+    if (fmt == QuantFormat::nvfp4) {
         SEPPIA_CHECK(expert.w2_scale != nullptr && expert.w2_factor != nullptr,
                      "moe::down: nvfp4 requires w2_scale and w2_factor");
-    } else if (fmt == ExpertFormat::mxfp8) {
+    } else if (fmt == QuantFormat::mxfp8) {
         SEPPIA_CHECK(expert.w2_scale != nullptr, "moe::down: mxfp8 requires w2_scale");
-    } else if (fmt == ExpertFormat::mxfp8_block32) {
+    } else if (fmt == QuantFormat::mxfp8_block32) {
         SEPPIA_CHECK(expert.w2_scale != nullptr, "moe::down: mxfp8_block32 requires w2_scale");
         SEPPIA_CHECK((shape.hidden % 32) == 0 && (shape.inter % 32) == 0,
                      "moe::down: mxfp8_block32 requires hidden and inter divisible by 32");
-    } else if (fmt == ExpertFormat::fp8_block) {
+    } else if (fmt == QuantFormat::fp8_block) {
         SEPPIA_CHECK(expert.w2_scale != nullptr, "moe::down: fp8_block requires w2_scale");
         SEPPIA_CHECK((shape.hidden % 128) == 0 && (shape.inter % 128) == 0,
                      "moe::down: fp8_block requires hidden and inter divisible by 128");
@@ -372,17 +372,17 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                const Expert& expert, const float* conv_w, float* conv_state,
                float* out_f32, float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
                const LaunchConfig& policy, cudaStream_t stream) {
-    const ExpertFormat fmt = expert.w2_format;
+    const QuantFormat fmt = expert.w2_format;
 
     bool use_split = false;
-    if (fmt == ExpertFormat::mxfp8) {
-        use_split = policy.split_down_mxfp8;
-    } else if (fmt == ExpertFormat::fp8_block || fmt == ExpertFormat::mxfp8_block32) {
+    if (fmt == QuantFormat::mxfp8) {
+        use_split = policy.split_down;
+    } else if (fmt == QuantFormat::fp8_block || fmt == QuantFormat::mxfp8_block32) {
         use_split = false;
     } else if (kH == 2048 && kI == 512 && kExperts == 256 && is_kquant_fast_format(fmt)) {
         use_split = false;
     } else {
-        use_split = policy.split_down_nvfp4 && ws.scratch != nullptr &&
+        use_split = policy.split_down && ws.scratch != nullptr &&
                     ws.counters != nullptr;
     }
     if (use_split) {
@@ -426,8 +426,8 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
         }
     }
     dispatch_expert_format(fmt, [&](auto fmt_tag) {
-        constexpr ExpertFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
-        if constexpr (is_fast_expert_format(k_f) || k_f == ExpertFormat::nvfp4) {
+        constexpr QuantFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
+        if constexpr (is_fast_expert_format(k_f) || k_f == QuantFormat::nvfp4) {
             SEPPIA_UNREACHABLE();
         } else if constexpr (kI % expert_block_qk(k_f) == 0) {
             dispatch_bool(use_tree, [&](auto tree_c) {
@@ -467,7 +467,7 @@ __device__ __forceinline__ void decode_mxfp4_col_g32_row_chunk32(
     }
 }
 
-template <ExpertFormat k_fmt, bool Tree, bool k_s8tc = false, bool k_col_g32 = false>
+template <QuantFormat k_fmt, bool Tree, bool k_s8tc = false, bool k_col_g32 = false>
 __global__ void __launch_bounds__(256, 1)
 moe_down_runtime_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                         const float* __restrict__ wts, const uint8_t* __restrict__ w,
@@ -511,7 +511,7 @@ moe_down_runtime_kernel(const uint16_t* __restrict__ act, const int32_t* __restr
                     partial += dot_bf16x2_16(wv, xv);
                 }
                 float dot = warp_reduce_sum(partial);
-                if constexpr (k_fmt != ExpertFormat::nvfp4 && !k_col_g32) {
+                if constexpr (k_fmt != QuantFormat::nvfp4 && !k_col_g32) {
                     if (lane == 0) dot *= expert_factor(wfactor, e);
                 }
                 if (lane == 0) acc = __fadd_rn(acc, __fmul_rn(wk, round_bf16(dot)));
@@ -525,7 +525,7 @@ moe_down_runtime_kernel(const uint16_t* __restrict__ act, const int32_t* __restr
                                     hidden);
 }
 
-template <ExpertFormat k_f>
+template <QuantFormat k_f>
 void launch_down_runtime_s8tc(dim3 grid, const uint16_t* act_bf16, int m, const int32_t* idx,
                               const float* wts, const uint8_t* w, const float* wfactor,
                               const float* conv_w, float* conv_state, float* out_f32,
@@ -545,7 +545,7 @@ void down_runtime(const uint16_t* act_bf16, int m, const int32_t* idx, const flo
                   float* conv_hist_f32, const uint64_t* tree_mask, const LaunchConfig& policy,
                   const Shape& shape, cudaStream_t stream) {
     SEPPIA_CHECK(conv_w == nullptr || m <= k_max_m, "moe::down: conv_w requires m <= 8");
-    const ExpertFormat fmt = expert.w2_format;
+    const QuantFormat fmt = expert.w2_format;
     const auto* w = static_cast<const uint8_t*>(expert.w2);
     const dim3 grid(static_cast<unsigned>(math::ceil_div(shape.hidden, 8)));
     for (int m0 = 0; m0 < m; m0 += k_max_m) {
@@ -566,12 +566,12 @@ void down_runtime(const uint16_t* act_bf16, int m, const int32_t* idx, const flo
             continue;
         }
         if (expert.w2_layout == ExpertLayout::mxfp4_col_g32) {
-            SEPPIA_CHECK(fmt == ExpertFormat::mxfp4 && expert.w2_factor == nullptr &&
+            SEPPIA_CHECK(fmt == QuantFormat::mxfp4 && expert.w2_factor == nullptr &&
                              (shape.hidden % 2) == 0,
                          "moe::down: invalid mxfp4_col_g32 expert");
             dispatch_bool(use_tree, [&](auto tree_c) {
                 CUDA_CHECK(pdl_launch(
-                    moe_down_runtime_kernel<ExpertFormat::mxfp4,
+                    moe_down_runtime_kernel<QuantFormat::mxfp4,
                                             std::decay_t<decltype(tree_c)>::value, false, true>,
                     grid, dim3(256), 0, stream, policy.pdl, act_c, idx_c, wts_c, w, nullptr,
                     nullptr, mc, shape.hidden, shape.inter, shape.top_k, conv_w, conv_state, out_c,
@@ -661,7 +661,7 @@ DownPath pick_down_path(const Expert& expert, int m, const Shape& shape, const f
                    ? DownPath::mxfp4_decode
                    : DownPath::runtime;
     }
-    if (expert.w2_format == ExpertFormat::nvfp4 &&
+    if (expert.w2_format == QuantFormat::nvfp4 &&
         static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) <=
             static_cast<std::size_t>(k_nvfp4_max_slots) &&
         (shape.hidden % 32) == 0 && (shape.inter % 32) == 0) {
@@ -678,9 +678,9 @@ DownPath pick_down_path(const Expert& expert, int m, const Shape& shape, const f
     if (detail::supports_iq_dp4a_down_decode(expert, m, shape, conv_w, ws)) {
         return DownPath::iq_dp4a;
     }
-    if (expert.w2_format != ExpertFormat::nvfp4 &&
+    if (expert.w2_format != QuantFormat::nvfp4 &&
         !(detail::is_fast_expert_format(expert.w2_format) && expert.w2_factor != nullptr) &&
-        shape.tile_spec() != MoeTileSpec::generic && m <= k_max_m) {
+        has_specialized_fast_tile(shape) && m <= k_max_m) {
         return DownPath::fast_tile;
     }
     return DownPath::runtime;

@@ -960,7 +960,7 @@ void prewarm_topk_m() noexcept {
 
 bool supports_q6k_lm_head_topk(const weights::Dense& w, int m, int top_k) noexcept {
     return m >= 1 && m <= k_q6k_topk_max_m && top_k >= 1 && top_k <= k_topk_max_k &&
-           w.format == weights::DenseFormat::q6_k &&
+           w.format == weights::QuantFormat::q6_k &&
            (w.layout == weights::DenseLayout::row_major ||
             w.layout == weights::DenseLayout::s8tc_16x32) &&
            w.rows > 0 && w.cols > 0 && (w.cols % 256) == 0 &&

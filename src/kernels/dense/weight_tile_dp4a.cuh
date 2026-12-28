@@ -20,8 +20,8 @@
 
 namespace seppia::kernels::dense {
 
-constexpr bool supports_dp4a_format(weights::DenseFormat fmt) noexcept {
-    using F = weights::DenseFormat;
+constexpr bool supports_dp4a_format(weights::QuantFormat fmt) noexcept {
+    using F = weights::QuantFormat;
     return fmt == F::q8_0 || fmt == F::q2_k || fmt == F::q3_k || fmt == F::q4_k ||
            fmt == F::q5_k || fmt == F::q6_k || fmt == F::iq4_xs || fmt == F::q4_1 ||
            fmt == F::q5_1 || fmt == F::q2_0 || fmt == F::iq1_s || fmt == F::iq1_m ||
@@ -29,8 +29,8 @@ constexpr bool supports_dp4a_format(weights::DenseFormat fmt) noexcept {
            fmt == F::iq3_s;
 }
 
-template <weights::DenseFormat Fmt>
-inline constexpr bool k_dp4a_needs_sum = weights::dense_spec(Fmt).needs_q8_sum;
+template <weights::QuantFormat Fmt>
+inline constexpr bool k_dp4a_needs_sum = weights::format_spec(Fmt).needs_q8_sum;
 
 namespace detail {
 
@@ -166,13 +166,13 @@ __device__ __forceinline__ void dot256_q8_0(const weights::Dense& w, int phys_ro
     }
 }
 
-template <weights::DenseFormat Fmt, int M, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int M, l2::Evict Evict>
 __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_row, int chunk_idx,
                                             int nchunks, const int32_t* __restrict__ q8_qs,
                                             const float2* __restrict__ q8_ds, int nblocks,
                                             uint64_t wpol, int lane, float (&acc)[M]) {
     const int blk_base = chunk_idx << 3;
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
     const std::size_t global_blk = static_cast<std::size_t>(phys_row) * nchunks + chunk_idx;
 
     if constexpr (Fmt == F::q8_0) {
@@ -797,8 +797,8 @@ __device__ __forceinline__ void mma_q6k_smem_block_tiled(
 }
 
 template <class Fn>
-void dispatch_dp4a_format(weights::DenseFormat fmt, const char* err, Fn&& fn) {
-    using F = weights::DenseFormat;
+void dispatch_dp4a_format(weights::QuantFormat fmt, const char* err, Fn&& fn) {
+    using F = weights::QuantFormat;
     switch (fmt) {
         case F::q8_0:   fn(std::integral_constant<F, F::q8_0>{}); break;
         case F::q2_k:   fn(std::integral_constant<F, F::q2_k>{}); break;

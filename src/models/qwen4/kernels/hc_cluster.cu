@@ -1547,7 +1547,7 @@ bool supports_hc_norm_down_fp8(int tokens, int hidden, int hc_lowrank, const wei
                                const weights::Dense* inject) noexcept {
     if (tokens <= 0 || tokens > k_hc_norm_down_max_tokens) return false;
     if (hidden != k_fuse_hidden || hc_lowrank != k_fuse_down_rows) return false;
-    if (down.format != weights::DenseFormat::fp8 || down.layout != weights::DenseLayout::row_major ||
+    if (down.format != weights::QuantFormat::fp8 || down.layout != weights::DenseLayout::row_major ||
         down.data == nullptr || down.scales == nullptr || down.row_map != nullptr ||
         down.cols != k_fuse_width) {
         return false;
@@ -1559,8 +1559,8 @@ bool supports_hc_norm_down_fp8(int tokens, int hidden, int hc_lowrank, const wei
             inject->row_map != nullptr || !fp8::is_aligned_16(inject->data)) {
             return false;
         }
-        if (inject->format == weights::DenseFormat::bf16) return true;
-        return inject->format == weights::DenseFormat::fp8 && inject->scales != nullptr;
+        if (inject->format == weights::QuantFormat::bf16) return true;
+        return inject->format == weights::QuantFormat::fp8 && inject->scales != nullptr;
     }
     return down.rows == hc_lowrank || down.rows == (hc_lowrank + k_fuse_streams);
 }
@@ -1570,12 +1570,13 @@ void hc_norm_down_fp8(const __nv_bfloat16* hc_state, int tokens, int hidden, int
                       const weights::Dense* inject, float eps, __nv_bfloat16* xn_out,
                       __nv_bfloat16* lo_out, float* inject_out,
                       const kernels::dense::Fp8A16Workspace& ws, const gpu::Facts& facts,
-                      const gpu::Paths& paths, cudaStream_t stream) {
+                      const gpu::Paths& paths, cudaStream_t stream,
+                      weights::Q8WorkspaceView q8_ws) {
     SEPPIA_CHECK(hc_state != nullptr && hc_norm != nullptr && xn_out != nullptr && lo_out != nullptr &&
                      tokens > 0 && hidden > 0 && hc_lowrank > 0,
                  "qwen4::hc_norm_down_fp8: invalid arguments");
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_pdl = (paths.pdl) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     const bool ptrs_aligned =
         fp8::is_aligned_16(hc_state) && fp8::is_aligned_16(hc_norm) && fp8::is_aligned_16(xn_out);
     if (ptrs_aligned && supports_hc_norm_down_fp8(tokens, hidden, hc_lowrank, down, inject)) {
@@ -1587,7 +1588,7 @@ void hc_norm_down_fp8(const __nv_bfloat16* hc_state, int tokens, int hidden, int
                                                    nullptr, facts.sms, facts.has_clusters, use_pdl,
                                                    use_l2, stream);
         } else if (inject != nullptr && inject->data != nullptr) {
-            if (inject->format == weights::DenseFormat::bf16) {
+            if (inject->format == weights::QuantFormat::bf16) {
                 dispatch_fused_evict<InjectMode::separate_bf16>(
                     hc_state, tokens, hc_norm, inject->data, nullptr, down_codes, down_scales, eps,
                     xn_out, lo_out, inject_out, facts.sms, facts.has_clusters, use_pdl, use_l2,
@@ -1623,7 +1624,7 @@ void hc_norm_down_fp8(const __nv_bfloat16* hc_state, int tokens, int hidden, int
     if (!merged && inject_out != nullptr && inject != nullptr && inject->data != nullptr) {
         SEPPIA_CHECK(inject->rows == k_hc_count && inject->cols == hc_dim,
                      "qwen4::hc_norm_down_fp8: invalid separate inject shape");
-        if (inject->format == weights::DenseFormat::fp8) {
+        if (inject->format == weights::QuantFormat::fp8) {
             kernels::dense::fp8_a16_f32(xn_out, tokens, *inject, inject_out, k_hc_count, false,
                                         0.0f, ws, facts, paths, stream);
         } else {
@@ -1631,7 +1632,7 @@ void hc_norm_down_fp8(const __nv_bfloat16* hc_state, int tokens, int hidden, int
                 const int cur = std::min(kernels::dense::k_max_decode_m, tokens - off);
                 kernels::dense::gemv(xn_out + static_cast<std::size_t>(off) * hc_dim, cur, hc_dim,
                                      *inject, inject_out + static_cast<std::size_t>(off) * k_hc_count,
-                                     facts, paths, stream);
+                                     facts, paths, stream, q8_ws);
             }
         }
         const int total = tokens * k_hc_count;
@@ -1648,7 +1649,7 @@ void hc_mix_fp8(const __nv_bfloat16* lo_bf16, const __nv_bfloat16* xn_bf16, int 
                 const gpu::Paths& paths, cudaStream_t stream, uint16_t* taps, int num_taps,
                 int tap_slot) {
     SEPPIA_CHECK(lo_bf16 != nullptr && xn_bf16 != nullptr && mixed_out != nullptr && tokens > 0 &&
-                     w_up.format == weights::DenseFormat::fp8 &&
+                     w_up.format == weights::QuantFormat::fp8 &&
                      w_up.layout == weights::DenseLayout::row_major && w_up.scales != nullptr &&
                      w_up.row_map == nullptr && (w_up.rows % k_hc_count) == 0,
                  "qwen4::hc_mix_fp8: invalid arguments");
@@ -1684,7 +1685,7 @@ void hc_write_fp8(const __nv_bfloat16* x_bf16, int tokens, const weights::Dense&
                   const HcWriteSpec& spec, const kernels::dense::Fp8A16Workspace& ws,
                   const gpu::Facts& facts, const gpu::Paths& paths, cudaStream_t stream) {
     SEPPIA_CHECK(x_bf16 != nullptr && spec.hc_state != nullptr && spec.inject_w != nullptr &&
-                     tokens > 0 && w_proj.format == weights::DenseFormat::fp8 &&
+                     tokens > 0 && w_proj.format == weights::QuantFormat::fp8 &&
                      w_proj.layout == weights::DenseLayout::row_major && w_proj.scales != nullptr &&
                      ((spec.shared_out == nullptr) == (spec.shared_gate_logit == nullptr)),
                  "qwen4::hc_write_fp8: invalid arguments");
@@ -1732,8 +1733,8 @@ bool supports_hc_read_inject(const weights::Dense& w, int hc_count, int hidden) 
         w.group_elems != 0 || !fp8::is_aligned_16(w.data)) {
         return false;
     }
-    if (w.format == weights::DenseFormat::bf16) return true;
-    return (w.format == weights::DenseFormat::fp8 || w.format == weights::DenseFormat::int8) &&
+    if (w.format == weights::QuantFormat::bf16) return true;
+    return (w.format == weights::QuantFormat::fp8 || w.format == weights::QuantFormat::int8) &&
            w.scales != nullptr;
 }
 
@@ -1779,9 +1780,9 @@ void hc_read_prefill(const HcReadPrefillArgs& args, cudaStream_t stream) {
         if (args.next_inject_out != nullptr && args.next_inject.data != nullptr) {
             SEPPIA_CHECK(supports_hc_read_inject(args.next_inject, args.hc_count, args.hidden),
                          "qwen4::hc_read_prefill: unsupported next_inject weight");
-            if (args.next_inject.format == weights::DenseFormat::bf16) {
+            if (args.next_inject.format == weights::QuantFormat::bf16) {
                 inj_kind = HcReadInj::bf16;
-            } else if (args.next_inject.format == weights::DenseFormat::fp8) {
+            } else if (args.next_inject.format == weights::QuantFormat::fp8) {
                 inj_kind = HcReadInj::fp8;
             } else {
                 inj_kind = HcReadInj::int8_sm;
@@ -1842,13 +1843,13 @@ bool supports_hc_up_pre_mix_prefill(const weights::Dense& w_up, int hidden, int 
         !fp8::is_aligned_16(w_up.data)) {
         return false;
     }
-    if (w_up.format == weights::DenseFormat::fp8) {
+    if (w_up.format == weights::QuantFormat::fp8) {
         return facts.has_fp8 && w_up.scales != nullptr && fp8::is_aligned_16(w_up.scales);
     }
-    if (w_up.format == weights::DenseFormat::int8) {
+    if (w_up.format == weights::QuantFormat::int8) {
         return w_up.scales != nullptr && fp8::is_aligned_16(w_up.scales);
     }
-    return w_up.format == weights::DenseFormat::bf16;
+    return w_up.format == weights::QuantFormat::bf16;
 }
 
 void hc_up_pre_mix_prefill(const void* lo_q, const float* lo_s, const weights::Dense& w_up,
@@ -1870,7 +1871,7 @@ void hc_up_pre_mix_prefill(const void* lo_q, const float* lo_s, const weights::D
     const dim3 grid(static_cast<unsigned>(k_fuse_hidden / k_um_bd),
                     static_cast<unsigned>((tokens + k_um_bm - 1) / k_um_bm));
 
-    if (w_up.format == weights::DenseFormat::fp8) {
+    if (w_up.format == weights::QuantFormat::fp8) {
         SEPPIA_CHECK(lo_s != nullptr && w_up.scales != nullptr && fp8::is_aligned_16(w_up.scales),
                      "qwen4::hc_up_pre_mix_prefill: fp8 requires scales");
         seppia::kernels::set_dynamic_smem_once(hc_up_pre_mix_q_kernel<HcUpMode::fp8>,
@@ -1879,7 +1880,7 @@ void hc_up_pre_mix_prefill(const void* lo_q, const float* lo_s, const weights::D
             static_cast<const uint8_t*>(lo_q), lo_s, static_cast<const uint8_t*>(w_up.data),
             static_cast<const float*>(w_up.scales), hc_state, rs, norm_w, mixed_out, tokens,
             tap_ptr, num_taps, tap_slot);
-    } else if (w_up.format == weights::DenseFormat::int8) {
+    } else if (w_up.format == weights::QuantFormat::int8) {
         SEPPIA_CHECK(lo_s != nullptr && w_up.scales != nullptr && fp8::is_aligned_16(w_up.scales),
                      "qwen4::hc_up_pre_mix_prefill: int8 requires scales");
         seppia::kernels::set_dynamic_smem_once(hc_up_pre_mix_q_kernel<HcUpMode::int8_sm>,
@@ -1889,7 +1890,7 @@ void hc_up_pre_mix_prefill(const void* lo_q, const float* lo_s, const weights::D
             static_cast<const float*>(w_up.scales), hc_state, rs, norm_w, mixed_out, tokens,
             tap_ptr, num_taps, tap_slot);
     } else {
-        SEPPIA_CHECK(w_up.format == weights::DenseFormat::bf16,
+        SEPPIA_CHECK(w_up.format == weights::QuantFormat::bf16,
                      "qwen4::hc_up_pre_mix_prefill: unsupported weight format");
         seppia::kernels::set_dynamic_smem_once(hc_up_pre_mix_bf16_kernel, k_um_smem_bytes);
         hc_up_pre_mix_bf16_kernel<<<grid, 256, k_um_smem_bytes, stream>>>(

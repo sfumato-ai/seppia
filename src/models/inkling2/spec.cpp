@@ -160,7 +160,7 @@ void Model::emit_greedy_verify_branch(Stream cs, int m, const draft::Proposal& b
                                       MappedControlBlock* dev_blk) {
     const DecodeOut& out = scratch_->out(m);
     if (pruned_unembed_.ready && !is_forced) {
-        nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, cs);
+        nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, cs, {}, {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
         const auto ph = pruned_unembed_.handle();
         make_lm_head().topk(
             hc, {reinterpret_cast<const __nv_bfloat16*>(out.xf), m, arch_.hidden},
@@ -173,7 +173,7 @@ void Model::emit_greedy_verify_branch(Stream cs, int m, const draft::Proposal& b
         head::verify_accept_greedy(argmax_dst, m, branch_prop, scratch_->accept_result_dev, cs);
     } else {
         if (!is_forced) {
-            nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, cs);
+            nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, cs, {}, {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
             make_lm_head().forward(
                 hc, {reinterpret_cast<const __nv_bfloat16*>(out.xf), m, arch_.hidden},
                 {out.logits, m, arch_.logits_stride});
@@ -240,7 +240,7 @@ void Model::prepare_spec_graphs(bool use_greedy_switch, bool use_tree_spec,
                 } else {
                     if (pruned_unembed_.ready) {
                         nn::Ctx hc =
-                            nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, cs);
+                            nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, cs, {}, {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
                         const auto ph = pruned_unembed_.handle();
                         make_lm_head().topk(
                             hc, {reinterpret_cast<const __nv_bfloat16*>(out.xf), bm, arch_.hidden},
@@ -252,7 +252,7 @@ void Model::prepare_spec_graphs(bool use_greedy_switch, bool use_tree_spec,
                             });
                     } else {
                         nn::Ctx hc =
-                            nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, cs);
+                            nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, cs, {}, {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
                         make_lm_head().forward(
                             hc, {reinterpret_cast<const __nv_bfloat16*>(out.xf), bm, arch_.hidden},
                             {out.logits, bm, arch_.logits_stride});
@@ -347,7 +347,8 @@ void Model::verify_dflash_tree_round(const kernels::TreeSpec* tree_spec_dev, boo
         (void)dispatch_step_graph(key, true, true, nullptr, tree_spec_dev,
                                   "dflash_tree_graph_fallback");
     } else {
-        nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
+        nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s, {},
+              {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
         forward_step(c, key, nullptr, tree_spec_dev);
         dflash_tree_.warmed = true;
         dflash_tree_.warmed_kv = state_->kv.format;
@@ -494,7 +495,8 @@ void Model::verify_wide_round(std::span<const int32_t> batch_tokens, int pos0, b
     const int m = static_cast<int>(batch_tokens.size());
     SEPPIA_CHECK(m >= 16 && m <= wide_.max_tokens, "inkling2::verify_wide_round: invalid batch size");
 
-    nn::Ctx c = nn::Ctx::over(wide_.scratch_base, wide_.scratch_bytes, s);
+    nn::Ctx c = nn::Ctx::over(wide_.scratch_base, wide_.scratch_bytes, s, {},
+                              {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
     const std::vector<ChunkImageSpan> empty_imgs;
     uint16_t* taps_ptr = wide_.taps_dev;
     uint16_t* xf_ptr = wide_.xf_dev;
@@ -519,7 +521,8 @@ void Model::verify_wide_round(std::span<const int32_t> batch_tokens, int pos0, b
             const auto* const xf_slice = reinterpret_cast<const __nv_bfloat16*>(
                 wide_.xf_dev +
                 static_cast<std::size_t>(off) * static_cast<std::size_t>(arch_.hidden));
-            nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
+            nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s, {},
+              {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
             if (fast_greedy) {
                 make_lm_head().topk(
                     hc, {xf_slice, slice_m, arch_.hidden},
@@ -566,7 +569,8 @@ void Model::verify_wide_round(std::span<const int32_t> batch_tokens, int pos0, b
             const uint16_t* const xf_slice =
                 wide_.xf_dev + static_cast<std::size_t>(off) * static_cast<std::size_t>(arch_.hidden);
             {
-                nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
+                nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s, {},
+              {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
                 make_lm_head().forward(
                     hc, {reinterpret_cast<const __nv_bfloat16*>(xf_slice), slice_m, arch_.hidden},
                     {out8.logits, slice_m, arch_.logits_stride});
@@ -582,7 +586,8 @@ void Model::verify_wide_round(std::span<const int32_t> batch_tokens, int pos0, b
             if (is_greedy) {
                 argmax_logits(out8.logits, slice_m, wide_.argmax_dev, s);
             } else {
-                nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
+                nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s, {},
+              {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
                 head::SamplerRng slice_rng{rng.seed, rng_start + static_cast<uint64_t>(off)};
                 for (int j = 0; j < slice_m; ++j) {
                     sampler.sample(
@@ -799,7 +804,8 @@ void Model::verify_linear_round(int rem_ctx, bool can_switch, bool greedy, bool 
     float* topk_vals_dev = nullptr;
 
     auto run_pruned_topk_head = [&](int width) {
-        nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
+        nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s, {},
+              {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
         auto ids = c.alloc<int32_t>(width, sp.top_k);
         auto vals = c.alloc<float>(width, sp.top_k);
         topk_ids_dev = ids.data;
@@ -828,7 +834,8 @@ void Model::verify_linear_round(int rem_ctx, bool can_switch, bool greedy, bool 
             run_pruned_topk_head(m);
         } else {
             const DecodeOut& out_m = scratch_->out(m);
-            nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
+            nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s, {},
+              {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
             make_lm_head().forward(
                 hc, {reinterpret_cast<const __nv_bfloat16*>(out_m.xf), m, arch_.hidden},
                 {out_m.logits, m, arch_.logits_stride});
@@ -873,7 +880,8 @@ void Model::verify_linear_round(int rem_ctx, bool can_switch, bool greedy, bool 
 
         if (want_pruned_greedy && !cfg_.use_cuda_graphs) {
             run_eager_no_head(m);
-            nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
+            nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s, {},
+              {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
             const auto ph = pruned_unembed_.handle();
             make_lm_head().topk(
                 hc, {reinterpret_cast<const __nv_bfloat16*>(scratch_->out(m).xf), m, arch_.hidden},
@@ -997,7 +1005,7 @@ struct Model::SpecHooks {
         const head::SamplingParams sp = to_sampling_params(sampling);
         const bool forced = !sampling.forced.empty();
         const bool greedy = (sp.temperature <= 0.0f) || forced;
-        const int topk_limit = (m->weights_->unembed.format == weights::DenseFormat::bf16)
+        const int topk_limit = (m->weights_->unembed.format == weights::QuantFormat::bf16)
                                    ? head::pruned::k_max_top_k
                                    : 8;
         s->forced = forced;
@@ -1345,8 +1353,6 @@ SpecStats Model::run_spec_decode(
         state_->batch_sampler.init(arch_.vocab_unpadded, 1, k_inkling2_max_tree_nodes, s, 0.0f,
                                    k_inkling2_max_tree_nodes, head::pruned::k_max_top_k);
     }
-    dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(), state_->q8_workspace.bytes());
-
     SpecSession sess{};
     sess.model = this;
     sess.drafter = &drafter;

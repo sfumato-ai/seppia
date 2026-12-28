@@ -7,6 +7,7 @@
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
+#include "weights/tile_layout.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -83,14 +84,16 @@ void execute_engram_layer(const EngramHostTable& host_table, const EngramGpuWeig
                           std::span<const int32_t> prev_tokens, const uint8_t* image_mask_dev,
                           float* x_f32, void* embed_bf16_ws, void* kv_proj_bf16_ws,
                           void* blas_ws, std::size_t blas_ws_bytes, const gpu::Facts& facts,
-                          const gpu::Paths& paths, Stream stream);
+                          const gpu::Paths& paths, Stream stream,
+                          weights::Q8WorkspaceView q8_ws = {});
 
 void execute_engram_layer_bf16(const EngramHostTable& host_table, const EngramGpuWeights& weights,
                                EngramStageBuffer& stage, std::span<const int32_t> tokens,
                                std::span<const int32_t> prev_tokens, const uint8_t* image_mask_dev,
                                void* x_bf16, void* embed_bf16_ws, void* kv_proj_bf16_ws,
                                void* blas_ws, std::size_t blas_ws_bytes, const gpu::Facts& facts,
-                               const gpu::Paths& paths, Stream stream);
+                               const gpu::Paths& paths, Stream stream,
+                               weights::Q8WorkspaceView q8_ws = {});
 
 void execute_engram_layer_preuploaded_bf16(const EngramHostTable& host_table,
                                            const EngramGpuWeights& weights, const void* raw_dev,
@@ -98,6 +101,6 @@ void execute_engram_layer_preuploaded_bf16(const EngramHostTable& host_table,
                                            void* embed_bf16_ws, void* kv_proj_bf16_ws,
                                            void* blas_ws, std::size_t blas_ws_bytes,
                                            const gpu::Facts& facts, const gpu::Paths& paths,
-                                           Stream stream);
+                                           Stream stream, weights::Q8WorkspaceView q8_ws = {});
 
 }  // namespace seppia::models::deepseek

@@ -5,6 +5,7 @@
 #include "models/inkling2/vision_layout.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"
+#include "weights/tile_layout.h"
 
 #include <array>
 #include <cstddef>
@@ -27,12 +28,13 @@ struct VisionWeights {
 class VisionEncoder {
   public:
     VisionEncoder(const std::filesystem::path& path, const gpu::Facts& facts,
-                  const gpu::Paths& paths, gpu::VisionFormat fmt, Stream stream,
+                  const gpu::Paths& paths, std::optional<weights::QuantFormat> fmt, Stream stream,
                   bool allow_resident = false,
                   std::optional<vision_host::Layout> grant = std::nullopt,
                   int llm_hidden = k_hidden);
 
-    cuda::DeviceBuffer encode(const uint8_t* rgb, int height_px, int width_px);
+    cuda::DeviceBuffer encode(const uint8_t* rgb, int height_px, int width_px,
+                              weights::Q8WorkspaceView q8_ws = {});
 
     vision_host::ImageMemory measure_image(int height_px, int width_px) const;
 

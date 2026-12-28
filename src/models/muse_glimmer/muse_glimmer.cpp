@@ -62,7 +62,7 @@ Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
       stream_(cuda::OwnedStream::create(true)),
       graphs_enabled_(cfg.use_cuda_graphs) {
     (void)require_kv_format(cfg_.profile.precision.kv);
-    cfg_.profile.precision.paths.pdl = gpu::PdlMode::off;
+    cfg_.profile.precision.paths.pdl = false;
     CUDA_CHECK(cudaGetDevice(&device_index_));
 
     load_weights();
@@ -156,7 +156,7 @@ void Model::bind_drafter(draft::Drafter* drafter) {
         return;
     }
     if (embed_on_host_ && drafter_->kind() == draft::Kind::dflash2) {
-        SEPPIA_CHECK(embed_.format == weights::DenseFormat::bf16,
+        SEPPIA_CHECK(embed_.format == weights::QuantFormat::bf16,
                      "muse_glimmer::bind_drafter: DFlash2 with pinned host-staged embed requires "
                      "BF16 or UVA-mapped embed_tokens");
     }
@@ -413,7 +413,7 @@ SpecStats Model::run_spec_decode(const float* first_logits_dev, int start_pos, i
                                  CancelToken cancel, std::span<const int32_t> prompt_ids,
                                  const SpecRoundHook* hook) {
     const bool is_nvfp4 =
-        !blocks_.empty() && blocks_[0].mlp.fc2.w.format == weights::DenseFormat::nvfp4;
+        !blocks_.empty() && blocks_[0].mlp.fc2.w.format == weights::QuantFormat::nvfp4;
     const int max_wide_rows =
         kv::is_sealed(kv_.format)
             ? k_max_decode_m

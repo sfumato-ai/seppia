@@ -137,14 +137,14 @@ int choose_chunk_len(int chunk_pos0, int max_end, std::span<const PromptImage> i
 }
 
 weights::Dense slice_gate_weight(const weights::Dense& w, int gate_idx, int rows) {
-    SEPPIA_CHECK(w.format == weights::DenseFormat::bf16 ||
-                     w.format == weights::DenseFormat::int8 ||
-                     w.format == weights::DenseFormat::fp8,
+    SEPPIA_CHECK(w.format == weights::QuantFormat::bf16 ||
+                     w.format == weights::QuantFormat::int8 ||
+                     w.format == weights::QuantFormat::fp8,
                  "inkling2: unsupported gate weight format");
     weights::Dense sub = w;
     sub.rows = rows;
     const std::size_t elem_bytes =
-        (w.format == weights::DenseFormat::bf16) ? sizeof(uint16_t) : std::size_t{1};
+        (w.format == weights::QuantFormat::bf16) ? sizeof(uint16_t) : std::size_t{1};
     sub.data = static_cast<const std::byte*>(w.data) +
                static_cast<std::size_t>(gate_idx) * static_cast<std::size_t>(rows) *
                    static_cast<std::size_t>(w.cols) * elem_bytes;
@@ -167,9 +167,9 @@ void run_prefill_gates(nn::Ctx& c, const ArchParams& arch, const dense::GateRows
     auto g16 = c.alloc<uint16_t>(t_len, gr);
     auto fpre = c.alloc<float>(t_len, h);
     auto gpre = c.alloc<float>(t_len, h);
-    const bool need_dequant = (down.format != weights::DenseFormat::bf16 ||
-                               forget.format != weights::DenseFormat::bf16 ||
-                               gain.format != weights::DenseFormat::bf16);
+    const bool need_dequant = (down.format != weights::QuantFormat::bf16 ||
+                               forget.format != weights::QuantFormat::bf16 ||
+                               gain.format != weights::QuantFormat::bf16);
     auto w_tmp = need_dequant ? c.alloc<uint16_t>(gr, 2 * h) : nn::Tensor<uint16_t>{};
     if (c.is_measuring()) return;
     const std::size_t slab = static_cast<std::size_t>(t_len) * static_cast<std::size_t>(h);
@@ -180,7 +180,7 @@ void run_prefill_gates(nn::Ctx& c, const ArchParams& arch, const dense::GateRows
     }
     auto resolve_bf16 = [&](const weights::Dense& w, int g, int part_rows) -> const void* {
         const weights::Dense sub = slice_gate_weight(w, g, part_rows);
-        if (sub.format == weights::DenseFormat::bf16) return sub.data;
+        if (sub.format == weights::QuantFormat::bf16) return sub.data;
         dense::dequant_rows(sub, w_tmp.data, c.stream);
         return w_tmp.data;
     };
@@ -541,7 +541,7 @@ void Model::decode_visit_attn(
         const int* segs =
             layer.full ? seg_full_ : (single ? seg_sliding_single_ : seg_sliding_multi_);
         dense::proj(xin.data, m, layer.wproj, segs, num_segs(layer.full), proj_out, cfg_.facts,
-                    p_cfg, c.stream);
+                    p_cfg, c.stream, c.q8_ws);
     }
     if (is_tap) ++tap;
 
@@ -619,12 +619,12 @@ void Model::decode_visit_attn(
             dense::proj_conv_tree(attn_out.data, m, layer.wo, layer.attn_conv,
                                   state_->conv_attn_at(v, slot_id), y,
                                   history ? (out->hist_attn + vu * m * k_hidden) : nullptr,
-                                  tree_mask_dev, cfg_.facts, p_cfg, c.stream);
+                                  tree_mask_dev, cfg_.facts, p_cfg, c.stream, c.q8_ws);
         } else {
             dense::proj_conv(attn_out.data, m, layer.wo, layer.attn_conv,
                              state_->conv_attn_at(v, slot_id), y,
                              history ? (out->hist_attn + vu * m * k_hidden) : nullptr, cfg_.facts,
-                             p_cfg, c.stream);
+                             p_cfg, c.stream, c.q8_ws);
         }
     }
 }
@@ -692,7 +692,7 @@ void Model::decode_visit_moe(nn::Ctx& c, int v, int m, int r_rows, const Layer& 
         nn::MoE moe_mod{};
         moe_mod.experts = layer.experts;
         moe_mod.lora = layer.experts_lora.empty() ? nullptr : &layer.experts_lora;
-        moe_mod.router_w = reinterpret_cast<const __nv_bfloat16*>(layer.router_bf16);
+        moe_mod.router_w = reinterpret_cast<const Bf16*>(layer.router_bf16);
         moe_mod.router_bias = layer.router_bias;
         moe_mod.facts = &cfg_.facts;
         moe_mod.paths = &p_cfg;
@@ -869,7 +869,7 @@ void Model::emit_batch_head_and_commit(nn::Ctx& c, const BatchRequest& req,
     const bool is_spec = (key.flags & k_step_flag_is_spec) != 0u;
     const bool sealed = kv::is_sealed(state_->kv.format);
     gpu::Paths head_paths = cfg_.profile.precision.paths;
-    if (key.step_kind == k_step_batch_multi) head_paths.pdl = gpu::PdlMode::off;
+    if (key.step_kind == k_step_batch_multi) head_paths.pdl = false;
 
     const int h = arch_.hidden;
     const HeadPath head_path = static_cast<HeadPath>(key.head_kind);
@@ -1038,7 +1038,7 @@ void Model::emit_batch_multi(nn::Ctx& c, const BatchRequest& req, const model::S
     const BlockTables* const bt = c.is_measuring() ? nullptr : &state_->batch_tables;
     const gpu::Paths& paths = cfg_.profile.precision.paths;
     gpu::Paths no_pdl_paths = paths;
-    no_pdl_paths.pdl = gpu::PdlMode::off;
+    no_pdl_paths.pdl = false;
     const bool use_fused_decode_ops = arch_.is_prod() && (R <= dense::k_max_decode_m);
     const auto dense_wb =
         use_fused_decode_ops ? dense::workspace_bytes(cfg_.facts, no_pdl_paths, R)
@@ -1194,7 +1194,7 @@ void Model::emit_batch_multi(nn::Ctx& c, const BatchRequest& req, const model::S
                                               ? seg_full_
                                               : (single ? seg_sliding_single_ : seg_sliding_multi_);
                         dense::proj(xin.data, R, layer.wproj, segs, num_segs(layer.full),
-                                    proj_f32.data, cfg_.facts, no_pdl_paths, c.stream);
+                                    proj_f32.data, cfg_.facts, no_pdl_paths, c.stream, c.q8_ws);
                     }
                 } else {
                     auto proj_bf16 = c.alloc<uint16_t>(R, r_rows);
@@ -1375,7 +1375,7 @@ void Model::emit_batch_multi(nn::Ctx& c, const BatchRequest& req, const model::S
             nn::MoE moe_layer{};
             moe_layer.experts = layer.experts;
             moe_layer.lora = layer.experts_lora.empty() ? nullptr : &layer.experts_lora;
-            moe_layer.router_w = reinterpret_cast<const __nv_bfloat16*>(layer.router_bf16);
+            moe_layer.router_w = reinterpret_cast<const Bf16*>(layer.router_bf16);
             moe_layer.router_bias = layer.router_bias;
             moe_layer.facts = &cfg_.facts;
             moe_layer.paths = &no_pdl_paths;
@@ -1554,7 +1554,8 @@ model::GraphCaptureResult Model::dispatch_step_graph(const model::StepKey& key, 
         .fallback_note_tag = fallback_note ? fallback_note : "decode_graph_fallback",
     };
     auto emit = [&] {
-        nn::Ctx c = nn::Ctx::over(arena_base, arena_bytes, s);
+        nn::Ctx c = nn::Ctx::over(arena_base, arena_bytes, s, {},
+                                  {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
         forward_step(c, key, batch_req, tree_spec_dev);
     };
     if (use_batch_arena) {
@@ -1567,9 +1568,8 @@ model::GraphCaptureResult Model::dispatch_step_graph(const model::StepKey& key, 
 void Model::run_decode(int m, const int64_t* pos_dev, bool history, bool record_taps,
                                  Stream s, const uint64_t* tree_mask_dev,
                                  const int8_t* pos_delta_dev, bool emit_logits) {
-    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
-                                              state_->q8_workspace.bytes());
-    nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
+    nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s, {},
+                              {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
     decode_pass(c, m, &scratch_->out(m), &scratch_->tables(m), pos_dev, history, record_taps,
                 tree_mask_dev, pos_delta_dev, emit_logits);
 }
@@ -1662,9 +1662,8 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                                static_cast<std::size_t>(t_len));
         const bool is_last = (processed + t_len == total) && req.wants_logits;
 
-        nn::Ctx c = nn::Ctx::over(scratch_->prefill_base, scratch_->prefill_bytes, stream_.get());
-        kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
-                                                  state_->q8_workspace.bytes());
+        nn::Ctx c = nn::Ctx::over(scratch_->prefill_base, scratch_->prefill_bytes, stream_.get(),
+                                  {}, {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
         if (!prefill_chunk(c, scratch_->max_prefill_chunk, t_len, pos0, record_taps, chunk_imgs,
                            chunk_tokens, active_drafter, is_last, slot_id, block_table, logits_dst,
                            req.cancel)) {
@@ -1694,19 +1693,19 @@ void Model::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, const uint16_
     const bool can_quant =
         (w.row_map == nullptr && w.scales != nullptr && (w.cols % 16) == 0 && (ldy % 8) == 0);
     const bool try_i8 =
-        can_quant && (w.format == weights::DenseFormat::int8) &&
+        can_quant && (w.format == weights::QuantFormat::int8) &&
         w.layout == weights::DenseLayout::row_major && cfg_.facts.cc_major >= 8 && w.cols >= 32 &&
         (w.cols % 32) == 0 &&
         (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
     const bool try_fp8 =
         can_quant && !try_i8 && cfg_.facts.has_fp8 &&
-        (w.format == weights::DenseFormat::fp8 || w.format == weights::DenseFormat::int8);
+        (w.format == weights::QuantFormat::fp8 || w.format == weights::QuantFormat::int8);
     const bool unpack_i8 = try_i8 && m >= 1024;
 
     if (c.is_measuring()) {
         if (try_fp8) {
             auto sc = c.scope();
-            if (w.format == weights::DenseFormat::int8) {
+            if (w.format == weights::QuantFormat::int8) {
                 (void)c.alloc_ws(static_cast<std::size_t>(w.rows) * w.cols);
             }
             (void)c.alloc_ws(static_cast<std::size_t>(x_slots) * m * w.cols);
@@ -1719,7 +1718,7 @@ void Model::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, const uint16_
             (void)c.alloc_ws(static_cast<std::size_t>(x_slots) * m * w.cols);
             (void)c.alloc<float>(x_slots * m, 1);
         }
-        if (w.format != weights::DenseFormat::bf16 && !try_i8) {
+        if (w.format != weights::QuantFormat::bf16 && !try_i8) {
             auto sc = c.scope();
             (void)c.alloc<uint16_t>(w.rows, w.cols);
         }
@@ -1728,7 +1727,7 @@ void Model::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, const uint16_
 
     if (try_fp8) {
         auto sc = c.scope();
-        const bool unpack_w = (w.format == weights::DenseFormat::int8);
+        const bool unpack_w = (w.format == weights::QuantFormat::int8);
         auto w_ws =
             unpack_w ? c.alloc_ws(static_cast<std::size_t>(w.rows) * w.cols) : nn::Workspace{};
         auto x_ws = c.alloc_ws(static_cast<std::size_t>(x_slots) * m * w.cols);
@@ -1810,7 +1809,7 @@ void Model::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, const uint16_
 
     auto bf_scope = c.scope();
     const void* w_bf16 = w.data;
-    if (w.format != weights::DenseFormat::bf16) {
+    if (w.format != weights::QuantFormat::bf16) {
         if (!try_fp8) {
             perf::state().note("inkling2_dense_dequant_fallback",
                                "inkling2 prefill quantized dense fell back to bf16 dequant");
@@ -1887,8 +1886,9 @@ bool Model::prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualBlocks& rb,
         encoded_imgs.reserve(chunk_imgs.size());
         for (const ChunkImageSpan& ci : chunk_imgs) {
             if (cancel.is_requested()) return false;
-            encoded_imgs.push_back(
-                vision_->encode(ci.img->rgb->data(), ci.img->height_px, ci.img->width_px));
+            encoded_imgs.push_back(vision_->encode(
+                ci.img->rgb->data(), ci.img->height_px, ci.img->width_px,
+                {state_->q8_workspace.data(), state_->q8_workspace.bytes()}));
         }
     }
 
@@ -2460,7 +2460,7 @@ void Model::prefill_visit_moe(nn::Ctx& c, int v, int t_len, const Layer& layer,
     nn::MoE moe_layer{};
     moe_layer.experts = layer.experts;
     moe_layer.lora = layer.experts_lora.empty() ? nullptr : &layer.experts_lora;
-    moe_layer.router_w = reinterpret_cast<const __nv_bfloat16*>(layer.router_bf16);
+    moe_layer.router_w = reinterpret_cast<const Bf16*>(layer.router_bf16);
     moe_layer.router_bias = layer.router_bias;
     moe_layer.facts = &cfg_.facts;
     moe_layer.paths = &paths;
@@ -2501,7 +2501,7 @@ bool Model::run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int pos0,
 
     const gpu::Paths& paths = cfg_.profile.precision.paths;
     gpu::Paths no_pdl_paths = paths;
-    no_pdl_paths.pdl = gpu::PdlMode::off;
+    no_pdl_paths.pdl = false;
 
     if (!prefill_embed_chunk(c, t_len, rb, chunk_imgs, chunk_tokens, no_pdl_paths, cancel)) {
         return false;
@@ -2606,7 +2606,7 @@ bool Model::prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int pos0,
 
     if (emit_last_logits) {
         gpu::Paths no_pdl_paths = cfg_.profile.precision.paths;
-        no_pdl_paths.pdl = gpu::PdlMode::off;
+        no_pdl_paths.pdl = false;
         const auto* const last_xf =
             c.is_measuring()
                 ? nullptr

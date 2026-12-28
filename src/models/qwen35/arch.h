@@ -7,8 +7,8 @@
 #include "kernels/common/tree_spec.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/pruned_unembed.h"
-#include "kernels/moe/moe_host.h"
-#include "models/common/weight_layout.h"
+#include "kernels/moe/moe.h"
+#include "weights/weight_layout.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
@@ -168,7 +168,7 @@ inline FixedArenaLayout plan_fixed_arena(const ModelConfig& model, const gpu::Fa
                                          bool include_pool_tables,
                                          std::size_t step_in_bytes = 4096u,
                                          std::size_t step_out_bytes = 1024u) noexcept {
-    constexpr std::size_t k_align = model::k_align_bytes;
+    constexpr std::size_t k_align = weights::k_align_bytes;
     FixedArenaLayout out{};
     const int v_heads = model.gdn_v_heads > 0 ? model.gdn_v_heads : k_gdn_v_heads;
     const kernels::moe::Shape mshape{
@@ -185,13 +185,12 @@ inline FixedArenaLayout plan_fixed_arena(const ModelConfig& model, const gpu::Fa
         .smem_block_optin_bytes = facts.smem_block_optin_bytes,
         .has_fp8 = facts.has_fp8,
         .has_clusters = facts.has_clusters,
-        .pdl = paths.pdl == gpu::PdlMode::on && facts.has_pdl,
+        .pdl = paths.pdl && facts.has_pdl,
         .l2_evict_first =
-            paths.l2_hints == gpu::L2HintMode::evict_first && facts.has_l2_evict_first,
+            paths.l2_evict_first && facts.has_l2_evict_first,
         .block_scaled_mma =
             paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a && facts.has_block_scaled_mma,
-        .split_down_nvfp4 = paths.moe_down_nvfp4 == gpu::MoeDownPath::split_k,
-        .split_down_mxfp8 = paths.moe_down_mxfp8 == gpu::MoeDownPath::split_k,
+        .split_down = paths.moe_down == gpu::MoeDownPath::split_k,
     };
     out.router_ws = kernels::dense::router_workspace_bytes(
         kernels::dense::k_max_batch_decode_m, std::max(1, mshape.experts));
@@ -202,16 +201,16 @@ inline FixedArenaLayout plan_fixed_arena(const ModelConfig& model, const gpu::Fa
                  kernels::moe::nvfp4_bf16tc_scratch_bytes(moe_ws_rows, mshape));
 
     Bump fb = Bump::measure();
-    out.off_in = model::bump_offset(fb, step_in_bytes, k_align);
-    out.off_out = model::bump_offset(fb, step_out_bytes, k_align);
+    out.off_in = weights::bump_offset(fb, step_in_bytes, k_align);
+    out.off_out = weights::bump_offset(fb, step_out_bytes, k_align);
     if (include_pool_tables) {
         out.off_logits =
-            model::bump_offset(fb, static_cast<std::size_t>(rows) *
+            weights::bump_offset(fb, static_cast<std::size_t>(rows) *
                                        static_cast<std::size_t>(model.vocab_size) * sizeof(float),
                                k_align);
     }
     out.off_final_h =
-        model::bump_offset(fb, static_cast<std::size_t>(rows) *
+        weights::bump_offset(fb, static_cast<std::size_t>(rows) *
                                    static_cast<std::size_t>(model.hidden) * sizeof(uint16_t),
                            k_align);
     out.emb_stage_bytes =
@@ -219,30 +218,30 @@ inline FixedArenaLayout plan_fixed_arena(const ModelConfig& model, const gpu::Fa
                          sizeof(uint16_t))
                       : 0u;
     out.off_emb_stage =
-        out.emb_stage_bytes > 0 ? model::bump_offset(fb, out.emb_stage_bytes, k_align) : 0u;
+        out.emb_stage_bytes > 0 ? weights::bump_offset(fb, out.emb_stage_bytes, k_align) : 0u;
     if (include_pool_tables) {
-        out.off_bt = model::bump_offset(
+        out.off_bt = weights::bump_offset(
             fb, static_cast<std::size_t>(max_slots) *
                     static_cast<std::size_t>(max_pages_per_slot) * sizeof(int32_t),
             k_align);
     }
-    out.off_slots = model::bump_offset(
+    out.off_slots = weights::bump_offset(
         fb, static_cast<std::size_t>(kernels::k_max_active_slots) * sizeof(kernels::SlotInput),
         k_align);
-    out.off_trees = model::bump_offset(
+    out.off_trees = weights::bump_offset(
         fb, static_cast<std::size_t>(kernels::k_max_active_slots) * sizeof(kernels::TreeSpec),
         k_align);
-    out.off_tree_spec = model::bump_offset(fb, sizeof(kernels::TreeSpec), k_align);
-    out.off_gdn_cnt = model::bump_offset(
+    out.off_tree_spec = weights::bump_offset(fb, sizeof(kernels::TreeSpec), k_align);
+    out.off_gdn_cnt = weights::bump_offset(
         fb, static_cast<std::size_t>(rows) * static_cast<std::size_t>(v_heads) * sizeof(int32_t),
         k_align);
-    out.off_r_ws = model::bump_offset(fb, out.router_ws.scratch_bytes, k_align);
-    out.off_r_cnt = model::bump_offset(fb, out.router_ws.counter_bytes, k_align);
-    out.off_m_ws = model::bump_offset(fb, out.moe_ws.scratch_bytes, k_align);
-    out.off_m_cnt = model::bump_offset(fb, out.moe_ws.counter_bytes, k_align);
-    out.off_topk_ids = model::bump_offset(
+    out.off_r_ws = weights::bump_offset(fb, out.router_ws.scratch_bytes, k_align);
+    out.off_r_cnt = weights::bump_offset(fb, out.router_ws.counter_bytes, k_align);
+    out.off_m_ws = weights::bump_offset(fb, out.moe_ws.scratch_bytes, k_align);
+    out.off_m_cnt = weights::bump_offset(fb, out.moe_ws.counter_bytes, k_align);
+    out.off_topk_ids = weights::bump_offset(
         fb, static_cast<std::size_t>(rows) * k_graph_top_k * sizeof(int32_t), k_align);
-    out.off_topk_vals = model::bump_offset(
+    out.off_topk_vals = weights::bump_offset(
         fb, static_cast<std::size_t>(rows) * k_graph_top_k * sizeof(float), k_align);
     out.total_bytes = fb.used_bytes(k_align);
     return out;

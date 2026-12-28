@@ -13,7 +13,7 @@
 #include "models/common/footprint.h"
 #include "models/common/vision/layout.h"
 #include "models/common/reclaim.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #include "nn/moe.h"
 #include "seppia/vram.h"
 
@@ -30,7 +30,7 @@
 namespace seppia::models::qwen35 {
 namespace {
 
-constexpr std::size_t k_align = model::k_align_bytes;
+constexpr std::size_t k_align = weights::k_align_bytes;
 constexpr uint32_t k_qwen35_state_magic = 0x51573335u;
 constexpr uint32_t k_qwen35_state_schema_version = 1u;
 constexpr std::size_t k_qwen35_slot_meta_words = 4u;
@@ -185,16 +185,16 @@ void Model::allocate_gdn_stash(int max_rows) {
         b_off[bu].resize(static_cast<std::size_t>(num_gdn_));
         for (int g = 0; g < num_gdn_; ++g) {
             const auto gi = static_cast<std::size_t>(g);
-            qkv_off[bu][gi] = model::bump_offset(sb, qkv_b, k_align);
-            cin_off[bu][gi] = model::bump_offset(sb, qkv_b, k_align);
-            a_off[bu][gi] = model::bump_offset(sb, ab_b, k_align);
-            b_off[bu][gi] = model::bump_offset(sb, ab_b, k_align);
+            qkv_off[bu][gi] = weights::bump_offset(sb, qkv_b, k_align);
+            cin_off[bu][gi] = weights::bump_offset(sb, qkv_b, k_align);
+            a_off[bu][gi] = weights::bump_offset(sb, ab_b, k_align);
+            b_off[bu][gi] = weights::bump_offset(sb, ab_b, k_align);
         }
     }
     const std::size_t desc_b =
         static_cast<std::size_t>(std::max(1, num_gdn_)) * sizeof(kernels::gdn::CommitLayerArgs);
-    const std::size_t desc_off0 = model::bump_offset(sb, desc_b, k_align);
-    const std::size_t desc_off1 = model::bump_offset(sb, desc_b, k_align);
+    const std::size_t desc_off0 = weights::bump_offset(sb, desc_b, k_align);
+    const std::size_t desc_off1 = weights::bump_offset(sb, desc_b, k_align);
 
     gdn_stash_arena_.resize(sb.used_bytes(k_align), stream_.get());
     auto* base = static_cast<std::byte*>(gdn_stash_arena_.data());
@@ -301,7 +301,7 @@ void Model::flush_pending_gdn_if_needed(Stream stream) {
         return;
     }
     const bool l2_persist_on =
-        cfg_.profile.precision.paths.l2_persist == gpu::L2PersistMode::active_state;
+        cfg_.profile.precision.paths.l2_persist_state;
     const std::size_t conv_b = gdn_conv_elems(model_) * sizeof(float);
     pending_gdn_.flush(
         stream,
@@ -441,9 +441,9 @@ void Model::init_batch_pool(const PoolConfig& cfg) {
         Bump kb = Bump::measure();
         std::vector<std::size_t> k_off(nf), v_off(nf), a_off(nf, 0);
         for (std::size_t f = 0; f < nf; ++f) {
-            k_off[f] = model::bump_offset(kb, res_k, k_align);
-            v_off[f] = model::bump_offset(kb, res_v, k_align);
-            if (res_a > 0) a_off[f] = model::bump_offset(kb, res_a, k_align);
+            k_off[f] = weights::bump_offset(kb, res_k, k_align);
+            v_off[f] = weights::bump_offset(kb, res_v, k_align);
+            if (res_a > 0) a_off[f] = weights::bump_offset(kb, res_a, k_align);
         }
         kv_arena_.resize(kb.used_bytes(k_align), stream);
         CUDA_CHECK(cudaMemsetAsync(kv_arena_.data(), 0, kv_arena_.capacity_bytes(), stream));
@@ -474,10 +474,10 @@ void Model::init_batch_pool(const PoolConfig& cfg) {
         Bump sb = Bump::measure();
         std::vector<std::size_t> ks_off(nf), vs_off(nf), kw_off(nf), vw_off(nf);
         for (std::size_t f = 0; f < nf; ++f) {
-            ks_off[f] = model::bump_offset(sb, slots_u * sink_b, k_align);
-            vs_off[f] = model::bump_offset(sb, slots_u * sink_b, k_align);
-            kw_off[f] = model::bump_offset(sb, slots_u * win_b, k_align);
-            vw_off[f] = model::bump_offset(sb, slots_u * win_b, k_align);
+            ks_off[f] = weights::bump_offset(sb, slots_u * sink_b, k_align);
+            vs_off[f] = weights::bump_offset(sb, slots_u * sink_b, k_align);
+            kw_off[f] = weights::bump_offset(sb, slots_u * win_b, k_align);
+            vw_off[f] = weights::bump_offset(sb, slots_u * win_b, k_align);
         }
         seal_arena_.resize(sb.used_bytes(k_align), stream);
         CUDA_CHECK(cudaMemsetAsync(seal_arena_.data(), 0, seal_arena_.capacity_bytes(), stream));
@@ -512,13 +512,13 @@ void Model::init_batch_pool(const PoolConfig& cfg) {
             c_off[static_cast<std::size_t>(bank)].resize(ng);
             for (std::size_t g = 0; g < ng; ++g) {
                 c_off[static_cast<std::size_t>(bank)][g] =
-                    model::bump_offset(gb, slots_u * conv_stride * sizeof(float), k_align);
+                    weights::bump_offset(gb, slots_u * conv_stride * sizeof(float), k_align);
             }
         }
         const std::size_t rec_total_b =
             slots_u * static_cast<std::size_t>(gdn_rec_slot_stride_elems_) * sizeof(float);
         const std::size_t rec_base_off =
-            rec_total_b > 0 ? model::bump_offset(gb, rec_total_b, k_align) : 0;
+            rec_total_b > 0 ? weights::bump_offset(gb, rec_total_b, k_align) : 0;
         gdn_arena_.resize(gb.used_bytes(k_align), stream);
         CUDA_CHECK(cudaMemsetAsync(gdn_arena_.data(), 0, gdn_arena_.capacity_bytes(), stream));
         auto* base = static_cast<std::byte*>(gdn_arena_.data());
@@ -545,7 +545,7 @@ void Model::init_batch_pool(const PoolConfig& cfg) {
         l2_persist_.configure(
             l2::PersistBudget{
                 .enabled =
-                    cfg_.profile.precision.paths.l2_persist == gpu::L2PersistMode::active_state,
+                    cfg_.profile.precision.paths.l2_persist_state,
                 .l2_bytes = cfg_.facts.l2_bytes,
                 .persisting_l2_max_bytes = cfg_.facts.persisting_l2_max_bytes,
                 .access_policy_max_window_bytes = cfg_.facts.access_policy_max_window_bytes,

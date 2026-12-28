@@ -2,8 +2,8 @@
 #include "models/common/registry.h"
 
 #include "core/check.h"
-#include "core/checkpoint.h"
-#include "core/gguf.h"
+#include "weights/io/checkpoint.h"
+#include "weights/io/gguf.h"
 #include "core/json.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
@@ -28,7 +28,7 @@ void standard_transformer_json(const JsonProbeView& view, ModelConfig& cfg) {
     finalize_standard_transformer(&view, cfg);
 }
 
-void standard_transformer_gguf(const gguf::File&, std::string_view, ModelConfig& cfg) {
+void standard_transformer_gguf(const weights::gguf::File&, std::string_view, ModelConfig& cfg) {
     finalize_standard_transformer(nullptr, cfg);
 }
 
@@ -80,7 +80,7 @@ void parse_json_config(const nlohmann::json& root, DetectedModel& out) {
     out.config = cfg;
 }
 
-void parse_gguf_config(const gguf::File& file, DetectedModel& out) {
+void parse_gguf_config(const weights::gguf::File& file, DetectedModel& out) {
     const std::string arch(file.kv_string("general.architecture").value_or(""));
     out.arch_name = arch;
     const Family* fam = probe_family(arch);
@@ -138,14 +138,14 @@ std::optional<std::filesystem::path> scan_sidecar_drafter_dir(
             }
         }
         const std::string name = parse::ascii_lower(os::path_utf8(candidate.filename()));
-        if (checkpoint::is_sidecar_drafter_entry(name, is_file)) {
+        if (weights::checkpoint::is_sidecar_drafter_entry(name, is_file)) {
             matches.push_back(candidate);
         }
     }
 
     std::sort(matches.begin(), matches.end(), [](const fs::path& a, const fs::path& b) {
-        const int rank_a = checkpoint::sidecar_quant_rank(a);
-        const int rank_b = checkpoint::sidecar_quant_rank(b);
+        const int rank_a = weights::checkpoint::sidecar_quant_rank(a);
+        const int rank_b = weights::checkpoint::sidecar_quant_rank(b);
         return rank_a != rank_b ? (rank_a < rank_b)
                                 : (os::path_utf8(a.filename()) < os::path_utf8(b.filename()));
     });
@@ -234,19 +234,19 @@ DetectedModel detect_model(const std::filesystem::path& model_path) {
         throw std::invalid_argument("models::detect_model: empty model_path");
     }
 
-    const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
-    if (auto pg = checkpoint::open_gguf_meta(resolved)) {
+    const std::filesystem::path resolved = weights::checkpoint::resolve_model_path(model_path);
+    if (auto pg = weights::checkpoint::open_gguf_meta(resolved)) {
         parse_gguf_config(**pg, out);
         return out;
     }
 
-    if (const auto cfg_text = checkpoint::read_optional_meta_text(resolved, "config.json")) {
+    if (const auto cfg_text = weights::checkpoint::read_optional_meta_text(resolved, "config.json")) {
         nlohmann::json j = parse::json_checked<nlohmann::json>(*cfg_text);
         parse_json_config(j, out);
         return out;
     }
 
-    if (const auto params_text = checkpoint::read_optional_meta_text(resolved, "params.json")) {
+    if (const auto params_text = weights::checkpoint::read_optional_meta_text(resolved, "params.json")) {
         nlohmann::json j = parse::json_checked<nlohmann::json>(*params_text);
         parse_json_config(j, out);
         return out;
@@ -261,7 +261,7 @@ std::optional<std::filesystem::path> discover_sidecar_drafter(
     const Family* fam = find_family(family);
     if (fam == nullptr || fam->drafter_for_path == nullptr) return std::nullopt;
 
-    const checkpoint::SidecarSearchDirs dirs = checkpoint::sidecar_search_dirs(model_path);
+    const weights::checkpoint::SidecarSearchDirs dirs = weights::checkpoint::sidecar_search_dirs(model_path);
     if (dirs.primary_dir.empty()) return std::nullopt;
 
     if (auto found = scan_sidecar_drafter_dir(dirs.primary_dir, dirs.model_file, *fam)) {
@@ -283,9 +283,9 @@ VisionSource resolve_vision(ArchFamily family, const FootprintProbeInput& in) {
         return {};
     }
     const auto inspect = [&](const std::filesystem::path& path, bool optional = false) -> VisionSource {
-        checkpoint::Bundle bundle;
+        weights::checkpoint::Bundle bundle;
         try {
-            bundle = checkpoint::Bundle(path);
+            bundle = weights::checkpoint::Bundle(path);
         } catch (const std::runtime_error&) {
             if (optional) return {};
             throw;
@@ -293,7 +293,7 @@ VisionSource resolve_vision(ArchFamily family, const FootprintProbeInput& in) {
         const auto layout = fam->probe_vision(bundle, in);
         if (!layout.resident_bytes) return {};
         const auto fmt = in.profile.precision.vision;
-        if (fmt != gpu::VisionFormat::auto_pick && fmt != layout.format) {
+        if (fmt.has_value() && fmt != layout.format) {
             throw std::invalid_argument("requested vision format unsupported by model");
         }
         return {path, layout};
@@ -305,10 +305,10 @@ VisionSource resolve_vision(ArchFamily family, const FootprintProbeInput& in) {
         return source;
     }
     if (in.model_path.empty()) return {};
-    const auto model = checkpoint::resolve_model_path(in.model_path);
+    const auto model = weights::checkpoint::resolve_model_path(in.model_path);
     if (auto source = inspect(model); source.path) return source;
     for (const auto& candidate :
-         checkpoint::discover_sidecar_ggufs(model, &checkpoint::is_mmproj_gguf, true)) {
+         weights::checkpoint::discover_sidecar_ggufs(model, &weights::checkpoint::is_mmproj_gguf, true)) {
         if (auto source = inspect(candidate, true); source.path) return source;
     }
     return {};
@@ -333,7 +333,7 @@ gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const Footpri
 }
 
 text::ChatFormat load_chat_format(const std::filesystem::path& model_path) {
-    const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
+    const std::filesystem::path resolved = weights::checkpoint::resolve_model_path(model_path);
     ArchFamily preferred = ArchFamily::unknown;
     try {
         preferred = detect_model(resolved).family;
@@ -387,7 +387,7 @@ void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan) {
 }
 
 void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan,
-                          const weights::Policy& policy, weights::DenseFormat base_dense) {
+                          const weights::Policy& policy, weights::QuantFormat base_dense) {
     validate_family_plan(family, plan);
     const Family* fam = find_family(family);
     if (fam == nullptr) return;
@@ -396,15 +396,15 @@ void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan,
         throw std::invalid_argument(std::string(fam->name) +
                                     ": --quant-override-dir is not supported on this model family");
     }
-    if (!fam->caps.supports_embed_policy && policy.embed != weights::DenseFormat::bf16) {
+    if (!fam->caps.supports_embed_policy && policy.embed != weights::QuantFormat::bf16) {
         throw std::invalid_argument(
             std::string(fam->name) +
             ": --layer-policy embed override is not supported on this model family");
     }
     if (!fam->caps.supports_per_layer_policy) {
-        const auto has_override = [&](const std::vector<weights::DenseFormat>& fmts) {
+        const auto has_override = [&](const std::vector<weights::QuantFormat>& fmts) {
             return std::any_of(fmts.begin(), fmts.end(),
-                               [&](weights::DenseFormat f) { return f != base_dense; });
+                               [&](weights::QuantFormat f) { return f != base_dense; });
         };
         if (has_override(policy.wproj) || has_override(policy.wo)) {
             throw std::invalid_argument(

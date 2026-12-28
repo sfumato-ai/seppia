@@ -1,7 +1,7 @@
 #include "core/os.h"
-#include "models/common/qcache.h"
+#include "weights/qcache.h"
 
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/parse.h"
@@ -17,7 +17,7 @@
 #include <unordered_set>
 #include <utility>
 
-namespace seppia::qcache {
+namespace seppia::weights::qcache {
 namespace {
 
 std::mutex g_cfg_mu;
@@ -93,8 +93,8 @@ constexpr uint64_t entry_id(uint32_t role, int32_t layer) noexcept {
     return (static_cast<uint64_t>(role) << 32) | static_cast<uint64_t>(static_cast<uint32_t>(layer));
 }
 
-bool is_row_quant_format(weights::DenseFormat fmt) noexcept {
-    return fmt == weights::DenseFormat::int8 || fmt == weights::DenseFormat::fp8;
+bool is_row_quant_format(weights::QuantFormat fmt) noexcept {
+    return fmt == weights::QuantFormat::int8 || fmt == weights::QuantFormat::fp8;
 }
 
 bool write_all(std::FILE* fp, const void* data, std::size_t bytes) noexcept {
@@ -188,7 +188,7 @@ uint64_t fingerprint(const std::filesystem::path& model_path,
     return h;
 }
 
-uint64_t key(uint64_t model_fingerprint, weights::DenseFormat format) noexcept {
+uint64_t key(uint64_t model_fingerprint, weights::QuantFormat format) noexcept {
     return key(model_fingerprint, static_cast<uint64_t>(format));
 }
 
@@ -247,7 +247,7 @@ std::optional<Archive> load(const std::filesystem::path& file_path, uint64_t exp
         std::memcpy(&rec, mapped.data() + sizeof(Header) + static_cast<std::size_t>(i) * sizeof(EntryRecord),
                     sizeof(EntryRecord));
 
-        const auto fmt = static_cast<weights::DenseFormat>(rec.format);
+        const auto fmt = static_cast<weights::QuantFormat>(rec.format);
         if (!is_row_quant_format(fmt) || rec.rows <= 0 || rec.cols <= 0) return std::nullopt;
 
         const uint64_t expect_data = static_cast<uint64_t>(rec.rows) * static_cast<uint64_t>(rec.cols);

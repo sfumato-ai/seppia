@@ -153,16 +153,16 @@ __device__ __forceinline__ void quant_q4_lane_pair(const float (&v_lo)[4], const
     q_pack = pack;
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 __device__ __forceinline__ void decode_s8tc_word4(uint32_t word, float dw, float dm, bool hi_half,
                                                   float (&out)[4]) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        if constexpr (Fmt == weights::DenseFormat::q6_k || Fmt == weights::DenseFormat::q3_k) {
+        if constexpr (Fmt == weights::QuantFormat::q6_k || Fmt == weights::QuantFormat::q3_k) {
             const int8_t b = static_cast<int8_t>((word >> (j * 8)) & 0xFFu);
             out[j] = (hi_half ? dm : dw) * static_cast<float>(b);
-        } else if constexpr (Fmt == weights::DenseFormat::q4_k ||
-                             Fmt == weights::DenseFormat::q5_k) {
+        } else if constexpr (Fmt == weights::QuantFormat::q4_k ||
+                             Fmt == weights::QuantFormat::q5_k) {
             const int b = static_cast<int>((word >> (j * 8)) & 0xFFu);
             out[j] = fmaf(dw, static_cast<float>(b), -dm);
         } else {
@@ -172,7 +172,7 @@ __device__ __forceinline__ void decode_s8tc_word4(uint32_t word, float dw, float
     }
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 __global__ void __launch_bounds__(128)
 repack_row_major_to_q4_tiles_kernel(weights::Dense w, int max_rows,
                                     Q4BlockTile* __restrict__ dst_tiles) {
@@ -218,7 +218,7 @@ repack_row_major_to_q4_tiles_kernel(weights::Dense w, int max_rows,
     store_q4_block_paired(dst_tiles, tile_idx, n_blks, blk, lane, gid, gth, q0, q1, d0, d1);
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 __global__ void __launch_bounds__(128)
 repack_s8tc_to_q4_tiles_kernel(const uint8_t* __restrict__ src_tiles, int max_rows, int cols,
                                Q4BlockTile* __restrict__ dst_tiles) {
@@ -315,7 +315,7 @@ __device__ __forceinline__ void q4_hot_tail_epilogue(
     }
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 __global__ void __launch_bounds__(128, 4)
 q4_hot_tail_row_major_kernel(weights::Dense w, const __nv_bfloat16* __restrict__ x, int m,
                              int total_vocab, int top_k, float* __restrict__ stage_vals,
@@ -451,7 +451,7 @@ q4_hot_tail_row_major_kernel(weights::Dense w, const __nv_bfloat16* __restrict__
                          stage_vals, stage_ids);
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 __global__ void __launch_bounds__(128, 4)
 q4_hot_tail_s8tc_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ row_map,
                         int cols, const __nv_bfloat16* __restrict__ x, int m, int total_vocab,
@@ -833,7 +833,7 @@ bool supports_compact_q4_head_base(const weights::Dense& w) noexcept {
         return seppia::kernels::dense::s8tc_supports_format(w.format);
     }
     if (w.layout != weights::DenseLayout::row_major) return false;
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
     switch (w.format) {
         case F::bf16:
             return true;
@@ -875,20 +875,20 @@ bool supports_compact_q4_head_base(const weights::Dense& w) noexcept {
     }
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 void launch_repack_row_major_fmt(const weights::Dense& w, int max_rows, Q4BlockTile* dst,
                                  dim3 grid, Stream stream) {
     repack_row_major_to_q4_tiles_kernel<Fmt><<<grid, 128, 0, stream>>>(w, max_rows, dst);
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 void launch_repack_s8tc_fmt(const weights::Dense& w, int max_rows, Q4BlockTile* dst, dim3 grid,
                             Stream stream) {
     repack_s8tc_to_q4_tiles_kernel<Fmt><<<grid, 128, 0, stream>>>(
         static_cast<const uint8_t*>(w.data), max_rows, w.cols, dst);
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 void launch_q4_hot_tail_row_major_fmt(const weights::Dense& hot_w, const __nv_bfloat16* x, int m,
                                       int total_vocab, int top_k, float* stage_vals,
                                       int32_t* stage_ids, int start_row, int chunk_offset,
@@ -898,7 +898,7 @@ void launch_q4_hot_tail_row_major_fmt(const weights::Dense& hot_w, const __nv_bf
                           stage_ids, start_row, chunk_offset, total_chunks, 0u));
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 void launch_q4_hot_tail_s8tc_fmt(const weights::Dense& hot_w, const __nv_bfloat16* x, int m,
                                  int total_vocab, int top_k, float* stage_vals,
                                  int32_t* stage_ids, int start_row, int chunk_offset,
@@ -916,7 +916,7 @@ void launch_q4_hot_tail(const __nv_bfloat16* x, int m, int prefix_vocab,
     if (hot_blocks <= 0) return;
     const int m_chunks = (m + 7) >> 3;
     const dim3 grid(static_cast<unsigned>(hot_blocks), static_cast<unsigned>(m_chunks));
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
     if (hot_w.layout == weights::DenseLayout::s8tc_16x32) {
         switch (hot_w.format) {
             case F::q4_0: launch_q4_hot_tail_s8tc_fmt<F::q4_0>(hot_w, x, m, total_vocab, top_k, stage_vals, stage_ids, prefix_vocab, q4_blocks, total_chunks, grid, stream); break;
@@ -1033,7 +1033,7 @@ void repack_to_q4_tiles(const weights::Dense& w, int max_rows, void* dst_q4_tile
     const int n_tiles = (max_rows + 15) >> 4;
     const dim3 grid(static_cast<unsigned>((n_tiles * n_blks + 3) / 4));
     auto* dst = static_cast<Q4BlockTile*>(dst_q4_tiles);
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
     if (w.layout == weights::DenseLayout::s8tc_16x32) {
         switch (w.format) {
             case F::q4_0: launch_repack_s8tc_fmt<F::q4_0>(w, max_rows, dst, grid, stream); break;
@@ -1100,7 +1100,7 @@ void q4_lm_head_topk(const __nv_bfloat16* x, int m, int k, const void* q4_tiles,
                  "dflash2::q4_lm_head_topk: invalid shape");
     const int nblocks = k >> 5;
     const bool pdl = pdl_device_enabled();
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     const auto* tiles = static_cast<const Q4BlockTile*>(q4_tiles);
     const int q4_blocks = q4_topk_blocks(prefix_vocab);
     const int hot_blocks = q4_hot_tail_blocks(total_vocab - prefix_vocab);

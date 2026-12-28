@@ -12,7 +12,7 @@ namespace {
 
 using namespace detail;
 
-template <int kH, int kI, int kExperts, ExpertFormat k_fmt, bool k_split,
+template <int kH, int kI, int kExperts, QuantFormat k_fmt, bool k_split,
           bool k_loop, bool k_softcap>
 __global__ void __launch_bounds__((kH / 128) * 32, 1)
 moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
@@ -47,16 +47,16 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
             on ? reinterpret_cast<const uint8_t*>(x + static_cast<std::size_t>(g) * k_k + 32 * chunk)
                : nullptr;
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if constexpr (k_fmt == ExpertFormat::q3_k || k_fmt == ExpertFormat::q6_k) {
+        if constexpr (k_fmt == QuantFormat::q3_k || k_fmt == QuantFormat::q6_k) {
             constexpr std::size_t k_blk_bytes =
-                (k_fmt == ExpertFormat::q3_k) ? sizeof(BlockQ3_K) : sizeof(BlockQ6_K);
+                (k_fmt == QuantFormat::q3_k) ? sizeof(BlockQ3_K) : sizeof(BlockQ6_K);
             const int sb = chunk >> 3;
             const int sub = chunk & 7;
             const uint8_t* blk0 = w + row0 * k_rb + static_cast<std::size_t>(sb) * k_blk_bytes;
             const uint8_t* blk1 = w + row1 * k_rb + static_cast<std::size_t>(sb) * k_blk_bytes;
             float ds0_0 = 0.0f, ds0_1 = 0.0f;
             float ds1_0 = 0.0f, ds1_1 = 0.0f;
-            if constexpr (k_fmt == ExpertFormat::q3_k) {
+            if constexpr (k_fmt == QuantFormat::q3_k) {
                 decode_q3_k_scales(blk0, sub, ds0_0, ds0_1);
                 decode_q3_k_scales(blk1, sub, ds1_0, ds1_1);
             } else {
@@ -67,7 +67,7 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
             for (int v = 0; v < 4; ++v) {
                 uint32_t a0[4];
                 uint32_t a1[4];
-                if constexpr (k_fmt == ExpertFormat::q3_k) {
+                if constexpr (k_fmt == QuantFormat::q3_k) {
                     decode_q3_k_quarter8(blk0, sub, v, (v < 2) ? ds0_0 : ds0_1, a0);
                     decode_q3_k_quarter8(blk1, sub, v, (v < 2) ? ds1_0 : ds1_1, a1);
                 } else {
@@ -98,7 +98,7 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
                 mma_m16n8k16_bf16(d, am1, qx.z, qx.w);
             }
         }
-        if constexpr (k_fmt != ExpertFormat::nvfp4) {
+        if constexpr (k_fmt != QuantFormat::nvfp4) {
             if (wfactor != nullptr) {
                 const float wf = ld_ro_weight_f32(wfactor + e);
 #pragma unroll
@@ -121,7 +121,7 @@ void validate_up_args(const uint16_t* x_bf16, int m, const int32_t* idx, const E
     if (expert.gate_up == GateUpLayout::nongated) {
         SEPPIA_CHECK(delta_gu == nullptr, "moe::up: nongated MoE does not support gate_up delta");
     }
-    const ExpertFormat fmt = expert.w13_format;
+    const QuantFormat fmt = expert.w13_format;
     Expert up_ex = expert;
     up_ex.w2_format = fmt;
     up_ex.w2_layout = (expert.w13_layout == ExpertLayout::s8tc_16x256)
@@ -133,19 +133,19 @@ void validate_up_args(const uint16_t* x_bf16, int m, const int32_t* idx, const E
     SEPPIA_CHECK(x_bf16 != nullptr && idx != nullptr && expert.w13 != nullptr &&
                      out_bf16 != nullptr,
                  "moe::up: null argument");
-    SEPPIA_CHECK(fmt != ExpertFormat::exl3, "moe::up: exl3 requires exl3_up_down_slots");
-    if (fmt == ExpertFormat::nvfp4) {
+    SEPPIA_CHECK(fmt != QuantFormat::exl3, "moe::up: exl3 requires exl3_up_down_slots");
+    if (fmt == QuantFormat::nvfp4) {
         SEPPIA_CHECK(expert.w13_scale != nullptr && expert.w13_factor != nullptr,
                      "moe::up: nvfp4 requires w13_scale and w13_factor");
-    } else if (fmt == ExpertFormat::mxfp8) {
+    } else if (fmt == QuantFormat::mxfp8) {
         SEPPIA_CHECK(expert.w13_scale != nullptr, "moe::up: mxfp8 requires w13_scale");
-    } else if (fmt == ExpertFormat::mxfp8_block32) {
+    } else if (fmt == QuantFormat::mxfp8_block32) {
         SEPPIA_CHECK(expert.w13_scale != nullptr, "moe::up: mxfp8_block32 requires w13_scale");
         SEPPIA_CHECK((shape.hidden % 32) == 0 && (shape.inter % 32) == 0,
                      "moe::up: mxfp8_block32 requires hidden and inter divisible by 32");
         SEPPIA_CHECK(expert.gate_up != GateUpLayout::interleaved,
                      "moe::up: mxfp8_block32 requires split or nongated layout");
-    } else if (fmt == ExpertFormat::fp8_block) {
+    } else if (fmt == QuantFormat::fp8_block) {
         SEPPIA_CHECK(expert.w13_scale != nullptr, "moe::up: fp8_block requires w13_scale");
         SEPPIA_CHECK((shape.hidden % 128) == 0 && (shape.inter % 128) == 0,
                      "moe::up: fp8_block requires hidden and inter divisible by 128");
@@ -165,7 +165,7 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
              uint16_t* out_bf16, const LaunchConfig& policy, cudaStream_t stream,
              const float2* delta_gu, float swiglu_limit) {
     using D = MoeDims<kH, kI, kExperts>;
-    const ExpertFormat fmt = expert.w13_format;
+    const QuantFormat fmt = expert.w13_format;
 
     const bool split = expert.gate_up == GateUpLayout::split;
     const bool enable_pdl = policy.pdl;
@@ -198,8 +198,8 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
         }
     }
     dispatch_expert_format(fmt, [&](auto fmt_tag) {
-        constexpr ExpertFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
-        if constexpr (is_fast_expert_format(k_f) || k_f == ExpertFormat::nvfp4) {
+        constexpr QuantFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
+        if constexpr (is_fast_expert_format(k_f) || k_f == QuantFormat::nvfp4) {
             SEPPIA_UNREACHABLE();
         } else if constexpr (kH % expert_block_qk(k_f) == 0) {
             const auto* w = static_cast<const uint8_t*>(expert.w13);
@@ -321,7 +321,7 @@ __global__ void dequant_mxfp4_col_g32_kernel(const uint8_t* __restrict__ codes,
     dst[3] = src_v[3];
 }
 
-template <ExpertFormat k_fmt, bool k_s8tc = false>
+template <QuantFormat k_fmt, bool k_s8tc = false>
 __global__ void dequant_chunk32_kernel(const uint8_t* __restrict__ codes,
                                        const void* __restrict__ scales,
                                        const float* __restrict__ factor,
@@ -346,7 +346,7 @@ __global__ void dequant_chunk32_kernel(const uint8_t* __restrict__ codes,
         decode_row_chunk32<k_fmt>(codes + global_row * rb, scales, factor, e, global_row, cols,
                                   chunk, packed);
     }
-    if constexpr (k_fmt != ExpertFormat::nvfp4) {
+    if constexpr (k_fmt != QuantFormat::nvfp4) {
         if (factor != nullptr) {
             const float wf = factor[e];
 #pragma unroll
@@ -363,7 +363,7 @@ __global__ void dequant_chunk32_kernel(const uint8_t* __restrict__ codes,
     }
 }
 
-template <ExpertFormat k_fmt, UpActMode k_act, bool k_s8tc = false>
+template <QuantFormat k_fmt, UpActMode k_act, bool k_s8tc = false>
 __global__ void __launch_bounds__(256, 1)
 moe_up_runtime_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
                       const uint8_t* __restrict__ w, const void* __restrict__ ws,
@@ -427,7 +427,7 @@ moe_up_runtime_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
     float up = 0.0f;
     if constexpr (!k_nongated) up = warp_reduce_sum(acc_u);
     if (lane == 0) {
-        if constexpr (k_fmt != ExpertFormat::nvfp4) {
+        if constexpr (k_fmt != QuantFormat::nvfp4) {
             const float wf = expert_factor(wfactor, e);
             gate *= wf;
             up *= wf;
@@ -450,7 +450,7 @@ moe_up_runtime_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
     pdl_trigger();
 }
 
-template <ExpertFormat k_f>
+template <QuantFormat k_f>
 void launch_up_runtime_s8tc(dim3 grid, const uint16_t* x_bf16, const int32_t* idx, const uint8_t* w,
                             const float* wfactor, UpActMode act_mode, bool enable_pdl,
                             const Shape& shape, uint16_t* out_bf16, const float2* delta_gu,
@@ -467,7 +467,7 @@ void launch_up_runtime_s8tc(dim3 grid, const uint16_t* x_bf16, const int32_t* id
 void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
                 uint16_t* out_bf16, const LaunchConfig& policy, const Shape& shape,
                 cudaStream_t stream, const float2* delta_gu) {
-    const ExpertFormat fmt = expert.w13_format;
+    const QuantFormat fmt = expert.w13_format;
     const auto* w = static_cast<const uint8_t*>(expert.w13);
     const UpActMode act_mode = resolve_up_act_mode(expert.gate_up, shape);
     const dim3 grid(static_cast<unsigned>(math::ceil_div(shape.inter, 8)),
@@ -494,15 +494,16 @@ void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert&
 
 }  // namespace
 
-UpPath pick_up_path(const Expert& expert, int m, const Shape& shape, const float2* delta_gu,
+UpPath pick_up_path(const Expert& expert, int m, const Shape& shape, const Float2* delta_gu,
                     const Workspace* ws) noexcept {
+    const float2* delta_f2 = as_float2(delta_gu);
     const bool valid_act = is_supported_moe_act_layout(expert.gate_up, shape.act);
     const bool gated_swiglu =
-        (expert.gate_up != GateUpLayout::nongated && shape.act == MoeAct::swiglu);
+        (expert.gate_up != GateUpLayout::nongated && shape.act == Activation::swiglu);
     if (expert.w13_layout == ExpertLayout::s8tc_16x256) {
         if (!valid_act || shape.top_k <= 0 || shape.top_k > 64 ||
-            !supports_moe_s8tc_gate_up(expert.w13_format, expert.gate_up, shape.inter,
-                                       shape.hidden)) {
+            !weights::supports_moe_s8tc_gate_up(expert.w13_format, expert.gate_up, shape.inter,
+                                                shape.hidden)) {
             return UpPath::runtime;
         }
         const int max_m_chunk = std::max(1, 64 / shape.top_k);
@@ -513,21 +514,21 @@ UpPath pick_up_path(const Expert& expert, int m, const Shape& shape, const float
         }
         return UpPath::s8tc;
     }
-    if (valid_act && expert.w13_format == ExpertFormat::nvfp4 &&
+    if (valid_act && expert.w13_format == QuantFormat::nvfp4 &&
         static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) <=
             static_cast<std::size_t>(k_nvfp4_max_slots) &&
         (shape.hidden % 32) == 0) {
         return UpPath::nvfp4_bf16tc;
     }
-    if (detail::supports_mxfp4_up_decode(expert, m, shape, delta_gu)) {
+    if (detail::supports_mxfp4_up_decode(expert, m, shape, delta_f2)) {
         return UpPath::mxfp4_decode;
     }
-    if (detail::supports_iq_dp4a_up_decode(expert, m, shape, delta_gu, ws)) {
+    if (detail::supports_iq_dp4a_up_decode(expert, m, shape, delta_f2, ws)) {
         return UpPath::iq_dp4a;
     }
-    if (gated_swiglu && expert.w13_format != ExpertFormat::nvfp4 &&
+    if (gated_swiglu && expert.w13_format != QuantFormat::nvfp4 &&
         !(detail::is_fast_expert_format(expert.w13_format) && expert.w13_factor != nullptr) &&
-        shape.tile_spec() != MoeTileSpec::generic && m <= k_max_m) {
+        has_specialized_fast_tile(shape) && m <= k_max_m) {
         return UpPath::fast_tile;
     }
     return UpPath::runtime;
@@ -535,11 +536,12 @@ UpPath pick_up_path(const Expert& expert, int m, const Shape& shape, const float
 
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
         uint16_t* out_bf16, const LaunchConfig& policy, cudaStream_t stream,
-        const Shape& shape, const float2* delta_gu, const Workspace* ws) {
-    validate_up_args(x_bf16, m, idx, expert, out_bf16, shape, delta_gu);
+        const Shape& shape, const Float2* delta_gu, const Workspace* ws) {
+    const float2* delta_f2 = as_float2(delta_gu);
+    validate_up_args(x_bf16, m, idx, expert, out_bf16, shape, delta_f2);
     switch (pick_up_path(expert, m, shape, delta_gu, ws)) {
         case UpPath::s8tc:
-            detail::up_s8tc(x_bf16, m, idx, expert, out_bf16, policy, stream, shape, delta_gu, ws);
+            detail::up_s8tc(x_bf16, m, idx, expert, out_bf16, policy, stream, shape, delta_f2, ws);
             return;
         case UpPath::nvfp4_bf16tc:
             up_nvfp4_bf16tc(x_bf16, m, idx, expert, out_bf16, ws, policy, stream, shape, delta_gu);
@@ -555,7 +557,7 @@ void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
                 using D = decltype(dims);
                 dispatch_bool(shape.softcap_act, [&](auto soft_c) {
                     up_impl<D::k_h, D::k_i, D::k_experts, decltype(soft_c)::value>(
-                        x_bf16, m, idx, expert, out_bf16, policy, stream, delta_gu,
+                        x_bf16, m, idx, expert, out_bf16, policy, stream, delta_f2,
                         shape.swiglu_limit);
                 });
             });
@@ -565,7 +567,7 @@ void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
                 perf::state().note("moe_up_runtime_fallback",
                                    "accelerated MoE format fell back to runtime decode kernel");
             }
-            up_runtime(x_bf16, m, idx, expert, out_bf16, policy, shape, stream, delta_gu);
+            up_runtime(x_bf16, m, idx, expert, out_bf16, policy, shape, stream, delta_f2);
             return;
     }
     SEPPIA_UNREACHABLE();
@@ -573,7 +575,7 @@ void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
 
 void dequant_experts(const void* codes, const void* scales, const float* factor,
                      const int32_t* experts, int n, int rows, int cols,
-                     ExpertFormat format, uint16_t* out_bf16, cudaStream_t stream,
+                     QuantFormat format, uint16_t* out_bf16, cudaStream_t stream,
                      ExpertLayout layout) {
     SEPPIA_CHECK(n >= 0 && rows > 0 && cols > 0, "moe::dequant_experts: invalid dimensions");
     if (n == 0) return;
@@ -599,7 +601,7 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
     }
 
     if (layout == ExpertLayout::mxfp4_col_g32) {
-        SEPPIA_CHECK(format == ExpertFormat::mxfp4 && (rows % 128) == 0 && (cols % 32) == 0,
+        SEPPIA_CHECK(format == QuantFormat::mxfp4 && (rows % 128) == 0 && (cols % 32) == 0,
                      "moe::dequant_experts: unsupported mxfp4_col_g32 format or shape");
         const int64_t total_chunks = static_cast<int64_t>(n) * rows * (cols / 32);
         const unsigned grid = static_cast<unsigned>((total_chunks + k_threads - 1) / k_threads);
@@ -609,7 +611,7 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
         return;
     }
 
-    if (format == ExpertFormat::nvfp4) {
+    if (format == QuantFormat::nvfp4) {
         SEPPIA_CHECK(scales != nullptr && factor != nullptr,
                      "moe::dequant_experts: nvfp4 requires scales and factor");
         const int64_t bpe = static_cast<int64_t>(rows) * (cols / 16);
@@ -621,7 +623,7 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    if (format == ExpertFormat::mxfp8) {
+    if (format == QuantFormat::mxfp8) {
         SEPPIA_CHECK(scales != nullptr, "moe::dequant_experts: mxfp8 requires scales");
         const int64_t bpe = static_cast<int64_t>(rows) * (cols / 32);
         const int64_t total = static_cast<int64_t>(n) * bpe;
@@ -633,12 +635,12 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
         return;
     }
 
-    if (format == ExpertFormat::mxfp8_block32) {
+    if (format == QuantFormat::mxfp8_block32) {
         SEPPIA_CHECK(scales != nullptr, "moe::dequant_experts: mxfp8_block32 requires scales");
         SEPPIA_CHECK((rows % 32) == 0 && (cols % 32) == 0,
                      "moe::dequant_experts: mxfp8_block32 requires rows and cols divisible by 32");
     }
-    if (format == ExpertFormat::fp8_block) {
+    if (format == QuantFormat::fp8_block) {
         SEPPIA_CHECK(scales != nullptr, "moe::dequant_experts: fp8_block requires scales");
         SEPPIA_CHECK((rows % 128) == 0 && (cols % 128) == 0,
                      "moe::dequant_experts: fp8_block requires rows and cols divisible by 128");
@@ -648,8 +650,8 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
     const unsigned grid = static_cast<unsigned>((total_chunks + k_threads - 1) / k_threads);
     const auto* c = static_cast<const uint8_t*>(codes);
     dispatch_expert_format(format, [&](auto fmt_tag) {
-        constexpr ExpertFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
-        if constexpr (k_f != ExpertFormat::nvfp4 && k_f != ExpertFormat::mxfp8) {
+        constexpr QuantFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
+        if constexpr (k_f != QuantFormat::nvfp4 && k_f != QuantFormat::mxfp8) {
             dequant_chunk32_kernel<k_f><<<grid, k_threads, 0, stream>>>(
                 c, scales, factor, experts, rows, cols, out_bf16, total_chunks);
         } else {

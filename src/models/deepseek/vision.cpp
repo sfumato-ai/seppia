@@ -2,7 +2,7 @@
 
 #include "core/bump.h"
 #include "core/check.h"
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "cuda/check.h"
 #include "core/os.h"
 #include "image/image.h"
@@ -23,10 +23,10 @@
 namespace seppia::models::deepseek {
 namespace {
 
-void load_bf16_matrix(const checkpoint::Bundle& b, std::initializer_list<std::string_view> names,
+void load_bf16_matrix(const weights::checkpoint::Bundle& b, std::initializer_list<std::string_view> names,
                       std::size_t rows, std::size_t cols, std::byte* dst) {
     const std::size_t n = rows * cols;
-    const checkpoint::TensorInfo* ti = vision_host::find_first(b, names);
+    const weights::checkpoint::TensorInfo* ti = vision_host::find_first(b, names);
     if (ti == nullptr) {
         std::memset(dst, 0, n * sizeof(uint16_t));
         return;
@@ -36,9 +36,9 @@ void load_bf16_matrix(const checkpoint::Bundle& b, std::initializer_list<std::st
     for (std::size_t i = 0; i < n; ++i) out[i] = __float2bfloat16_rn(vals[i]);
 }
 
-void load_f32_vec(const checkpoint::Bundle& b, std::initializer_list<std::string_view> names,
+void load_f32_vec(const weights::checkpoint::Bundle& b, std::initializer_list<std::string_view> names,
                   std::size_t n, float fill_val, std::byte* dst) {
-    const checkpoint::TensorInfo* ti = vision_host::find_first(b, names);
+    const weights::checkpoint::TensorInfo* ti = vision_host::find_first(b, names);
     auto* out = reinterpret_cast<float*>(dst);
     if (ti == nullptr) {
         std::fill_n(out, n, fill_val);
@@ -55,7 +55,7 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConf
                              Stream stream, bool allow_resident,
                              std::optional<vision_host::Layout> grant)
     : cfg_(vcfg), llm_hidden_(llm_hidden), facts_(facts), paths_(paths), stream_(stream) {
-    checkpoint::Bundle bundle(path);
+    weights::checkpoint::Bundle bundle(path);
     SEPPIA_CHECK(vision_host::find_first(bundle, {"vision_model.patch_embed.proj.weight",
                                                   "vision_tower.patch_embed.weight",
                                                   "v.patch_embd.weight"}) != nullptr,

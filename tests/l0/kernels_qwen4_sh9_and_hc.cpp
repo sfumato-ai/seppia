@@ -77,7 +77,7 @@ bool test_sh9_hc_post_combine_pdl_and_graph_parity(const GpuContext& ctx, Rng& r
     constexpr moe::Shape sh{k_hidden, k_inter, k_experts, k_top_k, false};
     const Stream stream = ctx.stream.get();
 
-    const auto iq_sp = weights::expert_spec(weights::ExpertFormat::iq4_xs);
+    const auto iq_sp = weights::format_spec(weights::QuantFormat::iq4_xs);
     const std::size_t w13_row_b = static_cast<std::size_t>(k_hidden / iq_sp.qk) * iq_sp.block_bytes;
     const std::size_t w2_row_b = static_cast<std::size_t>(k_inter / iq_sp.qk) * iq_sp.block_bytes;
     std::vector<uint8_t> h_w13(sz(k_experts, 2 * k_inter) * w13_row_b);
@@ -86,22 +86,22 @@ bool test_sh9_hc_post_combine_pdl_and_graph_parity(const GpuContext& ctx, Rng& r
     for (auto& b : h_w2) b = static_cast<uint8_t>(rng.uniform(1, 250));
     DeviceArray<uint8_t> d_w13(h_w13), d_w2(h_w2);
     moe::repack_s8tc_inplace(d_w13.get(), k_experts, 2 * k_inter, k_hidden,
-                             weights::ExpertFormat::iq4_xs, stream);
+                             weights::QuantFormat::iq4_xs, stream);
     moe::repack_s8tc_inplace(d_w2.get(), k_experts, k_hidden, k_inter,
-                             weights::ExpertFormat::iq4_xs, stream);
+                             weights::QuantFormat::iq4_xs, stream);
 
     weights::Expert ex{};
     ex.w13 = d_w13.get();
     ex.w2 = d_w2.get();
-    ex.w13_format = weights::ExpertFormat::iq4_xs;
-    ex.w2_format = weights::ExpertFormat::iq4_xs;
+    ex.w13_format = weights::QuantFormat::iq4_xs;
+    ex.w2_format = weights::QuantFormat::iq4_xs;
     ex.w13_layout = weights::ExpertLayout::s8tc_16x256;
     ex.w2_layout = weights::ExpertLayout::s8tc_16x256;
     ex.gate_up = weights::GateUpLayout::split;
 
-    const DenseMat rg = make_dense(rng, k_inter, k_hidden, weights::DenseFormat::q8_0, 0.03);
-    const DenseMat ru = make_dense(rng, k_inter, k_hidden, weights::DenseFormat::q8_0, 0.03);
-    const DenseMat rd = make_dense(rng, k_hidden, k_inter, weights::DenseFormat::q8_0, 0.03);
+    const DenseMat rg = make_dense(rng, k_inter, k_hidden, weights::QuantFormat::q8_0, 0.03);
+    const DenseMat ru = make_dense(rng, k_inter, k_hidden, weights::QuantFormat::q8_0, 0.03);
+    const DenseMat rd = make_dense(rng, k_hidden, k_inter, weights::QuantFormat::q8_0, 0.03);
     DeviceArray<uint8_t> dq_g, dq_u, dq_d;
     DeviceArray<uint16_t> ds_g, ds_u, ds_d;
     const weights::Dense wg = pack_split_q8(rg, dq_g, ds_g);
@@ -142,10 +142,12 @@ bool test_sh9_hc_post_combine_pdl_and_graph_parity(const GpuContext& ctx, Rng& r
                 DeviceArray<uint8_t> d_ws(ws_b);
                 const moe::Workspace ws{d_ws.get(), d_ws.bytes(), nullptr, 0};
 
+                TestQ8Workspace q8_ws(stream);
                 if (x_q8_ready) {
-                    dense::prepare_q8_1(dx.get(), m, k_hidden, false, stream, 0);
+                    dense::prepare_q8_1(dx.get(), m, k_hidden, false, q8_ws.view(), stream, 0);
                 }
-                const auto q8 = x_q8_ready ? dense::q8_1_scratch(0) : dense::Q8Scratch{};
+                const auto q8 =
+                    x_q8_ready ? dense::q8_1_scratch(q8_ws.view(), 0) : dense::Q8Scratch{};
 
                 auto run_chain = [&](const moe::LaunchConfig& pol,
                                      DeviceArray<uint16_t>& hc_st,
@@ -223,18 +225,18 @@ bool test_wide_hc_t9_to_63_and_multilayer_cache(const GpuContext& ctx, Rng& rng)
         hc.down.scales = sc;
         hc.down.rows = k_lr;
         hc.down.cols = k_hc_dim;
-        hc.down.format = weights::DenseFormat::fp8;
+        hc.down.format = weights::QuantFormat::fp8;
         hc.down.layout = weights::DenseLayout::row_major;
         hc.up.data = d0;
         hc.up.scales = sc;
         hc.up.rows = k_hc_dim;
         hc.up.cols = k_lr;
-        hc.up.format = weights::DenseFormat::fp8;
+        hc.up.format = weights::QuantFormat::fp8;
         hc.up.layout = weights::DenseLayout::row_major;
         hc.inject.data = d0;
         hc.inject.rows = k_hc;
         hc.inject.cols = k_hc_dim;
-        hc.inject.format = weights::DenseFormat::bf16;
+        hc.inject.format = weights::QuantFormat::bf16;
         hc.inject.layout = weights::DenseLayout::row_major;
 
         gpu::Facts f89 = ctx.facts;
@@ -274,24 +276,24 @@ bool test_wide_hc_t9_to_63_and_multilayer_cache(const GpuContext& ctx, Rng& rng)
             const auto raw_lo = mc.alloc<__nv_bfloat16>(t, plan.down_w.rows);
             if (plan.quant_mode == q4k::HcPrefillQuant::fp8) {
                 const nn::QuantAct qa =
-                    nn::QuantAct::fused(nn::QuantActKind::fp8, d0, sc, t, k_hc_dim);
+                    nn::QuantAct::fused(weights::ActMode::fp8, d0, sc, t, k_hc_dim);
                 lin.forward(mc, {nullptr, t, k_hc_dim}, raw_lo, &qa);
             } else {
                 lin.forward(mc, {reinterpret_cast<const __nv_bfloat16*>(d0), t, k_hc_dim}, raw_lo);
             }
         }
 
-        hc.down.format = weights::DenseFormat::int8;
-        hc.up.format = weights::DenseFormat::int8;
+        hc.down.format = weights::QuantFormat::int8;
+        hc.up.format = weights::QuantFormat::int8;
         for (int t : {8, 9, 15, 16, 17, 32, 33, 48, 63}) {
             const auto plan = q4::plan_hc_prefill(hc, true, t, k_hidden, k_hc, k_lr, f89, p89);
             SEPPIA_TEST_EQ(plan.supported, t >= 9);
             if (t >= 9) SEPPIA_TEST_EQ(plan.quant_mode, q4k::HcPrefillQuant::int8);
         }
 
-        hc.down.format = weights::DenseFormat::bf16;
+        hc.down.format = weights::QuantFormat::bf16;
         hc.down.scales = nullptr;
-        hc.up.format = weights::DenseFormat::bf16;
+        hc.up.format = weights::QuantFormat::bf16;
         hc.up.scales = nullptr;
         for (int t : {8, 9, 32, 33, 63}) {
             const auto plan = q4::plan_hc_prefill(hc, true, t, k_hidden, k_hc, k_lr, f89, p89);
@@ -299,8 +301,8 @@ bool test_wide_hc_t9_to_63_and_multilayer_cache(const GpuContext& ctx, Rng& rng)
             if (t >= 9) SEPPIA_TEST_EQ(plan.quant_mode, q4k::HcPrefillQuant::none);
         }
 
-        hc.down.format = weights::DenseFormat::q5_k;
-        hc.up.format = weights::DenseFormat::q5_k;
+        hc.down.format = weights::QuantFormat::q5_k;
+        hc.up.format = weights::QuantFormat::q5_k;
         SEPPIA_TEST_CHECK(
             !q4::plan_hc_prefill(hc, true, 197, k_hidden, k_hc, k_lr, f89, p89, 45).supported);
         SEPPIA_TEST_CHECK(
@@ -312,9 +314,9 @@ bool test_wide_hc_t9_to_63_and_multilayer_cache(const GpuContext& ctx, Rng& rng)
     }
 
     const std::vector<float> nw = rand_uniform_vec(rng, sz(k_hc_dim), 0.8, 1.2);
-    const DenseMat r_dn_bf = make_dense(rng, k_lr, k_hc_dim, weights::DenseFormat::bf16, 0.04);
-    const DenseMat r_up_bf = make_dense(rng, k_hc_dim, k_lr, weights::DenseFormat::bf16, 0.04);
-    const DenseMat r_inj_bf = make_dense(rng, k_hc, k_hc_dim, weights::DenseFormat::bf16, 0.04);
+    const DenseMat r_dn_bf = make_dense(rng, k_lr, k_hc_dim, weights::QuantFormat::bf16, 0.04);
+    const DenseMat r_up_bf = make_dense(rng, k_hc_dim, k_lr, weights::QuantFormat::bf16, 0.04);
+    const DenseMat r_inj_bf = make_dense(rng, k_hc, k_hc_dim, weights::QuantFormat::bf16, 0.04);
     DeviceArray<float> d_nw(nw);
 
     for (int t : {9, 15, 16, 17, 32, 33, 48, 63}) {
@@ -683,10 +685,10 @@ bool test_exl3_drafter_none_prefill_and_hc_head_parity(const GpuContext& ctx, bo
         cfg.facts.has_fp8 = false;
         cfg.facts.has_pdl = false;
         cfg.facts.has_block_scaled_mma = false;
-        cfg.profile.precision.dense = weights::DenseFormat::int8;
+        cfg.profile.precision.dense = weights::QuantFormat::int8;
         cfg.profile.precision.kv = kv::Format::int8;
         cfg.profile.precision.paths = ctx.paths;
-        cfg.profile.precision.paths.pdl = gpu::PdlMode::off;
+        cfg.profile.precision.paths.pdl = false;
         cfg.profile.prefill_chunk_tokens = fast ? 512 : 2048;
         cfg.max_ctx_tokens = prefill_len + 64;
         cfg.use_cuda_graphs = false;

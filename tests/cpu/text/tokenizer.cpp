@@ -1,4 +1,4 @@
-#include "core/gguf.h"
+#include "weights/io/gguf.h"
 #include "gguf_writer.h"
 #include "models/inkling2/prompt.h"
 #include "text/chat.h"
@@ -212,7 +212,7 @@ int main() {
             w.write_to(gguf_path);
         }
 
-        const seppia::gguf::File gfile(gguf_path);
+        const seppia::weights::gguf::File gfile(gguf_path);
         const Tokenizer gguf_tok = Tokenizer::from_gguf(gfile);
         const Tokenizer gguf_via_load = Tokenizer::load(gguf_path);
         check_gguf_load_paths(tmp.path(), gguf_tok.vocab_size());
@@ -309,7 +309,7 @@ int main() {
             w.pad_to(32);
             w.write_to(bad_gguf);
         }
-        const seppia::gguf::File bad_file(bad_gguf);
+        const seppia::weights::gguf::File bad_file(bad_gguf);
         SEPPIA_TEST_THROWS(Tokenizer::from_gguf(bad_file), std::invalid_argument);
         SEPPIA_TEST_THROWS(ChatFormat::from_gguf(bad_file, chat_dialect()), std::invalid_argument);
 
@@ -327,7 +327,7 @@ int main() {
             w.pad_to(32);
             w.write_to(q4_gguf_path);
         }
-        const seppia::gguf::File q4_gfile(q4_gguf_path);
+        const seppia::weights::gguf::File q4_gfile(q4_gguf_path);
         const Tokenizer q4_gguf_tok = Tokenizer::from_gguf(q4_gfile);
         SEPPIA_TEST_EQ(q4_gguf_tok.pre_tokenizer(), std::string_view("qwen35"));
         SEPPIA_TEST_CHECK(hf_tok.split_rule() == Tokenizer::SplitRule::gpt4_o200k);
@@ -910,7 +910,7 @@ int main() {
             spw.write_to(sp_gguf);
             bool sp_threw = false;
             try {
-                const seppia::gguf::File gf(sp_gguf);
+                const seppia::weights::gguf::File gf(sp_gguf);
                 (void)Tokenizer::from_gguf(gf);
             } catch (const std::exception& e) {
                 const std::string m = e.what();

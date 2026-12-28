@@ -764,7 +764,7 @@ void router_strip_8(const Router& args, const gpu::Facts& facts, const gpu::Path
         sub.active_rows_dev = nullptr;
         router(sub, facts, paths, stream);
     }
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+    const bool use_pdl = (paths.pdl) && facts.has_pdl;
     launch_router_mask_inactive(args.idx, args.wts, args.m, args.top_k, args.active_rows_dev,
                                 use_pdl, stream);
 }
@@ -812,9 +812,9 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
             args.workspace.counters != nullptr &&
             args.workspace.counter_bytes >= sizeof(uint32_t);
         if (fused_256_ok) {
-            const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+            const bool use_pdl = (paths.pdl) && facts.has_pdl;
             const bool use_l2 =
-                (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+                (paths.l2_evict_first) && facts.has_l2_evict_first;
             auto* xp = static_cast<const __nv_bfloat16*>(args.x_bf16);
             auto* wp = static_cast<const __nv_bfloat16*>(args.w_bf16);
             auto* ex_w = static_cast<const __nv_bfloat16*>(args.extra_row_w_bf16);
@@ -840,9 +840,9 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
             args.top_k <= common::k_max_generic_topk && args.extra_row_w_bf16 == nullptr &&
             args.workspace.counters != nullptr && args.workspace.counter_bytes >= sizeof(uint32_t);
         if (fused_atomic_ok) {
-            const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+            const bool use_pdl = (paths.pdl) && facts.has_pdl;
             const bool use_l2 =
-                (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+                (paths.l2_evict_first) && facts.has_l2_evict_first;
             common::dispatch_router_score(args.score, [&](auto sc_c) {
                 launch_router_fused_atomic_score<std::decay_t<decltype(sc_c)>::value>(
                     args, ws_logits, use_pdl, use_l2, stream);
@@ -852,7 +852,7 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
         if (vec_ok) {
             const int hidden_u4 = args.hidden >> 3;
             const bool use_l2 =
-                (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+                (paths.l2_evict_first) && facts.has_l2_evict_first;
             auto* xp = static_cast<const __nv_bfloat16*>(args.x_bf16);
             auto* wp = static_cast<const __nv_bfloat16*>(args.w_bf16);
             const dim3 grid(static_cast<unsigned>(args.experts),
@@ -888,7 +888,7 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
                 CUDA_CHECK(cudaGetLastError());
             } else {
                 weights::Dense ex{args.extra_row_w_bf16, nullptr, nullptr, nullptr, 1, args.hidden,
-                                  0, weights::DenseFormat::bf16};
+                                  0, weights::QuantFormat::bf16};
                 gemv_bf16(args.x_bf16, args.m, args.hidden, ex, args.extra_row_out_bf16, facts,
                           paths, stream);
             }
@@ -917,8 +917,8 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
                      "dense::router: workspace.counters too small");
     }
 
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_pdl = (paths.pdl) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     if (mode == gpu::GatesRouterPath::cluster_reduce) {
         if (pick_cluster_size_16_or_8() == 16) {
             (void)launch_router_sync<16, RouterSync::cluster_reduce>(args, facts.sms, use_pdl,

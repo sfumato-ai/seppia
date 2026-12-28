@@ -15,7 +15,7 @@
 #include "models/common/registry.h"
 #include "models/common/vision/layout.h"
 #include "models/common/reclaim.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 
 #include <cuda_runtime.h>
 
@@ -300,7 +300,7 @@ void Model::ensure_taps_capacity(int rows, int slots) {
         static_cast<std::size_t>(new_rows) * static_cast<std::size_t>(new_slots) *
         static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
     clear_all_graphs();
-    taps_arena_.resize(math::align_up(bytes, model::k_align_bytes), stream_.get());
+    taps_arena_.resize(math::align_up(bytes, weights::k_align_bytes), stream_.get());
     dev_taps_ = reinterpret_cast<uint16_t*>(taps_arena_.data());
     taps_capacity_rows_ = new_rows;
     taps_capacity_slots_ = new_slots;
@@ -357,9 +357,9 @@ model::GraphCaptureResult Model::run_step_graph(const model::StepKey& key, bool 
     };
     return model::run_step_graph(step_graphs_, key, run_cfg, step_io_, dev_step_in_, dev_step_out_,
                                  [&] {
-                                     nn::Ctx c = nn::Ctx::over(decode_scratch_.data(),
-                                                               decode_scratch_.capacity_bytes(),
-                                                               stream);
+                                     nn::Ctx c = nn::Ctx::over(
+                                         decode_scratch_.data(), decode_scratch_.capacity_bytes(),
+                                         stream, {}, {q8_workspace_.data(), q8_workspace_.bytes()});
                                      forward_step(c, key, bs);
                                  });
 }
@@ -379,7 +379,6 @@ const float* Model::run_step(int m) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "qwen35::run_step: invalid width");
     ensure_unpaged_kv_pages(last_input_pos_ + m);
     Stream stream = stream_.get();
-    kernels::dense::Q8WorkspaceScope q8_scope(q8_workspace_.data(), q8_workspace_.bytes());
     flush_pending_gdn_if_needed(stream);
     step_io_.wait_in_consumed();
 
@@ -417,7 +416,6 @@ void Model::run_greedy_step1() {
     ensure_pool_initialized();
     ensure_unpaged_kv_pages(last_input_pos_ + 1);
     Stream stream = stream_.get();
-    kernels::dense::Q8WorkspaceScope q8_scope(q8_workspace_.data(), q8_workspace_.bytes());
     flush_pending_gdn_if_needed(stream);
     step_io_.wait_in_consumed();
 
@@ -450,7 +448,6 @@ const float* Model::decode_logits(int32_t token, int position) {
 PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
     ensure_pool_initialized();
     Stream stream = stream_.get();
-    kernels::dense::Q8WorkspaceScope q8_scope(q8_workspace_.data(), q8_workspace_.bytes());
     flush_pending_gdn_if_needed(stream);
 
     const int total = static_cast<int>(req.tokens.size());
@@ -540,7 +537,8 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                     encoded_imgs.push_back(EncodedImage{
                         .begin = c_pos,
                         .end = c_pos + n_im,
-                        .emb = vision_->encode(im.rgb->data(), im.height_px, im.width_px),
+                        .emb = vision_->encode(im.rgb->data(), im.height_px, im.width_px,
+                                               {q8_workspace_.data(), q8_workspace_.bytes()}),
                     });
                 }
                 c_pos += n_im;
@@ -620,7 +618,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         if (has_images) {
             const std::size_t mb = static_cast<std::size_t>(n) * 3u * sizeof(int32_t);
             if (mrope_arena_.capacity_bytes() < mb) {
-                mrope_arena_.resize(math::align_up(mb, model::k_align_bytes), stream);
+                mrope_arena_.resize(math::align_up(mb, weights::k_align_bytes), stream);
             }
             CUDA_CHECK(cudaMemcpyAsync(mrope_arena_.data(),
                                        mrope_thw.data() + static_cast<std::size_t>(pos0) * 3u, mb,
@@ -640,7 +638,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                 for (int t = lo; t < hi; ++t) vis_rows.push_back(t - pos0);
             }
             if (!vis_rows.empty()) {
-                vis_stage.resize(math::align_up(vis_rows.size() * row_b, model::k_align_bytes));
+                vis_stage.resize(math::align_up(vis_rows.size() * row_b, weights::k_align_bytes));
                 auto* dst = reinterpret_cast<uint16_t*>(vis_stage.data());
                 std::size_t out_idx = 0;
                 for (const EncodedImage& ei : encoded_imgs) {

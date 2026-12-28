@@ -4,7 +4,7 @@
 #include "kernels/common/numerics.cuh"
 #include "kernels/common/nvfp4_quant.cuh"
 #include "kernels/common/quant_decode.cuh"
-#include "kernels/common/s8tc_moe_layout.h"
+#include "weights/tile_layout.h"
 #include "kernels/moe/common.cuh"
 #include "kernels/moe/nvfp4_decode.h"
 
@@ -402,21 +402,21 @@ __device__ __forceinline__ void decode_q6_k_quarter8(const uint8_t* blk, int sub
     }
 }
 
-template <ExpertFormat k_fmt>
+template <QuantFormat k_fmt>
 __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, const void* scales,
                                                    const float* factors, int expert_idx,
                                                    std::size_t global_row, int k_cols, int chunk32,
                                                    uint32_t (&out_bf16x2)[16]) {
-    if constexpr (k_fmt == ExpertFormat::nvfp4) {
+    if constexpr (k_fmt == QuantFormat::nvfp4) {
         const auto* sc_row = static_cast<const uint8_t*>(scales) +
                              global_row * static_cast<std::size_t>(k_cols / 16);
         FastChunk<0> ch;
         ch.q = *reinterpret_cast<const uint4*>(row_data + static_cast<std::size_t>(chunk32) * 16);
         ch.s = load_u16_unaligned(sc_row + static_cast<std::size_t>(chunk32) * 2);
         decode_fast_chunk(ch, factors[expert_idx], out_bf16x2);
-    } else if constexpr (k_fmt == ExpertFormat::mxfp8 || k_fmt == ExpertFormat::mxfp8_block32) {
+    } else if constexpr (k_fmt == QuantFormat::mxfp8 || k_fmt == QuantFormat::mxfp8_block32) {
         const std::size_t sc_row_idx =
-            (k_fmt == ExpertFormat::mxfp8_block32) ? (global_row >> 5) : global_row;
+            (k_fmt == QuantFormat::mxfp8_block32) ? (global_row >> 5) : global_row;
         const auto* sc_row = static_cast<const uint8_t*>(scales) +
                              sc_row_idx * static_cast<std::size_t>(k_cols / 32);
         FastChunk<1> ch;
@@ -424,7 +424,7 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
         ch.q1 = *reinterpret_cast<const uint4*>(row_data + static_cast<std::size_t>(chunk32) * 32 + 16);
         ch.s = sc_row[chunk32];
         decode_fast_chunk(ch, 1.0f, out_bf16x2);
-    } else if constexpr (k_fmt == ExpertFormat::bf16) {
+    } else if constexpr (k_fmt == QuantFormat::bf16) {
         const auto* src = reinterpret_cast<const uint4*>(row_data + static_cast<std::size_t>(chunk32) * 64);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -434,9 +434,9 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
             out_bf16x2[4 * i + 2] = q.z;
             out_bf16x2[4 * i + 3] = q.w;
         }
-    } else if constexpr (k_fmt == ExpertFormat::fp8 || k_fmt == ExpertFormat::fp8_block) {
+    } else if constexpr (k_fmt == QuantFormat::fp8 || k_fmt == QuantFormat::fp8_block) {
         const float sc =
-            (k_fmt == ExpertFormat::fp8_block)
+            (k_fmt == QuantFormat::fp8_block)
                 ? static_cast<const float*>(scales)[(global_row >> 7) *
                                                         static_cast<std::size_t>(k_cols >> 7) +
                                                     static_cast<std::size_t>(chunk32 >> 2)]
@@ -452,7 +452,7 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
             out_bf16x2[2 * w + 0] = pack_bf16x2(lo.x * sc, lo.y * sc);
             out_bf16x2[2 * w + 1] = pack_bf16x2(hi.x * sc, hi.y * sc);
         }
-    } else if constexpr (k_fmt == ExpertFormat::int8) {
+    } else if constexpr (k_fmt == QuantFormat::int8) {
         const float sc = scales != nullptr ? static_cast<const float*>(scales)[global_row] : 1.0f;
         const auto* src = reinterpret_cast<const int8_t*>(row_data + static_cast<std::size_t>(chunk32) * 32);
 #pragma unroll
@@ -460,10 +460,10 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
             out_bf16x2[i] = pack_bf16x2(static_cast<float>(src[2 * i]) * sc,
                                         static_cast<float>(src[2 * i + 1]) * sc);
         }
-    } else if constexpr (k_fmt == ExpertFormat::iq4_nl) {
+    } else if constexpr (k_fmt == QuantFormat::iq4_nl) {
         const uint8_t* blk = row_data + static_cast<std::size_t>(chunk32) * sizeof(BlockIQ4_NL);
         decode_iq4_chunk32(blk + 2, quant_f16_to_f32(load_u16_unaligned(blk)), out_bf16x2);
-    } else if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+    } else if constexpr (k_fmt == QuantFormat::iq4_xs) {
         const int sb = chunk32 >> 3;
         const int ib = chunk32 & 7;
         const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockIQ4_XS);
@@ -473,7 +473,7 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
         const int ls = static_cast<int>(((scales_l[ib >> 1] >> (4 * (ib & 1))) & 0x0Fu) |
                                         (((scales_h >> (2 * ib)) & 3u) << 4));
         decode_iq4_chunk32(blk + 8 + ib * 16, d * static_cast<float>(ls - 32), out_bf16x2);
-    } else if constexpr (k_fmt == ExpertFormat::q2_k) {
+    } else if constexpr (k_fmt == QuantFormat::q2_k) {
         const int sb = chunk32 >> 3;
         const int sub = chunk32 & 7;
         const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockQ2_K);
@@ -498,7 +498,7 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
             out_bf16x2[i] = pack_bf16x2(fmaf(dl, static_cast<float>(q0), ml),
                                         fmaf(dl, static_cast<float>(q1), ml));
         }
-    } else if constexpr (k_fmt == ExpertFormat::q3_k) {
+    } else if constexpr (k_fmt == QuantFormat::q3_k) {
         const int sb = chunk32 >> 3;
         const int sub = chunk32 & 7;
         const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockQ3_K);
@@ -512,8 +512,8 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
 #pragma unroll
             for (int i = 0; i < 4; ++i) out_bf16x2[4 * v + i] = tmp[i];
         }
-    } else if constexpr (k_fmt == ExpertFormat::q4_k || k_fmt == ExpertFormat::q5_k) {
-        constexpr bool k_q5 = (k_fmt == ExpertFormat::q5_k);
+    } else if constexpr (k_fmt == QuantFormat::q4_k || k_fmt == QuantFormat::q5_k) {
+        constexpr bool k_q5 = (k_fmt == QuantFormat::q5_k);
         const int sb = chunk32 >> 3, sub = chunk32 & 7;
         const uint8_t* blk =
             row_data + static_cast<std::size_t>(sb) * (k_q5 ? sizeof(BlockQ5_K) : sizeof(BlockQ4_K));
@@ -536,7 +536,7 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
             out_bf16x2[i] = pack_bf16x2(fmaf(d_sub, static_cast<float>(q0), neg_m),
                                         fmaf(d_sub, static_cast<float>(q1), neg_m));
         }
-    } else if constexpr (k_fmt == ExpertFormat::q6_k) {
+    } else if constexpr (k_fmt == QuantFormat::q6_k) {
         const int sb = chunk32 >> 3;
         const int sub = chunk32 & 7;
         const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockQ6_K);
@@ -550,7 +550,7 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
 #pragma unroll
             for (int i = 0; i < 4; ++i) out_bf16x2[4 * v + i] = tmp[i];
         }
-    } else if constexpr (k_fmt == ExpertFormat::mxfp4) {
+    } else if constexpr (k_fmt == QuantFormat::mxfp4) {
         const uint8_t* row_end =
             row_data + static_cast<std::size_t>(k_cols / 32) * sizeof(BlockMXFP4);
         const uint8_t* blk = row_data + static_cast<std::size_t>(chunk32) * sizeof(BlockMXFP4);
@@ -580,25 +580,25 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
         emit_word(q4.y, 2, 10);
         emit_word(q4.z, 4, 12);
         emit_word(q4.w, 6, 14);
-    } else if constexpr (k_fmt == ExpertFormat::q4_1) {
+    } else if constexpr (k_fmt == QuantFormat::q4_1) {
         decode_qdec_chunk32<BlockQ4_1, k_qk_q4_1, qdec::decode8_q4_1>(row_data, chunk32, out_bf16x2);
-    } else if constexpr (k_fmt == ExpertFormat::q5_1) {
+    } else if constexpr (k_fmt == QuantFormat::q5_1) {
         decode_qdec_chunk32<BlockQ5_1, k_qk_q5_1, qdec::decode8_q5_1>(row_data, chunk32, out_bf16x2);
-    } else if constexpr (k_fmt == ExpertFormat::q2_0) {
+    } else if constexpr (k_fmt == QuantFormat::q2_0) {
         decode_qdec_chunk32<BlockQ2_0, k_qk_q2_0, qdec::decode8_q2_0>(row_data, chunk32, out_bf16x2);
-    } else if constexpr (k_fmt == ExpertFormat::iq1_s) {
+    } else if constexpr (k_fmt == QuantFormat::iq1_s) {
         decode_qdec_chunk32<BlockIQ1_S, k_qk_iq1_s, qdec::decode8_iq1_s>(row_data, chunk32, out_bf16x2);
-    } else if constexpr (k_fmt == ExpertFormat::iq1_m) {
+    } else if constexpr (k_fmt == QuantFormat::iq1_m) {
         decode_qdec_chunk32<BlockIQ1_M, k_qk_iq1_m, qdec::decode8_iq1_m>(row_data, chunk32, out_bf16x2);
-    } else if constexpr (k_fmt == ExpertFormat::iq2_xxs) {
+    } else if constexpr (k_fmt == QuantFormat::iq2_xxs) {
         decode_qdec_chunk32<BlockIQ2_XXS, k_qk_iq2_xxs, qdec::decode8_iq2_xxs>(row_data, chunk32, out_bf16x2);
-    } else if constexpr (k_fmt == ExpertFormat::iq2_xs) {
+    } else if constexpr (k_fmt == QuantFormat::iq2_xs) {
         decode_qdec_chunk32<BlockIQ2_XS, k_qk_iq2_xs, qdec::decode8_iq2_xs>(row_data, chunk32, out_bf16x2);
-    } else if constexpr (k_fmt == ExpertFormat::iq2_s) {
+    } else if constexpr (k_fmt == QuantFormat::iq2_s) {
         decode_qdec_chunk32<BlockIQ2_S, k_qk_iq2_s, qdec::decode8_iq2_s>(row_data, chunk32, out_bf16x2);
-    } else if constexpr (k_fmt == ExpertFormat::iq3_xxs) {
+    } else if constexpr (k_fmt == QuantFormat::iq3_xxs) {
         decode_qdec_chunk32<BlockIQ3_XXS, k_qk_iq3_xxs, qdec::decode8_iq3_xxs>(row_data, chunk32, out_bf16x2);
-    } else if constexpr (k_fmt == ExpertFormat::iq3_s) {
+    } else if constexpr (k_fmt == QuantFormat::iq3_s) {
         decode_qdec_chunk32<BlockIQ3_S, k_qk_iq3_s, qdec::decode8_iq3_s>(row_data, chunk32, out_bf16x2);
     } else {
         float vals[32];
@@ -606,9 +606,9 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
             using B = decltype(tag);
             dequant_block(load_block_unaligned<B>(row_data, static_cast<std::size_t>(chunk32)), vals);
         };
-        if constexpr (k_fmt == ExpertFormat::q4_0) dq32(BlockQ4_0{});
-        else if constexpr (k_fmt == ExpertFormat::q5_0) dq32(BlockQ5_0{});
-        else if constexpr (k_fmt == ExpertFormat::q8_0) dq32(BlockQ8_0{});
+        if constexpr (k_fmt == QuantFormat::q4_0) dq32(BlockQ4_0{});
+        else if constexpr (k_fmt == QuantFormat::q5_0) dq32(BlockQ5_0{});
+        else if constexpr (k_fmt == QuantFormat::q8_0) dq32(BlockQ8_0{});
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
             out_bf16x2[i] = pack_bf16x2(vals[2 * i], vals[2 * i + 1]);
@@ -662,13 +662,13 @@ __device__ __forceinline__ void decode_q3k_subblock_scales(uint32_t s0, uint32_t
     dl1 = d_all * static_cast<float>(static_cast<int>((packed >> (bsh + 8)) & 0xFFu) - 32);
 }
 
-template <ExpertFormat k_fmt>
+template <QuantFormat k_fmt>
 __device__ __forceinline__ void decode_s8tc_row_chunk32(const uint8_t* codes, int expert_idx,
                                                         int local_row, int rows_per_expert,
                                                         int k_cols, int chunk32,
                                                         uint32_t (&out_bf16x2)[16]) {
-    static_assert(k_fmt == ExpertFormat::iq4_xs || k_fmt == ExpertFormat::q4_k ||
-                  k_fmt == ExpertFormat::q2_k || k_fmt == ExpertFormat::q3_k);
+    static_assert(k_fmt == QuantFormat::iq4_xs || k_fmt == QuantFormat::q4_k ||
+                  k_fmt == QuantFormat::q2_k || k_fmt == QuantFormat::q3_k);
     const int n_rt = rows_per_expert >> 4;
     const int n_sb = k_cols >> 8;
     const int rt = local_row >> 4;
@@ -684,7 +684,7 @@ __device__ __forceinline__ void decode_s8tc_row_chunk32(const uint8_t* codes, in
         static_cast<std::size_t>(sb);
 
     const auto* tile = reinterpret_cast<const MoeS8tcTile<k_fmt>*>(codes) + tile_idx;
-    if constexpr (k_fmt == ExpertFormat::q2_k) {
+    if constexpr (k_fmt == QuantFormat::q2_k) {
         const S8tcU32x4 sc = tile->sc[r_in_tile];
         const uint32_t dm_raw = tile->dm[r_in_tile];
         const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&dm_raw));
@@ -717,7 +717,7 @@ __device__ __forceinline__ void decode_s8tc_row_chunk32(const uint8_t* codes, in
                 fmaf(dl1, static_cast<float>((qhi >> 24) & 0xFFu), ml1));
         }
         return;
-    } else if constexpr (k_fmt == ExpertFormat::q3_k) {
+    } else if constexpr (k_fmt == QuantFormat::q3_k) {
         const float d_all = quant_f16_to_f32(tile->d[r_in_tile]);
         float dl0 = 0.0f;
         float dl1 = 0.0f;
@@ -755,7 +755,7 @@ __device__ __forceinline__ void decode_s8tc_row_chunk32(const uint8_t* codes, in
     } else {
         float d_sub = 0.0f;
         float mn_sub = 0.0f;
-        if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+        if constexpr (k_fmt == QuantFormat::iq4_xs) {
             const S8tcU32x2 hdr = tile->hdr[r_in_tile];
             const float d = quant_f16_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
             d_sub = decode_iq4xs_subblock(hdr.y, hdr.x >> 16, d, sub);
@@ -767,7 +767,7 @@ __device__ __forceinline__ void decode_s8tc_row_chunk32(const uint8_t* codes, in
         }
         auto unpack4 = [&](uint32_t w, uint32_t* dst) {
             auto val = [&](int sh) -> float {
-                if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+                if constexpr (k_fmt == QuantFormat::iq4_xs) {
                     return d_sub * static_cast<float>(static_cast<int8_t>(w >> sh));
                 } else {
                     return fmaf(d_sub, static_cast<float>((w >> sh) & 0xFFu), -mn_sub);
@@ -781,9 +781,9 @@ __device__ __forceinline__ void decode_s8tc_row_chunk32(const uint8_t* codes, in
             const S8tcU32x2 lp = moe_s8tc_ql_sub(tile->ql, sub, gid * 4 + gth);
             const uint32_t q4 = hi_row ? lp.y : lp.x;
             const uint32_t lo =
-                (k_fmt == ExpertFormat::iq4_xs) ? iq4_lo_to_s8x4(q4) : (q4 & 0x0F0F0F0Fu);
+                (k_fmt == QuantFormat::iq4_xs) ? iq4_lo_to_s8x4(q4) : (q4 & 0x0F0F0F0Fu);
             const uint32_t hi =
-                (k_fmt == ExpertFormat::iq4_xs) ? iq4_hi_to_s8x4(q4) : ((q4 >> 4) & 0x0F0F0F0Fu);
+                (k_fmt == QuantFormat::iq4_xs) ? iq4_hi_to_s8x4(q4) : ((q4 >> 4) & 0x0F0F0F0Fu);
             unpack4(lo, out_bf16x2 + 2 * gth);
             unpack4(hi, out_bf16x2 + 8 + 2 * gth);
         }
@@ -950,7 +950,7 @@ __device__ __forceinline__ void decode_mxfp4_chunk32_lane4(const uint8_t* row_da
     }
 }
 
-template <ExpertFormat k_fmt>
+template <QuantFormat k_fmt>
 __device__ __forceinline__ void decode_iq_chunk32_lane4(const uint8_t* row_data, int chunk32,
                                                         int c, uint32_t (&out_b)[4]) {
     const int sb = chunk32 >> 3;
@@ -958,7 +958,7 @@ __device__ __forceinline__ void decode_iq_chunk32_lane4(const uint8_t* row_data,
     const bool hi_half = (c >= 2);
     const int sh = (c & 1) * 16;
 
-    if constexpr (k_fmt == ExpertFormat::iq1_s) {
+    if constexpr (k_fmt == QuantFormat::iq1_s) {
         const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockIQ1_S);
         const float d = quant_f16_to_f32(ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
         const uint16_t qh = ld16_b2(reinterpret_cast<const uint16_t*>(blk + 34 + ib * 2));
@@ -974,7 +974,7 @@ __device__ __forceinline__ void decode_iq_chunk32_lane4(const uint8_t* row_data,
                 dl * (static_cast<float>((g >> sh) & 0x0Fu) + bias),
                 dl * (static_cast<float>((g >> (sh + 8)) & 0x0Fu) + bias));
         }
-    } else if constexpr (k_fmt == ExpertFormat::iq1_m) {
+    } else if constexpr (k_fmt == QuantFormat::iq1_m) {
         const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockIQ1_M);
         const auto* sc16 = reinterpret_cast<const uint16_t*>(blk + 48);
         const uint16_t s0 = ld16_b2(sc16 + 0);
@@ -1002,7 +1002,7 @@ __device__ __forceinline__ void decode_iq_chunk32_lane4(const uint8_t* row_data,
                 dl * (static_cast<float>((g >> sh) & 0x0Fu) + bias),
                 dl * (static_cast<float>((g >> (sh + 8)) & 0x0Fu) + bias));
         }
-    } else if constexpr (k_fmt == ExpertFormat::iq2_xxs) {
+    } else if constexpr (k_fmt == QuantFormat::iq2_xxs) {
         const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockIQ2_XXS);
         const float d = quant_f16_to_f32(ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
         const uint32_t a0 = ld32_b2(reinterpret_cast<const uint16_t*>(blk + 2 + ib * 8));
@@ -1019,7 +1019,7 @@ __device__ __forceinline__ void decode_iq_chunk32_lane4(const uint8_t* row_data,
                                                       signs & 0x0Fu);
             out_b[l] = pack_i8x2_bf16(q4, sh, db);
         }
-    } else if constexpr (k_fmt == ExpertFormat::iq2_xs) {
+    } else if constexpr (k_fmt == QuantFormat::iq2_xs) {
         const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockIQ2_XS);
         const float d = quant_f16_to_f32(ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
         const uint8_t sc_b = __ldg(blk + 66 + ib);
@@ -1038,7 +1038,7 @@ __device__ __forceinline__ void decode_iq_chunk32_lane4(const uint8_t* row_data,
                                                       signs & 0x0Fu);
             out_b[l] = pack_i8x2_bf16(q4, sh, l < 2 ? db0 : db1);
         }
-    } else if constexpr (k_fmt == ExpertFormat::iq2_s) {
+    } else if constexpr (k_fmt == QuantFormat::iq2_s) {
         const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockIQ2_S);
         const float d = quant_f16_to_f32(ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
         const uint32_t qh_b = static_cast<uint32_t>(__ldg(blk + 66 + ib));
@@ -1058,7 +1058,7 @@ __device__ __forceinline__ void decode_iq_chunk32_lane4(const uint8_t* row_data,
                                                       s_b & 0x0Fu);
             out_b[l] = pack_i8x2_bf16(q4, sh, l < 2 ? db0 : db1);
         }
-    } else if constexpr (k_fmt == ExpertFormat::iq3_xxs) {
+    } else if constexpr (k_fmt == QuantFormat::iq3_xxs) {
         const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockIQ3_XXS);
         const float d = quant_f16_to_f32(ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
         const uint32_t a = ld32_b2(reinterpret_cast<const uint16_t*>(blk + 66 + ib * 4));
@@ -1073,7 +1073,7 @@ __device__ __forceinline__ void decode_iq_chunk32_lane4(const uint8_t* row_data,
                                                            : (signs & 0x0Fu));
             out_b[l] = pack_i8x2_bf16(q4, sh, db);
         }
-    } else if constexpr (k_fmt == ExpertFormat::iq3_s) {
+    } else if constexpr (k_fmt == QuantFormat::iq3_s) {
         const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockIQ3_S);
         const float d = quant_f16_to_f32(ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
         const uint8_t sc_b = __ldg(blk + 106 + (ib >> 1));

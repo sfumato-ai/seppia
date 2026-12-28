@@ -77,7 +77,7 @@ bool test_store_bf16_and_f32(const GpuContext& ctx, Rng& rng, DeviceArray<uint8_
     for (int m : ms) {
         for (const auto& [rows, cols] : shapes) {
             if (m == 33 && rows != 512) continue;
-            const DenseMat w = make_dense(rng, rows, cols, weights::DenseFormat::fp8, 0.04);
+            const DenseMat w = make_dense(rng, rows, cols, weights::QuantFormat::fp8, 0.04);
             const auto x = randn_bf16(rng, sz(m, cols), 1.0);
             DeviceArray<uint16_t> dx(to_bf16(x));
             DeviceArray<uint16_t> dy_bf(sz(m, rows));
@@ -111,7 +111,7 @@ bool test_store_bf16_and_f32(const GpuContext& ctx, Rng& rng, DeviceArray<uint8_
     {
         constexpr int k_rows = 8192;
         constexpr int k_cols = 2048;
-        const DenseMat w = make_dense(rng, k_rows, k_cols, weights::DenseFormat::fp8, 0.04);
+        const DenseMat w = make_dense(rng, k_rows, k_cols, weights::QuantFormat::fp8, 0.04);
         for (int m : {1, 8, 20}) {
             const auto x = randn_bf16(rng, sz(m, k_cols), 1.0);
             DeviceArray<uint16_t> dx(to_bf16(x));
@@ -144,7 +144,7 @@ bool test_store_bf16_and_f32(const GpuContext& ctx, Rng& rng, DeviceArray<uint8_
     // Gather row_map + softcap + cols % 256 != 0 SIMT fallback check.
     {
         const int m = 8, src_rows = 300, mapped = 195, cols = 384;
-        DenseMat w = make_dense(rng, src_rows, cols, weights::DenseFormat::fp8, 0.05);
+        DenseMat w = make_dense(rng, src_rows, cols, weights::QuantFormat::fp8, 0.05);
         std::vector<int32_t> rmap(sz(mapped));
         for (int i = 0; i < mapped; ++i) rmap[sz(i)] = static_cast<int32_t>(rng.next() % src_rows);
         DeviceArray<int32_t> d_rmap(rmap);
@@ -169,8 +169,8 @@ bool test_swiglu_and_silu_tail(const GpuContext& ctx, Rng& rng, DeviceArray<uint
     bool ok = true;
     for (int m : {1, 2, 8, 16, 24, 32}) {
         const int rows = 512, cols = 2048;
-        const DenseMat wg = make_dense(rng, rows, cols, weights::DenseFormat::fp8, 0.03);
-        const DenseMat wu = make_dense(rng, rows, cols, weights::DenseFormat::fp8, 0.03);
+        const DenseMat wg = make_dense(rng, rows, cols, weights::QuantFormat::fp8, 0.03);
+        const DenseMat wu = make_dense(rng, rows, cols, weights::QuantFormat::fp8, 0.03);
         const auto x = randn_bf16(rng, sz(m, cols), 1.0);
         DeviceArray<uint16_t> dx(to_bf16(x));
         DeviceArray<uint16_t> out(sz(m, rows));
@@ -190,7 +190,7 @@ bool test_swiglu_and_silu_tail(const GpuContext& ctx, Rng& rng, DeviceArray<uint
     // Stacked [2*N, K] SwiGLU.
     {
         const int m = 8, half = 256, cols = 2048;
-        const DenseMat wgu = make_dense(rng, 2 * half, cols, weights::DenseFormat::fp8, 0.03);
+        const DenseMat wgu = make_dense(rng, 2 * half, cols, weights::QuantFormat::fp8, 0.03);
         const auto x = randn_bf16(rng, sz(m, cols), 1.0);
         DeviceArray<uint16_t> dx(to_bf16(x));
         DeviceArray<uint16_t> out(sz(m, half));
@@ -214,7 +214,7 @@ bool test_swiglu_and_silu_tail(const GpuContext& ctx, Rng& rng, DeviceArray<uint
     // SiluTail (256 silu + 4 inject tail, cols = 8192).
     for (int m : {1, 8, 16, 32}) {
         const int silu_rows = 256, tail_rows = 4, cols = 8192;
-        const DenseMat w = make_dense(rng, silu_rows + tail_rows, cols, weights::DenseFormat::fp8, 0.02);
+        const DenseMat w = make_dense(rng, silu_rows + tail_rows, cols, weights::QuantFormat::fp8, 0.02);
         const auto x = randn_bf16(rng, sz(m, cols), 1.0);
         DeviceArray<uint16_t> dx(to_bf16(x));
         DeviceArray<uint16_t> out_silu(sz(m, silu_rows));
@@ -255,7 +255,7 @@ bool test_sigmoid_gate_gated_mix_and_residual(const GpuContext& ctx, Rng& rng,
     // SigmoidGateAdd (store + add, FP32 & BF16 gate).
     for (int m : {1, 8, 24, 32}) {
         const int rows = 512, cols = 2048;
-        const DenseMat w = make_dense(rng, rows, cols, weights::DenseFormat::fp8, 0.03);
+        const DenseMat w = make_dense(rng, rows, cols, weights::QuantFormat::fp8, 0.03);
         const auto x = randn_bf16(rng, sz(m, cols), 1.0);
         const auto gate = randn(rng, sz(m), 1.0);
         const auto init = randn(rng, sz(m, rows), 0.5);
@@ -290,7 +290,7 @@ bool test_sigmoid_gate_gated_mix_and_residual(const GpuContext& ctx, Rng& rng,
     // GatedMix (4 streams, group_dim = 2048, cols = 256, with tap_out).
     for (int m : {1, 2, 8, 16, 24, 32}) {
         const int groups = 4, group_dim = 2048, cols = 256;
-        const DenseMat w = make_dense(rng, groups * group_dim, cols, weights::DenseFormat::fp8, 0.05);
+        const DenseMat w = make_dense(rng, groups * group_dim, cols, weights::QuantFormat::fp8, 0.05);
         const auto x = randn_bf16(rng, sz(m, cols), 1.0);
         const auto xn = randn_bf16(rng, sz(m, groups * group_dim), 1.0);
         DeviceArray<uint16_t> dx(to_bf16(x)), dxn(to_bf16(xn));
@@ -335,7 +335,7 @@ bool test_sigmoid_gate_gated_mix_and_residual(const GpuContext& ctx, Rng& rng,
     for (int m : {1, 8, 24, 32}) {
         for (bool dst_f32 : {false, true}) {
             const int rows = 2048, cols = 512, streams = 4;
-            const DenseMat w = make_dense(rng, rows, cols, weights::DenseFormat::fp8, 0.03);
+            const DenseMat w = make_dense(rng, rows, cols, weights::QuantFormat::fp8, 0.03);
             const auto x = randn_bf16(rng, sz(m, cols), 1.0);
             const auto init = randn_bf16(rng, sz(m, streams * rows), 0.5);
             const auto sw = randn(rng, sz(m, streams), 0.8);
@@ -385,7 +385,8 @@ bool test_sigmoid_gate_gated_mix_and_residual(const GpuContext& ctx, Rng& rng,
 }
 
 bool test_qwen4_hc_cluster_and_adapters(const GpuContext& ctx, Rng& rng,
-                                        DeviceArray<uint8_t>& ws_buf) {
+                                        DeviceArray<uint8_t>& ws_buf,
+                                        weights::Q8WorkspaceView q8_ws) {
     bool ok = true;
     constexpr int k_h = q4::k_hidden;
     constexpr int k_s = q4::k_hc_count;
@@ -398,14 +399,14 @@ bool test_qwen4_hc_cluster_and_adapters(const GpuContext& ctx, Rng& rng,
         const auto hc_state_h = randn_bf16(rng, sz(m, k_w), 1.0);
         const auto hc_norm_h = randn(rng, sz(k_w), 0.5);
         const DenseMat down_m = make_dense(rng, merged ? (k_lo + k_s) : k_lo, k_w,
-                                           weights::DenseFormat::fp8, 0.02);
+                                           weights::QuantFormat::fp8, 0.02);
         std::optional<DenseMat> inj_m;
         if (separate_bf16) {
-            inj_m.emplace(make_dense(rng, k_s, k_w, weights::DenseFormat::bf16, 0.02));
+            inj_m.emplace(make_dense(rng, k_s, k_w, weights::QuantFormat::bf16, 0.02));
         } else if (separate_fp8) {
-            inj_m.emplace(make_dense(rng, k_s, k_w, weights::DenseFormat::fp8, 0.02));
+            inj_m.emplace(make_dense(rng, k_s, k_w, weights::QuantFormat::fp8, 0.02));
         } else if (separate_int8) {
-            inj_m.emplace(make_dense(rng, k_s, k_w, weights::DenseFormat::int8, 0.02));
+            inj_m.emplace(make_dense(rng, k_s, k_w, weights::QuantFormat::int8, 0.02));
         }
         DeviceArray<uint16_t> d_hc(to_bf16(hc_state_h));
         DeviceArray<float> d_norm(hc_norm_h);
@@ -426,7 +427,7 @@ bool test_qwen4_hc_cluster_and_adapters(const GpuContext& ctx, Rng& rng,
                               reinterpret_cast<__nv_bfloat16*>(d_xn.get()),
                               reinterpret_cast<__nv_bfloat16*>(d_lo.get()),
                               want_inj ? d_inj.get() : nullptr, ws, ctx.facts, ctx.paths,
-                              ctx.stream.get());
+                              ctx.stream.get(), q8_ws);
         ctx.sync();
 
         // FP64 reference (matching exact BF16-rounded Xn).
@@ -483,7 +484,7 @@ bool test_qwen4_hc_cluster_and_adapters(const GpuContext& ctx, Rng& rng,
 
     // HcMix & HcWrite (with shared_out + shared_gate_logit + cvec_dir).
     for (int m : {1, 8, 16, 24, 32}) {
-        const DenseMat w_up = make_dense(rng, k_w, k_lo, weights::DenseFormat::fp8, 0.04);
+        const DenseMat w_up = make_dense(rng, k_w, k_lo, weights::QuantFormat::fp8, 0.04);
         const auto lo = randn_bf16(rng, sz(m, k_lo), 1.0);
         const auto xn = randn_bf16(rng, sz(m, k_w), 1.0);
         DeviceArray<uint16_t> d_lo(to_bf16(lo)), d_xn(to_bf16(xn)), d_mix(sz(m, k_h));
@@ -508,7 +509,7 @@ bool test_qwen4_hc_cluster_and_adapters(const GpuContext& ctx, Rng& rng,
         std::snprintf(label, sizeof(label), "hc_mix_fp8 M=%d", m);
         ok &= check_rel_l2(label, bf16_download(d_mix), ref_mix);
 
-        const DenseMat w_out = make_dense(rng, k_h, k_h, weights::DenseFormat::fp8, 0.03);
+        const DenseMat w_out = make_dense(rng, k_h, k_h, weights::QuantFormat::fp8, 0.03);
         const auto x_in = randn_bf16(rng, sz(m, k_h), 1.0);
         const auto hc_init = randn_bf16(rng, sz(m, k_w), 0.5);
         const auto inj_w = randn(rng, sz(m, k_s), 0.7);
@@ -547,7 +548,7 @@ bool test_qwen4_hc_cluster_and_adapters(const GpuContext& ctx, Rng& rng,
 
     {
         const int m = 8;
-        const DenseMat w = make_dense(rng, 2048, 2048, weights::DenseFormat::fp8, 0.03);
+        const DenseMat w = make_dense(rng, 2048, 2048, weights::QuantFormat::fp8, 0.03);
         const auto x = randn_bf16(rng, sz(m, 2048), 1.0);
         DeviceArray<uint16_t> dx(to_bf16(x)), dy_eager(sz(m, 2048)), dy_graph(sz(m, 2048));
         dense::fp8_a16_bf16(dx.get(), m, w.desc(), dy_eager.get(), 2048, {}, ctx.facts, ctx.paths,
@@ -578,7 +579,7 @@ bool test_hc_cluster_nan_smem_poison_stress(const GpuContext& ctx, Rng& rng,
     constexpr uint16_t k_bf16_qnan = 0x7FC0u;
 
     const auto hc_norm_h = randn(rng, sz(k_w), 0.5);
-    const DenseMat down_m = make_dense(rng, k_lo + k_s, k_w, weights::DenseFormat::fp8, 0.02);
+    const DenseMat down_m = make_dense(rng, k_lo + k_s, k_w, weights::QuantFormat::fp8, 0.02);
     DeviceArray<float> d_norm(hc_norm_h);
     const weights::Dense down_d = down_m.desc();
 
@@ -664,22 +665,22 @@ bool test_hc_up_pre_mix_prefill(const GpuContext& ctx, Rng& rng) {
     const auto norm_h = randn(rng, sz(k_w), 0.5);
     DeviceArray<float> d_norm(norm_h);
 
-    const std::vector<weights::DenseFormat> fmts =
+    const std::vector<weights::QuantFormat> fmts =
         ctx.facts.has_fp8
-            ? std::vector<weights::DenseFormat>{weights::DenseFormat::fp8,
-                                                weights::DenseFormat::int8,
-                                                weights::DenseFormat::bf16}
-            : std::vector<weights::DenseFormat>{weights::DenseFormat::int8,
-                                                weights::DenseFormat::bf16};
+            ? std::vector<weights::QuantFormat>{weights::QuantFormat::fp8,
+                                                weights::QuantFormat::int8,
+                                                weights::QuantFormat::bf16}
+            : std::vector<weights::QuantFormat>{weights::QuantFormat::int8,
+                                                weights::QuantFormat::bf16};
 
-    for (weights::DenseFormat fmt : fmts) {
+    for (weights::QuantFormat fmt : fmts) {
         const DenseMat w_up = make_dense(rng, k_w, k_lo, fmt, 0.04);
         const weights::Dense w_up_d = w_up.desc();
         SEPPIA_TEST_CHECK(
             q4k::supports_hc_up_pre_mix_prefill(w_up_d, k_h, k_s, k_lo, ctx.facts));
 
         for (int m : {64, 70, 128, 193}) {
-            if (fmt != weights::DenseFormat::fp8 && (m == 70 || m == 193)) continue;
+            if (fmt != weights::QuantFormat::fp8 && (m == 70 || m == 193)) continue;
             const auto hc_h = randn_bf16(rng, sz(m, k_w), 0.6);
             const auto raw_lo_h = randn_bf16(rng, sz(m, k_lo), 0.8);
             DeviceArray<uint16_t> d_hc(to_bf16(hc_h));
@@ -701,7 +702,7 @@ bool test_hc_up_pre_mix_prefill(const GpuContext& ctx, Rng& rng) {
             ra.quant_mode = q4k::HcPrefillQuant::none;
             q4k::hc_read_prefill(ra, ctx.stream.get());
 
-            if (fmt == weights::DenseFormat::bf16) {
+            if (fmt == weights::QuantFormat::bf16) {
                 DeviceArray<uint16_t> d_lo(sz(m, k_lo));
                 q4k::hc_silu_div_and_inject(reinterpret_cast<const __nv_bfloat16*>(d_raw_lo.get()),
                                             nullptr, reinterpret_cast<__nv_bfloat16*>(d_lo.get()),
@@ -712,7 +713,7 @@ bool test_hc_up_pre_mix_prefill(const GpuContext& ctx, Rng& rng) {
                     reinterpret_cast<__nv_bfloat16*>(d_mixed_fused.get()), m, k_h, k_s, k_lo,
                     ctx.stream.get(), d_taps.get(), k_num_taps, k_tap_slot);
             } else {
-                const bool is_fp8 = (fmt == weights::DenseFormat::fp8);
+                const bool is_fp8 = (fmt == weights::QuantFormat::fp8);
                 DeviceArray<uint8_t> d_lq(sz(m, k_lo));
                 DeviceArray<float> d_ls(sz(m));
                 q4k::hc_silu_div_quant(reinterpret_cast<const __nv_bfloat16*>(d_raw_lo.get()),
@@ -805,11 +806,11 @@ bool test_hc_read_prefill(const GpuContext& ctx, Rng& rng) {
     DeviceArray<float> d_norm(norm_h);
 
     // Case 1: write_moe_combine + cvec + FP8 quant + FP8/BF16/INT8 inject vs unfused moe::combine + hc_post_combine.
-    const std::vector<weights::DenseFormat> inj_fmts = {
-        weights::DenseFormat::bf16, weights::DenseFormat::fp8, weights::DenseFormat::int8};
-    for (weights::DenseFormat inj_fmt : inj_fmts) {
+    const std::vector<weights::QuantFormat> inj_fmts = {
+        weights::QuantFormat::bf16, weights::QuantFormat::fp8, weights::QuantFormat::int8};
+    for (weights::QuantFormat inj_fmt : inj_fmts) {
         const DenseMat wi = make_dense(rng, k_s, k_w, inj_fmt, 0.02);
-        const bool quant_fp8 = (inj_fmt != weights::DenseFormat::int8) && ctx.facts.has_fp8;
+        const bool quant_fp8 = (inj_fmt != weights::QuantFormat::int8) && ctx.facts.has_fp8;
         const auto qmode =
             quant_fp8 ? q4k::HcPrefillQuant::fp8 : q4k::HcPrefillQuant::int8;
 
@@ -971,7 +972,7 @@ int main() {
         ok &= test_store_bf16_and_f32(ctx, rng, ws_buf);
         ok &= test_swiglu_and_silu_tail(ctx, rng, ws_buf);
         ok &= test_sigmoid_gate_gated_mix_and_residual(ctx, rng, ws_buf);
-        ok &= test_qwen4_hc_cluster_and_adapters(ctx, rng, ws_buf);
+        ok &= test_qwen4_hc_cluster_and_adapters(ctx, rng, ws_buf, q8_ws.view());
         ok &= test_hc_cluster_nan_smem_poison_stress(ctx, rng, ws_buf);
         ok &= test_hc_up_pre_mix_prefill(ctx, rng);
         ok &= test_hc_read_prefill(ctx, rng);

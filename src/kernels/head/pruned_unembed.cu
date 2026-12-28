@@ -273,7 +273,7 @@ __device__ __forceinline__ void mma_b16_accum(const uint32_t (&a)[4], uint4 bp, 
     acc_b += fold_b16_lane(dlo, dhi, 2, t);
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 __device__ __forceinline__ void decode_s8tc_4(const void* __restrict__ tile_ptr, int r_in_tile,
                                               int gth, int hi16, float (&out)[4]) {
     const int gid = r_in_tile & 7;
@@ -283,13 +283,13 @@ __device__ __forceinline__ void decode_s8tc_4(const void* __restrict__ tile_ptr,
     uint32_t word = 0u;
     float dw = 0.0f;
     float dm = 0.0f;
-    if constexpr (Fmt == weights::DenseFormat::q4_0) {
+    if constexpr (Fmt == weights::QuantFormat::q4_0) {
         const auto* t = static_cast<const dense::detail::S8tcTileQ4_0*>(tile_ptr);
         const uint32_t ql = is_hi_row ? __ldg(&t->ql[lane].y) : __ldg(&t->ql[lane].x);
         word = static_cast<uint32_t>(
             __vsub4(static_cast<int>((hi16 ? (ql >> 4) : ql) & 0x0F0F0F0Fu), 0x08080808));
         dw = __half2float(__ldg(&t->d[r_in_tile]));
-    } else if constexpr (Fmt == weights::DenseFormat::q5_0) {
+    } else if constexpr (Fmt == weights::QuantFormat::q5_0) {
         const auto* t = static_cast<const dense::detail::S8tcTileQ5_0*>(tile_ptr);
         const uint32_t ql = is_hi_row ? __ldg(&t->ql[lane].y) : __ldg(&t->ql[lane].x);
         const uint32_t qh16 = static_cast<uint32_t>(__ldg(&t->qh[lane]));
@@ -300,12 +300,12 @@ __device__ __forceinline__ void decode_s8tc_4(const void* __restrict__ tile_ptr,
                              ((q32 << sh) & 0x10101010u)),
             0x10101010));
         dw = __half2float(__ldg(&t->d[r_in_tile]));
-    } else if constexpr (Fmt == weights::DenseFormat::q8_0) {
+    } else if constexpr (Fmt == weights::QuantFormat::q8_0) {
         const auto* t = static_cast<const dense::detail::S8tcTileQ8_0*>(tile_ptr);
         const auto* q_words = reinterpret_cast<const uint32_t*>(&t->q[lane]);
         word = __ldg(q_words + hi16 * 2 + is_hi_row);
         dw = __half2float(__ldg(&t->d[r_in_tile]));
-    } else if constexpr (Fmt == weights::DenseFormat::q3_k) {
+    } else if constexpr (Fmt == weights::QuantFormat::q3_k) {
         const auto* t = static_cast<const dense::detail::S8tcTileQ3_K*>(tile_ptr);
         const uint32_t ql = __ldg(&t->ql[lane]);
         const uint32_t qh16 = static_cast<uint32_t>(__ldg(&t->qh[lane]));
@@ -317,14 +317,14 @@ __device__ __forceinline__ void decode_s8tc_4(const void* __restrict__ tile_ptr,
         word = ((lo2 | hi1) + 0x7C7C7C7Cu) ^ 0x80808080u;
         const float2 f = __half22float2(__ldg(&t->sc[r_in_tile]));
         dw = hi16 ? f.y : f.x;
-    } else if constexpr (Fmt == weights::DenseFormat::q4_k) {
+    } else if constexpr (Fmt == weights::QuantFormat::q4_k) {
         const auto* t = static_cast<const dense::detail::S8tcTileQ4_K*>(tile_ptr);
         const uint32_t ql = is_hi_row ? __ldg(&t->ql[lane].y) : __ldg(&t->ql[lane].x);
         word = (hi16 ? (ql >> 4) : ql) & 0x0F0F0F0Fu;
         const float2 f = __half22float2(__ldg(&t->dm[r_in_tile]));
         dw = f.x;
         dm = f.y;
-    } else if constexpr (Fmt == weights::DenseFormat::q5_k) {
+    } else if constexpr (Fmt == weights::QuantFormat::q5_k) {
         const auto* t = static_cast<const dense::detail::S8tcTileQ5_K*>(tile_ptr);
         const uint32_t ql = is_hi_row ? __ldg(&t->ql[lane].y) : __ldg(&t->ql[lane].x);
         const uint32_t qh16 = static_cast<uint32_t>(__ldg(&t->qh[lane]));
@@ -334,7 +334,7 @@ __device__ __forceinline__ void decode_s8tc_4(const void* __restrict__ tile_ptr,
         const float2 f = __half22float2(__ldg(&t->dm[r_in_tile]));
         dw = f.x;
         dm = f.y;
-    } else if constexpr (Fmt == weights::DenseFormat::q6_k) {
+    } else if constexpr (Fmt == weights::QuantFormat::q6_k) {
         const auto* t = static_cast<const dense::detail::S8tcTileQ6_K*>(tile_ptr);
         const uint32_t ql = is_hi_row ? __ldg(&t->ql[lane].y) : __ldg(&t->ql[lane].x);
         const uint32_t qh = __ldg(&t->qh[lane]) >> (is_hi_row ? 4 : 0);
@@ -343,13 +343,13 @@ __device__ __forceinline__ void decode_s8tc_4(const void* __restrict__ tile_ptr,
         word = static_cast<uint32_t>(__vsub4(static_cast<int>(w6), 0x20202020));
         const float2 f = __half22float2(__ldg(&t->sc[r_in_tile]));
         dw = hi16 ? f.y : f.x;
-    } else if constexpr (Fmt == weights::DenseFormat::iq4_nl) {
+    } else if constexpr (Fmt == weights::QuantFormat::iq4_nl) {
         const auto* t = static_cast<const dense::detail::S8tcTileIQ4_NL*>(tile_ptr);
         const uint32_t ql = is_hi_row ? __ldg(&t->ql[lane].y) : __ldg(&t->ql[lane].x);
         word = static_cast<uint32_t>(
             iq4nl_decode4_nibbles((hi16 ? (ql >> 4) : ql) & 0x0F0F0F0Fu));
         dw = __half2float(__ldg(&t->d[r_in_tile]));
-    } else if constexpr (Fmt == weights::DenseFormat::iq4_xs) {
+    } else if constexpr (Fmt == weights::QuantFormat::iq4_xs) {
         const auto* t = static_cast<const dense::detail::S8tcTileIQ4_XS*>(tile_ptr);
         const uint32_t ql = is_hi_row ? __ldg(&t->ql[lane].y) : __ldg(&t->ql[lane].x);
         word = static_cast<uint32_t>(
@@ -359,7 +359,7 @@ __device__ __forceinline__ void decode_s8tc_4(const void* __restrict__ tile_ptr,
 
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        if constexpr (Fmt == weights::DenseFormat::q4_k || Fmt == weights::DenseFormat::q5_k) {
+        if constexpr (Fmt == weights::QuantFormat::q4_k || Fmt == weights::QuantFormat::q5_k) {
             const int b = static_cast<int>((word >> (j * 8)) & 0xFFu);
             out[j] = fmaf(dw, static_cast<float>(b), -dm);
         } else {
@@ -369,10 +369,10 @@ __device__ __forceinline__ void decode_s8tc_4(const void* __restrict__ tile_ptr,
     }
 }
 
-template <weights::DenseFormat Fmt, weights::DenseLayout Layout>
+template <weights::QuantFormat Fmt, weights::DenseLayout Layout>
 struct RowDecoder;
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 struct RowDecoder<Fmt, weights::DenseLayout::row_major> {
     using Tile = dense::WeightTile<Fmt>;
 
@@ -388,7 +388,7 @@ struct RowDecoder<Fmt, weights::DenseLayout::row_major> {
     }
 };
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 struct RowDecoder<Fmt, weights::DenseLayout::s8tc_16x32> {
     __device__ __forceinline__ static float row_scale(const weights::Dense&, int) { return 1.0f; }
 
@@ -426,7 +426,7 @@ __device__ __forceinline__ float dot_wf8_bf16x8(const float (&wf)[8], uint4 xv, 
     return acc;
 }
 
-template <weights::DenseFormat Fmt, weights::DenseLayout Layout, int k_stride>
+template <weights::QuantFormat Fmt, weights::DenseLayout Layout, int k_stride>
 __device__ __forceinline__ void exact_dot_partial_multi(const weights::Dense& w, int row,
                                                         const __nv_bfloat16* __restrict__ x_bf16,
                                                         uint32_t mask, int gl,
@@ -436,7 +436,7 @@ __device__ __forceinline__ void exact_dot_partial_multi(const weights::Dense& w,
     const auto* x4_base = reinterpret_cast<const uint4*>(x_bf16);
     const int h_u4 = w.cols >> 3;
     if constexpr (Layout == weights::DenseLayout::row_major &&
-                  (Fmt == weights::DenseFormat::int8 || Fmt == weights::DenseFormat::fp8)) {
+                  (Fmt == weights::QuantFormat::int8 || Fmt == weights::QuantFormat::fp8)) {
         const int h_u16 = w.cols >> 4;
         const auto* w_row =
             reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(w.data) +
@@ -478,7 +478,7 @@ __device__ __forceinline__ void exact_dot_partial_multi(const weights::Dense& w,
     }
 }
 
-template <weights::DenseFormat Fmt, weights::DenseLayout Layout>
+template <weights::QuantFormat Fmt, weights::DenseLayout Layout>
 __device__ __forceinline__ void exact_dot_warp_compact8(
     const weights::Dense& w, int row, const __nv_bfloat16* __restrict__ x_bf16,
     const uint8_t* __restrict__ am, int nm, int lane, float (&acc)[k_max_rows]) {
@@ -487,7 +487,7 @@ __device__ __forceinline__ void exact_dot_warp_compact8(
     const auto* x4_base = reinterpret_cast<const uint4*>(x_bf16);
     const int h_u4 = w.cols >> 3;
     if constexpr (Layout == weights::DenseLayout::row_major &&
-                  (Fmt == weights::DenseFormat::int8 || Fmt == weights::DenseFormat::fp8)) {
+                  (Fmt == weights::QuantFormat::int8 || Fmt == weights::QuantFormat::fp8)) {
         const int h_u16 = w.cols >> 4;
         const auto* w_row =
             reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(w.data) +
@@ -529,7 +529,7 @@ __device__ __forceinline__ void exact_dot_warp_compact8(
     }
 }
 
-template <weights::DenseFormat Fmt, weights::DenseLayout Layout>
+template <weights::QuantFormat Fmt, weights::DenseLayout Layout>
 __device__ __forceinline__ void exact_dot_warp_wide(
     const weights::Dense& w, int row, const __nv_bfloat16* __restrict__ x_bf16,
     const uint8_t* __restrict__ am, int nm, int lane, float* __restrict__ s_acc_w) {
@@ -538,7 +538,7 @@ __device__ __forceinline__ void exact_dot_warp_wide(
     const auto* x4_base = reinterpret_cast<const uint4*>(x_bf16);
     const int h_u4 = w.cols >> 3;
     if constexpr (Layout == weights::DenseLayout::row_major &&
-                  (Fmt == weights::DenseFormat::int8 || Fmt == weights::DenseFormat::fp8)) {
+                  (Fmt == weights::QuantFormat::int8 || Fmt == weights::QuantFormat::fp8)) {
         const int h_u16 = w.cols >> 4;
         const auto* w_row =
             reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(w.data) +
@@ -584,14 +584,14 @@ __device__ __forceinline__ void exact_dot_warp_wide(
     __syncwarp();
 }
 
-template <weights::DenseFormat Fmt, weights::DenseLayout Layout, int k_stride>
+template <weights::QuantFormat Fmt, weights::DenseLayout Layout, int k_stride>
 __device__ __forceinline__ float exact_dot_partial(const weights::Dense& w, int row,
                                                    const __nv_bfloat16* __restrict__ x_m, int gl) {
     const auto* x4 = reinterpret_cast<const uint4*>(x_m);
     const int total_q = w.cols >> 3;
     float acc = 0.0f;
     if constexpr (Layout == weights::DenseLayout::row_major &&
-                  (Fmt == weights::DenseFormat::int8 || Fmt == weights::DenseFormat::fp8)) {
+                  (Fmt == weights::QuantFormat::int8 || Fmt == weights::QuantFormat::fp8)) {
         const int total_q16 = w.cols >> 4;
         const auto* w_row =
             reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(w.data) +
@@ -618,7 +618,7 @@ __device__ __forceinline__ float exact_dot_partial(const weights::Dense& w, int 
     return acc;
 }
 
-template <weights::DenseFormat Fmt, weights::DenseLayout Layout>
+template <weights::QuantFormat Fmt, weights::DenseLayout Layout>
 __global__ void __launch_bounds__(256)
 accum_mean_kernel(weights::Dense w, double* __restrict__ mu_acc) {
     __shared__ float blk_sum[k_k_tile_hidden];
@@ -696,7 +696,7 @@ __device__ __forceinline__ void solve_ols3(int cols, double g01, double g02, dou
     }
 }
 
-template <weights::DenseFormat Fmt, weights::DenseLayout Layout>
+template <weights::QuantFormat Fmt, weights::DenseLayout Layout>
 __global__ void __launch_bounds__(128, 2)
 build_index_kernel(weights::Dense w, const float* __restrict__ mu, uint32_t* __restrict__ plane01,
                    uint2* __restrict__ plane2, uint2* __restrict__ plane3,
@@ -2077,7 +2077,7 @@ pass1_plane012_s8_wide_kernel(int m_count, const uint4* __restrict__ plane01,
     }
 }
 
-template <weights::DenseFormat Fmt, weights::DenseLayout Layout>
+template <weights::QuantFormat Fmt, weights::DenseLayout Layout>
 __global__ void __launch_bounds__(512, 1)
 seed_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16, weights::Dense w, int pass1_ctas,
                   float softcap, ScratchHeader* __restrict__ hdr) {
@@ -2865,7 +2865,7 @@ refine_plane3_s8_wide_kernel(int m_count, const uint2* __restrict__ plane3,
     }
 }
 
-template <weights::DenseFormat Fmt, weights::DenseLayout Layout>
+template <weights::QuantFormat Fmt, weights::DenseLayout Layout>
 __global__ void __launch_bounds__(256, 2)
 verify_finalize_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, weights::Dense w,
                        float softcap, ScratchHeader* __restrict__ hdr,
@@ -3025,7 +3025,7 @@ __device__ __forceinline__ void bitonic_merge64_load(const float* sv, const int3
     common::warp_bitonic_merge32_desc(v, id, lane);
 }
 
-template <weights::DenseFormat Fmt, weights::DenseLayout Layout>
+template <weights::QuantFormat Fmt, weights::DenseLayout Layout>
 __global__ void __launch_bounds__(512, 1)
 seed_topk_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16, weights::Dense w, int n_cands,
                        int row_stride, bool round_bf16_out, ScratchHeader* __restrict__ hdr) {
@@ -3189,7 +3189,7 @@ seed_topk_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16, weights::Dense 
     }
 }
 
-template <weights::DenseFormat Fmt, weights::DenseLayout Layout>
+template <weights::QuantFormat Fmt, weights::DenseLayout Layout>
 __global__ void __launch_bounds__(256, 2)
 verify_finalize_topk_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, int row_stride,
                             bool round_bf16_out, weights::Dense w,
@@ -3412,7 +3412,7 @@ bool resolve_use_s8(const Index& idx) {
 
 template <typename Fn>
 void dispatch_fmt_layout(const weights::Dense& w, Fn&& fn) {
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
     using L = weights::DenseLayout;
     if (w.layout == L::s8tc_16x32) {
         using LTag = std::integral_constant<L, L::s8tc_16x32>;
@@ -3508,7 +3508,7 @@ void launch_seed_step(unsigned blocks, const __nv_bfloat16* x_bf16, const weight
                       int n_cands, int top_k, float softcap, bool round_bf16_out,
                       const ScratchView& sv, Stream stream) {
     dispatch_fmt_layout(w, [&](auto fmt_tag, auto layout_tag) {
-        constexpr weights::DenseFormat k_fmt = decltype(fmt_tag)::value;
+        constexpr weights::QuantFormat k_fmt = decltype(fmt_tag)::value;
         constexpr weights::DenseLayout k_layout = decltype(layout_tag)::value;
         if constexpr (IsTopK) {
             (void)softcap;
@@ -3659,7 +3659,7 @@ void launch_pipeline_h(const __nv_bfloat16* x_bf16, int m, int top_k, float soft
     }
 
     dispatch_fmt_layout(w, [&](auto fmt_tag, auto layout_tag) {
-        constexpr weights::DenseFormat k_fmt = decltype(fmt_tag)::value;
+        constexpr weights::QuantFormat k_fmt = decltype(fmt_tag)::value;
         constexpr weights::DenseLayout k_layout = decltype(layout_tag)::value;
         if constexpr (IsTopK) {
             (void)softcap;
@@ -3737,7 +3737,7 @@ void build(const weights::Dense& w, Index& idx, Stream stream) {
     const unsigned build_grid = static_cast<unsigned>(math::ceil_div(w.rows, 16));
 
     dispatch_fmt_layout(w, [&](auto fmt_tag, auto layout_tag) {
-        constexpr weights::DenseFormat k_fmt = decltype(fmt_tag)::value;
+        constexpr weights::QuantFormat k_fmt = decltype(fmt_tag)::value;
         constexpr weights::DenseLayout k_layout = decltype(layout_tag)::value;
         int resident = 0;
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(

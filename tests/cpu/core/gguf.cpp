@@ -1,6 +1,6 @@
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "core/convert.h"
-#include "core/gguf.h"
+#include "weights/io/gguf.h"
 #include "core/math.h"
 #include "gguf_writer.h"
 #include "kernels/common/quant_blocks.cuh"
@@ -28,49 +28,49 @@ void test_all_13_kv_types_and_nvfp4_and_alignment() {
     w.pod<uint64_t>(5);
     w.pod<uint64_t>(14);
 
-    w.kv_header("general.alignment", gguf::ValueType::uint32);
+    w.kv_header("general.alignment", weights::gguf::ValueType::uint32);
     w.pod<uint32_t>(64);
 
-    w.kv_header("k.u8", gguf::ValueType::uint8);
+    w.kv_header("k.u8", weights::gguf::ValueType::uint8);
     w.pod<uint8_t>(200);
 
-    w.kv_header("k.i8", gguf::ValueType::int8);
+    w.kv_header("k.i8", weights::gguf::ValueType::int8);
     w.pod<int8_t>(-42);
 
-    w.kv_header("k.u16", gguf::ValueType::uint16);
+    w.kv_header("k.u16", weights::gguf::ValueType::uint16);
     w.pod<uint16_t>(60000);
 
-    w.kv_header("k.i16", gguf::ValueType::int16);
+    w.kv_header("k.i16", weights::gguf::ValueType::int16);
     w.pod<int16_t>(-12345);
 
-    w.kv_header("k.u32", gguf::ValueType::uint32);
+    w.kv_header("k.u32", weights::gguf::ValueType::uint32);
     w.pod<uint32_t>(3000000000u);
 
-    w.kv_header("k.i32", gguf::ValueType::int32);
+    w.kv_header("k.i32", weights::gguf::ValueType::int32);
     w.pod<int32_t>(-999999);
 
-    w.kv_header("k.f32", gguf::ValueType::float32);
+    w.kv_header("k.f32", weights::gguf::ValueType::float32);
     w.pod<float>(3.5f);
 
-    w.kv_header("k.bool", gguf::ValueType::bool_);
+    w.kv_header("k.bool", weights::gguf::ValueType::bool_);
     w.pod<uint8_t>(1);
 
-    w.kv_header("k.str", gguf::ValueType::string);
+    w.kv_header("k.str", weights::gguf::ValueType::string);
     w.str("generic_arch");
 
-    w.kv_header("k.arr_str", gguf::ValueType::array);
-    w.pod<uint32_t>(static_cast<uint32_t>(gguf::ValueType::string));
+    w.kv_header("k.arr_str", weights::gguf::ValueType::array);
+    w.pod<uint32_t>(static_cast<uint32_t>(weights::gguf::ValueType::string));
     w.pod<uint64_t>(2);
     w.str("tok_a");
     w.str("tok_b");
 
-    w.kv_header("k.u64", gguf::ValueType::uint64);
+    w.kv_header("k.u64", weights::gguf::ValueType::uint64);
     w.pod<uint64_t>(9000000000000ULL);
 
-    w.kv_header("k.i64", gguf::ValueType::int64);
+    w.kv_header("k.i64", weights::gguf::ValueType::int64);
     w.pod<int64_t>(-9000000000000LL);
 
-    w.kv_header("k.f64", gguf::ValueType::float64);
+    w.kv_header("k.f64", weights::gguf::ValueType::float64);
     w.pod<double>(2.718281828);
 
     w.str("t.f32");
@@ -131,7 +131,7 @@ void test_all_13_kv_types_and_nvfp4_and_alignment() {
 
     w.write_to(path);
 
-    gguf::File gf(path);
+    weights::gguf::File gf(path);
     SEPPIA_TEST_EQ(gf.version(), uint32_t{3});
     SEPPIA_TEST_EQ(gf.alignment(), std::size_t{64});
     SEPPIA_TEST_EQ(gf.data_offset(), static_cast<uint64_t>(data_start));
@@ -151,16 +151,16 @@ void test_all_13_kv_types_and_nvfp4_and_alignment() {
     SEPPIA_TEST_EQ(gf.kv_i64("k.i64").value(), int64_t{-9000000000000LL});
     SEPPIA_TEST_NEAR(gf.kv_f64("k.f64").value(), 2.718281828, 1e-9);
 
-    const gguf::TensorInfo& t_nvfp4 = gf.require("t.nvfp4");
+    const weights::gguf::TensorInfo& t_nvfp4 = gf.require("t.nvfp4");
     SEPPIA_TEST_EQ(static_cast<int>(t_nvfp4.storage), static_cast<int>(weights::Storage::nvfp4_ggml));
     SEPPIA_TEST_EQ(t_nvfp4.bytes, std::size_t{108});
     SEPPIA_TEST_EQ(static_cast<uint8_t>(t_nvfp4.data[0]), uint8_t{0x5Au});
 
-    const gguf::TensorInfo& t_q4k = gf.require("t.q4k");
+    const weights::gguf::TensorInfo& t_q4k = gf.require("t.q4k");
     SEPPIA_TEST_EQ(static_cast<int>(t_q4k.storage), static_cast<int>(weights::Storage::q4_k));
     SEPPIA_TEST_EQ(t_q4k.bytes, std::size_t{288});
 
-    const gguf::TensorInfo& t_q4_1 = gf.require("t.q4_1");
+    const weights::gguf::TensorInfo& t_q4_1 = gf.require("t.q4_1");
     SEPPIA_TEST_EQ(static_cast<int>(t_q4_1.storage), static_cast<int>(weights::Storage::q4_1));
     SEPPIA_TEST_EQ(t_q4_1.bytes, std::size_t{40});
 
@@ -173,7 +173,7 @@ void test_all_13_kv_types_and_nvfp4_and_alignment() {
     SEPPIA_TEST_NEAR(bf16_out[0], -3.0f, 1e-6);
     SEPPIA_TEST_NEAR(bf16_out[7], 4.0f, 1e-6);
 
-    checkpoint::Bundle ckpt(path);
+    weights::checkpoint::Bundle ckpt(path);
     SEPPIA_TEST_EQ(static_cast<int>(ckpt.container()), static_cast<int>(weights::Container::gguf));
     SEPPIA_TEST_CHECK(ckpt.gguf() != nullptr);
     SEPPIA_TEST_CHECK(ckpt.safetensors() == nullptr);
@@ -193,7 +193,7 @@ void test_default_alignment_and_rejections() {
         w.pod<uint64_t>(0);
         const auto p = tmp.child("v2.gguf");
         w.write_to(p);
-        SEPPIA_TEST_THROWS(gguf::File{p}, std::runtime_error);
+        SEPPIA_TEST_THROWS(weights::gguf::File{p}, std::runtime_error);
     }
 
     {
@@ -212,7 +212,7 @@ void test_default_alignment_and_rejections() {
         w.buf.resize(w.buf.size() + 512, std::byte{0});
         const auto p = tmp.child("bad_row.gguf");
         w.write_to(p);
-        SEPPIA_TEST_THROWS(gguf::File{p}, std::runtime_error);
+        SEPPIA_TEST_THROWS(weights::gguf::File{p}, std::runtime_error);
     }
 
     {
@@ -230,7 +230,7 @@ void test_default_alignment_and_rejections() {
         w.buf.resize(w.buf.size() + 20, std::byte{0});
         const auto p = tmp.child("trunc.gguf");
         w.write_to(p);
-        SEPPIA_TEST_THROWS(gguf::File{p}, std::runtime_error);
+        SEPPIA_TEST_THROWS(weights::gguf::File{p}, std::runtime_error);
     }
 
     {
@@ -242,7 +242,7 @@ void test_default_alignment_and_rejections() {
         w.pad_to(32);
         const auto p = tmp.child("empty_default_align.gguf");
         w.write_to(p);
-        gguf::File gf(p);
+        weights::gguf::File gf(p);
         SEPPIA_TEST_EQ(gf.alignment(), std::size_t{32});
         SEPPIA_TEST_EQ(gf.data_offset(), uint64_t{32});
     }
@@ -256,7 +256,7 @@ void test_default_alignment_and_rejections() {
         w.kv_str("general.architecture", "deepseek41");
         const auto p = tmp.child("metadata_only_unpadded.gguf");
         w.write_to(p);
-        gguf::File gf(p);
+        weights::gguf::File gf(p);
         SEPPIA_TEST_EQ(gf.tensors().size(), std::size_t{0});
         SEPPIA_TEST_EQ(gf.kv_string("general.architecture").value_or(""), "deepseek41");
         SEPPIA_TEST_EQ(gf.data_offset(), static_cast<uint64_t>(w.buf.size()));
@@ -288,24 +288,24 @@ void test_split_and_external_gguf() {
     write_single_f32_gguf(shard1, "blk.0.attn_q.weight", {1.5f, -2.0f, 3.25f, 4.0f});
     write_single_f32_gguf(shard2, "per_layer_token_embd.weight", {10.0f, 20.0f, 30.0f, 40.0f});
 
-    checkpoint::Bundle ckpt(shard1);
+    weights::checkpoint::Bundle ckpt(shard1);
     SEPPIA_TEST_EQ(ckpt.size(), std::size_t{2});
     SEPPIA_TEST_EQ(ckpt.gguf_files().size(), std::size_t{2});
 
-    const checkpoint::TensorInfo& main_t = ckpt.require("blk.0.attn_q.weight");
+    const weights::checkpoint::TensorInfo& main_t = ckpt.require("blk.0.attn_q.weight");
     SEPPIA_TEST_CHECK(!main_t.external);
     SEPPIA_TEST_EQ(main_t.file_path, shard1);
     SEPPIA_TEST_EQ(main_t.file_offset, ckpt.gguf_files()[0]->data_offset());
     SEPPIA_TEST_NEAR(ckpt.read_f32("blk.0.attn_q.weight")[2], 3.25f, 1e-6);
 
-    const checkpoint::TensorInfo* ple_t = ckpt.find("per_layer_token_embd.weight");
+    const weights::checkpoint::TensorInfo* ple_t = ckpt.find("per_layer_token_embd.weight");
     SEPPIA_TEST_CHECK(ple_t != nullptr);
     SEPPIA_TEST_CHECK(ple_t->external);
     SEPPIA_TEST_EQ(ple_t->file_path, shard2);
     SEPPIA_TEST_EQ(ple_t->file_offset, ckpt.gguf_files()[1]->data_offset());
     SEPPIA_TEST_NEAR(ckpt.read_f32("per_layer_token_embd.weight")[3], 40.0f, 1e-6);
 
-    checkpoint::Bundle dedup(shard1, shard2);
+    weights::checkpoint::Bundle dedup(shard1, shard2);
     SEPPIA_TEST_EQ(dedup.size(), std::size_t{2});
     SEPPIA_TEST_EQ(dedup.gguf_files().size(), std::size_t{2});
 
@@ -314,14 +314,14 @@ void test_split_and_external_gguf() {
     write_single_f32_gguf(main_gguf, "token_embd.weight", {5.0f, 6.0f});
     write_single_f32_gguf(ext_ple, "per_layer_token_embd.weight", {7.0f, 8.0f});
 
-    checkpoint::Bundle explicit_ext(main_gguf, ext_ple);
+    weights::checkpoint::Bundle explicit_ext(main_gguf, ext_ple);
     SEPPIA_TEST_EQ(explicit_ext.size(), std::size_t{2});
     SEPPIA_TEST_CHECK(!explicit_ext.require("token_embd.weight").external);
     SEPPIA_TEST_CHECK(explicit_ext.require("per_layer_token_embd.weight").external);
     SEPPIA_TEST_EQ(explicit_ext.require("per_layer_token_embd.weight").file_path, ext_ple);
     SEPPIA_TEST_NEAR(explicit_ext.read_f32("per_layer_token_embd.weight")[1], 8.0f, 1e-6);
 
-    SEPPIA_TEST_THROWS(checkpoint::Bundle(main_gguf, tmp.child("missing_ple.gguf")),
+    SEPPIA_TEST_THROWS(weights::checkpoint::Bundle(main_gguf, tmp.child("missing_ple.gguf")),
                        std::runtime_error);
 }
 
@@ -329,9 +329,9 @@ void test_q2_k_and_q3_k_parse_and_dequant() {
     test::TempDir tmp("seppia_gguf_q2k_q3k");
     const auto path = tmp.child("q2k_q3k.gguf");
 
-    SEPPIA_TEST_EQ(static_cast<int>(gguf::storage_from_ggml_type(10).value()),
+    SEPPIA_TEST_EQ(static_cast<int>(weights::gguf::storage_from_ggml_type(10).value()),
                    static_cast<int>(weights::Storage::q2_k));
-    SEPPIA_TEST_EQ(static_cast<int>(gguf::storage_from_ggml_type(11).value()),
+    SEPPIA_TEST_EQ(static_cast<int>(weights::gguf::storage_from_ggml_type(11).value()),
                    static_cast<int>(weights::Storage::q3_k));
     SEPPIA_TEST_EQ(weights::storage_bytes(weights::Storage::q2_k, 256, 3).value(),
                    std::size_t{252});
@@ -339,10 +339,10 @@ void test_q2_k_and_q3_k_parse_and_dequant() {
                    std::size_t{330});
     SEPPIA_TEST_CHECK(!weights::storage_bytes(weights::Storage::q2_k, 128, 1).has_value());
     SEPPIA_TEST_CHECK(!weights::storage_bytes(weights::Storage::q3_k, 128, 1).has_value());
-    SEPPIA_TEST_EQ(weights::name_of(weights::DenseFormat::q2_k), std::string_view("q2_k"));
-    SEPPIA_TEST_EQ(weights::name_of(weights::DenseFormat::q3_k), std::string_view("q3_k"));
-    SEPPIA_TEST_EQ(weights::name_of(weights::ExpertFormat::q2_k), std::string_view("q2_k"));
-    SEPPIA_TEST_EQ(weights::name_of(weights::ExpertFormat::q3_k), std::string_view("q3_k"));
+    SEPPIA_TEST_EQ(weights::name_of(weights::QuantFormat::q2_k), std::string_view("q2_k"));
+    SEPPIA_TEST_EQ(weights::name_of(weights::QuantFormat::q3_k), std::string_view("q3_k"));
+    SEPPIA_TEST_EQ(weights::name_of(weights::QuantFormat::q2_k), std::string_view("q2_k"));
+    SEPPIA_TEST_EQ(weights::name_of(weights::QuantFormat::q3_k), std::string_view("q3_k"));
 
     kernels::BlockQ2_K b2{};
     b2.d = f32_to_f16(0.25f);
@@ -429,11 +429,11 @@ void test_q2_k_and_q3_k_parse_and_dequant() {
     w.raw(&b3, sizeof(b3));
     w.write_to(path);
 
-    gguf::File gf(path);
-    const gguf::TensorInfo& t2 = gf.require("blk.0.ffn_down_exps.weight");
+    weights::gguf::File gf(path);
+    const weights::gguf::TensorInfo& t2 = gf.require("blk.0.ffn_down_exps.weight");
     SEPPIA_TEST_EQ(static_cast<int>(t2.storage), static_cast<int>(weights::Storage::q2_k));
     SEPPIA_TEST_EQ(t2.bytes, std::size_t{2 * 84});
-    const gguf::TensorInfo& t3 = gf.require("blk.1.ffn_gate_exps.weight");
+    const weights::gguf::TensorInfo& t3 = gf.require("blk.1.ffn_gate_exps.weight");
     SEPPIA_TEST_EQ(static_cast<int>(t3.storage), static_cast<int>(weights::Storage::q3_k));
     SEPPIA_TEST_EQ(t3.bytes, std::size_t{2 * 110});
 }
@@ -473,7 +473,7 @@ void test_all_23_quant_types_and_storage_bytes() {
         {46, S::mxfp8_ggml, 128, 132},
     };
     for (const Case& tc : k_cases) {
-        const auto parsed = gguf::storage_from_ggml_type(tc.ggml_id);
+        const auto parsed = weights::gguf::storage_from_ggml_type(tc.ggml_id);
         SEPPIA_TEST_CHECK(parsed.has_value());
         SEPPIA_TEST_EQ(static_cast<int>(*parsed), static_cast<int>(tc.st));
         SEPPIA_TEST_EQ(weights::storage_bytes(tc.st, tc.qk, 1).value(), tc.block_bytes);
@@ -485,7 +485,7 @@ void test_all_23_quant_types_and_storage_bytes() {
     }
 
     for (uint32_t bad : {41u, 44u, 45u, 47u, 9999u}) {
-        SEPPIA_TEST_CHECK(!gguf::storage_from_ggml_type(bad).has_value());
+        SEPPIA_TEST_CHECK(!weights::gguf::storage_from_ggml_type(bad).has_value());
     }
 
     constexpr S k_all_storages[] = {
@@ -526,7 +526,7 @@ void test_all_23_quant_types_and_storage_bytes() {
         w.raw(zeros.data(), zeros.size());
         w.write_to(ok_path);
     }
-    gguf::File gf(ok_path);
+    weights::gguf::File gf(ok_path);
     SEPPIA_TEST_EQ(gf.require("q2_0.w").bytes, std::size_t{36});
     SEPPIA_TEST_EQ(gf.require("iq1_s.w").bytes, std::size_t{100});
     SEPPIA_TEST_EQ(gf.require("mxfp8.w").bytes, std::size_t{264});
@@ -549,7 +549,7 @@ void test_all_23_quant_types_and_storage_bytes() {
         std::vector<uint8_t> z(256, 0u);
         w.raw(z.data(), z.size());
         w.write_to(p);
-        SEPPIA_TEST_THROWS((void)gguf::File(p), std::runtime_error);
+        SEPPIA_TEST_THROWS((void)weights::gguf::File(p), std::runtime_error);
     };
     check_bad_gguf("bad_q2_0.gguf", 32, 42);
     check_bad_gguf("bad_mxfp8.gguf", 64, 46);

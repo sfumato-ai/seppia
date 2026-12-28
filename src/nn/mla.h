@@ -9,8 +9,6 @@
 #include "seppia/gpu_facts.h"
 #include "seppia/weights.h"
 
-#include <cuda_bf16.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -94,9 +92,9 @@ struct DualLatentAttention {
     bool is_bidirectional_block = false;
     std::size_t blas_workspace_bytes = kernels::blas::k_default_workspace_bytes;
 
-    void forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos_base,
+    void forward(Ctx& c, Tensor<const Bf16> x, int pos_base,
                  const std::int32_t* pos_dev, DualLatentCacheView& cache,
-                 Tensor<__nv_bfloat16> out,
+                 Tensor<Bf16> out,
                  const std::int32_t* external_selected_indices = nullptr,
                  std::int32_t* out_selected_indices = nullptr,
                  bool update_cache = true,

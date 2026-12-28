@@ -606,7 +606,7 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
 template <int kH, int kI, WgemmMode k_mode, bool k_softcap, bool k_split = false,
           bool k_nongated = false>
 void run_wgemm_fp8(const void* codes, const void* scales, const float* factors,
-                   ExpertFormat fmt, GateUpLayout layout, const uint8_t* a_fp8,
+                   QuantFormat fmt, GateUpLayout layout, const uint8_t* a_fp8,
                    const float* a_scales, int tokens, const RouteWork& work, uint16_t* out_bf16,
                    const LaunchConfig& policy, cudaStream_t stream, const char* tag) {
     constexpr int k_k = k_mode == WgemmMode::up ? kH : kI;
@@ -614,7 +614,7 @@ void run_wgemm_fp8(const void* codes, const void* scales, const float* factors,
     SEPPIA_CHECK(tokens >= 0, tag);
     if (tokens == 0) return;
     SEPPIA_CHECK(wgemm_fp8_supported(fmt, layout, k_mode == WgemmMode::up, policy, work.shape), tag);
-    if (fmt == ExpertFormat::nvfp4) SEPPIA_CHECK(factors != nullptr, tag);
+    if (fmt == QuantFormat::nvfp4) SEPPIA_CHECK(factors != nullptr, tag);
     int tr = 0;
     const int grid = validate_wgemm_8bit_grid<k_mode, k_nongated>(
         codes, scales, a_fp8, a_scales, out_bf16, tokens, work, tr, tag);
@@ -628,8 +628,8 @@ void run_wgemm_fp8(const void* codes, const void* scales, const float* factors,
                                    work.shape.hidden,
                                    work.shape.inter,
                                    k_val,
-                                   fmt == ExpertFormat::mxfp8_block32 ? 5 : 0};
-    if (fmt == ExpertFormat::fp8_block) {
+                                   fmt == QuantFormat::mxfp8_block32 ? 5 : 0};
+    if (fmt == QuantFormat::fp8_block) {
         if constexpr (k_mode == WgemmMode::up && !k_split && !k_nongated) {
             SEPPIA_UNREACHABLE();
         } else {
@@ -642,7 +642,7 @@ void run_wgemm_fp8(const void* codes, const void* scales, const float* factors,
         }
         return;
     }
-    dispatch_bool(fmt == ExpertFormat::nvfp4, [&](auto nvfp4_c) {
+    dispatch_bool(fmt == QuantFormat::nvfp4, [&](auto nvfp4_c) {
         dispatch_bool(tr == 32, [&](auto tr32_c) {
             constexpr int k_f = std::decay_t<decltype(nvfp4_c)>::value ? k_fmt_nvfp4 : k_fmt_mxfp8;
             constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
@@ -657,11 +657,11 @@ void run_wgemm_fp8(const void* codes, const void* scales, const float* factors,
 
 }  // namespace
 
-bool wgemm_fp8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
+bool wgemm_fp8_supported(QuantFormat format, GateUpLayout layout, bool is_up,
                          const LaunchConfig& policy, const Shape& shape) noexcept {
     if (!policy.has_fp8) return false;
     if (is_up && !is_supported_moe_act_layout(layout, shape.act)) return false;
-    if (format == ExpertFormat::fp8_block) {
+    if (format == QuantFormat::fp8_block) {
         if (is_up && layout == GateUpLayout::interleaved) return false;
         if (shape.hidden <= 0 || shape.inter <= 0 || (shape.hidden % 128) != 0 ||
             (shape.inter % 128) != 0) {
@@ -670,17 +670,17 @@ bool wgemm_fp8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
         const int k = is_up ? shape.hidden : shape.inter;
         return fast_smem_fits(policy, fp8_smem_bytes(k_fmt_fp8_block, k, 128, is_up));
     }
-    if (format != ExpertFormat::nvfp4 && format != ExpertFormat::mxfp8 &&
-        format != ExpertFormat::mxfp8_block32) {
+    if (format != QuantFormat::nvfp4 && format != QuantFormat::mxfp8 &&
+        format != QuantFormat::mxfp8_block32) {
         return false;
     }
     const int k = is_up ? shape.hidden : shape.inter;
     const int n = is_up ? w13_rows(layout, shape.inter) : shape.hidden;
     if (k <= 0 || n <= 0 || (k % 128) != 0 || (n % k_tn) != 0) return false;
-    if (format == ExpertFormat::mxfp8_block32 && is_up && layout == GateUpLayout::interleaved) {
+    if (format == QuantFormat::mxfp8_block32 && is_up && layout == GateUpLayout::interleaved) {
         return false;
     }
-    const int fmt = format == ExpertFormat::nvfp4 ? k_fmt_nvfp4 : k_fmt_mxfp8;
+    const int fmt = format == QuantFormat::nvfp4 ? k_fmt_nvfp4 : k_fmt_mxfp8;
     return fast_smem_fits(policy, fp8_smem_bytes(fmt, k, 128));
 }
 

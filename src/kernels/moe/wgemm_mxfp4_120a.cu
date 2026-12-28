@@ -855,7 +855,7 @@ wgemm_mxfp4_120a_kernel(const WgemmMxArgs g) {
 }
 
 template <WgemmMode k_mode>
-void run_wgemm_mxfp4(const void* codes, ExpertFormat fmt, GateUpLayout layout,
+void run_wgemm_mxfp4(const void* codes, QuantFormat fmt, GateUpLayout layout,
                      ExpertLayout exp_layout, const uint8_t* a_codes, const uint8_t* a_scales,
                      int tokens, const RouteWork& work, uint16_t* out_bf16,
                      const LaunchConfig& policy, cudaStream_t stream, const char* tag) {
@@ -919,9 +919,9 @@ void run_wgemm_mxfp4(const void* codes, ExpertFormat fmt, GateUpLayout layout,
 
 }  // namespace
 
-bool wgemm_mxfp4_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
+bool wgemm_mxfp4_supported(QuantFormat format, GateUpLayout layout, bool is_up,
                            const LaunchConfig& policy, const Shape& shape) noexcept {
-    if (!policy.block_scaled_mma || format != ExpertFormat::mxfp4) return false;
+    if (!policy.block_scaled_mma || format != QuantFormat::mxfp4) return false;
     if (is_up && !is_supported_moe_act_layout(layout, shape.act)) return false;
     const int k = is_up ? shape.hidden : shape.inter;
     const int n = is_up ? w13_rows(layout, shape.inter) : shape.hidden;
@@ -929,10 +929,10 @@ bool wgemm_mxfp4_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
     return fast_smem_fits(policy, WgemmMxfp4Cfg<128>::k_smem_bytes);
 }
 
-bool wgemm_mxfp4_w4a8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
+bool wgemm_mxfp4_w4a8_supported(QuantFormat format, GateUpLayout layout, bool is_up,
                                 const LaunchConfig& policy, const Shape& shape) noexcept {
-    if (!policy.block_scaled_mma || format != ExpertFormat::mxfp4) return false;
-    if (is_up && (layout != GateUpLayout::nongated || shape.act != MoeAct::squared_relu_tanh)) {
+    if (!policy.block_scaled_mma || format != QuantFormat::mxfp4) return false;
+    if (is_up && (layout != GateUpLayout::nongated || shape.act != Activation::squared_relu_tanh)) {
         return false;
     }
     const int k = is_up ? shape.hidden : shape.inter;

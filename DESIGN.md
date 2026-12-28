@@ -99,9 +99,9 @@ Every seam is one NVCC-free header in `include/seppia/` (with kernel-safe POD he
 - **Contract:** Trivially copyable device-safe `Dense` (`group_elems = 0` for ungrouped) and `Expert` (independent `w13_format` and `w2_format`, `GateUpLayout::{interleaved, split}`), `storage_bytes(type, row_elems, rows)` enforcing per-row block divisibility, and host-side `LayerOverrides`/`Policy` (independent `wproj[24]` and `wo[24]` for mixed GGUF recipes)/`parse_overrides()`/`resolve()`/`summarize()`/`hash()` (excludes `is_embed_host`).
 - **Ownership rule:**
   - **ALL dense decode GEMVs AND `dequant_rows(const weights::Dense&, void* out_bf16, Stream)` live in `src/kernels/dense/`.**
-  - **ALL MoE expert kernels — decode `up`/`down` (`fp8_block` native HF block-128 FP8, NVFP4, MXFP8, K-quants, IQ4_XS), zero-VRAM `16x256` coalesced `s8tc` super-tiles (`repack.cu`, `s8tc.cu`), prefill `route`, grouped `wgemm`, AND GPU LRU slot cache (`cache.cu`) — live in `src/kernels/moe/`** (with host-side `s8tc` repacking in `src/weights/repack_moe.{h,cpp}` and shared tile layout in `src/kernels/common/s8tc_moe_layout.h`).
+  - **ALL MoE expert kernels — decode `up`/`down` (`fp8_block` native HF block-128 FP8, NVFP4, MXFP8, K-quants, IQ4_XS), zero-VRAM `16x256` coalesced `s8tc` super-tiles (`repack.cu`, `s8tc.cu`), prefill `route`, grouped `wgemm`, AND GPU LRU slot cache (`cache.cu`) — live in `src/kernels/moe/`** (with host-side `s8tc` repacking in `src/weights/repack_moe.{h,cpp}` and pure-CPU tile layouts in `src/weights/tile_layout.h`).
   - **Shared GGUF block structs & dequants** live once in `src/kernels/common/quant_blocks.cuh` (safe unaligned loads for 17B/18B/22B/34B/210B blocks).
-  - **Model-agnostic containers** live in `src/core/{safetensors,gguf,checkpoint}.{h,cpp}` and `src/models/common/nvfp4_reorder.{h,cpp}`; **Inkling-2-Mini schema and key maps** live in `src/models/inkling2/names.{h,cpp}`.
+  - **Model-agnostic containers & weight tooling** live in `src/weights/` (`io/{safetensors,gguf,checkpoint,pack_v3}.{h,cpp}`, `nvfp4_reorder.{h,cpp}`, `exl3.{h,cpp}`, `qcache.{h,cpp}`, `host_table.{h,cpp}`, `edit.{h,cpp}`); **Inkling-2-Mini schema and key maps** live in `src/models/inkling2/names.{h,cpp}`.
 - **Internal `WeightTile<Fmt>` contract (`src/kernels/dense/weight_tile.cuh`):** Block-cursor design amortizing K-quant scale headers once per super-block and hoisting `row_map` + per-row scales once per row:
   - `static constexpr int k_block_k;` (`8` for BF16, `16` for FP8/INT8, `32` for Q4_0/Q5_0/Q8_0/IQ4_NL/MXFP4, `128` for GPTQ INT4, `256` for Q4_K/Q5_K/Q6_K/IQ4_XS)
   - `static constexpr bool k_has_row_scale;` (`true` for `int8`/`fp8`, `false` for block-scaled/BF16)
@@ -110,14 +110,14 @@ Every seam is one NVCC-free header in `include/seppia/` (with kernel-safe POD he
   - `__device__ static BlockState load_block(const weights::Dense& w, int phys_row, int block_idx);` (caller resolves `w.row_map` once per row)
   - `__device__ static void decode8(const BlockState& st, int sub_k, uint32_t (&out_bf16x2)[4]);`
   - `__device__ static float dot8(const BlockState& st, int sub_k, const uint32_t (&x_bf16x2)[4]);`
-- **GPTQ INT4 (`DenseFormat::int4`, `desc_act == false`):** `quant_override_dir` safetensors (`layers.N.attn.{wproj,wo}.{qweight,scales,qzeros}`, optional `unembed.*`), AutoGPTQ v1 `z+1` decoded at load into row-major `uint32_t[rows, cols/8]`, `half[rows, cols/128]`, optional packed 4-bit `uint8_t[rows, ceil_div(cols / 128, 2)]` (byte-only loads).
-- **GGUF v3 & native NVFP4:** GGUF NVFP4 (`ggml_type = 40`, 36 B / 64 vals, `low=j, high=j+8`, split `ffn_gate_up_exps`, `<name>.scale` `f32[128]`) re-orders into bit-identical native `ExpertFormat::nvfp4` (`GateUpLayout::interleaved`); K-quant experts keep `GateUpLayout::split` with independent `w13_format`/`w2_format`. Standalone `.gguf` tokenizer loads via `src/text/` from `seppia::gguf::File`.
+- **GPTQ INT4 (`QuantFormat::int4`, `desc_act == false`):** `quant_override_dir` safetensors (`layers.N.attn.{wproj,wo}.{qweight,scales,qzeros}`, optional `unembed.*`), AutoGPTQ v1 `z+1` decoded at load into row-major `uint32_t[rows, cols/8]`, `half[rows, cols/128]`, optional packed 4-bit `uint8_t[rows, ceil_div(cols / 128, 2)]` (byte-only loads).
+- **GGUF v3 & native NVFP4:** GGUF NVFP4 (`ggml_type = 40`, 36 B / 64 vals, `low=j, high=j+8`, split `ffn_gate_up_exps`, `<name>.scale` `f32[128]`) re-orders into bit-identical native `QuantFormat::nvfp4` (`GateUpLayout::interleaved`); K-quant experts keep `GateUpLayout::split` with independent `w13_format`/`w2_format`. Standalone `.gguf` tokenizer loads via `src/text/` from `seppia::weights::gguf::File`.
 - **Adding INT4 GPTQ, per-layer policy, or GGUF K-quants:** **0 files outside Seam 5.**
 
 ### 5.6 Activation Edits (`include/seppia/{edit_visit,edit}.h`, `seppia::edit`)
 - **Contract:** Kernel-safe `edit::Visit` (`<= 40 B`; `ablation_dir`, `ablation_detector`, `ablation_params` `[weight, offset, floor, detector_threshold]`, `steer_vec`, `steer_alpha`, `ablation`); host-only move-clearing `edit::Plan` (`kind`, `hash`, `attn[48]`, `mlp[48]`, `device_owner`), `edit::Settings`, `edit::load()`.
 - **On-disk `--steer FILE` schema (safetensors):** optional `attn_vecs` (`F32`/`BF16 [48, 2304]`) + `attn_alpha` (`F32[48]`), optional `mlp_vecs` + `mlp_alpha`; effective alpha = `file_alpha[v] * steer_scale`; zero alpha leaves `steer_vec = nullptr`; all-inactive normalizes `kind = Kind::none`.
-- **Ownership:** Parsing (`src/edit/parse.cpp`, `seppia_edit_host`) and GPU upload (`src/edit/upload.cpp`, `seppia_edit`) live strictly in `src/edit/`. **0 files outside Seam 6.**
+- **Ownership:** Parsing (`src/weights/edit.cpp`, `seppia_weights_io`) and GPU upload (`src/weights/edit_upload.cpp`, `seppia_weights_gpu`) live strictly in `src/weights/`. **0 files outside Seam 6.**
 
 ---
 

@@ -33,7 +33,7 @@ void validate_nvfp4_up(const uint16_t* x_bf16, int m, const int32_t* idx, const 
                      expert.w13 != nullptr && expert.w13_scale != nullptr &&
                      expert.w13_factor != nullptr,
                  "moe::up_nvfp4_bf16tc: null argument");
-    SEPPIA_CHECK(expert.w13_format == ExpertFormat::nvfp4,
+    SEPPIA_CHECK(expert.w13_format == QuantFormat::nvfp4,
                  "moe::up_nvfp4_bf16tc: requires nvfp4 format");
 }
 
@@ -50,7 +50,7 @@ void validate_nvfp4_down(const uint16_t* act_bf16, int m, const int32_t* idx, co
                      expert.w2 != nullptr && expert.w2_scale != nullptr &&
                      expert.w2_factor != nullptr,
                  tag);
-    SEPPIA_CHECK(expert.w2_format == ExpertFormat::nvfp4, tag);
+    SEPPIA_CHECK(expert.w2_format == QuantFormat::nvfp4, tag);
 }
 
 void dispatch_up_with_wl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
@@ -109,12 +109,12 @@ bool supports_nvfp4_bf16tc_decode(const Expert& expert, int m, const Shape& shap
         expert.w2 == nullptr || expert.w2_scale == nullptr || expert.w2_factor == nullptr) {
         return false;
     }
-    return expert.w13_format == ExpertFormat::nvfp4 && expert.w2_format == ExpertFormat::nvfp4;
+    return expert.w13_format == QuantFormat::nvfp4 && expert.w2_format == QuantFormat::nvfp4;
 }
 
 void up_nvfp4_bf16tc(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
                      uint16_t* out_bf16, const Workspace* ws, const LaunchConfig& policy,
-                     cudaStream_t stream, const Shape& shape, const float2* delta_gu) {
+                     cudaStream_t stream, const Shape& shape, const Float2* delta_gu) {
     validate_nvfp4_up(x_bf16, m, idx, expert, out_bf16, shape);
     const bool need_wl = (m > k_max_decode_m || shape.top_k > 8);
     const Nvfp4Worklist* wl = nullptr;
@@ -124,7 +124,8 @@ void up_nvfp4_bf16tc(const uint16_t* x_bf16, int m, const int32_t* idx, const Ex
         detail::launch_nvfp4_build_worklist(idx, m, shape.top_k, wl_mut, policy.pdl, stream);
         wl = wl_mut;
     }
-    dispatch_up_with_wl(x_bf16, m, idx, expert, out_bf16, wl, policy, shape, stream, delta_gu);
+    dispatch_up_with_wl(x_bf16, m, idx, expert, out_bf16, wl, policy, shape, stream,
+                        as_float2(delta_gu));
 }
 
 void down_nvfp4_bf16tc(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
@@ -233,7 +234,7 @@ void down_nvfp4_bf16tc_hc_write(const uint16_t* act_bf16, int m, const int32_t* 
 const float* up_down_nvfp4_slots(const uint16_t* x_bf16, int m, const int32_t* idx,
                                  const float* wts, const Expert& expert, const Workspace& ws,
                                  const LaunchConfig& policy, cudaStream_t stream,
-                                 const Shape& shape, const float2* delta_gu) {
+                                 const Shape& shape, const Float2* delta_gu) {
     SEPPIA_CHECK(supports_nvfp4_bf16tc_decode(expert, m, shape),
                  "moe::up_down_nvfp4_slots: unsupported format or shape");
     SEPPIA_CHECK(x_bf16 != nullptr && idx != nullptr && wts != nullptr,
@@ -256,7 +257,7 @@ const float* up_down_nvfp4_slots(const uint16_t* x_bf16, int m, const int32_t* i
         detail::launch_nvfp4_build_worklist(idx, m, shape.top_k, wl, policy.pdl, stream);
     }
     dispatch_up_with_wl(x_bf16, m, idx, expert, act_bf16, need_wl ? wl : nullptr, policy, shape,
-                        stream, delta_gu);
+                        stream, as_float2(delta_gu));
     dispatch_down_slots_with_wl(act_bf16, m, idx, need_wl ? wl : nullptr, wts, expert, slots_f32,
                                 policy, shape, stream);
     return slots_f32;

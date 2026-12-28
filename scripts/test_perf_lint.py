@@ -653,7 +653,7 @@ def test_model_leak_muse_and_shared_layers() -> None:
             "src/text/bad.cpp",
             "src/models/common/bad.cpp",
             "src/lora/bad.cpp",
-            "src/edit/bad.cpp",
+            "src/weights/bad.cpp",
         ):
             p = write_case(
                 root,
@@ -679,14 +679,14 @@ def test_model_leak_muse_and_shared_layers() -> None:
 
         legacy_ok = write_case(
             root,
-            "src/edit/edit.h",
+            "src/lora/stack_parse.cpp",
             "void parse(const ModelConfig& cfg = ModelConfig::inkling2_mini());\n",
         )
         assert not [f for f in perf_lint.scan_file(legacy_ok, root=root) if f.rule == "model-leak-identifier"]
 
         legacy_grown = write_case(
             root,
-            "src/edit/edit.h",
+            "src/lora/stack_parse.cpp",
             "\n".join(
                 [
                     "void parse(const ModelConfig& cfg = ModelConfig::inkling2_mini());",
@@ -698,11 +698,13 @@ def test_model_leak_muse_and_shared_layers() -> None:
         grown_hits = [f for f in perf_lint.scan_file(legacy_grown, root=root) if f.rule == "model-leak-identifier"]
         assert [f.line for f in grown_hits] == [2], f"expected grown hit on line 2, got {grown_hits}"
 
-        legacy_clean = write_case(root, "src/edit/edit.h", "void parse(const ModelConfig& cfg);\n")
+        legacy_clean = write_case(root, "src/lora/stack_parse.cpp", "void parse(const ModelConfig& cfg);\n")
         assert legacy_clean.is_file()
         stale_hits, _ = perf_lint.scan_tree(root, check_stale_allowlists=True)
         stale_files = {f.file for f in stale_hits if f.rule == "stale-model-leak-allowlist"}
-        assert "src/edit/edit.h" in stale_files, f"expected stale allowlist for cleaned edit.h, got {stale_files}"
+        assert "src/lora/stack_parse.cpp" in stale_files, (
+            f"expected stale allowlist for cleaned stack_parse.cpp, got {stale_files}"
+        )
         assert "src/models/common/spec/make.cpp" in stale_files, (
             f"expected stale allowlist for missing spec/make.cpp, got {stale_files}"
         )
@@ -1223,7 +1225,7 @@ def test_s1_raw_device_vram_info() -> None:
             "src/tier/host.cpp",
             "src/engine/live.cpp",
             "src/lora/fold.cpp",
-            "src/edit/upload.cpp",
+            "src/weights/edit_upload.cpp",
         ):
             p = write_case(
                 root,
@@ -2091,9 +2093,9 @@ def test_c4b_numerics_quant_switch_rules() -> None:
                     "  const float inv_l = l_tot > 0.0f ? __fdividef(1.0f, l_tot) : 0.0f;",
                     "  (void)(h2 + inv_d + inv_l);",
                     "}",
-                    "int bad_fmt_switch(weights::DenseFormat f) {",
+                    "int bad_fmt_switch(weights::QuantFormat f) {",
                     "  switch (f) {",
-                    "    case weights::DenseFormat::q4_0: return 32;",
+                    "    case weights::QuantFormat::q4_0: return 32;",
                     "    default: return 0;",
                     "  }",
                     "}",
@@ -2119,8 +2121,8 @@ def test_c4b_numerics_quant_switch_rules() -> None:
                     "  const float inv_l = safe_inv_l(l_tot);",
                     "  (void)(h2 + inv_d + inv_l);",
                     "}",
-                    "int good_fmt_query(weights::DenseFormat f) {",
-                    "  return weights::dense_spec(f).qk;",
+                    "int good_fmt_query(weights::QuantFormat f) {",
+                    "  return weights::format_spec(f).qk;",
                     "}",
                 ]
             )

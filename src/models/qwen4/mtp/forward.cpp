@@ -98,8 +98,9 @@ void MtpState::emit_input_proj(nn::Ctx& c, int tokens, const int32_t* tok_dev,
         auto h_proj =
             rt_.make_linear(weights_->fc_hidden)(c, {h_norm.data, tokens * hc_count, hidden});
         if (!c.is_measuring()) {
-            kernels_q4::mtp_add_broadcast_bf16(h_proj.data, e_proj.data, hc_out.data, tokens,
-                                               hidden, hc_count, c.stream);
+            kernels_q4::mtp_add_broadcast_bf16(h_proj.as<const __nv_bfloat16>(),
+                                               e_proj.as<const __nv_bfloat16>(), hc_out.data,
+                                               tokens, hidden, hc_count, c.stream);
         }
     }
 }
@@ -241,9 +242,9 @@ void MtpState::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* tok_
     };
 
     auto sc = c.scope();
-    std::optional<kernels::dense::Q8WorkspaceScope> q8_scope;
-    if (!c.is_measuring() && rt_.state_ != nullptr && rt_.state_->q8_workspace.data() != nullptr) {
-        q8_scope.emplace(rt_.state_->q8_workspace.data(), rt_.state_->q8_workspace.bytes());
+    if (!c.is_measuring() && rt_.state_ != nullptr && rt_.state_->q8_workspace.data() != nullptr &&
+        c.q8_ws.data == nullptr) {
+        c.q8_ws = {rt_.state_->q8_workspace.data(), rt_.state_->q8_workspace.bytes()};
     }
     nn::Tensor<__nv_bfloat16> hc_state{dev_hc_cur_, rows, hd};
     emit_input_proj(c, rows, tok_dev, {}, host_emb_dev, hc_in, hc_state);
@@ -411,9 +412,10 @@ void MtpState::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* tok_
             !c.is_measuring() && kernels::dense::can_prepare_q8_1(mlp_down, rows);
         if (!c.is_measuring()) {
             const kernels::dense::Q8Scratch q8 =
-                want_mlp_hc_q8 ? kernels::dense::q8_1_scratch() : kernels::dense::Q8Scratch{};
+                want_mlp_hc_q8 ? kernels::dense::q8_1_scratch(c.q8_ws) : kernels::dense::Q8Scratch{};
             hc_mlp_q8 = kernels_q4::hc_post_combine(
-                hc_state.data, nullptr, o_out.data, nullptr, nullptr, inj_attn.data, lw.hc_mlp.norm,
+                hc_state.data, nullptr, o_out.as<const __nv_bfloat16>(), nullptr, nullptr,
+                inj_attn.data, lw.hc_mlp.norm,
                 hc_norm.data, rows, hidden, hc_count, rt_.model_.rms_norm_eps, c.stream,
                 want_mlp_hc_q8 ? q8.qs : nullptr, want_mlp_hc_q8 ? q8.ds : nullptr);
         }
@@ -458,9 +460,9 @@ void MtpState::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, const 
     const LayerWeights& lw = weights_->layer;
 
     auto sc = c.scope();
-    std::optional<kernels::dense::Q8WorkspaceScope> q8_scope;
-    if (!c.is_measuring() && rt_.state_ != nullptr && rt_.state_->q8_workspace.data() != nullptr) {
-        q8_scope.emplace(rt_.state_->q8_workspace.data(), rt_.state_->q8_workspace.bytes());
+    if (!c.is_measuring() && rt_.state_ != nullptr && rt_.state_->q8_workspace.data() != nullptr &&
+        c.q8_ws.data == nullptr) {
+        c.q8_ws = {rt_.state_->q8_workspace.data(), rt_.state_->q8_workspace.bytes()};
     }
     auto hc_state = c.alloc<__nv_bfloat16>(tokens, hd);
     emit_input_proj(c, tokens, tok_dev, host_tokens, nullptr, hc_in, hc_state);
@@ -562,9 +564,9 @@ void MtpState::emit_kv_only_slots(nn::Ctx& c, int total_rows, int bucket_slots,
     const LayerWeights& lw = weights_->layer;
 
     auto sc = c.scope();
-    std::optional<kernels::dense::Q8WorkspaceScope> q8_scope;
-    if (!c.is_measuring() && rt_.state_ != nullptr && rt_.state_->q8_workspace.data() != nullptr) {
-        q8_scope.emplace(rt_.state_->q8_workspace.data(), rt_.state_->q8_workspace.bytes());
+    if (!c.is_measuring() && rt_.state_ != nullptr && rt_.state_->q8_workspace.data() != nullptr &&
+        c.q8_ws.data == nullptr) {
+        c.q8_ws = {rt_.state_->q8_workspace.data(), rt_.state_->q8_workspace.bytes()};
     }
     auto hc_state = c.alloc<__nv_bfloat16>(total_rows, hd);
     emit_input_proj(c, total_rows, tok_dev, {}, nullptr, hc_in, hc_state);

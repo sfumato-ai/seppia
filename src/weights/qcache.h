@@ -12,10 +12,10 @@
 #include <unordered_map>
 #include <vector>
 
-namespace seppia::qcache {
+namespace seppia::weights::qcache {
 
 inline constexpr std::array<char, 4> k_magic = {'S', 'P', 'Q', 'C'};
-inline constexpr uint32_t k_version = 2;
+inline constexpr uint32_t k_version = 3;
 inline constexpr std::size_t k_blob_align_bytes = 64;
 inline constexpr uint32_t k_max_entries = 4096;
 
@@ -55,7 +55,7 @@ static_assert(sizeof(EntryRecord) == 56);
 struct EntryView {
     uint32_t role = 0;
     int32_t layer = -1;
-    weights::DenseFormat format = weights::DenseFormat::int8;
+    weights::QuantFormat format = weights::QuantFormat::int8;
     int32_t rows = 0;
     int32_t cols = 0;
     const std::byte* data = nullptr;
@@ -69,7 +69,7 @@ struct EntryView {
 struct TensorBlob {
     uint32_t role = 0;
     int32_t layer = -1;
-    weights::DenseFormat format = weights::DenseFormat::int8;
+    weights::QuantFormat format = weights::QuantFormat::int8;
     int32_t rows = 0;
     int32_t cols = 0;
     std::span<const std::byte> data;
@@ -103,7 +103,7 @@ void configure(Config cfg);
 uint64_t fingerprint(const std::filesystem::path& model_path,
                      std::span<const std::filesystem::path> extra_weights = {},
                      bool allow_partial_trailing = false);
-uint64_t key(uint64_t model_fingerprint, weights::DenseFormat format) noexcept;
+uint64_t key(uint64_t model_fingerprint, weights::QuantFormat format) noexcept;
 uint64_t key(uint64_t model_fingerprint, uint64_t policy_hash) noexcept;
 std::filesystem::path path(const std::filesystem::path& dir, uint64_t cache_key);
 

@@ -39,27 +39,7 @@ inline constexpr auto k_preset_names = std::to_array<std::pair<std::string_view,
     {"5090", Preset::rtx_5090},
     {"none", Preset::none},
 });
-
-inline constexpr auto k_vision_format_names =
-    std::to_array<std::pair<std::string_view, VisionFormat>>({
-        {"auto", VisionFormat::auto_pick},
-        {"bf16", VisionFormat::bf16},
-        {"fp8", VisionFormat::fp8},
-        {"mxfp8", VisionFormat::mxfp8},
-        {"int8", VisionFormat::int8},
-        {"nvfp4", VisionFormat::nvfp4},
-        {"int4", VisionFormat::int4},
-    });
-inline constexpr std::size_t k_vision_format_count = k_vision_format_names.size();
-static_assert(static_cast<uint8_t>(VisionFormat::auto_pick) == 0);
-static_assert(k_vision_format_count == 7);
-static_assert(static_cast<std::size_t>(VisionFormat::int4) + 1 == k_vision_format_count);
-static_assert([]() constexpr noexcept {
-    for (std::size_t i = 0; i < k_vision_format_count; ++i) {
-        if (static_cast<std::size_t>(k_vision_format_names[i].second) != i) return false;
-    }
-    return true;
-}());
+static_assert(k_preset_names.size() == static_cast<std::size_t>(Preset::none) + 1);
 
 inline constexpr auto k_vision_mode_names =
     std::to_array<std::pair<std::string_view, VisionMode>>({
@@ -102,24 +82,23 @@ struct PathOverrides {
     std::optional<AttnPath> attn;
     std::optional<DenseM1Path> dense_m1;
     std::optional<DenseMmaPath> dense_mma;
-    std::optional<MoeDownPath> moe_down_nvfp4;
-    std::optional<MoeDownPath> moe_down_mxfp8;
+    std::optional<MoeDownPath> moe_down;
     std::optional<MoeMmaPath> moe_mma;
     std::optional<PrefillGemmPath> prefill_gemm;
     std::optional<SlidingPrefillPath> sliding_prefill;
     std::optional<GatesRouterPath> gates_router;
-    std::optional<L2HintMode> l2_hints;
-    std::optional<PdlMode> pdl;
+    std::optional<bool> l2_evict_first;
+    std::optional<bool> pdl;
 };
 
 struct Precision {
-    weights::DenseFormat dense = weights::DenseFormat::bf16;
-    weights::ExpertFormat w13_expert = weights::ExpertFormat::nvfp4;
-    weights::ExpertFormat w2_expert = weights::ExpertFormat::nvfp4;
+    weights::QuantFormat dense = weights::QuantFormat::bf16;
+    weights::QuantFormat w13_expert = weights::QuantFormat::nvfp4;
+    weights::QuantFormat w2_expert = weights::QuantFormat::nvfp4;
     kv::Format kv = kv::Format::int8;
-    VisionFormat vision = VisionFormat::auto_pick;
+    std::optional<weights::QuantFormat> vision;
     weights::Exl3DenseMode exl3_dense = weights::Exl3DenseMode::native;
-    std::optional<weights::DenseFormat> draft;
+    std::optional<weights::QuantFormat> draft;
     Paths paths{};
 
     constexpr bool operator==(const Precision&) const noexcept = default;
@@ -132,11 +111,11 @@ enum class DenseRepackMode : uint8_t {
 };
 
 struct Overrides {
-    std::optional<weights::DenseFormat> dense;
+    std::optional<weights::QuantFormat> dense;
     DenseRepackMode dense_repack = DenseRepackMode::auto_pick;
-    std::optional<weights::DenseFormat> draft;
+    std::optional<weights::QuantFormat> draft;
     std::optional<kv::Format> kv;
-    std::optional<VisionFormat> vision;
+    std::optional<weights::QuantFormat> vision;
     std::optional<weights::Exl3DenseMode> exl3_dense;
     std::optional<CtxLimit> ctx;
     std::optional<int> prefill_chunk_tokens;
@@ -162,9 +141,7 @@ std::vector<std::string> device_pci_bus_ids();
 #endif
 
 bool is_supported(kv::Format fmt, const Facts& facts) noexcept;
-bool is_supported(weights::DenseFormat fmt, const Facts& facts) noexcept;
-bool is_supported(weights::ExpertFormat fmt, const Facts& facts) noexcept;
-bool is_supported(VisionFormat fmt, const Facts& facts) noexcept;
+bool is_supported(weights::QuantFormat fmt, weights::Role role, const Facts& facts) noexcept;
 bool is_supported(const Paths& paths, const Facts& facts) noexcept;
 
 Profile pick(const Facts& facts, Preset preset, const Overrides& overrides = {},
@@ -185,10 +162,16 @@ std::string describe(const Precision& p);
 
 constexpr std::string_view name_of(Preset preset) noexcept { return lookup_name(k_preset_names, preset); }
 constexpr std::optional<Preset> parse(std::string_view s) noexcept { return lookup_value(k_preset_names, s); }
-constexpr std::string_view name_of(VisionFormat fmt) noexcept { return lookup_name(k_vision_format_names, fmt); }
-constexpr std::optional<VisionFormat> parse_vision(std::string_view s) noexcept {
-    if (s == "w4a8") return VisionFormat::int4;
-    return lookup_value(k_vision_format_names, s);
+constexpr std::string_view name_of_vision(std::optional<weights::QuantFormat> fmt) noexcept {
+    return fmt.has_value() ? weights::name_of(*fmt) : "auto";
+}
+constexpr std::optional<std::optional<weights::QuantFormat>> parse_vision(
+    std::string_view s) noexcept {
+    if (s == "auto") return std::optional<weights::QuantFormat>{std::nullopt};
+    if (s == "w4a8") return std::optional<weights::QuantFormat>{weights::QuantFormat::int4};
+    const auto fmt = weights::parse_quant_format(s);
+    if (!fmt.has_value() || !weights::has_cap(*fmt, weights::QuantCap::vision)) return std::nullopt;
+    return fmt;
 }
 constexpr std::string_view name_of(VisionMode mode) noexcept { return lookup_name(k_vision_mode_names, mode); }
 constexpr std::optional<VisionMode> parse_vision_mode(std::string_view s) noexcept {

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/convert.h"
-#include "core/gguf.h"
+#include "weights/io/gguf.h"
 #include "core/math.h"
 
 #include <cstddef>
@@ -45,67 +45,67 @@ struct GgufWriter {
         pod<uint64_t>(kv_count);
     }
 
-    void kv_header(std::string_view key, gguf::ValueType type) {
+    void kv_header(std::string_view key, weights::gguf::ValueType type) {
         str(key);
         pod<uint32_t>(static_cast<uint32_t>(type));
     }
 
     void kv_str(std::string_view key, std::string_view val) {
-        kv_header(key, gguf::ValueType::string);
+        kv_header(key, weights::gguf::ValueType::string);
         str(val);
     }
 
     void kv_u32(std::string_view key, uint32_t val) {
-        kv_header(key, gguf::ValueType::uint32);
+        kv_header(key, weights::gguf::ValueType::uint32);
         pod<uint32_t>(val);
     }
 
     void kv_i32(std::string_view key, int32_t val) {
-        kv_header(key, gguf::ValueType::int32);
+        kv_header(key, weights::gguf::ValueType::int32);
         pod<int32_t>(val);
     }
 
     void kv_f32(std::string_view key, float val) {
-        kv_header(key, gguf::ValueType::float32);
+        kv_header(key, weights::gguf::ValueType::float32);
         pod<float>(val);
     }
 
     void kv_bool(std::string_view key, bool val) {
-        kv_header(key, gguf::ValueType::bool_);
+        kv_header(key, weights::gguf::ValueType::bool_);
         pod<uint8_t>(static_cast<uint8_t>(val ? 1 : 0));
     }
 
     void kv_bool_array(std::string_view key, std::span<const bool> vals) {
-        kv_header(key, gguf::ValueType::array);
-        pod<uint32_t>(static_cast<uint32_t>(gguf::ValueType::bool_));
+        kv_header(key, weights::gguf::ValueType::array);
+        pod<uint32_t>(static_cast<uint32_t>(weights::gguf::ValueType::bool_));
         pod<uint64_t>(static_cast<uint64_t>(vals.size()));
         for (bool v : vals) pod<uint8_t>(static_cast<uint8_t>(v ? 1 : 0));
     }
 
     void kv_u32_array(std::string_view key, std::span<const uint32_t> vals) {
-        kv_header(key, gguf::ValueType::array);
-        pod<uint32_t>(static_cast<uint32_t>(gguf::ValueType::uint32));
+        kv_header(key, weights::gguf::ValueType::array);
+        pod<uint32_t>(static_cast<uint32_t>(weights::gguf::ValueType::uint32));
         pod<uint64_t>(static_cast<uint64_t>(vals.size()));
         for (uint32_t v : vals) pod<uint32_t>(v);
     }
 
     void kv_i32_array(std::string_view key, std::span<const int32_t> vals) {
-        kv_header(key, gguf::ValueType::array);
-        pod<uint32_t>(static_cast<uint32_t>(gguf::ValueType::int32));
+        kv_header(key, weights::gguf::ValueType::array);
+        pod<uint32_t>(static_cast<uint32_t>(weights::gguf::ValueType::int32));
         pod<uint64_t>(static_cast<uint64_t>(vals.size()));
         for (int32_t v : vals) pod<int32_t>(v);
     }
 
     void kv_u64_array(std::string_view key, std::span<const uint64_t> vals) {
-        kv_header(key, gguf::ValueType::array);
-        pod<uint32_t>(static_cast<uint32_t>(gguf::ValueType::uint64));
+        kv_header(key, weights::gguf::ValueType::array);
+        pod<uint32_t>(static_cast<uint32_t>(weights::gguf::ValueType::uint64));
         pod<uint64_t>(static_cast<uint64_t>(vals.size()));
         for (uint64_t v : vals) pod<uint64_t>(v);
     }
 
     void kv_str_array(std::string_view key, std::span<const std::string> vals) {
-        kv_header(key, gguf::ValueType::array);
-        pod<uint32_t>(static_cast<uint32_t>(gguf::ValueType::string));
+        kv_header(key, weights::gguf::ValueType::array);
+        pod<uint32_t>(static_cast<uint32_t>(weights::gguf::ValueType::string));
         pod<uint64_t>(static_cast<uint64_t>(vals.size()));
         for (const std::string& v : vals) str(v);
     }

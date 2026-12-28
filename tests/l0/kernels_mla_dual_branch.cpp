@@ -333,7 +333,7 @@ void test_dual_branch_and_grouped_proj(GpuContext& ctx, bool fast) {
     wd.data = w_dev.get();
     wd.rows = groups * g_out;
     wd.cols = g_in;
-    wd.format = weights::DenseFormat::bf16;
+    wd.format = weights::QuantFormat::bf16;
 
     for (int m : ms) {
         std::vector<uint16_t> x_bf(static_cast<std::size_t>(std::max(1, m)) * groups * g_in);
@@ -794,7 +794,7 @@ void test_nonfinite_inputs_and_scales(GpuContext& ctx) {
         wd_fp8.scales = fp8_scales_dev.get();
         wd_fp8.rows = rows;
         wd_fp8.cols = cols;
-        wd_fp8.format = weights::DenseFormat::fp8;
+        wd_fp8.format = weights::QuantFormat::fp8;
         dense::dequant_rows(wd_fp8, fp8_deq_dev.get(), ctx.stream.get());
         ctx.sync();
 
@@ -837,7 +837,7 @@ void test_nonfinite_inputs_and_scales(GpuContext& ctx) {
         wd_i8.scales = i8_scales_dev.get();
         wd_i8.rows = rows;
         wd_i8.cols = cols;
-        wd_i8.format = weights::DenseFormat::int8;
+        wd_i8.format = weights::QuantFormat::int8;
         dense::dequant_rows(wd_i8, i8_deq_dev.get(), ctx.stream.get());
         ctx.sync();
 
@@ -881,7 +881,7 @@ void test_nonfinite_inputs_and_scales(GpuContext& ctx) {
         wd_bad_fp8.scales = bad_scales_dev.get();
         wd_bad_fp8.rows = 4;
         wd_bad_fp8.cols = cols;
-        wd_bad_fp8.format = weights::DenseFormat::fp8;
+        wd_bad_fp8.format = weights::QuantFormat::fp8;
         dense::dequant_rows(wd_bad_fp8, bad_out_dev.get(), ctx.stream.get());
         ctx.sync();
         const auto bad_fp8_h = bad_out_dev.download();
@@ -903,7 +903,7 @@ void test_nonfinite_inputs_and_scales(GpuContext& ctx) {
         wd_bad_i8.scales = bad_scales_dev.get();
         wd_bad_i8.rows = 4;
         wd_bad_i8.cols = cols;
-        wd_bad_i8.format = weights::DenseFormat::int8;
+        wd_bad_i8.format = weights::QuantFormat::int8;
         dense::dequant_rows(wd_bad_i8, bad_out_dev.get(), ctx.stream.get());
         ctx.sync();
         const auto bad_i8_h = bad_out_dev.download();

@@ -700,13 +700,13 @@ void test_all_12_fault_points_m10() {
         const std::unordered_map<std::string, const lora::Linear*> empty_index;
         lora::File f{};
         f.path = "nonexistent.safetensors";
-        lora::KeyOps kp{};
+        lora::AliasTable kp{};
         {
             fault::Scope inject(fault::Point::lora_load_oom);
-            SEPPIA_TEST_THROWS((void)lora::detail::parse_adapter_file(0, f, empty_index, kp),
+            SEPPIA_TEST_THROWS((void)lora::detail::parse_adapter_file(0, f, empty_index, &kp),
                                std::bad_alloc);
         }
-        SEPPIA_TEST_THROWS((void)lora::detail::parse_adapter_file(0, f, empty_index, kp),
+        SEPPIA_TEST_THROWS((void)lora::detail::parse_adapter_file(0, f, empty_index, &kp),
                            std::runtime_error);
         test::emit_matrix_ledger("seppia_vopr", "M10", "fault", "lora_load_oom", true,
                                  "state_conservation", 2);

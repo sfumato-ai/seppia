@@ -840,8 +840,8 @@ void decode_tc(const Decode& args, const gpu::Facts& facts, const gpu::Paths& pa
     const bool fp8 = (args.format == kv::Format::fp8);
     const bool use_tree = (args.tree_mask != nullptr);
     const bool use_cluster = (paths.attn == gpu::AttnPath::cluster_reduce) && facts.has_clusters;
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_pdl = (paths.pdl) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
 
     TcParams p{};
     fill_decode_base(p, args, full, k_cs, use_cluster);

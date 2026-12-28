@@ -265,7 +265,7 @@ void DFlash2::prepare_draft_buckets(std::span<const int> slot_counts, int verify
                                     item.tree_tier};
             if (batch_draft_graphs_.prepared(key)) return;
             auto run_pass = [&]() {
-                nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+                nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {}, {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
                 run_draft_pass(ctx, tier, item.is_tree, item.active_slot_count, item.block_tokens,
                                item.tree_tier);
             };
@@ -325,7 +325,7 @@ void DFlash2::prepare_commit_buckets(int verify_row_cap, Stream stream) {
             slots[i] = {i, 1, offset, accepted};
             offset += accepted;
         }
-        nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+        nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {}, {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
         run_commit_proj(ctx, commit_taps_stage_dev_, bucket);
         cuda::sync_setup(stream);
         const auto commit = [&] {
@@ -386,7 +386,7 @@ void DFlash2::observe_slot(int32_t slot_id, int start_token_pos, std::span<const
         const int chunk_rows = std::min(k_ctx_chunk_rows, total_rows - row_offset);
         const BatchCommitSegment segment{
             slot_id, 0, chunk_rows, static_cast<int64_t>(start_token_pos + row_offset)};
-        nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+        nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {}, {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
         run_commit(ctx, taps_base + static_cast<std::size_t>(row_offset) * tap_stride_elems,
                    chunk_rows, &segment, 1);
     }
@@ -449,7 +449,8 @@ void DFlash2::store_preprojected_commit_rings(std::span<const BatchCommitSegment
                 static_cast<std::size_t>(ctx_kv_proj_layer_stride_elems_);
         BatchCommitRings* rings_dev = &batch_params_dev_->commit_rings[l % k_max_batch_layers];
         kernels::fused_kv_norm_rope_store_dev(
-            kv, ly.k_norm.weight, rings_dev, max_row_end, cfg_.num_kv_heads, cfg_.head_dim,
+            kv, reinterpret_cast<const __nv_bfloat16*>(ly.k_norm.weight), rings_dev, max_row_end,
+            cfg_.num_kv_heads, cfg_.head_dim,
             cfg_.rms_norm_eps, cfg_.rope_theta, layer_ring_slots_[static_cast<std::size_t>(l)],
             stream, cfg_.uses_rope(l));
     }
@@ -535,7 +536,7 @@ void DFlash2::observe_slots(std::span<const draft::ObserveSlot> slots,
             rows, std::min(ctx_kv_proj_max_rows_, k_max_batch_draft_rows));
         auto emit_commit = [&]() {
             if (include_proj) {
-                nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+                nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {}, {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
                 run_commit_proj(ctx, commit_taps_stage_dev_, row_bucket);
             }
             for (int l = 0; l < cfg_.num_layers; ++l) {
@@ -545,7 +546,8 @@ void DFlash2::observe_slots(std::span<const draft::ObserveSlot> slots,
                     static_cast<std::size_t>(l) *
                         static_cast<std::size_t>(ctx_kv_proj_layer_stride_elems_);
                 kernels::fused_kv_norm_rope_store_dev(
-                    kv, ly.k_norm.weight, &batch_params_dev_->commit_rings[l], row_bucket,
+                    kv, reinterpret_cast<const __nv_bfloat16*>(ly.k_norm.weight),
+                    &batch_params_dev_->commit_rings[l], row_bucket,
                     cfg_.num_kv_heads, cfg_.head_dim, cfg_.rms_norm_eps, cfg_.rope_theta,
                     layer_ring_slots_[static_cast<std::size_t>(l)], stream, cfg_.uses_rope(l));
             }
@@ -672,7 +674,7 @@ void DFlash2::observe_slots(std::span<const draft::ObserveSlot> slots,
                 cudaMemcpyDeviceToDevice, stream));
         }
         if (!run_graphed_commit_store(segments, total_rows, true)) {
-            nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+            nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {}, {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
             run_commit(ctx, commit_taps_stage_dev_, total_rows, segments.data(), segment_count);
         }
         for (int seg_idx = 0; seg_idx < segment_count; ++seg_idx) {
@@ -684,7 +686,7 @@ void DFlash2::observe_slots(std::span<const draft::ObserveSlot> slots,
         return;
     }
 
-    nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+    nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {}, {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
     run_commit(ctx, commit_ptr, total_rows, segments.data(), segment_count);
     for (int seg_idx = 0; seg_idx < segment_count; ++seg_idx) {
         const BatchCommitSegment& segment = segments[static_cast<std::size_t>(seg_idx)];
@@ -857,7 +859,7 @@ draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
     }
 
     auto run_pass = [&]() {
-        nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+        nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {}, {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
         run_draft_pass(ctx, active_tier_, want_tree, exec_slots, block_tokens, tree_tier);
     };
     if (use_cuda_graphs_) {

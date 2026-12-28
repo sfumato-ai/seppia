@@ -468,9 +468,9 @@ void test_layer_policy_over_24_layers() {
     const weights::Policy pol =
         resolve_weight_policy(res.options, res.profile.precision.dense, false, cfg61);
     SEPPIA_TEST_EQ(pol.num_layers(), 61);
-    SEPPIA_TEST_EQ(pol.wproj[30], weights::DenseFormat::fp8);
-    SEPPIA_TEST_EQ(pol.wproj[45], weights::DenseFormat::int8);
-    SEPPIA_TEST_EQ(pol.wo[45], weights::DenseFormat::int8);
+    SEPPIA_TEST_EQ(pol.wproj[30], weights::QuantFormat::fp8);
+    SEPPIA_TEST_EQ(pol.wproj[45], weights::QuantFormat::int8);
+    SEPPIA_TEST_EQ(pol.wo[45], weights::QuantFormat::int8);
 }
 
 void test_zdr_central_logging_suppression() {

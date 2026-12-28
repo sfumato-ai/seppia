@@ -64,8 +64,8 @@ void run_moe_lora_case(const GpuContext& ctx, bool broadcast, bool softcap, bool
     expert.w2 = d_w2_c.get();
     expert.w2_scale = d_w2_s.get();
     expert.w2_factor = d_w2_f.get();
-    expert.w13_format = weights::ExpertFormat::nvfp4;
-    expert.w2_format = weights::ExpertFormat::nvfp4;
+    expert.w13_format = weights::QuantFormat::nvfp4;
+    expert.w2_format = weights::QuantFormat::nvfp4;
     expert.gate_up = weights::GateUpLayout::interleaved;
 
     const int ea_up = broadcast ? 1 : kE;
@@ -309,7 +309,7 @@ void run_moe_lora_case(const GpuContext& ctx, bool broadcast, bool softcap, bool
     }
 }
 
-void run_moe_lora_s8tc_case(const GpuContext& ctx, weights::ExpertFormat fmt,
+void run_moe_lora_s8tc_case(const GpuContext& ctx, weights::QuantFormat fmt,
                             weights::GateUpLayout gate_up, bool softcap, int m_dec,
                             int prefill_tokens) {
     constexpr int kH = 2048;
@@ -320,12 +320,12 @@ void run_moe_lora_s8tc_case(const GpuContext& ctx, weights::ExpertFormat fmt,
     const moe::Shape shape{kH, kI, kE, kK, softcap};
     const cudaStream_t stream = ctx.stream.get();
 
-    std::mt19937 rng(fmt == weights::ExpertFormat::iq4_xs ? 303u : 404u);
+    std::mt19937 rng(fmt == weights::QuantFormat::iq4_xs ? 303u : 404u);
     std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
     std::uniform_real_distribution<float> small(-0.06f, 0.06f);
 
     auto make_kquant_raw = [&](int rows, int cols) {
-        const std::size_t blk_b = (fmt == weights::ExpertFormat::iq4_xs)
+        const std::size_t blk_b = (fmt == weights::QuantFormat::iq4_xs)
                                       ? sizeof(kernels::BlockIQ4_XS)
                                       : sizeof(kernels::BlockQ4_K);
         const std::size_t row_b = static_cast<std::size_t>(cols / 256) * blk_b;
@@ -334,7 +334,7 @@ void run_moe_lora_s8tc_case(const GpuContext& ctx, weights::ExpertFormat fmt,
             for (int r = 0; r < rows; ++r) {
                 uint8_t* rp = raw.data() + (static_cast<std::size_t>(e) * rows + r) * row_b;
                 for (int b = 0; b < cols / 256; ++b) {
-                    if (fmt == weights::ExpertFormat::iq4_xs) {
+                    if (fmt == weights::QuantFormat::iq4_xs) {
                         kernels::BlockIQ4_XS blk{};
                         blk.d = f32_to_f16(0.0004f);
                         blk.scales_h = static_cast<uint16_t>(rng() & 0xFFFFu);
@@ -576,8 +576,8 @@ void test_moe_lora_over_65535_pairs(const GpuContext& ctx) {
     lora.w2[0] = moe::LoraProj{d_w2_a.get(), d_w2_b.get(), kE, kE, kR, 1.0f};
     lora.n_w2 = 1;
 
-    moe::lora_gate_up_prefill(d_x.get(), kTokens, d_idx.get(), work, lora, d_delta.get(), d_z.get(),
-                              shape, stream);
+    moe::lora_gate_up_prefill(d_x.get(), kTokens, d_idx.get(), work, lora,
+                              reinterpret_cast<Float2*>(d_delta.get()), d_z.get(), shape, stream);
     moe::lora_down_prefill(d_act.get(), kTokens, d_idx.get(), d_wts.get(), work, lora, d_out.get(),
                            d_slot_to_pos.get(), d_z.get(), d_zsum.get(), shape, stream);
     ctx.sync();
@@ -657,7 +657,8 @@ void test_moe_lora_inactive_slots_and_wide_m(const GpuContext& ctx) {
     lora.w1[0] = {d_a1.get(), d_b1.get(), 1, kE, kR, 1.0f};
     lora.n_w3 = 1;
     lora.w3[0] = {d_a3.get(), d_b3.get(), 1, kE, kR, 1.0f};
-    moe::lora_gate_up_decode(d_x.get(), kM, d_idx.get(), lora, d_delta.get(), d_z_up.get(), shape,
+    moe::lora_gate_up_decode(d_x.get(), kM, d_idx.get(), lora,
+                             reinterpret_cast<Float2*>(d_delta.get()), d_z_up.get(), shape,
                              ctx.stream.get());
     ctx.sync();
 
@@ -715,9 +716,9 @@ int main() {
         run_moe_lora_case(ctx, true, true, true, false, 1, 19);
         run_moe_lora_case(ctx, true, true, true, true, 4, 0);
         run_moe_lora_case(ctx, false, false, false, false, 4, 11);
-        run_moe_lora_s8tc_case(ctx, weights::ExpertFormat::iq4_xs, weights::GateUpLayout::split,
+        run_moe_lora_s8tc_case(ctx, weights::QuantFormat::iq4_xs, weights::GateUpLayout::split,
                                false, 1, 19);
-        run_moe_lora_s8tc_case(ctx, weights::ExpertFormat::q4_k, weights::GateUpLayout::interleaved,
+        run_moe_lora_s8tc_case(ctx, weights::QuantFormat::q4_k, weights::GateUpLayout::interleaved,
                                true, 4, 19);
         test_moe_lora_over_65535_pairs(ctx);
         test_moe_lora_inactive_slots_and_wide_m(ctx);

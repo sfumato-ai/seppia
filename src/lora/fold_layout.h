@@ -80,7 +80,7 @@ struct FoldLayout {
     }
 };
 
-FoldLayout fold_layout(const Stack& stack, Apply apply, std::string_view key,
+FoldLayout fold_layout(const Stack& stack, std::string_view key,
                         std::size_t supplied_scratch = 0);
 
 }  // namespace seppia::lora

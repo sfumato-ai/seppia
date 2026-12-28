@@ -83,26 +83,26 @@ __device__ __forceinline__ float load_rw_f32(const float* ptr) {
 }
 
 
-constexpr bool is_kquant_fast_format(ExpertFormat fmt) noexcept {
-    return weights::expert_has_cap(fmt, weights::QuantCap::kquant_fast);
+constexpr bool is_kquant_fast_format(QuantFormat fmt) noexcept {
+    return weights::has_cap(fmt, weights::QuantCap::kquant_fast);
 }
 
-template <ExpertFormat k_fmt>
-inline constexpr bool k_q8_needs_sum = weights::expert_spec(k_fmt).needs_q8_sum;
+template <QuantFormat k_fmt>
+inline constexpr bool k_q8_needs_sum = weights::format_spec(k_fmt).needs_q8_sum;
 
 
 inline constexpr int k_fast_mxfp8 = 1;
 inline constexpr int k_fast_fp8_block = 2;
 
-constexpr bool is_fast_expert_format(ExpertFormat fmt) noexcept {
-    return weights::expert_has_cap(fmt, weights::QuantCap::fast_fp8_expert);
+constexpr bool is_fast_expert_format(QuantFormat fmt) noexcept {
+    return weights::has_cap(fmt, weights::QuantCap::fast_fp8_expert);
 }
 
 template <class Fn>
-inline void dispatch_fast_fmt(ExpertFormat fmt, Fn&& fn) {
+inline void dispatch_fast_fmt(QuantFormat fmt, Fn&& fn) {
     quant::dispatch_expert_cap<weights::QuantCap::fast_fp8_expert>(fmt, [&](auto fmt_tag) {
-        constexpr ExpertFormat k_f = decltype(fmt_tag)::value;
-        constexpr int k_code = (k_f == ExpertFormat::mxfp8) ? k_fast_mxfp8 : k_fast_fp8_block;
+        constexpr QuantFormat k_f = decltype(fmt_tag)::value;
+        constexpr int k_code = (k_f == QuantFormat::mxfp8) ? k_fast_mxfp8 : k_fast_fp8_block;
         fn(std::integral_constant<int, k_code>{});
     });
 }
@@ -161,6 +161,32 @@ __device__ __forceinline__ float swiglu_act(float gate_f32, float up_f32,
     }
 }
 
+enum class UpActMode : uint8_t {
+    nongated_sqrelu_tanh = 0,
+    gated_interleaved = 1,
+    gated_interleaved_softcap = 2,
+    gated_split = 3,
+    gated_split_softcap = 4,
+};
+
+constexpr UpActMode resolve_up_act_mode(GateUpLayout layout, const Shape& shape) noexcept {
+    if (layout == GateUpLayout::nongated) return UpActMode::nongated_sqrelu_tanh;
+    if (layout == GateUpLayout::split) {
+        return shape.softcap_act ? UpActMode::gated_split_softcap : UpActMode::gated_split;
+    }
+    return shape.softcap_act ? UpActMode::gated_interleaved_softcap : UpActMode::gated_interleaved;
+}
+
+static_assert(sizeof(Float2) == sizeof(float2) && alignof(Float2) == alignof(float2));
+
+inline const float2* as_float2(const Float2* p) noexcept {
+    return reinterpret_cast<const float2*>(p);
+}
+
+inline float2* as_float2(Float2* p) noexcept {
+    return reinterpret_cast<float2*>(p);
+}
+
 template <UpActMode ActMode>
 __device__ __forceinline__ uint16_t eval_up_act_bf16(float a, float b, float swiglu_limit,
                                                      float act_clamp) {
@@ -178,11 +204,11 @@ __device__ __forceinline__ uint16_t eval_up_act_bf16(float a, float b, float swi
     }
 }
 
-__host__ __device__ constexpr int expert_block_qk(ExpertFormat fmt) noexcept {
+__host__ __device__ constexpr int expert_block_qk(QuantFormat fmt) noexcept {
     return quant::expert_block_qk(fmt);
 }
 
-__host__ __device__ constexpr std::size_t expert_row_bytes(ExpertFormat fmt,
+__host__ __device__ constexpr std::size_t expert_row_bytes(QuantFormat fmt,
                                                            int cols) noexcept {
     return quant::expert_row_bytes(fmt, cols);
 }
@@ -617,51 +643,61 @@ using l2::dispatch_evict;
 
 template <class Fn>
 inline void dispatch_tile_spec(const Shape& shape, const char* err, Fn&& fn) {
-    switch (shape.tile_spec()) {
-        case TileSpec::h2304_i1152_e128:
-            fn(MoeDims<2304, 1152, 128>{});
-            return;
-        case TileSpec::h2048_i512_e256:
-            fn(MoeDims<2048, 512, 256>{});
-            return;
-        case TileSpec::generic:
-            SEPPIA_CHECK(false, err);
-            return;
+    if (shape.act == Activation::swiglu && shape.matches(2304, 1152, 128)) {
+        fn(MoeDims<2304, 1152, 128>{});
+        return;
     }
+    if (shape.act == Activation::swiglu && shape.matches(2048, 512, 256)) {
+        fn(MoeDims<2048, 512, 256>{});
+        return;
+    }
+    SEPPIA_CHECK(false, err);
 }
 
 template <class Fn>
-inline void dispatch_expert_format(ExpertFormat fmt, Fn&& fn) {
+inline void dispatch_expert_format(QuantFormat fmt, Fn&& fn) {
     switch (fmt) {
-        case ExpertFormat::nvfp4:  fn(std::integral_constant<ExpertFormat, ExpertFormat::nvfp4>{}); return;
-        case ExpertFormat::mxfp8:  fn(std::integral_constant<ExpertFormat, ExpertFormat::mxfp8>{}); return;
-        case ExpertFormat::bf16:      fn(std::integral_constant<ExpertFormat, ExpertFormat::bf16>{}); return;
-        case ExpertFormat::fp8:       fn(std::integral_constant<ExpertFormat, ExpertFormat::fp8>{}); return;
-        case ExpertFormat::fp8_block: fn(std::integral_constant<ExpertFormat, ExpertFormat::fp8_block>{}); return;
-        case ExpertFormat::int8:      fn(std::integral_constant<ExpertFormat, ExpertFormat::int8>{}); return;
-        case ExpertFormat::q4_0:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q4_0>{}); return;
-        case ExpertFormat::q5_0:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q5_0>{}); return;
-        case ExpertFormat::q8_0:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q8_0>{}); return;
-        case ExpertFormat::q2_k:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q2_k>{}); return;
-        case ExpertFormat::q3_k:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q3_k>{}); return;
-        case ExpertFormat::q4_k:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q4_k>{}); return;
-        case ExpertFormat::q5_k:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q5_k>{}); return;
-        case ExpertFormat::q6_k:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q6_k>{}); return;
-        case ExpertFormat::iq4_nl: fn(std::integral_constant<ExpertFormat, ExpertFormat::iq4_nl>{}); return;
-        case ExpertFormat::iq4_xs:        fn(std::integral_constant<ExpertFormat, ExpertFormat::iq4_xs>{}); return;
-        case ExpertFormat::mxfp4:         fn(std::integral_constant<ExpertFormat, ExpertFormat::mxfp4>{}); return;
-        case ExpertFormat::q4_1:          fn(std::integral_constant<ExpertFormat, ExpertFormat::q4_1>{}); return;
-        case ExpertFormat::q5_1:          fn(std::integral_constant<ExpertFormat, ExpertFormat::q5_1>{}); return;
-        case ExpertFormat::q2_0:          fn(std::integral_constant<ExpertFormat, ExpertFormat::q2_0>{}); return;
-        case ExpertFormat::iq1_s:         fn(std::integral_constant<ExpertFormat, ExpertFormat::iq1_s>{}); return;
-        case ExpertFormat::iq1_m:         fn(std::integral_constant<ExpertFormat, ExpertFormat::iq1_m>{}); return;
-        case ExpertFormat::iq2_xxs:       fn(std::integral_constant<ExpertFormat, ExpertFormat::iq2_xxs>{}); return;
-        case ExpertFormat::iq2_xs:        fn(std::integral_constant<ExpertFormat, ExpertFormat::iq2_xs>{}); return;
-        case ExpertFormat::iq2_s:         fn(std::integral_constant<ExpertFormat, ExpertFormat::iq2_s>{}); return;
-        case ExpertFormat::iq3_xxs:       fn(std::integral_constant<ExpertFormat, ExpertFormat::iq3_xxs>{}); return;
-        case ExpertFormat::iq3_s:         fn(std::integral_constant<ExpertFormat, ExpertFormat::iq3_s>{}); return;
-        case ExpertFormat::mxfp8_block32: fn(std::integral_constant<ExpertFormat, ExpertFormat::mxfp8_block32>{}); return;
-        case ExpertFormat::exl3:          break;
+        case QuantFormat::nvfp4:  fn(std::integral_constant<QuantFormat, QuantFormat::nvfp4>{}); return;
+        case QuantFormat::mxfp8:  fn(std::integral_constant<QuantFormat, QuantFormat::mxfp8>{}); return;
+        case QuantFormat::bf16:      fn(std::integral_constant<QuantFormat, QuantFormat::bf16>{}); return;
+        case QuantFormat::fp8:       fn(std::integral_constant<QuantFormat, QuantFormat::fp8>{}); return;
+        case QuantFormat::fp8_block: fn(std::integral_constant<QuantFormat, QuantFormat::fp8_block>{}); return;
+        case QuantFormat::int8:      fn(std::integral_constant<QuantFormat, QuantFormat::int8>{}); return;
+        case QuantFormat::q4_0:   fn(std::integral_constant<QuantFormat, QuantFormat::q4_0>{}); return;
+        case QuantFormat::q5_0:   fn(std::integral_constant<QuantFormat, QuantFormat::q5_0>{}); return;
+        case QuantFormat::q8_0:   fn(std::integral_constant<QuantFormat, QuantFormat::q8_0>{}); return;
+        case QuantFormat::q2_k:   fn(std::integral_constant<QuantFormat, QuantFormat::q2_k>{}); return;
+        case QuantFormat::q3_k:   fn(std::integral_constant<QuantFormat, QuantFormat::q3_k>{}); return;
+        case QuantFormat::q4_k:   fn(std::integral_constant<QuantFormat, QuantFormat::q4_k>{}); return;
+        case QuantFormat::q5_k:   fn(std::integral_constant<QuantFormat, QuantFormat::q5_k>{}); return;
+        case QuantFormat::q6_k:   fn(std::integral_constant<QuantFormat, QuantFormat::q6_k>{}); return;
+        case QuantFormat::iq4_nl: fn(std::integral_constant<QuantFormat, QuantFormat::iq4_nl>{}); return;
+        case QuantFormat::iq4_xs:        fn(std::integral_constant<QuantFormat, QuantFormat::iq4_xs>{}); return;
+        case QuantFormat::mxfp4:         fn(std::integral_constant<QuantFormat, QuantFormat::mxfp4>{}); return;
+        case QuantFormat::q4_1:          fn(std::integral_constant<QuantFormat, QuantFormat::q4_1>{}); return;
+        case QuantFormat::q5_1:          fn(std::integral_constant<QuantFormat, QuantFormat::q5_1>{}); return;
+        case QuantFormat::q2_0:          fn(std::integral_constant<QuantFormat, QuantFormat::q2_0>{}); return;
+        case QuantFormat::iq1_s:         fn(std::integral_constant<QuantFormat, QuantFormat::iq1_s>{}); return;
+        case QuantFormat::iq1_m:         fn(std::integral_constant<QuantFormat, QuantFormat::iq1_m>{}); return;
+        case QuantFormat::iq2_xxs:       fn(std::integral_constant<QuantFormat, QuantFormat::iq2_xxs>{}); return;
+        case QuantFormat::iq2_xs:        fn(std::integral_constant<QuantFormat, QuantFormat::iq2_xs>{}); return;
+        case QuantFormat::iq2_s:         fn(std::integral_constant<QuantFormat, QuantFormat::iq2_s>{}); return;
+        case QuantFormat::iq3_xxs:       fn(std::integral_constant<QuantFormat, QuantFormat::iq3_xxs>{}); return;
+        case QuantFormat::iq3_s:         fn(std::integral_constant<QuantFormat, QuantFormat::iq3_s>{}); return;
+        case QuantFormat::mxfp8_block32: fn(std::integral_constant<QuantFormat, QuantFormat::mxfp8_block32>{}); return;
+        case QuantFormat::exl3:
+        case QuantFormat::f32:
+        case QuantFormat::f16:
+        case QuantFormat::fp8_e5m2:
+        case QuantFormat::mxfp6_e3m2:
+        case QuantFormat::mxfp6_e2m3:
+        case QuantFormat::int4:
+        case QuantFormat::aqlm:
+        case QuantFormat::tq1_0:
+        case QuantFormat::tq2_0:
+        case QuantFormat::q8_1:
+        case QuantFormat::q8_k:
+            break;
     }
     SEPPIA_UNREACHABLE();
 }
@@ -756,11 +792,11 @@ void down_iq_dp4a(const uint16_t* act_bf16, int m, const int32_t* idx, const flo
                   const Expert& expert, float* out_f32, const Workspace& ws,
                   const LaunchConfig& policy, cudaStream_t stream, const Shape& shape);
 
-inline bool is_accelerated_decode_moe_fmt(ExpertFormat fmt) noexcept {
-    return fmt == ExpertFormat::mxfp4 || fmt == ExpertFormat::iq1_s || fmt == ExpertFormat::iq1_m ||
-           fmt == ExpertFormat::iq2_xxs || fmt == ExpertFormat::iq2_xs ||
-           fmt == ExpertFormat::iq2_s || fmt == ExpertFormat::iq3_xxs ||
-           fmt == ExpertFormat::iq3_s || fmt == ExpertFormat::q2_k;
+inline bool is_accelerated_decode_moe_fmt(QuantFormat fmt) noexcept {
+    return fmt == QuantFormat::mxfp4 || fmt == QuantFormat::iq1_s || fmt == QuantFormat::iq1_m ||
+           fmt == QuantFormat::iq2_xxs || fmt == QuantFormat::iq2_xs ||
+           fmt == QuantFormat::iq2_s || fmt == QuantFormat::iq3_xxs ||
+           fmt == QuantFormat::iq3_s || fmt == QuantFormat::q2_k;
 }
 
 template <class Fn>

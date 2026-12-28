@@ -38,8 +38,8 @@ static_assert(std::is_trivially_copyable_v<nn::Tensor<float>>);
 static_assert(!std::is_polymorphic_v<nn::Tensor<Scalar16>>);
 static_assert(!std::is_polymorphic_v<nn::Tensor<float>>);
 
-static_assert(std::is_trivially_copyable_v<nn::CodedTensor>);
-static_assert(!std::is_polymorphic_v<nn::CodedTensor>);
+static_assert(std::is_trivially_copyable_v<weights::Dense>);
+static_assert(!std::is_polymorphic_v<weights::Dense>);
 
 static_assert(std::is_trivially_copyable_v<nn::Tap>);
 static_assert(!std::is_polymorphic_v<nn::Tap>);
@@ -50,18 +50,18 @@ static_assert(!std::is_polymorphic_v<nn::Ctx::Scope>);
 
 #ifdef SEPPIA_HAS_CUDA
 static_assert(std::is_trivially_copyable_v<nn::Tensor<__half>>);
-static_assert(std::is_trivially_copyable_v<nn::RmsNorm<__nv_bfloat16, __nv_bfloat16>>);
-static_assert(std::is_trivially_copyable_v<nn::RmsNorm<__nv_bfloat16, float>>);
-static_assert(std::is_trivially_copyable_v<nn::RmsNorm<__half, __half>>);
-static_assert(std::is_trivially_copyable_v<nn::RmsNorm<__half, float>>);
-static_assert(!std::is_polymorphic_v<nn::RmsNorm<__nv_bfloat16, __nv_bfloat16>>);
-static_assert(!std::is_polymorphic_v<nn::RmsNorm<__half, float>>);
+static_assert(std::is_trivially_copyable_v<nn::RmsNorm<Bf16, Bf16>>);
+static_assert(std::is_trivially_copyable_v<nn::RmsNorm<Bf16, float>>);
+static_assert(std::is_trivially_copyable_v<nn::RmsNorm<F16, F16>>);
+static_assert(std::is_trivially_copyable_v<nn::RmsNorm<F16, float>>);
+static_assert(!std::is_polymorphic_v<nn::RmsNorm<Bf16, Bf16>>);
+static_assert(!std::is_polymorphic_v<nn::RmsNorm<F16, float>>);
 
-static_assert(std::is_trivially_copyable_v<nn::LayerNorm<__nv_bfloat16, __nv_bfloat16>>);
-static_assert(std::is_trivially_copyable_v<nn::LayerNorm<__nv_bfloat16, float>>);
-static_assert(std::is_trivially_copyable_v<nn::LayerNorm<float, __nv_bfloat16>>);
+static_assert(std::is_trivially_copyable_v<nn::LayerNorm<Bf16, Bf16>>);
+static_assert(std::is_trivially_copyable_v<nn::LayerNorm<Bf16, float>>);
+static_assert(std::is_trivially_copyable_v<nn::LayerNorm<float, Bf16>>);
 static_assert(std::is_trivially_copyable_v<nn::LayerNorm<float, float>>);
-static_assert(!std::is_polymorphic_v<nn::LayerNorm<__nv_bfloat16, __nv_bfloat16>>);
+static_assert(!std::is_polymorphic_v<nn::LayerNorm<Bf16, Bf16>>);
 static_assert(!std::is_polymorphic_v<nn::LayerNorm<float, float>>);
 
 static_assert(std::is_trivially_copyable_v<nn::Linear>);
@@ -153,7 +153,7 @@ void test_coded_tensor() {
           .rows = 128,
           .cols = 128,
           .group_elems = 32,
-          .format = weights::DenseFormat::nvfp4,
+          .format = weights::QuantFormat::nvfp4,
           .exl3_bits = 4,
           .exl3_codebook = 1,
           .exl3_flags = weights::k_exl3_flag_strips,
@@ -162,13 +162,9 @@ void test_coded_tensor() {
           .map_strips = 2,
           .global_scale = 0.25f,
           .swizzled_scales = swz,
-          .nvfp4_act_mode = weights::Nvfp4ActMode::a16_only,
-          .act_scale = 2.5f,
+          .act = {weights::ActMode::a16, weights::ActMode::a16, 2.5f},
     };
-    const nn::CodedTensor coded = nn::CodedTensor::from(dense);
-    SEPPIA_TEST_CHECK(!coded.empty());
-    SEPPIA_TEST_CHECK(coded.has_data());
-    const weights::Dense roundtrip = coded.view();
+    const weights::Dense roundtrip = dense;
     SEPPIA_TEST_CHECK(roundtrip.data == dense.data);
     SEPPIA_TEST_CHECK(roundtrip.scales == dense.scales);
     SEPPIA_TEST_CHECK(roundtrip.zeros == dense.zeros);
@@ -185,8 +181,9 @@ void test_coded_tensor() {
     SEPPIA_TEST_EQ(roundtrip.map_strips, dense.map_strips);
     SEPPIA_TEST_EQ(roundtrip.global_scale, dense.global_scale);
     SEPPIA_TEST_CHECK(roundtrip.swizzled_scales == dense.swizzled_scales);
-    SEPPIA_TEST_EQ(roundtrip.nvfp4_act_mode, dense.nvfp4_act_mode);
-    SEPPIA_TEST_EQ(roundtrip.act_scale, dense.act_scale);
+    SEPPIA_TEST_EQ(roundtrip.act.decode, dense.act.decode);
+    SEPPIA_TEST_EQ(roundtrip.act.prefill, dense.act.prefill);
+    SEPPIA_TEST_EQ(roundtrip.act.scale, dense.act.scale);
 
     weights::Dense nv{};
     nv.data = codes;
@@ -194,37 +191,31 @@ void test_coded_tensor() {
     nv.swizzled_scales = swz;
     nv.rows = 256;
     nv.cols = 64;
-    nv.format = weights::DenseFormat::nvfp4;
+    nv.format = weights::QuantFormat::nvfp4;
     nv.global_scale = 0.25f;
-    nv.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
-    nv.act_scale = 1.5f;
+    nv.act = {weights::ActMode::a16, weights::ActMode::a16, 1.5f};
     weights::validate_dense(nv);
     const auto sl = weights::slice_rows(nv, 128, 128);
     SEPPIA_TEST_CHECK(sl.has_value());
-    SEPPIA_TEST_EQ(sl->nvfp4_act_mode, weights::Nvfp4ActMode::a16_only);
-    SEPPIA_TEST_EQ(sl->act_scale, 1.5f);
+    SEPPIA_TEST_EQ(sl->act.decode, weights::ActMode::a16);
+    SEPPIA_TEST_EQ(sl->act.prefill, weights::ActMode::a16);
+    SEPPIA_TEST_EQ(sl->act.scale, 1.5f);
     SEPPIA_TEST_CHECK(sl->swizzled_scales == swz + 512);
 
     weights::Dense bad = nv;
-    bad.act_scale = -0.1f;
+    bad.act.scale = -0.1f;
     SEPPIA_TEST_THROWS(weights::validate_dense(bad), std::runtime_error);
-    bad.act_scale = std::numeric_limits<float>::quiet_NaN();
+    bad.act.scale = std::numeric_limits<float>::quiet_NaN();
     SEPPIA_TEST_THROWS(weights::validate_dense(bad), std::runtime_error);
-    bad.act_scale = std::numeric_limits<float>::infinity();
-    SEPPIA_TEST_THROWS(weights::validate_dense(bad), std::runtime_error);
-    bad.act_scale = 0.0f;
-    bad.nvfp4_act_mode = static_cast<weights::Nvfp4ActMode>(2);
+    bad.act.scale = std::numeric_limits<float>::infinity();
     SEPPIA_TEST_THROWS(weights::validate_dense(bad), std::runtime_error);
 
     weights::Dense non_nv{};
     non_nv.data = codes;
     non_nv.rows = 64;
     non_nv.cols = 64;
-    non_nv.format = weights::DenseFormat::bf16;
-    non_nv.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
-    SEPPIA_TEST_THROWS(weights::validate_dense(non_nv), std::runtime_error);
-    non_nv.nvfp4_act_mode = weights::Nvfp4ActMode::auto_pick;
-    non_nv.act_scale = 1.0f;
+    non_nv.format = weights::QuantFormat::bf16;
+    non_nv.act.scale = 1.0f;
     SEPPIA_TEST_THROWS(weights::validate_dense(non_nv), std::runtime_error);
 
     weights::Dense null_nv = nv;
@@ -353,8 +344,8 @@ void test_tap_and_measuring_ops() {
 #ifdef SEPPIA_HAS_CUDA
     nn::Ctx mc = nn::Ctx::measure();
     const nn::Tensor<__nv_bfloat16> x{nullptr, 8, 64};
-    const auto y1 = nn::RmsNorm<__nv_bfloat16>{nullptr, 1e-6f}(mc, x);
-    const auto y2 = nn::LayerNorm<__nv_bfloat16>{nullptr, nullptr, 1e-5f}(mc, x);
+    const auto y1 = nn::RmsNorm<Bf16>{nullptr, 1e-6f}(mc, x);
+    const auto y2 = nn::LayerNorm<Bf16>{nullptr, nullptr, 1e-5f}(mc, x);
     nn::add_inplace(mc, y1, y2);
     SEPPIA_TEST_EQ(y1.rows, 8);
     SEPPIA_TEST_EQ(y1.cols, 64);
@@ -363,8 +354,8 @@ void test_tap_and_measuring_ops() {
     SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{2048});
 
     const nn::Tensor<__nv_bfloat16> bad{nullptr, 7, 64};
-    SEPPIA_TEST_THROWS((nn::RmsNorm<__nv_bfloat16>{}.forward(mc, x, bad)), std::invalid_argument);
-    SEPPIA_TEST_THROWS((nn::LayerNorm<__nv_bfloat16>{}.forward(mc, x, bad)), std::invalid_argument);
+    SEPPIA_TEST_THROWS((nn::RmsNorm<Bf16>{}.forward(mc, x, bad)), std::invalid_argument);
+    SEPPIA_TEST_THROWS((nn::LayerNorm<Bf16>{}.forward(mc, x, bad)), std::invalid_argument);
     SEPPIA_TEST_THROWS(nn::add_inplace(mc, bad, x), std::invalid_argument);
 #endif
 }
@@ -376,7 +367,7 @@ void test_measure_linear_and_mlp() {
         nn::Linear lin{};
         lin.w.rows = 128;
         lin.w.cols = 2304;
-        lin.w.format = weights::DenseFormat::bf16;
+        lin.w.format = weights::QuantFormat::bf16;
         const nn::Tensor<__nv_bfloat16> x{nullptr, 4, 2304};
         const auto y = lin(mc, x);
         SEPPIA_TEST_EQ(y.rows, 4);
@@ -386,7 +377,7 @@ void test_measure_linear_and_mlp() {
         lin.add_to(mc_add, x, y);
         SEPPIA_TEST_EQ(mc_add.total_bytes(), std::size_t{0});
 
-        const __nv_bfloat16 dummy_bias{};
+        const Bf16 dummy_bias{};
         lin.bias = &dummy_bias;
         nn::Ctx mc_add_bias = nn::Ctx::measure();
         lin.add_to(mc_add_bias, x, y);
@@ -399,7 +390,7 @@ void test_measure_linear_and_mlp() {
         nn::Linear lin{};
         lin.w.rows = 64;
         lin.w.cols = 128;
-        lin.w.format = weights::DenseFormat::int4;
+        lin.w.format = weights::QuantFormat::int4;
         lin.blas_workspace_bytes = 4096;
         const nn::Tensor<__nv_bfloat16> x{nullptr, 16, 128};
         const nn::Tensor<__nv_bfloat16> y{nullptr, 16, 64};
@@ -417,7 +408,7 @@ void test_measure_linear_and_mlp() {
         fc2.w.rows = 64;
         fc2.w.cols = 128;
         fc2.blas_workspace_bytes = 2048;
-        const nn::Mlp fused{.fc1 = fc1, .fc2 = fc2, .act = nn::Activation::swiglu};
+        const nn::Mlp fused{.fc1 = fc1, .fc2 = fc2, .act = Activation::swiglu};
         const nn::Tensor<__nv_bfloat16> x{nullptr, 16, 64};
         const auto y = fused(mc, x);
         SEPPIA_TEST_EQ(y.rows, 16);
@@ -432,14 +423,14 @@ void test_measure_linear_and_mlp() {
         up.w.rows = 128;
         up.w.cols = 64;
         up.blas_workspace_bytes = 2048;
-        const nn::Mlp split{.fc1 = gate, .up = up, .fc2 = fc2, .act = nn::Activation::swiglu};
+        const nn::Mlp split{.fc1 = gate, .up = up, .fc2 = fc2, .act = Activation::swiglu};
         SEPPIA_TEST_CHECK(split.is_split_gate());
         nn::Ctx mc2 = nn::Ctx::measure();
         const nn::Tensor<__nv_bfloat16> h{nullptr, 16, 64};
-        split.add_to(mc2, nn::RmsNorm<__nv_bfloat16>{nullptr, 1e-6f}, h);
+        split.add_to(mc2, nn::RmsNorm<Bf16>{nullptr, 1e-6f}, h);
         SEPPIA_TEST_CHECK(mc2.total_bytes() >= std::size_t{16 * 64 * 2 + 16 * 128 * 4 + 2048});
 
-        const nn::Mlp bad_split{.fc1 = gate, .up = up, .fc2 = fc2, .act = nn::Activation::gelu_tanh};
+        const nn::Mlp bad_split{.fc1 = gate, .up = up, .fc2 = fc2, .act = Activation::gelu_tanh};
         SEPPIA_TEST_THROWS(bad_split.forward(mc2, x, h), std::invalid_argument);
     }
 }
@@ -450,7 +441,7 @@ void test_measure_embedding_attn_moe_head() {
         nn::Embedding emb{};
         emb.table.rows = 1024;
         emb.table.cols = 64;
-        emb.table.format = weights::DenseFormat::bf16;
+        emb.table.format = weights::QuantFormat::bf16;
         const auto out = emb(mc, static_cast<const std::int32_t*>(nullptr), 12);
         SEPPIA_TEST_EQ(out.rows, 12);
         SEPPIA_TEST_EQ(out.cols, 64);
@@ -482,7 +473,13 @@ void test_measure_embedding_attn_moe_head() {
 
     {
         nn::Ctx mc = nn::Ctx::measure();
-        const nn::MoE moe{.blas_workspace_bytes = 4096};
+        nn::MoE moe{.blas_workspace_bytes = 4096};
+        moe.shape = kernels::moe::Shape{
+            .hidden = seppia::models::inkling2::k_hidden,
+            .inter = seppia::models::inkling2::k_inter,
+            .experts = seppia::models::inkling2::k_experts,
+            .top_k = seppia::models::inkling2::k_top_k,
+        };
         const nn::Tensor<__nv_bfloat16> x_dec{nullptr, 2, seppia::models::inkling2::k_hidden};
         moe.decode(mc, x_dec, nullptr, nullptr, nullptr, nullptr, nullptr);
         const std::size_t dec_bytes = mc.total_bytes();
@@ -494,7 +491,7 @@ void test_measure_embedding_attn_moe_head() {
         const auto y_pf = moe.prefill(mc_pf, x_pf, &dummy_logits);
         SEPPIA_TEST_EQ(y_pf.rows, 16);
         SEPPIA_TEST_EQ(y_pf.cols, seppia::models::inkling2::k_hidden);
-        SEPPIA_TEST_CHECK(mc_pf.total_bytes() > kernels::moe::route_scratch_bytes(16));
+        SEPPIA_TEST_CHECK(mc_pf.total_bytes() > kernels::moe::route_scratch_bytes(16, moe.shape));
     }
 
     {
@@ -502,7 +499,7 @@ void test_measure_embedding_attn_moe_head() {
         nn::LmHead head{};
         head.w.rows = 1024;
         head.w.cols = seppia::models::inkling2::k_hidden;
-        head.w.format = weights::DenseFormat::bf16;
+        head.w.format = weights::QuantFormat::bf16;
         const nn::Tensor<__nv_bfloat16> x{nullptr, 2, seppia::models::inkling2::k_hidden};
         const auto logits = head(mc, x);
         SEPPIA_TEST_EQ(logits.rows, 2);
@@ -520,7 +517,7 @@ void test_measure_embedding_attn_moe_head() {
 }
 
 void test_pruned_unembed_eligibility() {
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
     using L = weights::DenseLayout;
     const uint8_t dummy_data = 0;
     const float dummy_scale = 1.0f;
@@ -644,7 +641,7 @@ void test_nn_quant_act_selection_measure_and_chunking() {
     sm120.has_block_scaled_mma = true;
     const gpu::Paths paths{};
 
-    auto make_w = [&](weights::DenseFormat fmt, int rows, int cols,
+    auto make_w = [&](weights::QuantFormat fmt, int rows, int cols,
                       weights::DenseLayout layout = weights::DenseLayout::row_major,
                       const void* sc = nullptr, int grp = 0) {
         weights::Dense w{};
@@ -663,14 +660,14 @@ void test_nn_quant_act_selection_measure_and_chunking() {
 
     {
         nn::Ctx mc = nn::Ctx::measure();
-        const auto w_a = make_w(weights::DenseFormat::q8_0, 2048, 2048,
+        const auto w_a = make_w(weights::QuantFormat::q8_0, 2048, 2048,
                                 weights::DenseLayout::row_major, s0);
-        const auto w_b = make_w(weights::DenseFormat::q8_0, 1024, 2048,
+        const auto w_b = make_w(weights::QuantFormat::q8_0, 1024, 2048,
                                 weights::DenseLayout::row_major, s0);
         const nn::QuantAct single = nn::prepare_quant_act(mc, x128, {&w_a}, sm86, paths);
         SEPPIA_TEST_CHECK(!single.valid());
         const nn::QuantAct q8 = nn::prepare_quant_act(mc, x128, {&w_a, &w_b}, sm86, paths);
-        SEPPIA_TEST_EQ(q8.kind, nn::QuantActKind::q8_tc);
+        SEPPIA_TEST_EQ(q8.kind, weights::ActMode::q8_tc);
         SEPPIA_TEST_EQ(q8.rows, 128);
         SEPPIA_TEST_EQ(q8.cols, 2048);
         const std::size_t after_prep = mc.scratch.offset;
@@ -688,61 +685,61 @@ void test_nn_quant_act_selection_measure_and_chunking() {
 
     {
         nn::Ctx mc = nn::Ctx::measure();
-        auto w_a = make_w(weights::DenseFormat::mxfp8, 2048, 2048, weights::DenseLayout::row_major,
+        auto w_a = make_w(weights::QuantFormat::mxfp8, 2048, 2048, weights::DenseLayout::row_major,
                           d1, 0);
         w_a.swizzled_scales = d1;
-        auto w_b = make_w(weights::DenseFormat::mxfp8, 2048, 2048, weights::DenseLayout::row_major,
+        auto w_b = make_w(weights::QuantFormat::mxfp8, 2048, 2048, weights::DenseLayout::row_major,
                           d1, 0);
         w_b.swizzled_scales = d1;
         const nn::QuantAct qa = nn::prepare_quant_act(mc, x128, {&w_a, &w_b}, sm120, paths);
-        const auto expected_mx = kernels::blas::supports_mxfp8_gemm() ? nn::QuantActKind::mxfp8
-                                                                      : nn::QuantActKind::none;
+        const auto expected_mx = kernels::blas::supports_mxfp8_gemm() ? weights::ActMode::mxfp8
+                                                                      : weights::ActMode::none;
         SEPPIA_TEST_EQ(qa.kind, expected_mx);
     }
 
     {
         nn::Ctx mc = nn::Ctx::measure();
-        const auto w_a = make_w(weights::DenseFormat::fp8, 2048, 2048,
+        const auto w_a = make_w(weights::QuantFormat::fp8, 2048, 2048,
                                 weights::DenseLayout::row_major, s0, 0);
-        const auto w_b = make_w(weights::DenseFormat::fp8, 2048, 2048,
+        const auto w_b = make_w(weights::QuantFormat::fp8, 2048, 2048,
                                 weights::DenseLayout::row_major, s0, 0);
         const nn::QuantAct qa = nn::prepare_quant_act(mc, x128, {&w_a, &w_b}, sm89, paths);
-        SEPPIA_TEST_EQ(qa.kind, nn::QuantActKind::fp8);
+        SEPPIA_TEST_EQ(qa.kind, weights::ActMode::fp8);
     }
 
     {
         nn::Ctx mc = nn::Ctx::measure();
-        const auto w_a = make_w(weights::DenseFormat::int8, 2048, 2048,
+        const auto w_a = make_w(weights::QuantFormat::int8, 2048, 2048,
                                 weights::DenseLayout::row_major, s0, 0);
-        const auto w_b = make_w(weights::DenseFormat::int8, 2048, 2048,
+        const auto w_b = make_w(weights::QuantFormat::int8, 2048, 2048,
                                 weights::DenseLayout::row_major, s0, 0);
-        SEPPIA_TEST_EQ(nn::preferred_quant_act_kind(w_a, 128, sm86, paths), nn::QuantActKind::int8);
+        SEPPIA_TEST_EQ(nn::preferred_quant_act_kind(w_a, 128, sm86, paths), weights::ActMode::int8);
         const nn::QuantAct qa = nn::prepare_quant_act(mc, x128, {&w_a, &w_b}, sm86, paths);
-        SEPPIA_TEST_EQ(qa.kind, nn::QuantActKind::int8);
+        SEPPIA_TEST_EQ(qa.kind, weights::ActMode::int8);
     }
 
     {
         nn::Ctx mc = nn::Ctx::measure();
-        const auto w_a = make_w(weights::DenseFormat::q4_k, 2048, 2048,
+        const auto w_a = make_w(weights::QuantFormat::q4_k, 2048, 2048,
                                 weights::DenseLayout::s8tc_16x32);
-        const auto w_b = make_w(weights::DenseFormat::q4_k, 1024, 2048,
+        const auto w_b = make_w(weights::QuantFormat::q4_k, 1024, 2048,
                                 weights::DenseLayout::s8tc_16x32);
         SEPPIA_TEST_EQ(nn::preferred_quant_act_kind(w_a, 32, sm86, paths),
-                       nn::QuantActKind::q8_small);
+                       weights::ActMode::q8_small);
         const nn::QuantAct qa = nn::prepare_quant_act(mc, x32, {&w_a, &w_b}, sm86, paths);
-        SEPPIA_TEST_EQ(qa.kind, nn::QuantActKind::q8_small);
+        SEPPIA_TEST_EQ(qa.kind, weights::ActMode::q8_small);
         SEPPIA_TEST_CHECK(qa.has_sum);
     }
 
     {
         nn::Ctx mc = nn::Ctx::measure();
         const nn::Tensor<const __nv_bfloat16> x192{nullptr, 192, 2048};
-        const auto w_a = make_w(weights::DenseFormat::fp8, 2048, 2048,
+        const auto w_a = make_w(weights::QuantFormat::fp8, 2048, 2048,
                                 weights::DenseLayout::row_major, s0, 0);
-        const auto w_b = make_w(weights::DenseFormat::fp8, 2048, 2048,
+        const auto w_b = make_w(weights::QuantFormat::fp8, 2048, 2048,
                                 weights::DenseLayout::row_major, s0, 0);
         const nn::QuantAct qa = nn::prepare_quant_act(mc, x192, {&w_a, &w_b}, sm89, paths);
-        SEPPIA_TEST_EQ(qa.kind, nn::QuantActKind::fp8);
+        SEPPIA_TEST_EQ(qa.kind, weights::ActMode::fp8);
         nn::Linear lin{.w = w_a, .facts = &sm89, .paths = &paths, .chunk_rows = 64};
         const auto y = mc.alloc<__nv_bfloat16>(192, 2048);
         const std::size_t before = mc.scratch.offset;
@@ -756,7 +753,7 @@ void test_nn_quant_act_selection_measure_and_chunking() {
 
         nn::QuantAct no_src = qa;
         no_src.has_bf16_source = false;
-        const auto w_bf16 = make_w(weights::DenseFormat::bf16, 2048, 2048);
+        const auto w_bf16 = make_w(weights::QuantFormat::bf16, 2048, 2048);
         nn::Linear lin_bf16{.w = w_bf16, .facts = &sm89, .paths = &paths};
         SEPPIA_TEST_THROWS(lin_bf16.forward(mc, x192, y, &no_src), std::runtime_error);
     }
@@ -792,29 +789,29 @@ void test_nn_quant_act_fused_invariant_sweep() {
         w_fp8.scales = s0;
         w_fp8.rows = 256;
         w_fp8.cols = 8192;
-        w_fp8.format = weights::DenseFormat::fp8;
+        w_fp8.format = weights::QuantFormat::fp8;
         w_fp8.layout = weights::DenseLayout::row_major;
 
         for (int m : {33, 48, 49, 63, 64}) {
             const bool block_wins =
                 kernels::dense::supports_block_gemm_120a(w_fp8, m, profiles[3].facts, profiles[3].paths);
             SEPPIA_TEST_CHECK(!block_wins);
-            const nn::QuantActKind pref =
+            const weights::ActMode pref =
                 nn::preferred_quant_act_kind(w_fp8, m, profiles[3].facts, profiles[3].paths);
-            SEPPIA_TEST_EQ(pref, nn::QuantActKind::fp8);
-            SEPPIA_TEST_CHECK(nn::supports_fused_quant_act(w_fp8, m, nn::QuantActKind::fp8,
+            SEPPIA_TEST_EQ(pref, weights::ActMode::fp8);
+            SEPPIA_TEST_CHECK(nn::supports_fused_quant_act(w_fp8, m, weights::ActMode::fp8,
                                                            profiles[3].facts, profiles[3].paths));
 
             nn::Ctx mc = nn::Ctx::measure();
             nn::Linear lin{.w = w_fp8, .facts = &profiles[3].facts, .paths = &profiles[3].paths};
             const auto y = mc.alloc<__nv_bfloat16>(m, w_fp8.rows);
-            const nn::QuantAct qa = nn::QuantAct::fused(nn::QuantActKind::fp8, d0, s0, m, w_fp8.cols);
+            const nn::QuantAct qa = nn::QuantAct::fused(weights::ActMode::fp8, d0, s0, m, w_fp8.cols);
             lin.forward(mc, {nullptr, m, w_fp8.cols}, y, &qa);
 
             SEPPIA_TEST_EQ(nn::preferred_quant_act_kind(w_fp8, m, profiles[2].facts, profiles[2].paths),
-                           nn::QuantActKind::fp8);
+                           weights::ActMode::fp8);
             SEPPIA_TEST_EQ(nn::preferred_quant_act_kind(w_fp8, m, profiles[1].facts, profiles[1].paths),
-                           nn::QuantActKind::fp8);
+                           weights::ActMode::fp8);
         }
     }
 
@@ -826,27 +823,27 @@ void test_nn_quant_act_fused_invariant_sweep() {
     }};
     constexpr std::array<int, 18> k_ms{
         1, 8, 9, 15, 16, 17, 32, 33, 48, 49, 63, 64, 96, 127, 128, 192, 512, 2048};
-    constexpr std::array<nn::QuantActKind, 5> k_kinds{
-        nn::QuantActKind::mxfp8, nn::QuantActKind::fp8, nn::QuantActKind::int8,
-        nn::QuantActKind::q8_tc, nn::QuantActKind::q8_small};
+    constexpr std::array<weights::ActMode, 5> k_kinds{
+        weights::ActMode::mxfp8, weights::ActMode::fp8, weights::ActMode::int8,
+        weights::ActMode::q8_tc, weights::ActMode::q8_small};
 
-    auto make_dense = [&](weights::DenseFormat fmt, weights::DenseLayout layout, int rows, int cols) {
+    auto make_dense = [&](weights::QuantFormat fmt, weights::DenseLayout layout, int rows, int cols) {
         weights::Dense w{};
         w.data = d0;
         w.rows = rows;
         w.cols = cols;
         w.format = fmt;
         w.layout = layout;
-        if (fmt == weights::DenseFormat::fp8 || fmt == weights::DenseFormat::int8 ||
-            fmt == weights::DenseFormat::fp8_block || fmt == weights::DenseFormat::nvfp4) {
+        if (fmt == weights::QuantFormat::fp8 || fmt == weights::QuantFormat::int8 ||
+            fmt == weights::QuantFormat::fp8_block || fmt == weights::QuantFormat::nvfp4) {
             w.scales = s0;
-        } else if (fmt == weights::DenseFormat::int4) {
+        } else if (fmt == weights::QuantFormat::int4) {
             w.scales = s0;
             w.group_elems = 128;
-        } else if (fmt == weights::DenseFormat::mxfp8 || fmt == weights::DenseFormat::mxfp8_block32) {
+        } else if (fmt == weights::QuantFormat::mxfp8 || fmt == weights::QuantFormat::mxfp8_block32) {
             w.scales = d1;
             w.swizzled_scales = d1;
-        } else if (fmt == weights::DenseFormat::exl3) {
+        } else if (fmt == weights::QuantFormat::exl3) {
             w.scales = s0;
             w.exl3_bits = 4;
             w.exl3_codebook = static_cast<uint8_t>(weights::Exl3Codebook::mcg);
@@ -857,20 +854,20 @@ void test_nn_quant_act_fused_invariant_sweep() {
     auto verify_weight = [&](const Profile& prof, const weights::Dense& w) {
         nn::Linear lin{.w = w, .facts = &prof.facts, .paths = &prof.paths};
         for (int m : k_ms) {
-            const nn::QuantActKind pref =
+            const weights::ActMode pref =
                 nn::preferred_quant_act_kind(w, m, prof.facts, prof.paths);
-            if (pref != nn::QuantActKind::none) {
+            if (pref != weights::ActMode::none) {
                 SEPPIA_TEST_CHECK(
                     nn::supports_fused_quant_act(w, m, pref, prof.facts, prof.paths));
             }
-            for (nn::QuantActKind k : k_kinds) {
+            for (weights::ActMode k : k_kinds) {
                 const bool ok = nn::supports_fused_quant_act(w, m, k, prof.facts, prof.paths);
                 nn::Ctx mc = nn::Ctx::measure();
                 const auto y = mc.alloc<__nv_bfloat16>(m, w.rows);
                 const bool has_sum =
-                    (k == nn::QuantActKind::q8_small) && kernels::dense::q8_1_needs_sum(w.format);
+                    (k == weights::ActMode::q8_small) && kernels::dense::q8_1_needs_sum(w.format);
                 const std::size_t ws_bytes =
-                    (k == nn::QuantActKind::q8_small)
+                    (k == weights::ActMode::q8_small)
                         ? kernels::dense::small_gemm_q8_scratch_bytes(m, w.cols)
                         : 0;
                 const nn::QuantAct qa = nn::QuantAct::fused(k, d0, s0, m, w.cols, ws_bytes, has_sum);
@@ -885,22 +882,23 @@ void test_nn_quant_act_fused_invariant_sweep() {
     };
 
     for (const Profile& prof : profiles) {
-        for (const auto& [name, fmt] : weights::k_dense_names) {
+        for (const auto& [name, fmt] : weights::k_quant_format_names) {
             (void)name;
-            const auto spec = weights::dense_spec(fmt);
+            const auto spec = weights::format_spec(fmt);
+            if (!weights::has_cap(spec.caps, weights::QuantCap::dense)) continue;
             for (const auto& [rows, cols] : k_shapes) {
                 verify_weight(prof, make_dense(fmt, weights::DenseLayout::row_major, rows, cols));
-                if (fmt == weights::DenseFormat::nvfp4) {
+                if (fmt == weights::QuantFormat::nvfp4) {
                     weights::Dense nv_lt =
                         make_dense(fmt, weights::DenseLayout::row_major, rows, cols);
-                    nv_lt.act_scale = 2.0f;
+                    nv_lt.act.scale = 2.0f;
                     verify_weight(prof, nv_lt);
                     weights::Dense nv_a16 =
                         make_dense(fmt, weights::DenseLayout::row_major, rows, cols);
-                    nv_a16.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+                    nv_a16.act = {weights::ActMode::a16, weights::ActMode::a16, 0.0f};
                     verify_weight(prof, nv_a16);
                 }
-                if (spec.s8tc_tile_bytes > 0) {
+                if (spec.dense_s8tc_tile_bytes > 0) {
                     verify_weight(prof,
                                   make_dense(fmt, weights::DenseLayout::s8tc_16x32, rows, cols));
                 }

@@ -10,7 +10,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #include "models/qwen4/kernels.h"
 
 #include <cuda_runtime.h>
@@ -25,7 +25,7 @@
 namespace seppia::models::qwen4 {
 namespace {
 
-constexpr std::size_t k_align = model::k_align_bytes;
+constexpr std::size_t k_align = weights::k_align_bytes;
 constexpr uint32_t k_qwen4_bundle_magic = 0x51573430u;
 constexpr uint32_t k_qwen4_bundle_schema_version = 1u;
 constexpr std::size_t k_qwen4_slot_meta_header_words = 5u;
@@ -144,17 +144,17 @@ void Model::allocate_gdn_stash(int max_rows) {
         b_off[bu].resize(static_cast<std::size_t>(state_->num_gdn));
         for (int g = 0; g < state_->num_gdn; ++g) {
             const auto gi = static_cast<std::size_t>(g);
-            qkv_off[bu][gi] = model::bump_offset(sb, qkv_b, k_align);
-            cin_off[bu][gi] = model::bump_offset(sb, qkv_b, k_align);
-            a_off[bu][gi] = model::bump_offset(sb, ab_b, k_align);
-            b_off[bu][gi] = model::bump_offset(sb, ab_b, k_align);
+            qkv_off[bu][gi] = weights::bump_offset(sb, qkv_b, k_align);
+            cin_off[bu][gi] = weights::bump_offset(sb, qkv_b, k_align);
+            a_off[bu][gi] = weights::bump_offset(sb, ab_b, k_align);
+            b_off[bu][gi] = weights::bump_offset(sb, ab_b, k_align);
         }
     }
     const std::size_t ple_b = state_->has_ple
                                   ? static_cast<std::size_t>(max_rows) *
                                         static_cast<std::size_t>(hc_dim) * sizeof(__nv_bfloat16)
                                   : 0;
-    const std::size_t ple_off = ple_b > 0 ? model::bump_offset(sb, ple_b, k_align) : 0;
+    const std::size_t ple_off = ple_b > 0 ? weights::bump_offset(sb, ple_b, k_align) : 0;
     std::array<std::size_t, kv::k_max_full_visits> qsa_off{};
     std::array<std::size_t, kv::k_max_full_visits> seal_off{};
     const std::size_t qsa_b = static_cast<std::size_t>(max_rows) *
@@ -166,22 +166,22 @@ void Model::allocate_gdn_stash(int max_rows) {
                : 0;
     for (int f = 0; f < num_full; ++f) {
         const auto fi = static_cast<std::size_t>(f);
-        qsa_off[fi] = model::bump_offset(sb, qsa_b, k_align);
-        if (seal_b > 0) seal_off[fi] = model::bump_offset(sb, seal_b, k_align);
+        qsa_off[fi] = weights::bump_offset(sb, qsa_b, k_align);
+        if (seal_b > 0) seal_off[fi] = weights::bump_offset(sb, seal_b, k_align);
     }
     const std::size_t qsa_ptrs_b = static_cast<std::size_t>(num_full) * sizeof(uint16_t*);
     const std::size_t qsa_ptrs_off =
-        qsa_ptrs_b > 0 ? model::bump_offset(sb, qsa_ptrs_b, k_align) : 0;
+        qsa_ptrs_b > 0 ? weights::bump_offset(sb, qsa_ptrs_b, k_align) : 0;
     const std::size_t desc_b =
         static_cast<std::size_t>(state_->num_gdn) * sizeof(kernels::gdn::CommitLayerArgs);
     std::array<std::size_t, 2> desc_off{};
     for (int bank = 0; bank < 2; ++bank) {
         desc_off[static_cast<std::size_t>(bank)] =
-            desc_b > 0 ? model::bump_offset(sb, desc_b, k_align) : 0;
+            desc_b > 0 ? weights::bump_offset(sb, desc_b, k_align) : 0;
     }
-    const std::size_t flush_tc_off = model::bump_offset(sb, sizeof(kernels::TreeCommit), k_align);
-    const std::size_t flush_slots_off = model::bump_offset(sb, sizeof(kernels::SlotInput), k_align);
-    const std::size_t flush_acc_off = model::bump_offset(sb, sizeof(int32_t), k_align);
+    const std::size_t flush_tc_off = weights::bump_offset(sb, sizeof(kernels::TreeCommit), k_align);
+    const std::size_t flush_slots_off = weights::bump_offset(sb, sizeof(kernels::SlotInput), k_align);
+    const std::size_t flush_acc_off = weights::bump_offset(sb, sizeof(int32_t), k_align);
 
     state_->gdn_stash_arena.resize(sb.used_bytes(k_align), stream_.get());
     state_->gdn_stash_max_rows = max_rows;
@@ -283,7 +283,7 @@ void Model::flush_pending_gdn_if_needed(Stream stream) {
     if (!state_ || !state_->pending_gdn.has_pending()) return;
     Stream s = stream != nullptr ? stream : stream_.get();
     const bool l2_persist_on =
-        cfg_.profile.precision.paths.l2_persist == gpu::L2PersistMode::active_state;
+        cfg_.profile.precision.paths.l2_persist_state;
     const kernels::gdn::HeadMap head_map = first_gdn_head_map(*weights_);
     const std::size_t conv_b =
         static_cast<std::size_t>(state_->gdn_conv_slot_stride) * sizeof(float);
@@ -370,26 +370,26 @@ void Model::allocate_batch_state(const PoolConfig& cfg) {
     int32_t* dev_bt = nullptr;
     {
         Bump b = Bump::measure();
-        const std::size_t o_bt = model::bump_offset(
+        const std::size_t o_bt = weights::bump_offset(
             b, static_cast<std::size_t>(slots) * static_cast<std::size_t>(pages_per_slot) *
                    sizeof(int32_t),
             k_align);
-        const std::size_t o_ple_prev = model::bump_offset(
+        const std::size_t o_ple_prev = weights::bump_offset(
             b, static_cast<std::size_t>(slots) * static_cast<std::size_t>(k_max_ple_ngram) *
                    sizeof(int32_t),
             k_align);
         const std::size_t o_toks =
-            model::bump_offset(b, static_cast<std::size_t>(max_rows) * sizeof(int32_t), k_align);
-        const std::size_t o_trees = model::bump_offset(
+            weights::bump_offset(b, static_cast<std::size_t>(max_rows) * sizeof(int32_t), k_align);
+        const std::size_t o_trees = weights::bump_offset(
             b, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::TreeSpec), k_align);
         const std::size_t o_emb =
             weights_->embed_on_host
-                ? model::bump_offset(b, static_cast<std::size_t>(max_rows) *
+                ? weights::bump_offset(b, static_cast<std::size_t>(max_rows) *
                                             static_cast<std::size_t>(model_.hidden) *
                                             sizeof(__nv_bfloat16),
                                      k_align)
                 : 0;
-        const std::size_t o_logits = model::bump_offset(
+        const std::size_t o_logits = weights::bump_offset(
             b, static_cast<std::size_t>(max_rows) * static_cast<std::size_t>(model_.vocab_size) *
                    sizeof(float),
             k_align);
@@ -398,7 +398,7 @@ void Model::allocate_batch_state(const PoolConfig& cfg) {
                                 static_cast<std::size_t>(num_taps_) *
                                 static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t)
                           : 0;
-        const std::size_t o_taps = taps_b > 0 ? model::bump_offset(b, taps_b, k_align) : 0;
+        const std::size_t o_taps = taps_b > 0 ? weights::bump_offset(b, taps_b, k_align) : 0;
 
         state_->slot_meta_arena.resize(b.used_bytes(k_align), stream_.get());
         dev_bt = reinterpret_cast<int32_t*>(state_->slot_meta_arena.at(o_bt));
@@ -442,14 +442,14 @@ void Model::allocate_batch_state(const PoolConfig& cfg) {
 
         Bump hb = Bump::measure();
         const std::size_t ho_toks =
-            model::bump_offset(hb, static_cast<std::size_t>(max_rows) * sizeof(int32_t), k_align);
-        const std::size_t ho_ple = model::bump_offset(
+            weights::bump_offset(hb, static_cast<std::size_t>(max_rows) * sizeof(int32_t), k_align);
+        const std::size_t ho_ple = weights::bump_offset(
             hb, static_cast<std::size_t>(slots) * static_cast<std::size_t>(k_max_ple_ngram) *
                     sizeof(int32_t),
             k_align);
         const std::size_t ho_emb =
             weights_->embed_on_host
-                ? model::bump_offset(hb, static_cast<std::size_t>(max_rows) *
+                ? weights::bump_offset(hb, static_cast<std::size_t>(max_rows) *
                                              static_cast<std::size_t>(model_.hidden) *
                                              sizeof(__nv_bfloat16),
                                      k_align)
@@ -458,18 +458,18 @@ void Model::allocate_batch_state(const PoolConfig& cfg) {
         const std::size_t flush_acc_b = sizeof(int32_t);
         const std::size_t batch_trees_b =
             static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::TreeSpec);
-        const std::size_t ho_flush_slots = model::bump_offset(hb, flush_slots_b, k_align);
-        const std::size_t ho_flush_acc = model::bump_offset(hb, flush_acc_b, k_align);
-        const std::size_t ho_batch_trees = model::bump_offset(hb, batch_trees_b, k_align);
-        const std::size_t ho_flush_tc = model::bump_offset(hb, sizeof(kernels::TreeCommit), k_align);
+        const std::size_t ho_flush_slots = weights::bump_offset(hb, flush_slots_b, k_align);
+        const std::size_t ho_flush_acc = weights::bump_offset(hb, flush_acc_b, k_align);
+        const std::size_t ho_batch_trees = weights::bump_offset(hb, batch_trees_b, k_align);
+        const std::size_t ho_flush_tc = weights::bump_offset(hb, sizeof(kernels::TreeCommit), k_align);
         const std::size_t prefill_tok_bytes = static_cast<std::size_t>(ring_cap) * sizeof(int32_t);
         const std::size_t prefill_ple_bytes = static_cast<std::size_t>(slots) *
                                               static_cast<std::size_t>(k_max_ple_ngram) *
                                               sizeof(int32_t);
-        const std::size_t ho_prefill_tok0 = model::bump_offset(hb, prefill_tok_bytes, k_align);
-        const std::size_t ho_prefill_tok1 = model::bump_offset(hb, prefill_tok_bytes, k_align);
-        const std::size_t ho_prefill_ple0 = model::bump_offset(hb, prefill_ple_bytes, k_align);
-        const std::size_t ho_prefill_ple1 = model::bump_offset(hb, prefill_ple_bytes, k_align);
+        const std::size_t ho_prefill_tok0 = weights::bump_offset(hb, prefill_tok_bytes, k_align);
+        const std::size_t ho_prefill_tok1 = weights::bump_offset(hb, prefill_tok_bytes, k_align);
+        const std::size_t ho_prefill_ple0 = weights::bump_offset(hb, prefill_ple_bytes, k_align);
+        const std::size_t ho_prefill_ple1 = weights::bump_offset(hb, prefill_ple_bytes, k_align);
         const std::size_t hbytes = hb.used_bytes(k_align);
         auto pinned = cuda::try_pin(hbytes);
         if (!pinned) {
@@ -549,9 +549,6 @@ void Model::init_batch_pool(const PoolConfig& cfg) {
     ensure_mega_rollback_arena();
     allocate_scratch();
     resize_mtp_drafter_ctx(drafter_, total_ctx);
-    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
-                                              state_->q8_workspace.bytes());
-    kernels::dense::q8_1_prewarm_scratch(stream_.get());
     state_->batch_pool_initialized = true;
 }
 

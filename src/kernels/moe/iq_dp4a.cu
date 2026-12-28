@@ -21,8 +21,8 @@ namespace {
 
 constexpr int k_iq_max_slots = 128;
 
-constexpr bool is_iq_dp4a_format(ExpertFormat fmt) noexcept {
-    return weights::expert_has_cap(fmt, weights::QuantCap::iq_dp4a);
+constexpr bool is_iq_dp4a_format(QuantFormat fmt) noexcept {
+    return weights::has_cap(fmt, weights::QuantCap::iq_dp4a);
 }
 
 constexpr std::size_t iq_q8_qs_bytes(int rows, int cols) noexcept {
@@ -54,33 +54,33 @@ iq_quantize_bf16_q8_1_kernel(const uint16_t* __restrict__ src, int rows, int col
     if (lane == 0) q8_ds[idx] = make_float2(d, s);
 }
 
-template <ExpertFormat Fmt, l2::Evict Evict>
+template <QuantFormat Fmt, l2::Evict Evict>
 __device__ __forceinline__ void dp4a_256_one(const uint8_t* blk, int blk_base,
                                              const int32_t* __restrict__ q8_qs,
                                              const float2* __restrict__ q8_ds, int nblocks,
                                              uint64_t wpol, int lane, float& acc) {
     float a[1] = {acc};
-    if constexpr (Fmt == ExpertFormat::iq1_s) {
+    if constexpr (Fmt == QuantFormat::iq1_s) {
         qdec::dp4a_256_iq1_s<1>(blk, blk_base, q8_qs, q8_ds, nblocks, lane, a);
-    } else if constexpr (Fmt == ExpertFormat::iq1_m) {
+    } else if constexpr (Fmt == QuantFormat::iq1_m) {
         qdec::dp4a_256_iq1_m<1>(blk, blk_base, q8_qs, q8_ds, nblocks, lane, a);
-    } else if constexpr (Fmt == ExpertFormat::iq2_xxs) {
+    } else if constexpr (Fmt == QuantFormat::iq2_xxs) {
         qdec::dp4a_256_iq2_xxs<1>(blk, blk_base, q8_qs, q8_ds, nblocks, lane, a);
-    } else if constexpr (Fmt == ExpertFormat::iq2_xs) {
+    } else if constexpr (Fmt == QuantFormat::iq2_xs) {
         qdec::dp4a_256_iq2_xs<1>(blk, blk_base, q8_qs, q8_ds, nblocks, lane, a);
-    } else if constexpr (Fmt == ExpertFormat::iq2_s) {
+    } else if constexpr (Fmt == QuantFormat::iq2_s) {
         qdec::dp4a_256_iq2_s<1>(blk, blk_base, q8_qs, q8_ds, nblocks, lane, a);
-    } else if constexpr (Fmt == ExpertFormat::iq3_xxs) {
+    } else if constexpr (Fmt == QuantFormat::iq3_xxs) {
         qdec::dp4a_256_iq3_xxs<1>(blk, blk_base, q8_qs, q8_ds, nblocks, lane, a);
-    } else if constexpr (Fmt == ExpertFormat::iq3_s) {
+    } else if constexpr (Fmt == QuantFormat::iq3_s) {
         qdec::dp4a_256_iq3_s<1>(blk, blk_base, q8_qs, q8_ds, nblocks, lane, a);
-    } else if constexpr (Fmt == ExpertFormat::q2_k) {
+    } else if constexpr (Fmt == QuantFormat::q2_k) {
         qdec::dp4a_256_q2_k<1, Evict>(blk, blk_base, q8_qs, q8_ds, nblocks, wpol, lane, a);
     }
     acc = a[0];
 }
 
-template <ExpertFormat Fmt, UpActMode ActMode, l2::Evict Evict>
+template <QuantFormat Fmt, UpActMode ActMode, l2::Evict Evict>
 __global__ void __launch_bounds__(256, 4)
 moe_up_iq_dp4a_kernel(const int32_t* __restrict__ q8_qs, const float2* __restrict__ q8_ds,
                       const int32_t* __restrict__ idx, const uint8_t* __restrict__ w,
@@ -138,7 +138,7 @@ moe_up_iq_dp4a_kernel(const int32_t* __restrict__ q8_qs, const float2* __restric
     }
 }
 
-template <ExpertFormat Fmt, l2::Evict Evict>
+template <QuantFormat Fmt, l2::Evict Evict>
 __global__ void __launch_bounds__(256, 4)
 moe_down_iq_dp4a_kernel(const int32_t* __restrict__ q8_qs, const float2* __restrict__ q8_ds,
                         const int32_t* __restrict__ idx, const float* __restrict__ wts,
@@ -181,21 +181,21 @@ moe_down_iq_dp4a_kernel(const int32_t* __restrict__ q8_qs, const float2* __restr
 }
 
 template <class Fn>
-void dispatch_iq_dp4a_format(ExpertFormat fmt, Fn&& fn) {
+void dispatch_iq_dp4a_format(QuantFormat fmt, Fn&& fn) {
     switch (fmt) {
-        case ExpertFormat::iq1_s: fn(std::integral_constant<ExpertFormat, ExpertFormat::iq1_s>{}); break;
-        case ExpertFormat::iq1_m: fn(std::integral_constant<ExpertFormat, ExpertFormat::iq1_m>{}); break;
-        case ExpertFormat::iq2_xxs: fn(std::integral_constant<ExpertFormat, ExpertFormat::iq2_xxs>{}); break;
-        case ExpertFormat::iq2_xs: fn(std::integral_constant<ExpertFormat, ExpertFormat::iq2_xs>{}); break;
-        case ExpertFormat::iq2_s: fn(std::integral_constant<ExpertFormat, ExpertFormat::iq2_s>{}); break;
-        case ExpertFormat::iq3_xxs: fn(std::integral_constant<ExpertFormat, ExpertFormat::iq3_xxs>{}); break;
-        case ExpertFormat::iq3_s: fn(std::integral_constant<ExpertFormat, ExpertFormat::iq3_s>{}); break;
-        case ExpertFormat::q2_k: fn(std::integral_constant<ExpertFormat, ExpertFormat::q2_k>{}); break;
+        case QuantFormat::iq1_s: fn(std::integral_constant<QuantFormat, QuantFormat::iq1_s>{}); break;
+        case QuantFormat::iq1_m: fn(std::integral_constant<QuantFormat, QuantFormat::iq1_m>{}); break;
+        case QuantFormat::iq2_xxs: fn(std::integral_constant<QuantFormat, QuantFormat::iq2_xxs>{}); break;
+        case QuantFormat::iq2_xs: fn(std::integral_constant<QuantFormat, QuantFormat::iq2_xs>{}); break;
+        case QuantFormat::iq2_s: fn(std::integral_constant<QuantFormat, QuantFormat::iq2_s>{}); break;
+        case QuantFormat::iq3_xxs: fn(std::integral_constant<QuantFormat, QuantFormat::iq3_xxs>{}); break;
+        case QuantFormat::iq3_s: fn(std::integral_constant<QuantFormat, QuantFormat::iq3_s>{}); break;
+        case QuantFormat::q2_k: fn(std::integral_constant<QuantFormat, QuantFormat::q2_k>{}); break;
         default: SEPPIA_UNREACHABLE();
     }
 }
 
-template <ExpertFormat Fmt, l2::Evict Evict>
+template <QuantFormat Fmt, l2::Evict Evict>
 void launch_iq_up_act(const int32_t* q8_qs, const float2* q8_ds, const int32_t* idx,
                       const uint8_t* w_ptr, const float* wfactor, int m, const Shape& shape,
                       UpActMode mode, uint16_t* out_bf16, cudaStream_t stream) {
@@ -210,11 +210,11 @@ void launch_iq_up_act(const int32_t* q8_qs, const float2* q8_ds, const int32_t* 
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <ExpertFormat Fmt>
+template <QuantFormat Fmt>
 void launch_iq_up_fmt(const int32_t* q8_qs, const float2* q8_ds, const int32_t* idx,
                       const uint8_t* w_ptr, const float* wfactor, int m, const Shape& shape,
                       UpActMode mode, uint16_t* out_bf16, bool use_l2, cudaStream_t stream) {
-    if constexpr (Fmt == ExpertFormat::q2_k) {
+    if constexpr (Fmt == QuantFormat::q2_k) {
         l2::dispatch_evict(use_l2, [&](auto ev_c) {
             launch_iq_up_act<Fmt, std::decay_t<decltype(ev_c)>::value>(
                 q8_qs, q8_ds, idx, w_ptr, wfactor, m, shape, mode, out_bf16, stream);
@@ -226,12 +226,12 @@ void launch_iq_up_fmt(const int32_t* q8_qs, const float2* q8_ds, const int32_t* 
     }
 }
 
-template <ExpertFormat Fmt>
+template <QuantFormat Fmt>
 void launch_iq_down_fmt(const int32_t* q8_qs, const float2* q8_ds, const int32_t* idx,
                         const float* wts, const uint8_t* w_ptr, const float* wfactor, int m,
                         const Shape& shape, float* out_f32, bool use_l2, cudaStream_t stream) {
     const dim3 grid(static_cast<unsigned>(math::ceil_div(shape.hidden, 8)));
-    if constexpr (Fmt == ExpertFormat::q2_k) {
+    if constexpr (Fmt == QuantFormat::q2_k) {
         l2::dispatch_evict(use_l2, [&](auto ev_c) {
             moe_down_iq_dp4a_kernel<Fmt, std::decay_t<decltype(ev_c)>::value>
                 <<<grid, 256, 0, stream>>>(q8_qs, q8_ds, idx, wts, w_ptr, wfactor, m, shape.hidden,
@@ -302,7 +302,7 @@ void up_iq_dp4a(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert&
     auto* base = static_cast<uint8_t*>(ws.scratch);
     auto* q8_qs = reinterpret_cast<int32_t*>(base);
     auto* q8_ds = reinterpret_cast<float2*>(base + iq_q8_qs_bytes(m, shape.hidden));
-    const bool needs_sum = weights::expert_spec(expert.w13_format).needs_q8_sum;
+    const bool needs_sum = weights::format_spec(expert.w13_format).needs_q8_sum;
     quantize_bf16_q8_1(x_bf16, m, shape.hidden, needs_sum, q8_qs, q8_ds, stream);
     const UpActMode mode = resolve_up_act_mode(expert.gate_up, shape);
     const auto* w_ptr = static_cast<const uint8_t*>(expert.w13);
@@ -322,7 +322,7 @@ void down_iq_dp4a(const uint16_t* act_bf16, int m, const int32_t* idx, const flo
     auto* base = static_cast<uint8_t*>(ws.scratch);
     auto* q8_qs = reinterpret_cast<int32_t*>(base);
     auto* q8_ds = reinterpret_cast<float2*>(base + iq_q8_qs_bytes(nslots, shape.inter));
-    const bool needs_sum = weights::expert_spec(expert.w2_format).needs_q8_sum;
+    const bool needs_sum = weights::format_spec(expert.w2_format).needs_q8_sum;
     quantize_bf16_q8_1(act_bf16, nslots, shape.inter, needs_sum, q8_qs, q8_ds, stream);
     const auto* w_ptr = static_cast<const uint8_t*>(expert.w2);
     dispatch_iq_dp4a_format(expert.w2_format, [&](auto fmt_tag) {

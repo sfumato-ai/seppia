@@ -25,10 +25,10 @@
 namespace seppia::dflash2 {
 
 struct LayerWeights {
-    nn::RmsNorm<__nv_bfloat16> input_norm{};
-    nn::RmsNorm<__nv_bfloat16> post_attn_norm{};
-    nn::RmsNorm<__nv_bfloat16> q_norm{};
-    nn::RmsNorm<__nv_bfloat16> k_norm{};
+    nn::RmsNorm<Bf16> input_norm{};
+    nn::RmsNorm<Bf16> post_attn_norm{};
+    nn::RmsNorm<Bf16> q_norm{};
+    nn::RmsNorm<Bf16> k_norm{};
     nn::Linear qkv_proj{};
     nn::Linear kv_proj{};
     nn::Linear q_proj{};
@@ -152,14 +152,14 @@ struct BatchCommitGraphKey {
     bool operator==(const BatchCommitGraphKey&) const noexcept = default;
 };
 
-std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
+std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::QuantFormat weight_format,
                                         const weights::Dense& unembed, int valid_vocab = 0,
                                         bool with_strip_map = false, int map_strips = 0,
                                         int batch_num_slots = 0, int batch_block_size = 0,
                                         bool with_compact_q4 = false,
                                         const WeightFormatSpec* format_spec = nullptr);
 
-std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
+std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::QuantFormat weight_format,
                                          int max_chunk_rows = k_ctx_chunk_rows,
                                          const WeightFormatSpec* format_spec = nullptr);
 
@@ -308,7 +308,7 @@ class DFlash2 final : public draft::Drafter {
     gpu::Facts facts_{};
     gpu::Paths paths_{};
     bool use_cuda_graphs_ = true;
-    weights::DenseFormat weight_format_ = weights::DenseFormat::bf16;
+    weights::QuantFormat weight_format_ = weights::QuantFormat::bf16;
     float min_confidence_ = 0.0f;
     float step_cost_ratio_ = 0.0f;
     float c0_ratio_ = 0.0f;
@@ -337,8 +337,8 @@ class DFlash2 final : public draft::Drafter {
     std::size_t codebook_bytes_ = 0;
     draft::SharedWeights shared_{};
     nn::Linear fc_{};
-    nn::RmsNorm<__nv_bfloat16> hidden_norm_{};
-    nn::RmsNorm<__nv_bfloat16> final_norm_{};
+    nn::RmsNorm<Bf16> hidden_norm_{};
+    nn::RmsNorm<Bf16> final_norm_{};
     nn::Linear selector_proj_{};
     weights::Dense pred_codebook_{};
     weights::Dense succ_codebook_{};

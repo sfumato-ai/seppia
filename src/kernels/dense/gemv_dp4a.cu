@@ -18,7 +18,7 @@ using namespace detail;
 #define SEPPIA_GEMV_TILE_LB __launch_bounds__(256)
 #endif
 
-template <weights::DenseFormat Fmt, int M, class Epi, bool Gather>
+template <weights::QuantFormat Fmt, int M, class Epi, bool Gather>
 __global__ void SEPPIA_GEMV_TILE_LB gemv_tile_kernel(weights::Dense w, uint32_t zero_opaque,
                                                      Epi epi) {
 #undef SEPPIA_GEMV_TILE_LB
@@ -190,7 +190,7 @@ gemv_dp4a_q8_smallk_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
     }
 }
 
-template <weights::DenseFormat Fmt, int M, int WarpsPerRow, class Epi, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int M, int WarpsPerRow, class Epi, l2::Evict Evict>
 __global__ void __launch_bounds__(256, (M <= 3 ? 4 : 3))
 gemv_dp4a_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs_base,
                  const float2* __restrict__ q8_ds_base, uint32_t zero_opaque, Epi epi) {
@@ -263,11 +263,11 @@ gemv_dp4a_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs_base,
     }
 }
 
-template <weights::DenseFormat Fmt, int M, class Epi, bool Gather, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int M, class Epi, bool Gather, l2::Evict Evict>
 __global__ void __launch_bounds__(128, 8)
 gemv_mma_q5q6_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
                      const float2* __restrict__ q8_ds, uint32_t zero_opaque, Epi epi) {
-    static_assert(Fmt == weights::DenseFormat::q5_k || Fmt == weights::DenseFormat::q6_k);
+    static_assert(Fmt == weights::QuantFormat::q5_k || Fmt == weights::QuantFormat::q6_k);
     static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
     constexpr int k_warps = 4;
     constexpr int k_tile_rows = 16;
@@ -310,7 +310,7 @@ gemv_mma_q5q6_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
 
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int c = 0; c < nchunks; ++c) {
-        if constexpr (Fmt == weights::DenseFormat::q5_k) {
+        if constexpr (Fmt == weights::QuantFormat::q5_k) {
             uint32_t hdr_r[4];
             uint32_t vl_r[4];
 #pragma unroll
@@ -352,7 +352,7 @@ gemv_mma_q5q6_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
 #pragma unroll
         for (int ws = 0; ws < 2; ++ws) {
             const int sb = warp * 2 + ws;
-            if constexpr (Fmt == weights::DenseFormat::q5_k) {
+            if constexpr (Fmt == weights::QuantFormat::q5_k) {
                 const uint32_t a_op[4] = {sm.q.w[rg][sb * 8 + t], sm.q.w[rg + 8][sb * 8 + t],
                                           sm.q.w[rg][sb * 8 + 4 + t],
                                           sm.q.w[rg + 8][sb * 8 + 4 + t]};
@@ -705,11 +705,11 @@ gemv_mma_q8_split_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
     }
 }
 
-template <weights::DenseFormat Fmt, int M, int Chunks, class Epi, bool Gather, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int M, int Chunks, class Epi, bool Gather, l2::Evict Evict>
 void launch_mma_cpasync(dim3 grid, bool use_pdl, cudaStream_t stream, const weights::Dense& w,
                         const Q8ScratchDev& q8, Epi epi) {
     (void)use_pdl;
-    if constexpr (Fmt == weights::DenseFormat::q5_k) {
+    if constexpr (Fmt == weights::QuantFormat::q5_k) {
         constexpr auto k_fn = gemv_mma_q5k_cpasync_kernel<M, Chunks, Epi, Gather, Evict>;
         set_smem_carveout_once(k_fn, 100);
         launch_dense(k_fn, grid, Chunks * 128, 0, 1, false, false, stream, w, q8.qs, q8.ds, 0u,
@@ -722,13 +722,13 @@ void launch_mma_cpasync(dim3 grid, bool use_pdl, cudaStream_t stream, const weig
     }
 }
 
-template <weights::DenseFormat Fmt, int M, class Epi, bool Gather, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int M, class Epi, bool Gather, l2::Evict Evict>
 void launch_mma_q5q6_fmt(const weights::Dense& w, const Q8ScratchDev& q8, int sms, bool use_pdl,
                          cudaStream_t stream, Epi epi) {
     const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
     if ((reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u) {
         const int nchunks = w.cols >> 8;
-        const bool prefer_1 = (Fmt == weights::DenseFormat::q5_k) && (sms >= 100);
+        const bool prefer_1 = (Fmt == weights::QuantFormat::q5_k) && (sms >= 100);
         if (!prefer_1 && (nchunks & 1) == 0 && nchunks >= 2) {
             launch_mma_cpasync<Fmt, M, 2, Epi, Gather, Evict>(grid, use_pdl, stream, w, q8, epi);
         } else {
@@ -778,7 +778,7 @@ void launch_dp4a_gemv_wpr(const weights::Dense& w, const Q8ScratchDev& q8, bool 
     constexpr int k_rpc = 8 / WarpsPerRow;
     const dim3 grid(static_cast<unsigned>((w.rows + k_rpc - 1) / k_rpc));
     dispatch_dp4a_format(w.format, "dense: unsupported dp4a format", [&](auto fmt_tag) {
-        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+        constexpr weights::QuantFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
         launch_dense(gemv_dp4a_kernel<k_fmt, M, WarpsPerRow, Epi, Evict>, grid, 256, 0, 1, false,
                      false, stream, w, q8.qs, q8.ds, 0u, epi);
     });
@@ -812,17 +812,17 @@ void launch_dp4a_gemv_evict(const weights::Dense& w, const Q8ScratchDev& q8, int
         }
     }
     if constexpr (M >= 1 && Epi::k_inputs == 1 && Epi::k_scatter) {
-        if (w.format == weights::DenseFormat::q5_k) {
-            launch_mma_q5q6_fmt<weights::DenseFormat::q5_k, M, Epi, Gather, Evict>(
+        if (w.format == weights::QuantFormat::q5_k) {
+            launch_mma_q5q6_fmt<weights::QuantFormat::q5_k, M, Epi, Gather, Evict>(
                 w, q8, sms, use_pdl, stream, epi);
             return;
         }
-        if (w.format == weights::DenseFormat::q6_k) {
-            launch_mma_q5q6_fmt<weights::DenseFormat::q6_k, M, Epi, Gather, Evict>(
+        if (w.format == weights::QuantFormat::q6_k) {
+            launch_mma_q5q6_fmt<weights::QuantFormat::q6_k, M, Epi, Gather, Evict>(
                 w, q8, sms, use_pdl, stream, epi);
             return;
         }
-        if (w.format == weights::DenseFormat::q8_0 &&
+        if (w.format == weights::QuantFormat::q8_0 &&
             try_launch_mma_q8_split<M, Epi, Gather, Evict>(w, q8, use_pdl, stream, epi)) {
             return;
         }
@@ -857,12 +857,12 @@ void launch_dp4a_gemv(const weights::Dense& w, const Q8ScratchDev& q8, int sms, 
 
 template <int M, class Epi, bool Gather>
 void launch_tile_format(const weights::Dense& w, int sms, bool use_pdl, bool use_l2,
-                        cudaStream_t stream, Epi epi) {
+                        cudaStream_t stream, Q8WorkspaceView q8_ws, Epi epi) {
     const bool use_dp4a =
         dp4a_eligible(w) || (Epi::k_inputs == 1 && Epi::k_scatter && q8_smallk_eligible(w));
     if (use_dp4a) {
         const int nblocks = w.cols >> 5;
-        const Q8ScratchDev q8 = q8_scratch_for_current_device();
+        const Q8ScratchDev q8 = bind_q8_workspace_dev(q8_ws);
         const dim3 qgrid(static_cast<unsigned>((M * nblocks + 3) / 4),
                          static_cast<unsigned>(Epi::k_inputs));
         const bool needs_sum = q8_1_needs_sum(w.format);
@@ -880,7 +880,7 @@ void launch_tile_format(const weights::Dense& w, int sms, bool use_pdl, bool use
 
     const dim3 grid(static_cast<unsigned>((w.rows + 7) / 8));
     dispatch_quant_format(w.format, "dense: unsupported tile format", [&](auto fmt_tag) {
-        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+        constexpr weights::QuantFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
         launch_dense(gemv_tile_kernel<k_fmt, M, Epi, Gather>, grid, 256, 0, 1, false, use_pdl,
                      stream, w, 0u, epi);
     });
@@ -904,14 +904,15 @@ namespace detail {
 
 void launch_dp4a_or_tile_proj(const weights::Dense& w, int m, const void* xin_bf16,
                               const int* segments, int nseg, float* out, int sms, bool use_pdl,
-                              bool use_l2, Stream stream) {
+                              bool use_l2, Stream stream, Q8WorkspaceView q8_ws) {
     dispatch_bool(w.row_map != nullptr, [&](auto gather_tag) {
         dispatch_m(m, "dense: m must be in 1..8", [&](auto mc) {
             constexpr int k_m = std::decay_t<decltype(mc)>::value;
             constexpr bool k_gather = std::decay_t<decltype(gather_tag)>::value;
             ProjEpi<k_m> epi{static_cast<const __nv_bfloat16*>(xin_bf16), segments, nseg, w.rows,
                              out};
-            launch_tile_format<k_m, ProjEpi<k_m>, k_gather>(w, sms, use_pdl, use_l2, stream, epi);
+            launch_tile_format<k_m, ProjEpi<k_m>, k_gather>(w, sms, use_pdl, use_l2, stream, q8_ws,
+                                                            epi);
         });
     });
 }
@@ -919,44 +920,49 @@ void launch_dp4a_or_tile_proj(const weights::Dense& w, int m, const void* xin_bf
 void launch_dp4a_or_tile_conv(const weights::Dense& w, int m, const void* x_bf16,
                               const float* conv_w, float* conv_state, float* out,
                               float* conv_hist, const uint64_t* tree_mask, int sms, bool use_pdl,
-                              bool use_l2, Stream stream) {
+                              bool use_l2, Stream stream, Q8WorkspaceView q8_ws) {
     dispatch_m(m, "dense: m must be in 1..8", [&](auto mc) {
         constexpr int k_m = std::decay_t<decltype(mc)>::value;
         if (tree_mask != nullptr) {
             ConvTreeEpi<k_m> epi{static_cast<const __nv_bfloat16*>(x_bf16), conv_w, conv_state,
                                  out, conv_hist, tree_mask};
-            launch_tile_format<k_m, ConvTreeEpi<k_m>, false>(w, sms, use_pdl, use_l2, stream,
+            launch_tile_format<k_m, ConvTreeEpi<k_m>, false>(w, sms, use_pdl, use_l2, stream, q8_ws,
                                                              epi);
         } else {
             ConvEpi<k_m> epi{static_cast<const __nv_bfloat16*>(x_bf16), conv_w, conv_state, out,
                              conv_hist};
-            launch_tile_format<k_m, ConvEpi<k_m>, false>(w, sms, use_pdl, use_l2, stream, epi);
+            launch_tile_format<k_m, ConvEpi<k_m>, false>(w, sms, use_pdl, use_l2, stream, q8_ws,
+                                                         epi);
         }
     });
 }
 
 void launch_dp4a_or_tile_head(const weights::Dense& w, int m, const void* x_bf16, float* out,
-                              int sms, bool use_pdl, bool use_l2, Stream stream) {
+                              int sms, bool use_pdl, bool use_l2, Stream stream,
+                              Q8WorkspaceView q8_ws) {
     dispatch_bool(w.row_map != nullptr, [&](auto gather_tag) {
         dispatch_m(m, "dense: m must be in 1..8", [&](auto mc) {
             constexpr int k_m = std::decay_t<decltype(mc)>::value;
             constexpr bool k_gather = std::decay_t<decltype(gather_tag)>::value;
             HeadEpi<k_m> epi{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, out};
-            launch_tile_format<k_m, HeadEpi<k_m>, k_gather>(w, sms, use_pdl, use_l2, stream, epi);
+            launch_tile_format<k_m, HeadEpi<k_m>, k_gather>(w, sms, use_pdl, use_l2, stream, q8_ws,
+                                                            epi);
         });
     });
 }
 
 void launch_dp4a_or_tile_gemv(const weights::Dense& w, int m, const void* x_bf16,
                               float* out_f32, uint16_t* out_bf16, int sms, bool use_pdl,
-                              bool use_l2, Stream stream, DenseEpilogue epi) {
+                              bool use_l2, Stream stream, Q8WorkspaceView q8_ws,
+                              DenseEpilogue epi) {
     dispatch_bool(w.row_map != nullptr, [&](auto gather_tag) {
         dispatch_m(m, "dense: m must be in 1..8", [&](auto mc) {
             constexpr int k_m = std::decay_t<decltype(mc)>::value;
             constexpr bool k_gather = std::decay_t<decltype(gather_tag)>::value;
             GemvEpi<k_m> ge{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, out_f32, out_bf16,
                             epi};
-            launch_tile_format<k_m, GemvEpi<k_m>, k_gather>(w, sms, use_pdl, use_l2, stream, ge);
+            launch_tile_format<k_m, GemvEpi<k_m>, k_gather>(w, sms, use_pdl, use_l2, stream, q8_ws,
+                                                            ge);
         });
     });
 }

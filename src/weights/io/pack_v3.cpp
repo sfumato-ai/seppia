@@ -1,4 +1,4 @@
-#include "core/pack_v3.h"
+#include "weights/io/pack_v3.h"
 
 #include "core/log.h"
 #include "core/math.h"
@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace seppia::pack {
+namespace seppia::weights::pack {
 namespace {
 
 constexpr std::size_t k_file_header_bytes = 64;
@@ -617,4 +617,4 @@ bool PackFile::verify_all() const {
     return true;
 }
 
-}  // namespace seppia::pack
+}  // namespace seppia::weights::pack

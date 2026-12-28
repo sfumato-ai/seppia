@@ -2,7 +2,7 @@
 
 #include "cuda/probe.h"
 #include "core/check.h"
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "core/convert.h"
 #include "cuda/check.h"
 #include "core/math.h"
@@ -12,8 +12,8 @@
 #include "kernels/dense/dense.h"
 #include "lora/lora.h"
 #include "models/common/loader.h"
-#include "models/common/nvfp4_reorder.h"
-#include "models/common/weight_layout.h"
+#include "weights/nvfp4_reorder.h"
+#include "weights/weight_layout.h"
 #include "models/muse_glimmer/names.h"
 #include "models/muse_glimmer/probe.h"
 
@@ -30,17 +30,17 @@
 namespace seppia::models::muse_glimmer {
 namespace {
 
-constexpr std::size_t k_align = model::k_align_bytes;
+constexpr std::size_t k_align = weights::k_align_bytes;
 
-std::size_t estimate_dense_vram_bytes(const checkpoint::Bundle& bundle, bool is_gguf,
+std::size_t estimate_dense_vram_bytes(const weights::checkpoint::Bundle& bundle, bool is_gguf,
                                       std::string_view name, int rows, int cols) {
     if (!is_gguf) {
-        if (const auto nv = model::detect_nvfp4_dense(bundle, lora::strip_weight_suffix(name))) {
+        if (const auto nv = weights::detect_nvfp4_dense(bundle, lora::strip_weight_suffix(name))) {
             return static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 2) +
                    static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 16);
         }
     }
-    const checkpoint::TensorInfo* ti = bundle.find(name);
+    const weights::checkpoint::TensorInfo* ti = bundle.find(name);
     if (ti == nullptr) return 0;
     std::size_t total = ti->bytes;
     if (!is_gguf && ti->storage == weights::Storage::fp8_e4m3) {
@@ -55,7 +55,7 @@ std::size_t estimate_dense_vram_bytes(const checkpoint::Bundle& bundle, bool is_
     return total;
 }
 
-std::size_t estimate_non_embed_vram_bytes(const checkpoint::Bundle& bundle,
+std::size_t estimate_non_embed_vram_bytes(const weights::checkpoint::Bundle& bundle,
                                           const WeightNames& sources, const ArchParams& arch) {
     std::size_t total = estimate_dense_vram_bytes(
         bundle, sources.gguf, sources.resolve("lm_head.weight", "output.weight"), arch.vocab_size,
@@ -96,26 +96,20 @@ std::size_t estimate_non_embed_vram_bytes(const checkpoint::Bundle& bundle,
     return total;
 }
 
-void force_nvfp4_a16(weights::Dense& w) noexcept {
-    if (w.format == weights::DenseFormat::nvfp4) {
-        w.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
-    }
-}
-
 }  // namespace
 
 void Model::load_weights() {
     arch_ = load_arch_params(cfg_.model_path);
     arch_.validate();
 
-    const checkpoint::Bundle bundle(cfg_.model_path, cfg_.extra_weights);
+    const weights::checkpoint::Bundle bundle(cfg_.model_path, cfg_.extra_weights);
     if (bundle.container() == weights::Container::gguf) {
         arch_.has_centered_layer_norms = false;
         arch_.rope_kind = RopeKind::interleaved;
     }
 
     const WeightNames sources(bundle, arch_);
-    (void)models::detect_hf_prefix(bundle);
+    (void)weights::detect_hf_prefix(bundle);
     has_vision_weights_ = sources.has_vision || arch_.has_vision;
 
     std::optional<lora::Stack> lora_stack;
@@ -132,12 +126,12 @@ void Model::load_weights() {
         weight_heap_.reserve(reserve_bytes);
     }
 
-    const weights::DenseFormat base_float_fmt =
+    const weights::QuantFormat base_float_fmt =
         (!cfg_.policy.wproj.empty() &&
-         (cfg_.policy.wproj[0] == weights::DenseFormat::fp8 ||
-          cfg_.policy.wproj[0] == weights::DenseFormat::int8))
+         (cfg_.policy.wproj[0] == weights::QuantFormat::fp8 ||
+          cfg_.policy.wproj[0] == weights::QuantFormat::int8))
             ? cfg_.policy.wproj[0]
-            : weights::DenseFormat::bf16;
+            : weights::QuantFormat::bf16;
 
     bool allow_nvfp4_lt = false;
     if (cfg_.facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm()) {
@@ -180,12 +174,14 @@ void Model::load_weights() {
     if (!place_on_host) {
         embed_ = ld.load_dense(embed_name, arch_.vocab_size, arch_.hidden,
                                models::DenseLoadConfig{
-                                   .force_fmt = weights::DenseFormat::bf16,
+                                   .force_fmt = weights::QuantFormat::bf16,
                                    .allow_s8tc = false,
                                    .allow_fp8_repack = false,
                                    .allow_nvfp4_swizzle = false,
                                });
-        force_nvfp4_a16(embed_);
+        if (embed_.format == weights::QuantFormat::nvfp4) {
+            embed_.act = {weights::ActMode::a16, weights::ActMode::a16};
+        }
         embed_on_host_ = false;
         embed_uva_mapped_ = false;
     } else {
@@ -195,9 +191,9 @@ void Model::load_weights() {
         const int cols = arch_.hidden;
         bool loaded_host_embed = false;
         if (!sources.gguf) {
-            if (const auto nv = model::detect_nvfp4_dense(
+            if (const auto nv = weights::detect_nvfp4_dense(
                     bundle, lora::strip_weight_suffix(embed_name))) {
-                const auto src = model::read_nvfp4_dense_source(bundle, *nv, rows, cols);
+                const auto src = weights::read_nvfp4_dense_source(bundle, *nv, rows, cols);
                 const std::size_t s_off = math::align_up(src.packed.bytes, k_align);
                 const std::size_t total_b = s_off + src.scales.bytes;
                 if (auto mapped = cuda::try_map(total_b)) {
@@ -207,9 +203,10 @@ void Model::load_weights() {
                     ld.queue_host_slice(src.scales, hp + s_off);
                     embed_mapped_ = std::move(*mapped);
                     embed_ = weights::Dense{dp,   dp + s_off, nullptr, nullptr,
-                                            rows, cols,       0,       weights::DenseFormat::nvfp4};
+                                            rows, cols,       0,       weights::QuantFormat::nvfp4};
                     embed_.global_scale = src.factors.global_scale;
-                    embed_.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+                    embed_.act.decode = weights::ActMode::a16;
+                    embed_.act.prefill = weights::ActMode::a16;
                     embed_on_host_ = false;
                     embed_uva_mapped_ = true;
                     loaded_host_embed = true;
@@ -217,11 +214,11 @@ void Model::load_weights() {
             }
         }
         if (!loaded_host_embed) {
-            const checkpoint::TensorInfo& ti = bundle.require(embed_name);
-            if (model::host_embedding_layout(ti, rows, cols).has_value()) {
+            const weights::checkpoint::TensorInfo& ti = bundle.require(embed_name);
+            if (weights::host_embedding_layout(ti, rows, cols).has_value()) {
                 model::upload_host_embedding(
                     embed_mapped_, embed_pinned_, embed_, embed_on_host_, bundle, embed_name, rows,
-                    cols, [&](const checkpoint::TensorInfo& src, void* dst) {
+                    cols, [&](const weights::checkpoint::TensorInfo& src, void* dst) {
                         ld.queue_host_slice(src, dst);
                     });
                 embed_uva_mapped_ = !embed_on_host_;
@@ -229,13 +226,13 @@ void Model::load_weights() {
                 const std::size_t bf16_bytes =
                     static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) *
                     sizeof(uint16_t);
-                const std::vector<float> vals = model::read_tensor_f32(bundle, ti);
+                const std::vector<float> vals = weights::read_tensor_f32(bundle, ti);
                 void* host_dst = nullptr;
                 if (auto mapped = cuda::try_map(bf16_bytes)) {
                     embed_mapped_ = std::move(*mapped);
                     host_dst = embed_mapped_.data();
                     embed_ = weights::Dense{embed_mapped_.device_ptr(), nullptr, nullptr, nullptr,
-                                            rows, cols, 0, weights::DenseFormat::bf16};
+                                            rows, cols, 0, weights::QuantFormat::bf16};
                     embed_on_host_ = false;
                     embed_uva_mapped_ = true;
                 } else {
@@ -253,7 +250,7 @@ void Model::load_weights() {
                     }
                     host_dst = embed_pinned_.data();
                     embed_ = weights::Dense{host_dst, nullptr, nullptr, nullptr, rows, cols, 0,
-                                            weights::DenseFormat::bf16};
+                                            weights::QuantFormat::bf16};
                     embed_on_host_ = true;
                     embed_uva_mapped_ = false;
                 }
@@ -268,12 +265,14 @@ void Model::load_weights() {
         .allow_s8tc = allow_s8tc,
         .allow_fp8_repack = false,
         .allow_nvfp4_swizzle = false,
+        .force_a16 = true,
     };
     const models::DenseLoadConfig mlp_cfg{
         .force_fmt = base_float_fmt,
         .allow_s8tc = allow_s8tc,
         .allow_fp8_repack = false,
         .allow_nvfp4_swizzle = allow_nvfp4_lt,
+        .decode_a16 = true,
     };
 
     blocks_.assign(static_cast<std::size_t>(arch_.num_layers), BlockWeights{});
@@ -317,23 +316,17 @@ void Model::load_weights() {
         }};
         weights::Dense fused_qkvg = ld.load_dense_stacked(qkvg_parts, arch_.hidden, attn_cfg);
         if (fused_qkvg.data != nullptr) {
-            force_nvfp4_a16(fused_qkvg);
             blk.qkvg = fused_qkvg;
         } else {
             blk.w_q = ld.load_dense(q_name, arch_.q_dim(), arch_.hidden, attn_cfg);
             blk.w_k = ld.load_dense(k_name, arch_.kv_dim(), arch_.hidden, attn_cfg);
             blk.w_v = ld.load_dense(v_name, arch_.kv_dim(), arch_.hidden, attn_cfg);
             blk.w_gate = ld.load_dense(g_name, arch_.q_dim(), arch_.hidden, attn_cfg);
-            force_nvfp4_a16(blk.w_q);
-            force_nvfp4_a16(blk.w_k);
-            force_nvfp4_a16(blk.w_v);
-            force_nvfp4_a16(blk.w_gate);
         }
 
         const std::string o_name =
             sources.layer(l, "self_attn.o_proj.weight", "attn_output.weight");
         blk.o_proj = ld.load_dense(o_name, arch_.hidden, arch_.q_dim(), attn_cfg);
-        force_nvfp4_a16(blk.o_proj);
 
         const std::string gate_name = sources.layer(l, "mlp.gate_proj.weight", "ffn_gate.weight");
         const std::string up_name = sources.layer(l, "mlp.up_proj.weight", "ffn_up.weight");
@@ -357,7 +350,7 @@ void Model::load_weights() {
         const weights::Dense w_down =
             ld.load_dense(down_name, arch_.hidden, arch_.inter_size, mlp_cfg);
         blk.mlp.fc2 = nn::Linear{w_down, nullptr, &cfg_.facts, &cfg_.profile.precision.paths};
-        blk.mlp.act = nn::Activation::swiglu;
+        blk.mlp.act = Activation::swiglu;
         blk.mlp.chunk_rows = 4096;
     }
 
@@ -368,26 +361,26 @@ void Model::load_weights() {
     const std::string head_name = sources.resolve("lm_head.weight", "output.weight");
     lm_head_ = ld.load_dense(head_name, arch_.vocab_size, arch_.hidden,
                              models::DenseLoadConfig{
-                                 .force_fmt = weights::DenseFormat::bf16,
+                                 .force_fmt = weights::QuantFormat::bf16,
                                  .allow_s8tc = allow_s8tc,
                                  .allow_fp8_repack = false,
                                  .allow_nvfp4_swizzle = false,
+                                 .force_a16 = true,
                              });
-    force_nvfp4_a16(lm_head_);
 
     ld.flush();
     ld.release_scratch();
     uploader.drain();
     cuda::sync_setup(stream_.get());
     if (lora_stack) {
-        lora::verify_all_applied(*lora_stack, lora::Apply::fold, ld.lora_applied_targets(),
+        lora::verify_all_applied(*lora_stack, ld.lora_applied_targets(),
                                  "muse_glimmer");
     }
 
     resolved_policy_ = cfg_.policy;
     const int n = arch_.num_layers;
-    resolved_policy_.wproj.assign(static_cast<std::size_t>(n), weights::DenseFormat::bf16);
-    resolved_policy_.wo.assign(static_cast<std::size_t>(n), weights::DenseFormat::bf16);
+    resolved_policy_.wproj.assign(static_cast<std::size_t>(n), weights::QuantFormat::bf16);
+    resolved_policy_.wo.assign(static_cast<std::size_t>(n), weights::QuantFormat::bf16);
     for (int l = 0; l < n; ++l) {
         const BlockWeights& b = blocks_[static_cast<std::size_t>(l)];
         resolved_policy_.wproj[static_cast<std::size_t>(l)] =

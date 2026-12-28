@@ -1,11 +1,11 @@
-#include "core/checkpoint.h"
-#include "core/gguf.h"
-#include "core/safetensors.h"
+#include "weights/io/checkpoint.h"
+#include "weights/io/gguf.h"
+#include "weights/io/safetensors.h"
 #include "gguf_writer.h"
 #include "inkling2_chat_fixture.h"
 #include "models/common/registry.h"
 #include "models/inkling2/arch.h"
-#include "models/common/nvfp4_reorder.h"
+#include "weights/nvfp4_reorder.h"
 #include "models/inkling2/load_host.h"
 #include "models/inkling2/names.h"
 #include "models/inkling2/probe.h"
@@ -146,10 +146,10 @@ void test_llamacpp_name_resolution() {
         {TensorRole::loop_msg_query, 11, "blk.11.loop_msg_query.weight", nullptr},
         {TensorRole::experts_w13_factor, 0, "blk.0.ffn_gate_up_exps.scale", "blk.0.ffn_gate_up_exps.weight.scale"},
     };
-    const checkpoint::Bundle canon(write_gguf(tmp, "canon.gguf", [&](test::GgufWriter& w) {
+    const weights::checkpoint::Bundle canon(write_gguf(tmp, "canon.gguf", [&](test::GgufWriter& w) {
         for (const Case& c : k_cases) w.add_f32_tensor(c.canon, {4}, dummy);
     }));
-    const checkpoint::Bundle legacy(write_gguf(tmp, "legacy.gguf", [&](test::GgufWriter& w) {
+    const weights::checkpoint::Bundle legacy(write_gguf(tmp, "legacy.gguf", [&](test::GgufWriter& w) {
         for (const Case& c : k_cases) {
             if (c.legacy != nullptr) w.add_f32_tensor(c.legacy, {4}, dummy);
         }
@@ -194,22 +194,22 @@ void test_inverse_transforms_and_loop_msg_parity() {
     const auto st_dir = tmp.child("st");
     std::filesystem::create_directories(st_dir);
     auto st_t = [](std::string n, std::vector<int64_t> s, std::span<const float> d) {
-        return safetensors::WriteTensor{std::move(n), weights::Storage::f32, std::move(s), std::as_bytes(d)};
+        return weights::safetensors::WriteTensor{std::move(n), weights::Storage::f32, std::move(s), std::as_bytes(d)};
     };
-    safetensors::write_file(st_dir / "model.safetensors", std::vector<safetensors::WriteTensor>{
+    weights::safetensors::write_file(st_dir / "model.safetensors", std::vector<weights::safetensors::WriteTensor>{
         st_t("model.llm.layers.0.attn.rel_logits_proj.proj", {k_d_rel, k_rel_extent}, rel_orig),
         st_t("model.llm.layers.5.attn.k_sconv.static_w", {k_conv_k, k_kv_dim}, k_orig),
         st_t("model.llm.layers.5.attn.v_sconv.static_w", {k_conv_k, k_kv_dim}, v_orig),
         st_t("model.llm.middle_cycle_cross_pass_queries", {static_cast<int64_t>(k_loop_n * 2u), k_hidden}, q_orig),
         st_t("model.llm.middle_cycle_cross_pass_kv_queries", {static_cast<int64_t>(k_loop_n * 2u), k_hidden}, kv_orig),
     });
-    const checkpoint::Bundle st(st_dir);
+    const weights::checkpoint::Bundle st(st_dir);
     check_f32_exact(read_rel_proj_f32(st, 0), rel_orig, __LINE__);
     check_f32_exact(read_sconv_static_f32(st, TensorRole::attn_k_sconv_static, 5), k_orig, __LINE__);
     check_f32_exact(read_sconv_static_f32(st, TensorRole::attn_v_sconv_static, 5), v_orig, __LINE__);
     const std::vector<float> st_mq = read_message_queries_f32(st);
 
-    const checkpoint::Bundle gg(write_gguf(tmp, "ok.gguf", [&](test::GgufWriter& w) {
+    const weights::checkpoint::Bundle gg(write_gguf(tmp, "ok.gguf", [&](test::GgufWriter& w) {
         w.add_f32_tensor("blk.0.attn_rel_bias.weight", {u64(k_d_rel), u64(k_rel_extent)}, rel_t);
         w.add_f32_tensor("blk.1.attn_rel_bias.weight", {u64(k_rel_extent), u64(k_d_rel)}, rel_t);
         w.add_f32_tensor("blk.5.attn_k_conv.weight", {u64(k_conv_k), u64(k_kv_dim)}, k_ft);
@@ -245,11 +245,11 @@ void test_inverse_transforms_and_loop_msg_parity() {
             if (l != 12) w.add_f32_tensor("blk." + std::to_string(l) + ".loop_msg_query.weight", {u64(k_hidden), 4u}, zeros);
         }
     });
-    expect_err([&] { (void)read_message_queries_f32(checkpoint::Bundle(inc)); }, "blk.12.loop_msg_query.weight", __LINE__);
+    expect_err([&] { (void)read_message_queries_f32(weights::checkpoint::Bundle(inc)); }, "blk.12.loop_msg_query.weight", __LINE__);
     const auto bad_msg = write_gguf(tmp, "bad_msg.gguf", [&](test::GgufWriter& w) {
         w.add_f32_tensor("blk.6.loop_msg_query.weight", {4u, u64(k_hidden)}, zeros);
     });
-    expect_err([&] { (void)read_message_queries_f32(checkpoint::Bundle(bad_msg)); }, "unexpected shape", __LINE__);
+    expect_err([&] { (void)read_message_queries_f32(weights::checkpoint::Bundle(bad_msg)); }, "unexpected shape", __LINE__);
 }
 
 void test_nvfp4_scale_fail_closed() {
@@ -260,7 +260,7 @@ void test_nvfp4_scale_fail_closed() {
     neg[7] = -0.1f;
     nan_v[3] = std::numeric_limits<float>::quiet_NaN();
 
-    const checkpoint::Bundle bundle(write_gguf(tmp, "scales.gguf", [&](test::GgufWriter& w) {
+    const weights::checkpoint::Bundle bundle(write_gguf(tmp, "scales.gguf", [&](test::GgufWriter& w) {
         w.add_f32_tensor("blk.0.ffn_gate_up_exps.scale", {u64(k_experts)}, per_exp);
         w.add_f32_tensor("blk.0.ffn_down_exps.weight.scale", {u64(k_experts)}, per_exp);
         w.add_f32_tensor("blk.1.ffn_gate_up_exps.scale", {1u}, scalar);
@@ -268,10 +268,10 @@ void test_nvfp4_scale_fail_closed() {
         w.add_f32_tensor("blk.4.ffn_gate_up_exps.scale", {u64(k_experts)}, neg);
         w.add_f32_tensor("blk.5.ffn_gate_up_exps.scale", {u64(k_experts)}, nan_v);
     }));
-    check_f32_exact(model::read_gguf_nvfp4_expert_scales(bundle, "blk.0.ffn_gate_up_exps.weight",
+    check_f32_exact(weights::read_gguf_nvfp4_expert_scales(bundle, "blk.0.ffn_gate_up_exps.weight",
                                                          k_experts, true),
                     per_exp, __LINE__);
-    check_f32_exact(model::read_gguf_nvfp4_expert_scales(bundle, "blk.1.ffn_gate_up_exps.weight",
+    check_f32_exact(weights::read_gguf_nvfp4_expert_scales(bundle, "blk.1.ffn_gate_up_exps.weight",
                                                          k_experts, true),
                     std::vector<float>(sz(k_experts), 0.375f), __LINE__);
 
@@ -284,14 +284,14 @@ void test_nvfp4_scale_fail_closed() {
     };
     for (const auto& [tensor, substr] : k_bad) {
         expect_err(
-            [&] { (void)model::read_gguf_nvfp4_expert_scales(bundle, tensor, k_experts, true); },
+            [&] { (void)weights::read_gguf_nvfp4_expert_scales(bundle, tensor, k_experts, true); },
             substr, __LINE__);
     }
 
     const std::vector<uint8_t> nv_raw(4u * 36u, 0u);
     const std::array<float, 1> s_a = {0.25f};
     const std::array<float, 1> s_b = {0.5f};
-    const checkpoint::Bundle wproj_b(write_gguf(tmp, "wproj_nvfp4.gguf", [&](test::GgufWriter& w) {
+    const weights::checkpoint::Bundle wproj_b(write_gguf(tmp, "wproj_nvfp4.gguf", [&](test::GgufWriter& w) {
         const std::array<uint64_t, 2> ne{64u, 4u};
         w.add_tensor("blk.0.attn_q.weight", ne, 40u,
                      std::as_bytes(std::span<const uint8_t>(nv_raw)));
@@ -303,11 +303,11 @@ void test_nvfp4_scale_fail_closed() {
                      std::as_bytes(std::span<const uint8_t>(nv_raw)));
         w.add_f32_tensor("blk.0.attn_v.scale", {1u}, s_b);
     }));
-    const checkpoint::TensorInfo* tq = wproj_b.find("blk.0.attn_q.weight");
-    const checkpoint::TensorInfo* tk = wproj_b.find("blk.0.attn_k.weight");
-    const checkpoint::TensorInfo* tv = wproj_b.find("blk.0.attn_v.weight");
-    const std::array<const checkpoint::TensorInfo*, 2> same_segs{tq, tk};
-    const std::array<const checkpoint::TensorInfo*, 2> diff_segs{tq, tv};
+    const weights::checkpoint::TensorInfo* tq = wproj_b.find("blk.0.attn_q.weight");
+    const weights::checkpoint::TensorInfo* tk = wproj_b.find("blk.0.attn_k.weight");
+    const weights::checkpoint::TensorInfo* tv = wproj_b.find("blk.0.attn_v.weight");
+    const std::array<const weights::checkpoint::TensorInfo*, 2> same_segs{tq, tk};
+    const std::array<const weights::checkpoint::TensorInfo*, 2> diff_segs{tq, tv};
     SEPPIA_TEST_CHECK(can_fuse_wproj_segments(wproj_b, same_segs));
     SEPPIA_TEST_CHECK(!can_fuse_wproj_segments(wproj_b, diff_segs));
 }
@@ -330,8 +330,8 @@ void test_parse_gguf_metadata_and_rejections() {
     };
     for (const auto& [got, exp] : fields) SEPPIA_TEST_EQ(got, exp);
     SEPPIA_TEST_EQ(det.config.rope_kind, RopeKind::alibi_rel);
-    validate_gguf_metadata(gguf::File(valid_path));
-    validate_gguf_metadata(gguf::File(write_meta_gguf(tmp, "scalar.gguf", {.head_arrays = false})));
+    validate_gguf_metadata(weights::gguf::File(valid_path));
+    validate_gguf_metadata(weights::gguf::File(write_meta_gguf(tmp, "scalar.gguf", {.head_arrays = false})));
 
     struct BadMeta { const char* file; MetaPatch patch; const char* substr; };
     const BadMeta k_bad[] = {

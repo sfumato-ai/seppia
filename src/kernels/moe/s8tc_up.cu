@@ -81,7 +81,7 @@ __device__ __forceinline__ void store_up_slot_val(uint64_t mask, int mi, int top
     }
 }
 
-template <ExpertFormat k_fmt, bool k_split, bool k_softcap, l2::Evict E, bool k_nongated = false>
+template <QuantFormat k_fmt, bool k_split, bool k_softcap, l2::Evict E, bool k_nongated = false>
 __global__ void __launch_bounds__(256, 2)
 moe_up_s8tc_m1_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
                       const uint8_t* __restrict__ w, const float* __restrict__ wfactor, int hidden,
@@ -107,7 +107,7 @@ moe_up_s8tc_m1_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
     const int gth = lane & 3;
     const int n_sb = hidden >> 8;
     const int n_blks = hidden >> 5;
-    constexpr int k_tile_sb = k_moe_s8tc_k_tile_cols >> 8;
+    constexpr int k_tile_sb = weights::k_moe_s8tc_k_tile_cols >> 8;
     const int tile_sb_cap = (n_sb < k_tile_sb) ? n_sb : k_tile_sb;
     const int tile_blks_cap = tile_sb_cap * 8;
 
@@ -356,7 +356,7 @@ s8tc_build_worklist_wide_kernel(const int32_t* __restrict__ idx, int nslots, int
     pdl_trigger();
 }
 
-template <ExpertFormat k_fmt, int BT, bool k_precompute_off, l2::Evict E>
+template <QuantFormat k_fmt, int BT, bool k_precompute_off, l2::Evict E>
 __device__ __forceinline__ void moe_up_run_sb(const uint8_t* __restrict__ w_strip,
                                               const uint32_t* __restrict__ x_qs,
                                               const float2* __restrict__ x_ds, const int* s_tok,
@@ -412,7 +412,7 @@ __device__ __forceinline__ void moe_up_run_sb(const uint8_t* __restrict__ w_stri
     }
 }
 
-template <ExpertFormat k_fmt, bool k_split, bool k_softcap, bool k_emit_q8, bool k_fuse_wl,
+template <QuantFormat k_fmt, bool k_split, bool k_softcap, bool k_emit_q8, bool k_fuse_wl,
           int MaxBT, int KWarps, l2::Evict E, bool k_nongated = false>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 __global__ void __launch_bounds__(KWarps * 128, (KWarps == 4) ? 1 : ((MaxBT == 2) ? 2 : 3))
@@ -561,13 +561,13 @@ moe_up_s8tc_persistent_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __re
                     moe_up_run_sb<k_fmt, 2, false, E>(w_strip, x_qs, x_ds, s_tok, m_chunk, n_x_blks,
                                                       sb_begin, sb_end, lane, gid, gth, acc);
                 } else {
-                    constexpr bool k_bt1_pre = (k_fmt != ExpertFormat::q4_k);
+                    constexpr bool k_bt1_pre = (k_fmt != QuantFormat::q4_k);
                     moe_up_run_sb<k_fmt, 1, k_bt1_pre, E>(
                         w_strip, x_qs, x_ds, s_tok, m_chunk, n_x_blks, sb_begin, sb_end, lane, gid,
                         gth, reinterpret_cast<float (&)[1][4]>(acc[0]));
                 }
             } else {
-                constexpr bool k_bt1_pre = (k_fmt != ExpertFormat::q4_k || KWarps == 2);
+                constexpr bool k_bt1_pre = (k_fmt != QuantFormat::q4_k || KWarps == 2);
                 moe_up_run_sb<k_fmt, 1, k_bt1_pre, E>(w_strip, x_qs, x_ds, s_tok, m_chunk, n_x_blks,
                                                       sb_begin, sb_end, lane, gid, gth, acc);
             }
@@ -710,7 +710,7 @@ s8tc_quantize_x_q8_kernel(const uint16_t* __restrict__ x_bf16, int m, int hidden
     pdl_trigger();
 }
 
-template <ExpertFormat k_fmt, bool k_split, bool k_softcap, int KWarps, l2::Evict E>
+template <QuantFormat k_fmt, bool k_split, bool k_softcap, int KWarps, l2::Evict E>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 __global__ void __launch_bounds__(KWarps * 128, (KWarps == 4) ? 1 : 3)
 #else
@@ -1011,7 +1011,7 @@ void launch_prep_up(const uint16_t* x_bf16, const int32_t* idx, int m, int hidde
     }
 }
 
-template <ExpertFormat k_fmt, bool k_emit_q8, bool k_fuse_wl, int MaxBT, int KWarps = 2>
+template <QuantFormat k_fmt, bool k_emit_q8, bool k_fuse_wl, int MaxBT, int KWarps = 2>
 void launch_up_s8tc_persistent_bt(const S8tcScratch& s, const int32_t* idx, const uint32_t* x_qs,
                                   const float2* x_ds, int m, const uint8_t* w, const float* wfactor,
                                   bool split, bool nongated, bool softcap, bool evict_first,
@@ -1054,7 +1054,7 @@ void launch_up_s8tc_persistent_bt(const S8tcScratch& s, const int32_t* idx, cons
         split, softcap, evict_first);
 }
 
-template <ExpertFormat k_fmt, bool k_emit_q8, bool k_fuse_wl>
+template <QuantFormat k_fmt, bool k_emit_q8, bool k_fuse_wl>
 void launch_up_s8tc_persistent_fmt(const S8tcScratch& s, const int32_t* idx, const uint32_t* x_qs,
                                    const float2* x_ds, int m, const uint8_t* w,
                                    const float* wfactor, bool split, bool nongated, bool softcap,
@@ -1074,7 +1074,7 @@ void launch_up_s8tc_persistent_fmt(const S8tcScratch& s, const int32_t* idx, con
         out_bf16, delta_gu, stream);
 }
 
-template <ExpertFormat k_fmt>
+template <QuantFormat k_fmt>
 void launch_up_s8tc_fmt(const uint16_t* x_bf16, int m, const int32_t* idx, const uint8_t* w,
                         const float* wfactor, bool split, bool nongated, bool softcap,
                         bool evict_first, bool enable_pdl, int sms, const Shape& shape,
@@ -1084,7 +1084,7 @@ void launch_up_s8tc_fmt(const uint16_t* x_bf16, int m, const int32_t* idx, const
         const int n_blk = (shape.inter + 31) >> 5;
         const int max_tasks = shape.top_k * n_blk;
         const int eff_sms = sms > 0 ? sms : 128;
-        const int tile_blks = std::min(shape.hidden, k_moe_s8tc_k_tile_cols) >> 5;
+        const int tile_blks = std::min(shape.hidden, weights::k_moe_s8tc_k_tile_cols) >> 5;
         const std::size_t dyn_smem = static_cast<std::size_t>(tile_blks) * 40u;
         const int grid_x = std::min(max_tasks, eff_sms * 4);
         if (nongated) {
@@ -1153,7 +1153,7 @@ void up_s8tc_fused_emit_q8(const S8tcScratch& s, const uint16_t* x_bf16, const i
                               policy.pdl, idx, nslots, shape.top_k, s.wl));
     }
     dispatch_moe_s8tc_fmt(expert.w13_format, [&](auto fmt_tag) {
-        constexpr ExpertFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
+        constexpr QuantFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
         if (wide) {
             launch_up_s8tc_persistent_fmt<k_f, true, false>(
                 s, nullptr, x_qs, x_ds, m, w13, expert.w13_factor, split, nongated,
@@ -1167,7 +1167,7 @@ void up_s8tc_fused_emit_q8(const S8tcScratch& s, const uint16_t* x_bf16, const i
     });
 }
 
-template <ExpertFormat k_fmt, int KWarps>
+template <QuantFormat k_fmt, int KWarps>
 void launch_up_shared_fmt(dim3 grid, cudaStream_t stream, bool pdl, bool split, bool softcap,
                           bool evict_first, S8tcWorklist* wl, const int32_t* idx, int m, int nslots,
                           int top_k, const uint32_t* x_qs, const float2* x_ds, const uint8_t* w13,
@@ -1216,7 +1216,7 @@ void up_s8tc_shared_emit_q8(const S8tcScratch& s, const uint16_t* x_bf16, const 
     const auto* sh_up_qs = static_cast<const uint8_t*>(shared.up.data);
     const auto* sh_up_ds = static_cast<const uint16_t*>(shared.up.scales);
     dispatch_moe_s8tc_fmt(expert.w13_format, [&](auto fmt_tag) {
-        constexpr ExpertFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
+        constexpr QuantFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
         launch_up_shared_fmt<k_f, 2>(
             grid, stream, policy.pdl, split, shape.softcap_act, policy.l2_evict_first, s.wl,
             idx, m, nslots, shape.top_k, x_qs, x_ds, w13, expert.w13_factor, shape.hidden,

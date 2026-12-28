@@ -864,7 +864,7 @@ void fwht128_row_avx512(const float* src, const uint16_t* suh, int cols, float* 
 }
 
 void matvec_avx512(const QuantMatvecArgs& args, bool use_bf16) noexcept {
-    using F = weights::ExpertFormat;
+    using F = weights::QuantFormat;
     constexpr auto k_isa = avx2_int::IntDotIsa::avx512_vnni;
     switch (args.format) {
         case F::q4_0:          run_matvec_rows<8>(args, BlockQ8_0Driver{18, 32, avx2_int::dot_q4_0<k_isa>}); return;
@@ -889,7 +889,7 @@ void matvec_avx512(const QuantMatvecArgs& args, bool use_bf16) noexcept {
         case F::iq1_m:         run_matvec_rows<8>(args, BlockQ8_KDriver{56, avx2_int::dot_iq1_m<k_isa>}); return;
         case F::int8:          run_matvec_rows<8>(args, Int8Avx512Kernel{}); return;
         case F::bf16:
-            if (use_bf16 && args.act.kind == CpuActKind::bf16 && args.act.bf16 != nullptr) {
+            if (use_bf16 && args.act.kind == weights::ActMode::a16 && args.act.bf16 != nullptr) {
                 bf16_matvec_avx512_bf16_impl(args);
             } else {
                 run_matvec_rows<8>(args, Bf16F32Avx512Kernel{});
@@ -906,6 +906,17 @@ void matvec_avx512(const QuantMatvecArgs& args, bool use_bf16) noexcept {
             else if (args.exl3_bits == 4u) matvec_exl3_avx512_k<4>(args);
             return;
         case F::mxfp4:
+        case F::f32:
+        case F::f16:
+        case F::fp8_e5m2:
+        case F::mxfp6_e3m2:
+        case F::mxfp6_e2m3:
+        case F::int4:
+        case F::aqlm:
+        case F::tq1_0:
+        case F::tq2_0:
+        case F::q8_1:
+        case F::q8_k:
             return;
     }
 }

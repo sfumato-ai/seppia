@@ -1,5 +1,6 @@
+#include "weights/tile_layout.h"
 #include "core/convert.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "gguf_writer.h"
 #include "image/image.h"
 #include "kernels/dense/dense.h"
@@ -272,7 +273,7 @@ void test_load_host_conversions() {
         std::vector<uint8_t> w_u8(16, 0x21u);
         const uint8_t scale = 127u;
         std::array<uint8_t, 17> blk{};
-        nc::repack_mxfp4_even_odd_to_split_half(w_u8.data(), &scale, blk.data(), 1, 32);
+        weights::repack_mxfp4_even_odd_to_split_half(w_u8.data(), &scale, blk.data(), 1, 32);
         SEPPIA_TEST_EQ(blk[0], 127u);
         for (int i = 0; i < 16; ++i) {
             const uint8_t want = (i & 1) ? 0x22u : 0x11u;
@@ -935,20 +936,20 @@ void test_external_drafter_probe_excludes_embed_and_head() {
     }
 
     gpu::Profile bf16_prof{};
-    bf16_prof.precision.dense = weights::DenseFormat::bf16;
+    bf16_prof.precision.dense = weights::QuantFormat::bf16;
     const std::size_t expected_bf16 = math::align_up(std::size_t{64} * 32u * 2u, std::size_t{256});
     SEPPIA_TEST_EQ(models::probe_external_drafter_footprint(mtp_path, bf16_prof).storage.minimum_bytes, expected_bf16);
     SEPPIA_TEST_EQ(models::probe_external_drafter_footprint(dup_only_path, bf16_prof).storage.minimum_bytes, std::size_t{0});
 
     gpu::Profile int8_prof{};
-    int8_prof.precision.dense = weights::DenseFormat::int8;
+    int8_prof.precision.dense = weights::QuantFormat::int8;
     constexpr std::size_t expected_int8 = 64u * 32u + 256u;
     SEPPIA_TEST_EQ(models::probe_external_drafter_footprint(mtp_path, int8_prof).storage.minimum_bytes, expected_int8);
     SEPPIA_TEST_EQ(models::probe_external_drafter_footprint(dup_only_path, int8_prof).storage.minimum_bytes, std::size_t{0});
 }
 
 void test_mtp_body_layout() {
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
     test::TempDir tmp("nc_mtp_layout");
     const auto path = tmp.child("mtp.gguf");
     models::FootprintProbeInput in{};
@@ -1032,7 +1033,7 @@ void test_mtp_body_layout() {
 
     in.drafter_path = tmp.child("mtp.safetensors");
     const std::vector<std::byte> data(256u * 256u * 2u);
-    std::vector<safetensors::WriteTensor> tensors;
+    std::vector<weights::safetensors::WriteTensor> tensors;
     const auto add = [&](std::string name, int rows) {
         tensors.push_back({"mtp_layers.0." + name + ".weight", weights::Storage::bf16, {rows, 256},
                            std::span(data).first(static_cast<std::size_t>(rows) * 512u)});
@@ -1044,7 +1045,7 @@ void test_mtp_body_layout() {
     tensors.push_back({"mtp_norm_e.weight", weights::Storage::bf16, {256}, std::span(data).first(512)});
     tensors.push_back({"mtp_linear.qscale_weight", weights::Storage::f32, {256, 8},
                        std::span(data).first(8192)});
-    safetensors::write_file(*in.drafter_path, tensors);
+    weights::safetensors::write_file(*in.drafter_path, tensors);
     constexpr std::size_t fp32_norm_and_bf16_router = 1024u + 256u * 512u;
     SEPPIA_TEST_EQ(probe(), fp32_norm_and_bf16_router + 256u * (128u + 16u));
     in.profile.precision.draft = F::bf16;
@@ -1151,13 +1152,13 @@ void test_sparse_safetensors_footprint_and_mtp_qscale() {
 
     const std::vector<std::byte> zero_buf(std::size_t{1024} * 64u, std::byte{0});
     const auto mk = [&](std::string name, weights::Storage st, int64_t r,
-                        int64_t c) -> safetensors::WriteTensor {
+                        int64_t c) -> weights::safetensors::WriteTensor {
         const std::size_t elem =
             st == weights::Storage::f32 ? 4u : (st == weights::Storage::bf16 ? 2u : 1u);
         const std::size_t n = static_cast<std::size_t>(r) * static_cast<std::size_t>(c) * elem;
         return {std::move(name), st, {r, c}, std::span<const std::byte>(zero_buf.data(), n)};
     };
-    const std::array<safetensors::WriteTensor, 17> tensors{{
+    const std::array<weights::safetensors::WriteTensor, 17> tensors{{
         mk("tok_embeddings.weight", weights::Storage::bf16, 64, 32),
         mk("output.weight", weights::Storage::bf16, 64, 32),
         mk("output.qscale_weight", weights::Storage::f32, 64, 1),
@@ -1176,7 +1177,7 @@ void test_sparse_safetensors_footprint_and_mtp_qscale() {
         mk("mtp_layers.0.experts.0.w1.weight", weights::Storage::u8, 512, 64),
         mk("mtp_layers.0.experts.0.w1.weight_scale", weights::Storage::u8, 512, 4),
     }};
-    safetensors::write_file(dir / "model.safetensors", tensors);
+    weights::safetensors::write_file(dir / "model.safetensors", tensors);
 
     const models::DetectedModel det = models::detect_model(dir);
     SEPPIA_TEST_EQ(det.family, models::ArchFamily::nemochonk);
@@ -1200,7 +1201,7 @@ void test_sparse_safetensors_footprint_and_mtp_qscale() {
     models::FootprintProbeInput in_none{};
     in_none.model_path = dir;
     in_none.facts = sm89;
-    in_none.profile.precision.dense = weights::DenseFormat::fp8;
+    in_none.profile.precision.dense = weights::QuantFormat::fp8;
     in_none.profile.drafter = draft::Kind::none;
     in_none.has_drafter = false;
     const gpu::ModelFootprint fp_sm89_none = models::probe_footprint(det, in_none);
@@ -1211,7 +1212,7 @@ void test_sparse_safetensors_footprint_and_mtp_qscale() {
     SEPPIA_TEST_CHECK(fp_sm89_none.supports_mmap_experts);
 
     models::FootprintProbeInput in_sm89_mx = in_none;
-    in_sm89_mx.profile.precision.dense = weights::DenseFormat::mxfp8;
+    in_sm89_mx.profile.precision.dense = weights::QuantFormat::mxfp8;
     SEPPIA_TEST_EQ(models::probe_footprint(det, in_sm89_mx).static_dense_bytes,
                    expected_dense_bf16);
 
@@ -1237,22 +1238,22 @@ void test_sparse_safetensors_footprint_and_mtp_qscale() {
 
     models::FootprintProbeInput in_120_fp8 = in_mtp;
     in_120_fp8.facts = sm120;
-    in_120_fp8.profile.precision.dense = weights::DenseFormat::fp8;
+    in_120_fp8.profile.precision.dense = weights::QuantFormat::fp8;
     const gpu::ModelFootprint fp_120_fp8 = models::probe_footprint(det, in_120_fp8);
     SEPPIA_TEST_EQ(fp_120_fp8.static_dense_bytes, 2u * gdp + expected_dsa_mx + shared);
     SEPPIA_TEST_EQ(fp_120_fp8.drafter.storage.minimum_bytes, expected_mtp_dense_bytes);
 
     models::FootprintProbeInput in_120_mx = in_120_fp8;
-    in_120_mx.profile.precision.dense = weights::DenseFormat::mxfp8;
+    in_120_mx.profile.precision.dense = weights::QuantFormat::mxfp8;
     const gpu::ModelFootprint fp_120_mx = models::probe_footprint(det, in_120_mx);
     SEPPIA_TEST_EQ(fp_120_mx.static_dense_bytes, expected_dense_mxfp8);
     SEPPIA_TEST_EQ(fp_120_mx.drafter.storage.minimum_bytes, expected_mtp_dense_bytes);
 
-    for (weights::DenseFormat fmt :
-         {weights::DenseFormat::bf16, weights::DenseFormat::q8_0, weights::DenseFormat::q6_k}) {
+    for (weights::QuantFormat fmt :
+         {weights::QuantFormat::bf16, weights::QuantFormat::q8_0, weights::QuantFormat::q6_k}) {
         models::FootprintProbeInput in_120_fmt = in_120_fp8;
         in_120_fmt.profile.precision.dense = fmt;
-        const auto gdp_bytes = fmt == weights::DenseFormat::bf16 ? 2u * gdp : gdp + 256u;
+        const auto gdp_bytes = fmt == weights::QuantFormat::bf16 ? 2u * gdp : gdp + 256u;
         SEPPIA_TEST_EQ(models::probe_footprint(det, in_120_fmt).static_dense_bytes,
                        gdp_bytes + 2u * dsa + shared);
     }
@@ -1494,11 +1495,11 @@ void test_sidecar_gguf_mtp_expert_tiering_ssot() {
     SEPPIA_TEST_CHECK(nc::same_checkpoint_path(fs::path{}, fs::path{}));
     SEPPIA_TEST_CHECK(!nc::same_checkpoint_path(fs::path{}, sidecar_mxfp4));
 
-    const checkpoint::Bundle trunk_bundle(trunk_gguf);
+    const weights::checkpoint::Bundle trunk_bundle(trunk_gguf);
     const std::size_t expected_mxfp4_bytes =
         math::align_up(mxfp4_bytes, std::size_t{256}) * 2u;
-    const checkpoint::Bundle embedded_mxfp4(sidecar_mxfp4);
-    const checkpoint::Bundle embedded_q8(sidecar_q8);
+    const weights::checkpoint::Bundle embedded_mxfp4(sidecar_mxfp4);
+    const weights::checkpoint::Bundle embedded_q8(sidecar_q8);
     for (const auto* target : {&trunk_bundle, &embedded_mxfp4, &embedded_q8}) {
         const nc::MtpSource automatic(*target, std::nullopt);
         SEPPIA_TEST_CHECK(automatic.embedded() && &automatic.bundle() == target);
@@ -1531,7 +1532,7 @@ void test_sidecar_gguf_mtp_expert_tiering_ssot() {
     in_mxfp4.model_path = trunk_gguf;
     in_mxfp4.drafter_path = sidecar_mxfp4_rel;
     in_mxfp4.facts = sm89;
-    in_mxfp4.profile.precision.dense = weights::DenseFormat::bf16;
+    in_mxfp4.profile.precision.dense = weights::QuantFormat::bf16;
     in_mxfp4.profile.drafter = draft::Kind::mtp;
     in_mxfp4.has_drafter = true;
     const gpu::ModelFootprint fp_mxfp4 = models::probe_footprint(det, in_mxfp4);

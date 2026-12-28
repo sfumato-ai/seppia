@@ -1,5 +1,5 @@
 #include "core/os.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 
 #include "core/convert.h"
 #include "core/log.h"
@@ -19,7 +19,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace seppia::safetensors {
+namespace seppia::weights::safetensors {
 namespace {
 
 constexpr uint64_t k_max_header_bytes = uint64_t{100} << 20;
@@ -647,4 +647,4 @@ void write_file(const std::filesystem::path& path,
     if (!out) fail(path, "write failed");
 }
 
-}  // namespace seppia::safetensors
+}  // namespace seppia::weights::safetensors

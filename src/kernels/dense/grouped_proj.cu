@@ -228,22 +228,22 @@ void grouped_proj(const GroupedProjArgs& args, Stream stream) {
     auto* out = static_cast<__nv_bfloat16*>(args.out_bf16);
 
     switch (args.format) {
-        case weights::DenseFormat::bf16:
+        case weights::QuantFormat::bf16:
             SEPPIA_CHECK((args.group_in % 8) == 0, "dense::grouped_proj: bf16 group_in % 8");
             grouped_proj_bf16_kernel<<<grid, k_threads, 0, stream>>>(
                 x, static_cast<const __nv_bfloat16*>(args.weight), out, args.tokens, args.groups,
                 args.group_out, args.group_in);
             break;
-        case weights::DenseFormat::mxfp8:
-        case weights::DenseFormat::mxfp8_block32:
+        case weights::QuantFormat::mxfp8:
+        case weights::QuantFormat::mxfp8_block32:
             SEPPIA_CHECK((args.group_in % 32) == 0 && args.scales != nullptr,
                          "dense::grouped_proj: mxfp8 requires group_in % 32 and scales");
             grouped_proj_fp8_block32_kernel<<<grid, k_threads, 0, stream>>>(
                 x, static_cast<const uint8_t*>(args.weight),
                 static_cast<const uint8_t*>(args.scales), out, args.tokens, args.groups,
-                args.group_out, args.group_in, args.format == weights::DenseFormat::mxfp8_block32);
+                args.group_out, args.group_in, args.format == weights::QuantFormat::mxfp8_block32);
             break;
-        case weights::DenseFormat::nvfp4:
+        case weights::QuantFormat::nvfp4:
             SEPPIA_CHECK((args.group_in % 16) == 0 && args.scales != nullptr,
                          "dense::grouped_proj: nvfp4 requires group_in % 16 and scales");
             grouped_proj_nvfp4_kernel<<<grid, k_threads, 0, stream>>>(
@@ -251,13 +251,13 @@ void grouped_proj(const GroupedProjArgs& args, Stream stream) {
                 static_cast<const uint8_t*>(args.scales), args.global_scale, out, args.tokens,
                 args.groups, args.group_out, args.group_in);
             break;
-        case weights::DenseFormat::mxfp4:
+        case weights::QuantFormat::mxfp4:
             SEPPIA_CHECK((args.group_in % 32) == 0, "dense::grouped_proj: mxfp4 group_in % 32");
             grouped_proj_mxfp4_kernel<<<grid, k_threads, 0, stream>>>(
                 x, static_cast<const uint8_t*>(args.weight), out, args.tokens, args.groups,
                 args.group_out, args.group_in);
             break;
-        case weights::DenseFormat::fp8:
+        case weights::QuantFormat::fp8:
             SEPPIA_CHECK(args.scales != nullptr, "dense::grouped_proj: fp8 requires scales");
             grouped_proj_fp8_row_kernel<<<grid, k_threads, 0, stream>>>(
                 x, static_cast<const uint8_t*>(args.weight), static_cast<const float*>(args.scales),

@@ -40,7 +40,7 @@ WeightView make_pair_weight_view(const weights::Dense& w_gate, const weights::De
         };
     }
     SEPPIA_CHECK(w_gate.rows == w_up.rows && w_gate.cols == w_up.cols &&
-                     w_up.format == weights::DenseFormat::fp8 &&
+                     w_up.format == weights::QuantFormat::fp8 &&
                      w_up.layout == weights::DenseLayout::row_major && w_up.scales != nullptr &&
                      w_up.row_map == nullptr,
                  "dense::fp8_a16_swiglu: mismatched gate/up FP8 weights");
@@ -57,9 +57,9 @@ WeightView make_pair_weight_view(const weights::Dense& w_gate, const weights::De
 
 void validate_fp8_dense(const weights::Dense& w, bool allow_row_map) {
     weights::validate_dense(w, 0, allow_row_map);
-    SEPPIA_CHECK(w.format == weights::DenseFormat::fp8 &&
+    SEPPIA_CHECK(w.format == weights::QuantFormat::fp8 &&
                      w.layout == weights::DenseLayout::row_major && w.scales != nullptr,
-                 "dense::fp8_a16: requires row_major DenseFormat::fp8 with row scales");
+                 "dense::fp8_a16: requires row_major QuantFormat::fp8 with row scales");
 }
 
 template <bool HasAdd, bool HasBias, bool DstIsF32>
@@ -273,7 +273,7 @@ void launch_fp8_proj_conv_mt(const void* x_bf16, const weights::Dense& w, const 
 }  // namespace
 
 bool supports_fp8_a16(const weights::Dense& w, int m) noexcept {
-    return m >= 1 && m <= k_fp8_a16_max_m && w.format == weights::DenseFormat::fp8 &&
+    return m >= 1 && m <= k_fp8_a16_max_m && w.format == weights::QuantFormat::fp8 &&
            w.layout == weights::DenseLayout::row_major && w.data != nullptr &&
            w.scales != nullptr && w.rows > 0 && w.cols > 0 && (w.cols % 16) == 0;
 }
@@ -522,8 +522,8 @@ void fp8_a16_proj(const void* xin_bf16, int m, const weights::Dense& w, const in
                   int nseg, float* out, const gpu::Facts& facts, const gpu::Paths& paths,
                   Stream stream) {
     validate_fp8_dense(w, true);
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_pdl = (paths.pdl) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     dispatch_m(m, "dense::proj: m must be in 1..8", [&](auto mc) {
         launch_fp8_proj_m<decltype(mc)::value>(xin_bf16, w, segments, nseg, out, use_pdl, use_l2,
                                                stream);
@@ -534,8 +534,8 @@ void fp8_a16_proj_conv(const void* x_bf16, int m, const weights::Dense& w, const
                        float* conv_state, float* out, float* conv_hist, const uint64_t* tree_mask,
                        const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
     validate_fp8_dense(w, false);
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_pdl = (paths.pdl) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     const bool is_tree = (tree_mask != nullptr && m > 1);
     dispatch_m(m, "dense::proj_conv: m must be in 1..8", [&](auto mc) {
         constexpr int k_m = decltype(mc)::value;

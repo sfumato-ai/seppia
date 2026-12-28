@@ -25,12 +25,12 @@ using seppia::kernels::i8_sm_word_to_i8x4;
 using seppia::kernels::pdl_ldg_dep_bf16;
 using seppia::kernels::warp_reduce_sum;
 
-enum class CodebookFmt : uint8_t { bf16, int8, int4 };
+using weights::QuantFormat;
 
-template <CodebookFmt Fmt>
+template <QuantFormat Fmt>
 __device__ __forceinline__ float read_codebook(const void* data, const void* scales, int32_t row,
                                                int col, int rank) {
-    if constexpr (Fmt == CodebookFmt::int4) {
+    if constexpr (Fmt == QuantFormat::int4) {
         const auto* qw = static_cast<const uint32_t*>(data);
         const auto* sc = static_cast<const uint16_t*>(scales);
         const std::size_t word_idx =
@@ -41,7 +41,7 @@ __device__ __forceinline__ float read_codebook(const void* data, const void* sca
             static_cast<std::size_t>(row) * static_cast<std::size_t>(rank >> 7) +
             static_cast<std::size_t>(col >> 7);
         return static_cast<float>(q) * __half2float(__ushort_as_half(sc[g_idx]));
-    } else if constexpr (Fmt == CodebookFmt::int8) {
+    } else if constexpr (Fmt == QuantFormat::int8) {
         const auto* qw = static_cast<const uint32_t*>(data);
         const auto* sc = static_cast<const float*>(scales);
         const std::size_t word_idx =
@@ -59,7 +59,7 @@ __device__ __forceinline__ float read_codebook(const void* data, const void* sca
     }
 }
 
-template <CodebookFmt Fmt>
+template <QuantFormat Fmt>
 __device__ __forceinline__ void load_pred_h_to_smem(const void* __restrict__ pred_data,
                                                     const void* __restrict__ pred_scales,
                                                     const __nv_bfloat16* __restrict__ h_sel,
@@ -71,7 +71,7 @@ __device__ __forceinline__ void load_pred_h_to_smem(const void* __restrict__ pre
         return;
     }
     if ((rank & 7) == 0) {
-        if constexpr (Fmt == CodebookFmt::int8) {
+        if constexpr (Fmt == QuantFormat::int8) {
             const float ps =
                 seppia::kernels::ld_ro_weight_f32(static_cast<const float*>(pred_scales) + pred_tok) *
                 seppia::kernels::k_int8_sm_unit;
@@ -98,7 +98,7 @@ __device__ __forceinline__ void load_pred_h_to_smem(const void* __restrict__ pre
                     seppia::kernels::bf16_lo_to_f32(h1) * ps * hf[6],
                     seppia::kernels::bf16_hi_to_f32(h1) * ps * hf[7]);
             }
-        } else if constexpr (Fmt == CodebookFmt::bf16) {
+        } else if constexpr (Fmt == QuantFormat::bf16) {
             const auto* prow = static_cast<const __nv_bfloat16*>(pred_data) +
                                static_cast<std::size_t>(pred_tok) * static_cast<std::size_t>(rank);
             for (int r = tid * 8; r < rank; r += 512 * 8) {
@@ -145,7 +145,7 @@ __device__ __forceinline__ void load_pred_h_to_smem(const void* __restrict__ pre
     }
 }
 
-template <CodebookFmt Fmt>
+template <QuantFormat Fmt>
 __device__ __forceinline__ float dot_succ_warp(const void* __restrict__ succ_data,
                                                const void* __restrict__ succ_scales,
                                                const float* __restrict__ sm_ph, int32_t cand_tok,
@@ -153,7 +153,7 @@ __device__ __forceinline__ float dot_succ_warp(const void* __restrict__ succ_dat
     if (cand_tok < 0 || cand_tok >= succ_vocab) return 0.0f;
     float acc = 0.0f;
     if ((rank & 7) == 0) {
-        if constexpr (Fmt == CodebookFmt::int8) {
+        if constexpr (Fmt == QuantFormat::int8) {
             const float ss =
                 seppia::kernels::ld_ro_weight_f32(static_cast<const float*>(succ_scales) + cand_tok) *
                 seppia::kernels::k_int8_sm_unit;
@@ -179,7 +179,7 @@ __device__ __forceinline__ float dot_succ_warp(const void* __restrict__ succ_dat
                 acc = fmaf(ph1.w, seppia::kernels::bf16_hi_to_f32(h1), acc);
             }
             acc *= ss;
-        } else if constexpr (Fmt == CodebookFmt::bf16) {
+        } else if constexpr (Fmt == QuantFormat::bf16) {
             const auto* srow = static_cast<const __nv_bfloat16*>(succ_data) +
                                static_cast<std::size_t>(cand_tok) * static_cast<std::size_t>(rank);
             for (int r = lane * 8; r < rank; r += 256) {
@@ -233,20 +233,20 @@ inline void dispatch_codebook_fmt(const weights::Dense& pred_codebook,
                                   const weights::Dense& succ_codebook, int rank, Fn&& launch) {
     SEPPIA_CHECK(pred_codebook.format == succ_codebook.format,
                  "dflash2::selector: codebook formats must match");
-    if (pred_codebook.format == weights::DenseFormat::int4) {
+    if (pred_codebook.format == QuantFormat::int4) {
         SEPPIA_CHECK(pred_codebook.scales != nullptr && succ_codebook.scales != nullptr &&
                          pred_codebook.group_elems == 128 && succ_codebook.group_elems == 128 &&
                          (rank % 128) == 0,
                      "dflash2::selector: int4 codebooks require group-128 scales");
-        launch(std::integral_constant<CodebookFmt, CodebookFmt::int4>{}, pred_codebook.scales,
+        launch(std::integral_constant<QuantFormat, QuantFormat::int4>{}, pred_codebook.scales,
                succ_codebook.scales);
-    } else if (pred_codebook.format == weights::DenseFormat::int8) {
+    } else if (pred_codebook.format == QuantFormat::int8) {
         SEPPIA_CHECK(pred_codebook.scales != nullptr && succ_codebook.scales != nullptr,
                      "dflash2::selector: int8 codebooks require scales");
-        launch(std::integral_constant<CodebookFmt, CodebookFmt::int8>{}, pred_codebook.scales,
+        launch(std::integral_constant<QuantFormat, QuantFormat::int8>{}, pred_codebook.scales,
                succ_codebook.scales);
-    } else if (pred_codebook.format == weights::DenseFormat::bf16) {
-        launch(std::integral_constant<CodebookFmt, CodebookFmt::bf16>{}, nullptr, nullptr);
+    } else if (pred_codebook.format == QuantFormat::bf16) {
+        launch(std::integral_constant<QuantFormat, QuantFormat::bf16>{}, nullptr, nullptr);
     } else {
         throw std::invalid_argument("dflash2::selector: unsupported codebook format");
     }

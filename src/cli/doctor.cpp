@@ -8,7 +8,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "cuda/device.h"
-#include "models/common/qcache.h"
+#include "weights/qcache.h"
 #include "seppia/engine.h"
 #include "seppia/gpu.h"
 
@@ -156,7 +156,7 @@ DoctorReport collect_doctor_report(int device, const fs::path& model_path) {
     } catch (...) {
     }
     r.caches.push_back(scan_cache("kv_disk", "kv disk", kv_dir, ".kv"));
-    r.caches.push_back(scan_cache("qcache", "qcache", qcache::default_dir(), ".qcache"));
+    r.caches.push_back(scan_cache("qcache", "qcache", weights::qcache::default_dir(), ".qcache"));
     const fs::path home = os::home_dir();
     r.caches.push_back(
         scan_cache("suffix", "suffix", home.empty() ? fs::path{} : (home / ".cache" / "seppia"),

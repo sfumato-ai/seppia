@@ -1,6 +1,6 @@
-#include "core/gguf.h"
+#include "weights/io/gguf.h"
 #include "core/os.h"
-#include "core/pack_v3.h"
+#include "weights/io/pack_v3.h"
 #include "gguf_writer.h"
 #include "pack_v3_writer.h"
 #include "test_support.h"
@@ -22,7 +22,7 @@ namespace {
 using namespace seppia;
 namespace fs = std::filesystem;
 
-std::string hex_digest(const pack::Sha256Digest& d) {
+std::string hex_digest(const weights::pack::Sha256Digest& d) {
     static constexpr char k_hex[] = "0123456789abcdef";
     std::string out(64, '0');
     for (std::size_t i = 0; i < 32; ++i) {
@@ -73,29 +73,29 @@ void expect_throws_containing(Fn&& fn, std::string_view needle) {
 }
 
 void test_sha256_nist_vectors() {
-    SEPPIA_TEST_EQ(hex_digest(pack::Sha256::hash(nullptr, 0)),
+    SEPPIA_TEST_EQ(hex_digest(weights::pack::Sha256::hash(nullptr, 0)),
                    std::string("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
-    SEPPIA_TEST_EQ(hex_digest(pack::Sha256::hash("abc", 3)),
+    SEPPIA_TEST_EQ(hex_digest(weights::pack::Sha256::hash("abc", 3)),
                    std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
     const std::string v448 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
-    SEPPIA_TEST_EQ(hex_digest(pack::Sha256::hash(v448.data(), v448.size())),
+    SEPPIA_TEST_EQ(hex_digest(weights::pack::Sha256::hash(v448.data(), v448.size())),
                    std::string("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
 
     std::string million_a(1000000, 'a');
-    SEPPIA_TEST_EQ(hex_digest(pack::Sha256::hash(million_a.data(), million_a.size())),
+    SEPPIA_TEST_EQ(hex_digest(weights::pack::Sha256::hash(million_a.data(), million_a.size())),
                    std::string("cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"));
 
     const std::string one_mib_a(std::size_t{1} << 20, 'a');
-    const pack::Sha256Digest full_1m = pack::Sha256::hash(one_mib_a.data(), one_mib_a.size());
+    const weights::pack::Sha256Digest full_1m = weights::pack::Sha256::hash(one_mib_a.data(), one_mib_a.size());
     for (const std::size_t step : {std::size_t{1}, std::size_t{63}, std::size_t{64}, std::size_t{65}}) {
-        pack::Sha256 h;
+        weights::pack::Sha256 h;
         h.update(nullptr, 10);
         for (std::size_t off = 0; off < one_mib_a.size(); off += step) {
             const std::size_t chunk = std::min(step, one_mib_a.size() - off);
             h.update(one_mib_a.data() + off, chunk);
         }
-        const pack::Sha256Digest d1 = h.finalize();
-        const pack::Sha256Digest d2 = h.finalize();
+        const weights::pack::Sha256Digest d1 = h.finalize();
+        const weights::pack::Sha256Digest d2 = h.finalize();
         SEPPIA_TEST_CHECK(d1 == full_1m);
         SEPPIA_TEST_CHECK(d2 == full_1m);
     }
@@ -115,24 +115,24 @@ void test_single_and_multipart_roundtrip() {
                 {"empty.meta", {}, 0},
                 {"tokenizer/tokenizer.json", to_bytes(R"({"version":"1.0"})"), 0},
             },
-            {.magic = pack::Magic::seppia_mf,
-             .version = pack::k_version_v3,
+            {.magic = weights::pack::Magic::seppia_mf,
+             .version = weights::pack::k_version_v3,
              .zero_pack_id_single = true});
 
-        SEPPIA_TEST_CHECK(pack::is_pack_file(p));
-        const pack::PackFile pf(p);
-        SEPPIA_TEST_EQ(pf.magic(), pack::Magic::seppia_mf);
-        SEPPIA_TEST_EQ(pf.version(), pack::k_version_v3);
+        SEPPIA_TEST_CHECK(weights::pack::is_pack_file(p));
+        const weights::pack::PackFile pf(p);
+        SEPPIA_TEST_EQ(pf.magic(), weights::pack::Magic::seppia_mf);
+        SEPPIA_TEST_EQ(pf.version(), weights::pack::k_version_v3);
         SEPPIA_TEST_EQ(pf.part_count(), uint8_t{1});
         SEPPIA_TEST_EQ(pf.sections().size(), std::size_t{3});
         SEPPIA_TEST_CHECK(pf.verify_all());
         SEPPIA_TEST_CHECK(pf.verify_section("empty.meta"));
         SEPPIA_TEST_CHECK(pf.find_section("tokenizer/tokenizer.json") != nullptr);
 
-        const pack::Section& gsec = pf.require_section("gguf");
-        gguf::File gf = gguf::File::open_slice(gsec.mapped, gsec.offset, gsec.bytes);
+        const weights::pack::Section& gsec = pf.require_section("gguf");
+        weights::gguf::File gf = weights::gguf::File::open_slice(gsec.mapped, gsec.offset, gsec.bytes);
         SEPPIA_TEST_EQ(gf.slice_base_offset(), gsec.offset);
-        const gguf::TensorInfo& ti = gf.require("blk.0.attn_norm.weight");
+        const weights::gguf::TensorInfo& ti = gf.require("blk.0.attn_norm.weight");
         SEPPIA_TEST_EQ(ti.file_offset, gsec.offset + gf.data_offset() + ti.rel_offset);
         const std::vector<float> decoded = gf.read_f32("blk.0.attn_norm.weight");
         SEPPIA_TEST_EQ(decoded.size(), weights.size());
@@ -140,7 +140,7 @@ void test_single_and_multipart_roundtrip() {
             SEPPIA_TEST_NEAR(decoded[i], weights[i], 1e-6);
         }
 
-        gguf::File moved(std::move(gf));
+        weights::gguf::File moved(std::move(gf));
         (void)gf.path();
         SEPPIA_TEST_EQ(moved.require("blk.0.attn_norm.weight").file_offset, ti.file_offset);
         const std::vector<float> moved_vals = moved.read_f32("blk.0.attn_norm.weight");
@@ -149,11 +149,11 @@ void test_single_and_multipart_roundtrip() {
 
         const fs::path standalone_gguf = tmp.path() / "standalone.gguf";
         write_raw_file(standalone_gguf, gguf_bytes);
-        gguf::File sg(standalone_gguf);
-        gguf::File sg_moved = std::move(sg);
+        weights::gguf::File sg(standalone_gguf);
+        weights::gguf::File sg_moved = std::move(sg);
         SEPPIA_TEST_CHECK(sg.path().empty());
         SEPPIA_TEST_EQ(sg_moved.require("blk.0.attn_norm.weight").bytes, ti.bytes);
-        sg_moved = gguf::File::open_slice(gsec.mapped, gsec.offset, gsec.bytes);
+        sg_moved = weights::gguf::File::open_slice(gsec.mapped, gsec.offset, gsec.bytes);
         SEPPIA_TEST_EQ(sg_moved.slice_base_offset(), gsec.offset);
     }
 
@@ -164,14 +164,14 @@ void test_single_and_multipart_roundtrip() {
             {
                 {"config.json", to_bytes(R"({"model_type":"test"})"), 0},
             },
-            {.magic = pack::Magic::basalt_mf,
-             .version = pack::k_version_v2,
+            {.magic = weights::pack::Magic::basalt_mf,
+             .version = weights::pack::k_version_v2,
              .zero_pack_id_single = false});
 
-        SEPPIA_TEST_CHECK(pack::is_pack_file(p));
-        const pack::PackFile pf(p);
-        SEPPIA_TEST_EQ(pf.magic(), pack::Magic::basalt_mf);
-        SEPPIA_TEST_EQ(pf.version(), pack::k_version_v2);
+        SEPPIA_TEST_CHECK(weights::pack::is_pack_file(p));
+        const weights::pack::PackFile pf(p);
+        SEPPIA_TEST_EQ(pf.magic(), weights::pack::Magic::basalt_mf);
+        SEPPIA_TEST_EQ(pf.version(), weights::pack::k_version_v2);
         SEPPIA_TEST_CHECK(pf.verify_all());
     }
 
@@ -186,13 +186,13 @@ void test_single_and_multipart_roundtrip() {
                 {"vision/mmproj", to_bytes("vision-payload-bytes"), 2},
                 {"empty_in_part2", {}, 2},
             },
-            {.magic = subset_tables ? pack::Magic::seppia_mf : pack::Magic::basalt_mf,
-             .version = pack::k_version_v3,
+            {.magic = subset_tables ? weights::pack::Magic::seppia_mf : weights::pack::Magic::basalt_mf,
+             .version = weights::pack::k_version_v3,
              .zero_pack_id_single = false,
              .write_subset_tables = subset_tables});
         SEPPIA_TEST_EQ(paths.size(), std::size_t{3});
 
-        const pack::PackFile pf(p1);
+        const weights::pack::PackFile pf(p1);
         SEPPIA_TEST_EQ(pf.part_count(), uint8_t{3});
         SEPPIA_TEST_EQ(pf.sections().size(), std::size_t{4});
         SEPPIA_TEST_CHECK(pf.verify_all());
@@ -200,7 +200,7 @@ void test_single_and_multipart_roundtrip() {
         SEPPIA_TEST_EQ(pf.require_section("tokenizer/tokenizer.json").part, uint8_t{1});
         SEPPIA_TEST_THROWS(pf.part_file(3), std::out_of_range);
 
-        expect_throws_containing([&] { (void)pack::PackFile(paths[1]); }, "not part 1");
+        expect_throws_containing([&] { (void)weights::pack::PackFile(paths[1]); }, "not part 1");
     }
 }
 
@@ -210,13 +210,13 @@ void test_open_slice_preconditions() {
     write_raw_file(p, std::vector<std::byte>(64, std::byte{0}));
     const os::MappedFile mf(p);
 
-    SEPPIA_TEST_THROWS(gguf::File::open_slice(nullptr, 0, 32), std::invalid_argument);
+    SEPPIA_TEST_THROWS(weights::gguf::File::open_slice(nullptr, 0, 32), std::invalid_argument);
     const os::MappedFile empty_mf;
-    SEPPIA_TEST_THROWS(gguf::File::open_slice(&empty_mf, 0, 32), std::invalid_argument);
-    SEPPIA_TEST_THROWS(gguf::File::open_slice(&mf, 65, 24), std::out_of_range);
-    SEPPIA_TEST_THROWS(gguf::File::open_slice(&mf, 40, 32), std::out_of_range);
-    SEPPIA_TEST_THROWS(gguf::File::open_slice(&mf, 16, UINT64_MAX - 8), std::out_of_range);
-    SEPPIA_TEST_THROWS(gguf::File::open_slice(&mf, 0, 23), std::runtime_error);
+    SEPPIA_TEST_THROWS(weights::gguf::File::open_slice(&empty_mf, 0, 32), std::invalid_argument);
+    SEPPIA_TEST_THROWS(weights::gguf::File::open_slice(&mf, 65, 24), std::out_of_range);
+    SEPPIA_TEST_THROWS(weights::gguf::File::open_slice(&mf, 40, 32), std::out_of_range);
+    SEPPIA_TEST_THROWS(weights::gguf::File::open_slice(&mf, 16, UINT64_MAX - 8), std::out_of_range);
+    SEPPIA_TEST_THROWS(weights::gguf::File::open_slice(&mf, 0, 23), std::runtime_error);
 }
 
 void test_corruption_and_bounds_matrix() {
@@ -231,8 +231,8 @@ void test_corruption_and_bounds_matrix() {
             {"sec_a", sec_a, 0},
             {"sec_b", sec_b, 1},
         },
-        {.magic = pack::Magic::seppia_mf,
-         .version = pack::k_version_v3,
+        {.magic = weights::pack::Magic::seppia_mf,
+         .version = weights::pack::k_version_v3,
          .zero_pack_id_single = false,
          .write_subset_tables = true});
 
@@ -247,7 +247,7 @@ void test_corruption_and_bounds_matrix() {
     {
         const auto [c1, c2] = clone_pair("missing");
         fs::remove(c2);
-        expect_throws_containing([&] { (void)pack::PackFile(c1); }, "missing");
+        expect_throws_containing([&] { (void)weights::pack::PackFile(c1); }, "missing");
     }
 
     {
@@ -259,9 +259,9 @@ void test_corruption_and_bounds_matrix() {
                 {"sec_a", to_bytes("DIFFERENT"), 0},
                 {"sec_b", sec_b, 1},
             },
-            {.magic = pack::Magic::seppia_mf, .version = pack::k_version_v3});
+            {.magic = weights::pack::Magic::seppia_mf, .version = weights::pack::k_version_v3});
         write_raw_file(c2, read_raw_file(other_paths[1]));
-        expect_throws_containing([&] { (void)pack::PackFile(c1); }, "not this pack");
+        expect_throws_containing([&] { (void)weights::pack::PackFile(c1); }, "not this pack");
     }
 
     {
@@ -269,7 +269,7 @@ void test_corruption_and_bounds_matrix() {
         auto raw = read_raw_file(c1);
         raw.pop_back();
         write_raw_file(c1, raw);
-        expect_throws_containing([&] { (void)pack::PackFile(c1); }, "truncated");
+        expect_throws_containing([&] { (void)weights::pack::PackFile(c1); }, "truncated");
     }
 
     {
@@ -277,7 +277,7 @@ void test_corruption_and_bounds_matrix() {
         auto raw = read_raw_file(c2);
         raw.pop_back();
         write_raw_file(c2, raw);
-        expect_throws_containing([&] { (void)pack::PackFile(c1); }, "truncated");
+        expect_throws_containing([&] { (void)weights::pack::PackFile(c1); }, "truncated");
     }
 
     {
@@ -285,7 +285,7 @@ void test_corruption_and_bounds_matrix() {
         auto raw = read_raw_file(c1);
         raw.push_back(std::byte{0x42});
         write_raw_file(c1, raw);
-        expect_throws_containing([&] { (void)pack::PackFile(c1); }, "trailing");
+        expect_throws_containing([&] { (void)weights::pack::PackFile(c1); }, "trailing");
     }
 
     {
@@ -293,7 +293,7 @@ void test_corruption_and_bounds_matrix() {
         auto raw = read_raw_file(c2);
         raw.back() ^= std::byte{0x01};
         write_raw_file(c2, raw);
-        const pack::PackFile pf(c1);
+        const weights::pack::PackFile pf(c1);
         SEPPIA_TEST_CHECK(pf.verify_section("sec_a"));
         SEPPIA_TEST_CHECK(!pf.verify_section("sec_b"));
         SEPPIA_TEST_CHECK(!pf.verify_all());
@@ -302,7 +302,7 @@ void test_corruption_and_bounds_matrix() {
     {
         const fs::path p = tmp.path() / "nostem.seppia";
         write_raw_file(p, read_raw_file(base_paths[0]));
-        expect_throws_containing([&] { (void)pack::PackFile(p); }, "-01");
+        expect_throws_containing([&] { (void)weights::pack::PackFile(p); }, "-01");
     }
 
     const fs::path s_base = tmp.path() / "sbase.seppia";
@@ -314,7 +314,7 @@ void test_corruption_and_bounds_matrix() {
         mutator(raw);
         const fs::path p = tmp.path() / (std::string(tag) + ".seppia");
         write_raw_file(p, raw);
-        SEPPIA_TEST_THROWS((void)pack::PackFile(p), std::runtime_error);
+        SEPPIA_TEST_THROWS((void)weights::pack::PackFile(p), std::runtime_error);
     };
 
     test_mutated_single("bad_magic", [](auto& r) { r[0] = std::byte{'X'}; });
@@ -359,7 +359,7 @@ void test_corruption_and_bounds_matrix() {
         std::memcpy(r.data() + 64 + 128 + 64, r.data() + 64 + 64, 8);
     });
     test_mutated_single("unaligned_off", [](auto& r) {
-        test::detail::put_le64(r.data() + 64 + 64, pack::k_header_bytes + 4096);
+        test::detail::put_le64(r.data() + 64 + 64, weights::pack::k_header_bytes + 4096);
     });
     test_mutated_single("u64_overflow", [](auto& r) {
         test::detail::put_le64(r.data() + 64 + 72, UINT64_MAX - 16);
@@ -371,7 +371,7 @@ void test_corruption_and_bounds_matrix() {
         auto raw = read_raw_file(c1);
         test::detail::put_le64(raw.data() + 64 + 2 * 128, 12345);
         write_raw_file(c1, raw);
-        SEPPIA_TEST_THROWS((void)pack::PackFile(c1), std::runtime_error);
+        SEPPIA_TEST_THROWS((void)weights::pack::PackFile(c1), std::runtime_error);
     }
 
     {
@@ -379,7 +379,7 @@ void test_corruption_and_bounds_matrix() {
         auto raw = read_raw_file(c1);
         raw[64 + 2 * 128 + 8] ^= std::byte{0xFF};
         write_raw_file(c1, raw);
-        SEPPIA_TEST_THROWS((void)pack::PackFile(c1), std::runtime_error);
+        SEPPIA_TEST_THROWS((void)weights::pack::PackFile(c1), std::runtime_error);
     }
 
     {
@@ -387,7 +387,7 @@ void test_corruption_and_bounds_matrix() {
         auto raw = read_raw_file(c2);
         std::memcpy(raw.data(), "BASALTMF", 8);
         write_raw_file(c2, raw);
-        expect_throws_containing([&] { (void)pack::PackFile(c1); }, "not this pack");
+        expect_throws_containing([&] { (void)weights::pack::PackFile(c1); }, "not this pack");
     }
 
     {
@@ -395,7 +395,7 @@ void test_corruption_and_bounds_matrix() {
         auto raw = read_raw_file(c2);
         raw[25] = std::byte{2};
         write_raw_file(c2, raw);
-        expect_throws_containing([&] { (void)pack::PackFile(c1); }, "not this pack");
+        expect_throws_containing([&] { (void)weights::pack::PackFile(c1); }, "not this pack");
     }
 
     {
@@ -403,7 +403,7 @@ void test_corruption_and_bounds_matrix() {
         auto raw = read_raw_file(c2);
         raw[64 + 80] ^= std::byte{0x01};
         write_raw_file(c2, raw);
-        SEPPIA_TEST_THROWS((void)pack::PackFile(c1), std::runtime_error);
+        SEPPIA_TEST_THROWS((void)weights::pack::PackFile(c1), std::runtime_error);
     }
 }
 

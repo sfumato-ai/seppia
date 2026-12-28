@@ -5,34 +5,22 @@
 #include "nn/norm.h"
 #include "seppia/gpu_facts.h"
 
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
 
 namespace seppia::nn::detail {
 
-enum class NormKind : std::uint8_t { none, rms_bf16, rms_f32 };
 enum class OutKind : std::uint8_t { write_y, add_h };
 
-struct NormSpec {
-    NormKind kind = NormKind::none;
-    const RmsNorm<__nv_bfloat16>* rms_bf16 = nullptr;
-    const RmsNorm<__nv_bfloat16, float>* rms_f32 = nullptr;
-
-    constexpr bool active() const noexcept { return kind != NormKind::none; }
-
-    void apply(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> out) const {
-        if (kind == NormKind::rms_bf16) rms_bf16->forward(c, x, out);
-        else if (kind == NormKind::rms_f32) rms_f32->forward(c, x, out);
-    }
-
-    static constexpr NormSpec from(const RmsNorm<__nv_bfloat16>& n) noexcept {
-        return {NormKind::rms_bf16, &n, nullptr};
-    }
-    static constexpr NormSpec from(const RmsNorm<__nv_bfloat16, float>& n) noexcept {
-        return {NormKind::rms_f32, nullptr, &n};
-    }
-};
+inline __nv_bfloat16* as_bf16(Bf16* p) noexcept { return reinterpret_cast<__nv_bfloat16*>(p); }
+inline const __nv_bfloat16* as_bf16(const Bf16* p) noexcept {
+    return reinterpret_cast<const __nv_bfloat16*>(p);
+}
+inline __half* as_f16(F16* p) noexcept { return reinterpret_cast<__half*>(p); }
+inline const __half* as_f16(const F16* p) noexcept { return reinterpret_cast<const __half*>(p); }
 
 constexpr int effective_chunk(int rows, int chunk_rows) noexcept {
     return (chunk_rows > 0 && chunk_rows < rows) ? chunk_rows : rows;
@@ -66,4 +54,4 @@ bool bind_scratch(Ctx& c, Ws& ws, const Wb& wb) {
     return true;
 }
 
-}
+}  // namespace seppia::nn::detail

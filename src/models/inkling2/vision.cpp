@@ -4,7 +4,7 @@
 #include "cuda/check.h"
 #include "core/bump.h"
 #include "core/check.h"
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "core/math.h"
 #include "models/inkling2/arch.h"
 #include "nn/ctx.h"
@@ -28,18 +28,18 @@ namespace vh = vision_host;
 
 constexpr const char* k_log_pfx = "vision weights";
 
-void pack_mat(const checkpoint::Bundle& b, std::initializer_list<std::string_view> names,
-              std::size_t rows, std::size_t cols, gpu::VisionFormat fmt, std::byte* dst_w,
+void pack_mat(const weights::checkpoint::Bundle& b, std::initializer_list<std::string_view> names,
+              std::size_t rows, std::size_t cols, weights::QuantFormat fmt, std::byte* dst_w,
               float* dst_scale) {
     vh::pack_matrix(b, names, rows, cols, rows, cols, fmt, dst_w, dst_scale, nullptr, nullptr,
                     k_log_pfx);
 }
 
-VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::VisionFormat fmt,
+VisionWeights load_vision_weights(const std::filesystem::path& path, weights::QuantFormat fmt,
                                   std::optional<vision_host::Layout> grant, int llm_hidden) {
-    SEPPIA_CHECK(fmt != gpu::VisionFormat::auto_pick,
-                 "load_vision_weights: format must be resolved before loading");
-    const checkpoint::Bundle bundle(path);
+    SEPPIA_CHECK(weights::has_cap(fmt, weights::QuantCap::vision),
+                 "load_vision_weights: unsupported vision format");
+    const weights::checkpoint::Bundle bundle(path);
     if (vh::find_first(bundle, {"model.visual.proj_out.weight", "mm.proj_out.weight",
                                 "mm.2.weight"}) == nullptr) {
         throw std::runtime_error("vision weights: no vision tower in " + os::path_utf8(path));
@@ -79,7 +79,7 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::Vision
     std::byte* pro_base = base + w.layout.prologue_off;
     pack_mat(bundle,
              {"model.visual.backbone.embeddings.patch_embedding.weight", "v.patch_embd.weight"},
-             vh_dim, static_cast<std::size_t>(va.patch_dim), gpu::VisionFormat::bf16,
+             vh_dim, static_cast<std::size_t>(va.patch_dim), weights::QuantFormat::bf16,
              pro_base + w.layout.prologue.patch_w, nullptr);
     put_vec(pro_base, w.layout.prologue.pos,
             {"model.visual.backbone.embeddings.position_embedding", "v.position_embd.weight",
@@ -96,8 +96,8 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::Vision
     put_vec(pro_base, w.layout.prologue.ln_pre_b,
             {"model.visual.backbone.ln_pre.bias", "v.pre_ln.bias"}, vh_dim);
 
-    const bool has_scales = (w.layout.format != gpu::VisionFormat::bf16);
-    const std::size_t eb = (w.layout.format == gpu::VisionFormat::bf16) ? sizeof(uint16_t) : 1;
+    const bool has_scales = (w.layout.format != weights::QuantFormat::bf16);
+    const std::size_t eb = (w.layout.format == weights::QuantFormat::bf16) ? sizeof(uint16_t) : 1;
 
     auto load_layer = [&](int i) {
         std::byte* lb = base + w.layout.layers_off + static_cast<std::size_t>(i) * w.layout.layer_stride_bytes;
@@ -167,15 +167,14 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::Vision
 }  // namespace
 
 VisionEncoder::VisionEncoder(const std::filesystem::path& path, const gpu::Facts& facts,
-                             const gpu::Paths& paths, gpu::VisionFormat fmt, Stream stream,
-                             bool allow_resident, std::optional<vision_host::Layout> grant,
-                             int llm_hidden)
+                             const gpu::Paths& paths, std::optional<weights::QuantFormat> fmt,
+                             Stream stream, bool allow_resident,
+                             std::optional<vision_host::Layout> grant, int llm_hidden)
     : stream_(stream),
       facts_(facts),
       paths_(paths),
-      weights_(load_vision_weights(
-          path, fmt == gpu::VisionFormat::auto_pick ? gpu::VisionFormat::int8 : fmt, grant,
-          llm_hidden)) {
+      weights_(load_vision_weights(path, fmt.value_or(weights::QuantFormat::int8), grant,
+                                   llm_hidden)) {
     if (allow_resident) weights_.storage.promote_resident(stream_);
 }
 
@@ -188,7 +187,7 @@ std::size_t VisionEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_src, 
         vh::tile_grid(height_px, width_px, vk::k_tile_px, true);
     (void)vh::area(sp, va.hidden);
     const int ck = std::min(std::max(sp, tiles_padded), vk::k_token_chunk);
-    const bool has_scales = (w.layout.format != gpu::VisionFormat::bf16);
+    const bool has_scales = (w.layout.format != weights::QuantFormat::bf16);
     const vh::StagePlan stage_plan = w.layout.stage();
     const int max_act_cols = std::max(va.mlp_dim, va.merged);
     const std::size_t w_tmp_elems = std::max({
@@ -332,13 +331,14 @@ vh::ImageMemory VisionEncoder::measure_image(int height_px, int width_px) const 
     return {output, m.total_bytes()};
 }
 
-cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int width_px) {
+cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int width_px,
+                                         weights::Q8WorkspaceView q8_ws) {
     SEPPIA_CHECK(rgb != nullptr && height_px > 0 && width_px > 0,
                  "VisionEncoder::encode: invalid image");
     const auto memory = measure_image(height_px, width_px);
     cuda::DeviceBuffer out(memory.output_bytes);
     cuda::DeviceBuffer work(memory.temporary_bytes);
-    nn::Ctx c = nn::Ctx::over(work.data(), work.bytes(), stream_);
+    nn::Ctx c = nn::Ctx::over(work.data(), work.bytes(), stream_, {}, q8_ws);
     emit_encode_pass(c, rgb, height_px, width_px, static_cast<uint16_t*>(out.data()), &streamer_);
     cuda::sync_setup(stream_);
     return out;

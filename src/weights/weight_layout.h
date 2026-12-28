@@ -3,10 +3,10 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/checked.h"
-#include "core/checkpoint.h"
-#include "core/gguf.h"
+#include "weights/io/checkpoint.h"
+#include "weights/io/gguf.h"
 #include "core/math.h"
-#include "kernels/dense/dense.h"
+#include "weights/tile_layout.h"
 #include "seppia/weights.h"
 #include "seppia/weights_policy.h"
 
@@ -23,7 +23,7 @@
 #include <variant>
 #include <vector>
 
-namespace seppia::model {
+namespace seppia::weights {
 
 inline constexpr std::size_t k_align_bytes = 256;
 
@@ -84,8 +84,8 @@ inline DensePlanes vector_planes(std::size_t elements) {
 
 inline std::span<const int64_t> effective_tensor_shape(const checkpoint::TensorInfo& info,
                                                        std::size_t min_rank = 1) noexcept {
-    if (info.source_container == weights::Container::gguf) {
-        return weights::squeeze_trailing_ones(info.shape, min_rank);
+    if (info.source_container == Container::gguf) {
+        return squeeze_trailing_ones(info.shape, min_rank);
     }
     return info.shape;
 }
@@ -94,7 +94,7 @@ inline bool tensor_shape_matches(const checkpoint::TensorInfo& info,
                                  std::span<const int64_t> want_row_major) noexcept {
     const std::span<const int64_t> shape = effective_tensor_shape(info, want_row_major.size());
     if (shape.size() != want_row_major.size()) return false;
-    const bool reversed = (info.source_container == weights::Container::gguf);
+    const bool reversed = (info.source_container == Container::gguf);
     const std::size_t rank = want_row_major.size();
     for (std::size_t idx = 0; idx < rank; ++idx) {
         const std::size_t sidx = reversed ? (rank - 1u - idx) : idx;
@@ -118,7 +118,7 @@ inline void check_tensor(const checkpoint::TensorInfo& src,
         rows = checked::mul(rows, *it);
     }
     const auto cols = checked::narrow<std::size_t>(row_major.end()[-1]);
-    const auto bytes = weights::storage_bytes(src.storage, cols, rows);
+    const auto bytes = storage_bytes(src.storage, cols, rows);
     SEPPIA_CHECK(bytes && *bytes && *bytes == src.bytes,
                  "invalid weight block geometry for " + src.name);
 }
@@ -143,19 +143,19 @@ inline DensePlanes mxfp8_planes(int rows, int cols, bool has_swizzle) {
     SEPPIA_CHECK((cols % 32) == 0, "mxfp8 requires groups of 32");
     const auto elems = matrix_elements(rows, cols);
     return {elems, elems / 32u,
-            has_swizzle ? kernels::dense::mxfp8_swizzled_scale_bytes(rows, cols) : 0u};
+            has_swizzle ? mxfp8_swizzled_scale_bytes(rows, cols) : 0u};
 }
 
-constexpr weights::DenseFormat resolve_online_format(weights::DenseFormat fmt,
+constexpr QuantFormat resolve_online_format(QuantFormat fmt,
                                                       const gpu::Facts& facts) noexcept {
-    using F = weights::DenseFormat;
+    using F = QuantFormat;
     if (fmt == F::mxfp8 && !facts.has_block_scaled_mma) fmt = F::fp8;
     return fmt == F::fp8 && !facts.has_fp8 ? F::int8 : fmt;
 }
 
-constexpr weights::DenseFormat resolve_head_format(weights::DenseFormat fmt,
+constexpr QuantFormat resolve_head_format(QuantFormat fmt,
                                                     const gpu::Facts& facts) noexcept {
-    using F = weights::DenseFormat;
+    using F = QuantFormat;
     return resolve_online_format(fmt == F::mxfp8 ? F::fp8 : fmt, facts);
 }
 
@@ -163,8 +163,8 @@ constexpr bool can_quantize_mxfp8_rows(int rows, int cols) noexcept {
     return rows >= 32 && cols > 0 && (cols % 32) == 0;
 }
 
-inline DensePlanes stacked_float_planes(weights::DenseFormat fmt, int rows, int cols) {
-    using F = weights::DenseFormat;
+inline DensePlanes stacked_float_planes(QuantFormat fmt, int rows, int cols) {
+    using F = QuantFormat;
     if (fmt == F::mxfp8 && can_quantize_mxfp8_rows(rows, cols)) {
         return mxfp8_planes(rows, cols, rows >= 64 && (rows % 16) == 0 && cols >= 256);
     }
@@ -175,13 +175,13 @@ inline DensePlanes stacked_float_planes(weights::DenseFormat fmt, int rows, int 
 }
 
 struct ScaledDenseLayout {
-    weights::DenseFormat format;
+    QuantFormat format;
     DensePlanes planes;
 };
 
-inline ScaledDenseLayout folded_projection(int rows, int cols, weights::DenseFormat target,
+inline ScaledDenseLayout folded_projection(int rows, int cols, QuantFormat target,
                                             bool quantized, bool repack_fp8) {
-    using F = weights::DenseFormat;
+    using F = QuantFormat;
     SEPPIA_CHECK(cols % 32 == 0, "LoRA target requires groups of 32");
     if (quantized) {
         if (repack_fp8 && rows >= 32) return {F::fp8, row_quant_planes(rows, cols)};
@@ -191,41 +191,41 @@ inline ScaledDenseLayout folded_projection(int rows, int cols, weights::DenseFor
     return {planes.scale_bytes ? target : F::bf16, planes};
 }
 
-inline std::pair<int, int> fp8_scale_shape(weights::DenseFormat src, int rows, int cols) {
+inline std::pair<int, int> fp8_scale_shape(QuantFormat src, int rows, int cols) {
     SEPPIA_CHECK(rows > 0 && cols > 0, "invalid FP8 matrix dimensions");
-    if (src == weights::DenseFormat::fp8) return {rows, 1};
-    SEPPIA_CHECK(src == weights::DenseFormat::fp8_block, "expected row or block FP8");
-    const auto spec = weights::dense_spec(src);
+    if (src == QuantFormat::fp8) return {rows, 1};
+    SEPPIA_CHECK(src == QuantFormat::fp8_block, "expected row or block FP8");
+    const auto spec = format_spec(src);
     return {math::ceil_div(rows, spec.group_rows), math::ceil_div(cols, spec.qk)};
 }
 
-inline std::size_t fp8_scale_count(weights::DenseFormat src, int rows, int cols) {
+inline std::size_t fp8_scale_count(QuantFormat src, int rows, int cols) {
     const auto [r, c] = fp8_scale_shape(src, rows, cols);
     return checked::mul(r, c);
 }
 
-inline ScaledDenseLayout fp8_layout(weights::DenseFormat src, weights::DenseFormat target,
+inline ScaledDenseLayout fp8_layout(QuantFormat src, QuantFormat target,
                                      int rows, int cols) {
-    if (target == weights::DenseFormat::mxfp8 && can_quantize_mxfp8_rows(rows, cols)) {
+    if (target == QuantFormat::mxfp8 && can_quantize_mxfp8_rows(rows, cols)) {
         return {target, stacked_float_planes(target, rows, cols)};
     }
     return {src, {matrix_elements(rows, cols), fp8_scale_count(src, rows, cols) * sizeof(float)}};
 }
 
 struct Fp8DenseSource {
-    weights::DenseFormat format;
+    QuantFormat format;
     const checkpoint::TensorInfo& scales;
 
     bool stackable(int rows, int cols) const noexcept {
-        return format == weights::DenseFormat::fp8 || (rows % 128 == 0 && cols % 128 == 0);
+        return format == QuantFormat::fp8 || (rows % 128 == 0 && cols % 128 == 0);
     }
 };
 
 inline std::optional<Fp8DenseSource> detect_fp8_dense(const checkpoint::Bundle& bundle,
                                                       const checkpoint::TensorInfo& weight,
                                                       int rows, int cols) {
-    using F = weights::DenseFormat;
-    if (weight.storage != weights::Storage::fp8_e4m3) return std::nullopt;
+    using F = QuantFormat;
+    if (weight.storage != Storage::fp8_e4m3) return std::nullopt;
     const auto* scale = bundle.find(weight.name + "_scale_inv");
     const auto fmt = scale ? F::fp8_block : F::fp8;
     if (!scale) scale = bundle.find(weight.name + "_scale");
@@ -236,36 +236,36 @@ inline std::optional<Fp8DenseSource> detect_fp8_dense(const checkpoint::Bundle& 
     const bool scalar = fmt == F::fp8 && scale->numel() == 1 && scale->shape.size() <= 2;
     const bool grid = tensor_shape_matches(*scale, {r, c}) ||
                       tensor_shape_matches(*scale, {checked::narrow<int64_t>(count)});
-    SEPPIA_CHECK(weights::is_float_storage(scale->storage) && (scalar || grid) &&
-                     scale->bytes == weights::storage_bytes(scale->storage, scalar ? 1 : count),
+    SEPPIA_CHECK(is_float_storage(scale->storage) && (scalar || grid) &&
+                     scale->bytes == storage_bytes(scale->storage, scalar ? 1 : count),
                  "FP8 scale shape mismatch for " + weight.name);
     return Fp8DenseSource{fmt, *scale};
 }
 
-constexpr std::optional<weights::DenseFormat> storage_to_dense(weights::Storage s) noexcept {
+constexpr std::optional<QuantFormat> storage_to_dense(Storage s) noexcept {
     switch (s) {
-        case weights::Storage::bf16: return weights::DenseFormat::bf16;
-        case weights::Storage::q4_0: return weights::DenseFormat::q4_0;
-        case weights::Storage::q4_1: return weights::DenseFormat::q4_1;
-        case weights::Storage::q5_0: return weights::DenseFormat::q5_0;
-        case weights::Storage::q5_1: return weights::DenseFormat::q5_1;
-        case weights::Storage::q8_0: return weights::DenseFormat::q8_0;
-        case weights::Storage::q2_0: return weights::DenseFormat::q2_0;
-        case weights::Storage::q2_k: return weights::DenseFormat::q2_k;
-        case weights::Storage::q3_k: return weights::DenseFormat::q3_k;
-        case weights::Storage::q4_k: return weights::DenseFormat::q4_k;
-        case weights::Storage::q5_k: return weights::DenseFormat::q5_k;
-        case weights::Storage::q6_k: return weights::DenseFormat::q6_k;
-        case weights::Storage::iq1_s: return weights::DenseFormat::iq1_s;
-        case weights::Storage::iq1_m: return weights::DenseFormat::iq1_m;
-        case weights::Storage::iq2_xxs: return weights::DenseFormat::iq2_xxs;
-        case weights::Storage::iq2_xs: return weights::DenseFormat::iq2_xs;
-        case weights::Storage::iq2_s: return weights::DenseFormat::iq2_s;
-        case weights::Storage::iq3_xxs: return weights::DenseFormat::iq3_xxs;
-        case weights::Storage::iq3_s: return weights::DenseFormat::iq3_s;
-        case weights::Storage::iq4_xs: return weights::DenseFormat::iq4_xs;
-        case weights::Storage::iq4_nl: return weights::DenseFormat::iq4_nl;
-        case weights::Storage::mxfp4: return weights::DenseFormat::mxfp4;
+        case Storage::bf16: return QuantFormat::bf16;
+        case Storage::q4_0: return QuantFormat::q4_0;
+        case Storage::q4_1: return QuantFormat::q4_1;
+        case Storage::q5_0: return QuantFormat::q5_0;
+        case Storage::q5_1: return QuantFormat::q5_1;
+        case Storage::q8_0: return QuantFormat::q8_0;
+        case Storage::q2_0: return QuantFormat::q2_0;
+        case Storage::q2_k: return QuantFormat::q2_k;
+        case Storage::q3_k: return QuantFormat::q3_k;
+        case Storage::q4_k: return QuantFormat::q4_k;
+        case Storage::q5_k: return QuantFormat::q5_k;
+        case Storage::q6_k: return QuantFormat::q6_k;
+        case Storage::iq1_s: return QuantFormat::iq1_s;
+        case Storage::iq1_m: return QuantFormat::iq1_m;
+        case Storage::iq2_xxs: return QuantFormat::iq2_xxs;
+        case Storage::iq2_xs: return QuantFormat::iq2_xs;
+        case Storage::iq2_s: return QuantFormat::iq2_s;
+        case Storage::iq3_xxs: return QuantFormat::iq3_xxs;
+        case Storage::iq3_s: return QuantFormat::iq3_s;
+        case Storage::iq4_xs: return QuantFormat::iq4_xs;
+        case Storage::iq4_nl: return QuantFormat::iq4_nl;
+        case Storage::mxfp4: return QuantFormat::mxfp4;
         default: return std::nullopt;
     }
 }
@@ -282,7 +282,7 @@ struct QuantizedProjection {
 
     enum class Encoding { raw, split_q8, tiled, fp8 };
 
-    weights::DenseFormat format{};
+    QuantFormat format{};
     int rows = 0;
     int cols = 0;
     std::size_t raw_bytes = 0;
@@ -295,7 +295,7 @@ struct QuantizedProjection {
         if (parts.empty() || !parts.front().first) return std::nullopt;
         const auto storage = parts.front().first->storage;
         const auto fmt = storage_to_dense(storage);
-        if (!fmt || weights::is_float_storage(storage)) return std::nullopt;
+        if (!fmt || is_float_storage(storage)) return std::nullopt;
         QuantizedProjection layout{};
         layout.format = *fmt;
         layout.cols = cols;
@@ -306,16 +306,16 @@ struct QuantizedProjection {
             layout.raw_bytes = checked::add(layout.raw_bytes, t->bytes);
         }
         const int rows = layout.rows;
-        layout.can_repack = opts.allow_fp8 && weights::can_repack_dense_to_fp8(*fmt) &&
+        layout.can_repack = opts.allow_fp8 && can_repack_dense_to_fp8(*fmt) &&
                              rows >= 32 && cols >= 16 && cols % 16 == 0;
-        const auto tiles = opts.allow_tiles ? kernels::dense::s8tc_matrix_bytes(*fmt, rows, cols) : 0;
+        const auto tiles = opts.allow_tiles ? s8tc_matrix_bytes(*fmt, rows, cols) : 0;
         if (layout.can_repack && opts.repack_fp8) {
             layout.encoding = Encoding::fp8;
             layout.planes = row_quant_planes(rows, cols);
         } else if (tiles) {
             layout.encoding = Encoding::tiled;
             layout.planes = {tiles};
-        } else if (*fmt == weights::DenseFormat::q8_0) {
+        } else if (*fmt == QuantFormat::q8_0) {
             layout.encoding = Encoding::split_q8;
             layout.planes = {layout.raw_bytes};
         } else if (opts.allow_raw) {
@@ -327,7 +327,7 @@ struct QuantizedProjection {
     }
 
     template <class Loader>
-    weights::Dense upload(Loader& loader, std::span<const Part> parts) const {
+    Dense upload(Loader& loader, std::span<const Part> parts) const {
         if (encoding == Encoding::fp8) return loader.upload_fp8_repack(parts, *this);
         if (encoding == Encoding::tiled) return loader.upload_s8tc(parts, *this);
         if (encoding == Encoding::split_q8) return loader.upload_q8_split(parts, *this);
@@ -342,7 +342,7 @@ struct QuantizedProjection {
     }
 
     template <class Loader>
-    static weights::Dense single(Loader& loader, const checkpoint::TensorInfo& src,
+    static Dense single(Loader& loader, const checkpoint::TensorInfo& src,
                                  int rows, int cols, Options opts) {
         const Part parts[] = {{&src, rows}};
         const auto layout = select(parts, cols, opts);
@@ -351,7 +351,7 @@ struct QuantizedProjection {
     }
 
     template <class Loader, class Input>
-    static weights::Dense stacked(Loader& loader, std::initializer_list<Input> spec, int cols,
+    static Dense stacked(Loader& loader, std::initializer_list<Input> spec, int cols,
                                   Options opts) {
         std::vector<Part> parts;
         parts.reserve(spec.size());
@@ -360,17 +360,17 @@ struct QuantizedProjection {
             parts.emplace_back(&loader.bundle_.require(p.name), p.rows);
         }
         const auto layout = select(parts, cols, opts);
-        return layout ? layout->upload(loader, parts) : weights::Dense{};
+        return layout ? layout->upload(loader, parts) : Dense{};
     }
 };
 
-constexpr std::optional<weights::DenseFormat> host_embedding_format(weights::Storage s) noexcept {
-    if (weights::is_float_storage(s)) return weights::DenseFormat::bf16;
+constexpr std::optional<QuantFormat> host_embedding_format(Storage s) noexcept {
+    if (is_float_storage(s)) return QuantFormat::bf16;
     return storage_to_dense(s);
 }
 
 struct HostEmbeddingLayout {
-    weights::DenseFormat format;
+    QuantFormat format;
     std::size_t bytes;
 };
 
@@ -380,35 +380,35 @@ inline std::optional<HostEmbeddingLayout> host_embedding_layout(const checkpoint
     if (!fmt || rows <= 0 || cols <= 0) return std::nullopt;
     const auto elements = matrix_elements(rows, cols);
     check_tensor(src, {rows, cols});
-    const auto bytes = weights::is_float_storage(src.storage) ? elements * sizeof(uint16_t)
+    const auto bytes = is_float_storage(src.storage) ? elements * sizeof(uint16_t)
                                                               : src.bytes;
     return HostEmbeddingLayout{*fmt, bytes};
 }
 
-constexpr std::optional<weights::ExpertFormat> storage_to_expert(weights::Storage s) noexcept {
+constexpr std::optional<QuantFormat> storage_to_expert(Storage s) noexcept {
     switch (s) {
-        case weights::Storage::bf16: return weights::ExpertFormat::bf16;
-        case weights::Storage::q4_0: return weights::ExpertFormat::q4_0;
-        case weights::Storage::q4_1: return weights::ExpertFormat::q4_1;
-        case weights::Storage::q5_0: return weights::ExpertFormat::q5_0;
-        case weights::Storage::q5_1: return weights::ExpertFormat::q5_1;
-        case weights::Storage::q8_0: return weights::ExpertFormat::q8_0;
-        case weights::Storage::q2_0: return weights::ExpertFormat::q2_0;
-        case weights::Storage::q2_k: return weights::ExpertFormat::q2_k;
-        case weights::Storage::q3_k: return weights::ExpertFormat::q3_k;
-        case weights::Storage::q4_k: return weights::ExpertFormat::q4_k;
-        case weights::Storage::q5_k: return weights::ExpertFormat::q5_k;
-        case weights::Storage::q6_k: return weights::ExpertFormat::q6_k;
-        case weights::Storage::iq1_s: return weights::ExpertFormat::iq1_s;
-        case weights::Storage::iq1_m: return weights::ExpertFormat::iq1_m;
-        case weights::Storage::iq2_xxs: return weights::ExpertFormat::iq2_xxs;
-        case weights::Storage::iq2_xs: return weights::ExpertFormat::iq2_xs;
-        case weights::Storage::iq2_s: return weights::ExpertFormat::iq2_s;
-        case weights::Storage::iq3_xxs: return weights::ExpertFormat::iq3_xxs;
-        case weights::Storage::iq3_s: return weights::ExpertFormat::iq3_s;
-        case weights::Storage::iq4_xs: return weights::ExpertFormat::iq4_xs;
-        case weights::Storage::iq4_nl: return weights::ExpertFormat::iq4_nl;
-        case weights::Storage::mxfp4: return weights::ExpertFormat::mxfp4;
+        case Storage::bf16: return QuantFormat::bf16;
+        case Storage::q4_0: return QuantFormat::q4_0;
+        case Storage::q4_1: return QuantFormat::q4_1;
+        case Storage::q5_0: return QuantFormat::q5_0;
+        case Storage::q5_1: return QuantFormat::q5_1;
+        case Storage::q8_0: return QuantFormat::q8_0;
+        case Storage::q2_0: return QuantFormat::q2_0;
+        case Storage::q2_k: return QuantFormat::q2_k;
+        case Storage::q3_k: return QuantFormat::q3_k;
+        case Storage::q4_k: return QuantFormat::q4_k;
+        case Storage::q5_k: return QuantFormat::q5_k;
+        case Storage::q6_k: return QuantFormat::q6_k;
+        case Storage::iq1_s: return QuantFormat::iq1_s;
+        case Storage::iq1_m: return QuantFormat::iq1_m;
+        case Storage::iq2_xxs: return QuantFormat::iq2_xxs;
+        case Storage::iq2_xs: return QuantFormat::iq2_xs;
+        case Storage::iq2_s: return QuantFormat::iq2_s;
+        case Storage::iq3_xxs: return QuantFormat::iq3_xxs;
+        case Storage::iq3_s: return QuantFormat::iq3_s;
+        case Storage::iq4_xs: return QuantFormat::iq4_xs;
+        case Storage::iq4_nl: return QuantFormat::iq4_nl;
+        case Storage::mxfp4: return QuantFormat::mxfp4;
         default: return std::nullopt;
     }
 }
@@ -435,14 +435,14 @@ inline std::optional<CtNvfp4Names> detect_ct_nvfp4(const checkpoint::Bundle& bun
     const checkpoint::TensorInfo* scale = bundle.find(names.weight_scale);
     const checkpoint::TensorInfo* global_scale = bundle.find(names.weight_global_scale);
     if (packed == nullptr || scale == nullptr || global_scale == nullptr) return std::nullopt;
-    if (packed->storage != weights::Storage::u8 ||
-        scale->storage != weights::Storage::fp8_e4m3 ||
-        !weights::is_float_storage(global_scale->storage)) {
+    if (packed->storage != Storage::u8 ||
+        scale->storage != Storage::fp8_e4m3 ||
+        !is_float_storage(global_scale->storage)) {
         return std::nullopt;
     }
     const std::string in_scale_name = base + "input_global_scale";
     if (const checkpoint::TensorInfo* in_scale = bundle.find(in_scale_name);
-        in_scale != nullptr && weights::is_float_storage(in_scale->storage)) {
+        in_scale != nullptr && is_float_storage(in_scale->storage)) {
         names.input_global_scale = in_scale_name;
     }
     return names;
@@ -470,14 +470,14 @@ inline std::optional<ModelOptNvfp4Names> detect_modelopt_nvfp4(const checkpoint:
     const checkpoint::TensorInfo* scale = bundle.find(names.weight_scale);
     const checkpoint::TensorInfo* scale_2 = bundle.find(names.weight_scale_2);
     if (packed == nullptr || scale == nullptr || scale_2 == nullptr) return std::nullopt;
-    if (packed->storage != weights::Storage::u8 ||
-        scale->storage != weights::Storage::fp8_e4m3 ||
-        !weights::is_float_storage(scale_2->storage)) {
+    if (packed->storage != Storage::u8 ||
+        scale->storage != Storage::fp8_e4m3 ||
+        !is_float_storage(scale_2->storage)) {
         return std::nullopt;
     }
     const std::string in_scale_name = base + "input_scale";
     if (const checkpoint::TensorInfo* in_scale = bundle.find(in_scale_name);
-        in_scale != nullptr && weights::is_float_storage(in_scale->storage)) {
+        in_scale != nullptr && is_float_storage(in_scale->storage)) {
         names.input_scale = in_scale_name;
     }
     return names;
@@ -540,15 +540,15 @@ constexpr float decode_nvfp4_scale(float raw, bool invert_global) noexcept {
 }
 
 constexpr bool should_swizzle_nvfp4_dense(int rows, int cols, float act_scale,
-                                          weights::Nvfp4ActMode act_mode,
+                                          ActMode act_mode,
                                           bool allow_nvfp4_lt) noexcept {
-    return allow_nvfp4_lt && act_mode == weights::Nvfp4ActMode::auto_pick && act_scale > 0.0f &&
+    return allow_nvfp4_lt && act_mode == ActMode::auto_pick && act_scale > 0.0f &&
            rows > 0 && (rows % 16) == 0 && cols > 0 && (cols % 32) == 0;
 }
 
 inline float read_scalar_f32(const checkpoint::Bundle& bundle, std::string_view name) {
     const checkpoint::TensorInfo& ti = bundle.require(name);
-    SEPPIA_CHECK(weights::is_float_storage(ti.storage),
+    SEPPIA_CHECK(is_float_storage(ti.storage),
                  "weight_layout: scalar tensor is not float storage: " + std::string(name));
     const std::span<const int64_t> shape = effective_tensor_shape(ti, 0);
     SEPPIA_CHECK(shape.empty() || (shape.size() == 1 && shape[0] == 1),
@@ -590,14 +590,14 @@ inline Nvfp4DenseScales read_nvfp4_dense_scales(const checkpoint::Bundle& bundle
 inline ScaledDenseLayout nvfp4_layout(int rows, int cols, float act_scale, bool allow_swizzle,
                                       bool repack_to_fp8 = false) {
     if (repack_to_fp8 && rows >= 32 && cols % 16 == 0) {
-        return {weights::DenseFormat::fp8, row_quant_planes(rows, cols)};
+        return {QuantFormat::fp8, row_quant_planes(rows, cols)};
     }
     auto planes = nvfp4_planes(rows, cols);
-    if (should_swizzle_nvfp4_dense(rows, cols, act_scale, weights::Nvfp4ActMode::auto_pick,
+    if (should_swizzle_nvfp4_dense(rows, cols, act_scale, ActMode::auto_pick,
                                     allow_swizzle)) {
-        planes.swizzled_bytes = kernels::dense::nvfp4_swizzled_scale_bytes(rows, cols);
+        planes.swizzled_bytes = nvfp4_swizzled_scale_bytes(rows, cols);
     }
-    return {weights::DenseFormat::nvfp4, planes};
+    return {QuantFormat::nvfp4, planes};
 }
 
 struct Nvfp4DenseSource {
@@ -606,14 +606,15 @@ struct Nvfp4DenseSource {
     Nvfp4DenseScales factors;
 
     template <class Queue>
-    weights::Dense upload(int rows, int cols, DensePlanes::Buffers dst,
+    Dense upload(int rows, int cols, DensePlanes::Buffers dst,
                           std::vector<Nvfp4SwizzleJob>& pending, Queue&& queue) const {
         queue(packed, dst.data);
         queue(scales, dst.scales);
-        weights::Dense out{dst.data, dst.scales, nullptr, nullptr, rows, cols, 0,
-                           weights::DenseFormat::nvfp4};
+        Dense out{dst.data, dst.scales, nullptr, nullptr, rows, cols, 0,
+                           QuantFormat::nvfp4};
         out.global_scale = factors.global_scale;
-        out.act_scale = factors.act_scale;
+        out.act.scale = factors.act_scale;
+        if (factors.act_scale <= 0.0f) { out.act.decode = ActMode::a16; out.act.prefill = ActMode::a16; }
         if (dst.swizzled) {
             out.swizzled_scales = dst.swizzled;
             pending.push_back({static_cast<const uint8_t*>(dst.scales),
@@ -628,8 +629,8 @@ inline Nvfp4DenseSource read_nvfp4_dense_source(const checkpoint::Bundle& bundle
                                                  int rows, int cols) {
     const auto& packed = bundle.require(names.weight);
     const auto& scales = bundle.require(names.weight_scale);
-    SEPPIA_CHECK(cols > 0 && cols % 16 == 0 && packed.storage == weights::Storage::u8 &&
-                     scales.storage == weights::Storage::fp8_e4m3,
+    SEPPIA_CHECK(cols > 0 && cols % 16 == 0 && packed.storage == Storage::u8 &&
+                     scales.storage == Storage::fp8_e4m3,
                  "invalid NVFP4 encoding for " + names.weight);
     check_tensor(packed, {rows, cols / 2});
     check_tensor(scales, {rows, cols / 16});
@@ -662,25 +663,25 @@ inline std::size_t bump_offset(Bump& b, std::size_t bytes,
 }
 
 struct ResolvedLayerFormats {
-    std::optional<weights::DenseFormat> wproj;
-    std::optional<weights::DenseFormat> wo;
-    std::optional<weights::ExpertFormat> w13;
-    std::optional<weights::ExpertFormat> w2;
+    std::optional<QuantFormat> wproj;
+    std::optional<QuantFormat> wo;
+    std::optional<QuantFormat> w13;
+    std::optional<QuantFormat> w2;
 };
 
 template <typename Fn>
-inline weights::Policy resolve_loaded_policy(const weights::Policy& base, std::size_t num_layers,
-                                             weights::DenseFormat embed, weights::DenseFormat head,
+inline Policy resolve_loaded_policy(const Policy& base, std::size_t num_layers,
+                                             QuantFormat embed, QuantFormat head,
                                              bool is_embed_host, Fn&& layer_formats) {
-    weights::Policy p = base;
+    Policy p = base;
     p.wproj.resize(num_layers);
     p.wo.resize(num_layers);
     p.w13_expert.resize(num_layers);
     p.w2_expert.resize(num_layers);
     std::vector<ResolvedLayerFormats> layers(num_layers);
-    std::optional<weights::DenseFormat> first_dense;
-    std::optional<weights::ExpertFormat> first_w13;
-    std::optional<weights::ExpertFormat> first_w2;
+    std::optional<QuantFormat> first_dense;
+    std::optional<QuantFormat> first_w13;
+    std::optional<QuantFormat> first_w2;
     for (std::size_t i = 0; i < num_layers; ++i) {
         layers[i] = layer_formats(i);
         if (!first_dense && layers[i].wproj) first_dense = layers[i].wproj;
@@ -690,9 +691,9 @@ inline weights::Policy resolve_loaded_policy(const weights::Policy& base, std::s
             first_w2 = layers[i].w2;
         }
     }
-    const weights::DenseFormat dense_def = first_dense.value_or(weights::DenseFormat::bf16);
-    const weights::ExpertFormat w13_def = first_w13.value_or(weights::ExpertFormat::bf16);
-    const weights::ExpertFormat w2_def = first_w2.value_or(w13_def);
+    const QuantFormat dense_def = first_dense.value_or(QuantFormat::bf16);
+    const QuantFormat w13_def = first_w13.value_or(QuantFormat::bf16);
+    const QuantFormat w2_def = first_w2.value_or(w13_def);
     for (std::size_t i = 0; i < num_layers; ++i) {
         p.wproj[i] = layers[i].wproj.value_or(dense_def);
         p.wo[i] = layers[i].wo.value_or(dense_def);

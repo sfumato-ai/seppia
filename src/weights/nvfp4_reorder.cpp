@@ -1,11 +1,11 @@
-#include "models/common/nvfp4_reorder.h"
+#include "weights/nvfp4_reorder.h"
 
 #include "core/check.h"
 #include "core/convert.h"
 #include "core/os.h"
 #include "kernels/common/iq_grids.h"
 #include "kernels/common/quant_blocks.cuh"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,7 +18,7 @@
 #include <thread>
 #include <vector>
 
-namespace seppia::model {
+namespace seppia::weights {
 namespace {
 
 void require_divisible(int cols, int qk, const char* what) {
@@ -806,8 +806,8 @@ bool has_modelopt_nvfp4_experts(const checkpoint::Bundle& bundle, std::string_vi
     const checkpoint::TensorInfo* gs = bundle.find(p + "0.gate_proj.weight_scale");
     const checkpoint::TensorInfo* gs2 = bundle.find(p + "0.gate_proj.weight_scale_2");
     return gw != nullptr && gs != nullptr && gs2 != nullptr &&
-           gw->storage == weights::Storage::u8 &&
-           gs->storage == weights::Storage::fp8_e4m3 &&
+           gw->storage == Storage::u8 &&
+           gs->storage == Storage::fp8_e4m3 &&
            weights::is_float_storage(gs2->storage);
 }
 
@@ -910,79 +910,79 @@ void resolve_nvfp4_factors(std::span<const float> gguf_scale, int experts, std::
     }
 }
 
-void dequant_row_f32(weights::Storage type, const void* src, int cols, float* out, float global_scale) {
+void dequant_row_f32(Storage type, const void* src, int cols, float* out, float global_scale) {
     if (!src || !out) {
         throw std::invalid_argument("dequant_row_f32: null pointer");
     }
     const auto* bytes = static_cast<const uint8_t*>(src);
     switch (type) {
-        case weights::Storage::q4_0:
+        case Storage::q4_0:
             dequant_blocks_32<kernels::BlockQ4_0>(bytes, cols, out, "dequant_q4_0");
             return;
-        case weights::Storage::q4_1:
+        case Storage::q4_1:
             dequant_q4_1(bytes, cols, out);
             return;
-        case weights::Storage::q5_0:
+        case Storage::q5_0:
             dequant_blocks_32<kernels::BlockQ5_0>(bytes, cols, out, "dequant_q5_0");
             return;
-        case weights::Storage::q5_1:
+        case Storage::q5_1:
             dequant_blocks_32<kernels::BlockQ5_1>(bytes, cols, out, "dequant_q5_1");
             return;
-        case weights::Storage::q8_0:
+        case Storage::q8_0:
             dequant_blocks_32<kernels::BlockQ8_0>(bytes, cols, out, "dequant_q8_0");
             return;
-        case weights::Storage::q2_0:
+        case Storage::q2_0:
             dequant_blocks_64<kernels::BlockQ2_0>(bytes, cols, out, "dequant_q2_0");
             return;
-        case weights::Storage::q2_k:
+        case Storage::q2_k:
             dequant_blocks_256<kernels::BlockQ2_K>(bytes, cols, out, "dequant_q2_k");
             return;
-        case weights::Storage::q3_k:
+        case Storage::q3_k:
             dequant_blocks_256<kernels::BlockQ3_K>(bytes, cols, out, "dequant_q3_k");
             return;
-        case weights::Storage::q4_k:
+        case Storage::q4_k:
             dequant_q4_k(bytes, cols, out);
             return;
-        case weights::Storage::q5_k:
+        case Storage::q5_k:
             dequant_q5_k(bytes, cols, out);
             return;
-        case weights::Storage::q6_k:
+        case Storage::q6_k:
             dequant_q6_k(bytes, cols, out);
             return;
-        case weights::Storage::iq1_s:
+        case Storage::iq1_s:
             dequant_iq1_s(bytes, cols, out);
             return;
-        case weights::Storage::iq1_m:
+        case Storage::iq1_m:
             dequant_iq1_m(bytes, cols, out);
             return;
-        case weights::Storage::iq2_xxs:
+        case Storage::iq2_xxs:
             dequant_iq2_xxs(bytes, cols, out);
             return;
-        case weights::Storage::iq2_xs:
+        case Storage::iq2_xs:
             dequant_iq2_xs(bytes, cols, out);
             return;
-        case weights::Storage::iq2_s:
+        case Storage::iq2_s:
             dequant_iq2_s(bytes, cols, out);
             return;
-        case weights::Storage::iq3_xxs:
+        case Storage::iq3_xxs:
             dequant_iq3_xxs(bytes, cols, out);
             return;
-        case weights::Storage::iq3_s:
+        case Storage::iq3_s:
             dequant_iq3_s(bytes, cols, out);
             return;
-        case weights::Storage::iq4_nl:
+        case Storage::iq4_nl:
             dequant_blocks_32<kernels::BlockIQ4_NL>(bytes, cols, out, "dequant_iq4_nl");
             return;
-        case weights::Storage::iq4_xs:
+        case Storage::iq4_xs:
             dequant_iq4_xs(bytes, cols, out);
             return;
-        case weights::Storage::mxfp4:
+        case Storage::mxfp4:
             dequant_blocks_32<kernels::BlockMXFP4>(bytes, cols, out, "dequant_mxfp4");
             return;
-        case weights::Storage::nvfp4_ggml:
+        case Storage::nvfp4_ggml:
             dequant_nvfp4_ggml(bytes, cols, out, global_scale);
             return;
-        case weights::Storage::mxfp8_ggml:
+        case Storage::mxfp8_ggml:
             dequant_mxfp8_ggml(bytes, cols, out);
             return;
         default:
@@ -1010,36 +1010,36 @@ void dequant_nvfp4_native_row_f32(const uint8_t* codes, const uint8_t* scales, i
 
 namespace {
 
-constexpr bool is_scalar_fp8_storage(weights::Storage type) noexcept {
-    return type == weights::Storage::fp8_e4m3 || type == weights::Storage::fp8_e5m2 ||
-           type == weights::Storage::fp8_e8m0;
+constexpr bool is_scalar_fp8_storage(Storage type) noexcept {
+    return type == Storage::fp8_e4m3 || type == Storage::fp8_e5m2 ||
+           type == Storage::fp8_e8m0;
 }
 
-constexpr bool supports_dequant_row_f32(weights::Storage type) noexcept {
+constexpr bool supports_dequant_row_f32(Storage type) noexcept {
     switch (type) {
-        case weights::Storage::q4_0:
-        case weights::Storage::q4_1:
-        case weights::Storage::q5_0:
-        case weights::Storage::q5_1:
-        case weights::Storage::q8_0:
-        case weights::Storage::q2_0:
-        case weights::Storage::q2_k:
-        case weights::Storage::q3_k:
-        case weights::Storage::q4_k:
-        case weights::Storage::q5_k:
-        case weights::Storage::q6_k:
-        case weights::Storage::iq1_s:
-        case weights::Storage::iq1_m:
-        case weights::Storage::iq2_xxs:
-        case weights::Storage::iq2_xs:
-        case weights::Storage::iq2_s:
-        case weights::Storage::iq3_xxs:
-        case weights::Storage::iq3_s:
-        case weights::Storage::iq4_nl:
-        case weights::Storage::iq4_xs:
-        case weights::Storage::mxfp4:
-        case weights::Storage::nvfp4_ggml:
-        case weights::Storage::mxfp8_ggml:
+        case Storage::q4_0:
+        case Storage::q4_1:
+        case Storage::q5_0:
+        case Storage::q5_1:
+        case Storage::q8_0:
+        case Storage::q2_0:
+        case Storage::q2_k:
+        case Storage::q3_k:
+        case Storage::q4_k:
+        case Storage::q5_k:
+        case Storage::q6_k:
+        case Storage::iq1_s:
+        case Storage::iq1_m:
+        case Storage::iq2_xxs:
+        case Storage::iq2_xs:
+        case Storage::iq2_s:
+        case Storage::iq3_xxs:
+        case Storage::iq3_s:
+        case Storage::iq4_nl:
+        case Storage::iq4_xs:
+        case Storage::mxfp4:
+        case Storage::nvfp4_ggml:
+        case Storage::mxfp8_ggml:
             return true;
         default:
             return false;
@@ -1136,4 +1136,4 @@ std::vector<float> read_norm_f32(const checkpoint::Bundle& bundle, std::string_v
     return vals;
 }
 
-}  // namespace seppia::model
+}  // namespace seppia::weights

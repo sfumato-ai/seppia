@@ -17,13 +17,13 @@
 
 namespace seppia::models::qwen35 {
 
-draft::Kind native_drafter(const checkpoint::Bundle& bundle, const ModelConfig& cfg) {
+draft::Kind native_drafter(const weights::checkpoint::Bundle& bundle, const ModelConfig& cfg) {
     if (bundle.gguf()) {
         const auto prefix = "blk." + std::to_string(cfg.num_layers) + ".nextn.";
         return bundle.contains(prefix + "eh_proj.weight") && bundle.contains(prefix + "enorm.weight")
                    ? draft::Kind::mtp : draft::Kind::none;
     }
-    return (bundle.contains("mtp.fc.weight") || model::detect_ct_nvfp4(bundle, "mtp.fc")) &&
+    return (bundle.contains("mtp.fc.weight") || weights::detect_ct_nvfp4(bundle, "mtp.fc")) &&
                    bundle.contains("mtp.pre_fc_norm_embedding.weight") &&
                    bundle.contains("mtp.layers.0.input_layernorm.weight")
                ? draft::Kind::mtp : draft::Kind::none;
@@ -90,7 +90,7 @@ void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
     finalize_standard_transformer(&view, cfg);
 }
 
-void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
+void parse_gguf(const weights::gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
     const int nextn = gguf_int(file, pfx, "nextn_predict_layers", 0);
     if (nextn > 0) {
         if (cfg.num_layers > nextn) cfg.num_layers -= nextn;
@@ -159,12 +159,12 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     eff.ple_path.reset();
     const ModelConfig& cfg = eff.config;
     auto select = [](DenseTensor& tensor, const FootprintProbeInput& input,
-                     const checkpoint::Bundle& bundle) {
+                     const weights::checkpoint::Bundle& bundle) {
         return stacked_projection_layout(tensor, input, bundle,
                                           {.native_fp8 = true,
                                            .fold_scratch = k_lora_fold_scratch_bytes});
     };
-    const auto adapters = [&](const checkpoint::Bundle& bundle) {
+    const auto adapters = [&](const weights::checkpoint::Bundle& bundle) {
         return open_adapters(bundle, cfg, eff.loras,
                              eff.weight_policy && eff.weight_policy->is_embed_host);
     };
@@ -243,7 +243,7 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
                          0, 0, false);
     const std::size_t sampler_single_logits =
         math::align_up(static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float),
-                       model::k_align_bytes);
+                       weights::k_align_bytes);
     const std::size_t hidden_bytes = static_cast<std::size_t>(std::max(1, cfg.hidden));
     const std::size_t decode_base =
         vram::sat_add(std::max<std::size_t>(std::size_t{128} << 20, hidden_bytes * 16384u),

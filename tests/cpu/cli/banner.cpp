@@ -3,7 +3,7 @@
 #include "cli/doctor.h"
 #include "cli/plan_core.h"
 #include "cli/sfumato_ui.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "gguf_writer.h"
 #include "models/common/spec/auto_budget.h"
 #include "seppia/draft.h"
@@ -239,7 +239,7 @@ void test_user_override_and_spec_off() {
     user_in.checkpoint_block_size = 8;
     user_in.model_max_verify_nodes = 8;
     user_in.weight_format_explicit = true;
-    user_in.drafter_format = weights::DenseFormat::int8;
+    user_in.drafter_format = weights::QuantFormat::int8;
     user_in.max_tokens_explicit = true;
     user_in.explicit_max_tokens = 5;
     const draft::AutoSpecPlan user_plan = draft::solve_auto_spec_budget(user_in);
@@ -336,9 +336,9 @@ void test_plan_cli_json_and_text_fields() {
         R"({"model_type":"muse_glimmer","hidden_size":1536,"num_hidden_layers":12,"num_attention_heads":12,
             "num_key_value_heads":2,"head_dim":128,"intermediate_size":6144,"vocab_size":262144})");
     const std::vector<std::byte> dummy_embed(16 * 16 * 2, std::byte{0});
-    const safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16, {16, 16},
+    const weights::safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16, {16, 16},
                                       dummy_embed};
-    safetensors::write_file(model_dir / "model.safetensors", std::span(&wt, 1));
+    weights::safetensors::write_file(model_dir / "model.safetensors", std::span(&wt, 1));
 
     const auto dflash_dir = model_dir / "dflash2";
     test::write_text_file(
@@ -347,8 +347,8 @@ void test_plan_cli_json_and_text_fields() {
             "num_hidden_layers":4,"num_attention_heads":12,"num_key_value_heads":2,"head_dim":128,
             "vocab_size":262144,"num_target_layers":12,
             "dflash_config":{"block_size":8,"mask_token_id":0,"selector_rank":16,"selector_top_k":16,"target_layer_ids":[0,4,8,11]}})");
-    const safetensors::WriteTensor dwt{"fc.weight", weights::Storage::bf16, {16, 16}, dummy_embed};
-    safetensors::write_file(dflash_dir / "model.safetensors", std::span(&dwt, 1));
+    const weights::safetensors::WriteTensor dwt{"fc.weight", weights::Storage::bf16, {16, 16}, dummy_embed};
+    weights::safetensors::write_file(dflash_dir / "model.safetensors", std::span(&dwt, 1));
 
     auto make_hw = [](const Options&) {
         gpu::DeviceSnapshot dev{};
@@ -471,16 +471,16 @@ void test_plan_cli_json_and_text_fields() {
         R"({"model_type":"qwen4_moe","hidden_size":256,"num_hidden_layers":4,"num_attention_heads":8,
             "num_key_value_heads":2,"head_dim":32,"intermediate_size":512,"vocab_size":1024,
             "mtp":{"num_nextn_predict_layers":1}})");
-    safetensors::write_file(q4_dir / "model.safetensors", std::span(&wt, 1));
+    weights::safetensors::write_file(q4_dir / "model.safetensors", std::span(&wt, 1));
     const auto metadata_only = nlohmann::json::parse(run_cli({"seppia", q4_dir.string(), "--json"}));
     SEPPIA_TEST_EQ(metadata_only.at("spec").at("kind").get<std::string>(), std::string("none"));
-    const std::array<safetensors::WriteTensor, 4> q4_tensors{{
+    const std::array<weights::safetensors::WriteTensor, 4> q4_tensors{{
         wt,
         {"mtp.fc_embedding.weight", weights::Storage::bf16, {16, 16}, dummy_embed},
         {"mtp.fc_hidden.weight", weights::Storage::bf16, {16, 16}, dummy_embed},
         {"mtp.layers.0.self_attn.q_proj.weight", weights::Storage::bf16, {16, 16}, dummy_embed},
     }};
-    safetensors::write_file(q4_dir / "model.safetensors", q4_tensors);
+    weights::safetensors::write_file(q4_dir / "model.safetensors", q4_tensors);
     const auto j_q4 = nlohmann::json::parse(run_cli({"seppia", q4_dir.string(), "--json"}));
     SEPPIA_TEST_CHECK(j_q4.at("is_feasible").get<bool>());
     SEPPIA_TEST_EQ(j_q4.at("spec").at("kind").get<std::string>(), std::string("mtp"));
@@ -493,15 +493,15 @@ void test_plan_cli_json_and_text_fields() {
         ink_dir / "config.json",
         R"({"model_type":"inkling2","hidden_size":256,"num_hidden_layers":4,"num_attention_heads":8,
             "num_key_value_heads":2,"head_dim":32,"intermediate_size":512,"vocab_size":1024})");
-    safetensors::write_file(ink_dir / "model.safetensors", std::span(&wt, 1));
+    weights::safetensors::write_file(ink_dir / "model.safetensors", std::span(&wt, 1));
     {
         const std::vector<std::byte> ds_gate(4u * 2304u * 2u, std::byte{0});
         const std::vector<std::byte> ds_fuse(16u * 2u, std::byte{0});
-        const std::array<safetensors::WriteTensor, 2> ds_tensors{{
+        const std::array<weights::safetensors::WriteTensor, 2> ds_tensors{{
             {"layers.0.mlp.gate_proj.weight", weights::Storage::bf16, {4, 2304}, ds_gate},
             {"fuse_weight", weights::Storage::bf16, {16}, ds_fuse},
         }};
-        safetensors::write_file(ink_dir / "mtp.safetensors", ds_tensors);
+        weights::safetensors::write_file(ink_dir / "mtp.safetensors", ds_tensors);
     }
     const auto j_ink = nlohmann::json::parse(run_cli({"seppia", ink_dir.string(), "--json"}));
     SEPPIA_TEST_CHECK(j_ink.at("is_feasible").get<bool>());
@@ -716,9 +716,9 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
             R"({"model_type":"muse_glimmer","hidden_size":2048,"num_hidden_layers":4,"num_attention_heads":16,
                 "num_key_value_heads":2,"head_dim":128,"intermediate_size":8192,"vocab_size":1024})");
         const std::vector<std::byte> small_embed(16 * 16 * 2, std::byte{0});
-        const safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
+        const weights::safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
                                           {16, 16}, small_embed};
-        safetensors::write_file(dense_dir / "model.safetensors", std::span(&wt, 1));
+        weights::safetensors::write_file(dense_dir / "model.safetensors", std::span(&wt, 1));
 
         std::string no_df_json;
         SEPPIA_TEST_EQ(
@@ -737,9 +737,9 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
                 "vocab_size":1024,"num_target_layers":4,
                 "dflash_config":{"block_size":8,"mask_token_id":0,"selector_rank":16,"selector_top_k":16,"target_layer_ids":[0,3]}})");
         const std::vector<std::byte> big_df(std::size_t{32} << 20, std::byte{0});
-        const safetensors::WriteTensor dwt{"fc.weight", weights::Storage::bf16, {4096, 4096},
+        const weights::safetensors::WriteTensor dwt{"fc.weight", weights::Storage::bf16, {4096, 4096},
                                            big_df};
-        safetensors::write_file(df_dir / "model.safetensors", std::span(&dwt, 1));
+        weights::safetensors::write_file(df_dir / "model.safetensors", std::span(&dwt, 1));
 
         std::string df_ok_json;
         SEPPIA_TEST_EQ(

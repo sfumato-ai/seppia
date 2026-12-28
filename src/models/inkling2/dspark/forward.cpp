@@ -242,8 +242,9 @@ void Dspark::project_wkv_all(Stream stream) {
     if (use_int4_) {
         kd::gemv_int4_g64(commit_xin_, wkv_all_i4_, commit_kv_, 3, stream, enable_pdl_);
     } else {
-        kdense::Q8WorkspaceScope q8_scope(shared_.q8_workspace_dev, shared_.q8_workspace_bytes);
-        kdense::proj(commit_xin_, k_block, wkv_all_, seg_kv_, 3, commit_kv_, facts_, paths_, stream);
+        const weights::Q8WorkspaceView q8_ws{shared_.q8_workspace_dev, shared_.q8_workspace_bytes};
+        kdense::proj(commit_xin_, k_block, wkv_all_, seg_kv_, 3, commit_kv_, facts_, paths_, stream,
+                     q8_ws);
     }
 }
 
@@ -505,14 +506,14 @@ void Dspark::run_layers(int bucket, bool tree_mode, Stream stream) {
                                rank_, stream);
         return;
     }
-    kdense::Q8WorkspaceScope q8_scope(shared_.q8_workspace_dev, shared_.q8_workspace_bytes);
+    const weights::Q8WorkspaceView q8_ws{shared_.q8_workspace_dev, shared_.q8_workspace_bytes};
     for (int l = 0; l < kd::k_layers; ++l) {
         const Layer& L = layers_[static_cast<std::size_t>(l)];
         const bool local = is_local_layer(l);
         if (use_int4_) {
             kd::gemv_int4_g64(xn_, L.qkv_i4, qkv_out_, 1, stream, enable_pdl_);
         } else {
-            kdense::proj(xn_, k_block, L.qkv, seg_qkv_, 1, qkv_out_, facts_, paths_, stream);
+            kdense::proj(xn_, k_block, L.qkv, seg_qkv_, 1, qkv_out_, facts_, paths_, stream, q8_ws);
         }
         kd::qkv_rope(qkv_out_, L.q_norm, L.k_norm, params_, q_, L.k_ctx, L.v_ctx,
                      !local && k_global_fp8, local, ctx_, stream, enable_pdl_);
@@ -522,16 +523,18 @@ void Dspark::run_layers(int bucket, bool tree_mode, Stream stream) {
         if (use_int4_) {
             kd::gemv_int4_g64(attn_o_, L.wo_i4, delta_, 1, stream, enable_pdl_);
         } else {
-            kdense::gemv(attn_o_, k_block, kd::k_q_dim, L.wo, delta_, facts_, paths_, stream);
+            kdense::gemv(attn_o_, k_block, kd::k_q_dim, L.wo, delta_, facts_, paths_, stream,
+                         q8_ws);
         }
         kd::add_rmsnorm(res_, delta_, L.post_norm, xn_, k_block, stream, enable_pdl_);
         if (use_int4_) {
             kd::gemv_int4_g64_silu(xn_, L.gate_up_i4, act_, stream, enable_pdl_);
             kd::gemv_int4_g64(act_, L.w_down_i4, delta_, 1, stream, enable_pdl_);
         } else {
-            kdense::proj(xn_, k_block, L.gate_up, seg_gate_up_, 1, gu_out_, facts_, paths_, stream);
+            kdense::proj(xn_, k_block, L.gate_up, seg_gate_up_, 1, gu_out_, facts_, paths_, stream,
+                         q8_ws);
             kd::silu_mul(gu_out_, k_block, inter_, act_, stream, enable_pdl_);
-            kdense::gemv(act_, k_block, inter_, L.w_down, delta_, facts_, paths_, stream);
+            kdense::gemv(act_, k_block, inter_, L.w_down, delta_, facts_, paths_, stream, q8_ws);
         }
         kd::add_rmsnorm(res_, delta_, l < 2 ? layers_[static_cast<std::size_t>(l + 1)].in_norm : final_norm_,
                         xn_, k_block, stream, enable_pdl_);
@@ -541,7 +544,7 @@ void Dspark::run_layers(int bucket, bool tree_mode, Stream stream) {
         kd::gemv_int4_g64_m7(h, short_i4_, seg_short_ + 1, short_head_.rows, base_, stream,
                              enable_pdl_);
     } else {
-        kdense::proj(h, k_gamma, short_head_, seg_short_, 1, base_, facts_, paths_, stream);
+        kdense::proj(h, k_gamma, short_head_, seg_short_, 1, base_, facts_, paths_, stream, q8_ws);
     }
     kd::topk_candidates(base_, k_gamma, short_head_.rows, short_map_, cand_val_, cand_idx_,
                         cand_row_, topk_ws_, stream, enable_pdl_, seg_short_ + 1);

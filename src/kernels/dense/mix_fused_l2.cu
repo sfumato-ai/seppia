@@ -47,7 +47,7 @@ __device__ __forceinline__ float dot_gall_f32_reduce8(const float (&w)[8],
     return reduce_scatter_8<M>(d);
 }
 
-template <weights::DenseFormat Fmt, int M>
+template <weights::QuantFormat Fmt, int M>
 __device__ __forceinline__ float dot_gall_reduce8(const typename gate::FmtTraits<Fmt>::Vec8& u,
                                                   const float (*gall)[k_gate_rank], int sub) {
     float w[8];
@@ -96,7 +96,7 @@ __device__ __forceinline__ float gates_l2_ss_rinv(sync::CoopGrid coop, const flo
 }
 
 template <int B, int M, bool PreNormBf16, bool FuseRouter, l2::Evict Evict,
-          weights::DenseFormat Fmt>
+          weights::QuantFormat Fmt>
 __device__ __forceinline__ void gates_l2_body(sync::CoopGrid coop, const gate::Args& a, int g,
                                               int rank, const __nv_bfloat16* xh_bf16_g,
                                               const __nv_bfloat16* xm_bf16_g, float* ws_ss_g,
@@ -403,7 +403,7 @@ __device__ __forceinline__ void gates_l2_body(sync::CoopGrid coop, const gate::A
     }
 }
 
-template <int B, int M, l2::Evict Evict, weights::DenseFormat Fmt>
+template <int B, int M, l2::Evict Evict, weights::QuantFormat Fmt>
 __global__ void __launch_bounds__(k_l2_nt, (B >= 32 || M <= 1) ? 2 : 1)
 gates_l2_fused_kernel(sync::CoopGrid coop, gate::Args a, uint32_t* __restrict__ counters) {
     __shared__ __align__(16) float gall[M][k_gate_rank];
@@ -422,7 +422,7 @@ gates_l2_fused_kernel(sync::CoopGrid coop, gate::Args a, uint32_t* __restrict__ 
                                                   s_last);
 }
 
-template <int Ns, int Q, int B, int M, l2::Evict Evict, weights::DenseFormat Fmt>
+template <int Ns, int Q, int B, int M, l2::Evict Evict, weights::QuantFormat Fmt>
 __global__ void __launch_bounds__(k_l2_nt, ((B == 32 && M <= 4) || M <= 1) ? 2 : 1)
 mix_pair_gates_kernel(sync::CoopGrid coop, MixKernelArgs ma, MixKernelArgs mb, gate::Args ga,
                       __nv_bfloat16* __restrict__ ws_norm, uint32_t* __restrict__ counters) {
@@ -472,7 +472,7 @@ mix_pair_gates_kernel(sync::CoopGrid coop, MixKernelArgs ma, MixKernelArgs mb, g
                                                  smem.gate.red, smem.gate.s_rinv, smem.gate.s_last);
 }
 
-template <int Ns, int M, bool HasCopies, l2::Evict Evict, weights::DenseFormat Fmt>
+template <int Ns, int M, bool HasCopies, l2::Evict Evict, weights::QuantFormat Fmt>
 __global__ void __launch_bounds__(k_l2_nt, (M <= 2 && !HasCopies) ? 2 : 1)
 mix_gate_router_kernel(sync::CoopGrid coop, MixKernelArgs ma, gate::Args ga, RouterL2Args rt,
                        __nv_bfloat16* __restrict__ ws_norm, uint32_t* __restrict__ counters) {
@@ -521,7 +521,7 @@ mix_gate_router_kernel(sync::CoopGrid coop, MixKernelArgs ma, gate::Args ga, Rou
                                                  smem.gate.red, smem.gate.s_rinv, smem.gate.s_last);
 }
 
-template <int Ns, int Q, int M, l2::Evict Evict, weights::DenseFormat Fmt>
+template <int Ns, int Q, int M, l2::Evict Evict, weights::QuantFormat Fmt>
 bool launch_mix_pair_gates_impl(int sms, const MixKernelArgs& ma, const MixKernelArgs& mb,
                                 const gate::Args& ga, __nv_bfloat16* ws_norm,
                                 uint32_t* counters, bool use_pdl, Stream stream) {
@@ -536,7 +536,7 @@ bool launch_mix_pair_gates_impl(int sms, const MixKernelArgs& ma, const MixKerne
     return try_b(std::integral_constant<int, 32>{}) || try_b(std::integral_constant<int, 16>{});
 }
 
-template <int M, l2::Evict Evict, weights::DenseFormat Fmt>
+template <int M, l2::Evict Evict, weights::QuantFormat Fmt>
 bool launch_mix_pair_gates_m(int ns, int q, int sms, const MixKernelArgs& ma,
                              const MixKernelArgs& mb, const gate::Args& ga,
                              __nv_bfloat16* ws_norm, uint32_t* counters, bool use_pdl,
@@ -563,7 +563,7 @@ bool launch_mix_pair_gates_m(int ns, int q, int sms, const MixKernelArgs& ma,
     }
 }
 
-template <int Ns, int M, bool HasCopies, l2::Evict Evict, weights::DenseFormat Fmt>
+template <int Ns, int M, bool HasCopies, l2::Evict Evict, weights::QuantFormat Fmt>
 bool launch_mix_gate_router_impl(int sms, const MixKernelArgs& ma, const gate::Args& ga,
                                  const RouterL2Args& rt, __nv_bfloat16* ws_norm, uint32_t* counters,
                                  bool use_pdl, Stream stream) {
@@ -579,7 +579,7 @@ bool launch_mix_gate_router_impl(int sms, const MixKernelArgs& ma, const gate::A
     }
 }
 
-template <int M, l2::Evict Evict, weights::DenseFormat Fmt>
+template <int M, l2::Evict Evict, weights::QuantFormat Fmt>
 bool launch_mix_gate_router_m(int ns, int sms, const MixKernelArgs& ma, const gate::Args& ga,
                               const RouterL2Args& rt, __nv_bfloat16* ws_norm, uint32_t* counters,
                               bool use_pdl, Stream stream) {
@@ -599,7 +599,7 @@ bool launch_mix_gate_router_m(int ns, int sms, const MixKernelArgs& ma, const ga
     return launched;
 }
 
-template <int M, l2::Evict Evict, weights::DenseFormat Fmt>
+template <int M, l2::Evict Evict, weights::QuantFormat Fmt>
 bool try_launch_gates_l2_fused_impl(const gate::Args& a, int num_gates, std::size_t scratch_bytes,
                                     int sms, uint32_t* counters, bool use_pdl, Stream stream) {
     (void)sms;
@@ -673,9 +673,9 @@ void mix_pair_gates(const Mix& primary, const Mix& msg, const Gates& gate_args,
         const gate::Args ga = gate::make_args(gate_args);
         auto* ws_norm = reinterpret_cast<__nv_bfloat16*>(
             static_cast<uint8_t*>(gate_args.workspace.scratch) + gates_down_bytes(m));
-        const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+        const bool use_pdl = (paths.pdl) && facts.has_pdl;
         const bool use_l2 =
-            (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+            (paths.l2_evict_first) && facts.has_l2_evict_first;
         const int ns = primary.nblocks + 1;
         uint32_t* counters = gate_args.workspace.counters;
         bool launched = false;
@@ -724,9 +724,9 @@ void mix_gate_router(const Mix& mix_args, const Gates& gate_args, const Router& 
             static_cast<uint8_t*>(gate_args.workspace.scratch) + gates_down_bytes(m));
         RouterL2Args rt = make_router_l2_args(router_args);
         rt.ws_logits = ga.ws_down;
-        const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+        const bool use_pdl = (paths.pdl) && facts.has_pdl;
         const bool use_l2 =
-            (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+            (paths.l2_evict_first) && facts.has_l2_evict_first;
         const int ns = mix_args.nblocks + 1;
         uint32_t* counters = gate_args.workspace.counters;
         bool launched = false;

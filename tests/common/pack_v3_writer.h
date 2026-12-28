@@ -2,7 +2,7 @@
 
 #include "core/math.h"
 #include "core/os.h"
-#include "core/pack_v3.h"
+#include "weights/io/pack_v3.h"
 
 #include <array>
 #include <cstddef>
@@ -25,8 +25,8 @@ struct PackSectionSpec {
 };
 
 struct PackWriteOptions {
-    pack::Magic magic = pack::Magic::seppia_mf;
-    uint32_t version = pack::k_version_v3;
+    weights::pack::Magic magic = weights::pack::Magic::seppia_mf;
+    uint32_t version = weights::pack::k_version_v3;
     bool zero_pack_id_single = true;
     bool write_subset_tables = true;
 };
@@ -54,7 +54,7 @@ inline void write_bytes_file(const std::filesystem::path& path, const std::vecto
 }
 
 inline void encode_section_entry(std::byte* dst, const std::string& name, uint64_t offset,
-                                 uint64_t bytes, const pack::Sha256Digest& sha, uint8_t part) {
+                                 uint64_t bytes, const weights::pack::Sha256Digest& sha, uint8_t part) {
     if (name.size() > 64) {
         throw std::invalid_argument("pack_v3_writer: section name exceeds 64 bytes");
     }
@@ -66,11 +66,11 @@ inline void encode_section_entry(std::byte* dst, const std::string& name, uint64
     dst[112] = static_cast<std::byte>(part);
 }
 
-inline void encode_file_header(std::byte* dst, pack::Magic magic, uint32_t version,
+inline void encode_file_header(std::byte* dst, weights::pack::Magic magic, uint32_t version,
                                uint32_t n_sections, uint64_t file_bytes, uint8_t part,
-                               uint8_t extra_parts, const pack::Sha256Digest& pack_id) {
+                               uint8_t extra_parts, const weights::pack::Sha256Digest& pack_id) {
     std::memset(dst, 0, 64);
-    const char* m = (magic == pack::Magic::basalt_mf) ? "BASALTMF" : "SEPPIAMF";
+    const char* m = (magic == weights::pack::Magic::basalt_mf) ? "BASALTMF" : "SEPPIAMF";
     std::memcpy(dst, m, 8);
     put_le32(dst + 8, version);
     put_le32(dst + 12, n_sections);
@@ -94,7 +94,7 @@ inline std::vector<std::filesystem::path> write_pack_v3_fixture(
 
     std::vector<std::vector<std::byte>> part_bufs(total_parts);
     for (uint32_t p = 0; p < total_parts; ++p) {
-        part_bufs[p].resize(pack::k_header_bytes, std::byte{0});
+        part_bufs[p].resize(weights::pack::k_header_bytes, std::byte{0});
     }
 
     struct LaidOut {
@@ -102,7 +102,7 @@ inline std::vector<std::filesystem::path> write_pack_v3_fixture(
         uint8_t part = 0;
         uint64_t offset = 0;
         uint64_t bytes = 0;
-        pack::Sha256Digest sha{};
+        weights::pack::Sha256Digest sha{};
     };
     std::vector<LaidOut> laid;
     laid.reserve(sections.size());
@@ -110,7 +110,7 @@ inline std::vector<std::filesystem::path> write_pack_v3_fixture(
     for (const PackSectionSpec& s : sections) {
         auto& buf = part_bufs[s.part];
         const uint64_t off =
-            math::align_up(static_cast<uint64_t>(buf.size()), pack::k_section_align_bytes);
+            math::align_up(static_cast<uint64_t>(buf.size()), weights::pack::k_section_align_bytes);
         buf.resize(static_cast<std::size_t>(off), std::byte{0});
         const std::size_t bytes = s.payload.size();
         if (bytes > 0) {
@@ -118,12 +118,12 @@ inline std::vector<std::filesystem::path> write_pack_v3_fixture(
             buf.resize(old_sz + bytes);
             std::memcpy(buf.data() + old_sz, s.payload.data(), bytes);
         }
-        const pack::Sha256Digest sha =
-            pack::Sha256::hash(s.payload.empty() ? nullptr : s.payload.data(), bytes);
+        const weights::pack::Sha256Digest sha =
+            weights::pack::Sha256::hash(s.payload.empty() ? nullptr : s.payload.data(), bytes);
         laid.push_back(LaidOut{s.name, s.part, off, static_cast<uint64_t>(bytes), sha});
     }
 
-    pack::Sha256 id_hash;
+    weights::pack::Sha256 id_hash;
     for (const LaidOut& e : laid) {
         id_hash.update(e.name.data(), e.name.size());
         const uint8_t nul = 0;
@@ -135,8 +135,8 @@ inline std::vector<std::filesystem::path> write_pack_v3_fixture(
         id_hash.update(le, sizeof(le));
         id_hash.update(e.sha.data(), e.sha.size());
     }
-    const pack::Sha256Digest pack_id =
-        (extra_parts == 0 && opts.zero_pack_id_single) ? pack::Sha256Digest{} : id_hash.finalize();
+    const weights::pack::Sha256Digest pack_id =
+        (extra_parts == 0 && opts.zero_pack_id_single) ? weights::pack::Sha256Digest{} : id_hash.finalize();
 
     detail::encode_file_header(part_bufs[0].data(), opts.magic, opts.version,
                                static_cast<uint32_t>(laid.size()),

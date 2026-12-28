@@ -3,7 +3,7 @@
 #include "core/perf.h"
 #include "models/common/logprob_capture.h"
 #include "models/common/sampler.h"
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 
 #include <cmath>
 #include <filesystem>
@@ -218,13 +218,13 @@ void test_r6b_sampler_zero_init_concurrent_bias_and_pinned_logprobs(GpuContext& 
             std::ofstream f(model_gguf, std::ios::binary);
             f << "GGUF";
         }
-        SEPPIA_TEST_CHECK(checkpoint::discover_sidecar_ggufs(model_gguf, &checkpoint::is_mmproj_gguf).empty());
+        SEPPIA_TEST_CHECK(weights::checkpoint::discover_sidecar_ggufs(model_gguf, &weights::checkpoint::is_mmproj_gguf).empty());
         const fs::path mmproj_gguf = tmp.child("mmproj-model-f16.gguf");
         {
             std::ofstream f(mmproj_gguf, std::ios::binary);
             f << "GGUF";
         }
-        const auto found = checkpoint::discover_sidecar_ggufs(model_gguf, &checkpoint::is_mmproj_gguf);
+        const auto found = weights::checkpoint::discover_sidecar_ggufs(model_gguf, &weights::checkpoint::is_mmproj_gguf);
         SEPPIA_TEST_EQ(found.size(), 1u);
         SEPPIA_TEST_EQ(found.front(), mmproj_gguf);
     }

@@ -28,9 +28,9 @@ using namespace seppia::models;
 using namespace seppia::test::l0;
 namespace kdense = seppia::kernels::dense;
 namespace kmoe = seppia::kernels::moe;
-using Fmt = weights::ExpertFormat;
+using Fmt = weights::QuantFormat;
 
-static_assert(weights::k_expert_names.size() == 29);
+static_assert(weights::k_expert_format_count == 29);
 
 constexpr std::array<Fmt, 29> k_all_formats = {
     Fmt::nvfp4, Fmt::mxfp8, Fmt::bf16, Fmt::fp8, Fmt::fp8_block, Fmt::int8,
@@ -91,6 +91,17 @@ bool is_q8_format(Fmt fmt) noexcept {
         case Fmt::mxfp4:
         case Fmt::exl3:
         case Fmt::mxfp8_block32:
+        case Fmt::f32:
+        case Fmt::f16:
+        case Fmt::fp8_e5m2:
+        case Fmt::mxfp6_e3m2:
+        case Fmt::mxfp6_e2m3:
+        case Fmt::int4:
+        case Fmt::aqlm:
+        case Fmt::tq1_0:
+        case Fmt::tq2_0:
+        case Fmt::q8_1:
+        case Fmt::q8_k:
             return false;
     }
     return false;
@@ -413,6 +424,18 @@ MatrixRaw build_matrix_raw(Fmt fmt, int rows, int cols, uint8_t exl3_bits, LockG
             for (uint16_t& s : m.svh) s = f32_to_f16(uniform_f32(gen, -0.12f, 0.12f));
             break;
         }
+        case Fmt::f32:
+        case Fmt::f16:
+        case Fmt::fp8_e5m2:
+        case Fmt::mxfp6_e3m2:
+        case Fmt::mxfp6_e2m3:
+        case Fmt::int4:
+        case Fmt::aqlm:
+        case Fmt::tq1_0:
+        case Fmt::tq2_0:
+        case Fmt::q8_1:
+        case Fmt::q8_k:
+            throw std::invalid_argument("unsupported expert spill parity format");
     }
     return m;
 }
@@ -452,7 +475,7 @@ struct DualExpertSet {
         shape.experts = experts;
         shape.top_k = top_k;
         shape.softcap_act = softcap;
-        shape.act = kernels::MoeAct::swiglu;
+        shape.act = Activation::swiglu;
 
         auto append_bytes = [](std::vector<std::byte>& dst, const void* src, std::size_t n) {
             const auto* b = static_cast<const std::byte*>(src);

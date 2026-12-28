@@ -2,9 +2,9 @@
 
 #include "core/checked.h"
 #include "models/common/adapter_stage.h"
-#include "models/common/exl3_host.h"
+#include "weights/exl3.h"
 #include "models/common/footprint.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #include "models/qwen4/arch.h"
 
 #include <initializer_list>
@@ -14,9 +14,9 @@
 
 namespace seppia::models::qwen4 {
 
-bool has_hf_linear(const checkpoint::Bundle& bundle, std::string_view weight_name) {
-    return model::has_dense_weight(bundle, weight_name) ||
-           model::has_exl3_module(bundle, lora::strip_weight_suffix(weight_name));
+bool has_hf_linear(const weights::checkpoint::Bundle& bundle, std::string_view weight_name) {
+    return weights::has_dense_weight(bundle, weight_name) ||
+           weights::has_exl3_module(bundle, lora::strip_weight_suffix(weight_name));
 }
 
 namespace {
@@ -36,29 +36,7 @@ struct AdapterDims {
     int hc_lowrank = 0;
 };
 
-std::optional<lora::Alias> resolve_qwen4_alias(const void* ctx, std::string_view raw_key) {
-    const auto& table = *static_cast<const lora::AliasTable*>(ctx);
-    const std::string_view key = lora::strip_prefixes(lora::strip_weight_suffix(raw_key));
-    int il = 0;
-    std::string_view part;
-    if (lora::parse_layer_key(key, table.num_layers, il, part)) {
-        const std::string gp = "blk." + std::to_string(il) + ".";
-        if (part == "ffn_gate_exps" || part == "mlp.experts.gate_proj" ||
-            part == "mlp.experts.w1") {
-            return lora::Alias{gp + "ffn_gate_exps.weight", 0, false};
-        }
-        if (part == "ffn_up_exps" || part == "mlp.experts.up_proj" || part == "mlp.experts.w3") {
-            return lora::Alias{gp + "ffn_up_exps.weight", 0, false};
-        }
-        if (part == "ffn_down_exps" || part == "mlp.experts.down_proj" ||
-            part == "mlp.experts.w2") {
-            return lora::Alias{gp + "ffn_down_exps.weight", 0, false};
-        }
-    }
-    return table.resolve(raw_key);
-}
-
-lora::AliasTable build_alias_table(const checkpoint::Bundle& bundle, bool is_gguf,
+lora::AliasTable build_alias_table(const weights::checkpoint::Bundle& bundle, bool is_gguf,
                                    const std::string& hf_prefix, const std::string& embed_name,
                                    const std::string& head_name, const AdapterDims& d) {
     lora::AliasTable t{};
@@ -66,9 +44,11 @@ lora::AliasTable build_alias_table(const checkpoint::Bundle& bundle, bool is_ggu
     t.is_gguf = is_gguf;
     t.hf_prefix = hf_prefix;
     t.num_layers = d.num_layers;
-    t.layer_kind_bit = [iv = d.full_iv](int il) noexcept -> std::uint32_t {
-        return is_full_attn(il, iv) ? k_layer_full : k_layer_gdn;
-    };
+    t.layer_kinds.resize(static_cast<std::size_t>(std::max(0, d.num_layers)));
+    for (int il = 0; il < d.num_layers; ++il) {
+        t.layer_kinds[static_cast<std::size_t>(il)] =
+            is_full_attn(il, d.full_iv) ? k_layer_full : k_layer_gdn;
+    }
 
     const std::string hc_up =
         is_gguf ? std::string("output_hc_up.weight")
@@ -152,10 +132,25 @@ lora::AliasTable build_alias_table(const checkpoint::Bundle& bundle, bool is_ggu
     };
     add_hc("hc_attn", "attn_hyper_connection");
     add_hc("hc_ffn", "mlp_hyper_connection");
+    auto add_expert = [&](std::initializer_list<std::string_view> aliases, std::string_view leaf) {
+        for (std::string_view a : aliases) {
+            t.layer_rules.push_back(lora::LayerAliasRule{
+                .alias = std::string(a),
+                .gguf_name = std::string(leaf),
+                .hf_name = std::string(leaf),
+                .force_gguf_prefix = true,
+            });
+        }
+    };
+    add_expert({"ffn_gate_exps", "mlp.experts.gate_proj", "mlp.experts.w1"},
+               "ffn_gate_exps.weight");
+    add_expert({"ffn_up_exps", "mlp.experts.up_proj", "mlp.experts.w3"}, "ffn_up_exps.weight");
+    add_expert({"ffn_down_exps", "mlp.experts.down_proj", "mlp.experts.w2"},
+               "ffn_down_exps.weight");
     return t;
 }
 
-std::vector<lora::Linear> collect_dense_linears(const checkpoint::Bundle& bundle, bool is_gguf,
+std::vector<lora::Linear> collect_dense_linears(const weights::checkpoint::Bundle& bundle, bool is_gguf,
                                                 const std::string& hf_prefix,
                                                 const std::string& embed_name,
                                                 const std::string& head_name, const AdapterDims& d,
@@ -293,16 +288,16 @@ std::vector<lora::Linear> collect_dense_linears(const checkpoint::Bundle& bundle
 
 }  // namespace
 
-lora::Stack open_adapters(const checkpoint::Bundle& bundle, const ModelConfig& model,
+lora::Stack open_adapters(const weights::checkpoint::Bundle& bundle, const ModelConfig& model,
                           lora::AdapterFiles files, bool embed_host) {
     const bool gguf = bundle.container() == weights::Container::gguf;
-    std::string prefix = gguf ? std::string{} : models::detect_hf_prefix(bundle);
+    std::string prefix = gguf ? std::string{} : weights::detect_hf_prefix(bundle);
     if (!gguf && prefix.empty() && !has_hf_linear(bundle, "embed_tokens.weight") &&
         !bundle.contains("layers.0.input_layernorm.weight")) {
         prefix = "model.";
     }
     const auto embed = gguf ? std::string("token_embd.weight") : prefix + "embed_tokens.weight";
-    const auto head = model::output_weight_name(
+    const auto head = weights::output_weight_name(
         gguf, prefix, embed, [&](std::string_view name) { return has_hf_linear(bundle, name); });
     const auto gdn_k = model.gdn_k_heads > 0 ? model.gdn_k_heads : k_gdn_k_heads;
     const auto gdn_v = model.gdn_v_heads > 0 ? model.gdn_v_heads : k_gdn_v_heads;
@@ -321,17 +316,14 @@ lora::Stack open_adapters(const checkpoint::Bundle& bundle, const ModelConfig& m
         .idx_q_rows = checked::narrow<int>(checked::mul(idx_q, idx_hd)),
         .hc_lowrank = model.hc_lowrank > 0 ? model.hc_lowrank : k_hc_lowrank,
     };
-    const lora::AliasTable aliases =
+    lora::AliasTable aliases =
         build_alias_table(bundle, gguf, prefix, embed, head, dims);
+    if (const auto* file = bundle.gguf()) {
+        aliases.expected_arch = file->kv_string("general.architecture").value_or("");
+    }
     const auto linears =
         collect_dense_linears(bundle, gguf, prefix, embed, head, dims, model, embed_host);
-    lora::KeyOps policy{};
-    policy.ctx = &aliases;
-    policy.alias = &resolve_qwen4_alias;
-    if (const auto* file = bundle.gguf()) {
-        policy.expected_arch = file->kv_string("general.architecture").value_or("");
-    }
-    return lora::open_folded(files, linears, std::move(policy));
+    return lora::open_folded(files, linears, &aliases);
 }
 
 }  // namespace seppia::models::qwen4

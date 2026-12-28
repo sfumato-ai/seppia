@@ -1,8 +1,8 @@
 #include "models/muse_glimmer/probe.h"
 #include "models/muse_glimmer/vision_layout.h"
 
-#include "core/checkpoint.h"
-#include "core/gguf.h"
+#include "weights/io/checkpoint.h"
+#include "weights/io/gguf.h"
 #include "core/math.h"
 #include "core/json.h"
 #include "kernels/attn/gqa_qsa.h"
@@ -10,7 +10,7 @@
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #include "models/muse_glimmer/names.h"
 #include "models/muse_glimmer/prompt.h"
 
@@ -56,9 +56,9 @@ int infer_periodic_full_interval(std::span<const uint8_t> is_sliding) noexcept {
     return interval;
 }
 
-std::vector<uint8_t> parse_gguf_sliding_pattern(const gguf::File& file, std::string_view prefix,
+std::vector<uint8_t> parse_gguf_sliding_pattern(const weights::gguf::File& file, std::string_view prefix,
                                                 int num_layers) {
-    const gguf::Array* arr =
+    const weights::gguf::Array* arr =
         file.kv_array(std::string(prefix) + "attention.sliding_window_pattern");
     if (arr == nullptr) return {};
     if (arr->size() != static_cast<std::size_t>(num_layers)) {
@@ -102,7 +102,7 @@ void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
     cfg = parse_arch_json(view).to_model_config();
 }
 
-void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
+void parse_gguf(const weights::gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
     cfg = parse_arch_gguf(file, pfx).to_model_config();
 }
 
@@ -146,11 +146,11 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
     eff.config = arch.to_model_config();
     auto select = [](DenseTensor& tensor, const FootprintProbeInput& input,
-                     const checkpoint::Bundle& bundle) {
-        if (f32_vector(tensor.src.name)) return model::vector_planes<float>(tensor.src.numel());
+                     const weights::checkpoint::Bundle& bundle) {
+        if (f32_vector(tensor.src.name)) return weights::vector_planes<float>(tensor.src.numel());
         if (!tensor.floating() && tensor.src.source_container == weights::Container::safetensors) {
             FootprintProbeInput native_in = input;
-            native_in.profile.precision.dense = weights::DenseFormat::bf16;
+            native_in.profile.precision.dense = weights::QuantFormat::bf16;
             if (const auto* target = tensor.folded_linear()) {
                 return folded_layout(tensor, *target, native_in, bundle,
                                      ProjectionConfig{.native_fp8 = true});
@@ -166,7 +166,7 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
         }
         return tensor.encoded(input.facts.cc_major >= 8, true);
     };
-    const auto adapters = [&](const checkpoint::Bundle& bundle) {
+    const auto adapters = [&](const weights::checkpoint::Bundle& bundle) {
         return open_adapters(arch, WeightNames(bundle, arch), eff.loras);
     };
     gpu::ModelFootprint fp = probe_standard_footprint(
@@ -302,7 +302,7 @@ ArchParams parse_arch_json(const JsonProbeView& view) {
     return arch;
 }
 
-ArchParams parse_arch_gguf(const gguf::File& file, std::string_view prefix) {
+ArchParams parse_arch_gguf(const weights::gguf::File& file, std::string_view prefix) {
     ArchParams arch{};
     arch.hidden = gguf_int(file, prefix, "embedding_length", arch.hidden);
     arch.num_layers = gguf_int(file, prefix, "block_count", arch.num_layers);
@@ -354,14 +354,14 @@ ArchParams parse_arch_gguf(const gguf::File& file, std::string_view prefix) {
 }
 
 ArchParams load_arch_params(const std::filesystem::path& model_path) {
-    const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
-    if (auto pg = checkpoint::open_gguf_meta(resolved)) {
+    const std::filesystem::path resolved = weights::checkpoint::resolve_model_path(model_path);
+    if (auto pg = weights::checkpoint::open_gguf_meta(resolved)) {
         const std::string arch_name(
             pg->gguf->kv_string("general.architecture").value_or("muse-glimmer"));
         const std::string pfx = arch_name.empty() ? std::string() : arch_name + ".";
         return parse_arch_gguf(*pg->gguf, pfx);
     }
-    if (const auto cfg_text = checkpoint::read_optional_meta_text(resolved, "config.json")) {
+    if (const auto cfg_text = weights::checkpoint::read_optional_meta_text(resolved, "config.json")) {
         const nlohmann::json root = parse::json_checked<nlohmann::json>(*cfg_text);
         const nlohmann::json& text =
             (root.contains("text_config") && root["text_config"].is_object()) ? root["text_config"]
@@ -402,7 +402,7 @@ void apply_vision_json(const nlohmann::json& vcfg, VisionConfig& cfg) {
     cfg.norm_eps = json_float(vcfg, "layer_norm_eps", json_float(vcfg, "norm_eps", cfg.norm_eps));
 }
 
-void apply_vision_gguf(const gguf::File& file, VisionConfig& cfg) {
+void apply_vision_gguf(const weights::gguf::File& file, VisionConfig& cfg) {
     constexpr std::string_view k_pfx = "clip.vision.";
     cfg.num_layers = gguf_int(file, k_pfx, "block_count", cfg.num_layers);
     cfg.hidden = gguf_int(file, k_pfx, "embedding_length", cfg.hidden);
@@ -427,9 +427,9 @@ void apply_vision_gguf(const gguf::File& file, VisionConfig& cfg) {
 
 bool try_apply_vision_config_json(const std::filesystem::path& path, VisionConfig& cfg) {
     if (path.empty()) return false;
-    const std::filesystem::path resolved = checkpoint::try_resolve_model_path(path);
+    const std::filesystem::path resolved = weights::checkpoint::try_resolve_model_path(path);
     const std::filesystem::path probe_path = resolved.empty() ? path : resolved;
-    const auto cfg_text = checkpoint::read_optional_meta_text(probe_path, "config.json");
+    const auto cfg_text = weights::checkpoint::read_optional_meta_text(probe_path, "config.json");
     if (!cfg_text.has_value()) return false;
     const nlohmann::json root = parse::json_checked<nlohmann::json>(*cfg_text);
     if (const auto it = root.find("vision_config"); it != root.end() && it->is_object()) {
@@ -445,13 +445,13 @@ draft::Kind drafter_for_path(const std::filesystem::path& path) {
 
 }  // namespace
 
-VisionConfig parse_vision_config(const checkpoint::Bundle& bundle,
+VisionConfig parse_vision_config(const weights::checkpoint::Bundle& bundle,
                                  const std::filesystem::path& model_path) {
     VisionConfig cfg{};
     if (!try_apply_vision_config_json(bundle.path(), cfg)) {
         (void)try_apply_vision_config_json(model_path, cfg);
     }
-    if (const gguf::File* gf = bundle.gguf(); gf != nullptr) {
+    if (const weights::gguf::File* gf = bundle.gguf(); gf != nullptr) {
         apply_vision_gguf(*gf, cfg);
     }
     return cfg;
@@ -464,23 +464,23 @@ VisionConfig parse_vision_config(const std::filesystem::path& vision_path,
         (void)try_apply_vision_config_json(model_path, cfg);
     }
     if (!vision_path.empty()) {
-        const std::filesystem::path resolved = checkpoint::try_resolve_model_path(vision_path);
+        const std::filesystem::path resolved = weights::checkpoint::try_resolve_model_path(vision_path);
         const std::filesystem::path probe_path = resolved.empty() ? vision_path : resolved;
-        if (auto pg = checkpoint::open_gguf_meta(probe_path)) {
+        if (auto pg = weights::checkpoint::open_gguf_meta(probe_path)) {
             apply_vision_gguf(*pg->gguf, cfg);
         }
     }
     return cfg;
 }
 
-static vision_host::Layout probe_vision(const checkpoint::Bundle& bundle,
+static vision_host::Layout probe_vision(const weights::checkpoint::Bundle& bundle,
                                         const FootprintProbeInput& in) {
     if (!vision_host::find_first(bundle, {"model.vision_tower.patch_embedder.position_embedding_table.weight",
                                           "vision_tower.patch_embedder.position_embedding_table.weight",
                                           "v.position_embd.weight"})) return {};
     const VisionConfig cfg = parse_vision_config(bundle, in.model_path);
     for (const char* stem : {"model.vision_projection", "vision_projection", "mm.2"}) {
-        const auto packed = model::detect_nvfp4_dense(bundle, stem);
+        const auto packed = weights::detect_nvfp4_dense(bundle, stem);
         const auto name = packed ? packed->weight : std::string(stem) + ".weight";
         const int cols = packed ? cfg.adapter_dim / 2 : cfg.adapter_dim;
         if (vision_host::has_projection(bundle, {name}, in.config.hidden, cols)) {

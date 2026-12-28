@@ -1,7 +1,7 @@
-#include "kernels/common/s8tc_moe_layout.h"
+#include "weights/tile_layout.h"
 #include "kernels/dense/dense.h"
 #include "models/common/footprint.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #include "seppia/weights_policy.h"
 #include "test_support.h"
 #include "weights/repack_moe.h"
@@ -27,17 +27,18 @@ void test_slice_rows_exhaustive() {
     const int32_t dummy_map[4]{0, 1, 2, 3};
 
     std::size_t covered_formats = 0;
-    for (const auto& [name, fmt] : k_dense_names) {
+    for (const auto& [name, fmt] : k_quant_format_names) {
+        if (!has_cap(fmt, QuantCap::dense)) continue;
         (void)name;
         ++covered_formats;
-        const FormatSpec spec = dense_spec(fmt);
+        const FormatSpec spec = format_spec(fmt);
 
         Dense w{};
         w.data = data_buf.data();
         w.swizzled_scales = swz_buf.data();
         w.format = fmt;
 
-        if (fmt == DenseFormat::exl3) {
+        if (fmt == QuantFormat::exl3) {
             w.scales = scale_buf.data();
             w.zeros = zero_buf.data();
             w.rows = 256;
@@ -48,7 +49,7 @@ void test_slice_rows_exhaustive() {
             continue;
         }
 
-        if (fmt == DenseFormat::bf16) {
+        if (fmt == QuantFormat::bf16) {
             w.rows = 16;
             w.cols = 64;
             const auto sl = slice_rows(w, 3, 5);
@@ -64,7 +65,7 @@ void test_slice_rows_exhaustive() {
             continue;
         }
 
-        if (fmt == DenseFormat::fp8 || fmt == DenseFormat::int8) {
+        if (fmt == QuantFormat::fp8 || fmt == QuantFormat::int8) {
             w.rows = 16;
             w.cols = 64;
             SEPPIA_TEST_CHECK(!slice_rows(w, 2, 4).has_value());
@@ -80,7 +81,7 @@ void test_slice_rows_exhaustive() {
             continue;
         }
 
-        if (fmt == DenseFormat::int4) {
+        if (fmt == QuantFormat::int4) {
             w.rows = 16;
             w.cols = 384;
             w.scales = scale_buf.data();
@@ -124,7 +125,7 @@ void test_slice_rows_exhaustive() {
             continue;
         }
 
-        if (fmt == DenseFormat::q8_0) {
+        if (fmt == QuantFormat::q8_0) {
             w.rows = 16;
             w.cols = 96;
             const auto packed = slice_rows(w, 3, 5);
@@ -146,7 +147,7 @@ void test_slice_rows_exhaustive() {
             continue;
         }
 
-        if (fmt == DenseFormat::nvfp4) {
+        if (fmt == QuantFormat::nvfp4) {
             w.rows = 16;
             w.cols = 64;
             w.global_scale = 0.375f;
@@ -163,7 +164,7 @@ void test_slice_rows_exhaustive() {
             continue;
         }
 
-        if (fmt == DenseFormat::mxfp8) {
+        if (fmt == QuantFormat::mxfp8) {
             w.rows = 512;
             w.cols = 256;
             SEPPIA_TEST_CHECK(!slice_rows(w, 0, 128).has_value());
@@ -188,7 +189,7 @@ void test_slice_rows_exhaustive() {
             continue;
         }
 
-        if (fmt == DenseFormat::mxfp8_block32) {
+        if (fmt == QuantFormat::mxfp8_block32) {
             w.rows = 96;
             w.cols = 48;
             w.scales = scale_buf.data();
@@ -203,7 +204,7 @@ void test_slice_rows_exhaustive() {
             continue;
         }
 
-        if (fmt == DenseFormat::fp8_block) {
+        if (fmt == QuantFormat::fp8_block) {
             w.rows = 256;
             w.cols = 144;
             w.scales = scale_buf.data();
@@ -236,11 +237,12 @@ void test_slice_rows_exhaustive() {
         bad_scales.scales = scale_buf.data();
         SEPPIA_TEST_CHECK(!slice_rows(bad_scales, 0, 2).has_value());
     }
-    SEPPIA_TEST_EQ(covered_formats, k_dense_names.size());
+    SEPPIA_TEST_EQ(covered_formats, k_dense_format_count);
 
-    for (const auto& [name, fmt] : k_dense_names) {
+    for (const auto& [name, fmt] : k_quant_format_names) {
+        if (!has_cap(fmt, QuantCap::dense)) continue;
         (void)name;
-        const FormatSpec spec = dense_spec(fmt);
+        const FormatSpec spec = format_spec(fmt);
         Dense w{};
         w.data = data_buf.data();
         w.swizzled_scales = swz_buf.data();
@@ -248,14 +250,14 @@ void test_slice_rows_exhaustive() {
         w.cols = 256;
         w.format = fmt;
         w.layout = DenseLayout::s8tc_16x32;
-        if (spec.s8tc_tile_bytes == 0) {
+        if (spec.dense_s8tc_tile_bytes == 0) {
             SEPPIA_TEST_CHECK(!slice_rows(w, 0, 16).has_value());
         } else {
             const auto sl = slice_rows(w, 16, 32);
             SEPPIA_TEST_CHECK(sl.has_value());
             SEPPIA_TEST_EQ(sl->rows, 32);
             SEPPIA_TEST_EQ(static_cast<const uint8_t*>(sl->data) - data_buf.data(),
-                           static_cast<std::ptrdiff_t>(std::size_t{8} * spec.s8tc_tile_bytes));
+                           static_cast<std::ptrdiff_t>(std::size_t{8} * spec.dense_s8tc_tile_bytes));
             SEPPIA_TEST_CHECK(sl->swizzled_scales == nullptr);
             SEPPIA_TEST_CHECK(!slice_rows(w, 8, 16).has_value());
             SEPPIA_TEST_CHECK(!slice_rows(w, 16, 8).has_value());
@@ -266,7 +268,7 @@ void test_slice_rows_exhaustive() {
         Dense null_w{};
         null_w.rows = 64;
         null_w.cols = 256;
-        null_w.format = DenseFormat::int4;
+        null_w.format = QuantFormat::int4;
         null_w.group_elems = 32;
         SEPPIA_TEST_CHECK(!slice_rows(null_w, 16, 32).has_value());
         const auto sl = slice_rows(null_w, 16, 32, true);
@@ -282,7 +284,7 @@ void test_slice_rows_exhaustive() {
         base.data = data_buf.data();
         base.rows = 32;
         base.cols = 256;
-        base.format = DenseFormat::bf16;
+        base.format = QuantFormat::bf16;
         SEPPIA_TEST_CHECK(!slice_rows(base, -1, 4).has_value());
         SEPPIA_TEST_CHECK(!slice_rows(base, 0, 0).has_value());
         SEPPIA_TEST_CHECK(!slice_rows(base, 0, -4).has_value());
@@ -307,7 +309,7 @@ void test_slice_rows_exhaustive() {
         SEPPIA_TEST_CHECK(!slice_rows(bad_group, 0, 4).has_value());
 
         Dense bad_fmt = base;
-        bad_fmt.format = static_cast<DenseFormat>(255);
+        bad_fmt.format = static_cast<QuantFormat>(255);
         SEPPIA_TEST_CHECK(!slice_rows(bad_fmt, 0, 4).has_value());
 
         Dense bad_layout = base;
@@ -325,15 +327,15 @@ int main() {
 
     {
         const LayerOverrides empty = parse_overrides("   ");
-        const Policy p = resolve(DenseFormat::int8, false, empty);
+        const Policy p = resolve(QuantFormat::int8, false, empty);
         for (int i = 0; i < ModelConfig::inkling2_mini().num_layers; ++i) {
-            SEPPIA_TEST_CHECK(p.wproj[i] == DenseFormat::int8);
-            SEPPIA_TEST_CHECK(p.wo[i] == DenseFormat::int8);
-            SEPPIA_TEST_CHECK(p.w13_expert[i] == ExpertFormat::nvfp4);
-            SEPPIA_TEST_CHECK(p.w2_expert[i] == ExpertFormat::nvfp4);
+            SEPPIA_TEST_CHECK(p.wproj[i] == QuantFormat::int8);
+            SEPPIA_TEST_CHECK(p.wo[i] == QuantFormat::int8);
+            SEPPIA_TEST_CHECK(p.w13_expert[i] == QuantFormat::nvfp4);
+            SEPPIA_TEST_CHECK(p.w2_expert[i] == QuantFormat::nvfp4);
         }
-        SEPPIA_TEST_CHECK(p.head == DenseFormat::int8);
-        SEPPIA_TEST_CHECK(p.embed == DenseFormat::bf16);
+        SEPPIA_TEST_CHECK(p.head == QuantFormat::int8);
+        SEPPIA_TEST_CHECK(p.embed == QuantFormat::bf16);
         SEPPIA_TEST_CHECK(!p.is_embed_host);
         SEPPIA_TEST_CHECK(summarize(p) == "int8");
     }
@@ -341,21 +343,21 @@ int main() {
     {
         const LayerOverrides ov =
             parse_overrides("L0-5:bf16,L6-17:int8,head:bf16,embed:int8,wproj0-5:fp8,wo0-5:int4");
-        const Policy p = resolve(DenseFormat::q4_k, true, ov);
+        const Policy p = resolve(QuantFormat::q4_k, true, ov);
         for (int i = 0; i <= 5; ++i) {
-            SEPPIA_TEST_CHECK(p.wproj[i] == DenseFormat::fp8);
-            SEPPIA_TEST_CHECK(p.wo[i] == DenseFormat::int4);
+            SEPPIA_TEST_CHECK(p.wproj[i] == QuantFormat::fp8);
+            SEPPIA_TEST_CHECK(p.wo[i] == QuantFormat::int4);
         }
         for (int i = 6; i <= 17; ++i) {
-            SEPPIA_TEST_CHECK(p.wproj[i] == DenseFormat::int8);
-            SEPPIA_TEST_CHECK(p.wo[i] == DenseFormat::int8);
+            SEPPIA_TEST_CHECK(p.wproj[i] == QuantFormat::int8);
+            SEPPIA_TEST_CHECK(p.wo[i] == QuantFormat::int8);
         }
         for (int i = 18; i < ModelConfig::inkling2_mini().num_layers; ++i) {
-            SEPPIA_TEST_CHECK(p.wproj[i] == DenseFormat::q4_k);
-            SEPPIA_TEST_CHECK(p.wo[i] == DenseFormat::q4_k);
+            SEPPIA_TEST_CHECK(p.wproj[i] == QuantFormat::q4_k);
+            SEPPIA_TEST_CHECK(p.wo[i] == QuantFormat::q4_k);
         }
-        SEPPIA_TEST_CHECK(p.head == DenseFormat::bf16);
-        SEPPIA_TEST_CHECK(p.embed == DenseFormat::int8);
+        SEPPIA_TEST_CHECK(p.head == QuantFormat::bf16);
+        SEPPIA_TEST_CHECK(p.embed == QuantFormat::int8);
         SEPPIA_TEST_CHECK(p.is_embed_host);
 
         const std::string s = summarize(p);
@@ -367,26 +369,26 @@ int main() {
 
     {
         const LayerOverrides ov = parse_overrides("all:int4,L3:fp8");
-        const Policy p = resolve(DenseFormat::bf16, false, ov);
-        SEPPIA_TEST_CHECK(p.wproj[3] == DenseFormat::fp8);
-        SEPPIA_TEST_CHECK(p.wo[3] == DenseFormat::fp8);
-        SEPPIA_TEST_CHECK(p.wproj[0] == DenseFormat::int4);
-        SEPPIA_TEST_CHECK(p.head == DenseFormat::int4);
-        SEPPIA_TEST_CHECK(p.embed == DenseFormat::bf16);
+        const Policy p = resolve(QuantFormat::bf16, false, ov);
+        SEPPIA_TEST_CHECK(p.wproj[3] == QuantFormat::fp8);
+        SEPPIA_TEST_CHECK(p.wo[3] == QuantFormat::fp8);
+        SEPPIA_TEST_CHECK(p.wproj[0] == QuantFormat::int4);
+        SEPPIA_TEST_CHECK(p.head == QuantFormat::int4);
+        SEPPIA_TEST_CHECK(p.embed == QuantFormat::bf16);
     }
 
     {
         LayerOverrides ov = parse_overrides("L0-5:bf16,L6-17:int8");
-        const Policy host_off = resolve(DenseFormat::fp8, false, ov);
-        const Policy host_on = resolve(DenseFormat::fp8, true, ov);
+        const Policy host_off = resolve(QuantFormat::fp8, false, ov);
+        const Policy host_on = resolve(QuantFormat::fp8, true, ov);
         SEPPIA_TEST_CHECK(hash(host_off) == hash(host_on));
 
         Policy diff_wo = host_off;
-        diff_wo.wo[0] = DenseFormat::int4;
+        diff_wo.wo[0] = QuantFormat::int4;
         SEPPIA_TEST_CHECK(hash(host_off) != hash(diff_wo));
 
         Policy diff_expert = host_off;
-        diff_expert.w2_expert[12] = ExpertFormat::q6_k;
+        diff_expert.w2_expert[12] = QuantFormat::q6_k;
         SEPPIA_TEST_CHECK(hash(host_off) != hash(diff_expert));
 
         Policy diff_dir = host_off;
@@ -411,11 +413,11 @@ int main() {
         ModelConfig llama32{};
         llama32.num_layers = 32;
         const LayerOverrides ov = parse_overrides("L0-3:bf16,L28-31:fp8", llama32);
-        const Policy p = resolve(DenseFormat::int8, false, ov, llama32);
+        const Policy p = resolve(QuantFormat::int8, false, ov, llama32);
         SEPPIA_TEST_EQ(p.num_layers(), 32);
-        SEPPIA_TEST_CHECK(p.wproj[0] == DenseFormat::bf16);
-        SEPPIA_TEST_CHECK(p.wproj[15] == DenseFormat::int8);
-        SEPPIA_TEST_CHECK(p.wproj[31] == DenseFormat::fp8);
+        SEPPIA_TEST_CHECK(p.wproj[0] == QuantFormat::bf16);
+        SEPPIA_TEST_CHECK(p.wproj[15] == QuantFormat::int8);
+        SEPPIA_TEST_CHECK(p.wproj[31] == QuantFormat::fp8);
         SEPPIA_TEST_THROWS((void)parse_overrides("L32:bf16", llama32);, std::invalid_argument);
     }
 
@@ -432,8 +434,8 @@ int main() {
         static_assert(storage_bytes(Storage::q8_0, ModelConfig::inkling2_mini().inter_size, 1).has_value());
 
         SEPPIA_TEST_EQ(storage_bytes(Storage::i16, 128, 4).value(), std::size_t{1024});
-        SEPPIA_TEST_CHECK(parse_dense("exl3") == DenseFormat::exl3);
-        SEPPIA_TEST_CHECK(parse_expert("exl3") == ExpertFormat::exl3);
+        SEPPIA_TEST_CHECK(parse_dense("exl3") == QuantFormat::exl3);
+        SEPPIA_TEST_CHECK(parse_expert("exl3") == QuantFormat::exl3);
         SEPPIA_TEST_CHECK(parse_exl3_dense("native") == Exl3DenseMode::native);
         SEPPIA_TEST_CHECK(parse_exl3_dense("q8_0") == Exl3DenseMode::q8_0);
         SEPPIA_TEST_CHECK(!parse_exl3_dense("q8q6").has_value());
@@ -447,24 +449,21 @@ int main() {
         static_assert(is_e8m0_scale_storage(Storage::u8));
         static_assert(!is_e8m0_scale_storage(Storage::fp8_e4m3));
 
-        static_assert(dense_spec(DenseFormat::q5_0).needs_q8_sum == false);
-        static_assert(dense_spec(DenseFormat::q2_k).needs_q8_sum == false);
-        static_assert(dense_spec(DenseFormat::q4_k).needs_q8_sum == true);
-        static_assert(dense_spec(DenseFormat::mxfp8).qk == 32);
-        static_assert(dense_spec(DenseFormat::mxfp8).needs_scales == true);
-        static_assert(dense_spec(DenseFormat::mxfp8_block32).group_rows == 32);
-        static_assert(dense_spec(DenseFormat::mxfp8_block32).allows_tail_cols == true);
-        static_assert(dense_spec(DenseFormat::nvfp4).qk == 16);
-        static_assert(dense_spec(DenseFormat::fp8_block).group_rows == 128);
-        static_assert(dense_spec(DenseFormat::fp8_block).allows_tail_cols == true);
-        static_assert(expert_spec(ExpertFormat::fp8_block).group_rows == 128);
+        static_assert(format_spec(QuantFormat::q5_0).needs_q8_sum == false);
+        static_assert(format_spec(QuantFormat::q2_k).needs_q8_sum == false);
+        static_assert(format_spec(QuantFormat::q4_k).needs_q8_sum == true);
+        static_assert(format_spec(QuantFormat::mxfp8).qk == 32);
+        static_assert(format_spec(QuantFormat::mxfp8).needs_scales == true);
+        static_assert(format_spec(QuantFormat::mxfp8_block32).group_rows == 32);
+        static_assert(has_cap(QuantFormat::mxfp8_block32, QuantCap::dense_tail_cols));
+        static_assert(format_spec(QuantFormat::nvfp4).qk == 16);
+        static_assert(format_spec(QuantFormat::fp8_block).group_rows == 128);
+        static_assert(has_cap(QuantFormat::fp8_block, QuantCap::dense_tail_cols));
+        static_assert(format_spec(QuantFormat::fp8_block).group_rows == 128);
 
-        for (const auto& [name, fmt] : k_dense_names) {
-            SEPPIA_TEST_CHECK(parse_dense(name) == fmt);
-            SEPPIA_TEST_EQ(name_of(fmt), name);
-        }
-        for (const auto& [name, fmt] : k_expert_names) {
-            SEPPIA_TEST_CHECK(parse_expert(name) == fmt);
+        for (const auto& [name, fmt] : k_quant_format_names) {
+            if (has_cap(fmt, QuantCap::dense)) SEPPIA_TEST_CHECK(parse_dense(name) == fmt);
+            if (has_cap(fmt, QuantCap::expert)) SEPPIA_TEST_CHECK(parse_expert(name) == fmt);
             SEPPIA_TEST_EQ(name_of(fmt), name);
         }
 
@@ -475,7 +474,7 @@ int main() {
         ok_mxfp8.scales = dummy_buf;
         ok_mxfp8.rows = 32;
         ok_mxfp8.cols = 64;
-        ok_mxfp8.format = DenseFormat::mxfp8;
+        ok_mxfp8.format = QuantFormat::mxfp8;
         validate_dense(ok_mxfp8, 64);
 
         Dense bad_scale = ok_mxfp8;
@@ -487,7 +486,7 @@ int main() {
         SEPPIA_TEST_THROWS(validate_dense(bad_gs), std::runtime_error);
 
         Dense ok_nvfp4 = ok_mxfp8;
-        ok_nvfp4.format = DenseFormat::nvfp4;
+        ok_nvfp4.format = QuantFormat::nvfp4;
         ok_nvfp4.global_scale = 0.5f;
         validate_dense(ok_nvfp4);
         ok_nvfp4.global_scale = std::numeric_limits<float>::quiet_NaN();
@@ -496,7 +495,7 @@ int main() {
         SEPPIA_TEST_THROWS(validate_dense(ok_nvfp4), std::runtime_error);
 
         Dense ok_blk32 = ok_mxfp8;
-        ok_blk32.format = DenseFormat::mxfp8_block32;
+        ok_blk32.format = QuantFormat::mxfp8_block32;
         ok_blk32.rows = 33;
         ok_blk32.cols = 48;
         validate_dense(ok_blk32);
@@ -514,7 +513,7 @@ int main() {
         lt_mxfp8.swizzled_scales = dummy_buf;
         lt_mxfp8.rows = 2048;
         lt_mxfp8.cols = 2048;
-        lt_mxfp8.format = DenseFormat::mxfp8;
+        lt_mxfp8.format = QuantFormat::mxfp8;
         static_assert(kernels::dense::k_mxfp8_lt_min_m == 33);
         static_assert(kernels::dense::k_mxfp8_lt_mid_min_m == 48);
         static_assert(kernels::dense::k_mxfp8_lt_wide_min_m == 96);
@@ -563,8 +562,8 @@ int main() {
         ok_ex.w13_scale = &dummy_sc;
         ok_ex.w2 = dummy_buf;
         ok_ex.w2_scale = &dummy_sc;
-        ok_ex.w13_format = ExpertFormat::fp8_block;
-        ok_ex.w2_format = ExpertFormat::fp8_block;
+        ok_ex.w13_format = QuantFormat::fp8_block;
+        ok_ex.w2_format = QuantFormat::fp8_block;
         ok_ex.gate_up = GateUpLayout::split;
         validate_expert(ok_ex, 256, 256, 8, 2);
 
@@ -577,37 +576,37 @@ int main() {
     }
 
     {
-        using kernels::MoeS8tcTileIQ4_XS;
-        using kernels::MoeS8tcTileQ4_K;
-        using kernels::supports_moe_s8tc;
-        using kernels::supports_moe_s8tc_gate_up;
+        using weights::MoeS8tcTileIQ4_XS;
+        using weights::MoeS8tcTileQ4_K;
+        using weights::supports_moe_s8tc;
+        using weights::supports_moe_s8tc_gate_up;
 
-        static_assert(supports_moe_s8tc(ExpertFormat::iq4_xs, 512, 2048));
-        static_assert(supports_moe_s8tc(ExpertFormat::q4_k, 2304, 2304));
-        static_assert(supports_moe_s8tc(ExpertFormat::q2_k, 512, 2048));
-        static_assert(supports_moe_s8tc(ExpertFormat::q3_k, 2048, 512));
-        static_assert(supports_moe_s8tc_gate_up(ExpertFormat::q2_k, GateUpLayout::split, 512, 2048));
-        static_assert(supports_moe_s8tc_gate_up(ExpertFormat::q3_k, GateUpLayout::split, 512, 2048));
-        static_assert(supports_moe_s8tc(ExpertFormat::iq4_xs, 16, 4096));
-        static_assert(supports_moe_s8tc(ExpertFormat::iq4_xs, 16, 5120));
-        static_assert(supports_moe_s8tc(ExpertFormat::iq4_xs, 16, 8192));
-        static_assert(supports_moe_s8tc(ExpertFormat::iq4_xs, 16, 8448));
-        static_assert(supports_moe_s8tc_gate_up(ExpertFormat::q2_k, GateUpLayout::nongated, 256, 256));
-        static_assert(!supports_moe_s8tc(ExpertFormat::q4_k, 2304, 1152));
-        static_assert(!supports_moe_s8tc(ExpertFormat::iq4_xs, 24, 256));
-        static_assert(!supports_moe_s8tc(ExpertFormat::q5_k, 512, 2048));
-        static_assert(!supports_moe_s8tc(ExpertFormat::q6_k, 512, 2048));
-        static_assert(!supports_moe_s8tc(ExpertFormat::iq4_xs, 0, 256));
-        static_assert(!supports_moe_s8tc(ExpertFormat::q4_k, 16, 0));
+        static_assert(supports_moe_s8tc(QuantFormat::iq4_xs, 512, 2048));
+        static_assert(supports_moe_s8tc(QuantFormat::q4_k, 2304, 2304));
+        static_assert(supports_moe_s8tc(QuantFormat::q2_k, 512, 2048));
+        static_assert(supports_moe_s8tc(QuantFormat::q3_k, 2048, 512));
+        static_assert(supports_moe_s8tc_gate_up(QuantFormat::q2_k, GateUpLayout::split, 512, 2048));
+        static_assert(supports_moe_s8tc_gate_up(QuantFormat::q3_k, GateUpLayout::split, 512, 2048));
+        static_assert(supports_moe_s8tc(QuantFormat::iq4_xs, 16, 4096));
+        static_assert(supports_moe_s8tc(QuantFormat::iq4_xs, 16, 5120));
+        static_assert(supports_moe_s8tc(QuantFormat::iq4_xs, 16, 8192));
+        static_assert(supports_moe_s8tc(QuantFormat::iq4_xs, 16, 8448));
+        static_assert(supports_moe_s8tc_gate_up(QuantFormat::q2_k, GateUpLayout::nongated, 256, 256));
+        static_assert(!supports_moe_s8tc(QuantFormat::q4_k, 2304, 1152));
+        static_assert(!supports_moe_s8tc(QuantFormat::iq4_xs, 24, 256));
+        static_assert(!supports_moe_s8tc(QuantFormat::q5_k, 512, 2048));
+        static_assert(!supports_moe_s8tc(QuantFormat::q6_k, 512, 2048));
+        static_assert(!supports_moe_s8tc(QuantFormat::iq4_xs, 0, 256));
+        static_assert(!supports_moe_s8tc(QuantFormat::q4_k, 16, 0));
 
-        static_assert(supports_moe_s8tc_gate_up(ExpertFormat::iq4_xs, GateUpLayout::split, 512, 2048));
-        static_assert(supports_moe_s8tc_gate_up(ExpertFormat::q4_k, GateUpLayout::split, 1152, 2304));
-        static_assert(!supports_moe_s8tc_gate_up(ExpertFormat::iq4_xs, GateUpLayout::split, 24, 256));
-        static_assert(supports_moe_s8tc_gate_up(ExpertFormat::iq4_xs, GateUpLayout::interleaved, 8, 256));
-        static_assert(!supports_moe_s8tc_gate_up(ExpertFormat::q4_k, GateUpLayout::interleaved, 4, 256));
+        static_assert(supports_moe_s8tc_gate_up(QuantFormat::iq4_xs, GateUpLayout::split, 512, 2048));
+        static_assert(supports_moe_s8tc_gate_up(QuantFormat::q4_k, GateUpLayout::split, 1152, 2304));
+        static_assert(!supports_moe_s8tc_gate_up(QuantFormat::iq4_xs, GateUpLayout::split, 24, 256));
+        static_assert(supports_moe_s8tc_gate_up(QuantFormat::iq4_xs, GateUpLayout::interleaved, 8, 256));
+        static_assert(!supports_moe_s8tc_gate_up(QuantFormat::q4_k, GateUpLayout::interleaved, 4, 256));
 
-        auto verify_host_roundtrip = [](ExpertFormat fmt, int experts, int rows, int cols) {
-            const std::size_t blk_b = kernels::moe_s8tc_block_bytes(fmt);
+        auto verify_host_roundtrip = [](QuantFormat fmt, int experts, int rows, int cols) {
+            const std::size_t blk_b = weights::moe_s8tc_block_bytes(fmt);
             const int n_sb = cols / 256;
             const std::size_t row_b = static_cast<std::size_t>(n_sb) * blk_b;
             const std::size_t total_b = static_cast<std::size_t>(experts) * rows * row_b;
@@ -621,7 +620,7 @@ int main() {
             repack_moe_s8tc_host_inplace(packed.data(), experts, rows, cols, fmt);
 
             const int n_strips = rows / 16;
-            const std::size_t tile_b = kernels::moe_s8tc_tile_bytes(fmt);
+            const std::size_t tile_b = weights::moe_s8tc_tile_bytes(fmt);
             const std::size_t strip_b = static_cast<std::size_t>(n_sb) * tile_b;
 
             for (int e = 0; e < experts; ++e) {
@@ -631,7 +630,7 @@ int main() {
                     const uint8_t* o_strip = orig.data() + strip_idx * strip_b;
                     for (int sb = 0; sb < n_sb; ++sb) {
                         const uint8_t* tile_ptr = p_strip + static_cast<std::size_t>(sb) * tile_b;
-                        if (fmt == ExpertFormat::iq4_xs) {
+                        if (fmt == QuantFormat::iq4_xs) {
                             MoeS8tcTileIQ4_XS tile{};
                             std::memcpy(&tile, tile_ptr, sizeof(tile));
                             for (int r = 0; r < 16; ++r) {
@@ -645,8 +644,8 @@ int main() {
                                 const bool hi = r >= 8;
                                 for (int sub = 0; sub < 8; ++sub) {
                                     for (int gth = 0; gth < 4; ++gth) {
-                                        const kernels::S8tcU32x2 lp =
-                                            kernels::moe_s8tc_ql_sub(tile.ql, sub, gid * 4 + gth);
+                                        const weights::S8tcU32x2 lp =
+                                            weights::moe_s8tc_ql_sub(tile.ql, sub, gid * 4 + gth);
                                         const uint32_t got = hi ? lp.y : lp.x;
                                         uint32_t exp = 0;
                                         std::memcpy(&exp, o_blk + 8 + sub * 16 + gth * 4, 4);
@@ -654,7 +653,7 @@ int main() {
                                     }
                                 }
                             }
-                        } else if (fmt == ExpertFormat::q4_k) {
+                        } else if (fmt == QuantFormat::q4_k) {
                             MoeS8tcTileQ4_K tile{};
                             std::memcpy(&tile, tile_ptr, sizeof(tile));
                             for (int r = 0; r < 16; ++r) {
@@ -671,8 +670,8 @@ int main() {
                                     const int grp = sub >> 1;
                                     const int sh = (sub & 1) * 4;
                                     for (int gth = 0; gth < 4; ++gth) {
-                                        const kernels::S8tcU32x2 lp =
-                                            kernels::moe_s8tc_ql_sub(tile.ql, sub, gid * 4 + gth);
+                                        const weights::S8tcU32x2 lp =
+                                            weights::moe_s8tc_ql_sub(tile.ql, sub, gid * 4 + gth);
                                         const uint32_t got = hi ? lp.y : lp.x;
                                         uint32_t w_lo = 0, w_hi = 0;
                                         std::memcpy(&w_lo, o_blk + 16 + grp * 32 + gth * 4, 4);
@@ -684,8 +683,8 @@ int main() {
                                     }
                                 }
                             }
-                        } else if (fmt == ExpertFormat::q2_k) {
-                            kernels::MoeS8tcTileQ2_K tile{};
+                        } else if (fmt == QuantFormat::q2_k) {
+                            weights::MoeS8tcTileQ2_K tile{};
                             std::memcpy(&tile, tile_ptr, sizeof(tile));
                             for (int r = 0; r < 16; ++r) {
                                 const uint8_t* o_blk = o_strip + r * row_b + sb * blk_b;
@@ -701,7 +700,7 @@ int main() {
                                 const bool hi = r >= 8;
                                 for (int n = 0; n < 2; ++n) {
                                     for (int gth = 0; gth < 4; ++gth) {
-                                        const kernels::S8tcU32x4 qp = tile.qs[n][gid * 4 + gth];
+                                        const weights::S8tcU32x4 qp = tile.qs[n][gid * 4 + gth];
                                         uint32_t e_lo = 0, e_hi = 0;
                                         std::memcpy(&e_lo, o_blk + 16 + n * 32 + gth * 4, 4);
                                         std::memcpy(&e_hi, o_blk + 16 + n * 32 + 16 + gth * 4, 4);
@@ -711,7 +710,7 @@ int main() {
                                 }
                             }
                         } else {
-                            kernels::MoeS8tcTileQ3_K tile{};
+                            weights::MoeS8tcTileQ3_K tile{};
                             std::memcpy(&tile, tile_ptr, sizeof(tile));
                             for (int r = 0; r < 16; ++r) {
                                 const uint8_t* o_blk = o_strip + r * row_b + sb * blk_b;
@@ -726,14 +725,14 @@ int main() {
                                 const int gid = r & 7;
                                 const bool hi = r >= 8;
                                 for (int gth = 0; gth < 4; ++gth) {
-                                    const kernels::S8tcU32x4 hp = tile.hm[gid * 4 + gth];
+                                    const weights::S8tcU32x4 hp = tile.hm[gid * 4 + gth];
                                     uint32_t h_lo = 0, h_hi = 0;
                                     std::memcpy(&h_lo, o_blk + gth * 4, 4);
                                     std::memcpy(&h_hi, o_blk + 16 + gth * 4, 4);
                                     SEPPIA_TEST_EQ(hi ? hp.y : hp.x, h_lo);
                                     SEPPIA_TEST_EQ(hi ? hp.w : hp.z, h_hi);
                                     for (int n = 0; n < 2; ++n) {
-                                        const kernels::S8tcU32x4 qp = tile.qs[n][gid * 4 + gth];
+                                        const weights::S8tcU32x4 qp = tile.qs[n][gid * 4 + gth];
                                         uint32_t e_lo = 0, e_hi = 0;
                                         std::memcpy(&e_lo, o_blk + 32 + n * 32 + gth * 4, 4);
                                         std::memcpy(&e_hi, o_blk + 32 + n * 32 + 16 + gth * 4, 4);
@@ -748,26 +747,26 @@ int main() {
             }
         };
 
-        verify_host_roundtrip(ExpertFormat::iq4_xs, 2, 32, 256);
-        verify_host_roundtrip(ExpertFormat::q4_k, 2, 32, 512);
-        verify_host_roundtrip(ExpertFormat::iq4_xs, 1, 32, 2048);
-        verify_host_roundtrip(ExpertFormat::q4_k, 1, 32, 2304);
-        verify_host_roundtrip(ExpertFormat::iq4_xs, 1, 16, 4096);
-        verify_host_roundtrip(ExpertFormat::q2_k, 2, 32, 2048);
-        verify_host_roundtrip(ExpertFormat::q3_k, 2, 32, 512);
-        verify_host_roundtrip(ExpertFormat::q2_k, 1, 16, 512);
-        verify_host_roundtrip(ExpertFormat::q3_k, 1, 16, 2048);
+        verify_host_roundtrip(QuantFormat::iq4_xs, 2, 32, 256);
+        verify_host_roundtrip(QuantFormat::q4_k, 2, 32, 512);
+        verify_host_roundtrip(QuantFormat::iq4_xs, 1, 32, 2048);
+        verify_host_roundtrip(QuantFormat::q4_k, 1, 32, 2304);
+        verify_host_roundtrip(QuantFormat::iq4_xs, 1, 16, 4096);
+        verify_host_roundtrip(QuantFormat::q2_k, 2, 32, 2048);
+        verify_host_roundtrip(QuantFormat::q3_k, 2, 32, 512);
+        verify_host_roundtrip(QuantFormat::q2_k, 1, 16, 512);
+        verify_host_roundtrip(QuantFormat::q3_k, 1, 16, 2048);
 
         {
             std::vector<uint8_t> b0(2u * 32u * 136u, 0x5Au);
             std::vector<uint8_t> b1(2u * 32u * 144u, 0xA5u);
             std::vector<uint8_t> r0 = b0;
             std::vector<uint8_t> r1 = b1;
-            repack_moe_s8tc_host_inplace(r0.data(), 2, 32, 256, ExpertFormat::iq4_xs);
-            repack_moe_s8tc_host_inplace(r1.data(), 2, 32, 256, ExpertFormat::q4_k);
+            repack_moe_s8tc_host_inplace(r0.data(), 2, 32, 256, QuantFormat::iq4_xs);
+            repack_moe_s8tc_host_inplace(r1.data(), 2, 32, 256, QuantFormat::q4_k);
             const std::vector<MoeS8tcHostJob> jobs = {
-                {b0.data(), 2, 32, 256, ExpertFormat::iq4_xs},
-                {b1.data(), 2, 32, 256, ExpertFormat::q4_k},
+                {b0.data(), 2, 32, 256, QuantFormat::iq4_xs},
+                {b1.data(), 2, 32, 256, QuantFormat::q4_k},
             };
             repack_moe_s8tc_host_batch(jobs);
             SEPPIA_TEST_CHECK(b0 == r0);
@@ -776,57 +775,57 @@ int main() {
 
         uint8_t dummy[16]{};
         SEPPIA_TEST_THROWS(
-            repack_moe_s8tc_host_inplace(nullptr, 1, 16, 256, ExpertFormat::iq4_xs);,
+            repack_moe_s8tc_host_inplace(nullptr, 1, 16, 256, QuantFormat::iq4_xs);,
             std::runtime_error);
         SEPPIA_TEST_THROWS(
-            repack_moe_s8tc_host_inplace(dummy, 0, 16, 256, ExpertFormat::iq4_xs);,
+            repack_moe_s8tc_host_inplace(dummy, 0, 16, 256, QuantFormat::iq4_xs);,
             std::runtime_error);
         SEPPIA_TEST_THROWS(
-            repack_moe_s8tc_host_inplace(dummy, 1, 16, 1152, ExpertFormat::q4_k);,
+            repack_moe_s8tc_host_inplace(dummy, 1, 16, 1152, QuantFormat::q4_k);,
             std::runtime_error);
         SEPPIA_TEST_THROWS(
-            repack_moe_s8tc_host_inplace(dummy, 1, 16, 256, ExpertFormat::q5_k);,
+            repack_moe_s8tc_host_inplace(dummy, 1, 16, 256, QuantFormat::q5_k);,
             std::runtime_error);
     }
 
     {
-        static_assert(k_dense_names.size() == 30);
-        static_assert(k_expert_names.size() == 29);
-        static_assert(static_cast<uint8_t>(DenseFormat::exl3) == 15);
-        static_assert(static_cast<uint8_t>(ExpertFormat::exl3) == 17);
+        static_assert(k_dense_format_count == 30);
+        static_assert(k_expert_format_count == 29);
+        static_assert(k_quant_format_count == 40);
+        static_assert(static_cast<uint8_t>(QuantFormat::exl3) == 14);
         static_assert(static_cast<uint8_t>(Storage::nvfp4_ggml) == 21);
 
-        static_assert(kernels::dense::q8_1_needs_sum(DenseFormat::q4_1));
-        static_assert(kernels::dense::q8_1_needs_sum(DenseFormat::q5_1));
-        static_assert(kernels::dense::q8_1_needs_sum(DenseFormat::iq1_s));
-        static_assert(!kernels::dense::q8_1_needs_sum(DenseFormat::iq1_m));
-        static_assert(!kernels::dense::q8_1_needs_sum(DenseFormat::q2_0));
-        static_assert(!kernels::dense::q8_1_needs_sum(DenseFormat::iq3_s));
+        static_assert(kernels::dense::q8_1_needs_sum(QuantFormat::q4_1));
+        static_assert(kernels::dense::q8_1_needs_sum(QuantFormat::q5_1));
+        static_assert(kernels::dense::q8_1_needs_sum(QuantFormat::iq1_s));
+        static_assert(!kernels::dense::q8_1_needs_sum(QuantFormat::iq1_m));
+        static_assert(!kernels::dense::q8_1_needs_sum(QuantFormat::q2_0));
+        static_assert(!kernels::dense::q8_1_needs_sum(QuantFormat::iq3_s));
 
-        static_assert(kernels::dense::s8tc_tile_bytes(DenseFormat::iq3_xxs) == 256);
-        static_assert(kernels::dense::s8tc_tile_bytes(DenseFormat::iq3_s) == 288);
-        static_assert(kernels::dense::s8tc_matrix_bytes(DenseFormat::iq3_xxs, 16, 256) == 8u * 256u);
-        static_assert(kernels::dense::s8tc_matrix_bytes(DenseFormat::iq3_s, 16, 256) == 8u * 288u);
-        static_assert(kernels::dense::s8tc_matrix_bytes(DenseFormat::iq3_xxs, 16, 288) == 0);
-        static_assert(kernels::dense::s8tc_matrix_bytes(DenseFormat::iq3_s, 16, 288) == 0);
+        static_assert(kernels::dense::s8tc_tile_bytes(QuantFormat::iq3_xxs) == 256);
+        static_assert(kernels::dense::s8tc_tile_bytes(QuantFormat::iq3_s) == 288);
+        static_assert(kernels::dense::s8tc_matrix_bytes(QuantFormat::iq3_xxs, 16, 256) == 8u * 256u);
+        static_assert(kernels::dense::s8tc_matrix_bytes(QuantFormat::iq3_s, 16, 256) == 8u * 288u);
+        static_assert(kernels::dense::s8tc_matrix_bytes(QuantFormat::iq3_xxs, 16, 288) == 0);
+        static_assert(kernels::dense::s8tc_matrix_bytes(QuantFormat::iq3_s, 16, 288) == 0);
         static_assert(kernels::dense::s8tc_matrix_bytes(
-                          DenseFormat::iq3_s, std::numeric_limits<int>::max(), 256) == 0 ||
-                      kernels::dense::s8tc_matrix_bytes(DenseFormat::iq3_s, 16, 256) == 2304);
+                          QuantFormat::iq3_s, std::numeric_limits<int>::max(), 256) == 0 ||
+                      kernels::dense::s8tc_matrix_bytes(QuantFormat::iq3_s, 16, 256) == 2304);
 
-        SEPPIA_TEST_CHECK(!model::storage_to_dense(Storage::nvfp4_ggml).has_value());
-        SEPPIA_TEST_CHECK(!model::storage_to_dense(Storage::mxfp8_ggml).has_value());
-        SEPPIA_TEST_CHECK(!model::storage_to_expert(Storage::nvfp4_ggml).has_value());
-        SEPPIA_TEST_CHECK(!model::storage_to_expert(Storage::mxfp8_ggml).has_value());
-        SEPPIA_TEST_CHECK(model::storage_to_dense(Storage::q2_0) == DenseFormat::q2_0);
-        SEPPIA_TEST_CHECK(model::storage_to_expert(Storage::q2_0) == ExpertFormat::q2_0);
-        SEPPIA_TEST_CHECK(model::storage_to_dense(Storage::iq1_s) == DenseFormat::iq1_s);
-        SEPPIA_TEST_CHECK(model::storage_to_expert(Storage::iq3_s) == ExpertFormat::iq3_s);
+        SEPPIA_TEST_CHECK(!weights::storage_to_dense(Storage::nvfp4_ggml).has_value());
+        SEPPIA_TEST_CHECK(!weights::storage_to_dense(Storage::mxfp8_ggml).has_value());
+        SEPPIA_TEST_CHECK(!weights::storage_to_expert(Storage::nvfp4_ggml).has_value());
+        SEPPIA_TEST_CHECK(!weights::storage_to_expert(Storage::mxfp8_ggml).has_value());
+        SEPPIA_TEST_CHECK(weights::storage_to_dense(Storage::q2_0) == QuantFormat::q2_0);
+        SEPPIA_TEST_CHECK(weights::storage_to_expert(Storage::q2_0) == QuantFormat::q2_0);
+        SEPPIA_TEST_CHECK(weights::storage_to_dense(Storage::iq1_s) == QuantFormat::iq1_s);
+        SEPPIA_TEST_CHECK(weights::storage_to_expert(Storage::iq3_s) == QuantFormat::iq3_s);
 
         std::set<uint64_t> hashes;
-        for (DenseFormat df : {DenseFormat::q4_1, DenseFormat::q5_1, DenseFormat::q2_0,
-                               DenseFormat::iq1_s, DenseFormat::iq1_m, DenseFormat::iq2_xxs,
-                               DenseFormat::iq2_xs, DenseFormat::iq2_s, DenseFormat::iq3_xxs,
-                               DenseFormat::iq3_s}) {
+        for (QuantFormat df : {QuantFormat::q4_1, QuantFormat::q5_1, QuantFormat::q2_0,
+                               QuantFormat::iq1_s, QuantFormat::iq1_m, QuantFormat::iq2_xxs,
+                               QuantFormat::iq2_xs, QuantFormat::iq2_s, QuantFormat::iq3_xxs,
+                               QuantFormat::iq3_s}) {
             const Policy p = resolve(df, false, {});
             SEPPIA_TEST_CHECK(hashes.insert(hash(p)).second);
         }
@@ -836,7 +835,7 @@ int main() {
         d.data = buf;
         d.rows = 8;
         d.cols = 256;
-        d.format = DenseFormat::iq1_s;
+        d.format = QuantFormat::iq1_s;
         validate_dense(d, 256);
         const auto sl = slice_rows(d, 2, 3);
         SEPPIA_TEST_CHECK(sl.has_value());
@@ -844,7 +843,7 @@ int main() {
         SEPPIA_TEST_EQ(static_cast<const uint8_t*>(sl->data) - buf, std::ptrdiff_t{2 * 50});
         SEPPIA_TEST_CHECK(!slice_rows(d, 6, 4).has_value());
         Dense dm = d;
-        dm.format = DenseFormat::mxfp8_block32;
+        dm.format = QuantFormat::mxfp8_block32;
         dm.scales = buf;
         SEPPIA_TEST_CHECK(!slice_rows(dm, 1, 2).has_value());
 
@@ -853,8 +852,8 @@ int main() {
         ex_m32.w13_scale = buf;
         ex_m32.w2 = buf;
         ex_m32.w2_scale = buf;
-        ex_m32.w13_format = ExpertFormat::mxfp8_block32;
-        ex_m32.w2_format = ExpertFormat::mxfp8_block32;
+        ex_m32.w13_format = QuantFormat::mxfp8_block32;
+        ex_m32.w2_format = QuantFormat::mxfp8_block32;
         ex_m32.gate_up = GateUpLayout::split;
         validate_expert(ex_m32, 64, 64, 4, 2);
 
@@ -877,13 +876,13 @@ int main() {
         static_assert(!can_repack_dense_to_fp8(Storage::iq4_xs));
         static_assert(!can_repack_dense_to_fp8(Storage::fp8_e4m3));
 
-        static_assert(can_repack_dense_to_fp8(DenseFormat::bf16));
-        static_assert(can_repack_dense_to_fp8(DenseFormat::q8_0));
-        static_assert(!can_repack_dense_to_fp8(DenseFormat::q6_k));
-        static_assert(!can_repack_dense_to_fp8(DenseFormat::q5_k));
-        static_assert(!can_repack_dense_to_fp8(DenseFormat::q4_k));
-        static_assert(!can_repack_dense_to_fp8(DenseFormat::fp8));
-        static_assert(!can_repack_dense_to_fp8(DenseFormat::int4));
+        static_assert(can_repack_dense_to_fp8(QuantFormat::bf16));
+        static_assert(can_repack_dense_to_fp8(QuantFormat::q8_0));
+        static_assert(!can_repack_dense_to_fp8(QuantFormat::q6_k));
+        static_assert(!can_repack_dense_to_fp8(QuantFormat::q5_k));
+        static_assert(!can_repack_dense_to_fp8(QuantFormat::q4_k));
+        static_assert(!can_repack_dense_to_fp8(QuantFormat::fp8));
+        static_assert(!can_repack_dense_to_fp8(QuantFormat::int4));
 
         int repackable_storages = 0;
         for (int s = 0; s < 34; ++s) {
@@ -923,35 +922,35 @@ int main() {
         weights::Policy base{};
         base.is_embed_host = true;
         base.dense_fp8_repack = true;
-        const auto resolved = model::resolve_loaded_policy(
-            base, 3, weights::DenseFormat::q6_k, weights::DenseFormat::iq3_xxs, false,
+        const auto resolved = weights::resolve_loaded_policy(
+            base, 3, weights::QuantFormat::q6_k, weights::QuantFormat::iq3_xxs, false,
             [](std::size_t i) {
-                model::ResolvedLayerFormats f{};
-                f.wproj = weights::DenseFormat::iq3_xxs;
-                f.wo = (i == 0) ? weights::DenseFormat::iq3_xxs : weights::DenseFormat::q4_k;
+                weights::ResolvedLayerFormats f{};
+                f.wproj = weights::QuantFormat::iq3_xxs;
+                f.wo = (i == 0) ? weights::QuantFormat::iq3_xxs : weights::QuantFormat::q4_k;
                 if (i >= 1) {
-                    f.w13 = weights::ExpertFormat::iq3_xxs;
-                    f.w2 = weights::ExpertFormat::q4_k;
+                    f.w13 = weights::QuantFormat::iq3_xxs;
+                    f.w2 = weights::QuantFormat::q4_k;
                 }
                 return f;
             });
         SEPPIA_TEST_EQ(resolved.wproj.size(), std::size_t{3});
-        SEPPIA_TEST_CHECK(resolved.wproj[0] == weights::DenseFormat::iq3_xxs);
-        SEPPIA_TEST_CHECK(resolved.wo[0] == weights::DenseFormat::iq3_xxs);
-        SEPPIA_TEST_CHECK(resolved.wo[1] == weights::DenseFormat::q4_k);
-        SEPPIA_TEST_CHECK(resolved.w13_expert[0] == weights::ExpertFormat::iq3_xxs);
-        SEPPIA_TEST_CHECK(resolved.w2_expert[0] == weights::ExpertFormat::q4_k);
-        SEPPIA_TEST_CHECK(resolved.embed == weights::DenseFormat::q6_k);
-        SEPPIA_TEST_CHECK(resolved.head == weights::DenseFormat::iq3_xxs);
+        SEPPIA_TEST_CHECK(resolved.wproj[0] == weights::QuantFormat::iq3_xxs);
+        SEPPIA_TEST_CHECK(resolved.wo[0] == weights::QuantFormat::iq3_xxs);
+        SEPPIA_TEST_CHECK(resolved.wo[1] == weights::QuantFormat::q4_k);
+        SEPPIA_TEST_CHECK(resolved.w13_expert[0] == weights::QuantFormat::iq3_xxs);
+        SEPPIA_TEST_CHECK(resolved.w2_expert[0] == weights::QuantFormat::q4_k);
+        SEPPIA_TEST_CHECK(resolved.embed == weights::QuantFormat::q6_k);
+        SEPPIA_TEST_CHECK(resolved.head == weights::QuantFormat::iq3_xxs);
         SEPPIA_TEST_CHECK(!resolved.is_embed_host);
         SEPPIA_TEST_CHECK(resolved.dense_fp8_repack);
 
-        const auto dense_only = model::resolve_loaded_policy(
-            base, 2, weights::DenseFormat::bf16, weights::DenseFormat::bf16, true,
-            [](std::size_t) { return model::ResolvedLayerFormats{}; });
-        SEPPIA_TEST_CHECK(dense_only.wproj[0] == weights::DenseFormat::bf16);
-        SEPPIA_TEST_CHECK(dense_only.w13_expert[0] == weights::ExpertFormat::bf16);
-        SEPPIA_TEST_CHECK(dense_only.w2_expert[0] == weights::ExpertFormat::bf16);
+        const auto dense_only = weights::resolve_loaded_policy(
+            base, 2, weights::QuantFormat::bf16, weights::QuantFormat::bf16, true,
+            [](std::size_t) { return weights::ResolvedLayerFormats{}; });
+        SEPPIA_TEST_CHECK(dense_only.wproj[0] == weights::QuantFormat::bf16);
+        SEPPIA_TEST_CHECK(dense_only.w13_expert[0] == weights::QuantFormat::bf16);
+        SEPPIA_TEST_CHECK(dense_only.w2_expert[0] == weights::QuantFormat::bf16);
         SEPPIA_TEST_CHECK(dense_only.is_embed_host);
     }
 

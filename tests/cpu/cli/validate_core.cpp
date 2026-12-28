@@ -1,5 +1,5 @@
 #include "cli/validate_core.h"
-#include "core/gguf.h"
+#include "weights/io/gguf.h"
 #include "gguf_writer.h"
 #include "test_support.h"
 #include "text/chat.h"
@@ -272,8 +272,8 @@ void test_prompt_ids_verification() {
     w.header(0, 6);
     w.kv_str("general.architecture", "qwen35moe");
     w.kv_str_array("tokenizer.ggml.tokens", tokens);
-    w.kv_header("tokenizer.ggml.token_type", seppia::gguf::ValueType::array);
-    w.pod<uint32_t>(static_cast<uint32_t>(seppia::gguf::ValueType::int32));
+    w.kv_header("tokenizer.ggml.token_type", seppia::weights::gguf::ValueType::array);
+    w.pod<uint32_t>(static_cast<uint32_t>(seppia::weights::gguf::ValueType::int32));
     w.pod<uint64_t>(static_cast<uint64_t>(token_types.size()));
     w.raw(token_types.data(), token_types.size() * sizeof(int32_t));
     w.kv_u32("tokenizer.ggml.eos_token_id", 257);
@@ -283,7 +283,7 @@ void test_prompt_ids_verification() {
     w.pad_to(32);
     w.write_to(gguf_path);
 
-    const seppia::gguf::File gf(gguf_path);
+    const seppia::weights::gguf::File gf(gguf_path);
     seppia::text::ChatDialect dialect{};
     dialect.name = "chatml";
     dialect.add_generation_prompt = true;

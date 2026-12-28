@@ -24,18 +24,18 @@ namespace {
 
 using namespace detail;
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 __device__ __forceinline__ void load_raw_row_32(const uint8_t* row_ptr, int blk, int gth,
                                                 uint32_t& a_lo, uint32_t& a_hi, float& dw,
                                                 float& dm) {
-    if constexpr (Fmt == weights::DenseFormat::q4_0) {
+    if constexpr (Fmt == weights::QuantFormat::q4_0) {
         const uint8_t* bp = row_ptr + static_cast<std::size_t>(blk) * sizeof(BlockQ4_0);
         dw = quant_f16_to_f32(load_u16_unaligned(bp));
         dm = 0.0f;
         const uint32_t w4 = load_u32_unaligned(bp + 2 + gth * 4);
         a_lo = w4 & 0x0F0F0F0Fu;
         a_hi = (w4 >> 4) & 0x0F0F0F0Fu;
-    } else if constexpr (Fmt == weights::DenseFormat::q5_0) {
+    } else if constexpr (Fmt == weights::QuantFormat::q5_0) {
         const uint8_t* bp = row_ptr + static_cast<std::size_t>(blk) * sizeof(BlockQ5_0);
         dw = quant_f16_to_f32(load_u16_unaligned(bp));
         dm = 0.0f;
@@ -53,13 +53,13 @@ __device__ __forceinline__ void load_raw_row_32(const uint8_t* row_ptr, int blk,
         }
         a_lo = w_lo;
         a_hi = w_hi;
-    } else if constexpr (Fmt == weights::DenseFormat::q8_0) {
+    } else if constexpr (Fmt == weights::QuantFormat::q8_0) {
         const uint8_t* bp = row_ptr + static_cast<std::size_t>(blk) * sizeof(BlockQ8_0);
         dw = quant_f16_to_f32(load_u16_unaligned(bp));
         dm = 0.0f;
         a_lo = load_u32_unaligned(bp + 2 + gth * 4);
         a_hi = load_u32_unaligned(bp + 2 + 16 + gth * 4);
-    } else if constexpr (Fmt == weights::DenseFormat::q3_k) {
+    } else if constexpr (Fmt == weights::QuantFormat::q3_k) {
         const int kbx = blk >> 3;
         const int sub8 = blk & 7;
         const int half128 = sub8 >> 2;
@@ -78,7 +78,7 @@ __device__ __forceinline__ void load_raw_row_32(const uint8_t* row_ptr, int blk,
         const uint32_t hi1 = ((sub8 <= 2) ? (h1 << (2 - sub8)) : (h1 >> (sub8 - 2))) & 0x04040404u;
         a_lo = ((q0 >> shift) & 0x03030303u) | hi0;
         a_hi = ((q1 >> shift) & 0x03030303u) | hi1;
-    } else if constexpr (Fmt == weights::DenseFormat::q4_k) {
+    } else if constexpr (Fmt == weights::QuantFormat::q4_k) {
         const int kbx = blk >> 3;
         const int sub8 = blk & 7;
         const int chunk64 = sub8 >> 1;
@@ -95,7 +95,7 @@ __device__ __forceinline__ void load_raw_row_32(const uint8_t* row_ptr, int blk,
         const uint32_t w1 = load_u32_unaligned(qs + 16 + gth * 4);
         a_lo = (half32 ? (w0 >> 4) : w0) & 0x0F0F0F0Fu;
         a_hi = (half32 ? (w1 >> 4) : w1) & 0x0F0F0F0Fu;
-    } else if constexpr (Fmt == weights::DenseFormat::q5_k) {
+    } else if constexpr (Fmt == weights::QuantFormat::q5_k) {
         const int kbx = blk >> 3;
         const int sub8 = blk & 7;
         const int chunk64 = sub8 >> 1;
@@ -128,7 +128,7 @@ __device__ __forceinline__ void load_raw_row_32(const uint8_t* row_ptr, int blk,
         }
         a_lo = w_lo;
         a_hi = w_hi;
-    } else if constexpr (Fmt == weights::DenseFormat::q6_k) {
+    } else if constexpr (Fmt == weights::QuantFormat::q6_k) {
         const int kbx = blk >> 3;
         const int sub8 = blk & 7;
         const int half128 = sub8 >> 2;
@@ -158,14 +158,14 @@ __device__ __forceinline__ void load_raw_row_32(const uint8_t* row_ptr, int blk,
         }
         a_lo = u_lo;
         a_hi = u_hi;
-    } else if constexpr (Fmt == weights::DenseFormat::iq4_nl) {
+    } else if constexpr (Fmt == weights::QuantFormat::iq4_nl) {
         const uint8_t* bp = row_ptr + static_cast<std::size_t>(blk) * sizeof(BlockIQ4_NL);
         dw = quant_f16_to_f32(load_u16_unaligned(bp));
         dm = 0.0f;
         const uint32_t w4 = load_u32_unaligned(bp + 2 + gth * 4);
         a_lo = w4 & 0x0F0F0F0Fu;
         a_hi = (w4 >> 4) & 0x0F0F0F0Fu;
-    } else if constexpr (Fmt == weights::DenseFormat::iq4_xs) {
+    } else if constexpr (Fmt == weights::QuantFormat::iq4_xs) {
         const int kbx = blk >> 3;
         const int ib = blk & 7;
         const uint8_t* bp = row_ptr + static_cast<std::size_t>(kbx) * sizeof(BlockIQ4_XS);
@@ -182,7 +182,7 @@ __device__ __forceinline__ void load_raw_row_32(const uint8_t* row_ptr, int blk,
     }
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 __global__ void __launch_bounds__(128)
 repack_s8tc_kernel(const uint8_t* __restrict__ src_raw, void* __restrict__ dst_tiles, int rows,
                    int cols, std::size_t row_bytes) {
@@ -200,12 +200,12 @@ repack_s8tc_kernel(const uint8_t* __restrict__ src_raw, void* __restrict__ dst_t
 
     uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
     float dw0 = 0.0f, dm0 = 0.0f, dw1 = 0.0f, dm1 = 0.0f;
-    if constexpr (Fmt == weights::DenseFormat::iq3_xxs || Fmt == weights::DenseFormat::iq3_s) {
+    if constexpr (Fmt == weights::QuantFormat::iq3_xxs || Fmt == weights::QuantFormat::iq3_s) {
         const int kbx = blk >> 3;
         const int sub8 = blk & 7;
         uint32_t i0 = 0u, i2 = 0u, s0 = 0u, s2 = 0u;
         uint32_t i1 = 0u, i3 = 0u, s1 = 0u, s3 = 0u;
-        if constexpr (Fmt == weights::DenseFormat::iq3_xxs) {
+        if constexpr (Fmt == weights::QuantFormat::iq3_xxs) {
             if (r0 < rows) {
                 const uint8_t* bp = src_raw + static_cast<std::size_t>(r0) * row_bytes +
                                     static_cast<std::size_t>(kbx) * sizeof(BlockIQ3_XXS);
@@ -259,7 +259,7 @@ repack_s8tc_kernel(const uint8_t* __restrict__ src_raw, void* __restrict__ dst_t
                              dw1, dm1);
     }
 
-    if constexpr (Fmt == weights::DenseFormat::q4_0) {
+    if constexpr (Fmt == weights::QuantFormat::q4_0) {
         auto* t = static_cast<S8tcTileQ4_0*>(dst_tiles) + wid;
         t->ql[lane] = make_uint2((a0 & 0x0F0F0F0Fu) | ((a2 & 0x0F0F0F0Fu) << 4),
                                  (a1 & 0x0F0F0F0Fu) | ((a3 & 0x0F0F0F0Fu) << 4));
@@ -267,7 +267,7 @@ repack_s8tc_kernel(const uint8_t* __restrict__ src_raw, void* __restrict__ dst_t
             t->d[gid] = f32_to_f16_sat(dw0);
             t->d[gid + 8] = f32_to_f16_sat(dw1);
         }
-    } else if constexpr (Fmt == weights::DenseFormat::q5_0) {
+    } else if constexpr (Fmt == weights::QuantFormat::q5_0) {
         auto* t = static_cast<S8tcTileQ5_0*>(dst_tiles) + wid;
         t->ql[lane] = make_uint2((a0 & 0x0F0F0F0Fu) | ((a2 & 0x0F0F0F0Fu) << 4),
                                  (a1 & 0x0F0F0F0Fu) | ((a3 & 0x0F0F0F0Fu) << 4));
@@ -285,14 +285,14 @@ repack_s8tc_kernel(const uint8_t* __restrict__ src_raw, void* __restrict__ dst_t
             t->d[gid] = f32_to_f16_sat(dw0);
             t->d[gid + 8] = f32_to_f16_sat(dw1);
         }
-    } else if constexpr (Fmt == weights::DenseFormat::q8_0) {
+    } else if constexpr (Fmt == weights::QuantFormat::q8_0) {
         auto* t = static_cast<S8tcTileQ8_0*>(dst_tiles) + wid;
         t->q[lane] = make_uint4(a0, a1, a2, a3);
         if (gth == 0) {
             t->d[gid] = f32_to_f16_sat(dw0);
             t->d[gid + 8] = f32_to_f16_sat(dw1);
         }
-    } else if constexpr (Fmt == weights::DenseFormat::q3_k) {
+    } else if constexpr (Fmt == weights::QuantFormat::q3_k) {
         auto* t = static_cast<S8tcTileQ3_K*>(dst_tiles) + wid;
         if (r0 >= rows) {
             a0 = 0x04040404u;
@@ -318,7 +318,7 @@ repack_s8tc_kernel(const uint8_t* __restrict__ src_raw, void* __restrict__ dst_t
             t->sc[gid] = f32x2_to_f16x2_clamped(dw0, dm0);
             t->sc[gid + 8] = f32x2_to_f16x2_clamped(dw1, dm1);
         }
-    } else if constexpr (Fmt == weights::DenseFormat::q4_k) {
+    } else if constexpr (Fmt == weights::QuantFormat::q4_k) {
         auto* t = static_cast<S8tcTileQ4_K*>(dst_tiles) + wid;
         t->ql[lane] = make_uint2((a0 & 0x0F0F0F0Fu) | ((a2 & 0x0F0F0F0Fu) << 4),
                                  (a1 & 0x0F0F0F0Fu) | ((a3 & 0x0F0F0F0Fu) << 4));
@@ -326,7 +326,7 @@ repack_s8tc_kernel(const uint8_t* __restrict__ src_raw, void* __restrict__ dst_t
             t->dm[gid] = f32x2_to_f16x2_clamped(dw0, dm0);
             t->dm[gid + 8] = f32x2_to_f16x2_clamped(dw1, dm1);
         }
-    } else if constexpr (Fmt == weights::DenseFormat::q5_k) {
+    } else if constexpr (Fmt == weights::QuantFormat::q5_k) {
         auto* t = static_cast<S8tcTileQ5_K*>(dst_tiles) + wid;
         t->ql[lane] = make_uint2((a0 & 0x0F0F0F0Fu) | ((a2 & 0x0F0F0F0Fu) << 4),
                                  (a1 & 0x0F0F0F0Fu) | ((a3 & 0x0F0F0F0Fu) << 4));
@@ -344,7 +344,7 @@ repack_s8tc_kernel(const uint8_t* __restrict__ src_raw, void* __restrict__ dst_t
             t->dm[gid] = f32x2_to_f16x2_clamped(dw0, dm0);
             t->dm[gid + 8] = f32x2_to_f16x2_clamped(dw1, dm1);
         }
-    } else if constexpr (Fmt == weights::DenseFormat::q6_k) {
+    } else if constexpr (Fmt == weights::QuantFormat::q6_k) {
         auto* t = static_cast<S8tcTileQ6_K*>(dst_tiles) + wid;
         if (r0 >= rows) {
             a0 = 0x20202020u;
@@ -362,7 +362,7 @@ repack_s8tc_kernel(const uint8_t* __restrict__ src_raw, void* __restrict__ dst_t
             t->sc[gid] = f32x2_to_f16x2_clamped(dw0, dm0);
             t->sc[gid + 8] = f32x2_to_f16x2_clamped(dw1, dm1);
         }
-    } else if constexpr (Fmt == weights::DenseFormat::iq4_nl) {
+    } else if constexpr (Fmt == weights::QuantFormat::iq4_nl) {
         auto* t = static_cast<S8tcTileIQ4_NL*>(dst_tiles) + wid;
         t->ql[lane] = make_uint2((a0 & 0x0F0F0F0Fu) | ((a2 & 0x0F0F0F0Fu) << 4),
                                  (a1 & 0x0F0F0F0Fu) | ((a3 & 0x0F0F0F0Fu) << 4));
@@ -370,7 +370,7 @@ repack_s8tc_kernel(const uint8_t* __restrict__ src_raw, void* __restrict__ dst_t
             t->d[gid] = f32_to_f16_sat(dw0);
             t->d[gid + 8] = f32_to_f16_sat(dw1);
         }
-    } else if constexpr (Fmt == weights::DenseFormat::iq4_xs) {
+    } else if constexpr (Fmt == weights::QuantFormat::iq4_xs) {
         auto* t = static_cast<S8tcTileIQ4_XS*>(dst_tiles) + wid;
         t->ql[lane] = make_uint2((a0 & 0x0F0F0F0Fu) | ((a2 & 0x0F0F0F0Fu) << 4),
                                  (a1 & 0x0F0F0F0Fu) | ((a3 & 0x0F0F0F0Fu) << 4));
@@ -381,7 +381,7 @@ repack_s8tc_kernel(const uint8_t* __restrict__ src_raw, void* __restrict__ dst_t
     }
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 __global__ void __launch_bounds__(128)
 dequant_s8tc_bf16_kernel(const uint8_t* __restrict__ w_tiles, __nv_bfloat16* __restrict__ dst_bf16,
                          int rows, int cols) {
@@ -406,11 +406,11 @@ dequant_s8tc_bf16_kernel(const uint8_t* __restrict__ w_tiles, __nv_bfloat16* __r
         float f[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            if constexpr (Fmt == weights::DenseFormat::q6_k || Fmt == weights::DenseFormat::q3_k) {
+            if constexpr (Fmt == weights::QuantFormat::q6_k || Fmt == weights::QuantFormat::q3_k) {
                 const int8_t b = static_cast<int8_t>((word >> (j * 8)) & 0xFFu);
                 f[j] = (hi_q6 ? dm : dw) * static_cast<float>(b);
-            } else if constexpr (Fmt == weights::DenseFormat::q4_k ||
-                                 Fmt == weights::DenseFormat::q5_k) {
+            } else if constexpr (Fmt == weights::QuantFormat::q4_k ||
+                                 Fmt == weights::QuantFormat::q5_k) {
                 const int b = static_cast<int>((word >> (j * 8)) & 0xFFu);
                 f[j] = fmaf(dw, static_cast<float>(b), -dm);
             } else {
@@ -433,16 +433,16 @@ dequant_s8tc_bf16_kernel(const uint8_t* __restrict__ w_tiles, __nv_bfloat16* __r
     store4(r1, k0 + 16, a3, dw1, dm1, true);
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 __device__ __forceinline__ void decode_s8tc_4(uint32_t word, float dw, float dm, bool hi_q6,
                                               float (&f)[4]) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        if constexpr (Fmt == weights::DenseFormat::q6_k || Fmt == weights::DenseFormat::q3_k) {
+        if constexpr (Fmt == weights::QuantFormat::q6_k || Fmt == weights::QuantFormat::q3_k) {
             const int8_t b = static_cast<int8_t>((word >> (j * 8)) & 0xFFu);
             f[j] = (hi_q6 ? dm : dw) * static_cast<float>(b);
-        } else if constexpr (Fmt == weights::DenseFormat::q4_k ||
-                             Fmt == weights::DenseFormat::q5_k) {
+        } else if constexpr (Fmt == weights::QuantFormat::q4_k ||
+                             Fmt == weights::QuantFormat::q5_k) {
             const int b = static_cast<int>((word >> (j * 8)) & 0xFFu);
             f[j] = fmaf(dw, static_cast<float>(b), -dm);
         } else {
@@ -452,7 +452,7 @@ __device__ __forceinline__ void decode_s8tc_4(uint32_t word, float dw, float dm,
     }
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 __device__ __forceinline__ void reduce_fp8_amax_range(const uint8_t* __restrict__ tp,
                                                       int blk_begin, int blk_end, int wid, int lane,
                                                       int gid, int gth, float (&sm_amax)[4][16],
@@ -490,7 +490,7 @@ __device__ __forceinline__ void reduce_fp8_amax_range(const uint8_t* __restrict_
                   fmaxf(sm_amax[2][gid + 8], sm_amax[3][gid + 8]));
 }
 
-template <weights::DenseFormat Fmt, bool k_to_int8>
+template <weights::QuantFormat Fmt, bool k_to_int8>
 __device__ __forceinline__ void write_8bit_range(const uint8_t* __restrict__ tp,
                                                  uint8_t* __restrict__ dst_q, int rows, int cols,
                                                  int blk_begin, int blk_end, int wid, int lane,
@@ -530,7 +530,7 @@ __device__ __forceinline__ void write_8bit_range(const uint8_t* __restrict__ tp,
     }
 }
 
-template <weights::DenseFormat Fmt, bool k_to_int8>
+template <weights::QuantFormat Fmt, bool k_to_int8>
 __global__ void __launch_bounds__(128)
 dequant_s8tc_8bit_kernel(const uint8_t* __restrict__ w_tiles, uint8_t* __restrict__ dst_q,
                          float* __restrict__ out_scales, int rows, int cols) {
@@ -567,7 +567,7 @@ dequant_s8tc_8bit_kernel(const uint8_t* __restrict__ w_tiles, uint8_t* __restric
                                      inv0, inv1);
 }
 
-template <weights::DenseFormat Fmt, bool k_to_int8>
+template <weights::QuantFormat Fmt, bool k_to_int8>
 __global__ void __launch_bounds__(128)
 dequant_s8tc_8bit_amax_kernel(const uint8_t* __restrict__ w_tiles, float* __restrict__ out_scales,
                               int rows, int cols, int blks_per_part) {
@@ -607,7 +607,7 @@ dequant_s8tc_8bit_amax_kernel(const uint8_t* __restrict__ w_tiles, float* __rest
     }
 }
 
-template <weights::DenseFormat Fmt, bool k_to_int8>
+template <weights::QuantFormat Fmt, bool k_to_int8>
 __global__ void __launch_bounds__(128)
 dequant_s8tc_8bit_write_kernel(const uint8_t* __restrict__ w_tiles, uint8_t* __restrict__ dst_q,
                                const float* __restrict__ scales, int rows, int cols,
@@ -699,7 +699,7 @@ dequant_s8tc_8bit_q8_0_kernel(const uint8_t* __restrict__ w_tiles, uint8_t* __re
         if (r1 < rows) out_scales[r1] = s1;
     }
 
-    write_8bit_range<weights::DenseFormat::q8_0, k_to_int8>(tp, dst_q, rows, cols, blk_begin,
+    write_8bit_range<weights::QuantFormat::q8_0, k_to_int8>(tp, dst_q, rows, cols, blk_begin,
                                                             blk_end, wid, lane, gid, gth, r0, r1,
                                                             inv0, inv1);
 }
@@ -731,8 +731,8 @@ void launch_s8tc_dequant_8bit_rows(const weights::Dense& w, void* out_q, float* 
         k_splits = std::clamp(want, 1, std::min(max_by_k, 32));
     }
     dispatch_s8tc_fmt(w.format, err_fmt, [&](auto fmt_c) {
-        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_c)>::value;
-        if constexpr (k_fmt == weights::DenseFormat::q8_0) {
+        constexpr weights::QuantFormat k_fmt = std::decay_t<decltype(fmt_c)>::value;
+        if constexpr (k_fmt == weights::QuantFormat::q8_0) {
             const int blks_per_part = (n_blks + k_splits - 1) / k_splits;
             const int active_splits = (n_blks + blks_per_part - 1) / blks_per_part;
             const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(active_splits));
@@ -763,7 +763,7 @@ void launch_s8tc_dequant_8bit_rows(const weights::Dense& w, void* out_q, float* 
 
 }  // namespace
 
-void repack_to_s8tc(const void* src_raw, weights::DenseFormat fmt, int rows, int cols,
+void repack_to_s8tc(const void* src_raw, weights::QuantFormat fmt, int rows, int cols,
                     void* dst_tiles, Stream stream) {
     if (rows <= 0) return;
     SEPPIA_CHECK(src_raw != nullptr && dst_tiles != nullptr, "dense::repack_to_s8tc: null pointer");
@@ -774,27 +774,27 @@ void repack_to_s8tc(const void* src_raw, weights::DenseFormat fmt, int rows, int
     const dim3 grid(static_cast<unsigned>((n_tiles * n_blks + 3) / 4));
     const auto* raw = static_cast<const uint8_t*>(src_raw);
     detail::dispatch_s8tc_fmt(fmt, "dense::repack_to_s8tc: unsupported format", [&](auto fmt_c) {
-        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_c)>::value;
+        constexpr weights::QuantFormat k_fmt = std::decay_t<decltype(fmt_c)>::value;
         std::size_t row_bytes = 0;
-        if constexpr (k_fmt == weights::DenseFormat::q4_0) {
+        if constexpr (k_fmt == weights::QuantFormat::q4_0) {
             row_bytes = static_cast<std::size_t>(cols / 32) * sizeof(BlockQ4_0);
-        } else if constexpr (k_fmt == weights::DenseFormat::q5_0) {
+        } else if constexpr (k_fmt == weights::QuantFormat::q5_0) {
             row_bytes = static_cast<std::size_t>(cols / 32) * sizeof(BlockQ5_0);
-        } else if constexpr (k_fmt == weights::DenseFormat::q8_0) {
+        } else if constexpr (k_fmt == weights::QuantFormat::q8_0) {
             row_bytes = static_cast<std::size_t>(cols / 32) * sizeof(BlockQ8_0);
-        } else if constexpr (k_fmt == weights::DenseFormat::q3_k) {
+        } else if constexpr (k_fmt == weights::QuantFormat::q3_k) {
             row_bytes = static_cast<std::size_t>(cols / 256) * sizeof(BlockQ3_K);
-        } else if constexpr (k_fmt == weights::DenseFormat::q4_k) {
+        } else if constexpr (k_fmt == weights::QuantFormat::q4_k) {
             row_bytes = static_cast<std::size_t>(cols / 256) * sizeof(BlockQ4_K);
-        } else if constexpr (k_fmt == weights::DenseFormat::q5_k) {
+        } else if constexpr (k_fmt == weights::QuantFormat::q5_k) {
             row_bytes = static_cast<std::size_t>(cols / 256) * sizeof(BlockQ5_K);
-        } else if constexpr (k_fmt == weights::DenseFormat::q6_k) {
+        } else if constexpr (k_fmt == weights::QuantFormat::q6_k) {
             row_bytes = static_cast<std::size_t>(cols / 256) * sizeof(BlockQ6_K);
-        } else if constexpr (k_fmt == weights::DenseFormat::iq4_nl) {
+        } else if constexpr (k_fmt == weights::QuantFormat::iq4_nl) {
             row_bytes = static_cast<std::size_t>(cols / 32) * sizeof(BlockIQ4_NL);
-        } else if constexpr (k_fmt == weights::DenseFormat::iq4_xs) {
+        } else if constexpr (k_fmt == weights::QuantFormat::iq4_xs) {
             row_bytes = static_cast<std::size_t>(cols / 256) * sizeof(BlockIQ4_XS);
-        } else if constexpr (k_fmt == weights::DenseFormat::iq3_xxs) {
+        } else if constexpr (k_fmt == weights::QuantFormat::iq3_xxs) {
             row_bytes = static_cast<std::size_t>(cols / 256) * sizeof(BlockIQ3_XXS);
         } else {
             row_bytes = static_cast<std::size_t>(cols / 256) * sizeof(BlockIQ3_S);
@@ -812,7 +812,7 @@ void pack_dense_to_q4_0_s8tc_chunked(const weights::Dense& src, void* dst_s8tc, 
                  "dense::pack_dense_to_q4_0_s8tc_chunked: invalid matrix dimensions");
     SEPPIA_CHECK(chunk_rows >= 16 && (chunk_rows % 16) == 0,
                  "dense::pack_dense_to_q4_0_s8tc_chunked: chunk_rows must be a positive multiple of 16");
-    SEPPIA_CHECK(s8tc_matrix_bytes(weights::DenseFormat::q4_0, src.rows, src.cols) > 0,
+    SEPPIA_CHECK(s8tc_matrix_bytes(weights::QuantFormat::q4_0, src.rows, src.cols) > 0,
                  "dense::pack_dense_to_q4_0_s8tc_chunked: unsupported s8tc dimensions");
 
     const std::size_t scratch_bytes = q4_0_s8tc_chunk_scratch_bytes(src.rows, src.cols, chunk_rows);
@@ -829,8 +829,8 @@ void pack_dense_to_q4_0_s8tc_chunked(const weights::Dense& src, void* dst_s8tc, 
                      "dense::pack_dense_to_q4_0_s8tc_chunked: failed to slice source rows");
         pack_dense_to_q4_0(*sliced, scratch.data(), stream);
         const std::size_t dst_off =
-            r0 > 0 ? s8tc_matrix_bytes(weights::DenseFormat::q4_0, r0, src.cols) : std::size_t{0};
-        repack_to_s8tc(scratch.data(), weights::DenseFormat::q4_0, cur, src.cols,
+            r0 > 0 ? s8tc_matrix_bytes(weights::QuantFormat::q4_0, r0, src.cols) : std::size_t{0};
+        repack_to_s8tc(scratch.data(), weights::QuantFormat::q4_0, cur, src.cols,
                        dst_base + dst_off, stream);
     }
     cuda::sync_setup(stream);
@@ -847,7 +847,7 @@ void s8tc_dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream) {
     const int n_tiles = (w.rows + 15) >> 4;
     const dim3 grid(static_cast<unsigned>((n_tiles * n_blks + 3) / 4));
     dispatch_s8tc_fmt(w.format, "dense::s8tc_dequant_rows: unsupported format", [&](auto fmt_c) {
-        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_c)>::value;
+        constexpr weights::QuantFormat k_fmt = std::decay_t<decltype(fmt_c)>::value;
         dequant_s8tc_bf16_kernel<k_fmt><<<grid, 128, 0, stream>>>(
             static_cast<const uint8_t*>(w.data), static_cast<__nv_bfloat16*>(out_bf16), w.rows,
             w.cols);

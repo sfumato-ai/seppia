@@ -620,8 +620,9 @@ void test_pass2_fused_wide_res_gdp_and_q8(Stream stream) {
         static_cast<const float*>(d_ww.data()), d_upd.data(), d_ext.data(), nullptr, o0, &o1,
         tokens, dim, 1e-5f, stream);
 
-    kernels::dense::prepare_q8_1(d_o0_ref.data(), tokens, dim, true, stream, 0);
-    const kernels::dense::Q8Scratch q8_ref = kernels::dense::q8_1_scratch(0);
+    TestQ8Workspace q8_ws(stream);
+    kernels::dense::prepare_q8_1(d_o0_ref.data(), tokens, dim, true, q8_ws.view(), stream, 0);
+    const kernels::dense::Q8Scratch q8_ref = kernels::dense::q8_1_scratch(q8_ws.view(), 0);
     CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
 
     const auto o0_ref_h = download<uint16_t>(d_o0_ref, static_cast<std::size_t>(tokens) * dim);
@@ -732,7 +733,7 @@ void test_pass2_fused_wide_res_gdp_and_q8(Stream stream) {
     kernels::norm::squared_relu_tanh(static_cast<__nv_bfloat16*>(d_act_ref.data()),
                                      static_cast<std::size_t>(tokens) * dim, 10.0f,
                                      static_cast<cudaStream_t>(stream));
-    kernels::dense::prepare_q8_1(d_act_ref.data(), tokens, dim, true, stream, 0);
+    kernels::dense::prepare_q8_1(d_act_ref.data(), tokens, dim, true, q8_ws.view(), stream, 0);
     kernels::norm::squared_relu_tanh_to_q8_1(
         static_cast<__nv_bfloat16*>(d_act_fus.data()), tokens, dim, 10.0f, q8_fus.qs, q8_fus.ds,
         true, static_cast<cudaStream_t>(stream));

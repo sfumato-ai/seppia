@@ -1,5 +1,5 @@
 #include "core/math.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "engine/kv_pool.h"
 #include "engine/plan.h"
 #include "pool_case.h"
@@ -752,13 +752,13 @@ void test_ampere_seal3_host_ple(CheckLog& log, const std::vector<BuiltFixture>& 
     in.facts = devs[0].facts;
     in.profile = gpu::pick(in.facts, gpu::Preset::auto_pick, {}, in.config);
     in.profile.drafter = draft::Kind::dflash2;
-    in.profile.precision.draft = weights::DenseFormat::int8;
+    in.profile.precision.draft = weights::QuantFormat::int8;
     in.profile.precision.kv = kv::Format::seal3;
     in.has_drafter = true;
     in.drafter_path = df.path();
     auto fp = models::probe_footprint(detected, in);
     const auto cfg = dflash2::parse_config_json(k_qwen4_dflash2_json);
-    const auto base = dflash2::estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::int8,
+    const auto base = dflash2::estimate_dflash2_vram_bytes(cfg, weights::QuantFormat::int8,
                                                            cfg.sliding_window, false);
     log.check(fp.drafter.storage.minimum_bytes > base && fp.default_kv_format == kv::Format::int8,
               k_case, "sm86 probe lost DFlash2 runtime or selected FP8");
@@ -1159,7 +1159,7 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
         })");
         const dflash2::Config cfg = dflash2::load_config(df_tmp.path());
         const std::size_t df_i4_uva =
-            dflash2::estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::int4, 0, true);
+            dflash2::estimate_dflash2_vram_bytes(cfg, weights::QuantFormat::int4, 0, true);
         log.check(df_i4_uva >= 400 * k_mib && df_i4_uva <= 440 * k_mib, "inv3_nc_dflash2_probe",
                   "estimate_dflash2_vram_bytes int4+UVA=" + std::to_string(df_i4_uva / k_mib) +
                       " MiB out of [400, 440] MiB");
@@ -1186,8 +1186,8 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
 void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
     using namespace seppia::dflash2;
 
-    const CodebookLayout i4 = plan_codebook_layout(248320, 256, weights::DenseFormat::int4);
-    const CodebookLayout i8 = plan_codebook_layout(248320, 256, weights::DenseFormat::int8);
+    const CodebookLayout i4 = plan_codebook_layout(248320, 256, weights::QuantFormat::int4);
+    const CodebookLayout i8 = plan_codebook_layout(248320, 256, weights::QuantFormat::int8);
     log.check(i4.total_bytes <= 64 * k_mib, "inv4_dflash2_host",
               "int4 codebook_bytes=" + std::to_string(i4.total_bytes) + " > 64 MiB");
     log.check(i8.total_bytes <= 128 * k_mib, "inv4_dflash2_host",
@@ -1211,25 +1211,25 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
         {"dense_large_dflash2", parse_config_json(k_dense_large_dflash2_json)},
         {"mixed_ring_dflash2", parse_config_json(k_mixed_ring_dflash2_json)},
     }};
-    const std::array<weights::DenseFormat, 5> draft_fmts{
-        weights::DenseFormat::bf16,
-        weights::DenseFormat::int8,
-        weights::DenseFormat::int4,
-        weights::DenseFormat::nvfp4,
-        weights::DenseFormat::q4_k,
+    const std::array<weights::QuantFormat, 5> draft_fmts{
+        weights::QuantFormat::bf16,
+        weights::QuantFormat::int8,
+        weights::QuantFormat::int4,
+        weights::QuantFormat::nvfp4,
+        weights::QuantFormat::q4_k,
     };
-    const std::array<std::pair<std::string_view, weights::DenseFormat>, 11> unembed_fmts{{
-        {"bf16", weights::DenseFormat::bf16},
-        {"fp8", weights::DenseFormat::fp8},
-        {"int8", weights::DenseFormat::int8},
-        {"mxfp8", weights::DenseFormat::mxfp8},
-        {"q8_0", weights::DenseFormat::q8_0},
-        {"q4_k", weights::DenseFormat::q4_k},
-        {"q6_k", weights::DenseFormat::q6_k},
-        {"iq1_s", weights::DenseFormat::iq1_s},
-        {"iq2_s", weights::DenseFormat::iq2_s},
-        {"nvfp4", weights::DenseFormat::nvfp4},
-        {"exl3", weights::DenseFormat::exl3},
+    const std::array<std::pair<std::string_view, weights::QuantFormat>, 11> unembed_fmts{{
+        {"bf16", weights::QuantFormat::bf16},
+        {"fp8", weights::QuantFormat::fp8},
+        {"int8", weights::QuantFormat::int8},
+        {"mxfp8", weights::QuantFormat::mxfp8},
+        {"q8_0", weights::QuantFormat::q8_0},
+        {"q4_k", weights::QuantFormat::q4_k},
+        {"q6_k", weights::QuantFormat::q6_k},
+        {"iq1_s", weights::QuantFormat::iq1_s},
+        {"iq2_s", weights::QuantFormat::iq2_s},
+        {"nvfp4", weights::QuantFormat::nvfp4},
+        {"exl3", weights::QuantFormat::exl3},
     }};
     const std::array<std::pair<int, int>, 5> shapes{{
         {0, 0},
@@ -1243,21 +1243,21 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
     constexpr std::size_t k_commit_cap_bytes = 128 * k_mib;
 
     for (const auto& [cfg_name, cfg] : cfgs) {
-        for (weights::DenseFormat dfmt : draft_fmts) {
+        for (weights::QuantFormat dfmt : draft_fmts) {
             WeightFormatSpec fmt_spec{};
-            const bool is_prequant = (dfmt == weights::DenseFormat::nvfp4 ||
-                                      dfmt == weights::DenseFormat::q4_k);
+            const bool is_prequant = (dfmt == weights::QuantFormat::nvfp4 ||
+                                      dfmt == weights::QuantFormat::q4_k);
             if (is_prequant) {
                 fmt_spec.fc = dfmt;
                 fmt_spec.qkv = dfmt;
                 fmt_spec.heavy = dfmt;
                 fmt_spec.heavy_group_elems = 0;
-                fmt_spec.conv_proj = weights::DenseFormat::bf16;
-                fmt_spec.selector_proj = weights::DenseFormat::bf16;
+                fmt_spec.conv_proj = weights::QuantFormat::bf16;
+                fmt_spec.selector_proj = weights::QuantFormat::bf16;
             }
             const WeightFormatSpec* spec_ptr = is_prequant ? &fmt_spec : nullptr;
-            const weights::DenseFormat fallback_fmt =
-                is_prequant ? weights::DenseFormat::bf16 : dfmt;
+            const weights::QuantFormat fallback_fmt =
+                is_prequant ? weights::QuantFormat::bf16 : dfmt;
 
             for (int cw : {1, 8, 9, 64, 255, k_ctx_chunk_rows}) {
                 const std::size_t commit_ws =
@@ -1269,8 +1269,8 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
 
             const ShortlistTierPlan tiers = plan_shortlist_tiers(cfg.vocab_size, cfg.selector_top_k);
             for (const auto& [ufmt_name, ufmt] : unembed_fmts) {
-                if ((ufmt == weights::DenseFormat::iq1_s || ufmt == weights::DenseFormat::iq2_s ||
-                     ufmt == weights::DenseFormat::q4_k || ufmt == weights::DenseFormat::q6_k) &&
+                if ((ufmt == weights::QuantFormat::iq1_s || ufmt == weights::QuantFormat::iq2_s ||
+                     ufmt == weights::QuantFormat::q4_k || ufmt == weights::QuantFormat::q6_k) &&
                     (cfg.hidden_size % 256) != 0) {
                     continue;
                 }
@@ -1279,14 +1279,14 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
                 unembed.rows = cfg.vocab_size;
                 unembed.cols = cfg.hidden_size;
                 unembed.format = ufmt;
-                if (ufmt == weights::DenseFormat::exl3) {
+                if (ufmt == weights::QuantFormat::exl3) {
                     unembed.exl3_bits = 4;
                     unembed.exl3_codebook = static_cast<uint8_t>(weights::Exl3Codebook::mcg);
                     unembed.scales = aligned_ptr;
                     unembed.zeros = aligned_ptr;
-                } else if (ufmt == weights::DenseFormat::fp8 || ufmt == weights::DenseFormat::int8 ||
-                           ufmt == weights::DenseFormat::mxfp8 ||
-                           ufmt == weights::DenseFormat::nvfp4) {
+                } else if (ufmt == weights::QuantFormat::fp8 || ufmt == weights::QuantFormat::int8 ||
+                           ufmt == weights::QuantFormat::mxfp8 ||
+                           ufmt == weights::QuantFormat::nvfp4) {
                     unembed.scales = aligned_ptr;
                 }
 
@@ -1317,7 +1317,7 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
                     }
                 }
 
-                if (ufmt != weights::DenseFormat::exl3 && tiers.count > 1) {
+                if (ufmt != weights::QuantFormat::exl3 && tiers.count > 1) {
                     weights::Dense mapped = unembed;
                     mapped.row_map = &k_sentinel_row;
                     for (int t = 0; t < tiers.count - 1; ++t) {
@@ -1342,7 +1342,7 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
                     }
                 }
 
-                if (ufmt == weights::DenseFormat::exl3) {
+                if (ufmt == weights::QuantFormat::exl3) {
                     for (int strips : {k_exl3_shortlist_tier0_strips, k_exl3_shortlist_tier1_strips,
                                        k_exl3_shortlist_tier2_strips}) {
                         if ((unembed.rows / 128) < strips) continue;
@@ -1849,9 +1849,9 @@ int main() {
     return seppia::test::run("release_matrix", [] {
         test::TempDir tmp("seppia_release_matrix");
         const std::vector<std::byte> dummy_embed(16 * 16 * 2, std::byte{0});
-        const safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
+        const weights::safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
                                           {16, 16}, dummy_embed};
-        safetensors::write_file(tmp.child("model.safetensors"), std::span(&wt, 1));
+        weights::safetensors::write_file(tmp.child("model.safetensors"), std::span(&wt, 1));
 
         const std::vector<BuiltFixture> fixtures = build_all_fixtures(tmp.path());
         SEPPIA_TEST_EQ(fixtures.size(), std::size_t{20});

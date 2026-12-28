@@ -18,7 +18,7 @@
 
 namespace seppia::models::qwen4 {
 
-draft::Kind native_drafter(const checkpoint::Bundle& bundle, const ModelConfig& model) {
+draft::Kind native_drafter(const weights::checkpoint::Bundle& bundle, const ModelConfig& model) {
     if (bundle.gguf()) {
         const auto prefix = "blk." + std::to_string(model.num_layers) + ".nextn.";
         return bundle.contains(prefix + "eh_proj.weight") && bundle.contains(prefix + "enorm.weight") &&
@@ -80,7 +80,7 @@ void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
     finalize_standard_transformer(&view, cfg);
 }
 
-void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
+void parse_gguf(const weights::gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
     const int nextn = gguf_int(file, pfx, "nextn_predict_layers", 0);
     if (nextn > 0) {
         if (cfg.num_layers > nextn) cfg.num_layers -= nextn;
@@ -166,7 +166,7 @@ draft::Kind drafter_for_path(const std::filesystem::path& path) {
     return dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
 }
 
-void measure_ple(const checkpoint::Bundle& bundle, const ModelConfig& cfg, gpu::ModelFootprint& fp) {
+void measure_ple(const weights::checkpoint::Bundle& bundle, const ModelConfig& cfg, gpu::ModelFootprint& fp) {
     if (cfg.ple_layer_idx < 0) return;
     const auto source = PleTableSource::find(bundle, cfg.ple_layer_idx);
     if (source.shards.empty()) return;
@@ -193,14 +193,14 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     if (eff.config.hidden == 0) eff.config = default_config();
     const ModelConfig& cfg = eff.config;
     auto select = [](DenseTensor& tensor, const FootprintProbeInput& input,
-                     const checkpoint::Bundle& bundle) -> model::DensePlanes {
+                     const weights::checkpoint::Bundle& bundle) -> weights::DensePlanes {
         const auto& src = tensor.src;
         const std::string_view name = src.name;
         const bool tiles = tensor.weight.cols % 256 == 0 && (src.mapped || src.data);
         if (name.ends_with(".ple_conv1d.weight") || name.ends_with(".ple.conv1d.weight") ||
             name.ends_with("norm_key.weight") || name.ends_with("norm_query.weight") ||
             name.ends_with("norm_conv.weight")) {
-            return model::vector_planes<float>(src.numel());
+            return weights::vector_planes<float>(src.numel());
         }
         if (src.source_container == weights::Container::gguf &&
             (name.find(".hc_attn_") != std::string_view::npos ||
@@ -215,9 +215,9 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         if (tensor.floating() && tensor.role == DenseRole::dense) {
             if (name.starts_with("output_hc_") || name.find(".hc_attn_") != std::string_view::npos ||
                 name.find(".hc_ffn_") != std::string_view::npos) {
-                if (f32_vector(name)) return model::vector_planes<float>(src.numel());
+                if (f32_vector(name)) return weights::vector_planes<float>(src.numel());
                 if (bf16_projection(name) || is_qwen4_bf16_projection(name)) return tensor.encoded();
-                const auto fmt = model::resolve_head_format(input.profile.precision.dense, input.facts);
+                const auto fmt = weights::resolve_head_format(input.profile.precision.dense, input.facts);
                 return tensor.stacked(fmt, false);
             }
             if (name.ends_with(".input_mix_weight_down.weight") ||
@@ -228,7 +228,7 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
                                                        ".block_inject_weight.weight"});
                 if (combined && tensor.weight.rows == 0) return {};
                 if (!combined && name.ends_with(".block_inject_weight.weight")) return tensor.encoded();
-                const auto fmt = model::resolve_head_format(input.profile.precision.dense, input.facts);
+                const auto fmt = weights::resolve_head_format(input.profile.precision.dense, input.facts);
                 return tensor.stacked(fmt, false);
             }
         }
@@ -240,7 +240,7 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
              .extra_fp8_repack_exclude = is_qwen4_excluded_fp8_repack},
             tiles);
     };
-    const auto adapters = [&](const checkpoint::Bundle& bundle) {
+    const auto adapters = [&](const weights::checkpoint::Bundle& bundle) {
         return open_adapters(bundle, cfg, eff.loras,
                              eff.weight_policy && eff.weight_policy->is_embed_host);
     };

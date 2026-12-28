@@ -173,12 +173,12 @@ __device__ __forceinline__ void mxfp8_kstep(uint32_t rd_base, uint32_t w_off0, u
     }
 }
 
-template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap>
+template <QuantFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap>
 __global__ void __launch_bounds__(k_nt, WgemmMxfp8Cfg<k_tm>::k_min_blocks)
 wgemm_mxfp8_120a_kernel(const WgemmMxArgs g) {
     using C = WgemmMxfp8Cfg<k_tm>;
     constexpr bool k_is_up = (k_mode == WgemmMode::up);
-    constexpr bool k_is_fp8_blk = (k_fmt == ExpertFormat::fp8_block);
+    constexpr bool k_is_fp8_blk = (k_fmt == QuantFormat::fp8_block);
     const int k_cols = g.k;
     const int n_ks = k_cols / C::k_bk;
     const int sc_cols = k_cols >> 5;
@@ -245,10 +245,10 @@ wgemm_mxfp8_120a_kernel(const WgemmMxArgs g) {
     const uint8_t* ssrc = nullptr;
     int a_ssz = 0;
     if (tid < k_tn) {
-        if constexpr (k_fmt == ExpertFormat::mxfp8) {
+        if constexpr (k_fmt == QuantFormat::mxfp8) {
             ssrc = static_cast<const uint8_t*>(g.scales) +
                    w_global_row(tid) * static_cast<std::size_t>(sc_cols);
-        } else if constexpr (k_fmt == ExpertFormat::mxfp8_block32) {
+        } else if constexpr (k_fmt == QuantFormat::mxfp8_block32) {
             ssrc = static_cast<const uint8_t*>(g.scales) +
                    (w_global_row(tid) >> 5) * static_cast<std::size_t>(sc_cols);
         }
@@ -389,7 +389,7 @@ wgemm_mxfp8_120a_kernel(const WgemmMxArgs g) {
     }
 }
 
-template <ExpertFormat k_f, WgemmMode k_mode>
+template <QuantFormat k_f, WgemmMode k_mode>
 void launch_wgemm_mxfp8_fmt(bool split, int tr, bool soft, int grid, cudaStream_t stream,
                             const WgemmMxArgs& g) {
     for_bools(
@@ -404,7 +404,7 @@ void launch_wgemm_mxfp8_fmt(bool split, int tr, bool soft, int grid, cudaStream_
 }
 
 template <WgemmMode k_mode>
-void run_wgemm_mxfp8(const void* codes, const void* scales, ExpertFormat fmt, GateUpLayout layout,
+void run_wgemm_mxfp8(const void* codes, const void* scales, QuantFormat fmt, GateUpLayout layout,
                      ExpertLayout exp_layout, const uint8_t* a_codes, const uint8_t* a_scales,
                      int tokens, const RouteWork& work, uint16_t* out_bf16,
                      const LaunchConfig& policy, cudaStream_t stream, const char* tag) {
@@ -432,34 +432,34 @@ void run_wgemm_mxfp8(const void* codes, const void* scales, ExpertFormat fmt, Ga
                         out_bf16, nullptr, nullptr, work.shape.hidden, work.shape.inter, k_val};
     const bool split = k_is_up && (layout == GateUpLayout::split);
     const bool soft = k_is_up && work.shape.softcap_act;
-    if (fmt == ExpertFormat::mxfp8) {
-        launch_wgemm_mxfp8_fmt<ExpertFormat::mxfp8, k_mode>(split, tr, soft, grid, stream, g);
-    } else if (fmt == ExpertFormat::mxfp8_block32) {
-        launch_wgemm_mxfp8_fmt<ExpertFormat::mxfp8_block32, k_mode>(split, tr, soft, grid, stream,
+    if (fmt == QuantFormat::mxfp8) {
+        launch_wgemm_mxfp8_fmt<QuantFormat::mxfp8, k_mode>(split, tr, soft, grid, stream, g);
+    } else if (fmt == QuantFormat::mxfp8_block32) {
+        launch_wgemm_mxfp8_fmt<QuantFormat::mxfp8_block32, k_mode>(split, tr, soft, grid, stream,
                                                                     g);
     } else {
-        launch_wgemm_mxfp8_fmt<ExpertFormat::fp8_block, k_mode>(split, tr, soft, grid, stream, g);
+        launch_wgemm_mxfp8_fmt<QuantFormat::fp8_block, k_mode>(split, tr, soft, grid, stream, g);
     }
 }
 
 }  // namespace
 
-bool wgemm_mxfp8_120a_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
+bool wgemm_mxfp8_120a_supported(QuantFormat format, GateUpLayout layout, bool is_up,
                                 const LaunchConfig& policy, const Shape& shape) noexcept {
     if (!policy.block_scaled_mma) return false;
-    if (is_up && (layout == GateUpLayout::nongated || shape.act != MoeAct::swiglu)) return false;
-    if (format != ExpertFormat::mxfp8 && format != ExpertFormat::mxfp8_block32 &&
-        format != ExpertFormat::fp8_block) {
+    if (is_up && (layout == GateUpLayout::nongated || shape.act != Activation::swiglu)) return false;
+    if (format != QuantFormat::mxfp8 && format != QuantFormat::mxfp8_block32 &&
+        format != QuantFormat::fp8_block) {
         return false;
     }
-    if (is_up && (format == ExpertFormat::mxfp8_block32 || format == ExpertFormat::fp8_block) &&
+    if (is_up && (format == QuantFormat::mxfp8_block32 || format == QuantFormat::fp8_block) &&
         layout != GateUpLayout::split) {
         return false;
     }
     const int k = is_up ? shape.hidden : shape.inter;
     const int n = is_up ? (2 * shape.inter) : shape.hidden;
     if (k <= 0 || n <= 0 || (k % 128) != 0 || (n % k_tn) != 0) return false;
-    if (format == ExpertFormat::fp8_block && ((shape.hidden % 128) != 0 || (shape.inter % 128) != 0)) {
+    if (format == QuantFormat::fp8_block && ((shape.hidden % 128) != 0 || (shape.inter % 128) != 0)) {
         return false;
     }
     return fast_smem_fits(policy, WgemmMxfp8Cfg<128>::k_smem_bytes);

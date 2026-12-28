@@ -2,7 +2,7 @@
 #include "l0_harness.h"
 
 #include "cuda/graph.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
@@ -72,19 +72,19 @@ struct WeightBundle {
 };
 
 WeightBundle make_native_weights(const DeviceArray<uint16_t>& w_bf16_dev, int rows, int cols,
-                                 weights::DenseFormat fmt, Stream stream) {
+                                 weights::QuantFormat fmt, Stream stream) {
     WeightBundle b{};
     b.desc.rows = rows;
     b.desc.cols = cols;
     b.desc.format = fmt;
-    if (fmt == weights::DenseFormat::bf16) {
+    if (fmt == weights::QuantFormat::bf16) {
         b.data = DeviceArray<uint8_t>(sz(rows, cols) * sizeof(uint16_t));
         CUDA_CHECK(cudaMemcpyAsync(b.data.get(), w_bf16_dev.get(), b.data.bytes(),
                                    cudaMemcpyDeviceToDevice, stream));
     } else {
         b.data = DeviceArray<uint8_t>(sz(rows, cols));
         b.scales = DeviceArray<float>(sz(rows));
-        if (fmt == weights::DenseFormat::int8) {
+        if (fmt == weights::QuantFormat::int8) {
             dense::quantize_int8_rows(w_bf16_dev.get(), rows, cols, b.data.get(), b.scales.get(),
                                       stream);
         } else {
@@ -182,11 +182,12 @@ void compute_ref_logits_and_argmax(const GpuContext& ctx, int m, int rows, int c
             }
         }
     } else {
+        TestQ8Workspace q8_ws(ctx.stream.get());
         DeviceArray<float> ref_dev(sz(m, rows));
         for (int m0 = 0; m0 < m; m0 += 8) {
             const int bm = std::min(8, m - m0);
             dense::gemv(x_dev.get() + sz(m0, cols), bm, cols, w_desc, ref_dev.get() + sz(m0, rows),
-                        ctx.facts, ctx.paths, ctx.stream.get());
+                        ctx.facts, ctx.paths, ctx.stream.get(), q8_ws.view());
         }
         ctx.sync();
         ref_logits = ref_dev.download();
@@ -226,7 +227,7 @@ std::vector<float> make_boosted_queries(Rng& rng, int m, int rows, int cols,
     return x;
 }
 
-std::vector<float> decode_s8tc_ref_f32(weights::DenseFormat fmt, const std::vector<uint8_t>& raw,
+std::vector<float> decode_s8tc_ref_f32(weights::QuantFormat fmt, const std::vector<uint8_t>& raw,
                                        int rows, int cols) {
     std::vector<float> out(sz(rows, cols), 0.0f);
     const std::size_t row_bytes = weights::storage_bytes(gguf_storage_of(fmt), sz(cols)).value();
@@ -234,8 +235,8 @@ std::vector<float> decode_s8tc_ref_f32(weights::DenseFormat fmt, const std::vect
     for (int r = 0; r < rows; ++r) {
         const uint8_t* rp = raw.data() + sz(r) * row_bytes;
         float* dst = out.data() + sz(r, cols);
-        if (fmt == weights::DenseFormat::q4_k || fmt == weights::DenseFormat::q5_k) {
-            const bool is_q5 = (fmt == weights::DenseFormat::q5_k);
+        if (fmt == weights::QuantFormat::q4_k || fmt == weights::QuantFormat::q5_k) {
+            const bool is_q5 = (fmt == weights::QuantFormat::q5_k);
             const std::size_t blk_sz = is_q5 ? sizeof(kernels::BlockQ5_K) : sizeof(kernels::BlockQ4_K);
             for (int b = 0; b < cols / 256; ++b) {
                 kernels::BlockQ4_K b4{};
@@ -260,7 +261,7 @@ std::vector<float> decode_s8tc_ref_f32(weights::DenseFormat fmt, const std::vect
                     }
                 }
             }
-        } else if (fmt == weights::DenseFormat::q6_k) {
+        } else if (fmt == weights::QuantFormat::q6_k) {
             for (int b = 0; b < cols / 256; ++b) {
                 kernels::BlockQ6_K blk{};
                 std::memcpy(&blk, rp + sz(b) * sizeof(blk), sizeof(blk));
@@ -314,13 +315,13 @@ void run_synthetic_suite(const GpuContext& ctx, bool fast) {
     SEPPIA_TEST_EQ(idx_s8.pass1_ctas, 256);
     SEPPIA_TEST_EQ(h.idx(188, head::pruned::MmaMode::s8).pass1_ctas, 376);
 
-    const std::vector<weights::DenseFormat> syn_fmts =
-        fast ? std::vector<weights::DenseFormat>{weights::DenseFormat::int8,
-                                                 weights::DenseFormat::bf16}
-             : std::vector<weights::DenseFormat>{weights::DenseFormat::int8,
-                                                 weights::DenseFormat::fp8,
-                                                 weights::DenseFormat::bf16};
-    for (weights::DenseFormat fmt : syn_fmts) {
+    const std::vector<weights::QuantFormat> syn_fmts =
+        fast ? std::vector<weights::QuantFormat>{weights::QuantFormat::int8,
+                                                 weights::QuantFormat::bf16}
+             : std::vector<weights::QuantFormat>{weights::QuantFormat::int8,
+                                                 weights::QuantFormat::fp8,
+                                                 weights::QuantFormat::bf16};
+    for (weights::QuantFormat fmt : syn_fmts) {
         WeightBundle wb = make_native_weights(w_bf16, rows, k_hidden, fmt, ctx.stream.get());
         if (!fast) head::pruned::build(wb.desc, idx_s8, ctx.stream.get());
         auto idx_s8_wide = h.idx(188, head::pruned::MmaMode::s8);
@@ -354,8 +355,9 @@ void run_synthetic_suite(const GpuContext& ctx, bool fast) {
                 for (int i = 0; i < m; ++i) SEPPIA_TEST_EQ(g_vec[sz(i)], r_vec[sz(i)]);
             }
 
+            TestQ8Workspace q8_ws(ctx.stream.get());
             dense::gemv(x_dev.get(), m, k_hidden, wb.desc, h.ref_logits.get(), ctx.facts, ctx.paths,
-                        ctx.stream.get());
+                        ctx.stream.get(), q8_ws.view());
             ctx.sync();
             const auto logits_host = h.ref_logits.download();
             for (int top_k : k_list) {
@@ -412,10 +414,10 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx, bool fast) {
     Rng rng(20261210);
     const int rows = fast ? 1024 : 4096;
     constexpr int cols = 2048;
-    const DenseMat dm = make_dense(rng, rows, cols, weights::DenseFormat::q6_k, 0.08, true, 13, 77, GgufProfile::pruned);
+    const DenseMat dm = make_dense(rng, rows, cols, weights::QuantFormat::q6_k, 0.08, true, 13, 77, GgufProfile::pruned);
     const weights::Dense w_desc = dm.desc();
     const std::vector<float> w_f32 = dm.ref_f32(),
-                             w_s8_f32 = decode_s8tc_ref_f32(weights::DenseFormat::q6_k, dm.raw_host, rows, cols);
+                             w_s8_f32 = decode_s8tc_ref_f32(weights::QuantFormat::q6_k, dm.raw_host, rows, cols);
 
     PrunedHarness h(rows, cols, false);
     auto idx = h.idx();
@@ -592,7 +594,7 @@ void verify_active_prefix(const GpuContext& ctx, const DeviceArray<uint16_t>& x,
 }
 
 void test_active_topk_formats(const GpuContext& ctx, bool fast) {
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
     constexpr int rows = 257;
     constexpr int cols = 512;
     constexpr int m = 8;
@@ -660,7 +662,7 @@ void test_pruned_topk_plan(const GpuContext& ctx, const DeviceArray<uint16_t>& x
         reject(bad, h.ws());
     }
     auto bad = idx;
-    bad.format = weights::DenseFormat::bf16;
+    bad.format = weights::QuantFormat::bf16;
     reject(bad, h.ws());
     bad = idx;
     bad.layout = weights::DenseLayout::s8tc_16x32;
@@ -768,7 +770,7 @@ void test_active_topk_row_matrix(const GpuContext& ctx, bool fast) {
     w.scales = scales.get();
     w.rows = rows;
     w.cols = cols;
-    w.format = weights::DenseFormat::q8_0;
+    w.format = weights::QuantFormat::q8_0;
 
     std::vector<float> x(sz(max_m, cols));
     for (float& v : x) v = static_cast<float>(static_cast<int>(rng.next() % 13) - 6);
@@ -836,7 +838,7 @@ void verify_pruned_exactness(const GpuContext& ctx, Rng& rng, const weights::Den
 }
 
 void run_synthetic_all_formats_suite(const GpuContext& ctx, bool fast) {
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
     Rng rng(20261215);
     const int rows = fast ? 512 : 1024;
     const std::vector<int> col_list = fast ? std::vector<int>{2048} : std::vector<int>{2048, 2304};
@@ -928,7 +930,7 @@ void run_multi_width_suite(GpuContext& ctx, bool fast) {
         SEPPIA_TEST_CHECK(head::pruned::is_supported_cols(cols));
         std::vector<float> w_f32 = randn(rng, sz(rows, cols), 0.04);
         DeviceArray<uint16_t> w_bf16(to_bf16(w_f32));
-        WeightBundle wb = make_native_weights(w_bf16, rows, cols, weights::DenseFormat::bf16,
+        WeightBundle wb = make_native_weights(w_bf16, rows, cols, weights::QuantFormat::bf16,
                                               ctx.stream.get());
         PrunedHarness h(rows, cols, true);
         auto idx = h.idx();
@@ -999,7 +1001,7 @@ void run_unspecialized_width_batch_suite(const GpuContext& ctx, bool fast) {
             for (std::size_t i = 0; i < w_ref.size(); ++i) w_ref[i] = bf16_to_f32(w_bf16_h[i]);
             const DeviceArray<uint16_t> w_bf16_dev(w_bf16_h);
             WeightBundle wb = make_native_weights(w_bf16_dev, rows, cols,
-                                                  weights::DenseFormat::bf16, ctx.stream.get());
+                                                  weights::QuantFormat::bf16, ctx.stream.get());
             PrunedHarness h(rows, cols, false, 8);
 
             for (head::pruned::MmaMode mode :
@@ -1052,7 +1054,7 @@ void run_unspecialized_width_batch_suite(const GpuContext& ctx, bool fast) {
 }
 
 void run_wide_batch_suite(const GpuContext& ctx, bool fast) {
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
     VramScope vram;
     {
     Rng rng(20261216);
@@ -1071,7 +1073,7 @@ void run_wide_batch_suite(const GpuContext& ctx, bool fast) {
     const float nv_gscale = 0.05f;
     std::vector<float> nv_ref(sz(rows, cols));
     for (int r = 0; r < rows; ++r) {
-        model::dequant_nvfp4_native_row_f32(
+        weights::dequant_nvfp4_native_row_f32(
             &nv_codes[sz(r, cols / 2)], &nv_scales[sz(r, cols / 16)], cols,
             &nv_ref[sz(r, cols)], nv_gscale);
     }
@@ -1102,12 +1104,13 @@ void run_wide_batch_suite(const GpuContext& ctx, bool fast) {
                 DeviceArray<uint16_t> x_dev(x_bf16);
                 std::vector<float> ref_logits(sz(m, rows));
                 if (use_gemv_ref) {
+                    TestQ8Workspace q8_ws(ctx.stream.get());
                     DeviceArray<float> d_ref(sz(m, rows));
                     for (int off = 0; off < m; off += 8) {
                         const int cur = std::min(8, m - off);
                         dense::gemv(x_dev.get() + sz(off, cols), cur, cols, desc,
                                     d_ref.get() + sz(off, rows), ctx.facts, ctx.paths,
-                                    ctx.stream.get());
+                                    ctx.stream.get(), q8_ws.view());
                     }
                     ctx.sync();
                     ref_logits = d_ref.download();
@@ -1243,12 +1246,12 @@ void run_adversarial_nonfinite_suite(const GpuContext& ctx, bool fast) {
         const std::vector<uint16_t> x_bf16 = to_bf16(x_f32);
         const DeviceArray<uint16_t> x_dev(x_bf16);
 
-        const std::vector<weights::DenseFormat> adv_fmts =
-            fast ? std::vector<weights::DenseFormat>{weights::DenseFormat::fp8}
-                 : std::vector<weights::DenseFormat>{weights::DenseFormat::fp8,
-                                                     weights::DenseFormat::int8,
-                                                     weights::DenseFormat::bf16};
-        for (weights::DenseFormat fmt : adv_fmts) {
+        const std::vector<weights::QuantFormat> adv_fmts =
+            fast ? std::vector<weights::QuantFormat>{weights::QuantFormat::fp8}
+                 : std::vector<weights::QuantFormat>{weights::QuantFormat::fp8,
+                                                     weights::QuantFormat::int8,
+                                                     weights::QuantFormat::bf16};
+        for (weights::QuantFormat fmt : adv_fmts) {
             WeightBundle wb = make_native_weights(w_bf16, rows, cols, fmt, ctx.stream.get());
             DeviceArray<uint16_t> w_dq_dev(sz(rows, cols));
             dense::dequant_rows(wb.desc, w_dq_dev.get(), ctx.stream.get(), rows);
@@ -1340,7 +1343,7 @@ void run_wide_non_mult4_and_graph_stress_suite(const GpuContext& ctx, bool fast)
         const std::vector<float> w_f32 = randn(rng, sz(rows, cols), 0.12);
         const DeviceArray<uint16_t> w_bf16(to_bf16(w_f32));
         WeightBundle wb =
-            make_native_weights(w_bf16, rows, cols, weights::DenseFormat::int8, ctx.stream.get());
+            make_native_weights(w_bf16, rows, cols, weights::QuantFormat::int8, ctx.stream.get());
 
         DeviceArray<uint16_t> w_dq_dev(sz(rows, cols));
         dense::dequant_rows(wb.desc, w_dq_dev.get(), ctx.stream.get(), rows);
@@ -1467,7 +1470,7 @@ void test_pruned_argmax_max_prob_matrix(const GpuContext& ctx, bool fast) {
         }
         DeviceArray<uint16_t> w_bf16_dev(w_bf16_h);
         WeightBundle wb =
-            make_native_weights(w_bf16_dev, rows, cols, weights::DenseFormat::bf16, ctx.stream.get());
+            make_native_weights(w_bf16_dev, rows, cols, weights::QuantFormat::bf16, ctx.stream.get());
 
         PrunedHarness h(rows, cols, true, 16);
         DeviceArray<float> got_probs(16);
@@ -1517,8 +1520,9 @@ void test_pruned_argmax_max_prob_matrix(const GpuContext& ctx, bool fast) {
                     const std::vector<uint16_t> x_bf16 = to_bf16(x_f32);
                     DeviceArray<uint16_t> x_dev(x_bf16);
 
+                    TestQ8Workspace q8_ws(ctx.stream.get());
                     dense::gemv(x_dev.get(), m, cols, wb.desc, h.ref_logits.get(), ctx.facts,
-                                ctx.paths, ctx.stream.get());
+                                ctx.paths, ctx.stream.get(), q8_ws.view());
                     head::pruned::argmax(x_dev.get(), m, wb.desc, idx, h.ref_out.get(), h.ws(),
                                          ctx.stream.get(), nullptr, softcap, nullptr);
                     head::pruned::argmax(x_dev.get(), m, wb.desc, idx, h.got_out.get(), h.ws(),
@@ -1645,7 +1649,7 @@ void test_pruned_argmax_vocab_limit(const GpuContext& ctx, bool fast) {
     DeviceArray<uint16_t> w_dev(to_bf16(w_f32));
     DeviceArray<uint16_t> x_dev(to_bf16(x_f32));
     WeightBundle wb =
-        make_native_weights(w_dev, rows, cols, weights::DenseFormat::bf16, ctx.stream.get());
+        make_native_weights(w_dev, rows, cols, weights::QuantFormat::bf16, ctx.stream.get());
     PrunedHarness h(rows, cols, true, 4);
     DeviceArray<float> d_prob(4);
     const auto mode = ctx.facts.cc_major < 10 ? head::pruned::MmaMode::b1_xor
@@ -1675,7 +1679,7 @@ void test_pruned_wide_cols_gt_8192(const GpuContext& ctx) {
     for (std::size_t i = 0; i < w_f32.size(); ++i) w_f32[i] = bf16_to_f32(w_bf16[i]);
     DeviceArray<uint16_t> w_dev(w_bf16);
     WeightBundle wb =
-        make_native_weights(w_dev, k_rows, k_cols, weights::DenseFormat::bf16, ctx.stream.get());
+        make_native_weights(w_dev, k_rows, k_cols, weights::QuantFormat::bf16, ctx.stream.get());
     SEPPIA_TEST_CHECK(head::pruned::supports_weights(wb.desc));
 
     PrunedHarness h(k_rows, k_cols, true, 4);
@@ -1711,7 +1715,7 @@ void test_pruned_chunked_rows_16_and_32(const GpuContext& ctx) {
     for (std::size_t i = 0; i < w_f32.size(); ++i) w_f32[i] = bf16_to_f32(w_bf16[i]);
     DeviceArray<uint16_t> w_dev(w_bf16);
     WeightBundle wb =
-        make_native_weights(w_dev, k_rows, k_cols, weights::DenseFormat::bf16, ctx.stream.get());
+        make_native_weights(w_dev, k_rows, k_cols, weights::QuantFormat::bf16, ctx.stream.get());
 
     PrunedHarness h(k_rows, k_cols, false, head::pruned::k_max_rows);
     auto idx = h.idx(ctx.facts.sms);
@@ -1766,7 +1770,6 @@ int main(int argc, char** argv) {
     }
     return seppia::test::run("kernels_pruned_unembed", [fast] {
         GpuContext ctx;
-        TestQ8Workspace q8_ws(ctx.stream.get());
         run_synthetic_suite(ctx, fast);
         run_synthetic_q6k_2048_suite(ctx, fast);
         run_synthetic_all_formats_suite(ctx, fast);

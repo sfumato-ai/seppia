@@ -1,7 +1,7 @@
 #include "models/deepseek/dspark.h"
 
 #include "core/check.h"
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "core/convert.h"
 #include "cuda/check.h"
 #include "core/json.h"
@@ -12,8 +12,8 @@
 #include "kernels/moe/moe.h"
 #include "kernels/norm/mhc.h"
 #include "kernels/norm/norm.h"
-#include "models/common/nvfp4_reorder.h"
-#include "models/common/weight_layout.h"
+#include "weights/nvfp4_reorder.h"
+#include "weights/weight_layout.h"
 #include "models/deepseek/engram.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -62,8 +62,8 @@ uint64_t fnv1a_bytes(const void* data, std::size_t n, uint64_t seed = 1469598103
     return h;
 }
 
-std::vector<std::byte> read_tensor_host(const checkpoint::Bundle& bundle,
-                                        const checkpoint::TensorInfo& entry) {
+std::vector<std::byte> read_tensor_host(const weights::checkpoint::Bundle& bundle,
+                                        const weights::checkpoint::TensorInfo& entry) {
     return bundle.read_bytes(entry.name);
 }
 
@@ -78,31 +78,31 @@ void* upload_raw(std::vector<cuda::DeviceBuffer>& bufs, const void* src, std::si
     return ptr;
 }
 
-const float* upload_f32_tensor(const checkpoint::Bundle& bundle, const std::string& name,
+const float* upload_f32_tensor(const weights::checkpoint::Bundle& bundle, const std::string& name,
                                std::vector<cuda::DeviceBuffer>& bufs, Stream stream) {
-    const checkpoint::TensorInfo* e = bundle.find(name);
+    const weights::checkpoint::TensorInfo* e = bundle.find(name);
     if (e == nullptr) return nullptr;
-    const auto f32 = model::read_tensor_f32(bundle, *e);
+    const auto f32 = weights::read_tensor_f32(bundle, *e);
     return static_cast<const float*>(
         upload_raw(bufs, f32.data(), f32.size() * sizeof(float), stream));
 }
 
-weights::Dense upload_dense_bf16(const checkpoint::Bundle& bundle, const std::string& name,
+weights::Dense upload_dense_bf16(const weights::checkpoint::Bundle& bundle, const std::string& name,
                                  std::vector<cuda::DeviceBuffer>& bufs, Stream stream) {
-    const checkpoint::TensorInfo* e = bundle.find(name);
+    const weights::checkpoint::TensorInfo* e = bundle.find(name);
     if (e == nullptr) return {};
     weights::Dense d{};
-    const std::span<const int64_t> shape = model::effective_tensor_shape(*e, 2);
+    const std::span<const int64_t> shape = weights::effective_tensor_shape(*e, 2);
     const bool is_gguf = (e->source_container == weights::Container::gguf);
     d.rows = shape.size() >= 2 ? static_cast<int>(is_gguf ? shape[1] : shape[0])
                                : (shape.size() == 1 ? static_cast<int>(shape[0]) : 1);
     d.cols = shape.size() >= 2 ? static_cast<int>(is_gguf ? shape[0] : shape[1]) : 1;
-    d.format = weights::DenseFormat::bf16;
+    d.format = weights::QuantFormat::bf16;
     if (e->storage == weights::Storage::bf16) {
         auto raw = read_tensor_host(bundle, *e);
         d.data = upload_raw(bufs, raw.data(), raw.size(), stream);
     } else {
-        const std::vector<float> vals = model::read_tensor_f32(bundle, *e);
+        const std::vector<float> vals = weights::read_tensor_f32(bundle, *e);
         std::vector<uint16_t> bf(vals.size());
         for (std::size_t i = 0; i < vals.size(); ++i) bf[i] = f32_to_bf16(vals[i]);
         d.data = upload_raw(bufs, bf.data(), bf.size() * sizeof(uint16_t), stream);
@@ -110,14 +110,14 @@ weights::Dense upload_dense_bf16(const checkpoint::Bundle& bundle, const std::st
     return d;
 }
 
-weights::Dense upload_dense(const checkpoint::Bundle& bundle, const std::string& name,
+weights::Dense upload_dense(const weights::checkpoint::Bundle& bundle, const std::string& name,
                             std::vector<cuda::DeviceBuffer>& bufs, Stream stream) {
-    const checkpoint::TensorInfo* e = bundle.find(name);
+    const weights::checkpoint::TensorInfo* e = bundle.find(name);
     if (e == nullptr) return {};
-    const auto qfmt = model::storage_to_dense(e->storage);
+    const auto qfmt = weights::storage_to_dense(e->storage);
     if (qfmt.has_value() && !weights::is_float_storage(e->storage)) {
         weights::Dense d{};
-        const std::span<const int64_t> shape = model::effective_tensor_shape(*e, 2);
+        const std::span<const int64_t> shape = weights::effective_tensor_shape(*e, 2);
         const bool is_gguf = (e->source_container == weights::Container::gguf);
         d.rows = shape.size() >= 2 ? static_cast<int>(is_gguf ? shape[1] : shape[0])
                                    : (shape.size() == 1 ? static_cast<int>(shape[0]) : 1);
@@ -202,7 +202,7 @@ std::unique_ptr<DSparkWeights> load_dspark_weights(const std::filesystem::path& 
                                                    const ModelConfig& cfg,
                                                    const draft::Settings& settings,
                                                    const gpu::Facts& /*facts*/, Stream stream) {
-    checkpoint::Bundle bundle(weights_path);
+    weights::checkpoint::Bundle bundle(weights_path);
     SEPPIA_CHECK(bundle.find("mtp.main_proj.weight") != nullptr &&
                      bundle.find("mtp.0.hc_attn.fn.weight") != nullptr,
                  "deepseek::load_dspark_weights: checkpoint has no DSpark/MTP weights");
@@ -229,14 +229,14 @@ std::unique_ptr<DSparkWeights> load_dspark_weights(const std::filesystem::path& 
         cfg.routed_scaling_factor > 0.0f ? cfg.routed_scaling_factor : k_routed_scaling_factor;
 
     if (const auto* gw = bundle.find("mtp.0.mlp.gate.weight")) {
-        const auto shape = model::effective_tensor_shape(*gw, 2);
+        const auto shape = weights::effective_tensor_shape(*gw, 2);
         const bool is_gguf = (gw->source_container == weights::Container::gguf);
         const int64_t rows = shape.size() >= 2 ? (is_gguf ? shape[1] : shape[0])
                                                : (shape.empty() ? 0 : shape[0]);
         if (rows > 0) out->experts = static_cast<int>(rows);
     }
     if (const auto* w2 = bundle.find("mtp.0.mlp.experts.w2.weight")) {
-        const auto shape = model::effective_tensor_shape(*w2, 3);
+        const auto shape = weights::effective_tensor_shape(*w2, 3);
         const bool is_gguf = (w2->source_container == weights::Container::gguf);
         if (shape.size() >= 3) {
             const int64_t inter = is_gguf ? shape[0] : shape[2];
@@ -305,7 +305,7 @@ std::unique_ptr<DSparkWeights> load_dspark_weights(const std::filesystem::path& 
             if (gw->storage == weights::Storage::bf16) {
                 bf_bytes = read_tensor_host(bundle, *gw);
             } else {
-                const std::vector<float> vals = model::read_tensor_f32(bundle, *gw);
+                const std::vector<float> vals = weights::read_tensor_f32(bundle, *gw);
                 bf_bytes.resize(vals.size() * sizeof(uint16_t));
                 auto* dst = reinterpret_cast<uint16_t*>(bf_bytes.data());
                 for (std::size_t i = 0; i < vals.size(); ++i) dst[i] = f32_to_bf16(vals[i]);
@@ -331,8 +331,8 @@ std::unique_ptr<DSparkWeights> load_dspark_weights(const std::filesystem::path& 
         if (const auto* w13 = bundle.find(p + "mlp.experts.w13.weight")) {
             auto raw = read_tensor_host(bundle, *w13);
             const std::size_t exp_bytes = raw.size() / static_cast<std::size_t>(out->experts);
-            const auto efmt = model::storage_to_expert(w13->storage);
-            lw.experts.w13_format = efmt.value_or(weights::ExpertFormat::bf16);
+            const auto efmt = weights::storage_to_expert(w13->storage);
+            lw.experts.w13_format = efmt.value_or(weights::QuantFormat::bf16);
             lw.experts.gate_up = weights::GateUpLayout::split;
             lw.experts.w13 = !out->active_expert_ids.empty()
                                  ? upload_pruned_rows_raw(raw.data(), exp_bytes,
@@ -343,8 +343,8 @@ std::unique_ptr<DSparkWeights> load_dspark_weights(const std::filesystem::path& 
         if (const auto* w2 = bundle.find(p + "mlp.experts.w2.weight")) {
             auto raw = read_tensor_host(bundle, *w2);
             const std::size_t exp_bytes = raw.size() / static_cast<std::size_t>(out->experts);
-            const auto efmt = model::storage_to_expert(w2->storage);
-            lw.experts.w2_format = efmt.value_or(weights::ExpertFormat::bf16);
+            const auto efmt = weights::storage_to_expert(w2->storage);
+            lw.experts.w2_format = efmt.value_or(weights::QuantFormat::bf16);
             lw.experts.w2 = !out->active_expert_ids.empty()
                                 ? upload_pruned_rows_raw(raw.data(), exp_bytes,
                                                          out->active_expert_ids, out->gpu_bufs,

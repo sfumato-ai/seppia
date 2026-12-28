@@ -1904,7 +1904,7 @@ struct PlannerState {
             };
             const bool has_resident_vision = vision_modes.front() == VisionMode::resident;
             const bool has_enabled_vision = vision_modes.front() != VisionMode::off;
-            std::vector<weights::DenseFormat> drafter_formats;
+            std::vector<weights::QuantFormat> drafter_formats;
             for (const draft::Placement* draft : drafter_choices) {
                 if (draft == nullptr) continue;
                 if (std::ranges::find(drafter_formats, draft->format) == drafter_formats.end()) {

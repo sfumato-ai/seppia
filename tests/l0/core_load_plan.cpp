@@ -1,12 +1,12 @@
 #include "cuda/probe.h"
 #include "cuda/check.h"
-#include "core/gguf.h"
+#include "weights/io/gguf.h"
 #include "core/load_plan.h"
 #include "cuda/buffer.h"
 #include "core/os.h"
-#include "core/pack_v3.h"
+#include "weights/io/pack_v3.h"
 #include "core/perf.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "cuda/stream.h"
 #include "cuda/uploader.h"
 #include "gguf_writer.h"
@@ -193,28 +193,28 @@ void run_gpu_suite(bool fast_mode) {
 
     const fs::path gguf_path = tmp.child("a.gguf");
     gw.write_to(gguf_path);
-    const gguf::File gf(gguf_path);
+    const weights::gguf::File gf(gguf_path);
 
     const fs::path st_path = tmp.child("b.safetensors");
     const std::vector<float> st_vals(2048, -1.5f);
-    const safetensors::WriteTensor wt{
+    const weights::safetensors::WriteTensor wt{
         "t.st", weights::Storage::f32, {static_cast<int64_t>(st_vals.size())},
         std::as_bytes(std::span<const float>(st_vals))};
-    safetensors::write_file(st_path, std::span<const safetensors::WriteTensor>(&wt, 1));
-    const safetensors::File sf(st_path);
+    weights::safetensors::write_file(st_path, std::span<const weights::safetensors::WriteTensor>(&wt, 1));
+    const weights::safetensors::File sf(st_path);
 
     const fs::path pack_p1 = tmp.child("c-01.seppia");
     test::write_pack_v3_fixture(pack_p1, {{"sec0", big_raw, 0}, {"sec1", make_pattern_bytes(65536, 99), 1}});
-    const pack::PackFile pf(pack_p1);
+    const weights::pack::PackFile pf(pack_p1);
 
     {
         cuda::OwnedStream stream = cuda::OwnedStream::create();
         cuda::Uploader uploader(std::size_t{2} << 20, 8);
 
-        const gguf::TensorInfo& gti = gf.require("t.gg");
-        const safetensors::TensorInfo& sti = sf.require("t.st");
-        const pack::Section& psec0 = pf.require_section("sec0");
-        const pack::Section& psec1 = pf.require_section("sec1");
+        const weights::gguf::TensorInfo& gti = gf.require("t.gg");
+        const weights::safetensors::TensorInfo& sti = sf.require("t.st");
+        const weights::pack::Section& psec0 = pf.require_section("sec0");
+        const weights::pack::Section& psec1 = pf.require_section("sec1");
 
         cuda::DeviceBuffer d_gg(gti.bytes);
         cuda::DeviceBuffer d_gg_reuse(gti.bytes);
@@ -347,7 +347,7 @@ void run_gpu_suite(bool fast_mode) {
         test::ScopedEnv pin0("SEPPIA_HOST_PIN_LIMIT_MB", "0");
         test::ScopedEnv ram4("SEPPIA_HOST_RAM_MB", "4");
         cuda::OwnedStream stream = cuda::OwnedStream::create();
-        const gguf::TensorInfo& gti = gf.require("t.gg");
+        const weights::gguf::TensorInfo& gti = gf.require("t.gg");
         cuda::DeviceBuffer d_gg(gti.bytes);
         cuda::Uploader uploader(std::size_t{2} << 20, 2);
         load::LoadPlan plan;
@@ -373,7 +373,7 @@ void run_gpu_suite(bool fast_mode) {
             s1 = cuda::OwnedStream::create();
             d1 = cuda::DeviceBuffer(65536);
         }
-        const pack::Section& psec1 = pf.require_section("sec1");
+        const weights::pack::Section& psec1 = pf.require_section("sec1");
         load::LoadPlan plan;
         plan.append_reusing(
             load::LoadItem{psec1.mapped, psec1.offset, psec1.bytes, load::DstKind::device, d0.data(), 0});
@@ -394,7 +394,7 @@ void run_gpu_suite(bool fast_mode) {
 
     {
         cuda::OwnedStream stream = cuda::OwnedStream::create();
-        const gguf::TensorInfo& gti = gf.require("t.gg");
+        const weights::gguf::TensorInfo& gti = gf.require("t.gg");
         cuda::DeviceBuffer d_gg(gti.bytes);
         cuda::Uploader uploader(std::size_t{2} << 20, 2);
 

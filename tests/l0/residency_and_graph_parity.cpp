@@ -322,7 +322,7 @@ void verify_vmm_heap_residency(const GpuContext& ctx) {
     }
 }
 
-void verify_graph_and_park_restore_parity(const GpuContext& ctx) {
+void verify_graph_and_park_restore_parity(const GpuContext& ctx, weights::Q8WorkspaceView q8_ws) {
     constexpr int k_hidden = 512;
     constexpr int k_inter = 1024;
     constexpr int k_max_m = 4;
@@ -353,22 +353,21 @@ void verify_graph_and_park_restore_parity(const GpuContext& ctx) {
     w_fc1.scales = d_fc1_sc.get();
     w_fc1.rows = 2 * k_inter;
     w_fc1.cols = k_hidden;
-    w_fc1.format = weights::DenseFormat::int8;
+    w_fc1.format = weights::QuantFormat::int8;
 
     weights::Dense w_fc2{};
     w_fc2.data = d_fc2_i8.get();
     w_fc2.scales = d_fc2_sc.get();
     w_fc2.rows = k_hidden;
     w_fc2.cols = k_inter;
-    w_fc2.format = weights::DenseFormat::int8;
+    w_fc2.format = weights::QuantFormat::int8;
 
-    const nn::RmsNorm<__nv_bfloat16> norm{
-        reinterpret_cast<const __nv_bfloat16*>(d_nw_bf16.get()), 1e-6f};
+    const nn::RmsNorm<Bf16> norm{reinterpret_cast<const Bf16*>(d_nw_bf16.get()), 1e-6f};
     const nn::Mlp mlp{
         .fc1 = nn::Linear{w_fc1, nullptr, &ctx.facts, &ctx.paths},
         .up = {},
         .fc2 = nn::Linear{w_fc2, nullptr, &ctx.facts, &ctx.paths},
-        .act = nn::Activation::swiglu,
+        .act = Activation::swiglu,
     };
 
     DeviceArray<uint16_t> d_x(to_bf16(x_f));
@@ -385,7 +384,8 @@ void verify_graph_and_park_restore_parity(const GpuContext& ctx) {
     cuda::Arena scratch(scratch_bytes);
 
     auto run_forward = [&](int m) {
-        nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
+        nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get(), {},
+                                  q8_ws);
         auto sc = c.scope();
         const nn::Tensor<const __nv_bfloat16> tx{
             reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m, k_hidden};
@@ -514,13 +514,13 @@ int main() {
         GpuContext ctx;
         TestQ8Workspace q8_ws(ctx.stream.get());
         // Warm CUDA context + cuBLASLt singleton handles before capturing steady-state VramScope baseline.
-        verify_graph_and_park_restore_parity(ctx);
+        verify_graph_and_park_restore_parity(ctx, q8_ws.view());
         ctx.sync();
 
         VramScope vram;
         verify_graph_admission(ctx);
         verify_vmm_heap_residency(ctx);
-        verify_graph_and_park_restore_parity(ctx);
+        verify_graph_and_park_restore_parity(ctx, q8_ws.view());
         ctx.sync();
         vram.check_clean("residency_and_graph_parity");
 

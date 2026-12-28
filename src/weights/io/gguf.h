@@ -14,7 +14,7 @@
 #include <variant>
 #include <vector>
 
-namespace seppia::gguf {
+namespace seppia::weights::gguf {
 
 inline constexpr uint32_t k_version_v3 = 3;
 inline constexpr std::size_t k_default_alignment_bytes = 32;
@@ -150,4 +150,4 @@ class File {
     StringMap<std::size_t> index_;
 };
 
-}  // namespace seppia::gguf
+}  // namespace seppia::weights::gguf

@@ -151,6 +151,7 @@ namespace seppia::models::inkling2 {
 std::string lora_expert_key(int layer, std::string_view proj);
 std::vector<lora::Linear> lora_linears(int emb_rows,
                                        const ArchParams& arch = ArchParams::production());
-lora::KeyOps lora_policy(std::string expected_arch = {}, const ArchParams* arch = nullptr);
+lora::AliasTable lora_aliases(std::string expected_arch = {},
+                              const ArchParams& arch = ArchParams::production());
 
 }  // namespace seppia::models::inkling2

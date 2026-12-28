@@ -86,7 +86,8 @@ class MtpBackend {
                    const int64_t* batch_rope_off_dev, int draft_vocab, bool stochastic) const;
     draft::Proposal make_proposal(int produced, bool stochastic, int draft_vocab) const noexcept;
     nn::Ctx scratch_ctx(Stream s) noexcept {
-        return nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
+        return nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s, {},
+                             {rt_.q8_workspace().data(), rt_.q8_workspace().bytes()});
     }
     std::size_t extra_workspace_bytes() const noexcept {
         return fixed_arena_.capacity_bytes() + scratch_arena_.capacity_bytes();
@@ -96,8 +97,10 @@ class MtpBackend {
     Model& rt() noexcept { return rt_; }
     const Model& rt() const noexcept { return rt_; }
     int32_t* dev_draft_tokens() noexcept { return dev_draft_tokens_; }
-    nn::TapScalar* dev_h_cur() noexcept { return dev_h_cur_; }
-    nn::TapScalar* dev_embed_stage() noexcept { return dev_embed_stage_; }
+    nn::TapScalar* dev_h_cur() noexcept { return reinterpret_cast<nn::TapScalar*>(dev_h_cur_); }
+    nn::TapScalar* dev_embed_stage() noexcept {
+        return reinterpret_cast<nn::TapScalar*>(dev_embed_stage_);
+    }
 
   private:
     int32_t image_token_id() const noexcept;

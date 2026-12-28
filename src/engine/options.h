@@ -1,6 +1,6 @@
 #pragma once
 
-#include "edit/edit.h"
+#include "weights/edit.h"
 #include "engine/sources.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/registry.h"
@@ -66,7 +66,7 @@ Options options_from_env(Options base = {});
 void validate_options(const Options& options);
 ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
                                 const ModelConfig& model = {});
-weights::Policy resolve_weight_policy(const Options& options, weights::DenseFormat base_dense,
+weights::Policy resolve_weight_policy(const Options& options, weights::QuantFormat base_dense,
                                       bool is_embed_host, const ModelConfig& model = {});
 std::optional<std::filesystem::path> discover_drafter_path(const ResolvedOptions& resolved,
                                                            const models::DetectedModel& detected,
@@ -108,7 +108,7 @@ struct MemoryPlanResult {
     Sources sources{};
     gpu::MemoryPlan plan{};
     gpu::ModelFootprint footprint{};
-    edit::ParsedPlan edit{};
+    weights::ParsedEditPlan edit{};
     ResolvedOptions resolved{};
     models::DetectedModel detected{};
     gpu::Facts facts{};

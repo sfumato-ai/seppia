@@ -6,6 +6,7 @@
 #include "core/perf.h"
 #include "models/nemochonk/arch.h"
 #include "models/nemochonk/names.h"
+#include "weights/tile_layout.h"
 
 #include <algorithm>
 #include <array>
@@ -168,21 +169,52 @@ bool has_disk_space_bytes(const std::filesystem::path& dir, std::size_t need_byt
     return is_dir_writable(dir);
 }
 
-std::optional<lora::Alias> resolve_lora_alias_cb(const void* ctx, std::string_view raw_key) {
-    const auto* sched = static_cast<const Schedule*>(ctx);
-    const std::string_view stripped = lora::strip_prefixes(raw_key);
-    if (stripped.starts_with("blk.")) {
-        return lora::Alias{.target_key = std::string(stripped), .row_offset = 0};
+lora::AliasTable build_lora_alias_table(const ArchConfig& arch) {
+    lora::AliasTable aliases{};
+    aliases.expected_arch = "nemochonk";
+    auto add = [&](const std::string& from, const std::string& to) {
+        aliases.exact_aliases[from] = lora::Alias{to, 0, false};
+    };
+    add("tok_embeddings", "token_embd");
+    add("mm_embeddings.tok_embeddings", "token_embd");
+    add("token_embd", "token_embd");
+    add("output", "output");
+    for (int b = 0; b < arch.schedule.num_blocks(); ++b) {
+        const std::string pfx = "blk." + std::to_string(b) + ".";
+        for (std::string_view leaf : {"attn_q", "attn_k", "attn_v", "attn_gate", "ssm_alpha",
+                                      "ssm_beta", "attn_output", "indexer.attn_q_b",
+                                      "indexer.attn_k", "indexer.proj", "ffn_up", "ffn_down",
+                                      "ffn_latent_down", "ffn_latent_up", "ffn_up_shexp",
+                                      "ffn_down_shexp", "ffn_up_exps", "ffn_down_exps"}) {
+            const std::string k = pfx + std::string(leaf);
+            add(k, k);
+        }
     }
-    const std::string with_w = std::string(stripped) + ".weight";
-    const auto mapped = map_safetensors_key(with_w, *sched);
-    if (mapped.has_value() && !mapped->is_ignored && !mapped->canonical.empty()) {
-        return lora::Alias{
-            .target_key = std::string(lora::strip_weight_suffix(mapped->canonical)),
-            .row_offset = 0,
-        };
+    for (std::size_t sub = 0; sub < arch.schedule.sublayer_to_block.size(); ++sub) {
+        const int b = arch.schedule.sublayer_to_block[sub];
+        const std::string lp = "layers." + std::to_string(sub) + ".";
+        const std::string bp = "blk." + std::to_string(b) + ".";
+        add(lp + "attention.wq", bp + "attn_q");
+        add(lp + "attention.wk", bp + "attn_k");
+        add(lp + "attention.wv", bp + "attn_v");
+        add(lp + "attention.wo", bp + "attn_output");
+        add(lp + "attention.wo_gate", bp + "attn_gate");
+        add(lp + "attention.w_decay", bp + "ssm_alpha");
+        add(lp + "attention.w_beta", bp + "ssm_beta");
+        add(lp + "attention.indexer.wq_b", bp + "indexer.attn_q_b");
+        add(lp + "attention.indexer.wk", bp + "indexer.attn_k");
+        add(lp + "attention.indexer.weights_proj", bp + "indexer.proj");
+        add(lp + "ffn.ffn.w1", bp + "ffn_up");
+        add(lp + "ffn.ffn.w2", bp + "ffn_down");
+        add(lp + "feed_forward.w1", bp + "ffn_up");
+        add(lp + "feed_forward.w2", bp + "ffn_down");
+        add(lp + "gate", bp + "ffn_gate_inp");
+        add(lp + "routed_expert_down_proj", bp + "ffn_latent_down");
+        add(lp + "routed_expert_up_proj", bp + "ffn_latent_up");
+        add(lp + "shared_experts.w1", bp + "ffn_up_shexp");
+        add(lp + "shared_experts.w2", bp + "ffn_down_shexp");
     }
-    return std::nullopt;
+    return aliases;
 }
 
 std::vector<lora::Linear> build_lora_linear_table(const ArchConfig& arch) {
@@ -239,12 +271,9 @@ std::vector<lora::Linear> build_lora_linear_table(const ArchConfig& arch) {
 }  // namespace
 
 lora::Stack open_adapters(const ArchConfig& arch, lora::AdapterFiles files) {
-    lora::KeyOps policy{};
-    policy.ctx = &arch.schedule;
-    policy.alias = &resolve_lora_alias_cb;
-    policy.expected_arch = "nemochonk";
-    auto stack = lora::open_folded(files, build_lora_linear_table(arch), std::move(policy));
-    for (const auto& target : lora::matched_targets(stack, lora::Apply::fold)) {
+    const lora::AliasTable aliases = build_lora_alias_table(arch);
+    auto stack = lora::open_folded(files, build_lora_linear_table(arch), &aliases);
+    for (const auto& target : lora::matched_targets(stack)) {
         if (target.find("ffn_up_exps") != std::string::npos ||
             target.find(".experts.up_proj") != std::string::npos) {
             throw std::invalid_argument(
@@ -277,12 +306,12 @@ bool validate_repacked_mxfp4_header(const os::MappedFile& mf,
 }
 
 kernels::ExpertLayout resolve_spilled_mxfp4_w2_layout(bool is_gguf, bool is_file_mmap,
-                                                      kernels::ExpertFormat w13_format,
-                                                      kernels::ExpertFormat w2_format, int hidden,
+                                                      kernels::QuantFormat w13_format,
+                                                      kernels::QuantFormat w2_format, int hidden,
                                                       int inter,
                                                       bool& noted_gguf_mmap_fallback) noexcept {
-    if (w13_format != kernels::ExpertFormat::mxfp4 ||
-        w2_format != kernels::ExpertFormat::mxfp4 || hidden <= 0 || inter <= 0 ||
+    if (w13_format != kernels::QuantFormat::mxfp4 ||
+        w2_format != kernels::QuantFormat::mxfp4 || hidden <= 0 || inter <= 0 ||
         (hidden % 128) != 0 || (inter % 32) != 0) {
         return kernels::ExpertLayout::row_major;
     }
@@ -460,32 +489,6 @@ void gdp_neg_exp_a_log(const float* a_log, float* out, int n) {
             throw std::runtime_error("nemochonk: overflow in GDP -exp(A_log)");
         }
         out[i] = val;
-    }
-}
-
-void repack_mxfp4_even_odd_to_split_half(const uint8_t* w_u8, const uint8_t* scale_e8m0,
-                                         void* dst_blocks, int rows, int cols) {
-    if (w_u8 == nullptr || scale_e8m0 == nullptr || dst_blocks == nullptr || rows <= 0 ||
-        cols <= 0 || (cols % 32) != 0) {
-        throw std::invalid_argument("nemochonk: invalid MXFP4 repack arguments");
-    }
-    const std::size_t n_blocks_row = static_cast<std::size_t>(cols / 32);
-    const std::size_t total_blocks =
-        checked_mul_bytes(static_cast<std::size_t>(rows), n_blocks_row, "mxfp4 blocks");
-    (void)checked_mul_bytes(total_blocks, std::size_t{17}, "mxfp4 output bytes");
-
-    auto* out = static_cast<uint8_t*>(dst_blocks);
-    for (std::size_t blk = 0; blk < total_blocks; ++blk) {
-        const uint8_t* const in = w_u8 + blk * 16u;
-        uint8_t* const dst = out + blk * 17u;
-        dst[0] = scale_e8m0[blk];
-        uint8_t* const qs = dst + 1;
-        for (int m = 0; m < 8; ++m) {
-            const uint8_t lo_pair = in[m];
-            const uint8_t hi_pair = in[8 + m];
-            qs[2 * m] = static_cast<uint8_t>((lo_pair & 0x0Fu) | ((hi_pair & 0x0Fu) << 4));
-            qs[2 * m + 1] = static_cast<uint8_t>((lo_pair >> 4) | (hi_pair & 0xF0u));
-        }
     }
 }
 
@@ -742,18 +745,18 @@ MoeSpillSlotPlan resolve_moe_spill_slots(const gpu::MemoryPlan& plan, const Sche
     return out;
 }
 
-model::DensePlanes mtp_native_planes(const weights::Dense& src, std::size_t raw_bytes) {
-    if (src.format == weights::DenseFormat::bf16) {
-        return {model::matrix_elements(src.rows, src.cols) * sizeof(uint16_t)};
+weights::DensePlanes mtp_native_planes(const weights::Dense& src, std::size_t raw_bytes) {
+    if (src.format == weights::QuantFormat::bf16) {
+        return {weights::matrix_elements(src.rows, src.cols) * sizeof(uint16_t)};
     }
-    if (src.format == weights::DenseFormat::q8_0) {
-        return model::split_q8_planes(src.rows, src.cols);
+    if (src.format == weights::QuantFormat::q8_0) {
+        return weights::split_q8_planes(src.rows, src.cols);
     }
     return {raw_bytes};
 }
 
 std::optional<MtpBodyPack> mtp_body_pack(const weights::Dense& src, const gpu::Facts& facts) {
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
     if (src.rows < 256 || src.cols < 256 || src.rows % 16 != 0 || src.cols % 128 != 0 ||
         src.layout != weights::DenseLayout::row_major || src.row_map != nullptr) {
         return std::nullopt;
@@ -763,16 +766,16 @@ std::optional<MtpBodyPack> mtp_body_pack(const weights::Dense& src, const gpu::F
         return std::nullopt;
     }
     if (facts.has_block_scaled_mma) {
-        return MtpBodyPack{F::nvfp4, model::nvfp4_planes(src.rows, src.cols)};
+        return MtpBodyPack{F::nvfp4, weights::nvfp4_planes(src.rows, src.cols)};
     }
     if (facts.cc_major >= 8) {
-        const auto bytes = kernels::dense::s8tc_matrix_bytes(F::q4_0, src.rows, src.cols);
+        const auto bytes = weights::s8tc_matrix_bytes(F::q4_0, src.rows, src.cols);
         if (bytes != 0) return MtpBodyPack{F::q4_0, {bytes}};
     }
     return std::nullopt;
 }
 
-MtpSource::MtpSource(const checkpoint::Bundle& target,
+MtpSource::MtpSource(const weights::checkpoint::Bundle& target,
                      const std::optional<std::filesystem::path>& drafter_path)
     : target_(target) {
     if (drafter_path && !drafter_path->empty()) sidecar_.emplace(*drafter_path);

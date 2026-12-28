@@ -666,17 +666,18 @@ void run_down_lora_add(const uint16_t* act_bf16, int tokens, const int32_t* idx,
 }  // namespace
 
 void lora_gate_up_decode(const uint16_t* x_bf16, int m, const int32_t* idx, const ExpertLora& lora,
-                         float2* delta_gu, float* z_buf, const Shape& shape, cudaStream_t stream) {
+                         Float2* delta_gu, float* z_buf, const Shape& shape, cudaStream_t stream) {
     if (m <= 0 || !lora.has_up()) return;
-    run_gate_up_lora<false>(x_bf16, m, idx, nullptr, nullptr, lora, delta_gu, z_buf, shape, stream);
+    run_gate_up_lora<false>(x_bf16, m, idx, nullptr, nullptr, lora, as_float2(delta_gu), z_buf,
+                            shape, stream);
 }
 
 void lora_gate_up_prefill(const uint16_t* x_bf16, int tokens, const int32_t* idx,
-                          const RouteWork& work, const ExpertLora& lora, float2* delta_gu,
+                          const RouteWork& work, const ExpertLora& lora, Float2* delta_gu,
                           float* z_buf, const Shape& shape, cudaStream_t stream) {
     if (tokens <= 0 || !lora.has_up()) return;
-    run_gate_up_lora<true>(x_bf16, tokens, idx, work.pair_token, work.pair_dst, lora, delta_gu,
-                           z_buf, shape, stream);
+    run_gate_up_lora<true>(x_bf16, tokens, idx, work.pair_token, work.pair_dst, lora,
+                           as_float2(delta_gu), z_buf, shape, stream);
 }
 
 void lora_down_decode(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,

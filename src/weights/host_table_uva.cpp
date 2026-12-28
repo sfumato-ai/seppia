@@ -1,4 +1,4 @@
-#include "models/common/host_table_uva.h"
+#include "weights/host_table_uva.h"
 
 #include <algorithm>
 #include <array>
@@ -6,7 +6,7 @@
 #include <span>
 #include <utility>
 
-namespace seppia::models {
+namespace seppia::weights {
 
 std::optional<HostTableUvaSlices> HostTableUvaSlices::try_create(
     HostTable& table, std::size_t max_slice_bytes, std::size_t headroom_bytes,
@@ -73,4 +73,4 @@ std::optional<HostTableUvaSlices> HostTableUvaSlices::try_create(
     return out;
 }
 
-}  // namespace seppia::models
+}  // namespace seppia::weights

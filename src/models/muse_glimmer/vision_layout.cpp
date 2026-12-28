@@ -1,6 +1,6 @@
 #include "models/muse_glimmer/vision_layout.h"
 
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 
 namespace seppia::models::muse_glimmer {
 namespace {
@@ -11,7 +11,7 @@ std::string strip_weight_tail(std::string_view name) {
     return std::string(name);
 }
 
-ResolvedLinear inspect_linear(const checkpoint::Bundle& b,
+ResolvedLinear inspect_linear(const weights::checkpoint::Bundle& b,
                               std::initializer_list<std::string_view> weight_candidates,
                               std::initializer_list<std::string_view> bias_candidates, int rows,
                               int cols) {
@@ -19,7 +19,7 @@ ResolvedLinear inspect_linear(const checkpoint::Bundle& b,
     r.rows = rows;
     r.cols = cols;
 
-    const checkpoint::TensorInfo* bias_ti = vision_host::find_first(b, bias_candidates);
+    const weights::checkpoint::TensorInfo* bias_ti = vision_host::find_first(b, bias_candidates);
     if (bias_ti != nullptr) {
         r.bias_name = bias_ti->name;
         r.has_bias = true;
@@ -29,11 +29,11 @@ ResolvedLinear inspect_linear(const checkpoint::Bundle& b,
     const auto* w_ti = vision_host::find_first(b, weight_candidates);
     for (const auto name : weight_candidates) {
         if (w_ti && w_ti->name != name) continue;
-        if (const auto nv = model::detect_nvfp4_dense(b, strip_weight_tail(name))) {
+        if (const auto nv = weights::detect_nvfp4_dense(b, strip_weight_tail(name))) {
             r.weight_name = nv->weight;
             r.scale_name = nv->weight_scale;
             r.scale2_name = nv->weight_global_scale;
-            r.format = weights::DenseFormat::nvfp4;
+            r.format = weights::QuantFormat::nvfp4;
             r.invert_global = nv->invert_global;
             r.data_bytes = vision_host::product(rows, cols / 2);
             r.scales_bytes = vision_host::product(rows, cols / 16);
@@ -49,13 +49,13 @@ ResolvedLinear inspect_linear(const checkpoint::Bundle& b,
         const auto stem = strip_weight_tail(r.weight_name);
         if (w_ti->storage == weights::Storage::fp8_e4m3) {
             const std::string s_inv = stem + ".weight_scale_inv";
-            const checkpoint::TensorInfo* sc_ti = b.find(s_inv);
+            const weights::checkpoint::TensorInfo* sc_ti = b.find(s_inv);
             if (sc_ti != nullptr && weights::is_e8m0_scale_storage(sc_ti->storage) &&
                 (cols % 32) == 0 &&
                 sc_ti->bytes ==
                     static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 32)) {
                 r.scale_name = s_inv;
-                r.format = weights::DenseFormat::mxfp8;
+                r.format = weights::QuantFormat::mxfp8;
                 r.is_mxfp8 = true;
                 r.data_bytes = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
                 r.scales_bytes =
@@ -66,11 +66,11 @@ ResolvedLinear inspect_linear(const checkpoint::Bundle& b,
     }
 
     if (!weights::is_float_storage(w_ti->storage)) {
-        const auto fmt_opt = model::storage_to_dense(w_ti->storage);
+        const auto fmt_opt = weights::storage_to_dense(w_ti->storage);
         SEPPIA_CHECK(fmt_opt.has_value(),
                      "muse_glimmer::vision: unsupported quantized tensor " + w_ti->name);
         r.format = *fmt_opt;
-        if (r.format == weights::DenseFormat::q8_0) {
+        if (r.format == weights::QuantFormat::q8_0) {
             const std::size_t elems =
                 static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
             SEPPIA_CHECK((cols % 32) == 0, "muse_glimmer::vision: q8_0 cols not multiple of 32");
@@ -84,7 +84,7 @@ ResolvedLinear inspect_linear(const checkpoint::Bundle& b,
         return r;
     }
 
-    r.format = weights::DenseFormat::bf16;
+    r.format = weights::QuantFormat::bf16;
     r.data_bytes = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) * sizeof(uint16_t);
     return r;
 }
@@ -128,7 +128,7 @@ VisionLinearSlot plan_fused_qkv_slot(Bump& b, const ResolvedLinear& q, const Res
 bool can_fuse_qkv(const ResolvedLinear& q, const ResolvedLinear& k,
                   const ResolvedLinear& v) noexcept {
     return q.format == k.format && k.format == v.format &&
-           q.format != weights::DenseFormat::nvfp4 && q.has_bias == k.has_bias &&
+           q.format != weights::QuantFormat::nvfp4 && q.has_bias == k.has_bias &&
            k.has_bias == v.has_bias && q.data_bytes == k.data_bytes &&
            k.data_bytes == v.data_bytes && q.scales_bytes == k.scales_bytes &&
            k.scales_bytes == v.scales_bytes && q.bias_bytes == k.bias_bytes &&
@@ -137,7 +137,7 @@ bool can_fuse_qkv(const ResolvedLinear& q, const ResolvedLinear& k,
 
 }  // namespace
 
-VisionWeightPlan plan_vision_weights(const checkpoint::Bundle& bundle, const VisionConfig& cfg,
+VisionWeightPlan plan_vision_weights(const weights::checkpoint::Bundle& bundle, const VisionConfig& cfg,
                                      int llm_hidden) {
     if (cfg.num_layers <= 0 || cfg.hidden <= 0 || cfg.inter_size <= 0 ||
         cfg.adapter_dim <= 0 || llm_hidden <= 0 || cfg.hidden > std::numeric_limits<int>::max() / 3 ||
@@ -156,7 +156,7 @@ VisionWeightPlan plan_vision_weights(const checkpoint::Bundle& bundle, const Vis
     Bump pro_b;
     out.layout.patch_w.rows = d;
     out.layout.patch_w.cols = patch_in;
-    out.layout.patch_w.format = weights::DenseFormat::bf16;
+    out.layout.patch_w.format = weights::QuantFormat::bf16;
     out.layout.patch_w.data_off = vision_host::alloc_off(
         pro_b, static_cast<std::size_t>(d) * static_cast<std::size_t>(patch_in) * sizeof(uint16_t));
     out.layout.pos_table_off = vision_host::alloc_off(
@@ -164,7 +164,6 @@ VisionWeightPlan plan_vision_weights(const checkpoint::Bundle& bundle, const Vis
         static_cast<std::size_t>(pos_entries) * static_cast<std::size_t>(d) * sizeof(uint16_t));
     out.layout.ln_pre_w_off = vision_host::alloc_off(pro_b, static_cast<std::size_t>(d) * sizeof(float));
     out.layout.ln_pre_b_off = vision_host::alloc_off(pro_b, static_cast<std::size_t>(d) * sizeof(float));
-    out.layout.format = gpu::VisionFormat::auto_pick;
     out.layout.prologue_bytes = pro_b.used_bytes();
 
     out.plans.resize(static_cast<std::size_t>(cfg.num_layers));

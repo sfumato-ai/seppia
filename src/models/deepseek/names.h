@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "lora/lora.h"
 #include "seppia/model_config.h"
 #include "seppia/weights.h"
@@ -102,30 +102,27 @@ struct GlobalTensorMap {
     TensorSlot lm_head;
 };
 
-CheckpointStyle detect_checkpoint_style(const checkpoint::Bundle& bundle) noexcept;
+CheckpointStyle detect_checkpoint_style(const weights::checkpoint::Bundle& bundle) noexcept;
 
-GlobalTensorMap resolve_global_tensors(const checkpoint::Bundle& bundle);
+GlobalTensorMap resolve_global_tensors(const weights::checkpoint::Bundle& bundle);
 
-LayerTensorMap resolve_layer_tensors(const checkpoint::Bundle& bundle, int layer,
+LayerTensorMap resolve_layer_tensors(const weights::checkpoint::Bundle& bundle, int layer,
                                      bool is_kv_source, bool is_index_source, bool is_engram);
 
-inline LayerTensorMap resolve_layer_tensors(const checkpoint::Bundle& bundle, int layer,
+inline LayerTensorMap resolve_layer_tensors(const weights::checkpoint::Bundle& bundle, int layer,
                                             bool is_kv_source, bool is_engram) {
     return resolve_layer_tensors(bundle, layer, is_kv_source, is_kv_source, is_engram);
 }
 
-MtpTensorMap resolve_mtp_tensors(const checkpoint::Bundle& bundle, int mtp_idx,
+MtpTensorMap resolve_mtp_tensors(const weights::checkpoint::Bundle& bundle, int mtp_idx,
                                  int num_backbone_layers);
 
-std::optional<std::string> resolve_first_present(const checkpoint::Bundle& bundle,
+std::optional<std::string> resolve_first_present(const weights::checkpoint::Bundle& bundle,
                                                  std::span<const std::string> candidates);
-
-void repack_mxfp4_hf_to_ggml(std::span<const uint8_t> hf_codes, std::span<const uint8_t> hf_scales,
-                             std::span<uint8_t> ggml_blocks, int rows, int cols);
 
 struct Schedule;
 std::string expert_lora_key(int layer, std::string_view proj);
-std::vector<LayerTensorMap> resolve_layers(const checkpoint::Bundle& bundle,
+std::vector<LayerTensorMap> resolve_layers(const weights::checkpoint::Bundle& bundle,
                                            const ModelConfig& cfg, const Schedule& sched);
 lora::Stack open_adapters(const GlobalTensorMap& gm, std::span<const LayerTensorMap> layer_maps,
                           const ModelConfig& cfg, const Schedule& sched, lora::AdapterFiles files);

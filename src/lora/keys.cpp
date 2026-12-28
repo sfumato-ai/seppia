@@ -3,7 +3,8 @@
 
 #include "core/os.h"
 #include "core/json.h"
-#include "core/safetensors.h"
+#include "weights/io/checkpoint.h"
+#include "weights/io/safetensors.h"
 
 #include <nlohmann/json.hpp>
 
@@ -25,9 +26,9 @@ const T* shift_ptr(const T* p, std::intptr_t delta_bytes) noexcept {
              : nullptr;
 }
 
-double read_scalar_f64(const safetensors::File& map, const std::filesystem::path& path,
+double read_scalar_f64(const weights::safetensors::File& map, const std::filesystem::path& path,
                        std::string_view name) {
-    const safetensors::TensorInfo& t = map.require(name);
+    const weights::safetensors::TensorInfo& t = map.require(name);
     if (t.numel() != 1) {
         throw std::runtime_error(os::path_utf8(path) + ": scalar tensor '" + std::string(name) +
                                  "' has numel " + std::to_string(t.numel()));
@@ -40,7 +41,7 @@ double read_scalar_f64(const safetensors::File& map, const std::filesystem::path
 
 namespace detail {
 
-std::optional<double> metadata_alpha(const safetensors::File& map,
+std::optional<double> metadata_alpha(const weights::safetensors::File& map,
                                      const std::filesystem::path& path) {
     static constexpr std::string_view k_alpha_keys[] = {
         "lora_alpha",
@@ -66,7 +67,7 @@ std::optional<double> metadata_alpha(const safetensors::File& map,
     return std::nullopt;
 }
 
-double read_alpha_checked(const safetensors::File& map, const std::filesystem::path& path,
+double read_alpha_checked(const weights::safetensors::File& map, const std::filesystem::path& path,
                           std::string_view name) {
     const double v = read_scalar_f64(map, path, name);
     if (!std::isfinite(v)) {
@@ -154,7 +155,8 @@ std::optional<double> config_alpha_for(const AdapterConfig& cfg, std::string_vie
 
 std::string_view strip_prefixes(std::string_view sv) noexcept {
     static constexpr std::string_view k_prefixes[] = {
-        "base_model.", "model.", "language_model.", "diffusion_model.", "transformer.", "unet.",
+        "base_model.", "model.", "language_model.", "llm.", "diffusion_model.", "transformer.",
+        "unet.",
     };
     bool changed = true;
     while (changed) {
@@ -253,7 +255,65 @@ std::optional<ParsedKey> parse_adapter_key(std::string_view name) noexcept {
     return std::nullopt;
 }
 
-float resolve_scale(const safetensors::File& map, const std::filesystem::path& path,
+std::optional<Alias> AliasTable::resolve(std::string_view raw_key) const {
+    if (!exact_aliases.empty()) {
+        if (const auto it = exact_aliases.find(std::string(raw_key)); it != exact_aliases.end()) {
+            return it->second;
+        }
+        const std::string_view stripped = strip_prefixes(raw_key);
+        if (stripped != raw_key) {
+            if (const auto it = exact_aliases.find(std::string(stripped));
+                it != exact_aliases.end()) {
+                return it->second;
+            }
+        }
+        if (!stripped.ends_with(".weight")) {
+            if (const auto it = exact_aliases.find(std::string(stripped) + ".weight");
+                it != exact_aliases.end()) {
+                return it->second;
+            }
+        }
+        const std::string_view bare = strip_weight_suffix(stripped);
+        if (bare != stripped) {
+            if (const auto it = exact_aliases.find(std::string(bare));
+                it != exact_aliases.end()) {
+                return it->second;
+            }
+        }
+    }
+    const std::string_view key = strip_prefixes(strip_weight_suffix(raw_key));
+    for (const GlobalAliasRule& g : globals) {
+        if (key == g.alias) return Alias{g.canonical, g.row_offset, g.swap_up_halves};
+    }
+    int il = 0;
+    std::string_view part;
+    if (!parse_layer_key(key, num_layers, il, part)) return std::nullopt;
+    const std::uint32_t kind_bit =
+        (il >= 0 && static_cast<std::size_t>(il) < layer_kinds.size())
+            ? layer_kinds[static_cast<std::size_t>(il)]
+            : 0u;
+    const std::string gp = "blk." + std::to_string(il) + ".";
+    const std::string hp = hf_prefix + "layers." + std::to_string(il) + ".";
+    for (const LayerAliasRule& r : layer_rules) {
+        if (part != r.alias) continue;
+        if (r.layer_mask_bit != 0u && (r.layer_mask_bit & kind_bit) == 0u) continue;
+        const bool try_fuse =
+            !r.fused_name.empty() && ((is_gguf && r.fuse_on_gguf) || (!is_gguf && r.fuse_on_hf));
+        if (try_fuse && bundle != nullptr) {
+            const std::string fused_full = (is_gguf ? gp : hp) + r.fused_name;
+            if (bundle->contains(fused_full)) {
+                return Alias{fused_full, r.fused_row_offset, false};
+            }
+        }
+        const bool use_gguf = is_gguf || r.force_gguf_prefix;
+        const std::string& leaf = use_gguf ? r.gguf_name : r.hf_name;
+        if (leaf.empty()) return std::nullopt;
+        return Alias{(use_gguf ? gp : hp) + leaf, r.row_offset, false};
+    }
+    return std::nullopt;
+}
+
+float resolve_scale(const weights::safetensors::File& map, const std::filesystem::path& path,
                     std::string_view stem, std::string_view adapter_name, int rank,
                     float strength) {
     if (rank <= 0) {

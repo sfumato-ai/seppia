@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -19,20 +20,21 @@ namespace seppia::cuda {
 class Uploader;
 }
 
-namespace seppia::safetensors {
+namespace seppia::weights::safetensors {
 class File;
 }
 
-namespace seppia::lora {
+namespace seppia::weights::checkpoint {
+class Bundle;
+}
 
-enum class Apply : uint8_t { fold };
+namespace seppia::lora {
 
 enum class AdapterKind : uint8_t { lora, kron, loha, diff };
 
 struct File {
     std::filesystem::path path;
     float strength = 1.0f;
-    Apply apply = Apply::fold;
 };
 
 struct Linear {
@@ -50,13 +52,40 @@ struct Alias {
     bool swap_up_halves = false;
 };
 
-struct KeyOps {
-    const void* ctx = nullptr;
-    std::optional<Alias> (*alias)(const void* ctx, std::string_view raw_key) = nullptr;
-    bool (*is_overlay)(const void* ctx, std::string_view tensor_name) = nullptr;
-    bool (*is_external_adapter)(const void* ctx, std::string_view tensor_name) = nullptr;
-    std::string expected_arch;
+struct GlobalAliasRule {
+    std::string alias;
+    std::string canonical;
+    int row_offset = 0;
+    bool swap_up_halves = false;
 };
+
+struct LayerAliasRule {
+    std::string alias;
+    std::string gguf_name;
+    std::string hf_name;
+    std::string fused_name;
+    int fused_row_offset = 0;
+    bool fuse_on_gguf = true;
+    bool fuse_on_hf = false;
+    std::uint32_t layer_mask_bit = 0;
+    int row_offset = 0;
+    bool force_gguf_prefix = false;
+};
+
+struct AliasTable {
+    const weights::checkpoint::Bundle* bundle = nullptr;
+    bool is_gguf = false;
+    std::string hf_prefix;
+    int num_layers = 0;
+    std::vector<std::uint32_t> layer_kinds;
+    std::vector<GlobalAliasRule> globals;
+    std::vector<LayerAliasRule> layer_rules;
+    std::unordered_map<std::string, Alias> exact_aliases;
+    std::string expected_arch;
+
+    std::optional<Alias> resolve(std::string_view raw_key) const;
+};
+static_assert(!std::is_polymorphic_v<AliasTable>);
 
 struct Factors {
     AdapterKind kind = AdapterKind::lora;
@@ -261,7 +290,7 @@ inline std::string_view strip_weight_suffix(std::string_view sv) noexcept {
     }
     return sv;
 }
-float resolve_scale(const safetensors::File& map, const std::filesystem::path& path,
+float resolve_scale(const weights::safetensors::File& map, const std::filesystem::path& path,
                     std::string_view stem, std::string_view adapter_name, int rank,
                     float strength);
 
@@ -272,31 +301,31 @@ struct FactorLayout {
 
 using AdapterFiles = std::span<const std::pair<std::filesystem::path, float>>;
 
-Stack open_folded(AdapterFiles adapters, std::span<const Linear> linears, KeyOps policy = {});
-FactorLayout factor_layout(const Stack& stack, Apply apply = Apply::fold);
-Stack open(std::span<const File> files, std::span<const Linear> linears, KeyOps policy = {});
-const Linear* active_linear(const Stack& stack, Apply apply, std::string_view key) noexcept;
-inline bool has_entries(const Stack& stack, Apply apply, std::string_view key) noexcept {
-    return active_linear(stack, apply, key) != nullptr;
+Stack open_folded(AdapterFiles adapters, std::span<const Linear> linears,
+                  const AliasTable* aliases = nullptr);
+FactorLayout factor_layout(const Stack& stack);
+Stack open(std::span<const File> files, std::span<const Linear> linears,
+           const AliasTable* aliases = nullptr);
+const Linear* active_linear(const Stack& stack, std::string_view key) noexcept;
+inline bool has_entries(const Stack& stack, std::string_view key) noexcept {
+    return active_linear(stack, key) != nullptr;
 }
-bool has_bias_entries(const Stack& stack, Apply apply, std::string_view key) noexcept;
-std::vector<std::string> matched_targets(const Stack& stack, Apply apply);
-void verify_all_applied(const Stack& stack, Apply apply,
-                        const std::unordered_set<std::string>& applied, std::string_view context);
-std::size_t factor_bytes(const Stack& stack, Apply apply, std::string_view key);
-std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_view key,
-                                  void* memory, Stream stream,
-                                  cuda::Uploader* uploader = nullptr);
-std::vector<Factors> read_factors_host(const Stack& stack, Apply apply, std::string_view key,
+bool has_bias_entries(const Stack& stack, std::string_view key) noexcept;
+std::vector<std::string> matched_targets(const Stack& stack);
+void verify_all_applied(const Stack& stack, const std::unordered_set<std::string>& applied,
+                        std::string_view context);
+std::size_t factor_bytes(const Stack& stack, std::string_view key);
+std::vector<Factors> read_factors(const Stack& stack, std::string_view key, void* memory,
+                                  Stream stream, cuda::Uploader* uploader = nullptr);
+std::vector<Factors> read_factors_host(const Stack& stack, std::string_view key,
                                        std::byte* host_dst, std::uintptr_t va_base);
-HostFactors read_host(const Stack& stack, Apply apply, std::string_view key);
-std::size_t moe_factor_bytes(const Stack& stack, Apply apply, std::string_view key);
-std::vector<MoeFactors> read_moe_factors_host(const Stack& stack, Apply apply, std::string_view key,
+HostFactors read_host(const Stack& stack, std::string_view key);
+std::size_t moe_factor_bytes(const Stack& stack, std::string_view key);
+std::vector<MoeFactors> read_moe_factors_host(const Stack& stack, std::string_view key,
                                               std::byte* host_dst, std::uintptr_t va_base);
-std::vector<MoeFactors> read_moe_factors(const Stack& stack, Apply apply, std::string_view key,
-                                         void* memory, Stream stream,
-                                         cuda::Uploader* uploader = nullptr);
-void fold_bias(const Stack& stack, Apply apply, std::string_view key, std::span<float> host_bias);
+std::vector<MoeFactors> read_moe_factors(const Stack& stack, std::string_view key, void* memory,
+                                         Stream stream, cuda::Uploader* uploader = nullptr);
+void fold_bias(const Stack& stack, std::string_view key, std::span<float> host_bias);
 
 Factors rebase(Factors f, std::uintptr_t old_base, std::uintptr_t new_base) noexcept;
 uint64_t hash(const Factors& f) noexcept;

@@ -13,12 +13,52 @@
 #include <utility>
 
 struct CUstream_st;
+struct CUevent_st;
 
 namespace seppia {
 
-inline constexpr std::string_view k_version = "0.8.6";
+inline constexpr std::string_view k_version = "0.9.0";
 
 using Stream = CUstream_st*;
+using Event = CUevent_st*;
+
+struct alignas(2) Bf16 {
+    uint16_t bits = 0;
+};
+static_assert(sizeof(Bf16) == 2 && alignof(Bf16) == 2 && std::is_trivially_copyable_v<Bf16>);
+
+struct alignas(2) F16 {
+    uint16_t bits = 0;
+};
+static_assert(sizeof(F16) == 2 && alignof(F16) == 2 && std::is_trivially_copyable_v<F16>);
+
+struct alignas(8) Float2 {
+    float x = 0.0f;
+    float y = 0.0f;
+};
+static_assert(sizeof(Float2) == 8 && alignof(Float2) == 8 && std::is_trivially_copyable_v<Float2>);
+
+enum class Activation : uint8_t {
+    none = 0,
+    swiglu,
+    gelu_tanh,
+    gelu_exact,
+    silu,
+    squared_relu_tanh,
+};
+
+inline constexpr auto k_activation_names =
+    std::to_array<std::pair<std::string_view, Activation>>({
+        {"none", Activation::none},
+        {"swiglu", Activation::swiglu},
+        {"gelu_tanh", Activation::gelu_tanh},
+        {"gelu_exact", Activation::gelu_exact},
+        {"silu", Activation::silu},
+        {"squared_relu_tanh", Activation::squared_relu_tanh},
+    });
+inline constexpr std::size_t k_activation_count = k_activation_names.size();
+static_assert(k_activation_count == 6);
+static_assert(static_cast<std::size_t>(Activation::squared_relu_tanh) + 1 == k_activation_count);
 
 struct HostMemInfo {
     std::size_t total_bytes = 0;
@@ -106,6 +146,14 @@ constexpr std::optional<Enum> lookup_value(
         if (name == key) return entry;
     }
     return std::nullopt;
+}
+
+constexpr std::string_view name_of(Activation act) noexcept {
+    return lookup_name(k_activation_names, act);
+}
+
+constexpr std::optional<Activation> parse_activation(std::string_view s) noexcept {
+    return lookup_value(k_activation_names, s);
 }
 
 enum class PleIoPreference : uint8_t {

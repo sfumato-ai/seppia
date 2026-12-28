@@ -539,7 +539,14 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
     const auto attn_wb = kernels::attn::workspace_bytes(facts, profile.precision.paths, max_m,
                                                         state.kv.max_ctx, state.kv.format);
     const auto dense_wb = kernels::dense::workspace_bytes(facts, profile.precision.paths, max_m);
-    const auto moe_wb = kernels::moe::workspace_bytes(nn::moe_policy(facts, profile.precision.paths), max_m, 0);
+    const kernels::moe::Shape mshape{
+        .hidden = arch.hidden,
+        .inter = arch.inter,
+        .experts = arch.experts,
+        .top_k = arch.top_k,
+    };
+    const auto moe_wb = kernels::moe::workspace_bytes(
+        nn::moe_policy(facts, profile.precision.paths), max_m, 0, mshape);
     const auto head_wb = kernels::head::workspace_bytes(max_m);
 
     sc->attn_counter_bytes = math::align_up(attn_wb.counter_bytes, k_align_bytes);

@@ -14,7 +14,7 @@
 #include "models/common/graph.h"
 #include "models/common/hybrid.h"
 #include "models/common/reclaim.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
 #include "nn/linear.h"
@@ -110,7 +110,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
         embed_tokens_to_bf16(c, tok_dev, {}, rows, h);
     }
     if (!embed_already_normed) {
-        nn::RmsNorm<__nv_bfloat16, float>{nullptr, arch_.rms_norm_eps}.forward(c, h, h);
+        nn::RmsNorm<Bf16, float>{nullptr, arch_.rms_norm_eps}.forward(c, h, h);
     }
 
     auto x_norm = c.alloc<__nv_bfloat16>(rows, hidden);
@@ -127,26 +127,19 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
     if (use_fused_sandwich && arch_.num_layers > 0) {
         nn::Tensor<const __nv_bfloat16> h0_view{h.data, rows, hidden};
         nn::Tensor<__nv_bfloat16> xn0_view{x_norm.data, rows, hidden};
-        nn::RmsNorm<__nv_bfloat16, float>{blocks_[0].attn_norm, arch_.rms_norm_eps}.forward(
+        nn::RmsNorm<Bf16, float>{blocks_[0].attn_norm, arch_.rms_norm_eps}.forward(
             c, h0_view, xn0_view);
     }
 
-    auto apply_nvfp4_step_mode = [&](weights::Dense& dw, int cur_rows, int& chunk_rows) noexcept {
-        const bool use_a16 = !is_prefill && (cur_rows <= kernels::dense::k_mx_mma_max_m ||
-                                             (is_batched && cur_rows <= 64));
-        if (use_a16 && dw.format == weights::DenseFormat::nvfp4) {
-            dw.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
-            if (cur_rows > kernels::dense::k_mx_mma_max_m) {
-                chunk_rows = kernels::dense::k_mx_mma_max_m;
-            }
-        }
+    auto step_chunk_rows = [&](const weights::Dense& w, int cur_rows) noexcept -> int {
+        return (!is_prefill && is_batched && cur_rows > kernels::dense::k_mx_mma_max_m &&
+                cur_rows <= 64 && w.format == weights::QuantFormat::nvfp4)
+                   ? kernels::dense::k_mx_mma_max_m
+                   : 4096;
     };
 
     auto make_step_linear = [&](const weights::Dense& w, int cur_rows) noexcept -> nn::Linear {
-        weights::Dense dw = w;
-        int chunk = 4096;
-        apply_nvfp4_step_mode(dw, cur_rows, chunk);
-        nn::Linear lin{dw, nullptr, &facts(), &paths(), chunk};
+        nn::Linear lin{w, nullptr, &facts(), &paths(), step_chunk_rows(w, cur_rows)};
         lin.prefer_a16_decode = !is_prefill;
         return lin;
     };
@@ -223,7 +216,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
             nn::Tensor<const __nv_bfloat16> h_view{h.data, active_rows, hidden};
             nn::Tensor<__nv_bfloat16> xn_view{x_norm.data, active_rows, hidden};
             if (!use_fused_sandwich) {
-                nn::RmsNorm<__nv_bfloat16, float>{blk.attn_norm, arch_.rms_norm_eps}.forward(
+                nn::RmsNorm<Bf16, float>{blk.attn_norm, arch_.rms_norm_eps}.forward(
                     c, h_view, xn_view);
             }
 
@@ -693,9 +686,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
         nn::Tensor<__nv_bfloat16> xn_act{x_norm.data, active_rows, hidden};
         nn::Tensor<__nv_bfloat16> sub_act{sub_out.data, active_rows, hidden};
         nn::Mlp mlp_run = blk.mlp;
-        apply_nvfp4_step_mode(mlp_run.fc1.w, active_rows, mlp_run.chunk_rows);
-        apply_nvfp4_step_mode(mlp_run.up.w, active_rows, mlp_run.chunk_rows);
-        apply_nvfp4_step_mode(mlp_run.fc2.w, active_rows, mlp_run.chunk_rows);
+        mlp_run.chunk_rows = step_chunk_rows(mlp_run.fc1.w, active_rows);
         mlp_run.fc1.prefer_a16_decode = !is_prefill;
         mlp_run.up.prefer_a16_decode = !is_prefill;
         mlp_run.fc2.prefer_a16_decode = !is_prefill;
@@ -718,7 +709,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
                     next_w, arch_.rms_norm_eps, active_rows, hidden, c.stream);
             }
         } else {
-            nn::RmsNorm<__nv_bfloat16, float>{blk.post_attn_norm, arch_.post_norm_eps}.forward(
+            nn::RmsNorm<Bf16, float>{blk.post_attn_norm, arch_.post_norm_eps}.forward(
                 c, sub_act, sub_act);
             if (!c.is_measuring()) {
                 const edit::Visit attn_edit = edit_plan_.attn_at(l);
@@ -729,10 +720,10 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
             }
             nn::add_inplace(c, h_act, sub_act);
 
-            nn::RmsNorm<__nv_bfloat16, float>{blk.ffn_norm, arch_.rms_norm_eps}.forward(
+            nn::RmsNorm<Bf16, float>{blk.ffn_norm, arch_.rms_norm_eps}.forward(
                 c, h_act, xn_act);
             mlp_run.forward(c, xn_act, sub_act);
-            nn::RmsNorm<__nv_bfloat16, float>{blk.post_ffn_norm, arch_.post_norm_eps}.forward(
+            nn::RmsNorm<Bf16, float>{blk.post_ffn_norm, arch_.post_norm_eps}.forward(
                 c, sub_act, sub_act);
             if (!c.is_measuring()) {
                 const edit::Visit mlp_edit = edit_plan_.mlp_at(l);
@@ -799,11 +790,11 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
             if (!c.is_measuring()) {
                 hybrid_ops::select_row_bf16(h.data, active_rows - 1, hidden, h_last.data, c.stream);
             }
-            nn::RmsNorm<__nv_bfloat16, float>{output_norm_, arch_.rms_norm_eps}.forward(
+            nn::RmsNorm<Bf16, float>{output_norm_, arch_.rms_norm_eps}.forward(
                 c, h_last, y_final);
         } else {
             nn::Tensor<const __nv_bfloat16> h_in{h.data, out_rows, hidden};
-            nn::RmsNorm<__nv_bfloat16, float>{output_norm_, arch_.rms_norm_eps}.forward(
+            nn::RmsNorm<Bf16, float>{output_norm_, arch_.rms_norm_eps}.forward(
                 c, h_in, y_final);
         }
     }
@@ -932,7 +923,8 @@ model::GraphCaptureResult Model::run_or_replay_step(const model::StepKey& key, b
     const model::GraphCaptureResult res =
         model::run_step_graph(step_graphs_, key, run_cfg, [&] {
             nn::Ctx c = nn::Ctx::over(decode_scratch_.data(), decode_scratch_.capacity_bytes(),
-                                      run_cfg.stream);
+                                      run_cfg.stream, {},
+                                      {q8_workspace_.data(), q8_workspace_.bytes()});
             emit(c);
         });
     if (res.status == model::GraphReplay::captured) ++step_graph_captures_;
@@ -962,7 +954,6 @@ void Model::set_inputs(std::span<const int32_t> tokens, int position) {
 const float* Model::run_step(int m) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "muse_glimmer::run_step: invalid width");
     Stream s = stream_.get();
-    kernels::dense::Q8WorkspaceScope q8_scope(q8_workspace_.data(), q8_workspace_.bytes());
     flush_pending_swa_if_needed(s);
     ensure_mapped_ctx(cur_pos_ + m);
 
@@ -1010,7 +1001,6 @@ const float* Model::run_step_eager(int m) {
 
 void Model::run_greedy_step1() {
     Stream s = stream_.get();
-    kernels::dense::Q8WorkspaceScope q8_scope(q8_workspace_.data(), q8_workspace_.bytes());
     flush_pending_swa_if_needed(s);
     ensure_mapped_ctx(cur_pos_ + 1);
 
@@ -1074,7 +1064,6 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                  "muse_glimmer::prefill: prompt exceeds max_ctx_tokens");
 
     Stream s = stream_.get();
-    kernels::dense::Q8WorkspaceScope q8_scope(q8_workspace_.data(), q8_workspace_.bytes());
     flush_pending_swa_if_needed(s);
     ensure_mapped_ctx(req.start_pos + n_tok);
 
@@ -1115,7 +1104,8 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
             }
             SEPPIA_CHECK(img.rgb != nullptr && !img.rgb->empty(),
                          "muse_glimmer::prefill: empty image payload");
-            enc_imgs.push_back(vision_->encode(img.rgb->data(), img.height_px, img.width_px));
+            enc_imgs.push_back(vision_->encode(img.rgb->data(), img.height_px, img.width_px,
+                                               {q8_workspace_.data(), q8_workspace_.bytes()}));
         }
     }
 
@@ -1171,7 +1161,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                 upload_i32_pinned(prefill_tok_dev_, chunk_toks, s);
                 emb.forward(ec, prefill_tok_dev_, len, dst_emb);
             }
-            nn::RmsNorm<__nv_bfloat16, float>{nullptr, arch_.rms_norm_eps}.forward(ec, dst_emb,
+            nn::RmsNorm<Bf16, float>{nullptr, arch_.rms_norm_eps}.forward(ec, dst_emb,
                                                                                    dst_emb);
             const std::size_t row_bytes =
                 static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
@@ -1212,7 +1202,8 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
             .logits_dev = slot_logits,
         };
 
-        nn::Ctx c = nn::Ctx::over(decode_scratch_.data(), decode_scratch_.capacity_bytes(), s);
+        nn::Ctx c = nn::Ctx::over(decode_scratch_.data(), decode_scratch_.capacity_bytes(), s, {},
+                                  {q8_workspace_.data(), q8_workspace_.bytes()});
         forward_step(c, 0, len, c0, nullptr, prefill_tok_dev_, emb_override, nullptr, 1, true,
                      false, bt, max_pages, !emit_last, emit_last, head_args, nullptr, slot_id,
                      chunk_needs_taps ? dev_prefill_taps_ : nullptr, nullptr, emb_already_normed);

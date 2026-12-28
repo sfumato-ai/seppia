@@ -73,11 +73,11 @@ int read_uniform_vec(const std::vector<T>& vec, std::string_view key, int expect
     return static_cast<int>(first);
 }
 
-int read_uniform_layer_int(const gguf::File& file, std::string_view pfx, std::string_view suffix,
+int read_uniform_layer_int(const weights::gguf::File& file, std::string_view pfx, std::string_view suffix,
                            int expected_len, int fallback) {
     if (pfx.empty()) return fallback;
     const std::string key = std::string(pfx) + std::string(suffix);
-    if (const gguf::Array* arr = file.kv_array(key)) {
+    if (const weights::gguf::Array* arr = file.kv_array(key)) {
         return std::visit(
             [&](const auto& vec) -> int {
                 using Elem = typename std::decay_t<decltype(vec)>::value_type;
@@ -93,11 +93,11 @@ int read_uniform_layer_int(const gguf::File& file, std::string_view pfx, std::st
     return gguf_int(file, pfx, suffix, fallback);
 }
 
-std::vector<bool> read_sliding_pattern(const gguf::File& file, std::string_view pfx, int num_layers,
+std::vector<bool> read_sliding_pattern(const weights::gguf::File& file, std::string_view pfx, int num_layers,
                                        bool prod_strict) {
     if (pfx.empty()) return {};
     const std::string key = std::string(pfx) + "attention.sliding_window_pattern";
-    const gguf::Array* arr = file.kv_array(key);
+    const weights::gguf::Array* arr = file.kv_array(key);
     if (arr == nullptr) return {};
     const auto* bits = std::get_if<std::vector<bool>>(&arr->data);
     if (bits == nullptr || static_cast<int>(bits->size()) != num_layers) {
@@ -114,7 +114,7 @@ std::vector<bool> read_sliding_pattern(const gguf::File& file, std::string_view 
     return *bits;
 }
 
-void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
+void parse_gguf(const weights::gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
     const std::string_view arch = file.kv_string("general.architecture").value_or("");
     seppia::model::validate_gguf_arch(arch);
 
@@ -232,7 +232,7 @@ constexpr std::array<std::string_view, 1> k_inkling2_head_stems = {"model.llm.un
 constexpr std::array<std::string_view, 1> k_inkling2_drafter_prefixes = {"dspark."};
 constexpr std::array<std::string_view, 1> k_inkling2_layer_prefixes = {"model.llm.layers."};
 
-draft::Kind sidecar_drafter(const checkpoint::Bundle& bundle) {
+draft::Kind sidecar_drafter(const weights::checkpoint::Bundle& bundle) {
     const auto* gate = bundle.find("layers.0.mlp.gate_proj.weight");
     if (!gate || gate->shape.size() != 2 || !bundle.contains("fuse_weight")) return draft::Kind::none;
     const auto cols = gate->shape[gate->source_container == weights::Container::gguf ? 0 : 1];
@@ -253,7 +253,7 @@ draft::Kind drafter_for_path(const std::filesystem::path& path) {
     std::error_code ec;
     if (!std::filesystem::exists(path, ec) || ec) return draft::Kind::none;
     try {
-        return sidecar_drafter(checkpoint::Bundle(path));
+        return sidecar_drafter(weights::checkpoint::Bundle(path));
     } catch (...) {
         return draft::Kind::none;
     }
@@ -277,7 +277,7 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
 
     auto select = [unpadded_vocab, logits_stride](DenseTensor& tensor,
                                                   const FootprintProbeInput& input,
-                                                  const checkpoint::Bundle&) {
+                                                  const weights::checkpoint::Bundle&) {
         if (tensor.role == DenseRole::head && tensor.weight.rows >= unpadded_vocab &&
             tensor.weight.cols == input.config.hidden) {
             tensor.weight.rows = logits_stride;
@@ -285,17 +285,17 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
                 const auto bytes = weights::storage_bytes(tensor.src.storage, tensor.weight.cols,
                                                           logits_stride);
                 SEPPIA_CHECK(bytes.has_value(), "inkling2 probe: invalid unembed stride");
-                return model::DensePlanes{*bytes};
+                return weights::DensePlanes{*bytes};
             }
         }
         if (!tensor.floating() || tensor.role == DenseRole::embed) return tensor.encoded();
         auto fmt = input.profile.precision.dense;
-        if (tensor.role == DenseRole::head && fmt == weights::DenseFormat::mxfp8) {
-            fmt = weights::DenseFormat::fp8;
+        if (tensor.role == DenseRole::head && fmt == weights::QuantFormat::mxfp8) {
+            fmt = weights::QuantFormat::fp8;
         }
         return tensor.row_quant(fmt);
     };
-    const auto adapters = [&](const checkpoint::Bundle& bundle) {
+    const auto adapters = [&](const weights::checkpoint::Bundle& bundle) {
         const ArchParams resolved = resolve_arch(bundle, eff.config);
         const auto& embed = require_tensor(bundle, model::TensorRole::embed, -1, resolved);
         return open_adapters(bundle, embedding_shape(embed, resolved).rows, eff.loras, resolved);
@@ -379,7 +379,7 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
 
 }  // namespace
 
-void validate_gguf_metadata(const gguf::File& file) {
+void validate_gguf_metadata(const weights::gguf::File& file) {
     const std::string arch(file.kv_string("general.architecture").value_or(""));
     ModelConfig cfg = default_config();
     const std::string pfx = arch.empty() ? std::string() : arch + ".";
@@ -387,15 +387,13 @@ void validate_gguf_metadata(const gguf::File& file) {
     parse_gguf(file, pfx, cfg);
 }
 
-static vision_host::Layout probe_vision(const checkpoint::Bundle& bundle,
+static vision_host::Layout probe_vision(const weights::checkpoint::Bundle& bundle,
                                         const FootprintProbeInput& in) {
     const int expected_hidden = in.config.hidden > 0 ? in.config.hidden : k_hidden;
     const std::optional<VisionArch> va = detect_vision_arch(bundle, expected_hidden);
     if (!va.has_value()) return {};
     const auto fmt = in.profile.precision.vision;
-    return plan_vision_weights(fmt == gpu::VisionFormat::auto_pick ? gpu::VisionFormat::int8 : fmt,
-                               *va)
-        .footprint();
+    return plan_vision_weights(fmt.value_or(weights::QuantFormat::int8), *va).footprint();
 }
 
 const Family& family() noexcept {

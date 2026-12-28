@@ -1,13 +1,13 @@
 #pragma once
 
 #include "cuda/buffer.h"
-#include "models/common/host_table.h"
+#include "weights/host_table.h"
 
 #include <cstddef>
 #include <optional>
 #include <string>
 
-namespace seppia::models {
+namespace seppia::weights {
 
 class HostTableUvaSlices {
   public:
@@ -42,4 +42,4 @@ class HostTableUvaSlices {
     UvaSlicePlan plan_{};
 };
 
-}  // namespace seppia::models
+}  // namespace seppia::weights

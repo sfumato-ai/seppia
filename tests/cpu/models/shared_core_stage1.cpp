@@ -140,6 +140,7 @@ void test_lora_alias_table() {
         .is_gguf = false,
         .hf_prefix = "model.language_model.",
         .num_layers = 4,
+        .layer_kinds = {1u, 2u, 1u, 2u},
         .globals =
             {
                 {"lm_head", "lm_head.weight", 0, false},
@@ -153,7 +154,6 @@ void test_lora_alias_table() {
                 {"linear_attn.out_proj", "ssm_out.weight", "linear_attn.out_proj.weight", {}, 0,
                  false, false, 2u},
             },
-        .layer_kind_bit = [](int il) noexcept -> std::uint32_t { return (il % 2 == 0) ? 1u : 2u; },
     };
 
     const auto head = tbl.resolve("output.weight");
@@ -346,11 +346,11 @@ void test_probe_standard_footprint_unconditional_folded_layout() {
 
     bool select_called_for_folded = false;
     auto select = [&](models::DenseTensor& tensor, const models::FootprintProbeInput&,
-                      const checkpoint::Bundle&) -> model::DensePlanes {
+                      const weights::checkpoint::Bundle&) -> weights::DensePlanes {
         if (tensor.src.name == "blk.0.attn_q.weight") select_called_for_folded = true;
         return tensor.encoded();
     };
-    auto open_adapters = [&](const checkpoint::Bundle&) {
+    auto open_adapters = [&](const weights::checkpoint::Bundle&) {
         const std::array<lora::Linear, 1> linears{{{"blk.0.attn_q.weight", k_rows, k_cols}}};
         return lora::open_folded(in.loras, linears);
     };
@@ -379,8 +379,8 @@ void test_gguf_meta_move_assign() {
     write_one(p_a, "arch_a");
     write_one(p_b, "arch_b");
 
-    auto ma = checkpoint::open_gguf_meta(p_a);
-    auto mb = checkpoint::open_gguf_meta(p_b);
+    auto ma = weights::checkpoint::open_gguf_meta(p_a);
+    auto mb = weights::checkpoint::open_gguf_meta(p_b);
     SEPPIA_TEST_CHECK(ma.has_value() && mb.has_value());
     SEPPIA_TEST_EQ((*ma)->kv_string("general.architecture").value_or(""), std::string("arch_a"));
     *ma = std::move(*mb);

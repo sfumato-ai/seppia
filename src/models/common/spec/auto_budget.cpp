@@ -8,8 +8,8 @@
 namespace seppia::draft {
 namespace {
 
-std::string_view short_format_name(weights::DenseFormat fmt, bool is_mtp) noexcept {
-    if (is_mtp && (fmt == weights::DenseFormat::int4 || fmt == weights::DenseFormat::nvfp4)) {
+std::string_view short_format_name(weights::QuantFormat fmt, bool is_mtp) noexcept {
+    if (is_mtp && (fmt == weights::QuantFormat::int4 || fmt == weights::QuantFormat::nvfp4)) {
         return "q4";
     }
     return weights::name_of(fmt);
@@ -17,10 +17,10 @@ std::string_view short_format_name(weights::DenseFormat fmt, bool is_mtp) noexce
 
 }  // namespace
 
-std::span<const weights::DenseFormat> dflash2_formats(weights::DenseFormat preferred,
+std::span<const weights::QuantFormat> dflash2_formats(weights::QuantFormat preferred,
                                                       bool explicit_format) noexcept {
-    using weights::DenseFormat;
-    static constexpr std::array formats{DenseFormat::bf16, DenseFormat::int8, DenseFormat::int4};
+    using weights::QuantFormat;
+    static constexpr std::array formats{QuantFormat::bf16, QuantFormat::int8, QuantFormat::int4};
     const auto first = std::find(formats.begin(), formats.end(), preferred);
     if (first == formats.end()) return {};
     return {first, explicit_format ? first + 1 : formats.end()};

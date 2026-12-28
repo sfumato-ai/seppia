@@ -2,7 +2,7 @@
 
 #include "core/convert.h"
 #include "core/math.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "gguf_writer.h"
 #include "inkling2_chat_fixture.h"
 #include "models/inkling2/arch.h"
@@ -146,12 +146,12 @@ struct StBuilder {
 
     void write_to(const std::filesystem::path& path) const {
         if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
-        std::vector<safetensors::WriteTensor> views;
+        std::vector<weights::safetensors::WriteTensor> views;
         views.reserve(items.size());
         for (const OwnedStTensor& t : items) {
-            views.push_back(safetensors::WriteTensor{t.name, t.storage, t.shape, t.bytes});
+            views.push_back(weights::safetensors::WriteTensor{t.name, t.storage, t.shape, t.bytes});
         }
-        safetensors::write_file(path, views);
+        weights::safetensors::write_file(path, views);
     }
 };
 

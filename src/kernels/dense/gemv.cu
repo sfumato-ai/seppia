@@ -32,7 +32,7 @@ __device__ __forceinline__ float sum_tile_partials_cg(const float* base, int cou
     return (s0 + s1) + (s2 + s3);
 }
 
-template <weights::DenseFormat Fmt, l2::Evict Evict, NativeMmaOp Op, int MBlocks, int Warps = 4>
+template <weights::QuantFormat Fmt, l2::Evict Evict, NativeMmaOp Op, int MBlocks, int Warps = 4>
 __global__ void __launch_bounds__(Warps * 32, (Warps == 2) ? 8 : ((Warps == 4) ? 4 : 2))
 gemv_native_mma_wide_kernel(const uint8_t* __restrict__ w0, const float* __restrict__ s0,
                             const int32_t* __restrict__ row_map, int rows, int cols,
@@ -41,17 +41,17 @@ gemv_native_mma_wide_kernel(const uint8_t* __restrict__ w0, const float* __restr
                             uint16_t* __restrict__ out_bf16, float* __restrict__ tail_out,
                             int silu_rows, int tail_rows, float pre_scale, float tail_scale,
                             uint32_t zero_opaque) {
-    static_assert(Fmt == weights::DenseFormat::bf16 || Fmt == weights::DenseFormat::int8);
+    static_assert(Fmt == weights::QuantFormat::bf16 || Fmt == weights::QuantFormat::int8);
     static_assert(Op == NativeMmaOp::gemv || Op == NativeMmaOp::silu);
     static_assert(MBlocks >= 2 && MBlocks <= 4);
     static_assert(Warps == 2 || Warps == 4 || Warps == 8);
     constexpr int k_warps = Warps;
     constexpr int k_threads = k_warps * 32;
     constexpr int k_epi_steps = (k_threads >= 128) ? 1 : (128 / k_threads);
-    constexpr int k_cpl = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
+    constexpr int k_cpl = (Fmt != weights::QuantFormat::bf16) ? 16 : 8;
     constexpr int k_span = 4 * k_cpl;
     constexpr int k_unit = k_warps * k_span;
-    constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
+    constexpr std::size_t k_elem_bytes = (Fmt != weights::QuantFormat::bf16) ? 1 : 2;
     __shared__ float cs[k_warps][8][17];
     __shared__ uint32_t s_last;
 
@@ -107,7 +107,7 @@ gemv_native_mma_wide_kernel(const uint8_t* __restrict__ w0, const float* __restr
     }
 
     bool waited = false;
-    if constexpr (Fmt == weights::DenseFormat::bf16) {
+    if constexpr (Fmt == weights::QuantFormat::bf16) {
         auto step_bf16 = [&](uint4 a0, uint4 b0, std::size_t xoff) {
             const uint32_t af0[4] = {a0.x, b0.x, a0.y, b0.y};
             const uint32_t af1[4] = {a0.z, b0.z, a0.w, b0.w};
@@ -300,9 +300,9 @@ int pick_bf16_split_k(int rows, int cols, int m_blocks, int sms, int warps) noex
     return split_k;
 }
 
-int pick_native_wide_split_k(int rows, int cols, int m_blocks, weights::DenseFormat fmt, int sms,
+int pick_native_wide_split_k(int rows, int cols, int m_blocks, weights::QuantFormat fmt, int sms,
                              int warps) noexcept {
-    if (fmt == weights::DenseFormat::bf16) {
+    if (fmt == weights::QuantFormat::bf16) {
         return pick_bf16_split_k(rows, cols, m_blocks, sms, warps);
     }
     const int k_unit = warps * 64;
@@ -324,17 +324,16 @@ int pick_native_wide_split_k(int rows, int cols, int m_blocks, weights::DenseFor
 template <NativeMmaOp Op, int MBlocks, int Warps>
 void launch_native_mma_wide_impl(const weights::Dense& w, const void* x_bf16, int m, int split_k,
                                  uint16_t* out_bf16, float* tail_out, const SiluQ8Spec& spec,
-                                 bool use_pdl, bool use_l2, Stream stream) {
-    const Q8ScratchDev scratch =
-        (split_k > 1) ? q8_scratch_for_current_device(stream) : Q8ScratchDev{};
+                                 bool use_pdl, bool use_l2, Stream stream, Q8WorkspaceView q8_ws) {
+    const Q8ScratchDev scratch = (split_k > 1) ? bind_q8_workspace_dev(q8_ws) : Q8ScratchDev{};
     const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16), static_cast<unsigned>(split_k), 1u);
     const auto* xp = static_cast<const __nv_bfloat16*>(x_bf16);
     dispatch_native_mma(w.format, use_l2, [&](auto fc, auto ec) {
-        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fc)>::value;
+        constexpr weights::QuantFormat k_fmt = std::decay_t<decltype(fc)>::value;
         constexpr l2::Evict k_ev = std::decay_t<decltype(ec)>::value;
-        if constexpr (k_fmt == weights::DenseFormat::bf16 && Warps == 2) {
+        if constexpr (k_fmt == weights::QuantFormat::bf16 && Warps == 2) {
             return;
-        } else if constexpr (k_fmt == weights::DenseFormat::int8 && Warps == 8) {
+        } else if constexpr (k_fmt == weights::QuantFormat::int8 && Warps == 8) {
             return;
         } else {
             launch_dense(gemv_native_mma_wide_kernel<k_fmt, k_ev, Op, MBlocks, Warps>, grid,
@@ -350,13 +349,13 @@ void launch_native_mma_wide_impl(const weights::Dense& w, const void* x_bf16, in
 template <NativeMmaOp Op>
 void dispatch_native_mma_wide(const weights::Dense& w, const void* x_bf16, int m,
                               uint16_t* out_bf16, float* tail_out, const SiluQ8Spec& spec, int sms,
-                              bool use_pdl, bool use_l2, Stream stream) {
+                              bool use_pdl, bool use_l2, Stream stream, Q8WorkspaceView q8_ws) {
     const int target_sms = (sms > 0) ? sms : 128;
     const int m_blocks = std::max(2, (m + 7) / 8);
     const int row_tiles = (w.rows + 15) / 16;
     int split_k = 1;
     int warps = 4;
-    if (w.format == weights::DenseFormat::bf16) {
+    if (w.format == weights::QuantFormat::bf16) {
         split_k = 1;
         warps = (w.cols == 8192 || w.cols == 10240) ? 8 : 4;
     } else {
@@ -374,13 +373,13 @@ void dispatch_native_mma_wide(const weights::Dense& w, const void* x_bf16, int m
         constexpr int k_mb = decltype(mb_c)::value;
         if (warps == 8) {
             launch_native_mma_wide_impl<Op, k_mb, 8>(w, x_bf16, m, split_k, out_bf16, tail_out,
-                                                     spec, use_pdl, use_l2, stream);
+                                                     spec, use_pdl, use_l2, stream, q8_ws);
         } else if (warps == 2) {
             launch_native_mma_wide_impl<Op, k_mb, 2>(w, x_bf16, m, split_k, out_bf16, tail_out,
-                                                     spec, use_pdl, use_l2, stream);
+                                                     spec, use_pdl, use_l2, stream, q8_ws);
         } else {
             launch_native_mma_wide_impl<Op, k_mb, 4>(w, x_bf16, m, split_k, out_bf16, tail_out,
-                                                     spec, use_pdl, use_l2, stream);
+                                                     spec, use_pdl, use_l2, stream, q8_ws);
         }
     };
     if (m_blocks == 2) dispatch_warps(std::integral_constant<int, 2>{});
@@ -404,7 +403,7 @@ int pick_bf16_fused_split_k(int rows, int cols, int sms) noexcept {
     return split_k;
 }
 
-template <weights::DenseFormat Fmt, l2::Evict Evict, NativeMmaOp Op, int Warps = 4>
+template <weights::QuantFormat Fmt, l2::Evict Evict, NativeMmaOp Op, int Warps = 4>
 __global__ void __launch_bounds__(Warps * 32, (Warps == 2) ? 8 : 4)
 gemv_native_mma_fused_kernel(const uint8_t* __restrict__ w0, const float* __restrict__ s0,
                              const uint8_t* __restrict__ w1, const float* __restrict__ s1,
@@ -418,10 +417,10 @@ gemv_native_mma_fused_kernel(const uint8_t* __restrict__ w0, const float* __rest
     constexpr int k_warps = Warps;
     constexpr int k_threads = k_warps * 32;
     constexpr int k_epi_steps = 128 / k_threads;
-    constexpr int k_cpl = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
+    constexpr int k_cpl = (Fmt != weights::QuantFormat::bf16) ? 16 : 8;
     constexpr int k_span = 4 * k_cpl;
     constexpr int k_unit = k_warps * k_span;
-    constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
+    constexpr std::size_t k_elem_bytes = (Fmt != weights::QuantFormat::bf16) ? 1 : 2;
     constexpr std::size_t k_unit_bytes = static_cast<std::size_t>(k_unit) * k_elem_bytes;
     // Stride 17 avoids 2-way SMEM bank conflicts between MMA store and 16-row coalesced read.
     __shared__ float cs[k_warps][8][17];
@@ -604,9 +603,8 @@ gemv_native_mma_fused_kernel(const uint8_t* __restrict__ w0, const float* __rest
 template <int Warps>
 void launch_native_mma_gemv_splitk(const weights::Dense& w, const void* x_bf16, int m, int split_k,
                                    float* out_f32, uint16_t* out_bf16, bool use_pdl, bool use_l2,
-                                   Stream stream, DenseEpilogue epi) {
-    const Q8ScratchDev scratch =
-        (split_k > 1) ? q8_scratch_for_current_device(stream) : Q8ScratchDev{};
+                                   Stream stream, DenseEpilogue epi, Q8WorkspaceView q8_ws) {
+    const Q8ScratchDev scratch = (split_k > 1) ? bind_q8_workspace_dev(q8_ws) : Q8ScratchDev{};
     const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16), static_cast<unsigned>(split_k), 1u);
     const auto* xp = static_cast<const __nv_bfloat16*>(x_bf16);
     dispatch_native_mma(w.format, use_l2, [&](auto fc, auto ec) {
@@ -628,19 +626,19 @@ constexpr bool is_specialized_native_k(int cols) noexcept {
 
 void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out_f32,
               uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
-              DenseEpilogue epi = {}) {
+              DenseEpilogue epi, Q8WorkspaceView q8_ws) {
     SEPPIA_CHECK(x_bf16 && (out_f32 || out_bf16), "dense::gemv: null argument");
     validate_weight(w, k, true);
-    SEPPIA_CHECK(w.format != weights::DenseFormat::exl3,
+    SEPPIA_CHECK(w.format != weights::QuantFormat::exl3,
                  "dense::gemv: call exl3_gemv with caller-owned scratch");
     if (w.layout == weights::DenseLayout::s8tc_16x32) {
         SEPPIA_CHECK(w.row_map == nullptr && m >= 1 && m <= k_q8_max_m,
                      "dense::gemv: invalid s8tc_16x32 descriptor");
-        prepare_q8_1(x_bf16, m, k, q8_1_needs_sum(w.format), stream, 0);
-        const Q8ScratchDev q8 = slot_of(q8_scratch_for_current_device(), 0);
-        const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+        prepare_q8_1(x_bf16, m, k, q8_1_needs_sum(w.format), q8_ws, stream, 0);
+        const Q8ScratchDev q8 = slot_of(bind_q8_workspace_dev(q8_ws), 0);
+        const bool use_pdl = (paths.pdl) && facts.has_pdl;
         const bool use_l2 =
-            (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+            (paths.l2_evict_first) && facts.has_l2_evict_first;
         if (m > 16 && epi.kind != DenseEpilogueKind::none && out_bf16 != nullptr) {
             detail::s8tc_tiled_gemm_q8(w, m, q8.qs, q8.ds, out_bf16, facts, use_pdl, use_l2,
                                        stream, epi);
@@ -650,7 +648,7 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
                              stream, q8.split_partial, q8.split_done, epi);
         return;
     }
-    if (w.format == weights::DenseFormat::fp8 && w.layout == weights::DenseLayout::row_major) {
+    if (w.format == weights::QuantFormat::fp8 && w.layout == weights::DenseLayout::row_major) {
         if (out_bf16 != nullptr) {
             fp8_a16_bf16(x_bf16, m, w, out_bf16, w.rows, Fp8A16Workspace{}, facts, paths, stream,
                          epi);
@@ -661,11 +659,11 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
         return;
     }
     if (!is_native_format(w.format)) {
-        const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+        const bool use_pdl = (paths.pdl) && facts.has_pdl;
         const bool use_l2 =
-            (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+            (paths.l2_evict_first) && facts.has_l2_evict_first;
         detail::launch_dp4a_or_tile_gemv(w, m, x_bf16, out_f32, out_bf16, facts.sms, use_pdl,
-                                         use_l2, stream, epi);
+                                         use_l2, stream, q8_ws, epi);
         return;
     }
     const bool specialized_k = is_specialized_native_k(k);
@@ -673,15 +671,15 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
         w.layout == weights::DenseLayout::row_major && k >= 256 && (k & 255) == 0) {
         const int row_tiles = (w.rows + 15) / 16;
         const int target_sms = (facts.sms > 0) ? facts.sms : 128;
-        const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+        const bool use_pdl = (paths.pdl) && facts.has_pdl;
         const bool use_l2 =
-            (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
-        if (w.format == weights::DenseFormat::bf16) {
+            (paths.l2_evict_first) && facts.has_l2_evict_first;
+        if (w.format == weights::QuantFormat::bf16) {
             const int sk4 =
                 (row_tiles < target_sms) ? std::max(1, pick_bf16_fused_split_k(w.rows, k, target_sms))
                                          : 1;
             launch_native_mma_gemv_splitk<4>(w, x_bf16, m, sk4, out_f32, out_bf16, use_pdl, use_l2,
-                                             stream, epi);
+                                             stream, epi, q8_ws);
             return;
         }
         const int sk4 =
@@ -694,21 +692,21 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
                 : 0;
         if (sk2 > sk4 && sk2 > 1) {
             launch_native_mma_gemv_splitk<2>(w, x_bf16, m, sk2, out_f32, out_bf16, use_pdl, use_l2,
-                                             stream, epi);
+                                             stream, epi, q8_ws);
             return;
         }
         launch_native_mma_gemv_splitk<4>(w, x_bf16, m, sk4, out_f32, out_bf16, use_pdl, use_l2,
-                                         stream, epi);
+                                         stream, epi, q8_ws);
         return;
     }
     if (m >= 2 && m <= k_max_decode_m && w.layout == weights::DenseLayout::row_major &&
-        k != 3072 && w.format != weights::DenseFormat::bf16) {
+        k != 3072 && w.format != weights::QuantFormat::bf16) {
         const int row_tiles = (w.rows + 15) / 16;
         const int target_sms = (facts.sms > 0) ? facts.sms : 128;
         if (row_tiles < target_sms) {
-            const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+            const bool use_pdl = (paths.pdl) && facts.has_pdl;
             const bool use_l2 =
-                (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+                (paths.l2_evict_first) && facts.has_l2_evict_first;
             const int sk4 = pick_native_mma_split_k(w.rows, k, 1, w.format, target_sms, 4);
             const int sk2 =
                 (sk4 == 0 || row_tiles * sk4 < target_sms)
@@ -716,12 +714,12 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
                     : 0;
             if (sk2 > sk4 && sk2 > 1) {
                 launch_native_mma_gemv_splitk<2>(w, x_bf16, m, sk2, out_f32, out_bf16, use_pdl,
-                                                 use_l2, stream, epi);
+                                                 use_l2, stream, epi, q8_ws);
                 return;
             }
             if (sk4 > 1) {
                 launch_native_mma_gemv_splitk<4>(w, x_bf16, m, sk4, out_f32, out_bf16, use_pdl,
-                                                 use_l2, stream, epi);
+                                                 use_l2, stream, epi, q8_ws);
                 return;
             }
         }
@@ -739,18 +737,18 @@ void validate_weight(const weights::Dense& w, int expected_k, bool allow_row_map
 
 void launch_native_mma_silu(const weights::Dense& w, const void* x_bf16, int m,
                             uint16_t* out_bf16, float* tail_out, const SiluQ8Spec& spec,
-                            int sms, bool use_pdl, bool use_l2, Stream stream) {
+                            int sms, bool use_pdl, bool use_l2, Stream stream,
+                            Q8WorkspaceView q8_ws) {
     if (m > k_max_decode_m) {
         dispatch_native_mma_wide<NativeMmaOp::silu>(w, x_bf16, m, out_bf16, tail_out, spec, sms,
-                                                    use_pdl, use_l2, stream);
+                                                    use_pdl, use_l2, stream, q8_ws);
         return;
     }
-    const int split_k = (w.format == weights::DenseFormat::bf16)
+    const int split_k = (w.format == weights::QuantFormat::bf16)
                             ? pick_bf16_fused_split_k(w.rows, w.cols, sms)
                             : pick_native_mma_split_k(w.rows, w.cols, 1, w.format, sms);
     SEPPIA_CHECK(split_k >= 1, "dense::gemv_silu_q8: native mma split_k scratch overflow");
-    const Q8ScratchDev scratch =
-        (split_k > 1) ? q8_scratch_for_current_device(stream) : Q8ScratchDev{};
+    const Q8ScratchDev scratch = (split_k > 1) ? bind_q8_workspace_dev(q8_ws) : Q8ScratchDev{};
     const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16), static_cast<unsigned>(split_k), 1u);
     const auto* xp = static_cast<const __nv_bfloat16*>(x_bf16);
     dispatch_native_mma(w.format, use_l2, [&](auto fc, auto ec) {
@@ -767,12 +765,12 @@ void launch_native_mma_silu(const weights::Dense& w, const void* x_bf16, int m,
 
 void launch_native_mma_swiglu(const weights::Dense& w_gate, const weights::Dense& w_up,
                               const void* x_bf16, int m, uint16_t* out_bf16, int sms,
-                              bool use_pdl, bool use_l2, Stream stream) {
+                              bool use_pdl, bool use_l2, Stream stream, Q8WorkspaceView q8_ws) {
     const int split_k =
         pick_native_mma_split_k(w_gate.rows, w_gate.cols, 2, w_gate.format, sms);
     SEPPIA_CHECK(split_k >= 1,
                  "dense::gemv_swiglu_bf16_prepared: native mma split_k scratch overflow");
-    const Q8ScratchDev scratch = q8_scratch_for_current_device(stream);
+    const Q8ScratchDev scratch = bind_q8_workspace_dev(q8_ws);
     const dim3 grid(static_cast<unsigned>((w_gate.rows + 15) / 16),
                     static_cast<unsigned>(split_k), 2u);
     const auto* xp = static_cast<const __nv_bfloat16*>(x_bf16);
@@ -793,13 +791,13 @@ void launch_native_mma_swiglu(const weights::Dense& w_gate, const weights::Dense
 }  // namespace detail
 
 bool supports_gemv(const weights::Dense& w, int rows) noexcept {
-    if (w.format == weights::DenseFormat::exl3) {
+    if (w.format == weights::QuantFormat::exl3) {
         return exl3_supports_gemv(w, rows);
     }
-    if (w.format == weights::DenseFormat::mxfp8 ||
-        w.format == weights::DenseFormat::mxfp8_block32 ||
-        w.format == weights::DenseFormat::nvfp4 ||
-        w.format == weights::DenseFormat::fp8_block) {
+    if (w.format == weights::QuantFormat::mxfp8 ||
+        w.format == weights::QuantFormat::mxfp8_block32 ||
+        w.format == weights::QuantFormat::nvfp4 ||
+        w.format == weights::QuantFormat::fp8_block) {
         return false;
     }
     if (rows <= 0 || rows > k_max_decode_m) return false;
@@ -808,44 +806,47 @@ bool supports_gemv(const weights::Dense& w, int rows) noexcept {
     }
     return w.layout == weights::DenseLayout::row_major && w.zeros == nullptr &&
            w.group_elems == 0 && w.rows > 0 && w.cols >= 256 && (w.cols & 255) == 0 &&
-           (w.format == weights::DenseFormat::bf16 || w.data == nullptr || w.scales != nullptr) &&
+           (w.format == weights::QuantFormat::bf16 || w.data == nullptr || w.scales != nullptr) &&
            (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
 }
 
 bool supports_native_wide_gemv(const weights::Dense& w, int rows) noexcept {
-    const int max_m = (w.format == weights::DenseFormat::bf16) ? k_native_wide_bf16_max_m
+    const int max_m = (w.format == weights::QuantFormat::bf16) ? k_native_wide_bf16_max_m
                                                                : k_max_batch_decode_m;
     return rows > k_max_decode_m && rows <= max_m &&
-           (w.format == weights::DenseFormat::bf16 || w.format == weights::DenseFormat::int8) &&
+           (w.format == weights::QuantFormat::bf16 || w.format == weights::QuantFormat::int8) &&
            w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
            w.zeros == nullptr && w.group_elems == 0 && w.rows > 0 && w.cols > 0 &&
            (w.cols & 255) == 0 &&
-           (w.format == weights::DenseFormat::bf16 || w.data == nullptr || w.scales != nullptr) &&
+           (w.format == weights::QuantFormat::bf16 || w.data == nullptr || w.scales != nullptr) &&
            (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
 }
 
 void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
-          const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
-    run_gemv(x_bf16, m, k, w, out, nullptr, facts, paths, stream);
+          const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+          Q8WorkspaceView q8_ws) {
+    run_gemv(x_bf16, m, k, w, out, nullptr, facts, paths, stream, DenseEpilogue{}, q8_ws);
 }
 
 void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* out_bf16,
                const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
-               DenseEpilogue epi) {
-    run_gemv(x_bf16, m, k, w, nullptr, static_cast<uint16_t*>(out_bf16), facts, paths, stream, epi);
+               DenseEpilogue epi, Q8WorkspaceView q8_ws) {
+    run_gemv(x_bf16, m, k, w, nullptr, static_cast<uint16_t*>(out_bf16), facts, paths, stream, epi,
+             q8_ws);
 }
 
 void gemv_bf16_wide(const void* x_bf16, int m, int cols, const weights::Dense& w, void* out_bf16,
-                    const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
-    const int max_m = (w.format == weights::DenseFormat::bf16) ? k_native_wide_bf16_max_m
+                    const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+                    Q8WorkspaceView q8_ws) {
+    const int max_m = (w.format == weights::QuantFormat::bf16) ? k_native_wide_bf16_max_m
                                                                : k_max_batch_decode_m;
     SEPPIA_CHECK(x_bf16 != nullptr && out_bf16 != nullptr && w.cols == cols && m >= 1 &&
                      m <= max_m &&
                      supports_native_wide_gemv(w, std::max(m, k_max_decode_m + 1)),
                  "dense::gemv_bf16_wide: invalid arguments");
     validate_weight(w, cols, false);
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_pdl = (paths.pdl) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     const auto* x_base = static_cast<const uint16_t*>(x_bf16);
     auto* out_base = static_cast<uint16_t*>(out_bf16);
     for (int off = 0; off < m; off += k_max_batch_decode_m) {
@@ -856,22 +857,22 @@ void gemv_bf16_wide(const void* x_bf16, int m, int cols, const weights::Dense& w
             out_base + static_cast<std::size_t>(off) * static_cast<std::size_t>(w.rows);
         dispatch_native_mma_wide<NativeMmaOp::gemv>(w, sub_x, cur_m, sub_out, nullptr,
                                                     SiluQ8Spec{}, facts.sms, use_pdl, use_l2,
-                                                    stream);
+                                                    stream, q8_ws);
     }
 }
 
 void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,
                         void* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths,
-                        Stream stream, int q8_slot) {
+                        Stream stream, int q8_slot, Q8WorkspaceView q8_ws) {
     if (!can_prepare_q8_1(w, m) || w.cols != cols) {
-        gemv_bf16(x_bf16, m, cols, w, out_bf16, facts, paths, stream);
+        gemv_bf16(x_bf16, m, cols, w, out_bf16, facts, paths, stream, DenseEpilogue{}, q8_ws);
         return;
     }
     SEPPIA_CHECK(out_bf16 != nullptr, "dense::gemv_bf16_prepared: null output");
     validate_weight(w, cols, true);
-    const Q8ScratchDev q8 = slot_of(q8_scratch_for_current_device(), q8_slot);
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const Q8ScratchDev q8 = slot_of(bind_q8_workspace_dev(q8_ws), q8_slot);
+    const bool use_pdl = (paths.pdl) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     if (w.layout == weights::DenseLayout::s8tc_16x32) {
         detail::s8tc_gemv_q8(w, m, q8.qs, q8.ds, out_bf16, nullptr, facts.sms, use_pdl, use_l2,
                              stream, q8.split_partial, q8.split_done);
@@ -883,16 +884,16 @@ void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dens
 
 void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,
                         void* out_bf16, const Q8Scratch& q8, const gpu::Facts& facts,
-                        const gpu::Paths& paths, Stream stream) {
+                        const gpu::Paths& paths, Stream stream, Q8WorkspaceView q8_ws) {
     if (!can_prepare_q8_1(w, m) || w.cols != cols || q8.qs == nullptr || q8.ds == nullptr) {
-        gemv_bf16(x_bf16, m, cols, w, out_bf16, facts, paths, stream);
+        gemv_bf16(x_bf16, m, cols, w, out_bf16, facts, paths, stream, DenseEpilogue{}, q8_ws);
         return;
     }
     SEPPIA_CHECK(out_bf16 != nullptr, "dense::gemv_bf16_prepared: null output");
     validate_weight(w, cols, true);
     const Q8ScratchDev dev{q8.qs, reinterpret_cast<float2*>(q8.ds), nullptr, nullptr};
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_pdl = (paths.pdl) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     if (w.layout == weights::DenseLayout::s8tc_16x32) {
         detail::s8tc_gemv_q8(w, m, dev.qs, dev.ds, out_bf16, nullptr, facts.sms, use_pdl, use_l2,
                              stream, nullptr, nullptr);

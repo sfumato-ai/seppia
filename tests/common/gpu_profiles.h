@@ -57,10 +57,8 @@ inline std::array<GpuProfile, 7> make_gpu_profiles(int smem_optin_bytes = 101376
         p.paths.dense_m1 = gpu::DenseM1Path::auto_pick;
         p.paths.dense_mma =
             bsmma ? gpu::DenseMmaPath::block_scaled_120a : gpu::DenseMmaPath::bf16_dequant;
-        p.paths.moe_down_nvfp4 =
-            (clusters || p.facts.cc() >= 90) ? gpu::MoeDownPath::fused_persistent
-                                             : gpu::MoeDownPath::split_k;
-        p.paths.moe_down_mxfp8 = gpu::MoeDownPath::fused_persistent;
+        p.paths.moe_down = (clusters || p.facts.cc() >= 90) ? gpu::MoeDownPath::fused_persistent
+                                                            : gpu::MoeDownPath::split_k;
         p.paths.moe_mma =
             bsmma ? gpu::MoeMmaPath::block_scaled_120a : gpu::MoeMmaPath::bf16_dequant;
         p.paths.prefill_gemm = (p.facts.cc() == 89) ? gpu::PrefillGemmPath::pinned_algo
@@ -68,11 +66,9 @@ inline std::array<GpuProfile, 7> make_gpu_profiles(int smem_optin_bytes = 101376
         p.paths.sliding_prefill = (l2_mib >= 48) ? gpu::SlidingPrefillPath::split_1024_l2
                                                  : gpu::SlidingPrefillPath::whole_chunk;
         p.paths.gates_router = gpu::GatesRouterPath::non_coop;
-        p.paths.l2_hints = gpu::L2HintMode::evict_first;
-        p.paths.l2_persist = (l2_mib >= 32 && persist_l2_mib >= 16)
-                                 ? gpu::L2PersistMode::active_state
-                                 : gpu::L2PersistMode::off;
-        p.paths.pdl = pdl ? gpu::PdlMode::on : gpu::PdlMode::off;
+        p.paths.l2_evict_first = true;
+        p.paths.l2_persist_state = (l2_mib >= 32 && persist_l2_mib >= 16);
+        p.paths.pdl = pdl;
         return p;
     };
     return {{

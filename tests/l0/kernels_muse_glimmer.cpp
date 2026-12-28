@@ -514,7 +514,7 @@ void test_mixed_modelopt_fp8_pb_wo_and_nvfp4() {
             models::FootprintProbeInput probe_in{};
             probe_in.model_path = mixed_dir;
             probe_in.facts = ctx.facts;
-            probe_in.profile.precision.dense = weights::DenseFormat::bf16;
+            probe_in.profile.precision.dense = weights::QuantFormat::bf16;
             probe_in.profile.precision.kv = kv::Format::bf16;
             probe_in.profile.prefill_chunk_tokens = 64;
             if (with_lora) {
@@ -529,7 +529,7 @@ void test_mixed_modelopt_fp8_pb_wo_and_nvfp4() {
                 models::RuntimeConfig cfg{};
                 cfg.model_path = dir;
                 cfg.facts = ctx.facts;
-                cfg.profile.precision.dense = weights::DenseFormat::bf16;
+                cfg.profile.precision.dense = weights::QuantFormat::bf16;
                 cfg.profile.precision.kv = kv::Format::bf16;
                 cfg.profile.precision.paths = ctx.paths;
                 cfg.profile.prefill_chunk_tokens = 64;
@@ -549,12 +549,12 @@ void test_mixed_modelopt_fp8_pb_wo_and_nvfp4() {
             const weights::Policy pol = rt_mixed.resolved_policy();
             SEPPIA_TEST_EQ(static_cast<int>(pol.wproj.size()), k_layers);
             if (!with_lora) {
-                SEPPIA_TEST_EQ(pol.wproj[0], weights::DenseFormat::fp8_block);
-                SEPPIA_TEST_EQ(pol.wo[0], weights::DenseFormat::fp8_block);
-                SEPPIA_TEST_EQ(pol.wproj[1], weights::DenseFormat::fp8_block);
+                SEPPIA_TEST_EQ(pol.wproj[0], weights::QuantFormat::fp8_block);
+                SEPPIA_TEST_EQ(pol.wo[0], weights::QuantFormat::fp8_block);
+                SEPPIA_TEST_EQ(pol.wproj[1], weights::QuantFormat::fp8_block);
             } else {
-                SEPPIA_TEST_EQ(pol.wproj[0], weights::DenseFormat::bf16);
-                SEPPIA_TEST_EQ(pol.wproj[1], weights::DenseFormat::fp8_block);
+                SEPPIA_TEST_EQ(pol.wproj[0], weights::QuantFormat::bf16);
+                SEPPIA_TEST_EQ(pol.wproj[1], weights::QuantFormat::fp8_block);
             }
 
             const std::size_t expected_fp8_layer =

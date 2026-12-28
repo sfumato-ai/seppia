@@ -129,11 +129,11 @@ void run_router_proj(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x, const void* 
     const weights::Dense router_w{.data = router_w_ptr,
                                   .rows = experts,
                                   .cols = hidden,
-                                  .format = weights::DenseFormat::bf16};
+                                  .format = weights::QuantFormat::bf16};
     if (tokens >= 1 && kernels::dense::supports_gemv(router_w, tokens)) {
         if (!c.is_measuring()) {
             kernels::dense::gemv(x.data, tokens, hidden, router_w, logits_out, facts, paths,
-                                 c.stream);
+                                 c.stream, c.q8_ws);
         }
         return;
     }
@@ -164,12 +164,12 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
         shared_mlp.fc1 = nn::Linear{.w = lw.shared_gate, .facts = &facts, .paths = &paths};
         shared_mlp.up = nn::Linear{.w = lw.shared_up, .facts = &facts, .paths = &paths};
         shared_mlp.fc2 = nn::Linear{.w = lw.shared_down, .facts = &facts, .paths = &paths};
-        shared_mlp.act = nn::Activation::swiglu;
+        shared_mlp.act = Activation::swiglu;
     }
 
     nn::MoE moe_layer{};
     moe_layer.experts = lw.experts;
-    moe_layer.router_w = static_cast<const __nv_bfloat16*>(lw.router_w);
+    moe_layer.router_w = static_cast<const Bf16*>(lw.router_w);
     moe_layer.router_bias = lw.router_bias;
     moe_layer.router_bias_alt = lw.router_bias_vl;
     moe_layer.facts = &facts;
@@ -179,7 +179,7 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
     moe_layer.router_score = cfg.router_score;
     moe_layer.routed_scaling_factor = cfg.routed_scaling_factor;
 
-    const bool enable_pdl = paths.pdl == gpu::PdlMode::on && facts.has_pdl;
+    const bool enable_pdl = paths.pdl && facts.has_pdl;
     const bool use_nvme_tier =
         lw.experts_offloaded && !lw.experts_in_graph_cache && weights.expert_tier != nullptr &&
         lw.expert_tier_index >= 0;
@@ -212,7 +212,8 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
             state->shared_fork_ev.record(c.stream);
             CUDA_CHECK(
                 cudaStreamWaitEvent(state->side_stream.get(), state->shared_fork_ev.get(), 0));
-            nn::Ctx side_c = nn::Ctx::over(side_ws.data, side_ws.bytes, state->side_stream.get());
+            nn::Ctx side_c =
+                nn::Ctx::over(side_ws.data, side_ws.bytes, state->side_stream.get(), {}, c.q8_ws);
             shared_mlp.forward(side_c, x, shared_out);
             if (!split_moe_fill) state->join_ev.record(state->side_stream.get());
         }
@@ -617,13 +618,14 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                             lw.engram_host, lw.engram_gpu,
                             state->engram_stages[static_cast<std::size_t>(st_idx)].device_data(),
                             tokens, args.image_mask_dev, x_cur.data, eng_emb.data, eng_kv.data,
-                            eng_blas.data, eng_blas.bytes, facts, paths, c.stream);
+                            eng_blas.data, eng_blas.bytes, facts, paths, c.stream, c.q8_ws);
                     } else if (!args.host_tokens.empty()) {
                         execute_engram_layer_bf16(
                             lw.engram_host, lw.engram_gpu,
                             state->engram_stages[static_cast<std::size_t>(st_idx)], args.host_tokens,
                             args.prev_tokens, args.image_mask_dev, x_cur.data, eng_emb.data,
-                            eng_kv.data, eng_blas.data, eng_blas.bytes, facts, paths, c.stream);
+                            eng_kv.data, eng_blas.data, eng_blas.bytes, facts, paths, c.stream,
+                            c.q8_ws);
                     }
                 }
             }

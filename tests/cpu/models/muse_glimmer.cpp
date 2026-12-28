@@ -1,4 +1,4 @@
-#include "core/gguf.h"
+#include "weights/io/gguf.h"
 #include "gguf_writer.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
@@ -123,8 +123,8 @@ void write_synthetic_muse_glimmer_gguf(const std::filesystem::path& path,
         }
         std::vector<uint8_t> raw_bools(pattern.size());
         for (std::size_t i = 0; i < pattern.size(); ++i) raw_bools[i] = pattern[i] ? 1u : 0u;
-        w.kv_header("muse-glimmer.attention.sliding_window_pattern", gguf::ValueType::array);
-        w.pod<uint32_t>(static_cast<uint32_t>(gguf::ValueType::bool_));
+        w.kv_header("muse-glimmer.attention.sliding_window_pattern", weights::gguf::ValueType::array);
+        w.pod<uint32_t>(static_cast<uint32_t>(weights::gguf::ValueType::bool_));
         w.pod<uint64_t>(static_cast<uint64_t>(raw_bools.size()));
         w.raw(raw_bools.data(), raw_bools.size());
     }
@@ -1361,7 +1361,7 @@ void test_can_fuse_parts_nvfp4_ggml_scale_guard() {
     w.emit_tensors();
     w.write_to(path);
 
-    checkpoint::Bundle bundle(path);
+    weights::checkpoint::Bundle bundle(path);
     const std::array<std::string, 2> same_names{"blk.0.attn_q.weight", "blk.0.attn_k.weight"};
     const std::array<std::string, 2> diff_names{"blk.0.attn_q.weight", "blk.0.attn_v.weight"};
     SEPPIA_TEST_CHECK(mg::can_fuse_parts(bundle, same_names, false));

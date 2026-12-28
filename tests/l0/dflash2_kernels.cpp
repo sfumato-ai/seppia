@@ -1,7 +1,7 @@
 #include "core/convert.h"
 #include "cuda/graph.h"
 #include "core/perf.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "dflash2_oracle.h"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/dense/dense.h"
@@ -10,6 +10,7 @@
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
 #include "l0_harness.h"
+#include "l0_q8.h"
 #include "models/common/dflash2.h"
 
 #include <cuda_bf16.h>
@@ -186,6 +187,7 @@ void run_gemv_topk_case(GpuContext& ctx, const DeviceArray<uint16_t>& x_dev, con
         fids(static_cast<std::size_t>(m) * top_k), rsi(static_cast<std::size_t>(m) * k_topk_chunks * top_k),
         rids(static_cast<std::size_t>(m) * top_k);
 
+    TestQ8Workspace q8_ws(ctx.stream.get());
     seppia::kernels::dense::gemv_topk(x_dev.get(), m, k, w, valid_vocab, top_k, fsv.get(), fsi.get(),
                                       ctx.facts, ctx.paths, ctx.stream.get());
     dflash2::kernels::topk_merge(fsv.get(), fsi.get(), m, n_blocks, top_k, mult, cap, fids.get(),
@@ -195,7 +197,7 @@ void run_gemv_topk_case(GpuContext& ctx, const DeviceArray<uint16_t>& x_dev, con
         seppia::kernels::dense::gemv(
             x_dev.get() + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(k), chunk, k,
             w, logits.get() + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.rows),
-            ctx.facts, ctx.paths, ctx.stream.get());
+            ctx.facts, ctx.paths, ctx.stream.get(), q8_ws.view());
     }
     dflash2::kernels::topk_candidates(logits.get(), m, valid_vocab, w.rows, top_k, mult, cap, rsv.get(),
                                       rsi.get(), rids.get(), rvals.get(), ctx.stream.get());
@@ -224,9 +226,9 @@ void test_gemv_topk(GpuContext& ctx) {
     seppia::kernels::dense::quantize_fp8_rows(w_bf16_dev.get(), padded, k, fp8_q.get(), fp8_s.get(), ctx.stream.get());
 
     const weights::Dense ws[] = {
-        {w_bf16_dev.get(), nullptr, nullptr, nullptr, padded, k, 0, weights::DenseFormat::bf16},
-        {i8_q.get(), i8_s.get(), nullptr, nullptr, padded, k, 0, weights::DenseFormat::int8},
-        {fp8_q.get(), fp8_s.get(), nullptr, nullptr, padded, k, 0, weights::DenseFormat::fp8},
+        {w_bf16_dev.get(), nullptr, nullptr, nullptr, padded, k, 0, weights::QuantFormat::bf16},
+        {i8_q.get(), i8_s.get(), nullptr, nullptr, padded, k, 0, weights::QuantFormat::int8},
+        {fp8_q.get(), fp8_s.get(), nullptr, nullptr, padded, k, 0, weights::QuantFormat::fp8},
     };
     for (int m : {7, 14, 28, 32}) {
         const auto x_f = randn_bf16(rng, m * k, 0.3);
@@ -246,11 +248,14 @@ void test_gemv_dflash2_shapes(GpuContext& ctx) {
         DeviceArray<uint8_t> w_i8_q(static_cast<std::size_t>(n) * k);
         DeviceArray<float> w_i8_s(n), out_bf16(m * n), out_i8(m * n);
 
-        const weights::Dense wb{w_dev.get(), nullptr, nullptr, nullptr, n, k, 0, weights::DenseFormat::bf16};
-        const weights::Dense wi{w_i8_q.get(), w_i8_s.get(), nullptr, nullptr, n, k, 0, weights::DenseFormat::int8};
-        seppia::kernels::dense::gemv(x_dev.get(), m, k, wb, out_bf16.get(), ctx.facts, ctx.paths, ctx.stream.get());
+        const weights::Dense wb{w_dev.get(), nullptr, nullptr, nullptr, n, k, 0, weights::QuantFormat::bf16};
+        const weights::Dense wi{w_i8_q.get(), w_i8_s.get(), nullptr, nullptr, n, k, 0, weights::QuantFormat::int8};
+        TestQ8Workspace q8_ws(ctx.stream.get());
+        seppia::kernels::dense::gemv(x_dev.get(), m, k, wb, out_bf16.get(), ctx.facts, ctx.paths,
+                                     ctx.stream.get(), q8_ws.view());
         seppia::kernels::dense::quantize_int8_rows(w_dev.get(), n, k, w_i8_q.get(), w_i8_s.get(), ctx.stream.get());
-        seppia::kernels::dense::gemv(x_dev.get(), m, k, wi, out_i8.get(), ctx.facts, ctx.paths, ctx.stream.get());
+        seppia::kernels::dense::gemv(x_dev.get(), m, k, wi, out_i8.get(), ctx.facts, ctx.paths,
+                                     ctx.stream.get(), q8_ws.view());
         seppia::kernels::dense::dequant_rows(wi, w_i8_deq.get(), ctx.stream.get());
         ctx.sync();
 
@@ -275,8 +280,8 @@ void test_selector_walk(GpuContext& ctx) {
     DeviceArray<int32_t> cand_dev(cand_ids), out_toks(slots), out_cnt(1);
     DeviceArray<float> unary_dev(unary_f), out_conf(slots);
     DeviceArray<uint16_t> h_dev(to_bf16(h_f)), pred_dev(to_bf16(pred_f)), succ_dev(to_bf16(succ_f));
-    const weights::Dense pred_bf16{pred_dev.get(), nullptr, nullptr, nullptr, vocab, rank, 0, weights::DenseFormat::bf16};
-    const weights::Dense succ_bf16{succ_dev.get(), nullptr, nullptr, nullptr, vocab, rank, 0, weights::DenseFormat::bf16};
+    const weights::Dense pred_bf16{pred_dev.get(), nullptr, nullptr, nullptr, vocab, rank, 0, weights::QuantFormat::bf16};
+    const weights::Dense succ_bf16{succ_dev.get(), nullptr, nullptr, nullptr, vocab, rank, 0, weights::QuantFormat::bf16};
     const auto ref_greedy = selector_walk_ref(cand_ids, to_f64(unary_f), to_f64(h_f), to_f64(pred_f),
                                               to_f64(succ_f), anchor, slots, top_k, rank, 30.0, 0.0, 0);
 
@@ -311,8 +316,8 @@ void test_selector_walk(GpuContext& ctx) {
     DeviceArray<float> ps8(vocab), ss8(vocab), zero_u_dev(std::vector<float>(slots * top_k, 0.0f));
     seppia::kernels::dense::quantize_int8_rows(pred_dev.get(), vocab, rank, pq8.get(), ps8.get(), ctx.stream.get());
     seppia::kernels::dense::quantize_int8_rows(succ_dev.get(), vocab, rank, sq8.get(), ss8.get(), ctx.stream.get());
-    const weights::Dense pred_i8{pq8.get(), ps8.get(), nullptr, nullptr, vocab, rank, 0, weights::DenseFormat::int8};
-    const weights::Dense succ_i8{sq8.get(), ss8.get(), nullptr, nullptr, vocab, rank, 0, weights::DenseFormat::int8};
+    const weights::Dense pred_i8{pq8.get(), ps8.get(), nullptr, nullptr, vocab, rank, 0, weights::QuantFormat::int8};
+    const weights::Dense succ_i8{sq8.get(), ss8.get(), nullptr, nullptr, vocab, rank, 0, weights::QuantFormat::int8};
     const auto ref_sel_only = selector_walk_ref(cand_ids, std::vector<double>(slots * top_k, 0.0), to_f64(h_f),
                                                 to_f64(pred_f), to_f64(succ_f), anchor, slots, top_k, rank, 30.0, 0.0, 0);
     dflash2::kernels::selector_walk(cand_dev.get(), zero_u_dev.get(), bf16_c(h_dev), pred_i8, succ_i8,
@@ -325,8 +330,8 @@ void test_selector_walk(GpuContext& ctx) {
     DeviceArray<uint16_t> ps4(vocab * (rank / 128)), ss4(vocab * (rank / 128));
     dflash2::kernels::quantize_int4_g128(bf16_c(pred_dev), vocab, rank, pq4.get(), ps4.get(), ctx.stream.get());
     dflash2::kernels::quantize_int4_g128(bf16_c(succ_dev), vocab, rank, sq4.get(), ss4.get(), ctx.stream.get());
-    const weights::Dense pred_i4{pq4.get(), ps4.get(), nullptr, nullptr, vocab, rank, 128, weights::DenseFormat::int4};
-    const weights::Dense succ_i4{sq4.get(), ss4.get(), nullptr, nullptr, vocab, rank, 128, weights::DenseFormat::int4};
+    const weights::Dense pred_i4{pq4.get(), ps4.get(), nullptr, nullptr, vocab, rank, 128, weights::QuantFormat::int4};
+    const weights::Dense succ_i4{sq4.get(), ss4.get(), nullptr, nullptr, vocab, rank, 128, weights::QuantFormat::int4};
     dflash2::kernels::selector_walk(cand_dev.get(), unary_dev.get(), bf16_c(h_dev), pred_i4, succ_i4,
                                     nullptr, anchor, nullptr, 0.0f, slots, top_k, rank, 30.0f,
                                     out_toks.get(), out_cnt.get(), out_conf.get(), 0.0f, ctx.stream.get());
@@ -474,19 +479,19 @@ void test_selector_uva_codebooks(GpuContext& ctx) {
     dflash2::kernels::quantize_int4_g128(bf16_c(succ_bf16), vocab, rank, sq4.get(), ss4.get(), ctx.stream.get());
     ctx.sync();
 
-    struct FmtCase { weights::DenseFormat fmt; weights::Dense pv, sv; std::size_t db, sb; };
+    struct FmtCase { weights::QuantFormat fmt; weights::Dense pv, sv; std::size_t db, sb; };
     const FmtCase cases[] = {
-        {weights::DenseFormat::bf16,
-         {pred_bf16.get(), nullptr, nullptr, nullptr, vocab, rank, 0, weights::DenseFormat::bf16},
-         {succ_bf16.get(), nullptr, nullptr, nullptr, vocab, rank, 0, weights::DenseFormat::bf16},
+        {weights::QuantFormat::bf16,
+         {pred_bf16.get(), nullptr, nullptr, nullptr, vocab, rank, 0, weights::QuantFormat::bf16},
+         {succ_bf16.get(), nullptr, nullptr, nullptr, vocab, rank, 0, weights::QuantFormat::bf16},
          pred_bf16.bytes(), 0},
-        {weights::DenseFormat::int8,
-         {pq8.get(), ps8.get(), nullptr, nullptr, vocab, rank, 0, weights::DenseFormat::int8},
-         {sq8.get(), ss8.get(), nullptr, nullptr, vocab, rank, 0, weights::DenseFormat::int8},
+        {weights::QuantFormat::int8,
+         {pq8.get(), ps8.get(), nullptr, nullptr, vocab, rank, 0, weights::QuantFormat::int8},
+         {sq8.get(), ss8.get(), nullptr, nullptr, vocab, rank, 0, weights::QuantFormat::int8},
          pq8.bytes(), ps8.bytes()},
-        {weights::DenseFormat::int4,
-         {pq4.get(), ps4.get(), nullptr, nullptr, vocab, rank, 128, weights::DenseFormat::int4},
-         {sq4.get(), ss4.get(), nullptr, nullptr, vocab, rank, 128, weights::DenseFormat::int4},
+        {weights::QuantFormat::int4,
+         {pq4.get(), ps4.get(), nullptr, nullptr, vocab, rank, 128, weights::QuantFormat::int4},
+         {sq4.get(), ss4.get(), nullptr, nullptr, vocab, rank, 128, weights::QuantFormat::int4},
          pq4.bytes(), ps4.bytes()},
     };
     struct WalkOut {
@@ -604,7 +609,7 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
     Rng rng(707);
     std::deque<std::vector<uint16_t>> bf16_bufs;
     std::deque<std::vector<float>> f32_bufs;
-    std::vector<safetensors::WriteTensor> tensors;
+    std::vector<weights::safetensors::WriteTensor> tensors;
     struct TSpec { const char* name; std::vector<int64_t> shape; double scale; double off; bool f32; };
     for (const TSpec& ts : {
              TSpec{"fc.weight", {k_h, k_h}, 0.1, 0.0, false},
@@ -639,13 +644,13 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
             tensors.push_back({ts.name, weights::Storage::bf16, ts.shape, std::as_bytes(std::span<const uint16_t>(v))});
         }
     }
-    safetensors::write_file(tmp.child("model.safetensors"), tensors);
+    weights::safetensors::write_file(tmp.child("model.safetensors"), tensors);
 
     DeviceArray<uint16_t> emb_d(to_bf16(randn(rng, k_v * k_h, 0.2))),
         unemb_d(to_bf16(randn(rng, k_v * k_h, 0.2))), taps_d(to_bf16(randn(rng, 4 * k_h, 0.2)));
     draft::SharedWeights shared{};
-    shared.embed = {emb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0, weights::DenseFormat::bf16};
-    shared.unembed = {unemb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0, weights::DenseFormat::bf16};
+    shared.embed = {emb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0, weights::QuantFormat::bf16};
+    shared.unembed = {unemb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0, weights::QuantFormat::bf16};
     shared.valid_vocab_size = k_v;
 
     const std::array<int32_t, 4> prompt_toks = {12, 34, 56, 78};
@@ -679,7 +684,7 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
 
     std::size_t vram_i8_heap = 0;
     ProposeOut vram_i8_out{};
-    for (weights::DenseFormat fmt : {weights::DenseFormat::bf16, weights::DenseFormat::int8, weights::DenseFormat::int4}) {
+    for (weights::QuantFormat fmt : {weights::QuantFormat::bf16, weights::QuantFormat::int8, weights::QuantFormat::int4}) {
         draft::Settings vs{};
         vs.weights_path = tmp.path(); vs.weight_format = fmt; vs.host_codebooks = false;
         draft::Settings hs = vs; hs.host_codebooks = true;
@@ -696,13 +701,13 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
             const auto v = run_propose(vdf, tree), h = run_propose(hdf, tree);
             SEPPIA_TEST_CHECK(h.cnt == v.cnt && h.toks == v.toks);
             if (tree) SEPPIA_TEST_CHECK(std::memcmp(&h.tree, &v.tree, sizeof(h.tree)) == 0);
-            if (fmt == weights::DenseFormat::int8 && !tree) { vram_i8_heap = vdf.heap_bytes(); vram_i8_out = v; }
+            if (fmt == weights::QuantFormat::int8 && !tree) { vram_i8_heap = vdf.heap_bytes(); vram_i8_out = v; }
         }
     }
     {
         perf::state().reset();
         test::ScopedEnv pin_env("SEPPIA_HOST_PIN_LIMIT_MB", "1");
-        draft::Settings s{}; s.weights_path = tmp.path(); s.weight_format = weights::DenseFormat::int8; s.host_codebooks = true;
+        draft::Settings s{}; s.weights_path = tmp.path(); s.weight_format = weights::QuantFormat::int8; s.host_codebooks = true;
         DFlash2 df(s, ctx.facts, true, tmp.path(), shared, 64, ctx.stream.get());
         SEPPIA_TEST_CHECK(!df.codebooks_on_host() && df.heap_bytes() == vram_i8_heap &&
                           test::perf_note_count("dflash2_codebook_vram") == 1);
@@ -711,7 +716,7 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
     }
     {
         perf::state().reset();
-        draft::Settings s{}; s.weights_path = tmp.path(); s.weight_format = weights::DenseFormat::int8;
+        draft::Settings s{}; s.weights_path = tmp.path(); s.weight_format = weights::QuantFormat::int8;
         DFlash2 adf(s, ctx.facts, true, tmp.path(), shared, 64, ctx.stream.get());
         SEPPIA_TEST_CHECK(!adf.codebooks_on_host() && adf.heap_bytes() == vram_i8_heap &&
                           test::perf_note_count("dflash2_host_codebooks") == 0);
@@ -724,7 +729,7 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
         SEPPIA_TEST_CHECK(to.cnt == vram_i8_out.cnt && to.toks == vram_i8_out.toks);
     }
     {
-        draft::Settings hs{}; hs.weights_path = tmp.path(); hs.weight_format = weights::DenseFormat::bf16; hs.host_codebooks = false;
+        draft::Settings hs{}; hs.weights_path = tmp.path(); hs.weight_format = weights::QuantFormat::bf16; hs.host_codebooks = false;
         auto hybrid = make_hybrid_dflash2(hs, ctx.facts, true, tmp.path(), shared, 256, ctx.stream.get());
         hybrid->reset(ctx.stream.get());
         hybrid->set_tree_config(draft::TreeConfig{
@@ -777,13 +782,13 @@ void test_int4_quant_and_gemv(GpuContext& ctx) {
         DeviceArray<uint16_t> s128_d(sh.rows * (sh.cols / 128)), s32_d(sh.rows * (sh.cols / 32));
 
         dflash2::kernels::quantize_int4_g128(bf16_c(w_d), sh.rows, sh.cols, q128_d.get(), s128_d.get(), ctx.stream.get());
-        const weights::Dense w128{q128_d.get(), s128_d.get(), nullptr, nullptr, sh.rows, sh.cols, 128, weights::DenseFormat::int4};
+        const weights::Dense w128{q128_d.get(), s128_d.get(), nullptr, nullptr, sh.rows, sh.cols, 128, weights::QuantFormat::int4};
         seppia::kernels::dense::dequant_rows(w128, w_dq_d.get(), ctx.stream.get());
         dflash2::kernels::int4_gemv_bf16(bf16_c(x_d), sh.m, w128, bf16_m(out128_d), sh.add,
                                          ctx.facts, ctx.paths, ctx.stream.get());
 
         dflash2::kernels::quantize_int4_g32(bf16_c(w_d), sh.rows, sh.cols, q32_d.get(), s32_d.get(), ctx.stream.get());
-        const weights::Dense w32{q32_d.get(), s32_d.get(), nullptr, nullptr, sh.rows, sh.cols, 32, weights::DenseFormat::int4};
+        const weights::Dense w32{q32_d.get(), s32_d.get(), nullptr, nullptr, sh.rows, sh.cols, 32, weights::QuantFormat::int4};
         dflash2::kernels::int4_gemv_bf16(bf16_c(x_d), sh.m, w32, bf16_m(out32_d), sh.add,
                                          ctx.facts, ctx.paths, ctx.stream.get());
         ctx.sync();
@@ -834,7 +839,7 @@ void test_q6k_lm_head_topk(GpuContext& ctx) {
         }
         DeviceArray<uint8_t> w_dev(raw);
         DeviceArray<uint16_t> x_dev(to_bf16(randn_bf16(rng, tc.m * tc.cols, 0.5)));
-        const weights::Dense w_q6k{w_dev.get(), nullptr, nullptr, nullptr, tc.rows, tc.cols, 0, weights::DenseFormat::q6_k};
+        const weights::Dense w_q6k{w_dev.get(), nullptr, nullptr, nullptr, tc.rows, tc.cols, 0, weights::QuantFormat::q6_k};
         const int n_blocks = q6k_topk_blocks(tc.valid), n_q8 = tc.cols / 32;
         DeviceArray<int32_t> q8_qs(tc.m * n_q8 * 8), st_ids(tc.m * n_blocks * tc.top_k), got_ids(tc.m * tc.top_k),
             r_si(tc.m * k_topk_chunks * tc.top_k), r_ids(tc.m * tc.top_k);
@@ -845,7 +850,9 @@ void test_q6k_lm_head_topk(GpuContext& ctx) {
                                            q8_d.get(), st_vals.get(), st_ids.get(), ctx.stream.get());
         dflash2::kernels::topk_merge(st_vals.get(), st_ids.get(), tc.m, n_blocks, tc.top_k, tc.mult, tc.cap,
                                      got_ids.get(), got_vals.get(), ctx.stream.get());
-        seppia::kernels::dense::gemv(x_dev.get(), tc.m, tc.cols, w_q6k, logits.get(), ctx.facts, ctx.paths, ctx.stream.get());
+        TestQ8Workspace q8_ws(ctx.stream.get());
+        seppia::kernels::dense::gemv(x_dev.get(), tc.m, tc.cols, w_q6k, logits.get(), ctx.facts,
+                                     ctx.paths, ctx.stream.get(), q8_ws.view());
         dflash2::kernels::topk_candidates(logits.get(), tc.m, tc.valid, tc.rows, tc.top_k, tc.mult, tc.cap,
                                           r_sv.get(), r_si.get(), r_ids.get(), r_vals.get(), ctx.stream.get());
         ctx.sync();
@@ -1019,7 +1026,7 @@ void test_q4_lm_head_topk_batched(GpuContext& ctx) {
         }
     }
     DeviceArray<uint8_t> w_dev(raw);
-    const weights::Dense w_q6k{w_dev.get(), nullptr, nullptr, nullptr, rows, cols, 0, weights::DenseFormat::q6_k};
+    const weights::Dense w_q6k{w_dev.get(), nullptr, nullptr, nullptr, rows, cols, 0, weights::QuantFormat::q6_k};
     cuda::DeviceBuffer q4_buf(q4_lm_head_bytes(prefix_vocab, cols));
     dflash2::kernels::repack_to_q4_tiles(w_q6k, prefix_vocab, q4_buf.data(), ctx.stream.get());
     dflash2::kernels::prewarm_topk_attributes();
@@ -1099,7 +1106,7 @@ void test_int4_gemv_swiglu(GpuContext& ctx) {
         dflash2::kernels::quantize_int4_g128(bf16_c(w_d), rows, sh.cols, q128_d.get(),
                                              s128_d.get(), ctx.stream.get());
         const weights::Dense w128{q128_d.get(), s128_d.get(), nullptr, nullptr, rows, sh.cols, 128,
-                                  weights::DenseFormat::int4};
+                                  weights::QuantFormat::int4};
         SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv_swiglu(w128, sh.m));
         dflash2::kernels::int4_gemv_swiglu_bf16(bf16_c(x_d), sh.m, w128, bf16_m(fused128_d),
                                                 ctx.facts, ctx.paths, ctx.stream.get());
@@ -1111,7 +1118,7 @@ void test_int4_gemv_swiglu(GpuContext& ctx) {
         dflash2::kernels::quantize_int4_g32(bf16_c(w_d), rows, sh.cols, q32_d.get(), s32_d.get(),
                                             ctx.stream.get());
         const weights::Dense w32{q32_d.get(), s32_d.get(), nullptr, nullptr, rows, sh.cols, 32,
-                                 weights::DenseFormat::int4};
+                                 weights::QuantFormat::int4};
         SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv_swiglu(w32, sh.m));
         dflash2::kernels::int4_gemv_swiglu_bf16(bf16_c(x_d), sh.m, w32, bf16_m(fused32_d),
                                                 ctx.facts, ctx.paths, ctx.stream.get());
@@ -1149,13 +1156,14 @@ void test_universal_q4_lm_head_topk(GpuContext& ctx) {
         const int max_m = *std::max_element(ms.begin(), ms.end());
         DeviceArray<uint16_t> x_all_dev(to_bf16(x_base));
         DeviceArray<float> ref_logits_dev(static_cast<std::size_t>(max_m) * w_base.rows);
+        TestQ8Workspace q8_ws(ctx.stream.get());
         for (int off = 0; off < max_m; off += 8) {
             const int chunk = std::min(8, max_m - off);
             seppia::kernels::dense::gemv(x_all_dev.get() + static_cast<std::size_t>(off) * cols,
                                          chunk, cols, w_base,
                                          ref_logits_dev.get() +
                                              static_cast<std::size_t>(off) * w_base.rows,
-                                         ctx.facts, ctx.paths, ctx.stream.get());
+                                         ctx.facts, ctx.paths, ctx.stream.get(), q8_ws.view());
         }
         ctx.sync();
         const auto ref_logits = ref_logits_dev.download();
@@ -1236,7 +1244,7 @@ void test_universal_q4_lm_head_topk(GpuContext& ctx) {
         }
         DeviceArray<uint16_t> w_bf16_d(to_bf16(w_f));
         const weights::Dense w_bf16{w_bf16_d.get(), nullptr, nullptr, nullptr, rows, cols, 0,
-                                    weights::DenseFormat::bf16};
+                                    weights::QuantFormat::bf16};
         verify_head(w_bf16, cols, prefix_vocab, total_vocab, 16,
                     cols == 2304 ? std::vector<int>{1, 7, 14} : std::vector<int>{1, 7}, h_rmap,
                     x_f);
@@ -1250,7 +1258,7 @@ void test_universal_q4_lm_head_topk(GpuContext& ctx) {
                                                        s_i8_d.get(), ctx.stream.get());
             ctx.sync();
             const weights::Dense w_i8{w_i8_d.get(), s_i8_d.get(), nullptr, nullptr, rows, cols, 0,
-                                      weights::DenseFormat::int8};
+                                      weights::QuantFormat::int8};
             verify_head(w_i8, cols, prefix_vocab, total_vocab, 16, {1, 7}, h_rmap, x_f);
 
             DeviceArray<uint8_t> w_fp8_d(static_cast<std::size_t>(rows) * cols);
@@ -1259,7 +1267,7 @@ void test_universal_q4_lm_head_topk(GpuContext& ctx) {
                                                       s_fp8_d.get(), ctx.stream.get());
             ctx.sync();
             const weights::Dense w_fp8{w_fp8_d.get(), s_fp8_d.get(), nullptr, nullptr, rows, cols,
-                                       0, weights::DenseFormat::fp8};
+                                       0, weights::QuantFormat::fp8};
             verify_head(w_fp8, cols, prefix_vocab, total_vocab, 16, {7}, h_rmap, x_f);
 
             const std::size_t q8_bytes =
@@ -1269,17 +1277,17 @@ void test_universal_q4_lm_head_topk(GpuContext& ctx) {
                                                       ctx.stream.get());
             ctx.sync();
             const weights::Dense w_q8{w_q8_d.get(), nullptr, nullptr, nullptr, rows, cols, 0,
-                                      weights::DenseFormat::q8_0};
+                                      weights::QuantFormat::q8_0};
             verify_head(w_q8, cols, prefix_vocab, total_vocab, 16, {7}, h_rmap, x_f);
 
             const std::size_t s8_bytes =
-                seppia::kernels::dense::s8tc_matrix_bytes(weights::DenseFormat::q8_0, rows, cols);
+                seppia::kernels::dense::s8tc_matrix_bytes(weights::QuantFormat::q8_0, rows, cols);
             DeviceArray<uint8_t> w_q8_s8_d(s8_bytes);
-            seppia::kernels::dense::repack_to_s8tc(w_q8_d.get(), weights::DenseFormat::q8_0, rows,
+            seppia::kernels::dense::repack_to_s8tc(w_q8_d.get(), weights::QuantFormat::q8_0, rows,
                                                    cols, w_q8_s8_d.get(), ctx.stream.get());
             ctx.sync();
             weights::Dense w_q8_s8{w_q8_s8_d.get(), nullptr, nullptr, nullptr, rows, cols, 0,
-                                   weights::DenseFormat::q8_0};
+                                   weights::QuantFormat::q8_0};
             w_q8_s8.layout = weights::DenseLayout::s8tc_16x32;
             verify_head(w_q8_s8, cols, prefix_vocab, total_vocab, 16, {1, 7, 14}, h_rmap, x_f);
 
@@ -1302,15 +1310,15 @@ void test_universal_q4_lm_head_topk(GpuContext& ctx) {
             }
             DeviceArray<uint8_t> w_q6_d(raw_q6);
             const weights::Dense w_q6{w_q6_d.get(), nullptr, nullptr, nullptr, rows, cols, 0,
-                                      weights::DenseFormat::q6_k};
+                                      weights::QuantFormat::q6_k};
             const std::size_t q6_s8_bytes =
-                seppia::kernels::dense::s8tc_matrix_bytes(weights::DenseFormat::q6_k, rows, cols);
+                seppia::kernels::dense::s8tc_matrix_bytes(weights::QuantFormat::q6_k, rows, cols);
             DeviceArray<uint8_t> w_q6_s8_d(q6_s8_bytes);
-            seppia::kernels::dense::repack_to_s8tc(w_q6_d.get(), weights::DenseFormat::q6_k, rows,
+            seppia::kernels::dense::repack_to_s8tc(w_q6_d.get(), weights::QuantFormat::q6_k, rows,
                                                    cols, w_q6_s8_d.get(), ctx.stream.get());
             ctx.sync();
             weights::Dense w_q6_s8{w_q6_s8_d.get(), nullptr, nullptr, nullptr, rows, cols, 0,
-                                   weights::DenseFormat::q6_k};
+                                   weights::QuantFormat::q6_k};
             w_q6_s8.layout = weights::DenseLayout::s8tc_16x32;
             DeviceArray<uint16_t> x_q6_d(to_bf16(x_f));
             const std::vector<int32_t> q6_map(h_rmap.begin(), h_rmap.begin() + 300);
@@ -1355,7 +1363,7 @@ void test_compact_q4_vram_reserve_and_tiers(GpuContext& ctx) {
     Rng rng(809);
     std::deque<std::vector<uint16_t>> bf16_bufs;
     std::deque<std::vector<float>> f32_bufs;
-    std::vector<safetensors::WriteTensor> tensors;
+    std::vector<weights::safetensors::WriteTensor> tensors;
     struct TSpec {
         const char* name;
         std::vector<int64_t> shape;
@@ -1397,22 +1405,22 @@ void test_compact_q4_vram_reserve_and_tiers(GpuContext& ctx) {
                                std::as_bytes(std::span<const uint16_t>(v))});
         }
     }
-    safetensors::write_file(tmp.child("model.safetensors"), tensors);
+    weights::safetensors::write_file(tmp.child("model.safetensors"), tensors);
 
     DeviceArray<uint16_t> emb_d(to_bf16(randn(rng, static_cast<std::size_t>(k_v) * k_h, 0.15)));
     DeviceArray<uint16_t> unemb_d(to_bf16(randn(rng, static_cast<std::size_t>(k_v) * k_h, 0.15)));
     DeviceArray<uint16_t> taps_d(to_bf16(randn(rng, 4 * k_h, 0.2)));
     draft::SharedWeights shared{};
-    shared.embed = {emb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0, weights::DenseFormat::bf16};
+    shared.embed = {emb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0, weights::QuantFormat::bf16};
     shared.unembed = {unemb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0,
-                      weights::DenseFormat::bf16};
+                      weights::QuantFormat::bf16};
     shared.valid_vocab_size = k_v;
     const std::array<int32_t, 4> prompt_toks = {10, 20, 30, 40};
 
     perf::state().reset();
     draft::Settings ok_s{};
     ok_s.weights_path = tmp.path();
-    ok_s.weight_format = weights::DenseFormat::bf16;
+    ok_s.weight_format = weights::QuantFormat::bf16;
     ok_s.host_codebooks = false;
     DFlash2 ok_df(ok_s, ctx.facts, true, tmp.path(), shared, 64, ctx.stream.get());
     SEPPIA_TEST_EQ(ok_df.num_shortlist_tiers(), 2);
@@ -1505,9 +1513,9 @@ void test_selector_tree_meta_evict_and_rope_offset(GpuContext& ctx) {
     DeviceArray<uint16_t> pred_dev(std::vector<uint16_t>(k_vocab * k_rank, 0u));
     DeviceArray<uint16_t> succ_dev(std::vector<uint16_t>(k_vocab * k_rank, 0u));
     const weights::Dense pred_w{pred_dev.get(), nullptr, nullptr, nullptr,
-                                k_vocab, k_rank, 0, weights::DenseFormat::bf16};
+                                k_vocab, k_rank, 0, weights::QuantFormat::bf16};
     const weights::Dense succ_w{succ_dev.get(), nullptr, nullptr, nullptr,
-                                k_vocab, k_rank, 0, weights::DenseFormat::bf16};
+                                k_vocab, k_rank, 0, weights::QuantFormat::bf16};
 
     DeviceArray<DeviceParams> p_dev(1);
     auto run_tree = [&](const DeviceArray<float>& u_dev) {
@@ -1652,7 +1660,7 @@ void test_adversarial_sentinel_guards(const GpuContext& ctx) {
         weights::Dense pred_w{};
         pred_w.rows = k_vocab;
         pred_w.cols = k_rank;
-        pred_w.format = use_i8 ? weights::DenseFormat::int8 : weights::DenseFormat::bf16;
+        pred_w.format = use_i8 ? weights::QuantFormat::int8 : weights::QuantFormat::bf16;
         pred_w.data = use_i8 ? static_cast<const void*>(pred_i8.get())
                              : static_cast<const void*>(pred_bf.get());
         pred_w.scales = use_i8 ? static_cast<const void*>(pred_i8_sc.get()) : nullptr;
@@ -1734,9 +1742,9 @@ void test_selector_tree_suffix_hint_graft(GpuContext& ctx) {
     DeviceArray<uint16_t> pred_dev(std::vector<uint16_t>(k_vocab * k_rank, 0u));
     DeviceArray<uint16_t> succ_dev(std::vector<uint16_t>(k_vocab * k_rank, 0u));
     const weights::Dense pred_w{pred_dev.get(), nullptr, nullptr, nullptr,
-                                k_vocab, k_rank, 0, weights::DenseFormat::bf16};
+                                k_vocab, k_rank, 0, weights::QuantFormat::bf16};
     const weights::Dense succ_w{succ_dev.get(), nullptr, nullptr, nullptr,
-                                k_vocab, k_rank, 0, weights::DenseFormat::bf16};
+                                k_vocab, k_rank, 0, weights::QuantFormat::bf16};
 
     DeviceArray<DeviceParams> p_dev(1);
     auto run_with_hint = [&](const SuffixHint& hint) {
@@ -2036,18 +2044,18 @@ void test_gemv_topk_3072_and_q4_top32(GpuContext& ctx) {
     DeviceArray<int32_t> out_ids_d(k_m * k_top_k);
     DeviceArray<float> out_vals_d(k_m * k_top_k);
 
-    for (weights::DenseFormat fmt :
-         {weights::DenseFormat::bf16, weights::DenseFormat::int8, weights::DenseFormat::fp8}) {
-        if (fmt == weights::DenseFormat::fp8 && !ctx.facts.has_fp8) continue;
+    for (weights::QuantFormat fmt :
+         {weights::QuantFormat::bf16, weights::QuantFormat::int8, weights::QuantFormat::fp8}) {
+        if (fmt == weights::QuantFormat::fp8 && !ctx.facts.has_fp8) continue;
         DeviceArray<uint8_t> q_d(static_cast<std::size_t>(k_vocab) * k_cols);
         DeviceArray<float> s_d(k_vocab);
         weights::Dense w_desc{};
         w_desc.rows = k_vocab;
         w_desc.cols = k_cols;
         w_desc.format = fmt;
-        if (fmt == weights::DenseFormat::bf16) {
+        if (fmt == weights::QuantFormat::bf16) {
             w_desc.data = w_bf16_d.get();
-        } else if (fmt == weights::DenseFormat::int8) {
+        } else if (fmt == weights::QuantFormat::int8) {
             seppia::kernels::dense::quantize_int8_rows(w_bf16_d.get(), k_vocab, k_cols, q_d.get(),
                                                        s_d.get(), ctx.stream.get());
             w_desc.data = q_d.get();
@@ -2059,7 +2067,7 @@ void test_gemv_topk_3072_and_q4_top32(GpuContext& ctx) {
             w_desc.scales = s_d.get();
         }
         std::vector<double> fmt_ref_logits = ref_logits;
-        if (fmt != weights::DenseFormat::bf16) {
+        if (fmt != weights::QuantFormat::bf16) {
             DeviceArray<uint16_t> w_deq(static_cast<std::size_t>(k_vocab) * k_cols);
             seppia::kernels::dense::dequant_rows(w_desc, w_deq.get(), ctx.stream.get());
             ctx.sync();
@@ -2098,7 +2106,7 @@ void test_gemv_topk_3072_and_q4_top32(GpuContext& ctx) {
         const std::size_t q4_bytes = dflash2::q4_lm_head_bytes(prefix_vocab, k_cols);
         DeviceArray<uint8_t> q4_tiles_d(q4_bytes);
         weights::Dense hot_w{w_bf16_d.get(), nullptr, nullptr, nullptr, k_vocab, k_cols, 0,
-                             weights::DenseFormat::bf16};
+                             weights::QuantFormat::bf16};
         dflash2::kernels::repack_to_q4_tiles(hot_w, prefix_vocab, q4_tiles_d.get(),
                                              ctx.stream.get());
         const int n_q4_blocks = dflash2::q4_topk_blocks(prefix_vocab);
@@ -2177,9 +2185,9 @@ void test_selector_tree_top32_and_slots(GpuContext& ctx) {
     DeviceArray<uint16_t> pred_dev(to_bf16(pred_f));
     DeviceArray<uint16_t> succ_dev(to_bf16(succ_f));
     const weights::Dense pred_w{pred_dev.get(), nullptr, nullptr, nullptr, vocab, rank, 0,
-                                weights::DenseFormat::bf16};
+                                weights::QuantFormat::bf16};
     const weights::Dense succ_w{succ_dev.get(), nullptr, nullptr, nullptr, vocab, rank, 0,
-                                weights::DenseFormat::bf16};
+                                weights::QuantFormat::bf16};
 
     const float tree_temp = 1.25f;
     const float depth_decay = 0.95f;
@@ -2336,7 +2344,7 @@ void test_slot_tau_slope_and_f64_residual(GpuContext& ctx) {
     DeviceArray<uint16_t> zero_h(std::vector<uint16_t>(slots * rank, 0u));
     DeviceArray<uint16_t> zero_cb(std::vector<uint16_t>(vocab * rank, 0u));
     const weights::Dense z_w{zero_cb.get(), nullptr, nullptr, nullptr, vocab, rank, 0,
-                             weights::DenseFormat::bf16};
+                             weights::QuantFormat::bf16};
 
     dflash2::kernels::selector_walk(cand_dev.get(), unary_dev.get(), bf16_c(zero_h), z_w, z_w,
                                     nullptr, 1, temp_dev.get(), 0.0f, slots, top_k, rank, 0.0f,
@@ -2401,9 +2409,9 @@ void test_l2_hints_gating_and_large_ring_offsets(GpuContext& ctx) {
     gpu::Facts facts_off = ctx.facts;
     facts_off.has_l2_evict_first = false;
     gpu::Paths paths_off = ctx.paths;
-    paths_off.l2_hints = gpu::L2HintMode::off;
+    paths_off.l2_evict_first = false;
     gpu::Paths paths_on = ctx.paths;
-    paths_on.l2_hints = gpu::L2HintMode::evict_first;
+    paths_on.l2_evict_first = true;
 
     {
         constexpr int k_m = 7;
@@ -2419,9 +2427,9 @@ void test_l2_hints_gating_and_large_ring_offsets(GpuContext& ctx) {
         dflash2::kernels::quantize_int4_g32(bf16_c(w_d), k_rows, k_cols, q32_d.get(), s32_d.get(),
                                             ctx.stream.get());
         const weights::Dense w128{q128_d.get(), s128_d.get(), nullptr, nullptr, k_rows, k_cols, 128,
-                                  weights::DenseFormat::int4};
+                                  weights::QuantFormat::int4};
         const weights::Dense w32{q32_d.get(), s32_d.get(), nullptr, nullptr, k_rows, k_cols, 32,
-                                 weights::DenseFormat::int4};
+                                 weights::QuantFormat::int4};
 
         DeviceArray<uint16_t> out_off(k_m * k_rows), out_on(k_m * k_rows), out_mis(k_m * k_rows);
         DeviceArray<uint16_t> sw_off(k_m * (k_rows / 2)), sw_on(k_m * (k_rows / 2)),
@@ -2458,7 +2466,7 @@ void test_l2_hints_gating_and_large_ring_offsets(GpuContext& ctx) {
         const auto w_f = randn_bf16(rng, k_vocab * k_cols, 0.25);
         DeviceArray<uint16_t> x_d(to_bf16(x_f)), w_d(to_bf16(w_f));
         const weights::Dense hot_w{w_d.get(), nullptr, nullptr, nullptr, k_vocab, k_cols, 0,
-                                   weights::DenseFormat::bf16};
+                                   weights::QuantFormat::bf16};
         cuda::DeviceBuffer q4_buf(q4_lm_head_bytes(k_prefix, k_cols));
         dflash2::kernels::repack_to_q4_tiles(hot_w, k_prefix, q4_buf.data(), ctx.stream.get());
         dflash2::kernels::prewarm_topk_attributes();
@@ -2618,9 +2626,9 @@ void test_selector_tree_flexible_64_and_guards(GpuContext& ctx) {
     DeviceArray<uint16_t> pred_dev(to_bf16(pred_f));
     DeviceArray<uint16_t> succ_dev(to_bf16(succ_f));
     const weights::Dense pred_w{pred_dev.get(), nullptr, nullptr, nullptr,
-                                k_vocab, k_rank, 0, weights::DenseFormat::bf16};
+                                k_vocab, k_rank, 0, weights::QuantFormat::bf16};
     const weights::Dense succ_w{succ_dev.get(), nullptr, nullptr, nullptr,
-                                k_vocab, k_rank, 0, weights::DenseFormat::bf16};
+                                k_vocab, k_rank, 0, weights::QuantFormat::bf16};
     DeviceArray<DeviceParams> p_dev(1);
 
     for (int target_nodes : {4, 8, 16, 24, 32, 48, 64}) {
@@ -2818,7 +2826,7 @@ void test_dflash2_clear_caches_and_recapture(GpuContext& ctx) {
 
     Rng rng(913);
     std::deque<std::vector<uint16_t>> bf16_bufs;
-    std::vector<safetensors::WriteTensor> tensors;
+    std::vector<weights::safetensors::WriteTensor> tensors;
     struct TSpec {
         const char* name;
         std::vector<int64_t> shape;
@@ -2854,16 +2862,16 @@ void test_dflash2_clear_caches_and_recapture(GpuContext& ctx) {
         tensors.push_back({ts.name, weights::Storage::bf16, ts.shape,
                            std::as_bytes(std::span<const uint16_t>(v))});
     }
-    safetensors::write_file(tmp.child("model.safetensors"), tensors);
+    weights::safetensors::write_file(tmp.child("model.safetensors"), tensors);
 
     DeviceArray<uint16_t> emb_d(to_bf16(randn(rng, k_v * k_h, 0.2)));
     DeviceArray<uint16_t> unemb_d(to_bf16(randn(rng, k_v * k_h, 0.2)));
     DeviceArray<uint16_t> taps_d(to_bf16(randn(rng, 4 * k_h, 0.2)));
     DeviceArray<uint16_t> adv_taps_d(to_bf16(randn(rng, 2 * k_h, 0.2)));
     draft::SharedWeights shared{};
-    shared.embed = {emb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0, weights::DenseFormat::bf16};
+    shared.embed = {emb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0, weights::QuantFormat::bf16};
     shared.unembed = {unemb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0,
-                      weights::DenseFormat::bf16};
+                      weights::QuantFormat::bf16};
     shared.valid_vocab_size = k_v;
 
     const std::array<int32_t, 4> prompt_toks = {11, 22, 33, 44};
@@ -2951,7 +2959,7 @@ void test_dflash2_clear_caches_and_recapture(GpuContext& ctx) {
 
     draft::Settings settings{};
     settings.weights_path = tmp.path();
-    settings.weight_format = weights::DenseFormat::bf16;
+    settings.weight_format = weights::QuantFormat::bf16;
     settings.host_codebooks = false;
 
     DFlash2 df(settings, ctx.facts, true, tmp.path(), shared, 64, ctx.stream.get());
@@ -3007,7 +3015,7 @@ void write_mini_dflash2_checkpoint(const test::TempDir& tmp, int num_layers, Rng
             "\"selector_top_k\":8}}");
 
     std::deque<std::vector<uint16_t>> bf16_bufs;
-    std::vector<safetensors::WriteTensor> tensors;
+    std::vector<weights::safetensors::WriteTensor> tensors;
     auto push = [&](const std::string& name, std::initializer_list<int64_t> shape, double scale,
                     double off) {
         std::size_t n = 1;
@@ -3040,7 +3048,7 @@ void write_mini_dflash2_checkpoint(const test::TempDir& tmp, int num_layers, Rng
         push(pfx + "mlp_conv.base_kernel", {2, k_taps, k_h}, 0.1, 0.0);
         push(pfx + "mlp_conv.kernel_projection.weight", {k_cproj, k_h}, 0.1, 0.0);
     }
-    safetensors::write_file(tmp.child("model.safetensors"), tensors);
+    weights::safetensors::write_file(tmp.child("model.safetensors"), tensors);
 }
 
 void test_dflash2_owned_q8_workspace_fallback(GpuContext& ctx) {
@@ -3054,17 +3062,16 @@ void test_dflash2_owned_q8_workspace_fallback(GpuContext& ctx) {
     DeviceArray<uint16_t> taps_d(to_bf16(randn(rng, 4 * k_h, 0.2)));
     DeviceArray<uint16_t> adv_taps_d(to_bf16(randn(rng, 2 * k_h, 0.2)));
     draft::SharedWeights shared{};
-    shared.embed = {emb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0, weights::DenseFormat::bf16};
+    shared.embed = {emb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0, weights::QuantFormat::bf16};
     shared.unembed = {unemb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0,
-                      weights::DenseFormat::bf16};
+                      weights::QuantFormat::bf16};
     shared.valid_vocab_size = k_v;
     shared.q8_workspace_dev = nullptr;
     shared.q8_workspace_bytes = 0;
 
-    seppia::kernels::dense::Q8WorkspaceScope unbound_q8(nullptr, 0);
     const std::array<int32_t, 4> prompt_toks = {11, 22, 33, 44};
     const std::array<int32_t, 2> verified_toks = {55, 66};
-    for (weights::DenseFormat fmt : {weights::DenseFormat::int8, weights::DenseFormat::int4}) {
+    for (weights::QuantFormat fmt : {weights::QuantFormat::int8, weights::QuantFormat::int4}) {
         draft::Settings settings{};
         settings.weights_path = tmp.path();
         settings.weight_format = fmt;
@@ -3129,14 +3136,14 @@ void test_dflash2_batched_commit_zero_pageable_h2d(GpuContext& ctx) {
     DeviceArray<uint16_t> unemb_d(to_bf16(randn(rng, k_v * k_h, 0.2)));
     DeviceArray<uint16_t> taps_d(to_bf16(randn(rng, 8 * k_h, 0.2)));
     draft::SharedWeights shared{};
-    shared.embed = {emb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0, weights::DenseFormat::bf16};
+    shared.embed = {emb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0, weights::QuantFormat::bf16};
     shared.unembed = {unemb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0,
-                      weights::DenseFormat::bf16};
+                      weights::QuantFormat::bf16};
     shared.valid_vocab_size = k_v;
 
     draft::Settings settings{};
     settings.weights_path = tmp.path();
-    settings.weight_format = weights::DenseFormat::bf16;
+    settings.weight_format = weights::QuantFormat::bf16;
     settings.host_codebooks = false;
 
     const std::array<int32_t, 4> prompt_toks = {11, 22, 33, 44};
@@ -3211,10 +3218,6 @@ void test_dflash2_batched_commit_zero_pageable_h2d(GpuContext& ctx) {
 int main() {
     if (!require_gpu()) return seppia::test::k_skip_code;
     GpuContext ctx;
-    cuda::DeviceBuffer q8_ws(seppia::kernels::dense::q8_workspace_bytes());
-    seppia::kernels::dense::init_q8_workspace(q8_ws.data(), q8_ws.bytes(), ctx.stream.get());
-    ctx.sync();
-    seppia::kernels::dense::Q8WorkspaceScope q8_scope(q8_ws.data(), q8_ws.bytes());
     return seppia::test::run("dflash2_kernels", [&] {
         test_grouped_conv(ctx);
         test_block_attention(ctx);

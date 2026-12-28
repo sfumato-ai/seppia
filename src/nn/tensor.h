@@ -1,11 +1,6 @@
 #pragma once
 
-#include "seppia/weights.h"
-
-#ifdef SEPPIA_HAS_CUDA
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#endif
+#include "seppia/types.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -26,7 +21,7 @@ namespace detail {
     throw std::invalid_argument("Tensor::view_as: size mismatch (got " + std::to_string(got_bytes) +
                                 " bytes, want " + std::to_string(want_bytes) + " bytes)");
 }
-}
+}  // namespace detail
 
 template <class T>
 struct Tensor {
@@ -34,11 +29,43 @@ struct Tensor {
     int rows = 0;
     int cols = 0;
 
+    constexpr Tensor() noexcept = default;
+    constexpr Tensor(T* p, int r, int c) noexcept : data(p), rows(r), cols(c) {}
+
+    template <class U, std::enable_if_t<std::is_same_v<T, const U>, int> = 0>
+    constexpr Tensor(Tensor<U> other) noexcept
+        : data(other.data), rows(other.rows), cols(other.cols) {}
+
+    template <class U,
+              std::enable_if_t<sizeof(U) == sizeof(T) &&
+                                   !std::is_same_v<std::remove_const_t<U>, std::remove_const_t<T>> &&
+                                   std::is_class_v<U> && std::is_class_v<T> &&
+                                   (std::is_const_v<T> || !std::is_const_v<U>),
+                               int> = 0>
+    Tensor(Tensor<U> other) noexcept
+        : data(reinterpret_cast<T*>(other.data)), rows(other.rows), cols(other.cols) {}
+
+    template <class U,
+              std::enable_if_t<sizeof(U) == sizeof(T) &&
+                                   !std::is_same_v<std::remove_const_t<U>, std::remove_const_t<T>> &&
+                                   std::is_class_v<U> && std::is_class_v<T> &&
+                                   (std::is_const_v<T> || !std::is_const_v<U>),
+                               int> = 0>
+    Tensor(U* p, int r, int c) noexcept
+        : data(reinterpret_cast<T*>(p)), rows(r), cols(c) {}
+
     constexpr bool empty() const noexcept { return rows <= 0 || cols <= 0; }
     constexpr bool has_data() const noexcept { return data != nullptr; }
     constexpr std::size_t numel() const noexcept { return std::size_t(rows) * std::size_t(cols); }
     constexpr std::size_t bytes() const noexcept { return numel() * sizeof(T); }
     constexpr T* row(int r) const noexcept { return data + std::size_t(r) * std::size_t(cols); }
+
+    template <class U>
+    U* as() const noexcept {
+        static_assert(sizeof(U) == sizeof(T));
+        static_assert(!std::is_const_v<T> || std::is_const_v<U>);
+        return reinterpret_cast<U*>(data);
+    }
 
     Tensor<T> slice(int r0, int n) const {
         if (r0 < 0 || n < 0 || r0 > rows || n > rows - r0) [[unlikely]] {
@@ -54,57 +81,13 @@ struct Tensor {
         if (want != bytes()) [[unlikely]] detail::throw_bad_view(bytes(), want);
         return {reinterpret_cast<U*>(data), r, c};
     }
-
-    template <class U = T, std::enable_if_t<!std::is_const_v<U>, int> = 0>
-    constexpr operator Tensor<const U>() const noexcept {
-        return {data, rows, cols};
-    }
 };
 
 static_assert(std::is_trivially_copyable_v<Tensor<float>>);
 static_assert(!std::is_polymorphic_v<Tensor<float>>);
-#ifdef SEPPIA_HAS_CUDA
-static_assert(std::is_trivially_copyable_v<Tensor<__nv_bfloat16>>);
-static_assert(!std::is_polymorphic_v<Tensor<__nv_bfloat16>>);
-#endif
+static_assert(std::is_trivially_copyable_v<Tensor<Bf16>>);
+static_assert(!std::is_polymorphic_v<Tensor<Bf16>>);
+static_assert(std::is_trivially_copyable_v<Tensor<F16>>);
+static_assert(!std::is_polymorphic_v<Tensor<F16>>);
 
-struct CodedTensor {
-    const void* codes = nullptr;
-    const void* scales = nullptr;
-    const void* zeros = nullptr;
-    const std::int32_t* row_map = nullptr;
-    int rows = 0;
-    int cols = 0;
-    int group_elems = 0;
-    weights::DenseFormat format = weights::DenseFormat::bf16;
-    uint8_t exl3_bits = 0;
-    uint8_t exl3_codebook = 0;
-    uint8_t exl3_flags = 0;
-    weights::DenseLayout layout = weights::DenseLayout::row_major;
-    const std::int32_t* strip_map = nullptr;
-    int map_strips = 0;
-    float global_scale = 1.0f;
-    const void* swizzled_scales = nullptr;
-    weights::Nvfp4ActMode nvfp4_act_mode = weights::Nvfp4ActMode::auto_pick;
-    float act_scale = 0.0f;
-
-    constexpr bool empty() const noexcept { return rows <= 0 || cols <= 0; }
-    constexpr bool has_data() const noexcept { return codes != nullptr; }
-    constexpr weights::Dense view() const noexcept {
-        return {codes, scales, zeros, row_map, rows, cols, group_elems, format,
-                exl3_bits, exl3_codebook, exl3_flags, layout, strip_map, map_strips, global_scale,
-                swizzled_scales, nvfp4_act_mode, act_scale};
-    }
-    static constexpr CodedTensor from(const weights::Dense& dense) noexcept {
-        return {dense.data, dense.scales, dense.zeros, dense.row_map, dense.rows, dense.cols,
-                dense.group_elems, dense.format, dense.exl3_bits, dense.exl3_codebook,
-                dense.exl3_flags, dense.layout, dense.strip_map, dense.map_strips,
-                dense.global_scale, dense.swizzled_scales, dense.nvfp4_act_mode, dense.act_scale};
-    }
-};
-
-static_assert(std::is_trivially_copyable_v<CodedTensor>);
-static_assert(!std::is_polymorphic_v<CodedTensor>);
-static_assert(sizeof(CodedTensor) == sizeof(weights::Dense));
-
-}
+}  // namespace seppia::nn

@@ -1,7 +1,7 @@
 #include "models/muse_glimmer/names.h"
 
-#include "models/common/nvfp4_reorder.h"
-#include "models/common/weight_layout.h"
+#include "weights/nvfp4_reorder.h"
+#include "weights/weight_layout.h"
 
 #include <algorithm>
 #include <array>
@@ -155,64 +155,6 @@ std::optional<MappedKey> map_layer_rest(int layer_idx, std::string_view rest, Hf
     };
 }
 
-struct LoraAliasCtx {
-    const ArchParams* arch = nullptr;
-    const WeightNames* names = nullptr;
-};
-
-std::optional<lora::Alias> resolve_muse_lora_alias(const void* ctx_ptr,
-                                                   std::string_view raw_key) {
-    const auto* ctx = static_cast<const LoraAliasCtx*>(ctx_ptr);
-    if (ctx == nullptr || ctx->arch == nullptr || ctx->names == nullptr) return std::nullopt;
-    const ArchParams& arch = *ctx->arch;
-    const WeightNames& names = *ctx->names;
-
-    const std::string_view s = lora::strip_weight_suffix(lora::strip_prefixes(raw_key));
-    if (s == "embed_tokens" || s == "token_embd") {
-        return lora::Alias{
-            names.resolve("model.language_model.embed_tokens.weight", "token_embd.weight"), 0,
-            false};
-    }
-    if (s == "lm_head" || s == "output") {
-        return lora::Alias{names.resolve("lm_head.weight", "output.weight"), 0, false};
-    }
-
-    int layer = 0;
-    std::string_view sub;
-    if (!lora::parse_layer_key(s, arch.num_layers, layer, sub)) return std::nullopt;
-
-    if (sub == "self_attn.q_proj" || sub == "attn_q") {
-        return lora::Alias{names.layer(layer, "self_attn.q_proj.weight", "attn_q.weight"), 0,
-                           false};
-    }
-    if (sub == "self_attn.k_proj" || sub == "attn_k") {
-        return lora::Alias{names.layer(layer, "self_attn.k_proj.weight", "attn_k.weight"), 0,
-                           false};
-    }
-    if (sub == "self_attn.v_proj" || sub == "attn_v") {
-        return lora::Alias{names.layer(layer, "self_attn.v_proj.weight", "attn_v.weight"), 0,
-                           false};
-    }
-    if (sub == "self_attn.gate_proj" || sub == "attn_gate") {
-        return lora::Alias{names.layer(layer, "self_attn.gate_proj.weight", "attn_gate.weight"), 0,
-                           false};
-    }
-    if (sub == "self_attn.o_proj" || sub == "attn_output") {
-        return lora::Alias{names.layer(layer, "self_attn.o_proj.weight", "attn_output.weight"), 0,
-                           false};
-    }
-    if (sub == "mlp.gate_proj" || sub == "ffn_gate") {
-        return lora::Alias{names.layer(layer, "mlp.gate_proj.weight", "ffn_gate.weight"), 0, false};
-    }
-    if (sub == "mlp.up_proj" || sub == "ffn_up") {
-        return lora::Alias{names.layer(layer, "mlp.up_proj.weight", "ffn_up.weight"), 0, false};
-    }
-    if (sub == "mlp.down_proj" || sub == "ffn_down") {
-        return lora::Alias{names.layer(layer, "mlp.down_proj.weight", "ffn_down.weight"), 0, false};
-    }
-    return std::nullopt;
-}
-
 }  // namespace
 
 bool is_ignored_key(std::string_view key) noexcept {
@@ -341,7 +283,7 @@ std::string gguf_block_key(int layer_idx, std::string_view suffix) {
     return "blk." + std::to_string(layer_idx) + "." + std::string(suffix);
 }
 
-bool can_fuse_parts(const checkpoint::Bundle& bundle, std::span<const std::string> names,
+bool can_fuse_parts(const weights::checkpoint::Bundle& bundle, std::span<const std::string> names,
                     bool check_input_scale) {
     if (names.size() < 2) return false;
     auto strip_stem = [](std::string_view n) noexcept -> std::string_view {
@@ -349,52 +291,52 @@ bool can_fuse_parts(const checkpoint::Bundle& bundle, std::span<const std::strin
     };
     const bool is_gguf = bundle.container() == weights::Container::gguf;
     if (!is_gguf) {
-        const auto m0 = model::detect_modelopt_nvfp4(bundle, strip_stem(names[0]));
+        const auto m0 = weights::detect_modelopt_nvfp4(bundle, strip_stem(names[0]));
         if (m0.has_value()) {
-            const float s2_0 = model::read_scalar_f32(bundle, m0->weight_scale_2);
+            const float s2_0 = weights::read_scalar_f32(bundle, m0->weight_scale_2);
             const bool has_in0 = !m0->input_scale.empty();
-            const float in0 = has_in0 ? model::read_scalar_f32(bundle, m0->input_scale) : 0.0f;
+            const float in0 = has_in0 ? weights::read_scalar_f32(bundle, m0->input_scale) : 0.0f;
             for (std::size_t i = 1; i < names.size(); ++i) {
-                const auto mi = model::detect_modelopt_nvfp4(bundle, strip_stem(names[i]));
+                const auto mi = weights::detect_modelopt_nvfp4(bundle, strip_stem(names[i]));
                 if (!mi.has_value()) return false;
-                if (model::read_scalar_f32(bundle, mi->weight_scale_2) != s2_0) return false;
+                if (weights::read_scalar_f32(bundle, mi->weight_scale_2) != s2_0) return false;
                 if (check_input_scale) {
                     const bool has_ini = !mi->input_scale.empty();
                     if (has_ini != has_in0) return false;
-                    if (has_ini && model::read_scalar_f32(bundle, mi->input_scale) != in0) {
+                    if (has_ini && weights::read_scalar_f32(bundle, mi->input_scale) != in0) {
                         return false;
                     }
                 }
             }
             return true;
         }
-        const auto c0 = model::detect_ct_nvfp4(bundle, strip_stem(names[0]));
+        const auto c0 = weights::detect_ct_nvfp4(bundle, strip_stem(names[0]));
         if (c0.has_value()) {
-            const float g0 = model::read_scalar_f32(bundle, c0->weight_global_scale);
+            const float g0 = weights::read_scalar_f32(bundle, c0->weight_global_scale);
             for (std::size_t i = 1; i < names.size(); ++i) {
-                const auto ci = model::detect_ct_nvfp4(bundle, strip_stem(names[i]));
+                const auto ci = weights::detect_ct_nvfp4(bundle, strip_stem(names[i]));
                 if (!ci.has_value()) return false;
-                if (model::read_scalar_f32(bundle, ci->weight_global_scale) != g0) return false;
+                if (weights::read_scalar_f32(bundle, ci->weight_global_scale) != g0) return false;
             }
             return true;
         }
     }
-    const checkpoint::TensorInfo* t0 = bundle.find(names[0]);
+    const weights::checkpoint::TensorInfo* t0 = bundle.find(names[0]);
     if (t0 == nullptr) return false;
     for (std::size_t i = 1; i < names.size(); ++i) {
-        const checkpoint::TensorInfo* ti = bundle.find(names[i]);
+        const weights::checkpoint::TensorInfo* ti = bundle.find(names[i]);
         if (ti == nullptr || ti->storage != t0->storage) return false;
     }
     if (t0->storage == weights::Storage::nvfp4_ggml) {
-        const float g0 = model::read_gguf_nvfp4_dense_scale(bundle, names[0]);
+        const float g0 = weights::read_gguf_nvfp4_dense_scale(bundle, names[0]);
         for (std::size_t i = 1; i < names.size(); ++i) {
-            if (model::read_gguf_nvfp4_dense_scale(bundle, names[i]) != g0) return false;
+            if (weights::read_gguf_nvfp4_dense_scale(bundle, names[i]) != g0) return false;
         }
     }
     return true;
 }
 
-WeightNames::WeightNames(const checkpoint::Bundle& bundle, const ArchParams& arch)
+WeightNames::WeightNames(const weights::checkpoint::Bundle& bundle, const ArchParams& arch)
     : gguf(bundle.container() == weights::Container::gguf) {
     if (!gguf) {
         const auto all_names = bundle.names();
@@ -439,34 +381,39 @@ lora::Stack open_adapters(const ArchParams& arch, const WeightNames& names,
     const int kv = arch.kv_dim();
     const int inter = arch.inter_size;
     linears.reserve(static_cast<std::size_t>(arch.num_layers) * 8u + 2u);
-    linears.push_back(
-        {names.resolve("model.language_model.embed_tokens.weight", "token_embd.weight"),
-         arch.vocab_size, h, arch.vocab_size, false, 0});
-    linears.push_back({names.resolve("lm_head.weight", "output.weight"), arch.vocab_size, h,
-                       arch.vocab_size, false, 0});
+    lora::AliasTable aliases{};
+    const std::string embed_key =
+        names.resolve("model.language_model.embed_tokens.weight", "token_embd.weight");
+    const std::string head_key = names.resolve("lm_head.weight", "output.weight");
+    aliases.globals = {
+        {"embed_tokens", embed_key, 0, false},
+        {"token_embd", embed_key, 0, false},
+        {"lm_head", head_key, 0, false},
+        {"output", head_key, 0, false},
+    };
+    linears.push_back({embed_key, arch.vocab_size, h, arch.vocab_size, false, 0});
+    linears.push_back({head_key, arch.vocab_size, h, arch.vocab_size, false, 0});
+    auto add_layer_proj = [&](int l, std::string_view hf_stem, std::string_view gguf_stem, int rows,
+                              int cols) {
+        const std::string target = names.layer(l, std::string(hf_stem) + ".weight",
+                                               std::string(gguf_stem) + ".weight");
+        linears.push_back({target, rows, cols, rows, false, 0});
+        const std::string lp = "layers." + std::to_string(l) + ".";
+        const std::string gp = "blk." + std::to_string(l) + ".";
+        aliases.exact_aliases[lp + std::string(hf_stem)] = lora::Alias{target, 0, false};
+        aliases.exact_aliases[gp + std::string(gguf_stem)] = lora::Alias{target, 0, false};
+    };
     for (int l = 0; l < arch.num_layers; ++l) {
-        linears.push_back(
-            {names.layer(l, "self_attn.q_proj.weight", "attn_q.weight"), q, h, q, false, 0});
-        linears.push_back(
-            {names.layer(l, "self_attn.k_proj.weight", "attn_k.weight"), kv, h, kv, false, 0});
-        linears.push_back(
-            {names.layer(l, "self_attn.v_proj.weight", "attn_v.weight"), kv, h, kv, false, 0});
-        linears.push_back({names.layer(l, "self_attn.gate_proj.weight", "attn_gate.weight"), q, h,
-                           q, false, 0});
-        linears.push_back({names.layer(l, "self_attn.o_proj.weight", "attn_output.weight"), h, q, h,
-                           false, 0});
-        linears.push_back({names.layer(l, "mlp.gate_proj.weight", "ffn_gate.weight"), inter, h,
-                           inter, false, 0});
-        linears.push_back({names.layer(l, "mlp.up_proj.weight", "ffn_up.weight"), inter, h, inter,
-                           false, 0});
-        linears.push_back({names.layer(l, "mlp.down_proj.weight", "ffn_down.weight"), h, inter, h,
-                           false, 0});
+        add_layer_proj(l, "self_attn.q_proj", "attn_q", q, h);
+        add_layer_proj(l, "self_attn.k_proj", "attn_k", kv, h);
+        add_layer_proj(l, "self_attn.v_proj", "attn_v", kv, h);
+        add_layer_proj(l, "self_attn.gate_proj", "attn_gate", q, h);
+        add_layer_proj(l, "self_attn.o_proj", "attn_output", h, q);
+        add_layer_proj(l, "mlp.gate_proj", "ffn_gate", inter, h);
+        add_layer_proj(l, "mlp.up_proj", "ffn_up", inter, h);
+        add_layer_proj(l, "mlp.down_proj", "ffn_down", h, inter);
     }
-    const LoraAliasCtx aliases{&arch, &names};
-    lora::KeyOps policy{};
-    policy.ctx = &aliases;
-    policy.alias = &resolve_muse_lora_alias;
-    return lora::open_folded(files, linears, std::move(policy));
+    return lora::open_folded(files, linears, &aliases);
 }
 
 }  // namespace seppia::models::muse_glimmer

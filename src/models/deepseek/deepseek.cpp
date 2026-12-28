@@ -15,7 +15,7 @@
 #include "kernels/norm/mhc.h"
 #include "kernels/norm/norm.h"
 #include "models/common/loader.h"
-#include "models/common/qcache.h"
+#include "weights/qcache.h"
 #include "models/common/registry.h"
 #include "models/common/spec/draft_io.h"
 #include "models/deepseek/engram.h"
@@ -645,7 +645,8 @@ BatchResult Model::step_batch(const BatchRequest& req) {
     auto launch = [&]() {
         state_->step_io.emit_mapped_in(step_in_dev, s);
         spec::emit_batch_step_patch(plan, batch_stage);
-        nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s);
+        nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s, {},
+                                  {q8_workspace_.data(), q8_workspace_.bytes()});
         ForwardArgs fargs{};
         fargs.tokens = bucket;
         fargs.batch_bucket_slots = bucket;
@@ -891,7 +892,8 @@ const float* Model::run_step_impl(int m, bool allow_graph, bool record_verify_hi
         const model::StepKey key = make_step_key(m, record_taps, record_verify_history, -1, 1, true);
         auto launch = [&]() {
             state_->step_io.emit_mapped_in(step_in_dev, s);
-            nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s);
+            nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s, {},
+                                  {q8_workspace_.data(), q8_workspace_.bytes()});
             ForwardArgs fargs{};
             fargs.tokens = m;
             fargs.pos_base = pending_pos_;
@@ -929,7 +931,7 @@ const float* Model::run_step_impl(int m, bool allow_graph, bool record_verify_hi
             SEPPIA_CHECK(stage.capacity_bytes() >= stage_bytes,
                          "deepseek::run_step: unbound Engram staging");
             stage.wait_host_ready();
-            HostTablePrefetchJob job{};
+            weights::HostTablePrefetchJob job{};
             job.slot = static_cast<int>(i);
             job.table = &lw.engram_host.host_table();
             job.row_ids_u64.resize(total_rows);
@@ -946,7 +948,8 @@ const float* Model::run_step_impl(int m, bool allow_graph, bool record_verify_hi
             auto launch = [&]() {
                 if (island_id == 0) state_->step_io.emit_mapped_in(step_in_dev, s);
                 nn::Ctx c =
-                    nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s);
+                    nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s, {},
+                                  {q8_workspace_.data(), q8_workspace_.bytes()});
                 ForwardArgs fargs{};
                 fargs.tokens = m;
                 fargs.pos_base = pending_pos_;
@@ -1015,7 +1018,8 @@ const float* Model::run_step_impl(int m, bool allow_graph, bool record_verify_hi
     const model::StepKey eager_key = make_step_key(m, record_taps, record_verify_history, -1, 1, true);
     auto eager_launch = [&]() {
         state_->step_io.emit_mapped_in(step_in_dev, s);
-        nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s);
+        nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s, {},
+                                  {q8_workspace_.data(), q8_workspace_.bytes()});
         ForwardArgs fargs{};
         fargs.tokens = m;
         fargs.pos_base = pending_pos_;
@@ -1088,7 +1092,6 @@ PrefillResult Model::prefill_layer_major(
     float* const slot_logits_dev =
         static_cast<float*>(state_->logits_dev.data()) + su * static_cast<std::size_t>(cfg.vocab_size);
 
-    kernels::dense::Q8WorkspaceScope q8_scope(q8_workspace_.data(), q8_workspace_.bytes());
     const int chunk_tokens = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
     const std::size_t free_vram =
         cuda::try_available_vram_above_floor(-1, cfg_.vram_floor_bytes).value_or(0);
@@ -1204,7 +1207,8 @@ PrefillResult Model::prefill_layer_major(
                 for (int off = local_warm_beg; off < local_warm_end; off += chunk_tokens) {
                     const int n = std::min(chunk_tokens, local_warm_end - off);
                     nn::Ctx cw = nn::Ctx::over(state_->scratch.data(),
-                                               state_->scratch.capacity_bytes(), stream_.get());
+                                               state_->scratch.capacity_bytes(), stream_.get(), {},
+                                               {q8_workspace_.data(), q8_workspace_.bytes()});
                     const auto* cx = static_cast<const __nv_bfloat16*>(carry_x.data()) +
                                      static_cast<std::size_t>(off) * hc_count * hidden;
                     const auto* cp = static_cast<const float*>(carry_pre.data()) +
@@ -1248,7 +1252,8 @@ PrefillResult Model::prefill_layer_major(
                                        global_off + n <= next_gb.warm_start);
 
                 nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(),
-                                          stream_.get());
+                                          stream_.get(), {},
+                                          {q8_workspace_.data(), q8_workspace_.bytes()});
                 ForwardArgs fargs{};
                 fargs.tokens = n;
                 fargs.pos_base = req.start_pos + global_off;
@@ -1318,7 +1323,8 @@ PrefillResult Model::prefill_layer_major(
 
         if (is_last_sb && req.wants_logits) {
             nn::Ctx ch = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(),
-                                       stream_.get());
+                                       stream_.get(), {},
+                                       {q8_workspace_.data(), q8_workspace_.bytes()});
             auto sub_in = ch.alloc<__nv_bfloat16>(1, hidden);
             auto norm_in = ch.alloc<__nv_bfloat16>(1, hidden);
             const auto* last_x = static_cast<const __nv_bfloat16*>(carry_x.data()) +
@@ -1384,7 +1390,6 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
     }
 
     const int hidden = weights_->cfg.hidden;
-    kernels::dense::Q8WorkspaceScope q8_scope(q8_workspace_.data(), q8_workspace_.bytes());
     VramLoan vis_loan;
     std::vector<EncodedImageSlice> img_embs;
     if (!req.images.empty()) {
@@ -1526,7 +1531,8 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         }
 
         nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(),
-                                  stream_.get());
+                                  stream_.get(), {},
+                                  {q8_workspace_.data(), q8_workspace_.bytes()});
         ForwardArgs fargs{};
         fargs.tokens = n;
         fargs.pos_base = req.start_pos + off;

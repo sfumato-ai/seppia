@@ -136,8 +136,8 @@ static_assert(std::is_trivially_copyable_v<BatchProposeHandle>);
 static_assert(!std::is_polymorphic_v<BatchProposeHandle>);
 
 struct Placement {
-    weights::DenseFormat format = weights::DenseFormat::bf16;
-    weights::DenseFormat codebook_format = weights::DenseFormat::bf16;
+    weights::QuantFormat format = weights::QuantFormat::bf16;
+    weights::QuantFormat codebook_format = weights::QuantFormat::bf16;
     bool host_codebooks = false;
     int compact_tier = -1;
     int full_ring_cap = 0;
@@ -165,7 +165,7 @@ struct Settings {
     TreeMode tree_mode = TreeMode::auto_pick;
     int tree_nodes = 0;
     int initial_mtp_depth = 0;
-    weights::DenseFormat weight_format = weights::DenseFormat::bf16;
+    weights::QuantFormat weight_format = weights::QuantFormat::bf16;
     bool weight_format_explicit = false;
     std::optional<bool> host_codebooks;
     bool has_dflash2_suffix = true;

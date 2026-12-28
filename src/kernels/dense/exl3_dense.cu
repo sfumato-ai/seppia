@@ -578,7 +578,7 @@ void dispatch_exl3_bits(int bits, Fn&& fn) {
 }
 
 void validate_exl3_dense(const weights::Dense& w, const char* tag) {
-    SEPPIA_CHECK(w.format == weights::DenseFormat::exl3, tag);
+    SEPPIA_CHECK(w.format == weights::QuantFormat::exl3, tag);
     SEPPIA_CHECK(w.data != nullptr && w.scales != nullptr && w.zeros != nullptr, tag);
     SEPPIA_CHECK(w.row_map == nullptr, "exl3 dense: row_map is not supported");
     SEPPIA_CHECK(w.rows > 0 && w.cols > 0 && (w.rows % 128) == 0 && (w.cols % 128) == 0,
@@ -632,7 +632,7 @@ int resolve_eff_rows(const weights::Dense& w, int valid_vocab) noexcept {
 }  // namespace
 
 bool exl3_supports_gemv(const weights::Dense& w, int rows) noexcept {
-    if (w.format != weights::DenseFormat::exl3) return false;
+    if (w.format != weights::QuantFormat::exl3) return false;
     if (rows <= 0 || rows > k_dense_max_m_pass) return false;
     if (w.row_map != nullptr) return false;
     if (w.rows <= 0 || w.cols <= 0 || (w.rows % 128) != 0 || (w.cols % 128) != 0) return false;

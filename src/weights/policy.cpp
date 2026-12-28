@@ -110,7 +110,7 @@ LayerOverrides parse_overrides_impl(std::string_view spec, int num_layers) {
 }
 
 void append_runs(std::string& out, std::string_view prefix,
-                 const std::vector<DenseFormat>& formats) {
+                 const std::vector<QuantFormat>& formats) {
     const int n = static_cast<int>(formats.size());
     int i = 0;
     while (i < n) {
@@ -145,7 +145,7 @@ LayerOverrides parse_overrides(std::string_view spec, const ModelConfig& cfg) {
     return parse_overrides_impl(spec, cfg.num_layers);
 }
 
-Policy resolve(DenseFormat base_dense, bool is_embed_host, const LayerOverrides& overrides,
+Policy resolve(QuantFormat base_dense, bool is_embed_host, const LayerOverrides& overrides,
                const ModelConfig& cfg) {
     const auto n = static_cast<std::size_t>(cfg.num_layers > 0 ? cfg.num_layers : 0);
     Policy policy{};
@@ -154,19 +154,19 @@ Policy resolve(DenseFormat base_dense, bool is_embed_host, const LayerOverrides&
     policy.w13_expert.resize(n);
     policy.w2_expert.resize(n);
     for (std::size_t i = 0; i < n; ++i) {
-        const DenseFormat layer_dense =
+        const QuantFormat layer_dense =
             (i < overrides.dense.size() && overrides.dense[i]) ? *overrides.dense[i] : base_dense;
         policy.wproj[i] =
             (i < overrides.wproj.size() && overrides.wproj[i]) ? *overrides.wproj[i] : layer_dense;
         policy.wo[i] =
             (i < overrides.wo.size() && overrides.wo[i]) ? *overrides.wo[i] : layer_dense;
-        policy.w13_expert[i] = ExpertFormat::nvfp4;
-        policy.w2_expert[i] = ExpertFormat::nvfp4;
+        policy.w13_expert[i] = QuantFormat::nvfp4;
+        policy.w2_expert[i] = QuantFormat::nvfp4;
     }
-    const DenseFormat default_head =
-        (base_dense == DenseFormat::mxfp8) ? DenseFormat::fp8 : base_dense;
+    const QuantFormat default_head =
+        (base_dense == QuantFormat::mxfp8) ? QuantFormat::fp8 : base_dense;
     policy.head = overrides.head.value_or(default_head);
-    policy.embed = overrides.embed.value_or(DenseFormat::bf16);
+    policy.embed = overrides.embed.value_or(QuantFormat::bf16);
     policy.is_embed_host = is_embed_host;
     policy.quant_override_dir = overrides.quant_override_dir;
     return policy;
@@ -174,7 +174,7 @@ Policy resolve(DenseFormat base_dense, bool is_embed_host, const LayerOverrides&
 
 std::string summarize(const Policy& policy) {
     if (policy.wproj.empty()) return std::string(name_of(policy.head));
-    const DenseFormat first = policy.wproj[0];
+    const QuantFormat first = policy.wproj[0];
     bool all_same_proj = true;
     bool wproj_equals_wo = (policy.wproj.size() == policy.wo.size());
     for (std::size_t i = 0; i < policy.wproj.size(); ++i) {
@@ -184,7 +184,7 @@ std::string summarize(const Policy& policy) {
         }
     }
 
-    if (all_same_proj && policy.head == first && policy.embed == DenseFormat::bf16) {
+    if (all_same_proj && policy.head == first && policy.embed == QuantFormat::bf16) {
         std::string out(name_of(first));
         if (policy.dense_fp8_repack) out.append(",dense_fp8_repack");
         return out;
@@ -200,7 +200,7 @@ std::string summarize(const Policy& policy) {
     if (!out.empty()) out.push_back(',');
     out.append("head:");
     out.append(name_of(policy.head));
-    if (policy.embed != DenseFormat::bf16) {
+    if (policy.embed != QuantFormat::bf16) {
         out.append(",embed:");
         out.append(name_of(policy.embed));
     }
@@ -212,10 +212,10 @@ uint64_t hash(const Policy& policy) noexcept {
     uint64_t h = math::k_fnv1a64_offset;
     auto mix = [&](const void* data, std::size_t n) noexcept { h = math::fnv1a64(data, n, h); };
     auto mix_byte = [&](uint8_t b) noexcept { mix(&b, 1); };
-    for (DenseFormat f : policy.wproj) mix_byte(static_cast<uint8_t>(f));
-    for (DenseFormat f : policy.wo) mix_byte(static_cast<uint8_t>(f));
-    for (ExpertFormat f : policy.w13_expert) mix_byte(static_cast<uint8_t>(f));
-    for (ExpertFormat f : policy.w2_expert) mix_byte(static_cast<uint8_t>(f));
+    for (QuantFormat f : policy.wproj) mix_byte(static_cast<uint8_t>(f));
+    for (QuantFormat f : policy.wo) mix_byte(static_cast<uint8_t>(f));
+    for (QuantFormat f : policy.w13_expert) mix_byte(static_cast<uint8_t>(f));
+    for (QuantFormat f : policy.w2_expert) mix_byte(static_cast<uint8_t>(f));
     mix_byte(static_cast<uint8_t>(policy.head));
     mix_byte(static_cast<uint8_t>(policy.embed));
     mix_byte(static_cast<uint8_t>(policy.dense_fp8_repack ? 1 : 0));

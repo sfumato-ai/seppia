@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "lora/lora.h"
 #include "seppia/model_config.h"
 
@@ -12,8 +12,8 @@ namespace seppia::models::qwen4 {
 
 inline constexpr std::size_t k_lora_fold_scratch_bytes = std::size_t{32} << 20;
 
-bool has_hf_linear(const checkpoint::Bundle& bundle, std::string_view weight_name);
-lora::Stack open_adapters(const checkpoint::Bundle& bundle, const ModelConfig& model,
+bool has_hf_linear(const weights::checkpoint::Bundle& bundle, std::string_view weight_name);
+lora::Stack open_adapters(const weights::checkpoint::Bundle& bundle, const ModelConfig& model,
                           lora::AdapterFiles files, bool embed_host);
 
 }  // namespace seppia::models::qwen4

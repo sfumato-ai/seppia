@@ -1,5 +1,5 @@
 #include "core/os.h"
-#include "core/gguf.h"
+#include "weights/io/gguf.h"
 
 #include "core/check.h"
 #include "core/convert.h"
@@ -9,7 +9,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace seppia::gguf {
+namespace seppia::weights::gguf {
 namespace {
 
 constexpr int k_max_array_depth = 8;
@@ -457,4 +457,4 @@ std::vector<float> File::read_f32(std::string_view name) const {
                              "gguf " + os::path_utf8(path()) + ": tensor " + t.name, false);
 }
 
-}  // namespace seppia::gguf
+}  // namespace seppia::weights::gguf

@@ -88,7 +88,9 @@ def build_consumer_cpp(headers: list[str], *, call_nominmax_check: bool = True) 
     const seppia::gpu::Profile prof = seppia::gpu::pick(facts, seppia::gpu::Preset::auto_pick, {{}}, cfg);
     const seppia::weights::Policy pol = seppia::weights::resolve(
         prof.precision.dense, false, seppia::weights::LayerOverrides{{}}, cfg);
-    const seppia::kernels::MoeShape shape{{}};
+    seppia::kernels::MoeShape shape{{}};
+    if (shape.hidden != 0) return 4;
+    shape.hidden = cfg.hidden;
     const uint64_t h = seppia::weights::hash(pol);
     if ((!prof.ctx.is_uncapped_auto() && prof.ctx.tokens <= 0) || h == 0 || shape.hidden <= 0) {{
         return 1;

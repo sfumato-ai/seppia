@@ -1,4 +1,4 @@
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "engine/options.h"
 #include "engine/plan.h"
 #include "pool_case.h"
@@ -96,14 +96,14 @@ struct AuditReport {
     }
 };
 
-int format_rank(weights::DenseFormat f) noexcept {
+int format_rank(weights::QuantFormat f) noexcept {
     switch (f) {
-        case weights::DenseFormat::bf16: return 3;
-        case weights::DenseFormat::fp8:
-        case weights::DenseFormat::mxfp8:
-        case weights::DenseFormat::int8: return 2;
-        case weights::DenseFormat::nvfp4:
-        case weights::DenseFormat::int4: return 1;
+        case weights::QuantFormat::bf16: return 3;
+        case weights::QuantFormat::fp8:
+        case weights::QuantFormat::mxfp8:
+        case weights::QuantFormat::int8: return 2;
+        case weights::QuantFormat::nvfp4:
+        case weights::QuantFormat::int4: return 1;
         default: return 0;
     }
 }
@@ -457,7 +457,7 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
     const auto host = make_host(128, 112);
     const auto cfg = make_dflash2_config();
     const auto run = [&](const gpu::DeviceSnapshot& card, gpu::ModelFootprint fp,
-                         weights::DenseFormat preference, int block) {
+                         weights::QuantFormat preference, int block) {
         fp.drafter = {};
         for (const auto format : dflash2_formats(preference, false)) {
             const auto bytes = dflash2::estimate_dflash2_vram_bytes(cfg, format, 2048, false);
@@ -487,8 +487,8 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
                 for (auto& layer : fp.moe_layers) {
                     layer.expert_slab_bytes = exp_mb * k_mib / fp.moe_layers.size();
                 }
-                const auto p = run(dev, fp, weights::DenseFormat::int8, 8);
-                b_q4_t8.record(p.max_verify_nodes >= 8 && p.drafter_format == weights::DenseFormat::int8,
+                const auto p = run(dev, fp, weights::QuantFormat::int8, 8);
+                b_q4_t8.record(p.max_verify_nodes >= 8 && p.drafter_format == weights::QuantFormat::int8,
                                "Qwen4 INT8/T8 placement regressed");
             }
         }
@@ -499,7 +499,7 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
             const auto p = solve_auto_spec_budget({.drafter_kind = Kind::hybrid,
                                                    .model_max_verify_nodes = cap,
                                                    .model_max_mtp_depth = depth,
-                                                   .drafter_format = weights::DenseFormat::int4});
+                                                   .drafter_format = weights::QuantFormat::int4});
             b_mtp6.record(p.max_verify_nodes == std::min(cap, depth + 1),
                           "MTP depth limited below available verify width");
         }
@@ -530,7 +530,7 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
             for (int percent : {10, 25, 50, 75, 95, 100}) {
                 auto card = make_gpu_by_vram(96);
                 card.cuda_free_bytes = card.total_vram_bytes * static_cast<std::size_t>(percent) / 100u;
-                const auto p = run(card, fp, weights::DenseFormat::bf16, block);
+                const auto p = run(card, fp, weights::QuantFormat::bf16, block);
                 if (prev_width > 0) {
                     b_mono_res.record(p.max_verify_nodes >= prev_width, "verify width fell as residency grew");
                 }
@@ -541,7 +541,7 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
             for (std::size_t free_mib = 1024; free_mib <= 23552; free_mib += 256) {
                 auto card = make_gpu_by_vram(24);
                 card.cuda_free_bytes = free_mib * k_mib;
-                const auto p = run(card, fp, weights::DenseFormat::bf16, block);
+                const auto p = run(card, fp, weights::QuantFormat::bf16, block);
                 const int rank = p.max_verify_nodes == 0 ? 0 : format_rank(p.drafter_format);
                 if (prev_rank >= 0) b_mono_hd.record(rank >= prev_rank, "headroom non-monotonic");
                 prev_rank = rank;
@@ -550,7 +550,7 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
 
             prev_width = 0;
             for (std::size_t gib = 12; gib <= 96; gib += 4) {
-                const auto p = run(make_gpu_by_vram(gib), fp, weights::DenseFormat::int8, block);
+                const auto p = run(make_gpu_by_vram(gib), fp, weights::QuantFormat::int8, block);
                 if (gib > 12) {
                     b_mono_vram.record(p.max_verify_nodes >= prev_width, "VRAM increase reduced width");
                 }
@@ -1274,9 +1274,9 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
 
     test::TempDir tmp("seppia_matrix_probe");
     const std::vector<std::byte> dummy_embed(16 * 16 * 2, std::byte{0});
-    const safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
+    const weights::safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
                                       {16, 16}, dummy_embed};
-    safetensors::write_file(tmp.child("model.safetensors"), std::span(&wt, 1));
+    weights::safetensors::write_file(tmp.child("model.safetensors"), std::span(&wt, 1));
     {
         std::ofstream cfg_out(tmp.child("config.json"));
         cfg_out << "{}";

@@ -1,7 +1,9 @@
+#include "kernels/moe/moe.h"
+#include "weights/tile_layout.h"
 #include "mem/admission.h"
 #include "core/log.h"
 #include "core/os.h"
-#include "core/pack_v3.h"
+#include "weights/io/pack_v3.h"
 #include "core/perf.h"
 #include "pack_v3_writer.h"
 #include "contract_runtime.h"
@@ -10,12 +12,12 @@
 #include "engine/scheduler.h"
 #include "inkling2_chat_fixture.h"
 #include "kernels/common/attr_cache.h"
-#include "kernels/common/format_predicates.h"
+#include "seppia/weights.h"
 #include "kernels/dense/dense.h"
 #include "models/common/expert_tier_plan.h"
 #include "models/common/head_policy.h"
 #include "models/common/model.h"
-#include "models/common/nvfp4_reorder.h"
+#include "weights/nvfp4_reorder.h"
 #include "models/common/spec/window.h"
 #include "models/qwen4/ple.h"
 #include "plan_fixtures.h"
@@ -1137,7 +1139,7 @@ void test_r5_perf_engine_notes_and_pack_stress() {
     std::vector<std::byte> sec2(65536, std::byte{0x33});
     const auto p1 = tmp.child("mt-01.seppia");
     test::write_pack_v3_fixture(p1, {{"s0", sec0, 0}, {"s1", sec1, 1}, {"s2", sec2, 2}});
-    const pack::PackFile pf(p1);
+    const weights::pack::PackFile pf(p1);
 
     perf::state().reset();
     constexpr int k_threads = 16;
@@ -1575,7 +1577,7 @@ void test_wave2a_host_predicates_and_perf_notes_stress() {
     w_q8.scales = dummy_scales;
     w_q8.rows = 2048;
     w_q8.cols = 2048;
-    w_q8.format = weights::DenseFormat::q8_0;
+    w_q8.format = weights::QuantFormat::q8_0;
     w_q8.layout = weights::DenseLayout::row_major;
 
     perf::RequestScope scope;
@@ -1587,17 +1589,17 @@ void test_wave2a_host_predicates_and_perf_notes_stress() {
         workers.emplace_back([&, t] {
             gate.arrive_and_wait();
             for (int i = 0; i < k_iters; ++i) {
-                if (!kernels::supports_q8_tc_gemm_shape(w_q8, sm86)) {
+                if (!weights::supports_q8_tc_gemm_shape(w_q8, sm86)) {
                     failures.fetch_add(1, std::memory_order_relaxed);
                 }
-                if (!kernels::wgemm_q8_supported_shape(
-                        kernels::ExpertFormat::q6_k, kernels::GateUpLayout::interleaved, true,
+                if (!weights::wgemm_q8_supported_shape(
+                        kernels::QuantFormat::q6_k, kernels::GateUpLayout::interleaved, true,
                         (i % 64) + 1, 512, 2048)) {
                     failures.fetch_add(1, std::memory_order_relaxed);
                 }
                 const int m = (i % 64) + 1;
-                const bool s8 = kernels::supports_s8tc_decode_shape(
-                    kernels::ExpertFormat::iq4_xs, kernels::ExpertFormat::iq4_xs,
+                const bool s8 = weights::supports_s8tc_decode_shape(
+                    kernels::QuantFormat::iq4_xs, kernels::QuantFormat::iq4_xs,
                     kernels::GateUpLayout::interleaved, m, 2048, 512, 256, 8);
                 if (s8 != (m > 1)) failures.fetch_add(1, std::memory_order_relaxed);
                 const int b = models::bucket_mtp_batch_slots((i % 16) + 1);
@@ -1851,8 +1853,8 @@ void test_wave_u_contracts_tsan() {
                 for (int iter = 0; iter < 512; ++iter) {
                     const int k = ((t + iter) & 1) ? 10 : 16;
                     weights::Expert ex{};
-                    ex.w13_format = kernels::ExpertFormat::mxfp4;
-                    ex.w2_format = kernels::ExpertFormat::mxfp4;
+                    ex.w13_format = kernels::QuantFormat::mxfp4;
+                    ex.w2_format = kernels::QuantFormat::mxfp4;
                     ex.w13_layout = kernels::ExpertLayout::row_major;
                     ex.w2_layout = kernels::ExpertLayout::row_major;
                     ex.gate_up = kernels::GateUpLayout::split;
@@ -1861,7 +1863,7 @@ void test_wave_u_contracts_tsan() {
                     sh.inter = 1024;
                     sh.experts = 512;
                     sh.top_k = k;
-                    sh.act = kernels::MoeAct::swiglu;
+                    sh.act = Activation::swiglu;
                     const int lim = kernels::moe::decode_chunk_limit(ex, sh);
                     if (lim != (k == 10 ? 32 : 20)) {
                         failures.fetch_add(1, std::memory_order_relaxed);
@@ -2155,7 +2157,7 @@ void test_nvfp4_separate_gate_up_concurrent_tsan() {
     std::vector<uint8_t> ref_w13(w13_bytes);
     std::vector<uint8_t> ref_sc(sc_bytes);
     std::vector<float> ref_f(k_experts);
-    model::reorder_nvfp4_separate_gate_up_experts(raw_gate.data(), f_gate, raw_up.data(), f_up,
+    weights::reorder_nvfp4_separate_gate_up_experts(raw_gate.data(), f_gate, raw_up.data(), f_up,
                                                   k_experts, k_inter, k_hidden, ref_w13.data(),
                                                   ref_sc.data(), ref_f);
 
@@ -2171,7 +2173,7 @@ void test_nvfp4_separate_gate_up_concurrent_tsan() {
             std::vector<float> got_f(k_experts);
             gate.arrive_and_wait();
             for (int iter = 0; iter < 4; ++iter) {
-                model::reorder_nvfp4_separate_gate_up_experts(
+                weights::reorder_nvfp4_separate_gate_up_experts(
                     raw_gate.data(), f_gate, raw_up.data(), f_up, k_experts, k_inter, k_hidden,
                     got_w13.data(), got_sc.data(), got_f);
                 if (got_w13 != ref_w13 || got_sc != ref_sc || got_f != ref_f) {

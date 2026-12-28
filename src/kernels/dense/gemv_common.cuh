@@ -51,7 +51,7 @@ inline Q8ScratchDev slot_of(const Q8ScratchDev& q8, int slot) {
 
 inline bool q8_smallk_eligible(const weights::Dense& w) noexcept {
     if (w.data == nullptr || w.rows <= 0 || w.cols <= 0) return false;
-    if (w.format != weights::DenseFormat::q8_0 || w.layout != weights::DenseLayout::row_major) {
+    if (w.format != weights::QuantFormat::q8_0 || w.layout != weights::DenseLayout::row_major) {
         return false;
     }
     if ((w.cols & 31) != 0 || w.cols > 1024) return false;
@@ -66,7 +66,7 @@ inline bool dp4a_eligible(const weights::Dense& w) noexcept {
     if (w.data == nullptr || w.rows <= 0 || w.cols <= 0) return false;
     if (!supports_dp4a_format(w.format) || ((w.cols & 255) != 0)) return false;
     if ((w.cols >> 5) > k_q8_max_blocks) return false;
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
     if (w.format == F::q8_0) {
         if ((reinterpret_cast<std::uintptr_t>(w.data) & 7u) != 0u) return false;
         if (w.scales != nullptr && (reinterpret_cast<std::uintptr_t>(w.scales) & 3u) != 0u) {
@@ -85,13 +85,13 @@ inline bool dp4a_eligible(const weights::Dense& w) noexcept {
 inline bool native_fused_weight_ok(const weights::Dense& w, bool allow_row_map) noexcept {
     return is_native_format(w.format) && w.layout == weights::DenseLayout::row_major &&
            w.data != nullptr && (allow_row_map || w.row_map == nullptr) &&
-           (w.format == weights::DenseFormat::bf16 || w.scales != nullptr) && w.rows > 0 &&
+           (w.format == weights::QuantFormat::bf16 || w.scales != nullptr) && w.rows > 0 &&
            w.cols > 0 && (w.cols & 255) == 0;
 }
 
-inline int pick_native_mma_split_k(int rows, int cols, int num_mats, weights::DenseFormat fmt,
+inline int pick_native_mma_split_k(int rows, int cols, int num_mats, weights::QuantFormat fmt,
                                    int sms, int warps = 4) noexcept {
-    const int k_unit = warps * ((fmt != weights::DenseFormat::bf16) ? 64 : 32);
+    const int k_unit = warps * ((fmt != weights::QuantFormat::bf16) ? 64 : 32);
     if (k_unit <= 0 || (cols % k_unit) != 0) return 0;
     const int total_units = cols / k_unit;
     const int row_tiles = (rows + 15) / 16;
@@ -291,17 +291,17 @@ struct ConvEpiState {
 template <int M> using ConvEpi = ConvEpiState<M, false>;
 template <int M> using ConvTreeEpi = ConvEpiState<M, true>;
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 __device__ __forceinline__ float native_row_scale(const float* scales, std::size_t wrow) {
-    if constexpr (Fmt == weights::DenseFormat::bf16) return 1.0f;
-    else if constexpr (Fmt == weights::DenseFormat::fp8) return __ldg(scales + wrow);
+    if constexpr (Fmt == weights::QuantFormat::bf16) return 1.0f;
+    else if constexpr (Fmt == weights::QuantFormat::fp8) return __ldg(scales + wrow);
     else return __ldg(scales + wrow) * k_int8_sm_unit;
 }
 
-template <weights::DenseFormat Fmt, bool HasB>
+template <weights::QuantFormat Fmt, bool HasB>
 __device__ __forceinline__ void mma_step(float (&c)[4], const uint4& av, const uint4& bv,
                                          const uint4& x0, const uint4& x1) {
-    if constexpr (Fmt == weights::DenseFormat::bf16) {
+    if constexpr (Fmt == weights::QuantFormat::bf16) {
         (void)x1;
         const uint32_t af0[4] = {av.x, HasB ? bv.x : 0u, av.y, HasB ? bv.y : 0u};
         const uint32_t af1[4] = {av.z, HasB ? bv.z : 0u, av.w, HasB ? bv.w : 0u};
@@ -312,12 +312,12 @@ __device__ __forceinline__ void mma_step(float (&c)[4], const uint4& av, const u
         const uint32_t bw[4] = {bv.x, bv.y, bv.z, bv.w};
         const uint32_t xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
         auto lo = [](uint32_t w) {
-            return Fmt == weights::DenseFormat::int8
+            return Fmt == weights::QuantFormat::int8
                        ? i8_sm_lo_to_bf16x2(w)
                        : fp8x::e4m3x2_to_bf16x2(static_cast<uint16_t>(w));
         };
         auto hi = [](uint32_t w) {
-            return Fmt == weights::DenseFormat::int8
+            return Fmt == weights::QuantFormat::int8
                        ? i8_sm_hi_to_bf16x2(w)
                        : fp8x::e4m3x2_to_bf16x2(static_cast<uint16_t>(w >> 16));
         };
@@ -330,12 +330,12 @@ __device__ __forceinline__ void mma_step(float (&c)[4], const uint4& av, const u
     }
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 __device__ __forceinline__ void mma_load_x_step(float (&c)[4], const uint4& av, const uint4& bv,
                                                 const __nv_bfloat16* xp, bool lx) {
     const uint4 x0 = lx ? load_x_u4(xp) : make_uint4(0u, 0u, 0u, 0u);
     const uint4 x1 =
-        (Fmt != weights::DenseFormat::bf16 && lx) ? load_x_u4(xp + 8) : make_uint4(0u, 0u, 0u, 0u);
+        (Fmt != weights::QuantFormat::bf16 && lx) ? load_x_u4(xp + 8) : make_uint4(0u, 0u, 0u, 0u);
     mma_step<Fmt, true>(c, av, bv, x0, x1);
 }
 
@@ -352,13 +352,13 @@ __device__ __forceinline__ void mma_store_tile_smem(float (&sm)[8][17], const fl
     sm[2 * t + 1][g + 8] = c[3];
 }
 
-template <weights::DenseFormat Fmt, int NJ, int U, l2::Evict Evict, bool Pred, bool Use256B>
+template <weights::QuantFormat Fmt, int NJ, int U, l2::Evict Evict, bool Pred, bool Use256B>
 __device__ __forceinline__ void mma_k_loop(float (&c)[4], const uint8_t* wa, const uint8_t* wb,
                                            const __nv_bfloat16* xp, bool la, bool lb, bool lx,
                                            uint64_t wpol, uint32_t zero_opaque, bool& waited) {
-    constexpr int k_cpl = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
+    constexpr int k_cpl = (Fmt != weights::QuantFormat::bf16) ? 16 : 8;
     constexpr int k_span = 4 * k_cpl;
-    constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
+    constexpr std::size_t k_elem_bytes = (Fmt != weights::QuantFormat::bf16) ? 1 : 2;
     constexpr std::size_t k_span_bytes = static_cast<std::size_t>(k_span) * k_elem_bytes;
 
 #pragma unroll 1
@@ -387,7 +387,7 @@ __device__ __forceinline__ void mma_k_loop(float (&c)[4], const uint8_t* wa, con
         for (int u = 0; u < U; ++u) {
             const std::size_t xoff = static_cast<std::size_t>(jb + u) * k_span;
             const uint4 x0 = lx ? load_x_u4(xp + xoff) : make_uint4(0u, 0u, 0u, 0u);
-            const uint4 x1 = (Fmt != weights::DenseFormat::bf16 && lx)
+            const uint4 x1 = (Fmt != weights::QuantFormat::bf16 && lx)
                                  ? load_x_u4(xp + xoff + 8)
                                  : make_uint4(0u, 0u, 0u, 0u);
             mma_step<Fmt, true>(c, a_vec[u], b_vec[u], x0, x1);
@@ -395,10 +395,10 @@ __device__ __forceinline__ void mma_k_loop(float (&c)[4], const uint8_t* wa, con
     }
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 __device__ __forceinline__ void unpack_native8(uint32_t w0, uint32_t w1, float (&wf)[8]) {
-    static_assert(Fmt == weights::DenseFormat::fp8 || Fmt == weights::DenseFormat::int8);
-    if constexpr (Fmt == weights::DenseFormat::fp8) {
+    static_assert(Fmt == weights::QuantFormat::fp8 || Fmt == weights::QuantFormat::int8);
+    if constexpr (Fmt == weights::QuantFormat::fp8) {
         fp8x::unpack_e4m3x4(w0, wf + 0);
         fp8x::unpack_e4m3x4(w1, wf + 4);
     } else {
@@ -426,11 +426,11 @@ __device__ __forceinline__ void accum_wf8_m(const float (&wf)[8], const __nv_bfl
     }
 }
 
-template <weights::DenseFormat Fmt, int M>
+template <weights::QuantFormat Fmt, int M>
 __device__ __forceinline__ void accum_native_u2_m(uint2 wv, const __nv_bfloat16* x_base,
                                                   int x_stride, int col, float (&acc)[M]) {
-    static_assert(Fmt != weights::DenseFormat::bf16);
-    if constexpr (M == 1 && Fmt == weights::DenseFormat::fp8) {
+    static_assert(Fmt != weights::QuantFormat::bf16);
+    if constexpr (M == 1 && Fmt == weights::QuantFormat::fp8) {
         const uint4 x0 = load_x_u4(x_base + col);
         acc[0] = fp8x::dot_e4m3x4_bf16(wv.y, x0.z, x0.w,
                                        fp8x::dot_e4m3x4_bf16(wv.x, x0.x, x0.y, acc[0]));
@@ -441,10 +441,10 @@ __device__ __forceinline__ void accum_native_u2_m(uint2 wv, const __nv_bfloat16*
     accum_wf8_m<M>(wf, x_base, x_stride, col, acc);
 }
 
-template <weights::DenseFormat Fmt, int M>
+template <weights::QuantFormat Fmt, int M>
 __device__ __forceinline__ void accum_native_u4_m(uint4 wv, const __nv_bfloat16* x_base,
                                                   int x_stride, int col, float (&acc)[M]) {
-    if constexpr (Fmt == weights::DenseFormat::bf16) {
+    if constexpr (Fmt == weights::QuantFormat::bf16) {
         float wf[8];
         unpack_bf16x8(wv, wf);
         accum_wf8_m<M>(wf, x_base, x_stride, col, acc);
@@ -454,12 +454,12 @@ __device__ __forceinline__ void accum_native_u4_m(uint4 wv, const __nv_bfloat16*
     }
 }
 
-template <weights::DenseFormat Fmt, int M, int WarpsPerRow, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int M, int WarpsPerRow, l2::Evict Evict>
 __device__ __forceinline__ void dp4a_row_accum(const weights::Dense& w, int phys_row, int sk,
                                                int nchunks, const int32_t* __restrict__ q8_qs,
                                                const float2* __restrict__ q8_ds, int nblocks,
                                                uint64_t wpol, int lane, float (&acc)[M]) {
-    if constexpr (Fmt == weights::DenseFormat::q8_0) {
+    if constexpr (Fmt == weights::QuantFormat::q8_0) {
         if (w.scales != nullptr) {
             if (((nchunks & 1) == 0) && ((nchunks >> 1) >= WarpsPerRow) &&
                 ((reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u)) {
@@ -602,25 +602,25 @@ __device__ __forceinline__ uint16_t ld_cg_u16(const uint16_t* p) {
     return v;
 }
 
-template <weights::DenseFormat Fmt, class Fn>
+template <weights::QuantFormat Fmt, class Fn>
 void dispatch_native_evict(bool use_l2, Fn&& fn) {
     if (use_l2) {
-        fn(std::integral_constant<weights::DenseFormat, Fmt>{},
+        fn(std::integral_constant<weights::QuantFormat, Fmt>{},
            std::integral_constant<l2::Evict, l2::Evict::first>{});
     } else {
-        fn(std::integral_constant<weights::DenseFormat, Fmt>{},
+        fn(std::integral_constant<weights::QuantFormat, Fmt>{},
            std::integral_constant<l2::Evict, l2::Evict::none>{});
     }
 }
 
 template <class Fn>
-void dispatch_native_mma(weights::DenseFormat fmt, bool use_l2, Fn&& fn) {
-    SEPPIA_CHECK(fmt != weights::DenseFormat::fp8,
-                 "dense: DenseFormat::fp8 must route through fp8_a16");
-    if (fmt == weights::DenseFormat::int8) {
-        dispatch_native_evict<weights::DenseFormat::int8>(use_l2, std::forward<Fn>(fn));
+void dispatch_native_mma(weights::QuantFormat fmt, bool use_l2, Fn&& fn) {
+    SEPPIA_CHECK(fmt != weights::QuantFormat::fp8,
+                 "dense: QuantFormat::fp8 must route through fp8_a16");
+    if (fmt == weights::QuantFormat::int8) {
+        dispatch_native_evict<weights::QuantFormat::int8>(use_l2, std::forward<Fn>(fn));
     } else {
-        dispatch_native_evict<weights::DenseFormat::bf16>(use_l2, std::forward<Fn>(fn));
+        dispatch_native_evict<weights::QuantFormat::bf16>(use_l2, std::forward<Fn>(fn));
     }
 }
 
@@ -636,32 +636,35 @@ struct DispatchNativeM12 {
 };
 
 template <class Fn>
-void dispatch_native_m12(weights::DenseFormat fmt, int m, bool use_l2, Fn&& fn) {
+void dispatch_native_m12(weights::QuantFormat fmt, int m, bool use_l2, Fn&& fn) {
     dispatch_native_mma(fmt, use_l2, DispatchNativeM12<Fn>{m, fn});
 }
 
-Q8ScratchDev q8_scratch_for_current_device(cudaStream_t init_stream = nullptr);
+Q8ScratchDev bind_q8_workspace_dev(Q8WorkspaceView ws);
 void validate_weight(const weights::Dense& w, int expected_k, bool allow_row_map);
 
 void launch_native_mma_silu(const weights::Dense& w, const void* x_bf16, int m,
                             uint16_t* out_bf16, float* tail_out, const SiluQ8Spec& spec,
-                            int sms, bool use_pdl, bool use_l2, Stream stream);
+                            int sms, bool use_pdl, bool use_l2, Stream stream,
+                            Q8WorkspaceView q8_ws);
 void launch_native_mma_swiglu(const weights::Dense& w_gate, const weights::Dense& w_up,
                               const void* x_bf16, int m, uint16_t* out_bf16, int sms,
-                              bool use_pdl, bool use_l2, Stream stream);
+                              bool use_pdl, bool use_l2, Stream stream, Q8WorkspaceView q8_ws);
 
 void launch_dp4a_or_tile_proj(const weights::Dense& w, int m, const void* xin_bf16,
                               const int* segments, int nseg, float* out, int sms, bool use_pdl,
-                              bool use_l2, Stream stream);
+                              bool use_l2, Stream stream, Q8WorkspaceView q8_ws);
 void launch_dp4a_or_tile_conv(const weights::Dense& w, int m, const void* x_bf16,
                               const float* conv_w, float* conv_state, float* out,
                               float* conv_hist, const uint64_t* tree_mask, int sms, bool use_pdl,
-                              bool use_l2, Stream stream);
+                              bool use_l2, Stream stream, Q8WorkspaceView q8_ws);
 void launch_dp4a_or_tile_head(const weights::Dense& w, int m, const void* x_bf16, float* out,
-                              int sms, bool use_pdl, bool use_l2, Stream stream);
+                              int sms, bool use_pdl, bool use_l2, Stream stream,
+                              Q8WorkspaceView q8_ws);
 void launch_dp4a_or_tile_gemv(const weights::Dense& w, int m, const void* x_bf16,
                               float* out_f32, uint16_t* out_bf16, int sms, bool use_pdl,
-                              bool use_l2, Stream stream, DenseEpilogue epi = {});
+                              bool use_l2, Stream stream, Q8WorkspaceView q8_ws,
+                              DenseEpilogue epi = {});
 void launch_dp4a_gemv_prepared(const weights::Dense& w, int m, const Q8ScratchDev& q8,
                                const void* x_bf16, uint16_t* out_bf16, int sms, bool use_pdl,
                                bool use_l2, Stream stream);

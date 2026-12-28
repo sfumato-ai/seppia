@@ -824,8 +824,8 @@ int validate(int argc, char** argv) {
                     opt.overrides.dense = *parsed;
                 } else {
                     opt.overrides.dense = manifest.value("dense_fp8", true)
-                                              ? weights::DenseFormat::fp8
-                                              : weights::DenseFormat::bf16;
+                                              ? weights::QuantFormat::fp8
+                                              : weights::QuantFormat::bf16;
                 }
             }
             if (!ap.given("--ctx")) {

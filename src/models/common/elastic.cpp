@@ -255,8 +255,8 @@ std::size_t MoeCache::add_layer(int id, int experts, int slots, int fetch, int f
     namespace cache = kernels::moe::cache;
     const auto metadata = cache::bytes(experts, slots, fetch);
     const auto count = checked::add(slots, fetch);
-    const bool is_exl3 = (ex.w13_format == weights::ExpertFormat::exl3 ||
-                          ex.w2_format == weights::ExpertFormat::exl3);
+    const bool is_exl3 = (ex.w13_format == weights::QuantFormat::exl3 ||
+                          ex.w2_format == weights::QuantFormat::exl3);
     const bool exl3_shared_w13_suh =
         is_exl3 && ((ex.exl3_flags & weights::k_exl3_flag_shared_w13_suh) != 0u);
     std::array<const void*, cache::k_max_planes> pointers =

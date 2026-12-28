@@ -639,7 +639,7 @@ void launch_wgemm_nvfp4_tile(int tr, int max_grid, const LaunchConfig& policy, c
 
 template <WgemmMode k_mode>
 void run_wgemm_nvfp4(const void* codes, const void* scales, const float* factors,
-                     ExpertFormat fmt, GateUpLayout layout, ExpertLayout exp_layout,
+                     QuantFormat fmt, GateUpLayout layout, ExpertLayout exp_layout,
                      const uint8_t* a_codes, const uint8_t* a_scales, const float* a_factors,
                      int tokens, const RouteWork& work, uint16_t* out_bf16,
                      const LaunchConfig& policy, cudaStream_t stream, const char* tag) {
@@ -688,11 +688,11 @@ void run_wgemm_nvfp4(const void* codes, const void* scales, const float* factors
 
 }  // namespace
 
-bool wgemm_nvfp4_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
+bool wgemm_nvfp4_supported(QuantFormat format, GateUpLayout layout, bool is_up,
                            const LaunchConfig& policy, const Shape& shape) noexcept {
     if (!policy.block_scaled_mma) return false;
-    if (format != ExpertFormat::nvfp4) return false;
-    if (is_up && (layout != GateUpLayout::interleaved || shape.act != MoeAct::swiglu)) return false;
+    if (format != QuantFormat::nvfp4) return false;
+    if (is_up && (layout != GateUpLayout::interleaved || shape.act != Activation::swiglu)) return false;
     const int k = is_up ? shape.hidden : shape.inter;
     const int n = is_up ? (2 * shape.inter) : shape.hidden;
     if (k <= 0 || n <= 0 || (k % 128) != 0 || (n % k_tn) != 0) return false;

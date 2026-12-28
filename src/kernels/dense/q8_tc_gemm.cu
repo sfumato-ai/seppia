@@ -2,7 +2,7 @@
 #include "cuda/check.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/dispatch.cuh"
-#include "kernels/common/format_predicates.h"
+#include "weights/tile_layout.h"
 #include "kernels/common/mma.cuh"
 #include "kernels/common/numerics.cuh"
 #include "kernels/common/quant_blocks.cuh"
@@ -392,11 +392,11 @@ q8_tc_gemm_bf16_kernel(const uint8_t* __restrict__ x_i8, const float* __restrict
 }  // namespace
 
 bool supports_q8_tc_gemm_shape(const weights::Dense& w, const gpu::Facts& facts) noexcept {
-    return kernels::supports_q8_tc_gemm_shape(w, facts);
+    return weights::supports_q8_tc_gemm_shape(w, facts);
 }
 
 bool supports_q8_tc_gemm(const weights::Dense& w, int m, const gpu::Facts& facts) noexcept {
-    return m >= k_q8_tc_min_m && supports_q8_tc_gemm_shape(w, facts);
+    return m >= k_q8_tc_min_m && weights::supports_q8_tc_gemm_shape(w, facts);
 }
 
 void quantize_act_q8_tc(const void* x_bf16, int m, int k, int8_t* out_i8, float* out_d,
@@ -418,7 +418,7 @@ void quantize_act_q8_tc(const void* x_bf16, int m, int k, int8_t* out_i8, float*
 void q8_tc_gemm(const Q8TcGemm& args, const gpu::Facts& facts, Stream stream) {
     SEPPIA_CHECK(args.w != nullptr && args.m >= 0, "dense::q8_tc_gemm: invalid arguments");
     if (args.m == 0) return;
-    SEPPIA_CHECK(args.m >= 1 && supports_q8_tc_gemm_shape(*args.w, facts),
+    SEPPIA_CHECK(args.m >= 1 && weights::supports_q8_tc_gemm_shape(*args.w, facts),
                  "dense::q8_tc_gemm: unsupported weight or device");
     SEPPIA_CHECK(args.x_i8 != nullptr && args.x_d != nullptr && args.y_bf16 != nullptr &&
                      args.ldy >= args.w->rows,

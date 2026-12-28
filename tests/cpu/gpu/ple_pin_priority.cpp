@@ -1,5 +1,5 @@
-#include "core/checkpoint.h"
-#include "core/safetensors.h"
+#include "weights/io/checkpoint.h"
+#include "weights/io/safetensors.h"
 #include "mem/layout.h"
 #include "mem/solver.h"
 #include "models/common/registry.h"
@@ -225,12 +225,12 @@ void test_probe_footprint_pure_host_determinism() {
     const std::filesystem::path st_path = tmp.child("ple_probe.safetensors");
     const std::vector<std::byte> ple_payload(std::size_t{16} * 128u * sizeof(uint16_t),
                                              std::byte{0});
-    const safetensors::WriteTensor wt{
+    const weights::safetensors::WriteTensor wt{
         "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight",
         weights::Storage::bf16,
         {16, 128},
         ple_payload};
-    safetensors::write_file(st_path, std::span(&wt, 1));
+    weights::safetensors::write_file(st_path, std::span(&wt, 1));
 
     models::FootprintProbeInput in_small_chunk = in;
     in_small_chunk.model_path = st_path;

@@ -1,7 +1,7 @@
 #include "text/chat_internal.h"
 
-#include "core/checkpoint.h"
-#include "core/gguf.h"
+#include "weights/io/checkpoint.h"
+#include "weights/io/gguf.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "core/json.h"
@@ -892,7 +892,7 @@ std::vector<int32_t> encode_prompt(const detail::FormatData& fmt, const std::str
 }
 
 template <class DialectArg>
-ChatFormat load_from_gguf(const gguf::File& file, DialectArg&& dialect_arg) {
+ChatFormat load_from_gguf(const weights::gguf::File& file, DialectArg&& dialect_arg) {
     Tokenizer tok = Tokenizer::from_gguf(file);
     const auto tmpl = file.kv_string("tokenizer.chat_template");
     const std::string tmpl_str = tmpl ? std::string(*tmpl) : std::string();
@@ -914,12 +914,12 @@ ChatFormat load_from_gguf(const gguf::File& file, DialectArg&& dialect_arg) {
 }
 
 std::string read_sidecar_chat_template(const std::filesystem::path& resolved) {
-    if (auto jinja = checkpoint::read_optional_meta_text(resolved, "chat_template.jinja");
+    if (auto jinja = weights::checkpoint::read_optional_meta_text(resolved, "chat_template.jinja");
         jinja.has_value() && !jinja->empty()) {
         return std::move(*jinja);
     }
     if (const auto tok_cfg =
-            checkpoint::read_optional_meta_text(resolved, "tokenizer_config.json")) {
+            weights::checkpoint::read_optional_meta_text(resolved, "tokenizer_config.json")) {
         const auto j = parse::json_checked<nlohmann::json>(*tok_cfg);
         if (j.is_object() && j.contains("chat_template") && j["chat_template"].is_string()) {
             return j["chat_template"].get<std::string>();
@@ -930,8 +930,8 @@ std::string read_sidecar_chat_template(const std::filesystem::path& resolved) {
 
 template <class DialectArg>
 ChatFormat load_from_path(const std::filesystem::path& model_path, DialectArg&& dialect_arg) {
-    const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
-    if (auto pg = checkpoint::open_gguf_meta(resolved)) {
+    const std::filesystem::path resolved = weights::checkpoint::resolve_model_path(model_path);
+    if (auto pg = weights::checkpoint::open_gguf_meta(resolved)) {
         const auto gguf_tmpl = pg->gguf->kv_string("tokenizer.chat_template");
         if (gguf_tmpl.has_value() && !gguf_tmpl->empty()) {
             return ChatFormat::from_gguf(**pg, std::forward<DialectArg>(dialect_arg));
@@ -1158,11 +1158,11 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
     return from_parts(std::move(tokenizer), chat_template, *matched);
 }
 
-ChatFormat ChatFormat::from_gguf(const gguf::File& file, const ChatDialect& dialect) {
+ChatFormat ChatFormat::from_gguf(const weights::gguf::File& file, const ChatDialect& dialect) {
     return load_from_gguf(file, dialect);
 }
 
-ChatFormat ChatFormat::from_gguf(const gguf::File& file, std::span<const ChatDialect> dialects) {
+ChatFormat ChatFormat::from_gguf(const weights::gguf::File& file, std::span<const ChatDialect> dialects) {
     return load_from_gguf(file, dialects);
 }
 

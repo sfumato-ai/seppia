@@ -7,7 +7,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
 #include "models/common/graph.h"
-#include "models/common/nvfp4_reorder.h"
+#include "weights/nvfp4_reorder.h"
 #include "models/qwen4/internal.h"
 #include "models/common/vision/kernels.h"
 #include "models/qwen4/kernels.h"
@@ -246,7 +246,7 @@ bool test_dequant_int4(const GpuContext& ctx, Rng& rng) {
     DeviceArray<uint8_t> d_q4(packed);
     DeviceArray<float> d_gs(gscales), d_irs(inv_rscales);
     DeviceArray<uint16_t> d_bf16(std::vector<uint16_t>(ref.size(), 0));
-    vk::dequant_weights(d_q4.get(), d_gs.get(), rows, cols, gpu::VisionFormat::int4, d_bf16.get(),
+    vk::dequant_weights(d_q4.get(), d_gs.get(), rows, cols, weights::QuantFormat::int4, d_bf16.get(),
                         ctx.stream.get());
     ctx.sync();
     const auto got_bf16 = d_bf16.download();
@@ -457,13 +457,13 @@ bool test_w4a8_mlp_parity(const GpuContext& ctx, Rng& rng) {
     vk::MlpWeights mw_bf16{d_ln_w.get(), d_ln_b.get(), d_fc_bf16.get(), nullptr, nullptr, nullptr,
                            d_bfc.get(), d_proj_bf16.get(), nullptr, nullptr, nullptr,
                            d_bproj.get()};
-    vk::mlp_block(d_h_bf16.get(), seq, gpu::VisionFormat::bf16, mw_bf16, ms, blas,
+    vk::mlp_block(d_h_bf16.get(), seq, weights::QuantFormat::bf16, mw_bf16, ms, blas,
                   ctx.stream.get());
 
     vk::MlpWeights mw_w4a8{d_ln_w.get(), d_ln_b.get(), d_fc_q4.get(), d_fc_gs.get(), d_fc_rs.get(),
                            d_fc_irs.get(), d_bfc.get(), d_proj_q4.get(), d_proj_gs.get(),
                            d_proj_rs.get(), d_proj_irs.get(), d_bproj.get()};
-    vk::mlp_block(d_h_w4a8.get(), seq, gpu::VisionFormat::int4, mw_w4a8, ms, blas,
+    vk::mlp_block(d_h_w4a8.get(), seq, weights::QuantFormat::int4, mw_w4a8, ms, blas,
                   ctx.stream.get());
     ctx.sync();
 
@@ -486,7 +486,7 @@ bool test_w4a8_mlp_parity(const GpuContext& ctx, Rng& rng) {
     vk::BlasScratch blas_nofp8 = blas;
     blas_nofp8.has_fp8 = false;
     DeviceArray<float> d_h_i4bf16(h_init);
-    vk::mlp_block(d_h_i4bf16.get(), seq, gpu::VisionFormat::int4, mw_w4a8, ms, blas_nofp8,
+    vk::mlp_block(d_h_i4bf16.get(), seq, weights::QuantFormat::int4, mw_w4a8, ms, blas_nofp8,
                   ctx.stream.get());
     ctx.sync();
     const auto y_i4bf16 = d_h_i4bf16.download();
@@ -1292,7 +1292,7 @@ int main(int argc, char** argv) {
             const std::size_t elems = static_cast<std::size_t>(n_tiles) * vk::k_llm_hidden;
             gpu::Paths paths{};
             std::vector<uint16_t> ref_bf16(elems);
-            auto run_fmt = [&](gpu::VisionFormat fmt, const char* label, bool is_ref) {
+            auto run_fmt = [&](weights::QuantFormat fmt, const char* label, bool is_ref) {
                 std::size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
                 CUDA_CHECK(cudaMemGetInfo(&free0, &tot0));
                 VisionEncoder enc(mmproj, ctx.facts, paths, fmt, ctx.stream.get());
@@ -1332,21 +1332,21 @@ int main(int argc, char** argv) {
                             label, static_cast<double>(enc.host_bytes()) / (1024.0 * 1024.0),
                             idle_mib, after_mib, cold_ms, warm_ms, cos, rel_l2);
                 const bool is_4bit =
-                    (fmt == gpu::VisionFormat::int4 || fmt == gpu::VisionFormat::nvfp4);
+                    (fmt == weights::QuantFormat::int4 || fmt == weights::QuantFormat::nvfp4);
                 const double min_cos = is_4bit ? 0.93 : 0.96;
                 const double max_rel = is_4bit ? 0.40 : 0.30;
                 return after_mib <= 4.0 && (is_ref ? true : (cos > min_cos && rel_l2 < max_rel));
             };
-            ok &= run_fmt(gpu::VisionFormat::bf16, "bf16", true);
-            ok &= run_fmt(gpu::VisionFormat::int8, "int8", false);
-            ok &= run_fmt(gpu::VisionFormat::fp8, "fp8", false);
-            ok &= run_fmt(gpu::VisionFormat::mxfp8, "mxfp8", false);
-            ok &= run_fmt(gpu::VisionFormat::nvfp4, "nvfp4", false);
-            ok &= run_fmt(gpu::VisionFormat::int4, "w4a8/int4", false);
+            ok &= run_fmt(weights::QuantFormat::bf16, "bf16", true);
+            ok &= run_fmt(weights::QuantFormat::int8, "int8", false);
+            ok &= run_fmt(weights::QuantFormat::fp8, "fp8", false);
+            ok &= run_fmt(weights::QuantFormat::mxfp8, "mxfp8", false);
+            ok &= run_fmt(weights::QuantFormat::nvfp4, "nvfp4", false);
+            ok &= run_fmt(weights::QuantFormat::int4, "w4a8/int4", false);
             {
                 gpu::Facts no_fp8 = ctx.facts;
                 no_fp8.has_fp8 = false;
-                VisionEncoder enc(mmproj, no_fp8, paths, gpu::VisionFormat::int4, ctx.stream.get());
+                VisionEncoder enc(mmproj, no_fp8, paths, weights::QuantFormat::int4, ctx.stream.get());
                 auto buf = enc.encode(rgb.data(), h, w);
                 const double ms = enc.last_encode_ms();
                 std::vector<uint16_t> out(elems);

@@ -11,7 +11,7 @@
 #include "models/common/batch.h"
 #include "models/common/elastic.h"
 #include "models/common/graph.h"
-#include "models/common/host_table.h"
+#include "weights/host_table.h"
 #include "models/common/kv_lifecycle.h"
 #include "models/common/kv_resident.h"
 #include "models/common/pruned_head.h"
@@ -185,7 +185,7 @@ struct RuntimeState {
     std::array<cuda::Event, k_default_engram_layers.size()> engram_ready_ev;
     std::array<cuda::Event, k_default_engram_layers.size()> engram_consumed_ev;
     std::array<bool, k_default_engram_layers.size()> engram_consumed_armed{};
-    HostTablePrefetchWorker engram_worker;
+    weights::HostTablePrefetchWorker engram_worker;
 
     cuda::Arena scratch;
     cuda::Arena prefill_io_arena;

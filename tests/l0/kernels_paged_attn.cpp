@@ -887,7 +887,7 @@ bool test_inkling2_decode_paged_smem_alignment(GpuContext& ctx, Rng& rng) {
 
     bool ok = true;
     gpu::Paths paths{};
-    paths.pdl = gpu::PdlMode::off;
+    paths.pdl = false;
 
     {
         constexpr int k_rings = 2;
@@ -2932,7 +2932,7 @@ bool test_inkling2_decode_paged_wide_rows(GpuContext& ctx, Rng& rng, bool fast) 
     const DeviceArray<int32_t> d_bt(h_bt);
 
     gpu::Paths paths = ctx.paths;
-    paths.pdl = gpu::PdlMode::off;
+    paths.pdl = false;
 
     const std::array<int, 5> row_counts = {1, 16, 17, 32, 64};
 

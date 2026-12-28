@@ -19,18 +19,29 @@ namespace {
 using namespace seppia;
 using namespace seppia::test;
 
-constexpr int dense_bit_bucket(weights::DenseFormat fmt) noexcept {
-    using F = weights::DenseFormat;
+constexpr int quant_bit_bucket(weights::QuantFormat fmt) noexcept {
+    using F = weights::QuantFormat;
     switch (fmt) {
+        case F::f32:
+            return 32;
+        case F::f16:
         case F::bf16:
             return 16;
-        case F::fp8:
-        case F::int8:
-        case F::q8_0:
+        case F::fp8_e4m3:
+        case F::fp8_e5m2:
+        case F::fp8_block:
         case F::mxfp8:
         case F::mxfp8_block32:
-        case F::fp8_block:
+        case F::int8:
+        case F::q8_0:
+        case F::q8_1:
+        case F::q8_k:
             return 8;
+        case F::mxfp6_e3m2:
+        case F::mxfp6_e2m3:
+            return 6;
+        case F::mxfp4:
+        case F::nvfp4:
         case F::int4:
         case F::q4_0:
         case F::q4_1:
@@ -41,12 +52,14 @@ constexpr int dense_bit_bucket(weights::DenseFormat fmt) noexcept {
         case F::q6_k:
         case F::iq4_nl:
         case F::iq4_xs:
-        case F::mxfp4:
-        case F::nvfp4:
             return 4;
+        case F::exl3:
+        case F::aqlm:
+        case F::tq1_0:
+        case F::tq2_0:
+        case F::q2_0:
         case F::q2_k:
         case F::q3_k:
-        case F::q2_0:
         case F::iq1_s:
         case F::iq1_m:
         case F::iq2_xxs:
@@ -54,47 +67,6 @@ constexpr int dense_bit_bucket(weights::DenseFormat fmt) noexcept {
         case F::iq2_s:
         case F::iq3_xxs:
         case F::iq3_s:
-        case F::exl3:
-            return 2;
-    }
-    return 0;
-}
-
-constexpr int expert_bit_bucket(weights::ExpertFormat fmt) noexcept {
-    using F = weights::ExpertFormat;
-    switch (fmt) {
-        case F::bf16:
-            return 16;
-        case F::fp8:
-        case F::fp8_block:
-        case F::int8:
-        case F::q8_0:
-        case F::mxfp8:
-        case F::mxfp8_block32:
-            return 8;
-        case F::nvfp4:
-        case F::q4_0:
-        case F::q4_1:
-        case F::q5_0:
-        case F::q5_1:
-        case F::q4_k:
-        case F::q5_k:
-        case F::q6_k:
-        case F::iq4_nl:
-        case F::iq4_xs:
-        case F::mxfp4:
-            return 4;
-        case F::q2_k:
-        case F::q3_k:
-        case F::q2_0:
-        case F::iq1_s:
-        case F::iq1_m:
-        case F::iq2_xxs:
-        case F::iq2_xs:
-        case F::iq2_s:
-        case F::iq3_xxs:
-        case F::iq3_s:
-        case F::exl3:
             return 2;
     }
     return 0;
@@ -164,20 +136,8 @@ constexpr int kv_expected_block_tokens(kv::Format fmt) noexcept {
     return 0;
 }
 
-constexpr bool vision_requires_fp8(gpu::VisionFormat fmt) noexcept {
-    using V = gpu::VisionFormat;
-    switch (fmt) {
-        case V::fp8:
-            return true;
-        case V::auto_pick:
-        case V::bf16:
-        case V::mxfp8:
-        case V::int8:
-        case V::nvfp4:
-        case V::int4:
-            return false;
-    }
-    return false;
+constexpr bool vision_requires_fp8(weights::QuantFormat fmt) noexcept {
+    return fmt == weights::QuantFormat::fp8;
 }
 
 constexpr bool draft_is_neural(draft::Kind kind) noexcept {
@@ -227,14 +187,8 @@ constexpr bool gate_up_is_gated(weights::GateUpLayout layout) noexcept {
     return false;
 }
 
-constexpr bool moe_act_is_gated(weights::MoeAct act) noexcept {
-    switch (act) {
-        case weights::MoeAct::swiglu:
-            return true;
-        case weights::MoeAct::squared_relu_tanh:
-            return false;
-    }
-    return false;
+constexpr bool moe_act_is_gated(Activation act) noexcept {
+    return act == Activation::swiglu;
 }
 
 constexpr uint8_t exl3_codebook_id(weights::Exl3Codebook cb) noexcept {
@@ -254,17 +208,23 @@ void verify_dense_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>&
     alignas(64) std::array<uint8_t, 256> dummy_scales{};
     alignas(64) std::array<uint8_t, 256> dummy_zeros{};
 
-    for (std::size_t i = 0; i < weights::k_dense_format_count; ++i) {
-        const auto [name, fmt] = weights::k_dense_names[i];
+    std::size_t dense_seen = 0;
+    for (std::size_t i = 0; i < weights::k_quant_format_count; ++i) {
+        const auto [name, fmt] = weights::k_quant_format_names[i];
         SEPPIA_TEST_EQ(static_cast<std::size_t>(fmt), i);
         SEPPIA_TEST_EQ(weights::name_of(fmt), name);
+        SEPPIA_TEST_CHECK(quant_bit_bucket(fmt) > 0);
+        if (!weights::has_cap(fmt, weights::QuantCap::dense)) {
+            SEPPIA_TEST_CHECK(!weights::parse_dense(name).has_value());
+            continue;
+        }
+        ++dense_seen;
         SEPPIA_TEST_EQ(weights::parse_dense(name), fmt);
-        SEPPIA_TEST_CHECK(dense_bit_bucket(fmt) > 0);
 
-        const weights::FormatSpec sp = weights::dense_spec(fmt);
+        const weights::FormatSpec sp = weights::format_spec(fmt);
         SEPPIA_TEST_CHECK(sp.qk >= 1);
         SEPPIA_TEST_CHECK(sp.group_rows >= 1);
-        if (fmt == weights::DenseFormat::exl3) {
+        if (fmt == weights::QuantFormat::exl3) {
             SEPPIA_TEST_EQ(sp.block_bytes, std::size_t{0});
         } else {
             SEPPIA_TEST_CHECK(sp.block_bytes > 0);
@@ -273,11 +233,11 @@ void verify_dense_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>&
         weights::Dense w{};
         w.data = dummy_data.data();
         w.scales = sp.needs_scales ? dummy_scales.data() : nullptr;
-        w.zeros = (fmt == weights::DenseFormat::exl3) ? dummy_zeros.data() : nullptr;
+        w.zeros = (fmt == weights::QuantFormat::exl3) ? dummy_zeros.data() : nullptr;
         w.rows = 256;
         w.cols = 256;
         w.group_elems =
-            (fmt == weights::DenseFormat::int4 || fmt == weights::DenseFormat::exl3) ? 128 : 0;
+            (fmt == weights::QuantFormat::int4 || fmt == weights::QuantFormat::exl3) ? 128 : 0;
         w.format = fmt;
         w.global_scale = 1.0f;
 
@@ -285,7 +245,7 @@ void verify_dense_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>&
         int assertions = 8;
 
         const auto sliced = weights::slice_rows(w, 128, 128);
-        if (fmt == weights::DenseFormat::exl3) {
+        if (fmt == weights::QuantFormat::exl3) {
             SEPPIA_TEST_CHECK(!sliced.has_value());
             ++assertions;
         } else {
@@ -296,7 +256,7 @@ void verify_dense_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>&
             assertions += 4;
         }
 
-        if (sp.s8tc_tile_bytes > 0) {
+        if (sp.dense_s8tc_tile_bytes > 0) {
             weights::Dense ws = w;
             ws.scales = nullptr;
             ws.zeros = nullptr;
@@ -311,8 +271,8 @@ void verify_dense_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>&
         }
 
         for (const GpuProfile& gp : profiles) {
-            const bool sup = gpu::is_supported(fmt, gp.facts);
-            const bool want = (fmt != weights::DenseFormat::fp8) || gp.facts.has_fp8;
+            const bool sup = gpu::is_supported(fmt, weights::Role::dense, gp.facts);
+            const bool want = (fmt != weights::QuantFormat::fp8) || gp.facts.has_fp8;
             SEPPIA_TEST_EQ(sup, want);
             ++assertions;
             if (!sup) {
@@ -343,6 +303,7 @@ void verify_dense_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>&
                                sp.needs_scales ? 3 : 2);
     }
 
+    SEPPIA_TEST_EQ(dense_seen, weights::k_dense_format_count);
     SEPPIA_TEST_CHECK(!weights::parse_dense("").has_value());
     SEPPIA_TEST_CHECK(!weights::parse_dense("not_a_dense_format").has_value());
     SEPPIA_TEST_CHECK(!weights::parse_dense("BF16").has_value());
@@ -355,17 +316,22 @@ void verify_expert_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>
     alignas(64) std::array<uint8_t, 256> dummy_s13{};
     alignas(64) std::array<uint8_t, 256> dummy_s2{};
 
-    for (std::size_t i = 0; i < weights::k_expert_format_count; ++i) {
-        const auto [name, fmt] = weights::k_expert_names[i];
-        SEPPIA_TEST_EQ(static_cast<std::size_t>(fmt), i);
+    std::size_t expert_seen = 0;
+    for (std::size_t i = 0; i < weights::k_quant_format_count; ++i) {
+        const auto [name, fmt] = weights::k_quant_format_names[i];
+        if (!weights::has_cap(fmt, weights::QuantCap::expert)) {
+            SEPPIA_TEST_CHECK(!weights::parse_expert(name).has_value());
+            continue;
+        }
+        ++expert_seen;
         SEPPIA_TEST_EQ(weights::name_of(fmt), name);
         SEPPIA_TEST_EQ(weights::parse_expert(name), fmt);
-        SEPPIA_TEST_CHECK(expert_bit_bucket(fmt) > 0);
+        SEPPIA_TEST_CHECK(quant_bit_bucket(fmt) > 0);
 
-        const weights::FormatSpec sp = weights::expert_spec(fmt);
+        const weights::FormatSpec sp = weights::format_spec(fmt);
         SEPPIA_TEST_CHECK(sp.qk >= 1);
         SEPPIA_TEST_CHECK(sp.group_rows >= 1);
-        if (fmt == weights::ExpertFormat::exl3) {
+        if (fmt == weights::QuantFormat::exl3) {
             SEPPIA_TEST_EQ(sp.block_bytes, std::size_t{0});
         } else {
             SEPPIA_TEST_CHECK(sp.block_bytes > 0);
@@ -382,7 +348,7 @@ void verify_expert_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>
         weights::validate_expert(e, 256, 256, 4, 2);
 
         int assertions = 8;
-        if (sp.s8tc_tile_bytes > 0) {
+        if (sp.moe_s8tc_tile_bytes > 0) {
             weights::Expert es = e;
             es.w13_layout = weights::ExpertLayout::s8tc_16x256;
             es.w2_layout = weights::ExpertLayout::s8tc_16x256;
@@ -391,7 +357,7 @@ void verify_expert_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>
             assertions += 2;
         }
         for (const GpuProfile& gp : profiles) {
-            SEPPIA_TEST_CHECK(gpu::is_supported(fmt, gp.facts));
+            SEPPIA_TEST_CHECK(gpu::is_supported(fmt, weights::Role::expert, gp.facts));
             ++assertions;
         }
         ledger.record_positive("M2", "expert_format", name, "roundtrip", assertions);
@@ -400,13 +366,13 @@ void verify_expert_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>
         bad.w13 = nullptr;
         SEPPIA_TEST_THROWS(weights::validate_expert(bad, 256, 256, 4, 2), std::runtime_error);
         int neg_checks = 1;
-        if (sp.needs_scales && fmt != weights::ExpertFormat::exl3) {
+        if (sp.needs_scales && fmt != weights::QuantFormat::exl3) {
             weights::Expert no_sc = e;
             no_sc.w13_scale = nullptr;
             SEPPIA_TEST_THROWS(weights::validate_expert(no_sc, 256, 256, 4, 2), std::runtime_error);
             ++neg_checks;
         }
-        if (fmt == weights::ExpertFormat::fp8_block || fmt == weights::ExpertFormat::mxfp8_block32) {
+        if (fmt == weights::QuantFormat::fp8_block || fmt == weights::QuantFormat::mxfp8_block32) {
             weights::Expert bad_gu = e;
             bad_gu.gate_up = weights::GateUpLayout::interleaved;
             SEPPIA_TEST_THROWS(weights::validate_expert(bad_gu, 256, 256, 4, 2),
@@ -417,6 +383,7 @@ void verify_expert_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>
                                neg_checks);
     }
 
+    SEPPIA_TEST_EQ(expert_seen, weights::k_expert_format_count);
     SEPPIA_TEST_CHECK(!weights::parse_expert("").has_value());
     SEPPIA_TEST_CHECK(!weights::parse_expert("bogus_expert").has_value());
     ledger.record_negative("M2", "expert_format", "parse_invalid", "exception", 2);
@@ -476,15 +443,23 @@ void verify_kv_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>& pr
 }
 
 void verify_vision_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>& profiles) {
-    for (std::size_t i = 0; i < gpu::k_vision_format_count; ++i) {
-        const auto [name, fmt] = gpu::k_vision_format_names[i];
-        SEPPIA_TEST_EQ(static_cast<std::size_t>(fmt), i);
-        SEPPIA_TEST_EQ(gpu::name_of(fmt), name);
-        SEPPIA_TEST_EQ(gpu::parse_vision(name), fmt);
+    const auto parsed_auto = gpu::parse_vision("auto");
+    SEPPIA_TEST_CHECK(parsed_auto.has_value() && !parsed_auto->has_value());
+    ledger.record_positive("M2", "vision_format", "auto", "roundtrip", 1);
+
+    std::size_t vision_seen = 0;
+    for (std::size_t i = 0; i < weights::k_quant_format_count; ++i) {
+        const auto [name, fmt] = weights::k_quant_format_names[i];
+        if (!weights::has_cap(fmt, weights::QuantCap::vision)) continue;
+        ++vision_seen;
+        SEPPIA_TEST_EQ(weights::name_of(fmt), name);
+        const auto parsed = gpu::parse_vision(name);
+        SEPPIA_TEST_CHECK(parsed.has_value() && parsed->has_value());
+        SEPPIA_TEST_EQ(**parsed, fmt);
 
         int assertions = 3;
         for (const GpuProfile& gp : profiles) {
-            const bool sup = gpu::is_supported(fmt, gp.facts);
+            const bool sup = gpu::is_supported(fmt, weights::Role::vision, gp.facts);
             const bool want = !vision_requires_fp8(fmt) || gp.facts.has_fp8;
             SEPPIA_TEST_EQ(sup, want);
             ++assertions;
@@ -500,8 +475,11 @@ void verify_vision_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>
         }
         ledger.record_positive("M2", "vision_format", name, "roundtrip", assertions);
     }
+    SEPPIA_TEST_EQ(vision_seen, weights::k_vision_format_count);
 
-    SEPPIA_TEST_EQ(gpu::parse_vision("w4a8"), gpu::VisionFormat::int4);
+    const auto parsed_w4a8 = gpu::parse_vision("w4a8");
+    SEPPIA_TEST_CHECK(parsed_w4a8.has_value() && parsed_w4a8->has_value());
+    SEPPIA_TEST_EQ(**parsed_w4a8, weights::QuantFormat::int4);
     SEPPIA_TEST_CHECK(!gpu::parse_vision("").has_value());
     SEPPIA_TEST_CHECK(!gpu::parse_vision("w2a8").has_value());
     ledger.record_positive("M2", "vision_format", "alias_w4a8", "roundtrip", 1);
@@ -596,34 +574,27 @@ void verify_storage_and_layout_enums(MatrixLedger& ledger) {
         SEPPIA_TEST_EQ(static_cast<std::size_t>(layout), i);
         SEPPIA_TEST_EQ(weights::name_of(layout), name);
         SEPPIA_TEST_EQ(weights::parse_gate_up_layout(name), layout);
-        const int rows = kernels::w13_rows(layout, 64);
+        const int rows = weights::w13_rows(layout, 64);
         SEPPIA_TEST_EQ(rows, gate_up_is_gated(layout) ? 128 : 64);
-        weights::MoeShape shape{};
-        shape.softcap_act = true;
-        const auto up_mode_sc = weights::resolve_up_act_mode(layout, shape);
-        shape.softcap_act = false;
-        const auto up_mode_plain = weights::resolve_up_act_mode(layout, shape);
-        SEPPIA_TEST_CHECK(gate_up_is_gated(layout) ? (up_mode_sc != up_mode_plain)
-                                                   : (up_mode_sc == up_mode_plain));
+        const Activation act =
+            gate_up_is_gated(layout) ? Activation::swiglu : Activation::squared_relu_tanh;
+        SEPPIA_TEST_CHECK(weights::is_supported_moe_act_layout(layout, act));
         ledger.record_positive("M2", "gate_up_layout", name, "roundtrip", 5);
     }
     SEPPIA_TEST_CHECK(!weights::parse_gate_up_layout("fused_invalid").has_value());
     ledger.record_negative("M2", "gate_up_layout", "parse_invalid", "exception", 1);
 
-    for (std::size_t i = 0; i < weights::k_moe_act_count; ++i) {
-        const auto [name, act] = weights::k_moe_act_names[i];
-        SEPPIA_TEST_EQ(static_cast<std::size_t>(act), i);
-        SEPPIA_TEST_EQ(weights::name_of(act), name);
-        SEPPIA_TEST_EQ(weights::parse_moe_act(name), act);
-        const bool ok_split = weights::is_supported_moe_act_layout(weights::GateUpLayout::split, act);
+    for (const Activation act : {Activation::swiglu, Activation::squared_relu_tanh}) {
+        const std::string_view name =
+            k_activation_names[static_cast<std::size_t>(act)].first;
+        const bool ok_split =
+            weights::is_supported_moe_act_layout(weights::GateUpLayout::split, act);
         const bool ok_nongated =
             weights::is_supported_moe_act_layout(weights::GateUpLayout::nongated, act);
         SEPPIA_TEST_EQ(ok_split, moe_act_is_gated(act));
         SEPPIA_TEST_EQ(ok_nongated, !moe_act_is_gated(act));
-        ledger.record_positive("M2", "moe_act", name, "roundtrip", 5);
+        ledger.record_positive("M2", "moe_act", name, "roundtrip", 2);
     }
-    SEPPIA_TEST_CHECK(!weights::parse_moe_act("gelu_bad").has_value());
-    ledger.record_negative("M2", "moe_act", "parse_invalid", "exception", 1);
 
     for (std::size_t i = 0; i < weights::k_exl3_codebook_count; ++i) {
         const auto [name, cb] = weights::k_exl3_codebook_names[i];

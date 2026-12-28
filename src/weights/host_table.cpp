@@ -1,4 +1,4 @@
-#include "models/common/host_table.h"
+#include "weights/host_table.h"
 
 #include "core/check.h"
 #include "core/log.h"
@@ -17,7 +17,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace seppia::models {
+namespace seppia::weights {
 namespace {
 
 constexpr std::size_t k_direct_fallback_align_bytes = 4096;
@@ -1103,4 +1103,4 @@ void HostTablePrefetchWorker::shutdown() noexcept {
     }
 }
 
-}  // namespace seppia::models
+}  // namespace seppia::weights

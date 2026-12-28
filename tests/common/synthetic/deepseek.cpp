@@ -2,7 +2,7 @@
 
 #include "core/convert.h"
 #include "core/math.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "gguf_writer.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/prompt.h"
@@ -101,12 +101,12 @@ OwnedTensor make_bf16_det(std::string name, std::vector<int64_t> shape, uint64_t
 
 void write_owned_safetensors(const std::filesystem::path& path,
                              const std::vector<OwnedTensor>& owned) {
-    std::vector<safetensors::WriteTensor> views;
+    std::vector<weights::safetensors::WriteTensor> views;
     views.reserve(owned.size());
     for (const OwnedTensor& t : owned) {
-        views.push_back(safetensors::WriteTensor{t.name, t.storage, t.shape, t.bytes});
+        views.push_back(weights::safetensors::WriteTensor{t.name, t.storage, t.shape, t.bytes});
     }
-    safetensors::write_file(path, views);
+    weights::safetensors::write_file(path, views);
 }
 
 void append_native_dspark_tensors(std::vector<OwnedTensor>& ts, uint64_t& seed) {

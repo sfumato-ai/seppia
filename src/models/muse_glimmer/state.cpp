@@ -11,7 +11,7 @@
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #include "seppia/vram.h"
 
 #include <cuda_runtime.h>
@@ -26,7 +26,7 @@
 namespace seppia::models::muse_glimmer {
 namespace {
 
-constexpr std::size_t k_align = model::k_align_bytes;
+constexpr std::size_t k_align = weights::k_align_bytes;
 constexpr uint32_t k_state_bundle_magic = 0x4D53474Cu;
 constexpr uint32_t k_state_bundle_schema_version = 1u;
 constexpr std::size_t k_slot_metadata_words = 6u;
@@ -337,16 +337,16 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
 
     {
         Bump mb;
-        const std::size_t bt_off = model::bump_offset(
+        const std::size_t bt_off = weights::bump_offset(
             mb, static_cast<std::size_t>(clamped_slots) *
                     static_cast<std::size_t>(max_pages_per_slot) * sizeof(int32_t));
-        const std::size_t btok_off = model::bump_offset(mb, k_max_step_rows * sizeof(int32_t));
+        const std::size_t btok_off = weights::bump_offset(mb, k_max_step_rows * sizeof(int32_t));
         const std::size_t btree_off =
-            model::bump_offset(mb, kernels::k_max_batch_tree_slots * sizeof(kernels::TreeSpec));
+            weights::bump_offset(mb, kernels::k_max_batch_tree_slots * sizeof(kernels::TreeSpec));
         const int bl_rows = static_cast<int>(pick_step_row_bucket(
             std::clamp(std::max({clamped_slots, max_verify_rows, k_max_decode_m}), k_max_decode_m,
                        k_max_spec_verify_rows)));
-        const std::size_t blog_off = model::bump_offset(
+        const std::size_t blog_off = weights::bump_offset(
             mb, static_cast<std::size_t>(bl_rows) * static_cast<std::size_t>(model_.vocab_size) *
                     sizeof(float));
         slot_meta_arena_.resize(mb.offset, stream_.get());
@@ -370,35 +370,35 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         head_counter_bytes_ = std::max<std::size_t>(head_ws.counter_bytes, 256);
 
         Bump fb;
-        const std::size_t in_off = model::bump_offset(fb, sizeof(StepInDev));
-        const std::size_t swa_pos_off = model::bump_offset(fb, 2u * sizeof(int64_t));
+        const std::size_t in_off = weights::bump_offset(fb, sizeof(StepInDev));
+        const std::size_t swa_pos_off = weights::bump_offset(fb, 2u * sizeof(int64_t));
         const std::size_t emb_off =
-            model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
+            weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
                                        static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t));
         const std::size_t yf_off =
-            model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
+            weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
                                        static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t));
         const std::size_t log_off =
-            model::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) *
+            weights::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) *
                                        static_cast<std::size_t>(v) * sizeof(float));
-        const std::size_t arg_off = model::bump_offset(fb, k_max_step_rows * sizeof(int32_t));
+        const std::size_t arg_off = weights::bump_offset(fb, k_max_step_rows * sizeof(int32_t));
         const std::size_t topk_id_off =
-            model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
+            weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
                                        kernels::head::pruned::k_max_top_k * sizeof(int32_t));
         const std::size_t topk_val_off =
-            model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
+            weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
                                        kernels::head::pruned::k_max_top_k * sizeof(float));
-        const std::size_t acc_off = model::bump_offset(fb, sizeof(kernels::head::AcceptResult));
-        const std::size_t hws_off = model::bump_offset(fb, head_scratch_bytes_);
-        const std::size_t hcnt_off = model::bump_offset(fb, head_counter_bytes_);
+        const std::size_t acc_off = weights::bump_offset(fb, sizeof(kernels::head::AcceptResult));
+        const std::size_t hws_off = weights::bump_offset(fb, head_scratch_bytes_);
+        const std::size_t hcnt_off = weights::bump_offset(fb, head_counter_bytes_);
         const std::size_t bm_off =
-            model::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) *
+            weights::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) *
                                        static_cast<std::size_t>(bitmask_stride_words_) *
                                        sizeof(uint32_t));
-        const std::size_t tspec_off = model::bump_offset(fb, sizeof(kernels::TreeSpec));
-        const std::size_t tcom_off = model::bump_offset(fb, sizeof(kernels::TreeCommit));
+        const std::size_t tspec_off = weights::bump_offset(fb, sizeof(kernels::TreeSpec));
+        const std::size_t tcom_off = weights::bump_offset(fb, sizeof(kernels::TreeCommit));
         const std::size_t temit_off =
-            model::bump_offset(fb, kernels::k_max_commit_tokens * sizeof(int32_t));
+            weights::bump_offset(fb, kernels::k_max_commit_tokens * sizeof(int32_t));
 
         SEPPIA_CHECK(fb.offset == estimate_fixed_io_arena_bytes(arch_),
                      "muse_glimmer: fixed_io_arena SSOT mismatch");
@@ -424,20 +424,20 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         step_io_.allocate(false, "muse_glimmer: StepIn/StepOut fell back to pageable host memory");
 
         Bump pb;
-        const std::size_t out_tok_off = model::bump_offset(pb, sizeof(int32_t) * k_max_step_rows);
-        const std::size_t batch_tok_off = model::bump_offset(pb, sizeof(int32_t) * k_max_step_rows);
-        const std::size_t h_acc_off = model::bump_offset(pb, sizeof(kernels::head::AcceptResult));
-        const std::size_t h_tcom_off = model::bump_offset(pb, sizeof(kernels::TreeCommit));
+        const std::size_t out_tok_off = weights::bump_offset(pb, sizeof(int32_t) * k_max_step_rows);
+        const std::size_t batch_tok_off = weights::bump_offset(pb, sizeof(int32_t) * k_max_step_rows);
+        const std::size_t h_acc_off = weights::bump_offset(pb, sizeof(kernels::head::AcceptResult));
+        const std::size_t h_tcom_off = weights::bump_offset(pb, sizeof(kernels::TreeCommit));
         const std::size_t h_temit_off =
-            model::bump_offset(pb, sizeof(int32_t) * kernels::k_max_commit_tokens);
+            weights::bump_offset(pb, sizeof(int32_t) * kernels::k_max_commit_tokens);
         const std::size_t h_btrees_off =
-            model::bump_offset(pb, sizeof(kernels::TreeSpec) * kernels::k_max_batch_tree_slots);
-        const std::size_t h_solo_acc_off = model::bump_offset(pb, sizeof(int32_t));
-        const std::size_t h_solo_err_off = model::bump_offset(pb, sizeof(SlotError));
+            weights::bump_offset(pb, sizeof(kernels::TreeSpec) * kernels::k_max_batch_tree_slots);
+        const std::size_t h_solo_acc_off = weights::bump_offset(pb, sizeof(int32_t));
+        const std::size_t h_solo_err_off = weights::bump_offset(pb, sizeof(SlotError));
         const std::size_t h_ring_off =
-            model::bump_offset(pb, sizeof(int32_t) * k_pinned_h2d_i32_ring_cap);
+            weights::bump_offset(pb, sizeof(int32_t) * k_pinned_h2d_i32_ring_cap);
         const std::size_t h_bm_off =
-            model::bump_offset(pb, static_cast<std::size_t>(k_max_decode_m) *
+            weights::bump_offset(pb, static_cast<std::size_t>(k_max_decode_m) *
                                        static_cast<std::size_t>(bitmask_stride_words_) *
                                        sizeof(uint32_t));
         auto pinned_opt = cuda::try_pin(pb.offset);

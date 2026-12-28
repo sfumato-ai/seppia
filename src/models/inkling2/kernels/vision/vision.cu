@@ -454,16 +454,16 @@ merge_dyn_kernel(const float* __restrict__ h, int tiles, int tile_base, int hidd
 }
 
 const uint16_t* resolve_weight(const void* w, const float* scales, int rows, int cols,
-                               gpu::VisionFormat fmt, uint16_t* scratch_bf16, Stream stream) {
-    if (fmt == gpu::VisionFormat::bf16) return static_cast<const uint16_t*>(w);
+                               weights::QuantFormat fmt, uint16_t* scratch_bf16, Stream stream) {
+    if (fmt == weights::QuantFormat::bf16) return static_cast<const uint16_t*>(w);
     dequant_weights(w, scales, rows, cols, fmt, scratch_bf16, stream);
     return scratch_bf16;
 }
 
 void gemm_n_chunked(const uint16_t* x_bf16, const void* w, const float* scales,
-                    gpu::VisionFormat fmt, uint16_t* w_scratch, void* y, int ldy, bool y_f32, int m,
+                    weights::QuantFormat fmt, uint16_t* w_scratch, void* y, int ldy, bool y_f32, int m,
                     int n_total, int k, const BlasScratch& blas, Stream stream) {
-    const std::size_t elem_bytes = fmt == gpu::VisionFormat::bf16 ? sizeof(uint16_t) : sizeof(uint8_t);
+    const std::size_t elem_bytes = fmt == weights::QuantFormat::bf16 ? sizeof(uint16_t) : sizeof(uint8_t);
     const std::size_t y_elem_bytes = y_f32 ? sizeof(float) : sizeof(uint16_t);
     for (int n0 = 0; n0 < n_total; n0 += k_merge_n_chunk) {
         const int cn = std::min(k_merge_n_chunk, n_total - n0);
@@ -525,10 +525,10 @@ void layernorm(const float* x_f32, const float* w_f32, const float* b_f32, int r
 }
 
 void dequant_weights(const void* w_q, const float* scales, int rows, int cols,
-                     gpu::VisionFormat fmt, uint16_t* out_bf16, Stream stream) {
+                     weights::QuantFormat fmt, uint16_t* out_bf16, Stream stream) {
     SEPPIA_CHECK(rows > 0 && cols > 0 && (cols % k_weight_group) == 0,
                  "vision::dequant_weights: invalid dimensions");
-    SEPPIA_CHECK(fmt == gpu::VisionFormat::fp8 || fmt == gpu::VisionFormat::int8,
+    SEPPIA_CHECK(fmt == weights::QuantFormat::fp8 || fmt == weights::QuantFormat::int8,
                  "vision::dequant_weights: format must be fp8 or int8");
     SEPPIA_CHECK(w_q != nullptr && scales != nullptr && out_bf16 != nullptr,
                  "vision::dequant_weights: null pointer");
@@ -536,7 +536,7 @@ void dequant_weights(const void* w_q, const float* scales, int rows, int cols,
     const unsigned blocks =
         static_cast<unsigned>(std::min<std::size_t>((total_vecs + k_row_threads - 1) / k_row_threads,
                                                     1024));
-    if (fmt == gpu::VisionFormat::fp8) {
+    if (fmt == weights::QuantFormat::fp8) {
         vc::dequant_8bit_kernel<true, k_weight_group, k_row_threads><<<blocks, k_row_threads, 0, stream>>>(w_q, scales, rows, cols,
                                                                            out_bf16);
     } else {
@@ -644,7 +644,7 @@ void gemm_bf16(const uint16_t* x_bf16, int ldx, const uint16_t* w_bf16, int ldw,
                     blas.workspace_bytes, stream, blas.gemm_path, blas.sms);
 }
 
-void attention_block(float* h_f32, int rows, int cols, int seq_padded, gpu::VisionFormat fmt,
+void attention_block(float* h_f32, int rows, int cols, int seq_padded, weights::QuantFormat fmt,
                      const AttentionWeights& weights, const AttentionScratch& scratch,
                      const BlasScratch& blas, Stream stream,
                      const models::inkling2::VisionArch& arch) {
@@ -688,7 +688,7 @@ void attention_block(float* h_f32, int rows, int cols, int seq_padded, gpu::Visi
     }
 }
 
-void mlp_block(float* h_f32, int seq_padded, gpu::VisionFormat fmt, const MlpWeights& weights,
+void mlp_block(float* h_f32, int seq_padded, weights::QuantFormat fmt, const MlpWeights& weights,
                const MlpScratch& scratch, const BlasScratch& blas, Stream stream,
                const models::inkling2::VisionArch& arch) {
     const int vh = arch.hidden;
@@ -719,7 +719,7 @@ void mlp_block(float* h_f32, int seq_padded, gpu::VisionFormat fmt, const MlpWei
     }
 }
 
-void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionFormat fmt,
+void merge_project(const float* h_f32, int tiles, int tiles_padded, weights::QuantFormat fmt,
                    const MergeWeights& weights, const MergeScratch& scratch, uint16_t* out_bf16,
                    const BlasScratch& blas, Stream stream,
                    const models::inkling2::VisionArch& arch) {

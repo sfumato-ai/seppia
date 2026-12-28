@@ -151,17 +151,15 @@ inline void dispatch_wgemm_shape(const Shape& shape, Fn&& fn) {
             fn(h_c, i_c, std::false_type{});
         }
     };
-    switch (shape.tile_spec()) {
-        case TileSpec::h2304_i1152_e128:
-            invoke(std::integral_constant<int, 2304>{}, std::integral_constant<int, 1152>{});
-            return;
-        case TileSpec::h2048_i512_e256:
-            invoke(std::integral_constant<int, 2048>{}, std::integral_constant<int, 512>{});
-            return;
-        case TileSpec::generic:
-            invoke(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
-            return;
+    if (shape.act == Activation::swiglu && shape.matches(2304, 1152, 128)) {
+        invoke(std::integral_constant<int, 2304>{}, std::integral_constant<int, 1152>{});
+        return;
     }
+    if (shape.act == Activation::swiglu && shape.matches(2048, 512, 256)) {
+        invoke(std::integral_constant<int, 2048>{}, std::integral_constant<int, 512>{});
+        return;
+    }
+    invoke(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
 }
 
 inline constexpr int k_fmt_nvfp4 = 0;

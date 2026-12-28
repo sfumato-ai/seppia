@@ -1,6 +1,6 @@
 #include "cli/doctor.h"
 
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "core/os.h"
 #include "core/json.h"
 #include "models/common/dflash2_config.h"
@@ -37,10 +37,10 @@ bool has_shard_mtp(const fs::path& dir) {
 }
 
 std::string detect_chat_template_meta(const fs::path& resolved) {
-    if (checkpoint::read_optional_meta_text(resolved, "chat_template.jinja").has_value()) {
+    if (weights::checkpoint::read_optional_meta_text(resolved, "chat_template.jinja").has_value()) {
         return "chat_template.jinja";
     }
-    if (const auto tok_cfg = checkpoint::read_optional_meta_text(resolved, "tokenizer_config.json")) {
+    if (const auto tok_cfg = weights::checkpoint::read_optional_meta_text(resolved, "tokenizer_config.json")) {
         try {
             const auto j = parse::json_checked<nlohmann::json>(*tok_cfg);
             if (j.is_object() && j.contains("chat_template") && j["chat_template"].is_string() &&
@@ -55,19 +55,19 @@ std::string detect_chat_template_meta(const fs::path& resolved) {
 
 std::optional<std::string_view> detect_file_tokenizer(const fs::path& resolved) {
     for (const char* name : {"tokenizer.json", "tekken.json", "tiktoken.model"}) {
-        if (checkpoint::read_optional_meta_text(resolved, name).has_value()) return name;
+        if (weights::checkpoint::read_optional_meta_text(resolved, name).has_value()) return name;
     }
     return std::nullopt;
 }
 
 std::optional<fs::path> find_mmproj_sidecar(const fs::path& model) {
     const std::vector<fs::path> matches =
-        checkpoint::discover_sidecar_ggufs(model, &checkpoint::is_mmproj_gguf);
+        weights::checkpoint::discover_sidecar_ggufs(model, &weights::checkpoint::is_mmproj_gguf);
     if (matches.empty()) return std::nullopt;
     return matches.front();
 }
 
-std::string check_split_gguf_shards(const fs::path& resolved, const gguf::File& primary) {
+std::string check_split_gguf_shards(const fs::path& resolved, const weights::gguf::File& primary) {
     const std::string fname = os::path_utf8(resolved.filename());
     const auto shard = parse::numbered_shard(fname, ".gguf");
     uint32_t split_count = 1;
@@ -109,7 +109,7 @@ DoctorModelReport probe_doctor_model(const fs::path& path) {
     m.exists = true;
     fs::path resolved;
     try {
-        resolved = checkpoint::resolve_model_path(path);
+        resolved = weights::checkpoint::resolve_model_path(path);
     } catch (const std::exception& e) {
         m.error = e.what();
         return m;
@@ -117,14 +117,14 @@ DoctorModelReport probe_doctor_model(const fs::path& path) {
     const fs::path abs_path = fs::absolute(resolved, ec);
     m.resolved_path = ec ? resolved : abs_path;
     const bool is_dir = fs::is_directory(resolved, ec);
-    const bool is_ckpt_file = checkpoint::is_checkpoint_file(resolved);
+    const bool is_ckpt_file = weights::checkpoint::is_checkpoint_file(resolved);
     if (!is_dir && !is_ckpt_file) {
         m.error = "expected model directory or checkpoint file (.gguf, .safetensors, .seppia, .basalt)";
         return m;
     }
-    std::optional<checkpoint::GgufMeta> primary;
+    std::optional<weights::checkpoint::GgufMeta> primary;
     try {
-        primary = checkpoint::open_gguf_meta(resolved);
+        primary = weights::checkpoint::open_gguf_meta(resolved);
     } catch (const std::exception& e) {
         m.error = e.what();
         return m;
@@ -159,8 +159,8 @@ DoctorModelReport probe_doctor_model(const fs::path& path) {
         }
     } else {
         const fs::path meta_dir = is_dir ? resolved : resolved.parent_path();
-        m.has_config = checkpoint::read_optional_meta_text(resolved, "config.json").has_value() ||
-                       checkpoint::read_optional_meta_text(resolved, "params.json").has_value();
+        m.has_config = weights::checkpoint::read_optional_meta_text(resolved, "config.json").has_value() ||
+                       weights::checkpoint::read_optional_meta_text(resolved, "params.json").has_value();
         const auto file_tok = detect_file_tokenizer(resolved);
         m.has_tokenizer = file_tok.has_value();
         m.tokenizer = file_tok.has_value() ? std::string(*file_tok) : "missing";

@@ -7,7 +7,7 @@
 #include <string_view>
 #include <unordered_map>
 
-namespace seppia::safetensors {
+namespace seppia::weights::safetensors {
 class File;
 }
 
@@ -22,9 +22,9 @@ struct AdapterConfig {
     std::unordered_map<std::string, double> alpha_pattern;
 };
 
-std::optional<double> metadata_alpha(const safetensors::File& map,
+std::optional<double> metadata_alpha(const weights::safetensors::File& map,
                                      const std::filesystem::path& path);
-double read_alpha_checked(const safetensors::File& map, const std::filesystem::path& path,
+double read_alpha_checked(const weights::safetensors::File& map, const std::filesystem::path& path,
                           std::string_view name);
 AdapterConfig read_adapter_config(const std::filesystem::path& weights_path);
 std::optional<double> config_alpha_for(const AdapterConfig& cfg, std::string_view stem) noexcept;

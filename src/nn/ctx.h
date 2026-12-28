@@ -3,10 +3,7 @@
 #include "core/bump.h"
 #include "nn/tensor.h"
 #include "seppia/types.h"
-
-#ifdef SEPPIA_HAS_CUDA
-#include <cuda_bf16.h>
-#endif
+#include "weights/tile_layout.h"
 
 #include <array>
 #include <cstddef>
@@ -23,13 +20,9 @@ namespace detail {
     throw std::logic_error("Ctx::rewind_to: LIFO violation (target=" + std::to_string(off) +
                            " > current=" + std::to_string(cur) + ")");
 }
-}
+}  // namespace detail
 
-#ifdef SEPPIA_HAS_CUDA
-using TapScalar = __nv_bfloat16;
-#else
-using TapScalar = uint16_t;
-#endif
+using TapScalar = Bf16;
 
 struct Tap {
     using Fn = void (*)(void* ctx, int slot, const TapScalar* x, int rows, int row_begin,
@@ -55,18 +48,20 @@ struct Ctx {
     std::size_t peak_bytes = 0;
     Stream stream = nullptr;
     Tap tap{};
+    weights::Q8WorkspaceView q8_ws{};
 
     Ctx() = default;
-    Ctx(Bump b, std::size_t peak, Stream s, Tap t) noexcept
-        : scratch(b), peak_bytes(peak), stream(s), tap(t) {}
+    Ctx(Bump b, std::size_t peak, Stream s, Tap t, weights::Q8WorkspaceView q8 = {}) noexcept
+        : scratch(b), peak_bytes(peak), stream(s), tap(t), q8_ws(q8) {}
     Ctx(const Ctx&) = delete;
     Ctx& operator=(const Ctx&) = delete;
     Ctx(Ctx&&) noexcept = default;
     Ctx& operator=(Ctx&&) noexcept = default;
 
     static Ctx measure(Tap tap = {}) noexcept { return {Bump::measure(), 0, nullptr, tap}; }
-    static Ctx over(void* mem, std::size_t bytes, Stream s, Tap t = {}) {
-        return {Bump::over(mem, bytes), 0, s, t};
+    static Ctx over(void* mem, std::size_t bytes, Stream s, Tap t = {},
+                    weights::Q8WorkspaceView q8 = {}) {
+        return {Bump::over(mem, bytes), 0, s, t, q8};
     }
 
     constexpr bool is_measuring() const noexcept { return scratch.base == nullptr; }
@@ -165,4 +160,4 @@ constexpr PrefillMeasureGrid prefill_measure_grid(int cap) noexcept {
     return out;
 }
 
-}
+}  // namespace seppia::nn

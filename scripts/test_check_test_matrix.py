@@ -95,21 +95,29 @@ def _make_minimal_valid_repo(root: Path) -> None:
         "    # cu134 SEPPIA_STATIC_CRT dumpbin\n",
         encoding="utf-8",
     )
+    (root / "include" / "seppia" / "types.h").write_text(
+        "static_assert(true);\n"
+        "inline constexpr std::size_t k_activation_count = 3;\n",
+        encoding="utf-8",
+    )
     (root / "include" / "seppia" / "weights.h").write_text(
         "static_assert(true);\n"
         "inline constexpr std::size_t k_storage_count = 34;\n"
+        "inline constexpr std::size_t k_quant_format_count = 40;\n"
         "inline constexpr std::size_t k_dense_format_count = 30;\n"
         "inline constexpr std::size_t k_expert_format_count = 29;\n"
+        "inline constexpr std::size_t k_vision_format_count = 7;\n"
         "inline constexpr std::size_t k_dense_layout_count = 2;\n"
         "inline constexpr std::size_t k_expert_layout_count = 3;\n"
         "inline constexpr std::size_t k_gate_up_layout_count = 3;\n"
-        "inline constexpr std::size_t k_moe_act_count = 2;\n"
-        "inline constexpr std::size_t k_exl3_codebook_count = 3;\n",
+        "inline constexpr std::size_t k_exl3_codebook_count = 3;\n"
+        "enum class QuantCap : uint32_t { dense = 1u };\n"
+        "constexpr int format_spec(int) { return 0; }\n",
         encoding="utf-8",
     )
     (root / "include" / "seppia" / "gpu.h").write_text(
         "static_assert(true);\n"
-        "inline constexpr std::size_t k_vision_format_count = 7;\n"
+        "constexpr bool is_supported() { return true; }\n"
         "constexpr void parse_vision() {}\n",
         encoding="utf-8",
     )

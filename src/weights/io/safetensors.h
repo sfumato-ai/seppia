@@ -14,7 +14,7 @@
 #include <string_view>
 #include <vector>
 
-namespace seppia::safetensors {
+namespace seppia::weights::safetensors {
 
 using seppia::StringHash;
 using seppia::StringMap;
@@ -116,4 +116,4 @@ void write_file(const std::filesystem::path& path,
                 std::span<const WriteTensor> tensors,
                 const StringMap<std::string>& metadata = {});
 
-}  // namespace seppia::safetensors
+}  // namespace seppia::weights::safetensors

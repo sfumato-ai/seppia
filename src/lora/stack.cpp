@@ -28,7 +28,9 @@
 namespace seppia::lora {
 
 using detail::BiasEntry;
+using detail::DenseAdapter;
 using detail::Entry;
+using detail::MoeAdapter;
 using detail::SourceFile;
 
 namespace {
@@ -98,10 +100,10 @@ struct PlannedItem {
     bool swap_kron_halves = false;
     int loha_r1 = 0;
     int loha_r2 = 0;
-    const Entry* entry = nullptr;
+    const DenseAdapter* entry = nullptr;
 };
 
-std::vector<uint16_t> build_lora_a(const SourceFile& src, const Entry& e, int pad_rank) {
+std::vector<uint16_t> build_lora_a(const SourceFile& src, const DenseAdapter& e, int pad_rank) {
     if (e.t2.empty()) {
         return src.read_bf16_2d(e.t0, e.rank, e.in_cols, pad_rank, e.in_cols, false);
     }
@@ -111,7 +113,7 @@ std::vector<uint16_t> build_lora_a(const SourceFile& src, const Entry& e, int pa
     return to_bf16_padded(eff, e.rank, e.in_cols, pad_rank, e.in_cols, false, e.t0);
 }
 
-std::vector<uint16_t> build_kron_w1(const SourceFile& src, const Entry& e, bool swap_now) {
+std::vector<uint16_t> build_kron_w1(const SourceFile& src, const DenseAdapter& e, bool swap_now) {
     if (!e.t0.empty()) return src.read_bf16_2d(e.t0, e.r1, e.c1, e.r1, e.c1, swap_now);
     const auto a = src.read_f32(e.t2);
     const auto b = src.read_f32(e.t3);
@@ -120,7 +122,7 @@ std::vector<uint16_t> build_kron_w1(const SourceFile& src, const Entry& e, bool 
     return to_bf16_padded(prod, e.r1, e.c1, e.r1, e.c1, swap_now, e.t2);
 }
 
-std::vector<uint16_t> build_kron_w2(const SourceFile& src, const Entry& e) {
+std::vector<uint16_t> build_kron_w2(const SourceFile& src, const DenseAdapter& e) {
     if (!e.t1.empty()) return src.read_bf16_2d(e.t1, e.r2, e.c2, e.r2, e.c2, false);
     const auto a = src.read_f32(e.t4);
     const auto b = src.read_f32(e.t5);
@@ -129,7 +131,7 @@ std::vector<uint16_t> build_kron_w2(const SourceFile& src, const Entry& e) {
         const auto prod = matmul_f32(a.data(), e.r2, k, b.data(), e.c2, false);
         return to_bf16_padded(prod, e.r2, e.c2, e.r2, e.c2, false, e.t4);
     }
-    const safetensors::TensorInfo& vt = src.st->require(e.t6);
+    const weights::safetensors::TensorInfo& vt = src.st->require(e.t6);
     const int ra = static_cast<int>(vt.shape[0]);
     const int rb = static_cast<int>(vt.shape[1]);
     const auto t = src.read_f32(e.t6);
@@ -144,7 +146,7 @@ std::vector<uint16_t> build_loha_wa(const SourceFile& src, const std::string& wa
     if (t_name.empty()) {
         return src.read_bf16_2d(wa_name, out_rows, rank, out_rows, rank, swap_halves);
     }
-    const safetensors::TensorInfo& vt = src.st->require(t_name);
+    const weights::safetensors::TensorInfo& vt = src.st->require(t_name);
     const auto wa = src.read_f32(wa_name);
     const auto t = src.read_f32(t_name);
     const auto eff = matmul_f32(wa.data(), out_rows, static_cast<int>(vt.shape[0]), t.data(),
@@ -153,7 +155,7 @@ std::vector<uint16_t> build_loha_wa(const SourceFile& src, const std::string& wa
                           static_cast<int>(vt.shape[1]), swap_halves, wa_name);
 }
 
-std::vector<float> build_dora(const SourceFile& src, const Entry& e) {
+std::vector<float> build_dora(const SourceFile& src, const DenseAdapter& e) {
     std::vector<float> d = src.read_f32(e.dora_name);
     if (!e.dora_input_axis && e.swap_up_halves) {
         swap_halves_vec(d, static_cast<std::size_t>(e.out_rows), 1, e.dora_name);
@@ -166,12 +168,12 @@ bool tensor_is_all_zero(const SourceFile& src, std::string_view name) {
     const std::byte* data = nullptr;
     std::size_t bytes = 0;
     if (src.gf) {
-        const gguf::TensorInfo& t = src.gf->require(name);
+        const weights::gguf::TensorInfo& t = src.gf->require(name);
         storage = t.storage;
         data = t.data;
         bytes = t.bytes;
     } else {
-        const safetensors::TensorInfo& t = src.st->require(name);
+        const weights::safetensors::TensorInfo& t = src.st->require(name);
         storage = t.storage;
         data = t.data;
         bytes = t.bytes;
@@ -203,7 +205,7 @@ bool tensor_is_all_zero(const SourceFile& src, std::string_view name) {
     return true;
 }
 
-bool is_zero_delta_entry(const SourceFile& src, const Entry& e) {
+bool is_zero_delta_dense(const SourceFile& src, const DenseAdapter& e) {
     if (!e.dora_name.empty()) return false;
     switch (e.kind) {
         case AdapterKind::lora:
@@ -233,6 +235,14 @@ bool is_zero_delta_entry(const SourceFile& src, const Entry& e) {
     return false;
 }
 
+bool is_active_entry(const Entry& entry) noexcept {
+    if (const auto* d = std::get_if<DenseAdapter>(&entry)) {
+        return d->strength != 0.0f && (!d->dora_name.empty() || d->scale != 0.0f);
+    }
+    const auto& m = std::get<MoeAdapter>(entry);
+    return m.strength != 0.0f && m.scale != 0.0f;
+}
+
 }  // namespace
 
 namespace detail {
@@ -243,7 +253,7 @@ const std::byte* SourceFile::raw_bf16_if_exact(std::string_view name, int dr, in
     const std::size_t need =
         static_cast<std::size_t>(dr) * static_cast<std::size_t>(dc) * sizeof(uint16_t);
     if (gf) {
-        const gguf::TensorInfo& t = gf->require(name);
+        const weights::gguf::TensorInfo& t = gf->require(name);
         if (t.storage != weights::Storage::bf16 || t.bytes != need) return nullptr;
         const std::span<const int64_t> ne = weights::squeeze_trailing_ones(t.ne, 1);
         if (ne.size() == 2 && ne[0] == dc && ne[1] == dr) return t.data;
@@ -253,7 +263,7 @@ const std::byte* SourceFile::raw_bf16_if_exact(std::string_view name, int dr, in
         if (ne.size() == 1 && dr == 1 && ne[0] == dc) return t.data;
         return nullptr;
     }
-    const safetensors::TensorInfo& t = st->require(name);
+    const weights::safetensors::TensorInfo& t = st->require(name);
     if (t.storage != weights::Storage::bf16 || t.bytes != need) return nullptr;
     if (t.shape.size() == 2 && t.shape[0] == dr && t.shape[1] == dc) return t.data;
     if (t.shape.size() == 3 && t.shape[0] * t.shape[1] == static_cast<int64_t>(dr) &&
@@ -273,12 +283,12 @@ std::vector<uint16_t> SourceFile::read_bf16_2d(std::string_view name, int sr, in
 
     const std::byte* raw_bf = nullptr;
     if (gf) {
-        const gguf::TensorInfo& t = gf->require(name);
+        const weights::gguf::TensorInfo& t = gf->require(name);
         if (t.storage == weights::Storage::bf16 && t.bytes == sru * scu * sizeof(uint16_t)) {
             raw_bf = t.data;
         }
     } else {
-        const safetensors::TensorInfo& t = st->require(name);
+        const weights::safetensors::TensorInfo& t = st->require(name);
         if (t.storage == weights::Storage::bf16 && t.bytes == sru * scu * sizeof(uint16_t)) {
             raw_bf = t.data;
         }
@@ -317,15 +327,17 @@ Stack& Stack::operator=(Stack&&) noexcept = default;
 
 namespace {
 
-std::vector<PlannedItem> plan_target(const Stack& stack, Apply apply, std::string_view key) {
+std::vector<PlannedItem> plan_target(const Stack& stack, std::string_view key) {
     std::vector<PlannedItem> out;
     if (!stack.impl) return out;
     const std::string bare(strip_prefixes(key));
     const auto it = stack.impl->by_target.find(bare);
     if (it == stack.impl->by_target.end()) return out;
 
-    for (const Entry& e : it->second.entries) {
-        if (stack.files[e.file_idx].apply != apply) continue;
+    for (const Entry& entry : it->second.entries) {
+        const auto* ep = std::get_if<DenseAdapter>(&entry);
+        if (ep == nullptr) continue;
+        const DenseAdapter& e = *ep;
         if (e.strength == 0.0f || (e.dora_name.empty() && e.scale == 0.0f)) continue;
         const int pad_r =
             (e.kind == AdapterKind::lora && (e.in_cols % 8) == 0)
@@ -392,7 +404,7 @@ std::vector<Factors> pack_dense(const Stack& stack, const std::vector<PlannedIte
     std::vector<Factors> out;
     out.reserve(items.size());
     for (const PlannedItem& p : items) {
-        const Entry& e = *p.entry;
+        const DenseAdapter& e = *p.entry;
         const SourceFile& src = stack.impl->sources[e.file_idx];
         const float* dora_ptr = p.dora_elems > 0
             ? pack.put<float>(p.dora_elems, [&] { return build_dora(src, e); }) : nullptr;
@@ -464,21 +476,21 @@ std::vector<Factors> pack_dense(const Stack& stack, const std::vector<PlannedIte
     return out;
 }
 
-std::vector<MoeFactors> pack_experts(const Stack& stack, Apply apply, std::string_view key,
-                                      FactorPack& pack) {
+std::vector<MoeFactors> pack_experts(const Stack& stack, std::string_view key, FactorPack& pack) {
     std::vector<MoeFactors> out;
     if (!stack.impl) return out;
     const auto it = stack.impl->by_target.find(std::string(strip_prefixes(key)));
     if (it == stack.impl->by_target.end()) return out;
-    for (const Entry& e : it->second.entries) {
-        if (stack.files[e.file_idx].apply != apply || e.strength == 0.0f || e.scale == 0.0f) continue;
-        SEPPIA_CHECK(e.a_experts > 0 && e.b_experts > 0 && e.kind == AdapterKind::lora,
-                     "LoRA target is not a 3-D batched expert projection");
+    for (const Entry& entry : it->second.entries) {
+        const auto* ep = std::get_if<MoeAdapter>(&entry);
+        SEPPIA_CHECK(ep != nullptr, "LoRA target is not a 3-D batched expert projection");
+        const MoeAdapter& e = *ep;
+        if (e.strength == 0.0f || e.scale == 0.0f) continue;
         const auto& src = stack.impl->sources[e.file_idx];
         const int a_rows = checked::narrow<int>(checked::mul(e.a_experts, e.rank));
         const int b_rows = checked::narrow<int>(checked::mul(e.b_experts, e.out_rows));
-        const auto* a = pack.view(src, e.t0, a_rows, e.in_cols, a_rows, e.in_cols, false);
-        const auto* b = pack.view(src, e.t1, b_rows, e.rank, b_rows, e.rank, false);
+        const auto* a = pack.view(src, e.t_down, a_rows, e.in_cols, a_rows, e.in_cols, false);
+        const auto* b = pack.view(src, e.t_up, b_rows, e.rank, b_rows, e.rank, false);
         out.push_back({a, b, e.a_experts, e.b_experts, e.rank, e.out_rows, e.row_offset, e.scale});
     }
     return out;
@@ -486,7 +498,8 @@ std::vector<MoeFactors> pack_experts(const Stack& stack, Apply apply, std::strin
 
 }  // namespace
 
-Stack open(std::span<const File> files, std::span<const Linear> linears, KeyOps policy) {
+Stack open(std::span<const File> files, std::span<const Linear> linears,
+           const AliasTable* aliases) {
     Stack stack;
     stack.files.assign(files.begin(), files.end());
     stack.stats.resize(files.size());
@@ -499,11 +512,20 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyOps 
         if (!std::isfinite(file.strength)) {
             throw std::runtime_error(os::path_utf8(file.path) + ": non-finite LoRA strength");
         }
-        detail::ParsedAdapter parsed = detail::parse_adapter_file(file_idx, file, by_key, policy);
+        detail::ParsedAdapter parsed = detail::parse_adapter_file(file_idx, file, by_key, aliases);
         for (auto& [target, entry] : parsed.entries) {
-            if (entry.dora_name.empty() && entry.scale != 0.0f &&
-                is_zero_delta_entry(parsed.source, entry)) {
-                entry.scale = 0.0f;
+            if (auto* d = std::get_if<DenseAdapter>(&entry)) {
+                if (d->dora_name.empty() && d->scale != 0.0f &&
+                    is_zero_delta_dense(parsed.source, *d)) {
+                    d->scale = 0.0f;
+                }
+            } else {
+                auto& m = std::get<MoeAdapter>(entry);
+                if (m.scale != 0.0f &&
+                    (tensor_is_all_zero(parsed.source, m.t_down) ||
+                     tensor_is_all_zero(parsed.source, m.t_up))) {
+                    m.scale = 0.0f;
+                }
             }
             auto& dst = stack.impl->by_target[target];
             if (dst.entries.empty()) dst.linear = *by_key.at(target);
@@ -534,65 +556,65 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyOps 
     return stack;
 }
 
-Stack open_folded(AdapterFiles adapters, std::span<const Linear> linears, KeyOps policy) {
+Stack open_folded(AdapterFiles adapters, std::span<const Linear> linears,
+                  const AliasTable* aliases) {
     std::vector<File> files;
     files.reserve(adapters.size());
-    for (const auto& [path, scale] : adapters) files.push_back({path, scale, Apply::fold});
-    return open(files, linears, std::move(policy));
+    for (const auto& [path, scale] : adapters) files.push_back({path, scale});
+    return open(files, linears, aliases);
 }
 
-FactorLayout factor_layout(const Stack& stack, Apply apply) {
+FactorLayout factor_layout(const Stack& stack) {
     FactorLayout layout;
     if (!stack.impl) return layout;
     for (const auto& [target, group] : stack.impl->by_target) {
-        if (group.entries.front().a_experts) {
-            layout.resident_bytes = checked::add(layout.resident_bytes,
-                                                 moe_factor_bytes(stack, apply, target));
+        if (std::holds_alternative<MoeAdapter>(group.entries.front())) {
+            layout.resident_bytes =
+                checked::add(layout.resident_bytes, moe_factor_bytes(stack, target));
         } else {
-            layout.stage_bytes = std::max(layout.stage_bytes, factor_bytes(stack, apply, target));
+            layout.stage_bytes = std::max(layout.stage_bytes, factor_bytes(stack, target));
         }
     }
     return layout;
 }
 
-const Linear* active_linear(const Stack& stack, Apply apply, std::string_view key) noexcept {
+const Linear* active_linear(const Stack& stack, std::string_view key) noexcept {
     if (!stack.impl) return nullptr;
     const auto it = stack.impl->by_target.find(std::string(strip_prefixes(key)));
     if (it == stack.impl->by_target.end()) return nullptr;
     for (const Entry& e : it->second.entries) {
-        if (stack.files[e.file_idx].apply != apply) continue;
-        if (e.strength == 0.0f || (e.dora_name.empty() && e.scale == 0.0f)) continue;
-        return &it->second.linear;
+        if (is_active_entry(e)) return &it->second.linear;
     }
     return nullptr;
 }
 
-bool has_bias_entries(const Stack& stack, Apply apply, std::string_view key) noexcept {
+bool has_bias_entries(const Stack& stack, std::string_view key) noexcept {
     if (!stack.impl) return false;
     const auto it = stack.impl->bias_by_target.find(std::string(strip_prefixes(key)));
     if (it == stack.impl->bias_by_target.end()) return false;
     for (const BiasEntry& b : it->second) {
-        if (stack.files[b.file_idx].apply == apply && b.strength != 0.0f) return true;
+        if (b.strength != 0.0f) return true;
     }
     return false;
 }
 
-std::vector<std::string> matched_targets(const Stack& stack, Apply apply) {
+std::vector<std::string> matched_targets(const Stack& stack) {
     std::vector<std::string> out;
     if (!stack.impl) return out;
     for (const auto& [target, group] : stack.impl->by_target) {
         for (const Entry& e : group.entries) {
-            if (stack.files[e.file_idx].apply != apply) continue;
-            if (e.strength == 0.0f || (e.dora_name.empty() && e.scale == 0.0f)) continue;
-            out.push_back(target);
-            break;
+            if (is_active_entry(e)) {
+                out.push_back(target);
+                break;
+            }
         }
     }
     for (const auto& [target, entries] : stack.impl->bias_by_target) {
         for (const BiasEntry& b : entries) {
-            if (stack.files[b.file_idx].apply != apply || b.strength == 0.0f) continue;
-            out.push_back(target);
-            break;
+            if (b.strength != 0.0f) {
+                out.push_back(target);
+                break;
+            }
         }
     }
     std::sort(out.begin(), out.end());
@@ -600,9 +622,9 @@ std::vector<std::string> matched_targets(const Stack& stack, Apply apply) {
     return out;
 }
 
-void verify_all_applied(const Stack& stack, Apply apply,
-                        const std::unordered_set<std::string>& applied, std::string_view context) {
-    const auto expected = matched_targets(stack, apply);
+void verify_all_applied(const Stack& stack, const std::unordered_set<std::string>& applied,
+                        std::string_view context) {
+    const auto expected = matched_targets(stack);
     std::string missed;
     int miss_count = 0;
     for (const std::string& t : expected) {
@@ -613,9 +635,8 @@ void verify_all_applied(const Stack& stack, Apply apply,
                                       " matched LoRA target(s) were not folded:" + missed);
 }
 
-FoldLayout fold_layout(const Stack& stack, Apply apply, std::string_view key,
-                        std::size_t supplied_scratch) {
-    const auto items = plan_target(stack, apply, key);
+FoldLayout fold_layout(const Stack& stack, std::string_view key, std::size_t supplied_scratch) {
+    const auto items = plan_target(stack, key);
     FoldWorkspace workspace;
     for (const auto& item : items) {
         workspace.include(item.kind, item.out_rows, item.in_cols,
@@ -626,13 +647,13 @@ FoldLayout fold_layout(const Stack& stack, Apply apply, std::string_view key,
     return {pack.bytes(), workspace.bytes(supplied_scratch)};
 }
 
-std::size_t factor_bytes(const Stack& stack, Apply apply, std::string_view key) {
-    return fold_layout(stack, apply, key).factor_bytes;
+std::size_t factor_bytes(const Stack& stack, std::string_view key) {
+    return fold_layout(stack, key).factor_bytes;
 }
 
-std::vector<Factors> read_factors_host(const Stack& stack, Apply apply, std::string_view key,
+std::vector<Factors> read_factors_host(const Stack& stack, std::string_view key,
                                        std::byte* host_dst, std::uintptr_t va_base) {
-    const auto items = plan_target(stack, apply, key);
+    const auto items = plan_target(stack, key);
     if (items.empty()) return {};
     FactorPack measured;
     pack_dense(stack, items, measured);
@@ -640,36 +661,36 @@ std::vector<Factors> read_factors_host(const Stack& stack, Apply apply, std::str
     return pack_dense(stack, items, target);
 }
 
-HostFactors read_host(const Stack& stack, Apply apply, std::string_view key) {
+HostFactors read_host(const Stack& stack, std::string_view key) {
     HostFactors hf;
-    const std::size_t bytes = factor_bytes(stack, apply, key);
+    const std::size_t bytes = factor_bytes(stack, key);
     if (bytes == 0) return hf;
     hf.storage.resize(bytes);
-    hf.items = read_factors_host(stack, apply, key, hf.storage.data(),
+    hf.items = read_factors_host(stack, key, hf.storage.data(),
                                  reinterpret_cast<std::uintptr_t>(hf.storage.data()));
     return hf;
 }
 
-std::size_t moe_factor_bytes(const Stack& stack, Apply apply, std::string_view key) {
+std::size_t moe_factor_bytes(const Stack& stack, std::string_view key) {
     FactorPack pack;
-    pack_experts(stack, apply, key, pack);
+    pack_experts(stack, key, pack);
     return pack.bytes();
 }
 
-std::vector<MoeFactors> read_moe_factors_host(const Stack& stack, Apply apply, std::string_view key,
+std::vector<MoeFactors> read_moe_factors_host(const Stack& stack, std::string_view key,
                                               std::byte* host_dst, std::uintptr_t va_base) {
-    const auto bytes = moe_factor_bytes(stack, apply, key);
+    const auto bytes = moe_factor_bytes(stack, key);
     if (bytes == 0) return {};
     FactorPack target{Bump::over(host_dst, bytes), va_base};
-    return pack_experts(stack, apply, key, target);
+    return pack_experts(stack, key, target);
 }
 
-void fold_bias(const Stack& stack, Apply apply, std::string_view key, std::span<float> host_bias) {
+void fold_bias(const Stack& stack, std::string_view key, std::span<float> host_bias) {
     if (!stack.impl) return;
     const auto it = stack.impl->bias_by_target.find(std::string(strip_prefixes(key)));
     if (it == stack.impl->bias_by_target.end()) return;
     for (const BiasEntry& b : it->second) {
-        if (stack.files[b.file_idx].apply != apply || b.strength == 0.0f) continue;
+        if (b.strength == 0.0f) continue;
         if (b.row_offset < 0 ||
             static_cast<std::size_t>(b.row_offset) + static_cast<std::size_t>(b.rows) >
                 host_bias.size()) {

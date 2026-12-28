@@ -2,12 +2,12 @@
 
 #include "core/bump.h"
 #include "core/check.h"
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "core/convert.h"
 #include "cuda/check.h"
 #include "core/math.h"
 #include "core/os.h"
-#include "models/common/nvfp4_reorder.h"
+#include "weights/nvfp4_reorder.h"
 #include "nn/ctx.h"
 
 #include <cuda_runtime.h>
@@ -40,15 +40,15 @@ void validate_config(const VitMergerConfig& cfg) {
                  "vit_merger: unsupported vision geometry");
 }
 
-void pack_patch_embed(const checkpoint::Bundle& b, std::byte* dst) {
+void pack_patch_embed(const weights::checkpoint::Bundle& b, std::byte* dst) {
     constexpr std::size_t k_elems =
         static_cast<std::size_t>(vk::k_hidden) * static_cast<std::size_t>(vk::k_patch_dim);
     auto* out = reinterpret_cast<uint16_t*>(dst);
     if (const auto* t0 = b.find("v.patch_embd.weight")) {
-        const std::vector<float> w0 = model::read_tensor_f32(b, *t0);
+        const std::vector<float> w0 = weights::read_tensor_f32(b, *t0);
         SEPPIA_CHECK(w0.size() == k_elems, "vit_merger: v.patch_embd.weight numel mismatch");
         if (const auto* t1 = b.find("v.patch_embd.weight.1")) {
-            const std::vector<float> w1 = model::read_tensor_f32(b, *t1);
+            const std::vector<float> w1 = weights::read_tensor_f32(b, *t1);
             SEPPIA_CHECK(w1.size() == k_elems, "vit_merger: v.patch_embd.weight.1 numel mismatch");
             for (std::size_t i = 0; i < k_elems; ++i) out[i] = f32_to_bf16(w0[i] + w1[i]);
         } else {
@@ -58,7 +58,7 @@ void pack_patch_embed(const checkpoint::Bundle& b, std::byte* dst) {
     }
     const auto& st = vh::require_first(
         b, {"model.visual.patch_embed.proj.weight", "visual.patch_embed.proj.weight"}, k_log_pfx);
-    const std::vector<float> w = model::read_tensor_f32(b, st);
+    const std::vector<float> w = weights::read_tensor_f32(b, st);
     SEPPIA_CHECK(w.size() == 2 * k_elems,
                  "vit_merger: patch_embed.proj.weight temporal numel mismatch");
     constexpr std::size_t k_hw = static_cast<std::size_t>(vk::k_patch_px) * vk::k_patch_px;
@@ -74,7 +74,7 @@ void pack_patch_embed(const checkpoint::Bundle& b, std::byte* dst) {
     }
 }
 
-std::string detect_hf_visual_prefix(const checkpoint::Bundle& bundle) {
+std::string detect_hf_visual_prefix(const weights::checkpoint::Bundle& bundle) {
     if (bundle.contains("model.visual.merger.linear_fc2.weight") ||
         bundle.contains("model.visual.patch_embed.proj.weight")) {
         return "model.visual.";
@@ -82,14 +82,14 @@ std::string detect_hf_visual_prefix(const checkpoint::Bundle& bundle) {
     return "visual.";
 }
 
-VitMergerWeights load_vision_weights(const std::filesystem::path& path, gpu::VisionFormat fmt,
+VitMergerWeights load_vision_weights(const std::filesystem::path& path, weights::QuantFormat fmt,
                                      bool allow_resident, Stream stream,
                                      const VitMergerConfig& cfg,
                                      std::optional<vision_host::Layout> grant) {
     validate_config(cfg);
-    SEPPIA_CHECK(fmt != gpu::VisionFormat::auto_pick,
-                 "vit_merger weights: format must be resolved before loading");
-    const checkpoint::Bundle bundle(path);
+    SEPPIA_CHECK(weights::has_cap(fmt, weights::QuantCap::vision),
+                 "vit_merger weights: unsupported vision format");
+    const weights::checkpoint::Bundle bundle(path);
     const std::string vp = detect_hf_visual_prefix(bundle);
 
     VitMergerWeights w{};
@@ -186,17 +186,15 @@ VitMergerWeights load_vision_weights(const std::filesystem::path& path, gpu::Vis
 }  // namespace
 
 VitMergerEncoder::VitMergerEncoder(const std::filesystem::path& path, const gpu::Facts& facts,
-                                   const gpu::Paths& paths, gpu::VisionFormat fmt, Stream stream,
-                                   bool allow_resident, VitMergerConfig cfg,
+                                   const gpu::Paths& paths, std::optional<weights::QuantFormat> fmt,
+                                   Stream stream, bool allow_resident, VitMergerConfig cfg,
                                    std::optional<vision_host::Layout> grant)
     : stream_(stream),
       facts_(facts),
       paths_(paths),
       weights_(load_vision_weights(
           path,
-          fmt == gpu::VisionFormat::auto_pick
-              ? (facts.has_fp8 ? gpu::VisionFormat::fp8 : gpu::VisionFormat::int8)
-              : fmt,
+          fmt.value_or(facts.has_fp8 ? weights::QuantFormat::fp8 : weights::QuantFormat::int8),
           allow_resident, stream, cfg, grant)) {}
 
 std::size_t VitMergerEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_src, int height_px,
@@ -213,8 +211,8 @@ std::size_t VitMergerEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_sr
     const bool has_inv_row_scales = fmt_has_inv_row_scales(w.layout.format);
     const bool use_fp8 = has_row_scales && facts_.has_fp8;
     const bool need_w_scratch =
-        (w.layout.format != gpu::VisionFormat::bf16) &&
-        !(w.layout.format == gpu::VisionFormat::fp8 && facts_.has_fp8);
+        (w.layout.format != weights::QuantFormat::bf16) &&
+        !(w.layout.format == weights::QuantFormat::fp8 && facts_.has_fp8);
     const bool resident = w.is_resident();
     const vh::StagePlan stage_plan = w.layout.stage();
     const std::size_t stage_bytes = resident ? 0 : stage_plan.total_bytes;
@@ -388,7 +386,8 @@ vh::ImageMemory VitMergerEncoder::measure_image(int height_px, int width_px) con
     return {output, m.total_bytes()};
 }
 
-cuda::DeviceBuffer VitMergerEncoder::encode(const uint8_t* rgb, int height_px, int width_px) {
+cuda::DeviceBuffer VitMergerEncoder::encode(const uint8_t* rgb, int height_px, int width_px,
+                                            weights::Q8WorkspaceView q8_ws) {
     SEPPIA_CHECK(rgb != nullptr && height_px > 0 && width_px > 0,
                  "vision::VitMergerEncoder::encode: invalid image");
     const auto t0 = std::chrono::steady_clock::now();
@@ -406,7 +405,7 @@ cuda::DeviceBuffer VitMergerEncoder::encode(const uint8_t* rgb, int height_px, i
     cuda::DeviceBuffer out(memory.output_bytes);
     auto work = weights_.is_resident() ? vh::take_workspace(work_, memory.scratch_growth_bytes)
                                        : cuda::DeviceBuffer(memory.temporary_bytes);
-    nn::Ctx c = nn::Ctx::over(work.data(), work.bytes(), stream_);
+    nn::Ctx c = nn::Ctx::over(work.data(), work.bytes(), stream_, {}, q8_ws);
     emit_encode_pass(c, rgb_src, height_px, width_px, static_cast<uint16_t*>(out.data()),
                      &streamer_);
     cuda::sync_setup(stream_);

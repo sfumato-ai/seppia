@@ -458,7 +458,7 @@ struct SpecPlanSummary {
     draft::Kind kind = draft::Kind::none;
     int max_verify_nodes = 1;
     int initial_mtp_depth = 0;
-    weights::DenseFormat drafter_format = weights::DenseFormat::bf16;
+    weights::QuantFormat drafter_format = weights::QuantFormat::bf16;
     std::string label;
 };
 

@@ -50,7 +50,6 @@ TIER_THRESHOLDS: tuple[tuple[str, float, tuple[str, ...]], ...] = (
         (
             "src/weights/",
             "src/lora/",
-            "src/edit/",
             "src/text/",
             "src/nn/",
             "src/models/common/",

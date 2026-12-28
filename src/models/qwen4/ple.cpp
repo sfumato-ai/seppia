@@ -2,9 +2,9 @@
 #include "models/qwen4/ple.h"
 
 #include "core/check.h"
-#include "core/gguf.h"
+#include "weights/io/gguf.h"
 #include "core/math.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 
 #include <algorithm>
 #include <array>
@@ -37,8 +37,8 @@ uint64_t next_prime_after(uint64_t v) noexcept {
     return p;
 }
 
-std::vector<uint64_t> read_u64_tensor(const checkpoint::Bundle& bundle, std::string_view name) {
-    const checkpoint::TensorInfo& t = bundle.require(name);
+std::vector<uint64_t> read_u64_tensor(const weights::checkpoint::Bundle& bundle, std::string_view name) {
+    const weights::checkpoint::TensorInfo& t = bundle.require(name);
     const std::vector<std::byte> raw = bundle.read_bytes(name);
     std::vector<uint64_t> out;
     if (t.storage == weights::Storage::i64) {
@@ -107,9 +107,9 @@ void validate_ple_params_against_rows(const PleParams& params, uint64_t rows) {
 
 }  // namespace
 
-PleTableSource PleTableSource::find(const checkpoint::Bundle& bundle, int layer_idx) {
+PleTableSource PleTableSource::find(const weights::checkpoint::Bundle& bundle, int layer_idx) {
     PleTableSource src;
-    auto append = [&](const checkpoint::TensorInfo* t) {
+    auto append = [&](const weights::checkpoint::TensorInfo* t) {
         SEPPIA_CHECK(src.shards.empty() || t->storage == src.shards.front()->storage,
                      "ple: mixed shard storage");
         SEPPIA_CHECK(t->bytes <= std::numeric_limits<std::size_t>::max() - src.bytes,
@@ -202,18 +202,18 @@ PleParams PleParams::from_config(const ModelConfig& cfg, uint64_t seed, int ple_
     return p;
 }
 
-PleParams PleParams::from_bundle(const ModelConfig& cfg, const checkpoint::Bundle& bundle) {
+PleParams PleParams::from_bundle(const ModelConfig& cfg, const weights::checkpoint::Bundle& bundle) {
     PleParams p = from_config(cfg);
     const std::optional<uint64_t> table_rows =
         PleTableSource::find(bundle, p.layer_idx).rows(p.head_dim);
-    auto read_gguf_ple = [&](const gguf::File* gf) -> bool {
+    auto read_gguf_ple = [&](const weights::gguf::File* gf) -> bool {
         if (gf == nullptr) return false;
-        const gguf::File& f = *gf;
+        const weights::gguf::File& f = *gf;
         const std::string arch(f.kv_string("general.architecture").value_or("qwen4exp"));
         const std::string pfx = arch + ".";
-        const auto mults = model::gguf_u64_array(f, pfx + "ple.layer_multipliers");
-        const auto offs = model::gguf_u64_array(f, pfx + "ple.head_offsets");
-        const auto vocs = model::gguf_u64_array(f, pfx + "ple.head_vocab_sizes");
+        const auto mults = weights::gguf_u64_array(f, pfx + "ple.layer_multipliers");
+        const auto offs = weights::gguf_u64_array(f, pfx + "ple.head_offsets");
+        const auto vocs = weights::gguf_u64_array(f, pfx + "ple.head_vocab_sizes");
         if (mults.empty() && offs.empty() && vocs.empty()) return false;
         if (mults.size() >= static_cast<std::size_t>(p.ngram_size)) {
             for (int i = 0; i < p.ngram_size; ++i) {
@@ -225,8 +225,8 @@ PleParams PleParams::from_bundle(const ModelConfig& cfg, const checkpoint::Bundl
         }
         return true;
     };
-    const gguf::File* const gf_ple = bundle.gguf_of("per_layer_token_embd.weight");
-    const gguf::File* const gf_main = bundle.gguf();
+    const weights::gguf::File* const gf_ple = bundle.gguf_of("per_layer_token_embd.weight");
+    const weights::gguf::File* const gf_main = bundle.gguf();
     if (read_gguf_ple(gf_ple)) return p;
     if (gf_main != gf_ple && read_gguf_ple(gf_main)) return p;
     if (gf_ple != nullptr || gf_main != nullptr) return p;
@@ -343,13 +343,13 @@ std::size_t storage_row_bytes(weights::Storage storage, int cols) {
 
 PleIoMode select_ple_host_io_mode(std::size_t table_bytes,
                                   std::optional<std::size_t> avail_ram_bytes) noexcept {
-    return select_host_table_io_mode(table_bytes, avail_ram_bytes);
+    return weights::select_host_table_io_mode(table_bytes, avail_ram_bytes);
 }
 
 std::size_t select_ple_cache_bytes(std::size_t table_bytes, std::optional<std::size_t> requested,
                                    std::optional<std::size_t> avail_ram_bytes) {
-    return select_host_table_cache_bytes(table_bytes, requested, "ple_cache_clamped", "qwen4",
-                                         avail_ram_bytes);
+    return weights::select_host_table_cache_bytes(table_bytes, requested, "ple_cache_clamped",
+                                                  "qwen4", avail_ram_bytes);
 }
 
 void PleStagingRing::reset() noexcept {
@@ -408,7 +408,7 @@ void PleHostTable::start_prefault(std::optional<std::size_t> avail_ram_bytes) {
     table_.start_prefault(env::flag("SEPPIA_PLE_PREFAULT"), avail_ram_bytes);
 }
 
-bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::Bundle& bundle,
+bool PleHostTable::load_from_bundle(const PleParams& params, const weights::checkpoint::Bundle& bundle,
                                     bool auto_prefault) {
     table_.reset();
     params_ = params;

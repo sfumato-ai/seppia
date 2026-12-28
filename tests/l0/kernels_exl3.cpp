@@ -158,7 +158,7 @@ void test_dense_suite(const gpu::Facts& facts, cudaStream_t stream, bool fast) {
         kdense::exl3_repack_strips(d_tr.get(), d_strip.get(), rows, cols, bits, stream);
 
         weights::Dense w_nat{d_tr.get(), d_suh.get(), d_svh.get(), nullptr, rows, cols, 128,
-                             weights::DenseFormat::exl3, static_cast<uint8_t>(bits),
+                             weights::QuantFormat::exl3, static_cast<uint8_t>(bits),
                              static_cast<uint8_t>(weights::Exl3Codebook::mcg), 0u};
         weights::Dense w_str = w_nat;
         w_str.data = d_strip.get();
@@ -365,8 +365,8 @@ void test_moe_v2_and_hc_suite(const gpu::Facts& facts, cudaStream_t stream) {
     ex.w2 = d_w2.get();
     ex.w2_scale = d_w2_suh.get();
     ex.w2_svh = d_w2_svh.get();
-    ex.w13_format = weights::ExpertFormat::exl3;
-    ex.w2_format = weights::ExpertFormat::exl3;
+    ex.w13_format = weights::QuantFormat::exl3;
+    ex.w2_format = weights::QuantFormat::exl3;
     ex.gate_up = weights::GateUpLayout::split;
     ex.exl3_w13_bits = 4;
     ex.exl3_w2_bits = 4;
@@ -597,8 +597,8 @@ void test_moe_v2_multibit_512e_nongated(const gpu::Facts& facts, cudaStream_t st
         ex.w2 = d_w2.get();
         ex.w2_scale = d_w2_suh.get();
         ex.w2_svh = d_w2_svh.get();
-        ex.w13_format = weights::ExpertFormat::exl3;
-        ex.w2_format = weights::ExpertFormat::exl3;
+        ex.w13_format = weights::QuantFormat::exl3;
+        ex.w2_format = weights::QuantFormat::exl3;
         ex.gate_up = weights::GateUpLayout::nongated;
         ex.exl3_w13_bits = static_cast<uint8_t>(b13);
         ex.exl3_w2_bits = static_cast<uint8_t>(b2);
@@ -610,7 +610,7 @@ void test_moe_v2_multibit_512e_nongated(const gpu::Facts& facts, cudaStream_t st
         shape.inter = inter;
         shape.experts = experts;
         shape.top_k = top_k;
-        shape.act = kmoe::MoeAct::squared_relu_tanh;
+        shape.act = Activation::squared_relu_tanh;
         shape.act_clamp = 16.0f;
 
         SEPPIA_TEST_CHECK(kmoe::exl3_supports_v2(ex, 1, shape));
@@ -712,7 +712,7 @@ void test_dense_wide_k_gt_16384(const gpu::Facts& facts, cudaStream_t stream) {
     kdense::exl3_repack_strips(d_tr.get(), d_strip.get(), k_rows, k_cols, k_bits, stream);
 
     weights::Dense w_str{d_strip.get(), d_suh.get(), d_svh.get(), nullptr, k_rows, k_cols, 128,
-                         weights::DenseFormat::exl3, static_cast<uint8_t>(k_bits),
+                         weights::QuantFormat::exl3, static_cast<uint8_t>(k_bits),
                          static_cast<uint8_t>(weights::Exl3Codebook::mcg),
                          weights::k_exl3_flag_strips};
     SEPPIA_TEST_CHECK(kdense::exl3_supports_gemv(w_str, 1));
@@ -813,8 +813,8 @@ void test_moe_v2_gt512_experts_wave_chunk_and_lru_cache(const gpu::Facts& facts,
         ex.w2 = d_w2.get();
         ex.w2_scale = d_w2_suh.get();
         ex.w2_svh = d_w2_svh.get();
-        ex.w13_format = weights::ExpertFormat::exl3;
-        ex.w2_format = weights::ExpertFormat::exl3;
+        ex.w13_format = weights::QuantFormat::exl3;
+        ex.w2_format = weights::QuantFormat::exl3;
         ex.gate_up = weights::GateUpLayout::nongated;
         ex.exl3_w13_bits = static_cast<uint8_t>(b13);
         ex.exl3_w2_bits = static_cast<uint8_t>(b2);
@@ -826,7 +826,7 @@ void test_moe_v2_gt512_experts_wave_chunk_and_lru_cache(const gpu::Facts& facts,
         shape.inter = inter;
         shape.experts = experts;
         shape.top_k = top_k;
-        shape.act = kmoe::MoeAct::squared_relu_tanh;
+        shape.act = Activation::squared_relu_tanh;
         shape.act_clamp = 16.0f;
 
         SEPPIA_TEST_CHECK(kmoe::exl3_supports_v2(ex, m, shape));
@@ -979,8 +979,8 @@ void test_moe_v2_gt512_experts_wave_chunk_and_lru_cache(const gpu::Facts& facts,
         ex_res.w2 = d_w2_res.get();
         ex_res.w2_scale = d_w2_suh_res.get();
         ex_res.w2_svh = d_w2_svh_res.get();
-        ex_res.w13_format = weights::ExpertFormat::exl3;
-        ex_res.w2_format = weights::ExpertFormat::exl3;
+        ex_res.w13_format = weights::QuantFormat::exl3;
+        ex_res.w2_format = weights::QuantFormat::exl3;
         ex_res.gate_up = weights::GateUpLayout::nongated;
         ex_res.exl3_w13_bits = static_cast<uint8_t>(bits);
         ex_res.exl3_w2_bits = static_cast<uint8_t>(bits);
@@ -999,7 +999,7 @@ void test_moe_v2_gt512_experts_wave_chunk_and_lru_cache(const gpu::Facts& facts,
         shape.inter = inter;
         shape.experts = experts;
         shape.top_k = top_k;
-        shape.act = kmoe::MoeAct::squared_relu_tanh;
+        shape.act = Activation::squared_relu_tanh;
         shape.act_clamp = 16.0f;
 
         nn::MoE moe_res{.experts = ex_res, .facts = &facts, .paths = &paths, .shape = shape};
@@ -1166,8 +1166,8 @@ void test_moe_v2_per_expert_w13_suh(const gpu::Facts& facts, cudaStream_t stream
         ex.w2 = d_w2.get();
         ex.w2_scale = d_w2_suh.get();
         ex.w2_svh = d_w2_svh.get();
-        ex.w13_format = weights::ExpertFormat::exl3;
-        ex.w2_format = weights::ExpertFormat::exl3;
+        ex.w13_format = weights::QuantFormat::exl3;
+        ex.w2_format = weights::QuantFormat::exl3;
         ex.gate_up = nongated ? weights::GateUpLayout::nongated : weights::GateUpLayout::split;
         ex.exl3_w13_bits = static_cast<uint8_t>(bits);
         ex.exl3_w2_bits = static_cast<uint8_t>(bits);
@@ -1179,7 +1179,7 @@ void test_moe_v2_per_expert_w13_suh(const gpu::Facts& facts, cudaStream_t stream
         shape.inter = inter;
         shape.experts = experts;
         shape.top_k = top_k;
-        shape.act = nongated ? kmoe::MoeAct::squared_relu_tanh : kmoe::MoeAct::swiglu;
+        shape.act = nongated ? Activation::squared_relu_tanh : Activation::swiglu;
         shape.act_clamp = nongated ? 16.0f : 0.0f;
 
         SEPPIA_TEST_CHECK(kmoe::exl3_supports_v2(ex, 1, shape));

@@ -1,7 +1,7 @@
 #include "cli/sampling_defaults.h"
 
-#include "core/checkpoint.h"
-#include "core/gguf.h"
+#include "weights/io/checkpoint.h"
+#include "weights/io/gguf.h"
 #include "core/log.h"
 
 #include "core/json.h"
@@ -27,7 +27,7 @@ int clamp_int(int64_t v) noexcept {
                                                 std::numeric_limits<int>::max()));
 }
 
-bool read_gguf_kv(const gguf::File& file, Sampling& s) {
+bool read_gguf_kv(const weights::gguf::File& file, Sampling& s) {
     bool found = false;
     const auto read_f = [&](std::string_view key, double lo, double hi, float& dst, bool open_lo = false) {
         const std::optional<double> v = file.kv_f64(key);
@@ -82,12 +82,12 @@ Defaults load(const std::filesystem::path& model_path) {
     Defaults d;
     std::filesystem::path resolved;
     try {
-        resolved = checkpoint::resolve_model_path(model_path);
+        resolved = weights::checkpoint::resolve_model_path(model_path);
     } catch (...) {
         return d;
     }
     try {
-        if (auto pg = checkpoint::open_gguf_meta(resolved)) {
+        if (auto pg = weights::checkpoint::open_gguf_meta(resolved)) {
             if (read_gguf_kv(**pg, d.values)) d.origin = Origin::gguf;
             return d;
         }
@@ -96,7 +96,7 @@ Defaults load(const std::filesystem::path& model_path) {
         return d;
     }
     try {
-        if (const auto gen_cfg = checkpoint::read_optional_meta_text(resolved, "generation_config.json")) {
+        if (const auto gen_cfg = weights::checkpoint::read_optional_meta_text(resolved, "generation_config.json")) {
             if (read_generation_config(*gen_cfg, d.values)) d.origin = Origin::generation_config;
         }
     } catch (...) {

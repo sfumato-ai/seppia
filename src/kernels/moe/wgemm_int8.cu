@@ -552,7 +552,7 @@ wgemm_int8_kernel(const Wgemm8BitArgs<int8_t> g) {
 template <int kH, int kI, WgemmMode k_mode, bool k_softcap, bool k_split = false,
           bool k_nongated = false>
 void run_wgemm_int8(const void* codes, const void* scales, const float* factors,
-                    ExpertFormat fmt, GateUpLayout layout, const int8_t* a_i8,
+                    QuantFormat fmt, GateUpLayout layout, const int8_t* a_i8,
                     const float* a_scales, int tokens, const RouteWork& work, uint16_t* out_bf16,
                     const LaunchConfig& policy, cudaStream_t stream, const char* tag) {
     constexpr int k_k = k_mode == WgemmMode::up ? kH : kI;
@@ -561,7 +561,7 @@ void run_wgemm_int8(const void* codes, const void* scales, const float* factors,
     if (tokens == 0) return;
     SEPPIA_CHECK(wgemm_int8_supported(fmt, layout, k_mode == WgemmMode::up, policy, work.shape),
                  tag);
-    if (fmt == ExpertFormat::nvfp4) SEPPIA_CHECK(factors != nullptr, tag);
+    if (fmt == QuantFormat::nvfp4) SEPPIA_CHECK(factors != nullptr, tag);
     int tr = 0;
     const int grid = validate_wgemm_8bit_grid<k_mode, k_nongated>(
         codes, scales, a_i8, a_scales, out_bf16, tokens, work, tr, tag);
@@ -575,8 +575,8 @@ void run_wgemm_int8(const void* codes, const void* scales, const float* factors,
                                   work.shape.hidden,
                                   work.shape.inter,
                                   k_val,
-                                  fmt == ExpertFormat::mxfp8_block32 ? 5 : 0};
-    dispatch_bool(fmt == ExpertFormat::nvfp4, [&](auto nvfp4_c) {
+                                  fmt == QuantFormat::mxfp8_block32 ? 5 : 0};
+    dispatch_bool(fmt == QuantFormat::nvfp4, [&](auto nvfp4_c) {
         dispatch_bool(tr == 32, [&](auto tr32_c) {
             constexpr int k_f = std::decay_t<decltype(nvfp4_c)>::value ? k_fmt_nvfp4 : k_fmt_mxfp8;
             constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
@@ -640,21 +640,21 @@ void launch_quantize_8bit(bool is_fp8, const uint16_t* x_bf16, int rows, int col
 
 }  // namespace detail
 
-bool wgemm_int8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
+bool wgemm_int8_supported(QuantFormat format, GateUpLayout layout, bool is_up,
                           const LaunchConfig& policy, const Shape& shape) noexcept {
     if (policy.cc < 80) return false;
     if (is_up && !is_supported_moe_act_layout(layout, shape.act)) return false;
-    if (format != ExpertFormat::nvfp4 && format != ExpertFormat::mxfp8 &&
-        format != ExpertFormat::mxfp8_block32) {
+    if (format != QuantFormat::nvfp4 && format != QuantFormat::mxfp8 &&
+        format != QuantFormat::mxfp8_block32) {
         return false;
     }
-    if (format == ExpertFormat::mxfp8_block32 && is_up && layout == GateUpLayout::interleaved) {
+    if (format == QuantFormat::mxfp8_block32 && is_up && layout == GateUpLayout::interleaved) {
         return false;
     }
     const int k = is_up ? shape.hidden : shape.inter;
     const int n = is_up ? w13_rows(layout, shape.inter) : shape.hidden;
     if (k <= 0 || n <= 0 || (k % 128) != 0 || (n % k_tn) != 0) return false;
-    const int fmt = format == ExpertFormat::nvfp4 ? k_fmt_nvfp4 : k_fmt_mxfp8;
+    const int fmt = format == QuantFormat::nvfp4 ? k_fmt_nvfp4 : k_fmt_mxfp8;
     const int need_smem = std::max(int8_smem_bytes(fmt, k, 32), int8_smem_bytes(fmt, k, 128));
     return need_smem <= 49152 && fast_smem_fits(policy, need_smem);
 }

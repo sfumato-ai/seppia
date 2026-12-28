@@ -1,7 +1,7 @@
 #include "cli/args.h"
 #include "cli/plan_core.h"
 #include "core/os.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "engine/options.h"
 #include "engine/plan.h"
 #include "pool_case.h"
@@ -771,9 +771,9 @@ void test_probe_footprint_and_cli_plan() {
         R"({"model_type":"inkling2","hidden_size":1536,"num_hidden_layers":12,"num_attention_heads":8,
             "num_key_value_heads":2,"head_dim":256,"intermediate_size":6144,"vocab_size":262144})");
     const std::vector<std::byte> dummy_embed(16 * 16 * 2, std::byte{0});
-    const safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16, {16, 16},
+    const weights::safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16, {16, 16},
                                       dummy_embed};
-    safetensors::write_file(ink_dir / "model.safetensors", std::span(&wt, 1));
+    weights::safetensors::write_file(ink_dir / "model.safetensors", std::span(&wt, 1));
     const models::DetectedModel det_ink = models::detect_model(ink_dir);
     models::FootprintProbeInput in_ink{};
     in_ink.model_path = ink_dir;
@@ -982,9 +982,9 @@ void test_vram_budget_floor_and_hardware_tier_sweep() {
 void test_zero_silent_kv_downgrade_contract() {
     test::TempDir tmp("seppia_kv_contract");
     const std::vector<std::byte> dummy_embed(16 * 16 * 2, std::byte{0});
-    const safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16, {16, 16},
+    const weights::safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16, {16, 16},
                                       dummy_embed};
-    safetensors::write_file(tmp.child("model.safetensors"), std::span(&wt, 1));
+    weights::safetensors::write_file(tmp.child("model.safetensors"), std::span(&wt, 1));
 
     const std::array<gpu::DeviceSnapshot, 1> devs{make_dev(0, 96, 94)};
     const gpu::HostSnapshot host = make_host(128, 96);
@@ -1066,7 +1066,7 @@ void test_zero_silent_kv_downgrade_contract() {
     for (gpu::Preset preset : {gpu::Preset::auto_pick, gpu::Preset::rtx_3090, gpu::Preset::none}) {
         const gpu::Profile p = gpu::pick(sm86, preset, {}, ModelConfig::qwen4_35b_a3b());
         SEPPIA_TEST_CHECK(p.precision.kv != kv::Format::fp8);
-        SEPPIA_TEST_CHECK(p.precision.dense != weights::DenseFormat::fp8);
+        SEPPIA_TEST_CHECK(p.precision.dense != weights::QuantFormat::fp8);
     }
 }
 
@@ -1429,9 +1429,9 @@ void test_external_drafter_path_probing() {
             "vocab_size":248320,"dflash_config":{"block_size":8,"mask_token_id":1,
             "selector_rank":16,"selector_top_k":16,"target_layer_ids":[0]}})");
     const std::vector<std::byte> draft_blob(1024 * 1024 * 2, std::byte{0});
-    const safetensors::WriteTensor dt{"layers.0.mlp.weight", weights::Storage::bf16, {1024, 1024},
+    const weights::safetensors::WriteTensor dt{"layers.0.mlp.weight", weights::Storage::bf16, {1024, 1024},
                                       draft_blob};
-    safetensors::write_file(dflash_dir / "model.safetensors", std::span(&dt, 1));
+    weights::safetensors::write_file(dflash_dir / "model.safetensors", std::span(&dt, 1));
 
     const models::DetectedModel det = models::detect_model(q4_gguf);
     models::FootprintProbeInput in{};
@@ -1825,7 +1825,7 @@ void test_embedded_mtp_vmm_overhead_and_qwen4_probe_taxes() {
     models::FootprintProbeInput in{};
     in.model_path = gguf_path;
     in.profile = gpu::pick(make_dev(0, 24, 22).facts, gpu::Preset::auto_pick, {}, det.config);
-    in.profile.precision.dense = weights::DenseFormat::fp8;
+    in.profile.precision.dense = weights::QuantFormat::fp8;
     in.profile.drafter = draft::Kind::none;
     in.has_drafter = false;
     const gpu::ModelFootprint fp_no_draft = models::probe_footprint(det, in);
@@ -1862,7 +1862,7 @@ void test_embedded_mtp_vmm_overhead_and_qwen4_probe_taxes() {
     const std::vector<std::byte> e71(std::size_t{1024} * 64u, std::byte{0});
     const std::vector<std::byte> mtp_w(std::size_t{96} * 64u * 2u, std::byte{0});
     const std::vector<std::byte> mtp_e(std::size_t{512} * 64u, std::byte{0});
-    const std::array<safetensors::WriteTensor, 7> st_tensors{{
+    const std::array<weights::safetensors::WriteTensor, 7> st_tensors{{
         {"tok_embeddings.weight", weights::Storage::bf16, {64, 32}, tok_emb},
         {"layers.0.attention.wq.weight", weights::Storage::bf16, {64, 64}, d0},
         {"layers.68.attention.wq.weight", weights::Storage::bf16, {128, 64}, d68},
@@ -1871,7 +1871,7 @@ void test_embedded_mtp_vmm_overhead_and_qwen4_probe_taxes() {
         {"mtp_layers.0.attention.wq.weight", weights::Storage::bf16, {96, 64}, mtp_w},
         {"mtp_layers.0.experts.0.w1.weight", weights::Storage::u8, {512, 64}, mtp_e},
     }};
-    safetensors::write_file(st_dir / "model.safetensors", st_tensors);
+    weights::safetensors::write_file(st_dir / "model.safetensors", st_tensors);
 
     ModelConfig sparse_cfg{};
     sparse_cfg.num_layers = 40;
@@ -1881,7 +1881,7 @@ void test_embedded_mtp_vmm_overhead_and_qwen4_probe_taxes() {
     sparse_cfg.top_k = 10;
 
     gpu::Profile st_prof{};
-    st_prof.precision.dense = weights::DenseFormat::bf16;
+    st_prof.precision.dense = weights::QuantFormat::bf16;
     st_prof.drafter = draft::Kind::none;
     models::FootprintProbeInput st_in{};
     st_in.model_path = st_dir;
@@ -2215,9 +2215,9 @@ void test_probe_vs_finalize_reserve_vs_pool_ssot() {
     {
         test::TempDir tmp("seppia_probe_vmm");
         const std::vector<std::byte> dummy_embed(16 * 16 * 2, std::byte{0});
-        const safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
+        const weights::safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
                                           {16, 16}, dummy_embed};
-        safetensors::write_file(tmp.child("model.safetensors"), std::span(&wt, 1));
+        weights::safetensors::write_file(tmp.child("model.safetensors"), std::span(&wt, 1));
         {
             std::ofstream cfg_out(tmp.child("config.json"));
             cfg_out << "{}";
@@ -2486,9 +2486,9 @@ void test_probe_vs_finalize_reserve_vs_pool_ssot() {
         }
         const dflash2::Config dcfg = dflash2::load_config(df_dir);
         const std::size_t real_drafter_bytes = dflash2::estimate_dflash2_vram_bytes(
-            dcfg, weights::DenseFormat::int8, 0, false, 0);
+            dcfg, weights::QuantFormat::int8, 0, false, 0);
         const std::size_t real_int8_host_cb_bytes = dflash2::estimate_dflash2_vram_bytes(
-            dcfg, weights::DenseFormat::int8, 262144, true, 0);
+            dcfg, weights::QuantFormat::int8, 262144, true, 0);
         SEPPIA_TEST_CHECK(real_drafter_bytes > real_int8_host_cb_bytes);
 
         struct CardCase {
@@ -2515,7 +2515,7 @@ void test_probe_vs_finalize_reserve_vs_pool_ssot() {
             Options opts{};
             opts.drafter.weights_path = df_dir;
             opts.overrides.ctx = parse_ctx_limit("auto:262144");
-            opts.overrides.draft = weights::DenseFormat::int8;
+            opts.overrides.draft = weights::QuantFormat::int8;
             opts.drafter.host_codebooks = true;
             const models::DetectedModel detected{.family = models::ArchFamily::qwen4,
                                                   .config = q4_cfg};
@@ -2540,7 +2540,7 @@ void test_probe_vs_finalize_reserve_vs_pool_ssot() {
             const auto& placement = planned.plan.drafter_placement.value();
             SEPPIA_TEST_EQ(placement.device_bytes, real_int8_host_cb_bytes);
             SEPPIA_TEST_CHECK(placement.host_codebooks && placement.pinned_host_bytes > 0);
-            SEPPIA_TEST_EQ(spec.drafter_format, weights::DenseFormat::int8);
+            SEPPIA_TEST_EQ(spec.drafter_format, weights::QuantFormat::int8);
             SEPPIA_TEST_EQ(spec.max_verify_nodes, 16);
             hw.devices.front().cuda_free_bytes = 1;
             const auto runtime = build_runtime_config(planned, true);
@@ -2607,9 +2607,9 @@ void test_concurrent_planner_and_probe_tsan() {
 
     test::TempDir tmp("seppia_tsan_probe");
     const std::vector<std::byte> dummy_embed(16 * 16 * 2, std::byte{0});
-    const safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
+    const weights::safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
                                       {16, 16}, dummy_embed};
-    safetensors::write_file(tmp.child("model.safetensors"), std::span(&wt, 1));
+    weights::safetensors::write_file(tmp.child("model.safetensors"), std::span(&wt, 1));
     {
         std::ofstream cfg_out(tmp.child("config.json"));
         cfg_out << "{}";
@@ -2996,7 +2996,7 @@ void test_v083_auto_vision_dynamic_explicit_batch_and_hybrid_floor() {
 
     {
         auto make_ti = [](weights::Storage s, int64_t cols, int64_t rows, std::size_t raw_b) {
-            checkpoint::TensorInfo ti{};
+            weights::checkpoint::TensorInfo ti{};
             ti.storage = s;
             ti.shape = {cols, rows};
             ti.bytes = raw_b;
@@ -3004,13 +3004,13 @@ void test_v083_auto_vision_dynamic_explicit_batch_and_hybrid_floor() {
         };
         const auto q4k = make_ti(weights::Storage::q4_k, 4096, 4096, 4096u * (4096u / 256u) * 144u);
         SEPPIA_TEST_EQ(models::s8tc_repacked_bytes(q4k), (4096u / 16u) * (4096u / 32u) * 320u);
-        SEPPIA_TEST_EQ(models::storage_tensor_bytes(q4k, weights::DenseFormat::fp8),
+        SEPPIA_TEST_EQ(models::storage_tensor_bytes(q4k, weights::QuantFormat::fp8),
                        models::s8tc_repacked_bytes(q4k));
 
         const auto iq4xs =
             make_ti(weights::Storage::iq4_xs, 4096, 4096, 4096u * (4096u / 256u) * 136u);
         SEPPIA_TEST_EQ(models::s8tc_repacked_bytes(iq4xs), (4096u / 16u) * (4096u / 32u) * 320u);
-        SEPPIA_TEST_CHECK(models::storage_tensor_bytes(iq4xs, weights::DenseFormat::fp8) >
+        SEPPIA_TEST_CHECK(models::storage_tensor_bytes(iq4xs, weights::QuantFormat::fp8) >
                           iq4xs.bytes);
 
         const auto q8 = make_ti(weights::Storage::q8_0, 4096, 4096, 4096u * (4096u / 32u) * 34u);
@@ -3277,9 +3277,9 @@ void test_wave_r2_pin_budget_conservation_uma_and_seal2_probe() {
     {
         test::TempDir tmp("seppia_r2_seal2_probe");
         const std::vector<std::byte> dummy_embed(16 * 16 * 2, std::byte{0});
-        const safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
+        const weights::safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
                                           {16, 16}, dummy_embed};
-        safetensors::write_file(tmp.child("model.safetensors"), std::span(&wt, 1));
+        weights::safetensors::write_file(tmp.child("model.safetensors"), std::span(&wt, 1));
 
         ModelConfig ink_cfg{};
         ink_cfg.hidden = 1536;
@@ -4307,7 +4307,7 @@ void test_issue589_vision_dynamic_preserves_checkpoint_slot() {
         fp.kv_by_format[static_cast<std::size_t>(kv::Format::seal2)] =
             gpu::KvFormatFootprint::layered(16, 13, 1280, 1280, 0);
         draft::Placement dflash{};
-        dflash.format = weights::DenseFormat::q4_k;
+        dflash.format = weights::QuantFormat::q4_k;
         dflash.device_bytes = 1800 * k_mib;
         dflash.load_peak_bytes = 1864 * k_mib;
         dflash.neural_slot_bytes = 10 * k_mib;
@@ -5452,7 +5452,7 @@ void test_issue648a_dflash2_compact_tier_after_protected_work_and_residency() {
         fp.drafter.max_neural_slots = 4;
         fp.drafter.choices = {
             draft::Placement{
-                .format = weights::DenseFormat::int8,
+                .format = weights::QuantFormat::int8,
                 .compact_tier = 1,
                 .device_bytes = 1200 * k_mib,
                 .load_peak_bytes = 1200 * k_mib,
@@ -5460,7 +5460,7 @@ void test_issue648a_dflash2_compact_tier_after_protected_work_and_residency() {
                 .max_neural_slots = 4,
             },
             draft::Placement{
-                .format = weights::DenseFormat::int8,
+                .format = weights::QuantFormat::int8,
                 .compact_tier = 0,
                 .device_bytes = 400 * k_mib,
                 .load_peak_bytes = 400 * k_mib,
@@ -5553,7 +5553,7 @@ void test_issue648a_dflash2_compact_tier_after_protected_work_and_residency() {
         fp.drafter.max_neural_slots = 4;
         fp.drafter.choices = {
             draft::Placement{
-                .format = weights::DenseFormat::int8,
+                .format = weights::QuantFormat::int8,
                 .compact_tier = 1,
                 .device_bytes = 2400 * k_mib,
                 .load_peak_bytes = 2400 * k_mib,
@@ -5561,7 +5561,7 @@ void test_issue648a_dflash2_compact_tier_after_protected_work_and_residency() {
                 .max_neural_slots = 4,
             },
             draft::Placement{
-                .format = weights::DenseFormat::int8,
+                .format = weights::QuantFormat::int8,
                 .compact_tier = 0,
                 .device_bytes = 400 * k_mib,
                 .load_peak_bytes = 400 * k_mib,
@@ -5626,12 +5626,12 @@ void test_issue648a_dflash2_compact_tier_after_protected_work_and_residency() {
         fp.supports_ple_ram = true;
         fp.drafter.max_neural_slots = 4;
         fp.drafter.choices = {
-            draft::Placement{.format = weights::DenseFormat::int8,
+            draft::Placement{.format = weights::QuantFormat::int8,
                              .compact_tier = 1,
                              .device_bytes = 500 * k_mib,
                              .load_peak_bytes = 500 * k_mib,
                              .max_neural_slots = 4},
-            draft::Placement{.format = weights::DenseFormat::int8,
+            draft::Placement{.format = weights::QuantFormat::int8,
                              .compact_tier = 0,
                              .device_bytes = 200 * k_mib,
                              .load_peak_bytes = 200 * k_mib,

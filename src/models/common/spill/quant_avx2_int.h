@@ -723,7 +723,7 @@ struct Int8Avx2Kernel {
 
 template <IntDotIsa Isa>
 inline bool dispatch_int_matvec(const QuantMatvecArgs& args) noexcept {
-    using F = weights::ExpertFormat;
+    using F = weights::QuantFormat;
     switch (args.format) {
         case F::q4_0:    run_matvec_rows<4>(args, BlockQ8_0Driver{18, 32, dot_q4_0<Isa>}); return true;
         case F::q4_1:    run_matvec_rows<4>(args, BlockQ8_0Driver{20, 32, dot_q4_1<Isa>}); return true;
@@ -754,6 +754,17 @@ inline bool dispatch_int_matvec(const QuantMatvecArgs& args) noexcept {
         case F::nvfp4:
         case F::mxfp4:
         case F::exl3:
+        case F::f32:
+        case F::f16:
+        case F::fp8_e5m2:
+        case F::mxfp6_e3m2:
+        case F::mxfp6_e2m3:
+        case F::int4:
+        case F::aqlm:
+        case F::tq1_0:
+        case F::tq2_0:
+        case F::q8_1:
+        case F::q8_k:
             return false;
     }
     return false;

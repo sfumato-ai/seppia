@@ -944,12 +944,12 @@ void test_f4d_admin_lora_jail_sigterm_fast_cancel_zdr_and_bias_verify() {
             f.write(reinterpret_cast<const char*>(vals), sizeof(vals));
         }
         const lora::Linear lin{"blk.0.p0", 4, 4, 4, true, 0};
-        const lora::File lf{bias_st, 1.0f, lora::Apply::fold};
+        const lora::File lf{bias_st, 1.0f};
         const lora::Stack stack = lora::open(std::span(&lf, 1), std::span(&lin, 1));
         std::unordered_set<std::string> empty_applied;
         bool threw = false;
         try {
-            lora::verify_all_applied(stack, lora::Apply::fold, empty_applied, "bias-check");
+            lora::verify_all_applied(stack, empty_applied, "bias-check");
         } catch (const std::exception&) {
             threw = true;
         }

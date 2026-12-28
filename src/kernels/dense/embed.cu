@@ -95,7 +95,7 @@ __global__ void __launch_bounds__(Bw) embed_bf16_kernel(const int64_t* __restric
     }
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 __global__ void __launch_bounds__(256) embed_quant_kernel(const int64_t* __restrict__ tokens,
                                                           weights::Dense table,
                                                           const float* __restrict__ norm_w,
@@ -185,7 +185,7 @@ void embed(const int64_t* tokens, int m, const void* table_bf16, int vocab_rows,
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on);
+    const bool use_pdl = (paths.pdl);
     auto go = [&](auto bw_c) {
         constexpr int k_bw = decltype(bw_c)::value;
         launch_dense(embed_bf16_kernel<k_bw>, dim3(static_cast<unsigned>(m)), k_bw, 0, 1, false,
@@ -202,17 +202,17 @@ void embed(const int64_t* tokens, int m, const weights::Dense& table, const floa
     SEPPIA_CHECK(m >= 1 && tokens && table.data && table.rows > 0 && table.cols > 0 && norm_w &&
                      out,
                  "dense::embed(Dense): invalid argument");
-    if (table.format == weights::DenseFormat::bf16) {
+    if (table.format == weights::QuantFormat::bf16) {
         embed(tokens, m, table.data, table.rows, norm_w, out, paths, stream, table.cols);
         return;
     }
     SEPPIA_CHECK(table.cols == k_h, "dense::embed(Dense): quantized table requires cols == 2304");
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on);
+    const bool use_pdl = (paths.pdl);
     const dim3 grid(static_cast<unsigned>(m));
     dispatch_dense_format(table.format, "dense::embed(Dense): unsupported format", [&](auto fmt_tag) {
-        constexpr weights::DenseFormat k_fmt = decltype(fmt_tag)::value;
-        if constexpr (k_fmt != weights::DenseFormat::bf16) {
-            if constexpr (k_fmt == weights::DenseFormat::int4) {
+        constexpr weights::QuantFormat k_fmt = decltype(fmt_tag)::value;
+        if constexpr (k_fmt != weights::QuantFormat::bf16) {
+            if constexpr (k_fmt == weights::QuantFormat::int4) {
                 SEPPIA_CHECK(table.group_elems == 128 && table.scales != nullptr,
                              "dense::embed int4: requires group_elems == 128");
             }

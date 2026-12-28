@@ -47,7 +47,7 @@ s8tc_q6k_argmax_stage1_kernel(const uint8_t* __restrict__ w_tiles, int cols, int
     const int nblocks = cols >> 5;
     const int n_tiles = (valid_vocab + 15) >> 4;
     const int tile_stride = static_cast<int>(gridDim.x) * k_warps;
-    constexpr std::size_t k_tb = s8tc_tile_bytes_ct<weights::DenseFormat::q6_k>();
+    constexpr std::size_t k_tb = s8tc_tile_bytes_ct<weights::QuantFormat::q6_k>();
     const uint64_t wpol = l2::policy<Evict>();
 
     const int32_t* qs_m = q8_qs + static_cast<std::size_t>(m_base) * nblocks * 8u;
@@ -66,15 +66,15 @@ s8tc_q6k_argmax_stage1_kernel(const uint8_t* __restrict__ w_tiles, int cols, int
             acc[bt][3] = 0.0f;
         }
 
-        RawTile<weights::DenseFormat::q6_k> cur =
+        RawTile<weights::QuantFormat::q6_k> cur =
             fetch_q6k_stream_tile<Evict>(tile_row, lane, gid, wpol);
         for (int blk = 0; blk < nblocks; ++blk) {
-            RawTile<weights::DenseFormat::q6_k> nxt{};
+            RawTile<weights::QuantFormat::q6_k> nxt{};
             if (blk + 1 < nblocks) {
                 nxt = fetch_q6k_stream_tile<Evict>(
                     tile_row + static_cast<std::size_t>(blk + 1) * k_tb, lane, gid, wpol);
             }
-            mma_raw_tile_step<weights::DenseFormat::q6_k, BT>(cur, qs_m, ds_m, nblocks, blk, m_rem,
+            mma_raw_tile_step<weights::QuantFormat::q6_k, BT>(cur, qs_m, ds_m, nblocks, blk, m_rem,
                                                               gid, gth, acc);
             cur = nxt;
         }
@@ -210,7 +210,7 @@ s8tc_q6k_topk_b8_8w_kernel(const uint8_t* __restrict__ w_tiles, int cols, int va
     const int blk1 = ((warp + 1) * nblocks) >> 3;
     const int n_tiles = (valid_vocab + 15) >> 4;
     const int tile_stride = static_cast<int>(gridDim.x);
-    constexpr std::size_t k_tb = s8tc_tile_bytes_ct<weights::DenseFormat::q6_k>();
+    constexpr std::size_t k_tb = s8tc_tile_bytes_ct<weights::QuantFormat::q6_k>();
     const uint64_t wpol = l2::policy<Evict>();
     const int mi = tid >> 4;
     const int ri = tid & 15;
@@ -224,10 +224,10 @@ s8tc_q6k_topk_b8_8w_kernel(const uint8_t* __restrict__ w_tiles, int cols, int va
         float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
         if (blk0 < blk1) {
-            RawTile<weights::DenseFormat::q6_k> cur = fetch_q6k_stream_tile<Evict>(
+            RawTile<weights::QuantFormat::q6_k> cur = fetch_q6k_stream_tile<Evict>(
                 tile_row + static_cast<std::size_t>(blk0) * k_tb, lane, gid, wpol);
             for (int blk = blk0; blk < blk1; ++blk) {
-                RawTile<weights::DenseFormat::q6_k> nxt{};
+                RawTile<weights::QuantFormat::q6_k> nxt{};
                 if (blk + 1 < blk1) {
                     nxt = fetch_q6k_stream_tile<Evict>(
                         tile_row + static_cast<std::size_t>(blk + 1) * k_tb, lane, gid, wpol);
@@ -368,7 +368,7 @@ s8tc_q6k_topk_stage1_kernel(const uint8_t* __restrict__ w_tiles, int cols, int v
     const int blk1 = ((warp + 1) * nblocks) >> 2;
     const int n_tiles = (valid_vocab + 15) >> 4;
     const int tile_stride = static_cast<int>(gridDim.x);
-    constexpr std::size_t k_tb = s8tc_tile_bytes_ct<weights::DenseFormat::q6_k>();
+    constexpr std::size_t k_tb = s8tc_tile_bytes_ct<weights::QuantFormat::q6_k>();
     const uint64_t wpol = l2::policy<Evict>();
 
     const int32_t* qs_m = q8_qs + static_cast<std::size_t>(m_base) * nblocks * 8u;
@@ -394,15 +394,15 @@ s8tc_q6k_topk_stage1_kernel(const uint8_t* __restrict__ w_tiles, int cols, int v
         }
 
         if (blk0 < blk1) {
-            RawTile<weights::DenseFormat::q6_k> cur = fetch_q6k_stream_tile<Evict>(
+            RawTile<weights::QuantFormat::q6_k> cur = fetch_q6k_stream_tile<Evict>(
                 tile_row + static_cast<std::size_t>(blk0) * k_tb, lane, gid, wpol);
             for (int blk = blk0; blk < blk1; ++blk) {
-                RawTile<weights::DenseFormat::q6_k> nxt{};
+                RawTile<weights::QuantFormat::q6_k> nxt{};
                 if (blk + 1 < blk1) {
                     nxt = fetch_q6k_stream_tile<Evict>(
                         tile_row + static_cast<std::size_t>(blk + 1) * k_tb, lane, gid, wpol);
                 }
-                mma_raw_tile_step<weights::DenseFormat::q6_k, BT>(cur, qs_m, ds_m, nblocks, blk,
+                mma_raw_tile_step<weights::QuantFormat::q6_k, BT>(cur, qs_m, ds_m, nblocks, blk,
                                                                   m_rem, gid, gth, acc);
                 cur = nxt;
             }

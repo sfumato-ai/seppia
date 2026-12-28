@@ -1,5 +1,5 @@
 #include "cli/sampling_defaults.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "gguf_writer.h"
 #include "pack_v3_writer.h"
 #include "test_support.h"
@@ -32,7 +32,7 @@ void write_gguf(const std::filesystem::path& path, const std::vector<GgufKv>& kv
         if (kv.f32) {
             w.kv_f32(kv.key, *kv.f32);
         } else {
-            w.kv_header(kv.key, gguf::ValueType::int32);
+            w.kv_header(kv.key, weights::gguf::ValueType::int32);
             w.pod<int32_t>(*kv.i32);
         }
     }
@@ -215,8 +215,8 @@ void test_multipart_pack_and_standalone_safetensors_defaults() {
     const auto st_dir = tmp.child("st_dir");
     std::filesystem::create_directories(st_dir);
     const std::vector<float> v = {1.0f};
-    const safetensors::WriteTensor wt{"w", weights::Storage::f32, {1}, std::as_bytes(std::span<const float>(v))};
-    safetensors::write_file(st_dir / "custom.safetensors", std::span<const safetensors::WriteTensor>(&wt, 1));
+    const weights::safetensors::WriteTensor wt{"w", weights::Storage::f32, {1}, std::as_bytes(std::span<const float>(v))};
+    weights::safetensors::write_file(st_dir / "custom.safetensors", std::span<const weights::safetensors::WriteTensor>(&wt, 1));
     test::write_text_file(st_dir / "generation_config.json", R"({"temperature": 0.42, "top_k": 15})");
     const auto d_st = cli::sampling::load(st_dir / "custom.safetensors");
     SEPPIA_TEST_EQ(d_st.origin, Origin::generation_config);

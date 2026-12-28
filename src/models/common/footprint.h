@@ -3,7 +3,6 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/checked.h"
-#include "core/checkpoint.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -12,18 +11,20 @@
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
 #include "lora/lora.h"
+#include "mem/layout.h"
 #include "models/common/adapter_stage.h"
 #include "models/common/dflash2_config.h"
-#include "models/common/exl3_host.h"
 #include "models/common/registry.h"
 #include "models/common/spill/host.h"
 #include "models/common/vision/probe.h"
-#include "models/common/weight_layout.h"
 #include "seppia/kv.h"
-#include "mem/layout.h"
 #include "seppia/model_config.h"
 #include "seppia/vram.h"
 #include "seppia/weights_policy.h"
+#include "weights/detect_hf_prefix.h"
+#include "weights/exl3.h"
+#include "weights/io/checkpoint.h"
+#include "weights/weight_layout.h"
 
 #include <algorithm>
 #include <charconv>
@@ -41,7 +42,7 @@
 
 namespace seppia::models {
 
-std::string detect_hf_prefix(const checkpoint::Bundle& bundle);
+using weights::detect_hf_prefix;
 
 constexpr std::size_t sampler_per_slot_state_bytes(int vocab_size) noexcept {
     if (vocab_size <= 0) return 0;
@@ -227,8 +228,8 @@ static_assert(!std::is_polymorphic_v<FamilyFootprintSpec>);
 void finalize_family_footprint(gpu::ModelFootprint& fp, const FamilyFootprintSpec& spec,
                                const FootprintProbeInput& in) noexcept;
 
-using NativeDrafter = draft::Kind (*)(const checkpoint::Bundle&, const ModelConfig&);
-using SidecarDrafter = draft::Kind (*)(const checkpoint::Bundle&);
+using NativeDrafter = draft::Kind (*)(const weights::checkpoint::Bundle&, const ModelConfig&);
+using SidecarDrafter = draft::Kind (*)(const weights::checkpoint::Bundle&);
 
 struct TensorNamingSchema {
     std::span<const std::string_view> embed_stems{};
@@ -347,16 +348,16 @@ inline bool is_weight_payload_tensor_name(std::string_view name) noexcept {
 enum class DenseRole { dense, embed, head };
 
 struct DenseTensor {
-    const checkpoint::TensorInfo& src;
+    const weights::checkpoint::TensorInfo& src;
     DenseRole role;
     const lora::Stack* adapters;
     weights::Dense weight{};
     bool can_repack = false;
     std::size_t fold_bytes = 0;
 
-    DenseTensor(const checkpoint::TensorInfo& ti, DenseRole role_, const lora::Stack* stack = nullptr)
+    DenseTensor(const weights::checkpoint::TensorInfo& ti, DenseRole role_, const lora::Stack* stack = nullptr)
         : src(ti), role(role_), adapters(stack) {
-        const auto shape = model::effective_tensor_shape(src, 2);
+        const auto shape = weights::effective_tensor_shape(src, 2);
         if (shape.size() != 2 || (!src.name.empty() && !is_weight_payload_tensor_name(src.name))) {
             return;
         }
@@ -367,12 +368,12 @@ struct DenseTensor {
         const bool reversed = src.source_container == weights::Container::gguf;
         weight.rows = static_cast<int>(shape[reversed ? 1 : 0]);
         weight.cols = static_cast<int>(shape[reversed ? 0 : 1]);
-        model::check_tensor(src, {weight.rows, weight.cols});
-        weight.format = model::storage_to_dense(src.storage).value_or(weights::DenseFormat::bf16);
+        weights::check_tensor(src, {weight.rows, weight.cols});
+        weight.format = weights::storage_to_dense(src.storage).value_or(weights::QuantFormat::bf16);
     }
 
     bool adapted(std::string_view key) const {
-        return adapters && lora::has_entries(*adapters, lora::Apply::fold, key);
+        return adapters && lora::has_entries(*adapters, key);
     }
 
     const lora::Linear* folded_linear() const {
@@ -380,9 +381,9 @@ struct DenseTensor {
         const auto stem = strip_tensor_weight_suffix(src.name);
         if (stem.empty()) return nullptr;
         if (src.name.ends_with(".weight")) {
-            return lora::active_linear(*adapters, lora::Apply::fold, src.name);
+            return lora::active_linear(*adapters, src.name);
         }
-        return lora::active_linear(*adapters, lora::Apply::fold, std::string(stem) + ".weight");
+        return lora::active_linear(*adapters, std::string(stem) + ".weight");
     }
 
     bool floating() const noexcept {
@@ -393,14 +394,14 @@ struct DenseTensor {
         return kernels::dense::s8tc_matrix_bytes(weight.format, weight.rows, weight.cols);
     }
 
-    model::DensePlanes encoded(bool allow_tiles = false, bool split_q8 = false) {
+    weights::DensePlanes encoded(bool allow_tiles = false, bool split_q8 = false) {
         if (weight.rows == 0) return {src.bytes};
         const int rows = weight.rows;
         const int cols = weight.cols;
-        if (floating()) return {model::matrix_elements(rows, cols) * sizeof(uint16_t)};
+        if (floating()) return {weights::matrix_elements(rows, cols) * sizeof(uint16_t)};
         if (src.storage == weights::Storage::nvfp4_ggml) {
-            weight.format = weights::DenseFormat::nvfp4;
-            return model::nvfp4_planes(rows, cols);
+            weight.format = weights::QuantFormat::nvfp4;
+            return weights::nvfp4_planes(rows, cols);
         }
         if (allow_tiles) {
             const auto tiled = tiled_bytes();
@@ -410,41 +411,41 @@ struct DenseTensor {
             }
         }
         if (split_q8 && src.storage == weights::Storage::q8_0) {
-            return model::split_q8_planes(rows, cols);
+            return weights::split_q8_planes(rows, cols);
         }
         return {src.bytes};
     }
 
-    model::DensePlanes stacked(weights::DenseFormat fmt, bool allow_tiles) {
+    weights::DensePlanes stacked(weights::QuantFormat fmt, bool allow_tiles) {
         if (!floating()) return encoded(allow_tiles);
-        const auto planes = model::stacked_float_planes(fmt, weight.rows, weight.cols);
+        const auto planes = weights::stacked_float_planes(fmt, weight.rows, weight.cols);
         if (planes.scale_bytes != 0) weight.format = fmt;
         return planes;
     }
 
-    model::DensePlanes row_quant(weights::DenseFormat fmt) {
-        if (fmt != weights::DenseFormat::fp8 && fmt != weights::DenseFormat::int8) {
+    weights::DensePlanes row_quant(weights::QuantFormat fmt) {
+        if (fmt != weights::QuantFormat::fp8 && fmt != weights::QuantFormat::int8) {
             return encoded();
         }
         weight.format = fmt;
-        return model::row_quant_planes(weight.rows, weight.cols);
+        return weights::row_quant_planes(weight.rows, weight.cols);
     }
 };
 
-inline model::DensePlanes stacked_layout(DenseTensor& tensor, const FootprintProbeInput& in,
+inline weights::DensePlanes stacked_layout(DenseTensor& tensor, const FootprintProbeInput& in,
                                          bool allow_tiles = true) {
     if (tensor.role == DenseRole::embed) return tensor.encoded();
     const auto fmt = in.profile.precision.dense;
     if (tensor.role == DenseRole::head) {
         const auto head = in.weight_policy ? in.weight_policy->head : fmt;
-        return tensor.stacked(model::resolve_head_format(head, in.facts),
+        return tensor.stacked(weights::resolve_head_format(head, in.facts),
                               allow_tiles && tensor.src.storage == weights::Storage::q6_k);
     }
-    return tensor.stacked(model::resolve_online_format(fmt, in.facts), allow_tiles);
+    return tensor.stacked(weights::resolve_online_format(fmt, in.facts), allow_tiles);
 }
 
 template <class Eligible>
-inline bool stack_matching_rows(DenseTensor& tensor, const checkpoint::Bundle& bundle,
+inline bool stack_matching_rows(DenseTensor& tensor, const weights::checkpoint::Bundle& bundle,
                                 std::initializer_list<std::string_view> suffixes, Eligible eligible) {
     const std::string_view name = tensor.src.name;
     for (const auto part : suffixes) {
@@ -456,7 +457,7 @@ inline bool stack_matching_rows(DenseTensor& tensor, const checkpoint::Bundle& b
             if (!ti || tensor.adapted(ti->name)) return false;
             const DenseTensor member(*ti, DenseRole::dense);
             if (member.weight.cols != tensor.weight.cols || !eligible(member)) return false;
-            rows = model::add_matrix_rows(rows, member.weight.rows);
+            rows = weights::add_matrix_rows(rows, member.weight.rows);
         }
         tensor.weight.rows = part == *suffixes.begin() ? rows : 0;
         return true;
@@ -464,7 +465,7 @@ inline bool stack_matching_rows(DenseTensor& tensor, const checkpoint::Bundle& b
     return false;
 }
 
-inline bool stack_float_rows(DenseTensor& tensor, const checkpoint::Bundle& bundle,
+inline bool stack_float_rows(DenseTensor& tensor, const weights::checkpoint::Bundle& bundle,
                              std::initializer_list<std::string_view> suffixes) {
     return stack_matching_rows(tensor, bundle, suffixes,
                                [](const DenseTensor& member) { return member.floating(); });
@@ -513,10 +514,10 @@ struct ProjectionConfig {
     }
 };
 
-inline model::DensePlanes folded_layout(DenseTensor& tensor, const lora::Linear& target,
+inline weights::DensePlanes folded_layout(DenseTensor& tensor, const lora::Linear& target,
                                          const FootprintProbeInput& in,
-                                         const checkpoint::Bundle& bundle, ProjectionConfig policy) {
-    using F = weights::DenseFormat;
+                                         const weights::checkpoint::Bundle& bundle, ProjectionConfig policy) {
+    using F = weights::QuantFormat;
     if (!is_weight_payload_tensor_name(tensor.src.name)) return {};
     const int rows = target.rows, cols = target.cols;
     const auto stage = model::projection_fold_stage(bundle, *tensor.adapters, target.key, rows,
@@ -527,16 +528,16 @@ inline model::DensePlanes folded_layout(DenseTensor& tensor, const lora::Linear&
     const bool bf16 = tensor.role == DenseRole::embed || policy.is_bf16_projection(target.key) ||
                       target.key.ends_with(".block_inject_weight.weight");
     const auto fmt = bf16 ? F::bf16
-                   : head ? model::resolve_head_format(in.weight_policy ? in.weight_policy->head
+                   : head ? weights::resolve_head_format(in.weight_policy ? in.weight_policy->head
                                                                          : dense, in.facts)
-                          : model::resolve_online_format(dense, in.facts);
+                          : weights::resolve_online_format(dense, in.facts);
     const bool quantized = policy.retain_quantized_folds && !tensor.floating() &&
                            !bf16 && !(head && fmt == F::bf16);
     const bool repack = tensor.role == DenseRole::dense && !policy.is_excluded_fp8_repack(target.key) &&
                         in.dense_repack == gpu::DenseRepackMode::fp8 && in.facts.has_fp8;
-    const auto layout = model::folded_projection(rows, cols, fmt, quantized, repack);
+    const auto layout = weights::folded_projection(rows, cols, fmt, quantized, repack);
     if (layout.format == F::q8_0) {
-        tensor.fold_bytes = checked::add(tensor.fold_bytes, model::k_align_bytes);
+        tensor.fold_bytes = checked::add(tensor.fold_bytes, weights::k_align_bytes);
     }
     tensor.weight.rows = rows;
     tensor.weight.cols = cols;
@@ -544,53 +545,53 @@ inline model::DensePlanes folded_layout(DenseTensor& tensor, const lora::Linear&
     return layout.planes;
 }
 
-inline std::optional<model::DensePlanes> scaled_projection_layout(
-    DenseTensor& tensor, const FootprintProbeInput& in, const checkpoint::Bundle& bundle,
+inline std::optional<weights::DensePlanes> scaled_projection_layout(
+    DenseTensor& tensor, const FootprintProbeInput& in, const weights::checkpoint::Bundle& bundle,
     ProjectionConfig policy) {
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
     using S = weights::Storage;
     const auto& src = tensor.src;
     const std::string_view name = src.name;
     const bool fp8 = policy.native_fp8;
     if (name.ends_with(".weight_scale") || name.ends_with(".weight_scale_inv")) {
         const auto stem = strip_tensor_weight_suffix(name);
-        if (name.ends_with(".weight_scale") && model::detect_nvfp4_dense(bundle, stem)) {
-            return model::DensePlanes{};
+        if (name.ends_with(".weight_scale") && weights::detect_nvfp4_dense(bundle, stem)) {
+            return weights::DensePlanes{};
         }
         const auto* payload = fp8 ? bundle.find(std::string(stem) + ".weight") : nullptr;
         if (payload && payload->storage == S::fp8_e4m3 && payload->shape.size() == 2) {
-            return model::DensePlanes{};
+            return weights::DensePlanes{};
         }
     }
     if (!is_weight_payload_tensor_name(name)) return std::nullopt;
     auto& w = tensor.weight;
     const bool dense = tensor.role == DenseRole::dense;
     if (src.storage == S::u8) {
-        const auto names = model::detect_nvfp4_dense(bundle, strip_tensor_weight_suffix(name));
+        const auto names = weights::detect_nvfp4_dense(bundle, strip_tensor_weight_suffix(name));
         if (!names || names->weight != name) {
             SEPPIA_CHECK(!name.ends_with(".weight_packed") && !bundle.contains(src.name + "_scale") &&
                              !bundle.contains(src.name + "_scale_2"),
                          "incomplete NVFP4 projection " + src.name);
             return std::nullopt;
         }
-        w.cols = model::add_matrix_rows(w.cols, w.cols);
-        const auto source = model::read_nvfp4_dense_source(bundle, *names, w.rows, w.cols);
+        w.cols = weights::add_matrix_rows(w.cols, w.cols);
+        const auto source = weights::read_nvfp4_dense_source(bundle, *names, w.rows, w.cols);
         const bool shared = name.find(".mlp.shared_expert.") != std::string_view::npos;
         const bool swizzle = dense && !shared && in.facts.has_block_scaled_mma &&
                              in.supports_nvfp4_gemm;
         const bool repack = fp8 && shared && !in.facts.has_block_scaled_mma && in.facts.has_fp8;
-        const auto layout = model::nvfp4_layout(w.rows, w.cols, source.factors.act_scale, swizzle,
+        const auto layout = weights::nvfp4_layout(w.rows, w.cols, source.factors.act_scale, swizzle,
                                                 repack);
         w.format = layout.format;
         return layout.planes;
     }
     if (src.storage != S::fp8_e4m3) return std::nullopt;
-    const auto source = model::detect_fp8_dense(bundle, src, w.rows, w.cols);
+    const auto source = weights::detect_fp8_dense(bundle, src, w.rows, w.cols);
     if (!source) return std::nullopt;
     SEPPIA_CHECK(fp8, "unsupported native FP8 dense weight " + src.name);
     if (dense && source->stackable(w.rows, w.cols)) {
         auto accepts = [&](const DenseTensor& member) {
-            const auto part = model::detect_fp8_dense(bundle, member.src, member.weight.rows,
+            const auto part = weights::detect_fp8_dense(bundle, member.src, member.weight.rows,
                                                       member.weight.cols);
             return part && part->format == source->format &&
                    part->stackable(member.weight.rows, member.weight.cols);
@@ -601,21 +602,21 @@ inline std::optional<model::DensePlanes> scaled_projection_layout(
             stack_matching_rows(tensor, bundle, {".linear_attn.in_proj_qkv.weight",
                                                  ".linear_attn.in_proj_z.weight"}, accepts);
         }
-        if (!w.rows) return model::DensePlanes{};
+        if (!w.rows) return weights::DensePlanes{};
     }
     const auto target = dense && !policy.is_bf16_projection(name)
-                            ? model::resolve_online_format(in.profile.precision.dense, in.facts)
+                            ? weights::resolve_online_format(in.profile.precision.dense, in.facts)
                             : F::bf16;
-    const auto layout = model::fp8_layout(source->format, target, w.rows, w.cols);
+    const auto layout = weights::fp8_layout(source->format, target, w.rows, w.cols);
     w.format = layout.format;
     return layout.planes;
 }
 
-inline model::DensePlanes gguf_projection_layout(DenseTensor& tensor,
+inline weights::DensePlanes gguf_projection_layout(DenseTensor& tensor,
                                                 const FootprintProbeInput& in,
-                                                const checkpoint::Bundle& bundle,
+                                                const weights::checkpoint::Bundle& bundle,
                                                 bool tiles, bool allow_fp8) {
-    using Projection = model::QuantizedProjection;
+    using Projection = weights::QuantizedProjection;
     const auto& src = tensor.src;
     const std::string_view name = src.name;
     const bool repack = in.dense_repack == gpu::DenseRepackMode::fp8 && in.facts.has_fp8;
@@ -625,7 +626,7 @@ inline model::DensePlanes gguf_projection_layout(DenseTensor& tensor,
         return layout.planes;
     };
     const auto stack = [&]<std::size_t N>(const std::string_view (&parts)[N], bool raw)
-        -> std::optional<model::DensePlanes> {
+        -> std::optional<weights::DensePlanes> {
         for (const auto part : parts) {
             if (!name.ends_with(part)) continue;
             const std::string prefix(name.substr(0, name.size() - part.size()));
@@ -641,7 +642,7 @@ inline model::DensePlanes gguf_projection_layout(DenseTensor& tensor,
             const auto layout = Projection::select(sources, tensor.weight.cols,
                 {.allow_tiles = tiles, .repack_fp8 = repack, .allow_raw = raw});
             if (!layout) return std::nullopt;
-            if (part != parts[0]) return model::DensePlanes{};
+            if (part != parts[0]) return weights::DensePlanes{};
             return accept(*layout);
         }
         return std::nullopt;
@@ -658,7 +659,7 @@ inline model::DensePlanes gguf_projection_layout(DenseTensor& tensor,
     return layout ? accept(*layout) : tensor.encoded(tiles);
 }
 
-inline bool has_merged_projection(const checkpoint::Bundle& bundle, std::string_view name) {
+inline bool has_merged_projection(const weights::checkpoint::Bundle& bundle, std::string_view name) {
     if (!name.ends_with(".weight")) return false;
     name.remove_suffix(7);
     const auto pos = name.rfind('.');
@@ -674,9 +675,9 @@ inline bool has_merged_projection(const checkpoint::Bundle& bundle, std::string_
     return false;
 }
 
-inline model::DensePlanes stacked_projection_layout(DenseTensor& tensor,
+inline weights::DensePlanes stacked_projection_layout(DenseTensor& tensor,
                                                      const FootprintProbeInput& in,
-                                                     const checkpoint::Bundle& bundle,
+                                                     const weights::checkpoint::Bundle& bundle,
                                                      ProjectionConfig policy,
                                                      bool allow_tiles = true) {
     if (const auto* target = tensor.folded_linear()) {
@@ -686,8 +687,8 @@ inline model::DensePlanes stacked_projection_layout(DenseTensor& tensor,
     if (tensor.role == DenseRole::dense) {
         if (tensor.src.source_container == weights::Container::gguf &&
             has_merged_projection(bundle, name)) return {};
-        if (f32_vector(name)) return model::vector_planes<float>(tensor.src.numel());
-        if (router_matrix(name)) return model::vector_planes<uint16_t>(tensor.src.numel());
+        if (f32_vector(name)) return weights::vector_planes<float>(tensor.src.numel());
+        if (router_matrix(name)) return weights::vector_planes<uint16_t>(tensor.src.numel());
         if (tensor.src.source_container == weights::Container::gguf && tensor.weight.rows &&
             !tensor.floating()) {
             return gguf_projection_layout(tensor, in, bundle, allow_tiles,
@@ -710,28 +711,28 @@ inline model::DensePlanes stacked_projection_layout(DenseTensor& tensor,
                                               ".linear_attn.in_proj_a.weight"}) ||
             stack_float_rows(tensor, bundle, {".linear_attn.in_proj_qkv.weight",
                                               ".linear_attn.in_proj_z.weight"});
-        if (stacked) return tensor.weight.rows ? stacked_layout(tensor, in) : model::DensePlanes{};
+        if (stacked) return tensor.weight.rows ? stacked_layout(tensor, in) : weights::DensePlanes{};
         if (stack_float_rows(tensor, bundle, {".linear_attn.in_proj_b.weight",
                                               ".linear_attn.in_proj_a.weight"})) {
-            return tensor.weight.rows ? tensor.encoded() : model::DensePlanes{};
+            return tensor.weight.rows ? tensor.encoded() : weights::DensePlanes{};
         }
     }
     if (policy.is_bf16_projection(name)) return tensor.encoded();
     return stacked_layout(tensor, in);
 }
 
-inline std::size_t s8tc_repacked_bytes(const checkpoint::TensorInfo& ti) {
+inline std::size_t s8tc_repacked_bytes(const weights::checkpoint::TensorInfo& ti) {
     return DenseTensor(ti, DenseRole::dense).tiled_bytes();
 }
 
-inline std::size_t storage_tensor_bytes(const checkpoint::TensorInfo& ti,
-                                        weights::DenseFormat dense_fmt) {
+inline std::size_t storage_tensor_bytes(const weights::checkpoint::TensorInfo& ti,
+                                        weights::QuantFormat dense_fmt) {
     DenseTensor tensor(ti, DenseRole::dense);
     return tensor.stacked(dense_fmt, true).reserved_bytes();
 }
 
 inline bool is_host_scalar_scale_tensor(std::string_view name,
-                                        const checkpoint::TensorInfo& ti) noexcept {
+                                        const weights::checkpoint::TensorInfo& ti) noexcept {
     if (!name.ends_with(".scale") && !name.ends_with(".weight_scale_2") &&
         !name.ends_with(".weight_global_scale") && !name.ends_with(".mcg") &&
         !name.ends_with(".mul1")) {
@@ -790,7 +791,7 @@ inline bool bundle_has_vision_tensors(const std::filesystem::path& path, Pred pr
     std::error_code ec;
     if (!std::filesystem::exists(path, ec) || ec) return false;
     try {
-        const checkpoint::Bundle bundle(path);
+        const weights::checkpoint::Bundle bundle(path);
         for (const auto& tensor : bundle.tensors()) {
             if (pred(std::string_view{tensor.name})) return true;
         }
@@ -859,8 +860,8 @@ inline gpu::DrafterLayout probe_external_drafter_footprint(
     SidecarDrafter sidecar_drafter = nullptr) {
     SEPPIA_CHECK(!drafter_path.empty(), "missing external drafter path");
     const auto format = profile.precision.draft.value_or(
-        profile.precision.dense == weights::DenseFormat::bf16 ? weights::DenseFormat::bf16
-                                                              : weights::DenseFormat::int8);
+        profile.precision.dense == weights::QuantFormat::bf16 ? weights::QuantFormat::bf16
+                                                              : weights::QuantFormat::int8);
     gpu::DrafterLayout layout;
     if (dflash2::is_dflash2_checkpoint(drafter_path)) {
         const auto cfg = dflash2::load_config(drafter_path);
@@ -873,7 +874,7 @@ inline gpu::DrafterLayout probe_external_drafter_footprint(
         return layout;
     }
 
-    const checkpoint::Bundle bundle(drafter_path);
+    const weights::checkpoint::Bundle bundle(drafter_path);
     SEPPIA_CHECK(!bundle.tensors().empty(), "external drafter has no tensors");
     if (sidecar_drafter) layout.native = sidecar_drafter(bundle);
     std::size_t total = 0;
@@ -886,51 +887,51 @@ inline gpu::DrafterLayout probe_external_drafter_footprint(
 }
 
 struct StackedLayout {
-    model::DensePlanes operator()(DenseTensor& tensor, const FootprintProbeInput& in,
-                                  const checkpoint::Bundle&) const {
+    weights::DensePlanes operator()(DenseTensor& tensor, const FootprintProbeInput& in,
+                                  const weights::checkpoint::Bundle&) const {
         return stacked_layout(tensor, in);
     }
 };
 
-inline std::optional<weights::ExpertFormat> infer_moe_expert_format(
-    const checkpoint::TensorInfo& ti, const checkpoint::Bundle& bundle) {
+inline std::optional<weights::QuantFormat> infer_moe_expert_format(
+    const weights::checkpoint::TensorInfo& ti, const weights::checkpoint::Bundle& bundle) {
     const std::string_view name = ti.name;
-    if (ti.storage == weights::Storage::nvfp4_ggml) return weights::ExpertFormat::nvfp4;
-    if (name.starts_with("blk.")) return model::storage_to_expert(ti.storage);
+    if (ti.storage == weights::Storage::nvfp4_ggml) return weights::QuantFormat::nvfp4;
+    if (name.starts_with("blk.")) return weights::storage_to_expert(ti.storage);
     if (ti.storage == weights::Storage::fp8_e4m3) {
         return bundle.contains(std::string(name) + "_scale_inv")
-                   ? std::optional<weights::ExpertFormat>{weights::ExpertFormat::fp8_block}
+                   ? std::optional<weights::QuantFormat>{weights::QuantFormat::fp8_block}
                    : std::nullopt;
     }
     if (ti.storage == weights::Storage::u8) {
         const auto stem = strip_tensor_weight_suffix(name);
         if (!stem.empty() && (bundle.contains(std::string(stem) + ".weight_scale_2") ||
                               bundle.contains(std::string(stem) + ".weight_global_scale"))) {
-            return weights::ExpertFormat::nvfp4;
+            return weights::QuantFormat::nvfp4;
         }
         return std::nullopt;
     }
     if (name.ends_with(".trellis") && ti.storage == weights::Storage::i16) {
         const auto stem = strip_tensor_weight_suffix(name);
         if (!stem.empty() && bundle.contains(std::string(stem) + ".mcg")) {
-            return weights::ExpertFormat::exl3;
+            return weights::QuantFormat::exl3;
         }
         return std::nullopt;
     }
-    return model::storage_to_expert(ti.storage);
+    return weights::storage_to_expert(ti.storage);
 }
 
 struct WordTableConfig {
     bool reload_tied_head = false;
     bool native_host_only = false;
-    void (*host_table)(const checkpoint::Bundle&, const ModelConfig&, gpu::ModelFootprint&) = nullptr;
+    void (*host_table)(const weights::checkpoint::Bundle&, const ModelConfig&, gpu::ModelFootprint&) = nullptr;
     ProjectionConfig fold_policy{};
 };
 
 template <class SelectLayout = StackedLayout, class OpenAdapters = std::nullptr_t>
 inline gpu::ModelFootprint probe_standard_footprint(
     const FootprintProbeInput& in, const TensorNamingSchema& schema = {},
-    checkpoint::Bundle* bundle_out = nullptr, SelectLayout select = {},
+    weights::checkpoint::Bundle* bundle_out = nullptr, SelectLayout select = {},
     WordTableConfig tables = {}, OpenAdapters open_adapters = {}) {
     const ModelConfig& cfg = in.config;
     const gpu::Profile& profile = in.profile;
@@ -988,8 +989,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
         return fp;
     }
 
-    checkpoint::Bundle bundle(in.model_path, extras,
-                              checkpoint::BundleOptions{.allow_override = has_ple_override});
+    weights::checkpoint::Bundle bundle(in.model_path, extras,
+                              weights::checkpoint::BundleOptions{.allow_override = has_ple_override});
     std::optional<lora::Stack> adapters;
     if (!in.loras.empty()) {
         if constexpr (std::is_same_v<OpenAdapters, std::nullptr_t>) {
@@ -1009,7 +1010,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
         fp.lora_stage_bytes = std::max(fp.lora_stage_bytes, tensor.fold_bytes);
         return planes;
     };
-    const checkpoint::TensorInfo* embed_source = nullptr;
+    const weights::checkpoint::TensorInfo* embed_source = nullptr;
     weights::Dense selected_head{}, selected_embed{};
     auto embed = Bump::measure();
     auto head = Bump::measure();
@@ -1047,12 +1048,12 @@ inline gpu::ModelFootprint probe_standard_footprint(
                 selected = tensor.weight;
                 const auto stem = strip_tensor_weight_suffix(name);
                 if (name.ends_with(".trellis") && !tensor.folded_linear()) {
-                    selected = model::exl3_dense_layout(bundle, stem, cfg.vocab_size, cfg.hidden);
-                } else if (selected.format != weights::DenseFormat::nvfp4 &&
+                    selected = weights::exl3_dense_layout(bundle, stem, cfg.vocab_size, cfg.hidden);
+                } else if (selected.format != weights::QuantFormat::nvfp4 &&
                            ti.storage == weights::Storage::u8 && !tensor.folded_linear() &&
-                           model::detect_nvfp4_dense(bundle, stem)) {
-                    selected.format = weights::DenseFormat::nvfp4;
-                    selected.cols = model::add_matrix_rows(selected.cols, selected.cols);
+                           weights::detect_nvfp4_dense(bundle, stem)) {
+                    selected.format = weights::QuantFormat::nvfp4;
+                    selected.cols = weights::add_matrix_rows(selected.cols, selected.cols);
                 }
             }
             planes.bind(is_embed ? embed : head);
@@ -1109,13 +1110,13 @@ inline gpu::ModelFootprint probe_standard_footprint(
     fp.lora_stage_bytes = std::max(fp.lora_stage_bytes, factors.stage_bytes);
     if (tables.host_table) tables.host_table(bundle, cfg, fp);
     if (embed_source && tables.native_host_only) {
-        const auto layout = model::host_embedding_layout(*embed_source, selected_embed.rows,
+        const auto layout = weights::host_embedding_layout(*embed_source, selected_embed.rows,
                                                            selected_embed.cols);
         fp.supports_embed_host = layout.has_value();
         if (layout) fp.embed_host_payload_bytes = layout->bytes;
     }
     if (embed_source && !selected_head.rows) {
-        if (tables.reload_tied_head && selected_embed.format != weights::DenseFormat::exl3) {
+        if (tables.reload_tied_head && selected_embed.format != weights::QuantFormat::exl3) {
             DenseTensor tied(*embed_source, DenseRole::head, stack);
             fp.lm_head_bytes = measure(tied).reserved_bytes();
             selected_head = tied.weight;
@@ -1131,7 +1132,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
     }
 
     if (in.has_drafter) {
-        const auto mode = selected_head.format == weights::DenseFormat::exl3
+        const auto mode = selected_head.format == weights::QuantFormat::exl3
                               ? dflash2::ShortlistMode::strips
                               : dflash2::ShortlistMode::compact_q4;
         if (in.drafter_path && !in.drafter_path->empty()) {
@@ -1156,7 +1157,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
         for (const auto& [layer, tensors] : experts) {
             if (tensors.bytes == 0) continue;
             auto strides = tensors.planes;
-            const auto payload = checked::align_up(tensors.bytes, model::k_align_bytes);
+            const auto payload = checked::align_up(tensors.bytes, weights::k_align_bytes);
             const auto slab = checked::ceil_div(payload, cfg.experts);
             for (auto& plane : strides) {
                 if (plane % cfg.experts) throw std::invalid_argument("incomplete expert plane");

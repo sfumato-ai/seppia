@@ -244,7 +244,17 @@ double probe_pool_cpu_gflops(ExpertPool& pool, const SpillLayerSpec& desc,
 
 }  // namespace
 
-struct SpillMoe::Impl {
+struct SpillMoe::Impl final : weights::PrefillWaveSource {
+    weights::Expert prepare_wave(int wave_idx, Stream stream) override {
+        SEPPIA_CHECK(prefill.active && prefill.active_layer >= 0,
+                     "SpillMoe::prepare_wave: prefill not active");
+        return prepare_prefill_wave(prefill.active_layer, wave_idx, stream);
+    }
+    void finish_wave(int wave_idx, Stream stream) override {
+        SEPPIA_CHECK(prefill.active && prefill.active_layer >= 0,
+                     "SpillMoe::finish_wave: prefill not active");
+        finish_prefill_wave(prefill.active_layer, wave_idx, stream);
+    }
     struct LayerRuntime {
         SpillLayerSpec desc{};
         int max_slots = 0;
@@ -1144,24 +1154,6 @@ SpillMoe::PrefillGuard& SpillMoe::PrefillGuard::operator=(PrefillGuard&& other) 
     return *this;
 }
 
-kernels::Expert SpillMoe::prepare_prefill_wave_cb(void* ctx, int wave_idx, Stream stream) {
-    SEPPIA_CHECK(ctx != nullptr, "SpillMoe::prepare_prefill_wave_cb: null context");
-    auto* self = static_cast<SpillMoe*>(ctx);
-    SEPPIA_CHECK(self->impl_ != nullptr && self->impl_->prefill.active &&
-                     self->impl_->prefill.active_layer >= 0,
-                 "SpillMoe::prepare_prefill_wave_cb: prefill not active");
-    return self->impl_->prepare_prefill_wave(self->impl_->prefill.active_layer, wave_idx, stream);
-}
-
-void SpillMoe::finish_prefill_wave_cb(void* ctx, int wave_idx, Stream stream) {
-    SEPPIA_CHECK(ctx != nullptr, "SpillMoe::finish_prefill_wave_cb: null context");
-    auto* self = static_cast<SpillMoe*>(ctx);
-    SEPPIA_CHECK(self->impl_ != nullptr && self->impl_->prefill.active &&
-                     self->impl_->prefill.active_layer >= 0,
-                 "SpillMoe::finish_prefill_wave_cb: prefill not active");
-    self->impl_->finish_prefill_wave(self->impl_->prefill.active_layer, wave_idx, stream);
-}
-
 kernels::PrefillMissStage SpillMoe::PrefillGuard::stage_layer(int layer_index,
                                                               Stream compute_stream) {
     SEPPIA_CHECK(is_staged_ && owner_ != nullptr && owner_->impl_ != nullptr,
@@ -1187,9 +1179,7 @@ kernels::PrefillMissStage SpillMoe::PrefillGuard::stage_layer(int layer_index,
         static_cast<const int32_t*>(impl.prefill.miss_map_all_dev.data()) + lr.tab_offset;
     st.wave_slots = k_spill_prefill_stage_wave_slots;
     st.wave_count = waves;
-    st.wave_ctx = owner_;
-    st.prepare_wave = &SpillMoe::prepare_prefill_wave_cb;
-    st.finish_wave = &SpillMoe::finish_prefill_wave_cb;
+    st.waves = owner_->impl_.get();
     return st;
 }
 

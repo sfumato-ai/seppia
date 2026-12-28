@@ -2,7 +2,7 @@
 
 #include "core/convert.h"
 #include "core/math.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "gguf_writer.h"
 #include "models/muse_glimmer/arch.h"
 #include "models/muse_glimmer/vision_layout.h"
@@ -65,7 +65,7 @@ constexpr int k_df_sel_topk = 16;
 struct TensorBuilder {
     std::deque<std::vector<uint16_t>> bf16_bufs;
     std::deque<std::vector<float>> f32_bufs;
-    std::vector<safetensors::WriteTensor> tensors;
+    std::vector<weights::safetensors::WriteTensor> tensors;
 
     static std::size_t elem_count(std::initializer_list<int64_t> shape) noexcept {
         std::size_t n = 1;
@@ -138,7 +138,7 @@ struct TensorBuilder {
             std::error_code ec;
             std::filesystem::create_directories(path.parent_path(), ec);
         }
-        safetensors::write_file(path, tensors);
+        weights::safetensors::write_file(path, tensors);
     }
 };
 

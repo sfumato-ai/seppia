@@ -129,7 +129,7 @@ struct SyntheticTwoLayerMoe {
         shape.experts = experts;
         shape.top_k = top_k;
         shape.softcap_act = false;
-        shape.act = kernels::MoeAct::swiglu;
+        shape.act = Activation::swiglu;
 
         w13_stride = static_cast<std::size_t>(2 * inter) * static_cast<std::size_t>(hidden / 32) * 17u;
         w2_stride = static_cast<std::size_t>(hidden) * static_cast<std::size_t>(inter / 32) * 17u;
@@ -159,8 +159,8 @@ struct SyntheticTwoLayerMoe {
             kernels::Expert ex{};
             ex.w13 = host_w13[l].data();
             ex.w2 = host_w2[l].data();
-            ex.w13_format = kernels::ExpertFormat::mxfp4;
-            ex.w2_format = kernels::ExpertFormat::mxfp4;
+            ex.w13_format = kernels::QuantFormat::mxfp4;
+            ex.w2_format = kernels::QuantFormat::mxfp4;
             ex.gate_up = kernels::GateUpLayout::interleaved;
             ex.w13_layout = kernels::ExpertLayout::row_major;
             ex.w2_layout = kernels::ExpertLayout::row_major;
@@ -616,8 +616,8 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
             kernels::Expert ex{};
             ex.w13 = h4_w13[l].data();
             ex.w2 = h4_w2[l].data();
-            ex.w13_format = kernels::ExpertFormat::mxfp4;
-            ex.w2_format = kernels::ExpertFormat::mxfp4;
+            ex.w13_format = kernels::QuantFormat::mxfp4;
+            ex.w2_format = kernels::QuantFormat::mxfp4;
             ex.gate_up = kernels::GateUpLayout::interleaved;
             ex.w13_layout = kernels::ExpertLayout::row_major;
             ex.w2_layout = kernels::ExpertLayout::row_major;
@@ -919,7 +919,7 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
     shape.experts = k_experts;
     shape.top_k = k_top_k;
     shape.softcap_act = false;
-    shape.act = kernels::MoeAct::swiglu;
+    shape.act = Activation::swiglu;
 
     const std::size_t w13_stride =
         static_cast<std::size_t>(2 * k_inter) * static_cast<std::size_t>(k_hidden / 32) * 17u;
@@ -960,8 +960,8 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
         kernels::Expert ex{};
         ex.w13 = h_w13[l].data();
         ex.w2 = h_w2[l].data();
-        ex.w13_format = kernels::ExpertFormat::mxfp4;
-        ex.w2_format = kernels::ExpertFormat::mxfp4;
+        ex.w13_format = kernels::QuantFormat::mxfp4;
+        ex.w2_format = kernels::QuantFormat::mxfp4;
         ex.gate_up = kernels::GateUpLayout::interleaved;
         ex.w13_layout = kernels::ExpertLayout::row_major;
         ex.w2_layout = kernels::ExpertLayout::row_major;

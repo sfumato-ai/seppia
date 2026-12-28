@@ -305,8 +305,6 @@ void Model::bind_single_stream(int reserved_ctx_tokens, int initial_mapped_ctx_t
 }
 
 void Model::prepare_single_stream_graphs() {
-    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
-                                              state_->q8_workspace.bytes());
     const bool record_taps = drafter_ && drafter_->has_taps();
     const std::array<int32_t, 8> zero_toks{};
     for (int slot = 0; slot < static_cast<int>(k_decode_widths.size()); ++slot) {
@@ -322,7 +320,9 @@ void Model::prepare_single_stream_graphs() {
             run_decode(m, scratch_->pos_dev, hist, record_taps, stream_.get());
         }
         if (pruned_unembed_.ready) {
-            nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get());
+            nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get(),
+                                      {},
+                                      {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
             const auto h = pruned_unembed_.handle();
             make_lm_head().topk(
                 c, {reinterpret_cast<const __nv_bfloat16*>(out.xf), m, arch_.hidden},
@@ -334,9 +334,10 @@ void Model::prepare_single_stream_graphs() {
                 });
         }
         if (slot == 0 && (pruned_unembed_.ready ||
-                          (weights_->unembed.format == weights::DenseFormat::bf16 &&
+                          (weights_->unembed.format == weights::QuantFormat::bf16 &&
                            kernels::dense::supports_gemv_topk(weights_->unembed, 1, 1)))) {
-            nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get());
+            nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get(),
+                                      {}, {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
             emit_topk_head1(c, 1, pruned_unembed_.ready);
         }
         cuda::sync_setup(stream_.get());
@@ -347,7 +348,8 @@ void Model::prepare_single_stream_graphs() {
         const model::StepKey dense_key =
             make_step_key(k_step_solo_decode, HeadPath::dense_logits, 1, m, base_flags);
         (void)model::prepare_graph(step_graphs_, dense_key, stream_.get(), [&] {
-            nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get());
+            nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get(),
+                                      {}, {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
             forward_step(c, dense_key);
         });
 
@@ -357,8 +359,9 @@ void Model::prepare_single_stream_graphs() {
             const model::StepKey greedy_key =
                 make_step_key(k_step_solo_decode, HeadPath::pruned_argmax, 1, 1, g_flags);
             (void)model::prepare_graph(step_graphs_, greedy_key, stream_.get(), [&] {
-                nn::Ctx c =
-                    nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get());
+                nn::Ctx c = nn::Ctx::over(
+                    scratch_->decode_base, scratch_->decode_bytes, stream_.get(), {},
+                    {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
                 forward_step(c, greedy_key);
             });
         }
@@ -494,8 +497,9 @@ void Model::prepare_single_stream_graphs() {
                 ctrl::set_step_inputs(zero_toks.data(), 1, 0, scratch_->token_dev,
                                       scratch_->pos_dev, stream_.get());
                 (void)model::prepare_graph(step_graphs_, tree_key, stream_.get(), [&] {
-                    nn::Ctx c =
-                        nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get());
+                    nn::Ctx c = nn::Ctx::over(
+                        scratch_->decode_base, scratch_->decode_bytes, stream_.get(), {},
+                        {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
                     forward_step(c, tree_key, nullptr, tree_spec);
                 });
                 dflash_tree_.warmed = true;

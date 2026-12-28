@@ -448,14 +448,14 @@ void fold_impl(WeightT* w, int rows, int cols, std::span<const Factors> factors,
 
 }  // namespace
 
-std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_view key,
-                                  void* memory, Stream stream, cuda::Uploader* uploader) {
-    const std::size_t bytes = factor_bytes(stack, apply, key);
+std::vector<Factors> read_factors(const Stack& stack, std::string_view key, void* memory,
+                                  Stream stream, cuda::Uploader* uploader) {
+    const std::size_t bytes = factor_bytes(stack, key);
     if (bytes == 0) return {};
     SEPPIA_CHECK(memory != nullptr, "lora::read_factors: null device memory");
     std::vector<std::byte> stage(bytes);
     std::vector<Factors> items =
-        read_factors_host(stack, apply, key, stage.data(), reinterpret_cast<std::uintptr_t>(memory));
+        read_factors_host(stack, key, stage.data(), reinterpret_cast<std::uintptr_t>(memory));
     if (uploader != nullptr) {
         const cuda::UploadSlice sl{nullptr, 0, bytes, memory, stage.data()};
         uploader->upload(std::span<const cuda::UploadSlice>(&sl, 1), stream);
@@ -466,14 +466,14 @@ std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_v
     return items;
 }
 
-std::vector<MoeFactors> read_moe_factors(const Stack& stack, Apply apply, std::string_view key,
-                                         void* memory, Stream stream, cuda::Uploader* uploader) {
-    const std::size_t bytes = moe_factor_bytes(stack, apply, key);
+std::vector<MoeFactors> read_moe_factors(const Stack& stack, std::string_view key, void* memory,
+                                         Stream stream, cuda::Uploader* uploader) {
+    const std::size_t bytes = moe_factor_bytes(stack, key);
     if (bytes == 0) return {};
     SEPPIA_CHECK(memory != nullptr, "lora::read_moe_factors: null device memory");
     std::vector<std::byte> stage(bytes);
     std::vector<MoeFactors> items = read_moe_factors_host(
-        stack, apply, key, stage.data(), reinterpret_cast<std::uintptr_t>(memory));
+        stack, key, stage.data(), reinterpret_cast<std::uintptr_t>(memory));
     if (uploader != nullptr) {
         const cuda::UploadSlice sl{nullptr, 0, bytes, memory, stage.data()};
         uploader->upload(std::span<const cuda::UploadSlice>(&sl, 1), stream);

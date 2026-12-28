@@ -139,7 +139,7 @@ s8tc_q6k_topk_wide_kernel(const uint8_t* __restrict__ w_tiles, int cols, int val
     const int nblocks = cols >> 5;
     const int n_tiles = (valid_vocab + 15) >> 4;
     const int tile_stride = static_cast<int>(gridDim.x);
-    constexpr std::size_t k_tb = s8tc_tile_bytes_ct<weights::DenseFormat::q6_k>();
+    constexpr std::size_t k_tb = s8tc_tile_bytes_ct<weights::QuantFormat::q6_k>();
     const uint64_t wpol = l2::policy<Evict>();
 
     for (int tile_idx = static_cast<int>(blockIdx.x); tile_idx < n_tiles; tile_idx += tile_stride) {
@@ -157,7 +157,7 @@ s8tc_q6k_topk_wide_kernel(const uint8_t* __restrict__ w_tiles, int cols, int val
         for (int blk_base = 0; blk_base < nblocks; blk_base += Warps) {
             const int my_blk = blk_base + warp;
             if (my_blk < nblocks) {
-                const RawTile<weights::DenseFormat::q6_k> cur = fetch_q6k_stream_tile<Evict>(
+                const RawTile<weights::QuantFormat::q6_k> cur = fetch_q6k_stream_tile<Evict>(
                     tile_row + static_cast<std::size_t>(my_blk) * k_tb, lane, gid, wpol);
                 const uint32_t a0 = static_cast<uint32_t>(__vsub4(
                     static_cast<int>(((cur.ql.x >> 0) & 0x0F0F0F0Fu) | ((cur.qh << 4) & 0x30303030u)),
@@ -628,7 +628,7 @@ int choose_s8tc_topk_blocks(int valid_vocab, int sms, int mult_cap) noexcept {
 
 bool supports_s8tc_q6k_topk(const weights::Dense& w, int m, int top_k) noexcept {
     return m >= 1 && m <= k_s8tc_topk_max_m && top_k >= 1 && top_k <= k_s8tc_topk_max_k &&
-           w.format == weights::DenseFormat::q6_k && w.layout == weights::DenseLayout::s8tc_16x32 &&
+           w.format == weights::QuantFormat::q6_k && w.layout == weights::DenseLayout::s8tc_16x32 &&
            w.rows > 0 && w.cols > 0 && (w.cols % 256) == 0 && w.row_map == nullptr;
 }
 
@@ -660,7 +660,7 @@ void s8tc_q6k_topk(const void* x_bf16, int m, const weights::Dense& w, int valid
 
     const int nblocks = w.cols >> 5;
     const int sms = facts.sms;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     const bool use_wide = (m > 8);
     const int mult_cap = (top_k == 1 || (top_k <= 32 && m <= 64)) ? 4 : 2;
     const int n_blocks = choose_s8tc_topk_blocks(valid_vocab, sms, mult_cap);

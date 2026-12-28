@@ -1,7 +1,7 @@
 #include "core/check.h"
 #include "cuda/check.h"
 #include "kernels/common/quant_blocks.cuh"
-#include "kernels/common/s8tc_moe_layout.h"
+#include "weights/tile_layout.h"
 #include "kernels/moe/moe.h"
 
 #include <cuda_runtime.h>
@@ -17,11 +17,11 @@ static_assert(sizeof(MoeS8tcTileQ4_K) == 16u * sizeof(BlockQ4_K));
 static_assert(sizeof(MoeS8tcTileQ2_K) == 16u * sizeof(BlockQ2_K));
 static_assert(sizeof(MoeS8tcTileQ3_K) == 16u * sizeof(BlockQ3_K));
 
-template <ExpertFormat k_fmt>
+template <QuantFormat k_fmt>
 __global__ void __launch_bounds__(128, 2)
 repack_s8tc_inplace_kernel(uint8_t* data, int n_sb) {
-    static_assert(k_fmt == ExpertFormat::iq4_xs || k_fmt == ExpertFormat::q4_k ||
-                  k_fmt == ExpertFormat::q2_k || k_fmt == ExpertFormat::q3_k);
+    static_assert(k_fmt == QuantFormat::iq4_xs || k_fmt == QuantFormat::q4_k ||
+                  k_fmt == QuantFormat::q2_k || k_fmt == QuantFormat::q3_k);
     using TileT = MoeS8tcTile<k_fmt>;
     constexpr std::size_t k_blk_bytes = moe_s8tc_block_bytes(k_fmt);
 
@@ -29,7 +29,7 @@ repack_s8tc_inplace_kernel(uint8_t* data, int n_sb) {
 
     const std::size_t row_bytes = static_cast<std::size_t>(n_sb) * k_blk_bytes;
     const std::size_t strip_bytes =
-        static_cast<std::size_t>(k_moe_s8tc_tile_rows) * row_bytes;
+        static_cast<std::size_t>(weights::k_moe_s8tc_tile_rows) * row_bytes;
     const std::size_t strip_idx =
         static_cast<std::size_t>(blockIdx.y) * static_cast<std::size_t>(gridDim.x) +
         static_cast<std::size_t>(blockIdx.x);
@@ -55,16 +55,16 @@ repack_s8tc_inplace_kernel(uint8_t* data, int n_sb) {
     }
 }
 
-template <ExpertFormat k_fmt>
+template <QuantFormat k_fmt>
 __global__ void __launch_bounds__(128, 2)
 repack_s8tc_wide_inplace_kernel(uint8_t* data, int n_sb) {
-    static_assert(k_fmt == ExpertFormat::iq4_xs || k_fmt == ExpertFormat::q4_k ||
-                  k_fmt == ExpertFormat::q2_k || k_fmt == ExpertFormat::q3_k);
+    static_assert(k_fmt == QuantFormat::iq4_xs || k_fmt == QuantFormat::q4_k ||
+                  k_fmt == QuantFormat::q2_k || k_fmt == QuantFormat::q3_k);
     using TileT = MoeS8tcTile<k_fmt>;
     constexpr std::size_t k_blk_bytes = moe_s8tc_block_bytes(k_fmt);
     constexpr int k_blk_u16 = static_cast<int>(k_blk_bytes >> 1);
     constexpr std::size_t k_tile_bytes =
-        static_cast<std::size_t>(k_moe_s8tc_tile_rows) * k_blk_bytes;
+        static_cast<std::size_t>(weights::k_moe_s8tc_tile_rows) * k_blk_bytes;
     constexpr int k_tile_u4 = static_cast<int>(k_tile_bytes >> 4);
     static_assert((k_blk_bytes & 1u) == 0u);
     static_assert((k_tile_bytes & 15u) == 0u);
@@ -80,7 +80,7 @@ repack_s8tc_wide_inplace_kernel(uint8_t* data, int n_sb) {
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int total_blocks = k_moe_s8tc_tile_rows * n_sb;
+    const int total_blocks = weights::k_moe_s8tc_tile_rows * n_sb;
 
     auto* strip_u16 = reinterpret_cast<uint16_t*>(strip_ptr);
     auto* tmp_u16 = reinterpret_cast<uint16_t*>(tile_smem[warp]);
@@ -139,7 +139,7 @@ repack_s8tc_wide_inplace_kernel(uint8_t* data, int n_sb) {
 
 }  // namespace
 
-void repack_s8tc_inplace(void* data, int experts, int rows, int cols, ExpertFormat format,
+void repack_s8tc_inplace(void* data, int experts, int rows, int cols, QuantFormat format,
                          cudaStream_t stream) {
     SEPPIA_CHECK(data != nullptr, "moe::repack_s8tc_inplace: null data");
     SEPPIA_CHECK(experts > 0, "moe::repack_s8tc_inplace: experts must be > 0");
@@ -148,17 +148,17 @@ void repack_s8tc_inplace(void* data, int experts, int rows, int cols, ExpertForm
     SEPPIA_CHECK((reinterpret_cast<std::uintptr_t>(data) & 15u) == 0u,
                  "moe::repack_s8tc_inplace: data must be 16-byte aligned");
 
-    const int n_strips = rows / k_moe_s8tc_tile_rows;
-    const int n_sb = cols / k_moe_s8tc_tile_cols;
+    const int n_strips = rows / weights::k_moe_s8tc_tile_rows;
+    const int n_sb = cols / weights::k_moe_s8tc_tile_cols;
     const std::size_t strip_bytes =
-        static_cast<std::size_t>(k_moe_s8tc_tile_rows) * static_cast<std::size_t>(n_sb) *
+        static_cast<std::size_t>(weights::k_moe_s8tc_tile_rows) * static_cast<std::size_t>(n_sb) *
         moe_s8tc_block_bytes(format);
     const dim3 grid(static_cast<unsigned>(n_strips), static_cast<unsigned>(experts));
     auto* ptr = static_cast<uint8_t*>(data);
 
     constexpr std::size_t k_default_smem_bytes = 49152u;
     dispatch_moe_s8tc_fmt(format, [&](auto fmt_tag) {
-        constexpr ExpertFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+        constexpr QuantFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
         if (strip_bytes <= k_default_smem_bytes) {
             repack_s8tc_inplace_kernel<k_fmt><<<grid, 128, strip_bytes, stream>>>(ptr, n_sb);
         } else {

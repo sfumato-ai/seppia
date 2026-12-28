@@ -3,7 +3,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "engine/options.h"
-#include "models/common/qcache.h"
+#include "weights/qcache.h"
 #include "text/grammar.h"
 
 #include <algorithm>
@@ -84,10 +84,10 @@ bool is_option_token(std::string_view token) noexcept {
     return !std::isdigit(next) && next != '.';
 }
 
-constexpr std::array<std::pair<std::string_view, weights::DenseFormat>, 3> k_drafter_quant_names{{
-    {"int4", weights::DenseFormat::int4},
-    {"int8", weights::DenseFormat::int8},
-    {"bf16", weights::DenseFormat::bf16},
+constexpr std::array<std::pair<std::string_view, weights::QuantFormat>, 3> k_drafter_quant_names{{
+    {"int4", weights::QuantFormat::int4},
+    {"int8", weights::QuantFormat::int8},
+    {"bf16", weights::QuantFormat::bf16},
 }};
 
 bool one_of(std::string_view value, std::initializer_list<std::string_view> names) {
@@ -651,7 +651,7 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
               "                        exl3-dense={" + join_names(weights::k_exl3_dense_names) + "}\n"
               "                        drafter={int4,int8,bf16}\n"
               "                        kv={" + join_names(kv::k_format_names) + "}\n"
-              "                        vision={" + join_names(gpu::k_vision_format_names) + "}",
+              "                        vision={auto,bf16,fp8,mxfp8,nvfp4,int8,int4}",
               &f.quant);
     ap.option("--ctx", "N|auto", "maximum context tokens or 'auto'", &f.ctx);
     std::vector<std::string> drafters = enum_choices(draft::k_kind_names);
@@ -856,10 +856,13 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
                     opt.overrides.dense.reset();
                     opt.overrides.dense_repack = gpu::DenseRepackMode::auto_pick;
                 } else {
-                    const weights::DenseFormat df =
-                        parse::named("--quant", raw, weights::k_dense_names, fmt);
+                    const auto parsed_dense = weights::parse_dense(fmt);
+                    if (!parsed_dense.has_value()) {
+                        parse::fail("--quant", raw, "unknown dense format '" + fmt + "'");
+                    }
+                    const weights::QuantFormat df = *parsed_dense;
                     opt.overrides.dense = df;
-                    opt.overrides.dense_repack = (df == weights::DenseFormat::fp8)
+                    opt.overrides.dense_repack = (df == weights::QuantFormat::fp8)
                                                      ? gpu::DenseRepackMode::fp8
                                                      : gpu::DenseRepackMode::native;
                 }
@@ -875,10 +878,12 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
                                        : parse::named("--quant", raw, kv::k_format_names, fmt);
             } else if (comp == "vision") {
                 const auto parsed_vision = gpu::parse_vision(fmt);
-                opt.overrides.vision =
-                    parsed_vision.has_value()
-                        ? *parsed_vision
-                        : parse::named("--quant", raw, gpu::k_vision_format_names, fmt);
+                if (!parsed_vision.has_value()) {
+                    parse::fail("--quant", raw,
+                                "unknown vision format '" + fmt +
+                                    "' (expected auto, bf16, fp8, mxfp8, nvfp4, int8, int4)");
+                }
+                opt.overrides.vision = *parsed_vision;
             } else {
                 parse::fail("--quant", raw,
                             "unknown component '" + comp +
@@ -1112,15 +1117,15 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     }
     if (ap.given("--device")) opt.device_index = f.device;
 
-    qcache::Config qc{};
+    weights::qcache::Config qc{};
     qc.enabled = !env::flag("SEPPIA_NO_QCACHE").value_or(false);
     if (const auto env_qc = env::flag("SEPPIA_QCACHE"); env_qc.has_value()) {
         qc.enabled = *env_qc;
     }
-    qc.dir = qcache::default_dir();
+    qc.dir = weights::qcache::default_dir();
     if (ap.given("--qcache-dir")) qc.dir = os::path_from_utf8(f.qcache_dir);
     if (ap.given("--qcache")) qc.enabled = parse_toggle_bool("--qcache", f.qcache);
-    qcache::configure(std::move(qc));
+    weights::qcache::configure(std::move(qc));
 
     validate_options(opt);
     return opt;

@@ -1,31 +1,31 @@
 #pragma once
 
-#include "kernels/common/format_predicates.h"
+#include "seppia/weights.h"
 #include "models/common/expert_tier_host.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #include "models/deepseek/names.h"
 #include "seppia/model_config.h"
 
 namespace seppia::models::deepseek {
 
 struct LayerExpertMeta {
-    const checkpoint::TensorInfo* w13_ti = nullptr;
-    const checkpoint::TensorInfo* w1_ti = nullptr;
-    const checkpoint::TensorInfo* w3_ti = nullptr;
-    const checkpoint::TensorInfo* w2_ti = nullptr;
-    const checkpoint::TensorInfo* w13_scale_ti = nullptr;
-    const checkpoint::TensorInfo* w13_factor_ti = nullptr;
-    const checkpoint::TensorInfo* w2_scale_ti = nullptr;
-    const checkpoint::TensorInfo* w2_factor_ti = nullptr;
-    weights::ExpertFormat w13_fmt = weights::ExpertFormat::bf16;
-    weights::ExpertFormat w2_fmt = weights::ExpertFormat::bf16;
+    const weights::checkpoint::TensorInfo* w13_ti = nullptr;
+    const weights::checkpoint::TensorInfo* w1_ti = nullptr;
+    const weights::checkpoint::TensorInfo* w3_ti = nullptr;
+    const weights::checkpoint::TensorInfo* w2_ti = nullptr;
+    const weights::checkpoint::TensorInfo* w13_scale_ti = nullptr;
+    const weights::checkpoint::TensorInfo* w13_factor_ti = nullptr;
+    const weights::checkpoint::TensorInfo* w2_scale_ti = nullptr;
+    const weights::checkpoint::TensorInfo* w2_factor_ti = nullptr;
+    weights::QuantFormat w13_fmt = weights::QuantFormat::bf16;
+    weights::QuantFormat w2_fmt = weights::QuantFormat::bf16;
     gpu::LayerExpertFootprint layout{};
 };
 
-inline LayerExpertMeta inspect_layer_experts(const checkpoint::Bundle& b, const LayerTensorMap& tm,
+inline LayerExpertMeta inspect_layer_experts(const weights::checkpoint::Bundle& b, const LayerTensorMap& tm,
                                              const ModelConfig& cfg, int layer) {
     using S = weights::Storage;
-    using F = weights::ExpertFormat;
+    using F = weights::QuantFormat;
     const int experts = cfg.experts;
     const int inter = cfg.inter_size;
     const int hidden = cfg.hidden;
@@ -39,12 +39,12 @@ inline LayerExpertMeta inspect_layer_experts(const checkpoint::Bundle& b, const 
     layout.supports_peer_vram = false;
     layout.measure_tier = measure_expert_tier;
     auto& strides = layout.plane_strides;
-    const auto projection = [&](int plane, const checkpoint::TensorInfo& src, int rows, int cols,
-                                const checkpoint::TensorInfo* scale,
-                                const checkpoint::TensorInfo* factor) {
+    const auto projection = [&](int plane, const weights::checkpoint::TensorInfo& src, int rows, int cols,
+                                const weights::checkpoint::TensorInfo* scale,
+                                const weights::checkpoint::TensorInfo* factor) {
         const auto storage = src.storage;
         const auto packed = storage == S::u8;
-        model::check_tensor(src, {experts, rows, packed ? cols / 2 : cols});
+        weights::check_tensor(src, {experts, rows, packed ? cols / 2 : cols});
         auto& payload = strides[plane];
         auto& scales = strides[plane + 1];
         auto& factors = strides[plane + 2];
@@ -65,7 +65,7 @@ inline LayerExpertMeta inspect_layer_experts(const checkpoint::Bundle& b, const 
                              (factor ? scale->storage == S::fp8_e4m3 || scale->storage == S::u8
                                      : weights::is_e8m0_scale_storage(scale->storage)),
                          "deepseek: invalid packed expert scales");
-            model::check_tensor(*scale, {experts, rows, cols / block});
+            weights::check_tensor(*scale, {experts, rows, cols / block});
             layout.resident_only = true;
             if (!factor) {
                 payload = checked::add(payload, scale->bytes / experts);
@@ -81,8 +81,8 @@ inline LayerExpertMeta inspect_layer_experts(const checkpoint::Bundle& b, const 
         SEPPIA_CHECK(!factor, "deepseek: unexpected expert factor for " + src.name);
         if (storage == S::fp8_e4m3 && scale) {
             SEPPIA_CHECK(scale->storage == S::f32 &&
-                             (model::tensor_shape_matches(*scale, {experts, rows}) ||
-                              model::tensor_shape_matches(*scale, {experts, rows, 1})),
+                             (weights::tensor_shape_matches(*scale, {experts, rows}) ||
+                              weights::tensor_shape_matches(*scale, {experts, rows, 1})),
                          "deepseek: expected FP8 row scales for " + src.name);
             layout.resident_only = true;
             scales = checked::mul(rows, sizeof(float));
@@ -92,14 +92,14 @@ inline LayerExpertMeta inspect_layer_experts(const checkpoint::Bundle& b, const 
             SEPPIA_CHECK(scale && weights::is_e8m0_scale_storage(scale->storage) &&
                              rows % 32 == 0 && cols % 32 == 0,
                          "deepseek: invalid MXFP8 expert scales");
-            model::check_tensor(*scale, {experts, rows / 32, cols / 32});
+            weights::check_tensor(*scale, {experts, rows / 32, cols / 32});
             layout.resident_only = true;
             scales = scale->bytes / experts;
             return F::mxfp8_block32;
         }
         SEPPIA_CHECK(!scale, "deepseek: unexpected expert scale for " + src.name);
         if (storage == S::fp8_e4m3) return F::fp8;
-        const auto fmt = model::storage_to_expert(storage);
+        const auto fmt = weights::storage_to_expert(storage);
         SEPPIA_CHECK(fmt.has_value(), "deepseek: unsupported expert storage for " + src.name);
         return *fmt;
     };
@@ -107,7 +107,7 @@ inline LayerExpertMeta inspect_layer_experts(const checkpoint::Bundle& b, const 
         meta.w13_ti = &b.require(tm.experts_w13_packed);
         meta.w13_scale_ti = b.find(tm.experts_w13_scale);
         meta.w13_factor_ti = b.find(tm.experts_w13_factor);
-        meta.w13_fmt = projection(0, *meta.w13_ti, model::add_matrix_rows(inter, inter), hidden,
+        meta.w13_fmt = projection(0, *meta.w13_ti, weights::add_matrix_rows(inter, inter), hidden,
                                   meta.w13_scale_ti, meta.w13_factor_ti);
     } else {
         SEPPIA_CHECK(!tm.experts_w1_packed.empty() && !tm.experts_w3_packed.empty(),

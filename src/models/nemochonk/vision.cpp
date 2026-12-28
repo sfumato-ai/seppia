@@ -2,7 +2,7 @@
 
 #include "core/bump.h"
 #include "core/check.h"
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "cuda/check.h"
 #include "core/perf.h"
 #include "image/image.h"
@@ -26,10 +26,10 @@
 namespace seppia::models::nemochonk {
 namespace {
 
-void load_bf16_matrix(const checkpoint::Bundle& b, std::initializer_list<std::string_view> names,
+void load_bf16_matrix(const weights::checkpoint::Bundle& b, std::initializer_list<std::string_view> names,
                       std::size_t rows, std::size_t cols, std::byte* dst) {
     const std::size_t n = rows * cols;
-    const checkpoint::TensorInfo* ti = vision_host::find_first(b, names);
+    const weights::checkpoint::TensorInfo* ti = vision_host::find_first(b, names);
     if (ti == nullptr) {
         std::memset(dst, 0, n * sizeof(uint16_t));
         return;
@@ -39,9 +39,9 @@ void load_bf16_matrix(const checkpoint::Bundle& b, std::initializer_list<std::st
     for (std::size_t i = 0; i < n; ++i) out[i] = __float2bfloat16_rn(vals[i]);
 }
 
-void load_f32_vec(const checkpoint::Bundle& b, std::initializer_list<std::string_view> names,
+void load_f32_vec(const weights::checkpoint::Bundle& b, std::initializer_list<std::string_view> names,
                   std::size_t n, float fill_val, std::byte* dst) {
-    const checkpoint::TensorInfo* ti = vision_host::find_first(b, names);
+    const weights::checkpoint::TensorInfo* ti = vision_host::find_first(b, names);
     auto* out = reinterpret_cast<float*>(dst);
     if (ti == nullptr) {
         std::fill_n(out, n, fill_val);
@@ -58,8 +58,8 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConf
                              Stream stream, bool allow_resident,
                              std::optional<vision_host::Layout> grant)
     : cfg_(vcfg), llm_hidden_(llm_hidden), facts_(facts), paths_(paths), stream_(stream) {
-    checkpoint::Bundle bundle(path);
-    if (const gguf::File* gf = bundle.gguf(); gf != nullptr) {
+    weights::checkpoint::Bundle bundle(path);
+    if (const weights::gguf::File* gf = bundle.gguf(); gf != nullptr) {
         parse_vision_gguf_metadata(*gf, cfg_);
     }
     layout_ = plan_vision_weights(cfg_, llm_hidden_);
@@ -330,7 +330,8 @@ vision_host::ImageMemory VisionEncoder::measure_grid(const vision_host::EncodeGr
     return {output, m.total_bytes()};
 }
 
-EncodedVisionImage VisionEncoder::encode(const uint8_t* rgb, int height_px, int width_px) {
+EncodedVisionImage VisionEncoder::encode(const uint8_t* rgb, int height_px, int width_px,
+                                         weights::Q8WorkspaceView q8_ws) {
     SEPPIA_CHECK(rgb != nullptr, "nemochonk::VisionEncoder::encode: null image");
     const auto grid = vision_host::encode_grid(vision_grid_spec(cfg_), height_px, width_px,
                                                cfg_.spatial_merge, cfg_.patch_size);
@@ -340,7 +341,7 @@ EncodedVisionImage VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
         height_px, width_px, grid.target_h, grid.target_w);
     cuda::DeviceBuffer out(memory.output_bytes);
     cuda::DeviceBuffer work(memory.temporary_bytes);
-    nn::Ctx c = nn::Ctx::over(work.data(), work.bytes(), stream_);
+    nn::Ctx c = nn::Ctx::over(work.data(), work.bytes(), stream_, {}, q8_ws);
     run_encode_pass(c, grid, resized.data(), resized.size(), out.data(), &streamer_);
     cuda::sync_setup(stream_);
     return {std::move(out), grid.merged_h, grid.merged_w, grid.total_tokens};

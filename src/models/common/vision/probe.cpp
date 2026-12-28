@@ -1,7 +1,7 @@
 #include "models/common/vision/probe.h"
 
-#include "core/checkpoint.h"
-#include "core/gguf.h"
+#include "weights/io/checkpoint.h"
+#include "weights/io/gguf.h"
 #include "models/common/registry.h"
 #include "models/common/vision/vit_merger_layout.h"
 
@@ -52,12 +52,12 @@ constexpr std::array<std::string_view, 11> k_vision_tensor_prefixes = {
     "aligner.",
 };
 
-bool has_vision_markers(const gguf::File& file) noexcept {
+bool has_vision_markers(const weights::gguf::File& file) noexcept {
     if (file.kv_bool("clip.has_vision_encoder").value_or(false)) return true;
     if (const auto blocks = file.kv_i64("clip.vision.block_count"); blocks.has_value() && *blocks > 0) {
         return true;
     }
-    for (const gguf::TensorInfo& ti : file.tensors()) {
+    for (const weights::gguf::TensorInfo& ti : file.tensors()) {
         for (const std::string_view pfx : k_vision_tensor_prefixes) {
             if (ti.name.starts_with(pfx)) return true;
         }
@@ -67,16 +67,14 @@ bool has_vision_markers(const gguf::File& file) noexcept {
 
 }  // namespace
 
-vision_host::Layout probe_merger(const checkpoint::Bundle& bundle, const FootprintProbeInput& in) {
+vision_host::Layout probe_merger(const weights::checkpoint::Bundle& bundle, const FootprintProbeInput& in) {
     if (!has_merger(bundle, in.config.hidden)) return {};
-    auto fmt = in.profile.precision.vision;
-    if (fmt == gpu::VisionFormat::auto_pick) {
-        fmt = in.facts.has_fp8 ? gpu::VisionFormat::fp8 : gpu::VisionFormat::int8;
-    }
+    const weights::QuantFormat fmt = in.profile.precision.vision.value_or(
+        in.facts.has_fp8 ? weights::QuantFormat::fp8 : weights::QuantFormat::int8);
     return plan_vision_weights(fmt).footprint();
 }
 
-int mmproj_out_hidden_size(const gguf::File& file) noexcept {
+int mmproj_out_hidden_size(const weights::gguf::File& file) noexcept {
     for (const std::string_view key : k_out_hidden_kv_keys) {
         if (const auto v = file.kv_i64(key);
             v.has_value() && *v > 0 && *v <= std::numeric_limits<int>::max()) {
@@ -84,14 +82,14 @@ int mmproj_out_hidden_size(const gguf::File& file) noexcept {
         }
     }
     for (const std::string_view name : k_projector_2d_names) {
-        if (const gguf::TensorInfo* ti = file.find(name);
+        if (const weights::gguf::TensorInfo* ti = file.find(name);
             ti != nullptr && ti->ne.size() == 2 && ti->ne[1] > 0 &&
             ti->ne[1] <= std::numeric_limits<int>::max()) {
             return static_cast<int>(ti->ne[1]);
         }
     }
     for (const std::string_view name : k_projector_1d_names) {
-        if (const gguf::TensorInfo* ti = file.find(name);
+        if (const weights::gguf::TensorInfo* ti = file.find(name);
             ti != nullptr && ti->ne.size() == 1 && ti->ne[0] > 0 &&
             ti->ne[0] <= std::numeric_limits<int>::max()) {
             return static_cast<int>(ti->ne[0]);
@@ -100,7 +98,7 @@ int mmproj_out_hidden_size(const gguf::File& file) noexcept {
     return 0;
 }
 
-bool is_compatible_mmproj(const gguf::File& file, const ModelConfig& model_cfg) noexcept {
+bool is_compatible_mmproj(const weights::gguf::File& file, const ModelConfig& model_cfg) noexcept {
     if (!has_vision_markers(file)) return false;
     const int out_hidden = mmproj_out_hidden_size(file);
     if (out_hidden <= 0) return false;
@@ -112,10 +110,10 @@ std::optional<std::filesystem::path> find_compatible_mmproj(
     const std::filesystem::path& model_path, const ModelConfig& model_cfg) {
     if (model_path.empty()) return std::nullopt;
     const std::vector<std::filesystem::path> candidates =
-        checkpoint::discover_sidecar_ggufs(model_path, &checkpoint::is_mmproj_gguf, true);
+        weights::checkpoint::discover_sidecar_ggufs(model_path, &weights::checkpoint::is_mmproj_gguf, true);
     for (const std::filesystem::path& cand : candidates) {
         try {
-            const gguf::File gf(cand);
+            const weights::gguf::File gf(cand);
             if (is_compatible_mmproj(gf, model_cfg)) return cand;
         } catch (...) {
         }

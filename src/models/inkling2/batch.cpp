@@ -9,7 +9,7 @@
 #include "kernels/dense/dense.h"
 #include "models/common/head_policy.h"
 #include "models/common/spec/verify.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #include "seppia/vram.h"
 
 #include <cuda_runtime.h>
@@ -122,25 +122,25 @@ void Model::allocate_batch_state() {
     int32_t* dev_block_tables = nullptr;
     {
         Bump b = Bump::measure();
-        const std::size_t o_bt = model::bump_offset(
+        const std::size_t o_bt = weights::bump_offset(
             b, static_cast<std::size_t>(slots) * static_cast<std::size_t>(pages_per_slot) *
                    sizeof(int32_t),
             k_align);
-        const std::size_t o_in = model::bump_offset(b, sizeof(BatchStepIn), k_align);
-        const std::size_t o_out = model::bump_offset(b, sizeof(BatchStepOut), k_align);
-        const std::size_t o_solo_xf = model::bump_offset(
+        const std::size_t o_in = weights::bump_offset(b, sizeof(BatchStepIn), k_align);
+        const std::size_t o_out = weights::bump_offset(b, sizeof(BatchStepOut), k_align);
+        const std::size_t o_solo_xf = weights::bump_offset(
             b, static_cast<std::size_t>(arch_.hidden) * sizeof(uint16_t), k_align);
-        const std::size_t o_logits = model::bump_offset(
+        const std::size_t o_logits = weights::bump_offset(
             b, static_cast<std::size_t>(max_rows) * static_cast<std::size_t>(arch_.logits_stride) *
                    sizeof(float),
             k_align);
-        const std::size_t o_taps = model::bump_offset(
+        const std::size_t o_taps = weights::bump_offset(
             b, static_cast<std::size_t>(max_rows) * static_cast<std::size_t>(k_num_taps) *
                    static_cast<std::size_t>(arch_.hidden) * sizeof(uint16_t),
             k_align);
         const std::size_t ptr_set_bytes = count_block_ptrs_per_set(arch_) * sizeof(const float*);
-        const std::size_t o_ptrs = model::bump_offset(b, ptr_set_bytes, k_align);
-        const std::size_t o_solo_ptrs = model::bump_offset(b, ptr_set_bytes, k_align);
+        const std::size_t o_ptrs = weights::bump_offset(b, ptr_set_bytes, k_align);
+        const std::size_t o_solo_ptrs = weights::bump_offset(b, ptr_set_bytes, k_align);
 
         state_->slot_meta_arena.resize(b.used_bytes(k_align), stream_.get());
         dev_block_tables = reinterpret_cast<int32_t*>(state_->slot_meta_arena.at(o_bt));
@@ -197,18 +197,18 @@ void Model::allocate_batch_state() {
         const std::size_t conv_kv_b =
             static_cast<std::size_t>(arch_.visits) * static_cast<std::size_t>(max_rows) *
             static_cast<std::size_t>(arch_.kv_dim()) * sizeof(float);
-        const std::size_t o_full_kv = model::bump_offset(sb, full_kv_b, k_align);
-        const std::size_t o_sliding_kv = model::bump_offset(sb, sliding_kv_b, k_align);
-        const std::size_t o_conv_k = model::bump_offset(sb, conv_kv_b, k_align);
-        const std::size_t o_conv_v = model::bump_offset(sb, conv_kv_b, k_align);
+        const std::size_t o_full_kv = weights::bump_offset(sb, full_kv_b, k_align);
+        const std::size_t o_sliding_kv = weights::bump_offset(sb, sliding_kv_b, k_align);
+        const std::size_t o_conv_k = weights::bump_offset(sb, conv_kv_b, k_align);
+        const std::size_t o_conv_v = weights::bump_offset(sb, conv_kv_b, k_align);
         std::vector<std::size_t> ca_off(static_cast<std::size_t>(arch_.visits));
         std::vector<std::size_t> cm_off(static_cast<std::size_t>(arch_.visits));
         const std::size_t conv_b = static_cast<std::size_t>(max_rows) *
                                    static_cast<std::size_t>(arch_.hidden) * sizeof(uint16_t);
         for (int v = 0; v < arch_.visits; ++v) {
             const auto vu = static_cast<std::size_t>(v);
-            ca_off[vu] = model::bump_offset(sb, conv_b, k_align);
-            cm_off[vu] = model::bump_offset(sb, conv_b, k_align);
+            ca_off[vu] = weights::bump_offset(sb, conv_b, k_align);
+            cm_off[vu] = weights::bump_offset(sb, conv_b, k_align);
         }
         state_->batch_spec_arena.resize(sb.used_bytes(k_align), stream_.get());
         state_->batch_stash_max_rows = max_rows;

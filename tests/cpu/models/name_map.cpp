@@ -1,4 +1,4 @@
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "lora/lora.h"
 #include "models/inkling2/arch.h"
 #include "models/inkling2/names.h"
@@ -288,11 +288,10 @@ void test_gptq_mappings() {
 
 void test_inkling2_lora_mappings() {
     namespace i2 = seppia::models::inkling2;
-    const lora::KeyOps policy = i2::lora_policy();
-    SEPPIA_TEST_CHECK(policy.alias != nullptr);
+    const lora::AliasTable aliases = i2::lora_aliases();
 
     auto resolve = [&](std::string_view raw) {
-        return policy.alias(policy.ctx, lora::strip_prefixes(raw));
+        return aliases.resolve(raw);
     };
 
     const auto lm_head = resolve("language_model.lm_head");
@@ -371,7 +370,7 @@ void test_inkling2_lora_mappings() {
     const std::vector<std::byte> b_w2(static_cast<std::size_t>(1) * i2::k_hidden * 4u * 2u,
                                       std::byte{0x3F});
 
-    const std::vector<safetensors::WriteTensor> tensors = {
+    const std::vector<weights::safetensors::WriteTensor> tensors = {
         {"language_model.layers.0.attn.wq_du.lora_A.weight", weights::Storage::bf16,
          {4, static_cast<uint64_t>(i2::k_hidden)}, a_h},
         {"language_model.layers.0.attn.wq_du.lora_B.weight", weights::Storage::bf16,
@@ -401,27 +400,28 @@ void test_inkling2_lora_mappings() {
         {"language_model.layers.0.mlp.experts.w2.lora_B.weight", weights::Storage::bf16,
          {1, static_cast<uint64_t>(i2::k_hidden), 4}, b_w2},
     };
-    safetensors::write_file(dir / "adapter_model.safetensors", tensors);
+    weights::safetensors::write_file(dir / "adapter_model.safetensors", tensors);
 
-    const std::vector<lora::File> files = {lora::File{dir, 1.0f, lora::Apply::fold}};
+    const std::vector<lora::File> files = {lora::File{dir, 1.0f}};
+    const lora::AliasTable open_aliases = i2::lora_aliases();
     const lora::Stack stack =
-        lora::open(files, i2::lora_linears(i2::k_vocab_padded), i2::lora_policy());
+        lora::open(files, i2::lora_linears(i2::k_vocab_padded), &open_aliases);
     SEPPIA_TEST_EQ(stack.stats.size(), std::size_t{1});
     SEPPIA_TEST_EQ(stack.stats[0].matched_adapters, std::size_t{7});
     SEPPIA_TEST_EQ(stack.stats[0].skipped_tensors, std::size_t{0});
-    SEPPIA_TEST_CHECK(lora::has_entries(stack, lora::Apply::fold, "layers.0.attn.wproj"));
-    SEPPIA_TEST_CHECK(lora::has_entries(stack, lora::Apply::fold, "layers.0.attn.wo"));
-    SEPPIA_TEST_CHECK(lora::has_entries(stack, lora::Apply::fold, "unembed"));
-    SEPPIA_TEST_CHECK(lora::has_entries(stack, lora::Apply::fold, "layers.0.mlp.experts.w1"));
-    SEPPIA_TEST_CHECK(lora::has_entries(stack, lora::Apply::fold, "layers.0.mlp.experts.w3"));
-    SEPPIA_TEST_CHECK(lora::has_entries(stack, lora::Apply::fold, "layers.0.mlp.experts.w2"));
+    SEPPIA_TEST_CHECK(lora::has_entries(stack, "layers.0.attn.wproj"));
+    SEPPIA_TEST_CHECK(lora::has_entries(stack, "layers.0.attn.wo"));
+    SEPPIA_TEST_CHECK(lora::has_entries(stack, "unembed"));
+    SEPPIA_TEST_CHECK(lora::has_entries(stack, "layers.0.mlp.experts.w1"));
+    SEPPIA_TEST_CHECK(lora::has_entries(stack, "layers.0.mlp.experts.w3"));
+    SEPPIA_TEST_CHECK(lora::has_entries(stack, "layers.0.mlp.experts.w2"));
 
     const std::size_t w1_bytes =
-        lora::moe_factor_bytes(stack, lora::Apply::fold, "layers.0.mlp.experts.w1");
+        lora::moe_factor_bytes(stack, "layers.0.mlp.experts.w1");
     SEPPIA_TEST_CHECK(w1_bytes >= a_w1.size() + b_w1.size());
     std::vector<std::byte> w1_buf(w1_bytes);
     const std::vector<lora::MoeFactors> w1_items = lora::read_moe_factors_host(
-        stack, lora::Apply::fold, "layers.0.mlp.experts.w1", w1_buf.data(),
+        stack, "layers.0.mlp.experts.w1", w1_buf.data(),
         reinterpret_cast<std::uintptr_t>(w1_buf.data()));
     SEPPIA_TEST_EQ(w1_items.size(), std::size_t{1});
     SEPPIA_TEST_EQ(w1_items[0].a_experts, 1);
@@ -430,10 +430,10 @@ void test_inkling2_lora_mappings() {
     SEPPIA_TEST_EQ(w1_items[0].out_rows, i2::k_inter);
 
     const std::size_t w2_bytes =
-        lora::moe_factor_bytes(stack, lora::Apply::fold, "layers.0.mlp.experts.w2");
+        lora::moe_factor_bytes(stack, "layers.0.mlp.experts.w2");
     std::vector<std::byte> w2_buf(w2_bytes);
     const std::vector<lora::MoeFactors> w2_items = lora::read_moe_factors_host(
-        stack, lora::Apply::fold, "layers.0.mlp.experts.w2", w2_buf.data(),
+        stack, "layers.0.mlp.experts.w2", w2_buf.data(),
         reinterpret_cast<std::uintptr_t>(w2_buf.data()));
     SEPPIA_TEST_EQ(w2_items.size(), std::size_t{1});
     SEPPIA_TEST_EQ(w2_items[0].a_experts, i2::k_experts);
@@ -442,7 +442,7 @@ void test_inkling2_lora_mappings() {
     SEPPIA_TEST_EQ(w2_items[0].out_rows, i2::k_hidden);
 
     const lora::HostFactors wp =
-        lora::read_host(stack, lora::Apply::fold, "layers.0.attn.wproj");
+        lora::read_host(stack, "layers.0.attn.wproj");
     SEPPIA_TEST_EQ(wp.items.size(), std::size_t{2});
     SEPPIA_TEST_EQ(wp.items[0].row_offset, i2::k_seg_begin[i2::seg_index(i2::Seg::q)]);
     SEPPIA_TEST_EQ(wp.items[1].row_offset, i2::k_seg_begin[i2::seg_index(i2::Seg::k)]);

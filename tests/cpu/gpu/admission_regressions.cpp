@@ -1,5 +1,5 @@
 #include "cli/plan_core.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "models/common/registry.h"
 #include "plan_fixtures.h"
 #include "seppia/vram.h"
@@ -23,7 +23,7 @@ namespace {
 using namespace seppia;
 using test_fixtures::k_gib;
 using test_fixtures::k_mib;
-using weights::DenseFormat;
+using weights::QuantFormat;
 
 std::size_t write_checkpoints(const std::filesystem::path& target,
                               const std::filesystem::path& drafter) {
@@ -39,7 +39,7 @@ std::size_t write_checkpoints(const std::filesystem::path& target,
         R"("head_dim":128,"vocab_size":512,"dflash_config":{"block_size":8,)"
         R"("target_layer_ids":[0],"mask_token_id":1,"selector_rank":128,"selector_top_k":16}})");
     std::vector<std::byte> data(512 * 256 * 2);
-    std::vector<safetensors::WriteTensor> tensors;
+    std::vector<weights::safetensors::WriteTensor> tensors;
     std::size_t payload = 0;
     const auto add = [&](const char* name, std::vector<int64_t> shape) {
         std::size_t bytes = 2;
@@ -49,7 +49,7 @@ std::size_t write_checkpoints(const std::filesystem::path& target,
     };
     add("model.embed_tokens.weight", {512, 256});
     add("lm_head.weight", {512, 256});
-    safetensors::write_file(target / "model.safetensors", tensors);
+    weights::safetensors::write_file(target / "model.safetensors", tensors);
     tensors.clear();
     payload = 0;
     add("fc.weight", {256, 256});
@@ -69,7 +69,7 @@ std::size_t write_checkpoints(const std::filesystem::path& target,
     add("layers.0.mlp.gate_proj.weight", {512, 256});
     add("layers.0.mlp.up_proj.weight", {512, 256});
     add("layers.0.mlp.down_proj.weight", {256, 512});
-    safetensors::write_file(drafter / "model.safetensors", tensors);
+    weights::safetensors::write_file(drafter / "model.safetensors", tensors);
     return payload;
 }
 
@@ -158,7 +158,7 @@ void admission_regressions() {
     Options options{};
     options.model_path = target;
     options.max_batch_slots = 1;
-    options.overrides.dense = DenseFormat::bf16;
+    options.overrides.dense = QuantFormat::bf16;
     options.overrides.is_embed_host = false;
     options.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 4096};
     options.kv_grow = false;
@@ -168,7 +168,7 @@ void admission_regressions() {
     off.overrides.drafter = draft::Kind::none;
     auto df = options;
     df.overrides.drafter = draft::Kind::dflash2;
-    df.overrides.draft = DenseFormat::bf16;
+    df.overrides.draft = QuantFormat::bf16;
     df.drafter.weights_path = drafter;
     df.drafter.has_dflash2_suffix = false;
     const auto hw = hardware(options);
@@ -204,7 +204,7 @@ void admission_regressions() {
         SEPPIA_TEST_CHECK(charged >= required);
     });
     check("exact_ring_slope", [&] {
-        for (auto fmt : {DenseFormat::bf16, DenseFormat::int8, DenseFormat::int4}) {
+        for (auto fmt : {QuantFormat::bf16, QuantFormat::int8, QuantFormat::int4}) {
             auto opt = df;
             opt.overrides.draft = fmt;
             opt.overrides.ctx->tokens = 16;
@@ -231,7 +231,7 @@ void admission_regressions() {
     }
     check("forced_without_source", [&] {
         auto forced = options;
-        forced.overrides.draft = DenseFormat::int8;
+        forced.overrides.draft = QuantFormat::int8;
         std::ostringstream out;
         std::ostringstream err;
         SEPPIA_TEST_EQ(cli::run_plan_options(forced, true, hardware, out, err), 2);

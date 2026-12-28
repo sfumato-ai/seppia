@@ -8,7 +8,7 @@
 
 namespace seppia::models::deepseek {
 
-draft::Kind native_drafter(const checkpoint::Bundle& bundle, const ModelConfig& model);
+draft::Kind native_drafter(const weights::checkpoint::Bundle& bundle, const ModelConfig& model);
 
 struct VisionConfig {
     int hidden_size = k_vit_hidden;

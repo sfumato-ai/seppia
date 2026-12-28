@@ -1,7 +1,7 @@
 #include "contract_runtime.h"
-#include "core/gguf.h"
-#include "core/pack_v3.h"
-#include "core/safetensors.h"
+#include "weights/io/gguf.h"
+#include "weights/io/pack_v3.h"
+#include "weights/io/safetensors.h"
 #include "core/url.h"
 #include "image/image.h"
 #include "inkling2_chat_fixture.h"
@@ -88,13 +88,13 @@ void fuzz_gguf_corpus(const fs::path& dir) {
     int adv = 0;
     for (const fs::path& seed : list_seeds(dir)) {
         if (is_valid_seed(seed)) {
-            const gguf::File f(seed);
+            const weights::gguf::File f(seed);
             SEPPIA_TEST_CHECK(!f.names().empty());
             for (const std::string& name : f.names()) (void)f.require(name);
             ++valid;
         } else {
             SEPPIA_TEST_CHECK(threw_exception([&] {
-                const gguf::File f(seed);
+                const weights::gguf::File f(seed);
                 for (const std::string& name : f.names()) (void)f.require(name);
             }));
             ++adv;
@@ -108,13 +108,13 @@ void fuzz_safetensors_corpus(const fs::path& dir) {
     int adv = 0;
     for (const fs::path& seed : list_seeds(dir)) {
         if (is_valid_seed(seed)) {
-            const safetensors::File sf(seed);
+            const weights::safetensors::File sf(seed);
             SEPPIA_TEST_CHECK(!sf.names().empty());
             for (const std::string& name : sf.names()) (void)sf.require(name);
             ++valid;
         } else {
             SEPPIA_TEST_CHECK(threw_exception([&] {
-                const safetensors::File sf(seed);
+                const weights::safetensors::File sf(seed);
                 for (const std::string& name : sf.names()) (void)sf.require(name);
             }));
             ++adv;
@@ -139,12 +139,12 @@ void fuzz_binary_containers_corpus(const fs::path& dir) {
             const fs::path pack_path = tmp.child("valid.seppia");
             (void)test::write_pack_v3_fixture(
                 pack_path, {test::PackSectionSpec{sec_name, std::move(bytes), 0}});
-            const pack::PackFile pf(pack_path);
+            const weights::pack::PackFile pf(pack_path);
             SEPPIA_TEST_CHECK(pf.verify_all());
             ++valid;
         } else {
             SEPPIA_TEST_CHECK(threw_exception([&] {
-                const pack::PackFile pf(seed);
+                const weights::pack::PackFile pf(seed);
                 (void)pf.verify_all();
             }));
             ++adv;

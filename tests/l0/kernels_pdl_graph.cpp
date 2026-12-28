@@ -54,9 +54,9 @@ void test_norm_dense_chain(const GpuContext& ctx, Rng& rng) {
     constexpr int k_cols = 512;
     const std::vector<uint8_t> raw = make_q6k_raw(rng, k_rows, k_cols, 0.04);
     DeviceArray<uint8_t> w_raw(raw);
-    const std::size_t s8_bytes = dense::s8tc_matrix_bytes(weights::DenseFormat::q6_k, k_rows, k_cols);
+    const std::size_t s8_bytes = dense::s8tc_matrix_bytes(weights::QuantFormat::q6_k, k_rows, k_cols);
     DeviceArray<uint8_t> w_s8(s8_bytes);
-    dense::repack_to_s8tc(w_raw.get(), weights::DenseFormat::q6_k, k_rows, k_cols, w_s8.get(),
+    dense::repack_to_s8tc(w_raw.get(), weights::QuantFormat::q6_k, k_rows, k_cols, w_s8.get(),
                           ctx.stream.get());
     ctx.sync();
 
@@ -64,17 +64,17 @@ void test_norm_dense_chain(const GpuContext& ctx, Rng& rng) {
     w_desc.data = w_s8.get();
     w_desc.rows = k_rows;
     w_desc.cols = k_cols;
-    w_desc.format = weights::DenseFormat::q6_k;
+    w_desc.format = weights::QuantFormat::q6_k;
     w_desc.layout = weights::DenseLayout::s8tc_16x32;
 
     DeviceArray<float> norm_w(randn(rng, k_cols, 0.1, 1.0));
-    dense::q8_1_prewarm_scratch(ctx.stream.get());
+    TestQ8Workspace q8_ws(ctx.stream.get());
     ctx.sync();
 
     gpu::Paths paths_off = ctx.paths;
-    paths_off.pdl = gpu::PdlMode::off;
+    paths_off.pdl = false;
     gpu::Paths paths_on = ctx.paths;
-    paths_on.pdl = gpu::PdlMode::on;
+    paths_on.pdl = true;
 
     for (int m : {1, 4}) {
         std::vector<DeviceArray<uint16_t>> x_waves;
@@ -95,7 +95,7 @@ void test_norm_dense_chain(const GpuContext& ctx, Rng& rng) {
                                norm_w.get(), m, k_cols, 1e-6f,
                                reinterpret_cast<__nv_bfloat16*>(norm_out.get()), ctx.stream.get());
                 dense::gemv_bf16(norm_out.get(), m, k_cols, w_desc, y_out.get(), ctx.facts, p,
-                                 ctx.stream.get());
+                                 ctx.stream.get(), {}, q8_ws.view());
                 ctx.sync();
                 outs[w] = y_out.download();
                 for (uint16_t v : outs[w]) SEPPIA_TEST_CHECK(std::isfinite(bf16_to_f32(v)));
@@ -119,7 +119,7 @@ void test_norm_dense_chain(const GpuContext& ctx, Rng& rng) {
                                norm_w.get(), m, k_cols, 1e-6f,
                                reinterpret_cast<__nv_bfloat16*>(norm_out.get()), ctx.stream.get());
                 dense::gemv_bf16(norm_out.get(), m, k_cols, w_desc, y_out.get(), ctx.facts,
-                                 graph_paths, ctx.stream.get());
+                                 graph_paths, ctx.stream.get(), {}, q8_ws.view());
             },
             y_out,
             [&] { norm_out.poison_nan(ctx.stream.get()); });
@@ -143,8 +143,8 @@ void test_moe_chain(const GpuContext& ctx, Rng& rng) {
     weights::Expert expert{};
     expert.w13 = w13_dev.get();
     expert.w2 = w2_dev.get();
-    expert.w13_format = weights::ExpertFormat::bf16;
-    expert.w2_format = weights::ExpertFormat::bf16;
+    expert.w13_format = weights::QuantFormat::bf16;
+    expert.w2_format = weights::QuantFormat::bf16;
     expert.gate_up = weights::GateUpLayout::split;
 
     moe::LaunchConfig pol_off{};
@@ -257,7 +257,7 @@ void test_gdn_head_chain(const GpuContext& ctx, Rng& rng) {
     head_w.data = head_w_dev.get();
     head_w.rows = k_vocab;
     head_w.cols = val_dim;
-    head_w.format = weights::DenseFormat::bf16;
+    head_w.format = weights::QuantFormat::bf16;
 
     const std::vector<float> init_conv_state = randn(rng, shape.conv_state_elems(), 0.1);
     const std::vector<float> init_rec_state = randn(rng, shape.recurrent_state_elems(), 0.05);
@@ -289,9 +289,9 @@ void test_gdn_head_chain(const GpuContext& ctx, Rng& rng) {
     }
 
     gpu::Paths paths_off = ctx.paths;
-    paths_off.pdl = gpu::PdlMode::off;
+    paths_off.pdl = false;
     gpu::Paths paths_on = ctx.paths;
-    paths_on.pdl = gpu::PdlMode::on;
+    paths_on.pdl = true;
 
     auto launch_step = [&](int w, const gpu::Paths& p) {
         gdn::conv1d_silu(reinterpret_cast<const __nv_bfloat16*>(qkv_waves[w].get()), conv_w.get(),
@@ -373,24 +373,24 @@ void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
     gpu::Facts f188 = ctx.facts;
     f188.sms = 188;
     gpu::Paths paths_off = ctx.paths;
-    paths_off.pdl = gpu::PdlMode::off;
+    paths_off.pdl = false;
     gpu::Paths paths_on = ctx.paths;
-    paths_on.pdl = gpu::PdlMode::on;
-    dense::q8_1_prewarm_scratch(ctx.stream.get());
+    paths_on.pdl = true;
+    TestQ8Workspace q8_ws(ctx.stream.get());
     ctx.sync();
 
     auto make_s8tc = [&](int rows, int cols, DeviceArray<uint8_t>& tiles) {
         const std::vector<uint8_t> raw = make_q6k_raw(rng, rows, cols, 0.03);
         DeviceArray<uint8_t> w_raw(raw);
-        const std::size_t bytes = dense::s8tc_matrix_bytes(weights::DenseFormat::q6_k, rows, cols);
+        const std::size_t bytes = dense::s8tc_matrix_bytes(weights::QuantFormat::q6_k, rows, cols);
         tiles = DeviceArray<uint8_t>(bytes);
-        dense::repack_to_s8tc(w_raw.get(), weights::DenseFormat::q6_k, rows, cols, tiles.get(),
+        dense::repack_to_s8tc(w_raw.get(), weights::QuantFormat::q6_k, rows, cols, tiles.get(),
                               ctx.stream.get());
         weights::Dense w{};
         w.data = tiles.get();
         w.rows = rows;
         w.cols = cols;
-        w.format = weights::DenseFormat::q6_k;
+        w.format = weights::QuantFormat::q6_k;
         w.layout = weights::DenseLayout::s8tc_16x32;
         return w;
     };
@@ -430,13 +430,14 @@ void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
 
         auto launch_chain = [&](int w, const gpu::Paths& p) {
             dense::gemv_silu_q8(xn_waves[w].get(), m, 8192, w_dn, sspec, false, silu_out.get(),
-                                tail_out.get(), f188, p, ctx.stream.get());
+                                tail_out.get(), f188, p, ctx.stream.get(), q8_ws.view());
             dense::gemv_gated_mix(silu_out.get(), xn_waves[w].get(), m, 256, w_up, mspec, true,
-                                  mix_out.get(), f188, p, ctx.stream.get());
+                                  mix_out.get(), f188, p, ctx.stream.get(), q8_ws.view());
             SEPPIA_TEST_CHECK(dense::gemv_swiglu_bf16_prepared(
-                mix_out.get(), m, 2048, w_g, w_u, sw_out.get(), f188, p, ctx.stream.get(), 0, 1));
+                mix_out.get(), m, 2048, w_g, w_u, sw_out.get(), f188, p, ctx.stream.get(), 0, 1,
+                q8_ws.view()));
             dense::gemv_bf16_prepared(sw_out.get(), m, 512, w_o, dn_out.get(), f188, p,
-                                      ctx.stream.get(), 1);
+                                      ctx.stream.get(), 1, q8_ws.view());
             dense::Router rargs{};
             rargs.x_bf16 = dn_out.get();
             rargs.m = m;
@@ -506,10 +507,10 @@ void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
     const moe::Shape q4_sh{.hidden = 2048, .inter = 512, .experts = 256, .top_k = 8, .softcap_act = false};
     constexpr int k_q4_max_m = 8;
     constexpr int k_q4_e_alloc = 32;
-    auto make_kquant_w2 = [&](weights::ExpertFormat fmt) {
-        const std::size_t blk_bytes = (fmt == weights::ExpertFormat::q4_k)
+    auto make_kquant_w2 = [&](weights::QuantFormat fmt) {
+        const std::size_t blk_bytes = (fmt == weights::QuantFormat::q4_k)
                                           ? sizeof(kernels::BlockQ4_K)
-                                          : (fmt == weights::ExpertFormat::q5_k)
+                                          : (fmt == weights::QuantFormat::q5_k)
                                                 ? sizeof(kernels::BlockQ5_K)
                                                 : sizeof(kernels::BlockQ6_K);
         const std::size_t rb = static_cast<std::size_t>(q4_sh.inter / 256) * blk_bytes;
@@ -544,8 +545,8 @@ void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
     DeviceArray<int32_t> didx(idx_h);
     DeviceArray<float> dwts(wts_h);
 
-    for (auto fmt : {weights::ExpertFormat::q4_k, weights::ExpertFormat::q5_k,
-                     weights::ExpertFormat::q6_k}) {
+    for (auto fmt : {weights::QuantFormat::q4_k, weights::QuantFormat::q5_k,
+                     weights::QuantFormat::q6_k}) {
         DeviceArray<uint8_t> w2_dev = make_kquant_w2(fmt);
         weights::Expert ex{};
         ex.w2 = w2_dev.get();
@@ -589,7 +590,7 @@ void test_wave2a_s8tc_m64_and_sh9_pdl(const GpuContext& ctx, Rng& rng) {
     constexpr moe::Shape sh{k_h, k_i, k_e, k_k, false};
     const Stream stream = ctx.stream.get();
 
-    const auto iq_sp = weights::expert_spec(weights::ExpertFormat::iq4_xs);
+    const auto iq_sp = weights::format_spec(weights::QuantFormat::iq4_xs);
     const std::size_t w13_rb = static_cast<std::size_t>(k_h / iq_sp.qk) * iq_sp.block_bytes;
     const std::size_t w2_rb = static_cast<std::size_t>(k_i / iq_sp.qk) * iq_sp.block_bytes;
     std::vector<uint8_t> h13(static_cast<std::size_t>(k_e) * 2 * k_i * w13_rb);
@@ -597,14 +598,14 @@ void test_wave2a_s8tc_m64_and_sh9_pdl(const GpuContext& ctx, Rng& rng) {
     for (auto& b : h13) b = static_cast<uint8_t>(rng.uniform(1, 250));
     for (auto& b : h2) b = static_cast<uint8_t>(rng.uniform(1, 250));
     DeviceArray<uint8_t> dw13(h13), dw2(h2);
-    moe::repack_s8tc_inplace(dw13.get(), k_e, 2 * k_i, k_h, weights::ExpertFormat::iq4_xs, stream);
-    moe::repack_s8tc_inplace(dw2.get(), k_e, k_h, k_i, weights::ExpertFormat::iq4_xs, stream);
+    moe::repack_s8tc_inplace(dw13.get(), k_e, 2 * k_i, k_h, weights::QuantFormat::iq4_xs, stream);
+    moe::repack_s8tc_inplace(dw2.get(), k_e, k_h, k_i, weights::QuantFormat::iq4_xs, stream);
 
     weights::Expert ex{};
     ex.w13 = dw13.get();
     ex.w2 = dw2.get();
-    ex.w13_format = weights::ExpertFormat::iq4_xs;
-    ex.w2_format = weights::ExpertFormat::iq4_xs;
+    ex.w13_format = weights::QuantFormat::iq4_xs;
+    ex.w2_format = weights::QuantFormat::iq4_xs;
     ex.w13_layout = weights::ExpertLayout::s8tc_16x256;
     ex.w2_layout = weights::ExpertLayout::s8tc_16x256;
     ex.gate_up = weights::GateUpLayout::split;
@@ -668,7 +669,7 @@ void test_wave2a_s8tc_m64_and_sh9_pdl(const GpuContext& ctx, Rng& rng) {
             w.scales = s;
             w.rows = r;
             w.cols = c;
-            w.format = weights::DenseFormat::q8_0;
+            w.format = weights::QuantFormat::q8_0;
             w.layout = weights::DenseLayout::row_major;
             return w;
         };

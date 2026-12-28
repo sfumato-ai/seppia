@@ -20,7 +20,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace seppia::models {
+namespace seppia::weights {
 
 enum class HostTableIoMode : uint8_t {
     mmap,
@@ -214,4 +214,4 @@ class HostTablePrefetchWorker {
     std::exception_ptr err_;
 };
 
-}  // namespace seppia::models
+}  // namespace seppia::weights

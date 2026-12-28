@@ -562,7 +562,7 @@ gemv_gated_mix_q6k_dp4a_8col_kernel(weights::Dense w, const int32_t* __restrict_
     }
 }
 
-template <weights::DenseFormat Fmt, int M, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int M, l2::Evict Evict>
 __global__ void __launch_bounds__(256, 2)
 gemv_gated_mix_dp4a_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
                            const float2* __restrict__ q8_ds, const __nv_bfloat16* __restrict__ xn,
@@ -619,12 +619,12 @@ void launch_gated_mix_evict(const weights::Dense& w, const Q8ScratchDev& q8_in,
     int32_t* q8_qs_out = spec.emit_q8 ? q8_out.qs : nullptr;
     float2* q8_ds_out = spec.emit_q8 ? q8_out.ds : nullptr;
     const bool q8_split_aligned =
-        (w.format == weights::DenseFormat::q8_0) && (w.scales != nullptr) &&
+        (w.format == weights::QuantFormat::q8_0) && (w.scales != nullptr) &&
         ((reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u) &&
         ((reinterpret_cast<std::uintptr_t>(w.scales) & 15u) == 0u);
     if (spec.groups == 4 && w.cols == 256) {
         if constexpr (M >= 2) {
-            if (w.format == weights::DenseFormat::q6_k &&
+            if (w.format == weights::QuantFormat::q6_k &&
                 (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u) {
                 const dim3 grid32(static_cast<unsigned>(spec.group_dim >> 5));
                 constexpr auto k_fn = gemv_gated_mix_mma_q6k_32col_kernel<M, Evict>;
@@ -642,7 +642,7 @@ void launch_gated_mix_evict(const weights::Dense& w, const Q8ScratchDev& q8_in,
                 return;
             }
         } else {
-            if (w.format == weights::DenseFormat::q6_k) {
+            if (w.format == weights::QuantFormat::q6_k) {
                 launch_dense(gemv_gated_mix_q6k_dp4a_8col_kernel<M, Evict>, grid8, 256, 0, 1, false,
                              false, stream, w, q8_in.qs, q8_in.ds, xn, q8_in.split_done, out_bf16,
                              tap_u16, spec.tap_row_elems, spec.tap_col_offset, q8_qs_out, q8_ds_out,
@@ -659,16 +659,16 @@ void launch_gated_mix_evict(const weights::Dense& w, const Q8ScratchDev& q8_in,
         }
     }
     auto launch_dp4a = [&](auto fmt_tag) {
-        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+        constexpr weights::QuantFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
         launch_dense(gemv_gated_mix_dp4a_kernel<k_fmt, M, Evict>, grid, 256, 0, 1, false, false,
                      stream, w, q8_in.qs, q8_in.ds, xn, q8_in.split_partial, q8_in.split_done,
                      out_bf16, tap_u16, spec.tap_row_elems, spec.tap_col_offset, q8_qs_out,
                      q8_ds_out, spec.groups, spec.group_dim);
     };
-    if (w.format == weights::DenseFormat::q6_k) {
-        launch_dp4a(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q6_k>{});
+    if (w.format == weights::QuantFormat::q6_k) {
+        launch_dp4a(std::integral_constant<weights::QuantFormat, weights::QuantFormat::q6_k>{});
     } else {
-        launch_dp4a(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q8_0>{});
+        launch_dp4a(std::integral_constant<weights::QuantFormat, weights::QuantFormat::q8_0>{});
     }
 }
 
@@ -681,7 +681,7 @@ void launch_gated_mix(const weights::Dense& w, const Q8ScratchDev& q8_in,
     });
 }
 
-template <weights::DenseFormat Fmt, int M, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int M, l2::Evict Evict>
 __global__ void __launch_bounds__(128, 8)
 gemv_gated_mix_native_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
                              const __nv_bfloat16* __restrict__ x,
@@ -691,7 +691,7 @@ gemv_gated_mix_native_kernel(const uint8_t* __restrict__ w, const float* __restr
     constexpr int k_groups = 4;
     constexpr int k_cols = 256;
     constexpr std::size_t k_row_bytes =
-        static_cast<std::size_t>(k_cols) * ((Fmt != weights::DenseFormat::bf16) ? 1 : 2);
+        static_cast<std::size_t>(k_cols) * ((Fmt != weights::QuantFormat::bf16) ? 1 : 2);
     __shared__ float sm_gate[k_groups][M];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -706,7 +706,7 @@ gemv_gated_mix_native_kernel(const uint8_t* __restrict__ w, const float* __restr
 #pragma unroll
     for (int m = 0; m < M; ++m) acc[m] = 0.0f;
 
-    if constexpr (Fmt == weights::DenseFormat::bf16) {
+    if constexpr (Fmt == weights::QuantFormat::bf16) {
         const uint4 wv = l2::ld_stream_256b<Evict>(wr + static_cast<std::size_t>(lane) * 16, wpol);
         pdl_wait_fenced(zero_opaque);
         accum_native_u4_m<Fmt, M>(wv, x, k_cols, lane * 8, acc);
@@ -741,7 +741,7 @@ gemv_gated_mix_native_kernel(const uint8_t* __restrict__ w, const float* __restr
     }
 }
 
-template <weights::DenseFormat Fmt, l2::Evict Evict>
+template <weights::QuantFormat Fmt, l2::Evict Evict>
 __global__ void __launch_bounds__(64, 8)
 gemv_gated_mix_native_mma_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
                                  const __nv_bfloat16* __restrict__ x,
@@ -753,11 +753,11 @@ gemv_gated_mix_native_mma_kernel(const uint8_t* __restrict__ w, const float* __r
     constexpr int k_warps = 2;
     constexpr int k_cols = 256;
     constexpr int k_ks = k_cols / k_warps;
-    constexpr int k_cpl = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
+    constexpr int k_cpl = (Fmt != weights::QuantFormat::bf16) ? 16 : 8;
     constexpr int k_span = 4 * k_cpl;
     constexpr int k_nj = k_ks / k_span;
     constexpr int k_u = 2;
-    constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
+    constexpr std::size_t k_elem_bytes = (Fmt != weights::QuantFormat::bf16) ? 1 : 2;
     constexpr std::size_t k_row_bytes = static_cast<std::size_t>(k_cols) * k_elem_bytes;
     // Stride 17 avoids 2-way SMEM bank conflicts between MMA store and epilogue read.
     __shared__ float sm[k_warps][8][17];
@@ -837,8 +837,8 @@ bool can_gemv_gated_mix(const weights::Dense& w, int m, int groups, int group_di
     if (!can_prepare_q8_1(w, m) || w.row_map != nullptr) return false;
     const bool s8tc_ok = w.layout == weights::DenseLayout::s8tc_16x32 && groups == 4 &&
                          s8tc_supports_format(w.format);
-    if (!s8tc_ok && w.format != weights::DenseFormat::q6_k &&
-        w.format != weights::DenseFormat::q8_0) {
+    if (!s8tc_ok && w.format != weights::QuantFormat::q6_k &&
+        w.format != weights::QuantFormat::q8_0) {
         return false;
     }
     if (groups <= 0 || group_dim <= 0 || (group_dim & 31) != 0) return false;
@@ -853,16 +853,16 @@ bool can_gemv_gated_mix(const weights::Dense& w, int m, int groups, int group_di
 void gemv_gated_mix(const void* x_bf16, const void* xn_bf16, int m, int cols,
                     const weights::Dense& w, const GatedMixSpec& spec, bool x_q8_ready,
                     void* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths,
-                    Stream stream) {
+                    Stream stream, Q8WorkspaceView q8_ws) {
     SEPPIA_CHECK(xn_bf16 != nullptr && out_bf16 != nullptr, "dense::gemv_gated_mix: null pointer");
     SEPPIA_CHECK(w.cols == cols && can_gemv_gated_mix(w, m, spec.groups, spec.group_dim),
                  "dense::gemv_gated_mix: invalid weight or spec");
     validate_weight(w, cols, false);
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_pdl = (paths.pdl) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     auto* out_u16 = static_cast<uint16_t*>(out_bf16);
     const auto* xn = static_cast<const __nv_bfloat16*>(xn_bf16);
-    if (w.format == weights::DenseFormat::fp8 && w.layout == weights::DenseLayout::row_major) {
+    if (w.format == weights::QuantFormat::fp8 && w.layout == weights::DenseLayout::row_major) {
         fp8_a16_gated_mix(x_bf16, xn_bf16, m, w, spec, out_bf16, Fp8A16Workspace{}, facts, paths,
                           stream);
         return;
@@ -898,9 +898,9 @@ void gemv_gated_mix(const void* x_bf16, const void* xn_bf16, int m, int cols,
     SEPPIA_CHECK(!spec.emit_q8 || spec.q8_in_slot != spec.q8_out_slot,
                  "dense::gemv_gated_mix: aliasing q8 slots");
     if (!x_q8_ready) {
-        prepare_q8_1(x_bf16, m, cols, q8_1_needs_sum(w.format), stream, spec.q8_in_slot);
+        prepare_q8_1(x_bf16, m, cols, q8_1_needs_sum(w.format), q8_ws, stream, spec.q8_in_slot);
     }
-    const Q8ScratchDev base_q8 = q8_scratch_for_current_device();
+    const Q8ScratchDev base_q8 = bind_q8_workspace_dev(q8_ws);
     const Q8ScratchDev q8_in = slot_of(base_q8, spec.q8_in_slot);
     const Q8ScratchDev q8_out = slot_of(base_q8, spec.q8_out_slot);
     if (w.layout == weights::DenseLayout::s8tc_16x32 && spec.groups == 4) {

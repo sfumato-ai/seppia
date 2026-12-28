@@ -1,13 +1,13 @@
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "core/convert.h"
-#include "core/gguf.h"
-#include "edit/edit.h"
+#include "weights/io/gguf.h"
+#include "weights/edit.h"
 #include "gguf_writer.h"
 #include "lora/lora.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
-#include "models/common/nvfp4_reorder.h"
-#include "models/common/weight_layout.h"
+#include "weights/nvfp4_reorder.h"
+#include "weights/weight_layout.h"
 #include "models/inkling2/arch.h"
 #include "models/inkling2/load_host.h"
 #include "models/inkling2/names.h"
@@ -378,46 +378,46 @@ void test_squeeze_trailing_ones_all_ranks() {
     }
 
     auto mk_info = [](weights::Container container, std::vector<int64_t> shape) {
-        checkpoint::TensorInfo ti{};
+        weights::checkpoint::TensorInfo ti{};
         ti.name = "t";
         ti.source_container = container;
         ti.shape = std::move(shape);
         return ti;
     };
 
-    SEPPIA_TEST_CHECK(model::tensor_shape_matches(
+    SEPPIA_TEST_CHECK(weights::tensor_shape_matches(
         mk_info(weights::Container::gguf, {64, 1, 1, 1}), {64}));
-    SEPPIA_TEST_CHECK(model::tensor_shape_matches(
+    SEPPIA_TEST_CHECK(weights::tensor_shape_matches(
         mk_info(weights::Container::gguf, {64, 1, 1, 1}), {1, 64}));
-    SEPPIA_TEST_CHECK(model::tensor_shape_matches(
+    SEPPIA_TEST_CHECK(weights::tensor_shape_matches(
         mk_info(weights::Container::gguf, {64, 32, 1, 1}), {32, 64}));
-    SEPPIA_TEST_CHECK(model::tensor_shape_matches(
+    SEPPIA_TEST_CHECK(weights::tensor_shape_matches(
         mk_info(weights::Container::gguf, {64, 2, 3, 1}), {3, 2, 64}));
-    SEPPIA_TEST_CHECK(model::tensor_shape_matches(
+    SEPPIA_TEST_CHECK(weights::tensor_shape_matches(
         mk_info(weights::Container::gguf, {8, 4, 2, 3}), {3, 2, 4, 8}));
 
-    SEPPIA_TEST_CHECK(!model::tensor_shape_matches(
+    SEPPIA_TEST_CHECK(!weights::tensor_shape_matches(
         mk_info(weights::Container::gguf, {64, 2, 1, 1}), {64}));
-    SEPPIA_TEST_CHECK(!model::tensor_shape_matches(
+    SEPPIA_TEST_CHECK(!weights::tensor_shape_matches(
         mk_info(weights::Container::gguf, {64, 32, 2, 1}), {32, 64}));
-    SEPPIA_TEST_CHECK(!model::tensor_shape_matches(
+    SEPPIA_TEST_CHECK(!weights::tensor_shape_matches(
         mk_info(weights::Container::gguf, {64, 32, 1, 2}), {32, 64}));
-    SEPPIA_TEST_CHECK(!model::tensor_shape_matches(
+    SEPPIA_TEST_CHECK(!weights::tensor_shape_matches(
         mk_info(weights::Container::gguf, {64}), {1, 64}));
 
-    SEPPIA_TEST_CHECK(model::tensor_shape_matches(
+    SEPPIA_TEST_CHECK(weights::tensor_shape_matches(
         mk_info(weights::Container::safetensors, {32, 64}), {32, 64}));
-    SEPPIA_TEST_CHECK(!model::tensor_shape_matches(
+    SEPPIA_TEST_CHECK(!weights::tensor_shape_matches(
         mk_info(weights::Container::safetensors, {32, 64, 1, 1}), {32, 64}));
 
-    checkpoint::TensorInfo q4_2d{};
+    weights::checkpoint::TensorInfo q4_2d{};
     q4_2d.source_container = weights::Container::gguf;
     q4_2d.storage = weights::Storage::q4_0;
     q4_2d.shape = {128, 32};
     q4_2d.bytes = *weights::storage_bytes(weights::Storage::q4_0, 128, 32);
-    checkpoint::TensorInfo q4_4d = q4_2d;
+    weights::checkpoint::TensorInfo q4_4d = q4_2d;
     q4_4d.shape = {128, 32, 1, 1};
-    checkpoint::TensorInfo q4_bad = q4_2d;
+    weights::checkpoint::TensorInfo q4_bad = q4_2d;
     q4_bad.shape = {128, 32, 2, 1};
     SEPPIA_TEST_CHECK(models::s8tc_repacked_bytes(q4_2d) > 0);
     SEPPIA_TEST_EQ(models::s8tc_repacked_bytes(q4_4d), models::s8tc_repacked_bytes(q4_2d));
@@ -435,9 +435,9 @@ void test_squeeze_trailing_ones_all_ranks() {
         w.add_f32_tensor("non_scalar_4d", {2, 1, 1, 1}, s_bad);
         w.emit_tensors();
         w.write_to(p);
-        const checkpoint::Bundle b(p);
-        SEPPIA_TEST_NEAR(model::read_scalar_f32(b, "scalar_4d"), 2.5f, 0.0f);
-        expect_throws([&] { (void)model::read_scalar_f32(b, "non_scalar_4d"); },
+        const weights::checkpoint::Bundle b(p);
+        SEPPIA_TEST_NEAR(weights::read_scalar_f32(b, "scalar_4d"), 2.5f, 0.0f);
+        expect_throws([&] { (void)weights::read_scalar_f32(b, "non_scalar_4d"); },
                       "expected 0D or [1] scalar", __LINE__);
     }
 
@@ -463,11 +463,11 @@ void test_squeeze_trailing_ones_all_ranks() {
             {.key = "blk.0.attn_q.weight", .rows = 32, .cols = 64},
             {.key = "blk.0.ffn_down_exps.weight", .rows = 32, .cols = 64, .experts = 2},
         };
-        const std::vector<lora::File> files = {{lora_ok, 1.0f, lora::Apply::fold}};
+        const std::vector<lora::File> files = {{lora_ok, 1.0f}};
         const lora::Stack stack = lora::open(files, targets);
-        SEPPIA_TEST_CHECK(lora::has_entries(stack, lora::Apply::fold, "blk.0.attn_q.weight"));
+        SEPPIA_TEST_CHECK(lora::has_entries(stack, "blk.0.attn_q.weight"));
         SEPPIA_TEST_CHECK(
-            lora::has_entries(stack, lora::Apply::fold, "blk.0.ffn_down_exps.weight"));
+            lora::has_entries(stack, "blk.0.ffn_down_exps.weight"));
 
         const auto lora_bad = tmp.child("lora_bad_4d.gguf");
         test::GgufWriter wb;
@@ -480,7 +480,7 @@ void test_squeeze_trailing_ones_all_ranks() {
         wb.add_f32_tensor("blk.0.attn_q.weight.lora_b", {4, 32, 1, 1}, b_vals);
         wb.emit_tensors();
         wb.write_to(lora_bad);
-        const std::vector<lora::File> bad_files = {{lora_bad, 1.0f, lora::Apply::fold}};
+        const std::vector<lora::File> bad_files = {{lora_bad, 1.0f}};
         expect_throws([&] { (void)lora::open(bad_files, targets); }, "lora_a has shape", __LINE__);
     }
 
@@ -500,7 +500,7 @@ void test_squeeze_trailing_ones_all_ranks() {
 
         edit::Settings ec{};
         ec.control_vectors.push_back(edit::ControlVector{cvec_ok, 1.0f});
-        const edit::ParsedPlan plan = edit::parse(ec, cfg);
+        const weights::ParsedEditPlan plan = weights::parse_edit(ec, cfg);
         SEPPIA_TEST_CHECK(plan.kind != edit::Kind::none);
 
         const auto cvec_bad = tmp.child("cvec_bad_4d.gguf");
@@ -514,7 +514,7 @@ void test_squeeze_trailing_ones_all_ranks() {
 
         edit::Settings ec_bad{};
         ec_bad.control_vectors.push_back(edit::ControlVector{cvec_bad, 1.0f});
-        expect_throws([&] { (void)edit::parse(ec_bad, cfg); }, "must be 1D", __LINE__);
+        expect_throws([&] { (void)weights::parse_edit(ec_bad, cfg); }, "must be 1D", __LINE__);
     }
 }
 
@@ -610,7 +610,7 @@ void test_read_tensor_f32_all_ggml_formats() {
     w.emit_tensors();
     w.write_to(path);
 
-    const checkpoint::Bundle bundle(path);
+    const weights::checkpoint::Bundle bundle(path);
     std::size_t tested = 0;
     for (std::size_t idx = 0; idx < k_formats.size(); ++idx) {
         const FormatCase& fc = k_formats[idx];
@@ -626,17 +626,17 @@ void test_read_tensor_f32_all_ggml_formats() {
             SEPPIA_TEST_CHECK(rb.has_value());
             std::vector<float> ref(fc.cols * rows);
             for (std::size_t r = 0; r < rows; ++r) {
-                model::dequant_row_f32(fc.storage, raw.data() + r * *rb, static_cast<int>(fc.cols),
+                weights::dequant_row_f32(fc.storage, raw.data() + r * *rb, static_cast<int>(fc.cols),
                                        ref.data() + r * fc.cols, gscale);
             }
             return ref;
         };
 
-        const std::vector<float> got_1d = model::read_tensor_f32(bundle, sr.name_1d);
+        const std::vector<float> got_1d = weights::read_tensor_f32(bundle, sr.name_1d);
         const std::vector<float> want_1d = build_expected(sr.raw_1d, 1u, 1.0f);
         check_f32_bits_exact(got_1d, want_1d, sr.name_1d, __LINE__);
 
-        const std::vector<float> got_2d = model::read_tensor_f32(bundle, sr.name_2d);
+        const std::vector<float> got_2d = weights::read_tensor_f32(bundle, sr.name_2d);
         const std::vector<float> want_2d = build_expected(sr.raw_2d, 3u, 1.0f);
         check_f32_bits_exact(got_2d, want_2d, sr.name_2d, __LINE__);
 
@@ -648,7 +648,7 @@ void test_read_tensor_f32_all_ggml_formats() {
         SEPPIA_TEST_CHECK(any_nonzero);
 
         if (fc.storage == weights::Storage::nvfp4_ggml) {
-            const std::vector<float> got_scaled = model::read_tensor_f32(bundle, sr.name_2d, 2.5f);
+            const std::vector<float> got_scaled = weights::read_tensor_f32(bundle, sr.name_2d, 2.5f);
             const std::vector<float> want_scaled = build_expected(sr.raw_2d, 3u, 2.5f);
             check_f32_bits_exact(got_scaled, want_scaled, "nvfp4_ggml_scaled", __LINE__);
         }
@@ -657,7 +657,7 @@ void test_read_tensor_f32_all_ggml_formats() {
     SEPPIA_TEST_EQ(tested, k_formats.size());
 
     {
-        const std::vector<float> q4_vals = model::read_tensor_f32(bundle, "analytical_q4_0");
+        const std::vector<float> q4_vals = weights::read_tensor_f32(bundle, "analytical_q4_0");
         SEPPIA_TEST_EQ(q4_vals.size(), std::size_t{32});
         for (int j = 0; j < 16; ++j) {
             SEPPIA_TEST_NEAR(q4_vals[static_cast<std::size_t>(j)],
@@ -667,7 +667,7 @@ void test_read_tensor_f32_all_ggml_formats() {
         }
     }
     {
-        const std::vector<float> q8_vals = model::read_tensor_f32(bundle, "analytical_q8_0");
+        const std::vector<float> q8_vals = weights::read_tensor_f32(bundle, "analytical_q8_0");
         SEPPIA_TEST_EQ(q8_vals.size(), std::size_t{32});
         for (int j = 0; j < 32; ++j) {
             SEPPIA_TEST_NEAR(q8_vals[static_cast<std::size_t>(j)],
@@ -675,9 +675,9 @@ void test_read_tensor_f32_all_ggml_formats() {
         }
     }
 
-    expect_throws([&] { (void)model::read_tensor_f32(bundle, "unsupported_i32"); },
+    expect_throws([&] { (void)weights::read_tensor_f32(bundle, "unsupported_i32"); },
                   "unsupported storage", __LINE__);
-    expect_throws([&] { (void)model::read_tensor_f32(bundle, "unsupported_i8"); },
+    expect_throws([&] { (void)weights::read_tensor_f32(bundle, "unsupported_i8"); },
                   "unsupported storage", __LINE__);
 }
 
@@ -773,7 +773,7 @@ void test_unsloth_dflash2_4d_quant_gguf() {
     w.emit_tensors();
     w.write_to(path);
 
-    const checkpoint::Bundle bundle(path);
+    const weights::checkpoint::Bundle bundle(path);
     SEPPIA_TEST_CHECK(bundle.gguf() != nullptr);
     const dflash2::Config cfg = dflash2::parse_config_gguf(*bundle.gguf());
     SEPPIA_TEST_EQ(cfg.vocab_size, k_vocab);
@@ -820,7 +820,7 @@ void test_unsloth_dflash2_4d_quant_gguf() {
     auto verify_bf16_dequant = [&](std::string_view logical_name, weights::Storage storage,
                                    const std::vector<std::byte>& raw, int rows, int cols,
                                    int line) {
-        const checkpoint::TensorInfo& ti = dflash2::require_tensor(bundle, logical_name);
+        const weights::checkpoint::TensorInfo& ti = dflash2::require_tensor(bundle, logical_name);
         const std::size_t elems = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
         std::vector<uint16_t> got_bf16(elems);
         dflash2::read_tensor_bf16_into(bundle, ti, got_bf16.data(), elems);
@@ -829,7 +829,7 @@ void test_unsloth_dflash2_4d_quant_gguf() {
         SEPPIA_TEST_CHECK(row_b.has_value());
         std::vector<float> row_f32(static_cast<std::size_t>(cols));
         for (int r = 0; r < rows; ++r) {
-            model::dequant_row_f32(storage, raw.data() + static_cast<std::size_t>(r) * *row_b, cols,
+            weights::dequant_row_f32(storage, raw.data() + static_cast<std::size_t>(r) * *row_b, cols,
                                    row_f32.data());
             for (int c = 0; c < cols; ++c) {
                 const uint16_t want = f32_to_bf16(row_f32[static_cast<std::size_t>(c)]);
@@ -852,7 +852,7 @@ void test_unsloth_dflash2_4d_quant_gguf() {
                         __LINE__);
 
     {
-        const checkpoint::TensorInfo& hnorm = dflash2::require_tensor(bundle, "hidden_norm.weight");
+        const weights::checkpoint::TensorInfo& hnorm = dflash2::require_tensor(bundle, "hidden_norm.weight");
         std::vector<uint16_t> got_bf16(k_hidden);
         dflash2::read_tensor_bf16_into(bundle, hnorm, got_bf16.data(), k_hidden);
         for (int i = 0; i < k_hidden; ++i) {
@@ -871,7 +871,7 @@ void test_unsloth_dflash2_4d_quant_gguf() {
     wb.add_det_f32_tensor("blk.0.attn_conv_base", {k_hidden, k_conv_k, 2u, 2u}, seed, 1.0f);
     wb.emit_tensors();
     wb.write_to(bad_path);
-    const checkpoint::Bundle bad_bundle(bad_path);
+    const weights::checkpoint::Bundle bad_bundle(bad_path);
     expect_throws(
         [&] {
             dflash2::check_tensor_shape(dflash2::require_tensor(bad_bundle, "norm.weight"),
@@ -981,7 +981,7 @@ void test_inkling2_quantized_loop_ctrl_and_4d_gguf() {
     w.emit_tensors();
     w.write_to(path);
 
-    const checkpoint::Bundle bundle(path);
+    const weights::checkpoint::Bundle bundle(path);
 
     expect_throws([&] { (void)bundle.read_f32("blk.6.loop_q_ctrl_down.weight"); },
                   "cannot be decoded as scalar f32", __LINE__);
@@ -1000,7 +1000,7 @@ void test_inkling2_quantized_loop_ctrl_and_4d_gguf() {
             SEPPIA_TEST_CHECK(rb.has_value());
             want.resize(c.cols * c.rows);
             for (std::size_t r = 0; r < c.rows; ++r) {
-                model::dequant_row_f32(c.storage, ctrl_raws[i].data() + r * *rb,
+                weights::dequant_row_f32(c.storage, ctrl_raws[i].data() + r * *rb,
                                        static_cast<int>(c.cols), want.data() + r * c.cols);
             }
         }
@@ -1043,7 +1043,7 @@ void test_inkling2_quantized_loop_ctrl_and_4d_gguf() {
             SEPPIA_TEST_CHECK(rb.has_value());
             std::vector<float> want_layer(4u * k_hid);
             for (std::size_t r = 0; r < 4u; ++r) {
-                model::dequant_row_f32(st, mq_raws[i].data() + r * *rb, k_hidden,
+                weights::dequant_row_f32(st, mq_raws[i].data() + r * *rb, k_hidden,
                                        want_layer.data() + r * k_hid);
             }
             check_f32_bits_exact(
@@ -1064,7 +1064,7 @@ void test_inkling2_quantized_loop_ctrl_and_4d_gguf() {
                           {k_hid, 4u, 2u, 1u}, seed, 1.0f);
     wb.emit_tensors();
     wb.write_to(bad_path);
-    const checkpoint::Bundle bad_bundle(bad_path);
+    const weights::checkpoint::Bundle bad_bundle(bad_path);
     expect_throws([&] { (void)read_rel_proj_f32(bad_bundle, 0); }, "unexpected shape", __LINE__);
     expect_throws([&] { (void)read_message_queries_f32(bad_bundle); }, "unexpected shape",
                   __LINE__);

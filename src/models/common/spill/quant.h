@@ -19,30 +19,22 @@
 
 namespace seppia::models::detail::quant {
 
-enum class CpuActKind : uint8_t {
-    f32 = 0,
-    bf16 = 1,
-    q8_0 = 2,
-    q8_k = 3,
-    exl3_had128 = 4,
-};
-
 namespace {
 
-constexpr CpuActKind act_kind_for(weights::ExpertFormat fmt, bool prefer_bf16 = false) noexcept {
-    const uint32_t caps = weights::expert_spec(fmt).caps;
-    if (weights::has_cap(caps, weights::QuantCap::cpu_vnni_q8_0)) return CpuActKind::q8_0;
-    if (weights::has_cap(caps, weights::QuantCap::cpu_vnni_q8_k)) return CpuActKind::q8_k;
-    if (fmt == weights::ExpertFormat::exl3) return CpuActKind::exl3_had128;
-    if (fmt == weights::ExpertFormat::bf16 || fmt == weights::ExpertFormat::mxfp4) {
-        return prefer_bf16 ? CpuActKind::bf16 : CpuActKind::f32;
+constexpr weights::ActMode act_kind_for(weights::QuantFormat fmt, bool prefer_bf16 = false) noexcept {
+    const uint32_t caps = weights::format_spec(fmt).caps;
+    if (weights::has_cap(caps, weights::QuantCap::cpu_vnni_q8_0)) return weights::ActMode::q8_0;
+    if (weights::has_cap(caps, weights::QuantCap::cpu_vnni_q8_k)) return weights::ActMode::q8_k;
+    if (fmt == weights::QuantFormat::exl3) return weights::ActMode::exl3_had128;
+    if (fmt == weights::QuantFormat::bf16 || fmt == weights::QuantFormat::mxfp4) {
+        return prefer_bf16 ? weights::ActMode::a16 : weights::ActMode::f32;
     }
-    return CpuActKind::f32;
+    return weights::ActMode::f32;
 }
 
-constexpr bool is_int_vnni_format(weights::ExpertFormat fmt) noexcept {
-    const CpuActKind kind = act_kind_for(fmt, false);
-    return kind == CpuActKind::q8_0 || kind == CpuActKind::q8_k;
+constexpr bool is_int_vnni_format(weights::QuantFormat fmt) noexcept {
+    const weights::ActMode kind = act_kind_for(fmt, false);
+    return kind == weights::ActMode::q8_0 || kind == weights::ActMode::q8_k;
 }
 
 }  // namespace
@@ -65,7 +57,7 @@ static_assert(sizeof(BlockQ8_K) == 292);
 static_assert(std::is_trivially_copyable_v<BlockQ8_K>);
 
 struct ActivationView {
-    CpuActKind kind = CpuActKind::f32;
+    weights::ActMode kind = weights::ActMode::f32;
     const float* f32 = nullptr;
     const uint16_t* bf16 = nullptr;
     const BlockQ8_0* q8_0 = nullptr;
@@ -75,7 +67,7 @@ struct ActivationView {
 static_assert(std::is_trivially_copyable_v<ActivationView>);
 
 struct QuantMatvecArgs {
-    weights::ExpertFormat format = weights::ExpertFormat::q4_0;
+    weights::QuantFormat format = weights::QuantFormat::q4_0;
     const uint8_t* w_data = nullptr;
     const void* w_scale = nullptr;
     const uint16_t* w_svh = nullptr;

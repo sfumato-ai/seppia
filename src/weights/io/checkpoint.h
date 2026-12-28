@@ -1,7 +1,7 @@
 #pragma once
 
-#include "core/gguf.h"
-#include "core/safetensors.h"
+#include "weights/io/gguf.h"
+#include "weights/io/safetensors.h"
 #include "seppia/weights.h"
 
 #include <array>
@@ -16,11 +16,11 @@
 #include <variant>
 #include <vector>
 
-namespace seppia::pack {
+namespace seppia::weights::pack {
 class PackFile;
-}  // namespace seppia::pack
+}  // namespace seppia::weights::pack
 
-namespace seppia::checkpoint {
+namespace seppia::weights::checkpoint {
 
 bool is_gguf_file(const std::filesystem::path& path);
 bool is_mmproj_gguf(std::string_view lower_filename) noexcept;
@@ -176,4 +176,4 @@ class Bundle {
     safetensors::StringMap<std::size_t> index_;
 };
 
-}  // namespace seppia::checkpoint
+}  // namespace seppia::weights::checkpoint

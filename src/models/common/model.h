@@ -286,7 +286,7 @@ inline void init_perf_gates(const gpu::Facts& facts, const gpu::Paths& paths, bo
                             bool has_s8tc_moe, bool is_moe = true) {
     auto& ps = perf::state();
     ps.decode_graph.hit(graphs_enabled, "disabled by config", false);
-    const bool l2_on = (paths.l2_hints == gpu::L2HintMode::evict_first) &&
+    const bool l2_on = (paths.l2_evict_first) &&
                        facts.has_l2_evict_first && facts.has_l2_hints_compiled;
     const std::string_view l2_mode = l2_on ? std::string_view("cache_hint") : std::string_view{};
     ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(facts), false, l2_mode);

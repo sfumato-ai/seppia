@@ -5,7 +5,7 @@
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/head/pruned_unembed.h"
 #include "models/common/batch.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #include "models/muse_glimmer/kernels.h"
 #include "seppia/engine.h"
 #include "seppia/kv.h"
@@ -125,8 +125,8 @@ inline PrefillIoLayout layout_prefill_io(int target, int hidden) noexcept {
         static_cast<std::size_t>(std::max(1, hidden)) * sizeof(uint16_t);
     Bump pb;
     PrefillIoLayout l{};
-    l.tok_off = model::bump_offset(pb, static_cast<std::size_t>(rows) * sizeof(int32_t));
-    l.emb_off = model::bump_offset(pb, static_cast<std::size_t>(rows) * row_bytes);
+    l.tok_off = weights::bump_offset(pb, static_cast<std::size_t>(rows) * sizeof(int32_t));
+    l.emb_off = weights::bump_offset(pb, static_cast<std::size_t>(rows) * row_bytes);
     l.total_bytes = pb.offset;
     return l;
 }
@@ -406,8 +406,8 @@ inline std::size_t estimate_swa_stash_arena_bytes(const ArchParams& arch) noexce
 
 inline std::size_t estimate_slot_meta_fixed_bytes() noexcept {
     Bump mb;
-    (void)model::bump_offset(mb, k_max_step_rows * sizeof(int32_t));
-    (void)model::bump_offset(mb, kernels::k_max_batch_tree_slots * sizeof(kernels::TreeSpec));
+    (void)weights::bump_offset(mb, k_max_step_rows * sizeof(int32_t));
+    (void)weights::bump_offset(mb, kernels::k_max_batch_tree_slots * sizeof(kernels::TreeSpec));
     return mb.offset;
 }
 
@@ -421,28 +421,28 @@ inline std::size_t estimate_fixed_io_arena_bytes(const ArchParams& arch) noexcep
     const std::size_t head_counter_bytes = std::max<std::size_t>(head_ws.counter_bytes, 256);
 
     Bump fb;
-    (void)model::bump_offset(fb, sizeof(StepInDev));
-    (void)model::bump_offset(fb, 2u * sizeof(int64_t));
-    (void)model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
+    (void)weights::bump_offset(fb, sizeof(StepInDev));
+    (void)weights::bump_offset(fb, 2u * sizeof(int64_t));
+    (void)weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
                                      static_cast<std::size_t>(hidden) * sizeof(uint16_t));
-    (void)model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
+    (void)weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
                                      static_cast<std::size_t>(hidden) * sizeof(uint16_t));
-    (void)model::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) *
+    (void)weights::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) *
                                      static_cast<std::size_t>(v) * sizeof(float));
-    (void)model::bump_offset(fb, k_max_step_rows * sizeof(int32_t));
-    (void)model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
+    (void)weights::bump_offset(fb, k_max_step_rows * sizeof(int32_t));
+    (void)weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
                                      kernels::head::pruned::k_max_top_k * sizeof(int32_t));
-    (void)model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
+    (void)weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
                                      kernels::head::pruned::k_max_top_k * sizeof(float));
-    (void)model::bump_offset(fb, sizeof(kernels::head::AcceptResult));
-    (void)model::bump_offset(fb, head_scratch_bytes);
-    (void)model::bump_offset(fb, head_counter_bytes);
-    (void)model::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) *
+    (void)weights::bump_offset(fb, sizeof(kernels::head::AcceptResult));
+    (void)weights::bump_offset(fb, head_scratch_bytes);
+    (void)weights::bump_offset(fb, head_counter_bytes);
+    (void)weights::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) *
                                      static_cast<std::size_t>(bitmask_stride_words) *
                                      sizeof(uint32_t));
-    (void)model::bump_offset(fb, sizeof(kernels::TreeSpec));
-    (void)model::bump_offset(fb, sizeof(kernels::TreeCommit));
-    (void)model::bump_offset(fb, kernels::k_max_commit_tokens * sizeof(int32_t));
+    (void)weights::bump_offset(fb, sizeof(kernels::TreeSpec));
+    (void)weights::bump_offset(fb, sizeof(kernels::TreeCommit));
+    (void)weights::bump_offset(fb, kernels::k_max_commit_tokens * sizeof(int32_t));
     return fb.offset;
 }
 

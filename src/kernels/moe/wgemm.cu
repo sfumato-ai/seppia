@@ -23,10 +23,10 @@ struct WgemmArgs {
     int k = 0;
 };
 
-template <ExpertFormat k_fmt>
+template <QuantFormat k_fmt>
 __device__ __forceinline__ void decode_kquant_chunk32_lane4(const uint8_t* row_data, int chunk32,
                                                             int c, uint32_t (&b_out)[4]) {
-    if constexpr (k_fmt == ExpertFormat::q2_k) {
+    if constexpr (k_fmt == QuantFormat::q2_k) {
         const int sb = chunk32 >> 3;
         const int sub = chunk32 & 7;
         const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockQ2_K);
@@ -52,7 +52,7 @@ __device__ __forceinline__ void decode_kquant_chunk32_lane4(const uint8_t* row_d
             b_out[p] = pack_bf16x2(fmaf(dl, static_cast<float>(q0), ml),
                                    fmaf(dl, static_cast<float>(q1), ml));
         }
-    } else if constexpr (k_fmt == ExpertFormat::q3_k) {
+    } else if constexpr (k_fmt == QuantFormat::q3_k) {
         const int sb = chunk32 >> 3;
         const int sub = chunk32 & 7;
         const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockQ3_K);
@@ -73,8 +73,8 @@ __device__ __forceinline__ void decode_kquant_chunk32_lane4(const uint8_t* row_d
             const int q1 = static_cast<int>((q[l1] >> shift) & 3u) - ((hm[l1] & m_bit) ? 0 : 4);
             b_out[p] = pack_bf16x2(ds * static_cast<float>(q0), ds * static_cast<float>(q1));
         }
-    } else if constexpr (k_fmt == ExpertFormat::q4_k || k_fmt == ExpertFormat::q5_k) {
-        constexpr bool k_q5 = (k_fmt == ExpertFormat::q5_k);
+    } else if constexpr (k_fmt == QuantFormat::q4_k || k_fmt == QuantFormat::q5_k) {
+        constexpr bool k_q5 = (k_fmt == QuantFormat::q5_k);
         const int sb = chunk32 >> 3;
         const int sub = chunk32 & 7;
         const uint8_t* blk = row_data + static_cast<std::size_t>(sb) *
@@ -128,11 +128,11 @@ __device__ __forceinline__ void decode_kquant_chunk32_lane4(const uint8_t* row_d
     }
 }
 
-__host__ __device__ constexpr bool is_iq_lane4_format(ExpertFormat fmt) noexcept {
-    return fmt == ExpertFormat::iq1_s || fmt == ExpertFormat::iq1_m ||
-           fmt == ExpertFormat::iq2_xxs || fmt == ExpertFormat::iq2_xs ||
-           fmt == ExpertFormat::iq2_s || fmt == ExpertFormat::iq3_xxs ||
-           fmt == ExpertFormat::iq3_s;
+__host__ __device__ constexpr bool is_iq_lane4_format(QuantFormat fmt) noexcept {
+    return fmt == QuantFormat::iq1_s || fmt == QuantFormat::iq1_m ||
+           fmt == QuantFormat::iq2_xxs || fmt == QuantFormat::iq2_xs ||
+           fmt == QuantFormat::iq2_s || fmt == QuantFormat::iq3_xxs ||
+           fmt == QuantFormat::iq3_s;
 }
 
 __device__ __forceinline__ void decode_mxfp4_col_g32_chunk32_lane4(const uint8_t* codes, int e,
@@ -166,7 +166,7 @@ __device__ __forceinline__ void decode_mxfp4_col_g32_chunk32_lane4(const uint8_t
     }
 }
 
-template <int kH, int kI, ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_k,
+template <int kH, int kI, QuantFormat k_fmt, WgemmMode k_mode, bool k_split, int k_k,
           int k_tm, bool k_softcap, bool k_has_delta = false, bool k_s8tc = false,
           bool k_nongated = false, bool k_col_g32 = false>
 __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
@@ -271,18 +271,18 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
                 }
             };
             if constexpr (!k_s8tc &&
-                          (k_fmt == ExpertFormat::q2_k || k_fmt == ExpertFormat::q3_k ||
-                           k_fmt == ExpertFormat::q4_k || k_fmt == ExpertFormat::q5_k ||
-                           k_fmt == ExpertFormat::q6_k || k_fmt == ExpertFormat::mxfp4 ||
+                          (k_fmt == QuantFormat::q2_k || k_fmt == QuantFormat::q3_k ||
+                           k_fmt == QuantFormat::q4_k || k_fmt == QuantFormat::q5_k ||
+                           k_fmt == QuantFormat::q6_k || k_fmt == QuantFormat::mxfp4 ||
                            is_iq_lane4_format(k_fmt))) {
                 uint32_t b_lane[2][4];
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
                     const uint8_t* row_ptr = g.codes + global_row[nt] * rb;
-                    if constexpr (k_fmt == ExpertFormat::mxfp4 && k_col_g32) {
+                    if constexpr (k_fmt == QuantFormat::mxfp4 && k_col_g32) {
                         decode_mxfp4_col_g32_chunk32_lane4(g.codes, e, local_row[nt], ne, k_cols,
                                                            chunk32, c, b_lane[nt]);
-                    } else if constexpr (k_fmt == ExpertFormat::mxfp4) {
+                    } else if constexpr (k_fmt == QuantFormat::mxfp4) {
                         decode_mxfp4_chunk32_lane4(row_ptr, chunk32, c, b_lane[nt]);
                     } else if constexpr (is_iq_lane4_format(k_fmt)) {
                         decode_iq_chunk32_lane4<k_fmt>(row_ptr, chunk32, c, b_lane[nt]);
@@ -329,7 +329,7 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
     }
 
     const float wf =
-        (k_fmt != ExpertFormat::nvfp4 && !k_col_g32) ? expert_factor(g.factors, e) : 1.0f;
+        (k_fmt != QuantFormat::nvfp4 && !k_col_g32) ? expert_factor(g.factors, e) : 1.0f;
 
 #pragma unroll
     for (int mt = 0; mt < k_tm / 16; ++mt) {
@@ -404,10 +404,10 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
     }
 }
 
-template <int kH, int kI, ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_k,
+template <int kH, int kI, QuantFormat k_fmt, WgemmMode k_mode, bool k_split, int k_k,
           int k_tm, bool k_softcap>
 #if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
-__global__ void __launch_bounds__(k_nt, (k_tm <= 32 && k_fmt != ExpertFormat::q5_1) ? 2 : 1)
+__global__ void __launch_bounds__(k_nt, (k_tm <= 32 && k_fmt != QuantFormat::q5_1) ? 2 : 1)
 #else
 __global__ void __launch_bounds__(k_nt, k_tm <= 32 ? 2 : 1)
 #endif
@@ -415,28 +415,28 @@ wgemm_generic_kernel(const WgemmArgs g) {
     wgemm_generic_body<kH, kI, k_fmt, k_mode, k_split, k_k, k_tm, k_softcap>(g);
 }
 
-template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap>
+template <QuantFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap>
 __global__ void __launch_bounds__(k_nt, 1) wgemm_generic_runtime_kernel(const WgemmArgs g) {
     wgemm_generic_body<0, 0, k_fmt, k_mode, k_split, 0, k_tm, k_softcap, false>(g);
 }
 
-template <ExpertFormat k_fmt, int k_tm>
+template <QuantFormat k_fmt, int k_tm>
 __global__ void __launch_bounds__(k_nt, 1) wgemm_generic_nongated_kernel(const WgemmArgs g) {
     wgemm_generic_body<0, 0, k_fmt, WgemmMode::up, false, 0, k_tm, false, false, false, true>(g);
 }
 
-template <ExpertFormat k_fmt, int k_tm>
+template <QuantFormat k_fmt, int k_tm>
 __global__ void __launch_bounds__(k_nt, 1) wgemm_generic_s8tc_nongated_kernel(const WgemmArgs g) {
     wgemm_generic_body<0, 0, k_fmt, WgemmMode::up, false, 0, k_tm, false, false, true, true>(g);
 }
 
-template <ExpertFormat k_fmt, bool k_split, int k_tm, bool k_softcap>
+template <QuantFormat k_fmt, bool k_split, int k_tm, bool k_softcap>
 __global__ void __launch_bounds__(k_nt, 1)
 wgemm_generic_lora_kernel(const WgemmArgs g, const float2* __restrict__ delta_gu) {
     wgemm_generic_body<0, 0, k_fmt, WgemmMode::up, k_split, 0, k_tm, k_softcap, true>(g, delta_gu);
 }
 
-template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap,
+template <QuantFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap,
           bool k_has_delta>
 __global__ void __launch_bounds__(k_nt, 1)
 wgemm_generic_s8tc_kernel(const WgemmArgs g, const float2* __restrict__ delta_gu) {
@@ -568,7 +568,7 @@ wgemm_q6k_bf16_kernel(const WgemmArgs g) {
     const int n_tile = blk % ntiles_n;
     const int n0 = n_tile * k_tn;
 
-    const int row_bytes = static_cast<int>(expert_row_bytes(ExpertFormat::q6_k, k_cols));
+    const int row_bytes = static_cast<int>(expert_row_bytes(QuantFormat::q6_k, k_cols));
     const uint8_t* wbase0 = nullptr;
     const uint8_t* wbase1 = nullptr;
     if constexpr (k_is_up && k_split) {
@@ -697,7 +697,7 @@ void launch_wgemm_q6k_bf16(bool split, int tr, int grid, cudaStream_t stream, co
     }
 }
 
-template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap>
+template <QuantFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap>
 void launch_wgemm_bf16_s8tc_typed(int grid, cudaStream_t stream, const WgemmArgs& g,
                                   const float2* delta_gu) {
     if constexpr (k_mode == WgemmMode::up) {
@@ -716,11 +716,11 @@ void launch_wgemm_bf16_s8tc_typed(int grid, cudaStream_t stream, const WgemmArgs
 template <int k_tm>
 __global__ void __launch_bounds__(k_nt, k_tm <= 32 ? 2 : 1)
 wgemm_mxfp4_col_g32_down_kernel(const WgemmArgs g) {
-    wgemm_generic_body<0, 0, ExpertFormat::mxfp4, WgemmMode::down, false, 0, k_tm, false, false,
+    wgemm_generic_body<0, 0, QuantFormat::mxfp4, WgemmMode::down, false, 0, k_tm, false, false,
                        false, false, true>(g);
 }
 
-template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_softcap>
+template <QuantFormat k_fmt, WgemmMode k_mode, bool k_softcap>
 void launch_wgemm_bf16_s8tc_fmt(bool split, int tr, int grid, cudaStream_t stream,
                                 const WgemmArgs& g, const float2* delta_gu) {
     for_bools(
@@ -735,7 +735,7 @@ void launch_wgemm_bf16_s8tc_fmt(bool split, int tr, int grid, cudaStream_t strea
 
 template <int kH, int kI, WgemmMode k_mode, bool k_softcap>
 void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
-                    ExpertFormat fmt, GateUpLayout layout, ExpertLayout exp_layout,
+                    QuantFormat fmt, GateUpLayout layout, ExpertLayout exp_layout,
                     const uint16_t* a_bf16, int tokens, const RouteWork& work, uint16_t* out_bf16,
                     cudaStream_t stream, const char* tag, const float2* delta_gu = nullptr) {
     constexpr bool k_is_up = k_mode == WgemmMode::up;
@@ -747,7 +747,7 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
                      work.tiles_n != nullptr && work.tiles != nullptr &&
                      (k_is_up ? work.pair_token != nullptr : work.pair_dst != nullptr),
                  tag);
-    SEPPIA_CHECK(fmt != ExpertFormat::exl3, tag);
+    SEPPIA_CHECK(fmt != QuantFormat::exl3, tag);
     if constexpr (k_is_up) {
         SEPPIA_CHECK(is_supported_moe_act_layout(layout, work.shape.act), tag);
         if (layout == GateUpLayout::nongated) {
@@ -763,17 +763,17 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
                              : supports_moe_s8tc(fmt, work.shape.hidden, work.shape.inter),
                      tag);
     }
-    if (fmt == ExpertFormat::nvfp4) {
+    if (fmt == QuantFormat::nvfp4) {
         SEPPIA_CHECK(scales != nullptr && factors != nullptr, tag);
-    } else if (fmt == ExpertFormat::mxfp8) {
+    } else if (fmt == QuantFormat::mxfp8) {
         SEPPIA_CHECK(scales != nullptr, tag);
-    } else if (fmt == ExpertFormat::mxfp8_block32) {
+    } else if (fmt == QuantFormat::mxfp8_block32) {
         SEPPIA_CHECK(scales != nullptr, tag);
         SEPPIA_CHECK((work.shape.hidden % 32) == 0 && (work.shape.inter % 32) == 0, tag);
         if constexpr (k_is_up) {
             SEPPIA_CHECK(layout != GateUpLayout::interleaved, tag);
         }
-    } else if (fmt == ExpertFormat::fp8_block) {
+    } else if (fmt == QuantFormat::fp8_block) {
         SEPPIA_CHECK(scales != nullptr, tag);
         SEPPIA_CHECK((work.shape.hidden % 128) == 0 && (work.shape.inter % 128) == 0, tag);
         if constexpr (k_is_up) {
@@ -832,7 +832,7 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
 
     if constexpr (!k_is_up) {
         if (exp_layout == ExpertLayout::mxfp4_col_g32) {
-            SEPPIA_CHECK(fmt == ExpertFormat::mxfp4 && factors == nullptr &&
+            SEPPIA_CHECK(fmt == QuantFormat::mxfp4 && factors == nullptr &&
                              (work.shape.hidden % 128) == 0,
                          tag);
             dispatch_bool(tr == 32, [&](auto tr32_c) {
@@ -846,7 +846,7 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
     }
 
     const int ne = k_is_up ? w13_rows(layout, work.shape.inter) : work.shape.hidden;
-    if (delta_gu == nullptr && fmt == ExpertFormat::q6_k && (ne % k_tn) == 0 &&
+    if (delta_gu == nullptr && fmt == QuantFormat::q6_k && (ne % k_tn) == 0 &&
         (k_val % 256) == 0) {
         launch_wgemm_q6k_bf16<k_mode, k_softcap>(split, tr, grid, stream, g);
         return;
@@ -891,13 +891,13 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
 
 void wgemm_gate_up(const Expert& expert, const uint16_t* x_bf16, int tokens,
                    const RouteWork& work, uint16_t* act_bf16, const LaunchConfig&,
-                   cudaStream_t stream, const float2* delta_gu) {
+                   cudaStream_t stream, const Float2* delta_gu) {
     dispatch_wgemm_shape<WgemmMode::up>(work.shape, [&](auto h_c, auto i_c, auto soft_c) {
         run_wgemm_bf16<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
                        WgemmMode::up, std::decay_t<decltype(soft_c)>::value>(
             expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
             expert.w13_layout, x_bf16, tokens, work, act_bf16, stream,
-            "moe::wgemm_gate_up: invalid args", delta_gu);
+            "moe::wgemm_gate_up: invalid args", as_float2(delta_gu));
     });
 }
 
@@ -913,7 +913,7 @@ void wgemm_down(const Expert& expert, const uint16_t* act_bf16, int tokens,
 }
 
 #ifndef SEPPIA_HAS_SM120A
-bool wgemm_nvfp4_supported(ExpertFormat, GateUpLayout, bool, const LaunchConfig&,
+bool wgemm_nvfp4_supported(QuantFormat, GateUpLayout, bool, const LaunchConfig&,
                            const Shape&) noexcept {
     return false;
 }
@@ -932,7 +932,7 @@ void wgemm_down_nvfp4(const Expert&, const uint8_t*, const uint8_t*, const float
     SEPPIA_CHECK(false, "moe::wgemm_down_nvfp4: requires sm_120a/sm_120f build");
 }
 
-bool wgemm_mxfp4_supported(ExpertFormat, GateUpLayout, bool, const LaunchConfig&,
+bool wgemm_mxfp4_supported(QuantFormat, GateUpLayout, bool, const LaunchConfig&,
                            const Shape&) noexcept {
     return false;
 }
@@ -951,7 +951,7 @@ void wgemm_down_mxfp4(const Expert&, const uint8_t*, const uint8_t*, int, const 
     SEPPIA_CHECK(false, "moe::wgemm_down_mxfp4: requires sm_120a/sm_120f build");
 }
 
-bool wgemm_mxfp4_w4a8_supported(ExpertFormat, GateUpLayout, bool, const LaunchConfig&,
+bool wgemm_mxfp4_w4a8_supported(QuantFormat, GateUpLayout, bool, const LaunchConfig&,
                                 const Shape&) noexcept {
     return false;
 }
@@ -967,7 +967,7 @@ void wgemm_down_mxfp4_w4a8(const Expert&, const uint8_t*, const uint8_t*, int, c
     SEPPIA_CHECK(false, "moe::wgemm_down_mxfp4_w4a8: requires sm_120a/sm_120f build");
 }
 
-bool wgemm_mxfp8_120a_supported(ExpertFormat, GateUpLayout, bool, const LaunchConfig&,
+bool wgemm_mxfp8_120a_supported(QuantFormat, GateUpLayout, bool, const LaunchConfig&,
                                 const Shape&) noexcept {
     return false;
 }

@@ -2,7 +2,7 @@
 
 #include "core/check.h"
 #include "core/math.h"
-#include "kernels/common/s8tc_moe_layout.h"
+#include "weights/tile_layout.h"
 #include "kernels/moe/decode_formats.cuh"
 
 #include <cuda_bf16.h>
@@ -323,15 +323,15 @@ __device__ __forceinline__ void build_s8tc_worklist_cta256(
     }
 }
 
-template <ExpertFormat k_fmt, bool k_m1, int BT, class LoadBFn, class LoadDsFn>
+template <QuantFormat k_fmt, bool k_m1, int BT, class LoadBFn, class LoadDsFn>
 __device__ __forceinline__ void s8tc_mma_sub_q4_iq4(
     int blk, uint32_t qx, uint32_t qy,
-    const std::conditional_t<k_fmt == ExpertFormat::iq4_xs, uint2, uint4>& h0,
-    const std::conditional_t<k_fmt == ExpertFormat::iq4_xs, uint2, uint4>& h1, float2 dm0, float2 dm1,
+    const std::conditional_t<k_fmt == QuantFormat::iq4_xs, uint2, uint4>& h0,
+    const std::conditional_t<k_fmt == QuantFormat::iq4_xs, uint2, uint4>& h1, float2 dm0, float2 dm1,
     uint32_t sh0, uint32_t sh1, int sub, LoadBFn&& load_b, LoadDsFn&& load_ds,
     float (&acc)[BT][4]) {
     uint32_t a_op[4];
-    if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+    if constexpr (k_fmt == QuantFormat::iq4_xs) {
         a_op[0] = iq4_lo_to_s8x4(qx);
         a_op[1] = iq4_lo_to_s8x4(qy);
         a_op[2] = iq4_hi_to_s8x4(qx);
@@ -348,7 +348,7 @@ __device__ __forceinline__ void s8tc_mma_sub_q4_iq4(
     float d1 = 0.0f;
     float mn1 = 0.0f;
     if constexpr (BT > 1) {
-        if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+        if constexpr (k_fmt == QuantFormat::iq4_xs) {
             d0 = decode_iq4xs_subblock(h0.y, sh0, dm0.x, sub);
             d1 = decode_iq4xs_subblock(h1.y, sh1, dm1.x, sub);
         } else {
@@ -367,7 +367,7 @@ __device__ __forceinline__ void s8tc_mma_sub_q4_iq4(
         float2 xd1{};
         load_ds(bt, blk, xd0, xd1);
         if constexpr (BT == 1) {
-            if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+            if constexpr (k_fmt == QuantFormat::iq4_xs) {
                 d0 = decode_iq4xs_subblock(h0.y, sh0, dm0.x, sub);
                 d1 = decode_iq4xs_subblock(h1.y, sh1, dm1.x, sub);
             } else {
@@ -375,7 +375,7 @@ __device__ __forceinline__ void s8tc_mma_sub_q4_iq4(
                 decode_q4k_subblock(h1, sub, dm1, d1, mn1);
             }
         }
-        if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+        if constexpr (k_fmt == QuantFormat::iq4_xs) {
             acc[bt][0] = fmaf(d0 * xd0.x, static_cast<float>(d_int[0]), acc[bt][0]);
             acc[bt][2] = fmaf(d1 * xd0.x, static_cast<float>(d_int[2]), acc[bt][2]);
             if constexpr (!k_m1) {
@@ -397,13 +397,13 @@ __device__ __forceinline__ void s8tc_mma_sub_q4_iq4(
     }
 }
 
-template <ExpertFormat k_fmt, bool k_m1, int BT, l2::Evict E, class LoadBFn, class LoadDsFn>
+template <QuantFormat k_fmt, bool k_m1, int BT, l2::Evict E, class LoadBFn, class LoadDsFn>
 __device__ __forceinline__ void s8tc_mma_tile_sb_bt(const uint8_t* __restrict__ tile_ptr, int sb,
                                                     int lane, int gid, LoadBFn&& load_b,
                                                     LoadDsFn&& load_ds, float (&acc)[BT][4]) {
     static_assert(BT == 1 || BT == 2);
     const uint64_t pol = l2::policy<E>();
-    if constexpr (k_fmt == ExpertFormat::q2_k) {
+    if constexpr (k_fmt == QuantFormat::q2_k) {
         const auto* tile = reinterpret_cast<const MoeS8tcTileQ2_K*>(tile_ptr);
         const uint32_t dm0_raw = __ldg(&tile->dm[gid]);
         const uint32_t dm1_raw = __ldg(&tile->dm[gid + 8]);
@@ -496,7 +496,7 @@ __device__ __forceinline__ void s8tc_mma_tile_sb_bt(const uint8_t* __restrict__ 
             }
         }
         return;
-    } else if constexpr (k_fmt == ExpertFormat::q3_k) {
+    } else if constexpr (k_fmt == QuantFormat::q3_k) {
         const auto* tile = reinterpret_cast<const MoeS8tcTileQ3_K*>(tile_ptr);
         const float d_r0 = quant_f16_to_f32(__ldg(&tile->d[gid]));
         const float d_r1 = quant_f16_to_f32(__ldg(&tile->d[gid + 8]));
@@ -566,14 +566,14 @@ __device__ __forceinline__ void s8tc_mma_tile_sb_bt(const uint8_t* __restrict__ 
         return;
     } else {
         const auto* tile = reinterpret_cast<const MoeS8tcTile<k_fmt>*>(tile_ptr);
-        using HdrU = std::conditional_t<k_fmt == ExpertFormat::iq4_xs, uint2, uint4>;
+        using HdrU = std::conditional_t<k_fmt == QuantFormat::iq4_xs, uint2, uint4>;
         const HdrU h0 = __ldg(reinterpret_cast<const HdrU*>(&tile->hdr[gid]));
         const HdrU h1 = __ldg(reinterpret_cast<const HdrU*>(&tile->hdr[gid + 8]));
         float2 dm0{};
         float2 dm1{};
         uint32_t sh0 = 0u;
         uint32_t sh1 = 0u;
-        if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+        if constexpr (k_fmt == QuantFormat::iq4_xs) {
             dm0.x = quant_f16_to_f32(static_cast<uint16_t>(h0.x & 0xFFFFu));
             dm1.x = quant_f16_to_f32(static_cast<uint16_t>(h1.x & 0xFFFFu));
             sh0 = h0.x >> 16;
@@ -595,7 +595,7 @@ __device__ __forceinline__ void s8tc_mma_tile_sb_bt(const uint8_t* __restrict__ 
     }
 }
 
-template <ExpertFormat k_fmt, bool k_m1, l2::Evict E, class LoadBFn, class LoadDsFn>
+template <QuantFormat k_fmt, bool k_m1, l2::Evict E, class LoadBFn, class LoadDsFn>
 __device__ __forceinline__ void s8tc_mma_tile_sb(const uint8_t* __restrict__ tile_ptr, int sb,
                                                  int lane, int gid, LoadBFn&& load_b,
                                                  LoadDsFn&& load_ds, float (&acc)[4]) {
@@ -609,7 +609,7 @@ __device__ __forceinline__ void s8tc_mma_tile_sb(const uint8_t* __restrict__ til
     acc[3] = acc1[0][3];
 }
 
-template <ExpertFormat k_fmt, bool k_m1, l2::Evict E, class LoadBFn, class LoadDsFn>
+template <QuantFormat k_fmt, bool k_m1, l2::Evict E, class LoadBFn, class LoadDsFn>
 __device__ __forceinline__ void s8tc_mma_strip(const uint8_t* __restrict__ w_strip, int sb_start,
                                                int sb_step, int n_sb, int lane, int gid,
                                                LoadBFn&& load_b, LoadDsFn&& load_ds,

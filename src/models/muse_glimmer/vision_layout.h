@@ -31,7 +31,7 @@ struct VisionLinearSlot {
     std::size_t bias_off = 0;
     int rows = 0;
     int cols = 0;
-    weights::DenseFormat format = weights::DenseFormat::bf16;
+    weights::QuantFormat format = weights::QuantFormat::bf16;
     float global_scale = 1.0f;
     bool has_scales = false;
     bool has_bias = false;
@@ -44,8 +44,9 @@ struct VisionLinearSlot {
         d.cols = cols;
         d.format = format;
         d.global_scale = global_scale;
-        if (format == weights::DenseFormat::nvfp4) {
-            d.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+        if (format == weights::QuantFormat::nvfp4) {
+            d.act.decode = weights::ActMode::a16;
+            d.act.prefill = weights::ActMode::a16;
         }
         return d;
     }
@@ -82,6 +83,10 @@ struct VisionLayout : vision_host::TowerLayout {
     VisionLinearSlot adapter_fc1{};
     VisionLinearSlot adapter_fc2{};
     VisionLinearSlot vision_proj{};
+
+    constexpr vision_host::Layout footprint() const {
+        return {total_bytes, stage().total_bytes, std::nullopt};
+    }
 };
 
 struct ResolvedLinear {
@@ -89,7 +94,7 @@ struct ResolvedLinear {
     std::string scale_name;
     std::string scale2_name;
     std::string bias_name;
-    weights::DenseFormat format = weights::DenseFormat::bf16;
+    weights::QuantFormat format = weights::QuantFormat::bf16;
     bool invert_global = false;
     bool is_mxfp8 = false;
     bool is_raw_quant = false;
@@ -117,7 +122,7 @@ struct VisionWeightPlan {
     ResolvedLinear ep_fc1, ep_fc2, ep_proj;
 };
 
-VisionWeightPlan plan_vision_weights(const checkpoint::Bundle& bundle, const VisionConfig& cfg,
+VisionWeightPlan plan_vision_weights(const weights::checkpoint::Bundle& bundle, const VisionConfig& cfg,
                                      int llm_hidden);
 
 }  // namespace seppia::models::muse_glimmer

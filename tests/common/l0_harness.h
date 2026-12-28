@@ -8,7 +8,7 @@
 #include "cuda/stream.h"
 #include "gpu_support.h"
 #include "kernels/common/quant_blocks.cuh"
-#include "models/common/nvfp4_reorder.h"
+#include "weights/nvfp4_reorder.h"
 #include "seppia/gpu.h"
 #include "seppia/weights.h"
 #include "test_support.h"
@@ -648,8 +648,8 @@ inline bool check_dp4a_parity(const char* what, const std::vector<float>& got,
     return ok;
 }
 
-inline weights::Storage gguf_storage_of(weights::DenseFormat fmt) {
-    using F = weights::DenseFormat;
+inline weights::Storage gguf_storage_of(weights::QuantFormat fmt) {
+    using F = weights::QuantFormat;
     using S = weights::Storage;
     switch (fmt) {
         case F::q4_0: return S::q4_0;
@@ -673,36 +673,7 @@ inline weights::Storage gguf_storage_of(weights::DenseFormat fmt) {
         case F::iq2_s: return S::iq2_s;
         case F::iq3_xxs: return S::iq3_xxs;
         case F::iq3_s: return S::iq3_s;
-        default: throw std::invalid_argument("unexpected gguf dense format");
-    }
-}
-
-inline weights::Storage gguf_storage_of(weights::ExpertFormat fmt) {
-    using F = weights::ExpertFormat;
-    using S = weights::Storage;
-    switch (fmt) {
-        case F::q4_0: return S::q4_0;
-        case F::q5_0: return S::q5_0;
-        case F::q2_k: return S::q2_k;
-        case F::q3_k: return S::q3_k;
-        case F::q4_k: return S::q4_k;
-        case F::q5_k: return S::q5_k;
-        case F::q6_k: return S::q6_k;
-        case F::q8_0: return S::q8_0;
-        case F::iq4_nl: return S::iq4_nl;
-        case F::iq4_xs: return S::iq4_xs;
-        case F::mxfp4: return S::mxfp4;
-        case F::q4_1: return S::q4_1;
-        case F::q5_1: return S::q5_1;
-        case F::q2_0: return S::q2_0;
-        case F::iq1_s: return S::iq1_s;
-        case F::iq1_m: return S::iq1_m;
-        case F::iq2_xxs: return S::iq2_xxs;
-        case F::iq2_xs: return S::iq2_xs;
-        case F::iq2_s: return S::iq2_s;
-        case F::iq3_xxs: return S::iq3_xxs;
-        case F::iq3_s: return S::iq3_s;
-        default: throw std::invalid_argument("unexpected gguf expert format");
+        default: throw std::invalid_argument("unexpected gguf quant format");
     }
 }
 
@@ -920,7 +891,7 @@ inline void fill_gguf_row(Rng& rng, weights::Storage st, uint8_t* rp, int cols, 
 struct DenseMat {
     int rows = 0;
     int cols = 0;
-    weights::DenseFormat fmt = weights::DenseFormat::bf16;
+    weights::QuantFormat fmt = weights::QuantFormat::bf16;
     int group_elems = 0;
     bool has_zeros = false;
     float global_scale = 1.0f;
@@ -966,7 +937,7 @@ inline std::span<const uint8_t> as_bytes_vec(const std::vector<T>& v) noexcept {
                                     v.size() * sizeof(T));
 }
 
-inline DenseMat make_dense(Rng& rng, int rows, int cols, weights::DenseFormat fmt, double sd,
+inline DenseMat make_dense(Rng& rng, int rows, int cols, weights::QuantFormat fmt, double sd,
                            bool with_zeros = true, int dup_row_src = -1, int dup_row_dst = -1,
                            GgufProfile prof = GgufProfile::dense) {
     SEPPIA_TEST_CHECK(rows >= 0 && cols >= 0);
@@ -976,12 +947,12 @@ inline DenseMat make_dense(Rng& rng, int rows, int cols, weights::DenseFormat fm
     m.fmt = fmt;
     m.ref_vals.resize(sz(rows, cols));
 
-    if (fmt == weights::DenseFormat::bf16) {
+    if (fmt == weights::QuantFormat::bf16) {
         const auto v = randn_bf16(rng, sz(rows, cols), sd);
         for (std::size_t i = 0; i < v.size(); ++i) m.ref_vals[i] = v[i];
         m.data.emplace(as_bytes_vec(to_bf16(v)));
-    } else if (fmt == weights::DenseFormat::fp8 || fmt == weights::DenseFormat::int8) {
-        const bool is_fp8 = (fmt == weights::DenseFormat::fp8);
+    } else if (fmt == weights::QuantFormat::fp8 || fmt == weights::QuantFormat::int8) {
+        const bool is_fp8 = (fmt == weights::QuantFormat::fp8);
         std::vector<uint8_t> codes(sz(rows, cols));
         m.row_scales.resize(sz(rows));
         for (int r = 0; r < rows; ++r) {
@@ -1007,7 +978,7 @@ inline DenseMat make_dense(Rng& rng, int rows, int cols, weights::DenseFormat fm
         }
         m.data.emplace(codes);
         m.scales.emplace(as_bytes_vec(m.row_scales));
-    } else if (fmt == weights::DenseFormat::int4) {
+    } else if (fmt == weights::QuantFormat::int4) {
         m.group_elems = 128;
         m.has_zeros = with_zeros;
         const std::size_t ng = sz(cols) / 128u;
@@ -1053,8 +1024,8 @@ inline DenseMat make_dense(Rng& rng, int rows, int cols, weights::DenseFormat fm
         m.data.emplace(as_bytes_vec(words));
         m.scales.emplace(as_bytes_vec(scales));
         if (with_zeros) m.zeros.emplace(zeros);
-    } else if (fmt == weights::DenseFormat::mxfp8 || fmt == weights::DenseFormat::mxfp8_block32) {
-        const bool blk32 = (fmt == weights::DenseFormat::mxfp8_block32);
+    } else if (fmt == weights::QuantFormat::mxfp8 || fmt == weights::QuantFormat::mxfp8_block32) {
+        const bool blk32 = (fmt == weights::QuantFormat::mxfp8_block32);
         const int sc_rows = blk32 ? ((rows + 31) / 32) : rows;
         const int sc_cols = (cols + 31) / 32;
         std::vector<uint8_t> codes(sz(rows, cols));
@@ -1072,7 +1043,7 @@ inline DenseMat make_dense(Rng& rng, int rows, int cols, weights::DenseFormat fm
         }
         m.data.emplace(codes);
         m.scales.emplace(sc);
-    } else if (fmt == weights::DenseFormat::fp8_block) {
+    } else if (fmt == weights::QuantFormat::fp8_block) {
         const int sc_rows = (rows + 127) / 128;
         const int sc_cols = (cols + 127) / 128;
         std::vector<uint8_t> codes(sz(rows, cols));
@@ -1089,7 +1060,7 @@ inline DenseMat make_dense(Rng& rng, int rows, int cols, weights::DenseFormat fm
         }
         m.data.emplace(codes);
         m.scales.emplace(as_bytes_vec(sc));
-    } else if (fmt == weights::DenseFormat::nvfp4) {
+    } else if (fmt == weights::QuantFormat::nvfp4) {
         m.global_scale = 0.25f;
         const int sc_cols = cols / 16;
         std::vector<uint8_t> codes(sz(rows, cols / 2));
@@ -1127,7 +1098,7 @@ inline DenseMat make_dense(Rng& rng, int rows, int cols, weights::DenseFormat fm
                 continue;
             }
             fill_gguf_row(rng, st, rp, cols, sd, prof);
-            model::dequant_row_f32(st, rp, cols, tmp.data());
+            weights::dequant_row_f32(st, rp, cols, tmp.data());
             for (int k = 0; k < cols; ++k) m.ref_vals[sz(r, cols) + sz(k)] = tmp[sz(k)];
         }
         m.raw_host = std::move(raw);
@@ -1140,7 +1111,7 @@ inline DenseMat make_q8_split_dense(Rng& rng, int rows, int cols, double sd) {
     DenseMat m;
     m.rows = rows;
     m.cols = cols;
-    m.fmt = weights::DenseFormat::q8_0;
+    m.fmt = weights::QuantFormat::q8_0;
     m.ref_vals.resize(sz(rows, cols));
     const std::size_t n_blk = sz(rows, cols / 32);
     std::vector<uint8_t> qs(sz(rows, cols));

@@ -11,7 +11,7 @@
 #include <string_view>
 #include <type_traits>
 
-namespace seppia::gguf {
+namespace seppia::weights::gguf {
 class File;
 }
 
@@ -68,14 +68,14 @@ struct Family {
     bool (*matches_arch)(std::string_view lower_arch) noexcept = nullptr;
     ModelConfig (*default_config)() noexcept = nullptr;
     void (*parse_json)(const JsonProbeView& view, ModelConfig& cfg) = nullptr;
-    void (*parse_gguf)(const gguf::File& file, std::string_view prefix, ModelConfig& cfg) = nullptr;
+    void (*parse_gguf)(const weights::gguf::File& file, std::string_view prefix, ModelConfig& cfg) = nullptr;
     const text::ChatDialect& (*chat_dialect)() noexcept = nullptr;
     gpu::ModelFootprint (*probe_footprint)(const FootprintProbeInput& in) = nullptr;
     bool (*matches_json)(const JsonProbeView& view) noexcept = nullptr;
     Sampling (*default_sampling)() = nullptr;
     FamilyCaps caps{};
     draft::Kind (*drafter_for_path)(const std::filesystem::path&) = nullptr;
-    vision_host::Layout (*probe_vision)(const checkpoint::Bundle&, const FootprintProbeInput&) = nullptr;
+    vision_host::Layout (*probe_vision)(const weights::checkpoint::Bundle&, const FootprintProbeInput&) = nullptr;
 };
 
 static_assert(std::is_trivially_copyable_v<Family>);
@@ -100,7 +100,7 @@ void register_factory(ArchFamily family, MakeRuntimeFn factory);
 
 void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan);
 void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan,
-                          const weights::Policy& policy, weights::DenseFormat base_dense);
+                          const weights::Policy& policy, weights::QuantFormat base_dense);
 
 std::unique_ptr<Model> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan);
 

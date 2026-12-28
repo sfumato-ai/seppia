@@ -31,7 +31,7 @@ __device__ __forceinline__ void emit_swiglu_bf16_q8(float g_sum, float u_sum, ui
     if (q8_qs_out != nullptr) emit_q8_warp32(bf_bits, q8_qs_out, q8_ds_out, out_blk, lane);
 }
 
-template <weights::DenseFormat Fmt, int BT, l2::Evict Evict, int MTile = BT * 8>
+template <weights::QuantFormat Fmt, int BT, l2::Evict Evict, int MTile = BT * 8>
 #if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
 __global__ void __launch_bounds__(256, 2)
 #else
@@ -134,7 +134,7 @@ s8tc_gated_mix_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __rest
     pdl_trigger();
 }
 
-template <weights::DenseFormat Fmt, int SplitS, int BT, bool IsM1, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int SplitS, int BT, bool IsM1, l2::Evict Evict>
 __global__ void __launch_bounds__(512, (BT >= 3) ? 1 : 2)
 s8tc_gated_mix_split_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
                             const float2* __restrict__ q8_ds, const __nv_bfloat16* __restrict__ xn,
@@ -181,8 +181,8 @@ s8tc_gated_mix_split_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* 
         const RawTile<Fmt> r0 = fetch_raw_tile<Fmt, Evict>(tp, lane, gid, wpol);
         pdl_wait();
         mma_raw_tile_step<Fmt, BT, IsM1>(r0, q8_qs, q8_ds, 8, blk0, m_eff, gid, gth, acc);
-    } else if constexpr (BT >= 2 || Fmt == weights::DenseFormat::iq3_xxs ||
-                         Fmt == weights::DenseFormat::iq3_s) {
+    } else if constexpr (BT >= 2 || Fmt == weights::QuantFormat::iq3_xxs ||
+                         Fmt == weights::QuantFormat::iq3_s) {
         pdl_wait();
 #pragma unroll 1
         for (int i = 0; i < 4; ++i) {
@@ -383,7 +383,7 @@ s8tc_gated_mix_split_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* 
     pdl_trigger();
 }
 
-template <weights::DenseFormat Fmt, int BT, bool IsM1, l2::Evict Evict, int Warps = 8>
+template <weights::QuantFormat Fmt, int BT, bool IsM1, l2::Evict Evict, int Warps = 8>
 __global__ void __launch_bounds__(Warps * 32, (Warps == 16) ? ((BT >= 3) ? 1 : 2) : 3)
 s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
                           const float2* __restrict__ q8_ds, float* __restrict__ split_partial,
@@ -424,13 +424,13 @@ s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
         const uint8_t* tp =
             w_tiles + static_cast<std::size_t>(tile_idx) * static_cast<std::size_t>(n_blks) * k_tb;
         constexpr bool k_iq3 =
-            (Fmt == weights::DenseFormat::iq3_xxs || Fmt == weights::DenseFormat::iq3_s);
-        if constexpr (BT >= 2 && (k_iq3 || (BT == 4 && (Fmt == weights::DenseFormat::q3_k ||
-                                                        Fmt == weights::DenseFormat::q4_k ||
-                                                        Fmt == weights::DenseFormat::q5_k ||
-                                                        Fmt == weights::DenseFormat::q6_k ||
-                                                        Fmt == weights::DenseFormat::iq4_xs ||
-                                                        Fmt == weights::DenseFormat::iq4_nl)))) {
+            (Fmt == weights::QuantFormat::iq3_xxs || Fmt == weights::QuantFormat::iq3_s);
+        if constexpr (BT >= 2 && (k_iq3 || (BT == 4 && (Fmt == weights::QuantFormat::q3_k ||
+                                                        Fmt == weights::QuantFormat::q4_k ||
+                                                        Fmt == weights::QuantFormat::q5_k ||
+                                                        Fmt == weights::QuantFormat::q6_k ||
+                                                        Fmt == weights::QuantFormat::iq4_xs ||
+                                                        Fmt == weights::QuantFormat::iq4_nl)))) {
             pdl_wait();
 #pragma unroll 1
             for (int blk = blk_start; blk < blk1; blk += k_warps) {
@@ -634,7 +634,7 @@ s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
     pdl_trigger();
 }
 
-template <weights::DenseFormat Fmt, int BT, bool IsM1, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int BT, bool IsM1, l2::Evict Evict>
 __device__ __forceinline__ void swiglu_k_pass(const uint8_t* __restrict__ tp,
                                               const int32_t* __restrict__ q8_qs,
                                               const float2* __restrict__ q8_ds, int n_blks,
@@ -674,7 +674,7 @@ __device__ __forceinline__ void swiglu_k_pass(const uint8_t* __restrict__ tp,
     }
 }
 
-template <weights::DenseFormat Fmt, int BT, bool IsM1, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int BT, bool IsM1, l2::Evict Evict>
 __global__ void __launch_bounds__(256, (BT >= 2 ? 2 : 3))
 s8tc_swiglu_q8_kernel(const uint8_t* __restrict__ w_gate_tiles,
                       const uint8_t* __restrict__ w_up_tiles, const int32_t* __restrict__ q8_qs,
@@ -956,7 +956,7 @@ s8tc_swiglu_q8_kernel(const uint8_t* __restrict__ w_gate_tiles,
     pdl_trigger();
 }
 
-template <weights::DenseFormat Fmt, int SplitS, int BT, bool IsM1, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int SplitS, int BT, bool IsM1, l2::Evict Evict>
 void launch_gated_mix_split_one(const uint8_t* w_bytes, const int32_t* q8_qs, const float2* q8_ds,
                                 const __nv_bfloat16* xn, float* split_partial, uint32_t* split_done,
                                 uint16_t* out_bf16, uint16_t* tap, const GatedMixSpec& spec,
@@ -969,7 +969,7 @@ void launch_gated_mix_split_one(const uint8_t* w_bytes, const int32_t* q8_qs, co
                           spec.tap_col_offset, qs_o, ds_o, spec.group_dim, IsM1 ? 1 : m));
 }
 
-template <weights::DenseFormat Fmt, int SplitS, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int SplitS, l2::Evict Evict>
 void launch_gated_mix_split_bt(const uint8_t* w_bytes, const int32_t* q8_qs, const float2* q8_ds,
                                const __nv_bfloat16* xn, float* split_partial, uint32_t* split_done,
                                uint16_t* out_bf16, uint16_t* tap, const GatedMixSpec& spec,
@@ -998,7 +998,7 @@ void launch_gated_mix_split_bt(const uint8_t* w_bytes, const int32_t* q8_qs, con
     }
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 void launch_s8tc_gated_mix_fmt(const weights::Dense& w, int m, const int32_t* q8_qs,
                                const float2* q8_ds, const __nv_bfloat16* xn, float* split_partial,
                                uint32_t* split_done, uint16_t* out_bf16, int32_t* qs_o,
@@ -1051,7 +1051,7 @@ void launch_s8tc_gated_mix_fmt(const weights::Dense& w, int m, const int32_t* q8
     });
 }
 
-template <weights::DenseFormat Fmt, int BT, bool IsM1, l2::Evict Evict, int Warps = 8>
+template <weights::QuantFormat Fmt, int BT, bool IsM1, l2::Evict Evict, int Warps = 8>
 void launch_s8tc_silu_q8_one(const uint8_t* w_bytes, int rows, int cols, int m, dim3 grid,
                              const int32_t* q8_qs, const float2* q8_ds, float* split_partial,
                              uint32_t* split_done, uint16_t* silu_bf16_out, float* tail_out,
@@ -1064,7 +1064,7 @@ void launch_s8tc_silu_q8_one(const uint8_t* w_bytes, int rows, int cols, int m, 
                           spec.pre_scale, spec.tail_scale));
 }
 
-template <weights::DenseFormat Fmt, int BT, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int BT, l2::Evict Evict>
 void launch_s8tc_silu_q8_bt(const uint8_t* w_bytes, int rows, int cols, int m, dim3 grid,
                             bool use_16w, const int32_t* q8_qs, const float2* q8_ds,
                             float* split_partial, uint32_t* split_done, uint16_t* silu_bf16_out,
@@ -1081,7 +1081,7 @@ void launch_s8tc_silu_q8_bt(const uint8_t* w_bytes, int rows, int cols, int m, d
     }
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 void launch_s8tc_silu_q8_fmt(const uint8_t* w_bytes, int rows, int cols, int m, dim3 grid,
                              bool use_16w, const int32_t* q8_qs, const float2* q8_ds,
                              float* split_partial, uint32_t* split_done, uint16_t* silu_bf16_out,
@@ -1124,7 +1124,7 @@ void launch_s8tc_silu_q8_fmt(const uint8_t* w_bytes, int rows, int cols, int m, 
     });
 }
 
-template <weights::DenseFormat Fmt, int BT, bool IsM1, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int BT, bool IsM1, l2::Evict Evict>
 void launch_s8tc_swiglu_q8_one(const uint8_t* wg, const uint8_t* wu, int rows, int cols, int m,
                                dim3 grid, const int32_t* q8_qs, const float2* q8_ds,
                                float* split_partial, uint32_t* split_done, uint16_t* out_bf16,
@@ -1134,7 +1134,7 @@ void launch_s8tc_swiglu_q8_one(const uint8_t* wg, const uint8_t* wu, int rows, i
                           ds_o, rows, cols, m));
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 void launch_s8tc_swiglu_q8_fmt(const uint8_t* wg, const uint8_t* wu, int rows, int cols, int m,
                                dim3 grid, const int32_t* q8_qs, const float2* q8_ds,
                                float* split_partial, uint32_t* split_done, uint16_t* out_bf16,

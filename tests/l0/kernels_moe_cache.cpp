@@ -106,8 +106,8 @@ void test_split_fill_graph_replay(const GpuContext& ctx) {
     auto up_ready = cuda::Event::create();
     auto down_ready = cuda::Event::create();
     Rng rng(74);
-    const auto packed = [&](weights::ExpertFormat fmt, int rows) {
-        const auto spec = weights::expert_spec(fmt);
+    const auto packed = [&](weights::QuantFormat fmt, int rows) {
+        const auto spec = weights::format_spec(fmt);
         const std::size_t stride = sz(sh.hidden / spec.qk) * spec.block_bytes;
         const int count = rows * sh.experts;
         std::vector<uint8_t> data(sz(count) * stride);
@@ -125,8 +125,8 @@ void test_split_fill_graph_replay(const GpuContext& ctx) {
         return std::move(*host);
     };
     weights::Expert ex{};
-    ex.w13_format = weights::ExpertFormat::iq4_xs;
-    ex.w2_format = weights::ExpertFormat::q4_k;
+    ex.w13_format = weights::QuantFormat::iq4_xs;
+    ex.w2_format = weights::QuantFormat::q4_k;
     ex.w13_layout = ex.w2_layout = weights::ExpertLayout::s8tc_16x256;
     ex.gate_up = weights::GateUpLayout::split;
     auto up = packed(ex.w13_format, 2 * sh.inter);
@@ -251,8 +251,8 @@ void test_split_fill_event_reuse(const GpuContext& ctx) {
     auto fork_event = cuda::Event::create();
     auto join_event = cuda::Event::create();
     Rng rng(131);
-    const auto packed = [&](weights::ExpertFormat fmt, int rows) {
-        const auto spec = weights::expert_spec(fmt);
+    const auto packed = [&](weights::QuantFormat fmt, int rows) {
+        const auto spec = weights::format_spec(fmt);
         const std::size_t stride = sz(sh.hidden / spec.qk) * spec.block_bytes;
         const int count = rows * sh.experts;
         std::vector<uint8_t> data(sz(count) * stride);
@@ -270,8 +270,8 @@ void test_split_fill_event_reuse(const GpuContext& ctx) {
         return std::move(*host);
     };
     weights::Expert base_ex{};
-    base_ex.w13_format = weights::ExpertFormat::iq4_xs;
-    base_ex.w2_format = weights::ExpertFormat::q4_k;
+    base_ex.w13_format = weights::QuantFormat::iq4_xs;
+    base_ex.w2_format = weights::QuantFormat::q4_k;
     base_ex.w13_layout = base_ex.w2_layout = weights::ExpertLayout::s8tc_16x256;
     base_ex.gate_up = weights::GateUpLayout::split;
     auto up = packed(base_ex.w13_format, 2 * sh.inter);

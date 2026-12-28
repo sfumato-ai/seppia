@@ -12,7 +12,7 @@
 #include "core/math.h"
 #include "kernels/dense/dense.h"
 #include "models/common/reclaim.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #include "models/nemochonk/kernels.h"
 
 #include <cuda_bf16.h>
@@ -45,12 +45,12 @@ PrefillIoLayout layout_prefill_io(int target, int hidden) {
     const std::size_t row_bytes = checked::mul(checked::narrow<std::size_t>(hidden), sizeof(uint16_t));
     Bump pb;
     PrefillIoLayout l{};
-    l.tok_off = model::bump_offset(pb, checked::mul(static_cast<std::size_t>(rows), sizeof(int32_t)));
-    l.emb_off = model::bump_offset(pb, checked::mul(static_cast<std::size_t>(rows), row_bytes));
-    l.y_off = model::bump_offset(pb, checked::mul(static_cast<std::size_t>(rows), row_bytes));
-    l.brk_off = model::bump_offset(pb, row_bytes);
-    l.end_off = model::bump_offset(pb, row_bytes);
-    l.st_off = model::bump_offset(pb, 2u * sizeof(int32_t));
+    l.tok_off = weights::bump_offset(pb, checked::mul(static_cast<std::size_t>(rows), sizeof(int32_t)));
+    l.emb_off = weights::bump_offset(pb, checked::mul(static_cast<std::size_t>(rows), row_bytes));
+    l.y_off = weights::bump_offset(pb, checked::mul(static_cast<std::size_t>(rows), row_bytes));
+    l.brk_off = weights::bump_offset(pb, row_bytes);
+    l.end_off = weights::bump_offset(pb, row_bytes);
+    l.st_off = weights::bump_offset(pb, 2u * sizeof(int32_t));
     l.total_bytes = pb.offset;
     return l;
 }
@@ -128,8 +128,6 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                  "nemochonk::prefill: prompt exceeds max_ctx_tokens");
 
     Stream s = stream_.get();
-    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
-                                              state_->q8_workspace.bytes());
     cuda::L2PersistSuspendGuard l2_suspend(s);
     flush_pending_gdp_if_needed(s);
     VramLoan vis_loan;
@@ -167,7 +165,9 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
             }
             SEPPIA_CHECK(img.rgb != nullptr && !img.rgb->empty(),
                          "nemochonk::prefill: empty image payload");
-            enc_imgs.push_back(vision_->encode(img.rgb->data(), img.height_px, img.width_px));
+            enc_imgs.push_back(vision_->encode(
+                img.rgb->data(), img.height_px, img.width_px,
+                {state_->q8_workspace.data(), state_->q8_workspace.bytes()}));
         }
     }
 
@@ -489,7 +489,9 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                                                static_cast<std::size_t>(dim);
 
                         nn::Ctx pc = nn::Ctx::over(state_->prefill_scratch.data(),
-                                                   state_->prefill_scratch.capacity_bytes(), s);
+                                                   state_->prefill_scratch.capacity_bytes(), s, {},
+                                                   {state_->q8_workspace.data(),
+                                                    state_->q8_workspace.bytes()});
                         nn::Tensor<float> streams_t{st_ptr, cur * model_.hc_count, dim};
                         auto x_mixer = pc.alloc<__nv_bfloat16>(cur, dim);
                         auto mixer_out = pc.alloc<__nv_bfloat16>(cur, dim);
@@ -525,7 +527,9 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                                                    model_.rms_norm_eps, s);
                     if (is_last && req.wants_logits) {
                         nn::Ctx pc = nn::Ctx::over(state_->prefill_scratch.data(),
-                                                   state_->prefill_scratch.capacity_bytes(), s);
+                                                   state_->prefill_scratch.capacity_bytes(), s, {},
+                                                   {state_->q8_workspace.data(),
+                                                    state_->q8_workspace.bytes()});
                         nn::Tensor<const __nv_bfloat16> last_row{
                             chunk_y_dev +
                                 static_cast<std::size_t>(cur - 1) * static_cast<std::size_t>(dim),
@@ -597,7 +601,8 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                           static_cast<uint8_t>(model::StepKind::linear_decode), flags);
 
         nn::Ctx pc = nn::Ctx::over(state_->prefill_scratch.data(),
-                                   state_->prefill_scratch.capacity_bytes(), s);
+                                   state_->prefill_scratch.capacity_bytes(), s, {},
+                                   {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
         const bool spill_decode_chunk =
             weights_->spill_moe != nullptr && !spill_guard.is_staged();
         {

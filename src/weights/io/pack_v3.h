@@ -12,7 +12,7 @@
 #include <string_view>
 #include <vector>
 
-namespace seppia::pack {
+namespace seppia::weights::pack {
 
 inline constexpr std::size_t k_header_bytes = std::size_t{64} << 10;
 inline constexpr uint64_t k_section_align_bytes = uint64_t{2} << 20;
@@ -81,4 +81,4 @@ class PackFile {
     seppia::StringMap<std::size_t> section_index_;
 };
 
-}  // namespace seppia::pack
+}  // namespace seppia::weights::pack

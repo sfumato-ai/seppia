@@ -7,7 +7,7 @@
 namespace seppia::dflash2::kernels {
 namespace {
 
-using detail::CodebookFmt;
+using weights::QuantFormat;
 using detail::dispatch_codebook_fmt;
 using detail::dot_succ_warp;
 using detail::load_pred_h_to_smem;
@@ -255,7 +255,7 @@ __device__ __forceinline__ void fill_tree_meta(int actual_nodes, int evict_nodes
     }
 }
 
-template <CodebookFmt Fmt, int MaxNodes, bool IsSolo>
+template <QuantFormat Fmt, int MaxNodes, bool IsSolo>
 __device__ __forceinline__ void selector_tree_impl(
     const int32_t* __restrict__ cand_ids, const float* __restrict__ unary_logits,
     const __nv_bfloat16* __restrict__ h_sel, const void* __restrict__ pred_data,
@@ -626,7 +626,7 @@ __device__ __forceinline__ void selector_tree_impl(
     pdl_launch_dependents();
 }
 
-template <CodebookFmt Fmt, int MaxNodes>
+template <QuantFormat Fmt, int MaxNodes>
 __global__ void __launch_bounds__(512, 1)
 selector_tree_solo_kernel(const int32_t* __restrict__ cand_ids,
                           const float* __restrict__ unary_logits,
@@ -643,7 +643,7 @@ selector_tree_solo_kernel(const int32_t* __restrict__ cand_ids,
                                             zero_opaque);
 }
 
-template <CodebookFmt Fmt, int MaxNodes>
+template <QuantFormat Fmt, int MaxNodes>
 __global__ void __launch_bounds__(512, 1)
 selector_tree_slots_kernel(const int32_t* __restrict__ cand_ids,
                            const float* __restrict__ unary_logits,
@@ -678,7 +678,7 @@ void selector_tree(const int32_t* cand_ids, const float* unary_logits, const __n
     const bool wide = (max_nodes_tier > 16);
     dispatch_codebook_fmt(
         pred_codebook, succ_codebook, rank, [&](auto fmt_tag, const void* ps, const void* ss) {
-            constexpr CodebookFmt k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+            constexpr QuantFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
             if (wide) {
                 CUDA_CHECK(pdl_launch(selector_tree_solo_kernel<k_fmt, 64>, dim3(1), dim3(512), 0,
                                       stream, pdl, cand_ids, unary_logits, h_sel,
@@ -712,7 +712,7 @@ void selector_tree_slots(const int32_t* cand_ids, const float* unary_logits,
     const bool wide = (max_nodes_tier > 16);
     dispatch_codebook_fmt(
         pred_codebook, succ_codebook, rank, [&](auto fmt_tag, const void* ps, const void* ss) {
-            constexpr CodebookFmt k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+            constexpr QuantFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
             if (wide) {
                 CUDA_CHECK(pdl_launch(selector_tree_slots_kernel<k_fmt, 64>,
                                       dim3(static_cast<unsigned>(num_slots)), dim3(512), 0, stream,

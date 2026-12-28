@@ -525,22 +525,22 @@ void test_small_sm_gates_router_occupancy_guard(const GpuContext& ctx) {
     DeviceArray<uint16_t> d_out_bf16(static_cast<std::size_t>(k_max_g) * k_max_m * k_h);
     DeviceArray<float> d_out_f32(static_cast<std::size_t>(k_max_g) * k_max_m * k_h);
 
-    std::vector<weights::DenseFormat> fmts = {weights::DenseFormat::bf16,
-                                              weights::DenseFormat::int8};
-    if (ctx.facts.has_fp8) fmts.push_back(weights::DenseFormat::fp8);
+    std::vector<weights::QuantFormat> fmts = {weights::QuantFormat::bf16,
+                                              weights::QuantFormat::int8};
+    if (ctx.facts.has_fp8) fmts.push_back(weights::QuantFormat::fp8);
 
     const std::vector<int> sms_list = {1, 8, 16, 28, 34, 46, 48, ctx.facts.sms};
     const std::vector<gpu::GatesRouterPath> modes = {gpu::GatesRouterPath::non_coop,
                                                      gpu::GatesRouterPath::coop_grid};
 
-    for (weights::DenseFormat fmt : fmts) {
+    for (weights::QuantFormat fmt : fmts) {
         auto bind_weights = [&](kdense::Gates& g) {
             g.weight_format = fmt;
-            if (fmt == weights::DenseFormat::bf16) {
+            if (fmt == weights::QuantFormat::bf16) {
                 g.w_down = d_wd_bf16.get();
                 g.w_forget = d_wf_bf16.get();
                 g.w_gain = d_wg_bf16.get();
-            } else if (fmt == weights::DenseFormat::int8) {
+            } else if (fmt == weights::QuantFormat::int8) {
                 g.w_down = d_wd_i8.get();
                 g.w_forget = d_wf_i8.get();
                 g.w_gain = d_wg_i8.get();
@@ -717,7 +717,7 @@ void test_small_sm_gates_router_occupancy_guard(const GpuContext& ctx) {
         g3.w_down = d_wd_bf16.get();
         g3.w_forget = d_wf_bf16.get();
         g3.w_gain = d_wg_bf16.get();
-        g3.weight_format = weights::DenseFormat::bf16;
+        g3.weight_format = weights::QuantFormat::bf16;
         g3.norm_w = d_norm.get();
         g3.out_bf16 = d_out_bf16.get();
         g3.workspace = {d_scratch.get(), wb.scratch_bytes, d_counters.get(), wb.counter_bytes};

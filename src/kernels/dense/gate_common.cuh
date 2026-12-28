@@ -30,14 +30,14 @@ struct Args {
     uint32_t zero_opaque;
 };
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 struct FmtTraits {
-    static constexpr bool k_is_bf16 = (Fmt == weights::DenseFormat::bf16);
+    static constexpr bool k_is_bf16 = (Fmt == weights::QuantFormat::bf16);
     static constexpr int k_elem_bytes = k_is_bf16 ? 2 : 1;
     using Vec8 = std::conditional_t<k_is_bf16, uint4, uint2>;
 
     __device__ __forceinline__ static constexpr float scale_unit() noexcept {
-        return (Fmt == weights::DenseFormat::int8) ? k_int8_sm_unit : 1.0f;
+        return (Fmt == weights::QuantFormat::int8) ? k_int8_sm_unit : 1.0f;
     }
 
     template <l2::Evict Evict>
@@ -52,7 +52,7 @@ struct FmtTraits {
     __device__ __forceinline__ static void unpack8(const Vec8& v, float (&out)[8]) {
         if constexpr (k_is_bf16) {
             unpack_bf16x8(v, out);
-        } else if constexpr (Fmt == weights::DenseFormat::int8) {
+        } else if constexpr (Fmt == weights::QuantFormat::int8) {
             const uint32_t lo0 = i8_sm_lo_to_bf16x2(v.x);
             const uint32_t hi0 = i8_sm_hi_to_bf16x2(v.x);
             const uint32_t lo1 = i8_sm_lo_to_bf16x2(v.y);
@@ -83,16 +83,16 @@ struct FmtTraits {
 };
 
 template <class Fn>
-inline void dispatch_fmt(weights::DenseFormat fmt, Fn&& fn) {
+inline void dispatch_fmt(weights::QuantFormat fmt, Fn&& fn) {
     switch (fmt) {
-        case weights::DenseFormat::bf16:
-            fn(std::integral_constant<weights::DenseFormat, weights::DenseFormat::bf16>{});
+        case weights::QuantFormat::bf16:
+            fn(std::integral_constant<weights::QuantFormat, weights::QuantFormat::bf16>{});
             break;
-        case weights::DenseFormat::int8:
-            fn(std::integral_constant<weights::DenseFormat, weights::DenseFormat::int8>{});
+        case weights::QuantFormat::int8:
+            fn(std::integral_constant<weights::QuantFormat, weights::QuantFormat::int8>{});
             break;
-        case weights::DenseFormat::fp8:
-            fn(std::integral_constant<weights::DenseFormat, weights::DenseFormat::fp8>{});
+        case weights::QuantFormat::fp8:
+            fn(std::integral_constant<weights::QuantFormat, weights::QuantFormat::fp8>{});
             break;
         default:
             SEPPIA_CHECK(false, "dense::gates: unsupported weight format");
@@ -101,9 +101,9 @@ inline void dispatch_fmt(weights::DenseFormat fmt, Fn&& fn) {
 
 inline Args make_args(const Gates& args) {
     SEPPIA_CHECK(args.w_down && args.w_forget && args.w_gain, "dense::gates: null weight pointer");
-    const bool is_bf16 = (args.weight_format == weights::DenseFormat::bf16);
-    const bool is_8bit = (args.weight_format == weights::DenseFormat::int8 ||
-                          args.weight_format == weights::DenseFormat::fp8);
+    const bool is_bf16 = (args.weight_format == weights::QuantFormat::bf16);
+    const bool is_8bit = (args.weight_format == weights::QuantFormat::int8 ||
+                          args.weight_format == weights::QuantFormat::fp8);
     SEPPIA_CHECK(is_bf16 || is_8bit, "dense::gates: unsupported weight format");
     if (is_8bit) {
         SEPPIA_CHECK(args.w_down_scales && args.w_forget_scales && args.w_gain_scales,

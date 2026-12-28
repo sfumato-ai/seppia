@@ -263,7 +263,7 @@ void test_dedup_kernel_subnormals_and_large_unpack(const GpuContext& ctx) {
     DeviceArray<uint16_t> d_out(static_cast<std::size_t>(k_rows) * k_cols);
     weights::Dense w_fp8{
         .data = d_w.get(), .scales = d_sc.get(), .rows = k_rows, .cols = k_cols,
-        .format = weights::DenseFormat::fp8};
+        .format = weights::QuantFormat::fp8};
     dense::dequant_rows(w_fp8, d_out.get(), ctx.stream.get());
     ctx.sync();
     const auto out_h = d_out.download();
@@ -291,7 +291,7 @@ void test_dedup_kernel_subnormals_and_large_unpack(const GpuContext& ctx) {
     DeviceArray<uint8_t> d_w_sub(h_w_sub);
     weights::Dense w_sub{
         .data = d_w_sub.get(), .scales = d_sc.get(), .rows = k_rows, .cols = k_cols,
-        .format = weights::DenseFormat::fp8};
+        .format = weights::QuantFormat::fp8};
     dense::gemv(d_x.get(), 1, k_cols, w_sub, d_y_sub.get(), ctx.facts, ctx.paths,
                 ctx.stream.get());
     ctx.sync();
@@ -331,7 +331,7 @@ void test_dedup_kernel_subnormals_and_large_unpack(const GpuContext& ctx) {
                             .row_map = d_rm.get(),
                             .rows = k_large_rows,
                             .cols = k_c,
-                            .format = weights::DenseFormat::int8};
+                            .format = weights::QuantFormat::int8};
         dense::unpack_int8_rows(w_i8, d_i8.get(), k_large_rows, ctx.stream.get());
         ctx.sync();
         const auto h_i8 = d_i8.download();

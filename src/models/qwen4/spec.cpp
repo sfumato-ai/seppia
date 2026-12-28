@@ -122,7 +122,7 @@ int stage_ple_tree_async(State& st, const Weights& w, const void* src_spec,
             in_u64[i] = static_cast<uint64_t>(std::max<int32_t>(0, ids[i]));
         }
         auto* const inv_host = reinterpret_cast<uint16_t*>(st.ple_inv_host[idx].data());
-        unique_count = models::dedup_row_ids_u64(
+        unique_count = weights::dedup_row_ids_u64(
             std::span<const uint64_t>(in_u64.data(), n_rows),
             std::span<uint64_t>(uniq_u64.data(), n_rows),
             std::span<uint16_t>(inv_host, n_rows));

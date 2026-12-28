@@ -16,7 +16,7 @@ struct GroupedProjArgs {
     int groups = 0;
     int group_out = 0;
     int group_in = 0;
-    weights::DenseFormat format = weights::DenseFormat::bf16;
+    weights::QuantFormat format = weights::QuantFormat::bf16;
     float global_scale = 1.0f;
 };
 

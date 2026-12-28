@@ -17,7 +17,7 @@
 #include "kernels/moe/moe.h"
 #include "models/common/elastic.h"
 #include "models/common/graph.h"
-#include "models/common/host_table_uva.h"
+#include "weights/host_table_uva.h"
 #include "models/common/kv_lifecycle.h"
 #include "models/common/kv_resident.h"
 #include "models/common/model.h"
@@ -300,7 +300,7 @@ struct Weights {
     weights::Dense lm_head{};
     std::vector<LayerWeights> layers;
 
-    models::HostTableUvaSlices ple_uva;
+    weights::HostTableUvaSlices ple_uva;
     kernels_q4::PleDeviceParams ple_dev_params{};
     PleHostTable ple_table;
     bool has_ple_table = false;

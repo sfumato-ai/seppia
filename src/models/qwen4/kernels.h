@@ -4,7 +4,7 @@
 #include "kernels/common/tree_spec.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
-#include "models/common/host_table.h"
+#include "weights/host_table.h"
 #include "models/common/hybrid.h"
 #include "models/qwen4/arch.h"
 #include "seppia/gpu_facts.h"
@@ -108,7 +108,7 @@ struct PleDeviceParams {
 static_assert(std::is_trivially_copyable_v<PleDeviceParams>);
 static_assert(!std::is_polymorphic_v<PleDeviceParams>);
 
-using PleUvaView = HostTableUvaView;
+using PleUvaView = weights::HostTableUvaView;
 
 void ple_uva_gather_dequant(weights::Storage storage, const PleUvaView& table,
                             const PleDeviceParams& params, const int32_t* tokens_dev,
@@ -178,7 +178,8 @@ void hc_norm_down_fp8(const __nv_bfloat16* hc_state, int tokens, int hidden, int
                       const weights::Dense* inject, float eps, __nv_bfloat16* xn_out,
                       __nv_bfloat16* lo_out, float* inject_out,
                       const kernels::dense::Fp8A16Workspace& ws, const gpu::Facts& facts,
-                      const gpu::Paths& paths, cudaStream_t stream);
+                      const gpu::Paths& paths, cudaStream_t stream,
+                      weights::Q8WorkspaceView q8_ws = {});
 
 void hc_mix_fp8(const __nv_bfloat16* lo_bf16, const __nv_bfloat16* xn_bf16, int tokens,
                 const weights::Dense& w_up, __nv_bfloat16* mixed_out,

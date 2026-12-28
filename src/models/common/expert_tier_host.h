@@ -2,7 +2,7 @@
 
 #include "core/checked.h"
 #include "mem/layout.h"
-#include "kernels/moe/cache_host.h"
+#include "kernels/moe/cache.h"
 
 #include <algorithm>
 #include <cstddef>

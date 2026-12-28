@@ -1,16 +1,16 @@
 #include "cuda/arena.h"
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "cuda/heap.h"
 #include "cuda/buffer.h"
 #include "core/perf.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "cuda/uploader.h"
 #include "gguf_writer.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
 #include "l0_q8.h"
 #include "l0_harness.h"
-#include "models/common/nvfp4_reorder.h"
+#include "weights/nvfp4_reorder.h"
 #include "models/common/loader.h"
 #include "nn/linear.h"
 #include "nn/moe.h"
@@ -114,8 +114,9 @@ std::vector<double> reconstruct_exl3_ref(const std::vector<uint32_t>& trellis,
     return w_nk;
 }
 
-void run_linear_parity(const GpuContext& gpu, Rng& rng, const char* tag, const weights::Dense& w,
-                       const std::vector<double>& ref_w, double max_rel) {
+void run_linear_parity(const GpuContext& gpu, weights::Q8WorkspaceView q8_ws, Rng& rng,
+                       const char* tag, const weights::Dense& w, const std::vector<double>& ref_w,
+                       double max_rel) {
     nn::Linear lin{};
     lin.w = w;
     lin.facts = &gpu.facts;
@@ -124,7 +125,7 @@ void run_linear_parity(const GpuContext& gpu, Rng& rng, const char* tag, const w
 
     for (int m : {1, 4, 16}) {
         const bool nvfp4_w4a4 =
-            gpu.facts.has_block_scaled_mma && w.format == weights::DenseFormat::nvfp4 && m >= 16;
+            gpu.facts.has_block_scaled_mma && w.format == weights::QuantFormat::nvfp4 && m >= 16;
         const auto run_one = [&](const std::vector<float>& x_f, const char* subtag, double tol_l2,
                                  double tol_cos) {
             DeviceArray<uint16_t> d_x(to_bf16(x_f));
@@ -133,7 +134,8 @@ void run_linear_parity(const GpuContext& gpu, Rng& rng, const char* tag, const w
             nn::Ctx mc = nn::Ctx::measure();
             lin.forward(mc, {nullptr, m, w.cols}, {nullptr, m, w.rows});
             cuda::Arena arena(std::max<std::size_t>(mc.total_bytes(), 4096u));
-            nn::Ctx c = nn::Ctx::over(arena.at(0), arena.capacity_bytes(), gpu.stream.get());
+            nn::Ctx c = nn::Ctx::over(arena.at(0), arena.capacity_bytes(), gpu.stream.get(), {},
+                                      q8_ws);
             lin.forward(c, {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m, w.cols},
                         {reinterpret_cast<__nv_bfloat16*>(d_y.get()), m, w.rows});
             gpu.sync();
@@ -165,10 +167,11 @@ void run_linear_parity(const GpuContext& gpu, Rng& rng, const char* tag, const w
     }
 }
 
-void test_all11_linear_and_slice_rows(const GpuContext& gpu, Rng& rng) {
+void test_all11_linear_and_slice_rows(const GpuContext& gpu, weights::Q8WorkspaceView q8_ws,
+                                      Rng& rng) {
     constexpr int k_rows = 128;
     constexpr int k_cols = 256;
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
 
     auto check_slice = [&](const char* tag, const weights::Dense& w,
                            const std::vector<double>& ref_w, int r0, int nr, double max_rel) {
@@ -176,7 +179,7 @@ void test_all11_linear_and_slice_rows(const GpuContext& gpu, Rng& rng) {
         SEPPIA_TEST_CHECK(sl_opt.has_value());
         std::vector<double> sub_ref(ref_w.begin() + static_cast<std::ptrdiff_t>(sz(r0, w.cols)),
                                     ref_w.begin() + static_cast<std::ptrdiff_t>(sz(r0 + nr, w.cols)));
-        run_linear_parity(gpu, rng, tag, *sl_opt, sub_ref, max_rel);
+        run_linear_parity(gpu, q8_ws, rng, tag, *sl_opt, sub_ref, max_rel);
     };
 
     for (F fmt : {F::bf16, F::fp8, F::fp8_block, F::mxfp8, F::nvfp4, F::mxfp4, F::q4_k, F::q5_k,
@@ -185,7 +188,7 @@ void test_all11_linear_and_slice_rows(const GpuContext& gpu, Rng& rng) {
         const std::string nm(weights::name_of(fmt));
         const double max_rel =
             (fmt == F::fp8_block || fmt == F::mxfp8 || fmt == F::nvfp4) ? 3.0e-2 : 2.5e-2;
-        run_linear_parity(gpu, rng, nm.c_str(), dm.desc(), dm.ref_vals, max_rel);
+        run_linear_parity(gpu, q8_ws, rng, nm.c_str(), dm.desc(), dm.ref_vals, max_rel);
         if (fmt != F::fp8_block) {
             check_slice(("slice_" + nm).c_str(), dm.desc(), dm.ref_vals, 16, 64, max_rel);
         }
@@ -193,7 +196,7 @@ void test_all11_linear_and_slice_rows(const GpuContext& gpu, Rng& rng) {
 
     {
         const DenseMat q8 = make_q8_split_dense(rng, k_rows, k_cols, 0.25);
-        run_linear_parity(gpu, rng, "q8_0_split", q8.desc(), q8.ref_vals, 2.5e-2);
+        run_linear_parity(gpu, q8_ws, rng, "q8_0_split", q8.desc(), q8.ref_vals, 2.5e-2);
         check_slice("slice_q8_0", q8.desc(), q8.ref_vals, 16, 64, 2.5e-2);
     }
 
@@ -218,7 +221,7 @@ void test_all11_linear_and_slice_rows(const GpuContext& gpu, Rng& rng) {
                               128, F::exl3, static_cast<uint8_t>(k_bits),
                               static_cast<uint8_t>(weights::Exl3Codebook::mcg),
                               weights::k_exl3_flag_strips};
-        run_linear_parity(gpu, rng, "exl3_4b", w_exl3, ref_w, 2.5e-2);
+        run_linear_parity(gpu, q8_ws, rng, "exl3_4b", w_exl3, ref_w, 2.5e-2);
     }
 }
 
@@ -226,15 +229,15 @@ struct SynthExpertBank {
     int experts = 0;
     int rows = 0;
     int cols = 0;
-    weights::ExpertFormat fmt = weights::ExpertFormat::bf16;
+    weights::QuantFormat fmt = weights::QuantFormat::bf16;
     std::vector<double> ref_vals;
     std::optional<DeviceArray<uint8_t>> codes, scales;
     std::optional<DeviceArray<float>> factor;
 };
 
 SynthExpertBank make_expert_bank(Rng& rng, int experts, int rows, int cols,
-                                 weights::ExpertFormat fmt, double sd) {
-    using F = weights::ExpertFormat;
+                                 weights::QuantFormat fmt, double sd) {
+    using F = weights::QuantFormat;
     SynthExpertBank b{};
     b.experts = experts;
     b.rows = rows;
@@ -284,7 +287,7 @@ SynthExpertBank make_expert_bank(Rng& rng, int experts, int rows, int cols,
         for (int e = 0; e < experts; ++e) {
             for (int r = 0; r < rows; ++r) {
                 const std::size_t ri = sz(e, rows) + sz(r);
-                model::dequant_nvfp4_native_row_f32(&codes[ri * sz(cols / 2)],
+                weights::dequant_nvfp4_native_row_f32(&codes[ri * sz(cols / 2)],
                                                     &sc[ri * sz(cols / 16)], cols, tmp.data(),
                                                     factor[sz(e)]);
                 for (int c = 0; c < cols; ++c) b.ref_vals[ri * sz(cols) + sz(c)] = tmp[sz(c)];
@@ -303,7 +306,7 @@ SynthExpertBank make_expert_bank(Rng& rng, int experts, int rows, int cols,
                 const std::size_t ri = sz(e, rows) + sz(r);
                 uint8_t* rp = raw.data() + ri * rb;
                 fill_gguf_row(rng, st, rp, cols, sd, GgufProfile::moe);
-                model::dequant_row_f32(st, rp, cols, tmp.data());
+                weights::dequant_row_f32(st, rp, cols, tmp.data());
                 for (int c = 0; c < cols; ++c) b.ref_vals[ri * sz(cols) + sz(c)] = tmp[sz(c)];
             }
         }
@@ -312,14 +315,14 @@ SynthExpertBank make_expert_bank(Rng& rng, int experts, int rows, int cols,
     return b;
 }
 
-void test_moe_all_quant_formats(const GpuContext& gpu, Rng& rng) {
+void test_moe_all_quant_formats(const GpuContext& gpu, weights::Q8WorkspaceView q8_ws, Rng& rng) {
     constexpr int k_h = 256;
     constexpr int k_i = 256;
     constexpr int k_e = 8;
     constexpr int k_topk = 2;
     constexpr int k_m = 4;
 
-    using EF = weights::ExpertFormat;
+    using EF = weights::QuantFormat;
     const std::array<EF, 10> fmts = {
         EF::bf16, EF::fp8, EF::mxfp8, EF::nvfp4, EF::mxfp4,
         EF::q8_0, EF::q4_k, EF::q5_k, EF::q6_k, EF::iq4_xs,
@@ -377,7 +380,7 @@ void test_moe_all_quant_formats(const GpuContext& gpu, Rng& rng) {
         moe.decode(mc, {nullptr, k_m, k_h}, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                    nullptr, ws);
         cuda::Arena arena(std::max<std::size_t>(mc.total_bytes(), 4096u));
-        nn::Ctx c = nn::Ctx::over(arena.at(0), arena.capacity_bytes(), gpu.stream.get());
+        nn::Ctx c = nn::Ctx::over(arena.at(0), arena.capacity_bytes(), gpu.stream.get(), {}, q8_ws);
         moe.decode(c, {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), k_m, k_h}, d_idx.get(),
                    d_wts.get(), nullptr, nullptr, d_out.get(), nullptr, nullptr, ws);
         gpu.sync();
@@ -416,15 +419,16 @@ void test_moe_all_quant_formats(const GpuContext& gpu, Rng& rng) {
     }
 }
 
-void test_synthetic_checkpoint_loaders(const GpuContext& gpu, Rng& rng) {
+void test_synthetic_checkpoint_loaders(const GpuContext& gpu, weights::Q8WorkspaceView q8_ws,
+                                       Rng& rng) {
     test::TempDir tmp("seppia_quant_loaders");
     constexpr int k_rows = 64;
     constexpr int k_cols = 256;
 
     {
-        const DenseMat q4k = make_dense(rng, k_rows, k_cols, weights::DenseFormat::q4_k, 0.25);
-        const DenseMat iq4 = make_dense(rng, k_rows, k_cols, weights::DenseFormat::iq4_xs, 0.25);
-        const DenseMat mxf = make_dense(rng, k_rows, k_cols, weights::DenseFormat::mxfp4, 0.25);
+        const DenseMat q4k = make_dense(rng, k_rows, k_cols, weights::QuantFormat::q4_k, 0.25);
+        const DenseMat iq4 = make_dense(rng, k_rows, k_cols, weights::QuantFormat::iq4_xs, 0.25);
+        const DenseMat mxf = make_dense(rng, k_rows, k_cols, weights::QuantFormat::mxfp4, 0.25);
         const auto gguf_path = tmp.path() / "synth.gguf";
         test::GgufWriter w;
         w.header(3, 1);
@@ -440,18 +444,18 @@ void test_synthetic_checkpoint_loaders(const GpuContext& gpu, Rng& rng) {
         w.emit_tensors();
         w.write_to(gguf_path);
 
-        checkpoint::Bundle bundle(gguf_path);
+        weights::checkpoint::Bundle bundle(gguf_path);
         SEPPIA_TEST_EQ(bundle.container(), weights::Container::gguf);
         for (const auto& [name, fmt, ref] :
-             std::array<std::tuple<const char*, weights::DenseFormat, const std::vector<double>*>, 3>{
-                 {{"blk.0.attn_q.weight", weights::DenseFormat::q4_k, &q4k.ref_vals},
-                  {"blk.0.attn_k.weight", weights::DenseFormat::iq4_xs, &iq4.ref_vals},
-                  {"blk.0.attn_v.weight", weights::DenseFormat::mxfp4, &mxf.ref_vals}}}) {
+             std::array<std::tuple<const char*, weights::QuantFormat, const std::vector<double>*>, 3>{
+                 {{"blk.0.attn_q.weight", weights::QuantFormat::q4_k, &q4k.ref_vals},
+                  {"blk.0.attn_k.weight", weights::QuantFormat::iq4_xs, &iq4.ref_vals},
+                  {"blk.0.attn_v.weight", weights::QuantFormat::mxfp4, &mxf.ref_vals}}}) {
             const auto bytes = bundle.read_bytes(name);
             DeviceArray<uint8_t> d_w(bytes.size());
             CUDA_CHECK(cudaMemcpy(d_w.get(), bytes.data(), bytes.size(), cudaMemcpyHostToDevice));
             weights::Dense wd{d_w.get(), nullptr, nullptr, nullptr, k_rows, k_cols, 0, fmt};
-            run_linear_parity(gpu, rng, name, wd, *ref, 2.5e-2);
+            run_linear_parity(gpu, q8_ws, rng, name, wd, *ref, 2.5e-2);
         }
     }
 
@@ -460,20 +464,20 @@ void test_synthetic_checkpoint_loaders(const GpuContext& gpu, Rng& rng) {
         const auto bf_bits = to_bf16(bf_vals);
         std::vector<double> bf_ref(bf_vals.begin(), bf_vals.end());
         const auto st_path = tmp.path() / "model.safetensors";
-        const std::array<safetensors::WriteTensor, 1> tensors = {{
+        const std::array<weights::safetensors::WriteTensor, 1> tensors = {{
             {"model.layers.0.self_attn.q_proj.weight", weights::Storage::bf16, {k_rows, k_cols},
              std::as_bytes(std::span<const uint16_t>(bf_bits))},
         }};
-        safetensors::write_file(st_path, tensors);
+        weights::safetensors::write_file(st_path, tensors);
 
-        checkpoint::Bundle bundle(st_path);
+        weights::checkpoint::Bundle bundle(st_path);
         SEPPIA_TEST_EQ(bundle.container(), weights::Container::safetensors);
         const auto bytes = bundle.read_bytes("model.layers.0.self_attn.q_proj.weight");
         DeviceArray<uint8_t> d_w(bytes.size());
         CUDA_CHECK(cudaMemcpy(d_w.get(), bytes.data(), bytes.size(), cudaMemcpyHostToDevice));
         weights::Dense wd{d_w.get(), nullptr, nullptr, nullptr, k_rows, k_cols, 0,
-                          weights::DenseFormat::bf16};
-        run_linear_parity(gpu, rng, "st_bf16", wd, bf_ref, 1.5e-2);
+                          weights::QuantFormat::bf16};
+        run_linear_parity(gpu, q8_ws, rng, "st_bf16", wd, bf_ref, 1.5e-2);
     }
 }
 
@@ -519,7 +523,9 @@ std::vector<uint8_t> make_ggml_nvfp4_blocks(Rng& rng, int total_rows, int cols) 
     return raw;
 }
 
-void test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(const GpuContext& gpu, Rng& rng) {
+void test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(const GpuContext& gpu,
+                                                           weights::Q8WorkspaceView q8_ws,
+                                                           Rng& rng) {
     test::TempDir tmp("seppia_gguf_nvfp4_l0");
     const auto gguf_path = tmp.path() / "nvfp4_all.gguf";
 
@@ -585,7 +591,7 @@ void test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(const GpuContext& gpu
     w.emit_tensors();
     w.write_to(gguf_path);
 
-    const checkpoint::Bundle bundle(gguf_path);
+    const weights::checkpoint::Bundle bundle(gguf_path);
     cuda::Heap heap;
     heap.reserve(std::size_t{32} << 20);
     cuda::Uploader uploader(std::size_t{4} << 20);
@@ -599,15 +605,19 @@ void test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(const GpuContext& gpu
         dequant_ggml_nvfp4_row_f64(q_raw.data() + sz(r, k_cols / 64) * 36u, k_cols, q_scale,
                                    q_ref.data() + sz(r, k_cols));
     }
-    run_linear_parity(gpu, rng, "gguf_nvfp4_q", wq, q_ref, 3.0e-2);
+    run_linear_parity(gpu, q8_ws, rng, "gguf_nvfp4_q", wq, q_ref, 3.0e-2);
 
     constexpr int k_slice_first = 16;
     constexpr int k_slice_rows = 32;
     DeviceArray<uint16_t> d_dq_slice(sz(k_slice_rows, k_cols));
+    const std::size_t dq_stage_bytes =
+        math::align_up(sz(k_slice_rows, k_cols / 2), std::size_t{256}) +
+        math::align_up(sz(k_slice_rows, k_cols / 16), std::size_t{256});
+    cuda::DeviceBuffer dq_stage(dq_stage_bytes);
     model::dequant_gguf_nvfp4_rows_to_bf16(
         bundle, bundle.require("blk.0.attn_q.weight"), k_slice_first, k_slice_rows, k_cols,
-        [&](std::size_t bytes) { return heap.alloc(bytes, 256); }, d_dq_slice.get(), uploader,
-        gpu.stream.get(), raw_scratch);
+        std::span<std::byte>(static_cast<std::byte*>(dq_stage.data()), dq_stage.bytes()),
+        d_dq_slice.get(), uploader, gpu.stream.get(), raw_scratch);
     gpu.sync();
     const auto got_dq_u16 = d_dq_slice.download();
     std::vector<float> got_dq_f32(got_dq_u16.size());
@@ -621,9 +631,7 @@ void test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(const GpuContext& gpu
         {&bundle.require("blk.0.attn_v.weight"), k_part_rows},
     }};
     const weights::Dense wkv = model::upload_gguf_nvfp4_dense_parts(
-        bundle, kv_parts, 2 * k_part_rows, k_cols,
-        [&](std::size_t bytes) { return heap.alloc(bytes, 256); }, uploader, gpu.stream.get(),
-        raw_scratch);
+        bundle, kv_parts, 2 * k_part_rows, k_cols, heap, uploader, gpu.stream.get(), raw_scratch);
     std::vector<double> kv_ref(sz(2 * k_part_rows, k_cols));
     for (int r = 0; r < k_part_rows; ++r) {
         dequant_ggml_nvfp4_row_f64(k_raw.data() + sz(r, k_cols / 64) * 36u, k_cols, kv_scale,
@@ -631,39 +639,22 @@ void test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(const GpuContext& gpu
         dequant_ggml_nvfp4_row_f64(v_raw.data() + sz(r, k_cols / 64) * 36u, k_cols, kv_scale,
                                    kv_ref.data() + sz(k_part_rows + r, k_cols));
     }
-    run_linear_parity(gpu, rng, "gguf_nvfp4_kv", wkv, kv_ref, 3.0e-2);
+    run_linear_parity(gpu, q8_ws, rng, "gguf_nvfp4_kv", wkv, kv_ref, 3.0e-2);
 
-    const auto alloc_dev = [&](std::size_t bytes, std::string_view, const void*& out_dev,
-                               const void** out_host) -> std::byte* {
-        void* d = heap.alloc(bytes, 256);
-        out_dev = d;
-        if (out_host != nullptr) *out_host = nullptr;
-        return nullptr;
-    };
     const model::GgufNvfp4SeparateGateUpOut gu_dev =
         model::upload_gguf_nvfp4_separate_gate_up_experts(
             bundle, bundle.require("blk.0.ffn_gate_exps.weight"),
-            bundle.require("blk.0.ffn_up_exps.weight"), k_e, k_i, k_h, false, alloc_dev, uploader,
+            bundle.require("blk.0.ffn_up_exps.weight"), k_e, k_i, k_h, heap, nullptr, uploader,
             gpu.stream.get());
     SEPPIA_TEST_EQ(gu_dev.factors.size(), static_cast<std::size_t>(k_e));
 
     std::vector<cuda::PinnedHost> pinned_planes;
     const void* pinned_w13_host = nullptr;
-    const auto alloc_pinned = [&](std::size_t bytes, std::string_view, const void*& out_dev,
-                                  const void** out_host) -> std::byte* {
-        auto pin = cuda::try_pin(bytes);
-        SEPPIA_TEST_CHECK(pin.has_value());
-        std::byte* hp = pin->data();
-        out_dev = pin->device_ptr();
-        if (out_host != nullptr) *out_host = hp;
-        pinned_planes.push_back(std::move(*pin));
-        return hp;
-    };
     const model::GgufNvfp4SeparateGateUpOut gu_pin =
         model::upload_gguf_nvfp4_separate_gate_up_experts(
             bundle, bundle.require("blk.0.ffn_gate_exps.weight"),
-            bundle.require("blk.0.ffn_up_exps.weight"), k_e, k_i, k_h, true, alloc_pinned, uploader,
-            gpu.stream.get(), &pinned_w13_host);
+            bundle.require("blk.0.ffn_up_exps.weight"), k_e, k_i, k_h, heap, &pinned_planes,
+            uploader, gpu.stream.get(), &pinned_w13_host);
     SEPPIA_TEST_CHECK(pinned_w13_host != nullptr);
     SEPPIA_TEST_EQ(pinned_planes.size(), std::size_t{2});
     SEPPIA_TEST_CHECK(gu_pin.factors == gu_dev.factors);
@@ -682,7 +673,7 @@ void test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(const GpuContext& gpu
     const std::size_t w2_sc_bytes = sz(k_e, k_h) * sz(k_i / 16);
     std::vector<uint8_t> h_w2(w2_bytes);
     std::vector<uint8_t> h_w2_sc(w2_sc_bytes);
-    model::reorder_nvfp4_down_experts(down_raw.data(), k_e, k_h, k_i, h_w2.data(), h_w2_sc.data());
+    weights::reorder_nvfp4_down_experts(down_raw.data(), k_e, k_h, k_i, h_w2.data(), h_w2_sc.data());
     DeviceArray<uint8_t> d_w2(h_w2);
     DeviceArray<uint8_t> d_w2_sc(h_w2_sc);
     DeviceArray<float> d_w13_f(gu_dev.factors);
@@ -695,8 +686,8 @@ void test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(const GpuContext& gpu
     ew.w2 = d_w2.get();
     ew.w2_scale = d_w2_sc.get();
     ew.w2_factor = d_w2_f.get();
-    ew.w13_format = weights::ExpertFormat::nvfp4;
-    ew.w2_format = weights::ExpertFormat::nvfp4;
+    ew.w13_format = weights::QuantFormat::nvfp4;
+    ew.w2_format = weights::QuantFormat::nvfp4;
     ew.gate_up = weights::GateUpLayout::interleaved;
 
     nn::MoE moe{};
@@ -736,7 +727,7 @@ void test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(const GpuContext& gpu
     moe.decode(mc, {nullptr, k_m, k_h}, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                nullptr, ws);
     cuda::Arena arena(std::max<std::size_t>(mc.total_bytes(), 4096u));
-    nn::Ctx c = nn::Ctx::over(arena.at(0), arena.capacity_bytes(), gpu.stream.get());
+    nn::Ctx c = nn::Ctx::over(arena.at(0), arena.capacity_bytes(), gpu.stream.get(), {}, q8_ws);
     moe.decode(c, {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), k_m, k_h}, d_idx.get(),
                d_wts.get(), nullptr, nullptr, d_out.get(), nullptr, nullptr, ws);
     gpu.sync();
@@ -810,7 +801,8 @@ void dequant_modelopt_nvfp4_row_f64(const uint8_t* codes, const uint8_t* scales,
     }
 }
 
-void test_modelopt_nvfp4_moe_loader_interleaved_parity(const GpuContext& gpu, Rng& rng) {
+void test_modelopt_nvfp4_moe_loader_interleaved_parity(const GpuContext& gpu,
+                                                       weights::Q8WorkspaceView q8_ws, Rng& rng) {
     test::TempDir tmp("seppia_modelopt_nvfp4_moe_l0");
     const auto st_path = tmp.path() / "model.safetensors";
 
@@ -839,7 +831,7 @@ void test_modelopt_nvfp4_moe_loader_interleaved_parity(const GpuContext& gpu, Rn
     std::vector<float> g_s2(k_e), u_s2(k_e), d_s2(k_e);
     std::vector<std::string> names;
     names.reserve(sz(k_e) * 9u);
-    std::vector<safetensors::WriteTensor> tensors;
+    std::vector<weights::safetensors::WriteTensor> tensors;
     tensors.reserve(sz(k_e) * 9u);
 
     auto push_mat = [&](const std::string& pfx, const std::vector<uint8_t>& c,
@@ -871,13 +863,13 @@ void test_modelopt_nvfp4_moe_loader_interleaved_parity(const GpuContext& gpu, Rn
         push_mat(ep + "up_proj", u_codes[sz(e)], u_scales[sz(e)], u_s2[sz(e)], k_i, k_h);
         push_mat(ep + "down_proj", d_codes[sz(e)], d_scales[sz(e)], d_s2[sz(e)], k_h, k_i);
     }
-    safetensors::write_file(st_path, tensors);
+    weights::safetensors::write_file(st_path, tensors);
 
-    const checkpoint::Bundle bundle(st_path);
+    const weights::checkpoint::Bundle bundle(st_path);
     cuda::Heap heap;
     heap.reserve(std::size_t{32} << 20);
     cuda::Uploader uploader(std::size_t{4} << 20);
-    models::Loader loader(bundle, uploader, heap, gpu.stream.get(), weights::DenseFormat::bf16);
+    models::Loader loader(bundle, uploader, heap, gpu.stream.get(), weights::QuantFormat::bf16);
     const weights::Expert ex = loader.load_moe_experts(models::MoeLoadSpec{
         .layer = 0,
         .num_experts = k_e,
@@ -888,8 +880,8 @@ void test_modelopt_nvfp4_moe_loader_interleaved_parity(const GpuContext& gpu, Rn
     loader.flush();
     gpu.sync();
 
-    SEPPIA_TEST_EQ(ex.w13_format, weights::ExpertFormat::nvfp4);
-    SEPPIA_TEST_EQ(ex.w2_format, weights::ExpertFormat::nvfp4);
+    SEPPIA_TEST_EQ(ex.w13_format, weights::QuantFormat::nvfp4);
+    SEPPIA_TEST_EQ(ex.w2_format, weights::QuantFormat::nvfp4);
     SEPPIA_TEST_EQ(ex.gate_up, weights::GateUpLayout::interleaved);
 
     const auto x_f = randn_bf16(rng, sz(k_m, k_h), 0.3);
@@ -931,7 +923,8 @@ void test_modelopt_nvfp4_moe_loader_interleaved_parity(const GpuContext& gpu, Rn
     moe.decode(mc, {nullptr, k_m, k_h}, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                nullptr, ws);
     cuda::Arena scratch(std::max<std::size_t>(mc.total_bytes(), 4096u));
-    nn::Ctx rc = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
+    nn::Ctx rc = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get(), {},
+                               q8_ws);
     moe.decode(rc, {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), k_m, k_h}, d_idx.get(),
                d_wts.get(), nullptr, nullptr, d_out.get(), nullptr, nullptr, ws);
     gpu.sync();
@@ -997,19 +990,19 @@ int main() {
         TestQ8Workspace q8_ws(gpu.stream.get());
         Rng rng(0x5155414E54313154ULL);
         perf::state().reset();
-        test_all11_linear_and_slice_rows(gpu, rng);
-        test_moe_all_quant_formats(gpu, rng);
-        test_synthetic_checkpoint_loaders(gpu, rng);
-        test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(gpu, rng);
-        test_modelopt_nvfp4_moe_loader_interleaved_parity(gpu, rng);
+        test_all11_linear_and_slice_rows(gpu, q8_ws.view(), rng);
+        test_moe_all_quant_formats(gpu, q8_ws.view(), rng);
+        test_synthetic_checkpoint_loaders(gpu, q8_ws.view(), rng);
+        test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(gpu, q8_ws.view(), rng);
+        test_modelopt_nvfp4_moe_loader_interleaved_parity(gpu, q8_ws.view(), rng);
         gpu.sync();
 
         VramScope vram;
-        test_all11_linear_and_slice_rows(gpu, rng);
-        test_moe_all_quant_formats(gpu, rng);
-        test_synthetic_checkpoint_loaders(gpu, rng);
-        test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(gpu, rng);
-        test_modelopt_nvfp4_moe_loader_interleaved_parity(gpu, rng);
+        test_all11_linear_and_slice_rows(gpu, q8_ws.view(), rng);
+        test_moe_all_quant_formats(gpu, q8_ws.view(), rng);
+        test_synthetic_checkpoint_loaders(gpu, q8_ws.view(), rng);
+        test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(gpu, q8_ws.view(), rng);
+        test_modelopt_nvfp4_moe_loader_interleaved_parity(gpu, q8_ws.view(), rng);
         gpu.sync();
         vram.check_clean("quant_all_loaders");
     });

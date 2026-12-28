@@ -103,6 +103,14 @@ struct MtpState {
                             const int64_t* rope_off_dev) const;
     draft::Proposal make_proposal(int produced, bool stochastic, int draft_vocab) const noexcept;
     void wait_sample_stage();
+    nn::Ctx scratch_ctx(Stream s) const noexcept {
+        const weights::Q8WorkspaceView q8_ws =
+            rt_.state_ != nullptr ? weights::Q8WorkspaceView{rt_.state_->q8_workspace.data(),
+                                                             rt_.state_->q8_workspace.bytes()}
+                                  : weights::Q8WorkspaceView{};
+        return nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(),
+                             static_cast<cudaStream_t>(s), {}, q8_ws);
+    }
 
     Model& rt_;
     std::unique_ptr<MtpWeights> weights_;

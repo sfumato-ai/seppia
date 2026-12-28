@@ -32,14 +32,14 @@ Define each persona via `define_subagent` with its exact `docs/HOUSE/<NAME>.md` 
 
 Keep the layer dependency DAG strictly acyclic (full architecture & anti-slop rules live in [docs/CODING_STYLE.md](docs/CODING_STYLE.md) §1–2):
 `core/ -> cuda/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> serve/ -> cli/`
-(with pure-CPU side-branches `mem/`, `weights/`, `tier/`, `edit/`, `text/`, `image/` feeding upward without cycles).
+(with pure-CPU side-branches `mem/`, `weights/`, `tier/`, `text/`, `image/` feeding upward without cycles).
 
 - **ONE `src/cuda/` hardware layer & ONE pure-CPU `src/mem/` owner:** All ML-free CUDA primitives live in `src/cuda/`; all memory headroom, pin-budget, and planning math live in `src/mem/`.
 - **Zero hard LOC caps:** Never cap file or function line counts (`<= 120 LOC`, forced `< 1000`-LOC splits). Keep cohesive logic together; split only on independent domains or uniform model phases.
-- Put one primitive per file pair in `src/nn/`: `tensor.h`, `ctx.h`, `norm.{h,cpp}`, `linear.{h,cpp}`, `mlp.{h,cpp}`, `embedding.{h,cpp}`, `attn.{h,cpp}`, `moe.{h,cpp}`, `head.{h,cpp}`.
-- Keep `src/models/common/`, `src/lora/`, `src/edit/`, and `src/text/` 100% model-agnostic with zero family includes (only `src/models/common/registry.cpp` registers families).
+- Put one primitive per file pair in `src/nn/`: `dispatch.{h,cpp}` (`seppia_nn_dispatch`, pure CPU), `tensor.h`, `ctx.h`, `norm.{h,cpp}`, `linear.{h,cpp}`, `mlp.{h,cpp}`, `embedding.{h,cpp}`, `attn.{h,cpp}`, `moe.{h,cpp}`, `head.{h,cpp}`.
+- Keep `src/weights/`, `src/models/common/`, `src/lora/`, and `src/text/` 100% model-agnostic with zero family includes (only `src/models/common/registry.cpp` registers families).
 - Put each LLM family in `src/models/<family>/` with uniform canonical filenames & function names (`<family>.{h,cpp}`, `arch.h`, `internal.h`, `probe.{h,cpp}`, `prompt.{h,cpp}`, `names.{h,cpp}`, `load.{h,cpp}`, `state.{h,cpp}`, `forward.{h,cpp}`, `batch.cpp`, `spec.cpp`, optional `vision.{h,cpp}` + `mtp/{load,forward}.cpp` or `dspark/{load,forward}.cpp` + `kernels/`), initialized via `python3 scripts/new_model.py`.
-- Declare explicit CMake targets in [CMakeLists.txt](CMakeLists.txt) with zero `GLOB` or `GLOB_RECURSE` on `src/nn/`, `src/lora/`, `src/edit/`, or `src/models/`.
+- Declare explicit CMake targets in [CMakeLists.txt](CMakeLists.txt) with zero `GLOB` or `GLOB_RECURSE` on `src/weights/`, `src/nn/`, `src/lora/`, or `src/models/`.
 
 ## Pre-Merge Gates & SOTA Verification Matrix
 
@@ -66,7 +66,7 @@ Enforced automatically by `python3 scripts/premerge_gate.py --mode lint` (`scrip
 
 Red flags blocked by `scripts/perf_lint.py` unless routed through `core/` semantic helpers (reserving `// perf-lint-ok:` strictly for irreducible raw `cudaDeviceSynchronize` barriers):
 - `cudaDeviceSynchronize()` anywhere in `src/` or `include/` (`device-sync`).
-- Hot-loop `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in `src/nn/`, `src/lora/`, `src/models/`, `src/kernels/`, `src/tier/`, `src/edit/`, or `src/engine/{live,session,validate}.*` (`hot-path-sync-alloc`).
+- Hot-loop `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in `src/nn/`, `src/lora/`, `src/models/`, `src/kernels/`, `src/tier/`, `src/weights/`, or `src/engine/{live,session,validate}.*` (`hot-path-sync-alloc`).
 - Hot-path `cudaEventSynchronize()` or raw host-side `.sync()`/`.sync_noexcept()` (`hot-event-sync`): route `Stream` drains through `src/cuda/check.h` (`cuda::sync_download`, `cuda::sync_setup`, `cuda::drain_teardown`) and `Event` drains through `src/cuda/stream.h` (`cuda::sync_download`, `cuda::sync_stage`, `cuda::sync_setup`, `cuda::sync_diagnostic`, `cuda::drain_teardown`).
 - `pdl_launch(..., enable_pdl)` / `launch_pdl(..., enable_pdl)` where the target `__global__` kernel (including transitive `__device__` helpers) lacks `pdl_wait()` / `pdl_wait_fenced()` (`pdl-missing-wait`).
 - Plain stores to mapped-host / doorbell payloads before `__threadfence_system()` / `st.release.sys` (`sys-release-plain-store`) or `__ldcv`/`__ldcg`/`__ldg` reads inside `.sys`-synchronized kernels (`sys-acquire-weak-load`): use explicit `st.relaxed.sys.global.*` / `ld.relaxed.sys.global.*`.
@@ -74,11 +74,11 @@ Red flags blocked by `scripts/perf_lint.py` unless routed through `core/` semant
 - Uncached `getenv()` or `std::getenv()` anywhere in `src/` or `include/` outside `src/cli/`, `src/engine/options.cpp`, and `src/core/os/` (`hot-getenv`).
 - Mutable `__device__` global mailboxes in `src/kernels/` (`static-device-mailbox`). Pass caller-owned `Arena` workspace pointers instead.
 - Unbounded `PinnedHost`, `MappedHost`, `cudaHostRegister`, `cudaHostAlloc`, or `cudaMallocHost` allocations without checking `ram_available_bytes`, `ram_total_bytes`, `budget`, or `cuda::try_pin()` (`unbounded-pin`).
-- Upward layer includes across `kernels/`, `lora/`, `nn/`, `edit/`, `text/`, or `models/common/` (`layer-include-leak`), model-specific predicates/identifiers (`qwen`, `nemochonk`, `deepseek`, `inkling`, `muse`, `llama`, `mistral`, `gemma`, `minimax`, `dspark`) leaked into shared layers (`kernels/`, `nn/`, `text/`, `lora/`, `edit/`, and `models/common/` excl. `registry.cpp` & `model.h`) (`model-leak-identifier`), family-collapse regressions (`step-key-incomplete`, `spill-window-unguarded`, `family-pageable-slot-pages`, `loader-missing-drain`, `graph-live-capture-post-seal`), speculative/MTP regressions (`deferred-flush-unpinned-h2d`, `stale-slot-cap-literal`, `sparse-scratch-probe-list`), hot-path hazards inside `src/models/<family>/{mtp,dspark}/forward.cpp`, and nested generic-lambda `constexpr` captures in host code that break MSVC/CUDA 12.8 (`msvc-nested-lambda-capture`).
+- Upward layer includes across `weights/`, `kernels/`, `lora/`, `nn/`, `text/`, or `models/common/` (`layer-include-leak`), model-specific predicates/identifiers (`qwen`, `nemochonk`, `deepseek`, `inkling`, `muse`, `llama`, `mistral`, `gemma`, `minimax`, `dspark`) leaked into shared layers (`weights/`, `kernels/`, `nn/`, `text/`, `lora/`, and `models/common/` excl. `registry.cpp` & `model.h`) (`model-leak-identifier`), family-collapse regressions (`step-key-incomplete`, `spill-window-unguarded`, `family-pageable-slot-pages`, `loader-missing-drain`, `graph-live-capture-post-seal`), speculative/MTP regressions (`deferred-flush-unpinned-h2d`, `stale-slot-cap-literal`, `sparse-scratch-probe-list`), hot-path hazards inside `src/models/<family>/{mtp,dspark}/forward.cpp`, and nested generic-lambda `constexpr` captures in host code that break MSVC/CUDA 12.8 (`msvc-nested-lambda-capture`).
 
 Mechanical structural & layout gates blocked by `scripts/style_scan.py . --include-tests --strict`:
 - `slop_filename`: bans `_(helpers?|utils?|misc).(h|hpp|cuh|cpp|cu)` under `src/` and `*_common.*` inside `common/` (shrinking legacy allowlist enforced by `stale_allowlist`).
-- `shared_family_filename`: bans model-family stem prefixes (`qwen`, `nemochonk`, `deepseek`, `inkling`, `muse`, `llama`, `mistral`, `gemma`, `minimax`, `dspark`) in `src/{models/common,nn,kernels,lora,edit,text}/`.
+- `shared_family_filename`: bans model-family stem prefixes (`qwen`, `nemochonk`, `deepseek`, `inkling`, `muse`, `llama`, `mistral`, `gemma`, `minimax`, `dspark`) in `src/{weights,models/common,nn,kernels,lora,text}/`.
 - `family_duplicate_boilerplate`, `family_direct_head_launch`, `probe_hardcoded_graph_bytes`, `no_family_mtp_slots_file`, `family_solo_sampler_fork`, `host_split_filename`, & `callback_bag_struct`: enforces shared primitives, zero `*_host`/`*_core`/`*_cuda` splits, and zero callback bags across `src/` (zero hard LOC caps).
 - `canonical_filename` & `model_family_allowlist` & `stale_allowlist`: enforces uniform model family filenames and deletes retired allowlist entries.
 

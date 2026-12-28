@@ -1,7 +1,7 @@
 #include "core/check.h"
 #include "cuda/check.h"
 #include "core/math.h"
-#include "kernels/common/format_predicates.h"
+#include "weights/tile_layout.h"
 #include "kernels/dense/dense.h"
 #include "kernels/dense/gemv_common.cuh"
 #include "kernels/dense/s8tc_tiles.cuh"
@@ -312,7 +312,8 @@ void prepare_small_gemm_q8(const void* x_bf16, int m, int cols, bool needs_sum, 
 
 void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& w, void* out_bf16,
                      void* ws, std::size_t ws_bytes, bool x_q8_ready, const gpu::Facts& facts,
-                     const gpu::Paths& paths, Stream stream, DenseEpilogue epi) {
+                     const gpu::Paths& paths, Stream stream, DenseEpilogue epi,
+                     Q8WorkspaceView q8_ws) {
     SEPPIA_CHECK(w.data != nullptr && out_bf16 != nullptr && ws != nullptr && w.cols == cols &&
                      supports_small_gemm_q8(w, m),
                  "dense::small_gemm_bf16: invalid arguments");
@@ -326,13 +327,13 @@ void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& 
                        std::size_t{256});
     const auto* qs = reinterpret_cast<const int32_t*>(ws);
     const auto* ds = reinterpret_cast<const float2*>(static_cast<const std::byte*>(ws) + qs_bytes);
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_pdl = (paths.pdl) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     if (m > k_max_batch_decode_m || (m > 16 && epi.kind != DenseEpilogueKind::none)) {
         detail::s8tc_tiled_gemm_q8(w, m, qs, ds, out_bf16, facts, use_pdl, use_l2, stream, epi);
         return;
     }
-    const detail::Q8ScratchDev q8 = detail::q8_scratch_for_current_device(stream);
+    const detail::Q8ScratchDev q8 = detail::bind_q8_workspace_dev(q8_ws);
     detail::s8tc_gemv_q8(w, m, qs, ds, static_cast<uint16_t*>(out_bf16), nullptr, facts.sms,
                          use_pdl, use_l2, stream, q8.split_partial, q8.split_done, epi);
 }
@@ -388,7 +389,7 @@ void small_gemm_gated_mix(const void* xn_bf16, int m, int in_cols, const weights
                           void* out_bf16, void* tap_out, std::size_t tap_row_elems,
                           std::size_t tap_col_offset, void* ws, std::size_t ws_bytes,
                           const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
-                          int q8_out_slot) {
+                          int q8_out_slot, Q8WorkspaceView q8_ws) {
     SEPPIA_CHECK(xn_bf16 != nullptr && out_bf16 != nullptr && ws != nullptr &&
                      down_w.cols == in_cols &&
                      supports_small_gemm_gated_mix(down_w, up_w, m, silu_rows, tail_rows, groups,
@@ -426,8 +427,8 @@ void small_gemm_gated_mix(const void* xn_bf16, int m, int in_cols, const weights
     }
     CUDA_CHECK(cudaGetLastError());
 
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_pdl = (paths.pdl) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     const bool split_q8 = is_split_q8_0_weight(down_w) && is_split_q8_0_weight(up_w);
 
     const bool emit_q8 = (q8_out_slot >= 0);
@@ -452,7 +453,7 @@ void small_gemm_gated_mix(const void* xn_bf16, int m, int in_cols, const weights
         }
         CUDA_CHECK(cudaGetLastError());
     } else {
-        const detail::Q8ScratchDev q8 = detail::q8_scratch_for_current_device(stream);
+        const detail::Q8ScratchDev q8 = detail::bind_q8_workspace_dev(q8_ws);
         detail::s8tc_gemv_q8(down_w, m, in_qs, in_ds, nullptr, part, facts.sms, use_pdl, use_l2,
                              stream, q8.split_partial, q8.split_done);
     }
@@ -464,7 +465,7 @@ void small_gemm_gated_mix(const void* xn_bf16, int m, int in_cols, const weights
     CUDA_CHECK(cudaGetLastError());
 
     const detail::Q8ScratchDev q8_out =
-        emit_q8 ? detail::slot_of(detail::q8_scratch_for_current_device(stream), q8_out_slot)
+        emit_q8 ? detail::slot_of(detail::bind_q8_workspace_dev(q8_ws), q8_out_slot)
                 : detail::Q8ScratchDev{};
     if (split_q8) {
         const dim3 mgrid(static_cast<unsigned>(group_dim >> 5), static_cast<unsigned>((m + 7) / 8));
@@ -498,7 +499,7 @@ void small_gemm_gated_mix(const void* xn_bf16, int m, int in_cols, const weights
 }
 
 bool supports_bf16_row1_dot(const weights::Dense& w) noexcept {
-    return w.format == weights::DenseFormat::bf16 && w.rows == 1 && w.cols > 0 &&
+    return w.format == weights::QuantFormat::bf16 && w.rows == 1 && w.cols > 0 &&
            (w.cols & 7) == 0 && w.row_map == nullptr &&
            (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
 }

@@ -261,7 +261,6 @@ template <class Key, class Payload, std::size_t MaxEntries, class GraphHandle, c
 GraphCaptureResult run_step_graph(
     BasicGraphCache<Key, Payload, MaxEntries, GraphHandle, Ops, EnforceStepKey>& cache,
     const Key& key, const StepRunConfig& cfg, EmitFn&& emit_body) {
-    kernels::dense::Q8WorkspaceScope q8_scope(cfg.q8_workspace, cfg.q8_workspace_bytes);
     if (cfg.kv_resident != nullptr && cfg.kv_resident->is_active()) {
         cfg.kv_resident->wait_d2h_on_compute(cfg.stream);
     }
@@ -278,7 +277,6 @@ GraphCaptureResult run_step_graph(
     BasicGraphCache<Key, Payload, MaxEntries, GraphHandle, Ops, EnforceStepKey>& cache,
     const Key& key, const StepRunConfig& cfg, StepIo<In, Out>& step_io, In* in_dev,
     const Out* out_dev, EmitFn&& emit_body) {
-    kernels::dense::Q8WorkspaceScope q8_scope(cfg.q8_workspace, cfg.q8_workspace_bytes);
     if (cfg.kv_resident != nullptr && cfg.kv_resident->is_active()) {
         cfg.kv_resident->wait_d2h_on_compute(cfg.stream);
     }

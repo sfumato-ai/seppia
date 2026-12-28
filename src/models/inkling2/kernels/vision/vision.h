@@ -110,7 +110,7 @@ void layernorm(
     const models::inkling2::VisionArch& arch = models::inkling2::VisionArch::production());
 
 void dequant_weights(const void* w_q, const float* scales, int rows, int cols,
-                     gpu::VisionFormat fmt, uint16_t* out_bf16, Stream stream);
+                     weights::QuantFormat fmt, uint16_t* out_bf16, Stream stream);
 
 void qkv_post(
     const float* qkv_f32, const float* bias_f32, const float* inv_freq_f32, int rows, int cols,
@@ -139,18 +139,18 @@ void gemm_bf16(const uint16_t* x_bf16, int ldx, const uint16_t* w_bf16, int ldw,
                bool y_f32, int m, int n, int k, const BlasScratch& blas, Stream stream);
 
 void attention_block(
-    float* h_f32, int rows, int cols, int seq_padded, gpu::VisionFormat fmt,
+    float* h_f32, int rows, int cols, int seq_padded, weights::QuantFormat fmt,
     const AttentionWeights& weights, const AttentionScratch& scratch, const BlasScratch& blas,
     Stream stream,
     const models::inkling2::VisionArch& arch = models::inkling2::VisionArch::production());
 
 void mlp_block(
-    float* h_f32, int seq_padded, gpu::VisionFormat fmt, const MlpWeights& weights,
+    float* h_f32, int seq_padded, weights::QuantFormat fmt, const MlpWeights& weights,
     const MlpScratch& scratch, const BlasScratch& blas, Stream stream,
     const models::inkling2::VisionArch& arch = models::inkling2::VisionArch::production());
 
 void merge_project(
-    const float* h_f32, int tiles, int tiles_padded, gpu::VisionFormat fmt,
+    const float* h_f32, int tiles, int tiles_padded, weights::QuantFormat fmt,
     const MergeWeights& weights, const MergeScratch& scratch, uint16_t* out_bf16,
     const BlasScratch& blas, Stream stream,
     const models::inkling2::VisionArch& arch = models::inkling2::VisionArch::production());

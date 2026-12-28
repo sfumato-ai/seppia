@@ -44,7 +44,7 @@ struct alignas(16) S8tcTileQ3_K {
     __half2 sc[16];
 };
 static_assert(sizeof(S8tcTileQ3_K) == 256);
-static_assert(s8tc_tile_bytes(weights::DenseFormat::q3_k) == sizeof(S8tcTileQ3_K));
+static_assert(s8tc_tile_bytes(weights::QuantFormat::q3_k) == sizeof(S8tcTileQ3_K));
 
 struct alignas(16) S8tcTileQ4_K {
     uint2 ql[32];
@@ -84,7 +84,7 @@ struct alignas(16) S8tcTileIQ3_XXS {
     float d[16];
 };
 static_assert(sizeof(S8tcTileIQ3_XXS) == 256);
-static_assert(s8tc_tile_bytes(weights::DenseFormat::iq3_xxs) == sizeof(S8tcTileIQ3_XXS));
+static_assert(s8tc_tile_bytes(weights::QuantFormat::iq3_xxs) == sizeof(S8tcTileIQ3_XXS));
 
 struct alignas(16) S8tcTileIQ3_S {
     uint32_t ql[32];
@@ -93,21 +93,21 @@ struct alignas(16) S8tcTileIQ3_S {
     float d[16];
 };
 static_assert(sizeof(S8tcTileIQ3_S) == 288);
-static_assert(s8tc_tile_bytes(weights::DenseFormat::iq3_s) == sizeof(S8tcTileIQ3_S));
+static_assert(s8tc_tile_bytes(weights::QuantFormat::iq3_s) == sizeof(S8tcTileIQ3_S));
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 __host__ __device__ constexpr std::size_t s8tc_tile_bytes_ct() noexcept {
-    if constexpr (Fmt == weights::DenseFormat::q4_0) return sizeof(S8tcTileQ4_0);
-    else if constexpr (Fmt == weights::DenseFormat::q5_0) return sizeof(S8tcTileQ5_0);
-    else if constexpr (Fmt == weights::DenseFormat::q8_0) return sizeof(S8tcTileQ8_0);
-    else if constexpr (Fmt == weights::DenseFormat::q3_k) return sizeof(S8tcTileQ3_K);
-    else if constexpr (Fmt == weights::DenseFormat::q4_k) return sizeof(S8tcTileQ4_K);
-    else if constexpr (Fmt == weights::DenseFormat::q5_k) return sizeof(S8tcTileQ5_K);
-    else if constexpr (Fmt == weights::DenseFormat::q6_k) return sizeof(S8tcTileQ6_K);
-    else if constexpr (Fmt == weights::DenseFormat::iq4_nl) return sizeof(S8tcTileIQ4_NL);
-    else if constexpr (Fmt == weights::DenseFormat::iq4_xs) return sizeof(S8tcTileIQ4_XS);
-    else if constexpr (Fmt == weights::DenseFormat::iq3_xxs) return sizeof(S8tcTileIQ3_XXS);
-    else if constexpr (Fmt == weights::DenseFormat::iq3_s) return sizeof(S8tcTileIQ3_S);
+    if constexpr (Fmt == weights::QuantFormat::q4_0) return sizeof(S8tcTileQ4_0);
+    else if constexpr (Fmt == weights::QuantFormat::q5_0) return sizeof(S8tcTileQ5_0);
+    else if constexpr (Fmt == weights::QuantFormat::q8_0) return sizeof(S8tcTileQ8_0);
+    else if constexpr (Fmt == weights::QuantFormat::q3_k) return sizeof(S8tcTileQ3_K);
+    else if constexpr (Fmt == weights::QuantFormat::q4_k) return sizeof(S8tcTileQ4_K);
+    else if constexpr (Fmt == weights::QuantFormat::q5_k) return sizeof(S8tcTileQ5_K);
+    else if constexpr (Fmt == weights::QuantFormat::q6_k) return sizeof(S8tcTileQ6_K);
+    else if constexpr (Fmt == weights::QuantFormat::iq4_nl) return sizeof(S8tcTileIQ4_NL);
+    else if constexpr (Fmt == weights::QuantFormat::iq4_xs) return sizeof(S8tcTileIQ4_XS);
+    else if constexpr (Fmt == weights::QuantFormat::iq3_xxs) return sizeof(S8tcTileIQ3_XXS);
+    else if constexpr (Fmt == weights::QuantFormat::iq3_s) return sizeof(S8tcTileIQ3_S);
     else return 0;
 }
 
@@ -131,12 +131,12 @@ __device__ __forceinline__ void unpack_iq3_s_4(uint32_t ql, uint16_t sg, uint8_t
                          (sg >> 12) & 0x0Fu);
 }
 
-template <weights::DenseFormat Fmt, l2::Evict Evict>
+template <weights::QuantFormat Fmt, l2::Evict Evict>
 __device__ __forceinline__ void unpack_s8tc_tile(const void* __restrict__ tile_ptr, int lane,
                                                  int gid, uint64_t wpol, uint32_t& a0, uint32_t& a1,
                                                  uint32_t& a2, uint32_t& a3, float& dw0, float& dm0,
                                                  float& dw1, float& dm1) {
-    if constexpr (Fmt == weights::DenseFormat::q4_0) {
+    if constexpr (Fmt == weights::QuantFormat::q4_0) {
         const auto* t = static_cast<const S8tcTileQ4_0*>(tile_ptr);
         const uint2 ql = l2::ld_stream_u2<Evict>(&t->ql[lane], wpol);
         a0 = static_cast<uint32_t>(__vsub4(static_cast<int>((ql.x >> 0) & 0x0F0F0F0Fu), 0x08080808));
@@ -147,7 +147,7 @@ __device__ __forceinline__ void unpack_s8tc_tile(const void* __restrict__ tile_p
         dw1 = __half2float(__ldg(&t->d[gid + 8]));
         dm0 = 0.0f;
         dm1 = 0.0f;
-    } else if constexpr (Fmt == weights::DenseFormat::q5_0) {
+    } else if constexpr (Fmt == weights::QuantFormat::q5_0) {
         const auto* t = static_cast<const S8tcTileQ5_0*>(tile_ptr);
         const uint2 ql = l2::ld_stream_u2<Evict>(&t->ql[lane], wpol);
         const uint32_t qh16 = static_cast<uint32_t>(__ldg(&t->qh[lane]));
@@ -164,7 +164,7 @@ __device__ __forceinline__ void unpack_s8tc_tile(const void* __restrict__ tile_p
         dw1 = __half2float(__ldg(&t->d[gid + 8]));
         dm0 = 0.0f;
         dm1 = 0.0f;
-    } else if constexpr (Fmt == weights::DenseFormat::q8_0) {
+    } else if constexpr (Fmt == weights::QuantFormat::q8_0) {
         const auto* t = static_cast<const S8tcTileQ8_0*>(tile_ptr);
         const uint4 q = l2::ld_stream<Evict>(&t->q[lane], wpol);
         a0 = q.x;
@@ -175,7 +175,7 @@ __device__ __forceinline__ void unpack_s8tc_tile(const void* __restrict__ tile_p
         dw1 = __half2float(__ldg(&t->d[gid + 8]));
         dm0 = 0.0f;
         dm1 = 0.0f;
-    } else if constexpr (Fmt == weights::DenseFormat::q3_k) {
+    } else if constexpr (Fmt == weights::QuantFormat::q3_k) {
         const auto* t = static_cast<const S8tcTileQ3_K*>(tile_ptr);
         const uint32_t ql = l2::ld_stream_u32<Evict>(&t->ql[lane], wpol);
         const uint32_t qh16 = static_cast<uint32_t>(__ldg(&t->qh[lane]));
@@ -190,7 +190,7 @@ __device__ __forceinline__ void unpack_s8tc_tile(const void* __restrict__ tile_p
         dm0 = f0.y;
         dw1 = f1.x;
         dm1 = f1.y;
-    } else if constexpr (Fmt == weights::DenseFormat::q4_k) {
+    } else if constexpr (Fmt == weights::QuantFormat::q4_k) {
         const auto* t = static_cast<const S8tcTileQ4_K*>(tile_ptr);
         const uint2 ql = l2::ld_stream_u2<Evict>(&t->ql[lane], wpol);
         a0 = (ql.x >> 0) & 0x0F0F0F0Fu;
@@ -203,7 +203,7 @@ __device__ __forceinline__ void unpack_s8tc_tile(const void* __restrict__ tile_p
         dm0 = f0.y;
         dw1 = f1.x;
         dm1 = f1.y;
-    } else if constexpr (Fmt == weights::DenseFormat::q5_k) {
+    } else if constexpr (Fmt == weights::QuantFormat::q5_k) {
         const auto* t = static_cast<const S8tcTileQ5_K*>(tile_ptr);
         const uint2 ql = l2::ld_stream_u2<Evict>(&t->ql[lane], wpol);
         const uint32_t qh16 = static_cast<uint32_t>(__ldg(&t->qh[lane]));
@@ -218,7 +218,7 @@ __device__ __forceinline__ void unpack_s8tc_tile(const void* __restrict__ tile_p
         dm0 = f0.y;
         dw1 = f1.x;
         dm1 = f1.y;
-    } else if constexpr (Fmt == weights::DenseFormat::q6_k) {
+    } else if constexpr (Fmt == weights::QuantFormat::q6_k) {
         const auto* t = static_cast<const S8tcTileQ6_K*>(tile_ptr);
         const uint2 ql = l2::ld_stream_u2<Evict>(&t->ql[lane], wpol);
         const uint32_t qh = __ldg(&t->qh[lane]);
@@ -240,7 +240,7 @@ __device__ __forceinline__ void unpack_s8tc_tile(const void* __restrict__ tile_p
         dm0 = f0.y;
         dw1 = f1.x;
         dm1 = f1.y;
-    } else if constexpr (Fmt == weights::DenseFormat::iq4_nl) {
+    } else if constexpr (Fmt == weights::QuantFormat::iq4_nl) {
         const auto* t = static_cast<const S8tcTileIQ4_NL*>(tile_ptr);
         const uint2 ql = l2::ld_stream_u2<Evict>(&t->ql[lane], wpol);
         a0 = static_cast<uint32_t>(iq4nl_decode4_nibbles((ql.x >> 0) & 0x0F0F0F0Fu));
@@ -251,7 +251,7 @@ __device__ __forceinline__ void unpack_s8tc_tile(const void* __restrict__ tile_p
         dw1 = __half2float(__ldg(&t->d[gid + 8]));
         dm0 = 0.0f;
         dm1 = 0.0f;
-    } else if constexpr (Fmt == weights::DenseFormat::iq4_xs) {
+    } else if constexpr (Fmt == weights::QuantFormat::iq4_xs) {
         const auto* t = static_cast<const S8tcTileIQ4_XS*>(tile_ptr);
         const uint2 ql = l2::ld_stream_u2<Evict>(&t->ql[lane], wpol);
         a0 = static_cast<uint32_t>(iq4nl_decode4_nibbles((ql.x >> 0) & 0x0F0F0F0Fu));
@@ -262,7 +262,7 @@ __device__ __forceinline__ void unpack_s8tc_tile(const void* __restrict__ tile_p
         dw1 = __ldg(&t->d[gid + 8]);
         dm0 = 0.0f;
         dm1 = 0.0f;
-    } else if constexpr (Fmt == weights::DenseFormat::iq3_xxs) {
+    } else if constexpr (Fmt == weights::QuantFormat::iq3_xxs) {
         const auto* t = static_cast<const S8tcTileIQ3_XXS*>(tile_ptr);
         const uint32_t ql = l2::ld_stream_u32<Evict>(&t->ql[lane], wpol);
         const uint16_t sg = __ldg(&t->signs[lane]);
@@ -271,7 +271,7 @@ __device__ __forceinline__ void unpack_s8tc_tile(const void* __restrict__ tile_p
         dw1 = __ldg(&t->d[gid + 8]);
         dm0 = 0.0f;
         dm1 = 0.0f;
-    } else if constexpr (Fmt == weights::DenseFormat::iq3_s) {
+    } else if constexpr (Fmt == weights::QuantFormat::iq3_s) {
         const auto* t = static_cast<const S8tcTileIQ3_S*>(tile_ptr);
         const uint32_t ql = l2::ld_stream_u32<Evict>(&t->ql[lane], wpol);
         const uint16_t sg = __ldg(&t->signs[lane]);

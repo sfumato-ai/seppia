@@ -11,19 +11,21 @@
 
 namespace seppia::kernels::quant {
 
-__host__ __device__ constexpr weights::FormatSpec expert_spec_hd(ExpertFormat fmt) noexcept {
-    return weights::expert_spec(fmt);
+using weights::QuantFormat;
+
+__host__ __device__ constexpr weights::FormatSpec expert_spec_hd(QuantFormat fmt) noexcept {
+    return weights::format_spec(fmt);
 }
 
-__host__ __device__ constexpr weights::FormatSpec dense_spec_hd(weights::DenseFormat fmt) noexcept {
-    return weights::dense_spec(fmt);
+__host__ __device__ constexpr weights::FormatSpec dense_spec_hd(weights::QuantFormat fmt) noexcept {
+    return weights::format_spec(fmt);
 }
 
-__host__ __device__ constexpr int expert_block_qk(ExpertFormat fmt) noexcept {
+__host__ __device__ constexpr int expert_block_qk(QuantFormat fmt) noexcept {
     return expert_spec_hd(fmt).qk;
 }
 
-__host__ __device__ constexpr std::size_t expert_row_bytes(ExpertFormat fmt, int cols) noexcept {
+__host__ __device__ constexpr std::size_t expert_row_bytes(QuantFormat fmt, int cols) noexcept {
     const weights::FormatSpec spec = expert_spec_hd(fmt);
     if (spec.block_bytes == 0 || spec.qk <= 0) return 0;
     const auto c = static_cast<std::size_t>(cols);
@@ -33,10 +35,10 @@ __host__ __device__ constexpr std::size_t expert_row_bytes(ExpertFormat fmt, int
 
 namespace detail {
 
-template <weights::QuantCap Cap, weights::DenseFormat Fmt, class Fn>
+template <weights::QuantCap Cap, weights::QuantFormat Fmt, class Fn>
 inline bool invoke_dense_if_cap(Fn&& fn) {
-    if constexpr (weights::dense_has_cap(Fmt, Cap)) {
-        fn(std::integral_constant<weights::DenseFormat, Fmt>{});
+    if constexpr (weights::has_cap(Fmt, Cap)) {
+        fn(std::integral_constant<weights::QuantFormat, Fmt>{});
         return true;
     } else {
         (void)fn;
@@ -44,10 +46,10 @@ inline bool invoke_dense_if_cap(Fn&& fn) {
     }
 }
 
-template <weights::QuantCap Cap, ExpertFormat Fmt, class Fn>
+template <weights::QuantCap Cap, QuantFormat Fmt, class Fn>
 inline bool invoke_expert_if_cap(Fn&& fn) {
-    if constexpr (weights::expert_has_cap(Fmt, Cap)) {
-        fn(std::integral_constant<ExpertFormat, Fmt>{});
+    if constexpr (weights::has_cap(Fmt, Cap)) {
+        fn(std::integral_constant<QuantFormat, Fmt>{});
         return true;
     } else {
         (void)fn;
@@ -58,193 +60,216 @@ inline bool invoke_expert_if_cap(Fn&& fn) {
 }  // namespace detail
 
 template <weights::QuantCap Cap, class Fn>
-inline void dispatch_dense_cap(weights::DenseFormat fmt, Fn&& fn) {
+inline void dispatch_dense_cap(weights::QuantFormat fmt, Fn&& fn) {
     bool handled = false;
     switch (fmt) {
-        case weights::DenseFormat::bf16:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::bf16>(fn);
+        case weights::QuantFormat::bf16:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::bf16>(fn);
             break;
-        case weights::DenseFormat::fp8:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::fp8>(fn);
+        case weights::QuantFormat::fp8:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::fp8>(fn);
             break;
-        case weights::DenseFormat::int8:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::int8>(fn);
+        case weights::QuantFormat::int8:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::int8>(fn);
             break;
-        case weights::DenseFormat::int4:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::int4>(fn);
+        case weights::QuantFormat::int4:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::int4>(fn);
             break;
-        case weights::DenseFormat::q4_0:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::q4_0>(fn);
+        case weights::QuantFormat::q4_0:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::q4_0>(fn);
             break;
-        case weights::DenseFormat::q5_0:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::q5_0>(fn);
+        case weights::QuantFormat::q5_0:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::q5_0>(fn);
             break;
-        case weights::DenseFormat::q8_0:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::q8_0>(fn);
+        case weights::QuantFormat::q8_0:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::q8_0>(fn);
             break;
-        case weights::DenseFormat::q2_k:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::q2_k>(fn);
+        case weights::QuantFormat::q2_k:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::q2_k>(fn);
             break;
-        case weights::DenseFormat::q3_k:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::q3_k>(fn);
+        case weights::QuantFormat::q3_k:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::q3_k>(fn);
             break;
-        case weights::DenseFormat::q4_k:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::q4_k>(fn);
+        case weights::QuantFormat::q4_k:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::q4_k>(fn);
             break;
-        case weights::DenseFormat::q5_k:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::q5_k>(fn);
+        case weights::QuantFormat::q5_k:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::q5_k>(fn);
             break;
-        case weights::DenseFormat::q6_k:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::q6_k>(fn);
+        case weights::QuantFormat::q6_k:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::q6_k>(fn);
             break;
-        case weights::DenseFormat::iq4_nl:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::iq4_nl>(fn);
+        case weights::QuantFormat::iq4_nl:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::iq4_nl>(fn);
             break;
-        case weights::DenseFormat::iq4_xs:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::iq4_xs>(fn);
+        case weights::QuantFormat::iq4_xs:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::iq4_xs>(fn);
             break;
-        case weights::DenseFormat::mxfp4:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::mxfp4>(fn);
+        case weights::QuantFormat::mxfp4:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::mxfp4>(fn);
             break;
-        case weights::DenseFormat::exl3:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::exl3>(fn);
+        case weights::QuantFormat::exl3:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::exl3>(fn);
             break;
-        case weights::DenseFormat::mxfp8:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::mxfp8>(fn);
+        case weights::QuantFormat::mxfp8:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::mxfp8>(fn);
             break;
-        case weights::DenseFormat::mxfp8_block32:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::mxfp8_block32>(fn);
+        case weights::QuantFormat::mxfp8_block32:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::mxfp8_block32>(fn);
             break;
-        case weights::DenseFormat::nvfp4:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::nvfp4>(fn);
+        case weights::QuantFormat::nvfp4:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::nvfp4>(fn);
             break;
-        case weights::DenseFormat::fp8_block:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::fp8_block>(fn);
+        case weights::QuantFormat::fp8_block:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::fp8_block>(fn);
             break;
-        case weights::DenseFormat::q4_1:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::q4_1>(fn);
+        case weights::QuantFormat::q4_1:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::q4_1>(fn);
             break;
-        case weights::DenseFormat::q5_1:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::q5_1>(fn);
+        case weights::QuantFormat::q5_1:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::q5_1>(fn);
             break;
-        case weights::DenseFormat::q2_0:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::q2_0>(fn);
+        case weights::QuantFormat::q2_0:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::q2_0>(fn);
             break;
-        case weights::DenseFormat::iq1_s:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::iq1_s>(fn);
+        case weights::QuantFormat::iq1_s:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::iq1_s>(fn);
             break;
-        case weights::DenseFormat::iq1_m:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::iq1_m>(fn);
+        case weights::QuantFormat::iq1_m:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::iq1_m>(fn);
             break;
-        case weights::DenseFormat::iq2_xxs:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::iq2_xxs>(fn);
+        case weights::QuantFormat::iq2_xxs:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::iq2_xxs>(fn);
             break;
-        case weights::DenseFormat::iq2_xs:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::iq2_xs>(fn);
+        case weights::QuantFormat::iq2_xs:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::iq2_xs>(fn);
             break;
-        case weights::DenseFormat::iq2_s:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::iq2_s>(fn);
+        case weights::QuantFormat::iq2_s:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::iq2_s>(fn);
             break;
-        case weights::DenseFormat::iq3_xxs:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::iq3_xxs>(fn);
+        case weights::QuantFormat::iq3_xxs:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::iq3_xxs>(fn);
             break;
-        case weights::DenseFormat::iq3_s:
-            handled = detail::invoke_dense_if_cap<Cap, weights::DenseFormat::iq3_s>(fn);
+        case weights::QuantFormat::iq3_s:
+            handled = detail::invoke_dense_if_cap<Cap, weights::QuantFormat::iq3_s>(fn);
+            break;
+        case weights::QuantFormat::f32:
+        case weights::QuantFormat::f16:
+        case weights::QuantFormat::fp8_e5m2:
+        case weights::QuantFormat::mxfp6_e3m2:
+        case weights::QuantFormat::mxfp6_e2m3:
+        case weights::QuantFormat::aqlm:
+        case weights::QuantFormat::tq1_0:
+        case weights::QuantFormat::tq2_0:
+        case weights::QuantFormat::q8_1:
+        case weights::QuantFormat::q8_k:
             break;
     }
     if (!handled) throw std::invalid_argument("quant::dispatch_dense_cap: unsupported format");
 }
 
 template <weights::QuantCap Cap, class Fn>
-inline void dispatch_expert_cap(ExpertFormat fmt, Fn&& fn) {
+inline void dispatch_expert_cap(QuantFormat fmt, Fn&& fn) {
     bool handled = false;
     switch (fmt) {
-        case ExpertFormat::nvfp4:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::nvfp4>(fn);
+        case QuantFormat::nvfp4:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::nvfp4>(fn);
             break;
-        case ExpertFormat::mxfp8:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::mxfp8>(fn);
+        case QuantFormat::mxfp8:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::mxfp8>(fn);
             break;
-        case ExpertFormat::bf16:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::bf16>(fn);
+        case QuantFormat::bf16:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::bf16>(fn);
             break;
-        case ExpertFormat::fp8:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::fp8>(fn);
+        case QuantFormat::fp8:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::fp8>(fn);
             break;
-        case ExpertFormat::fp8_block:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::fp8_block>(fn);
+        case QuantFormat::fp8_block:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::fp8_block>(fn);
             break;
-        case ExpertFormat::int8:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::int8>(fn);
+        case QuantFormat::int8:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::int8>(fn);
             break;
-        case ExpertFormat::q4_0:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::q4_0>(fn);
+        case QuantFormat::q4_0:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::q4_0>(fn);
             break;
-        case ExpertFormat::q5_0:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::q5_0>(fn);
+        case QuantFormat::q5_0:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::q5_0>(fn);
             break;
-        case ExpertFormat::q8_0:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::q8_0>(fn);
+        case QuantFormat::q8_0:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::q8_0>(fn);
             break;
-        case ExpertFormat::q2_k:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::q2_k>(fn);
+        case QuantFormat::q2_k:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::q2_k>(fn);
             break;
-        case ExpertFormat::q3_k:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::q3_k>(fn);
+        case QuantFormat::q3_k:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::q3_k>(fn);
             break;
-        case ExpertFormat::q4_k:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::q4_k>(fn);
+        case QuantFormat::q4_k:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::q4_k>(fn);
             break;
-        case ExpertFormat::q5_k:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::q5_k>(fn);
+        case QuantFormat::q5_k:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::q5_k>(fn);
             break;
-        case ExpertFormat::q6_k:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::q6_k>(fn);
+        case QuantFormat::q6_k:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::q6_k>(fn);
             break;
-        case ExpertFormat::iq4_nl:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::iq4_nl>(fn);
+        case QuantFormat::iq4_nl:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::iq4_nl>(fn);
             break;
-        case ExpertFormat::iq4_xs:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::iq4_xs>(fn);
+        case QuantFormat::iq4_xs:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::iq4_xs>(fn);
             break;
-        case ExpertFormat::mxfp4:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::mxfp4>(fn);
+        case QuantFormat::mxfp4:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::mxfp4>(fn);
             break;
-        case ExpertFormat::exl3:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::exl3>(fn);
+        case QuantFormat::exl3:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::exl3>(fn);
             break;
-        case ExpertFormat::q4_1:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::q4_1>(fn);
+        case QuantFormat::q4_1:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::q4_1>(fn);
             break;
-        case ExpertFormat::q5_1:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::q5_1>(fn);
+        case QuantFormat::q5_1:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::q5_1>(fn);
             break;
-        case ExpertFormat::q2_0:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::q2_0>(fn);
+        case QuantFormat::q2_0:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::q2_0>(fn);
             break;
-        case ExpertFormat::iq1_s:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::iq1_s>(fn);
+        case QuantFormat::iq1_s:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::iq1_s>(fn);
             break;
-        case ExpertFormat::iq1_m:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::iq1_m>(fn);
+        case QuantFormat::iq1_m:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::iq1_m>(fn);
             break;
-        case ExpertFormat::iq2_xxs:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::iq2_xxs>(fn);
+        case QuantFormat::iq2_xxs:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::iq2_xxs>(fn);
             break;
-        case ExpertFormat::iq2_xs:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::iq2_xs>(fn);
+        case QuantFormat::iq2_xs:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::iq2_xs>(fn);
             break;
-        case ExpertFormat::iq2_s:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::iq2_s>(fn);
+        case QuantFormat::iq2_s:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::iq2_s>(fn);
             break;
-        case ExpertFormat::iq3_xxs:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::iq3_xxs>(fn);
+        case QuantFormat::iq3_xxs:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::iq3_xxs>(fn);
             break;
-        case ExpertFormat::iq3_s:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::iq3_s>(fn);
+        case QuantFormat::iq3_s:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::iq3_s>(fn);
             break;
-        case ExpertFormat::mxfp8_block32:
-            handled = detail::invoke_expert_if_cap<Cap, ExpertFormat::mxfp8_block32>(fn);
+        case QuantFormat::mxfp8_block32:
+            handled = detail::invoke_expert_if_cap<Cap, QuantFormat::mxfp8_block32>(fn);
+            break;
+        case QuantFormat::f32:
+        case QuantFormat::f16:
+        case QuantFormat::fp8_e5m2:
+        case QuantFormat::mxfp6_e3m2:
+        case QuantFormat::mxfp6_e2m3:
+        case QuantFormat::int4:
+        case QuantFormat::aqlm:
+        case QuantFormat::tq1_0:
+        case QuantFormat::tq2_0:
+        case QuantFormat::q8_1:
+        case QuantFormat::q8_k:
             break;
     }
     if (!handled) throw std::invalid_argument("quant::dispatch_expert_cap: unsupported format");

@@ -2,12 +2,12 @@
 #include "models/nemochonk/vision_layout.h"
 
 #include "core/checked.h"
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "core/os.h"
 #include "core/json.h"
 #include "kernels/dense/dense.h"
 #include "models/common/dflash2_config.h"
-#include "models/common/exl3_host.h"
+#include "weights/exl3.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/common/spec/window.h"
@@ -99,16 +99,16 @@ constexpr std::array<std::string_view, 5> k_nemochonk_vision_prefixes = {
     "mm_embeddings.vision_language_projection.",
 };
 
-std::size_t mtp_weight_bytes(const checkpoint::Bundle& bundle, int trunk_blocks,
+std::size_t mtp_weight_bytes(const weights::checkpoint::Bundle& bundle, int trunk_blocks,
                              const FootprintProbeInput& in) {
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
     struct Matrix {
         weights::Dense weight{};
         std::size_t raw = 0;
     };
     const bool pack_body = in.profile.precision.draft != F::bf16;
     std::size_t total = 0;
-    const auto charge = [&](model::DensePlanes planes) {
+    const auto charge = [&](weights::DensePlanes planes) {
         total = vram::sat_add(total, planes.reserved_bytes());
     };
     const auto charge_matrix = [&](const Matrix& m, bool can_pack) {
@@ -133,7 +133,7 @@ std::size_t mtp_weight_bytes(const checkpoint::Bundle& bundle, int trunk_blocks,
             is_host_scalar_scale_tensor(name, ti)) continue;
         const DenseTensor t(ti, DenseRole::dense);
         if (t.weight.rows == 0) {
-            const bool vector = model::effective_tensor_shape(ti).size() == 1 &&
+            const bool vector = weights::effective_tensor_shape(ti).size() == 1 &&
                                 weights::is_float_storage(ti.storage) &&
                                 !name.ends_with(".suh") && !name.ends_with(".svh");
             const auto bytes = vector && ti.storage != weights::Storage::f32
@@ -166,7 +166,7 @@ std::size_t mtp_weight_bytes(const checkpoint::Bundle& bundle, int trunk_blocks,
         if (!run.weight.rows) continue;
         while (i < dsa.size() && dsa[i].weight.cols == run.weight.cols &&
                dsa[i].weight.format == run.weight.format) {
-            run.weight.rows = model::add_matrix_rows(run.weight.rows, dsa[i].weight.rows);
+            run.weight.rows = weights::add_matrix_rows(run.weight.rows, dsa[i].weight.rows);
             run.raw = vram::sat_add(run.raw, dsa[i].raw);
             ++i;
         }
@@ -180,7 +180,7 @@ void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
     cfg = arch.base;
 }
 
-void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
+void parse_gguf(const weights::gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
     const ArchConfig arch = parse_arch_gguf(file, pfx);
     cfg = arch.base;
 }
@@ -202,17 +202,17 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     const bool has_block_scaled =
         in.facts.cc_major > 0
             ? in.facts.has_block_scaled_mma
-            : (in.profile.precision.dense == weights::DenseFormat::mxfp8);
+            : (in.profile.precision.dense == weights::QuantFormat::mxfp8);
 
     FootprintProbeInput probe_in = in;
     probe_in.config = cfg;
     std::size_t host_embed = 0;
     auto select = [&](DenseTensor& tensor, const FootprintProbeInput& input,
-                      const checkpoint::Bundle& bundle) -> model::DensePlanes {
-        using F = weights::DenseFormat;
+                      const weights::checkpoint::Bundle& bundle) -> weights::DensePlanes {
+        using F = weights::QuantFormat;
         const auto& src = tensor.src;
         if (tensor.role == DenseRole::embed && tensor.weight.rows > 0) {
-            host_embed = model::matrix_elements(tensor.weight.rows, tensor.weight.cols) * sizeof(uint16_t);
+            host_embed = weights::matrix_elements(tensor.weight.rows, tensor.weight.cols) * sizeof(uint16_t);
         }
         const bool gguf = src.source_container == weights::Container::gguf;
         if (src.name.ends_with(".qscale_weight")) return {};
@@ -220,7 +220,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         const std::string_view canonical = key ? key->canonical : src.name;
         if (f32_vector(canonical) || canonical.ends_with(".ssm_a.weight") ||
             canonical.ends_with(".exp_probs_b.bias")) {
-            return model::vector_planes<float>(src.numel());
+            return weights::vector_planes<float>(src.numel());
         }
         if (gguf) return tensor.encoded(false, true);
         if (canonical.ends_with("_conv1d.weight")) {
@@ -232,9 +232,9 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             if (q && k && v) {
                 if (&src != q) return {};
                 const auto n = vram::sat_add(q->numel(), vram::sat_add(k->numel(), v->numel()));
-                return model::vector_planes<float>(n);
+                return weights::vector_planes<float>(n);
             }
-            return model::vector_planes<float>(src.numel());
+            return weights::vector_planes<float>(src.numel());
         }
         if (!tensor.floating() || tensor.role == DenseRole::embed ||
             (tensor.weight.cols % 32) != 0) {
@@ -248,7 +248,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         const auto cols = tensor.weight.cols;
         if (gdp && (fmt == F::q8_0 || fmt == F::q6_k)) {
             tensor.weight.format = F::q8_0;
-            return model::split_q8_planes(rows, cols);
+            return weights::split_q8_planes(rows, cols);
         }
         if (!has_block_scaled || (fmt != F::mxfp8 && fmt != F::fp8)) return tensor.encoded();
         const bool online = fmt == F::mxfp8 && (gdp || tensor.role == DenseRole::head);
@@ -268,7 +268,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             }
         }
         tensor.weight.format = F::mxfp8;
-        return model::mxfp8_planes(rows, cols, true);
+        return weights::mxfp8_planes(rows, cols, true);
     };
 
     const TensorNamingSchema schema{
@@ -284,8 +284,8 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         probe_in.drafter_path.reset();
         probe_in.profile.drafter = draft::Kind::none;
     }
-    checkpoint::Bundle bundle;
-    const auto adapters = [&](const checkpoint::Bundle&) {
+    weights::checkpoint::Bundle bundle;
+    const auto adapters = [&](const weights::checkpoint::Bundle&) {
         return open_adapters(arch, probe_in.loras);
     };
     gpu::ModelFootprint fp =
@@ -421,11 +421,11 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                 if (!is_exl3 && nm.find(".experts.0.w1.trellis") != std::string_view::npos) {
                     is_exl3 = true;
                     if (const auto* ti = bundle.find(nm); ti != nullptr) {
-                        const int bits = model::parse_exl3_trellis_bits(
+                        const int bits = weights::parse_exl3_trellis_bits(
                             *ti, arch.moe_inter_size, arch.moe_latent_dim, "probe");
-                        const std::size_t e1 = model::exl3_trellis_bytes(
+                        const std::size_t e1 = weights::exl3_trellis_bytes(
                             arch.moe_inter_size, arch.moe_latent_dim, bits);
-                        const std::size_t e2 = model::exl3_trellis_bytes(
+                        const std::size_t e2 = weights::exl3_trellis_bytes(
                             arch.moe_latent_dim, arch.moe_inter_size, bits);
                         const std::size_t w1_suh =
                             static_cast<std::size_t>(arch.moe_latent_dim) * sizeof(uint16_t);
@@ -446,8 +446,8 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                         const uint8_t req_flags = static_cast<uint8_t>(
                             weights::k_exl3_flag_moe_strips | weights::k_exl3_flag_shared_w13_suh);
                         exl3_cpu_miss_ok = supports_cpu_miss_compute_layer(
-                            weights::ExpertFormat::exl3, weights::ExpertLayout::row_major,
-                            weights::ExpertFormat::exl3, weights::ExpertLayout::row_major,
+                            weights::QuantFormat::exl3, weights::ExpertLayout::row_major,
+                            weights::QuantFormat::exl3, weights::ExpertLayout::row_major,
                             weights::GateUpLayout::nongated, arch.moe_latent_dim,
                             arch.moe_inter_size, static_cast<uint8_t>(bits),
                             static_cast<uint8_t>(bits), cb, req_flags, true);
@@ -695,7 +695,7 @@ ArchConfig parse_arch_json(const JsonProbeView& view) {
     return arch;
 }
 
-ArchConfig parse_arch_gguf(const gguf::File& file, std::string_view pfx) {
+ArchConfig parse_arch_gguf(const weights::gguf::File& file, std::string_view pfx) {
     ArchConfig arch{};
     arch.base = default_nano_model_config();
     ModelConfig& cfg = arch.base;
@@ -830,7 +830,7 @@ ArchConfig parse_arch_gguf(const gguf::File& file, std::string_view pfx) {
     return arch;
 }
 
-void parse_vision_gguf_metadata(const gguf::File& file, VisionConfig& vision) noexcept {
+void parse_vision_gguf_metadata(const weights::gguf::File& file, VisionConfig& vision) noexcept {
     vision.num_layers = gguf_int(file, "clip.vision.", "block_count", vision.num_layers);
     vision.hidden = gguf_int(file, "clip.vision.", "embedding_length", vision.hidden);
     vision.heads = gguf_int(file, "clip.vision.", "attention.head_count", vision.heads);
@@ -858,21 +858,21 @@ std::optional<std::filesystem::path> find_mmproj_gguf(const std::filesystem::pat
         return vision::find_compatible_mmproj(model_path, *model_cfg);
     }
     for (const auto& cand :
-         checkpoint::discover_sidecar_ggufs(model_path, &checkpoint::is_mmproj_gguf, true)) {
+         weights::checkpoint::discover_sidecar_ggufs(model_path, &weights::checkpoint::is_mmproj_gguf, true)) {
         if (has_vision_weights(cand)) return cand;
     }
     return std::nullopt;
 }
 
 ArchConfig load_arch_config(const std::filesystem::path& model_path) {
-    const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
-    if (auto pg = checkpoint::open_gguf_meta(resolved)) {
+    const std::filesystem::path resolved = weights::checkpoint::resolve_model_path(model_path);
+    if (auto pg = weights::checkpoint::open_gguf_meta(resolved)) {
         const std::string arch_name(
             pg->gguf->kv_string("general.architecture").value_or("nemochonk"));
         ArchConfig arch = parse_arch_gguf(*pg->gguf, arch_name + ".");
         if (const auto vpath = find_mmproj_gguf(resolved, &arch.base); vpath.has_value()) {
             try {
-                if (auto vpg = checkpoint::open_gguf_meta(*vpath)) {
+                if (auto vpg = weights::checkpoint::open_gguf_meta(*vpath)) {
                     parse_vision_gguf_metadata(*vpg->gguf, arch.vision);
                     validate_arch_config(arch);
                 }
@@ -881,13 +881,13 @@ ArchConfig load_arch_config(const std::filesystem::path& model_path) {
         }
         return arch;
     }
-    if (const auto text = checkpoint::read_optional_meta_text(resolved, "params.json")) {
+    if (const auto text = weights::checkpoint::read_optional_meta_text(resolved, "params.json")) {
         const nlohmann::json j = parse::json_checked<nlohmann::json>(*text);
         const nlohmann::json& sub =
             (j.contains("text_config") && j["text_config"].is_object()) ? j["text_config"] : j;
         return parse_arch_json(JsonProbeView{j, sub});
     }
-    if (const auto text = checkpoint::read_optional_meta_text(resolved, "config.json")) {
+    if (const auto text = weights::checkpoint::read_optional_meta_text(resolved, "config.json")) {
         const nlohmann::json j = parse::json_checked<nlohmann::json>(*text);
         const nlohmann::json& sub =
             (j.contains("text_config") && j["text_config"].is_object()) ? j["text_config"] : j;
@@ -897,7 +897,7 @@ ArchConfig load_arch_config(const std::filesystem::path& model_path) {
                              resolved.string());
 }
 
-std::optional<std::string> mtp_projection_stem(const checkpoint::Bundle& bundle, int trunk_blocks) {
+std::optional<std::string> mtp_projection_stem(const weights::checkpoint::Bundle& bundle, int trunk_blocks) {
     if (bundle.contains("mtp_linear.weight")) return "mtp_linear";
     const auto block_projection = [&](std::string_view suffix) -> std::optional<std::string> {
         if (trunk_blocks >= 0) {
@@ -920,14 +920,14 @@ std::optional<std::string> mtp_projection_stem(const checkpoint::Bundle& bundle,
         if (bundle.contains(std::string(stem) + ".weight")) return stem;
     }
     if (auto stem = block_projection("eh_proj")) return stem;
-    if (model::has_exl3_module(bundle, "mtp_linear")) return "mtp_linear";
+    if (weights::has_exl3_module(bundle, "mtp_linear")) return "mtp_linear";
     return std::nullopt;
 }
 
 bool is_nemochonk_mtp_checkpoint(const std::filesystem::path& path) {
     if (path.empty() || !std::filesystem::exists(path)) return false;
     try {
-        return mtp_projection_stem(checkpoint::Bundle(path), -1).has_value();
+        return mtp_projection_stem(weights::checkpoint::Bundle(path), -1).has_value();
     } catch (...) {
         return false;
     }
@@ -942,7 +942,7 @@ draft::Kind drafter_for_path(const std::filesystem::path& path) {
 
 }  // namespace
 
-static vision_host::Layout probe_vision(const checkpoint::Bundle& bundle,
+static vision_host::Layout probe_vision(const weights::checkpoint::Bundle& bundle,
                                         const FootprintProbeInput& in) {
     if (!vision_host::find_first(bundle, {"vision_encoder.patch_conv.weight",
                                           "mm_embeddings.vision_encoder.patch_conv.weight",

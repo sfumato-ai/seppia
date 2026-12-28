@@ -6,7 +6,7 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 
 #include <cuda_runtime.h>
 
@@ -19,7 +19,7 @@
 namespace seppia::models::qwen35 {
 namespace {
 
-constexpr std::size_t k_align_bytes = model::k_align_bytes;
+constexpr std::size_t k_align_bytes = weights::k_align_bytes;
 constexpr int k_mtp_suffix_t1_min_len = 8;
 
 int resolve_mtp_steps(const draft::Settings& settings) noexcept {
@@ -127,19 +127,19 @@ void MtpBackend::allocate_fixed_buffers() {
     const int hidden = rt_.config().hidden;
     const int draft_cap = std::max(k_max_mtp_steps, draft::k_suffix_max_tokens);
     Bump b = Bump::measure();
-    const std::size_t o_h_cur = model::bump_offset(
+    const std::size_t o_h_cur = weights::bump_offset(
         b, static_cast<std::size_t>(k_mtp_max_batch_slots) * static_cast<std::size_t>(hidden) *
                sizeof(__nv_bfloat16));
-    const std::size_t o_emb = model::bump_offset(
+    const std::size_t o_emb = weights::bump_offset(
         b, static_cast<std::size_t>(k_mtp_max_batch_slots) * static_cast<std::size_t>(hidden) *
                sizeof(__nv_bfloat16));
     const std::size_t o_draft_tok =
-        model::bump_offset(b, static_cast<std::size_t>(draft_cap) * sizeof(int32_t));
+        weights::bump_offset(b, static_cast<std::size_t>(draft_cap) * sizeof(int32_t));
     const std::size_t sparse_elems =
         static_cast<std::size_t>(k_max_mtp_steps) * static_cast<std::size_t>(k_mtp_sparse_k);
-    const std::size_t o_sparse_ids = model::bump_offset(b, sparse_elems * sizeof(int32_t));
-    const std::size_t o_sparse_probs = model::bump_offset(b, sparse_elems * sizeof(float));
-    const std::size_t o_sampling = model::bump_offset(b, sizeof(MtpSoloSamplingStage));
+    const std::size_t o_sparse_ids = weights::bump_offset(b, sparse_elems * sizeof(int32_t));
+    const std::size_t o_sparse_probs = weights::bump_offset(b, sparse_elems * sizeof(float));
+    const std::size_t o_sampling = weights::bump_offset(b, sizeof(MtpSoloSamplingStage));
 
     fixed_arena_.resize(b.used_bytes(k_align_bytes), rt_.stream());
     dev_h_cur_ = reinterpret_cast<__nv_bfloat16*>(fixed_arena_.at(o_h_cur));

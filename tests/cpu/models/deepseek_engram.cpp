@@ -1,7 +1,7 @@
 #include "core/os.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "gguf_writer.h"
-#include "models/common/host_table.h"
+#include "weights/host_table.h"
 #include "models/deepseek/engram_host.h"
 #include "test_support.h"
 #include "text/unicode.h"
@@ -127,10 +127,10 @@ void test_direct_vs_ram_and_mt_concurrency() {
         f.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
     }
 
-    HostTable ram_tbl;
+    weights::HostTable ram_tbl;
     ram_tbl.set_memory_view(raw.data(), k_rows, k_row_bytes);
 
-    HostTable direct_tbl;
+    weights::HostTable direct_tbl;
     direct_tbl.set_row_bytes(k_row_bytes);
     direct_tbl.append_mapped_shard(tmp, 0, k_rows);
     (void)direct_tbl.enable_direct_io(512ULL * 1024ULL);
@@ -195,10 +195,10 @@ void test_engram_storage_formats_and_async_u64_prefetch() {
                 static_cast<std::byte>((r * 53u + b * 7u) & 0xFFu);
         }
     }
-    HostTable tbl;
+    weights::HostTable tbl;
     tbl.set_memory_view(raw.data(), k_rows, k_rb);
 
-    HostTablePrefetchWorker worker;
+    weights::HostTablePrefetchWorker worker;
     std::vector<std::byte> dst0(4u * k_rb);
     std::vector<std::byte> dst1(4u * k_rb);
     std::vector<std::byte> ref0(4u * k_rb);
@@ -209,13 +209,13 @@ void test_engram_storage_formats_and_async_u64_prefetch() {
     tbl.gather_rows_u64(ids0, ref0.data());
     tbl.gather_rows_u64(ids1, ref1.data());
 
-    HostTablePrefetchJob j0{};
+    weights::HostTablePrefetchJob j0{};
     j0.slot = 0;
     j0.table = &tbl;
     j0.row_ids_u64 = ids0;
     j0.host_dst = dst0.data();
 
-    HostTablePrefetchJob j1{};
+    weights::HostTablePrefetchJob j1{};
     j1.slot = 1;
     j1.table = &tbl;
     j1.row_ids_u64 = ids1;
@@ -281,19 +281,19 @@ void test_engram_corrupt_bundle_and_noexcept_guards() {
 
     {
         const fs::path p = write_gguf("zero_prime.gguf", {0, 11, 22, 33}, {0, 11, 11, 11});
-        const checkpoint::Bundle bundle(p);
+        const weights::checkpoint::Bundle bundle(p);
         SEPPIA_TEST_THROWS((void)EngramParams::from_bundle(cfg, bundle), std::runtime_error);
     }
     {
         const fs::path p = write_gguf("overflow.gguf",
                                       {std::numeric_limits<uint64_t>::max() - 2, 0, 0, 0},
                                       {11, 11, 11, 11});
-        const checkpoint::Bundle bundle(p);
+        const weights::checkpoint::Bundle bundle(p);
         SEPPIA_TEST_THROWS((void)EngramParams::from_bundle(cfg, bundle), std::runtime_error);
     }
     {
         const fs::path p = write_gguf("valid.gguf", {0, 11, 22, 33}, {11, 11, 11, 11});
-        const checkpoint::Bundle bundle(p);
+        const weights::checkpoint::Bundle bundle(p);
         const EngramParams ok = EngramParams::from_bundle(cfg, bundle);
         SEPPIA_TEST_EQ(ok.total_rows, uint64_t{44});
     }
@@ -313,12 +313,12 @@ void test_engram_corrupt_bundle_and_noexcept_guards() {
         const fs::path mix_path = tmp.child("mixed_shards.safetensors");
         const std::vector<std::byte> b0(8u * 256u * sizeof(uint16_t), std::byte{0});
         const std::vector<std::byte> b1(8u * 256u * sizeof(uint16_t), std::byte{0});
-        const std::vector<safetensors::WriteTensor> tensors = {
+        const std::vector<weights::safetensors::WriteTensor> tensors = {
             {"engram.shard_0.weight", weights::Storage::bf16, {8, 256}, b0},
             {"engram.shard_1.weight", weights::Storage::f16, {8, 256}, b1},
         };
-        safetensors::write_file(mix_path, tensors);
-        const checkpoint::Bundle bundle(mix_path);
+        weights::safetensors::write_file(mix_path, tensors);
+        const weights::checkpoint::Bundle bundle(mix_path);
         EngramParams ep = base;
         ep.cfg.head_dim = 256;
         ep.total_rows = 16;
@@ -360,7 +360,7 @@ void test_engram_corrupt_bundle_and_noexcept_guards() {
     for (const auto& [fname, tmap, cv] : bad_meta_cases) {
         const fs::path p = tmp.child(fname);
         write_engram_meta_gguf(p, tmap, cv);
-        const checkpoint::Bundle bundle(p);
+        const weights::checkpoint::Bundle bundle(p);
         SEPPIA_TEST_THROWS((void)EngramParams::from_bundle(cfg, bundle), std::runtime_error);
     }
 }

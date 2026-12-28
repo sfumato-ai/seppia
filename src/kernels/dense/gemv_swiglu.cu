@@ -13,15 +13,15 @@ namespace {
 
 using namespace detail;
 
-template <weights::DenseFormat Fmt, int M, int WarpsPerRow, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int M, int WarpsPerRow, l2::Evict Evict>
 #if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
 __global__ void __launch_bounds__(
-    256, (((M == 1) || (M == 2 && Fmt != weights::DenseFormat::q4_1) ||
-           (M == 3 && Fmt != weights::DenseFormat::q8_0))
+    256, (((M == 1) || (M == 2 && Fmt != weights::QuantFormat::q4_1) ||
+           (M == 3 && Fmt != weights::QuantFormat::q8_0))
               ? 4
               : (M <= 5 ? 3 : 2)))
 #else
-__global__ void __launch_bounds__(256, ((M <= 2 || (M == 3 && Fmt != weights::DenseFormat::q8_0)) ? 4 : (M <= 5 ? 3 : 2)))
+__global__ void __launch_bounds__(256, ((M <= 2 || (M == 3 && Fmt != weights::QuantFormat::q8_0)) ? 4 : (M <= 5 ? 3 : 2)))
 #endif
 gemv_swiglu_dp4a_kernel(weights::Dense w_gate, weights::Dense w_up,
                         const int32_t* __restrict__ q8_qs, const float2* __restrict__ q8_ds,
@@ -235,7 +235,7 @@ gemv_swiglu_q8_mma_split_kernel(const void* g_data, const void* g_scales, const 
     w.scales = is_up ? u_scales : g_scales;
     w.rows = rows;
     w.cols = cols;
-    w.format = weights::DenseFormat::q8_0;
+    w.format = weights::QuantFormat::q8_0;
     const int nblocks = cols >> 5;
     const int nchunks512 = cols >> 9;
     const uint64_t wpol = l2::policy<Evict>();
@@ -285,7 +285,7 @@ gemv_swiglu_q8_dp4a_split_kernel(const void* g_data, const void* g_scales, const
     w.scales = is_up ? u_scales : g_scales;
     w.rows = rows;
     w.cols = cols;
-    w.format = weights::DenseFormat::q8_0;
+    w.format = weights::QuantFormat::q8_0;
     const int nblocks = cols >> 5;
     const int nchunks512 = cols >> 9;
     const uint64_t wpol = l2::policy<Evict>();
@@ -351,7 +351,7 @@ void launch_swiglu_dp4a_wpr(const weights::Dense& w_gate, const weights::Dense& 
     constexpr int k_rpc = 4 / WarpsPerRow;
     const dim3 grid(static_cast<unsigned>((w_gate.rows + k_rpc - 1) / k_rpc));
     dispatch_dp4a_format(w_gate.format, "dense: unsupported dp4a format", [&](auto fmt_tag) {
-        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+        constexpr weights::QuantFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
         launch_dense(gemv_swiglu_dp4a_kernel<k_fmt, M, WarpsPerRow, Evict>, grid, 256, 0, 1, false,
                      false, stream, w_gate, w_up, q8.qs, q8.ds, out_u16, 0u);
     });
@@ -363,7 +363,7 @@ void launch_swiglu_dp4a_evict(const weights::Dense& w_gate, const weights::Dense
                               bool use_pdl, cudaStream_t stream) {
     if constexpr (M >= 2) {
         const int n_tiles = (w_gate.rows + 15) / 16;
-        if (w_gate.format == weights::DenseFormat::q8_0 && w_gate.scales != nullptr &&
+        if (w_gate.format == weights::QuantFormat::q8_0 && w_gate.scales != nullptr &&
             w_up.scales != nullptr && (nchunks & 1) == 0 && (nchunks >> 1) >= 4 &&
             n_tiles <= k_q8_splitk_max_tiles &&
             (reinterpret_cast<std::uintptr_t>(w_gate.data) & 15u) == 0u &&
@@ -394,7 +394,7 @@ void launch_swiglu_dp4a(const weights::Dense& w_gate, const weights::Dense& w_up
     });
 }
 
-template <weights::DenseFormat Fmt, int M, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int M, l2::Evict Evict>
 __global__ void __launch_bounds__(256, 4)
 gemv_swiglu_native_kernel(const uint8_t* __restrict__ wg, const float* __restrict__ sg,
                           const uint8_t* __restrict__ wu, const float* __restrict__ su, int rows,
@@ -402,8 +402,8 @@ gemv_swiglu_native_kernel(const uint8_t* __restrict__ wg, const float* __restric
                           uint16_t* __restrict__ out_bf16, uint32_t zero_opaque) {
     constexpr int k_block = 256;
     constexpr int k_warps = k_block >> 5;
-    constexpr int k_epc = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
-    constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
+    constexpr int k_epc = (Fmt != weights::QuantFormat::bf16) ? 16 : 8;
+    constexpr std::size_t k_elem_bytes = (Fmt != weights::QuantFormat::bf16) ? 1 : 2;
     __shared__ float sm_red[k_warps][2][M];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -457,7 +457,7 @@ gemv_swiglu_native_kernel(const uint8_t* __restrict__ wg, const float* __restric
         }
     };
 
-    if constexpr (Fmt != weights::DenseFormat::bf16) {
+    if constexpr (Fmt != weights::QuantFormat::bf16) {
         if (cols == 2048) {
             const uint2 wgv =
                 l2::ld_stream_u2_256b<Evict>(wgr + static_cast<std::size_t>(tid) * 8, wpol);
@@ -501,7 +501,7 @@ gemv_swiglu_native_kernel(const uint8_t* __restrict__ wg, const float* __restric
     }
 }
 
-template <weights::DenseFormat Fmt, l2::Evict Evict>
+template <weights::QuantFormat Fmt, l2::Evict Evict>
 __global__ void __launch_bounds__(128, 4)
 gemv_swiglu_native_wide_mma_kernel(const uint8_t* __restrict__ wg, const float* __restrict__ sg,
                                    const uint8_t* __restrict__ wu, const float* __restrict__ su,
@@ -509,10 +509,10 @@ gemv_swiglu_native_wide_mma_kernel(const uint8_t* __restrict__ wg, const float* 
                                    int active_m, uint16_t* __restrict__ out_bf16,
                                    uint32_t zero_opaque) {
     constexpr int k_warps = 4;
-    constexpr int k_cpl = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
+    constexpr int k_cpl = (Fmt != weights::QuantFormat::bf16) ? 16 : 8;
     constexpr int k_span = 4 * k_cpl;
     constexpr int k_unit = k_warps * k_span;
-    constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
+    constexpr std::size_t k_elem_bytes = (Fmt != weights::QuantFormat::bf16) ? 1 : 2;
     constexpr std::size_t k_unit_bytes = static_cast<std::size_t>(k_unit) * k_elem_bytes;
     __shared__ float cs[k_warps][8][17];
     __shared__ float sm_g[8][17];
@@ -608,7 +608,7 @@ gemv_swiglu_native_wide_mma_kernel(const uint8_t* __restrict__ wg, const float* 
 
 bool supports_gemv_swiglu(const weights::Dense& w_gate, const weights::Dense& w_up,
                           int m) noexcept {
-    if (w_gate.format == weights::DenseFormat::fp8) {
+    if (w_gate.format == weights::QuantFormat::fp8) {
         return supports_fp8_a16(w_gate, m) && supports_fp8_a16(w_up, m) &&
                w_gate.row_map == nullptr && w_up.row_map == nullptr && w_gate.rows == w_up.rows &&
                w_gate.cols == w_up.cols;
@@ -638,7 +638,7 @@ bool can_gemv_swiglu_q8(const weights::Dense& w_gate, const weights::Dense& w_up
         return (w_gate.rows & 31) == 0 && (w_gate.rows >> 5) <= k_q8_max_blocks &&
                (w_gate.rows >> 5) <= k_q8_done_max_tiles && (w_gate.cols & 255) == 0;
     }
-    if (w_gate.format != weights::DenseFormat::q8_0) return false;
+    if (w_gate.format != weights::QuantFormat::q8_0) return false;
     if (w_gate.layout != weights::DenseLayout::row_major ||
         w_up.layout != weights::DenseLayout::row_major || w_gate.scales == nullptr ||
         w_up.scales == nullptr) {
@@ -660,15 +660,15 @@ bool can_gemv_swiglu_q8(const weights::Dense& w_gate, const weights::Dense& w_up
 bool gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w_gate,
                                const weights::Dense& w_up, void* out_bf16, const gpu::Facts& facts,
                                const gpu::Paths& paths, Stream stream, int q8_in_slot,
-                               int q8_out_slot) {
+                               int q8_out_slot, Q8WorkspaceView q8_ws) {
     SEPPIA_CHECK(supports_gemv_swiglu(w_gate, w_up, m) && w_gate.cols == cols,
                  "dense::gemv_swiglu_bf16_prepared: unsupported weights");
     validate_weight(w_gate, cols, false);
     validate_weight(w_up, cols, false);
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_pdl = (paths.pdl) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     auto* out_u16 = static_cast<uint16_t*>(out_bf16);
-    if (w_gate.format == weights::DenseFormat::fp8 &&
+    if (w_gate.format == weights::QuantFormat::fp8 &&
         w_gate.layout == weights::DenseLayout::row_major) {
         SEPPIA_CHECK(x_bf16 != nullptr && out_u16 != nullptr && q8_out_slot < 0,
                      "dense::gemv_swiglu_bf16_prepared: fp8 format requires x_bf16 and out_bf16");
@@ -709,10 +709,10 @@ bool gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weight
             return false;
         }
         detail::launch_native_mma_swiglu(w_gate, w_up, x_bf16, m, out_u16, facts.sms, use_pdl,
-                                         use_l2, stream);
+                                         use_l2, stream, q8_ws);
         return false;
     }
-    const Q8ScratchDev base_q8 = q8_scratch_for_current_device();
+    const Q8ScratchDev base_q8 = bind_q8_workspace_dev(q8_ws);
     const Q8ScratchDev q8_in = slot_of(base_q8, q8_in_slot);
     if (w_gate.layout == weights::DenseLayout::s8tc_16x32 &&
         w_up.layout == weights::DenseLayout::s8tc_16x32 &&

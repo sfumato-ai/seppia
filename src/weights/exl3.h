@@ -1,19 +1,17 @@
 #pragma once
 
-#include "core/checkpoint.h"
-#include "kernels/common/format_predicates.h"
 #include "seppia/weights.h"
+#include "weights/io/checkpoint.h"
+#include "weights/tile_layout.h"
 
 #include <cstddef>
 #include <string_view>
 
-namespace seppia::model {
+namespace seppia::weights {
 
 constexpr bool is_supported_exl3_bits(int bits) noexcept {
     return bits == 2 || bits == 3 || bits == 4 || bits == 6 || bits == 8;
 }
-
-using kernels::moe::is_supported_exl3_moe_bits;
 
 constexpr std::size_t exl3_trellis_bytes(int rows, int cols, int bits) noexcept {
     if (rows <= 0 || cols <= 0 || (rows % 128) != 0 || (cols % 128) != 0 ||
@@ -27,15 +25,14 @@ constexpr std::size_t exl3_trellis_bytes(int rows, int cols, int bits) noexcept 
 
 bool has_exl3_module(const checkpoint::Bundle& bundle, std::string_view stem);
 
-weights::Exl3Codebook detect_exl3_codebook(const checkpoint::Bundle& bundle,
-                                           std::string_view stem);
+Exl3Codebook detect_exl3_codebook(const checkpoint::Bundle& bundle, std::string_view stem);
 
-weights::Dense exl3_dense_layout(const checkpoint::Bundle& bundle, std::string_view stem,
-                                 int rows, int cols);
+Dense exl3_dense_layout(const checkpoint::Bundle& bundle, std::string_view stem, int rows,
+                        int cols);
 
 int parse_exl3_trellis_bits(const checkpoint::TensorInfo& tr, int rows, int cols,
                             std::string_view tag);
 
 void check_exl3_vec(const checkpoint::TensorInfo& t, int expect_len, std::string_view tag);
 
-}  // namespace seppia::model
+}  // namespace seppia::weights

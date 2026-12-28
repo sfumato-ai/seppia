@@ -239,7 +239,7 @@ gemv_silu_q8_dp4a_1row_kernel(weights::Dense w, const int32_t* __restrict__ q8_q
     }
 }
 
-template <weights::DenseFormat Fmt, int M, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int M, l2::Evict Evict>
 __global__ void __launch_bounds__(256, 2)
 gemv_silu_q8_dp4a_nosplit_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
                                  const float2* __restrict__ q8_ds,
@@ -292,7 +292,7 @@ void launch_silu_q8_evict(const weights::Dense& w, const Q8ScratchDev& q8_in,
                           const Q8ScratchDev& q8_out, uint16_t* silu_bf16_out, float* tail_out,
                           const SiluQ8Spec& spec, cudaStream_t stream) {
     const int nchunks = w.cols >> 8;
-    const bool use_q8_512 = (w.format == weights::DenseFormat::q8_0) && (w.scales != nullptr) &&
+    const bool use_q8_512 = (w.format == weights::QuantFormat::q8_0) && (w.scales != nullptr) &&
                             ((nchunks & 1) == 0) &&
                             ((reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
     const int nchunks512 = nchunks >> 1;
@@ -323,7 +323,7 @@ void launch_silu_q8_evict(const weights::Dense& w, const Q8ScratchDev& q8_in,
     }
     const dim3 grid(static_cast<unsigned>((w.rows + 31) / 32));
     dispatch_dp4a_format(w.format, "dense: unsupported dp4a format", [&](auto fmt_tag) {
-        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+        constexpr weights::QuantFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
         launch_dense(gemv_silu_q8_dp4a_nosplit_kernel<k_fmt, M, Evict>, grid, 256, 0, 1, false,
                      false, stream, w, q8_in.qs, q8_in.ds, silu_bf16_out, tail_out, q8_out.qs,
                      q8_out.ds, spec.silu_rows, spec.tail_rows, spec.silu_rows >> 5, spec.pre_scale,
@@ -341,7 +341,7 @@ void launch_silu_q8(const weights::Dense& w, const Q8ScratchDev& q8_in,
     });
 }
 
-template <weights::DenseFormat Fmt, int M, int Block, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int M, int Block, l2::Evict Evict>
 __global__ void __launch_bounds__(Block, (Block <= 256 && M <= 2) ? 4 : 2)
 gemv_silu_native_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
                         const int32_t* __restrict__ row_map, int cols,
@@ -349,8 +349,8 @@ gemv_silu_native_kernel(const uint8_t* __restrict__ w, const float* __restrict__
                         float* __restrict__ tail_out, int silu_rows, int tail_rows, float pre_scale,
                         float tail_scale, uint32_t zero_opaque) {
     constexpr int k_warps = Block >> 5;
-    constexpr int k_epc = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
-    constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
+    constexpr int k_epc = (Fmt != weights::QuantFormat::bf16) ? 16 : 8;
+    constexpr std::size_t k_elem_bytes = (Fmt != weights::QuantFormat::bf16) ? 1 : 2;
     __shared__ float sm_red[k_warps][M];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -443,7 +443,7 @@ gemv_silu_native_kernel(const uint8_t* __restrict__ w, const float* __restrict__
     }
 }
 
-template <weights::DenseFormat Fmt, int M, int Block, l2::Evict Evict>
+template <weights::QuantFormat Fmt, int M, int Block, l2::Evict Evict>
 void launch_silu_native_block(const weights::Dense& w, const __nv_bfloat16* x,
                               uint16_t* silu_bf16_out, float* tail_out, const SiluQ8Spec& spec,
                               bool use_pdl, Stream stream) {
@@ -458,7 +458,7 @@ void launch_silu_native_block(const weights::Dense& w, const __nv_bfloat16* x,
 
 bool can_gemv_silu_q8(const weights::Dense& w, int m, int silu_rows, int tail_rows,
                       bool require_q8_out) noexcept {
-    if (w.format == weights::DenseFormat::fp8) {
+    if (w.format == weights::QuantFormat::fp8) {
         return !require_q8_out && supports_fp8_a16(w, m) && silu_rows > 0 && tail_rows >= 0 &&
                (silu_rows + tail_rows) == w.rows;
     }
@@ -481,14 +481,15 @@ bool can_gemv_silu_q8(const weights::Dense& w, int m, int silu_rows, int tail_ro
 
 void gemv_silu_q8(const void* x_bf16, int m, int cols, const weights::Dense& w,
                   const SiluQ8Spec& spec, bool x_q8_ready, void* silu_bf16_out, float* tail_out,
-                  const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
+                  const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+                  Q8WorkspaceView q8_ws) {
     SEPPIA_CHECK(w.cols == cols && can_gemv_silu_q8(w, m, spec.silu_rows, spec.tail_rows),
                  "dense::gemv_silu_q8: invalid spec or weight");
     validate_weight(w, cols, true);
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_pdl = (paths.pdl) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     auto* out_u16 = static_cast<uint16_t*>(silu_bf16_out);
-    if (w.format == weights::DenseFormat::fp8 && w.layout == weights::DenseLayout::row_major) {
+    if (w.format == weights::QuantFormat::fp8 && w.layout == weights::DenseLayout::row_major) {
         SEPPIA_CHECK(x_bf16 != nullptr && out_u16 != nullptr,
                      "dense::gemv_silu_q8: fp8 format requires x_bf16 and silu_bf16_out");
         fp8_a16_silu_tail(x_bf16, m, w, spec, silu_bf16_out, tail_out, Fp8A16Workspace{}, facts,
@@ -501,7 +502,7 @@ void gemv_silu_q8(const void* x_bf16, int m, int cols, const weights::Dense& w,
         const auto* xp = static_cast<const __nv_bfloat16*>(x_bf16);
         if (m <= 2) {
             dispatch_native_m12(w.format, m, use_l2, [&](auto fc, auto mc, auto ec) {
-                constexpr weights::DenseFormat k_f = decltype(fc)::value;
+                constexpr weights::QuantFormat k_f = decltype(fc)::value;
                 constexpr int k_m = decltype(mc)::value;
                 constexpr l2::Evict k_ev = decltype(ec)::value;
                 if (w.cols >= 8192) {
@@ -514,28 +515,28 @@ void gemv_silu_q8(const void* x_bf16, int m, int cols, const weights::Dense& w,
             });
             return;
         }
-        if (w.format == weights::DenseFormat::bf16 && m <= 4 && w.rows >= 32 && w.rows <= 512) {
+        if (w.format == weights::QuantFormat::bf16 && m <= 4 && w.rows >= 32 && w.rows <= 512) {
             l2::dispatch_evict(use_l2, [&](auto ec) {
                 constexpr l2::Evict k_ev = std::decay_t<decltype(ec)>::value;
                 if (m == 3) {
-                    launch_silu_native_block<weights::DenseFormat::bf16, 3, 256, k_ev>(
+                    launch_silu_native_block<weights::QuantFormat::bf16, 3, 256, k_ev>(
                         w, xp, out_u16, tail_out, spec, use_pdl, stream);
                 } else {
-                    launch_silu_native_block<weights::DenseFormat::bf16, 4, 256, k_ev>(
+                    launch_silu_native_block<weights::QuantFormat::bf16, 4, 256, k_ev>(
                         w, xp, out_u16, tail_out, spec, use_pdl, stream);
                 }
             });
             return;
         }
         detail::launch_native_mma_silu(w, x_bf16, m, out_u16, tail_out, spec, facts.sms, use_pdl,
-                                       use_l2, stream);
+                                       use_l2, stream, q8_ws);
         return;
     }
     SEPPIA_CHECK(spec.q8_in_slot != spec.q8_out_slot, "dense::gemv_silu_q8: aliasing q8 slots");
     if (!x_q8_ready) {
-        prepare_q8_1(x_bf16, m, cols, q8_1_needs_sum(w.format), stream, spec.q8_in_slot);
+        prepare_q8_1(x_bf16, m, cols, q8_1_needs_sum(w.format), q8_ws, stream, spec.q8_in_slot);
     }
-    const Q8ScratchDev base_q8 = q8_scratch_for_current_device();
+    const Q8ScratchDev base_q8 = bind_q8_workspace_dev(q8_ws);
     const Q8ScratchDev q8_in = slot_of(base_q8, spec.q8_in_slot);
     const Q8ScratchDev q8_out = slot_of(base_q8, spec.q8_out_slot);
     if (w.layout == weights::DenseLayout::s8tc_16x32 && s8tc_supports_format(w.format) &&

@@ -1315,8 +1315,8 @@ void launch_epilogue(const __nv_bfloat16* x, int m, const WeightView& w, int out
     if constexpr (Output::k_pair) {
         SEPPIA_CHECK(w.w1 != nullptr && w.s1 != nullptr, "dense::fp8_a16: null pair weights");
     }
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_pdl = (paths.pdl) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     const bool aligned = is_aligned_16(x) && is_aligned_16(w.w0) &&
                          (!Output::k_pair || is_aligned_16(w.w1));
     if (!aligned || (w.cols % 256) != 0) {

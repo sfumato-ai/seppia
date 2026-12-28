@@ -8,7 +8,7 @@
 #include "core/perf.h"
 #include "models/common/spec/suffix.h"
 #include "models/common/step_graph.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -61,11 +61,11 @@ MtpHost::MtpHost(MtpOps ops, int max_ctx_tokens, Stream stream)
     ckpt_row_bytes_ = static_cast<std::size_t>(c.hidden_row_elems) * sizeof(uint16_t);
 
     Bump db = Bump::measure();
-    const std::size_t off_stage = model::bump_offset(db, sizeof(MtpSoloStage), k_solo_align_bytes);
-    const std::size_t off_tok = model::bump_offset(
+    const std::size_t off_stage = weights::bump_offset(db, sizeof(MtpSoloStage), k_solo_align_bytes);
+    const std::size_t off_tok = weights::bump_offset(
         db, static_cast<std::size_t>(k_mtp_max_batch_observe_rows) * sizeof(int32_t),
         k_solo_align_bytes);
-    const std::size_t off_ckpt = model::bump_offset(db, ckpt_row_bytes_, k_solo_align_bytes);
+    const std::size_t off_ckpt = weights::bump_offset(db, ckpt_row_bytes_, k_solo_align_bytes);
     const std::size_t dev_bytes = db.used_bytes(k_solo_align_bytes);
     solo_dev_arena_.resize(dev_bytes, stream);
 
@@ -75,11 +75,11 @@ MtpHost::MtpHost(MtpOps ops, int max_ctx_tokens, Stream stream)
     dev_ckpt_h_ = reinterpret_cast<uint16_t*>(dbase + off_ckpt);
 
     Bump hb = Bump::measure();
-    const std::size_t hoff_stage = model::bump_offset(hb, sizeof(MtpSoloStage), k_solo_align_bytes);
-    const std::size_t hoff_tok = model::bump_offset(
+    const std::size_t hoff_stage = weights::bump_offset(hb, sizeof(MtpSoloStage), k_solo_align_bytes);
+    const std::size_t hoff_tok = weights::bump_offset(
         hb, static_cast<std::size_t>(k_mtp_max_batch_observe_rows) * sizeof(int32_t),
         k_solo_align_bytes);
-    const std::size_t hoff_step = model::bump_offset(hb, sizeof(int32_t), k_solo_align_bytes);
+    const std::size_t hoff_step = weights::bump_offset(hb, sizeof(int32_t), k_solo_align_bytes);
     const std::size_t host_bytes = hb.used_bytes(k_solo_align_bytes);
 
     auto pin = cuda::try_pin(host_bytes, os::host_pin_headroom_bytes(), nullptr, "unpinned_host");

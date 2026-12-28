@@ -322,8 +322,6 @@ class SpillMoe {
     bool is_fallback_vmm() const noexcept;
 
   private:
-    static kernels::Expert prepare_prefill_wave_cb(void* ctx, int wave_idx, Stream stream);
-    static void finish_prefill_wave_cb(void* ctx, int wave_idx, Stream stream);
     void restore_slots(std::span<const int> counts, Stream stream, cuda::VmmReservoir* reservoir);
     void lend_slots(const model::MoeCacheView& view, std::span<const int> counts, Stream stream,
                     cuda::VmmReservoir* reservoir);

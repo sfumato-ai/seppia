@@ -555,7 +555,7 @@ void fwht128_row_avx2(const float* src, const uint16_t* suh, int cols, float* ds
 
 void matvec_avx2(const QuantMatvecArgs& args) noexcept {
     if (avx2_int::dispatch_int_matvec<avx2_int::IntDotIsa::avx2>(args)) return;
-    using F = weights::ExpertFormat;
+    using F = weights::QuantFormat;
     switch (args.format) {
         case F::bf16:          run_matvec_rows<4>(args, Bf16Avx2Kernel{}); return;
         case F::fp8:           run_matvec_rows<4>(args, Fp8Avx2Kernel{}); return;
@@ -590,6 +590,17 @@ void matvec_avx2(const QuantMatvecArgs& args) noexcept {
         case F::iq1_m:
         case F::int8:
         case F::mxfp4:
+        case F::f32:
+        case F::f16:
+        case F::fp8_e5m2:
+        case F::mxfp6_e3m2:
+        case F::mxfp6_e2m3:
+        case F::int4:
+        case F::aqlm:
+        case F::tq1_0:
+        case F::tq2_0:
+        case F::q8_1:
+        case F::q8_k:
             return;
     }
 }

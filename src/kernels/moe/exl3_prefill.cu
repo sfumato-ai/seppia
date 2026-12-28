@@ -554,8 +554,8 @@ void launch_exl3_prefill_gu_mode(bool nongated, bool softcap, dim3 grid, const u
 bool exl3_prefill_v2_supported(const Expert& expert, const Shape& shape) noexcept {
     if (shape.swiglu_limit > 0.0f) return false;
     if (!is_supported_moe_act_layout(expert.gate_up, shape.act)) return false;
-    if (expert.w13_format != ExpertFormat::exl3 ||
-        expert.w2_format != ExpertFormat::exl3) {
+    if (expert.w13_format != QuantFormat::exl3 ||
+        expert.w2_format != QuantFormat::exl3) {
         return false;
     }
     if (!exl3::is_supported_moe_bits(expert.exl3_w13_bits) ||

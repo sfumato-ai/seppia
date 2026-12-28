@@ -20,7 +20,7 @@
 #include "models/common/spec/mtp_ops.h"
 #include "models/common/spec/mtp_pool.h"
 #include "models/common/spec/suffix_hybrid.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #include "models/nemochonk/kernels.h"
 #include "seppia/vram.h"
 
@@ -67,7 +67,7 @@ kv::Format resolve_mtp_kv_format(kv::Format trunk_fmt, bool has_fp8) noexcept {
 bool can_pack_draft_q4_0(const weights::Dense& src) noexcept {
     if (src.data == nullptr || src.rows <= 0 || src.cols <= 0 || (src.cols % 32) != 0) return false;
     if (src.layout != weights::DenseLayout::row_major || src.row_map != nullptr) return false;
-    return weights::dense_has_cap(src.format, weights::QuantCap::draft_q4_pack);
+    return weights::has_cap(src.format, weights::QuantCap::draft_q4_pack);
 }
 
 struct SoloSamplingDev {
@@ -133,14 +133,14 @@ struct MtpBackend {
         const ModelConfig& m = rt.config();
         const Stream stream = rt.stream();
         Bump ib;
-        const std::size_t ptok_off = model::bump_offset(
+        const std::size_t ptok_off = weights::bump_offset(
             ib, static_cast<std::size_t>(draft::k_suffix_max_tokens) * sizeof(int32_t));
-        const std::size_t hcur_off = model::bump_offset(
+        const std::size_t hcur_off = weights::bump_offset(
             ib, static_cast<std::size_t>(k_mtp_max_batch_slots) *
                     static_cast<std::size_t>(m.hidden) * sizeof(uint16_t));
         const std::size_t log_off =
-            model::bump_offset(ib, static_cast<std::size_t>(m.vocab_size) * sizeof(float));
-        const std::size_t samp_off = model::bump_offset(ib, sizeof(SoloSamplingDev));
+            weights::bump_offset(ib, static_cast<std::size_t>(m.vocab_size) * sizeof(float));
+        const std::size_t samp_off = weights::bump_offset(ib, sizeof(SoloSamplingDev));
         io_arena.resize(ib.offset, stream);
         CUDA_CHECK(cudaMemsetAsync(io_arena.data(), 0, ib.offset, stream));
         auto* ibase = static_cast<std::byte*>(io_arena.data());
@@ -149,7 +149,7 @@ struct MtpBackend {
         dev_logits = reinterpret_cast<float*>(ibase + log_off);
         dev_solo_sampling = reinterpret_cast<SoloSamplingDev*>(ibase + samp_off);
 
-        const std::size_t hp_bytes = math::align_up(sizeof(SoloSamplingDev), model::k_align_bytes);
+        const std::size_t hp_bytes = math::align_up(sizeof(SoloSamplingDev), weights::k_align_bytes);
         auto hpin = cuda::try_pin(hp_bytes);
         if (!hpin.has_value()) {
             perf::state().note("unpinned_host",
@@ -199,9 +199,6 @@ struct MtpBackend {
 
         const weights::Dense& src_full = rt.weights().lm_head;
         if (!can_pack_draft_q4_0(src_full)) {
-            if (src_full.format == weights::DenseFormat::q4_0) {
-                kernels::dense::q8_1_prewarm_scratch(stream);
-            }
             return src_full;
         }
 
@@ -227,7 +224,7 @@ struct MtpBackend {
         }
 
         const std::size_t s8tc_bytes =
-            kernels::dense::s8tc_matrix_bytes(weights::DenseFormat::q4_0, src.rows, src.cols);
+            kernels::dense::s8tc_matrix_bytes(weights::QuantFormat::q4_0, src.rows, src.cols);
         const std::size_t chunk_scratch_bytes =
             kernels::dense::q4_0_s8tc_chunk_scratch_bytes(src.rows, src.cols);
         const bool s8tc_eligible = (rt.facts().cc_major >= 8 && s8tc_bytes > 0);
@@ -236,7 +233,7 @@ struct MtpBackend {
         weights::Dense d{};
         d.rows = src.rows;
         d.cols = src.cols;
-        d.format = weights::DenseFormat::q4_0;
+        d.format = weights::QuantFormat::q4_0;
         try {
             if (use_s8tc) {
                 draft_head_q4_arena.resize(s8tc_bytes, stream);
@@ -263,7 +260,6 @@ struct MtpBackend {
                 "nemochonk::mtp: Q4_0 draft head allocation exhausted VRAM; using full head");
             return src_full;
         }
-        kernels::dense::q8_1_prewarm_scratch(stream);
         d.data = draft_head_q4_arena.data();
         draft_lm_head_128k = d;
         draft_lm_head_64k = (narrow_rows > 0 && narrow_rows < d.rows)
@@ -336,12 +332,12 @@ struct MtpBackend {
 
         const weights::Dense& draft_head = ensure_draft_lm_head(rt.stream());
         out_draft_vocab = draft_head.rows;
-        if (draft_head.format == weights::DenseFormat::q4_0) flags |= k_gf_q4_head;
+        if (draft_head.format == weights::QuantFormat::q4_0) flags |= k_gf_q4_head;
         if (draft_head.rows < rt.config().vocab_size) flags |= k_gf_shortlist_128k;
         if (steps > 1 && draft_lm_head_64k.data != nullptr) {
             const weights::Dense& d1 =
                 shortlist_escalated_128k ? draft_lm_head_128k : draft_lm_head_64k;
-            if (d1.format == weights::DenseFormat::q4_0) flags |= k_gf_q4_head;
+            if (d1.format == weights::QuantFormat::q4_0) flags |= k_gf_q4_head;
             flags |= shortlist_escalated_128k ? k_gf_shortlist_128k : k_gf_shortlist_narrow;
         }
         return flags;
@@ -482,9 +478,9 @@ struct MtpBackend {
                          __nv_bfloat16* h_out_dev, bool stochastic, bool use_pruned_argmax,
                          const weights::Dense* lm_head_override) const {
         auto sc = c.scope();
-        std::optional<kernels::dense::Q8WorkspaceScope> q8_scope;
-        if (!c.is_measuring() && rt.state().q8_workspace.data() != nullptr) {
-            q8_scope.emplace(rt.state().q8_workspace.data(), rt.state().q8_workspace.bytes());
+        if (!c.is_measuring() && rt.state().q8_workspace.data() != nullptr &&
+            c.q8_ws.data == nullptr) {
+            c.q8_ws = {rt.state().q8_workspace.data(), rt.state().q8_workspace.bytes()};
         }
         const ModelConfig& m = rt.config();
         const ArchConfig& arch = rt.arch();
@@ -508,7 +504,7 @@ struct MtpBackend {
         nn::Tensor<__nv_bfloat16> e_norm{};
         if (weights->cfg.norm_strategy == MtpNormMode::megatron && weights->enorm != nullptr) {
             e_norm = c.alloc<__nv_bfloat16>(rows, dim);
-            nn::RmsNorm<__nv_bfloat16, float>{weights->enorm, m.rms_norm_eps}.forward(c, emb, e_norm);
+            nn::RmsNorm<Bf16, float>{weights->enorm, m.rms_norm_eps}.forward(c, emb, e_norm);
             e_cat = e_norm.data;
         }
 
@@ -516,7 +512,7 @@ struct MtpBackend {
         nn::Tensor<__nv_bfloat16> h_norm{};
         if (weights->cfg.norm_strategy == MtpNormMode::megatron && weights->hnorm != nullptr) {
             h_norm = c.alloc<__nv_bfloat16>(rows, dim);
-            nn::RmsNorm<__nv_bfloat16, float>{weights->hnorm, m.rms_norm_eps}.forward(
+            nn::RmsNorm<Bf16, float>{weights->hnorm, m.rms_norm_eps}.forward(
                 c, nn::Tensor<const __nv_bfloat16>{h_in_dev, rows, dim}, h_norm);
             h_cat = h_norm.data;
         }
@@ -536,13 +532,13 @@ struct MtpBackend {
         LatentMoeFork mtp_fork{};
         if (pre_moe_shortcut) {
             x_moe_pre = c.alloc<__nv_bfloat16>(rows, dim);
-            nn::RmsNorm<__nv_bfloat16, float>{weights->ffn_pre_exp_norm, m.rms_norm_eps}.forward(
+            nn::RmsNorm<Bf16, float>{weights->ffn_pre_exp_norm, m.rms_norm_eps}.forward(
                 c, x, x_moe_pre);
             rt.fork_latent_moe(c, weights->moe, x_moe_pre, rows, is_prefill, mtp_fork);
         }
 
         auto x_attn = c.alloc<__nv_bfloat16>(rows, dim);
-        nn::RmsNorm<__nv_bfloat16, float>{weights->attn_norm, m.rms_norm_eps}.forward(c, x, x_attn);
+        nn::RmsNorm<Bf16, float>{weights->attn_norm, m.rms_norm_eps}.forward(c, x, x_attn);
 
         const std::size_t n_slices = weights->dsa.in_proj.slices.size();
         std::vector<__nv_bfloat16*> sl(n_slices, nullptr);
@@ -651,7 +647,7 @@ struct MtpBackend {
             const float idx_score_scale =
                 1.0f / std::sqrt(static_cast<float>(idx_d) * static_cast<float>(idx_h));
             auto q_norm = c.alloc<__nv_bfloat16>(rows, dim);
-            nn::LayerNorm<__nv_bfloat16, float>{weights->dsa.idx_q_norm_w,
+            nn::LayerNorm<Bf16, float>{weights->dsa.idx_q_norm_w,
                                                 weights->dsa.idx_q_norm_b,
                                                 weights->cfg.dsa_norm_eps}
                 .forward(c, x_attn, q_norm);
@@ -794,7 +790,7 @@ struct MtpBackend {
         nn::add_inplace(c, x, o_proj);
 
         auto x_ffn = c.alloc<__nv_bfloat16>(rows, dim);
-        nn::RmsNorm<__nv_bfloat16, float>{weights->ffn_norm, m.rms_norm_eps}.forward(c, x, x_ffn);
+        nn::RmsNorm<Bf16, float>{weights->ffn_norm, m.rms_norm_eps}.forward(c, x, x_ffn);
 
         if (weights->cfg.is_moe) {
             auto shared_out = c.alloc<__nv_bfloat16>(rows, dim);
@@ -810,7 +806,7 @@ struct MtpBackend {
                 .fc1 = nn::Linear{weights->dense_ffn.w1, nullptr, &rt.facts(), &rt.paths()},
                 .up = {},
                 .fc2 = nn::Linear{weights->dense_ffn.w2, nullptr, &rt.facts(), &rt.paths()},
-                .act = nn::Activation::squared_relu_tanh,
+                .act = Activation::squared_relu_tanh,
                 .chunk_rows = 4096,
                 .act_clamp = arch.act_clamp,
             };
@@ -821,7 +817,7 @@ struct MtpBackend {
         nn::Tensor<__nv_bfloat16> h_final =
             h_out_dev != nullptr ? nn::Tensor<__nv_bfloat16>{h_out_dev, rows, dim}
                                  : c.alloc<__nv_bfloat16>(rows, dim);
-        nn::RmsNorm<__nv_bfloat16, float>{weights->out_norm, m.rms_norm_eps}.forward(c, x, h_final);
+        nn::RmsNorm<Bf16, float>{weights->out_norm, m.rms_norm_eps}.forward(c, x, h_final);
 
         const int vocab_limit =
             (use_pruned_argmax && !stochastic && lm_head_override == nullptr)
@@ -996,7 +992,9 @@ struct MtpBackend {
         };
         ops.scratch_ctx = [](void* self, Stream s) -> nn::Ctx {
             auto& b = *static_cast<MtpBackend*>(self);
-            return nn::Ctx::over(b.scratch_arena.data(), b.scratch_arena.capacity_bytes(), s);
+            return nn::Ctx::over(b.scratch_arena.data(), b.scratch_arena.capacity_bytes(), s, {},
+                                 {b.rt.state().q8_workspace.data(),
+                                  b.rt.state().q8_workspace.bytes()});
         };
         ops.stage_host_embed = [](void* self, nn::Ctx& c, std::span<const int32_t> toks,
                                   nn::TapScalar* dst_dev) {

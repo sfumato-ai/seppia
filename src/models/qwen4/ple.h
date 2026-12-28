@@ -1,7 +1,7 @@
 #pragma once
 
-#include "core/checkpoint.h"
-#include "models/common/host_table.h"
+#include "weights/io/checkpoint.h"
+#include "weights/host_table.h"
 #include "models/qwen4/arch.h"
 #include "seppia/model_config.h"
 #include "seppia/weights.h"
@@ -33,15 +33,15 @@ struct PleParams {
 
     static PleParams dimensions(const ModelConfig& cfg);
     static PleParams from_config(const ModelConfig& cfg, uint64_t seed = 42, int ple_index = 0);
-    static PleParams from_bundle(const ModelConfig& cfg, const checkpoint::Bundle& bundle);
+    static PleParams from_bundle(const ModelConfig& cfg, const weights::checkpoint::Bundle& bundle);
 };
 
 struct PleTableSource {
-    std::vector<const checkpoint::TensorInfo*> shards;
-    const checkpoint::TensorInfo* scale = nullptr;
+    std::vector<const weights::checkpoint::TensorInfo*> shards;
+    const weights::checkpoint::TensorInfo* scale = nullptr;
     std::size_t bytes = 0;
 
-    static PleTableSource find(const checkpoint::Bundle& bundle, int layer_idx);
+    static PleTableSource find(const weights::checkpoint::Bundle& bundle, int layer_idx);
     std::optional<uint64_t> rows(int head_dim) const;
 };
 
@@ -51,8 +51,8 @@ void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,
 
 std::size_t storage_row_bytes(weights::Storage storage, int cols);
 
-using PleIoMode = HostTableIoMode;
-using PleCacheStats = HostTableCacheStats;
+using PleIoMode = weights::HostTableIoMode;
+using PleCacheStats = weights::HostTableCacheStats;
 
 PleIoMode select_ple_host_io_mode(
     std::size_t table_bytes, std::optional<std::size_t> avail_ram_bytes = std::nullopt) noexcept;
@@ -131,7 +131,7 @@ class PleHostTable {
     PleHostTable(PleHostTable&&) noexcept = default;
     PleHostTable& operator=(PleHostTable&&) noexcept = default;
 
-    bool load_from_bundle(const PleParams& params, const checkpoint::Bundle& bundle,
+    bool load_from_bundle(const PleParams& params, const weights::checkpoint::Bundle& bundle,
                           bool auto_prefault = true);
 
     bool loaded() const noexcept { return table_.loaded(); }
@@ -159,8 +159,8 @@ class PleHostTable {
     bool prefault_done() const noexcept { return table_.prefault_done(); }
     std::size_t prefaulted_bytes() const noexcept { return table_.prefaulted_bytes(); }
     void stop_prefault() noexcept { table_.stop_prefault(); }
-    const HostTable& host_table() const noexcept { return table_; }
-    HostTable& host_table() noexcept { return table_; }
+    const weights::HostTable& host_table() const noexcept { return table_; }
+    weights::HostTable& host_table() noexcept { return table_; }
 
     void gather_rows_raw(std::span<const int32_t> row_ids, std::byte* dst) const {
         table_.gather_rows_raw(row_ids, dst);
@@ -173,7 +173,7 @@ class PleHostTable {
     PleParams params_{};
     weights::Storage storage_ = weights::Storage::bf16;
     float fp8_scale_ = 1.0f;
-    HostTable table_;
+    weights::HostTable table_;
 };
 
 struct PlePrefetchJob {
@@ -193,7 +193,7 @@ class PlePrefetchWorker {
     PlePrefetchWorker& operator=(const PlePrefetchWorker&) = delete;
 
     void submit(PlePrefetchJob job) {
-        worker_.submit(HostTablePrefetchJob{
+        worker_.submit(weights::HostTablePrefetchJob{
             .slot = job.slot,
             .table = job.table != nullptr ? &job.table->host_table() : nullptr,
             .row_ids = std::move(job.row_ids),
@@ -209,7 +209,7 @@ class PlePrefetchWorker {
     void shutdown() noexcept { worker_.shutdown(); }
 
   private:
-    HostTablePrefetchWorker worker_;
+    weights::HostTablePrefetchWorker worker_;
 };
 
 }  // namespace seppia::models::qwen4

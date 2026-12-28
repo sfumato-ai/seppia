@@ -5,6 +5,7 @@
 #include "models/common/vision.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"
+#include "weights/tile_layout.h"
 
 #include <array>
 #include <cstddef>
@@ -49,16 +50,17 @@ struct VitMergerWeights {
 class VitMergerEncoder {
   public:
     VitMergerEncoder(const std::filesystem::path& path, const gpu::Facts& facts,
-                     const gpu::Paths& paths, gpu::VisionFormat fmt, Stream stream,
-                     bool allow_resident = false,
+                     const gpu::Paths& paths, std::optional<weights::QuantFormat> fmt,
+                     Stream stream, bool allow_resident = false,
                      VitMergerConfig cfg = VitMergerConfig::standard_27l(),
                      std::optional<vision_host::Layout> grant = std::nullopt);
 
-    cuda::DeviceBuffer encode(const uint8_t* rgb, int height_px, int width_px);
+    cuda::DeviceBuffer encode(const uint8_t* rgb, int height_px, int width_px,
+                              weights::Q8WorkspaceView q8_ws = {});
     vision_host::ImageMemory measure_image(int height_px, int width_px) const;
     void release_scratch() noexcept;
 
-    gpu::VisionFormat format() const noexcept { return weights_.layout.format; }
+    weights::QuantFormat format() const noexcept { return weights_.layout.format; }
     const VitMergerConfig& config() const noexcept { return weights_.config; }
     bool is_resident() const noexcept { return weights_.is_resident(); }
     std::size_t host_bytes() const noexcept {

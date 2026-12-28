@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "models/nemochonk/internal.h"
 
 #include <cstddef>
@@ -8,7 +8,7 @@
 
 namespace seppia::models::nemochonk {
 
-inline std::size_t tensor_numel(const checkpoint::TensorInfo& ti) noexcept {
+inline std::size_t tensor_numel(const weights::checkpoint::TensorInfo& ti) noexcept {
     if (ti.shape.empty()) return 0;
     std::size_t n = 1;
     for (int64_t d : ti.shape) n *= static_cast<std::size_t>(d);

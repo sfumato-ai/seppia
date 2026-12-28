@@ -165,7 +165,7 @@ bool test_layernorm(const GpuContext& ctx, Rng& rng) {
     DeviceArray<uint8_t> d_qi8(qi8);
     DeviceArray<float> d_sc(sc);
     DeviceArray<uint16_t> d_deq(qi8.size());
-    vk::dequant_weights(d_qi8.get(), d_sc.get(), dr, dc, gpu::VisionFormat::int8, d_deq.get(),
+    vk::dequant_weights(d_qi8.get(), d_sc.get(), dr, dc, weights::QuantFormat::int8, d_deq.get(),
                         ctx.stream.get());
     ctx.sync();
     ok &= OracleCheck{"vision::dequant_weights int8", 1.0 / 128.0, 1e-6, 1.0}(

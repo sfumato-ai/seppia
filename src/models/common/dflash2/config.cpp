@@ -1,14 +1,14 @@
 #include "models/common/dflash2_config.h"
 
 #include "core/check.h"
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "core/convert.h"
-#include "core/gguf.h"
+#include "weights/io/gguf.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/json.h"
-#include "models/common/nvfp4_reorder.h"
-#include "models/common/weight_layout.h"
+#include "weights/nvfp4_reorder.h"
+#include "weights/weight_layout.h"
 
 #include <nlohmann/json.hpp>
 
@@ -311,7 +311,7 @@ Config parse_config_json(std::string_view json_text) {
     return cfg;
 }
 
-Config parse_config_gguf(const gguf::File& file) {
+Config parse_config_gguf(const weights::gguf::File& file) {
     const auto arch = file.kv_string("general.architecture");
     SEPPIA_CHECK(arch.has_value() && *arch == "dflash",
                  "dflash2: GGUF general.architecture must be 'dflash'");
@@ -403,7 +403,7 @@ Config parse_config_gguf(const gguf::File& file) {
         }
     }
 
-    const gguf::Array* layers_arr = file.kv_array("dflash.target_layers");
+    const weights::gguf::Array* layers_arr = file.kv_array("dflash.target_layers");
     SEPPIA_CHECK(layers_arr != nullptr, "dflash2: missing required GGUF key dflash.target_layers");
     auto push_one_based_layer = [&](int64_t raw_id) {
         SEPPIA_CHECK(raw_id >= 1 && (cfg.num_target_layers <= 0 || raw_id <= cfg.num_target_layers),
@@ -440,7 +440,7 @@ Config parse_config_gguf(const gguf::File& file) {
         }
     }
 
-    if (const gguf::Array* swp = file.kv_array("dflash.attention.sliding_window_pattern")) {
+    if (const weights::gguf::Array* swp = file.kv_array("dflash.attention.sliding_window_pattern")) {
         if (const auto* bv = std::get_if<std::vector<bool>>(&swp->data)) {
             SEPPIA_CHECK(static_cast<int>(bv->size()) == cfg.num_layers,
                          "dflash2: GGUF sliding_window_pattern length mismatch");
@@ -450,7 +450,7 @@ Config parse_config_gguf(const gguf::File& file) {
     }
 
     cfg.layer_uses_rope.assign(static_cast<std::size_t>(std::max(0, cfg.num_layers)), 1u);
-    if (const gguf::Array* nr = file.kv_array("dflash.no_rope_layers")) {
+    if (const weights::gguf::Array* nr = file.kv_array("dflash.no_rope_layers")) {
         auto clear_rope = [&](int64_t idx) {
             SEPPIA_CHECK(idx >= 0 && idx < cfg.num_layers,
                          "dflash2: GGUF dflash.no_rope_layers index out of range");
@@ -478,30 +478,30 @@ Config parse_config_gguf(const gguf::File& file) {
     return cfg;
 }
 
-std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat weight_fmt,
+std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::QuantFormat weight_fmt,
                                         int max_ctx_tokens, bool host_codebooks, int full_ring_cap,
                                         const WeightFormatSpec* format_spec) {
-    auto mat_bytes = [](int rows, int cols, weights::DenseFormat fmt, int group_elems = 128) noexcept
+    auto mat_bytes = [](int rows, int cols, weights::QuantFormat fmt, int group_elems = 128) noexcept
         -> std::size_t {
         if (rows <= 0 || cols <= 0) return 0;
         const std::size_t r = static_cast<std::size_t>(rows);
         const std::size_t c = static_cast<std::size_t>(cols);
         std::size_t data_b = 0;
         std::size_t scale_b = 0;
-        if (fmt == weights::DenseFormat::bf16) {
+        if (fmt == weights::QuantFormat::bf16) {
             data_b = r * c * sizeof(uint16_t);
-        } else if (fmt == weights::DenseFormat::int8 || fmt == weights::DenseFormat::fp8) {
+        } else if (fmt == weights::QuantFormat::int8 || fmt == weights::QuantFormat::fp8) {
             data_b = r * c;
             scale_b = r * sizeof(float);
-        } else if (fmt == weights::DenseFormat::int4) {
+        } else if (fmt == weights::QuantFormat::int4) {
             const std::size_t grp = (group_elems == 32) ? 32u : 128u;
             data_b = r * (c / 2u);
             scale_b = r * ((c + grp - 1u) / grp) * sizeof(uint16_t);
-        } else if (fmt == weights::DenseFormat::nvfp4) {
+        } else if (fmt == weights::QuantFormat::nvfp4) {
             data_b = r * (c / 2u);
             scale_b = r * (c / 16u);
         } else {
-            const weights::FormatSpec spec = weights::dense_spec(fmt);
+            const weights::FormatSpec spec = weights::format_spec(fmt);
             if (spec.block_bytes > 0 && spec.qk > 0) {
                 data_b = r * (c / static_cast<std::size_t>(spec.qk)) * spec.block_bytes;
             }
@@ -517,23 +517,23 @@ std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat 
     const int tap_cols = cfg.num_taps() * hidden;
     if (hidden <= 0 || inter <= 0 || cfg.num_layers <= 0) return 0;
 
-    weights::DenseFormat eff_fmt = weight_fmt;
-    if (eff_fmt == weights::DenseFormat::int4 &&
+    weights::QuantFormat eff_fmt = weight_fmt;
+    if (eff_fmt == weights::QuantFormat::int4 &&
         ((hidden % 128) != 0 || (q_dim % 128) != 0 || (inter % 128) != 0)) {
-        eff_fmt = weights::DenseFormat::int8;
+        eff_fmt = weights::QuantFormat::int8;
     }
     const bool use_int4_g32_heavy =
-        eff_fmt != weights::DenseFormat::bf16 && (hidden % 128) == 0 && (q_dim % 128) == 0 &&
+        eff_fmt != weights::QuantFormat::bf16 && (hidden % 128) == 0 && (q_dim % 128) == 0 &&
         (inter % 128) == 0;
-    const weights::DenseFormat fc_fmt = format_spec ? format_spec->fc : eff_fmt;
-    const weights::DenseFormat qkv_fmt = format_spec ? format_spec->qkv : eff_fmt;
-    const weights::DenseFormat heavy_fmt =
+    const weights::QuantFormat fc_fmt = format_spec ? format_spec->fc : eff_fmt;
+    const weights::QuantFormat qkv_fmt = format_spec ? format_spec->qkv : eff_fmt;
+    const weights::QuantFormat heavy_fmt =
         format_spec ? format_spec->heavy
-                    : (use_int4_g32_heavy ? weights::DenseFormat::int4 : eff_fmt);
+                    : (use_int4_g32_heavy ? weights::QuantFormat::int4 : eff_fmt);
     const int heavy_grp =
         format_spec ? format_spec->heavy_group_elems : (use_int4_g32_heavy ? 32 : 128);
-    const weights::DenseFormat conv_fmt = format_spec ? format_spec->conv_proj : eff_fmt;
-    const weights::DenseFormat sel_fmt = format_spec ? format_spec->selector_proj : eff_fmt;
+    const weights::QuantFormat conv_fmt = format_spec ? format_spec->conv_proj : eff_fmt;
+    const weights::QuantFormat sel_fmt = format_spec ? format_spec->selector_proj : eff_fmt;
 
     std::size_t total = 0;
     total += mat_bytes(hidden, tap_cols, fc_fmt);
@@ -559,11 +559,11 @@ std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat 
     total += static_cast<std::size_t>(cfg.num_layers) * per_layer;
 
     if (!host_codebooks && cfg.vocab_size > 0 && cfg.selector_rank > 0) {
-        const weights::DenseFormat cb_fmt =
-            (eff_fmt == weights::DenseFormat::int4 && (cfg.selector_rank % 128) == 0)
-                ? weights::DenseFormat::int4
-                : (eff_fmt == weights::DenseFormat::bf16 ? weights::DenseFormat::bf16
-                                                         : weights::DenseFormat::int8);
+        const weights::QuantFormat cb_fmt =
+            (eff_fmt == weights::QuantFormat::int4 && (cfg.selector_rank % 128) == 0)
+                ? weights::QuantFormat::int4
+                : (eff_fmt == weights::QuantFormat::bf16 ? weights::QuantFormat::bf16
+                                                         : weights::QuantFormat::int8);
         total += plan_codebook_layout(cfg.vocab_size, cfg.selector_rank, cb_fmt).total_bytes;
     }
 
@@ -590,7 +590,7 @@ void ShortlistTierPlan::fill_map(std::span<int32_t> map) const {
 }
 
 RuntimeFootprint estimate_dflash2_runtime_footprint(
-    const Config& cfg, weights::DenseFormat weight_fmt, ShortlistMode mode, int vocab_override,
+    const Config& cfg, weights::QuantFormat weight_fmt, ShortlistMode mode, int vocab_override,
     int target_vocab, int max_ctx_tokens, int full_ring_cap) {
     RuntimeFootprint out{};
     if (cfg.hidden_size <= 0 || cfg.intermediate_size <= 0 || cfg.num_layers <= 0) return out;
@@ -634,11 +634,11 @@ RuntimeFootprint estimate_dflash2_runtime_footprint(
 }
 
 Config load_config(const std::filesystem::path& checkpoint_path) {
-    const checkpoint::Meta meta = checkpoint::read_meta(checkpoint_path);
+    const weights::checkpoint::Meta meta = weights::checkpoint::read_meta(checkpoint_path);
     return std::visit(
         [](const auto& m) -> Config {
             using T = std::decay_t<decltype(m)>;
-            if constexpr (std::is_same_v<T, checkpoint::GgufMeta>) {
+            if constexpr (std::is_same_v<T, weights::checkpoint::GgufMeta>) {
                 return parse_config_gguf(*m.gguf);
             } else {
                 return parse_config_json(m.text);
@@ -648,12 +648,12 @@ Config load_config(const std::filesystem::path& checkpoint_path) {
 }
 
 bool is_dflash2_checkpoint(const std::filesystem::path& path) {
-    const auto meta = checkpoint::try_read_meta(path);
+    const auto meta = weights::checkpoint::try_read_meta(path);
     if (!meta.has_value()) return false;
     return std::visit(
         [](const auto& m) -> bool {
             using T = std::decay_t<decltype(m)>;
-            if constexpr (std::is_same_v<T, checkpoint::GgufMeta>) {
+            if constexpr (std::is_same_v<T, weights::checkpoint::GgufMeta>) {
                 const auto arch = m.gguf->kv_string("general.architecture");
                 return arch.has_value() && *arch == "dflash";
             } else {
@@ -675,19 +675,19 @@ bool is_dflash2_checkpoint(const std::filesystem::path& path) {
         *meta);
 }
 
-CodebookLayout plan_codebook_layout(int rows, int cols, weights::DenseFormat fmt) {
+CodebookLayout plan_codebook_layout(int rows, int cols, weights::QuantFormat fmt) {
     SEPPIA_CHECK(rows > 0 && cols > 0, "dflash2: invalid codebook dimensions");
     constexpr std::size_t k_align_bytes = 256;
     const std::size_t r = static_cast<std::size_t>(rows);
     const std::size_t c = static_cast<std::size_t>(cols);
     std::size_t data_bytes = 0;
     std::size_t scale_bytes = 0;
-    if (fmt == weights::DenseFormat::bf16) {
+    if (fmt == weights::QuantFormat::bf16) {
         data_bytes = r * c * sizeof(uint16_t);
-    } else if (fmt == weights::DenseFormat::int8) {
+    } else if (fmt == weights::QuantFormat::int8) {
         data_bytes = r * c;
         scale_bytes = r * sizeof(float);
-    } else if (fmt == weights::DenseFormat::int4) {
+    } else if (fmt == weights::QuantFormat::int4) {
         SEPPIA_CHECK((cols % 128) == 0, "dflash2: int4 codebooks require cols % 128 == 0");
         data_bytes = r * (c / 2u);
         scale_bytes = r * (c / 128u) * sizeof(uint16_t);
@@ -753,7 +753,7 @@ std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::
                                                          ArchMatcherFn arch_matcher) {
     namespace fs = std::filesystem;
     if (model_path.empty()) return std::nullopt;
-    const checkpoint::SidecarSearchDirs dirs = checkpoint::sidecar_search_dirs(model_path);
+    const weights::checkpoint::SidecarSearchDirs dirs = weights::checkpoint::sidecar_search_dirs(model_path);
     const fs::path& dir = dirs.primary_dir;
     if (dir.empty()) return std::nullopt;
     const fs::path& parent = dirs.parent_dir;
@@ -806,7 +806,7 @@ std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::
     const std::string exact_file = "dflash-" + file_stem + ".gguf";
     const std::string exact_dir = "dflash-" + dir_stem + ".gguf";
     const std::vector<fs::path> gguf_cands =
-        checkpoint::discover_sidecar_ggufs(model_path, &is_dflash_sidecar_gguf, true);
+        weights::checkpoint::discover_sidecar_ggufs(model_path, &is_dflash_sidecar_gguf, true);
     for (const fs::path& p : gguf_cands) {
         const std::string fname = parse::ascii_lower(os::path_utf8(p.filename()));
         if ((fname == exact_file || fname == exact_dir) && accept_candidate(p)) return p;
@@ -936,7 +936,7 @@ std::optional<std::string> gguf_name_for_logical(std::string_view name) {
 
 }  // namespace
 
-const checkpoint::TensorInfo* find_tensor(const checkpoint::Bundle& bundle, std::string_view name) {
+const weights::checkpoint::TensorInfo* find_tensor(const weights::checkpoint::Bundle& bundle, std::string_view name) {
     if (const auto* t = bundle.find(name)) return t;
     const std::string prefixed = std::string("model.") + std::string(name);
     if (const auto* t = bundle.find(prefixed)) return t;
@@ -951,24 +951,24 @@ const checkpoint::TensorInfo* find_tensor(const checkpoint::Bundle& bundle, std:
     return nullptr;
 }
 
-const checkpoint::TensorInfo& require_tensor(const checkpoint::Bundle& bundle,
+const weights::checkpoint::TensorInfo& require_tensor(const weights::checkpoint::Bundle& bundle,
                                              std::string_view name) {
     if (const auto* t = find_tensor(bundle, name)) return *t;
     throw std::runtime_error("dflash2: missing required tensor " + std::string(name));
 }
 
-void check_tensor_shape(const checkpoint::TensorInfo& info, std::initializer_list<int64_t> want) {
-    const std::span<const int64_t> shape = model::effective_tensor_shape(info, want.size());
+void check_tensor_shape(const weights::checkpoint::TensorInfo& info, std::initializer_list<int64_t> want) {
+    const std::span<const int64_t> shape = weights::effective_tensor_shape(info, want.size());
     SEPPIA_CHECK(shape.size() == want.size(),
                  "dflash2: tensor rank mismatch for " + info.name);
-    SEPPIA_CHECK(model::tensor_shape_matches(info, want),
+    SEPPIA_CHECK(weights::tensor_shape_matches(info, want),
                  "dflash2: tensor shape mismatch for " + info.name);
 }
 
-void read_tensor_bf16_into(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& t,
+void read_tensor_bf16_into(const weights::checkpoint::Bundle& bundle, const weights::checkpoint::TensorInfo& t,
                            uint16_t* dst, std::size_t expect_elems) {
     SEPPIA_CHECK(dst != nullptr || expect_elems == 0, "dflash2: null bf16 destination");
-    const std::vector<float> vals = model::read_tensor_f32(bundle, t);
+    const std::vector<float> vals = weights::read_tensor_f32(bundle, t);
     SEPPIA_CHECK(vals.size() == expect_elems, "dflash2: float element count mismatch");
     for (std::size_t i = 0; i < vals.size(); ++i) dst[i] = f32_to_bf16(vals[i]);
 }

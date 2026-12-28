@@ -619,8 +619,8 @@ void decode_lb(const Decode& args, const gpu::Facts& facts, const gpu::Paths& pa
     SEPPIA_CHECK((args.tree_mask == nullptr) == (args.pos_delta == nullptr),
                  "attn::decode_lb: tree_mask and pos_delta must both be null or both non-null");
     const bool use_tree = (args.tree_mask != nullptr);
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_pdl = (paths.pdl) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
 
     LbParams p{};
     fill_decode_base(p, args, true, 0, false);

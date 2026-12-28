@@ -495,7 +495,7 @@ struct Bf16ScalarKernel {
     template <int NR, int NT>
     void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const auto* w_u16 = reinterpret_cast<const uint16_t*>(args.w_data);
-        const bool is_bf16_x = (args.act.kind == CpuActKind::bf16 && args.act.bf16 != nullptr);
+        const bool is_bf16_x = (args.act.kind == weights::ActMode::a16 && args.act.bf16 != nullptr);
         float acc[NR][NT]{};
         for (int dr = 0; dr < NR; ++dr) {
             const uint16_t* w_row = w_u16 + static_cast<std::size_t>(r0 + dr) * args.cols;
@@ -788,7 +788,7 @@ void fwht128_row_scalar(const float* src, const uint16_t* suh, int cols, float* 
 }
 
 void matvec_scalar(const QuantMatvecArgs& args) noexcept {
-    using F = weights::ExpertFormat;
+    using F = weights::QuantFormat;
     switch (args.format) {
         case F::q4_0:          run_matvec_rows<8>(args, BlockQ8_0Driver{18, 32, dot_q4_0_blk}); return;
         case F::q4_1:          run_matvec_rows<8>(args, BlockQ8_0Driver{20, 32, dot_q4_1_blk}); return;
@@ -823,6 +823,17 @@ void matvec_scalar(const QuantMatvecArgs& args) noexcept {
             else if (args.exl3_bits == 4u) matvec_exl3_scalar_k<4>(args);
             return;
         case F::mxfp4:
+        case F::f32:
+        case F::f16:
+        case F::fp8_e5m2:
+        case F::mxfp6_e3m2:
+        case F::mxfp6_e2m3:
+        case F::int4:
+        case F::aqlm:
+        case F::tq1_0:
+        case F::tq2_0:
+        case F::q8_1:
+        case F::q8_k:
             return;
     }
 }

@@ -399,10 +399,10 @@ void mxfp4_matvec_avx2(const uint8_t* w_base, int row_begin, int row_end, int co
     }
 }
 
-void eval_up_act_row_avx2(kernels::UpActMode mode, const float* gate, const float* up, int count,
+void eval_up_act_row_avx2(UpActMode mode, const float* gate, const float* up, int count,
                           float swiglu_limit, float act_clamp, float* dst) noexcept {
     int c = 0;
-    if (mode == kernels::UpActMode::nongated_sqrelu_tanh) {
+    if (mode == UpActMode::nongated_sqrelu_tanh) {
         const __m256 zero = _mm256_setzero_ps();
         const bool has_clamp = act_clamp > 0.0f;
         const __m256 vclamp = _mm256_set1_ps(act_clamp);
@@ -429,10 +429,10 @@ void eval_up_act_row_avx2(kernels::UpActMode mode, const float* gate, const floa
         return;
     }
 
-    const bool is_softcap = (mode == kernels::UpActMode::gated_interleaved_softcap ||
-                             mode == kernels::UpActMode::gated_split_softcap);
-    const bool is_interleaved = (mode == kernels::UpActMode::gated_interleaved ||
-                                 mode == kernels::UpActMode::gated_interleaved_softcap);
+    const bool is_softcap = (mode == UpActMode::gated_interleaved_softcap ||
+                             mode == UpActMode::gated_split_softcap);
+    const bool is_interleaved = (mode == UpActMode::gated_interleaved ||
+                                 mode == UpActMode::gated_interleaved_softcap);
     if (is_interleaved) {
         for (; c + 8 <= count; c += 8) {
             const __m256 a = _mm256_loadu_ps(gate + static_cast<std::size_t>(2 * c));

@@ -1,11 +1,13 @@
+#include "weights/repack_mxfp4.h"
+#include "weights/tile_layout.h"
 #include "core/os.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "image/image.h"
-#include "kernels/common/format_predicates.h"
+#include "seppia/weights.h"
 #include "kernels/dense/dense.h"
 #include "models/common/expert_tier_host.h"
 #include "models/common/registry.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/expert_layout.h"
 #include "models/deepseek/names.h"
@@ -168,26 +170,26 @@ void test_checkpoint_expert_planes() {
     const auto hf = tmp.child("tier.safetensors");
     const std::vector<std::byte> up(64 * 128 * 128 * 2), down(64 * 128 * 64 * 2);
     using S = weights::Storage;
-    std::array<safetensors::WriteTensor, 2> tensors{{
+    std::array<weights::safetensors::WriteTensor, 2> tensors{{
         {"model.layers.0.mlp.experts.w13.weight", S::bf16, {64, 128, 128}, up},
         {"model.layers.0.mlp.experts.w2.weight", S::bf16, {64, 128, 64}, down},
     }};
-    safetensors::write_file(hf, tensors);
+    weights::safetensors::write_file(hf, tensors);
     const auto bf16 = probe(hf);
     SEPPIA_TEST_EQ(bf16.plane_strides[0], 32768u);
     SEPPIA_TEST_EQ(bf16.plane_strides[3], 16384u);
     tensors[1].shape = {64, 64, 128};
-    safetensors::write_file(hf, tensors);
+    weights::safetensors::write_file(hf, tensors);
     SEPPIA_TEST_THROWS(probe(hf), std::runtime_error);
-    safetensors::write_file(hf, std::span{tensors}.first(1));
+    weights::safetensors::write_file(hf, std::span{tensors}.first(1));
     SEPPIA_TEST_THROWS(probe(hf), std::runtime_error);
     const std::vector<std::byte> codes(64 * 128 * 64), scales(64 * 128 * 4);
-    const std::array<safetensors::WriteTensor, 3> mixed{{
+    const std::array<weights::safetensors::WriteTensor, 3> mixed{{
         {"model.layers.0.mlp.experts.w13.weight", S::u8, {64, 128, 64}, codes},
         {"model.layers.0.mlp.experts.w13.weight_scale", S::u8, {64, 128, 4}, scales},
         {"model.layers.0.mlp.experts.w2.weight", S::bf16, {64, 128, 64}, down},
     }};
-    safetensors::write_file(hf, mixed);
+    weights::safetensors::write_file(hf, mixed);
     const auto repack = probe(hf);
     SEPPIA_TEST_CHECK(repack.resident_only);
     SEPPIA_TEST_EQ(repack.fetch_slots, 0);
@@ -350,7 +352,7 @@ void test_mxfp4_repack_oracle() {
         }
     }
     std::vector<uint8_t> ggml(n_blk * 17u, 0u);
-    repack_mxfp4_hf_to_ggml(hf_codes, hf_scales, ggml, rows, cols);
+    weights::repack_mxfp4_hf_to_ggml(hf_codes, hf_scales, ggml, rows, cols);
 
     for (std::size_t b = 0; b < n_blk; ++b) {
         const uint8_t* blk = ggml.data() + b * 17u;
@@ -478,7 +480,7 @@ void test_v41_schedule_gguf_aliases_quant_and_suffix_bounds() {
         "per_layer_token_embd.weight",
     };
     write_st_names(td_names.path / "split.safetensors", gguf_names);
-    const checkpoint::Bundle b_split(td_names.path / "split.safetensors");
+    const weights::checkpoint::Bundle b_split(td_names.path / "split.safetensors");
     const LayerTensorMap l2 = resolve_layer_tensors(b_split, 2, true, true, false);
     SEPPIA_TEST_EQ(l2.hc_attn_fn.weight, "blk.2.hc_attn_fn.weight");
     SEPPIA_TEST_EQ(l2.hc_attn_bias.weight, "blk.2.hc_attn_base.weight");
@@ -509,7 +511,7 @@ void test_v41_schedule_gguf_aliases_quant_and_suffix_bounds() {
 
     gguf_names.push_back("blk.2.ffn_gate_up_exps.weight");
     write_st_names(td_names.path / "fused.safetensors", gguf_names);
-    const checkpoint::Bundle b_fused(td_names.path / "fused.safetensors");
+    const weights::checkpoint::Bundle b_fused(td_names.path / "fused.safetensors");
     const LayerTensorMap l2_fused = resolve_layer_tensors(b_fused, 2, true, true, false);
     SEPPIA_TEST_EQ(l2_fused.experts_w13_packed, "blk.2.ffn_gate_up_exps.weight");
 
@@ -520,21 +522,21 @@ void test_v41_schedule_gguf_aliases_quant_and_suffix_bounds() {
                        "model.layers.0.self_attn.wq_a.weight_scale_2",
                        "model.layers.0.self_attn.wq_a.input_scale",
                    });
-    const checkpoint::Bundle b_nv_in(td_names.path / "nvfp4_in.safetensors");
+    const weights::checkpoint::Bundle b_nv_in(td_names.path / "nvfp4_in.safetensors");
     const LayerTensorMap l0_nv = resolve_layer_tensors(b_nv_in, 0, false, false, false);
     SEPPIA_TEST_EQ(l0_nv.wq_a.factor, "model.layers.0.self_attn.wq_a.weight_scale_2");
     SEPPIA_TEST_EQ(l0_nv.wq_a.input_scale, "model.layers.0.self_attn.wq_a.input_scale");
 
-    SEPPIA_TEST_EQ(model::storage_to_dense(weights::Storage::iq1_s), weights::DenseFormat::iq1_s);
-    SEPPIA_TEST_EQ(model::storage_to_dense(weights::Storage::iq2_xxs), weights::DenseFormat::iq2_xxs);
-    SEPPIA_TEST_EQ(model::storage_to_dense(weights::Storage::q6_k), weights::DenseFormat::q6_k);
-    SEPPIA_TEST_EQ(model::storage_to_expert(weights::Storage::iq1_s), weights::ExpertFormat::iq1_s);
-    SEPPIA_TEST_EQ(model::storage_to_expert(weights::Storage::iq2_xxs),
-                   weights::ExpertFormat::iq2_xxs);
-    SEPPIA_TEST_EQ(model::storage_to_expert(weights::Storage::iq2_xs), weights::ExpertFormat::iq2_xs);
-    SEPPIA_TEST_EQ(model::storage_to_expert(weights::Storage::iq3_s), weights::ExpertFormat::iq3_s);
-    SEPPIA_TEST_EQ(model::storage_to_expert(weights::Storage::mxfp4), weights::ExpertFormat::mxfp4);
-    SEPPIA_TEST_EQ(model::storage_to_expert(weights::Storage::q4_k), weights::ExpertFormat::q4_k);
+    SEPPIA_TEST_EQ(weights::storage_to_dense(weights::Storage::iq1_s), weights::QuantFormat::iq1_s);
+    SEPPIA_TEST_EQ(weights::storage_to_dense(weights::Storage::iq2_xxs), weights::QuantFormat::iq2_xxs);
+    SEPPIA_TEST_EQ(weights::storage_to_dense(weights::Storage::q6_k), weights::QuantFormat::q6_k);
+    SEPPIA_TEST_EQ(weights::storage_to_expert(weights::Storage::iq1_s), weights::QuantFormat::iq1_s);
+    SEPPIA_TEST_EQ(weights::storage_to_expert(weights::Storage::iq2_xxs),
+                   weights::QuantFormat::iq2_xxs);
+    SEPPIA_TEST_EQ(weights::storage_to_expert(weights::Storage::iq2_xs), weights::QuantFormat::iq2_xs);
+    SEPPIA_TEST_EQ(weights::storage_to_expert(weights::Storage::iq3_s), weights::QuantFormat::iq3_s);
+    SEPPIA_TEST_EQ(weights::storage_to_expert(weights::Storage::mxfp4), weights::QuantFormat::mxfp4);
+    SEPPIA_TEST_EQ(weights::storage_to_expert(weights::Storage::q4_k), weights::QuantFormat::q4_k);
 
     const auto b20 = compute_decoder_suffix_bounds(4096, 20, 40, 20, 128, 1);
     SEPPIA_TEST_EQ(b20.full_start, 0);
@@ -567,20 +569,20 @@ void test_v41_schedule_gguf_aliases_quant_and_suffix_bounds() {
 
 void test_spilled_moe_split_fill_eligibility() {
     const ModelConfig cfg = default_config();
-    const bool s8tc_m2 = kernels::supports_s8tc_decode_shape(
-        weights::ExpertFormat::q4_k, weights::ExpertFormat::q4_k, weights::GateUpLayout::split, 2,
+    const bool s8tc_m2 = weights::supports_s8tc_decode_shape(
+        weights::QuantFormat::q4_k, weights::QuantFormat::q4_k, weights::GateUpLayout::split, 2,
         cfg.hidden, cfg.inter_size, cfg.experts, cfg.top_k);
-    const bool s8tc_m8 = kernels::supports_s8tc_decode_shape(
-        weights::ExpertFormat::iq4_xs, weights::ExpertFormat::q2_k, weights::GateUpLayout::split, 8,
+    const bool s8tc_m8 = weights::supports_s8tc_decode_shape(
+        weights::QuantFormat::iq4_xs, weights::QuantFormat::q2_k, weights::GateUpLayout::split, 8,
         cfg.hidden, cfg.inter_size, cfg.experts, cfg.top_k);
-    const bool s8tc_q6k = kernels::supports_s8tc_decode_shape(
-        weights::ExpertFormat::iq4_xs, weights::ExpertFormat::q6_k, weights::GateUpLayout::split, 8,
+    const bool s8tc_q6k = weights::supports_s8tc_decode_shape(
+        weights::QuantFormat::iq4_xs, weights::QuantFormat::q6_k, weights::GateUpLayout::split, 8,
         cfg.hidden, cfg.inter_size, cfg.experts, cfg.top_k);
     SEPPIA_TEST_CHECK(s8tc_m2 && s8tc_m8 && !s8tc_q6k);
 
     weights::Expert ex{};
-    ex.w13_format = weights::ExpertFormat::q4_k;
-    ex.w2_format = weights::ExpertFormat::q4_k;
+    ex.w13_format = weights::QuantFormat::q4_k;
+    ex.w2_format = weights::QuantFormat::q4_k;
     ex.w13_layout = weights::ExpertLayout::s8tc_16x256;
     ex.w2_layout = weights::ExpertLayout::s8tc_16x256;
     ex.gate_up = weights::GateUpLayout::split;
@@ -635,7 +637,7 @@ void test_gguf_nvfp4_scale_slot_routing() {
     w.emit_tensors();
     w.write_to(path);
 
-    checkpoint::Bundle bundle(path);
+    weights::checkpoint::Bundle bundle(path);
     const LayerTensorMap lm = resolve_layer_tensors(bundle, 0, false, false, false);
     SEPPIA_TEST_EQ(lm.wq_a.weight, std::string("blk.0.attn_q_a.weight"));
     SEPPIA_TEST_CHECK(lm.wq_a.scale.empty());

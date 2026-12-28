@@ -1,9 +1,9 @@
 #include "cli/plan_core.h"
-#include "core/checkpoint.h"
-#include "core/safetensors.h"
+#include "weights/io/checkpoint.h"
+#include "weights/io/safetensors.h"
 #include "gguf_writer.h"
 #include "models/common/dflash2_config.h"
-#include "models/common/qcache.h"
+#include "weights/qcache.h"
 #include "models/common/registry.h"
 #include "models/common/vision/probe.h"
 #include "plan_fixtures.h"
@@ -106,14 +106,14 @@ void test_repo_layouts_sidecars_and_cwd_relative() {
         write_minimal_gguf(repo / "dspark-F16.gguf", "qwen35");
         write_minimal_gguf(repo / "ple-Q8_0.gguf", "qwen35");
 
-        const fs::path resolved = checkpoint::resolve_model_path(repo);
+        const fs::path resolved = weights::checkpoint::resolve_model_path(repo);
         SEPPIA_TEST_EQ(resolved.filename().string(), std::string("Qwen3.5-Q4_K_M.gguf"));
-        SEPPIA_TEST_CHECK(checkpoint::is_sidecar_gguf("qwen3.5-mmproj-bf16.gguf"));
-        SEPPIA_TEST_CHECK(checkpoint::is_sidecar_gguf("qwen3.5-mtp.gguf"));
-        SEPPIA_TEST_CHECK(checkpoint::is_sidecar_gguf("dflash-bf16.gguf"));
-        SEPPIA_TEST_CHECK(checkpoint::is_sidecar_gguf("dspark-f16.gguf"));
-        SEPPIA_TEST_CHECK(checkpoint::is_sidecar_gguf("ple-q8_0.gguf"));
-        SEPPIA_TEST_CHECK(!checkpoint::is_sidecar_gguf("qwen3.5-q4_k_m.gguf"));
+        SEPPIA_TEST_CHECK(weights::checkpoint::is_sidecar_gguf("qwen3.5-mmproj-bf16.gguf"));
+        SEPPIA_TEST_CHECK(weights::checkpoint::is_sidecar_gguf("qwen3.5-mtp.gguf"));
+        SEPPIA_TEST_CHECK(weights::checkpoint::is_sidecar_gguf("dflash-bf16.gguf"));
+        SEPPIA_TEST_CHECK(weights::checkpoint::is_sidecar_gguf("dspark-f16.gguf"));
+        SEPPIA_TEST_CHECK(weights::checkpoint::is_sidecar_gguf("ple-q8_0.gguf"));
+        SEPPIA_TEST_CHECK(!weights::checkpoint::is_sidecar_gguf("qwen3.5-q4_k_m.gguf"));
     }
 
     {
@@ -170,10 +170,10 @@ void test_repo_layouts_sidecars_and_cwd_relative() {
         write_minimal_gguf(qdir / "model-00002-of-00003.gguf", "qwen35", 256u, 2u, true, 1, 3);
         write_minimal_gguf(qdir / "model-00003-of-00003.gguf", "qwen35", 256u, 2u, true, 2, 3);
 
-        const fs::path resolved = checkpoint::resolve_model_path(repo);
+        const fs::path resolved = weights::checkpoint::resolve_model_path(repo);
         SEPPIA_TEST_EQ(resolved.filename().string(), std::string("model-00001-of-00003.gguf"));
 
-        const auto parent_tpl = checkpoint::read_optional_meta_text(resolved, "chat_template.jinja");
+        const auto parent_tpl = weights::checkpoint::read_optional_meta_text(resolved, "chat_template.jinja");
         SEPPIA_TEST_CHECK(parent_tpl.has_value());
         SEPPIA_TEST_CHECK(parent_tpl->find("messages") != std::string::npos);
 
@@ -191,7 +191,7 @@ void test_repo_layouts_sidecars_and_cwd_relative() {
         fs::create_directories(repo);
         test::write_text_file(repo / "params.json", R"({"dim":256,"n_layers":2})");
         write_minimal_gguf(repo / "model-Q4_K_M.gguf", "nemochonk");
-        const fs::path resolved = checkpoint::resolve_model_path(repo);
+        const fs::path resolved = weights::checkpoint::resolve_model_path(repo);
         SEPPIA_TEST_EQ(resolved.filename().string(), std::string("model-Q4_K_M.gguf"));
     }
 
@@ -200,11 +200,11 @@ void test_repo_layouts_sidecars_and_cwd_relative() {
         fs::create_directories(repo);
         test::write_text_file(repo / "config.json", R"({"model_type":"qwen3_5"})");
         const std::vector<std::byte> b(32, std::byte{0});
-        const safetensors::WriteTensor t{"model.embed_tokens.weight", weights::Storage::bf16,
+        const weights::safetensors::WriteTensor t{"model.embed_tokens.weight", weights::Storage::bf16,
                                          {4, 4}, b};
-        safetensors::write_file(repo / "model.safetensors", std::span(&t, 1));
+        weights::safetensors::write_file(repo / "model.safetensors", std::span(&t, 1));
         write_minimal_gguf(repo / "side_copy.gguf", "qwen35");
-        const fs::path resolved = checkpoint::resolve_model_path(repo);
+        const fs::path resolved = weights::checkpoint::resolve_model_path(repo);
         SEPPIA_TEST_EQ(resolved, repo);
     }
 
@@ -216,8 +216,8 @@ void test_repo_layouts_sidecars_and_cwd_relative() {
         write_mmproj_gguf(rank_dir / "x-mmproj-Q8_0.gguf", 256u);
         write_mmproj_gguf(rank_dir / "x-mmproj-F16.gguf", 256u);
         write_mmproj_gguf(rank_dir / "x-mmproj-BF16.gguf", 256u);
-        const auto cands = checkpoint::discover_sidecar_ggufs(
-            rank_dir / "model-Q4_K_M.gguf", &checkpoint::is_mmproj_gguf);
+        const auto cands = weights::checkpoint::discover_sidecar_ggufs(
+            rank_dir / "model-Q4_K_M.gguf", &weights::checkpoint::is_mmproj_gguf);
         SEPPIA_TEST_EQ(cands.size(), std::size_t{4});
         SEPPIA_TEST_EQ(cands[0].filename().string(), std::string("x-mmproj-BF16.gguf"));
         SEPPIA_TEST_EQ(cands[1].filename().string(), std::string("x-mmproj-F16.gguf"));
@@ -232,11 +232,11 @@ void test_repo_layouts_sidecars_and_cwd_relative() {
         write_minimal_gguf(rel_dir / "local_model.gguf", "qwen35");
         write_mmproj_gguf(rel_dir / "local-mmproj-BF16.gguf", 256u);
         ScopedCwd cwd(rel_dir);
-        const auto txt = checkpoint::read_optional_meta_text("local_model.gguf",
+        const auto txt = weights::checkpoint::read_optional_meta_text("local_model.gguf",
                                                              "chat_template.jinja");
         SEPPIA_TEST_CHECK(txt.has_value() && *txt == "REL_OK");
         const auto cands =
-            checkpoint::discover_sidecar_ggufs("local_model.gguf", &checkpoint::is_mmproj_gguf);
+            weights::checkpoint::discover_sidecar_ggufs("local_model.gguf", &weights::checkpoint::is_mmproj_gguf);
         SEPPIA_TEST_EQ(cands.size(), std::size_t{1});
         SEPPIA_TEST_EQ(cands[0].filename().string(), std::string("local-mmproj-BF16.gguf"));
     }
@@ -255,8 +255,8 @@ void test_repo_layouts_sidecars_and_cwd_relative() {
                 "vocab_size":248320,"num_target_layers":40,
                 "dflash_config":{"block_size":8,"mask_token_id":1,"selector_rank":16,"selector_top_k":16,"target_layer_ids":[0,3]}})");
         const std::vector<std::byte> df_b(64, std::byte{0});
-        const safetensors::WriteTensor df_t{"fc.weight", weights::Storage::bf16, {4, 8}, df_b};
-        safetensors::write_file(parent_df / "model.safetensors", std::span(&df_t, 1));
+        const weights::safetensors::WriteTensor df_t{"fc.weight", weights::Storage::bf16, {4, 8}, df_b};
+        weights::safetensors::write_file(parent_df / "model.safetensors", std::span(&df_t, 1));
 
         const fs::path child_gguf = child / "muse.gguf";
         write_minimal_gguf(child_gguf, "muse_glimmer", 256u, 2u);
@@ -309,7 +309,7 @@ void test_unsupported_archs_and_sentencepiece_errors() {
     }
     bool threw_sp = false;
     try {
-        const gguf::File gf(sp_gguf);
+        const weights::gguf::File gf(sp_gguf);
         (void)text::Tokenizer::from_gguf(gf);
     } catch (const std::exception& e) {
         const std::string msg = e.what();
@@ -340,22 +340,22 @@ void test_hf_hub_traversal_and_aborted_snapshot_fallback() {
     test::ScopedEnv env_hf("HF_HOME", hf_home.string().c_str());
     test::ScopedEnv env_hub("HF_HUB_CACHE", "");
 
-    const fs::path ok = checkpoint::resolve_model_path("acme/demo");
+    const fs::path ok = weights::checkpoint::resolve_model_path("acme/demo");
     SEPPIA_TEST_EQ(ok, good_snap / "demo-Q4_K_M.gguf");
 
     test::write_text_file(repo_dir / "refs" / "main", "fedcba9876543210fedcba9876543210fedcba98\n");
-    const fs::path ok_after_aborted_ref = checkpoint::resolve_model_path("acme/demo");
+    const fs::path ok_after_aborted_ref = weights::checkpoint::resolve_model_path("acme/demo");
     SEPPIA_TEST_EQ(ok_after_aborted_ref, good_snap / "demo-Q4_K_M.gguf");
 
     test::write_text_file(repo_dir / "refs" / "evil", "../../outside");
-    SEPPIA_TEST_THROWS((void)checkpoint::resolve_model_path("acme/demo@evil"), std::runtime_error);
-    SEPPIA_TEST_THROWS((void)checkpoint::resolve_model_path("acme/demo@../escape"),
+    SEPPIA_TEST_THROWS((void)weights::checkpoint::resolve_model_path("acme/demo@evil"), std::runtime_error);
+    SEPPIA_TEST_THROWS((void)weights::checkpoint::resolve_model_path("acme/demo@../escape"),
                        std::runtime_error);
-    SEPPIA_TEST_THROWS((void)checkpoint::resolve_model_path("acme/demo/../escape.gguf"),
+    SEPPIA_TEST_THROWS((void)weights::checkpoint::resolve_model_path("acme/demo/../escape.gguf"),
                        std::runtime_error);
-    SEPPIA_TEST_THROWS((void)checkpoint::resolve_model_path("acme/demo//etc/passwd"),
+    SEPPIA_TEST_THROWS((void)weights::checkpoint::resolve_model_path("acme/demo//etc/passwd"),
                        std::runtime_error);
-    SEPPIA_TEST_THROWS((void)checkpoint::resolve_model_path("../acme/demo"), std::runtime_error);
+    SEPPIA_TEST_THROWS((void)weights::checkpoint::resolve_model_path("../acme/demo"), std::runtime_error);
 }
 
 void test_qcache_8thread_corrupt_recovery_and_fingerprint() {
@@ -368,18 +368,18 @@ void test_qcache_8thread_corrupt_recovery_and_fingerprint() {
     test::write_text_file(repo / "config.json", R"({"model_type":"qwen3_5"})");
     const fs::path gguf_path = repo / "model-Q4_K_M.gguf";
     write_minimal_gguf(gguf_path, "qwen35");
-    const uint64_t fp_dir = qcache::fingerprint(repo);
-    const uint64_t fp_file = qcache::fingerprint(gguf_path);
+    const uint64_t fp_dir = weights::qcache::fingerprint(repo);
+    const uint64_t fp_file = weights::qcache::fingerprint(gguf_path);
     SEPPIA_TEST_CHECK(fp_dir != 0);
     SEPPIA_TEST_EQ(fp_dir, fp_file);
 
-    const uint64_t ckey = qcache::key(fp_file, weights::DenseFormat::fp8);
-    const fs::path target = qcache::path(cache_dir, ckey);
+    const uint64_t ckey = weights::qcache::key(fp_file, weights::QuantFormat::fp8);
+    const fs::path target = weights::qcache::path(cache_dir, ckey);
     const fs::path stale_tmp = fs::path(target.string() + ".tmp.99999");
     test::write_text_file(target, "CORRUPT_QCACHE_HEADER_BYTES");
     test::write_text_file(stale_tmp, "STALE_ORPHAN_TEMP");
 
-    SEPPIA_TEST_CHECK(!qcache::load(target, ckey).has_value());
+    SEPPIA_TEST_CHECK(!weights::qcache::load(target, ckey).has_value());
     std::error_code ec;
     SEPPIA_TEST_CHECK(!fs::exists(stale_tmp, ec));
 
@@ -391,11 +391,11 @@ void test_qcache_8thread_corrupt_recovery_and_fingerprint() {
     for (std::size_t i = 0; i < scale_payload.size(); ++i) {
         scale_payload[i] = static_cast<std::byte>((i * 13u + 3u) & 0xFFu);
     }
-    const std::array<qcache::TensorBlob, 1> blobs{{
+    const std::array<weights::qcache::TensorBlob, 1> blobs{{
         {
             .role = 1u,
             .layer = 0,
-            .format = weights::DenseFormat::fp8,
+            .format = weights::QuantFormat::fp8,
             .rows = 64,
             .cols = 64,
             .data = data_payload,
@@ -413,16 +413,16 @@ void test_qcache_8thread_corrupt_recovery_and_fingerprint() {
             try {
                 gate.arrive_and_wait();
                 for (int iter = 0; iter < 6; ++iter) {
-                    if (!qcache::save(target, ckey, blobs)) {
+                    if (!weights::qcache::save(target, ckey, blobs)) {
                         failures.fetch_add(1, std::memory_order_relaxed);
                         continue;
                     }
-                    const auto arch = qcache::load(target, ckey);
+                    const auto arch = weights::qcache::load(target, ckey);
                     if (!arch.has_value()) {
                         failures.fetch_add(1, std::memory_order_relaxed);
                         continue;
                     }
-                    const qcache::EntryView* ev = arch->find(1u, 0);
+                    const weights::qcache::EntryView* ev = arch->find(1u, 0);
                     if (ev == nullptr || ev->data_bytes != data_payload.size() ||
                         ev->scales_bytes != scale_payload.size() ||
                         std::memcmp(ev->data, data_payload.data(), data_payload.size()) != 0 ||

@@ -21,11 +21,11 @@ namespace seppia::kernels::iq_dev {
 [[maybe_unused]] static __device__ const uint32_t k_iq3s_grid[512] = {SEPPIA_IQ_IQ3S_GRID_INIT};
 [[maybe_unused]] static __device__ const uint32_t k_iq1s_grid[2048] = {SEPPIA_IQ_IQ1S_GRID_INIT};
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 __device__ __forceinline__ void stage_iq_grid_smem(uint32_t* smem, int tid, int nthreads) {
-    if constexpr (Fmt == weights::DenseFormat::iq3_xxs) {
+    if constexpr (Fmt == weights::QuantFormat::iq3_xxs) {
         for (int i = tid; i < 256; i += nthreads) smem[i] = __ldg(k_iq3xxs_grid + i);
-    } else if constexpr (Fmt == weights::DenseFormat::iq3_s) {
+    } else if constexpr (Fmt == weights::QuantFormat::iq3_s) {
         for (int i = tid; i < 512; i += nthreads) smem[i] = __ldg(k_iq3s_grid + i);
     }
 }

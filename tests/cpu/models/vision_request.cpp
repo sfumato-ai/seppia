@@ -221,7 +221,7 @@ void test_mixed_muse_layers() {
     writer.add_det_bf16_tensor("mm.2.weight", {32, 64}, seed, 0.02f);
     writer.emit_tensors();
     writer.write_to(path);
-    const checkpoint::Bundle bundle(path);
+    const weights::checkpoint::Bundle bundle(path);
     mg::VisionConfig cfg{};
     cfg.hidden = 32;
     cfg.heads = 1;

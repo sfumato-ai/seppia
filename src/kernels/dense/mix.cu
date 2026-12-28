@@ -423,7 +423,7 @@ void launch_router_fast_l2(const Router& args, int sms, bool use_pdl, bool use_l
 
 void mix(const Mix& args, const gpu::Paths& paths, Stream stream) {
     const MixKernelArgs a = validate_mix_args(args);
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on);
+    const bool use_pdl = (paths.pdl);
     dispatch_ns(args.nblocks + 1, "dense::mix: invalid nblocks", [&](auto ns_c) {
         dispatch_m<1, 4>(args.queries_count, "dense::mix: queries_count must be in 1..4",
                          [&](auto q_c) {
@@ -441,7 +441,7 @@ void mix_pair(const Mix& primary, const Mix& msg, const gpu::Paths& paths, Strea
     SEPPIA_CHECK(primary.m == msg.m, "dense::mix_pair: primary.m must equal msg.m");
     SEPPIA_CHECK(!a.copies[0].dst && !a.copies[1].dst && !b.copies[0].dst && !b.copies[1].dst,
                  "dense::mix_pair: row copies not allowed");
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on);
+    const bool use_pdl = (paths.pdl);
     dispatch_ns(primary.nblocks + 1, "dense::mix_pair: primary nblocks must be in 1..4", [&](auto ns_c) {
         constexpr int k_ns = decltype(ns_c)::value;
         if constexpr (k_ns >= 2 && k_ns <= 5) launch_pair_q<k_ns>(primary.queries_count, primary.m, a, b, use_pdl, stream);
@@ -467,9 +467,9 @@ void mix_router(const Mix& mix_args, const Router& router_args, const gpu::Facts
     if (can_fuse) {
         const MixKernelArgs ma = validate_mix_args(mix_args);
         const RouterL2Args rt = make_router_l2_args(router_args);
-        const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+        const bool use_pdl = (paths.pdl) && facts.has_pdl;
         const bool use_l2 =
-            (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+            (paths.l2_evict_first) && facts.has_l2_evict_first;
         const int ns = mix_args.nblocks + 1;
         uint32_t* counters = router_args.workspace.counters;
         bool launched = false;

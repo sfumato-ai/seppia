@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "lora/lora.h"
 #include "models/muse_glimmer/arch.h"
 
@@ -85,7 +85,7 @@ std::unordered_map<std::string, std::string> build_safetensors_key_map(
 
 std::string gguf_block_key(int layer_idx, std::string_view suffix);
 
-bool can_fuse_parts(const checkpoint::Bundle& bundle, std::span<const std::string> names,
+bool can_fuse_parts(const weights::checkpoint::Bundle& bundle, std::span<const std::string> names,
                     bool check_input_scale);
 
 struct WeightNames {
@@ -94,7 +94,7 @@ struct WeightNames {
     bool fuse_qkvg = true;
     bool fuse_gate_up = true;
 
-    WeightNames(const checkpoint::Bundle& bundle, const ArchParams& arch);
+    WeightNames(const weights::checkpoint::Bundle& bundle, const ArchParams& arch);
     std::string resolve(std::string_view hf, std::string_view gguf_name) const;
     std::string layer(int index, std::string_view hf_suffix, std::string_view gguf_suffix) const;
 

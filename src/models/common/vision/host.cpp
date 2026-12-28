@@ -6,7 +6,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "models/common/nvfp4_reorder.h"
+#include "weights/nvfp4_reorder.h"
 
 #include <cuda_runtime.h>
 
@@ -257,7 +257,7 @@ LayerStreamer::Pin LayerStreamer::acquire_epilogue(const WeightStorage& st,
     return Pin(this, stage.base, Pin::Kind::epilogue, compute_stream);
 }
 
-const checkpoint::TensorInfo& require_first(const checkpoint::Bundle& b,
+const weights::checkpoint::TensorInfo& require_first(const weights::checkpoint::Bundle& b,
                                             std::initializer_list<std::string_view> names,
                                             const char* prefix) {
     if (const auto* t = find_first(b, names)) return *t;
@@ -269,11 +269,11 @@ const checkpoint::TensorInfo& require_first(const checkpoint::Bundle& b,
     throw std::runtime_error(std::string(prefix) + ": missing tensor (" + joined + ")");
 }
 
-std::vector<float> read_f32(const checkpoint::Bundle& b,
+std::vector<float> read_f32(const weights::checkpoint::Bundle& b,
                             std::initializer_list<std::string_view> names,
                             std::size_t expected_numel, const char* prefix) {
     const auto& t = require_first(b, names, prefix);
-    std::vector<float> v = model::read_tensor_f32(b, t);
+    std::vector<float> v = weights::read_tensor_f32(b, t);
     if (v.size() != expected_numel) {
         throw std::runtime_error(std::string(prefix) + ": " + t.name + " numel mismatch");
     }
@@ -289,7 +289,7 @@ void copy_f32_padded(std::byte* base, std::size_t off, const std::vector<float>&
     }
 }
 
-void quantize_row_8bit(const float* src, std::size_t cols, gpu::VisionFormat fmt, uint8_t* dst,
+void quantize_row_8bit(const float* src, std::size_t cols, weights::QuantFormat fmt, uint8_t* dst,
                        float* out_scales) noexcept {
     constexpr std::size_t k_g = k_weight_group_8bit;
     constexpr float k_min_amax = 1e-30f;
@@ -299,7 +299,7 @@ void quantize_row_8bit(const float* src, std::size_t cols, gpu::VisionFormat fmt
         float amax = 0.0f;
         for (std::size_t c = 0; c < k_g; ++c) amax = std::max(amax, std::fabs(x[c]));
         const bool valid = std::isfinite(amax) && amax >= k_min_amax;
-        if (fmt == gpu::VisionFormat::fp8) {
+        if (fmt == weights::QuantFormat::fp8) {
             out_scales[g] = valid ? (amax / k_fp8_max) : 1.0f;
             const float inv = valid ? (k_fp8_max / amax) : 0.0f;
             uint8_t* d = dst + g * k_g;
@@ -442,16 +442,16 @@ void quantize_row_int4(const float* src, std::size_t cols, uint8_t* dst, float* 
     out_inv_row_scale = valid_row ? (k_fp8_max / row_amax) : 0.0f;
 }
 
-void pack_matrix(const checkpoint::Bundle& b, std::initializer_list<std::string_view> names,
+void pack_matrix(const weights::checkpoint::Bundle& b, std::initializer_list<std::string_view> names,
                  std::size_t src_rows, std::size_t src_cols, std::size_t dst_rows,
-                 std::size_t dst_cols, gpu::VisionFormat fmt, std::byte* dst_w, float* dst_scale,
+                 std::size_t dst_cols, weights::QuantFormat fmt, std::byte* dst_w, float* dst_scale,
                  float* dst_row_scale, float* dst_inv_row_scale, const char* prefix) {
     SEPPIA_CHECK(dst_rows >= src_rows && dst_cols >= src_cols,
                  std::string(prefix) + ": invalid padded dimensions");
     const auto& t = require_first(b, names, prefix);
     const std::size_t src_elems = src_rows * src_cols;
 
-    if (fmt == gpu::VisionFormat::bf16) {
+    if (fmt == weights::QuantFormat::bf16) {
         auto* out = reinterpret_cast<uint16_t*>(dst_w);
         if (src_rows == dst_rows && src_cols == dst_cols && t.storage == weights::Storage::bf16) {
             SEPPIA_CHECK(t.bytes == src_elems * sizeof(uint16_t),
@@ -470,7 +470,7 @@ void pack_matrix(const checkpoint::Bundle& b, std::initializer_list<std::string_
             }
             return;
         }
-        const std::vector<float> vals = model::read_tensor_f32(b, t);
+        const std::vector<float> vals = weights::read_tensor_f32(b, t);
         SEPPIA_CHECK(vals.size() == src_elems, std::string(prefix) + ": matrix numel mismatch");
         for (std::size_t r = 0; r < src_rows; ++r) {
             for (std::size_t c = 0; c < src_cols; ++c) {
@@ -481,32 +481,32 @@ void pack_matrix(const checkpoint::Bundle& b, std::initializer_list<std::string_
     }
 
     const bool per_row_fp8 =
-        (fmt == gpu::VisionFormat::fp8 && dst_scale == nullptr && dst_row_scale != nullptr);
+        (fmt == weights::QuantFormat::fp8 && dst_scale == nullptr && dst_row_scale != nullptr);
     const std::size_t grp =
-        (fmt == gpu::VisionFormat::int4)
+        (fmt == weights::QuantFormat::int4)
             ? k_weight_group_int4
-            : (fmt == gpu::VisionFormat::nvfp4
+            : (fmt == weights::QuantFormat::nvfp4
                    ? k_weight_group_nvfp4
-                   : (fmt == gpu::VisionFormat::mxfp8 ? k_weight_group_mxfp8
+                   : (fmt == weights::QuantFormat::mxfp8 ? k_weight_group_mxfp8
                                                       : k_weight_group_8bit));
     SEPPIA_CHECK(per_row_fp8 || (dst_cols % grp) == 0,
                  std::string(prefix) + ": cols not multiple of group");
     const std::size_t gpr = per_row_fp8 ? 0 : (dst_cols / grp);
     auto* out = reinterpret_cast<uint8_t*>(dst_w);
     const std::size_t row_bytes =
-        (fmt == gpu::VisionFormat::int4 || fmt == gpu::VisionFormat::nvfp4) ? (dst_cols / 2)
+        (fmt == weights::QuantFormat::int4 || fmt == weights::QuantFormat::nvfp4) ? (dst_cols / 2)
                                                                             : dst_cols;
 
     std::vector<float> row_buf(dst_cols, 0.0f);
     auto emit_row = [&](std::size_t r) {
-        if (fmt == gpu::VisionFormat::int4) {
+        if (fmt == weights::QuantFormat::int4) {
             quantize_row_int4(row_buf.data(), dst_cols, out + r * row_bytes, dst_scale + r * gpr,
                               dst_row_scale[r], dst_inv_row_scale[r]);
-        } else if (fmt == gpu::VisionFormat::nvfp4) {
+        } else if (fmt == weights::QuantFormat::nvfp4) {
             auto* s_u8 = reinterpret_cast<uint8_t*>(dst_scale);
             quantize_row_nvfp4(row_buf.data(), dst_cols, out + r * row_bytes, s_u8 + r * gpr,
                                dst_row_scale[r], dst_inv_row_scale[r]);
-        } else if (fmt == gpu::VisionFormat::mxfp8) {
+        } else if (fmt == weights::QuantFormat::mxfp8) {
             auto* s_u8 = reinterpret_cast<uint8_t*>(dst_scale);
             quantize_row_mxfp8(row_buf.data(), dst_cols, out + r * row_bytes, s_u8 + r * gpr,
                                dst_row_scale[r], dst_inv_row_scale[r]);
@@ -530,7 +530,7 @@ void pack_matrix(const checkpoint::Bundle& b, std::initializer_list<std::string_
             emit_row(r);
         }
     } else {
-        const std::vector<float> vals = model::read_tensor_f32(b, t);
+        const std::vector<float> vals = weights::read_tensor_f32(b, t);
         SEPPIA_CHECK(vals.size() == src_elems, std::string(prefix) + ": matrix numel mismatch");
         for (std::size_t r = 0; r < src_rows; ++r) {
             std::memcpy(row_buf.data(), vals.data() + r * src_cols, src_cols * sizeof(float));

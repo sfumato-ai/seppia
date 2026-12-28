@@ -4,30 +4,13 @@
 
 namespace seppia::models {
 
-std::string detect_hf_prefix(const checkpoint::Bundle& bundle) {
-    if (bundle.container() == weights::Container::gguf) return {};
-    const auto has = [&](std::string_view name) {
-        return model::has_dense_weight(bundle, name) ||
-               model::has_exl3_module(bundle, lora::strip_weight_suffix(name));
-    };
-    if (has("model.language_model.embed_tokens.weight") ||
-        bundle.contains("model.language_model.layers.0.input_layernorm.weight")) {
-        return "model.language_model.";
-    }
-    if (has("model.embed_tokens.weight") ||
-        bundle.contains("model.layers.0.input_layernorm.weight")) {
-        return "model.";
-    }
-    return {};
-}
-
 kv::Format resolve_default_kv_format(const gpu::Facts& facts, const gpu::Profile& profile,
                                      std::uint32_t supported_kv_mask) noexcept {
     const bool has_fp8 = facts.cc_major > 0
                              ? facts.has_fp8
                              : (profile.precision.kv == kv::Format::fp8 ||
-                                profile.precision.dense == weights::DenseFormat::fp8 ||
-                                profile.precision.dense == weights::DenseFormat::mxfp8);
+                                profile.precision.dense == weights::QuantFormat::fp8 ||
+                                profile.precision.dense == weights::QuantFormat::mxfp8);
     if (has_fp8 && (supported_kv_mask & kv_format_bit(kv::Format::fp8)) != 0u) {
         return kv::Format::fp8;
     }

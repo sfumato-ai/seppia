@@ -14,8 +14,8 @@ inline constexpr int k_suffix_t1_min_len = 8;
 
 struct WeightSet {
     nn::Linear fc{};
-    nn::RmsNorm<__nv_bfloat16> hidden_norm{};
-    nn::RmsNorm<__nv_bfloat16> final_norm{};
+    nn::RmsNorm<Bf16> hidden_norm{};
+    nn::RmsNorm<Bf16> final_norm{};
     nn::Linear selector_proj{};
     std::vector<LayerWeights> layers;
 };
@@ -30,11 +30,11 @@ struct Scratch {
 Scratch measure_scratch(const Config& cfg, const WeightSet& weights, const PlacementInput& in,
                         const ShortlistTierPlan& plan, CompactQ4 compact);
 
-inline nn::Linear make_linear_desc(int rows, int cols, weights::DenseFormat fmt,
+inline nn::Linear make_linear_desc(int rows, int cols, weights::QuantFormat fmt,
                                    const gpu::Facts* facts, const gpu::Paths* paths,
                                    int int4_group_elems = 128) noexcept {
     nn::Linear lin{};
-    const int group_elems = (fmt == weights::DenseFormat::int4) ? int4_group_elems : 0;
+    const int group_elems = (fmt == weights::QuantFormat::int4) ? int4_group_elems : 0;
     lin.w = weights::Dense{nullptr, nullptr, nullptr, nullptr, rows, cols, group_elems, fmt};
     lin.facts = facts;
     lin.paths = paths;

@@ -16,12 +16,12 @@ void load_expert_lora_proj(const lora::Stack& stack, std::string_view key, int e
                            kernels::moe::LoraProj* dst, int& dst_n, AllocFn&& alloc_dev,
                            Stream stream, cuda::Uploader* uploader, RecordFn&& on_applied,
                            std::string_view tag) {
-    if (key.empty() || !lora::has_entries(stack, lora::Apply::fold, key)) return;
-    const std::size_t bytes = lora::moe_factor_bytes(stack, lora::Apply::fold, key);
+    if (key.empty() || !lora::has_entries(stack, key)) return;
+    const std::size_t bytes = lora::moe_factor_bytes(stack, key);
     if (bytes == 0) return;
     void* mem = alloc_dev(bytes);
     const std::vector<lora::MoeFactors> items =
-        lora::read_moe_factors(stack, lora::Apply::fold, key, mem, stream, uploader);
+        lora::read_moe_factors(stack, key, mem, stream, uploader);
     SEPPIA_CHECK(dst != nullptr && dst_n >= 0 &&
                      static_cast<std::size_t>(dst_n) + items.size() <=
                          static_cast<std::size_t>(kernels::moe::ExpertLora::k_max_adapters),

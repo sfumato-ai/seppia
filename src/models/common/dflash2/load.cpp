@@ -3,7 +3,7 @@
 #include "core/bump.h"
 #include "cuda/probe.h"
 #include "core/check.h"
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "core/convert.h"
 #include "cuda/check.h"
 #include "core/log.h"
@@ -14,8 +14,8 @@
 #include "cuda/uploader.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
-#include "models/common/nvfp4_reorder.h"
-#include "models/common/weight_layout.h"
+#include "weights/nvfp4_reorder.h"
+#include "weights/weight_layout.h"
 #include "seppia/vram.h"
 
 #include <cuda_runtime_api.h>
@@ -38,22 +38,22 @@
 namespace seppia::dflash2 {
 namespace {
 
-std::optional<model::Nvfp4DenseNames> detect_nvfp4_module(const checkpoint::Bundle& bundle,
+std::optional<weights::Nvfp4DenseNames> detect_nvfp4_module(const weights::checkpoint::Bundle& bundle,
                                                           std::string_view weight_name) {
     if (bundle.container() == weights::Container::gguf) return std::nullopt;
     constexpr std::string_view k_sfx = ".weight";
     if (!weight_name.ends_with(k_sfx)) return std::nullopt;
     const std::string_view stem = weight_name.substr(0, weight_name.size() - k_sfx.size());
-    if (auto m = model::detect_nvfp4_dense(bundle, stem)) return m;
+    if (auto m = weights::detect_nvfp4_dense(bundle, stem)) return m;
     const std::string prefixed = "model." + std::string(stem);
-    if (auto m = model::detect_nvfp4_dense(bundle, prefixed)) return m;
+    if (auto m = weights::detect_nvfp4_dense(bundle, prefixed)) return m;
     if (weight_name == "fc.weight") {
-        if (auto m = model::detect_nvfp4_dense(bundle, "encoder.fc")) return m;
+        if (auto m = weights::detect_nvfp4_dense(bundle, "encoder.fc")) return m;
     }
     return std::nullopt;
 }
 
-void upload_raw_tensor(const checkpoint::TensorInfo& t, void* dst_dev, cuda::Uploader& uploader,
+void upload_raw_tensor(const weights::checkpoint::TensorInfo& t, void* dst_dev, cuda::Uploader& uploader,
                        Stream stream) {
     const cuda::UploadSlice slice{
         t.mapped,
@@ -65,13 +65,13 @@ void upload_raw_tensor(const checkpoint::TensorInfo& t, void* dst_dev, cuda::Upl
     uploader.upload(std::span<const cuda::UploadSlice>(&slice, 1), stream);
 }
 
-void upload_tensor_as_bf16(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& t,
+void upload_tensor_as_bf16(const weights::checkpoint::Bundle& bundle, const weights::checkpoint::TensorInfo& t,
                            void* dst_dev, cuda::Uploader& uploader, Stream stream) {
     if (t.storage == weights::Storage::bf16) {
         upload_raw_tensor(t, dst_dev, uploader, stream);
         return;
     }
-    const std::vector<float> vals = model::read_tensor_f32(bundle, t);
+    const std::vector<float> vals = weights::read_tensor_f32(bundle, t);
     std::vector<uint16_t> bf16(vals.size());
     for (std::size_t i = 0; i < vals.size(); ++i) bf16[i] = f32_to_bf16(vals[i]);
     const cuda::UploadSlice slice{
@@ -102,11 +102,11 @@ struct WeightPass {
         return io->stage.data();
     }
 
-    void raw(const checkpoint::TensorInfo& t, void* dst, std::size_t off = 0) const {
+    void raw(const weights::checkpoint::TensorInfo& t, void* dst, std::size_t off = 0) const {
         if (io) upload_raw_tensor(t, static_cast<std::byte*>(dst) + off, io->uploader, io->stream);
     }
 
-    void bf16(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& t, void* dst,
+    void bf16(const weights::checkpoint::Bundle& bundle, const weights::checkpoint::TensorInfo& t, void* dst,
               std::size_t off = 0) const {
         if (io) {
             upload_tensor_as_bf16(bundle, t, static_cast<std::byte*>(dst) + off, io->uploader,
@@ -120,37 +120,37 @@ struct DenseSliceBytes {
     std::size_t scale_bytes = 0;
 };
 
-DenseSliceBytes dense_slice_bytes(int rows, int cols, weights::DenseFormat fmt,
+DenseSliceBytes dense_slice_bytes(int rows, int cols, weights::QuantFormat fmt,
                                   int int4_group_elems = 128) {
     SEPPIA_CHECK(rows > 0 && cols > 0, "dflash2: invalid dense matrix dimensions");
     const std::size_t r = static_cast<std::size_t>(rows);
     const std::size_t c = static_cast<std::size_t>(cols);
-    if (fmt == weights::DenseFormat::bf16) {
+    if (fmt == weights::QuantFormat::bf16) {
         return {r * c * sizeof(uint16_t), 0};
     }
-    if (fmt == weights::DenseFormat::int8 || fmt == weights::DenseFormat::fp8) {
+    if (fmt == weights::QuantFormat::int8 || fmt == weights::QuantFormat::fp8) {
         return {r * c, r * sizeof(float)};
     }
-    if (fmt == weights::DenseFormat::int4) {
+    if (fmt == weights::QuantFormat::int4) {
         SEPPIA_CHECK((cols % 128) == 0 && (int4_group_elems == 128 || int4_group_elems == 32),
                      "dflash2: int4 weights require cols % 128 == 0 and group 32 or 128");
         return {r * (c / 2u),
                 r * (c / static_cast<std::size_t>(int4_group_elems)) * sizeof(uint16_t)};
     }
-    if (fmt == weights::DenseFormat::nvfp4) {
+    if (fmt == weights::QuantFormat::nvfp4) {
         SEPPIA_CHECK((cols % 16) == 0, "dflash2: nvfp4 weights require cols % 16 == 0");
         return {r * (c / 2u), r * (c / 16u)};
     }
-    const weights::FormatSpec spec = weights::dense_spec(fmt);
+    const weights::FormatSpec spec = weights::format_spec(fmt);
     if (spec.block_bytes > 0 && spec.qk > 0 && !spec.needs_scales && (cols % spec.qk) == 0) {
         return {r * (c / static_cast<std::size_t>(spec.qk)) * spec.block_bytes, 0};
     }
     throw std::invalid_argument("dflash2: unsupported dense weight format");
 }
 
-void quantize_dense_bf16(const void* bf16_dev, int rows, int cols, weights::DenseFormat fmt,
+void quantize_dense_bf16(const void* bf16_dev, int rows, int cols, weights::QuantFormat fmt,
                          int int4_group_elems, void* q_dst, void* s_dst, Stream stream) {
-    if (fmt == weights::DenseFormat::int4) {
+    if (fmt == weights::QuantFormat::int4) {
         const auto* src = static_cast<const __nv_bfloat16*>(bf16_dev);
         if (int4_group_elems == 32) {
             kernels::quantize_int4_g32(src, rows, cols, static_cast<uint32_t*>(q_dst),
@@ -161,28 +161,28 @@ void quantize_dense_bf16(const void* bf16_dev, int rows, int cols, weights::Dens
         }
         return;
     }
-    if (fmt == weights::DenseFormat::fp8) {
+    if (fmt == weights::QuantFormat::fp8) {
         seppia::kernels::dense::quantize_fp8_rows(bf16_dev, rows, cols, q_dst,
                                                   static_cast<float*>(s_dst), stream);
         return;
     }
-    SEPPIA_CHECK(fmt == weights::DenseFormat::int8,
+    SEPPIA_CHECK(fmt == weights::QuantFormat::int8,
                  "dflash2: only int8, fp8, and int4 quantization supported");
     seppia::kernels::dense::quantize_int8_rows(bf16_dev, rows, cols, static_cast<uint8_t*>(q_dst),
                                                static_cast<float*>(s_dst), stream);
 }
 
-weights::Dense load_nvfp4_matrix(const checkpoint::Bundle& bundle,
-                                 const model::Nvfp4DenseNames& names, int rows, int cols,
+weights::Dense load_nvfp4_matrix(const weights::checkpoint::Bundle& bundle,
+                                 const weights::Nvfp4DenseNames& names, int rows, int cols,
                                  WeightPass& pass) {
-    const checkpoint::TensorInfo& tw = bundle.require(names.weight);
-    const checkpoint::TensorInfo& ts = bundle.require(names.weight_scale);
-    const DenseSliceBytes slice = dense_slice_bytes(rows, cols, weights::DenseFormat::nvfp4);
+    const weights::checkpoint::TensorInfo& tw = bundle.require(names.weight);
+    const weights::checkpoint::TensorInfo& ts = bundle.require(names.weight_scale);
+    const DenseSliceBytes slice = dense_slice_bytes(rows, cols, weights::QuantFormat::nvfp4);
     SEPPIA_CHECK(tw.storage == weights::Storage::u8 && tw.bytes == slice.data_bytes,
                  "dflash2: nvfp4 weight size mismatch for " + names.weight);
     SEPPIA_CHECK(ts.storage == weights::Storage::fp8_e4m3 && ts.bytes == slice.scale_bytes,
                  "dflash2: nvfp4 scale size mismatch for " + names.weight_scale);
-    const model::Nvfp4DenseScales scales = model::read_nvfp4_dense_scales(bundle, names);
+    const weights::Nvfp4DenseScales scales = weights::read_nvfp4_dense_scales(bundle, names);
     void* w_dst = pass.heap.alloc(slice.data_bytes, 256);
     void* s_dst = pass.heap.alloc(slice.scale_bytes, 256);
     pass.raw(tw, w_dst);
@@ -192,25 +192,27 @@ weights::Dense load_nvfp4_matrix(const checkpoint::Bundle& bundle,
     out.scales = s_dst;
     out.rows = rows;
     out.cols = cols;
-    out.format = weights::DenseFormat::nvfp4;
+    out.format = weights::QuantFormat::nvfp4;
     out.global_scale = scales.global_scale;
-    out.act_scale = scales.act_scale;
-    out.nvfp4_act_mode = (scales.act_scale > 0.0f) ? weights::Nvfp4ActMode::auto_pick
-                                                   : weights::Nvfp4ActMode::a16_only;
+    out.act.scale = scales.act_scale;
+    if (scales.act_scale <= 0.0f) {
+        out.act.decode = weights::ActMode::a16;
+        out.act.prefill = weights::ActMode::a16;
+    }
     return out;
 }
 
 std::optional<weights::Dense> try_load_stacked_nvfp4(
-    const checkpoint::Bundle& bundle, std::span<const model::Nvfp4DenseNames> names_list,
+    const weights::checkpoint::Bundle& bundle, std::span<const weights::Nvfp4DenseNames> names_list,
     std::span<const int> row_counts, int cols, WeightPass& pass) {
     int total_rows = 0;
-    model::Nvfp4DenseScales ref{};
+    weights::Nvfp4DenseScales ref{};
     auto close_f32 = [](float a, float b) noexcept {
         return ((a == 0.0f) == (b == 0.0f)) &&
                std::fabs(a - b) <= 1e-7f * std::max(1.0f, std::fabs(b));
     };
     for (std::size_t i = 0; i < names_list.size(); ++i) {
-        const model::Nvfp4DenseScales s = model::read_nvfp4_dense_scales(bundle, names_list[i]);
+        const weights::Nvfp4DenseScales s = weights::read_nvfp4_dense_scales(bundle, names_list[i]);
         if (i == 0) {
             ref = s;
         } else if (!close_f32(s.global_scale, ref.global_scale) ||
@@ -220,16 +222,16 @@ std::optional<weights::Dense> try_load_stacked_nvfp4(
         total_rows += row_counts[i];
     }
     const DenseSliceBytes total_slice =
-        dense_slice_bytes(total_rows, cols, weights::DenseFormat::nvfp4);
+        dense_slice_bytes(total_rows, cols, weights::QuantFormat::nvfp4);
     auto* w_dst = static_cast<std::byte*>(pass.heap.alloc(total_slice.data_bytes, 256));
     auto* s_dst = static_cast<std::byte*>(pass.heap.alloc(total_slice.scale_bytes, 256));
     std::size_t w_off = 0;
     std::size_t s_off = 0;
     for (std::size_t i = 0; i < names_list.size(); ++i) {
-        const checkpoint::TensorInfo& tw = bundle.require(names_list[i].weight);
-        const checkpoint::TensorInfo& ts = bundle.require(names_list[i].weight_scale);
+        const weights::checkpoint::TensorInfo& tw = bundle.require(names_list[i].weight);
+        const weights::checkpoint::TensorInfo& ts = bundle.require(names_list[i].weight_scale);
         const DenseSliceBytes part =
-            dense_slice_bytes(row_counts[i], cols, weights::DenseFormat::nvfp4);
+            dense_slice_bytes(row_counts[i], cols, weights::QuantFormat::nvfp4);
         SEPPIA_CHECK(tw.storage == weights::Storage::u8 && tw.bytes == part.data_bytes,
                      "dflash2: nvfp4 stacked weight size mismatch for " + names_list[i].weight);
         SEPPIA_CHECK(ts.storage == weights::Storage::fp8_e4m3 && ts.bytes == part.scale_bytes,
@@ -245,17 +247,19 @@ std::optional<weights::Dense> try_load_stacked_nvfp4(
     out.scales = s_dst;
     out.rows = total_rows;
     out.cols = cols;
-    out.format = weights::DenseFormat::nvfp4;
+    out.format = weights::QuantFormat::nvfp4;
     out.global_scale = ref.global_scale;
-    out.act_scale = ref.act_scale;
-    out.nvfp4_act_mode = (ref.act_scale > 0.0f) ? weights::Nvfp4ActMode::auto_pick
-                                                : weights::Nvfp4ActMode::a16_only;
+    out.act.scale = ref.act_scale;
+    if (ref.act_scale <= 0.0f) {
+        out.act.decode = weights::ActMode::a16;
+        out.act.prefill = weights::ActMode::a16;
+    }
     return out;
 }
 
-weights::Dense load_raw_quant_stacked(std::span<const checkpoint::TensorInfo* const> entries,
+weights::Dense load_raw_quant_stacked(std::span<const weights::checkpoint::TensorInfo* const> entries,
                                       std::span<const int> row_counts, int cols,
-                                      weights::DenseFormat fmt, WeightPass& pass) {
+                                      weights::QuantFormat fmt, WeightPass& pass) {
     int total_rows = 0;
     for (std::size_t i = 0; i < entries.size(); ++i) {
         check_tensor_shape(*entries[i], {row_counts[i], cols});
@@ -274,10 +278,10 @@ weights::Dense load_raw_quant_stacked(std::span<const checkpoint::TensorInfo* co
     return weights::Dense{dst, nullptr, nullptr, nullptr, total_rows, cols, 0, fmt};
 }
 
-weights::Dense load_stacked_dense(const checkpoint::Bundle& bundle,
-                                  std::span<const checkpoint::TensorInfo* const> entries,
+weights::Dense load_stacked_dense(const weights::checkpoint::Bundle& bundle,
+                                  std::span<const weights::checkpoint::TensorInfo* const> entries,
                                   std::span<const int> row_counts, int cols,
-                                  weights::DenseFormat fmt, WeightPass& pass, int int4_group_elems = 128,
+                                  weights::QuantFormat fmt, WeightPass& pass, int int4_group_elems = 128,
                                   bool allow_raw_quant = true) {
     bool all_same_quant =
         allow_raw_quant && !entries.empty() && !weights::is_float_storage(entries[0]->storage);
@@ -285,7 +289,7 @@ weights::Dense load_stacked_dense(const checkpoint::Bundle& bundle,
         if (entries[i]->storage != entries[0]->storage) all_same_quant = false;
     }
     if (all_same_quant) {
-        if (const auto raw_fmt = model::storage_to_dense(entries[0]->storage); raw_fmt.has_value()) {
+        if (const auto raw_fmt = weights::storage_to_dense(entries[0]->storage); raw_fmt.has_value()) {
             return load_raw_quant_stacked(entries, row_counts, cols, *raw_fmt, pass);
         }
     }
@@ -298,7 +302,7 @@ weights::Dense load_stacked_dense(const checkpoint::Bundle& bundle,
     const DenseSliceBytes slice = dense_slice_bytes(total_rows, cols, fmt, int4_group_elems);
     const std::size_t bf16_bytes =
         static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols) * sizeof(uint16_t);
-    void* bf16_dst = fmt == weights::DenseFormat::bf16 ? pass.heap.alloc(slice.data_bytes)
+    void* bf16_dst = fmt == weights::QuantFormat::bf16 ? pass.heap.alloc(slice.data_bytes)
                                                         : pass.stage(bf16_bytes);
 
     std::size_t off_bytes = 0;
@@ -309,7 +313,7 @@ weights::Dense load_stacked_dense(const checkpoint::Bundle& bundle,
         off_bytes += part_bytes;
     }
 
-    if (fmt == weights::DenseFormat::bf16) {
+    if (fmt == weights::QuantFormat::bf16) {
         return weights::Dense{bf16_dst, nullptr, nullptr, nullptr, total_rows, cols, 0, fmt};
     }
     void* q_dst = pass.heap.alloc(slice.data_bytes, 256);
@@ -318,26 +322,26 @@ weights::Dense load_stacked_dense(const checkpoint::Bundle& bundle,
         quantize_dense_bf16(bf16_dst, total_rows, cols, fmt, int4_group_elems, q_dst, s_dst,
                             pass.io->stream);
     }
-    const int group_elems = (fmt == weights::DenseFormat::int4) ? int4_group_elems : 0;
+    const int group_elems = (fmt == weights::QuantFormat::int4) ? int4_group_elems : 0;
     return weights::Dense{q_dst, s_dst, nullptr, nullptr, total_rows, cols, group_elems, fmt};
 }
 
-weights::Dense load_dense_matrix(const checkpoint::Bundle& bundle, std::string_view logical_name,
-                                 int rows, int cols, weights::DenseFormat fallback_fmt,
+weights::Dense load_dense_matrix(const weights::checkpoint::Bundle& bundle, std::string_view logical_name,
+                                 int rows, int cols, weights::QuantFormat fallback_fmt,
                                  WeightPass& pass,
                                  int int4_group_elems = 128) {
     if (const auto nv = detect_nvfp4_module(bundle, logical_name); nv.has_value()) {
         return load_nvfp4_matrix(bundle, *nv, rows, cols, pass);
     }
-    const checkpoint::TensorInfo& ti = require_tensor(bundle, logical_name);
-    const checkpoint::TensorInfo* entries[1] = {&ti};
+    const weights::checkpoint::TensorInfo& ti = require_tensor(bundle, logical_name);
+    const weights::checkpoint::TensorInfo* entries[1] = {&ti};
     const int row_counts[1] = {rows};
     return load_stacked_dense(bundle, entries, row_counts, cols, fallback_fmt, pass, int4_group_elems);
 }
 
 constexpr int k_max_cb_chunk_rows = 16384;
 
-std::size_t codebook_quant_stage_bytes(int rows, int cols, weights::DenseFormat fmt) {
+std::size_t codebook_quant_stage_bytes(int rows, int cols, weights::QuantFormat fmt) {
     constexpr std::size_t k_align_bytes = 256;
     const std::size_t bf16_bytes =
         static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) * sizeof(uint16_t);
@@ -347,9 +351,9 @@ std::size_t codebook_quant_stage_bytes(int rows, int cols, weights::DenseFormat 
            math::align_up(s.scale_bytes, k_align_bytes);
 }
 
-weights::Dense load_codebook_to_host(const checkpoint::Bundle& bundle,
-                                     const checkpoint::TensorInfo& t, int rows, int cols,
-                                     weights::DenseFormat fmt, std::byte* host_data_dst,
+weights::Dense load_codebook_to_host(const weights::checkpoint::Bundle& bundle,
+                                     const weights::checkpoint::TensorInfo& t, int rows, int cols,
+                                     weights::QuantFormat fmt, std::byte* host_data_dst,
                                      std::byte* host_scale_dst, void* dev_data_dst,
                                      void* dev_scale_dst, cuda::DeviceBuffer& stage,
                                      cuda::Uploader& uploader, Stream stream) {
@@ -362,7 +366,7 @@ weights::Dense load_codebook_to_host(const checkpoint::Bundle& bundle,
         SEPPIA_CHECK(t.bytes == total_bf16_bytes, "dflash2: codebook byte size mismatch");
     }
 
-    if (fmt == weights::DenseFormat::bf16) {
+    if (fmt == weights::QuantFormat::bf16) {
         if (is_bf16_storage) {
             if (t.mapped != nullptr) {
                 uploader.read_host(host_data_dst, t.mapped, t.file_offset, total_bf16_bytes);
@@ -424,7 +428,7 @@ weights::Dense load_codebook_to_host(const checkpoint::Bundle& bundle,
         cuda::sync_setup(stream);
     }
 
-    const int group_elems = (fmt == weights::DenseFormat::int4) ? 128 : 0;
+    const int group_elems = (fmt == weights::QuantFormat::int4) ? 128 : 0;
     return weights::Dense{dev_data_dst, dev_scale_dst, nullptr, nullptr, rows, cols, group_elems,
                           fmt};
 }
@@ -434,8 +438,8 @@ struct Codebooks {
     weights::Dense succ{};
 };
 
-Codebooks load_codebooks(const Config& cfg, const checkpoint::Bundle& bundle,
-                         weights::DenseFormat fmt, const CodebookLayout& layout, bool host,
+Codebooks load_codebooks(const Config& cfg, const weights::checkpoint::Bundle& bundle,
+                         weights::QuantFormat fmt, const CodebookLayout& layout, bool host,
                          WeightPass& pass, std::byte* pinned = nullptr, std::byte* mapped = nullptr) {
     const auto load = [&](const char* key, std::size_t data_off, std::size_t scale_off) {
         const auto& t = require_tensor(bundle, key);
@@ -446,7 +450,7 @@ Codebooks load_codebooks(const Config& cfg, const checkpoint::Bundle& bundle,
                                       128, false);
         }
         check_tensor_shape(t, {rows, cols});
-        if (fmt != weights::DenseFormat::bf16) {
+        if (fmt != weights::QuantFormat::bf16) {
             pass.stage(codebook_quant_stage_bytes(std::min(rows, k_max_cb_chunk_rows), cols, fmt));
         }
         if (!pass.io) return weights::Dense{};
@@ -462,8 +466,8 @@ Codebooks load_codebooks(const Config& cfg, const checkpoint::Bundle& bundle,
                   layout.succ_scale_off_bytes)};
 }
 
-const __nv_bfloat16* load_bf16_tensor(const checkpoint::Bundle& bundle,
-                                      const checkpoint::TensorInfo& t,
+const __nv_bfloat16* load_bf16_tensor(const weights::checkpoint::Bundle& bundle,
+                                      const weights::checkpoint::TensorInfo& t,
                                       std::initializer_list<int64_t> want, WeightPass& pass) {
     check_tensor_shape(t, want);
     std::size_t elems = 1;
@@ -473,8 +477,8 @@ const __nv_bfloat16* load_bf16_tensor(const checkpoint::Bundle& bundle,
     return static_cast<const __nv_bfloat16*>(dst);
 }
 
-WeightSet load_weights(const Config& cfg, const checkpoint::Bundle& bundle,
-                       weights::DenseFormat format, const gpu::Facts& facts,
+WeightSet load_weights(const Config& cfg, const weights::checkpoint::Bundle& bundle,
+                       weights::QuantFormat format, const gpu::Facts& facts,
                        const gpu::Paths& paths, WeightPass& pass) {
     WeightSet out{};
     const int hidden = cfg.hidden_size;
@@ -485,45 +489,47 @@ WeightSet load_weights(const Config& cfg, const checkpoint::Bundle& bundle,
     const int conv_taps = cfg.conv_kernel_size;
     const int conv_proj_out = cfg.conv_proj_out();
 
-    const weights::DenseFormat ctx_proj_fmt =
-        (format == weights::DenseFormat::int8 && facts.has_fp8 && (tap_cols % 16) == 0 &&
+    const weights::QuantFormat ctx_proj_fmt =
+        (format == weights::QuantFormat::int8 && facts.has_fp8 && (tap_cols % 16) == 0 &&
          (hidden % 16) == 0 && (q_dim % 16) == 0 && (kv_dim % 16) == 0)
-            ? weights::DenseFormat::fp8
+            ? weights::QuantFormat::fp8
             : format;
     const bool use_int4_g32_heavy =
-        format != weights::DenseFormat::bf16 && (hidden % 128) == 0 && (q_dim % 128) == 0 &&
+        format != weights::QuantFormat::bf16 && (hidden % 128) == 0 && (q_dim % 128) == 0 &&
         (inter % 128) == 0;
-    const weights::DenseFormat float_heavy_fmt =
-        use_int4_g32_heavy ? weights::DenseFormat::int4 : format;
+    const weights::QuantFormat float_heavy_fmt =
+        use_int4_g32_heavy ? weights::QuantFormat::int4 : format;
     const int heavy_grp = use_int4_g32_heavy ? 32 : 128;
 
     const bool native_nvfp4_heavy =
         detect_nvfp4_module(bundle, "layers.0.mlp.down_proj.weight").has_value();
-    const weights::DenseFormat conv_proj_target =
+    const weights::QuantFormat conv_proj_target =
         native_nvfp4_heavy
-            ? ((facts.has_fp8 && format != weights::DenseFormat::bf16 &&
+            ? ((facts.has_fp8 && format != weights::QuantFormat::bf16 &&
                 (hidden % 16) == 0 && (conv_proj_out % 16) == 0)
-                   ? weights::DenseFormat::fp8
-                   : weights::DenseFormat::bf16)
+                   ? weights::QuantFormat::fp8
+                   : weights::QuantFormat::bf16)
             : format;
-    const weights::DenseFormat selector_proj_target =
-        native_nvfp4_heavy ? weights::DenseFormat::bf16 : format;
+    const weights::QuantFormat selector_proj_target =
+        native_nvfp4_heavy ? weights::QuantFormat::bf16 : format;
     const auto linear = [&](const weights::Dense& w) {
         return nn::Linear{w, nullptr, &facts, &paths, k_ctx_chunk_rows, k_blas_ws_bytes};
     };
-    const auto matrix = [&](const std::string& name, int rows, int cols, weights::DenseFormat fmt,
+    const auto matrix = [&](const std::string& name, int rows, int cols, weights::QuantFormat fmt,
                             int group = 128) {
         return linear(load_dense_matrix(bundle, name, rows, cols, fmt, pass, group));
     };
     const auto norm = [&](const std::string& name, int dim) {
-        return nn::RmsNorm<__nv_bfloat16>{
-            load_bf16_tensor(bundle, require_tensor(bundle, name), {dim}, pass), cfg.rms_norm_eps};
+        return nn::RmsNorm<Bf16>{
+            reinterpret_cast<const Bf16*>(
+                load_bf16_tensor(bundle, require_tensor(bundle, name), {dim}, pass)),
+            cfg.rms_norm_eps};
     };
     bool logged_nvfp4_mismatch = false;
     const auto stack = [&]<std::size_t N>(const std::array<std::string, N>& names,
-                                         const std::array<int, N>& rows, weights::DenseFormat fmt,
+                                         const std::array<int, N>& rows, weights::QuantFormat fmt,
                                          int group = 128) -> std::optional<weights::Dense> {
-        std::array<model::Nvfp4DenseNames, N> parts{};
+        std::array<weights::Nvfp4DenseNames, N> parts{};
         std::size_t native = 0;
         for (std::size_t i = 0; i < N; ++i) {
             if (const auto nv = detect_nvfp4_module(bundle, names[i])) {
@@ -541,7 +547,7 @@ WeightSet load_weights(const Config& cfg, const checkpoint::Bundle& bundle,
             }
             return stacked;
         }
-        std::array<const checkpoint::TensorInfo*, N> entries{};
+        std::array<const weights::checkpoint::TensorInfo*, N> entries{};
         for (std::size_t i = 0; i < N; ++i) {
             entries[i] = &require_tensor(bundle, names[i]);
             const auto first = entries[0]->storage;
@@ -587,7 +593,7 @@ WeightSet load_weights(const Config& cfg, const checkpoint::Bundle& bundle,
             ly.mlp.up = matrix(gu[1], inter, hidden, float_heavy_fmt, heavy_grp);
         }
         ly.mlp.fc2 = matrix(pfx + "mlp.down_proj.weight", hidden, inter, float_heavy_fmt, heavy_grp);
-        ly.mlp.act = nn::Activation::swiglu;
+        ly.mlp.act = Activation::swiglu;
         ly.mlp.chunk_rows = k_ctx_chunk_rows;
 
         if (conv_taps > 0) {
@@ -666,13 +672,13 @@ using Layout = std::vector<Candidate>;
 
 gpu::Paths draft_paths(const gpu::Facts& facts) {
     gpu::Paths paths{};
-    paths.l2_hints = facts.has_l2_evict_first ? gpu::L2HintMode::evict_first : gpu::L2HintMode::off;
-    paths.pdl = facts.has_pdl ? gpu::PdlMode::on : gpu::PdlMode::off;
+    paths.l2_evict_first = facts.has_l2_evict_first;
+    paths.pdl = facts.has_pdl;
     return paths;
 }
 
-bool supports_format(const Config& cfg, weights::DenseFormat format) noexcept {
-    using F = weights::DenseFormat;
+bool supports_format(const Config& cfg, weights::QuantFormat format) noexcept {
+    using F = weights::QuantFormat;
     return format == F::bf16 || format == F::int8 ||
            (format == F::int4 && cfg.hidden_size % 128 == 0 && cfg.q_dim() % 128 == 0 &&
             cfg.intermediate_size % 128 == 0);
@@ -696,7 +702,7 @@ ShortlistTierPlan shortlist_for(const Config& cfg, const PlacementInput& in, int
     const int override_rows = in.vocab_override;
     ShortlistMode mode = ShortlistMode::full;
     if (head.row_map == nullptr && override_rows <= 0) {
-        if (head.format == weights::DenseFormat::exl3) {
+        if (head.format == weights::QuantFormat::exl3) {
             const int max_tokens = in.effective_max_tokens(cfg);
             if (seppia::kernels::dense::exl3_supports_gemv_topk(head, max_tokens, cfg.selector_top_k)) {
                 mode = ShortlistMode::strips;
@@ -734,9 +740,9 @@ uint64_t source_id(const std::filesystem::path& path, const Config& cfg, const P
     return id;
 }
 
-Layout measure_layout(const Config& cfg, const checkpoint::Bundle& bundle,
+Layout measure_layout(const Config& cfg, const weights::checkpoint::Bundle& bundle,
                       const PlacementInput& in, int valid_vocab) {
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
     Layout out{};
     const auto tiers = shortlist_for(cfg, in, valid_vocab);
     const auto paths = draft_paths(in.facts);
@@ -821,7 +827,7 @@ const Candidate* re_admit(const Layout& layout, const draft::Placement& grant,
     return nullptr;
 }
 
-const Candidate* bind_choice(const Layout& layout, const Config& cfg, const checkpoint::Bundle& bundle,
+const Candidate* bind_choice(const Layout& layout, const Config& cfg, const weights::checkpoint::Bundle& bundle,
                              const PlacementInput& in, int valid_vocab, const draft::Placement& grant) {
     for (const auto& candidate : layout) {
         if (candidate.choice == grant) return &candidate;
@@ -840,18 +846,18 @@ const Candidate* bind_choice(const Layout& layout, const Config& cfg, const chec
     throw std::runtime_error("dflash2: placement does not match checkpoint, target or requested shape");
 }
 
-std::filesystem::path meta_path(const checkpoint::Meta& meta) {
+std::filesystem::path meta_path(const weights::checkpoint::Meta& meta) {
     return std::visit([](const auto& m) { return m.path; }, meta);
 }
 
 std::filesystem::path resolve_dflash2_path(const draft::Settings& settings,
                                            const std::filesystem::path& model_path) {
     if (settings.weights_path.has_value()) {
-        return meta_path(checkpoint::read_meta(*settings.weights_path));
+        return meta_path(weights::checkpoint::read_meta(*settings.weights_path));
     }
     if (auto discovered = discover_checkpoint(model_path)) return *discovered;
     if (is_dflash2_checkpoint(model_path)) {
-        return meta_path(checkpoint::read_meta(model_path));
+        return meta_path(weights::checkpoint::read_meta(model_path));
     }
     throw std::runtime_error(
         "dflash2: no DFlash2 checkpoint found; pass --drafter-path <dflash2-path>");
@@ -861,11 +867,11 @@ std::filesystem::path resolve_dflash2_path(const draft::Settings& settings,
 
 std::vector<draft::Placement> measure_placements(const PlacementInput& input) {
     PlacementInput in = input;
-    in.drafter_path = meta_path(checkpoint::read_meta(in.drafter_path));
+    in.drafter_path = meta_path(weights::checkpoint::read_meta(in.drafter_path));
     Config cfg = load_config(in.drafter_path);
     const int valid = prepare_config(cfg, in);
     if (!supports_format(cfg, in.format)) return {};
-    const checkpoint::Bundle bundle(in.drafter_path);
+    const weights::checkpoint::Bundle bundle(in.drafter_path);
     const auto layout = measure_layout(cfg, bundle, in, valid);
     std::vector<draft::Placement> choices;
     choices.reserve(layout.size());
@@ -878,11 +884,11 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                  const draft::SharedWeights& shared_weights, int max_ctx_tokens, Stream stream)
     : facts_(facts),
       use_cuda_graphs_(use_cuda_graphs),
-      weight_format_(settings.weight_format == weights::DenseFormat::int4
-                         ? weights::DenseFormat::int4
-                         : (settings.weight_format == weights::DenseFormat::int8
-                                ? weights::DenseFormat::int8
-                                : weights::DenseFormat::bf16)),
+      weight_format_(settings.weight_format == weights::QuantFormat::int4
+                         ? weights::QuantFormat::int4
+                         : (settings.weight_format == weights::QuantFormat::int8
+                                ? weights::QuantFormat::int8
+                                : weights::QuantFormat::bf16)),
       min_confidence_((settings.min_confidence_explicit ||
                        std::fabs(settings.min_confidence - 0.8f) > 1e-6f)
                           ? settings.min_confidence
@@ -914,7 +920,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     }
     if (!supports_format(cfg_, weight_format_)) {
         SEPPIA_CHECK(!grant, "dflash2: unsupported planned weight format");
-        weight_format_ = weights::DenseFormat::int8;
+        weight_format_ = weights::QuantFormat::int8;
         perf::state().note("dflash2_int4_align_fallback", "unaligned drafter dims; fell back to int8");
     }
     base_max_tokens_ = (settings.max_tokens_explicit || settings.max_tokens != draft::Settings{}.max_tokens)
@@ -938,7 +944,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         .vocab_override = settings.vocab_override,
     };
     valid_vocab_ = prepare_config(cfg_, in);
-    const checkpoint::Bundle bundle(ckpt_path);
+    const weights::checkpoint::Bundle bundle(ckpt_path);
     const auto layout = measure_layout(cfg_, bundle, in, valid_vocab_);
     const auto* selected = grant ? bind_choice(layout, cfg_, bundle, in, valid_vocab_, *grant)
                                  : choose_direct(layout, free_above_floor, settings.host_codebooks);
@@ -1078,7 +1084,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     drain_guard.disarm();
 
     std::string exl3_note;
-    if (shared_.unembed.format == weights::DenseFormat::exl3) {
+    if (shared_.unembed.format == weights::QuantFormat::exl3) {
         if (exl3_strip_mode_) {
             exl3_note = ", exl3_strips=";
             for (int t = 0; t < num_tiers_; ++t) {
@@ -1139,7 +1145,7 @@ void DFlash2::init_shortlist(const ShortlistTierPlan& plan, CompactQ4 chosen, St
     num_tiers_ = plan.count;
     const int pruned_tiers = plan.count - 1;
     const int vocab = plan.vocabs[static_cast<std::size_t>(pruned_tiers)];
-    const bool is_exl3 = shared_.unembed.format == weights::DenseFormat::exl3;
+    const bool is_exl3 = shared_.unembed.format == weights::QuantFormat::exl3;
     if (pruned_tiers == 0) {
         const int strips = is_exl3 ? std::min(shared_.unembed.rows / 128, (vocab - 1) / 128 + 1) : 0;
         auto* map = is_exl3 ? nullptr : const_cast<int32_t*>(shared_.unembed.row_map);

@@ -6,7 +6,7 @@
 #include "core/perf.h"
 #include "models/common/hybrid.h"
 #include "models/common/spec/suffix.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -23,7 +23,7 @@ namespace {
 constexpr std::size_t k_align_bytes = k_mtp_pool_align_bytes;
 
 std::size_t aligned_offset(Bump& bump, std::size_t bytes) noexcept {
-    return model::bump_offset(bump, bytes, k_align_bytes);
+    return weights::bump_offset(bump, bytes, k_align_bytes);
 }
 
 bool same_plane_bytes(const MtpPlaneBytes& a, const MtpPlaneBytes& b) noexcept {

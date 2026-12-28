@@ -1299,8 +1299,8 @@ void test_vision_vram_guard_reclaim_order(const GpuContext& ctx) {
         kernels::Expert ex{};
         ex.w13 = h_w13.data();
         ex.w2 = h_w2.data();
-        ex.w13_format = kernels::ExpertFormat::mxfp4;
-        ex.w2_format = kernels::ExpertFormat::mxfp4;
+        ex.w13_format = kernels::QuantFormat::mxfp4;
+        ex.w2_format = kernels::QuantFormat::mxfp4;
         ex.gate_up = kernels::GateUpLayout::interleaved;
         ex.w13_layout = kernels::ExpertLayout::row_major;
         ex.w2_layout = kernels::ExpertLayout::row_major;

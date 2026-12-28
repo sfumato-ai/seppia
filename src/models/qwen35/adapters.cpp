@@ -3,7 +3,7 @@
 #include "core/checked.h"
 #include "models/common/adapter_stage.h"
 #include "models/common/footprint.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #include "models/qwen35/arch.h"
 
 #include <cstdint>
@@ -19,29 +19,7 @@ namespace {
 constexpr std::uint32_t k_layer_bit_full = 1u << 0;
 constexpr std::uint32_t k_layer_bit_gdn = 1u << 1;
 
-std::optional<lora::Alias> resolve_qwen35_alias(const void* ctx, std::string_view raw_key) {
-    const auto& table = *static_cast<const lora::AliasTable*>(ctx);
-    auto resolved = table.resolve(raw_key);
-    if (!resolved || table.is_gguf) return resolved;
-    constexpr std::string_view k_exps_sfx = "_exps.weight";
-    if (resolved->target_key.ends_with(k_exps_sfx)) {
-        const std::string_view key = lora::strip_prefixes(lora::strip_weight_suffix(raw_key));
-        int il = 0;
-        std::string_view part;
-        if (lora::parse_layer_key(key, table.num_layers, il, part)) {
-            const auto dot = resolved->target_key.rfind('.');
-            const auto prev = dot != std::string::npos ? resolved->target_key.rfind('.', dot - 1)
-                                                       : std::string::npos;
-            if (prev != std::string::npos) {
-                resolved->target_key =
-                    "blk." + std::to_string(il) + resolved->target_key.substr(prev);
-            }
-        }
-    }
-    return resolved;
-}
-
-lora::AliasTable build_alias_table(const checkpoint::Bundle& bundle, bool gguf,
+lora::AliasTable build_alias_table(const weights::checkpoint::Bundle& bundle, bool gguf,
                                    const std::string& hf_prefix, const std::string& embed_name,
                                    const std::string& head_name, int num_layers, int full_iv,
                                    int q_rows, int kv_rows, int gdn_qkv_dim, int gdn_v_heads) {
@@ -50,9 +28,11 @@ lora::AliasTable build_alias_table(const checkpoint::Bundle& bundle, bool gguf,
     t.is_gguf = gguf;
     t.hf_prefix = hf_prefix;
     t.num_layers = num_layers;
-    t.layer_kind_bit = [full_iv](int il) noexcept -> std::uint32_t {
-        return is_full_layer(il, full_iv) ? k_layer_bit_full : k_layer_bit_gdn;
-    };
+    t.layer_kinds.resize(static_cast<std::size_t>(std::max(0, num_layers)));
+    for (int il = 0; il < num_layers; ++il) {
+        t.layer_kinds[static_cast<std::size_t>(il)] =
+            is_full_layer(il, full_iv) ? k_layer_bit_full : k_layer_bit_gdn;
+    }
     t.globals = {
         {"lm_head", head_name, 0, false},
         {"output", head_name, 0, false},
@@ -117,6 +97,7 @@ lora::AliasTable build_alias_table(const checkpoint::Bundle& bundle, bool gguf,
             .alias = std::string(alias),
             .gguf_name = std::string(leaf),
             .hf_name = std::string(leaf),
+            .force_gguf_prefix = true,
         });
     };
     add_expert("ffn_gate_exps", "ffn_gate_exps.weight");
@@ -131,7 +112,7 @@ lora::AliasTable build_alias_table(const checkpoint::Bundle& bundle, bool gguf,
     return t;
 }
 
-std::vector<lora::Linear> collect_dense_linears(const checkpoint::Bundle& bundle, bool gguf,
+std::vector<lora::Linear> collect_dense_linears(const weights::checkpoint::Bundle& bundle, bool gguf,
                                                 const std::string& hf_prefix,
                                                 const std::string& embed_name,
                                                 const std::string& head_name,
@@ -145,7 +126,7 @@ std::vector<lora::Linear> collect_dense_linears(const checkpoint::Bundle& bundle
         gdn_v_heads * (model.gdn_head_dim > 0 ? model.gdn_head_dim : k_gdn_head_dim);
     auto add = [&](std::string name, int rows, int cols) {
         if (bundle.contains(name) ||
-            (!gguf && model::detect_ct_nvfp4(bundle, lora::strip_weight_suffix(name)).has_value())) {
+            (!gguf && weights::detect_ct_nvfp4(bundle, lora::strip_weight_suffix(name)).has_value())) {
             out.push_back(lora::Linear{std::move(name), rows, cols});
         }
     };
@@ -203,14 +184,14 @@ std::vector<lora::Linear> collect_dense_linears(const checkpoint::Bundle& bundle
 
 }  // namespace
 
-lora::Stack open_adapters(const checkpoint::Bundle& bundle, const ModelConfig& model,
+lora::Stack open_adapters(const weights::checkpoint::Bundle& bundle, const ModelConfig& model,
                           lora::AdapterFiles files, bool embed_host) {
     const bool gguf = bundle.container() == weights::Container::gguf;
-    const std::string prefix = gguf ? std::string{} : models::detect_hf_prefix(bundle);
+    const std::string prefix = gguf ? std::string{} : weights::detect_hf_prefix(bundle);
     const std::string embed = gguf ? std::string("token_embd.weight") : prefix + "embed_tokens.weight";
-    const std::string head = model::output_weight_name(
+    const std::string head = weights::output_weight_name(
         gguf, prefix, embed,
-        [&](std::string_view name) { return model::has_dense_weight(bundle, name); });
+        [&](std::string_view name) { return weights::has_dense_weight(bundle, name); });
     const int full_iv = effective_full_interval(model);
     const int gdn_k = model.gdn_k_heads > 0 ? model.gdn_k_heads : k_gdn_k_heads;
     const int gdn_v = model.gdn_v_heads > 0 ? model.gdn_v_heads : k_gdn_v_heads;
@@ -220,18 +201,15 @@ lora::Stack open_adapters(const checkpoint::Bundle& bundle, const ModelConfig& m
     const int kv_rows = checked::narrow<int>(checked::mul(model.kv_heads, model.head_dim));
     const int gdn_qkv_dim = checked::narrow<int>(checked::mul(gdn_heads, gdn_hd));
 
-    const lora::AliasTable aliases = build_alias_table(
+    lora::AliasTable aliases = build_alias_table(
         bundle, gguf, prefix, embed, head, model.num_layers, full_iv, q_rows, kv_rows, gdn_qkv_dim,
         gdn_v);
+    if (const auto* file = bundle.gguf()) {
+        aliases.expected_arch = file->kv_string("general.architecture").value_or("");
+    }
     const auto linears = collect_dense_linears(bundle, gguf, prefix, embed, head, model, full_iv,
                                                q_rows, kv_rows, gdn_qkv_dim, gdn_v, embed_host);
-    lora::KeyOps policy{};
-    policy.ctx = &aliases;
-    policy.alias = &resolve_qwen35_alias;
-    if (const auto* file = bundle.gguf()) {
-        policy.expected_arch = file->kv_string("general.architecture").value_or("");
-    }
-    return lora::open_folded(files, linears, std::move(policy));
+    return lora::open_folded(files, linears, &aliases);
 }
 
 }  // namespace seppia::models::qwen35

@@ -1,14 +1,14 @@
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "core/convert.h"
-#include "core/gguf.h"
+#include "weights/io/gguf.h"
 #include "core/os.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "gguf_writer.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/spec/auto_budget.h"
 #include "models/common/spec/round.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #ifdef SEPPIA_HAS_CUDA
 #include "kernels/dense/dense.h"
 #include "models/common/dflash2.h"
@@ -260,8 +260,8 @@ void test_checkpoint_detection() {
 }
 
 void test_codebook_layout_and_vram_policy() {
-    const CodebookLayout i4 = plan_codebook_layout(248320, 256, weights::DenseFormat::int4);
-    const CodebookLayout i8 = plan_codebook_layout(248320, 256, weights::DenseFormat::int8);
+    const CodebookLayout i4 = plan_codebook_layout(248320, 256, weights::QuantFormat::int4);
+    const CodebookLayout i8 = plan_codebook_layout(248320, 256, weights::QuantFormat::int8);
     SEPPIA_TEST_EQ(i4.total_bytes, std::size_t{65556480});
     SEPPIA_TEST_EQ(i8.total_bytes, std::size_t{129126400});
     const double i4_mib = static_cast<double>(i4.total_bytes) / (1024.0 * 1024.0);
@@ -473,7 +473,7 @@ void test_shortlist_layout_boundaries() {
 void test_shortlist_map_payloads() {
     const auto cfg = parse_config_json(k_qwen4_dflash2_json);
     const auto baseline = estimate_dflash2_runtime_footprint(
-        cfg, weights::DenseFormat::int8, ShortlistMode::full);
+        cfg, weights::QuantFormat::int8, ShortlistMode::full);
     for (int vocab : {45568, 45569, 86016, 86017, 102400, 102401, 151551, 151552, 151553,
                       200704, 212992, 248320}) {
         for (const auto mode : {ShortlistMode::full, ShortlistMode::rows,
@@ -481,7 +481,7 @@ void test_shortlist_map_payloads() {
             const bool strips = mode == ShortlistMode::strips;
             const auto plan = plan_shortlist_tiers(vocab, 16, 2048, 0, mode);
             const auto rf = estimate_dflash2_runtime_footprint(
-                cfg, weights::DenseFormat::int8, mode, 0, vocab);
+                cfg, weights::QuantFormat::int8, mode, 0, vocab);
             SEPPIA_TEST_EQ(rf.bytes - baseline.bytes, plan.map_bytes());
             SEPPIA_TEST_EQ(plan.hot_pin_bytes(),
                            static_cast<std::size_t>(plan.count - 1) * (strips ? 512u : 2048u));
@@ -537,7 +537,7 @@ void write_placement_checkpoint(const test::TempDir& dir, int vocab, int rank, i
         R"(,"dflash_config":{"block_size":8,"target_layer_ids":[0],"mask_token_id":1,)"
         R"("selector_rank":)" + std::to_string(rank) + R"(,"selector_top_k":16}})");
     std::vector<std::byte> data(static_cast<std::size_t>(std::max(vocab * rank, 512 * hidden)) * 2u);
-    std::vector<safetensors::WriteTensor> tensors;
+    std::vector<weights::safetensors::WriteTensor> tensors;
     const auto add = [&](const char* name, std::vector<int64_t> shape) {
         std::size_t bytes = 2;
         for (auto dim : shape) bytes *= static_cast<std::size_t>(dim);
@@ -578,7 +578,7 @@ void write_placement_checkpoint(const test::TempDir& dir, int vocab, int rank, i
     dense("mlp.gate_proj", 512, hidden);
     dense("mlp.up_proj", 512, hidden, true);
     dense("mlp.down_proj", hidden, 512);
-    safetensors::write_file(dir.child("model.safetensors"), tensors);
+    weights::safetensors::write_file(dir.child("model.safetensors"), tensors);
 }
 
 void check_rejected_grant(const PlacementInput& in, draft::Placement choice) {
@@ -603,7 +603,7 @@ void check_rejected_grant(const PlacementInput& in, draft::Placement choice) {
 }
 
 void test_measured_placements() {
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
     constexpr int k_vocab = 202752;
     constexpr int k_rank = 8;
     test::TempDir dir("dflash2_placements");
@@ -739,7 +739,7 @@ void test_measured_placements() {
                 SEPPIA_TEST_EQ(planned[5].device_bytes, full_choices[1].device_bytes);
             }
             in.unembed.data = k_weight;
-            if (weights::dense_spec(fmt).needs_scales) in.unembed.scales = k_weight;
+            if (weights::format_spec(fmt).needs_scales) in.unembed.scales = k_weight;
             SEPPIA_TEST_CHECK(measure_placements(in) == planned);
             in.unembed.data = in.unembed.scales = nullptr;
         }
@@ -797,7 +797,7 @@ void test_measured_placements() {
 }
 
 void test_codebook_placement_boundaries() {
-    using F = weights::DenseFormat;
+    using F = weights::QuantFormat;
     const auto align = [](std::size_t n, std::size_t size = 256) {
         return ((n + size - 1) / size) * size;
     };
@@ -843,7 +843,7 @@ void test_nn_ctx_measure_sizing() {
     const auto* aligned_ptr = reinterpret_cast<const void*>(std::uintptr_t{0x1000});
     const auto* unaligned_ptr = reinterpret_cast<const void*>(std::uintptr_t{0x1002});
     auto make_unembed = [&](int rows, int cols,
-                            weights::DenseFormat fmt = weights::DenseFormat::bf16,
+                            weights::QuantFormat fmt = weights::QuantFormat::bf16,
                             const void* ptr = nullptr) {
         return weights::Dense{ptr, nullptr, nullptr, nullptr, rows, cols, 0, fmt};
     };
@@ -851,17 +851,17 @@ void test_nn_ctx_measure_sizing() {
     const Config cfg = parse_config_json(k_inkling_dflash2_json);
     const weights::Dense ink_unembed = make_unembed(200064, cfg.hidden_size);
     const std::size_t draft_bf16 =
-        measure_draft_scratch_bytes(cfg, weights::DenseFormat::bf16, ink_unembed);
+        measure_draft_scratch_bytes(cfg, weights::QuantFormat::bf16, ink_unembed);
     const std::size_t draft_int8 =
-        measure_draft_scratch_bytes(cfg, weights::DenseFormat::int8, ink_unembed);
+        measure_draft_scratch_bytes(cfg, weights::QuantFormat::int8, ink_unembed);
     const std::size_t draft_int4 =
-        measure_draft_scratch_bytes(cfg, weights::DenseFormat::int4, ink_unembed);
+        measure_draft_scratch_bytes(cfg, weights::QuantFormat::int4, ink_unembed);
     const std::size_t commit_bf16 =
-        measure_commit_scratch_bytes(cfg, weights::DenseFormat::bf16, k_ctx_chunk_rows);
+        measure_commit_scratch_bytes(cfg, weights::QuantFormat::bf16, k_ctx_chunk_rows);
     const std::size_t commit_int8 =
-        measure_commit_scratch_bytes(cfg, weights::DenseFormat::int8, k_ctx_chunk_rows);
+        measure_commit_scratch_bytes(cfg, weights::QuantFormat::int8, k_ctx_chunk_rows);
     const std::size_t commit_int4 =
-        measure_commit_scratch_bytes(cfg, weights::DenseFormat::int4, k_ctx_chunk_rows);
+        measure_commit_scratch_bytes(cfg, weights::QuantFormat::int4, k_ctx_chunk_rows);
 
     SEPPIA_TEST_CHECK(draft_bf16 > (256u << 10) && draft_bf16 < (8u << 20));
     SEPPIA_TEST_CHECK(draft_int8 == draft_bf16);
@@ -872,8 +872,8 @@ void test_nn_ctx_measure_sizing() {
     SEPPIA_TEST_EQ(draft_bf16 % 256u, std::size_t{0});
     SEPPIA_TEST_EQ(commit_int8 % 256u, std::size_t{0});
 
-    for (weights::DenseFormat fmt : {weights::DenseFormat::bf16, weights::DenseFormat::fp8,
-                                     weights::DenseFormat::int8}) {
+    for (weights::QuantFormat fmt : {weights::QuantFormat::bf16, weights::QuantFormat::fp8,
+                                     weights::QuantFormat::int8}) {
         const weights::Dense w_o{nullptr, nullptr, nullptr, nullptr, 2304, 4096, 0, fmt};
         const weights::Dense w_d{nullptr, nullptr, nullptr, nullptr, 2304, 6912, 0, fmt};
         const weights::Dense w_h{nullptr, nullptr, nullptr, nullptr, 200064, 2304, 0, fmt};
@@ -890,33 +890,33 @@ void test_nn_ctx_measure_sizing() {
 
     const Config q4_cfg = parse_config_json(k_qwen4_dflash2_json);
     const std::size_t q4_draft_bf16 = measure_draft_scratch_bytes(
-        q4_cfg, weights::DenseFormat::bf16, make_unembed(248320, q4_cfg.hidden_size));
+        q4_cfg, weights::QuantFormat::bf16, make_unembed(248320, q4_cfg.hidden_size));
     const std::size_t q4_draft_q6k = measure_draft_scratch_bytes(
-        q4_cfg, weights::DenseFormat::bf16,
-        make_unembed(248320, q4_cfg.hidden_size, weights::DenseFormat::q6_k, aligned_ptr));
+        q4_cfg, weights::QuantFormat::bf16,
+        make_unembed(248320, q4_cfg.hidden_size, weights::QuantFormat::q6_k, aligned_ptr));
     const std::size_t q4_commit_bf16 =
-        measure_commit_scratch_bytes(q4_cfg, weights::DenseFormat::bf16, k_ctx_chunk_rows);
+        measure_commit_scratch_bytes(q4_cfg, weights::QuantFormat::bf16, k_ctx_chunk_rows);
     const std::size_t q4_commit_int8 =
-        measure_commit_scratch_bytes(q4_cfg, weights::DenseFormat::int8, k_ctx_chunk_rows);
+        measure_commit_scratch_bytes(q4_cfg, weights::QuantFormat::int8, k_ctx_chunk_rows);
     SEPPIA_TEST_CHECK(q4_draft_bf16 > (256u << 10) && q4_draft_bf16 < (8u << 20));
     SEPPIA_TEST_CHECK(q4_draft_q6k > (256u << 10) && q4_draft_q6k < (4u << 20));
     SEPPIA_TEST_CHECK(q4_commit_bf16 > (4u << 20) && q4_commit_bf16 < (64u << 20));
     SEPPIA_TEST_CHECK(q4_commit_int8 >= q4_commit_bf16 && q4_commit_int8 < (128u << 20));
 
-    for (weights::DenseFormat fmt : {weights::DenseFormat::bf16, weights::DenseFormat::fp8,
-                                     weights::DenseFormat::int8}) {
+    for (weights::QuantFormat fmt : {weights::QuantFormat::bf16, weights::QuantFormat::fp8,
+                                     weights::QuantFormat::int8}) {
         const weights::Dense w_h{nullptr, nullptr, nullptr, nullptr, 248320, 2048, 0, fmt};
         SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv_topk(w_h, 7, 16));
     }
     const weights::Dense w_q6k{nullptr, nullptr, nullptr, nullptr, 248320, 2048, 0,
-                               weights::DenseFormat::q6_k};
+                               weights::QuantFormat::q6_k};
     SEPPIA_TEST_CHECK(!seppia::kernels::dense::supports_gemv_topk(w_q6k, 7, 16));
     SEPPIA_TEST_CHECK(dflash2::kernels::supports_q6k_lm_head_topk(w_q6k, 7, 16));
     SEPPIA_TEST_CHECK(dflash2::kernels::supports_q6k_lm_head_topk(w_q6k, 64, 16));
     SEPPIA_TEST_CHECK(!dflash2::kernels::supports_q6k_lm_head_topk(w_q6k, 65, 16));
     SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv(w_q6k, 7));
     const weights::Dense w_i4{nullptr, nullptr, nullptr, nullptr, 2048, 10240, 128,
-                              weights::DenseFormat::int4};
+                              weights::QuantFormat::int4};
     SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4, 8));
     SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4, 32));
     SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4, 64));
@@ -925,21 +925,21 @@ void test_nn_ctx_measure_sizing() {
     SEPPIA_TEST_CHECK(
         !dflash2::kernels::supports_int4_gemv(w_i4, dflash2::k_max_batch_draft_rows + 1));
     const weights::Dense w_fc1_g128{nullptr, nullptr, nullptr, nullptr, 13824, 2304, 128,
-                                    weights::DenseFormat::int4};
+                                    weights::QuantFormat::int4};
     const weights::Dense w_fc1_g32{nullptr, nullptr, nullptr, nullptr, 12288, 2048, 32,
-                                   weights::DenseFormat::int4};
+                                   weights::QuantFormat::int4};
     const weights::Dense w_fc1_odd{nullptr, nullptr, nullptr, nullptr, 1025, 2048, 128,
-                                   weights::DenseFormat::int4};
+                                   weights::QuantFormat::int4};
     SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv_swiglu(w_fc1_g128, 7));
     SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv_swiglu(w_fc1_g32, 32));
     SEPPIA_TEST_CHECK(!dflash2::kernels::supports_int4_gemv_swiglu(w_fc1_odd, 7));
 
     const auto* dummy_map = reinterpret_cast<const int32_t*>(std::uintptr_t{0x2000});
     for (int cols : {2048, 2304, 3072}) {
-        for (weights::DenseFormat fmt :
-             {weights::DenseFormat::bf16, weights::DenseFormat::fp8, weights::DenseFormat::int8,
-              weights::DenseFormat::q8_0, weights::DenseFormat::q4_k, weights::DenseFormat::q6_k,
-              weights::DenseFormat::nvfp4}) {
+        for (weights::QuantFormat fmt :
+             {weights::QuantFormat::bf16, weights::QuantFormat::fp8, weights::QuantFormat::int8,
+              weights::QuantFormat::q8_0, weights::QuantFormat::q4_k, weights::QuantFormat::q6_k,
+              weights::QuantFormat::nvfp4}) {
             const weights::Dense w_h{nullptr, nullptr, nullptr, nullptr, 200064, cols, 0, fmt};
             SEPPIA_TEST_CHECK(dflash2::kernels::supports_compact_q4_head(w_h));
             SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(w_h, 1, 16));
@@ -957,82 +957,82 @@ void test_nn_ctx_measure_sizing() {
             SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(w_mapped, 7, 32));
         }
     }
-    for (weights::DenseFormat fmt : {weights::DenseFormat::bf16, weights::DenseFormat::fp8,
-                                     weights::DenseFormat::int8}) {
+    for (weights::QuantFormat fmt : {weights::QuantFormat::bf16, weights::QuantFormat::fp8,
+                                     weights::QuantFormat::int8}) {
         const weights::Dense w_3072{nullptr, nullptr, nullptr, nullptr, 262144, 3072, 0, fmt};
         SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv_topk(w_3072, 7, 32));
         SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv_topk(w_3072, 15, 32));
     }
-    for (weights::DenseFormat fmt :
-         {weights::DenseFormat::q8_0, weights::DenseFormat::q4_k, weights::DenseFormat::q6_k}) {
+    for (weights::QuantFormat fmt :
+         {weights::QuantFormat::q8_0, weights::QuantFormat::q4_k, weights::QuantFormat::q6_k}) {
         weights::Dense w_s8{nullptr, nullptr, nullptr, nullptr, 200064, 2304, 0, fmt};
         w_s8.layout = weights::DenseLayout::s8tc_16x32;
         SEPPIA_TEST_CHECK(dflash2::kernels::supports_compact_q4_head(w_s8));
         SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(w_s8, 7, 16));
     }
     const weights::Dense w_bad_cols{nullptr, nullptr, nullptr, nullptr, 200064, 2032, 0,
-                                    weights::DenseFormat::bf16};
+                                    weights::QuantFormat::bf16};
     SEPPIA_TEST_CHECK(!dflash2::kernels::supports_compact_q4_head(w_bad_cols));
     const weights::Dense w_bad_kquant{nullptr, nullptr, nullptr, nullptr, 200064, 224, 0,
-                                      weights::DenseFormat::q6_k};
+                                      weights::QuantFormat::q6_k};
     SEPPIA_TEST_CHECK(!dflash2::kernels::supports_compact_q4_head(w_bad_kquant));
 
     const std::size_t ink_q4_scratch = measure_draft_scratch_bytes(
-        cfg, weights::DenseFormat::bf16, ink_unembed, 200064, false, 0, 0, 0, true);
+        cfg, weights::QuantFormat::bf16, ink_unembed, 200064, false, 0, 0, 0, true);
     SEPPIA_TEST_CHECK(ink_q4_scratch >= draft_bf16 && ink_q4_scratch < (8u << 20));
 
     const weights::Dense w_q6k_aligned =
-        make_unembed(248320, 2048, weights::DenseFormat::q6_k, aligned_ptr);
+        make_unembed(248320, 2048, weights::QuantFormat::q6_k, aligned_ptr);
     const weights::Dense w_q6k_unaligned =
-        make_unembed(248320, 2048, weights::DenseFormat::q6_k, unaligned_ptr);
+        make_unembed(248320, 2048, weights::QuantFormat::q6_k, unaligned_ptr);
     const std::size_t q4_draft_q6k_aligned =
-        measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::bf16, w_q6k_aligned, 248320);
+        measure_draft_scratch_bytes(q4_cfg, weights::QuantFormat::bf16, w_q6k_aligned, 248320);
     const std::size_t q4_draft_q6k_unaligned =
-        measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::bf16, w_q6k_unaligned, 248320);
+        measure_draft_scratch_bytes(q4_cfg, weights::QuantFormat::bf16, w_q6k_unaligned, 248320);
     SEPPIA_TEST_EQ(q4_draft_q6k_aligned, q4_draft_q6k);
     SEPPIA_TEST_CHECK(q4_draft_q6k_unaligned > q4_draft_q6k_aligned);
 
-    const weights::Dense w_q8 = make_unembed(248320, 2048, weights::DenseFormat::q8_0, aligned_ptr);
+    const weights::Dense w_q8 = make_unembed(248320, 2048, weights::QuantFormat::q8_0, aligned_ptr);
     const std::size_t q4_draft_q8_full =
-        measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::bf16, w_q8, 248320);
+        measure_draft_scratch_bytes(q4_cfg, weights::QuantFormat::bf16, w_q8, 248320);
     const std::size_t q4_draft_q8_default =
-        measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::bf16, w_q8);
+        measure_draft_scratch_bytes(q4_cfg, weights::QuantFormat::bf16, w_q8);
     const std::size_t q4_draft_q8_pruned =
-        measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::bf16, w_q8, 151936);
+        measure_draft_scratch_bytes(q4_cfg, weights::QuantFormat::bf16, w_q8, 151936);
     SEPPIA_TEST_EQ(q4_draft_q8_default, q4_draft_q8_full);
     SEPPIA_TEST_CHECK(q4_draft_q8_pruned < q4_draft_q8_full);
 
     constexpr std::size_t k_max_draft_ws = std::size_t{64} << 20;
     static constexpr int32_t k_dummy_row_map = 0;
-    for (weights::DenseFormat fmt :
-         {weights::DenseFormat::bf16, weights::DenseFormat::fp8, weights::DenseFormat::int8,
-          weights::DenseFormat::q8_0, weights::DenseFormat::q4_k, weights::DenseFormat::q5_k,
-          weights::DenseFormat::q6_k, weights::DenseFormat::nvfp4, weights::DenseFormat::mxfp8,
-          weights::DenseFormat::mxfp8_block32, weights::DenseFormat::fp8_block}) {
+    for (weights::QuantFormat fmt :
+         {weights::QuantFormat::bf16, weights::QuantFormat::fp8, weights::QuantFormat::int8,
+          weights::QuantFormat::q8_0, weights::QuantFormat::q4_k, weights::QuantFormat::q5_k,
+          weights::QuantFormat::q6_k, weights::QuantFormat::nvfp4, weights::QuantFormat::mxfp8,
+          weights::QuantFormat::mxfp8_block32, weights::QuantFormat::fp8_block}) {
         weights::Dense w = make_unembed(248320, 2048, fmt, aligned_ptr);
-        if (fmt == weights::DenseFormat::fp8 || fmt == weights::DenseFormat::int8 ||
-            fmt == weights::DenseFormat::nvfp4 || fmt == weights::DenseFormat::mxfp8 ||
-            fmt == weights::DenseFormat::mxfp8_block32 || fmt == weights::DenseFormat::fp8_block) {
+        if (fmt == weights::QuantFormat::fp8 || fmt == weights::QuantFormat::int8 ||
+            fmt == weights::QuantFormat::nvfp4 || fmt == weights::QuantFormat::mxfp8 ||
+            fmt == weights::QuantFormat::mxfp8_block32 || fmt == weights::QuantFormat::fp8_block) {
             w.scales = aligned_ptr;
         }
         const std::size_t solo_ws =
-            measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::int8, w, 248320);
+            measure_draft_scratch_bytes(q4_cfg, weights::QuantFormat::int8, w, 248320);
         const std::size_t batch_ws = measure_draft_scratch_bytes(
-            q4_cfg, weights::DenseFormat::int8, w, 248320, false, 0, 4, 16, false);
+            q4_cfg, weights::QuantFormat::int8, w, 248320, false, 0, 4, 16, false);
         SEPPIA_TEST_CHECK(solo_ws < k_max_draft_ws);
         SEPPIA_TEST_CHECK(batch_ws < k_max_draft_ws);
 
         weights::Dense mapped_w = w;
         mapped_w.row_map = &k_dummy_row_map;
         const std::size_t mapped_ws = measure_draft_scratch_bytes(
-            q4_cfg, weights::DenseFormat::int8, mapped_w, 32768, false, 0, 4, 16, false);
+            q4_cfg, weights::QuantFormat::int8, mapped_w, 32768, false, 0, 4, 16, false);
         SEPPIA_TEST_CHECK(mapped_ws < k_max_draft_ws);
 
         if (w.scales != nullptr) {
             weights::Dense no_scale_w = w;
             no_scale_w.scales = nullptr;
             const std::size_t no_scale_ws = measure_draft_scratch_bytes(
-                q4_cfg, weights::DenseFormat::int8, no_scale_w, 248320, false, 0, 4, 8, false);
+                q4_cfg, weights::QuantFormat::int8, no_scale_w, 248320, false, 0, 4, 8, false);
             SEPPIA_TEST_CHECK(no_scale_ws < k_max_draft_ws);
         }
     }
@@ -1041,20 +1041,20 @@ void test_nn_ctx_measure_sizing() {
     exl3_unaligned.data = aligned_ptr;
     exl3_unaligned.rows = 201024;
     exl3_unaligned.cols = 2304;
-    exl3_unaligned.format = weights::DenseFormat::exl3;
+    exl3_unaligned.format = weights::QuantFormat::exl3;
     exl3_unaligned.exl3_bits = 4;
     exl3_unaligned.exl3_codebook = static_cast<uint8_t>(weights::Exl3Codebook::mcg);
     Config exl3_cfg = cfg;
     exl3_cfg.vocab_size = 201024;
     exl3_cfg.valid_vocab_size = 201024;
     const std::size_t exl3_ws = measure_draft_scratch_bytes(
-        exl3_cfg, weights::DenseFormat::int8, exl3_unaligned, 201024, false, 0, 4, 8, false);
+        exl3_cfg, weights::QuantFormat::int8, exl3_unaligned, 201024, false, 0, 4, 8, false);
     SEPPIA_TEST_CHECK(exl3_ws < k_max_draft_ws);
 
-    SEPPIA_TEST_THROWS(measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::bf16, w_q8, -1),
+    SEPPIA_TEST_THROWS(measure_draft_scratch_bytes(q4_cfg, weights::QuantFormat::bf16, w_q8, -1),
                        std::runtime_error);
-    const weights::Dense w_bad = make_unembed(248320, 1024, weights::DenseFormat::bf16, aligned_ptr);
-    SEPPIA_TEST_THROWS(measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::bf16, w_bad),
+    const weights::Dense w_bad = make_unembed(248320, 1024, weights::QuantFormat::bf16, aligned_ptr);
+    SEPPIA_TEST_THROWS(measure_draft_scratch_bytes(q4_cfg, weights::QuantFormat::bf16, w_bad),
                        std::runtime_error);
 }
 #endif
@@ -1065,9 +1065,9 @@ void test_shared_weights_vocab_and_anchor_validation() {
 
     draft::SharedWeights sw{};
     sw.embed = weights::Dense{dummy_buf, nullptr, nullptr, nullptr, cfg.vocab_size, cfg.hidden_size,
-                              0, weights::DenseFormat::bf16};
+                              0, weights::QuantFormat::bf16};
     sw.unembed = weights::Dense{dummy_buf, nullptr, nullptr, nullptr, cfg.vocab_size,
-                                cfg.hidden_size, 0, weights::DenseFormat::bf16};
+                                cfg.hidden_size, 0, weights::QuantFormat::bf16};
     validate_shared_weights(cfg, sw);
 
     draft::SharedWeights smaller_unembed = sw;
@@ -1091,7 +1091,7 @@ void test_shared_weights_vocab_and_anchor_validation() {
     SEPPIA_TEST_THROWS(validate_shared_weights(cfg, null_embed), std::runtime_error);
 
     draft::SharedWeights uva_quant_embed = sw;
-    uva_quant_embed.embed.format = weights::DenseFormat::q4_k;
+    uva_quant_embed.embed.format = weights::QuantFormat::q4_k;
     uva_quant_embed.embed_on_host = false;
     validate_shared_weights(cfg, uva_quant_embed);
 
@@ -1143,7 +1143,7 @@ void test_weight_layout_modelopt_nvfp4() {
     const std::vector<std::byte> s2_nan = f32_bytes(std::numeric_limits<float>::quiet_NaN());
     const std::vector<std::byte> vec2_f32(2 * sizeof(float), std::byte{0});
 
-    const std::array<safetensors::WriteTensor, 12> tensors{{
+    const std::array<weights::safetensors::WriteTensor, 12> tensors{{
         {"fc.weight", weights::Storage::u8, {32, 16}, packed},
         {"fc.weight_scale", weights::Storage::fp8_e4m3, {32, 2}, scale},
         {"fc.weight_scale_2", weights::Storage::f32, {}, s2_f32},
@@ -1157,29 +1157,29 @@ void test_weight_layout_modelopt_nvfp4() {
         {"nan_scalar", weights::Storage::f32, {}, s2_nan},
         {"vec2_scalar", weights::Storage::f32, {2}, vec2_f32},
     }};
-    safetensors::write_file(tmp.child("model.safetensors"), tensors);
+    weights::safetensors::write_file(tmp.child("model.safetensors"), tensors);
 
-    const checkpoint::Bundle bundle(tmp.path());
-    const auto fc = model::detect_modelopt_nvfp4(bundle, "fc");
+    const weights::checkpoint::Bundle bundle(tmp.path());
+    const auto fc = weights::detect_modelopt_nvfp4(bundle, "fc");
     SEPPIA_TEST_CHECK(fc.has_value());
     SEPPIA_TEST_EQ(fc->weight, std::string("fc.weight"));
     SEPPIA_TEST_EQ(fc->weight_scale, std::string("fc.weight_scale"));
     SEPPIA_TEST_EQ(fc->weight_scale_2, std::string("fc.weight_scale_2"));
     SEPPIA_TEST_EQ(fc->input_scale, std::string("fc.input_scale"));
-    SEPPIA_TEST_NEAR(model::read_scalar_f32(bundle, fc->weight_scale_2), 0.00025, 1e-7);
-    SEPPIA_TEST_NEAR(model::read_scalar_f32(bundle, fc->input_scale), 0.00025, 1e-7);
+    SEPPIA_TEST_NEAR(weights::read_scalar_f32(bundle, fc->weight_scale_2), 0.00025, 1e-7);
+    SEPPIA_TEST_NEAR(weights::read_scalar_f32(bundle, fc->input_scale), 0.00025, 1e-7);
 
-    const auto q = model::detect_modelopt_nvfp4(bundle, "layers.0.self_attn.q_proj.");
+    const auto q = weights::detect_modelopt_nvfp4(bundle, "layers.0.self_attn.q_proj.");
     SEPPIA_TEST_CHECK(q.has_value());
     SEPPIA_TEST_CHECK(q->input_scale.empty());
-    SEPPIA_TEST_NEAR(model::read_scalar_f32(bundle, q->weight_scale_2), 0.5, 1e-3);
+    SEPPIA_TEST_NEAR(weights::read_scalar_f32(bundle, q->weight_scale_2), 0.5, 1e-3);
 
-    SEPPIA_TEST_CHECK(!model::detect_modelopt_nvfp4(bundle, "").has_value());
-    SEPPIA_TEST_CHECK(!model::detect_modelopt_nvfp4(bundle, "bad").has_value());
-    SEPPIA_TEST_CHECK(!model::detect_modelopt_nvfp4(bundle, "missing").has_value());
-    SEPPIA_TEST_THROWS(model::read_scalar_f32(bundle, "nan_scalar"), std::runtime_error);
-    SEPPIA_TEST_THROWS(model::read_scalar_f32(bundle, "vec2_scalar"), std::runtime_error);
-    SEPPIA_TEST_THROWS(model::read_scalar_f32(bundle, "fc.weight"), std::runtime_error);
+    SEPPIA_TEST_CHECK(!weights::detect_modelopt_nvfp4(bundle, "").has_value());
+    SEPPIA_TEST_CHECK(!weights::detect_modelopt_nvfp4(bundle, "bad").has_value());
+    SEPPIA_TEST_CHECK(!weights::detect_modelopt_nvfp4(bundle, "missing").has_value());
+    SEPPIA_TEST_THROWS(weights::read_scalar_f32(bundle, "nan_scalar"), std::runtime_error);
+    SEPPIA_TEST_THROWS(weights::read_scalar_f32(bundle, "vec2_scalar"), std::runtime_error);
+    SEPPIA_TEST_THROWS(weights::read_scalar_f32(bundle, "fc.weight"), std::runtime_error);
 }
 
 std::filesystem::path write_synthetic_dflash_gguf(const test::TempDir& tmp,
@@ -1253,9 +1253,9 @@ void test_gguf_dflash2_config_and_discovery() {
 
     SEPPIA_TEST_CHECK(!is_dflash2_checkpoint(model_gguf));
     SEPPIA_TEST_CHECK(is_dflash2_checkpoint(draft_gguf));
-    const auto meta = checkpoint::try_read_meta(draft_gguf);
-    SEPPIA_TEST_CHECK(meta.has_value() && std::holds_alternative<checkpoint::GgufMeta>(*meta) &&
-                      std::get<checkpoint::GgufMeta>(*meta).path == draft_gguf);
+    const auto meta = weights::checkpoint::try_read_meta(draft_gguf);
+    SEPPIA_TEST_CHECK(meta.has_value() && std::holds_alternative<weights::checkpoint::GgufMeta>(*meta) &&
+                      std::get<weights::checkpoint::GgufMeta>(*meta).path == draft_gguf);
 
     const Config cfg = load_config(draft_gguf);
     SEPPIA_TEST_EQ(cfg.hidden_size, 6656);
@@ -1294,7 +1294,7 @@ void test_gguf_dflash2_config_and_discovery() {
 
 void test_ring_slot_layout() {
     Config cfg = parse_config_json(k_mixed_ring_dflash2_json);
-    constexpr auto fmt = weights::DenseFormat::int8;
+    constexpr auto fmt = weights::QuantFormat::int8;
     constexpr int k_max = std::numeric_limits<int>::max();
     const auto probe = [&](int ctx, int cap) {
         return estimate_dflash2_runtime_footprint(cfg, fmt, ShortlistMode::full, 0, 0, ctx, cap);
@@ -1395,7 +1395,7 @@ void test_external_ring_cap() {
     test::TempDir tmp("dflash2_ring_probe");
     test::write_text_file(tmp.child("config.json"), k_mixed_ring_dflash2_json);
     gpu::Profile profile{};
-    profile.precision.draft = weights::DenseFormat::int8;
+    profile.precision.draft = weights::QuantFormat::int8;
     for (int ctx : {0, 1, 15, 16, 17, 2048, 4095, 4096, 4097, 1048576}) {
         profile.ctx.tokens = ctx;
         const auto rf = models::probe_external_drafter_footprint(tmp.path(), profile);
@@ -1448,22 +1448,22 @@ void test_mixed_rings_nope_and_vram_ssot() {
     SEPPIA_TEST_NEAR(static_cast<double>(cfg.total_kv_ring_bytes(65536, 0)) / k_mib, 320.0, 0.01);
 
     const double bf16_vram =
-        static_cast<double>(estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::bf16, 0, false)) /
+        static_cast<double>(estimate_dflash2_vram_bytes(cfg, weights::QuantFormat::bf16, 0, false)) /
         k_mib;
     const double bf16_uva =
-        static_cast<double>(estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::bf16, 0, true)) /
+        static_cast<double>(estimate_dflash2_vram_bytes(cfg, weights::QuantFormat::bf16, 0, true)) /
         k_mib;
     const double i8_vram =
-        static_cast<double>(estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::int8, 0, false)) /
+        static_cast<double>(estimate_dflash2_vram_bytes(cfg, weights::QuantFormat::int8, 0, false)) /
         k_mib;
     const double i8_uva =
-        static_cast<double>(estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::int8, 0, true)) /
+        static_cast<double>(estimate_dflash2_vram_bytes(cfg, weights::QuantFormat::int8, 0, true)) /
         k_mib;
     const double i4_vram =
-        static_cast<double>(estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::int4, 0, false)) /
+        static_cast<double>(estimate_dflash2_vram_bytes(cfg, weights::QuantFormat::int4, 0, false)) /
         k_mib;
     const double i4_uva =
-        static_cast<double>(estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::int4, 0, true)) /
+        static_cast<double>(estimate_dflash2_vram_bytes(cfg, weights::QuantFormat::int4, 0, true)) /
         k_mib;
     SEPPIA_TEST_NEAR(bf16_vram, 1758.0, 17.5);
     SEPPIA_TEST_NEAR(bf16_uva, 1502.0, 15.0);
@@ -1472,32 +1472,32 @@ void test_mixed_rings_nope_and_vram_ssot() {
     SEPPIA_TEST_NEAR(i4_vram, 481.1, 4.9);
     SEPPIA_TEST_NEAR(i4_uva, 415.1, 4.2);
 
-    const std::size_t bf16_b = estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::bf16, 0, false);
-    const std::size_t i8_b = estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::int8, 0, false);
+    const std::size_t bf16_b = estimate_dflash2_vram_bytes(cfg, weights::QuantFormat::bf16, 0, false);
+    const std::size_t i8_b = estimate_dflash2_vram_bytes(cfg, weights::QuantFormat::int8, 0, false);
     const Config q4_cfg = parse_config_json(k_qwen4_dflash2_json);
     const std::size_t q4_static =
-        estimate_dflash2_vram_bytes(q4_cfg, weights::DenseFormat::int8, 0, false);
+        estimate_dflash2_vram_bytes(q4_cfg, weights::QuantFormat::int8, 0, false);
     const RuntimeFootprint q4_rf =
-        estimate_dflash2_runtime_footprint(q4_cfg, weights::DenseFormat::int8);
+        estimate_dflash2_runtime_footprint(q4_cfg, weights::QuantFormat::int8);
     const RuntimeFootprint q4_rf_no_q4 =
-        estimate_dflash2_runtime_footprint(q4_cfg, weights::DenseFormat::int8, ShortlistMode::rows);
+        estimate_dflash2_runtime_footprint(q4_cfg, weights::QuantFormat::int8, ShortlistMode::rows);
     const RuntimeFootprint q4_single =
-        estimate_dflash2_runtime_footprint(q4_cfg, weights::DenseFormat::int8,
+        estimate_dflash2_runtime_footprint(q4_cfg, weights::QuantFormat::int8,
                                            ShortlistMode::compact_q4, 32768);
     SEPPIA_TEST_CHECK(q4_single.bytes > q4_static + 2u * q4_cfg.total_kv_ring_bytes(2048, 0));
     SEPPIA_TEST_EQ(q4_rf.bytes - q4_single.bytes, (98304u + 196608u + 221184u) * sizeof(int32_t));
     SEPPIA_TEST_EQ(q4_rf.bytes, q4_rf_no_q4.bytes);
     SEPPIA_TEST_EQ(q4_rf.headroom_bytes, 196096u * 64u * 18u);
     SEPPIA_TEST_EQ(q4_rf_no_q4.headroom_bytes, 0u);
-    const RuntimeFootprint wide = estimate_dflash2_runtime_footprint(cfg, weights::DenseFormat::int8);
+    const RuntimeFootprint wide = estimate_dflash2_runtime_footprint(cfg, weights::QuantFormat::int8);
     SEPPIA_TEST_EQ(wide.headroom_bytes, 196096u * 96u * 18u);
-    const auto choices = draft::dflash2_formats(weights::DenseFormat::bf16, false);
+    const auto choices = draft::dflash2_formats(weights::QuantFormat::bf16, false);
     SEPPIA_TEST_EQ(choices.size(), 3u);
     SEPPIA_TEST_EQ(estimate_dflash2_vram_bytes(cfg, choices[0], 0, false), bf16_b);
     SEPPIA_TEST_EQ(estimate_dflash2_vram_bytes(cfg, choices[1], 0, false), i8_b);
     const auto i4_b = estimate_dflash2_vram_bytes(cfg, choices[2], 0, false);
     SEPPIA_TEST_CHECK(i4_b > 0 && i4_b < i8_b && i8_b < bf16_b);
-    const auto forced = draft::dflash2_formats(weights::DenseFormat::int8, true);
+    const auto forced = draft::dflash2_formats(weights::QuantFormat::int8, true);
     SEPPIA_TEST_EQ(forced.size(), 1u);
     SEPPIA_TEST_EQ(estimate_dflash2_vram_bytes(cfg, forced.front(), 0, false), i8_b);
 
@@ -1562,7 +1562,7 @@ void test_concurrent_dflash2_config_and_discovery() {
                 for (int iter = 0; iter < 8; ++iter) {
                     const Config jc = parse_config_json(k_qwen4_dflash2_json);
                     SEPPIA_TEST_EQ(jc.hidden_size, 2048);
-                    const gguf::File gf(gguf_path);
+                    const weights::gguf::File gf(gguf_path);
                     const Config gc = parse_config_gguf(gf);
                     SEPPIA_TEST_EQ(gc.target_layer_ids[0], 1);
                     const auto disc = discover_checkpoint(model_path);

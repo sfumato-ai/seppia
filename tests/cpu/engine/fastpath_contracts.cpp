@@ -101,27 +101,27 @@ void test_registered_model_family_contracts() {
             }
             {
                 gpu::MemoryPlan empty_plan{};
-                weights::Policy pol = weights::resolve(weights::DenseFormat::fp8, false, {}, cfg);
-                pol.wproj[0] = weights::DenseFormat::int8;
+                weights::Policy pol = weights::resolve(weights::QuantFormat::fp8, false, {}, cfg);
+                pol.wproj[0] = weights::QuantFormat::int8;
                 if (fam.caps.supports_per_layer_policy) {
                     models::validate_family_plan(fam.id, empty_plan, pol,
-                                                 weights::DenseFormat::fp8);
+                                                 weights::QuantFormat::fp8);
                 } else {
                     SEPPIA_TEST_THROWS(
                         models::validate_family_plan(fam.id, empty_plan, pol,
-                                                     weights::DenseFormat::fp8),
+                                                     weights::QuantFormat::fp8),
                         std::invalid_argument);
                 }
                 weights::Policy ep_pol =
-                    weights::resolve(weights::DenseFormat::fp8, false, {}, cfg);
-                ep_pol.embed = weights::DenseFormat::int8;
+                    weights::resolve(weights::QuantFormat::fp8, false, {}, cfg);
+                ep_pol.embed = weights::QuantFormat::int8;
                 if (fam.caps.supports_embed_policy) {
                     models::validate_family_plan(fam.id, empty_plan, ep_pol,
-                                                 weights::DenseFormat::fp8);
+                                                 weights::QuantFormat::fp8);
                 } else {
                     SEPPIA_TEST_THROWS(
                         models::validate_family_plan(fam.id, empty_plan, ep_pol,
-                                                     weights::DenseFormat::fp8),
+                                                     weights::QuantFormat::fp8),
                         std::invalid_argument);
                 }
             }

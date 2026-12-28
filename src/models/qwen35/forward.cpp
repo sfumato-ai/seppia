@@ -16,7 +16,7 @@
 #include "models/common/footprint.h"
 #include "models/common/head_policy.h"
 #include "models/common/hybrid.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
 #include "nn/linear.h"
@@ -44,8 +44,8 @@ bool any_dp4a_weight(int tokens, std::initializer_list<const weights::Dense*> ws
     return false;
 }
 
-kernels::dense::Q8Scratch q8_scratch_if(bool enabled, int slot = 0) {
-    return enabled ? kernels::dense::q8_1_scratch(slot) : kernels::dense::Q8Scratch{};
+kernels::dense::Q8Scratch q8_scratch_if(const nn::Ctx& c, bool enabled, int slot = 0) {
+    return enabled ? kernels::dense::q8_1_scratch(c.q8_ws, slot) : kernels::dense::Q8Scratch{};
 }
 
 void* offset_bytes(void* p, int slot, std::size_t stride) noexcept {
@@ -68,7 +68,7 @@ bool prepare_shared_q8(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
         needs_sum = needs_sum || kernels::dense::q8_1_needs_sum(w->format);
     }
     if (n_dp4a < 2) return false;
-    kernels::dense::prepare_q8_1(x.data, x.rows, x.cols, needs_sum, c.stream);
+    kernels::dense::prepare_q8_1(x.data, x.rows, x.cols, needs_sum, c.q8_ws, c.stream);
     return true;
 }
 
@@ -86,8 +86,9 @@ std::size_t dense_l2_warm_bytes(const weights::Dense& d) noexcept {
         return kernels::dense::s8tc_matrix_bytes(d.format, d.rows, d.cols);
     }
     if (d.layout != weights::DenseLayout::row_major) return 0;
-    const weights::FormatSpec spec = weights::dense_spec(d.format);
-    if ((d.format == weights::DenseFormat::q8_0 && d.scales != nullptr) || spec.allows_tail_cols) {
+    const weights::FormatSpec spec = weights::format_spec(d.format);
+    if ((d.format == weights::QuantFormat::q8_0 && d.scales != nullptr) ||
+        weights::has_cap(spec.caps, weights::QuantCap::dense_tail_cols)) {
         return static_cast<std::size_t>(d.rows) * static_cast<std::size_t>(d.cols);
     }
     if (spec.qk <= 0 || spec.block_bytes == 0 || (d.cols % spec.qk) != 0) return 0;
@@ -129,7 +130,8 @@ void Model::run_dense_proj(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x, const 
     if (x_q8_ready && kernels::dense::can_prepare_q8_1(w, m)) {
         if (!c.is_measuring()) {
             kernels::dense::gemv_bf16_prepared(x.data, m, w.cols, w, out.data, cfg_.facts,
-                                               cfg_.profile.precision.paths, c.stream, q8_slot);
+                                               cfg_.profile.precision.paths, c.stream, q8_slot,
+                                               c.q8_ws);
         }
         return;
     }
@@ -215,13 +217,13 @@ void Model::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
     auto gated_out = c.alloc<__nv_bfloat16>(tokens, val_dim);
     auto o_out = c.alloc<__nv_bfloat16>(tokens, hidden);
     const bool want_out_q8 = !is_prefill && kernels::dense::can_prepare_q8_1(gw.out, tokens);
-    const auto out_q8 = q8_scratch_if(!c.is_measuring() && want_out_q8);
+    const auto out_q8 = q8_scratch_if(c, !c.is_measuring() && want_out_q8);
     bool out_q8_ready = false;
 
     const auto shape = make_gdn_shape(
         model_, static_cast<std::size_t>(num_gdn_), cfg_.facts.l2_bytes, gw.head_map,
         bs != nullptr ? bs->bucket_slots : 1,
-        cfg_.profile.precision.paths.l2_persist == gpu::L2PersistMode::active_state);
+        cfg_.profile.precision.paths.l2_persist_state);
 
     if (is_prefill) {
         auto gdn_raw_out = c.alloc<__nv_bfloat16>(tokens, val_dim);
@@ -368,7 +370,7 @@ void Model::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
         !is_prefill &&
         any_dp4a_weight(tokens, {&lw.moe.shared_gate, &lw.moe.shared_up, &lw.moe.shared_gate_inp});
     if (!c.is_measuring()) {
-        const auto post_q8 = q8_scratch_if(want_post_q8);
+        const auto post_q8 = q8_scratch_if(c, want_post_q8);
         post_q8_ready = hybrid_ops::hc_post_combine(
             h.data, nullptr, o_out.data, nullptr, nullptr, nullptr, lw.post_norm,
             post_norm_out.data, tokens, hidden, 1, model_.rms_norm_eps, c.stream, post_q8.qs,
@@ -459,7 +461,7 @@ void Model::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_idx
     auto attn_ws = c.alloc_ws(attn_ws_bytes);
 
     const bool want_o_q8 = !is_prefill && kernels::dense::can_prepare_q8_1(aw.o, tokens);
-    const auto o_q8 = q8_scratch_if(!c.is_measuring() && want_o_q8);
+    const auto o_q8 = q8_scratch_if(c, !c.is_measuring() && want_o_q8);
     bool o_q8_ready = false;
 
     if (!c.is_measuring()) {
@@ -814,7 +816,7 @@ void Model::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_idx
         !is_prefill &&
         any_dp4a_weight(tokens, {&lw.moe.shared_gate, &lw.moe.shared_up, &lw.moe.shared_gate_inp});
     if (!c.is_measuring()) {
-        const auto post_q8 = q8_scratch_if(want_post_q8);
+        const auto post_q8 = q8_scratch_if(c, want_post_q8);
         post_q8_ready = hybrid_ops::hc_post_combine(
             h.data, nullptr, o_out.data, nullptr, nullptr, nullptr, lw.post_norm,
             post_norm_out.data, tokens, hidden, 1, model_.rms_norm_eps, c.stream, post_q8.qs,
@@ -895,8 +897,8 @@ void Model::run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __n
     const bool can_nvfp4 =
         !use_spill_moe && !has_expert_lora &&
         kernels::moe::supports_nvfp4_bf16tc_decode(mw.experts, tokens, shape);
-    const bool allow_chunked_decode = (mw.experts.w13_format == weights::ExpertFormat::nvfp4 ||
-                                       mw.experts.w13_format == weights::ExpertFormat::mxfp4);
+    const bool allow_chunked_decode = (mw.experts.w13_format == weights::QuantFormat::nvfp4 ||
+                                       mw.experts.w13_format == weights::QuantFormat::mxfp4);
     const bool use_prefill_path =
         use_spill_moe
             ? (is_prefill && (spill_staged_prefill || c.is_measuring() ||
@@ -914,11 +916,11 @@ void Model::run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __n
         auto moe_acc = c.alloc<float>(tokens, hidden);
         const kernels::moe::Workspace mws{moe_scratch_, moe_scratch_bytes_, moe_counters_,
                                           moe_counter_bytes_};
-        nn::MoE moe{mw.experts, mw.router_w, nullptr, &cfg_.facts, &cfg_.profile.precision.paths,
-                    shape};
+        nn::MoE moe{mw.experts, reinterpret_cast<const Bf16*>(mw.router_w), nullptr, &cfg_.facts,
+                    &cfg_.profile.precision.paths, shape};
         moe.lora = has_expert_lora ? &mw.expert_lora : nullptr;
 
-        const bool piggyback_gate = (mw.shared_gate_inp.format == weights::DenseFormat::bf16 &&
+        const bool piggyback_gate = (mw.shared_gate_inp.format == weights::QuantFormat::bf16 &&
                                      mw.shared_gate_inp.data != nullptr);
         const bool fork_shared = static_cast<bool>(aux_stream_);
         nn::Workspace shared_ws{};
@@ -954,7 +956,8 @@ void Model::run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __n
         auto launch_forked_shared = [&]() {
             fork_event_.record(main_stream);
             fork_event_.wait(aux_stream_.get());
-            nn::Ctx aux_ctx = nn::Ctx::over(shared_ws.data, shared_ws.bytes, aux_stream_.get());
+            nn::Ctx aux_ctx =
+                nn::Ctx::over(shared_ws.data, shared_ws.bytes, aux_stream_.get(), {}, c.q8_ws);
             run_shared(aux_ctx, piggyback_gate);
             if (!split_moe_fill) join_event_.record(aux_stream_.get());
         };
@@ -1072,7 +1075,7 @@ void Model::run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __n
             }
         }
 
-        const auto next_q8 = q8_scratch_if(want_next_q8 && next_norm_w != nullptr &&
+        const auto next_q8 = q8_scratch_if(c, want_next_q8 && next_norm_w != nullptr &&
                                            next_norm_out.data != nullptr &&
                                            tokens <= kernels::dense::k_max_batch_decode_m);
         next_q8_ready =
@@ -1090,7 +1093,8 @@ void Model::run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __n
 
     run_shared(c, false);
     auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
-    nn::MoE moe{mw.experts, mw.router_w, nullptr, &cfg_.facts, &cfg_.profile.precision.paths, shape};
+    nn::MoE moe{mw.experts, reinterpret_cast<const Bf16*>(mw.router_w), nullptr, &cfg_.facts,
+                &cfg_.profile.precision.paths, shape};
     moe.lora = has_expert_lora ? &mw.expert_lora : nullptr;
     const kernels::moe::cache::Table* cache_ptr =
         (!use_spill_moe && cache.is_backed()) ? &cache : nullptr;
@@ -1182,7 +1186,7 @@ void Model::forward_step(nn::Ctx& c, const model::StepKey& key, const BatchStepS
 
     bool x_q8_ready = false;
     if (!c.is_measuring()) {
-        const auto q8 = q8_scratch_if(layer_wants_input_q8(weights_->layers[0], tokens));
+        const auto q8 = q8_scratch_if(c, layer_wants_input_q8(weights_->layers[0], tokens));
         x_q8_ready = hybrid_ops::grouped_rms_norm_bf16(
             h.data, weights_->layers[0].input_norm, x_norm.data, tokens, 1, hidden,
             model_.rms_norm_eps, c.stream, q8.qs, q8.ds);
@@ -1370,12 +1374,11 @@ void Model::run_prefill_chunk(std::span<const int32_t> tokens,
     ensure_prefill_scratch(n_tok, max_kv_len);
 
     Stream stream = stream_.get();
-    kernels::dense::Q8WorkspaceScope q8_scope(q8_workspace_.data(), q8_workspace_.bytes());
     const int hidden = model_.hidden;
     const int full_iv = effective_full_interval(model_);
 
-    nn::Ctx c =
-        nn::Ctx::over(prefill_scratch_.data(), prefill_scratch_.capacity_bytes(), stream);
+    nn::Ctx c = nn::Ctx::over(prefill_scratch_.data(), prefill_scratch_.capacity_bytes(), stream,
+                              {}, {q8_workspace_.data(), q8_workspace_.bytes()});
     auto tok_dev = c.alloc<int32_t>(1, n_tok);
     auto h = c.alloc<__nv_bfloat16>(n_tok, hidden);
     auto x_norm = c.alloc<__nv_bfloat16>(n_tok, hidden);
@@ -1633,7 +1636,7 @@ std::size_t Model::measure_decode_scratch_bytes(int max_rows) {
     for (uint8_t b : k_step_row_buckets) probe_row(static_cast<int>(b));
     probe_row(k_max_decode_m);
     probe_row(cap_rows);
-    return math::align_up(peak, model::k_align_bytes);
+    return math::align_up(peak, weights::k_align_bytes);
 }
 
 void Model::ensure_decode_scratch() {
@@ -1670,7 +1673,7 @@ std::size_t Model::measure_prefill_scratch_bytes(int chunk_tokens, int max_kv_le
     auto last_x = m.alloc<__nv_bfloat16>(max_sl, hidden);
     auto tmp_logits = m.alloc<float>(max_sl, model_.vocab_size);
     lm_head_.forward(m, last_x, tmp_logits);
-    return math::align_up(m.total_bytes(), model::k_align_bytes);
+    return math::align_up(m.total_bytes(), weights::k_align_bytes);
 }
 
 void Model::allocate_scratch() {

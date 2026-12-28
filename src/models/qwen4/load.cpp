@@ -5,7 +5,7 @@
 
 #include "mem/admission.h"
 #include "core/check.h"
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "cuda/check.h"
 #include "core/log.h"
 #include "core/math.h"
@@ -18,9 +18,9 @@
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "lora/lora.h"
-#include "models/common/exl3_host.h"
+#include "weights/exl3.h"
 #include "models/common/loader.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #include "nn/moe.h"
 #include "seppia/kv.h"
 #include "seppia/vram.h"
@@ -43,16 +43,16 @@ namespace {
 constexpr double k_mib_bytes = 1048576.0;
 constexpr double k_gib_bytes = 1073741824.0;
 
-HcWeights load_hc(models::Loader& ld, weights::DenseFormat target_dense,
+HcWeights load_hc(models::Loader& ld, weights::QuantFormat target_dense,
                   std::string_view gguf_prefix, std::string_view hf_prefix, int hc_count,
                   int hidden, int hc_lowrank, bool with_inject,
-                  std::optional<weights::DenseFormat> force_fmt = std::nullopt,
+                  std::optional<weights::QuantFormat> force_fmt = std::nullopt,
                   bool allow_fp8_repack = true) {
-    const std::optional<weights::DenseFormat> eff_fmt =
+    const std::optional<weights::QuantFormat> eff_fmt =
         force_fmt.has_value()
             ? force_fmt
-            : (target_dense == weights::DenseFormat::mxfp8
-                   ? std::optional<weights::DenseFormat>(weights::DenseFormat::fp8)
+            : (target_dense == weights::QuantFormat::mxfp8
+                   ? std::optional<weights::QuantFormat>(weights::QuantFormat::fp8)
                    : std::nullopt);
     const DenseLoadConfig hc_cfg{
         .force_fmt = eff_fmt,
@@ -60,7 +60,7 @@ HcWeights load_hc(models::Loader& ld, weights::DenseFormat target_dense,
         .allow_fp8_repack = allow_fp8_repack,
     };
     const DenseLoadConfig inj_cfg{
-        .force_fmt = weights::DenseFormat::bf16,
+        .force_fmt = weights::QuantFormat::bf16,
         .allow_s8tc = true,
         .allow_fp8_repack = false,
     };
@@ -117,7 +117,7 @@ void repack_moe_s8tc_weights(Weights& w, int experts, int inter, int hidden, Str
     for (LayerWeights& lw : w.layers) {
         if (lw.moe.spill_index >= 0) continue;
         models::repack_moe_s8tc_layer(lw.moe.experts, &w.moe_pinned, &host_jobs, experts, inter,
-                                      hidden, stream);
+                                     hidden, stream);
     }
     weights::repack_moe_s8tc_host_batch(host_jobs);
     cuda::sync_setup(stream);
@@ -165,8 +165,8 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
         const int layer_floor_slots =
             lp.fetch_scratch_slots > 0 ? 0 : std::min(lp.primary_vram_slots, min_live_floor);
         auto& moe = w.layers[il].moe;
-        if (moe.experts.w13_format == weights::ExpertFormat::exl3 ||
-            moe.experts.w2_format == weights::ExpertFormat::exl3) {
+        if (moe.experts.w13_format == weights::QuantFormat::exl3 ||
+            moe.experts.w2_format == weights::QuantFormat::exl3) {
             w.exl3_lru_disabled = true;
             continue;
         }
@@ -199,8 +199,8 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
     std::vector<std::filesystem::path> extra = cfg.extra_weights;
     const bool has_ple_override = cfg.ple_path.has_value() && !cfg.ple_path->empty();
     if (has_ple_override) extra.push_back(*cfg.ple_path);
-    checkpoint::Bundle bundle(cfg.model_path, extra,
-                              checkpoint::BundleOptions{.allow_override = has_ple_override});
+    weights::checkpoint::Bundle bundle(cfg.model_path, extra,
+                              weights::checkpoint::BundleOptions{.allow_override = has_ple_override});
     if (cfg.verify_pack && !bundle.verify_all_packs()) {
         throw std::runtime_error("qwen4 load: Pack v3 SHA-256 verification failed");
     }
@@ -213,7 +213,7 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
             open_adapters(bundle, model, cfg.loras, cfg.policy.is_embed_host));
     }
 
-    const auto dense_fmt = model::resolve_online_format(cfg.profile.precision.dense, cfg.facts);
+    const auto dense_fmt = weights::resolve_online_format(cfg.profile.precision.dense, cfg.facts);
     const bool dense_fp8_repack = cfg.policy.dense_fp8_repack && cfg.facts.has_fp8;
     const bool allow_nvfp4_lt =
         cfg.facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm();
@@ -247,20 +247,20 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
 
     const std::string embed_name =
         ld.is_gguf() ? std::string("token_embd.weight") : (ld.hf_prefix() + "embed_tokens.weight");
-    const auto head_name = model::output_weight_name(
+    const auto head_name = weights::output_weight_name(
         ld.is_gguf(), ld.hf_prefix(), embed_name,
         [&](std::string_view name) { return has_hf_linear(bundle, name); });
 
     if (cfg.policy.is_embed_host) {
         model::upload_host_embedding(*w, bundle, embed_name, vocab, hidden,
-                                     [&](const checkpoint::TensorInfo& t, void* dst) {
+                                     [&](const weights::checkpoint::TensorInfo& t, void* dst) {
                                          uploader.read_host(dst, t.mapped, t.file_offset, t.bytes,
                                                             t.data);
                                      });
     } else {
         w->embed = ld.load_dense(embed_name, vocab, hidden,
                                  DenseLoadConfig{
-                                     .force_fmt = weights::DenseFormat::bf16,
+                                     .force_fmt = weights::QuantFormat::bf16,
                                      .allow_s8tc = false,
                                      .allow_fp8_repack = false,
                                      .allow_nvfp4_swizzle = false,
@@ -270,10 +270,10 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
 
     const bool is_exl3_ckpt =
         !ld.is_gguf() &&
-        (model::has_exl3_module(bundle, lora::strip_weight_suffix(head_name)) ||
-         model::has_exl3_module(bundle, ld.hf_prefix() + "layers.0.mlp.experts.0.gate_proj"));
-    const std::optional<weights::DenseFormat> hc_head_fmt =
-        is_exl3_ckpt ? std::optional<weights::DenseFormat>(weights::DenseFormat::bf16)
+        (weights::has_exl3_module(bundle, lora::strip_weight_suffix(head_name)) ||
+         weights::has_exl3_module(bundle, ld.hf_prefix() + "layers.0.mlp.experts.0.gate_proj"));
+    const std::optional<weights::QuantFormat> hc_head_fmt =
+        is_exl3_ckpt ? std::optional<weights::QuantFormat>(weights::QuantFormat::bf16)
                      : std::nullopt;
     w->hc_head = load_hc(ld, dense_fmt, "output_hc", ld.hf_prefix() + "hyper_connection_mixer.",
                          hc_count, hidden, hc_lowrank, false, hc_head_fmt, false);
@@ -281,7 +281,7 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
     const bool allow_head_s8tc =
         ld.is_gguf() && bundle.contains(head_name) &&
         bundle.require(head_name).storage == weights::Storage::q6_k;
-    const auto head_fmt = model::resolve_head_format(cfg.policy.head, cfg.facts);
+    const auto head_fmt = weights::resolve_head_format(cfg.policy.head, cfg.facts);
     w->lm_head = ld.load_dense(head_name, vocab, hidden,
                                DenseLoadConfig{
                                    .force_fmt = head_fmt,
@@ -289,18 +289,16 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
                                    .allow_fp8_repack = false,
                                    .allow_nvfp4_swizzle = false,
                                    .allow_exl3_transcode = false,
+                                   .force_a16 = true,
                                });
-    if (w->lm_head.format == weights::DenseFormat::nvfp4) {
-        w->lm_head.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
-    }
 
     w->layers.resize(static_cast<std::size_t>(model.num_layers));
     w->resolved_policy.wproj.resize(static_cast<std::size_t>(model.num_layers), dense_fmt);
     w->resolved_policy.wo.resize(static_cast<std::size_t>(model.num_layers), dense_fmt);
     w->resolved_policy.w13_expert.resize(static_cast<std::size_t>(model.num_layers),
-                                         weights::ExpertFormat::bf16);
+                                         weights::QuantFormat::bf16);
     w->resolved_policy.w2_expert.resize(static_cast<std::size_t>(model.num_layers),
-                                        weights::ExpertFormat::bf16);
+                                        weights::QuantFormat::bf16);
     w->resolved_policy.head = w->lm_head.format;
     w->resolved_policy.embed = w->embed.format;
     w->resolved_policy.is_embed_host = cfg.policy.is_embed_host;
@@ -322,7 +320,7 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
         log::info(msg);
     }
 
-    const DenseLoadConfig bf16_cfg{.force_fmt = weights::DenseFormat::bf16};
+    const DenseLoadConfig bf16_cfg{.force_fmt = weights::QuantFormat::bf16};
     int exl3_moe_layers = 0;
     log::progress("load", "done=0 total=" + std::to_string(model.num_layers) + " label=weights");
     for (int il = 0; il < model.num_layers; ++il) {
@@ -550,25 +548,18 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
             lw.moe.router_w = reinterpret_cast<const __nv_bfloat16*>(
                 ld.load_bf16_matrix(mp + "gate.weight", experts, hidden));
             lw.moe.experts = ld.load_moe_experts(moe_spec);
-            const DenseLoadConfig shared_cfg{.allow_nvfp4_swizzle = false};
-            auto load_shared_proj = [&](const std::string& name, int rows, int cols) {
-                weights::Dense proj = ld.load_dense(name, rows, cols, shared_cfg);
-                if (proj.format == weights::DenseFormat::nvfp4) {
-                    proj.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
-                }
-                return proj;
-            };
+            const DenseLoadConfig shared_cfg{.allow_nvfp4_swizzle = false, .force_a16 = true};
             lw.moe.shared_gate =
-                load_shared_proj(mp + "shared_expert.gate_proj.weight", sh_inter, hidden);
+                ld.load_dense(mp + "shared_expert.gate_proj.weight", sh_inter, hidden, shared_cfg);
             lw.moe.shared_up =
-                load_shared_proj(mp + "shared_expert.up_proj.weight", sh_inter, hidden);
+                ld.load_dense(mp + "shared_expert.up_proj.weight", sh_inter, hidden, shared_cfg);
             lw.moe.shared_down =
-                load_shared_proj(mp + "shared_expert.down_proj.weight", hidden, sh_inter);
+                ld.load_dense(mp + "shared_expert.down_proj.weight", hidden, sh_inter, shared_cfg);
             lw.moe.shared_gate_inp =
                 ld.load_dense(mp + "shared_expert_gate.weight", 1, hidden, bf16_cfg);
         }
-        if (lw.moe.experts.w13_format == weights::ExpertFormat::exl3 ||
-            lw.moe.experts.w2_format == weights::ExpertFormat::exl3) {
+        if (lw.moe.experts.w13_format == weights::QuantFormat::exl3 ||
+            lw.moe.experts.w2_format == weights::QuantFormat::exl3) {
             ++exl3_moe_layers;
         }
         lw.moe.expert_lora = ld.load_experts_lora(il, moe_inter, hidden);
@@ -585,7 +576,7 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
     SEPPIA_CHECK(ld.read_exl3_bad_count() == 0u,
                  "qwen4 load: nonfinite or FP16-overflow weight during q8_0 quantization");
     if (lora_stack) {
-        lora::verify_all_applied(*lora_stack, lora::Apply::fold, ld.lora_applied_targets(),
+        lora::verify_all_applied(*lora_stack, ld.lora_applied_targets(),
                                  "qwen4 load");
         char msg[256];
         std::snprintf(msg, sizeof(msg), "qwen4: folded LoRA into %d dense tensor(s) (%.3f GiB)",
@@ -648,8 +639,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 SEPPIA_CHECK(can_map_ple(w->ple_table.storage(), w->ple_table.params().head_dim),
                              "qwen4: requested PLE RAM mapping is unsupported");
                 std::string pin_err;
-                auto uva = HostTableUvaSlices::try_create(
-                    w->ple_table.host_table(), k_default_uva_slice_bytes,
+                auto uva = weights::HostTableUvaSlices::try_create(
+                    w->ple_table.host_table(), weights::k_default_uva_slice_bytes,
                     os::host_pin_headroom_bytes(), &pin_err);
                 if (!uva) {
                     const std::string msg = "qwen4: cannot pin PLE table: " + pin_err;
@@ -685,7 +676,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     static_cast<double>(ple_bytes) / k_gib_bytes, w->ple_uva.slice_count());
                 log::info(msg);
             } else {
-                const std::size_t ple_headroom_bytes = host_table_ram_headroom_bytes(
+                const std::size_t ple_headroom_bytes = weights::host_table_ram_headroom_bytes(
                     os::HostMemInfo{.total_bytes = os::ram_total_bytes()});
                 const std::size_t avail_ram_above_headroom =
                     cuda::available_ram_above_floor(ple_headroom_bytes);
@@ -752,15 +743,15 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
     std::vector<std::filesystem::path> extra = cfg.extra_weights;
     const bool has_ple_override = cfg.ple_path.has_value() && !cfg.ple_path->empty();
     if (has_ple_override) extra.push_back(*cfg.ple_path);
-    checkpoint::Bundle bundle(cfg.model_path, extra,
-                              checkpoint::BundleOptions{.allow_override = has_ple_override});
+    weights::checkpoint::Bundle bundle(cfg.model_path, extra,
+                              weights::checkpoint::BundleOptions{.allow_override = has_ple_override});
     if (cfg.verify_pack && !bundle.verify_all_packs()) {
         throw std::runtime_error("qwen4 mtp load: Pack v3 SHA-256 verification failed");
     }
     cuda::Uploader uploader;
     auto w = std::make_unique<MtpWeights>();
 
-    const auto dense_fmt = model::resolve_online_format(cfg.profile.precision.dense, cfg.facts);
+    const auto dense_fmt = weights::resolve_online_format(cfg.profile.precision.dense, cfg.facts);
     const bool dense_fp8_repack = cfg.policy.dense_fp8_repack && cfg.facts.has_fp8;
     const bool allow_nvfp4_lt =
         cfg.facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm();
@@ -778,7 +769,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
     const int moe_inter = model.inter_size;
     const int sh_inter = model.shared_inter_size > 0 ? model.shared_inter_size : k_shared_inter;
     const int mtp_idx = model.num_layers;
-    const DenseLoadConfig bf16_cfg{.force_fmt = weights::DenseFormat::bf16};
+    const DenseLoadConfig bf16_cfg{.force_fmt = weights::QuantFormat::bf16};
 
     LayerWeights& lw = w->layer;
     lw.idx = mtp_idx;
@@ -872,19 +863,13 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
             .hidden = hidden,
             .hf_layer_prefix = lp,
         });
-        const DenseLoadConfig shared_cfg{.allow_nvfp4_swizzle = false};
-        auto load_shared_proj = [&](const std::string& name, int rows, int cols) {
-            weights::Dense proj = ld.load_dense(name, rows, cols, shared_cfg);
-            if (proj.format == weights::DenseFormat::nvfp4) {
-                proj.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
-            }
-            return proj;
-        };
+        const DenseLoadConfig shared_cfg{.allow_nvfp4_swizzle = false, .force_a16 = true};
         lw.moe.shared_gate =
-            load_shared_proj(mp + "shared_expert.gate_proj.weight", sh_inter, hidden);
-        lw.moe.shared_up = load_shared_proj(mp + "shared_expert.up_proj.weight", sh_inter, hidden);
+            ld.load_dense(mp + "shared_expert.gate_proj.weight", sh_inter, hidden, shared_cfg);
+        lw.moe.shared_up =
+            ld.load_dense(mp + "shared_expert.up_proj.weight", sh_inter, hidden, shared_cfg);
         lw.moe.shared_down =
-            load_shared_proj(mp + "shared_expert.down_proj.weight", hidden, sh_inter);
+            ld.load_dense(mp + "shared_expert.down_proj.weight", hidden, sh_inter, shared_cfg);
         lw.moe.shared_gate_inp =
             ld.load_dense(mp + "shared_expert_gate.weight", 1, hidden, bf16_cfg);
     }
@@ -896,7 +881,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
                  "qwen4 mtp load: nonfinite or FP16-overflow weight during q8_0 quantization");
     ld.release_scratch();
     models::repack_moe_s8tc_layer(w->layer.moe.experts, nullptr, nullptr, experts, moe_inter,
-                                  hidden, stream);
+                                 hidden, stream);
     w->heap.trim();
     cuda::sync_setup(stream);
 

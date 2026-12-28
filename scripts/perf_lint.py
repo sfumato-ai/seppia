@@ -31,7 +31,7 @@ HOT_DIRS = (
     "src/models/",
     "src/kernels/",
     "src/tier/",
-    "src/edit/",
+    "src/weights/",
     "src/engine/live.cpp",
     "src/engine/loop.",
     "src/engine/loop_",
@@ -43,7 +43,7 @@ PIN_DIRS = (
     "src/lora/",
     "src/models/",
     "src/tier/",
-    "src/edit/",
+    "src/weights/",
     "src/engine/live.cpp",
     "src/engine/loop.",
     "src/engine/loop_",
@@ -53,7 +53,7 @@ PIN_DIRS = (
 KERNEL_NN_DIRS = ("src/kernels/", "src/nn/")
 TEXT_DIRS = ("src/text/",)
 LORA_DIRS = ("src/lora/",)
-EDIT_DIRS = ("src/edit/",)
+WEIGHTS_DIRS = ("src/weights/",)
 COMMON_MODELS_DIR = "src/models/common/"
 REGISTRY_FILE = "src/models/common/registry.cpp"
 MODEL_H_FILE = "src/models/common/model.h"
@@ -84,12 +84,11 @@ RAW_OS_RAM_PAIR_DIRS = ("src/core/", "src/cuda/", "src/mem/", "src/tier/", "src/
 CONSERVATION_SLACK_RE = re.compile(
     r"\+\s*(?:\(\s*(?:std::size_t\s*\{\s*64\s*\}|64(?:ULL|UL|u|U)?)\s*<<\s*30\s*\)|64\s*\*\s*k_gib)"
 )
-RAW_DEVICE_VRAM_INFO_DIRS = ("src/models/", "src/nn/", "src/tier/", "src/engine/", "src/lora/", "src/edit/")
+RAW_DEVICE_VRAM_INFO_DIRS = ("src/models/", "src/nn/", "src/tier/", "src/engine/", "src/lora/", "src/weights/")
 MODELS_HOST_STEMS = frozenset({"probe", "prompt", "names", "arch", "registry", "host_table", "suffix", "config"})
 PERF_LOG_ALLOWED_FILES = {"src/core/perf.cpp"}
 UNCHECKED_JSON_PARSE_ALLOWED_FILES = {"src/core/json.h"}
 MODEL_LEAK_LEGACY_ALLOWLIST: dict[str, int] = {
-    "src/edit/edit.h": 1,
     "src/lora/stack_parse.cpp": 1,
     "src/models/common/spec/make.cpp": 1,
 }
@@ -369,13 +368,13 @@ OPT_DATA_MEMCPY_RE = re.compile(
 )
 
 LAYER_INCLUDE_LEAK_RE = {
-    "core": re.compile(r'#\s*include\s*["<](?:cuda/|mem/|kernels/|lora/|nn/|edit/|models/|engine/|serve/|cli/|text/)'),
-    "mem": re.compile(r'#\s*include\s*["<](?:cuda/|kernels/|lora/|nn/|edit/|models/|engine/|serve/|cli/|text/)'),
-    "cuda": re.compile(r'#\s*include\s*["<](?:kernels/|lora/|nn/|edit/|models/|engine/|serve/|cli/|text/)'),
+    "core": re.compile(r'#\s*include\s*["<](?:cuda/|mem/|weights/|kernels/|lora/|nn/|models/|engine/|serve/|cli/|text/)'),
+    "mem": re.compile(r'#\s*include\s*["<](?:cuda/|weights/|kernels/|lora/|nn/|models/|engine/|serve/|cli/|text/)'),
+    "cuda": re.compile(r'#\s*include\s*["<](?:weights/|kernels/|lora/|nn/|models/|engine/|serve/|cli/|text/)'),
+    "weights": re.compile(r'#\s*include\s*["<](?:lora/|nn/|models/|engine/|serve/|cli/|text/)'),
     "kernels": re.compile(r'#\s*include\s*["<](?:lora/|nn/|models/|engine/|serve/|cli/|text/)'),
     "lora": re.compile(r'#\s*include\s*["<](?:nn/|models/|engine/|serve/|cli/|text/)'),
     "nn": re.compile(r'#\s*include\s*["<](?:models/|engine/|serve/|cli/|text/)'),
-    "edit": re.compile(r'#\s*include\s*["<](?:models/|engine/|serve/|cli/|text/)'),
     "text": re.compile(r'#\s*include\s*["<](?:kernels/|lora/|nn/|models/|engine/|serve/|cli/)'),
     "common": re.compile(r'#\s*include\s*["<](?:models/(?!common/)|engine/|serve/|cli/)'),
 }
@@ -1128,7 +1127,7 @@ SCATTERED_FORMAT_SWITCH_ALLOWED = frozenset(
         "src/kernels/common/quant_dispatch.cuh",
     }
 )
-FORMAT_CASE_RE = re.compile(r"\bcase\s+(?:weights::)?(?:DenseFormat|ExpertFormat)::")
+FORMAT_CASE_RE = re.compile(r"\bcase\s+(?:weights::)?(?:QuantFormat|DenseFormat|ExpertFormat)::")
 DEFAULT_CONST_RET_RE = re.compile(r"\bdefault\s*:\s*return\s+(?:false|0|1|0u|1u)\s*;")
 COOP_LAUNCH_ATTR_RE = re.compile(
     r"\bcudaLaunchAttributeCooperative\b|\bcudaLaunchCooperativeKernel\b|\b(?:try_)?launch_coop\s*\("
@@ -1212,8 +1211,8 @@ def find_c4_sync_and_numerics_hazards(
                         rel,
                         ln,
                         "scattered-format-switch",
-                        "scattered DenseFormat/ExpertFormat switch with default constant fallback; "
-                        "use weights::dense_spec/expert_spec/QuantCap or exhaustive quant_dispatch.cuh",
+                        "scattered QuantFormat switch with default constant fallback; "
+                        "use weights::format_spec/QuantCap or exhaustive quant_dispatch.cuh",
                     )
                 )
 
@@ -2154,8 +2153,8 @@ def layer_of(rel: str) -> str | None:
         return "lora"
     if rel.startswith("src/nn/"):
         return "nn"
-    if rel.startswith("src/edit/"):
-        return "edit"
+    if rel.startswith("src/weights/"):
+        return "weights"
     if rel.startswith("src/text/"):
         return "text"
     if rel.startswith(COMMON_MODELS_DIR) and rel != REGISTRY_FILE:
@@ -2168,7 +2167,7 @@ def is_model_leak_checked_file(rel: str) -> bool:
         rel.startswith(KERNEL_NN_DIRS)
         or rel.startswith(TEXT_DIRS)
         or rel.startswith(LORA_DIRS)
-        or rel.startswith(EDIT_DIRS)
+        or rel.startswith(WEIGHTS_DIRS)
         or (rel.startswith(COMMON_MODELS_DIR) and rel not in {REGISTRY_FILE, MODEL_H_FILE})
     )
 

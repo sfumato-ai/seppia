@@ -560,16 +560,16 @@ qkv_post_kernel(const float* __restrict__ qkv, const float* __restrict__ bias,
     }
 }
 
-__device__ __forceinline__ float apply_act(float v, ActKind act) {
-    if (act == ActKind::gelu_tanh) return gelu_tanh_f32(v);
-    if (act == ActKind::gelu_exact) return gelu_exact_f32(v);
+__device__ __forceinline__ float apply_act(float v, Activation act) {
+    if (act == Activation::gelu_tanh) return gelu_tanh_f32(v);
+    if (act == Activation::gelu_exact) return gelu_exact_f32(v);
     return v;
 }
 
 __device__ __forceinline__ float4 eval_bias_act4(const float* __restrict__ x_row,
                                                  const float* __restrict__ bias, float xs,
                                                  const float* __restrict__ w_scale, int c,
-                                                 int valid_cols, ActKind act) {
+                                                 int valid_cols, Activation act) {
     float4 v = *reinterpret_cast<const float4*>(x_row + c);
     if (w_scale != nullptr) {
         const float4 ws = *reinterpret_cast<const float4*>(w_scale + c);
@@ -594,7 +594,7 @@ __device__ __forceinline__ float4 eval_bias_act4(const float* __restrict__ x_row
 __global__ void __launch_bounds__(k_vec_threads)
 bias_act_bf16_kernel(const float* __restrict__ x, const float* __restrict__ bias,
                      const float* __restrict__ x_scale, const float* __restrict__ w_scale, int cols,
-                     int valid_cols, ActKind act, uint16_t* __restrict__ out_bf16) {
+                     int valid_cols, Activation act, uint16_t* __restrict__ out_bf16) {
     const int row = static_cast<int>(blockIdx.x);
     const std::size_t base = static_cast<std::size_t>(row) * cols;
     const float xs = x_scale ? x_scale[row] : 1.0f;
@@ -612,7 +612,7 @@ bias_act_bf16_kernel(const float* __restrict__ x, const float* __restrict__ bias
 __global__ void __launch_bounds__(k_vec_threads)
 bias_act_fp8_kernel(const float* __restrict__ x, const float* __restrict__ bias,
                     const float* x_scale, const float* __restrict__ w_scale, int cols,
-                    int valid_cols, ActKind act, uint8_t* __restrict__ out_fp8,
+                    int valid_cols, Activation act, uint8_t* __restrict__ out_fp8,
                     float* out_scales) {
     constexpr int k_cache = 5;
     constexpr int k_step = k_vec_threads * 4;
@@ -762,25 +762,25 @@ residual_layernorm_kernel(const float* __restrict__ y, const float* __restrict__
     }
 }
 
-bool use_fp8_gemm(gpu::VisionFormat fmt, const BlasScratch& blas, const float* row_scale,
+bool use_fp8_gemm(weights::QuantFormat fmt, const BlasScratch& blas, const float* row_scale,
                   const float* inv_row_scale) noexcept {
     if (!blas.has_fp8 || row_scale == nullptr) return false;
-    if (fmt == gpu::VisionFormat::fp8 || fmt == gpu::VisionFormat::nvfp4) return true;
-    return (fmt == gpu::VisionFormat::int4 || fmt == gpu::VisionFormat::mxfp8) &&
+    if (fmt == weights::QuantFormat::fp8 || fmt == weights::QuantFormat::nvfp4) return true;
+    return (fmt == weights::QuantFormat::int4 || fmt == weights::QuantFormat::mxfp8) &&
            inv_row_scale != nullptr;
 }
 
 const uint8_t* resolve_weight_fp8(const void* w, const float* group_scales,
                                   const float* inv_row_scales, int rows, int cols,
-                                  gpu::VisionFormat fmt, uint16_t* scratch_buf, Stream stream) {
-    if (fmt == gpu::VisionFormat::fp8) return static_cast<const uint8_t*>(w);
+                                  weights::QuantFormat fmt, uint16_t* scratch_buf, Stream stream) {
+    if (fmt == weights::QuantFormat::fp8) return static_cast<const uint8_t*>(w);
     auto* w_fp8 = reinterpret_cast<uint8_t*>(scratch_buf);
-    if (fmt == gpu::VisionFormat::int4) {
+    if (fmt == weights::QuantFormat::int4) {
         dequant_int4_to_fp8(w, group_scales, inv_row_scales, rows, cols, w_fp8, stream);
-    } else if (fmt == gpu::VisionFormat::nvfp4) {
+    } else if (fmt == weights::QuantFormat::nvfp4) {
         dequant_nvfp4_to_fp8(w, reinterpret_cast<const uint8_t*>(group_scales), rows, cols, w_fp8,
                              stream);
-    } else if (fmt == gpu::VisionFormat::mxfp8) {
+    } else if (fmt == weights::QuantFormat::mxfp8) {
         dequant_mxfp8_to_fp8(w, reinterpret_cast<const uint8_t*>(group_scales), inv_row_scales,
                              rows, cols, w_fp8, stream);
     }
@@ -788,10 +788,10 @@ const uint8_t* resolve_weight_fp8(const void* w, const float* group_scales,
 }
 
 const uint16_t* resolve_weight_bf16(const void* w, const float* scales, const float* row_scales,
-                                    int rows, int cols, gpu::VisionFormat fmt,
+                                    int rows, int cols, weights::QuantFormat fmt,
                                     uint16_t* scratch_bf16, Stream stream) {
-    if (fmt == gpu::VisionFormat::bf16) return static_cast<const uint16_t*>(w);
-    if (fmt == gpu::VisionFormat::fp8 && scales == nullptr && row_scales != nullptr) {
+    if (fmt == weights::QuantFormat::bf16) return static_cast<const uint16_t*>(w);
+    if (fmt == weights::QuantFormat::fp8 && scales == nullptr && row_scales != nullptr) {
         const std::size_t total_vecs = static_cast<std::size_t>(rows) * (cols >> 4);
         const unsigned grid = static_cast<unsigned>(
             std::min<std::size_t>(4096, (total_vecs + k_vec_threads - 1) / k_vec_threads));
@@ -800,7 +800,7 @@ const uint16_t* resolve_weight_bf16(const void* w, const float* scales, const fl
         CUDA_CHECK(cudaGetLastError());
         return scratch_bf16;
     }
-    if (fmt == gpu::VisionFormat::nvfp4) {
+    if (fmt == weights::QuantFormat::nvfp4) {
         const std::size_t total_groups = static_cast<std::size_t>(rows) * (cols >> 4);
         const unsigned grid = static_cast<unsigned>(
             std::min<std::size_t>(4096, (total_groups + k_vec_threads - 1) / k_vec_threads));
@@ -815,33 +815,33 @@ const uint16_t* resolve_weight_bf16(const void* w, const float* scales, const fl
 
 void gemm_n_chunked(const uint16_t* x_bf16, const uint8_t* x_fp8, const void* w,
                     const float* group_scales, const float* row_scales, const float* inv_row_scales,
-                    gpu::VisionFormat fmt, uint16_t* w_scratch, float* y_f32, int ldy, int m,
+                    weights::QuantFormat fmt, uint16_t* w_scratch, float* y_f32, int ldy, int m,
                     int n_total, int k, const BlasScratch& blas, Stream stream) {
     const bool fp8_path = use_fp8_gemm(fmt, blas, row_scales, inv_row_scales) && x_fp8 != nullptr;
-    if (fp8_path && fmt == gpu::VisionFormat::fp8) {
+    if (fp8_path && fmt == weights::QuantFormat::fp8) {
         const bool ok = kernels::blas::fp8_gemm(
             x_fp8, k, static_cast<const uint8_t*>(w), k, y_f32, ldy, true, m, n_total, k, false,
             blas.workspace, blas.workspace_bytes, stream, blas.gemm_path, blas.sms);
         SEPPIA_CHECK(ok, "vision_kernels::gemm_n_chunked: fp8_gemm failed");
         return;
     }
-    if (!fp8_path && fmt == gpu::VisionFormat::bf16) {
+    if (!fp8_path && fmt == weights::QuantFormat::bf16) {
         gemm_bf16(x_bf16, k, static_cast<const uint16_t*>(w), k, y_f32, ldy, true, m, n_total, k,
                   blas, stream);
         return;
     }
     const std::size_t row_bytes =
-        fmt == gpu::VisionFormat::bf16
+        fmt == weights::QuantFormat::bf16
             ? static_cast<std::size_t>(k) * sizeof(uint16_t)
-            : ((fmt == gpu::VisionFormat::int4 || fmt == gpu::VisionFormat::nvfp4)
+            : ((fmt == weights::QuantFormat::int4 || fmt == weights::QuantFormat::nvfp4)
                    ? static_cast<std::size_t>(k / 2)
                    : static_cast<std::size_t>(k));
     const std::size_t sc_row_bytes =
-        fmt == gpu::VisionFormat::nvfp4
+        fmt == weights::QuantFormat::nvfp4
             ? static_cast<std::size_t>(k / k_nvfp4_group)
-            : (fmt == gpu::VisionFormat::mxfp8
+            : (fmt == weights::QuantFormat::mxfp8
                    ? static_cast<std::size_t>(k / k_mxfp8_group)
-                   : (fmt == gpu::VisionFormat::int4
+                   : (fmt == weights::QuantFormat::int4
                           ? static_cast<std::size_t>(k / k_int4_group) * sizeof(float)
                           : static_cast<std::size_t>(k / k_weight_group) * sizeof(float)));
 
@@ -933,11 +933,11 @@ void quantize_bf16_to_fp8(const uint16_t* x_bf16, int rows, int cols, uint8_t* o
 }
 
 void dequant_weights(const void* w_q, const float* scales, int rows, int cols,
-                     gpu::VisionFormat fmt, uint16_t* out_bf16, Stream stream) {
+                     weights::QuantFormat fmt, uint16_t* out_bf16, Stream stream) {
     SEPPIA_CHECK(rows > 0 && cols > 0, "vision_kernels::dequant_weights: invalid dimensions");
     SEPPIA_CHECK(w_q != nullptr && scales != nullptr && out_bf16 != nullptr,
                  "vision_kernels::dequant_weights: null pointer");
-    if (fmt == gpu::VisionFormat::int4) {
+    if (fmt == weights::QuantFormat::int4) {
         SEPPIA_CHECK((cols % k_int4_group) == 0,
                      "vision_kernels::dequant_weights: cols not multiple of int4 group");
         const std::size_t total_vecs = static_cast<std::size_t>(rows) * (cols >> 5);
@@ -948,7 +948,7 @@ void dequant_weights(const void* w_q, const float* scales, int rows, int cols,
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    if (fmt == gpu::VisionFormat::mxfp8) {
+    if (fmt == weights::QuantFormat::mxfp8) {
         SEPPIA_CHECK((cols % k_mxfp8_group) == 0,
                      "vision_kernels::dequant_weights: cols not multiple of mxfp8 group");
         const std::size_t total_vecs = static_cast<std::size_t>(rows) * (cols >> 4);
@@ -959,7 +959,7 @@ void dequant_weights(const void* w_q, const float* scales, int rows, int cols,
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    if (fmt == gpu::VisionFormat::nvfp4) {
+    if (fmt == weights::QuantFormat::nvfp4) {
         SEPPIA_CHECK((cols % k_nvfp4_group) == 0,
                      "vision_kernels::dequant_weights: cols not multiple of nvfp4 group");
         const std::size_t total_groups = static_cast<std::size_t>(rows) * (cols >> 4);
@@ -970,14 +970,14 @@ void dequant_weights(const void* w_q, const float* scales, int rows, int cols,
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    SEPPIA_CHECK(fmt == gpu::VisionFormat::fp8 || fmt == gpu::VisionFormat::int8,
+    SEPPIA_CHECK(fmt == weights::QuantFormat::fp8 || fmt == weights::QuantFormat::int8,
                  "vision_kernels::dequant_weights: unsupported format");
     SEPPIA_CHECK((cols % k_weight_group) == 0,
                  "vision_kernels::dequant_weights: cols not multiple of group");
     const std::size_t total_vecs = static_cast<std::size_t>(rows) * (cols >> 4);
     const unsigned grid = static_cast<unsigned>(
         std::min<std::size_t>(4096, (total_vecs + k_vec_threads - 1) / k_vec_threads));
-    if (fmt == gpu::VisionFormat::fp8) {
+    if (fmt == weights::QuantFormat::fp8) {
         vc::dequant_8bit_kernel<true, k_weight_group, k_vec_threads><<<grid, k_vec_threads, 0, stream>>>(
             w_q, scales, rows, cols, out_bf16);
     } else {
@@ -1065,7 +1065,7 @@ void flash_attention(const uint16_t* q_bf16, const uint16_t* k_bf16, const uint1
 }
 
 void bias_act(const float* x_f32, const float* bias_f32, const float* x_scale, const float* w_scale,
-              int rows, int cols, int valid_cols, ActKind act, uint16_t* out_bf16, Stream stream) {
+              int rows, int cols, int valid_cols, Activation act, uint16_t* out_bf16, Stream stream) {
     SEPPIA_CHECK(rows >= 0 && cols > 0 && (cols % 4) == 0 && valid_cols >= 0 && valid_cols <= cols,
                  "vision_kernels::bias_act: invalid dimensions");
     if (rows == 0) return;
@@ -1076,7 +1076,7 @@ void bias_act(const float* x_f32, const float* bias_f32, const float* x_scale, c
 }
 
 void bias_act_fp8(const float* x_f32, const float* bias_f32, const float* x_scale,
-                  const float* w_scale, int rows, int cols, int valid_cols, ActKind act,
+                  const float* w_scale, int rows, int cols, int valid_cols, Activation act,
                   uint8_t* out_fp8, float* out_scales, Stream stream) {
     SEPPIA_CHECK(rows >= 0 && cols > 0 && (cols % 4) == 0 && valid_cols >= 0 && valid_cols <= cols,
                  "vision_kernels::bias_act_fp8: invalid dimensions");
@@ -1132,7 +1132,7 @@ void gemm_bf16(const uint16_t* x_bf16, int ldx, const uint16_t* w_bf16, int ldw,
                              blas.workspace_bytes, stream, blas.gemm_path, blas.sms);
 }
 
-void attention_block(float* h_f32, int rows, int cols, int seq_padded, gpu::VisionFormat fmt,
+void attention_block(float* h_f32, int rows, int cols, int seq_padded, weights::QuantFormat fmt,
                      const AttentionWeights& weights, const AttentionScratch& scratch,
                      const BlasScratch& blas, Stream stream) {
     const int seq_valid = 4 * rows * cols;
@@ -1219,7 +1219,7 @@ void attention_block(float* h_f32, int rows, int cols, int seq_padded, gpu::Visi
     }
 }
 
-void mlp_block(float* h_f32, int seq_padded, gpu::VisionFormat fmt, const MlpWeights& weights,
+void mlp_block(float* h_f32, int seq_padded, weights::QuantFormat fmt, const MlpWeights& weights,
                const MlpScratch& scratch, const BlasScratch& blas, Stream stream) {
     SEPPIA_CHECK(seq_padded > 0 && (seq_padded % vc::k_fa_br) == 0,
                  "vision_kernels::mlp_block: invalid seq_padded");
@@ -1250,7 +1250,7 @@ void mlp_block(float* h_f32, int seq_padded, gpu::VisionFormat fmt, const MlpWei
             SEPPIA_CHECK(ok, "vision_kernels::mlp_block: fc fp8_gemm failed");
             auto* act_fp8 = reinterpret_cast<uint8_t*>(scratch.act_bf16);
             bias_act_fp8(scratch.gemm_f32, weights.bfc, scratch.x_scale, weights.fc_row_scale, c,
-                         k_mlp_dim_pad, k_mlp_dim, ActKind::gelu_tanh, act_fp8, scratch.x_scale,
+                         k_mlp_dim_pad, k_mlp_dim, Activation::gelu_tanh, act_fp8, scratch.x_scale,
                          stream);
             const uint8_t* proj_fp8 = resolve_weight_fp8(
                 weights.proj, weights.proj_scale, weights.proj_inv_row_scale, k_hidden,
@@ -1270,7 +1270,7 @@ void mlp_block(float* h_f32, int seq_padded, gpu::VisionFormat fmt, const MlpWei
             gemm_bf16(scratch.xb_bf16, k_hidden, fc_bf16, k_hidden, scratch.gemm_f32, k_mlp_dim_pad,
                       true, c, k_mlp_dim_pad, k_hidden, blas, stream);
             bias_act(scratch.gemm_f32, weights.bfc, nullptr, nullptr, c, k_mlp_dim_pad, k_mlp_dim,
-                     ActKind::gelu_tanh, scratch.act_bf16, stream);
+                     Activation::gelu_tanh, scratch.act_bf16, stream);
             const uint16_t* proj_bf16 = resolve_weight_bf16(
                 weights.proj, weights.proj_scale, weights.proj_row_scale, k_hidden, k_mlp_dim_pad,
                 fmt, scratch.w_bf16, stream);
@@ -1281,7 +1281,7 @@ void mlp_block(float* h_f32, int seq_padded, gpu::VisionFormat fmt, const MlpWei
     }
 }
 
-void layer_block(float* h_f32, int rows, int cols, int seq_padded, gpu::VisionFormat fmt,
+void layer_block(float* h_f32, int rows, int cols, int seq_padded, weights::QuantFormat fmt,
                  const AttentionWeights& aw, const MlpWeights& mw, const AttentionScratch& as,
                  const MlpScratch& ms, uint16_t* attn_bf16, const BlasScratch& blas,
                  Stream stream) {
@@ -1390,7 +1390,7 @@ void layer_block(float* h_f32, int rows, int cols, int seq_padded, gpu::VisionFo
             SEPPIA_CHECK(ok, "vision_kernels::layer_block: fc fp8_gemm failed");
             auto* act_fp8 = reinterpret_cast<uint8_t*>(ms.act_bf16);
             bias_act_fp8(y_f32, mw.bfc, ms.x_scale, mw.fc_row_scale, c, k_mlp_dim_pad, k_mlp_dim,
-                         ActKind::gelu_tanh, act_fp8, ms.x_scale, stream);
+                         Activation::gelu_tanh, act_fp8, ms.x_scale, stream);
             ok = kernels::blas::fp8_gemm(act_fp8, k_mlp_dim_pad, proj_fp8, k_mlp_dim_pad, y_f32,
                                          k_hidden, true, c, k_hidden, k_mlp_dim_pad, false,
                                          blas.workspace, blas.workspace_bytes, stream,
@@ -1403,7 +1403,7 @@ void layer_block(float* h_f32, int rows, int cols, int seq_padded, gpu::VisionFo
             gemm_bf16(ms.xb_bf16, k_hidden, fc_bf16, k_hidden, y_f32, k_mlp_dim_pad, true, c,
                       k_mlp_dim_pad, k_hidden, blas, stream);
             bias_act(y_f32, mw.bfc, nullptr, nullptr, c, k_mlp_dim_pad, k_mlp_dim,
-                     ActKind::gelu_tanh, ms.act_bf16, stream);
+                     Activation::gelu_tanh, ms.act_bf16, stream);
             gemm_bf16(ms.act_bf16, k_mlp_dim_pad, proj_bf16, k_mlp_dim_pad, y_f32, k_hidden, true,
                       c, k_hidden, k_mlp_dim_pad, blas, stream);
             bias_residual(y_f32, mw.bproj, nullptr, nullptr, c, h_slice, stream);
@@ -1411,7 +1411,7 @@ void layer_block(float* h_f32, int rows, int cols, int seq_padded, gpu::VisionFo
     }
 }
 
-void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionFormat fmt,
+void merge_project(const float* h_f32, int tiles, int tiles_padded, weights::QuantFormat fmt,
                    const MergeWeights& weights, const MergeScratch& scratch, uint16_t* out_bf16,
                    const BlasScratch& blas, Stream stream) {
     SEPPIA_CHECK(tiles > 0 && tiles_padded >= tiles && (tiles_padded % 16) == 0,
@@ -1449,7 +1449,7 @@ void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionF
             auto* mid_fp8 = reinterpret_cast<uint8_t*>(scratch.mid_bf16);
             bias_act_fp8(scratch.gemm_f32, weights.proj_in_bias, fp8_in ? scratch.x_scale : nullptr,
                          fp8_in ? weights.proj_in_row_scale : nullptr, c, k_merged, k_merged,
-                         ActKind::gelu_exact, mid_fp8, scratch.x_scale, stream);
+                         Activation::gelu_exact, mid_fp8, scratch.x_scale, stream);
             gemm_n_chunked(nullptr, mid_fp8, weights.proj_out, weights.proj_out_scale,
                            weights.proj_out_row_scale, weights.proj_out_inv_row_scale, fmt,
                            scratch.w_bf16, scratch.gemm_f32, k_llm_hidden, c, k_llm_hidden,
@@ -1457,7 +1457,7 @@ void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionF
         } else {
             bias_act(scratch.gemm_f32, weights.proj_in_bias, fp8_in ? scratch.x_scale : nullptr,
                      fp8_in ? weights.proj_in_row_scale : nullptr, c, k_merged, k_merged,
-                     ActKind::gelu_exact, scratch.mid_bf16, stream);
+                     Activation::gelu_exact, scratch.mid_bf16, stream);
             gemm_n_chunked(scratch.mid_bf16, nullptr, weights.proj_out, weights.proj_out_scale,
                            weights.proj_out_row_scale, nullptr, fmt, scratch.w_bf16,
                            scratch.gemm_f32, k_llm_hidden, c, k_llm_hidden, k_merged, blas, stream);
@@ -1466,7 +1466,7 @@ void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionF
         uint16_t* out_slice = out_bf16 + static_cast<std::size_t>(t0) * k_llm_hidden;
         bias_act(scratch.gemm_f32, weights.proj_out_bias, fp8_out ? scratch.x_scale : nullptr,
                  fp8_out ? weights.proj_out_row_scale : nullptr, c, k_llm_hidden, k_llm_hidden,
-                 ActKind::none, out_slice, stream);
+                 Activation::none, out_slice, stream);
     }
 }
 

@@ -2,8 +2,8 @@
 #include "models/deepseek/vision_layout.h"
 
 #include "core/check.h"
-#include "core/checkpoint.h"
-#include "core/gguf.h"
+#include "weights/io/checkpoint.h"
+#include "weights/io/gguf.h"
 #include "core/os.h"
 #include "core/json.h"
 #include "kernels/blas/blas.h"
@@ -28,12 +28,12 @@
 
 namespace seppia::models::deepseek {
 
-draft::Kind sidecar_drafter(const checkpoint::Bundle& bundle) {
+draft::Kind sidecar_drafter(const weights::checkpoint::Bundle& bundle) {
     return bundle.contains("mtp.main_proj.weight") && bundle.contains("mtp.0.hc_attn.fn.weight")
                ? draft::Kind::dspark : draft::Kind::none;
 }
 
-draft::Kind native_drafter(const checkpoint::Bundle& bundle, const ModelConfig& cfg) {
+draft::Kind native_drafter(const weights::checkpoint::Bundle& bundle, const ModelConfig& cfg) {
     return cfg.has_mtp ? sidecar_drafter(bundle) : draft::Kind::none;
 }
 
@@ -108,7 +108,7 @@ std::vector<int> expand_source_layer_list(std::span<const int> raw, int num_laye
     return out;
 }
 
-std::vector<int> read_gguf_i32_arr(const gguf::File& file, std::string_view pfx,
+std::vector<int> read_gguf_i32_arr(const weights::gguf::File& file, std::string_view pfx,
                                    std::string_view suffix) {
     std::vector<int> out;
     const auto arr = gguf_u64_arr(file, pfx, suffix);
@@ -177,7 +177,7 @@ void parse_schedule_json(const nlohmann::json& root, const nlohmann::json& text,
     validate_schedule(s, num_layers);
 }
 
-void parse_schedule_gguf(const gguf::File& file, std::string_view pfx, int num_layers,
+void parse_schedule_gguf(const weights::gguf::File& file, std::string_view pfx, int num_layers,
                          Schedule& s) {
     s = Schedule::default_schedule(num_layers);
     auto cr = read_gguf_i32_arr(file, pfx, "attention.compress_ratios");
@@ -329,7 +329,7 @@ void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
     }
 }
 
-void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
+void parse_gguf(const weights::gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
     const auto dspark_targets = read_gguf_i32_arr(file, pfx, "dspark.target_layers");
     const int default_nextn =
         !dspark_targets.empty() ? static_cast<int>(dspark_targets.size()) : cfg.num_nextn_predict_layers;
@@ -357,7 +357,7 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
     cfg.routed_scaling_factor =
         gguf_float(file, pfx, "expert_weights_scale", cfg.routed_scaling_factor);
     cfg.swiglu_limit = gguf_float(file, pfx, "feed_forward_limit", cfg.swiglu_limit);
-    if (const gguf::Array* cl = file.kv_array(std::string(pfx) + "swiglu_clamp_exp"); cl != nullptr) {
+    if (const weights::gguf::Array* cl = file.kv_array(std::string(pfx) + "swiglu_clamp_exp"); cl != nullptr) {
         if (const auto* vf = std::get_if<std::vector<float>>(&cl->data); vf != nullptr && !vf->empty()) {
             cfg.swiglu_limit = (*vf)[0];
         }
@@ -469,14 +469,14 @@ Schedule Schedule::default_schedule(int num_layers) {
 Schedule Schedule::from_model_path(const std::filesystem::path& model_path,
                                    const ModelConfig& cfg) {
     if (model_path.empty()) return Schedule::default_schedule(cfg.num_layers);
-    const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
+    const std::filesystem::path resolved = weights::checkpoint::resolve_model_path(model_path);
     Schedule s{};
-    if (auto pg = checkpoint::open_gguf_meta(resolved)) {
+    if (auto pg = weights::checkpoint::open_gguf_meta(resolved)) {
         const std::string arch(pg->gguf->kv_string("general.architecture").value_or("deepseek41"));
         parse_schedule_gguf(*pg->gguf, arch + ".", cfg.num_layers, s);
         return s;
     }
-    if (const auto cfg_text = checkpoint::read_optional_meta_text(resolved, "config.json")) {
+    if (const auto cfg_text = weights::checkpoint::read_optional_meta_text(resolved, "config.json")) {
         const nlohmann::json root = parse::json_checked<nlohmann::json>(*cfg_text);
         const nlohmann::json& text =
             (root.contains("text_config") && root["text_config"].is_object()) ? root["text_config"]
@@ -603,7 +603,7 @@ draft::Kind drafter_for_path(const std::filesystem::path& path) {
     std::error_code ec;
     if (!std::filesystem::exists(path, ec) || ec) return draft::Kind::none;
     try {
-        return sidecar_drafter(checkpoint::Bundle(path));
+        return sidecar_drafter(weights::checkpoint::Bundle(path));
     } catch (const std::exception&) {
         return draft::Kind::none;
     }
@@ -720,12 +720,12 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     eff.use_pruned_unembed = false;
     if (eff.config.hidden == 0) eff.config = default_config();
     const ModelConfig& cfg = eff.config;
-    auto select = [](DenseTensor& tensor, const FootprintProbeInput&, const checkpoint::Bundle&) {
+    auto select = [](DenseTensor& tensor, const FootprintProbeInput&, const weights::checkpoint::Bundle&) {
         return tensor.encoded();
     };
-    checkpoint::Bundle bundle;
+    weights::checkpoint::Bundle bundle;
     const Schedule sched = Schedule::from_model_path(eff.model_path, cfg);
-    const auto adapters = [&](const checkpoint::Bundle& source) {
+    const auto adapters = [&](const weights::checkpoint::Bundle& source) {
         const auto gm = resolve_global_tensors(source);
         const auto layers = resolve_layers(source, cfg, sched);
         return open_adapters(gm, layers, cfg, sched, eff.loras);
@@ -937,7 +937,7 @@ kv::Format validate_runtime_contract(kv::Format kv_fmt, const edit::Plan& edit_p
     return kv_fmt;
 }
 
-static vision_host::Layout probe_vision(const checkpoint::Bundle& bundle,
+static vision_host::Layout probe_vision(const weights::checkpoint::Bundle& bundle,
                                         const FootprintProbeInput& in) {
     if (!vision_host::find_first(bundle, {"vision_model.patch_embed.proj.weight",
                                           "vision_tower.patch_embed.weight", "v.patch_embd.weight"})) {

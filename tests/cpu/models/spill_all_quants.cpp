@@ -28,9 +28,9 @@ using namespace seppia;
 using namespace seppia::models;
 using namespace seppia::models::detail::quant;
 using namespace seppia::kernels::iq_tables;
-using Fmt = weights::ExpertFormat;
+using Fmt = weights::QuantFormat;
 
-static_assert(weights::k_expert_names.size() == 29);
+static_assert(weights::k_expert_format_count == 29);
 
 constexpr std::array<Fmt, 29> k_all_formats = {
     Fmt::nvfp4, Fmt::mxfp8, Fmt::bf16, Fmt::fp8, Fmt::fp8_block, Fmt::int8,
@@ -176,7 +176,7 @@ WeightFixture make_fixture(Fmt fmt, int rows, int cols, SplitMix64& rng, uint8_t
     const auto fill_random_bytes = [&](std::vector<uint8_t>& buf) {
         for (uint8_t& b : buf) b = rng.byte();
     };
-    const weights::FormatSpec spec = weights::expert_spec(fmt);
+    const weights::FormatSpec spec = weights::format_spec(fmt);
 
     switch (fmt) {
         case Fmt::q4_0:
@@ -376,6 +376,18 @@ WeightFixture make_fixture(Fmt fmt, int rows, int cols, SplitMix64& rng, uint8_t
             for (uint16_t& h : wf.svh) h = f32_to_f16(rng.uniform(-1.2f, 1.2f));
             break;
         }
+        case Fmt::f32:
+        case Fmt::f16:
+        case Fmt::fp8_e5m2:
+        case Fmt::mxfp6_e3m2:
+        case Fmt::mxfp6_e2m3:
+        case Fmt::int4:
+        case Fmt::aqlm:
+        case Fmt::tq1_0:
+        case Fmt::tq2_0:
+        case Fmt::q8_1:
+        case Fmt::q8_k:
+            break;
     }
     return wf;
 }
@@ -384,7 +396,7 @@ std::vector<double> oracle_dequant_f64(const WeightFixture& wf) {
     const int rows = wf.rows;
     const int cols = wf.cols;
     std::vector<double> out(static_cast<std::size_t>(rows) * cols, 0.0);
-    const weights::FormatSpec spec = weights::expert_spec(wf.format);
+    const weights::FormatSpec spec = weights::format_spec(wf.format);
 
     switch (wf.format) {
         case Fmt::q4_0: {
@@ -972,6 +984,18 @@ std::vector<double> oracle_dequant_f64(const WeightFixture& wf) {
             }
             break;
         }
+        case Fmt::f32:
+        case Fmt::f16:
+        case Fmt::fp8_e5m2:
+        case Fmt::mxfp6_e3m2:
+        case Fmt::mxfp6_e2m3:
+        case Fmt::int4:
+        case Fmt::aqlm:
+        case Fmt::tq1_0:
+        case Fmt::tq2_0:
+        case Fmt::q8_1:
+        case Fmt::q8_k:
+            break;
     }
     if (wf.factor != 1.0f) {
         const double f = static_cast<double>(wf.factor);
@@ -1077,13 +1101,13 @@ PreparedAct prepare_act(Fmt fmt, TestIsa isa, const std::vector<float>& x_f32, i
                         const uint16_t* exl3_suh) {
     PreparedAct p{};
     const bool use_bf16 = (isa == TestIsa::avx512_bf16);
-    const CpuActKind kind = act_kind_for(fmt, use_bf16);
+    const weights::ActMode kind = act_kind_for(fmt, use_bf16);
     p.view.kind = kind;
-    if (kind == CpuActKind::f32) {
+    if (kind == weights::ActMode::f32) {
         p.f32 = x_f32;
         p.view.f32 = p.f32.data();
         p.view.row_stride_elems = cols;
-    } else if (kind == CpuActKind::bf16) {
+    } else if (kind == weights::ActMode::a16) {
         p.bf16.resize(static_cast<std::size_t>(nt) * cols);
         for (int t = 0; t < nt; ++t) {
             convert_row_bf16(x_f32.data() + static_cast<std::size_t>(t) * cols, cols,
@@ -1092,7 +1116,7 @@ PreparedAct prepare_act(Fmt fmt, TestIsa isa, const std::vector<float>& x_f32, i
         p.view.bf16 = p.bf16.data();
         p.view.f32 = x_f32.data();
         p.view.row_stride_elems = cols;
-    } else if (kind == CpuActKind::q8_0) {
+    } else if (kind == weights::ActMode::q8_0) {
         const int nb = (cols + 31) / 32;
         p.q8_0.resize(static_cast<std::size_t>(nt) * nb);
         for (int t = 0; t < nt; ++t) {
@@ -1111,7 +1135,7 @@ PreparedAct prepare_act(Fmt fmt, TestIsa isa, const std::vector<float>& x_f32, i
         }
         p.view.q8_0 = p.q8_0.data();
         p.view.row_stride_elems = nb;
-    } else if (kind == CpuActKind::q8_k) {
+    } else if (kind == weights::ActMode::q8_k) {
         const int nb = cols / 256;
         p.q8_k.resize(static_cast<std::size_t>(nt) * nb);
         for (int t = 0; t < nt; ++t) {
@@ -1242,17 +1266,17 @@ void test_all29_two_stage_oracle_and_isa_parity() {
                 const PreparedAct act =
                     prepare_act(fmt, isa, x_f32, nt, cols, wf.suh.empty() ? nullptr : wf.suh.data());
                 const std::vector<float> y = run_matvec_isa(wf, isa, act, nt);
-                const CpuActKind kind = act_kind_for(fmt, isa == TestIsa::avx512_bf16);
+                const weights::ActMode kind = act_kind_for(fmt, isa == TestIsa::avx512_bf16);
 
                 double err_a = 0.0;
                 double err_b = rel_l2_f64(y, ref_stage_b);
-                if (kind == CpuActKind::q8_0) {
+                if (kind == weights::ActMode::q8_0) {
                     const auto xq_f64 = dequant_q8_0_to_f64(act.q8_0, nt, cols);
                     const auto ref_a = oracle_matvec_f64(w_f64, rows, cols, xq_f64, nt);
                     err_a = rel_l2_f64(y, ref_a);
                     SEPPIA_TEST_CHECK(err_a <= 1e-5);
                     SEPPIA_TEST_CHECK(err_b <= 8e-3);
-                } else if (kind == CpuActKind::q8_k) {
+                } else if (kind == weights::ActMode::q8_k) {
                     const auto xq_f64 = dequant_q8_k_to_f64(act.q8_k, nt, cols);
                     const auto ref_a = oracle_matvec_f64(w_f64, rows, cols, xq_f64, nt);
                     err_a = rel_l2_f64(y, ref_a);
@@ -1362,7 +1386,7 @@ void test_format_bit_traps_and_ubsan_edges() {
             for (const TestIsa isa : isas) {
                 const auto act = prepare_act(fmt, isa, x_signed, 1, 256, nullptr);
                 const auto y = run_matvec_isa(wf, isa, act, 1);
-                const auto xq_f64 = (act.view.kind == CpuActKind::q8_0)
+                const auto xq_f64 = (act.view.kind == weights::ActMode::q8_0)
                                         ? dequant_q8_0_to_f64(act.q8_0, 1, 256)
                                         : dequant_q8_k_to_f64(act.q8_k, 1, 256);
                 const auto ref_a = oracle_matvec_f64(w_f64, 8, 256, xq_f64, 1);
@@ -1890,8 +1914,8 @@ void test_expert_pool_all29_and_heterogeneous_e2e() {
     SplitMix64 rng{0x1122334455667788ULL};
 
     struct ExpertBundle {
-        weights::ExpertFormat w13_fmt;
-        weights::ExpertFormat w2_fmt;
+        weights::QuantFormat w13_fmt;
+        weights::QuantFormat w2_fmt;
         weights::GateUpLayout gate_up;
         uint8_t w13_bits = 0;
         uint8_t w2_bits = 0;
@@ -2069,8 +2093,8 @@ void test_expert_pool_all29_and_heterogeneous_e2e() {
         shape.top_k = k_top_k;
         shape.softcap_act = b.softcap;
         shape.act = (b.gate_up == weights::GateUpLayout::nongated)
-                        ? kernels::MoeAct::squared_relu_tanh
-                        : kernels::MoeAct::swiglu;
+                        ? Activation::squared_relu_tanh
+                        : Activation::swiglu;
 
         std::vector<float> x_host(static_cast<std::size_t>(rows) * k_hidden);
         for (float& v : x_host) v = bf16_to_f32(f32_to_bf16(rng.uniform(-0.08f, 0.08f)));
@@ -2083,7 +2107,7 @@ void test_expert_pool_all29_and_heterogeneous_e2e() {
         std::vector<float> out_host(static_cast<std::size_t>(rows) * k_top_k * k_hidden, -777.0f);
         pool.run_layer(b.ex, shape, b.strides, rows, ids_host, x_host, out_host);
 
-        const kernels::UpActMode act_mode = kernels::resolve_up_act_mode(b.gate_up, shape);
+        const models::UpActMode act_mode = models::resolve_up_act_mode(b.gate_up, shape);
         const bool is_exl3_w13 = (b.w13_fmt == Fmt::exl3);
         const bool has_q8_w13 = is_int_vnni_format(b.w13_fmt);
         const bool has_q8_w2 = is_int_vnni_format(b.w2_fmt);
@@ -2093,8 +2117,8 @@ void test_expert_pool_all29_and_heterogeneous_e2e() {
                 : 4e-3;
         const auto dequant_x_q8 = [&](const float* src, int cols, Fmt fmt) -> std::vector<double> {
             std::vector<double> res(static_cast<std::size_t>(cols), 0.0);
-            const CpuActKind kind = act_kind_for(fmt, false);
-            if (kind == CpuActKind::q8_0) {
+            const weights::ActMode kind = act_kind_for(fmt, false);
+            if (kind == weights::ActMode::q8_0) {
                 std::vector<BlockQ8_0> q(static_cast<std::size_t>((cols + 31) / 32));
                 quantize_row_q8_0_scalar(src, cols, q.data());
                 for (int c = 0; c < cols; ++c) {
@@ -2102,7 +2126,7 @@ void test_expert_pool_all29_and_heterogeneous_e2e() {
                     res[static_cast<std::size_t>(c)] =
                         static_cast<double>(blk.d) * static_cast<double>(blk.qs[c % 32]);
                 }
-            } else if (kind == CpuActKind::q8_k) {
+            } else if (kind == weights::ActMode::q8_k) {
                 std::vector<BlockQ8_K> q(static_cast<std::size_t>(cols / 256));
                 quantize_row_q8_k_scalar(src, cols, q.data());
                 for (int c = 0; c < cols; ++c) {

@@ -2,7 +2,8 @@
 #include "models/deepseek/probe.h"
 
 #include "core/check.h"
-#include "core/checkpoint.h"
+#include "weights/repack_mxfp4.h"
+#include "weights/io/checkpoint.h"
 #include "cuda/check.h"
 #include "core/json.h"
 #include "core/log.h"
@@ -13,10 +14,10 @@
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "lora/lora.h"
-#include "models/common/host_table.h"
+#include "weights/host_table.h"
 #include "models/common/loader.h"
-#include "models/common/nvfp4_reorder.h"
-#include "models/common/weight_layout.h"
+#include "weights/nvfp4_reorder.h"
+#include "weights/weight_layout.h"
 #include "models/deepseek/expert_layout.h"
 
 #include <cuda_runtime.h>
@@ -40,7 +41,7 @@ constexpr double k_mib_bytes = 1048576.0;
 
 void* upload_host_bytes(models::Loader& loader, const void* src, std::size_t bytes) {
     if (bytes == 0) return nullptr;
-    void* dst = loader.heap().alloc(bytes, model::k_align_bytes);
+    void* dst = loader.heap().alloc(bytes, weights::k_align_bytes);
     const cuda::UploadSlice sl{nullptr, 0, bytes, dst, static_cast<const std::byte*>(src)};
     loader.uploader().upload(std::span<const cuda::UploadSlice>(&sl, 1), loader.stream());
     return dst;
@@ -48,20 +49,20 @@ void* upload_host_bytes(models::Loader& loader, const void* src, std::size_t byt
 
 void* alloc_zeroed(models::Loader& loader, std::size_t bytes) {
     if (bytes == 0) return nullptr;
-    void* dst = loader.heap().alloc(bytes, model::k_align_bytes);
+    void* dst = loader.heap().alloc(bytes, weights::k_align_bytes);
     CUDA_CHECK(cudaMemsetAsync(dst, 0, bytes, loader.stream()));
     return dst;
 }
 
-std::size_t tensor_numel(const checkpoint::TensorInfo& ti) noexcept {
+std::size_t tensor_numel(const weights::checkpoint::TensorInfo& ti) noexcept {
     std::size_t n = 1;
     for (int64_t d : ti.shape) n *= static_cast<std::size_t>(d > 0 ? d : 0);
     return n;
 }
 
-std::vector<float> read_tensor_f32(const checkpoint::Bundle& b, const std::string& name,
+std::vector<float> read_tensor_f32(const weights::checkpoint::Bundle& b, const std::string& name,
                                    std::size_t expected_elems) {
-    const checkpoint::TensorInfo* ti = b.find(name);
+    const weights::checkpoint::TensorInfo* ti = b.find(name);
     if (ti == nullptr) return {};
     const auto src = b.read_f32(ti->name);
     std::vector<float> vals(expected_elems, 0.0f);
@@ -88,7 +89,7 @@ const float* load_hc_scale(models::Loader& loader, const TensorSlot& slot, int h
                            float default_val) {
     const std::size_t hc_rows = static_cast<std::size_t>(2 * hc + hc * hc);
     std::vector<float> vals(hc_rows, default_val);
-    const checkpoint::Bundle& b = loader.bundle();
+    const weights::checkpoint::Bundle& b = loader.bundle();
     if (!slot.weight.empty() && b.find(slot.weight) != nullptr) {
         const auto src = b.read_f32(slot.weight);
         if (src.size() == 3u) {
@@ -198,7 +199,7 @@ weights::Dense load_dense(models::Loader& loader, const TensorSlot& slot, int ro
     weights::Dense d{};
     d.rows = rows;
     d.cols = cols;
-    d.format = weights::DenseFormat::bf16;
+    d.format = weights::QuantFormat::bf16;
     if (slot.weight.empty()) {
         if (!allow_missing) {
             throw std::runtime_error("deepseek::load: missing required dense tensor");
@@ -206,8 +207,8 @@ weights::Dense load_dense(models::Loader& loader, const TensorSlot& slot, int ro
         d.data = alloc_zeroed(loader, static_cast<std::size_t>(rows) * cols * sizeof(uint16_t));
         return d;
     }
-    const checkpoint::Bundle& b = loader.bundle();
-    const checkpoint::TensorInfo* ti = b.find(slot.weight);
+    const weights::checkpoint::Bundle& b = loader.bundle();
+    const weights::checkpoint::TensorInfo* ti = b.find(slot.weight);
     SEPPIA_CHECK(ti != nullptr, "deepseek::load: missing tensor in bundle");
     const bool has_lora = loader.has_lora(slot.weight);
 
@@ -219,7 +220,7 @@ weights::Dense load_dense(models::Loader& loader, const TensorSlot& slot, int ro
         std::vector<uint8_t> codes;
         std::vector<uint8_t> scales;
         if (try_narrow_f32_to_mxfp8_block32(f32, rows, cols, codes, scales)) {
-            d.format = weights::DenseFormat::mxfp8_block32;
+            d.format = weights::QuantFormat::mxfp8_block32;
             d.data = upload_host_bytes(loader, codes.data(), codes.size());
             d.scales = upload_host_bytes(loader, scales.data(), scales.size());
             if (saved_bytes != nullptr) {
@@ -231,11 +232,11 @@ weights::Dense load_dense(models::Loader& loader, const TensorSlot& slot, int ro
         }
     }
 
-    const checkpoint::TensorInfo* sc_ti = slot.scale.empty() ? nullptr : b.find(slot.scale);
-    const checkpoint::TensorInfo* fac_ti = slot.factor.empty() ? nullptr : b.find(slot.factor);
+    const weights::checkpoint::TensorInfo* sc_ti = slot.scale.empty() ? nullptr : b.find(slot.scale);
+    const weights::checkpoint::TensorInfo* fac_ti = slot.factor.empty() ? nullptr : b.find(slot.factor);
     if (!has_lora && !force_bf16 && ti->storage == weights::Storage::fp8_e4m3 && sc_ti != nullptr &&
         weights::is_e8m0_scale_storage(sc_ti->storage)) {
-        d.format = weights::DenseFormat::mxfp8_block32;
+        d.format = weights::QuantFormat::mxfp8_block32;
         d.data = loader.raw_upload(*ti);
         d.scales = loader.raw_upload(*sc_ti);
         return d;
@@ -243,21 +244,25 @@ weights::Dense load_dense(models::Loader& loader, const TensorSlot& slot, int ro
 
     const std::string_view stem = lora::strip_weight_suffix(slot.weight);
     if (!has_lora && !force_bf16 && ti->storage == weights::Storage::u8 && fac_ti != nullptr &&
-        !model::detect_nvfp4_dense(b, stem).has_value()) {
-        d.format = weights::DenseFormat::nvfp4;
+        !weights::detect_nvfp4_dense(b, stem).has_value()) {
+        d.format = weights::QuantFormat::nvfp4;
         d.data = loader.raw_upload(*ti);
         if (sc_ti != nullptr) d.scales = loader.raw_upload(*sc_ti);
         const auto fvals = read_tensor_f32(b, slot.factor, tensor_numel(*fac_ti));
         if (!fvals.empty()) d.global_scale = fvals[0];
         if (!slot.input_scale.empty()) {
-            const checkpoint::TensorInfo* in_ti = b.find(slot.input_scale);
+            const weights::checkpoint::TensorInfo* in_ti = b.find(slot.input_scale);
             if (in_ti != nullptr && weights::is_float_storage(in_ti->storage)) {
-                d.act_scale = model::read_nvfp4_input_scale(b, slot.input_scale, false);
+                d.act.scale = weights::read_nvfp4_input_scale(b, slot.input_scale, false);
             }
         }
+        if (d.act.scale <= 0.0f) {
+            d.act.decode = weights::ActMode::a16;
+            d.act.prefill = weights::ActMode::a16;
+        }
         if (d.scales != nullptr && sc_ti != nullptr &&
-            model::should_swizzle_nvfp4_dense(rows, cols, d.act_scale, d.nvfp4_act_mode,
-                                              allow_nvfp4_swizzle)) {
+            weights::should_swizzle_nvfp4_dense(rows, cols, d.act.scale, d.act.prefill,
+                                                allow_nvfp4_swizzle)) {
             const std::size_t expect_s =
                 static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 16);
             SEPPIA_CHECK(sc_ti->bytes == expect_s,
@@ -265,7 +270,7 @@ weights::Dense load_dense(models::Loader& loader, const TensorSlot& slot, int ro
             loader.flush();
             const std::size_t swz_bytes = kernels::dense::nvfp4_swizzled_scale_bytes(rows, cols);
             auto* swz =
-                static_cast<uint8_t*>(loader.heap().alloc(swz_bytes, model::k_align_bytes));
+                static_cast<uint8_t*>(loader.heap().alloc(swz_bytes, weights::k_align_bytes));
             kernels::dense::swizzle_nvfp4_scales_128x4(static_cast<const uint8_t*>(d.scales), rows,
                                                        cols, swz, loader.stream());
             d.swizzled_scales = swz;
@@ -274,21 +279,21 @@ weights::Dense load_dense(models::Loader& loader, const TensorSlot& slot, int ro
     }
 
     DenseLoadConfig dcfg{};
-    if (force_bf16) dcfg.force_fmt = weights::DenseFormat::bf16;
+    if (force_bf16) dcfg.force_fmt = weights::QuantFormat::bf16;
     dcfg.allow_s8tc = allow_s8tc;
     dcfg.allow_fp8_repack = false;
     dcfg.allow_nvfp4_swizzle = allow_nvfp4_swizzle;
     return loader.load_dense(slot.weight, rows, cols, dcfg);
 }
 
-std::vector<std::string> load_vocab_pieces(const checkpoint::Bundle& bundle) {
-    if (const gguf::File* gf = bundle.gguf(); gf != nullptr) {
+std::vector<std::string> load_vocab_pieces(const weights::checkpoint::Bundle& bundle) {
+    if (const weights::gguf::File* gf = bundle.gguf(); gf != nullptr) {
         if (const auto* toks = gf->kv_string_array("tokenizer.ggml.tokens");
             toks != nullptr && !toks->empty()) {
             return *toks;
         }
     }
-    const auto tok_json = checkpoint::read_optional_meta_text(bundle.path(), "tokenizer.json");
+    const auto tok_json = weights::checkpoint::read_optional_meta_text(bundle.path(), "tokenizer.json");
     if (!tok_json.has_value()) return {};
     try {
         const nlohmann::json j = parse::json_checked<nlohmann::json>(*tok_json);
@@ -337,14 +342,14 @@ std::vector<std::string> load_vocab_pieces(const checkpoint::Bundle& bundle) {
 
 weights::Expert load_experts_resident(models::Loader& loader, const LayerExpertMeta& meta,
                                       int experts, int hidden, int inter) {
-    const checkpoint::Bundle& b = loader.bundle();
+    const weights::checkpoint::Bundle& b = loader.bundle();
     weights::Expert ex{};
     ex.gate_up = weights::GateUpLayout::split;
     ex.w13_format = meta.w13_fmt;
     ex.w2_format = meta.w2_fmt;
 
-    auto upload_single = [&](const checkpoint::TensorInfo* ti, const checkpoint::TensorInfo* sti,
-                             const checkpoint::TensorInfo* fti, int rows_per_e, int cols,
+    auto upload_single = [&](const weights::checkpoint::TensorInfo* ti, const weights::checkpoint::TensorInfo* sti,
+                             const weights::checkpoint::TensorInfo* fti, int rows_per_e, int cols,
                              bool is_gate_up, const void*& wptr, const void*& sptr,
                              const float*& fptr) {
         if (ti->storage == weights::Storage::nvfp4_ggml) {
@@ -356,17 +361,17 @@ weights::Expert load_experts_resident(models::Loader& loader, const LayerExpertM
             std::vector<uint8_t> codes(code_bytes);
             std::vector<uint8_t> scales(scale_bytes);
             if (is_gate_up) {
-                model::reorder_nvfp4_gate_up_experts(raw.data(), experts, rows_per_e / 2, cols,
+                weights::reorder_nvfp4_gate_up_experts(raw.data(), experts, rows_per_e / 2, cols,
                                                      codes.data(), scales.data());
                 ex.gate_up = weights::GateUpLayout::interleaved;
             } else {
-                model::reorder_nvfp4_down_experts(raw.data(), experts, rows_per_e, cols,
+                weights::reorder_nvfp4_down_experts(raw.data(), experts, rows_per_e, cols,
                                                   codes.data(), scales.data());
             }
             wptr = upload_host_bytes(loader, codes.data(), codes.size());
             sptr = upload_host_bytes(loader, scales.data(), scales.size());
             const std::vector<float> factors =
-                model::read_gguf_nvfp4_expert_scales(b, ti->name, experts);
+                weights::read_gguf_nvfp4_expert_scales(b, ti->name, experts);
             fptr = loader.upload_f32(factors);
             return;
         }
@@ -377,7 +382,7 @@ weights::Expert load_experts_resident(models::Loader& loader, const LayerExpertM
             const std::size_t n_blk =
                 static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols / 32);
             std::vector<uint8_t> ggml(n_blk * 17u);
-            repack_mxfp4_hf_to_ggml(
+            weights::repack_mxfp4_hf_to_ggml(
                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(raw.data()), raw.size()),
                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sraw.data()),
                                          sraw.size()),
@@ -397,14 +402,7 @@ weights::Expert load_experts_resident(models::Loader& loader, const LayerExpertM
         if (meta.w1_ti->storage == weights::Storage::nvfp4_ggml) {
             const model::GgufNvfp4SeparateGateUpOut res =
                 model::upload_gguf_nvfp4_separate_gate_up_experts(
-                    b, *meta.w1_ti, *meta.w3_ti, experts, inter, hidden, false,
-                    [&](std::size_t bytes, std::string_view, const void*& dev_out,
-                        const void**) -> std::byte* {
-                        auto* ptr = static_cast<std::byte*>(
-                            loader.heap().alloc(bytes, model::k_align_bytes));
-                        dev_out = ptr;
-                        return ptr;
-                    },
+                    b, *meta.w1_ti, *meta.w3_ti, experts, inter, hidden, loader.heap(), nullptr,
                     loader.uploader(), loader.stream());
             ex.w13 = res.w13;
             ex.w13_scale = res.w13_scale;
@@ -415,7 +413,7 @@ weights::Expert load_experts_resident(models::Loader& loader, const LayerExpertM
             const std::size_t total_w13 =
                 meta.layout.plane_strides[0] * static_cast<std::size_t>(experts);
             auto* dst =
-                static_cast<std::byte*>(loader.heap().alloc(total_w13, model::k_align_bytes));
+                static_cast<std::byte*>(loader.heap().alloc(total_w13, weights::k_align_bytes));
             for (int e = 0; e < experts; ++e) {
                 const std::size_t src_off = static_cast<std::size_t>(e) * half;
                 const std::size_t dst_off =
@@ -448,9 +446,9 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
     std::vector<std::filesystem::path> extras = cfg.extra_weights;
     const bool has_ple_override = cfg.ple_path.has_value() && !cfg.ple_path->empty();
     if (has_ple_override) extras.push_back(*cfg.ple_path);
-    out->backing_bundle = std::make_unique<checkpoint::Bundle>(
-        cfg.model_path, extras, checkpoint::BundleOptions{.allow_override = has_ple_override});
-    const checkpoint::Bundle& bundle = *out->backing_bundle;
+    out->backing_bundle = std::make_unique<weights::checkpoint::Bundle>(
+        cfg.model_path, extras, weights::checkpoint::BundleOptions{.allow_override = has_ple_override});
+    const weights::checkpoint::Bundle& bundle = *out->backing_bundle;
 
     const GlobalTensorMap gm = resolve_global_tensors(bundle);
     const int d = out->cfg.hidden;
@@ -466,7 +464,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
     }
 
     cuda::Uploader uploader;
-    models::Loader loader(bundle, uploader, out->weight_heap, stream, weights::DenseFormat::bf16,
+    models::Loader loader(bundle, uploader, out->weight_heap, stream, weights::QuantFormat::bf16,
                           false, allow_nvfp4_lt, lora_stack.get());
 
     out->embed = load_dense(loader, gm.embed, v, d, false, false, false, nullptr, false, false);
@@ -604,7 +602,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
                     cfg.ple_cache_bytes.has_value()
                         ? std::optional<std::size_t>(*cfg.ple_cache_bytes / n_engram)
                         : std::nullopt;
-                const std::size_t cache_bytes = select_host_table_cache_bytes(
+                const std::size_t cache_bytes = weights::select_host_table_cache_bytes(
                     tbl_bytes, per_table_req, "engram_cache_clamped", "deepseek_engram");
                 (void)lw.engram_host.enable_direct_io(cache_bytes);
             }
@@ -736,15 +734,15 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
     }
 
     if (lora_stack != nullptr) {
-        lora::verify_all_applied(*lora_stack, lora::Apply::fold, loader.lora_applied_targets(),
+        lora::verify_all_applied(*lora_stack, loader.lora_applied_targets(),
                                  "deepseek::load_weights");
     }
 
-    out->resolved_policy = model::resolve_loaded_policy(
+    out->resolved_policy = weights::resolve_loaded_policy(
         cfg.policy, out->layers.size(), out->embed.format, out->lm_head.format, false,
         [&](std::size_t i) {
             const LayerWeights& lw = out->layers[i];
-            model::ResolvedLayerFormats f{};
+            weights::ResolvedLayerFormats f{};
             if (lw.wq_a.data != nullptr) f.wproj = lw.wq_a.format;
             if (lw.wo_b.data != nullptr) f.wo = lw.wo_b.format;
             if (lw.experts.w13 != nullptr || lw.experts_offloaded) {

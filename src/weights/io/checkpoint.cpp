@@ -1,11 +1,13 @@
 #include "core/os.h"
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
+
+#include "seppia/draft.h"
 
 #include "core/check.h"
 #include "core/convert.h"
 #include "core/json.h"
 #include "core/log.h"
-#include "core/pack_v3.h"
+#include "weights/io/pack_v3.h"
 #include "core/parse.h"
 #include "core/perf.h"
 
@@ -18,7 +20,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
-namespace seppia::checkpoint {
+namespace seppia::weights::checkpoint {
 namespace {
 
 std::filesystem::path canonical_file_key(const std::filesystem::path& p) {
@@ -356,18 +358,31 @@ bool is_mtp_sidecar_gguf(std::string_view lower_filename) noexcept {
            lower_filename.find("_mtp_") != std::string_view::npos;
 }
 
+bool matches_neural_drafter_prefix(std::string_view lower_filename, bool include_dflash) noexcept {
+    for (const auto& [name, kind] : draft::k_kind_names) {
+        if (kind == draft::Kind::none || kind == draft::Kind::suffix || kind == draft::Kind::hybrid) {
+            continue;
+        }
+        if (kind == draft::Kind::dflash2) {
+            if (include_dflash && lower_filename.starts_with("dflash")) return true;
+            continue;
+        }
+        if (lower_filename.starts_with(name)) return true;
+    }
+    return false;
+}
+
 bool is_sidecar_gguf(std::string_view lower_filename) noexcept {
     if (!lower_filename.ends_with(".gguf")) return false;
     return is_mmproj_gguf(lower_filename) || is_mtp_sidecar_gguf(lower_filename) ||
-           lower_filename.starts_with("dflash") || lower_filename.starts_with("dspark") ||
-           lower_filename.starts_with("ple");
+           matches_neural_drafter_prefix(lower_filename, true) || lower_filename.starts_with("ple");
 }
 
 bool is_sidecar_drafter_entry(std::string_view lower_filename, bool is_file) noexcept {
     if (!is_file) return lower_filename == "mtp";
     if (lower_filename == "mtp.safetensors") return true;
     if (!lower_filename.ends_with(".gguf")) return false;
-    return is_mtp_sidecar_gguf(lower_filename) || lower_filename.starts_with("dspark");
+    return is_mtp_sidecar_gguf(lower_filename) || matches_neural_drafter_prefix(lower_filename, false);
 }
 
 int sidecar_quant_rank(const std::filesystem::path& path) noexcept {
@@ -1200,4 +1215,4 @@ std::vector<float> Bundle::read_f32(std::string_view name) const {
                              t.source_container == weights::Container::safetensors);
 }
 
-}  // namespace seppia::checkpoint
+}  // namespace seppia::weights::checkpoint

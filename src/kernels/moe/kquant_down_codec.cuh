@@ -28,11 +28,11 @@ __device__ __forceinline__ void decode_kquant_dm_scales(uint4 hdr, int g, float&
 }
 
 
-template <ExpertFormat k_fmt>
+template <QuantFormat k_fmt>
 struct Sb256Lane;
 
 template <>
-struct Sb256Lane<ExpertFormat::iq4_xs> {
+struct Sb256Lane<QuantFormat::iq4_xs> {
     int32_t w0[8];
     int32_t w1[8];
     float dl0;
@@ -40,7 +40,7 @@ struct Sb256Lane<ExpertFormat::iq4_xs> {
 };
 
 template <>
-struct Sb256Lane<ExpertFormat::q4_k> {
+struct Sb256Lane<QuantFormat::q4_k> {
     uint4 ql0;
     uint4 ql1;
     float d0;
@@ -50,7 +50,7 @@ struct Sb256Lane<ExpertFormat::q4_k> {
 };
 
 template <>
-struct Sb256Lane<ExpertFormat::q5_k> {
+struct Sb256Lane<QuantFormat::q5_k> {
     int32_t w0[8];
     int32_t w1[8];
     float d0;
@@ -60,7 +60,7 @@ struct Sb256Lane<ExpertFormat::q5_k> {
 };
 
 template <>
-struct Sb256Lane<ExpertFormat::q6_k> {
+struct Sb256Lane<QuantFormat::q6_k> {
     int32_t w0[8];
     int32_t w1[8];
     float d0_lo;
@@ -69,11 +69,11 @@ struct Sb256Lane<ExpertFormat::q6_k> {
     float d1_hi;
 };
 
-template <ExpertFormat k_fmt, l2::Evict E>
+template <QuantFormat k_fmt, l2::Evict E>
 __device__ __forceinline__ Sb256Lane<k_fmt> load_sb256_lane(const uint8_t* row_ptr, int sb, int g,
                                                             int sb_base_lane, uint64_t pol) {
     Sb256Lane<k_fmt> out{};
-    if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+    if constexpr (k_fmt == QuantFormat::iq4_xs) {
         const uint8_t* blk = row_ptr + static_cast<std::size_t>(sb) * sizeof(BlockIQ4_XS);
         uint32_t hdr0 = 0u;
         uint32_t hdr1 = 0u;
@@ -105,7 +105,7 @@ __device__ __forceinline__ Sb256Lane<k_fmt> load_sb256_lane(const uint8_t* row_p
             out.w1[j] = iq4nl_decode4_nibbles(qb[j] & 0x0F0F0F0Fu);
             out.w1[j + 4] = iq4nl_decode4_nibbles((qb[j] >> 4) & 0x0F0F0F0Fu);
         }
-    } else if constexpr (k_fmt == ExpertFormat::q4_k) {
+    } else if constexpr (k_fmt == QuantFormat::q4_k) {
         const uint8_t* blk = row_ptr + static_cast<std::size_t>(sb) * sizeof(BlockQ4_K);
         uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
         if (g == 0) hdr = l2::ld_stream_256b<E>(blk, pol);
@@ -116,7 +116,7 @@ __device__ __forceinline__ Sb256Lane<k_fmt> load_sb256_lane(const uint8_t* row_p
         decode_kquant_dm_scales(hdr, g, out.d0, out.d1, out.mn0, out.mn1);
         out.ql0 = l2::ld_stream_256b<E>(blk + 16 + 32 * g, pol);
         out.ql1 = l2::ld_stream_256b<E>(blk + 32 + 32 * g, pol);
-    } else if constexpr (k_fmt == ExpertFormat::q5_k) {
+    } else if constexpr (k_fmt == QuantFormat::q5_k) {
         const uint8_t* blk = row_ptr + static_cast<std::size_t>(sb) * sizeof(BlockQ5_K);
         uint4 aux = make_uint4(0u, 0u, 0u, 0u);
         if (g < 3) aux = l2::ld_stream_256b<E>(blk + 16 * g, pol);
@@ -186,14 +186,14 @@ __device__ __forceinline__ Sb256Lane<k_fmt> load_sb256_lane(const uint8_t* row_p
     return out;
 }
 
-template <ExpertFormat k_fmt, int kBlocks, bool kNeedSum>
+template <QuantFormat k_fmt, int kBlocks, bool kNeedSum>
 __device__ __forceinline__ float dot_sb256_q8(const Sb256Lane<k_fmt>& w, int b0, int b1,
                                               const int32_t (&x_qs)[kBlocks][8],
                                               const float (&x_d)[kBlocks],
                                               const int16_t (&x_sum)[kNeedSum ? kBlocks : 1]) {
     int s0 = 0;
     int s1 = 0;
-    if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+    if constexpr (k_fmt == QuantFormat::iq4_xs) {
         (void)x_sum;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -202,7 +202,7 @@ __device__ __forceinline__ float dot_sb256_q8(const Sb256Lane<k_fmt>& w, int b0,
         }
         return fmaf(w.dl0 * x_d[b0], static_cast<float>(s0),
                     (w.dl1 * x_d[b1]) * static_cast<float>(s1));
-    } else if constexpr (k_fmt == ExpertFormat::q4_k) {
+    } else if constexpr (k_fmt == QuantFormat::q4_k) {
         const uint32_t qv[8] = {w.ql0.x, w.ql0.y, w.ql0.z, w.ql0.w,
                                 w.ql1.x, w.ql1.y, w.ql1.z, w.ql1.w};
 #pragma unroll
@@ -215,7 +215,7 @@ __device__ __forceinline__ float dot_sb256_q8(const Sb256Lane<k_fmt>& w, int b0,
         const float t1 =
             x_d[b1] * fmaf(w.d1, static_cast<float>(s1), -w.mn1 * static_cast<float>(x_sum[b1]));
         return t0 + t1;
-    } else if constexpr (k_fmt == ExpertFormat::q5_k) {
+    } else if constexpr (k_fmt == QuantFormat::q5_k) {
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             s0 = __dp4a(w.w0[j], x_qs[b0][j], s0);
@@ -255,40 +255,40 @@ struct alignas(16) Q8Block {
 static_assert(sizeof(Q8Block) == 48 && alignof(Q8Block) == 16);
 
 
-template <ExpertFormat k_fmt>
+template <QuantFormat k_fmt>
 struct Sb256Raw8L;
 
 template <>
-struct Sb256Raw8L<ExpertFormat::q4_k> {
+struct Sb256Raw8L<QuantFormat::q4_k> {
     uint4 hdr;
     uint4 ql;
 };
 
 template <>
-struct Sb256Raw8L<ExpertFormat::iq4_xs> {
+struct Sb256Raw8L<QuantFormat::iq4_xs> {
     uint2 hdr;
     uint2 q0;
     uint2 q1;
 };
 
 template <>
-struct Sb256Raw8L<ExpertFormat::q5_k> {
+struct Sb256Raw8L<QuantFormat::q5_k> {
     uint4 hdr_qh;
     uint4 ql;
 };
 
 template <>
-struct Sb256Raw8L<ExpertFormat::q6_k> {
+struct Sb256Raw8L<QuantFormat::q6_k> {
     uint32_t ql[4];
     uint32_t qh[2];
     uint32_t sc_d;
 };
 
-template <ExpertFormat k_fmt>
+template <QuantFormat k_fmt>
 struct Sb256Dec8L;
 
 template <>
-struct Sb256Dec8L<ExpertFormat::q4_k> {
+struct Sb256Dec8L<QuantFormat::q4_k> {
     uint4 ql;
     float d0;
     float d1;
@@ -297,7 +297,7 @@ struct Sb256Dec8L<ExpertFormat::q4_k> {
 };
 
 template <>
-struct Sb256Dec8L<ExpertFormat::iq4_xs> {
+struct Sb256Dec8L<QuantFormat::iq4_xs> {
     int32_t w0[4];
     int32_t w1[4];
     float dl0;
@@ -305,7 +305,7 @@ struct Sb256Dec8L<ExpertFormat::iq4_xs> {
 };
 
 template <>
-struct Sb256Dec8L<ExpertFormat::q5_k> {
+struct Sb256Dec8L<QuantFormat::q5_k> {
     int32_t w0[4];
     int32_t w1[4];
     float d0;
@@ -315,27 +315,27 @@ struct Sb256Dec8L<ExpertFormat::q5_k> {
 };
 
 template <>
-struct Sb256Dec8L<ExpertFormat::q6_k> {
+struct Sb256Dec8L<QuantFormat::q6_k> {
     int32_t w[8];
     uint32_t sc0;
     uint32_t sc1;
     float d;
 };
 
-template <ExpertFormat k_fmt, l2::Evict E>
+template <QuantFormat k_fmt, l2::Evict E>
 __device__ __forceinline__ Sb256Raw8L<k_fmt> load_sb256_raw_8l(const uint8_t* row_ptr, int sb,
                                                                int l8, uint64_t pol) {
     Sb256Raw8L<k_fmt> raw{};
-    if constexpr (k_fmt == ExpertFormat::q4_k) {
+    if constexpr (k_fmt == QuantFormat::q4_k) {
         const int l16 = (sb << 3) | l8;
         raw.ql = l2::ld_stream_256b<E>(row_ptr + 16 * l16, pol);
         if (l16 < 2) raw.hdr = l2::ld_stream_256b<E>(row_ptr + 256 + 16 * l16, pol);
-    } else if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+    } else if constexpr (k_fmt == QuantFormat::iq4_xs) {
         const uint8_t* blk = row_ptr + static_cast<std::size_t>(sb) * sizeof(BlockIQ4_XS);
         if (l8 == 0) raw.hdr = l2::ld_stream_u2<E>(blk, pol);
         raw.q0 = l2::ld_stream_u2<E>(blk + 8 + 8 * l8, pol);
         raw.q1 = l2::ld_stream_u2<E>(blk + 72 + 8 * l8, pol);
-    } else if constexpr (k_fmt == ExpertFormat::q5_k) {
+    } else if constexpr (k_fmt == QuantFormat::q5_k) {
         const uint8_t* blk = row_ptr + static_cast<std::size_t>(sb) * sizeof(BlockQ5_K);
         raw.ql = l2::ld_stream_256b<E>(blk + 48 + 16 * l8, pol);
         if (l8 < 3) raw.hdr_qh = l2::ld_stream_256b<E>(blk + 16 * l8, pol);
@@ -359,11 +359,11 @@ __device__ __forceinline__ Sb256Raw8L<k_fmt> load_sb256_raw_8l(const uint8_t* ro
     return raw;
 }
 
-template <ExpertFormat k_fmt>
+template <QuantFormat k_fmt>
 __device__ __forceinline__ Sb256Dec8L<k_fmt> decode_sb256_8l(const Sb256Raw8L<k_fmt>& raw, int l8,
                                                              int sb_base, uint32_t hmask) {
     Sb256Dec8L<k_fmt> dec{};
-    if constexpr (k_fmt == ExpertFormat::q4_k) {
+    if constexpr (k_fmt == QuantFormat::q4_k) {
         const int hw_base = sb_base & ~15;
         const int sb = (sb_base >> 3) & 1;
         const int hdr_src = hw_base + (sb == 0 ? 0 : 9);
@@ -386,7 +386,7 @@ __device__ __forceinline__ Sb256Dec8L<k_fmt> decode_sb256_8l(const Sb256Raw8L<k_
         dec.ql = from_tail ? q_b : q_a;
         const int g = l8 >> 1;
         decode_kquant_dm_scales(hdr, g, dec.d0, dec.d1, dec.mn0, dec.mn1);
-    } else if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+    } else if constexpr (k_fmt == QuantFormat::iq4_xs) {
         uint2 hdr = raw.hdr;
         hdr.x = __shfl_sync(hmask, hdr.x, sb_base);
         hdr.y = __shfl_sync(hmask, hdr.y, sb_base);
@@ -408,7 +408,7 @@ __device__ __forceinline__ Sb256Dec8L<k_fmt> decode_sb256_8l(const Sb256Raw8L<k_
         dec.w1[1] = iq4nl_decode4_nibbles(raw.q1.y & 0x0F0F0F0Fu);
         dec.w1[2] = iq4nl_decode4_nibbles((raw.q1.x >> 4) & 0x0F0F0F0Fu);
         dec.w1[3] = iq4nl_decode4_nibbles((raw.q1.y >> 4) & 0x0F0F0F0Fu);
-    } else if constexpr (k_fmt == ExpertFormat::q5_k) {
+    } else if constexpr (k_fmt == QuantFormat::q5_k) {
         const uint4 hdr = make_uint4(__shfl_sync(hmask, raw.hdr_qh.x, sb_base),
                                      __shfl_sync(hmask, raw.hdr_qh.y, sb_base),
                                      __shfl_sync(hmask, raw.hdr_qh.z, sb_base),
@@ -460,11 +460,11 @@ __device__ __forceinline__ Sb256Dec8L<k_fmt> decode_sb256_8l(const Sb256Raw8L<k_
     return dec;
 }
 
-template <ExpertFormat k_fmt, int kBlocks, bool kNeedSum>
+template <QuantFormat k_fmt, int kBlocks, bool kNeedSum>
 __device__ __forceinline__ float dot_sb256_8l_smem(
     const Sb256Dec8L<k_fmt>& dec, int sb, int l8, const int32_t (&x_qs)[kBlocks][8],
     const float (&x_d)[kBlocks], const int16_t (&x_sum)[kNeedSum ? kBlocks : 1]) {
-    if constexpr (k_fmt == ExpertFormat::q4_k) {
+    if constexpr (k_fmt == QuantFormat::q4_k) {
         const int g = l8 >> 1;
         const int h = l8 & 1;
         const int b0 = sb * 8 + 2 * g;
@@ -485,7 +485,7 @@ __device__ __forceinline__ float dot_sb256_8l_smem(
                                                   -dec.mn1 * static_cast<float>(x_sum[b1]))
                                            : (dec.d1 * static_cast<float>(s1)));
         return t0 + t1;
-    } else if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+    } else if constexpr (k_fmt == QuantFormat::iq4_xs) {
         (void)x_sum;
         const int b0 = sb * 8 + (l8 >> 1);
         const int b1 = b0 + 4;
@@ -500,7 +500,7 @@ __device__ __forceinline__ float dot_sb256_8l_smem(
         s1 = __dp4a(dec.w1[3], x_qs[b1][h + 5], s1);
         return fmaf(dec.dl0 * x_d[b0], static_cast<float>(s0),
                     (dec.dl1 * x_d[b1]) * static_cast<float>(s1));
-    } else if constexpr (k_fmt == ExpertFormat::q5_k) {
+    } else if constexpr (k_fmt == QuantFormat::q5_k) {
         const int g = l8 >> 1;
         const int h = l8 & 1;
         const int b0 = sb * 8 + 2 * g;
@@ -535,10 +535,10 @@ __device__ __forceinline__ float dot_sb256_8l_smem(
     }
 }
 
-template <ExpertFormat k_fmt>
+template <QuantFormat k_fmt>
 __device__ __forceinline__ float dot_sb256_8l_global(const Sb256Dec8L<k_fmt>& dec, int sb, int l8,
                                                      const Q8Block* __restrict__ qrow) {
-    if constexpr (k_fmt == ExpertFormat::q4_k) {
+    if constexpr (k_fmt == QuantFormat::q4_k) {
         const int g = l8 >> 1;
         const int h = l8 & 1;
         const int b0 = sb * 8 + 2 * g;
@@ -567,7 +567,7 @@ __device__ __forceinline__ float dot_sb256_8l_global(const Sb256Dec8L<k_fmt>& de
                                               -dec.mn1 * static_cast<float>(load_ro_i32(&qb1->sum)))
                                        : (dec.d1 * static_cast<float>(s1)));
         return t0 + t1;
-    } else if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+    } else if constexpr (k_fmt == QuantFormat::iq4_xs) {
         const int b0 = sb * 8 + (l8 >> 1);
         const int b1 = b0 + 4;
         const int h = (l8 & 1) * 2;
@@ -587,7 +587,7 @@ __device__ __forceinline__ float dot_sb256_8l_global(const Sb256Dec8L<k_fmt>& de
         s1 = __dp4a(dec.w1[3], static_cast<int32_t>(h == 0 ? x1b.y : x1b.w), s1);
         return fmaf(dec.dl0 * load_ro_f32(&qb0->d), static_cast<float>(s0),
                     (dec.dl1 * load_ro_f32(&qb1->d)) * static_cast<float>(s1));
-    } else if constexpr (k_fmt == ExpertFormat::q5_k) {
+    } else if constexpr (k_fmt == QuantFormat::q5_k) {
         const int g = l8 >> 1;
         const int h = l8 & 1;
         const int b0 = sb * 8 + 2 * g;
@@ -630,7 +630,7 @@ __device__ __forceinline__ float dot_sb256_8l_global(const Sb256Dec8L<k_fmt>& de
     }
 }
 
-__device__ __forceinline__ float dot_q4k_8l_bf16(const Sb256Dec8L<ExpertFormat::q4_k>& dec,
+__device__ __forceinline__ float dot_q4k_8l_bf16(const Sb256Dec8L<QuantFormat::q4_k>& dec,
                                                  int sb, int l8, const uint16_t* __restrict__ act_row) {
     const int g = l8 >> 1;
     const int h = l8 & 1;
@@ -684,12 +684,12 @@ __device__ __forceinline__ float dot_q4k_8l_bf16(const Sb256Dec8L<ExpertFormat::
            fmaf(dec.d1, fs1.x + fs1.y, -dec.mn1 * (fx1.x + fx1.y));
 }
 
-template <ExpertFormat k_fmt>
+template <QuantFormat k_fmt>
 __device__ __forceinline__ float dot_kquant_8l_bf16(const Sb256Dec8L<k_fmt>& dec, int sb, int l8,
                                                     const uint16_t* __restrict__ act_row) {
-    if constexpr (k_fmt == ExpertFormat::q4_k) {
+    if constexpr (k_fmt == QuantFormat::q4_k) {
         return dot_q4k_8l_bf16(dec, sb, l8, act_row);
-    } else if constexpr (k_fmt == ExpertFormat::q5_k) {
+    } else if constexpr (k_fmt == QuantFormat::q5_k) {
         const int g = l8 >> 1;
         const int h = l8 & 1;
         const int col0 = sb * 256 + g * 64 + h * 16;

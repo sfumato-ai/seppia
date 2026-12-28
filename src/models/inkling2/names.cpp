@@ -444,134 +444,6 @@ std::optional<std::string> canonical_to_gguf(std::string_view name) {
 }  // namespace seppia::model
 
 namespace seppia::models::inkling2 {
-namespace {
-
-std::optional<lora::Alias> map_lora_alias(const void* ctx, std::string_view raw_key) {
-    using seppia::model::TensorRole;
-    using seppia::model::canonical_name;
-
-    static const ArchParams k_prod = ArchParams::production();
-    const ArchParams& arch = ctx != nullptr ? *static_cast<const ArchParams*>(ctx) : k_prod;
-
-    std::string_view key = lora::strip_weight_suffix(raw_key);
-    if (key.starts_with("llm.")) key.remove_prefix(4);
-
-    if (key == "unembed" || key == "lm_head" || key == "output") {
-        return lora::Alias{canonical_name(TensorRole::unembed, -1, arch), 0, false};
-    }
-    if (key == "embed" || key == "embed_tokens" || key == "token_embd") {
-        return lora::Alias{canonical_name(TensorRole::embed, -1, arch), 0, false};
-    }
-
-    std::string_view rest;
-    if (key.starts_with("layers.")) {
-        rest = key.substr(7);
-    } else if (key.starts_with("blk.")) {
-        rest = key.substr(4);
-    } else {
-        return std::nullopt;
-    }
-
-    const std::size_t dot = rest.find('.');
-    if (dot == std::string_view::npos || dot == 0 || dot + 1 >= rest.size()) return std::nullopt;
-    int layer = 0;
-    for (std::size_t i = 0; i < dot; ++i) {
-        const char ch = rest[i];
-        if (ch < '0' || ch > '9') return std::nullopt;
-        layer = layer * 10 + (ch - '0');
-        if (layer >= arch.layers) return std::nullopt;
-    }
-    const std::string_view part = rest.substr(dot + 1);
-    const std::string wproj_key = canonical_name(TensorRole::attn_wproj, layer, arch);
-
-    if (part == "attn.wproj" || part == "attn_qkv") return lora::Alias{wproj_key, 0, false};
-    if (part == "attn.wq_du" || part == "attn.wq" || part == "attn_q") {
-        return lora::Alias{wproj_key, arch.seg_begin_of(Seg::q), false};
-    }
-    if (part == "attn.gate_attn" || part == "attn.wgate" || part == "attn_gate") {
-        return lora::Alias{wproj_key, arch.seg_begin_of(Seg::gate), false};
-    }
-    if (part == "attn.wr_du" || part == "attn.wr" || part == "attn_rel") {
-        return lora::Alias{wproj_key, arch.seg_begin_of(Seg::rel), false};
-    }
-    if (part == "attn.attn_sink_proj" || part == "attn.wsink" || part == "attn_sink_proj") {
-        return lora::Alias{wproj_key, arch.seg_begin_of(Seg::sink), false};
-    }
-    if (part == "attn.wk_dv" || part == "attn.wk" || part == "attn_k") {
-        return lora::Alias{wproj_key, arch.seg_begin_of(Seg::k), false};
-    }
-    if (part == "attn.wv_dv" || part == "attn.wv" || part == "attn_v") {
-        return lora::Alias{wproj_key, arch.seg_begin_of(Seg::v), false};
-    }
-    if (arch.is_full_layer(layer)) {
-        if (part == "attn.k_sconv.weight_proj" || part == "attn.wk_dyn" ||
-            part == "attn_k_conv_proj") {
-            return lora::Alias{wproj_key, arch.seg_begin_of(Seg::k_dyn), false};
-        }
-        if (part == "attn.v_sconv.weight_proj" || part == "attn.wv_dyn" ||
-            part == "attn_v_conv_proj") {
-            return lora::Alias{wproj_key, arch.seg_begin_of(Seg::v_dyn), false};
-        }
-    }
-    if (part == "attn.wo_ud" || part == "attn.wo" || part == "attn_output") {
-        return lora::Alias{canonical_name(TensorRole::attn_wo, layer, arch), 0, false};
-    }
-    if (part == "mlp.gate" || part == "mlp.router" || part == "ffn_gate_inp") {
-        return lora::Alias{canonical_name(TensorRole::router_weight, layer, arch), 0, false};
-    }
-    if (part == "mlp.experts.w1" || part == "mlp.experts.gate_proj" || part == "ffn_gate_exps") {
-        return lora::Alias{lora_expert_key(layer, "w1"), 0, false};
-    }
-    if (part == "mlp.experts.w3" || part == "mlp.experts.up_proj" || part == "ffn_up_exps") {
-        return lora::Alias{lora_expert_key(layer, "w3"), 0, false};
-    }
-    if (part == "mlp.experts.w2" || part == "mlp.experts.down_proj" || part == "ffn_down_exps") {
-        return lora::Alias{lora_expert_key(layer, "w2"), 0, false};
-    }
-
-    if (arch.is_loop_layer(layer)) {
-        struct CtrlMap {
-            std::string_view hf;
-            std::string_view canonical;
-            std::string_view gguf;
-            TensorRole role;
-        };
-        static constexpr std::array<CtrlMap, 12> k_ctrl_maps = {{
-            {"controllers.attn.down_weight", "loop.attn.down", "loop_q_ctrl_down",
-             TensorRole::loop_attn_down},
-            {"controllers.attn.forget_weight", "loop.attn.forget", "loop_q_ctrl_forget",
-             TensorRole::loop_attn_forget},
-            {"controllers.attn.gain_weight", "loop.attn.gain", "loop_q_ctrl_gain",
-             TensorRole::loop_attn_gain},
-            {"controllers.k.down_weight", "loop.k.down", "loop_k_ctrl_down",
-             TensorRole::loop_k_down},
-            {"controllers.k.forget_weight", "loop.k.forget", "loop_k_ctrl_forget",
-             TensorRole::loop_k_forget},
-            {"controllers.k.gain_weight", "loop.k.gain", "loop_k_ctrl_gain",
-             TensorRole::loop_k_gain},
-            {"controllers.v.down_weight", "loop.v.down", "loop_v_ctrl_down",
-             TensorRole::loop_v_down},
-            {"controllers.v.forget_weight", "loop.v.forget", "loop_v_ctrl_forget",
-             TensorRole::loop_v_forget},
-            {"controllers.v.gain_weight", "loop.v.gain", "loop_v_ctrl_gain",
-             TensorRole::loop_v_gain},
-            {"controllers.mlp.down_weight", "loop.mlp.down", "loop_ffn_ctrl_down",
-             TensorRole::loop_mlp_down},
-            {"controllers.mlp.forget_weight", "loop.mlp.forget", "loop_ffn_ctrl_forget",
-             TensorRole::loop_mlp_forget},
-            {"controllers.mlp.gain_weight", "loop.mlp.gain", "loop_ffn_ctrl_gain",
-             TensorRole::loop_mlp_gain},
-        }};
-        for (const CtrlMap& cm : k_ctrl_maps) {
-            if (part == cm.hf || part == cm.canonical || part == cm.gguf) {
-                return lora::Alias{canonical_name(cm.role, layer, arch), 0, false};
-            }
-        }
-    }
-    return std::nullopt;
-}
-
-}  // namespace
 
 std::string lora_expert_key(int layer, std::string_view proj) {
     return "layers." + std::to_string(layer) + ".mlp.experts." + std::string(proj);
@@ -624,12 +496,93 @@ std::vector<lora::Linear> lora_linears(int emb_rows, const ArchParams& arch) {
     return out;
 }
 
-lora::KeyOps lora_policy(std::string expected_arch, const ArchParams* arch) {
-    lora::KeyOps p{};
-    p.ctx = arch;
-    p.alias = &map_lora_alias;
-    p.expected_arch = std::move(expected_arch);
-    return p;
+lora::AliasTable lora_aliases(std::string expected_arch, const ArchParams& arch) {
+    using seppia::model::TensorRole;
+    using seppia::model::canonical_name;
+
+    constexpr uint32_t k_bit_full = 1u << 0;
+    constexpr uint32_t k_bit_loop = 1u << 1;
+
+    lora::AliasTable t{};
+    t.is_gguf = false;
+    t.num_layers = arch.layers;
+    t.expected_arch = std::move(expected_arch);
+    t.layer_kinds.resize(static_cast<std::size_t>(std::max(0, arch.layers)));
+    for (int l = 0; l < arch.layers; ++l) {
+        uint32_t bits = 0u;
+        if (arch.is_full_layer(l)) bits |= k_bit_full;
+        if (arch.is_loop_layer(l)) bits |= k_bit_loop;
+        t.layer_kinds[static_cast<std::size_t>(l)] = bits;
+    }
+
+    const std::string unembed = canonical_name(TensorRole::unembed, -1, arch);
+    const std::string embed = canonical_name(TensorRole::embed, -1, arch);
+    t.globals = {
+        {"unembed", unembed, 0, false},
+        {"lm_head", unembed, 0, false},
+        {"output", unembed, 0, false},
+        {"embed", embed, 0, false},
+        {"embed_tokens", embed, 0, false},
+        {"token_embd", embed, 0, false},
+    };
+
+    auto add_rules = [&](std::initializer_list<std::string_view> aliases, std::string_view leaf,
+                         int row_off = 0, uint32_t mask = 0u) {
+        for (std::string_view a : aliases) {
+            t.layer_rules.push_back(lora::LayerAliasRule{
+                .alias = std::string(a),
+                .gguf_name = std::string(leaf),
+                .hf_name = std::string(leaf),
+                .layer_mask_bit = mask,
+                .row_offset = row_off,
+            });
+        }
+    };
+
+    add_rules({"attn.wproj", "attn_qkv"}, "attn.wproj", 0);
+    add_rules({"attn.wq_du", "attn.wq", "attn_q"}, "attn.wproj", arch.seg_begin_of(Seg::q));
+    add_rules({"attn.gate_attn", "attn.wgate", "attn_gate"}, "attn.wproj",
+              arch.seg_begin_of(Seg::gate));
+    add_rules({"attn.wr_du", "attn.wr", "attn_rel"}, "attn.wproj", arch.seg_begin_of(Seg::rel));
+    add_rules({"attn.attn_sink_proj", "attn.wsink", "attn_sink_proj"}, "attn.wproj",
+              arch.seg_begin_of(Seg::sink));
+    add_rules({"attn.wk_dv", "attn.wk", "attn_k"}, "attn.wproj", arch.seg_begin_of(Seg::k));
+    add_rules({"attn.wv_dv", "attn.wv", "attn_v"}, "attn.wproj", arch.seg_begin_of(Seg::v));
+    add_rules({"attn.k_sconv.weight_proj", "attn.wk_dyn", "attn_k_conv_proj"}, "attn.wproj",
+              arch.seg_begin_of(Seg::k_dyn), k_bit_full);
+    add_rules({"attn.v_sconv.weight_proj", "attn.wv_dyn", "attn_v_conv_proj"}, "attn.wproj",
+              arch.seg_begin_of(Seg::v_dyn), k_bit_full);
+    add_rules({"attn.wo_ud", "attn.wo", "attn_output"}, "attn.wo");
+    add_rules({"mlp.gate", "mlp.router", "ffn_gate_inp"}, "mlp.router.weight");
+    add_rules({"mlp.experts.w1", "mlp.experts.gate_proj", "ffn_gate_exps"}, "mlp.experts.w1");
+    add_rules({"mlp.experts.w3", "mlp.experts.up_proj", "ffn_up_exps"}, "mlp.experts.w3");
+    add_rules({"mlp.experts.w2", "mlp.experts.down_proj", "ffn_down_exps"}, "mlp.experts.w2");
+
+    add_rules({"controllers.attn.down_weight", "loop.attn.down", "loop_q_ctrl_down"},
+              "loop.attn.down", 0, k_bit_loop);
+    add_rules({"controllers.attn.forget_weight", "loop.attn.forget", "loop_q_ctrl_forget"},
+              "loop.attn.forget", 0, k_bit_loop);
+    add_rules({"controllers.attn.gain_weight", "loop.attn.gain", "loop_q_ctrl_gain"},
+              "loop.attn.gain", 0, k_bit_loop);
+    add_rules({"controllers.k.down_weight", "loop.k.down", "loop_k_ctrl_down"}, "loop.k.down", 0,
+              k_bit_loop);
+    add_rules({"controllers.k.forget_weight", "loop.k.forget", "loop_k_ctrl_forget"},
+              "loop.k.forget", 0, k_bit_loop);
+    add_rules({"controllers.k.gain_weight", "loop.k.gain", "loop_k_ctrl_gain"}, "loop.k.gain", 0,
+              k_bit_loop);
+    add_rules({"controllers.v.down_weight", "loop.v.down", "loop_v_ctrl_down"}, "loop.v.down", 0,
+              k_bit_loop);
+    add_rules({"controllers.v.forget_weight", "loop.v.forget", "loop_v_ctrl_forget"},
+              "loop.v.forget", 0, k_bit_loop);
+    add_rules({"controllers.v.gain_weight", "loop.v.gain", "loop_v_ctrl_gain"}, "loop.v.gain", 0,
+              k_bit_loop);
+    add_rules({"controllers.mlp.down_weight", "loop.mlp.down", "loop_ffn_ctrl_down"},
+              "loop.mlp.down", 0, k_bit_loop);
+    add_rules({"controllers.mlp.forget_weight", "loop.mlp.forget", "loop_ffn_ctrl_forget"},
+              "loop.mlp.forget", 0, k_bit_loop);
+    add_rules({"controllers.mlp.gain_weight", "loop.mlp.gain", "loop_ffn_ctrl_gain"},
+              "loop.mlp.gain", 0, k_bit_loop);
+    return t;
 }
 
 }  // namespace seppia::models::inkling2

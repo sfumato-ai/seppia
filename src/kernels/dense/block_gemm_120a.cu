@@ -26,7 +26,7 @@
 namespace seppia::kernels::dense {
 namespace {
 
-using weights::DenseFormat;
+using weights::QuantFormat;
 using weights::DenseLayout;
 
 constexpr int k_tn = 128;
@@ -349,7 +349,7 @@ __device__ __forceinline__ void store_dense_epilogue(
     }
 }
 
-template <DenseFormat k_fmt, int k_tm, DenseEpilogueKind k_epi>
+template <QuantFormat k_fmt, int k_tm, DenseEpilogueKind k_epi>
 __global__ void __launch_bounds__(k_nt, Mxfp8GemmCfg<k_tm>::k_min_blocks)
 block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
     using C = Mxfp8GemmCfg<k_tm>;
@@ -396,14 +396,14 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
                          w_valid);
         }
         if (tid < k_tn) {
-            if constexpr (k_fmt == DenseFormat::mxfp8) {
+            if constexpr (k_fmt == QuantFormat::mxfp8) {
                 const int wr = tid < n_lim ? (n0 + tid) : n0;
                 const uint8_t* sp = static_cast<const uint8_t*>(g.w_scales) +
                                     static_cast<std::size_t>(wr) * static_cast<std::size_t>(sc_cols) +
                                     ks * 4;
                 cp_async4_z_u32(base + C::k_off_w_sc + static_cast<uint32_t>(tid * 4), sp,
                                 tid < n_lim ? 4 : 0);
-            } else if constexpr (k_fmt == DenseFormat::mxfp8_block32) {
+            } else if constexpr (k_fmt == QuantFormat::mxfp8_block32) {
                 const int wr = tid < n_lim ? ((n0 + tid) >> 5) : (n0 >> 5);
                 const uint8_t* sp = static_cast<const uint8_t*>(g.w_scales) +
                                     static_cast<std::size_t>(wr) * static_cast<std::size_t>(sc_cols) +
@@ -493,7 +493,7 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
             const uint32_t rd_base = smem_base + rd_off;
             const unsigned char* rd_ptr = smem + rd_off;
             const uint32_t sfb =
-                (k_fmt == DenseFormat::mxfp8 || k_fmt == DenseFormat::mxfp8_block32)
+                (k_fmt == QuantFormat::mxfp8 || k_fmt == QuantFormat::mxfp8_block32)
                     ? *reinterpret_cast<const uint32_t*>(rd_ptr + C::k_off_w_sc + w_sc_off)
                     : 0x7F7F7F7Fu;
             const uint32_t sfa0 = *reinterpret_cast<const uint32_t*>(rd_ptr + C::k_off_a_sc + a_sc_off0);
@@ -503,7 +503,7 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
                     : 0u;
 
             float blk_acc[C::k_mt][4][4];
-            if constexpr (k_fmt == DenseFormat::fp8_block) {
+            if constexpr (k_fmt == QuantFormat::fp8_block) {
 #pragma unroll
                 for (int mt = 0; mt < C::k_mt; ++mt) {
 #pragma unroll
@@ -513,7 +513,7 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
                     }
                 }
             }
-            if constexpr (k_fmt == DenseFormat::fp8_block) {
+            if constexpr (k_fmt == QuantFormat::fp8_block) {
                 mxfp8_mma_kstep<0, C::k_mt>(rd_base, w_off0, a_off0, C::k_off_w, sfa0, sfa1, sfb,
                                             blk_acc);
                 mxfp8_mma_kstep<1, C::k_mt>(rd_base, w_off0, a_off0, C::k_off_w, sfa0, sfa1, sfb,
@@ -533,7 +533,7 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
                                             acc);
             }
 
-            if constexpr (k_fmt == DenseFormat::fp8_block) {
+            if constexpr (k_fmt == QuantFormat::fp8_block) {
                 const float ws = ld_ro_weight_f32(static_cast<const float*>(g.w_scales) +
                                        static_cast<std::size_t>(n0 >> 7) *
                                            static_cast<std::size_t>(n_k128) +
@@ -755,7 +755,7 @@ block_gemm_nvfp4_120a_kernel(const BlockGemmArgs g) {
     pdl_trigger();
 }
 
-template <DenseFormat k_fmt, DenseEpilogueKind k_epi>
+template <QuantFormat k_fmt, DenseEpilogueKind k_epi>
 void launch_mxfp8_gemm_epi(int m, int n, bool use_pdl, cudaStream_t stream,
                            const BlockGemmArgs& g) {
     if (m <= 64) {
@@ -775,7 +775,7 @@ void launch_mxfp8_gemm_epi(int m, int n, bool use_pdl, cudaStream_t stream,
     }
 }
 
-template <DenseFormat k_fmt>
+template <QuantFormat k_fmt>
 void launch_mxfp8_gemm(int m, int n, bool use_pdl, cudaStream_t stream, const BlockGemmArgs& g) {
     if (g.epi.kind == DenseEpilogueKind::add_residual) {
         launch_mxfp8_gemm_epi<k_fmt, DenseEpilogueKind::add_residual>(m, n, use_pdl, stream, g);
@@ -807,9 +807,9 @@ void launch_nvfp4_gemm_epi(int m, int n, bool use_pdl, cudaStream_t stream,
     }
 }
 
-bool is_block_gemm_120a_format(DenseFormat fmt) noexcept {
-    return fmt == DenseFormat::mxfp8 || fmt == DenseFormat::mxfp8_block32 ||
-           fmt == DenseFormat::fp8_block || fmt == DenseFormat::nvfp4;
+bool is_block_gemm_120a_format(QuantFormat fmt) noexcept {
+    return fmt == QuantFormat::mxfp8 || fmt == QuantFormat::mxfp8_block32 ||
+           fmt == QuantFormat::fp8_block || fmt == QuantFormat::nvfp4;
 }
 
 }  // namespace
@@ -831,11 +831,11 @@ BlockGemm120aPath pick_block_gemm_120a_path(const weights::Dense& w, int m, cons
     }
     const int limit_bytes =
         facts.smem_block_optin_bytes > 0 ? facts.smem_block_optin_bytes : 101376;
-    const int need_smem = (w.format == DenseFormat::nvfp4) ? Nvfp4GemmCfg<128>::k_smem_bytes
+    const int need_smem = (w.format == QuantFormat::nvfp4) ? Nvfp4GemmCfg<128>::k_smem_bytes
                                                            : Mxfp8GemmCfg<128>::k_smem_bytes;
     if (need_smem > limit_bytes) return BlockGemm120aPath::none;
-    if (w.format == DenseFormat::nvfp4) {
-        if (w.nvfp4_act_mode == weights::Nvfp4ActMode::a16_only) {
+    if (w.format == QuantFormat::nvfp4) {
+        if (w.act.prefill == weights::ActMode::a16) {
             return BlockGemm120aPath::none;
         }
         if (w.scales != nullptr && (reinterpret_cast<std::uintptr_t>(w.scales) & 7u) != 0u) {
@@ -844,13 +844,13 @@ BlockGemm120aPath pick_block_gemm_120a_path(const weights::Dense& w, int m, cons
         if (!allow_small_nvfp4 && m <= k_max_batch_decode_m) return BlockGemm120aPath::none;
         return (m <= 64) ? BlockGemm120aPath::nvfp4_tile32 : BlockGemm120aPath::nvfp4_tile128;
     }
-    if (w.format == DenseFormat::mxfp8 || w.format == DenseFormat::mxfp8_block32) {
+    if (w.format == QuantFormat::mxfp8 || w.format == QuantFormat::mxfp8_block32) {
         if (w.scales != nullptr && (reinterpret_cast<std::uintptr_t>(w.scales) & 3u) != 0u) {
             return BlockGemm120aPath::none;
         }
         if (m <= k_max_batch_decode_m) return BlockGemm120aPath::none;
         if (supports_mxfp8_cublaslt_shape(w, m, facts)) return BlockGemm120aPath::none;
-    } else if (w.format == DenseFormat::fp8_block) {
+    } else if (w.format == QuantFormat::fp8_block) {
         if (m <= k_max_batch_decode_m) return BlockGemm120aPath::none;
     }
     return (m <= 64) ? BlockGemm120aPath::mxfp8_tile32 : BlockGemm120aPath::mxfp8_tile128;
@@ -866,7 +866,7 @@ std::size_t block_gemm_120a_scratch_bytes(const weights::Dense& w, int m) noexce
     if (m <= 0 || w.cols <= 0 || (w.cols % 128) != 0 || !is_block_gemm_120a_format(w.format)) {
         return 0;
     }
-    if (w.format == DenseFormat::nvfp4) {
+    if (w.format == QuantFormat::nvfp4) {
         const std::size_t code_bytes = math::align_up(
             static_cast<std::size_t>(m) * static_cast<std::size_t>(w.cols >> 1), std::size_t{256});
         const std::size_t scale_bytes = math::align_up(
@@ -894,7 +894,7 @@ void block_gemm_120a(const void* x_bf16, int m, const weights::Dense& w, void* o
     const std::size_t need = block_gemm_120a_scratch_bytes(w, m);
     SEPPIA_CHECK(ws_bytes >= need, "dense::block_gemm_120a: workspace too small");
 
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+    const bool use_pdl = (paths.pdl) && facts.has_pdl;
     auto* base = static_cast<std::byte*>(ws);
     switch (path) {
         case BlockGemm120aPath::nvfp4_tile32:
@@ -957,14 +957,14 @@ void block_gemm_120a(const void* x_bf16, int m, const weights::Dense& w, void* o
                                   w.cols,
                                   epi};
             switch (w.format) {
-                case DenseFormat::mxfp8:
-                    launch_mxfp8_gemm<DenseFormat::mxfp8>(m, w.rows, use_pdl, stream, g);
+                case QuantFormat::mxfp8:
+                    launch_mxfp8_gemm<QuantFormat::mxfp8>(m, w.rows, use_pdl, stream, g);
                     return;
-                case DenseFormat::mxfp8_block32:
-                    launch_mxfp8_gemm<DenseFormat::mxfp8_block32>(m, w.rows, use_pdl, stream, g);
+                case QuantFormat::mxfp8_block32:
+                    launch_mxfp8_gemm<QuantFormat::mxfp8_block32>(m, w.rows, use_pdl, stream, g);
                     return;
-                case DenseFormat::fp8_block:
-                    launch_mxfp8_gemm<DenseFormat::fp8_block>(m, w.rows, use_pdl, stream, g);
+                case QuantFormat::fp8_block:
+                    launch_mxfp8_gemm<QuantFormat::fp8_block>(m, w.rows, use_pdl, stream, g);
                     return;
                 default:
                     SEPPIA_UNREACHABLE();

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "cuda/heap.h"
 #include "cuda/buffer.h"
 #include "kernels/moe/cache.h"
@@ -80,7 +80,7 @@ struct LoadedWeights {
     std::vector<LayerWeights> layers;
     cuda::Heap weight_heap;
     std::vector<cuda::PinnedHost> host_pinned_bufs;
-    std::unique_ptr<checkpoint::Bundle> backing_bundle;
+    std::unique_ptr<weights::checkpoint::Bundle> backing_bundle;
     std::unique_ptr<ExpertTier> expert_tier;
     bool has_offloaded_experts = false;
     bool supports_in_graph_experts = true;

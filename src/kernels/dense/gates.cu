@@ -19,7 +19,7 @@ namespace {
 
 using namespace detail;
 
-template <int Cl, weights::DenseFormat Fmt>
+template <int Cl, weights::QuantFormat Fmt>
 struct GateCfg {
     static constexpr int k_rpc = k_gate_rank / Cl;
     static constexpr int k_nw = 2 * k_rpc;
@@ -33,7 +33,7 @@ struct GateCfg {
     static_assert(k_cpc <= k_nt && k_row % 16 == 0 && k_rpc == 4);
 };
 
-template <int Cl, int M, bool UseCluster, l2::Evict Evict, weights::DenseFormat Fmt>
+template <int Cl, int M, bool UseCluster, l2::Evict Evict, weights::QuantFormat Fmt>
 __global__ void __launch_bounds__(GateCfg<Cl, Fmt>::k_nt, (M <= 2) ? 2 : 1)
 gates_fused_kernel(gate::Args a) {
     using C = GateCfg<Cl, Fmt>;
@@ -166,7 +166,7 @@ gates_fused_kernel(gate::Args a) {
     __syncthreads();
 
     auto scale_down4 = [&](const float4& p0, const float4& p1) -> float4 {
-        if constexpr (Fmt == weights::DenseFormat::bf16) {
+        if constexpr (Fmt == weights::QuantFormat::bf16) {
             return make_float4(round_bf16(p0.x + p1.x), round_bf16(p0.y + p1.y),
                                round_bf16(p0.z + p1.z), round_bf16(p0.w + p1.w));
         } else {
@@ -313,7 +313,7 @@ gates_fused_kernel(gate::Args a) {
     }
 }
 
-template <int Cl, int M, l2::Evict Evict, weights::DenseFormat Fmt>
+template <int Cl, int M, l2::Evict Evict, weights::QuantFormat Fmt>
 __global__ void __launch_bounds__(GateCfg<Cl, Fmt>::k_nt, (M <= 2) ? 2 : 1)
 gates_down_non_coop_kernel(gate::Args a) {
     using C = GateCfg<Cl, Fmt>;
@@ -413,7 +413,7 @@ gates_down_non_coop_kernel(gate::Args a) {
         const float4 p0 = *reinterpret_cast<const float4*>(&part[t][0][0]);
         const float4 p1 = *reinterpret_cast<const float4*>(&part[t][1][0]);
         float4 v;
-        if constexpr (Fmt == weights::DenseFormat::bf16) {
+        if constexpr (Fmt == weights::QuantFormat::bf16) {
             v = make_float4(round_bf16(p0.x + p1.x), round_bf16(p0.y + p1.y),
                             round_bf16(p0.z + p1.z), round_bf16(p0.w + p1.w));
         } else {
@@ -431,7 +431,7 @@ gates_down_non_coop_kernel(gate::Args a) {
     }
 }
 
-template <int M, l2::Evict Evict, weights::DenseFormat Fmt>
+template <int M, l2::Evict Evict, weights::QuantFormat Fmt>
 __global__ void __launch_bounds__(256, 1)
 gates_apply_norm_non_coop_kernel(gate::Args a) {
     using Traits = gate::FmtTraits<Fmt>;
@@ -507,7 +507,7 @@ gates_apply_norm_non_coop_kernel(gate::Args a) {
     }
 }
 
-template <int M, weights::DenseFormat Fmt>
+template <int M, weights::QuantFormat Fmt>
 void launch_gates_m_fmt(int num_gates, const gate::Args& a, gpu::GatesRouterPath mode,
                         bool has_coop_launch, int sms, bool use_pdl, bool use_l2, Stream stream) {
     using C = GateCfg<k_cl, Fmt>;
@@ -565,8 +565,8 @@ void gates(const Gates& args, const gpu::Facts& facts, const gpu::Paths& paths, 
     }
 
     const gate::Args a = gate::make_args(args);
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool use_pdl = (paths.pdl) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     if (mode == gpu::GatesRouterPath::non_coop && facts.has_coop_launch &&
         detail::try_launch_gates_l2_fused(args, facts.sms, use_pdl, use_l2, stream)) {
         return;

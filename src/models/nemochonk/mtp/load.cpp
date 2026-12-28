@@ -9,15 +9,16 @@
 #include <algorithm>
 
 #include "core/check.h"
-#include "core/checkpoint.h"
+#include "weights/repack_mxfp4.h"
+#include "weights/io/checkpoint.h"
 #include "core/convert.h"
 #include "cuda/check.h"
 #include "core/math.h"
 #include "kernels/dense/dense.h"
-#include "models/common/exl3_load.h"
-#include "models/common/nvfp4_reorder.h"
+#include "weights/exl3_upload.h"
+#include "weights/nvfp4_reorder.h"
 #include "models/common/loader.h"
-#include "models/common/weight_layout.h"
+#include "weights/weight_layout.h"
 #include "models/nemochonk/load.h"
 #include "models/nemochonk/load_host.h"
 #include "models/nemochonk/names.h"
@@ -44,7 +45,7 @@
 namespace seppia::models::nemochonk {
 namespace {
 
-constexpr std::size_t k_align = model::k_align_bytes;
+constexpr std::size_t k_align = weights::k_align_bytes;
 
 std::string read_small_file(const std::filesystem::path& p) {
     std::ifstream ifs(p, std::ios::binary);
@@ -52,7 +53,7 @@ std::string read_small_file(const std::filesystem::path& p) {
     return std::string(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
 }
 
-const checkpoint::TensorInfo* find_any(const checkpoint::Bundle& b,
+const weights::checkpoint::TensorInfo* find_any(const weights::checkpoint::Bundle& b,
                                        std::initializer_list<std::string> candidates) noexcept {
     for (const std::string& c : candidates) {
         if (const auto* ti = b.find(c); ti != nullptr) return ti;
@@ -60,13 +61,13 @@ const checkpoint::TensorInfo* find_any(const checkpoint::Bundle& b,
     return nullptr;
 }
 
-std::vector<float> load_f32_vec(const checkpoint::Bundle& b, const checkpoint::TensorInfo& ti,
+std::vector<float> load_f32_vec(const weights::checkpoint::Bundle& b, const weights::checkpoint::TensorInfo& ti,
                                 std::size_t expected) {
     SEPPIA_CHECK(tensor_numel(ti) == expected, "nemochonk::mtp: numel mismatch for " + ti.name);
-    return model::read_tensor_f32(b, ti);
+    return weights::read_tensor_f32(b, ti);
 }
 
-float* upload_f32(cuda::Heap& heap, const checkpoint::Bundle& b, const checkpoint::TensorInfo& ti,
+float* upload_f32(cuda::Heap& heap, const weights::checkpoint::Bundle& b, const weights::checkpoint::TensorInfo& ti,
                   std::size_t expected, Stream stream) {
     const auto vals = load_f32_vec(b, ti, expected);
     const std::size_t bytes = vals.size() * sizeof(float);
@@ -76,18 +77,18 @@ float* upload_f32(cuda::Heap& heap, const checkpoint::Bundle& b, const checkpoin
     return dst;
 }
 
-weights::Dense upload_dense_bf16_or_raw(cuda::Heap& heap, const checkpoint::Bundle& b,
-                                        const checkpoint::TensorInfo& ti, int rows, int cols,
+weights::Dense upload_dense_bf16_or_raw(cuda::Heap& heap, const weights::checkpoint::Bundle& b,
+                                        const weights::checkpoint::TensorInfo& ti, int rows, int cols,
                                         cuda::Uploader& uploader, Stream stream) {
     weights::Dense d{};
     d.rows = rows;
     d.cols = cols;
     d.layout = weights::DenseLayout::row_major;
 
-    d.format = model::storage_to_dense(ti.storage).value_or(weights::DenseFormat::bf16);
+    d.format = weights::storage_to_dense(ti.storage).value_or(weights::QuantFormat::bf16);
     const auto planes = mtp_native_planes(d, ti.bytes);
-    if (d.format != weights::DenseFormat::bf16) {
-        if (d.format == weights::DenseFormat::q8_0) {
+    if (d.format != weights::QuantFormat::bf16) {
+        if (d.format == weights::QuantFormat::q8_0) {
             const std::size_t elems = checked_mul_bytes(
                 static_cast<std::size_t>(rows), static_cast<std::size_t>(cols), "mtp q8_0 elems");
             const std::size_t n_blk = elems / 32u;
@@ -95,7 +96,7 @@ weights::Dense upload_dense_bf16_or_raw(cuda::Heap& heap, const checkpoint::Bund
                          "nemochonk::mtp: q8_0 byte size mismatch for " + ti.name);
             const auto dst = planes.bind(heap);
             std::vector<std::byte> host_raw;
-            checkpoint::TensorInfo part_ti = ti;
+            weights::checkpoint::TensorInfo part_ti = ti;
             if (part_ti.mapped == nullptr && part_ti.data == nullptr) {
                 host_raw.resize(ti.bytes);
                 b.read_bytes(ti.name, host_raw.data(), host_raw.size());
@@ -127,7 +128,7 @@ weights::Dense upload_dense_bf16_or_raw(cuda::Heap& heap, const checkpoint::Bund
         b.read_bytes(ti.name, bf16.data(), n * sizeof(uint16_t));
     } else {
         SEPPIA_CHECK(tensor_numel(ti) == n, "nemochonk::mtp: dense numel mismatch for " + ti.name);
-        const std::vector<float> tmp = model::read_tensor_f32(b, ti);
+        const std::vector<float> tmp = weights::read_tensor_f32(b, ti);
         for (std::size_t i = 0; i < n; ++i) bf16[i] = seppia::f32_to_bf16(tmp[i]);
     }
     void* dst = planes.bind(heap).data;
@@ -149,12 +150,12 @@ std::optional<weights::Dense> pack_mtp_body_dense(const Model& rt, cuda::Heap& d
     if (!src.data || !pack) return std::nullopt;
     const auto dst = pack->planes.bind(dst_heap);
     weights::Dense out{dst.data, dst.scales, nullptr, nullptr, src.rows, src.cols, 0, pack->format};
-    if (pack->format == weights::DenseFormat::nvfp4) {
+    if (pack->format == weights::QuantFormat::nvfp4) {
         const std::size_t elems = static_cast<std::size_t>(src.rows) *
                                   static_cast<std::size_t>(src.cols);
         cuda::DeviceBuffer bf16_tmp;
         const void* bf16_ptr = src.data;
-        if (src.format != weights::DenseFormat::bf16) {
+        if (src.format != weights::QuantFormat::bf16) {
             bf16_tmp = cuda::DeviceBuffer(elems * sizeof(uint16_t));
             kernels::dense::dequant_rows(src, static_cast<__nv_bfloat16*>(bf16_tmp.data()), stream);
             bf16_ptr = bf16_tmp.data();
@@ -165,7 +166,6 @@ std::optional<weights::Dense> pack_mtp_body_dense(const Model& rt, cuda::Heap& d
         cuda::sync_setup(stream);
     } else {
         kernels::dense::pack_dense_to_q4_0_s8tc_chunked(src, dst.data, stream);
-        kernels::dense::q8_1_prewarm_scratch(stream);
         out.layout = weights::DenseLayout::s8tc_16x32;
     }
     return out;
@@ -232,12 +232,12 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const Model& rt, const draft::Setti
     w->cfg = arch.mtp;
     w->cfg.enabled = true;
 
-    std::unique_ptr<checkpoint::Bundle> bundle;
+    std::unique_ptr<weights::checkpoint::Bundle> bundle;
     if (settings.weights_path.has_value() && !settings.weights_path->empty()) {
         parse_mtp_json_override(*settings.weights_path, w->cfg);
-        bundle = std::make_unique<checkpoint::Bundle>(*settings.weights_path);
+        bundle = std::make_unique<weights::checkpoint::Bundle>(*settings.weights_path);
     } else {
-        bundle = std::make_unique<checkpoint::Bundle>(rt.runtime_cfg().model_path,
+        bundle = std::make_unique<weights::checkpoint::Bundle>(rt.runtime_cfg().model_path,
                                                       rt.runtime_cfg().extra_weights);
     }
 
@@ -267,7 +267,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const Model& rt, const draft::Setti
         }
     }
     auto find_canon_or = [&](std::string_view canon,
-                             std::initializer_list<std::string> fallbacks) -> const checkpoint::TensorInfo* {
+                             std::initializer_list<std::string> fallbacks) -> const weights::checkpoint::TensorInfo* {
         if (const auto it = canon_to_raw.find(std::string(canon)); it != canon_to_raw.end()) {
             if (const auto* ti = bundle->find(it->second)) return ti;
         }
@@ -288,19 +288,15 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const Model& rt, const draft::Setti
                 const std::string& raw = it->second;
                 if (raw.ends_with(".trellis")) {
                     const std::string stem = raw.substr(0, raw.size() - 8);
-                    auto alloc_dst = [&](std::size_t bytes) -> void* {
-                        return dst_heap.alloc(bytes, k_align);
-                    };
-                    return model::exl3_load_dense(*bundle, uploader, alloc_dst, stream, stem, rows,
-                                                  cols);
+                    return weights::upload_exl3_dense(*bundle, uploader, dst_heap, stream, stem,
+                                                      rows, cols);
                 }
             }
         }
         throw std::invalid_argument("nemochonk::mtp: missing dense tensor " + std::string(canon));
     };
     const bool quantize_body =
-        !(settings.weight_format_explicit && settings.weight_format == weights::DenseFormat::bf16);
-    auto alloc_gpu = [&](std::size_t bytes) -> void* { return w->heap.alloc(bytes, k_align); };
+        !(settings.weight_format_explicit && settings.weight_format == weights::QuantFormat::bf16);
     auto load_dense_or_exl3 = [&](std::string_view canon,
                                   std::initializer_list<std::string> fallbacks, int rows,
                                   int cols) -> weights::Dense {
@@ -484,7 +480,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const Model& rt, const draft::Setti
         }
         const weights::Dense rw = upload_dense_bf16_or_raw(w->heap, *bundle, *router_ti, m.experts,
                                                            m.hidden, uploader, stream);
-        SEPPIA_CHECK(rw.format == weights::DenseFormat::bf16,
+        SEPPIA_CHECK(rw.format == weights::QuantFormat::bf16,
                      "nemochonk::mtp: router weight must be BF16");
         w->moe.router_w = static_cast<const __nv_bfloat16*>(rw.data);
 
@@ -557,8 +553,8 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const Model& rt, const draft::Setti
                                        stream));
             cuda::sync_setup(stream);
 
-            const auto fmt_u = model::storage_to_expert(eu_ti->storage);
-            const auto fmt_d = model::storage_to_expert(ed_ti->storage);
+            const auto fmt_u = weights::storage_to_expert(eu_ti->storage);
+            const auto fmt_d = weights::storage_to_expert(ed_ti->storage);
             SEPPIA_CHECK(fmt_u.has_value() && fmt_d.has_value(),
                          "nemochonk::mtp: unsupported MoE expert storage format");
             w->moe.experts.w13 = dev_u;
@@ -571,7 +567,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const Model& rt, const draft::Setti
             const std::size_t e0_pos = it_e0->second.rfind("0.w1.trellis");
             SEPPIA_CHECK(e0_pos != std::string::npos,
                          "nemochonk::mtp: unexpected EXL3 expert stem " + it_e0->second);
-            model::Exl3ExpertSlabRequest er{
+            weights::Exl3ExpertSlabRequest er{
                 .prefix = it_e0->second.substr(0, e0_pos),
                 .gate_name = {},
                 .up_name = "w1",
@@ -579,9 +575,9 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const Model& rt, const draft::Setti
                 .num_experts = m.experts,
                 .inter = arch.moe_inter_size,
                 .hidden = arch.moe_latent_dim,
-                .on_host = false,
             };
-            w->moe.experts = model::exl3_load_expert_slab(*bundle, uploader, alloc_gpu, stream, er);
+            w->moe.experts =
+                weights::upload_exl3_expert_slab(*bundle, uploader, w->heap, stream, er);
             w->moe.experts.gate_up = weights::GateUpLayout::nongated;
         } else {
             const std::size_t w1_exp_b = static_cast<std::size_t>(arch.moe_inter_size) *
@@ -605,7 +601,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const Model& rt, const draft::Setti
                 raw_sc.resize(s1_ti->bytes);
                 bundle->read_bytes(w1_ti->name, raw_u8.data(), raw_u8.size());
                 bundle->read_bytes(s1_ti->name, raw_sc.data(), raw_sc.size());
-                repack_mxfp4_even_odd_to_split_half(raw_u8.data(), raw_sc.data(), bw1.data(),
+                weights::repack_mxfp4_even_odd_to_split_half(raw_u8.data(), raw_sc.data(), bw1.data(),
                                                     arch.moe_inter_size, arch.moe_latent_dim);
                 CUDA_CHECK(cudaMemcpyAsync(dst_w1 + static_cast<std::size_t>(e) * w1_exp_b,
                                            bw1.data(), w1_exp_b, cudaMemcpyHostToDevice, stream));
@@ -613,7 +609,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const Model& rt, const draft::Setti
                 raw_sc.resize(s2_ti->bytes);
                 bundle->read_bytes(w2_ti->name, raw_u8.data(), raw_u8.size());
                 bundle->read_bytes(s2_ti->name, raw_sc.data(), raw_sc.size());
-                repack_mxfp4_even_odd_to_split_half(raw_u8.data(), raw_sc.data(), bw2.data(),
+                weights::repack_mxfp4_even_odd_to_split_half(raw_u8.data(), raw_sc.data(), bw2.data(),
                                                     arch.moe_latent_dim, arch.moe_inter_size);
                 CUDA_CHECK(cudaMemcpyAsync(dst_w2 + static_cast<std::size_t>(e) * w2_exp_b,
                                            bw2.data(), w2_exp_b, cudaMemcpyHostToDevice, stream));
@@ -622,8 +618,8 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const Model& rt, const draft::Setti
             cuda::sync_setup(stream);
             w->moe.experts.w13 = dst_w1;
             w->moe.experts.w2 = dst_w2;
-            w->moe.experts.w13_format = weights::ExpertFormat::mxfp4;
-            w->moe.experts.w2_format = weights::ExpertFormat::mxfp4;
+            w->moe.experts.w13_format = weights::QuantFormat::mxfp4;
+            w->moe.experts.w2_format = weights::QuantFormat::mxfp4;
             w->moe.experts.gate_up = weights::GateUpLayout::nongated;
         }
     } else {

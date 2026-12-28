@@ -97,11 +97,11 @@ struct BlockTileOps {
     }
 };
 
-template <weights::DenseFormat Fmt>
+template <weights::QuantFormat Fmt>
 struct WeightTile;
 
 template <>
-struct WeightTile<weights::DenseFormat::bf16> {
+struct WeightTile<weights::QuantFormat::bf16> {
     static constexpr int k_block_k = 8;
 
     struct BlockState {
@@ -144,7 +144,7 @@ struct WeightTile<weights::DenseFormat::bf16> {
 };
 
 template <>
-struct WeightTile<weights::DenseFormat::fp8> {
+struct WeightTile<weights::QuantFormat::fp8> {
     static constexpr int k_block_k = 16;
 
     struct BlockState {
@@ -190,7 +190,7 @@ struct WeightTile<weights::DenseFormat::fp8> {
 };
 
 template <>
-struct WeightTile<weights::DenseFormat::int8> {
+struct WeightTile<weights::QuantFormat::int8> {
     static constexpr int k_block_k = 16;
 
     struct BlockState {
@@ -236,8 +236,8 @@ struct WeightTile<weights::DenseFormat::int8> {
 
 // GPTQ INT4 (group_elems == 128): byte-only loads for packed 4-bit zeros handle odd ceil_div(groups, 2) row strides.
 template <>
-struct WeightTile<weights::DenseFormat::int4>
-    : BlockTileOps<WeightTile<weights::DenseFormat::int4>, 128> {
+struct WeightTile<weights::QuantFormat::int4>
+    : BlockTileOps<WeightTile<weights::QuantFormat::int4>, 128> {
 
     struct BlockState {
         const uint32_t* words;
@@ -279,8 +279,8 @@ struct WeightTile<weights::DenseFormat::int4>
 };
 
 template <>
-struct WeightTile<weights::DenseFormat::q4_0>
-    : BlockTileOps<WeightTile<weights::DenseFormat::q4_0>, k_qk_q4_0> {
+struct WeightTile<weights::QuantFormat::q4_0>
+    : BlockTileOps<WeightTile<weights::QuantFormat::q4_0>, k_qk_q4_0> {
 
     struct BlockState {
         const uint8_t* qs;
@@ -302,8 +302,8 @@ struct WeightTile<weights::DenseFormat::q4_0>
 };
 
 template <>
-struct WeightTile<weights::DenseFormat::q5_0>
-    : BlockTileOps<WeightTile<weights::DenseFormat::q5_0>, k_qk_q5_0> {
+struct WeightTile<weights::QuantFormat::q5_0>
+    : BlockTileOps<WeightTile<weights::QuantFormat::q5_0>, k_qk_q5_0> {
 
     struct BlockState {
         const uint8_t* qs;
@@ -335,8 +335,8 @@ struct WeightTile<weights::DenseFormat::q5_0>
 };
 
 template <>
-struct WeightTile<weights::DenseFormat::q8_0>
-    : BlockTileOps<WeightTile<weights::DenseFormat::q8_0>, k_qk_q8_0> {
+struct WeightTile<weights::QuantFormat::q8_0>
+    : BlockTileOps<WeightTile<weights::QuantFormat::q8_0>, k_qk_q8_0> {
 
     struct BlockState {
         const int8_t* qs;
@@ -366,8 +366,8 @@ struct WeightTile<weights::DenseFormat::q8_0>
 };
 
 template <>
-struct WeightTile<weights::DenseFormat::q2_k>
-    : BlockTileOps<WeightTile<weights::DenseFormat::q2_k>, k_qk_q2_k> {
+struct WeightTile<weights::QuantFormat::q2_k>
+    : BlockTileOps<WeightTile<weights::QuantFormat::q2_k>, k_qk_q2_k> {
 
     struct BlockState {
         const uint8_t* blk;
@@ -406,8 +406,8 @@ struct WeightTile<weights::DenseFormat::q2_k>
 };
 
 template <>
-struct WeightTile<weights::DenseFormat::q3_k>
-    : BlockTileOps<WeightTile<weights::DenseFormat::q3_k>, k_qk_q3_k> {
+struct WeightTile<weights::QuantFormat::q3_k>
+    : BlockTileOps<WeightTile<weights::QuantFormat::q3_k>, k_qk_q3_k> {
 
     struct BlockState {
         const uint8_t* blk;
@@ -440,8 +440,8 @@ struct WeightTile<weights::DenseFormat::q3_k>
 };
 
 template <>
-struct WeightTile<weights::DenseFormat::q4_k>
-    : BlockTileOps<WeightTile<weights::DenseFormat::q4_k>, k_qk_q4_k> {
+struct WeightTile<weights::QuantFormat::q4_k>
+    : BlockTileOps<WeightTile<weights::QuantFormat::q4_k>, k_qk_q4_k> {
 
     struct BlockState {
         const uint8_t* qs;
@@ -478,8 +478,8 @@ struct WeightTile<weights::DenseFormat::q4_k>
 };
 
 template <>
-struct WeightTile<weights::DenseFormat::q5_k>
-    : BlockTileOps<WeightTile<weights::DenseFormat::q5_k>, k_qk_q5_k> {
+struct WeightTile<weights::QuantFormat::q5_k>
+    : BlockTileOps<WeightTile<weights::QuantFormat::q5_k>, k_qk_q5_k> {
 
     struct BlockState {
         const uint8_t* blk;
@@ -526,8 +526,8 @@ struct WeightTile<weights::DenseFormat::q5_k>
 };
 
 template <>
-struct WeightTile<weights::DenseFormat::q6_k>
-    : BlockTileOps<WeightTile<weights::DenseFormat::q6_k>, k_qk_q6_k> {
+struct WeightTile<weights::QuantFormat::q6_k>
+    : BlockTileOps<WeightTile<weights::QuantFormat::q6_k>, k_qk_q6_k> {
 
     struct BlockState {
         const uint8_t* blk;
@@ -564,8 +564,8 @@ struct WeightTile<weights::DenseFormat::q6_k>
 };
 
 template <>
-struct WeightTile<weights::DenseFormat::iq4_nl>
-    : BlockTileOps<WeightTile<weights::DenseFormat::iq4_nl>, k_qk_iq4_nl> {
+struct WeightTile<weights::QuantFormat::iq4_nl>
+    : BlockTileOps<WeightTile<weights::QuantFormat::iq4_nl>, k_qk_iq4_nl> {
 
     struct BlockState {
         const uint8_t* qs;
@@ -586,8 +586,8 @@ struct WeightTile<weights::DenseFormat::iq4_nl>
 };
 
 template <>
-struct WeightTile<weights::DenseFormat::iq4_xs>
-    : BlockTileOps<WeightTile<weights::DenseFormat::iq4_xs>, k_qk_iq4_xs> {
+struct WeightTile<weights::QuantFormat::iq4_xs>
+    : BlockTileOps<WeightTile<weights::QuantFormat::iq4_xs>, k_qk_iq4_xs> {
 
     struct BlockState {
         const uint8_t* qs;
@@ -616,8 +616,8 @@ struct WeightTile<weights::DenseFormat::iq4_xs>
 };
 
 template <>
-struct WeightTile<weights::DenseFormat::mxfp4>
-    : BlockTileOps<WeightTile<weights::DenseFormat::mxfp4>, k_qk_mxfp4> {
+struct WeightTile<weights::QuantFormat::mxfp4>
+    : BlockTileOps<WeightTile<weights::QuantFormat::mxfp4>, k_qk_mxfp4> {
 
     struct BlockState {
         const uint8_t* blk;
@@ -658,34 +658,34 @@ struct QdecWeightTile : BlockTileOps<QdecWeightTile<Block, BlockK, DecodeFn>, Bl
 };
 
 template <>
-struct WeightTile<weights::DenseFormat::q4_1>
+struct WeightTile<weights::QuantFormat::q4_1>
     : QdecWeightTile<BlockQ4_1, k_qk_q4_1, qdec::decode8_q4_1> {};
 template <>
-struct WeightTile<weights::DenseFormat::q5_1>
+struct WeightTile<weights::QuantFormat::q5_1>
     : QdecWeightTile<BlockQ5_1, k_qk_q5_1, qdec::decode8_q5_1> {};
 template <>
-struct WeightTile<weights::DenseFormat::q2_0>
+struct WeightTile<weights::QuantFormat::q2_0>
     : QdecWeightTile<BlockQ2_0, k_qk_q2_0, qdec::decode8_q2_0> {};
 template <>
-struct WeightTile<weights::DenseFormat::iq1_s>
+struct WeightTile<weights::QuantFormat::iq1_s>
     : QdecWeightTile<BlockIQ1_S, k_qk_iq1_s, qdec::decode8_iq1_s> {};
 template <>
-struct WeightTile<weights::DenseFormat::iq1_m>
+struct WeightTile<weights::QuantFormat::iq1_m>
     : QdecWeightTile<BlockIQ1_M, k_qk_iq1_m, qdec::decode8_iq1_m> {};
 template <>
-struct WeightTile<weights::DenseFormat::iq2_xxs>
+struct WeightTile<weights::QuantFormat::iq2_xxs>
     : QdecWeightTile<BlockIQ2_XXS, k_qk_iq2_xxs, qdec::decode8_iq2_xxs> {};
 template <>
-struct WeightTile<weights::DenseFormat::iq2_xs>
+struct WeightTile<weights::QuantFormat::iq2_xs>
     : QdecWeightTile<BlockIQ2_XS, k_qk_iq2_xs, qdec::decode8_iq2_xs> {};
 template <>
-struct WeightTile<weights::DenseFormat::iq2_s>
+struct WeightTile<weights::QuantFormat::iq2_s>
     : QdecWeightTile<BlockIQ2_S, k_qk_iq2_s, qdec::decode8_iq2_s> {};
 template <>
-struct WeightTile<weights::DenseFormat::iq3_xxs>
+struct WeightTile<weights::QuantFormat::iq3_xxs>
     : QdecWeightTile<BlockIQ3_XXS, k_qk_iq3_xxs, qdec::decode8_iq3_xxs> {};
 template <>
-struct WeightTile<weights::DenseFormat::iq3_s>
+struct WeightTile<weights::QuantFormat::iq3_s>
     : QdecWeightTile<BlockIQ3_S, k_qk_iq3_s, qdec::decode8_iq3_s> {};
 
 template <bool k_block32>
@@ -719,14 +719,14 @@ struct Mxfp8WeightTile : BlockTileOps<Mxfp8WeightTile<k_block32>, 8> {
 };
 
 template <>
-struct WeightTile<weights::DenseFormat::mxfp8> : Mxfp8WeightTile<false> {};
+struct WeightTile<weights::QuantFormat::mxfp8> : Mxfp8WeightTile<false> {};
 
 template <>
-struct WeightTile<weights::DenseFormat::mxfp8_block32> : Mxfp8WeightTile<true> {};
+struct WeightTile<weights::QuantFormat::mxfp8_block32> : Mxfp8WeightTile<true> {};
 
 template <>
-struct WeightTile<weights::DenseFormat::fp8_block>
-    : BlockTileOps<WeightTile<weights::DenseFormat::fp8_block>, 8> {
+struct WeightTile<weights::QuantFormat::fp8_block>
+    : BlockTileOps<WeightTile<weights::QuantFormat::fp8_block>, 8> {
     struct BlockState {
         uint2 raw;
         float scale;
@@ -754,8 +754,8 @@ struct WeightTile<weights::DenseFormat::fp8_block>
 };
 
 template <>
-struct WeightTile<weights::DenseFormat::nvfp4>
-    : BlockTileOps<WeightTile<weights::DenseFormat::nvfp4>, 16> {
+struct WeightTile<weights::QuantFormat::nvfp4>
+    : BlockTileOps<WeightTile<weights::QuantFormat::nvfp4>, 16> {
     struct BlockState {
         uint2 raw;
         float scale;
@@ -788,8 +788,8 @@ struct WeightTile<weights::DenseFormat::nvfp4>
 };
 
 template <class Fn>
-void dispatch_quant_format(weights::DenseFormat fmt, const char* err, Fn&& fn) {
-    using F = weights::DenseFormat;
+void dispatch_quant_format(weights::QuantFormat fmt, const char* err, Fn&& fn) {
+    using F = weights::QuantFormat;
     switch (fmt) {
         case F::int4:   fn(std::integral_constant<F, F::int4>{}); break;
         case F::q4_0:   fn(std::integral_constant<F, F::q4_0>{}); break;
@@ -818,8 +818,8 @@ void dispatch_quant_format(weights::DenseFormat fmt, const char* err, Fn&& fn) {
 }
 
 template <class Fn>
-void dispatch_dense_format(weights::DenseFormat fmt, const char* err, Fn&& fn) {
-    using F = weights::DenseFormat;
+void dispatch_dense_format(weights::QuantFormat fmt, const char* err, Fn&& fn) {
+    using F = weights::QuantFormat;
     switch (fmt) {
         case F::bf16: fn(std::integral_constant<F, F::bf16>{}); break;
         case F::fp8:  fn(std::integral_constant<F, F::fp8>{}); break;

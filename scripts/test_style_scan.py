@@ -205,7 +205,7 @@ def make_repo(root: Path, layout: str) -> Path:
             "src/nn/deepseek_norm.cpp",
             "src/kernels/moe/nemochonk_route.cu",
             "src/lora/inkling_keys.cpp",
-            "src/edit/llama_edit.cpp",
+            "src/weights/llama_edit.cpp",
             "src/text/gemma_chat.cpp",
             "src/models/common/dspark_cache.cpp",
         ):

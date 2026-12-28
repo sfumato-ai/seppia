@@ -6,6 +6,7 @@
 #include "models/nemochonk/arch.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"
+#include "weights/tile_layout.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -33,7 +34,8 @@ class VisionEncoder {
                   std::optional<vision_host::Layout> grant = std::nullopt);
 
     vision_host::ImageMemory measure_image(int height_px, int width_px) const;
-    EncodedVisionImage encode(const uint8_t* rgb, int height_px, int width_px);
+    EncodedVisionImage encode(const uint8_t* rgb, int height_px, int width_px,
+                              weights::Q8WorkspaceView q8_ws = {});
 
     bool is_resident() const noexcept { return storage_.is_resident(); }
     const VisionConfig& config() const noexcept { return cfg_; }

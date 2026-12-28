@@ -1,10 +1,10 @@
 #include "lora/stack_types.h"
 
 #include "core/check.h"
-#include "core/checkpoint.h"
 #include "core/fault.h"
 #include "core/os.h"
 #include "lora/lora_internal.cuh"
+#include "weights/io/checkpoint.h"
 
 #include <array>
 #include <cmath>
@@ -58,9 +58,9 @@ void check_finite_raw(const std::string& where, std::string_view name, const std
     else if (storage == weights::Storage::fp8_e4m3) check_u(1, 0x7Fu);
 }
 
-void check_finite_st(const std::string& where, const safetensors::File& map,
+void check_finite_st(const std::string& where, const weights::safetensors::File& map,
                      const std::string& name) {
-    const safetensors::TensorInfo& v = map.require(name);
+    const weights::safetensors::TensorInfo& v = map.require(name);
     if (v.storage.has_value()) {
         check_finite_raw(where, name, v.data, static_cast<std::size_t>(v.numel()), *v.storage);
     }
@@ -121,7 +121,7 @@ void check_out_rows(const std::string& where, int actual, const Linear& lin, int
 }
 
 void check_2d_storage(const std::string& where, const std::string& name,
-                      const safetensors::TensorInfo& v) {
+                      const weights::safetensors::TensorInfo& v) {
     if (!v.storage.has_value() || !is_adapter_storage(*v.storage)) {
         throw std::runtime_error(where + "tensor '" + name + "' has unsupported dtype " +
                                  v.dtype_name);
@@ -133,7 +133,7 @@ void check_2d_storage(const std::string& where, const std::string& name,
 }
 
 void check_tucker_1x1(const std::string& where, const std::string& name,
-                      const safetensors::TensorInfo& v) {
+                      const weights::safetensors::TensorInfo& v) {
     if (!v.storage.has_value() || !is_adapter_storage(*v.storage)) {
         throw std::runtime_error(where + "tensor '" + name + "' has unsupported dtype " +
                                  v.dtype_name);
@@ -147,9 +147,8 @@ void check_tucker_1x1(const std::string& where, const std::string& name,
     }
 }
 
-bool is_overlay_tensor(std::string_view name, const KeyOps& policy,
+bool is_overlay_tensor(std::string_view name,
                        const std::unordered_map<std::string, const Linear*>& by_key) {
-    if (policy.is_overlay && policy.is_overlay(policy.ctx, name)) return true;
     const std::string_view bare = strip_prefixes(name);
     for (const std::string_view sfx : {".weight", ".weight_scale", ".comfy_quant"}) {
         if (!bare.ends_with(sfx)) continue;
@@ -170,15 +169,15 @@ const Linear* lookup_linear(const std::unordered_map<std::string, const Linear*>
 
 TargetMatch resolve_target(std::string_view raw_stem,
                            const std::unordered_map<std::string, const Linear*>& by_key,
-                           const KeyOps& policy) {
+                           const AliasTable* aliases) {
     const std::string_view canonical = strip_prefixes(raw_stem);
     if (const Linear* lin = lookup_linear(by_key, canonical)) return {lin, 0, false, false};
     if (canonical != raw_stem) {
         if (const Linear* lin = lookup_linear(by_key, raw_stem)) return {lin, 0, false, false};
     }
-    if (policy.alias) {
-        std::optional<Alias> alias = policy.alias(policy.ctx, canonical);
-        if (!alias && canonical != raw_stem) alias = policy.alias(policy.ctx, raw_stem);
+    if (aliases != nullptr) {
+        std::optional<Alias> alias = aliases->resolve(canonical);
+        if (!alias && canonical != raw_stem) alias = aliases->resolve(raw_stem);
         if (alias) {
             if (const Linear* lin = lookup_linear(by_key, alias->target_key)) {
                 return {lin, alias->row_offset, alias->swap_up_halves, true};
@@ -194,9 +193,10 @@ void record_skip(FileStats& st, const std::string& name, uint64_t numel) {
     if (st.skipped_samples.size() < 3) st.skipped_samples.push_back(name);
 }
 
-void validate_dora(const std::string& where, const safetensors::File& map, const std::string& name,
-                   int out_rows, int in_cols, bool& input_axis, int& elems) {
-    const safetensors::TensorInfo& v = map.require(name);
+void validate_dora(const std::string& where, const weights::safetensors::File& map,
+                   const std::string& name, int out_rows, int in_cols, bool& input_axis,
+                   int& elems) {
+    const weights::safetensors::TensorInfo& v = map.require(name);
     if (!v.storage.has_value() || !is_adapter_storage(*v.storage)) {
         throw std::runtime_error(where + "dora_scale '" + name + "' has unsupported dtype " +
                                  v.dtype_name);
@@ -226,7 +226,7 @@ void validate_dora(const std::string& where, const safetensors::File& map, const
 }
 
 void check_3d_storage(const std::string& where, const std::string& name,
-                      const safetensors::TensorInfo& v) {
+                      const weights::safetensors::TensorInfo& v) {
     if (!v.storage.has_value() || !is_adapter_storage(*v.storage)) {
         throw std::runtime_error(where + "tensor '" + name + "' has unsupported dtype " +
                                  v.dtype_name);
@@ -237,58 +237,86 @@ void check_3d_storage(const std::string& where, const std::string& name,
     }
 }
 
-void parse_lora_entry(const std::string& where, const safetensors::File& map, const StemGroup& g,
-                      const Linear& lin, std::optional<double> tensor_alpha,
-                      std::optional<double> cfg_alpha, std::optional<double> meta_alpha,
-                      bool use_rslora, float strength, Entry& e) {
+MoeAdapter parse_moe_lora_entry(const std::string& where, const weights::safetensors::File& map,
+                                const StemGroup& g, const Linear& lin,
+                                std::optional<double> tensor_alpha,
+                                std::optional<double> cfg_alpha,
+                                std::optional<double> meta_alpha, bool use_rslora,
+                                std::size_t file_idx, float strength) {
     if (!g.has(KeyRole::lora_down) || !g.has(KeyRole::lora_up)) {
         throw std::runtime_error(where + "incomplete LoRA pair (missing down or up weight)");
     }
-    const safetensors::TensorInfo& va = map.require(g.at(KeyRole::lora_down));
-    const safetensors::TensorInfo& vb = map.require(g.at(KeyRole::lora_up));
-
-    int rank_in = 0;
-    int rank_out = 0;
-    int out_rows = 0;
-    if (lin.experts > 0) {
-        check_3d_storage(where, g.at(KeyRole::lora_down), va);
-        check_3d_storage(where, g.at(KeyRole::lora_up), vb);
-        const int ea = static_cast<int>(va.shape[0]);
-        const int eb = static_cast<int>(vb.shape[0]);
-        if ((ea != lin.experts && ea != 1) || (eb != lin.experts && eb != 1)) {
-            throw std::runtime_error(where + "batched expert count mismatch: lora_A=" +
-                                     format_shape(va.shape) + " lora_B=" + format_shape(vb.shape) +
-                                     ", expected experts=" + std::to_string(lin.experts) + " or 1");
-        }
-        if (va.shape[2] != lin.cols) {
-            throw std::runtime_error(where + "lora_A is " + format_shape(va.shape) +
-                                     ", expected [experts|1, rank, " + std::to_string(lin.cols) +
-                                     "]");
-        }
-        if (g.has(KeyRole::lora_mid) || g.has(KeyRole::dora_scale) || g.target.swap_up_halves) {
-            throw std::runtime_error(where +
-                                     "3-D batched MoE LoRA does not support lora_mid/DoRA/swap");
-        }
-        rank_in = static_cast<int>(va.shape[1]);
-        out_rows = static_cast<int>(vb.shape[1]);
-        rank_out = static_cast<int>(vb.shape[2]);
-        e.a_experts = ea;
-        e.b_experts = eb;
-    } else {
-        check_2d_storage(where, g.at(KeyRole::lora_down), va);
-        check_2d_storage(where, g.at(KeyRole::lora_up), vb);
-        if (va.shape[1] != lin.cols) {
-            throw std::runtime_error(where + "lora_A is " + format_shape(va.shape) +
-                                     ", expected [rank, " + std::to_string(lin.cols) + "]");
-        }
-        rank_in = static_cast<int>(va.shape[0]);
-        out_rows = static_cast<int>(vb.shape[0]);
-        rank_out = static_cast<int>(vb.shape[1]);
+    const weights::safetensors::TensorInfo& va = map.require(g.at(KeyRole::lora_down));
+    const weights::safetensors::TensorInfo& vb = map.require(g.at(KeyRole::lora_up));
+    check_3d_storage(where, g.at(KeyRole::lora_down), va);
+    check_3d_storage(where, g.at(KeyRole::lora_up), vb);
+    const int ea = static_cast<int>(va.shape[0]);
+    const int eb = static_cast<int>(vb.shape[0]);
+    if ((ea != lin.experts && ea != 1) || (eb != lin.experts && eb != 1)) {
+        throw std::runtime_error(where + "batched expert count mismatch: lora_A=" +
+                                 format_shape(va.shape) + " lora_B=" + format_shape(vb.shape) +
+                                 ", expected experts=" + std::to_string(lin.experts) + " or 1");
     }
+    if (va.shape[2] != lin.cols) {
+        throw std::runtime_error(where + "lora_A is " + format_shape(va.shape) +
+                                 ", expected [experts|1, rank, " + std::to_string(lin.cols) + "]");
+    }
+    if (g.has(KeyRole::lora_mid) || g.has(KeyRole::dora_scale) || g.target.swap_up_halves) {
+        throw std::runtime_error(where +
+                                 "3-D batched MoE LoRA does not support lora_mid/DoRA/swap");
+    }
+    const int rank_in = static_cast<int>(va.shape[1]);
+    const int out_rows = static_cast<int>(vb.shape[1]);
+    const int rank_out = static_cast<int>(vb.shape[2]);
+    check_out_rows(where, out_rows, lin, g.target.row_offset, g.target.from_alias);
+    if (rank_in != rank_out) {
+        throw std::runtime_error(where + "lora_B rank " + std::to_string(rank_out) +
+                                 " != lora_A rank " + std::to_string(rank_in));
+    }
+    const double alpha =
+        tensor_alpha.value_or(cfg_alpha.value_or(meta_alpha.value_or(static_cast<double>(rank_in))));
+    const double denom = use_rslora ? std::sqrt(static_cast<double>(rank_in))
+                                    : static_cast<double>(rank_in);
+    MoeAdapter m{};
+    m.file_idx = file_idx;
+    m.row_offset = g.target.row_offset;
+    m.out_rows = out_rows;
+    m.in_cols = lin.cols;
+    m.alpha_scale = static_cast<float>(alpha / denom);
+    m.strength = strength;
+    m.scale = static_cast<float>(static_cast<double>(strength) * (alpha / denom));
+    m.rank = rank_out;
+    m.a_experts = ea;
+    m.b_experts = eb;
+    m.t_down = g.at(KeyRole::lora_down);
+    m.t_up = g.at(KeyRole::lora_up);
+    check_finite_st(where, map, m.t_down);
+    check_finite_st(where, map, m.t_up);
+    return m;
+}
+
+void parse_lora_entry(const std::string& where, const weights::safetensors::File& map,
+                      const StemGroup& g, const Linear& lin, std::optional<double> tensor_alpha,
+                      std::optional<double> cfg_alpha, std::optional<double> meta_alpha,
+                      bool use_rslora, float strength, DenseAdapter& e) {
+    if (!g.has(KeyRole::lora_down) || !g.has(KeyRole::lora_up)) {
+        throw std::runtime_error(where + "incomplete LoRA pair (missing down or up weight)");
+    }
+    const weights::safetensors::TensorInfo& va = map.require(g.at(KeyRole::lora_down));
+    const weights::safetensors::TensorInfo& vb = map.require(g.at(KeyRole::lora_up));
+    check_2d_storage(where, g.at(KeyRole::lora_down), va);
+    check_2d_storage(where, g.at(KeyRole::lora_up), vb);
+    if (va.shape[1] != lin.cols) {
+        throw std::runtime_error(where + "lora_A is " + format_shape(va.shape) +
+                                 ", expected [rank, " + std::to_string(lin.cols) + "]");
+    }
+    const int rank_in = static_cast<int>(va.shape[0]);
+    const int out_rows = static_cast<int>(vb.shape[0]);
+    const int rank_out = static_cast<int>(vb.shape[1]);
 
     check_out_rows(where, out_rows, lin, g.target.row_offset, g.target.from_alias);
     if (g.has(KeyRole::lora_mid)) {
-        const safetensors::TensorInfo& vm = map.require(g.at(KeyRole::lora_mid));
+        const weights::safetensors::TensorInfo& vm = map.require(g.at(KeyRole::lora_mid));
         check_tucker_1x1(where, g.at(KeyRole::lora_mid), vm);
         if (vm.shape[0] != rank_out || vm.shape[1] != rank_in) {
             throw std::runtime_error(where + "lora_mid shape " + format_shape(vm.shape) +
@@ -313,9 +341,9 @@ void parse_lora_entry(const std::string& where, const safetensors::File& map, co
     e.t1 = g.at(KeyRole::lora_up);
 }
 
-void parse_kron_entry(const std::string& where, const safetensors::File& map, const StemGroup& g,
-                      const Linear& lin, std::optional<double> tensor_alpha, float strength,
-                      Entry& e) {
+void parse_kron_entry(const std::string& where, const weights::safetensors::File& map,
+                      const StemGroup& g, const Linear& lin, std::optional<double> tensor_alpha,
+                      float strength, DenseAdapter& e) {
     const bool w1_dir = g.has(KeyRole::lokr_w1);
     const bool w1_dec = g.has(KeyRole::lokr_w1_a) || g.has(KeyRole::lokr_w1_b);
     const bool w2_dir = g.has(KeyRole::lokr_w2);
@@ -328,14 +356,14 @@ void parse_kron_entry(const std::string& where, const safetensors::File& map, co
     }
     int dim = 0;
     if (w1_dir) {
-        const safetensors::TensorInfo& v = map.require(g.at(KeyRole::lokr_w1));
+        const weights::safetensors::TensorInfo& v = map.require(g.at(KeyRole::lokr_w1));
         check_2d_storage(where, g.at(KeyRole::lokr_w1), v);
         e.r1 = static_cast<int>(v.shape[0]);
         e.c1 = static_cast<int>(v.shape[1]);
         e.t0 = g.at(KeyRole::lokr_w1);
     } else {
-        const safetensors::TensorInfo& va = map.require(g.at(KeyRole::lokr_w1_a));
-        const safetensors::TensorInfo& vb = map.require(g.at(KeyRole::lokr_w1_b));
+        const weights::safetensors::TensorInfo& va = map.require(g.at(KeyRole::lokr_w1_a));
+        const weights::safetensors::TensorInfo& vb = map.require(g.at(KeyRole::lokr_w1_b));
         check_2d_storage(where, g.at(KeyRole::lokr_w1_a), va);
         check_2d_storage(where, g.at(KeyRole::lokr_w1_b), vb);
         if (va.shape[1] != vb.shape[0]) {
@@ -348,18 +376,18 @@ void parse_kron_entry(const std::string& where, const safetensors::File& map, co
         e.t3 = g.at(KeyRole::lokr_w1_b);
     }
     if (w2_dir) {
-        const safetensors::TensorInfo& v = map.require(g.at(KeyRole::lokr_w2));
+        const weights::safetensors::TensorInfo& v = map.require(g.at(KeyRole::lokr_w2));
         check_2d_storage(where, g.at(KeyRole::lokr_w2), v);
         e.r2 = static_cast<int>(v.shape[0]);
         e.c2 = static_cast<int>(v.shape[1]);
         e.t1 = g.at(KeyRole::lokr_w2);
     } else {
-        const safetensors::TensorInfo& va = map.require(g.at(KeyRole::lokr_w2_a));
-        const safetensors::TensorInfo& vb = map.require(g.at(KeyRole::lokr_w2_b));
+        const weights::safetensors::TensorInfo& va = map.require(g.at(KeyRole::lokr_w2_a));
+        const weights::safetensors::TensorInfo& vb = map.require(g.at(KeyRole::lokr_w2_b));
         check_2d_storage(where, g.at(KeyRole::lokr_w2_a), va);
         check_2d_storage(where, g.at(KeyRole::lokr_w2_b), vb);
         if (g.has(KeyRole::lokr_t2)) {
-            const safetensors::TensorInfo& vt = map.require(g.at(KeyRole::lokr_t2));
+            const weights::safetensors::TensorInfo& vt = map.require(g.at(KeyRole::lokr_t2));
             check_tucker_1x1(where, g.at(KeyRole::lokr_t2), vt);
             if (va.shape[0] != vt.shape[0] || vb.shape[0] != vt.shape[1]) {
                 throw std::runtime_error(where + "lokr_t2 shape disagrees with lokr_w2_a/b");
@@ -399,25 +427,25 @@ void parse_kron_entry(const std::string& where, const safetensors::File& map, co
     e.scale = static_cast<float>(static_cast<double>(strength) * alpha_sc);
 }
 
-void parse_loha_entry(const std::string& where, const safetensors::File& map, const StemGroup& g,
-                      const Linear& lin, std::optional<double> tensor_alpha, float strength,
-                      Entry& e) {
+void parse_loha_entry(const std::string& where, const weights::safetensors::File& map,
+                      const StemGroup& g, const Linear& lin, std::optional<double> tensor_alpha,
+                      float strength, DenseAdapter& e) {
     if (!g.has(KeyRole::hada_w1_a) || !g.has(KeyRole::hada_w1_b) || !g.has(KeyRole::hada_w2_a) ||
         !g.has(KeyRole::hada_w2_b) || (g.has(KeyRole::hada_t1) != g.has(KeyRole::hada_t2))) {
         throw std::runtime_error(where + "incomplete LoHa tensors");
     }
-    const safetensors::TensorInfo& w1a = map.require(g.at(KeyRole::hada_w1_a));
-    const safetensors::TensorInfo& w1b = map.require(g.at(KeyRole::hada_w1_b));
-    const safetensors::TensorInfo& w2a = map.require(g.at(KeyRole::hada_w2_a));
-    const safetensors::TensorInfo& w2b = map.require(g.at(KeyRole::hada_w2_b));
+    const weights::safetensors::TensorInfo& w1a = map.require(g.at(KeyRole::hada_w1_a));
+    const weights::safetensors::TensorInfo& w1b = map.require(g.at(KeyRole::hada_w1_b));
+    const weights::safetensors::TensorInfo& w2a = map.require(g.at(KeyRole::hada_w2_a));
+    const weights::safetensors::TensorInfo& w2b = map.require(g.at(KeyRole::hada_w2_b));
     check_2d_storage(where, g.at(KeyRole::hada_w1_a), w1a);
     check_2d_storage(where, g.at(KeyRole::hada_w1_b), w1b);
     check_2d_storage(where, g.at(KeyRole::hada_w2_a), w2a);
     check_2d_storage(where, g.at(KeyRole::hada_w2_b), w2b);
     int out_rows = 0;
     if (g.has(KeyRole::hada_t1)) {
-        const safetensors::TensorInfo& t1 = map.require(g.at(KeyRole::hada_t1));
-        const safetensors::TensorInfo& t2 = map.require(g.at(KeyRole::hada_t2));
+        const weights::safetensors::TensorInfo& t1 = map.require(g.at(KeyRole::hada_t1));
+        const weights::safetensors::TensorInfo& t2 = map.require(g.at(KeyRole::hada_t2));
         check_tucker_1x1(where, g.at(KeyRole::hada_t1), t1);
         check_tucker_1x1(where, g.at(KeyRole::hada_t2), t2);
         if (w1a.shape[0] != t1.shape[0] || w1b.shape[0] != t1.shape[1] ||
@@ -464,7 +492,7 @@ std::filesystem::path resolve_adapter_path(const std::filesystem::path& path) {
     return path;
 }
 
-double read_gguf_alpha(const gguf::File& gf, const std::filesystem::path& path) {
+double read_gguf_alpha(const weights::gguf::File& gf, const std::filesystem::path& path) {
     double alpha = 0.0;
     if (const auto v_f64 = gf.kv_f64("adapter.lora.alpha")) {
         alpha = *v_f64;
@@ -482,28 +510,28 @@ double read_gguf_alpha(const gguf::File& gf, const std::filesystem::path& path) 
 ParsedAdapter parse_gguf_file(std::size_t file_idx, const File& file,
                               const std::filesystem::path& resolved_path,
                               const std::unordered_map<std::string, const Linear*>& by_key,
-                              const KeyOps& policy) {
+                              const AliasTable* aliases) {
     ParsedAdapter out{};
     out.resolved_path = resolved_path;
-    out.source.gf = std::make_unique<gguf::File>(resolved_path);
-    const gguf::File& gf = *out.source.gf;
+    out.source.gf = std::make_unique<weights::gguf::File>(resolved_path);
+    const weights::gguf::File& gf = *out.source.gf;
     const std::string ps = os::path_utf8(resolved_path);
     SEPPIA_CHECK(gf.kv_string("general.type") == std::optional<std::string_view>("adapter") &&
                      gf.kv_string("adapter.type") == std::optional<std::string_view>("lora"),
                  ps + ": not a llama.cpp LoRA adapter GGUF");
-    if (!policy.expected_arch.empty()) {
+    if (aliases != nullptr && !aliases->expected_arch.empty()) {
         const auto got = gf.kv_string("general.architecture");
-        SEPPIA_CHECK(got == std::optional<std::string_view>(policy.expected_arch),
+        SEPPIA_CHECK(got == std::optional<std::string_view>(aliases->expected_arch),
                      ps + ": LoRA architecture '" +
                          (got ? std::string(*got) : std::string("<missing>")) +
-                         "' does not match model '" + policy.expected_arch + "'");
+                         "' does not match model '" + aliases->expected_arch + "'");
     }
     const double alpha = read_gguf_alpha(gf, resolved_path);
-    bool claimed_by_policy = false;
+    bool claimed_by_overlay = false;
 
     std::unordered_map<std::string, StemGroup> groups;
     std::vector<std::string> stem_order;
-    for (const gguf::TensorInfo& ti : gf.tensors()) {
+    for (const weights::gguf::TensorInfo& ti : gf.tensors()) {
         const std::string_view nm = ti.name;
         KeyRole role = KeyRole::lora_down;
         std::string_view stem;
@@ -514,21 +542,15 @@ ParsedAdapter parse_gguf_file(std::size_t file_idx, const File& file,
             stem = nm.substr(0, nm.size() - 7);
             role = KeyRole::lora_up;
         } else {
-            if (is_overlay_tensor(nm, policy, by_key) ||
-                (policy.is_external_adapter && policy.is_external_adapter(policy.ctx, nm))) {
-                claimed_by_policy = true;
+            if (is_overlay_tensor(nm, by_key)) {
+                claimed_by_overlay = true;
                 continue;
             }
             record_skip(out.stats, ti.name, static_cast<uint64_t>(ti.numel()));
             continue;
         }
-        const TargetMatch match = resolve_target(stem, by_key, policy);
+        const TargetMatch match = resolve_target(stem, by_key, aliases);
         if (!match.linear) {
-            if ((policy.is_overlay && policy.is_overlay(policy.ctx, nm)) ||
-                (policy.is_external_adapter && policy.is_external_adapter(policy.ctx, nm))) {
-                claimed_by_policy = true;
-                continue;
-            }
             record_skip(out.stats, ti.name, static_cast<uint64_t>(ti.numel()));
             continue;
         }
@@ -552,8 +574,8 @@ ParsedAdapter parse_gguf_file(std::size_t file_idx, const File& file,
         if (!g.has(KeyRole::lora_down) || !g.has(KeyRole::lora_up)) {
             throw std::runtime_error(where + "incomplete GGUF LoRA pair");
         }
-        const gguf::TensorInfo& ta = gf.require(g.at(KeyRole::lora_down));
-        const gguf::TensorInfo& tb = gf.require(g.at(KeyRole::lora_up));
+        const weights::gguf::TensorInfo& ta = gf.require(g.at(KeyRole::lora_down));
+        const weights::gguf::TensorInfo& tb = gf.require(g.at(KeyRole::lora_up));
         SEPPIA_CHECK(is_gguf_float_storage(ta.storage) && is_gguf_float_storage(tb.storage),
                      where + "GGUF LoRA tensors must be F32, F16, or BF16");
         int cols = 0;
@@ -610,30 +632,44 @@ ParsedAdapter parse_gguf_file(std::size_t file_idx, const File& file,
         check_finite_raw(where, tb.name, tb.data, static_cast<std::size_t>(tb.numel()), tb.storage);
 
         const double alpha_sc = alpha > 0.0 ? (alpha / static_cast<double>(rank_a)) : 1.0;
-        Entry e{};
-        e.file_idx = file_idx;
-        e.kind = AdapterKind::lora;
-        e.row_offset = g.target.row_offset;
-        e.out_rows = rows;
-        e.in_cols = lin.cols;
-        e.swap_up_halves = g.target.swap_up_halves;
-        e.alpha_scale = static_cast<float>(alpha_sc);
-        e.strength = file.strength;
-        e.scale = static_cast<float>(static_cast<double>(file.strength) * alpha_sc);
-        e.rank = rank_a;
-        e.rank_in = rank_a;
-        e.a_experts = a_experts;
-        e.b_experts = b_experts;
-        e.t0 = ta.name;
-        e.t1 = tb.name;
-
-        out.entries.emplace_back(std::string(strip_prefixes(lin.key)), std::move(e));
+        if (lin.experts > 0) {
+            MoeAdapter m{};
+            m.file_idx = file_idx;
+            m.row_offset = g.target.row_offset;
+            m.out_rows = rows;
+            m.in_cols = lin.cols;
+            m.alpha_scale = static_cast<float>(alpha_sc);
+            m.strength = file.strength;
+            m.scale = static_cast<float>(static_cast<double>(file.strength) * alpha_sc);
+            m.rank = rank_a;
+            m.a_experts = a_experts;
+            m.b_experts = b_experts;
+            m.t_down = ta.name;
+            m.t_up = tb.name;
+            out.entries.emplace_back(std::string(strip_prefixes(lin.key)), std::move(m));
+        } else {
+            DenseAdapter e{};
+            e.file_idx = file_idx;
+            e.kind = AdapterKind::lora;
+            e.row_offset = g.target.row_offset;
+            e.out_rows = rows;
+            e.in_cols = lin.cols;
+            e.swap_up_halves = g.target.swap_up_halves;
+            e.alpha_scale = static_cast<float>(alpha_sc);
+            e.strength = file.strength;
+            e.scale = static_cast<float>(static_cast<double>(file.strength) * alpha_sc);
+            e.rank = rank_a;
+            e.rank_in = rank_a;
+            e.t0 = ta.name;
+            e.t1 = tb.name;
+            out.entries.emplace_back(std::string(strip_prefixes(lin.key)), std::move(e));
+        }
         ++out.stats.matched_adapters;
         out.stats.matched_params +=
             static_cast<uint64_t>(ta.numel()) + static_cast<uint64_t>(tb.numel());
     }
 
-    if (out.stats.matched_adapters == 0 && !claimed_by_policy) {
+    if (out.stats.matched_adapters == 0 && !claimed_by_overlay) {
         throw std::runtime_error(
             ps + ": 0 adapter tensors matched the model (skipped " +
             std::to_string(out.stats.skipped_tensors) + " tensors" +
@@ -647,27 +683,26 @@ ParsedAdapter parse_gguf_file(std::size_t file_idx, const File& file,
 ParsedAdapter parse_safetensors_file(std::size_t file_idx, const File& file,
                                      const std::filesystem::path& resolved_path,
                                      const std::unordered_map<std::string, const Linear*>& by_key,
-                                     const KeyOps& policy) {
+                                     const AliasTable* aliases) {
     ParsedAdapter out{};
     out.resolved_path = resolved_path;
-    out.source.st = std::make_unique<safetensors::File>(resolved_path);
+    out.source.st = std::make_unique<weights::safetensors::File>(resolved_path);
     const AdapterConfig cfg = read_adapter_config(resolved_path);
-    const safetensors::File& map = *out.source.st;
+    const weights::safetensors::File& map = *out.source.st;
     const std::optional<double> meta_alpha = metadata_alpha(map, resolved_path);
     const std::string ps = os::path_utf8(resolved_path);
-    bool claimed_by_policy = false;
+    bool claimed_by_overlay = false;
 
     std::unordered_map<std::string, StemGroup> groups;
     std::vector<std::string> stem_order;
     std::vector<std::pair<std::string, ParsedKey>> alphas;
 
-    for (const safetensors::TensorInfo& ti : map.tensors()) {
+    for (const weights::safetensors::TensorInfo& ti : map.tensors()) {
         const std::string& name = ti.name;
         const std::optional<ParsedKey> pk = parse_adapter_key(name);
         if (!pk) {
-            if (is_overlay_tensor(name, policy, by_key) ||
-                (policy.is_external_adapter && policy.is_external_adapter(policy.ctx, name))) {
-                claimed_by_policy = true;
+            if (is_overlay_tensor(name, by_key)) {
+                claimed_by_overlay = true;
                 continue;
             }
             record_skip(out.stats, name, static_cast<uint64_t>(ti.numel()));
@@ -677,13 +712,8 @@ ParsedAdapter parse_safetensors_file(std::size_t file_idx, const File& file,
             alphas.emplace_back(name, *pk);
             continue;
         }
-        const TargetMatch match = resolve_target(pk->stem, by_key, policy);
+        const TargetMatch match = resolve_target(pk->stem, by_key, aliases);
         if (!match.linear) {
-            if ((policy.is_overlay && policy.is_overlay(policy.ctx, name)) ||
-                (policy.is_external_adapter && policy.is_external_adapter(policy.ctx, name))) {
-                claimed_by_policy = true;
-                continue;
-            }
             record_skip(out.stats, name, static_cast<uint64_t>(ti.numel()));
             continue;
         }
@@ -725,13 +755,9 @@ ParsedAdapter parse_safetensors_file(std::size_t file_idx, const File& file,
                 continue;
             }
         }
-        if (resolve_target(pk.stem, by_key, policy).linear != nullptr) {
+        if (resolve_target(pk.stem, by_key, aliases).linear != nullptr) {
             throw std::runtime_error(ps + ": orphaned .alpha tensor '" + name +
                                      "' on matched linear");
-        }
-        if (policy.is_external_adapter && policy.is_external_adapter(policy.ctx, name)) {
-            claimed_by_policy = true;
-            continue;
         }
         record_skip(out.stats, name, static_cast<uint64_t>(map.require(name).numel()));
     }
@@ -786,47 +812,55 @@ ParsedAdapter parse_safetensors_file(std::size_t file_idx, const File& file,
         }
 
         if (family_count == 1) {
-            Entry e{};
-            e.file_idx = file_idx;
-            e.row_offset = g.target.row_offset;
-            e.in_cols = lin.cols;
-            e.swap_up_halves = g.target.swap_up_halves;
-            e.strength = file.strength;
-            if (has_lora) {
-                parse_lora_entry(where, map, g, lin, tensor_alpha, cfg_alpha, meta_alpha,
-                                 cfg.use_rslora, file.strength, e);
-            } else if (has_kron) {
-                parse_kron_entry(where, map, g, lin, tensor_alpha, file.strength, e);
-            } else if (has_loha) {
-                parse_loha_entry(where, map, g, lin, tensor_alpha, file.strength, e);
+            if (lin.experts > 0) {
+                SEPPIA_CHECK(has_lora, where + "3-D batched MoE adapter only supports LoRA");
+                out.entries.emplace_back(
+                    bare_target,
+                    parse_moe_lora_entry(where, map, g, lin, tensor_alpha, cfg_alpha, meta_alpha,
+                                         cfg.use_rslora, file_idx, file.strength));
             } else {
-                const safetensors::TensorInfo& vd = map.require(g.at(KeyRole::diff));
-                check_2d_storage(where, g.at(KeyRole::diff), vd);
-                if (vd.shape[1] != lin.cols) {
-                    throw std::runtime_error(where + "diff cols mismatch");
+                DenseAdapter e{};
+                e.file_idx = file_idx;
+                e.row_offset = g.target.row_offset;
+                e.in_cols = lin.cols;
+                e.swap_up_halves = g.target.swap_up_halves;
+                e.strength = file.strength;
+                if (has_lora) {
+                    parse_lora_entry(where, map, g, lin, tensor_alpha, cfg_alpha, meta_alpha,
+                                     cfg.use_rslora, file.strength, e);
+                } else if (has_kron) {
+                    parse_kron_entry(where, map, g, lin, tensor_alpha, file.strength, e);
+                } else if (has_loha) {
+                    parse_loha_entry(where, map, g, lin, tensor_alpha, file.strength, e);
+                } else {
+                    const weights::safetensors::TensorInfo& vd = map.require(g.at(KeyRole::diff));
+                    check_2d_storage(where, g.at(KeyRole::diff), vd);
+                    if (vd.shape[1] != lin.cols) {
+                        throw std::runtime_error(where + "diff cols mismatch");
+                    }
+                    check_out_rows(where, static_cast<int>(vd.shape[0]), lin, g.target.row_offset,
+                                   g.target.from_alias);
+                    e.kind = AdapterKind::diff;
+                    e.out_rows = static_cast<int>(vd.shape[0]);
+                    e.scale = file.strength;
+                    e.t0 = g.at(KeyRole::diff);
                 }
-                check_out_rows(where, static_cast<int>(vd.shape[0]), lin, g.target.row_offset,
-                               g.target.from_alias);
-                e.kind = AdapterKind::diff;
-                e.out_rows = static_cast<int>(vd.shape[0]);
-                e.scale = file.strength;
-                e.t0 = g.at(KeyRole::diff);
+                if (g.has(KeyRole::dora_scale)) {
+                    e.dora_name = g.at(KeyRole::dora_scale);
+                    validate_dora(where, map, e.dora_name, e.out_rows, lin.cols, e.dora_input_axis,
+                                  e.dora_elems);
+                }
+                for (const std::string* tn : {&e.t0, &e.t1, &e.t2, &e.t3, &e.t4, &e.t5, &e.t6}) {
+                    if (!tn->empty()) check_finite_st(where, map, *tn);
+                }
+                out.entries.emplace_back(bare_target, std::move(e));
             }
-            if (g.has(KeyRole::dora_scale)) {
-                e.dora_name = g.at(KeyRole::dora_scale);
-                validate_dora(where, map, e.dora_name, e.out_rows, lin.cols, e.dora_input_axis,
-                              e.dora_elems);
-            }
-            for (const std::string* tn : {&e.t0, &e.t1, &e.t2, &e.t3, &e.t4, &e.t5, &e.t6}) {
-                if (!tn->empty()) check_finite_st(where, map, *tn);
-            }
-            out.entries.emplace_back(bare_target, std::move(e));
         }
 
         bool bias_matched = false;
         if (has_diff_b) {
             const std::string& bn = g.at(KeyRole::diff_b);
-            const safetensors::TensorInfo& vb = map.require(bn);
+            const weights::safetensors::TensorInfo& vb = map.require(bn);
             if (!lin.has_bias) {
                 params -= static_cast<uint64_t>(vb.numel());
                 record_skip(out.stats, bn, static_cast<uint64_t>(vb.numel()));
@@ -854,7 +888,7 @@ ParsedAdapter parse_safetensors_file(std::size_t file_idx, const File& file,
         }
     }
 
-    if (out.stats.matched_adapters == 0 && !claimed_by_policy) {
+    if (out.stats.matched_adapters == 0 && !claimed_by_overlay) {
         throw std::runtime_error(
             ps + ": 0 adapter tensors matched the model (skipped " +
             std::to_string(out.stats.skipped_tensors) + " tensors" +
@@ -895,15 +929,15 @@ std::unordered_map<std::string, const Linear*> build_linear_index(std::span<cons
 
 ParsedAdapter parse_adapter_file(std::size_t file_idx, const File& file,
                                  const std::unordered_map<std::string, const Linear*>& by_key,
-                                 const KeyOps& policy) {
+                                 const AliasTable* aliases) {
     if (fault::should_fail(fault::Point::lora_load_oom)) {
         throw std::bad_alloc();
     }
     const std::filesystem::path resolved = resolve_adapter_path(file.path);
-    if (checkpoint::is_gguf_file(resolved)) {
-        return parse_gguf_file(file_idx, file, resolved, by_key, policy);
+    if (weights::checkpoint::is_gguf_file(resolved)) {
+        return parse_gguf_file(file_idx, file, resolved, by_key, aliases);
     }
-    return parse_safetensors_file(file_idx, file, resolved, by_key, policy);
+    return parse_safetensors_file(file_idx, file, resolved, by_key, aliases);
 }
 
 }  // namespace seppia::lora::detail
