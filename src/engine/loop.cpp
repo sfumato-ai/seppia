@@ -1740,6 +1740,15 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
                 split_to_save = aligned_split;
                 ++next_split_idx;
             }
+            // #653: the deepest explicit split is the prompt end. Without
+            // this classification it is saved unpinned and the next
+            // branch's end save evicts it, stranding warm returns.
+            if (split_to_save > 0 && next_split_idx >= active_req.req->checkpoint_split_count &&
+                active_req.req->max_new_tokens > 0 &&
+                split_to_save >= k_min_prompt_end_pin_tokens &&
+                split_to_save >= min_ckpt_tokens) {
+                split_is_prompt_end = true;
+            }
             break;
         }
         if (split_to_save == 0 && !active_req.req->prefill_notified &&

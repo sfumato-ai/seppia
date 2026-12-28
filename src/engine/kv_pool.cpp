@@ -1628,6 +1628,7 @@ KvCheckpointResult KvPool::attach_seal_checkpoint_locked(
     target.state = stage_only ? tier::BlockState::Staging : tier::BlockState::ResidentL1;
     target.epoch = ++page_epoch_;
     target.is_intermediate = is_intermediate;
+    target.is_prompt_end = pin_as_prompt_end && !is_intermediate;
     target.tenant_ns = slot.tenant_ns;
     target.last_used_tick = ++lru_clock_;
     target.owner_radix_node = sealed_node_id;
@@ -1707,13 +1708,27 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
                 .tokens = node_depth_tokens_locked(owner_id),
                 .is_intermediate = ckpt.is_intermediate,
                 .is_ancestor = is_strict_ancestor_node_locked(owner_id, target_id),
-                .is_slot_prompt_end = is_checkpoint_pinned_by_active_slot_locked(c),
+                .is_slot_prompt_end =
+                    ckpt.is_prompt_end || is_checkpoint_pinned_by_active_slot_locked(c),
             });
             candidate_nodes.push_back(owner_id);
         }
         mark_redundant_candidates(candidates, 4 * cfg_.page_tokens, [&](std::size_t i, std::size_t j) {
             return node_lca_depth_tokens_locked(candidate_nodes[i], candidate_nodes[j]);
         });
+        // #653: a save may only evict another branch's prompt end when it
+        // has an own-branch ancestor to retire first. Otherwise skip
+        // rather than evict another branch's sole restorable end and
+        // strand its warm returns at zero reuse.
+        {
+            bool has_ancestor = false;
+            bool all_prompt_ends = !candidates.empty();
+            for (const CheckpointVictimCandidate& c : candidates) {
+                has_ancestor = has_ancestor || c.is_ancestor;
+                all_prompt_ends = all_prompt_ends && c.is_slot_prompt_end;
+            }
+            if (!has_ancestor && all_prompt_ends) return {};
+        }
         const int32_t victim_ckpt =
             select_checkpoint_victim(candidates, static_cast<int32_t>(prefix_tokens.size()));
         if (victim_ckpt < 0) return {};
@@ -1749,6 +1764,7 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
     ckpt.owner_radix_node = target_id;
     ckpt.sealed_pages = static_cast<int32_t>(prefix_tokens.size()) / cfg_.page_tokens;
     ckpt.is_intermediate = is_intermediate;
+    ckpt.is_prompt_end = pin_as_prompt_end && !is_intermediate;
     ckpt.tokens.assign(prefix_tokens.begin(), prefix_tokens.end());
     const int32_t prefix_len = static_cast<int32_t>(prefix_tokens.size());
     for (const tier::ImageDigest& img : images) {

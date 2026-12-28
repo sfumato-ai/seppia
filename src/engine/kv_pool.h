@@ -301,6 +301,10 @@ class KvPool {
         int32_t owner_radix_node = k_invalid_node;
         int32_t sealed_pages = 0;
         bool is_intermediate = false;
+        // Durable prompt-end marker: unlike ActiveSlot::prompt_end_ckpt_slot
+        // this survives release_slot, so a branch's sole restorable end is
+        // protected from eviction by the next branch's saves.
+        bool is_prompt_end = false;
         std::vector<int32_t> tail_pages;
         std::vector<int32_t> tokens;
         std::vector<tier::ImageDigest> images;

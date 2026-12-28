@@ -1686,6 +1686,74 @@ void test_checkpointed_multiturn_cow_shrink_tier_and_12thread_tsan() {
     }
 }
 
+// Regression for #653 on the Wave-C3 pool: an explicit end split saved
+// without the prompt-end pin (what plan_prefill_split does for the
+// deepest explicit split) must not let the other branch's end evict it.
+// Two slots, A then B, then A again: both ends must survive.
+void test_653_explicit_end_unpinned_does_not_evict_other_branch_end() {
+    KvPoolConfig cfg{};
+    cfg.page_tokens = 16;
+    cfg.min_prefix_align_tokens = 16;
+    cfg.max_slots = 4;
+    cfg.reserved_max_pages = 1024;
+    cfg.mapped_pages = 1024;
+    cfg.checkpoint_slots = 3;
+    cfg.branch_mode = models::BranchMode::checkpointed;
+    cfg.kv_format = kv::Format::fp8;
+    KvPool pool(cfg);
+
+    const auto branch_a = make_tokens(2048, 100);
+    const auto branch_b = make_tokens(2048, 5000);
+    const auto branch_b_rung = std::span<const int32_t>(branch_b.data(), 1024);
+
+    auto save = [&](uint64_t req_id, std::span<const int32_t> tokens, bool intermediate,
+                    bool pin) {
+        const int32_t s = pool.admit_slot(req_id, {}, 128, 0);
+        SEPPIA_TEST_CHECK(s >= 0);
+        (void)pool.seal_pages(s, tokens);
+        const auto ck =
+            pool.attach_checkpoint(s, tokens, {}, intermediate, pin);
+        SEPPIA_TEST_CHECK(ck.checkpoint_slot >= 0);
+        pool.release_slot(s);
+        return ck.checkpoint_slot;
+    };
+
+    // A end (prompt end), B ladder rung, then B end: B's end save must
+    // retire B's own rung (its ancestor), never A's sole end.
+    const int32_t a1 = save(1, branch_a, false, true);
+    const int32_t b_rung = save(2, branch_b_rung, true, false);
+    const int32_t b1 = save(3, branch_b, false, true);
+    SEPPIA_TEST_CHECK(a1 >= 0 && b_rung >= 0 && b1 >= 0);
+    SEPPIA_TEST_EQ(pool.find_checkpoint_slot(branch_a, {}, 0), a1);
+    SEPPIA_TEST_EQ(pool.find_checkpoint_slot(branch_b, {}, 0), b1);
+    // Alternation: A's next end save is a dedup hit; B's end survives.
+    SEPPIA_TEST_EQ(save(4, branch_a, false, true), a1);
+    SEPPIA_TEST_EQ(pool.find_checkpoint_slot(branch_b, {}, 0), b1);
+    pool.verify_invariants();
+
+    // All slots holding prompt ends: a save with no own-branch ancestor
+    // is skipped, leaving every end intact.
+    KvPoolConfig cfg2 = cfg;
+    cfg2.checkpoint_slots = 2;
+    KvPool pool2(cfg2);
+    auto save2 = [&](uint64_t req_id, const std::vector<int32_t>& tokens, bool pin) {
+        const int32_t s = pool2.admit_slot(req_id, {}, 128, 0);
+        SEPPIA_TEST_CHECK(s >= 0);
+        (void)pool2.seal_pages(s, tokens);
+        const auto ck = pool2.attach_checkpoint(s, tokens, {}, false, pin);
+        pool2.release_slot(s);
+        return ck;
+    };
+    const auto ea = save2(1, branch_a, true);
+    const auto eb = save2(2, branch_b, true);
+    SEPPIA_TEST_CHECK(ea.checkpoint_slot >= 0 && eb.checkpoint_slot >= 0);
+    const auto third = make_tokens(2048, 9000);
+    SEPPIA_TEST_EQ(save2(3, third, true).checkpoint_slot, -1);
+    SEPPIA_TEST_EQ(pool2.find_checkpoint_slot(branch_a, {}, 0), ea.checkpoint_slot);
+    SEPPIA_TEST_EQ(pool2.find_checkpoint_slot(branch_b, {}, 0), eb.checkpoint_slot);
+    pool2.verify_invariants();
+}
+
 void test_issue647_alternating_ab_ckpt2_and_c3_state_invariants() {
     for (const kv::Format fmt : {kv::Format::fp8, kv::Format::seal4}) {
         KvPoolConfig cfg{};
@@ -1798,6 +1866,7 @@ int main() {
         test_tier_index_longest_prefix_isolation_and_tsan_hammer();
         test_checkpoint_lifecycle_all_kv_formats();
         test_checkpoint_ancestry_ladder_and_evict_queue_skip();
+        test_653_explicit_end_unpinned_does_not_evict_other_branch_end();
         test_wave_r2_tier_node_leak_bound_and_atomic_cow();
         test_admit_slot_rejects_stale_match_aba_and_allows_radix_split();
         test_take_freed_pages_tracks_release_trim_and_evict();
