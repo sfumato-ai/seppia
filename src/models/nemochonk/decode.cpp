@@ -1225,7 +1225,9 @@ void Model::run_latent_moe_exec(
         const kernels::PrefillMissStage* spill_stage_ptr = nullptr;
         if (use_spill_moe) {
             spill_top_idx = c.alloc<int32_t>(rows, mshape.top_k);
-            if (!c.is_measuring() && state_->active_spill_prefill != nullptr) {
+            if (c.is_measuring()) {
+                spill_stage_ptr = &spill_stage;
+            } else if (state_->active_spill_prefill != nullptr) {
                 spill_stage =
                     state_->active_spill_prefill->stage_layer(moe_w.spill_index, c.stream);
                 spill_stage_ptr = &spill_stage;
