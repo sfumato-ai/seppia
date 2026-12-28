@@ -409,12 +409,12 @@ void test_inkling2_lora_mappings() {
     SEPPIA_TEST_EQ(stack.stats.size(), std::size_t{1});
     SEPPIA_TEST_EQ(stack.stats[0].matched_adapters, std::size_t{7});
     SEPPIA_TEST_EQ(stack.stats[0].skipped_tensors, std::size_t{0});
-    SEPPIA_TEST_CHECK(lora::has_entries(stack, "layers.0.attn.wproj"));
-    SEPPIA_TEST_CHECK(lora::has_entries(stack, "layers.0.attn.wo"));
-    SEPPIA_TEST_CHECK(lora::has_entries(stack, "unembed"));
-    SEPPIA_TEST_CHECK(lora::has_entries(stack, "layers.0.mlp.experts.w1"));
-    SEPPIA_TEST_CHECK(lora::has_entries(stack, "layers.0.mlp.experts.w3"));
-    SEPPIA_TEST_CHECK(lora::has_entries(stack, "layers.0.mlp.experts.w2"));
+    SEPPIA_TEST_CHECK(lora::active_linear(stack, "layers.0.attn.wproj") != nullptr);
+    SEPPIA_TEST_CHECK(lora::active_linear(stack, "layers.0.attn.wo") != nullptr);
+    SEPPIA_TEST_CHECK(lora::active_linear(stack, "unembed") != nullptr);
+    SEPPIA_TEST_CHECK(lora::active_linear(stack, "layers.0.mlp.experts.w1") != nullptr);
+    SEPPIA_TEST_CHECK(lora::active_linear(stack, "layers.0.mlp.experts.w3") != nullptr);
+    SEPPIA_TEST_CHECK(lora::active_linear(stack, "layers.0.mlp.experts.w2") != nullptr);
 
     const std::size_t w1_bytes =
         lora::moe_factor_bytes(stack, "layers.0.mlp.experts.w1");

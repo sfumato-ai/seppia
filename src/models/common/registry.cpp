@@ -415,7 +415,7 @@ void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan,
     }
 }
 
-std::unique_ptr<Model> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan) {
+std::unique_ptr<Model> open_model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan) {
     const DetectedModel detected = detect_model(cfg.model_path);
     const Family* fam = find_family(detected.family);
     if (fam == nullptr || !fam->caps.has_runtime) {

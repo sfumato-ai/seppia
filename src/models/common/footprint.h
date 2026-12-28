@@ -372,7 +372,7 @@ struct DenseTensor {
     }
 
     bool adapted(std::string_view key) const {
-        return adapters && lora::has_entries(*adapters, key);
+        return adapters && lora::active_linear(*adapters, key) != nullptr;
     }
 
     const lora::Linear* folded_linear() const {
@@ -437,10 +437,10 @@ inline weights::DensePlanes stacked_layout(DenseTensor& tensor, const FootprintP
     const auto fmt = in.profile.precision.dense;
     if (tensor.role == DenseRole::head) {
         const auto head = in.weight_policy ? in.weight_policy->head : fmt;
-        return tensor.stacked(weights::resolve_head_format(head, in.facts),
+        return tensor.stacked(weights::pick_head_format(head, in.facts),
                               allow_tiles && tensor.src.storage == weights::Storage::q6_k);
     }
-    return tensor.stacked(weights::resolve_online_format(fmt, in.facts), allow_tiles);
+    return tensor.stacked(weights::pick_online_format(fmt, in.facts), allow_tiles);
 }
 
 template <class Eligible>
@@ -527,9 +527,9 @@ inline weights::DensePlanes folded_layout(DenseTensor& tensor, const lora::Linea
     const bool bf16 = tensor.role == DenseRole::embed || policy.is_bf16_projection(target.key) ||
                       target.key.ends_with(".block_inject_weight.weight");
     const auto fmt = bf16 ? F::bf16
-                   : head ? weights::resolve_head_format(in.weight_policy ? in.weight_policy->head
+                   : head ? weights::pick_head_format(in.weight_policy ? in.weight_policy->head
                                                                          : dense, in.facts)
-                          : weights::resolve_online_format(dense, in.facts);
+                          : weights::pick_online_format(dense, in.facts);
     const bool quantized = policy.retain_quantized_folds && !tensor.floating() &&
                            !bf16 && !(head && fmt == F::bf16);
     const bool repack = tensor.role == DenseRole::dense && !policy.is_excluded_fp8_repack(target.key) &&
@@ -604,7 +604,7 @@ inline std::optional<weights::DensePlanes> scaled_projection_layout(
         if (!w.rows) return weights::DensePlanes{};
     }
     const auto target = dense && !policy.is_bf16_projection(name)
-                            ? weights::resolve_online_format(in.profile.precision.dense, in.facts)
+                            ? weights::pick_online_format(in.profile.precision.dense, in.facts)
                             : F::bf16;
     const auto layout = weights::fp8_layout(source->format, target, w.rows, w.cols);
     w.format = layout.format;
@@ -638,7 +638,7 @@ inline weights::DensePlanes gguf_projection_layout(DenseTensor& tensor,
                     (!raw && (member.weight.rows % 16) != 0)) return std::nullopt;
                 sources[i] = {t, member.weight.rows};
             }
-            const auto layout = Projection::select(sources, tensor.weight.cols,
+            const auto layout = Projection::pick(sources, tensor.weight.cols,
                 {.allow_tiles = tiles, .repack_fp8 = repack, .allow_raw = raw});
             if (!layout) return std::nullopt;
             if (part != parts[0]) return weights::DensePlanes{};
@@ -653,7 +653,7 @@ inline weights::DensePlanes gguf_projection_layout(DenseTensor& tensor,
         return *gdn;
     }
     const Projection::Part single[] = {{&src, tensor.weight.rows}};
-    const auto layout = Projection::select(single, tensor.weight.cols,
+    const auto layout = Projection::pick(single, tensor.weight.cols,
         {.allow_tiles = tiles, .allow_fp8 = allow_fp8, .repack_fp8 = repack});
     return layout ? accept(*layout) : tensor.encoded(tiles);
 }

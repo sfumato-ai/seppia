@@ -419,28 +419,28 @@ mix_kernel(kernels::dense::Mix a, int hidden) {
         for (int c = tid; c < hidden; c += k_nt) {
             const float wv = a.write[row_off + c];
             if (a.visit.ablation_dir != nullptr) edit_dot += wv * a.visit.ablation_dir[c];
-            if (a.visit.ablation == edit::AblationKind::detected &&
+            if (a.visit.ablation == weights::edit::AblationKind::detected &&
                 a.visit.ablation_detector != nullptr) {
                 det_dot += wv * a.visit.ablation_detector[c];
             }
         }
         edit_dot = block_sum_256(edit_dot, sm);
-        if (a.visit.ablation == edit::AblationKind::detected) {
+        if (a.visit.ablation == weights::edit::AblationKind::detected) {
             det_dot = block_sum_256(det_dot, sm);
         }
     }
 
     float abl_scale = 0.0f;
     if (a.write != nullptr && a.visit.has_ablation()) {
-        if (a.visit.ablation == edit::AblationKind::plain) {
+        if (a.visit.ablation == weights::edit::AblationKind::plain) {
             abl_scale = edit_dot;
-        } else if (a.visit.ablation == edit::AblationKind::gated &&
+        } else if (a.visit.ablation == weights::edit::AblationKind::gated &&
                    a.visit.ablation_params != nullptr) {
             const float thr = a.visit.ablation_params[0];
             const float steep = a.visit.ablation_params[1];
             const float gate = 1.0f / (1.0f + expf(-steep * (edit_dot - thr)));
             abl_scale = edit_dot * gate;
-        } else if (a.visit.ablation == edit::AblationKind::detected &&
+        } else if (a.visit.ablation == weights::edit::AblationKind::detected &&
                    a.visit.ablation_params != nullptr) {
             const float thr = a.visit.ablation_params[0];
             const float steep = a.visit.ablation_params[1];

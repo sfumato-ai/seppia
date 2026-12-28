@@ -332,7 +332,7 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides,
     return p;
 }
 
-void compute_facts_flags(Facts& facts, const FactsFlagInput& in) noexcept {
+void fill_facts_flags(Facts& facts, const FactsFlagInput& in) noexcept {
     constexpr int k_min_cluster_size = 16;
     constexpr int k_graph_cond_min_cuda = 12080;
     facts.cc_major = in.cc_major;

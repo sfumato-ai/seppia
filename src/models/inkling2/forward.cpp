@@ -48,7 +48,7 @@ std::array<DensePart, 5> make_wproj_parts(const ArchParams& arch) noexcept {
 
 dense::Mix make_msg_mix(const ArchParams& arch, int rows, int l, int p, const ResidualBlocks& rb,
                         const BlockTables* bt, const float* part, const float* y2,
-                        const edit::Visit& prev_mlp_edit, const float* message_queries,
+                        const weights::edit::Visit& prev_mlp_edit, const float* message_queries,
                         float* msgs_buf, const float*& write) noexcept {
     const int i = l - arch.loop_start;
     const auto pm1 = static_cast<std::size_t>(p - 1);
@@ -293,7 +293,7 @@ const float* Model::decode_logits(int32_t token, int position) {
 void Model::decode_visit_attn(
     nn::Ctx& c, int v, int l, int p, int m, const Layer& layer, const ResidualBlocks& rb,
     const DecodeOut* out, const BlockTables* bt, const float* part, const float* y2, float* hid,
-    const float* base, const float* write, const edit::Visit& prev_mlp_edit, bool msgs,
+    const float* base, const float* write, const weights::edit::Visit& prev_mlp_edit, bool msgs,
     bool history, bool record_taps, int& tap, const int64_t* pos_dev, const uint64_t* tree_mask_dev,
     const int8_t* pos_delta_dev, const dense::WorkspaceBytes& dense_wb, float* msgs_buf,
     float* proj_out, float* y, const PagedSlotBind* paged_slot) {
@@ -823,7 +823,7 @@ void Model::decode_pass(nn::Ctx& c, int m, const DecodeOut* out, const BlockTabl
         const bool boundary = (l % blk == 0);
 
         auto [hid, base, write] = visit_inputs(arch_, rb, part.data, y2.data, v, l, p);
-        const edit::Visit prev_mlp_edit = prev_v >= 0 ? edit_.mlp_at(prev_v) : edit::Visit{};
+        const weights::edit::Visit prev_mlp_edit = prev_v >= 0 ? edit_.mlp_at(prev_v) : weights::edit::Visit{};
 
         auto msgs_buf = msgs ? c.alloc<float>(4 * m, h) : nn::Tensor<float>{};
         const int r_rows = arch_.proj_rows(layer.full);
@@ -1072,7 +1072,7 @@ void Model::emit_batch_multi(nn::Ctx& c, const BatchRequest& req, const model::S
         const bool msgs = layer.loop && p > 0;
         const bool boundary = (l % blk == 0);
         auto [hid, base, write] = visit_inputs(arch_, rb, part.data, y2.data, v, l, p);
-        const edit::Visit prev_mlp_edit = prev_v >= 0 ? edit_.mlp_at(prev_v) : edit::Visit{};
+        const weights::edit::Visit prev_mlp_edit = prev_v >= 0 ? edit_.mlp_at(prev_v) : weights::edit::Visit{};
         auto msgs_buf = msgs ? c.alloc<float>(4 * R, h) : nn::Tensor<float>{};
 
         {
@@ -1918,7 +1918,7 @@ bool Model::prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualBlocks& rb,
 void Model::prefill_visit_attn(
     nn::Ctx& c, int v, int l, int p, int t_len, int pos0, int kpos_rows, const Layer& layer,
     const ResidualBlocks& rb, const BlockTables* bt, const float* part, const float* y2, float* hid,
-    const float* base, const float* write, const edit::Visit& prev_mlp_edit, bool msgs,
+    const float* base, const float* write, const weights::edit::Visit& prev_mlp_edit, bool msgs,
     bool record_taps, int& tap, uint16_t* taps, float* msgs_buf, float* y,
     const nn::Workspace& blas_ws, const gpu::Paths& paths, const gpu::Paths& no_pdl_paths,
     const WideVerifyRuntime* wide, int slot_id, const int32_t* block_table) {
@@ -2539,7 +2539,7 @@ bool Model::run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int pos0,
         const bool boundary = (l % blk == 0);
 
         auto [hid, base, write] = visit_inputs(arch_, rb, part.data, y2.data, v, l, p);
-        const edit::Visit prev_mlp_edit = prev_v >= 0 ? edit_.mlp_at(prev_v) : edit::Visit{};
+        const weights::edit::Visit prev_mlp_edit = prev_v >= 0 ? edit_.mlp_at(prev_v) : weights::edit::Visit{};
         auto msgs_buf = msgs ? c.alloc<float>(4 * t_len, h) : nn::Tensor<float>{};
 
         prefill_visit_attn(c, v, l, p, t_len, pos0, kpos_rows, layer, rb, bt, part.data, y2.data,

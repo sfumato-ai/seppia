@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-namespace seppia::edit {
+namespace seppia::weights::edit {
 
 enum class Kind : uint8_t {
     none,
@@ -90,4 +90,4 @@ struct Plan {
     }
 };
 
-}
+}  // namespace seppia::weights::edit

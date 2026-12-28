@@ -258,7 +258,7 @@ void test_apply_edit_bf16() {
                                stream.get()));
     CUDA_CHECK(cudaMemcpyAsync(d_s.data(), h_steer.data(), d_s.bytes(), cudaMemcpyHostToDevice,
                                stream.get()));
-    edit::Visit v{};
+    weights::edit::Visit v{};
     v.steer_vec = static_cast<const float*>(d_s.data());
     v.steer_alpha = 2.0f;
     mg::kernels_mg::apply_edit_bf16(d_x.data(), k_rows, k_hidden, v, stream.get());
@@ -518,7 +518,7 @@ void test_mixed_modelopt_fp8_pb_wo_and_nvfp4() {
             probe_in.profile.precision.kv = kv::Format::bf16;
             probe_in.profile.prefill_chunk_tokens = 64;
             if (with_lora) {
-                probe_in.loras.emplace_back(lora_path, 1.0f);
+                probe_in.loras.push_back({lora_path, 1.0f});
             }
             const gpu::ModelFootprint fp = mg::family().probe_footprint(probe_in);
             const std::size_t probed_weights =
@@ -536,13 +536,13 @@ void test_mixed_modelopt_fp8_pb_wo_and_nvfp4() {
                 cfg.max_ctx_tokens = 256;
                 cfg.use_cuda_graphs = false;
                 if (with_lora) {
-                    cfg.loras.emplace_back(lora_path, 1.0f);
+                    cfg.loras.push_back({lora_path, 1.0f});
                 }
                 return cfg;
             };
 
-            auto rt_mixed_ptr = std::make_unique<mg::Model>(make_cfg(mixed_dir), edit::Plan{});
-            auto rt_ref_ptr = std::make_unique<mg::Model>(make_cfg(ref_dir), edit::Plan{});
+            auto rt_mixed_ptr = std::make_unique<mg::Model>(make_cfg(mixed_dir), weights::edit::Plan{});
+            auto rt_ref_ptr = std::make_unique<mg::Model>(make_cfg(ref_dir), weights::edit::Plan{});
             mg::Model& rt_mixed = *rt_mixed_ptr;
             mg::Model& rt_ref = *rt_ref_ptr;
 

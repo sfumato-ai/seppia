@@ -131,7 +131,7 @@ void test_registered_model_family_contracts() {
     SEPPIA_TEST_CHECK(checked_default_cfgs >= 5);
 
     {
-        edit::Plan empty_edit{};
+        weights::edit::Plan empty_edit{};
         SEPPIA_TEST_EQ(models::deepseek::validate_runtime_contract(kv::Format::fp8, empty_edit),
                        kv::Format::fp8);
         SEPPIA_TEST_EQ(models::deepseek::validate_runtime_contract(kv::Format::bf16, empty_edit),
@@ -142,8 +142,8 @@ void test_registered_model_family_contracts() {
         SEPPIA_TEST_THROWS(
             (void)models::deepseek::validate_runtime_contract(kv::Format::k8v4, empty_edit),
             std::invalid_argument);
-        edit::Plan ablate_edit{};
-        ablate_edit.kind = edit::Kind::ablation;
+        weights::edit::Plan ablate_edit{};
+        ablate_edit.kind = weights::edit::Kind::ablation;
         SEPPIA_TEST_THROWS(
             (void)models::deepseek::validate_runtime_contract(kv::Format::fp8, ablate_edit),
             std::invalid_argument);

@@ -705,8 +705,8 @@ bool test_exl3_drafter_none_prefill_and_hc_head_parity(const GpuContext& ctx, bo
         std::vector<int32_t> page_ids(static_cast<std::size_t>(pages));
         for (int p = 0; p < pages; ++p) page_ids[static_cast<std::size_t>(p)] = p;
 
-        q4::Model rt_none(make_cfg(), edit::Plan{});
-        q4::Model rt_taps(make_cfg(), edit::Plan{});
+        q4::Model rt_none(make_cfg(), weights::edit::Plan{});
+        q4::Model rt_taps(make_cfg(), weights::edit::Plan{});
         rt_none.init_batch_pool(pool);
         rt_taps.init_batch_pool(pool);
         TapControlDrafter tap_drafter;

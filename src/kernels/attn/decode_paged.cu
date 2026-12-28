@@ -1017,6 +1017,13 @@ decode_paged_seal_kernel(DecodePaged p, int cap_rows, uint32_t zero_opaque) {
     pdl_launch_dependents();
 }
 
+constexpr ModelConfig paged_kv_cfg() noexcept {
+    ModelConfig cfg{};
+    cfg.kv_heads = k_hkv;
+    cfg.head_dim = k_d;
+    return cfg;
+}
+
 }  // namespace
 
 void decode_paged_impl(const DecodePaged& args, const gpu::Facts&, const gpu::Paths&,
@@ -1031,14 +1038,15 @@ void decode_paged_impl(const DecodePaged& args, const gpu::Facts&, const gpu::Pa
                      args.conv_v_state_base && args.k_cache && args.v_cache && args.out,
                  "attn::decode_paged: null pointer");
     DecodePaged a = args;
+    constexpr ModelConfig k_kv_cfg = paged_kv_cfg();
     if (a.k_page_stride_bytes <= 0) {
-        a.k_page_stride_bytes = static_cast<int64_t>(kv::k_bytes(a.format, k_pg_page));
+        a.k_page_stride_bytes = static_cast<int64_t>(kv::k_bytes(a.format, k_pg_page, k_kv_cfg));
     }
     if (a.v_page_stride_bytes <= 0) {
-        a.v_page_stride_bytes = static_cast<int64_t>(kv::v_bytes(a.format, k_pg_page));
+        a.v_page_stride_bytes = static_cast<int64_t>(kv::v_bytes(a.format, k_pg_page, k_kv_cfg));
     }
     if (a.aux_page_stride_bytes <= 0) {
-        a.aux_page_stride_bytes = static_cast<int64_t>(kv::aux_bytes(a.format, k_pg_page));
+        a.aux_page_stride_bytes = static_cast<int64_t>(kv::aux_bytes(a.format, k_pg_page, k_kv_cfg));
     }
     if (a.ring_slot_stride_bytes <= 0) {
         a.ring_slot_stride_bytes = static_cast<int64_t>(k_window) * k_hkv * k_d * sizeof(uint16_t);

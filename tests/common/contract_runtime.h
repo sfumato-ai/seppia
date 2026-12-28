@@ -70,7 +70,7 @@ class ContractRuntime final : public models::Model {
     const gpu::Facts& facts() const noexcept override { return facts_; }
     const gpu::Paths& paths() const noexcept override { return paths_; }
     Stream stream() const noexcept override { return nullptr; }
-    const edit::Plan& edit_plan() const noexcept override { return edit_; }
+    const weights::edit::Plan& edit_plan() const noexcept override { return edit_; }
     const weights::Policy& resolved_policy() const noexcept override { return policy_; }
     uint64_t model_hash() const noexcept override { return 0xC0472AC7ULL; }
     std::string_view family_name() const noexcept override { return "contract"; }
@@ -129,7 +129,7 @@ class ContractRuntime final : public models::Model {
     void remove_cancel(uint64_t id) noexcept;
     models::SlotSampleResult make_sample(const models::SlotSampling& s);
     ContractConfig opt_; ModelConfig cfg_{}; gpu::Facts facts_{}; gpu::Paths paths_{};
-    edit::Plan edit_{}; weights::Policy policy_{}; models::BatchSpec spec_{};
+    weights::edit::Plan edit_{}; weights::Policy policy_{}; models::BatchSpec spec_{};
     std::array<int, 1> widths_{1}; float dummy_logit_ = 0.0f;
     std::vector<int32_t> batch_tokens_;
     std::vector<models::SlotError> batch_errors_;

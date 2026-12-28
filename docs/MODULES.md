@@ -65,17 +65,16 @@ seppia (single CLI binary: src/cli)
 | `include/seppia/types.h` | `seppia` | `Stream`, `Event`, `Bf16`, `F16`, `Float2`, `Activation` (`k_activation_count`), `BasicDeviceSpan<Ptr>`, `DeviceSpan`, `ConstDeviceSpan`, `lookup_name()`, `lookup_value()` |
 | `include/seppia/model_config.h` | `seppia` | `RopeKind`, trivially copyable `ModelConfig` (runtime geometry + `inkling2_mini()` preset) |
 | `include/seppia/kv.h` | `seppia::kv` | `Format`, `Spec`, `CacheView` (plain C arrays, 16B-aligned base pointers), `spec()`, `is_low_bit()`, `blocks()`, `k_bytes()`, `v_bytes()`, `aux_bytes()`, `visit_bytes()`, `total_bytes()`, `name_of()`, `parse()` |
-| `include/seppia/expert_types.h` | `seppia::kernels` | `MoeTileSpec`, `MoeShape`, `PrefillMissStage` (zero hardcoded family shapes; unified `seppia::Activation` & `weights::ActMode`) |
 | `include/seppia/weights.h` | `seppia::weights` | `Container`, `Storage`, unified 40-format `QuantFormat` (`fp8 = fp8_e4m3`), `Role`, `QuantCap`, `FormatSpec`, `format_spec()`, `ActMode`, `ActConfig`, `GateUpLayout`, `Dense` (`act`, `group_elems = 0`), `Expert` (`act`), `storage_bytes(type, row_elems, rows)`, `name_of()`, `parse_quant_format()`, `parse_dense()`, `parse_expert()` |
 | `include/seppia/gpu_facts.h` | `seppia::gpu` | `Facts` (`std::array<char, 128> name`, exact `cc == 120` `has_block_scaled_mma`, multi-CTA `has_clusters`, CUDA 12.8 `has_graph_conditionals`), `AttnPath`, `DenseM1Path`, `MoeDownPath`, `MoeMmaPath`, `PrefillGemmPath`, `SlidingPrefillPath`, `GatesRouterPath` (default `non_coop`), `Paths` (plain `bool l2_evict_first`, `bool l2_persist_state`, `bool pdl`, single `MoeDownPath moe_down`) |
-| `include/seppia/edit_visit.h` | `seppia::edit` | `AblationKind`, `Visit` (`<= 40 B`, `ablation_params` `[weight, offset, floor, detector_threshold]`) |
+| `include/seppia/edit_visit.h` | `seppia::weights::edit` | `AblationKind`, `Visit` (`<= 40 B`, `ablation_params` `[weight, offset, floor, detector_threshold]`) |
 
 ### Host-Only Seam Headers
 | File | Namespace | Key Types & Verbs |
 |---|---|---|
 | `include/seppia/weights_policy.h` | `seppia::weights` | `LayerOverrides` (`dense`, `wproj`, `wo`), `Policy` (`wproj[24]`, `wo[24]`, `w13_expert[24]`, `w2_expert[24]`), `parse_overrides()`, `resolve()`, `summarize()`, `hash()` |
 | `include/seppia/gpu.h` | `seppia::gpu` | `Support`, `Preset`, `CtxMode`, `CtxLimit`, `PathOverrides`, `Precision`, `Overrides`, `Profile`, `read()`, `is_supported()`, `pick()`, `describe()`, `fit_ctx()`, `name_of()`, `parse()` |
-| `include/seppia/edit.h` | `seppia::edit` | `Kind`, `name_of()`, `Settings`, move-clearing `Plan` (`hash`, `attn[48]`, `mlp[48]`), `load()` |
+| `include/seppia/edit.h` | `seppia::weights::edit` | `Kind`, `name_of()`, `Settings`, move-clearing `Plan` (`hash`, `attn[48]`, `mlp[48]`), `load()` |
 | `include/seppia/draft.h` | `seppia::draft` | `Kind`, `Mode`, `Settings`, `Proposal` (`max_tokens`, `host_count`, `logits_stride_elems` % 4 == 0, fixed-address lifetime), `SharedWeights`, `Drafter` (`proposal_buffers()`, `fingerprint_hash()`, `advance()`, `finish_round()`), `name_of()`, `parse()`, `make()` |
 | `include/seppia/tier.h` | `seppia::tier` | `Kind`, `Location`, `HostMode`, `Fingerprint` (serialized field-by-field), `Entry`, `Meta`, `PrefixMatch`, `Usage`, `Stats`, `Settings`, `Store` (D2H/H2D `cuda::Event` + `cudaStreamWaitEvent` + `restore_bytes` sync + full-entry strict-prefix), `make()` |
 | `include/seppia/engine.h` | `seppia` | `CancelToken`, `TokenConstraint`, `Sampling`, `PromptImage`, `Prompt`, `ReuseMode`, `FinishReason`, `TokenLogprob`, `WarmStats`, `GenerateStats`, `LiveStats`, `PleIoPreference`, `Options`, `Engine`, `open_engine()` |

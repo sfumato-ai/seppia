@@ -289,7 +289,7 @@ std::vector<lora::Linear> collect_dense_linears(const weights::checkpoint::Bundl
 }  // namespace
 
 lora::Stack open_adapters(const weights::checkpoint::Bundle& bundle, const ModelConfig& model,
-                          lora::AdapterFiles files, bool embed_host) {
+                          std::span<const lora::File> files, bool embed_host) {
     const bool gguf = bundle.container() == weights::Container::gguf;
     std::string prefix = gguf ? std::string{} : weights::probe_hf_prefix(bundle);
     if (!gguf && prefix.empty() && !has_hf_linear(bundle, "embed_tokens.weight") &&
@@ -323,7 +323,7 @@ lora::Stack open_adapters(const weights::checkpoint::Bundle& bundle, const Model
     }
     const auto linears =
         collect_dense_linears(bundle, gguf, prefix, embed, head, dims, model, embed_host);
-    return lora::open_folded(files, linears, &aliases);
+    return lora::open(files, linears, &aliases);
 }
 
 }  // namespace seppia::models::qwen4

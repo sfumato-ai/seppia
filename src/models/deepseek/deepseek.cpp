@@ -41,7 +41,7 @@
 namespace seppia::models::deepseek {
 namespace {
 
-std::unique_ptr<models::Model> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
+std::unique_ptr<models::Model> make_runtime(const RuntimeConfig& cfg, weights::edit::Plan edit_plan) {
     return std::make_unique<Model>(cfg, std::move(edit_plan));
 }
 
@@ -55,7 +55,7 @@ int max_page_id_in(std::span<const int32_t> page_ids) noexcept {
 
 }  // namespace
 
-Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
+Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
     : cfg_(cfg),
       edit_plan_(std::move(edit_plan)),
       kv_format_(validate_runtime_contract(cfg.profile.precision.kv, edit_plan_)),

@@ -136,7 +136,7 @@ void test_peft_safetensors_and_config() {
     const lora::Stack st = lora::open(files, linears, &aliases);
     SEPPIA_TEST_EQ(st.stats[0].matched_adapters, std::size_t{1});
     SEPPIA_TEST_EQ(st.stats[0].skipped_tensors, std::size_t{0});
-    SEPPIA_TEST_CHECK(lora::has_entries(st, "blk.0.attn_qkv.weight"));
+    SEPPIA_TEST_CHECK(lora::active_linear(st, "blk.0.attn_qkv.weight") != nullptr);
 
     const lora::HostFactors hf = lora::read_host(st, "blk.0.attn_qkv.weight");
     SEPPIA_TEST_EQ(hf.items.size(), std::size_t{1});
@@ -199,8 +199,8 @@ void test_kohya_kron_diff_and_bias() {
     };
     const lora::File files[] = {{p, 0.5f}};
     const lora::Stack st = lora::open(files, linears);
-    SEPPIA_TEST_CHECK(lora::has_entries(st, "blk.0.p0"));
-    SEPPIA_TEST_CHECK(lora::has_entries(st, "blk.0.p1"));
+    SEPPIA_TEST_CHECK(lora::active_linear(st, "blk.0.p0") != nullptr);
+    SEPPIA_TEST_CHECK(lora::active_linear(st, "blk.0.p1") != nullptr);
     SEPPIA_TEST_CHECK(lora::has_bias_entries(st, "blk.0.p0"));
 
     const lora::HostFactors h0 = lora::read_host(st, "blk.0.p0");
@@ -496,13 +496,13 @@ void test_zero_delta_lora_noop() {
     const lora::File files[] = {{p, 1.0f}};
     const lora::Stack st = lora::open(files, linears, &aliases);
 
-    SEPPIA_TEST_CHECK(!lora::has_entries(st, "layers.0.self_attn.q_proj.weight"));
-    SEPPIA_TEST_CHECK(!lora::has_entries(st, "layers.0.self_attn.k_proj.weight"));
-    SEPPIA_TEST_CHECK(!lora::has_entries(st, "layers.0.self_attn.v_proj.weight"));
+    SEPPIA_TEST_CHECK(lora::active_linear(st, "layers.0.self_attn.q_proj.weight") == nullptr);
+    SEPPIA_TEST_CHECK(lora::active_linear(st, "layers.0.self_attn.k_proj.weight") == nullptr);
+    SEPPIA_TEST_CHECK(lora::active_linear(st, "layers.0.self_attn.v_proj.weight") == nullptr);
     SEPPIA_TEST_EQ(lora::factor_bytes(st, "layers.0.self_attn.q_proj.weight"),
                    std::size_t{0});
-    SEPPIA_TEST_CHECK(lora::has_entries(st, "layers.0.self_attn.o_proj.weight"));
-    SEPPIA_TEST_CHECK(lora::has_entries(st, "layers.1.self_attn.qkv_proj.weight"));
+    SEPPIA_TEST_CHECK(lora::active_linear(st, "layers.0.self_attn.o_proj.weight") != nullptr);
+    SEPPIA_TEST_CHECK(lora::active_linear(st, "layers.1.self_attn.qkv_proj.weight") != nullptr);
 
     const lora::HostFactors qkv_hf =
         lora::read_host(st, "layers.1.self_attn.qkv_proj.weight");
@@ -526,8 +526,8 @@ void test_hash_files_includes_sibling_adapter_config() {
     const std::filesystem::path cfg_file = dir / "adapter_config.json";
     write_standalone_lora(st_file, {});
 
-    const std::array<std::pair<std::filesystem::path, float>, 1> dir_files = {{{dir, 1.0f}}};
-    const std::array<std::pair<std::filesystem::path, float>, 1> direct_files = {{{st_file, 1.0f}}};
+    const std::array<lora::File, 1> dir_files = {{{dir, 1.0f}}};
+    const std::array<lora::File, 1> direct_files = {{{st_file, 1.0f}}};
 
     const uint64_t h_no_cfg_dir = lora::hash_files(42u, dir_files);
     const uint64_t h_no_cfg_file = lora::hash_files(42u, direct_files);

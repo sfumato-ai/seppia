@@ -6,7 +6,7 @@
 #include "seppia/vram.h"
 #include "lora/lora.h"
 #include "weights/layout.h"
-#include "seppia/expert_types.h"
+#include "seppia/weights.h"
 #include "models/nemochonk/arch.h"
 #include "mem/layout.h"
 
@@ -21,7 +21,7 @@
 
 namespace seppia::models::nemochonk {
 
-lora::Stack open_adapters(const ArchConfig& arch, lora::AdapterFiles files);
+lora::Stack open_adapters(const ArchConfig& arch, std::span<const lora::File> files);
 
 inline constexpr std::array<float, 28> k_moe_miss_weights = {
     1.412f, 1.412f, 1.412f, 1.353f, 1.324f, 1.265f, 1.059f, 1.059f, 1.059f, 1.059f,
@@ -76,7 +76,7 @@ struct alignas(4096) RepackedMxfp4Header {
     uint32_t version = 2;
     uint32_t num_layers = 0;
     uint32_t experts = 0;
-    uint32_t w2_layout = static_cast<uint32_t>(kernels::ExpertLayout::mxfp4_col_g32);
+    uint32_t w2_layout = static_cast<uint32_t>(weights::ExpertLayout::mxfp4_col_g32);
     uint64_t fingerprint = 0;
     uint64_t blocks_hash = 0;
     uint64_t w1_stride_bytes = 0;
@@ -88,9 +88,9 @@ struct alignas(4096) RepackedMxfp4Header {
 };
 static_assert(sizeof(RepackedMxfp4Header) == 4096);
 
-kernels::ExpertLayout resolve_spilled_mxfp4_w2_layout(bool is_gguf, bool is_file_mmap,
-                                                      kernels::QuantFormat w13_format,
-                                                      kernels::QuantFormat w2_format, int hidden,
+weights::ExpertLayout resolve_spilled_mxfp4_w2_layout(bool is_gguf, bool is_file_mmap,
+                                                      weights::QuantFormat w13_format,
+                                                      weights::QuantFormat w2_format, int hidden,
                                                       int inter,
                                                       bool& noted_gguf_mmap_fallback) noexcept;
 

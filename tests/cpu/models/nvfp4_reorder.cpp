@@ -1,6 +1,6 @@
 #include "weights/io/safetensors.h"
 #include "gguf_writer.h"
-#include "kernels/common/iq_grids.h"
+#include "weights/iq_grids.h"
 #include "models/common/footprint.h"
 #include "weights/nvfp4_reorder.h"
 #include "weights/layout.h"
@@ -374,7 +374,7 @@ uint64_t fnv64_bytes(const void* data, std::size_t n) {
 }
 
 void test_iq_codebook_hashes() {
-    namespace iq = seppia::kernels::iq_tables;
+    namespace iq = seppia::weights::iq_tables;
     SEPPIA_TEST_EQ(fnv64_bytes(iq::k_kmask_iq2xs, sizeof(iq::k_kmask_iq2xs)),
                    uint64_t{0x0AF7003A53C25E16ULL});
     SEPPIA_TEST_EQ(fnv64_bytes(iq::k_ksigns_iq2xs, sizeof(iq::k_ksigns_iq2xs)),

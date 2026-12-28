@@ -73,7 +73,7 @@ struct LoadContext {
     }
 
     bool has_lora(std::string_view key) const noexcept {
-        return lora != nullptr && lora::has_entries(*lora, key);
+        return lora != nullptr && lora::active_linear(*lora, key) != nullptr;
     }
 
     void record_lora(std::string_view key, std::size_t bytes) {
@@ -1037,7 +1037,7 @@ Layer load_layer_impl(LoadContext& ctx, int l, const weights::Policy& policy) {
 
 std::unique_ptr<Weights> load_weights(
     const std::filesystem::path& model_path, const weights::Policy& policy, Stream stream,
-    std::span<const std::pair<std::filesystem::path, float>> loras,
+    std::span<const lora::File> loras,
     std::span<const std::filesystem::path> extra_weights, bool verify_pack,
     const ModelConfig& model_cfg) {
     const weights::checkpoint::Bundle bundle(model_path, extra_weights);

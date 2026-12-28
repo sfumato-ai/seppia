@@ -415,10 +415,16 @@ constexpr bool supports_exl3_v2_decode_shape(const Expert& expert, const MoeShap
     return shape.experts >= 1;
 }
 
+struct MoeSplitFillCaps {
+    bool fused_s8tc = false;
+    bool aux_ready = false;
+    bool pdl = false;
+};
+
 constexpr bool can_split_moe_fill(int rows, int live_slots, int experts, int plane_count,
-                                  bool fused_s8tc, bool aux_ready, bool pdl) noexcept {
+                                  MoeSplitFillCaps caps) noexcept {
     return rows > 1 && rows <= k_moe_max_decode_m && live_slots < experts && plane_count == 2 &&
-           fused_s8tc && aux_ready && !pdl;
+           caps.fused_s8tc && caps.aux_ready && !caps.pdl;
 }
 
 constexpr int clamp_decode_rows(int max_rows, int max_slots, int top_k) noexcept {
@@ -427,28 +433,33 @@ constexpr int clamp_decode_rows(int max_rows, int max_slots, int top_k) noexcept
     return lim > 1 ? lim : 1;
 }
 
+struct MoeDecodeCaps {
+    bool has_conv = false;
+    bool has_tree_mask = false;
+    bool has_lora_up = false;
+    bool has_lora_down = false;
+};
+
 constexpr int moe_decode_chunk_limit(const Expert& experts, const MoeShape& shape,
-                                     bool has_conv = false, bool has_tree_mask = false,
-                                     bool has_lora_up = false,
-                                     bool has_lora_down = false) noexcept {
-    if (has_conv || has_tree_mask || shape.hidden <= 0 || shape.inter <= 0 ||
+                                     MoeDecodeCaps caps = {}) noexcept {
+    if (caps.has_conv || caps.has_tree_mask || shape.hidden <= 0 || shape.inter <= 0 ||
         shape.experts <= 0 || shape.top_k <= 0) {
         return k_moe_max_decode_m;
     }
-    if (!has_lora_down && experts.w13_layout == ExpertLayout::s8tc_16x256 &&
+    if (!caps.has_lora_down && experts.w13_layout == ExpertLayout::s8tc_16x256 &&
         experts.w2_layout == ExpertLayout::s8tc_16x256 &&
         supports_s8tc_decode_shape(experts.w13_format, experts.w2_format, experts.gate_up, 2,
                                    shape.hidden, shape.inter, shape.experts, shape.top_k,
                                    shape.act == Activation::swiglu)) {
         return clamp_decode_rows(k_moe_s8tc_max_decode_m, k_moe_s8tc_max_slots, shape.top_k);
     }
-    if (!has_lora_down && supports_nvfp4_bf16tc_decode_shape(experts, shape)) {
+    if (!caps.has_lora_down && supports_nvfp4_bf16tc_decode_shape(experts, shape)) {
         return clamp_decode_rows(k_moe_nvfp4_max_decode_m, k_moe_nvfp4_max_slots, shape.top_k);
     }
-    if (!has_lora_up && !has_lora_down && supports_mxfp4_decode_shape(experts, shape)) {
+    if (!caps.has_lora_up && !caps.has_lora_down && supports_mxfp4_decode_shape(experts, shape)) {
         return clamp_decode_rows(k_moe_mxfp4_max_decode_m, k_moe_mxfp4_max_slots, shape.top_k);
     }
-    if (!has_lora_up && !has_lora_down && supports_exl3_v2_decode_shape(experts, shape)) {
+    if (!caps.has_lora_up && !caps.has_lora_down && supports_exl3_v2_decode_shape(experts, shape)) {
         return k_exl3_moe_max_m;
     }
     return k_moe_max_decode_m;

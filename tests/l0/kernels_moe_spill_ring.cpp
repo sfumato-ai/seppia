@@ -197,7 +197,7 @@ void test_cpu_vs_gpu_mxfp4_parity_and_100pct_miss(const GpuContext& ctx) {
 
     LockGen gen(0x55AA1234ULL);
     for (const ModeSpec& ms : modes) {
-        const int w13_r = kernels::w13_rows(ms.layout, inter);
+        const int w13_r = weights::w13_rows(ms.layout, inter);
         const std::size_t w13_stride =
             static_cast<std::size_t>(w13_r) * (hidden / 32) * sizeof(kernels::BlockMXFP4);
         const std::size_t w2_stride =

@@ -9,7 +9,7 @@
 namespace seppia::models::detail::quant {
 namespace {
 
-using namespace seppia::kernels::iq_tables;
+using namespace seppia::weights::iq_tables;
 
 inline void fwht128_inplace(float* v) noexcept {
     for (int len = 1; len < 128; len <<= 1) {

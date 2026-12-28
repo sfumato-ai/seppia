@@ -420,26 +420,26 @@ void test_spilled_moe_split_fill_eligibility() {
     SEPPIA_TEST_CHECK(
         q35::use_prefill_moe_path(true, 64, 32, false, 256, 0, cfg.experts, cfg.top_k, true));
 
-    SEPPIA_TEST_CHECK(
-        kernels::moe::can_split_moe_fill(2, 64, cfg.experts, 2, s8tc_m2, true, false));
-    SEPPIA_TEST_CHECK(
-        kernels::moe::can_split_moe_fill(8, 64, cfg.experts, 2, s8tc_m8, true, false));
-    SEPPIA_TEST_CHECK(
-        kernels::moe::can_split_moe_fill(4, 0, cfg.experts, 2, s8tc_m2, true, false));
-    SEPPIA_TEST_CHECK(
-        !kernels::moe::can_split_moe_fill(1, 64, cfg.experts, 2, s8tc_m2, true, false));
-    SEPPIA_TEST_CHECK(
-        !kernels::moe::can_split_moe_fill(9, 64, cfg.experts, 2, s8tc_m8, true, false));
-    SEPPIA_TEST_CHECK(
-        !kernels::moe::can_split_moe_fill(8, cfg.experts, cfg.experts, 2, s8tc_m8, true, false));
-    SEPPIA_TEST_CHECK(
-        !kernels::moe::can_split_moe_fill(8, 64, cfg.experts, 4, s8tc_m8, true, false));
-    SEPPIA_TEST_CHECK(
-        !kernels::moe::can_split_moe_fill(8, 64, cfg.experts, 2, s8tc_q6k, true, false));
-    SEPPIA_TEST_CHECK(
-        !kernels::moe::can_split_moe_fill(8, 64, cfg.experts, 2, s8tc_m8, false, false));
-    SEPPIA_TEST_CHECK(
-        !kernels::moe::can_split_moe_fill(8, 64, cfg.experts, 2, s8tc_m8, true, true));
+    SEPPIA_TEST_CHECK(kernels::moe::can_split_moe_fill(
+        2, 64, cfg.experts, 2, {.fused_s8tc = s8tc_m2, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(kernels::moe::can_split_moe_fill(
+        8, 64, cfg.experts, 2, {.fused_s8tc = s8tc_m8, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(kernels::moe::can_split_moe_fill(
+        4, 0, cfg.experts, 2, {.fused_s8tc = s8tc_m2, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        1, 64, cfg.experts, 2, {.fused_s8tc = s8tc_m2, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        9, 64, cfg.experts, 2, {.fused_s8tc = s8tc_m8, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        8, cfg.experts, cfg.experts, 2, {.fused_s8tc = s8tc_m8, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        8, 64, cfg.experts, 4, {.fused_s8tc = s8tc_m8, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        8, 64, cfg.experts, 2, {.fused_s8tc = s8tc_q6k, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        8, 64, cfg.experts, 2, {.fused_s8tc = s8tc_m8, .aux_ready = false, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        8, 64, cfg.experts, 2, {.fused_s8tc = s8tc_m8, .aux_ready = true, .pdl = true}));
 }
 
 }  // namespace

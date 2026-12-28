@@ -1,6 +1,6 @@
 #pragma once
 
-#include "kernels/common/iq_grids.h"
+#include "weights/iq_grids.h"
 #include "seppia/weights.h"
 
 #include <cstdint>

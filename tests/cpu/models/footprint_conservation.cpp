@@ -1483,7 +1483,7 @@ void test_qwen_gguf_grouping() {
                                 const auto r = static_cast<std::size_t>(rows);
                                 return {r * cols, r * 4};
                             };
-                            const auto layout = Projection::select(parts, cols,
+                            const auto layout = Projection::pick(parts, cols,
                                 {.allow_tiles = tiles, .repack_fp8 = fp8});
                             SEPPIA_TEST_CHECK(layout.has_value());
                             const auto joined = planes(q + 16);
@@ -1512,11 +1512,11 @@ void test_qwen_gguf_grouping() {
     SEPPIA_TEST_CHECK(larger > 0 && smaller > 0);
     weights::checkpoint::TensorInfo ti{.storage = Storage::q8_0, .bytes = 33};
     const Projection::Part malformed[] = {{&ti, 1}};
-    SEPPIA_TEST_THROWS(Projection::select(malformed, 32, {}), std::runtime_error);
+    SEPPIA_TEST_THROWS(Projection::pick(malformed, 32, {}), std::runtime_error);
     ti.storage = Storage::q4_0;
     ti.bytes = SIZE_MAX;
     const Projection::Part doubled[] = {{&ti, 1}, {&ti, 1}};
-    SEPPIA_TEST_THROWS(Projection::select(doubled, 32, {}), std::runtime_error);
+    SEPPIA_TEST_THROWS(Projection::pick(doubled, 32, {}), std::runtime_error);
 }
 
 void test_dense_boundaries() {

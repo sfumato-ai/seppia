@@ -1221,8 +1221,8 @@ void Model::run_latent_moe_exec(
         const kernels::moe::cache::Table* cache_ptr =
             (!use_spill_moe && moe_w.cache.active()) ? &moe_w.cache : nullptr;
         nn::Tensor<int32_t> spill_top_idx{};
-        kernels::PrefillMissStage spill_stage{};
-        const kernels::PrefillMissStage* spill_stage_ptr = nullptr;
+        weights::PrefillMissStage spill_stage{};
+        const weights::PrefillMissStage* spill_stage_ptr = nullptr;
         if (use_spill_moe) {
             spill_top_idx = c.alloc<int32_t>(rows, mshape.top_k);
             if (!c.is_measuring() && state_->active_spill_prefill != nullptr) {
@@ -1412,7 +1412,7 @@ void Model::emit_transformer_block(
     if (lw.ffn == FfnKind::dense) {
         run_sqrelu_mlp(c, lw.dense_ffn.w1, lw.dense_ffn.w2, arch.act_clamp, x_ffn, ffn_q8, ffn_out,
                        facts(), paths());
-        const edit::Visit mlp_edit = edit_plan_.mlp_at(block_idx);
+        const weights::edit::Visit mlp_edit = edit_plan_.mlp_at(block_idx);
         const float* steer_f32 = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
         if (!c.is_measuring()) {
             maybe_dump(block_idx, "ffn_out", ffn_out.data, ffn_out.numel() * sizeof(uint16_t),
@@ -1425,7 +1425,7 @@ void Model::emit_transformer_block(
         const void* l2_warm_ptr = (l2_warm_b > 0) ? lw.moe.latent_up.data : nullptr;
         run_latent_moe_exec(c, lw.moe, x_ffn, x_routed, ffn_out, moe_routed_out, rows, is_prefill,
                             &moe_fork, ffn_q8, l2_warm_ptr, l2_warm_b);
-        const edit::Visit mlp_edit = edit_plan_.mlp_at(block_idx);
+        const weights::edit::Visit mlp_edit = edit_plan_.mlp_at(block_idx);
         const float* steer_f32 = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
         if (!c.is_measuring()) {
             maybe_dump(block_idx, "moe_shared_out", ffn_out.data,

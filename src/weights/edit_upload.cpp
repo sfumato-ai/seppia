@@ -9,11 +9,11 @@
 #include <span>
 #include <utility>
 
-namespace seppia::weights {
+namespace seppia::weights::edit {
 namespace {
 
 const float* resolve_ptr(const std::byte* base, std::size_t offset) noexcept {
-    if (offset == k_no_edit_offset) return nullptr;
+    if (offset == k_no_offset) return nullptr;
     return reinterpret_cast<const float*>(base + offset);
 }
 
@@ -21,15 +21,15 @@ void delete_device_buffer(void* p) { delete static_cast<cuda::DeviceBuffer*>(p);
 
 }  // namespace
 
-edit::Plan upload_edit(const ParsedEditPlan& parsed, Stream stream, const ModelConfig& config) {
-    edit::Plan plan{};
-    if (parsed.kind == edit::Kind::none || parsed.blob.empty()) return plan;
+Plan upload(const ParsedPlan& parsed, Stream stream, const ModelConfig& config) {
+    Plan plan{};
+    if (parsed.kind == Kind::none || parsed.blob.empty()) return plan;
 
     const int visits = config.effective_visits();
     SEPPIA_CHECK(visits > 0 && parsed.hidden == config.hidden &&
                      static_cast<std::size_t>(visits) == parsed.attn.size() &&
                      static_cast<std::size_t>(visits) == parsed.mlp.size(),
-                 "weights::upload_edit: ModelConfig effective_visits mismatch with edit plan");
+                 "weights::edit::upload: ModelConfig effective_visits mismatch with edit plan");
     const std::size_t n_visits = static_cast<std::size_t>(visits);
 
     std::unique_ptr<void, void (*)(void*)> owner(new cuda::DeviceBuffer(parsed.blob.size()),
@@ -41,7 +41,7 @@ edit::Plan upload_edit(const ParsedEditPlan& parsed, Stream stream, const ModelC
     const auto* base = static_cast<const std::byte*>(buf->data());
     plan.attn.resize(n_visits);
     plan.mlp.resize(n_visits);
-    auto populate = [&](std::span<const EditVisitOffsets> src, std::vector<edit::Visit>& dst) {
+    auto populate = [&](std::span<const VisitOffsets> src, std::vector<Visit>& dst) {
         for (std::size_t v = 0; v < n_visits; ++v) {
             dst[v].ablation_dir = resolve_ptr(base, src[v].ablation_dir_off);
             dst[v].ablation_detector = resolve_ptr(base, src[v].ablation_detector_off);
@@ -60,4 +60,4 @@ edit::Plan upload_edit(const ParsedEditPlan& parsed, Stream stream, const ModelC
     return plan;
 }
 
-}  // namespace seppia::weights
+}  // namespace seppia::weights::edit

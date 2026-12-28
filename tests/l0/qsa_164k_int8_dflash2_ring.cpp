@@ -1461,7 +1461,7 @@ void test_qwen4_164k_int8_runtime_scratch_and_step(const GpuContext& gpu) {
     cfg.use_pruned_unembed = false;
     cfg.enable_spec = true;
 
-    q4::Model rt(cfg, edit::Plan{});
+    q4::Model rt(cfg, weights::edit::Plan{});
     rt.init_batch_pool(models::PoolConfig{
         .max_slots = 2,
         .reserved_kv_pages = k_pages_164k,

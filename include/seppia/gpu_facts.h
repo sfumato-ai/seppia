@@ -59,10 +59,10 @@ struct FactsFlagInput {
 
 static_assert(std::is_trivially_copyable_v<FactsFlagInput>);
 
-void compute_facts_flags(Facts& facts, const FactsFlagInput& in) noexcept;
+void fill_facts_flags(Facts& facts, const FactsFlagInput& in) noexcept;
 
-constexpr bool resolve_is_wddm(bool is_windows, bool is_wsl, bool is_integrated,
-                               int tcc_driver) noexcept {
+constexpr bool is_wddm_driver(bool is_windows, bool is_wsl, bool is_integrated,
+                              int tcc_driver) noexcept {
     if (is_integrated) return false;
     return is_wsl || (is_windows && tcc_driver == 0);
 }

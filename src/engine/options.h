@@ -56,10 +56,10 @@ void parse_vision_spec(std::string_view key, std::string_view spec,
                        std::optional<std::filesystem::path>& path_out);
 PleIoPreference parse_ple_io(std::string_view key, std::string_view spec);
 std::optional<std::size_t> parse_ple_cache(std::string_view key, std::string_view spec);
-edit::ControlVector parse_control_vector_item(std::string_view key, std::string_view raw,
+weights::edit::ControlVector parse_control_vector_item(std::string_view key, std::string_view raw,
                                               bool require_scale = false);
 void append_control_vectors(std::string_view key, std::string_view spec,
-                            std::vector<edit::ControlVector>& out, bool require_scale = false);
+                            std::vector<weights::edit::ControlVector>& out, bool require_scale = false);
 std::pair<int, int> parse_control_layer_range(std::string_view key, std::string_view spec);
 
 Options options_from_env(Options base = {});
@@ -108,7 +108,7 @@ struct MemoryPlanResult {
     Sources sources{};
     gpu::MemoryPlan plan{};
     gpu::ModelFootprint footprint{};
-    weights::ParsedEditPlan edit{};
+    weights::edit::ParsedPlan edit{};
     ResolvedOptions resolved{};
     models::DetectedModel detected{};
     gpu::Facts facts{};

@@ -679,7 +679,7 @@
     0x20222020u, 0x20222022u, 0x20222220u, 0x20222222u, 0x21212021u, 0x21212120u, 0x21212122u, 0x22202020u, \
     0x22202022u, 0x22202220u, 0x22202222u, 0x22212121u, 0x22222020u, 0x22222022u, 0x22222220u, 0x22222222u
 
-namespace seppia::kernels::iq_tables {
+namespace seppia::weights::iq_tables {
 
 inline constexpr uint8_t k_kmask_iq2xs[8] = {SEPPIA_IQ_KMASK_IQ2XS_INIT};
 inline constexpr uint8_t k_ksigns_iq2xs[128] = {SEPPIA_IQ_KSIGNS_IQ2XS_INIT};
@@ -693,4 +693,4 @@ alignas(16) inline constexpr int8_t k_iq4nl_values[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 };
 
-}  // namespace seppia::kernels::iq_tables
+}  // namespace seppia::weights::iq_tables

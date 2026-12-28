@@ -84,7 +84,7 @@ GgufTensorSpec make_bf16_tensor(std::string name, const std::vector<float>& vals
 
 void test_gguf_control_vectors(const seppia::test::TempDir& tmp) {
     using namespace seppia;
-    using namespace seppia::edit;
+    using namespace seppia::weights::edit;
 
     ModelConfig cfg{};
     cfg.hidden = 16;
@@ -130,7 +130,7 @@ void test_gguf_control_vectors(const seppia::test::TempDir& tmp) {
     {
         Settings s{};
         s.control_vectors = {{cvec_a, 2.0f}};
-        const weights::ParsedEditPlan p = weights::parse_edit(s, cfg);
+        const weights::edit::ParsedPlan p = weights::edit::parse(s, cfg);
         SEPPIA_TEST_CHECK(p.kind == Kind::steer);
         SEPPIA_TEST_CHECK(p.hash != 0);
         SEPPIA_TEST_EQ(p.mlp.size(), std::size_t{6});
@@ -140,7 +140,7 @@ void test_gguf_control_vectors(const seppia::test::TempDir& tmp) {
         SEPPIA_TEST_CHECK(p.mlp[3].has_steer());
         SEPPIA_TEST_CHECK(!p.mlp[4].has_steer());
         SEPPIA_TEST_CHECK(p.mlp[5].has_steer());
-        for (const weights::EditVisitOffsets& vo : p.attn) SEPPIA_TEST_CHECK(!vo.is_active());
+        for (const weights::edit::VisitOffsets& vo : p.attn) SEPPIA_TEST_CHECK(!vo.is_active());
 
         SEPPIA_TEST_NEAR(p.mlp[1].steer_alpha, 1.0f, 1e-6f);
         SEPPIA_TEST_CHECK(p.mlp[1].steer_vec_off % 16 == 0);
@@ -156,13 +156,13 @@ void test_gguf_control_vectors(const seppia::test::TempDir& tmp) {
 
         Settings s_neg{};
         s_neg.control_vectors = {{cvec_a, -2.0f}};
-        const weights::ParsedEditPlan p_neg = weights::parse_edit(s_neg, cfg);
+        const weights::edit::ParsedPlan p_neg = weights::edit::parse(s_neg, cfg);
         SEPPIA_TEST_CHECK(p_neg.hash != 0 && p_neg.hash != p.hash);
 
         Settings s_steer_gguf{};
         s_steer_gguf.steer_path = cvec_a;
         s_steer_gguf.steer_scale = 2.0f;
-        const weights::ParsedEditPlan p_sg = weights::parse_edit(s_steer_gguf, cfg);
+        const weights::edit::ParsedPlan p_sg = weights::edit::parse(s_steer_gguf, cfg);
         SEPPIA_TEST_CHECK(p_sg.kind == Kind::steer);
         SEPPIA_TEST_EQ(p_sg.hash, p.hash);
     }
@@ -170,7 +170,7 @@ void test_gguf_control_vectors(const seppia::test::TempDir& tmp) {
     {
         Settings s{};
         s.control_vectors = {{cvec_a, 0.5f}, {cvec_b, -2.0f}};
-        const weights::ParsedEditPlan p = weights::parse_edit(s, cfg);
+        const weights::edit::ParsedPlan p = weights::edit::parse(s, cfg);
         SEPPIA_TEST_CHECK(p.kind == Kind::steer);
         SEPPIA_TEST_CHECK(p.mlp[1].has_steer());
         SEPPIA_TEST_CHECK(p.mlp[3].has_steer());
@@ -185,14 +185,14 @@ void test_gguf_control_vectors(const seppia::test::TempDir& tmp) {
 
         Settings s_rev{};
         s_rev.control_vectors = {{cvec_b, -2.0f}, {cvec_a, 0.5f}};
-        const weights::ParsedEditPlan p_rev = weights::parse_edit(s_rev, cfg);
+        const weights::edit::ParsedPlan p_rev = weights::edit::parse(s_rev, cfg);
         SEPPIA_TEST_EQ(p_rev.hash, p.hash);
     }
 
     {
         Settings s_cancel{};
         s_cancel.control_vectors = {{cvec_a, 1.25f}, {cvec_a, -1.25f}};
-        const weights::ParsedEditPlan p_cancel = weights::parse_edit(s_cancel, cfg);
+        const weights::edit::ParsedPlan p_cancel = weights::edit::parse(s_cancel, cfg);
         SEPPIA_TEST_CHECK(p_cancel.kind == Kind::none);
         SEPPIA_TEST_EQ(p_cancel.hash, uint64_t{0});
         SEPPIA_TEST_CHECK(p_cancel.blob.empty());
@@ -203,7 +203,7 @@ void test_gguf_control_vectors(const seppia::test::TempDir& tmp) {
         s_rng.control_vectors = {{cvec_a, 1.0f}};
         s_rng.control_layer_start = 2;
         s_rng.control_layer_end = 4;
-        const weights::ParsedEditPlan p_rng = weights::parse_edit(s_rng, cfg);
+        const weights::edit::ParsedPlan p_rng = weights::edit::parse(s_rng, cfg);
         SEPPIA_TEST_CHECK(p_rng.kind == Kind::steer);
         SEPPIA_TEST_CHECK(!p_rng.mlp[1].has_steer());
         SEPPIA_TEST_CHECK(p_rng.mlp[3].has_steer());
@@ -211,21 +211,21 @@ void test_gguf_control_vectors(const seppia::test::TempDir& tmp) {
 
         Settings s_full{};
         s_full.control_vectors = {{cvec_a, 1.0f}};
-        const weights::ParsedEditPlan p_full = weights::parse_edit(s_full, cfg);
+        const weights::edit::ParsedPlan p_full = weights::edit::parse(s_full, cfg);
         SEPPIA_TEST_CHECK(p_rng.hash != p_full.hash);
 
         Settings s_clamp{};
         s_clamp.control_vectors = {{cvec_a, 1.0f}};
         s_clamp.control_layer_start = 0;
         s_clamp.control_layer_end = 999;
-        const weights::ParsedEditPlan p_clamp = weights::parse_edit(s_clamp, cfg);
+        const weights::edit::ParsedPlan p_clamp = weights::edit::parse(s_clamp, cfg);
         SEPPIA_TEST_EQ(p_clamp.hash, p_full.hash);
 
         Settings s_above{};
         s_above.control_vectors = {{cvec_a, 1.0f}};
         s_above.control_layer_start = 10;
         s_above.control_layer_end = 20;
-        const weights::ParsedEditPlan p_above = weights::parse_edit(s_above, cfg);
+        const weights::edit::ParsedPlan p_above = weights::edit::parse(s_above, cfg);
         SEPPIA_TEST_CHECK(p_above.kind == Kind::none);
         SEPPIA_TEST_EQ(p_above.hash, uint64_t{0});
 
@@ -233,7 +233,7 @@ void test_gguf_control_vectors(const seppia::test::TempDir& tmp) {
         s_inv.control_vectors = {{cvec_a, 1.0f}};
         s_inv.control_layer_start = 4;
         s_inv.control_layer_end = 2;
-        SEPPIA_TEST_THROWS(weights::parse_edit(s_inv, cfg), std::invalid_argument);
+        SEPPIA_TEST_THROWS(weights::edit::parse(s_inv, cfg), std::invalid_argument);
     }
 
     {
@@ -241,28 +241,28 @@ void test_gguf_control_vectors(const seppia::test::TempDir& tmp) {
         write_cvec_gguf(bad_dim, {make_f32_tensor("direction.1", std::vector<float>(8, 1.0f))});
         Settings s{};
         s.control_vectors = {{bad_dim, 1.0f}};
-        SEPPIA_TEST_THROWS(weights::parse_edit(s, cfg), std::runtime_error);
+        SEPPIA_TEST_THROWS(weights::edit::parse(s, cfg), std::runtime_error);
     }
     {
         const auto bad_2d = tmp.child("bad_2d.gguf");
         write_cvec_gguf(bad_2d, {make_f32_tensor("direction.1", std::vector<float>(16, 1.0f), {4, 4})});
         Settings s{};
         s.control_vectors = {{bad_2d, 1.0f}};
-        SEPPIA_TEST_THROWS(weights::parse_edit(s, cfg), std::runtime_error);
+        SEPPIA_TEST_THROWS(weights::edit::parse(s, cfg), std::runtime_error);
     }
     {
         const auto bad_empty = tmp.child("no_dirs.gguf");
         write_cvec_gguf(bad_empty, {make_f32_tensor("other.tensor", std::vector<float>(16, 1.0f))});
         Settings s{};
         s.control_vectors = {{bad_empty, 1.0f}};
-        SEPPIA_TEST_THROWS(weights::parse_edit(s, cfg), std::runtime_error);
+        SEPPIA_TEST_THROWS(weights::edit::parse(s, cfg), std::runtime_error);
     }
     {
         const auto bad_name = tmp.child("bad_name.gguf");
         write_cvec_gguf(bad_name, {make_f32_tensor("direction.foo", std::vector<float>(16, 1.0f))});
         Settings s{};
         s.control_vectors = {{bad_name, 1.0f}};
-        SEPPIA_TEST_THROWS(weights::parse_edit(s, cfg), std::runtime_error);
+        SEPPIA_TEST_THROWS(weights::edit::parse(s, cfg), std::runtime_error);
     }
     {
         const auto bad_nan = tmp.child("bad_nan.gguf");
@@ -271,7 +271,7 @@ void test_gguf_control_vectors(const seppia::test::TempDir& tmp) {
         write_cvec_gguf(bad_nan, {make_f32_tensor("direction.1", vals)});
         Settings s{};
         s.control_vectors = {{bad_nan, 1.0f}};
-        SEPPIA_TEST_THROWS(weights::parse_edit(s, cfg), std::runtime_error);
+        SEPPIA_TEST_THROWS(weights::edit::parse(s, cfg), std::runtime_error);
     }
 }
 
@@ -280,7 +280,7 @@ void test_gguf_control_vectors(const seppia::test::TempDir& tmp) {
 int main() {
     return seppia::test::run("edit_parser", [] {
     using namespace seppia;
-    using namespace seppia::edit;
+    using namespace seppia::weights::edit;
 
     test::TempDir tmp("seppia_edit_parser_test");
     constexpr ModelConfig k_ink = ModelConfig::inkling2_mini();
@@ -288,7 +288,7 @@ int main() {
     constexpr std::size_t k_h = static_cast<std::size_t>(k_ink.hidden);
 
     {
-        const weights::ParsedEditPlan p = weights::parse_edit(Settings{}, ModelConfig::inkling2_mini());
+        const weights::edit::ParsedPlan p = weights::edit::parse(Settings{}, ModelConfig::inkling2_mini());
         SEPPIA_TEST_CHECK(p.kind == Kind::none);
         SEPPIA_TEST_CHECK(p.hash == 0);
         SEPPIA_TEST_CHECK(p.blob.empty());
@@ -322,14 +322,14 @@ int main() {
 
         Settings s{};
         s.ablation_path = plain_path;
-        const weights::ParsedEditPlan p = weights::parse_edit(s, ModelConfig::inkling2_mini());
+        const weights::edit::ParsedPlan p = weights::edit::parse(s, ModelConfig::inkling2_mini());
         SEPPIA_TEST_CHECK(p.kind == Kind::ablation);
         SEPPIA_TEST_CHECK(p.hash != 0);
         SEPPIA_TEST_CHECK(p.attn[0].ablation == AblationKind::plain);
         SEPPIA_TEST_CHECK(!p.attn[1].is_active());
         SEPPIA_TEST_CHECK(p.attn[0].ablation_params_off % 16 == 0);
         SEPPIA_TEST_CHECK(p.attn[0].ablation_dir_off % 16 == 0);
-        SEPPIA_TEST_CHECK(p.attn[0].ablation_detector_off == weights::k_no_edit_offset);
+        SEPPIA_TEST_CHECK(p.attn[0].ablation_detector_off == weights::edit::k_no_offset);
 
         const auto* params =
             reinterpret_cast<const float*>(p.blob.data() + p.attn[0].ablation_params_off);
@@ -375,10 +375,10 @@ int main() {
 
         Settings s{};
         s.ablation_path = det_path;
-        const weights::ParsedEditPlan p = weights::parse_edit(s, ModelConfig::inkling2_mini());
+        const weights::edit::ParsedPlan p = weights::edit::parse(s, ModelConfig::inkling2_mini());
         SEPPIA_TEST_CHECK(p.kind == Kind::ablation);
         SEPPIA_TEST_CHECK(p.attn[2].ablation == AblationKind::detected);
-        SEPPIA_TEST_CHECK(p.attn[2].ablation_detector_off != weights::k_no_edit_offset);
+        SEPPIA_TEST_CHECK(p.attn[2].ablation_detector_off != weights::edit::k_no_offset);
         SEPPIA_TEST_CHECK(p.attn[2].ablation_detector_off % 16 == 0);
 
         const auto* params =
@@ -409,16 +409,16 @@ int main() {
         Settings s_zero{};
         s_zero.steer_path = steer_path;
         s_zero.steer_scale = 0.0f;
-        const weights::ParsedEditPlan p_zero = weights::parse_edit(s_zero, ModelConfig::inkling2_mini());
+        const weights::edit::ParsedPlan p_zero = weights::edit::parse(s_zero, ModelConfig::inkling2_mini());
         SEPPIA_TEST_CHECK(p_zero.kind == Kind::none);
         SEPPIA_TEST_CHECK(p_zero.hash == 0);
         SEPPIA_TEST_CHECK(p_zero.blob.empty());
-        SEPPIA_TEST_CHECK(p_zero.mlp[10].steer_vec_off == weights::k_no_edit_offset);
+        SEPPIA_TEST_CHECK(p_zero.mlp[10].steer_vec_off == weights::edit::k_no_offset);
 
         Settings s_active{};
         s_active.steer_path = steer_path;
         s_active.steer_scale = 2.0f;
-        const weights::ParsedEditPlan p_steer = weights::parse_edit(s_active, ModelConfig::inkling2_mini());
+        const weights::edit::ParsedPlan p_steer = weights::edit::parse(s_active, ModelConfig::inkling2_mini());
         SEPPIA_TEST_CHECK(p_steer.kind == Kind::steer);
         SEPPIA_TEST_CHECK(p_steer.mlp[10].has_steer());
         SEPPIA_TEST_CHECK(p_steer.mlp[10].steer_vec_off % 16 == 0);
@@ -430,8 +430,8 @@ int main() {
         s_combo.ablation_path = plain_path;
         s_combo.steer_path = steer_path;
         s_combo.steer_scale = 2.0f;
-        const weights::ParsedEditPlan p_combo1 = weights::parse_edit(s_combo, ModelConfig::inkling2_mini());
-        const weights::ParsedEditPlan p_combo2 = weights::parse_edit(s_combo, ModelConfig::inkling2_mini());
+        const weights::edit::ParsedPlan p_combo1 = weights::edit::parse(s_combo, ModelConfig::inkling2_mini());
+        const weights::edit::ParsedPlan p_combo2 = weights::edit::parse(s_combo, ModelConfig::inkling2_mini());
         SEPPIA_TEST_CHECK(p_combo1.kind == Kind::combined);
         SEPPIA_TEST_CHECK(p_combo1.hash == p_combo2.hash);
         SEPPIA_TEST_CHECK(p_combo1.hash != p_steer.hash);
@@ -454,7 +454,7 @@ int main() {
         Settings s_inf{};
         s_inf.steer_path = overflow_steer;
         s_inf.steer_scale = 1.0e20f;
-        SEPPIA_TEST_THROWS((void)weights::parse_edit(s_inf, ModelConfig::inkling2_mini()), std::runtime_error);
+        SEPPIA_TEST_THROWS((void)weights::edit::parse(s_inf, ModelConfig::inkling2_mini()), std::runtime_error);
     }
 
     test_gguf_control_vectors(tmp);

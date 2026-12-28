@@ -362,7 +362,7 @@ void run_round(q4::Model& rt, draft::Drafter& drafter, DeviceArray<float>& first
 
 void runtime(const GpuContext& gpu, const std::filesystem::path& path,
              const std::filesystem::path& corpus, kv::Format fmt, bool graph) {
-    q4::Model rt(config(gpu, path, fmt, graph), edit::Plan{});
+    q4::Model rt(config(gpu, path, fmt, graph), weights::edit::Plan{});
     rt.init_batch_pool(models::PoolConfig{
         .max_slots = 2, .reserved_kv_pages = 64, .initial_kv_pages = 64,
         .checkpoint_slots = 1, .max_spec_verify_rows = 64});

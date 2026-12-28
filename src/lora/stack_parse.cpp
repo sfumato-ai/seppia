@@ -313,6 +313,7 @@ void parse_lora_entry(const std::string& where, const weights::safetensors::File
     const int out_rows = static_cast<int>(vb.shape[0]);
     const int rank_out = static_cast<int>(vb.shape[1]);
 
+    LoraNames names{};
     check_out_rows(where, out_rows, lin, g.target.row_offset, g.target.from_alias);
     if (g.has(KeyRole::lora_mid)) {
         const weights::safetensors::TensorInfo& vm = map.require(g.at(KeyRole::lora_mid));
@@ -321,7 +322,7 @@ void parse_lora_entry(const std::string& where, const weights::safetensors::File
             throw std::runtime_error(where + "lora_mid shape " + format_shape(vm.shape) +
                                      " disagrees with ranks");
         }
-        e.t2 = g.at(KeyRole::lora_mid);
+        names.mid = g.at(KeyRole::lora_mid);
     } else if (rank_in != rank_out) {
         throw std::runtime_error(where + "lora_B rank " + std::to_string(rank_out) +
                                  " != lora_A rank " + std::to_string(rank_in));
@@ -336,8 +337,9 @@ void parse_lora_entry(const std::string& where, const weights::safetensors::File
     e.rank_in = rank_in;
     e.alpha_scale = static_cast<float>(alpha / denom);
     e.scale = static_cast<float>(static_cast<double>(strength) * (alpha / denom));
-    e.t0 = g.at(KeyRole::lora_down);
-    e.t1 = g.at(KeyRole::lora_up);
+    names.down = g.at(KeyRole::lora_down);
+    names.up = g.at(KeyRole::lora_up);
+    e.names = std::move(names);
 }
 
 void parse_kron_entry(const std::string& where, const weights::safetensors::File& map,
@@ -353,13 +355,14 @@ void parse_kron_entry(const std::string& where, const weights::safetensors::File
         (w2_dec && (!g.has(KeyRole::lokr_w2_a) || !g.has(KeyRole::lokr_w2_b)))) {
         throw std::runtime_error(where + "incomplete or conflicting LoKr tensors");
     }
+    KronNames names{};
     int dim = 0;
     if (w1_dir) {
         const weights::safetensors::TensorInfo& v = map.require(g.at(KeyRole::lokr_w1));
         check_2d_storage(where, g.at(KeyRole::lokr_w1), v);
         e.r1 = static_cast<int>(v.shape[0]);
         e.c1 = static_cast<int>(v.shape[1]);
-        e.t0 = g.at(KeyRole::lokr_w1);
+        names.w1 = g.at(KeyRole::lokr_w1);
     } else {
         const weights::safetensors::TensorInfo& va = map.require(g.at(KeyRole::lokr_w1_a));
         const weights::safetensors::TensorInfo& vb = map.require(g.at(KeyRole::lokr_w1_b));
@@ -371,15 +374,15 @@ void parse_kron_entry(const std::string& where, const weights::safetensors::File
         e.r1 = static_cast<int>(va.shape[0]);
         e.c1 = static_cast<int>(vb.shape[1]);
         dim = static_cast<int>(vb.shape[0]);
-        e.t2 = g.at(KeyRole::lokr_w1_a);
-        e.t3 = g.at(KeyRole::lokr_w1_b);
+        names.w1_a = g.at(KeyRole::lokr_w1_a);
+        names.w1_b = g.at(KeyRole::lokr_w1_b);
     }
     if (w2_dir) {
         const weights::safetensors::TensorInfo& v = map.require(g.at(KeyRole::lokr_w2));
         check_2d_storage(where, g.at(KeyRole::lokr_w2), v);
         e.r2 = static_cast<int>(v.shape[0]);
         e.c2 = static_cast<int>(v.shape[1]);
-        e.t1 = g.at(KeyRole::lokr_w2);
+        names.w2 = g.at(KeyRole::lokr_w2);
     } else {
         const weights::safetensors::TensorInfo& va = map.require(g.at(KeyRole::lokr_w2_a));
         const weights::safetensors::TensorInfo& vb = map.require(g.at(KeyRole::lokr_w2_b));
@@ -394,7 +397,7 @@ void parse_kron_entry(const std::string& where, const weights::safetensors::File
             e.r2 = static_cast<int>(va.shape[1]);
             e.c2 = static_cast<int>(vb.shape[1]);
             dim = static_cast<int>(vb.shape[0]);
-            e.t6 = g.at(KeyRole::lokr_t2);
+            names.t2 = g.at(KeyRole::lokr_t2);
         } else {
             if (va.shape[1] != vb.shape[0]) {
                 throw std::runtime_error(where + "lokr_w2_a/b inner rank mismatch");
@@ -403,8 +406,8 @@ void parse_kron_entry(const std::string& where, const weights::safetensors::File
             e.c2 = static_cast<int>(vb.shape[1]);
             dim = static_cast<int>(vb.shape[0]);
         }
-        e.t4 = g.at(KeyRole::lokr_w2_a);
-        e.t5 = g.at(KeyRole::lokr_w2_b);
+        names.w2_a = g.at(KeyRole::lokr_w2_a);
+        names.w2_b = g.at(KeyRole::lokr_w2_b);
     }
     if (static_cast<int64_t>(e.c1) * e.c2 != lin.cols) {
         throw std::runtime_error(where + "LoKr input cols mismatch");
@@ -424,6 +427,7 @@ void parse_kron_entry(const std::string& where, const weights::safetensors::File
     e.out_rows = static_cast<int>(kron_rows);
     e.alpha_scale = static_cast<float>(alpha_sc);
     e.scale = static_cast<float>(static_cast<double>(strength) * alpha_sc);
+    e.names = std::move(names);
 }
 
 void parse_loha_entry(const std::string& where, const weights::safetensors::File& map,
@@ -441,6 +445,7 @@ void parse_loha_entry(const std::string& where, const weights::safetensors::File
     check_2d_storage(where, g.at(KeyRole::hada_w1_b), w1b);
     check_2d_storage(where, g.at(KeyRole::hada_w2_a), w2a);
     check_2d_storage(where, g.at(KeyRole::hada_w2_b), w2b);
+    LohaNames names{};
     int out_rows = 0;
     if (g.has(KeyRole::hada_t1)) {
         const weights::safetensors::TensorInfo& t1 = map.require(g.at(KeyRole::hada_t1));
@@ -456,8 +461,8 @@ void parse_loha_entry(const std::string& where, const weights::safetensors::File
         out_rows = static_cast<int>(w1a.shape[1]);
         e.loha_r1 = static_cast<int>(w1b.shape[0]);
         e.loha_r2 = static_cast<int>(w2b.shape[0]);
-        e.t4 = g.at(KeyRole::hada_t1);
-        e.t5 = g.at(KeyRole::hada_t2);
+        names.t1 = g.at(KeyRole::hada_t1);
+        names.t2 = g.at(KeyRole::hada_t2);
     } else {
         if (w1a.shape[1] != w1b.shape[0] || w1b.shape[1] != lin.cols ||
             w2a.shape[1] != w2b.shape[0] || w2b.shape[1] != lin.cols ||
@@ -474,10 +479,11 @@ void parse_loha_entry(const std::string& where, const weights::safetensors::File
     e.out_rows = out_rows;
     e.alpha_scale = static_cast<float>(alpha_sc);
     e.scale = static_cast<float>(static_cast<double>(strength) * alpha_sc);
-    e.t0 = g.at(KeyRole::hada_w1_a);
-    e.t1 = g.at(KeyRole::hada_w1_b);
-    e.t2 = g.at(KeyRole::hada_w2_a);
-    e.t3 = g.at(KeyRole::hada_w2_b);
+    names.w1_a = g.at(KeyRole::hada_w1_a);
+    names.w1_b = g.at(KeyRole::hada_w1_b);
+    names.w2_a = g.at(KeyRole::hada_w2_a);
+    names.w2_b = g.at(KeyRole::hada_w2_b);
+    e.names = std::move(names);
 }
 
 std::filesystem::path resolve_adapter_path(const std::filesystem::path& path) {
@@ -659,8 +665,7 @@ ParsedAdapter parse_gguf_file(std::size_t file_idx, const File& file,
             e.scale = static_cast<float>(static_cast<double>(file.strength) * alpha_sc);
             e.rank = rank_a;
             e.rank_in = rank_a;
-            e.t0 = ta.name;
-            e.t1 = tb.name;
+            e.names = LoraNames{.down = ta.name, .up = tb.name};
             out.entries.emplace_back(std::string(strip_prefixes(lin.key)), std::move(e));
         }
         ++out.stats.matched_adapters;
@@ -842,16 +847,43 @@ ParsedAdapter parse_safetensors_file(std::size_t file_idx, const File& file,
                     e.kind = AdapterKind::diff;
                     e.out_rows = static_cast<int>(vd.shape[0]);
                     e.scale = file.strength;
-                    e.t0 = g.at(KeyRole::diff);
+                    e.names = DiffNames{.delta = g.at(KeyRole::diff)};
                 }
                 if (g.has(KeyRole::dora_scale)) {
                     e.dora_name = g.at(KeyRole::dora_scale);
                     validate_dora(where, map, e.dora_name, e.out_rows, lin.cols, e.dora_input_axis,
                                   e.dora_elems);
                 }
-                for (const std::string* tn : {&e.t0, &e.t1, &e.t2, &e.t3, &e.t4, &e.t5, &e.t6}) {
-                    if (!tn->empty()) check_finite_st(where, map, *tn);
-                }
+                const auto check_name = [&](const std::string& tn) {
+                    if (!tn.empty()) check_finite_st(where, map, tn);
+                };
+                std::visit(
+                    [&](const auto& n) {
+                        using T = std::decay_t<decltype(n)>;
+                        if constexpr (std::is_same_v<T, LoraNames>) {
+                            check_name(n.down);
+                            check_name(n.up);
+                            check_name(n.mid);
+                        } else if constexpr (std::is_same_v<T, KronNames>) {
+                            check_name(n.w1);
+                            check_name(n.w2);
+                            check_name(n.w1_a);
+                            check_name(n.w1_b);
+                            check_name(n.w2_a);
+                            check_name(n.w2_b);
+                            check_name(n.t2);
+                        } else if constexpr (std::is_same_v<T, LohaNames>) {
+                            check_name(n.w1_a);
+                            check_name(n.w1_b);
+                            check_name(n.w2_a);
+                            check_name(n.w2_b);
+                            check_name(n.t1);
+                            check_name(n.t2);
+                        } else {
+                            check_name(n.delta);
+                        }
+                    },
+                    e.names);
                 out.entries.emplace_back(bare_target, std::move(e));
             }
         }
@@ -909,7 +941,7 @@ std::string join_samples(const std::vector<std::string>& samples) {
     return out;
 }
 
-std::unordered_map<std::string, const Linear*> build_linear_index(std::span<const Linear> linears) {
+std::unordered_map<std::string, const Linear*> index_linears(std::span<const Linear> linears) {
     std::unordered_map<std::string, const Linear*> by_key;
     by_key.reserve(linears.size() * 6);
     for (const Linear& lin : linears) {

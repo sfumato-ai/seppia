@@ -784,7 +784,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/weights/exl3_upload.cpp
     src/weights/host_table_uva.cpp
   )
-  seppia_link(seppia_weights_gpu PUBLIC seppia_weights_io seppia_cuda)
+  seppia_link(seppia_weights_gpu PUBLIC seppia_weights_io seppia_cuda seppia_kernels_dense)
 
   seppia_static_library(seppia_nn
     src/nn/attn.cpp

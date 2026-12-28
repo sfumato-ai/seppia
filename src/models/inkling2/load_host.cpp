@@ -82,13 +82,13 @@ EmbeddingShape embedding_shape(const weights::checkpoint::TensorInfo& src, const
 }
 
 lora::Stack open_adapters(const weights::checkpoint::Bundle& bundle, int embed_rows,
-                          lora::AdapterFiles files, const ArchParams& arch) {
+                          std::span<const lora::File> files, const ArchParams& arch) {
     std::string arch_str;
     if (const auto* file = bundle.gguf()) {
         arch_str = file->kv_string("general.architecture").value_or("");
     }
     const lora::AliasTable aliases = lora_aliases(std::move(arch_str), arch);
-    return lora::open_folded(files, lora_linears(embed_rows, arch), &aliases);
+    return lora::open(files, lora_linears(embed_rows, arch), &aliases);
 }
 
 const weights::checkpoint::TensorInfo* find_tensor(const weights::checkpoint::Bundle& bundle, TensorRole role,

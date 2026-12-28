@@ -20,7 +20,7 @@ ArchParams resolve_arch(const weights::checkpoint::Bundle& bundle, const ModelCo
 EmbeddingShape embedding_shape(const weights::checkpoint::TensorInfo& src,
                                const ArchParams& arch = ArchParams::production());
 lora::Stack open_adapters(const weights::checkpoint::Bundle& bundle, int embed_rows,
-                          lora::AdapterFiles files,
+                          std::span<const lora::File> files,
                           const ArchParams& arch = ArchParams::production());
 
 const weights::checkpoint::TensorInfo* find_tensor(const weights::checkpoint::Bundle& bundle,

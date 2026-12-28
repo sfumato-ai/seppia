@@ -668,18 +668,18 @@ void test_expert_pool_end_to_end_and_quarter_tail() {
     const int top_k = 3;
 
     struct ModeCase {
-        kernels::GateUpLayout layout;
+        weights::GateUpLayout layout;
         Activation act;
         bool softcap;
         float swiglu_limit;
         float act_clamp;
     };
     const std::array<ModeCase, 5> cases{{
-        {kernels::GateUpLayout::nongated, Activation::squared_relu_tanh, false, 0.0f, 10.0f},
-        {kernels::GateUpLayout::interleaved, Activation::swiglu, false, 0.0f, 0.0f},
-        {kernels::GateUpLayout::interleaved, Activation::swiglu, true, 0.0f, 0.0f},
-        {kernels::GateUpLayout::split, Activation::swiglu, false, 7.0f, 0.0f},
-        {kernels::GateUpLayout::split, Activation::swiglu, true, 0.0f, 0.0f},
+        {weights::GateUpLayout::nongated, Activation::squared_relu_tanh, false, 0.0f, 10.0f},
+        {weights::GateUpLayout::interleaved, Activation::swiglu, false, 0.0f, 0.0f},
+        {weights::GateUpLayout::interleaved, Activation::swiglu, true, 0.0f, 0.0f},
+        {weights::GateUpLayout::split, Activation::swiglu, false, 7.0f, 0.0f},
+        {weights::GateUpLayout::split, Activation::swiglu, true, 0.0f, 0.0f},
     }};
 
     ExpertPoolPlan plan{};
@@ -687,22 +687,22 @@ void test_expert_pool_end_to_end_and_quarter_tail() {
     ExpertPool pool(plan, hidden, inter, 16, top_k);
 
     for (const ModeCase& mc : cases) {
-        const int w13_r = kernels::w13_rows(mc.layout, inter);
+        const int w13_r = weights::w13_rows(mc.layout, inter);
         const auto w13_raw = make_mxfp4_matrix(rng, experts * w13_r, hidden, false);
         const auto w2_raw = make_mxfp4_matrix(rng, experts * hidden, inter, false);
         const auto w13_f64 = dequant_mxfp4_f64(w13_raw, experts * w13_r, hidden);
         const auto w2_f64 = dequant_mxfp4_f64(w2_raw, experts * hidden, inter);
 
-        kernels::Expert ex{};
+        weights::Expert ex{};
         ex.w13 = w13_raw.data();
         ex.w2 = w2_raw.data();
-        ex.w13_format = kernels::QuantFormat::mxfp4;
-        ex.w2_format = kernels::QuantFormat::mxfp4;
+        ex.w13_format = weights::QuantFormat::mxfp4;
+        ex.w2_format = weights::QuantFormat::mxfp4;
         ex.gate_up = mc.layout;
-        ex.w13_layout = kernels::ExpertLayout::row_major;
-        ex.w2_layout = kernels::ExpertLayout::row_major;
+        ex.w13_layout = weights::ExpertLayout::row_major;
+        ex.w2_layout = weights::ExpertLayout::row_major;
 
-        kernels::MoeShape shape{};
+        weights::MoeShape shape{};
         shape.hidden = hidden;
         shape.inter = inter;
         shape.experts = experts;
@@ -745,15 +745,15 @@ void test_expert_pool_end_to_end_and_quarter_tail() {
                     std::vector<double> act_ref(static_cast<std::size_t>(inter), 0.0);
                     for (int c = 0; c < inter; ++c) {
                         const int rg =
-                            (mc.layout == kernels::GateUpLayout::interleaved) ? (2 * c) : c;
+                            (mc.layout == weights::GateUpLayout::interleaved) ? (2 * c) : c;
                         double g = 0.0;
                         for (int h = 0; h < hidden; ++h) {
                             g += w13_f64[(static_cast<std::size_t>(e) * w13_r + rg) * hidden + h] *
                                  static_cast<double>(x_host[static_cast<std::size_t>(r) * hidden + h]);
                         }
                         double u = 0.0;
-                        if (mc.layout != kernels::GateUpLayout::nongated) {
-                            const int ru = (mc.layout == kernels::GateUpLayout::interleaved)
+                        if (mc.layout != weights::GateUpLayout::nongated) {
+                            const int ru = (mc.layout == weights::GateUpLayout::interleaved)
                                                ? (2 * c + 1)
                                                : (inter + c);
                             for (int h = 0; h < hidden; ++h) {
@@ -793,16 +793,16 @@ void test_expert_pool_worker_exception_and_tsan_stress() {
     const auto w13_raw = make_mxfp4_matrix(rng, experts * 2 * inter, hidden, false);
     const auto w2_raw = make_mxfp4_matrix(rng, experts * hidden, inter, false);
 
-    kernels::Expert ex{};
+    weights::Expert ex{};
     ex.w13 = w13_raw.data();
     ex.w2 = w2_raw.data();
-    ex.w13_format = kernels::QuantFormat::mxfp4;
-    ex.w2_format = kernels::QuantFormat::mxfp4;
-    ex.gate_up = kernels::GateUpLayout::interleaved;
-    ex.w13_layout = kernels::ExpertLayout::row_major;
-    ex.w2_layout = kernels::ExpertLayout::row_major;
+    ex.w13_format = weights::QuantFormat::mxfp4;
+    ex.w2_format = weights::QuantFormat::mxfp4;
+    ex.gate_up = weights::GateUpLayout::interleaved;
+    ex.w13_layout = weights::ExpertLayout::row_major;
+    ex.w2_layout = weights::ExpertLayout::row_major;
 
-    kernels::MoeShape shape{};
+    weights::MoeShape shape{};
     shape.hidden = hidden;
     shape.inter = inter;
     shape.experts = experts;

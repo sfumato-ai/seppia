@@ -6,7 +6,7 @@
 #include "mem/layout.h"
 #include "models/common/elastic_plan.h"
 #include "seppia/engine.h"
-#include "seppia/expert_types.h"
+#include "seppia/weights.h"
 #include "seppia/types.h"
 
 #include <algorithm>
@@ -95,7 +95,7 @@ struct MoeCache {
     }
 
     std::size_t add_layer(int id, int experts, int slots, int fetch, int floor, bool elastic,
-                          kernels::Expert& weights, kernels::moe::cache::Table& table,
+                          weights::Expert& weights, kernels::moe::cache::Table& table,
                           std::span<const cuda::PinnedHost> pinned, cuda::Heap& storage,
                           Stream stream);
     void bind_spill(models::SpillMoe& owner);

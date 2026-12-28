@@ -7,38 +7,38 @@
 #include <limits>
 #include <vector>
 
-namespace seppia::weights {
+namespace seppia::weights::edit {
 
-inline constexpr std::size_t k_no_edit_offset = (std::numeric_limits<std::size_t>::max)();
+inline constexpr std::size_t k_no_offset = (std::numeric_limits<std::size_t>::max)();
 
-struct EditVisitOffsets {
-    std::size_t ablation_dir_off = k_no_edit_offset;
-    std::size_t ablation_detector_off = k_no_edit_offset;
-    std::size_t ablation_params_off = k_no_edit_offset;
-    std::size_t steer_vec_off = k_no_edit_offset;
+struct VisitOffsets {
+    std::size_t ablation_dir_off = k_no_offset;
+    std::size_t ablation_detector_off = k_no_offset;
+    std::size_t ablation_params_off = k_no_offset;
+    std::size_t steer_vec_off = k_no_offset;
     float steer_alpha = 0.0f;
-    edit::AblationKind ablation = edit::AblationKind::none;
+    AblationKind ablation = AblationKind::none;
 
-    constexpr bool has_ablation() const noexcept { return ablation != edit::AblationKind::none; }
+    constexpr bool has_ablation() const noexcept { return ablation != AblationKind::none; }
     constexpr bool has_steer() const noexcept {
-        return steer_vec_off != k_no_edit_offset && steer_alpha != 0.0f;
+        return steer_vec_off != k_no_offset && steer_alpha != 0.0f;
     }
     constexpr bool is_active() const noexcept { return has_ablation() || has_steer(); }
 };
 
-struct ParsedEditPlan {
-    edit::Kind kind = edit::Kind::none;
+struct ParsedPlan {
+    Kind kind = Kind::none;
     uint64_t hash = 0;
     int hidden = 0;
-    std::vector<EditVisitOffsets> attn;
-    std::vector<EditVisitOffsets> mlp;
+    std::vector<VisitOffsets> attn;
+    std::vector<VisitOffsets> mlp;
     std::vector<std::byte> blob;
 };
 
-ParsedEditPlan parse_edit(const edit::Settings& settings, const ModelConfig& config);
+ParsedPlan parse(const Settings& settings, const ModelConfig& config);
 
 #if defined(SEPPIA_HAS_CUDA)
-edit::Plan upload_edit(const ParsedEditPlan& parsed, Stream stream, const ModelConfig& config);
+Plan upload(const ParsedPlan& parsed, Stream stream, const ModelConfig& config);
 #endif
 
-}  // namespace seppia::weights
+}  // namespace seppia::weights::edit

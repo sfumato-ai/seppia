@@ -542,7 +542,7 @@ struct Mix {
     int nblocks = 0;
     const float* base = nullptr;
     const float* write = nullptr;
-    edit::Visit visit{};
+    weights::edit::Visit visit{};
     float* partial_out = nullptr;
     const float* queries = nullptr;
     int queries_count = 1;

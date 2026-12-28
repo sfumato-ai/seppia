@@ -59,13 +59,11 @@ struct StepIn {
     std::array<kernels::SlotInput, k_max_step_rows> slots{};
 };
 static_assert(std::is_trivially_copyable_v<StepIn>);
-static_assert(!std::is_polymorphic_v<StepIn>);
 
 struct StepOut {
     int32_t argmax_token = 0;
 };
 static_assert(std::is_trivially_copyable_v<StepOut>);
-static_assert(!std::is_polymorphic_v<StepOut>);
 
 struct RuntimeStateConfig {
     int max_ctx_tokens = 0;

@@ -31,7 +31,7 @@
 namespace seppia::models::qwen35 {
 namespace {
 
-std::unique_ptr<models::Model> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
+std::unique_ptr<models::Model> make_runtime(const RuntimeConfig& cfg, weights::edit::Plan edit_plan) {
     return std::make_unique<Model>(cfg, std::move(edit_plan));
 }
 
@@ -44,12 +44,12 @@ void report_cache(const Weights& w, Stream stream) noexcept {
     model::report_moe_cache_stats("qwen35", stat_ptrs, stream);
 }
 
-uint64_t hash_edit_plan(const edit::Plan& plan) noexcept {
+uint64_t hash_edit_plan(const weights::edit::Plan& plan) noexcept {
     if (!plan.is_active()) return 0;
     uint64_t h = math::fnv1a64("seppia.qwen35.edit");
     h = math::hash_combine(h, static_cast<uint64_t>(plan.kind));
     for (std::size_t i = 0; i < plan.mlp.size(); ++i) {
-        const edit::Visit& v = plan.mlp[i];
+        const weights::edit::Visit& v = plan.mlp[i];
         if (!v.is_active()) continue;
         h = math::hash_combine(h, static_cast<uint64_t>(i));
         h = math::hash_combine(h, reinterpret_cast<uintptr_t>(v.steer_vec));
@@ -67,23 +67,23 @@ struct EncodedImage {
 
 void register_family() { register_factory(ArchFamily::qwen35, &make_runtime); }
 
-Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
+Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
     : cfg_(cfg),
       model_(cfg.model.hidden > 0 ? cfg.model : ModelConfig::qwen35_35b_a3b()),
       edit_plan_(std::move(edit_plan)),
       stream_(cuda::OwnedStream::create(true)),
       graphs_enabled_(cfg.use_cuda_graphs) {
     if (edit_plan_.is_active()) {
-        if (edit_plan_.kind != edit::Kind::steer) {
+        if (edit_plan_.kind != weights::edit::Kind::steer) {
             throw std::invalid_argument("qwen35: --ablate is not supported on Qwen3.5 models");
         }
-        for (const edit::Visit& v : edit_plan_.attn) {
+        for (const weights::edit::Visit& v : edit_plan_.attn) {
             if (v.is_active()) {
                 throw std::invalid_argument(
                     "qwen35: attention-branch steering is not supported on Qwen3.5 models");
             }
         }
-        for (const edit::Visit& v : edit_plan_.mlp) {
+        for (const weights::edit::Visit& v : edit_plan_.mlp) {
             if (v.has_ablation()) {
                 throw std::invalid_argument("qwen35: --ablate is not supported on Qwen3.5 models");
             }

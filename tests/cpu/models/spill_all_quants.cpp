@@ -1,9 +1,9 @@
 #include "core/convert.h"
 #include "core/os.h"
-#include "kernels/common/iq_grids.h"
+#include "weights/iq_grids.h"
 #include "models/common/spill/host.h"
 #include "models/common/spill/quant.h"
-#include "seppia/expert_types.h"
+#include "seppia/weights.h"
 #include "seppia/weights.h"
 #include "test_support.h"
 
@@ -27,7 +27,7 @@ namespace {
 using namespace seppia;
 using namespace seppia::models;
 using namespace seppia::models::detail::quant;
-using namespace seppia::kernels::iq_tables;
+using namespace seppia::weights::iq_tables;
 using Fmt = weights::QuantFormat;
 
 static_assert(weights::k_expert_format_count == 29);
@@ -1704,13 +1704,13 @@ void test_supports_predicates_and_cpuid_matrix() {
             fmt, weights::ExpertLayout::s8tc_16x256, fmt, weights::ExpertLayout::row_major,
             weights::GateUpLayout::split, 256, 256));
 
-        kernels::MoeShape shape{};
+        weights::MoeShape shape{};
         shape.hidden = 256;
         shape.inter = 256;
         shape.experts = 4;
         shape.top_k = 2;
 
-        kernels::Expert dev_ex{};
+        weights::Expert dev_ex{};
         dev_ex.w13_format = fmt;
         dev_ex.w2_format = fmt;
         dev_ex.gate_up = weights::GateUpLayout::split;
@@ -1750,7 +1750,7 @@ void test_supports_predicates_and_cpuid_matrix() {
             maps.push_back({dev_ex.w2_factor, h_f2.data(), h_f2.size() * sizeof(float)});
         }
 
-        kernels::Expert resolved{};
+        weights::Expert resolved{};
         std::array<std::size_t, k_spill_planes> strides{};
         SEPPIA_TEST_CHECK(resolve_host_expert_planes(maps, dev_ex, shape, resolved, strides));
         SEPPIA_TEST_EQ(resolved.w13, static_cast<const void*>(h_w13.data()));
@@ -1940,7 +1940,7 @@ void test_expert_pool_all29_and_heterogeneous_e2e() {
 
         std::vector<std::vector<double>> w13_ref;
         std::vector<std::vector<double>> w2_ref;
-        kernels::Expert ex{};
+        weights::Expert ex{};
         std::array<std::size_t, k_spill_planes> strides{};
     };
 
@@ -1958,7 +1958,7 @@ void test_expert_pool_all29_and_heterogeneous_e2e() {
         b.force_factors = force_factors;
         b.fp8_null_scale = fp8_null_scale;
 
-        const int w13_r = kernels::w13_rows(gate_up, k_inter);
+        const int w13_r = weights::w13_rows(gate_up, k_inter);
         std::vector<uint16_t> shared_suh_vec;
         if (w13_fmt == Fmt::exl3 && shared_suh) {
             shared_suh_vec.resize(k_hidden);
@@ -2086,7 +2086,7 @@ void test_expert_pool_all29_and_heterogeneous_e2e() {
         ExpertPool pool(plan, k_hidden, k_inter, 16, k_top_k, isa);
         SEPPIA_TEST_EQ(pool.active_isa(rows), isa);
 
-        kernels::MoeShape shape{};
+        weights::MoeShape shape{};
         shape.hidden = k_hidden;
         shape.inter = k_inter;
         shape.experts = k_experts;
@@ -2304,7 +2304,7 @@ void test_isa_selection_sigill_guard_and_host_va_resolution() {
         }
     }
 
-    kernels::MoeShape shape{};
+    weights::MoeShape shape{};
     shape.hidden = 256;
     shape.inter = 128;
     shape.experts = 4;
@@ -2328,7 +2328,7 @@ void test_isa_selection_sigill_guard_and_host_va_resolution() {
         {fake_dev(4), h_w2_sc.data(), h_w2_sc.size()},
         {fake_dev(5), h_w2_fac.data(), h_w2_fac.size() * sizeof(float)},
     }};
-    kernels::Expert dev_nv{};
+    weights::Expert dev_nv{};
     dev_nv.w13 = fake_dev(0);
     dev_nv.w13_scale = fake_dev(1);
     dev_nv.w13_factor = static_cast<const float*>(fake_dev(2));
@@ -2339,7 +2339,7 @@ void test_isa_selection_sigill_guard_and_host_va_resolution() {
     dev_nv.w2_format = Fmt::nvfp4;
     dev_nv.gate_up = weights::GateUpLayout::split;
 
-    kernels::Expert resolved{};
+    weights::Expert resolved{};
     std::array<std::size_t, k_spill_planes> strides{};
     SEPPIA_TEST_CHECK(resolve_host_expert_planes(nv_maps, dev_nv, shape, resolved, strides));
     SEPPIA_TEST_EQ(resolved.w13, h_w13.data());
@@ -2350,7 +2350,7 @@ void test_isa_selection_sigill_guard_and_host_va_resolution() {
 
     const void* foreign_vram_sentinel = fake_dev(99);
     for (std::size_t p = 0; p < 6u; ++p) {
-        kernels::Expert bad_nv = dev_nv;
+        weights::Expert bad_nv = dev_nv;
         set_expert_plane_ptr(bad_nv, p, foreign_vram_sentinel);
         SEPPIA_TEST_CHECK(!resolve_host_expert_planes(nv_maps, bad_nv, shape, resolved, strides));
     }
@@ -2369,7 +2369,7 @@ void test_isa_selection_sigill_guard_and_host_va_resolution() {
         {fake_dev(14), ex_w2_suh.data(), ex_w2_suh.size() * sizeof(uint16_t)},
         {fake_dev(15), ex_w2_svh.data(), ex_w2_svh.size() * sizeof(uint16_t)},
     }};
-    kernels::Expert dev_ex{};
+    weights::Expert dev_ex{};
     dev_ex.w13 = fake_dev(10);
     dev_ex.w13_scale = fake_dev(11);
     dev_ex.w13_svh = fake_dev(12);
@@ -2412,7 +2412,7 @@ void test_isa_selection_sigill_guard_and_host_va_resolution() {
         const std::array<HostSpanMapping, 1> single_slab_map{{
             {fake_dev(20), shared_slab.data(), shared_slab.size()},
         }};
-        kernels::Expert slab_nv{};
+        weights::Expert slab_nv{};
         slab_nv.w13_format = Fmt::nvfp4;
         slab_nv.w2_format = Fmt::nvfp4;
         slab_nv.gate_up = weights::GateUpLayout::split;
@@ -2435,7 +2435,7 @@ void test_isa_selection_sigill_guard_and_host_va_resolution() {
         const std::array<HostSpanMapping, 1> trunc_map{{
             {fake_dev(21), trunc_slab.data(), trunc_slab.size()},
         }};
-        kernels::Expert slab_nv{};
+        weights::Expert slab_nv{};
         slab_nv.w13_format = Fmt::nvfp4;
         slab_nv.w2_format = Fmt::nvfp4;
         slab_nv.gate_up = weights::GateUpLayout::split;
@@ -2468,7 +2468,7 @@ void test_isa_selection_sigill_guard_and_host_va_resolution() {
         const std::array<HostSpanMapping, 1> ex_slab_map{{
             {fake_dev(22), ex_slab.data(), ex_slab.size()},
         }};
-        kernels::Expert slab_ex = dev_ex;
+        weights::Expert slab_ex = dev_ex;
         for (std::size_t i = 0; i < 6u; ++i) {
             set_expert_plane_ptr(slab_ex, ex_planes[i],
                                  reinterpret_cast<const void*>(ex_dev_base + ex_off[i]));
@@ -2515,7 +2515,7 @@ void test_exact_w2_warm_and_unhappy_mid_epoch_abort() {
             w2_sc.insert(w2_sc.end(), wf2_1.scale_u8.begin(), wf2_1.scale_u8.end());
         }
 
-        kernels::Expert ex{};
+        weights::Expert ex{};
         ex.w13 = w13.data();
         ex.w2 = w2.data();
         ex.w13_format = fmt;
@@ -2538,7 +2538,7 @@ void test_exact_w2_warm_and_unhappy_mid_epoch_abort() {
             0u,
         };
 
-        kernels::MoeShape shape{};
+        weights::MoeShape shape{};
         shape.hidden = hidden;
         shape.inter = inter;
         shape.experts = experts;

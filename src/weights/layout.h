@@ -147,17 +147,15 @@ inline DensePlanes mxfp8_planes(int rows, int cols, bool has_swizzle) {
             has_swizzle ? mxfp8_swizzled_scale_bytes(rows, cols) : 0u};
 }
 
-constexpr QuantFormat resolve_online_format(QuantFormat fmt,
-                                                      const gpu::Facts& facts) noexcept {
+constexpr QuantFormat pick_online_format(QuantFormat fmt, const gpu::Facts& facts) noexcept {
     using F = QuantFormat;
     if (fmt == F::mxfp8 && !facts.has_block_scaled_mma) fmt = F::fp8;
     return fmt == F::fp8 && !facts.has_fp8 ? F::int8 : fmt;
 }
 
-constexpr QuantFormat resolve_head_format(QuantFormat fmt,
-                                                    const gpu::Facts& facts) noexcept {
+constexpr QuantFormat pick_head_format(QuantFormat fmt, const gpu::Facts& facts) noexcept {
     using F = QuantFormat;
-    return resolve_online_format(fmt == F::mxfp8 ? F::fp8 : fmt, facts);
+    return pick_online_format(fmt == F::mxfp8 ? F::fp8 : fmt, facts);
 }
 
 constexpr bool can_quantize_mxfp8_rows(int rows, int cols) noexcept {
@@ -291,7 +289,7 @@ struct QuantizedProjection {
     Encoding encoding = Encoding::raw;
     DensePlanes planes{};
 
-    static std::optional<QuantizedProjection> select(std::span<const Part> parts, int cols,
+    static std::optional<QuantizedProjection> pick(std::span<const Part> parts, int cols,
                                                       Options opts) {
         if (parts.empty() || !parts.front().first) return std::nullopt;
         const auto storage = parts.front().first->storage;
@@ -346,7 +344,7 @@ struct QuantizedProjection {
     static Dense single(Loader& loader, const checkpoint::TensorInfo& src,
                                  int rows, int cols, Options opts) {
         const Part parts[] = {{&src, rows}};
-        const auto layout = select(parts, cols, opts);
+        const auto layout = pick(parts, cols, opts);
         SEPPIA_CHECK(layout.has_value(), "unsupported quantized projection " + src.name);
         return layout->upload(loader, parts);
     }
@@ -360,7 +358,7 @@ struct QuantizedProjection {
             if (loader.has_lora(p.name)) return {};
             parts.emplace_back(&loader.bundle_.require(p.name), p.rows);
         }
-        const auto layout = select(parts, cols, opts);
+        const auto layout = pick(parts, cols, opts);
         return layout ? layout->upload(loader, parts) : Dense{};
     }
 };
@@ -521,13 +519,13 @@ constexpr bool should_swizzle_nvfp4_dense(int rows, int cols, float act_scale,
 inline float read_scalar_f32(const checkpoint::Bundle& bundle, std::string_view name) {
     const checkpoint::TensorInfo& ti = bundle.require(name);
     SEPPIA_CHECK(is_float_storage(ti.storage),
-                 "weight_layout: scalar tensor is not float storage: " + std::string(name));
+                 "weights::layout: scalar tensor is not float storage: " + std::string(name));
     const std::span<const int64_t> shape = effective_tensor_shape(ti, 0);
     SEPPIA_CHECK(shape.empty() || (shape.size() == 1 && shape[0] == 1),
-                 "weight_layout: expected 0D or [1] scalar tensor: " + std::string(name));
+                 "weights::layout: expected 0D or [1] scalar tensor: " + std::string(name));
     const std::vector<float> vals = bundle.read_f32(name);
     SEPPIA_CHECK(vals.size() == 1 && std::isfinite(vals[0]),
-                 "weight_layout: invalid scalar value in " + std::string(name));
+                 "weights::layout: invalid scalar value in " + std::string(name));
     return vals[0];
 }
 
@@ -536,11 +534,11 @@ inline float read_nvfp4_input_scale(const checkpoint::Bundle& bundle, std::strin
     if (name.empty()) return 0.0f;
     const float raw_in = read_scalar_f32(bundle, name);
     SEPPIA_CHECK(raw_in >= 0.0f,
-                 "weight_layout: nvfp4 input scale must be >= 0: " + std::string(name));
+                 "weights::layout: nvfp4 input scale must be >= 0: " + std::string(name));
     if (raw_in == 0.0f) return 0.0f;
     const float decoded = decode_nvfp4_scale(raw_in, invert_global);
     SEPPIA_CHECK(std::isfinite(decoded) && decoded > 0.0f && std::isfinite(1.0f / decoded),
-                 "weight_layout: nvfp4 decoded input scale must be finite and invertible: " +
+                 "weights::layout: nvfp4 decoded input scale must be finite and invertible: " +
                      std::string(name));
     return decoded;
 }
@@ -549,11 +547,11 @@ inline Nvfp4DenseScales read_nvfp4_dense_scales(const checkpoint::Bundle& bundle
                                                 const Nvfp4DenseNames& names) {
     const float raw_w = read_scalar_f32(bundle, names.weight_global_scale);
     SEPPIA_CHECK(raw_w > 0.0f,
-                 "weight_layout: nvfp4 global scale must be > 0: " + names.weight_global_scale);
+                 "weights::layout: nvfp4 global scale must be > 0: " + names.weight_global_scale);
     Nvfp4DenseScales out{};
     out.global_scale = decode_nvfp4_scale(raw_w, names.invert_global);
     SEPPIA_CHECK(std::isfinite(out.global_scale) && out.global_scale > 0.0f,
-                 "weight_layout: nvfp4 decoded global scale must be finite and > 0: " +
+                 "weights::layout: nvfp4 decoded global scale must be finite and > 0: " +
                      names.weight_global_scale);
     out.act_scale = read_nvfp4_input_scale(bundle, names.input_scale, names.invert_global);
     return out;

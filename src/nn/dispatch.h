@@ -12,17 +12,7 @@
 
 namespace seppia::nn {
 
-enum class StepPhase : std::uint8_t {
-    decode = 0,
-    verify = 1,
-    prefill = 2,
-};
-
-constexpr StepPhase step_phase(int tokens) noexcept {
-    if (tokens <= 1) return StepPhase::decode;
-    if (tokens <= 32) return StepPhase::verify;
-    return StepPhase::prefill;
-}
+inline constexpr int k_w4a4_min_tokens = 16;
 
 enum class LinearPath : std::uint8_t {
     bf16_row1,
@@ -152,7 +142,7 @@ constexpr bool supports_row_dequant_8bit_format(const weights::Dense& w) noexcep
 
 struct LinearDispatchArgs {
     const weights::Dense& w;
-    int step = 0;
+    int rows = 0;
     const gpu::Facts& facts;
     const gpu::Paths& paths;
     bool x_aligned16 = true;
@@ -175,7 +165,7 @@ struct MoeDispatchArgs {
     weights::QuantFormat format = weights::QuantFormat::bf16;
     weights::GateUpLayout layout = weights::GateUpLayout::split;
     bool is_gate_up = true;
-    int tokens = 0;
+    int rows = 0;
     const kernels::moe::LaunchConfig& launch;
     const weights::MoeShape& shape;
     bool force_bf16 = false;
@@ -195,17 +185,6 @@ struct MlpDispatchArgs {
     bool allow_native_wide = true;
     bool prefer_a16_decode = true;
 };
-
-bool can_w8a8_linear(const weights::Dense& w) noexcept;
-bool can_prefill_fp8_dequant(const weights::Dense& w, int step, const gpu::Facts& facts,
-                             bool prefer_a16_decode = true) noexcept;
-bool supports_block_gemm_120a_dispatch(const weights::Dense& w, int m, const gpu::Facts& facts,
-                                       const gpu::Paths& paths,
-                                       bool allow_small_nvfp4 = false) noexcept;
-bool supports_mx_mma_dispatch(const weights::Dense& w, int m, const gpu::Facts& facts,
-                              const gpu::Paths& paths, bool pair_rows = false) noexcept;
-bool supports_mx_mma_pair_dispatch(const weights::Dense& w_gate, const weights::Dense& w_up, int m,
-                                   const gpu::Facts& facts, const gpu::Paths& paths) noexcept;
 
 LinearPath pick_linear_path(const LinearDispatchArgs& args) noexcept;
 HeadPath pick_head_path(const HeadDispatchArgs& args) noexcept;

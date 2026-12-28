@@ -50,7 +50,7 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape)
 #endif
 
     models::RuntimeConfig cfg = make_runtime_config(selection, false, enable_multi_shape);
-    edit::Plan edit_plan = weights::upload_edit(selection.edit, nullptr, cfg.model);
+    weights::edit::Plan edit_plan = weights::edit::upload(selection.edit, nullptr, cfg.model);
     runtime_ = models::open_model(cfg, std::move(edit_plan));
 
     const models::BatchSpec spec = runtime_->batch_spec();

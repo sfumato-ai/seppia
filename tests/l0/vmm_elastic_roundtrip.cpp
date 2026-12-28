@@ -530,8 +530,9 @@ void test_inkling2_state_vmm_grow_and_shrink(const GpuContext& ctx, bool skip_oo
         std::size_t free_vram = 0;
         std::size_t total_vram = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+        const ModelConfig kv_cfg = ModelConfig::inkling2_mini();
         const std::size_t bytes_per_tok =
-            (kv::k_bytes(kv::Format::int8, 16) + kv::v_bytes(kv::Format::int8, 16)) *
+            (kv::k_bytes(kv::Format::int8, 16, kv_cfg) + kv::v_bytes(kv::Format::int8, 16, kv_cfg)) *
             static_cast<std::size_t>(models::inkling2::k_full_visits) / 16u;
         const int huge_ctx = static_cast<int>(
             math::align_up(std::min<std::size_t>((total_vram * 2u) / std::max<std::size_t>(bytes_per_tok, 1u),
@@ -1296,14 +1297,14 @@ void test_vision_vram_guard_reclaim_order(const GpuContext& ctx) {
             static_cast<std::size_t>(k_hidden) * static_cast<std::size_t>(k_inter / 32) * 17u;
         std::vector<uint8_t> h_w13(static_cast<std::size_t>(k_experts) * w13_stride, 0u);
         std::vector<uint8_t> h_w2(static_cast<std::size_t>(k_experts) * w2_stride, 0u);
-        kernels::Expert ex{};
+        weights::Expert ex{};
         ex.w13 = h_w13.data();
         ex.w2 = h_w2.data();
-        ex.w13_format = kernels::QuantFormat::mxfp4;
-        ex.w2_format = kernels::QuantFormat::mxfp4;
-        ex.gate_up = kernels::GateUpLayout::interleaved;
-        ex.w13_layout = kernels::ExpertLayout::row_major;
-        ex.w2_layout = kernels::ExpertLayout::row_major;
+        ex.w13_format = weights::QuantFormat::mxfp4;
+        ex.w2_format = weights::QuantFormat::mxfp4;
+        ex.gate_up = weights::GateUpLayout::interleaved;
+        ex.w13_layout = weights::ExpertLayout::row_major;
+        ex.w2_layout = weights::ExpertLayout::row_major;
 
         models::SpillMoeConfig scfg{};
         scfg.device_id = 0;
@@ -1314,7 +1315,7 @@ void test_vision_vram_guard_reclaim_order(const GpuContext& ctx) {
             .w13_stride_bytes = w13_stride,
             .w2_stride_bytes = w2_stride,
             .host_experts = ex,
-            .shape = kernels::MoeShape{.hidden = k_hidden,
+            .shape = weights::MoeShape{.hidden = k_hidden,
                                        .inter = k_inter,
                                        .experts = k_experts,
                                        .top_k = 2},
@@ -1555,7 +1556,7 @@ void test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(const GpuC
             ModelConfig cfg{};
             gpu::Facts facts_v{};
             gpu::Paths paths_v{};
-            edit::Plan edit_v{};
+            weights::edit::Plan edit_v{};
             weights::Policy pol_v{};
             int* direct_calls = nullptr;
             int* remapped_calls = nullptr;
@@ -1566,7 +1567,7 @@ void test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(const GpuC
             const gpu::Facts& facts() const noexcept override { return facts_v; }
             const gpu::Paths& paths() const noexcept override { return paths_v; }
             Stream stream() const noexcept override { return nullptr; }
-            const edit::Plan& edit_plan() const noexcept override { return edit_v; }
+            const weights::edit::Plan& edit_plan() const noexcept override { return edit_v; }
             const weights::Policy& resolved_policy() const noexcept override { return pol_v; }
             uint64_t model_hash() const noexcept override { return 0; }
             std::string_view family_name() const noexcept override { return "stub"; }

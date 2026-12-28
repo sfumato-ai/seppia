@@ -253,7 +253,7 @@ class StrictVmmMockRuntime final : public models::Model {
     const gpu::Facts& facts() const noexcept override { return facts_; }
     const gpu::Paths& paths() const noexcept override { return paths_; }
     Stream stream() const noexcept override { return nullptr; }
-    const edit::Plan& edit_plan() const noexcept override { return edit_; }
+    const weights::edit::Plan& edit_plan() const noexcept override { return edit_; }
     const weights::Policy& resolved_policy() const noexcept override { return policy_; }
     uint64_t model_hash() const noexcept override { return 0x43604350ULL; }
     std::string_view family_name() const noexcept override { return "strict_vmm_mock"; }
@@ -524,7 +524,7 @@ class StrictVmmMockRuntime final : public models::Model {
     ModelConfig cfg_{};
     gpu::Facts facts_{};
     gpu::Paths paths_{};
-    edit::Plan edit_{};
+    weights::edit::Plan edit_{};
     weights::Policy policy_{};
     std::array<int, 1> widths_{1};
     mutable std::mutex mu_;

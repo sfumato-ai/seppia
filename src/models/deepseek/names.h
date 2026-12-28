@@ -125,6 +125,7 @@ std::string expert_lora_key(int layer, std::string_view proj);
 std::vector<LayerTensorMap> resolve_layers(const weights::checkpoint::Bundle& bundle,
                                            const ModelConfig& cfg, const Schedule& sched);
 lora::Stack open_adapters(const GlobalTensorMap& gm, std::span<const LayerTensorMap> layer_maps,
-                          const ModelConfig& cfg, const Schedule& sched, lora::AdapterFiles files);
+                          const ModelConfig& cfg, const Schedule& sched,
+                          std::span<const lora::File> files);
 
 }  // namespace seppia::models::deepseek

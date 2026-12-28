@@ -403,7 +403,7 @@ using LayerDumpCallback =
 
 class Model final : public models::Model {
   public:
-    Model(const RuntimeConfig& cfg, edit::Plan edit_plan);
+    Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan);
     ~Model() noexcept override;
 
     const ModelConfig& config() const noexcept override { return model_; }
@@ -411,7 +411,7 @@ class Model final : public models::Model {
     const gpu::Facts& facts() const noexcept override { return cfg_.facts; }
     const gpu::Paths& paths() const noexcept override { return cfg_.profile.precision.paths; }
     Stream stream() const noexcept override { return stream_.get(); }
-    const edit::Plan& edit_plan() const noexcept override { return edit_plan_; }
+    const weights::edit::Plan& edit_plan() const noexcept override { return edit_plan_; }
     const weights::Policy& resolved_policy() const noexcept override {
         return weights_->resolved_policy;
     }
@@ -678,7 +678,7 @@ class Model final : public models::Model {
 
     RuntimeConfig cfg_{};
     ModelConfig model_{};
-    edit::Plan edit_plan_{};
+    weights::edit::Plan edit_plan_{};
     cuda::OwnedStream stream_;
     std::unique_ptr<Weights> weights_;
     std::unique_ptr<VisionEncoder> vision_;

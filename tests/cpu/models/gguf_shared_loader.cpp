@@ -465,9 +465,9 @@ void test_squeeze_trailing_ones_all_ranks() {
         };
         const std::vector<lora::File> files = {{lora_ok, 1.0f}};
         const lora::Stack stack = lora::open(files, targets);
-        SEPPIA_TEST_CHECK(lora::has_entries(stack, "blk.0.attn_q.weight"));
+        SEPPIA_TEST_CHECK(lora::active_linear(stack, "blk.0.attn_q.weight") != nullptr);
         SEPPIA_TEST_CHECK(
-            lora::has_entries(stack, "blk.0.ffn_down_exps.weight"));
+            lora::active_linear(stack, "blk.0.ffn_down_exps.weight") != nullptr);
 
         const auto lora_bad = tmp.child("lora_bad_4d.gguf");
         test::GgufWriter wb;
@@ -498,10 +498,10 @@ void test_squeeze_trailing_ones_all_ranks() {
         w.emit_tensors();
         w.write_to(cvec_ok);
 
-        edit::Settings ec{};
-        ec.control_vectors.push_back(edit::ControlVector{cvec_ok, 1.0f});
-        const weights::ParsedEditPlan plan = weights::parse_edit(ec, cfg);
-        SEPPIA_TEST_CHECK(plan.kind != edit::Kind::none);
+        weights::edit::Settings ec{};
+        ec.control_vectors.push_back(weights::edit::ControlVector{cvec_ok, 1.0f});
+        const weights::edit::ParsedPlan plan = weights::edit::parse(ec, cfg);
+        SEPPIA_TEST_CHECK(plan.kind != weights::edit::Kind::none);
 
         const auto cvec_bad = tmp.child("cvec_bad_4d.gguf");
         test::GgufWriter wb;
@@ -512,9 +512,9 @@ void test_squeeze_trailing_ones_all_ranks() {
         wb.emit_tensors();
         wb.write_to(cvec_bad);
 
-        edit::Settings ec_bad{};
-        ec_bad.control_vectors.push_back(edit::ControlVector{cvec_bad, 1.0f});
-        expect_throws([&] { (void)weights::parse_edit(ec_bad, cfg); }, "must be 1D", __LINE__);
+        weights::edit::Settings ec_bad{};
+        ec_bad.control_vectors.push_back(weights::edit::ControlVector{cvec_bad, 1.0f});
+        expect_throws([&] { (void)weights::edit::parse(ec_bad, cfg); }, "must be 1D", __LINE__);
     }
 }
 

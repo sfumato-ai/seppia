@@ -586,32 +586,32 @@ void test_spilled_moe_split_fill_eligibility() {
     ex.w13_layout = weights::ExpertLayout::s8tc_16x256;
     ex.w2_layout = weights::ExpertLayout::s8tc_16x256;
     ex.gate_up = weights::GateUpLayout::split;
-    const kernels::MoeShape shape{.hidden = cfg.hidden,
+    const weights::MoeShape shape{.hidden = cfg.hidden,
                                   .inter = cfg.inter_size,
                                   .experts = cfg.experts,
                                   .top_k = cfg.top_k};
     SEPPIA_TEST_CHECK(kernels::moe::decode_chunk_limit(ex, shape) >= kernels::moe::k_max_decode_m);
 
-    SEPPIA_TEST_CHECK(
-        kernels::moe::can_split_moe_fill(2, 96, cfg.experts, 2, s8tc_m2, true, false));
-    SEPPIA_TEST_CHECK(
-        kernels::moe::can_split_moe_fill(8, 96, cfg.experts, 2, s8tc_m8, true, false));
-    SEPPIA_TEST_CHECK(
-        kernels::moe::can_split_moe_fill(6, 0, cfg.experts, 2, s8tc_m2, true, false));
-    SEPPIA_TEST_CHECK(
-        !kernels::moe::can_split_moe_fill(1, 96, cfg.experts, 2, s8tc_m2, true, false));
-    SEPPIA_TEST_CHECK(
-        !kernels::moe::can_split_moe_fill(9, 96, cfg.experts, 2, s8tc_m8, true, false));
-    SEPPIA_TEST_CHECK(
-        !kernels::moe::can_split_moe_fill(8, cfg.experts, cfg.experts, 2, s8tc_m8, true, false));
-    SEPPIA_TEST_CHECK(
-        !kernels::moe::can_split_moe_fill(8, 96, cfg.experts, 4, s8tc_m8, true, false));
-    SEPPIA_TEST_CHECK(
-        !kernels::moe::can_split_moe_fill(8, 96, cfg.experts, 2, s8tc_q6k, true, false));
-    SEPPIA_TEST_CHECK(
-        !kernels::moe::can_split_moe_fill(8, 96, cfg.experts, 2, s8tc_m8, false, false));
-    SEPPIA_TEST_CHECK(
-        !kernels::moe::can_split_moe_fill(8, 96, cfg.experts, 2, s8tc_m8, true, true));
+    SEPPIA_TEST_CHECK(kernels::moe::can_split_moe_fill(
+        2, 96, cfg.experts, 2, {.fused_s8tc = s8tc_m2, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(kernels::moe::can_split_moe_fill(
+        8, 96, cfg.experts, 2, {.fused_s8tc = s8tc_m8, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(kernels::moe::can_split_moe_fill(
+        6, 0, cfg.experts, 2, {.fused_s8tc = s8tc_m2, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        1, 96, cfg.experts, 2, {.fused_s8tc = s8tc_m2, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        9, 96, cfg.experts, 2, {.fused_s8tc = s8tc_m8, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        8, cfg.experts, cfg.experts, 2, {.fused_s8tc = s8tc_m8, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        8, 96, cfg.experts, 4, {.fused_s8tc = s8tc_m8, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        8, 96, cfg.experts, 2, {.fused_s8tc = s8tc_q6k, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        8, 96, cfg.experts, 2, {.fused_s8tc = s8tc_m8, .aux_ready = false, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        8, 96, cfg.experts, 2, {.fused_s8tc = s8tc_m8, .aux_ready = true, .pdl = true}));
 }
 
 void test_gguf_nvfp4_scale_slot_routing() {

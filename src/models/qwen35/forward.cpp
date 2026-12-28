@@ -951,8 +951,10 @@ void Model::run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __n
         const bool use_pdl = mpol.pdl;
         const bool split_moe_fill =
             !use_spill_moe &&
-            nn::can_split_moe_fill(tokens, cache, mw.experts, can_s8tc,
-                                   fork_shared && fork_event_ && join_event_, use_pdl);
+            nn::can_split_moe_fill(tokens, cache, mw.experts,
+                                   {.fused_s8tc = can_s8tc,
+                                    .aux_ready = fork_shared && fork_event_ && join_event_,
+                                    .pdl = use_pdl});
         auto launch_forked_shared = [&]() {
             fork_event_.record(main_stream);
             fork_event_.wait(aux_stream_.get());
@@ -1098,8 +1100,8 @@ void Model::run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __n
     moe.lora = has_expert_lora ? &mw.expert_lora : nullptr;
     const kernels::moe::cache::Table* cache_ptr =
         (!use_spill_moe && cache.is_backed()) ? &cache : nullptr;
-    nn::PrefillMissStage spill_stage{};
-    const nn::PrefillMissStage* spill_stage_ptr = nullptr;
+    weights::PrefillMissStage spill_stage{};
+    const weights::PrefillMissStage* spill_stage_ptr = nullptr;
     nn::Tensor<int32_t> spill_top_idx{};
     if (use_spill_moe) {
         if (!c.is_measuring() && spill_staged_prefill) {
@@ -1224,8 +1226,8 @@ void Model::forward_step(nn::Ctx& c, const model::StepKey& key, const BatchStepS
         const bool want_next_q8 =
             has_next &&
             layer_wants_input_q8(weights_->layers[static_cast<std::size_t>(il + 1)], tokens);
-        const edit::Visit mlp_edit =
-            has_step_flag(key, k_step_flag_cvec_steer) ? edit_plan_.mlp_at(il) : edit::Visit{};
+        const weights::edit::Visit mlp_edit =
+            has_step_flag(key, k_step_flag_cvec_steer) ? edit_plan_.mlp_at(il) : weights::edit::Visit{};
         const float* const cvec_dir = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
         run_moe_block(c, lw.moe, post_norm_buf, h, next_norm_w, x_norm, false, active_rows_dev,
                       want_next_q8, x_q8_ready, cvec_dir);
@@ -1509,7 +1511,7 @@ void Model::run_prefill_chunk(std::span<const int32_t> tokens,
             (il + 1 < model_.num_layers)
                 ? weights_->layers[static_cast<std::size_t>(il + 1)].input_norm
                 : weights_->final_norm;
-        const edit::Visit mlp_edit = edit_plan_.mlp_at(il);
+        const weights::edit::Visit mlp_edit = edit_plan_.mlp_at(il);
         const float* const cvec_dir = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
         bool next_q8 = false;
         run_moe_block(c, lw.moe, post_norm_buf, h, next_norm_w, x_norm, true, nullptr, false,

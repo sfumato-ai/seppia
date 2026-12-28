@@ -312,7 +312,8 @@ std::vector<LayerTensorMap> resolve_layers(const weights::checkpoint::Bundle& bu
 }
 
 lora::Stack open_adapters(const GlobalTensorMap& gm, std::span<const LayerTensorMap> layer_maps,
-                          const ModelConfig& cfg, const Schedule& sched, lora::AdapterFiles files) {
+                          const ModelConfig& cfg, const Schedule& sched,
+                          std::span<const lora::File> files) {
     const int n_layers = checked::narrow<int>(layer_maps.size());
     const int d = cfg.hidden;
     const int v = cfg.vocab_size;
@@ -407,7 +408,7 @@ lora::Stack open_adapters(const GlobalTensorMap& gm, std::span<const LayerTensor
             add_alias(hp + "mlp.experts.down_proj.weight", k2);
         }
     }
-    return lora::open_folded(files, linears, &aliases);
+    return lora::open(files, linears, &aliases);
 }
 
 }  // namespace seppia::models::deepseek

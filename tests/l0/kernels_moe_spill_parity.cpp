@@ -454,9 +454,9 @@ struct DualExpertSet {
     std::array<std::vector<std::byte>, k_spill_planes> host_planes;
     std::array<cuda::DeviceBuffer, k_spill_planes> dev_planes;
     std::array<std::size_t, k_spill_planes> strides{};
-    kernels::Expert host_ex{};
-    kernels::Expert dev_ex{};
-    kernels::MoeShape shape{};
+    weights::Expert host_ex{};
+    weights::Expert dev_ex{};
+    weights::MoeShape shape{};
 
     void build(Fmt f13, Fmt f2, int h, int i, int e_cnt, int k_cnt, uint8_t b13, uint8_t b2,
                bool sc, LockGen& gen, Stream stream) {
@@ -711,7 +711,7 @@ void test_pinned_host_va_resolution_and_vram_rejection(const GpuContext& ctx) {
     nv.build(Fmt::nvfp4, Fmt::nvfp4, 256, 128, 4, 2, 0, 0, false, gen, ctx.stream.get());
 
     std::vector<cuda::PinnedHost> pinned;
-    kernels::Expert dev_ex = nv.host_ex;
+    weights::Expert dev_ex = nv.host_ex;
     for (std::size_t p = 0; p < k_spill_planes; ++p) {
         if (nv.host_planes[p].empty()) continue;
         cuda::PinnedHost buf(nv.host_planes[p].size());
@@ -720,7 +720,7 @@ void test_pinned_host_va_resolution_and_vram_rejection(const GpuContext& ctx) {
         pinned.push_back(std::move(buf));
     }
 
-    kernels::Expert resolved{};
+    weights::Expert resolved{};
     std::array<std::size_t, k_spill_planes> strides{};
     SEPPIA_TEST_CHECK(resolve_pinned_host_experts(pinned, dev_ex, nv.shape, resolved, strides));
     SEPPIA_TEST_EQ(strides[2], sizeof(float));
@@ -737,7 +737,7 @@ void test_pinned_host_va_resolution_and_vram_rejection(const GpuContext& ctx) {
 
     cuda::DeviceBuffer vram_sentinel(4096u);
     for (std::size_t p = 0; p < 6u; ++p) {
-        kernels::Expert bad_ex = dev_ex;
+        weights::Expert bad_ex = dev_ex;
         set_expert_plane_ptr(bad_ex, p, vram_sentinel.data());
         SEPPIA_TEST_CHECK(!resolve_pinned_host_experts(pinned, bad_ex, nv.shape, resolved, strides));
     }
@@ -745,7 +745,7 @@ void test_pinned_host_va_resolution_and_vram_rejection(const GpuContext& ctx) {
     DualExpertSet exl{};
     exl.build(Fmt::exl3, Fmt::exl3, 256, 128, 4, 2, 4, 3, false, gen, ctx.stream.get());
     std::vector<cuda::PinnedHost> exl_pin;
-    kernels::Expert exl_dev = exl.host_ex;
+    weights::Expert exl_dev = exl.host_ex;
     for (std::size_t p = 0; p < k_spill_planes; ++p) {
         if (exl.host_planes[p].empty()) continue;
         cuda::PinnedHost buf(exl.host_planes[p].size());
@@ -798,7 +798,7 @@ void test_multiplane_spill_moe_lifecycle(const GpuContext& ctx) {
 
         auto spill = SpillMoe::create(scfg, ctx.facts, ctx.stream.get());
         SEPPIA_TEST_CHECK(spill != nullptr);
-        const kernels::Expert gpu_view = spill->layer_gpu_view(0);
+        const weights::Expert gpu_view = spill->layer_gpu_view(0);
         SEPPIA_TEST_CHECK(gpu_view.w13 != nullptr && gpu_view.w2 != nullptr);
         if (tc.f13 == Fmt::nvfp4) {
             SEPPIA_TEST_CHECK(gpu_view.w13_scale != nullptr && gpu_view.w13_factor != nullptr &&

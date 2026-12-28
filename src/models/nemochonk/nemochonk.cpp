@@ -23,7 +23,7 @@
 namespace seppia::models::nemochonk {
 namespace {
 
-std::unique_ptr<models::Model> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
+std::unique_ptr<models::Model> make_runtime(const RuntimeConfig& cfg, weights::edit::Plan edit_plan) {
     return std::make_unique<Model>(cfg, std::move(edit_plan));
 }
 
@@ -61,7 +61,7 @@ void report_moe_cache_stats(const Weights& w, Stream stream) noexcept {
 
 void register_family() { models::register_factory(ArchFamily::nemochonk, &make_runtime); }
 
-Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
+Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
     : cfg_(cfg),
       model_(cfg.model.hidden > 0 ? cfg.model : default_nano_model_config()),
       edit_plan_(std::move(edit_plan)),
@@ -71,17 +71,17 @@ Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
     (void)require_kv_format(cfg_.profile.precision.kv);
 
     if (edit_plan_.is_active()) {
-        if (edit_plan_.kind != edit::Kind::steer) {
+        if (edit_plan_.kind != weights::edit::Kind::steer) {
             throw std::invalid_argument(
                 "nemochonk: --ablate is not supported on NemoChonk models");
         }
-        for (const edit::Visit& v : edit_plan_.attn) {
+        for (const weights::edit::Visit& v : edit_plan_.attn) {
             if (v.is_active()) {
                 throw std::invalid_argument(
                     "nemochonk: attention-branch steering is not supported on NemoChonk models");
             }
         }
-        for (const edit::Visit& v : edit_plan_.mlp) {
+        for (const weights::edit::Visit& v : edit_plan_.mlp) {
             if (v.has_ablation()) {
                 throw std::invalid_argument(
                     "nemochonk: --ablate is not supported on NemoChonk models");

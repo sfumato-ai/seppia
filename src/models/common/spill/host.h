@@ -3,7 +3,7 @@
 #include "core/checked.h"
 #include "core/os.h"
 #include "mem/layout.h"
-#include "seppia/expert_types.h"
+#include "seppia/weights.h"
 #include "weights/repack.h"
 #include "seppia/weights.h"
 
@@ -34,7 +34,7 @@ inline constexpr int k_spill_prefill_stage_wave_slots = 48;
 inline constexpr std::size_t k_spill_pe128_tail_tokens = 256;
 inline constexpr std::size_t k_spill_planes = 8;
 
-constexpr const void* expert_plane_ptr(const kernels::Expert& ex, std::size_t plane) noexcept {
+constexpr const void* expert_plane_ptr(const weights::Expert& ex, std::size_t plane) noexcept {
     switch (plane) {
         case 0: return ex.w13;
         case 1: return ex.w13_scale;
@@ -48,7 +48,7 @@ constexpr const void* expert_plane_ptr(const kernels::Expert& ex, std::size_t pl
     }
 }
 
-constexpr void set_expert_plane_ptr(kernels::Expert& ex, std::size_t plane,
+constexpr void set_expert_plane_ptr(weights::Expert& ex, std::size_t plane,
                                     const void* ptr) noexcept {
     switch (plane) {
         case 0: ex.w13 = ptr; break;
@@ -63,7 +63,7 @@ constexpr void set_expert_plane_ptr(kernels::Expert& ex, std::size_t plane,
     }
 }
 
-constexpr bool is_shared_exl3_w13_suh(const kernels::Expert& ex) noexcept {
+constexpr bool is_shared_exl3_w13_suh(const weights::Expert& ex) noexcept {
     return ex.w13_format == weights::QuantFormat::exl3 &&
            (ex.exl3_flags & weights::k_exl3_flag_shared_w13_suh) != 0u;
 }
@@ -162,7 +162,7 @@ constexpr bool supports_cpu_miss_compute_layer(weights::QuantFormat w13_fmt,
         }
         return true;
     };
-    const int up_rows = kernels::w13_rows(gate_up, inter);
+    const int up_rows = weights::w13_rows(gate_up, inter);
     return check_matrix(w13_fmt, true, up_rows, hidden, exl3_w13_bits) &&
            check_matrix(w2_fmt, false, hidden, inter, exl3_w2_bits);
 }
@@ -377,9 +377,9 @@ constexpr UpActMode resolve_up_act_mode(weights::GateUpLayout layout,
 float eval_up_act_host(UpActMode mode, float gate, float up, float swiglu_limit,
                        float act_clamp, bool is_exl3 = false) noexcept;
 
-std::size_t required_expert_plane_bytes(const kernels::Expert& ex, const kernels::MoeShape& shape,
+std::size_t required_expert_plane_bytes(const weights::Expert& ex, const weights::MoeShape& shape,
                                         std::size_t plane) noexcept;
-void validate_expert_planes(const kernels::Expert& ex, const kernels::MoeShape& shape,
+void validate_expert_planes(const weights::Expert& ex, const weights::MoeShape& shape,
                             const std::array<std::size_t, k_spill_planes>& plane_strides,
                             bool require_shared_w13_suh);
 
@@ -391,8 +391,8 @@ struct HostSpanMapping {
 static_assert(std::is_trivially_copyable_v<HostSpanMapping>);
 
 bool resolve_host_expert_planes(std::span<const HostSpanMapping> mappings,
-                                const kernels::Expert& dev_expert, const kernels::MoeShape& shape,
-                                kernels::Expert& host_expert_out,
+                                const weights::Expert& dev_expert, const weights::MoeShape& shape,
+                                weights::Expert& host_expert_out,
                                 std::array<std::size_t, k_spill_planes>& plane_strides_out);
 
 using weights::repack_mxfp4_even_odd_to_col_g32;
@@ -531,11 +531,11 @@ class ExpertPool {
     ExpertPool(ExpertPool&&) = delete;
     ExpertPool& operator=(ExpertPool&&) = delete;
 
-    void run_layer(const kernels::Expert& host_expert, const kernels::MoeShape& shape,
+    void run_layer(const weights::Expert& host_expert, const weights::MoeShape& shape,
                    const std::array<std::size_t, k_spill_planes>& plane_strides, int rows,
                    std::span<const int32_t> ids_host, std::span<const float> x_host,
                    std::span<float> out_host);
-    void run_layer(const kernels::Expert& host_expert, const kernels::MoeShape& shape,
+    void run_layer(const weights::Expert& host_expert, const weights::MoeShape& shape,
                    std::size_t w13_stride_bytes, std::size_t w2_stride_bytes, int rows,
                    std::span<const int32_t> ids_host, std::span<const float> x_host,
                    std::span<float> out_host);

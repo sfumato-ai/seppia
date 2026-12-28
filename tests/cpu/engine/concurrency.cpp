@@ -1593,14 +1593,14 @@ void test_wave2a_host_predicates_and_perf_notes_stress() {
                     failures.fetch_add(1, std::memory_order_relaxed);
                 }
                 if (!weights::wgemm_q8_supported_shape(
-                        kernels::QuantFormat::q6_k, kernels::GateUpLayout::interleaved, true,
+                        weights::QuantFormat::q6_k, weights::GateUpLayout::interleaved, true,
                         (i % 64) + 1, 512, 2048)) {
                     failures.fetch_add(1, std::memory_order_relaxed);
                 }
                 const int m = (i % 64) + 1;
                 const bool s8 = weights::supports_s8tc_decode_shape(
-                    kernels::QuantFormat::iq4_xs, kernels::QuantFormat::iq4_xs,
-                    kernels::GateUpLayout::interleaved, m, 2048, 512, 256, 8);
+                    weights::QuantFormat::iq4_xs, weights::QuantFormat::iq4_xs,
+                    weights::GateUpLayout::interleaved, m, 2048, 512, 256, 8);
                 if (s8 != (m > 1)) failures.fetch_add(1, std::memory_order_relaxed);
                 const int b = models::bucket_mtp_batch_slots((i % 16) + 1);
                 if (b < 1 || b > 16) failures.fetch_add(1, std::memory_order_relaxed);
@@ -1853,12 +1853,12 @@ void test_wave_u_contracts_tsan() {
                 for (int iter = 0; iter < 512; ++iter) {
                     const int k = ((t + iter) & 1) ? 10 : 16;
                     weights::Expert ex{};
-                    ex.w13_format = kernels::QuantFormat::mxfp4;
-                    ex.w2_format = kernels::QuantFormat::mxfp4;
-                    ex.w13_layout = kernels::ExpertLayout::row_major;
-                    ex.w2_layout = kernels::ExpertLayout::row_major;
-                    ex.gate_up = kernels::GateUpLayout::split;
-                    kernels::MoeShape sh{};
+                    ex.w13_format = weights::QuantFormat::mxfp4;
+                    ex.w2_format = weights::QuantFormat::mxfp4;
+                    ex.w13_layout = weights::ExpertLayout::row_major;
+                    ex.w2_layout = weights::ExpertLayout::row_major;
+                    ex.gate_up = weights::GateUpLayout::split;
+                    weights::MoeShape sh{};
                     sh.hidden = 2048;
                     sh.inter = 1024;
                     sh.experts = 512;

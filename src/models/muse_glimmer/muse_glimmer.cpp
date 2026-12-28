@@ -29,7 +29,7 @@
 namespace seppia::models::muse_glimmer {
 namespace {
 
-std::unique_ptr<models::Model> make_model(const RuntimeConfig& cfg, edit::Plan edit_plan) {
+std::unique_ptr<models::Model> make_model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan) {
     return std::make_unique<Model>(cfg, std::move(edit_plan));
 }
 
@@ -55,7 +55,7 @@ int pick_solo_tree_nodes(const draft::Drafter& drafter) noexcept {
 
 void register_family() { models::register_factory(ArchFamily::muse_glimmer, &make_model); }
 
-Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
+Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
     : cfg_(cfg),
       model_(cfg.model.hidden > 0 ? cfg.model : default_model_config()),
       edit_plan_(std::move(edit_plan)),

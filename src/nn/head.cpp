@@ -3,10 +3,13 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "cuda/check.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/topk_lm_head.h"
 #include "kernels/norm/norm.h"
 #include "nn/internal.h"
+
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <optional>
@@ -15,7 +18,6 @@
 namespace seppia::nn {
 
 namespace {
-constexpr int k_head_strip_max_rows = 128;
 constexpr int k_head_vocab_strip_rows = 16384;
 
 std::optional<weights::Dense> slice_head_vocab_strip(const weights::Dense& w, int row_off,
@@ -245,8 +247,17 @@ void LmHead::forward(Ctx& c, Tensor<const Bf16> x, Tensor<float> logits) const {
                 const int dequant_rows_n = use_vocab_strip ? k_head_vocab_strip_rows : vocab_size();
                 auto w_dequant =
                     need_dequant ? c.alloc<Bf16>(dequant_rows_n, in_features()) : Tensor<Bf16>{};
+                auto x_aligned =
+                    !x_aligned16 ? c.alloc<Bf16>(x.rows, in_features()) : Tensor<Bf16>{};
                 auto blas_ws = c.alloc_ws(blas_workspace_bytes);
                 if (c.is_measuring()) return;
+
+                const void* x_ptr = x.data;
+                if (!x_aligned16) {
+                    CUDA_CHECK(cudaMemcpyAsync(x_aligned.data, x.data, x.numel() * sizeof(Bf16),
+                                               cudaMemcpyDeviceToDevice, c.stream));
+                    x_ptr = x_aligned.data;
+                }
 
                 if (use_vocab_strip) {
                     perf::state().note("head_dequant_fallback",
@@ -256,7 +267,7 @@ void LmHead::forward(Ctx& c, Tensor<const Bf16> x, Tensor<float> logits) const {
                         const auto sub = slice_head_vocab_strip(w, off, chunk);
                         SEPPIA_CHECK(sub.has_value(), "nn::LmHead: failed to slice vocab strip");
                         kernels::dense::dequant_rows(*sub, w_dequant.data, c.stream);
-                        kernels::blas::bf16_gemm(x.data, in_features(), w_dequant.data,
+                        kernels::blas::bf16_gemm(x_ptr, in_features(), w_dequant.data,
                                                  in_features(), logits.data + off, vocab_size(),
                                                  true, x.rows, chunk, in_features(), blas_ws.data,
                                                  blas_ws.bytes, c.stream, p.prefill_gemm, f.sms);
@@ -272,7 +283,7 @@ void LmHead::forward(Ctx& c, Tensor<const Bf16> x, Tensor<float> logits) const {
                     kernels::dense::dequant_rows(w, w_dequant.data, c.stream);
                     w_bf16 = w_dequant.data;
                 }
-                kernels::blas::bf16_gemm(x.data, in_features(), w_bf16, in_features(), logits.data,
+                kernels::blas::bf16_gemm(x_ptr, in_features(), w_bf16, in_features(), logits.data,
                                          vocab_size(), true, x.rows, vocab_size(), in_features(),
                                          blas_ws.data, blas_ws.bytes, c.stream, p.prefill_gemm,
                                          f.sms);

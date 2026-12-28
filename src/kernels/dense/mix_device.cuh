@@ -26,7 +26,7 @@ struct MixKernelArgs {
     const float* const* blocks;
     const float* base;
     const float* write;
-    edit::Visit visit;
+    weights::edit::Visit visit;
     float* partial;
     const float* queries;
     const float* norm_w;
@@ -163,7 +163,7 @@ __device__ __forceinline__ void mix_token(const MixKernelArgs& a, int m, float* 
     auto ch = [t](int u) { return 4 * (t + u * Threads); };
 
     const bool has_abl = HasEdit && a.visit.has_ablation() && a.visit.ablation_dir != nullptr;
-    const bool has_det = HasEdit && has_abl && a.visit.ablation == edit::AblationKind::detected &&
+    const bool has_det = HasEdit && has_abl && a.visit.ablation == weights::edit::AblationKind::detected &&
                          a.visit.ablation_detector != nullptr;
     const bool has_steer = HasEdit && a.visit.has_steer();
 
@@ -596,7 +596,7 @@ __device__ __forceinline__ void router_dot_finish(const RouterL2Args& rt, int ra
     }
 }
 
-inline bool has_visit_edit(const edit::Visit& v) noexcept {
+inline bool has_visit_edit(const weights::edit::Visit& v) noexcept {
     return (v.has_ablation() && v.ablation_dir != nullptr) || v.has_steer();
 }
 

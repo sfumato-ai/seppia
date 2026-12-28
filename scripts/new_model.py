@@ -426,13 +426,13 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         "};\n\n"
         "class Model final : public models::Model {\n"
         "  public:\n"
-        "    Model(const RuntimeConfig& cfg, edit::Plan edit_plan);\n"
+        "    Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan);\n"
         "    ~Model() override = default;\n\n"
         "    const ModelConfig& config() const noexcept override { return cfg_.model; }\n"
         "    const gpu::Facts& facts() const noexcept override { return cfg_.facts; }\n"
         "    const gpu::Paths& paths() const noexcept override { return cfg_.profile.precision.paths; }\n"
         "    Stream stream() const noexcept override { return stream_.get(); }\n"
-        "    const edit::Plan& edit_plan() const noexcept override { return edit_plan_; }\n"
+        "    const weights::edit::Plan& edit_plan() const noexcept override { return edit_plan_; }\n"
         "    const weights::Policy& resolved_policy() const noexcept override { return cfg_.policy; }\n"
         "    uint64_t model_hash() const noexcept override { return 0; }\n"
         "    std::string_view family_name() const noexcept override { return k_family_name; }\n"
@@ -497,7 +497,7 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         f"    const float* decode_logits(int32_t token_id, int pos_tokens) override;{spec_decl}\n\n"
         "  private:\n"
         "    RuntimeConfig cfg_{};\n"
-        "    edit::Plan edit_plan_{};\n"
+        "    weights::edit::Plan edit_plan_{};\n"
         "    cuda::OwnedStream stream_{};\n"
         "    draft::Drafter* bound_drafter_ = nullptr;\n"
         "    Weights weights_{};\n"
@@ -511,7 +511,7 @@ def _family_cpp(spec: ScaffoldSpec) -> str:
     f = spec.family
     is_moe = "true" if spec.is_moe else "false"
     body = f"""\
-        Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
+        Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
             : cfg_(cfg), edit_plan_(std::move(edit_plan)), stream_(cuda::OwnedStream::create()) {{
             load_weights();
             init_state();
@@ -521,7 +521,7 @@ def _family_cpp(spec: ScaffoldSpec) -> str:
 
         void register_family() {{
             register_factory(ArchFamily::{f},
-                             [](const RuntimeConfig& cfg, edit::Plan edit_plan)
+                             [](const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
                                  -> std::unique_ptr<models::Model> {{
                                  return std::make_unique<Model>(cfg, std::move(edit_plan));
                              }});

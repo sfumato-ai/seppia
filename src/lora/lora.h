@@ -277,17 +277,10 @@ struct FactorLayout {
     std::size_t stage_bytes = 0;
 };
 
-using AdapterFiles = std::span<const std::pair<std::filesystem::path, float>>;
-
-Stack open_folded(AdapterFiles adapters, std::span<const Linear> linears,
-                  const AliasTable* aliases = nullptr);
 FactorLayout factor_layout(const Stack& stack);
 Stack open(std::span<const File> files, std::span<const Linear> linears,
            const AliasTable* aliases = nullptr);
 const Linear* active_linear(const Stack& stack, std::string_view key) noexcept;
-inline bool has_entries(const Stack& stack, std::string_view key) noexcept {
-    return active_linear(stack, key) != nullptr;
-}
 bool has_bias_entries(const Stack& stack, std::string_view key) noexcept;
 std::vector<std::string> matched_targets(const Stack& stack);
 void verify_all_applied(const Stack& stack, const std::unordered_set<std::string>& applied,
@@ -307,8 +300,7 @@ void fold_bias(const Stack& stack, std::string_view key, std::span<float> host_b
 
 Factors rebase(Factors f, std::uintptr_t old_base, std::uintptr_t new_base) noexcept;
 uint64_t hash(const Factors& f) noexcept;
-uint64_t hash_files(uint64_t seed,
-                    std::span<const std::pair<std::filesystem::path, float>> loras) noexcept;
+uint64_t hash_files(uint64_t seed, std::span<const File> loras) noexcept;
 bool try_slice_factors(std::span<const Factors> src, int row_begin, int count,
                        std::vector<Factors>& dst);
 uint32_t seed_of(std::string_view key) noexcept;

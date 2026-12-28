@@ -967,9 +967,10 @@ bool test_inkling2_decode_paged_smem_alignment(GpuContext& ctx, Rng& rng) {
         const std::vector<float> h_cv =
             rand_f32(static_cast<std::size_t>(k_slots) * 3 * k_kv_dim, 0.2f);
         const int total_pages = k_slots * k_pages_per_slot;
-        const std::size_t k_page_b = kv::k_bytes(fmt, k_page_tokens);
-        const std::size_t v_page_b = kv::v_bytes(fmt, k_page_tokens);
-        const std::size_t aux_page_b = kv::aux_bytes(fmt, k_page_tokens);
+        const ModelConfig kv_cfg = ModelConfig::inkling2_mini();
+        const std::size_t k_page_b = kv::k_bytes(fmt, k_page_tokens, kv_cfg);
+        const std::size_t v_page_b = kv::v_bytes(fmt, k_page_tokens, kv_cfg);
+        const std::size_t aux_page_b = kv::aux_bytes(fmt, k_page_tokens, kv_cfg);
         DeviceArray<uint8_t> d_k(static_cast<std::size_t>(total_pages) * k_page_b);
         DeviceArray<uint8_t> d_v(static_cast<std::size_t>(total_pages) * v_page_b);
         DeviceArray<uint8_t> d_aux(std::max<std::size_t>(
@@ -1122,12 +1123,13 @@ bool test_inkling2_decode_paged_multirow_and_lb_parity(GpuContext& ctx, Rng& rng
     const std::array<kv::Format, 4> fmts = {
         kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::k8v4};
     for (kv::Format fmt : fmts) {
-        const std::size_t k_page_b = kv::k_bytes(fmt, k_page_tokens);
-        const std::size_t v_page_b = kv::v_bytes(fmt, k_page_tokens);
+        const ModelConfig kv_cfg = ModelConfig::inkling2_mini();
+        const std::size_t k_page_b = kv::k_bytes(fmt, k_page_tokens, kv_cfg);
+        const std::size_t v_page_b = kv::v_bytes(fmt, k_page_tokens, kv_cfg);
         const int cap_toks = k_pages_per_slot * k_page_tokens;
 
-        DeviceArray<uint8_t> d_k_solo(kv::k_bytes(fmt, cap_toks));
-        DeviceArray<uint8_t> d_v_solo(kv::v_bytes(fmt, cap_toks));
+        DeviceArray<uint8_t> d_k_solo(kv::k_bytes(fmt, cap_toks, kv_cfg));
+        DeviceArray<uint8_t> d_v_solo(kv::v_bytes(fmt, cap_toks, kv_cfg));
         d_k_solo.zero();
         d_v_solo.zero();
         attn::PackKv pk{};
@@ -3053,9 +3055,10 @@ bool test_inkling2_decode_paged_wide_rows(GpuContext& ctx, Rng& rng, bool fast) 
              : std::vector<kv::Format>{kv::Format::bf16, kv::Format::fp8, kv::Format::int8,
                                        kv::Format::k8v4, kv::Format::seal4};
     for (kv::Format fmt : full_fmts) {
-        const std::size_t k_page_b = kv::k_bytes(fmt, k_page_tokens);
-        const std::size_t v_page_b = kv::v_bytes(fmt, k_page_tokens);
-        const std::size_t aux_page_b = kv::aux_bytes(fmt, k_page_tokens);
+        const ModelConfig kv_cfg = ModelConfig::inkling2_mini();
+        const std::size_t k_page_b = kv::k_bytes(fmt, k_page_tokens, kv_cfg);
+        const std::size_t v_page_b = kv::v_bytes(fmt, k_page_tokens, kv_cfg);
+        const std::size_t aux_page_b = kv::aux_bytes(fmt, k_page_tokens, kv_cfg);
         const bool is_sealed = kv::is_sealed(fmt);
         const std::size_t sink_elems =
             static_cast<std::size_t>(k_kv_heads) * kv::k_seal_sink_tokens * k_head_dim;

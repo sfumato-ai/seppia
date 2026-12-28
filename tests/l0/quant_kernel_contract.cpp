@@ -1056,13 +1056,14 @@ void test_kv_all12_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
         for (float& v : rv) v = round_bf16_f32(static_cast<float>(rng.normal() * 0.5));
         DeviceArray<uint16_t> drk(to_bf16(rk)), drv(to_bf16(rv));
 
-        DeviceArray<uint8_t> dk(kv::k_bytes(fmt, cap));
-        DeviceArray<uint8_t> dv(kv::v_bytes(fmt, cap));
-        DeviceArray<uint8_t> daux(std::max<std::size_t>(kv::aux_bytes(fmt, cap), 16u));
-        DeviceArray<uint16_t> dks(sealed ? kv::seal_sink_visit_bytes() / 2 : 16u);
-        DeviceArray<uint16_t> dvs(sealed ? kv::seal_sink_visit_bytes() / 2 : 16u);
-        DeviceArray<uint16_t> dkw(sealed ? kv::seal_win_visit_bytes() / 2 : 16u);
-        DeviceArray<uint16_t> dvw(sealed ? kv::seal_win_visit_bytes() / 2 : 16u);
+        const ModelConfig kv_cfg = ModelConfig::inkling2_mini();
+        DeviceArray<uint8_t> dk(kv::k_bytes(fmt, cap, kv_cfg));
+        DeviceArray<uint8_t> dv(kv::v_bytes(fmt, cap, kv_cfg));
+        DeviceArray<uint8_t> daux(std::max<std::size_t>(kv::aux_bytes(fmt, cap, kv_cfg), 16u));
+        DeviceArray<uint16_t> dks(sealed ? kv::seal_sink_visit_bytes(kv_cfg) / 2 : 16u);
+        DeviceArray<uint16_t> dvs(sealed ? kv::seal_sink_visit_bytes(kv_cfg) / 2 : 16u);
+        DeviceArray<uint16_t> dkw(sealed ? kv::seal_win_visit_bytes(kv_cfg) / 2 : 16u);
+        DeviceArray<uint16_t> dvw(sealed ? kv::seal_win_visit_bytes(kv_cfg) / 2 : 16u);
 
         attn::PackKv pk{};
         pk.format = fmt;

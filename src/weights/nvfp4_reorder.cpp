@@ -3,8 +3,8 @@
 #include "core/check.h"
 #include "core/convert.h"
 #include "core/os.h"
-#include "kernels/common/iq_grids.h"
-#include "kernels/common/quant_blocks.cuh"
+#include "weights/iq_grids.h"
+#include "weights/quant_blocks.h"
 #include "weights/layout.h"
 
 #include <algorithm>
@@ -33,8 +33,8 @@ void dequant_blocks_32(const uint8_t* src, int cols, float* out, const char* wha
     require_divisible(cols, 32, what);
     const int nb = cols / 32;
     for (int i = 0; i < nb; ++i) {
-        const BlockT blk = kernels::load_block_unaligned<BlockT>(src, static_cast<std::size_t>(i));
-        kernels::dequant_block(blk, out + std::size_t(i) * 32);
+        const BlockT blk = load_block_unaligned<BlockT>(src, static_cast<std::size_t>(i));
+        dequant_block(blk, out + std::size_t(i) * 32);
     }
 }
 
@@ -43,8 +43,8 @@ void dequant_blocks_64(const uint8_t* src, int cols, float* out, const char* wha
     require_divisible(cols, 64, what);
     const int nb = cols / 64;
     for (int i = 0; i < nb; ++i) {
-        const BlockT blk = kernels::load_block_unaligned<BlockT>(src, static_cast<std::size_t>(i));
-        kernels::dequant_block(blk, out + std::size_t(i) * 64);
+        const BlockT blk = load_block_unaligned<BlockT>(src, static_cast<std::size_t>(i));
+        dequant_block(blk, out + std::size_t(i) * 64);
     }
 }
 
@@ -53,8 +53,8 @@ void dequant_blocks_256(const uint8_t* src, int cols, float* out, const char* wh
     require_divisible(cols, 256, what);
     const int nb = cols / 256;
     for (int i = 0; i < nb; ++i) {
-        const BlockT blk = kernels::load_block_unaligned<BlockT>(src, static_cast<std::size_t>(i));
-        kernels::dequant_block(blk, out + std::size_t(i) * 256);
+        const BlockT blk = load_block_unaligned<BlockT>(src, static_cast<std::size_t>(i));
+        dequant_block(blk, out + std::size_t(i) * 256);
     }
 }
 
@@ -63,8 +63,8 @@ void dequant_q4_1(const uint8_t* src, int cols, float* out) {
     const int nb = cols / 32;
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = src + std::size_t(i) * 20;
-        const float d = f16_to_f32(kernels::load_u16_unaligned(blk));
-        const float m = f16_to_f32(kernels::load_u16_unaligned(blk + 2));
+        const float d = f16_to_f32(load_u16_unaligned(blk));
+        const float m = f16_to_f32(load_u16_unaligned(blk + 2));
         const uint8_t* qs = blk + 4;
         float* y = out + std::size_t(i) * 32;
         for (int j = 0; j < 16; ++j) {
@@ -79,8 +79,8 @@ void dequant_q4_k(const uint8_t* src, int cols, float* out) {
     const int nb = cols / 256;
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = src + std::size_t(i) * 144;
-        const float d = f16_to_f32(kernels::load_u16_unaligned(blk));
-        const float dmin = f16_to_f32(kernels::load_u16_unaligned(blk + 2));
+        const float d = f16_to_f32(load_u16_unaligned(blk));
+        const float dmin = f16_to_f32(load_u16_unaligned(blk + 2));
         const uint8_t* scales = blk + 4;
         const uint8_t* q = blk + 16;
         float* y = out + std::size_t(i) * 256;
@@ -88,10 +88,10 @@ void dequant_q4_k(const uint8_t* src, int cols, float* out) {
         for (int j = 0; j < 256; j += 64) {
             uint8_t sc = 0;
             uint8_t m = 0;
-            kernels::decode_k4_scale_min(is + 0, scales, sc, m);
+            decode_k4_scale_min(is + 0, scales, sc, m);
             const float d1 = d * static_cast<float>(sc);
             const float m1 = dmin * static_cast<float>(m);
-            kernels::decode_k4_scale_min(is + 1, scales, sc, m);
+            decode_k4_scale_min(is + 1, scales, sc, m);
             const float d2 = d * static_cast<float>(sc);
             const float m2 = dmin * static_cast<float>(m);
             for (int l = 0; l < 32; ++l) {
@@ -111,8 +111,8 @@ void dequant_q5_k(const uint8_t* src, int cols, float* out) {
     const int nb = cols / 256;
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = src + std::size_t(i) * 176;
-        const float d = f16_to_f32(kernels::load_u16_unaligned(blk));
-        const float dmin = f16_to_f32(kernels::load_u16_unaligned(blk + 2));
+        const float d = f16_to_f32(load_u16_unaligned(blk));
+        const float dmin = f16_to_f32(load_u16_unaligned(blk + 2));
         const uint8_t* scales = blk + 4;
         const uint8_t* qh = blk + 16;
         const uint8_t* ql = blk + 48;
@@ -123,10 +123,10 @@ void dequant_q5_k(const uint8_t* src, int cols, float* out) {
         for (int j = 0; j < 256; j += 64) {
             uint8_t sc = 0;
             uint8_t m = 0;
-            kernels::decode_k4_scale_min(is + 0, scales, sc, m);
+            decode_k4_scale_min(is + 0, scales, sc, m);
             const float d1 = d * static_cast<float>(sc);
             const float m1 = dmin * static_cast<float>(m);
-            kernels::decode_k4_scale_min(is + 1, scales, sc, m);
+            decode_k4_scale_min(is + 1, scales, sc, m);
             const float d2 = d * static_cast<float>(sc);
             const float m2 = dmin * static_cast<float>(m);
             for (int l = 0; l < 32; ++l) {
@@ -153,7 +153,7 @@ void dequant_q6_k(const uint8_t* src, int cols, float* out) {
         const uint8_t* ql = blk;
         const uint8_t* qh = blk + 128;
         const uint8_t* sc = blk + 192;
-        const float d = f16_to_f32(kernels::load_u16_unaligned(blk + 208));
+        const float d = f16_to_f32(load_u16_unaligned(blk + 208));
         float* y = out + std::size_t(i) * 256;
         for (int n = 0; n < 256; n += 128) {
             for (int l = 0; l < 32; ++l) {
@@ -179,8 +179,8 @@ void dequant_iq4_xs(const uint8_t* src, int cols, float* out) {
     const int nb = cols / 256;
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = src + std::size_t(i) * 136;
-        const float d = f16_to_f32(kernels::load_u16_unaligned(blk));
-        const uint16_t scales_h = kernels::load_u16_unaligned(blk + 2);
+        const float d = f16_to_f32(load_u16_unaligned(blk));
+        const uint16_t scales_h = load_u16_unaligned(blk + 2);
         const uint8_t* scales_l = blk + 4;
         const uint8_t* qs = blk + 8;
         float* y = out + std::size_t(i) * 256;
@@ -227,19 +227,19 @@ void dequant_iq1_s(const uint8_t* src, int cols, float* out) {
     require_divisible(cols, 256, "dequant_iq1_s");
     const int nb = cols / 256;
     for (int i = 0; i < nb; ++i) {
-        const uint8_t* blk = src + std::size_t(i) * sizeof(kernels::BlockIQ1_S);
-        const float d = f16_to_f32(kernels::load_u16_unaligned(blk));
+        const uint8_t* blk = src + std::size_t(i) * sizeof(BlockIQ1_S);
+        const float d = f16_to_f32(load_u16_unaligned(blk));
         const uint8_t* qs = blk + 2;
         const uint8_t* qh_bytes = blk + 34;
         float* y = out + std::size_t(i) * 256;
         for (int ib = 0; ib < 8; ++ib) {
-            const uint16_t qh = kernels::load_u16_unaligned(qh_bytes + ib * 2);
+            const uint16_t qh = load_u16_unaligned(qh_bytes + ib * 2);
             const float dl = d * static_cast<float>(2 * ((qh >> 12) & 7u) + 1u);
             const float delta = (qh & 0x8000u) ? -0.125f : 0.125f;
             for (int l = 0; l < 4; ++l) {
                 const uint32_t idx = static_cast<uint32_t>(qs[4 * ib + l]) |
                                      ((static_cast<uint32_t>(qh >> (3 * l)) & 7u) << 8);
-                const uint32_t g32 = kernels::iq_tables::k_iq1s_grid[idx];
+                const uint32_t g32 = iq_tables::k_iq1s_grid[idx];
                 for (int j = 0; j < 8; ++j) {
                     y[j] = dl * (static_cast<float>(iq1_grid_elem(g32, j)) + delta);
                 }
@@ -253,11 +253,11 @@ void dequant_iq1_m(const uint8_t* src, int cols, float* out) {
     require_divisible(cols, 256, "dequant_iq1_m");
     const int nb = cols / 256;
     for (int i = 0; i < nb; ++i) {
-        const uint8_t* blk = src + std::size_t(i) * sizeof(kernels::BlockIQ1_M);
+        const uint8_t* blk = src + std::size_t(i) * sizeof(BlockIQ1_M);
         const uint8_t* qs = blk;
         const uint8_t* qh = blk + 32;
         uint16_t sc[4];
-        for (int k = 0; k < 4; ++k) sc[k] = kernels::load_u16_unaligned(blk + 48 + k * 2);
+        for (int k = 0; k < 4; ++k) sc[k] = load_u16_unaligned(blk + 48 + k * 2);
         const uint16_t d_bits = static_cast<uint16_t>(
             (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) | ((sc[2] >> 4) & 0x0F00u) |
             (sc[3] & 0xF000u));
@@ -284,7 +284,7 @@ void dequant_iq1_m(const uint8_t* src, int cols, float* out) {
             };
             for (int l = 0; l < 4; ++l) {
                 const float dl = (l < 2) ? dl0 : dl1;
-                const uint32_t g32 = kernels::iq_tables::k_iq1s_grid[idx[l]];
+                const uint32_t g32 = iq_tables::k_iq1s_grid[idx[l]];
                 for (int j = 0; j < 8; ++j) {
                     y[j] = dl * (static_cast<float>(iq1_grid_elem(g32, j)) + delta[l]);
                 }
@@ -298,21 +298,21 @@ void dequant_iq2_xxs(const uint8_t* src, int cols, float* out) {
     require_divisible(cols, 256, "dequant_iq2_xxs");
     const int nb = cols / 256;
     for (int i = 0; i < nb; ++i) {
-        const uint8_t* blk = src + std::size_t(i) * sizeof(kernels::BlockIQ2_XXS);
-        const float d = f16_to_f32(kernels::load_u16_unaligned(blk));
+        const uint8_t* blk = src + std::size_t(i) * sizeof(BlockIQ2_XXS);
+        const float d = f16_to_f32(load_u16_unaligned(blk));
         const uint8_t* qs = blk + 2;
         float* y = out + std::size_t(i) * 256;
         for (int ib = 0; ib < 8; ++ib) {
-            const uint32_t a0 = kernels::load_u32_unaligned(qs + ib * 8);
-            const uint32_t a1 = kernels::load_u32_unaligned(qs + ib * 8 + 4);
+            const uint32_t a0 = load_u32_unaligned(qs + ib * 8);
+            const uint32_t a1 = load_u32_unaligned(qs + ib * 8 + 4);
             const float db = d * (0.5f + static_cast<float>(a1 >> 28)) * 0.25f;
             for (int l = 0; l < 4; ++l) {
-                const uint64_t g64 = kernels::iq_tables::k_iq2xxs_grid[(a0 >> (8 * l)) & 0xFFu];
-                const uint8_t signs = kernels::iq_tables::k_ksigns_iq2xs[(a1 >> (7 * l)) & 0x7Fu];
+                const uint64_t g64 = iq_tables::k_iq2xxs_grid[(a0 >> (8 * l)) & 0xFFu];
+                const uint8_t signs = iq_tables::k_ksigns_iq2xs[(a1 >> (7 * l)) & 0x7Fu];
                 for (int j = 0; j < 8; ++j) {
                     const float mag = static_cast<float>((g64 >> (8 * j)) & 0xFFu);
                     y[j] = db * mag *
-                           ((signs & kernels::iq_tables::k_kmask_iq2xs[j]) ? -1.0f : 1.0f);
+                           ((signs & iq_tables::k_kmask_iq2xs[j]) ? -1.0f : 1.0f);
                 }
                 y += 8;
             }
@@ -324,8 +324,8 @@ void dequant_iq2_xs(const uint8_t* src, int cols, float* out) {
     require_divisible(cols, 256, "dequant_iq2_xs");
     const int nb = cols / 256;
     for (int i = 0; i < nb; ++i) {
-        const uint8_t* blk = src + std::size_t(i) * sizeof(kernels::BlockIQ2_XS);
-        const float d = f16_to_f32(kernels::load_u16_unaligned(blk));
+        const uint8_t* blk = src + std::size_t(i) * sizeof(BlockIQ2_XS);
+        const float d = f16_to_f32(load_u16_unaligned(blk));
         const uint8_t* qs = blk + 2;
         const uint8_t* scales = blk + 66;
         float* y = out + std::size_t(i) * 256;
@@ -335,13 +335,13 @@ void dequant_iq2_xs(const uint8_t* src, int cols, float* out) {
                 d * (0.5f + static_cast<float>(scales[ib] >> 4)) * 0.25f,
             };
             for (int l = 0; l < 4; ++l) {
-                const uint16_t q = kernels::load_u16_unaligned(qs + (4 * ib + l) * 2);
-                const uint64_t g64 = kernels::iq_tables::k_iq2xs_grid[q & 511u];
-                const uint8_t signs = kernels::iq_tables::k_ksigns_iq2xs[q >> 9];
+                const uint16_t q = load_u16_unaligned(qs + (4 * ib + l) * 2);
+                const uint64_t g64 = iq_tables::k_iq2xs_grid[q & 511u];
+                const uint8_t signs = iq_tables::k_ksigns_iq2xs[q >> 9];
                 for (int j = 0; j < 8; ++j) {
                     const float mag = static_cast<float>((g64 >> (8 * j)) & 0xFFu);
                     y[j] = db[l >> 1] * mag *
-                           ((signs & kernels::iq_tables::k_kmask_iq2xs[j]) ? -1.0f : 1.0f);
+                           ((signs & iq_tables::k_kmask_iq2xs[j]) ? -1.0f : 1.0f);
                 }
                 y += 8;
             }
@@ -353,8 +353,8 @@ void dequant_iq2_s(const uint8_t* src, int cols, float* out) {
     require_divisible(cols, 256, "dequant_iq2_s");
     const int nb = cols / 256;
     for (int i = 0; i < nb; ++i) {
-        const uint8_t* blk = src + std::size_t(i) * sizeof(kernels::BlockIQ2_S);
-        const float d = f16_to_f32(kernels::load_u16_unaligned(blk));
+        const uint8_t* blk = src + std::size_t(i) * sizeof(BlockIQ2_S);
+        const float d = f16_to_f32(load_u16_unaligned(blk));
         const uint8_t* qs = blk + 2;
         const uint8_t* signs_base = blk + 34;
         const uint8_t* qh = blk + 66;
@@ -369,12 +369,12 @@ void dequant_iq2_s(const uint8_t* src, int cols, float* out) {
                 const uint32_t idx =
                     static_cast<uint32_t>(qs[4 * ib + l]) |
                     ((static_cast<uint32_t>(qh[ib]) << (8 - 2 * l)) & 0x300u);
-                const uint64_t g64 = kernels::iq_tables::k_iq2s_grid[idx];
+                const uint64_t g64 = iq_tables::k_iq2s_grid[idx];
                 const uint8_t s = signs_base[4 * ib + l];
                 for (int j = 0; j < 8; ++j) {
                     const float mag = static_cast<float>((g64 >> (8 * j)) & 0xFFu);
                     y[j] = db[l >> 1] * mag *
-                           ((s & kernels::iq_tables::k_kmask_iq2xs[j]) ? -1.0f : 1.0f);
+                           ((s & iq_tables::k_kmask_iq2xs[j]) ? -1.0f : 1.0f);
                 }
                 y += 8;
             }
@@ -386,23 +386,23 @@ void dequant_iq3_xxs(const uint8_t* src, int cols, float* out) {
     require_divisible(cols, 256, "dequant_iq3_xxs");
     const int nb = cols / 256;
     for (int i = 0; i < nb; ++i) {
-        const uint8_t* blk = src + std::size_t(i) * sizeof(kernels::BlockIQ3_XXS);
-        const float d = f16_to_f32(kernels::load_u16_unaligned(blk));
+        const uint8_t* blk = src + std::size_t(i) * sizeof(BlockIQ3_XXS);
+        const float d = f16_to_f32(load_u16_unaligned(blk));
         const uint8_t* qs = blk + 2;
         const uint8_t* sas = blk + 66;
         float* y = out + std::size_t(i) * 256;
         for (int ib = 0; ib < 8; ++ib) {
-            const uint32_t a = kernels::load_u32_unaligned(sas + ib * 4);
+            const uint32_t a = load_u32_unaligned(sas + ib * 4);
             const float db = d * (0.5f + static_cast<float>(a >> 28)) * 0.5f;
             for (int l = 0; l < 4; ++l) {
-                const uint8_t signs = kernels::iq_tables::k_ksigns_iq2xs[(a >> (7 * l)) & 0x7Fu];
-                const uint32_t g1 = kernels::iq_tables::k_iq3xxs_grid[qs[8 * ib + 2 * l + 0]];
-                const uint32_t g2 = kernels::iq_tables::k_iq3xxs_grid[qs[8 * ib + 2 * l + 1]];
+                const uint8_t signs = iq_tables::k_ksigns_iq2xs[(a >> (7 * l)) & 0x7Fu];
+                const uint32_t g1 = iq_tables::k_iq3xxs_grid[qs[8 * ib + 2 * l + 0]];
+                const uint32_t g2 = iq_tables::k_iq3xxs_grid[qs[8 * ib + 2 * l + 1]];
                 for (int j = 0; j < 4; ++j) {
                     y[j] = db * static_cast<float>((g1 >> (8 * j)) & 0xFFu) *
-                           ((signs & kernels::iq_tables::k_kmask_iq2xs[j]) ? -1.0f : 1.0f);
+                           ((signs & iq_tables::k_kmask_iq2xs[j]) ? -1.0f : 1.0f);
                     y[j + 4] = db * static_cast<float>((g2 >> (8 * j)) & 0xFFu) *
-                               ((signs & kernels::iq_tables::k_kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
+                               ((signs & iq_tables::k_kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
                 }
                 y += 8;
             }
@@ -414,8 +414,8 @@ void dequant_iq3_s(const uint8_t* src, int cols, float* out) {
     require_divisible(cols, 256, "dequant_iq3_s");
     const int nb = cols / 256;
     for (int i = 0; i < nb; ++i) {
-        const uint8_t* blk = src + std::size_t(i) * sizeof(kernels::BlockIQ3_S);
-        const float d = f16_to_f32(kernels::load_u16_unaligned(blk));
+        const uint8_t* blk = src + std::size_t(i) * sizeof(BlockIQ3_S);
+        const float d = f16_to_f32(load_u16_unaligned(blk));
         const uint8_t* qs = blk + 2;
         const uint8_t* qh = blk + 66;
         const uint8_t* signs = blk + 74;
@@ -429,17 +429,17 @@ void dequant_iq3_s(const uint8_t* src, int cols, float* out) {
             const uint32_t qhb = qh[ib];
             for (int l = 0; l < 4; ++l) {
                 const uint32_t g1 =
-                    kernels::iq_tables::k_iq3s_grid[qs[8 * ib + 2 * l + 0] |
+                    iq_tables::k_iq3s_grid[qs[8 * ib + 2 * l + 0] |
                                                     ((qhb << (8 - 2 * l)) & 0x100u)];
                 const uint32_t g2 =
-                    kernels::iq_tables::k_iq3s_grid[qs[8 * ib + 2 * l + 1] |
+                    iq_tables::k_iq3s_grid[qs[8 * ib + 2 * l + 1] |
                                                     ((qhb << (7 - 2 * l)) & 0x100u)];
                 const uint8_t s = signs[4 * ib + l];
                 for (int j = 0; j < 4; ++j) {
                     y[j] = db * static_cast<float>((g1 >> (8 * j)) & 0xFFu) *
-                           ((s & kernels::iq_tables::k_kmask_iq2xs[j]) ? -1.0f : 1.0f);
+                           ((s & iq_tables::k_kmask_iq2xs[j]) ? -1.0f : 1.0f);
                     y[j + 4] = db * static_cast<float>((g2 >> (8 * j)) & 0xFFu) *
-                               ((s & kernels::iq_tables::k_kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
+                               ((s & iq_tables::k_kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
                 }
                 y += 8;
             }
@@ -448,11 +448,11 @@ void dequant_iq3_s(const uint8_t* src, int cols, float* out) {
 }
 
 void dequant_mxfp8_ggml(const uint8_t* src, int cols, float* out) {
-    require_divisible(cols, kernels::k_qk_mxfp8_ggml, "dequant_mxfp8_ggml");
-    const int nb = cols / kernels::k_qk_mxfp8_ggml;
+    require_divisible(cols, k_qk_mxfp8_ggml, "dequant_mxfp8_ggml");
+    const int nb = cols / k_qk_mxfp8_ggml;
     for (int i = 0; i < nb; ++i) {
-        const uint8_t* blk = src + std::size_t(i) * sizeof(kernels::BlockMXFP8);
-        float* y = out + std::size_t(i) * kernels::k_qk_mxfp8_ggml;
+        const uint8_t* blk = src + std::size_t(i) * sizeof(BlockMXFP8);
+        float* y = out + std::size_t(i) * k_qk_mxfp8_ggml;
         for (int sb = 0; sb < 4; ++sb) {
             const float sc = seppia::ue8m0_to_f32(blk[sb]);
             const uint8_t* q = blk + 4 + sb * 32;
@@ -563,11 +563,11 @@ void unpack_mxfp8_ggml_row(const void* src, int cols, uint8_t* out_codes, uint8_
     if (!src || !out_codes || !out_scales) {
         throw std::invalid_argument("unpack_mxfp8_ggml_row: null pointer");
     }
-    require_divisible(cols, kernels::k_qk_mxfp8_ggml, "unpack_mxfp8_ggml_row");
+    require_divisible(cols, k_qk_mxfp8_ggml, "unpack_mxfp8_ggml_row");
     const auto* bytes = static_cast<const uint8_t*>(src);
-    const int nb = cols / kernels::k_qk_mxfp8_ggml;
+    const int nb = cols / k_qk_mxfp8_ggml;
     for (int b = 0; b < nb; ++b) {
-        const uint8_t* blk = bytes + std::size_t(b) * sizeof(kernels::BlockMXFP8);
+        const uint8_t* blk = bytes + std::size_t(b) * sizeof(BlockMXFP8);
         std::memcpy(out_scales + std::size_t(b) * 4u, blk, 4u);
         std::memcpy(out_codes + std::size_t(b) * 128u, blk + 4u, 128u);
     }
@@ -917,28 +917,28 @@ void dequant_row_f32(Storage type, const void* src, int cols, float* out, float 
     const auto* bytes = static_cast<const uint8_t*>(src);
     switch (type) {
         case Storage::q4_0:
-            dequant_blocks_32<kernels::BlockQ4_0>(bytes, cols, out, "dequant_q4_0");
+            dequant_blocks_32<BlockQ4_0>(bytes, cols, out, "dequant_q4_0");
             return;
         case Storage::q4_1:
             dequant_q4_1(bytes, cols, out);
             return;
         case Storage::q5_0:
-            dequant_blocks_32<kernels::BlockQ5_0>(bytes, cols, out, "dequant_q5_0");
+            dequant_blocks_32<BlockQ5_0>(bytes, cols, out, "dequant_q5_0");
             return;
         case Storage::q5_1:
-            dequant_blocks_32<kernels::BlockQ5_1>(bytes, cols, out, "dequant_q5_1");
+            dequant_blocks_32<BlockQ5_1>(bytes, cols, out, "dequant_q5_1");
             return;
         case Storage::q8_0:
-            dequant_blocks_32<kernels::BlockQ8_0>(bytes, cols, out, "dequant_q8_0");
+            dequant_blocks_32<BlockQ8_0>(bytes, cols, out, "dequant_q8_0");
             return;
         case Storage::q2_0:
-            dequant_blocks_64<kernels::BlockQ2_0>(bytes, cols, out, "dequant_q2_0");
+            dequant_blocks_64<BlockQ2_0>(bytes, cols, out, "dequant_q2_0");
             return;
         case Storage::q2_k:
-            dequant_blocks_256<kernels::BlockQ2_K>(bytes, cols, out, "dequant_q2_k");
+            dequant_blocks_256<BlockQ2_K>(bytes, cols, out, "dequant_q2_k");
             return;
         case Storage::q3_k:
-            dequant_blocks_256<kernels::BlockQ3_K>(bytes, cols, out, "dequant_q3_k");
+            dequant_blocks_256<BlockQ3_K>(bytes, cols, out, "dequant_q3_k");
             return;
         case Storage::q4_k:
             dequant_q4_k(bytes, cols, out);
@@ -971,13 +971,13 @@ void dequant_row_f32(Storage type, const void* src, int cols, float* out, float 
             dequant_iq3_s(bytes, cols, out);
             return;
         case Storage::iq4_nl:
-            dequant_blocks_32<kernels::BlockIQ4_NL>(bytes, cols, out, "dequant_iq4_nl");
+            dequant_blocks_32<BlockIQ4_NL>(bytes, cols, out, "dequant_iq4_nl");
             return;
         case Storage::iq4_xs:
             dequant_iq4_xs(bytes, cols, out);
             return;
         case Storage::mxfp4:
-            dequant_blocks_32<kernels::BlockMXFP4>(bytes, cols, out, "dequant_mxfp4");
+            dequant_blocks_32<BlockMXFP4>(bytes, cols, out, "dequant_mxfp4");
             return;
         case Storage::nvfp4_ggml:
             dequant_nvfp4_ggml(bytes, cols, out, global_scale);

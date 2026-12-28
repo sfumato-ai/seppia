@@ -19,7 +19,7 @@
 #include <string>
 #include <string_view>
 
-namespace seppia::weights {
+namespace seppia::weights::edit {
 namespace {
 
 constexpr std::size_t k_vec_align_bytes = 16;
@@ -76,8 +76,8 @@ uint32_t canonical_f32_bits(float v) noexcept {
     return v == 0.0f ? 0u : std::bit_cast<uint32_t>(v);
 }
 
-uint64_t hash_parsed(const ParsedEditPlan& plan) noexcept {
-    if (plan.kind == edit::Kind::none) return 0;
+uint64_t hash_parsed(const ParsedPlan& plan) noexcept {
+    if (plan.kind == Kind::none) return 0;
     const std::size_t hidden_elems = static_cast<std::size_t>(plan.hidden);
     uint64_t h = math::k_fnv1a64_offset;
     auto feed_u8 = [&](uint8_t b) {
@@ -88,7 +88,7 @@ uint64_t hash_parsed(const ParsedEditPlan& plan) noexcept {
         h = math::fnv1a64(&v, sizeof(v), h);
     };
     auto feed_slice = [&](std::size_t off, std::size_t floats) {
-        if (off == k_no_edit_offset) {
+        if (off == k_no_offset) {
             feed_u8(0);
             return;
         }
@@ -102,7 +102,7 @@ uint64_t hash_parsed(const ParsedEditPlan& plan) noexcept {
     feed_u32(static_cast<uint32_t>(plan.attn.size()));
     feed_u32(static_cast<uint32_t>(plan.mlp.size()));
     for (const auto* arr : {&plan.attn, &plan.mlp}) {
-        for (const EditVisitOffsets& vo : *arr) {
+        for (const VisitOffsets& vo : *arr) {
             feed_u8(static_cast<uint8_t>(vo.ablation));
             feed_u32(canonical_f32_bits(vo.steer_alpha));
             feed_slice(vo.ablation_params_off, 4);
@@ -116,7 +116,7 @@ uint64_t hash_parsed(const ParsedEditPlan& plan) noexcept {
 }
 
 void load_ablation_into(const std::filesystem::path& path, const ModelConfig& cfg,
-                        ParsedEditPlan& plan) {
+                        ParsedPlan& plan) {
     const std::size_t visit_count = static_cast<std::size_t>(cfg.effective_visits());
     const std::size_t hidden_elems = static_cast<std::size_t>(cfg.hidden);
     const std::size_t dirs_elems = checked::mul(visit_count, hidden_elems);
@@ -129,7 +129,7 @@ void load_ablation_into(const std::filesystem::path& path, const ModelConfig& cf
             ? 0.0f
             : -std::numeric_limits<float>::max();
 
-    auto load_branch = [&](const std::string& prefix, std::vector<EditVisitOffsets>& target) {
+    auto load_branch = [&](const std::string& prefix, std::vector<VisitOffsets>& target) {
         std::vector<float> dirs =
             read_checked_f32(file, prefix + "_dirs", dirs_elems, "ablation");
         normalize_rows(dirs, visit_count, hidden_elems);
@@ -148,8 +148,8 @@ void load_ablation_into(const std::filesystem::path& path, const ModelConfig& cf
         }
 
         const edit::AblationKind active_kind =
-            is_plain ? edit::AblationKind::plain
-                     : (has_det ? edit::AblationKind::detected : edit::AblationKind::gated);
+            is_plain ? AblationKind::plain
+                     : (has_det ? AblationKind::detected : AblationKind::gated);
 
         for (std::size_t v = 0; v < visit_count; ++v) {
             if (!std::isfinite(weights[v]) || !std::isfinite(offsets[v]) ||
@@ -159,7 +159,7 @@ void load_ablation_into(const std::filesystem::path& path, const ModelConfig& cf
             }
             if (weights[v] == 0.0f) continue;
 
-            EditVisitOffsets& vo = target[v];
+            VisitOffsets& vo = target[v];
             vo.ablation = active_kind;
             const std::array<float, 4> params = {weights[v], offsets[v], floor_val, thresholds[v]};
             vo.ablation_params_off = append_aligned_floats(plan.blob, params.data(), params.size());
@@ -177,7 +177,7 @@ void load_ablation_into(const std::filesystem::path& path, const ModelConfig& cf
 }
 
 void load_steer_into(const std::filesystem::path& path, float steer_scale, const ModelConfig& cfg,
-                     ParsedEditPlan& plan) {
+                     ParsedPlan& plan) {
     if (!std::isfinite(steer_scale)) {
         throw std::invalid_argument("steer: steer_scale must be finite");
     }
@@ -201,7 +201,7 @@ void load_steer_into(const std::filesystem::path& path, float steer_scale, const
         throw std::runtime_error("steer: file must contain attn_vecs/attn_alpha or mlp_vecs/mlp_alpha");
     }
 
-    auto load_branch = [&](const std::string& prefix, std::vector<EditVisitOffsets>& target) {
+    auto load_branch = [&](const std::string& prefix, std::vector<VisitOffsets>& target) {
         const std::vector<float> vecs =
             read_checked_f32(file, prefix + "_vecs", dirs_elems, "steer");
         const std::vector<float> alphas =
@@ -218,7 +218,7 @@ void load_steer_into(const std::filesystem::path& path, float steer_scale, const
             }
             if (effective_alpha == 0.0f) continue;
 
-            EditVisitOffsets& vo = target[v];
+            VisitOffsets& vo = target[v];
             vo.steer_alpha = effective_alpha;
             vo.steer_vec_off =
                 append_aligned_floats(plan.blob, vecs.data() + v * hidden_elems, hidden_elems);
@@ -258,8 +258,8 @@ void validate_cvec_tensor(const gguf::TensorInfo& t, int expected_hidden) {
     }
 }
 
-void load_control_vectors_into(std::span<const edit::ControlVector> cvecs, int layer_start,
-                               int layer_end, const ModelConfig& cfg, ParsedEditPlan& plan) {
+void load_control_vectors_into(std::span<const ControlVector> cvecs, int layer_start,
+                               int layer_end, const ModelConfig& cfg, ParsedPlan& plan) {
     if (layer_start > 0 && layer_end > 0 && layer_start > layer_end) {
         throw std::invalid_argument("control_vector: layer_start must be <= layer_end");
     }
@@ -274,7 +274,7 @@ void load_control_vectors_into(std::span<const edit::ControlVector> cvecs, int l
 
     std::vector<std::vector<double>> accum(static_cast<std::size_t>(n_layers));
 
-    for (const edit::ControlVector& cv : cvecs) {
+    for (const ControlVector& cv : cvecs) {
         if (cv.path.empty()) {
             throw std::invalid_argument("control_vector: empty path");
         }
@@ -320,7 +320,7 @@ void load_control_vectors_into(std::span<const edit::ControlVector> cvecs, int l
         std::vector<double>& acc = accum[static_cast<std::size_t>(il)];
         if (acc.empty()) continue;
 
-        EditVisitOffsets& vo = plan.mlp[static_cast<std::size_t>(il)];
+        VisitOffsets& vo = plan.mlp[static_cast<std::size_t>(il)];
         if (vo.has_steer()) {
             const auto* prev = reinterpret_cast<const float*>(plan.blob.data() + vo.steer_vec_off);
             const double prev_alpha = static_cast<double>(vo.steer_alpha);
@@ -340,7 +340,7 @@ void load_control_vectors_into(std::span<const edit::ControlVector> cvecs, int l
             if (v != 0.0f) any_nonzero = true;
         }
         if (!any_nonzero) {
-            vo.steer_vec_off = k_no_edit_offset;
+            vo.steer_vec_off = k_no_offset;
             vo.steer_alpha = 0.0f;
             continue;
         }
@@ -351,24 +351,24 @@ void load_control_vectors_into(std::span<const edit::ControlVector> cvecs, int l
 
 }
 
-ParsedEditPlan parse_edit(const edit::Settings& settings, const ModelConfig& cfg) {
+ParsedPlan parse(const Settings& settings, const ModelConfig& cfg) {
     const bool has_ablation = settings.ablation_path && !settings.ablation_path->empty();
     const bool has_steer_path = settings.steer_path && !settings.steer_path->empty();
     const bool steer_is_gguf = has_steer_path && is_gguf_path(*settings.steer_path);
 
-    std::vector<edit::ControlVector> cvecs = settings.control_vectors;
+    std::vector<ControlVector> cvecs = settings.control_vectors;
     if (steer_is_gguf) {
-        cvecs.push_back(edit::ControlVector{*settings.steer_path, settings.steer_scale});
+        cvecs.push_back(ControlVector{*settings.steer_path, settings.steer_scale});
     }
 
-    ParsedEditPlan plan{};
+    ParsedPlan plan{};
     if (!has_ablation && !has_steer_path && cvecs.empty()) {
         return plan;
     }
 
     const int visits = cfg.effective_visits();
     if (visits <= 0 || cfg.hidden <= 0) {
-        throw std::invalid_argument("edit::parse: invalid ModelConfig dimensions");
+        throw std::invalid_argument("weights::edit::parse: invalid ModelConfig dimensions");
     }
     plan.hidden = cfg.hidden;
     plan.attn.resize(static_cast<std::size_t>(visits));
@@ -388,20 +388,20 @@ ParsedEditPlan parse_edit(const edit::Settings& settings, const ModelConfig& cfg
     bool any_ablation = false;
     bool any_steer = false;
     for (const auto* arr : {&plan.attn, &plan.mlp}) {
-        for (const EditVisitOffsets& vo : *arr) {
+        for (const VisitOffsets& vo : *arr) {
             if (vo.has_ablation()) any_ablation = true;
             if (vo.has_steer()) any_steer = true;
         }
     }
 
     if (any_ablation && any_steer) {
-        plan.kind = edit::Kind::combined;
+        plan.kind = Kind::combined;
     } else if (any_ablation) {
-        plan.kind = edit::Kind::ablation;
+        plan.kind = Kind::ablation;
     } else if (any_steer) {
-        plan.kind = edit::Kind::steer;
+        plan.kind = Kind::steer;
     } else {
-        plan.kind = edit::Kind::none;
+        plan.kind = Kind::none;
         plan.blob.clear();
     }
 
@@ -409,4 +409,4 @@ ParsedEditPlan parse_edit(const edit::Settings& settings, const ModelConfig& cfg
     return plan;
 }
 
-}
+}  // namespace seppia::weights::edit

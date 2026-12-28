@@ -565,7 +565,7 @@ constexpr Fp8BlockPlanes measure_fp8_block_planes(int num_experts, int inter, in
 }  // namespace
 
 std::uint64_t compute_model_hash(const weights::checkpoint::Bundle& bundle, const weights::Policy& resolved,
-                                 std::span<const std::pair<std::filesystem::path, float>> loras,
+                                 std::span<const lora::File> loras,
                                  std::span<const std::filesystem::path> extra_weights,
                                  std::uint64_t seed, bool allow_partial_trailing) noexcept {
     std::uint64_t h =
@@ -1711,7 +1711,7 @@ weights::Dense Loader::load_dense_stacked(std::span<const StackedPart> parts, in
             bundle_, up_parts, total_rows, cols, heap_, uploader_, stream_, nvfp4_raw_));
     }
 
-    const auto layout = weights::QuantizedProjection::select(
+    const auto layout = weights::QuantizedProjection::pick(
         qparts, cols,
         {.allow_tiles = cfg.allow_s8tc,
          .allow_fp8 = cfg.allow_fp8_repack && cfg.force_fmt != weights::QuantFormat::bf16,

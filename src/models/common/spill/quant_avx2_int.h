@@ -15,7 +15,7 @@ namespace seppia::models::detail::quant {
 namespace {
 namespace avx2_int {
 
-using namespace seppia::kernels::iq_tables;
+using namespace seppia::weights::iq_tables;
 
 enum class IntDotIsa : uint8_t {
     avx2 = 0,

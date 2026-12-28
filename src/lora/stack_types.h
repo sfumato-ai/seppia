@@ -55,6 +55,37 @@ struct SourceFile {
                                        bool swap_halves) const;
 };
 
+struct LoraNames {
+    std::string down;
+    std::string up;
+    std::string mid;
+};
+
+struct KronNames {
+    std::string w1;
+    std::string w2;
+    std::string w1_a;
+    std::string w1_b;
+    std::string w2_a;
+    std::string w2_b;
+    std::string t2;
+};
+
+struct LohaNames {
+    std::string w1_a;
+    std::string w1_b;
+    std::string w2_a;
+    std::string w2_b;
+    std::string t1;
+    std::string t2;
+};
+
+struct DiffNames {
+    std::string delta;
+};
+
+using TensorNames = std::variant<LoraNames, KronNames, LohaNames, DiffNames>;
+
 struct DenseAdapter {
     std::size_t file_idx = 0;
     AdapterKind kind = AdapterKind::lora;
@@ -76,13 +107,7 @@ struct DenseAdapter {
     int c2 = 0;
     int loha_r1 = 0;
     int loha_r2 = 0;
-    std::string t0;
-    std::string t1;
-    std::string t2;
-    std::string t3;
-    std::string t4;
-    std::string t5;
-    std::string t6;
+    TensorNames names;
 };
 
 struct MoeAdapter {
@@ -125,7 +150,7 @@ struct ParsedAdapter {
     ParsedAdapter& operator=(ParsedAdapter&&) noexcept = default;
 };
 
-std::unordered_map<std::string, const Linear*> build_linear_index(std::span<const Linear> linears);
+std::unordered_map<std::string, const Linear*> index_linears(std::span<const Linear> linears);
 ParsedAdapter parse_adapter_file(std::size_t file_idx, const File& file,
                                  const std::unordered_map<std::string, const Linear*>& by_key,
                                  const AliasTable* aliases);

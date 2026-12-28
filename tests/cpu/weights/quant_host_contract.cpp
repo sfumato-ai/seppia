@@ -416,10 +416,11 @@ void verify_kv_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>& pr
         SEPPIA_TEST_CHECK(ms.latent_pos_bytes > 0);
         SEPPIA_TEST_CHECK(ms.page_bytes() > 0);
 
-        const std::size_t b256 = kv::visit_bytes(fmt, 256);
-        const std::size_t b512 = kv::visit_bytes(fmt, 512);
+        const ModelConfig kv_cfg = ModelConfig::inkling2_mini();
+        const std::size_t b256 = kv::visit_bytes(fmt, 256, kv_cfg);
+        const std::size_t b512 = kv::visit_bytes(fmt, 512, kv_cfg);
         SEPPIA_TEST_CHECK(b256 > 0 && b512 >= b256);
-        SEPPIA_TEST_EQ(kv::total_bytes(fmt, 0), std::size_t{0});
+        SEPPIA_TEST_EQ(kv::total_bytes(fmt, 0, kv_cfg), std::size_t{0});
 
         int assertions = 14;
         for (const GpuProfile& gp : profiles) {

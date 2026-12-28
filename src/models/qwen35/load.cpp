@@ -48,7 +48,7 @@ weights::QuantFormat resolve_dense_format(const RuntimeConfig& cfg) {
         perf::state().note_engine("dense_mxfp8_fallback",
                                   "qwen35: dense=mxfp8 requires sm_120a; fell back");
     }
-    return weights::resolve_online_format(fmt, cfg.facts);
+    return weights::pick_online_format(fmt, cfg.facts);
 }
 
 bool try_init_hybrid_spill(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model,
@@ -167,7 +167,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     const bool allow_head_s8tc =
         is_gguf && bundle.contains(head_name) &&
         bundle.require(head_name).storage == weights::Storage::q6_k;
-    const auto head_fmt = weights::resolve_head_format(cfg.policy.head, cfg.facts);
+    const auto head_fmt = weights::pick_head_format(cfg.policy.head, cfg.facts);
     w->lm_head = ld.load_dense(head_name, vocab, hidden,
                                {.force_fmt = head_fmt,
                                 .allow_s8tc = allow_head_s8tc,

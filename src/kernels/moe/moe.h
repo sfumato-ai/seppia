@@ -2,7 +2,6 @@
 
 #include "core/check.h"
 #include "core/math.h"
-#include "seppia/expert_types.h"
 #include "seppia/model_config.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
@@ -29,9 +28,19 @@ inline constexpr int k_max_batch_decode_m = 32;
 inline constexpr std::size_t k_workspace_align_bytes = 256;
 
 using weights::can_split_moe_fill;
+using weights::MoeDecodeCaps;
+using weights::MoeSplitFillCaps;
 using weights::dispatch_moe_s8tc_fmt;
+using weights::Exl3Codebook;
+using weights::Expert;
+using weights::ExpertLayout;
+using weights::GateUpLayout;
 using weights::is_supported_exl3_moe_bits;
 using weights::is_supported_moe_act_layout;
+using weights::k_exl3_flag_moe_strips;
+using weights::k_exl3_flag_shared_w13_suh;
+using weights::k_exl3_flag_strips;
+using weights::k_exl3_mcg_mult;
 using weights::moe_s8tc_block_bytes;
 using weights::moe_s8tc_ql_sub;
 using weights::moe_s8tc_tile_bytes;
@@ -40,24 +49,26 @@ using weights::MoeS8tcTileIQ4_XS;
 using weights::MoeS8tcTileQ2_K;
 using weights::MoeS8tcTileQ3_K;
 using weights::MoeS8tcTileQ4_K;
+using weights::PrefillMissStage;
+using weights::PrefillWaveSource;
+using weights::QuantFormat;
 using weights::s8tc_repack_lane;
 using weights::S8tcU32x2;
 using weights::S8tcU32x4;
-using Shape = MoeShape;
+using Shape = weights::MoeShape;
 using weights::supports_exl3_v2_decode_shape;
 using weights::supports_moe_s8tc;
 using weights::supports_moe_s8tc_gate_up;
 using weights::supports_mxfp4_decode_shape;
 using weights::supports_nvfp4_bf16tc_decode_shape;
 using weights::supports_s8tc_decode_shape;
+using weights::w13_rows;
 
 constexpr int down_tiles(int hidden) noexcept { return weights::moe_down_tiles(hidden); }
 
 constexpr int decode_chunk_limit(const weights::Expert& experts, const Shape& shape,
-                                 bool has_conv = false, bool has_tree_mask = false,
-                                 bool has_lora_up = false, bool has_lora_down = false) noexcept {
-    return weights::moe_decode_chunk_limit(experts, shape, has_conv, has_tree_mask, has_lora_up,
-                                           has_lora_down);
+                                 MoeDecodeCaps caps = {}) noexcept {
+    return weights::moe_decode_chunk_limit(experts, shape, caps);
 }
 
 struct LaunchConfig {

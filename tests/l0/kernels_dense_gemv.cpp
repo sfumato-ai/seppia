@@ -310,7 +310,7 @@ struct MixCase {
     int q = 1;
     bool base = true;
     bool write = true;
-    edit::AblationKind abl = edit::AblationKind::none;
+    weights::edit::AblationKind abl = weights::edit::AblationKind::none;
     float abl_offset = 0.0f;
     float det_thresh = 0.0f;
     float steer_alpha = 0.0f;
@@ -340,7 +340,7 @@ bool test_mix(const GpuContext& ctx, Rng& rng, int m, const MixCase& c) {
     for (float& v : r) v = static_cast<float>(v / std::sqrt(rn));
     const std::vector<float> det = randn(rng, k_h, 0.05), steer = randn(rng, k_h, 0.4);
     const float abl_floor =
-        (c.abl == edit::AblationKind::gated) ? 0.0f : std::numeric_limits<float>::lowest();
+        (c.abl == weights::edit::AblationKind::gated) ? 0.0f : std::numeric_limits<float>::lowest();
     const std::vector<float> params = {0.8f, c.abl_offset, abl_floor, c.det_thresh};
     const std::vector<float> q = randn(rng, sz(c.q, k_h), 0.05),
                              nw = randn(rng, sz(c.q, k_h), 0.1, 1.0),
@@ -356,10 +356,10 @@ bool test_mix(const GpuContext& ctx, Rng& rng, int m, const MixCase& c) {
     args.base = c.base ? dbase.get() : nullptr;
     args.write = c.write ? dwrite.get() : nullptr;
     args.visit.ablation = c.abl;
-    if (c.abl != edit::AblationKind::none) {
+    if (c.abl != weights::edit::AblationKind::none) {
         args.visit.ablation_dir = dr.get();
         args.visit.ablation_params = dparams.get();
-        if (c.abl == edit::AblationKind::detected) args.visit.ablation_detector = ddet.get();
+        if (c.abl == weights::edit::AblationKind::detected) args.visit.ablation_detector = ddet.get();
     }
     if (c.steer_alpha != 0.0f) {
         args.visit.steer_vec = dsteer.get();
@@ -390,13 +390,13 @@ bool test_mix(const GpuContext& ctx, Rng& rng, int m, const MixCase& c) {
         double d = 0.0, dd = 0.0;
         for (int k = 0; k < k_h; ++k) { d += static_cast<double>(y[k]) * r[sz(k)]; dd += static_cast<double>(y[k]) * det[sz(k)]; }
         double coeff = 0.0;
-        if (c.abl == edit::AblationKind::plain || c.abl == edit::AblationKind::gated ||
-            (c.abl == edit::AblationKind::detected && dd > static_cast<double>(params[3]))) {
+        if (c.abl == weights::edit::AblationKind::plain || c.abl == weights::edit::AblationKind::gated ||
+            (c.abl == weights::edit::AblationKind::detected && dd > static_cast<double>(params[3]))) {
             coeff = params[0] * std::max(d - static_cast<double>(params[1]), static_cast<double>(params[2]));
         }
         for (int k = 0; k < k_h; ++k) {
             double v = c.base ? base[sz(i, k_h) + sz(k)] : 0.0;
-            if (c.write) v += (c.abl != edit::AblationKind::none) ? (y[k] - coeff * r[sz(k)]) : y[k];
+            if (c.write) v += (c.abl != weights::edit::AblationKind::none) ? (y[k] - coeff * r[sz(k)]) : y[k];
             if (c.steer_alpha != 0.0f) v += static_cast<double>(c.steer_alpha) * steer[sz(k)];
             ref_nw[sz(i, k_h) + sz(k)] = v;
         }
@@ -3521,9 +3521,9 @@ int main(int argc, char** argv) {
 
         const MixCase mix_cases[] = {
             {.nb = 0, .q = 1, .base = true, .write = false, .bf16 = true},
-            {.nb = 1, .q = 1, .base = true, .write = true, .abl = edit::AblationKind::plain, .partial = true},
-            {.nb = 2, .q = 3, .base = true, .write = true, .abl = edit::AblationKind::gated, .abl_offset = 0.2f, .f32 = true, .partial = true},
-            {.nb = 3, .q = 1, .base = false, .write = true, .abl = edit::AblationKind::detected, .det_thresh = 0.1f, .steer_alpha = 0.5f, .partial = true, .side = true},
+            {.nb = 1, .q = 1, .base = true, .write = true, .abl = weights::edit::AblationKind::plain, .partial = true},
+            {.nb = 2, .q = 3, .base = true, .write = true, .abl = weights::edit::AblationKind::gated, .abl_offset = 0.2f, .f32 = true, .partial = true},
+            {.nb = 3, .q = 1, .base = false, .write = true, .abl = weights::edit::AblationKind::detected, .det_thresh = 0.1f, .steer_alpha = 0.5f, .partial = true, .side = true},
             {.nb = 5, .q = 4, .base = true, .write = true, .steer_alpha = -0.3f, .f32 = true},
         };
         for (int m : {1, 3}) for (const MixCase& mc : mix_cases) ok &= test_mix(ctx, rng, m, mc);

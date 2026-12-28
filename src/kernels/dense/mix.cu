@@ -374,7 +374,7 @@ MixKernelArgs validate_mix_args(const Mix& p) {
     if (a.visit.has_ablation()) {
         SEPPIA_CHECK(a.visit.ablation_dir != nullptr && a.visit.ablation_params != nullptr,
                      "dense::mix: ablation requires ablation_dir and ablation_params");
-        if (a.visit.ablation == edit::AblationKind::detected) {
+        if (a.visit.ablation == weights::edit::AblationKind::detected) {
             SEPPIA_CHECK(a.visit.ablation_detector != nullptr,
                          "dense::mix: detected ablation requires ablation_detector");
         }

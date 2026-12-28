@@ -213,7 +213,7 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
             open_adapters(bundle, model, cfg.loras, cfg.policy.is_embed_host));
     }
 
-    const auto dense_fmt = weights::resolve_online_format(cfg.profile.precision.dense, cfg.facts);
+    const auto dense_fmt = weights::pick_online_format(cfg.profile.precision.dense, cfg.facts);
     const bool dense_fp8_repack = cfg.policy.dense_fp8_repack && cfg.facts.has_fp8;
     const bool allow_nvfp4_lt =
         cfg.facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm();
@@ -281,7 +281,7 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
     const bool allow_head_s8tc =
         ld.is_gguf() && bundle.contains(head_name) &&
         bundle.require(head_name).storage == weights::Storage::q6_k;
-    const auto head_fmt = weights::resolve_head_format(cfg.policy.head, cfg.facts);
+    const auto head_fmt = weights::pick_head_format(cfg.policy.head, cfg.facts);
     w->lm_head = ld.load_dense(head_name, vocab, hidden,
                                DenseLoadConfig{
                                    .force_fmt = head_fmt,
@@ -751,7 +751,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
     cuda::Uploader uploader;
     auto w = std::make_unique<MtpWeights>();
 
-    const auto dense_fmt = weights::resolve_online_format(cfg.profile.precision.dense, cfg.facts);
+    const auto dense_fmt = weights::pick_online_format(cfg.profile.precision.dense, cfg.facts);
     const bool dense_fp8_repack = cfg.policy.dense_fp8_repack && cfg.facts.has_fp8;
     const bool allow_nvfp4_lt =
         cfg.facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm();

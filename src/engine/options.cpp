@@ -439,14 +439,14 @@ std::optional<std::size_t> parse_ple_cache(std::string_view key, std::string_vie
     return parse_auto_off_mib_bytes(key, spec, "empty PLE cache budget", k_max_ram_budget_bytes);
 }
 
-edit::ControlVector parse_control_vector_item(std::string_view key, std::string_view raw,
+weights::edit::ControlVector parse_control_vector_item(std::string_view key, std::string_view raw,
                                               bool require_scale) {
     const PathWithScale parsed = parse_scale_suffix(key, raw, require_scale);
-    return edit::ControlVector{parsed.path, parsed.scale};
+    return weights::edit::ControlVector{parsed.path, parsed.scale};
 }
 
 void append_control_vectors(std::string_view key, std::string_view spec,
-                            std::vector<edit::ControlVector>& out, bool require_scale) {
+                            std::vector<weights::edit::ControlVector>& out, bool require_scale) {
     for (const std::string_view item : parse::split(spec, ',')) {
         out.push_back(parse_control_vector_item(key, item, require_scale));
     }
@@ -947,7 +947,7 @@ void validate_options(const Options& options) {
     if (!std::isfinite(options.edit.steer_scale)) {
         throw std::invalid_argument("--steer-scale must be finite");
     }
-    for (const edit::ControlVector& cv : options.edit.control_vectors) {
+    for (const weights::edit::ControlVector& cv : options.edit.control_vectors) {
         if (cv.path.empty()) {
             throw std::invalid_argument("--control-vector: path must be non-empty");
         }
@@ -1054,10 +1054,10 @@ models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& r
         detected.config.has_mtp || detected.config.num_nextn_predict_layers > 0;
     std::optional<std::filesystem::path> drafter_path =
         discover_drafter_path(resolved, detected, has_drafter, has_embedded_mtp);
-    std::vector<std::pair<std::filesystem::path, float>> probe_loras;
+    std::vector<lora::File> probe_loras;
     probe_loras.reserve(options.loras.size());
     for (const LoraAdapterSpec& lora : options.loras) {
-        probe_loras.emplace_back(lora.path, lora.strength);
+        probe_loras.push_back({lora.path, lora.strength});
     }
     return models::FootprintProbeInput{
         .model_path = options.model_path,
@@ -1212,7 +1212,7 @@ models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
     cfg.ple_cache_bytes = resolved.options.ple_cache_bytes;
     cfg.loras.reserve(resolved.options.loras.size());
     for (const LoraAdapterSpec& lora : resolved.options.loras) {
-        cfg.loras.emplace_back(lora.path, lora.strength);
+        cfg.loras.push_back({lora.path, lora.strength});
     }
     cfg.vision_mode = memory_plan.vision_mode;
     if (cfg.vision_mode != gpu::VisionMode::off && selection.footprint.vision_bytes) {
@@ -1432,7 +1432,7 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     if (!wants_drafter) probe.drafter_path.reset();
     settings.weights_path = probe.drafter_path;
     out.sources = Sources::capture(resolved, probe, vision);
-    out.edit = weights::parse_edit(resolved.options.edit, model);
+    out.edit = weights::edit::parse(resolved.options.edit, model);
     out.has_dflash2_path = settings.weights_path &&
                            dflash2::is_dflash2_checkpoint(*settings.weights_path);
     std::optional<dflash2::Config> dflash2_cfg;

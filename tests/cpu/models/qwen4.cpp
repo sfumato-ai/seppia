@@ -1309,16 +1309,26 @@ void test_spilled_moe_decode_routing_sweep() {
         weights::QuantFormat::iq4_xs, weights::QuantFormat::q4_k, weights::GateUpLayout::split, 8,
         q4::k_hidden, q4::k_moe_inter, k_exp, k_tk);
     SEPPIA_TEST_CHECK(q4_s8tc);
-    SEPPIA_TEST_CHECK(kernels::moe::can_split_moe_fill(8, 96, k_exp, 2, q4_s8tc, true, false));
-    SEPPIA_TEST_CHECK(kernels::moe::can_split_moe_fill(5, 0, k_exp, 2, q4_s8tc, true, false));
-    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(1, 96, k_exp, 2, q4_s8tc, true, false));
-    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(16, 96, k_exp, 2, q4_s8tc, true, false));
-    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(8, k_exp, k_exp, 2, q4_s8tc, true, false));
-    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(8, 96, k_exp, 1, q4_s8tc, true, false));
-    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(8, 96, k_exp, 4, q4_s8tc, true, false));
-    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(8, 96, k_exp, 2, false, true, false));
-    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(8, 96, k_exp, 2, q4_s8tc, false, false));
-    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(8, 96, k_exp, 2, q4_s8tc, true, true));
+    SEPPIA_TEST_CHECK(kernels::moe::can_split_moe_fill(
+        8, 96, k_exp, 2, {.fused_s8tc = q4_s8tc, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(kernels::moe::can_split_moe_fill(
+        5, 0, k_exp, 2, {.fused_s8tc = q4_s8tc, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        1, 96, k_exp, 2, {.fused_s8tc = q4_s8tc, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        16, 96, k_exp, 2, {.fused_s8tc = q4_s8tc, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        8, k_exp, k_exp, 2, {.fused_s8tc = q4_s8tc, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        8, 96, k_exp, 1, {.fused_s8tc = q4_s8tc, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        8, 96, k_exp, 4, {.fused_s8tc = q4_s8tc, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        8, 96, k_exp, 2, {.fused_s8tc = false, .aux_ready = true, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        8, 96, k_exp, 2, {.fused_s8tc = q4_s8tc, .aux_ready = false, .pdl = false}));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
+        8, 96, k_exp, 2, {.fused_s8tc = q4_s8tc, .aux_ready = true, .pdl = true}));
     SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(true, 1, 32, false, 256, 0, k_exp, k_tk));
     SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 16, 32, false, 256, 0, k_exp, k_tk));
     SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 16, 32, true, 19, 64, k_exp, k_tk));
@@ -1376,39 +1386,39 @@ void test_qwen4_mtp_window_and_batch_keys() {
     SEPPIA_TEST_CHECK(!weights::supports_q8_tc_gemm_shape(q8_bad_cols, sm86));
 
     SEPPIA_TEST_CHECK(weights::wgemm_q8_supported_shape(
-        kernels::QuantFormat::q6_k, kernels::GateUpLayout::interleaved, true, 17, 512, 2048));
+        weights::QuantFormat::q6_k, weights::GateUpLayout::interleaved, true, 17, 512, 2048));
     SEPPIA_TEST_CHECK(weights::wgemm_q8_supported_shape(
-        kernels::QuantFormat::q3_k, kernels::GateUpLayout::split, true, 64, 512, 256));
+        weights::QuantFormat::q3_k, weights::GateUpLayout::split, true, 64, 512, 256));
     SEPPIA_TEST_CHECK(weights::wgemm_q8_supported_shape(
-        kernels::QuantFormat::q8_0, kernels::GateUpLayout::interleaved, false, 33, 256, 128));
+        weights::QuantFormat::q8_0, weights::GateUpLayout::interleaved, false, 33, 256, 128));
     SEPPIA_TEST_CHECK(!weights::wgemm_q8_supported_shape(
-        kernels::QuantFormat::q8_0, kernels::GateUpLayout::nongated, true, 33, 256, 256));
+        weights::QuantFormat::q8_0, weights::GateUpLayout::nongated, true, 33, 256, 256));
     SEPPIA_TEST_CHECK(weights::wgemm_q8_supported_shape(
-        kernels::QuantFormat::mxfp4, kernels::GateUpLayout::split, true, 33, 3072, 4096, true));
+        weights::QuantFormat::mxfp4, weights::GateUpLayout::split, true, 33, 3072, 4096, true));
     SEPPIA_TEST_CHECK(weights::wgemm_q8_supported_shape(
-        kernels::QuantFormat::mxfp4, kernels::GateUpLayout::interleaved, true, 33, 3072, 4096,
+        weights::QuantFormat::mxfp4, weights::GateUpLayout::interleaved, true, 33, 3072, 4096,
         true));
     SEPPIA_TEST_CHECK(weights::wgemm_q8_supported_shape(
-        kernels::QuantFormat::mxfp4, kernels::GateUpLayout::nongated, true, 33, 1536, 4096,
+        weights::QuantFormat::mxfp4, weights::GateUpLayout::nongated, true, 33, 1536, 4096,
         false));
     SEPPIA_TEST_CHECK(!weights::wgemm_q8_supported_shape(
-        kernels::QuantFormat::mxfp4, kernels::GateUpLayout::nongated, true, 33, 1536, 4096, true));
+        weights::QuantFormat::mxfp4, weights::GateUpLayout::nongated, true, 33, 1536, 4096, true));
     SEPPIA_TEST_CHECK(!weights::wgemm_q8_supported_shape(
-        kernels::QuantFormat::mxfp4, kernels::GateUpLayout::split, true, 33, 3072, 4096, false));
+        weights::QuantFormat::mxfp4, weights::GateUpLayout::split, true, 33, 3072, 4096, false));
     SEPPIA_TEST_CHECK(weights::wgemm_q8_supported_shape(
-        kernels::QuantFormat::mxfp4, kernels::GateUpLayout::interleaved, false, 33, 4096, 1536,
+        weights::QuantFormat::mxfp4, weights::GateUpLayout::interleaved, false, 33, 4096, 1536,
         false));
     SEPPIA_TEST_CHECK(!weights::wgemm_q8_supported_shape(
-        kernels::QuantFormat::mxfp4, kernels::GateUpLayout::split, true, 33, 3072, 192, true));
+        weights::QuantFormat::mxfp4, weights::GateUpLayout::split, true, 33, 3072, 192, true));
     SEPPIA_TEST_CHECK(weights::supports_s8tc_decode_shape(
-        kernels::QuantFormat::iq4_xs, kernels::QuantFormat::iq4_xs,
-        kernels::GateUpLayout::interleaved, 64, 2048, 512, 256, 8));
+        weights::QuantFormat::iq4_xs, weights::QuantFormat::iq4_xs,
+        weights::GateUpLayout::interleaved, 64, 2048, 512, 256, 8));
     SEPPIA_TEST_CHECK(!weights::supports_s8tc_decode_shape(
-        kernels::QuantFormat::iq4_xs, kernels::QuantFormat::iq4_xs,
-        kernels::GateUpLayout::interleaved, 65, 2048, 512, 256, 8));
+        weights::QuantFormat::iq4_xs, weights::QuantFormat::iq4_xs,
+        weights::GateUpLayout::interleaved, 65, 2048, 512, 256, 8));
     SEPPIA_TEST_CHECK(!weights::supports_s8tc_decode_shape(
-        kernels::QuantFormat::iq4_xs, kernels::QuantFormat::iq4_xs,
-        kernels::GateUpLayout::nongated, 32, 2048, 512, 256, 8));
+        weights::QuantFormat::iq4_xs, weights::QuantFormat::iq4_xs,
+        weights::GateUpLayout::nongated, 32, 2048, 512, 256, 8));
 
     SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(0), 1);
     SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(1), 1);

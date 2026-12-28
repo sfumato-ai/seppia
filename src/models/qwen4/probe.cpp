@@ -217,7 +217,7 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
                 name.find(".hc_ffn_") != std::string_view::npos) {
                 if (f32_vector(name)) return weights::vector_planes<float>(src.numel());
                 if (bf16_projection(name) || is_qwen4_bf16_projection(name)) return tensor.encoded();
-                const auto fmt = weights::resolve_head_format(input.profile.precision.dense, input.facts);
+                const auto fmt = weights::pick_head_format(input.profile.precision.dense, input.facts);
                 return tensor.stacked(fmt, false);
             }
             if (name.ends_with(".input_mix_weight_down.weight") ||
@@ -228,7 +228,7 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
                                                        ".block_inject_weight.weight"});
                 if (combined && tensor.weight.rows == 0) return {};
                 if (!combined && name.ends_with(".block_inject_weight.weight")) return tensor.encoded();
-                const auto fmt = weights::resolve_head_format(input.profile.precision.dense, input.facts);
+                const auto fmt = weights::pick_head_format(input.profile.precision.dense, input.facts);
                 return tensor.stacked(fmt, false);
             }
         }

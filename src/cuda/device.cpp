@@ -128,7 +128,7 @@ Facts read(int device_index) {
     if (os::k_is_windows) {
         CUDA_CHECK(cudaDeviceGetAttribute(&tcc_driver, cudaDevAttrTccDriver, device_index));
     }
-    f.is_wddm = resolve_is_wddm(os::k_is_windows, os::is_wsl(), f.is_unified_memory, tcc_driver);
+    f.is_wddm = is_wddm_driver(os::k_is_windows, os::is_wsl(), f.is_unified_memory, tcc_driver);
 
     int coop = 0;
     CUDA_CHECK(cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, device_index));
@@ -143,7 +143,7 @@ Facts read(int device_index) {
     const int max_cluster =
         (f.cc() >= 90 && cluster_attr != 0) ? cuda::detail::max_potential_cluster_size() : 0;
 
-    compute_facts_flags(
+    fill_facts_flags(
         f, FactsFlagInput{
                .cc_major = f.cc_major,
                .cc_minor = f.cc_minor,

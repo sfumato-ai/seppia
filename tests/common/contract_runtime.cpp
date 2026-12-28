@@ -20,7 +20,9 @@ LiveStats init_contract_stats(const ContractConfig& cfg) {
     if (st.ready_s <= 0.0) st.ready_s = 0.05;
     if (st.precision_name.empty()) st.precision_name = "int8+nvfp4+k8v4";
     if (st.dense_summary.empty()) st.dense_summary = "int8";
-    if (st.kv_bytes == 0) st.kv_bytes = kv::total_bytes(st.kv_format, cfg.max_ctx_tokens);
+    if (st.kv_bytes == 0) {
+        st.kv_bytes = kv::total_bytes(st.kv_format, cfg.max_ctx_tokens, ModelConfig::inkling2_mini());
+    }
     st.max_ctx_tokens = cfg.max_ctx_tokens;
     if (st.prefill_chunk_tokens == 0) st.prefill_chunk_tokens = 2048;
     st.has_vision = cfg.has_vision;

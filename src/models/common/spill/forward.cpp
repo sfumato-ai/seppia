@@ -229,7 +229,7 @@ double probe_pool_cpu_gflops(ExpertPool& pool, const SpillLayerSpec& desc,
             best_sec = std::min(best_sec, sec);
         }
         const double w13_r = static_cast<double>(
-            kernels::w13_rows(desc.host_experts.gate_up, desc.shape.inter));
+            weights::w13_rows(desc.host_experts.gate_up, desc.shape.inter));
         const double flops_per_expert =
             2.0 * static_cast<double>(rows) * (w13_r + static_cast<double>(desc.shape.inter)) *
             static_cast<double>(desc.shape.hidden);
@@ -765,7 +765,7 @@ struct SpillMoe::Impl final : weights::PrefillWaveSource {
         prefetch_prefill_bank(bank, target_layer, target_wave);
     }
 
-    kernels::Expert prepare_prefill_wave(int layer_idx, int wave_idx, Stream compute_stream) {
+    weights::Expert prepare_prefill_wave(int layer_idx, int wave_idx, Stream compute_stream) {
         cuda::DeviceGuard dev_guard(cfg.device_id);
         prefill.stream = compute_stream;
 
@@ -790,8 +790,8 @@ struct SpillMoe::Impl final : weights::PrefillWaveSource {
         return build_staged_expert_view(lr, bank);
     }
 
-    kernels::Expert build_staged_expert_view(const LayerRuntime& lr, int bank) const noexcept {
-        kernels::Expert staged = lr.desc.host_experts;
+    weights::Expert build_staged_expert_view(const LayerRuntime& lr, int bank) const noexcept {
+        weights::Expert staged = lr.desc.host_experts;
         for (std::size_t p = 0; p < k_spill_planes; ++p) {
             if (p == 1u && lr.shared_w13_suh_dev.data() != nullptr) {
                 staged.w13_scale = lr.shared_w13_suh_dev.data();
@@ -1154,7 +1154,7 @@ SpillMoe::PrefillGuard& SpillMoe::PrefillGuard::operator=(PrefillGuard&& other) 
     return *this;
 }
 
-kernels::PrefillMissStage SpillMoe::PrefillGuard::stage_layer(int layer_index,
+weights::PrefillMissStage SpillMoe::PrefillGuard::stage_layer(int layer_index,
                                                               Stream compute_stream) {
     SEPPIA_CHECK(is_staged_ && owner_ != nullptr && owner_->impl_ != nullptr,
                  "SpillMoe::PrefillGuard::stage_layer: guard is not staged");
@@ -1165,7 +1165,7 @@ kernels::PrefillMissStage SpillMoe::PrefillGuard::stage_layer(int layer_index,
 
     const auto& lr = impl.layers[static_cast<std::size_t>(layer_index)];
     const int waves = impl.layer_wave_count(layer_index);
-    kernels::PrefillMissStage st{};
+    weights::PrefillMissStage st{};
     if (waves == 1) {
         st.staged_experts = impl.prepare_prefill_wave(layer_index, 0, compute_stream);
     } else {
@@ -1326,7 +1326,7 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
     const std::size_t l0_slab = sum_plane_strides(l0_desc.plane_strides);
     const std::size_t l0_weights =
         static_cast<std::size_t>(
-            kernels::w13_rows(l0_desc.host_experts.gate_up, l0_desc.shape.inter) +
+            weights::w13_rows(l0_desc.host_experts.gate_up, l0_desc.shape.inter) +
             l0_desc.shape.inter) *
         static_cast<std::size_t>(l0_desc.shape.hidden);
     CrossoverInput cin{};
@@ -1535,13 +1535,13 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
     return out;
 }
 
-kernels::Expert SpillMoe::layer_gpu_view(int layer_index) const noexcept {
+weights::Expert SpillMoe::layer_gpu_view(int layer_index) const noexcept {
     if (impl_ == nullptr || layer_index < 0 ||
         static_cast<std::size_t>(layer_index) >= impl_->layers.size()) {
         return {};
     }
     const Impl::LayerRuntime& lr = impl_->layers[static_cast<std::size_t>(layer_index)];
-    kernels::Expert view = lr.desc.host_experts;
+    weights::Expert view = lr.desc.host_experts;
     for (std::size_t p = 0; p < k_spill_planes; ++p) {
         if (void* dev_p = lr.plane_dev_base(p); dev_p != nullptr) {
             set_expert_plane_ptr(view, p, dev_p);
@@ -2364,8 +2364,8 @@ bool SpillMoe::is_fallback_vmm() const noexcept {
 }
 
 bool resolve_pinned_host_experts(std::span<const cuda::PinnedHost> pinned,
-                                 const kernels::Expert& dev_expert, const kernels::MoeShape& shape,
-                                 kernels::Expert& host_expert_out,
+                                 const weights::Expert& dev_expert, const weights::MoeShape& shape,
+                                 weights::Expert& host_expert_out,
                                  std::array<std::size_t, k_spill_planes>& plane_strides_out) {
     std::vector<HostSpanMapping> mappings;
     mappings.reserve(pinned.size() * 2u);
@@ -2393,7 +2393,7 @@ bool resolve_pinned_host_experts(std::span<const cuda::PinnedHost> pinned,
 }
 
 std::unique_ptr<SpillMoe> try_create_pinned_hybrid_spill(
-    const gpu::MemoryPlan& plan, const kernels::MoeShape& shape,
+    const gpu::MemoryPlan& plan, const weights::MoeShape& shape,
     std::span<const cuda::PinnedHost> moe_pinned, std::span<const PinnedSpillLayerBinding> layers,
     bool use_vmm, const gpu::Facts& facts, Stream stream, std::string_view log_prefix) {
     if (plan.resolved_spill_mode != SpillMode::hybrid || !plan.has_spilled_experts ||

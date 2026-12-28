@@ -928,7 +928,7 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
     rcfg.cap_ctx_tokens = 512;
     rcfg.use_cuda_graphs = true;
 
-    models::deepseek::Model rt(rcfg, edit::Plan{});
+    models::deepseek::Model rt(rcfg, weights::edit::Plan{});
     const models::BatchSpec bs0 = rt.batch_spec();
     SEPPIA_TEST_EQ(bs0.branch_mode, models::BranchMode::checkpointed);
     SEPPIA_TEST_EQ(bs0.page_tokens, 16);

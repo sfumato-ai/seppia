@@ -103,6 +103,6 @@ struct WeightNames {
 };
 
 lora::Stack open_adapters(const ArchParams& arch, const WeightNames& names,
-                          lora::AdapterFiles files);
+                          std::span<const lora::File> files);
 
 }  // namespace seppia::models::muse_glimmer

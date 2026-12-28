@@ -419,8 +419,9 @@ bool run_tree_case(const GpuContext& ctx, Rng& rng, const std::string& name, kv:
     std::vector<uint8_t> k_init_bytes;
     std::vector<uint8_t> v_init_bytes;
     if (low_bit) {
-        const std::size_t kb = kv::k_bytes(fmt, rows);
-        const std::size_t vb = kv::v_bytes(fmt, rows);
+        const ModelConfig kv_cfg = ModelConfig::inkling2_mini();
+        const std::size_t kb = kv::k_bytes(fmt, rows, kv_cfg);
+        const std::size_t vb = kv::v_bytes(fmt, rows, kv_cfg);
         DeviceArray<uint8_t> dk_tmp(kb);
         DeviceArray<uint8_t> dv_tmp(vb);
         if (p0 > 0) {

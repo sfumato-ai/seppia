@@ -288,7 +288,7 @@ namespace seppia::models {
 
 std::uint64_t compute_model_hash(
     const weights::checkpoint::Bundle& bundle, const weights::Policy& resolved,
-    std::span<const std::pair<std::filesystem::path, float>> loras = {},
+    std::span<const lora::File> loras = {},
     std::span<const std::filesystem::path> extra_weights = {}, std::uint64_t seed = 0,
     bool allow_partial_trailing = false) noexcept;
 
@@ -363,7 +363,7 @@ class Loader {
     std::uint32_t read_exl3_bad_count() const;
 
     bool has_lora(std::string_view name) const noexcept {
-        return lora_stack_ != nullptr && lora::has_entries(*lora_stack_, name);
+        return lora_stack_ != nullptr && lora::active_linear(*lora_stack_, name) != nullptr;
     }
 
     void flush();

@@ -352,7 +352,7 @@ void test_probe_standard_footprint_unconditional_folded_layout() {
     };
     auto open_adapters = [&](const weights::checkpoint::Bundle&) {
         const std::array<lora::Linear, 1> linears{{{"blk.0.attn_q.weight", k_rows, k_cols}}};
-        return lora::open_folded(in.loras, linears);
+        return lora::open(in.loras, linears);
     };
 
     const gpu::ModelFootprint fp = models::probe_standard_footprint(

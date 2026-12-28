@@ -298,7 +298,7 @@ void test_fused_parity_sparsity_and_slices() {
         for (float& v : x_all) v = rng.uniform(0.05f, 0.35f);
 
         for (float clamp_v : clamps) {
-            kernels::MoeShape shape{};
+            weights::MoeShape shape{};
             shape.hidden = k_hidden;
             shape.inter = k_inter;
             shape.experts = k_experts;
@@ -307,18 +307,18 @@ void test_fused_parity_sparsity_and_slices() {
             shape.act = Activation::squared_relu_tanh;
             shape.act_clamp = clamp_v;
 
-            kernels::Expert ex_row{};
+            weights::Expert ex_row{};
             ex_row.w13 = w1_all.data();
             ex_row.w2 = w2_row_all.data();
-            ex_row.w13_format = kernels::QuantFormat::mxfp4;
-            ex_row.w2_format = kernels::QuantFormat::mxfp4;
-            ex_row.gate_up = kernels::GateUpLayout::nongated;
-            ex_row.w13_layout = kernels::ExpertLayout::row_major;
-            ex_row.w2_layout = kernels::ExpertLayout::row_major;
+            ex_row.w13_format = weights::QuantFormat::mxfp4;
+            ex_row.w2_format = weights::QuantFormat::mxfp4;
+            ex_row.gate_up = weights::GateUpLayout::nongated;
+            ex_row.w13_layout = weights::ExpertLayout::row_major;
+            ex_row.w2_layout = weights::ExpertLayout::row_major;
 
-            kernels::Expert ex_col = ex_row;
+            weights::Expert ex_col = ex_row;
             ex_col.w2 = w2_col_all.data();
-            ex_col.w2_layout = kernels::ExpertLayout::mxfp4_col_g32;
+            ex_col.w2_layout = weights::ExpertLayout::mxfp4_col_g32;
 
             for (CpuMoeIsa isa : isas) {
                 ExpertPoolPlan plan1{};
@@ -433,26 +433,26 @@ void test_v2_header_and_ro_gguf_mmap_fallback_guard() {
     seppia::perf::state().reset();
     bool noted = false;
     SEPPIA_TEST_EQ(
-        nemochonk::resolve_spilled_mxfp4_w2_layout(true, false, kernels::QuantFormat::mxfp4,
-                                                   kernels::QuantFormat::mxfp4, 768, 4096, noted),
-        kernels::ExpertLayout::mxfp4_col_g32);
+        nemochonk::resolve_spilled_mxfp4_w2_layout(true, false, weights::QuantFormat::mxfp4,
+                                                   weights::QuantFormat::mxfp4, 768, 4096, noted),
+        weights::ExpertLayout::mxfp4_col_g32);
     SEPPIA_TEST_CHECK(!noted);
 
     SEPPIA_TEST_EQ(
-        nemochonk::resolve_spilled_mxfp4_w2_layout(false, true, kernels::QuantFormat::mxfp4,
-                                                   kernels::QuantFormat::mxfp4, 768, 4096, noted),
-        kernels::ExpertLayout::mxfp4_col_g32);
+        nemochonk::resolve_spilled_mxfp4_w2_layout(false, true, weights::QuantFormat::mxfp4,
+                                                   weights::QuantFormat::mxfp4, 768, 4096, noted),
+        weights::ExpertLayout::mxfp4_col_g32);
     SEPPIA_TEST_CHECK(!noted);
 
     SEPPIA_TEST_EQ(
-        nemochonk::resolve_spilled_mxfp4_w2_layout(true, true, kernels::QuantFormat::mxfp4,
-                                                   kernels::QuantFormat::mxfp4, 768, 4096, noted),
-        kernels::ExpertLayout::row_major);
+        nemochonk::resolve_spilled_mxfp4_w2_layout(true, true, weights::QuantFormat::mxfp4,
+                                                   weights::QuantFormat::mxfp4, 768, 4096, noted),
+        weights::ExpertLayout::row_major);
     SEPPIA_TEST_CHECK(noted);
     SEPPIA_TEST_EQ(
-        nemochonk::resolve_spilled_mxfp4_w2_layout(true, true, kernels::QuantFormat::mxfp4,
-                                                   kernels::QuantFormat::mxfp4, 768, 4096, noted),
-        kernels::ExpertLayout::row_major);
+        nemochonk::resolve_spilled_mxfp4_w2_layout(true, true, weights::QuantFormat::mxfp4,
+                                                   weights::QuantFormat::mxfp4, 768, 4096, noted),
+        weights::ExpertLayout::row_major);
 
     std::size_t note_hits = 0;
     {
@@ -467,7 +467,7 @@ void test_v2_header_and_ro_gguf_mmap_fallback_guard() {
     seppia::test::TempDir tmp("seppia_v2_mxfp4_hdr");
     nemochonk::RepackedMxfp4Header hdr{};
     SEPPIA_TEST_EQ(hdr.version, uint32_t{2});
-    SEPPIA_TEST_EQ(hdr.w2_layout, static_cast<uint32_t>(kernels::ExpertLayout::mxfp4_col_g32));
+    SEPPIA_TEST_EQ(hdr.w2_layout, static_cast<uint32_t>(weights::ExpertLayout::mxfp4_col_g32));
     hdr.num_layers = 2;
     hdr.experts = 4;
     hdr.fingerprint = 0xCAFEBABE12345678ULL;
@@ -494,7 +494,7 @@ void test_v2_header_and_ro_gguf_mmap_fallback_guard() {
     write_hdr(p_v1, h_v1);
 
     nemochonk::RepackedMxfp4Header h_row = hdr;
-    h_row.w2_layout = static_cast<uint32_t>(kernels::ExpertLayout::row_major);
+    h_row.w2_layout = static_cast<uint32_t>(weights::ExpertLayout::row_major);
     write_hdr(p_row, h_row);
 
     os::MappedFile mf_v2(p_v2);
@@ -533,7 +533,7 @@ void test_8thread_tsan_stress_and_speedup_bench() {
     std::vector<float> x_host(static_cast<std::size_t>(4) * k_hidden);
     for (float& v : x_host) v = rng.uniform(0.05f, 0.30f);
 
-    kernels::MoeShape shape{};
+    weights::MoeShape shape{};
     shape.hidden = k_hidden;
     shape.inter = k_inter;
     shape.experts = k_experts;
@@ -542,18 +542,18 @@ void test_8thread_tsan_stress_and_speedup_bench() {
     shape.act = Activation::squared_relu_tanh;
     shape.act_clamp = 7.0f;
 
-    kernels::Expert ex_row{};
+    weights::Expert ex_row{};
     ex_row.w13 = w1_all.data();
     ex_row.w2 = w2_row_all.data();
-    ex_row.w13_format = kernels::QuantFormat::mxfp4;
-    ex_row.w2_format = kernels::QuantFormat::mxfp4;
-    ex_row.gate_up = kernels::GateUpLayout::nongated;
-    ex_row.w13_layout = kernels::ExpertLayout::row_major;
-    ex_row.w2_layout = kernels::ExpertLayout::row_major;
+    ex_row.w13_format = weights::QuantFormat::mxfp4;
+    ex_row.w2_format = weights::QuantFormat::mxfp4;
+    ex_row.gate_up = weights::GateUpLayout::nongated;
+    ex_row.w13_layout = weights::ExpertLayout::row_major;
+    ex_row.w2_layout = weights::ExpertLayout::row_major;
 
-    kernels::Expert ex_col = ex_row;
+    weights::Expert ex_col = ex_row;
     ex_col.w2 = w2_col_all.data();
-    ex_col.w2_layout = kernels::ExpertLayout::mxfp4_col_g32;
+    ex_col.w2_layout = weights::ExpertLayout::mxfp4_col_g32;
 
     ExpertPoolPlan plan8{};
     plan8.worker_count = 8;
@@ -748,25 +748,25 @@ void test_8thread_tsan_stress_and_speedup_bench() {
 void test_heterogeneous_w13_mxfp4_w2_layout_stays_row_major() {
     seppia::perf::state().reset();
     bool noted = false;
-    const kernels::ExpertLayout resolved = nemochonk::resolve_spilled_mxfp4_w2_layout(
-        true, false, kernels::QuantFormat::iq3_xxs, kernels::QuantFormat::mxfp4, 768, 4096,
+    const weights::ExpertLayout resolved = nemochonk::resolve_spilled_mxfp4_w2_layout(
+        true, false, weights::QuantFormat::iq3_xxs, weights::QuantFormat::mxfp4, 768, 4096,
         noted);
-    SEPPIA_TEST_EQ(resolved, kernels::ExpertLayout::row_major);
+    SEPPIA_TEST_EQ(resolved, weights::ExpertLayout::row_major);
     SEPPIA_TEST_CHECK(!noted);
 
     SEPPIA_TEST_EQ(
-        nemochonk::resolve_spilled_mxfp4_w2_layout(true, true, kernels::QuantFormat::iq3_xxs,
-                                                   kernels::QuantFormat::mxfp4, 768, 4096, noted),
-        kernels::ExpertLayout::row_major);
+        nemochonk::resolve_spilled_mxfp4_w2_layout(true, true, weights::QuantFormat::iq3_xxs,
+                                                   weights::QuantFormat::mxfp4, 768, 4096, noted),
+        weights::ExpertLayout::row_major);
     SEPPIA_TEST_CHECK(!noted);
 
     SEPPIA_TEST_EQ(
-        nemochonk::resolve_spilled_mxfp4_w2_layout(false, false, kernels::QuantFormat::q4_k,
-                                                   kernels::QuantFormat::mxfp4, 768, 4096, noted),
-        kernels::ExpertLayout::row_major);
+        nemochonk::resolve_spilled_mxfp4_w2_layout(false, false, weights::QuantFormat::q4_k,
+                                                   weights::QuantFormat::mxfp4, 768, 4096, noted),
+        weights::ExpertLayout::row_major);
     SEPPIA_TEST_CHECK(!noted);
 
-    const kernels::MoeShape shape{
+    const weights::MoeShape shape{
         .hidden = 768,
         .inter = 4096,
         .experts = 2,
@@ -776,12 +776,12 @@ void test_heterogeneous_w13_mxfp4_w2_layout_stays_row_major() {
         .act = Activation::squared_relu_tanh,
         .act_clamp = 7.0f,
     };
-    kernels::Expert ex{};
-    ex.w13_format = kernels::QuantFormat::iq3_xxs;
-    ex.w13_layout = kernels::ExpertLayout::row_major;
-    ex.w2_format = kernels::QuantFormat::mxfp4;
+    weights::Expert ex{};
+    ex.w13_format = weights::QuantFormat::iq3_xxs;
+    ex.w13_layout = weights::ExpertLayout::row_major;
+    ex.w2_format = weights::QuantFormat::mxfp4;
     ex.w2_layout = resolved;
-    ex.gate_up = kernels::GateUpLayout::nongated;
+    ex.gate_up = weights::GateUpLayout::nongated;
 
     const std::size_t w13_bytes = required_expert_plane_bytes(ex, shape, 0u);
     const std::size_t w2_bytes = required_expert_plane_bytes(ex, shape, 3u);
@@ -799,8 +799,8 @@ void test_heterogeneous_w13_mxfp4_w2_layout_stays_row_major() {
 
     validate_expert_planes(ex, shape, plane_strides, true);
 
-    kernels::Expert bad_ex = ex;
-    bad_ex.w2_layout = kernels::ExpertLayout::mxfp4_col_g32;
+    weights::Expert bad_ex = ex;
+    bad_ex.w2_layout = weights::ExpertLayout::mxfp4_col_g32;
     SEPPIA_TEST_THROWS(validate_expert_planes(bad_ex, shape, plane_strides, true),
                        std::runtime_error);
 }

@@ -520,7 +520,7 @@ void run_u5_lora_tenant_isolation(const LawConfig& cfg, MatrixLedger& ledger) {
             rc.model_path = cfg.model_path;
             rc.profile.precision.kv = kv_fmt;
             rc.loras.push_back({*cfg.lora_a_path, 1.0f});
-            SEPPIA_TEST_THROWS((void)models::open_model(rc, edit::Plan{}), std::invalid_argument);
+            SEPPIA_TEST_THROWS((void)models::open_model(rc, weights::edit::Plan{}), std::invalid_argument);
             ledger.record_negative("M1", fam->name, "U5_reject_unsupported_lora",
                                    RejectionKind::exception, 1);
         }

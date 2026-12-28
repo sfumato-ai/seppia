@@ -550,6 +550,13 @@ commit_full_seal_slots_kernel(CommitFullKvSlots args, uint32_t zero_opaque) {
     pdl_launch_dependents();
 }
 
+constexpr ModelConfig paged_kv_cfg() noexcept {
+    ModelConfig cfg{};
+    cfg.kv_heads = k_hkv;
+    cfg.head_dim = k_d;
+    return cfg;
+}
+
 }  // namespace
 
 void pack_kv_paged_impl(const PackKvPaged& args, Stream stream) {
@@ -558,12 +565,13 @@ void pack_kv_paged_impl(const PackKvPaged& args, Stream stream) {
     SEPPIA_CHECK(args.k && args.v && args.block_table && args.max_pages > 0 && args.k_cache &&
                      args.v_cache,
                  "attn::pack_kv_paged: null pointer");
+    constexpr ModelConfig k_kv_cfg = paged_kv_cfg();
     const int64_t ks = args.k_page_stride_bytes > 0
                            ? args.k_page_stride_bytes
-                           : static_cast<int64_t>(kv::k_bytes(args.format, k_pg_page));
+                           : static_cast<int64_t>(kv::k_bytes(args.format, k_pg_page, k_kv_cfg));
     const int64_t vs = args.v_page_stride_bytes > 0
                            ? args.v_page_stride_bytes
-                           : static_cast<int64_t>(kv::v_bytes(args.format, k_pg_page));
+                           : static_cast<int64_t>(kv::v_bytes(args.format, k_pg_page, k_kv_cfg));
     auto cu_stream = static_cast<cudaStream_t>(stream);
     const int blocks = math::ceil_div(args.tokens * k_hkv, 8);
     if (args.format == kv::Format::bf16) {
@@ -597,7 +605,7 @@ void pack_kv_paged_impl(const PackKvPaged& args, Stream stream) {
                  "attn::pack_kv_paged: sealed requires aux/sink/win");
     const int64_t as = args.aux_page_stride_bytes > 0
                            ? args.aux_page_stride_bytes
-                           : static_cast<int64_t>(kv::aux_bytes(args.format, k_pg_page));
+                           : static_cast<int64_t>(kv::aux_bytes(args.format, k_pg_page, k_kv_cfg));
     const int64_t old_b = kv::seal_pack_block_begin(static_cast<int>(args.pos0));
     const int64_t new_b = kv::seal_pack_block_end(static_cast<int>(args.pos0 + args.tokens));
     const int n_blocks = new_b > old_b ? static_cast<int>(new_b - old_b) : 0;
@@ -650,14 +658,15 @@ void seal_step_slots_impl(const SealStepSlots& args, Stream stream) {
     SEPPIA_CHECK(args.slots_dev && args.block_tables && args.max_pages_per_slot > 0,
                  "attn::seal_step_slots: null pointer");
     SealStepSlots a = args;
+    constexpr ModelConfig k_kv_cfg = paged_kv_cfg();
     if (a.k_page_stride_bytes <= 0) {
-        a.k_page_stride_bytes = static_cast<int64_t>(kv::k_bytes(a.format, k_pg_page));
+        a.k_page_stride_bytes = static_cast<int64_t>(kv::k_bytes(a.format, k_pg_page, k_kv_cfg));
     }
     if (a.v_page_stride_bytes <= 0) {
-        a.v_page_stride_bytes = static_cast<int64_t>(kv::v_bytes(a.format, k_pg_page));
+        a.v_page_stride_bytes = static_cast<int64_t>(kv::v_bytes(a.format, k_pg_page, k_kv_cfg));
     }
     if (a.aux_page_stride_bytes <= 0) {
-        a.aux_page_stride_bytes = static_cast<int64_t>(kv::aux_bytes(a.format, k_pg_page));
+        a.aux_page_stride_bytes = static_cast<int64_t>(kv::aux_bytes(a.format, k_pg_page, k_kv_cfg));
     }
     auto cu_stream = static_cast<cudaStream_t>(stream);
     const bool use_pdl = pdl_device_enabled();
@@ -732,11 +741,12 @@ void commit_full_kv_slots_impl(const CommitFullKvSlots& args, Stream stream) {
     SEPPIA_CHECK(args.slots_dev && args.slot_accepted_dev && args.kv_stash_base,
                  "attn::commit_full_kv_slots: null pointer");
     CommitFullKvSlots a = args;
+    constexpr ModelConfig k_kv_cfg = paged_kv_cfg();
     if (a.k_page_stride_bytes <= 0) {
-        a.k_page_stride_bytes = static_cast<int64_t>(kv::k_bytes(a.format, k_pg_page));
+        a.k_page_stride_bytes = static_cast<int64_t>(kv::k_bytes(a.format, k_pg_page, k_kv_cfg));
     }
     if (a.v_page_stride_bytes <= 0) {
-        a.v_page_stride_bytes = static_cast<int64_t>(kv::v_bytes(a.format, k_pg_page));
+        a.v_page_stride_bytes = static_cast<int64_t>(kv::v_bytes(a.format, k_pg_page, k_kv_cfg));
     }
     auto cu_stream = static_cast<cudaStream_t>(stream);
     const dim3 grid(static_cast<unsigned>(a.full_visits), static_cast<unsigned>(k_hkv),

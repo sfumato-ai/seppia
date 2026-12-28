@@ -1,9 +1,9 @@
 #pragma once
 
 #include "core/convert.h"
-#include "kernels/common/iq_grids.h"
+#include "weights/iq_grids.h"
 #include "models/common/spill/host.h"
-#include "seppia/expert_types.h"
+#include "seppia/weights.h"
 #include "seppia/weights.h"
 
 #include <algorithm>

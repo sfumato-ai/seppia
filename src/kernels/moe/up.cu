@@ -128,7 +128,7 @@ void validate_up_args(const uint16_t* x_bf16, int m, const int32_t* idx, const E
                           ? ExpertLayout::s8tc_16x256
                           : ExpertLayout::row_major;
     const int max_m = std::max(
-        k_max_m, decode_chunk_limit(up_ex, shape, false, false, delta_gu != nullptr, false));
+        k_max_m, decode_chunk_limit(up_ex, shape, {.has_lora_up = delta_gu != nullptr}));
     SEPPIA_CHECK(m >= 1 && m <= max_m, "moe::up: m out of range");
     SEPPIA_CHECK(x_bf16 != nullptr && idx != nullptr && expert.w13 != nullptr &&
                      out_bf16 != nullptr,

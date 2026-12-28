@@ -63,7 +63,7 @@ void compute_model_spec_hashes(const ModelSpec& spec, const Engine& engine,
 
     uint64_t eh = 0;
     bool has_edit = false;
-    const edit::Settings& es = spec.engine_options.edit;
+    const weights::edit::Settings& es = spec.engine_options.edit;
     try {
         if (es.ablation_path.has_value() && !es.ablation_path->empty()) {
             has_edit = true;
@@ -76,7 +76,7 @@ void compute_model_spec_hashes(const ModelSpec& spec, const Engine& engine,
         }
         if (!es.control_vectors.empty()) {
             has_edit = true;
-            for (const edit::ControlVector& cv : es.control_vectors) {
+            for (const weights::edit::ControlVector& cv : es.control_vectors) {
                 eh = hash_bytes(eh ^ 0xC7EC7002ULL, os::path_utf8(cv.path));
                 eh = math::hash_combine(eh, static_cast<uint64_t>(std::bit_cast<uint32_t>(cv.scale)));
             }
@@ -94,7 +94,7 @@ void compute_model_spec_hashes(const ModelSpec& spec, const Engine& engine,
             mh = math::hash_combine(mh, static_cast<uint64_t>(std::bit_cast<uint32_t>(l.strength)));
             mh = math::hash_combine(mh, static_cast<uint64_t>(l.mode));
         }
-        if (st.edit_kind != edit::Kind::none) {
+        if (st.edit_kind != weights::edit::Kind::none) {
             has_edit = true;
             eh = math::hash_combine(eh ^ 0xED17ED17ULL, static_cast<uint64_t>(st.edit_kind));
         }

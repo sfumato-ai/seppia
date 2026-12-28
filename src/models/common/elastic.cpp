@@ -248,7 +248,7 @@ ElasticApplyResult apply_elastic(ElasticStepInput input, const MoeCacheView& cac
 }  // namespace
 
 std::size_t MoeCache::add_layer(int id, int experts, int slots, int fetch, int floor,
-                                bool elastic, kernels::Expert& ex,
+                                bool elastic, weights::Expert& ex,
                                 kernels::moe::cache::Table& table,
                                 std::span<const cuda::PinnedHost> pinned,
                                 cuda::Heap& storage, Stream stream) {

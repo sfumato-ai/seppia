@@ -108,7 +108,7 @@ struct Weights {
 
 std::unique_ptr<Weights> load_weights(
     const std::filesystem::path& model_path, const weights::Policy& policy, Stream stream,
-    std::span<const std::pair<std::filesystem::path, float>> loras = {},
+    std::span<const lora::File> loras = {},
     std::span<const std::filesystem::path> extra_weights = {}, bool verify_pack = false,
     const ModelConfig& model_cfg = ModelConfig::inkling2_mini());
 
@@ -621,7 +621,7 @@ struct WideVerifyRuntime {
 
 inline kernels::dense::Mix make_mix_args(int m, const float* const* blocks, int nblocks,
                                          const float* base, const float* write,
-                                         const edit::Visit& visit, float* partial_out,
+                                         const weights::edit::Visit& visit, float* partial_out,
                                          const float* queries, int q_count, const float* norm_w,
                                          void* out_bf16, float* out_f32) noexcept {
     kernels::dense::Mix p{};
@@ -629,7 +629,7 @@ inline kernels::dense::Mix make_mix_args(int m, const float* const* blocks, int 
     p.nblocks = nblocks;
     p.base = base;
     p.write = write;
-    p.visit = write != nullptr ? visit : edit::Visit{};
+    p.visit = write != nullptr ? visit : weights::edit::Visit{};
     p.partial_out = partial_out;
     p.queries = queries;
     p.queries_count = q_count;
@@ -654,14 +654,14 @@ inline uint32_t* measure_counter_sentinel() noexcept {
 
 class Model final : public models::Model {
   public:
-    Model(const RuntimeConfig& cfg, edit::Plan edit_plan);
+    Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan);
     ~Model() override;
 
     const ModelConfig& config() const noexcept override { return cfg_.model; }
     const gpu::Facts& facts() const noexcept override { return cfg_.facts; }
     const gpu::Paths& paths() const noexcept override { return cfg_.profile.precision.paths; }
     Stream stream() const noexcept override { return stream_.get(); }
-    const edit::Plan& edit_plan() const noexcept override { return edit_; }
+    const weights::edit::Plan& edit_plan() const noexcept override { return edit_; }
     const weights::Policy& resolved_policy() const noexcept override { return resolved_policy_; }
     uint64_t model_hash() const noexcept override { return model_hash_; }
     std::string_view family_name() const noexcept override { return "inkling2"; }
@@ -778,7 +778,7 @@ class Model final : public models::Model {
     void prefill_visit_attn(nn::Ctx& c, int v, int l, int p, int t_len, int pos0, int kpos_rows,
                             const Layer& layer, const ResidualBlocks& rb, const BlockTables* bt,
                             const float* part, const float* y2, float* hid, const float* base,
-                            const float* write, const edit::Visit& prev_mlp_edit, bool msgs,
+                            const float* write, const weights::edit::Visit& prev_mlp_edit, bool msgs,
                             bool record_taps, int& tap, uint16_t* taps, float* msgs_buf,
                             float* y, const nn::Workspace& blas_ws, const gpu::Paths& paths,
                             const gpu::Paths& no_pdl_paths, const WideVerifyRuntime* wide,
@@ -809,7 +809,7 @@ class Model final : public models::Model {
     void decode_visit_attn(nn::Ctx& c, int v, int l, int p, int m, const Layer& layer,
                            const ResidualBlocks& rb, const DecodeOut* out, const BlockTables* bt,
                            const float* part, const float* y2, float* hid, const float* base,
-                           const float* write, const edit::Visit& prev_mlp_edit, bool msgs,
+                           const float* write, const weights::edit::Visit& prev_mlp_edit, bool msgs,
                            bool history, bool record_taps, int& tap, const int64_t* pos_dev,
                            const uint64_t* tree_mask_dev, const int8_t* pos_delta_dev,
                            const kernels::dense::WorkspaceBytes& dense_wb, float* msgs_buf,
@@ -899,7 +899,7 @@ class Model final : public models::Model {
     cuda::OwnedStream stream_;
     cuda::OwnedStream capture_stream_;
     std::unique_ptr<Weights> weights_;
-    edit::Plan edit_;
+    weights::edit::Plan edit_;
     std::unique_ptr<State> state_;
     std::unique_ptr<ScratchArena> scratch_;
     std::unique_ptr<VisionEncoder> vision_;

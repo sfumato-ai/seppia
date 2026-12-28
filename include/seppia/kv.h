@@ -214,20 +214,17 @@ constexpr int seal_pack_block_end(int tokens) noexcept {
     return seal_hi > k_seal_sink_tokens ? (seal_hi / k_seal_block_tokens) : k_sink_blocks;
 }
 
-constexpr std::size_t seal_sink_visit_bytes(
-    const ModelConfig& cfg = ModelConfig::inkling2_mini()) noexcept {
+constexpr std::size_t seal_sink_visit_bytes(const ModelConfig& cfg) noexcept {
     return static_cast<std::size_t>(cfg.kv_heads) * k_seal_sink_tokens *
            static_cast<std::size_t>(cfg.head_dim) * sizeof(uint16_t);
 }
 
-constexpr std::size_t seal_win_visit_bytes(
-    const ModelConfig& cfg = ModelConfig::inkling2_mini()) noexcept {
+constexpr std::size_t seal_win_visit_bytes(const ModelConfig& cfg) noexcept {
     return static_cast<std::size_t>(cfg.kv_heads) * k_seal_ring_tokens *
            static_cast<std::size_t>(cfg.head_dim) * sizeof(uint16_t);
 }
 
-constexpr std::size_t fixed_bytes(Format fmt,
-                                  const ModelConfig& cfg = ModelConfig::inkling2_mini()) noexcept {
+constexpr std::size_t fixed_bytes(Format fmt, const ModelConfig& cfg) noexcept {
     if (!is_sealed(fmt)) return 0;
     return static_cast<std::size_t>(cfg.effective_full_visits()) * 2 *
            (seal_sink_visit_bytes(cfg) + seal_win_visit_bytes(cfg));
@@ -239,20 +236,17 @@ constexpr std::size_t blocks(Format fmt, int tokens) noexcept {
     return (static_cast<std::size_t>(tokens) + bt - 1) / bt;
 }
 
-constexpr std::size_t k_bytes(Format fmt, int tokens,
-                              const ModelConfig& cfg = ModelConfig::inkling2_mini()) noexcept {
+constexpr std::size_t k_bytes(Format fmt, int tokens, const ModelConfig& cfg) noexcept {
     return blocks(fmt, tokens) * static_cast<std::size_t>(cfg.kv_heads) *
            spec(fmt, cfg.head_dim).k_block_bytes;
 }
 
-constexpr std::size_t v_bytes(Format fmt, int tokens,
-                              const ModelConfig& cfg = ModelConfig::inkling2_mini()) noexcept {
+constexpr std::size_t v_bytes(Format fmt, int tokens, const ModelConfig& cfg) noexcept {
     return blocks(fmt, tokens) * static_cast<std::size_t>(cfg.kv_heads) *
            spec(fmt, cfg.head_dim).v_block_bytes;
 }
 
-constexpr std::size_t aux_bytes(Format fmt, int tokens,
-                                const ModelConfig& cfg = ModelConfig::inkling2_mini()) noexcept {
+constexpr std::size_t aux_bytes(Format fmt, int tokens, const ModelConfig& cfg) noexcept {
     return blocks(fmt, tokens) * static_cast<std::size_t>(cfg.kv_heads) *
            spec(fmt, cfg.head_dim).aux_block_bytes;
 }
@@ -265,14 +259,12 @@ constexpr std::size_t mla_visit_bytes(Format fmt, int tokens, const ModelConfig&
     return pages * ms.page_bytes();
 }
 
-constexpr std::size_t visit_bytes(Format fmt, int tokens,
-                                  const ModelConfig& cfg = ModelConfig::inkling2_mini()) noexcept {
+constexpr std::size_t visit_bytes(Format fmt, int tokens, const ModelConfig& cfg) noexcept {
     if (cfg.is_mla()) return mla_visit_bytes(fmt, tokens, cfg);
     return k_bytes(fmt, tokens, cfg) + v_bytes(fmt, tokens, cfg) + aux_bytes(fmt, tokens, cfg);
 }
 
-constexpr std::size_t total_bytes(Format fmt, int tokens,
-                                  const ModelConfig& cfg = ModelConfig::inkling2_mini()) noexcept {
+constexpr std::size_t total_bytes(Format fmt, int tokens, const ModelConfig& cfg) noexcept {
     if (tokens <= 0) return 0;
     if (cfg.kv_bytes_per_token_fp8 > 0 || cfg.kv_bytes_per_token_fp16 > 0) {
         const int bpt = (fmt == Format::bf16 && cfg.kv_bytes_per_token_fp16 > 0)

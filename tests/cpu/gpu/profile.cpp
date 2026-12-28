@@ -286,15 +286,17 @@ int main() {
             const int pages = kvf.fitting_pages(avail, cap_pages);
             return pages == cap_pages ? cap : pages * kvf.page_tokens;
         };
-        const std::size_t one_block = kv::total_bytes(kv::Format::k8v4, 16);
-        const KvFormatFootprint ink_k8v4{16, one_block, kv::fixed_bytes(kv::Format::k8v4)};
+        const ModelConfig ink_cfg = ModelConfig::inkling2_mini();
+        const std::size_t one_block = kv::total_bytes(kv::Format::k8v4, 16, ink_cfg);
+        const KvFormatFootprint ink_k8v4{16, one_block, kv::fixed_bytes(kv::Format::k8v4, ink_cfg)};
         SEPPIA_TEST_EQ(max_ctx(one_block * 10, ink_k8v4, 512000), 160);
         SEPPIA_TEST_EQ(max_ctx(one_block * 10, ink_k8v4, 159), 159);
         SEPPIA_TEST_EQ(max_ctx(one_block * 10, ink_k8v4, 161), 160);
         SEPPIA_TEST_EQ(max_ctx(0, ink_k8v4, 512000), 0);
         const int fitted = max_ctx((6ULL << 30) - (512ULL << 20), ink_k8v4, 512000);
         SEPPIA_TEST_CHECK(fitted > 0 && fitted <= 512000);
-        SEPPIA_TEST_CHECK(kv::total_bytes(kv::Format::k8v4, fitted) <= (6ULL << 30) - (512ULL << 20));
+        SEPPIA_TEST_CHECK(kv::total_bytes(kv::Format::k8v4, fitted, ink_cfg) <=
+                          (6ULL << 30) - (512ULL << 20));
 
         ModelConfig llama32{};
         llama32.num_layers = 32;
@@ -303,7 +305,8 @@ int main() {
         llama32.head_dim = 128;
         const std::size_t llama_block = kv::total_bytes(kv::Format::k8v4, 16, llama32);
         SEPPIA_TEST_CHECK(llama_block == one_block * 4);
-        const KvFormatFootprint llama_k8v4{16, llama_block, kv::fixed_bytes(kv::Format::k8v4)};
+        const KvFormatFootprint llama_k8v4{16, llama_block,
+                                           kv::fixed_bytes(kv::Format::k8v4, llama32)};
         SEPPIA_TEST_EQ(max_ctx(llama_block * 5, llama_k8v4, 512000), 80);
     }
 
@@ -379,7 +382,7 @@ int main() {
                 for (int drv : k_cudas) {
                     for (bool compiled : {false, true}) {
                         Facts cf{};
-                        compute_facts_flags(
+                        fill_facts_flags(
                             cf, FactsFlagInput{
                                     .cc_major = maj,
                                     .cc_minor = min,
@@ -413,7 +416,7 @@ int main() {
 
         {
             Facts cf{};
-            compute_facts_flags(cf, FactsFlagInput{
+            fill_facts_flags(cf, FactsFlagInput{
                                         .cc_major = 12,
                                         .cc_minor = 0,
                                         .has_cluster_attr = true,
@@ -422,7 +425,7 @@ int main() {
             SEPPIA_TEST_EQ(cf.max_cluster_size, 8);
             SEPPIA_TEST_CHECK(!cf.has_clusters);
 
-            compute_facts_flags(cf, FactsFlagInput{
+            fill_facts_flags(cf, FactsFlagInput{
                                         .cc_major = 12,
                                         .cc_minor = 0,
                                         .has_cluster_attr = true,
@@ -431,7 +434,7 @@ int main() {
             SEPPIA_TEST_EQ(cf.max_cluster_size, 1);
             SEPPIA_TEST_CHECK(!cf.has_clusters);
 
-            compute_facts_flags(cf, FactsFlagInput{
+            fill_facts_flags(cf, FactsFlagInput{
                                         .cc_major = 12,
                                         .cc_minor = 0,
                                         .has_cluster_attr = false,
@@ -440,7 +443,7 @@ int main() {
             SEPPIA_TEST_EQ(cf.max_cluster_size, 1);
             SEPPIA_TEST_CHECK(!cf.has_clusters);
 
-            compute_facts_flags(cf, FactsFlagInput{
+            fill_facts_flags(cf, FactsFlagInput{
                                         .cc_major = 8,
                                         .cc_minor = 9,
                                         .has_cluster_attr = true,

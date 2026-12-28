@@ -45,10 +45,18 @@ bool is_unexpected_dequant_fallback(const weights::Dense& w, int step,
     if (w.format == weights::QuantFormat::bf16) return false;
     const bool is_block_scaled_fmt = weights::has_cap(w.format, weights::QuantCap::block_scaled);
     const int w8a8_min_m = (w.format == weights::QuantFormat::int8) ? 33 : 64;
+    const bool expect_w8a8 =
+        w.row_map == nullptr && w.rows >= 512 && (w.cols % 32) == 0 &&
+        ((w.format == weights::QuantFormat::int8 && w.cols >= 512 &&
+          w.layout == weights::DenseLayout::row_major && w.scales != nullptr &&
+          w.zeros == nullptr && w.group_elems == 0 &&
+          (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u)) ||
+         (w.format != weights::QuantFormat::int8 && w.cols >= 1024 &&
+          supports_row_dequant_8bit_format(w)));
     const bool expect_prefill_fast =
         (facts.has_fp8 && step >= 64 && w.rows >= 64 && w.cols >= 256 && (w.cols % 16) == 0 &&
          (w.format == weights::QuantFormat::fp8 || supports_row_dequant_8bit_format(w))) ||
-        (facts.cc_major >= 8 && step >= w8a8_min_m && can_w8a8_linear(w));
+        (facts.cc_major >= 8 && step >= w8a8_min_m && expect_w8a8);
     return step <= kernels::dense::k_max_decode_m ||
            (w.format == weights::QuantFormat::exl3 && step < 64 &&
             kernels::dense::supports_gemv(w, 1)) ||
@@ -231,7 +239,7 @@ void run_linear(const Linear& lin, Ctx& c, RmsNormRef norm, Tensor<const Bf16> x
         (c.is_measuring() && !has_prefill_act) ? true : can_block_scaled_lt(lin.w, step, facts);
     const LinearPath path =
         pick_linear_path({.w = lin.w,
-                          .step = step,
+                          .rows = step,
                           .facts = facts,
                           .paths = paths,
                           .x_aligned16 = x_aligned16,

@@ -37,7 +37,6 @@
 #include "seppia/edit.h"
 #include "seppia/edit_visit.h"
 #include "seppia/engine.h"
-#include "seppia/expert_types.h"
 #include "seppia/gpu.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
@@ -129,7 +128,7 @@ void test_gpu_facts_and_weights_abi() {
     facts.cc_minor = 9;
     facts.sms = 128;
     facts.vram_bytes = std::size_t{24} << 30;
-    seppia::gpu::compute_facts_flags(
+    seppia::gpu::fill_facts_flags(
         facts, seppia::gpu::FactsFlagInput{
                    .cc_major = 8,
                    .cc_minor = 9,

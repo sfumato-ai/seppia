@@ -1169,7 +1169,7 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
         const gpu::Facts& facts() const noexcept override { return inner_.facts(); }
         const gpu::Paths& paths() const noexcept override { return inner_.paths(); }
         Stream stream() const noexcept override { return inner_.stream(); }
-        const edit::Plan& edit_plan() const noexcept override { return inner_.edit_plan(); }
+        const weights::edit::Plan& edit_plan() const noexcept override { return inner_.edit_plan(); }
         const weights::Policy& resolved_policy() const noexcept override { return inner_.resolved_policy(); }
         uint64_t model_hash() const noexcept override { return inner_.model_hash(); }
         std::string_view family_name() const noexcept override { return inner_.family_name(); }

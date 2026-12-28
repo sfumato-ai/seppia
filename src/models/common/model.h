@@ -2,6 +2,7 @@
 
 #include "cuda/dma.h"
 #include "core/perf.h"
+#include "lora/lora.h"
 #include "models/common/batch.h"
 #include "models/common/vision/layout.h"
 #include "seppia/draft.h"
@@ -151,7 +152,7 @@ struct RuntimeConfig {
     std::optional<std::filesystem::path> drafter_path;
     PleIoPreference ple_io = PleIoPreference::auto_pick;
     std::optional<std::size_t> ple_cache_bytes;
-    std::vector<std::pair<std::filesystem::path, float>> loras;
+    std::vector<lora::File> loras;
     gpu::VisionMode vision_mode = gpu::VisionMode::resident;
     bool is_vision_explicit = false;
     std::optional<vision_host::Layout> vision_layout;
@@ -317,7 +318,7 @@ class Model {
     virtual Stream stream() const noexcept = 0;
     virtual void sync_pending_draft_prompt() noexcept {}
     virtual void recover() {}
-    virtual const edit::Plan& edit_plan() const noexcept = 0;
+    virtual const weights::edit::Plan& edit_plan() const noexcept = 0;
     virtual const weights::Policy& resolved_policy() const noexcept = 0;
     virtual uint64_t model_hash() const noexcept = 0;
     virtual std::string_view family_name() const noexcept = 0;

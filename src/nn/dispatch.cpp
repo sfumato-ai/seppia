@@ -10,7 +10,6 @@ namespace seppia::nn {
 namespace {
 
 constexpr int k_head_strip_max_rows = 128;
-constexpr int k_w4a4_min_tokens = 16;
 constexpr int k_exl3_dense_max_m_pass = 16;
 constexpr int k_wgemm_tn = 128;
 
@@ -132,7 +131,7 @@ bool can_nvfp4_lt(const weights::Dense& w, int step, const gpu::Facts& facts,
            w.format == weights::QuantFormat::nvfp4 &&
            w.layout == weights::DenseLayout::row_major &&
            w.act.prefill != weights::ActMode::a16 && w.act.scale > 0.0f &&
-           (!prefer_a16_decode || step_phase(step) == StepPhase::prefill) &&
+           (!prefer_a16_decode || step > kernels::dense::k_max_batch_decode_m) &&
            w.row_map == nullptr && w.rows > 0 && (w.rows % 16) == 0 && w.cols > 0 &&
            (w.cols % 32) == 0 && (w.data == nullptr || w.scales != nullptr) &&
            (w.data == nullptr || is_aligned_16(w.data)) &&
@@ -181,18 +180,12 @@ constexpr int wgemm_q8_smem_bytes(int tile_m, weights::QuantFormat fmt) noexcept
     return 2 * a_bytes + 2 * ads_bytes + 2 * w_bytes;
 }
 
-constexpr int w13_rows_for(weights::GateUpLayout layout, int inter) noexcept {
-    return layout == weights::GateUpLayout::nongated ? inter : 2 * inter;
-}
-
 constexpr int k_block_nvfp4_128_smem = 4 * (128 * 64 + 128 * 64 + 128 * 8 + 128 * 8);
 constexpr int k_block_mxfp8_128_smem =
     2 * (((128 * 128 + 128 * 128 + 128 * 4 + 128 * 4 + 255) / 256) * 256);
 constexpr int k_wgemm_mxfp4_128_smem = 128 * 136 * 2;
 constexpr int k_wgemm_mxfp8_128_smem =
     2 * ((128 * 128 + 128 * 128 + 128 * 4 + ((128 * 4 + 255) & ~255) + 255) & ~255);
-
-}  // namespace
 
 bool can_w8a8_linear(const weights::Dense& w) noexcept {
     if (w.row_map != nullptr || w.rows < 512 || (w.cols % 32) != 0) return false;
@@ -215,7 +208,8 @@ bool can_prefill_fp8_dequant(const weights::Dense& w, int step, const gpu::Facts
 }
 
 bool supports_block_gemm_120a_dispatch(const weights::Dense& w, int m, const gpu::Facts& facts,
-                                       const gpu::Paths& paths, bool allow_small_nvfp4) noexcept {
+                                       const gpu::Paths& paths,
+                                       bool allow_small_nvfp4 = false) noexcept {
     if constexpr (!k_dispatch_has_sm120a) {
         return false;
     }
@@ -259,7 +253,7 @@ bool supports_block_gemm_120a_dispatch(const weights::Dense& w, int m, const gpu
 }
 
 bool supports_mx_mma_dispatch(const weights::Dense& w, int m, const gpu::Facts& facts,
-                              const gpu::Paths& paths, bool pair_rows) noexcept {
+                              const gpu::Paths& paths, bool pair_rows = false) noexcept {
     if (facts.cc() < 80 || m <= 0 || m > kernels::dense::k_mx_mma_max_m) return false;
     if (!is_mx_decode_format(w.format)) return false;
     if (w.layout != weights::DenseLayout::row_major || w.data == nullptr) return false;
@@ -286,6 +280,8 @@ bool supports_mx_mma_pair_dispatch(const weights::Dense& w_gate, const weights::
            supports_mx_mma_dispatch(w_up, m, facts, paths, true);
 }
 
+}  // namespace
+
 LinearPath pick_linear_path(const LinearDispatchArgs& a) noexcept {
     const weights::Dense probed = detail::probe_dense_for_measure(a.w);
     const weights::Dense& mw = (a.w.data == nullptr) ? probed : a.w;
@@ -298,45 +294,45 @@ LinearPath pick_linear_path(const LinearDispatchArgs& a) noexcept {
     }
     if (a.x_aligned16 && supports_bf16_row1_dot_cpu(mw)) return LinearPath::bf16_row1;
     if (a.allow_block_scaled_lt &&
-        kernels::dense::supports_mxfp8_cublaslt_shape(mw, a.step, a.facts)) {
+        kernels::dense::supports_mxfp8_cublaslt_shape(mw, a.rows, a.facts)) {
         return LinearPath::mxfp8_lt;
     }
-    if (can_nvfp4_lt(mw, a.step, a.facts, a.allow_block_scaled_lt, a.prefer_a16_decode)) {
+    if (can_nvfp4_lt(mw, a.rows, a.facts, a.allow_block_scaled_lt, a.prefer_a16_decode)) {
         return LinearPath::nvfp4_lt;
     }
-    if (supports_block_gemm_120a_dispatch(mw, a.step, a.facts, a.paths, !a.prefer_a16_decode)) {
+    if (supports_block_gemm_120a_dispatch(mw, a.rows, a.facts, a.paths, !a.prefer_a16_decode)) {
         return LinearPath::block_gemm_120a;
     }
     if (!a.prefer_a16_decode && mw.format == weights::QuantFormat::nvfp4 &&
-        can_prefill_fp8_dequant(mw, a.step, a.facts, a.prefer_a16_decode)) {
+        can_prefill_fp8_dequant(mw, a.rows, a.facts, a.prefer_a16_decode)) {
         return LinearPath::fp8_dequant;
     }
-    if (((a.step <= kernels::dense::k_max_decode_m && mw.row_map == nullptr) || a.x_aligned16) &&
-        supports_mx_mma_dispatch(mw, a.step, a.facts, a.paths)) {
+    if (((a.rows <= kernels::dense::k_max_decode_m && mw.row_map == nullptr) || a.x_aligned16) &&
+        supports_mx_mma_dispatch(mw, a.rows, a.facts, a.paths)) {
         return LinearPath::mx_mma;
     }
-    if (supports_fp8_a16_cpu(mw, a.step)) return LinearPath::fp8_a16;
-    if (supports_gemv_cpu(mw, a.step)) return LinearPath::gemv;
-    if (can_native_fp8(mw, a.step, a.facts)) return LinearPath::native_fp8;
+    if (supports_fp8_a16_cpu(mw, a.rows)) return LinearPath::fp8_a16;
+    if (supports_gemv_cpu(mw, a.rows)) return LinearPath::gemv;
+    if (can_native_fp8(mw, a.rows, a.facts)) return LinearPath::native_fp8;
     if (a.allow_native_wide && a.facts.cc_major >= 8 &&
-        supports_native_wide_gemv_cpu(mw, a.step)) {
+        supports_native_wide_gemv_cpu(mw, a.rows)) {
         return LinearPath::native_wide;
     }
-    if (a.facts.cc_major >= 8 && supports_small_gemm_q8_cpu(mw, a.step)) {
+    if (a.facts.cc_major >= 8 && supports_small_gemm_q8_cpu(mw, a.rows)) {
         return LinearPath::small_gemm_q8;
     }
-    if (can_prefill_fp8_dequant(mw, a.step, a.facts, a.prefer_a16_decode)) {
+    if (can_prefill_fp8_dequant(mw, a.rows, a.facts, a.prefer_a16_decode)) {
         return LinearPath::fp8_dequant;
     }
-    if (a.step >= kernels::dense::k_q8_tc_min_m &&
+    if (a.rows >= kernels::dense::k_q8_tc_min_m &&
         weights::supports_q8_tc_gemm_shape(mw, a.facts)) {
         return LinearPath::q8_tc;
     }
-    if (mw.format == weights::QuantFormat::exl3 && a.step < 64 && supports_gemv_cpu(mw, 1)) {
+    if (mw.format == weights::QuantFormat::exl3 && a.rows < 64 && supports_gemv_cpu(mw, 1)) {
         return LinearPath::gemv;
     }
     const int w8a8_min_m = (mw.format == weights::QuantFormat::int8) ? 33 : 64;
-    if (a.facts.cc_major >= 8 && a.step >= w8a8_min_m && can_w8a8_linear(mw)) {
+    if (a.facts.cc_major >= 8 && a.rows >= w8a8_min_m && can_w8a8_linear(mw)) {
         return LinearPath::w8a8;
     }
     return LinearPath::bf16_dequant;
@@ -382,11 +378,11 @@ PrefillGemmKind pick_moe_path(const MoeDispatchArgs& a) noexcept {
     const weights::QuantFormat fmt = a.format;
     const weights::GateUpLayout layout = a.layout;
     const bool is_gate_up = a.is_gate_up;
-    const int tokens = a.tokens;
+    const int tokens = a.rows;
     const kernels::moe::LaunchConfig& policy = a.launch;
     const weights::MoeShape& shape = a.shape;
     const int k = is_gate_up ? shape.hidden : shape.inter;
-    const int n = is_gate_up ? w13_rows_for(layout, shape.inter) : shape.hidden;
+    const int n = is_gate_up ? weights::w13_rows(layout, shape.inter) : shape.hidden;
 
     if constexpr (k_dispatch_has_sm120a) {
         if (tokens >= k_w4a4_min_tokens && policy.block_scaled_mma &&
@@ -493,13 +489,13 @@ SplitMlpPath pick_mlp_path(const MlpDispatchArgs& a) noexcept {
     }
     if (is_split) {
         if (pick_linear_path({.w = gate,
-                              .step = a.rows,
+                              .rows = a.rows,
                               .facts = a.facts,
                               .paths = a.paths,
                               .allow_native_wide = a.allow_native_wide,
                               .prefer_a16_decode = a.prefer_a16_decode}) != LinearPath::mx_mma ||
             pick_linear_path({.w = up,
-                              .step = a.rows,
+                              .rows = a.rows,
                               .facts = a.facts,
                               .paths = a.paths,
                               .allow_native_wide = a.allow_native_wide,
@@ -511,7 +507,7 @@ SplitMlpPath pick_mlp_path(const MlpDispatchArgs& a) noexcept {
     if (a.rows >= 2 && a.rows <= 16) return SplitMlpPath::separate_linear_swiglu;
     const weights::Dense fc1 = detail::probe_dense_for_measure(a.fc1_w);
     if (pick_linear_path({.w = fc1,
-                          .step = a.rows,
+                          .rows = a.rows,
                           .facts = a.facts,
                           .paths = a.paths,
                           .allow_native_wide = a.allow_native_wide,
@@ -526,7 +522,7 @@ weights::ActMode preferred_quant_act_kind(const weights::Dense& w, int rows,
                                           bool allow_block_scaled_lt) noexcept {
     if (rows <= kernels::dense::k_max_decode_m || w.data == nullptr) return weights::ActMode::none;
     switch (pick_linear_path({.w = w,
-                              .step = rows,
+                              .rows = rows,
                               .facts = facts,
                               .paths = paths,
                               .allow_block_scaled_lt = allow_block_scaled_lt})) {
@@ -563,7 +559,7 @@ bool supports_fused_quant_act(const weights::Dense& w, int rows, weights::ActMod
     }
     const QuantAct probe = QuantAct::fused(kind, nullptr, nullptr, rows, w.cols);
     const LinearPath path = pick_linear_path({.w = w,
-                                              .step = rows,
+                                              .rows = rows,
                                               .facts = facts,
                                               .paths = paths,
                                               .prefill_act = &probe,

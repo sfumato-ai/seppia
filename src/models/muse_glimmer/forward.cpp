@@ -712,7 +712,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
             nn::RmsNorm<Bf16, float>{blk.post_attn_norm, arch_.post_norm_eps}.forward(
                 c, sub_act, sub_act);
             if (!c.is_measuring()) {
-                const edit::Visit attn_edit = edit_plan_.attn_at(l);
+                const weights::edit::Visit attn_edit = edit_plan_.attn_at(l);
                 if (attn_edit.is_active()) {
                     kernels_mg::apply_edit_bf16(sub_act.data, active_rows, hidden, attn_edit,
                                                 c.stream);
@@ -726,7 +726,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
             nn::RmsNorm<Bf16, float>{blk.post_ffn_norm, arch_.post_norm_eps}.forward(
                 c, sub_act, sub_act);
             if (!c.is_measuring()) {
-                const edit::Visit mlp_edit = edit_plan_.mlp_at(l);
+                const weights::edit::Visit mlp_edit = edit_plan_.mlp_at(l);
                 if (mlp_edit.is_active()) {
                     kernels_mg::apply_edit_bf16(sub_act.data, active_rows, hidden, mlp_edit,
                                                 c.stream);

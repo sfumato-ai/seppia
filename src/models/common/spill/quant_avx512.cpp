@@ -14,7 +14,7 @@
 namespace seppia::models::detail::quant {
 namespace {
 
-using namespace seppia::kernels::iq_tables;
+using namespace seppia::weights::iq_tables;
 
 inline __m512i unpack_q2_0_64(const uint8_t* qs16) noexcept {
     const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs16));

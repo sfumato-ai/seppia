@@ -2773,9 +2773,11 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         const bool split_moe_fill =
             !use_spill_moe && !use_exl3_v2 && !use_sh9 && !chunk_s8tc_cache &&
             nn::can_split_moe_fill(
-                tokens, cache, lw.moe.experts, fused_s8tc,
-                fork_shared && early_aux_fork && state_->fork_event && state_->join_event,
-                use_pdl);
+                tokens, cache, lw.moe.experts,
+                {.fused_s8tc = fused_s8tc,
+                 .aux_ready = fork_shared && early_aux_fork && state_->fork_event &&
+                              state_->join_event,
+                 .pdl = use_pdl});
         auto launch_forked_shared = [&]() {
             state_->fork_event.wait(state_->aux_stream.get());
             nn::Ctx aux_ctx =
@@ -2990,8 +2992,8 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     moe.lora = has_expert_lora ? &lw.moe.expert_lora : nullptr;
     const kernels::moe::cache::Table* const cache_ptr =
         (!use_spill_moe && cache.is_backed()) ? &cache : nullptr;
-    nn::PrefillMissStage spill_stage{};
-    const nn::PrefillMissStage* spill_stage_ptr = nullptr;
+    weights::PrefillMissStage spill_stage{};
+    const weights::PrefillMissStage* spill_stage_ptr = nullptr;
     nn::Tensor<int32_t> spill_top_idx{};
     if (use_spill_moe) {
         if (!c.is_measuring() && spill_staged_prefill) {
@@ -3149,7 +3151,7 @@ void Model::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16> hc_st
                             inj_ptr, hc_q8_valid, want_mlp_q8, nullptr, 0, -1, x_q8_ready,
                             hc_cache, is_prefill);
         bool next_q8 = false;
-        const edit::Visit mlp_edit = edit_plan_.mlp_at(layer_idx);
+        const weights::edit::Visit mlp_edit = edit_plan_.mlp_at(layer_idx);
         const float* const cvec_dir = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
         run_moe_and_combine(c, lw, x, x_q8_ready, hc_state, inj_ptr, next_norm_w,
                             next_norm_w ? hc_norm : nn::Tensor<__nv_bfloat16>{}, want_next_hc_q8,
@@ -3193,7 +3195,7 @@ bool Model::can_overlap_draft_ctx_proj(int rows) const noexcept {
 uint8_t Model::current_step_flags(bool paged, bool sparse_qsa,
                                          bool draft_ctx_proj) const noexcept {
     uint8_t flags = paged ? k_step_flag_paged : 0u;
-    if (edit_plan_.kind != edit::Kind::none) flags |= k_step_flag_cvec_steer;
+    if (edit_plan_.kind != weights::edit::Kind::none) flags |= k_step_flag_cvec_steer;
     if (sparse_qsa) flags |= k_step_flag_sparse_qsa;
     if (draft_ctx_proj) flags |= k_step_flag_draft_ctx_proj;
     if (state_ != nullptr && state_->kv.resident.is_active()) flags |= k_step_flag_kv_resident;

@@ -295,7 +295,7 @@ void run_family_caps_contract(MatrixLedger& ledger) {
                 rc.model_path = fam_dir;
                 rc.vision_mode = gpu::VisionMode::off;
                 rc.profile.precision.kv = bad_kvs.front();
-                SEPPIA_TEST_THROWS((void)models::open_model(rc, edit::Plan{}),
+                SEPPIA_TEST_THROWS((void)models::open_model(rc, weights::edit::Plan{}),
                                    std::invalid_argument);
                 ledger.record_negative("M1", fam.name, "open_model_reject_kv",
                                        RejectionKind::exception, 1);
@@ -307,7 +307,7 @@ void run_family_caps_contract(MatrixLedger& ledger) {
                 rc.vision_mode = gpu::VisionMode::off;
                 rc.profile.precision.kv = synthetic::supported_kv_formats(fam.caps).front();
                 rc.profile.drafter = bad_drafts.front();
-                SEPPIA_TEST_THROWS((void)models::open_model(rc, edit::Plan{}),
+                SEPPIA_TEST_THROWS((void)models::open_model(rc, weights::edit::Plan{}),
                                    std::invalid_argument);
                 ledger.record_negative("M1", fam.name, "open_model_reject_drafter",
                                        RejectionKind::exception, 1);
@@ -339,7 +339,7 @@ void run_non_runtime_reject_contract(MatrixLedger& ledger) {
 
         models::RuntimeConfig rc{};
         rc.model_path = gguf_path;
-        SEPPIA_TEST_THROWS((void)models::open_model(rc, edit::Plan{}), std::runtime_error);
+        SEPPIA_TEST_THROWS((void)models::open_model(rc, weights::edit::Plan{}), std::runtime_error);
         ledger.record_negative("M1", name, "non_runtime_open_reject", RejectionKind::exception, 4);
     }
 }

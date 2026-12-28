@@ -225,7 +225,7 @@ void dispatch_quant_matvec(CpuMoeIsa isa, const detail::quant::QuantMatvecArgs& 
 #endif
 }
 
-const uint8_t* expert_plane_at(const kernels::Expert& ex,
+const uint8_t* expert_plane_at(const weights::Expert& ex,
                                const std::array<std::size_t, k_spill_planes>& strides,
                                std::size_t plane, int expert_id) noexcept {
     const void* base = expert_plane_ptr(ex, plane);
@@ -234,7 +234,7 @@ const uint8_t* expert_plane_at(const kernels::Expert& ex,
            static_cast<std::size_t>(expert_id) * strides[plane];
 }
 
-float expert_factor_at(const kernels::Expert& ex,
+float expert_factor_at(const weights::Expert& ex,
                        const std::array<std::size_t, k_spill_planes>& strides, std::size_t plane,
                        int expert_id) noexcept {
     const uint8_t* ptr = expert_plane_at(ex, strides, plane, expert_id);
@@ -877,12 +877,12 @@ float eval_up_act_host(UpActMode mode, float gate, float up, float swiglu_limit,
     return (g * sig) * u;
 }
 
-std::size_t required_expert_plane_bytes(const kernels::Expert& ex, const kernels::MoeShape& shape,
+std::size_t required_expert_plane_bytes(const weights::Expert& ex, const weights::MoeShape& shape,
                                         std::size_t plane) noexcept {
     if (shape.hidden <= 0 || shape.inter <= 0 || plane >= k_spill_planes) return 0;
     const bool is_w13 = (plane == 0u || plane == 1u || plane == 2u || plane == 6u);
     const weights::QuantFormat fmt = is_w13 ? ex.w13_format : ex.w2_format;
-    const int rows = is_w13 ? kernels::w13_rows(ex.gate_up, shape.inter) : shape.hidden;
+    const int rows = is_w13 ? weights::w13_rows(ex.gate_up, shape.inter) : shape.hidden;
     const int cols = is_w13 ? shape.hidden : shape.inter;
     const uint8_t bits = is_w13 ? ex.exl3_w13_bits : ex.exl3_w2_bits;
     const weights::FormatSpec spec = weights::format_spec(fmt);
@@ -910,7 +910,7 @@ std::size_t required_expert_plane_bytes(const kernels::Expert& ex, const kernels
     return 0;
 }
 
-void validate_expert_planes(const kernels::Expert& ex, const kernels::MoeShape& shape,
+void validate_expert_planes(const weights::Expert& ex, const weights::MoeShape& shape,
                             const std::array<std::size_t, k_spill_planes>& plane_strides,
                             bool require_shared_w13_suh) {
     SEPPIA_CHECK(shape.experts > 0 && shape.top_k > 0 && shape.hidden > 0 && shape.inter > 0,
@@ -920,12 +920,12 @@ void validate_expert_planes(const kernels::Expert& ex, const kernels::MoeShape& 
                      shape.hidden, shape.inter, ex.exl3_w13_bits, ex.exl3_w2_bits,
                      ex.exl3_codebook, ex.exl3_flags, require_shared_w13_suh),
                  "spill: unsupported MoE format, layout, or dimensions for CPU miss compute");
-    SEPPIA_CHECK(kernels::is_supported_moe_act_layout(ex.gate_up, shape.act),
+    SEPPIA_CHECK(weights::is_supported_moe_act_layout(ex.gate_up, shape.act),
                  "spill: unsupported gate_up / MoeAct combination");
     if (ex.w2_layout == weights::ExpertLayout::mxfp4_col_g32) {
         SEPPIA_CHECK(ex.w13_format == weights::QuantFormat::mxfp4 &&
                          ex.w2_format == weights::QuantFormat::mxfp4 &&
-                         ex.gate_up == kernels::GateUpLayout::nongated &&
+                         ex.gate_up == weights::GateUpLayout::nongated &&
                          shape.act == Activation::squared_relu_tanh &&
                          (shape.hidden % 128) == 0,
                      "spill: mxfp4_col_g32 requires nongated squared_relu_tanh MXFP4 and "
@@ -986,8 +986,8 @@ void validate_expert_planes(const kernels::Expert& ex, const kernels::MoeShape& 
 }
 
 bool resolve_host_expert_planes(std::span<const HostSpanMapping> mappings,
-                                const kernels::Expert& dev_expert, const kernels::MoeShape& shape,
-                                kernels::Expert& host_expert_out,
+                                const weights::Expert& dev_expert, const weights::MoeShape& shape,
+                                weights::Expert& host_expert_out,
                                 std::array<std::size_t, k_spill_planes>& plane_strides_out) {
     host_expert_out = dev_expert;
     plane_strides_out = {};
@@ -1413,8 +1413,8 @@ struct alignas(64) ExpertPool::Impl {
     AlignedBuffer fused_partial_buf;
 
     struct EpochJob {
-        kernels::Expert host_expert{};
-        kernels::MoeShape shape{};
+        weights::Expert host_expert{};
+        weights::MoeShape shape{};
         std::array<std::size_t, k_spill_planes> plane_strides{};
         int rows = 0;
         int n_missed = 0;
@@ -1702,7 +1702,7 @@ struct alignas(64) ExpertPool::Impl {
             const UpActMode act_mode =
                 resolve_up_act_mode(job.host_expert.gate_up, job.shape);
             const bool is_exl3 = (job.host_expert.w13_format == weights::QuantFormat::exl3);
-            const int total_w13_rows = kernels::w13_rows(job.host_expert.gate_up, job.shape.inter);
+            const int total_w13_rows = weights::w13_rows(job.host_expert.gate_up, job.shape.inter);
 
             for (int p0 = 0; p0 < st.pair_count; p0 += k_spill_tile_nt) {
                 const int nt = std::min(k_spill_tile_nt, st.pair_count - p0);
@@ -1721,7 +1721,7 @@ struct alignas(64) ExpertPool::Impl {
                 margs.nt = nt;
 
                 float* gu_tmp = ws.temp_gu_buf.as<float>();
-                if (job.host_expert.gate_up == kernels::GateUpLayout::nongated) {
+                if (job.host_expert.gate_up == weights::GateUpLayout::nongated) {
                     margs.row_begin = c0;
                     margs.row_end = c1;
                     margs.y_out = gu_tmp;
@@ -1735,7 +1735,7 @@ struct alignas(64) ExpertPool::Impl {
                         const float* g_src = gu_tmp + static_cast<std::size_t>(t) * chunk_cols;
                         apply_up_act_row(act_mode, g_src, nullptr, chunk_cols, dst, is_exl3);
                     }
-                } else if (job.host_expert.gate_up == kernels::GateUpLayout::interleaved) {
+                } else if (job.host_expert.gate_up == weights::GateUpLayout::interleaved) {
                     const int gu_rows = 2 * chunk_cols;
                     margs.row_begin = 2 * c0;
                     margs.row_end = 2 * c1;
@@ -2103,7 +2103,7 @@ CpuMoeIsa ExpertPool::active_isa(int rows) const noexcept {
     return impl_->resolve_isa();
 }
 
-void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::MoeShape& shape,
+void ExpertPool::run_layer(const weights::Expert& host_expert, const weights::MoeShape& shape,
                            std::size_t w13_stride_bytes, std::size_t w2_stride_bytes, int rows,
                            std::span<const int32_t> ids_host, std::span<const float> x_host,
                            std::span<float> out_host) {
@@ -2113,7 +2113,7 @@ void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::Mo
     run_layer(host_expert, shape, strides, rows, ids_host, x_host, out_host);
 }
 
-void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::MoeShape& shape,
+void ExpertPool::run_layer(const weights::Expert& host_expert, const weights::MoeShape& shape,
                            const std::array<std::size_t, k_spill_planes>& plane_strides, int rows,
                            std::span<const int32_t> ids_host, std::span<const float> x_host,
                            std::span<float> out_host) {
@@ -2126,7 +2126,7 @@ void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::Mo
     SEPPIA_CHECK(shape.top_k > 0 && rows * shape.top_k <= impl_->max_pairs,
                  "ExpertPool::run_layer: rows * top_k exceeds capacity");
     validate_expert_planes(host_expert, shape, plane_strides, false);
-    const bool use_fused_col_g32 = host_expert.w2_layout == kernels::ExpertLayout::mxfp4_col_g32;
+    const bool use_fused_col_g32 = host_expert.w2_layout == weights::ExpertLayout::mxfp4_col_g32;
     if (use_fused_col_g32) {
         SEPPIA_CHECK(host_expert.w13_factor == nullptr && host_expert.w2_factor == nullptr,
                      "ExpertPool::run_layer: mxfp4_col_g32 does not support per-expert factors");
@@ -2218,7 +2218,7 @@ void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::Mo
     const weights::FormatSpec w13_spec = weights::format_spec(host_expert.w13_format);
     const weights::FormatSpec w2_spec = weights::format_spec(host_expert.w2_format);
     const int gu_row_align =
-        (w13_spec.group_rows > 1 && host_expert.gate_up == kernels::GateUpLayout::interleaved)
+        (w13_spec.group_rows > 1 && host_expert.gate_up == weights::GateUpLayout::interleaved)
             ? std::max(1, w13_spec.group_rows / 2)
             : std::max(1, w13_spec.group_rows);
     const int down_row_align = std::max(1, w2_spec.group_rows);

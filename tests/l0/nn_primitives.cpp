@@ -1236,7 +1236,7 @@ void test_linear_and_mlp_mx_paths(Rng& rng, const GpuContext& gpu, weights::Q8Wo
     for (int m : {1, 4, 8, 32}) {
         const nn::LinearPath path = nn::pick_linear_path({
             .w = lin_mx.w,
-            .step = m,
+            .rows = m,
             .facts = gpu.facts,
             .paths = mx_paths,
             .x_aligned16 = true,
@@ -1635,13 +1635,13 @@ void test_linear_mid_m_no_bf16_dequant_dead_zone(Rng& rng, GpuContext& gpu, weig
     for (const int m : {16, 32, 48}) {
         const auto expected = (m <= 32) ? nn::LinearPath::native_wide : nn::LinearPath::w8a8;
         SEPPIA_TEST_EQ(nn::pick_linear_path({.w = w_i8,
-                                             .step = m,
+                                             .rows = m,
                                              .facts = gpu.facts,
                                              .paths = gpu.paths,
                                              .allow_block_scaled_lt = false}),
                        expected);
         SEPPIA_TEST_EQ(nn::pick_linear_path({.w = w_i8,
-                                             .step = m,
+                                             .rows = m,
                                              .facts = sm86_facts,
                                              .paths = gpu.paths,
                                              .allow_block_scaled_lt = false}),
@@ -1678,26 +1678,26 @@ void test_linear_mid_m_no_bf16_dequant_dead_zone(Rng& rng, GpuContext& gpu, weig
     w_exl3_probe.exl3_flags = weights::k_exl3_flag_strips;
     for (const int m : {16, 32, 48}) {
         SEPPIA_TEST_EQ(nn::pick_linear_path({.w = w_exl3_probe,
-                                             .step = m,
+                                             .rows = m,
                                              .facts = gpu.facts,
                                              .paths = gpu.paths,
                                              .allow_block_scaled_lt = false}),
                        nn::LinearPath::gemv);
         SEPPIA_TEST_EQ(nn::pick_linear_path({.w = w_exl3_probe,
-                                             .step = m,
+                                             .rows = m,
                                              .facts = sm86_facts,
                                              .paths = gpu.paths,
                                              .allow_block_scaled_lt = false}),
                        nn::LinearPath::gemv);
     }
     SEPPIA_TEST_CHECK(nn::pick_linear_path({.w = w_exl3_probe,
-                                            .step = 64,
+                                            .rows = 64,
                                             .facts = gpu.facts,
                                             .paths = gpu.paths,
                                             .allow_block_scaled_lt = false}) !=
                       nn::LinearPath::bf16_dequant);
     SEPPIA_TEST_CHECK(nn::pick_linear_path({.w = w_exl3_probe,
-                                            .step = 64,
+                                            .rows = 64,
                                             .facts = sm86_facts,
                                             .paths = gpu.paths,
                                             .allow_block_scaled_lt = false}) !=
@@ -1709,13 +1709,13 @@ void test_linear_mid_m_no_bf16_dequant_dead_zone(Rng& rng, GpuContext& gpu, weig
     w_q4k_probe.format = weights::QuantFormat::q4_k;
     for (const int m : {16, 32, 48}) {
         SEPPIA_TEST_CHECK(nn::pick_linear_path({.w = w_q4k_probe,
-                                                .step = m,
+                                                .rows = m,
                                                 .facts = gpu.facts,
                                                 .paths = gpu.paths,
                                                 .allow_block_scaled_lt = false}) !=
                           nn::LinearPath::gemv);
         SEPPIA_TEST_CHECK(nn::pick_linear_path({.w = w_q4k_probe,
-                                                .step = m,
+                                                .rows = m,
                                                 .facts = sm86_facts,
                                                 .paths = gpu.paths,
                                                 .allow_block_scaled_lt = false}) !=

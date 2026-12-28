@@ -49,7 +49,7 @@ void swa_ring_commit_slots_layers(const SwaLayerRingArgs* descs_dev, int num_lay
                                   int bucket_slots, int max_rows, int window, int kv_heads,
                                   int head_dim, Stream stream);
 
-void apply_edit_bf16(void* x_bf16, int rows, int hidden, const edit::Visit& visit, Stream stream);
+void apply_edit_bf16(void* x_bf16, int rows, int hidden, const weights::edit::Visit& visit, Stream stream);
 
 void post_norm_add_pre_norm_bf16(const void* sub_bf16, void* residual_io_bf16,
                                  void* next_norm_out_bf16, const float* post_w, float post_eps,

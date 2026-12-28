@@ -374,7 +374,7 @@ std::string WeightNames::layer(int index, std::string_view hf_suffix,
 }
 
 lora::Stack open_adapters(const ArchParams& arch, const WeightNames& names,
-                          lora::AdapterFiles files) {
+                          std::span<const lora::File> files) {
     std::vector<lora::Linear> linears;
     const int h = arch.hidden;
     const int q = arch.q_dim();
@@ -413,7 +413,7 @@ lora::Stack open_adapters(const ArchParams& arch, const WeightNames& names,
         add_layer_proj(l, "mlp.up_proj", "ffn_up", inter, h);
         add_layer_proj(l, "mlp.down_proj", "ffn_down", h, inter);
     }
-    return lora::open_folded(files, linears, &aliases);
+    return lora::open(files, linears, &aliases);
 }
 
 }  // namespace seppia::models::muse_glimmer

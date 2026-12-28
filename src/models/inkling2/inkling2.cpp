@@ -48,7 +48,7 @@ std::size_t head_blas_ws_bytes(const ArchParams& arch) noexcept {
 
 }  // namespace
 
-Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
+Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
     : cfg_(cfg), edit_plan_hash_(edit_plan.hash), edit_(std::move(edit_plan)) {
     if (cfg_.cap_ctx_tokens < 16) {
         throw std::invalid_argument("inkling2::Model: cap_ctx_tokens must be at least 16");
@@ -578,7 +578,7 @@ void Model::verify_logits(const float* logits_dev, int m, const draft::Proposal&
                    arch_.logits_stride, vsc, hws);
 }
 
-std::unique_ptr<models::Model> open(const RuntimeConfig& cfg, edit::Plan edit_plan) {
+std::unique_ptr<models::Model> open(const RuntimeConfig& cfg, weights::edit::Plan edit_plan) {
     return std::make_unique<Model>(cfg, std::move(edit_plan));
 }
 

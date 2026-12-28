@@ -35,7 +35,7 @@ namespace {
 
 constexpr std::size_t k_align_bytes = weights::k_align_bytes;
 
-std::unique_ptr<models::Model> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
+std::unique_ptr<models::Model> make_runtime(const RuntimeConfig& cfg, weights::edit::Plan edit_plan) {
     return std::make_unique<Model>(cfg, std::move(edit_plan));
 }
 
@@ -61,7 +61,7 @@ std::size_t measure_prefill_peak_for_cap(int cap_m, MeasureFn&& measure_fn) {
 
 void register_family() { register_factory(ArchFamily::qwen4, &make_runtime); }
 
-Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
+Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
     : cfg_(cfg),
       model_(cfg.model.hidden > 0 ? cfg.model : ModelConfig::qwen4_35b_a3b()),
       edit_plan_(std::move(edit_plan)),
@@ -69,16 +69,16 @@ Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
       state_(std::make_unique<State>()),
       graphs_enabled_(cfg.use_cuda_graphs) {
     if (edit_plan_.is_active()) {
-        if (edit_plan_.kind != edit::Kind::steer) {
+        if (edit_plan_.kind != weights::edit::Kind::steer) {
             throw std::invalid_argument("qwen4: --ablate is not supported on Qwen4 models");
         }
-        for (const edit::Visit& v : edit_plan_.attn) {
+        for (const weights::edit::Visit& v : edit_plan_.attn) {
             if (v.is_active()) {
                 throw std::invalid_argument(
                     "qwen4: attention-branch steering is not supported on Qwen4 models");
             }
         }
-        for (const edit::Visit& v : edit_plan_.mlp) {
+        for (const weights::edit::Visit& v : edit_plan_.mlp) {
             if (v.has_ablation()) {
                 throw std::invalid_argument("qwen4: --ablate is not supported on Qwen4 models");
             }

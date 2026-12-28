@@ -294,7 +294,7 @@ post_norm_add_pre_norm_bf16_kernel(const __nv_bfloat16* __restrict__ sub_in,
 }
 
 __global__ void __launch_bounds__(256)
-apply_edit_bf16_kernel(__nv_bfloat16* __restrict__ x, int rows, int hidden, edit::Visit visit) {
+apply_edit_bf16_kernel(__nv_bfloat16* __restrict__ x, int rows, int hidden, weights::edit::Visit visit) {
     __shared__ float s_red[8];
     const int row = static_cast<int>(blockIdx.x);
     if (row >= rows) return;
@@ -303,7 +303,7 @@ apply_edit_bf16_kernel(__nv_bfloat16* __restrict__ x, int rows, int hidden, edit
 
     const bool has_abl = visit.has_ablation() && visit.ablation_dir != nullptr &&
                          visit.ablation_params != nullptr;
-    const bool has_det = has_abl && visit.ablation == edit::AblationKind::detected &&
+    const bool has_det = has_abl && visit.ablation == weights::edit::AblationKind::detected &&
                          visit.ablation_detector != nullptr;
     const bool has_steer = visit.has_steer();
 
@@ -454,7 +454,7 @@ void swa_ring_commit_slots_layers(const SwaLayerRingArgs* descs_dev, int num_lay
     CUDA_CHECK(cudaGetLastError());
 }
 
-void apply_edit_bf16(void* x_bf16, int rows, int hidden, const edit::Visit& visit, Stream stream) {
+void apply_edit_bf16(void* x_bf16, int rows, int hidden, const weights::edit::Visit& visit, Stream stream) {
     if (rows <= 0 || hidden <= 0 || !visit.is_active()) return;
     SEPPIA_CHECK(x_bf16 != nullptr, "muse_glimmer::apply_edit_bf16: null x_bf16");
     apply_edit_bf16_kernel<<<static_cast<unsigned>(rows), 256, 0,

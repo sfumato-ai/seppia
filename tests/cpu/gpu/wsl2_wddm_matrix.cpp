@@ -53,14 +53,14 @@ gpu::ModelFootprint make_small_dense_footprint() {
     return fp;
 }
 
-void test_resolve_is_wddm_truth_table() {
-    SEPPIA_TEST_CHECK(!gpu::resolve_is_wddm(false, false, false, 0));
-    SEPPIA_TEST_CHECK(!gpu::resolve_is_wddm(false, false, true, 0));
-    SEPPIA_TEST_CHECK(gpu::resolve_is_wddm(true, false, false, 0));
-    SEPPIA_TEST_CHECK(!gpu::resolve_is_wddm(true, false, false, 1));
-    SEPPIA_TEST_CHECK(gpu::resolve_is_wddm(false, true, false, 0));
-    SEPPIA_TEST_CHECK(!gpu::resolve_is_wddm(true, false, true, 0));
-    SEPPIA_TEST_CHECK(!gpu::resolve_is_wddm(false, true, true, 0));
+void test_is_wddm_driver_truth_table() {
+    SEPPIA_TEST_CHECK(!gpu::is_wddm_driver(false, false, false, 0));
+    SEPPIA_TEST_CHECK(!gpu::is_wddm_driver(false, false, true, 0));
+    SEPPIA_TEST_CHECK(gpu::is_wddm_driver(true, false, false, 0));
+    SEPPIA_TEST_CHECK(!gpu::is_wddm_driver(true, false, false, 1));
+    SEPPIA_TEST_CHECK(gpu::is_wddm_driver(false, true, false, 0));
+    SEPPIA_TEST_CHECK(!gpu::is_wddm_driver(true, false, true, 0));
+    SEPPIA_TEST_CHECK(!gpu::is_wddm_driver(false, true, true, 0));
 }
 
 void test_startup_and_steady_floor_matrix() {
@@ -290,7 +290,7 @@ void test_orthogonal_host_pin_limit_and_tier_parity() {
 
 int main() {
     return seppia::test::run("gpu_wsl2_wddm_matrix", [] {
-        test_resolve_is_wddm_truth_table();
+        test_is_wddm_driver_truth_table();
         test_startup_and_steady_floor_matrix();
         test_orthogonal_host_pin_limit_and_tier_parity();
     });

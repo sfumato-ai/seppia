@@ -270,9 +270,9 @@ std::vector<lora::Linear> build_lora_linear_table(const ArchConfig& arch) {
 
 }  // namespace
 
-lora::Stack open_adapters(const ArchConfig& arch, lora::AdapterFiles files) {
+lora::Stack open_adapters(const ArchConfig& arch, std::span<const lora::File> files) {
     const lora::AliasTable aliases = build_lora_alias_table(arch);
-    auto stack = lora::open_folded(files, build_lora_linear_table(arch), &aliases);
+    auto stack = lora::open(files, build_lora_linear_table(arch), &aliases);
     for (const auto& target : lora::matched_targets(stack)) {
         if (target.find("ffn_up_exps") != std::string::npos ||
             target.find(".experts.up_proj") != std::string::npos) {
@@ -305,15 +305,15 @@ bool validate_repacked_mxfp4_header(const os::MappedFile& mf,
            got.total_file_bytes == want.total_file_bytes;
 }
 
-kernels::ExpertLayout resolve_spilled_mxfp4_w2_layout(bool is_gguf, bool is_file_mmap,
-                                                      kernels::QuantFormat w13_format,
-                                                      kernels::QuantFormat w2_format, int hidden,
+weights::ExpertLayout resolve_spilled_mxfp4_w2_layout(bool is_gguf, bool is_file_mmap,
+                                                      weights::QuantFormat w13_format,
+                                                      weights::QuantFormat w2_format, int hidden,
                                                       int inter,
                                                       bool& noted_gguf_mmap_fallback) noexcept {
-    if (w13_format != kernels::QuantFormat::mxfp4 ||
-        w2_format != kernels::QuantFormat::mxfp4 || hidden <= 0 || inter <= 0 ||
+    if (w13_format != weights::QuantFormat::mxfp4 ||
+        w2_format != weights::QuantFormat::mxfp4 || hidden <= 0 || inter <= 0 ||
         (hidden % 128) != 0 || (inter % 32) != 0) {
-        return kernels::ExpertLayout::row_major;
+        return weights::ExpertLayout::row_major;
     }
     if (is_gguf && is_file_mmap) {
         if (!noted_gguf_mmap_fallback) {
@@ -321,9 +321,9 @@ kernels::ExpertLayout resolve_spilled_mxfp4_w2_layout(bool is_gguf, bool is_file
             perf::state().note("spill_gguf_mmap_row_major_w2",
                                "GGUF read-only file-mmap keeps row_major w2");
         }
-        return kernels::ExpertLayout::row_major;
+        return weights::ExpertLayout::row_major;
     }
-    return kernels::ExpertLayout::mxfp4_col_g32;
+    return weights::ExpertLayout::mxfp4_col_g32;
 }
 
 std::vector<std::filesystem::path> repacked_mxfp4_cache_dirs(

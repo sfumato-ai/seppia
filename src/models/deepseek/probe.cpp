@@ -911,23 +911,23 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     return fp;
 }
 
-kv::Format validate_runtime_contract(kv::Format kv_fmt, const edit::Plan& edit_plan) {
+kv::Format validate_runtime_contract(kv::Format kv_fmt, const weights::edit::Plan& edit_plan) {
     if (kv_fmt != kv::Format::bf16 && kv_fmt != kv::Format::fp8) {
         throw std::invalid_argument("deepseek: unsupported KV format '" +
                                     std::string(kv::name_of(kv_fmt)) +
                                     "' (supported: fp8, bf16)");
     }
     if (edit_plan.is_active()) {
-        if (edit_plan.kind == edit::Kind::ablation || edit_plan.kind == edit::Kind::combined) {
+        if (edit_plan.kind == weights::edit::Kind::ablation || edit_plan.kind == weights::edit::Kind::combined) {
             throw std::invalid_argument("deepseek: --ablate is not supported on DeepSeek models");
         }
-        for (const edit::Visit& v : edit_plan.attn) {
+        for (const weights::edit::Visit& v : edit_plan.attn) {
             if (v.has_ablation()) {
                 throw std::invalid_argument(
                     "deepseek: --ablate is not supported on DeepSeek models");
             }
         }
-        for (const edit::Visit& v : edit_plan.mlp) {
+        for (const weights::edit::Visit& v : edit_plan.mlp) {
             if (v.has_ablation()) {
                 throw std::invalid_argument(
                     "deepseek: --ablate is not supported on DeepSeek models");

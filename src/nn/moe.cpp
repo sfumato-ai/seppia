@@ -15,7 +15,6 @@ namespace seppia::nn {
 namespace {
 
 constexpr int k_prefill_stage_slots = 32;
-constexpr int k_w4a4_min_tokens = 16;
 
 struct StageBinding {
     weights::Expert experts{};
@@ -91,7 +90,7 @@ StageBinding bind_stage(Ctx& c, const weights::Expert& cached, const kernels::mo
 
 struct MissContext {
     const kernels::moe::cache::Table* cache = nullptr;
-    const PrefillMissStage* prefill_stage = nullptr;
+    const weights::PrefillMissStage* prefill_stage = nullptr;
     const kernels::moe::RouteWork* miss_work = nullptr;
     const std::int32_t* miss_experts = nullptr;
     const std::int32_t* miss_exp_n = nullptr;
@@ -163,7 +162,7 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::QuantFor
     const PrefillGemmKind kind = pick_moe_path({.format = fmt,
                                                 .layout = layout,
                                                 .is_gate_up = is_gate_up,
-                                                .tokens = tokens,
+                                                .rows = tokens,
                                                 .launch = policy,
                                                 .shape = shape,
                                                 .force_bf16 = force_bf16,
@@ -306,7 +305,7 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const Bf16> x,
                              const kernels::moe::cache::Table* cache,
                              std::optional<RouterScore> score,
                              const std::uint8_t* alt_bias_mask,
-                             const PrefillMissStage* prefill_miss_stage,
+                             const weights::PrefillMissStage* prefill_miss_stage,
                              std::int32_t* top_idx_out) {
     const gpu::Facts& f = detail::resolve_facts(self.facts);
     const gpu::Paths& p = detail::resolve_paths(self.paths);
@@ -652,8 +651,12 @@ void MoE::decode(Ctx& c, Tensor<const Bf16> x, const std::int32_t* idx, const fl
     const bool has_lora_down = (lora != nullptr && lora->has_down());
     const int max_decode_rows = std::max(
         kernels::moe::k_max_decode_m,
-        kernels::moe::decode_chunk_limit(experts, shape, conv_w != nullptr, tree_mask != nullptr,
-                                         has_lora_up, has_lora_down));
+        kernels::moe::decode_chunk_limit(
+            experts, shape,
+            {.has_conv = conv_w != nullptr,
+             .has_tree_mask = tree_mask != nullptr,
+             .has_lora_up = has_lora_up,
+             .has_lora_down = has_lora_down}));
     if (x.rows > max_decode_rows || x.cols != shape.hidden) {
         throw std::invalid_argument("MoE::decode: shape mismatch");
     }
@@ -748,8 +751,8 @@ void MoE::decode_chunked(Ctx& c, Tensor<const Bf16> x, const std::int32_t* idx,
     if (x.rows <= 0) return;
     const bool has_lora_up = (lora != nullptr && lora->has_up());
     const bool has_lora_down = (lora != nullptr && lora->has_down());
-    const int step =
-        kernels::moe::decode_chunk_limit(experts, shape, false, false, has_lora_up, has_lora_down);
+    const int step = kernels::moe::decode_chunk_limit(
+        experts, shape, {.has_lora_up = has_lora_up, .has_lora_down = has_lora_down});
     if (x.rows <= step) {
         decode(c, x, idx, wts, nullptr, nullptr, out_f32, nullptr, nullptr, ws, nullptr, lora_idx);
         return;
@@ -772,7 +775,7 @@ void MoE::decode_chunked(Ctx& c, Tensor<const Bf16> x, const std::int32_t* idx,
 }
 
 bool MoE::can_prefill_routed(int tokens, const kernels::moe::cache::Table* cache,
-                             const PrefillMissStage* prefill_miss_stage) const noexcept {
+                             const weights::PrefillMissStage* prefill_miss_stage) const noexcept {
     if (tokens <= 0) return false;
     const bool use_cache = (cache != nullptr && cache->active()) || (prefill_miss_stage != nullptr);
     const bool has_lora_up = (lora != nullptr && lora->has_up());
@@ -790,7 +793,7 @@ void MoE::prefill_routed(Ctx& c, Tensor<const Bf16> x, const float* router_logit
                          const kernels::moe::cache::Table* cache,
                          std::optional<RouterScore> score,
                          const std::uint8_t* alt_bias_mask,
-                         const PrefillMissStage* prefill_miss_stage,
+                         const weights::PrefillMissStage* prefill_miss_stage,
                          std::int32_t* top_idx_out) const {
     const int tokens = x.rows;
     if (x.cols != shape.hidden || down_out.rows != tokens * shape.top_k ||
@@ -813,7 +816,7 @@ void MoE::prefill(Ctx& c, Tensor<const Bf16> x, const float* router_logits,
                   Tensor<Bf16> out, const kernels::moe::Workspace& ws,
                   const kernels::moe::cache::Table* cache, std::optional<RouterScore> score,
                   const std::uint8_t* alt_bias_mask,
-                  const PrefillMissStage* prefill_miss_stage,
+                  const weights::PrefillMissStage* prefill_miss_stage,
                   std::int32_t* top_idx_out) const {
     if (x.cols != shape.hidden || out.rows != x.rows || out.cols != shape.hidden) {
         throw std::invalid_argument("MoE::prefill: shape mismatch");

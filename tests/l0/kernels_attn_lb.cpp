@@ -510,7 +510,9 @@ bool run_decode_lb(const GpuContext& ctx, Rng& rng, const LbFmt& f, int m, int p
     std::vector<float> rk, rv;
     make_cache_rows(rng, k_cap, rk, rv);
     DeviceArray<uint16_t> drk(to_bf16(rk)), drv(to_bf16(rv));
-    DeviceArray<uint8_t> dk(kv::k_bytes(f.kv, k_cap)), dv(kv::v_bytes(f.kv, k_cap));
+    const ModelConfig kv_cfg = ModelConfig::inkling2_mini();
+    DeviceArray<uint8_t> dk(kv::k_bytes(f.kv, k_cap, kv_cfg)),
+        dv(kv::v_bytes(f.kv, k_cap, kv_cfg));
 
     attn::PackKv pk{};
     pk.format = f.kv;
@@ -635,7 +637,9 @@ bool run_prefill_lb(const GpuContext& ctx, Rng& rng, const LbFmt& f, int pos0, i
 
     DeviceArray<uint16_t> drk(to_bf16(rk)), drv(to_bf16(rv)), dq(to_bf16(qv)),
         drel(to_bf16(rel)), dpj(to_bf16(pj)), dout(static_cast<std::size_t>(tokens) * k_hq * k_d);
-    DeviceArray<uint8_t> dk(kv::k_bytes(f.kv, l_len)), dv(kv::v_bytes(f.kv, l_len));
+    const ModelConfig kv_cfg = ModelConfig::inkling2_mini();
+    DeviceArray<uint8_t> dk(kv::k_bytes(f.kv, l_len, kv_cfg)),
+        dv(kv::v_bytes(f.kv, l_len, kv_cfg));
 
     kv::CacheView view{};
     view.k[0] = dk.get();
@@ -717,8 +721,9 @@ int main(int argc, char** argv) {
             make_cache_rows(rng, k_mse_rows, rk, rv);
             DeviceArray<uint16_t> drk(to_bf16(rk)), drv(to_bf16(rv));
             auto measure_mse = [&](const LbFmt& fmt) {
-                DeviceArray<uint8_t> dk(kv::k_bytes(fmt.kv, k_mse_rows)),
-                    dv(kv::v_bytes(fmt.kv, k_mse_rows));
+                const ModelConfig kv_cfg = ModelConfig::inkling2_mini();
+                DeviceArray<uint8_t> dk(kv::k_bytes(fmt.kv, k_mse_rows, kv_cfg)),
+                    dv(kv::v_bytes(fmt.kv, k_mse_rows, kv_cfg));
                 kv::CacheView view{};
                 view.k[0] = dk.get();
                 view.v[0] = dv.get();

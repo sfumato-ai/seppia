@@ -65,7 +65,7 @@ std::size_t measure_scratch_bytes(const LoadedWeights& weights, const gpu::Facts
                                   bool kv_resident_active = false);
 
 void run_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState& state,
-                 const edit::Plan& edit_plan, const gpu::Facts& facts, const gpu::Paths& paths,
+                 const weights::edit::Plan& edit_plan, const gpu::Facts& facts, const gpu::Paths& paths,
                  const ForwardArgs& args);
 
 void run_layer_kv_warm(nn::Ctx& c, const LoadedWeights& weights, RuntimeState& state, int layer,

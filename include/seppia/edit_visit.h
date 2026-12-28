@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace seppia::edit {
+namespace seppia::weights::edit {
 
 enum class AblationKind : uint8_t {
     none,
@@ -37,4 +37,4 @@ struct Visit {
 static_assert(std::is_trivially_copyable_v<Visit>);
 static_assert(sizeof(Visit) <= 40);
 
-}  // namespace seppia::edit
+}  // namespace seppia::weights::edit

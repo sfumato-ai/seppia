@@ -28,6 +28,10 @@ namespace seppia::lora {
 
 using detail::BiasEntry;
 using detail::DenseAdapter;
+using detail::DiffNames;
+using detail::KronNames;
+using detail::LohaNames;
+using detail::LoraNames;
 using detail::Entry;
 using detail::MoeAdapter;
 using detail::SourceFile;
@@ -102,46 +106,49 @@ struct PlannedItem {
     const DenseAdapter* entry = nullptr;
 };
 
-std::vector<uint16_t> build_lora_a(const SourceFile& src, const DenseAdapter& e, int pad_rank) {
-    if (e.t2.empty()) {
-        return src.read_bf16_2d(e.t0, e.rank, e.in_cols, pad_rank, e.in_cols, false);
+std::vector<uint16_t> pack_lora_a(const SourceFile& src, const DenseAdapter& e,
+                                  const LoraNames& n, int pad_rank) {
+    if (n.mid.empty()) {
+        return src.read_bf16_2d(n.down, e.rank, e.in_cols, pad_rank, e.in_cols, false);
     }
-    const auto a = src.read_f32(e.t0);
-    const auto m = src.read_f32(e.t2);
+    const auto a = src.read_f32(n.down);
+    const auto m = src.read_f32(n.mid);
     const auto eff = matmul_f32(m.data(), e.rank, e.rank_in, a.data(), e.in_cols, false);
-    return to_bf16_padded(eff, e.rank, e.in_cols, pad_rank, e.in_cols, false, e.t0);
+    return to_bf16_padded(eff, e.rank, e.in_cols, pad_rank, e.in_cols, false, n.down);
 }
 
-std::vector<uint16_t> build_kron_w1(const SourceFile& src, const DenseAdapter& e, bool swap_now) {
-    if (!e.t0.empty()) return src.read_bf16_2d(e.t0, e.r1, e.c1, e.r1, e.c1, swap_now);
-    const auto a = src.read_f32(e.t2);
-    const auto b = src.read_f32(e.t3);
-    const int k = static_cast<int>(src.st->require(e.t2).shape[1]);
+std::vector<uint16_t> pack_kron_w1(const SourceFile& src, const DenseAdapter& e,
+                                   const KronNames& n, bool swap_now) {
+    if (!n.w1.empty()) return src.read_bf16_2d(n.w1, e.r1, e.c1, e.r1, e.c1, swap_now);
+    const auto a = src.read_f32(n.w1_a);
+    const auto b = src.read_f32(n.w1_b);
+    const int k = static_cast<int>(src.st->require(n.w1_a).shape[1]);
     const auto prod = matmul_f32(a.data(), e.r1, k, b.data(), e.c1, false);
-    return to_bf16_padded(prod, e.r1, e.c1, e.r1, e.c1, swap_now, e.t2);
+    return to_bf16_padded(prod, e.r1, e.c1, e.r1, e.c1, swap_now, n.w1_a);
 }
 
-std::vector<uint16_t> build_kron_w2(const SourceFile& src, const DenseAdapter& e) {
-    if (!e.t1.empty()) return src.read_bf16_2d(e.t1, e.r2, e.c2, e.r2, e.c2, false);
-    const auto a = src.read_f32(e.t4);
-    const auto b = src.read_f32(e.t5);
-    if (e.t6.empty()) {
-        const int k = static_cast<int>(src.st->require(e.t4).shape[1]);
+std::vector<uint16_t> pack_kron_w2(const SourceFile& src, const DenseAdapter& e,
+                                   const KronNames& n) {
+    if (!n.w2.empty()) return src.read_bf16_2d(n.w2, e.r2, e.c2, e.r2, e.c2, false);
+    const auto a = src.read_f32(n.w2_a);
+    const auto b = src.read_f32(n.w2_b);
+    if (n.t2.empty()) {
+        const int k = static_cast<int>(src.st->require(n.w2_a).shape[1]);
         const auto prod = matmul_f32(a.data(), e.r2, k, b.data(), e.c2, false);
-        return to_bf16_padded(prod, e.r2, e.c2, e.r2, e.c2, false, e.t4);
+        return to_bf16_padded(prod, e.r2, e.c2, e.r2, e.c2, false, n.w2_a);
     }
-    const weights::safetensors::TensorInfo& vt = src.st->require(e.t6);
+    const weights::safetensors::TensorInfo& vt = src.st->require(n.t2);
     const int ra = static_cast<int>(vt.shape[0]);
     const int rb = static_cast<int>(vt.shape[1]);
-    const auto t = src.read_f32(e.t6);
+    const auto t = src.read_f32(n.t2);
     const auto at = matmul_f32(a.data(), e.r2, ra, t.data(), rb, true);
     const auto prod = matmul_f32(at.data(), e.r2, rb, b.data(), e.c2, false);
-    return to_bf16_padded(prod, e.r2, e.c2, e.r2, e.c2, false, e.t6);
+    return to_bf16_padded(prod, e.r2, e.c2, e.r2, e.c2, false, n.t2);
 }
 
-std::vector<uint16_t> build_loha_wa(const SourceFile& src, const std::string& wa_name,
-                                    const std::string& t_name, int out_rows, int rank,
-                                    bool swap_halves) {
+std::vector<uint16_t> pack_loha_wa(const SourceFile& src, const std::string& wa_name,
+                                   const std::string& t_name, int out_rows, int rank,
+                                   bool swap_halves) {
     if (t_name.empty()) {
         return src.read_bf16_2d(wa_name, out_rows, rank, out_rows, rank, swap_halves);
     }
@@ -154,7 +161,7 @@ std::vector<uint16_t> build_loha_wa(const SourceFile& src, const std::string& wa
                           static_cast<int>(vt.shape[1]), swap_halves, wa_name);
 }
 
-std::vector<float> build_dora(const SourceFile& src, const DenseAdapter& e) {
+std::vector<float> read_dora(const SourceFile& src, const DenseAdapter& e) {
     std::vector<float> d = src.read_f32(e.dora_name);
     if (!e.dora_input_axis && e.swap_up_halves) {
         swap_halves_vec(d, static_cast<std::size_t>(e.out_rows), 1, e.dora_name);
@@ -207,29 +214,34 @@ bool tensor_is_all_zero(const SourceFile& src, std::string_view name) {
 bool is_zero_delta_dense(const SourceFile& src, const DenseAdapter& e) {
     if (!e.dora_name.empty()) return false;
     switch (e.kind) {
-        case AdapterKind::lora:
-            return tensor_is_all_zero(src, e.t0) || tensor_is_all_zero(src, e.t1) ||
-                   (!e.t2.empty() && tensor_is_all_zero(src, e.t2));
+        case AdapterKind::lora: {
+            const auto& n = std::get<LoraNames>(e.names);
+            return tensor_is_all_zero(src, n.down) || tensor_is_all_zero(src, n.up) ||
+                   (!n.mid.empty() && tensor_is_all_zero(src, n.mid));
+        }
         case AdapterKind::kron: {
-            const bool w1_zero = !e.t0.empty()
-                                     ? tensor_is_all_zero(src, e.t0)
-                                     : (tensor_is_all_zero(src, e.t2) ||
-                                        tensor_is_all_zero(src, e.t3));
+            const auto& n = std::get<KronNames>(e.names);
+            const bool w1_zero = !n.w1.empty()
+                                     ? tensor_is_all_zero(src, n.w1)
+                                     : (tensor_is_all_zero(src, n.w1_a) ||
+                                        tensor_is_all_zero(src, n.w1_b));
             if (w1_zero) return true;
-            return !e.t1.empty()
-                       ? tensor_is_all_zero(src, e.t1)
-                       : (tensor_is_all_zero(src, e.t4) || tensor_is_all_zero(src, e.t5) ||
-                          (!e.t6.empty() && tensor_is_all_zero(src, e.t6)));
+            return !n.w2.empty()
+                       ? tensor_is_all_zero(src, n.w2)
+                       : (tensor_is_all_zero(src, n.w2_a) || tensor_is_all_zero(src, n.w2_b) ||
+                          (!n.t2.empty() && tensor_is_all_zero(src, n.t2)));
         }
         case AdapterKind::loha: {
-            const bool b1_zero = tensor_is_all_zero(src, e.t0) || tensor_is_all_zero(src, e.t1) ||
-                                 (!e.t4.empty() && tensor_is_all_zero(src, e.t4));
+            const auto& n = std::get<LohaNames>(e.names);
+            const bool b1_zero = tensor_is_all_zero(src, n.w1_a) ||
+                                 tensor_is_all_zero(src, n.w1_b) ||
+                                 (!n.t1.empty() && tensor_is_all_zero(src, n.t1));
             if (!b1_zero) return false;
-            return tensor_is_all_zero(src, e.t2) || tensor_is_all_zero(src, e.t3) ||
-                   (!e.t5.empty() && tensor_is_all_zero(src, e.t5));
+            return tensor_is_all_zero(src, n.w2_a) || tensor_is_all_zero(src, n.w2_b) ||
+                   (!n.t2.empty() && tensor_is_all_zero(src, n.t2));
         }
         case AdapterKind::diff:
-            return tensor_is_all_zero(src, e.t0);
+            return tensor_is_all_zero(src, std::get<DiffNames>(e.names).delta);
     }
     return false;
 }
@@ -406,7 +418,7 @@ std::vector<Factors> pack_dense(const Stack& stack, const std::vector<PlannedIte
         const DenseAdapter& e = *p.entry;
         const SourceFile& src = stack.impl->sources[e.file_idx];
         const float* dora_ptr = p.dora_elems > 0
-            ? pack.put<float>(p.dora_elems, [&] { return build_dora(src, e); }) : nullptr;
+            ? pack.put<float>(p.dora_elems, [&] { return read_dora(src, e); }) : nullptr;
         const FactorMeta meta{
             .out_rows = p.out_rows,
             .row_offset = p.row_offset,
@@ -418,58 +430,62 @@ std::vector<Factors> pack_dense(const Stack& stack, const std::vector<PlannedIte
         };
         switch (p.kind) {
             case AdapterKind::lora: {
+                const auto& n = std::get<LoraNames>(e.names);
                 const uint16_t* a =
-                    e.t2.empty() ? pack.view(src, e.t0, e.rank, p.in_cols, p.pad_rank, p.in_cols, false)
-                                 : pack.put<uint16_t>(checked::mul(p.pad_rank, p.in_cols), [&] {
-                                       return build_lora_a(src, e, p.pad_rank);
-                                   });
-                const uint16_t* b =
-                    pack.view(src, e.t1, p.out_rows, e.rank, p.out_rows, p.pad_rank,
-                              e.swap_up_halves);
+                    n.mid.empty()
+                        ? pack.view(src, n.down, e.rank, p.in_cols, p.pad_rank, p.in_cols, false)
+                        : pack.put<uint16_t>(checked::mul(p.pad_rank, p.in_cols), [&] {
+                              return pack_lora_a(src, e, n, p.pad_rank);
+                          });
+                const uint16_t* b = pack.view(src, n.up, p.out_rows, e.rank, p.out_rows,
+                                              p.pad_rank, e.swap_up_halves);
                 out.push_back(Factors::make_lora({a, b, p.pad_rank}, meta));
                 break;
             }
             case AdapterKind::kron: {
+                const auto& n = std::get<KronNames>(e.names);
                 const bool swap_w1 = e.swap_up_halves && (e.r1 % 2 == 0);
                 const uint16_t* w1 =
-                    !e.t0.empty() ? pack.view(src, e.t0, e.r1, e.c1, e.r1, e.c1, swap_w1)
+                    !n.w1.empty() ? pack.view(src, n.w1, e.r1, e.c1, e.r1, e.c1, swap_w1)
                                   : pack.put<uint16_t>(checked::mul(e.r1, e.c1), [&] {
-                                        return build_kron_w1(src, e, swap_w1);
+                                        return pack_kron_w1(src, e, n, swap_w1);
                                     });
                 const uint16_t* w2 =
-                    !e.t1.empty() ? pack.view(src, e.t1, e.r2, e.c2, e.r2, e.c2, false)
+                    !n.w2.empty() ? pack.view(src, n.w2, e.r2, e.c2, e.r2, e.c2, false)
                                   : pack.put<uint16_t>(checked::mul(e.r2, e.c2), [&] {
-                                        return build_kron_w2(src, e);
+                                        return pack_kron_w2(src, e, n);
                                     });
                 out.push_back(Factors::make_kron(
                     {w1, w2, e.r1, e.c1, e.r2, e.c2, p.swap_kron_halves}, meta));
                 break;
             }
             case AdapterKind::loha: {
+                const auto& n = std::get<LohaNames>(e.names);
                 const uint16_t* w1_a =
-                    e.t4.empty() ? pack.view(src, e.t0, p.out_rows, p.loha_r1, p.out_rows,
+                    n.t1.empty() ? pack.view(src, n.w1_a, p.out_rows, p.loha_r1, p.out_rows,
                                              p.loha_r1, e.swap_up_halves)
                                  : pack.put<uint16_t>(checked::mul(p.out_rows, p.loha_r1), [&] {
-                                       return build_loha_wa(src, e.t0, e.t4, p.out_rows,
-                                                            p.loha_r1, e.swap_up_halves);
+                                       return pack_loha_wa(src, n.w1_a, n.t1, p.out_rows,
+                                                           p.loha_r1, e.swap_up_halves);
                                    });
                 const uint16_t* w1_b =
-                    pack.view(src, e.t1, p.loha_r1, p.in_cols, p.loha_r1, p.in_cols, false);
+                    pack.view(src, n.w1_b, p.loha_r1, p.in_cols, p.loha_r1, p.in_cols, false);
                 const uint16_t* w2_a =
-                    e.t5.empty() ? pack.view(src, e.t2, p.out_rows, p.loha_r2, p.out_rows,
+                    n.t2.empty() ? pack.view(src, n.w2_a, p.out_rows, p.loha_r2, p.out_rows,
                                              p.loha_r2, e.swap_up_halves)
                                  : pack.put<uint16_t>(checked::mul(p.out_rows, p.loha_r2), [&] {
-                                       return build_loha_wa(src, e.t2, e.t5, p.out_rows,
-                                                            p.loha_r2, e.swap_up_halves);
+                                       return pack_loha_wa(src, n.w2_a, n.t2, p.out_rows,
+                                                           p.loha_r2, e.swap_up_halves);
                                    });
                 const uint16_t* w2_b =
-                    pack.view(src, e.t3, p.loha_r2, p.in_cols, p.loha_r2, p.in_cols, false);
+                    pack.view(src, n.w2_b, p.loha_r2, p.in_cols, p.loha_r2, p.in_cols, false);
                 out.push_back(
                     Factors::make_loha({w1_a, w1_b, w2_a, w2_b, p.loha_r1, p.loha_r2}, meta));
                 break;
             }
             case AdapterKind::diff: {
-                const uint16_t* delta = pack.view(src, e.t0, p.out_rows, p.in_cols, p.out_rows,
+                const auto& n = std::get<DiffNames>(e.names);
+                const uint16_t* delta = pack.view(src, n.delta, p.out_rows, p.in_cols, p.out_rows,
                                                   p.in_cols, e.swap_up_halves);
                 out.push_back(Factors::make_diff({delta}, meta));
                 break;
@@ -508,7 +524,7 @@ Stack open(std::span<const File> files, std::span<const Linear> linears,
     stack.stats.resize(files.size());
     stack.impl->sources.reserve(files.size());
 
-    const auto by_key = detail::build_linear_index(linears);
+    const auto by_key = detail::index_linears(linears);
 
     for (std::size_t file_idx = 0; file_idx < files.size(); ++file_idx) {
         const File& file = files[file_idx];
@@ -557,14 +573,6 @@ Stack open(std::span<const File> files, std::span<const Linear> linears,
         }
     }
     return stack;
-}
-
-Stack open_folded(AdapterFiles adapters, std::span<const Linear> linears,
-                  const AliasTable* aliases) {
-    std::vector<File> files;
-    files.reserve(adapters.size());
-    for (const auto& [path, scale] : adapters) files.push_back({path, scale});
-    return open(files, linears, aliases);
 }
 
 FactorLayout factor_layout(const Stack& stack) {
@@ -728,17 +736,16 @@ uint64_t hash_file_contents(uint64_t h, const std::filesystem::path& file_path) 
     return h;
 }
 
-uint64_t hash_files(uint64_t seed,
-                    std::span<const std::pair<std::filesystem::path, float>> loras) noexcept {
+uint64_t hash_files(uint64_t seed, std::span<const File> loras) noexcept {
     uint64_t h = seed;
-    for (const auto& [lora_path, lora_scale] : loras) {
-        if (lora_scale == 0.0f) continue;
-        h = math::fnv1a64(os::path_utf8(lora_path), h);
-        h = math::fnv1a64(&lora_scale, sizeof(lora_scale), h);
+    for (const File& f : loras) {
+        if (f.strength == 0.0f) continue;
+        h = math::fnv1a64(os::path_utf8(f.path), h);
+        h = math::fnv1a64(&f.strength, sizeof(f.strength), h);
         std::error_code ec;
-        std::filesystem::path content_path = lora_path;
-        if (std::filesystem::is_directory(lora_path, ec)) {
-            content_path = lora_path / "adapter_model.safetensors";
+        std::filesystem::path content_path = f.path;
+        if (std::filesystem::is_directory(f.path, ec)) {
+            content_path = f.path / "adapter_model.safetensors";
         }
         h = hash_file_contents(h, content_path);
         const std::filesystem::path cfg_path =

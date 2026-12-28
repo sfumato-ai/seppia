@@ -27,7 +27,7 @@ namespace seppia::models::deepseek {
 
 class Model final : public models::Model {
   public:
-    Model(const RuntimeConfig& cfg, edit::Plan edit_plan);
+    Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan);
     ~Model() noexcept override;
 
     Model(const Model&) = delete;
@@ -37,7 +37,7 @@ class Model final : public models::Model {
     const gpu::Facts& facts() const noexcept override { return cfg_.facts; }
     const gpu::Paths& paths() const noexcept override { return cfg_.profile.precision.paths; }
     Stream stream() const noexcept override { return stream_.get(); }
-    const edit::Plan& edit_plan() const noexcept override { return edit_plan_; }
+    const weights::edit::Plan& edit_plan() const noexcept override { return edit_plan_; }
     const weights::Policy& resolved_policy() const noexcept override {
         return weights_ ? weights_->resolved_policy : cfg_.policy;
     }
@@ -169,7 +169,7 @@ class Model final : public models::Model {
     void ensure_spec_buffers();
 
     RuntimeConfig cfg_{};
-    edit::Plan edit_plan_{};
+    weights::edit::Plan edit_plan_{};
     Schedule schedule_{};
     cuda::OwnedStream stream_;
     std::unique_ptr<LoadedWeights> weights_;

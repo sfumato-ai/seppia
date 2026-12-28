@@ -212,7 +212,7 @@ const weights::checkpoint::TensorInfo* find_canonical_tensor(
 
 bool has_canonical_lora(const lora::Stack* lora_stack, std::string_view canonical) noexcept {
     if (lora_stack == nullptr) return false;
-    return lora::has_entries(*lora_stack, lora::strip_weight_suffix(canonical));
+    return lora::active_linear(*lora_stack, lora::strip_weight_suffix(canonical)) != nullptr;
 }
 
 constexpr DenseLoadConfig k_nc_dense_cfg{
@@ -1583,7 +1583,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         spill_host_owners.push_back(repacked_st_mmap);
     }
 
-    const kernels::MoeShape moe_shape{
+    const weights::MoeShape moe_shape{
         .hidden = arch.moe_latent_dim,
         .inter = arch.moe_inter_size,
         .experts = m.experts,
@@ -1988,7 +1988,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             h = hash_mix(h, static_cast<uint64_t>(lw.moe.shared_w2.format));
 
             weights::Expert exp{};
-            exp.gate_up = kernels::GateUpLayout::nongated;
+            exp.gate_up = weights::GateUpLayout::nongated;
 
             if (is_gguf) {
                 const weights::checkpoint::TensorInfo* up_ti = bundle.find(pfx + "ffn_up_exps.weight");
@@ -2339,7 +2339,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 desc.host_experts = mexp;
                 desc.is_host_unpinned = true;
                 desc.is_drafter_layer = true;
-                desc.shape = kernels::MoeShape{
+                desc.shape = weights::MoeShape{
                     .hidden = arch.moe_latent_dim,
                     .inter = arch.moe_inter_size,
                     .experts = m.experts,

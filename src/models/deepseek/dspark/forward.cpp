@@ -298,8 +298,8 @@ void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16
         cache_view.ring_slots = ring_slots_;
         cache_view.kv_format = kernels::attn::mla::LatentKvFormat::fp8_fp4;
 
-        attn.forward(c, norm_in, pos_base, nullptr, cache_view, sub_out, nullptr,
-                     nullptr, true);
+        attn.forward(c, norm_in, cache_view, sub_out,
+                     nn::MlaForwardArgs{.pos_base = pos_base, .update_cache = true});
 
         kernels::norm::mhc::post_expand(sub_out.data, x_a.data, post_mix.data, comb_mix.data, blk,
                                         hidden, hc_count, x_b.data, stream);

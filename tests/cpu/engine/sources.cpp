@@ -111,7 +111,7 @@ void test_side_inputs() {
     probe.has_drafter = true;
     const auto weights = file("adapter/adapter_model.safetensors");
     const auto config = file("adapter/adapter_config.json");
-    probe.loras.emplace_back(adapter, 1.0f);
+    probe.loras.push_back({adapter, 1.0f});
     models::VisionSource vision;
     vision.path = file("vision.gguf");
     for (const auto& path : {*vision.path, *probe.ple_path, weights, config,

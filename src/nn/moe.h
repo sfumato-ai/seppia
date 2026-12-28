@@ -17,8 +17,6 @@
 
 namespace seppia::nn {
 
-using PrefillMissStage = kernels::PrefillMissStage;
-
 constexpr kernels::moe::Shape moe_shape(const ModelConfig& cfg,
                                         bool has_softcap = false) noexcept {
     return kernels::moe::Shape{
@@ -32,11 +30,11 @@ constexpr kernels::moe::Shape moe_shape(const ModelConfig& cfg,
 }
 
 inline bool can_split_moe_fill(int rows, const kernels::moe::cache::Table& cache,
-                               const weights::Expert& experts, bool fused_s8tc, bool aux_ready,
-                               bool pdl) noexcept {
+                               const weights::Expert& experts,
+                               weights::MoeSplitFillCaps caps) noexcept {
     return cache.active() &&
            kernels::moe::can_split_moe_fill(rows, cache.live_slots, cache.experts,
-                                            cache.plane_count, fused_s8tc, aux_ready, pdl) &&
+                                            cache.plane_count, caps) &&
            cache.planes[0].dst == experts.w13 && cache.planes[1].dst == experts.w2;
 }
 
@@ -66,7 +64,7 @@ struct MoE {
                         const std::int32_t* lora_idx = nullptr) const;
 
     bool can_prefill_routed(int tokens, const kernels::moe::cache::Table* cache = nullptr,
-                            const PrefillMissStage* prefill_miss_stage = nullptr) const noexcept;
+                            const weights::PrefillMissStage* prefill_miss_stage = nullptr) const noexcept;
 
     void prefill_routed(Ctx& c, Tensor<const Bf16> x, const float* router_logits,
                         Tensor<Bf16> down_out, Tensor<float> wts_out,
@@ -74,7 +72,7 @@ struct MoE {
                         const kernels::moe::cache::Table* cache = nullptr,
                         std::optional<RouterScore> score = std::nullopt,
                         const std::uint8_t* alt_bias_mask = nullptr,
-                        const PrefillMissStage* prefill_miss_stage = nullptr,
+                        const weights::PrefillMissStage* prefill_miss_stage = nullptr,
                         std::int32_t* top_idx_out = nullptr) const;
 
     void prefill(Ctx& c, Tensor<const Bf16> x, const float* router_logits, Tensor<Bf16> out,
@@ -82,7 +80,7 @@ struct MoE {
                  const kernels::moe::cache::Table* cache = nullptr,
                  std::optional<RouterScore> score = std::nullopt,
                  const std::uint8_t* alt_bias_mask = nullptr,
-                 const PrefillMissStage* prefill_miss_stage = nullptr,
+                 const weights::PrefillMissStage* prefill_miss_stage = nullptr,
                  std::int32_t* top_idx_out = nullptr) const;
 
     Tensor<Bf16> prefill(Ctx& c, Tensor<const Bf16> x, const float* router_logits,
@@ -90,7 +88,7 @@ struct MoE {
                          const kernels::moe::cache::Table* cache = nullptr,
                          std::optional<RouterScore> score = std::nullopt,
                          const std::uint8_t* alt_bias_mask = nullptr,
-                         const PrefillMissStage* prefill_miss_stage = nullptr,
+                         const weights::PrefillMissStage* prefill_miss_stage = nullptr,
                          std::int32_t* top_idx_out = nullptr) const {
         auto out = c.alloc<Bf16>(x.rows, x.cols);
         prefill(c, x, router_logits, out, ws, cache, score, alt_bias_mask, prefill_miss_stage,

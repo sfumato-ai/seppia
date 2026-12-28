@@ -15,6 +15,17 @@
 
 namespace seppia::nn {
 
+struct DualLatentCacheView;
+
+struct MlaResidentHooks {
+    virtual ~MlaResidentHooks() = default;
+    virtual bool on_compressed_ready(const void* comp_bf16, int count, int prev_comp_row,
+                                     Stream stream) = 0;
+    virtual void on_before_attn(const std::int32_t* selected_indices, int tokens, int top_k,
+                                DualLatentCacheView& view, Stream stream) = 0;
+    virtual bool on_run_prefill(const kernels::attn::mla::DualBranchArgs& args, Ctx& c) = 0;
+};
+
 struct DualLatentCacheView {
     void* window_ring = nullptr;
     void* compressed_kv = nullptr;
@@ -24,7 +35,7 @@ struct DualLatentCacheView {
     int res_table_pages = 0;
     kernels::attn::mla::KvResidentWrite resident_write{};
     kernels::attn::mla::CompressState compress_state{};
-    int ring_slots = 136;
+    int ring_slots = 0;
     int page_tokens = kernels::attn::mla::k_default_page_tokens;
     int compress_len = 0;
     int max_compress_len = 0;
@@ -35,21 +46,26 @@ struct DualLatentCacheView {
     const std::int32_t* batch_slot_ids = nullptr;
     std::size_t window_slot_stride_bytes = 0;
     int block_table_stride = 0;
-    std::size_t state_kv_slot_stride_elems = kernels::attn::mla::k_latent_dim;
-    std::size_t state_score_slot_stride_elems = kernels::attn::mla::k_latent_dim;
+    std::size_t state_kv_slot_stride_elems = 0;
+    std::size_t state_score_slot_stride_elems = 0;
     int compress_ratio = 2;
     kernels::attn::mla::LatentKvFormat kv_format = kernels::attn::mla::LatentKvFormat::fp8_fp4;
-    void (*on_compressed_ready)(void* user, const void* comp_bf16, int count, int prev_comp_row,
-                                Stream stream) = nullptr;
-    void* on_compressed_user = nullptr;
-    void (*on_before_attn)(void* user, const std::int32_t* selected_indices, int tokens, int top_k,
-                           DualLatentCacheView& view, Stream stream) = nullptr;
-    void* on_before_attn_user = nullptr;
-    void (*on_run_prefill)(void* user, const kernels::attn::mla::DualBranchArgs& args,
-                           Ctx& c) = nullptr;
-    void* on_run_prefill_user = nullptr;
+    MlaResidentHooks* resident_hooks = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<DualLatentCacheView>);
+
+struct MlaForwardArgs {
+    int pos_base = 0;
+    const std::int32_t* pos_dev = nullptr;
+    const std::int64_t* pos_i64_dev = nullptr;
+    const std::int32_t* external_selected_indices = nullptr;
+    std::int32_t* out_selected_indices = nullptr;
+    bool update_cache = true;
+    const std::uint8_t* candidate_block_mask = nullptr;
+    std::uint8_t* out_candidate_block_mask = nullptr;
+    int candidate_mask_stride = 0;
+};
+static_assert(std::is_trivially_copyable_v<MlaForwardArgs>);
 
 struct DualLatentAttention {
     weights::Dense wq_a{};
@@ -72,35 +88,27 @@ struct DualLatentAttention {
     const gpu::Facts* facts = nullptr;
     const gpu::Paths* paths = nullptr;
     kernels::attn::mla::RopeSpec rope{};
-    int hidden = 5120;
-    int q_heads = 64;
-    int head_dim = kernels::attn::mla::k_latent_dim;
-    int rope_dim = 64;
-    int q_lora_rank = 1280;
-    int o_lora_rank = 1024;
-    int o_groups = 8;
-    int window_size = 128;
-    int indexer_heads = kernels::attn::sparse_indexer::k_indexer_heads;
-    int indexer_head_dim = kernels::attn::sparse_indexer::k_indexer_head_dim;
-    int indexer_topk = 512;
-    int candidate_block_size = 8;
-    int candidate_topk_blocks = 2048;
+    int hidden = 0;
+    int q_heads = 0;
+    int head_dim = 0;
+    int rope_dim = 0;
+    int q_lora_rank = 0;
+    int o_lora_rank = 0;
+    int o_groups = 0;
+    int window_size = 0;
+    int indexer_heads = 0;
+    int indexer_head_dim = 0;
+    int indexer_topk = 0;
+    int candidate_block_size = 0;
+    int candidate_topk_blocks = 0;
     float rms_eps = 1e-6f;
     bool is_kv_source = true;
     bool is_index_source = true;
     bool is_bidirectional_block = false;
     std::size_t blas_workspace_bytes = kernels::blas::k_default_workspace_bytes;
 
-    void forward(Ctx& c, Tensor<const Bf16> x, int pos_base,
-                 const std::int32_t* pos_dev, DualLatentCacheView& cache,
-                 Tensor<Bf16> out,
-                 const std::int32_t* external_selected_indices = nullptr,
-                 std::int32_t* out_selected_indices = nullptr,
-                 bool update_cache = true,
-                 const std::uint8_t* candidate_block_mask = nullptr,
-                 std::uint8_t* out_candidate_block_mask = nullptr,
-                 int candidate_mask_stride = 0,
-                 const std::int64_t* pos_i64_dev = nullptr) const;
+    void forward(Ctx& c, Tensor<const Bf16> x, DualLatentCacheView& cache, Tensor<Bf16> out,
+                 const MlaForwardArgs& args = {}) const;
 };
 static_assert(std::is_trivially_copyable_v<DualLatentAttention>);
 

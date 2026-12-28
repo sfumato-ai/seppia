@@ -37,15 +37,17 @@ kernels::rope::Params to_rope_params(const kernels::attn::mla::RopeSpec& r, int 
 
 }  // namespace
 
-void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, int pos_base,
-                                  const std::int32_t* pos_dev, DualLatentCacheView& cache,
-                                  Tensor<Bf16> out,
-                                  const std::int32_t* external_selected_indices,
-                                  std::int32_t* out_selected_indices, bool update_cache,
-                                  const std::uint8_t* candidate_block_mask,
-                                  std::uint8_t* out_candidate_block_mask,
-                                  int candidate_mask_stride,
-                                  const std::int64_t* pos_i64_dev) const {
+void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, DualLatentCacheView& cache,
+                                  Tensor<Bf16> out, const MlaForwardArgs& args) const {
+    const int pos_base = args.pos_base;
+    const std::int32_t* const pos_dev = args.pos_dev;
+    const std::int32_t* const external_selected_indices = args.external_selected_indices;
+    std::int32_t* const out_selected_indices = args.out_selected_indices;
+    const bool update_cache = args.update_cache;
+    const std::uint8_t* const candidate_block_mask = args.candidate_block_mask;
+    std::uint8_t* const out_candidate_block_mask = args.out_candidate_block_mask;
+    const int candidate_mask_stride = args.candidate_mask_stride;
+    const std::int64_t* const pos_i64_dev = args.pos_i64_dev;
     if (x.rows <= 0) return;
     if (x.cols != hidden || out.rows != x.rows || out.cols != hidden) {
         throw std::invalid_argument("DualLatentAttention::forward: shape mismatch");
@@ -92,7 +94,7 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, int pos_base,
     const int new_comp_est =
         (update_cache && is_kv_source &&
          (c.is_measuring() || cache.compressed_kv != nullptr || cache.resident_write.active() ||
-          cache.on_compressed_ready != nullptr))
+          cache.resident_hooks != nullptr))
             ? ((pos_base + tokens) / ratio - pos_base / ratio)
             : 0;
     const int post_compress_len = cache.compress_len + std::max(0, new_comp_est);
@@ -150,7 +152,7 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, int pos_base,
     }
 
     const bool has_comp_target = cache.compressed_kv != nullptr || cache.resident_write.active() ||
-                                 cache.on_compressed_ready != nullptr;
+                                 cache.resident_hooks != nullptr;
     if (update_cache && is_kv_source && !kv_lat.empty() &&
         (c.is_measuring() || has_comp_target)) {
         const int prev_comp = cache.compress_len;
@@ -321,10 +323,9 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, int pos_base,
                     comp_r.params = to_rope_params(rope, head_dim);
                     kernels::rope::apply_interleaved(comp_r, c.stream);
 
-                    if (cache.on_compressed_ready != nullptr) {
-                        cache.on_compressed_ready(cache.on_compressed_user, comp_lat.data, new_comp,
-                                                  prev_comp, c.stream);
-                    } else {
+                    if (!(cache.resident_hooks != nullptr &&
+                          cache.resident_hooks->on_compressed_ready(comp_lat.data, new_comp,
+                                                                    prev_comp, c.stream))) {
                         const std::int32_t* comp_dst_dev =
                             (pos_dev != nullptr) ? cache.compress_len_dev : nullptr;
                         if (cache.kv_format == kernels::attn::mla::LatentKvFormat::fp16) {
@@ -499,9 +500,8 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, int pos_base,
             active_sel = sel_dst;
         }
 
-        if (cache.on_before_attn != nullptr) {
-            cache.on_before_attn(cache.on_before_attn_user, active_sel, tokens, indexer_topk, cache,
-                                 c.stream);
+        if (cache.resident_hooks != nullptr) {
+            cache.resident_hooks->on_before_attn(active_sel, tokens, indexer_topk, cache, c.stream);
         }
 
         kernels::attn::mla::DualBranchArgs dargs{};
@@ -538,8 +538,8 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, int pos_base,
         dargs.apply_inverse_rope = true;
         dargs.rope = rope;
         dargs.kv_format = cache.kv_format;
-        if (cache.on_run_prefill != nullptr && tokens > 1 && !is_multi_slot) {
-            cache.on_run_prefill(cache.on_run_prefill_user, dargs, c);
+        if (cache.resident_hooks != nullptr && tokens > 1 && !is_multi_slot &&
+            cache.resident_hooks->on_run_prefill(dargs, c)) {
         } else if (tokens == 1 || is_multi_slot) {
             kernels::attn::mla::dual_branch_decode(dargs, c.stream);
         } else {

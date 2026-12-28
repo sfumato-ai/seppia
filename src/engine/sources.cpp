@@ -84,7 +84,7 @@ Sources Sources::capture(const ResolvedOptions& resolved,
     for (const auto& path : probe.extra_weights) add(path, Origin::weights);
     if (probe.ple_path) add(*probe.ple_path, Origin::weights);
     if (vision.path && *vision.path != probe.model_path) add(*vision.path, Origin::weights);
-    for (const auto& adapter : probe.loras) add(adapter.first, Origin::adapter);
+    for (const auto& adapter : probe.loras) add(adapter.path, Origin::adapter);
     const auto& edit = resolved.options.edit;
     if (edit.ablation_path) add(*edit.ablation_path, Origin::file);
     if (edit.steer_path) add(*edit.steer_path, Origin::file);

@@ -16,7 +16,7 @@ void load_expert_lora_proj(const lora::Stack& stack, std::string_view key, int e
                            kernels::moe::LoraProj* dst, int& dst_n, AllocFn&& alloc_dev,
                            Stream stream, cuda::Uploader* uploader, RecordFn&& on_applied,
                            std::string_view tag) {
-    if (key.empty() || !lora::has_entries(stack, key)) return;
+    if (key.empty() || lora::active_linear(stack, key) == nullptr) return;
     const std::size_t bytes = lora::moe_factor_bytes(stack, key);
     if (bytes == 0) return;
     void* mem = alloc_dev(bytes);

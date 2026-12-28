@@ -65,7 +65,11 @@ void test_moe_decode_chunk_limit_ssot() {
                         for (const bool has_lora_up : {false, true}) {
                             for (const bool has_lora_down : {false, true}) {
                                 const int chunk = decode_chunk_limit(
-                                    e, s, has_conv, has_tree, has_lora_up, has_lora_down);
+                                    e, s,
+                                    {.has_conv = has_conv,
+                                     .has_tree_mask = has_tree,
+                                     .has_lora_up = has_lora_up,
+                                     .has_lora_down = has_lora_down});
                                 SEPPIA_TEST_CHECK(chunk >= 1);
                                 if (has_conv) SEPPIA_TEST_CHECK(chunk <= k_max_decode_m);
                                 if (has_tree) SEPPIA_TEST_CHECK(chunk <= k_max_decode_m);

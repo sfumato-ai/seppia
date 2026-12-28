@@ -116,7 +116,7 @@ WorkingSetEstimate estimate_working_set_bytes(const ModelConfig& cfg, const Sche
                                               std::size_t vmm_granularity_bytes = std::size_t{2}
                                                                                   << 20) noexcept;
 
-kv::Format validate_runtime_contract(kv::Format kv_fmt, const edit::Plan& edit_plan);
+kv::Format validate_runtime_contract(kv::Format kv_fmt, const weights::edit::Plan& edit_plan);
 
 const Family& family() noexcept;
 

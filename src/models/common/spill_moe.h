@@ -1,6 +1,6 @@
 #pragma once
 
-#include "seppia/expert_types.h"
+#include "seppia/weights.h"
 #include "models/common/spill/host.h"
 #include "seppia/engine.h"
 #include "seppia/gpu_facts.h"
@@ -206,8 +206,8 @@ struct SpillLayerSpec {
     std::size_t w13_stride_bytes = 0;
     std::size_t w2_stride_bytes = 0;
     std::array<std::size_t, k_spill_planes> plane_strides{};
-    kernels::Expert host_experts{};
-    kernels::MoeShape shape{};
+    weights::Expert host_experts{};
+    weights::MoeShape shape{};
     const os::MappedFile* w13_file = nullptr;
     const os::MappedFile* w2_file = nullptr;
     std::array<const os::MappedFile*, k_spill_planes> plane_files{};
@@ -217,13 +217,13 @@ struct SpillLayerSpec {
 };
 
 bool resolve_pinned_host_experts(std::span<const cuda::PinnedHost> pinned,
-                                 const kernels::Expert& dev_expert, const kernels::MoeShape& shape,
-                                 kernels::Expert& host_expert_out,
+                                 const weights::Expert& dev_expert, const weights::MoeShape& shape,
+                                 weights::Expert& host_expert_out,
                                  std::array<std::size_t, k_spill_planes>& plane_strides_out);
 
 struct PinnedSpillLayerBinding {
     int layer_id = 0;
-    kernels::Expert* experts = nullptr;
+    weights::Expert* experts = nullptr;
     int* spill_index = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<PinnedSpillLayerBinding>);
@@ -231,7 +231,7 @@ static_assert(std::is_trivially_copyable_v<PinnedSpillLayerBinding>);
 class SpillMoe;
 
 std::unique_ptr<SpillMoe> try_create_pinned_hybrid_spill(
-    const gpu::MemoryPlan& plan, const kernels::MoeShape& shape,
+    const gpu::MemoryPlan& plan, const weights::MoeShape& shape,
     std::span<const cuda::PinnedHost> moe_pinned, std::span<const PinnedSpillLayerBinding> layers,
     bool use_vmm, const gpu::Facts& facts, Stream stream, std::string_view log_prefix);
 
@@ -259,7 +259,7 @@ class SpillMoe {
 
         bool is_staged() const noexcept { return is_staged_; }
         const PrefillSpanPlan& span_plan() const noexcept { return span_plan_; }
-        kernels::PrefillMissStage stage_layer(int layer_index, Stream compute_stream);
+        weights::PrefillMissStage stage_layer(int layer_index, Stream compute_stream);
         void prefetch_pass_start(Stream compute_stream);
         void record_pe128(int layer_index, int tokens, const int32_t* ids_dev,
                           Stream compute_stream);
@@ -285,7 +285,7 @@ class SpillMoe {
                                             Stream setup_stream,
                                             cuda::VmmReservoir* reservoir = nullptr);
 
-    kernels::Expert layer_gpu_view(int layer_index) const noexcept;
+    weights::Expert layer_gpu_view(int layer_index) const noexcept;
     void begin_window(Stream compute_stream);
     void record_layer_ring(int layer_index, int rows, const int32_t* ids_dev,
                            int32_t* remapped_ids_dev, const uint16_t* x_bf16_dev,
